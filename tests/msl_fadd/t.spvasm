@@ -1,0 +1,69 @@
+; S2Arm 翻译器发出的形状：存储缓冲、共享内存都是 uint 数组，浮点原子加经 OpAtomicFAddEXT 走 uint 元素指针（按 SPIR-V 规范不合法，只给本仓 SPIRV-Cross MSL 后端）。
+; 每个线程：buf[0] += 1.0（设备内存，全部线程抢一个字）；sh[0] += 1.0（共享内存）；组内最后由 0 号线程把 sh[0] 写到 buf[1 + 组号]
+               OpCapability Shader
+               OpCapability AtomicFloat32AddEXT
+               OpExtension "SPV_EXT_shader_atomic_float_add"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gid %lid
+               OpExecutionMode %main LocalSize 64 1 1
+               OpDecorate %gid BuiltIn WorkgroupId
+               OpDecorate %lid BuiltIn LocalInvocationIndex
+               OpDecorate %rta ArrayStride 4
+               OpMemberDecorate %Buf 0 Offset 0
+               OpDecorate %Buf Block
+               OpDecorate %buf DescriptorSet 0
+               OpDecorate %buf Binding 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+      %float = OpTypeFloat 32
+     %v3uint = OpTypeVector %uint 3
+   %p_in_v3 = OpTypePointer Input %v3uint
+   %p_in_u  = OpTypePointer Input %uint
+        %gid = OpVariable %p_in_v3 Input
+        %lid = OpVariable %p_in_u Input
+        %rta = OpTypeRuntimeArray %uint
+        %Buf = OpTypeStruct %rta
+      %p_sb = OpTypePointer StorageBuffer %Buf
+        %buf = OpVariable %p_sb StorageBuffer
+    %p_sb_u = OpTypePointer StorageBuffer %uint
+     %uint_0 = OpConstant %uint 0
+     %uint_1 = OpConstant %uint 1
+     %uint_2 = OpConstant %uint 2
+   %uint_264 = OpConstant %uint 264
+    %float_1 = OpConstant %float 1
+      %arr1 = OpTypeArray %uint %uint_1
+    %p_wg_a = OpTypePointer Workgroup %arr1
+    %p_wg_u = OpTypePointer Workgroup %uint
+         %sh = OpVariable %p_wg_a Workgroup
+       %bool = OpTypeBool
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+        %li = OpLoad %uint %lid
+       %isz = OpIEqual %bool %li %uint_0
+               OpSelectionMerge %m0 None
+               OpBranchConditional %isz %z %m0
+          %z = OpLabel
+        %sh0 = OpAccessChain %p_wg_u %sh %uint_0
+               OpStore %sh0 %uint_0
+               OpBranch %m0
+         %m0 = OpLabel
+               OpControlBarrier %uint_2 %uint_2 %uint_264
+         %p0 = OpAccessChain %p_sb_u %buf %uint_0 %uint_0
+         %o0 = OpAtomicFAddEXT %float %p0 %uint_1 %uint_0 %float_1
+        %sha = OpAccessChain %p_wg_u %sh %uint_0
+         %o1 = OpAtomicFAddEXT %float %sha %uint_2 %uint_0 %float_1
+               OpControlBarrier %uint_2 %uint_2 %uint_264
+               OpSelectionMerge %m1 None
+               OpBranchConditional %isz %w %m1
+          %w = OpLabel
+         %gv = OpLoad %v3uint %gid
+         %gx = OpCompositeExtract %uint %gv 0
+         %ix = OpIAdd %uint %gx %uint_1
+         %pd = OpAccessChain %p_sb_u %buf %uint_0 %ix
+         %sv = OpLoad %uint %sha
+               OpStore %pd %sv
+               OpBranch %m1
+         %m1 = OpLabel
+               OpReturn
+               OpFunctionEnd

@@ -32,6 +32,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             Add(Instruction.Absolute,                 GenerateAbsolute);
             Add(Instruction.Add,                      GenerateAdd);
             Add(Instruction.AtomicAdd,                GenerateAtomicAdd);
+            Add(Instruction.AtomicAddF32,             GenerateAtomicAddF32);
             Add(Instruction.AtomicAnd,                GenerateAtomicAnd);
             Add(Instruction.AtomicCompareAndSwap,     GenerateAtomicCompareAndSwap);
             Add(Instruction.AtomicMinS32,             GenerateAtomicMinS32);
@@ -180,6 +181,24 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
         private static OperationResult GenerateAtomicAdd(CodeGenContext context, AstOperation operation)
         {
             return GenerateAtomicMemoryBinary(context, operation, context.Delegates.AtomicIAdd);
+        }
+
+        // S2Arm: OpAtomicFAddEXT on the uint element pointer (storage buffers and shared memory stay arrays of uint). Only SPIRV-Cross's MSL backend in
+        //   this tree takes it (spirv_msl.cpp spvS2AFAddBits); the translator emits it only when the accessor says so (QueryHostSupportsFloatAtomicAdd),
+        //   never for a Vulkan consumer, for which a float add through an integer pointer is not valid SPIR-V
+        private static OperationResult GenerateAtomicAddF32(CodeGenContext context, AstOperation operation)
+        {
+            SpvInstruction elemPointer = GetStoragePointer(context, operation, out _);
+            SpvInstruction value = context.Get(AggregateType.FP32, operation.GetSource(operation.SourcesCount - 1));
+            SpvInstruction one = context.Constant(context.TypeU32(), 1);
+            SpvInstruction zero = context.Constant(context.TypeU32(), 0);
+            if (!context.FloatAtomicAddDeclared)
+            {
+                context.FloatAtomicAddDeclared = true;
+                context.AddCapability(Capability.AtomicFloat32AddEXT);
+                context.AddExtension("SPV_EXT_shader_atomic_float_add");
+            }
+            return new OperationResult(AggregateType.FP32, context.AtomicFAddEXT(context.TypeFP32(), elemPointer, one, zero, value));
         }
 
         private static OperationResult GenerateAtomicAnd(CodeGenContext context, AstOperation operation)

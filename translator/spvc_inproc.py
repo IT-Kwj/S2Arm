@@ -131,7 +131,12 @@ def upstream_msl():
     if not nxt or 'S2A:' not in s[a:m]:
         raise RuntimeError('spirv_msl.cpp 里找不到本仓改动段（S2A: NoContraction），命令行版换不回上游原文：核 spvc_cli/msl_upstream_helpers.txt')
     up = open(os.path.join(SHIM, 'msl_upstream_helpers.txt'), encoding='utf-8', newline='').read()
-    return s[:a] + up + s[m + 10 + nxt.start() + 1:]
+    out = s[:a] + up + s[m + 10 + nxt.start() + 1:]
+    # 12-02 本仓第二处改动（S2A-FADD：整数字上的浮点原子加 spvS2AFAddBits）：标记段整段去掉即上游原文；改动处都在标记里，标记外不留痕
+    out, n = re.subn(r'[ \t]*/\* S2A-FADD\{ \*/\n.*?/\* \}S2A-FADD \*/\n', '', out, flags=re.S)
+    if n != 3:
+        raise RuntimeError('spirv_msl.cpp 的 S2A-FADD 标记段应有 3 段，实得 %d：命令行版换不回上游原文' % n)
+    return out
 
 
 def cli_path(upstream=True):

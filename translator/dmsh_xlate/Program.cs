@@ -194,6 +194,7 @@ static class SwshXlate
         public bool QueryHostReducedPrecision() => _job["reduced"] is JsonNode n && (bool)n;
         // Job softfloat64 = true: the host has no FP64, so Ryujinx's DoubleToFloat pass lowers double operations to float (Metal has no double type). Set only on the retry of a
         // shader whose first translation declared a 64-bit float (see Main): answering "no" for every shader would also drop the Float64 capability from all the others
+        public bool QueryHostSupportsFloatAtomicAdd() => _job["fadd_native"] is JsonNode n && (bool)n;   // S2Arm 12-02: Dsh JobFor sets it for the in-process SPIRV-Cross MSL route only
         public bool QueryHostSupportsShaderFloat64() => !(_job["softfloat64"] is JsonNode n && (bool)n);
     }
 

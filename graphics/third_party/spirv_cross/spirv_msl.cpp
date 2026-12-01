@@ -8356,6 +8356,30 @@ void CompilerMSL::emit_custom_functions()
 			}
 			break;
 
+		/* S2A-FADD{ */
+		case SPVFuncImplS2AFAddBits:
+			// S2A: see emit_atomic_func_op
+			statement("static inline __attribute__((always_inline)) float spvS2AFAddBits(device uint* p, float v)");
+			begin_scope();
+			statement_no_indent("#if defined(__METAL_MACOS__)");
+			statement("return atomic_fetch_add_explicit((device atomic_float*)p, v, memory_order_relaxed);");
+			statement_no_indent("#else");
+			statement("uint e = atomic_load_explicit((device atomic_uint*)p, memory_order_relaxed);");
+			statement("while (!atomic_compare_exchange_weak_explicit((device atomic_uint*)p, &e, as_type<uint>(as_type<float>(e) + v), memory_order_relaxed, memory_order_relaxed)) {}");
+			statement("return as_type<float>(e);");
+			statement_no_indent("#endif");
+			end_scope();
+			statement("");
+			statement("static inline __attribute__((always_inline)) float spvS2AFAddBits(threadgroup uint* p, float v)");
+			begin_scope();
+			statement("uint e = atomic_load_explicit((threadgroup atomic_uint*)p, memory_order_relaxed);");
+			statement("while (!atomic_compare_exchange_weak_explicit((threadgroup atomic_uint*)p, &e, as_type<uint>(as_type<float>(e) + v), memory_order_relaxed, memory_order_relaxed)) {}");
+			statement("return as_type<float>(e);");
+			end_scope();
+			statement("");
+			break;
+
+		/* }S2A-FADD */
 		case SPVFuncImplMulExtended:
 			// Compiler may hit an internal error with mulhi, but doesn't when encapsulated for some reason.
 			statement("template<typename T, typename U, typename V>");
@@ -11474,6 +11498,27 @@ void CompilerMSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, 
 	auto *var = maybe_get_backing_variable(obj);
 	const auto *res_type = var ? &get<SPIRType>(var->basetype) : nullptr;
 	assert(type.storage != StorageClassImage || res_type);
+
+	/* S2A-FADD{ */
+	// S2A: OpAtomicFAddEXT on a 32-bit integer word. The S2Arm shader translator keeps storage buffers and shared memory as arrays of uint and
+	//   adds a float into a word (RED / ATOM .F32.ADD) through this op, in compute shaders only. spvS2AFAddBits takes the word's address: native
+	//   atomic<float> on macOS device memory (every Apple GPU a Mac runs Metal 3 on), a compare-and-swap loop on the bits elsewhere (iOS still
+	//   supports GPUs without device float atomics; threadgroup memory always). Returns the value before the add, as the atomic does.
+	if (opcode == OpAtomicFAddEXT && type.width == 32 && (type.basetype == SPIRType::UInt || type.basetype == SPIRType::Int) &&
+	    ptr_type.storage != StorageClassImage)
+	{
+		if (needs_frag_discard_checks() && ptr_type.storage != StorageClassWorkgroup)
+			SPIRV_CROSS_THROW("S2A: float atomic add on an integer word is only emitted in compute shaders.");
+		string space = var && ptr_type.storage != StorageClassPhysicalStorageBuffer ? get_variable_address_space(*var) :
+		               ptr_type.storage == StorageClassWorkgroup                     ? "threadgroup" :
+		                                                                               "device";
+		emit_op(result_type, result_id,
+		        join("spvS2AFAddBits((", space, " uint*)", to_enclosed_pointer_expression(obj), ", ", to_unpacked_expression(op1), ")"),
+		        false);
+		flush_all_atomic_capable_variables();
+		return;
+	}
+	/* }S2A-FADD */
 
 	bool is_atomic_compare_exchange_strong = op1_is_pointer && op1;
 
@@ -19530,6 +19575,17 @@ CompilerMSL::SPVFuncImpl CompilerMSL::OpCodePreprocessor::get_spv_func_impl(Op o
 			if (tid && get<SPIRType>(tid).image.dim == Dim2D)
 				return SPVFuncImplImage2DAtomicCoords;
 		}
+		/* S2A-FADD{ */
+		if (opcode == OpAtomicFAddEXT)   // S2A: spvS2AFAddBits (emit_atomic_func_op), only for an add into a 32-bit integer word
+		{
+			uint32_t pt = result_types[args[2]];
+			if (!pt)
+				if (auto *v = self.maybe_get<SPIRVariable>(args[2]))
+					pt = v->basetype;
+			if (pt && get<SPIRType>(pt).width == 32 && (get<SPIRType>(pt).basetype == SPIRType::UInt || get<SPIRType>(pt).basetype == SPIRType::Int))
+				return SPVFuncImplS2AFAddBits;
+		}
+		/* }S2A-FADD */
 		break;
 	}
 

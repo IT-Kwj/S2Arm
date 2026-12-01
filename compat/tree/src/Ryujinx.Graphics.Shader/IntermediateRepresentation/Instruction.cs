@@ -132,6 +132,8 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
         // S2A（F1）：存储缓冲运行时数组的元素数（宿主实际绑定窗口），源为 [绑定号, 字段号]。追加在末尾，前面各值不变
         ArrayLength,
 
+        AtomicAddF32,   // S2Arm: native float add on a 32-bit word (RED / ATOM .F32.ADD, IGpuAccessor.QueryHostSupportsFloatAtomicAdd)
+
         Count,
 
         FP32 = 1 << 16,
@@ -147,6 +149,7 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
             switch (inst & Instruction.Mask)
             {
                 case Instruction.AtomicAdd:
+                case Instruction.AtomicAddF32:
                 case Instruction.AtomicAnd:
                 case Instruction.AtomicCompareAndSwap:
                 case Instruction.AtomicMaxS32:

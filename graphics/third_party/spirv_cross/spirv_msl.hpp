@@ -919,6 +919,7 @@ protected:
 		SPVFuncImplMulExtended,
 		SPVFuncImplSetMeshOutputsEXT,
 		SPVFuncImplAssume,
+		SPVFuncImplS2AFAddBits,   // S2A: float atomic add on a 32-bit integer word (see spirv_msl.cpp)
 	};
 
 	// If the underlying resource has been used for comparison then duplicate loads of that resource must be too

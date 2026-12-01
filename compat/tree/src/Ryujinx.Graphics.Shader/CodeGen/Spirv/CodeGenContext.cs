@@ -12,6 +12,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
     partial class CodeGenContext : Module
     {
+        public bool FloatAtomicAddDeclared;   // S2Arm: capability + extension of OpAtomicFAddEXT, once per module (Instructions.GenerateAtomicAddF32)
         private const uint Spirv13 = 0x00010300;
         private const uint Spirv15 = 0x00010500;
 

@@ -62,6 +62,17 @@ namespace Ryujinx.Graphics.Shader.Translation
             return context.Add(Instruction.AtomicAdd, storageKind, Local(), Const(binding), e0, e1, value);
         }
 
+        // S2Arm: native float add on a 32-bit word (InstEmitMemory EmitAtomicOp; only when QueryHostSupportsFloatAtomicAdd)
+        public static Operand AtomicAddF32(this EmitterContext context, StorageKind storageKind, Operand a, Operand b, Operand c)
+        {
+            return context.Add(Instruction.AtomicAddF32, storageKind, Local(), a, b, c);
+        }
+
+        public static Operand AtomicAddF32(this EmitterContext context, StorageKind storageKind, int binding, Operand e0, Operand e1, Operand value)
+        {
+            return context.Add(Instruction.AtomicAddF32, storageKind, Local(), Const(binding), e0, e1, value);
+        }
+
         public static Operand AtomicAnd(this EmitterContext context, StorageKind storageKind, int binding, Operand e0, Operand e1, Operand value)
         {
             return context.Add(Instruction.AtomicAnd, storageKind, Local(), Const(binding), e0, e1, value);

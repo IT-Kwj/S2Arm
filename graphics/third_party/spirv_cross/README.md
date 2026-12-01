@@ -4,7 +4,7 @@
 下载：https://github.com/KhronosGroup/SPIRV-Cross/archive/refs/tags/vulkan-sdk-1.4.363.0.tar.gz，sha256 f708982e88b763ef5b0394ed468fc2c3628f68cdab89f2e7a946cd628c04e721（10-18 渲染线）。
 收了：核心（spirv_cross / parsed_ir / parser / cfg）+ GLSL（MSL 的基类）+ MSL + C 接口，全部头文件；源码只有一处改动（见下「本仓改动」）。
 
-本仓改动（唯一一处，spirv_msl.cpp 搜 `S2A:`）：NoContraction 的浮点辅助函数（spvFAdd / spvFSub / spvFMul / spvFMulVectorMatrix / spvFMulMatrixVector /
+本仓改动（两处，spirv_msl.cpp 搜 `S2A:` / `S2A-FADD`；第二处见下文「整数字上的浮点原子加」）：NoContraction 的浮点辅助函数（spvFAdd / spvFSub / spvFMul / spvFMulVectorMatrix / spvFMulMatrixVector /
   spvFMulMatrixMatrix）去掉 `[[clang::optnone]]`、改 `inline`，fma 的 0 / 1 运算元取自函数内一次 `thread volatile float` 读。
   - 为什么：optnone 隐含 noinline，GPU 上每处使用都是一次真函数调用；降精度翻译下位置链整条标 NoContraction，一支顶点着色器可有几十处。
   - 舍入不变：每步仍是一次 fma，运算元顺序与原版相同；0 / 1 不是编译期常数，前端与后端都不能把 fma(l, r, 0) 化简成 fmul（nsz 下本来合法）再去融合。
@@ -20,3 +20,11 @@
   供 translator/spvc_inproc.py 把命令行编成动态库在进程内调用（直连出库翻译段，输出与 Homebrew spirv-cross 1.4.363.0 命令行逐字节相同）。
 编译开关：SPIRV_CROSS_C_API_MSL=1 SPIRV_CROSS_C_API_GLSL=1（其余语言不收）。
 用途：sw/gfx/gal/gal_prog.m 的 Mac 运行时现编、iOS 首遇现编、tools/gal_xc 离线出库——三处同一份源码，生成的 MSL 一致。
+
+本仓第二处改动（12-02，spirv_msl.cpp 三段 `/* S2A-FADD{ */ … /* }S2A-FADD */`，spirv_msl.hpp 加 `SPVFuncImplS2AFAddBits`）：整数字上的浮点原子加。
+  - 翻译器（Ryujinx.Graphics.Shader InstEmitMemory，`IGpuAccessor.QueryHostSupportsFloatAtomicAdd`）在计算着色器里把 RED / ATOM .F32.ADD 发成 `OpAtomicFAddEXT`，指针是 uint 元素
+    （存储缓冲、共享内存都是 uint 数组；按 SPIR-V 规范不合法，只给本仓进程内 MSL 后端：Dsh JobFor 只在 Xc 是 NxgalSpvCross 时给 job `fadd_native`）。
+  - MSL 发 `spvS2AFAddBits((device|threadgroup uint*)&word, v)`：Mac 的设备内存走原生 `atomic_float`（`#if defined(__METAL_MACOS__)`），iOS 与共享内存照旧 CAS 循环
+    （iOS 18 仍支持没有设备浮点原子的 GPU）。原先翻译器自己的 CAS 循环在一款动作冒险游戏里约 768 个线程组抢同一个字：该段计算 3.45 → 2.27 ms（M1 Pro）。
+  - 只在指针是 32 位整数时生效；浮点指针上的 OpAtomicFAddEXT（合法 SPIR-V）照上游原样。命令行版：translator/spvc_inproc.py upstream_msl 把三段标记整段去掉。
+  - 单测 tests/msl_fadd_test.sh（MSL 形状、macOS / iOS 都编得过、GPU 求和逐个对、命令行版不带）。升级上游时把三段标记连同 hpp 一项照搬，跑这支单测。

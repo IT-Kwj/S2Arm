@@ -381,6 +381,14 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     {
                         res = context.AtomicAdd(storageKind, e0, e1, value);
                     }
+                    else if (type == AtomSize.F32FtzRn && context.TranslatorContext.Definitions.Stage == ShaderStage.Compute &&
+                             context.TranslatorContext.GpuAccessor.QueryHostSupportsFloatAtomicAdd())
+                    {
+                        // S2Arm 12-02: the consumer adds floats into a word natively (Metal, spirv_msl.cpp spvS2AFAddBits): no compare-and-swap loop. In one action
+                        // game's frame ~768 threadgroups contended for the same four words through the loop below (1.38 ms for one 96-group kernel on an M1 Pro);
+                        // the native add took the frame's compute section from 3.45 to 2.27 ms. Compute shaders only (fragment atomics need SPIRV-Cross's discard handling)
+                        res = context.AtomicAddF32(storageKind, e0, e1, value);
+                    }
                     else if (type == AtomSize.F32FtzRn)
                     {
                         // S2Arm 11-05: a 32-bit float add (RED.E.ADD.F32.FTZ.RN / ATOM .F32; Zelda: Ocarina of Time, 398 in 33 shaders, which the old log-and-drop path lost:
