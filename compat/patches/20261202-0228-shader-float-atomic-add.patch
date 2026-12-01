@@ -1,0 +1,179 @@
+diff --git a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/CodeGenContext.cs b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/CodeGenContext.cs
+index 5ed65d8e03fbfa7c3f3e308030481a445fbd4745..9221fee7e7daa7cb5bdb22d2cb39a63b848d4db3 100644
+--- a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/CodeGenContext.cs
++++ b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/CodeGenContext.cs
+@@ -12,6 +12,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
+ 
+     partial class CodeGenContext : Module
+     {
++        public bool FloatAtomicAddDeclared;   // S2Arm: capability + extension of OpAtomicFAddEXT, once per module (Instructions.GenerateAtomicAddF32)
+         private const uint Spirv13 = 0x00010300;
+         private const uint Spirv15 = 0x00010500;
+ 
+diff --git a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Instructions.cs b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Instructions.cs
+index 5bc9971188b84b72709c71ba0d57b7082ecd7d0d..3768c0e197ec0ae375af5c0cee54c8cf2825992d 100644
+--- a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Instructions.cs
++++ b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Instructions.cs
+@@ -31,6 +31,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
+             Add(Instruction.Absolute,                 GenerateAbsolute);
+             Add(Instruction.Add,                      GenerateAdd);
+             Add(Instruction.AtomicAdd,                GenerateAtomicAdd);
++            Add(Instruction.AtomicAddF32,             GenerateAtomicAddF32);
+             Add(Instruction.AtomicAnd,                GenerateAtomicAnd);
+             Add(Instruction.AtomicCompareAndSwap,     GenerateAtomicCompareAndSwap);
+             Add(Instruction.AtomicMinS32,             GenerateAtomicMinS32);
+@@ -181,6 +182,24 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
+             return GenerateAtomicMemoryBinary(context, operation, context.Delegates.AtomicIAdd);
+         }
+ 
++        // S2Arm: OpAtomicFAddEXT on the uint element pointer (storage buffers and shared memory stay arrays of uint). Only SPIRV-Cross's MSL backend in
++        //   this tree takes it (spirv_msl.cpp spvS2AFAddBits); the translator emits it only when the accessor says so (QueryHostSupportsFloatAtomicAdd),
++        //   never for a Vulkan consumer, for which a float add through an integer pointer is not valid SPIR-V
++        private static OperationResult GenerateAtomicAddF32(CodeGenContext context, AstOperation operation)
++        {
++            SpvInstruction elemPointer = GetStoragePointer(context, operation, out _);
++            SpvInstruction value = context.Get(AggregateType.FP32, operation.GetSource(operation.SourcesCount - 1));
++            SpvInstruction one = context.Constant(context.TypeU32(), 1);
++            SpvInstruction zero = context.Constant(context.TypeU32(), 0);
++            if (!context.FloatAtomicAddDeclared)
++            {
++                context.FloatAtomicAddDeclared = true;
++                context.AddCapability(Capability.AtomicFloat32AddEXT);
++                context.AddExtension("SPV_EXT_shader_atomic_float_add");
++            }
++            return new OperationResult(AggregateType.FP32, context.AtomicFAddEXT(context.TypeFP32(), elemPointer, one, zero, value));
++        }
++
+         private static OperationResult GenerateAtomicAnd(CodeGenContext context, AstOperation operation)
+         {
+             return GenerateAtomicMemoryBinary(context, operation, context.Delegates.AtomicAnd);
+diff --git a/src/Ryujinx.Graphics.Shader/IGpuAccessor.cs b/src/Ryujinx.Graphics.Shader/IGpuAccessor.cs
+index bf0d282184bab2214c228aa9b21d1eea84402803..3196a5367fb317be5e745b5fb02a46f302bfffe8 100644
+--- a/src/Ryujinx.Graphics.Shader/IGpuAccessor.cs
++++ b/src/Ryujinx.Graphics.Shader/IGpuAccessor.cs
+@@ -468,6 +468,15 @@ namespace Ryujinx.Graphics.Shader
+         /// Queries host GPU support for 64-bit floating point (double precision) operations on the shader.
+         /// </summary>
+         /// <returns>True if the GPU and driver supports double operations, false otherwise</returns>
++        /// <summary>
++        /// S2Arm: the consumer of the generated SPIR-V takes a float add on a 32-bit integer word (OpAtomicFAddEXT through a uint pointer; this tree's
++        /// SPIRV-Cross MSL backend). False keeps the compare-and-swap loop.
++        /// </summary>
++        bool QueryHostSupportsFloatAtomicAdd()
++        {
++            return false;
++        }
++
+         bool QueryHostSupportsShaderFloat64()
+         {
+             return true;
+diff --git a/src/Ryujinx.Graphics.Shader/Instructions/InstEmitMemory.cs b/src/Ryujinx.Graphics.Shader/Instructions/InstEmitMemory.cs
+index 217efe02edce5c5fc19cb36ba91f2c4098845eb1..a4728b1c5ed33a12a531c281b13a85b91afe9eb1 100644
+--- a/src/Ryujinx.Graphics.Shader/Instructions/InstEmitMemory.cs
++++ b/src/Ryujinx.Graphics.Shader/Instructions/InstEmitMemory.cs
+@@ -218,6 +218,14 @@ namespace Ryujinx.Graphics.Shader.Instructions
+                     {
+                         res = context.AtomicAdd(storageKind, e0, e1, value);
+                     }
++                    else if (type == AtomSize.F32FtzRn && context.TranslatorContext.Definitions.Stage == ShaderStage.Compute &&
++                             context.TranslatorContext.GpuAccessor.QueryHostSupportsFloatAtomicAdd())
++                    {
++                        // S2Arm 12-02: the consumer adds floats into a word natively (Metal, spirv_msl.cpp spvS2AFAddBits): no compare-and-swap loop. In one action
++                        // game's frame ~768 threadgroups contended for the same four words through the loop below (1.38 ms for one 96-group kernel on an M1 Pro);
++                        // the native add took the frame's compute section from 3.45 to 2.27 ms. Compute shaders only (fragment atomics need SPIRV-Cross's discard handling)
++                        res = context.AtomicAddF32(storageKind, e0, e1, value);
++                    }
+                     else if (type == AtomSize.F32FtzRn)
+                     {
+                         // S2Arm 11-05: a 32-bit float add (RED.E.ADD.F32.FTZ.RN / ATOM .F32; Zelda: Ocarina of Time, 398 in 33 shaders, which the old log-and-drop path lost:
+diff --git a/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/Instruction.cs b/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/Instruction.cs
+index 0eabfa81d118433bd8337b76e1ab3adddf352402..cd47ad5c9e10a55f8e8f3b2c053d3ba1c9e22fd6 100644
+--- a/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/Instruction.cs
++++ b/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/Instruction.cs
+@@ -132,6 +132,8 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
+         // S2A（F1）：存储缓冲运行时数组的元素数（宿主实际绑定窗口），源为 [绑定号, 字段号]。追加在末尾，前面各值不变
+         ArrayLength,
+ 
++        AtomicAddF32,   // S2Arm: native float add on a 32-bit word (RED / ATOM .F32.ADD, IGpuAccessor.QueryHostSupportsFloatAtomicAdd)
++
+         Count,
+ 
+         FP32 = 1 << 16,
+@@ -147,6 +149,7 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
+             switch (inst & Instruction.Mask)
+             {
+                 case Instruction.AtomicAdd:
++                case Instruction.AtomicAddF32:
+                 case Instruction.AtomicAnd:
+                 case Instruction.AtomicCompareAndSwap:
+                 case Instruction.AtomicMaxS32:
+diff --git a/src/Ryujinx.Graphics.Shader/StructuredIr/InstructionInfo.cs b/src/Ryujinx.Graphics.Shader/StructuredIr/InstructionInfo.cs
+index fdf1cd1a40b88bf24cb9046cb7e3de23398bdb39..f4782b55f2d63e4baf395cfe48b0b4f28ca6e19b 100644
+--- a/src/Ryujinx.Graphics.Shader/StructuredIr/InstructionInfo.cs
++++ b/src/Ryujinx.Graphics.Shader/StructuredIr/InstructionInfo.cs
+@@ -28,6 +28,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
+ #pragma warning disable IDE0055 // Disable formatting
+             //  Inst                                  Destination type      Source 1 type          Source 2 type          Source 3 type          Source 4 type
+             Add(Instruction.AtomicAdd,                AggregateType.U32,    AggregateType.S32,     AggregateType.S32,     AggregateType.U32);
++            Add(Instruction.AtomicAddF32,             AggregateType.FP32,   AggregateType.S32,     AggregateType.S32,     AggregateType.FP32);
+             Add(Instruction.AtomicAnd,                AggregateType.U32,    AggregateType.S32,     AggregateType.S32,     AggregateType.U32);
+             Add(Instruction.AtomicCompareAndSwap,     AggregateType.U32,    AggregateType.S32,     AggregateType.S32,     AggregateType.U32,     AggregateType.U32);
+             Add(Instruction.AtomicMaxS32,             AggregateType.S32,    AggregateType.S32,     AggregateType.S32,     AggregateType.S32);
+diff --git a/src/Ryujinx.Graphics.Shader/Translation/EmitterContextInsts.cs b/src/Ryujinx.Graphics.Shader/Translation/EmitterContextInsts.cs
+index 74270232f55aef9ee274d5e59331e1fa7e7f932c..419ca1f5c0194fe263f921f10776eb910987f67b 100644
+--- a/src/Ryujinx.Graphics.Shader/Translation/EmitterContextInsts.cs
++++ b/src/Ryujinx.Graphics.Shader/Translation/EmitterContextInsts.cs
+@@ -62,6 +62,17 @@ namespace Ryujinx.Graphics.Shader.Translation
+             return context.Add(Instruction.AtomicAdd, storageKind, Local(), Const(binding), e0, e1, value);
+         }
+ 
++        // S2Arm: native float add on a 32-bit word (InstEmitMemory EmitAtomicOp; only when QueryHostSupportsFloatAtomicAdd)
++        public static Operand AtomicAddF32(this EmitterContext context, StorageKind storageKind, Operand a, Operand b, Operand c)
++        {
++            return context.Add(Instruction.AtomicAddF32, storageKind, Local(), a, b, c);
++        }
++
++        public static Operand AtomicAddF32(this EmitterContext context, StorageKind storageKind, int binding, Operand e0, Operand e1, Operand value)
++        {
++            return context.Add(Instruction.AtomicAddF32, storageKind, Local(), Const(binding), e0, e1, value);
++        }
++
+         public static Operand AtomicAnd(this EmitterContext context, StorageKind storageKind, int binding, Operand e0, Operand e1, Operand value)
+         {
+             return context.Add(Instruction.AtomicAnd, storageKind, Local(), Const(binding), e0, e1, value);
+diff --git a/src/Ryujinx.Graphics.Shader/Translation/Optimizations/GlobalToStorage.cs b/src/Ryujinx.Graphics.Shader/Translation/Optimizations/GlobalToStorage.cs
+index 5b50e140e9d4e26627e1b15123e53401c53982f9..7e588c4f6dc647c7f44bae2e82f0bbe7d013514e 100644
+--- a/src/Ryujinx.Graphics.Shader/Translation/Optimizations/GlobalToStorage.cs
++++ b/src/Ryujinx.Graphics.Shader/Translation/Optimizations/GlobalToStorage.cs
+@@ -1410,6 +1410,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+                     case Instruction.AtomicAdd:
+                         resultValue = context.AtomicAdd(StorageKind.StorageBuffer, binding, Const(0), wordOffset, value);
+                         break;
++                    case Instruction.AtomicAddF32:
++                        resultValue = context.AtomicAddF32(StorageKind.StorageBuffer, binding, Const(0), wordOffset, value);
++                        break;
+                     case Instruction.AtomicAnd:
+                         resultValue = context.AtomicAnd(StorageKind.StorageBuffer, binding, Const(0), wordOffset, value);
+                         break;
+@@ -1820,6 +1823,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+                     case Instruction.AtomicAdd:
+                         resultValue = context.AtomicAdd(StorageKind.StorageBuffer, binding, Const(0), wordOffset, value);
+                         break;
++                    case Instruction.AtomicAddF32:
++                        resultValue = context.AtomicAddF32(StorageKind.StorageBuffer, binding, Const(0), wordOffset, value);
++                        break;
+                     case Instruction.AtomicAnd:
+                         resultValue = context.AtomicAnd(StorageKind.StorageBuffer, binding, Const(0), wordOffset, value);
+                         break;
+diff --git a/src/Ryujinx.Graphics.Shader/Translation/Optimizations/Optimizer.cs b/src/Ryujinx.Graphics.Shader/Translation/Optimizations/Optimizer.cs
+index e0045f7bf8fadb36adbc354c7de2c775300b8030..99c7212bf095d9ead8a02a047438221a542cad3c 100644
+--- a/src/Ryujinx.Graphics.Shader/Translation/Optimizations/Optimizer.cs
++++ b/src/Ryujinx.Graphics.Shader/Translation/Optimizations/Optimizer.cs
+@@ -410,6 +410,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+                 switch (operation.Inst & Instruction.Mask)
+                 {
+                     case Instruction.AtomicAdd:
++                    case Instruction.AtomicAddF32:
+                     case Instruction.AtomicAnd:
+                     case Instruction.AtomicCompareAndSwap:
+                     case Instruction.AtomicMaxS32:
