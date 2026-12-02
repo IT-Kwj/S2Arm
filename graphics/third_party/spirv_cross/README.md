@@ -23,7 +23,7 @@
 
 本仓第二处改动（12-02，spirv_msl.cpp 三段 `/* S2A-FADD{ */ … /* }S2A-FADD */`，spirv_msl.hpp 加 `SPVFuncImplS2AFAddBits`）：整数字上的浮点原子加。
   - 翻译器（Ryujinx.Graphics.Shader InstEmitMemory，`IGpuAccessor.QueryHostSupportsFloatAtomicAdd`）在计算着色器里把 RED / ATOM .F32.ADD 发成 `OpAtomicFAddEXT`，指针是 uint 元素
-    （存储缓冲、共享内存都是 uint 数组；按 SPIR-V 规范不合法，只给本仓进程内 MSL 后端：Dsh JobFor 只在 Xc 是 NxgalSpvCross 时给 job `fadd_native`）。
+    （存储缓冲、共享内存都是 uint 数组；按 SPIR-V 规范不合法，只给带本仓 spirv_msl.cpp 的 MSL 后端：Dsh JobFor 按 `ISpvCross.FAddBits` 给 job `fadd_native`——设备 libdsx（NxgalSpvCross）、出包 dsh_batch 的 libspvc_cli（InprocSpvCross，spvc_inproc.py 从仓库源码编）是；命令行版、Vulkan 段不给）。
   - MSL 发 `spvS2AFAddBits((device|threadgroup uint*)&word, v)`：Mac 的设备内存走原生 `atomic_float`（`#if defined(__METAL_MACOS__)`），iOS 与共享内存照旧 CAS 循环
     （iOS 18 仍支持没有设备浮点原子的 GPU）。原先翻译器自己的 CAS 循环在一款动作冒险游戏里约 768 个线程组抢同一个字：该段计算 3.45 → 2.27 ms（M1 Pro）。
   - 只在指针是 32 位整数时生效；浮点指针上的 OpAtomicFAddEXT（合法 SPIR-V）照上游原样。命令行版：translator/spvc_inproc.py upstream_msl 把三段标记整段去掉。

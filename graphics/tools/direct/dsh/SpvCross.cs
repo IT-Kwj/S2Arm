@@ -15,6 +15,9 @@ namespace S2A.Dsh
         string Msl(byte[] spv, out string err);
         /// <summary>spirv-cross &lt;spv&gt; --version 450（GLSL）；失败返回 null</summary>
         string Glsl450(byte[] spv, out string err);
+        /// <summary>MSL 后端带本仓 spirv_msl.cpp 的 S2A-FADD 段（指向 uint 的 OpAtomicFAddEXT → spvS2AFAddBits）：是才给翻译任务 fadd_native。
+        /// 命令行版是上游原样（spvc_inproc.py upstream_msl 去掉了这段），缺省 false</summary>
+        bool FAddBits => false;
     }
 
     public sealed class CliSpvCross : ISpvCross
@@ -49,6 +52,7 @@ namespace S2A.Dsh
 
     public sealed unsafe class NxgalSpvCross : ISpvCross
     {
+        public bool FAddBits => true;   // libdsx 编进本仓 SPIRV-Cross（graphics/dsx 链 graphics/third_party/spirv_cross）
         [DllImport("dsx")] static extern int nxgal_dmsh_xc(byte* spv, ulong len, int glsl, out IntPtr text, byte* err, ulong errlen);
         [DllImport("dsx")] static extern int nxgal_dmsh_color_round(byte* msl, byte* entry, out IntPtr text, byte* err, ulong errlen);
         [DllImport("dsx")] static extern void nxgal_dmsh_xc_free(IntPtr p);
