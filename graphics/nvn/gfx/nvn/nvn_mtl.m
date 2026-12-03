@@ -105,6 +105,10 @@ static int grow_(void **p, size_t n, const char *what) {
     *p = q; return 1;
 }
 #define GROW(ptr, nbytes, what) grow_((void **)&(ptr), (size_t)(nbytes), what)
+static int u64_push(uint64_t **v, int *n, int *cap, uint64_t x, const char *what) {   // 0 = allocation failed (logged by grow_), x not added
+    if (*n == *cap) { int c = *cap ? *cap * 2 : 32; if (!grow_((void **)v, (size_t)c * sizeof **v, what)) return 0; *cap = c; }
+    (*v)[(*n)++] = x; return 1;
+}
 
 static void warm_start(void), warm_announce(void);
 static void warm_claim(void);
@@ -3505,7 +3509,8 @@ static uint64_t rchk_verify(void) {
 //   ① every commit of queue i signals g_xev[i] with the next value (xq2_post_commit), so "everything queue i encoded so far" is one value;
 //   ② an NVN signal records which queue and value carry it (xq2_signal; a signal another queue has waited on before also cuts the command buffer there, so the value covers
 //      only the work before it); ③ an NVN wait whose signal came from the other queue becomes a queue-level wait for that value (xq2_wait_now), after a cut so that the
-//      work before the wait does not wait too; ④ an upload batch committed on g_q4 during a second-queue piece is waited for by that piece (g_xevu);
+//      work before the wait does not wait too; ④ every upload batch (all go to g_q4) signals g_xevu; each second-queue command buffer first waits for the latest one, so it never reads a texture / buffer
+//      whose upload is still queued on g_q4, whenever that upload was committed;
 //   ⑤ each second-queue piece's end makes g_q4 wait for it before its fence signal, so g_ev / fences keep their meaning; fence completion stays in order (xq2_done).
 static id<MTLSharedEvent> g_xevu; static uint64_t g_xevu_n, g_xq2_need_up, g_xq2_waited_up;
 static uint64_t g_xq2_waited[2];   // the other queue's highest event value queue i waits for already
@@ -3513,7 +3518,7 @@ static uint64_t g_xq2_pieces, g_xq2_cuts, g_xq2_nocut, g_xq2_qwaits, g_xq2_upwai
 typedef struct { volatile uint32_t *a; uint8_t qi, pending, learned; uint64_t v; } xq2_rel;   // an NVN event: the queue and value of its last signal (pending: at that queue's next commit)
 enum { XQ2_REL = 128 };
 static xq2_rel g_xq2_rel[XQ2_REL]; static int g_xq2_nrel;
-static uint64_t g_xq2_dring[32];   // second-queue fences completed ahead of the main queue's (xq2_done)
+static uint64_t *g_xq2_dring; static int g_xq2_ndring, g_xq2_cdring;   // second-queue fences completed ahead of the main queue's (xq2_done; grows, never drops one)
 static int xq2_on(void) { return g_q4b && !g_m3; }   // g_q4b exists only with DM_NVN_XQ2 set (mtl_init, Mac only)
 static xq2_rel *xq2_rel_get(volatile uint32_t *a, int add) {
     for (int i = 0; i < g_xq2_nrel; i++) if (g_xq2_rel[i].a == a) return &g_xq2_rel[i];
@@ -3529,16 +3534,16 @@ static void xq2_post_commit(int qi) {   // queue qi committed a command buffer: 
     uint64_t v = ++g_xev_n[qi]; rec_signal_q(g_xev[qi], v, qi);
     for (int i = 0; i < g_xq2_nrel; i++) if (g_xq2_rel[i].pending && g_xq2_rel[i].qi == qi) { g_xq2_rel[i].pending = 0; g_xq2_rel[i].v = v; }
 }
-static void xq2_up_committed(void) {   // an upload batch went to g_q4 during a second-queue piece (up_flush)
-    if (!g_xq_tgt || !xq2_on()) return;
+static void xq2_up_committed(void) {   // an upload batch went to g_q4 (up_flush): ④
+    if (!xq2_on()) return;
     if (!g_xevu) g_xevu = [g_dev newSharedEvent];
     rec_signal_q(g_xevu, ++g_xevu_n, 0); g_xq2_need_up = g_xevu_n;
 }
 static void xq2_done(uint64_t fence, int q2) {   // under g_mu: a main fence completes everything before it (g_q4 waits for each second-queue piece); a second-queue one only once the main queue caught up
     if (!q2) { if (fence > g_done) g_done = fence; }
     else if (fence == g_done + 1) g_done = fence;
-    else if (fence > g_done) { int k = 0; while (k < 32 && g_xq2_dring[k]) k++; if (k < 32) g_xq2_dring[k] = fence; }
-    for (int again = 1; again;) { again = 0; for (int k = 0; k < 32; k++) if (g_xq2_dring[k] && g_xq2_dring[k] <= g_done + 1) { if (g_xq2_dring[k] > g_done) g_done = g_xq2_dring[k]; g_xq2_dring[k] = 0; again = 1; } }
+    else if (fence > g_done) u64_push(&g_xq2_dring, &g_xq2_ndring, &g_xq2_cdring, fence, "DM_NVN_XQ2 fences ahead");   // failed: only waits on it until the main queue catches up
+    for (int again = 1; again;) { again = 0; for (int k = 0; k < g_xq2_ndring; k++) if (g_xq2_dring[k] <= g_done + 1) { if (g_xq2_dring[k] > g_done) g_done = g_xq2_dring[k]; g_xq2_dring[k--] = g_xq2_dring[--g_xq2_ndring]; again = 1; } }
 }
 uint64_t nvn_be_sub_commit(void) {
     gpu_hang_inject();
@@ -3626,7 +3631,7 @@ int nvn_be_wait_blocked(void) { return atomic_load(&g_be_wait_blocked); }
 //   game, told its frame was done, rewrote data the main queue still read (foliage shadows and water flickered, 12-03)
 static int fence_reached_locked(uint64_t f, int strict) {
     if (g_done >= f) return 1;
-    if (!strict) for (int k = 0; k < 32; k++) if (g_xq2_dring[k] == f) return 1;
+    if (!strict) for (int k = 0; k < g_xq2_ndring; k++) if (g_xq2_dring[k] == f) return 1;
     return 0;
 }
 int nvn_be_wait(uint64_t fence, uint64_t timeout_ns) { return nvn_be_wait_ex(fence & ~NVN_FENCE_SOLO, timeout_ns, !(fence & NVN_FENCE_SOLO)); }   // only a second-queue sync fence is reached alone
@@ -11845,19 +11850,25 @@ static void sub_cut(void);   // hands the encoded part of the submission to the 
 // Segments complete in order on one Metal queue, so the highest finished number meant every one before it had finished. DM_NVN_XQ2 puts segments on two queues, which finish out of
 //   order: a second-queue segment finishing first marked the main queue's earlier segments done, and their scratch blocks (streamed uniforms, vertices) were handed out again while
 //   the main queue still read them (foliage and water flickered, 12-03). With the second queue g_seg_done only moves over a run of finished numbers; the ones finished ahead wait
-//   in a bit window (one queue: unchanged)
+//   in a bit window, and past it in a spill list (g_seg_far): g_seg_done never jumps. Not a wait at the cut instead: the oldest unfinished main segment can be waiting for a
+//   second-queue commit the submit thread has not made yet (one queue: unchanged)
 enum { SEG_WIN = 8192 };
 static uint64_t g_seg_ahead[SEG_WIN / 64];
+static uint64_t *g_seg_far; static int g_seg_nfar, g_seg_cfar;
 static void arena_seg_done(uint64_t sf) {
     pthread_mutex_lock(&g_mu);
     if (!g_q4b) { if (sf > g_seg_done) g_seg_done = sf; }
     else if (sf == g_seg_done + 1) {
         g_seg_done = sf;
-        for (;;) { uint64_t n = g_seg_done + 1, b = n % SEG_WIN; if (!(g_seg_ahead[b / 64] >> (b % 64) & 1)) break; g_seg_ahead[b / 64] &= ~(1ull << (b % 64)); g_seg_done = n; }
+        for (;;) { uint64_t n = g_seg_done + 1, b = n % SEG_WIN;
+            if (g_seg_ahead[b / 64] >> (b % 64) & 1) { g_seg_ahead[b / 64] &= ~(1ull << (b % 64)); g_seg_done = n; continue; }
+            int k = 0; while (k < g_seg_nfar && g_seg_far[k] != n) k++;
+            if (k == g_seg_nfar) break;
+            g_seg_far[k] = g_seg_far[--g_seg_nfar]; g_seg_done = n; }
     } else if (sf > g_seg_done) {
         if (sf - g_seg_done < SEG_WIN) { uint64_t b = sf % SEG_WIN; g_seg_ahead[b / 64] |= 1ull << (b % 64); }
-        else { static int n; if (!n++) MLOG("【红】 frame scratch: segment %llu finished %llu ahead of the oldest unfinished one; counted done up to it", (unsigned long long)sf, (unsigned long long)(sf - g_seg_done));
-               memset(g_seg_ahead, 0, sizeof g_seg_ahead); g_seg_done = sf; }
+        else { static int n; if (!n++) MLOG("frame scratch: segment %llu finished %llu ahead of the oldest unfinished one (kept until those finish)", (unsigned long long)sf, (unsigned long long)(sf - g_seg_done));
+               if (!u64_push(&g_seg_far, &g_seg_nfar, &g_seg_cfar, sf, "frame scratch segments ahead")) { memset(g_seg_ahead, 0, sizeof g_seg_ahead); g_seg_nfar = 0; g_seg_done = sf; } }   // no memory for a few bytes: the old count-up
     }
     pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_mu);
 }
