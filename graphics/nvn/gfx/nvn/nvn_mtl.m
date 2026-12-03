@@ -134,6 +134,10 @@ extern int dm_gfx_session_stopping(void);
 static int g_nvn_deswz_gpu;
 static id<MTLCommandQueue> g_q;
 static id<MTL4CommandQueue> g_q4;
+// DM_NVN_XQ2 (Mac experiment, default off): NVN queues that never open a draw pass (a game's async compute) replay onto a second Metal 4 queue g_q4b, so their work can run
+//   beside the main queue's draw passes as on the console. NVN events between the two become shared-event signals / queue waits (xq2_*). g_xq_tgt: the queue the piece being
+//   replayed commits to (0 = g_q4, 1 = g_q4b); g_xev[i] counts queue i's commits (signalled after each one)
+static id g_q4b; static id<MTLSharedEvent> g_xev[2]; static uint64_t g_xev_n[2]; static int g_xq_tgt;
 // Metal 3 path (nvn_be.h, #277 D3-1): g_q3 does what g_q4 does on Metal 4 (submissions, upload batches, presents) and holds the same residency set; no Metal 4 object is made on this path.
 // The main command buffer's encoders are the old ones (D3-2 #278); the argument tables are DmTable3 (D3-3 #279, m3_table_apply)
 static int g_m3;
@@ -1056,9 +1060,17 @@ void mtl_init(void) {
         dispatch_queue_attr_t feedback_attr = s2a_qos_queue_attr(DISPATCH_QUEUE_SERIAL, S2A_QOS_MTL_FEEDBACK);
         g_feedback_q = dispatch_queue_create("dm.nvn.mtl4-feedback", feedback_attr);
         MTL4CommandQueueDescriptor *q4d = [MTL4CommandQueueDescriptor new]; q4d.feedbackQueue = g_feedback_q;
-        g_q4 = [g_dev newMTL4CommandQueueWithDescriptor:q4d error:&re];
-        if (!g_q4) MDIE("failed to create the MTL4CommandQueue");
-        [g_q4 addResidencySet:g_res];
+        const char *xe = NULL;
+#if TARGET_OS_OSX
+        xe = getenv("DM_NVN_XQ2"); if (xe && (!*xe || !strcmp(xe, "0"))) xe = NULL;   // DM_NVN_XQ2: a second queue of the same kind (g_q4b)
+#endif
+        for (int qi = 0; qi < (xe ? 2 : 1); qi++) {
+            id q = [g_dev newMTL4CommandQueueWithDescriptor:q4d error:&re];
+            if (!qi) { g_q4 = q; if (!g_q4) MDIE("failed to create the MTL4CommandQueue"); [g_q4 addResidencySet:g_res]; continue; }
+            g_q4b = q;
+            if (g_q4b) { [g_q4b addResidencySet:g_res]; g_xev[0] = [g_dev newSharedEvent]; g_xev[1] = [g_dev newSharedEvent]; MLOG("DM_NVN_XQ2=%s: compute-only NVN queues replay onto a second Metal queue", xe); }
+            else MLOG("【红】 DM_NVN_XQ2: the second Metal queue could not be made: off");
+        }
         g_alloc_n = 3;
         for (int i = 0; i < 3; i++) {
             MTL4CommandAllocatorDescriptor *ad = [MTL4CommandAllocatorDescriptor new];
@@ -2054,6 +2066,7 @@ static uint64_t g_alloc_fence[ALLOC_MAX]; static uint64_t g_alloc_waits, g_alloc
 // ALLOC_SHARE bounds an allocator's memory while no frame ends (a loading screen): after that many submissions the next takes another. Ported from nxnative (MIT)
 static uint64_t g_alloc_frame, g_alloc_shared, g_alloc_shares; static int g_alloc_used;   // the current allocator: the frame it was taken in, the submissions it has served since its reset; submissions that shared one so far
 int nvn_be_wait(uint64_t fence, uint64_t timeout_ns);
+static int nvn_be_wait_ex(uint64_t fence, uint64_t timeout_ns, int strict);
 static void up_flush(void);
 // The upload batch belongs only to the submit thread (the thread that called nvn_be_sub_begin): the batch's encoder cannot be used across threads. Every entry point asserts current thread == submit thread,
 // and on mismatch prints the stack and aborts on the spot - so that 'another thread touched the batch' is exposed deterministically on Mac too, not by timing (real iOS device stuck at the main menu: the present thread flushed the submit thread's batch via q_cb).
@@ -2133,7 +2146,7 @@ void nvn_be_sub_begin(void) {
         if (alloc_i < 0 && g_alloc_n < ALLOC_MAX) { NSError *ae = nil; MTL4CommandAllocatorDescriptor *ad = [MTL4CommandAllocatorDescriptor new];
             g_alloc4[g_alloc_n] = [g_dev newCommandAllocatorWithDescriptor:ad error:&ae]; if (!g_alloc4[g_alloc_n]) MDIE("failed to create a new MTL4CommandAllocator: %s", ae.localizedDescription.UTF8String);
             alloc_i = g_alloc_n++; g_alloc_grown++; }
-        if (alloc_i < 0) { alloc_i = 0; for (int i = 1; i < g_alloc_n; i++) if (g_alloc_fence[i] < g_alloc_fence[alloc_i]) alloc_i = i; g_alloc_waits++; nvn_be_wait(g_alloc_fence[alloc_i], UINT64_MAX); }
+        if (alloc_i < 0) { alloc_i = 0; for (int i = 1; i < g_alloc_n; i++) if (g_alloc_fence[i] < g_alloc_fence[alloc_i]) alloc_i = i; g_alloc_waits++; nvn_be_wait_ex(g_alloc_fence[alloc_i], UINT64_MAX, 1); }   // strict: an allocator shared in a frame can hold an earlier main command buffer than its last (second-queue) fence, DM_NVN_XQ2
         g_alloc_cur = alloc_i;
         if (alloc_share) { g_alloc_shared++; g_alloc_shares++; }
         else { [g_alloc4[alloc_i] reset]; g_alloc_frame = alloc_frame; g_alloc_shared = 1; g_alloc_used = 1; }
@@ -3485,6 +3498,48 @@ static uint64_t rchk_verify(void) {
     free(ks); free(vs); CFRelease(seen);
     g_rchk_bad += bad; return bad;
 }
+// ---------- DM_NVN_XQ2 (Mac experiment, default off): compute-only NVN queues on a second Metal queue ----------
+// On the console the game's async-compute queue runs beside the graphics queue; the host replayed every NVN queue onto g_q4 with a full barrier around each compute encoder,
+//   so that work ran strictly between draw passes (an action game: 88 + 16 dispatches, 3.2 ms a frame, behind 1.9 ms of draw passes it only waits on at the frame start).
+// Routing: an NVN queue whose first 600 pieces opened no draw pass replays onto g_q4b (xq2_route). Ordering between the two Metal queues follows the NVN events:
+//   ① every commit of queue i signals g_xev[i] with the next value (xq2_post_commit), so "everything queue i encoded so far" is one value;
+//   ② an NVN signal records which queue and value carry it (xq2_signal; a signal another queue has waited on before also cuts the command buffer there, so the value covers
+//      only the work before it); ③ an NVN wait whose signal came from the other queue becomes a queue-level wait for that value (xq2_wait_now), after a cut so that the
+//      work before the wait does not wait too; ④ an upload batch committed on g_q4 during a second-queue piece is waited for by that piece (g_xevu);
+//   ⑤ each second-queue piece's end makes g_q4 wait for it before its fence signal, so g_ev / fences keep their meaning; fence completion stays in order (xq2_done).
+static id<MTLSharedEvent> g_xevu; static uint64_t g_xevu_n, g_xq2_need_up, g_xq2_waited_up;
+static uint64_t g_xq2_waited[2];   // the other queue's highest event value queue i waits for already
+static uint64_t g_xq2_pieces, g_xq2_cuts, g_xq2_nocut, g_xq2_qwaits, g_xq2_upwaits;
+typedef struct { volatile uint32_t *a; uint8_t qi, pending, learned; uint64_t v; } xq2_rel;   // an NVN event: the queue and value of its last signal (pending: at that queue's next commit)
+enum { XQ2_REL = 128 };
+static xq2_rel g_xq2_rel[XQ2_REL]; static int g_xq2_nrel;
+static uint64_t g_xq2_dring[32];   // second-queue fences completed ahead of the main queue's (xq2_done)
+static int xq2_on(void) { return g_q4b && !g_m3; }   // g_q4b exists only with DM_NVN_XQ2 set (mtl_init, Mac only)
+static xq2_rel *xq2_rel_get(volatile uint32_t *a, int add) {
+    for (int i = 0; i < g_xq2_nrel; i++) if (g_xq2_rel[i].a == a) return &g_xq2_rel[i];
+    if (!add || g_xq2_nrel == XQ2_REL) return NULL;
+    xq2_rel *r = &g_xq2_rel[g_xq2_nrel++]; memset(r, 0, sizeof *r); r->a = a; return r;
+}
+static void xq2_pre_commit(int qi) {   // a second-queue command buffer: the upload batches committed on g_q4 while it was encoded come first
+    if (!qi) return;
+    if (!g_xevu) g_xevu = [g_dev newSharedEvent];
+    if (g_xq2_need_up > g_xq2_waited_up) { rec_qwait(g_xevu, g_xq2_need_up, 1); g_xq2_waited_up = g_xq2_need_up; g_xq2_upwaits++; }
+}
+static void xq2_post_commit(int qi) {   // queue qi committed a command buffer: signal its value and settle the NVN signals it carries
+    uint64_t v = ++g_xev_n[qi]; rec_signal_q(g_xev[qi], v, qi);
+    for (int i = 0; i < g_xq2_nrel; i++) if (g_xq2_rel[i].pending && g_xq2_rel[i].qi == qi) { g_xq2_rel[i].pending = 0; g_xq2_rel[i].v = v; }
+}
+static void xq2_up_committed(void) {   // an upload batch went to g_q4 during a second-queue piece (up_flush)
+    if (!g_xq_tgt || !xq2_on()) return;
+    if (!g_xevu) g_xevu = [g_dev newSharedEvent];
+    rec_signal_q(g_xevu, ++g_xevu_n, 0); g_xq2_need_up = g_xevu_n;
+}
+static void xq2_done(uint64_t fence, int q2) {   // under g_mu: a main fence completes everything before it (g_q4 waits for each second-queue piece); a second-queue one only once the main queue caught up
+    if (!q2) { if (fence > g_done) g_done = fence; }
+    else if (fence == g_done + 1) g_done = fence;
+    else if (fence > g_done) { int k = 0; while (k < 32 && g_xq2_dring[k]) k++; if (k < 32) g_xq2_dring[k] = fence; }
+    for (int again = 1; again;) { again = 0; for (int k = 0; k < 32; k++) if (g_xq2_dring[k] && g_xq2_dring[k] <= g_done + 1) { if (g_xq2_dring[k] > g_done) g_done = g_xq2_dring[k]; g_xq2_dring[k] = 0; again = 1; } }
+}
 uint64_t nvn_be_sub_commit(void) {
     gpu_hang_inject();
     if (__builtin_expect(g_rchk > 0, 0)) rchk_verify();
@@ -3518,6 +3573,7 @@ uint64_t nvn_be_sub_commit(void) {
     uint64_t gpu_f = atomic_load(&g_cur_frame); double gpu_sub = gpu_tag_begin(gpu_f);
     NSString *cctx = @(cctx_snap());
     seg_clk *sc = g_sclk; uint32_t seg_last = g_seg; g_sclk = NULL;
+    int xq2c = g_xq_tgt && xq2_on();   // DM_NVN_XQ2: a second-queue piece
     fb_add(o, ^(id<MTL4CommitFeedback> cb) {
         gpu_tag_done(gpu_f, 0, gpu_sub, cb.GPUStartTime, cb.GPUEndTime);
         uint64_t c0 = 0, c1 = 0; if (seg_ts()) { c0 = gpu_s_guest_ns(cb.GPUStartTime); c1 = gpu_s_guest_ns(cb.GPUEndTime); }
@@ -3533,7 +3589,7 @@ uint64_t nvn_be_sub_commit(void) {
             else { uint64_t t = rep_ticks(&ops[i], sc, seg_last, c0, c1), rec[2] = {(ops[i].type == 0 || ops[i].type == 0x10) && !DM_GAME_RENDER_COND ? t : 0, t}; memcpy((void *)ops[i].addr, rec, sizeof rec); }   // render_cond: a timestamp report's counter field is 0, as on the GPU (see rc_value)
         }
         free(ops); seg_clk_put(sc);
-        pthread_mutex_lock(&g_mu); if (fence > g_done) g_done = fence; pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_mu);
+        pthread_mutex_lock(&g_mu); xq2_done(fence, xq2c); pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_mu);
         defer_drain();
     });
     void arena_commit(uint64_t fence); arena_commit(fence);
@@ -3543,7 +3599,10 @@ uint64_t nvn_be_sub_commit(void) {
     if (g_m3) { rec_commit_m3(g_cb, o, g_ev, fence, 1); rec_drain(); }   // the handlers and the signal go with the commit record; the encode thread makes them on the real buffer
     else {
         [g_cb endCommandBuffer];
+        if (xq2_on()) xq2_pre_commit(g_xq_tgt);
         rec_commit(g_cb, o);
+        if (xq2_on()) { xq2_post_commit(g_xq_tgt);
+            if (g_xq_tgt) { rec_qwait(g_xev[1], g_xev_n[1], 0); if (g_xev_n[1] > g_xq2_waited[0]) g_xq2_waited[0] = g_xev_n[1]; } }   // ⑤ g_q4 goes on after this piece
         rec_signal(g_ev, fence);
         rec_drain();
     }
@@ -3561,14 +3620,24 @@ int mtl_last_commit_error(void) { return atomic_load(&g_last_commit_error); }
 // 只读计数（单测按事件判、不量墙钟，t_nvn_nvrm）：此刻阻塞在 nvn_be_wait 里的线程数。不改行为
 static _Atomic int g_be_wait_blocked;
 int nvn_be_wait_blocked(void) { return atomic_load(&g_be_wait_blocked); }
-int nvn_be_wait(uint64_t fence, uint64_t timeout_ns) {
+// DM_NVN_XQ2: a second-queue fence may complete while an earlier main fence still stands (that main submission waits on a CPU-written event the game writes
+//   only after it saw this fence: the in-order g_done made both wait for the 1 s release). A sync the second-queue NVN queue fenced (NVN_FENCE_SOLO) is reached with its own
+//   work; every other fence means everything before it (strict): QueueFenceSync on the graphics queue took the global last fence, which can be a second-queue piece's, and the
+//   game, told its frame was done, rewrote data the main queue still read (foliage shadows and water flickered, 12-03)
+static int fence_reached_locked(uint64_t f, int strict) {
+    if (g_done >= f) return 1;
+    if (!strict) for (int k = 0; k < 32; k++) if (g_xq2_dring[k] == f) return 1;
+    return 0;
+}
+int nvn_be_wait(uint64_t fence, uint64_t timeout_ns) { return nvn_be_wait_ex(fence & ~NVN_FENCE_SOLO, timeout_ns, !(fence & NVN_FENCE_SOLO)); }   // only a second-queue sync fence is reached alone
+static int nvn_be_wait_ex(uint64_t fence, uint64_t timeout_ns, int strict) {
     struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl);
     uint64_t ns = (uint64_t)dl.tv_nsec + (timeout_ns > 3600000000000ull ? 3600000000000ull : timeout_ns);
     dl.tv_sec += ns / 1000000000ull; dl.tv_nsec = ns % 1000000000ull;
     pthread_mutex_lock(&g_mu);
-    int r = 0, blk = g_done < fence; if (blk) { pthread_mutex_unlock(&g_mu); DM_BLOCK_BEGIN(); pthread_mutex_lock(&g_mu); atomic_fetch_add(&g_be_wait_blocked, 1); }
-    while (g_done < fence && !dm_gfx_session_stopping()) if ((r = pthread_cond_timedwait(&g_cv, &g_mu, &dl))) break;
-    int ok = g_done >= fence;
+    int r = 0, blk = !fence_reached_locked(fence, strict); if (blk) { pthread_mutex_unlock(&g_mu); DM_BLOCK_BEGIN(); pthread_mutex_lock(&g_mu); atomic_fetch_add(&g_be_wait_blocked, 1); }
+    while (!fence_reached_locked(fence, strict) && !dm_gfx_session_stopping()) if ((r = pthread_cond_timedwait(&g_cv, &g_mu, &dl))) break;
+    int ok = fence_reached_locked(fence, strict);
     if (blk) atomic_fetch_sub(&g_be_wait_blocked, 1);
     pthread_mutex_unlock(&g_mu);
     if (blk) DM_BLOCK_END();
@@ -3588,6 +3657,7 @@ static void queue_wait_event(void *ev, uint64_t v) {   // the wait itself; the r
     os_unfair_lock_lock(&g_qw_mu); g_qw_ev = e; g_qw_v = v; g_qw_n++; g_qw_frame = atomic_load(&g_cur_frame); os_unfair_lock_unlock(&g_qw_mu);
     if (mtl_gpu_halted()) return;   // GPU 安全停后不再往队列放东西
     if (g_m3) { id<MTLCommandBuffer> cb = m3_cb(); [cb encodeWaitForEvent:e value:v]; [cb commit]; }
+    else if (g_q4b) rec_qwait(e, v, g_xq_tgt);   // DM_NVN_XQ2: in record order with the commits, on the piece's queue (put on the queue directly it went ahead of commits still being recorded that the other queue's work waits for: both queues stood until the 1 s release)
     else [g_q4 waitForEvent:e value:v];
 }
 void nvn_be_queue_wait_event(void *ev, uint64_t v) {
@@ -3621,7 +3691,7 @@ static void mtl_finish_gpu(void) {
     // ReadTexels may initialize a texture after replay has started. Publish
     // its deferred upload before waiting; only the submit thread owns it.
     if (on_sub_thread()) { up_flush(); rec_drain(); }
-    if (g_fence) nvn_be_wait(g_fence, UINT64_MAX);
+    if (g_fence) nvn_be_wait_ex(g_fence, UINT64_MAX, 1);
     up_wait_zero(&g_up_pending);
 }
 void mtl_present_flush(void);
@@ -3632,7 +3702,7 @@ void nvn_be_finish(void) { mtl_finish_gpu(); }
 // nvnQueueFinish 分两段（hle_nvn.c queue_finish）：持提交锁只做「冲掉本线程的上传批 + 记下要等的栅栏」，放锁后再等 GPU——
 //   等 GPU 期间别的线程照常提交（直连线 11-02 建议：FE 风花雪月加载线程每个资源 Finish 一次，持锁等会把渲染线程的提交全挡住）
 uint64_t nvn_be_finish_publish(void) { if (on_sub_thread()) { up_flush(); rec_drain(); } return g_fence; }
-void nvn_be_finish_wait(uint64_t fence) { if (fence) nvn_be_wait(fence, UINT64_MAX); up_wait_zero(&g_up_pending); }
+void nvn_be_finish_wait(uint64_t fence) { if (fence) nvn_be_wait_ex(fence, UINT64_MAX, 1); up_wait_zero(&g_up_pending); }
 static void present_drop_for_suspend(void);
 void nvn_be_drain(void) { if (mtl_gpu_halted()) { MLOG("GPU 安全停中：后台排空不再交 / 等 GPU"); return; } present_drop_for_suspend(); mtl_present_flush(); mtl_init(); id<MTLCommandBuffer> cb = q_cb(); cb_run(cb); mtl_finish_gpu(); }
 
@@ -5097,7 +5167,7 @@ static void up_flush(void) {
     }); }
     res_commit();
     if (g_m3) rec_commit_m3(cb, o, nil, 0, 0);
-    else { [cb endCommandBuffer]; rec_commit_upload(cb, o); }
+    else { [cb endCommandBuffer]; rec_commit_upload(cb, o); xq2_up_committed(); }
     g_up_cb = nil; g_up_block = nil; g_up_block_off = g_up_block_size = 0;   // the block and the kept staging are retired by the upload's completion above
     g_up_pblock = nil; g_up_pblock_off = 0;   // the next batch starts on its slot's parameter block
     [g_up_keep removeAllObjects]; g_up_keep_bytes = 0;
@@ -11772,7 +11842,25 @@ static uint64_t arena_cut(void) {   // sub_cut hands the segment to the GPU: its
     return sf;
 }
 static void sub_cut(void);   // hands the encoded part of the submission to the GPU (segmented submission, below)
-static void arena_seg_done(uint64_t sf) { pthread_mutex_lock(&g_mu); if (sf > g_seg_done) g_seg_done = sf; pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_mu); }
+// Segments complete in order on one Metal queue, so the highest finished number meant every one before it had finished. DM_NVN_XQ2 puts segments on two queues, which finish out of
+//   order: a second-queue segment finishing first marked the main queue's earlier segments done, and their scratch blocks (streamed uniforms, vertices) were handed out again while
+//   the main queue still read them (foliage and water flickered, 12-03). With the second queue g_seg_done only moves over a run of finished numbers; the ones finished ahead wait
+//   in a bit window (one queue: unchanged)
+enum { SEG_WIN = 8192 };
+static uint64_t g_seg_ahead[SEG_WIN / 64];
+static void arena_seg_done(uint64_t sf) {
+    pthread_mutex_lock(&g_mu);
+    if (!g_q4b) { if (sf > g_seg_done) g_seg_done = sf; }
+    else if (sf == g_seg_done + 1) {
+        g_seg_done = sf;
+        for (;;) { uint64_t n = g_seg_done + 1, b = n % SEG_WIN; if (!(g_seg_ahead[b / 64] >> (b % 64) & 1)) break; g_seg_ahead[b / 64] &= ~(1ull << (b % 64)); g_seg_done = n; }
+    } else if (sf > g_seg_done) {
+        if (sf - g_seg_done < SEG_WIN) { uint64_t b = sf % SEG_WIN; g_seg_ahead[b / 64] |= 1ull << (b % 64); }
+        else { static int n; if (!n++) MLOG("【红】 frame scratch: segment %llu finished %llu ahead of the oldest unfinished one; counted done up to it", (unsigned long long)sf, (unsigned long long)(sf - g_seg_done));
+               memset(g_seg_ahead, 0, sizeof g_seg_ahead); g_seg_done = sf; }
+    }
+    pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_mu);
+}
 // 停帧定位（mtl_wait_state_dump）：每段交给 GPU 时记下帧号 / 遍号 / 绘制数；最后一段完成的之后、已交未完成的那段，就是 GPU 走不出去的地方（DM_NVN_CUT 调小、DM_NVN_CUT_BUSY=0 切得更细）
 enum { SEG_INFO_N = 64 }; static struct { uint64_t sf, frame, pass, draw; } g_seg_info[SEG_INFO_N];
 static void seg_info_put(uint64_t sf, uint64_t frame, uint64_t pass, uint64_t draw) { unsigned i = (unsigned)(sf % SEG_INFO_N); g_seg_info[i].sf = sf; g_seg_info[i].frame = frame; g_seg_info[i].pass = pass; g_seg_info[i].draw = draw; }
@@ -22550,16 +22638,18 @@ static void ts_boundary(void) {   // the end of a segment and the start of the n
     if (!ts_on()) return;
     ts_clk(); if (g_sclk->nb <= SEG_CLK_N) g_sclk->b[g_sclk->nb++] = (uint16_t)ts_stamp();
 }
-static void sub_cut(void) {
+static void sub_cut_ex(int force);
+static void sub_cut(void) { sub_cut_ex(0); }
+static void sub_cut_ex(int force) {   // force: DM_NVN_XQ2's cut at an NVN signal / wait (xq2_cut), whatever the draw count or the GPU's load
     int n = cut_draws();
     if (!g_cb || g_enc) return;
     int scratch = g_arena_seg >= ARENA_CUT;   // the segment's frame scratch passed the bound (see NvArena): cut whatever the draw count, DM_NVN_CUT=0 included
-    if ((!g_cut_copy && !scratch && (n <= 0 || g_stat_draw - g_cut_draw0 < (uint64_t)n)) || g_hoist_n || g_defer_nact || g_defer_pend || g_fz.active || g_rt_merged) return;
+    if ((!force && !g_cut_copy && !scratch && (n <= 0 || g_stat_draw - g_cut_draw0 < (uint64_t)n)) || g_hoist_n || g_defer_nact || g_defer_pend || g_fz.active || g_rt_merged) return;
     // The cut is there so that the GPU does not sit idle while the host encodes. With earlier work still running a commit gains nothing and queues one more command buffer (upstream reference implementation, MIT: with buffers queued
     // behind running work the GPU waited 5-40 ms with the next one already committed). So it stays a boundary for the game's timestamps (ts_boundary), the commit left for when the GPU has run out.
     // A copy still commits, as its data must land, and so does a cut for frame scratch, whose blocks come back only when their segment completes. DM_NVN_CUT_BUSY=0: every cut commits
     static int busy = -1; if (busy < 0) { const char *e = getenv("DM_NVN_CUT_BUSY"); busy = !e || atoi(e) != 0; if (!busy) MLOG("DM_NVN_CUT_BUSY=0: every segment boundary commits, the GPU busy or not"); }
-    if (busy && !g_cut_copy && !scratch && (!seg_ts() || ts_on()) && atomic_load_explicit(&g_seg_inflight, memory_order_relaxed) > 0) {
+    if (!force && busy && !g_cut_copy && !scratch && (!seg_ts() || ts_on()) && atomic_load_explicit(&g_seg_inflight, memory_order_relaxed) > 0) {
         if (ts_on()) { ts_boundary(); g_seg++; }
         g_cut_busy++; g_cut_draw0 = g_stat_draw; return; }
     if (ts_on()) ts_boundary();
@@ -22589,12 +22679,112 @@ static void sub_cut(void) {
     if (g_m3) { rec_commit_m3(g_cb, o, nil, 0, 1); g_cb = rec_cb_new(); }
     else {
         [g_cb endCommandBuffer];
+        if (xq2_on()) xq2_pre_commit(g_xq_tgt);
         rec_commit(g_cb, o);
+        if (xq2_on()) xq2_post_commit(g_xq_tgt);
         g_cb = rec_cb_new();
         [g_cb beginCommandBufferWithAllocator:g_alloc4[g_alloc_cur]];   // one allocator encodes several command buffers in sequence; it is reset only once its fence (the last segment) has passed, when a later submission starts
     }
     g_cut_draw0 = g_stat_draw;
     if (!g_cuts++) MLOG("segmented submission: first segment submitted at frame %llu pass %llu", (unsigned long long)f, (unsigned long long)g_stat_pass);
+}
+
+// DM_NVN_XQ2 (see xq2_on): cut the command buffer being encoded here, on its queue (lands what waits: clears, the open pass, deferred uniform updates). 0 = could not
+static int xq2_cut(void) {
+    if (!g_cb || g_hoist_n || g_defer_nact || g_defer_pend || g_fz.active || g_rt_merged || geo_run_active()) { g_xq2_nocut++; return 0; }
+    lc_land(); rp_flush(); ubd_land(); rp_end();
+    if (g_enc) { g_xq2_nocut++; return 0; }
+    uint64_t c0 = g_cuts; sub_cut_ex(1);
+    if (g_cuts == c0) { g_xq2_nocut++; return 0; }
+    g_xq2_cuts++; return 1;
+}
+static void *g_xq2_curq;   // the NVN queue of the piece being replayed (xq_piece)
+static int g_xq2_routing;   // a queue goes to g_q4b at the moment (signals another queue waited on cut only then)
+// ② an NVN signal: which queue and value carry it
+static void xq2_signal(volatile uint32_t *a) {
+    xq2_rel *r = xq2_rel_get(a, 1); if (!r) return;
+    int qi = g_xq_tgt;
+    if (r->learned && g_xq2_routing && xq2_cut()) { r->qi = (uint8_t)qi; r->pending = 0; r->v = g_xev_n[qi]; return; }
+    r->qi = (uint8_t)qi; r->pending = 1;   // the work up to here is in this queue's next commit
+}
+// ③ an NVN wait: on the other queue's signal → a queue-level wait for its value. at_begin: at the start of a piece (a wait that parked the queue), nothing encoded to cut
+static void xq2_wait_now(volatile uint32_t *a, int at_begin) {
+    xq2_rel *r = xq2_rel_get(a, 0); if (!r) return;
+    int qi = g_xq_tgt; if (r->qi == qi) return;
+    r->learned = 1;
+    uint64_t v = r->pending ? g_xev_n[r->qi] + 1 : r->v;   // pending: the other queue's next commit carries it (only main commits count g_xev[0]; uploads have g_xevu)
+    if (v <= g_xq2_waited[qi]) return;
+    if (!at_begin) xq2_cut();
+    rec_qwait(g_xev[r->qi], v, qi); g_xq2_waited[qi] = v; g_xq2_qwaits++;
+}
+typedef struct { void *q; uint64_t pieces, pass_pieces, disp; volatile uint32_t *pend; } xq2_qs;
+// Only one NVN queue goes to g_q4b: the compute-only queue with the most dispatches (the game's async compute). Several NVN queues on the one second Metal queue wait for each
+//   other where the console's do not: a small queue's wait for an event the game's CPU writes (a ticket, ev_wait) held the async-compute work behind it, the main queue waits for
+//   that work (⑤), the game waited for the main queue before writing the event — 1 s until the ticket's forced release, which then ran that queue's work before its data (12-03:
+//   about 120 one-second frames per run and flickering foliage shadows with every compute-only queue routed; none with only the async-compute one). The others stay on g_q4
+static void *g_xq2_pick;
+static xq2_qs g_xq2_qs[8]; static int g_xq2_nqs;
+static xq2_qs *xq2_qs_get(void *q) {
+    for (int i = 0; i < g_xq2_nqs; i++) if (g_xq2_qs[i].q == q) return &g_xq2_qs[i];
+    if (g_xq2_nqs == 8) return NULL;
+    xq2_qs *e = &g_xq2_qs[g_xq2_nqs++]; memset(e, 0, sizeof *e); e->q = q; return e;
+}
+// Which Metal queue a piece of NVN queue q goes to (set before nvn_be_sub_begin)
+static int xq2_route(void *q) {
+    if (!xq2_on()) return 0;
+    xq2_qs *e = xq2_qs_get(q); if (!e || e->pieces < 600 || e->pass_pieces) return 0;
+    if (!g_xq2_pick) { xq2_qs *best = NULL;
+        for (int i = 0; i < g_xq2_nqs; i++) { xq2_qs *c = &g_xq2_qs[i]; if (c->pieces >= 600 && !c->pass_pieces && c->disp && (!best || c->disp > best->disp)) best = c; }
+        if (best) { g_xq2_pick = best->q; MLOG("DM_NVN_XQ2: NVN queue %p (%llu dispatches in %llu pieces so far) goes to the second Metal queue; the other queues stay on the main one", best->q,
+                                              (unsigned long long)best->disp, (unsigned long long)best->pieces); } }
+    if (q != g_xq2_pick) return 0;
+    static int once; if (!once++) MLOG("DM_NVN_XQ2: first piece on the second Metal queue (NVN queue %p, frame %llu)", q, (unsigned long long)atomic_load(&g_cur_frame));
+    return 1;
+}
+static void xq2_report(uint64_t frame);
+static void xq2_apply_sync_wait(void *q);
+static void xq2_piece_begin(void *q) {   // after nvn_be_sub_begin: the wait that parked this queue
+    if (!xq2_on()) return;
+    g_xq2_routing = 0; for (int i = 0; i < g_xq2_nqs; i++) if (g_xq2_qs[i].q == g_xq2_pick && !g_xq2_qs[i].pass_pieces) g_xq2_routing = 1;
+    { static uint64_t last; uint64_t f = atomic_load(&g_cur_frame); if (f / 3000 != last / 3000) { last = f; xq2_report(f); } }
+    xq2_qs *e = xq2_qs_get(q); if (!e) return;
+    if (g_xq_tgt) g_xq2_pieces++;
+    if (e->pend) { volatile uint32_t *a = e->pend; e->pend = NULL; xq2_wait_now(a, 1); }
+    xq2_apply_sync_wait(q);
+}
+static void xq2_piece_end(void *q, int passes, uint32_t disp) { if (!xq2_on()) return; xq2_qs *e = xq2_qs_get(q); if (e) { e->pieces++; e->disp += disp; if (passes) e->pass_pieces++; } }
+// Per NVN queue: the fence of its last piece and whether that piece went to g_q4b (nvn_be_queue_fence), and the QueueWaitSync fence its next pieces wait for
+typedef struct { void *q; uint64_t last, wait, waited; int last_q2; } xq2_qf;
+static xq2_qf g_xq2_qf[8]; static int g_xq2_nqf; static uint64_t g_xq2_syncwaits, g_xq2_syncwaits_q2;
+static xq2_qf *xq2_qf_get(void *q) {
+    for (int i = 0; i < g_xq2_nqf; i++) if (g_xq2_qf[i].q == q) return &g_xq2_qf[i];
+    if (g_xq2_nqf == 8) return NULL;
+    xq2_qf *e = &g_xq2_qf[g_xq2_nqf++]; memset(e, 0, sizeof *e); e->q = q; return e;
+}
+static void xq2_piece_fence(void *q, uint64_t fence, int q2) { if (!xq2_on()) return; xq2_qf *e = xq2_qf_get(q); if (e) { e->last = fence; e->last_q2 = q2; } }
+uint64_t nvn_be_queue_fence(void *q) {
+    if (!xq2_on()) return g_fence;
+    xq2_qf *e = xq2_qf_get(q);
+    return e && e->last_q2 ? e->last | NVN_FENCE_SOLO : g_fence;   // a second-queue NVN queue: its own last piece
+}
+void nvn_be_xq2_queue_wait_sync(void *q, uint64_t fence) {   // under the submit lock (hle_nvn.c QueueWaitSync)
+    if (!xq2_on() || !fence || (fence & NVN_FENCE_SOLO)) return;   // a second-queue sync: the main queue waits for every second-queue piece (⑤); the second queue runs in order
+    xq2_qf *e = xq2_qf_get(q); if (e && fence > e->wait) e->wait = fence;
+    g_xq2_syncwaits++;
+}
+static void xq2_apply_sync_wait(void *q) {   // xq2_piece_begin: a second-queue piece of a queue that QueueWaitSync'ed a main fence waits for it (g_ev = the fences completed in order)
+    xq2_qf *e = xq2_qf_get(q); if (!e || !e->wait || e->wait <= e->waited) return;
+    if (g_xq_tgt) { if (g_ev.signaledValue < e->wait) rec_qwait(g_ev, e->wait, 1); g_xq2_syncwaits_q2++; }
+    e->waited = e->wait;
+}
+static void xq2_parked(void *q, volatile uint32_t *a) { if (!xq2_on()) return; xq2_qs *e = xq2_qs_get(q); if (e) e->pend = a; }
+static uint64_t g_xq2_prev[6];
+static void xq2_report(uint64_t frame) {   // once a summary window (hle_nvn.c power line → nvn_be_res_stats is not ours: printed from xq_piece every 3000 pieces)
+    if (!xq2_on()) return;
+    MLOG("DM_NVN_XQ2 up to frame %llu: second-queue pieces %llu, cuts %llu (not possible %llu), queue waits %llu, upload waits %llu; queues %d; QueueWaitSync %llu (put on the second queue %llu)",
+         (unsigned long long)frame, (unsigned long long)(g_xq2_pieces - g_xq2_prev[0]), (unsigned long long)(g_xq2_cuts - g_xq2_prev[1]), (unsigned long long)(g_xq2_nocut - g_xq2_prev[2]),
+         (unsigned long long)(g_xq2_qwaits - g_xq2_prev[3]), (unsigned long long)(g_xq2_upwaits - g_xq2_prev[4]), g_xq2_nqs, (unsigned long long)g_xq2_syncwaits, (unsigned long long)g_xq2_syncwaits_q2);
+    g_xq2_prev[0] = g_xq2_pieces; g_xq2_prev[1] = g_xq2_cuts; g_xq2_prev[2] = g_xq2_nocut; g_xq2_prev[3] = g_xq2_qwaits; g_xq2_prev[4] = g_xq2_upwaits;
 }
 // 遍内切段（11-07 Switch2 线时之笛 GPU 空等）：sub_cut 只在两遍之间被调，一遍画得再多也要整遍编完才交出去。时之笛主遍一遍 800–1200 笔，
 //   宿主编它的几毫秒里 GPU 已把前面的活跑完、干等（Duo 诊断局 v80n_d_n1b，DM_NVN_GPUPROF 8500–10500：帧内空等 5.2 ms/帧，其中 1.6 ms 就在装着主遍的那段命令缓冲提交之前，单帧最多 3.6 ms）。
@@ -22920,11 +23110,12 @@ void nvn_be_exec(const uint8_t *p) {
                 g_binst_epoch++;
                 if (m & NVN_EV_WAIT) { PD("Y wait_event cmd=%p dst=%p mode=%u value=%u now=%u", p, val, m & ~NVN_EV_WAIT, v, val ? *val : 0);   // nvnCommandBufferWaitEvent（同一记录，见 ev_wait）
                     g_dsp_game_bar = 1;
-                    if (ev_wait(val, m & ~NVN_EV_WAIT, v, p + h.size)) { PD("Y parked at the wait (cross-queue order)"); xq_unwind_push(p + h.size); g_exec_cur = NULL;
+                    if (ev_wait(val, m & ~NVN_EV_WAIT, v, p + h.size)) { PD("Y parked at the wait (cross-queue order)"); xq2_parked(g_xq2_curq, val); xq_unwind_push(p + h.size); g_exec_cur = NULL;
                         while (g_ret_n > base) xq_unwind_push(g_cstk_ret[--g_ret_n]);   // 各层调用方续点，里到外（同原先递归逐层返回）
                         return; }
+                    if (xq2_on()) xq2_wait_now(val, 0);
                     break; }
-                PD("Y signal_event cmd=%p dst=%p mode=%u value=%u", p, val, m, v); mtl_sub_event(val, m, v); break; }
+                PD("Y signal_event cmd=%p dst=%p mode=%u value=%u", p, val, m, v); mtl_sub_event(val, m, v); if (xq2_on()) xq2_signal(val); break; }
             case OP_REPORT_COUNTER: { uint64_t t, ad; memcpy(&t, a, 8); memcpy(&ad, (const uint8_t *)a + 8, 8); g_cnt_report[t & 31]++;
                 PD("Q report type=%llu cmd=%p dst=%#llx", (unsigned long long)t, p, (unsigned long long)ad);
                 if (DM_GAME_RENDER_COND) rc_note(ad, t == 0 || t == 0x10 ? 1 : 2);
@@ -22942,7 +23133,7 @@ void nvn_be_exec(const uint8_t *p) {
                 if (s && sync_ext(s, &ev, &v)) queue_wait_event(ev, v);
                 g_pkg_epoch++; g_dsp_game_bar = 1;   // what the other queue wrote before its fence is visible after the wait: packaged textures are checked again
                 PD("Y wait_sync cmd=%p sync=%p", p, (const void *)s); break; }
-            case OP_FENCE_SYNC: { sync_t *s; memcpy(&s, a, 8); uint64_t fv = g_fence + 1; sync_publish(s, fv);   // the fence value this submission (segment) commits with
+            case OP_FENCE_SYNC: { sync_t *s; memcpy(&s, a, 8); uint64_t fv = g_fence + 1; sync_publish(s, g_xq_tgt && xq2_on() ? fv | NVN_FENCE_SOLO : fv);   // the fence value this submission (segment) commits with
                 PD("Y fence_sync cmd=%p sync=%p fence=%llu", p, (void *)s, (unsigned long long)fv); break; }
             case OP_RESET_COUNTER: { uint64_t t; memcpy(&t, a, 8); g_cnt_reset[t & 31]++; PD("Q reset type=%llu cmd=%p", (unsigned long long)t, p);
                 if (t == NVN_COUNTER_TYPE_SAMPLES_PASSED) {

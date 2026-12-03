@@ -371,6 +371,8 @@ int nvn_be_xq_fence(void *q, void *s) { (void)q; (void)s; return 0; }
 int nvn_be_xq_owed(const void *s, void **q) { (void)s; (void)q; return 0; }
 int nvn_be_xq_owed_wait(const void *s, uint64_t ns) { (void)s; (void)ns; return 1; }
 void nvn_be_xq_wait_queue(void *q, void *owner) { (void)q; (void)owner; }
+uint64_t nvn_be_queue_fence(void *q) { (void)q; return nvn_be_last_fence(); }   // 只有一条队列
+void nvn_be_xq2_queue_wait_sync(void *q, uint64_t fence) { (void)q; (void)fence; }
 
 // ---------- 等完成 ----------
 void nvn_be_finish(void) { uint64_t f = nvn_be_last_fence(); if (f) nvn_be_wait(f, 5000000000ull); }

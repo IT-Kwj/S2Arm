@@ -152,7 +152,8 @@ static void xq_publish_owed(xq_t *e, uint64_t fence) {
 // One piece: replay streams h[0..n) of queue q as a submission; returns 1 if it parked (the rest is in q's entry)
 static int xq_piece(void *q, const uint64_t *h, int n, const void *state) {
     nvn_hle_queue_enter(q);
-    nvn_be_sub_begin(); nvn_hle_piece_begun(); xq_state_deactivate(); if (state) xq_state_load(state);
+    g_xq_tgt = xq2_route(q); g_xq2_curq = q; uint64_t xq2_p0 = g_stat_pass; uint32_t xq2_d0 = g_gp_disp;   // DM_NVN_XQ2 (nvn_mtl.m)
+    nvn_be_sub_begin(); xq2_piece_begin(q); nvn_hle_piece_begun(); xq_state_deactivate(); if (state) xq_state_load(state);
     nvn_be_sub_index(h, n);
     g_xq_cur = q; g_xq_unwind = 0; g_xq_nuc = 0; g_xq_ucover = 0;
     int i = 0;
@@ -160,9 +161,10 @@ static int xq_piece(void *q, const uint64_t *h, int n, const void *state) {
     nvn_be_exec_rest(NULL, 0); g_xq_cur = NULL;
     void *st = g_xq_unwind ? xq_state_save() : NULL;
     uint64_t fence = nvn_be_sub_commit();
+    xq2_piece_end(q, g_stat_pass != xq2_p0, g_gp_disp - xq2_d0); xq2_piece_fence(q, fence, g_xq_tgt); int xq2_solo = g_xq_tgt && xq2_on(); g_xq_tgt = 0;
     xq_state_deactivate();
     xq_t *e = xq_find(q);
-    if (!g_xq_unwind) { if (e) { xq_publish_owed(e, fence); if (!e->ncont && !e->parked) xq_drop(e); } return 0; }
+    if (!g_xq_unwind) { if (e) { xq_publish_owed(e, xq2_solo ? fence | NVN_FENCE_SOLO : fence); if (!e->ncont && !e->parked) xq_drop(e); } return 0; }
     g_xq_unwind = 0;
     if (g_xq_ucover) MDIE("cross-queue park: CALL nesting deeper than %d", XQ_UNWIND_MAX);
     if (!e) { if (g_nxq == XQ_MAX) MDIE("cross-queue park: more than %d queues", XQ_MAX); pthread_mutex_lock(&g_xq_mu); e = &g_xq[g_nxq++]; memset(e, 0, sizeof *e); e->q = q; pthread_mutex_unlock(&g_xq_mu); }
@@ -186,7 +188,7 @@ static void xq_run(xq_t *e, int force) {
     e->cont = NULL; e->ncont = e->ccap = 0; e->state = NULL; e->parked = 0; e->nsig = e->sigall = 0;
     if (force) { g_xq_forced++; } else g_xq_resumes++;
     if (nc) { uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); g_xq_pieces++; xq_piece(q, c, nc, st); g_xq_piece_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0; }
-    else if ((e = xq_find(q)) && !e->parked) { xq_publish_owed(e, nvn_be_last_fence()); xq_drop(e); }
+    else if ((e = xq_find(q)) && !e->parked) { xq_publish_owed(e, nvn_be_queue_fence(q)); xq_drop(e); }
     free(c); xq_state_free(st);
 }
 static void xq_drain_ready(void) {

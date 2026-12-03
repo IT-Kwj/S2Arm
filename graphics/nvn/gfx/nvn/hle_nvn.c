@@ -1734,7 +1734,7 @@ NVN(nvnSyncSetDebugLabel, void, NVNsync *s, const char *l) { (void)s; (void)l; }
 static void xq_lock(void), xq_unlock(void);   // 提交锁 g_sub_mu（定义在 nvnQueueSubmitCommands 前）
 // 这条队列有停在跨队列等待上的工作（nvn_mtl.m nvn_xqueue.inc）时，栅栏要等那部分回放提交后才算：欠着，由后端回放那部分时发布
 NVN(nvnQueueFenceSync, void, NVNqueue *q, NVNsync *s, NVNsyncCondition c, int f) {
-    (void)c; (void)f; xq_lock(); int owed = nvn_be_xq_fence(q, s); if (!owed) sync_publish((sync_t *)s, nvn_be_last_fence()); xq_unlock();
+    (void)c; (void)f; xq_lock(); int owed = nvn_be_xq_fence(q, s); if (!owed) sync_publish((sync_t *)s, nvn_be_queue_fence(q)); xq_unlock();
 }
 // A sync object that was never fenced waits until timeout, as on a real device; a fenced one is released only after the GPU has actually completed up to that fence value
 // A GPU-side wait on a sync: the host has a single Metal queue that executes submissions in order, so commands before the fence are always done first and nothing needs waiting. A sync not fenced yet (fenced later by another thread) is not waited for here; logged once
@@ -1751,6 +1751,7 @@ NVN(nvnQueueWaitSync, NVNboolean, NVNqueue *q, const NVNsync *s) {
         return 0;
     }
     { void *owner = NULL; if (nvn_be_xq_owed(s, &owner)) { xq_lock(); nvn_be_xq_wait_queue(q, owner); xq_unlock(); } }   // 等别的队列欠着的栅栏：这条队列之后的提交排在那条队列停住的工作后面
+    { uint64_t fv = 0; if (sync_published((const sync_t *)s, &fv) && fv) { xq_lock(); nvn_be_xq2_queue_wait_sync(q, fv); xq_unlock(); } }   // two Metal queues (DM_NVN_XQ2): a real GPU wait
     sync_ext_queue_wait((const sync_t *)s); return 1;
 }
 // ZCull data: the host does no ZCull, so there is nothing to save / restore
@@ -3007,7 +3008,7 @@ static int sync_ext_wait(const sync_t *s, uint64_t timeout, int *is_ext) {
 NVN_NOPROTO(nvnSyncCreateGLSync, NVNboolean, const NVNsync *s, uint64_t *gl) {
     uint64_t fence; void *ev; uint64_t v;
     if (!s || !gl || !sync_published((const sync_t *)s, &fence)) { static int n; if (n++ < 4) LOG("【红】 nvnSyncCreateGLSync: the sync object has no fence yet; no GL sync created"); return 0; }
-    if (!sync_ext((const sync_t *)s, &ev, &v)) { ev = nvn_be_fence_event(); v = fence; }
+    if (!sync_ext((const sync_t *)s, &ev, &v)) { ev = nvn_be_fence_event(); v = fence & ~NVN_FENCE_SOLO; }
     uint64_t h = gl_sync_from_event(ev, v); if (!h) return 0;
     *gl = h; return 1;
 }
