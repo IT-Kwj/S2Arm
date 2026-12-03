@@ -22734,6 +22734,9 @@ typedef struct { void *q; uint64_t pieces, pass_pieces, disp; volatile uint32_t 
 //   that work (⑤), the game waited for the main queue before writing the event — 1 s until the ticket's forced release, which then ran that queue's work before its data (12-03:
 //   about 120 one-second frames per run and flickering foliage shadows with every compute-only queue routed; none with only the async-compute one). The others stay on g_q4
 static void *g_xq2_pick;
+// TEMP (measurement only, not for merge): DM_NVN_XQ2_ALT=N routes to the second queue only in odd N-frame windows
+static int xq2_alt_off(void) { static int n = -1; if (n < 0) { const char *e = getenv("DM_NVN_XQ2_ALT"); n = e ? atoi(e) : 0; if (n) MLOG("DM_NVN_XQ2_ALT=%d: second queue only in odd %d-frame windows (A/B in one run)", n, n); }
+    return n > 0 && !((atomic_load(&g_cur_frame) / (uint64_t)n) & 1); }
 static xq2_qs g_xq2_qs[8]; static int g_xq2_nqs;
 static xq2_qs *xq2_qs_get(void *q) {
     for (int i = 0; i < g_xq2_nqs; i++) if (g_xq2_qs[i].q == q) return &g_xq2_qs[i];
@@ -22749,6 +22752,7 @@ static int xq2_route(void *q) {
         if (best) { g_xq2_pick = best->q; MLOG("DM_NVN_XQ2: NVN queue %p (%llu dispatches in %llu pieces so far) goes to the second Metal queue; the other queues stay on the main one", best->q,
                                               (unsigned long long)best->disp, (unsigned long long)best->pieces); } }
     if (q != g_xq2_pick) return 0;
+    if (xq2_alt_off()) return 0;
     static int once; if (!once++) MLOG("DM_NVN_XQ2: first piece on the second Metal queue (NVN queue %p, frame %llu)", q, (unsigned long long)atomic_load(&g_cur_frame));
     return 1;
 }
@@ -22757,6 +22761,7 @@ static void xq2_apply_sync_wait(void *q);
 static void xq2_piece_begin(void *q) {   // after nvn_be_sub_begin: the wait that parked this queue
     if (!xq2_on()) return;
     g_xq2_routing = 0; for (int i = 0; i < g_xq2_nqs; i++) if (g_xq2_qs[i].q == g_xq2_pick && !g_xq2_qs[i].pass_pieces) g_xq2_routing = 1;
+    if (xq2_alt_off()) g_xq2_routing = 0;
     { static uint64_t last; uint64_t f = atomic_load(&g_cur_frame); if (f / 3000 != last / 3000) { last = f; xq2_report(f); } }
     xq2_qs *e = xq2_qs_get(q); if (!e) return;
     if (g_xq_tgt) g_xq2_pieces++;
