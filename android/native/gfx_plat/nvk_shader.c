@@ -42,6 +42,7 @@
 #include "nvn/nvn_vk_cold_asset.h"
 #include "nvn/nvn_vk_cold_guard.h"
 #include "nvn/nvn_vk_prog_warm.h"   // 跨会话程序清单（note / stats；build 与 quiesce 在本文件实现）
+#include "tensor_rules.h"   // 张量核超分网络的识别（rp_shader_cs_tensor；两端共用）
 #include <pthread.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -115,6 +116,7 @@ static int shader_compile_admit(void) {
 struct warm_rep_key { void *sh[RP_PROG_STAGES]; struct nvk_warm_draw draw; };
 struct lp_prepared;
 struct entry { struct rp_prog prog; struct nvk_warm_draw draw; struct lp_prepared *prepared; int failed; int warm; int warm_hit; uint8_t nowindow_seed; uint8_t nowindow_reused; uint8_t numeric_checked; struct s2a_frag_outputs outputs; uint8_t outputs_unknown; uint8_t fact_ok; uint32_t fact_mask[4]; uint8_t res_ok; uint8_t res_key[32]; uint8_t seen; };   // res_key：这份程序的结果合并比对键（结果摘要 / 负载长度 / 阶段数 / c1 的 SHA-256，见 alias_key_hash；结果合并 #1355）；seen：rp_shader_reset 按「同一 entry 只释放一次」去重时的临时标记   // fact_*：结果字节里读出的「编译器实际读了哪些绑定事实」（nvk_shader_fact_cache.h），work_run 里算好，发布后由提交线程入表   // warm：预热带发布；warm_hit：已被真实 draw 采用过一次（验收计数口径）
+static nvn_hmap g_refl = {.klen = 32};    // 只要反射取到的计算程序（rp_shader_reflect_compute）：内容身份 → struct entry *（只有绑定、sh 为空）。只提交线程读写，rp_shader_reset 放
 static nvn_hmap g_progs = {.klen = 32};   // 内容身份（SHA-256）→ struct entry *。结果合并后，同一份结果的多个身份指向同一个 entry（拥有者只有一个，见 rp_shader_reset）
 // 结果合并（#1355）：比对键（见 alias_key_hash：缓存文件头里的结果摘要 + 负载长度 + 阶段数 + c1）→ struct entry *（只借用；g_progs_mu 下读写；整表随 rp_shader_reset 清）。
 // 同一份编译结果的不同身份共用一个 entry（一份着色器句柄，管线缓存按句柄比，所以管线也合并）。缺省打开；debug.s2a.nvk_alias=0 关闭（只有调试包读，出包版恒走缺省）。
@@ -3480,6 +3482,9 @@ static int resolve_slow(const struct rp_shader_req *q, const struct rp_prog **ou
 }
 
 // ---------- 计算程序 ----------
+// 只要绑定反射（rp_shader_reflect_compute，张量核超分网络顶替）：置位期间 build_compute 只解析绑定、不装着色器，resolve_compute_slow 只取在手的结果字节（离线库 / 跨局缓存 / 出包预编库）、
+//   不现编、不发布进 g_progs（同 iOS nvn_mtl.m t_refl_only）。只在提交线程上置位
+static _Thread_local int t_cs_refl;
 // 输入的构造与身份用旧层留下的零件（nvn_vk_compute_request.c：只做输入，不碰设备），结果解析用 nvn_vk_program_parse_compute。
 // 存储缓冲三种来源：NVN 存储槽（SBUFP）、别名某个用户 UBO 槽的本体（map 2 / UBOP）、
 // 用户 UBO 里 8 字节裸指针（map 3 / UBOA，带字节偏移）。图像、间接派发：记账、取不到。
@@ -3548,7 +3553,7 @@ static struct entry *build_compute(const uint8_t *bytes, size_t len, const struc
         e->prog.nent[0]++;
     }
     if (!e->failed && !cp.stage.present) { red1("stage_missing_in_result", "cs"); e->failed = 1; }
-    if (!e->failed) {
+    if (!e->failed && !t_cs_refl) {   // 只要反射时不装着色器（t_cs_refl）
         nvn_gpu_layout L = {0}; L.ent = e->prog.ent[0]; L.nent = e->prog.nent[0]; L.support_bytes = cp.support_bytes; L.id_src = "s2a-direct-program-v1";
         nvn_gpu_shader_src ss = {0}; ss.stage = NVN_GPU_SH_CS; ss.kind = NVN_GPU_BLOB_SPIRV; ss.blob = cp.stage.spirv; ss.bytes = cp.stage.spirv_bytes; ss.entry = "main"; ss.layout = &L;
         ss.precompiled = (uint8_t)lib;
@@ -3708,6 +3713,7 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
     struct entry *e = progs_get_locked(rq.identity);
     if (e && e->prog.lib_bad) e = NULL;   // 绑定核对拒收的出库版：不落命中，下去取现编
     pthread_mutex_unlock(&g_progs_mu);
+    if (!e && t_cs_refl && (e = (struct entry *)nvn_hm_get(&g_refl, rq.identity))) { nvk_compute_request_release(&rq); *out = &e->prog; return 0; }   // 只要反射：取过的
     if (!e) {
         if (g_texpool_diag) g_pool_programs++;
         uint8_t *bytes = NULL; size_t len = 0;
@@ -3726,6 +3732,7 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
             if (lpe && !lpe->failed) { lpe->prog.lib_sourced = 1; libpack_note_hit(rq.identity, "cs", unaligned ? LIBPACK_SSBO_WINDOW : LIBPACK_ALIGNED); }
             else { entry_free(lpe); lpe = NULL; libpack_mark_bad(rq.identity, rp_S.skey[5]); }
         }
+        if (!bytes && !lpe && t_cs_refl) { nvk_compute_request_release(&rq); return -1; }   // 只要反射：在手的来源里没有，不现编
         if (!bytes && !lpe) {
             struct s2a_compile_outcome oc; memset(&oc, 0, sizeof oc);
             const uint64_t tc0 = now_ns();
@@ -3768,6 +3775,14 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
         }
         if (lpe) e = lpe;
         else { e = build_compute(bytes, len, &rq.source, rq.identity, rp_S.skey[5], 0); free(bytes); }
+        if (t_cs_refl) {   // 只要反射：只有绑定、没有着色器，不发布进 g_progs，自己一张表（rp_shader_reset 放）
+            if (e && !e->failed) (void)nvn_hm_put(&g_refl, rq.identity, e);
+            else { entry_free(e); e = NULL; }
+            nvk_compute_request_release(&rq);
+            if (!e) return -1;
+            *out = &e->prog;
+            return 0;
+        }
         pthread_mutex_lock(&g_progs_mu);
         struct entry *have = progs_get_locked(rq.identity);
         if (have && have->prog.lib_bad) { orphan_note(have); have = NULL; }   // 拒收旧项被现编版顶替：转孤儿表（借用方持有的指针仍有效），put 覆盖登记
@@ -3791,6 +3806,26 @@ int rp_shader_resolve(const struct rp_shader_req *q, const struct rp_prog **out)
 int rp_shader_resolve_compute(const struct rp_prog **out) {
     if (shader_enter()) { *out = NULL; nvn_unimpl("shader", "compile_stopped", NULL); return -1; }
     int rc = shader_resolve_compute(out); shader_leave(); return rc;
+}
+// 张量核超分网络（rp_shader.h）：源快照里的游戏原始代码区按 tensor_rules.h 认。源快照要 acquire 着读（借用视图在别的线程 keep 时会失效）
+int rp_shader_cs_tensor(const uint8_t key[8], unsigned cls[3]) {
+    struct s2a_source_entry_view v;
+    if (!key || !s2a_source_acquire(key, &v)) return 0;
+    const int ok = v.complete && v.code && v.code_bytes && v.control && v.control_bytes >= 8 && nvn2_ctl(v.control);   // HMMA 只有 Switch 2 的程序有
+    if (ok) { const s2a_tensor_class k = s2a_tensor_classify(v.code, v.code_bytes); cls[0] = k.hmma; cls[1] = k.hsq; cls[2] = k.srgb; }
+    s2a_source_release(v.ref);
+    return ok;
+}
+int rp_shader_reflect_compute(const struct rp_prog **out) {
+    *out = NULL;
+    if (shader_enter()) { nvn_unimpl("shader", "compile_stopped", NULL); return -1; }
+    int rc = -1;
+    struct s2a_direct_compile_context pc; memset(&pc, 0, sizeof pc);
+    if ((rp_S.skey_ok >> 5 & 1) && shader_texture_pool_ready() && !s2a_direct_provider_compile_context(&pc) && pc.profile_json && pc.profile_bytes) {
+        t_cs_refl = 1; rc = resolve_compute_slow(out, &pc); t_cs_refl = 0;
+    }
+    shader_leave();
+    return rc;
 }
 
 static _Atomic uint64_t g_n_lib_reject;
@@ -3846,6 +3881,8 @@ void rp_shader_reset(void) {
         g_borrow_full_said = g_borrow_unmatched_said = 0;
     }
     free(g_progs.slots); nvn_hm_init(&g_progs, 32);
+    for (uint32_t i = 0; i < g_refl.cap; i++) entry_free((struct entry *)nvn_hm_val_at(&g_refl, i));   // 只要反射的程序：没有借用方（只有提交线程的 rp_tensor.inc 用，收尾前已清）
+    free(g_refl.slots); nvn_hm_init(&g_refl, 32);
     for (uint32_t i = 0; i < g_warm_rep.cap; i++) free(nvn_hm_val_at(&g_warm_rep, i));
     free(g_warm_rep.slots); nvn_hm_init(&g_warm_rep, WARM_REP_KEY_BYTES);
     free(g_res_tab.slots); nvn_hm_init(&g_res_tab, 32);   // 结果表只借用 entry，随上面的释放一起清

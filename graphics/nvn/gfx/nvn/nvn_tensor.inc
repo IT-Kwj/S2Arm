@@ -23,7 +23,7 @@
 static uint64_t g_tensor_skip, g_tensor_up, g_tensor_red, g_tensor_off;
 #include "tensor_widen.h"   // 满屏放宽下挑不出输入几时退回 16:9（#726）
 #include "tensor_rules.h"   // 识别与规则（选图、两族有效区域、输出域）：与安卓回放层 rp_tensor.inc 同一份
-_Static_assert(S2A_TENSOR_PUSH_SLOTS == NVN2_PUSH_SLOTS, "tensor_rules.h 的推常量槽数与 NVN2 不符");
+_Static_assert((int)S2A_TENSOR_PUSH_SLOTS == (int)NVN2_PUSH_SLOTS, "tensor_rules.h 的推常量槽数与 NVN2 不符");
 int s2a_screen_w(void); int s2a_screen_h(void);   // runtime/src/widen.c（满屏门之后的屏幕宽 / 高；原生 16:9 = 1920 × 1080）
 int s2a_widen_force_native(int on);   // runtime/src/widen.c：运行中退回原生 16:9（图形单测由 tests/host_stubs.h 给桩）
 static s2a_tensor_widen_t g_tensor_widen;   // 只在 g_rmu 外、派发线程里改（tensor_standin 由录制 / 编码线程串行调）

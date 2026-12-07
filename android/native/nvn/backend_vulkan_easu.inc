@@ -114,6 +114,7 @@ static void easu_fb_clear_locked(void) {
     g_easu.nfb = g_easu.nextfb = 0;
 }
 
+static void tensor_close_locked(void);
 static void easu_close(void) {
     pthread_mutex_lock(&g_easu_mu);
     easu_fb_clear_locked();
@@ -131,6 +132,7 @@ static void easu_close(void) {
     if (g_easu.linear_sampler) vkDestroySampler(g.d, g_easu.linear_sampler, NULL);
     if (g_easu.sampler) vkDestroySampler(g.d, g_easu.sampler, NULL);
     memset(&g_easu, 0, sizeof g_easu);
+    tensor_close_locked();   // 张量核顶替的两个计算核（本文件末尾）
     pthread_mutex_unlock(&g_easu_mu);
 }
 
@@ -504,4 +506,145 @@ static int easu_compose(struct nvn_gpu_cmd_s *c, VkImage dstImg, VkExtent2D dstE
     es_reset(c); memset(c->dsh_ok, 0, sizeof c->dsh_ok); c->desc_point = 0;
     __atomic_add_fetch(&g_easu_hits, 1, __ATOMIC_RELAXED);
     return 1;
+}
+
+// ---------- 张量核超分网络顶替（回放 rp_tensor.inc；nvn_backend.h nvn_gpu_tensor_domain / nvn_gpu_easu）----------
+// 两个计算核（nvn_vk_tensor_spv.h，blit_shaders/tensor_dom.comp、easu.comp）：同一张描述符组布局（0 = 源的组合采样、1 = RGBA16F 存储图像）、各自的推常量。
+//   管线首用时建（两个小核，驱动编毫秒级），挂在 g_easu_mu 下，随 easu_close 放。写的一律是回放自持的 RGBA16F 临时图：
+//   落到游戏贴图那一步由回放走 nvn_gpu_blit（换格式、布局与读写跟踪照旧），这里不碰游戏贴图的写记账
+#include "nvn_vk_tensor_spv.h"
+enum { TENSOR_K_DOM, TENSOR_K_EASU, TENSOR_K_N };
+static struct {
+    VkDescriptorSetLayout dsl;
+    VkPipelineLayout layout[TENSOR_K_N];
+    VkShaderModule mod[TENSOR_K_N];
+    VkPipeline pipe[TENSOR_K_N];
+    int failed;
+} g_tensor;
+static uint64_t g_tensor_runs[TENSOR_K_N];   // 诊断 / 单测：两个核各录了几次
+uint64_t s2a_vk_tensor_runs(int k) { return k >= 0 && k < TENSOR_K_N ? __atomic_load_n(&g_tensor_runs[k], __ATOMIC_RELAXED) : 0; }
+
+typedef struct { int32_t origin[2]; uint32_t size[2]; uint32_t dom; } tensor_dom_push;
+typedef struct { float con[4][4]; uint32_t dst_size[2]; } tensor_easu_push;
+_Static_assert(sizeof(tensor_dom_push) == 20, "push constant layout must match tensor_dom.comp");
+_Static_assert(sizeof(tensor_easu_push) == 72, "push constant layout must match easu.comp");
+
+static void tensor_close_locked(void) {
+    for (int k = 0; k < TENSOR_K_N; k++) {
+        if (g_tensor.pipe[k]) vkDestroyPipeline(g.d, g_tensor.pipe[k], NULL);
+        if (g_tensor.layout[k]) vkDestroyPipelineLayout(g.d, g_tensor.layout[k], NULL);
+        if (g_tensor.mod[k]) vkDestroyShaderModule(g.d, g_tensor.mod[k], NULL);
+    }
+    if (g_tensor.dsl) vkDestroyDescriptorSetLayout(g.d, g_tensor.dsl, NULL);
+    memset(&g_tensor, 0, sizeof g_tensor);
+}
+
+// 调用者持 g_easu_mu
+static int tensor_pipe_locked(int k) {
+    if (g_tensor.failed) return 0;
+    if (g_tensor.pipe[k]) return 1;
+    static const struct { const uint32_t *words; size_t bytes; uint32_t push; } src[TENSOR_K_N] = {
+        [TENSOR_K_DOM] = {k_tensor_dom_cs, sizeof k_tensor_dom_cs, sizeof(tensor_dom_push)},
+        [TENSOR_K_EASU] = {k_tensor_easu_cs, sizeof k_tensor_easu_cs, sizeof(tensor_easu_push)},
+    };
+    if (!g_tensor.dsl) {
+        VkDescriptorSetLayoutBinding b[2]; memset(b, 0, sizeof b);
+        b[0].binding = 0; b[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; b[0].descriptorCount = 1; b[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        b[1].binding = 1; b[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; b[1].descriptorCount = 1; b[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        VkDescriptorSetLayoutCreateInfo ci; memset(&ci, 0, sizeof ci);
+        ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO; ci.bindingCount = 2; ci.pBindings = b;
+        if (vkCreateDescriptorSetLayout(g.d, &ci, NULL, &g_tensor.dsl) != VK_SUCCESS) { g_tensor.dsl = VK_NULL_HANDLE; g_tensor.failed = 1; return 0; }
+    }
+    if (!g_tensor.layout[k]) {
+        VkPushConstantRange push = {VK_SHADER_STAGE_COMPUTE_BIT, 0, src[k].push};
+        VkPipelineLayoutCreateInfo ci; memset(&ci, 0, sizeof ci);
+        ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO; ci.setLayoutCount = 1; ci.pSetLayouts = &g_tensor.dsl;
+        ci.pushConstantRangeCount = 1; ci.pPushConstantRanges = &push;
+        if (vkCreatePipelineLayout(g.d, &ci, NULL, &g_tensor.layout[k]) != VK_SUCCESS) { g_tensor.layout[k] = VK_NULL_HANDLE; g_tensor.failed = 1; return 0; }
+    }
+    if (!g_tensor.mod[k] && !easu_module(src[k].words, src[k].bytes, &g_tensor.mod[k])) { g_tensor.mod[k] = VK_NULL_HANDLE; g_tensor.failed = 1; return 0; }
+    VkComputePipelineCreateInfo ci; memset(&ci, 0, sizeof ci);
+    ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO; ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    ci.stage.module = g_tensor.mod[k]; ci.stage.pName = "main";
+    ci.layout = g_tensor.layout[k];
+    if (vkCreateComputePipelines(g.d, g_plc, 1, &ci, NULL, &g_tensor.pipe[k]) != VK_SUCCESS) { g_tensor.pipe[k] = VK_NULL_HANDLE; g_tensor.failed = 1; return 0; }
+    plc_created();
+    return 1;
+}
+
+// 一个核：sv 当组合采样读（任意可采样的二维视图），dv 当 RGBA16F 存储图像写；gw x gh 个线程（8 x 8 一组）。
+//   前后各一道全屏障：之前的写对它可见、它写的对之后一切读可见（顶替一帧一两次，不值得算精确依赖）。录完把物理命令缓冲上的绑定状态作废（同 easu_compose）
+static void tensor_kernel(struct nvn_gpu_cmd_s *c, int k, struct nvn_gpu_view_s *sv, struct nvn_gpu_view_s *dv, const void *push, uint32_t pbytes, uint32_t gw, uint32_t gh) {
+    pthread_mutex_lock(&g_easu_mu);
+    const int ready = tensor_pipe_locked(k);
+    VkPipeline pipe = g_tensor.pipe[k]; VkPipelineLayout layout = g_tensor.layout[k];
+    VkSampler samp = ready ? present_sampler_locked(VK_FILTER_NEAREST) : VK_NULL_HANDLE;   // 换域按纹素取、EASU 用 gather：过滤方式都不起作用
+    pthread_mutex_unlock(&g_easu_mu);
+    if (!ready || !samp) { set_sticky(c, NVN_GPU_E_UNSUPPORTED, "张量核顶替：计算核 %d 建不出", k); return; }
+    VkDescriptorSet set;
+    if (!alloc_sets(c, &g_tensor.dsl, 1, &set, NULL, 0, 0)) { set_sticky(c, NVN_GPU_E_OOM, "张量核顶替：描述符组分配失败"); return; }   // 不属于任何管线，不进回收（同 easu_compose）
+    VkDescriptorImageInfo ii[2]; memset(ii, 0, sizeof ii);
+    ii[0].sampler = samp; ii[0].imageView = sv->view; ii[0].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    ii[1].imageView = dv->view; ii[1].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkWriteDescriptorSet wr[2]; memset(wr, 0, sizeof wr);
+    for (int i = 0; i < 2; i++) { wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; wr[i].dstSet = set; wr[i].dstBinding = (uint32_t)i; wr[i].descriptorCount = 1; wr[i].pImageInfo = &ii[i]; }
+    wr[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; wr[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    vkUpdateDescriptorSets(g.d, 2, wr, 0, NULL);
+    if (c->wb_active) xfer_batch_flush(c);
+    if (c->tb_active) tex_batch_flush(c);
+    full_barrier(c);
+    image_barrier(c, sv->tex, VK_IMAGE_LAYOUT_GENERAL);
+    image_barrier(c, dv->tex, VK_IMAGE_LAYOUT_GENERAL);
+    vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, NULL);
+    vkCmdPushConstants(c->cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pbytes, push);
+    vkCmdDispatch(c->cb, (gw + 7) / 8, (gh + 7) / 8, 1);
+    full_barrier(c);
+    cmd_ref(c, sv, REF_VIEW); cmd_ref(c, dv, REF_VIEW);
+    es_reset(c); memset(c->dsh_ok, 0, sizeof c->dsh_ok); c->desc_point = 0;   // 绑定 / 推常量被这一核改过：下一笔绘制 / 派发全部重发
+    __atomic_add_fetch(&g_tensor_runs[k], 1, __ATOMIC_RELAXED);
+}
+
+// 两个入口共用的参数核对：sv 可采样的二维单级视图、区域在起始级内；dv 是 RGBA16F、可存储的二维单级视图。不成立置粘滞 ARG 返回 0
+static int tensor_args_ok(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *sv, const int32_t sr[4], struct nvn_gpu_view_s *dv, uint32_t *lw, uint32_t *lh) {
+    if (c->in_pass) { set_sticky(c, NVN_GPU_E_ORDER, "张量核顶替在通道内"); return 0; }
+    if (!sv || !dv || !sv->tex || !dv->tex || !sr) { set_sticky(c, NVN_GPU_E_ARG, "张量核顶替：参数为空"); return 0; }
+    if (sv->type != VK_IMAGE_VIEW_TYPE_2D || sv->tex->samples != 1 || !(sv->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) { set_sticky(c, NVN_GPU_E_ARG, "张量核顶替：源不是可采样的单采样二维视图"); return 0; }
+    if (dv->type != VK_IMAGE_VIEW_TYPE_2D || dv->levels != 1 || dv->format != VK_FORMAT_R16G16B16A16_SFLOAT || !(dv->usage & VK_IMAGE_USAGE_STORAGE_BIT)) { set_sticky(c, NVN_GPU_E_ARG, "张量核顶替：目标不是可存储的 RGBA16F 二维单级视图"); return 0; }
+    uint32_t w = sv->tex->w >> sv->base_level, h = sv->tex->h >> sv->base_level;
+    *lw = w ? w : 1; *lh = h ? h : 1;
+    if (sr[0] < 0 || sr[1] < 0 || sr[2] <= 0 || sr[3] <= 0 || (uint64_t)sr[0] + (uint64_t)sr[2] > *lw || (uint64_t)sr[1] + (uint64_t)sr[3] > *lh) { set_sticky(c, NVN_GPU_E_ARG, "张量核顶替：源区域越界"); return 0; }
+    return 1;
+}
+
+void nvn_gpu_tensor_domain(nvn_gpu_cmd ch, nvn_gpu_view src, const int32_t sr[4], nvn_gpu_view dst, int dom) {
+    struct nvn_gpu_cmd_s *c = ch;
+    if (!c || !rc_is(c->sticky, NVN_GPU_OK)) return;
+    struct nvn_gpu_view_s *sv = src, *dv = dst; uint32_t lw, lh;
+    if (!tensor_args_ok(c, sv, sr, dv, &lw, &lh)) return;
+    uint32_t dw = dv->tex->w >> dv->base_level, dh = dv->tex->h >> dv->base_level;
+    if ((dom != 1 && dom != 2) || (uint32_t)sr[2] > dw || (uint32_t)sr[3] > dh) { set_sticky(c, NVN_GPU_E_ARG, "张量核顶替：换域参数不成立（域 %d、区域 %dx%d、目标 %ux%u）", dom, sr[2], sr[3], dw, dh); return; }
+    tensor_dom_push p = {{sr[0], sr[1]}, {(uint32_t)sr[2], (uint32_t)sr[3]}, (uint32_t)dom};
+    tensor_kernel(c, TENSOR_K_DOM, sv, dv, &p, sizeof p, (uint32_t)sr[2], (uint32_t)sr[3]);
+}
+
+void nvn_gpu_easu(nvn_gpu_cmd ch, nvn_gpu_view src, const int32_t sr[4], nvn_gpu_view dst) {
+    struct nvn_gpu_cmd_s *c = ch;
+    if (!c || !rc_is(c->sticky, NVN_GPU_OK)) return;
+    struct nvn_gpu_view_s *sv = src, *dv = dst; uint32_t lw, lh;
+    if (!tensor_args_ok(c, sv, sr, dv, &lw, &lh)) return;
+    uint32_t dw = dv->tex->w >> dv->base_level, dh = dv->tex->h >> dv->base_level;
+    if (!dw) dw = 1;
+    if (!dh) dh = 1;
+    // 常量同 easu_compose（不翻转、目标起点 0）：输出像素中心 → 源存储坐标，源区域起点折进 con0
+    tensor_easu_push p; memset(&p, 0, sizeof p);
+    const float fw = (float)lw, fh = (float)lh, kx = (float)sr[2] / (float)dw, ky = (float)sr[3] / (float)dh;
+    p.con[0][0] = kx; p.con[0][1] = ky;
+    p.con[0][2] = (float)sr[0] + 0.5f * kx - 0.5f; p.con[0][3] = (float)sr[1] + 0.5f * ky - 0.5f;
+    p.con[1][0] = 1.0f / fw; p.con[1][1] = 1.0f / fh; p.con[1][2] = 1.0f / fw; p.con[1][3] = -1.0f / fh;
+    p.con[2][0] = -1.0f / fw; p.con[2][1] = 2.0f / fh; p.con[2][2] = 1.0f / fw; p.con[2][3] = 2.0f / fh;
+    p.con[3][1] = 4.0f / fh;
+    p.dst_size[0] = dw; p.dst_size[1] = dh;
+    tensor_kernel(c, TENSOR_K_EASU, sv, dv, &p, sizeof p, dw, dh);
 }
