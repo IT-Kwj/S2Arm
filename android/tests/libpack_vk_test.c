@@ -1293,6 +1293,12 @@ int main(void) {
             CHECK(rc == -1 && !j && strstr(w, "fp64_type_used") && strstr(w, "Float64"), "模块用 OpTypeFloat 64 → 计算程序 REJECT（退回现编），原因 fp64_type_used");
             CHECK(f64_why == S2A_LIBPACK_WHY_REFLECT, "SPIR-V capability refusal → reason REFLECT");
             CHECK(s2a_libpack_rejects() == rj0 + 1, "能力核拒收走库拒收计数 +1");
+            // 只要绑定表（reflect_only）：模块不执行，能力核不核 → 同一份记录 HIT
+            const struct s2a_libpack_gfx refl = { .reflect_only = 1 };
+            rc = cl ? s2a_libpack_compute_v1(cl, kf, 1, "h", "c", 32768, &refl, &j, &jl, w, sizeof w, NULL) : -9;
+            if (rc) printf("  reflect_only caps: rc=%d why=%s\n", rc, w);
+            CHECK(rc == 0 && j && has(j, "\"kind\":\"compute\""), "reflect_only: Float64 module still HIT (capability check skipped)");
+            free(j); j = NULL;
             s2a_libpack_close(cl); cl = NULL;
             CHECK(mk_pack(rc4, 4, pc, nc, 1) == 0, "compute pack rewritten after float64 case");
             CHECK(s2a_libpack_open(&cl, g_dir) == 1 && cl, "reopen compute pack after float64 case");
@@ -1642,7 +1648,25 @@ int main(void) {
         rc = sl_ ? s2a_libpack_compute_v1(sl_, ks, 1, "h", "c", 65536, NULL, &j, &jl, w, sizeof w, &why_code) : -9;
         CHECK(rc == 0 && j && has(j, "\"kind\":\"compute\""), "WG≤limit → HIT");
         CHECK(why_code == S2A_LIBPACK_WHY_NONE, "a hit right after a refusal on the same thread carries reason NONE, no stale code");
-        free(j);
+        free(j); j = NULL;
+        // 只要绑定表（reflect_only，张量核网络顶替）：模块不执行，共享内存闸与存储窗口变体都不核；绑定表照常合成。
+        //   手算：drvcb bank0 arg 0 → uniform 绑定 0×6+5 = 5 槽 0；support arg 1 → 1×6+5 = 11（program 级）
+        const struct s2a_libpack_gfx refl = { .reflect_only = 1 }, want_win = { .require_ssbo_window = 1 }, refl_win = { .require_ssbo_window = 1, .reflect_only = 1 };
+        rc = sl_ ? s2a_libpack_compute_v1(sl_, ks, 1, "h", "c", 32768, &refl, &j, &jl, w, sizeof w, &why_code) : -9;
+        if (rc) printf("  reflect_only shared: rc=%d why=%s\n", rc, w);
+        CHECK(rc == 0 && j && has(j, "\"kind\":\"uniform\",\"stage\":\"cs\",\"set\":0,\"binding\":5,\"count\":1,\"slot\":0}")
+              && has(j, "\"kind\":\"support\",\"stage\":\"program\",\"set\":0,\"binding\":11,\"count\":1}"),
+              "reflect_only: WG 45056 > limit 32768 still HIT, bindings b5 uniform slot0 + b11 support");
+        free(j); j = NULL;
+        // 存储窗口：这份 _b.json 没有 ssbo_window_abi。执行要求窗口变体 → MISS（真机 12-07 那 9 支网络的原因）；只要绑定表 → HIT
+        w[0] = 0;
+        rc = sl_ ? s2a_libpack_compute_v1(sl_, ks, 1, "h", "c", 65536, &want_win, &j, &jl, w, sizeof w, &why_code) : -9;
+        CHECK(rc == 1 && !j && strstr(w, "has no SSBO window variant"), "require_ssbo_window on a record without window ABI → MISS (no SSBO window variant)");
+        rc = sl_ ? s2a_libpack_compute_v1(sl_, ks, 1, "h", "c", 32768, &refl_win, &j, &jl, w, sizeof w, &why_code) : -9;
+        if (rc) printf("  reflect_only window: rc=%d why=%s\n", rc, w);
+        CHECK(rc == 0 && j && has(j, "\"binding\":5,\"count\":1,\"slot\":0}") && has(j, "\"hasUnalignedStorageBuffer\":false"),
+              "reflect_only + require_ssbo_window on the same record → HIT (window variant not required for a binding table)");
+        free(j); j = NULL;
         s2a_libpack_close(sl_);
         char path[400]; snprintf(path, sizeof path, "%s/lib.idx", g_dir); unlink(path);
         snprintf(path, sizeof path, "%s/lib.000.pak", g_dir); unlink(path); rmdir(g_dir);

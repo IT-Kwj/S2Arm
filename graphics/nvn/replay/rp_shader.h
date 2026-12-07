@@ -118,7 +118,8 @@ int rp_shader_resolve_compute(const struct rp_prog **out);
 // 张量核超分网络顶替（rp_tensor.inc）的两件来源侧零件，都不现编、不装着色器、不建管线（安卓实现在 nvk_shader.c；回放核心按弱符号调，缺实现 = 不顶替）：
 //   rp_shader_cs_tensor：计算阶段键 key 的源快照（游戏原始代码区）按 tensor_rules.h 的 s2a_tensor_classify 认，cls = {HMMA, 带符号平方, sRGB 门限} 条数。
 //     1 = 有完整的 NVN2 源快照、cls 已填（cls[0] = 0 即不是网络）；0 = 没有源快照 / 不是 NVN2 程序。线程：[提交]
-//   rp_shader_reflect_compute：当前回放状态下计算阶段程序的绑定反射。程序已在来源缓存里就给它；否则只从在手的结果字节（离线库 → 跨局缓存 → 出包预编库）解析绑定。
+//   rp_shader_reflect_compute：当前回放状态下计算阶段程序的绑定反射。程序已在来源缓存里就给它；否则只从在手的结果字节（离线库 → 跨局缓存 → 出包预编库）解析绑定；
+//     出包预编库只取绑定表，不核存储窗口变体 / SPIR-V 能力 / 计算共享内存上限这些执行闸（这份程序不会被执行）。
 //     0 = 得到（*out 只有 ent[0] / nent[0] / dtt / dcls / difmt / usrc 可用，sh[0] 可能为空，到 rp_shader_reset 前有效）；-1 = 在手的来源里没有（不现编）。线程：[提交]
 int rp_shader_cs_tensor(const uint8_t key[8], unsigned cls[3]);
 int rp_shader_reflect_compute(const struct rp_prog **out);

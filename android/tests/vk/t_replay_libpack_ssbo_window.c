@@ -978,6 +978,30 @@ done:
     close_session("graphics Canon recipes");
 }
 
+// 只要绑定反射（rp_shader_reflect_compute，张量核网络顶替）：同 cs-old-unaligned 的局面（旧库无窗口合同 + 非对齐基址，执行取库必拒）。
+//   反射只要绑定表，库里这份记录就该给出绑定：返回 0、不现编、库命中 +1、不派发（客体逐字节不变）、绑定表里有 NVN 存储槽 0（夹具绑的那个槽）。
+static void run_cs_reflect_case(const char *tag, uint32_t dev_align, uint32_t rem) {
+    if (!open_session(tag, dev_align, dev_align)) return;
+    make_library_cs(tag, &csrc, V_OLD_ABI);
+    const uint64_t B_off = SB_BASE + dev_align + rem, gbase = (uint64_t)(uintptr_t)guest;
+    for (unsigned i = 0; i < GUEST_BYTES; i += 4) word_put(i, rnd());
+    static uint8_t before[GUEST_BYTES]; memcpy(before, guest, sizeof before);
+    bind_program(tag, 0);
+    memcpy(rp_S.skey[5], guest_keys[0], 8); rp_S.skey_ok |= 1u << 5;
+    p_bind_buf ubo = {5, 0, gbase + UBO_OFF, 16}, s0 = {5, 0, gbase + B_off, SB_BOUND};
+    CHECK(rp_state_op(OP_BIND_UBO, &ubo, sizeof ubo) && rp_state_op(OP_BIND_SSBO, &s0, sizeof s0), "%s: CS UBO 0 / SSBO 0 bound", tag);
+    const uint64_t h0 = s2a_libpack_hits();
+    compile_calls = 0;
+    const struct rp_prog *p = NULL;
+    const int rc = rp_shader_reflect_compute(&p);
+    int sbuf0 = 0;
+    for (uint32_t i = 0; p && i < p->nent[0]; i++) sbuf0 |= p->ent[0][i].src_kind == NVN_RB_SBUFP && p->ent[0][i].src_reg == 0;
+    CHECK(rc == 0 && p && sbuf0, "%s: reflection from the old (no window ABI) library at an unaligned base (rc %d, prog %p, NVN storage slot 0 %d)", tag, rc, (const void *)p, sbuf0);
+    CHECK(compile_calls == 0 && s2a_libpack_hits() == h0 + 1, "%s: no live compile, one library hit (compiles %d hits+%d)", tag, compile_calls, (int)(s2a_libpack_hits() - h0));
+    CHECK(!memcmp(before, guest, sizeof before), "%s: reflection only, nothing dispatched (guest bytes unchanged)", tag);
+    close_session(tag);
+}
+
 int main(int argc, char **argv) {
     if (argc != 4) return 2;
     case_dir = argv[1];
@@ -1079,6 +1103,7 @@ int main(int argc, char **argv) {
         struct result b = run_cs_case("cs-old-unaligned", 64, 4, V_OLD_ABI);
         CHECK(b.hit == 0 && b.mismatches != 0 && compile_calls == 1, "old CS library, unaligned base: library refused, live compile requested (hit %d compiles %d)", b.hit, compile_calls);
     }
+    run_cs_reflect_case("cs-old-unaligned-reflect", 64, 4);
     // 门：旧库（无窗口合同）。对齐基址照旧用库；非对齐基址必须拒库、走现编（现编桩无结果 = 不画），不返回成功兜底
     {
         compile_calls = 0;

@@ -1186,11 +1186,12 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
         }
         if (nvn == 1 && gfx) lp_adapt_fragment(gfx->color_outputs, &spv, &sn);
         const int stage_no = lp_stage_no(st);
-        {
+        const int refl = gfx && gfx->reflect_only;   // 只要绑定表（s2a_libpack_gfx.reflect_only）：下面三道「能不能在本设备上跑」的闸不核
+        if (!refl) {
             int window = lp_stage_ssbo_window(top, gfx, stage_no, spv, sn, contract, why, why_size);
             if (window != 0) { out = window; goto done; }
         }
-        {   char cw[128] = ""; const size_t sn0 = sn; const uint64_t il0 = s2a_libpack_interlock_dropped();
+        if (!refl) {   char cw[128] = ""; const size_t sn0 = sn; const uint64_t il0 = s2a_libpack_interlock_dropped();
             if (s2a_libpack_spv_admit_caps(spv, &sn, cw, sizeof cw)) { lp_fail_reflect(why, why_size, "%s %s %s", khex, sname, cw); goto done; }
             if (s2a_libpack_interlock_dropped() != il0 && !atomic_exchange(&lp->ilk_said, 1))   // 每局首次一行具名红，之后只计数
                 LP_RED("libpack_interlock_dropped: program %s %s uses a fragment interlock critical section; the device has no "
@@ -1225,7 +1226,7 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
             //   装不下的结果建不出计算管线（vkCreateComputePipelines 必败），出库前如实拒、退回现编
             //   （现编路径 DirectSharedSpill.Rewrite 会把溢出数组改写进宿主绑定的设备缓冲）。每个计算着色器都核：安卓原生绑定约定（12-02）
             //   的 _b.json 不再带 Metal 侧 32K 阈值的 spill 标记，原先只在带它时才核
-            if (compute) {
+            if (compute && !refl) {
                 uint64_t wg = 0;
                 const char *werr = s2a_spv_workgroup_bytes(spv, sn, &wg);
                 if (werr) { lp_fail_reflect(why, why_size, "%s %s: %s", khex, sname, werr); goto done; }

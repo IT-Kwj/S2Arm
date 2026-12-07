@@ -116,6 +116,9 @@ static int shader_compile_admit(void) {
 struct warm_rep_key { void *sh[RP_PROG_STAGES]; struct nvk_warm_draw draw; };
 struct lp_prepared;
 struct entry { struct rp_prog prog; struct nvk_warm_draw draw; struct lp_prepared *prepared; int failed; int warm; int warm_hit; uint8_t nowindow_seed; uint8_t nowindow_reused; uint8_t numeric_checked; struct s2a_frag_outputs outputs; uint8_t outputs_unknown; uint8_t fact_ok; uint32_t fact_mask[4]; uint8_t res_ok; uint8_t res_key[32]; uint8_t seen; };   // res_key：这份程序的结果合并比对键（结果摘要 / 负载长度 / 阶段数 / c1 的 SHA-256，见 alias_key_hash；结果合并 #1355）；seen：rp_shader_reset 按「同一 entry 只释放一次」去重时的临时标记   // fact_*：结果字节里读出的「编译器实际读了哪些绑定事实」（nvk_shader_fact_cache.h），work_run 里算好，发布后由提交线程入表   // warm：预热带发布；warm_hit：已被真实 draw 采用过一次（验收计数口径）
+// 只要绑定反射（rp_shader_reflect_compute，张量核超分网络顶替）：置位期间 build_compute 只解析绑定、不装着色器，resolve_compute_slow 只取在手的结果字节（离线库 / 跨局缓存 / 出包预编库）、
+//   不现编、不发布进 g_progs（同 iOS nvn_mtl.m t_refl_only）。出包预编库按 reflect_only 取（libpack_fetch）：只要绑定表，不核存储窗口变体 / 能力 / 共享内存这些执行闸。只在提交线程上置位
+static _Thread_local int t_cs_refl;
 static nvn_hmap g_refl = {.klen = 32};    // 只要反射取到的计算程序（rp_shader_reflect_compute）：内容身份 → struct entry *（只有绑定、sh 为空）。只提交线程读写，rp_shader_reset 放
 static nvn_hmap g_progs = {.klen = 32};   // 内容身份（SHA-256）→ struct entry *。结果合并后，同一份结果的多个身份指向同一个 entry（拥有者只有一个，见 rp_shader_reset）
 // 结果合并（#1355）：比对键（见 alias_key_hash：缓存文件头里的结果摘要 + 负载长度 + 阶段数 + c1）→ struct entry *（只借用；g_progs_mu 下读写；整表随 rp_shader_reset 清）。
@@ -2010,6 +2013,7 @@ static int libpack_fetch(const uint8_t identity[32], const uint8_t (*gkeys)[8], 
             .zremap = state_ok == LIBPACK_ZREMAP,
             .static_c0_reads = atomic_load_explicit(&g_libpack_c0_reads, memory_order_relaxed) != 0,
             .color_outputs = adapt && (color.uint_locations | color.sint_locations) ? &color : NULL,
+            .reflect_only = ckey && t_cs_refl,   // 张量核网络顶替只要绑定表：模块不执行，执行闸（窗口变体 / 能力 / 共享内存）不核
         };
         if (ckey) {
             // 出库共享内存闸要设备 maxComputeSharedMemorySize 真值：取本局 provider profile（现编同一来源）；
@@ -2054,7 +2058,7 @@ static int libpack_fetch(const uint8_t identity[32], const uint8_t (*gkeys)[8], 
     if (ckey) cs_note_set(ckey, cs_note_of_lib(lrc, lwhy));
     if (lrc != S2A_LIBPACK_HIT) {   // 没找到 / 容器里这一键坏：前几条把原因打出来（键 = 每阶段 8 字节控制键）
         if (state_ok == LIBPACK_ZREMAP) libpack_mark_bad(identity, NULL);
-        static _Atomic int nm; if (atomic_fetch_add(&nm, 1) < 6) {
+        static _Atomic int nm; if ((ckey && t_cs_refl) || atomic_fetch_add(&nm, 1) < 6) {   // 只要反射的每个程序键一局只取一次（rp_tensor.inc refl_tried）：原因逐键都打，不占前 6 条的额度
             const uint8_t *k = ckey ? ckey : gkeys[0];
             char b[400]; snprintf(b, sizeof b, "出包预编库没取到%s（%s，键 %02x%02x%02x%02x…）：%s", ckey ? "计算程序" : "",
                 lrc == S2A_LIBPACK_MISS ? "没有" : "坏", k[0], k[1], k[2], k[3], lw); nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", b); }
@@ -3482,9 +3486,6 @@ static int resolve_slow(const struct rp_shader_req *q, const struct rp_prog **ou
 }
 
 // ---------- 计算程序 ----------
-// 只要绑定反射（rp_shader_reflect_compute，张量核超分网络顶替）：置位期间 build_compute 只解析绑定、不装着色器，resolve_compute_slow 只取在手的结果字节（离线库 / 跨局缓存 / 出包预编库）、
-//   不现编、不发布进 g_progs（同 iOS nvn_mtl.m t_refl_only）。只在提交线程上置位
-static _Thread_local int t_cs_refl;
 // 输入的构造与身份用旧层留下的零件（nvn_vk_compute_request.c：只做输入，不碰设备），结果解析用 nvn_vk_program_parse_compute。
 // 存储缓冲三种来源：NVN 存储槽（SBUFP）、别名某个用户 UBO 槽的本体（map 2 / UBOP）、
 // 用户 UBO 里 8 字节裸指针（map 3 / UBOA，带字节偏移）。图像、间接派发：记账、取不到。

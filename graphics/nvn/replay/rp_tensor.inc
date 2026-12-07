@@ -3,7 +3,8 @@
 //   （派发被跳过、出口层的输出图从没写过，3D 全黑）。规则与 iOS 同一套，识别与三条规则只调两端共用的 tensor_rules.h：
 //   · 识别在取程序之前：按计算阶段键从源快照里数游戏原始代码区（rp_shader_cs_tensor），结果按键缓存（rp_draw_reset 清）。网络的一层一律不走 rp_shader_resolve_compute、
 //     不建计算管线、不现编、不出库编译。
-//   · 绑定从反射来（rp_shader_reflect_compute）：只认在手的结果字节（来源缓存 / 离线库 / 跨局缓存 / 出包预编库）里解析出的绑定，不现编、不装着色器。拿不到反射分不出是哪一层：报红一次、不派发不写。
+//   · 绑定从反射来（rp_shader_reflect_compute）：只认在手的结果字节（来源缓存 / 离线库 / 跨局缓存 / 出包预编库）里解析出的绑定，不现编、不装着色器；出包预编库只取绑定表，
+//     不核存储窗口变体 / 能力 / 共享内存这些执行闸（这层不执行）。拿不到反射分不出是哪一层：报红一次、不派发不写。
 //   · 只写缓冲区的层（入口 / 中间层：没有绑着有效贴图的存储图像）直接跳过；写图的那一层（出口）不跑网络：输出 = 第一张绑着有效贴图的存储图像；
 //     输入 = 读的二维贴图里 s2a_tensor_input_ok 成立、面积最大的一张；只读到一张二维贴图时按 s2a_tensor_rect_io 试分屏族；平方族按 s2a_tensor_rect 取有效区域；
 //     输出域按 s2a_tensor_domain，非 0 先换域进 RGBA16F 临时图（nvn_gpu_tensor_domain）；再用 FSR1 EASU 放大进同样格式的临时图（nvn_gpu_easu），最后 nvn_gpu_blit 换格式落到输出图的区域。
@@ -85,7 +86,7 @@ static void tensor_standin(nvn_gpu_cmd c, struct tensor_ent *t, const uint8_t ke
     }
     if (!t->refl) {
         g_tensor_red++;
-        if (!(t->said & 1)) { t->said |= 1; tensor_log(1, "张量核网络顶替：程序键 %016llx 拿不到绑定反射（来源缓存、离线库、跨局缓存、出包预编库里都没有它，不现编），分不出入口 / 中间层还是出口层：这一层不派发、不写", (unsigned long long)k64); }
+        if (!(t->said & 1)) { t->said |= 1; tensor_log(1, "张量核网络顶替：程序键 %016llx 拿不到绑定反射（来源缓存、离线库、跨局缓存、出包预编库都没取到，出包预编库的原因见同键前一行 shader 日志；不现编），分不出入口 / 中间层还是出口层：这一层不派发、不写", (unsigned long long)k64); }
         return;
     }
     const struct rp_prog *pg = t->refl;

@@ -108,6 +108,8 @@ struct s2a_libpack_gfx {
     const struct s2a_libpack_color_outputs *color_outputs; // NULL：预热等尚无实绑附件事实的调用方
     int speculative;             // Canon-only reads do not enter draw-time LibPack counters.
     int static_c0_reads;          // 从图形库模块提取静态驱动常量读集（会话开关）
+    int reflect_only;             // 只要绑定表、模块不执行（张量核网络顶替，nvk_shader.c rp_shader_reflect_compute）：不核「能不能在本设备上跑」的三道闸——
+                                  //   存储窗口变体（require_ssbo_window 也不看）、SPIR-V 能力核、计算共享内存上限；绑定表的合成与核对照旧
 };
 uint64_t s2a_libpack_vs_depth_patches(void);
 int s2a_libpack_profile_geometry_shader(const char *profile_json, size_t profile_bytes);
