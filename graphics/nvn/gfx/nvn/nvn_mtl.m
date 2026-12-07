@@ -37,6 +37,7 @@
 #include "nvn_pso_retry.h"   // 编译服务失败的管线重试节奏（pso_get_vs）
 #include "nvn_obj.h"
 #include "nvn2.h"   // Switch 2: NVN2 control sections (DM_NVN_SHDUMP code length)
+#include "tensor_rules.h"   // Switch 2 tensor-core upscaling networks: recognition and stand-in rules shared with the Android replay layer (nvn_tensor.inc)
 #include "nvn2_cmd.h"   // Switch 2: NVN2 push constants / DLSS records (OP_PUSH_CONST / OP_DLSS)
 #include "../tex/nvn_fmt_mtl.h"
 #include "../tex/nvn_bcdec.h"
@@ -10597,8 +10598,8 @@ static void *prog_get_ptr(const prog_t *cp) {   // Called only on the submit thr
         if (st == 5) {
             const void *ctl = p->sd[i].control; uint32_t ncode = 0;
             // 帧回放放回的程序不经 ProgramSetShaders，控制段可能是录时的宿主指针（已失效，见 dm_shader_miss_late）：读不到就不读（原先 SIGSEGV）
-            if (ctl && (uintptr_t)ctl < (1ull << 47) && nvn2_on() && span_readable(ctl, 0x48) && nvn2_ctl(ctl)) { memcpy(&ncode, (const uint8_t *)ctl + 0x44, 4); if (p->sd[i].data && ncode && ncode < (1u << 24)) nh = nvn2_hmma_count((const void *)(uintptr_t)p->sd[i].data, ncode); }
-            if (nh) { nsq = nvn2_hsq_count((const void *)(uintptr_t)p->sd[i].data, ncode); nsrgb = nvn2_srgb_count((const void *)(uintptr_t)p->sd[i].data, ncode); }   // the network's output domain (nvn_tensor.inc)
+            if (ctl && (uintptr_t)ctl < (1ull << 47) && nvn2_on() && span_readable(ctl, 0x48) && nvn2_ctl(ctl)) { memcpy(&ncode, (const uint8_t *)ctl + 0x44, 4);
+                if (p->sd[i].data && ncode && ncode < (1u << 24)) { s2a_tensor_class tk = s2a_tensor_classify((const void *)(uintptr_t)p->sd[i].data, ncode); nh = tk.hmma; nsq = tk.hsq; nsrgb = tk.srgb; } }   // HMMA count, then the network's output domain (tensor_rules.h)
         }
         t_refl_only = nh > 0;
         uint64_t pn = g_sh_pend_n;
