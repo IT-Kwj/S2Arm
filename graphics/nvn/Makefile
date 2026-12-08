@@ -129,35 +129,35 @@ widen-stubs: $(OUT)/tests/widen_stubs.inc
 # 延迟求值（=）：只有链 t_nvn_m3 时才起 python3 扫登记；make mac 只编库不该读全部宿主源码（它算进只链库的单测的实读输入）
 NVN_TEST_WEAK = $(shell python3 $(ROOT)/tools/weak_link_decl.py flags nvntest)
 $(OUT)/tests/t_nvn_m3: $(OUT)/mac/libnvn.a tests/t_nvn_m3.m tests/host_stubs.h $(OUT)/tests/widen_stubs.inc $(ROOT)/tools/weak_link_decl.py
-	clang $(PFX) -std=gnu11 -O1 -g -fobjc-arc -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET) -Wall $(INC) -I$(OUT)/tests -Itests -o $@ tests/t_nvn_m3.m $(OUT)/mac/libnvn.a \
+	clang $(PFX) $(S2A_TESTLINK) -std=gnu11 -O1 -g -fobjc-arc -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET) -Wall $(INC) -I$(OUT)/tests -Itests -o $@ tests/t_nvn_m3.m $(OUT)/mac/libnvn.a \
 	  -framework Metal -framework Foundation -framework QuartzCore -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers -lc++ $(NVN_TEST_WEAK)
 test: $(OUT)/tests/t_nvn_m3
 	timeout 120 $(OUT)/tests/t_nvn_m3
 	# 几何着色器变换反馈三个核（nvn_geometry.h k_nvn_geo_tf_msl）：手造记录 / 列表 / 计数
-	clang $(PFX) -std=gnu11 -O1 -g -fobjc-arc -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET) -Wall -o $(OUT)/tests/t_geo_tf tests/t_geo_tf.m -framework Metal -framework Foundation
+	clang $(PFX) $(S2A_TESTLINK) -std=gnu11 -O1 -g -fobjc-arc -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET) -Wall -o $(OUT)/tests/t_geo_tf tests/t_geo_tf.m -framework Metal -framework Foundation
 	timeout 60 $(OUT)/tests/t_geo_tf
 	# 几何着色器输出的有序压缩核（nvn_geometry.h k_nvn_geo_pack_msl）：一个线程组分块并行，与逐个走完同顺序、同字、同截断
-	clang $(PFX) -std=gnu11 -O1 -g -fobjc-arc -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET) -Wall -o $(OUT)/tests/t_geo_pack tests/t_geo_pack.m -framework Metal -framework Foundation
+	clang $(PFX) $(S2A_TESTLINK) -std=gnu11 -O1 -g -fobjc-arc -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET) -Wall -o $(OUT)/tests/t_geo_pack tests/t_geo_pack.m -framework Metal -framework Foundation
 	timeout 60 $(OUT)/tests/t_geo_pack
 	# 存储缓冲大小表（nvn_refl.h nvn_sbsz_fill）：几何辅助缓冲按本笔临时区段长进表（11-06 鬼灭 #37 脸空白 / 手缺失）
-	clang $(PFX) -std=gnu11 -O1 -Wall -o $(OUT)/tests/t_sbsz tests/t_sbsz.c
+	clang $(PFX) $(S2A_TESTLINK) -std=gnu11 -O1 -Wall -o $(OUT)/tests/t_sbsz tests/t_sbsz.c
 	timeout 30 $(OUT)/tests/t_sbsz
 	# 取图线程实时声明被降级的对策（gfx/nvn/rt_demote.h，D-7YPC / D-5JYW：降级后回落优先级 0、整进程搬能效核）
-	clang $(PFX) -std=gnu11 -O1 -Wall -o $(OUT)/tests/t_rt_demote tests/t_rt_demote.c
+	clang $(PFX) $(S2A_TESTLINK) -std=gnu11 -O1 -Wall -o $(OUT)/tests/t_rt_demote tests/t_rt_demote.c
 	timeout 30 $(OUT)/tests/t_rt_demote
 	# 直连库打包容器的读法（lib_pack.inc）：两个小 metallib 现编，测试按格式手造容器；客体输入（种类 56）用 zlib 库压块、读端用 Foundation 解
 	xcrun -sdk macosx metal tests/t_lib_pack_a.metal -o $(OUT)/tests/t_lib_pack_a.metallib && xcrun -sdk macosx metal tests/t_lib_pack_b.metal -o $(OUT)/tests/t_lib_pack_b.metallib
-	clang $(PFX) -std=gnu11 -O1 -g -fobjc-arc -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET) -Wall -o $(OUT)/tests/t_lib_pack tests/t_lib_pack.m -framework Metal -framework Foundation -lz
+	clang $(PFX) $(S2A_TESTLINK) -std=gnu11 -O1 -g -fobjc-arc -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET) -Wall -o $(OUT)/tests/t_lib_pack tests/t_lib_pack.m -framework Metal -framework Foundation -lz
 	timeout 60 $(OUT)/tests/t_lib_pack $(OUT)/tests/t_lib_pack_a.metallib $(OUT)/tests/t_lib_pack_b.metallib
 	# 曲面细分固定核单测（tests/t_tess_triangle.m）：三角patch已知因子 → 已知点数/索引数
-	clang $(PFX) -std=gnu11 -O1 -g -fobjc-arc -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET) -Wall $(INC) -o $(OUT)/tests/t_tess_triangle tests/t_tess_triangle.m -framework Metal -framework Foundation
+	clang $(PFX) $(S2A_TESTLINK) -std=gnu11 -O1 -g -fobjc-arc -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET) -Wall $(INC) -o $(OUT)/tests/t_tess_triangle tests/t_tess_triangle.m -framework Metal -framework Foundation
 	timeout 60 $(OUT)/tests/t_tess_triangle
 	# 曲面细分 VS 前置段单测（tests/t_tess_vsfront.m）：手造 VS 的捕获记录 → 搬运核按映射 / 规范布局搬成 TCS 输入；非索引与 8 位乱序重复索引两例；缺省（Metal 4 接口）与 NXGAL_BE=mtl3（老接口）各跑一遍
-	clang $(PFX) -std=gnu11 -O1 -g -fobjc-arc -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET) -Wall $(INC) -o $(OUT)/tests/t_tess_vsfront tests/t_tess_vsfront.m -framework Metal -framework Foundation
+	clang $(PFX) $(S2A_TESTLINK) -std=gnu11 -O1 -g -fobjc-arc -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET) -Wall $(INC) -o $(OUT)/tests/t_tess_vsfront tests/t_tess_vsfront.m -framework Metal -framework Foundation
 	timeout 60 $(OUT)/tests/t_tess_vsfront
 	NXGAL_BE=mtl3 timeout 60 $(OUT)/tests/t_tess_vsfront
 	# 直连曲面细分越界与派发（tests/t_nvn_tess_bounds.m，审计 1101 P0-5 / P0-6、18:00 P1-42）：前缀和 32 位折返的片要丢弃；TCS 按线程数派发、不越过 Pt × N；计数 / 写出按片数派发
-	clang $(PFX) -std=gnu11 -O1 -g -fobjc-arc -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET) -Wall $(INC) -o $(OUT)/tests/t_nvn_tess_bounds tests/t_nvn_tess_bounds.m -framework Metal -framework Foundation
+	clang $(PFX) $(S2A_TESTLINK) -std=gnu11 -O1 -g -fobjc-arc -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET) -Wall $(INC) -o $(OUT)/tests/t_nvn_tess_bounds tests/t_nvn_tess_bounds.m -framework Metal -framework Foundation
 	timeout 120 $(OUT)/tests/t_nvn_tess_bounds
 
 test-color-round:

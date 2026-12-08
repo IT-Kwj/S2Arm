@@ -8,3 +8,8 @@
 s2a_pathfix = -ffile-prefix-map=$(1)=. $(if $(filter Darwin,$(S2A_PATHFIX_UNAME)),--start-no-unused-arguments -Wl$(S2A_PATHFIX_COMMA)-reproducible --end-no-unused-arguments)
 S2A_PATHFIX_COMMA := ,
 S2A_PATHFIX_UNAME := $(or $(S2A_UNAME),$(shell uname -s))
+# 只给单测链接（S2A_TESTLINK，只 Mac）：-Wl,-objc_stubs_small。链接器（ld-27037.1）缺省的「快」ObjC 选择子桩，桩里选择子槽的次序每次链接可能不同——
+#   同一个 .o、同一条命令、同一个输出路径连链 30 次出 2 种 UUID（差 931 字节，全在桩里的槽偏移），-reproducible 管不到；小桩模式 30 次 1 种（12-08 实测）。
+#   小桩每次 ObjC 消息发送多一次直接跳转：产品库是 Metal 后端热路径、每帧大量 objc_msgSend，不加（产品链接只带上面 s2a_pathfix）；单测为门禁机 uuidtext 加
+#   用法：根 Makefile 给 $(BUILD)/tests/% 挂目标专属 CFLAGS；graphics/{nvn,metal}/Makefile 只在单测规则的 clang 行加 $(S2A_TESTLINK)
+S2A_TESTLINK = $(if $(filter Darwin,$(S2A_PATHFIX_UNAME)),--start-no-unused-arguments -Wl$(S2A_PATHFIX_COMMA)-objc_stubs_small --end-no-unused-arguments)

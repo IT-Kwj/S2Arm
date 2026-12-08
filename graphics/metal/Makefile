@@ -134,7 +134,7 @@ $(HELPERS): $(OUT)/gal_xc
 #   EXTRA_FLAGS / EXTRA_SRCS：目标各自的追加旗标 / 追加源码（缺省空——其余单测命令行一字不变）
 $(OUT)/t_%: tests/t_%.* $(SRCS) $(HDRS) $(wildcard tests/*.h) $(DSX_MAC_A) $(GENH) | $(HELPERS)
 	@mkdir -p $(OUT)
-	clang $(PFX) $(MACSYS) $(EXTRA_FLAGS) $(OBJCFLAGS) -o $@ $(firstword $(wildcard tests/t_$*.c tests/t_$*.m)) $(wildcard tests/t_$*_stubs.m) $(EXTRA_SRCS) $(SRCS) $(LIBS) $(SPVC)
+	clang $(PFX) $(S2A_TESTLINK) $(MACSYS) $(EXTRA_FLAGS) $(OBJCFLAGS) -o $@ $(firstword $(wildcard tests/t_$*.c tests/t_$*.m)) $(wildcard tests/t_$*_stubs.m) $(EXTRA_SRCS) $(SRCS) $(LIBS) $(SPVC)
 
 # t_dsh_phone_fallback（P2-a D 路兜底单测）：额外链 ios/onphone_pack_shader.m，需要 libcompression
 $(OUT)/t_dsh_phone_fallback: EXTRA_SRCS := $(ROOT)/ios/onphone_pack_shader.m
@@ -153,7 +153,7 @@ $(OUT)/t_present_hdr: ../nvn/gfx/nvn/nvn2.c
 #   全程不提交任何命令缓冲（用「登记了栅栏但从不推进完成号」造挂死，主线程用 read 空管道冒充 waitUntilCompleted）
 $(OUT)/t_gpuwd: tests/t_gpuwd.c gal_gpuwd.h gal_gpuwd.m
 	@mkdir -p $(OUT)
-	clang $(PFX) $(MACSYS) $(OBJCFLAGS) -o $@ tests/t_gpuwd.c gal_gpuwd.m -framework Foundation
+	clang $(PFX) $(S2A_TESTLINK) $(MACSYS) $(OBJCFLAGS) -o $@ tests/t_gpuwd.c gal_gpuwd.m -framework Foundation
 
 # t_pso_registry 的着色器离线编成 metallib 放在可执行文件旁（10-23：单测不再现场编 MSL / 建归档，归档夹具按工具链指纹缓存，见 tests/fixture.h）
 $(OUT)/t_pso_registry_in/registry.metallib: tests/t_pso_registry.metal
