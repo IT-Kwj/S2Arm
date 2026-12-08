@@ -77,6 +77,25 @@ def load(path=None, c=None):
             raise SchemeError(f"下游方案 {s['id']} 的 bundle.rebuild 每项要写 32 位十六进制 mainBuildId 和形如 v2.3.8 的 before")  # 非玩家句
         if len(s["bundle"].get("commit", "")) != 40:
             raise SchemeError(f"下游方案 {s['id']} 的提交号要写全 40 位")  # 非玩家句
+        for plat, t in (s["targets"] or {}).items():
+            # 平台登记（ios / android）：做包工具、能在哪些电脑上出包、安卓的包名与 APK 都是给作业层直接用的，写坏了必须当下拦下
+            if not isinstance(t, dict) or not isinstance(t.get("tool"), str) or not t["tool"].strip():
+                raise SchemeError(f"下游方案 {s['id']} 的 targets.{plat} 要写 tool（做包工具的路径）")  # 非玩家句
+            hs = t.get("hosts") or ["mac"]
+            if not isinstance(hs, list) or any(h not in ("mac", "windows") for h in hs):
+                raise SchemeError(f"下游方案 {s['id']} 的 targets.{plat}.hosts 每项只能是 mac / windows")  # 非玩家句
+            if "package" in t and (not isinstance(t["package"], str) or not t["package"].strip()):
+                raise SchemeError(f"下游方案 {s['id']} 的 targets.{plat}.package 不能为空")  # 非玩家句
+            apk = t.get("apk")
+            if apk is not None:
+                if not isinstance(apk, dict) or not re.fullmatch(r"[0-9a-fA-F]{64}", str(apk.get("sha256", ""))):
+                    raise SchemeError(f"下游方案 {s['id']} 的 targets.{plat}.apk 要写 64 位十六进制 sha256")  # 非玩家句
+                if not re.fullmatch(r"v\d+(\.\d+)*", str(apk.get("tag", ""))):
+                    raise SchemeError(f"下游方案 {s['id']} 的 targets.{plat}.apk.tag 要写形如 v2.3.8 的版本")  # 非玩家句
+                if not isinstance(apk.get("urls"), list) or not apk["urls"]:
+                    raise SchemeError(f"下游方案 {s['id']} 的 targets.{plat}.apk.urls 不能为空")  # 非玩家句
+                if not t.get("package"):
+                    raise SchemeError(f"下游方案 {s['id']} 的 targets.{plat} 要装 APK 就要写 package（手机上的包名）")  # 非玩家句
         for t in s["titleIds"]:
             t = t.upper()
             if len(t) != 16 or any(ch not in "0123456789ABCDEF" for ch in t):
@@ -114,10 +133,18 @@ def update_of(game):
 HOST = "windows" if os.name == "nt" else "mac"
 
 
-def hosts(scheme):
-    """这个方案能在哪些电脑上出包：登记表 targets.ios.hosts（mac / windows）；没写 = 只有 mac（下游做包工具要在这台电脑上跑，
+PLATFORMS = ("ios", "android")   # 登记表 targets 认的平台：ios = iPhone / iPad 的独立 App 与导入包，android = 安卓的独立 APK 与导入包
+
+
+def target(scheme, plat="ios"):
+    """这个平台的登记（做包工具、能在哪些电脑上出包、安卓的包名与 APK）；没登记 → 空 dict（那个平台照原版方案出）"""
+    return (scheme.get("targets") or {}).get(plat) or {}
+
+
+def hosts(scheme, plat="ios"):
+    """这个平台能在哪些电脑上出包：登记表 targets.<plat>.hosts（mac / windows）；没写 = 只有 mac（下游做包工具要在这台电脑上跑，
     Windows 上能不能跑由下游包件决定，下游声明了才放开，#1272）"""
-    return (scheme["targets"].get("ios") or {}).get("hosts") or ["mac"]
+    return target(scheme, plat).get("hosts") or ["mac"]
 
 
 def versions(scheme):
@@ -131,10 +158,11 @@ def displays(scheme):
     return " / ".join(v.get("updateDisplay") or f"v{v['updateVersion']}" for v in versions(scheme))
 
 
-def eligibility(scheme, game, lang="zh", host=None):
-    """(能选, 原因)。① 这台电脑出不了这个方案的包（登记表 hosts 没有本机平台）；② 下游按某一版程序逐字节改写，别的版本做不出来：
-    原因写清只支持哪一版、现在是哪一版、怎么办（lang = zh / en）"""
-    if (host or HOST) not in hosts(scheme):
+def eligibility(scheme, game, lang="zh", host=None, plat="ios"):
+    """(能选, 原因)。① 这台电脑出不了这个平台的下游包（登记表 targets.<plat>.hosts 没有本机平台）；② 下游按某一版程序逐字节改写，别的版本做不出来：
+    原因写清只支持哪一版、现在是哪一版、怎么办（lang = zh / en）。plat 缺省 ios（确认页与读库按 iPhone 的登记判）
+    """
+    if (host or HOST) not in hosts(scheme, plat):
         if lang == "en":
             return False, f"{scheme['name']} can be built on a Mac only for now; use S2Arm on a Mac to choose it"
         return False, f"{scheme['name']} 目前只能在 Mac 上出包：用 Mac 版 S2Arm 才能选它"  # 非玩家句
@@ -153,11 +181,14 @@ def eligibility(scheme, game, lang="zh", host=None):
 
 
 def describe(c, game, schemes=None):
-    """读库时附在每款游戏上的 downstream 字段（没命中 → None）：方案、能不能选与原因、终端、确认页文案、玩家上次的选择（None = 没选过，第一次导出弹确认页）"""
+    """读库时附在每款游戏上的 downstream 字段（没命中 → None）：方案、能不能选与原因、登记了哪些平台、终端、确认页文案、玩家上次的选择（None = 没选过，第一次导出弹确认页）。
+    「能不能选」按本机能出的平台判（两个平台都登记时看 iPhone 那份：确认页上推荐按钮只有一个，版本要求两个平台共用）"""
     s = match(game, schemes, c)
     if not s:
         return None
-    ok, why = eligibility(s, game)
+    plats = sorted(s["targets"])
+    here = [p for p in plats if HOST in hosts(s, p)]
+    ok, why = eligibility(s, game, plat=(here or plats or ["ios"])[0])
     choice = read(_choice_path(c, game["id"], create=False), None)
     return dict(id=s["id"], name=s["name"], repo=s["repo"], tag=s["bundle"]["tag"], commit=s["bundle"]["commit"], license=s["license"],
                 targets=sorted(s["targets"]), eligible=ok, reason=dict(zh=why, en=eligibility(s, game, "en")[1]), copy=s["copy"],   # 界面按语言挑
@@ -185,14 +216,19 @@ def set_choice(c):
     return dict(gameId=gid, scheme=want)
 
 
+def chosen(c, gid):
+    """这款玩家记下的方案 id（这款文件夹 downstream.json；"" = 没选过或选了原版）。出包 / 装机按它分流，出包编排按它把 scheme 传进子作业"""
+    rec = read(_choice_path(c, gid, create=False), None) if gid else None
+    return (rec.get("scheme") or "") if isinstance(rec, dict) else ""
+
+
 def requested(c, game):
     """这一单走不走下游：请求带 scheme 键就按它（"" = 原版）；不带就按玩家在确认页记下的选择（这款文件夹 downstream.json）。
     这样各个前端（两版 Mac 启动器、出包编排的子作业、s2armctl）只管弹确认页记选择，出包 / 装机请求不用各自加字段。→ 方案或 None（原版）"""
     if "scheme" in c.r:
         want = c.r.get("scheme") or ""
     else:
-        choice = read(_choice_path(c, game.get("id", ""), create=False), None) if game.get("id") else None
-        want = (choice or {}).get("scheme") or "" if isinstance(choice, dict) else ""
+        want = chosen(c, game.get("id", ""))
     if not want:
         return None
     s = match(game, c=c)
@@ -427,19 +463,30 @@ def build_ios(c, game, scheme):
 
 # ---------- 装到 iPhone ----------
 
-def last_record(c, gid, scheme):
+def last_record(c, gid, scheme, plat="ios"):
+    """这个平台上次出的包（ios = record.json、android = record-android.json；两个平台的产物不同，记录分开存）"""
     import layout
-    rec = read(layout.path(c, gid, "downstream", scheme["id"], "record.json", create=False), None)
-    return rec if isinstance(rec, dict) and Path(rec.get("ipa") or "").is_file() and Path(rec.get("pack") or "").is_dir() else None
+    rec = read(layout.path(c, gid, "downstream", scheme["id"], _record_name(plat), create=False), None)
+    if not isinstance(rec, dict):
+        return None
+    if plat == "ios":
+        return rec if Path(rec.get("ipa") or "").is_file() and Path(rec.get("pack") or "").is_dir() else None
+    return rec if Path(rec.get("androidDir") or "").is_dir() and Path(rec.get("apk") or "").is_file() else None
 
 
-def need_record(c, gid, scheme):
+def _record_name(plat):
+    return {"ios": "record.json", "android": "record-android.json"}.get(plat, f"record-{plat}.json")
+
+
+def need_record(c, gid, scheme, plat="ios"):
     """装机 / 导出用的出包记录。没出过 → 说先导出；是产物不同的旧版包件出的（12-01 v2.3.4 → v2.3.6：iOS 壳和导入包新旧不通用）→ 不悄悄拿旧件，
     以 downstream_old_package 停下问玩家：仍装旧版（带 acceptOldPackage 重发，照装这套旧 ipa + 旧资源包，它们是同一次出的、手机上照常能玩）或去导出新版。
+    安卓的 APK 与导入包是另一对产物（record-android.json），新旧口径相同：按产物代号判、命中 rebuild 就问。
     认得出的风险让玩家确认后继续（11-11 原则），不替他拒"""
-    rec = last_record(c, gid, scheme)
+    rec = last_record(c, gid, scheme, plat)
     if not rec:
-        raise Failure(f"这款还没用 {scheme['name']} 出过 iPhone 包：先导出 iPhone 包。", code="job_failed")
+        what = { "ios": "iPhone 包", "android": "安卓包" }.get(plat, plat + " 包")
+        raise Failure(f"这款还没用 {scheme['name']} 出过 {what}：先导出 {what}。", code="job_failed")
     # 按产物代号判新旧（12-02 v2.3.7：包件提交号变了，但 1.0.34 的产物与 v2.3.6 逐字节相同、代号仍是 3.3.94012-r46）：
     #   出包记录里的 product 等于登记表 bundle.product 就是同一套产物，照装不问；记录或登记表没写代号时退回按提交号比
     same = (rec.get("product") == scheme["bundle"]["product"]) if rec.get("product") and scheme["bundle"].get("product") \
@@ -526,6 +573,146 @@ def install_ios(c, game, scheme):
     atomic(out_dir(c, gid, scheme) / "record.json", record)
     # openToFinish：两端完成页写「已传到 iPhone，打开会自动完成安装」，并照常提示第一次打开前信任开发者（免费账号）
     return dict(bundleId=bid, device=dev["name"], team=team["name"], free=team["free"], packFiles=files, packBytes=size, downstream=record, openToFinish=True)
+
+
+# ---------- 出安卓包 ----------
+
+DATA_SUFFIXES = (".data", ".data.holes", ".build.config")   # 手机上 GameDir/data 要的：18 个 .data + .build.config（有 .data.holes 一起带）
+ANDROID_REMOTE = "/sdcard/Download/S2X/D2R Mobile"   # 下游安卓 App 读资源的固定位置（docs/ANDROID.zh-CN.md 第二步）  # 非玩家句
+
+
+def apk_cache(c, scheme):
+    """安卓 APK 的下载缓存（文件名带登记的 sha256 前 16 位）：已有且核得上直接用；否则逐个地址下、每个地址最多两遍，核不上不用"""
+    a = target(scheme, "android").get("apk") or {}
+    if not a.get("sha256") or not a.get("urls"):
+        raise Failure(f"{scheme['name']} 的安卓 App 还没登记，现在只能用原版方案出安卓包。", code="download_failed")
+    root = contained(c.private, c.private / "downstream" / scheme["id"] / "apk")
+    p = root / f"{scheme['id']}-{a['sha256'][:16]}.apk"
+    if p.is_file() and file_sha256(p) == a["sha256"]:
+        return p
+    make_dirs(root)
+    last = ""
+    for url in [u for u in a["urls"] for _ in (1, 2)]:
+        part = p.with_suffix(".part")
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "S2Arm"}), timeout=120) as r, open(part, "wb") as f:
+                for chunk in iter(lambda: r.read(1 << 20), b""):
+                    f.write(chunk)
+        except OSError as e:   # urllib 的网络错误都是 OSError 子类
+            last = str(e); part.unlink(missing_ok=True); continue
+        if file_sha256(part) == a["sha256"]:
+            os.replace(part, p); return p
+        last = "校验不对"; part.unlink(missing_ok=True)  # 非玩家句
+    raise Failure(f"{scheme['name']} 的安卓 App 下载不下来：{last}。检查网络后再点一次。", code="download_failed")
+
+
+def build_android(c, game, scheme, keep_input=False):
+    """走下游方案出安卓导入包（与 build_ios 同框架）：后台下包件 ‖ 共用解包 → 核程序版本 → 包件里的安卓做包工具
+    （S2Arm 自带的 Python；--shell 用壳 zip 里预编的翻译工具与贴图库，作业机不装 .NET / clang）→ <out>/android/
+    → 另下登记的 APK 并核 sha256 → 记这份成对产物（record-android.json）。
+    keep_input：接着要装到手机时留住在 work 下展开的 RomFS（data 从这里推），装机完由 release_android_input 删"""
+    t = target(scheme, "android")
+    if not t:
+        raise Failure(f"{scheme['name']} 没登记安卓。", code="job_failed")
+    from build import ensure_extract
+    import milestones as ms
+    gid = game["id"].upper()
+    out = out_dir(c, gid, scheme)
+    logs = c.private / "logs" / c.task
+    make_dirs(logs)
+    fetch = BundleFetch(c, scheme).start()
+    kind = "android_downstream_push" if keep_input else "android_downstream"   # 要装机的那一单多一步「推到手机」
+    ms.plan(c, sum(p.get("size", 0) for p in {p["sha256"]: p for p in _selected(game)}.values()) / 1e9, kind)
+    extraction = ensure_extract(c, game, _selected(game), c.env(), logs)   # 进「解包」里程碑；包件同时在后台下
+    _check_exefs(scheme, extraction)
+    bundle = fetch.join()
+    ms.enter(c, "android")
+    work = work_dir(out, scheme)
+    env = dict(c.env(), DM_ROOT=str(work), PYTHONUTF8="1")
+    game_dir, expanded = _downstream_input(c, extraction, work)
+    data = Path(game_dir) / "romfs" / "data"   # 手机上要的那份游戏资源（18 个 .data + .build.config）
+    android = out / "android"
+    if android.exists() or android.is_symlink():
+        import layout
+        layout.remove_tree(android)   # 上一版导入包不清掉会混进新包、一起推到手机
+    try:
+        c.run([sys.executable, bundle / "src" / t["tool"], "--shell", bundle / "shell.zip", game_dir, out],
+              logs / "downstream-android.log", env)
+    finally:
+        if expanded is not None and not keep_input:
+            shutil.rmtree(game_dir, ignore_errors=True)   # 展开的 RomFS 是一整份游戏资源：不装机就做完删
+    if not (android / "pack_info.txt").is_file():
+        raise Failure(f"{scheme['name']} 做包结束了，但没写出导入包，请查看日志。", code="package_failed")  # 非玩家句
+    apk = apk_cache(c, scheme)
+    info = read(bundle / "bundle.json", {})
+    record = dict(scheme=scheme["id"], name=scheme["name"], repo=scheme["repo"], tag=info.get("tag"), commit=info.get("commit"),
+                  product=info.get("product"), mainBuildId=main_build_id(extraction), gameId=gid, package=t["package"],
+                  androidDir=str(android), dataDir=str(data), apk=str(apk), apkSha256=t["apk"]["sha256"],
+                  inputDir=str(game_dir) if expanded is not None else None, at=time.time())
+    atomic(out / "record-android.json", record)
+    size = sum(f.stat().st_size for f in android.rglob("*") if f.is_file())
+    return dict(outputPath=str(out), androidDir=str(android), apk=str(apk), androidBytes=size, downstream=record, graphicsMode="downstream")
+
+
+def release_android_input(record):
+    """删掉出包时在 work 下展开的 RomFS（装机用完就该走；5.6 GB）"""
+    d = (record or {}).get("inputDir")
+    if d and Path(d).is_dir():
+        import layout
+        layout.remove_tree(Path(d))
+
+
+def install_android(c, serial, record):
+    """装到安卓手机：① adb install -r 登记的那份 APK ② 把游戏资源推到 Download/S2X/D2R Mobile/data/（同名同大小跳过）
+    ③ 先删手机上的旧导入包再推 <out>/android/ ④ 替玩家打开「所有文件访问」（失败只打黄，App 自己会引导授权）⑤ 拉起 App。
+    APK 报 INSTALL_FAILED_UPDATE_INCOMPATIBLE（手机上装着同包名、别人签的版本）：记具名失败停下，绝不自动卸载——存档在 App 里，卸载就没了"""
+    import android_export as ax
+    pkg, apk = record["package"], Path(record["apk"])
+    android, data = Path(record["androidDir"]), Path(record.get("dataDir") or "")
+    adb = ax.fetch_adb(c)
+    def fail(text, code="android_install_failed", reason=None):
+        raise Failure("安卓 App 已出好，装到手机没成功。", code=code, internal=str(text)[-600:],
+                      facts=dict(reason=reason or ax.install_reason(str(text)), serial=serial, package=pkg))
+    c.begin("装安卓 App", 1, 4)
+    rc, text = ax._adb(adb, serial, "install", "-r", str(apk), timeout=None)
+    if rc:
+        if "INSTALL_FAILED_UPDATE_INCOMPATIBLE" in text or "signatures do not match" in text:
+            raise Failure(f"手机上装着同一个包名、别的签名的 {record.get('name') or 'App'}，装不上。"
+                          f"先打开它在 App 里备份存档，再从手机设置里卸载那个版本，然后点「重新推到手机」。",
+                          code="android_signature_conflict", internal=text[-600:],
+                          facts=dict(reason="signature_conflict", serial=serial, package=pkg))
+        fail(text)
+    c.begin("推游戏资源（只推手机上还没有的；第一次要几分钟）", 2, 4)
+    files = sorted(p for p in data.iterdir() if p.is_file() and p.name.endswith(DATA_SUFFIXES)) if data.is_dir() else []
+    if not files:
+        raise Failure("解包目录里没有游戏资源（RomFS/data），装不了：重新导出安卓包。", code="package_failed")  # 非玩家句
+    ax._adb(adb, serial, "shell", "mkdir", "-p", f"{ANDROID_REMOTE}/data", timeout=60)
+    for f in files:
+        size = f.stat().st_size
+        rc, text = ax._adb(adb, serial, "shell", "stat", "-c", "%s", f"{ANDROID_REMOTE}/data/{f.name}", timeout=60)
+        if rc == 0 and text.strip().isdigit() and int(text.strip()) == size:   # 手机上这份大小一样：跳过
+            continue
+        rc, text = ax._adb(adb, serial, "push", str(f), f"{ANDROID_REMOTE}/data/{f.name}", timeout=None)
+        if rc:
+            fail(text)
+    c.begin("推导入包（先删掉手机上的旧导入包）", 3, 4)
+    rc, text = ax._adb(adb, serial, "shell", "rm", "-rf", f"{ANDROID_REMOTE}/android", timeout=120)
+    if rc:
+        fail(text)
+    rc, text = ax._adb(adb, serial, "push", str(android), f"{ANDROID_REMOTE}/", timeout=None)
+    if rc:
+        fail(text)
+    c.begin("拉起 App", 4, 4)
+    rc, text = ax._adb(adb, serial, "shell", "appops", "set", "--uid", pkg, "MANAGE_EXTERNAL_STORAGE", "allow", timeout=60)
+    if rc:   # 替玩家打开「所有文件访问」：这一步失败不停，App 第一次打开时自己会整屏提示、跳系统设置
+        print(f"【黄】没替玩家打开「所有文件访问」（App 自己会引导授权）：{text.strip()[:200]}", file=sys.stderr)  # 非玩家句
+    rc, text = ax._adb(adb, serial, "shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1", timeout=60)
+    if rc:
+        fail(text)
+    out = out_dir(c, record["gameId"], {"id": record["scheme"]})
+    saved = dict(record, installed=dict(at=time.time(), serial=serial, package=pkg))
+    atomic(out / _record_name("android"), saved)
+    return dict(installedSerial=serial, package=pkg, downstream=saved)
 
 
 # ---------- 导出自签包（#2329）----------

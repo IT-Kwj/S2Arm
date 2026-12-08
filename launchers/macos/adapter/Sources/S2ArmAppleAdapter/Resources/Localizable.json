@@ -9880,10 +9880,6 @@
   "en": "The {0} game data is incomplete: export the iPhone version again."
  },
  {
-  "source": "下游方案只能装到 iPhone",
-  "en": "This port can only be installed on iPhone"
- },
- {
   "source": "这款选了下游深度方案（独立 App），它的资源要由电脑推进手机，导出的自签包里装不下。",
   "en": "This game uses a dedicated port (a separate app). Its resources are copied to the phone from your computer, so they can't go into an exported self-sign package."
  },
@@ -11518,5 +11514,9 @@
  {
   "source": "{0} / {1}（随包预编的工具只有 x86_64 Linux 版）",
   "en": "{0} / {1} (the bundled prebuilt tools are x86_64 Linux only)"
+ },
+ {
+  "source": "下游方案只能装到它自己的手机 App",
+  "en": "This port can only be installed into its own phone app"
  }
 ]

@@ -4505,7 +4505,7 @@
   "放好游戏资源（同盘不另占空间）": "Colocando los datos del juego (sin espacio extra en el mismo disco)",
   "写说明": "Escribiendo las instrucciones",
   "{0} 的资源包不完整：重新导出 iPhone 包。": "Los datos del juego de {0} están incompletos: vuelve a exportar la versión de iPhone.",
-  "下游方案只能装到 iPhone": "Esta adaptación solo se puede instalar en el iPhone",
+  "下游方案只能装到它自己的手机 App": "Esta adaptación solo se puede instalar en su propia aplicación para el teléfono",
   "这款选了下游深度方案（独立 App），它的资源要由电脑推进手机，导出的自签包里装不下。": "Este juego usa una adaptación dedicada (una app independiente). Sus recursos se copian al teléfono desde tu ordenador, así que no caben en un paquete autofirmado exportado.",
   "有几张开发者证书，这台设备还没选用哪一张：在启动器里给这台选一张证书再装。": "Hay varios certificados de desarrollador guardados y aún no se eligió ninguno para este dispositivo. Elige uno en el lanzador y vuelve a instalar.",
   "在出包页「我的开发者证书」里给这台设备选一张证书，再点「重试」。": "En la página de exportación, en «Mi certificado de desarrollador», elige un certificado para este dispositivo y haz clic en «Reintentar».",

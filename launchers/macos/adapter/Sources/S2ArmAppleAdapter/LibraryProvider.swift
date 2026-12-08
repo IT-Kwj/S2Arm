@@ -31,9 +31,19 @@ public struct GamePackage: Equatable {
 /// 游戏库里的一款（catalog 作业 result.games 的一项，只取界面要的字段）。
 /// 下游深度方案（pack/downstream/schemes.json）：方案、能不能选与原因、确认页文案（中英）、玩家上次的选择（nil = 没选过；"" = 仍用原版）
 public struct DownstreamOffer: Equatable {
-    public struct Copy: Equatable { public let title: String; public let body: String; public let points: [String]; public let recommend: String; public let original: String }
+    /// 确认页文案：points = 各平台共用，targetPoints = 某个平台专属（ios / android）；界面按玩家这次勾的平台拼
+    public struct Copy: Equatable {
+        public let title: String; public let body: String; public let points: [String]; public let targetPoints: [String: [String]]
+        public let recommend: String; public let original: String
+        /// 这一次要显示的要点：共用几条 + 勾了的平台的专属几条（按 ExportPlatform 的页面顺序，同一个平台内按登记顺序）
+        public func points(for platforms: [ExportPlatform]) -> [String] {
+            points + ExportPlatform.allCases.filter { platforms.contains($0) }.flatMap { targetPoints[$0.rawValue] ?? [] }
+        }
+    }
     public let id: String
     public let name: String
+    /// 方案登记了哪些平台的专属方案（ios / android）：勾了其中任何一个才弹确认页
+    public let targets: [String]
     public let eligible: Bool
     public let reason: [String: String]
     public let copy: [String: Copy]
@@ -41,17 +51,23 @@ public struct DownstreamOffer: Equatable {
     public init?(catalog d: [String: Any]) {
         guard let id = d["id"] as? String, let name = d["name"] as? String else { return nil }
         self.id = id; self.name = name; self.eligible = d["eligible"] as? Bool ?? false
+        self.targets = d["targets"] as? [String] ?? []
         self.reason = d["reason"] as? [String: String] ?? [:]
         var copy: [String: Copy] = [:]
         for (lang, v) in d["copy"] as? [String: [String: Any]] ?? [:] {
             copy[lang] = Copy(title: v["title"] as? String ?? "", body: v["body"] as? String ?? "", points: v["points"] as? [String] ?? [],
+                              targetPoints: v["targetPoints"] as? [String: [String]] ?? [:],
                               recommend: v["recommend"] as? String ?? "", original: v["original"] as? String ?? "")
         }
         self.copy = copy; self.choice = d["choice"] as? String
     }
-    /// 按界面语言挑（zh-Hans → zh；没有就退回中文）
-    public func text(_ language: String) -> Copy? { copy[language.hasPrefix("zh") ? "zh" : String(language.prefix(2))] ?? copy["zh"] }
-    public func why(_ language: String) -> String { reason[language.hasPrefix("zh") ? "zh" : String(language.prefix(2))] ?? reason["zh"] ?? "" }
+    /// 按界面语言挑：先按原样（zh-Hant 与 l10n 目录名一致）、再退到两字母（zh-Hans → zh）、最后退回中文
+    public func text(_ language: String) -> Copy? {
+        copy[language] ?? copy[String(language.prefix(2))] ?? copy["zh"]
+    }
+    public func why(_ language: String) -> String {
+        reason[language] ?? reason[String(language.prefix(2))] ?? reason["zh"] ?? ""
+    }
     /// 选了下游且条件满足（出包会走下游）
     public var chosen: Bool { eligible && !(choice ?? "").isEmpty }
 }

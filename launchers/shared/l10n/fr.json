@@ -4505,7 +4505,7 @@
   "放好游戏资源（同盘不另占空间）": "Mise en place des données du jeu (sans espace supplémentaire sur le même disque)",
   "写说明": "Rédaction des instructions",
   "{0} 的资源包不完整：重新导出 iPhone 包。": "Les données du jeu {0} sont incomplètes : exportez de nouveau la version iPhone.",
-  "下游方案只能装到 iPhone": "Ce portage ne peut être installé que sur l'iPhone",
+  "下游方案只能装到它自己的手机 App": "Ce portage ne peut être installé que dans sa propre application sur le téléphone",
   "这款选了下游深度方案（独立 App），它的资源要由电脑推进手机，导出的自签包里装不下。": "Ce jeu utilise un portage dédié (une app distincte). Ses ressources sont copiées sur le téléphone depuis votre ordinateur, elles ne peuvent donc pas aller dans un paquet exporté à signer vous-même.",
   "有几张开发者证书，这台设备还没选用哪一张：在启动器里给这台选一张证书再装。": "Plusieurs certificats de développeur sont enregistrés et aucun n'est encore choisi pour cet appareil. Choisissez-en un dans le lanceur, puis réinstallez.",
   "在出包页「我的开发者证书」里给这台设备选一张证书，再点「重试」。": "Sur la page d'exportation, sous « Mon certificat de développeur », choisissez un certificat pour cet appareil, puis cliquez sur « Réessayer ».",
