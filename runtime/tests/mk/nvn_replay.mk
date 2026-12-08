@@ -117,6 +117,21 @@ native-test-split_default:
 	  echo '【负对照结束】期望写反编不过（应有的红）'; echo '✓ t_split_default：交段笔数缺省 非安卓 300 / 安卓 64'
 TEST_TARGETS += native-test-split_default
 
+# nvk_sync_lag 缺省（nvk_sync_lag.h NVK_SYNC_LAG_DEFAULT）：编译期断言非安卓 1 / 安卓 6，
+# 运行时各起进程核缺省与 debug.s2a.nvk_sync_lag=1 回退；期望写反必须编不过。
+.PHONY: native-test-sync_lag_default
+native-test-sync_lag_default:
+	@mkdir -p $(BUILD)/tests
+	@sl='-std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -I$(NVN_REPLAY_DIR)'; \
+	  $(CC) $$sl -DT_EXPECT_LAG=1 -o $(BUILD)/tests/t_sync_lag_default_1 graphics/nvn/tests/t_sync_lag_default.c && \
+	  $(BUILD)/tests/t_sync_lag_default_1 && $(BUILD)/tests/t_sync_lag_default_1 1 && \
+	  $(CC) $$sl -DS2A_TEST_ANDROID_SPLIT -DT_EXPECT_LAG=6 -o $(BUILD)/tests/t_sync_lag_default_6 graphics/nvn/tests/t_sync_lag_default.c && \
+	  $(BUILD)/tests/t_sync_lag_default_6 && $(BUILD)/tests/t_sync_lag_default_6 1 || { echo '【红】sync lag 缺省：非安卓应为 1、安卓应为 6，且都能被 nvk_sync_lag=1 回退'; exit 1; }; \
+	  echo '【负对照开始】sync lag 缺省期望写反'; \
+	  if $(CC) $$sl -DT_EXPECT_LAG=6 -fsyntax-only graphics/nvn/tests/t_sync_lag_default.c 2>/dev/null; then echo '【红】负对照没红：非安卓期望写成 6 也编过了'; exit 1; fi; \
+	  echo '【负对照结束】期望写反编不过（应有的红）'; echo '✓ t_sync_lag_default：缺省 非安卓 1 / 安卓 6，nvk_sync_lag=1 两档都回退'
+TEST_TARGETS += native-test-sync_lag_default
+
 # native-test-nvn_res：资源池与绑定构造的省重（贴图内容纪元 / 整组绑定沿用 / 驱动段暂存按内容命中 / 换管线按布局立脏）。
 # 与 t_nvn_replay 共用同一份替身（重命名它的 main 后 include）。
 .PHONY: native-test-nvn_res

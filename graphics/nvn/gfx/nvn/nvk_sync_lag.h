@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // 开关 nvk_sync_lag（跨帧重叠档，回放层 rp_exec.c nvn_be_wait 的语义：0 旧行为真等 / 1 一次提交在飞 / 2 诊断一律不等 /
-//   3 每帧一次额度 / 4 数据相关 / 6 有界跨帧重叠）的缺省值只在这里一处。读它的地方一律经 nvk_sync_lag()：
-//   回放层的重叠档、回放层的「每帧一次额度」、后端 nvk_mem_cached 的缺省（重叠开着时主机可见缓冲走 HOST_CACHED）。
-//   以前三处各写一个缺省（回放 6、另两处 0），后端那条「跟随重叠档」在缺省配置下从没生效。
-//   S2Harmony 的宿主单测 android/tests/nvk_sync_lag_source_test.sh 核「只此一处读这个开关」；S2Arm 没有这个测试（见下一行的例外）。
-//   S2Arm 的安卓后端（backend_vulkan.c nvk_mem_cached）还按自己的缺省 0 现读，不跟这里：改成跟随会让安卓缺省走 HOST_CACHED，要安卓真机证据再接。
+//   3 每帧一次额度 / 4 数据相关 / 6 有界跨帧重叠）的缺省值只在这里一处，回放层读它的地方一律经 nvk_sync_lag()。
+//   后端 nvk_mem_cached 的缺省仍按显式 nvk_sync_lag 属性读（未设属性时回退 0）；平台缺省 6 不会把它打开，
+//   默认态保持 mc=0（三芯 mc=0 与 mc=1 FPS 一致，省约 180 MB）。
+//   S2Harmony 的宿主单测 android/tests/nvk_sync_lag_source_test.sh 核「只此一处读这个开关」；S2Arm 没有这个测试。
 #ifndef NVK_SYNC_LAG_H
 #define NVK_SYNC_LAG_H
 #include "nvn_plat.h"
-// 缺省分端：鸿蒙 6（有界跨帧重叠，ADR-015）；安卓保持 S2Arm 现值 1（回放层原缺省），待安卓真机证据再开 6
-#if defined(__OHOS__)
+// 缺省分端：鸿蒙 / 安卓 6（有界跨帧重叠，ADR-015；Adreno 830 / Mali-G925 / Mali-G710 三芯真机已验），其他平台保持回放层原缺省 1。
+// 安卓可用 debug.s2a.nvk_sync_lag=1 回退到原行为。S2A_TEST_ANDROID_SPLIT 让宿主单测按安卓缺省编译。
+#if defined(__OHOS__) || defined(__ANDROID__) || defined(S2A_TEST_ANDROID_SPLIT)
 #define NVK_SYNC_LAG_DEFAULT 6
 #else
 #define NVK_SYNC_LAG_DEFAULT 1
