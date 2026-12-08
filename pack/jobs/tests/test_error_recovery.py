@@ -617,7 +617,7 @@ raise SystemExit(main.main())
             return True, "10.0.403"
         self.metal_ok = False; self.metal_error = "license agreement not accepted"
         with patch.object(toolchain, "probe", probe), patch.object(toolchain, "reader", return_value=Path("fixture.dll")), \
-             patch("platform.mac_ver", return_value=("26.0", (), "")):
+             patch("platform.mac_ver", return_value=("26.0", (), "")), patch("install.xcode_account", return_value=(False, [])):   # Xcode 账号读 defaults / 钥匙串，是外部探测（macOS 才有 defaults）
             failed = {r["name"]: r for r in toolchain.preflight(self.c)["checks"]}
             self.assertEqual(failed["Metal 编译组件"]["diagnostic"]["code"], "xcode_setup_required")
             self.assertEqual(failed["Metal 编译组件"]["action"], "openXcode")
@@ -659,7 +659,8 @@ raise SystemExit(main.main())
              patch.object(toolchain, "reader", return_value=Path("synthetic-reader.dll")), \
              patch.object(toolchain, "input_interface", return_value=(True, "fixture")), \
              patch.object(self.c, "require_source"), \
-             patch.object(ipa, "dotnet_sdk", return_value=(developer, developer / "dotnet") if sdk else (None, None)):
+             patch.object(ipa, "dotnet_sdk", return_value=(developer, developer / "dotnet") if sdk else (None, None)), \
+             patch("install.xcode_account", return_value=(False, [])):   # Xcode 账号读 defaults / 钥匙串，是外部探测（macOS 才有 defaults）
             return {row["name"]: row for row in toolchain.preflight(self.c)["checks"]}
 
     def test_t75_content_invalid_recovery(self):

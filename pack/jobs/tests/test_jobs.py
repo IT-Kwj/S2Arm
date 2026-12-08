@@ -595,6 +595,7 @@ class JobsTests(unittest.TestCase):
              "connectionProperties": {"tunnelState": "disconnected", "transportType": "wired", "pairingState": "paired"}},
             {"identifier": "N", "hardwareProperties": {"reality": "physical", "platform": "iOS"}, "connectionProperties": {"tunnelState": "unavailable", "transportType": None, "pairingState": "paired"}},
             {"identifier": "U", "hardwareProperties": {"reality": "physical", "platform": "iOS"}, "connectionProperties": {"tunnelState": "disconnected", "transportType": "wired", "pairingState": "unpaired"}}]}}
+        self.c.r["developerDir"] = str(self.root / "synthetic-developer")   # GPU 架构查询打桩：不读跑测这台机器上的 Xcode（没装 Xcode 的 Linux 门禁也能跑）
         with um.patch.object(diag, "devicectl", lambda c, *a, timeout=120: (0, devices, "")), um.patch.object(target, "gpu_arch", lambda *a: "g18"):
             self.assertEqual([d["id"] for d in target.connected(self.c)], ["W", "N", "U"])
 

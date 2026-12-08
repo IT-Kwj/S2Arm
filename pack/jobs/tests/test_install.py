@@ -495,6 +495,7 @@ class FlowTests(unittest.TestCase):
 
     def test_probe_reports_why_device_list_unreadable(self):
         """出包页设备探测：读不到设备列表（超时）→ connected 空 + connectedError 带原因，界面据此说「读不到」而不是「把 iPhone 插上」；读得到 → connectedError 空"""
+        self.c.r["developerDir"] = str(self.root / "synthetic-developer")   # 设备特征库查询都打桩：不读跑测这台机器上的 Xcode（没装 Xcode 的 Linux 门禁也能跑）
         import target
         with um.patch.object(target, "device_list", return_value=([], "读取设备列表超时：解锁手机，重新插一次数据线再试。", "timeout", "")), \
              um.patch.object(target, "models", return_value=[]), um.patch.object(target, "os_choices", return_value=[]), um.patch.dict(self.c.r, {}, clear=False):
@@ -778,6 +779,7 @@ class FlowTests(unittest.TestCase):
 
     def test_phone_requires_a_chosen_device(self):
         """真装机（phone）不带设备号（11-13 改）：只连着一台就装它；多台才拒（device_required，要玩家选）。期望手写"""
+        self.c.r["developerDir"] = str(self.root / "synthetic-developer")   # 设备特征库查询都打桩：不读跑测这台机器上的 Xcode（没装 Xcode 的 Linux 门禁也能跑）
         import diag, target
         self.c.r.pop("device", None)
         for devs, ok in (([self._p(name="唯一一台", tunnel="connected")], True), ([self._p(), self._p(name="乙", ident="D2")], False)):
@@ -881,7 +883,7 @@ class KeptNroTests(unittest.TestCase):
         (src / "readme.txt").write_text("x")
         msgs = self._msgs()
         self.assertEqual(build.keep_runtime_nros(self.c, self.G, src), 1)
-        kept = self.c.library / f"games/{self.G}/nro_kept"
+        kept = self.c.library / f"games/{self.G.upper()}/nro_kept"   # 游戏文件夹名是大写程序号（layout.game_dir）；APFS 不分大小写才碰巧读得到小写路径
         self.assertEqual(sorted(p.name for p in kept.iterdir()), [f"{sg}.nro"])
         self.assertEqual((kept / f"{sg}.nro").read_bytes(), good)
         self.assertEqual(len(msgs), 1)
@@ -906,7 +908,7 @@ class KeptNroTests(unittest.TestCase):
         with um.patch.object(diag, "devicectl", devicectl):
             n1 = install.pull_kept_nros(self.c, "C891", "s2arm.z", self.G)
             n2 = install.pull_kept_nros(self.c, "C891", "s2arm.z", self.G)
-        kept = self.c.library / f"games/{self.G}/nro_kept"
+        kept = self.c.library / f"games/{self.G.upper()}/nro_kept"   # 游戏文件夹名是大写程序号（layout.game_dir）；APFS 不分大小写才碰巧读得到小写路径
         self.assertEqual((n1, n2, sorted(p.name for p in kept.iterdir())), (1, 0, [f"{sg}.nro"]))
         self.assertEqual(len(msgs), 1)
         self.assertEqual(calls.count("from"), 3)   # 第一次拉两个 .nro（名不符的拉回后核内容丢掉）；第二次好的已在、只再拉名不符那个：共 3 次
@@ -921,7 +923,7 @@ class KeptNroTests(unittest.TestCase):
         def touched(work): raise AssertionError("Windows 不该连手机收 NRO")
         ph.client = touched
         self.assertEqual(ph.pull_kept([self.G]), 0)
-        self.assertFalse((self.c.library / f"games/{self.G}/nro_kept").exists())
+        self.assertFalse((self.c.library / f"games/{self.G.upper()}/nro_kept").exists())
 
     def test_pull_skips_only_when_the_phone_is_in_use(self):
         # 只按真冲突互斥（候选验收：升级首启迁移几分钟，前端「有任何作业就整轮跳过」，拉回拖到第 360 秒）。期望手写：
@@ -950,7 +952,7 @@ class PullSeenTests(unittest.TestCase):
         return r, got
 
     def test_append_overwrite_and_fork(self):
-        seen = self.c.library / "games/0100c2500fc20000/seen"
+        seen = self.c.library / "games/0100C2500FC20000/seen"   # 游戏文件夹名是大写程序号（layout.game_dir）；区分大小写的盘上小写路径不存在
         r, got = self._pull(None)
         self.assertEqual((r, got["src"], seen.exists()), (False, "Documents/wire/0100C2500FC20000/pso_user.tsv", False))   # 机上没有不算错
         self.assertTrue(self._pull("S\ta\n")[0]); self.assertEqual((seen / "00000000-0000000000000002.tsv").read_text(), "S\ta\n")

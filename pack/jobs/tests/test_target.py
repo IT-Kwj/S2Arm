@@ -109,6 +109,7 @@ class TargetTests(JobCase):
         self.assertEqual([r["id"] for r in rows], ["real-no-reality", "real-null-reality"])
 
     def test_target_probe_preserves_error_code(self):
+        self.c.r["developerDir"] = str(self.root / "synthetic-developer")   # 机型 / 系统表都打桩：不读跑测这台机器上的 Xcode（没装 Xcode 的 Linux 门禁也能跑）
         with patch.object(target, "device_list", return_value=([], "", None, None)), \
              patch.object(target, "models", side_effect=target.TargetError("missing database", code="xcode_unavailable")):
             with self.assertRaises(Failure) as raised:
@@ -117,6 +118,7 @@ class TargetTests(JobCase):
 
     def test_target_probe_quick_skips_device_list(self):
         # quick：只给机型 / 系统静态表，不读连着的设备（出包页立刻能选机型；10-26 维护者：机型表等设备探测 61 秒）
+        self.c.r["developerDir"] = str(self.root / "synthetic-developer")   # 机型 / 系统表都打桩：不读跑测这台机器上的 Xcode（没装 Xcode 的 Linux 门禁也能跑）
         fixture = [dict(name="fixture", productType="iPhone18,2", gpuArch="applegpu_g18p")]
         self.c.r["quick"] = True
         with patch.object(target, "device_list", side_effect=AssertionError("quick 不该读设备")), \
@@ -131,6 +133,7 @@ class TargetTests(JobCase):
 
     def test_target_probe_survives_device_list_timeout(self):
         # devicectl 超时只丢「连着的设备」，可选机型与系统照常给（10-26 Spare-host：超时冲掉整个探测，机型 0 种）
+        self.c.r["developerDir"] = str(self.root / "synthetic-developer")   # 机型 / 系统表都打桩：不读跑测这台机器上的 Xcode（没装 Xcode 的 Linux 门禁也能跑）
         import diag
         fixture = [dict(name="fixture", productType="iPhone18,2", gpuArch="applegpu_g18p")]
         with patch.object(diag, "devicectl", side_effect=subprocess.TimeoutExpired(["xcrun", "devicectl"], 60)), \
