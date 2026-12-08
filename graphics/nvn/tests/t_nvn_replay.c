@@ -1312,6 +1312,41 @@ static void t_pool_memo(void) {
     CHECK(rp_pool_count() == n0);
 }
 
+// 存储缓冲「池剩余长度」备忘：同一地址连问复用；池换大小（代际推进）后必须重算，不能拿旧长度。
+#ifdef S2A_GPU_LAND_TEST
+extern uint64_t rp_test_sb_len(uint64_t addr, uint32_t size, int sbufp);
+static void t_sb_len_memo(void) {
+    const uint64_t B = (uint64_t)(uintptr_t)g_pm_arena;
+    const int n0 = rp_pool_count();
+    pm_add(4, 0x2000, 0x2000);
+    CHECK(rp_test_sb_len(B + 0x2800, 0, 1) == 0x1800);
+    CHECK(rp_test_sb_len(B + 0x2800, 0, 1) == 0x1800);   // 同址：备忘直接答
+    pm_del(4); pm_add(4, 0x2000, 0x1000);                 // 同起点缩成 4 KB：代际推进，旧长度作废
+    CHECK(rp_test_sb_len(B + 0x3000, 0, 1) == 0);        // 原来 8 KB 池里的尾段，现在已在池外
+    CHECK(rp_test_sb_len(B + 0x2400, 0, 1) == 0xc00);
+    pm_del(4);
+    CHECK(rp_pool_count() == n0);
+}
+#endif
+
+// 计算读扫描位图：有读访问位或 CBUF 的项置位，写项 / 无访问位项不置位。
+static void t_prog_read_mask(void) {
+    static struct rp_prog p;
+    memset(&p, 0, sizeof p);
+    p.nent[0] = 3;
+    p.ent[0][0].access = NVN_GPU_ACC_R;
+    p.ent[0][1].src_kind = NVN_RB_CBUF;
+    p.ent[0][2].access = NVN_GPU_ACC_W;
+    p.nent[1] = 2;
+    p.ent[1][0].src_kind = NVN_RB_TEX; p.ent[1][0].access = NVN_GPU_ACC_R;
+    p.ent[1][1].src_kind = NVN_RB_TEX;
+    rp_prog_read_mask_update(&p);
+    CHECK(p.read_mask_ready);
+    CHECK(p.read_mask[0][0] == ((UINT64_C(1) << 0) | (UINT64_C(1) << 1)) && p.read_mask[0][1] == 0);
+    CHECK(p.read_mask[1][0] == (UINT64_C(1) << 0) && p.read_mask[1][1] == 0);
+    CHECK(p.read_mask[2][0] == 0 && p.read_mask[2][1] == 0);
+}
+
 // ---------- 嵌套池：一个池的存储落在另一个池的区间里（#1345） ----------
 // 契约：命中的是「起点不超过地址、且真正覆盖 [addr, addr+len) 的池里起点最大的那个」。
 // 旧实现只取「起点不超过地址的最后一个池」，候选装不下就返回 0——大池会被区间内的小池遮蔽。
@@ -12330,6 +12365,10 @@ int main(int argc, char **argv) {
     t_pools();
     t_pool_many();
     t_pool_memo();
+#ifdef S2A_GPU_LAND_TEST
+    t_sb_len_memo();
+#endif
+    t_prog_read_mask();
     t_pool_nested();
     t_tex_init_registers_only();
     t_alias();

@@ -868,13 +868,41 @@ static const nvn_gpu_caps *caps_cached(void) { if (!g_caps_ok) { nvn_gpu_caps_ge
 //   游戏自己判界时读的是常量缓冲里的长度（原样翻译照样生效）。所以「地址有效、长度 0」的槽访问的是真实内存：
 //   长度取这段地址所在池剩下的部分（之后按存储缓冲范围上限夹短）。Ryujinx 把它判成没映射，是建宿主缓冲要一个范围的实现限制，不是硬件行为。
 //   地址 0、或地址不在任何池里：没有可绑的真实内存，返回 0（调用方绑空缓冲照画，见 sb_unmapped）。只对 NVN 存储缓冲槽（SBUFP）这样补；统一缓冲来源（UBOP）长度 0 照旧算没绑。
+uint64_t rp_pool_mirror_epoch(const uint8_t *mem, uint64_t size) __attribute__((weak));   // rp_entry.c：池表代际
+// 存储缓冲「池剩余长度」的结果备忘：同一段缓冲在 bind / 准备 / 计算读扫描里每笔要问 3~9 次，
+// 池表没变（epoch 相同）时直接复用上一次的答案，不再走 rp_pool_find 的哈希 + 16 格扫描。
+// 只在回放线程用，和 sup[] / tv[] 等静态绑定暂存是同一前提。
+typedef struct { uint64_t addr, size, epoch, len; } sb_len_memo;
+enum { SB_LEN_MEMO_N = 8 };
+static sb_len_memo g_sb_len_memo[SB_LEN_MEMO_N];
+static unsigned sb_len_slot(uint64_t addr) { return (unsigned)(((addr >> 4) * UINT64_C(0x9E3779B97F4A7C15)) >> 61) & (SB_LEN_MEMO_N - 1); }
+// 计算写之后的读扫描只看「有读访问位或常量缓冲项」的布局项：按阶段铺成 128 位图，热路径走置位项。
+void rp_prog_read_mask_update(struct rp_prog *p) {
+    memset(p->read_mask, 0, sizeof p->read_mask);
+    for (int st = 0; st < RP_PROG_STAGES; st++)
+        for (uint32_t i = 0; i < p->nent[st] && i < RP_PROG_ENT_MAX; i++) {
+            const nvn_gpu_layout_ent *e = &rp_prog_ent(p, st)[i];
+            if ((e->access & NVN_GPU_ACC_R) || e->src_kind == NVN_RB_CBUF)
+                p->read_mask[st][i >> 6] |= UINT64_C(1) << (i & 63);
+        }
+    p->read_mask_ready = 1;
+}
+
 static uint64_t sb_len(const p_bind_buf *sb, int sbufp) {
     if (!sb->addr) return 0;
     if (sb->size || !sbufp) return sb->size;
+    const uint64_t ep = rp_pool_mirror_epoch ? rp_pool_mirror_epoch(NULL, 0) : 0;
+    sb_len_memo *const m = &g_sb_len_memo[sb_len_slot(sb->addr)];
+    if (m->addr == sb->addr && m->size == sb->size && m->epoch == ep) return m->len;
     const uint8_t *pmem = NULL; uint64_t psz = 0;
-    if (!rp_pool_find(sb->addr, 1, &pmem, &psz)) return 0;
-    return psz - (sb->addr - (uint64_t)(uintptr_t)pmem);
+    if (!rp_pool_find(sb->addr, 1, &pmem, &psz)) { *m = (sb_len_memo){sb->addr, sb->size, ep, 0}; return 0; }
+    const uint64_t len = psz - (sb->addr - (uint64_t)(uintptr_t)pmem);
+    *m = (sb_len_memo){sb->addr, sb->size, ep, len};
+    return len;
 }
+#ifdef S2A_GPU_LAND_TEST
+uint64_t rp_test_sb_len(uint64_t addr, uint32_t size, int sbufp) { p_bind_buf sb = { .addr = addr, .size = size }; return sb_len(&sb, sbufp); }
+#endif
 static int sb_window(const p_bind_buf *sb, int align_down, uint64_t *wa, uint64_t *wl) {
     const nvn_gpu_caps *cp = caps_cached();
     uint64_t a = sb->addr, l = sb_len(sb, align_down);   // align_down 各调用处都等于「是 SBUFP」
@@ -3340,28 +3368,47 @@ afbc_draw_rebind:;
         ACCESS_READ(compute_read_buf(a.cnt, a.cnt_off, a.cnt ? 4 : 0));
         ACCESS_READ(compute_read_buf(a.ibuf, a.ioff, index_bytes));
         for (int i = 0; i < 16 && !need; i++) if (streams >> i & 1) ACCESS_READ(compute_read_buf(vb_buf[i], vb_off[i], rp_S.vbuf[i].size));
-        for (int st = 0; st < RP_PROG_STAGES && !need; st++) for (uint32_t i = 0; i < g_prog->nent[st] && !need; i++) {
-            const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
-            if (e->src_kind == NVN_RB_CBUF) {
-                nvn_gpu_binding mirror;
-                if (cbuf_mirror(c, st, i, &rp_S.ubo[st][e->src_reg], &mirror) == CBUF_MIRROR)
-                    ACCESS_READ(compute_read_buf(mirror.u.b.buf, mirror.u.b.off, mirror.u.b.len));
-                continue;
-            }
-            if (!(e->access & NVN_GPU_ACC_R)) continue;
-            if (e->src_kind == NVN_RB_SBUFP || e->src_kind == NVN_RB_UBOP) {
-                const p_bind_buf *sb = e->src_reg < 16 ? (e->src_kind == NVN_RB_UBOP ? &rp_S.ubo[st][e->src_reg] : &rp_S.ssbo[st][e->src_reg]) : NULL;
-                if (g_sb_ok[st][i] && sb) { uint64_t wa, wl; (void)sb_window(sb, e->src_kind == NVN_RB_SBUFP, &wa, &wl); ACCESS_READ(compute_read_buf(g_sb_buf[st][i], g_sb_off[st][i], wl)); }
-                else if (sb && sb_unmapped(sb) && e->src_kind == NVN_RB_SBUFP) ACCESS_READ(compute_read_buf(rp_buf_for_null_storage(), 0, 0x10000));
-            } else if (e->src_kind == NVN_RB_SBUFQ) {   // 推常量槽里的存储缓冲：准备阶段解析好的那一段（g_uboa_*）
-                if (g_uboa_ok[st][i]) ACCESS_READ(compute_read_buf(g_uboa_buf[st][i], g_uboa_off[st][i], g_uboa_len[st][i]));
-            } else if (e->src_kind == NVN_RB_TEXP) {
-                ACCESS_READ(compute_read_pool(g_ptd[st][i]));
-            } else if (e->src_kind == NVN_RB_IMG) {
-                ACCESS_READ(compute_read_view(tv[st][i]));
-            } else if (e->src_kind == NVN_RB_TEX || e->src_kind == NVN_RB_TEXU || texel_tmp(e)) {
-                if (e->count > 1) { for (uint32_t k = 0; k < e->count && !need; k++) ACCESS_READ(compute_read_view(g_av[st][k])); }
-                else ACCESS_READ(compute_read_view(tv[st][i]));
+        // 注册时算好的位图；没走注册的手工程序（单测 / 首遇临时程序）没有位图，就按同样的判据现铺一份。
+        uint64_t local_mask[RP_PROG_STAGES][2] = {{0}};
+        const uint64_t (*rm_all)[2] = g_prog->read_mask;
+        if (!g_prog->read_mask_ready) {
+            for (int st = 0; st < RP_PROG_STAGES; st++)
+                for (uint32_t i = 0; i < g_prog->nent[st] && i < RP_PROG_ENT_MAX; i++) {
+                    const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
+                    if ((e->access & NVN_GPU_ACC_R) || e->src_kind == NVN_RB_CBUF) local_mask[st][i >> 6] |= UINT64_C(1) << (i & 63);
+                }
+            rm_all = local_mask;
+        }
+        for (int st = 0; st < RP_PROG_STAGES && !need; st++) {
+            const uint64_t *const rm = rm_all[st];
+            for (int w = 0; w < 2 && !need; w++) {
+                uint64_t m = rm[w];
+                while (m && !need) {
+                    const uint32_t i = (uint32_t)w * 64 + (uint32_t)__builtin_ctzll(m);
+                    m &= m - 1;
+                    const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
+                    if (e->src_kind == NVN_RB_CBUF) {
+                        nvn_gpu_binding mirror;
+                        if (cbuf_mirror(c, st, i, &rp_S.ubo[st][e->src_reg], &mirror) == CBUF_MIRROR)
+                            ACCESS_READ(compute_read_buf(mirror.u.b.buf, mirror.u.b.off, mirror.u.b.len));
+                        continue;
+                    }
+                    if (!(e->access & NVN_GPU_ACC_R)) continue;
+                    if (e->src_kind == NVN_RB_SBUFP || e->src_kind == NVN_RB_UBOP) {
+                        const p_bind_buf *sb = e->src_reg < 16 ? (e->src_kind == NVN_RB_UBOP ? &rp_S.ubo[st][e->src_reg] : &rp_S.ssbo[st][e->src_reg]) : NULL;
+                        if (g_sb_ok[st][i] && sb) { uint64_t wa, wl; (void)sb_window(sb, e->src_kind == NVN_RB_SBUFP, &wa, &wl); ACCESS_READ(compute_read_buf(g_sb_buf[st][i], g_sb_off[st][i], wl)); }
+                        else if (sb && sb_unmapped(sb) && e->src_kind == NVN_RB_SBUFP) ACCESS_READ(compute_read_buf(rp_buf_for_null_storage(), 0, 0x10000));
+                    } else if (e->src_kind == NVN_RB_SBUFQ) {   // 推常量槽里的存储缓冲：准备阶段解析好的那一段（g_uboa_*）
+                        if (g_uboa_ok[st][i]) ACCESS_READ(compute_read_buf(g_uboa_buf[st][i], g_uboa_off[st][i], g_uboa_len[st][i]));
+                    } else if (e->src_kind == NVN_RB_TEXP) {
+                        ACCESS_READ(compute_read_pool(g_ptd[st][i]));
+                    } else if (e->src_kind == NVN_RB_IMG) {
+                        ACCESS_READ(compute_read_view(tv[st][i]));
+                    } else if (e->src_kind == NVN_RB_TEX || e->src_kind == NVN_RB_TEXU || texel_tmp(e)) {
+                        if (e->count > 1) { for (uint32_t k = 0; k < e->count && !need; k++) ACCESS_READ(compute_read_view(g_av[st][k])); }
+                        else ACCESS_READ(compute_read_view(tv[st][i]));
+                    }
+                }
             }
         }
 #undef ACCESS_READ

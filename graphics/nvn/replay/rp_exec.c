@@ -1405,6 +1405,7 @@ static uint64_t exec_list(const uint8_t *p) {
     // 最外层为帧级账取时刻；里层只在逐命令计时打开时取，用来自报本层耗时（父层 OP_CALL 要扣掉子列表）。
     const int timed = outer || tm;
     const uint64_t t0 = timed ? now_ns() : 0;
+    uint64_t draws = 0;   // 本层列表的绘制笔数：出口一次加到帧级账，不在每笔上做原子加
     for (;;) {
         replay_safepoint();   // 一次提交可连续回放数秒：让平台的停世界事务在命令之间越过本线程（nvn_plat.h）
         op_hdr h; memcpy(&h, p, sizeof h);
@@ -1515,7 +1516,7 @@ static uint64_t exec_list(const uint8_t *p) {
                 if (!rp_state_op(h.op, a, h.size)) nvn_unimpl("op", rp_op_name(h.op), p);
                 break;
         }
-        if (h.op == OP_DRAW || h.op == OP_DRAW_IDX) __atomic_fetch_add(&g_fr_draws, 1, __ATOMIC_RELAXED);   // 帧级账：这一帧画了多少笔
+        if (h.op == OP_DRAW || h.op == OP_DRAW_IDX) draws++;   // 帧级账：这一帧画了多少笔（出口一次加）
         // OP_CALL 不在这里记：它只记递归自身的开销（见上面的 case），子列表各自记过
         if (tm && h.op != OP_CALL) {
             uint64_t dns = now_ns() - t_cmd;
@@ -1528,6 +1529,7 @@ out:
     s2a_rp_test_count_exit(count_group.n);
 #endif
     // 到这里组一定已 flush：空指针早返在建组前，bad_record / OP_END 已 flush。
+    if (draws) __atomic_fetch_add(&g_fr_draws, draws, __ATOMIC_RELAXED);   // 本层画了多少笔：每层一次，不再每笔一次
     {
         const uint64_t t1 = timed ? now_ns() : 0;
         // 帧级账只由最外层累加一次：里层的时间已经包括在外层的墙钟里，再记一层就是重复统计。

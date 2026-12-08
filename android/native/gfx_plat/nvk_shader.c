@@ -1403,6 +1403,7 @@ static struct entry *build_graphics(const uint8_t *bytes, size_t len,
     }
     nvn_vk_program_free(&fp);
     if (e->failed) for (int st = 0; st < RP_PROG_STAGES; st++) if (e->prog.sh[st]) { nvn_gpu_shader_release(e->prog.sh[st]); e->prog.sh[st] = NULL; }
+    if (!e->failed) rp_prog_read_mask_update(&e->prog);   // 布局定了：计算读扫描的位图在这里算一次
     return e;
 }
 
@@ -3528,6 +3529,7 @@ static struct entry *build_compute(const uint8_t *bytes, size_t len, const struc
         prog_c1_take(&e->prog, 0, src->c1, src->c1_bytes);
     }
     nvn_vk_program_free_compute(&cp);
+    if (!e->failed) rp_prog_read_mask_update(&e->prog);   // 布局定了：计算读扫描的位图在这里算一次
     return e;
 }
 
