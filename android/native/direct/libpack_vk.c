@@ -536,7 +536,7 @@ static int lp_kind_metal_only(const char *kind) {
 
 static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_stage,
                             int stage_no, const char *v1_stage, int compute, const uint8_t *spv, size_t spv_size,
-                            int *sep, struct lp_emitted_bindings *emitted, char *why, size_t why_size) {
+                            int reflect_only, int *sep, struct lp_emitted_bindings *emitted, char *why, size_t why_size) {
     struct s2a_jv arr;
     if (s2a_jv_obj_find(top, "bindings", &arr) || !s2a_jv_is_array(arr))
         return lp_fail(why, why_size, "%s: no bindings array", lib_stage);
@@ -691,6 +691,10 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
         int mappable = is_support || has_slot || strstr(provenance, "\"uboHandle\"")
             || strstr(provenance, "\"nvnSlot\"")
             || (compute && (strstr(provenance, "\"uboPtr\"") || strstr(provenance, "\"uboSlot\"")));
+        // 只要绑定表（reflect_only，张量核网络顶替）：模块不执行，存储类绑定拿不到来源（gmem_map 池表等）也不会被读写——
+        //   不出这一行、记成已认领（覆盖核对照常过），其余绑定照常合成；顶替只看贴图 / 图 / 推常量（tensor_rules.h）。
+        //   真机 12-07 oot_tsi3：网络 8 键全因 cp_s2 / cp_s3 'gmem_map' 在这里整份拒，顶替拿不到绑定表 → 3D 全黑
+        if (!mappable && reflect_only && !strcmp(v1kind, "storage")) { lp_record_binding(emitted, binding, LP_BINDING_GUEST); continue; }
         if (!mappable)
             return lp_fail(why, why_size, "%s bindings[%u] %s kind '%s' has no consumable guest source", lib_stage, i, msl, kind);
         lp_record_binding(emitted, binding, is_support ? LP_BINDING_SUPPORT : LP_BINDING_GUEST);
@@ -1241,7 +1245,7 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
         const char *v1_stage = lp_v1_stage_name(st);
         struct lp_emitted_bindings *emitted = &contract->emitted;
         struct lp_spv_bindings *declared = &contract->declared;
-        if (lp_emit_bindings(binds, top, st, stage_no, v1_stage, compute, spv, sn, bind_sep, emitted, why, why_size)) goto done;
+        if (lp_emit_bindings(binds, top, st, stage_no, v1_stage, compute, spv, sn, refl, bind_sep, emitted, why, why_size)) goto done;
         if (lp_spv_read_bindings(spv, sn, declared)) {
             lp_fail_reflect(why, why_size, "%s %s decorations unreadable", khex, sname);
             goto done;

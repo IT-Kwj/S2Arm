@@ -1245,6 +1245,21 @@ int main(void) {
               "gmem_map 存储无 guest 映射 → REJECT（不产 slot -1 死绑定）");
         CHECK(gm_why == S2A_LIBPACK_WHY_OTHER, "unmappable binding kind → reason OTHER, not reflection and not shared memory");
         CHECK(s2a_libpack_rejects() == rg0 + 1, "dead binding reject counted +1");
+        {   // 只要绑定表（reflect_only，张量核网络顶替）：模块不执行，无来源的存储绑定不出行、不整份拒（12-07 真机网络 8 键全卡在这）
+            const struct s2a_libpack_gfx refl = { .reflect_only = 1 };
+            uint8_t *rj = NULL; size_t rjl = 0; char rw2[256] = ""; int rwhy = -1;
+            rc = cl ? s2a_libpack_compute_v1(cl, kg, 1, "h", "c", 32768, &refl, &rj, &rjl, rw2, sizeof rw2, &rwhy) : -9;
+            if (rc) printf("  reflect_only gmem_map: rc=%d why=%s\n", rc, rw2);
+            CHECK(rc == 0 && rj && has(rj, "\"kind\":\"compute\"") && !has(rj, "\"kind\":\"storage\""),
+                  "reflect_only: gmem_map 无来源存储 → HIT，绑定表里不出这一行");
+            static struct nvn_vk_compute_program cp2; char pw2[192] = "";
+            const int prc2 = rj ? nvn_vk_program_parse_compute(rj, rjl, &cp2, pw2, sizeof pw2) : -9;
+            if (prc2) printf("  reflect_only parse_compute: %s\n", pw2);
+            CHECK(prc2 == 0,
+                  "reflect_only 结果能被计算合同解析（设备端 build_compute 同一解析器）");
+            if (!prc2) nvn_vk_program_free_compute(&cp2);
+            free(rj);
+        }
         s2a_libpack_close(cl); cl = NULL;
         // .spv 声明 support_buffer、_b.json 不列 → 照图形口径按 .spv 补出 program 级 support 行（计算带 count 1），解析成 is_support；
         //   修前计算程序不补，后端描述符布局缺这个绑定（.spv 用到的绑定不在布局里）
