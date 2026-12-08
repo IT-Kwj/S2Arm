@@ -1621,6 +1621,30 @@ int main(int argc, char **argv) {
     // 管线标签路径与完整路径：同一串换管线序列各跑一遍（各用自己的目录），清单文件必须逐字节相同
     char base[512];
     snprintf(base, sizeof base, "%s", getenv("S2A_PW_DIR"));   // 上面没给目录时是父进程自己建的临时目录（dir 还是空的）
+    {   // 升级兼容：本机只有 v2 清单时整份读回；v3 与 v2 并存时只认 v3（v2 写坏也不影响）
+        char dl[600], f3[700], f2[700];
+        snprintf(dl, sizeof dl, "%s/legacy", base);
+        (void)mkdir(dl, 0700);
+        snprintf(f3, sizeof f3, "%s/pipes-v3-%d.bin", dl, NVK_PW_DESC_BYTES);
+        snprintf(f2, sizeof f2, "%s/pipes-v2-%d.bin", dl, NVK_PW_DESC_BYTES);
+        setenv("S2A_PW_DIR", dl, 1);
+        int ok = run_child(argv[0], "save", NULL) == 0;
+        unsigned char *b = NULL; long nb = 0;
+        ok = ok && read_all(f3, &b, &nb) == 0 && nb > 32;
+        FILE *w = ok ? fopen(f2, "wb") : NULL;
+        if (w) { b[8] = 2; ok = fwrite(b, 1, (size_t)nb, w) == (size_t)nb; ok = !fclose(w) && ok; b[8] = 3; } else ok = 0;
+        ok = ok && unlink(f3) == 0;
+        const int only_v2 = ok && run_child(argv[0], "load", NULL) == 0;
+        w = fopen(f3, "wb");
+        int both = w && fwrite(b, 1, (size_t)nb, w) == (size_t)nb; if (w) both = !fclose(w) && both;
+        w = fopen(f2, "wb");
+        both = both && w && fwrite("broken", 1, 6, w) == 6; if (w) both = !fclose(w) && both;
+        both = both && run_child(argv[0], "load", NULL) == 0;
+        printf("legacy   只有 v2=%s v3 与坏 v2 并存=%s\n", only_v2 ? "ok" : "FAIL", both ? "ok" : "FAIL");
+        if (!only_v2 || !both) fail = 1;
+        free(b); unlink(f3); unlink(f2); rmdir(dl);
+        setenv("S2A_PW_DIR", base, 1);
+    }
     static const char *k_tag_name[] = {"keep", "evict", "recency"};
     for (int variant = 0; variant < 3; variant++) {
         char da[600], db[600], fa[700], fb[700], vs[8];
