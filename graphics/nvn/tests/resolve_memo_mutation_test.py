@@ -5,7 +5,7 @@
 """每笔 resolve 的地址换算 / 序号查存储备忘（C 波方案 2）的点变异。
 
 正对照：t_nvn_res 整套绿。每个变异体在 build/ 下的副本里重编 rp_buf_alias.inc 或 rp_res.c：
-  别名备忘少比代际 / 长度，序号备忘少比 g_ser_gen，t_res_resolve_memos 的对应断言必须红。
+  别名备忘少比发布副本 / 长度，序号备忘少比 g_ser_gen，t_res_resolve_memos 的对应断言必须红。
 源码树不动。
 
 用法：python3 resolve_memo_mutation_test.py
@@ -64,15 +64,15 @@ def run(name, target, code, extra=None, strict=False):
     return subprocess.run([str(exe), '--resolve-memos'], capture_output=True, text=True, cwd=ROOT, timeout=120)
 
 
-ALIAS_COND = 'if (e->gen == gen && e->addr == addr && e->len == len) { g_alias_memo.hits++; return e->phys; }'
+ALIAS_COND = 'return e->gen == gen && e->pub == pub && e->addr == addr && e->len == len;'
 SERIAL_COND = 'if (e->gen == gen && e->serial == serial) { g_serial_memo.hits++; return e->x; }'
 
 MUTANTS = [
-    ('别名备忘忽略表代际', BUF,
-     ALIAS_COND, 'if (e->addr == addr && e->len == len) { g_alias_memo.hits++; return e->phys; }',
-     'rp_alias_test_resolve(virt + 0x100, 0x40) == phys + 0x4100'),
+    ('别名备忘忽略发布副本', BUF,
+     ALIAS_COND, 'return e->gen == gen && e->addr == addr && e->len == len;',
+     'g_memo_window_probe == 0'),
     ('别名备忘忽略长度', BUF,
-     ALIAS_COND, 'if (e->gen == gen && e->addr == addr) { g_alias_memo.hits++; return e->phys; }',
+     ALIAS_COND, 'return e->gen == gen && e->pub == pub && e->addr == addr;',
      'h1 == hz && l1 == lz + 2'),
     ('序号备忘忽略 g_ser_gen', RES,
      SERIAL_COND, 'if (e->serial == serial) { g_serial_memo.hits++; return e->x; }',
