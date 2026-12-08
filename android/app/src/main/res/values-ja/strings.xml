@@ -260,6 +260,8 @@
     <string name="mods_note_empty">「%1$s」の romfs が空のため読み込みませんでした</string>
     <string name="mods_note">Mod は次回起動から反映され、フォルダ名の順に重ねられます（後のものが優先）。チェックを外すとオフになります。Mod の変更はゲームを終了してから行ってください。</string>
     <string name="touch_appearance_opacity">ボタンの不透明度</string>
+    <string name="touch_menu_page_auto">タッチページ：自動（現在 %1$s）</string>
+    <string name="touch_menu_page_locked">タッチページ：%1$s（タップで次へ）</string>
     <string name="touch_appearance_smaller">小さく</string>
     <string name="touch_appearance_larger">大きく</string>
     <string name="touch_appearance_opacity_value">%1$d%%</string>

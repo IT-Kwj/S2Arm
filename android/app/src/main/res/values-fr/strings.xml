@@ -260,6 +260,8 @@
     <string name="mods_note_empty">Le romfs de « %1$s » est vide ; ignoré</string>
     <string name="mods_note">Les mods s\'appliquent au prochain lancement et s\'empilent par nom de dossier (les suivants l\'emportent). Décochez-en un pour le désactiver. Modifiez les mods quand le jeu n\'est pas en cours.</string>
     <string name="touch_appearance_opacity">Opacité des commandes</string>
+    <string name="touch_menu_page_auto">Page tactile : automatique (actuelle : %1$s)</string>
+    <string name="touch_menu_page_locked">Page tactile : %1$s (touchez pour la suivante)</string>
     <string name="touch_appearance_smaller">Plus petit</string>
     <string name="touch_appearance_larger">Plus grand</string>
     <string name="touch_appearance_opacity_value">%1$d%%</string>

@@ -325,14 +325,20 @@ s2a_gate_step javac -encoding UTF-8 -d "$out/java" -cp "$out/java" \
     "$android_dir/app/src/main/java/org/s2arm/android/TouchLayout.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/TouchPad.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/TouchLayoutStore.java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/TouchBehavior.java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/HudRule.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/TouchRouting.java" \
     "$android_dir/tests/TouchPadTest.java" \
     "$android_dir/tests/TouchPadDpadEdgeTest.java" \
-    "$android_dir/tests/TouchRoutingTest.java"
+    "$android_dir/tests/TouchRoutingTest.java" \
+    "$android_dir/tests/TouchBehaviorTest.java"
 s2a_gate_step java -cp "$out/java" org.s2arm.android.TouchPadTest "$repo_dir/ios/layouts/classic-reference.json" \
     "$android_dir/app/src/main/assets"
 s2a_gate_step java -cp "$out/java" org.s2arm.android.TouchPadDpadEdgeTest
 s2a_gate_step java -cp "$out/java" org.s2arm.android.TouchRoutingTest
+# 预设触屏行为（预设 JSON 的 behavior：浮动 / 满推 / 脉冲摇杆、最短按住、分页、画面小块判据）：按声明算的期望值，不按款
+s2a_gate_step java -cp "$out/java" org.s2arm.android.TouchBehaviorTest "$android_dir/app/src/main/assets" \
+    "$repo_dir/ios/layouts/classic-reference.json"
 # 触屏菜单文案：英文默认和 values-zh 必须成对，MainActivity 不再硬编码（#528 第 11 项）
 s2a_gate_step "$PY" "$android_dir/tests/touch_strings_test.py"
 s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
@@ -791,6 +797,8 @@ s2a_gate_step javac -encoding UTF-8 -d "$out/java" -cp "$out/java" \
     "$android_dir/tests/stubs/android/util/Log.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/TouchPad.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/TouchLayoutStore.java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/TouchBehavior.java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/HudRule.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/GameMetadata.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/GameSession.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/RuntimeLibrary.java" \
