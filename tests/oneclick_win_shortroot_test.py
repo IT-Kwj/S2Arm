@@ -111,5 +111,31 @@ class EntryFallback(unittest.TestCase):
         self.assertEqual(got, LONG + r"\pkg\t.apk")
 
 
+class SweepEveryRoot(unittest.TestCase):
+    """退到 TEMP 建的入口，崩溃残留也要被启动器空闲清扫扫到（sweep 不给 root 时扫所有候选入口目录）。
+    入口目录打桩成两个本机临时目录：候选清单本身（缺省 + TEMP）由 test_candidates 覆盖，这里只看 sweep 的射程"""
+
+    def roots(self):
+        local, temp = tempfile.TemporaryDirectory(), tempfile.TemporaryDirectory()
+        for d in (local, temp):
+            self.addCleanup(d.cleanup)
+        return local.name, temp.name
+
+    def test_default_sweep_covers_temp_root(self):
+        first, second = self.roots()
+        Path(first, "dead.pid").write_text("111")
+        Path(second, "dead.pid").write_text("111")
+        with mock.patch.object(shortroot, "entry_dirs", lambda env=None: [first, second]):
+            self.assertEqual(shortroot.sweep(alive=lambda pid: False), 2)
+        self.assertFalse(os.path.exists(os.path.join(first, "dead.pid")))
+        self.assertFalse(os.path.exists(os.path.join(second, "dead.pid")))   # TEMP 位置的残也要扫
+
+    def test_default_sweep_keeps_live_temp_entry(self):
+        _, second = self.roots()
+        Path(second, "live.pid").write_text("222")
+        with mock.patch.object(shortroot, "entry_dirs", lambda env=None: [second]):
+            self.assertEqual(shortroot.sweep(alive=lambda pid: pid == 222), 0)
+        self.assertTrue(os.path.exists(os.path.join(second, "live.pid")))
+
 if __name__ == "__main__":
     unittest.main()

@@ -208,8 +208,14 @@ def _owner(link):
 
 
 def sweep(root=None, alive=_alive):
-    """拆掉崩溃残留：记录的进程已不在的入口；没有 .pid 的联接也算残留；写了 .pid、联接还没建成就被杀的，进程不在就删 .pid（审计 P2-217）。→ 拆了几个"""
-    root = root or entry_dir()
+    """拆掉崩溃残留：记录的进程已不在的入口；没有 .pid 的联接也算残留；写了 .pid、联接还没建成就被杀的，进程不在就删 .pid（审计 P2-217）。
+    不给 root（启动器空闲清扫）时扫所有候选入口目录——退到 TEMP 建的入口也在射程内（#2374，否则那里崩了没人清）。→ 拆了几个"""
+    if root is None:
+        return sum(_sweep_one(d, alive) for d in entry_dirs())
+    return _sweep_one(root, alive)
+
+
+def _sweep_one(root, alive):
     n = 0
     try:
         names = os.listdir(root)
