@@ -14,6 +14,13 @@
 #else
 #define NVK_SYNC_LAG_DEFAULT 1
 #endif
+// 回写读时等（开关 nvk_lwb_readwait = 目标长度上限字节）的缺省也在这里一处：安卓开、上限 128 字节
+//   （= 鸿蒙实测修湖面白块用的那一档）；苹果 / 鸿蒙保持 0 关。S2A_TEST_ANDROID_SPLIT 让宿主单测按安卓缺省编译。
+#if defined(__ANDROID__) || defined(S2A_TEST_ANDROID_SPLIT)
+#  define NVK_LWB_READWAIT_DEFAULT 128
+#else
+#  define NVK_LWB_READWAIT_DEFAULT 0
+#endif
 static inline int nvk_sync_lag(void) {
     static int v = -1;
     if (v < 0) v = nvn_plat_flag("nvk_sync_lag", NVK_SYNC_LAG_DEFAULT);

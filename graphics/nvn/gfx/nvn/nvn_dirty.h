@@ -46,3 +46,13 @@ long nvn_dirty_written_pages(const void *span, const void *addr, size_t len, uin
 void nvn_dirty_stats(uint64_t *faults, uint64_t *preps);           // Cumulative: number of page faults triggered by game writes, number of pages unprotected before host writes
 void nvn_dirty_mp_stats(uint64_t *calls, uint64_t *pages, uint64_t *ns);   // Cumulative: this module's mprotect call count, pages covered, time spent
 void nvn_dirty_slot_stats(int *live, int *used_slots, uint64_t *adds_total); // Currently live slots, slot table high-water mark, total number of registrations
+// 回写读时等（开关 nvk_lwb_readwait，rp_exec.c 用；安卓缺省开，鸿蒙 / 苹果缺省关）：
+//   enable 传「这次提交已做完且已落地」的判定，传 NULL = 关；arm 在跨帧重叠放行时给还没落地的小块回写目标所在页设 PROT_NONE，
+//   游戏代码读到时在缺页里等到 fence 落地（上限 100 毫秒，超时报红后继续等——宁可慢，不静默读到旧值）；land 在 fence 那次提交的
+//   回写落地前调，解除它的陷阱。宿主代码（含完成回调写事件 / 计数器 / 遮挡结果）碰到只解除、不等，写入照常落地。
+enum { NVN_DIRTY_RW_ARM, NVN_DIRTY_RW_SKIP, NVN_DIRTY_RW_WAIT_N, NVN_DIRTY_RW_WAIT_US, NVN_DIRTY_RW_WAIT_MAX,
+       NVN_DIRTY_RW_TIMEOUT, NVN_DIRTY_RW_HOST, NVN_DIRTY_RW_STALE, NVN_DIRTY_RW_ST_N };
+void nvn_dirty_rw_enable(int (*done)(uint64_t fence));
+int nvn_dirty_rw_arm(const void *addr, size_t len, uint64_t fence);
+void nvn_dirty_rw_land(uint64_t fence);
+void nvn_dirty_rw_stats(uint64_t *out);   // 累计：武装、没武装成、游戏代码真等次数 / 微秒 / 最长、超时、宿主代码只解除、过期缺页重执行
