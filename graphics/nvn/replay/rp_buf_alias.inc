@@ -64,6 +64,9 @@ static void alias_exchange(struct alias_snap *s) {   // 持 g_bmu
     struct alias_snap *old = (struct alias_snap *)__atomic_exchange_n(&g_alias_pub, (uintptr_t)s, __ATOMIC_SEQ_CST);
     if (old) { old->next = g_alias_deferred; g_alias_deferred = old; }   // 下一次开提交时查读者回收
 }
+// 用例钩子：在「新副本已发布、代际尚未推进」的窗口里被调用（持 g_bmu，钩子里不许再取 g_bmu）。
+//   生产里恒为 NULL。别名备忘的命中只比代际不够——这个窗口里表已换、代际还没动，会答出已被替换的物理地址。
+void (*rp_alias_pub_hook)(void);
 static void alias_pub(void) {   // 持 g_bmu：先发布，再让首个读者看到别名已启用
     struct alias_snap *s = NULL;
     if (alias_count && alias_count <= (SIZE_MAX - sizeof *s) / sizeof *aliases) {
@@ -71,11 +74,13 @@ static void alias_pub(void) {   // 持 g_bmu：先发布，再让首个读者看
         if (s) { s->n = alias_count; memcpy(s->a, aliases, alias_count * sizeof *aliases); }
     }
     alias_exchange(s);   // 分配失败发布 0：锁内表仍是真值
+    if (rp_alias_pub_hook) rp_alias_pub_hook();
     alias_gen_bump();    // 发布新副本之后再推进代际：拿到新代际的读者一定看得到新副本
     __atomic_store_n(&aliases_live, alias_count != 0, __ATOMIC_RELEASE);
 }
 static void alias_pub_reset(void) {   // 持 g_bmu：停止发布，本次不收割（旧副本已在 alias_exchange 里进待回收链）
     alias_exchange(NULL);
+    if (rp_alias_pub_hook) rp_alias_pub_hook();
     alias_gen_bump();    // 同 alias_pub：先撤发布、再推进代际
     __atomic_store_n(&aliases_live, 0, __ATOMIC_RELEASE);
 }
@@ -93,27 +98,33 @@ static void alias_reap(void) {   // 持 g_bmu：下一次开提交后，仍被�
     pthread_mutex_unlock(&g_alias_reader_mu);
 }
 // 每笔 resolve 的地址换算备忘：目标设备分时实测每帧两万余段缓冲解析，同一批虚拟地址在相邻笔里反复查。
-//   64 格直接映射，键 = 查询地址 + 长度 + 别名表代际；命中直接答物理地址，不再走 RCU 快照 / 锁内二分。
+//   64 格直接映射，键 = 查询地址 + 长度 + 别名表代际 + 发布副本指针；命中直接答物理地址，不再走 RCU 快照 / 锁内二分。
 //   表一变 alias_pub / alias_pub_reset 推进代际，整张备忘一起失效；别名表为空时仍走上面的一次 load 快路径。
+//   副本指针也要进键：alias_pub 先换副本、再推进代际，这两步之间表已经变了而代际还没动，只比代际会答出被换掉的物理地址。
 enum { ALIAS_MEMO_N = 64 };
-struct alias_memo_ent { uint64_t addr, len, phys, gen; };
+struct alias_memo_ent { uint64_t addr, len, phys, gen; uintptr_t pub; };
 static _Thread_local struct { uint64_t hits, lookups; struct alias_memo_ent e[ALIAS_MEMO_N]; } g_alias_memo;
 static unsigned alias_memo_slot(uint64_t addr, uint64_t len) {
     const uint64_t h = ((addr >> 12) * UINT64_C(0x9E3779B97F4A7C15)) ^ (len * UINT64_C(0xC2B2AE3D27D4EB4F));
     return (unsigned)(h >> 58) & (ALIAS_MEMO_N - 1);
 }
+static int alias_memo_hit(const struct alias_memo_ent *e, uint64_t addr, uint64_t len, uint64_t gen, uintptr_t pub) {
+    return e->gen == gen && e->pub == pub && e->addr == addr && e->len == len;
+}
 void rp_alias_memo_stats(uint64_t *hits, uint64_t *lookups) { if (hits) *hits = g_alias_memo.hits; if (lookups) *lookups = g_alias_memo.lookups; }
 void rp_alias_memo_test_reset(void) { memset(&g_alias_memo, 0, sizeof g_alias_memo); }
 int rp_alias_memo_probe(uint64_t addr, uint64_t len) {
     const struct alias_memo_ent *e = &g_alias_memo.e[alias_memo_slot(addr, len)];
-    return e->gen == __atomic_load_n(&g_alias_gen, __ATOMIC_ACQUIRE) && e->addr == addr && e->len == len;
+    return alias_memo_hit(e, addr, len, __atomic_load_n(&g_alias_gen, __ATOMIC_ACQUIRE),
+                          __atomic_load_n(&g_alias_pub, __ATOMIC_ACQUIRE));
 }
 static uint64_t buf_address(uint64_t addr, uint64_t len) {
     if (!__atomic_load_n(&aliases_live, __ATOMIC_ACQUIRE)) return addr;
+    const uintptr_t pub0 = __atomic_load_n(&g_alias_pub, __ATOMIC_ACQUIRE);
     const uint64_t gen = __atomic_load_n(&g_alias_gen, __ATOMIC_ACQUIRE);
     struct alias_memo_ent *e = &g_alias_memo.e[alias_memo_slot(addr, len)];
     g_alias_memo.lookups++;
-    if (e->gen == gen && e->addr == addr && e->len == len) { g_alias_memo.hits++; return e->phys; }
+    if (alias_memo_hit(e, addr, len, gen, pub0)) { g_alias_memo.hits++; return e->phys; }
     uint64_t out = addr;
     struct alias_reader *r = t_alias_reader ? t_alias_reader : alias_reader_add();
     if (r) {
@@ -135,7 +146,7 @@ static uint64_t buf_address(uint64_t addr, uint64_t len) {
             if (lo < s->n && s->a[lo].lo <= addr && len <= s->a[lo].hi - addr)
                 out = s->a[lo].phys + (addr - s->a[lo].lo);
             __atomic_store_n(&r->protected, 0, __ATOMIC_RELEASE);
-            e->addr = addr; e->len = len; e->phys = out; e->gen = gen;
+            e->addr = addr; e->len = len; e->phys = out; e->gen = gen; e->pub = token;
             return out;
         }
     }
@@ -143,8 +154,9 @@ static uint64_t buf_address(uint64_t addr, uint64_t len) {
     size_t i = alias_lower_bound(addr);
     if (i < alias_count && aliases[i].lo <= addr && len <= aliases[i].hi - addr)
         out = aliases[i].phys + (addr - aliases[i].lo);
+    const uintptr_t pub_l = __atomic_load_n(&g_alias_pub, __ATOMIC_SEQ_CST);   // 锁内读：与刚查的真值表同一次交换
     pthread_mutex_unlock(&g_bmu);
-    e->addr = addr; e->len = len; e->phys = out; e->gen = gen;
+    e->addr = addr; e->len = len; e->phys = out; e->gen = gen; e->pub = pub_l;
     return out;
 }
 uint64_t rp_alias_test_resolve(uint64_t addr, uint64_t len) { return buf_address(addr, len); }   // 宿主用例：直接核换算结果与备忘命中

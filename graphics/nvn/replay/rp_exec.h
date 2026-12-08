@@ -248,6 +248,8 @@ void rp_serial_memo_stats(uint64_t *hits, uint64_t *lookups);
 void rp_serial_memo_test_reset(void);
 int rp_serial_memo_probe(uint64_t serial);
 const void *rp_serial_test_resolve(uint64_t serial);
+// 别名表发布钩子：生产恒 NULL。用例在「新副本已发布、代际未推进」的窗口里核对备忘不得再命中旧条目（持 g_bmu 调用）
+extern void (*rp_alias_pub_hook)(void);
 // 改 / 拷游戏内存的三条命令遇到还没落地的 GPU 写时改在 GPU 上按提交顺序做（#1022）；返回 0 = 不需要 / 做不了，调用方照旧走 CPU 版
 int rp_op_update_ub_gpu(nvn_gpu_cmd c, const void *a, const void *rec); int rp_op_copy_b2b_gpu(nvn_gpu_cmd c, const void *a, const void *rec); int rp_op_clear_buf_gpu(nvn_gpu_cmd c, const p_clear_buf *cb, const void *rec);
 uint64_t rp_sub_fence(void);        // 正在回放的这次提交最后一段的栅栏值

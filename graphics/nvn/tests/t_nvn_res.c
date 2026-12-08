@@ -267,11 +267,16 @@ static void t_res_tex_unarmed(void) {
 }
 
 // 每笔 resolve 的地址换算 / 序号查存储备忘（C 波方案 2）：
-//   别名：64 格直接映射，键 = 地址 + 长度 + 别名表代际；同笔第二次命中、换长度 miss、换物理段 miss、池销毁 miss。
+//   别名：64 格直接映射，键 = 地址 + 长度 + 别名表代际 + 发布副本指针；同笔第二次命中、换长度 miss、换物理段 miss、池销毁 miss。
 //   序号：64 格直接映射，键 = 序号 + g_ser_gen；同序号第二次命中、删除后同序号重建 miss。
+static int g_memo_window_probe = -1;
+static void memo_pub_window(void) {   // alias_pub 换了副本、还没推进代际的那一刻（持 g_bmu，只许读原子量与线程局部的备忘）
+    g_memo_window_probe = rp_alias_memo_probe(0x7100000000ull + 0x100, 0x40);
+}
 static void t_res_resolve_memos(void) {
     extern void rp_buf_reset(void);
     extern int rp_buf_alias_set(uint64_t, uint64_t, uint64_t);
+    extern void (*rp_alias_pub_hook)(void);
     rp_buf_reset();
     res_fresh();
     static _Alignas(4096) uint8_t amem[0x10000];
@@ -289,7 +294,13 @@ static void t_res_resolve_memos(void) {
     CHECK(rp_alias_memo_probe(virt + 0x100, 0x40) == 1);
     // 别名表变：同一虚拟地址换到另一段物理地址，代际推进，旧条目不得命中
     const uint64_t hz = h1, lz = l1;
+    // 发布窗口：alias_pub 先把新副本换上去、再推进代际。两步之间表已经变了而代际还没动，
+    //   只比代际的实现在这里会拿旧条目答 phys + 0x100（写到已被换掉的物理段），所以钩子此刻 probe 必须是 0。
+    g_memo_window_probe = -1;
+    rp_alias_pub_hook = memo_pub_window;
     CHECK(rp_buf_alias_set(virt, 0x8000, phys + 0x4000));
+    rp_alias_pub_hook = NULL;
+    CHECK(g_memo_window_probe == 0);   // 先确认钩子跑过（不是 -1），再核窗口里不命中
     CHECK(rp_alias_test_resolve(virt + 0x100, 0x40) == phys + 0x4100);
     rp_alias_memo_stats(&h1, &l1);
     CHECK(h1 == hz && l1 == lz + 1);
