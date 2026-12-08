@@ -72,7 +72,7 @@ struct rp_prog {
     uint8_t read_mask_ready;                                  // 1 = 上面这份位图已按最终布局算好
 };
 // 按最终布局算 read_mask（程序发布后布局不再变；注册 / 编译完成时调一次）。
-void rp_prog_read_mask_update(struct rp_prog *p);
+void rp_prog_read_mask_update(struct rp_prog *p) __attribute__((weak));   // 宿主链接替身可不链 rp_draw.c
 static inline const nvn_gpu_layout_ent *rp_prog_ent(const struct rp_prog *p, unsigned st) {
     return st < RP_PROG_INLINE_STAGES ? p->ent[st] : p->tess[st - RP_PROG_INLINE_STAGES].ent;
 }
