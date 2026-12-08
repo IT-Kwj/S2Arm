@@ -192,6 +192,8 @@ s2a_gate_step "$PY" "$android_dir/tests/ldn_settings_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/ldn_dialog_test.py"
 # 游戏库「社区补丁…」安卓这一层（#528 第 13 项）：起局快照、:game 进程设 S2A_CPATCH_ON（只设一次、没选过不动）、开关写回、读表路径、接线；负对照 5 处
 s2a_gate_step "$PY" "$android_dir/tests/community_patch_settings_test.py"
+# 仓内随码的社区补丁索引（android/cpatch/gfx）：有本款的行才加进索引目录、S2A_CPATCH=none 不打、走同一个 cpatch scan；负对照 2 处
+s2a_gate_step "$PY" "$android_dir/tests/builtin_cpatch_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/debug_environment_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/debug_gate_test.py"
 # 通用层零专用配置（#1357）：native / gfx 源码不得出现具体游戏包名

@@ -148,12 +148,35 @@ def android_widen_enabled(exefs):
     return rows[0][1] == '1'
 
 
-def community_patches(exefs):
+# 仓内随码的社区补丁索引（同下载来的索引目录格式：INDEX.tsv + 补丁文件，pack/cpatch.py scan 读；目录名 gfx = 画面类，安卓运行时缺省开、玩家可关）。
+#   只有表里有行的程序号才加进本款的索引目录，别的款与原先逐字节相同
+BUILTIN_CPATCH = os.path.join(REPO, 'android', 'cpatch', 'gfx')
+
+
+def builtin_cpatch_programs(index_dir=BUILTIN_CPATCH):
+    """仓内索引里有行的程序号前 13 位（同 pack/cpatch.py scan 的比法：含更新 / 追加内容的号）"""
+    path = os.path.join(index_dir, 'INDEX.tsv')
+    if not os.path.isfile(path):
+        return set()
+    with open(path, encoding='utf-8') as f:
+        rows = f.read().splitlines()
+    head = rows[0].split('\t') if rows else []
+    if 'title_id' not in head:
+        sys.exit(f'【红】仓内社区补丁索引缺 title_id 列：{path}')
+    at = head.index('title_id')
+    return {r.split('\t')[at].upper()[:13] for r in rows[1:] if r.strip() and len(r.split('\t')) > at}
+
+
+def community_patches(exefs, builtin=BUILTIN_CPATCH):
     """本款的社区补丁（#48 D2）：(索引目录, 缺省开的编号) 或 None（不打）。打不打、缺省开哪些与苹果改写阶段同一份判断
     （pack/orch/stages.py community_selection：有索引目录（出包作业 patches.prepare 按 S 级优化勾选给 S2A_CPATCH_DIRS）且 S2A_CPATCH 不是 none 就打；
-    11-12 维护者：查到的全部进包，10-30 的 S2A_COMMUNITY_PATCHES=1 门槛作废，苹果早已撤，安卓同口径）"""
-    if not os.environ.get('S2A_CPATCH_DIRS') or os.environ.get('S2A_CPATCH') == 'none':
-        return None   # 没有补丁索引 / 出包页取消了 S 级优化：不读 exefs 身份，与原先逐字节相同
+    11-12 维护者：查到的全部进包，10-30 的 S2A_COMMUNITY_PATCHES=1 门槛作废，苹果早已撤，安卓同口径）。
+    仓内索引（BUILTIN_CPATCH）有本款的行就追加进索引目录，同样受 S2A_CPATCH=none（出包页取消 S 级优化）管"""
+    if os.environ.get('S2A_CPATCH') == 'none':
+        return None   # 出包页取消了 S 级优化：不读 exefs 身份，与原先逐字节相同
+    builtin_programs = builtin_cpatch_programs(builtin)
+    if not os.environ.get('S2A_CPATCH_DIRS') and not builtin_programs:
+        return None   # 没有补丁索引：不读 exefs 身份，与原先逐字节相同
     try:
         raw = (Path(exefs) / 'main').read_bytes()[:0x60]
         npdm = (Path(exefs) / 'main.npdm').read_bytes()
@@ -161,10 +184,15 @@ def community_patches(exefs):
         if raw[:4] != b'NSO0' or npdm[aci:aci + 4] != b'ACI0':
             raise ValueError('exefs/main 或 main.npdm 无效')
         pid = f'{struct.unpack_from("<Q", npdm, aci + 0x10)[0]:016X}'
+        env = dict(os.environ)
+        if pid[:13] in builtin_programs:
+            env['S2A_CPATCH_DIRS'] = os.pathsep.join([p for p in env.get('S2A_CPATCH_DIRS', '').split(os.pathsep) if p] + [builtin])
+        if not env.get('S2A_CPATCH_DIRS'):
+            return None   # 仓内索引没有本款、作业也没给索引：同原先不打（不落到本机配置的整库目录）
         if REPO not in sys.path:
             sys.path.insert(0, REPO)
         from pack.orch import stages
-        dirs, selection, on = stages.community_selection(dict(os.environ), pid, raw[0x40:0x50].hex())
+        dirs, selection, on = stages.community_selection(env, pid, raw[0x40:0x50].hex())
     except (OSError, ValueError, struct.error) as error:
         sys.exit('【红】社区补丁选择读不出：' + str(error))
     return ([str(d) for d in dirs], selection) if on else None
