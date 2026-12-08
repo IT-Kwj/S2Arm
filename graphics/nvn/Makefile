@@ -26,7 +26,8 @@ HDRS  += $(ROOT)/runtime/src/snapfmt.h $(wildcard $(ROOT)/runtime/include/*.h)
 #   清单变了就改写戳（内容不变不改写，不触发重编），各库依赖它
 SRCSTAMP := $(OUT)/.srclist
 $(shell mkdir -p $(OUT); [ "$$(cat $(SRCSTAMP) 2>/dev/null)" = '$(sort $(SRCS) $(HDRS))' ] || printf '%s' '$(sort $(SRCS) $(HDRS))' > $(SRCSTAMP))
-PFX   := -ffile-prefix-map=$(ROOT)=.
+include $(ROOT)/tools/pathfix.mk
+PFX   := $(call s2a_pathfix,$(ROOT))
 # 按剖析数据优化编译（PGO，graphics/nvn/pgo/README.md）：pgo/nvn.prof.txt（文本格式，只有函数名 + 分支计数）由本机工具链转成二进制剖析数据再 -fprofile-instr-use；
 #   文本入仓不入二进制：.profdata 的格式版本跟 clang 走，玩家机器的旧 Xcode 读不了新版本会编译报错，文本格式各版本都认。
 #   源码改了对不上的函数 clang 只告警（下面三个 -Wno 关掉）、按无剖析编，不影响正确性。S2A_PGO_GEN=1 = 编插桩版（tools/pgo_record.sh 用），不读剖析数据。

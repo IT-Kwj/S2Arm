@@ -22,7 +22,8 @@ SRCS  := $(sort $(wildcard gal_*.m))
 HDRS  := $(wildcard *.h)
 # 源码绝对路径（__FILE__ / 调试信息目录）映射成仓库相对路径：发布出去的库与工具不带出包机的用户目录（10-23 beta.2 前）
 # 单独加在各编译行、不进 OBJCFLAGS：翻译键（graphics/tools/shbake/xc_key.sh）哈希 OBJCFLAGS，进去就带上仓库绝对路径、换目录键就变
-PFX   := -ffile-prefix-map=$(ROOT)=.
+include $(ROOT)/tools/pathfix.mk
+PFX   := $(call s2a_pathfix,$(ROOT))
 # macOS 宿主编译固定用所选 Xcode 的 macOS SDK（10-26 22:4x：不给 -isysroot 时 clang 按各机默认挑 SDK——本机落到 CommandLineTools 的 MacOSX26.4、gate-host 落到
 #   Xcode-27.1 的 MacOSX.sdk，同一提交编出的 gal_xc 不同，远端出包的着色器产物不能复用）。和 PFX 一样单独加在编译行、不进 OBJCFLAGS（不让 SDK 路径进翻译键）
 MAC_SDK := $(shell DEVELOPER_DIR=$(DEVELOPER_DIR) xcrun --sdk macosx --show-sdk-path 2>/dev/null)

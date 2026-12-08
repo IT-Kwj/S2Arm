@@ -44,6 +44,11 @@ endif
 BUILD   ?= build
 CC      ?= clang
 CFLAGS  ?= -O2 -g -Wall -Wextra -Wno-unused-parameter
+# Mac 上编出的程序 UUID 不随检出位置与重编变（12-08 门禁机 uuidtext 一周涨 40.8 GB）：参数与缘由见 tools/pathfix.mk，各子 Makefile 共用这一处
+include tools/pathfix.mk
+ifeq ($(S2A_UNAME),Darwin)
+override CFLAGS += $(call s2a_pathfix,$(CURDIR))
+endif
 HOST_SRCS :=
 HOST_LIBS :=
 TEST_TARGETS :=
