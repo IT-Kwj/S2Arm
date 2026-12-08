@@ -777,6 +777,7 @@ struct nvn_gpu_vk {
     _Atomic unsigned late_depth_writers, late_depth_draws, late_depth_pipes;
     _Atomic unsigned late_depth_skip_fs, late_depth_skip_state, late_depth_skip_facts;
     _Atomic uint64_t late_depth_frame;
+    int pd_occl_defer;
     int half_store_rewrite;   // 三维半浮点存储要改写（设备把有限上溢写成无穷）；-1 = 这个会话还没自测（half_store_rewrite_needed）
     struct nvn_gpu_pipe_s *pipes;
     uint64_t stats[STAT_N];
@@ -3658,6 +3659,7 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     g.float_blend_nan_guard = nvn_plat_flag("nvk_float_blend_nan_guard", 1) != 0;
     g.late_depth_diag = nvn_plat_flag("nvk_depth_replaced_diag", 0) != 0;
     g.late_depth_frame = 1;
+    g.pd_occl_defer = nvn_plat_flag("nvk_pd_occl_defer", 1) != 0;
     // 缺省用位图从镜像直读。调试档显式打开时，从首段起按映射属性决定是否暂存。
     if (nvn_plat_flag("nvk_land_readback", 0) == 1) {
         const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
@@ -4495,10 +4497,12 @@ static void pd_vertex_barrier(struct nvn_gpu_cmd_s *c, uint32_t pend) {
 // 开通道前（通道外）：还没对顶点阶段可见的写里有传输 / 计算 / 图形存储写——顶点输入、间接参数、顶点读的缓冲都可能是它们写的——就在这里补；
 //   只剩只可能被当贴图读到的写（附件写——链式后处理的常态，或只写图像的传输——贴图上传 / 清图）先不补，记进 c->pd_begin，
 //   通道里遇到顶点前阶段采样图像 / 写的笔（管线 pd_prefrag）再补；重开时 pend 里仍带着这些位（pd 表没清），源阶段照样罩到。
-//   遮挡查询不能在这里拆开；关闭反馈保留时旧通道可能丢弃附件。这两类都在开通道前补。
+//   声明遮挡时，仅当开启 nvk_pd_occl_defer、只剩附件写且启用反馈保留，才把屏障留到通道里。
+//   若后续绘制需要屏障，重开通道时在新查询槽续数。关闭反馈保留时旧通道可能丢弃附件，开通道前补屏障。
 static void pd_pass_begin(struct nvn_gpu_cmd_s *c, int occlusion) {
     uint32_t pend = pd_get(c->cb);
-    if (c->pd_reopen_bar || (pend & ~(uint32_t)NVK_PD_W_IMG_ONLY) || (pend && (occlusion || !c->feedback_on))) {
+    const int occl_bar = occlusion && (!g.pd_occl_defer || (pend & ~(uint32_t)NVK_PD_W_ATTACH));
+    if (c->pd_reopen_bar || (pend & ~(uint32_t)NVK_PD_W_IMG_ONLY) || (pend && (occl_bar || !c->feedback_on))) {
         if (c->pd_reopen_bar) __atomic_fetch_add(&g_pd_bars[1], 1, __ATOMIC_RELAXED); else __atomic_fetch_add(&g_pd_bars[0], 1, __ATOMIC_RELAXED);
         pd_vertex_barrier(c, c->pd_reopen_bar ? (pend | NVK_PD_W_ATTACH) : pend); pend = 0; c->pd_reopen_bar = 0;
     }
@@ -8012,6 +8016,10 @@ static void pass_prefix_dependency(struct nvn_gpu_cmd_s *c) {
 }
 
 static void occl_begin(struct nvn_gpu_cmd_s *c, VkQueryPool pool, uint32_t idx);
+struct occl_cont { VkQueryPool pool; uint32_t idx; int fresh; };   // 续段槽：块池、池内下标、这一次是不是新要的块
+static int occl_spare_reserve(struct nvn_gpu_cmd_s *c, int32_t slot, struct occl_cont *k);
+static void occl_spare_reset(struct nvn_gpu_cmd_s *c, const struct occl_cont *k);
+static void occl_spare_begin(struct nvn_gpu_cmd_s *c, int32_t slot, const struct occl_cont *k);
 enum { OCC_DECLARED_ONLY = 16 };
 
 static void pass_begin_query(struct nvn_gpu_cmd_s *c) {
@@ -8056,9 +8064,13 @@ static int pass_all_load_store(const VkAttachmentDescription *att, struct nvn_gp
     return n != 0;
 }
 
-// 绘制范围超出当前 renderArea 时保留附件内容，以整区重开。
-static int pass_reopen(struct nvn_gpu_cmd_s *c) {
-    if (!c->in_pass || c->q_active >= 0) return 0;   // 查询不能跨通道；声明了 occlusion 的通道从开头就用整区
+// 绘制范围超出 renderArea 或需要前光栅屏障时，保留附件内容并以整区重开。
+// 前光栅屏障可借用反馈快照的续段槽。预留失败时保留旧通道，由调用方拒绝提交。
+static int pass_reopen(struct nvn_gpu_cmd_s *c, int continue_occlusion) {
+    if (!c->in_pass) return 0;
+    const int32_t occ = c->q_active;
+    struct occl_cont cont = {0};
+    if (occ >= 0 && (!continue_occlusion || !occl_spare_reserve(c, occ, &cont))) return 0;
     nvn_gpu_pass_desc d = c->pass_desc;
     d.area_w = d.area_h = 0;
     for (uint32_t i = 0; i < d.ncolor && i < 8; i++) if (d.color[i].view) { d.color[i].load = NVN_GPU_LOAD_LOAD; d.color[i].store = NVN_GPU_STORE_STORE; }
@@ -8066,11 +8078,13 @@ static int pass_reopen(struct nvn_gpu_cmd_s *c) {
     if (d.stencil.view) { d.stencil.load = NVN_GPU_LOAD_LOAD; d.stencil.store = NVN_GPU_STORE_STORE; }
     if (c->tsq && c->ntsp < TS_PASS_MAX) { vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->tsq, 3 + 2 * c->ntsp); c->ntsp++; }
     xfb_pause(c);   // 捕获不跨通道：下一笔绘制前在新通道里续上
+    if (occ >= 0) { vkCmdEndQuery(c->cb, c->q_active_pool, c->q_active_idx); c->q_active = -1; }
     vkCmdEndRenderPass(c->cb);
     c->in_pass = 0;
     c->pass_occl = 0;
     xfb_after_pass(c);
     pass_read_sync(c);
+    if (occ >= 0) occl_spare_reset(c, &cont);   // 通道外：新要的续段块整块重置
     VkImageView fb_views[9];
     VkAttachmentDescription att[9];
     VkAttachmentReference col[8];
@@ -8105,6 +8119,7 @@ static int pass_reopen(struct nvn_gpu_cmd_s *c) {
     pass_record_begin(c, &bi, &d, natt, has_depth);
     c->in_pass = 1;   // 通道的其它状态（尺寸 / 格式 / 颜色槽 / 层数）与原来一致，不重设
     c->pass_occl = d.occlusion;
+    if (occ >= 0 && rc_is(c->sticky, NVN_GPU_OK)) occl_spare_begin(c, occ, &cont);   // 新通道里接着数
     c->pass_desc.area_w = c->pass_desc.area_h = 0;
     c->pass_natt = natt;
     for (uint32_t i = 0; i < natt; i++) c->pass_tex[i] = att_tex[i];
@@ -8116,7 +8131,7 @@ static int pass_reopen(struct nvn_gpu_cmd_s *c) {
 static int pd_draw_check(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p) {
     if (!c->pd_begin || !p->pd_prefrag) return 1;
     c->pd_reopen_bar = 1;
-    if (pass_reopen(c)) return 1;
+    if (pass_reopen(c, g.pd_occl_defer && c->feedback_on)) return 1;
     __atomic_fetch_add(&g_pd_bars[2], 1, __ATOMIC_RELAXED);
     if (rc_is(c->sticky, NVN_GPU_OK))
         set_sticky(c, NVN_GPU_E_ORDER, "附件写对顶点阶段不可见，无法重开渲染通道");
@@ -8141,7 +8156,7 @@ static int pass_ensure_area(struct nvn_gpu_cmd_s *c, VkRect2D rect) {
         c->pass_desc.area_w = c->pass_desc.area_h = 0;
         return 1;
     }
-    if (pass_reopen(c)) { c->area_cuts++; return 1; }
+    if (pass_reopen(c, 0)) { c->area_cuts++; return 1; }
     if (rc_is(c->sticky, NVN_GPU_OK)) set_sticky(c, NVN_GPU_E_ORDER, "局部通道：需要整区，无法重开");
     return 0;
 }
@@ -8346,12 +8361,12 @@ void nvn_gpu_pass_end(nvn_gpu_cmd ch) {
     // render pass / framebuffer 被已录制的命令引用，等 cmd 真正完成后再销毁（finish_cmd）。
 }
 
-// ---- 遮挡查询的续段（后端自己拆通道时用；目前只有附件反馈的快照，见 backend_vulkan_feedback.inc feedback_restart）----
+// ---- 后端因附件反馈或前光栅屏障拆通道时的遮挡查询续段 ----
 // Vulkan 的同一个查询不能跨 VkRenderPass，而 NVN 的遮挡计数可以：后端拆通道时，活动查询在旧通道末尾结束（nvn_gpu_pass_end），
 // 新通道里换一个续段槽接着数，读回时并回原槽（segment_done）。样本数是各段之和，不截断、不假报成功。
 // 续段槽按块给（nvn_gpu_cmd_s.qchunk）：一块用满再要下一块，没有总数上限；一个声明槽名下最多 OCC_QUERY_SPARE_MAX 个（保险丝）。
-// 要不到续段槽（保险丝到顶 / 分配或建池失败）：只这一个查询续不下去（q_used 的 2 位），拆通道照做、渲染不受影响，整段不失败；
-// 它的读数按「未完成」处理（读 0，计入 nvn_unimpl("gpu", "occlusion_continuation_lost")），不留部分和——nvn_gpu_done 没有按槽失败的字段（#1658）。
+// 预留失败时，前光栅路径拒绝重开和提交；反馈路径仍可拆通道。
+// 反馈路径失败的查询按「未完成」处理（读 0，计入 nvn_unimpl("gpu", "occlusion_continuation_lost")），不留部分和。
 // Ryujinx 的 BufferedQuery 每个查询最多 MaxQuerySegments = 64 段、超了显式失败而不是读回一个更小的「像样」的值，这里的「不假报」同它；
 // 但 64 这个数不能照搬：固定 64 个续段槽的版本在真机上有一个场景用完了（#1658）。
 // 开一个物理查询（声明槽与续段槽共用）。设备有精确计数就要精确值，没有就只保证「有样本通过时非 0」。
@@ -8359,9 +8374,11 @@ static void occl_begin(struct nvn_gpu_cmd_s *c, VkQueryPool pool, uint32_t idx) 
     OC(OC_QUERY);
     vkCmdBeginQuery(c->cb, pool, idx, g.dev->core_features.occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
 }
-struct occl_cont { VkQueryPool pool; uint32_t idx; int fresh; };   // 一个续段槽：所在的块池、池内下标、是不是这一次新要的块（新块要在通道外整块重置）
 static uint32_t g_occl_query_max = OCC_QUERY_SPARE_MAX;   // 一个声明槽名下最多几个续段槽；只有宿主用例（nvn_gpu_vk_test_occl_query_max）改小，免得为了碰到保险丝要画几万笔
 static uint32_t g_occl_skip_begin;   // 宿主用例（nvn_gpu_vk_test_occl_skip_begin）：每段第 N 个续段槽（从 1 数）不开，让它读回时「没回来」；0 = 不干预
+#ifndef __ANDROID__
+static uint32_t g_occl_reserve_fail;   // 宿主用例：强制续段预留失败
+#endif
 // 这个查询续不下去了：记下（q_used 的 2 位）、计入 nvn_unimpl，返回 0——调用方照常拆通道，只是这个查询不再续数。
 static int occl_lost(struct nvn_gpu_cmd_s *c, int32_t slot) {
     c->q_used[slot] |= 2;
@@ -8371,6 +8388,9 @@ static int occl_lost(struct nvn_gpu_cmd_s *c, int32_t slot) {
 // 主机侧：为声明槽 slot 预留下一个续段槽（必要时把表扩一格、要一块新的查询池）。不录命令；要不到就返回 0（这个查询续不下去，已记下，不是粘滞错误）。
 // 所有要先到手的东西都在改状态之前拿齐，失败时 qspare_used / q_owner / qchunk 原样不动。
 static int occl_spare_reserve(struct nvn_gpu_cmd_s *c, int32_t slot, struct occl_cont *k) {
+#ifndef __ANDROID__
+    if (g_occl_reserve_fail) return 0;
+#endif
     const uint32_t j = c->qspare_used;
     k->fresh = 0;
     if (c->q_used[slot] & 2) return 0;
@@ -8415,7 +8435,7 @@ static void occl_cont_note(void) {
     const uint64_t n = __atomic_add_fetch(&g_occl_cont_used, 1, __ATOMIC_RELAXED);
     uint64_t p = 1; while (p < n && p <= UINT64_MAX / 10) p *= 10;
     if (p != n) return;
-    char b[160]; snprintf(b, sizeof b, "遮挡查询续段：反馈拆通道时活动查询换续段槽接着数，累计 %llu 次", (unsigned long long)n);
+    char b[160]; snprintf(b, sizeof b, "遮挡查询续段：后端拆通道时活动查询换续段槽接着数，累计 %llu 次", (unsigned long long)n);
     nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", b);
 }
 static void occl_spare_begin(struct nvn_gpu_cmd_s *c, int32_t slot, const struct occl_cont *k) {
@@ -8614,6 +8634,9 @@ uint32_t nvn_gpu_vk_test_push_capacity(nvn_gpu_cmd ch, nvn_gpu_stage st) {
 uint32_t nvn_gpu_vk_test_occl_chunk(void) { return OCC_CHUNK; }
 uint32_t nvn_gpu_vk_test_occl_query_max(uint32_t n) { const uint32_t old = g_occl_query_max; g_occl_query_max = n ? n : OCC_QUERY_SPARE_MAX; return old; }
 uint32_t nvn_gpu_vk_test_occl_skip_begin(uint32_t n) { const uint32_t old = g_occl_skip_begin; g_occl_skip_begin = n; return old; }
+#ifndef __ANDROID__
+void nvn_gpu_vk_test_occl_reserve_fail(uint32_t n) { g_occl_reserve_fail = n; }
+#endif
 uint32_t nvn_gpu_vk_test_occl_declared_miss(uint32_t on) { const uint32_t old = g_occl_declared_miss; g_occl_declared_miss = on; return old; }
 
 void nvn_gpu_push(nvn_gpu_cmd ch, nvn_gpu_stage st, uint32_t off, const void *data, uint32_t bytes) {
