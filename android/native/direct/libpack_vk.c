@@ -633,6 +633,9 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
             uint32_t bank = 0;
             int has_bank = !jf_u32(b, "bank", &bank);
             if (compute && has_bank && (bank == 0 || bank == 2)) { slot = bank; has_slot = 1; }
+            // NVN2 推常量槽 k = c[24 + k]（Dsh.cs Reflect 记 drvcb + bank 24..31；nvn2_cmd.h NVN2_PUSH_BANK）：计算合同收 uniform 槽 24..31，
+            //   layout_ent 映 NVN_RB_PUSH（nvk_shader.c），与现编结果、iOS nvn_refl.m 同口径。张量核网络出口层的有效区域参数就在这里（tensor_rules.h）
+            else if (compute && has_bank && bank >= 24 && bank < 32) { slot = bank; has_slot = 1; }
             // 图形：映射 bank 0 与 bank 2，槽号 = bank。c0 = 驱动常量段（消费端 layout_ent slot 0 → NVN_RB_DRV0，rp_draw 按完整 0xA00
             //   驱动段供数：各阶段存储缓冲表 + 0x610 / 0x644 等宿主字）；c2 = 驱动句柄表被当常量缓冲读（vp_c2 / fp_c2；layout_ent
             //   slot 2 → NVN_RB_DRV2，rp_draw 按完整驱动表填组合 / 图像 / 分离贴图 / 分离采样器四张表，同 iOS nvn_mtl.m DRV2；现编结果同号）。

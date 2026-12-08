@@ -133,6 +133,10 @@ static const char *CS_JSON =
     "{\"msl_name\":\"cp_t_tcb_8Smplr\",\"kind\":\"samp_tex\",\"reg\":4,\"arg_id\":6},"
     "{\"msl_name\":\"support_buffer\",\"kind\":\"support\",\"arg_id\":7},"
     "{\"msl_name\":\"gal_ubo_len\",\"kind\":\"ubolen\",\"arg_id\":8}]}";
+// 计算推常量：drvcb bank 24 = NVN2 推常量槽 0（c[24]）→ uniform slot 24（合同 24..31，layout_ent 映 NVN_RB_PUSH）
+static const char *CS_PUSH_JSON =
+    "{\"key\":\"e0e1e2e3e4e5e6e7_b\",\"stage\":\"cs\",\"dm_ctl\":\"e0e1e2e3e4e5e6e7\",\"bindings\":["
+    "{\"msl_name\":\"cp_c24\",\"kind\":\"drvcb\",\"bank\":24,\"arg_id\":0}]}";
 static const char *CS_GMEM_JSON =
     "{\"key\":\"d0d1d2d3d4d5d6d7_b\",\"stage\":\"cs\",\"dm_ctl\":\"d0d1d2d3d4d5d6d7\",\"bindings\":["
     "{\"msl_name\":\"cp_s0\",\"kind\":\"gmem_map\",\"index\":0,\"rw\":true,\"arg_id\":0}]}";
@@ -1181,15 +1185,18 @@ int main(void) {
     {
         snprintf(g_dir, sizeof g_dir, "%s/cs", tmpl);
         CHECK(mkdir(g_dir, 0700) == 0, "create compute pack directory");
-        struct trec rc4[4] = {
+        struct trec rc4[6] = {
             { .key = 0xc0c1c2c3c4c5c6c7, .kind = 1,  .len = (uint32_t)strlen(CS_JSON) },
             { .key = 0xc0c1c2c3c4c5c6c7, .kind = 52, .len = sizeof CS_SPV },
             { .key = 0xd0d1d2d3d4d5d6d7, .kind = 1,  .len = (uint32_t)strlen(CS_GMEM_JSON) },
             { .key = 0xd0d1d2d3d4d5d6d7, .kind = 52, .len = sizeof CS_SPV },
+            { .key = 0xe0e1e2e3e4e5e6e7, .kind = 1,  .len = (uint32_t)strlen(CS_PUSH_JSON) },
+            { .key = 0xe0e1e2e3e4e5e6e7, .kind = 52, .len = sizeof CS_SPV },
         };
-        const uint8_t *pc[4] = { (const uint8_t *)CS_JSON, (const uint8_t *)CS_SPV, (const uint8_t *)CS_GMEM_JSON, (const uint8_t *)CS_SPV };
-        size_t nc[4] = { strlen(CS_JSON), sizeof CS_SPV, strlen(CS_GMEM_JSON), sizeof CS_SPV };
-        CHECK(mk_pack(rc4, 4, pc, nc, 1) == 0, "compute pack written");
+        const uint8_t *pc[6] = { (const uint8_t *)CS_JSON, (const uint8_t *)CS_SPV, (const uint8_t *)CS_GMEM_JSON, (const uint8_t *)CS_SPV,
+                                 (const uint8_t *)CS_PUSH_JSON, (const uint8_t *)CS_SPV };
+        size_t nc[6] = { strlen(CS_JSON), sizeof CS_SPV, strlen(CS_GMEM_JSON), sizeof CS_SPV, strlen(CS_PUSH_JSON), sizeof CS_SPV };
+        CHECK(mk_pack(rc4, 6, pc, nc, 1) == 0, "compute pack written");
         struct s2a_libpack *cl = NULL;
         CHECK(s2a_libpack_open(&cl, g_dir) == 1 && cl, "open compute pack");
         const uint8_t kc[8] = { 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7 };
@@ -1259,6 +1266,21 @@ int main(void) {
                   "reflect_only 结果能被计算合同解析（设备端 build_compute 同一解析器）");
             if (!prc2) nvn_vk_program_free_compute(&cp2);
             free(rj);
+        }
+        {   // 推常量槽：drvcb bank 24 → uniform slot 24（手算：arg 0 → binding 0×6+5 = 5），过计算合同、槽号原样
+            const uint8_t kp[8] = { 0xe0, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7 };
+            uint8_t *pj = NULL; size_t pjl = 0; char pw3[256] = ""; int pwhy = -1;
+            rc = cl ? s2a_libpack_compute_v1(cl, kp, 1, "h", "c", 32768, NULL, &pj, &pjl, pw3, sizeof pw3, &pwhy) : -9;
+            if (rc) printf("  push drvcb 24: rc=%d why=%s\n", rc, pw3);
+            CHECK(rc == 0 && has(pj, "\"kind\":\"uniform\",\"stage\":\"cs\",\"set\":0,\"binding\":5,\"count\":1,\"slot\":24"),
+                  "drvcb bank 24（NVN2 推常量槽 0）→ uniform b5 slot 24");
+            static struct nvn_vk_compute_program cp3; char pe[192] = "";
+            const int prc3 = pj ? nvn_vk_program_parse_compute(pj, pjl, &cp3, pe, sizeof pe) : -9;
+            if (prc3) printf("  push parse_compute: %s\n", pe);
+            CHECK(prc3 == 0 && cp3.binding_count == 1 && cp3.bindings[0].slot == 24 && cp3.bindings[0].kind == 0,
+                  "推常量槽结果过计算合同：uniform 槽 24（layout_ent 映 NVN_RB_PUSH 槽 0）");
+            if (!prc3) nvn_vk_program_free_compute(&cp3);
+            free(pj);
         }
         s2a_libpack_close(cl); cl = NULL;
         // .spv 声明 support_buffer、_b.json 不列 → 照图形口径按 .spv 补出 program 级 support 行（计算带 count 1），解析成 is_support；
