@@ -902,6 +902,22 @@ class JobsTests(unittest.TestCase):
             for pid in (orphan, detached):
                 if alive(pid): os.kill(pid, 9)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux 读 /proc 的分支")
+    def test_reap_session_skips_zombie_linux(self):
+        # 12-09 Linux 出包机：会话里只剩已退出、父进程还没收尸的僵尸 → 不算残留（收不了也不用收），不白等满 grace（2 秒）再报
+        import subprocess, time, core
+        p = subprocess.Popen(["true"], start_new_session=True)
+        try:
+            for _ in range(200):
+                if Path(f"/proc/{p.pid}/stat").read_bytes().rpartition(b")")[2].split()[:1] == [b"Z"]:
+                    break
+                time.sleep(0.01)
+            t0 = time.monotonic()
+            self.assertEqual(core.reap_session(p.pid), [])
+            self.assertLess(time.monotonic() - t0, 1.0)
+        finally:
+            p.wait()
+
     @shared_extract
     def test_ipa_aoc_missing_becomes_warning(self):
         # 审计 P1-74：追加内容没解出，本体照常出（不挡），但结果事件的 aoc_missing 要成一条黄字 aoc_missing，任务记「完成（有警告）」、完成页不画完成章
