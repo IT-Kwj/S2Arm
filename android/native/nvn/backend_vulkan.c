@@ -5597,6 +5597,7 @@ static nvn_gpu_rc spv_compliance_check(const nvn_gpu_shader_src *s, nvn_gpu_err 
 
 #include "nvn_vk_array_query.h"
 #include "nvn_vk_subgroup_stage.h"
+#include "nvn_vk_hmma_gather.h"
 #include "nvn_vk_sg_inline.h"
 // 数组采样层坐标改写（nvn_vk_array_query.h）的缺省值按设备定：规范要求驱动自己把层号夹到视图的层范围，合规驱动上这段改写结果不变、
 //   只是每次数组采样多一次尺寸查询和一次夹取，所以只对实测需要的驱动缺省开。目前只有华为 Maleoon 一族（vendorID 0x19E5、驱动名以 Maleoon 开头；
@@ -5732,6 +5733,25 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
                 static unsigned array_logs;
                 if (__atomic_fetch_add(&array_logs, 1, __ATOMIC_RELAXED) < 16) {
                     char line[128]; snprintf(line, sizeof line, "array-query stage=%u samples=%u words=%u", (unsigned)s->stage, array_count, array_words);
+                    nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);
+                }
+            }
+        }
+        // Experimental Vulkan lowering. The source module remains the cache input.
+        if (s->stage == NVN_GPU_SH_CS && nvn_plat_flag("nvk_hmma_gather", 0) &&
+            ci.codeSize / 4 <= UINT32_MAX) {
+            uint32_t gather_words = 0, gather_sites = 0;
+            uint32_t *gather_code = nvn_vk_hmma_gather(ci.pCode, (uint32_t)(ci.codeSize / 4),
+                                                      &gather_words, &gather_sites);
+            if (gather_code) {
+                free(array_code);
+                array_code = gather_code;
+                ci.pCode = gather_code;
+                ci.codeSize = (size_t)gather_words * 4;
+                static unsigned gather_logs;
+                if (__atomic_fetch_add(&gather_logs, 1, __ATOMIC_RELAXED) < 16) {
+                    char line[112];
+                    snprintf(line, sizeof line, "hmma-gather sites=%u words=%u", gather_sites, gather_words);
                     nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);
                 }
             }
