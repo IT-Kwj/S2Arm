@@ -6,6 +6,7 @@
 #include "t_feedback.c"
 #undef main
 #undef nvn_plat_flag
+#include "nvn_unimpl.h"
 static int read_mode, hide_extension, enabled_none, read_trace;
 static int pd_defer_off;
 static unsigned read_cases, read_bad_pass, read_bad_write, read_live, read_np;
@@ -448,6 +449,7 @@ static void pd_occl_defer_case(struct s2a_vk_device *device, const char *dir, in
     pass.color[0].view = dst_view;
     pass.occlusion = 1;
     const uint64_t cont0 = pd_cont_used();
+    const uint64_t lost0 = nvn_unimpl_count("gpu", "occlusion_continuation_lost");
     nvn_gpu_pass_begin(cmd, &pass);
     nvn_gpu_set_pipe(cmd, producer);
     nvn_gpu_occlusion(cmd, 0);
@@ -467,10 +469,17 @@ static void pd_occl_defer_case(struct s2a_vk_device *device, const char *dir, in
     const uint64_t continuations = pd_cont_used() - cont0;
     struct pd_result result = {.status=UINT32_MAX, .samples=UINT64_MAX};
     const nvn_gpu_rc rc = nvn_gpu_cmd_commit(cmd, 1, pd_done, &result, &err);
+    const uint64_t lost = nvn_unimpl_count("gpu", "occlusion_continuation_lost") - lost0;
     if (reserve_fail) {
         nvn_gpu_vk_test_occl_reserve_fail(0);
-        REQUIRE(rc.code == NVN_GPU_E_ORDER && continuations == 0);
-        printf("pd-occl-defer reserve-fail: commit=%d cont=0\n", rc.code);
+        // 与反馈路径同口径：要不到续段槽照样重开提交，只这一个查询读 0 并记丢，整段不失败。
+        REQUIRE(rc.code == NVN_GPU_OK && continuations == 0 && lost == 1);
+        GPU(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &err));
+        printf("pd-occl-defer reserve-fail: samples=%llu cont=%llu lost=%llu\n",
+               (unsigned long long)result.samples, (unsigned long long)continuations, (unsigned long long)lost);
+        fflush(stdout);
+        REQUIRE(result.status == NVN_GPU_DONE_OK && result.slots == 1);
+        REQUIRE(result.samples == 0);
     } else {
         if (skip_begin) nvn_gpu_vk_test_occl_skip_begin(0);
         REQUIRE(rc.code == NVN_GPU_OK);
