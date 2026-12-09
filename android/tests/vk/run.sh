@@ -135,11 +135,20 @@ prep_adv_blend() {
     (cd "$repo/graphics/tools/direct/tests/compiler" && dotnet run -c Release -- --emit-adv "$repo/build/adv-blend")
     python3 "$repo/android/tests/vk/adv_blend_want.py" "$repo/build/adv-blend"
 }
+# HMMA 读取合并夹具（standalone/hmma-gather.sh）的料：真编译器出的计算 SPIR-V（DirectCompiler.Tests --emit-hmma），里面是翻译器自己生成的
+#   dmsh_hmma16816_f16；改写只认这个辅助函数的规范化指纹，不能拿手写 GLSL 仿造。要 dotnet，只能在宿主出
+prep_hmma() {
+    if [ -n "${S2A_VULKAN_IMAGE_ID:-}" ]; then return 0; fi
+    if [ -n "$mode" ] && [ "$mode" != "--hmma-gather" ]; then return 0; fi
+    rm -rf "$repo/build/hmma"
+    (cd "$repo/graphics/tools/direct/tests/compiler" && dotnet run -c Release -- --emit-hmma "$repo/build/hmma")
+}
 if [ "$(uname -s)" = Darwin ]; then
     export S2A_VULKAN_CACHE="$repo/build/vulkan-cache"
     if [ -z "$mode" ]; then python3 "$repo/android/tests/gs_compiler_chain_test.py"; fi
     prep_ssbo_window_stages
     prep_adv_blend
+    prep_hmma
     exec bash "$repo/tests/vulkan/run.sh" android/tests/vk/run.sh "$@"
 fi
 # 以下是 Linux：在宿主上（原生跑；缺原生工具时转容器，见下），或已在 tests/vulkan/run.sh 起的离线容器里（带 S2A_VULKAN_IMAGE_ID）。
@@ -176,6 +185,7 @@ if [ -z "$mode" ] && [ ! -f "$repo/build/696-real-compiler/compiled/program.json
     python3 "$repo/android/tests/gs_compiler_chain_test.py"
 fi
 prep_ssbo_window_stages
+prep_hmma
 prep_adv_blend   # Linux 宿主同样要出料（11-29 只在 Darwin 分支调，门禁 Linux 宿主上 adv-blend 夹具缺料红）；在容器里 prep_adv_blend 自己跳过
 
 find_icd() {

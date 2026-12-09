@@ -2,6 +2,29 @@
 // Copyright 2026 S2Arm contributors
 // Packed-row layout and gather reuse are based on Swap2-Native's HMMA lowering:
 // https://github.com/mamcjr/Swap2-Native/blob/55bc8187c032c2e9bf0a34c0f86d1107f5c79fca/dm/gfx/tools/vk_android_spv.py
+// That code is under the MIT License:
+//
+// Copyright (c) 2026 Swap2-Native contributors
+// Copyright (c) 2026 moceure (Banana Native)
+// Copyright (c) 2026 seedds
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
 #pragma once
 #include "../direct/spirv_result.h"
 #include "../../../graphics/third_party/spirv_cross/GLSL.std.450.h"
@@ -41,6 +64,131 @@ static const uint32_t *nvk_hmma_def(const uint32_t *w, const uint32_t *defs, uin
 static int nvk_hmma_is(const uint32_t *p, SpvOp op, unsigned words)
 {
     return p && (p[0] & 65535) == (unsigned)op && p[0] >> 16 == words;
+}
+
+// The rewrite below hard-codes the data flow of the translator's helper (HelperFunctionManager.GenerateHmma16816F16):
+// row = lane >> 2, pair = lane & 3, which block words A / B / C occupy, the FMA chain order and the two packs.
+// Counting instructions cannot prove that, so the helper body must match the translator's output word for word
+// after normalization: ids defined inside the function are renumbered in definition order, ids defined outside
+// are replaced by their structure (constants by type and value, types by shape, variables by storage class; the
+// scratch array length is left out because it scales with the workgroup). Unknown opcodes reject the function.
+// NVK_HMMA_PIN is the FNV-1a 64 of that stream for the current translator; android/tests/hmma_gather_test.py
+// compiles the helper through the real compiler, so a translator change turns the test red instead of silently
+// disabling or, worse, mis-rewriting the lowering.
+#define NVK_HMMA_PIN UINT64_C(0x4c0e482fda672f23)
+
+struct nvk_hmma_fp {
+    uint64_t hash;
+    uint32_t *local, next;
+};
+
+static void nvk_hmma_fp_word(struct nvk_hmma_fp *f, uint32_t v)
+{
+    for (unsigned i = 0; i < 4; i++) {
+        f->hash ^= (v >> (8 * i)) & 255;
+        f->hash *= UINT64_C(0x100000001b3);
+    }
+}
+
+static int nvk_hmma_fp_outer(struct nvk_hmma_fp *f, const uint32_t *w, const uint32_t *defs, uint32_t id,
+                             unsigned depth)
+{
+    const uint32_t *p = nvk_hmma_def(w, defs, id);
+    if (!p || depth > 6) return 0;
+    unsigned k = p[0] >> 16, op = p[0] & 65535;
+    nvk_hmma_fp_word(f, 0x40000000u | op);
+    switch (op) {
+    case SpvOpTypeVoid: case SpvOpTypeBool: case SpvOpExtInstImport:
+        return 1;
+    case SpvOpTypeInt:
+        if (k != 4) return 0;
+        nvk_hmma_fp_word(f, p[2]); nvk_hmma_fp_word(f, p[3]);
+        return 1;
+    case SpvOpTypeFloat:
+        if (k != 3) return 0;
+        nvk_hmma_fp_word(f, p[2]);
+        return 1;
+    case SpvOpTypeVector:
+        if (k != 4) return 0;
+        nvk_hmma_fp_word(f, p[3]);
+        return nvk_hmma_fp_outer(f, w, defs, p[2], depth + 1);
+    case SpvOpTypePointer:
+        if (k != 4) return 0;
+        nvk_hmma_fp_word(f, p[2]);
+        return nvk_hmma_fp_outer(f, w, defs, p[3], depth + 1);
+    case SpvOpTypeArray:
+        if (k != 4) return 0;
+        return nvk_hmma_fp_outer(f, w, defs, p[2], depth + 1) && nvk_hmma_fp_outer(f, w, defs, p[3], depth + 1);
+    case SpvOpTypeFunction:
+        for (unsigned q = 2; q < k; q++)
+            if (!nvk_hmma_fp_outer(f, w, defs, p[q], depth + 1)) return 0;
+        return 1;
+    case SpvOpConstant:
+        if (k < 4) return 0;
+        for (unsigned q = 3; q < k; q++) nvk_hmma_fp_word(f, p[q]);
+        return nvk_hmma_fp_outer(f, w, defs, p[1], depth + 1);
+    case SpvOpVariable:
+        // The scratch block: storage class only (its length follows the workgroup size and is checked below).
+        if (k != 4) return 0;
+        nvk_hmma_fp_word(f, p[3]);
+        return p[3] == SpvStorageClassWorkgroup || nvk_hmma_fp_outer(f, w, defs, p[1], depth + 1);
+    default:
+        return 0;
+    }
+}
+
+// Literal (non-id) operand positions of the opcodes the helper may contain; -1 = opcode not accepted.
+static int nvk_hmma_fp_literal(unsigned op, unsigned q)
+{
+    switch (op) {
+    case SpvOpFunction: case SpvOpVariable: return q == 3;
+    case SpvOpLoad: return q >= 4;
+    case SpvOpStore: return q >= 3;
+    case SpvOpExtInst: return q == 4;
+    case SpvOpCompositeExtract: return q >= 4;
+    case SpvOpFunctionParameter: case SpvOpLabel: case SpvOpAccessChain: case SpvOpInBoundsAccessChain:
+    case SpvOpBitcast: case SpvOpCopyObject: case SpvOpCompositeConstruct: case SpvOpIAdd: case SpvOpISub:
+    case SpvOpShiftLeftLogical: case SpvOpShiftRightLogical: case SpvOpBitwiseAnd: case SpvOpBitwiseOr:
+    case SpvOpControlBarrier: case SpvOpMemoryBarrier: case SpvOpReturnValue: case SpvOpFunctionEnd:
+        return 0;
+    default:
+        return -1;
+    }
+}
+
+static int nvk_hmma_fingerprint(const uint32_t *w, const uint32_t *defs, const struct nvk_hmma_shape *h,
+                                uint64_t *hash)
+{
+    struct nvk_hmma_fp f = {UINT64_C(0xcbf29ce484222325), calloc(w[3], sizeof(uint32_t)), 0};
+    if (!f.local) return 0;
+    int ok = 1;
+    for (uint32_t j = h->begin; ok && j < h->end; j += w[j] >> 16) {
+        const uint32_t *p = w + j;
+        unsigned k = p[0] >> 16, op = p[0] & 65535;
+        if (op == SpvOpLine || op == SpvOpNoLine) continue;
+        unsigned result = s2a_spv_result_word(op);
+        nvk_hmma_fp_word(&f, p[0]);
+        for (unsigned q = 1; ok && q < k; q++) {
+            int literal = nvk_hmma_fp_literal(op, q);
+            if (literal < 0) {
+                ok = 0;
+            } else if (q == result) {
+                f.local[p[q]] = ++f.next;
+                nvk_hmma_fp_word(&f, 0x80000000u | f.next);
+            } else if (literal) {
+                nvk_hmma_fp_word(&f, p[q]);
+            } else if (p[q] < w[3] && defs[p[q]] >= h->begin && defs[p[q]] < h->end) {
+                // Inside the helper: must already be defined (no forward references in a single block).
+                if (!f.local[p[q]]) ok = 0;
+                else nvk_hmma_fp_word(&f, 0x80000000u | f.local[p[q]]);
+            } else {
+                ok = nvk_hmma_fp_outer(&f, w, defs, p[q], 0);
+            }
+        }
+    }
+    free(f.local);
+    *hash = f.hash;
+    return ok;
 }
 
 static int nvk_hmma_shape(const uint32_t *w, uint32_t n, uint32_t fid, const uint32_t *defs,
@@ -153,7 +301,8 @@ static int nvk_hmma_shape(const uint32_t *w, uint32_t n, uint32_t fid, const uin
     if (!nvk_hmma_is(size, SpvOpConstant, 4) || !size[3] || size[3] % 256) return 0;
     h->scratch_decl = (uint32_t)(v - w);
     h->scratch_words = size[3];
-    return 1;
+    uint64_t pin = 0;
+    return nvk_hmma_fingerprint(w, defs, h, &pin) && pin == NVK_HMMA_PIN;
 }
 
 static void nvk_hmma_append(struct nvk_hmma_builder *b, const uint32_t *p, uint32_t n)

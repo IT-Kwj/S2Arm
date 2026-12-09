@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 S2Arm contributors
-# 门禁间接：android/tests/vk/standalone/hmma-gather.sh 运行合成模块和基线判据
-"""Exercise HMMA lowering on synthetic SPIR-V."""
+# 门禁间接：android/tests/vk/standalone/hmma-gather.sh 运行；料（真编译器出的计算 SPIR-V）由 android/tests/vk/run.sh 在宿主出到 build/hmma
+"""Exercise HMMA lowering on the translator's own dmsh_hmma16816_f16 (DirectCompiler.Tests --emit-hmma).
+
+The rewrite hard-codes the helper's data flow, so it must fire only on the exact helper the translator emits:
+a helper that differs in one shift amount, or a scratch block that is not whole 256-word tiles, stays unchanged."""
 import argparse
 from collections import Counter
 from pathlib import Path
@@ -13,68 +16,11 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--spirv-dir', type=Path, default=ROOT / 'build/hmma')
 parser.add_argument('--shader-tools', type=Path)
 parser.add_argument('--cc', default='cc')
 parser.add_argument('--baseline', action='store_true')
 args = parser.parse_args()
-
-SHADER = """
-#version 450
-#extension GL_KHR_shader_subgroup_basic : require
-layout(local_size_x = 32) in;
-layout(std430, set = 1, binding = 0) buffer Output { uint dst[]; };
-shared uint tile[256];
-int dmsh_hmma16816_f16(int lane, int base, int a0, int a1, int a2, int a3,
-                       int b0, int b1, int c0, int c1, out int d1)
-{
-    int row = lane >> 2, pair = lane & 3;
-    tile[base + 8 * row + pair] = uint(a0);
-    tile[base + 8 * (row + 8) + pair] = uint(a1);
-    tile[base + 8 * row + pair + 4] = uint(a2);
-    tile[base + 8 * (row + 8) + pair + 4] = uint(a3);
-    tile[base + 128 + 8 * row + pair] = uint(b0);
-    tile[base + 128 + 8 * row + pair + 4] = uint(b1);
-    tile[base + 192 + 4 * row + pair] = uint(c0);
-    tile[base + 192 + 4 * (row + 8) + pair] = uint(c1);
-    subgroupMemoryBarrierShared();
-    subgroupBarrier();
-"""
-for q in range(2):
-    for j, component in enumerate('xy'):
-        acc = f'd{q}{j}'
-        SHADER += f'float {acc} = unpackHalf2x16(uint(c{q})).{component};\n'
-        for k in range(8):
-            SHADER += f"""
-            {{
-                vec2 a = unpackHalf2x16(tile[base + 8 * (row + {8 * q}) + {k}]);
-                vec2 b = unpackHalf2x16(tile[base + 128 + 8 * (2 * pair + {j}) + {k}]);
-                {acc} = fma(a.x, b.x, {acc});
-                {acc} = fma(a.y, b.y, {acc});
-            }}
-"""
-SHADER += """
-    subgroupMemoryBarrierShared();
-    subgroupBarrier();
-    d1 = int(packHalf2x16(vec2(d10, d11)));
-    return int(packHalf2x16(vec2(d00, d01)));
-}
-void main()
-{
-    int lane = int(gl_LocalInvocationID.x);
-    int row = lane >> 2, pair = lane & 3;
-    int a0 = int(packHalf2x16(vec2(row + 1, pair + 1)));
-    int a1 = int(packHalf2x16(vec2(row + 9, pair + 2)));
-    int a2 = int(packHalf2x16(vec2(row + 2, pair + 3)));
-    int a3 = int(packHalf2x16(vec2(row + 10, pair + 4)));
-    int b0 = int(packHalf2x16(vec2(row + 1, pair + 1)));
-    int b1 = int(packHalf2x16(vec2(row + 2, pair + 2)));
-    int second, next;
-    int first = dmsh_hmma16816_f16(lane, 0, a0, a1, a2, a3, b0, b1, 0, 0, second);
-    int third = dmsh_hmma16816_f16(lane, 0, a0, a1, a2, a3, b0, b1, first, second, next);
-    dst[2 * lane] = uint(third);
-    dst[2 * lane + 1] = uint(next);
-}
-"""
 
 DRIVER = r"""
 #include <stdio.h>
@@ -127,62 +73,92 @@ def instructions(data):
         i += n
 
 
-def compile_module(tmp, shader, precise=False):
-    src, binary = tmp / 'source.comp', tmp / 'source.spv'
-    src.write_text(shader)
-    subprocess.run([tool('glslc'), '--target-env=vulkan1.1', src, '-o', binary], check=True)
-    data = binary.read_bytes()
-    words = list(struct.unpack_from('<5I', data))
-    ops = list(instructions(data))
-    tile_semantics = next(operands[1] for op, operands in ops if op == 225)
-    add_annotations = precise
+def encode(ops, header):
+    words = list(header)
     for op, operands in ops:
-        if add_annotations and 19 <= op <= 39:
-            fmas = [operands[1] for inst, operands in ops if inst == 12 and operands[3] == 50]
-            for result in fmas:
-                words.extend(((3 << 16) | 71, result, 42))
-            add_annotations = False
-        if op == 224:
-            # Match the translator's tile-only barrier semantics. GLSL defaults to all storage domains.
-            operands = (*operands[:2], tile_semantics)
-        if op == 5 and struct.pack(f'<{len(operands) - 1}I', *operands[1:]).startswith(b'dmsh_hmma16816_f16('):
-            name = b'dmsh_hmma16816_f16\0'.ljust(20, b'\0')
-            operands = (operands[0], *struct.unpack('<5I', name))
         words.extend((((len(operands) + 1) << 16) | op, *operands))
-    binary.write_bytes(struct.pack(f'<{len(words)}I', *words))
-    return binary
+    return struct.pack(f'<{len(words)}I', *words)
 
+
+def helper_range(ops):
+    name = b'dmsh_hmma16816_f16\0'
+    fid = next(a[0] for op, a in ops if op == 5 and struct.pack(f'<{len(a) - 1}I', *a[1:]).startswith(name))
+    begin = next(i for i, (op, a) in enumerate(ops) if op == 54 and a[1] == fid)
+    end = next(i for i in range(begin, len(ops)) if ops[i][0] == 56)
+    return begin, end
+
+
+def mutate_shift(data):
+    """Same instruction counts, one index changed: lane >> 2 becomes lane >> 1 inside the helper."""
+    ops = list(instructions(data))
+    consts = {a[1]: (a[0], a[2]) for op, a in ops if op == 43 and len(a) == 3}
+    begin, end = helper_range(ops)
+    i = next(i for i in range(begin, end) if ops[i][0] == 194)   # OpShiftRightLogical
+    a = ops[i][1]
+    ctype, value = consts[a[3]]
+    other = next(cid for cid, (t, v) in consts.items() if t == ctype and v == 1)
+    assert value == 2, f'helper shift: expected lane >> 2, got >> {value}'
+    ops[i] = (194, (*a[:3], other))
+    return encode(ops, struct.unpack_from('<5I', data))
+
+
+def mutate_scratch(data):
+    """The scratch block is no longer whole 256-word tiles."""
+    ops = list(instructions(data))
+    by_id = {a[1] if op in (43, 59) else a[0]: (op, a) for op, a in ops if op in (28, 32, 43, 59)}
+    var = next(a for op, a in ops if op == 59 and a[2] == 4)   # Workgroup variable
+    array = by_id[by_id[var[0]][1][2]][1]
+    length = array[2]
+    ops = [(op, (a[0], a[1], a[2] + 1)) if op == 43 and a[1] == length else (op, a) for op, a in ops]
+    return encode(ops, struct.unpack_from('<5I', data))
+
+
+def rewrite(tmp, name, data):
+    src, dst = tmp / f'{name}.spv', tmp / f'{name}.out.spv'
+    src.write_bytes(data)
+    subprocess.run([exe, src, dst], check=True)
+    return dst.read_bytes()
+
+
+def check_lowered(name, data, out, want_loads, want_barriers):
+    result = list(instructions(out))
+    counts = Counter(op for op, _ in result)
+    assert counts[57] == 0, f'HMMA calls remaining: expected 0, got {counts[57]}'
+    vector_types = {a[0] for op, a in result if op == 23 and a[2] == 4}
+    vector_loads = sum(1 for op, a in result if op == 61 and a[0] in vector_types)
+    assert vector_loads == want_loads, f'{name}: vector loads: expected {want_loads}, got {vector_loads}'
+    assert counts[224] == want_barriers, f'{name}: execution barriers: expected {want_barriers}, got {counts[224]}'
+    fmas = {a[1] for op, a in result if op == 12 and a[3] == 50}
+    marked = {a[0] for op, a in result if op == 71 and a[1] == 42}
+    assert len(fmas) == 128 and fmas == marked, f'{name}: NoContraction must follow each of the 128 FMAs'
+
+
+material = {name: args.spirv_dir / f'cs_hmma_{name}.spv' for name in ('shared', 'changed', 'wide')}
+missing = [str(p) for p in material.values() if not p.is_file()]
+if missing:
+    parser.error('missing translator material ' + ', '.join(missing) +
+                 ' (host: dotnet run --project graphics/tools/direct/tests/compiler -- --emit-hmma build/hmma)')
 
 with tempfile.TemporaryDirectory() as work:
     tmp = Path(work)
-    driver, exe, out = tmp / 'driver.c', tmp / 'rewrite', tmp / 'rewritten.spv'
+    driver, exe = tmp / 'driver.c', tmp / 'rewrite'
     driver.write_text(DRIVER)
     baseline = ['-DBASELINE'] if args.baseline else []
     subprocess.run([args.cc, '-std=c11', '-Wall', '-Wextra', '-Werror', *baseline,
                     '-I', ROOT / 'android/native/nvn', '-I', ROOT / 'graphics/third_party/spirv_cross',
                     driver, '-o', exe], check=True)
-    src = compile_module(tmp, SHADER, precise=True)
-    subprocess.run([exe, src, out], check=True)
-    result = list(instructions(out.read_bytes()))
-    counts = Counter(op for op, _ in result)
-    assert counts[57] == 0, f'HMMA calls remaining: expected 0, got {counts[57]}'
-    vector_types = {a[0] for op, a in result if op == 23 and a[2] == 4}
-    vector_loads = sum(1 for op, a in result if op == 61 and a[0] in vector_types)
-    assert vector_loads == 8, f'vector loads: expected 8 for two calls sharing A and B, got {vector_loads}'
-    assert counts[224] == 2, f'execution barriers: expected 2, got {counts[224]}'
-    fmas = {a[1] for op, a in result if op == 12 and a[3] == 50}
-    marked = {a[0] for op, a in result if op == 71 and a[1] == 42}
-    assert len(fmas) == 128 and fmas == marked, 'NoContraction must follow each FMA'
-    for module in (src, out):
-        subprocess.run([tool('spirv-val'), '--target-env', 'vulkan1.1', module], check=True)
-    changed = compile_module(tmp, SHADER.replace('b0, b1, first', 'b0 + lane, b1, first'))
-    subprocess.run([exe, changed, out], check=True)
-    variant = list(instructions(out.read_bytes()))
-    types = {a[0] for op, a in variant if op == 23 and a[2] == 4}
-    loads = sum(1 for op, a in variant if op == 61 and a[0] in types)
-    assert loads == 12, f'changed B must reread its four vectors: expected 12 loads, got {loads}'
-    subprocess.run([tool('spirv-val'), '--target-env', 'vulkan1.1', out], check=True)
-    other = compile_module(tmp, SHADER.replace('tile[256]', 'tile[257]'))
-    subprocess.run([exe, other, out], check=True)
-    assert other.read_bytes() == out.read_bytes(), 'unrecognized scratch layout was changed'
-    print('PASS: shared A/B use 8 vector loads, changed B uses 12, all 128 FMAs keep NoContraction, unaligned input unchanged.')
+    shared = material['shared'].read_bytes()
+    out = rewrite(tmp, 'shared', shared)
+    # Two calls sharing A and B: the second reuses A / B, so 8 vector loads and 2 execution barriers (changed B below: 12 and 4)
+    check_lowered('shared', shared, out, 8, 2)
+    wide = material['wide'].read_bytes()
+    check_lowered('wide', wide, rewrite(tmp, 'wide', wide), 8, 2)
+    changed = material['changed'].read_bytes()
+    check_lowered('changed', changed, rewrite(tmp, 'changed', changed), 12, 4)
+    for name in ('shared', 'wide', 'changed'):
+        subprocess.run([tool('spirv-val'), '--target-env', 'vulkan1.1', tmp / f'{name}.out.spv'], check=True)
+    for name, mutated in (('shift', mutate_shift(shared)), ('scratch', mutate_scratch(shared))):
+        subprocess.run([tool('spirv-val'), '--target-env', 'vulkan1.1', '-'], input=mutated, check=True)
+        assert rewrite(tmp, name, mutated) == mutated, f'{name}: a helper that is not the translator\'s was rewritten'
+    print('PASS: translator helper lowered (shared A/B 8 vector loads, 128-thread group 8, changed B 12; '
+          '128 FMAs keep NoContraction); one-shift-different helper and non-256 scratch unchanged.')
