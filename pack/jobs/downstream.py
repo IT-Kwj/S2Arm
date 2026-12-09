@@ -18,6 +18,7 @@ import re
 import os
 from pathlib import Path
 import plistlib
+import shlex
 import shutil
 import subprocess
 import sys
@@ -681,6 +682,9 @@ def install_android(c, serial, record):
     def fail(text, code="android_install_failed", reason=None):
         raise Failure("安卓 App 已出好，装到手机没成功。", code=code, internal=str(text)[-600:],
                       facts=dict(reason=reason or ax.install_reason(str(text)), serial=serial, package=pkg))
+    def sh(*argv, timeout=60):   # adb shell 把后面的参数用空格拼成一条命令交给手机上的 sh 再拆：整条先按 shell 规则引好，
+        #   「D2R Mobile」这类带空格的路径才是一个参数（12-09 vivo：不引时 ls / stat 落空、旧 .holes 清不掉、rm -rf 落到 S2X/D2R 上）
+        return ax._adb(adb, serial, "shell", shlex.join(argv), timeout=timeout)
     c.begin("装安卓 App", 1, 4)
     rc, text = ax._adb(adb, serial, "install", "-r", str(apk), timeout=None)
     if rc:
@@ -694,39 +698,39 @@ def install_android(c, serial, record):
     files = sorted(p for p in data.iterdir() if p.is_file() and p.name.endswith(DATA_SUFFIXES)) if data.is_dir() else []
     if not files:
         raise Failure("解包目录里没有游戏资源（RomFS/data），装不了：重新导出安卓包。", code="package_failed")  # 非玩家句
-    ax._adb(adb, serial, "shell", "mkdir", "-p", f"{ANDROID_REMOTE}/data", timeout=60)
+    sh("mkdir", "-p", f"{ANDROID_REMOTE}/data", timeout=60)
     # 先删手机上与本次清单同族、但本次不推的旧文件（12-09 vivo：10-18 旧导入留下 .data.holes 剔零区段表，这次推完整 .data 不带它，
     #   App 拿旧区段表套新文件，起局校验「剔零档案长度与区段表不符」直接中止）。删在玩家共享目录里，所以收得很窄：
     #   只在本次推送的这一个 data 目录、不递归（stale_family 只认纯文件名）；同族 = 本次推了 X.data、手机上多出来的 X.data.holes；
     #   本次没推的 .data、.build.config、存档、未知扩展名、子目录一律不动。每次删除写一行日志列出文件名
-    rc, text = ax._adb(adb, serial, "shell", "ls", "-1", f"{ANDROID_REMOTE}/data", timeout=60)
+    rc, text = sh("ls", "-1", f"{ANDROID_REMOTE}/data", timeout=60)
     stale = stale_family([f.name for f in files], text.split() if rc == 0 else [])
     if stale:
         print(f"【黄】清掉手机 {ANDROID_REMOTE}/data 里与本次资源同族的旧文件 {len(stale)} 个：{'、'.join(stale)}", file=sys.stderr)  # 非玩家句
     for name in stale:
-        rc2, t2 = ax._adb(adb, serial, "shell", "rm", "-f", f"{ANDROID_REMOTE}/data/{name}", timeout=60)
+        rc2, t2 = sh("rm", "-f", f"{ANDROID_REMOTE}/data/{name}", timeout=60)
         if rc2:
             fail(t2)
     for f in files:
         size = f.stat().st_size
-        rc, text = ax._adb(adb, serial, "shell", "stat", "-c", "%s", f"{ANDROID_REMOTE}/data/{f.name}", timeout=60)
+        rc, text = sh("stat", "-c", "%s", f"{ANDROID_REMOTE}/data/{f.name}", timeout=60)
         if rc == 0 and text.strip().isdigit() and int(text.strip()) == size:   # 手机上这份大小一样：跳过
             continue
         rc, text = ax._adb(adb, serial, "push", str(f), f"{ANDROID_REMOTE}/data/{f.name}", timeout=None)
         if rc:
             fail(text)
     c.begin("推导入包（先删掉手机上的旧导入包）", 3, 4)
-    rc, text = ax._adb(adb, serial, "shell", "rm", "-rf", f"{ANDROID_REMOTE}/android", timeout=120)
+    rc, text = sh("rm", "-rf", f"{ANDROID_REMOTE}/android", timeout=120)
     if rc:
         fail(text)
     rc, text = ax._adb(adb, serial, "push", str(android), f"{ANDROID_REMOTE}/", timeout=None)
     if rc:
         fail(text)
     c.begin("拉起 App", 4, 4)
-    rc, text = ax._adb(adb, serial, "shell", "appops", "set", "--uid", pkg, "MANAGE_EXTERNAL_STORAGE", "allow", timeout=60)
+    rc, text = sh("appops", "set", "--uid", pkg, "MANAGE_EXTERNAL_STORAGE", "allow", timeout=60)
     if rc:   # 替玩家打开「所有文件访问」：这一步失败不停，App 第一次打开时自己会整屏提示、跳系统设置
         print(f"【黄】没替玩家打开「所有文件访问」（App 自己会引导授权）：{text.strip()[:200]}", file=sys.stderr)  # 非玩家句
-    rc, text = ax._adb(adb, serial, "shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1", timeout=60)
+    rc, text = sh("monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1", timeout=60)
     if rc:
         fail(text)
     out = out_dir(c, record["gameId"], {"id": record["scheme"]})

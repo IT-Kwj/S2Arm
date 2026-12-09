@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import plistlib
+import shlex
 import sys
 import tempfile
 import unittest
@@ -870,12 +871,16 @@ class AndroidBuildTest(unittest.TestCase):
 
 
 class FakeAdb:
-    """adb 的替身：按命令记调用顺序；stat 返回给定的大小；push 可指定哪一次失败"""
+    """adb 的替身：按命令记调用顺序；stat 返回给定的大小；push 可指定哪一次失败。
+    shell 照真 adb 的语义：shell 后面的参数先用空格拼成一条命令、再由手机上的 sh 按 shell 规则拆（12-09 vivo：
+    「D2R Mobile」路径不加引号被拆成两段，ls / stat / rm -rf 全落空，旧替身原样收参数没抓到）。记下来的是手机 sh 拆出的那一列"""
     def __init__(self, sizes=None, fail=(), text="", listing=""):
         self.calls, self.sizes, self.fail, self.text, self.listing = [], sizes or {}, set(fail), text, listing
 
     def __call__(self, adb, serial, *args, timeout=600):
         args = [str(a) for a in args]
+        if args[:1] == ["shell"]:
+            args = ["shell", *shlex.split(" ".join(args[1:]))]
         self.calls.append(args)
         key = " ".join(args[:2])
         if key in self.fail:
@@ -933,6 +938,17 @@ class AndroidInstallTest(unittest.TestCase):
         self.assertEqual(r["package"], "com.xiaoboluo.d2r")
         saved = json.loads((Path(self.d.name) / "out/record-android.json").read_text())
         self.assertEqual(saved["installed"]["serial"], "SERIAL1")
+
+    def test_remote_path_with_space_stays_one_argument(self):
+        adb = FakeAdb(listing="a.data\nb.data.holes\n")
+        with unittest.mock.patch("sys.stderr", new_callable=io.StringIO):
+            self.go(adb)
+        R = "/sdcard/Download/S2X/D2R Mobile"
+        self.assertIn(["shell", "mkdir", "-p", f"{R}/data"], adb.calls)
+        self.assertIn(["shell", "ls", "-1", f"{R}/data"], adb.calls)
+        self.assertIn(["shell", "rm", "-f", f"{R}/data/b.data.holes"], adb.calls)
+        self.assertIn(["shell", "rm", "-rf", f"{R}/android"], adb.calls, "删旧导入包只删 D2R Mobile/android 这一个目录（拆开会变成删 S2X/D2R 与 Mobile/android）")
+        self.assertIn(["shell", "stat", "-c", "%s", f"{R}/data/a.data"], adb.calls)
 
     def test_same_size_on_phone_is_skipped(self):
         adb = FakeAdb(sizes={"/sdcard/Download/S2X/D2R Mobile/data/a.data": 7,
