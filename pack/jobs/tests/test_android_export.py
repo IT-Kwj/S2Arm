@@ -987,6 +987,7 @@ class DownstreamRouteTests(unittest.TestCase):
              mock.patch.object(downstream, "build_android", side_effect=AssertionError("没选方案不该走下游")), \
              mock.patch.object(android_export, "export_inputs", lambda c, extra: None), \
              mock.patch.object(android_export.layout, "path", lambda *a, **k: Path("/nonexistent/banner.jpg")), \
+             mock.patch.object(android_export, "_size_gb", lambda c, gid: 0.0), \
              mock.patch.object(ms, "plan", lambda *a, **k: None), mock.patch.object(ms, "enter", lambda *a, **k: None), mock.patch.object(ms, "record", lambda *a, **k: None), \
              mock.patch("pack.targets.android.adapter.build", lambda c, **k: built.append(1) or dict(target="android", s2arm="/s.s2arm", img="/s.img", folder="/f", outputBytes=1)):
             android_export.build_job(c)
@@ -1002,6 +1003,7 @@ class DownstreamRouteTests(unittest.TestCase):
              mock.patch.object(downstream, "build_android", side_effect=AssertionError("方案没登记安卓不该走下游")), \
              mock.patch.object(android_export, "export_inputs", lambda c, extra: None), \
              mock.patch.object(android_export.layout, "path", lambda *a, **k: Path("/nonexistent/banner.jpg")), \
+             mock.patch.object(android_export, "_size_gb", lambda c, gid: 0.0), \
              mock.patch.object(ms, "plan", lambda *a, **k: None), mock.patch.object(ms, "enter", lambda *a, **k: None), mock.patch.object(ms, "record", lambda *a, **k: None), \
              mock.patch("pack.targets.android.adapter.build", lambda c, **k: built.append(1) or dict(target="android", s2arm="/s.s2arm", img="/s.img", folder="/f", outputBytes=1)):
             android_export.build_job(c)
