@@ -119,14 +119,18 @@ static void pass(nvn_gpu_cmd c, nvn_gpu_view depth, nvn_gpu_view color, unsigned
     nvn_gpu_pass_begin(c, &desc);
 }
 
-static nvn_gpu_pipe_desc recipe(nvn_gpu_shader vs, nvn_gpu_shader fs, int write, int color) {
-    nvn_gpu_pipe_desc desc = {.dfmt=NVN_FORMAT_DEPTH32F, .samples=1, .prim=4,
+static nvn_gpu_pipe_desc recipe_fmt(nvn_gpu_shader vs, nvn_gpu_shader fs, int write, int color, unsigned dfmt) {
+    nvn_gpu_pipe_desc desc = {.dfmt=dfmt, .samples=1, .prim=4,
         .ds={.dt=1, .dw=write, .df=write ? NVN_DEPTH_FUNC_ALWAYS : NVN_DEPTH_FUNC_LEQUAL},
         .poly={.mode=NVN_POLYGON_MODE_FILL}, .color={.logic_op=NVN_LOGIC_OP_COPY}};
     desc.st[NVN_GPU_SH_VS].sh = vs;
     desc.st[NVN_GPU_SH_FS].sh = fs;
     if (color) { desc.cfmt[0] = NVN_FORMAT_RGBA8; desc.chmask.mask = 15; }
     return desc;
+}
+
+static nvn_gpu_pipe_desc recipe(nvn_gpu_shader vs, nvn_gpu_shader fs, int write, int color) {
+    return recipe_fmt(vs, fs, write, color, NVN_FORMAT_DEPTH32F);
 }
 
 static nvn_gpu_pipe pipeline(const nvn_gpu_pipe_desc *desc) {
@@ -276,17 +280,25 @@ int main(int argc, char **argv) {
     nvn_gpu_pass_end(c);
     expect(c, d0, 32, &pd_read, 0, "whole in-pass depth clear removes mark");
     submit(c);
-    // 通道外清（纯清零通道改走 vkCmdClearDepthStencilImage）：只清模板不撤标记，清深度撤标记
+    // 通道外清（纯清零通道改走 vkCmdClearDepthStencilImage）：只清模板不撤标记，清深度撤标记。
+    //   只清模板要带模板的深度图（纯深度图上后端按格式拒收，那是对的），读写管线同格式
+    const nvn_gpu_pipe_desc pd_write_ds = recipe_fmt(vs, writer, 1, 0, NVN_FORMAT_DEPTH32F_STENCIL8);
+    const nvn_gpu_pipe_desc pd_read_ds = recipe_fmt(vs, fs, 0, 1, NVN_FORMAT_DEPTH32F_STENCIL8);
+    nvn_gpu_pipe writer_ds = pipeline(&pd_write_ds);
+    nvn_gpu_tex dstex = image(NVN_FORMAT_DEPTH32F_STENCIL8, 1, 1);
+    nvn_gpu_view s0 = slice(dstex, 0, 0);
     c = command();
-    paint(c, d0, writer_pipe);
-    CHECK(nvn_gpu_clear_att_image(c, d0, VK_IMAGE_ASPECT_STENCIL_BIT, NULL, 1.0f, 0), "outside stencil clear accepted");
-    expect(c, d0, 32, &pd_read, 1, "outside stencil-only clear keeps mark");
-    CHECK(nvn_gpu_clear_att_image(c, d0, VK_IMAGE_ASPECT_DEPTH_BIT, NULL, 1.0f, 0), "outside depth clear accepted");
-    expect(c, d0, 32, &pd_read, 0, "outside depth clear removes mark");
+    CHECK(!nvn_gpu_clear_att_image(c, d0, VK_IMAGE_ASPECT_STENCIL_BIT, NULL, 1.0f, 0), "stencil clear on depth-only image refused");
+    paint(c, s0, writer_ds);
+    CHECK(nvn_gpu_clear_att_image(c, s0, VK_IMAGE_ASPECT_STENCIL_BIT, NULL, 1.0f, 0), "outside stencil clear accepted");
+    expect(c, s0, 32, &pd_read_ds, 1, "outside stencil-only clear keeps mark");
+    CHECK(nvn_gpu_clear_att_image(c, s0, VK_IMAGE_ASPECT_DEPTH_BIT, NULL, 1.0f, 0), "outside depth clear accepted");
+    expect(c, s0, 32, &pd_read_ds, 0, "outside depth clear removes mark");
     submit(c);
 
     nvn_gpu_buf_release(readback, NULL, NULL);
     nvn_gpu_view_release(cv); nvn_gpu_view_release(mip1); nvn_gpu_view_release(d1); nvn_gpu_view_release(d0);
+    nvn_gpu_view_release(s0); nvn_gpu_tex_release(dstex);
     nvn_gpu_tex_release(color); nvn_gpu_tex_release(depth);
     nvn_gpu_shader_release(effects); nvn_gpu_shader_release(early); nvn_gpu_shader_release(writer);
     nvn_gpu_shader_release(fs); nvn_gpu_shader_release(far); nvn_gpu_shader_release(equal); nvn_gpu_shader_release(vs);
