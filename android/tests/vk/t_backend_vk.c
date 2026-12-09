@@ -293,6 +293,9 @@ static int g_plc_strip_tail;
 static _Atomic unsigned char g_plc_tail_byte = 0xA5;
 static atomic_int g_plc_hold_write, g_plc_write_entered, g_plc_release_write;
 static _Atomic size_t g_plc_first_size, g_plc_return_limit;
+// 部分快照的局中跳过（cache_partial_midrun_skip）：钉住驱动报的完整大小，数取大小 / 取数据各几次
+static _Atomic size_t g_plc_fixed_size;
+static atomic_uint g_plc_size_queries, g_plc_data_gets;
 int __real_nvk_driver_cache_write(const char *, const uint8_t[16], const void *, size_t, int, char *, size_t);
 int __wrap_nvk_driver_cache_write(const char *dir, const uint8_t uuid[16], const void *data, size_t size, int partial,
                                   char *why, size_t why_size) {
@@ -350,11 +353,15 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkGetPipelineCacheData(VkDevice device, Vk
 #ifdef S2A_PIPE_CACHE_TAIL_TEST
         size_t first_size = atomic_exchange(&g_plc_first_size, 0);
         if (first_size) *size = first_size;
+        size_t fixed_size = atomic_load(&g_plc_fixed_size);
+        if (fixed_size) *size = fixed_size;
+        atomic_fetch_add(&g_plc_size_queries, 1);
 #endif
         return VK_SUCCESS;
     }
     size_t cap = *size;
 #ifdef S2A_PIPE_CACHE_TAIL_TEST
+    atomic_fetch_add(&g_plc_data_gets, 1);
     size_t returned_limit = atomic_load(&g_plc_return_limit);
     if (returned_limit && returned_limit < cap) cap = returned_limit;
 #endif
@@ -10233,6 +10240,36 @@ static int cache_bounded_restore(const char *dir, size_t expected) {
     return g_fail ? 1 : 0;
 }
 
+// 部分快照落盘后，驱动报的完整大小不变时局中触发不再取数据（#2899 复审：改前每次触发都在建管线的线程上拷满 64 MiB）。
+//   期望（不跑被测实现即可定）：第一批管线触发一次局中保存（部分快照，存成功 ≥ 1）；再建新管线、驱动报的大小钉住不变 →
+//   局中触发照样查大小（≥ 1 次，证明确实触发了、不是没走到），带数据指针的取数 0 次。负对照：去掉跳过那行，取数 ≥ 1
+static void cache_partial_midrun_skip(const char *sdir) {
+    const size_t max = 64u << 20;
+    char root[] = "/tmp/s2a-cache-partial-skip.XXXXXX";
+    if (!mkdtemp(root)) { CHECK(0, "partial skip: mkdtemp"); return; }
+    g_plc_extra = max + 64;
+    atomic_store(&g_plc_fixed_size, max + 64 + 4096);
+    CHECK(c89_open(root, 1, 0, 0), "partial skip: backend open");
+    struct c89_st base = c89_stats();
+    c88_make_pipes(sdir);
+    struct c89_st saved = c89_wait_done(&base, 1, 4000);
+    CHECK(saved.ok >= base.ok + 1, "partial skip: first midrun partial save (ok +%llu)", (unsigned long long)(saved.ok - base.ok));
+    c89_sleep_ms(50);
+    atomic_store(&g_plc_size_queries, 0);
+    atomic_store(&g_plc_data_gets, 0);
+    c89_more_pipes(sdir, 4);
+    c89_sleep_ms(50);
+    unsigned queries = atomic_load(&g_plc_size_queries), gets = atomic_load(&g_plc_data_gets);
+    CHECK(queries >= 1, "partial skip: midrun must still be triggered (size queries %u)", queries);
+    CHECK(gets == 0, "partial skip: unchanged required size must not fetch data (data gets %u)", gets);
+    nvn_gpu_err e;
+    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "partial skip: close: %s", e.why);
+    atomic_store(&g_plc_fixed_size, 0);
+    g_plc_extra = 0;
+    c89_rm_tree(root);
+    printf("partial skip: size queries %u, data gets %u\n", queries, gets);
+}
+
 static void cache_bounded_test(const char *sdir) {
     const size_t max = 64u << 20;
     // The first query in the growth arm fits; the fill races a larger snapshot.
@@ -12253,6 +12290,7 @@ int main(int argc, char **argv) {
     if (argc > 2 && !strcmp(argv[2], "--pipe-cache-tail")) {
         g_desc.host_device = &g_dev;
         g_desc.app_label = "pipe-cache-tail-test";
+        // S2A_TEST_BOUNDED_CACHE_ONLY：只在本地手跑时设，跳过前面五项、只跑有界缓存两项，改有界缓存时省时间；脚本与门禁都不设
         if (!getenv("S2A_TEST_BOUNDED_CACHE_ONLY")) {
             c89_midrun_save(argv[1]);
             c907_retained_flush(argv[1]);
@@ -12261,6 +12299,7 @@ int main(int argc, char **argv) {
             c907_expired_deadline_dispatches(argv[1]);
         }
         cache_bounded_test(argv[1]);
+        cache_partial_midrun_skip(argv[1]);
         s2a_vk_device_destroy(&g_dev, 1);
         return g_fail ? 1 : 0;
     }
@@ -12983,6 +13022,7 @@ int main(int argc, char **argv) {
     c907_midrun_no_amplify(argv[1]);
     c907_expired_deadline_dispatches(argv[1]);
     cache_bounded_test(argv[1]);
+    cache_partial_midrun_skip(argv[1]);
 #endif
 #ifdef S2A_LAND_READBACK_TEST
     test_land_readback(0);

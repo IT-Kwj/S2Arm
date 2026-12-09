@@ -3398,6 +3398,9 @@ static int plc_capture_locked(struct plcw_job *job, int midrun) {
         return -1;
     }
     if (midrun && size == g_plc_size_saved && !g_plc_partial_saved && !g_plcw_failed) return 0;
+    // 已存的是部分快照：驱动报的完整大小没变 = 没有新数据，同样跳过。不跳的话，超过上限的缓存在热局（管线多数命中缓存、
+    //   大小不涨）里每次局中触发都要在建管线的线程上拷满上限字节、再在后台整份算摘要，才发现和盘上一样
+    if (midrun && g_plc_partial_saved && g_plc_required_saved && size == g_plc_required_saved && !g_plcw_failed) return 0;
     size_t cap = NVK_DRIVER_CACHE_MAX;
     if (size < cap) {
         const size_t with_headroom = size + size / 4 + 4096;
