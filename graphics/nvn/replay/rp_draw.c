@@ -877,31 +877,45 @@ enum { SB_LEN_MEMO_N = 8 };
 static sb_len_memo g_sb_len_memo[SB_LEN_MEMO_N];
 static unsigned sb_len_slot(uint64_t addr) { return (unsigned)(((addr >> 4) * UINT64_C(0x9E3779B97F4A7C15)) >> 61) & (SB_LEN_MEMO_N - 1); }
 // 计算写之后的读扫描只看「有读访问位或常量缓冲项」的布局项：按阶段铺成 128 位图，热路径走置位项。
-void rp_prog_read_mask_update(struct rp_prog *p) {
-    memset(p->read_mask, 0, sizeof p->read_mask);
+// 判据只写在这一处：注册时算的位图（rp_prog_read_mask_update）与没走注册的手工程序现铺的那份（读扫描里）都调它，两边不会各改各的。
+static void read_mask_fill(const struct rp_prog *p, uint64_t m[RP_PROG_STAGES][2]) {
+    memset(m, 0, sizeof(uint64_t[RP_PROG_STAGES][2]));
     for (int st = 0; st < RP_PROG_STAGES; st++)
         for (uint32_t i = 0; i < p->nent[st] && i < RP_PROG_ENT_MAX; i++) {
             const nvn_gpu_layout_ent *e = &rp_prog_ent(p, st)[i];
             if ((e->access & NVN_GPU_ACC_R) || e->src_kind == NVN_RB_CBUF)
-                p->read_mask[st][i >> 6] |= UINT64_C(1) << (i & 63);
+                m[st][i >> 6] |= UINT64_C(1) << (i & 63);
         }
+}
+void rp_prog_read_mask_update(struct rp_prog *p) {
+    read_mask_fill(p, p->read_mask);
     p->read_mask_ready = 1;
 }
 
-static uint64_t sb_len(const p_bind_buf *sb, int sbufp) {
+static uint64_t sb_len_find(uint64_t addr) {   // 原路：池表里找地址所在的池，返回池剩下的部分；不在池里返回 0
+    const uint8_t *pmem = NULL; uint64_t psz = 0;
+    if (!rp_pool_find(addr, 1, &pmem, &psz)) return 0;
+    return psz - (addr - (uint64_t)(uintptr_t)pmem);
+}
+typedef uint64_t (*sb_len_epoch_fn)(const uint8_t *mem, uint64_t size);
+// epoch_fn 是池表代际的来源（生产里就是弱引用 rp_pool_mirror_epoch）。缺席时没有任何东西能告诉备忘「池表变了」，
+//   用一个常量代际去比就会在加池 / 删池 / 扩池之后继续答旧长度——所以缺席直接走原路，备忘既不读也不写。
+static uint64_t sb_len_with(const p_bind_buf *sb, int sbufp, sb_len_epoch_fn epoch_fn) {
     if (!sb->addr) return 0;
     if (sb->size || !sbufp) return sb->size;
-    const uint64_t ep = rp_pool_mirror_epoch ? rp_pool_mirror_epoch(NULL, 0) : 0;
+    if (!epoch_fn) return sb_len_find(sb->addr);
+    const uint64_t ep = epoch_fn(NULL, 0);
     sb_len_memo *const m = &g_sb_len_memo[sb_len_slot(sb->addr)];
     if (m->addr == sb->addr && m->size == sb->size && m->epoch == ep) return m->len;
-    const uint8_t *pmem = NULL; uint64_t psz = 0;
-    if (!rp_pool_find(sb->addr, 1, &pmem, &psz)) { *m = (sb_len_memo){sb->addr, sb->size, ep, 0}; return 0; }
-    const uint64_t len = psz - (sb->addr - (uint64_t)(uintptr_t)pmem);
+    const uint64_t len = sb_len_find(sb->addr);
     *m = (sb_len_memo){sb->addr, sb->size, ep, len};
     return len;
 }
+static uint64_t sb_len(const p_bind_buf *sb, int sbufp) { return sb_len_with(sb, sbufp, rp_pool_mirror_epoch); }
 #ifdef S2A_GPU_LAND_TEST
 uint64_t rp_test_sb_len(uint64_t addr, uint32_t size, int sbufp) { p_bind_buf sb = { .addr = addr, .size = size }; return sb_len(&sb, sbufp); }
+// 弱符号缺席档：同一个函数体、代际来源传空（等于宿主没链 rp_entry.c 的代际实现）
+uint64_t rp_test_sb_len_noepoch(uint64_t addr, uint32_t size, int sbufp) { p_bind_buf sb = { .addr = addr, .size = size }; return sb_len_with(&sb, sbufp, NULL); }
 #endif
 static int sb_window(const p_bind_buf *sb, int align_down, uint64_t *wa, uint64_t *wl) {
     const nvn_gpu_caps *cp = caps_cached();
@@ -3369,16 +3383,9 @@ afbc_draw_rebind:;
         ACCESS_READ(compute_read_buf(a.ibuf, a.ioff, index_bytes));
         for (int i = 0; i < 16 && !need; i++) if (streams >> i & 1) ACCESS_READ(compute_read_buf(vb_buf[i], vb_off[i], rp_S.vbuf[i].size));
         // 注册时算好的位图；没走注册的手工程序（单测 / 首遇临时程序）没有位图，就按同样的判据现铺一份。
-        uint64_t local_mask[RP_PROG_STAGES][2] = {{0}};
+        uint64_t local_mask[RP_PROG_STAGES][2];
         const uint64_t (*rm_all)[2] = g_prog->read_mask;
-        if (!g_prog->read_mask_ready) {
-            for (int st = 0; st < RP_PROG_STAGES; st++)
-                for (uint32_t i = 0; i < g_prog->nent[st] && i < RP_PROG_ENT_MAX; i++) {
-                    const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
-                    if ((e->access & NVN_GPU_ACC_R) || e->src_kind == NVN_RB_CBUF) local_mask[st][i >> 6] |= UINT64_C(1) << (i & 63);
-                }
-            rm_all = local_mask;
-        }
+        if (!g_prog->read_mask_ready) { read_mask_fill(g_prog, local_mask); rm_all = local_mask; }
         for (int st = 0; st < RP_PROG_STAGES && !need; st++) {
             const uint64_t *const rm = rm_all[st];
             for (int w = 0; w < 2 && !need; w++) {
