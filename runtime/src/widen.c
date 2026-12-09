@@ -30,10 +30,16 @@ void s2a_widen_abort_boot_inputs(void) {
 #endif
 #define WSLOT 16
 #define WHIT 1024
-#define WMAX 1008
+// 键区槽位（与 runtime/rewriter/rewriter.c WIDE_BLK / WIDE_VAL / WIDE_HIT 同一规则）：键区 = 键页（块 0）+ 续块，每块 2048 个 8 字节槽。
+//   块 0 放前 WB0 个点：值槽 WSLOT + 序号、命中槽 WHIT + 序号；续块整块归宽屏：值槽 0–1023、命中槽 1024–2047。续块数由改写器按宽屏表行数定，表头 KEY_PAGE_SIZE 带出
+#define WB0 1008
+#define WBN 1024
 static const uint16_t k_cls[8] = {1920, 1280, 1600, 960, 2560, 3840, 1024, 640};   // movz 认的 16:9 档宽（同旧库）
 typedef struct { uint32_t off, word; uint8_t kind, on, hit; } wsite_t;   // kind：1 movz 2 asp 3 aspdiv 4 aspstr 5 f32 6 f2w 7 lytsz 8 capsz 9 aspf 10 i32 11 aspcap 12 aspcaps 13 seadasp 14 movzh 15 restab 16 f2h 17 i2h
 typedef struct { wsite_t *s; int n; uint64_t *page; } wmod_t;
+static uint64_t *wval(const wmod_t *w, int i) { return i < WB0 ? &w->page[WSLOT + i] : &w->page[2048 * (1 + (i - WB0) / WBN) + (i - WB0) % WBN]; }
+static uint64_t *whit(const wmod_t *w, int i) { return i < WB0 ? &w->page[WHIT + i] : &w->page[2048 * (1 + (i - WB0) / WBN) + WBN + (i - WB0) % WBN]; }
+static int wcap(const module_t *m) { return WB0 + (int)(m->key_page_size / 0x4000 - 1) * WBN; }   // 本模块键区放得下的点数
 static wmod_t *g_w;   // 按模块下标，g_mod_cap 项（本局第一次装宽屏表时分配，会话复位释放）
 static pthread_t g_scanner;
 static int g_scanner_started;
@@ -484,16 +490,12 @@ static void widen_load_stream(module_t *m, const char *dir, const char *path, FI
     if (g_H < 1080) g_H = 1080;   // 读不到屏高（安卓 0）按 16:9
     if (!g_dir[0]) snprintf(g_dir, sizeof g_dir, "%s", dir);
     if (!g_w && !(g_w = calloc((size_t)g_mod_cap, sizeof *g_w))) die("宽屏模块表 %d 项分配失败", g_mod_cap);
-    wmod_t *w = &g_w[m - g_mod]; w->s = calloc(WMAX, sizeof *w->s); if (!w->s) die("宽屏点表分配失败"); w->page = (uint64_t *)(m->base + m->key_page_off);
+    wmod_t *w = &g_w[m - g_mod]; int cap = wcap(m); w->s = calloc((size_t)cap, sizeof *w->s); if (!w->s) die("宽屏点表 %d 项分配失败", cap); w->page = (uint64_t *)(m->base + m->key_page_off);
     if (mprotect(w->page, m->key_page_size, PROT_READ | PROT_WRITE)) die("%s 键页改可写失败（宽屏槽）", m->name);   // 命中槽要可写，键页不再封只读
     char line[256], k[16]; unsigned idx; unsigned long off, word; int non = 0;
     while (fgets(line, sizeof line, f)) {
-        if (w->n >= WMAX) {
-#if (defined(__ANDROID__) || defined(__OHOS__))
-            if (g_android_source) die("%s：宽屏点超过槽容量", path);
-#endif
-            break;
-        }
+        // 改写器按表行数分好了键区（KEY_PAGE_SIZE），点多于键区放得下的 = 表与模块不是同一次改写出的：跳板会读写键区外，不能装
+        if (w->n >= cap) die("%s：宽屏点超过键区容量 %d（KEY_PAGE_SIZE %#llx），表与模块不是同一次改写，用 runtime/rewriter 重出", path, cap, (unsigned long long)m->key_page_size);
 #if (defined(__ANDROID__) || defined(__OHOS__))
         if (g_android_source) {
             char extra;
@@ -519,12 +521,12 @@ static void widen_load_stream(module_t *m, const char *dir, const char *path, FI
             uint32_t lo = (s->word >> 5) & 0xffff, orig = (lo == 0x1c72 ? 0x4007u : 0x4015u) << 16 | lo; float o, a = aspect(); memcpy(&o, &orig, 4);
             // aspcaps 是存进常量缓冲交给着色器的那份：游戏的边柱着色器在上限处画约 20–30 像素向内的柔边，屏幕宽于上限时再加 0.15 把柔边推出屏外
             //   （d2r-mobile dm/host/thread.c 推导：柔边 ≤ 30 像素 / 900 高 ⇒ 至少 2 × 30 / 900 ≈ 0.067，0.15 留一倍余量；按屏高比例，与分辨率无关）
-            w->page[WSLOT + idx] = a > o ? fbits(s->kind == 12 ? a + 0.15f : a) : orig; s->on = a > o;
+            *wval(w, (int)idx) = a > o ? fbits(s->kind == 12 ? a + 0.15f : a) : orig; s->on = a > o;
             if (s->on) LOG("宽屏：%s+%#x %s 宽高比上限 %.4f → %.4f（屏幕宽 %d）", m->name, s->off, kname(s->kind), (double)o, (double)(s->kind == 12 ? a + 0.15f : a), g_W);
             continue;
         }
         non += s->on; if (s->on && s->kind == 7) g_lyt++; if (s->on && (s->kind == 1 || s->kind == 5 || s->kind == 6 || s->kind == 10 || s->kind == 15)) g_size++; if (s->on && (s->kind == 14 || s->kind == 15 || s->kind == 16 || s->kind == 17)) g_hsize++;
-        uint64_t *slot = &w->page[WSLOT + idx];
+        uint64_t *slot = wval(w, (int)idx);
         if (s->kind == 1) {   // movz：值 = 立即数 << 16×hw；启用且是 16:9 档宽 → scale_w(档宽)
             uint32_t imm = (s->word >> 5) & 0xffff, hw = (s->word >> 21) & 3, v = imm << (16 * hw); int c = -1;
             for (int i = 0; i < 8; i++) if (imm == k_cls[i] && !hw) c = i;
@@ -561,7 +563,7 @@ static void widen_load_stream(module_t *m, const char *dir, const char *path, FI
             for (uint32_t j = 1; !have && j <= 16 && s->off >= 4 * j; j++) {
                 uint32_t o = s->off - 4 * j; int si = -1;
                 for (int i = 0; i < (int)idx; i++) if (w->s[i].off == o) si = i;
-                if (si >= 0 && w->s[si].kind == pk && (w->s[si].word & 31) == (s->word & 31)) { lo = (uint32_t)w->page[WSLOT + si]; have = 1; break; }
+                if (si >= 0 && w->s[si].kind == pk && (w->s[si].word & 31) == (s->word & 31)) { lo = (uint32_t)*wval(w, si); have = 1; break; }
                 uint32_t z = *(const uint32_t *)(m->base + o);
                 if ((z & 0xffe0001f) == ((fl ? 0xd2a00000u : 0xd2800000u) | (s->word & 31))) { lo = fl ? ((z >> 5) & 0xffff) << 16 : (z >> 5) & 0xffff; have = 1; break; }
                 if (si < 0 && (z & 31) == (s->word & 31)) break; }
@@ -642,7 +644,7 @@ void s2a_widen_load(module_t *m, const char *dir) {
 #if (defined(__ANDROID__) || defined(__OHOS__))
 void s2a_widen_load_source(module_t *m, const void *bytes, size_t length) {
     for (unsigned i = 0; i < sizeof m->key_idx / sizeof m->key_idx[0]; i++)
-        if (m->key_idx[i] >= WSLOT && m->key_idx[i] < WHIT + WMAX)
+        if (m->key_idx[i] >= WSLOT && m->key_idx[i] < WHIT + WB0)
             die("%s：宽屏槽与线程键重叠", m->name);
     if (!bytes || !length || length > 1024 * 1024 || memchr(bytes, 0, length))
         die("%s：APK 宽屏点表无效", m->name);
@@ -707,18 +709,18 @@ void s2a_widen_snap_hold(void) {
     free(g_wsnap); g_wsnap = NULL; g_wsnap_n = 0; size_t n = 0;
     for (int i = 0; g_w && i < g_nmod; i++) n += (size_t)g_w[i].n;
     if (!n || !(g_wsnap = malloc(n * sizeof *g_wsnap))) return;
-    for (int i = 0; i < g_nmod; i++) for (int j = 0; j < g_w[i].n; j++) g_wsnap[g_wsnap_n++] = g_w[i].page[WSLOT + j];
+    for (int i = 0; i < g_nmod; i++) for (int j = 0; j < g_w[i].n; j++) g_wsnap[g_wsnap_n++] = *wval(&g_w[i], j);
 }
 void s2a_widen_snap_reapply(void) {
     size_t k = 0; int fix = 0;
-    for (int i = 0; g_wsnap && g_w && i < g_nmod; i++) for (int j = 0; j < g_w[i].n && k < g_wsnap_n; j++, k++) if (g_w[i].page[WSLOT + j] != g_wsnap[k]) { g_w[i].page[WSLOT + j] = g_wsnap[k]; fix++; }
+    for (int i = 0; g_wsnap && g_w && i < g_nmod; i++) for (int j = 0; j < g_w[i].n && k < g_wsnap_n; j++, k++) if (*wval(&g_w[i], j) != g_wsnap[k]) { *wval(&g_w[i], j) = g_wsnap[k]; fix++; }
     if (g_wsnap_n) LOG("即时存档恢复：宽屏点槽 %zu 个按本局装载值还原（与快照不同 %d 个）", g_wsnap_n, fix);
     free(g_wsnap); g_wsnap = NULL; g_wsnap_n = 0;
 }
 // 扫命中槽（跳板点）；收局前也调
 void s2a_widen_scan(void) {
     for (int i = 0; g_w && i < g_nmod; i++) { wmod_t *w = &g_w[i];
-        for (int j = 0; j < w->n; j++) if ((w->s[j].kind == 1 || w->s[j].kind == 2 || w->s[j].kind == 6 || w->s[j].kind == 11 || w->s[j].kind == 12) && __atomic_load_n(&w->page[WHIT + j], __ATOMIC_RELAXED)) report(&g_mod[i], &w->s[j]); }
+        for (int j = 0; j < w->n; j++) if ((w->s[j].kind == 1 || w->s[j].kind == 2 || w->s[j].kind == 6 || w->s[j].kind == 11 || w->s[j].kind == 12) && __atomic_load_n(whit(w, j), __ATOMIC_RELAXED)) report(&g_mod[i], &w->s[j]); }
 }
 static void *scanner(void *a) { s2a_thread_name("s2a-widen-scan");
     (void)a;

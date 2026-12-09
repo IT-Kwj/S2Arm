@@ -37,10 +37,10 @@ def layout(names):
         if len(n.encode()) > 23: sys.exit(f'【红】模块名 {n} 太长（偏移表名字 ≤23 字节）')
         if po < 0:   # FAR：patched.bin = 映像前段 [0, FILE_IMAGE_LEN) + 补丁区；bss 与键页运行时是零页，不进可执行文件
             fl = int(hdr['FILE_IMAGE_LEN'], 16)
-            assert fl % PG == 0 and a <= fl < sz and ks == PG and not lb, (n, hex(fl), hex(sz), hex(lb))
+            assert fl % PG == 0 and a <= fl < sz and ks and ks % PG == 0 and not lb, (n, hex(fl), hex(sz), hex(lb))
             cuts = (('x0', 0, a), ('W', a, fl), ('x1', fl, end))
         else:
-            assert (po + lb) % PG == 0 and a <= ko and ko + ks <= po and (ko + lb) % PG == 0 and ks == PG, (n, hex(po), hex(ko), hex(lb))
+            assert (po + lb) % PG == 0 and a <= ko and ko + ks <= po and (ko + lb) % PG == 0 and ks and ks % PG == 0, (n, hex(po), hex(ko), hex(lb))
             cuts = (('x0', 0, a), ('W', a, po), ('x1', po, end))
         assert 0 <= l2 <= sz_all and l2 % 4 == 0, (n, hex(l2), hex(sz_all))
         if l2: cuts += (('x2', sz, sz + r16(l2)),)   # 另一个岛是空的就不出块（装载器按 PATCH2_LEN 判要不要找它）

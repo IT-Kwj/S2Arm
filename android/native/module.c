@@ -157,16 +157,16 @@ int s2a_module_layout_mem(const char *text, size_t len, const char *what, struct
     // 装载偏置（同 runtime/src/loader.c 苹果近布局）：只给近布局，4 KB 的整数倍、小于一页；键页、补丁区按「基址 − 偏置」的宿主页网格对齐
     if (l->load_bias % 0x1000 || l->load_bias >= PAGE16 || (l->load_bias && l->patch_off < 0))
         return fail(err, n, EINVAL, "%s: invalid LOAD_BIAS", path);
-    if (!l->patch_off || l->patch_off == INT64_MIN || l->key_page_off > SIZE_MAX - PAGE16 || (l->key_page_off + l->load_bias) % PAGE16 || l->key_page_size != PAGE16 || seen != (1u << S2A_KEY_N) - 1
+    if (!l->patch_off || l->patch_off == INT64_MIN || !l->key_page_size || l->key_page_size % PAGE16 || l->key_page_off > SIZE_MAX - l->key_page_size || (l->key_page_off + l->load_bias) % PAGE16 || seen != (1u << S2A_KEY_N) - 1
         || !l->text_end || l->text_end > l->key_page_off || !has_data_off || l->data_off < l->text_end)
         return fail(err, n, EINVAL, "%s: incomplete header (PATCH_OFF / key page / four keys / TEXT_END / DATA_OFF)", path);
     for (unsigned k = 0; k < S2A_KEY_N; k++)
         for (unsigned j = 0; j < k; j++) if (l->key_idx[k] == l->key_idx[j])
             return fail(err, n, EINVAL, "%s: key indices overlap", path);
     if (l->patch_off < 0 && (!l->image_size || !l->file_image_len || l->file_image_len % PAGE16
-        || l->patch_off % (int64_t)PAGE16 || l->key_page_off + PAGE16 > l->image_size || l->file_image_len > l->image_size))
+        || l->patch_off % (int64_t)PAGE16 || l->key_page_off + l->key_page_size > l->image_size || l->file_image_len > l->image_size))
         return fail(err, n, EINVAL, "%s: patch area before the base but IMAGE_SIZE / FILE_IMAGE_LEN missing or wrong", path);
-    if (l->patch_off > 0 && ((uint64_t)l->patch_off < l->key_page_off + PAGE16))
+    if (l->patch_off > 0 && ((uint64_t)l->patch_off < l->key_page_off + l->key_page_size))
         return fail(err, n, EINVAL, "%s: patch area overlaps the key page", path);
     // Dual patch islands: the second island sits on the other side of the base
     // (before it for the near layout, after the key page for FAR), page aligned.
@@ -204,7 +204,7 @@ static void writable_parts(const struct s2a_module_layout *l, uint64_t size, uin
     uint64_t text_end = UP16(l->text_end + lb) - lb;
     if (shared_lo < text_end) shared_lo = text_end;
     uint64_t shared_hi = l->patch_off < 0 ? size : (((uint64_t)l->patch_off + lb) & ~(PAGE16 - 1)) - lb;
-    uint64_t key_end = l->key_page_off + PAGE16;
+    uint64_t key_end = l->key_page_off + l->key_page_size;   // 键区 = 键页 + 宽屏续块（runtime/src/widen.c wval）
     parts[0] = shared_lo; parts[1] = l->key_page_off < shared_hi ? l->key_page_off : shared_hi;
     parts[2] = key_end > shared_lo ? key_end : shared_lo; parts[3] = shared_hi;
 }
@@ -268,7 +268,7 @@ int s2a_module_map_mem(const char *what, const char *fixups, size_t fixups_len, 
         }
         span = size;
         // 补丁区可以是空的：改写不需要补丁的模块（多见于小 NRO）PATCH_OFF 正好等于文件长度
-        if (l->key_page_off + PAGE16 > size || (uint64_t)l->patch_off > size)
+        if (l->key_page_off + l->key_page_size > size || (uint64_t)l->patch_off > size)
             return fail(err, n, EINVAL, "%s: key page or patch area outside the file", path);
     }
     const uint64_t lb = l->load_bias;
@@ -303,7 +303,7 @@ int s2a_module_map_mem(const char *what, const char *fixups, size_t fixups_len, 
 #endif
     if (l2) memcpy(m->base + l->patch2_off, raw + sz, sz_all - sz);
     uint64_t *page = (uint64_t *)(m->base + l->key_page_off);
-    memset(page, 0, PAGE16);
+    memset(page, 0, l->key_page_size);
     for (unsigned k = 0; k < S2A_KEY_N; k++) page[l->key_idx[k]] = slot_off[k];
 #if defined(__OHOS__)
     int64_t tsd_offset;
@@ -311,7 +311,7 @@ int s2a_module_map_mem(const char *what, const char *fixups, size_t fixups_len, 
     if (e) { s2a_module_unmap(m); return fail(err, n, e, "OHOS TSD probe is not ready"); }
     page[S2A_OHOS_TSDOFF_IDX] = (uint64_t)tsd_offset;
 #endif
-    if (mprotect(page, PAGE16, PROT_READ)) e = fail(err, n, errno, "mprotect key page");
+    if (mprotect(page, l->key_page_size, PROT_READ)) e = fail(err, n, errno, "mprotect key page");
     if (!e) e = seal_rx(m->base - lb, UP16(l->text_end + lb), "text", err, n);   // [base − 偏置, 宿主页网格上的代码段末)
     if (!e && far) {
         if (patch_len) e = seal_rx(a, patch_len, "patch area", err, n);

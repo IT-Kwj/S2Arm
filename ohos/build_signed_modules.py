@@ -30,7 +30,7 @@ def read_layout(fixups,raw):
     n={k:int(fields[k],16) for k in required}
     if not -(1<<63)<n['PATCH_OFF']<(1<<63) or not n['PATCH_OFF']:raise ValueError('Invalid patch offset')
     if any(not 0<=v<(1<<64) for k,v in n.items() if k!='PATCH_OFF'):raise ValueError('Invalid unsigned layout value')
-    if n['PATCH_OFF']%PAGE or n['KEY_PAGE_OFF']%PAGE or n['KEY_PAGE_SIZE']!=PAGE:raise ValueError('Unaligned carrier layout')
+    if n['PATCH_OFF']%PAGE or n['KEY_PAGE_OFF']%PAGE or not n['KEY_PAGE_SIZE'] or n['KEY_PAGE_SIZE']%PAGE:raise ValueError('Unaligned carrier layout')
     if not (0<n['TEXT_END']<=n['RO_OFF']<=n['DATA_OFF']<=n['KEY_PAGE_OFF']):raise ValueError('Invalid segment boundaries')
     if up(n['TEXT_END'])>n['KEY_PAGE_OFF']:raise ValueError('Text overlaps key page')
     if n['PATCH_OFF']<0:
@@ -38,13 +38,13 @@ def read_layout(fixups,raw):
         n.update({k:int(fields[k],16) for k in ('IMAGE_SIZE','FILE_IMAGE_LEN')})
         size,fl,pre=n['IMAGE_SIZE'],n['FILE_IMAGE_LEN'],-n['PATCH_OFF']
         if not (0<fl<=n['KEY_PAGE_OFF'] and up(n['TEXT_END'])<=fl and n['DATA_OFF']<=fl and
-                fl%PAGE==0 and size==n['KEY_PAGE_OFF']+PAGE and pre+size<(1<<64) and
+                fl%PAGE==0 and size==n['KEY_PAGE_OFF']+n['KEY_PAGE_SIZE'] and pre+size<(1<<64) and
                 fl<len(raw) and up(len(raw)-fl)<=pre):raise ValueError('Invalid FAR file, BSS or patch boundaries')
-    elif up(n['TEXT_END'])>n['KEY_PAGE_OFF'] or n['KEY_PAGE_OFF']+PAGE>n['PATCH_OFF'] or n['PATCH_OFF']>=len(raw):
+    elif up(n['TEXT_END'])>n['KEY_PAGE_OFF'] or n['KEY_PAGE_OFF']+n['KEY_PAGE_SIZE']>n['PATCH_OFF'] or n['PATCH_OFF']>=len(raw):
         raise ValueError('Overlapping or absent segments')
     keys=[int(fields['KEY_'+k+'_IDX']) for k in ('K18','KTLS','KTLR','KGATE','TSDOFF')]
     if keys[-1]!=4 or len(set(keys))!=5 or any(k<0 or k>=PAGE//8 for k in keys):raise ValueError('Invalid key indices')
-    if n['PATCH_OFF']>0 and any(raw[n['KEY_PAGE_OFF']:n['KEY_PAGE_OFF']+PAGE]):raise ValueError('Key page must be zero before binding')
+    if n['PATCH_OFF']>0 and any(raw[n['KEY_PAGE_OFF']:n['KEY_PAGE_OFF']+n['KEY_PAGE_SIZE']]):raise ValueError('Key page must be zero before binding')
     return build,n
 
 def build_one(module,inputs,out,ndk):
@@ -74,7 +74,7 @@ def build_one(module,inputs,out,ndk):
     if far:asm.extend(['.section .guest.bss,"aw",@nobits','.balign 16384',f'.zero {image_size-fl}'])
     asm.extend([f'.size s2a_guest_image,{image_size}', '.section .rodata.guest.meta,"a",@progbits','.balign 8',
                 '.global s2a_guest_descriptor','.type s2a_guest_descriptor,@object','s2a_guest_descriptor:'])
-    fields=[MAGIC,2 if far else 1,len(raw),end,layout['TEXT_END'],po,layout['KEY_PAGE_OFF'],PAGE,len(fix),len(gates)]
+    fields=[MAGIC,2 if far else 1,len(raw),end,layout['TEXT_END'],po,layout['KEY_PAGE_OFF'],layout['KEY_PAGE_SIZE'],len(fix),len(gates)]
     asm.extend(f'.quad {v}' for v in fields)
     asm.append('.size s2a_guest_descriptor,.-s2a_guest_descriptor')
     for name,p in [('fixups',fix_path),('gates',gate_path)]:

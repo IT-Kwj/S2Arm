@@ -177,21 +177,21 @@ int s2a_ohos_signed_module_map(const char *what, const char *fixups, size_t fixu
     int far = l->patch_off < 0;
     uint64_t pre = 0, file_size = raw_len, image_size = ((uint64_t)raw_len + PAGE16 - 1) & ~(PAGE16 - 1);
     uint64_t patch_size, patch_bytes;
-    if (!l->patch_off || l->patch_off == INT64_MIN || l->patch_off % (int64_t)PAGE16 || l->key_page_size != PAGE16 ||
-        l->key_page_off % PAGE16 || l->key_page_off < x0 || l->key_page_off > UINT64_MAX - PAGE16 ||
-        l->key_page_off + PAGE16 > SIZE_MAX)
+    if (!l->patch_off || l->patch_off == INT64_MIN || l->patch_off % (int64_t)PAGE16 || !l->key_page_size || l->key_page_size % PAGE16 ||
+        l->key_page_off % PAGE16 || l->key_page_off < x0 || l->key_page_off > UINT64_MAX - l->key_page_size ||
+        l->key_page_off + l->key_page_size > SIZE_MAX)   // 键区 = 键页 + 宽屏续块，16 KB 整数倍（runtime/src/widen.c wval）
         return fail(err, cap, ENOEXEC, "invalid signed image boundaries");
     if (far) {
         pre = (uint64_t)-l->patch_off;
         file_size = l->file_image_len; image_size = l->image_size;
         if (!file_size || file_size % PAGE16 || file_size < x0 || file_size > l->key_page_off ||
-            image_size != l->key_page_off + PAGE16 || file_size >= raw_len || image_size > SIZE_MAX - pre)
+            image_size != l->key_page_off + l->key_page_size || file_size >= raw_len || image_size > SIZE_MAX - pre)
             return fail(err, cap, ENOEXEC, "invalid signed FAR file or BSS boundaries");
         patch_bytes = raw_len - file_size;
         patch_size = (patch_bytes + PAGE16 - 1) & ~(PAGE16 - 1);
         if (patch_size > pre) return fail(err, cap, ENOEXEC, "signed FAR patch exceeds reserved prefix");
     } else {
-        if (l->key_page_off + PAGE16 > (uint64_t)l->patch_off || (uint64_t)l->patch_off >= raw_len ||
+        if (l->key_page_off + l->key_page_size > (uint64_t)l->patch_off || (uint64_t)l->patch_off >= raw_len ||
             l->image_size || l->file_image_len)
             return fail(err, cap, ENOEXEC, "invalid signed near layout");
         patch_bytes = raw_len - (uint64_t)l->patch_off;
@@ -248,7 +248,7 @@ int s2a_ohos_signed_module_map(const char *what, const char *fixups, size_t fixu
     struct s2a_ohos_signed_descriptor d; memcpy(&d, exported, sizeof d);
     if (d.magic != MAGIC || d.version != (far ? 2u : 1u) || d.raw_size != raw_len || d.mapped_size != mapped_size ||
         d.text_end != l->text_end || d.patch_off != (uint64_t)l->patch_off ||
-        d.key_page_off != l->key_page_off || d.key_page_size != PAGE16 || d.fixups_size != fixups_len ||
+        d.key_page_off != l->key_page_off || d.key_page_size != l->key_page_size || d.fixups_size != fixups_len ||
         d.gates_size > SIZE_MAX || pre > (uintptr_t)image || image_size > UINTPTR_MAX - (uintptr_t)image) {
         error = fail(err, cap, ENOEXEC, "signed descriptor does not match module layout"); goto done;
     }
@@ -277,7 +277,7 @@ int s2a_ohos_signed_module_map(const char *what, const char *fixups, size_t fixu
     }
     if (!zero_bytes(image + file_size, (size_t)(image_size - file_size)) ||
         (far && !zero_bytes(patch + patch_bytes, (size_t)(patch_size - patch_bytes))) ||
-        !zero_bytes(image + l->key_page_off, PAGE16)) {
+        !zero_bytes(image + l->key_page_off, (size_t)l->key_page_size)) {
         error = fail(err, cap, ENOEXEC, "nonzero carrier padding, BSS or key page"); goto done;
     }
     if ((error = match_gates(gates_path, signed_gates, (size_t)d.gates_size, err, cap))) goto done;
@@ -290,10 +290,10 @@ int s2a_ohos_signed_module_map(const char *what, const char *fixups, size_t fixu
         error = fail(err, cap, errno, "mprotect signed FAR gap NONE"); goto done;
     }
     uint64_t *page = (uint64_t *)(image + l->key_page_off);
-    memset(page, 0, PAGE16);
+    memset(page, 0, (size_t)l->key_page_size);
     for (unsigned i = 0; i < S2A_KEY_N; i++) page[l->key_idx[i]] = slot_off[i];
     page[S2A_OHOS_TSDOFF_IDX] = (uint64_t)tsd_offset;
-    if (mprotect(page, PAGE16, PROT_READ)) { error = fail(err, cap, errno, "mprotect signed key page R"); goto done; }
+    if (mprotect(page, (size_t)l->key_page_size, PROT_READ)) { error = fail(err, cap, errno, "mprotect signed key page R"); goto done; }
     m->map = mapping; m->base = image;
     m->map_size = (size_t)mapped_size;
     m->patch_size = (size_t)patch_size;

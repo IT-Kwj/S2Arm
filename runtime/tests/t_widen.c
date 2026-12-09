@@ -17,6 +17,7 @@
 #include "../src/native.h"
 #include "../include/patch.h"
 #include <sys/mman.h>
+#include <sys/stat.h>
 #if defined(__ANDROID__)
 #include "s2a_hostapi.h"
 const s2a_host_api_v1 *s2a_host_get(void) { return NULL; }
@@ -261,6 +262,33 @@ int main(void) {
             _exit((memcmp(a, k ? wl : wk, 32) ? 1 : 0) | (s2a_widen_game() == 1 ? 0 : 2)); }
         int st = 0; waitpid(c, &st, 0);
         CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "⑨%c restab 档位表按屏幕改、游戏出图（退出 %d）", k ? 'l' : 'k', WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+    }
+    // ⑨s / ⑨t 宽屏点超一张键页（12-09 去 1008 上限：改写器按行数给键区加续块，KEY_PAGE_SIZE 带出）：1121 个 movz 1280 点全启用，屏 2346×1080。
+    //   期望（按规则手写，不跑被测实现）：值槽 = 键区第 16 + i 格（i < 1008），续块 2048 + (i − 1008) 格（i ≥ 1008）；1280 × 2346 ÷ 1920 = 1564。
+    //   ⑨s 键区 0x8000（2 块）：抽查 i = 0 → 格 16、1007 → 1023、1008 → 2048、1120 → 2160 都是 1564，1121 个全是 1564，命中槽（1024–2031、3072–3184）全 0；
+    //   ⑨t 键区只有 0x4000（表与模块不是同一次改写）→ 装载 die（子进程非 0 退出）。旧代码 WMAX 1008 装满就停：⑨s 格 2048 起是 0（红）
+    for (int k = 0; k < 2; k++) {
+        fflush(stdout); pid_t c = fork();
+        if (c == 0) {
+            char D[640]; snprintf(D, sizeof D, "%s/blk", T); mkdir(D, 0755);
+            module_t *m = &g_mod[18]; snprintf(m->name, sizeof m->name, "main"); m->key_page_size = k ? 0x4000 : 0x8000; m->key_page_off = 0;
+            m->base = (uint8_t *)mmap(NULL, 0x8000, PROT_READ, MAP_ANON | MAP_PRIVATE, -1, 0);
+            char q[700]; snprintf(q, sizeof q, "%s/main.widen.tsv", D); FILE *g = fopen(q, "w");
+            for (int i = 0; i < 1121; i++) fprintf(g, "%d\t%#x\tmovz\t%x\n", i, 0x10 + 4 * i, 0x52800000u | (1280u << 5) | 1);
+            fclose(g); snprintf(q, sizeof q, "%s/widen_enable.handheld.tsv", D); g = fopen(q, "w"); fprintf(g, "模块\t偏移\t种类\t启用\n");
+            for (int i = 0; i < 1121; i++) fprintf(g, "main\t%#x\tmovz\t1\n", 0x10 + 4 * i);
+            fclose(g); unsetenv("S2A_WIDEN_SITES"); unsetenv("S2A_DOCKED");
+            int s2a_screen_switch(int, int); s2a_screen_w(); s2a_screen_h(); s2a_screen_switch(2346, 1080);
+            s2a_widen_load(m, D);
+            uint64_t *pg = (uint64_t *)m->base; int all = 0, hits0 = 1;
+            for (int i = 0; i < 1121; i++) all += pg[i < 1008 ? 16 + i : 2048 + i - 1008] == 1564;
+            for (int i = 0; i < 1121; i++) hits0 &= pg[i < 1008 ? 1024 + i : 3072 + i - 1008] == 0;
+            printf("⑨s 真结果 格16=%llu 格1023=%llu 格2048=%llu 格2160=%llu，1564 共 %d / 1121，命中槽全 0 %d\n", (unsigned long long)pg[16], (unsigned long long)pg[1023],
+                   (unsigned long long)pg[2048], (unsigned long long)pg[2160], all, hits0); fflush(stdout);
+            _exit(pg[16] == 1564 && pg[1023] == 1564 && pg[2048] == 1564 && pg[2160] == 1564 && all == 1121 && hits0 ? 0 : 1); }
+        int st = 0; waitpid(c, &st, 0);
+        if (!k) CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "⑨s 1121 个宽屏点、键区 2 块：值槽按块 0 / 续块排、全是 1564（退出 %d）", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+        else CHECK(!WIFEXITED(st) || WEXITSTATUS(st) != 0, "⑨t 1121 个宽屏点但键区只有 1 块：期望装载 die，实际正常退出");
     }
     // ⑨m / ⑨n f2h（11-04 满屏补丁线，智慧的再现高屏：场景视口 = MOVZ x8,#0x44a0,LSL#16 + MOVK x8,#0x4434,LSL#48 拼的 (1280.0, 720.0)，f2w 只换宽）：
     //   点 0：f2w 0x10（1280.0f，启用）；点 1：f2h 0x18（MOVK x8,#0x4434,LSL#48 = 0xf2e88688，启用，搭档 = 点 0）；
