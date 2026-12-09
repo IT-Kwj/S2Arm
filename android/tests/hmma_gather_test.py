@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 S2Arm contributors
+# 门禁间接：android/tests/vk/standalone/hmma-gather.sh 运行合成模块和基线判据
 """Exercise HMMA lowering on synthetic SPIR-V."""
 import argparse
 from collections import Counter
