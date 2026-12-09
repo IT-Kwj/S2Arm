@@ -14,7 +14,7 @@ s2a_vulkan_engine
 # macOS 走 colima：虚拟机闲置时本机巡查会停掉它（固定占宿主 6 GB），这里每次都调一遍：没起就现起，在跑就只刷新闲置标记（tools/colima_up.sh）
 if [ "$(uname -s)" = Darwin ]; then
   command -v colima >/dev/null || nr "缺 colima"
-  source "$repo/tools/colima_up.sh"; s2a_colima_up || nr "colima 起不来：$S2A_COLIMA_WHY"
+  source "$repo/tools/colima_up.sh" || nr "缺 tools/colima_up.sh"; s2a_colima_up || nr "colima 起不来：$S2A_COLIMA_WHY"
 fi
 "${S2A_VULKAN_ENGINE[@]}" info >/dev/null 2>&1 || nr "Docker/colima 未运行"
 label=$("${S2A_VULKAN_ENGINE[@]}" image inspect --format '{{index .Config.Labels "org.s2arm.vulkan.source"}}' "$S2A_VULKAN_IMAGE" 2>/dev/null) || nr "尚未准备 $S2A_VULKAN_IMAGE"

@@ -16,7 +16,10 @@ s2a_colima_up() {
   colima list 2> /dev/null | awk 'NR > 1 && $1 == "default" { f = 1 } END { exit !f }' ||
     { S2A_COLIMA_WHY="本机没有 colima 实例 default；建一次要下载约 400 MB 系统镜像，门禁不建。在有代理的终端里一条命令备好：bash tools/colima_setup.sh"; return 75; }
   source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/plock.sh"
-  until plock_take "$H/s2a-start.lock.flock" 0; do p=$(plock_holder "$H/s2a-start.lock.flock")
+  until plock_take "$H/s2a-start.lock.flock" 0; do rc=$?
+    # 2 = 锁本身坏了（持锁小进程起不来 / 锁文件打不开），不是别人在起：当场报，不空等 S2A_COLIMA_WAIT_S
+    [ $rc = 2 ] && { S2A_COLIMA_WHY="colima 单实例锁取不了（tools/plock.sh 返回 2）"; return 1; }
+    p=$(plock_holder "$H/s2a-start.lock.flock")
     colima status > /dev/null 2>&1 && return 0
     [ $w -ge "${S2A_COLIMA_WAIT_S:-300}" ] && { S2A_COLIMA_WHY="别的进程（pid ${p:-?}）在起 / 停 colima，等了 $w 秒还没好"; return 75; }
     sleep 5; w=$((w + 5))
