@@ -388,6 +388,88 @@ static void pd_done(void *user, const nvn_gpu_done *done) {
     if (done->nocclusion && done->occlusion) result->samples = done->occlusion[0];
 }
 
+// 传输写守门：开遮挡通道前先做一次图像传输写（缓冲 → 纹理）。它的待可见位必须在开通道前补掉，不能和附件写一起
+// 留到遮挡通道里——通道附件 LOAD 读没有别的屏障覆盖。被延迟即由 pd_pass_begin 的不变量记一笔
+// （nvn_unimpl("gpu","pd_defer_non_attach")），本用例据此判红。
+static void pd_defer_xfer_case(struct s2a_vk_device *device, const char *dir) {
+    REQUIRE(device->core_features.occlusionQueryPrecise);
+    nvn_gpu_open_desc od = {.host_device=device, .app_label="pd-defer-xfer"};
+    GPU(nvn_gpu_open(&od, &err));
+    nvn_gpu_shader fullscreen = shader(dir, "fullscreen.vert", NVN_GPU_SH_VS, NULL);
+    nvn_gpu_shader green = shader(dir, "solid_green.frag", NVN_GPU_SH_FS, NULL);
+    nvn_gpu_pipe_desc pd = {0};
+    pd.poly.mode = NVN_POLYGON_MODE_FILL;
+    pd.color.logic_op = NVN_LOGIC_OP_COPY;
+    pd.prim = 4;
+    pd.samples = 1;
+    pd.cfmt[0] = NVN_FORMAT_RGBA8;
+    pd.chmask.mask = 15;
+    pd.st[NVN_GPU_SH_VS].sh = fullscreen;
+    pd.st[NVN_GPU_SH_FS].sh = green;
+    nvn_gpu_pipe producer;
+    GPU(nvn_gpu_pipe_get(&pd, NVN_GPU_PIPE_SYNC, &producer, &err));
+
+    nvn_gpu_tex_desc td = {0};
+    td.d.target = NVN_TEXTURE_TARGET_2D;
+    td.d.width = td.d.height = 4;
+    td.d.depth = td.d.levels = 1;
+    td.d.format = NVN_FORMAT_RGBA8;
+    td.usage = NVN_GPU_TEX_RENDER | NVN_GPU_TEX_SAMPLED;
+    nvn_gpu_tex src, dst;
+    nvn_gpu_view src_view, dst_view;
+    GPU(nvn_gpu_tex_create(&td, &src, &err));
+    GPU(nvn_gpu_view_create(src, NULL, &src_view, &err));
+    GPU(nvn_gpu_tex_create(&td, &dst, &err));
+    GPU(nvn_gpu_view_create(dst, NULL, &dst_view, &err));
+
+    nvn_gpu_cmd_desc cd = {1, "pd-defer-xfer"};
+    nvn_gpu_cmd cmd;
+    GPU(nvn_gpu_cmd_begin(&cd, &cmd, &err));
+    nvn_gpu_pass_desc pass = {.w=4, .h=4, .layers=1, .ncolor=1};
+    pass.color[0] = (nvn_gpu_att){.view=src_view, .load=NVN_GPU_LOAD_CLEAR, .store=NVN_GPU_STORE_STORE};
+    pass.color[0].clear.f[3] = 1;
+    nvn_gpu_draw_args draw = {.prim=4, .count=3, .instances=1};
+    // 第一遍把「段首一律待可见」清掉，之后待可见的写只剩这一段自己记的。
+    nvn_gpu_pass_begin(cmd, &pass);
+    nvn_gpu_set_pipe(cmd, producer);
+    nvn_gpu_draw(cmd, &draw);
+    nvn_gpu_pass_end(cmd);
+
+    unsigned char xpx[64] = {0};   // 4 行 × 16 字节（RGBA8 4×4）
+    nvn_gpu_buf xbuf = NULL;
+    GPU(nvn_gpu_buf_create(sizeof xpx, NVN_GPU_MEM_SHARED, xpx, &xbuf, &err));
+    nvn_gpu_copy_buf_tex(cmd, xbuf, 0, 16, 64, src, 0, 0, &(NVNcopyRegion){0, 0, 0, 4, 4, 1});
+
+    const uint64_t bad0 = nvn_unimpl_count("gpu", "pd_defer_non_attach");
+    pass.color[0].view = dst_view;
+    pass.occlusion = 1;
+    nvn_gpu_pass_begin(cmd, &pass);
+    nvn_gpu_set_pipe(cmd, producer);
+    nvn_gpu_occlusion(cmd, 0);
+    nvn_gpu_draw(cmd, &draw);
+    nvn_gpu_occlusion(cmd, -1);
+    nvn_gpu_pass_end(cmd);
+    const uint64_t bad = nvn_unimpl_count("gpu", "pd_defer_non_attach") - bad0;
+
+    struct pd_result result = {.status=UINT32_MAX, .samples=UINT64_MAX};
+    const nvn_gpu_rc rc = nvn_gpu_cmd_commit(cmd, 1, pd_done, &result, &err);
+    printf("pd-defer-xfer: non_attach=%llu\n", (unsigned long long)bad);
+    fflush(stdout);
+    REQUIRE(rc.code == NVN_GPU_OK);
+    GPU(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &err));
+    REQUIRE(result.status == NVN_GPU_DONE_OK);
+    REQUIRE(bad == 0);   // 传输写的待可见位已在开遮挡通道之前补掉
+
+    nvn_gpu_buf_release(xbuf, NULL, NULL);
+    nvn_gpu_view_release(dst_view);
+    nvn_gpu_view_release(src_view);
+    nvn_gpu_tex_release(dst);
+    nvn_gpu_tex_release(src);
+    nvn_gpu_shader_release(green);
+    nvn_gpu_shader_release(fullscreen);
+    GPU(nvn_gpu_close(5000000000ull, &err));
+}
+
 // 第一遍写颜色附件，第二遍在同一个查询槽下画两笔：先画普通三角形，再从顶点着色器读第一遍的附件。
 // 两笔各覆盖 4×4 像素。延迟屏障需要在两笔之间重开通道，读回时仍应把两段合计为 32 个样本。
 static void pd_occl_defer_case(struct s2a_vk_device *device, const char *dir, int reserve_fail, int skip_begin) {
@@ -526,8 +608,10 @@ int main(int argc,char **argv) {
     uint32_t n=0;REQUIRE(__real_vkEnumerateDeviceExtensionProperties(device.physical,NULL,&n,NULL)==VK_SUCCESS);
     VkExtensionProperties *ext=calloc(n,sizeof *ext);REQUIRE(ext);REQUIRE(__real_vkEnumerateDeviceExtensionProperties(device.physical,NULL,&n,ext)==VK_SUCCESS);
     int advertised=0;for(uint32_t i=0;i<n;i++)advertised|=!strcmp(ext[i].extensionName,VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME);free(ext);REQUIRE(advertised);
-    if (pd_occl || pd_occl_off || pd_occl_fail || pd_occl_skip)
+    if (pd_occl || pd_occl_off || pd_occl_fail || pd_occl_skip) {
         pd_occl_defer_case(&device, argv[1], pd_occl_fail, pd_occl_skip);
+        if (pd_occl) pd_defer_xfer_case(&device, argv[1]);   // 传输写守门只在默认档跑（预留失败 / 漏开续段档管同一段逻辑的其它分支）
+    }
     else if(prefrag_vs || prefrag_fs) prefrag_case(&device,argv[1],prefrag_vs ? NVN_GPU_SH_VS : NVN_GPU_SH_FS, detached);
     else if(mask_repro){const struct read_case test={"color-two-masked-draws",0,0,6,0,0};read_case_run(&device,argv[1],&test);}
     else for(unsigned i=0;i<sizeof read_matrix/sizeof *read_matrix;i++)read_case_run(&device,argv[1],&read_matrix[i]);

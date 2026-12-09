@@ -4507,6 +4507,12 @@ static void pd_pass_begin(struct nvn_gpu_cmd_s *c, int occlusion) {
         pd_vertex_barrier(c, c->pd_reopen_bar ? (pend | NVK_PD_W_ATTACH) : pend); pend = 0; c->pd_reopen_bar = 0;
     }
     c->pd_begin = pend;
+#ifndef __ANDROID__
+    // 不变量（宿主用例守门）：遮挡通道延迟屏障时，留到通道里的只能有附件写。图像传输写（清图 / 上传）之后的
+    // 通道附件 LOAD 读没有别的屏障覆盖，必须开通道前补；留着即记一次，--pd-occl-defer 的传输写档据此判定。
+    if (occlusion && g.pd_occl_defer && c->feedback_on && (c->pd_begin & ~(uint32_t)NVK_PD_W_ATTACH))
+        nvn_unimpl("gpu", "pd_defer_non_attach", NULL);
+#endif
 }
 // 通道的外部依赖（建管线用的通道模板与实际通道必须一致，否则不兼容）：只挡片元阶段。
 //   进通道：此前一切写 → 本通道的片元各阶段（深度测试、片元着色、颜色输出，含附件载入）；顶点 / 分块不等，可以和上一个通道的片元重叠。
