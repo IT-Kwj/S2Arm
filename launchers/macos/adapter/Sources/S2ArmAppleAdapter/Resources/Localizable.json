@@ -11518,5 +11518,9 @@
  {
   "source": "下游方案只能装到它自己的手机 App",
   "en": "This port can only be installed into its own phone app"
+ },
+ {
+  "source": "先备份存档再卸载：打开手机上那个 App，把存档备份出来（它的文档里写了怎么备份），再从手机设置里卸载它，然后点「重新推到手机」。同一个包名、不同签名不能覆盖安装，卸载会把 App 里的存档一起删掉，所以这一步不替你点。",
+  "en": "Back up your saves before uninstalling: open that app on the phone and back up its saves (its documentation explains how), uninstall it from the phone's Settings, then click Send to phone again. An app with the same package name but a different signature can't be installed over, and uninstalling deletes the saves inside the app, so S2Arm won't do this step for you."
  }
 ]

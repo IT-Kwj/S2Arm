@@ -4718,6 +4718,7 @@
   "PATH 上没有 zstd": "zstd no está en el PATH",
   "磁盘空间": "Espacio en disco",
   "可用 {0} 字节": "{0} bytes disponibles",
-  "，需要 {0} 字节": ", se necesitan {0} bytes"
+  "，需要 {0} 字节": ", se necesitan {0} bytes",
+  "先备份存档再卸载：打开手机上那个 App，把存档备份出来（它的文档里写了怎么备份），再从手机设置里卸载它，然后点「重新推到手机」。同一个包名、不同签名不能覆盖安装，卸载会把 App 里的存档一起删掉，所以这一步不替你点。": "Haz una copia de tus partidas antes de desinstalar: abre esa app en el teléfono y haz una copia de sus partidas (su documentación explica cómo), desinstálala desde los Ajustes del teléfono y luego haz clic en Volver a enviar al teléfono. Una app con el mismo nombre de paquete pero distinta firma no se puede instalar encima, y al desinstalarla se borran las partidas guardadas dentro de ella, por eso este paso no se hace por ti."
  }
 }
