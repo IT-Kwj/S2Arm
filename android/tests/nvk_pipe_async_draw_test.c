@@ -39,6 +39,7 @@ static int g_item_ms = 20, g_frame_ms = 100, g_unsafe_ms = 300;
 int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_fu_reflect_safe")) return g_reflect_override < 0 ? dflt : g_reflect_override;
     if (!strcmp(name, "nvk_pipe_async")) return 1;
+    if (!strcmp(name, "nvk_demand_steal")) return 0;   // 本夹具的前提是后台 worker 建管线；抢活缺省开，这里显式关掉
     if (!strcmp(name, "fu_item_ms")) return g_item_ms;
     if (!strcmp(name, "fu_frame_ms")) return g_frame_ms;
     if (!strcmp(name, "fu_unsafe_ms")) return g_unsafe_ms;
