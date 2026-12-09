@@ -434,7 +434,24 @@ with tempfile.TemporaryDirectory() as t:
     chk('⑬ ns2_dump 按控制分区号段：DLC 序号 1', (r.returncode if r else None, [l.split('\t')[:2] for l in tsv.splitlines()[1:]]), (0, [['1', f'{S1_AOC + 1:016x}']]))
     s13b = os.path.join(t, 's2-noctl.nup'); build(s13b, pk({}))
     r = run(NUP, s13b, os.path.join(t, 'dump-b'))
-    chk('⑬ 反证：不带控制分区 → 按应用号 + 0x1000 判，拒收', (r.returncode != 0, '不是 0400E95004038001 的 DLC' in (r.stdout + r.stderr)), (True, True))
+    chk('⑬ 不带控制分区（号段判不准）：不拦，记一行照常展开、DLC 写出', (r.returncode, 'DLC 0100E95004039001 不在 0400E95004038001 的 DLC 号段（没读到控制分区' in r.stdout,
+        rd(os.path.join(t, f'dump-b/dlc/{S1_AOC + 1:016X}/0/romfs/dlc.bin'))), (0, True, b'DLC1'))
+
+# ⑬b #2896：Switch 2 版 RDR（040000B0196AA000）的 NUP 带 Switch 1 号段 DLC 010000B0196AB001、容器里没写明号段——修前整包拒收（「不是…的 DLC」），
+#    修后照常展开（记一行）；同一 DLC 带上写明 Switch 1 号段的控制分区时 ns2_dump 序号 = 1
+with tempfile.TemporaryDirectory() as t:
+    RDR = 0x040000B0196AA000; RDR_AOC = 0x010000B0196AB000
+    nr = bytearray(NACP); struct.pack_into('<Q', nr, 0x3070, RDR_AOC); nr = bytes(nr)
+    pk = lambda meta: [(0, RDR, 0, 0, {'main': MAIN_B, 'main.npdm': npdm(RDR)}, {'a.bin': b'p0'}, meta), (2, RDR_AOC + 1, 0, 0, None, {'dlc.bin': b'RDR1'}, {})]
+    sa, da = os.path.join(t, 'rdr.nup'), os.path.join(t, 'dump-a'); build(sa, pk({}))
+    r = run(NUP, sa, da)
+    chk('⑬b RDR 不带控制分区：展开退出 0、不报「不是…的 DLC」、DLC 写出', (r.returncode, '不是' in (r.stdout + r.stderr) and '的 DLC' in (r.stdout + r.stderr),
+        rd(os.path.join(da, f'dlc/{RDR_AOC + 1:016X}/0/romfs/dlc.bin'))), (0, False, b'RDR1'))
+    sb, db, xb = os.path.join(t, 'rdr-ctl.nup'), os.path.join(t, 'dump-b'), os.path.join(t, 'extract-b'); build(sb, pk({2: nr}))
+    r = run(NUP, sb, db)
+    r = run(DUMP, db, xb) if r.returncode == 0 else r
+    tsv = (rd(os.path.join(xb, 'aoc.tsv')) or b'').decode()
+    chk('⑬b RDR 带写明 Switch 1 号段的控制分区：ns2_dump 退出 0、DLC 序号 1', (r.returncode, [l.split('\t')[:2] for l in tsv.splitlines()[1:]]), (0, [['1', f'{RDR_AOC + 1:016x}']]))
 
 # ⑭ 导出里只有本体、程序却已是更新版（12-03 Switch 2 导出起局必崩：本体包里是更新版程序、资源只有本体那层）→ 不组包、照报缺哪一版更新（不是校验不过就拒绝：组出来必崩）。
 #    判据任一：主程序构建号在版本表里对应非零版本；Switch 1 程序号（0100 号段）的本体包版本 ≠ 0。版本表用 S2A_GAME_VERSIONS_DIR 指到造的 game.tsv。
