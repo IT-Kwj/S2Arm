@@ -5,7 +5,7 @@
 #     记一份字符串表，门禁机每次重编单测都多一份（12-08 门禁机系统盘：uuidtext 一周涨 40.8 GB）。-reproducible 让 UUID 只按内容算；
 #     调试表和 dSYM 照旧，崩溃栈 atos 照样出文件行号。只改路径（-oso_prefix）不够：随机文件名不在仓库根下（12-08 实测）。
 #   --start/--end-no-unused-arguments：同一组参数也进只编译（-c / -fsyntax-only）的行，-Werror 下链接项没用到会报错；这两个标记只放过夹在中间的项。逗号经变量写：$(if) 里的裸逗号会被当成参数分隔
-s2a_pathfix = -ffile-prefix-map=$(1)=. $(if $(filter Darwin,$(S2A_PATHFIX_UNAME)),--start-no-unused-arguments -Wl$(S2A_PATHFIX_COMMA)-reproducible --end-no-unused-arguments)
+s2a_pathfix = -ffile-prefix-map="$(1)"=. $(if $(filter Darwin,$(S2A_PATHFIX_UNAME)),--start-no-unused-arguments -Wl$(S2A_PATHFIX_COMMA)-reproducible --end-no-unused-arguments)
 S2A_PATHFIX_COMMA := ,
 S2A_PATHFIX_UNAME := $(or $(S2A_UNAME),$(shell uname -s))
 # 只给单测链接（S2A_TESTLINK，只 Mac）：-Wl,-objc_stubs_small。链接器（ld-27037.1）缺省的「快」ObjC 选择子桩，桩里选择子槽的次序每次链接可能不同——
