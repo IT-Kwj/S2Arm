@@ -25,7 +25,6 @@ static int g_gate_hold, g_gate_entered;
 static int g_allow_submit_build;
 static _Atomic int g_last_build_worker = -1;   // 由 fake 后端在 g_mu 内写，用例另一线程读
 extern void nvn_vk_pipe_demand_test_worker_pause(int on);
-extern void nvn_vk_pipe_demand_test_set_steal(int on);   // -1 = 跟平台开关；0/1 = 夹具强制
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
 int nvn_vk_pipe_try_cached(const nvn_gpu_pipe_desc *d, const uint8_t identity[32], nvn_gpu_pipe *out) {
     (void)identity;
@@ -180,7 +179,20 @@ static void *stop_thread_main(void *opaque) {
     return NULL;
 }
 
-static void check_steal_lifecycle(void) {
+struct claim_thread_arg {
+    const nvn_gpu_pipe_desc *desc;
+    const uint8_t *ident;
+    nvn_gpu_pipe pipe;
+    int rc;
+    char why[128];
+};
+static void *claim_thread_main(void *opaque) {
+    struct claim_thread_arg *arg = opaque;
+    arg->rc = nvn_vk_pipe_demand_claim(arg->desc, arg->ident, &arg->pipe, arg->why, sizeof arg->why);
+    return NULL;
+}
+
+static void check_claim_lifecycle(void) {
     nvn_vk_pipe_demand_start();
     nvn_vk_pipe_demand_test_worker_pause(1);
     nvn_gpu_pipe_desc desc = {0};
@@ -191,14 +203,14 @@ static void check_steal_lifecycle(void) {
     g_fail_next = 0; g_gate_hold = 1; g_gate_entered = 0;
     pthread_mutex_unlock(&g_mu);
     nvn_gpu_pipe pipe = NULL;
-    CHECK(nvn_vk_pipe_demand_kick(&desc, ident, &pipe) == NVK_DEMAND_PENDING, "steal lifecycle: queued behind paused worker");
+    CHECK(nvn_vk_pipe_demand_kick(&desc, ident, &pipe) == NVK_DEMAND_PENDING, "claim lifecycle: queued behind paused worker");
 
-    struct wait_thread_arg waiter = { .desc = &desc, .ident = ident, .wait_ms = 2000 };
+    struct claim_thread_arg claim = { .desc = &desc, .ident = ident };
     pthread_t submit_thread;
-    int submit_started = pthread_create(&submit_thread, NULL, wait_thread_main, &waiter) == 0;
-    CHECK(submit_started, "steal lifecycle: create submit thread");
+    int submit_started = pthread_create(&submit_thread, NULL, claim_thread_main, &claim) == 0;
+    CHECK(submit_started, "claim lifecycle: create submit thread");
     int entered = submit_started && wait_gate_entered(HANG_MS);
-    CHECK(entered, "steal lifecycle: submit thread reached build gate while worker is paused");
+    CHECK(entered, "claim lifecycle: submit thread reached build gate while worker is paused");
     if (!entered) {
         gate_release();
         if (submit_started) pthread_join(submit_thread, NULL);
@@ -210,7 +222,7 @@ static void check_steal_lifecycle(void) {
     struct stop_thread_arg stopper = {0};
     pthread_t stop_thread;
     int stop_started = pthread_create(&stop_thread, NULL, stop_thread_main, &stopper) == 0;
-    CHECK(stop_started, "steal lifecycle: create stop thread");
+    CHECK(stop_started, "claim lifecycle: create stop thread");
     if (stop_started) {
         int busy = 0;
         for (uint64_t end = mono_ns() + (uint64_t)HANG_MS * 1000000ull;
@@ -218,9 +230,9 @@ static void check_steal_lifecycle(void) {
             if ((busy = nvn_vk_pipe_demand_test_lifecycle_busy())) break;
             struct timespec ts = {0, 1000000L}; nanosleep(&ts, NULL);
         }
-        CHECK(busy, "steal lifecycle: stop holds lifecycle serialization");
+        CHECK(busy, "claim lifecycle: stop holds lifecycle serialization");
         if (busy) {
-            CHECK(!nvn_vk_pipe_demand_quiescent(), "steal lifecycle: concurrent stop is not quiescent");
+            CHECK(!nvn_vk_pipe_demand_quiescent(), "claim lifecycle: concurrent stop is not quiescent");
             nvn_vk_pipe_demand_start();
         }
         for (uint64_t end = mono_ns() + (uint64_t)HANG_MS * 1000000ull;
@@ -228,34 +240,34 @@ static void check_steal_lifecycle(void) {
             struct timespec ts = {0, 1000000L}; nanosleep(&ts, NULL);
         }
         int stop_done = atomic_load_explicit(&stopper.done, memory_order_acquire);
-        CHECK(stop_done, "steal lifecycle: stop returns while stolen build stays held");
+        CHECK(stop_done, "claim lifecycle: stop returns while claimed build stays held");
         if (!stop_done) gate_release();
         pthread_join(stop_thread, NULL);
     }
-    CHECK(nvn_vk_pipe_demand_test_stop_timeouts() == timeouts + 1, "steal lifecycle: held stolen build triggers stop timeout");
+    CHECK(nvn_vk_pipe_demand_test_stop_timeouts() == timeouts + 1, "claim lifecycle: held claimed build triggers stop timeout");
     for (uint64_t end = mono_ns() + (uint64_t)HANG_MS * 1000000ull;
          nvn_vk_pipe_demand_worker_count() != 0 && mono_ns() < end;) {
         struct timespec ts = {0, 1000000L}; nanosleep(&ts, NULL);
     }
-    CHECK(nvn_vk_pipe_demand_worker_count() == 0, "steal lifecycle: background worker exited independently of steal");
-    CHECK(!nvn_vk_pipe_demand_quiescent(), "steal lifecycle: worker exit does not quiesce a stolen build");
+    CHECK(nvn_vk_pipe_demand_worker_count() == 0, "claim lifecycle: background worker exited independently of claim");
+    CHECK(!nvn_vk_pipe_demand_quiescent(), "claim lifecycle: worker exit does not quiesce a claimed build");
     nvn_vk_pipe_demand_start();
     struct nvn_pipe_demand_stats stats;
     nvn_vk_pipe_demand_stats(&stats);
-    CHECK(nvn_vk_pipe_demand_worker_count() == 0 && stats.kicked == 1, "steal lifecycle: restart preserves old generation while steal is held");
-    CHECK(nvn_vk_pipe_demand_pending() == 1, "steal lifecycle: stolen build remains pending until released");
+    CHECK(nvn_vk_pipe_demand_worker_count() == 0 && stats.kicked == 1, "claim lifecycle: restart preserves old generation while claim is held");
+    CHECK(nvn_vk_pipe_demand_pending() == 1, "claim lifecycle: claimed build remains pending until released");
 
     gate_release();
     pthread_join(submit_thread, NULL);
     nvn_vk_pipe_demand_stats(&stats);
-    CHECK(waiter.rc == 3 && waiter.pipe == NULL, "steal lifecycle: stopped submit waiter returns without a pipeline");
-    CHECK(g_last_build_worker == 0 && stats.published == 0, "steal lifecycle: retired submit-thread build does not publish");
-    CHECK(nvn_vk_pipe_demand_pending() == 0, "steal lifecycle: completion drains pending");
-    CHECK(nvn_vk_pipe_demand_quiescent(), "steal lifecycle: completion allows quiescence");
+    CHECK(claim.rc == 2 && claim.pipe == NULL && claim.why[0], "claim lifecycle: stopped claimant returns failure with a reason and no pipeline");
+    CHECK(g_last_build_worker == 0 && stats.published == 0, "claim lifecycle: retired submit-thread build does not publish");
+    CHECK(nvn_vk_pipe_demand_pending() == 0, "claim lifecycle: completion drains pending");
+    CHECK(nvn_vk_pipe_demand_quiescent(), "claim lifecycle: completion allows quiescence");
     nvn_vk_pipe_demand_start();
-    CHECK(nvn_vk_pipe_demand_worker_count() == 1, "steal lifecycle: new generation starts after steal completes");
+    CHECK(nvn_vk_pipe_demand_worker_count() == 1, "claim lifecycle: new generation starts after claim completes");
     nvn_vk_pipe_demand_stop();
-    printf("stolen-build stop: %llu ms (reading only)\n", (unsigned long long)stopper.elapsed_ms);
+    printf("claimed-build stop: %llu ms (reading only)\n", (unsigned long long)stopper.elapsed_ms);
 }
 
 enum demand_event { DEMAND_WORKER_START, DEMAND_WORKER_EXIT, DEMAND_BACKEND_RELEASE };
@@ -374,49 +386,57 @@ int main(void) {
     CHECK(nvn_gpu_pipe_lookup(&a, &hit) && hit == out, "lookup hits after build");
     CHECK(nvn_vk_pipe_demand_state(&a, idA, &cached) == NVK_DEMAND_READY, "state READY");
 
-    // 免等偷活缺省开：worker 停在出队前，wait 必须把队列里的这条摘出来在提交线程同步建完。
-    pthread_mutex_lock(&g_mu); g_last_build_worker = -1; pthread_mutex_unlock(&g_mu);
+    // worker 停在出队前，claim 才接手；键要完全匹配，普通 wait 不能摘队。
     nvn_vk_pipe_demand_test_worker_pause(1);
     uint8_t idS[32]; set_ident(idS, 0x5B);
     nvn_gpu_pipe_desc st = a; st.prim = 5;
     nvn_gpu_pipe sc = NULL;
-    CHECK(nvn_vk_pipe_demand_kick(&st, idS, &sc) == NVK_DEMAND_PENDING, "steal: kick queues while worker paused");
-    int sw = nvn_vk_pipe_demand_wait(&st, idS, 2000, &sc, why, sizeof why);
-    CHECK(sw == 0 && sc != NULL && g_last_build_worker == 0, "steal: default on — wait builds queued job on the submit thread");
+    CHECK(nvn_vk_pipe_demand_claim(&st, idS, &sc, why, sizeof why) == 1 && !sc && !why[0], "claim returns 1 for an empty queue");
+    CHECK(nvn_vk_pipe_demand_kick(&st, idS, &sc) == NVK_DEMAND_PENDING, "claim: kick queues while worker paused");
+    CHECK(nvn_vk_pipe_demand_claim(&st, idB, &sc, why, sizeof why) == 1 && !sc && nvn_vk_pipe_demand_pending() == 1,
+          "claim returns 1 for a different program identity without consuming the queued job");
+    CHECK(nvn_vk_pipe_demand_claim(&st, idS, &sc, why, sizeof why) == 0 && sc && !why[0] && g_last_build_worker == 0,
+          "claim returns 0 and the submit-thread pipeline when the job is queued");
+    CHECK(nvn_vk_pipe_demand_claim(&st, idS, &sc, why, sizeof why) == 1 && !sc,
+          "claim returns 1 after the job has already been taken");
 
-    // 逃生门：强制 nvk_demand_steal=0，worker 仍停在出队前 → wait 只能超时，队列原样留给 worker。
-    pthread_mutex_lock(&g_mu); g_last_build_worker = -1; pthread_mutex_unlock(&g_mu);
-    nvn_vk_pipe_demand_test_set_steal(0);
+    pthread_mutex_lock(&g_mu); g_fail_next = 1; pthread_mutex_unlock(&g_mu);
+    uint8_t idFail[32]; set_ident(idFail, 0x5D);
+    nvn_gpu_pipe_desc sf = a; sf.prim = 7;
+    CHECK(nvn_vk_pipe_demand_kick(&sf, idFail, &sc) == NVK_DEMAND_PENDING, "claim failure: kick queues while worker paused");
+    CHECK(nvn_vk_pipe_demand_claim(&sf, idFail, &sc, why, sizeof why) == 2 && !sc && !strcmp(why, "fake compile fail"),
+          "claim returns 2 with the driver's error when the build fails");
+    CHECK(nvn_vk_pipe_demand_state(&sf, idFail, &sc) == NVK_DEMAND_FAILED, "failed claim publishes failure for other waiters");
+    pthread_mutex_lock(&g_mu); g_fail_next = 0; g_last_build_worker = -1; pthread_mutex_unlock(&g_mu);
+
     uint8_t idS0[32]; set_ident(idS0, 0x5C);
     nvn_gpu_pipe_desc st0 = a; st0.prim = 6;
     nvn_gpu_pipe sc0 = NULL;
-    CHECK(nvn_vk_pipe_demand_kick(&st0, idS0, &sc0) == NVK_DEMAND_PENDING, "steal=0: kick queues while worker paused");
-    int sw0 = nvn_vk_pipe_demand_wait(&st0, idS0, 300, &sc0, why, sizeof why);
-    nvn_gpu_pipe miss0 = NULL;
-    CHECK(sw0 != 0 && sc0 == NULL && g_last_build_worker == -1 && !nvn_gpu_pipe_lookup(&st0, &miss0),
-          "steal=0: wait times out and leaves the job to the worker");
-    nvn_vk_pipe_demand_test_set_steal(-1);
+    CHECK(nvn_vk_pipe_demand_kick(&st0, idS0, &sc0) == NVK_DEMAND_PENDING, "wait: kick queues while worker paused");
+    int sw0 = nvn_vk_pipe_demand_wait(&st0, idS0, 20, &sc0, why, sizeof why);
+    CHECK(sw0 == 1 && !sc0 && g_last_build_worker == -1 && nvn_vk_pipe_demand_pending() == 1,
+          "regular wait times out and leaves the queued job for the worker");
     nvn_vk_pipe_demand_test_worker_pause(0);
-    int ready0 = 0;
-    for (int i = 0; i < 2000 && !ready0; i++) {   // 给 worker 出队的机会：这里不再 wait，免得提交线程又把它偷走
-        nvn_gpu_pipe got0 = NULL;
-        if (nvn_vk_pipe_demand_state(&st0, idS0, &got0) == NVK_DEMAND_READY && got0) { ready0 = 1; sc0 = got0; break; }
+    CHECK(nvn_vk_pipe_demand_wait(&st0, idS0, 2000, &sc0, why, sizeof why) == 0 && sc0 && g_last_build_worker == 1,
+          "regular wait receives the worker result after unpause");
+    // 发布先于 worker 的 pending 递减，等旧任务结清再检查下组 claim 的计数。
+    for (uint64_t end = mono_ns() + (uint64_t)HANG_MS * 1000000ull;
+         nvn_vk_pipe_demand_pending() != 0 && mono_ns() < end;) {
         struct timespec ts = {0, 1000000L}; nanosleep(&ts, NULL);
     }
-    CHECK(ready0 == 1 && sc0 != NULL && g_last_build_worker == 1, "steal=0: worker builds the job after unpause");
 
-    // 并发/锁序回归：worker 连续停住，提交线程连偷 8 条不同管线，全部应同步建完且不挂。
+    // 并发/锁序回归：worker 连续停住，提交线程连续接手 8 条不同管线。
     pthread_mutex_lock(&g_mu); g_last_build_worker = -1; pthread_mutex_unlock(&g_mu);
     nvn_vk_pipe_demand_test_worker_pause(1);
-    int steal_ok = 1;
+    int claim_ok = 1;
     for (int i = 0; i < 8; i++) {
         uint8_t idR[32]; set_ident(idR, (uint8_t)(0x70 + i));
         nvn_gpu_pipe_desc sr = a; sr.prim = (uint8_t)(16 + i);
         nvn_gpu_pipe rp = NULL;
-        if (nvn_vk_pipe_demand_kick(&sr, idR, &rp) != NVK_DEMAND_PENDING) { steal_ok = 0; break; }
-        if (nvn_vk_pipe_demand_wait(&sr, idR, 2000, &rp, why, sizeof why) != 0 || !rp || g_last_build_worker != 0) { steal_ok = 0; break; }
+        if (nvn_vk_pipe_demand_kick(&sr, idR, &rp) != NVK_DEMAND_PENDING) { claim_ok = 0; break; }
+        if (nvn_vk_pipe_demand_claim(&sr, idR, &rp, why, sizeof why) != 0 || !rp || g_last_build_worker != 0) { claim_ok = 0; break; }
     }
-    CHECK(steal_ok == 1, "steal: repeated queued steals keep lock order and never hang");
+    CHECK(claim_ok && nvn_vk_pipe_demand_pending() == 0, "claim: eight queued jobs build on submit and drain pending");
     nvn_vk_pipe_demand_test_worker_pause(0);
 
     k = nvn_vk_pipe_demand_kick(&a, idA, &cached);
@@ -449,7 +469,7 @@ int main(void) {
     CHECK(settled.published >= 2, "published stats retain admitted pipeline results");
     CHECK(nvn_vk_pipe_demand_worker_count() == 0, "completed worker count returns to zero");
 
-    check_steal_lifecycle();
+    check_claim_lifecycle();
     nvn_vk_pipe_demand_start();
     CHECK(nvn_vk_pipe_demand_worker_count() == 1, "new generation owns one worker");
     nvn_gpu_pipe_desc slow; memset(&slow, 0, sizeof slow);
@@ -464,6 +484,8 @@ int main(void) {
         printf("%s (%d failures, builds=%d)\n", fails ? "RED" : "GREEN", fails, g_build_calls);
         return fails ? 1 : 0;
     }
+    CHECK(nvn_vk_pipe_demand_claim(&slow, idSlow, &cached, why, sizeof why) == 1 && !cached && !why[0],
+          "claim leaves an already dequeued job with the worker");
 
     nvn_gpu_pipe_desc queued; memset(&queued, 0, sizeof queued);
     queued.st[0].sh = (nvn_gpu_shader)(uintptr_t)0x32; queued.prim = 9;

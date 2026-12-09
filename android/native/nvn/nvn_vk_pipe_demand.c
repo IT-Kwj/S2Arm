@@ -38,7 +38,7 @@ struct dem_job {
 static nvk_pp g_pp;
 static _Atomic int g_pp_init;
 static _Atomic int g_running, g_accepting, g_stop, g_worker_done;
-static _Atomic int g_steal_active;   // 在 g_q_mu 下接管，完成构建和后端查询后才释放会话归属
+static _Atomic int g_steal_active;   // 在 g_q_mu 下接管，构建和结果交接完成后才释放会话归属
 #if defined(S2A_NVN_PIPE_DEMAND_TEST)
 static _Atomic int g_workers;
 #endif
@@ -59,9 +59,8 @@ static _Atomic uint64_t g_start_lock_denials;
 static _Atomic uint64_t g_stop_busy_returns, g_stop_timeouts;
 #if defined(S2A_NVN_PIPE_DEMAND_TEST)
 static _Atomic int g_test_on = -1;
-static _Atomic int g_test_worker_pause, g_test_steal = -1;
+static _Atomic int g_test_worker_pause;
 void nvn_vk_pipe_demand_test_worker_pause(int on) { atomic_store_explicit(&g_test_worker_pause, on != 0, memory_order_release); }
-void nvn_vk_pipe_demand_test_set_steal(int on) { atomic_store_explicit(&g_test_steal, on < 0 ? -1 : on != 0, memory_order_release); }
 #endif
 // 会话代号：每次 start / stop 加一。迟到的结果不会发布进下一局的待定表。
 static _Atomic uint64_t g_gen;
@@ -104,27 +103,28 @@ static void dem_key(const nvn_gpu_pipe_desc *d, const uint8_t ident[32], struct 
     memcpy(k->ident, ident, 32);
 }
 
-static void dem_build(int h) {
+static int dem_build_fail(uint64_t gen, int h, int code, const char *message, char *why, size_t why_cap) {
+    __atomic_fetch_add(&g_st.failed, 1, __ATOMIC_RELAXED);
+    dem_publish(gen, h, NULL, code, message);
+    if (why && why_cap) snprintf(why, why_cap, "%s", message);
+    return 2;
+}
+
+static int dem_build(int h, nvn_gpu_pipe *out, char *why, size_t why_cap) {
     struct dem_job j = g_jobs[h];   // 入队前写好，取到后独占读
     g_jobs[h].used = 0;
-    if (!dem_gen_live(j.gen)) return;   // 上一局的活：不建、不发布
+    if (!dem_gen_live(j.gen)) return 2;   // 上一局的活：不建、不发布
     const struct rp_prog *prog = NULL;
     int br = rp_shader_prog_borrow(j.ident, &prog);
     if (br == 0) {
-        __atomic_fetch_add(&g_st.failed, 1, __ATOMIC_RELAXED);
-        dem_publish(j.gen, h, NULL, NVN_GPU_E_COMPILE, "程序还没发布（借用失败；下一笔现场建）");
-        return;
+        return dem_build_fail(j.gen, h, NVN_GPU_E_COMPILE, "程序还没发布（借用失败；下一笔现场建）", why, why_cap);
     }
     if (br < 0 || !prog) {
-        __atomic_fetch_add(&g_st.failed, 1, __ATOMIC_RELAXED);
-        dem_publish(j.gen, h, NULL, NVN_GPU_E_STOPPED, "程序借用不可用（停局 / 借用表满）");
-        return;
+        return dem_build_fail(j.gen, h, NVN_GPU_E_STOPPED, "程序借用不可用（停局 / 借用表满）", why, why_cap);
     }
     if (j.cold && (!prog->cold || memcmp(prog->cold->variant_sha, j.variant_sha, sizeof j.variant_sha))) {
         rp_shader_prog_return(j.ident);
-        __atomic_fetch_add(&g_st.failed, 1, __ATOMIC_RELAXED);
-        dem_publish(j.gen, h, NULL, NVN_GPU_E_COMPILE, "cold fragment identity changed");
-        return;
+        return dem_build_fail(j.gen, h, NVN_GPU_E_COMPILE, "cold fragment identity changed", why, why_cap);
     }
     nvn_gpu_pipe_desc pd = j.desc;
     for (int st = 0; st < DEM_STAGES; st++) pd.st[st].sh = (j.stagemask >> st & 1u) ? prog->sh[st] : NULL;
@@ -136,10 +136,11 @@ static void dem_build(int h) {
     if (nvn_gpu_ok(r) && pipe) {
         __atomic_fetch_add(&g_st.built, 1, __ATOMIC_RELAXED);
         dem_publish(j.gen, h, pipe, 0, NULL);
-    } else {
-        __atomic_fetch_add(&g_st.failed, 1, __ATOMIC_RELAXED);
-        dem_publish(j.gen, h, NULL, r.code ? r.code : NVN_GPU_E_COMPILE, err.why[0] ? err.why : "后台建管线失败");
+        if (out) *out = pipe;
+        return 0;
     }
+    return dem_build_fail(j.gen, h, r.code ? r.code : NVN_GPU_E_COMPILE,
+                          err.why[0] ? err.why : "后台建管线失败", why, why_cap);
 }
 
 static void *dem_main(void *arg) {
@@ -160,7 +161,7 @@ static void *dem_main(void *arg) {
 #endif
         int h = q[qh]; qh = (qh + 1) % DEM_MAX; qn--;
         pthread_mutex_unlock(&g_q_mu);
-        dem_build(h);
+        dem_build(h, NULL, NULL, 0);
         atomic_fetch_sub_explicit(&g_pend, 1, memory_order_relaxed);
     }
     atomic_store_explicit(&g_worker_done, 1, memory_order_release);
@@ -193,6 +194,8 @@ void nvn_vk_pipe_demand_start(void) {
     }
     pthread_mutex_lock(&g_life_mu);
     dem_reap_locked();
+    // 停局有界等待超时后，若 claim 计数尚未归零，紧接着的 start() 直接返回。
+    // 本局不会再启动后台 worker，后续绘制回退同步构建。
     if (atomic_load_explicit(&g_running, memory_order_acquire) ||
         atomic_load_explicit(&g_steal_active, memory_order_acquire) != 0) {
         pthread_mutex_unlock(&g_life_mu);
@@ -432,17 +435,7 @@ int nvn_vk_pipe_demand_state(const nvn_gpu_pipe_desc *d, const uint8_t prog_iden
     return NVK_DEMAND_NONE;
 }
 
-// 等待偷活：目标仍在队列、worker 还没取走开工时，提交线程直接摘出来同步建。
-// 只在 wait_ms > 0 时做（wait_ms = 0 的「只看一眼」不抢活）；抢到后仍走 dem_build 的发布路径，
-// g_pend 与 worker 一样减一。找不到 / 已被 worker 取走返回 -1，照旧进 nvk_pp_wait。
-static int dem_steal_on(void) {
-#if defined(S2A_NVN_PIPE_DEMAND_TEST)
-    const int forced = atomic_load_explicit(&g_test_steal, memory_order_relaxed);
-    if (forced >= 0) return forced;   // 夹具负对照：模拟 nvk_demand_steal=0 的回退路径
-#endif
-    static int v = -1; if (v < 0) v = nvn_plat_flag("nvk_demand_steal", 1) != 0; return v;   // 缺省偷活；=0 是排障逃生门
-}
-static int dem_steal_queued(const struct dem_key *key, uint64_t gen) {
+static int dem_claim_queued(const struct dem_key *key, uint64_t gen) {
     int h = -1;
     const uint64_t key_hash = dem_hash(key);
     pthread_mutex_lock(&g_q_mu);
@@ -454,7 +447,7 @@ static int dem_steal_queued(const struct dem_key *key, uint64_t gen) {
     for (int k = 0; k < qn; k++) {
         int i = q[(qh + k) % DEM_MAX];
         struct dem_job *j = &g_jobs[i];
-        if (!j->used || j->key_hash != key_hash) continue;
+        if (!j->used || j->cold || j->key_hash != key_hash) continue;
         struct dem_key jk; dem_key(&j->desc, j->ident, &jk);
         if (!dem_eq(key, &jk)) continue;
         atomic_fetch_add_explicit(&g_steal_active, 1, memory_order_relaxed);
@@ -465,13 +458,25 @@ static int dem_steal_queued(const struct dem_key *key, uint64_t gen) {
     return h;
 }
 
-static int dem_wait_pending(const struct dem_key *key, uint32_t wait_ms, nvn_gpu_pipe *out, char *why, size_t why_cap) {
-    void *obj = NULL; int code = 0;
-    int w = nvk_pp_wait(&g_pp, key, dem_eq, wait_ms, &obj, &code, why, why_cap);
-    if (w == NVK_PP_WAIT_READY) { *out = (nvn_gpu_pipe)obj; return 0; }
-    if (w == NVK_PP_WAIT_FAILED) return 2;
-    if (w == NVK_PP_WAIT_TIMEOUT) { __atomic_fetch_add(&g_st.timeouts, 1, __ATOMIC_RELAXED); return 1; }
-    return 3;
+int nvn_vk_pipe_demand_claim(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32], nvn_gpu_pipe *out, char *why, size_t why_cap) {
+    if (why && why_cap) why[0] = 0;
+    if (!out) return 1;
+    *out = NULL;
+    if (!d || !prog_identity) return 1;
+    const uint64_t gen = atomic_load_explicit(&g_gen, memory_order_acquire);
+    struct dem_key key; dem_key(d, prog_identity, &key);
+    int h = dem_claim_queued(&key, gen);
+    if (h < 0) return 1;
+
+    int ret = dem_build(h, out, why, why_cap);
+    atomic_fetch_sub_explicit(&g_pend, 1, memory_order_relaxed);
+    if (!dem_gen_live(gen)) {
+        *out = NULL;
+        if (why && why_cap) snprintf(why, why_cap, "会话已停止");
+        ret = 2;
+    }
+    atomic_fetch_sub_explicit(&g_steal_active, 1, memory_order_release);
+    return ret;
 }
 
 int nvn_vk_pipe_demand_wait(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32], uint32_t wait_ms, nvn_gpu_pipe *out, char *why, size_t why_cap) {
@@ -479,29 +484,14 @@ int nvn_vk_pipe_demand_wait(const nvn_gpu_pipe_desc *d, const uint8_t prog_ident
     if (why && why_cap) why[0] = 0;
     if (!d || !prog_identity) return 3;
     if (nvn_gpu_pipe_lookup(d, out)) return 0;
-    const uint64_t gen = atomic_load_explicit(&g_gen, memory_order_acquire);
     if (!nvn_vk_pipe_demand_on() || !atomic_load_explicit(&g_accepting, memory_order_acquire)) return 3;
     struct dem_key key; dem_key(d, prog_identity, &key);
-    if (wait_ms && dem_steal_on()) {
-        int h = dem_steal_queued(&key, gen);
-        if (h >= 0) {
-            dem_build(h);
-            atomic_fetch_sub_explicit(&g_pend, 1, memory_order_relaxed);
-            int ret = 3;
-            if (dem_gen_live(gen)) {
-                // 构建已完成，结果表只需查一次；停局丢弃发布时无需再等。
-                ret = nvn_gpu_pipe_lookup(d, out) ? 0 : dem_wait_pending(&key, 0, out, why, why_cap);
-            }
-            if (!dem_gen_live(gen)) {
-                if (out) *out = NULL;
-                if (why && why_cap) why[0] = 0;
-                ret = 3;
-            }
-            atomic_fetch_sub_explicit(&g_steal_active, 1, memory_order_release);
-            return ret;
-        }
-    }
-    return dem_wait_pending(&key, wait_ms, out, why, why_cap);
+    void *obj = NULL; int code = 0;
+    int w = nvk_pp_wait(&g_pp, &key, dem_eq, wait_ms, &obj, &code, why, why_cap);
+    if (w == NVK_PP_WAIT_READY) { *out = (nvn_gpu_pipe)obj; return 0; }
+    if (w == NVK_PP_WAIT_FAILED) return 2;
+    if (w == NVK_PP_WAIT_TIMEOUT) { __atomic_fetch_add(&g_st.timeouts, 1, __ATOMIC_RELAXED); return 1; }
+    return 3;
 }
 
 void nvn_vk_pipe_demand_mark(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32], int is_stuck) {

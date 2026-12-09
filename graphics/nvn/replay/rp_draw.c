@@ -448,7 +448,7 @@ uint64_t rp_fu_wait_count(int why) { return why >= 0 && why < RP_FU_NO_N ? g_fu_
 #if defined(__OHOS__)
 #define NVK_FU_CLAIM_DEFAULT 1
 #else
-#define NVK_FU_CLAIM_DEFAULT 0   // 安卓侧新增开关缺省关，待安卓真机证据再开（安卓 demand 层还没有 nvn_vk_pipe_demand_claim，弱引用为空时也走不到）
+#define NVK_FU_CLAIM_DEFAULT 1   // 安卓默认仅为不可跳绘制接手；可跳绘制仍按帧预算等待。
 #endif
 static int rp_fu_claim_on(void) { return nvn_plat_flag("nvk_fu_claim", NVK_FU_CLAIM_DEFAULT) != 0; }   // 每次现读：只在首遇且不可跳的那一笔上调，局内可切
 static uint64_t g_fu_claim_n, g_fu_claim_ns;

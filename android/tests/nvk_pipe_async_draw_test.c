@@ -32,14 +32,16 @@ nvn_gpu_rc nvn_gpu_pipe_get(const nvn_gpu_pipe_desc *d, int mode, nvn_gpu_pipe *
 void nvn_gpu_set_pipe(nvn_gpu_cmd c, nvn_gpu_pipe p);
 void nvn_gpu_draw(nvn_gpu_cmd c, const nvn_gpu_draw_args *a);
 int nvn_gpu_pipe_lookup(const nvn_gpu_pipe_desc *d, nvn_gpu_pipe *out);
+void nvn_vk_pipe_demand_test_worker_pause(int on);
+uint64_t rp_fu_claim_count(void);
 
 // ---------- 开关：两组值（进程参数选） ----------
-static int g_reflect_override;
+static int g_reflect_override, g_claim_override;
 static int g_item_ms = 20, g_frame_ms = 100, g_unsafe_ms = 300;
 int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_fu_reflect_safe")) return g_reflect_override < 0 ? dflt : g_reflect_override;
     if (!strcmp(name, "nvk_pipe_async")) return 1;
-    if (!strcmp(name, "nvk_demand_steal")) return 0;   // 本夹具的前提是后台 worker 建管线；抢活缺省开，这里显式关掉
+    if (!strcmp(name, "nvk_fu_claim")) return g_claim_override < 0 ? dflt : g_claim_override;
     if (!strcmp(name, "fu_item_ms")) return g_item_ms;
     if (!strcmp(name, "fu_frame_ms")) return g_frame_ms;
     if (!strcmp(name, "fu_unsafe_ms")) return g_unsafe_ms;
@@ -237,7 +239,10 @@ static void c_tf_not_fu_skip(void) {
 //    期望：这一帧等待合计不超过帧预算（加一个时钟粒度的余量），5 笔都跳；下一帧预算重置，没打项标（预算裁短的）那条又能等满单项上限。
 static void c_frame_budget(void) {
     CASE_BEGIN(); session_begin(); steady_target();
-    { const int b = bg_entered(); for (int k = b; k < b + 8; k++) gate_hold(k); }
+    g_claim_override = 1;
+    const uint64_t claims = rp_fu_claim_count();
+    const int fg = g_fg_builds;
+    nvn_vk_pipe_demand_test_worker_pause(1);
     const int five[] = {0, 1, 3, 5, 6};
     const uint64_t to0 = demand_timeouts();
     const double ms = run_frame(3, F_CLEAR, five, 5);
@@ -250,7 +255,36 @@ static void c_frame_budget(void) {
     const uint64_t to1 = demand_timeouts();
     const double ms2 = run_frame(4, F_CLEAR, last, 1);           // 第 5 条在上一帧是「预算用完」跳的，不打 late：新一帧照常等满单项上限
     CHECK(g_gdraws == 2 && ms2 >= g_item_ms - 2 && demand_timeouts() == to1 + 1);
+    CHECK(rp_fu_claim_count() == claims && g_fg_builds == fg);    // 等待预算仍控制可跳笔，即使不可跳笔的接手已启用
+    g_claim_override = 0;
     session_end(); CASE_END("帧预算：单调钟扣、用完即跳、下一帧重置");
+}
+
+// 扣住出队，消除 claim 与 worker 谁先取到的竞态；关闭时必须由常规等待保留队列项。
+static void c_claim(int setting) {
+    CASE_BEGIN(); session_begin();
+    g_claim_override = setting;
+    nvn_vk_pipe_demand_test_worker_pause(1);
+    const uint64_t claims = rp_fu_claim_count(), timeouts = demand_timeouts(), published = demand_published();
+    run_frame(1, F_CLEAR, TRI, 1);
+    if (setting != 0) {
+        CHECK(rp_fu_claim_count() == claims + 1 && g_fg_builds == 1 && bg_entered() == 0);
+        CHECK(g_gdraws == 1 && g_bad_draw == 0 && demand_timeouts() == timeouts);
+        CHECK(nvn_vk_pipe_demand_pending() == 0);
+    } else {
+        CHECK(rp_fu_claim_count() == claims && g_fg_builds == 0 && bg_entered() == 0);
+        CHECK(g_gdraws == 0 && demand_timeouts() == timeouts + 1);
+        CHECK(nvn_vk_pipe_demand_pending() == 1);
+        nvn_vk_pipe_demand_test_worker_pause(0);
+        while (demand_published() <= published) sleep_ms(1);
+        run_frame(2, F_CLEAR, TRI, 1);
+        CHECK(g_gdraws == 1 && g_bad_draw == 0 && g_fg_builds == 0 && bg_entered() == 1);
+    }
+    nvn_vk_pipe_demand_test_worker_pause(0);
+    g_claim_override = 0;
+    session_end();
+    printf("首用接手：override=%d\n", setting);
+    CASE_END(setting == 0 ? "不可跳的笔：关闭接手，常规等待后由后台建" : "不可跳的笔：接手队中管线并当场建成");
 }
 // 6) 不可跳的笔按 unsafe 上限等，等满就跳并打 stuck；同管线再来一笔（同样不可跳）立即跳；放闸建好后下一帧画出来。
 static void c_stuck_cap(void) {
@@ -330,6 +364,7 @@ int main(int argc, char **argv) {
     } else {
         g_item_ms = 30; g_frame_ms = 100; g_unsafe_ms = 300;
         c_steady_skip(); c_first_frame_waits(); c_ssbo_waits(); c_occl_waits(); c_tf_not_fu_skip(); c_frame_budget(); c_stuck_cap(); c_stop_discards();
+        c_claim(-1); c_claim(1); c_claim(0);
     }
     CHECK(g_borrows == g_returns);
     printf("nvk_pipe_async_draw（%s）：%d 项检查，%d 项红，%d 个用例红\n", mode, g_checks, g_fail, g_case_fail);
