@@ -48,21 +48,23 @@ int main(void) {
     for (size_t i = 0; i < sizeof payload; i++) payload[i] = (uint8_t)(i * 31 + 5);
     char why[160] = "";
 
-    CHECK(nvk_driver_cache_write(dir, uuid_a, payload, sizeof payload, why, sizeof why) == 0, "write");
+    CHECK(nvk_driver_cache_write(dir, uuid_a, payload, sizeof payload, 0, why, sizeof why) == 0, "write");
     void *got = NULL;
     size_t got_bytes = 0;
-    CHECK(nvk_driver_cache_read(dir, uuid_a, &got, &got_bytes, why, sizeof why) == 0, "read back");
+    int partial = -1;
+    CHECK(nvk_driver_cache_read(dir, uuid_a, &got, &got_bytes, &partial, why, sizeof why) == 0 && partial == 0,
+          "read back legacy complete snapshot");
     CHECK(got && got_bytes == sizeof payload && memcmp(got, payload, sizeof payload) == 0, "payload round-trips");
     free(got);
     got = NULL;
-    CHECK(nvk_driver_cache_read(dir, uuid_b, &got, &got_bytes, why, sizeof why) == 1 && !got && !got_bytes,
+    CHECK(nvk_driver_cache_read(dir, uuid_b, &got, &got_bytes, NULL, why, sizeof why) == 1 && !got && !got_bytes,
           "other UUID sees no cache (not an error)");
 
     // 覆盖写：第二次内容生效。
     uint8_t payload2[300];
     memset(payload2, 0xA5, sizeof payload2);
-    CHECK(nvk_driver_cache_write(dir, uuid_a, payload2, sizeof payload2, why, sizeof why) == 0, "overwrite");
-    CHECK(nvk_driver_cache_read(dir, uuid_a, &got, &got_bytes, why, sizeof why) == 0, "read overwrite");
+    CHECK(nvk_driver_cache_write(dir, uuid_a, payload2, sizeof payload2, 0, why, sizeof why) == 0, "overwrite");
+    CHECK(nvk_driver_cache_read(dir, uuid_a, &got, &got_bytes, NULL, why, sizeof why) == 0, "read overwrite");
     CHECK(got && got_bytes == sizeof payload2 && !memcmp(got, payload2, sizeof payload2), "overwrite content wins");
     free(got);
 
@@ -80,34 +82,50 @@ int main(void) {
     raw[raw_bytes - 1] ^= 0xFF;
     CHECK(write_raw(path, raw, raw_bytes) == 0, "write corrupt payload");
     got = NULL;
-    CHECK(nvk_driver_cache_read(dir, uuid_a, &got, &got_bytes, why, sizeof why) < 0 && !got, "corrupt payload rejected");
+    CHECK(nvk_driver_cache_read(dir, uuid_a, &got, &got_bytes, NULL, why, sizeof why) < 0 && !got, "corrupt payload rejected");
 
     // 损坏：magic。
     raw[raw_bytes - 1] ^= 0xFF;
-    memcpy(raw, "XXXX", 4);
+    raw[0] ^= 0x80;
     CHECK(write_raw(path, raw, raw_bytes) == 0, "write bad magic");
-    CHECK(nvk_driver_cache_read(dir, uuid_a, &got, &got_bytes, why, sizeof why) < 0, "bad magic rejected");
+    CHECK(nvk_driver_cache_read(dir, uuid_a, &got, &got_bytes, NULL, why, sizeof why) < 0, "bad magic rejected");
 
     // 损坏：版本。
-    memcpy(raw, "S2AP", 4);
+    raw[0] ^= 0x80;
     raw[4] = 2;
     CHECK(write_raw(path, raw, raw_bytes) == 0, "write bad version");
-    CHECK(nvk_driver_cache_read(dir, uuid_a, &got, &got_bytes, why, sizeof why) < 0, "bad version rejected");
+    CHECK(nvk_driver_cache_read(dir, uuid_a, &got, &got_bytes, NULL, why, sizeof why) < 0, "bad version rejected");
 
     // 损坏：声明的 payload 长度与文件不符。
     raw[4] = 1;
     raw[8] = 0xFF;
     CHECK(write_raw(path, raw, raw_bytes) == 0, "write bad length");
-    CHECK(nvk_driver_cache_read(dir, uuid_a, &got, &got_bytes, why, sizeof why) < 0, "bad length rejected");
+    CHECK(nvk_driver_cache_read(dir, uuid_a, &got, &got_bytes, NULL, why, sizeof why) < 0, "bad length rejected");
 
     // 短文件（只剩头）。
     CHECK(write_raw(path, raw, 48) == 0, "write short file");
-    CHECK(nvk_driver_cache_read(dir, uuid_a, &got, &got_bytes, why, sizeof why) < 0, "short file rejected");
+    CHECK(nvk_driver_cache_read(dir, uuid_a, &got, &got_bytes, NULL, why, sizeof why) < 0, "short file rejected");
 
     // 空/超限写拒绝。
-    CHECK(nvk_driver_cache_write(dir, uuid_a, payload, 0, why, sizeof why) < 0, "empty cache rejected");
-    CHECK(nvk_driver_cache_write(dir, uuid_a, payload, NVK_DRIVER_CACHE_MAX + 1u, why, sizeof why) < 0, "oversized cache rejected");
+    CHECK(nvk_driver_cache_write(dir, uuid_a, payload, 0, 0, why, sizeof why) < 0, "empty cache rejected");
+    CHECK(nvk_driver_cache_write(dir, uuid_a, payload, NVK_DRIVER_CACHE_MAX + 1u, 0, why, sizeof why) < 0, "oversized cache rejected");
 
+    // 只改部分标志（不改 payload）：读端不得误认证完整快照。
+    CHECK(nvk_driver_cache_write(dir, uuid_a, payload2, sizeof payload2, 1, why, sizeof why) == 0, "write partial");
+    CHECK(nvk_driver_cache_read(dir, uuid_a, &got, &got_bytes, &partial, why, sizeof why) == 0 &&
+          partial == 1 && got_bytes == sizeof payload2 && !memcmp(got, payload2, got_bytes), "read partial");
+    free(got);
+    f = fopen(path, "rb");
+    CHECK(f && fread(raw, 1, raw_bytes, f) == raw_bytes, "read raw partial");
+    if (f) fclose(f);
+    raw[7] ^= 0x80;  // high bit of the little-endian version
+    CHECK(write_raw(path, raw, raw_bytes) == 0, "clear partial bit");
+    CHECK(nvk_driver_cache_read(dir, uuid_a, &got, &got_bytes, &partial, why, sizeof why) < 0 && !got,
+          "partial flag damage cannot look complete");
+    CHECK(nvk_driver_cache_write(dir, uuid_a, payload2, sizeof payload2, 0, why, sizeof why) == 0 &&
+          nvk_driver_cache_read(dir, uuid_a, &got, &got_bytes, &partial, why, sizeof why) == 0 && !partial,
+          "complete snapshot can replace same-sized partial payload");
+    free(got);
     free(raw);
     unlink(path);
     rmdir(dir);

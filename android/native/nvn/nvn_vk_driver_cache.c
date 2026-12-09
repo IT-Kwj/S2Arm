@@ -18,6 +18,7 @@
 #define HDR_VERSION 4
 #define HDR_SIZE 8
 #define HDR_SHA 32
+#define HDR_PARTIAL (1u << 31)   // 同一 UUID 文件名，就地原子发布内容和标志
 #define HDR_BYTES (HDR_MAGIC + HDR_VERSION + HDR_SIZE + HDR_SHA)
 
 static void put_u32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i)); }
@@ -58,10 +59,11 @@ static int read_full(int fd, uint8_t *buf, size_t bytes) {
     return 0;
 }
 
-int nvk_driver_cache_read(const char *dir, const uint8_t uuid[16], void **data, size_t *size,
+int nvk_driver_cache_read(const char *dir, const uint8_t uuid[16], void **data, size_t *size, int *partial,
                           char *why, size_t why_size) {
     if (data) *data = NULL;
     if (size) *size = 0;
+    if (partial) *partial = 0;
     if (!data || !size || !uuid) { if (why && why_size) snprintf(why, why_size, "bad arguments"); return -1; }
     char path[512];
     if (make_path(dir, uuid, path, sizeof path)) { if (why && why_size) snprintf(why, why_size, "bad cache path"); return -1; }
@@ -88,10 +90,12 @@ int nvk_driver_cache_read(const char *dir, const uint8_t uuid[16], void **data, 
         if (why && why_size) snprintf(why, why_size, "short header");
         return -1;
     }
-    if (get_u32(hdr) != NVK_DRIVER_CACHE_MAGIC || get_u32(hdr + 4) != NVK_DRIVER_CACHE_VERSION) {
+    const uint32_t version = get_u32(hdr + 4);
+    const int is_partial = (version & HDR_PARTIAL) != 0;
+    if (get_u32(hdr) != NVK_DRIVER_CACHE_MAGIC || (version & ~HDR_PARTIAL) != NVK_DRIVER_CACHE_VERSION) {
         close(fd);
         if (why && why_size) snprintf(why, why_size, "magic/version mismatch (magic=%08x version=%u)",
-                                      get_u32(hdr), get_u32(hdr + 4));
+                                      get_u32(hdr), version);
         return -1;
     }
     uint64_t payload = get_u64(hdr + 8);
@@ -117,6 +121,7 @@ int nvk_driver_cache_read(const char *dir, const uint8_t uuid[16], void **data, 
     {
         s2a_sha256 ctx;
         s2a_sha256_init(&ctx);
+        if (is_partial) s2a_sha256_update(&ctx, hdr, HDR_MAGIC + HDR_VERSION + HDR_SIZE);
         s2a_sha256_update(&ctx, buf, (size_t)payload);
         s2a_sha256_final(&ctx, digest);
     }
@@ -127,10 +132,11 @@ int nvk_driver_cache_read(const char *dir, const uint8_t uuid[16], void **data, 
     }
     *data = buf;
     *size = (size_t)payload;
+    if (partial) *partial = is_partial;
     return 0;
 }
 
-int nvk_driver_cache_write(const char *dir, const uint8_t uuid[16], const void *data, size_t size,
+int nvk_driver_cache_write(const char *dir, const uint8_t uuid[16], const void *data, size_t size, int partial,
                            char *why, size_t why_size) {
     if (!data || !uuid || size == 0) { if (why && why_size) snprintf(why, why_size, "empty cache"); return -1; }
     if (size > NVK_DRIVER_CACHE_MAX) { if (why && why_size) snprintf(why, why_size, "cache too large (%zu)", size); return -1; }
@@ -141,11 +147,13 @@ int nvk_driver_cache_write(const char *dir, const uint8_t uuid[16], const void *
     if (tn <= 0 || (size_t)tn >= sizeof tmp) { if (why && why_size) snprintf(why, why_size, "temp path too long"); return -1; }
     uint8_t hdr[HDR_BYTES];
     put_u32(hdr, NVK_DRIVER_CACHE_MAGIC);
-    put_u32(hdr + 4, NVK_DRIVER_CACHE_VERSION);
+    put_u32(hdr + 4, NVK_DRIVER_CACHE_VERSION | (partial ? HDR_PARTIAL : 0u));
     put_u64(hdr + 8, (uint64_t)size);
     {
         s2a_sha256 ctx;
         s2a_sha256_init(&ctx);
+        // 包住标志和长度，防止 partial 位损坏后被读成旧格式的完整快照。
+        if (partial) s2a_sha256_update(&ctx, hdr, HDR_MAGIC + HDR_VERSION + HDR_SIZE);
         s2a_sha256_update(&ctx, data, size);
         s2a_sha256_final(&ctx, hdr + 16);
     }

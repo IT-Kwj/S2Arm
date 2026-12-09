@@ -120,8 +120,17 @@ int nvn_plat_flag(const char *name, int dflt) {
 }
 static int g_shown_empty_logged;
 static unsigned g_msaa_log_2, g_msaa_log_8;
+#ifdef S2A_PIPE_CACHE_TAIL_TEST
+static _Atomic unsigned g_cache_final_complete, g_cache_final_partial;
+#endif
 void nvn_plat_log(int level, const char *cls, const char *text) {
     (void)level;
+#ifdef S2A_PIPE_CACHE_TAIL_TEST
+    if (text && strstr(text, "driver_blob_final ")) {
+        g_cache_final_complete += strstr(text, " complete=1") != NULL;
+        g_cache_final_partial += strstr(text, " complete=0 partial=1") != NULL;
+    }
+#endif
     if (text && strstr(text, "msaa_fallback:")) {
         if (strstr(text, "请求 2 重采样")) g_msaa_log_2++;
         if (strstr(text, "请求 8 重采样")) g_msaa_log_8++;
@@ -283,14 +292,15 @@ static int g_plc_strip_tail;
 #ifdef S2A_PIPE_CACHE_TAIL_TEST
 static _Atomic unsigned char g_plc_tail_byte = 0xA5;
 static atomic_int g_plc_hold_write, g_plc_write_entered, g_plc_release_write;
-int __real_nvk_driver_cache_write(const char *, const uint8_t[16], const void *, size_t, char *, size_t);
-int __wrap_nvk_driver_cache_write(const char *dir, const uint8_t uuid[16], const void *data, size_t size,
+static _Atomic size_t g_plc_first_size, g_plc_return_limit;
+int __real_nvk_driver_cache_write(const char *, const uint8_t[16], const void *, size_t, int, char *, size_t);
+int __wrap_nvk_driver_cache_write(const char *dir, const uint8_t uuid[16], const void *data, size_t size, int partial,
                                   char *why, size_t why_size) {
     if (atomic_exchange(&g_plc_hold_write, 0)) {
         atomic_store(&g_plc_write_entered, 1);
         while (!atomic_load(&g_plc_release_write)) sched_yield();
     }
-    return __real_nvk_driver_cache_write(dir, uuid, data, size, why, why_size);
+    return __real_nvk_driver_cache_write(dir, uuid, data, size, partial, why, why_size);
 }
 #endif
 VKAPI_ATTR VkResult VKAPI_CALL __real_vkCreatePipelineCache(VkDevice, const VkPipelineCacheCreateInfo *, const VkAllocationCallbacks *, VkPipelineCache *);
@@ -335,8 +345,20 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkGetPipelineCacheData(VkDevice device, Vk
     size_t rs = 0;   // 真数据大小
     r = __real_vkGetPipelineCacheData(device, cache, &rs, NULL);
     if (r != VK_SUCCESS) return r;
-    if (!data) { *size = rs + extra; return VK_SUCCESS; }
-    size_t cap = *size, w = cap < rs ? cap : rs;
+    if (!data) {
+        *size = rs + extra;
+#ifdef S2A_PIPE_CACHE_TAIL_TEST
+        size_t first_size = atomic_exchange(&g_plc_first_size, 0);
+        if (first_size) *size = first_size;
+#endif
+        return VK_SUCCESS;
+    }
+    size_t cap = *size;
+#ifdef S2A_PIPE_CACHE_TAIL_TEST
+    size_t returned_limit = atomic_load(&g_plc_return_limit);
+    if (returned_limit && returned_limit < cap) cap = returned_limit;
+#endif
+    size_t w = cap < rs ? cap : rs;
     r = plc_real_get(device, cache, &w, data);
     if (r != VK_SUCCESS && r != VK_INCOMPLETE) return r;
     size_t fill = 0;
@@ -10197,6 +10219,71 @@ static void c907_expired_deadline_dispatches(const char *sdir) {
     c89_rm_tree(dir);
     printf("C907 已过期 deadline 仍派发写盘：已核对（%ld 字节）\n", d1.size);
 }
+// The driver wrapper emits an opaque tail behind the real Vulkan header. Reopen
+// through the real vkCreatePipelineCache, in a separate process, with all bytes.
+static int cache_bounded_restore(const char *dir, size_t expected) {
+    g_desc.host_device = &g_dev;
+    g_desc.app_label = "cache-bounded-restore";
+    const struct c89_st stats = c89_readback(dir);
+    CHECK(stats.loaded == expected && !stats.rejected && g_plc_rec.last_initial == expected && g_plc_rec.last_cache,
+          "bounded cache: restore expected %zu bytes, loaded=%llu rejected=%llu initial=%zu", expected,
+          (unsigned long long)stats.loaded, (unsigned long long)stats.rejected, g_plc_rec.last_initial);
+    CHECK(g_cache_final_complete == 0 && g_cache_final_partial == 1, "bounded cache: loaded partial must stay incomplete at Stop");
+    printf("bounded cache: new process restored %llu bytes\n", (unsigned long long)stats.loaded);
+    return g_fail ? 1 : 0;
+}
+
+static void cache_bounded_test(const char *sdir) {
+    const size_t max = 64u << 20;
+    // The first query in the growth arm fits; the fill races a larger snapshot.
+    const size_t racing_capacity = 96 + 96 / 4 + 4096;
+    for (unsigned arm = 0; arm < 4; ++arm) {
+        char root[] = "/tmp/s2a-cache-bounded.XXXXXX";
+        if (!mkdtemp(root)) { CHECK(0, "bounded cache: mkdtemp"); return; }
+        g_plc_extra = C89_X1;
+        if (arm >= 2) CHECK(c89_seed(sdir, root), "bounded cache: complete seed");
+        const struct c89_dir before = c89_scan(root);
+        char temp[600];
+        snprintf(temp, sizeof temp, "%s/%s.tmp.%ld", root, before.name, (long)getpid());
+        if (arm == 3) CHECK(!mkdir(temp, 0700), "bounded cache: block atomic write");
+        CHECK(c89_open(root, 1000000, 3600000, 3600000), "bounded cache: backend open");
+        c88_make_pipes(sdir);
+        g_plc_extra = arm == 1 ? 8192 : max + 64;
+        if (arm == 1) atomic_store(&g_plc_first_size, 96);
+        if (arm == 2) atomic_store(&g_plc_return_limit, 48);
+        g_cache_final_complete = g_cache_final_partial = 0;
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        nvn_gpu_vk_pipe_cache_flush((uint64_t)ts.tv_sec * UINT64_C(1000000000) + ts.tv_nsec + UINT64_C(8000000000));
+        const struct c89_dir after = c89_scan(root);
+        CHECK(g_cache_final_complete == 0, "bounded cache: partial cannot claim a completed generation (arm %u)", arm);
+        if (arm < 2) {
+            const size_t expected = arm == 0 ? max : racing_capacity;
+            const int saved = after.nreg == 1 && after.nother == 0 && after.size == (long)(C89_HDR + expected);
+            CHECK(saved, "bounded cache: partial blob must be persisted (arm %u expected=%zu actual_file=%ld)", arm, expected, after.size);
+            CHECK(g_cache_final_partial == 1, "bounded cache: partial final marker missing (arm %u)", arm);
+            if (saved) {
+                char bytes[32];
+                snprintf(bytes, sizeof bytes, "%zu", expected);
+                char *args[] = {(char *)"t_backend_vk", (char *)sdir, (char *)"--cache-bounded-restore", root, bytes, NULL};
+                pid_t pid;
+                int spawned = posix_spawn(&pid, "/proc/self/exe", NULL, NULL, args, environ) == 0;
+                CHECK(spawned && c89_reap(pid) == 0, "bounded cache: separate process did not restore partial blob (arm %u)", arm);
+            }
+        } else {
+            CHECK(c89_same_file(&before, &after), "bounded cache: protected complete blob changed (arm %u)", arm);
+        }
+        nvn_gpu_err e;
+        CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "bounded cache: close: %s", e.why);
+        atomic_store(&g_plc_return_limit, 0);
+        atomic_store(&g_plc_first_size, 0);
+        g_plc_extra = 0;
+        if (arm == 3) CHECK(!rmdir(temp), "bounded cache: remove blocking directory");
+        c89_rm_tree(root);
+    }
+    printf("bounded cache: capture 4 cases, failures=%d\n", g_fail);
+}
+
 #endif
 
 static void c89_midrun_save(const char *sdir) {
@@ -12158,14 +12245,22 @@ int main(int argc, char **argv) {
     if (argc > 5 && !strcmp(argv[2], "--c89-child")) return c89_child_main(argv);   // C89 里被 SIGKILL 的那一局：由 c89_midrun_save 起
     printf("device: %s (%s)\n", g_dev.properties.deviceName, g_dev.driver_name);
 #ifdef S2A_PIPE_CACHE_TAIL_TEST
+    if (argc == 5 && !strcmp(argv[2], "--cache-bounded-restore")) {
+        int rc = cache_bounded_restore(argv[3], strtoull(argv[4], NULL, 10));
+        s2a_vk_device_destroy(&g_dev, 1);
+        return rc;
+    }
     if (argc > 2 && !strcmp(argv[2], "--pipe-cache-tail")) {
         g_desc.host_device = &g_dev;
         g_desc.app_label = "pipe-cache-tail-test";
-        c89_midrun_save(argv[1]);
-        c907_retained_flush(argv[1]);
-        c907_retained_tail(argv[1]);
-        c907_midrun_no_amplify(argv[1]);
-        c907_expired_deadline_dispatches(argv[1]);
+        if (!getenv("S2A_TEST_BOUNDED_CACHE_ONLY")) {
+            c89_midrun_save(argv[1]);
+            c907_retained_flush(argv[1]);
+            c907_retained_tail(argv[1]);
+            c907_midrun_no_amplify(argv[1]);
+            c907_expired_deadline_dispatches(argv[1]);
+        }
+        cache_bounded_test(argv[1]);
         s2a_vk_device_destroy(&g_dev, 1);
         return g_fail ? 1 : 0;
     }
@@ -12887,6 +12982,7 @@ int main(int argc, char **argv) {
     c907_retained_tail(argv[1]);
     c907_midrun_no_amplify(argv[1]);
     c907_expired_deadline_dispatches(argv[1]);
+    cache_bounded_test(argv[1]);
 #endif
 #ifdef S2A_LAND_READBACK_TEST
     test_land_readback(0);
