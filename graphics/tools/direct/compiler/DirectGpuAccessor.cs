@@ -561,6 +561,15 @@ namespace S2A.DirectCompiler
                 Queries.Add(new DirectQuery("Log", "", message, "translator: single viewport, viewport index fixed at 0"));
                 return;
             }
+            // 几何阶段写视口掩码（a[0x3A0]）：直连回放只建 1 个视口，掩码只用来选视口，落在唯一视口上等价于不写。
+            //   Ryujinx 在无视图口数组扩展的宿主（AMD / Intel）上也是丢掉写入、读回 0；不当致命诊断拒掉整条管线
+            //   （12-10 尼尔机械纪元一局 370 条几何着色器被拒，场景大面积不画）。
+            if (message == "Attribute offset 0x3A0 (ViewportMask) is not supported by the host for stage Geometry.")
+            {
+                ViewportMaskDropped++;
+                Queries.Add(new DirectQuery("Log", "", message, "translator: single viewport, viewport mask write dropped"));
+                return;
+            }
             // 顶点 / 曲面 / 几何阶段写 a[0x5C]：Switch 2 的编译器给大量顶点着色器加了这个输出，含义未知，
             //   下一阶段不读、Maxwell 属性表也没有它。翻译器照 Ryujinx 原语义丢掉写入，苹果端 ShaderBake 同样照常出管线；
             //   不当致命诊断拒掉整条管线（12-06 安卓 vivo 一局 445 条顶点着色器被拒，上屏那笔被跳过、整屏黑）。片元阶段不放。
@@ -574,6 +583,8 @@ namespace S2A.DirectCompiler
         }
 
         public int ViewportIndexDropped { get; private set; }
+
+        public int ViewportMaskDropped { get; private set; }
 
         // 文案出自 compat 翻译器 AttributeMap.cs 两处「is not supported by the host」，只认 ViewportIndex 与顶点 / 曲面阶段
         private static bool IsSingleViewportDrop(string message) =>

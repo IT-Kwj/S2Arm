@@ -1,0 +1,130 @@
+# 在 GitHub Actions 上出安卓 APK（fork 自用，不代替仓库的测试流水线）。
+# 环境与 android/docker/Dockerfile 固定版本一致：JDK 17 / SDK 36 / build-tools 36.0.0 /
+# NDK 29.0.14206865 / CMake 3.31.6 / Gradle 9.8.1。
+# 可选：在仓库 Secrets 里放 S2ARM_RELEASE_KEYSTORE（.p12 的 base64）与 S2ARM_RELEASE_PASS（口令），
+# 并在运行参数里选 release，可出正式签名的包（只有与手机上已装包同钥才能原地升级）。
+name: android-apk
+on:
+  push:
+    branches: [ 'fix/**' ]
+  workflow_dispatch:
+    inputs:
+      task:
+        description: 'assembleDebug 或 assembleRelease'
+        required: true
+        default: assembleDebug
+        type: choice
+        options: [assembleDebug, assembleRelease]
+      app_id_suffix:
+        description: '调试包共存后缀（如 .w2；release 不允许）'
+        required: false
+        default: ''
+        type: string
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      ANDROID_HOME: /opt/android-sdk
+      ANDROID_SDK_ROOT: /opt/android-sdk
+      ANDROID_USER_HOME: /home/runner/.android-user
+      JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 运行参数
+        id: p
+        run: |
+          task="${{ inputs.task }}"; [ -z "$task" ] && task=assembleDebug
+          suffix="${{ inputs.app_id_suffix }}"
+          # 推分支触发的自动构建：出可共存的调试包（org.s2arm.android.w2），不动玩家已装版本的数据
+          [ -z "$suffix" ] && [ "${{ github.event_name }}" = "push" ] && suffix=".w2"
+          echo "task=$task" >> "$GITHUB_OUTPUT"
+          echo "suffix=$suffix" >> "$GITHUB_OUTPUT"
+          echo "task=$task suffix=$suffix"
+
+      - name: 工具链（JDK / SDK / NDK / CMake / Gradle）
+        run: |
+          set -euo pipefail
+          mkdir -p "$ANDROID_USER_HOME"
+          sudo apt-get update -q
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+            openjdk-17-jdk-headless python3 curl unzip build-essential perl zip meson ninja-build
+          sudo mkdir -p "$ANDROID_HOME/cmdline-tools"
+          curl -fsSL -o /tmp/clt.zip https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip
+          sudo unzip -q /tmp/clt.zip -d "$ANDROID_HOME/cmdline-tools"
+          sudo mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
+          set +o pipefail
+          yes | sudo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          set -o pipefail
+          sudo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" "build-tools;36.0.0" "ndk;29.0.14206865" "cmake;3.31.6"
+          sudo chmod -R a+rX "$ANDROID_HOME"
+          curl -fsSL -o /tmp/gradle.zip https://services.gradle.org/distributions/gradle-9.8.1-bin.zip
+          sudo unzip -q /tmp/gradle.zip -d /opt
+          sudo ln -sf /opt/gradle-9.8.1/bin/gradle /usr/local/bin/gradle
+          gradle --version > /tmp/gradle-version.txt 2>&1 || true
+          head -3 /tmp/gradle-version.txt || true
+
+      - name: 可选：写入正式签名密钥
+        if: ${{ steps.p.outputs.task == 'assembleRelease' }}
+        env:
+          KEYSTORE_B64: ${{ secrets.S2ARM_RELEASE_KEYSTORE }}
+          KEYSTORE_PASS: ${{ secrets.S2ARM_RELEASE_PASS }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_B64:-}" ] || [ -z "${KEYSTORE_PASS:-}" ]; then
+            echo "::warning title=未配置签名::没有 S2ARM_RELEASE_KEYSTORE/S2ARM_RELEASE_PASS，Gradle 会自生成新钥，签名与手机上的正式包不同、无法覆盖升级"
+            exit 0
+          fi
+          mkdir -p "$ANDROID_USER_HOME"
+          echo "$KEYSTORE_B64" | base64 -d > "$ANDROID_USER_HOME/s2arm-release.p12"
+          printf '%s' "$KEYSTORE_PASS" > "$ANDROID_USER_HOME/s2arm-release.p12.pass"
+          chmod 600 "$ANDROID_USER_HOME/s2arm-release.p12" "$ANDROID_USER_HOME/s2arm-release.p12.pass"
+
+      - name: 构建（codecs → cs/build.sh → openssl → Gradle，game 模式）
+        working-directory: android
+        env:
+          S2A_BUILD_CACHE: ${{ github.workspace }}/build/s2a-cache
+          ANDROID_NDK_HOME: /opt/android-sdk/ndk/29.0.14206865
+          S2ARM_ANDROID_CS_SERVICES: static
+          S2ARM_ANDROID_VK_ENGINE: '1'
+          S2ARM_ANDROID_VK_BACKEND: nvk
+        run: |
+          set -euo pipefail
+          source tools/versions.sh
+          export S2A_ANDROID_BUILD_TOOLS
+          # 能起游戏的构建（docs/安卓新图形层_联合开发.md）：服务层静态链进单库 + game 原生模式 + 编解码静态库
+          bash codecs/build.sh --prepare-sources
+          codecs=$(bash codecs/build.sh | tail -n 3)
+          printf '%s\n' "$codecs"
+          export S2ARM_ANDROID_CODEC_LIBS=$(printf '%s;' $codecs | sed 's/;$//')
+          bash cs/build.sh
+          bash openssl/build.sh
+          # 游戏库要链改写器（钉版 Capstone 5.0.7 / LZ4 4.4.5），构建本身不下载
+          python3 ../runtime/rewriter/prepare_deps.py "$GITHUB_WORKSPACE/build/rewriter-deps"
+          export S2A_REWRITER_DEPS="$GITHUB_WORKSPACE/build/rewriter-deps"
+          extra=()
+          if [ -n "${{ steps.p.outputs.suffix }}" ]; then extra+=("-Ps2arm.testAppIdSuffix=${{ steps.p.outputs.suffix }}"); fi
+          gradle --no-daemon --project-cache-dir "$GITHUB_WORKSPACE/build/android-gradle-project" \
+            :app:${{ steps.p.outputs.task }} -Ps2arm.nativeMode=game "${extra[@]}"
+          if [ "${{ steps.p.outputs.task }}" = "assembleDebug" ]; then apk=app/build/outputs/apk/debug/app-debug.apk;
+          else apk=app/build/outputs/apk/release/app-release.apk; fi
+          python3 verify-apk.py "$apk"
+
+      - name: 收集 APK
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          find android/app/build/outputs/apk -name '*.apk' -exec cp -v {} out/ \;
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: s2arm-apk-${{ steps.p.outputs.task }}${{ steps.p.outputs.suffix }}
+          path: out/*.apk
+          if-no-files-found: error
