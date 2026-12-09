@@ -561,7 +561,8 @@ namespace S2A.DirectCompiler
                 Queries.Add(new DirectQuery("Log", "", message, "translator: single viewport, viewport index fixed at 0"));
                 return;
             }
-            // 几何阶段写视口掩码（a[0x3A0]）：直连回放只建 1 个视口，掩码只用来选视口，落在唯一视口上等价于不写。
+            // 几何阶段写视口掩码（a[0x3A0]）：掩码选这个图元发往哪些视口。直连回放只建 1 个视口，丢掉写入 = 一律发往视口 0；
+            //   掩码不含视口 0 的图元也会画出来（与下一行 Ryujinx 无扩展宿主的行为相同），比整条管线拒掉、整片场景不画近得多。
             //   Ryujinx 在无视图口数组扩展的宿主（AMD / Intel）上也是丢掉写入、读回 0；不当致命诊断拒掉整条管线
             //   （12-10 尼尔机械纪元一局 370 条几何着色器被拒，场景大面积不画）。
             if (message == "Attribute offset 0x3A0 (ViewportMask) is not supported by the host for stage Geometry.")
