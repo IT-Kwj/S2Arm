@@ -1318,6 +1318,8 @@ static struct nvn_gpu_buf_s *tex_stg_take(uint64_t bytes);
 static int tex_stg_give(struct nvn_gpu_buf_s *b);
 static void tex_stg_note_miss(void);
 static void tex_stg_open(void);
+static void tex_stg_spec(const struct s2a_vk_device *dev);
+static void tex_stg_prewarm(void);
 static void tex_stg_drain_locked(void);
 static void tex_batch_flush(struct nvn_gpu_cmd_s *c);
 static void seg_drain(void) {
@@ -3676,6 +3678,7 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     for (int i = 0; i < 5; i++) __atomic_store_n(&g_xb_stat[i], 0, __ATOMIC_RELAXED);
     g.tex_upload_pool = nvn_plat_flag("nvk_tex_upload_pool", 1) != 0;
     tex_stg_open();
+    tex_stg_spec(dev);
     {   // 诊断（nvk_mem_types，缺省 0）：打印显存类型表，判「有没有 HOST_CACHED 的可见类型」——
         // CPU 写映射内存与显卡抢带宽的那条路（见坑记录续 21）要不要改走 cached 暂存，取决于这张表。
         static int mt_on = -1; if (mt_on < 0) mt_on = nvn_plat_flag("nvk_mem_types", 0) != 0;
@@ -3761,6 +3764,7 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     pthread_mutex_unlock(&g_plc_mu);   // 缓存是加速不是前提：里面任何一步失败都落到「不带缓存」，不让 open 失败
     atomic_store_explicit(&g_mirror_uploads, 0, memory_order_release);
     g_open = 1;
+    tex_stg_prewarm();   // 只在这里轻触；不放进首个游戏帧（nvk_stg_pretouch=0 可关闭）
     return rc(NVN_GPU_OK);
 }
 
@@ -11843,6 +11847,7 @@ nvn_gpu_rc nvn_gpu_cmd_begin(const nvn_gpu_cmd_desc *d, nvn_gpu_cmd *out, nvn_gp
     if (failed) return fail(err, NVN_GPU_E_FAILED, "时间线已进入失败终态（恢复只能关会话重开）");
     if (lost) return fail(err, NVN_GPU_E_DEVICE, "设备已丢失");
 
+    tex_stg_tick();   // 空闲 5s 后把高水位暂存缩回低水位（每秒最多看一次）
     const uint64_t segc_t0 = now_ns();
     struct nvn_gpu_cmd_s *c = calloc(1, sizeof *c);
     if (!c) return fail(err, NVN_GPU_E_OOM, "cmd 分配失败");
@@ -12289,6 +12294,25 @@ nvn_gpu_rc nvn_gpu_fence_wait(uint64_t v, uint64_t timeout_ns, nvn_gpu_err *err)
 }
 
 // ---------------------------------------------------------------- 读数 / 测试钩子
+
+// 只读显存预算（VK_EXT_memory_budget）：给暂存预触判断余量；扩展没启用就返回 0，不链结构、不参与淘汰。
+int nvn_gpu_memory_budget(uint64_t *usage, uint64_t *budget) {
+    if (usage) *usage = 0;
+    if (budget) *budget = 0;
+    if (!usage || !budget || !g.phys || !g.dev || !g.dev->memory_budget_enabled) return 0;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT mb;
+    memset(&mb, 0, sizeof mb);
+    mb.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+    VkPhysicalDeviceMemoryProperties2 mp;
+    memset(&mp, 0, sizeof mp);
+    mp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+    mp.pNext = &mb;
+    vkGetPhysicalDeviceMemoryProperties2(g.phys, &mp);
+    uint64_t u = 0, b = 0;
+    for (uint32_t i = 0; i < mp.memoryProperties.memoryHeapCount; i++) { u += mb.heapUsage[i]; b += mb.heapBudget[i]; }
+    *usage = u; *budget = b;
+    return 1;
+}
 
 void nvn_gpu_stats(nvn_gpu_stat_fn fn, void *user, int take) {
     if (!fn || !g_open) return;

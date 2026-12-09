@@ -21,10 +21,14 @@
 
 extern uint64_t nvn_vk_dbg_dq_recs(void);
 extern void nvn_vk_dbg_tex_pool_stat(uint64_t out[8], int reset) __attribute__((weak));
+extern void nvn_vk_dbg_stg_cap(uint64_t high, uint64_t idle) __attribute__((weak));
+extern void nvn_vk_dbg_stg_trim(void) __attribute__((weak));
+extern uint64_t nvn_vk_dbg_stg_bytes(void) __attribute__((weak));
+extern void nvn_vk_dbg_stg_spec(uint64_t out[3]) __attribute__((weak));
 
 static nvn_gpu_err err;
 static int g_dq_mode = 1;
-static int g_tp_flag = 1;
+static int g_tp_flag = 1, g_pretouch;
 static unsigned g_failures = 0;
 static uint64_t g_sig = 0;
 
@@ -46,6 +50,7 @@ void nvn_plat_safepoint(void) {}
 int nvn_plat_flag(const char *n, int d) {
     if (!strcmp(n, "nvk_dq")) return g_dq_mode;
     if (!strcmp(n, "nvk_tex_upload_pool") && g_tp_flag >= 0) return g_tp_flag;
+    if (!strcmp(n, "nvk_stg_pretouch") && g_pretouch >= 0) return g_pretouch;
     return d;
 }
 void nvn_plat_log(int l, const char *c, const char *s) {
@@ -104,19 +109,81 @@ static void check_bucket_pressure(void) {
     printf("bucket pressure rejects=%u failures=%u\n", rejected_buffers, g_failures);
 }
 
+static void check_heap_tiers(struct s2a_vk_device *dev) {
+    static const struct {
+        unsigned heap_gib, high_mib, idle_mib, pre_mib;
+    } tiers[] = {
+        {7, 192, 32, 64},
+        {8, 256, 64, 128},
+        {12, 384, 64, 192},
+    };
+    REQUIRE(nvn_vk_dbg_stg_spec && nvn_vk_dbg_stg_bytes);
+    // 用合成堆容量选择档位，仍由真实驱动分配；关闭预算查询以隔离宿主余量。
+    uint32_t local_heap = dev->memory.memoryHeapCount;
+    for (uint32_t i = 0; i < dev->memory.memoryHeapCount; ++i) {
+        if (dev->memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+            if (local_heap == dev->memory.memoryHeapCount) local_heap = i;
+            dev->memory.memoryHeaps[i].size = 1ull << 30;
+        }
+    }
+    REQUIRE(local_heap < dev->memory.memoryHeapCount);
+    dev->memory_budget_enabled = 0;
+    const nvn_gpu_open_desc od = {.host_device = dev};
+    for (size_t i = 0; i < sizeof tiers / sizeof tiers[0]; ++i) {
+        dev->memory.memoryHeaps[local_heap].size = (uint64_t)tiers[i].heap_gib << 30;
+        GPU(nvn_gpu_open(&od, &err));
+        uint64_t spec[3] = {0};
+        nvn_vk_dbg_stg_spec(spec);
+        const uint64_t prewarm = nvn_vk_dbg_stg_bytes();
+        CHECK(spec[0] == ((uint64_t)tiers[i].high_mib << 20) &&
+              spec[1] == ((uint64_t)tiers[i].idle_mib << 20) &&
+              spec[2] == ((uint64_t)tiers[i].pre_mib << 20) && prewarm == spec[2],
+              "heap tier %u GiB: expected high/idle/prewarmed %u/%u/%u MiB",
+              tiers[i].heap_gib, tiers[i].high_mib, tiers[i].idle_mib, tiers[i].pre_mib);
+        printf("heap tier %u GiB high=%llu idle=%llu target=%llu prewarmed=%llu MiB\n", tiers[i].heap_gib,
+               (unsigned long long)(spec[0] >> 20), (unsigned long long)(spec[1] >> 20),
+               (unsigned long long)(spec[2] >> 20), (unsigned long long)(prewarm >> 20));
+        GPU(nvn_gpu_close(5000000000ull, &err));
+    }
+    printf("heap tiers cases=3 failures=%u\n", g_failures);
+}
+
 int main(int argc, char **argv) {
     REQUIRE(argc >= 2);
-    REQUIRE(!strcmp(argv[1], "default") || !strcmp(argv[1], "0") || !strcmp(argv[1], "1"));
-    g_tp_flag = !strcmp(argv[1], "default") ? -1 : atoi(argv[1]);
+    REQUIRE(!strcmp(argv[1], "default") || !strcmp(argv[1], "0") || !strcmp(argv[1], "1") || !strcmp(argv[1], "pretouch"));
+    g_tp_flag = !strcmp(argv[1], "default") ? -1 : !strcmp(argv[1], "pretouch") ? 1 : atoi(argv[1]);
+    const int pressure = argc == 3 && !strcmp(argv[2], "pressure");
+    g_pretouch = pressure ? 0 : !strcmp(argv[1], "default") ? -1 : !strcmp(argv[1], "pretouch");
     g_dq_mode = 1;
 
     struct s2a_vk_device dev = {0};
     char why[256] = {0};
     REQUIRE(s2a_vk_device_create(&dev, why, sizeof why) == 0);
+    if (argc == 3 && !strcmp(argv[2], "tiers")) {
+        REQUIRE(g_tp_flag == -1 && g_pretouch == -1);
+        check_heap_tiers(&dev);
+        s2a_vk_device_destroy(&dev, 1);
+        return g_failures != 0;
+    }
     nvn_gpu_open_desc od = { .host_device = &dev };
     GPU(nvn_gpu_open(&od, &err));
+    if (nvn_vk_dbg_stg_bytes && nvn_vk_dbg_stg_spec) {
+        uint64_t sp[3] = {0}; nvn_vk_dbg_stg_spec(sp);
+        const uint64_t pre_bytes = nvn_vk_dbg_stg_bytes();
+        printf("prewarm mode=%s bytes=%llu target=%llu\n", pressure ? "pressure" : argv[1],
+               (unsigned long long)pre_bytes, (unsigned long long)sp[2]);
+        if (g_pretouch) {
+            CHECK(sp[2] > 0 && pre_bytes >= sp[2] / 2, "prewarm bytes=%llu pre=%llu",
+                  (unsigned long long)pre_bytes, (unsigned long long)sp[2]);
+            if (nvn_vk_dbg_stg_trim) nvn_vk_dbg_stg_trim();   // 首次上传前推老时钟：预触块一块都不许裁
+            CHECK(nvn_vk_dbg_stg_bytes() == pre_bytes, "prewarm kept before first upload：%llu -> %llu",
+                  (unsigned long long)pre_bytes, (unsigned long long)nvn_vk_dbg_stg_bytes());
+        } else {
+            CHECK(sp[2] == 0 && pre_bytes == 0, "explicit pretouch=0 must leave the arena cold");
+        }
+    }
 
-    if (argc == 3 && !strcmp(argv[2], "pressure")) {
+    if (pressure) {
         check_bucket_pressure();
         GPU(nvn_gpu_close(5000000000ull, &err));
         s2a_vk_device_destroy(&dev, 1);
@@ -302,6 +369,71 @@ int main(int argc, char **argv) {
               (unsigned long long)st3[5], (unsigned long long)st3[6]);
     }
 
+
+    if (g_tp_flag != 0) {
+    // ---- Case 7: 32 x 300 KiB uploads in one segment: exact 512 KiB buckets would miss 32; 16 MiB bump <=2 ----
+    {
+        nvn_gpu_tex_desc td = {0};
+        td.d.target = NVN_TEXTURE_TARGET_2D; td.d.format = NVN_FORMAT_RGBA8;
+        td.d.width = 256; td.d.height = 300; td.d.depth = 1; td.d.levels = 1; td.usage = NVN_GPU_TEX_SAMPLED;
+        nvn_gpu_tex t = NULL; GPU(nvn_gpu_tex_create(&td, &t, &err));
+        const size_t bytes = 256u * 300u * 4u;   // 300 KiB
+        uint8_t *src = calloc(1, bytes); REQUIRE(src);
+        if (nvn_vk_dbg_tex_pool_stat) nvn_vk_dbg_tex_pool_stat(NULL, 1);
+        nvn_gpu_cmd cmd = NULL; GPU(nvn_gpu_cmd_begin(NULL, &cmd, &err));
+        for (int i = 0; i < 32; i++) nvn_gpu_tex_upload(cmd, t, 0, 0, NULL, src, 256u * 4u, bytes);
+        submit_and_wait(cmd);
+        { nvn_gpu_cmd sc = NULL; GPU(nvn_gpu_cmd_begin(NULL, &sc, &err)); submit_and_wait(sc); }
+        uint64_t st7[8] = {0}; if (nvn_vk_dbg_tex_pool_stat) nvn_vk_dbg_tex_pool_stat(st7, 0);
+        CHECK(st7[6] <= 2, "c7 300KiB x32 stg_miss=%llu want <=2 (16MiB bump)", (unsigned long long)st7[6]);
+        free(src); nvn_gpu_tex_release(t);
+    }
+
+    }
+
+    // ---- Case 5: 16 MiB block bump: two 12 MiB uploads in one segment -> >=2 blocks ----
+    {
+        // 先在 c5 前清空预触池，保证统计的是本次两次新块（pretouch 档也跑同一断言）
+        if (nvn_vk_dbg_stg_cap && nvn_vk_dbg_stg_trim) { nvn_vk_dbg_stg_cap(32ull << 20, 1); nvn_vk_dbg_stg_trim(); }
+        nvn_gpu_tex_desc td = {0};
+        td.d.target = NVN_TEXTURE_TARGET_2D; td.d.format = NVN_FORMAT_RGBA8;
+        td.d.width = 1536; td.d.height = 2048; td.d.depth = 1; td.d.levels = 1; td.usage = NVN_GPU_TEX_SAMPLED;
+        nvn_gpu_tex t[4] = {0};
+        for (int i = 0; i < 4; i++) GPU(nvn_gpu_tex_create(&td, &t[i], &err));
+        const size_t bytes = 1536u * 2048u * 4u;
+        uint8_t *src = calloc(1, bytes); REQUIRE(src);
+        if (nvn_vk_dbg_tex_pool_stat) nvn_vk_dbg_tex_pool_stat(NULL, 1);
+        nvn_gpu_cmd cmd = NULL; GPU(nvn_gpu_cmd_begin(NULL, &cmd, &err));
+        for (int i = 0; i < 4; i++) nvn_gpu_tex_upload(cmd, t[i], 0, 0, NULL, src, 1536u * 4u, bytes);
+        submit_and_wait(cmd);
+        { nvn_gpu_cmd sc = NULL; GPU(nvn_gpu_cmd_begin(NULL, &sc, &err)); submit_and_wait(sc); }
+        uint64_t st5[8] = {0}; if (nvn_vk_dbg_tex_pool_stat) nvn_vk_dbg_tex_pool_stat(st5, 0);
+        CHECK(st5[6] >= 2, "c5 16MiB bump stg_miss=%llu want >=2 (4 x 12 MiB in one segment)", (unsigned long long)st5[6]);
+        free(src); for (int i = 0; i < 4; i++) nvn_gpu_tex_release(t[i]);
+    }
+
+    // ---- Case 6: idle trim: 4 x 16 MiB returned, high=64 MiB, trim to 32 MiB ----
+    if (g_tp_flag != 0 && nvn_vk_dbg_stg_cap && nvn_vk_dbg_stg_bytes && nvn_vk_dbg_stg_trim) {
+        nvn_vk_dbg_stg_cap(64ull << 20, 1); nvn_vk_dbg_stg_trim();   // drain prewarm/prior pool
+        nvn_vk_dbg_stg_cap(64ull << 20, 32ull << 20);
+        nvn_gpu_tex_desc td = {0};
+        td.d.target = NVN_TEXTURE_TARGET_2D; td.d.format = NVN_FORMAT_RGBA8;
+        td.d.width = 1536; td.d.height = 2048; td.d.depth = 1; td.d.levels = 1; td.usage = NVN_GPU_TEX_SAMPLED;
+        nvn_gpu_tex t[4] = {0}; const size_t bytes = 1536u * 2048u * 4u;
+        uint8_t *src = calloc(1, bytes); REQUIRE(src);
+        for (int i = 0; i < 4; i++) GPU(nvn_gpu_tex_create(&td, &t[i], &err));
+        { nvn_gpu_cmd cmd = NULL; GPU(nvn_gpu_cmd_begin(NULL, &cmd, &err));
+          for (int i = 0; i < 4; i++) nvn_gpu_tex_upload(cmd, t[i], 0, 0, NULL, src, 1536u * 4u, bytes);
+          submit_and_wait(cmd); }
+        { nvn_gpu_cmd sc = NULL; GPU(nvn_gpu_cmd_begin(NULL, &sc, &err)); submit_and_wait(sc); }
+        const uint64_t before = nvn_vk_dbg_stg_bytes();
+        nvn_vk_dbg_stg_trim();
+        const uint64_t after = nvn_vk_dbg_stg_bytes();
+        CHECK(before >= (48ull << 20) && after <= (32ull << 20), "c6 trim before=%llu after=%llu want 48->32 MiB",
+              (unsigned long long)before, (unsigned long long)after);
+        free(src); for (int i = 0; i < 4; i++) nvn_gpu_tex_release(t[i]);
+    }
+
     // ---- Case 4: Flush boundaries (pass_begin LOAD, blit, cmd_abort) + 32 MiB LRU eviction cap ----
     nvn_gpu_tex_desc rt_td = {0};
     rt_td.d.target = NVN_TEXTURE_TARGET_2D; rt_td.d.format = NVN_FORMAT_RGBA8;
@@ -342,7 +474,9 @@ int main(int argc, char **argv) {
         nvn_gpu_cmd_abort(ab);
     }
 
-    // 32 MiB LRU cap check: 3 concurrent 16 MiB staging allocs in one segment -> >= 1 eviction on finish_cmd
+    // 16 MiB LRU cap check: 3 concurrent 16 MiB staging allocs in one segment -> >= 1 eviction on finish_cmd
+    // 产品按堆分档（lavapipe 可能 192MB+）；夹具显式压到 32MB 核淘汰。
+    if (nvn_vk_dbg_stg_cap) nvn_vk_dbg_stg_cap(16ull << 20, 16ull << 20);
     uint64_t evict_cnt = 0;
     {
         nvn_gpu_tex_desc htd = {0};
@@ -369,14 +503,14 @@ int main(int argc, char **argv) {
         if (nvn_vk_dbg_tex_pool_stat) nvn_vk_dbg_tex_pool_stat(st4, 0);
         evict_cnt = st4[7];
         if (g_tp_flag != 0) {
-            CHECK(evict_cnt >= 1, "c4(on) lru_evict=%llu want >= 1 (48 MiB > 32 MiB cap)",
+            CHECK(evict_cnt >= 1, "c4(on) lru_evict=%llu want >= 1 (48 MiB > 16 MiB cap)",
                   (unsigned long long)evict_cnt);
         }
         free(hsrc);
         nvn_gpu_tex_release(htex);
     }
 
-    printf("tex-upload-pool flag=%s c1_us=%llu c1_recs=%llu c1_full=%llu c1_img=%llu c1_cp=%llu c2_waw=%llu c3_us=%llu c3_hit=%llu c3_miss=%llu c4_evict=%llu cases=4 failures=%u\n",
+    printf("tex-upload-pool flag=%s c1_us=%llu c1_recs=%llu c1_full=%llu c1_img=%llu c1_cp=%llu c2_waw=%llu c3_us=%llu c3_hit=%llu c3_miss=%llu c4_evict=%llu cases=7 failures=%u\n",
            argv[1], (unsigned long long)c1_us, (unsigned long long)c1_recs,
            (unsigned long long)st1[1], (unsigned long long)st1[2], (unsigned long long)st1[3],
            (unsigned long long)st2[4], (unsigned long long)c3_us,
