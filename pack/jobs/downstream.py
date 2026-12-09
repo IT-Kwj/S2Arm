@@ -662,6 +662,14 @@ def release_android_input(record):
         layout.remove_tree(Path(d))
 
 
+def stale_family(pushed, on_phone):
+    """手机 data 目录里要删的旧文件：本次推了 X.data、手机上却有本次不推的 X.data.holes（旧的剔零区段表会被套到新文件上）。
+    只认纯文件名（含 / 的不认，不递归），别的扩展名、存档、本次没推的 .data 一概不动。按文件名排序返回"""
+    push = set(pushed)
+    return sorted(n for n in set(on_phone) if "/" not in n and n not in push
+                  and n.endswith(".data.holes") and n[:-len(".holes")] in push)
+
+
 def install_android(c, serial, record):
     """装到安卓手机：① adb install -r 登记的那份 APK ② 把游戏资源推到 Download/S2X/D2R Mobile/data/（先删手机上这次没有的同类旧文件；同名同大小跳过）
     ③ 先删手机上的旧导入包再推 <out>/android/ ④ 替玩家打开「所有文件访问」（失败只打黄，App 自己会引导授权）⑤ 拉起 App。
@@ -687,15 +695,18 @@ def install_android(c, serial, record):
     if not files:
         raise Failure("解包目录里没有游戏资源（RomFS/data），装不了：重新导出安卓包。", code="package_failed")  # 非玩家句
     ax._adb(adb, serial, "shell", "mkdir", "-p", f"{ANDROID_REMOTE}/data", timeout=60)
-    # 先删手机上这次没有的同类文件（12-09 vivo：10-18 旧导入留下 .data.holes 剔零区段表，这次推完整 .data 不带它，
-    #   App 拿旧区段表套新文件，起局校验「剔零档案长度与区段表不符」直接中止）。只删 DATA_SUFFIXES 一类，存档等别的不碰
+    # 先删手机上与本次清单同族、但本次不推的旧文件（12-09 vivo：10-18 旧导入留下 .data.holes 剔零区段表，这次推完整 .data 不带它，
+    #   App 拿旧区段表套新文件，起局校验「剔零档案长度与区段表不符」直接中止）。删在玩家共享目录里，所以收得很窄：
+    #   只在本次推送的这一个 data 目录、不递归（stale_family 只认纯文件名）；同族 = 本次推了 X.data、手机上多出来的 X.data.holes；
+    #   本次没推的 .data、.build.config、存档、未知扩展名、子目录一律不动。每次删除写一行日志列出文件名
     rc, text = ax._adb(adb, serial, "shell", "ls", "-1", f"{ANDROID_REMOTE}/data", timeout=60)
-    keep = {f.name for f in files}
-    for name in (text.split() if rc == 0 else []):
-        if name.endswith(DATA_SUFFIXES) and name not in keep:
-            rc2, t2 = ax._adb(adb, serial, "shell", "rm", "-f", f"{ANDROID_REMOTE}/data/{name}", timeout=60)
-            if rc2:
-                fail(t2)
+    stale = stale_family([f.name for f in files], text.split() if rc == 0 else [])
+    if stale:
+        print(f"【黄】清掉手机 {ANDROID_REMOTE}/data 里与本次资源同族的旧文件 {len(stale)} 个：{'、'.join(stale)}", file=sys.stderr)  # 非玩家句
+    for name in stale:
+        rc2, t2 = ax._adb(adb, serial, "shell", "rm", "-f", f"{ANDROID_REMOTE}/data/{name}", timeout=60)
+        if rc2:
+            fail(t2)
     for f in files:
         size = f.stat().st_size
         rc, text = ax._adb(adb, serial, "shell", "stat", "-c", "%s", f"{ANDROID_REMOTE}/data/{f.name}", timeout=60)

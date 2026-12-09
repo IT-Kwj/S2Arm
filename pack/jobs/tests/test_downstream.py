@@ -942,13 +942,22 @@ class AndroidInstallTest(unittest.TestCase):
         self.assertEqual(pushed, [".build.config", "b.data", "android"], "大小一样的那份不推；大小不一样的照推")
 
     def test_stale_same_kind_files_on_phone_are_removed_before_push(self):
-        adb = FakeAdb(listing="a.data\nb.data.holes\nold.data\n.build.config\nsave.d2s\n")
-        self.go(adb)
+        adb = FakeAdb(listing="a.data\nb.data.holes\nold.data\nold.data.holes\n.build.config\nsave.d2s\nnotes.txt\nsub/b.data.holes\n")
+        with unittest.mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.go(adb)
         removed = [Path(c[3]).name for c in adb.calls if c[:3] == ["shell", "rm", "-f"]]
-        self.assertEqual(removed, ["b.data.holes", "old.data"], "只删本次没有的 .data / .data.holes / .build.config；本次有的和别的文件不碰")
+        self.assertEqual(removed, ["b.data.holes"], "只删本次推了 b.data 却没推的 b.data.holes；存档 / 未知扩展名 / 本次没推的 old.* / 子目录原样不动")
+        self.assertIn("b.data.holes", err.getvalue(), "删了哪些文件写一行日志")
         first_push = next(i for i, c in enumerate(adb.calls) if c[0] == "push")
         last_rm = max(i for i, c in enumerate(adb.calls) if c[:3] == ["shell", "rm", "-f"])
         self.assertLess(last_rm, first_push, "先清旧的再推")
+
+    def test_nothing_stale_deletes_nothing_and_logs_nothing(self):
+        adb = FakeAdb(listing="a.data\nb.data\n.build.config\nsave.d2s\nfoo.holes\n")
+        with unittest.mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.go(adb)
+        self.assertFalse(any(c[:3] == ["shell", "rm", "-f"] for c in adb.calls), "存档、未知扩展名都在、没有同族旧文件：一个都不删")
+        self.assertNotIn("清掉手机", err.getvalue())
 
     def test_signature_conflict_stops_and_never_uninstalls(self):
         adb = FakeAdb(fail={"install -r"})
