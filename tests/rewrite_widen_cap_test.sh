@@ -18,7 +18,7 @@ $PY - "$T/exefs/main" "$N" <<'EOF'
 import struct, sys
 n = int(sys.argv[2]); code = [0x52800000 | (1280 << 5) | 1] * n + [0xd65f03c0]
 TX = 0x2000; RO, DA = TX, TX + 0x1000
-text = bytearray(TX); struct.pack_into('<II', text, 0, 0x14000040, 0x1000); struct.pack_into('<%dI' % len(code), text, 0x100, *code)
+text = bytearray(TX); struct.pack_into('<II', text, 0, 0x14000040, RO); struct.pack_into('<%dI' % len(code), text, 0x100, *code)
 ro = bytearray(0x1000); EH, EF = 0x100, 0x200
 struct.pack_into('<4sIIIii', ro, 0, b'MOD0', 0, 0, 0, EH, EH + 0x20)
 struct.pack_into('<BBBBiIii', ro, EH, 1, 0x1B, 0x03, 0x3B, (RO + EF) - (RO + EH + 4), 1, 0x100 - (RO + EH), (RO + EF + 0x18) - (RO + EH))
