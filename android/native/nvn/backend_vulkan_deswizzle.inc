@@ -30,7 +30,7 @@ static int deswizzle_open(void) {
     VkComputePipelineCreateInfo pi = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT,
                    .module = g_deswizzle.module, .pName = "main" }, .layout = g_deswizzle.layout };
-    if (vkCreateComputePipelines(g.d, VK_NULL_HANDLE, 1, &pi, NULL, &g_deswizzle.pipe) != VK_SUCCESS) goto bad;
+    if (plc_create_aux_compute(&pi, &g_deswizzle.pipe) != VK_SUCCESS) goto bad;
     return 1;
 bad:
     deswizzle_close(); return 0;

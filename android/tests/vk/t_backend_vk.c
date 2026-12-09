@@ -65,6 +65,7 @@ static int g_xfer_batch_off;       // C210 的逐条拷贝对照
 #ifdef S2A_PIPE_CREATION_FEEDBACK_TEST
 static int g_creation_feedback_off;
 #endif
+static int g_plc_test_game_only;   // C89/C907 逐条校验游戏管线达到阈值的时机
 static int g_plc_flag_off;   // C88：1 = 调试开关 nvk_pipe_cache 读成 0（管线缓存关）
 // C207：两套诊断窗口互不清零。用测试钩子仅启用绘制计时，不影响会话的 GPU 时间戳。
 // g_c207_cap = 1 时 nvn_plat_log 把「近 300 帧」读数里的描述符行存下来（g_c207_win），并核每一行「每笔读数」的每笔描述符条数 / 组数（g_c207_nlog、g_c207_badlog）。
@@ -101,6 +102,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     // 整套用例在 nvk_fbdrop=2（自检档）下跑：视图销毁走快路之后再全表扫一遍，扫到残留（反查表没记到的帧缓冲）就报红，main 末尾核「残留 0」。
     if (!strcmp(name, "nvk_fbdrop") && g_fbdrop_flag != -2) return g_fbdrop_flag >= 0 ? g_fbdrop_flag : 2;   // -2 = 读成生产缺省（C201 核缺省档的行为）
     if (!strcmp(name, "nvk_stg_std") && g_stg_std_flag >= 0) return g_stg_std_flag;
+    if ((!strcmp(name, "nvk_gpu_deswizzle") || !strcmp(name, "nvk_bcdec_prewarm")) && g_plc_test_game_only) return 0;
     if (!strcmp(name, "nvk_pipe_cache") && g_plc_flag_off) return 0;
 #ifdef S2A_PIPE_CREATION_FEEDBACK_TEST
     if (!strcmp(name, "nvk_pipe_creation_feedback") && g_creation_feedback_off) return 0;
@@ -9620,13 +9622,19 @@ static struct c88_run c88_session(const char *sdir, const char *cache_dir) {
     struct c88_run o; memset(&o, 0, sizeof o);
     struct plc_rec b = g_plc_rec;
     g_desc.cache_dir = cache_dir;
+    const uint32_t decode_mask = g_dev.bc_decode_mask;
+    g_dev.bc_decode_mask = 0;   // BC 后台编译由独立夹具覆盖；本例只比对指定管线。
     o.opened = open_backend();
+    g_dev.bc_decode_mask = decode_mask;
     g_desc.cache_dir = NULL;
     if (!o.opened) return o;
     // 会话准备可能创建内部计算管线（如 GPU 解排）；C88 验的是下列三条游戏管线。
     struct plc_rec ready = g_plc_rec;
+    struct c88_run startup = {0};
+    nvn_gpu_stats(c88_stat_cb, &startup, 0);
     c88_make_pipes(sdir);
     nvn_gpu_stats(c88_stat_cb, &o, 0);
+    o.st_made -= startup.st_made;
     nvn_gpu_err e;
     o.closed = OK(nvn_gpu_close(5000000000ull, &e));
     if (!o.closed) printf("C88 close 失败：%d %s\n", e.rc.code, e.why);
@@ -9824,7 +9832,9 @@ static double c89_now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTON
 static int c89_open(const char *dir, int nnew, int first_ms, int every_ms) {
     g_plc_thr_new = nnew; g_plc_thr_first_ms = first_ms; g_plc_thr_every_ms = every_ms;
     g_desc.cache_dir = dir;
+    g_plc_test_game_only = 1;
     int ok = open_backend();
+    g_plc_test_game_only = 0;
     g_desc.cache_dir = NULL;
     g_plc_thr_new = g_plc_thr_first_ms = g_plc_thr_every_ms = -1;
     return ok;

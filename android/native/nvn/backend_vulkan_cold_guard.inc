@@ -47,7 +47,7 @@ static int cold_guard_open(void) {
                       .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = "main"},
             .layout = g.cold_layout,
         };
-        made = vkCreateComputePipelines(g.d, VK_NULL_HANDLE, 1, &pipeline, NULL, &g.cold_pipe);
+        made = plc_create_aux_compute(&pipeline, &g.cold_pipe);
         vkDestroyShaderModule(g.d, module, NULL);
     }
     if (made == VK_SUCCESS) return 1;
