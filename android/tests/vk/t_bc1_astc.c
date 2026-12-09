@@ -11,6 +11,7 @@
 #include "astcenc.h"
 #include "backend_vulkan_bc1_astc_spv.h"
 #include "nvn_bcdec.h"
+#include "nvn_deswizzle.h"
 
 static int bc_timing;
 static unsigned bc_timed_dispatches, bc_missing_dispatches;
@@ -204,8 +205,126 @@ static void transparent_fallback(void) {
     g_dev.bc_decode_mask = old_mask;
 }
 
+static unsigned deswizzle_calls;
+extern int __real_nvn_deswizzle(const nvn_texdesc *, unsigned, unsigned, const void *, void *, size_t);
+int __wrap_nvn_deswizzle(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src, void *dst, size_t pitch) {
+    deswizzle_calls++;
+    return __real_nvn_deswizzle(d, level, layer, src, dst, pitch);
+}
+
+static void plain_snapshot(void) {
+    enum { LEVELS = 3, LAYERS = 2, BYTES = 128 };
+    const unsigned pitch[LEVELS] = {24, 8, 8}, plane[LEVELS] = {48, 8, 8};
+    const nvn_gpu_tex_desc desc = {
+        .d = {.target = NVN_TEXTURE_TARGET_2D_ARRAY, .format = NVN_FORMAT_RGBA_DXT1,
+              .width = 9, .height = 5, .depth = LAYERS, .levels = LEVELS, .samples = 1},
+        .usage = NVN_GPU_TEX_SAMPLED | NVN_GPU_TEX_CPU_UPLOAD,
+    };
+    nvn_gpu_tex tex = NULL;
+    nvn_gpu_err err = {0};
+    const VkBool32 old_bc = g_dev.core_features.textureCompressionBC;
+    const VkBool32 old_astc = g_dev.core_features.textureCompressionASTC_LDR;
+    const uint32_t old_mask = g_dev.bc_decode_mask;
+    g_dev.core_features.textureCompressionBC = VK_FALSE;
+    g_dev.core_features.textureCompressionASTC_LDR = VK_FALSE;
+    g_dev.bc_decode_mask |= 1u << (NVN_FORMAT_RGBA_DXT1 - NVN_FORMAT_RGB_DXT1);
+    CHECK(OK(nvn_gpu_tex_create(&desc, &tex, &err)), "BC1 plain array: %s", err.why);
+    nvn_texlayout layout;
+    nvn_tex_layout(&desc.d, &layout);
+    uint8_t *guest = calloc(1, (size_t)layout.size);
+    nvn_gpu_buf back = make_buf(BYTES, NVN_GPU_MEM_SHARED, NULL);
+    if (!tex || !guest || !back) {
+        CHECK(0, "BC1 plain snapshot allocation");
+        goto done;
+    }
+    uint32_t blocks[BYTES / 4];
+    for (unsigned i = 0; i < BYTES / 8; i++) {
+        blocks[2 * i] = (i & 1) ? 0xf80007e0u : 0x07e0f800u;
+        blocks[2 * i + 1] = (i & 1) ? (0xaaaaaaaa ^ i) & 0xaaaaaaaau : 0xe4e4e4e4u ^ i;
+    }
+    blocks[BYTES / 4 - 2] = 0x12341234u;
+    blocks[BYTES / 4 - 1] = 0xc0000000u;   // 最后一级最后一层的尾块，端点相等且选择码含 3
+    size_t off = 0;
+    for (unsigned l = 0; l < LEVELS; l++) for (unsigned a = 0; a < LAYERS; a++) {
+        CHECK(nvn_swizzle(&desc.d, l, a, (uint8_t *)blocks + off, pitch[l], guest) == 0, "BC1 plain fixture swizzle");
+        off += plane[l];
+    }
+    CHECK(off == BYTES, "BC1 plain fixture byte size");
+    for (unsigned attempt = 0; attempt < 2; attempt++) {
+        nvn_gpu_cmd cmd = begin_cmd();
+        nvn_gpu_tex replacement = NULL;
+        deswizzle_calls = 0;
+        uint64_t plain_bytes = 0;
+        int rc = nvn_gpu_tex_bc1_snapshot(cmd, tex, guest, layout.size, 17, &replacement, &plain_bytes);
+        if (rc == 0) {  // 修前沿普通块线性入口；它会再次 CPU 解排每个子资源。
+            for (unsigned l = 0; l < LEVELS; l++) for (unsigned a = 0; a < LAYERS; a++)
+                CHECK(OK(nvn_gpu_tex_upload_blocklinear(cmd, tex, l, a, &layout, guest, layout.size)),
+                      "BC1 plain baseline block-linear fallback");
+        }
+        CHECK(rc >= 0 && !replacement, "BC1 plain snapshot preserves storage");
+        printf("BC1 plain snapshot attempt=%u deswizzle=%u expected=%u\n", attempt, deswizzle_calls, LEVELS * LAYERS);
+        CHECK(deswizzle_calls == LEVELS * LAYERS, "BC1 plain snapshot decodes each subresource once");
+        if (rc > 0) CHECK(plain_bytes == BYTES, "BC1 plain snapshot keeps tight byte accounting");
+        if (replacement) nvn_gpu_tex_release(replacement);
+        if (!attempt) {
+            nvn_gpu_cmd_abort(cmd);
+            continue;
+        }
+        off = 0;
+        for (unsigned l = 0; l < LEVELS; l++) for (unsigned a = 0; a < LAYERS; a++) {
+            nvn_gpu_copy_tex_buf(cmd, tex, l, a, NULL, back, off, pitch[l], plane[l]);
+            off += plane[l];
+        }
+        const int ok = OK(nvn_gpu_cmd_commit(cmd, 4, on_done, NULL, &err)) &&
+                       OK(nvn_gpu_fence_wait(4, S2A_TEST_FENCE_NS, &err));
+        CHECK(ok, "BC1 plain snapshot re-record submit: %s", err.why);
+        if (ok) CHECK(!memcmp(buf_cpu(back), blocks, BYTES), "BC1 plain snapshot preserves all mip/layer compressed bytes");
+    }
+done:
+    if (back) nvn_gpu_buf_release(back, NULL, NULL);
+    free(guest);
+    if (tex) nvn_gpu_tex_release(tex);
+    g_dev.bc_decode_mask = old_mask;
+    g_dev.core_features.textureCompressionBC = old_bc;
+    g_dev.core_features.textureCompressionASTC_LDR = old_astc;
+}
+
+extern int bc1_fixture_pack(uint8_t *, const uint8_t *, uint64_t, uint64_t, uint64_t, int);
+
+static void check_bc1_pack(void) {
+    enum { ROW = 24, STRIDE = 31, ROWS = 2 };
+    uint32_t blocks[ROWS][ROW / 4] = {
+        {0x07e0f800, 0xffffffff, 0xf80007e0, 0xaaaaaaaa, 0x12341234, 0x55555555},
+        {0x001f07e0, 0xe4e4e4e4, 0x07e007e0, 0, 0x12341234, 0x80000000},
+    };
+    uint8_t source[1 + STRIDE * (ROWS - 1) + ROW];
+    uint8_t output[ROWS * ROW + 1];
+    memset(source, 0xff, sizeof source);
+    for (unsigned y = 0; y < ROWS; y++) memcpy(source + 1 + y * STRIDE, blocks[y], ROW);
+    memset(output, 0x5a, sizeof output);
+    CHECK(bc1_fixture_pack(output, source + 1, ROW, ROWS, STRIDE, 1),
+          "BC1 direct pack accepts four-color and three-color-without-selector-3 blocks");
+    CHECK(!memcmp(output, blocks, sizeof blocks) && output[sizeof blocks] == 0x5a,
+          "BC1 direct pack preserves validated bytes and skips source padding");
+
+    blocks[ROWS - 1][ROW / 4 - 1] = 0xc0000000u;
+    memcpy(source + 1 + STRIDE, blocks[ROWS - 1], ROW);
+    CHECK(!bc1_fixture_pack(output, source + 1, ROW, ROWS, STRIDE, 1),
+          "BC1 direct pack rejects transparent tail");
+    // 白盒哨兵故意让同一输入不能通过检查，证明已验入口只拷贝。生产快照不会把这种块标成已验。
+    CHECK(bc1_fixture_pack(output, source + 1, ROW, ROWS, STRIDE, 0),
+          "BC1 checked pack must not classify again");
+    CHECK(!memcmp(output, blocks, sizeof blocks) && output[sizeof blocks] == 0x5a,
+          "BC1 checked pack preserves supplied bytes");
+}
+
 int main(int argc, char **argv) {
     if (argc != 1 && argc != 2) return 2;
+    check_bc1_pack();
+    if (argc == 2 && !strcmp(argv[1], "--pack-only")) {
+        printf("BC1 CPU pack failures=%d\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
     char why[256];
     if (s2a_vk_device_create(&g_dev, why, sizeof why)) {
         fprintf(stderr, "BC1 ASTC fixture device: %s\n", why);
@@ -263,6 +382,7 @@ int main(int argc, char **argv) {
     CHECK(*(const uint32_t *)data == 1, "BC1 transparent block must mark the texture for RGBA8");
 
     transparent_fallback();
+    plain_snapshot();
 
     nvn_gpu_buf_release(out, NULL, NULL);
     nvn_gpu_buf_release(in, NULL, NULL);

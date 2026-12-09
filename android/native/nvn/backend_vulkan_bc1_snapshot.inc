@@ -17,10 +17,11 @@ static int bc1_snapshot_eligible(const struct nvn_gpu_tex_s *t) {
 
 // 收齐各级各层的同一份 CPU 快照，再决定存储格式；透明块检测与后续上传使用完全相同的字节。
 int nvn_gpu_tex_bc1_snapshot(nvn_gpu_cmd ch, nvn_gpu_tex tex, const void *src, uint64_t size,
-                             uint64_t serial, nvn_gpu_tex *replacement) {
+                             uint64_t serial, nvn_gpu_tex *replacement, uint64_t *plain_bytes) {
     struct nvn_gpu_cmd_s *c = ch;
     struct nvn_gpu_tex_s *t = tex;
     *replacement = NULL;
+    *plain_bytes = 0;
     if (!c || !t || !src || c->in_pass || !bc1_snapshot_eligible(t)) return 0;
     if (!nvn_tex_layout || !nvn_deswizzle) return 0;
     nvn_texlayout layout;
@@ -59,10 +60,7 @@ int nvn_gpu_tex_bc1_snapshot(nvn_gpu_cmd ch, nvn_gpu_tex tex, const void *src, u
         nvn_plat_log(NVN_PLAT_LOG_INFO, "bc-upload", line);
     }
     opaque = opaque && bc1_astc_supported(&g.dev->core_features);
-    if (!opaque && !bc1_astc_image(t)) {
-        free(snapshot);
-        return 0;   // 当前布局已经正确，沿用普通传输
-    }
+    const int reuse_plain = !opaque && !bc1_astc_image(t);
     if (!rc_is(c->sticky, NVN_GPU_OK)) {
         free(snapshot);
         return -1;
@@ -82,10 +80,15 @@ int nvn_gpu_tex_bc1_snapshot(nvn_gpu_cmd ch, nvn_gpu_tex tex, const void *src, u
             return 0;
         }
     }
+    if (reuse_plain) {   // 复用已经解排的完整快照，沿用普通上传与前置传输的顺序
+        if (c->wb_active) xfer_batch_flush(c);
+        if (c->tb_active) tex_batch_flush(c);
+    }
     for (uint32_t l = 0; l < t->levels && rc_is(c->sticky, NVN_GPU_OK); l++) {
         const struct span s = level[l];
         for (uint32_t layer = 0; layer < t->layers && rc_is(c->sticky, NVN_GPU_OK); layer++)
-            bc_upload(c, target, l, layer, NULL, snapshot + s.offset + (uint64_t)layer * s.plane, s.row, s.plane);
+            bc_upload_impl(c, target, l, layer, NULL, snapshot + s.offset + (uint64_t)layer * s.plane,
+                           s.row, s.plane, opaque);
     }
     free(snapshot);
     if (!rc_is(c->sticky, NVN_GPU_OK)) {
@@ -93,6 +96,7 @@ int nvn_gpu_tex_bc1_snapshot(nvn_gpu_cmd ch, nvn_gpu_tex tex, const void *src, u
         return -1;
     }
     if (target != t) *replacement = target;
+    if (reuse_plain) *plain_bytes = total;
     return 1;
 }
 
