@@ -871,8 +871,8 @@ class AndroidBuildTest(unittest.TestCase):
 
 class FakeAdb:
     """adb 的替身：按命令记调用顺序；stat 返回给定的大小；push 可指定哪一次失败"""
-    def __init__(self, sizes=None, fail=(), text=""):
-        self.calls, self.sizes, self.fail, self.text = [], sizes or {}, set(fail), text
+    def __init__(self, sizes=None, fail=(), text="", listing=""):
+        self.calls, self.sizes, self.fail, self.text, self.listing = [], sizes or {}, set(fail), text, listing
 
     def __call__(self, adb, serial, *args, timeout=600):
         args = [str(a) for a in args]
@@ -883,6 +883,8 @@ class FakeAdb:
         if args[:2] == ["shell", "stat"]:
             path = args[-1]
             return (0, str(self.sizes[path])) if path in self.sizes else (1, "")
+        if args[:2] == ["shell", "ls"]:
+            return 0, self.listing
         return 0, "ok"
 
 
@@ -938,6 +940,15 @@ class AndroidInstallTest(unittest.TestCase):
         self.go(adb)
         pushed = [Path(c[1]).name for c in adb.calls if c[0] == "push"]
         self.assertEqual(pushed, [".build.config", "b.data", "android"], "大小一样的那份不推；大小不一样的照推")
+
+    def test_stale_same_kind_files_on_phone_are_removed_before_push(self):
+        adb = FakeAdb(listing="a.data\nb.data.holes\nold.data\n.build.config\nsave.d2s\n")
+        self.go(adb)
+        removed = [Path(c[3]).name for c in adb.calls if c[:3] == ["shell", "rm", "-f"]]
+        self.assertEqual(removed, ["b.data.holes", "old.data"], "只删本次没有的 .data / .data.holes / .build.config；本次有的和别的文件不碰")
+        first_push = next(i for i, c in enumerate(adb.calls) if c[0] == "push")
+        last_rm = max(i for i, c in enumerate(adb.calls) if c[:3] == ["shell", "rm", "-f"])
+        self.assertLess(last_rm, first_push, "先清旧的再推")
 
     def test_signature_conflict_stops_and_never_uninstalls(self):
         adb = FakeAdb(fail={"install -r"})

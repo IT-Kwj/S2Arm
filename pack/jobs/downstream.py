@@ -663,7 +663,7 @@ def release_android_input(record):
 
 
 def install_android(c, serial, record):
-    """装到安卓手机：① adb install -r 登记的那份 APK ② 把游戏资源推到 Download/S2X/D2R Mobile/data/（同名同大小跳过）
+    """装到安卓手机：① adb install -r 登记的那份 APK ② 把游戏资源推到 Download/S2X/D2R Mobile/data/（先删手机上这次没有的同类旧文件；同名同大小跳过）
     ③ 先删手机上的旧导入包再推 <out>/android/ ④ 替玩家打开「所有文件访问」（失败只打黄，App 自己会引导授权）⑤ 拉起 App。
     APK 报 INSTALL_FAILED_UPDATE_INCOMPATIBLE（手机上装着同包名、别人签的版本）：记具名失败停下，绝不自动卸载——存档在 App 里，卸载就没了"""
     import android_export as ax
@@ -687,6 +687,15 @@ def install_android(c, serial, record):
     if not files:
         raise Failure("解包目录里没有游戏资源（RomFS/data），装不了：重新导出安卓包。", code="package_failed")  # 非玩家句
     ax._adb(adb, serial, "shell", "mkdir", "-p", f"{ANDROID_REMOTE}/data", timeout=60)
+    # 先删手机上这次没有的同类文件（12-09 vivo：10-18 旧导入留下 .data.holes 剔零区段表，这次推完整 .data 不带它，
+    #   App 拿旧区段表套新文件，起局校验「剔零档案长度与区段表不符」直接中止）。只删 DATA_SUFFIXES 一类，存档等别的不碰
+    rc, text = ax._adb(adb, serial, "shell", "ls", "-1", f"{ANDROID_REMOTE}/data", timeout=60)
+    keep = {f.name for f in files}
+    for name in (text.split() if rc == 0 else []):
+        if name.endswith(DATA_SUFFIXES) and name not in keep:
+            rc2, t2 = ax._adb(adb, serial, "shell", "rm", "-f", f"{ANDROID_REMOTE}/data/{name}", timeout=60)
+            if rc2:
+                fail(t2)
     for f in files:
         size = f.stat().st_size
         rc, text = ax._adb(adb, serial, "shell", "stat", "-c", "%s", f"{ANDROID_REMOTE}/data/{f.name}", timeout=60)
