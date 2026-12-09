@@ -49,6 +49,7 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateGraphicsPipelines(VkDevice dev, Vk
 #define GPU(x) REQUIRE(nvn_gpu_ok(x))
 #define CHECK(x, msg) do { checks++; if (!(x)) { failures++; fprintf(stderr, "FAIL %s\n", msg); } } while (0)
 
+int nvn_gpu_clear_att_image(nvn_gpu_cmd, nvn_gpu_view, uint32_t, const void *, float, uint32_t);   // 通道外清（backend_vulkan.c，头文件未声明）
 int nvn_vk_depth_latez_needed(nvn_gpu_cmd, nvn_gpu_shader, const ds_st *, const poly_st *,
                               unsigned) __attribute__((weak));
 
@@ -274,6 +275,14 @@ int main(int argc, char **argv) {
     nvn_gpu_clear_rect(c, &whole);
     nvn_gpu_pass_end(c);
     expect(c, d0, 32, &pd_read, 0, "whole in-pass depth clear removes mark");
+    submit(c);
+    // 通道外清（纯清零通道改走 vkCmdClearDepthStencilImage）：只清模板不撤标记，清深度撤标记
+    c = command();
+    paint(c, d0, writer_pipe);
+    CHECK(nvn_gpu_clear_att_image(c, d0, VK_IMAGE_ASPECT_STENCIL_BIT, NULL, 1.0f, 0), "outside stencil clear accepted");
+    expect(c, d0, 32, &pd_read, 1, "outside stencil-only clear keeps mark");
+    CHECK(nvn_gpu_clear_att_image(c, d0, VK_IMAGE_ASPECT_DEPTH_BIT, NULL, 1.0f, 0), "outside depth clear accepted");
+    expect(c, d0, 32, &pd_read, 0, "outside depth clear removes mark");
     submit(c);
 
     nvn_gpu_buf_release(readback, NULL, NULL);
