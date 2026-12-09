@@ -49,7 +49,7 @@ include tools/pathfix.mk
 ifeq ($(S2A_UNAME),Darwin)
 override CFLAGS += $(call s2a_pathfix,$(CURDIR))
 # 单测程序（全在 $(BUILD)/tests/ 下）再加 S2A_TESTLINK；产品链接不带（见 tools/pathfix.mk）
-$(BUILD)/tests/%: override CFLAGS += $(S2A_TESTLINK)
+$(BUILD)/tests/%: CFLAGS += $(S2A_TESTLINK)
 endif
 HOST_SRCS :=
 HOST_LIBS :=
