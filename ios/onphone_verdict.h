@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 S2Arm contributors
+// 手机出包的段结论行与降级提示（ios/onphone_verdict.m）：每段结束都经这里出一行结论进 pack.log / host.log，判断只在这一处。
+//   纯 Foundation，不碰界面与编排状态：Mac 单测 tests/onphone_loud_test.py 直接编它、经 ctypes 核。
+#pragma once
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// 段结论行。stage = 段名（ST[].key / Python 段名）；json = 该段交回的结论（UTF-8 JSON）：
+//   {"items": [[名, 数] 或 [名, 数, 总数], …], "flags": [文字, …], "zero_why": 文字}
+//   items[0] 是主要产物：它的数为 0 → 「【黄】段 <段> 零产出：<名> <数>[/<总数>]——<zero_why>」（zero_why 空写「段没交代为什么是 0」）；
+//   否则 → 「【结论】段 <段>：<名> <数>[/<总数>]、…、<flags>…」。json 读不出 / 没有 items → 「【黄】段 <段> 没交结论（结果里没有 verdict）」。
+//   返回写出的字节数（不含 NUL，按 cap 截断）。
+int s2a_opp_verdict(const char *stage, const char *json, char *out, size_t cap);
+
+// 完成页降级黄条：fmt = 字符串表 onphonePack.note.noPrecompile（一处 %s）；reason = 降级原因（具名、取自报错原文首行）。
+//   reason 空 / NULL → out 置空、返回 0（正常出库不显示）；否则返回写出的字节数。
+int s2a_opp_degrade_note(const char *fmt, const char *reason, char *out, size_t cap);
+
+// 段 7 段内进度：进度文件一行的计数器名 + 已完成 / 总数 → 段内比例（按各计数器的实测时间占比拼成一条随时间走的）；不是段 7 出库的计数器 → -1。
+//   keys 非空且这一行是「翻译与收尾」计数器：*keys = 它的总数（本单着色器数，段 7 先验用）
+double s2a_opp_s7_frac(const char *phase, long done, long total, long *keys);
+
+// 预计还要多少秒：n 段，prior[i] = 第 i 段先验秒数，done[i] = 已完成 / 跳过；cur = 当前段、frac 段内比例、cur_elapsed 本段已跑秒数。
+//   当前段段内比例 ≥ 2% 且已跑 ≥ 20 秒：按实时速度推（已跑 × (1 − 比例) / 比例），*rated = 1；否则先验减已跑（至少留先验一成），*rated = 0。
+//   后面没开始的段加先验。总进度 = 已用 / (已用 + 本值)：按时间算，不按固定权重
+double s2a_opp_eta(int n, const double *prior, const int *done, int cur, double frac, double cur_elapsed, int *rated);
+
+#ifdef __cplusplus
+}
+#endif

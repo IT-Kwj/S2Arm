@@ -100,15 +100,36 @@ namespace S2A.Dsh
             try
             {
                 if (!PackOut) foreach (var n in OutNames(key)) { try { File.Delete(Path.Combine(outDir, n)); } catch { } }   // 这次出的就是留下的（离线链部分重建先删这些键的产物）
+                long a0 = GC.GetAllocatedBytesForCurrentThread(), ap = a0;
                 var (j, c1) = c.JobFor(stage, code, ctl);
+                ap = AllocProbe.Add("JobFor", ap);
                 j["bindless_uniform_handles"] = bindlessUniformHandles;
                 c.TranslateFirst(j);
+                ap = AllocProbe.Add("TranslateFirst（含翻译器）", ap);
                 c.Finish(j, c1);
+                AllocProbe.Add("Finish 合计", ap);
+                AllocProbe.Add("整键 Compile", a0);
                 // #1429 验收：本键各次翻译里 #1414 规则保留下来的定义数（每线程计数，本线程刚翻完本键），随产物进出库缓存，dsh_batch 汇总行「ast mem order kept」读它
                 if (PackFiles != null) PackFiles[key + AstMemKept] = Ryujinx.Graphics.Shader.StructuredIr.AstMemoryOrderStats.Take().ToString(System.Globalization.CultureInfo.InvariantCulture);
                 return c.Written;
             }
             finally { XIo.Mem = mem0; }
+        }
+
+        /// <summary>翻译各步的托管分配（12-09 出包分堆档大对象堆 OOM 定位：每键托管分配 p50 32 MB、最大 651 MB，要知道是哪一步分的）。
+        ///   按步累计「本线程分配字节」的总和 / 单次最大 / 次数；Report 给出包汇总行。只读计数，不改翻译</summary>
+        internal static class AllocProbe
+        {
+            static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long[]> s_b = new(StringComparer.Ordinal);
+            /// <summary>记一步：从 a0 到此刻本线程分配的字节；返回此刻读数（下一步的起点）</summary>
+            public static long Add(string step, long a0)
+            {
+                long now = GC.GetAllocatedBytesForCurrentThread(), d = now - a0; var b = s_b.GetOrAdd(step, _ => new long[3]);
+                System.Threading.Interlocked.Add(ref b[0], d); System.Threading.Interlocked.Increment(ref b[2]);
+                for (long m = System.Threading.Volatile.Read(ref b[1]); d > m && System.Threading.Interlocked.CompareExchange(ref b[1], d, m) != m; m = System.Threading.Volatile.Read(ref b[1])) { }
+                return now;
+            }
+            public static string Report() => string.Join("；", s_b.OrderByDescending(x => x.Value[0]).Select(x => $"{x.Key} 合计 {x.Value[0] >> 20} MB / 单次最大 {x.Value[1] >> 20} MB / {x.Value[2]} 次"));
         }
 
         public static IEnumerable<string> OutNames(string key)
@@ -132,8 +153,9 @@ namespace S2A.Dsh
             var main = XlateMain();
             ThreadCapture.Begin();
             int rc; string err;
+            long a0 = GC.GetAllocatedBytesForCurrentThread();
             try { rc = main(new[] { jobPath, outDir }); }
-            finally { ThreadCapture.End(out _, out err); }
+            finally { ThreadCapture.End(out _, out err); AllocProbe.Add("翻译器", a0); }
             return (rc, err);
         }
 
@@ -366,14 +388,22 @@ namespace S2A.Dsh
             // 直连三条链交 SPIRV-Cross 都过这里（顶点 / 片元 / 计算 / 几何）与下面的 TessMsl（曲面）：先加固（NxgalSpvCross.Harden，#1204 T1），同通用路径 xc_shader1
             string Msl(string spvPath, string status = "MSL failed", string resKey = null)   // resKey：资源表取别的键的（直通几何只算副作用的核 .side.spv 与本键同一份存储缓冲表）
             {
+                long a0 = GC.GetAllocatedBytesForCurrentThread();
                 var s = Xc.Msl(NxgalSpvCross.Harden(XIo.ReadAllBytes(spvPath)), out var e);
+                a0 = AllocProbe.Add("SPIRV-Cross", a0);
                 if (s == null) throw new DshError(status, Sl(e ?? "", 0, 160));
                 s = GatherOffsets(s);   // 四偏移 gather 拆成四次常量偏移（见 GatherOffsets）
+                a0 = AllocProbe.Add("MSL 改写·GatherOffsets", a0);
                 s = PoolArrays(s);   // 追不到槽的句柄读宿主的池表（见 PoolArrays）
+                a0 = AllocProbe.Add("MSL 改写·PoolArrays", a0);
                 s = MulExtended(s);   // 标量宽乘法离开 optnone 模板（见 MulExtended）
+                a0 = AllocProbe.Add("MSL 改写·MulExtended", a0);
                 s = WideLoads(s);   // 同一只读存储缓冲的相邻字一次读（见 WideLoads）
+                a0 = AllocProbe.Add("MSL 改写·WideLoads", a0);
                 string resPath = Path.Combine(Path.GetDirectoryName(spvPath) ?? "", (resKey ?? Path.GetFileNameWithoutExtension(spvPath)) + ".res.json");
-                return XIo.Exists(resPath) ? PoolNoInline(s, JsonNode.Parse(XIo.ReadAllText(resPath)) as JsonObject) : s;
+                var r = XIo.Exists(resPath) ? PoolNoInline(s, JsonNode.Parse(XIo.ReadAllText(resPath)) as JsonObject) : s;
+                AllocProbe.Add("MSL 改写·PoolNoInline", a0);
+                return r;
             }
 
             void Save(string name, string text)
@@ -391,7 +421,7 @@ namespace S2A.Dsh
             // ---- finish ----
             public void Finish(JsonObject j, byte[] c1)
             {
-                string stage = (string)j["stage"];
+                string stage = (string)j["stage"]; long ap = GC.GetAllocatedBytesForCurrentThread();
                 if (j["mesh_stage"] is JsonObject mo) { MeshFinish(j, c1, MeshInfo.FromJson(mo)); return; }
                 if (stage == "hs" || stage == "ds") { TessFinish(j, c1); return; }
                 if (stage == "gs")
@@ -409,7 +439,9 @@ namespace S2A.Dsh
                     catch (Exception e) when (e is ArgumentException || e is FormatException || e is InvalidOperationException) { throw new DshError("geometry failed", Sl(e.Message, 0, 160)); }
                 }
                 if (stage == "vs") SpvSingleLane(Spv);
+                ap = AllocProbe.Add("收尾·SpvSingleLane", ap);
                 string src = Msl(Spv);
+                ap = AllocProbe.Add("收尾·Msl 合计", ap);
                 if (stage == "vs")
                 {
                     var extra = new PyDict();
@@ -424,6 +456,7 @@ namespace S2A.Dsh
                     }
                 }
                 src = Precise(src);
+                ap = AllocProbe.Add("收尾·Precise（含顶点整数输入重翻）", ap);
                 int tensorMma = stage == "cs" ? j["tensor_mma_count"]?.GetValue<int>() ?? 0 : 0;
                 if (tensorMma > 0)
                 {
@@ -433,18 +466,25 @@ namespace S2A.Dsh
                 if (tensorMma > 0) src = DshTensor.Lower(src);
                 uint spill = 0;   // 共享内存超过 32 KB 的计算核：最大的数组挪到设备缓冲（同 dmsh_build.py spill_fix，在 fs_lb 之前）
                 if (stage == "cs") (src, spill) = NxgalSpvCross.SpillFix(src, SPILL_SLOT);
+                ap = AllocProbe.Add("收尾·Tensor/SpillFix", ap);
                 if (stage == "ps" && j["atlas_mask_gradient_samples"] is JsonValue maskCount && maskCount.TryGetValue<int>(out int count))
                     src = AtlasMaskGradients(src, count);
                 if (stage == "ps") src = FsUvx(src);   // 宽屏 16:9 采样换算，在整数输出入口复制 main0 之前（同 dmsh_build.py）
+                ap = AllocProbe.Add("收尾·AtlasMask/FsUvx", ap);
                 if (stage == "ps" || stage == "cs") src = FsLb(src);   // #800 采样器偏置进主体，在整数输出入口复制前
+                ap = AllocProbe.Add("收尾·FsLb", ap);
                 var first = new List<(string Name, long Word, long Value)>();
                 if (stage == "cs") (src, first) = FirstStore(src, j["local"] as JsonArray);   // 只有第一个调用做的存储挪给宿主（见 FirstStore）
                 if (stage == "cs") src = MaxThreads(src, j["local"] as JsonArray);   // 线程组大的计算核声明线程数上限（见 MaxThreads）
+                ap = AllocProbe.Add("收尾·FirstStore/MaxThreads", ap);
                 string colorAnalysis = src;
                 if (stage == "ps") src = NxgalSpvCross.ColorRound(src);
+                ap = AllocProbe.Add("收尾·ColorRound", ap);
                 var pad = new List<object>();
                 if (stage == "vs") src = VsLayer(VsInit(src));
+                ap = AllocProbe.Add("收尾·VsLayer/VsInit", ap);
                 if (stage == "vs" && T.Pairs.TryGetValue(Key, out var ps) && ps.Count > 0) { var (s2, miss) = VsPadCore(Out, ps, src, T.PsInputs); src = s2; foreach (var x in miss) pad.Add(x); }
+                ap = AllocProbe.Add("收尾·VsPadCore", ap);
                 string full = src, plain = null; PyDict lay = null;   // plain：不带层入口 / 整数输出入口的那份（出包成批合编时带不上就退回它，dmsh_build.py unity_flush）
                 if (stage == "vs")
                 {
@@ -456,18 +496,23 @@ namespace S2A.Dsh
                     (full, lay) = VsLayerEntry(full);
                     full = VsPush(full);
                 }
+                ap = AllocProbe.Add("收尾·VsDepth/GeoCapture/VsTf/VsPush/VsLayerEntry", ap);
                 // 片元：Alpha 测试与多重采样关的可选函数常量（FsAlphaMs，族 34 / 37）进库里的主入口；src 不带它（反射、可读瓦片 _bf、输出类型 _ft 照旧读 src）
                 string srcx = stage == "ps" ? FsFout(FsAlphaMs(src)) : src;
                 if (stage == "ps") full = srcx;
                 bool fout = srcx.Contains(FOUT_MARK, StringComparison.Ordinal);   // 输出类型由常量选（FsFout）：不再另出整数输出入口 main0_u / 输出类型变体 _ft
                 var (fu, uMask) = stage == "ps" && !fout ? FsUint(srcx, colorAnalysis) : (null, 0u);
                 if (fu != null) { plain = srcx; full = fu; }
+                ap = AllocProbe.Add("收尾·FsFout/FsAlphaMs/FsUint", ap);
                 var res = JsonNode.Parse(XIo.ReadAllText(Path.Combine(W, Key + ".res.json"))).AsObject();
                 full = DshFlat.GiantFix(full).Item1;   // 巨型着色器的尾部阶梯压平（同 dmsh_build.py giant_fix）
+                ap = AllocProbe.Add("收尾·res 读 + GiantFix", ap);
                 Save(Key + "_b.metal", full);
                 if (PackOut && (lay != null || fu != null)) Save(Key + "_b.plain.metal", DshFlat.GiantFix(plain).Item1);   // 出包（dsh_batch）才写
+                ap = AllocProbe.Add("收尾·Save _b / plain", ap);
                 var entry = Search(@"(vertex|fragment|kernel)\s+\S+\s+(\w+)\s*\(", src);
                 var dr = DrvReads(src);
+                ap = AllocProbe.Add("收尾·Search/DrvReads", ap);
                 var notes = new List<object>(); foreach (var n in res["notes"].AsArray()) notes.Add((string)n);
                 if (j["no_facts"] != null) notes.Add("not in the answer table, queries use defaults");
                 if ((stage == "ps" || stage == "cs") && HelperSamples(src)) notes.Add("sampler LOD bias / reduction not applied: a sample outside main0 (helper function)");
@@ -483,7 +528,9 @@ namespace S2A.Dsh
                 refl["c1"] = Convert.ToHexStringLower(c1); refl["notes"] = notes; refl["drv_reads"] = dr; refl["drv_unfillable"] = Unfillable(dr);
                 var binds = Reflect(stage, src, res);
                 refl["bindings"] = binds;
+                ap = AllocProbe.Add("收尾·Reflect", ap);
                 if (stage == "ps") refl["tex_color_only"] = DshTaint.ColorOnlyTex(colorAnalysis, JsonNode.Parse(Dumps(binds)).AsArray()).Cast<object>().ToList();   // 采样结果只进颜色 RGB 的贴图槽（Taint.cs；宿主只画深度的遍里读本遍深度不拷）
+                ap = AllocProbe.Add("收尾·ColorOnlyTex", ap);
                 if (first.Count > 0)   // 宿主在派发前按序写这些字（上游参考实现（MIT）反射 first_store：reg = 存储缓冲槽，即该成员 sbuf 绑定的 index）
                     refl["first_store"] = first.Select(f => (object)new PyDict { ["reg"] = binds.OfType<PyDict>().FirstOrDefault(b => (string)b["msl_name"] == f.Name && (string)b["kind"] == "sbuf")?["index"]
                         ?? throw new DshError("reflection failed", "first-invocation store to " + f.Name + ", which is no storage buffer binding"), ["word"] = f.Word, ["value"] = f.Value }).ToList();
@@ -506,8 +553,11 @@ namespace S2A.Dsh
                 if (res["cbuf_use"] is JsonNode cu) refl["cbuf_use"] = (string)cu;   // 宽屏：每个常量寄存器读哪些 vec4（同 dmsh_build.py，宿主交给 s2a_widen_shader）
                 foreach (var field in ScaleMetadata(res)) refl[field.Key] = field.Value;
                 SaveJson(Key + "_b.json", refl);
+                ap = AllocProbe.Add("收尾·反射其余 + SaveJson", ap);
                 if (PackOut && stage == "vs") VinFinish(full);   // 同 dmsh_build.py finish：vin_finish(key, open(msl).read(), refl)，msl 此时 = 写出的 _b.metal（全部入口、压平后）
+                ap = AllocProbe.Add("收尾·VinFinish", ap);
                 if (PackOut && stage == "ps") { if (!fout) FtFinish(src, refl); BfFinish(src, refl); }   // 同 fetch_finish(key, src, refl)：src = color_round 之后、未接 main0_u（fs_uint 只出 fu，不改 src）
+                AllocProbe.Add("收尾·FtFinish/BfFinish", ap);
             }
 
             // ---- 任务 / 网格（上游参考实现（MIT） dmsh_build.py finish 1d4b8e82b，MIT）：计算核 MSL 包成对象 / 网格函数（MeshStage.ToStage）；反射字段按接口约定 6 ----
@@ -1312,7 +1362,10 @@ namespace S2A.Dsh
         /// <summary>= fs_rd：采样模拟变体（缺口族 31）。main0 里经单个采样器成员采浮点贴图的每次 sample 改成 s2a_bs(贴图, 采样器, s2a_red[id], 其余参数…)：表项 m.w ≠ 0 时用表里两个采样器
         /// （透明黑 / 不透明白边界）各采一次按边界色混合（任意边界色），否则原样采。其中显式 LOD 采 2D / 2D 数组的再包成「(s2a_red[id].m.x != 0.0 ? (s2a_rs(...)) : (s2a_bs(...)))」（min / max 归约），
         /// LOD 取 FsLb 留下的 level((l) + b) 里的 l（或原样 level(l)）；FsLb 给隐式采样插的 level(b) / level(max(b, m)) 不归约。版本行 + RED_HELP + main0 末尾加表参数；没有可改的原样返回</summary>
-        internal static string FsRd(string src)
+        // redNative：目标机原生 min / max 归约（Apple10 GPU 且 iOS / macOS 26 起，同 graphics/metal/gal_samp_caps.h s2a_reduce_native；手机出包时由宿主探针
+        //   s2a_onphone_reduce_native 定，Mac 出包不知道装到哪台机、照旧 false）：宿主在这种机上不给表项写归约（nvn_red.h nvn_red_entry red_native → m.x = 0），
+        //   带显式 level 的足迹归约分支 s2a_rs 永远走不到，不生成；边界色 / 折行两种模拟照旧，候选键集不变
+        internal static string FsRd(string src, bool redNative = false)
         {
             var ms = Members(src); var ent = s_redEntry.Match(src);
             if (ms == null || !ent.Success || Has(src, RED_BEGIN)) return src;
@@ -1332,7 +1385,7 @@ namespace S2A.Dsh
                 long sid = smp[sm.Groups[1].Value]; string q = RED + "[" + sid + "]";
                 string bs = "s2a_bs(spvDescriptorSet0." + t + ", " + string.Join(", ", args.Take(1).Append(q).Concat(args.Skip(1))) + ")";
                 string lv = null;
-                if ((args.Count == k + 1 || args.Count == k + 2) && (kind == "texture2d" || kind == "texture2d_array"))
+                if (!redNative && (args.Count == k + 1 || args.Count == k + 2) && (kind == "texture2d" || kind == "texture2d_array"))
                 {
                     var lb = Full(LbLevel, args[k], RegexOptions.Singleline);
                     if (lb.Success && Int(lb.Groups[2].Value) == sid && Balanced(lb.Groups[1].Value)) lv = lb.Groups[1].Value;

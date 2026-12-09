@@ -356,6 +356,17 @@
       "reason": "维护方指定的合成团队号占位（与零芯片号同一口径）。"
     },
     {
+      "id": "python_env_name",
+      "categories": [
+        "team_id"
+      ],
+      "paths": [
+        "*"
+      ],
+      "regex": "PYTHONUTF8",
+      "reason": "CPython 环境变量名（UTF-8 模式开关），恰好是 10 位大写字母加数字、被引号包着，形似团队号；手机出包宿主设 Python 环境时写到。"
+    },
+    {
       "id": "diagredact_synthetic",
       "categories": [
         "device_id"

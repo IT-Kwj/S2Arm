@@ -135,6 +135,11 @@ $(OUT)/t_%: tests/t_%.* $(SRCS) $(HDRS) $(wildcard tests/*.h) $(DSX_MAC_A) $(GEN
 	@mkdir -p $(OUT)
 	clang $(PFX) $(MACSYS) $(EXTRA_FLAGS) $(OBJCFLAGS) -o $@ $(firstword $(wildcard tests/t_$*.c tests/t_$*.m)) $(wildcard tests/t_$*_stubs.m) $(EXTRA_SRCS) $(SRCS) $(LIBS) $(SPVC)
 
+# t_dsh_phone_fallback（P2-a D 路兜底单测）：额外链 ios/onphone_pack_shader.m，需要 libcompression
+$(OUT)/t_dsh_phone_fallback: EXTRA_SRCS := $(ROOT)/ios/onphone_pack_shader.m
+$(OUT)/t_dsh_phone_fallback: EXTRA_FLAGS := -DS2A_MPP_STANDALONE -lcompression
+$(OUT)/t_dsh_phone_fallback: $(ROOT)/ios/onphone_pack_shader.m $(ROOT)/ios/onphone_pack_shader.h
+
 # t_present_hdr（PR7 gal HDR 闭环，评审稿 v3 §4 PR7）：链生产策略存储 graphics/nvn/gfx/nvn/nvn2.c（纯 C）——
 #   gal 经 dlsym 接缝（RTLD_DEFAULT，同 gal_present.m ap_direct 先例）消费策略入口：宿主里由直连图形层给，
 #   本单测里命中可执行文件自身的生产强定义。nvn2.c 的 dm_opmode 由测试文件替身给（同 graphics/nvn/tests/t_nvn2.c 文案）；

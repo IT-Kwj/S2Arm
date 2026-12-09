@@ -33,7 +33,7 @@ using System.Linq;
 using System.Threading;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-static class Build { internal static int Jobs = 5; }
+static class Build { internal static int Jobs = 5; internal static void Say(string s) {} }   // Say：Ticker.Heap 每 5% 打托管堆读数行（本测只核活动行，读数行丢弃）
 __TICKER__
 __ACTIVITY__
 static class Program {

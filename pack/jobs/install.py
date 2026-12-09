@@ -1874,7 +1874,7 @@ def sign_and_install(c, ipa, team, dev, udid, bid, games, steps=True, standalone
         if r.returncode or not app:
             raise Failure("解不开 iPhone 包：" + (r.stderr.strip()[-200:] or str(ipa)), code="job_failed")  # 非玩家句
         info = app / "Info.plist"
-        pl = plistlib.loads(info.read_bytes()); pl["CFBundleIdentifier"] = bid
+        pl = bundle_mod(c).set_bundle_id(plistlib.loads(info.read_bytes()), bid)   # 包名连同后台任务标识前缀一起换（出壳按旧包名写的 <包名>.onphonepack.*）
         shown = container_display_name(app)
         if shown:
             pl["CFBundleDisplayName"] = shown
@@ -1955,6 +1955,17 @@ def widget_mod(c):
         sys.path.insert(0, str(root))
     from pack import widget_ext
     return widget_ext
+
+
+def bundle_mod(c):
+    """pack/app_bundle.py（改主包名的唯一入口 set_bundle_id：包名与后台任务标识前缀一起换）：同 widget_mod 按引擎树导入，单测的空引擎退回源码树"""
+    root = Path(c.engine)
+    if not (root / "pack" / "app_bundle.py").is_file():
+        root = Path(__file__).resolve().parents[2]
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from pack import app_bundle
+    return app_bundle
 
 
 def widget_group(team_id):

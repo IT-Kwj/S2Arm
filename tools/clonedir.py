@@ -46,10 +46,12 @@ def overlap(a, b):
         return False
 if not os.path.isdir(src) or overlap(src, dst_real):
     print('克隆失败：源目录不存在或源与目标重叠', file=sys.stderr); sys.exit(1)
-platform = sys.platform
+# iOS / tvOS（App 内出包，嵌入的 CPython 报 ios / tvos）与 macOS 同一套：APFS clonefile、renamex_np 都在 libSystem 里；库按进程全局符号取（iOS 上没有 /usr/lib/libc.dylib 这个路径可依赖）
+APPLE_MOBILE = sys.platform in ('ios', 'tvos')
+platform = 'darwin' if APPLE_MOBILE else sys.platform
 if platform != 'darwin' and not platform.startswith('linux') and platform != 'win32':
     print('克隆失败：不支持的宿主', file=sys.stderr); sys.exit(1)
-libc = ctypes.CDLL('libc.dylib' if platform == 'darwin' else None, use_errno=True) if platform != 'win32' else None
+libc = ctypes.CDLL('libc.dylib' if platform == 'darwin' and not APPLE_MOBILE else None, use_errno=True) if platform != 'win32' else None
 
 
 def appledouble(name):
@@ -307,7 +309,7 @@ def volume_name(path):
     parts = os.path.abspath(path).split(os.sep)
     if platform == 'darwin' and len(parts) > 2 and parts[1] == 'Volumes':
         return parts[2]
-    if platform == 'darwin':
+    if platform == 'darwin' and not APPLE_MOBILE:   # 手机上起不了 diskutil
         import plistlib, subprocess
         try:
             return plistlib.loads(subprocess.run(['diskutil', 'info', '-plist', '/'], capture_output=True, timeout=10).stdout).get('VolumeName') or 'Macintosh HD'

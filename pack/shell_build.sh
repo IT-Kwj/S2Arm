@@ -14,6 +14,9 @@ set -u
 OUT=${1:?壳目录}
 H=$(cd "$(dirname "$0")" && pwd); R=$(cd "$H/.." && pwd)
 [ -e "$OUT" ] && { echo "【红】$OUT 已存在，不覆盖"; exit 1; }
+# 手机出包暂存（实验，S2A_ONPHONE_STAGE）：pack/onphone/stage_ios.sh 全部走完才有完成标记，没有就不出（12-08：暂存半途失败仍出了 67 个文件的残壳、报绿）；
+#   暂存内容并进壳编号（pack/shell/manifest.py stage_key），内容不同的暂存出的壳编号必不同
+[ -z "${S2A_ONPHONE_STAGE:-}" ] || [ -f "$S2A_ONPHONE_STAGE/.stage_ok" ] || { echo "【红】手机出包暂存 $S2A_ONPHONE_STAGE 没走完（缺 .stage_ok），不出壳"; exit 1; }
 # 输入表「入」的文件有未提交改动就不出（壳编号按 HEAD 上的对象号算）；这一步必须在设旧访问时间之前：设旧会改文件状态时间，之后的 git status 会把全部文件重读一遍
 IN=$(LC_ALL=C awk -F'\t' '$1 == "入" { print $2 }' "$R/pack/stage_inputs/shell.tsv" 2> /dev/null) && [ -n "$IN" ] || { echo "【红】读不到壳输入表 pack/stage_inputs/shell.tsv"; exit 1; }
 # shellcheck disable=SC2086

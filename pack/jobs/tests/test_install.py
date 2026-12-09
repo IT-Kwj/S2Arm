@@ -2051,6 +2051,32 @@ class ShipExtContainerDropTests(unittest.TestCase):
         self.assertFalse((out / "Games" / A).exists()); self.assertFalse((out / f"Frameworks/S2AImages-{A}.dylib").exists())
 
 
+class SignInstallBgTaskIds(unittest.TestCase):
+    """sign_and_install 改包名时后台任务标识前缀跟着换（真机 host.log：「继续处理任务注册不了：BGTaskSchedulerPermittedIdentifiers 里没有 io.s2arm.games.<团队号>….onphonepack.*」）。
+    期望手写；ditto 真解 IPA，写完 Info.plist 后第一步 check_shell_sdk 处截停读 plist"""
+    def test_bgtask_prefix_follows_bundle_id(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d); ipa = d / "in.ipa"
+            with zipfile.ZipFile(ipa, "w") as z:
+                z.writestr("Payload/S2Arm.app/Info.plist", plistlib.dumps({"CFBundleIdentifier": "dev.s2arm.shell", "CFBundleExecutable": "S2Arm",
+                    "BGTaskSchedulerPermittedIdentifiers": ["dev.s2arm.shell.onphonepack.*", "other.vendor.task", "dev.s2arm.shellx.y"]}))
+                z.writestr("Payload/S2Arm.app/S2Arm", b"bin")
+            for n in ("private", "logs"): (d / n).mkdir()
+            c = types.SimpleNamespace(engine=d / "engine", private=d / "private", logs=d / "logs", task="t")
+            seen = {}
+            class Stop(Exception): pass
+            def sdk(c, app, dev):
+                seen["info"] = plistlib.loads((Path(app) / "Info.plist").read_bytes()); raise Stop
+            with um.patch.dict(os.environ, {"S2A_CONTAINER_NAME": ""}), um.patch.object(install, "check_shell_sdk", sdk):
+                with self.assertRaises(Stop):
+                    install.sign_and_install(c, ipa, {"id": "ABCDE12345"}, {"id": "dev"}, "udid", "io.s2arm.games.abcde12345.c0ffee", [])
+            got = seen["info"]
+            self.assertEqual(got["CFBundleIdentifier"], "io.s2arm.games.abcde12345.c0ffee")
+            self.assertEqual(got["BGTaskSchedulerPermittedIdentifiers"],
+                             ["io.s2arm.games.abcde12345.c0ffee.onphonepack.*", "other.vendor.task", "dev.s2arm.shellx.y"])
+            self.assertEqual(got["CFBundleExecutable"], "S2Arm")
+
+
 if __name__ == "__main__":
     unittest.main()
 

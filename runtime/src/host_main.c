@@ -535,6 +535,14 @@ const char *s2a_host_pre_ui_checks(void) {
 }
 #endif
 int main(int argc, char **argv) {
+#if TARGET_OS_IPHONE
+    // 手机出包探针（实验，ios/onphone_probe.m）：起局参数 -S2AOnPhonePackProbe YES 时不起游戏、跑探针并占主线程（不返回）；没开回 0 照常往下
+    { int s2a_onphone_probe_run(void); if (s2a_onphone_probe_run()) return 0; }
+#endif
+#if TARGET_OS_IPHONE && !TARGET_OS_TV
+    // 手机上预编着色器探针（实验，ios/metal_precomp_probe.m）：起局参数 -S2AMetalPrecompProbe YES 时不起游戏、跑探针并占主线程（不返回）；没开回 0 照常往下
+    { int s2a_metal_precomp_probe_run(void); if (s2a_metal_precomp_probe_run()) return 0; }
+#endif
     // 启动上下文早于一切服务层 / 存档管理 / 装载：文件来源时这里（iOS 更早，vawin.c 构造期）已把 S2A_GAME_DATA / S2A_DOCS / S2A_RYU_DATA 写进环境，C# 运行时起来前就位。
     //   多款容器（launchctx.c ③）此刻还没选游戏：不冻结、不读任何游戏相关值，选游戏后由 app.m 走 s2a_launch_ctx_select → s2a_host_pre_ui_checks → 起宿主
     int container = s2a_launch_ctx_container();

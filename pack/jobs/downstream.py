@@ -497,7 +497,7 @@ def install_ios(c, game, scheme):
         if r.returncode or not app:
             raise Failure("解不开 iPhone 包：" + (r.stderr.strip()[-200:] or rec["ipa"]), code="job_failed")  # 非玩家句
         info = app / "Info.plist"
-        pl = plistlib.loads(info.read_bytes()); pl["CFBundleIdentifier"] = bid
+        pl = inst.bundle_mod(c).set_bundle_id(plistlib.loads(info.read_bytes()), bid)   # 包名连同后台任务标识前缀一起换（出壳按旧包名写的 <包名>.onphonepack.*）
         if c.r.get("displayName"):   # 可选：主屏显示名（手测时与手机上同名的别的包区分开）；缺省用下游包自己的
             pl["CFBundleDisplayName"] = str(c.r["displayName"])[:30]
         info.write_bytes(plistlib.dumps(pl))
