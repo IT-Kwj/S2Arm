@@ -2696,6 +2696,7 @@ static void rp_draw_body(nvn_gpu_cmd c, const p_draw *dr, const p_draw_idx *di, 
     rp_state_probe_tex = rp_S.tex[1][5];
 #endif
     if (!c) return;
+    if (di && (di->itype < 0 || di->itype > 2)) { skip("index_type_invalid", rec); return; }
     if (__atomic_load_n(&g_cap_on, __ATOMIC_ACQUIRE) && cap_nofs_hit()) return;   // 诊断：抓帧窗口里按片元程序键整笔不画（触发文件 nofs=，见 cap_cfg）
     g_cold_drv.buf = NULL;
     memset(g_ind_drv_ok, 0, sizeof g_ind_drv_ok);
@@ -3004,7 +3005,6 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
     }
     nvn_gpu_draw_args a; memset(&a, 0, sizeof a);
     uint64_t indirect_bytes = 0, index_bytes = 0;
-    if (di && (di->itype < 0 || di->itype > 2)) { skip("index_type_invalid", rec); return; }
     if (ind) {
         const uint64_t isize = di ? 20 : 16, ispan = mdi_n ? (uint64_t)(mdi_n - 1) * mdi_stride + isize : isize;
         if (!rp_buf_resolve(c, ind, ispan, &a.ind, &a.ind_off) || (a.ind_off & 3)) {

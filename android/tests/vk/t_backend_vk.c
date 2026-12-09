@@ -8644,19 +8644,24 @@ static void c977_divisor(const char *dir, enum divisor_case test) {
             if (test == DIVISOR_XFB) { da.xfb_cnt = cnt; da.xfb_stride = 16; }
             else da.cnt = cnt;
         }
+        const char *reason = "vertex_divisor_first_instance";
+        const uint64_t before = nvn_unimpl_count("gpu", reason);
         nvn_gpu_draw(c, &da);
-        nvn_gpu_pass_end(c);
-        if (test == DIVISOR_PIXELS) nvn_gpu_copy_tex_buf(c, out, 0, 0, NULL, rb, 0, 64 * 4, 64 * 64 * 4);
-        nvn_gpu_rc rc = nvn_gpu_cmd_commit(c, 1, on_done, NULL, &e);
+        CHECK(nvn_unimpl_count("gpu", reason) == before + (unsigned)reject,
+              "C977c guard case %d: expected %d named draw refusals", test, reject);
         if (reject) {
-            CHECK(rc.code == NVN_GPU_E_UNSUPPORTED && strstr(e.why, "vertex_divisor_first_instance"),
-                  "C977c guard case %d expected named refusal, got %d %s", test, rc.code, OK(rc) ? "" : e.why);
-            if (!OK(rc)) printf("C977c guard case %d: %s\n", test, e.why);
-        } else {
-            CHECK(OK(rc), "C977b commit：%d %s", rc.code, OK(rc) ? "" : e.why);
+            uint32_t counts[9];
+            nvn_gpu_vk_test_emit_counts(c, counts);
+            CHECK(counts[0] == 0, "C977c guard case %d: refused draw bound a graphics pipeline", test);
+            const nvn_gpu_draw_args legal = {.prim = 5, .count = 4, .instances = 4};
+            nvn_gpu_draw(c, &legal);
         }
+        nvn_gpu_pass_end(c);
+        if (test != DIVISOR_UNUSED_STREAM) nvn_gpu_copy_tex_buf(c, out, 0, 0, NULL, rb, 0, 64 * 4, 64 * 64 * 4);
+        nvn_gpu_rc rc = nvn_gpu_cmd_commit(c, 1, on_done, NULL, &e);
+        CHECK(OK(rc), "C977c guard case %d: segment with legal draw must submit, rc=%d %s", test, rc.code, OK(rc) ? "" : e.why);
         if (OK(rc)) CHECK(OK(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &e)), "C977b wait：%s", e.why);
-        if (OK(rc) && test == DIVISOR_PIXELS) {
+        if (OK(rc) && test != DIVISOR_UNUSED_STREAM) {
             const uint8_t *px = buf_cpu(rb);
             static const char *nm[4] = {"红", "红", "绿", "绿"};
             static const uint8_t want[4][3] = {{255, 0, 0}, {255, 0, 0}, {0, 255, 0}, {0, 255, 0}};
@@ -8667,7 +8672,7 @@ static void c977_divisor(const char *dir, enum divisor_case test) {
                 if (q[0] != want[k][0] || q[1] != want[k][1] || q[2] != want[k][2]) bad++;
             }
             CHECK(!bad, "C977b 除数 2、实例 4：期望列色 {%s,%s,%s,%s}=ff0000 ff0000 00ff00 00ff00，真结果 %s", nm[0], nm[1], nm[2], nm[3], got);
-            if (!bad) printf("C977b 实例除数 2、实例 4：列色 %s = 期望 {c0,c0,c1,c1}\n", got);
+            if (!bad) printf("C977 divisor case=%d refused=%d following pixels=%s\n", test, reject, got);
         }
         if (ind) nvn_gpu_buf_release(ind, NULL, NULL);
         if (ib) nvn_gpu_buf_release(ib, NULL, NULL);

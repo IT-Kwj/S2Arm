@@ -9026,8 +9026,9 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
     struct nvn_gpu_pipe_s *p = c->pipe;
     if (p->first_instance_zero && (a->base_instance || a->ind || a->cnt || a->xfb_cnt)) {
         // GPU 产生的间接参数不能用 NVN 记录里残留的 base_instance 证明为零。
-        set_sticky(c, NVN_GPU_E_UNSUPPORTED, "vertex_divisor_first_instance：supportsNonZeroFirstInstance=0，实例除数不为 1 时不支持%s",
-                   a->ind || a->cnt || a->xfb_cnt ? "间接绘制" : "非零 base_instance");
+        if (nvn_unimpl("gpu", "vertex_divisor_first_instance", NULL) == 1)
+            nvn_plat_log(NVN_PLAT_LOG_RED, "gpu",
+                         "vertex_divisor_first_instance：设备要求实例除数大于 1 的绘制使用 firstInstance=0；跳过无法保证该条件的绘制");
         return;
     }
     if (a->xfb_cnt) {   // v30 按捕获量画（NVN DrawTransformFeedback）

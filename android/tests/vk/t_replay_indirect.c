@@ -154,7 +154,9 @@ static void run_case(struct s2a_vk_device *d,const char *dir,int index,int mdi){
    if(mdi==13||mdi==14){badtype=mdi==13?-1:3;reason="index_type_invalid";}
    if(mdi==15){badtype=0;reason="indirect_topology_or_index_conversion";}
    if(mdi>=16&&mdi<=19){const int ps[]={2,7,8,9};badprim=ps[mdi-16];reason="indirect_topology_or_index_conversion";}
-   if(mdi>=20){reason="index_buffer_unresolved";badidx=(uint64_t)(uintptr_t)(guest+(mdi==20?4096:mdi==21?4095:2053));}
+   if(mdi>=20&&mdi<=22){reason="index_buffer_unresolved";badidx=(uint64_t)(uintptr_t)(guest+(mdi==20?4096:mdi==21?4095:2053));}
+   // 32 would be an undefined shift. Diagnose the bad index type even if topology also needs conversion.
+   if(mdi==23){badtype=32;badprim=2;reason="index_type_invalid";}
    expect_no_draw=1;
   }
 
@@ -386,6 +388,7 @@ int main(int argc,char **argv) {
    if((!index&&((mode>=13&&mode<=15)||mode>=20))||mode==15)continue;
    run_case(&d,argv[1],index,mode);
   }
+  run_case(&d,argv[1],1,23);
   struct s2a_vk_device no_u8=d;
   no_u8.index_type_uint8_enabled=0;
   run_case(&no_u8,argv[1],1,15);
@@ -400,7 +403,7 @@ int main(int argc,char **argv) {
  uint64_t dq=nvn_vk_dbg_dq_recs();REQUIRE(getenv("S2A_REPLAY_INDIRECT_DQ")?dq>0:dq==0);
  printf("DQ records=%llu\n",(unsigned long long)dq);REQUIRE(!s2a_vk_device_destroy(&d,1));
  if(depth_only)puts("real depth-copy only: 4 format/subresource cases passed");
- else printf("real rp_draw/rp_buf ordinary-indirect+DRV0 cases12 plus-boundaries33 pixel-failures%u\n",failures);
+ else printf("real rp_draw/rp_buf ordinary-indirect+DRV0 cases12 plus-boundaries34 pixel-failures%u\n",failures);
  return failures?1:0;
 }
 
