@@ -179,6 +179,85 @@ static void *stop_thread_main(void *opaque) {
     atomic_store_explicit(&arg->done, 1, memory_order_release);
     return NULL;
 }
+
+static void check_steal_lifecycle(void) {
+    nvn_vk_pipe_demand_start();
+    nvn_vk_pipe_demand_test_worker_pause(1);
+    nvn_gpu_pipe_desc desc = {0};
+    desc.st[0].sh = g_prog.sh[0];
+    desc.prim = 27;
+    uint8_t ident[32]; set_ident(ident, 0xD3);
+    pthread_mutex_lock(&g_mu);
+    g_fail_next = 0; g_gate_hold = 1; g_gate_entered = 0;
+    pthread_mutex_unlock(&g_mu);
+    nvn_gpu_pipe pipe = NULL;
+    CHECK(nvn_vk_pipe_demand_kick(&desc, ident, &pipe) == NVK_DEMAND_PENDING, "steal lifecycle: queued behind paused worker");
+
+    struct wait_thread_arg waiter = { .desc = &desc, .ident = ident, .wait_ms = 2000 };
+    pthread_t submit_thread;
+    int submit_started = pthread_create(&submit_thread, NULL, wait_thread_main, &waiter) == 0;
+    CHECK(submit_started, "steal lifecycle: create submit thread");
+    int entered = submit_started && wait_gate_entered(HANG_MS);
+    CHECK(entered, "steal lifecycle: submit thread reached build gate while worker is paused");
+    if (!entered) {
+        gate_release();
+        if (submit_started) pthread_join(submit_thread, NULL);
+        nvn_vk_pipe_demand_stop();
+        return;
+    }
+
+    const uint64_t timeouts = nvn_vk_pipe_demand_test_stop_timeouts();
+    struct stop_thread_arg stopper = {0};
+    pthread_t stop_thread;
+    int stop_started = pthread_create(&stop_thread, NULL, stop_thread_main, &stopper) == 0;
+    CHECK(stop_started, "steal lifecycle: create stop thread");
+    if (stop_started) {
+        int busy = 0;
+        for (uint64_t end = mono_ns() + (uint64_t)HANG_MS * 1000000ull;
+             !atomic_load_explicit(&stopper.done, memory_order_acquire) && mono_ns() < end;) {
+            if ((busy = nvn_vk_pipe_demand_test_lifecycle_busy())) break;
+            struct timespec ts = {0, 1000000L}; nanosleep(&ts, NULL);
+        }
+        CHECK(busy, "steal lifecycle: stop holds lifecycle serialization");
+        if (busy) {
+            CHECK(!nvn_vk_pipe_demand_quiescent(), "steal lifecycle: concurrent stop is not quiescent");
+            nvn_vk_pipe_demand_start();
+        }
+        for (uint64_t end = mono_ns() + (uint64_t)HANG_MS * 1000000ull;
+             !atomic_load_explicit(&stopper.done, memory_order_acquire) && mono_ns() < end;) {
+            struct timespec ts = {0, 1000000L}; nanosleep(&ts, NULL);
+        }
+        int stop_done = atomic_load_explicit(&stopper.done, memory_order_acquire);
+        CHECK(stop_done, "steal lifecycle: stop returns while stolen build stays held");
+        if (!stop_done) gate_release();
+        pthread_join(stop_thread, NULL);
+    }
+    CHECK(nvn_vk_pipe_demand_test_stop_timeouts() == timeouts + 1, "steal lifecycle: held stolen build triggers stop timeout");
+    for (uint64_t end = mono_ns() + (uint64_t)HANG_MS * 1000000ull;
+         nvn_vk_pipe_demand_worker_count() != 0 && mono_ns() < end;) {
+        struct timespec ts = {0, 1000000L}; nanosleep(&ts, NULL);
+    }
+    CHECK(nvn_vk_pipe_demand_worker_count() == 0, "steal lifecycle: background worker exited independently of steal");
+    CHECK(!nvn_vk_pipe_demand_quiescent(), "steal lifecycle: worker exit does not quiesce a stolen build");
+    nvn_vk_pipe_demand_start();
+    struct nvn_pipe_demand_stats stats;
+    nvn_vk_pipe_demand_stats(&stats);
+    CHECK(nvn_vk_pipe_demand_worker_count() == 0 && stats.kicked == 1, "steal lifecycle: restart preserves old generation while steal is held");
+    CHECK(nvn_vk_pipe_demand_pending() == 1, "steal lifecycle: stolen build remains pending until released");
+
+    gate_release();
+    pthread_join(submit_thread, NULL);
+    nvn_vk_pipe_demand_stats(&stats);
+    CHECK(waiter.rc == 3 && waiter.pipe == NULL, "steal lifecycle: stopped submit waiter returns without a pipeline");
+    CHECK(g_last_build_worker == 0 && stats.published == 0, "steal lifecycle: retired submit-thread build does not publish");
+    CHECK(nvn_vk_pipe_demand_pending() == 0, "steal lifecycle: completion drains pending");
+    CHECK(nvn_vk_pipe_demand_quiescent(), "steal lifecycle: completion allows quiescence");
+    nvn_vk_pipe_demand_start();
+    CHECK(nvn_vk_pipe_demand_worker_count() == 1, "steal lifecycle: new generation starts after steal completes");
+    nvn_vk_pipe_demand_stop();
+    printf("stolen-build stop: %llu ms (reading only)\n", (unsigned long long)stopper.elapsed_ms);
+}
+
 enum demand_event { DEMAND_WORKER_START, DEMAND_WORKER_EXIT, DEMAND_BACKEND_RELEASE };
 static int demand_events_safe(const enum demand_event *events, size_t count) {
     int active = 0;
@@ -370,6 +449,7 @@ int main(void) {
     CHECK(settled.published >= 2, "published stats retain admitted pipeline results");
     CHECK(nvn_vk_pipe_demand_worker_count() == 0, "completed worker count returns to zero");
 
+    check_steal_lifecycle();
     nvn_vk_pipe_demand_start();
     CHECK(nvn_vk_pipe_demand_worker_count() == 1, "new generation owns one worker");
     nvn_gpu_pipe_desc slow; memset(&slow, 0, sizeof slow);
