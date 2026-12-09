@@ -1120,6 +1120,18 @@ static int linear_video_plane(const tex_t *t) {
            t->d.target == NVN_TEXTURE_TARGET_2D && t->d.levels <= 1 &&
            t->L.layers <= 1 && t->d.samples <= 1;
 }
+// 逐字字形贴图：每个字符一张 LINEAR_RENDER_TARGET 小图（01004B10157F2000 女神异闻录5 皇家版：48x48 RGBA8，
+//   一屏文字对应几十张），常驻 CPU 不可访问的池。字形由游戏在 CPU 上画进这段存储、纹理从不被 GPU 写，
+//   宿主读得到内容；原先一律按「线性渲染目标默认归 GPU」拒收 → 字形贴图永远不上传，设置页 / 对话框整屏没有文字。
+//   形状判据与 video_plane 同口径再加颜色格式；被当目标写过之后仍归 GPU（rp_tex_mark_gpu_written，不会走这里）。
+static int linear_text_src_on(void) { return nvn_plat_flag("nvk_linear_rt_text", 1) != 0; }
+static int linear_glyph_texture(const tex_t *t) {
+    return linear_text_src_on() &&
+           (t->d.flags & NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET) &&
+           (t->d.format == NVN_FORMAT_R8 || t->d.format == NVN_FORMAT_RG8 || t->d.format == NVN_FORMAT_RGBA8) &&
+           t->d.target == NVN_TEXTURE_TARGET_2D && t->d.levels <= 1 &&
+           t->L.layers <= 1 && t->d.samples <= 1;
+}
 static int linear_class(const tex_t *t, const char **why, int initial) {
     *why = NULL;
     if (!(t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_SPARSE))) return 0;
@@ -1151,7 +1163,7 @@ static int linear_class(const tex_t *t, const char **why, int initial) {
     // 客体 CPU 不可访问的池：线性贴图的内容由前端拷入 / 驱动写进同一段存储，宿主侧仍按线性族收；
     //   虚拟池是映射出来的保留页，宿主也读不到，照旧拒。
     if ((t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) && !(t->d.flags & NVN_TEXTURE_FLAGS_LINEAR) &&
-        !linear_video_plane(t)) { *why = "linear_pool_not_cpu_accessible"; return -1; }
+        !linear_video_plane(t) && !linear_glyph_texture(t)) { *why = "linear_pool_not_cpu_accessible"; return -1; }
     if (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) { *why = "linear_pool_not_cpu_accessible"; return -1; }
     if (!t->d.width || !t->d.height) { *why = "linear_empty_shape"; return -1; }
     { uint64_t lo, hi; if (!tex_window(t, &lo, &hi)) { *why = "linear_range_outside_pool"; return -1; } }
