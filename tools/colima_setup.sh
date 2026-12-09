@@ -4,7 +4,7 @@
 # 10-29 起因：实例被删后门禁每批 colima start 一次，直连 GitHub 约 13 KB/s，600 秒内下不完约 400 MB 的系统镜像；
 #   与人工重建同时写同一个 .downloading 文件互相改坏，SHA 校验失败；start 失败时 colima 还清空整个缓存目录。
 #   ① 镜像：按本机 colima 版本取镜像地址，经代理下到缓存外临时文件，核对发布页的 .sha512sum 后才放进 ~/Library/Caches/colima/caches/<地址 sha256>
-#   ② 起实例：拿与 linux_ctest.sh 同一把锁 ~/.colima/s2a-start.lock，colima start --arch aarch64 --cpu 4 --memory 6 --disk 30（rosetta 等其余设置读 ~/.colima/default/colima.yaml）
+#   ② 起实例：拿与 tools/colima_up.sh 同一把锁 ~/.colima/s2a-start.lock.flock，colima start --arch aarch64 --cpu 4 --memory 6 --disk 30（rosetta 等其余设置读 ~/.colima/default/colima.yaml）
 #   ③ 虚拟机里装 cmake / g++（apt 经代理：sudo 不带环境变量，显式 -E）
 #   ④ 核：colima 在跑、cmake / g++ 版本、rosetta binfmt、⑤ 的定时器在跑
 #   ⑤ 虚拟机里装定时器 s2a-dropcache.timer：每 15 秒 echo 2 > /proc/sys/vm/drop_caches，释放没人用的 inode / dentry
