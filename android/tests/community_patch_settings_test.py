@@ -111,7 +111,7 @@ public class PatchProbe {
   CommunityPatchSettings.setFullscreen(act,T,wst,true);
   ck("1".equals(fs.data.get(T))&&"wsauto:f".equals(prefs.data.get(T)),"on: family back in the patch list");
   i=new Intent(); CommunityPatchSettings.copyToLaunch(act,i,T); ck(!i.hasExtra(CommunityPatchSettings.EXTRA_WIDESCREEN),"on with an adaptive patch: the patch fills the screen, no widescreen extra");
-  act.assets.files.put("game/modules/exefs/cpatch.tsv",mk8d); prefs.data.remove(T);
+  act.assets.files.put("game/modules/exefs/cpatch.tsv","id\tmodule\tbit\tcat\tname\tlicense\tsrc\twrites\ton\nwidescreen:p\tmain\t0\tw\tA\t\tp.pchtxt\t\t1\n"); prefs.data.remove(T);   // 只有普通宽屏补丁、没有 wsauto: 族
   i=new Intent(); CommunityPatchSettings.copyToLaunch(act,i,T); ck("1".equals(i.getStringExtra(CommunityPatchSettings.EXTRA_WIDESCREEN)),"on without an adaptive patch: our full screen (1)");
   reset(); CommunityPatchSettings.apply(i); ck("1".equals(android.system.Os.env.get("S2A_WIDESCREEN"))&&"1".equals(android.system.Os.env.get("S2A_WIDEN_VERIFIED"))&&!android.system.Os.env.containsKey("S2A_CPATCH_ON"),"on without a patch: S2A_WIDESCREEN=1 + S2A_WIDEN_VERIFIED=1, patches untouched");
   Path content=tmp.resolve("games/"+T+"/revisions/r1"); Files.createDirectories(content); Files.writeString(content.resolve("s2a_caps.tsv"),"plat\tandroid\nwiden\t0\t# 强信号：宽屏画面坏\n");
