@@ -227,7 +227,7 @@ internal static unsafe class Program
 
     // 原创合成 Maxwell GS：普通（非 passthrough）几何阶段，读写 loc0，发出顶点并结束图元。
     // OUT 的 opcode / 类型域分别来自 InstTable 和 InstOutR，不依赖游戏输入。
-    private static byte[] GeometryGuest(bool viewportIndex = false, bool omitVaryingOutput = false, bool uniform = false)
+    private static byte[] GeometryGuest(bool viewportIndex = false, bool omitVaryingOutput = false, bool uniform = false, bool viewportMask = false)
     {
         ulong emit = 0xFBE0000000000000UL | (1UL << 39) | (0xFFUL << 20) | (7UL << 16) | (0xFFUL << 8) | 0xFFUL;
         ulong emitAndCut = 0xFBE0000000000000UL | (3UL << 39) | (0xFFUL << 20) | (7UL << 16) | (0xFFUL << 8) | 0xFFUL;
@@ -240,6 +240,8 @@ internal static unsafe class Program
         if (uniform) ops.Insert(1, Ldc(0, 0));
         // Maxwell AttributeConsts.ViewportIndex = 0x068；写到 GS 输出，不能以默认为 viewport 0 冒充。
         if (viewportIndex) ops.Insert(2, (Ast(0) & ~(0x7ffUL << 20)) | (0x68UL << 20));
+        // Maxwell a[0x3A0] = ViewportMask：几何阶段写视口掩码（#2897 尼尔机械纪元 370 条几何着色器）。
+        if (viewportMask) ops.Insert(2, (Ast(0) & ~(0x7ffUL << 20)) | (0x3A0UL << 20));
         byte[] code = Guest(false, ops.ToArray());
         BinaryPrimitives.WriteUInt32LittleEndian(code, 1u | (3u << 5) | (4u << 10));
         BinaryPrimitives.WriteUInt32LittleEndian(code.AsSpan(8), 1u << 24);
@@ -2027,6 +2029,22 @@ internal static unsafe class Program
                 viewport["program"]["stages"][2]["code"] = Convert.ToBase64String(GeometryGuest(viewportIndex: true));
                 Throws("UNSUPPORTED_PROGRAM", () => DirectShaderCompiler.Compile(Encoding.UTF8.GetBytes(viewport.ToJsonString())),
                     "GS viewport index remains unsupported");
+                // 几何阶段写视口掩码（#2897）：直连回放只有 1 个视口，翻译器照 Ryujinx 无视口数组扩展宿主的语义丢掉写入；
+                //   期望手写：编得出、GS 照常发 3 个顶点、依赖里记一条具名的 ViewportMask。视口号（上一条）仍拒，不因此放宽
+                var mask = requestNode.DeepClone();
+                mask["program"]["stages"][2]["code"] = Convert.ToBase64String(GeometryGuest(viewportMask: true));
+                try
+                {
+                    byte[] mr = DirectShaderCompiler.Compile(Encoding.UTF8.GetBytes(mask.ToJsonString()));
+                    var (_, me) = GsSpirv(mr);
+                    Check(me == 3, "GS viewport mask write compiles and still emits three vertices");
+                    using JsonDocument md = ParseResult(mr);
+                    Check(md.RootElement.GetProperty("content").GetProperty("dependencies").EnumerateArray().Any(d =>
+                        d.GetProperty("method").GetString() == "Log" && (d.GetProperty("value").GetString() ?? "") ==
+                        "Attribute offset 0x3A0 (ViewportMask) is not supported by the host for stage Geometry."),
+                        "GS viewport mask drop is recorded as a named dependency");
+                }
+                catch (DirectCompileException ex) { Console.Error.WriteLine("GS viewport mask rejected: " + ex.Code + " " + ex.Message); Check(false, "GS viewport mask write compiles and still emits three vertices"); }
             }
             try
             {
