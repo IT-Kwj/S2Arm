@@ -107,7 +107,7 @@ import TestPixels
         XCTAssertEqual(plan["androidSerial"] as? String, "R5CT00PROBE", "连着唯一一台：出好推过去")
     }
 
-    /// 刚打开启动器、手机列表还没读出来（开机那次带已装游戏的读取没回来）就点：点下时现读，连着的手机照样推（12-05 m5 实测曾只出不推）
+    /// 刚打开启动器、手机列表还没读出来（开机那次带已装游戏的读取没回来）就点：点下时现读，连着的手机照样推（12-05 一台 Mac 实测曾只出不推）
     func testUpdateAndroidReadsPhonesBeforeDeciding() async throws {
         let runner = AndroidShotRunner()
         runner.games = [Self.packed(Self.a, "Alpha", update: ["launcher"])]
