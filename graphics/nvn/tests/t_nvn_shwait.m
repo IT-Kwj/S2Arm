@@ -8,7 +8,7 @@
 //   ① 登记了建造者（生产路径 shader_load_depth 建 flight 时记 pthread_self）→ 等待中建造者优先级 ≥ 期望（借到了），等待前 ≤ 20（确实是后台档）
 //   ② 没登记建造者（= 改前：dispatch_group_wait 干等，没人可借）→ 等待中不高于等待前（反证：夹具真能测出没借到的情形）
 //   等待者自己就不比建造者高（进程被压到后台档）：没有更高的档可借，测不出，打一行 SKIP 写明、不算过也不算红
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <mach/mach.h>
 static unsigned checks, fails;
 #define VERIFY(c, ...) do { checks++; int ok_ = !!(c); if (!ok_) fails++; printf("%s ", ok_ ? "PASS" : "FAIL"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)

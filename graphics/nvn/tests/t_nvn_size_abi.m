@@ -1,7 +1,7 @@
 // Authored IR libraries through the real shader loader and public NVN recording.
 // Independent physical float readback plus the support address actually bound
 // to Metal distinguish GPU output from merely populated CPU producer state.
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "../gfx/nvn/nvn_protos.h"
 extern void *h_nvnBootstrapLoader(const char *name);
 static NVNdevice device;

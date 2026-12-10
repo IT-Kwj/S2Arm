@@ -9,7 +9,7 @@
 //   ② [清 1.0][设目标 A][派发][结束]：清除先成「等着的清除」（lc_push），派发前 lc_land 落地 → 同 ①（新旧都对：说明 ① 红只因挂起清除没落）
 //   ③ 对照 [设目标 A][派发][结束]：没有清除 → (0,0) 7.0、其余 0.25（证明框架本身没问题）
 // 反证：dispatch() 里那行 rp_flush() 改回 rp_end() → ① 红，② ③ 绿
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr,"SETUP FAIL %s:%d %s\n",__FILE__,__LINE__,#c); exit(2); } } while (0)

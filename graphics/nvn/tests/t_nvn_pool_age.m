@@ -15,7 +15,7 @@
 //   ⑩ S2A_POOL_AGE 的判法：未设 / "1" 开，"0" 关
 //   反证：去掉 pool_age 里每次查都动 g_pool_gen 那行 → ③ 红（pc_get 照样命中）；去掉 pool_age_keeps 里贴图视图那条 → ⑤ C 红；
 //         去掉交接那行 → ⑥ 红（G 进待放队列）；把 gout_drain 的 res_remove 挪到不等围栏 → ② 里「仍在驻留集」红
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "SETUP FAIL %s:%d %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)
