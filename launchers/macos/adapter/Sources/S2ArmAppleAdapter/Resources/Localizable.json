@@ -4,10 +4,6 @@
   "en": "Try again with this game's original file (nsp, xci and so on); the one you picked wasn't added to the library."
  },
  {
-  "source": "装这款会顶掉手机上的{0}：你的描述文件只允许一个包名（{1}），装上后被顶掉的那个就打不开了。它的存档还留在手机上这个包名的数据里，以后换回来接着能玩。",
-  "en": "Installing this game replaces {0} on the device: your provisioning profile allows only one bundle ID ({1}), so the replaced app stops opening. Its saves stay on the device under that bundle ID and come back if you switch back."
- },
- {
   "source": "通用 S2Arm（里面的游戏都要重新推）",
   "en": "the universal S2Arm (its games will need to be sent again)"
  },
@@ -11554,5 +11550,9 @@
  {
   "source": "推到手机没成功：按原因处理后点「重新推到手机」（没允许调试 → 在手机上允许这台电脑的 USB 调试；断开或没找到 → 检查数据线、重新连上；空间不足 → 在手机上腾出空间，游戏有几 GB；没装 S2Arm → 先在手机上装一次 S2Arm-Android 安装包（.apk）；其他 → 也可以手动把两个文件拷进手机的「放这里导入」文件夹，或点「故障报修」发给我们）。",
   "en": "Sending to the phone failed. Fix the cause, then click Send to phone again (USB debugging not allowed → allow USB debugging from this computer on the phone; disconnected or not found → check the cable and reconnect; out of space → free up space on the phone, a game takes several GB; S2Arm not installed → install the S2Arm-Android .apk on the phone once; anything else → copy the two files into the phone's 放这里导入 folder yourself, or click \"Report a problem\" to send it to us)."
+ },
+ {
+  "source": "这次安装会顶掉手机上的{0}：你的描述文件只允许一个包名（{1}），装上后被顶掉的那个就打不开了。它的存档还留在手机上这个包名的数据里，以后换回来接着能玩。",
+  "en": "This install replaces {0} on the device: your provisioning profile allows only one bundle ID ({1}), so the replaced app stops opening. Its saves stay on the device under that bundle ID and come back if you switch back."
  }
 ]

@@ -1446,7 +1446,7 @@
   "errors.cert_revoke_confirm.title": "Se revocará uno de tus certificados de desarrollo",
   "errors.cert_revoke_confirm.detail": "Si los certificados de tu cuenta están llenos, crear uno nuevo hace que Apple revoque el primero de la lista. Si se creó en AltStore / SideStore, es el certificado que usan: una vez revocado, AltStore / SideStore y las apps que instalaron dejarán de abrirse.",
   "errors.app_bundle_replace_confirm.title": "Se reemplazará otra app del dispositivo",
-  "errors.app_bundle_replace_confirm.detail": "Tu perfil de aprovisionamiento solo permite un identificador de paquete: instalar este juego reemplaza la app con el mismo identificador y esa app deja de abrirse. Sus partidas guardadas se quedan en el dispositivo y vuelven si cambias de nuevo.",
+  "errors.app_bundle_replace_confirm.detail": "Tu perfil de aprovisionamiento solo permite un identificador de paquete: esta instalación reemplaza la app con el mismo identificador y esa app deja de abrirse. Sus partidas guardadas se quedan en el dispositivo y vuelven si cambias de nuevo.",
   "errors.phone_app_running.title": "S2Arm se está ejecutando en el {0}",
   "errors.phone_app_running.detail": "Si cambias las partidas guardadas con el juego abierto, el juego las sobrescribe y las daña.",
   "console.button.identity": "Entregar la identidad de firma al teléfono",
