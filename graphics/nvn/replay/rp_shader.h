@@ -68,7 +68,11 @@ struct rp_prog {
     uint8_t warm_identity[32];
     const struct rp_cold_proof *cold;
     const struct rp_vac *vac;                                 // 顶点存储拆分（编译结果 vertexCompute）：这笔绘制之前派发的计算版；NULL = 没有。来源持有，随程序释放
+    uint64_t read_mask[RP_PROG_STAGES][2];                    // 位 i = 布局项 i 参与「计算写之后逐项找读」的扫描：有读访问位或常量缓冲项
+    uint8_t read_mask_ready;                                  // 1 = 上面这份位图已按最终布局算好
 };
+// 按最终布局算 read_mask（程序发布后布局不再变；注册 / 编译完成时调一次）。
+void rp_prog_read_mask_update(struct rp_prog *p) __attribute__((weak));   // 宿主链接替身可不链 rp_draw.c
 static inline const nvn_gpu_layout_ent *rp_prog_ent(const struct rp_prog *p, unsigned st) {
     return st < RP_PROG_INLINE_STAGES ? p->ent[st] : p->tess[st - RP_PROG_INLINE_STAGES].ent;
 }

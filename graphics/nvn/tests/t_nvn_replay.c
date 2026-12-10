@@ -1312,6 +1312,67 @@ static void t_pool_memo(void) {
     CHECK(rp_pool_count() == n0);
 }
 
+// 存储缓冲「池剩余长度」备忘：同一地址连问复用；池换大小（代际推进）后必须重算，不能拿旧长度。
+#ifdef S2A_GPU_LAND_TEST
+extern uint64_t rp_test_sb_len(uint64_t addr, uint32_t size, int sbufp);
+static void t_sb_len_memo(void) {
+    const uint64_t B = (uint64_t)(uintptr_t)g_pm_arena;
+    const int n0 = rp_pool_count();
+    pm_add(4, 0x2000, 0x2000);
+    CHECK(rp_test_sb_len(B + 0x2800, 0, 1) == 0x1800);
+    CHECK(rp_test_sb_len(B + 0x2800, 0, 1) == 0x1800);   // 同址：备忘直接答
+    pm_del(4); pm_add(4, 0x2000, 0x1000);                 // 同起点缩成 4 KB：代际推进，旧长度作废
+    CHECK(rp_test_sb_len(B + 0x2800, 0, 1) == 0x800);    // 同一个地址（备忘里存着 0x1800）：代际变了必须重算
+    CHECK(rp_test_sb_len(B + 0x3000, 0, 1) == 0);        // 原来 8 KB 池里的尾段，现在已在池外
+    CHECK(rp_test_sb_len(B + 0x2400, 0, 1) == 0xc00);
+    pm_del(4);
+    CHECK(rp_test_sb_len(B + 0x2800, 0, 1) == 0);        // 池删了：同址也不在池里了
+    pm_add(4, 0x2000, 0x2000);                             // 池回来（地址没在备忘里留「不在池里」的旧答案）
+    CHECK(rp_test_sb_len(B + 0x2800, 0, 1) == 0x1800);
+    pm_del(4);
+    CHECK(rp_pool_count() == n0);
+}
+// 代际来源缺席（弱符号 rp_pool_mirror_epoch 没链进来）：备忘没法知道池表变了，必须绕过备忘。
+//   同一地址调两次、中间改池，第二次必须跟着变——拿常量代际去比的写法在这里答旧长度。
+extern uint64_t rp_test_sb_len_noepoch(uint64_t addr, uint32_t size, int sbufp);
+static void t_sb_len_memo_noepoch(void) {
+    const uint64_t B = (uint64_t)(uintptr_t)g_pm_arena;
+    const int n0 = rp_pool_count();
+    pm_add(4, 0x2000, 0x2000);
+    CHECK(rp_test_sb_len_noepoch(B + 0x2800, 0, 1) == 0x1800);
+    CHECK(rp_test_sb_len_noepoch(B + 0x2800, 0, 1) == 0x1800);
+    pm_del(4); pm_add(4, 0x2000, 0x1000);
+    CHECK(rp_test_sb_len_noepoch(B + 0x2800, 0, 1) == 0x800);
+    pm_del(4);
+    CHECK(rp_test_sb_len_noepoch(B + 0x2800, 0, 1) == 0);
+    pm_add(4, 0x2000, 0x2000);
+    CHECK(rp_test_sb_len_noepoch(B + 0x2800, 0, 1) == 0x1800);
+    pm_del(4);
+    CHECK(rp_pool_count() == n0);
+}
+#endif
+
+// 计算读扫描位图：有读访问位或 CBUF 的项置位，写项 / 无访问位项不置位。
+static void t_prog_read_mask(void) {
+    static struct rp_prog p;
+    memset(&p, 0, sizeof p);
+    p.nent[0] = 3;
+    p.ent[0][0].access = NVN_GPU_ACC_R;
+    p.ent[0][1].src_kind = NVN_RB_CBUF;
+    p.ent[0][2].access = NVN_GPU_ACC_W;
+    p.nent[1] = 2;
+    p.ent[1][0].src_kind = NVN_RB_TEX; p.ent[1][0].access = NVN_GPU_ACC_R;
+    p.ent[1][1].src_kind = NVN_RB_TEX;
+    p.nent[2] = 70;                                        // 第二个 64 位字：第 69 项可读，第 64 项只写
+    p.ent[2][69].access = NVN_GPU_ACC_R; p.ent[2][64].access = NVN_GPU_ACC_W;
+    rp_prog_read_mask_update(&p);
+    CHECK(p.read_mask_ready);
+    CHECK(p.read_mask[0][0] == ((UINT64_C(1) << 0) | (UINT64_C(1) << 1)) && p.read_mask[0][1] == 0);
+    CHECK(p.read_mask[1][0] == (UINT64_C(1) << 0) && p.read_mask[1][1] == 0);
+    CHECK(p.read_mask[2][0] == 0 && p.read_mask[2][1] == (UINT64_C(1) << 5));
+    CHECK(p.read_mask[3][0] == 0 && p.read_mask[3][1] == 0 && p.read_mask[4][0] == 0 && p.read_mask[4][1] == 0);
+}
+
 // ---------- 嵌套池：一个池的存储落在另一个池的区间里（#1345） ----------
 // 契约：命中的是「起点不超过地址、且真正覆盖 [addr, addr+len) 的池里起点最大的那个」。
 // 旧实现只取「起点不超过地址的最后一个池」，候选装不下就返回 0——大池会被区间内的小池遮蔽。
@@ -11625,6 +11686,75 @@ static void t_frame_take_delta(void) {
     rp_exec_totals(&tn, &ts); CHECK(ts >= 3);              // 累计只增：至少有本例这 3 次
 }
 
+// 帧级绘制笔数（g_fr_draws）改成每层列表局部累加、出口一次归并：每个出口都要归并，读数与逐笔原子加逐位相同。
+//   期望值按记录数手算：外层 2 笔 DRAW + 1 笔 DRAW_IDX、CALL 进去的子列表 2 笔（子列表自己的出口归并）→ 5；
+//   坏记录出口（按 END 处理）：坏记录之前 3 笔、之后 1 笔不执行 → 3；空列表 → 0。
+static void t_frame_draws_merge(void) {
+    uint64_t ns = 0, dr = 0, sb = 0;
+    rp_frame_take(&ns, &dr, &sb);                          // 先清掉之前用例留下的账
+    stream sub = {0}; q_draw(&sub); q_draw(&sub); end(&sub);
+    stream a = {0}; q_env(&a); q_draw(&a);
+    uint64_t h = (uint64_t)(uintptr_t)sub.b; memcpy(put(&a, OP_CALL, 8), &h, 8);
+    q_draw(&a);
+    { p_draw_idx *di = put(&a, OP_DRAW_IDX, sizeof *di); di->prim = 4; di->itype = 2; di->count = 3; di->instances = 1; }
+    end(&a);
+    uint64_t d0 = rp_present_draw_count();
+    submit1(&a); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(rp_present_draw_count() - d0 == 5);
+    rp_frame_take(&ns, &dr, &sb); CHECK(dr == 5 && sb == 1);
+    nvn_unimpl_reset();
+    stream b = {0}; q_draw(&b); q_draw(&b); q_draw(&b);
+    op_hdr bad = {OP_DRAW, 12}; memcpy(b.b + b.n, &bad, 8); b.n += 16;   // 长度不是 8 的倍数：坏记录出口
+    q_draw(&b); end(&b);
+    d0 = rp_present_draw_count();
+    submit1(&b); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(nvn_unimpl_count("rec", "bad_record") == 1);
+    CHECK(rp_present_draw_count() - d0 == 3);
+    rp_frame_take(&ns, &dr, &sb); CHECK(dr == 3);
+    stream e = {0}; end(&e); d0 = rp_present_draw_count(); submit1(&e); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(rp_present_draw_count() == d0);
+    rp_frame_take(&ns, &dr, &sb); CHECK(dr == 0);
+}
+
+// 计算写之后的读扫描（rp_draw.c，按 read_mask 位图只走「有读访问位或常量缓冲」的布局项）：
+//   同一提交里计算派发写一段存储缓冲，紧接着图形绘制读这段：读它的项要发现写后读、补一道计算→图形屏障；不读的项（无读访问位、不是常量缓冲）不补。
+//   两档必须读数相同：手工程序（read_mask_ready = 0，扫描时现铺位图）与注册过的程序（rp_prog_read_mask_update 算好的位图）。
+//   读项放在第 70 项（第二个 64 位字），前面 69 项是不读的存储缓冲项：位图跨字、跳过不读项都要走到。期望值按用例构造手算。
+static void t_compute_read_scan(void) {
+    static const char *const kn[] = {"存储缓冲读项", "常量缓冲项", "不读的项"};
+    for (int ready = 0; ready < 2; ready++)
+        for (int kase = 0; kase < 3; kase++) {
+            ubop_fresh(); rp_draw_reset();
+            const uint64_t base = (uint64_t)(uintptr_t)g_pmem;
+            g_cprog.nent[0] = 1; ubop_ent(0, NVN_RB_SBUFP, 2, NVN_GPU_ACC_RW);   // 计算阶段：写存储缓冲槽 2
+            stream s = {0};
+            put_bind(&s, OP_BIND_SSBO, 5, 2, base + PG, 256);
+            put_dispatch1(&s);
+            q_env(&s);
+            const unsigned at = 69;
+            for (unsigned i = 0; i < at; i++) {   // 不读的填充项：同一段存储缓冲、没有访问位
+                nvn_gpu_layout_ent *f = &g_fprog.ent[0][i];
+                f->cls = NVN_GPU_RES_SSBO; f->src_kind = NVN_RB_SBUFP; f->src_reg = 3; f->access = 0;
+            }
+            nvn_gpu_layout_ent *e = &g_fprog.ent[0][at];
+            if (kase == 1) { e->cls = NVN_GPU_RES_UBO; e->src_kind = NVN_RB_CBUF; e->src_reg = 2; put_bind(&s, OP_BIND_UBO, 0, 2, base + PG, 256); }
+            else { e->cls = NVN_GPU_RES_SSBO; e->src_kind = NVN_RB_SBUFP; e->src_reg = 2; e->access = kase == 0 ? NVN_GPU_ACC_R : 0; put_bind(&s, OP_BIND_SSBO, 0, 2, base + PG, 256); }
+            put_bind(&s, OP_BIND_SSBO, 0, 3, base + PG, 256);
+            g_fprog.nent[0] = at + 1;
+            if (ready) rp_prog_read_mask_update(&g_fprog);
+            q_draw(&s); end(&s);
+            const int disp0 = g_ndisp, draws0 = g_gdraws, bar0 = g_compute_read_barriers;
+            submit1(&s);
+            const int got = g_compute_read_barriers - bar0, disp = g_ndisp - disp0, drew = g_gdraws - draws0;
+            fake_complete(NVN_GPU_DONE_OK); nvn_be_pool_del(g_pmem);
+            const int want = kase != 2;
+            if (got != want || disp != 1 || drew != 1)
+                printf("计算写后读扫描 %s ready=%d：屏障 %d（期望 %d）、派发 %d（期望 1）、绘制 %d（期望 1）\n", kn[kase], ready, got, want, disp, drew);
+            CHECK(got == want && disp == 1 && drew == 1);
+        }
+    g_fprog.read_mask_ready = 0; pass_fresh();
+}
+
 // 会话收尾那一行走真实收尾路径（nvn_be_shutdown_session），不直接调 rp_pool_stats_end：收尾里漏接这一调用时本例必红。
 // 收尾会把回放核心整份复位，所以放在 main 的最后、所有别的用例之后。
 static void t_pool_stats_shutdown(void) {
@@ -12330,6 +12460,11 @@ int main(int argc, char **argv) {
     t_pools();
     t_pool_many();
     t_pool_memo();
+#ifdef S2A_GPU_LAND_TEST
+    t_sb_len_memo();
+    t_sb_len_memo_noepoch();
+#endif
+    t_prog_read_mask();
     t_pool_nested();
     t_tex_init_registers_only();
     t_alias();
@@ -12520,6 +12655,8 @@ int main(int argc, char **argv) {
     t_fps_target_segments();
     t_pool_stats();
     t_frame_take_delta();
+    t_frame_draws_merge();
+    t_compute_read_scan();
     t_misc_fast();
 #ifdef S2A_TEST_TREG_SCRUB
     t_hist_gate();
