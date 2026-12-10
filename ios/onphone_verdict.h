@@ -29,6 +29,13 @@ double s2a_opp_s7_frac(const char *phase, long done, long total, long *keys);
 //   后面没开始的段加先验。总进度 = 已用 / (已用 + 本值)：按时间算，不按固定权重
 double s2a_opp_eta(int n, const double *prior, const int *done, int cur, double frac, double cur_elapsed, int *rated);
 
+// 验收用测试开关 S2A_ONPHONE_ACTION（tests/真机契约.md；只有 devicectl 起 App 能带环境变量，玩家点开不会有）：解析成出包页上的一个按钮动作。
+//   open = 游戏库「在这台 iPhone 上出包」；pack:<Documents 下相对路径> = 选好这个原件开始出包；keys:<相对路径> = 选好这份密钥；
+//   resume = 出包页「继续 / 重试」；discard = 出包页「放弃 / 取消」并确认。pack / keys 把 docs/<相对路径> 写进 path。
+//   v 空 / NULL → S2A_OPA_NONE；动作不认得、路径空 / 绝对 / 含 .. 段、path 放不下 → S2A_OPA_BAD（不猜，照原文报）。
+enum { S2A_OPA_BAD = -1, S2A_OPA_NONE = 0, S2A_OPA_OPEN, S2A_OPA_PACK, S2A_OPA_KEYS, S2A_OPA_RESUME, S2A_OPA_DISCARD };
+int s2a_opp_test_action(const char *v, const char *docs, char *path, size_t cap);
+
 #ifdef __cplusplus
 }
 #endif

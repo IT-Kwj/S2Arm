@@ -12,6 +12,11 @@
 #   ⑦ 装完后台编（s2a_onphone_pipelines_bg_run）：清单 4 对 = 已有输出 1、可编 2（其中 1 对在种子 R 行里）、缺源码 1 →
 #      退 0、bg_stats {n 4, seed_first 1, built 2, had 1, nosrc 1, fail 0}、两对文件出现、种子那对先编（修改时间早）、.bg/ 删掉；再调一次退 1（没有清单）；
 #      进度行 bg_progress.tsv：首行 0/4、末行 4/4（出包进度协议，阶段「装完后台编·基础管线」）
+#   ⑧ 让路（出包在跑时停下）：同一张 2 对清单、1 路——yield 一上来就要让 → 退 4、一对没编、不写 bg_stats、.bg/ 留着；
+#      yield 第 1 问放行、第 2 问起要让 → 退 4、编成 1 对；再不让路跑一遍 → 退 0、编成 1、已有 1、.bg/ 删掉（续跑接得上）
+#   ⑨ 换包（同一路径换成另一份：装库 / 推送 / 重装）：编到一半把目录挪走、原路径放一份新包（只有清单）——
+#      开编前就换 → 退 5、新包清单原样、新包里没有统计也没有产物；编完 1 对后换 → 退 5、那 1 对落在旧的那份里、新包原样
+#   ⑩ 同一片元的长清单（单阶段程序的款，每个顶点配同一个覆盖片元）：8 对共用一段片元源码、S2A_BG_LANES=3 → bg_stats lanes 3、编成 8（原先按片元切只 1 个单元、只开 1 路）
 # 期望手写（不取自被测实现的输出）：文件名按设备同一公式另算；压缩件解压后前 4 字节应是归档魔数。
 set -u
 H=$(cd "$(dirname "$0")/.." && pwd)
@@ -131,9 +136,10 @@ shutil.copy(os.path.join(pd, want), os.path.join(bd, want))   # 第一对已有�
 sd = os.path.join(T, 'bgt', 'wire'); os.makedirs(sd)
 pad = lambda k: (k + '_b').encode().ljust(24, b'\0')
 open(os.path.join(sd, 'pso_user.tsv'), 'w').write('S\tX\nR\t' + (pad(VK) + pad(K2B) + b'\1' * 40).hex() + '\nQ\tunknown\n')
-L.s2a_onphone_pipelines_bg_run.argtypes = [c, c, c, n]
+YF = ctypes.CFUNCTYPE(ctypes.c_int)
+L.s2a_onphone_pipelines_bg_run.argtypes = [c, c, YF, c, n]
 sm = ctypes.create_string_buffer(2048)
-brc = L.s2a_onphone_pipelines_bg_run(bd.encode(), sd.encode(), sm, ctypes.c_size_t(len(sm)))
+brc = L.s2a_onphone_pipelines_bg_run(bd.encode(), sd.encode(), YF(), sm, ctypes.c_size_t(len(sm)))
 print('bg_rc', brc, sm.value.decode(errors='replace')[:300])
 st = json.load(open(os.path.join(bd, 'bg_stats.json')))
 print('bg_stats', {k: st[k] for k in ('n', 'seed_first', 'built', 'had', 'nosrc', 'fail')} == {'n': 4, 'seed_first': 1, 'built': 2, 'had': 1, 'nosrc': 1, 'fail': 0}, st)
@@ -143,7 +149,56 @@ print('bg_seed_first', os.path.isfile(fa) and os.path.isfile(fb) and os.stat(fb)
 print('bg_gone', not os.path.exists(os.path.join(bd, '.bg')))
 pl = [l.split('\t') for l in open(os.path.join(bd, 'bg_progress.tsv'), encoding='utf-8').read().splitlines()]
 print('bg_prog', len(pl) >= 2 and all(len(r) == 4 and r[1] == '装完后台编·基础管线' and r[3] == '4' for r in pl) and pl[0][2] == '0' and pl[-1][2] == '4', pl)
-print('bg_again', L.s2a_onphone_pipelines_bg_run(bd.encode(), sd.encode(), sm, ctypes.c_size_t(len(sm))))
+print('bg_again', L.s2a_onphone_pipelines_bg_run(bd.encode(), sd.encode(), YF(), sm, ctypes.c_size_t(len(sm))))
+
+# ⑧ 让路：2 对清单（共用片元源码 F2），1 路
+os.environ['S2A_BG_LANES'] = '1'
+yd = os.path.join(T, 'bgy', 'pipelines.ios26'); ys = os.path.join(yd, '.bg', 'src'); os.makedirs(ys)
+for b in (VF, F2): open(os.path.join(ys, sh(b) + '.metal'), 'wb').write(b)
+open(os.path.join(yd, '.bg', 'plan.tsv'), 'w').write('# 表头\n' + ''.join('\t'.join(r) + '\n' for r in rows[1:3]))
+yout = lambda: sorted(x for x in os.listdir(yd) if x.endswith('.mtl4archive.lzfse'))
+r1 = L.s2a_onphone_pipelines_bg_run(yd.encode(), None, YF(lambda: 1), sm, ctypes.c_size_t(len(sm)))
+print('yield_all', r1 == 4 and yout() == [] and not os.path.exists(os.path.join(yd, 'bg_stats.json')) and os.path.isfile(os.path.join(yd, '.bg', 'plan.tsv')), r1, sm.value.decode(errors='replace')[:200])
+asked = [0]
+def once():
+    asked[0] += 1
+    return 0 if asked[0] == 1 else 1
+r2 = L.s2a_onphone_pipelines_bg_run(yd.encode(), None, YF(once), sm, ctypes.c_size_t(len(sm)))
+print('yield_after1', r2 == 4 and len(yout()) == 1 and not os.path.exists(os.path.join(yd, 'bg_stats.json')) and os.path.isfile(os.path.join(yd, '.bg', 'plan.tsv')), r2, yout())
+r3 = L.s2a_onphone_pipelines_bg_run(yd.encode(), None, YF(), sm, ctypes.c_size_t(len(sm)))
+st3 = json.load(open(os.path.join(yd, 'bg_stats.json'))) if os.path.isfile(os.path.join(yd, 'bg_stats.json')) else {}
+print('yield_resume', r3 == 0 and len(yout()) == 2 and {k: st3.get(k) for k in ('n', 'built', 'had', 'nosrc', 'fail')} == {'n': 2, 'built': 1, 'had': 1, 'nosrc': 0, 'fail': 0} and not os.path.exists(os.path.join(yd, '.bg')), r3, st3)
+
+# ⑨ 换包：每对编之前要问一次 yield，借它在第 k 问时把目录换掉（换后照常放行，看实现自己认不认得出包换了）
+NEWPLAN = '# 新包的清单\n'
+def swap_case(tag, at):
+    d = os.path.join(T, 'bgs_' + tag, 'pipelines.ios26'); s_ = os.path.join(d, '.bg', 'src'); os.makedirs(s_)
+    for b in (VF, F2): open(os.path.join(s_, sh(b) + '.metal'), 'wb').write(b)
+    open(os.path.join(d, '.bg', 'plan.tsv'), 'w').write('# 表头\n' + ''.join('\t'.join(r) + '\n' for r in rows[1:3]))
+    old = d + '.old'; k = [0]
+    def hook():
+        k[0] += 1
+        if k[0] == at:
+            os.rename(d, old); os.makedirs(os.path.join(d, '.bg')); open(os.path.join(d, '.bg', 'plan.tsv'), 'w').write(NEWPLAN)
+        return 0
+    rc = L.s2a_onphone_pipelines_bg_run(d.encode(), None, YF(hook), sm, ctypes.c_size_t(len(sm)))
+    arcs = lambda x: sorted(f for f in os.listdir(x) if f.endswith('.mtl4archive.lzfse')) if os.path.isdir(x) else []
+    new_ok = open(os.path.join(d, '.bg', 'plan.tsv')).read() == NEWPLAN if os.path.isfile(os.path.join(d, '.bg', 'plan.tsv')) else False
+    return rc, new_ok, os.path.exists(os.path.join(d, 'bg_stats.json')), arcs(d), arcs(old), sm.value.decode(errors='replace')[:200]
+a = swap_case('a', 1)
+print('swap_before', a[0] == 5 and a[1] and not a[2] and a[3] == [] and a[4] == [], a)
+b = swap_case('b', 2)
+print('swap_after1', b[0] == 5 and b[1] and not b[2] and b[3] == [] and len(b[4]) == 1, b)
+# ⑩ 同一片元的长清单也要多路（单阶段程序的款：每个顶点着色器配同一个覆盖片元，12-09 真机 4021 对只开 1 路）：8 对共用片元 F2、指定 3 路 → 3 路、8 对全编成
+os.environ['S2A_BG_LANES'] = '3'
+md = os.path.join(T, 'bgm', 'pipelines.ios26'); os.makedirs(os.path.join(md, '.bg', 'src'))
+for b in (VF, F2): open(os.path.join(md, '.bg', 'src', sh(b) + '.metal'), 'wb').write(b)
+mrows = [('%016X' % (0xA0 + i), K2A, 'main0_d', 'sAA_main0', sh(VF), sh(F2)) for i in range(8)]
+open(os.path.join(md, '.bg', 'plan.tsv'), 'w').write('# 表头\n' + ''.join('\t'.join(r) + '\n' for r in mrows))
+rm = L.s2a_onphone_pipelines_bg_run(md.encode(), None, YF(), sm, ctypes.c_size_t(len(sm)))
+sm_ = json.load(open(os.path.join(md, 'bg_stats.json'))) if os.path.isfile(os.path.join(md, 'bg_stats.json')) else {}
+print('one_frag_lanes', rm == 0 and sm_.get('lanes') == 3 and sm_.get('built') == 8 and sm_.get('fail') == 0, rm, {k: sm_.get(k) for k in ('lanes', 'built', 'fail', 'n')})
+del os.environ['S2A_BG_LANES']
 
 # 压缩件解压后应是归档（前 4 字节不是 lzfse 流的块头，而是解开的归档）
 lc = ctypes.CDLL('/usr/lib/libcompression.dylib')
@@ -176,6 +231,12 @@ ck "⑦ 种子里的对先编" "grep -qx 'bg_seed_first True' <<< \"$out\""
 ck "⑦ 走完删 .bg/" "grep -qx 'bg_gone True' <<< \"$out\""
 ck "⑦ 进度行：bg_progress.tsv 首行 0/4、末行 4/4，同出包进度协议" "grep -q '^bg_prog True' <<< \"$out\""
 ck "⑦ 再调没有清单退 1" "grep -qx 'bg_again 1' <<< \"$out\""
+ck "⑧ 一上来就让路：退 4、没编、不写 bg_stats、清单留着" "grep -q '^yield_all True' <<< \"$out\""
+ck "⑧ 编 1 对后让路：退 4、出 1 对、清单留着" "grep -q '^yield_after1 True' <<< \"$out\""
+ck "⑧ 不让路再跑：退 0、编成 1 已有 1、删 .bg/" "grep -q '^yield_resume True' <<< \"$out\""
+ck "⑨ 开编前换包：退 5、新包清单原样、新包无统计无产物" "grep -q '^swap_before True' <<< \"$out\""
+ck "⑨ 编完 1 对后换包：退 5、那对落在旧的那份、新包原样" "grep -q '^swap_after1 True' <<< \"$out\""
+ck "⑩ 同一片元的 8 对清单指定 3 路：开 3 路、8 对全编成" "grep -q '^one_frag_lanes True' <<< \"$out\""
 cat > "$T/probe.m" <<'M'
 // 查归档：库按 D 路字节 newLibraryWithData 载入（设备读法），描述同 build_pipeline_pair（只给两个函数描述）
 #import <Metal/Metal.h>

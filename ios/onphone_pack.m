@@ -459,20 +459,24 @@ static int write_manifest(NSString *root, char *why, size_t wn) {
 }
 // ---- 装完后台编基础管线 ----
 // 段 7 把逐对基础管线的清单与源码留在 <资源包>/shaders/direct/pipelines.ios<版本>/.bg/，这里在后台串行队列上逐款调
-//   s2a_onphone_pipelines_bg_run（ios/onphone_pack_shader.m：已有输出跳过、可续、种子里的对先编）。装库完对这一款调一次；
+//   s2a_onphone_pipelines_bg_run（ios/onphone_pack_shader.m：已有输出跳过、可续、种子里的对先编）。
+//   出包在跑时让路（s2a_onphone_pack_active 当 yield）：停下、清单留着；出包一结束（出好 / 失败 / 取消，runner 末尾 bg_after_pack）再起，
+//   出好的那款排最前，其余款接着编——不在装库段里起（那时出包还算在跑，起了也当场让路；旧做法会让上一轮对着被换掉的旧资源包空转）。
 //   游戏库出现时（App 每次起来）对所有款再扫一遍——被杀、玩着游戏退出的接着编，编完的没有清单、当场返回
-void s2a_pipelines_bg_kick(const char *only_gid) {
+void s2a_pipelines_bg_kick(const char *first_gid) {
 #if TARGET_OS_TV
-    (void)only_gid;   // tvOS 不编 onphone_pack_shader.m（没有段 7 着色器出库，不会留下 .bg 清单）
+    (void)first_gid;   // tvOS 不编 onphone_pack_shader.m（没有段 7 着色器出库，不会留下 .bg 清单）
 #else
     static dispatch_queue_t q; static dispatch_once_t once;
     dispatch_once(&once, ^{ q = dispatch_queue_create("s2a.pipelines.bg", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0)); });
     char docs[1024]; s2a_container_docs(docs, sizeof docs);
-    NSString *D = @(docs), *one = only_gid ? @(only_gid) : nil;
+    NSString *D = @(docs), *one = first_gid ? @(first_gid) : nil;
     dispatch_async(q, ^{ @autoreleasepool {
         NSFileManager *fm = NSFileManager.defaultManager;
         NSString *games = [D stringByAppendingPathComponent:@"games"];
-        for (NSString *g in one ? @[one] : [fm contentsOfDirectoryAtPath:games error:nil]) {
+        NSMutableArray<NSString *> *order = [NSMutableArray arrayWithArray:[fm contentsOfDirectoryAtPath:games error:nil] ?: @[]];
+        if (one) { [order removeObject:one]; [order insertObject:one atIndex:0]; }
+        for (NSString *g in order) {
             if (g.length != 16) continue;
             char gd[1300], data[2200]; snprintf(gd, sizeof gd, "%s/%s", games.UTF8String, g.UTF8String);
             if (s2a_pack_root(data, sizeof data, gd) <= 0) continue;
@@ -483,8 +487,12 @@ void s2a_pipelines_bg_kick(const char *only_gid) {
                 NSString *pd = [direct stringByAppendingPathComponent:n];
                 if (![fm fileExistsAtPath:[pd stringByAppendingPathComponent:@".bg/plan.tsv"]]) continue;
                 LOG("装完后台编基础管线：%s 开始（%s）", g.UTF8String, n.UTF8String);
-                char sm[1600]; int rc = s2a_onphone_pipelines_bg_run(pd.fileSystemRepresentation, seed.fileSystemRepresentation, sm, sizeof sm);
-                LOG("装完后台编基础管线：%s 退出 %d：%s", g.UTF8String, rc, sm);
+                char sm[1600]; int rc = 5;
+                for (int k = 0; k < 2 && rc == 5; k++) {   // 5 = 包换了：上一份作废，对换上来的这一份马上起一轮（它的清单在就编）
+                    rc = s2a_onphone_pipelines_bg_run(pd.fileSystemRepresentation, seed.fileSystemRepresentation, s2a_onphone_pack_active, sm, sizeof sm);
+                    LOG("装完后台编基础管线：%s 退出 %d：%s", g.UTF8String, rc, sm);
+                }
+                if (rc == 4) return;   // 让路给出包：余下各款也不起，出包结束后整轮再来
             }
         }
     } });
@@ -529,7 +537,6 @@ static int stage_install(char *why, size_t wn) {
     native_progress(0.9);
     [fm removeItemAtPath:trash error:nil];
     s2a_cloud_seed_fetch(docs, G.gid, 1);   // 不经电脑出包：同手机直导 .s2arm，补取云端管线种子（后台，立即返回）
-    s2a_pipelines_bg_kick(G.gid);   // 段 7 留下的逐对基础管线清单：装完就在后台编（种子先到的对排前面；没编到的运行时用基础版本顶上）
     dispatch_async(dispatch_get_main_queue(), ^{ if (s2a_shell_refresh) s2a_shell_refresh(); });
     cverdict("装进游戏库的包", parts, "产物里既没有资源包也没有程序包", NULL);
     return 0;
@@ -538,6 +545,26 @@ fail:
 }
 
 // ---- 编排线程 ----
+
+// 出包结束（出好 / 失败 / 取消，G.active 已清）：起装完后台编。出好的那款排最前（段 7 留下的逐对清单，种子里的对先编；没编到的运行时用基础版本顶上），
+//   其余款（出包时让路停下的）接着编
+static void bg_after_pack(const char *gid) { s2a_pipelines_bg_kick(gid && strlen(gid) == 16 ? gid : NULL); }
+// 删工作目录前留下本单的子步日志（<工作目录>/logs.last，上一单的挪成 logs.prev）：段 7 出库的路数、各计数器用时只在 job 里的
+//   shader_build.log / 出库 build.log / progress.tsv（12-09 第 10 局冷态段 7 3214 秒，出好后 job 整个删掉，拆不了账）。只拷 .log 与 progress.tsv，按相对路径放
+static void keep_job_logs(NSString *job) {
+    NSFileManager *fm = NSFileManager.defaultManager; NSString *work = job.stringByDeletingLastPathComponent;
+    NSString *last = [work stringByAppendingPathComponent:@"logs.last"], *prev = [work stringByAppendingPathComponent:@"logs.prev"];
+    [fm removeItemAtPath:prev error:nil]; [fm moveItemAtPath:last toPath:prev error:nil];
+    NSDirectoryEnumerator *en = [fm enumeratorAtPath:job]; NSString *rel; int n = 0;
+    while ((rel = en.nextObject)) {
+        if (![rel.pathExtension isEqualToString:@"log"] && ![rel.lastPathComponent isEqualToString:@"progress.tsv"]) continue;
+        NSString *src = [job stringByAppendingPathComponent:rel], *dst = [last stringByAppendingPathComponent:rel]; BOOL dir = NO;
+        if (![fm fileExistsAtPath:src isDirectory:&dir] || dir) continue;
+        [fm createDirectoryAtPath:dst.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+        if ([fm copyItemAtPath:src toPath:dst error:nil]) n++;
+    }
+    plog("子步日志 %d 份留在 %s（上一单的在 logs.prev）", n, last.UTF8String);
+}
 
 static void *runner(void *a) {
     (void)a;
@@ -578,6 +605,7 @@ static void *runner(void *a) {
                 snprintf(G.why, sizeof G.why, S2AL(@"onphonePack.fail.stage").UTF8String, s2a_onphone_pack_stage_name(s).UTF8String, why[0] ? why : "?");
                 save_job_locked(); notify_locked(1); G.active = 0; G.cb = NULL; pthread_mutex_unlock(&g_mu);
                 if (scoped) [scoped stopAccessingSecurityScopedResource];
+                bg_after_pack(NULL);
                 return NULL;
             } else G.status[s] = S2A_OPP_ST_DONE;
             {   // 段结论行（零产出 = 【黄】具名行；判断只在 s2a_opp_verdict）
@@ -593,17 +621,20 @@ static void *runner(void *a) {
         }
         G.state = S2A_OPP_DONE; clock_run_locked(0);
         plog("🟢 出好了：%s（%s），用时 %.0f 秒，全单 phys_footprint 峰值 %.1f MB%s%s", G.name, G.gid, G.elapsed_acc, G.peak / 1048576.0, G.note[0] ? "；" : "", G.note);
-        { NSString *j = @(G.job); pthread_mutex_unlock(&g_mu); [NSFileManager.defaultManager removeItemAtPath:j error:nil]; pthread_mutex_lock(&g_mu); }
+        { NSString *j = @(G.job); pthread_mutex_unlock(&g_mu); keep_job_logs(j); [NSFileManager.defaultManager removeItemAtPath:j error:nil]; pthread_mutex_lock(&g_mu); }
+        char done_gid[sizeof G.gid]; snprintf(done_gid, sizeof done_gid, "%s", G.gid);
         notify_locked(1); G.active = 0; G.cb = NULL; pthread_mutex_unlock(&g_mu);
         if (scoped) [scoped stopAccessingSecurityScopedResource];
+        bg_after_pack(done_gid);
         return NULL;
     cancelled:
         G.state = S2A_OPP_CANCELLING; notify_locked(1);
-        { NSString *j = @(G.job); pthread_mutex_unlock(&g_mu); [NSFileManager.defaultManager removeItemAtPath:j error:nil]; pthread_mutex_lock(&g_mu); }
+        { NSString *j = @(G.job); pthread_mutex_unlock(&g_mu); keep_job_logs(j); [NSFileManager.defaultManager removeItemAtPath:j error:nil]; pthread_mutex_lock(&g_mu); }
         G.state = S2A_OPP_CANCELLED; clock_run_locked(0); plog("已取消：工作目录已删（段「%s」）", ST[G.stage].key);
         for (int i = 0; i < S2A_OPP_COUNT; i++) if (G.status[i] == S2A_OPP_ST_RUNNING) G.status[i] = S2A_OPP_ST_TODO;   // 没做完的段不再显示进行中
         notify_locked(1); G.active = 0; G.cb = NULL; pthread_mutex_unlock(&g_mu);
         if (scoped) [scoped stopAccessingSecurityScopedResource];
+        bg_after_pack(NULL);
         return NULL;
     }
 }

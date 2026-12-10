@@ -19,6 +19,8 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <BackgroundTasks/BackgroundTasks.h>
 #include "onphone_pack.h"
+#include "onphone_verdict.h"   // s2a_opp_test_action：测试开关 S2A_ONPHONE_ACTION 解析
+#include "s2a_docs.h"          // s2a_container_docs：测试开关的相对路径按容器 Documents 算
 #include "native.h"
 #import "notice.h"           // s2a_notice_button / s2a_notice_accent：同宿主提示页的胶囊按钮与品牌色
 #import "picker_present.h"   // s2a_present_picker
@@ -32,6 +34,9 @@ static NSString *keys_path(void) { return [NSHomeDirectory() stringByAppendingPa
 @end
 static __weak S2AOnPhonePackVC *g_page;
 static s2a_opp_snapshot g_last;
+static void act_resume(void);                        // 出包页「继续 / 重试」
+static void act_discard(S2AOnPhonePackVC *vc);      // 出包页「放弃 / 取消」确认之后；vc 可空（测试开关、出包页没开）
+static void pick_game(void);
 
 // ---- 后台：beginBackgroundTask + BGContinuedProcessingTask ----
 static UIBackgroundTaskIdentifier g_bgt;   // lifecycle_init 里置 UIBackgroundTaskInvalid（它不是编译期常量）
@@ -259,7 +264,7 @@ static NSString *fmt_bytes(uint64_t b) { return [NSByteCountFormatter stringFrom
 }
 - (void)rebuildButtons:(const s2a_opp_snapshot *)s {
     for (UIView *v in _buttons.arrangedSubviews) [v removeFromSuperview];
-    __weak S2AOnPhonePackVC *ws = self; NSString *work = work_dir(), *keys = keys_path();
+    __weak S2AOnPhonePackVC *ws = self;
     int st = s->state;
     if (st == S2A_OPP_RUNNING || st == S2A_OPP_PAUSING) {
         [self addButton:S2AL(@"onphonePack.btn.pause") primary:NO id:@"onphonePack.pause" tap:^{ s2a_onphone_pack_pause(); }];
@@ -269,8 +274,7 @@ static NSString *fmt_bytes(uint64_t b) { return [NSByteCountFormatter stringFrom
             [self addButton:S2AL(@"onphonePack.btn.continue") primary:YES id:@"onphonePack.continue" tap:^{ s2a_onphone_pack_continue(); cpt_submit(); }];
         [self addButton:S2AL(@"onphonePack.btn.cancel") primary:NO id:@"onphonePack.cancel" tap:^{ [ws confirmCancel]; }];
     } else if (st == S2A_OPP_SAVED || st == S2A_OPP_FAILED) {
-        [self addButton:st == S2A_OPP_FAILED ? S2AL(@"onphonePack.btn.retry") : S2AL(@"onphonePack.btn.continue") primary:YES id:@"onphonePack.resume" tap:^{
-            if (s2a_onphone_pack_resume(work.fileSystemRepresentation, keys.fileSystemRepresentation, on_snapshot, NULL) == 0) cpt_submit(); }];
+        [self addButton:st == S2A_OPP_FAILED ? S2AL(@"onphonePack.btn.retry") : S2AL(@"onphonePack.btn.continue") primary:YES id:@"onphonePack.resume" tap:^{ act_resume(); }];
         [self addButton:S2AL(@"onphonePack.btn.discard") primary:NO id:@"onphonePack.discard" tap:^{ [ws confirmCancel]; }];
     } else if (st == S2A_OPP_DONE) {
         [self addButton:S2AL(@"onphonePack.btn.library") primary:YES id:@"onphonePack.library" tap:^{ [ws dismissViewControllerAnimated:YES completion:nil]; }];
@@ -281,11 +285,7 @@ static NSString *fmt_bytes(uint64_t b) { return [NSByteCountFormatter stringFrom
 - (void)confirmCancel {
     UIAlertController *a = [UIAlertController alertControllerWithTitle:S2AL(@"onphonePack.cancel.title") message:S2AL(@"onphonePack.cancel.body") preferredStyle:UIAlertControllerStyleAlert];
     [a addAction:[UIAlertAction actionWithTitle:S2AL(@"onphonePack.cancel.no") style:UIAlertActionStyleCancel handler:nil]];
-    [a addAction:[UIAlertAction actionWithTitle:S2AL(@"onphonePack.cancel.yes") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) { (void)x;
-        BOOL running = s2a_onphone_pack_active();
-        s2a_onphone_pack_cancel();
-        if (!running) { s2a_onphone_pack_snapshot(&g_last); [self apply:&g_last]; }   // 上次留下 / 失败的：当场清理，没有编排线程回调；取编排层清理后的快照（已取消、没做完的段回到未做）
-    }]];
+    [a addAction:[UIAlertAction actionWithTitle:S2AL(@"onphonePack.cancel.yes") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) { (void)x; act_discard(self); }]];
     [self presentViewController:a animated:YES completion:nil];
 }
 @end
@@ -304,21 +304,16 @@ static void show_page(void) {
     UIViewController *top = top_vc(); if (!top) { LOG("【红】手机出包：没有窗口，出包页开不出来"); return; }
     [top presentViewController:vc animated:YES completion:nil];
 }
-@interface S2AOnPhonePickDelegate : NSObject <UIDocumentPickerDelegate> @property int keys; @end
-static S2AOnPhonePickDelegate *g_pick;
-static void pick_game(void);
-@implementation S2AOnPhonePickDelegate
-- (void)documentPicker:(UIDocumentPickerViewController *)c didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
-    (void)c; NSURL *u = urls.firstObject; if (!u) return;
-    if (self.keys) {   // prod.keys：拷一份进 App（选择器 asCopy 给的是临时副本）
-        NSFileManager *fm = NSFileManager.defaultManager; NSString *k = keys_path();
-        [fm createDirectoryAtPath:k.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
-        [fm removeItemAtPath:k error:nil]; NSError *e = nil;
-        BOOL ok = [fm copyItemAtPath:u.path toPath:k error:&e];
-        LOG("手机出包：密钥 %s → %s %s", u.lastPathComponent.UTF8String, k.UTF8String, ok ? "已存" : e.description.UTF8String);
-        if (ok) dispatch_async(dispatch_get_main_queue(), ^{ pick_game(); });
-        return;
-    }
+// 选择器选好之后的处理（按钮与测试开关 S2A_ONPHONE_ACTION 共用这两处，验收走的就是玩家那条路）
+static void keys_from_url(NSURL *u) {   // prod.keys：拷一份进 App（选择器 asCopy 给的是临时副本）
+    NSFileManager *fm = NSFileManager.defaultManager; NSString *k = keys_path();
+    [fm createDirectoryAtPath:k.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+    [fm removeItemAtPath:k error:nil]; NSError *e = nil;
+    BOOL ok = [fm copyItemAtPath:u.path toPath:k error:&e];
+    LOG("手机出包：密钥 %s → %s %s", u.lastPathComponent.UTF8String, k.UTF8String, ok ? "已存" : e.description.UTF8String);
+    if (ok) dispatch_async(dispatch_get_main_queue(), ^{ pick_game(); });
+}
+static void pack_from_url(NSURL *u) {
     BOOL scoped = [u startAccessingSecurityScopedResource];
     NSError *e = nil;
     NSData *bm = [u bookmarkDataWithOptions:0 includingResourceValuesForKeys:nil relativeToURL:nil error:&e];
@@ -329,6 +324,21 @@ static void pick_game(void);
     if (r) LOG("【黄】手机出包：没开始（%d：已有一单在跑或上次的活没处理）", r);
     else cpt_submit();
     show_page();
+}
+static void act_resume(void) {
+    if (s2a_onphone_pack_resume(work_dir().fileSystemRepresentation, keys_path().fileSystemRepresentation, on_snapshot, NULL) == 0) cpt_submit();
+}
+static void act_discard(S2AOnPhonePackVC *vc) {
+    BOOL running = s2a_onphone_pack_active();
+    s2a_onphone_pack_cancel();
+    if (!running) { s2a_onphone_pack_snapshot(&g_last); [vc apply:&g_last]; }   // 上次留下 / 失败的：当场清理，没有编排线程回调；取编排层清理后的快照（已取消、没做完的段回到未做）
+}
+@interface S2AOnPhonePickDelegate : NSObject <UIDocumentPickerDelegate> @property int keys; @end
+static S2AOnPhonePickDelegate *g_pick;
+@implementation S2AOnPhonePickDelegate
+- (void)documentPicker:(UIDocumentPickerViewController *)c didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    (void)c; NSURL *u = urls.firstObject; if (!u) return;
+    if (self.keys) keys_from_url(u); else pack_from_url(u);
 }
 @end
 static void present_picker(int keys) {
@@ -360,6 +370,29 @@ void s2a_onphone_pack_offer_resume(void) {
     if (!s2a_shell_onphone_pack_ok() || s2a_onphone_pack_active() || !s2a_onphone_pack_saved(work_dir().fileSystemRepresentation, &s)) return;
     g_last = s; LOG("手机出包：有上次没跑完的活（%s），弹出出包页等玩家决定", s.name[0] ? s.name : s.src_name);
     dispatch_async(dispatch_get_main_queue(), ^{ show_page(); });   // 下一拍：游戏库这一拍刚挂上，等它进窗口再盖出包页
+}
+// 验收用测试开关 S2A_ONPHONE_ACTION（tests/真机契约.md §1；只有 devicectl 起 App 能带环境变量，玩家点开不会有）：游戏库可操作后替玩家按出包页上的一个按钮，
+//   调的就是按钮 / 选择器回调那一个函数（s2a_shell_onphone_pack / pack_from_url / keys_from_url / act_resume / act_discard），只换掉「点」这一步：
+//   验收不依赖 UI 自动化点屏（那要在手机上输锁屏密码开自动化）。放弃不弹确认框（等同点了确认）。主线程，游戏库第一次出现时调（app.m s2a_shell_library_appeared）
+void s2a_onphone_pack_test_action(void) {
+    const char *v = getenv("S2A_ONPHONE_ACTION"); char docs[1024], path[1200];
+    s2a_container_docs(docs, sizeof docs);
+    int act = s2a_opp_test_action(v, docs, path, sizeof path);
+    if (act == S2A_OPA_NONE) return;
+    if (act == S2A_OPA_BAD) { LOG("【红】手机出包：测试开关 S2A_ONPHONE_ACTION=%s 不认得（open / pack:<Documents 下相对路径> / keys:<…> / resume / discard，路径不能绝对或含 ..）", v); return; }
+    if (!s2a_shell_onphone_pack_ok()) { LOG("【红】手机出包：测试开关 S2A_ONPHONE_ACTION=%s，但这份 App 不带手机出包组件", v); return; }
+    if ((act == S2A_OPA_PACK || act == S2A_OPA_KEYS) && ![NSFileManager.defaultManager fileExistsAtPath:@(path)]) { LOG("【红】手机出包：测试开关 S2A_ONPHONE_ACTION=%s，文件不在：%s", v, path); return; }
+    LOG("手机出包：测试开关 S2A_ONPHONE_ACTION=%s，替玩家按这一步", v);
+    NSString *ps = @(path);
+    dispatch_async(dispatch_get_main_queue(), ^{   // 下一拍：游戏库这一拍刚挂上（同 offer_resume），等它进窗口再盖出包页 / 选择器
+        switch (act) {
+            case S2A_OPA_OPEN: s2a_shell_onphone_pack(); break;
+            case S2A_OPA_PACK: pack_from_url([NSURL fileURLWithPath:ps]); break;
+            case S2A_OPA_KEYS: keys_from_url([NSURL fileURLWithPath:ps]); break;
+            case S2A_OPA_RESUME: act_resume(); show_page(); break;
+            case S2A_OPA_DISCARD: act_discard(g_page); break;
+        }
+    });
 }
 // 这份 App 带不带手机出包组件（App 包里有 Python.framework 与 phone_pack.py）：没有时游戏库不出这一行
 int s2a_shell_onphone_pack_ok(void) {

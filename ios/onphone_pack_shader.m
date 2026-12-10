@@ -12,6 +12,9 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdatomic.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <os/lock.h>
 #include <pthread.h>
 #include <mach/mach.h>
@@ -478,6 +481,11 @@ int s2a_onphone_build_warm_pair(const char *out_dir, char *err, size_t err_cap) 
 // 顺序：本款管线种子（wire/<程序号>/pso_user.tsv、pso_cloud.tsv 与随包 pso_manifest.tsv 的 R 行）里出现的对排前面（开局前缀），
 //   其余按清单原序（片元源码相同的连着，单槽缓存只编一次）。
 // 同一进程同一时刻只跑一份（单槽片元库缓存不可并发）：已有一份在跑返回 3。
+// 让路（12-09）：出包在跑时不编——两者抢同一台机器，且装库会把正在编的这款资源包换进 trash（源码没了，余下的对全记成缺源码、白编一轮）；
+//   每对编之前问 yield，要让就停、返回 4，.bg/ 原样留着，出包结束后由 onphone_pack.m 再起。
+// 认包按目录本身、不按路径：开跑时打开 pdir 记下身份（设备号 + inode），每对编之前核一次路径上还是不是它——
+//   换包（手机出包装库、电脑推送、重装、更新都会把同一路径换成新的一份）就立即停、返回 5，不写 bg_stats、不删 .bg/（那已是新包的），由新包自己起一轮。
+//   产物先编进本路的临时目录，再经目录句柄 renameat 放进这一份包；bg_stats 与删 .bg/ 也经句柄做——在编的那一对完成时包已换，落进的也是旧的那份。
 static pthread_mutex_t g_bg_mu = PTHREAD_MUTEX_INITIALIZER;
 
 // R 行 = pso_skey 十六进制：前 24 字节顶点键串、再 24 字节片元键串（C 字符串「<16 位键>_b」，同 base_pipelines.py seed_pairs）
@@ -501,12 +509,17 @@ static void bg_seed_pairs(NSString *f, NSMutableSet<NSString *> *out) {
     }
 }
 
-static int bg_run_locked(const char *pdir, const char *seed_dir, char *summary, size_t cap) {
+static int bg_run_locked(const char *pdir, const char *seed_dir, int (*yield)(void), char *summary, size_t cap) {
     NSString *P = @(pdir), *bg = [P stringByAppendingPathComponent:@".bg"], *plan = [bg stringByAppendingPathComponent:@"plan.tsv"];
     @autoreleasepool {
         CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
         NSString *txt = [NSString stringWithContentsOfFile:plan encoding:NSUTF8StringEncoding error:nil];
         if (!txt) { if (summary) snprintf(summary, cap, "后台基础管线：清单读不出（%s）", plan.UTF8String); return 2; }
+        int pfd = open(pdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC); struct stat id0;
+        if (pfd < 0 || fstat(pfd, &id0)) { if (pfd >= 0) close(pfd); if (summary) snprintf(summary, cap, "后台基础管线：目录打不开（%s）", pdir); return 2; }
+        BOOL (^swapped_now)(void) = ^BOOL { struct stat s; return stat(pdir, &s) || s.st_dev != id0.st_dev || s.st_ino != id0.st_ino; };
+        NSString *stage0 = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"s2a_bg_%d", getpid()]];
+        [NSFileManager.defaultManager removeItemAtPath:stage0 error:nil];
         NSMutableArray<NSArray<NSString *> *> *rows = [NSMutableArray array];
         for (NSString *l in [txt componentsSeparatedByString:@"\n"]) {
             if (!l.length || [l hasPrefix:@"#"]) continue;
@@ -521,41 +534,53 @@ static int bg_run_locked(const char *pdir, const char *seed_dir, char *summary, 
             [([seed containsObject:[NSString stringWithFormat:@"%@\t%@", c[0], c[1]].uppercaseString] ? first : rest) addObject:c];
         NSUInteger nseed = first.count; [first addObjectsFromArray:rest];
         NSString *src = [bg stringByAppendingPathComponent:@"src"];
-        __block _Atomic(size_t) ok = 0, have = 0, fail = 0, nosrc = 0, done = 0; char first_err[400] = "", *fe = first_err;
+        __block _Atomic(size_t) ok = 0, have = 0, fail = 0, nosrc = 0, done = 0; __block _Atomic(int) stop = 0, swapped = 0; char first_err[400] = "", *fe = first_err;
         // 按路数并行（12-09）：清单按片元源码切成连续的「单元」（同一段片元源码的对连着，一路里单槽片元缓存只编一次），各路按序领单元——种子对排在清单前面，所以先被领走。
         //   每路一个编译器（S2ABpLane），顶点库缓存各路共用。路数 = 核数一半、至多 4（编译在系统编译服务进程里跑；后台编可能与游戏同时，不吃满）；S2A_BG_LANES 可指定
-        NSMutableArray<NSValue *> *units = [NSMutableArray array];
-        for (NSUInteger i = 0; i < first.count;) {
-            NSUInteger j = i + 1; while (j < first.count && [first[j][5] isEqualToString:first[i][5]]) j++;
-            [units addObject:[NSValue valueWithRange:NSMakeRange(i, j - i)]]; i = j;
-        }
+        //   单元另设大小上限（每路约 8 个单元）：单阶段程序的款（每个顶点着色器配同一个覆盖片元，graphics 侧 SeparablePairs）整张清单只有一种片元源码，
+        //   只按片元切 = 1 个单元 = 只开 1 路（12-09 真机冷态 4021 对 1 路 2031 秒）。切开的代价是每段在领它的那路多编一次同一个片元
         long lanes = (long)NSProcessInfo.processInfo.activeProcessorCount / 2; if (lanes > 4) lanes = 4;
         const char *le = getenv("S2A_BG_LANES"); if (le && atol(le) > 0) lanes = atol(le);
-        if (lanes < 1) lanes = 1; if ((NSUInteger)lanes > units.count) lanes = units.count ? (long)units.count : 1;
+        if (lanes < 1) lanes = 1;
+        NSUInteger umax = (first.count + (NSUInteger)lanes * 8 - 1) / ((NSUInteger)lanes * 8); if (umax < 1) umax = 1;
+        NSMutableArray<NSValue *> *units = [NSMutableArray array];
+        for (NSUInteger i = 0; i < first.count;) {
+            NSUInteger j = i + 1; while (j < first.count && j - i < umax && [first[j][5] isEqualToString:first[i][5]]) j++;
+            [units addObject:[NSValue valueWithRange:NSMakeRange(i, j - i)]]; i = j;
+        }
+        if ((NSUInteger)lanes > units.count) lanes = units.count ? (long)units.count : 1;
         // 进度行（只回界面不写进度文件的步骤，卡死和在走分不清）：<pdir>/bg_progress.tsv，出包进度同一协议「时刻\t阶段\t已完成\t总数」，
         //   开头 0、每过 1% 或 5 秒一行、末行满数；走完留着（诊断 / 判官读）
-        __block FILE *pf = fopen([P stringByAppendingPathComponent:@"bg_progress.tsv"].fileSystemRepresentation, "w");
+        int pfdw = openat(pfd, "bg_progress.tsv", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        __block FILE *pf = pfdw >= 0 ? fdopen(pfdw, "w") : NULL;
         size_t step = first.count / 100 ? first.count / 100 : 1; __block time_t last = 0; __block os_unfair_lock pmu = OS_UNFAIR_LOCK_INIT;
         void (^prog)(size_t) = ^(size_t d) { if (pf) { fprintf(pf, "%lld\t装完后台编·基础管线\t%zu\t%zu\n", (long long)time(NULL), d, (size_t)first.count); fflush(pf); last = time(NULL); } };
         prog(0);
         __block _Atomic(NSUInteger) next = 0;
         dispatch_apply((size_t)lanes, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t lane) {
-            (void)lane; S2ABpLane *L = [S2ABpLane new];
-            for (NSUInteger u; (u = atomic_fetch_add(&next, 1)) < units.count;) {
+            S2ABpLane *L = [S2ABpLane new];
+            NSString *stage = [stage0 stringByAppendingPathComponent:[NSString stringWithFormat:@"%zu", lane]];
+            [NSFileManager.defaultManager createDirectoryAtPath:stage withIntermediateDirectories:YES attributes:nil error:nil];
+            for (NSUInteger u; !atomic_load(&stop) && (u = atomic_fetch_add(&next, 1)) < units.count;) {
                 NSRange r = units[u].rangeValue; NSData *fs = nil;
                 for (NSUInteger i = r.location; i < NSMaxRange(r); i++) {
+                    if (atomic_load(&stop) || (yield && yield())) { atomic_store(&stop, 1); break; }
+                    if (swapped_now()) { atomic_store(&swapped, 1); atomic_store(&stop, 1); break; }
                     NSArray<NSString *> *c = first[i];
                     size_t d = atomic_fetch_add(&done, 1) + 1;
                     if (d % step == 0 || time(NULL) - last >= 5) { os_unfair_lock_lock(&pmu); if (d < first.count) prog(d); os_unfair_lock_unlock(&pmu); }
                     @autoreleasepool {
-                        NSString *out = [P stringByAppendingPathComponent:[hybrid_pkg_name(c[0], c[1], c[2]) stringByAppendingString:@".mtl4archive.lzfse"]];
-                        if ([NSFileManager.defaultManager fileExistsAtPath:out]) { atomic_fetch_add(&have, 1); continue; }
+                        NSString *outn = [hybrid_pkg_name(c[0], c[1], c[2]) stringByAppendingString:@".mtl4archive.lzfse"];
+                        if (!faccessat(pfd, outn.fileSystemRepresentation, F_OK, 0)) { atomic_fetch_add(&have, 1); continue; }
                         NSData *vs = [NSData dataWithContentsOfFile:[src stringByAppendingPathComponent:[c[4] stringByAppendingString:@".metal"]]];
                         if (!fs) fs = [NSData dataWithContentsOfFile:[src stringByAppendingPathComponent:[c[5] stringByAppendingString:@".metal"]]];
                         if (!vs || !fs) { atomic_fetch_add(&nosrc, 1); continue; }
                         char name[256], e[1024];
                         int rc = build_pipeline_pair(L, c[0].UTF8String, c[1].UTF8String, vs.bytes, vs.length, fs.bytes, fs.length,
-                                                     c[2].UTF8String, c[3].length ? c[3].UTF8String : "main0", pdir, name, sizeof name, e, sizeof e);
+                                                     c[2].UTF8String, c[3].length ? c[3].UTF8String : "main0", stage.fileSystemRepresentation, name, sizeof name, e, sizeof e);
+                        if (rc == 0 && renameat(AT_FDCWD, [stage stringByAppendingPathComponent:@(name)].fileSystemRepresentation, pfd, name)) {
+                            snprintf(e, sizeof e, "产物放进包目录失败（renameat %s）", strerror(errno)); rc = 1;
+                        }
                         if (rc == 0) atomic_fetch_add(&ok, 1);
                         else {
                             atomic_fetch_add(&fail, 1);
@@ -566,14 +591,40 @@ static int bg_run_locked(const char *pdir, const char *seed_dir, char *summary, 
             }
         });
         os_unfair_lock_lock(&g_vs_mu); g_vs_libs = nil; os_unfair_lock_unlock(&g_vs_mu);
+        double secs = CFAbsoluteTimeGetCurrent() - t0;
+        [NSFileManager.defaultManager removeItemAtPath:stage0 error:nil];
+        if (atomic_load(&swapped) || swapped_now()) {   // 换包：路径上已是另一份，这一轮作废——不写 bg_stats、不删 .bg/（新包的），由新包自己起一轮
+            if (pf) fclose(pf);
+            close(pfd);
+            if (summary) snprintf(summary, cap, "后台基础管线：包换了（%s 不再是开跑时那一份），停在 %zu/%zu 对，这一轮作废，不写统计、不动新包的清单；%ld 路、用时 %.1f 秒",
+                                  pdir, (size_t)done, (size_t)first.count, lanes, secs);
+            SLOG("%{public}s", summary ? summary : "pipelines bg pack swapped");
+            return 5;
+        }
+        if (atomic_load(&stop)) {   // 让路：不写 bg_stats、不删 .bg/（已出的对下次按「已有输出」跳过）
+            if (pf) fclose(pf);
+            close(pfd);
+            if (summary) snprintf(summary, cap, "后台基础管线：让路给出包，停在 %zu/%zu 对（编成 %zu、已有 %zu、编不成 %zu、缺源码 %zu），清单留着下次接着编；%ld 路、用时 %.1f 秒",
+                                  (size_t)done, (size_t)first.count, (size_t)ok, (size_t)have, (size_t)fail, (size_t)nosrc, lanes, secs);
+            SLOG("%{public}s", summary ? summary : "pipelines bg yielded");
+            return 4;
+        }
         prog(first.count);
         if (pf) fclose(pf);
-        double secs = CFAbsoluteTimeGetCurrent() - t0;
         // 走完一遍：统计落盘（判官 / 诊断读），删 .bg/（编不成 / 缺源码的对留给运行时首遇后台现建，不无限重试）
         NSDictionary *st = @{@"n": @(first.count), @"seed_first": @(nseed), @"built": @((size_t)ok), @"had": @((size_t)have), @"fail": @((size_t)fail), @"nosrc": @((size_t)nosrc),
                              @"secs": @(secs), @"lanes": @(lanes), @"at": @((long long)time(NULL)), @"first_err": @(first_err)};
-        [[NSJSONSerialization dataWithJSONObject:st options:0 error:nil] writeToFile:[P stringByAppendingPathComponent:@"bg_stats.json"] atomically:YES];
-        [NSFileManager.defaultManager removeItemAtPath:bg error:nil];
+        // 经目录句柄落 bg_stats、删 .bg/：先写临时文件再 renameat；.bg/ 先 renameat 成 .bg.done 再按句柄的当前路径删
+        NSString *stmp = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"s2a_bg_stats_%d.json", getpid()]];
+        if ([[NSJSONSerialization dataWithJSONObject:st options:0 error:nil] writeToFile:stmp atomically:YES]) renameat(AT_FDCWD, stmp.fileSystemRepresentation, pfd, "bg_stats.json");
+        char live[PATH_MAX];
+        if (!fcntl(pfd, F_GETPATH, live)) {
+            NSString *gone = [@(live) stringByAppendingPathComponent:@".bg.done"];
+            [NSFileManager.defaultManager removeItemAtPath:gone error:nil];
+            if (!renameat(pfd, ".bg", pfd, ".bg.done") && !fcntl(pfd, F_GETPATH, live))
+                [NSFileManager.defaultManager removeItemAtPath:[@(live) stringByAppendingPathComponent:@".bg.done"] error:nil];
+        }
+        close(pfd);
         if (summary) snprintf(summary, cap, "后台基础管线：清单 %zu 对（种子在前 %zu 对），编成 %zu、已有 %zu、编不成 %zu、缺源码 %zu；%ld 路、用时 %.1f 秒%s%s",
                               (size_t)first.count, (size_t)nseed, (size_t)ok, (size_t)have, (size_t)fail, (size_t)nosrc, lanes, secs, first_err[0] ? "；首条报错 " : "", first_err);
         SLOG("%{public}s", summary ? summary : "pipelines bg done");
@@ -581,11 +632,11 @@ static int bg_run_locked(const char *pdir, const char *seed_dir, char *summary, 
     return 0;
 }
 
-int s2a_onphone_pipelines_bg_run(const char *pdir, const char *seed_dir, char *summary, size_t cap) {
+int s2a_onphone_pipelines_bg_run(const char *pdir, const char *seed_dir, int (*yield)(void), char *summary, size_t cap) {
     if (summary && cap) summary[0] = 0;
     if (!pdir || ![NSFileManager.defaultManager fileExistsAtPath:[@(pdir) stringByAppendingPathComponent:@".bg/plan.tsv"]]) return 1;
     if (pthread_mutex_trylock(&g_bg_mu)) return 3;
-    int rc = bg_run_locked(pdir, seed_dir, summary, cap);
+    int rc = bg_run_locked(pdir, seed_dir, yield, summary, cap);
     pthread_mutex_unlock(&g_bg_mu);
     return rc;
 }

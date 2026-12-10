@@ -74,8 +74,10 @@ int s2a_onphone_build_warm_pair(const char *out_dir, char *err, size_t err_cap);
 
 // 装完后台编基础管线（实现处注释详述）：pdir = 装进游戏库的 pipelines.ios<版本>，seed_dir = <各款文档>/wire/<程序号>（可 NULL）。
 //   按 pdir/.bg/plan.tsv 逐对编（按片元源码分单元、多路并行，每路一个编译器；S2A_BG_LANES 可指定路数），已有输出跳过（可续）；走完一遍写 pdir/bg_stats.json、删 .bg/。summary 收一行结论。
-//   返回 0 = 走完；1 = 没有清单（已编完或这款不需要）；2 = 清单读不出；3 = 已有一份在跑。调用须在后台线程
-int s2a_onphone_pipelines_bg_run(const char *pdir, const char *seed_dir, char *summary, size_t cap);
+//   yield（可 NULL）：每对编之前问一次，非 0 = 让路（有一单出包在跑：出包要整机，且会换掉正在编的这款资源包），停下、不写 bg_stats、.bg/ 留着下次接着编。
+//   认包按目录本身：开跑时记下 pdir 的身份，每对编之前核一次；路径上换成了另一份（装库 / 推送 / 重装 / 更新）就停、返回 5，不写 bg_stats、不动新包的 .bg/。
+//   返回 0 = 走完；1 = 没有清单（已编完或这款不需要）；2 = 清单读不出 / 目录打不开；3 = 已有一份在跑；4 = 让路停下；5 = 包换了。调用须在后台线程
+int s2a_onphone_pipelines_bg_run(const char *pdir, const char *seed_dir, int (*yield)(void), char *summary, size_t cap);
 
 // 编译路数控制器的宿主探针（Metal.PhoneLanes 经 dlsym 取）：out[0] App 余量 MB、out[1] 整机可用 MB，返回 0；本机核数
 int s2a_onphone_mem_probe(long long out[2]);

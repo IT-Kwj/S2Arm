@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""门禁覆盖：ios/onphone_verdict.m ios/onphone_verdict.h ios/onphone_pack.m pack/onphone/driver.py pack/onphone/shader_build.py tests/onphone_loud_test.py
+"""门禁覆盖：ios/onphone_verdict.m ios/onphone_verdict.h ios/onphone_pack.m pack/onphone/driver.py pack/onphone/shader_build.py ios/onphone_pack_ui.m ios/app.m tests/onphone_loud_test.py
 手机出包「降级要响 + 每段结论行」单测：python3 tests/onphone_loud_test.py（Mac，约 5 秒）
   ① 段 7 走空库（抽取缺口）：driver.shader_build_summary 交回 degrade = runtime_only.txt 里真实原因原文首行；正常出库没有 degrade
   ② 完成页黄条文案（s2a_opp_degrade_note，ios/onphone_verdict.m）：按字符串表 zh-Hans 那条格式出「本次没有预编，首次游玩会卡顿，原因：<原因>」；原因空不出
   ③ 结论行（s2a_opp_verdict，全段共用这一个函数）：正常段列数量；主产物为 0 的段出【黄】具名行（段名 + 为什么是 0）
   ④ 总进度按时间（12-09）：段 7 出库计数器折段内比例（s2a_opp_s7_frac）；预计还要（s2a_opp_eta）有速度按速度、没速度按先验；
      场景回归：前 6 段 120 秒走完、段 7 刚开始（一款大型 3D 游戏 20733 支 × 0.07 秒），总进度应 < 10%（原先按固定权重显示 61%）
+  ⑤ 验收测试开关 S2A_ONPHONE_ACTION（12-09）：s2a_opp_test_action 认五个动作、拒绝绝对路径 / .. / 不认得的；出包页按钮、选择器回调与测试开关调同一个具名函数（源码结构核）
 期望全部手写，不取自被测实现的输出。"""
 import ctypes, json, os, pathlib, subprocess, sys, tempfile, unittest
 
@@ -31,6 +32,8 @@ def lib():
         L.s2a_opp_s7_frac.restype = ctypes.c_double
         L.s2a_opp_eta.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_double, ctypes.c_double, ctypes.POINTER(ctypes.c_int)]
         L.s2a_opp_eta.restype = ctypes.c_double
+        L.s2a_opp_test_action.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t]
+        L.s2a_opp_test_action.restype = ctypes.c_int
         lib.L = L
     return lib.L
 
@@ -127,6 +130,63 @@ class Progress(unittest.TestCase):
         self.assertEqual((round(rem, 2), rated), (1477.31, 0))      # 1451.31 + 1 + 5 + 5 + 15
         self.assertLess(120 / (120 + rem), 0.10)                    # 7.5%，不是 61%
 
+
+
+class TestAction(unittest.TestCase):
+    NONE, OPEN, PACK, KEYS, RESUME, DISCARD, BAD = 0, 1, 2, 3, 4, 5, -1   # onphone_verdict.h 的 S2A_OPA_*
+
+    def act(self, v, docs='/D', cap=256):
+        buf = ctypes.create_string_buffer(cap)
+        r = lib().s2a_opp_test_action(None if v is None else v.encode(), docs.encode(), buf, cap)
+        return r, buf.value.decode()
+
+    def test_known(self):
+        self.assertEqual(self.act(None), (self.NONE, ''))
+        self.assertEqual(self.act(''), (self.NONE, ''))
+        self.assertEqual(self.act('open'), (self.OPEN, ''))
+        self.assertEqual(self.act('resume'), (self.RESUME, ''))
+        self.assertEqual(self.act('discard'), (self.DISCARD, ''))
+        self.assertEqual(self.act('pack:onphone_test/a.xci'), (self.PACK, '/D/onphone_test/a.xci'))
+        self.assertEqual(self.act('keys:prod.keys'), (self.KEYS, '/D/prod.keys'))
+        self.assertEqual(self.act('pack:..x/a..b'), (self.PACK, '/D/..x/a..b'))   # 只拒整段是 .. 的
+
+    def test_refused(self):
+        for v in ('pack:', 'pack:/etc/x', 'pack:..', 'pack:a/../../x', 'keys:a//../b', 'packs:x', 'pause', 'OPEN', 'open '):
+            self.assertEqual(self.act(v), (self.BAD, ''), v)
+        self.assertEqual(self.act('pack:abcdef', cap=8), (self.BAD, ''))   # /D/abcdef 放不下 8 字节
+
+    def test_same_handler_as_buttons(self):
+        src = (H / 'ios/onphone_pack_ui.m').read_text(encoding='utf-8')
+        self.assertIn('if (self.keys) keys_from_url(u); else pack_from_url(u);', src)          # 选择器回调
+        self.assertIn('id:@"onphonePack.resume" tap:^{ act_resume(); }', src)                    # 「继续 / 重试」
+        self.assertIn('handler:^(UIAlertAction *x) { (void)x; act_discard(self); }', src)       # 「放弃 / 取消」确认
+        sw = src[src.index('void s2a_onphone_pack_test_action(void) {'):]
+        sw = sw[:sw.index('\n}\n')]
+        for call in ('case S2A_OPA_OPEN: s2a_shell_onphone_pack();', 'case S2A_OPA_PACK: pack_from_url(', 'case S2A_OPA_KEYS: keys_from_url(',
+                     'case S2A_OPA_RESUME: act_resume();', 'case S2A_OPA_DISCARD: act_discard('):
+            self.assertIn(call, sw)
+        app = (H / 'ios/app.m').read_text(encoding='utf-8')
+        boot = app[app.index('void s2a_shell_library_appeared(void) {'):]
+        self.assertIn('s2a_onphone_pack_test_action();', boot[:boot.index('\n}\n')])
+
+
+
+class TestBgAfterPack(unittest.TestCase):
+    """装完后台编不和出包同时跑（12-09 真机冷态局：上一轮对着旧包编了 54 分钟、和出包抢机器，装库换包后余下 1985 对全记缺源码）：
+    装库段不再起后台编（那时出包还算在跑）；出包的三个结束口（出好 / 失败 / 取消）在清掉 G.active 之后起，出好的那款排最前；后台编每对之前问 s2a_onphone_pack_active 让路"""
+    def test_kick_after_pack_ends(self):
+        src = (H / 'ios/onphone_pack.m').read_text(encoding='utf-8')
+        inst = src[src.index('static int stage_install('):]
+        self.assertNotIn('s2a_pipelines_bg_kick', inst[:inst.index('\n}\n')])
+        run = src[src.index('static void *runner(void *a) {'):]
+        run = run[:run.index('\n}\n')]
+        ends = [i for i in range(len(run)) if run.startswith('bg_after_pack(', i)]
+        self.assertEqual(len(ends), 3)
+        for i in ends:   # 每处都在本结束口清 G.active 之后、return 之前
+            self.assertGreater(i, run.rindex('G.active = 0;', 0, i))
+            self.assertLess(run.index('return NULL;', i) - i, 40)
+        self.assertIn('bg_after_pack(done_gid);', run)
+        self.assertIn('s2a_onphone_pipelines_bg_run(pd.fileSystemRepresentation, seed.fileSystemRepresentation, s2a_onphone_pack_active,', src)
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
