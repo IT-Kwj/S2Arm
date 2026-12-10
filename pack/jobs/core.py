@@ -1917,8 +1917,14 @@ def reap_session(sid, grace=2.0):
     # 列进程走 libproc（proc_listallpids / proc_name，在 libSystem 里），不起 /bin/ps：ps 是 setuid root 程序，
     #   D-SZH8 玩家机（macOS 27.2.1）上执行它每次 EPERM，残留进程一次也收不掉，那行黄字还把 npdm 位数判定顶成了「不是 AArch64」
     if sys.platform.startswith("linux"):   # Linux 没有 libSystem：列 /proc，进程名读 /proc/<pid>/comm
+        def zombie(d):   # 已死、只等父进程收尸的僵尸：收不了也不用收，算进来会白等满 grace 再报成残留（12-09）
+            try:
+                with open(f"/proc/{d}/stat", "rb") as f:
+                    return f.read().rpartition(b")")[2].split()[:1] == [b"Z"]
+            except OSError:
+                return False
         def pids():
-            return [int(d) for d in os.listdir("/proc") if d.isdigit()]
+            return [int(d) for d in os.listdir("/proc") if d.isdigit() and not zombie(d)]
         def pname(pid):
             try:
                 return Path(f"/proc/{pid}/comm").read_text(errors="replace").strip() or str(pid)

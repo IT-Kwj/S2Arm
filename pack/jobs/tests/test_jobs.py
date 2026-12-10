@@ -65,6 +65,28 @@ def img_step(args, cwd=None, env=None):
     if r.returncode: raise AssertionError(r.stdout + r.stderr)
     return True
 
+
+def on_apfs(test):
+    """空间预算的规则期望按 APFS 存放位置（能克隆、资源包不另占）手写：钉住卷格式，不随跑测机器临时目录所在的盘变（Linux 门禁是 ext4，按不能克隆多算一份）"""
+    return patch.object(library, "volume_format", new=lambda path: "apfs")(test)
+
+
+def set_immutable(path, on):
+    """给文件设 / 清「不可改」标记，造一个真删不掉的文件：macOS chflags uchg；Linux chattr ±i（要 root 与文件系统支持，门禁以 root 跑在 ext4 上）。
+    设不上（非 root、文件系统不支持、没有 chattr）→ 跳过：造不出删不掉的文件，这条测不了"""
+    if hasattr(os, "chflags"):
+        os.chflags(path, stat.UF_IMMUTABLE if on else 0)
+        return
+    try:
+        r = subprocess.run(["chattr", "+i" if on else "-i", str(path)], capture_output=True, text=True)
+    except OSError as e:
+        r = subprocess.CompletedProcess([], 1, "", str(e))
+    if r.returncode:
+        if on:
+            raise unittest.SkipTest(f"这台机器设不了不可改标记（chattr +i：{r.stderr.strip()}），造不出删不掉的文件")
+        raise OSError(r.stderr.strip())
+
+
 class JobsTests(unittest.TestCase):
     def setUp(self):
         import ipa
@@ -457,7 +479,8 @@ class JobsTests(unittest.TestCase):
         cur = layout.current_root(self.c, mac / "0100000000000000@现行")
         self.assertEqual((cur.name, (cur / ".stage_rewrite").read_text()), ("0100000000000000@sib-pkg-abc", "K-rewrite\n"))
         ev = [e for e in self.events_of("cache") if "复用兄弟平台" in e.get("message", "")]
-        self.assertTrue(ev and "提交 abcdef123" in ev[-1]["message"] and "克隆路线：APFS 克隆" in ev[-1]["message"], ev)
+        route = "克隆路线：APFS 克隆" if sys.platform == "darwin" else "克隆路线：普通拷贝（Linux）"   # tools/clonedir.py 的路线行：Mac 临时目录在 APFS 上；Linux 走独立文件复制
+        self.assertTrue(ev and "提交 abcdef123" in ev[-1]["message"] and route in ev[-1]["message"], ev)
         with um.patch.object(self.c, "run", side_effect=Failure("克隆失败：x：[Errno 45] Operation not supported")):
             self.assertFalse(build.seed_from_sibling(self.c, game, layout.build_dir(self.c, "0100000000000000") / "key2/roots", "0100000000000000"))
         d = [x for x in self.c.job["diagnostics"] if x["code"] == "sibling_clone_failed"]
@@ -595,6 +618,7 @@ class JobsTests(unittest.TestCase):
              "connectionProperties": {"tunnelState": "disconnected", "transportType": "wired", "pairingState": "paired"}},
             {"identifier": "N", "hardwareProperties": {"reality": "physical", "platform": "iOS"}, "connectionProperties": {"tunnelState": "unavailable", "transportType": None, "pairingState": "paired"}},
             {"identifier": "U", "hardwareProperties": {"reality": "physical", "platform": "iOS"}, "connectionProperties": {"tunnelState": "disconnected", "transportType": "wired", "pairingState": "unpaired"}}]}}
+        self.c.r["developerDir"] = str(self.root / "synthetic-developer")   # GPU 架构查询打桩：不读跑测这台机器上的 Xcode（没装 Xcode 的 Linux 门禁也能跑）
         with um.patch.object(diag, "devicectl", lambda c, *a, timeout=120: (0, devices, "")), um.patch.object(target, "gpu_arch", lambda *a: "g18"):
             self.assertEqual([d["id"] for d in target.connected(self.c)], ["W", "N", "U"])
 
@@ -720,6 +744,7 @@ class JobsTests(unittest.TestCase):
                     self.assertIn("重签", got[0]["summary"])
 
     @shared_extract
+    @unittest.mock.patch("ipa.LINUX", False)   # 测 Mac 发版应用这支（随包壳 + 应用自带读取器）；Linux 出包机走预编壳那支，另测
     def test_ipa_calls_oneclick_with_player_keys_fonts_and_ios(self):
         # 打 iPhone 包：没 SDK → 提示一键安装；有 SDK → 调引擎里的 oneclick.sh，带应用字体、iOS 平台、出到这款文件夹的 build/ios；交付件搬进 image/ios，单款 ipa 不留
         self.player_keys()   # 加密原件出包开头要 prod.keys（library.require_game，v0.3.1）
@@ -806,6 +831,7 @@ class JobsTests(unittest.TestCase):
         self.assertEqual(len(notes), 1); self.assertIn("清理中间产物没有完成", notes[0][0]); self.assertEqual(notes[0][1], "warning")
 
     @shared_extract
+    @unittest.mock.patch("ipa.LINUX", False)   # 测 Mac 发版应用这支（随包壳 + 应用自带读取器）；Linux 出包机走预编壳那支，另测
     def test_ipa_result_is_the_delivered_file_not_the_newest_in_output(self):
         # #67 qidian99 反证：输出目录里有修改时间更「新」（2100 年）的旧 IPA 和资源包，本轮交付的是 current-title.ipa → 搬进 image/ios 的必须是本轮的资源包，不按 mtime 挑
         self.player_keys()   # 加密原件出包开头要 prod.keys（library.require_game，v0.3.1）
@@ -902,7 +928,24 @@ class JobsTests(unittest.TestCase):
             for pid in (orphan, detached):
                 if alive(pid): os.kill(pid, 9)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux 读 /proc 的分支")
+    def test_reap_session_skips_zombie_linux(self):
+        # 12-09 Linux 出包机：会话里只剩已退出、父进程还没收尸的僵尸 → 不算残留（收不了也不用收），不白等满 grace（2 秒）再报
+        import subprocess, time, core
+        p = subprocess.Popen(["true"], start_new_session=True)
+        try:
+            for _ in range(200):
+                if Path(f"/proc/{p.pid}/stat").read_bytes().rpartition(b")")[2].split()[:1] == [b"Z"]:
+                    break
+                time.sleep(0.01)
+            t0 = time.monotonic()
+            self.assertEqual(core.reap_session(p.pid), [])
+            self.assertLess(time.monotonic() - t0, 1.0)
+        finally:
+            p.wait()
+
     @shared_extract
+    @unittest.mock.patch("ipa.LINUX", False)   # 测 Mac 发版应用这支（随包壳 + 应用自带读取器）；Linux 出包机走预编壳那支，另测
     def test_ipa_aoc_missing_becomes_warning(self):
         # 审计 P1-74：追加内容没解出，本体照常出（不挡），但结果事件的 aoc_missing 要成一条黄字 aoc_missing，任务记「完成（有警告）」、完成页不画完成章
         self.player_keys()   # 加密原件出包开头要 prod.keys（library.require_game，v0.3.1）
@@ -1001,6 +1044,7 @@ class JobsTests(unittest.TestCase):
                     self.assertEqual(c.env().get("S2A_CRASH_QUIET"), want)
 
     @shared_extract
+    @unittest.mock.patch("ipa.LINUX", False)   # 测 Mac 发版应用这支（随包壳 + 应用自带读取器）；Linux 出包机走预编壳那支，另测
     def test_dotnet_wrapper_fallback_and_ipa_environment(self):
         self.player_keys()   # 加密原件出包开头要 prod.keys（library.require_game，v0.3.1）
         import unittest.mock as um, ipa, shlex
@@ -1077,6 +1121,7 @@ class JobsTests(unittest.TestCase):
         self.assertIn("更新到最新版", str(e.exception))
 
 
+    @on_apfs
     def test_pack_space_needs_unpack_plus_direct(self):
         # 预检门槛 = 原包 × 1.1 × 2（解包 + 单文件镜像）+ 直连上限：恰好够放行，差 1 字节拦下，提示里写需要与剩余
         import unittest.mock as um, collections
@@ -1119,6 +1164,7 @@ class JobsTests(unittest.TestCase):
     def space_events(self):
         return [json.loads(l) for l in self.c.events.read_text().splitlines() if json.loads(l)["type"] == "space"]
 
+    @on_apfs
     def test_space_budget_adds_direct_library_for_every_game(self):
         # 直连优先、零配置（10-25）：每款都另加直连库预算（按01006F8002326000实测 × 体积换算），不看有没有手写配置档；只有直连（11-07），没有不加的分支
         import collections
@@ -1469,6 +1515,7 @@ class JobsTests(unittest.TestCase):
             self.assertIsNotNone(space_rule.direct_check(root, cache, out, free=lambda v: du(0, 0, int(5e9) - 1)))
         self.assertEqual(space_rule.shader_count(self.root / "no_such_root"), 0)
 
+    @on_apfs
     def test_space_budget_uses_unpacked_bytes_for_compressed_packages(self):
         # nsz / xcz（10-26）：文件比解出来小得多，按 inspect 的 contentBytes（清单里原始 NCA 大小之和）与文件字节的大值算；没有 contentBytes 的老记录照旧按文件字节
         import collections
@@ -1483,6 +1530,7 @@ class JobsTests(unittest.TestCase):
                 self.assertEqual(budget["gameBytes"], want)
                 self.assertEqual(budget["volumes"][0]["needBytes"], want * 11 // 10 + 15_000_000_000)
 
+    @on_apfs
     def test_space_budget_library_volume_only(self):
         # 11-02 起打 iPhone 包不再把原件暂存到数据目录（共用 游戏库/cache/<程序号>/extract），预算只有游戏库一卷：原件跨卷与否都一样
         # 预算明细：游戏库一条（经验门槛）；未量化开销单列；事件里不出现绝对路径
@@ -1516,6 +1564,7 @@ class JobsTests(unittest.TestCase):
                 self.assertIn("未量化", budget["unknown"][0]["note"])
                 self.assertEqual(len(budget["volumes"]), 1)
 
+    @on_apfs
     def test_space_shortfall_emits_budget_warns_and_persists_in_job(self):
         # 游戏库不够：发 space 事件（enough=false）并记一条 disk_full 警告、不拦（11-14 不许堵门）；后续阶段事件不冲掉任务文件里的 space
         import collections
@@ -2516,8 +2565,8 @@ class JobsTests(unittest.TestCase):
         package = self.package(); game = self.game(packages=[package]); self.catalogue([game])
         gdir = layout.game_dir(self.c, game["id"])
         locked = gdir / "image" / "ios" / "kit" / "a.tsv"; locked.parent.mkdir(parents=True); locked.write_text("x")
-        os.chflags(locked, stat.UF_IMMUTABLE)
-        self.addCleanup(lambda: [os.chflags(p, 0) for p in (self.c.library / library.TRASH).rglob("a.tsv")] if (self.c.library / library.TRASH).exists() else None)
+        set_immutable(locked, True)
+        self.addCleanup(lambda: [set_immutable(p, False) for p in [locked] + list((self.c.library / library.TRASH).rglob("a.tsv")) if p.exists()])
         self.c.r["gameId"] = game["id"]
         library.delete(self.c)
         self.assertFalse(gdir.exists())
@@ -2525,7 +2574,7 @@ class JobsTests(unittest.TestCase):
         left = list((self.c.library / library.TRASH).rglob("a.tsv"))
         self.assertEqual(len(left), 1)
         self.assertTrue(any(d["severity"] == "warning" and "空闲时会再删" in json.dumps(d, ensure_ascii=False) for d in self.c.job["diagnostics"]))
-        os.chflags(left[0], 0)
+        set_immutable(left[0], False)
         library.sweep_trash(self.c)
         self.assertEqual(list((self.c.library / library.TRASH).iterdir()), [])
 
@@ -3908,6 +3957,21 @@ class JobsTests(unittest.TestCase):
 
 class WaitReadableTests(unittest.TestCase):
     """开工前读原件（library.wait_readable，10-31 出包管线深修 4.5）：读得到不打扰；系统拒绝说清去哪打开；读卡住时界面上说在等什么、等了多久"""
+    @staticmethod
+    def refused(path, mode):
+        """权限位拒不住 root（Linux 门禁以 root 跑）：chmod 之后仍 os.access 得到，就让探测那一步照系统拒绝的样子抛 PermissionError——
+        测的是「系统拒绝」那条分支；普通用户照旧靠真权限位拒绝"""
+        if not os.access(path, mode):
+            return contextlib.nullcontext()
+        def deny(name):
+            raise PermissionError(13, "Permission denied", str(name))
+        if mode == os.R_OK:
+            import builtins
+            real_open = builtins.open
+            return patch.object(builtins, "open", lambda file, *a, **k: deny(file) if Path(file) == Path(path) else real_open(file, *a, **k))
+        real_write = Path.write_bytes
+        return patch.object(Path, "write_bytes", lambda self, data: deny(self) if self.parent == Path(path) else real_write(self, data))
+
     def ctx(self):
         from types import SimpleNamespace
         msgs = []
@@ -3928,7 +3992,7 @@ class WaitReadableTests(unittest.TestCase):
             p = Path(d) / "base.nsp"; p.write_bytes(b"x"); p.chmod(0)
             try:
                 c, _ = self.ctx()
-                with self.assertRaises(Failure) as e: library.wait_readable(c, [p], poll=0.1)
+                with self.refused(p, os.R_OK), self.assertRaises(Failure) as e: library.wait_readable(c, [p], poll=0.1)
                 self.assertEqual(e.exception.code, "input_permission")
                 self.assertIn("隐私与安全性", str(e.exception))
             finally: p.chmod(0o600)
@@ -3963,7 +4027,7 @@ class WaitWritableTests(WaitReadableTests):
             w = Path(d) / "work"; w.mkdir(); w.chmod(0o500)
             try:
                 c, _ = self.ctx()
-                with self.assertRaises(Failure) as e: library.wait_writable(c, w, poll=0.1)
+                with self.refused(w, os.W_OK), self.assertRaises(Failure) as e: library.wait_writable(c, w, poll=0.1)
                 self.assertEqual(e.exception.code, "permission_denied")
                 self.assertIn("可移除的宗卷", str(e.exception))
             finally: w.chmod(0o700)

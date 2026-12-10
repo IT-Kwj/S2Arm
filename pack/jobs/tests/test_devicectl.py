@@ -57,16 +57,16 @@ class DevicectlTests(JobCase):
         xcode = self.root / "Xcode-27.1.app/Contents/Developer"; (xcode / "usr/bin").mkdir(parents=True)
         (xcode / "usr/bin/xcodebuild").write_text(f'#!/bin/sh\necho "$@" >> "{self.root}/xcodebuild-called"\n'); (xcode / "usr/bin/xcodebuild").chmod(0o755)
         (xcode / "usr/bin/devicectl").write_text(   # 同 Xcode 27.1 的包装脚本：版本不符 → xcodebuild -runFirstLaunch → exec 框架里的 devicectl
-            '#!/bin/zsh\nEXPECTED_VERSION="651.13.5"\n'
-            f'CURRENT_VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "{fw}/Resources/Info.plist" 2>&1)"\n'
-            'if [[ "${EXPECTED_VERSION}" != "${CURRENT_VERSION}" ]]; then "${DEVELOPER_DIR}/usr/bin/xcodebuild" -runFirstLaunch; fi\n'
+            # 判法照原脚本，写成 /bin/sh + sed 读版本号：原样的 zsh + /usr/libexec/PlistBuddy 只有 macOS 有（Linux 门禁连夹具自证都起不来）
+            '#!/bin/sh\nEXPECTED_VERSION="651.13.5"\n'
+            f'CURRENT_VERSION="$(sed -n "s:.*<key>CFBundleVersion</key><string>\\(.*\\)</string>.*:\\1:p" "{fw}/Resources/Info.plist")"\n'
+            'if [ "${EXPECTED_VERSION}" != "${CURRENT_VERSION}" ]; then "${DEVELOPER_DIR}/usr/bin/xcodebuild" -runFirstLaunch; fi\n'
             f'exec "{fw}/Resources/bin/devicectl" "$@"\n')
         (xcode / "usr/bin/devicectl").chmod(0o755)
         bindir = self.root / "fakebin"; bindir.mkdir()
         (bindir / "xcrun").write_text('#!/bin/sh\nt=$1; shift; exec "$DEVELOPER_DIR/usr/bin/$t" "$@"\n'); (bindir / "xcrun").chmod(0o755)
-        # ZDOTDIR 指夹具目录：包装脚本是 zsh，会先读 $ZDOTDIR/.zshenv（缺省 ~/.zshenv）——跑测人的 ~/.zshenv 里 export DEVELOPER_DIR 会把假 Xcode
-        #   换成真 Xcode（11-28 实测：夹具自证红，还真调了一次 xcodebuild -runFirstLaunch）；门禁沙箱 HOME 是空目录才一直绿
-        env = dict(self.c.env(), PATH=f"{bindir}:/usr/bin:/bin", DEVELOPER_DIR=str(xcode), ZDOTDIR=str(self.root))
+        # 包装脚本用 /bin/sh，不读跑测人的 ~/.zshenv（11-28 zsh 版夹具被其中 export 的 DEVELOPER_DIR 换成真 Xcode，自证红、还真调了一次 xcodebuild -runFirstLaunch）
+        env = dict(self.c.env(), PATH=f"{bindir}:/usr/bin:/bin", DEVELOPER_DIR=str(xcode))
         # 夹具自证：经 xcrun 走 Xcode 包装脚本（旧代码的路）确实会调 -runFirstLaunch
         subprocess.run(["xcrun", "devicectl", "list", "devices", "--json-output", str(self.root / "probe.json")], env=env, capture_output=True, timeout=20)
         self.assertEqual((self.root / "xcodebuild-called").read_text().split(), ["-runFirstLaunch"])
