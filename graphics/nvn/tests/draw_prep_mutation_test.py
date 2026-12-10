@@ -67,6 +67,11 @@ def main():
                 print(result.stdout + result.stderr, end="")
                 if result.returncode != 1 or f"RED {want}" not in result.stdout.splitlines():
                     raise SystemExit(f"mutation did not hit {want}")
+                reds = {l[4:] for l in result.stdout.splitlines() if l.startswith("RED ")}
+                if args.baseline and reds != {want}:
+                    # 原实现参照：修前 rp_draw.c 跑同一套手算期望，只许「空绘制也清」这一项红；
+                    #   其余项（间接 / 溢出 / 换程序重扫 / 可写图像）在新旧两份实现上都得成立，才说明合并扫描没改行为
+                    raise SystemExit(f"baseline differs beyond {want}: {sorted(reds)}")
             else:
                 print(result.stdout + result.stderr, end="", flush=True)
                 if result.returncode or "✓ t_draw_prep" not in result.stdout:
