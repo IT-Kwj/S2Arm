@@ -1,4 +1,6 @@
 #!/bin/bash
+# 门禁输入：*.sh
+#   （12-10：扫描范围进键——只认覆盖文件时，被扫的文件改了键不变，列车拿旧红退回）
 # 门禁覆盖：tools/dotnet_lock.c graphics/gate.sh runtime/gate.sh
 # 同一棵树 C# 编译串行（tools/dotnet_lock.c，门禁开头现编；11-10 / 11-11）：假 dotnet 也是编出来的程序（记子命令、开始 / 结束时刻、两个环境变量，睡 NAP 秒），约 15 秒
 #   期望按规则手写：① 两份 build 同时起 → 运行区间不重叠；② 别人持锁时 dotnet x.dll 不等锁（持锁者没结束它就跑完）；③ 持锁的 build 被 kill -9 → 下一份照常跑完；
