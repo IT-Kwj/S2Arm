@@ -917,8 +917,9 @@ namespace S2A.Services.Tests
                 string dock = string.Join(" / ", Dock(picky), Dock(full));
                 Host.Device.System.State.DockedMode = docked0; npads.SupportedStyleSets = full;
                 InputPump.SetPrimary(Host.Device, Ryujinx.HLE.HOS.Services.Hid.PlayerIndex.Handheld, Ryujinx.HLE.HOS.Services.Hid.ControllerType.Handheld);   // 还原
-                Check("运行中掌机 → 主机：只收掌机的游戏掌机格保留；也收 Pro 的游戏换成 Pro",
-                    "掌机格连着 Handheld Handheld / 掌机格连着 Player1 ProController", dock);
+                // 也收 Pro / 双 Joy-Con 的游戏：主机档下掌机格不算收，按 Follow 的挑选顺序（双 Joy-Con 在 Pro 前；宿主再按游戏收 Pro 报成 Pro 横握）换到 Player1
+                Check("运行中掌机 → 主机：只收掌机的游戏掌机格保留；也收 Pro / 双 Joy-Con 的游戏换到 Player1 双 Joy-Con",
+                    "掌机格连着 Handheld Handheld / 掌机格连着 Player1 JoyconPair", dock);
                 // D-JQGC：掌机档从掌机格起，手柄选择页只收 Pro / 双 Joy-Con → Player1 双 Joy-Con；游戏又收全部样式（含掌机）→ 留在双 Joy-Con、不退回掌机格；
                 //   之后游戏只收掌机（双 Joy-Con 不收了）→ 才退回掌机格
                 Host.Device.System.State.DockedMode = false; npads.SupportedStyleSets = full;
