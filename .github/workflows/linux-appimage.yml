@@ -24,8 +24,8 @@
 #                但 AppImage 每次挂载点不同，Darling 固定前缀会失效。
 #   Python       python-build-standalone 3.12.16（glibc 2.17）+ launchers/macos/requirements-runtime.txt
 #                的钉版包；下载地址与 sha256 钉在本文件 env 里。
-#   tzdata       services/systemdata/make_tzdata.sh 用 IANA 钉版源码离线生成（Linux 也能跑）。取不到时只告警，
-#                组装时省掉 --tzdata；产物缺 Tzdata/output，出包阶段会报缺，不适合当正式发版。
+#   tzdata       services/systemdata/make_tzdata.sh 用 IANA 钉版源码离线生成（Linux 也能跑）。tag 构建取不到 / 生成失败直接红；
+#                手动触发只告警、组装时省掉 --tzdata（产物缺 Tzdata/output，出包阶段会报缺，只供验证启动器本体）。
 #   appimagetool AppImage/appimagetool continuous；用 APPIMAGE_EXTRACT_AND_RUN 解包运行，避免 runner 没有 libfuse2。
 #   type2-runtime AppImage/type2-runtime continuous（sha256 钉死）：静态 FUSE，Ubuntu 24.04 起不用另装 libfuse2。
 #
@@ -269,9 +269,8 @@ jobs:
           key: tzdata-${{ hashFiles('services/systemdata/tzdata-pins.sh', 'services/systemdata/make_tzdata.sh') }}
 
       - name: 生成 Tzdata/output（Switch 010000000000080E 版式）
-        # make_tzdata.sh 是离线生成，Linux 也能跑；但 IANA 源码取不到时不挡整条构建：
-        # 只告警并在组装时省掉 --tzdata（那样 AppImage 里缺 Binaries/Prepare/Tzdata/output，
-        # 用到系统数据的出包阶段会报缺；适合先验证启动器本体，不适合当正式发版产物）。
+        # make_tzdata.sh 是离线生成，Linux 也能跑。tag 构建（发版产物）生成失败直接红：缺 Binaries/Prepare/Tzdata/output 的
+        # AppImage 玩家要到出包「准备资源」才报缺。手动触发（先验证启动器本体）仍只告警、组装时省掉 --tzdata。
         env:
           S2A_TZDATA_CACHE: ${{ runner.temp }}/tzdata-src
         run: |
@@ -282,6 +281,7 @@ jobs:
             cat build/linux/tzdata/output/version.txt
           else
             rm -rf build/linux/tzdata
+            if [ "$GITHUB_REF_TYPE" = tag ]; then echo "::error::发版 tag 构建没生成 Tzdata/output（IANA 钉版源码取不到或生成失败，详见上面日志）：不出缺时区数据的发版包"; exit 1; fi
             echo "::warning::没生成 Tzdata/output（IANA 钉版源码取不到或生成失败，详见上面日志）；本次 AppImage 会缺时区数据，不建议发版"
           fi
 
