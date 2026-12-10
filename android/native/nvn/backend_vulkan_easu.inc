@@ -448,7 +448,10 @@ static int easu_compose(struct nvn_gpu_cmd_s *c, VkImage dstImg, VkExtent2D dstE
     p.con[0][0] = sx_scale;
     p.con[0][2] = (float)sx + 0.5f * sx_scale - 0.5f;
     p.con[0][1] = flip_y ? -sy_scale : sy_scale;
-    p.con[0][3] = flip_y ? ((float)lh - 1.0f) - ((float)sy + 0.5f * sy_scale - 0.5f)
+    // 翻转在裁剪矩形内做：目标第 0 行取裁剪的末行（sy + sh − 1）。旧式按整图高度 lh−1−sy 锚定，
+    //   裁剪没顶到图顶时（掌机 1280x720 裁进 1920x1080 的窗口图）取样带会整条下移 lh−sh−sy 行，
+    //   上屏上下各半屏（2026-12-11 真机）；裁剪等于整图时两式相同，主机档不受影响
+    p.con[0][3] = flip_y ? ((float)(sy + sh) - (0.5f * sy_scale + 0.5f))
                          : ((float)sy + 0.5f * sy_scale - 0.5f);
     p.con[1][0] = 1.0f / fw; p.con[1][1] = 1.0f / fh;
     p.con[1][2] = 1.0f / fw; p.con[1][3] = -1.0f / fh;
