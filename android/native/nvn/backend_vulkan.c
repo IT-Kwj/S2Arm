@@ -108,6 +108,7 @@ static void pd_clear(VkCommandBuffer cb) { const int i = pd_slot(cb); if (i >= 0
 // 弱链接[androiddraw]：nvn_tex_level_gobs
 // 弱链接[androiddraw]：nvn_gob_switch2
 // 弱链接[androiddraw]：s2a_fatal_note
+// 弱链接[androiddraw]：s2a_fatal_note_blob
 extern void nvn_tex_layout(const nvn_texdesc *, nvn_texlayout *) __attribute__((weak));
 extern int nvn_deswizzle_geom(const nvn_texdesc *, unsigned, unsigned, uint32_t *, uint32_t *, uint32_t *, uint64_t *, unsigned *, unsigned *, uint32_t *) __attribute__((weak));
 extern int nvn_deswizzle(const nvn_texdesc *, unsigned, unsigned, const void *, void *, size_t) __attribute__((weak));
@@ -115,6 +116,7 @@ extern uint64_t nvn_tex_level_offset(const nvn_texdesc *, unsigned) __attribute_
 extern uint32_t nvn_tex_level_gobs(const nvn_texdesc *, unsigned) __attribute__((weak));
 extern const char *nvk_shader_cs_lib_note(const uint8_t key[8]) __attribute__((weak));   // 计算阶段键没走出包预编库的原因（诊断，gfx_plat/nvk_shader.c；苹果侧没有这个符号）
 extern void s2a_fatal_note(const char *text) __attribute__((weak));   // 本线程现场注记（runtime/src/crash_android_fatal.inc；只编后端的宿主夹具没有这个符号）
+extern void s2a_fatal_note_blob(const void *p, size_t n) __attribute__((weak));   // 注记附件：本线程致命时把交给驱动的 SPIR-V 跟在致命行后写进会话日志（同上）
 extern void s2a_fatal_pipe_note(uint64_t a, uint64_t b, int compute) __attribute__((weak));   // 最近绑定的管线环（runtime/src/crash_android_fatal.inc）：任何线程的致命行尾带 recent=
 extern int nvn_gob_switch2 __attribute__((weak));
 static struct { VkDescriptorSetLayout dsl; VkPipelineLayout layout; VkShaderModule module; VkPipeline pipe; } g_deswizzle;
@@ -295,6 +297,8 @@ struct nvn_gpu_shader_s {
     uint8_t *dirty_covered;
     uint8_t stage_key[8], spirv_digest[32];  // 库阶段键与实际交给 Vulkan 的模块摘要
     uint8_t src_key[8];          // 装载时调用方给的阶段键（现编 / 出库都有，只作日志；stage_key 只在出库件上填）
+    uint32_t *fatal_spv;         // 计算阶段交给驱动的最终 SPIR-V 副本（只在 fatal_spv_keep 开时留；建计算管线时挂成致命注记附件）
+    size_t fatal_spv_bytes;
     nvn_gpu_layout_ent *ents;
     struct reflected_binding *reflection;   // 与布局项同下标，来自实际 SPIR-V
     uint32_t nent;
@@ -958,6 +962,7 @@ static uint64_t g_plc_made_saved;            // 那一次的 g_plc_made。原子
 // 持 g_plc_mu：已确认的快照字节数、内容摘要和代际；epoch 隔开跨 close 的旧写者。
 static size_t g_plc_size_saved;
 static uint8_t g_plc_digest_saved[32];
+static size_t g_plc_loaded;   // 起局时交给驱动的旧缓存字节数（0 = 空缓存起步）；只进致命注记 plc=，玩家包里缓存日志不落会话日志
 static uint64_t g_plc_committed, g_plc_epoch;
 static uint64_t g_plc_first_ns, g_plc_every_ns, g_plc_thr_new;   // 触发的三个阈值：开会话时读一次
 // 护 g_plc 的销毁与 g_plc_size_saved（触发取数据 vs 收尾；触发用 trylock，拿不到就让给别人）。
@@ -3309,6 +3314,7 @@ static void plc_open(const char *dir) {
         vr = vkCreatePipelineCache(g.d, &ci, NULL, &g_plc);
     }
     if (bytes && vr == VK_SUCCESS) plc_digest(blob, bytes, g_plc_digest_saved);
+    g_plc_loaded = vr == VK_SUCCESS ? bytes : 0;
     free(blob);
     if (vr != VK_SUCCESS) {
         g_plc = VK_NULL_HANDLE;
@@ -5326,6 +5332,7 @@ static void destroy_shader_objects(VkDevice dev, struct nvn_gpu_shader_s *sh) {
         free(sh->half_store);
     }
     free(sh->write_bounds);
+    free(sh->fatal_spv);
     free(sh);
 }
 
@@ -5604,6 +5611,12 @@ static nvn_gpu_rc spv_compliance_check(const nvn_gpu_shader_src *s, nvn_gpu_err 
 static int array_query_default(void) {
     return g.dev->properties.vendorID == 0x19E5u && !strncmp(g.dev->driver_name, "Maleoon", 7);
 }
+// 计算着色器 SPIR-V 留副本作崩溃附件（Mali 族：天玑 9300 / Mali-G720、驱动 r44p1 在 vkCreateComputePipelines 里读空指针，
+//   每次是不同的计算着色器、我们手上没有 Mali 机）：致命时随会话日志进玩家诊断包，离机 spirv-val / 对照可疑写法。
+//   副本占内存，缺省只在 ARM Mali（vendorID 0x13B5）上留；调试开关 nvk_fatal_spv=1 / 0 强开 / 强关。
+static int fatal_spv_keep(void) {
+    return nvn_plat_flag("nvk_fatal_spv", g.dev->properties.vendorID == 0x13B5u);
+}
 static void shader_write_bounds(struct nvn_gpu_shader_s *sh, const VkShaderModuleCreateInfo *ci) {
     if (!sh->nent) return;
     const int enabled = nvn_plat_flag("nvk_land_bound", 1);
@@ -5811,6 +5824,10 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
             free(array_code);
             destroy_shader_objects(g.d, sh);
             return fail(err, NVN_GPU_E_OOM, "FP16 3D 存储：着色器选靶分配失败");
+        }
+        if (module_result == VK_SUCCESS && sh->stage == NVN_GPU_SH_CS && fatal_spv_keep()) {
+            sh->fatal_spv = malloc(ci.codeSize);   // 留不下只少一份崩溃附件，不影响建模块
+            if (sh->fatal_spv) { memcpy(sh->fatal_spv, ci.pCode, ci.codeSize); sh->fatal_spv_bytes = ci.codeSize; }
         }
         if (module_result == VK_SUCCESS && sh->stage == NVN_GPU_SH_CS) {
             shader_write_bounds(sh, &ci);
@@ -6419,6 +6436,10 @@ static void pipe_fatal_note(const char *kind, const nvn_gpu_stage_desc *st, unsi
         for (unsigned k = 0; k < sizeof sh->src_key && o > 0 && (size_t)o < sizeof b; ++k)
             o += snprintf(b + o, sizeof b - (size_t)o, "%02x", sh->src_key[k]);
     }
+    // 每次建管线都传的两样（Mali 族不同着色器都崩在建管线里，要分清是不是它们）：plc = 有没有缓存、起局读进来多少旧数据（-1 = 没缓存）；fb = 挂没挂建管线反馈结构
+    if (o > 0 && (size_t)o < sizeof b)
+        snprintf(b + o, sizeof b - (size_t)o, " plc=%lld fb=%d", g_plc ? (long long)g_plc_loaded : -1ll,
+                 atomic_load_explicit(&g_pipe_feedback, memory_order_relaxed) == NVK_PIPE_FEEDBACK_ON);
     if (s2a_fatal_note) s2a_fatal_note(b);
 }
 // 程序键 8 字节按日志里的写法（逐字节十六进制，同 pipe_fatal_note）拼成一个 64 位数
@@ -7309,6 +7330,7 @@ static nvn_gpu_rc cpipe_build(const nvn_gpu_stage_desc *cs, int mode, nvn_gpu_pi
     const uint64_t pc_t0 = now_ns();
     const nvn_gpu_stage_desc cst = {.sh = sh};
     pipe_fatal_note("cpipe", &cst, 1);
+    if (s2a_fatal_note_blob && sh->fatal_spv) s2a_fatal_note_blob(sh->fatal_spv, sh->fatal_spv_bytes);
     VkResult cpvr = cpipe_create_handle(sh->mod, sh->entry, p->layout, &p->pipe);
     if (s2a_fatal_note) s2a_fatal_note(NULL);
     if (cpvr != VK_SUCCESS) {

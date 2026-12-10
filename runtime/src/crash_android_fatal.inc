@@ -324,7 +324,7 @@ static int s2a_android_fatal_restore(int sig, const siginfo_t *si) {
 //   按线程占槽，信号处理里只读内存、不拿锁不分配；槽满就不记（只少一句注记，不影响别的）。线程退出不还槽：记注记的线程是固定的几条建管线线程。
 #define S2A_FATAL_NOTE_SLOTS 16
 #define S2A_FATAL_NOTE_LEN 160
-static struct { _Atomic uintptr_t owner; char text[S2A_FATAL_NOTE_LEN]; } g_fatal_note[S2A_FATAL_NOTE_SLOTS];
+static struct { _Atomic uintptr_t owner; char text[S2A_FATAL_NOTE_LEN]; const void *blob; size_t blob_n; } g_fatal_note[S2A_FATAL_NOTE_SLOTS];
 static uintptr_t s2a_fatal_note_self(void) { return (uintptr_t)pthread_self(); }
 void s2a_fatal_note(const char *text) {
     const uintptr_t me = s2a_fatal_note_self();
@@ -337,6 +337,7 @@ void s2a_fatal_note(const char *text) {
     }
     if (slot < 0) return;
     char *t = g_fatal_note[slot].text;
+    g_fatal_note[slot].blob = NULL; g_fatal_note[slot].blob_n = 0;   // 新注记 / 清注记都先摘掉旧附件（附件只属于它挂上时的那件事）
     if (!text) { t[0] = 0; return; }
     size_t n = strlen(text);
     if (n >= S2A_FATAL_NOTE_LEN) n = S2A_FATAL_NOTE_LEN - 1;
@@ -353,6 +354,47 @@ static const char *s2a_fatal_note_mine(void) {
     for (int i = 0; i < S2A_FATAL_NOTE_SLOTS; ++i)
         if (atomic_load_explicit(&g_fatal_note[i].owner, memory_order_relaxed) == me && g_fatal_note[i].text[0]) return g_fatal_note[i].text;
     return NULL;
+}
+// 注记附件（Mali 族 doing=cpipe：r44p1 驱动在 vkCreateComputePipelines 里读空指针，每次是不同的计算着色器、我们手上没有 Mali 机）：
+//   记注记之后挂上本次交给驱动的 SPIR-V（调用方保证到清注记前有效，不拷贝）；本线程致命时跟在致命行后按十六进制分行写进会话日志，
+//   玩家诊断包里就有那条着色器、离机能 spirv-val / 逐条对照。只写会话日志（g_s2a_logfd）：red.log 与 logd 崩溃缓冲只收致命行本身。
+//   取回：grep 'fatal spv cs=<键>' 会话日志 | 按 i/n 排好取末列 | xxd -r -p > cs.spv
+void s2a_fatal_note_blob(const void *p, size_t n) {
+    const uintptr_t me = s2a_fatal_note_self();
+    for (int i = 0; i < S2A_FATAL_NOTE_SLOTS; ++i)
+        if (atomic_load_explicit(&g_fatal_note[i].owner, memory_order_relaxed) == me) {
+            if (!g_fatal_note[i].text[0]) return;   // 没有注记就没有可挂的事
+            g_fatal_note[i].blob = p; g_fatal_note[i].blob_n = p ? n : 0;
+            return;
+        }
+}
+#define S2A_FATAL_SPV_ROW 1024u                 // 每行原始字节数（十六进制 2 KB，远低于各日志行上限）
+#define S2A_FATAL_SPV_MAX (512u * 1024u)        // 超过只写前这么多（Mali 族已见的计算着色器都在几十 KB）
+static void s2a_fatal_blob_write(const char *note) {
+    const uintptr_t me = s2a_fatal_note_self();
+    const unsigned char *b = NULL; size_t n = 0;
+    for (int i = 0; i < S2A_FATAL_NOTE_SLOTS && !b; ++i)
+        if (atomic_load_explicit(&g_fatal_note[i].owner, memory_order_relaxed) == me && g_fatal_note[i].text[0]) {
+            b = g_fatal_note[i].blob; n = g_fatal_note[i].blob_n;
+        }
+    if (!b || !n) return;
+    const size_t total = n;
+    if (n > S2A_FATAL_SPV_MAX) n = S2A_FATAL_SPV_MAX;
+    const char *key = strstr(note, " cs=");   // 只取计算阶段键作标签（注记形如「cpipe cs=…」）
+    const unsigned rows = (unsigned)((n + S2A_FATAL_SPV_ROW - 1) / S2A_FATAL_SPV_ROW);
+    static char line[2 * S2A_FATAL_SPV_ROW + 160];   // 静态：信号栈上不占 2 KB（两线程同时致命只损这几行）
+    static const char h[] = "0123456789abcdef";
+    for (unsigned r = 0; r < rows; ++r) {
+        s2a_w_t w = {line, 0, sizeof line};
+        s2a_w_raw(&w, "[s2a] fatal spv");
+        if (key) { const char *e = key + 4; while (*e && *e != ' ') ++e; s2a_w_mem(&w, key, (size_t)(e - key)); }
+        s2a_w_raw(&w, " bytes="); s2a_w_dec(&w, (unsigned)total);
+        s2a_w_ch(&w, ' '); s2a_w_dec(&w, r + 1); s2a_w_ch(&w, '/'); s2a_w_dec(&w, rows); s2a_w_ch(&w, ' ');
+        const size_t lo = (size_t)r * S2A_FATAL_SPV_ROW, hi = lo + S2A_FATAL_SPV_ROW < n ? lo + S2A_FATAL_SPV_ROW : n;
+        for (size_t k = lo; k < hi; ++k) { s2a_w_ch(&w, h[b[k] >> 4]); s2a_w_ch(&w, h[b[k] & 15]); }
+        s2a_w_ch(&w, '\n');
+        ssize_t ignored = write(g_s2a_logfd, line, w.n); (void)ignored;
+    }
 }
 
 // ===== 现场落三处：日志管道 / red.log / logd 崩溃缓冲（12-03） =====
@@ -528,6 +570,7 @@ static void s2a_android_fatal_line(int sig, uintptr_t addr, uintptr_t pc, uintpt
     if (chained) s2a_w_raw(&w, " chained");
     s2a_w_ch(&w, '\n');
     s2a_fatal_emit(message, w.n);
+    if (note) s2a_fatal_blob_write(note);   // 附件在致命行之后：致命行先落盘，附件写不完也不丢现场
     // #1504 诊断环（默认关；开了才有输出）：放在 fatal 行写出之后——环用 snprintf / nvn_plat_log，不是信号安全的，
     //   万一卡在日志锁上，fatal 行也已经落盘
     //   只在安卓 / 鸿蒙下引用（同上面 s2a_android_redlog_write）：实现在 Vulkan 后端 android/native/nvn/backend_vulkan.c，
