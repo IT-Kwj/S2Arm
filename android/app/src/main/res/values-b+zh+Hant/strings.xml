@@ -195,10 +195,12 @@
     <string name="library_delete">刪除遊戲</string>
     <string name="library_delete_cancel">取消</string>
     <string name="library_delete_title">刪除「%1$s」？</string>
-    <string name="library_delete_message">會刪掉這款遊戲的包，騰出約 %1$s。\n\n存檔會保留：以後重新匯入同一款遊戲，可以接著玩。\n\n刪除後無法復原。</string>
+    <string name="library_delete_message">會刪掉這款遊戲的包和它的 mod、金手指，騰出約 %1$s。\n\n保留存檔（約 %2$s）：以後重新匯入同一款遊戲，可以接著玩。勾選「同時刪除存檔」會連存檔一起刪。\n\n刪除後無法復原。</string>
     <string name="library_delete_busy_playing">這款遊戲正在執行，先結束遊戲再刪除。</string>
     <string name="library_delete_busy_import">正在匯入遊戲，匯入完成後再刪除。</string>
     <string name="library_deleted">已刪除「%1$s」，騰出 %2$s，存檔已保留。</string>
+    <string name="library_deleted_with_saves">已刪除「%1$s」和它的存檔，騰出 %2$s。</string>
+    <string name="library_delete_saves">同時刪除存檔</string>
     <string name="library_delete_failed">沒刪成「%1$s」。重新打開 S2Arm 再試一次；還是不行請在設定裡回報問題。</string>
     <string name="library_your_games">你的遊戲</string>
     <string name="library_position">第 %1$d 個，共 %2$d</string>

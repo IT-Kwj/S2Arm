@@ -195,10 +195,12 @@
     <string name="library_delete">Eliminar juego</string>
     <string name="library_delete_cancel">Cancelar</string>
     <string name="library_delete_title">¿Eliminar «%1$s»?</string>
-    <string name="library_delete_message">Se eliminará el paquete del juego y se liberarán unos %1$s.\n\nTus partidas guardadas se conservan: si vuelves a importar el mismo juego, podrás seguir donde lo dejaste.\n\nNo se puede deshacer.</string>
+    <string name="library_delete_message">Se eliminarán el paquete del juego, sus mods y sus trucos, y se liberarán unos %1$s.\n\nTus partidas guardadas se conservan (unos %2$s): si vuelves a importar el mismo juego, podrás seguir donde lo dejaste. Marca «Eliminar también las partidas guardadas» para borrarlas también.\n\nNo se puede deshacer.</string>
     <string name="library_delete_busy_playing">Este juego se está ejecutando. Sal del juego y luego elimínalo.</string>
     <string name="library_delete_busy_import">Se está importando un juego. Elimínalo cuando termine la importación.</string>
     <string name="library_deleted">Se eliminó «%1$s» y se liberaron %2$s. Tus partidas guardadas se conservan.</string>
+    <string name="library_deleted_with_saves">Se eliminaron «%1$s» y sus partidas guardadas, y se liberaron %2$s.</string>
+    <string name="library_delete_saves">Eliminar también las partidas guardadas</string>
     <string name="library_delete_failed">No se pudo eliminar «%1$s». Vuelve a abrir S2Arm e inténtalo de nuevo; si sigue fallando, informa del problema en Ajustes.</string>
     <string name="library_your_games">TUS JUEGOS</string>
     <string name="library_position">%1$d de %2$d</string>

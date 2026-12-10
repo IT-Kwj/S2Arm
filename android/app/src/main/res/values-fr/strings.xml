@@ -195,10 +195,12 @@
     <string name="library_delete">Supprimer le jeu</string>
     <string name="library_delete_cancel">Annuler</string>
     <string name="library_delete_title">Supprimer « %1$s » ?</string>
-    <string name="library_delete_message">Le paquet du jeu sera supprimé, ce qui libère environ %1$s.\n\nVos sauvegardes sont conservées : réimportez le même jeu plus tard pour reprendre où vous en étiez.\n\nCette action est irréversible.</string>
+    <string name="library_delete_message">Le paquet du jeu, ses mods et ses codes de triche seront supprimés, ce qui libère environ %1$s.\n\nVos sauvegardes sont conservées (environ %2$s) : réimportez le même jeu plus tard pour reprendre où vous en étiez. Cochez « Supprimer aussi les sauvegardes » pour les effacer aussi.\n\nCette action est irréversible.</string>
     <string name="library_delete_busy_playing">Ce jeu est en cours d’exécution. Quittez le jeu, puis supprimez-le.</string>
     <string name="library_delete_busy_import">Un jeu est en cours d’importation. Supprimez-le une fois l’importation terminée.</string>
     <string name="library_deleted">« %1$s » supprimé, %2$s libérés. Vos sauvegardes sont conservées.</string>
+    <string name="library_deleted_with_saves">« %1$s » et ses sauvegardes supprimés, %2$s libérés.</string>
+    <string name="library_delete_saves">Supprimer aussi les sauvegardes</string>
     <string name="library_delete_failed">Impossible de supprimer « %1$s ». Rouvrez S2Arm et réessayez ; si ça échoue encore, signalez le problème dans Réglages.</string>
     <string name="library_your_games">VOS JEUX</string>
     <string name="library_position">%1$d sur %2$d</string>

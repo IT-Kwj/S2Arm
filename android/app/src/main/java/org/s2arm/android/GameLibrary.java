@@ -128,17 +128,32 @@ final class GameLibrary {
         return new File(GameSession.statePath(context.getFilesDir(), titleId), "direct-cache");
     }
 
-    /** 删这款能腾出多少（确认框写）：只读，单独起一个线程算，不排在可能正忙着导入的 worker 后面。 */
-    void footprint(String titleId, java.util.function.LongConsumer out) {
-        new Thread(() -> out.accept(GameInstall.footprint(gamesDir, mediaGames(), shaderCache(titleId), titleId)), "S2Arm-footprint").start();
+    /** 确认框要的两个数：删掉能腾出多少、留下的（存档、mod、金手指）占多少（#2915）。 */
+    interface Footprint { void sizes(long freed, long kept); }
+
+    /** 删这款能腾出多少、留下多少（确认框写）：只读，单独起一个线程算，不排在可能正忙着导入的 worker 后面。 */
+    void footprint(String titleId, Footprint out) {
+        new Thread(() -> {
+            File cache = shaderCache(titleId);
+            File[] extra = alsoDelete(titleId, false);
+            out.sizes(GameInstall.footprint(gamesDir, mediaGames(), cache, extra, titleId),
+                      GameInstall.keptBytes(GameSession.saveRoot(context.getFilesDir(), titleId), cache, extra[0], extra[1]));
+        }, "S2Arm-footprint").start();
     }
 
-    /** 删一款游戏（游戏库长按「删除游戏」）：排在 worker 上，和扫描 / 导入串行；存档不动（见 GameInstall.uninstall）。 */
-    void uninstall(String titleId, Removal out) {
+    /** 删游戏时跟着删的（#2915，对齐 iOS / Mac「删游戏只留存档」）：这款的 mod 和金手指；勾了「同时删除存档」就是整个存档根。 */
+    private File[] alsoDelete(String titleId, boolean saves) {
+        if (saves) return new File[] {GameSession.saveRoot(context.getFilesDir(), titleId)};
+        File state = GameSession.statePath(context.getFilesDir(), titleId);
+        return new File[] {new File(state, GameMods.DIR), new File(state, GameSession.CHEATS_DIR)};
+    }
+
+    /** 删一款游戏（游戏库长按「删除游戏」）：排在 worker 上，和扫描 / 导入串行；mod 和金手指跟着删，saves 为 false 时存档不动（见 GameInstall.uninstall）。 */
+    void uninstall(String titleId, boolean saves, Removal out) {
         worker.execute(() -> {
             try {
-                long bytes = GameInstall.uninstall(gamesDir, mediaGames(), shaderCache(titleId), titleId);
-                tell("Uninstalled " + titleId + ": freed " + bytes + " bytes, saves kept");
+                long bytes = GameInstall.uninstall(gamesDir, mediaGames(), shaderCache(titleId), alsoDelete(titleId, saves), titleId);
+                tell("Uninstalled " + titleId + ": freed " + bytes + " bytes, " + (saves ? "saves deleted" : "saves kept"));
                 out.done(bytes, null);
             } catch (IOException error) {
                 tell("Uninstall " + titleId + " refused: " + error.getMessage());

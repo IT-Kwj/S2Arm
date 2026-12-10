@@ -195,10 +195,12 @@
     <string name="library_delete">ゲームを削除</string>
     <string name="library_delete_cancel">キャンセル</string>
     <string name="library_delete_title">「%1$s」を削除しますか？</string>
-    <string name="library_delete_message">このゲームのパッケージを削除し、約 %1$s を空けます。\n\nセーブデータは残ります。あとで同じゲームを読み込み直せば、続きから遊べます。\n\nこの操作は取り消せません。</string>
+    <string name="library_delete_message">このゲームのパッケージと、その Mod・チートを削除し、約 %1$s を空けます。\n\nセーブデータは残ります（約 %2$s）。あとで同じゲームを読み込み直せば、続きから遊べます。「セーブデータも削除」にチェックするとセーブデータも削除します。\n\nこの操作は取り消せません。</string>
     <string name="library_delete_busy_playing">このゲームは実行中です。ゲームを終了してから削除してください。</string>
     <string name="library_delete_busy_import">ゲームを読み込み中です。読み込みが終わってから削除してください。</string>
     <string name="library_deleted">「%1$s」を削除し、%2$s を空けました。セーブデータは残っています。</string>
+    <string name="library_deleted_with_saves">「%1$s」とそのセーブデータを削除し、%2$s を空けました。</string>
+    <string name="library_delete_saves">セーブデータも削除</string>
     <string name="library_delete_failed">「%1$s」を削除できませんでした。S2Arm を開き直してもう一度試してください。それでもだめなら設定から問題を報告してください。</string>
     <string name="library_your_games">あなたのゲーム</string>
     <string name="library_position">%1$d / %2$d</string>
