@@ -2400,6 +2400,38 @@ class JobsTests(unittest.TestCase):
         self.assertEqual([f for f in gone if f.exists()], [])
         self.assertTrue(all(f.exists() for f in keep + other))
 
+    def test_shared_caches_skipped_at_delete_are_cleared_at_next_startup(self):
+        # #2916：删 B 时 A 在出包，共用编译缓存这次不动。期望（手写）：记下欠清；下次启动 A 还在出包 → 仍不动、标记留着；
+        #   没人在出包了 → 启动补清掉、标记去掉。原先跳过以后再没人清（只在磁盘剩不到 10 GiB 时按款修剪）
+        import contextlib
+        package = self.package(); game = self.game(packages=[package]); self.catalogue([game])
+        self._build_leftovers(game["id"])
+        shared_air = self.c.work_root / "cache" / "air" / "ios" / "x.air"
+        mark = self.c.tool_root() / library.SHARED_DUE
+        self.c.r["gameId"] = game["id"]
+        with unittest.mock.patch.object(library, "DELETE_LOCK_WAIT_S", 1), contextlib.ExitStack() as stack:
+            self._other_game_packing(stack)
+            library.delete(self.c)
+            self.assertTrue(shared_air.exists() and mark.is_file())
+            library.sweep_shared_due(self.c)
+            self.assertTrue(shared_air.exists() and mark.is_file(), "启动时还有款在出包：仍不动，标记留着")
+        library.sweep_shared_due(self.c)
+        self.assertFalse(shared_air.exists(), "没人在出包了：启动补清")
+        self.assertFalse(mark.exists())
+
+    def test_delete_removes_the_mac_play_folder(self):
+        # #2916：Mac 游玩的运行目录 <游戏库>/temp/<游戏号>（build.launch 的 S2A_DOCS：现编着色器兜底等）只属于这一款。
+        #   期望（手写）：删这款后它没了；别的款的 temp/<号> 不动。原先删游戏不删它
+        package = self.package(); game = self.game(packages=[package]); self.catalogue([game])
+        mine = self.c.library / "temp" / game["id"] / "wire" / game["id"].upper() / "shaders" / "k_b.metal"
+        theirs = self.c.library / "temp" / "0100000000010000" / "wire" / "x.metal"
+        for f in (mine, theirs):
+            f.parent.mkdir(parents=True); f.write_text("msl")
+        self.c.r["gameId"] = game["id"]
+        library.delete(self.c)
+        self.assertFalse((self.c.library / "temp" / game["id"]).exists())
+        self.assertEqual(theirs.read_text(), "msl")
+
     def test_delete_removes_outputs_caches_and_entry_keeps_saves_and_sources(self):
         # 期望：删除这款游戏 = IPA / 资源包 / 中间产物 / Mac 构建缓存 / 本款缓存全删、清单里没有这一条；存档与托管原始文件保留，别的款不动
         package = self.package(); game = self.game(packages=[package]); self.catalogue([game])
