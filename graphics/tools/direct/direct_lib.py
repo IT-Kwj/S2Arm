@@ -673,7 +673,10 @@ class Lib:
             xrc = self.extract(X, W + '/extract.log')
             # 退 3 = 只有直连用的那几份抽不出（运行时现编的 GLSL 没抓到输出、认不出着色器容器……）：出运行时现编空直连库、照常换进输出目录、退 0
             #   （11-06 Windows 出包机疯狂兔子 / 马力欧高尔夫）。一个 Python 进程做完清目录、出空库、换进位、拷日志
-            if xrc == 3:
+            # 退 4 = 直连用的工具自己出错（extract.py 头注释）：安卓目标报红（12-10：Linux 出包 shader_split 崩了也走退 3 出空库、只打黄，包里没有直连库）；
+            #   Apple 目标同退 3（11-05 维护者定：直连库编不出照出包、运行时现编兜底）
+            if xrc == 4 and VK: red(f'直连抽取工具出错（{X}）', [self.PY, self.R + '/graphics/tools/direct/extract.py'], xrc, log_text(W + '/extract.log'), W + '/extract.log')
+            if xrc in (3, 4):
                 cmd = [PY, R + '/graphics/tools/direct/runtime_only_lib.py', OS, V, TID, 'auto', W + '/direct_gap.txt', PROF + '/game.tsv', '--gap-from', W + '/extract.log',
                        '--swap-to', OUT, '--logs-from', W, '--logs-to', C]
                 rc, o = run(cmd, capture=True)
