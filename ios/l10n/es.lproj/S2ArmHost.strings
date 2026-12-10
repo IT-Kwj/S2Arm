@@ -352,8 +352,8 @@
 "error.space.left" = "Al iPhone le quedan %@. ";
 "img.importFolder" = "Import Here";
 "img.scanFailed.title" = "No se pudo importar el archivo del juego";
-"img.noShaders.title" = "Este archivo del juego está incompleto";
-"img.noShaders.body" = "«%@» está incompleto. Pon también aquí el .s2arm de este juego de la carpeta «S2Arm Game Packs» de tu ordenador (lleva los sombreadores del juego), o conecta tu teléfono, haz clic en «Exportar…» en este juego en S2Arm en tu ordenador, marca este teléfono y empieza.";
+"img.noShaders.title" = "A este archivo del juego le faltan sombreadores";
+"img.noShaders.body" = "A «%@» le faltan sombreadores (puede que lo hayan pasado de mano en mano o recortado). El juego funciona, pero irá a tirones. Vuelve a exportar este juego con el lanzador de S2Arm de tu ordenador y pon aquí juntos el .s2arm y el .img nuevos.";
 "img.pairMismatch.title" = "El .s2arm y el .img son de exportaciones distintas";
 "img.pairMismatch.body" = "«%@» no se exportó junto con el otro archivo de este juego (el .s2arm y el .img deben ser una pareja de la misma exportación), así que el juego puede no iniciarse o cerrarse inesperadamente. Se importó de todos modos; si hay problemas, vuelve a poner juntos el .s2arm y el .img de este juego de la carpeta «S2Arm Game Packs» de tu ordenador.";
 "img.updateSkipped.title" = "Actualización de shaders omitida";

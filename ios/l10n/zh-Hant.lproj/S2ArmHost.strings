@@ -326,8 +326,8 @@
 "error.space.left" = "手機現在剩 %@。";
 "img.importFolder" = "放这里导入";
 "img.scanFailed.title" = "無法匯入遊戲檔案";
-"img.noShaders.title" = "這個遊戲檔案不完整";
-"img.noShaders.body" = "「%@」不完整。請把電腦上「S2Arm 游戏包」資料夾裡這款的 .s2arm 也一起放進來（它帶著這款要用的著色器），或者連上手機，在電腦的 S2Arm 裡對這款點「匯出…」，勾上這台手機後開始。";
+"img.noShaders.title" = "這個遊戲檔案缺著色器";
+"img.noShaders.body" = "「%@」缺著色器（可能被轉手或裁過），照常能玩，但玩起來會卡。建議用電腦上的 S2Arm 啟動器對這款重新匯出，把新匯出的 .s2arm 和 .img 一起放進來。";
 "img.pairMismatch.title" = ".s2arm 和 .img 不是同一次匯出的";
 "img.pairMismatch.body" = "「%@」和這款遊戲的另一個檔案不是同一次匯出的（.s2arm 和 .img 要用同一次匯出的一對），遊戲可能進不去或中途當機。已照常匯入；出問題的話，請把電腦上「S2Arm 游戏包」資料夾裡這款的 .s2arm 和 .img 兩個檔案一起重新放進來。";
 "img.updateSkipped.title" = "這份著色器更新已略過";

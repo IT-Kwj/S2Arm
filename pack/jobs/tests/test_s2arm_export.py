@@ -4,6 +4,7 @@
 游戏库、资源包目录是真的（library.setup + jobcase.ios_fixture），程序包出包与改写核对用替身；导出的 .s2arm 解开逐项核，期望按夹具手写。"""
 import hashlib
 import io
+import shutil
 import json
 import os
 import sys
@@ -14,6 +15,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import install  # noqa: E402
+from core import Failure  # noqa: E402
 import layout  # noqa: E402
 import program_pack  # noqa: E402
 import programs  # noqa: E402
@@ -98,6 +100,7 @@ class S2armExport(unittest.TestCase):
         root = Path(self.root) / "kit"; root.mkdir(); (root / "unpack.tsv").write_text(f"title_id\t{self.A}\n", encoding="utf-8")
         src = Path(self.root) / "src"; (src / "exefs").mkdir(parents=True); (src / "exefs/main").write_bytes(b"M" * 300)
         (src / "romfs.std").write_bytes(b + b"\0" * (0x200 - len(b)) + payload); (src / "index.tsv").write_text("exefs/main\t300\th\n", encoding="utf-8")
+        (src / "shaders").mkdir(); (src / "shaders/lib.bin").write_bytes(b"shader")   # 12-10 起导出要求带着色器库（require_shaders）
         real = Path(self.root) / "real"; shutil.copytree(src, real); shutil.rmtree(self.pack); shutil.copytree(src, self.pack)
         with contextlib.redirect_stdout(io.StringIO()):
             want = Path(img.convert(str(root), str(real), gid=self.A)).read_bytes()
@@ -107,6 +110,14 @@ class S2armExport(unittest.TestCase):
         self.assertEqual([n for n in names if "imgsrc" in n or n.endswith("game.img.v") or n.endswith("romfs.std")], [], "描述与源文件不进 .s2arm")
         self.assertEqual(Path(r["resourcePath"]).read_bytes(), want, "游戏包文件夹里的 .img = 真 IMG 逐字节")
         self.assertEqual(r["resourcePath"], str(Path(r["s2armPath"]).with_suffix(".img")))
+
+    def test_no_shaders_refuses_export(self):
+        # 12-10（59753d38d 九张卡）：资源包里一个 shaders/ 文件都没有 → 导出失败（pack_missing），不写 .s2arm / .img；有一个就照常导出
+        self.fixture(); shutil.rmtree(self.pack / "shaders")
+        with self.assertRaises(Failure) as got:
+            self.export()
+        self.assertEqual(got.exception.code, "pack_missing"); self.assertIn("着色器库", str(got.exception))
+        self.assertEqual(list(Path(self.root).rglob("*.s2arm")), [], "失败不留半成品 .s2arm")
 
     def test_steps_stay_steps(self):
         # #2177：「写进『S2Arm 游戏包』文件夹」一步的总步数原先被 .s2arm 字节数盖掉（局部变量与参数 total 同名），界面算出「后面还有 12 亿步」。

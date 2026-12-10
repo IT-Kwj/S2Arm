@@ -102,6 +102,12 @@ class Tail(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(ipa_tail.Red):
             ipa_tail.check_pack_inputs(half, "t010062b01525c000")
 
+        # 12-10（59753d38d）：产物根一点直连库都没有（没 keys.tsv、没 gl、不是空库）→ 出包失败，不再打黄照出一个起局缺库、全靠现编的包
+        none = self.mk("none", {"exefs/main.npdm": b"npdm", "ctl/control.nacp": b"nacp", "systemdata/fonts/x.ttf": b"font"})
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(ipa_tail.Red) as got:
+            ipa_tail.check_pack_inputs(none, "t010062b01525c000")
+        self.assertIn("没带直连库", str(got.exception))
+
     @staticmethod
     def libidx(chain, n, shards=1, pad=0):
         """手写 lib.idx（格式见 graphics/nvn/lib_pack_core.inc 头注）：48 字节头 + 分片表 16 × shards + 记录 24 × n（pad 多写几字节造长度不对）"""

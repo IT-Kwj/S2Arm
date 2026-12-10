@@ -1503,6 +1503,14 @@ def pack_files(pack):
             if p.is_file() and p.relative_to(pack).as_posix() not in ("game.img", "game.img.v") and not p.relative_to(pack).as_posix().startswith(".imgsrc/")]
 
 
+def require_shaders(entries, pack):
+    """导出的 .s2arm 必须带着色器库（12-10：没带的包导进手机，起局缺 b-<链>、全靠现编、玩起来卡；这是我们产物的缺陷，导出失败、不交出去）。
+    entries = pack_files 的结果；资源包目录里一个 shaders/ 文件都没有 → Failure"""
+    if not any(n.startswith("pack/shaders/") for n, _ in entries):
+        raise Failure("这款的资源包里没有着色器库（shaders/），导出的包玩起来会卡，没有导出。请重新「打 iPhone 包」后再导出。",
+                      code="pack_missing", internal=f"{pack}：pack_files 里没有 pack/shaders/ 条目")
+
+
 def s2arm_bytes(gid, cat, files, *, source_sha, pack_id, signer):
     """.s2arm 容器（iOS 与安卓同一份格式，《文件与程序管理体系》B 项）→ 压好的字节：tar（只用 ustar、只有普通文件条目；路径放不进 ustar 就报错）
     整体压一个带内容校验的 zstd 帧；第一个条目 s2arm.json（格式、程序号、名字版本、host_abi、约定号、改写器指纹、程序 sha、资源包号、
@@ -1600,7 +1608,9 @@ def export_s2arm(c, gid, *, folder=None, sign=True, step=0, total=3):
         files = [("program/" + p.relative_to(pkg).as_posix(), p) for p in sorted(pkg.rglob("*"))
                  if p.is_file() and p.name not in (program_pack.META, program_pack.KEY, program_pack.CATALOGUE)]
         manifest = read(Path(pack) / "manifest.json", {})
-        data = s2arm_bytes(gid, cat, files + pack_files(pack), source_sha=source_sha, pack_id=(manifest or {}).get("index_sha256", ""),
+        pf = pack_files(pack)
+        require_shaders(pf, pack)
+        data = s2arm_bytes(gid, cat, files + pf, source_sha=source_sha, pack_id=(manifest or {}).get("index_sha256", ""),
                            signer=dict(mode=signed_with["mode"], team=signed_with["team"]) if signed_with else None)
     c.begin("写进「S2Arm 游戏包」文件夹" if folder is None else "写进这款的游戏文件夹", step + 3, total)
     own = folder is None
