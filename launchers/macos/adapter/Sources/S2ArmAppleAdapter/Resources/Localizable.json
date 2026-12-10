@@ -4,8 +4,8 @@
   "en": "Try again with this game's original file (nsp, xci and so on); the one you picked wasn't added to the library."
  },
  {
-  "source": "装这款会顶掉手机上的{0}：你的描述文件只允许一个包名（{1}），装上后被顶掉的那个就打不开了。它的存档还留在手机上这个包名的数据里，以后换回来接着能玩。",
-  "en": "Installing this game replaces {0} on the device: your provisioning profile allows only one bundle ID ({1}), so the replaced app stops opening. Its saves stay on the device under that bundle ID and come back if you switch back."
+  "source": "这次安装会顶掉手机上的{0}：你的描述文件只允许一个包名（{1}），装上后被顶掉的那个就打不开了。它的存档还留在手机上这个包名的数据里，以后换回来接着能玩。",
+  "en": "This install replaces {0} on the device: your provisioning profile allows only one bundle ID ({1}), so the replaced app stops opening. Its saves stay on the device under that bundle ID and come back if you switch back."
  },
  {
   "source": "通用 S2Arm（里面的游戏都要重新推）",

@@ -3932,19 +3932,20 @@ def push_game(c, gid, ph, steps=True):
 #   资源包照通用壳的位置推（ph.push / push_pack 不改）。设备记录 apps[游戏号] 记独立 App，games[游戏号] 只给通用壳用
 APP_STAGE = "组这款的独立 App"
 APP_BUNDLE_FIXED = "描述文件是显式 App ID，只能用它那一个包名 {0}：每款独立 App 和通用 S2Arm 都装成它，装一个会顶掉另一个。"
-APP_BUNDLE_REPLACE_ASK = "装这款会顶掉手机上的{0}：你的描述文件只允许一个包名（{1}），装上后被顶掉的那个就打不开了。它的存档还留在手机上这个包名的数据里，以后换回来接着能玩。"
+APP_BUNDLE_REPLACE_ASK = "这次安装会顶掉手机上的{0}：你的描述文件只允许一个包名（{1}），装上后被顶掉的那个就打不开了。它的存档还留在手机上这个包名的数据里，以后换回来接着能玩。"
 SHELL_NAME = "通用 S2Arm（里面的游戏都要重新推）"
 
 
-def bundle_replace_check(c, ph, gid, bid):
+def bundle_replace_check(c, ph, gid, bid, *, shell=False):
     """显式描述文件（只允许一个包名）装独立 App：手机上同包名已装着别的款或通用 S2Arm → 先问玩家（#1941：原先装完才黄字说顶掉了，动森已经打不开）。
+    shell=True：装的是通用 S2Arm 本身（install_shell，#2715：原先不问，装完才从记录里删掉被顶掉的独立 App），只问同包名的独立 App，gid 传空。
     玩家点继续（请求带 acceptBundleReplace）才装；设备记录里没有同包名的别的东西不问"""
     if c.r.get("acceptBundleReplace") is True:
         return
     rec = layout.load_device(c, ph.key)
     same = lambda b: str(b or "").lower() == bid.lower()
     names = [app_meta(c, g)[1] for g, v in (rec.get("apps") or {}).items() if g != gid and same((v or {}).get("bundleId"))]
-    if rec.get("shellId") and same(rec.get("bundleId")):
+    if not shell and rec.get("shellId") and same(rec.get("bundleId")):
         names.append(SHELL_NAME)
     if names:
         raise Failure(APP_BUNDLE_REPLACE_ASK.format("、".join(f"「{n}」" for n in names), bid), code="app_bundle_replace_confirm")
@@ -4370,6 +4371,8 @@ def install_shell(c, ph, steps=True):
         if kept and isinstance(ph, PlumeMacPhone):
             ph.use_team(kept)
     team_change_gate(c, ph)
+    if ph.bid:   # 显式描述文件只有一个包名：同包名装着独立 App 的话，装壳会顶掉它，先问（#2715，同 put_app）
+        bundle_replace_check(c, ph, "", ph.bid, shell=True)
     bid = (ph.bundle_for_signing() if hasattr(ph, "bundle_for_signing") else None) or ph.bid
     back = bool(bid and bid in (rec.get("otherApps") or {}) and any(a["bundleId"] == bid for a in phone_s2arm(c, ph) or []))   # 装之前它就在手机上
     # Check the signing decision before doing any backup. Keep the check at sign time too.
