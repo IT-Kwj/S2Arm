@@ -1508,7 +1508,7 @@ def require_shaders(entries, pack):
     entries = pack_files 的结果；资源包目录里一个 shaders/ 文件都没有 → Failure"""
     if not any(n.startswith("pack/shaders/") for n, _ in entries):
         raise Failure("这款的资源包里没有着色器库（shaders/），导出的包玩起来会卡，没有导出。请重新「打 iPhone 包」后再导出。",
-                      code="pack_missing", internal=f"{pack}：pack_files 里没有 pack/shaders/ 条目")
+                      code="pack_missing", internal=f"{pack}：pack_files 里没有 pack/shaders/ 条目")  # 非玩家句
 
 
 def s2arm_bytes(gid, cat, files, *, source_sha, pack_id, signer):
