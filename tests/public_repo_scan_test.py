@@ -76,6 +76,32 @@ class ScanTests(unittest.TestCase):
         self.assertEqual([(f['status'], f['line']) for f in hits], [('changed', 2)])
         self.assertNotIn('示例内部名', p.stdout + p.stderr)   # 命中的词本身不外泄
 
+    def test_private_rules_full_scan_same_as_incremental(self):
+        """12-09：同一段文字，全量模式和增量模式（--base origin/main）结论必须相同——原先全量模式没有基线、一行都不算新增，内部称呼整个不判
+        （同一棵树增量查出 8 处、全量报 0）。全量模式按与 origin/main 的分叉点算新增：新增行命中、存量行不计，同增量"""
+        self.private_rules()
+        base = self.commit({'docs/a.md': '旧行 示例内部名\n', 'x.txt': 'x\n'})
+        self.git('update-ref', 'refs/remotes/origin/main', base)
+        self.commit({'docs/a.md': '旧行 示例内部名\n新行 示例内部名\n', 'docs/new.md': '中性\n示例内部名 新文件\n'})
+        hits = lambda r: sorted((f['path'], f['status'], f['line']) for f in r['findings'] if f.get('category') == 'internal_name')
+        pf, full = self.scan()
+        pi, inc = self.scan('--base', 'origin/main')
+        self.assertEqual((pf.returncode, pi.returncode), (1, 1), pf.stderr + pi.stderr)
+        self.assertEqual(hits(full), hits(inc))
+        self.assertEqual(hits(full), [('docs/a.md', 'changed', 2), ('docs/new.md', 'changed', 2)])
+
+    def test_private_rules_full_scan_on_main_and_without_baseline(self):
+        """全量模式扫 origin/main 本身：没有新增行，存量不计、退 0（同增量）；仓库里没有 origin/main → 取不到基线，
+        只判新增行的规则照旧不判（存量不追溯，浅检出的 CI 不能被存量打红），但标准错误响亮说一行，不静默"""
+        self.private_rules()
+        base = self.commit({'docs/a.md': '旧行 示例内部名\n'})
+        self.git('update-ref', 'refs/remotes/origin/main', base)
+        self.assertEqual(self.scan()[0].returncode, 0)
+        self.git('update-ref', '-d', 'refs/remotes/origin/main')
+        p, report = self.scan()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('取不到 origin/main', p.stderr)
+
     def test_private_rules_neutral_word_and_missing_file(self):
         """新增行写中性称呼不命中；私有词表不在 → 跳过、退 0；词表坏了 → 报错，不静默漏扫"""
         base = self.commit({'docs/a.md': 'x\n'})
