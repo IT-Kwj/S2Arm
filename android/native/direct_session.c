@@ -2,6 +2,7 @@
 #include "direct_session.h"
 #include "direct_vk.h"
 #include "direct_choice.h"   // direct-vulkan.txt 的唯一解析、AUTO 判定与 attempt 标记（#274）
+#include "direct_meta.h"     // meta.json 的 libraryName 与 [auto] 审计字段（宿主可测）
 #include "direct_callback.h"
 #include "direct/selection.h"   // NVN 直连的冻结选择（s2a_direct_lookup 的 nvnBootstrapLoader 分支）
 #include "vk_loader_shim.h"  // 窄 shim 的入口表（__wrap_* 在 vk_loader_shim.c；拦的是 Vulkan loader 一级的实例创建，归平台壳）
@@ -230,28 +231,6 @@ static int stage_driver_dir(const char *src, const char *dst) {
     return result;
 }
 
-// meta.json 的 libraryName（只有一个键，不做完整 JSON 解析；目录分隔符一律拒绝）。
-static int meta_library(const char *dir, char *out, size_t cap) {
-    char path[PATH_MAX];
-    if (snprintf(path, sizeof path, "%s/meta.json", dir) >= (int)sizeof path) return -1;
-    FILE *f = fopen(path, "rb");
-    if (!f) return -1;
-    char buf[8192];
-    size_t n = fread(buf, 1, sizeof buf - 1, f);
-    fclose(f);
-    buf[n] = 0;
-    const char *key = strstr(buf, "\"libraryName\"");
-    if (!key) return -1;
-    const char *colon = strchr(key + 13, ':');
-    if (!colon) return -1;
-    const char *begin = strchr(colon, '"');
-    if (!begin) return -1;
-    const char *end = strchr(begin + 1, '"');
-    if (!end || end == begin + 1 || (size_t)(end - begin - 1) >= cap) return -1;
-    memcpy(out, begin + 1, (size_t)(end - begin - 1));
-    out[end - begin - 1] = 0;
-    return strchr(out, '/') || strchr(out, '\\') ? -1 : 0;
-}
 
 // 选择值：环境变量 > 系统属性 > 外部私有目录的 selected.txt。
 // 来源口径：发布包里玩家只能走第二支的界面选驱动；这三条都是开发入口，只有 adb / 调试环境写得进去。
@@ -338,6 +317,7 @@ static void *custom_driver_open(const char *state_dir) {
     const char *how = "";
     if (driver_selection(selection, sizeof selection, &how)) {
         fprintf(stderr, "[vk-direct] 驱动选择：未设置\n");
+        fprintf(stderr, "[auto] vk driver: system（环境变量/系统属性/selected.txt 均未选择）\n");
         driver_log("选择：未设置");
         return NULL;
     }
@@ -363,7 +343,7 @@ static void *custom_driver_open(const char *state_dir) {
         char staged[PATH_MAX], staged_lib[PATH_MAX], library[128];
         struct stat st;
         if (snprintf(staged, sizeof staged, "%s/gpu_drivers/%s", files, base) >= (int)sizeof staged ||
-            meta_library(dir, library, sizeof library) != 0 ||
+            s2a_meta_library(dir, library, sizeof library) != 0 ||
             snprintf(staged_lib, sizeof staged_lib, "%s/%s", staged, library) >= (int)sizeof staged_lib) {
             fprintf(stderr, "[vk-direct] 自定义驱动：%s 不像驱动目录（meta.json/libraryName）\n", dir);
             driver_log("外部驱动目录不可用（meta.json/libraryName）");
@@ -381,7 +361,7 @@ static void *custom_driver_open(const char *state_dir) {
     }
     driver_log("加载目录=%s", dir);
     char library[128], lib[PATH_MAX], hooks[PATH_MAX], driver_dir[PATH_MAX + 1];
-    if (meta_library(dir, library, sizeof library) != 0) {
+    if (s2a_meta_library(dir, library, sizeof library) != 0) {
         fprintf(stderr, "[vk-direct] 自定义驱动：%s/meta.json 没有可用的 libraryName\n", dir);
         driver_log_red("驱动加载失败：%s/meta.json 没有可用的 libraryName（来源 %s）；回落系统驱动", dir, how);
         return NULL;
@@ -427,6 +407,14 @@ static void *custom_driver_open(const char *state_dir) {
     fprintf(stderr, "[vk-direct] 自定义驱动已加载：%s%s（来源 %s；hooks 在 %s）\n", driver_dir, library, how, hooks);
     driver_origin_set("外挂驱动 %s%s（选择来源 %s）", driver_dir, library, how);
     driver_log("adrenotools_open_libvulkan=ok");
+    // 逐驱动审计（同 Peanuts 的 [auto] 行）：支持日志里一眼看出这一局用的是哪个驱动、从哪来。
+    char auto_name[128] = "", auto_version[128] = "";
+    s2a_meta_string(dir, "name", auto_name, sizeof auto_name);
+    s2a_meta_string(dir, "driverVersion", auto_version, sizeof auto_version);
+    fprintf(stderr, "[auto] vk driver: custom name=%s version=%s selection=%s source=%s library=%s\n",
+            auto_name[0] ? auto_name : "(meta.json 无 name)",
+            auto_version[0] ? auto_version : "(meta.json 无 driverVersion)",
+            selection, how, library);
     g_custom_loader = handle;
     s2a_vk_loader_shim shim = {0};
     shim.gipa = (PFN_vkGetInstanceProcAddr)dlsym(handle, "vkGetInstanceProcAddr");
