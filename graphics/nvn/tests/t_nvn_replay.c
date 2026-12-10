@@ -10462,6 +10462,15 @@ static void t_draw(void) {   // 绘制：状态在绘制时才变成后端的管
     CHECK(g_gdraws == d0 + 19);   // 新拓扑6笔 + 点模式1笔成功 + #977 重启值改写 3 笔；不支持的线模式不绘制
     uint64_t dr_n = 0, sk_n = 0; rp_draw_stats(&dr_n, &sk_n); CHECK(dr_n == 22 && sk_n == 5);   // #977 间接 + 非全 1 重启值跳过 1 笔
     g_resolve_rc = 0; t_draw_mdi(); t_draw_ind_binst(); t_draw_mdi_binst();   // 间接计数多绘：放在 t_draw 末尾、池和贴图还没释放时，沿用同一套绑定（它多画的几笔不扰动上面按笔数的断言）
+    {   // NVN2 一次绑 20 条属性（上限 32）：整条绑定不丢，着色器读的第 18 条进管线描述（NVN1 的 16 上限下整条被丢、管线里没有它）
+      g_resolve_rc = 0; g_fprog.attr_mask = 1u | 1u << 18;
+      stream v = {0}; p_bind_vattr *v20 = put(&v, OP_BIND_VATTR, offsetof(p_bind_vattr, st) + 4 * 20); v20->first = 0; v20->n = 20;
+      memset(v20->st, 0, 4 * 20); va_st b0 = {.fmt = 0x2A, .offset = 0, .stream = 1}, b18 = {.fmt = 0x2A, .offset = 8, .stream = 1};
+      memcpy(&v20->st[0], &b0, 4); memcpy(&v20->st[18], &b18, 4);
+      di = put(&v, OP_DRAW_IDX, sizeof *di); di->prim = 4; di->itype = 1; di->count = 3; di->ibuf = base + 3 * PG; end(&v);
+      submit1(&v); fake_complete(NVN_GPU_DONE_OK);
+      CHECK(g_last_pdesc.attr[0].fmt == 0x2A && g_last_pdesc.attr[18].fmt == 0x2A && g_last_pdesc.attr[18].offset == 8 && g_last_pdesc.attr[18].stream == 1);
+      g_fprog.attr_mask = 1; }
     g_resolve_rc = 0; nvn_be_tex_release(&rtt); nvn_be_tex_release(&tx); nvn_be_pool_del(g_pmem); pass_fresh();
 }
 

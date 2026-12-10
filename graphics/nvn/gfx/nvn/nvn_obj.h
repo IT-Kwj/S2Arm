@@ -263,7 +263,7 @@ static inline nvn_dss_key nvn_dss_key_of(ds_st ds, const uint32_t vm[2], const u
     return k;
 }
 // 顶点属性槽：NVN1 最多 16，NVN2（Ampere）最多 32。录制 / 回放 / Vulkan 后端都按 32 收；
-// 16 条以上只有 NVN2 游戏会发（Fast Fusion 实测 n=32），Metal 侧仍按 16 渲染并报红。
+// 16 条以上只有 NVN2 游戏会发（一款 NVN2 游戏实测 n=32）；iOS（nvn_mtl.m）的状态表仍按 16 收并报红，待两端对齐（Metal 本身支持 31 条）。
 #define NVN_VATTR_MAX 32
 typedef struct { int32_t first, n; uint32_t st[NVN_VATTR_MAX]; } p_bind_vattr;
 typedef struct { int32_t first, n; vs_st st[16]; } p_bind_vstream;
