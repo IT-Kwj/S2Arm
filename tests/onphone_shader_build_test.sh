@@ -16,6 +16,7 @@
 #      yield 第 1 问放行、第 2 问起要让 → 退 4、编成 1 对；再不让路跑一遍 → 退 0、编成 1、已有 1、.bg/ 删掉（续跑接得上）
 #   ⑨ 换包（同一路径换成另一份：装库 / 推送 / 重装）：编到一半把目录挪走、原路径放一份新包（只有清单）——
 #      开编前就换 → 退 5、新包清单原样、新包里没有统计也没有产物；编完 1 对后换 → 退 5、那 1 对落在旧的那份里、新包原样
+#   ⑪ bg_stats 的 step 分步计时：⑩ 那 8 对——建管线、归档各计 8 次，顶点 / 片元源码各一份、库各编 1–3 次（按路），四项微秒 > 0
 #   ⑩ 同一片元的长清单（单阶段程序的款，每个顶点配同一个覆盖片元）：8 对共用一段片元源码、S2A_BG_LANES=3 → bg_stats lanes 3、编成 8（原先按片元切只 1 个单元、只开 1 路）
 # 期望手写（不取自被测实现的输出）：文件名按设备同一公式另算；压缩件解压后前 4 字节应是归档魔数。
 set -u
@@ -199,6 +200,10 @@ rm = L.s2a_onphone_pipelines_bg_run(md.encode(), None, YF(), sm, ctypes.c_size_t
 sm_ = json.load(open(os.path.join(md, 'bg_stats.json'))) if os.path.isfile(os.path.join(md, 'bg_stats.json')) else {}
 print('one_frag_lanes', rm == 0 and sm_.get('lanes') == 3 and sm_.get('built') == 8 and sm_.get('fail') == 0, rm, {k: sm_.get(k) for k in ('lanes', 'built', 'fail', 'n')})
 del os.environ['S2A_BG_LANES']
+# ⑪ 分步计时（12-10）：8 对全编成 → 建管线、归档各计 8 次、微秒 > 0；顶点 / 片元源码各只有一份，库各编 1–3 次（每路片元单槽；顶点缓存各路共用，两路同时缺可各编一次）
+stp = sm_.get('step') or {}
+print('step_time', stp.get('pso_n') == 8 and stp.get('archive_n') == 8 and 1 <= stp.get('vs_lib_n', 0) <= 3 and 1 <= stp.get('fs_lib_n', 0) <= 3
+      and all(stp.get(k, 0) > 0 for k in ('vs_lib_us', 'fs_lib_us', 'pso_us', 'archive_us')), stp)
 
 # 压缩件解压后应是归档（前 4 字节不是 lzfse 流的块头，而是解开的归档）
 lc = ctypes.CDLL('/usr/lib/libcompression.dylib')
@@ -237,6 +242,7 @@ ck "⑧ 不让路再跑：退 0、编成 1 已有 1、删 .bg/" "grep -q '^yield
 ck "⑨ 开编前换包：退 5、新包清单原样、新包无统计无产物" "grep -q '^swap_before True' <<< \"$out\""
 ck "⑨ 编完 1 对后换包：退 5、那对落在旧的那份、新包原样" "grep -q '^swap_after1 True' <<< \"$out\""
 ck "⑩ 同一片元的 8 对清单指定 3 路：开 3 路、8 对全编成" "grep -q '^one_frag_lanes True' <<< \"$out\""
+ck "⑪ bg_stats 分步计时：建管线 / 归档各 8 次、顶点 / 片元库各 1–3 次、四项微秒 > 0" "grep -q '^step_time True' <<< \"$out\""
 cat > "$T/probe.m" <<'M'
 // 查归档：库按 D 路字节 newLibraryWithData 载入（设备读法），描述同 build_pipeline_pair（只给两个函数描述）
 #import <Metal/Metal.h>
