@@ -486,6 +486,7 @@ class UpdateApps(unittest.TestCase):
             G1: dict(bundleId=APP1, shellId="SID1"), G2: dict(bundleId="b2", shellId="SID1"), G3: dict(bundleId="b3", shellId="SID2"),
             "0100000000040000": dict(bundleId="b4", shellId="SID1")}))
         self.ph = types.SimpleNamespace(key="UDID1")
+        self.c.__dict__["_bids_on"] = {"UDID1": {SHELL_BID.lower(), APP1.lower(), "b2", "b3", "b4"}}   # 现查：记录里的都还在手机上
 
     def run_update(self, failing, stale):
         import ipa as packer
@@ -529,6 +530,7 @@ class AppsOnlyPhone(unittest.TestCase):
                               G2: dict(bundleId="b2", shellId="SID2", signed=dict(at=2000.0, free=True))})
         layout.save_device(self.c, "UDID1", self.rec)
         self.ph = types.SimpleNamespace(key="UDID1", info=dict(free=False, device="X"))
+        self.c.__dict__["_bids_on"] = {"UDID1": {APP1.lower(), "b2"}}   # 现查：记录里的独立 App 都还在手机上
 
     def test_update_button_lists_old_apps(self):
         import ipa as packer
@@ -569,6 +571,25 @@ class AppsOnlyPhone(unittest.TestCase):
                     install.update_phone(self.c)
                 self.assertEqual(shells, ["UDID1"])
                 (self.c.private / install.LAYOUT_CHOICE).unlink(missing_ok=True)
+
+    def test_install_shell_when_recorded_apps_were_deleted_on_phone(self):
+        """#2715 D-HBWC：手机上壳和独立 App 都删了，记录里还留着独立 App、没有壳号，缺省出法独立 App。
+        期望（手写）：「安装 S2Arm」真装壳（原先 0.6 秒「完成」什么都没装），记录里手机上没有的独立 App 去掉；
+        对照：甲还在手机上 → 照旧只重签独立 App、不装壳，记录不动"""
+        import ipa as packer
+        for label, on_phone, want_shell, want_apps in (("都删了", set(), ["UDID1"], []), ("甲还在", {APP1.lower()}, [], [G1])):
+            with self.subTest(label):
+                layout.save_device(self.c, "UDID1", self.rec)
+                self.c.__dict__["_bids_on"] = {"UDID1": on_phone}
+                shells = []
+                with patch.object(install, "distribution_cert", lambda c: True), patch.object(install, "phone_for", lambda c: self.ph), \
+                        patch.object(install, "install_shell", lambda c, ph: shells.append(ph.key) or dict(toShell="SID2", games=[])), \
+                        patch.object(install, "update_apps", lambda c, ph, sid: []), patch.object(packer, "phone_lock", lambda c: contextlib.nullcontext()), \
+                        patch.object(packer, "current_shell_id", lambda c: "SID2"), patch("core.preempt_jobs", lambda *a, **k: None):
+                    install.update_phone(self.c)
+                self.assertEqual(shells, want_shell)
+                self.assertEqual(sorted(layout.load_device(self.c, "UDID1").get("apps") or {}), want_apps)
+        self.c.__dict__.pop("_bids_on", None)
 
     def test_overview_app_rows(self):
         import host_update

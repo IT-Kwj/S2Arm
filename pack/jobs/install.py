@@ -4386,8 +4386,6 @@ def install_shell(c, ph, steps=True):
         if kept and isinstance(ph, PlumeMacPhone):
             ph.use_team(kept)
     team_change_gate(c, ph)
-    if ph.bid:   # 显式描述文件只有一个包名：同包名装着独立 App 的话，装壳会顶掉它，先问（#2715，同 put_app）
-        bundle_replace_check(c, ph, "", ph.bid, shell=True)
     bid = (ph.bundle_for_signing() if hasattr(ph, "bundle_for_signing") else None) or ph.bid
     back = bool(bid and bid in (rec.get("otherApps") or {}) and any(a["bundleId"] == bid for a in phone_s2arm(c, ph) or []))   # 装之前它就在手机上
     # Check the signing decision before doing any backup. Keep the check at sign time too.
@@ -4395,6 +4393,8 @@ def install_shell(c, ph, steps=True):
         tools = ph.W.impactor.bundled(c.r.get("resources")) or {}
         exe = ph.W.plumesign_path(tools.get("plumesign"))
         win_cert_gate(c, ph.W, exe)
+    if ph.bid:   # 显式描述文件只有一个包名：同包名装着独立 App 的话，装壳会顶掉它，先问（#2715，同 put_app）
+        bundle_replace_check(c, ph, "", ph.bid, shell=True)
     games = list(rec.get("games") or {})
     stages = 4 if games else 3
     backup = save_backup_wanted(c)
@@ -4801,6 +4801,23 @@ def update_prepare(c):
     return dict(prepared=[], updated=[], manual=True)
 
 
+def forget_gone_apps(c, ph, rec):
+    """设备记录里的独立 App，手机上已经没有了（玩家在手机上删了）→ 从记录里去掉并写回，返回新记录；列不出手机上的 App 照原记录。
+    #2715 D-HBWC：手机上壳和独立 App 都删了，记录里还留着独立 App、没有壳号，「安装 S2Arm」走「只装了独立 App → 只重签它们」那条，
+    0.6 秒报完成、什么都没装，玩家装不回去"""
+    apps = rec.get("apps") or {}
+    present = bids_on_phone(c, ph.key) if apps else None
+    if present is None:
+        return rec
+    keep = {g: v for g, v in apps.items() if str((v or {}).get("bundleId") or "").lower() in present}
+    if len(keep) == len(apps):
+        return rec
+    note(c, f"手机上已经没有这些独立 App，从设备记录里去掉：{', '.join(sorted(set(apps) - set(keep)))}")  # 非玩家句
+    rec = dict(rec, apps=keep)
+    layout.save_device(c, ph.key, rec)
+    return rec
+
+
 def update_phone(c):
     """「更新 iPhone 上的 S2Arm」：用本版壳 + 手机上各款已有的程序模块组新容器 → 签名 → 只装 App；资源包（IMG）、直连库只推变了的（通常一个都不推），
     手机上的游戏库、存档不动。新壳认不得的款（要按新版重新出包）：没带 acceptStale 就停下报 container_stale 列出它们，玩家确认后不带它们装
@@ -4820,7 +4837,7 @@ def _update_phone(c):
         if hint:
             raise Failure(hint, code="device_not_connected") from e
         raise
-    rec = layout.load_device(c, ph.key)
+    rec = forget_gone_apps(c, ph, layout.load_device(c, ph.key))
     if rec.get("apps") and not rec.get("shellId") and not wants_shell(c):
         # 这台只装了独立 App、游戏库里也没有哪款选通用 S2Arm（分发证书玩家的常态）：「更新」只重签独立 App，不顺手装一个通用壳（占 App 名额，分发证书签的还打不开游戏）。
         #   有款选了通用 S2Arm 就照装（11-21 D-R23F：只装着独立 App 的手机推通用 S2Arm 的款报「先装 S2Arm」，点「安装 S2Arm」却 0.4 秒「完成」、什么都没装，死循环）
