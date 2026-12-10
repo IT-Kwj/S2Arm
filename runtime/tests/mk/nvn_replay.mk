@@ -50,7 +50,7 @@ native-test-nvn_replay:
 	  if [ "$$rc" != 0 ] || [ "$$n" != 0 ]; then tail -40 "$$out"; echo "【红】 整套用例比对档：rc=$$rc，沿用与原路不一致 $$n 处"; exit 1; fi; \
 	  echo "整套用例比对档（备忘开、窄作废沿用后逐次按原路比对）：rc=0，不一致 0 处（$$(tail -1 "$$out")）"
 	@n=$$(grep -c '负对照锚点：samp-narrow' $(NVN_REPLAY_DIR)/rp_res.c); if [ "$$n" != 1 ]; then echo "【红】 负对照锚点 samp-narrow 应恰 1 处，实为 $$n 处"; exit 1; fi; \
-	  perl -ne 'print unless /负对照锚点：samp-narrow/' $(NVN_REPLAY_DIR)/rp_res.c > $(BUILD)/tests/rp_res_neg_sampnar.c
+	  perl -pe 's/rev_samp\(id\);/(void)rev_samp; (void)id;/ if /负对照锚点：samp-narrow/' $(NVN_REPLAY_DIR)/rp_res.c > $(BUILD)/tests/rp_res_neg_sampnar.c   # 只撤调用、留函数引用（删整行会让 rev_samp 没人用，-Werror 报未使用）
 	$(CC) $(CFLAGS) -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_TEST_TREG_SCRUB -DS2A_TEST_SEL_MEMO -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
 	  -o $(BUILD)/tests/t_nvn_replay_neg_sampnar graphics/nvn/tests/t_nvn_replay.c graphics/nvn/tests/nvn_clear_view_unused.c $(filter-out $(NVN_REPLAY_DIR)/rp_res.c,$(NVN_REPLAY_CORE)) $(BUILD)/tests/rp_res_neg_sampnar.c $(NVN_REPLAY_WEAK) -lm
 	@if T_VIEW_MEMO=1 T_VIEW_REUSE=1 timeout 30 $(BUILD)/tests/t_nvn_replay_neg_sampnar --samp-memo-narrow > $(BUILD)/tests/t_nvn_replay_neg_sampnar.out 2>&1; then echo "【红】 负对照（采样器重登记不推本槽代号）没红"; cat $(BUILD)/tests/t_nvn_replay_neg_sampnar.out; exit 1; \
