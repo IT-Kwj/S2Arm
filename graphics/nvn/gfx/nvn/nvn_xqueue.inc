@@ -152,7 +152,7 @@ static void xq_publish_owed(xq_t *e, uint64_t fence) {
 // One piece: replay streams h[0..n) of queue q as a submission; returns 1 if it parked (the rest is in q's entry)
 static int xq_piece(void *q, const uint64_t *h, int n, const void *state) {
     nvn_hle_queue_enter(q);
-    g_xq_tgt = xq2_route(q); g_xq2_curq = q; uint64_t xq2_p0 = g_stat_pass; uint32_t xq2_d0 = g_gp_disp;   // DM_NVN_XQ2 (nvn_mtl.m)
+    g_xq_tgt = xq2_route(q); g_xq2_curq = q; uint64_t xq2_p0 = g_stat_pass; uint32_t xq2_d0 = g_gp_disp;   // XQ2 (nvn_mtl.m)
     nvn_be_sub_begin(); xq2_piece_begin(q); nvn_hle_piece_begun(); xq_state_deactivate(); if (state) xq_state_load(state);
     nvn_be_sub_index(h, n);
     g_xq_cur = q; g_xq_unwind = 0; g_xq_nuc = 0; g_xq_ucover = 0;
