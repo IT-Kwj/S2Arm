@@ -352,8 +352,8 @@
 "error.space.left" = "Il reste %@ sur l'iPhone. ";
 "img.importFolder" = "Import Here";
 "img.scanFailed.title" = "Impossible d'importer le fichier du jeu";
-"img.noShaders.title" = "Ce fichier de jeu est incomplet";
-"img.noShaders.body" = "« %@ » est incomplet. Placez aussi ici le .s2arm de ce jeu, depuis le dossier « S2Arm Game Packs » de votre ordinateur (il contient les shaders du jeu), ou connectez votre téléphone, cliquez sur « Exporter… » pour ce jeu dans S2Arm sur votre ordinateur, cochez ce téléphone et lancez.";
+"img.noShaders.title" = "Il manque les shaders à ce fichier de jeu";
+"img.noShaders.body" = "Il manque les shaders à « %@ » (il a peut-être été transmis ou réduit). Le jeu fonctionne, mais il saccadera. Réexportez ce jeu avec le lanceur S2Arm de votre ordinateur et placez ici ensemble le nouveau .s2arm et le nouveau .img.";
 "img.pairMismatch.title" = "Le .s2arm et le .img viennent d’exports différents";
 "img.pairMismatch.body" = "« %@ » n’a pas été exporté avec l’autre fichier de ce jeu (le .s2arm et le .img doivent former une paire issue du même export) : le jeu risque de ne pas démarrer ou de planter. Il a quand même été importé ; en cas de problème, remettez ensemble le .s2arm et le .img de ce jeu depuis le dossier « S2Arm Game Packs » de votre ordinateur.";
 "img.updateSkipped.title" = "Mise à jour des shaders ignorée";

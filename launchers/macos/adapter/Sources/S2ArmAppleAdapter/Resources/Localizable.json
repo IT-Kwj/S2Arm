@@ -6240,6 +6240,10 @@
   "en": "This game has no iPhone package yet: click Build for iPhone first."
  },
  {
+  "source": "这款的资源包里没有着色器库（shaders/），导出的包玩起来会卡，没有导出。请重新「打 iPhone 包」后再导出。",
+  "en": "This game's resource pack has no shader library (shaders/), so the exported package would stutter; nothing was exported. Build for iPhone again, then export."
+ },
+ {
   "source": "没找到要装的那台 iPhone：插上数据线并解锁，在手机上点「信任」。",
   "en": "The iPhone to install on was not found: connect the cable, unlock it and tap Trust on the phone."
  },
