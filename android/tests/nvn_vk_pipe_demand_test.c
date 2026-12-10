@@ -395,8 +395,11 @@ int main(void) {
     CHECK(nvn_vk_pipe_demand_kick(&st, idS, &sc) == NVK_DEMAND_PENDING, "claim: kick queues while worker paused");
     CHECK(nvn_vk_pipe_demand_claim(&st, idB, &sc, why, sizeof why) == 1 && !sc && nvn_vk_pipe_demand_pending() == 1,
           "claim returns 1 for a different program identity without consuming the queued job");
+    struct nvn_pipe_demand_stats cl0, cl1; nvn_vk_pipe_demand_stats(&cl0);
     CHECK(nvn_vk_pipe_demand_claim(&st, idS, &sc, why, sizeof why) == 0 && sc && !why[0] && g_last_build_worker == 0,
           "claim returns 0 and the submit-thread pipeline when the job is queued");
+    nvn_vk_pipe_demand_stats(&cl1);
+    CHECK(cl1.claimed == cl0.claimed + 1, "a successful claim counts once in stats.claimed (the on-device proof that claiming ran)");
     CHECK(nvn_vk_pipe_demand_claim(&st, idS, &sc, why, sizeof why) == 1 && !sc,
           "claim returns 1 after the job has already been taken");
 
@@ -407,6 +410,8 @@ int main(void) {
     CHECK(nvn_vk_pipe_demand_claim(&sf, idFail, &sc, why, sizeof why) == 2 && !sc && !strcmp(why, "fake compile fail"),
           "claim returns 2 with the driver's error when the build fails");
     CHECK(nvn_vk_pipe_demand_state(&sf, idFail, &sc) == NVK_DEMAND_FAILED, "failed claim publishes failure for other waiters");
+    nvn_vk_pipe_demand_stats(&cl0);
+    CHECK(cl0.claimed == cl1.claimed, "empty, mismatched and failed claims do not count in stats.claimed");
     pthread_mutex_lock(&g_mu); g_fail_next = 0; g_last_build_worker = -1; pthread_mutex_unlock(&g_mu);
 
     uint8_t idS0[32]; set_ident(idS0, 0x5C);

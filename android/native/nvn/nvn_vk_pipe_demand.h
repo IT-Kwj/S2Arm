@@ -59,7 +59,7 @@ uint32_t nvk_fu_item_ms(void);
 uint32_t nvk_fu_frame_ms(void);
 uint32_t nvk_fu_unsafe_ms(void);
 
-struct nvn_pipe_demand_stats { uint64_t kicked, dedup, built, failed, timeouts, full, published, cache_hits; };   // published：结果已发布进待取表、前台看得见（built 在发布之前计）；cache_hits：经 cache_control 零阻塞直出次数
+struct nvn_pipe_demand_stats { uint64_t kicked, dedup, built, failed, timeouts, full, published, cache_hits, claimed; };   // published：结果已发布进待取表、前台看得见（built 在发布之前计）；cache_hits：经 cache_control 零阻塞直出次数；claimed：提交线程从队列接手并建成的次数
 void nvn_vk_pipe_demand_stats(struct nvn_pipe_demand_stats *out);
 // 首遇在编：已入队 + 正在建的首遇管线条数（含冷片段变体）。O(1)、任何线程；s2a_warm_progress 的 pending_first 读它
 long nvn_vk_pipe_demand_pending(void);

@@ -475,6 +475,13 @@ int nvn_vk_pipe_demand_claim(const nvn_gpu_pipe_desc *d, const uint8_t prog_iden
         if (why && why_cap) snprintf(why, why_cap, "会话已停止");
         ret = 2;
     }
+    if (ret == 0) {   // 接手建成：计数，第 1、2、4、8… 次打一行（真机局据此证明接手真的发生过）
+        uint64_t n = __atomic_add_fetch(&g_st.claimed, 1, __ATOMIC_RELAXED);
+        if (!(n & (n - 1))) {
+            char msg[96]; snprintf(msg, sizeof msg, "提交线程接手排队中的管线并建成：本局第 %llu 次", (unsigned long long)n);
+            nvn_plat_log(NVN_PLAT_LOG_INFO, "pipe-demand", msg);
+        }
+    }
     atomic_fetch_sub_explicit(&g_steal_active, 1, memory_order_release);
     return ret;
 }
@@ -520,4 +527,5 @@ void nvn_vk_pipe_demand_stats(struct nvn_pipe_demand_stats *out) {
     out->timeouts = __atomic_load_n(&g_st.timeouts, __ATOMIC_RELAXED);
     out->full = __atomic_load_n(&g_st.full, __ATOMIC_RELAXED);
     out->cache_hits = __atomic_load_n(&g_st.cache_hits, __ATOMIC_RELAXED);
+    out->claimed = __atomic_load_n(&g_st.claimed, __ATOMIC_RELAXED);
 }
