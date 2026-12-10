@@ -31,6 +31,7 @@
 #include "direct/jv.h"
 #include "s2a_direct_host.h"
 #include "nvn/nvn_vk_program_result.h"
+#include "nvn/nvn_vk_warp_lanes.h"
 #include "nvn/nvn_vk_compute_request.h"
 #include "nvn/nvn_vk_warm_options.h"
 #include "nvn/nvn_vk_pipe_warm.h"   // 管线建累计（rp_shader_tally_window）
@@ -1129,6 +1130,20 @@ static void with_program_key(char *out, size_t cap, const char *why, const uint8
         snprintf(out + n, cap - (size_t)n, "（程序键 %02x%02x%02x%02x%02x%02x%02x%02x）",
                  key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7]);
 }
+// #2918：程序用了 warp（32 道）指令、本机子组却不到 32 道（Mali 为 16）。翻译器在这种设备上按「≤ 32」直接出原生子组运算，
+//   vote / ballot / shuffle 只看得到半个 warp，结果不对但不报错——这里把它变成具名读数：首次进未接清单，前 8 条和之后每 50 条打程序身份。
+static atomic_uint g_warp_narrow;
+static void warp_narrow_note(const uint8_t *bytes, size_t len, const uint8_t identity[32], const char *stage) {
+    const int lanes = nvn_vk_program_warp_lanes(bytes, len);
+    if (lanes <= 0 || lanes >= 32) return;
+    const unsigned n = atomic_fetch_add(&g_warp_narrow, 1u) + 1u;
+    nvn_unimpl("shader", "warp_on_narrow_subgroup", NULL);
+    if (n > 8 && n % 50) return;
+    char msg[192];
+    snprintf(msg, sizeof msg, "warp 指令（按 32 道写）跑在 %d 道子组上：%s 程序 %02x%02x%02x%02x，本局第 %u 条", lanes, stage,
+             identity[0], identity[1], identity[2], identity[3], n);
+    nvn_plat_log(NVN_PLAT_LOG_RED, "shader", msg);
+}
 // 布局项 / 线格式的绑定号是 16 位：超界单独具名拒（binding_number_over_16bit，原因带绑定号和程序键），不和「资源种类不支持」混成 binding_kind_*，也不截断。
 static int binding_over_16bit(const struct fd_binding *b, const uint8_t key[8], const char *stage) {
     if (b->binding >= 0 && b->binding <= UINT16_MAX) return 0;
@@ -1283,6 +1298,7 @@ static struct entry *build_graphics(const uint8_t *bytes, size_t len,
         if (parsed == NVK_PROGRAM_ARRAY_UNSUPPORTED) array_unsupported(why); else red1("program_parse_failed", why);
         nvn_vk_program_free(&fp); e->failed = 1; return e;
     }
+    warp_narrow_note(bytes, len, identity, "图形");
     for (int st = 0; st < FD_MAX_STAGES; st++) {
         if (fp.stage[st].present != (int)(stages >> st & 1u)) {
             red1("result_stage_mismatch", "compiler result stages do not match request");
@@ -3468,6 +3484,7 @@ static struct entry *build_compute(const uint8_t *bytes, size_t len, const struc
         e->failed = 1; return e;
     }
     e->prog.support_bytes = cp.support_bytes; e->prog.spill_bytes = cp.spill_bytes;
+    warp_narrow_note(bytes, len, identity, "计算");
     for (int i = 0; i < cp.binding_count && !e->failed; i++) {
         const struct fd_binding *b = &cp.bindings[i];
         if (e->prog.nent[0] == RP_PROG_ENT_MAX) { red1("too_many_bindings", "cs"); e->failed = 1; break; }
