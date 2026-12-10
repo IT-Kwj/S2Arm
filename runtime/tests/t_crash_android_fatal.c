@@ -369,6 +369,31 @@ static void check_fatal_note(char *out, size_t cap) {
     s2a_fatal_note(NULL);
 }
 
+// 建计算管线时驱动崩（Mali 族 doing=cpipe）：本线程挂的 SPIR-V 跟在致命行后按十六进制分行写出，玩家诊断包里就有那条着色器
+//   期望值手算：3 字节 01 ab ff → 一行 "[s2a] fatal spv cs=… 1/1 01abff"；2500 字节按每行 1024 字节分 3 行
+static const unsigned char g_blob3[3] = {0x01, 0xab, 0xff};
+static unsigned char g_blob_big[2500];
+static void *blob_other_thread(void *arg) { (void)arg; s2a_fatal_note("cpipe cs=ffffffffffffffff"); s2a_fatal_note_blob(g_blob3, sizeof g_blob3); return NULL; }
+static void check_fatal_spv(char *out, size_t cap) {
+    s2a_fatal_note("cpipe cs=0102030405060708");
+    s2a_fatal_note_blob(g_blob3, sizeof g_blob3);
+    emit_line(out, cap, 0x7000000080, 0, 0, NULL, 0);
+    eq("SPIR-V：致命行后跟一行十六进制，带程序键与分片号", 1, count_str(out, "\n[s2a] fatal spv cs=0102030405060708 bytes=3 1/1 01abff\n"));
+    eq("SPIR-V：致命行在前", 1, strstr(out, "Android fatal signal") < strstr(out, "fatal spv"));
+    for (size_t i = 0; i < sizeof g_blob_big; ++i) g_blob_big[i] = (unsigned char)i;
+    s2a_fatal_note_blob(g_blob_big, sizeof g_blob_big);
+    emit_line(out, cap, 0x7000000080, 0, 0, NULL, 0);
+    eq("SPIR-V：2500 字节分 3 行", 3, count_str(out, "[s2a] fatal spv cs=0102030405060708 bytes=2500 "));
+    eq("SPIR-V：末行编号 3/3", 1, count_str(out, " 3/3 "));
+    eq("SPIR-V：首行以 000102 开头", 1, count_str(out, " 1/3 000102"));
+    s2a_fatal_note(NULL);
+    emit_line(out, cap, 0x7000000080, 0, 0, NULL, 0);
+    eq("SPIR-V：注记清掉后不再写", 0, count_str(out, "fatal spv"));
+    pthread_t t; pthread_create(&t, NULL, blob_other_thread, NULL); pthread_join(t, NULL);
+    emit_line(out, cap, 0x7000000080, 0, 0, NULL, 0);
+    eq("SPIR-V：别的线程挂的不写进本线程的致命现场", 0, count_str(out, "fatal spv"));
+}
+
 // 最近绑定的管线环（Mali 甲族：GPU 执行期出错、驱动在别的线程崩）：别的线程记的管线也要出现在本线程的致命行，新在前、只打最近 8 条
 static void *ring_other_thread(void *arg) {
     (void)arg;
@@ -396,6 +421,7 @@ static void check_fatal_pipe_ring(char *out, size_t cap) {
 int main(void) {
     static char out[8192];
     check_fatal_note(out, sizeof out);
+    check_fatal_spv(out, sizeof out);
     check_fatal_pipe_ring(out, sizeof out);
     // ① SIGABRT：abort() 必须按 SIGABRT 终止，不是 exit(134)；无旧处置可链 → 行尾无 chained
     int ws = run_case(SIGABRT, TRIG_ABORT, MODE_DEFAULT, out, sizeof out);
