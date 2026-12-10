@@ -25,7 +25,7 @@ S2A_DIRECT_TARGETS=android（#783，发布目标 S2A_DIRECT_PUBLISH=android）�
 环境变量：S2A_DIRECT_TARGETS / S2A_DIRECT_PUBLISH / S2A_DIRECT_CACHE / S2A_RUN_ROOT / J、S2A_CPU_BAKE、S2A_JOBS / S2A_DIRECT_KEEP / S2A_PSO_SEED_STAGE /
   S2A_RUN_KNOWLEDGE / S2A_NOSTALL_S / DSX_LIB / GLSLANG / S2A_PYTHON、S2A_PY（子工具用的 Python，缺省本解释器）/ S2A_PROGRESS / S2A_DISK_FREE_G（单测注入余量）
 """
-import ctypes, ctypes.util, collections, fnmatch, glob, json, os, re, shutil, signal, subprocess, sys, time
+import ctypes, ctypes.util, collections, errno, fnmatch, glob, json, os, re, shutil, signal, subprocess, sys, time
 
 WIN = os.name == 'nt'
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -294,7 +294,21 @@ def fail_why(log):
 class SwapError(Exception): pass
 
 
-def swap(a, b, win=WIN):
+# 原子互换「这个卷不支持」的错误码 → 退三步改名（与 tools/clonedir.py NOREPLACE_UNSUPPORTED 同一口径）：macOS 只认 ENOTSUP / EOPNOTSUPP（EINVAL 在那里是真错）；
+#   Linux 另认 EINVAL / ENOSYS——WSL 的 v9fs（/mnt/<盘>）对 renameat2 RENAME_EXCHANGE 回 EINVAL（12-10 Linux 出包安卓直连库换进位失败、包里没有直连库）
+SWAP_UNSUPPORTED = {'darwin': (errno.ENOTSUP, errno.EOPNOTSUPP)}.get(sys.platform, (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP))
+
+
+def _atomic_swap(a, b):
+    """原子互换，返回 0 或 errno"""
+    c = ctypes.CDLL(ctypes.util.find_library('c'), use_errno=True)
+    sw = getattr(c, 'renamex_np', None)
+    if (sw(os.fsencode(a), os.fsencode(b), ctypes.c_uint(2)) if sw else c.renameat2(-100, os.fsencode(a), -100, os.fsencode(b), ctypes.c_uint(2))):
+        return ctypes.get_errno()
+    return 0
+
+
+def swap(a, b, win=WIN, atomic=None, unsupported=None):
     """临时输出目录 a 与正式输出目录 b 原子互换（macOS renamex_np RENAME_SWAP，Linux renameat2 RENAME_EXCHANGE；正式的还没有就直接改名）；
     Windows / 不支持原子互换的卷（exFAT）三步改名：旧的先挪成 <正式>.swapold（不是临时目录的名字，起跑清扫不会当垃圾删），第二步失败把它改回正式名；
     换下的旧版本最后落在临时名、由退出时的清理删（审计 P1-173）"""
@@ -308,12 +322,10 @@ def swap(a, b, win=WIN):
             raise
         os.rename(old, a)
     if win: three(); return
-    c = ctypes.CDLL(ctypes.util.find_library('c'), use_errno=True)
-    sw = getattr(c, 'renamex_np', None)
-    if (sw(os.fsencode(a), os.fsencode(b), ctypes.c_uint(2)) if sw else c.renameat2(-100, os.fsencode(a), -100, os.fsencode(b), ctypes.c_uint(2))):
-        e = ctypes.get_errno()
-        if e not in (45, 95, 102): raise SwapError(f'{a} ⇄ {b}: {os.strerror(e)}')
-        three()   # exFAT 等外接盘不支持原子互换（ENOTSUP / EOPNOTSUPP）
+    e = (atomic or _atomic_swap)(a, b)
+    if e:
+        if e not in (SWAP_UNSUPPORTED if unsupported is None else unsupported): raise SwapError(f'{a} ⇄ {b}: {os.strerror(e)}')
+        three()   # exFAT 等外接盘 / WSL v9fs 不支持原子互换
 
 
 # 随库发布的配置档副本表（有就收进输出目录）：fps_l3_results.tsv = L3 判定结果表（名单线产出，宿主 host_adapt.m fps_l3_override 读）
