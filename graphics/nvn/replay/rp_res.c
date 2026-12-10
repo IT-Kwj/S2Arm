@@ -33,6 +33,7 @@ struct rp_tex {
     int users;                 // 指向它的序号个数
     uint8_t cpu;               // 内容来自游戏内存（按脏页重传）
     uint8_t gpu_written;       // 内容以 GPU 为准
+    uint64_t wdirty;           // 最近一次记 GPU 写时的脏页代号（记之前先把这段游戏内存设写保护）：之后 CPU 再写这段，nvn_dirty_since(…, wdirty) 报 1。0 = 没记过
     uint8_t gw_ok; uint64_t gw_hash;   // 转为 GPU 写过的那一刻，游戏内存里这段的哈希（gw_ok = 记下了）：推断的 CPU 写来时比对，字节没变才保留 GPU（mark_cpu）
     uint32_t wepoch, wev; uint64_t fw_draw, lw_draw;   // 帧录写序（rp_res_frec_epoch）：本轮第几张被 GPU 写的存储、首写 / 末写时本轮已画几笔
     uint8_t frec;              // 帧回放载回的存储（rp_res_frec_tex_put）：本帧别的对象该与它共用而另建了一份时记账（rp_res_frec_share_miss）
@@ -1060,6 +1061,10 @@ static void mark_gpu_written_locked(const tex_t *t, int lwb_on) {
         gland_note(t, x, !x->gpu_written);   // 按需落回：记「GPU 写过、未落回」（已记着就直接返回，见 gland_*）
         if (!x->gpu_written && g_pool_delta_on == 1) pool_image_wake_locked(x->g);
         tex_bytes_drop(x); x->gpu_written = 1; x->cpu = 0; x->wrote = rp_sub_serial() + 1;
+        // 「最后一次写来自谁」的记账（#2853）：先设写保护再取代号，之后 CPU 写这段必然推进页代号。上次记账后 CPU 没写过（页还保护着），
+        //   旧代号仍成立，不重设保护——每帧都画的渲染目标不为此多一次 mprotect
+        if (t->mem && t->L.size && (!x->wdirty || nvn_dirty_since(t->mem, (size_t)t->L.size, x->wdirty))) {
+            nvn_dirty_protect(t->mem, (size_t)t->L.size); x->wdirty = nvn_dirty_now(); }
     }
     if (lwb_on) linear_wb_note(t, x);   // 线性小渲染目标：提交末尾回写游戏内存（见 linear_wb_*）
 }
@@ -1134,15 +1139,7 @@ const uint8_t *rp_tex_src(const tex_t *t, uint8_t **part) {
 //   初始上传与持续跟踪两种口径都收，只收行距说得清、存储就是池里这一段的颜色格式；被当目标写过之后归 GPU（rp_tex_mark_gpu_written）。=0 回到「内容归 GPU、不传」。
 static int linear_rt_upload_on(void) { return nvn_plat_flag("nvk_linear_upload", 1) != 0; }
 static int linear_rt_only(const tex_t *t) { return (t->d.flags & NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET) && !(t->d.flags & NVN_TEXTURE_FLAGS_LINEAR); }
-// NVDEC 的 NV12 输出面：只有 LINEAR_RENDER_TARGET（Y 面 R8、UV 面 RG8），单级 2D，常驻 CPU 不可访问的显存池。
-//   解码器由宿主写这段存储，内容一直在游戏内存里；不按「线性渲染目标默认归 GPU」拒收（01004B10157F2000：
-//   过场每帧两张面全被拒收，显卡采到全零 NV12，YUV 全零即整屏绿）。
-static int linear_video_plane(const tex_t *t) {
-    return (t->d.flags & NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET) &&
-           (t->d.format == NVN_FORMAT_R8 || t->d.format == NVN_FORMAT_RG8) &&
-           t->d.target == NVN_TEXTURE_TARGET_2D && t->d.levels <= 1 &&
-           t->L.layers <= 1 && t->d.samples <= 1;
-}
+static int alias_gpu_last(const alias_key *a, const uint8_t *mem, uint64_t size);
 static int linear_class(const tex_t *t, const char **why, int initial) {
     *why = NULL;
     if (!(t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_SPARSE))) return 0;
@@ -1171,10 +1168,16 @@ static int linear_class(const tex_t *t, const char **why, int initial) {
     if (t->L.layers > 1) { *why = "linear_layers_unsupported"; return -1; }
     if (t->d.samples > 1) { *why = "linear_multisample_unsupported"; return -1; }
     { int bw = 1, bh = 1; if (!nvn_fmt_bpb(t->d.format, &bw, &bh) || bw != 1 || bh != 1) { *why = "linear_compressed_format_unsupported"; return -1; } }
-    // 客体 CPU 不可访问的池：线性贴图的内容由前端拷入 / 驱动写进同一段存储，宿主侧仍按线性族收；
+    // 客体 CPU 不可访问的池：池建在游戏提供的那块内存上，游戏建池前后用 CPU 写进去的字节（字形、解码器输出的视频面……）GPU 直接读，
+    //   存储里就是权威内容；不看形状 / 格式（原先按「只有 LINEAR_RENDER_TARGET 默认归 GPU」拒收，只给 R8 / RG8 视频面开了口子：
+    //   01004B10157F2000 的 48x48 RGBA8 逐字字形贴图全被拒，设置页没有文字，#2853）。
+    //   唯一不能信存储的情形：这段内存（按池 + 区间，不按贴图对象）最后一次写来自宿主 GPU——回放的 GPU 写不落回游戏内存，那里是陈旧字节，拒收。
+    //   GPU 写过、之后游戏 CPU 又写过这段，以游戏内存为准照收（同一款：30 张字形落在更早 UI 渲染目标用过的池内存上，建贴图时已是字形、到显示不变）
     //   虚拟池是映射出来的保留页，宿主也读不到，照旧拒。
-    if ((t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) && !(t->d.flags & NVN_TEXTURE_FLAGS_LINEAR) &&
-        !linear_video_plane(t)) { *why = "linear_pool_not_cpu_accessible"; return -1; }
+    if ((t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) && !(t->d.flags & NVN_TEXTURE_FLAGS_LINEAR)) {
+        alias_key k; alias_key_of(&k, t);
+        if (alias_gpu_last(&k, t->mem, t->L.size)) { *why = "linear_pool_gpu_overwritten"; return -1; }
+    }
     if (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) { *why = "linear_pool_not_cpu_accessible"; return -1; }
     if (!t->d.width || !t->d.height) { *why = "linear_empty_shape"; return -1; }
     { uint64_t lo, hi; if (!tex_window(t, &lo, &hi)) { *why = "linear_range_outside_pool"; return -1; } }
@@ -1931,6 +1934,20 @@ static void tex_unref(struct rp_tex *x) {
 // 每个宽高是一个并存的贴图对象、表里一个新条目，只进不出——标题画面一分钟后端贴图 297 → 2299 张、显存 8.7 GB，手机内存吃光、游戏被杀。
 // iOS 的同类事故：一款游戏的阴影图几乎每帧换尺寸，同一偏移 429 张深度贴图。持 g_rmu。
 enum { ALIAS_IDLE = 16 };
+// 与 a 起、size 字节相交的 GPU 写记录里，有没有「之后 CPU 没再写过相交那段」的：有 = 这段最后一次写来自宿主 GPU，游戏内存是陈旧字节。
+//   mem 是 a 那段的游戏内存；相交段按页问脏页代号。没记过代号的 GPU 写（wdirty 0）按 GPU 最后写算（宁可不收，不传陈旧字节）
+static int alias_gpu_last(const alias_key *a, const uint8_t *mem, uint64_t size) {
+    const int64_t lo = a->off, hi = a->off + (int64_t)size;
+    for (uint32_t i = 0; i < g_alias.cap; i++) {
+        const struct rp_tex *y = nvn_hm_val_at(&g_alias, i);
+        if (!y || !y->wrote) continue;
+        alias_key k; memcpy(&k, nvn_hm_key_at_c(&g_alias, i), sizeof k);
+        if (k.pool != a->pool || k.off >= hi || k.off + (int64_t)y->size <= lo) continue;
+        const int64_t olo = k.off > lo ? k.off : lo, ohi = k.off + (int64_t)y->size < hi ? k.off + (int64_t)y->size : hi;
+        if (!y->wdirty || !mem || !nvn_dirty_since(mem + (olo - lo), (size_t)(ohi - olo), y->wdirty)) return 1;
+    }
+    return 0;
+}
 static int alias_overwritten(const alias_key *a, uint64_t size, uint64_t since) {   // 重叠区间在 since 之后是否有 GPU 写
     const int64_t lo = a->off, hi = a->off + (int64_t)size;
     for (uint32_t i = 0; i < g_alias.cap; i++) {

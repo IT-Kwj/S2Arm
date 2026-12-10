@@ -2261,11 +2261,44 @@ static void t_linear_rt_video_pool_upload(void) {
     const int n1 = g_nup;
     CHECK(rp_tex_resolve(&uv, &g_fake_cmd) != NULL && g_nup == n1 + 1 && g_up[n1].pitch == 8 && g_up[n1].img == 16);
     { int same = 1; for (int i = 0; i < 16 && same; i++) same &= g_up[n1].first[i] == (uint8_t)(0x40 + i); CHECK(same); }
-    // 负对照：放行只认 R8 / RG8 视频面。同池 RGBA8 的「只有 LINEAR_RENDER_TARGET」贴图照旧拒收、填零（内容非零也不读）
+    // 判据不看形状 / 格式，看「这段内存宿主 GPU 写过没有」（#2853）。
+    // ① 没被宿主 GPU 写过、内容非零：存储就是权威内容，照传。场景：01004B10157F2000 逐字字形贴图，48x48 RGBA8，
+    //    只带 LINEAR_RENDER_TARGET，在 CPU 不可访问池；从没当过目标，内容是游戏建池前后用 CPU 写进那块内存的字形
     tex_t c = mk_tex(9353, 0xC000, NVN_FORMAT_RGBA8, 4, 2, 1, NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET);
     c.d.stride = 16; nvn_tex_layout(&c.d, &c.L); c.mem = g_tmem + c.off;
-    memset(c.mem, 0x66, (size_t)c.L.size);
-    { const int nc = g_nup; CHECK(rp_tex_resolve(&c, &g_fake_cmd) != NULL && (g_nup == nc || g_up[nc].first[0] == 0)); }
+    for (int i = 0; i < 32; i++) c.mem[i] = (uint8_t)(0x60 + i);
+    { const int nc = g_nup;
+      CHECK(rp_tex_resolve(&c, &g_fake_cmd) != NULL && g_nup == nc + 1 && g_up[nc].pitch == 16 && g_up[nc].img == 32 && nvn_unimpl_kinds() == 0);
+      int same = g_nup == nc + 1; for (int i = 0; i < 32 && same; i++) same &= g_up[nc].first[i] == (uint8_t)(0x60 + i); CHECK(same); }
+    // ② 同一张贴图游戏又写了（换字）：按脏页重传，传的是新字节
+    for (int i = 0; i < 32; i++) c.mem[i] = (uint8_t)(0xA0 + i);
+    g_dirty_written = g_dirty_now + 1; g_dirty_now += 2;
+    { const int nc = g_nup;
+      CHECK(rp_tex_resolve(&c, &g_fake_cmd) != NULL && g_nup == nc + 1);
+      int same = g_nup == nc + 1; for (int i = 0; i < 32 && same; i++) same &= g_up[nc].first[i] == (uint8_t)(0xA0 + i); CHECK(same); }
+    // 负对照（971e54045 守的本质：不把宿主 GPU 画过、客体内存已陈旧的那段当真上传）：同一段内存最后一次写是另一个贴图对象当目标画的，
+    //   之后 CPU 没再写过，再在上面建「只有 LINEAR_RENDER_TARGET」的线性贴图 → 不读存储、填零（内容非零也不读）
+    tex_t rt = mk_tex(9355, 0x20000, NVN_FORMAT_RGBA8, 8, 8, 1, 0);
+    CHECK(rp_tex_resolve(&rt, &g_fake_cmd) != NULL);
+    rp_tex_mark_gpu_written(&rt);
+    tex_t st = mk_tex(9356, 0x20000, NVN_FORMAT_RGBA8, 4, 2, 1, NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET);
+    st.d.stride = 16; nvn_tex_layout(&st.d, &st.L); st.mem = g_tmem + st.off;
+    memset(st.mem, 0x66, (size_t)st.L.size);
+    { const int ns = g_nup; CHECK(rp_tex_resolve(&st, &g_fake_cmd) != NULL && (g_nup == ns || g_up[ns].first[0] == 0)); }
+    // ③ 「最后一次写来自谁」（#2853 作者实测：30 张字形落在更早 UI 渲染目标画过的池内存上，建贴图时已是字形、到显示不变）：
+    //    同一段先被宿主 GPU 画过，之后游戏 CPU 又写了新内容，再建贴图 → 游戏内存为准，照传 CPU 写的字节。
+    //    记 GPU 写时必须把写的那段设写保护（否则之后的 CPU 写推不动页代号，这条判不出来）
+    tex_t rt2 = mk_tex(9357, 0x24000, NVN_FORMAT_RGBA8, 8, 8, 1, 0);
+    CHECK(rp_tex_resolve(&rt2, &g_fake_cmd) != NULL);
+    rp_tex_mark_gpu_written(&rt2);
+    CHECK(g_prot_addr == rt2.mem && g_prot_len == (size_t)rt2.L.size);
+    tex_t st2 = mk_tex(9358, 0x24000, NVN_FORMAT_RGBA8, 4, 2, 1, NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET);
+    st2.d.stride = 16; nvn_tex_layout(&st2.d, &st2.L); st2.mem = g_tmem + st2.off;
+    for (int i = 0; i < 32; i++) st2.mem[i] = (uint8_t)(0xC0 + i);
+    g_dirty_written = g_dirty_now + 1; g_dirty_now += 2;
+    { const int n2 = g_nup;
+      CHECK(rp_tex_resolve(&st2, &g_fake_cmd) != NULL && g_nup == n2 + 1);
+      int same = g_nup == n2 + 1; for (int i = 0; i < 32 && same; i++) same &= g_up[n2].first[i] == (uint8_t)(0xC0 + i); CHECK(same); }
     // 负对照：虚拟池（宿主读不到）里的 R8 视频面照旧拒收、填零
     g_tp.flags |= NVN_MEMORY_POOL_FLAGS_VIRTUAL;
     tex_t vy = mk_tex(9354, 0x10000, NVN_FORMAT_R8, 8, 4, 1, NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET);
@@ -2273,7 +2306,7 @@ static void t_linear_rt_video_pool_upload(void) {
     memset(vy.mem, 0x5A, (size_t)vy.L.size);
     { const int nv = g_nup; CHECK(rp_tex_resolve(&vy, &g_fake_cmd) != NULL && (g_nup == nv || g_up[nv].first[0] == 0)); }
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
-    nvn_be_tex_release(&y); nvn_be_tex_release(&uv); nvn_be_tex_release(&c); nvn_be_tex_release(&vy); res_fresh();
+    nvn_be_tex_release(&y); nvn_be_tex_release(&uv); nvn_be_tex_release(&c); nvn_be_tex_release(&rt); nvn_be_tex_release(&st); nvn_be_tex_release(&rt2); nvn_be_tex_release(&st2); nvn_be_tex_release(&vy); res_fresh();
 }
 // 主动落回（nvk_gland_eager）：GPU 写过、没人读的项提交末尾主动暂存，完成回调里当场落回游戏内存（游戏 CPU 直接读就能读到 GPU 内容）；
 //   每项最多每 30 帧主动一次；开关关掉时照旧不动游戏内存。期望值同 t_tex_gpu_land：gpu_byte 线性内容经 nvn_swizzle 排进空白存储，不经被测实现
