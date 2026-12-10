@@ -31,8 +31,8 @@ cat > "$T/use.c" <<'X'
 #include <stdio.h>
 int main(void) { int a = api(1); int b1 = bump(), b2 = bump(); g_a = 10; printf("%d %d %d %d\n", a, b1, b2, api(1)); return 0; }
 X
-cc -x c -fno-common -c "$T/o/nvn_mtl_shared.m" -I"$T/o" -o "$T/s.o" 2>&1 | head -5
-cc -fno-common -I"$T/o" "$T/use.c" "$T/s.o" -o "$T/use" 2>&1 | head -5
+cc -x c -fno-common -c "$T/o/nvn_mtl_shared.m" -I"$T/o" -o "$T/s.o" > "$T/cc1.log" 2>&1; rc=$?; [ -s "$T/s.o" ] || head -5 "$T/cc1.log"; ck "共用对象编得出（真结果 rc=${rc}）" '[ "$rc" = 0 ] && [ -s "$T/s.o" ]'
+cc -fno-common -I"$T/o" "$T/use.c" "$T/s.o" -o "$T/use" > "$T/cc2.log" 2>&1; rc=$?; [ -x "$T/use" ] || head -5 "$T/cc2.log"; ck "用法程序链得上（真结果 rc=${rc}）" '[ "$rc" = 0 ] && [ -x "$T/use" ]'
 r=$("$T/use" 2>&1)
 ck "真编真链：api(1)=5、bump 1 2、改 g_a 后 api(1)=12（真结果 ${r}）" '[ "$r" = "5 1 2 12" ]'
 echo "【负对照开始】四种认不出的写法：生成器必须报错退出 1、不写文件"
@@ -46,7 +46,7 @@ for k in mfun mdecl smac expr; do
   esac > "$T/$k.m"
   out=$(gen "$T/$k.m" "$T/n_$k"); rc=$?; echo "$out"
   nf=$(ls "$T/n_$k" 2> /dev/null | wc -l | tr -d ' ')
-  ck "负对照 $k：退出 1（真结果 rc=${rc}）、不写文件（真结果 ${nf} 个）、报错点名" '[ "$rc" = 1 ] && [ "$nf" = 0 ] && grep -q "认不出" <<< "$out"'
+  ck "负对照 ${k}：退出 1（真结果 rc=${rc}）、不写文件（真结果 ${nf} 个）、报错点名" '[ "$rc" = 1 ] && [ "$nf" = 0 ] && grep -q "认不出" <<< "$out"'
   n=$((n + 1))
 done
 echo "【负对照结束】"
