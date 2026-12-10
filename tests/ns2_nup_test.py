@@ -282,27 +282,25 @@ with tempfile.TemporaryDirectory() as t:
         (type(err).__name__, any('关闭' in x or 'close' in x for x in getattr(err, '__notes__', []))), ('ValueError', True))
     if keep is not None:
         keep.release()
-    # ⑦b 没有 zstd 模块时退到 PATH 上的 zstd 命令行（手机出包环境的 Python 可能不带 compression.zstd）：
-    #   解出的内容同模块路径；写出时磁盘满照样抛原 OSError 28、映射关得上（喂数据的线程不留 mmap 切片）
-    if shutil.which('zstd'):
-        from unittest import mock
+    nn.close()   # 上面故意留着视图让关映射失败：放掉视图后补关，不然映射一直占着原件，Windows 删临时目录报 WinError 32（产品代码各路径都关了，见 ⑦ 前两条）
+    # ⑦b 没有 zstd 模块时走仓库唯一的 zstd 解压入口 zstd_lib（进程内 ctypes 调 libzstd；手机 / 鸿蒙 App 内出包环境的 Python 可能不带 compression.zstd，
+    #   鸿蒙 App 内也起不了子进程）：解出的内容同模块路径；写出时磁盘满照样抛原 OSError 28、映射关得上
+    from unittest import mock
+    with N.Nup(src) as nn:
+        zi = first(1)
+        want7 = nn.read(zi)
+    with mock.patch.object(N, '_zstd', None), mock.patch.object(N, '_zstandard', None):
+        chk('⑦b 退到 zstd_lib', type(N._decompressor()[0]).__module__, 'zstd_lib')
         with N.Nup(src) as nn:
-            zi = first(1)
-            want7 = nn.read(zi)
-        with mock.patch.object(N, '_zstd', None), mock.patch.object(N, '_zstandard', None):
-            chk('⑦b 退到 zstd 命令行', type(N._decompressor()[0]).__name__, '_ZstdCli')
+            chk('⑦b zstd_lib 解出的内容同模块路径', nn.read(zi), want7)
+        err, nn = None, None
+        try:
             with N.Nup(src) as nn:
-                chk('⑦b zstd 命令行解出的内容同模块路径', nn.read(zi), want7)
-            err, nn = None, None
-            try:
-                with N.Nup(src) as nn:
-                    nn.copy(zi, Full())
-            except BaseException as e:
-                err = e
-            chk('⑦b zstd 命令行写出时磁盘满：抛原异常 OSError 28、映射已关',
-                (type(err).__name__, getattr(err, 'errno', None), bool(nn and nn.mm.closed)), ('OSError', 28, True))
-    else:
-        print('⑦b 跳过：PATH 上没有 zstd')
+                nn.copy(zi, Full())
+        except BaseException as e:
+            err = e
+        chk('⑦b zstd_lib 写出时磁盘满：抛原异常 OSError 28、映射已关',
+            (type(err).__name__, getattr(err, 'errno', None), bool(nn and nn.mm.closed)), ('OSError', 28, True))
     # ⑧ 共用入口（11-07：启动器作业层 / 共享解包阶段都走它）：--inspect 出认包行（路径 字节 修改时间 程序号）；
     #   --to-extract 一步出解包目录（同 ① ② 两步的结果），中间的 <解包目录>.ns2_dump 不留；没给 --name、没控制分区时标题 = 文件名去掉「 [程序号][版本]」
     r8 = run(NUP, '--inspect', one)
@@ -320,26 +318,30 @@ with tempfile.TemporaryDirectory() as t:
     chk('⑧ 没控制分区：标题取文件名', 'name\tBare Name' in (rd(os.path.join(ex9, 'unpack.tsv')) or b'').decode(), True)
     # ⑨ 共享解包阶段 pack/stages/unpack.sh（出包队列 packq 走它）：源目录里只有一个 .nup → 认包行出程序号、extract 走 ns2_nup.py --to-extract，不要 prod.keys；
     #   同输入再跑复用；源目录里是假 .nup（不是 NUP 魔数）→ 照旧报「没有原始包」
+    #   只在 macOS / Linux 跑：unpack.sh 是 bash 写的出包队列阶段，Windows 出包走 pack/orch/oneclick_win.py，不经它
     us = os.path.join(ROOT, 'pack', 'stages', 'unpack.sh')
-    env9 = dict(os.environ, S2A_NX_UNPACK='/usr/bin/true', S2A_KEYS=os.path.join(t, 'no.keys'), S2A_SRC_IDS=os.path.join(t, 'ids.tsv'), S2A_UNPACK_CACHE='off')
-    def ush(*a):
-        return subprocess.run(['bash', us, *a], capture_output=True, text=True, env=env9)
-    r9 = ush('inspect', '--src', one)
-    chk('⑨ unpack.sh inspect 认出程序号', (r9.returncode, r9.stdout.strip().split('\t')[-1:]), (0, [f'{APP:016X}']))
-    x9 = os.path.join(t, 'x9')
-    r9 = ush('extract', '--src', one, '--out', x9)
-    chk('⑨ unpack.sh extract 退出 0', r9.returncode, 0)
-    if r9.returncode:
-        print(r9.stdout[-600:], r9.stderr[-600:])
-    chk('⑨ unpack.sh 产物：exefs/main、unpack.tsv 程序号、阶段键', (rd(os.path.join(x9, 'exefs/main')), f'title_id\t{APP:016x}' in (rd(os.path.join(x9, 'unpack.tsv')) or b'').decode(),
-                                                                  os.path.isfile(os.path.join(x9, '.stage_unpack'))), (MAIN_U, True, True))
-    r9 = ush('extract', '--src', one, '--out', x9)
-    chk('⑨ unpack.sh 同输入再跑复用', (r9.returncode, '复用' in r9.stdout), (0, True))
-    fake = os.path.join(t, 'fake')
-    os.makedirs(fake)
-    open(os.path.join(fake, 'x.nup'), 'wb').write(b'not a nup')
-    r9 = ush('extract', '--src', fake, '--out', os.path.join(t, 'x9f'))
-    chk('⑨ unpack.sh 假 .nup 照旧报没有原始包', (r9.returncode, '没有 .xci' in r9.stderr), (1, True))
+    if os.name == 'nt':
+        print('跳过 ⑨（Windows 不走 pack/stages/unpack.sh）')
+    else:
+        env9 = dict(os.environ, S2A_NX_UNPACK='/usr/bin/true', S2A_KEYS=os.path.join(t, 'no.keys'), S2A_SRC_IDS=os.path.join(t, 'ids.tsv'), S2A_UNPACK_CACHE='off')
+        def ush(*a):
+            return subprocess.run(['bash', us, *a], capture_output=True, text=True, env=env9)
+        r9 = ush('inspect', '--src', one)
+        chk('⑨ unpack.sh inspect 认出程序号', (r9.returncode, r9.stdout.strip().split('\t')[-1:]), (0, [f'{APP:016X}']))
+        x9 = os.path.join(t, 'x9')
+        r9 = ush('extract', '--src', one, '--out', x9)
+        chk('⑨ unpack.sh extract 退出 0', r9.returncode, 0)
+        if r9.returncode:
+            print(r9.stdout[-600:], r9.stderr[-600:])
+        chk('⑨ unpack.sh 产物：exefs/main、unpack.tsv 程序号、阶段键', (rd(os.path.join(x9, 'exefs/main')), f'title_id\t{APP:016x}' in (rd(os.path.join(x9, 'unpack.tsv')) or b'').decode(),
+                                                                      os.path.isfile(os.path.join(x9, '.stage_unpack'))), (MAIN_U, True, True))
+        r9 = ush('extract', '--src', one, '--out', x9)
+        chk('⑨ unpack.sh 同输入再跑复用', (r9.returncode, '复用' in r9.stdout), (0, True))
+        fake = os.path.join(t, 'fake')
+        os.makedirs(fake)
+        open(os.path.join(fake, 'x.nup'), 'wb').write(b'not a nup')
+        r9 = ush('extract', '--src', fake, '--out', os.path.join(t, 'x9f'))
+        chk('⑨ unpack.sh 假 .nup 照旧报没有原始包', (r9.returncode, '没有 .xci' in r9.stderr), (1, True))
 
 # ⑩ 非 macOS 走真拷，不碰 ctypes（#128：Windows 上 ctypes.CDLL(None) 抛 TypeError，无本体的 NUP 每次解包崩）
 with tempfile.TemporaryDirectory() as t:
@@ -366,7 +368,7 @@ else:
         out = {}
         for dp, _, fs in os.walk(root):
             for f in fs:
-                rel = os.path.relpath(os.path.join(dp, f), root)
+                rel = os.path.relpath(os.path.join(dp, f), root).replace(os.sep, '/')   # 期望值按 / 写：Windows 上 relpath 给 \\
                 if not rel.startswith(skip) and rel != '.ns2_dump_key':
                     out[rel] = hashlib.sha256(rd(os.path.join(dp, f))).hexdigest()[:16]
         return out
@@ -392,14 +394,14 @@ else:
             ra, rb = extract(s, a, False), extract(s, b, True)
             ref = os.path.join(t, name + '-ref.std')
             open(ref, 'wb').close()
-            rr = subprocess.run(['bash', RIDX, '--std', os.path.join(a, 'romfs'), '-', ref, '0'], capture_output=True, text=True)
+            rr = subprocess.run([RIDX, '--std', os.path.join(a, 'romfs'), '-', ref, '0'], capture_output=True, text=True)
             chk(f'⑪ {name}：两种形态都退出 0、参照镜像建得出', (ra.returncode, rb.returncode, rr.returncode), (0, 0, 0))
             if ra.returncode or rb.returncode or rr.returncode:
                 print(ra.stdout[-400:], ra.stderr[-400:], rb.stdout[-400:], rb.stderr[-400:], rr.stderr[-400:])
                 continue
             chk(f'⑪ {name}：romfs.std 与「romfs/ + romfs_index --std」逐字节相同', rd(os.path.join(b, 'romfs.std')) == rd(ref), True)
             chk(f'⑪ {name}：镜像形态没有 romfs/ 散文件', os.path.exists(os.path.join(b, 'romfs')), False)
-            chk(f'⑪ {name}：其余产物逐字节相同', tree(b, 'romfs.std'), tree(a, 'romfs' + os.sep))
+            chk(f'⑪ {name}：其余产物逐字节相同', tree(b, 'romfs.std'), tree(a, 'romfs/'))
             c = os.path.join(t, name + '-default')   # 缺省（不设开关）= 镜像形态，与 =1 那份逐字节相同
             rc_ = extract(s, c, None)
             chk(f'⑪ {name}：缺省是镜像形态（romfs.std 同 =1、没有 romfs/）', (rc_.returncode, rd(os.path.join(c, 'romfs.std')) == rd(os.path.join(b, 'romfs.std')), os.path.exists(os.path.join(c, 'romfs'))), (0, True, False))
