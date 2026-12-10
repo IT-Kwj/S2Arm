@@ -402,7 +402,7 @@
     <string name="guide_art_code_hint">把这个码贴到群里或 GitHub 帖子</string>
     <string name="odpack_entry">在手机上出包（Beta）</string>
     <string name="odpack_beta_note">Beta：建议开发者先试，欢迎反馈一起完善</string>
-    <string name="odpack_how">选你手机上放游戏原件（NSP / XCI：本体、更新、DLC）和 prod.keys 的目录。原件原地读，不用挪动。出包要几十分钟，期间屏幕保持常亮；有的手机（如 vivo）切到后台会被系统暂停，回到这页接着跑，想切后台照常跑就在系统设置里允许 S2Arm 后台运行。出好后自动导入游戏库。</string>
+    <string name="odpack_how">选你手机上放游戏原件（NSP / XCI：本体、更新、DLC；或一个 .nup 容器，不需要 prod.keys）和 prod.keys 的目录。原件原地读，不用挪动。出包要几十分钟，期间屏幕保持常亮；有的手机（如 vivo）切到后台会被系统暂停，回到这页接着跑，想切后台照常跑就在系统设置里允许 S2Arm 后台运行。出好后自动导入游戏库。</string>
     <string name="odpack_bg_settings">允许后台运行（去系统设置）</string>
     <string name="odpack_folder">游戏目录：%1$s</string>
     <string name="odpack_folder_none">还没选游戏目录</string>
@@ -410,7 +410,7 @@
     <string name="odpack_change_folder">换目录</string>
     <string name="odpack_pick_keys_note">这个目录里没有 prod.keys，请选一下你的 prod.keys 文件。</string>
     <string name="odpack_scanning">正在读游戏目录…</string>
-    <string name="odpack_no_games">%1$s 里没有 .nsp / .xci / .nsz / .xcz 文件</string>
+    <string name="odpack_no_games">%1$s 里没有 .nsp / .xci / .nsz / .xcz / .nup 文件</string>
     <string name="odpack_space">原件共 %1$s。出包过程中还要约 %2$s 空闲空间（手机现在剩 %3$s）；空间不够会在中途报错停下。</string>
     <string name="odpack_no_folder">请先选放游戏原件的目录。</string>
     <string name="odpack_start">开始出包</string>

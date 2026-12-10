@@ -51,12 +51,17 @@ final class PackSource implements OnDevicePack.Source, AutoCloseable {
         final List<Doc> games = new ArrayList<>();
         Doc keys, titleKeys;
         long gameBytes() { long n = 0; for (Doc d : games) n += d.size; return n; }
+        /** 源里有 NUP 容器：出包不需要 prod.keys（见 oneclick.sh 的 `[ -n "$FX$NS2D$NUPF" ] || [ -f "$KEYS" ]`）。 */
+        boolean hasNup() { for (Doc d : games) if (isNup(d.rel)) return true; return false; }
     }
 
     static boolean isGame(String name) {
         String n = name.toLowerCase(Locale.ROOT);
-        return n.endsWith(".nsp") || n.endsWith(".xci") || n.endsWith(".nsz") || n.endsWith(".xcz");
+        return n.endsWith(".nsp") || n.endsWith(".xci") || n.endsWith(".nsz") || n.endsWith(".xcz")
+            || isNup(name);   // SW2 的 NUP 容器（一个文件装本体 + 更新 + DLC，不加密、不要 prod.keys）
     }
+
+    static boolean isNup(String name) { return name.toLowerCase(Locale.ROOT).endsWith(".nup"); }
 
     static Uri tree(Context c) {
         String s = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(TREE, null);
@@ -170,6 +175,7 @@ final class PackSource implements OnDevicePack.Source, AutoCloseable {
     @Override public File keys(File dir) throws IOException {
         if (!dir.isDirectory() && !dir.mkdirs()) throw new OnDevicePack.Failure("建不出密钥目录：" + dir);
         Uri keys = scan.keys != null ? scan.keys.uri : keysFallback;
+        if (keys == null && scan.hasNup()) return new File(dir, OnDevicePack.KEYS);   // NUP 不加密：不拷密钥，oneclick 按 NUP 分支跳过
         if (keys == null) throw new OnDevicePack.Failure("游戏目录里没有 " + OnDevicePack.KEYS + "，也没有单独选过");
         File out = new File(dir, OnDevicePack.KEYS);
         copy(keys, out);
@@ -191,7 +197,7 @@ final class PackSource implements OnDevicePack.Source, AutoCloseable {
      * 只接一个连接；发完就关掉本进程这边的描述符（guest 收到的是各自的副本）。
      */
     @Override public String serve() throws IOException {
-        if (scan.games.isEmpty()) throw new OnDevicePack.Failure("游戏目录里没有 .nsp / .xci / .nsz / .xcz");
+        if (scan.games.isEmpty()) throw new OnDevicePack.Failure("游戏目录里没有 .nsp / .xci / .nsz / .xcz / .nup");
         if (scan.games.size() > MAX_FILES) throw new OnDevicePack.Failure("游戏目录里的原件超过 " + MAX_FILES + " 份，请只放这一款的本体、更新和 DLC");
         FileDescriptor[] fds = new FileDescriptor[scan.games.size()];
         StringBuilder json = new StringBuilder("[");

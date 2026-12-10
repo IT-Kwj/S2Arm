@@ -36,6 +36,7 @@ import mmap
 import os
 import shutil
 import struct
+import subprocess
 import sys
 
 try:
@@ -72,12 +73,29 @@ ARTIFACTS = {b'.listing'}   # 导出工具留下的文件（SPEC §6.3），不�
 NO_BASE = '容器里没有本体：最新更新当整款写成 base/（容器证明不了更新是全量；游戏若缺文件停住，说明更新只含改动，要连本体一起打包）'
 
 
+class _ZstdCliError(Exception):
+    pass
+
+
+class _ZstdCli:
+    """没有 zstd 模块时的退路：整帧交给 PATH 上的 zstd 解（出包环境本来就要有它，见 oneclick.sh）。"""
+    whole = True
+
+    def decompress(self, data):
+        r = subprocess.run(['zstd', '-dc', '-q'], input=bytes(data), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if r.returncode != 0:
+            raise _ZstdCliError(r.stderr.decode(errors='replace').strip() or f'zstd 退出 {r.returncode}')
+        return r.stdout
+
+
 def _decompressor():
     if _zstd is not None:
         return _zstd.ZstdDecompressor(), _zstd.ZstdError
     if _zstandard is not None:
         return _zstandard.ZstdDecompressor().decompressobj(), _zstandard.ZstdError
-    raise Error('读 NUP 要 zstd 模块：compression.zstd（Python 3.14+）、pip install backports.zstd 或 zstandard')
+    if shutil.which('zstd'):
+        return _ZstdCli(), _ZstdCliError
+    raise Error('读 NUP 要 zstd：把 zstd 放到 PATH，或 pip install backports.zstd / zstandard（Python 3.14 自带 compression.zstd）')
 
 
 class Package:
@@ -234,10 +252,13 @@ class Nup:
             elif size:
                 d, zerr = _decompressor()
                 try:
-                    for p in range(eoff, eoff + esz, 4 << 20):
-                        put(d.decompress(view[p:min(p + (4 << 20), eoff + esz)]))
-                        if n > size:
-                            break
+                    if getattr(d, 'whole', False):   # zstd 命令行退路：一帧一次解完，分块喂不进去
+                        put(d.decompress(view[eoff:eoff + esz]))
+                    else:
+                        for p in range(eoff, eoff + esz, 4 << 20):
+                            put(d.decompress(view[p:min(p + (4 << 20), eoff + esz)]))
+                            if n > size:
+                                break
                 except zerr as e:
                     raise Error(f'{self.path}：{name.decode(errors="replace")}：{e}') from e
                 if not getattr(d, 'eof', True):

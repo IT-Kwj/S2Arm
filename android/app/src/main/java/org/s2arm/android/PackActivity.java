@@ -194,7 +194,7 @@ public final class PackActivity extends Activity {
                 PackSource.Scan scan = PackSource.scan(app.getContentResolver(), tree);
                 if (scan.games.isEmpty()) problem = getString(R.string.odpack_no_games, PackSource.shown(tree));
                 else {
-                    needKeys = scan.keys == null && PackSource.keysDoc(app) == null;
+                    needKeys = scan.keys == null && PackSource.keysDoc(app) == null && !scan.hasNup();
                     space = spaceNote(app, scan.gameBytes());
                 }
             } catch (java.io.IOException e) {
