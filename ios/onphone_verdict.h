@@ -36,6 +36,12 @@ double s2a_opp_eta(int n, const double *prior, const int *done, int cur, double 
 enum { S2A_OPA_BAD = -1, S2A_OPA_NONE = 0, S2A_OPA_OPEN, S2A_OPA_PACK, S2A_OPA_KEYS, S2A_OPA_RESUME, S2A_OPA_DISCARD };
 int s2a_opp_test_action(const char *v, const char *docs, char *path, size_t cap);
 
+// 出包终态文件 <工作目录>/pack.state（12-10）：脚本判「这一单出完没有、成没成」只认这个，不 grep 给人看的日志文案（文案一改就失效）。
+//   一行 JSON：{"run_id":"<本单号>","state":"running|ok|fail|cancelled","gid":"<游戏号>","stage":<段序号，从 1 起>}。
+//   run_id 每次「开始出包」新给一个、续跑沿用（存进续跑标记 job.json）；脚本起单前记下旧 run_id，只认 run_id 换了的终态，手机上留着的上一单不会误判。
+//   state 取值以外 → 返回 -1、out 置空；成功返回写入字节数
+int s2a_opp_state_json(const char *run_id, const char *state, const char *gid, int stage, char *out, size_t cap);
+
 #ifdef __cplusplus
 }
 #endif

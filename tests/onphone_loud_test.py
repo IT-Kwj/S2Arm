@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""门禁覆盖：ios/onphone_verdict.m ios/onphone_verdict.h ios/onphone_pack.m pack/onphone/driver.py pack/onphone/shader_build.py ios/onphone_pack_ui.m ios/app.m tests/onphone_loud_test.py
+"""门禁覆盖：ios/onphone_verdict.m ios/onphone_verdict.h ios/onphone_pack.m pack/onphone/driver.py pack/onphone/shader_build.py ios/onphone_pack_ui.m ios/app.m tools/onphone_pack_state.py tests/onphone_loud_test.py
 手机出包「降级要响 + 每段结论行」单测：python3 tests/onphone_loud_test.py（Mac，约 5 秒）
   ① 段 7 走空库（抽取缺口）：driver.shader_build_summary 交回 degrade = runtime_only.txt 里真实原因原文首行；正常出库没有 degrade
   ② 完成页黄条文案（s2a_opp_degrade_note，ios/onphone_verdict.m）：按字符串表 zh-Hans 那条格式出「本次没有预编，首次游玩会卡顿，原因：<原因>」；原因空不出
@@ -7,6 +7,8 @@
   ④ 总进度按时间（12-09）：段 7 出库计数器折段内比例（s2a_opp_s7_frac）；预计还要（s2a_opp_eta）有速度按速度、没速度按先验；
      场景回归：前 6 段 120 秒走完、段 7 刚开始（一款大型 3D 游戏 20733 支 × 0.07 秒），总进度应 < 10%（原先按固定权重显示 61%）
   ⑤ 验收测试开关 S2A_ONPHONE_ACTION（12-09）：s2a_opp_test_action 认五个动作、拒绝绝对路径 / .. / 不认得的；出包页按钮、选择器回调与测试开关调同一个具名函数（源码结构核）
+  ⑥ 终态文件 pack.state（12-10）：s2a_opp_state_json 出机器可读一行（四种状态、其余拒）；判读 tools/onphone_pack_state.py 只认单号换了的终态
+     （上一单留下的 ok 不算本单、running 不算完、坏文件单列）；出包编排的四个结束口（出好 / 失败 / 取消 / 放弃）和起单都落终态（源码结构核）
 期望全部手写，不取自被测实现的输出。"""
 import ctypes, json, os, pathlib, subprocess, sys, tempfile, unittest
 
@@ -34,6 +36,8 @@ def lib():
         L.s2a_opp_eta.restype = ctypes.c_double
         L.s2a_opp_test_action.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t]
         L.s2a_opp_test_action.restype = ctypes.c_int
+        L.s2a_opp_state_json.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t]
+        L.s2a_opp_state_json.restype = ctypes.c_int
         lib.L = L
     return lib.L
 
@@ -201,6 +205,61 @@ class TestBgAfterPack(unittest.TestCase):
             self.assertLess(run.index('return NULL;', i) - i, 40)
         self.assertIn('bg_after_pack(done_gid);', run)
         self.assertIn('s2a_onphone_pipelines_bg_run(pd.fileSystemRepresentation, seed.fileSystemRepresentation, s2a_onphone_pack_active,', src)
+
+
+class PackState(unittest.TestCase):
+    """⑥ 终态文件：脚本判出完没有只认它；12-10 真机 x8 之鉴——脚本 grep「==== 完成」，日志完成行早改成「🟢 出好了」，出完 25 分钟还在空等"""
+    def js(self, rid, st, gid='01007B5017A12000', stage=12):
+        buf = ctypes.create_string_buffer(512)
+        n = lib().s2a_opp_state_json(rid.encode() if rid is not None else None, st.encode(), gid.encode(), stage, buf, len(buf))
+        return n, buf.value.decode()
+
+    def test_json_line(self):
+        n, t = self.js('abc123', 'ok')
+        self.assertEqual(json.loads(t), {'run_id': 'abc123', 'state': 'ok', 'gid': '01007B5017A12000', 'stage': 12})
+        self.assertEqual(n, len(t.encode()))
+        self.assertNotIn('\n', t)
+        for st in ('running', 'fail', 'cancelled'):
+            self.assertEqual(json.loads(self.js('r', st)[1])['state'], st)
+
+    def test_json_rejects(self):
+        self.assertEqual(self.js('r', 'done'), (-1, ''))       # 状态不认得
+        self.assertEqual(self.js('', 'ok'), (-1, ''))          # 没有单号
+        self.assertEqual(json.loads(self.js('r', 'ok', gid='a"b')[1])['gid'], 'a"b')   # 引号转义
+
+    def test_check(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('ops', H / 'tools/onphone_pack_state.py'); S = importlib.util.module_from_spec(spec); spec.loader.exec_module(S)
+        old = '{"gid":"g","run_id":"OLD","stage":12,"state":"ok"}'
+        self.assertEqual(S.check(None, '')[0], 2)                                   # 没有文件：还没开始
+        self.assertEqual(S.check(old, 'OLD')[0], 2)                                 # 上一单的 ok 不算本单
+        self.assertEqual(S.check(old.replace('OLD', 'NEW').replace('"ok"', '"running"'), 'OLD')[0], 2)
+        self.assertEqual(S.check(old.replace('OLD', 'NEW'), 'OLD')[0], 0)
+        self.assertEqual(S.check(old.replace('OLD', 'NEW').replace('"ok"', '"fail"'), 'OLD')[0], 1)
+        self.assertEqual(S.check(old.replace('OLD', 'NEW').replace('"ok"', '"cancelled"'), 'OLD')[0], 1)
+        self.assertEqual(S.check(old.replace('OLD', 'NEW'), '')[0], 0)              # 手机上本来没有终态文件
+        self.assertEqual(S.check('not json', 'OLD')[0], 3)
+        self.assertEqual(S.check('{"run_id":"NEW","state":"done"}', 'OLD')[0], 3)
+        n, t = self.js('NEW', 'ok')                                                 # 两边对得上：App 写的行判读认
+        self.assertEqual(S.check(t, 'OLD')[0], 0)
+
+    def test_every_end_writes_state(self):
+        src = (H / 'ios/onphone_pack.m').read_text(encoding='utf-8')
+        run = src[src.index('static void *runner(void *a) {'):]
+        run = run[:run.index('\n}\n')]
+        for st in ('ok', 'fail', 'cancelled'):
+            self.assertEqual(run.count(f'write_state_locked("{st}");'), 1, st)
+        launch = src[src.index('static int launch_locked('):]
+        launch = launch[:launch.index('\n}\n')]
+        self.assertIn('write_state_locked("running");', launch)
+        self.assertIn('write_state_locked("fail"); return -1;', launch)
+        cancel = src[src.index('void s2a_onphone_pack_cancel(void) {'):]
+        self.assertIn('write_state_locked("cancelled");', cancel[:cancel.index('\n}\n')])
+        start = src[src.index('int s2a_onphone_pack_start('):]
+        self.assertIn('snprintf(G.run_id,', start[:start.index('\n}\n')])       # 新单新号
+        self.assertIn('@"run_id": @(G.run_id)', src)                               # 续跑沿用：存进 job.json
+        self.assertIn('str_of(d[@"run_id"])', src)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

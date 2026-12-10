@@ -106,3 +106,18 @@ int s2a_opp_test_action(const char *v, const char *docs, char *path, size_t cap)
     if (w < 0 || (size_t)w >= cap) { if (cap) path[0] = 0; return S2A_OPA_BAD; }
     return act;
 }
+
+int s2a_opp_state_json(const char *run_id, const char *state, const char *gid, int stage, char *out, size_t cap) {
+    if (out && cap) out[0] = 0;
+    if (!out || !cap || !run_id || !*run_id || !state) return -1;
+    static const char *ok[] = {"running", "ok", "fail", "cancelled"}; int known = 0;
+    for (size_t i = 0; i < sizeof ok / sizeof ok[0]; i++) known |= !strcmp(state, ok[i]);
+    if (!known) return -1;
+    @autoreleasepool {
+        NSDictionary *d = @{@"run_id": @(run_id), @"state": @(state), @"gid": @(gid ? gid : ""), @"stage": @(stage)};
+        NSData *j = [NSJSONSerialization dataWithJSONObject:d options:NSJSONWritingSortedKeys error:nil];
+        if (!j || j.length + 1 > cap) return -1;
+        memcpy(out, j.bytes, j.length); out[j.length] = 0;
+        return (int)j.length;
+    }
+}
