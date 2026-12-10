@@ -79,7 +79,8 @@ fi
 [ -f "$layer_dir/VkLayer_khronos_profiles.json" ] || env_missing "$layer_dir 下没有 VkLayer_khronos_profiles.json"
 
 out=$(mktemp -d "${TMPDIR:-/tmp}/s2a-vk-sim.XXXXXX")
-trap 'rm -rf "$out"' EXIT
+# 退出码非 0（红 / 环境不齐）时留下整个目录（各档 run.sh 原始日志、宿主档、展开后的模拟档），最后一行打路径；只有全绿才删
+trap 'rc=$?; if [ "$rc" -eq 0 ]; then rm -rf "$out"; else echo "日志留在：${out}（退出码 ${rc}）" >&2; fi' EXIT
 prof_dir=$out/profiles
 mkdir -p "$prof_dir"
 # 手写档只列要藏的格式；格式表其余部分按宿主 lavapipe 自己的补全（见 sim_profile.py）。
