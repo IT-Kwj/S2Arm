@@ -85,29 +85,17 @@ fi
 
 out=$(mktemp -d "${TMPDIR:-/tmp}/s2a-vk-sim.XXXXXX")
 trap 'rm -rf "$out"' EXIT
-# 每次在自己的检出里跑：run.sh、standalone 夹具、android/tests/*.py 的产物都写检出内的固定路径（build/…，部分开跑先 rm -rf），
-# dotnet 的 bin/obj 也在源码树里。两份 sim_tiers（如两片）在同一检出并行就互删对方的夹具、互写编译产物，把别的档打红（#2678）。
-# 隔离整份检出而不是逐个改路径：写这些路径的有 run.sh、六十多个夹具、十来个 Python 用例和 dotnet，漏一处就还会撞。
-# 检出 = 当前提交 + 未提交改动（git stash create，不动 stash 列表）+ 未跟踪且没被忽略的文件，与在原检出里跑同一份源码。
-# 不是 git 检出（如外机按文件同步过去的树）就整树拷一份，只跳过顶层 build/（产物目录，新树里重出）。
-src_repo=$repo; rev=
-if command -v git >/dev/null && git -C "$src_repo" rev-parse --git-dir >/dev/null 2>&1; then
-    rev=$(git -C "$src_repo" stash create 2>/dev/null) || rev=
-    [ -n "$rev" ] || rev=$(git -C "$src_repo" rev-parse HEAD)
-    git -C "$src_repo" worktree add -q --detach "$out/tree" "$rev" || { echo "【红】建独立检出失败" >&2; exit 1; }
-    trap 'git -C "$src_repo" worktree remove --force "$out/tree" 2>/dev/null; rm -rf "$out"; git -C "$src_repo" worktree prune 2>/dev/null || true' EXIT
-    (cd "$src_repo" && git ls-files -z --others --exclude-standard | tar --null -T - -cf -) | tar -C "$out/tree" -xf - \
-        || { echo "【红】未跟踪文件拷进独立检出失败" >&2; exit 1; }
-else
-    mkdir "$out/tree" && (cd "$src_repo" && tar --exclude=./build -cf - .) | tar -C "$out/tree" -xf - \
-        || { echo "【红】整树拷进独立目录失败" >&2; exit 1; }
-fi
+# 每次在自己的检出里跑（两片同检出并行会互删 build/ 下的夹具、互写 dotnet 产物；见 sim_tree.sh）
+. "$repo/android/tests/vk/sim_tree.sh"
+src_repo=$repo
+sim_tree_make "$src_repo" "$out/tree" || { echo "【红】建独立检出失败（$src_repo → $out/tree）" >&2; exit 1; }
+trap 'sim_tree_drop "$src_repo" "$out/tree"; rm -rf "$out"' EXIT
 repo=$out/tree; tiers_json="$repo/android/tests/vk/profiles/s2a_sim_tiers.json"
 # 调用方开了编译缓存（CI：s2a_ccache_on "$PWD"）→ 改指独立检出：ccache 按 CCACHE_BASEDIR 把路径改成相对，换了检出照样命中原检出编过的
 if [ -n "${CCACHE_BASEDIR:-}" ] && [ "$CCACHE_BASEDIR" = "$src_repo" ]; then
     . "$repo/tools/cc_cache.sh"; s2a_ccache_on "$repo"
 fi
-if [ -n "$rev" ]; then echo "独立检出：$repo（${rev:0:12}$([ "$rev" = "$(git -C "$src_repo" rev-parse HEAD)" ] || echo '，含未提交改动')）"
+if [ -n "$SIM_TREE_REV" ]; then echo "独立检出：$repo（${SIM_TREE_REV:0:12}$([ "$SIM_TREE_REV" = "$(git -C "$src_repo" rev-parse HEAD)" ] || echo '，含未提交改动')）"
 else echo "独立目录：$repo（$src_repo 不是 git 检出，整树拷贝、不含 build/）"; fi
 prof_dir=$out/profiles
 mkdir -p "$prof_dir"
