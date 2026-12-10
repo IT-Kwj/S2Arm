@@ -771,24 +771,28 @@ public final class LibraryActivity extends Activity {
     }
 
     private void confirmDelete(String titleId, String name) {
-        library.footprint(titleId, bytes -> runOnUiThread(() -> {
+        library.footprint(titleId, (freed, kept) -> runOnUiThread(() -> {
             if (isDestroyed()) return;
+            // 「同时删除存档」（#2915，同 iOS 删除框的开关）：缺省不勾，只删包、mod、金手指
+            CheckBox saves = new CheckBox(this);
+            saves.setText(R.string.library_delete_saves);
             new android.app.AlertDialog.Builder(this)
                 .setTitle(getString(R.string.library_delete_title, name))
-                .setMessage(getString(R.string.library_delete_message, GameMods.size(bytes)))
-                .setPositiveButton(R.string.library_delete, (d, w) -> deleteGame(titleId, name))
+                .setMessage(getString(R.string.library_delete_message, GameMods.size(freed), GameMods.size(kept)))
+                .setView(saves)
+                .setPositiveButton(R.string.library_delete, (d, w) -> deleteGame(titleId, name, saves.isChecked()))
                 .setNegativeButton(R.string.library_delete_cancel, null)
                 .show();
         }));
     }
 
-    private void deleteGame(String titleId, String name) {
-        library.uninstall(titleId, (bytes, error) -> runOnUiThread(() -> {
+    private void deleteGame(String titleId, String name, boolean saves) {
+        library.uninstall(titleId, saves, (bytes, error) -> runOnUiThread(() -> {
             if (isDestroyed()) return;
             if (error == null) {
                 listed.remove(titleId); names.remove(titleId); imageMissing.remove(titleId); unusable.remove(titleId); libraryStale.remove(titleId);
                 shelf.removeGame(titleId);
-                show(getString(R.string.library_deleted, name, GameMods.size(bytes)));
+                show(getString(saves ? R.string.library_deleted_with_saves : R.string.library_deleted, name, GameMods.size(bytes)));
             } else if (error instanceof GameStorage.Busy busy) {
                 show(getString(busy.otherProcess ? R.string.library_delete_busy_playing : R.string.library_delete_busy_import));
             } else {

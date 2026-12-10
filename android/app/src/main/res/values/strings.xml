@@ -218,10 +218,12 @@
     <string name="library_delete">Delete game</string>
     <string name="library_delete_cancel">Cancel</string>
     <string name="library_delete_title">Delete “%1$s”?</string>
-    <string name="library_delete_message">This removes the game’s package and frees about %1$s.\n\nYour saves are kept: import the same game again later and you can pick up where you left off.\n\nThis can’t be undone.</string>
+    <string name="library_delete_message">This removes the game’s package along with its mods and cheats, and frees about %1$s.\n\nYour saves are kept (about %2$s): import the same game again later and you can pick up where you left off. Tick “Also delete saves” to remove them too.\n\nThis can’t be undone.</string>
     <string name="library_delete_busy_playing">This game is running. Quit the game, then delete it.</string>
     <string name="library_delete_busy_import">A game is being imported. Delete it after the import finishes.</string>
     <string name="library_deleted">Deleted “%1$s” and freed %2$s. Your saves are kept.</string>
+    <string name="library_deleted_with_saves">Deleted “%1$s” and its saves, and freed %2$s.</string>
+    <string name="library_delete_saves">Also delete saves</string>
     <string name="library_delete_failed">Couldn’t delete “%1$s”. Reopen S2Arm and try again; if it still fails, report a problem in Settings.</string>
     <string name="library_your_games">YOUR GAMES</string>
     <string name="library_position">%1$d of %2$d</string>

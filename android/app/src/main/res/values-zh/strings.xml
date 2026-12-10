@@ -217,10 +217,12 @@
     <string name="library_delete">删除游戏</string>
     <string name="library_delete_cancel">取消</string>
     <string name="library_delete_title">删除「%1$s」？</string>
-    <string name="library_delete_message">会删掉这款游戏的包，腾出约 %1$s。\n\n存档会保留：以后重新导入同一款游戏，可以接着玩。\n\n删除后不能恢复。</string>
+    <string name="library_delete_message">会删掉这款游戏的包和它的 mod、金手指，腾出约 %1$s。\n\n保留存档（约 %2$s）：以后重新导入同一款游戏，可以接着玩。勾上「同时删除存档」会连存档一起删。\n\n删除后不能恢复。</string>
     <string name="library_delete_busy_playing">这款游戏正在运行，先退出游戏再删除。</string>
     <string name="library_delete_busy_import">正在导入游戏，导入完成后再删除。</string>
     <string name="library_deleted">已删除「%1$s」，腾出 %2$s，存档已保留。</string>
+    <string name="library_deleted_with_saves">已删除「%1$s」和它的存档，腾出 %2$s。</string>
+    <string name="library_delete_saves">同时删除存档</string>
     <string name="library_delete_failed">没删成「%1$s」。重新打开 S2Arm 再试一次；还不行请在设置里报告问题。</string>
     <string name="library_your_games">你的游戏</string>
     <string name="library_position">第 %1$d 个，共 %2$d</string>
