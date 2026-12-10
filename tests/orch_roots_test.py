@@ -690,14 +690,17 @@ class PlainRootsTest(unittest.TestCase):
         self.assertEqual(cur, self.store.path / '原创@next'); self.assertEqual((cur / 'exefs/main').read_bytes(), b'm2')
         self.assertFalse(pending.exists()); self.assertEqual((parked / 'exefs/main').read_bytes(), b'm1')
 
-    def test_seed_does_not_move_romfs_away(self):
+    def test_seed_moves_romfs_without_back_link(self):
+        # b09611dd3（11-20，玩家诊断 #0fd185）起 move_romfs 在建不了链接的卷上也整目录挪进产物根、原处不留回指链接，seed.txt 记 romfs_moved=1
+        #   （布局阶段直接读产物根这份）。期望手写：解包目录里 RomFS 没了、也不是链接；产物根读到原内容；seed.txt 有 romfs_moved=1
         from pack.orch import refresh
         src = self.home / 'ex'; (src / 'exefs').mkdir(parents=True); (src / 'exefs/main').write_bytes(b'm')
         (src / 'romfs').mkdir(); (src / 'romfs/a').write_bytes(b'r'); (src / 'unpack.tsv').write_text('title_id\t0100aaaa00000000\n')
         with patch.dict(os.environ, {'S2A_DUAL': '0'}):
             cur = refresh.seed(self.store, '原创', src, move_romfs=True)
-        self.assertEqual((src / 'romfs/a').read_bytes(), b'r'); self.assertFalse(roots.is_link(src / 'romfs'))
+        self.assertFalse(os.path.lexists(src / 'romfs'))
         self.assertEqual((cur / 'romfs/a').read_bytes(), b'r')
+        self.assertIn('romfs_moved=1', (cur / 'seed.txt').read_text(encoding='utf-8'))
 
 
 class FailedSymlinkStubTest(unittest.TestCase):
