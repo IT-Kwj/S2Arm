@@ -28,6 +28,34 @@ import time
 from .bash import find_bash
 from .roots import REPO, Roots, copy_file, git, is_link, plain_entries, read, remove_owned, snapshot, text
 
+
+# 按身份缓存的工具目录（<运行根>/s2arm/bin/<前缀><身份>）只留在用的：每次取用给当前身份的目录记一次「最近用过」（改 mtime），
+#   并删掉同前缀下其他身份（含编到一半崩掉留下的 .tmp. 目录）中超过 TOOL_CACHE_GRACE_S 没用过的。
+#   原先从不淘汰：玩家每升级一次多一份（romfs_index 约 0.44 GB），一台出包机堆到 30 份。
+#   留宽限期不立即删：同一台机器上不同源码树（门禁 / 出包机多个工作树）可能同时在用别的身份，它们每次取用都会刷新 mtime。
+#   删不掉的（Windows 上正被别的进程加载）跳过，下次再删。
+TOOL_CACHE_GRACE_S = 24 * 3600
+
+
+def evict_tool_cache(dest, prefix, now=None):
+    now = time.time() if now is None else now
+    try:
+        os.utime(dest)
+    except OSError:
+        pass
+    removed = []
+    for old in sorted(dest.parent.glob(prefix + '*')):
+        if old.name == dest.name:
+            continue
+        try:
+            if is_link(old) or now - old.stat().st_mtime < TOOL_CACHE_GRACE_S:
+                continue
+            remove_owned(old)
+            removed.append(old.name)
+        except OSError:
+            continue
+    return removed
+
 ENTRY = {'rewrite': 'pack/stage_rewrite.sh', 'romfsidx': 'pack/stages/romfsidx.sh',
          'direct_profile': 'pack/stage_direct_profile.sh'}
 LIGHT_ENTRY = {'sysdata': 'pack/stages/sysdata.sh', 'uilayout': 'pack/stage_uilayout.sh',
@@ -565,6 +593,7 @@ class Stages:
         dest = self._run_root() / 's2arm/bin' / ('romfs_index_' + build_identity(project / 'romfs_index.csproj'))
         if (dest / 'romfs_index.dll').is_file() and not is_link(dest):
             text(log, f'复用 {dest}\n')
+            evict_tool_cache(dest, 'romfs_index_')
             return dest / 'romfs_index.dll'
         dest.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=dest.name + '.tmp.', dir=dest.parent) as temporary:
@@ -584,6 +613,7 @@ class Stages:
             except OSError as error:   # 别的作业同时编好了同一身份：用它的
                 if error.errno not in (errno.EEXIST, errno.ENOTEMPTY, errno.EACCES) or is_link(dest) or not (dest / 'romfs_index.dll').is_file():
                     raise
+        evict_tool_cache(dest, 'romfs_index_')
         return dest / 'romfs_index.dll'
 
     def _direct_profile(self, tx, deps, plan):
@@ -1289,6 +1319,7 @@ class Stages:
             except OSError:
                 pass
         if (dest / name).is_file() and not is_link(dest):
+            evict_tool_cache(dest, 'nx_unpack_')
             return dest / name
         dotnet = os.environ.get('DOTNET') or shutil.which('dotnet')
         if not dotnet or not (source / 'obj/project.assets.json').is_file():
@@ -1306,6 +1337,7 @@ class Stages:
             except OSError as error:
                 if error.errno not in (errno.EEXIST, errno.ENOTEMPTY) or is_link(dest) or not (dest / name).is_file():
                     raise
+        evict_tool_cache(dest, 'nx_unpack_')
         return dest / name
 
     @staticmethod
