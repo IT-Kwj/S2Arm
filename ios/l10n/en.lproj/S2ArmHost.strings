@@ -692,9 +692,10 @@
 "cert.source.p12" = "Imported .p12";
 "cert.source.pc" = "From your computer";
 "addrshort.title" = "The system on this device can't give apps enough address range for this game";
-"addrshort.body" = "This game needs one large continuous address range at startup, and the system on this device can't give apps enough (this has nothing to do with storage space; freeing up storage won't help): it may run very slowly or stay stuck at the start. You can tap \"Start Anyway\" to try; to play normally, use an iPhone or iPad with more memory (their systems can give apps a larger address range), or wait for a later version.";
-"addrshort.body.tv" = "This game needs one large continuous address range at startup, and the system on this device can't give apps enough (this has nothing to do with storage space; freeing up storage won't help): it may run very slowly or stay stuck at the start. You can select \"Start Anyway\" to try; to play normally, use a device with more memory (its system can give apps a larger address range), or wait for a later version.";
-"host.startAnyway" = "Start Anyway";
+"addrshort.body" = "This game needs one large continuous address range at startup, and the system on this device can't give apps enough (this has nothing to do with storage space; freeing up storage won't help): it may run very slowly or stay stuck at the start. You can tap \"Try Anyway\" to try; to play normally, use an iPhone or iPad with more memory (their systems can give apps a larger address range), or wait for a later version.";
+"addrshort.body.tv" = "This game needs one large continuous address range at startup, and the system on this device can't give apps enough (this has nothing to do with storage space; freeing up storage won't help): it may run very slowly or stay stuck at the start. You can select \"Try Anyway\" to try; to play normally, use a device with more memory (its system can give apps a larger address range), or wait for a later version.";
+"host.tryAnyway" = "Try Anyway";
+"host.back" = "Back";
 /* iPad 外接键盘改键页（ios/keyboard_settings.m，#1869）：除菜单项 / 标题 / 说明外，文案同 Mac 启动器（launchers/shared input.*） */
 "kbd.menu" = "Keyboard & Mouse…";
 "kbd.title" = "Keyboard & Mouse";

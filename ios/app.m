@@ -20,6 +20,7 @@
 #include "s2a_dguard.h"
 #include "s2a_ui_text.h"   // GPU 卡住暂停页文案（S2A_GPU_STUCK_*，与 macos/front_mac.m 同一套）
 #include "s2a_direct_prompt.h"   // 「切换游戏」确认框文案（规格 prompts，S2APICK）
+#include "ask_pick.h"         // 开局前提示页两颗按钮只认第一次点
 #include "s2a_selfcheck_page.h"   // 起局自检提示页文案：C 层（selfcheck.c）递中文原宏，这里按 App 语言换成 <宏>_EN（host_text）
 void s2a_loadpage_attach(UIView *root); void s2a_loadpage_front(void);   // loadpage.m：首次加载页 / 简短启动画面
 #import <Metal/Metal.h>   // NSProcessPerformanceProfileSustained 定义在 Metal 的 MTLDeviceCertification.h（心跳打持续执行档用）
@@ -389,25 +390,37 @@ void s2a_ios_show_notice(const char *symbol, const char *title, const char *body
 }
 // 带「继续」按钮的提示页，调用线程等玩家点（v0.3.1：起局自检只差内存上限时「仍要启动」）。只在宿主工作线程上用（游戏库已在主线程跑 UIKit）：
 //   主线程上等就把界面卡死了，返回 0（调用方照旧只给提示）。玩家点了 → 收起提示页、返回 1；不点就一直停在提示页（同原先）
-int s2a_ios_ask_continue(const char *symbol, const char *title, const char *body, const char *go) {
+//   back 非空：多一个「返回」（12-10 维护者：开局前「内存 / 地址不够」提示不拦，但要给玩家退路）——点了同「切换游戏」收尾退出、下次打开回到游戏库，本线程不再返回
+static int ask_continue(const char *symbol, const char *title, const char *body, const char *go, const char *back) {
     if (NSThread.isMainThread) return 0;
     title = host_text(title); body = host_text(body); go = host_text(go);
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     NSString *sy = @(symbol), *t = @(title), *b = @(body ?: ""), *label = @(go), *key = [NSString stringWithFormat:@"%@\n\n%@", t, b];
+    NSString *backLabel = back ? @(back) : nil, *noteTitle = t;
     NSArray *n = @[sy, t, b, @(-1.0f), @"", @YES];
+    __block int picked = 0;   // 两颗按钮只认第一次点（ios/ask_pick.h）：点了「返回」后「仍然试试」再被点到也不放宿主线程
     dispatch_async(dispatch_get_main_queue(), ^{ after_diag_prompt(^{
         g_msg = key; g_note = n; g_note_alt = nil; [g_help removeFromSuperview]; g_help = nil; g_help_args = nil;
-        g_note_go = @[label, ^{ g_note_go = nil; g_note = nil; g_msg = nil; note_drop(); dispatch_semaphore_signal(done); }];
+        g_note_go = @[label, ^{ if (!s2a_ask_pick(&picked, S2A_ASK_GO)) { LOG("开局前提示：已选过，这次「%s」忽略", label.UTF8String); return; }
+            g_note_go = nil; g_note_alt = nil; g_note = nil; g_msg = nil; note_drop(); dispatch_semaphore_signal(done); }];
+        if (backLabel) g_note_alt = @[backLabel, ^{
+            if (!s2a_ask_pick(&picked, S2A_ASK_BACK)) { LOG("开局前提示：已选过，这次「返回」忽略"); return; }
+            g_note_go = nil; g_note_alt = nil; g_note = nil; g_msg = nil; note_drop();   // 先收掉整页：不留「仍然试试」可点（点了会放宿主线程接着装模块、与收局并跑）
+            LOG("开局前提示「%s」：玩家点了返回，收尾退出（多款容器下次打开回到游戏库；单款 App 退回主屏）", noteTitle.UTF8String);
+            void s2a_host_shutdown(const char *why);
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ s2a_host_shutdown("开局前提示，玩家选返回"); });
+        }];
         note_build();
     }); });
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
     return 1;
 }
-// 同上，文案按 S2ArmHost.strings 的键取（五语）：<键>.title / <键>.body + host.startAnyway。C 层只认得键名（svc_mem.c 地址空间不够这款，11-20）
+int s2a_ios_ask_continue(const char *symbol, const char *title, const char *body, const char *go) { return ask_continue(symbol, title, body, go, NULL); }
+// 同上，文案按 S2ArmHost.strings 的键取（五语）：<键>.title / <键>.body +「仍然试试 / 返回」。C 层只认得键名（svc_mem.c 地址空间不够这款，11-20）
 int s2a_ios_ask_continue_l10n(const char *key) {
     if (!key) return 0;
     if ([@(key) isEqualToString:@"addrshort"])
-        return s2a_ios_ask_continue("exclamationmark.triangle.fill", S2AL(@"addrshort.title").UTF8String, S2AL_TV(@"addrshort.body").UTF8String, S2AL(@"host.startAnyway").UTF8String);
+        return ask_continue("exclamationmark.triangle.fill", S2AL(@"addrshort.title").UTF8String, S2AL_TV(@"addrshort.body").UTF8String, S2AL(@"host.tryAnyway").UTF8String, S2AL(@"host.back").UTF8String);
     return 0;
 }
 // 老入口（停帧看门 ap_host.c 经 dlsym 调）：第一段当标题、其余当正文
@@ -679,7 +692,7 @@ void s2a_dprompt_notice(NSString *title, NSString *body, double delay, double se
 static NSString *gb_text(uint64_t mb) { double g = round(mb / 102.4) / 10; return g == floor(g) ? [NSString stringWithFormat:@"%.0f", g] : [NSString stringWithFormat:@"%.1f", g]; }
 int s2a_ios_low_ram_ask(uint64_t need_mb, uint64_t phys_mb) {
     NSString *body = [NSString stringWithFormat:S2AL(@"app.lowRam.body"), gb_text(need_mb), gb_text(phys_mb)];
-    return s2a_ios_ask_continue("memorychip", S2AL(@"app.lowRam.title").UTF8String, body.UTF8String, S2AL(@"host.startAnyway").UTF8String);
+    return ask_continue("memorychip", S2AL(@"app.lowRam.title").UTF8String, body.UTF8String, S2AL(@"host.tryAnyway").UTF8String, S2AL(@"host.back").UTF8String);
 }
 //   压回时带「再试 60 帧」按钮（#1688）：点了梯子回 60 帧档（s2a_ql_retry60）；下一局本来就从 60 帧起
 void s2a_dprompt_ask(NSString *title, NSString *body, NSString *accept, NSString *decline, double delay, double seconds, void (^cb)(BOOL));   // dprompt.m
