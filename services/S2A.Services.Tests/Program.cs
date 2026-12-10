@@ -901,6 +901,24 @@ namespace S2A.Services.Tests
                 InputPump.SetPrimary(Host.Device, Ryujinx.HLE.HOS.Services.Hid.PlayerIndex.Handheld, Ryujinx.HLE.HOS.Services.Hid.ControllerType.Handheld);   // 还原
                 Check("游戏不收 Pro 手柄 → 换成它收的样式，再收 Pro 时换回（掌机档 / 主机档 / 只收双 Joy-Con）",
                     "Handheld Handheld → Player1 ProController / Handheld Handheld → Player1 ProController / Player1 ProController → Player1 ProController", got);
+                // #2958：运行中掌机 → 主机。切模式那一刻宿主当场 Remap（这里用 S2AApplyConfiguration 代 ChangeDockedModeState 里那次刷新）：
+                //   只收掌机 / 单只 Joy-Con 的游戏 → 掌机格必须还连着（修前被删、输入泵又认为当前样式已受支持不再重配 → 整局没手柄）；
+                //   也收 Pro 的游戏 → 输入泵下一拍换成 Player1 的 Pro（同真机：主机模式没有掌机手柄）
+                string Dock(Ryujinx.HLE.HOS.Services.Hid.ControllerType styles)
+                {
+                    Host.Device.System.State.DockedMode = false; npads.SupportedStyleSets = full;
+                    InputPump.SetPrimary(Host.Device, Ryujinx.HLE.HOS.Services.Hid.PlayerIndex.Handheld, Ryujinx.HLE.HOS.Services.Hid.ControllerType.Handheld);
+                    npads.SupportedStyleSets = styles; InputPump.FollowSupportedStyles(Host.Device);
+                    Host.Device.System.State.DockedMode = true; npads.S2AApplyConfiguration();
+                    string kept = npads.StyleOf(Ryujinx.HLE.HOS.Services.Hid.PlayerIndex.Handheld) != 0 ? "掌机格连着" : "掌机格断开";
+                    InputPump.FollowSupportedStyles(Host.Device);
+                    return $"{kept} {InputPump.Player} {InputPump.Type}";
+                }
+                string dock = string.Join(" / ", Dock(picky), Dock(full));
+                Host.Device.System.State.DockedMode = docked0; npads.SupportedStyleSets = full;
+                InputPump.SetPrimary(Host.Device, Ryujinx.HLE.HOS.Services.Hid.PlayerIndex.Handheld, Ryujinx.HLE.HOS.Services.Hid.ControllerType.Handheld);   // 还原
+                Check("运行中掌机 → 主机：只收掌机的游戏掌机格保留；也收 Pro 的游戏换成 Pro",
+                    "掌机格连着 Handheld Handheld / 掌机格连着 Player1 ProController", dock);
                 // D-JQGC：掌机档从掌机格起，手柄选择页只收 Pro / 双 Joy-Con → Player1 双 Joy-Con；游戏又收全部样式（含掌机）→ 留在双 Joy-Con、不退回掌机格；
                 //   之后游戏只收掌机（双 Joy-Con 不收了）→ 才退回掌机格
                 Host.Device.System.State.DockedMode = false; npads.SupportedStyleSets = full;

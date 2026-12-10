@@ -341,8 +341,9 @@ namespace S2A.Services
                 //   不能按「当前是主机模式」判断：运行中从掌机切到主机时，ChangeDockedModeState 当场就 Remap 一次，
                 //   那时这里还没被调过、开关仍是 false，掌机档被删掉后输入泵又认为当前样式已受支持、不再重配 → 整手失灵
                 //   （2026-12-11 真机）；只认配置本身，切模式那一刻就允许保留
+                //   S2A_HANDHELD_DOCKED=0 时恒 false：Remap 与 main 逐字同语义（出包 A/B 的对照臂才干净）
                 Ryujinx.HLE.HOS.Services.Hid.NpadDevices.S2AAllowHandheldWhenDocked =
-                    type == ControllerType.Handheld && player == PlayerIndex.Handheld && _pads == 1;
+                    HandheldDockedAllowed && type == ControllerType.Handheld && player == PlayerIndex.Handheld && _pads == 1;
                 PlayerIndex second = _pads > 1 ? (player == PlayerIndex.Player8 ? PlayerIndex.Player1 : player + 1) : PlayerIndex.Unknown;
                 if (_pads > 1)
                 {
