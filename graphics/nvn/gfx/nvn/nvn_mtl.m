@@ -1,6 +1,13 @@
 // Metal execution layer of the NVN null device, see nvn_mtl.h.
 // S2Arm 2026-11-09: feedback checks include distinct NVN objects sharing host texture storage.
 // 弱链接[host,ios]：mtl_tab_selftest（本文件定义；宿主与 iOS 链接行沿用原清单放行，runtime/build.mk 自动收）
+// 被单测整份 #include 时（__INCLUDE_LEVEL__ > 0）本文件的函数不做优化：约 190 个原生层单测各把这 2.5 万行编进自己的编译单元，
+//   -O2 下每份 13.6 秒、-O0 档 3.9 秒；本文件一改，门禁 runtime 钩子就要重编这 190 份（12-07 Mac 实机上单次 700–1000 秒、约 3000 核秒）。
+//   生产库单独编本文件时 __INCLUDE_LEVEL__ = 0，不受影响（目标代码与不加这几行逐字节相同）。单测要的是逻辑对不对，不靠优化档
+//   只在 -O2 下才暴露的未定义行为由代表组 native-test-nvn_mtl_keepopt 兜：定义 S2A_NVN_MTL_KEEP_OPT 保留原优化档、加 UBSan 跑三个覆盖最多的单测
+#if __INCLUDE_LEVEL__ > 0 && !defined(S2A_NVN_MTL_KEEP_OPT)
+#pragma clang optimize off
+#endif
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CAMetalDisplayLink.h>
@@ -25175,3 +25182,6 @@ void nvn_gpu_compute_to_graphics(nvn_gpu_cmd c) {
     // path. If Metal adopts nvn_gpu_cmd, preserve this encoder-boundary ordering
     // there before wiring shared replay; this is not a general Metal 4 no-op.
 }
+#if __INCLUDE_LEVEL__ > 0 && !defined(S2A_NVN_MTL_KEEP_OPT)
+#pragma clang optimize on   // 包含它的单测自己的代码照原优化档
+#endif
