@@ -407,7 +407,8 @@ def phone_overview(c):
                      shellCurrent=None if external else bool(sid) and rec.get("shellId") == sid, signedAt=at, free=free,
                      signMode="external" if external else _sign_mode(c, rec, signed),
                      expiresAtEstimate=until, remainingDays=max(0, math.ceil((until - time.time()) / 86400)) if until else None, expiresKnown=known,
-                     lastSeen=rec.get("at") if isinstance(rec.get("at"), (int, float)) else None, canSign=_can_sign(rec), games=games, apps=_app_rows(rec, sid))
+                     lastSeen=rec.get("at") if isinstance(rec.get("at"), (int, float)) else None, canSign=_can_sign(rec), games=games,
+                     apps=_app_rows(rec, sid, c.__dict__.get("_bids_on", {}).get(key) if online and online.get(key) else None))
         if external:   # 别的工具装的：给它自己的一套按钮，不出「安装 S2Arm」（会新建证书、顶掉玩家 AltStore 的证书）
             phone["actions"] = list(EXTERNAL_PHONE_ACTIONS)
             import install
@@ -440,12 +441,16 @@ def _cert_imported(c, udid, rec, bid):
     return not app or not app.get("team") or app["team"] == team
 
 
-def _app_rows(rec, sid):
+def _app_rows(rec, sid, present=None):
     """这台手机上的独立 App（设备记录 apps，一 App 一游戏，0.6.3）→ [{gameId, bundleId, shellCurrent, signedAt, free, expiresAtEstimate, remainingDays, expiresKnown}]，
-    按游戏号排；到期口径同通用壳那行（签好的包里读到的真实值优先，没有按苹果规则估）"""
+    按游戏号排；到期口径同通用壳那行（签好的包里读到的真实值优先，没有按苹果规则估）。
+    present = 现查到手机上实际装着的包名集合（连着、列得出时才有）：记录里有、手机上已经没有的（玩家在手机上删了）不列（#2715：原先照记录写「已装好」带续签，
+    通用壳那行却按现查写「还没装」，自相矛盾）；没现查（None）照记录"""
     rows = []
     for g, v in sorted((rec.get("apps") or {}).items()):
         if not isinstance(v, dict):
+            continue
+        if present is not None and str(v.get("bundleId") or "").lower() not in present:
             continue
         signed = v.get("signed") or {}
         at = signed.get("at") if isinstance(signed.get("at"), (int, float)) else None

@@ -3533,6 +3533,7 @@ def installed_s2arm_on(c, udid, rec=None):
         rows = devpush_client(c, udid, "-", w).apps()
     if rows is None:
         return None
+    c.__dict__.setdefault("_bids_on", {})[udid] = {str(r[0]).lower() for r in rows if r}   # 手机上实际装着的全部包名（总控台按它核独立 App 记录，host_update._app_rows）
     main = main_executable(c)
     skip = standalone_bids(rec)
     apps = []
