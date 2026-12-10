@@ -2017,14 +2017,108 @@ static void shh_set(const uint8_t *h, uintptr_t st) { if (!h) return; uintptr_t 
 //   （同一块再被别的录制当开头用时覆盖；条目数以宿主块的开头位置数为上限）；g_shl：设备地址 → 此刻占着它的活录制句柄（录制死了就删）。
 //   长期列表 A 调用每帧在同一块内存里重录的 B：真机上 B 的句柄不变，A 跑的是此刻那块内存里的新内容；宿主每次重录换新句柄，靠这两张表从 A 记的旧句柄找到新录制
 static nvn_hmap g_shd = {.klen = 8}, g_shl = {.klen = 8};
+// g_shl 是真值。热 CALL 从一条缓存行取句柄，遇到淘汰或并发修改时走原锁路径。
+enum { SHL_CACHE_BITS = 11, SHL_CACHE_WAYS = 3 };
+struct shl_cache_set {
+    uint64_t seq, dev[SHL_CACHE_WAYS], live[SHL_CACHE_WAYS];
+    uint32_t rr, pad;
+};
+_Static_assert(sizeof(struct shl_cache_set) == 64, "one cache line per shl set");
+static _Alignas(64) struct shl_cache_set g_shl_cache[1u << SHL_CACHE_BITS];
+
+static inline unsigned shl_cache_index(uint64_t dev) {
+    return (unsigned)((dev * UINT64_C(0x9e3779b97f4a7c15)) >> (64 - SHL_CACHE_BITS));
+}
+
+static inline uint64_t shl_cache_get(uint64_t dev) {
+    const struct shl_cache_set *set = &g_shl_cache[shl_cache_index(dev)];
+    const uint64_t s = __atomic_load_n(&set->seq, __ATOMIC_ACQUIRE);
+    if (s & 1) return 0;
+    uint64_t live = 0;
+    for (unsigned w = 0; w < SHL_CACHE_WAYS; w++) {
+        if (__atomic_load_n(&set->dev[w], __ATOMIC_RELAXED) != dev) continue;
+        live = __atomic_load_n(&set->live[w], __ATOMIC_RELAXED);
+        break;
+    }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return __atomic_load_n(&set->seq, __ATOMIC_RELAXED) == s ? live : 0;
+}
+
+// g_sh_mu 串行化写者。任何读到本次写入的槽内容的读者都必须能看到奇数代号或更新的代号。
+static inline uint64_t shl_cache_write_begin(struct shl_cache_set *set) {
+    const uint64_t s = __atomic_load_n(&set->seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&set->seq, s + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    return s;
+}
+static inline void shl_cache_write_end(struct shl_cache_set *set, uint64_t s) {
+    __atomic_store_n(&set->seq, s + 2, __ATOMIC_RELEASE);
+}
+static inline void shl_cache_write_slot(struct shl_cache_set *set, unsigned w, uint64_t dev, uint64_t live) {
+    __atomic_store_n(&set->dev[w], dev, __ATOMIC_RELAXED);
+    __atomic_store_n(&set->live[w], live, __ATOMIC_RELAXED);
+}
+
+static void shl_cache_put_locked(uint64_t dev, uint64_t live) {
+    struct shl_cache_set *set = &g_shl_cache[shl_cache_index(dev)];
+    unsigned empty = SHL_CACHE_WAYS, w;
+    for (w = 0; w < SHL_CACHE_WAYS; w++) {
+        const uint64_t k = __atomic_load_n(&set->dev[w], __ATOMIC_RELAXED);
+        if (k == dev) {
+            if (__atomic_load_n(&set->live[w], __ATOMIC_RELAXED) == live) return;
+            break;
+        }
+        if (!k && empty == SHL_CACHE_WAYS) empty = w;
+    }
+    if (w == SHL_CACHE_WAYS) {
+        w = empty;
+        if (w == SHL_CACHE_WAYS) {
+            w = set->rr;
+            set->rr = (w + 1) % SHL_CACHE_WAYS;
+        }
+    }
+    const uint64_t s = shl_cache_write_begin(set);
+    shl_cache_write_slot(set, w, dev, live);
+    shl_cache_write_end(set, s);
+}
+
+static void shl_cache_del_locked(uint64_t dev) {
+    struct shl_cache_set *set = &g_shl_cache[shl_cache_index(dev)];
+    for (unsigned w = 0; w < SHL_CACHE_WAYS; w++) {
+        if (__atomic_load_n(&set->dev[w], __ATOMIC_RELAXED) != dev) continue;
+        const uint64_t s = shl_cache_write_begin(set);
+        shl_cache_write_slot(set, w, 0, 0);
+        shl_cache_write_end(set, s);
+        return;
+    }
+}
+
+static void shl_cache_clear_locked(void) {
+    for (unsigned i = 0; i < (1u << SHL_CACHE_BITS); i++) {
+        struct shl_cache_set *set = &g_shl_cache[i];
+        const uint64_t s = shl_cache_write_begin(set);
+        for (unsigned w = 0; w < SHL_CACHE_WAYS; w++) shl_cache_write_slot(set, w, 0, 0);
+        set->rr = 0;
+        shl_cache_write_end(set, s);
+    }
+}
+
+#ifdef S2A_SHL_CACHE_TEST
+static uint64_t g_shl_test_slow;
+#endif
 static void shd_end(const srec *r) {   // g_sh_mu held
     if (!r->dev0 || !r->begin) return;
     uintptr_t k = (uintptr_t)r->begin, d = r->dev0;
     nvn_hm_put(&g_shd, &k, (void *)d); nvn_hm_put(&g_shl, &d, (void *)k);
+    shl_cache_put_locked(d, k);
 }
 static void shd_kill(const srec *r) {   // g_sh_mu held：只删仍指向这条录制的项（同地址已有更新的录制就不动）
     if (!r->dev0 || !r->begin) return;
-    uintptr_t d = r->dev0; if ((uintptr_t)nvn_hm_get(&g_shl, &d) == (uintptr_t)r->begin) nvn_hm_del(&g_shl, &d);
+    uintptr_t d = r->dev0;
+    if ((uintptr_t)nvn_hm_get(&g_shl, &d) == (uintptr_t)r->begin) {
+        nvn_hm_del(&g_shl, &d);
+        shl_cache_del_locked(d);
+    }
 }
 static srec *g_sh_qhead, *g_sh_qtail; static uint64_t g_sh_qbytes;
 static uint64_t g_sh_nlive, g_sh_live_bytes, g_sh_unanchored;
@@ -2157,9 +2251,14 @@ int nvn_cmd_call_resolve_rec(const void *a, uint32_t size, uint64_t *to) {
     if (size >= 24) memcpy(&dev, (const uint8_t *)a + 8, 8);
     if (!dev) return nvn_cmd_call_resolve(h, to);
     uintptr_t k = (uintptr_t)h, d = (uintptr_t)dev; int r;
+    uintptr_t live = (uintptr_t)shl_cache_get(d);
+    if (live) { *to = live; return live == k ? 0 : 2; }
+#ifdef S2A_SHL_CACHE_TEST
+    __atomic_fetch_add(&g_shl_test_slow, 1, __ATOMIC_RELAXED);
+#endif
     pthread_mutex_lock(&g_sh_mu);
-    uintptr_t live = (uintptr_t)nvn_hm_get(&g_shl, &d);
-    if (live) { *to = live; r = live == k ? 0 : 2; }
+    live = (uintptr_t)nvn_hm_get(&g_shl, &d);
+    if (live) { shl_cache_put_locked(d, live); *to = live; r = live == k ? 0 : 2; }
     else { uintptr_t st = (uintptr_t)nvn_hm_get(&g_shh, &k), hd = (uintptr_t)nvn_hm_get(&g_shd, &k); r = st == 2 && hd == d ? 1 : -1; }
     pthread_mutex_unlock(&g_sh_mu);
     return r;
@@ -2172,6 +2271,7 @@ static void cmdshadow_pool_gone(const uint8_t *mem, size_t n) {
 }
 static void sh_shutdown(void) {   // session end: every recording and chunk goes
     pthread_mutex_lock(&g_sh_mu);
+    shl_cache_clear_locked();   // 先让无锁快查失效，再撤掉它可能返回的宿主块。
     for (srec *r = g_sh_all.next, *nx; r != &g_sh_all; r = nx) { nx = r->next; free(r->nodes); if (r->iv != r->ivs) free(r->iv); free(r); }
     for (srec *r = g_sh_qhead, *nx; r; r = nx) { nx = r->next; if (r->iv != r->ivs) free(r->iv); free(r); }
     for (int i = 0; i < g_sh_nchunk; i++) sh_chunk_unmap(g_sh_chunk[i].mem);
@@ -2182,6 +2282,28 @@ static void sh_shutdown(void) {   // session end: every recording and chunk goes
     g_sh_all.next = g_sh_all.prev = &g_sh_all; g_sh_qhead = g_sh_qtail = NULL; g_sh_qbytes = g_sh_nlive = g_sh_live_bytes = g_sh_unanchored = 0; free(g_sh_it); g_sh_it = NULL; g_sh_itcap = g_sh_itn = 0; g_sh_shared_n = 0;
     pthread_mutex_unlock(&g_sh_mu);
 }
+#ifdef S2A_SHL_CACHE_TEST
+unsigned s2a_hle_test_shl_index(uint64_t dev) { return shl_cache_index(dev); }
+unsigned s2a_hle_test_shl_matches(uint64_t dev) {
+    const struct shl_cache_set *set = &g_shl_cache[shl_cache_index(dev)];
+    unsigned n = 0;
+    pthread_mutex_lock(&g_sh_mu);
+    for (unsigned w = 0; w < SHL_CACHE_WAYS; w++)
+        n += __atomic_load_n(&set->dev[w], __ATOMIC_RELAXED) == dev;
+    pthread_mutex_unlock(&g_sh_mu);
+    return n;
+}
+uint64_t s2a_hle_test_shl_slow(void) { return __atomic_load_n(&g_shl_test_slow, __ATOMIC_RELAXED); }
+void s2a_hle_test_shl_record(uint64_t dev, uint64_t handle, int end) {
+    const srec r = {.dev0 = (uintptr_t)dev, .begin = (uint8_t *)(uintptr_t)handle};
+    pthread_mutex_lock(&g_sh_mu);
+    shh_set(r.begin, end ? 1 : 2);
+    if (end) shd_end(&r); else shd_kill(&r);
+    pthread_mutex_unlock(&g_sh_mu);
+}
+void s2a_hle_test_shl_shutdown(void) { sh_shutdown(); }
+#endif
+
 // The open recording leaves the command buffer's current window: note the device bytes it took there. In a host-lent window it took none of the game's memory; it hangs off
 // the byte where the game's memory ran out (vanc) and dies with whatever overwrites that byte
 static void sh_piece(cmd_t *o) {
@@ -6415,6 +6537,7 @@ int hle_snap_restore(FILE *f) {
         else if (r->niv) { sh_index(r); nidx++; }
     }
     int a = e ? -1 : hs_hm_load(f, &g_shh), b = e ? -1 : hs_hm_load(f, &g_shd), c = e ? -1 : hs_hm_load(f, &g_shl);
+    shl_cache_clear_locked();   // 句柄表可能已部分载入，即使读取失败也作废派生表。
     pthread_mutex_unlock(&g_sh_mu);
     LOG("%s即时存档恢复：hle 层 贴图池 %d / 采样器池 %d、帧号 %llu、录制 %u 条（录制中 %u、重建索引 %u）、句柄表 %d/%d/%d", e || a < 0 || b < 0 || c < 0 ? "【红】" : "",
         nt, ns, (unsigned long long)g_frame, nr, nopen, nidx, a, b, c);
