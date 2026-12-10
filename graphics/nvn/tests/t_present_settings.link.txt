@@ -315,6 +315,7 @@ lib graphics/nvn/gfx/nvn/nvn_unnorm.inc
 lib graphics/nvn/gfx/nvn/nvn_vbuf_read.h
 lib graphics/nvn/gfx/nvn/nvn_vpace.h
 lib graphics/nvn/gfx/nvn/nvn_warm.h
+lib graphics/nvn/gfx/nvn/nvn_wide.h
 lib graphics/nvn/gfx/nvn/nvn_xqueue.inc
 lib graphics/nvn/gfx/nvn/pso_archive.h
 lib graphics/nvn/gfx/nvn/rt_demote.h
