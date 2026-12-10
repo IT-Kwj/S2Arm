@@ -53,6 +53,7 @@
 #include "nvn_vk_format.h"
 #include "nvn_vk_float_blend_nan.h"
 #include "nvn_vk_late_depth_spv.h"
+#include "nvn_vk_dref_arr.h"       // 显式 LOD 2D 阵列深度比较 → Gather + 双线性（Mali 缺省开）
 #include "nvn_pipe_flight.h"   // 配方级在途表（纯逻辑）：同配方合并成一份创建，不同配方不互相排队
 #include "nvn_vk_texview.h"
 #include "nvn_vk_bcdec.h"
@@ -5961,6 +5962,24 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
                 if (__atomic_fetch_add(&gather_logs, 1, __ATOMIC_RELAXED) < 16) {
                     char line[112];
                     snprintf(line, sizeof line, "hmma-gather sites=%u words=%u", gather_sites, gather_words);
+                    nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);
+                }
+            }
+        }
+        // 显式 LOD 的 2D 阵列深度比较拆成深度比较 Gather + 双线性权重（nvn_vk_dref_arr.h）：Mali-G720（vendorID 0x13B5）建某些
+        //   计算管线时驱动内读空指针（D-RBX4 族），嫌疑是这条罕见指令。缺省只在 Mali 上开；nvk_dref_arr=1 / 0 强开 / 强关。
+        if (nvn_plat_flag("nvk_dref_arr", g.dev->properties.vendorID == 0x13B5u) && ci.codeSize / 4 <= UINT32_MAX) {
+            uint32_t da_words = 0, da_sites = 0;
+            uint32_t *da_code = nvn_vk_dref_arr(ci.pCode, (uint32_t)(ci.codeSize / 4), &da_words, &da_sites);
+            if (da_code) {
+                free(array_code);
+                array_code = da_code;
+                ci.pCode = da_code;
+                ci.codeSize = (size_t)da_words * 4;
+                static unsigned da_logs;
+                if (__atomic_fetch_add(&da_logs, 1, __ATOMIC_RELAXED) < 16) {
+                    char line[112];
+                    snprintf(line, sizeof line, "dref-arr stage=%u sites=%u words=%u", (unsigned)s->stage, da_sites, da_words);
                     nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);
                 }
             }
