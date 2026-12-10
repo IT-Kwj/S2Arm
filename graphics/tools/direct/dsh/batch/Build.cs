@@ -260,6 +260,7 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         }
         SeFinish(); Phase("采样模拟变体");
         VpFinish(); Phase("顶点补齐变体");
+        PullFinish(); Phase("拉取库");
         // 待编源码（Defer / VinSrc，spill.dat）只在编批库里读，到这里已没人用：就地放掉，不叠在后面「两张表收尾 / 发布打包」的盘峰值上（v0.2.4 出包空间：怪猎崛起 827 MB）
         Say(WorkUsage()); Spill.Close();
         Summaries(res);
@@ -472,11 +473,26 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
             if ((string)info != "no stage input") { Count("pull not generated"); Say($"[RED] {key}: no pulling library ({info}): its pipelines are always built for the draw's vertex layout"); }
             return;
         }
-        var e = VarLib(key, "_bp", text);
-        if (e != null) { Count("pull failed"); Say($"[RED] {key}: the pulling library does not compile ({Trunc(e, 120)}): its pipelines are always built for the draw's vertex layout"); return; }
-        var pi = (PyDict)info;
-        refl["pull"] = pi;
-        Count("pull generated"); Count("pull inputs", ((System.Collections.IList)pi["inputs"]).Count);
+        PullTexts.Set(key, text); PullInfo[key] = (PyDict)info;   // 编译挪到 PullFinish 按批合编；编成才往反射写 pull
+    }
+    // 拉取库按批合编（12-09）：原先逐键编（一款大型 3D 游戏 4629 支 _bp 各自一次编译调用，占出包编译调用数四成多）；现在同 _se / _vp 走 VarBatches，
+    //   批库里入口是 s<键>_main0_d（设备 nvn_hybrid.inc pull_fn、出包基础管线按库里有没有带前缀的名字认），一批编不过退回逐键（入口不改名）。
+    //   编成的键这时才往 _b.json 写 pull（宿主有它才建无顶点描述的管线），同原先「编过才写」
+    static readonly VarTexts PullTexts = new();
+    static readonly ConcurrentDictionary<string, PyDict> PullInfo = new(StringComparer.Ordinal);
+    static void PullFinish()
+    {
+        var ks = Keys.Where(PullTexts.ContainsKey).ToList();
+        if (ks.Count == 0) return;
+        int lanes = LiveLanes("拉取库"); using var wide = Metal.Widen(lanes, "拉取库");
+        using var tk = new Ticker("直连库·拉取库", ks.Count);
+        var dirs = IosLib ? new[] { MAC, IOS } : new[] { MAC };
+        VarBatches("_bp", "pull", ks, PullTexts, lanes, tk, k =>
+        {
+            var pi = PullInfo[k];
+            foreach (var sd in dirs) EditJson(sd, k + "_b.json", v => v["pull"] = pi);
+            Count("pull generated"); Count("pull inputs", ((System.Collections.IList)pi["inputs"]).Count);
+        }, (k, e) => { Count("pull failed"); Say($"[RED] {k}: the pulling library does not compile ({Trunc(e, 120)}): its pipelines are always built for the draw's vertex layout"); });
     }
     static void FtBuild(string key, Dictionary<string, string> v)
     {

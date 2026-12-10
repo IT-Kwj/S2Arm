@@ -293,9 +293,13 @@ static int build_pipeline_pair(
             memcpy(g_fs_sha, fsha, sizeof fsha);
         }
         // 函数描述符（照探针 fdesc4）
+        // 拉取入口的真名：批库（12-09 起 _bp 按批合编）里是 s<顶点键前 16 位>_<入口>，逐键编 / 旧包就是入口本名（同设备 nvn_hybrid.inc pull_fn）；
+        //   归档文件名照旧按入口本名（hybrid_pkg_name），设备查的就是它
+        NSString *vname = @(pull_entry), *vpre = [NSString stringWithFormat:@"s%.16s_%s", vs_key, pull_entry];
+        if ([vlib.functionNames containsObject:vpre]) vname = vpre;
         MTL4LibraryFunctionDescriptor *vfd = [MTL4LibraryFunctionDescriptor new];
-        vfd.name = @(pull_entry); vfd.library = vlib;
-        id<MTLFunction> vfn = [vlib newFunctionWithName:@(pull_entry)];
+        vfd.name = vname; vfd.library = vlib;
+        id<MTLFunction> vfn = [vlib newFunctionWithName:vname];
         id vd4 = vfd;
         if (vfn && vfn.functionConstantsDictionary.count) {
             MTL4SpecializedFunctionDescriptor *sd = [MTL4SpecializedFunctionDescriptor new];
