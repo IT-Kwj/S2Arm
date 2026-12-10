@@ -66,12 +66,14 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
     static double LastCpu; static long LastCc, LastSt, LastVb;
     // 各段墙钟：定位哪一段没喂满 Metal。另记本段：本进程 CPU 秒（手机上编译在系统编译服务进程里，不计入，所以它就是编译以外的活）、编译器调用累计秒（各路相加）、
     //   入仓 + 存源码累计秒（Store.Put / KeepSrc）、变体拼批累计秒（读回源码 + Unity.VarSrc）：变体段 358 秒里约四成不在编译器（12-09 sifu29），这几个数定它落在哪
+    // 本进程 CPU 秒：iOS 上 Process.TotalProcessorTime 抛 PlatformNotSupportedException（12-09 真机段 7 因此 6 秒失败），拿不到记 NaN、分段行写「不可得」
+    static double CpuS() { try { return Process.GetCurrentProcess().TotalProcessorTime.TotalSeconds; } catch (PlatformNotSupportedException) { return double.NaN; } }
     static void Phase(string name)
     {
-        var t = Clock.Elapsed.TotalSeconds; double cpu = Process.GetCurrentProcess().TotalProcessorTime.TotalSeconds;
+        var t = Clock.Elapsed.TotalSeconds; double cpu = CpuS();
         long cc = Interlocked.Read(ref Metal.CcTicks), st = Interlocked.Read(ref Metal.StTicks), vb = Interlocked.Read(ref VbTicks);
         static double S(long d) => (double)d / Stopwatch.Frequency;
-        Say($"[分段] {name} {t - LastPhase:F1} 秒（累计 {t:F1}）；本进程 CPU {cpu - LastCpu:F1} 秒、编译器调用 {S(cc - LastCc):F1} 秒、入仓存源码 {S(st - LastSt):F1} 秒、变体拼批 {S(vb - LastVb):F1} 秒");
+        Say($"[分段] {name} {t - LastPhase:F1} 秒（累计 {t:F1}）；本进程 CPU {(double.IsNaN(cpu) ? "不可得" : $"{cpu - LastCpu:F1} 秒")}、编译器调用 {S(cc - LastCc):F1} 秒、入仓存源码 {S(st - LastSt):F1} 秒、变体拼批 {S(vb - LastVb):F1} 秒");
         LastPhase = t; LastCpu = cpu; LastCc = cc; LastSt = st; LastVb = vb;
     }
     internal static long VbTicks;
