@@ -6,7 +6,10 @@ Homebrew 瓶子跟着出包机的系统走，在 macOS 26 上取到的程序最�
 bash（11-28）：原先拷出包机 Homebrew 的 bash，热缓存里一直留着早年 macOS 15 上编的 5.2.37，冷缓存出包时拷到的是
 macOS 26 瓶子（bash 5.3 + Homebrew readline / ncurses，最低系统 26），最低系统检查红。现按 GNU 源码 5.2 + 官方补丁 001–037
 编（即已发版本随包的 5.2.37），用 bash 自带的 readline、链系统 libncurses，不再依赖 Homebrew。
-下载校验 sha256，产物按版本和部署目标缓存在 build/macos/runtime-sources。全部要下的文件见 downloads()（出包机预取按它取）。
+下载校验 sha256；下载件放共享缓存 <runtime_cache.cache_root()>/sources（S2A_RT_CACHE，缺省运行区，同轮子缓存），
+产物按版本和部署目标缓存在 build/macos/runtime-sources。全部要下的文件见 downloads()（出包机预取按它取）。
+12-09：下载件原先也放每棵树的 build 下，门禁树冷、出网慢（24 KB/s）的机器每次重下，又因最低速度只设 1 B/s 判不了卡住，
+空等到被停；现共享缓存 + 最低速度 MIN_SPEED 持续 SPEED_TIME 秒不到就断开重试 / 报红。
 """
 import json
 import os
@@ -15,10 +18,14 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 from hashlib import sha256
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 CACHE = ROOT / "build/macos/runtime-sources"
+sys.path.insert(0, str(ROOT / "launchers/shared"))
+import runtime_cache  # noqa: E402
+MIN_SPEED, SPEED_TIME = 50 * 1024, 60   # 低于 50 KB/s 持续 60 秒算卡住（curl --speed-limit / --speed-time）
 SPIRV_TOOLS_VERSION, SPIRV_CROSS_VERSION, GLSLANG_VERSION, ZSTD_VERSION = "1.4.357.0", "1.4.363.0", "16.6.0", "1.5.7"
 BASH_VERSION, BASH_PATCHLEVEL = "5.2", 37
 PYTHONS = {
@@ -118,20 +125,32 @@ def downloads():
             [(s["url"], s["sha256"], _target(n, "")) for n, s in BASH_PATCHES.items()])
 
 
+def downloads_dir():
+    """下载件目录：共享缓存下的 sources/（各树、各次出包共用；每次取用都核 sha256）"""
+    return runtime_cache.cache_root() / "sources"
+
+
 def _target(name, ext=".tar.gz"):
-    return CACHE / "downloads" / (name + ext)
+    return downloads_dir() / (name + ext)
 
 
 def _download(name, spec, ext=".tar.gz"):
     target = _target(name, ext)
     target.parent.mkdir(parents=True, exist_ok=True)
-    def good():
-        return target.is_file() and sha256(target.read_bytes()).hexdigest() == spec["sha256"]
-    if not good():
-        target.unlink(missing_ok=True)
-        subprocess.run(["curl", "-fsSL", "--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "60", "--retry", "3", "--retry-all-errors", "-o", str(target), spec["url"]], check=True)
-    if not good():
-        raise RuntimeError(f"{name}: sha256 does not match the pinned value")
+    def good(f):
+        return f.is_file() and sha256(f.read_bytes()).hexdigest() == spec["sha256"]
+    if good(target):
+        return target
+    # 先下到本进程独占的临时名，核过哈希再原子换名：共享缓存可能有多棵树同时取同一个文件
+    part = target.with_name(f"{target.name}.part-{os.getpid()}")
+    try:
+        subprocess.run(["curl", "-fsSL", "--connect-timeout", "30", "--speed-limit", str(MIN_SPEED), "--speed-time", str(SPEED_TIME),
+                        "--retry", "3", "--retry-all-errors", "-o", str(part), spec["url"]], check=True)
+        if not good(part):
+            raise RuntimeError(f"{name}: sha256 does not match the pinned value")
+        os.replace(part, target)
+    finally:
+        part.unlink(missing_ok=True)
     return target
 
 
