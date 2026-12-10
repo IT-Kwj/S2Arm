@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "nvn/nvn_vk_program_result.h"
+#include "nvn/nvn_vk_warp_lanes.h"
 #include "tbuf_spirv_fixtures.h"
 
 static int fails;
@@ -493,6 +494,27 @@ int main(void) {
             CHECK(rc == 0 && nvn_vk_binst_unread(&p.stage[0], 1) == cases[i].on && nvn_vk_binst_unread(&p.stage[0], 0) == cases[i].off, msg);
             nvn_vk_program_free(&p);
         }
+    }
+
+    {   // #2918：warp 指令记下的宿主子组宽度（Mali 16 要被认出来；没用 warp 指令是 0；坏结果是 -1，不当 0）
+        static const struct { const char *deps; int want; const char *why; } wc[] = {
+            {"[{\"method\":\"GetCode\",\"arguments\":\"\",\"value\":\"1\",\"source\":\"x\"},"
+             "{\"method\":\"QueryHostSubgroupSize\",\"arguments\":\"\",\"value\":\"16\",\"source\":\"profile:x\"}]", 16, "Mali 16 道"},
+            {"[{\"method\":\"QueryHostSubgroupSize\",\"arguments\":\"\",\"value\":\"64\",\"source\":\"profile:x\"}]", 64, "Adreno 64 道"},
+            {"[{\"method\":\"GetCode\",\"arguments\":\"\",\"value\":\"1\",\"source\":\"x\"}]", 0, "没用 warp 指令"},
+            {"[]", 0, "空依赖"},
+            {"[{\"method\":\"QueryHostSubgroupSize\",\"arguments\":\"\",\"value\":\"sixteen\",\"source\":\"x\"}]", -1, "值不是数"},
+            {"[{\"arguments\":\"\"}]", -1, "缺 method"},
+        };
+        for (size_t i = 0; i < sizeof wc / sizeof wc[0]; i++) {
+            char json[1024], msg[256];
+            int n = snprintf(json, sizeof json, "{\"schema\":\"s2a-direct-program-v1\",\"content\":{\"bindings\":[],\"dependencies\":%s}}", wc[i].deps);
+            int got = nvn_vk_program_warp_lanes((const uint8_t *)json, (size_t)n);
+            snprintf(msg, sizeof msg, "warp_lanes %s：期望 %d 得 %d", wc[i].why, wc[i].want, got);
+            CHECK(got == wc[i].want, msg);
+        }
+        const char *nodeps = "{\"schema\":\"s2a-direct-program-v1\",\"content\":{\"bindings\":[]}}";
+        CHECK(nvn_vk_program_warp_lanes((const uint8_t *)nodeps, strlen(nodeps)) == -1, "warp_lanes 缺 dependencies 要报坏（-1）");
     }
 
     t_link();
