@@ -501,10 +501,14 @@ class FlowTests(unittest.TestCase):
             self.c.r.pop("quick", None)
             r = target.probe(self.c)
         self.assertEqual((r["connected"], r["connectedError"]), ([], "读取设备列表超时：解锁手机，重新插一次数据线再试。"))
+        # 每次读不到记一行进 logs/device-probe.log（诊断包整目录收）：退出码、原因都在（#2715 下次玩家传诊断直接看）
+        lines = (self.c.logs / target.PROBE_LOG).read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 1); self.assertIn("\t读不到\trc=timeout\t", lines[0]); self.assertIn("读取设备列表超时", lines[0])
         with um.patch.object(target, "device_list", return_value=([self._dev()], "", 0, "")), um.patch.object(target, "gpu_arch", return_value="g"), \
              um.patch.object(target, "models", return_value=[]), um.patch.object(target, "os_choices", return_value=[]):
             r = target.probe(self.c)
         self.assertEqual(([d["id"] for d in r["connected"]], r["connectedError"]), (["测试设备2"], ""))
+        self.assertEqual(len((self.c.logs / target.PROBE_LOG).read_text(encoding="utf-8").splitlines()), 1)   # 读到了不记
 
     def test_readiness_steps_in_order(self):
         gid = "0100535012974000"; self.c.r.update(gameId=gid)   # 没出 iPhone 包

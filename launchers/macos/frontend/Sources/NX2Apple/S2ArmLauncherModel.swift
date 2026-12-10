@@ -1247,6 +1247,16 @@ public final class S2ArmLauncherModel: ObservableObject {
         return ([], error, true)
     }
 
+    /// 连续读不到、清空设备列表时在设备探测日志（logs/device-probe.log，作业层每次读不到记一行，诊断包整目录收）补一行汇总
+    private func noteProbeCleared(_ why: String) {
+        let url = S2ArmPaths.logsRoot(privateRoot: provider.client.environment.privateRoot).appendingPathComponent("device-probe.log")
+        let stamp = ISO8601DateFormatter.string(from: Date(), timeZone: .current, formatOptions: [.withFullDate, .withTime, .withColonSeparatorInTime, .withSpaceBetweenDateAndTime])
+        let line = "\(stamp)\t清空\t连续 \(deviceProbeFailures) 次读不到，启动器清空设备列表\t\(why.split(whereSeparator: \.isNewline).joined(separator: " "))\n"
+        guard let data = line.data(using: .utf8) else { return }
+        if let h = try? FileHandle(forWritingTo: url) { defer { try? h.close() }; _ = try? h.seekToEnd(); try? h.write(contentsOf: data) }
+        else { try? data.write(to: url) }
+    }
+
     func refreshTargets() async {
         // 读失败 = 这一轮设备状态不明：连续 deviceProbeGrace 次以内留上一次读到的列表（devicesAfterProbe）；到次数才清空、在设备行显示原因
         //   （deviceProbeError），并按剃刀 M13 只报一次（5 秒轮询不重复弹）
@@ -1258,13 +1268,14 @@ public final class S2ArmLauncherModel: ObservableObject {
             if Task.isCancelled || (error as? JobFailure)?.state == .cancelled { return }
             let r = Self.devicesAfterProbe(previous: connectedDevices, fresh: [], error: error.localizedDescription, failures: &deviceProbeFailures)
             connectedDevices = r.devices; deviceProbeError = r.error
-            if r.report { reportFailure("s2arm.fail.targets", error, passive: true) }
+            if r.report { noteProbeCleared(error.localizedDescription); reportFailure("s2arm.fail.targets", error, passive: true) }
             return
         }
         readOK("s2arm.fail.targets")
         let r = Self.devicesAfterProbe(previous: connectedDevices, fresh: probe["connected"] as? [[String: Any]] ?? [],
                                        error: probe["connectedError"] as? String, failures: &deviceProbeFailures)
         connectedDevices = r.devices; deviceProbeError = r.error
+        if r.report, let why = r.error { noteProbeCleared(why) }
         targetModels = probe["models"] as? [[String: Any]] ?? []
         targetOS = probe["osChoices"] as? [Int] ?? []
         await askDevCertIfNew()
