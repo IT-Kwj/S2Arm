@@ -28,6 +28,7 @@ static struct s2a_fu_seen_cache_entry {
     uint64_t epoch, serial, storage_key, fmt;
 } g_seen_cache[S2A_FU_SEEN_CACHE_N];
 static uint64_t g_seen_cache_epoch;
+static uint64_t g_seen_cache_hit, g_seen_cache_miss;   /* 只供读数（提交线程写，读的一侧允许读到旧值） */
 
 static void s2a_fu_seen_cache_advance(void) {
     if (!++g_seen_cache_epoch) {
@@ -126,8 +127,14 @@ void s2a_fu_rt_mark_seen(uint64_t serial, uint64_t storage_key, uint64_t fmt, ui
     const unsigned i = (unsigned)(serial ^ (serial >> 6)) & (S2A_FU_SEEN_CACHE_N - 1);
     struct s2a_fu_seen_cache_entry *e = &g_seen_cache[i];
     if (g_rt_valid && frame == g_rt_frame && e->epoch == g_seen_cache_epoch &&
-        e->serial == serial && e->storage_key == storage_key && e->fmt == fmt) return;
+        e->serial == serial && e->storage_key == storage_key && e->fmt == fmt) { g_seen_cache_hit++; return; }
+    g_seen_cache_miss++;
     s2a_fu_rt_mark_seen_slow(serial, storage_key, fmt, frame, e);
+}
+
+void s2a_fu_rt_seen_cache_stats(uint64_t *hit, uint64_t *miss) {
+    if (hit) *hit = g_seen_cache_hit;
+    if (miss) *miss = g_seen_cache_miss;
 }
 
 int s2a_fu_rt_fresh_now(uint64_t serial, uint64_t frame) {

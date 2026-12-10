@@ -87,6 +87,7 @@ static uint64_t afbc_generation(void) { return rp_tex_afbc_generation ? rp_tex_a
 // 弱链接[replay]：s2a_fu_budget_spend
 // 弱链接[replay]：s2a_fu_rt_fresh_now
 // 弱链接[replay]：s2a_fu_rt_mark_seen
+// 弱链接[replay]：s2a_fu_rt_seen_cache_stats
 // 弱链接[replay]：s2a_fu_rt_seen_steady
 // 弱链接[replay]：s2a_fu_wait_decide
 
@@ -245,6 +246,7 @@ uint32_t nvk_fu_unsafe_ms(void) __attribute__((weak));
 #pragma weak s2a_fu_budget_spend
 #pragma weak s2a_fu_wait_decide
 #pragma weak s2a_fu_rt_mark_seen
+#pragma weak s2a_fu_rt_seen_cache_stats
 
 // 弱链接[replay]：rp_occl_want
 #pragma weak rp_occl_want
@@ -3661,6 +3663,14 @@ afbc_draw_rebind:;
             s2a_fu_rt_mark_seen(t->serial, t->mem ? (uint64_t)(uintptr_t)t->mem : 0, (uint64_t)t->d.format, ff); }
         if (rt->depth) { const tex_t *t = rt->depth;
             s2a_fu_rt_mark_seen(t->serial, t->mem ? (uint64_t)(uintptr_t)t->mem : 0, (uint64_t)t->d.format, ff); }
+        // 真机读数：同帧 RT 履历快表命中率，第 2^10、2^11… 笔各记一行（只提交线程走这里）
+        static uint64_t fu_seen_draws;
+        if (s2a_fu_rt_seen_cache_stats && ++fu_seen_draws >= 1024 && !(fu_seen_draws & (fu_seen_draws - 1))) {
+            uint64_t h = 0, m = 0; s2a_fu_rt_seen_cache_stats(&h, &m);
+            char b[160]; snprintf(b, sizeof b, "RT 履历快表：第 %llu 笔，命中 %llu / 未命中 %llu（命中率 %.1f%%）",
+                                  (unsigned long long)fu_seen_draws, (unsigned long long)h, (unsigned long long)m, h + m ? 100.0 * (double)h / (double)(h + m) : 0.0);
+            nvn_plat_log(NVN_PLAT_LOG_INFO, "draw", b);
+        }
     }
     rp_pass_note_draw(depth_access | (rp_S.ds.dt || rp_S.ds.dw || rp_S.ds.st ? RP_NOTE_DS : 0) | (prog_shader_writes(g_prog) ? RP_NOTE_SHADER_WRITE : 0));
     DT(RP_PERF_D_DRAW);
