@@ -1002,7 +1002,7 @@ def refresh_stage(run, game, name):
 def android_chain(run, game, cur, jobs, tid):
     """安卓 direct 链（配置推导 → 抽取 → 直连库，出离线 Vulkan 库 shaders/direct/b-<链>-vk/）：按唯一的阶段清单逐段跑，同 Mac pack/refresh.sh 安卓段——
     标 windows=direct_lib 的几段由 direct()（同 iOS，调 graphics/tools/direct/direct_lib.py，目标 android）一次做完，其余经 pack.orch.refresh 单跑；
-    跑不跑问同一个开关（package.py direct_enabled）；黄口径的一段失败打黄、后面不跑、照常出包（手机首遇现编）。
+    跑不跑问同一个开关（package.py direct_enabled）；三段在 target.json 里都是红口径（12-10），一段失败即停出包；Vulkan / OpenGL 款各段正常退 0、不出库。
     （11-19 起 Windows 安卓段一直没接这条链，Windows 出的安卓包从来不带直连库，12-04 补上）→ (现行根, 库目录或 None)"""
     pkg = android_package()
     chain = [r for r in pkg.refresh_plan('windows') if r['chain']]

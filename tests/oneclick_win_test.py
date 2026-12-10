@@ -986,17 +986,22 @@ class AndroidDirect(unittest.TestCase):
         want += [('product', cur, 'dlib'), ('android', 'w')]
         self.assertEqual(rc, 0); self.assertEqual(self.calls, want)
         self.assertIn(('refresh', 'direct_profile'), self.calls)   # 配置推导在链上（Mac 原先缺它）
-    def test_chain_failure_is_yellow_and_stops_chain(self):
+    # 12-10：缺直连库出包报红（同 iOS 直连单轨与 export_s2arm）。Linux 在 WSL 挂的 Windows 盘上出 NVN 款安卓包，直连库建临时目录失败（v9fs EINVAL）被黄口径吞掉、
+    #   包照出不带库。期望手写：链里任一段失败 → 退非 0、不组包（product / android 都不调）、不打「安卓直连库没出」黄行
+    def test_chain_failure_is_red_and_stops_packing(self):
         first = sorted((e for e in self.plan() if e.get('chain') and not e.get('windows')), key=lambda e: e['group'])[0]['id']
         self.fail_at = first
         rc, out = self.run_main()
-        self.assertEqual(rc, 0)
-        self.assertEqual(self.calls, [('refresh', first), ('product', 'cur', None), ('android', 'w')])
-        self.assertIn('🟡 安卓直连库没出', out)
-    def test_direct_lib_failure_is_yellow(self):
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(self.calls, [('refresh', first)])
+        self.assertNotIn('🟡 安卓直连库没出', out)
+    def test_direct_lib_failure_is_red(self):
         self.fail_at = 'direct_lib'
         rc, out = self.run_main()
-        self.assertEqual(rc, 0); self.assertEqual(self.calls[-2:], [('product', 'cur-direct_profile', None), ('android', 'w')])
+        self.assertNotEqual(rc, 0)
+        self.assertFalse([c for c in self.calls if c[0] in ('product', 'android')], self.calls)
+    def test_chain_stages_are_all_red_in_the_list(self):
+        self.assertEqual({e['id']: e['fail'] for e in self.plan() if e.get('chain')}, {'direct_profile': 'red', 'extract': 'red', 'direct': 'red'})
     def test_light_stages_come_from_the_list(self):
         from pack.orch.stages import LIGHT_ORDER
         want = ','.join(sorted((e['id'] for e in self.plan() if not e.get('chain')), key=LIGHT_ORDER.index))
