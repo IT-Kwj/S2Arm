@@ -106,15 +106,36 @@ def declares_constants(b):
     return out
 
 
-def table_pairs(direct):
-    """离线配对表 shader_pairs.tsv：每行「顶点键\t片元键」（空行 / # 注释跳过）；没有这个文件 = 空"""
-    f = direct / 'shader_pairs.tsv'
-    if not f.is_file(): return []
-    out = []
+# 单阶段程序的来源标记：同 translator/shader_split.py SINGLE_STAGE 与 pack/onphone/native_extract/split/Readers2.cs SINGLE_STAGE（单测 t_base_pipelines ⓪b 核三处一致）
+SINGLE_STAGE = ('#GLSLC@', '#UE', '#MTSPK@', '#MGFX@', '#NLG', '#DNBC@', '#LZ4UE3@')
+
+
+def single_stage_vertices(direct):
+    """shader_map.tsv（包 / 序号 / 阶段 / 键 / 来源）里来源是单阶段程序的顶点着色器键；没有这个文件 = 空"""
+    f = direct / 'shader_map.tsv'
+    if not f.is_file(): return set()
+    out = set()
     for line in f.read_text(encoding='utf-8').splitlines():
         c = line.split('\t')
-        if len(c) >= 2 and not line.startswith('#') and len(c[0]) == 16 and len(c[1]) == 16: out.append((c[0], c[1]))
+        if len(c) >= 5 and c[2] == 'vertex' and any(m in c[4] for m in SINGLE_STAGE): out.add(c[3])
     return out
+
+
+def table_pairs(direct):
+    """离线配对表 shader_pairs.tsv：每行「顶点键\t片元键」（空行 / # 注释跳过）；没有这个文件 = 空。→ ([(顶点键, 片元键)], 跳过的覆盖对数)
+    单阶段程序的顶点着色器在表里配的是「覆盖」片元（shader_split separable_pairs：读位置并集等于全体片元的最少几个片元，给翻译器 vs_pad 定补齐位），
+    不是绘制时的真实配对——设备按「顶点键 + 片元键 + 拉取入口」取随包归档（nvn_hybrid.inc hybrid_pkg_name），真实绘制用的是别的片元，查不中
+    （12-10 一款大型 3D 游戏：配对表 4685 行全配同一个覆盖片元，手机 5 局随包命中 0 / 未命中 290–351，全是「包里没有这一对」；后台编 4021 对 2031 秒白编）。
+    这些行不出；单阶段程序的款靠种子表（真跑见过的对）"""
+    f = direct / 'shader_pairs.tsv'
+    if not f.is_file(): return [], 0
+    single, out, cover = single_stage_vertices(direct), [], 0
+    for line in f.read_text(encoding='utf-8').splitlines():
+        c = line.split('\t')
+        if len(c) >= 2 and not line.startswith('#') and len(c[0]) == 16 and len(c[1]) == 16:
+            if c[0] in single: cover += 1
+            else: out.append((c[0], c[1]))
+    return out, cover
 
 
 def seed_pairs(direct):
@@ -138,12 +159,14 @@ def read_pairs(direct):
     """要出的对 = 离线配对表 ∪ 管线种子表，去重保序（配对表在前）→ ([(顶点键, 片元键)], {来源: 对数})。
     11-19 维护者定「全对」：BNSH 系游戏的配对表是离线认出的真对；Unity 系的配对表几乎是空的，先靠种子（真跑见过的对）。两边并起来。
     体积靠 iPhone 逐对 lzfse 压（真实基础管线约 53%：全对动森约 320 MB、王国之泪约 1.04 GB，单架构）；Mac 不压"""
-    t, s = table_pairs(direct), seed_pairs(direct)
+    (t, cover), s = table_pairs(direct), seed_pairs(direct)
     ts, ss = set(t), set(s)
     seen, out = set(), []
     for pr in t + s:
         if pr not in seen: seen.add(pr); out.append(pr)
-    return out, {'只在配对表': len(ts - ss), '只在种子': len(ss - ts), '两边都有': len(ts & ss)}
+    src = {'只在配对表': len(ts - ss), '只在种子': len(ss - ts), '两边都有': len(ts & ss)}
+    if cover: src['覆盖对（单阶段程序，不出）'] = cover
+    return out, src
 
 
 _LC = None

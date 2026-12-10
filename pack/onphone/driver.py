@@ -454,8 +454,12 @@ def shader_build_summary(w, out):
     if st is None:
         why = "没出直连库（本款没有 NVN 配置档：Vulkan / OpenGL 款或配置推导不支持）" if not nfiles else "出库统计 stats.json 读不出"
         return {"verdict": {"items": [["基础管线进装完后台编清单", 0, 0], ["输出文件", nfiles]], "flags": ["没到 dsx"], "zero_why": why}}
-    return {"verdict": {"items": [["基础管线进装完后台编清单", int(st.get("base_ok", 0)), int(st.get("base_n", 0))], ["输出文件", nfiles]],
-                        "flags": ["到达 dsx" if st.get("dsx") else "没到 dsx"], "zero_why": str(st.get("why0", ""))}}
+    base = ["基础管线进装完后台编清单", int(st.get("base_ok", 0)), int(st.get("base_n", 0))]
+    dsx = "到达 dsx" if st.get("dsx") else "没到 dsx"
+    if not base[2] and st.get("cover") and not st.get("seed"):   # 单阶段程序的款：配对表全是覆盖对（不出，base_pipelines.table_pairs）、种子表没有对——清单是 0 合法，结论以出库文件为准
+        return {"verdict": {"items": [["输出文件", nfiles], base], "flags": [dsx, f"配对表 {st['cover']} 行全是单阶段程序的覆盖对、种子表没有对：基础管线不出"],
+                            "zero_why": "出库退 0 但直连库目录里没有文件"}}
+    return {"verdict": {"items": [base, ["输出文件", nfiles]], "flags": [dsx], "zero_why": str(st.get("why0", ""))}}
 
 
 # ---------- 8 程序包（同 program_pack.build + catalogue 的未签名形态） ----------
