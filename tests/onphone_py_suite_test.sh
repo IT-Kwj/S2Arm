@@ -9,6 +9,7 @@ bad=0
 "${S2A_PY:-python3}" "$H/tests/onphone_audit_dirfd_test.py" || { echo "【红】tests/onphone_audit_dirfd_test.py 退出非 0"; bad=1; }
 "${S2A_PY:-python3}" "$H/tests/onphone_audit_pyc_test.py" || { echo "【红】tests/onphone_audit_pyc_test.py 退出非 0"; bad=1; }
 "${S2A_PY:-python3}" "$H/tests/onphone_run_root_test.py" || { echo "【红】tests/onphone_run_root_test.py 退出非 0"; bad=1; }
+"${S2A_PY:-python3}" "$H/tests/onphone_pso_sources_test.py" || { echo "【红】tests/onphone_pso_sources_test.py 退出非 0"; bad=1; }
 "${S2A_PY:-python3}" "$H/tests/onphone_subset_manifest_test.py" || { echo "【红】tests/onphone_subset_manifest_test.py 退出非 0"; bad=1; }
 "${S2A_PY:-python3}" "$H/tests/onphone_tools_identity_test.py" || { echo "【红】tests/onphone_tools_identity_test.py 退出非 0"; bad=1; }
 "${S2A_PY:-python3}" "$H/tests/onphone_loud_test.py" || { echo "【红】tests/onphone_loud_test.py 退出非 0"; bad=1; }

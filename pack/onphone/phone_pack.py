@@ -47,6 +47,22 @@ def phone_run_root():
     os.environ["S2A_RUN_ROOT"] = os.path.join(home, r) if r else os.path.join(home, "Library", "Caches", "S2Arm", "run")
 
 
+
+def phone_pso_sources(tid):
+    """本机这一款的跑局来源交 S2A_PSO_SOURCES（graphics/tools/direct/run_knowledge.default_sources 读）：真跑记下的管线 pso_user.tsv 在前、
+    下载的云端种子 pso_cloud.tsv 在后（首用序），出库的跑局知识快照由它们出配对表 P 行与种子表 R 行。单阶段程序款（UE 等）的真实顶点 / 片元配对
+    只有这条来源（配对表里它们只有覆盖对，基础管线不出，graphics/tools/direct/base_pipelines.table_pairs）。
+    位置同宿主（graphics/nvn/gfx/nvn/nvn_mtl.m pso_user_path、ios/cloud_seed.m）：多款容器 Documents/games/<号>/wire/<号>/，单款包 Documents/wire/<号>/，号大写。
+    两份都没有 → 不设（照旧 <运行根>/s2arm/pso_seed/<号>）；外面显式给了不动。Mac 出包不读 Documents（同一提交同一份来源出同一个键），这里是手机自己的出包"""
+    if os.environ.get("S2A_PSO_SOURCES"):
+        return
+    t, docs = tid.upper(), os.path.join(os.path.expanduser("~"), "Documents")
+    got = [p for w in (os.path.join(docs, "games", t, "wire", t), os.path.join(docs, "wire", t))
+           for p in (os.path.join(w, "pso_user.tsv"), os.path.join(w, "pso_cloud.tsv")) if os.path.isfile(p)]
+    if got:
+        os.environ["S2A_PSO_SOURCES"] = os.pathsep.join(got)
+
+
 def main():
     a = sys.argv[1:]
     opt = dict(zip(a[0::2], a[1::2]))
@@ -312,6 +328,7 @@ class Stages:
         """着色器出库与预编（driver.shader_build → pack/onphone/shader_build.py）：库容器 + 各表 + 基础管线归档 + 首查预热对，写进产物根 shaders/direct。"""
         j, out, _ = self._paths(req)
         self.sub("着色器出库与预编", 0.0, 1.0)   # 段内进度由 shader_build.py 经宿主钩子写
+        phone_pso_sources(self._ctx(req)["tid"])   # 本机真跑记录 + 云端种子进跑局知识快照
         self.D.shader_build(self.nat, out / "root", out)
         r = self.D.shader_build_summary(out / "root", out)   # degrade（走空库的具名原因）交回宿主：完成页黄条 + host.log
         if r.get("degrade"):
