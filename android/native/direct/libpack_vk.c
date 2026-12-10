@@ -521,6 +521,15 @@ static int lp_spv_binding_is_set0_ubo(const uint8_t *spv, size_t n, uint32_t bin
 // stage_no = 本段 StageNo（绑定号换算用它），v1_stage = v1 阶段名标签
 // compute = 1：计算结果合同（nvn_vk_program_parse_compute）比图形严——每条带 count、storage 带
 //   cbSlot/cbOffset 出处、c0 驱动常量段（drvcb bank 0）挂 slot 0；图形输出逐字节不变。
+// Metal 专用的宿主表（越界长度表 ubolen / 宽屏采样换算 uvx / LOD 偏移 lb / 存储长度表 sbsize / 纹素缓冲前导 tblead）：
+//   _b.json 与 Metal 共用一份反射才列出它们，Vulkan 版 .spv 不声明（前四种：11-13 一款 Unity 游戏全库 11052 个着色器逐个核，
+//   _b.json 21599 处、.spv 0 处；tblead 只由 graphics/dsx/gal_spvx.c spv_tbias 加，它只在加固 spv_harden 里调，
+//   加固只走 Metal 路径（gal_prog.m、Dsh.cs Msl / TessMsl），DshVk 不调、android 不链 gal_spvx.c）。v1 不出行；
+//   .spv 若真声明了同一绑定号，lp_json_has_binding 记 skipped、整份按「没有可映射的绑定」具名拒，不出死绑定。
+static int lp_kind_metal_only(const char *kind) {
+    return !strcmp(kind, "ubolen") || !strcmp(kind, "uvx") || !strcmp(kind, "lb") || !strcmp(kind, "sbsize") || !strcmp(kind, "tblead");
+}
+
 static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_stage,
                             int stage_no, const char *v1_stage, int compute, const uint8_t *spv, size_t spv_size,
                             int *sep, struct lp_emitted_bindings *emitted, char *why, size_t why_size) {
@@ -611,9 +620,8 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
             if (reg < 16) { slot = reg + 3; has_slot = 1; }   // v1：驱动槽号，消费端 ubo_slot = slot-3；reg≥16 出 NVN 槽域
         } else if (!strcmp(kind, "c1")) {
             v1kind = "uniform"; slot = 1; has_slot = 1;   // 着色器自带常量段 c[1]：v1 槽 1（消费端 NVN_RB_C1）
-        } else if (!strcmp(kind, "ubolen") || !strcmp(kind, "uvx") || !strcmp(kind, "lb") || !strcmp(kind, "sbsize")) {
-            continue;   // Metal 专用的宿主表（越界长度表 / 宽屏采样换算 / LOD 偏移 / 存储长度表）：Vulkan 版 .spv 不声明它们
-                        //   （11-13 一款 Unity 游戏全库 11052 个着色器逐个核：这四种在 _b.json 里 21599 处、.spv 里 0 处），v1 不出行
+        } else if (lp_kind_metal_only(kind)) {
+            continue;   // Metal 专用的宿主表：Vulkan 版 .spv 不声明（见 lp_kind_metal_only），v1 不出行
         } else if (!strcmp(kind, "drvcb")) {
             v1kind = "uniform";   // 宿主常量：真实 UBO 描述符、无 guest 槽（消费端还没接，按无槽如实拒）
             // 计算：bank 是 NVN cbuf 号本身（Dsh.cs Reflect：fp_c<n>，n∉{1,3..16} 记 drvcb+bank）。c0 = 驱动常量段，
@@ -908,7 +916,7 @@ static int lp_json_has_binding(struct s2a_jv top, int stage_no, uint32_t binding
     for (int i = 0; i < n; i++) {
         struct s2a_jv b; uint32_t arg = 0; char kind[24] = "";
         if (s2a_jv_arr_item(arr, i, &b) || jf_u32(b, "arg_id", &arg) || arg * 6 + (uint32_t)stage_no != binding) continue;
-        if (!jf_str(b, "kind", kind, sizeof kind) && (!strcmp(kind, "ubolen") || !strcmp(kind, "uvx") || !strcmp(kind, "lb") || !strcmp(kind, "sbsize")))
+        if (!jf_str(b, "kind", kind, sizeof kind) && lp_kind_metal_only(kind))
             { *skipped_kind = 1; continue; }
         return 1;
     }
@@ -1288,7 +1296,7 @@ int s2a_libpack_profile_geometry_shader(const char *profile_json, size_t profile
 //   不认得的种类按「可能是存储」处理：库以后加了新的存储类绑定，也不会被悄悄当成「没用存储缓冲」。
 static int lp_kind_storage_class(const char *kind) {
     static const char *const non_storage[] = { "tex", "tbuf", "tex_pool", "tex_ubo", "tbuf_ubo", "tex_c2a", "samp", "samp_id", "samp_ubo",
-        "samp_c2a", "samp_pool", "samp_tex", "img", "img_ubo", "cbuf", "c1", "ubolen", "uvx", "lb", "sbsize", "drvcb", "support" };
+        "samp_c2a", "samp_pool", "samp_tex", "img", "img_ubo", "cbuf", "c1", "ubolen", "uvx", "lb", "sbsize", "tblead", "drvcb", "support" };
     if (!strcmp(kind, "sbuf")) return 1;
     for (size_t i = 0; i < sizeof non_storage / sizeof non_storage[0]; i++) if (!strcmp(kind, non_storage[i])) return 0;
     return -1;
