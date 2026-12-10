@@ -1645,8 +1645,8 @@ def pid_start(pid):
         return winproc.pid_start(pid)
     try:
         result = subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(int(pid))], capture_output=True, text=True, timeout=5, check=False)
-    except OSError:
-        # 沙箱/受限运行时可能连 /bin/ps 都不许 exec：退化为空串，辨陌生人检查自动跳过（构建期 bundle-engine 就在这类环境里）。
+    except (OSError, subprocess.TimeoutExpired):
+        # 沙箱/受限运行时可能连 /bin/ps 都不许 exec；机器满载时 ps 也可能 5 秒没回：都退化为空串，辨陌生人检查自动跳过（构建期 bundle-engine 就在这类环境里）。
         return ""
     return result.stdout.strip()
 
