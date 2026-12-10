@@ -333,7 +333,10 @@ static void *probe_main(void *arg) {
     self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
     UIViewController *vc = [UIViewController new];
     UITextView *tv = [[UITextView alloc] initWithFrame:vc.view.bounds];
-    tv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight; tv.editable = NO;
+    tv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+#if !TARGET_OS_TV
+    tv.editable = NO;   // tvOS 的 UITextView 没有 editable（本来就不可编辑）
+#endif
     tv.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightRegular]; tv.backgroundColor = UIColor.blackColor; tv.textColor = UIColor.greenColor;
     tv.text = @"手机出包探针\n";
     [vc.view addSubview:tv]; g_view = tv;

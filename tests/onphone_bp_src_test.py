@@ -93,6 +93,8 @@ static partial class Metal {
     static readonly ConcurrentDictionary<string, long> St = new();
     static readonly ConcurrentBag<(double S, string Target, int Bytes)> Times = new();
     static volatile bool DFailed; static string DFailWhy;
+    static bool FixedLanes;   // 手机编译路数控制器（MetalBackend.cs）：本测是 Mac 出库路径，恒关
+    static class PhoneLanes { public static bool IsServiceKilled(string m) => false; public static void Killed(string m) { } }
 __SRCDIR__
 __METHODS__
 }

@@ -177,7 +177,7 @@ static void test_d_archive(id<MTLDevice> dev, NSString *tmpdir) {
         int rc = s2a_onphone_build_base_pipeline(
             "s2a_test_vs00", "s2a_test_fs00",
             vs, strlen(vs), fs, strlen(fs),
-            "tv_main", tmpdir.UTF8String,
+            "tv_main", "tf_main", tmpdir.UTF8String,
             name, sizeof name, err, sizeof err);
         CHECK(rc == 0, "首次建归档 rc=%d err=%s", rc, err);
         if (rc != 0) { printf("  ⚠ 首次建归档失败，跳过查中子项\n"); return; }

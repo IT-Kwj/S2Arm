@@ -517,6 +517,7 @@
 文件	graphics/tools/direct/dsh/batch/MetalBackend.cs
 文件	graphics/tools/direct/dsh/batch/PkgRead.cs
 文件	graphics/tools/direct/dsh/batch/Program.cs
+文件	graphics/tools/direct/dsh/batch/Stall.cs
 文件	graphics/tools/direct/dsh/batch/Store.cs
 文件	graphics/tools/direct/dsh/batch/Unity.cs
 文件	graphics/tools/direct/dsh/batch/dsh_batch.csproj
