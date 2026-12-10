@@ -73,7 +73,7 @@ void s2a_onphone_build_base_pipeline_end(void);
 int s2a_onphone_build_warm_pair(const char *out_dir, char *err, size_t err_cap);
 
 // 装完后台编基础管线（实现处注释详述）：pdir = 装进游戏库的 pipelines.ios<版本>，seed_dir = <各款文档>/wire/<程序号>（可 NULL）。
-//   按 pdir/.bg/plan.tsv 逐对编，已有输出跳过（可续）；走完一遍写 pdir/bg_stats.json、删 .bg/。summary 收一行结论。
+//   按 pdir/.bg/plan.tsv 逐对编（按片元源码分单元、多路并行，每路一个编译器；S2A_BG_LANES 可指定路数），已有输出跳过（可续）；走完一遍写 pdir/bg_stats.json、删 .bg/。summary 收一行结论。
 //   返回 0 = 走完；1 = 没有清单（已编完或这款不需要）；2 = 清单读不出；3 = 已有一份在跑。调用须在后台线程
 int s2a_onphone_pipelines_bg_run(const char *pdir, const char *seed_dir, char *summary, size_t cap);
 

@@ -12,6 +12,7 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdatomic.h>
+#include <os/lock.h>
 #include <pthread.h>
 #include <mach/mach.h>
 #if TARGET_OS_IPHONE
@@ -214,20 +215,28 @@ static NSData *lzfse_compress(NSData *src) {
     return out;
 }
 
-// 片元库单槽缓存（build_pipeline_pair 用；调用串行：Python 编排逐对顺序调，预热对在其后）
-static unsigned char g_fs_sha[CC_SHA256_DIGEST_LENGTH];
-static id<MTLLibrary> g_fs_lib;
+// 一路编基础管线的状态（12-09：装完后台编按路数并行，每路一个）：
+//   编译器 + CaptureBinaries 序列化器每路建一次、逐对复用——serializeAsArchiveAndFlushToURL 落盘后清空已收的管线（Mac 实测：同一编译器 flush 后再建的那份
+//   与新编译器单独建的同大小，不 flush 连建两条是两倍），原先每对新建一个编译器；建管线成了但落盘没成时这一路的编译器作废重建，免得下一对的归档带上它。
+//   片元库单槽缓存（片元源码相同的对连着编，一段批库源码只编一次）
+// 字段 cc / ser 是 MTL4Compiler / MTL4PipelineDataSetSerializer（26 起才有）：不写类型，免得整个类要标可用版本
+@interface S2ABpLane : NSObject { @public id cc, ser; id<MTLLibrary> fsLib; unsigned char fsSha[CC_SHA256_DIGEST_LENGTH]; }
+@end
+@implementation S2ABpLane
+@end
+static S2ABpLane *g_lane0;   // 出包里逐对调（s2a_onphone_build_base_pipeline，调用串行）与预热对用的那一路
 
 // 顶点库缓存（12-09）：原先每对都从源码现编顶点库，同一支顶点配多少个片元就编多少遍；按源码 sha256 留至多 VS_CACHE_MAX 份，满了清空重来
-//   （片元单槽缓存已证明库可跨 MTL4Compiler 复用、归档只收管线二进制）。调用串行，同片元缓存
+//   （库可跨 MTL4Compiler 复用、归档只收管线二进制）。各路共用，锁只护字典，编译在锁外（两路同时缺同一份各编各的，后到的覆盖，结果相同）
 #define VS_CACHE_MAX 256
 static NSMutableDictionary<NSData *, id<MTLLibrary>> *g_vs_libs;
+static os_unfair_lock g_vs_mu = OS_UNFAIR_LOCK_INIT;
 
-void s2a_onphone_build_base_pipeline_end(void) { g_fs_lib = nil; g_vs_libs = nil; }
+void s2a_onphone_build_base_pipeline_end(void) { g_lane0 = nil; os_unfair_lock_lock(&g_vs_mu); g_vs_libs = nil; os_unfair_lock_unlock(&g_vs_mu); }
 
 // 拉取式顶点 MSL 加上固定 top-level 拉取头（生成 _bp 壳的替身：这里直接以编译入口的
 // 名字重建函数，不依赖拉取库容器——MSL 里 main0/main0_d 已是翻译器出的拉取入口）
-static int build_pipeline_pair(
+static int build_pipeline_pair(S2ABpLane *L,
     const char *vs_key, const char *fs_key,
     const char *vs_msl, size_t vs_msl_len,
     const char *fs_msl, size_t fs_msl_len,
@@ -238,23 +247,28 @@ static int build_pipeline_pair(
     if (@available(macOS 26.0, iOS 26.0, *)) {
         id<MTLDevice> dev = get_device();
         if (!dev) { snprintf(err, err_cap, "无 Metal 设备"); return 1; }
-        // 两个源码编成 Metal 4 库（MTL4Compiler 挂 CaptureBinaries 序列化器）
-        MTL4PipelineDataSetSerializerDescriptor *sdsc = [MTL4PipelineDataSetSerializerDescriptor new];
-        sdsc.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
-        id<MTL4PipelineDataSetSerializer> ser = [dev newPipelineDataSetSerializerWithDescriptor:sdsc];
-        MTL4CompilerDescriptor *cdsc = [MTL4CompilerDescriptor new];
-        cdsc.pipelineDataSetSerializer = ser;
+        // 这一路的 MTL4Compiler（挂 CaptureBinaries 序列化器）：第一次用或上一对作废后建
         NSError *e = nil;
-        id<MTL4Compiler> cc = [dev newCompilerWithDescriptor:cdsc error:&e];
-        if (!cc) {
-            snprintf(err, err_cap, "建 MTL4Compiler 失败：%s", e.localizedDescription.UTF8String ?: "?");
-            return 1;
+        if (!L->cc) {
+            MTL4PipelineDataSetSerializerDescriptor *sdsc = [MTL4PipelineDataSetSerializerDescriptor new];
+            sdsc.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
+            L->ser = [dev newPipelineDataSetSerializerWithDescriptor:sdsc];
+            MTL4CompilerDescriptor *cdsc = [MTL4CompilerDescriptor new];
+            cdsc.pipelineDataSetSerializer = L->ser;
+            L->cc = [dev newCompilerWithDescriptor:cdsc error:&e];
+            if (!L->cc) {
+                snprintf(err, err_cap, "建 MTL4Compiler 失败：%s", e.localizedDescription.UTF8String ?: "?");
+                return 1;
+            }
         }
+        id<MTL4Compiler> cc = L->cc; id<MTL4PipelineDataSetSerializer> ser = L->ser;
         unsigned char vsha[CC_SHA256_DIGEST_LENGTH];
         CC_SHA256(vs_msl, (CC_LONG)vs_msl_len, vsha);
         NSData *vk = [NSData dataWithBytes:vsha length:sizeof vsha];
+        os_unfair_lock_lock(&g_vs_mu);
         if (!g_vs_libs) g_vs_libs = [NSMutableDictionary dictionary];
         id<MTLLibrary> vlib = g_vs_libs[vk];
+        os_unfair_lock_unlock(&g_vs_mu);
         if (!vlib) {
             MTL4LibraryDescriptor *vld = [MTL4LibraryDescriptor new];
             vld.source = [[NSString alloc] initWithBytes:vs_msl length:vs_msl_len encoding:NSUTF8StringEncoding];
@@ -267,17 +281,20 @@ static int build_pipeline_pair(
                          e.localizedDescription.UTF8String ?: "?");
                 return 1;
             }
+            os_unfair_lock_lock(&g_vs_mu);
+            if (!g_vs_libs) g_vs_libs = [NSMutableDictionary dictionary];
             if (g_vs_libs.count >= VS_CACHE_MAX) [g_vs_libs removeAllObjects];
             g_vs_libs[vk] = vlib;
+            os_unfair_lock_unlock(&g_vs_mu);
         }
         // 片元库按源码 sha256 单槽缓存：一段批库源码被批里上百个键共用、整段几百 KB，逐对重编是同一份活；
         //   调用方（shader_build.py）按片元源码排好序，换源码时先放掉旧库再编新的，同一时刻只留一份
         unsigned char fsha[CC_SHA256_DIGEST_LENGTH];
         CC_SHA256(fs_msl, (CC_LONG)fs_msl_len, fsha);
         id<MTLLibrary> flib = nil;
-        if (g_fs_lib && !memcmp(fsha, g_fs_sha, sizeof fsha)) flib = g_fs_lib;
+        if (L->fsLib && !memcmp(fsha, L->fsSha, sizeof fsha)) flib = L->fsLib;
         else {
-            g_fs_lib = nil;
+            L->fsLib = nil;
             MTL4LibraryDescriptor *fld = [MTL4LibraryDescriptor new];
             fld.source = [[NSString alloc] initWithBytes:fs_msl length:fs_msl_len encoding:NSUTF8StringEncoding];
             fld.options = [MTLCompileOptions new];
@@ -289,8 +306,8 @@ static int build_pipeline_pair(
                          e.localizedDescription.UTF8String ?: "?");
                 return 1;
             }
-            g_fs_lib = flib;
-            memcpy(g_fs_sha, fsha, sizeof fsha);
+            L->fsLib = flib;
+            memcpy(L->fsSha, fsha, sizeof fsha);
         }
         // 函数描述符（照探针 fdesc4）
         // 拉取入口的真名：批库（12-09 起 _bp 按批合编）里是 s<顶点键前 16 位>_<入口>，逐键编 / 旧包就是入口本名（同设备 nvn_hybrid.inc pull_fn）；
@@ -341,6 +358,7 @@ static int build_pipeline_pair(
         if (!obj) {
             snprintf(err, err_cap, "MTL4 建管线失败（%s+%s）：%s", vs_key, fs_key,
                      e.localizedDescription.UTF8String ?: "?");
+            L->cc = nil; L->ser = nil;   // 序列化器里可能留了半截：这一路换新的
             return 1;
         }
         // 归档落盘
@@ -351,6 +369,7 @@ static int build_pipeline_pair(
         BOOL ok = [ser serializeAsArchiveAndFlushToURL:[NSURL fileURLWithPath:raw] error:&e];
         if (!ok) {
             snprintf(err, err_cap, "归档落盘失败：%s", e.localizedDescription.UTF8String ?: "?");
+            L->cc = nil; L->ser = nil;   // 没 flush 掉这一条：换新的，免得下一对的归档带上它
             return 1;
         }
         // lzfse 压缩
@@ -386,7 +405,8 @@ int s2a_onphone_build_base_pipeline(
     char ebuf[1024];
     int rc;
     @autoreleasepool {   // ctypes 从 Python 线程调，那里没有自动释放池：每对的临时对象（归档读回字节等）当场放掉，上万对不累积
-        rc = build_pipeline_pair(vs_key, fs_key, vs_msl, vs_msl_len, fs_msl, fs_msl_len,
+        if (!g_lane0) g_lane0 = [S2ABpLane new];
+        rc = build_pipeline_pair(g_lane0, vs_key, fs_key, vs_msl, vs_msl_len, fs_msl, fs_msl_len,
                                  pull_entry, (fs_entry && *fs_entry) ? fs_entry : "main0",
                                  out_dir, out_name_buf, out_name_cap,
                                  ebuf, sizeof ebuf);
@@ -430,7 +450,7 @@ int s2a_onphone_build_warm_pair(const char *out_dir, char *err, size_t err_cap) 
     // 管线归档（C 路）：文件名 s2a_warm.mtl4archive.lzfse
     char name[256];
     char obuf[1024];
-    int prc = build_pipeline_pair(
+    int prc = build_pipeline_pair([S2ABpLane new],
         "s2a_warm_v", "s2a_warm_f",
         WARM_SRC_V, sizeof(WARM_SRC_V) - 1,
         WARM_SRC_F, sizeof(WARM_SRC_F) - 1,
@@ -501,42 +521,61 @@ static int bg_run_locked(const char *pdir, const char *seed_dir, char *summary, 
             [([seed containsObject:[NSString stringWithFormat:@"%@\t%@", c[0], c[1]].uppercaseString] ? first : rest) addObject:c];
         NSUInteger nseed = first.count; [first addObjectsFromArray:rest];
         NSString *src = [bg stringByAppendingPathComponent:@"src"];
-        size_t ok = 0, have = 0, fail = 0, nosrc = 0; char first_err[400] = "";
-        NSString *fh_cur = nil; NSData *fs_cur = nil;
+        __block _Atomic(size_t) ok = 0, have = 0, fail = 0, nosrc = 0, done = 0; char first_err[400] = "", *fe = first_err;
+        // 按路数并行（12-09）：清单按片元源码切成连续的「单元」（同一段片元源码的对连着，一路里单槽片元缓存只编一次），各路按序领单元——种子对排在清单前面，所以先被领走。
+        //   每路一个编译器（S2ABpLane），顶点库缓存各路共用。路数 = 核数一半、至多 4（编译在系统编译服务进程里跑；后台编可能与游戏同时，不吃满）；S2A_BG_LANES 可指定
+        NSMutableArray<NSValue *> *units = [NSMutableArray array];
+        for (NSUInteger i = 0; i < first.count;) {
+            NSUInteger j = i + 1; while (j < first.count && [first[j][5] isEqualToString:first[i][5]]) j++;
+            [units addObject:[NSValue valueWithRange:NSMakeRange(i, j - i)]]; i = j;
+        }
+        long lanes = (long)NSProcessInfo.processInfo.activeProcessorCount / 2; if (lanes > 4) lanes = 4;
+        const char *le = getenv("S2A_BG_LANES"); if (le && atol(le) > 0) lanes = atol(le);
+        if (lanes < 1) lanes = 1; if ((NSUInteger)lanes > units.count) lanes = units.count ? (long)units.count : 1;
         // 进度行（只回界面不写进度文件的步骤，卡死和在走分不清）：<pdir>/bg_progress.tsv，出包进度同一协议「时刻\t阶段\t已完成\t总数」，
         //   开头 0、每过 1% 或 5 秒一行、末行满数；走完留着（诊断 / 判官读）
-        FILE *pf = fopen([P stringByAppendingPathComponent:@"bg_progress.tsv"].fileSystemRepresentation, "w");
-        size_t done = 0, step = first.count / 100 ? first.count / 100 : 1; time_t last = 0;
-#define BG_PROG() do { if (pf) { fprintf(pf, "%lld\t装完后台编·基础管线\t%zu\t%zu\n", (long long)time(NULL), done, (size_t)first.count); fflush(pf); last = time(NULL); } } while (0)
-        BG_PROG();
-        for (NSArray<NSString *> *c in first) {
-            done++;
-            if (done == first.count || done % step == 0 || time(NULL) - last >= 5) { if (done < first.count) BG_PROG(); }
-            @autoreleasepool {
-                NSString *out = [P stringByAppendingPathComponent:[hybrid_pkg_name(c[0], c[1], c[2]) stringByAppendingString:@".mtl4archive.lzfse"]];
-                if ([NSFileManager.defaultManager fileExistsAtPath:out]) { have++; continue; }
-                NSData *vs = [NSData dataWithContentsOfFile:[src stringByAppendingPathComponent:[c[4] stringByAppendingString:@".metal"]]];
-                if (![fh_cur isEqualToString:c[5]]) { fh_cur = c[5]; fs_cur = [NSData dataWithContentsOfFile:[src stringByAppendingPathComponent:[c[5] stringByAppendingString:@".metal"]]]; }
-                if (!vs || !fs_cur) { nosrc++; continue; }
-                char name[256], e[1024];
-                int r = build_pipeline_pair(c[0].UTF8String, c[1].UTF8String, vs.bytes, vs.length, fs_cur.bytes, fs_cur.length,
-                                            c[2].UTF8String, c[3].length ? c[3].UTF8String : "main0", pdir, name, sizeof name, e, sizeof e);
-                if (r == 0) ok++;
-                else { fail++; if (!first_err[0]) snprintf(first_err, sizeof first_err, "%s+%s：%.300s", c[0].UTF8String, c[1].UTF8String, e); }
+        __block FILE *pf = fopen([P stringByAppendingPathComponent:@"bg_progress.tsv"].fileSystemRepresentation, "w");
+        size_t step = first.count / 100 ? first.count / 100 : 1; __block time_t last = 0; __block os_unfair_lock pmu = OS_UNFAIR_LOCK_INIT;
+        void (^prog)(size_t) = ^(size_t d) { if (pf) { fprintf(pf, "%lld\t装完后台编·基础管线\t%zu\t%zu\n", (long long)time(NULL), d, (size_t)first.count); fflush(pf); last = time(NULL); } };
+        prog(0);
+        __block _Atomic(NSUInteger) next = 0;
+        dispatch_apply((size_t)lanes, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t lane) {
+            (void)lane; S2ABpLane *L = [S2ABpLane new];
+            for (NSUInteger u; (u = atomic_fetch_add(&next, 1)) < units.count;) {
+                NSRange r = units[u].rangeValue; NSData *fs = nil;
+                for (NSUInteger i = r.location; i < NSMaxRange(r); i++) {
+                    NSArray<NSString *> *c = first[i];
+                    size_t d = atomic_fetch_add(&done, 1) + 1;
+                    if (d % step == 0 || time(NULL) - last >= 5) { os_unfair_lock_lock(&pmu); if (d < first.count) prog(d); os_unfair_lock_unlock(&pmu); }
+                    @autoreleasepool {
+                        NSString *out = [P stringByAppendingPathComponent:[hybrid_pkg_name(c[0], c[1], c[2]) stringByAppendingString:@".mtl4archive.lzfse"]];
+                        if ([NSFileManager.defaultManager fileExistsAtPath:out]) { atomic_fetch_add(&have, 1); continue; }
+                        NSData *vs = [NSData dataWithContentsOfFile:[src stringByAppendingPathComponent:[c[4] stringByAppendingString:@".metal"]]];
+                        if (!fs) fs = [NSData dataWithContentsOfFile:[src stringByAppendingPathComponent:[c[5] stringByAppendingString:@".metal"]]];
+                        if (!vs || !fs) { atomic_fetch_add(&nosrc, 1); continue; }
+                        char name[256], e[1024];
+                        int rc = build_pipeline_pair(L, c[0].UTF8String, c[1].UTF8String, vs.bytes, vs.length, fs.bytes, fs.length,
+                                                     c[2].UTF8String, c[3].length ? c[3].UTF8String : "main0", pdir, name, sizeof name, e, sizeof e);
+                        if (rc == 0) atomic_fetch_add(&ok, 1);
+                        else {
+                            atomic_fetch_add(&fail, 1);
+                            os_unfair_lock_lock(&pmu); if (!fe[0]) snprintf(fe, sizeof first_err, "%s+%s：%.300s", c[0].UTF8String, c[1].UTF8String, e); os_unfair_lock_unlock(&pmu);
+                        }
+                    }
+                }
             }
-        }
-        g_fs_lib = nil; g_vs_libs = nil;
-        BG_PROG();
-#undef BG_PROG
+        });
+        os_unfair_lock_lock(&g_vs_mu); g_vs_libs = nil; os_unfair_lock_unlock(&g_vs_mu);
+        prog(first.count);
         if (pf) fclose(pf);
         double secs = CFAbsoluteTimeGetCurrent() - t0;
         // 走完一遍：统计落盘（判官 / 诊断读），删 .bg/（编不成 / 缺源码的对留给运行时首遇后台现建，不无限重试）
-        NSDictionary *st = @{@"n": @(first.count), @"seed_first": @(nseed), @"built": @(ok), @"had": @(have), @"fail": @(fail), @"nosrc": @(nosrc),
-                             @"secs": @(secs), @"at": @((long long)time(NULL)), @"first_err": @(first_err)};
+        NSDictionary *st = @{@"n": @(first.count), @"seed_first": @(nseed), @"built": @((size_t)ok), @"had": @((size_t)have), @"fail": @((size_t)fail), @"nosrc": @((size_t)nosrc),
+                             @"secs": @(secs), @"lanes": @(lanes), @"at": @((long long)time(NULL)), @"first_err": @(first_err)};
         [[NSJSONSerialization dataWithJSONObject:st options:0 error:nil] writeToFile:[P stringByAppendingPathComponent:@"bg_stats.json"] atomically:YES];
         [NSFileManager.defaultManager removeItemAtPath:bg error:nil];
-        if (summary) snprintf(summary, cap, "后台基础管线：清单 %zu 对（种子在前 %zu 对），编成 %zu、已有 %zu、编不成 %zu、缺源码 %zu；用时 %.1f 秒%s%s",
-                              (size_t)first.count, (size_t)nseed, ok, have, fail, nosrc, secs, first_err[0] ? "；首条报错 " : "", first_err);
+        if (summary) snprintf(summary, cap, "后台基础管线：清单 %zu 对（种子在前 %zu 对），编成 %zu、已有 %zu、编不成 %zu、缺源码 %zu；%ld 路、用时 %.1f 秒%s%s",
+                              (size_t)first.count, (size_t)nseed, (size_t)ok, (size_t)have, (size_t)fail, (size_t)nosrc, lanes, secs, first_err[0] ? "；首条报错 " : "", first_err);
         SLOG("%{public}s", summary ? summary : "pipelines bg done");
     }
     return 0;
