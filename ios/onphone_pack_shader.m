@@ -537,14 +537,18 @@ static int bg_run_locked(const char *pdir, const char *seed_dir, int (*yield)(vo
         __block _Atomic(size_t) ok = 0, have = 0, fail = 0, nosrc = 0, done = 0; __block _Atomic(int) stop = 0, swapped = 0; char first_err[400] = "", *fe = first_err;
         // 按路数并行（12-09）：清单按片元源码切成连续的「单元」（同一段片元源码的对连着，一路里单槽片元缓存只编一次），各路按序领单元——种子对排在清单前面，所以先被领走。
         //   每路一个编译器（S2ABpLane），顶点库缓存各路共用。路数 = 核数一半、至多 4（编译在系统编译服务进程里跑；后台编可能与游戏同时，不吃满）；S2A_BG_LANES 可指定
-        NSMutableArray<NSValue *> *units = [NSMutableArray array];
-        for (NSUInteger i = 0; i < first.count;) {
-            NSUInteger j = i + 1; while (j < first.count && [first[j][5] isEqualToString:first[i][5]]) j++;
-            [units addObject:[NSValue valueWithRange:NSMakeRange(i, j - i)]]; i = j;
-        }
+        //   单元另设大小上限（每路约 8 个单元）：单阶段程序的款（每个顶点着色器配同一个覆盖片元，graphics 侧 SeparablePairs）整张清单只有一种片元源码，
+        //   只按片元切 = 1 个单元 = 只开 1 路（12-09 真机冷态 4021 对 1 路 2031 秒）。切开的代价是每段在领它的那路多编一次同一个片元
         long lanes = (long)NSProcessInfo.processInfo.activeProcessorCount / 2; if (lanes > 4) lanes = 4;
         const char *le = getenv("S2A_BG_LANES"); if (le && atol(le) > 0) lanes = atol(le);
-        if (lanes < 1) lanes = 1; if ((NSUInteger)lanes > units.count) lanes = units.count ? (long)units.count : 1;
+        if (lanes < 1) lanes = 1;
+        NSUInteger umax = (first.count + (NSUInteger)lanes * 8 - 1) / ((NSUInteger)lanes * 8); if (umax < 1) umax = 1;
+        NSMutableArray<NSValue *> *units = [NSMutableArray array];
+        for (NSUInteger i = 0; i < first.count;) {
+            NSUInteger j = i + 1; while (j < first.count && j - i < umax && [first[j][5] isEqualToString:first[i][5]]) j++;
+            [units addObject:[NSValue valueWithRange:NSMakeRange(i, j - i)]]; i = j;
+        }
+        if ((NSUInteger)lanes > units.count) lanes = units.count ? (long)units.count : 1;
         // 进度行（只回界面不写进度文件的步骤，卡死和在走分不清）：<pdir>/bg_progress.tsv，出包进度同一协议「时刻\t阶段\t已完成\t总数」，
         //   开头 0、每过 1% 或 5 秒一行、末行满数；走完留着（诊断 / 判官读）
         int pfdw = openat(pfd, "bg_progress.tsv", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
