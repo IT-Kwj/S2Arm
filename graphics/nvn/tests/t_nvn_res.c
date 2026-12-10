@@ -266,6 +266,94 @@ static void t_res_tex_unarmed(void) {
     }
 }
 
+// 每笔 resolve 的地址换算 / 序号查存储备忘（C 波方案 2）：
+//   别名：64 格直接映射，键 = 地址 + 长度 + 别名表代际 + 发布副本指针；同笔第二次命中、换长度 miss、换物理段 miss、池销毁 miss。
+//   序号：64 格直接映射，键 = 序号 + g_ser_gen；同序号第二次命中、删除后同序号重建 miss。
+static int g_memo_window_probe = -1;
+static void memo_pub_window(void) {   // alias_pub 换了副本、还没推进代际的那一刻（持 g_bmu，只许读原子量与线程局部的备忘）
+    g_memo_window_probe = rp_alias_memo_probe(0x7100000000ull + 0x100, 0x40);
+}
+static void t_res_resolve_memos(void) {
+    extern void rp_buf_reset(void);
+    extern int rp_buf_alias_set(uint64_t, uint64_t, uint64_t);
+    extern void (*rp_alias_pub_hook)(void);
+    rp_buf_reset();
+    res_fresh();
+    static _Alignas(4096) uint8_t amem[0x10000];
+    nvn_be_pool_add(amem, sizeof amem);
+    const uint64_t phys = (uint64_t)(uintptr_t)amem, virt = 0x7100000000ull;
+    CHECK(rp_buf_alias_set(virt, 0x8000, phys));
+    rp_alias_memo_test_reset();
+    uint64_t h0 = 0, l0 = 0, h1 = 0, l1 = 0;
+    CHECK(rp_alias_test_resolve(virt + 0x100, 0x40) == phys + 0x100);
+    rp_alias_memo_stats(&h0, &l0);
+    CHECK(h0 == 0 && l0 == 1);
+    CHECK(rp_alias_test_resolve(virt + 0x100, 0x40) == phys + 0x100);
+    rp_alias_memo_stats(&h1, &l1);
+    CHECK(h1 == h0 + 1 && l1 == l0 + 1);
+    CHECK(rp_alias_memo_probe(virt + 0x100, 0x40) == 1);
+    // 别名表变：同一虚拟地址换到另一段物理地址，代际推进，旧条目不得命中
+    const uint64_t hz = h1, lz = l1;
+    // 发布窗口：alias_pub 先把新副本换上去、再推进代际。两步之间表已经变了而代际还没动，
+    //   只比代际的实现在这里会拿旧条目答 phys + 0x100（写到已被换掉的物理段），所以钩子此刻 probe 必须是 0。
+    g_memo_window_probe = -1;
+    rp_alias_pub_hook = memo_pub_window;
+    CHECK(rp_buf_alias_set(virt, 0x8000, phys + 0x4000));
+    rp_alias_pub_hook = NULL;
+    CHECK(g_memo_window_probe == 0);   // 先确认钩子跑过（不是 -1），再核窗口里不命中
+    CHECK(rp_alias_test_resolve(virt + 0x100, 0x40) == phys + 0x4100);
+    rp_alias_memo_stats(&h1, &l1);
+    CHECK(h1 == hz && l1 == lz + 1);
+    // 同一地址换长度、且哈希撞回同一格：前置不得命中（结果仍由原路给出）
+    CHECK(rp_alias_test_resolve(virt + 0x100, 0x87) == phys + 0x4100);
+    rp_alias_memo_stats(&h1, &l1);
+    CHECK(h1 == hz && l1 == lz + 2);
+    // 池销毁：别名撤掉，这个虚拟地址回到身份映射；表空时走一次 load 快路径，旧条目不得命中
+    nvn_be_pool_del(amem);
+    CHECK(rp_alias_test_resolve(virt + 0x100, 0x40) == virt + 0x100);
+    CHECK(rp_alias_memo_probe(virt + 0x100, 0x40) == 0);
+    // 同址重新登记 + 重新映射：代际继续推进，旧条目仍不得命中
+    nvn_be_pool_add(amem, sizeof amem);
+    CHECK(rp_buf_alias_set(virt, 0x8000, phys));
+    CHECK(rp_alias_test_resolve(virt + 0x100, 0x40) == phys + 0x100);
+    rp_alias_memo_stats(&h1, &l1);
+    CHECK(h1 == hz && l1 == lz + 3);
+    nvn_be_pool_del(amem);
+
+    tex_t t = mk_tex(5000, 0x1000, NVN_FORMAT_RGBA8, 8, 8, 1, 0);
+    nvn_be_reg_tex(3, &t, NULL);
+    nvn_be_sub_begin(); rp_view_pin_begin();
+    CHECK(rp_view_by_id(3, &g_fake_cmd, NULL));   // 首建：by_serial_fast 查不到，备忘不记 miss
+    rp_serial_memo_test_reset();
+    CHECK(rp_view_by_id(3, &g_fake_cmd, NULL));   // 第二次：哈希表查一次并回填
+    uint64_t sh0 = 0, sl0 = 0, sh1 = 0, sl1 = 0;
+    rp_serial_memo_stats(&sh0, &sl0);
+    CHECK(sh0 == 0 && sl0 == 1);
+    CHECK(rp_view_by_id(3, &g_fake_cmd, NULL));   // 第三次：备忘命中
+    rp_serial_memo_stats(&sh1, &sl1);
+    CHECK(sh1 == sh0 + 1 && sl1 == sl0 + 1);
+    CHECK(rp_serial_memo_probe(t.serial) == 1);
+    rp_view_pin_end(); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    // 删除后同序号重建：g_ser_gen 推进，旧 rp_tex * 一律不得复用
+    nvn_be_tex_release(&t);
+    CHECK(rp_serial_test_resolve(t.serial) == NULL);   // 备忘本身也不得把旧指针当命中
+    CHECK(rp_serial_memo_probe(t.serial) == 0);
+    nvn_be_reg_tex(3, &t, NULL);
+    rp_serial_memo_test_reset();
+    nvn_be_sub_begin(); rp_view_pin_begin();
+    CHECK(rp_view_by_id(3, &g_fake_cmd, NULL));   // 首建新存储：查不到，备忘不记
+    CHECK(rp_view_by_id(3, &g_fake_cmd, NULL));   // 再查：哈希表查一次并回填
+    rp_serial_memo_stats(&sh1, &sl1);
+    CHECK(sh1 == 0 && sl1 == 2);                  // 删除后同序号重建没有沿用旧条目
+    CHECK(rp_serial_memo_probe(t.serial) == 1);
+    CHECK(rp_view_by_id(3, &g_fake_cmd, NULL));   // 第三次：新条目命中
+    rp_serial_memo_stats(&sh1, &sl1);
+    CHECK(sh1 == 1 && sl1 == 3);
+    rp_view_pin_end(); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    nvn_be_tex_release(&t);
+    rp_buf_reset();
+}
+
 // ---------- ② B1 整组沿用 + B3 驱动段按内容命中（rp_draw.c）----------
 // 连续四笔同一程序、同一 base_instance：
 //   ① 首次：三个阶段各发一次绑定（完整构造）；
@@ -1122,6 +1210,7 @@ int main(int argc, char **argv) {
     for (int mode = -1; mode <= 1; mode++) bc_auto_workload(mode);
     t_res_tex_epoch_unrelated();
     t_res_tex_unarmed();
+    t_res_resolve_memos();
     t_linear_unarmed_retry();
     t_res_bind_fast();
     t_res_drv0_binst();
