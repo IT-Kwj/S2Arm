@@ -97,8 +97,8 @@ repo=$out/tree; tiers_json="$repo/android/tests/vk/profiles/s2a_sim_tiers.json"
 if [ -n "${CCACHE_BASEDIR:-}" ] && [ "$CCACHE_BASEDIR" = "$src_repo" ]; then
     . "$repo/tools/cc_cache.sh"; s2a_ccache_on "$repo"
 fi
-if [ -n "$SIM_TREE_REV" ]; then echo "独立检出：$repo（${SIM_TREE_REV:0:12}$([ "$SIM_TREE_REV" = "$(git -C "$src_repo" rev-parse HEAD)" ] || echo '，含未提交改动')）"
-else echo "独立目录：$repo（$src_repo 不是 git 检出，整树拷贝、不含 build/）"; fi
+if [ -n "$SIM_TREE_REV" ]; then echo "独立检出：${repo}（${SIM_TREE_REV:0:12}$([ "$SIM_TREE_REV" = "$(git -C "$src_repo" rev-parse HEAD)" ] || echo '，含未提交改动')）"
+else echo "独立目录：${repo}（${src_repo} 不是 git 检出，整树拷贝、不含 build/）"; fi
 prof_dir=$out/profiles
 mkdir -p "$prof_dir"
 # 手写档只列要藏的格式；格式表其余部分按宿主 lavapipe 自己的补全（见 sim_profile.py）。
