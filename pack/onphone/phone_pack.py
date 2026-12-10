@@ -40,8 +40,11 @@ class Cancelled(Exception):
 def phone_run_root():
     """运行根（S2A_RUN_ROOT：直连缓存、管线种子等按它落盘，缺省 ~/.s2arm/run）在手机上改到 <HOME>/Library/Caches/S2Arm/run：
     iOS 的 HOME 是 App 数据目录根，根下不让建目录（.s2arm 报 Operation not permitted），能写的是 Library / Documents / tmp。
-    外面显式给了就不动。要在导入 driver 之前调：有的模块导入时就按它算好路径。"""
-    os.environ.setdefault("S2A_RUN_ROOT", os.path.join(os.path.expanduser("~"), "Library", "Caches", "S2Arm", "run"))
+    外面显式给了就不动；给的是相对路径就按 HOME 展开（真机验收经 devicectl 起 App 时只知道容器里的相对位置：数据容器的绝对路径
+    换壳会变、外面拿不到，tests/真机契约.md §1）。要在导入 driver 之前调：有的模块导入时就按它算好路径。"""
+    home = os.path.expanduser("~")
+    r = os.environ.get("S2A_RUN_ROOT")
+    os.environ["S2A_RUN_ROOT"] = os.path.join(home, r) if r else os.path.join(home, "Library", "Caches", "S2Arm", "run")
 
 
 def main():
