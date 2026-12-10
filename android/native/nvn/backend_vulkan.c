@@ -707,13 +707,19 @@ struct report_probe {
 };
 
 enum { POOL_VIEW_BUCKETS = 4096 };
+enum bcdec_state { BCDEC_IDLE, BCDEC_RUNNING, BCDEC_READY, BCDEC_FAILED };
 
 struct nvn_gpu_vk {
     struct s2a_vk_device *dev;
     PFN_vkGetImageMemoryRequirements2 image_requirements2;
     int dedicated_rt_alloc;
     int rp_dep_narrow;
-    struct nvn_vk_bcdec *bc;
+    struct nvn_vk_bcdec *bc;   // READY 后只读，随会话销毁
+    enum bcdec_state bc_state;
+    int bc_stopping;
+    char bc_why[192];
+    pthread_t bc_worker;
+    int bc_worker_started;
     int bc_time_on;
     uint32_t bc_time_bits;
     VkDevice d;
@@ -988,7 +994,7 @@ static char g_plc_dir[480];                  // 落盘目录副本；空 = 不�
 static uint8_t g_plc_uuid[VK_UUID_SIZE];     // 设备 + 驱动的管线缓存标识（文件名里带它，换驱动不互读）
 static size_t g_plc_loaded;                  // 开会话时读到并交给驱动的字节数（0 = 没读到）
 static uint64_t g_plc_rejected;              // 本会话里旧文件读不出 / 驱动不收、被丢掉的次数
-static uint64_t g_plc_made;                  // 本会话经缓存建出的管线条数（图形 + 计算 + 清屏）
+static uint64_t g_plc_made;                  // 本会话经缓存建出的管线条数（含后端辅助管线）
 // ---- 局中补写的状态。触发：g_plc_made 比上次保存时多 ≥ N 条（nvk_plc_new，缺省 64），且头一次距开会话 ≥ F 毫秒（nvk_plc_first_ms，10000）、
 // 之后距上次保存 ≥ E 毫秒（nvk_plc_every_ms，30000）；取到的数据大小与上次保存（或开局读入）的一致就不写。
 // 局中仍由触发者取第一份数据。写盘中新增的代际由同一个后台线程补写，直到确认最新快照。
@@ -1014,6 +1020,8 @@ static uint64_t g_plc_miss_logged;           // 本会话已输出的首用未�
 static uint64_t g_plcw_started, g_plcw_ok, g_plcw_fail, g_plcw_same;   // 读数（进程累计，不随会话清零）：交给后台写的次数 / 成功 / 失败 / 与上次一致没写
 static uint64_t g_plcw_get_ns;   // 触发线程上「查大小 + 取数据 + 拷字节」的累计纳秒（后台写盘不算；长帧归因读它）
 static pthread_mutex_t g_submit_mu = PTHREAD_MUTEX_INITIALIZER; // 提交串行化：校验 signal、vkQueueSubmit、入队
+static pthread_mutex_t g_bc_mu = PTHREAD_MUTEX_INITIALIZER;  // 只护解码器状态的发布与关闭
+static pthread_cond_t g_bc_cv;
 static pthread_cond_t g_cv;
 static int g_cv_ready;
 static _Thread_local int g_in_callback;   // [回调] 线程：只许调 [任意] 函数
@@ -3678,6 +3686,78 @@ static int plc_close(uint64_t deadline) {
     return 1;
 }
 
+// 缓存的宿主访问由驱动同步（见 plc_open）。辅助管线只计代际，避免在启动或持其他锁时触发取数。
+static VkResult plc_create_aux_compute(const VkComputePipelineCreateInfo *info, VkPipeline *pipe) {
+    VkPipelineCache cache = g_plc;
+    VkResult result = vkCreateComputePipelines(g.d, cache, 1, info, NULL, pipe);
+    if (result == VK_SUCCESS && cache)
+        __atomic_add_fetch(&g_plc_made, 1, __ATOMIC_RELEASE);
+    return result;
+}
+
+static void bcdec_build(int background) {
+    struct nvn_vk_bcdec *bc = NULL;
+    char why[sizeof g.bc_why] = {0};
+    const VkPipelineCache cache = g_plc;
+    const uint64_t start = background ? now_ns() : 0;
+    const int ready = nvn_vk_bcdec_create_cached(g.dev, cache, &bc, why, sizeof why) == 0;
+    if (ready) {
+        nvn_vk_bcdec_set_suballoc(bc, bc_sub_alloc, bc_sub_free);
+        if (cache) __atomic_add_fetch(&g_plc_made, NVN_VK_BCDEC_VARIANTS, __ATOMIC_RELEASE);
+    }
+    if (background) {
+        char line[160];
+        snprintf(line, sizeof line, "BC 解码预热：%s，管线=%d，耗时=%.1f ms，带缓存=%d",
+                 ready ? "完成" : "失败", ready ? NVN_VK_BCDEC_VARIANTS : 0, plc_ms(start, now_ns()), cache != VK_NULL_HANDLE);
+        nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);
+    }
+    pthread_mutex_lock(&g_bc_mu);
+    g.bc = bc;
+    if (!ready) memcpy(g.bc_why, why, sizeof g.bc_why);
+    g.bc_state = ready ? BCDEC_READY : BCDEC_FAILED;
+    pthread_cond_broadcast(&g_bc_cv);
+    pthread_mutex_unlock(&g_bc_mu);
+}
+
+static void *bcdec_prewarm_main(void *unused) {
+    (void)unused;
+    bcdec_build(1);
+    return NULL;
+}
+
+static void bcdec_prewarm_open(void) {
+    if (!g.dev->bc_decode_mask || !nvn_plat_flag("nvk_bcdec_prewarm", 1)) return;
+    pthread_mutex_lock(&g_bc_mu);
+    g.bc_state = BCDEC_RUNNING;
+    if (pthread_create(&g.bc_worker, NULL, bcdec_prewarm_main, NULL) == 0)
+        g.bc_worker_started = 1;
+    else
+        g.bc_state = BCDEC_IDLE;   // 起线程失败仍可按首次使用构建
+    pthread_mutex_unlock(&g_bc_mu);
+}
+
+// 编译中的线程仍借用设备和缓存。到期保留会话，等待下一次 close 回收。
+static int bcdec_stop_until(uint64_t deadline) {
+    pthread_mutex_lock(&g_bc_mu);
+    g.bc_stopping = 1;
+    while (g.bc_state == BCDEC_RUNNING) {
+        const uint64_t now = now_ns();
+        if (now >= deadline) {
+            pthread_mutex_unlock(&g_bc_mu);
+            return 0;
+        }
+        struct timespec ts;
+        deadline_after(&ts, deadline - now);
+        pthread_cond_timedwait(&g_bc_cv, &g_bc_mu, &ts);
+    }
+    pthread_mutex_unlock(&g_bc_mu);
+    if (g.bc_worker_started) {
+        pthread_join(g.bc_worker, NULL);
+        g.bc_worker_started = 0;
+    }
+    return 1;
+}
+
 #include "backend_vulkan_fp16_probe.inc"
 
 // ---------------------------------------------------------------- 打开 / 关闭 / 能力
@@ -3772,6 +3852,11 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
             pthread_condattr_destroy(&ca);
             return fail(err, NVN_GPU_E_DEVICE, "cond 初始化失败");
         }
+        if (pthread_cond_init(&g_bc_cv, &ca) != 0) {
+            pthread_cond_destroy(&g_cv);
+            pthread_condattr_destroy(&ca);
+            return fail(err, NVN_GPU_E_DEVICE, "BC 解码 cond 初始化失败");
+        }
         pthread_condattr_destroy(&ca);
         g_cv_ready = 1;
     }
@@ -3779,8 +3864,6 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     prs_open();    // 整池组回收（nvk_pool_rec）
     g_deswizzle_count = g_deswizzle_bytes = g_deswizzle_fallbacks = 0;
     memset(g_deswizzle_reasons, 0, sizeof g_deswizzle_reasons);
-    if (nvn_plat_flag("nvk_gpu_deswizzle", 1) && !deswizzle_open())
-        nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", "【红】GPU 解排不可用，本局采用 CPU 解排");
     __atomic_store_n(&g_hqr_host_resets, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_hqr_cmd_resets, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_hqr_init_cb_saved, 0, __ATOMIC_RELAXED);
@@ -3793,6 +3876,11 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     if (pthread_create(&g.worker, NULL, worker_main, &g) != 0)
         return fail(err, NVN_GPU_E_DEVICE, "worker 线程创建失败");
     g.worker_started = 1;
+    pthread_mutex_lock(&g_plc_mu);
+    plc_open(d->cache_dir);
+    pthread_mutex_unlock(&g_plc_mu);   // 缓存是加速不是前提：里面任何一步失败都落到「不带缓存」，不让 open 失败
+    if (nvn_plat_flag("nvk_gpu_deswizzle", 1) && !deswizzle_open())
+        nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", "【红】GPU 解排不可用，本局采用 CPU 解排");
     stage_watch_open();
     // 自校段可能需交给 close 等待；在 open 最后一个可失败的步骤之后才提交。
     report_timestamp_open();
@@ -3804,10 +3892,9 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     g_seg_stg_std = nvn_plat_flag("nvk_stg_std", 1) != 0; g_seg_stg_hit = g_seg_stg_miss = g_seg_stg_kept = g_seg_stg_rej = g_seg_stg_full = 0;
     for (int i = 0; i < 6; i++) __atomic_store_n(&g_stg_wr[i], 0, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&g_seg_mu);
-    pthread_mutex_lock(&g_plc_mu);
-    plc_open(d->cache_dir);
-    pthread_mutex_unlock(&g_plc_mu);   // 缓存是加速不是前提：里面任何一步失败都落到「不带缓存」，不让 open 失败
     atomic_store_explicit(&g_mirror_uploads, 0, memory_order_release);
+    // 同步的会话管线已建好，避免与预热争用同一驱动缓存而延长 open。
+    bcdec_prewarm_open();
     g_open = 1;
     return rc(NVN_GPU_OK);
 }
@@ -3909,6 +3996,12 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     g.closing = 1;
     pthread_mutex_unlock(&g_mu);
     uint64_t deadline = add_sat(now_ns(), timeout_ns);
+    if (!bcdec_stop_until(deadline)) {
+        pthread_mutex_lock(&g_mu);
+        g.close_active = 0;
+        pthread_mutex_unlock(&g_mu);
+        return fail(err, NVN_GPU_E_TIMEOUT, "close 时限内 BC 解码管线仍在编译（保留资源，可再调一次）");
+    }
 
     if (g.pending_probe.fence) {
         const uint64_t now = now_ns();
@@ -11485,14 +11578,23 @@ static int bc_record_slice(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, VkB
     return 1;
 }
 
-// 解码器（计算管线）首次用到时建，之后只读。g_submit_mu 只护这次建立，不护任何提交或等待。
+// 预热和首用共享同一构建状态。失败原因在真正需要解码的命令上报告。
 static int bc_decoder_ready(struct nvn_gpu_cmd_s *c) {
-    char why[192] = {0};
-    pthread_mutex_lock(&g_submit_mu);
-    int ready = g.bc || nvn_vk_bcdec_create(g.dev, &g.bc, why, sizeof why) == 0;
-    if (ready) nvn_vk_bcdec_set_suballoc(g.bc, bc_sub_alloc, bc_sub_free);
-    pthread_mutex_unlock(&g_submit_mu);
-    if (!ready) set_sticky(c, NVN_GPU_E_DEVICE, "BC 解码初始化失败：%s", why);
+    pthread_mutex_lock(&g_bc_mu);
+    if (!g.bc_stopping && g.bc_state == BCDEC_IDLE) {
+        g.bc_state = BCDEC_RUNNING;
+        pthread_mutex_unlock(&g_bc_mu);
+        bcdec_build(0);
+        pthread_mutex_lock(&g_bc_mu);
+    }
+    while (!g.bc_stopping && g.bc_state == BCDEC_RUNNING)
+        pthread_cond_wait(&g_bc_cv, &g_bc_mu);
+    const int ready = !g.bc_stopping && g.bc_state == BCDEC_READY;
+    if (g.bc_stopping)
+        set_sticky(c, NVN_GPU_E_STOPPED, "会话正在关闭，无法初始化 BC 解码");
+    else if (!ready)
+        set_sticky(c, NVN_GPU_E_DEVICE, "BC 解码初始化失败：%s", g.bc_why);
+    pthread_mutex_unlock(&g_bc_mu);
     return ready;
 }
 
@@ -12436,7 +12538,7 @@ void nvn_gpu_stats(nvn_gpu_stat_fn fn, void *user, int take) {
     }
     fn(user, "pipe_cache_loaded_bytes", g_plc_loaded);                              // 开会话时读到并交给驱动的字节数（0 = 没读到）
     fn(user, "pipe_cache_rejected", g_plc_rejected);                                // 旧文件读不出 / 驱动不收、被丢掉的次数
-    fn(user, "pipes_created", __atomic_load_n(&g_plc_made, __ATOMIC_RELAXED));      // 经缓存建出的管线条数（图形 + 计算 + 清屏）
+    fn(user, "pipes_created", __atomic_load_n(&g_plc_made, __ATOMIC_RELAXED));      // 经缓存建出的管线条数（含后端辅助管线）
     // 局中补写（#868）；进程累计，不随会话清零（后台写可能跨过 close 才收尾）
     fn(user, "pipe_cache_saves", __atomic_load_n(&g_plcw_started, __ATOMIC_RELAXED));         // 交给后台写盘的次数
     fn(user, "pipe_cache_saves_ok", __atomic_load_n(&g_plcw_ok, __ATOMIC_RELAXED));           // 其中写成功的

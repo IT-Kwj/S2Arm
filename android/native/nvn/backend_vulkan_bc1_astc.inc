@@ -36,7 +36,7 @@ static int bc1_astc_open(void) {
         .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                    .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = shader, .pName = "main" },
     };
-    VkResult result = vkCreateComputePipelines(g.d, VK_NULL_HANDLE, 1, &pi, NULL, &g_bc1_astc.pipe);
+    VkResult result = plc_create_aux_compute(&pi, &g_bc1_astc.pipe);
     vkDestroyShaderModule(g.d, shader, NULL);
     if (result == VK_SUCCESS) return 1;
 fail:

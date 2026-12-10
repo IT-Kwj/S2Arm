@@ -38,7 +38,6 @@ static const struct route ROUTES[0x51] = {
     [0x4f] = {{SH_BC6, 1, 0}, VK_FORMAT_R16G16B16A16_UINT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, "bc6", 16},
     [0x50] = {{SH_BC6, 0, 0}, VK_FORMAT_R16G16B16A16_UINT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, "bc6", 16},
 };
-#define N_VARIANTS 11
 
 int nvn_vk_bcdec_route(uint32_t f, VkFormat *view_fmt, VkFormat *decoded_fmt, VkFormat *image_fmt,
                        const char **family, int *block_bytes) {
@@ -84,7 +83,7 @@ struct nvn_vk_bcdec {
 #endif
     VkPipelineLayout pl;
     VkShaderModule mod[4];
-    VkPipeline pipe[N_VARIANTS];
+    VkPipeline pipe[NVN_VK_BCDEC_VARIANTS];
     nvn_vk_bc_suballoc_fn sub_alloc; nvn_vk_bc_subfree_fn sub_free;   // 段内解码输入块图的显存子分配（后端设；空 = 每张图独占一次分配）
     // 提交未证明完成的保留资源（与 texcache 账本同级：等 fence 后再放）。
     struct retained { VkFence fence; VkCommandBuffer cmd; VkBuffer buf; VkDeviceMemory mem;
@@ -120,18 +119,15 @@ static void bc_build_sample(struct nvn_vk_bcdec *bc, const uint64_t stamps[5]) {
 #define BC_BUILD_STAMP(i) ((void)0)
 #endif
 
-static const uint32_t *SPV[4];
-static size_t SPV_LEN[4];
-
-static void spv_init(void) {
-    SPV[SH_S3TC] = nvn_bc_s3tc_comp; SPV_LEN[SH_S3TC] = sizeof(nvn_bc_s3tc_comp);
-    SPV[SH_RGTC] = nvn_bc_rgtc_comp; SPV_LEN[SH_RGTC] = sizeof(nvn_bc_rgtc_comp);
-    SPV[SH_BC6] = nvn_bc_bc6_comp; SPV_LEN[SH_BC6] = sizeof(nvn_bc_bc6_comp);
-    SPV[SH_BC7] = nvn_bc_bc7_comp; SPV_LEN[SH_BC7] = sizeof(nvn_bc_bc7_comp);
-}
+static const struct { const uint32_t *words; size_t bytes; } SPV[] = {
+    [SH_S3TC] = {nvn_bc_s3tc_comp, sizeof nvn_bc_s3tc_comp},
+    [SH_RGTC] = {nvn_bc_rgtc_comp, sizeof nvn_bc_rgtc_comp},
+    [SH_BC6] = {nvn_bc_bc6_comp, sizeof nvn_bc_bc6_comp},
+    [SH_BC7] = {nvn_bc_bc7_comp, sizeof nvn_bc_bc7_comp},
+};
 
 // ROUTES 的 11 个去重变体，按管线数组下标。
-static const struct variant VARIANTS[N_VARIANTS] = {
+static const struct variant VARIANTS[NVN_VK_BCDEC_VARIANTS] = {
     {SH_S3TC, 0, 1}, {SH_S3TC, 1, 1}, {SH_S3TC, 1, 2}, {SH_S3TC, 1, 3},   // BC1 RGB/RGBA, BC2, BC3（UNORM/SRGB 同管线）
     {SH_RGTC, 0, 0}, {SH_RGTC, 0, 1}, {SH_RGTC, 1, 0}, {SH_RGTC, 1, 1},
     {SH_BC6, 0, 0}, {SH_BC6, 1, 0},
@@ -139,13 +135,13 @@ static const struct variant VARIANTS[N_VARIANTS] = {
 };
 
 static int variant_index(const struct variant *v) {
-    for (int i = 0; i < N_VARIANTS; i++)
+    for (int i = 0; i < NVN_VK_BCDEC_VARIANTS; i++)
         if (VARIANTS[i].shader == v->shader && VARIANTS[i].c0 == v->c0 && VARIANTS[i].c1 == v->c1) return i;
     return -1;
 }
 
-int nvn_vk_bcdec_create(struct s2a_vk_device *d, struct nvn_vk_bcdec **out, char *why, size_t why_size) {
-    spv_init();
+int nvn_vk_bcdec_create_cached(struct s2a_vk_device *d, VkPipelineCache cache,
+                              struct nvn_vk_bcdec **out, char *why, size_t why_size) {
     struct nvn_vk_bcdec *bc = calloc(1, sizeof *bc);
     if (!bc) { snprintf(why, why_size, "bcdec: out of memory"); return -1; }
 
@@ -177,13 +173,13 @@ int nvn_vk_bcdec_create(struct s2a_vk_device *d, struct nvn_vk_bcdec **out, char
     static const char *SH_NAME[4] = { "s3tc", "rgtc", "bc6", "bc7" };
     for (int s = 0; s < 4; s++) {
         VkShaderModuleCreateInfo mi = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
-        mi.codeSize = SPV_LEN[s]; mi.pCode = SPV[s];
+        mi.codeSize = SPV[s].bytes; mi.pCode = SPV[s].words;
         if (vkCreateShaderModule(d->device, &mi, NULL, &bc->mod[s]) != VK_SUCCESS) {
             snprintf(why, why_size, "bcdec: %s shader module failed", SH_NAME[s]); goto fail;
         }
     }
     // 建管线即验证族可用性：任一变体失败 → 报族名，整局不进直连（owner 裁定）。
-    for (int i = 0; i < N_VARIANTS; i++) {
+    for (int i = 0; i < NVN_VK_BCDEC_VARIANTS; i++) {
         const struct variant *v = &VARIANTS[i];
         VkSpecializationMapEntry me[2] = {
             { 0, 0, 4 }, { 1, 4, 4 } };
@@ -193,8 +189,8 @@ int nvn_vk_bcdec_create(struct s2a_vk_device *d, struct nvn_vk_bcdec **out, char
         ci.stage = (VkPipelineShaderStageCreateInfo){ VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
             NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, bc->mod[v->shader], "main", &si };
         ci.layout = bc->pl;
-        if (vkCreateComputePipelines(d->device, VK_NULL_HANDLE, 1, &ci, NULL, &bc->pipe[i]) != VK_SUCCESS) {
-            static const char *FAM[N_VARIANTS] = { "s3tc","s3tc","s3tc","s3tc","rgtc","rgtc","rgtc","rgtc","bc6","bc6","bc7" };
+        if (vkCreateComputePipelines(d->device, cache, 1, &ci, NULL, &bc->pipe[i]) != VK_SUCCESS) {
+            static const char *FAM[NVN_VK_BCDEC_VARIANTS] = { "s3tc","s3tc","s3tc","s3tc","rgtc","rgtc","rgtc","rgtc","bc6","bc6","bc7" };
             snprintf(why, why_size, "bcdec: %s compute pipeline failed (variant %u/%u)",
                      FAM[i], v->c0, v->c1); goto fail;
         }
@@ -204,6 +200,10 @@ int nvn_vk_bcdec_create(struct s2a_vk_device *d, struct nvn_vk_bcdec **out, char
 fail:
     nvn_vk_bcdec_destroy(d, bc);
     return -1;
+}
+
+int nvn_vk_bcdec_create(struct s2a_vk_device *d, struct nvn_vk_bcdec **out, char *why, size_t why_size) {
+    return nvn_vk_bcdec_create_cached(d, VK_NULL_HANDLE, out, why, why_size);
 }
 
 int nvn_vk_bcdec_wait(struct s2a_vk_device *d, struct nvn_vk_bcdec *bc, uint64_t timeout_ns) {
@@ -255,7 +255,7 @@ void nvn_vk_bcdec_destroy(struct s2a_vk_device *d, struct nvn_vk_bcdec *bc) {
         bc_rec_pool_destroy(d->device, block);
     }
     pthread_mutex_unlock(&bc_rec_pool_mu);
-    for (int i = 0; i < N_VARIANTS; i++) if (bc->pipe[i]) vkDestroyPipeline(d->device, bc->pipe[i], NULL);
+    for (int i = 0; i < NVN_VK_BCDEC_VARIANTS; i++) if (bc->pipe[i]) vkDestroyPipeline(d->device, bc->pipe[i], NULL);
     for (int i = 0; i < 4; i++) if (bc->mod[i]) vkDestroyShaderModule(d->device, bc->mod[i], NULL);
     if (bc->pl) vkDestroyPipelineLayout(d->device, bc->pl, NULL);
     if (bc->pool) vkDestroyDescriptorPool(d->device, bc->pool, NULL);
