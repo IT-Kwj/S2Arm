@@ -487,8 +487,11 @@ void s2a_pipelines_bg_kick(const char *first_gid) {
                 NSString *pd = [direct stringByAppendingPathComponent:n];
                 if (![fm fileExistsAtPath:[pd stringByAppendingPathComponent:@".bg/plan.tsv"]]) continue;
                 LOG("装完后台编基础管线：%s 开始（%s）", g.UTF8String, n.UTF8String);
-                char sm[1600]; int rc = s2a_onphone_pipelines_bg_run(pd.fileSystemRepresentation, seed.fileSystemRepresentation, s2a_onphone_pack_active, sm, sizeof sm);
-                LOG("装完后台编基础管线：%s 退出 %d：%s", g.UTF8String, rc, sm);
+                char sm[1600]; int rc = 5;
+                for (int k = 0; k < 2 && rc == 5; k++) {   // 5 = 包换了：上一份作废，对换上来的这一份马上起一轮（它的清单在就编）
+                    rc = s2a_onphone_pipelines_bg_run(pd.fileSystemRepresentation, seed.fileSystemRepresentation, s2a_onphone_pack_active, sm, sizeof sm);
+                    LOG("装完后台编基础管线：%s 退出 %d：%s", g.UTF8String, rc, sm);
+                }
                 if (rc == 4) return;   // 让路给出包：余下各款也不起，出包结束后整轮再来
             }
         }

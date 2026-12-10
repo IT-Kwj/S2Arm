@@ -14,6 +14,8 @@
 #      进度行 bg_progress.tsv：首行 0/4、末行 4/4（出包进度协议，阶段「装完后台编·基础管线」）
 #   ⑧ 让路（出包在跑时停下）：同一张 2 对清单、1 路——yield 一上来就要让 → 退 4、一对没编、不写 bg_stats、.bg/ 留着；
 #      yield 第 1 问放行、第 2 问起要让 → 退 4、编成 1 对；再不让路跑一遍 → 退 0、编成 1、已有 1、.bg/ 删掉（续跑接得上）
+#   ⑨ 换包（同一路径换成另一份：装库 / 推送 / 重装）：编到一半把目录挪走、原路径放一份新包（只有清单）——
+#      开编前就换 → 退 5、新包清单原样、新包里没有统计也没有产物；编完 1 对后换 → 退 5、那 1 对落在旧的那份里、新包原样
 # 期望手写（不取自被测实现的输出）：文件名按设备同一公式另算；压缩件解压后前 4 字节应是归档魔数。
 set -u
 H=$(cd "$(dirname "$0")/.." && pwd)
@@ -165,6 +167,27 @@ print('yield_after1', r2 == 4 and len(yout()) == 1 and not os.path.exists(os.pat
 r3 = L.s2a_onphone_pipelines_bg_run(yd.encode(), None, YF(), sm, ctypes.c_size_t(len(sm)))
 st3 = json.load(open(os.path.join(yd, 'bg_stats.json'))) if os.path.isfile(os.path.join(yd, 'bg_stats.json')) else {}
 print('yield_resume', r3 == 0 and len(yout()) == 2 and {k: st3.get(k) for k in ('n', 'built', 'had', 'nosrc', 'fail')} == {'n': 2, 'built': 1, 'had': 1, 'nosrc': 0, 'fail': 0} and not os.path.exists(os.path.join(yd, '.bg')), r3, st3)
+
+# ⑨ 换包：每对编之前要问一次 yield，借它在第 k 问时把目录换掉（换后照常放行，看实现自己认不认得出包换了）
+NEWPLAN = '# 新包的清单\n'
+def swap_case(tag, at):
+    d = os.path.join(T, 'bgs_' + tag, 'pipelines.ios26'); s_ = os.path.join(d, '.bg', 'src'); os.makedirs(s_)
+    for b in (VF, F2): open(os.path.join(s_, sh(b) + '.metal'), 'wb').write(b)
+    open(os.path.join(d, '.bg', 'plan.tsv'), 'w').write('# 表头\n' + ''.join('\t'.join(r) + '\n' for r in rows[1:3]))
+    old = d + '.old'; k = [0]
+    def hook():
+        k[0] += 1
+        if k[0] == at:
+            os.rename(d, old); os.makedirs(os.path.join(d, '.bg')); open(os.path.join(d, '.bg', 'plan.tsv'), 'w').write(NEWPLAN)
+        return 0
+    rc = L.s2a_onphone_pipelines_bg_run(d.encode(), None, YF(hook), sm, ctypes.c_size_t(len(sm)))
+    arcs = lambda x: sorted(f for f in os.listdir(x) if f.endswith('.mtl4archive.lzfse')) if os.path.isdir(x) else []
+    new_ok = open(os.path.join(d, '.bg', 'plan.tsv')).read() == NEWPLAN if os.path.isfile(os.path.join(d, '.bg', 'plan.tsv')) else False
+    return rc, new_ok, os.path.exists(os.path.join(d, 'bg_stats.json')), arcs(d), arcs(old), sm.value.decode(errors='replace')[:200]
+a = swap_case('a', 1)
+print('swap_before', a[0] == 5 and a[1] and not a[2] and a[3] == [] and a[4] == [], a)
+b = swap_case('b', 2)
+print('swap_after1', b[0] == 5 and b[1] and not b[2] and b[3] == [] and len(b[4]) == 1, b)
 del os.environ['S2A_BG_LANES']
 
 # 压缩件解压后应是归档（前 4 字节不是 lzfse 流的块头，而是解开的归档）
@@ -201,6 +224,8 @@ ck "⑦ 再调没有清单退 1" "grep -qx 'bg_again 1' <<< \"$out\""
 ck "⑧ 一上来就让路：退 4、没编、不写 bg_stats、清单留着" "grep -q '^yield_all True' <<< \"$out\""
 ck "⑧ 编 1 对后让路：退 4、出 1 对、清单留着" "grep -q '^yield_after1 True' <<< \"$out\""
 ck "⑧ 不让路再跑：退 0、编成 1 已有 1、删 .bg/" "grep -q '^yield_resume True' <<< \"$out\""
+ck "⑨ 开编前换包：退 5、新包清单原样、新包无统计无产物" "grep -q '^swap_before True' <<< \"$out\""
+ck "⑨ 编完 1 对后换包：退 5、那对落在旧的那份、新包原样" "grep -q '^swap_after1 True' <<< \"$out\""
 cat > "$T/probe.m" <<'M'
 // 查归档：库按 D 路字节 newLibraryWithData 载入（设备读法），描述同 build_pipeline_pair（只给两个函数描述）
 #import <Metal/Metal.h>
