@@ -1507,7 +1507,8 @@ void s2a_window_fatal_msg(char *out, size_t cap, uint64_t need, uint64_t fit, ui
 }
 static char g_npdm[1100];   // 本款 main.npdm 路径（找不到可执行文件目录 / 模块目录时为空）：跨度算不出时按它说清原因
 static int g_ctr_needwin;   // 多款容器：包内有一款「要整个窗口」（s2a_snap_needwin），构造期还不知道玩哪款，快照区不从窗口里让
-static int g_ctr, g_ctr_astype = -1;   // 多款容器构造期（launchctx.c ③）：g_ctr = 1；g_ctr_astype = 包内各款一致的地址空间类型（不一致 / 读不到 = -1）
+enum { CTR_AST_MIXED = -2 };   // g_ctr_astype：包内各款地址空间类型不一致（36 位与 39 位混装）
+static int g_ctr, g_ctr_astype = -1;   // 多款容器构造期（launchctx.c ③）：g_ctr = 1；g_ctr_astype = 包内各款一致的地址空间类型（读不到 = -1，不一致 = CTR_AST_MIXED）
 // 多款容器构造期一款游戏都没有（全新安装后才导入、或删光了再导入）：原先不占窗口，起宿主前才补占（s2a_window_reserve_late）——那时宿主已用了一阵
 //   地址空间（Metal / malloc / 游戏库界面），2^39 以下最大一块从 65536 MB 碎到 37888 MB（#1903 D-D2YQ：iPhone 16 Pro 导入后第一局窗口只有 31744 MB，
 //   要约 41 GB 的款伸出窗口走远端，每秒 60 多万次缺页代执行，整局卡死；重开 App 后构造期占满 65536 MB 一点不卡）。
@@ -1519,8 +1520,11 @@ uint64_t s2a_window_need_or_placeholder(uint64_t need, int empty) { return !need
 //   容器里原有小款、启动后导入大款时，构造期窗口按小款占在空洞底，游戏库界面阶段（上一份存档提示调 C#）拉起 .NET 运行时，GC 按构造期档位一次保留 10 GB、
 //   紧贴窗口上方；起宿主前按大款重占成乙，窗口只能缩到 GC 下方，别名区伸出段压上 GC，远端开不了、开局崩（D-6ZMK 等 15 局 11 台，iPhone 实机钩子局定因）。
 //   占位：最大空洞整块占住、只在底部留宿主段，界面期的 GC 与别的分配落宿主段 / 低区；窗口顶到空洞顶，之后不论重占与否伸出段都在其外。
-//   36 位款（类型 1，要 2^36 一带）、算不出需求（容器里有坏款，已报红）照旧
-int s2a_window_ctr_placeholder(int ctr, int empty, uint64_t need, int astype) { return ctr && (empty ? !need : need && astype == 3); }
+//   36 位款（类型 1，要 2^36 一带）、算不出需求（容器里有坏款，已报红）照旧。
+//   36 位与 39 位混装（astype = CTR_AST_MIXED，构造期需求 0）也占位：原先不占窗口、起宿主前才按选中的款补占，游戏库阶段的 GC / Metal / 字体
+//   散落进那块空洞——窗口被挤小（同 #1903），乙布局伸出段之下若已有宿主映射开不了远端（同 D-6ZMK）。占位后界面期分配只落宿主段 / 低区；
+//   起宿主前选中 39 位款留着，36 位款由 s2a_window_late_keep 判放掉、当场按那款重占（iPhone 那块 64 GB 空洞起点 0x70_0000_0000 本身按 2^36 对齐）
+int s2a_window_ctr_placeholder(int ctr, int empty, uint64_t need, int astype) { return ctr && (empty || astype == CTR_AST_MIXED ? !need : need && astype == 3); }
 // 起宿主前核占位窗口（纯函数，t_vawin_container 测）：真实的款装进占位窗口行不行 → 1 = 留着（只换回真实需求），0 = 放掉按真实的款重占。
 //   36 位款要 2^36 一带的空洞（占位按 39 位占的）；真实应用池要窗口下方少留宿主（小内存 iPad：本可以多给窗口）——这两种按真实的款重占，同改动前；
 //   真实需求 0（还是没有可算的款）也留着，等下一次
@@ -1614,9 +1618,9 @@ uint64_t s2a_window_container_need(const char *bundle, const char *home) {
         int t = astype_of(g_npdm);
         if (t < 0) { LOG("【红】地址窗口：多款容器里 %s 读不到 main.npdm（或不是 META），不知道要多大，不占窗口", gid); ok = 0; break; }
         if (ast >= 0 && t != ast) {
-            LOG("【红】地址窗口：多款容器里各款 NPDM 地址空间类型不一致（%s 类型 %d（%s）、%s 类型 %d（%s）），装不进同一个窗口，不占窗口",
+            LOG("地址窗口：多款容器里各款 NPDM 地址空间类型不一致（%s 类型 %d（%s）、%s 类型 %d（%s）），装不进同一个窗口：构造期按占位占，选了游戏再按那款核",
                 first, ast, s2a_as_type_bits((uint32_t)ast), gid, t, s2a_as_type_bits((uint32_t)t));
-            ast = -1; ok = 0; break; }
+            ast = CTR_AST_MIXED; ok = 0; break; }
         if (ast < 0) { ast = t; snprintf(first, sizeof first, "%s", gid); }
         if (span && span(img, why, sizeof why)) { LOG("【红】地址窗口：多款容器里 %s 的镜像包读不了偏移表：%s，不占窗口", gid, why); ok = 0; break; }
         uint64_t ni = need_dir(dir);
@@ -1720,7 +1724,8 @@ static void vawin_reserve(void) {
     if (s2a_window_ctr_placeholder(g_ctr, g_ctr_empty, g_need, g_ctr_astype)) {
         uint64_t had = g_need; g_need = EMPTY_CTR_NEED; g_placeholder = 1; g_ctr_astype = 3;
         if (!had) g_span_learned = 0;   // 空容器没有学到的跨度；非空容器留着各款学到的最大跨度：宿主段按它定（同 main 按需那条路），GC 档位不因占位变小（真机：清零时宿主段 9 GB、GC 总上限 2048 → 704 MB）
-        if (!had) LOG("地址窗口：多款容器构造期还没有游戏，先按占位需求 %llu MB 把最大空洞占住（只占地址），起宿主前按导入的款核一次", (unsigned long long)(g_need >> 20));
+        if (!had && !g_ctr_empty) LOG("地址窗口：多款容器各款地址空间类型不一致，构造期先按占位需求 %llu MB 把最大空洞占住（只占地址、底部留宿主段），起宿主前按选中的款核一次", (unsigned long long)(g_need >> 20));
+        else if (!had) LOG("地址窗口：多款容器构造期还没有游戏，先按占位需求 %llu MB 把最大空洞占住（只占地址），起宿主前按导入的款核一次", (unsigned long long)(g_need >> 20));
         else LOG("地址窗口：多款容器构造期各款最大要 %llu MB，也按占位需求 %llu MB 把最大空洞占住（只占地址、底部留宿主段），起宿主前按选中的款核一次", (unsigned long long)(had >> 20), (unsigned long long)(g_need >> 20)); }
     {   // 只读日志（11-03 大乱斗首局定因 / 宿主预留按实测补足的依据）：构造函数时低区 [4 GB, 6 GB) 空余，与主可执行文件映射大小（各段 vmsize，不含 __PAGEZERO）
         uint64_t lt = 0, ll = 0, ex = 0; holes_in(0x100000000ull, 0x180000000ull, &lt, &ll);

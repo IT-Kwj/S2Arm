@@ -9,7 +9,7 @@
 //   ① 单款（子进程，构造函数按 argv[1] 走 need_dir）：A → 32770 MB、B → 69944 MB（单款口径不变）
 //   ② 容器 {A, B} → 69944 MB；{A} → 32770 MB
 //   ③ 容器 {B, D} → 75876 MB，算完应用池放回 0xCD500000；之后容器 {B} 仍 69944 MB（D 的 9 GiB 池没带进别款）
-//   ④ 容器 {A, C}（类型 3 与 1 混装）→ 0，红行「地址空间类型不一致」；空 Games/ → 0，红行「下没有游戏」；某款缺 main.npdm → 0
+//   ④ 容器 {A, C}（类型 3 与 1 混装）→ 0，日志「地址空间类型不一致……构造期按占位占」；空 Games/ → 0，红行「下没有游戏」；某款缺 main.npdm → 0
 //   ⑤ 只读偏移表 s2a_imgpack_index：embed.py 出的包里 main 的 x1 块长 0x4000（[0xC000, 0x10000)，同 test_ship_ext EmbedExtTest 手算）；包不在 → S2A_IMG_ENOFILE
 #include "../src/native.h"
 #include "../src/imgpack.h"
@@ -133,7 +133,8 @@ int main(int argc, char **argv) {
     // ④
     snprintf(b, sizeof b, "%s/ac", tmp); bundle(b, (const char *[]){A, C}, (const int[]){0, 2}, 2);
     r = ctr(b, tmp);
-    ck(r == 0 && strstr(g_log, "地址空间类型不一致") && strstr(g_log, "类型 3") && strstr(g_log, "类型 1"), "④ 容器 {A 类型 3, C 类型 1}：0、红行「地址空间类型不一致」并列出两款类型");
+    ck(r == 0 && strstr(g_log, "地址空间类型不一致") && strstr(g_log, "类型 3") && strstr(g_log, "类型 1") && strstr(g_log, "构造期按占位占") && !strstr(g_log, "【红】"),
+       "④ 容器 {A 类型 3, C 类型 1}：0、日志「地址空间类型不一致」列出两款类型、说按占位占（不再是红行「不占窗口」）");
     if (bad) printf("  日志：%s\n", g_log);
     // ⑦ 学到的跨度在各款自己的文档根下（选游戏后 S2A_DOCS = Documents/games/<游戏号>，心跳写在那里）：构造期（S2A_DOCS 没设）要能读到。
     //   11-13 0400486024DEC000：原先按 Documents/wire/... 读、永远读不到，多款容器窗口下方一直只留 3 GB。期望按写进去的值手写
@@ -208,6 +209,10 @@ int main(int argc, char **argv) {
       const uint64_t G = 1ull << 30, H0 = 0x7000000000ull, H1 = 0x8000000000ull, sA = 32770ull << 20, sB = 69944ull << 20, ui = 10 * G, TL = 2 * G;
       ck(s2a_window_ctr_placeholder(1, 1, 0, -1) == 1 && s2a_window_ctr_placeholder(1, 0, sA, 1) == 0 && s2a_window_ctr_placeholder(0, 0, sA, 3) == 0 && s2a_window_ctr_placeholder(1, 0, 0, 3) == 0,
          "⑫ 空容器照旧占位；36 位款、单款、算不出需求不占位");
+      // 36 位与 39 位混装（vawin.c CTR_AST_MIXED = -2，构造期需求 0）：占位；读不到 NPDM 的坏款（-1）照旧不占。负对照：判据不认混装 → 第一项红
+      ck(s2a_window_ctr_placeholder(1, 0, 0, -2) == 1 && s2a_window_ctr_placeholder(1, 0, 0, -1) == 0, "⑫ 混装容器（类型 3 + 类型 1）构造期占位；读不到 NPDM 照旧不占");
+      { uint64_t bl = s2a_window_host_below_for_pool(H1 - H0, 0, 0);
+        ck(s2a_window_late_keep(sB, 3, bl, bl) == 1 && s2a_window_late_keep(sB, 1, bl, bl) == 0, "⑫ 混装容器起宿主前：选 39 位款占位窗口留着，选 36 位款放掉当场按那款重占"); }
       int ph = s2a_window_ctr_placeholder(1, 0, sA, 3);
       uint64_t fit = H1 - H0, below = s2a_window_host_below_for_pool(fit, 0, 0), w0 = ph ? H0 + below : H0, w1 = ph ? H1 : H0 + sA + TL;
       uint64_t u0 = w0 - H0 >= ui ? H0 : H1 - w1 >= ui ? w1 : 0;   // 界面期 10 GB：窗口外地址最低放得下的一段（都放不下 = 落空洞外）
