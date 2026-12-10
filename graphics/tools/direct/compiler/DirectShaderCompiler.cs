@@ -495,6 +495,23 @@ namespace S2A.DirectCompiler
                     binding.ConstSampler = constUboSampler;
                     continue;
                 }
+                if (binding.Kind == "texture" && !resolved.Separate &&
+                    entry.accessor.TrySeparateUbo(resolved.HandleIndex, resolved.CbufSlot, out int sepTexWord, out int sepTexCbuf, out int sepSampWord, out int sepSampCbuf))
+                {
+                    // D-H78E（#2931）：类型 1 句柄两半都在游戏 UBO。结果给 uboHandle {slot, offset, pair{slot, offset, sid:false}} + sampler {source:ubo, handle: 同一对}：
+                    //   宿主解析（nvn_vk_program_result.c ubo_texture_parse，离线库同一种写法）与回放（rp_draw.c ubo_packed）读两个字相或，
+                    //   贴图号 = 低 20 位、采样器号 = 高 12 位，同 Ryujinx ReadPackedId。没有 slot / samp_slot / constSampler。数组具名报未接。
+                    if (binding.Count != 1 || resolved.ArrayLength > 1)
+                        throw new DirectCompileException("UNSUPPORTED_PROGRAM",
+                            WithHandleDetail(binding.Stage + ": texture handle from cbuf slot " + resolved.CbufSlot + " is not implemented (separate sampler array)",
+                                HandleDetailFields(allocator, binding, resolved, messageHasShape: false)));
+                    binding.Slot = -1;
+                    binding.UboSlot = sepTexCbuf - UserUboFirstCbuf;
+                    binding.UboOffset = sepTexWord * 4;
+                    binding.UboSamplerSlot = sepSampCbuf - UserUboFirstCbuf;
+                    binding.UboSamplerOffset = sepSampWord * 4;
+                    continue;
+                }
                 if (resolved.CbufSlot >= UserUboFirstCbuf && resolved.CbufSlot <= UserUboLastCbuf)
                 {
                     // 句柄在游戏自己的 UBO 里（#999 第 2 片）：照 Ryujinx（TextureBindingsManager 每笔读绑定 UBO 当时的句柄字）
@@ -836,7 +853,30 @@ namespace S2A.DirectCompiler
                     if (binding.ConstSampler >= 0) writer.WriteNumber("constSampler", binding.ConstSampler);
                     if (binding.Pool != null) writer.WriteString("pool", binding.Pool);   // 整池数组（ResolvePoolSlots）：没有 slot，宿主按池建快照
                     if (binding.Kind == "spill") writer.WriteNumber("bytesPerGroup", binding.SpillBytesPerGroup);
-                    if (binding.Kind == "texture" && binding.UboSlot >= 0)
+                    if (binding.Kind == "texture" && binding.UboSlot >= 0 && binding.UboSamplerSlot >= 0)
+                    {
+                        // 类型 1 两半都在游戏 UBO（ResolvePoolSlots，D-H78E）：贴图字 + 采样器字相或成打包句柄，采样器取同一对的高 12 位
+                        void Handle()
+                        {
+                            writer.WriteNumber("slot", binding.UboSlot);
+                            writer.WriteNumber("offset", binding.UboOffset);
+                            writer.WriteStartObject("pair");
+                            writer.WriteNumber("slot", binding.UboSamplerSlot);
+                            writer.WriteNumber("offset", binding.UboSamplerOffset);
+                            writer.WriteBoolean("sid", false);
+                            writer.WriteEndObject();
+                        }
+                        writer.WriteStartObject("uboHandle");
+                        Handle();
+                        writer.WriteEndObject();
+                        writer.WriteStartObject("sampler");
+                        writer.WriteString("source", "ubo");
+                        writer.WriteStartObject("handle");
+                        Handle();
+                        writer.WriteEndObject();
+                        writer.WriteEndObject();
+                    }
+                    else if (binding.Kind == "texture" && binding.UboSlot >= 0)
                     {
                         // 句柄在游戏 UBO 里（ResolvePoolSlots）：没有 slot，只有这两个来源字段
                         writer.WriteNumber("uboSlot", binding.UboSlot);
