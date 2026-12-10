@@ -52,6 +52,11 @@ class Exit(Exception):
     def __init__(self, code): super().__init__(code); self.code = code
 
 
+class MetalUnavailable(Exception):
+    """手机出包：Metal 库序列化（D 路，_MTLLibrary serializeToURL:error:）这次用不了。RUN_IMPL 在出库前探测到就抛，
+    调用方走运行时现编空直连库（同抽取缺口 / 一支都翻不了那条路），不挡出包"""
+
+
 def die(msg=None, code=1):
     if msg is not None: say(msg)
     raise Exit(code)
@@ -135,6 +140,7 @@ def rmtree(p):
 
 def rm_bg(p):
     """后台删（不等）：同原先 nohup rm -rf … &。起一个脱离本进程的 Python，本进程退出也删完"""
+    if BG_RM: BG_RM(p); return
     code = 'import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)'
     kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if WIN: kw['creationflags'] = 0x00000008 | 0x00000200   # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
@@ -164,6 +170,8 @@ def alive(pid):
 
 def run(cmd, log=None, mode='w', env=None, cwd=None, capture=False, err=None):
     """起原生进程。log 给了：标准输出 + 错误都进它（同 > log 2>&1）；capture：取标准输出（同 $(…)，去掉末尾换行），返回 (rc, 文本)；否则继承本进程的输出"""
+    if RUN_IMPL is not None:   # 手机出包：进程内跑同一个脚本（inproc.run_py），签名与返回值不变
+        return RUN_IMPL(cmd, log=log, mode=mode, env=env, cwd=cwd, capture=capture, err=err)
     sys.stdout.flush(); sys.stderr.flush()
     cmd = [str(c) for c in cmd]
     try:
@@ -190,6 +198,10 @@ def run(cmd, log=None, mode='w', env=None, cwd=None, capture=False, err=None):
 
 
 run.err = ''
+# 起进程 / 拷贝 / 后台删三处可换实现（手机出包：嵌入 CPython 不能起子进程，换成进程内跑）
+#   RUN_IMPL(cmd, log=, mode=, env=, cwd=, capture=, err=) 与 run 同签名同返回；设了就由它跑命令，并自己写 run.err
+#   CLONE(a, b) = 文件或目录的拷贝（Mac 上是 cp -c，手机上是 clonefile）；BG_RM(p) = 不等删一个目录
+RUN_IMPL, CLONE, BG_RM = None, None, None
 
 
 def which(name):
@@ -815,7 +827,16 @@ class Lib:
         if BTX: st['btx'].append(BTX)
         os.makedirs(BT, exist_ok=True)
         log = W + '/build.log'
-        bcmd = [PY, self.TR + '/dsh_batch.py', 'build', *BA]; brc = self.nostall([MS, OUT], bcmd, log, env=dict(os.environ, TMPDIR=BT, TMP=BT, TEMP=BT))   # Windows 上 .NET 的 Path.GetTempPath 认 TMP / TEMP、不认 TMPDIR（#2660）
+        bcmd = [PY, self.TR + '/dsh_batch.py', 'build', *BA]
+        try: brc = self.nostall([MS, OUT], bcmd, log, env=dict(os.environ, TMPDIR=BT, TMP=BT, TEMP=BT))   # Windows 上 .NET 的 Path.GetTempPath 认 TMP / TEMP、不认 TMPDIR（#2660）
+        except MetalUnavailable as e:   # 手机出包 D 路失效：库段字节一个也落不了盘，走空直连库（库种类 0 的段全缺），其余照常出
+            put(W + '/direct_gap.txt', f'直连库失败：Metal 库序列化不可用（{e}）；库段不写，运行时首遇现编\n')
+            cmd = [PY, R + '/graphics/tools/direct/runtime_only_lib.py', OS, V, TID, 'auto', W + '/direct_gap.txt', P + '/game.tsv',
+                   '--swap-to', OUT, '--logs-from', W, '--logs-to', C]
+            rc, o = run(cmd, capture=True)
+            if o: print(o, flush=True)
+            if rc != 0: red('出运行时现编空直连库失败', cmd, rc, run.err + '\n' + o)
+            self.done[0] = True; raise Exit(0)
         DF = rc127_note(brc, log, [BT, C])
         if brc != 0:
             un = all_untranslatable(log) if brc == 1 else None
@@ -835,8 +856,8 @@ class Lib:
         #   dsh_batch 把自己的翻译器指纹 xfp 与 --lock 文件摘要写进库印章 inputs.tsv，这里拿本树算的逐项比，不等 / 印章没这两行（旧程序）报红
         sys.stdout.flush()
         cmd = [PY, 'dmsh_chain.py', '--check-stamp', f'{OS}/b-{V}']
-        p = subprocess.run(cmd, cwd=self.TR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        if p.returncode != 0: red(f'直连库不是本树的翻译器出的（DSH_BATCH_CMD={os.environ.get("DSH_BATCH_CMD") or "未设"}）', cmd, p.returncode, p.stdout.decode('utf-8', 'replace'))
+        crc, cout = run(cmd, cwd=self.TR, capture=True)
+        if crc != 0: red(f'直连库不是本树的翻译器出的（DSH_BATCH_CMD={os.environ.get("DSH_BATCH_CMD") or "未设"}）', cmd, crc, run.err + '\n' + cout)   # 同原先 stderr 并进报红原文
         # 没出成的按类别计数（_b_build.json 的 st），末行黄行带上，普查按它归类；编不过的键清单（11-01 维护者）随 *.log 收进 $C/logs：出库成功就写（没有编不过的也写表头）
         GAPS = ''
         try:
@@ -951,6 +972,7 @@ def summary(log, kind):
 
 def copy_tree(a, b):
     """抽取结果克隆进工作目录：macOS cp -c（APFS 克隆，瞬间、不占盘），Linux GNU cp，Windows 逐文件拷"""
+    if CLONE: CLONE(a, b); return
     if sys.platform == 'darwin': cmd = ['cp', '-c', '-R', a, b]
     elif not WIN: cmd = ['cp', '-R', a, b]
     else: shutil.copytree(a, b, dirs_exist_ok=True); return
@@ -963,6 +985,7 @@ def copy_soft(a, b):   # 拷不成只记一句、照常往下（原先这几处 
 
 
 def copy_file(a, b):
+    if CLONE: CLONE(a, b); return
     if sys.platform == 'darwin':
         if subprocess.run(['cp', '-c', a, b]).returncode != 0: raise OSError(f'cp -c {a} {b} 失败')
     else: shutil.copy(a, b)

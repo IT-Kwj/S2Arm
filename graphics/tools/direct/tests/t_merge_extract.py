@@ -96,5 +96,35 @@ check(p.returncode == 0, f'不整次失败：退出码 0（实得 {p.returncode}
 check(sum('【黄】' in l and '000084a91b9e57a2' in l for l in p.stdout.splitlines()) == 1, '记一行【黄】点名这支键')
 st = json.load(open(os.path.join(out, 'merge.json')))
 check((st['direct'], st['s2arm'], st['交集'], st['s2arm独有'], st['并集']) == (2, 3, 1, 2, 4), f'其余计数与正常合并相同（实得 {st}）')
-print(f'{"失败" if fails else "通过"}：{23 - len(fails)} / 23 项')
+print('· 大包不整份读进内存（12-09 苹果真机段 7：近 500 MB 的 ps 包整份 read() 再逐条复制，MemoryError）')
+def peak_mb(tool, big):   # 子进程里跑工具，tracemalloc 记 Python 分配峰值（MB）
+    t = tempfile.mkdtemp(prefix='t_merge_big_'); atexit.register(shutil.rmtree, t, True)
+    nxp = os.path.join(t, 'nxpkg'); s2 = os.path.join(t, 's2'); os.makedirs(nxp); os.makedirs(os.path.join(s2, 'src'))
+    cA, lA = code_of(1), ctl_of(0x880, 0x11, 0x200); kA = hashlib.sha256(z(lA) + cA).hexdigest()[:16]
+    with open(os.path.join(nxp, 'ps_big.bin'), 'wb') as f:   # 表里引用第 0 条；第 1 条是 big MB 的填充（不含分隔符），整份读才会碰到它
+        f.write(rec(cA, lA)); f.write(rec(code_of(9), ctl_of(0x880, 0x99, 0x200))); blk = bytes([0x5a]) * (1 << 20)
+        for _ in range(big): f.write(blk)
+    mp = os.path.join(t, 'map.tsv'); open(mp, 'w').write(f'package\tindex\tstage\tdm_ctl_sha16\tsource\nps_big.bin\t0\tpixel\t{kA}\tx#a\n')
+    sw = srcpack.Writer(s2); sw.put(kA, cA, lA); sw.flush(); open(os.path.join(s2, 'index.tsv'), 'w').write(f'# 键\t阶段\t首个来源\t变体号\n{kA}\tps\tsrc/{kA}\t0\n')
+    code = ('import runpy, sys, tracemalloc; tracemalloc.start(); sys.argv = sys.argv[1:]\n'
+            'try: runpy.run_path(sys.argv[0], run_name="__main__")\n'
+            'except SystemExit as e: rc = e.code\n'
+            'print("PEAK", tracemalloc.get_traced_memory()[1] >> 20); sys.exit(rc)')
+    p = subprocess.run([sys.executable, '-c', code, tool, s2, nxp, mp, os.path.join(t, 'out')], capture_output=True, text=True)
+    pk = [int(l.split()[1]) for l in p.stdout.splitlines() if l.startswith('PEAK ')]
+    return p.returncode, (pk[0] if pk else -1), p.stdout.strip()[-200:]
+BIG = 256
+rc, pk, tail = peak_mb(TOOL, BIG)
+check(rc == 0 and 0 <= pk < 32, f'{BIG} MB 的包：退出 0、Python 分配峰值 < 32 MB（实得 退出 {rc}、峰值 {pk} MB；{tail[-100:]}）')
+neg = os.path.join(os.path.dirname(os.path.abspath(TOOL)), f'.t_merge_neg_{os.getpid()}.py')   # 与被测工具同目录：按原位置找 srcpack / ns2_shaders / nvn_key
+atexit.register(lambda: os.path.exists(neg) and os.remove(neg))
+print('【负对照开始】', flush=True)
+src_txt = open(TOOL, encoding='utf-8').read(); o = "        self.path, at = path, []\n"
+check(src_txt.count(o) == 1, '负对照改写点命中 1 处')
+open(neg, 'w', encoding='utf-8').write(src_txt.replace(o, o + "        self.whole = open(path, 'rb').read()   # 负对照：整份读\n"))
+rc, pk, tail = peak_mb(neg, BIG)
+check(pk >= BIG, f'负对照（整份读）：峰值 ≥ {BIG} MB，说明这条判据测得出整份读（实得 退出 {rc}、峰值 {pk} MB；{tail[-160:]}）')
+print('【负对照结束】', flush=True)
+n_checks = sum(1 for l in open(__file__, encoding='utf-8') if l.lstrip().startswith('check('))
+print(f'{"失败" if fails else "通过"}：{n_checks - len(fails)} / {n_checks} 项')
 sys.exit(1 if fails else 0)

@@ -43,6 +43,7 @@ from pack import app_bundle  # noqa: E402
 from pack import widget_ext  # noqa: E402
 from pack.orch.dirrename import rename_dir  # noqa: E402  目录改名带 Windows 杀软 / 索引占用退避重试（#361、#50cb93）
 from pack.container_custom import apply_custom  # noqa: E402
+from pack.onphone.inproc import run_py  # noqa: E402  仓库脚本进程内跑（不起子进程）
 from pack.shell import manifest as shell_manifest  # noqa: E402
 from pack.display_name import NoTitle, ascii_display_name, display_name, localized_names, nacp_path, title  # noqa: E402
 from module_order import load_order  # noqa: E402  Horizon 装载序（main → subsdk0..N → sdk）：排序规则只有这一份
@@ -157,7 +158,8 @@ def cmd_shell(a):
                   "S2ADirectLibVersion", "S2APackTime", "S2ADevFacilities"):
             if not (keep_icon and k == "CFBundleIcons"):
                 info.pop(k, None)
-        info.update(CFBundleIdentifier=PLACEHOLDER_ID, CFBundleDisplayName=PLACEHOLDER_NAME)
+        app_bundle.set_bundle_id(info, PLACEHOLDER_ID)   # 后台任务标识（出壳按 make 时包名写的 <包名>.onphonepack.*）跟着换成占位前缀，组装 / 装机再从占位名换成真包名时才对得上
+        info["CFBundleDisplayName"] = PLACEHOLDER_NAME
         (r / "Info.plist").write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_XML, sort_keys=True))
         widget_ext.retarget(r, PLACEHOLDER_ID)   # 主屏小组件扩展包名跟着占位包名（组装 / 装机换包名时再跟一次）
         (r / TABLES).write_text("".join(t + "\n" for t in tables), encoding="utf-8", newline="\n")
@@ -238,9 +240,9 @@ def place_game(root, dest, images, tables):
     progs = program_dirs(root)
     emb = list(mods) + [f"p{n}/{m}=programs/{n}/{m}" for n, d in progs for m in modules(d)]
     Path(images).parent.mkdir(parents=True, exist_ok=True)
-    r = subprocess.run([sys.executable, str(REPO / "ios/embed.py"), str(root), str(images), *emb], capture_output=True, text=True)
-    if r.returncode:
-        red(f"写外置镜像包失败：{(r.stderr or r.stdout).strip().splitlines()[-1:]}")
+    rc, out = run_py(REPO / "ios/embed.py", [str(root), str(images), *emb], stderr="stdout")   # 进程内跑（App 内出包不能起进程，pack/onphone）
+    if rc:
+        red(f"写外置镜像包失败：{out.strip().splitlines()[-1:]}")
     dest.mkdir(parents=True, exist_ok=True)
     merged = write_nro_tables(root, mods, dest)
     for m in mods:
@@ -417,10 +419,9 @@ def cmd_program(a):
         # 存档游戏身份（同容器，核过才放）：程序包款宿主按模块目录 = program/Games/<号>/ 读它（ios/save_transfer.m），11-17 与 iOS 加载侧定随程序包走
         si = root / "save-identity.json"
         if si.is_file():
-            r = subprocess.run([sys.executable, str(HERE / "save_identity.py"), "--check", str(si), "--output", str(tmp / GAMES / gid / "save-identity.json")],
-                               capture_output=True, text=True)
-            if r.returncode:
-                red(f"{gid} 存档游戏身份校验失败：{(r.stderr or r.stdout).strip()[-200:]}")
+            rc, msg = run_py(HERE / "save_identity.py", ["--check", str(si), "--output", str(tmp / GAMES / gid / "save-identity.json")], stderr="stdout")
+            if rc:
+                red(f"{gid} 存档游戏身份校验失败：{msg.strip()[-200:]}")
         rename_dir(tmp, out)
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -514,8 +515,7 @@ def cmd_container(a):
         # 发版号：同电脑上的 S2Arm（三端同号）；S2ADisplayVersion：界面上的版本字（v0.3.0 / v0.2.6-dev+ba0ef07，设置页与游戏库顶部读，玩家截图定版）；S2AShellId：壳号（同 s2a_catalogue.json shell_id），电脑读手机上装的 App 信息就知道壳旧没旧（「更新 iPhone 上的 S2Arm」）
         # S2AKind：这个 App 是通用壳（container，推哪款都收）还是独立 App（standalone，只玩自带那一款）。电脑认手机上的 S2Arm 按它分（install.installed_s2arm_on），
         #   不靠包名猜：别的工具改过包名的通用壳、别的电脑用显式描述文件出的独立 App，包名都是任意的。两种都带 S2AShellId，所以它分不了这两种
-        (app / TABLES).unlink()
-        for e in games:
+        for e in games:   # 随包表清单留在包里：App 内出包（ios/onphone_pack.m）从 App 自己的包取它
             gid = e["title_id"]; gd = app / GAMES / gid
             if gid not in new:   # 已有款原样带过来（加一款 = 在已有容器上重组装，已有各款逐字节不变；仅横版封面缺了会补抓）
                 shutil.copytree(base / GAMES / gid, gd, symlinks=True)

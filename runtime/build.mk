@@ -110,6 +110,7 @@ IOS_LIBS   +=   # ExternalAccessory：GameSir G8+ MFi 有线的马达走配件�
 IOS_LIBS   += -framework MetricKit $(if $(filter tvos,$(S2A_APPLE_OS)),,-framework CoreTelephony)   # CoreTelephony：上传断网时认「无线数据」授权被拒（CTCellularData）
 # 静音键下照样出声（ios/app.m audio_category_apply，#789）：AVAudioSession
 IOS_LIBS   += -framework AVFAudio
+IOS_LIBS   += -framework BackgroundTasks   # 手机出包的后台任务（ios/onphone_pack_ui.m：BGTaskScheduler / iOS 26+ BGContinuedProcessingTask）
 IOS_LIBS   += -framework Security   # 手机端自签（runtime/src/selfsign.c）
 # 诊断包自己写 zip（文件放根目录、文件名带 UTF-8 标记；系统「为上传而读」会多套一层文件夹、中文名按 cp437 解成乱码）：deflate 用系统 zlib
 IOS_LIBS   += -lz
@@ -212,16 +213,21 @@ ios-ns2pro:
 	@mv -f $(NS2_FRAMEWORK)/Info.plist.tmp $(NS2_FRAMEWORK)/Info.plist
 	@cp runtime/ns2pro/LICENSE $(NS2_FRAMEWORK)/LICENSE
 ns2pro-test: native-test-ns2pro
+# 手机出包探针（实验，pack/onphone/stage_ios.sh 出暂存、ios/onphone_probe.m 用）：S2A_ONPHONE_STAGE=<暂存目录> 时把暂存里的 Frameworks/*（两个原生库 framework、
+#   CPython 框架与标准库扩展模块 framework）与 onphone/（标准库、仓库子集）原样拷进 App，主程序加 @executable_path/Frameworks 运行路径
+#   （扩展模块按安装名 @rpath/Python.framework/Python 找解释器；壳原先没有运行路径，NS2Pro 按全路径加载）。不给 = 与原来一样的壳
+IOS_ONPHONE_LD := $(if $(S2A_ONPHONE_STAGE),-Xlinker -rpath -Xlinker @executable_path/Frameworks)
 ios: ios-ns2pro
 	@[ -z "$(IOS_MODS)" ] || { echo "🔴 make ios 只出与游戏无关的壳（11-04 全外置）：不再收 IOS_MODS；按款组装用 pack/ship_ext.py build"; exit 1; }
 	@rm -rf $(IOS_APP) && mkdir -p $(IOS_APP) $(BUILD)/ios
 	@mkdir -p $(IOS_APP)/Frameworks && cp -R $(NS2_FRAMEWORK) $(IOS_APP)/Frameworks/
+	@[ -z "$(S2A_ONPHONE_STAGE)" ] || { cp -R $(S2A_ONPHONE_STAGE)/Frameworks/. $(IOS_APP)/Frameworks/ && cp -R $(S2A_ONPHONE_STAGE)/onphone $(IOS_APP)/onphone; } || { echo "🔴 手机出包探针暂存拷不进 App（$(S2A_ONPHONE_STAGE)）"; exit 1; }
 	@cp -R ios/Settings.bundle $(IOS_APP)/Settings.bundle
 	@cp -R ios/l10n/*.lproj $(IOS_APP)/   # 宿主界面字符串表（ios/s2a_l10n.h S2AL）：<语言>.lproj/S2ArmHost.strings 放主 bundle；同目录 InfoPlist.strings 是权限说明的译文（#316）
 	@for l in zh-Hans zh-Hant en ja es fr; do python3 launchers/shared/experience_strings.py --lang $$l > $(BUILD)/ios/error_$$l.strings || { echo "🔴 装机 / 导入失败文案生成失败（launchers/shared/experience_strings.py --lang $$l）"; exit 1; }; cat $(BUILD)/ios/error_$$l.strings >> $(IOS_APP)/$$l.lproj/S2ArmHost.strings; done   # 失败按码说人话（app.m install_error_text）：码表单一来源 experience.v1.json，生成的键只进包、不进仓库表
 	@$(call ios_objs_cached,$(BUILD)/ios/obj_app,-fobjc-arc $(NATIVE_INC) -Iruntime/src -Iruntime/ns2pro/include,$(IOS_SRCS))
 	$(IOS_LD_REPRO) $(IOS_CC) -fobjc-arc $(IOS_LD_DET) -Wl,-oso_prefix,$(IOS_BUILD_ABS)/ -o $(IOS_APP)/S2Arm $(call ios_objlist,$(BUILD)/ios/obj_app,$(IOS_SRCS)) $(IOS_LIBS) \
-	  -framework UIKit -framework Foundation -framework CoreGraphics $(IOS_SHELLUI_LINK) $(call S2A_WEAK_U,ios) -Wl,-S
+	  -framework UIKit -framework Foundation -framework CoreGraphics $(IOS_SHELLUI_LINK) $(call S2A_WEAK_U,ios) $(IOS_ONPHONE_LD) -Wl,-S
 	@rm -rf $(BUILD)/ios/S2Arm.dSYM $(IOS_APP)/S2Arm.dSYM   # 主程序链接带 -Wl,-S（不留调试映射），没有调试符号包可出；函数符号表照留，atos / 宿主 dladdr 照常符号化
 	@[ "$(S2A_SHELLUI)" != 1 ] || cp -R $(SHELLUI_PRODUCTS)/S2ArmShellUI_ShellUI.bundle $(IOS_APP)/   # 游戏库界面资源包（本地化 + 字体）
 	@[ "$(S2A_SHELLUI)" != 1 ] || python3 pack/feature_bundle.py docs/site $(IOS_APP)/Feature   # 新功能介绍（iPhone 两页，和电脑共用 docs/site/feature.json 与图）
@@ -259,6 +265,7 @@ ios: ios-ns2pro
 	@/usr/bin/plutil -insert NSLocalNetworkUsageDescription -string "Local multiplayer: find other devices on the same Wi-Fi and join the same room." $(IOS_APP)/Info.plist; /usr/bin/plutil -insert NSBonjourServices -json '["_s2arm-ldn._tcp"]' $(IOS_APP)/Info.plist   # ldn_lan.m；主值英文（开发区域 en），中文在 ios/l10n/zh-Hans.lproj/InfoPlist.strings（#316，上面 cp -R 一并拷进包）
 	@[ $(S2A_APPLE_OS) != ios ] || /usr/bin/plutil -insert UISupportedExternalAccessoryProtocols -json '["com.xiaoji.M2boot"]' $(IOS_APP)/Info.plist   # 配件协议白名单：没声明就开不了 EASession（ios/ea_rumble.h，#462）
 	@/usr/bin/plutil -insert NSBluetoothAlwaysUsageDescription -string "Connect a Switch 2 Pro Controller when enabled in Settings." $(IOS_APP)/Info.plist
+	@[ $(S2A_APPLE_OS) != ios ] || /usr/bin/plutil -insert BGTaskSchedulerPermittedIdentifiers -json '["$(IOS_BUNDLE).onphonepack.*"]' $(IOS_APP)/Info.plist   # 手机出包的「继续处理」后台任务（iOS 26+ BGContinuedProcessingTask，ios/onphone_pack_ui.m）：名字要以包名开头、通配结尾；包名被改（装机工具改包名）时注册不上，只剩 beginBackgroundTask
 	@/usr/bin/plutil -insert NSMicrophoneUsageDescription -string "Lets games that use the microphone (such as humming or blowing into it) hear you." $(IOS_APP)/Info.plist   # 游戏开输入流时收音（#2151，C# AppleHardwareDeviceSessionInput）；没有这键首次收音即被系统杀掉。译文在 ios/l10n/*.lproj/InfoPlist.strings
 	@/usr/bin/plutil -insert UIApplicationSceneManifest -json '{"UIApplicationSupportsMultipleScenes":false,"UISceneConfigurations":{"UIWindowSceneSessionRoleApplication":[{"UISceneConfigurationName":"Default","UISceneDelegateClassName":"S2ASceneDelegate"}]}}' $(IOS_APP)/Info.plist   # iOS 27 场景生命周期（27.1 SDK 强制 UIScene adoption，否则启动即崩）：指向 app.m 的 S2ASceneDelegate
 	@[ "$(S2A_SHELLUI)" != 1 ] || /usr/bin/plutil -insert CFBundleURLTypes -json '[{"CFBundleURLName":"s2arm","CFBundleURLSchemes":["s2arm"]}]' $(IOS_APP)/Info.plist   # 主屏小组件点封面：s2arm://play/<游戏号>（app.m 场景代理交给游戏库「开始」）

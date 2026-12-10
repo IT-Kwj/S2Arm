@@ -30,8 +30,11 @@ static id<MTLFunction> pull_fn(NvShader *vs) {   // 拉取入口（pull_entry）
     if (!vs->pfn_state) {
         vs->pfn_state = 2;
         size_t kl = strlen(vs->key); NSString *path = [NSString stringWithFormat:@"%.*s_bp", (int)(kl > 2 ? kl - 2 : kl), vs->key];
-        // _bp 逐键编（Build.cs PullBuild），不进合批库：入口就叫 main0_d（旧包 main0 / main0_z），不带 _b 合批的 fn_prefix（fnn）
-        NSError *e = nil; id<MTLLibrary> lib = lib_from_pack(path.UTF8String, &e); id<MTLFunction> f = lib_entry(lib, pull_entry(vs));
+        // _bp 按批合编（12-09 起，Build.cs PullFinish → VarBatches，同 _se / _vp）：批库里入口是 s<键>_main0_d；一批编不过退回逐键、旧包逐键编的入口就叫 main0_d（旧包 main0 / main0_z）。
+        //   按库里有没有带前缀的那个名字认（同 nvn_mtl.m se_packed）
+        NSError *e = nil; id<MTLLibrary> lib = lib_from_pack(path.UTF8String, &e);
+        NSString *pe = pull_entry(vs), *pb = [NSString stringWithFormat:@"s%.16s_%@", vs->key, pe];
+        id<MTLFunction> f = lib_entry(lib, lib && [lib.functionNames containsObject:pb] ? pb : pe);
         const char *why = !lib ? "no library" : !f ? "no entry point" : NULL;
         if (f && vs->rf.nb && argcheck_on() && [f newArgumentEncoderWithBufferIndex:vs->rf.abi].encodedLength != vs->arg_len) { why = "its argument buffer differs from the base library's"; f = nil; }
         if (f) { vs->pfn = f; vs->pull_lib = lib; vs->pfn_state = 1; g_pull_loaded++; }

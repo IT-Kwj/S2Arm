@@ -153,7 +153,9 @@ void  s2a_tail_unmap(void *p, uint64_t len, int user);
 int   s2a_tail_has(const void *p);
 void  s2a_tail_note(char *o, size_t cap);
 void s2a_fd_usage(int *open_n, uint64_t *soft, uint64_t *hard);   // 已开文件句柄数（探到 min(软上限, 4096)）+ RLIMIT_NOFILE 软 / 硬上限
-int s2a_gc_limit_pick(uint64_t now, uint64_t later); void s2a_gc_limit_apply(void); void s2a_low_holes_unguarded(uint64_t *largest);   // GC 上限自适应三档（gclimit.c）：0 不设 / 1 总 2 GB / 2 分堆
+int s2a_gc_limit_pick(uint64_t now, uint64_t later); void s2a_gc_limit_apply(void); void s2a_low_holes_unguarded(uint64_t *largest);   // GC 上限自适应四档（gclimit.c）：0 不设 / 1 总 2 GB / 2 分堆 / 3 按需
+int s2a_gc_limit_pick_pack(uint64_t now, uint64_t later);   // 同 pick，按出包余量 1 GB（出包时没有游戏在跑）
+void s2a_gc_limit_for_pack(void (*nx_init)(void));   // 出包库那份 .NET 运行时单独选档：临时改变量 → nx_init（让该运行时初始化）→ 还原；只第一次生效
 uint64_t s2a_window_for_span(uint64_t learned);                     // vawin.c：按学到的跨度该给多大窗口（learned × 1.25 + 2 GiB，1 GiB 取整；0 = 没学到、不限）
 uint64_t s2a_window_host_floor(uint64_t fit);   // vawin.c：宿主下限（空洞 ≥ 22 GiB 给 6 GiB，更小 3 GiB；依据见定义处）
 uint64_t s2a_window_host_below(uint64_t fit, uint64_t learned);   // vawin.c：放不下标准布局时窗口下方留给宿主多少（按学到的跨度，#783）

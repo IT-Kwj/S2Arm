@@ -32078,3 +32078,6 @@ release	0.7.4	f66e7f1c9e5b05db
 step	f66e7f1c9e5b05db	4849a6681ca7d29b	159	着色器外层重卷（OuterReroll.cs）：展开的外层循环卷回（159 款 80114 键新旧各翻一遍，变了 1 键；散存客体输入，未带配置档表的款按空表翻）
 key	4849a6681ca7d29b	a7e735ebdd1075b2
 step	4849a6681ca7d29b	682551e2f7e995b1	3	Maxwell PRMT 四个发射入口（原为未实现桩、整支拒收）：3 款 76705 键新旧各翻一遍，变了 0 键（PRMT 着色器原先整支拒收、不在库里）
+step	682551e2f7e995b1	6ffaaa74bf5e2024	4	着色器包读法改成建记录索引、按序号现读（PkgRead.Pack，手机档内存）：4 款 68270 条记录新旧两种切法逐字节相同，翻译输入不变，变了 0 键
+step	6ffaaa74bf5e2024	e3387a86b53ecd32	2	采样模拟变体目标机原生 min / max 归约 + ColorOnlyTex 每句只解析一次与拼接右值漏判修复 + 翻译各步分配读数：2 款 21061 键新旧各翻一遍，变了 0 键（对拍于指纹 c05eff1dd6dcb537 的树，其后只改注释；本工具比 _b 主翻译；ColorOnlyTex 另有逐支对拍 15253 支全同）
+step	e3387a86b53ecd32	b0fffbdedeeb124c	3	改写各步攒齐一次拼装（Dsh.cs BackEdits：FsLb / FsRd / FsUvx）+ 污点扫描手写 _数字 标识（Taint.cs，去正则）+ 计划签名并行一次算（Unity / Build.cs）+ 拉取库合批（_bp）：3 款 56936 键新旧各翻一遍（dsh_cmp --pkg --cover，逐键比各产物指纹），翻译失败 改前 0 / 改后 0，变了 0 键

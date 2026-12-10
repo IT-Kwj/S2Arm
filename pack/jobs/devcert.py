@@ -1071,8 +1071,8 @@ def sign_app(c, app, log, bid=None):
     bid = bid or got["bundleId"]
     app = Path(app)
     info = app / "Info.plist"
-    pl = plistlib.loads(info.read_bytes())
-    pl["CFBundleIdentifier"] = bid
+    from install import bundle_mod
+    pl = bundle_mod(c).set_bundle_id(plistlib.loads(info.read_bytes()), bid)   # 包名连同后台任务标识前缀一起换（出壳按旧包名写的 <包名>.onphonepack.*）
     info.write_bytes(plistlib.dumps(pl))
     (app / "embedded.mobileprovision").write_bytes(prof)
     for old in app.rglob("_CodeSignature"):   # 壳是未签名模板，这里只防重签时残留

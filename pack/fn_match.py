@@ -65,17 +65,12 @@ def _relative(w):
 
 def load_nso(path):
     """exefs/main（NSO）→ (内存映像, 代码段末尾, 构建号十六进制)"""
-    from lz4blk import lz4_block
-    d = Path(path).read_bytes()
-    if d[:4] != b'NSO0': raise MatchError(f'{path} 不是 NSO')
-    flags = struct.unpack_from('<I', d, 0xc)[0]
-    segs = [struct.unpack_from('<III', d, 0x10 + i * 0x10) for i in range(3)]
-    csz = struct.unpack_from('<III', d, 0x60)
-    img = bytearray(segs[2][1] + segs[2][2])
-    for i, (fo, mo, sz) in enumerate(segs):
-        raw = d[fo:fo + csz[i]]
-        img[mo:mo + sz] = lz4_block(raw, sz) if flags >> i & 1 else raw
-    return bytes(img), segs[0][1] + segs[0][2], d[0x40:0x50].hex()
+    import nso_image   # 按段现读的共用加载器（graphics/nvn/tools）；映像是 bytearray
+    try:
+        img, h = nso_image.load(path)
+    except nso_image.NotNso:
+        raise MatchError(f'{path} 不是 NSO') from None
+    return img, h.segs[0][1] + h.segs[0][2], h.build_id[:16].hex()
 
 
 class Image:

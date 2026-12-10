@@ -83,8 +83,9 @@ static partial class P {
     sealed class UsageError : Exception { public UsageError(string m) : base(m) { } }
     static int Main(string[] a) {
         // 输出固定 UTF-8（无 BOM）：Windows 上 .NET 控制台缺省按系统代码页（中文 Windows 为 GBK）编码，调用方按 UTF-8 读会解不开
-        //   （11-04 Windows 出包机01007EF00011E000：追加内容阶段读 --nacp-only 的中文提示报 UnicodeDecodeError）；Mac / Linux 缺省本就是 UTF-8，字节不变
-        Console.OutputEncoding = new System.Text.UTF8Encoding(false);
+        //   （11-04 Windows 出包机01007EF00011E000：追加内容阶段读 --nacp-only 的中文提示报 UnicodeDecodeError）；Mac / Linux 缺省本就是 UTF-8，字节不变，所以只在 Windows 上设
+        //   （iOS 的 ConsolePal 不支持设输出编码，一设就抛 PlatformNotSupportedException、进程被 FailFast：12-07 手机出包探针真机局）
+        if (OperatingSystem.IsWindows()) Console.OutputEncoding = new System.Text.UTF8Encoding(false);
         try {
             while (true) {
                 try { return Run(a); }

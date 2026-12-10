@@ -2380,8 +2380,8 @@ static void data_in_text(void) {
 }
 /* 社区补丁写进代码段尾巴（代码段结尾到 ro 开头之间的填充）的新代码字（#1628：FPSLocker 在旷野之息 1.9.0 主程序末尾放新函数，里面读计时器）。
    这段不在代码段里，分析不覆盖；scan() 把这里的字也当代码看，要改写的（读计时器 / svc / 线程寄存器 / ctr）照常记成改写点，生成时同代码段里的点 */
-static A g_cptail[4096];
-static int g_ncptail;
+static TLS A g_cptail[4096];
+static TLS int g_ncptail;
 static int cp_tail(A a) {
   for (int i = 0; i < g_ncptail; i++)
     if (g_cptail[i] == a) return 1;
@@ -4146,7 +4146,7 @@ static int veneer_row(A off, char* a1, char* a2, char* a3, const char* tag) {
 /* 改前先核本模块所有 c 行原字（在原始代码上、一次）：同表的行成组配合（word 跳过两条 + adrp_slot / ldr_slot 读槽），只改一半会拿游戏原来的寄存器当基址读、
  * 或步长读到垃圾值，所以全有或全无（原生层线 10-26 审出）。有一行不符：本模块的 c 行一行都不改，打一行 [黄] 列出不符的偏移、计 fps_orig_skip、不算缺口；
  * 表的运行时行（w / slot 等，runtime/src/fps.c）照常生效（维护者 10-26：版本对不上也要试，不整款放弃） */
-static int fps_skip;
+static TLS int fps_skip;
 static int fps_precheck(FILE* f) {
   char line[512], bad[400] = "";
   int nbad = 0;
@@ -4259,8 +4259,8 @@ typedef struct {
   A off, at; /* at：搬进补丁区后的地址 */
   uint32_t w;
 } CaveW;
-static CaveW* g_cave;
-static int g_ncave, g_ccave, g_cave_ok;
+static TLS CaveW* g_cave;
+static TLS int g_ncave, g_ccave, g_cave_ok;
 static int cave_find(A t) {
   int lo = 0, hi = g_ncave;
   while (lo < hi) {
@@ -4394,8 +4394,8 @@ static void gen_cpatch(void* q) {
 }
 /* 社区补丁认领的指令（cpatch_rows(0) 收全部 w / p 行的偏移）：widen() 跳过落在这里的宽屏候选点——补丁表只在本款没有我方宽屏表时才放行
    宽屏候选点（pack/cpatch.py taken_at），同一条指令让给补丁，不两套叠改 */
-static A g_cpclaim[4096];
-static int g_ncpclaim;
+static TLS A g_cpclaim[4096];
+static TLS int g_ncpclaim;
 static int cp_claimed(A off, A n) {
   for (int i = 0; i < g_ncpclaim; i++)
     if (g_cpclaim[i] >= off && g_cpclaim[i] < off + n) return 1;

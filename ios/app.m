@@ -1284,7 +1284,14 @@ static void cloud_seed_prefetch(void) {
     }
     LOG("云端管线种子：游戏库出现，%d 款按需补取（已有的按 ETag 比对，没变不重取）", n);
 }
-void s2a_shell_library_appeared(void) { static int once; if (!once++) { BOOT_MARK("游戏库界面可操作"); test_picker(); cloud_seed_prefetch(); } }
+void s2a_shell_library_appeared(void) {
+    static int once; if (once++) return;
+    BOOT_MARK("游戏库界面可操作"); test_picker(); cloud_seed_prefetch();
+#if !TARGET_OS_TV
+    void s2a_pipelines_bg_kick(const char *); s2a_pipelines_bg_kick(NULL);   // ios/onphone_pack.m：上次没编完的装完后台基础管线接着编（被杀 / 玩着退出不丢进度）
+    void s2a_onphone_pack_offer_resume(void); s2a_onphone_pack_offer_resume();   // 上次出包没做完（被杀 / 失败）：弹出包页等玩家继续或放弃
+#endif
+}
 int s2a_game_install_state(const char *proc_docs, const char *gid);   // pack_apply.c
 int s2a_shell_game_install_state(const char *gid) {
 #if !TARGET_OS_TV

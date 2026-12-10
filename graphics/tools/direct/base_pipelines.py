@@ -300,6 +300,8 @@ def main():
 
         def one(job):
             v, f, entry, fname = job
+            # 拉取入口的真名：_bp 按批合编（12-09 起）时批库里是 s<顶点键前 16 位>_<入口>，逐键编 / 旧包就是入口本名（同设备 nvn_hybrid.inc pull_fn）；随包文件名照旧按入口本名（path → bkey）
+            entry = (lambda b: b if b in seg(v, K_BP)[2][0] else entry)(f's{v[:16]}_{entry}')
             vi, fi = fn_id(v, K_BP, entry), fn_id(f, K_B, fname)
             cf = cached(vi[0], entry, vi[1], fi[0], fname, fi[1]) if vi and fi else None
             if cf and cf.is_file() and cf.stat().st_size:   # 先查缓存：命中就不包单函数库（包不成按整段的，键同样能算出、同样先查）

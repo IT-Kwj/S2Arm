@@ -146,6 +146,11 @@ static int run(int hybrid) {
         VERIFY(pz && [pz.name isEqual:@"main0_d"], "⓪ 新包、近平面 0 模式（ventry main0_z）：拉取入口 %s（期望 main0_d）", pz.name.UTF8String ?: "-");
         VERIFY(po && [po.name isEqual:@"main0"] && poz && [poz.name isEqual:@"main0_z"], "⓪ 旧包（库里没有 main0_d）：GL 模式拉取入口 %s（期望 main0）、近平面 0 模式 %s（期望 main0_z）", po.name.UTF8String ?: "-", poz.name.UTF8String ?: "-");
         NvShader *fn0 = shader(lib, @"fa", "eeeeeeeeeeeeeeee_b", 1);
+        // 批库（12-09 起 _bp 按批合编）：库 cccc… 只有 scccc…_main0_d → 载入带前缀的入口；随包文件名仍按入口本名 main0_d（出包基础管线同名）
+        NvShader *vsb = shader(lib, @"main0", "cccccccccccccccc_b", 0); vsb->has_pull = 1; vsb->pull_rt = 1;
+        id<MTLFunction> pb = pull_fn(vsb);
+        VERIFY(pb && [pb.name isEqual:@"scccccccccccccccc_main0_d"] && vsb->pfn_state == 1, "⓪ 批库的拉取入口：%s（期望 scccccccccccccccc_main0_d）、状态 %d（期望 1）", pb.name.UTF8String ?: "-", vsb->pfn_state);
+        VERIFY([hybrid_pkg_name(vsb, fn0) isEqual:pkg_name("cccccccccccccccc_b", "eeeeeeeeeeeeeeee_b")], "⓪ 批库随包文件名：%s（期望 = 入口本名 main0_d 的 shasum）", hybrid_pkg_name(vsb, fn0).UTF8String);
         NSString *n_gl = hybrid_pkg_name(vs, fn0), *n_z = hybrid_pkg_name(vsz, fn0), *n_o = hybrid_pkg_name(vso, fn0), *n_oz = hybrid_pkg_name(vsoz, fn0);
         VERIFY([n_gl isEqual:pkg_name("aaaaaaaaaaaaaaaa_b", "eeeeeeeeeeeeeeee_b")] && [n_z isEqual:n_gl], "⓪ 新包随包文件名：GL 模式 %s、近平面 0 模式 %s（期望都 = 入口 main0_d 的 shasum）", n_gl.UTF8String, n_z.UTF8String);
         VERIFY([n_o isEqual:pkg_name_e("bbbbbbbbbbbbbbbb_b", "eeeeeeeeeeeeeeee_b", "main0")] && [n_oz isEqual:pkg_name_e("bbbbbbbbbbbbbbbb_b", "eeeeeeeeeeeeeeee_b", "main0_z")],

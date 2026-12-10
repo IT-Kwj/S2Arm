@@ -603,7 +603,7 @@ def clone(source, destination, progress=None):
     # macOS clonefile is an optimization, never part of the data format.
     import ctypes
     copied = False
-    if sys.platform == "darwin" and hasattr(ctypes.CDLL(None), "clonefile"):   # Windows 上 CDLL(None) 直接抛 TypeError（11-07 内置引擎初始化）
+    if sys.platform in ("darwin", "ios", "tvos") and hasattr(ctypes.CDLL(None), "clonefile"):   # iOS / tvOS：App 内出包，同为 APFS   # Windows 上 CDLL(None) 直接抛 TypeError（11-07 内置引擎初始化）
         libc = ctypes.CDLL(None, use_errno=True)
         copied = libc.clonefile(os.fsencode(source), os.fsencode(destination), 0) == 0
     if not copied:
@@ -624,7 +624,7 @@ def clone_tree(source, destination):
     逐文件 10.6 秒；真机测试链收资源包那天逐文件拖到 600 秒）。源里有软链（逐文件那条跟随软链拷内容，整棵克隆会原样留软链）、
     跨卷、非 APFS、Windows：退回逐文件（能克隆的仍克隆）。→ True = 整棵一次克隆成"""
     source, destination = Path(source), Path(destination)
-    if sys.platform == "darwin" and not any(os.path.islink(os.path.join(d, n)) for d, ds, fs in os.walk(source) for n in ds + fs):
+    if sys.platform in ("darwin", "ios", "tvos") and not any(os.path.islink(os.path.join(d, n)) for d, ds, fs in os.walk(source) for n in ds + fs):
         import ctypes
         libc = ctypes.CDLL(None, use_errno=True)
         make_dirs(destination.parent)

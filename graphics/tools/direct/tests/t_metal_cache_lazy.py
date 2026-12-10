@@ -64,32 +64,26 @@ static class Store {
 }
 class CompileError : Exception { public CompileError(string m) : base(m) {} }
 sealed class CompileTimeout : CompileError { public CompileTimeout(string m) : base(m) {} }
+sealed class DFailError : Exception { public DFailError(string m) : base(m) {} }
+interface IMetalBackend { byte[] Compile(byte[] src, string name); }
+sealed class FakeBackend : IMetalBackend {   // 编译后端（MetalBackend.cs 的接口）只换成假的：一次编译 = 一次调用
+    public byte[] Compile(byte[] src, string name) { Metal.CompilerCalls++; return Metal.Output; }
+}
 static class Metal {
-    public static readonly Dictionary<string, (string[] Cmd, string Sdk, byte[] Ident)> T = new() {
-        ["mac"] = (new[] {"metal"}, "fake-sdk", Encoding.UTF8.GetBytes("synthetic-compiler")) };
+    public static readonly Dictionary<string, (IMetalBackend B, byte[] Ident)> T = new() {
+        ["mac"] = (new FakeBackend(), Encoding.UTF8.GetBytes("synthetic-compiler")) };
+    static volatile bool DFailed; static string DFailWhy;
+    static long CcTicks, StTicks;   // 编译 / 入仓计时（Build.cs Metal.CcTicks / StTicks，分段读数用）：本测不读
     public static string Work;
     static SemaphoreSlim Gate = new(1);
     public static readonly ConcurrentDictionary<string, long> St = new();
     static readonly ConcurrentBag<(double S, string Target, int Bytes)> Times = new();
-    static readonly ConcurrentDictionary<string, string[]> Pch = new();
-    const int PchTrip = 8;
     public static byte[] Output = new byte[] {1, 2, 3};
     public static int CompilerCalls;
-    static IEnumerable<string> Native(string[] cmd) => cmd;
-    static string[] Tool(string sdk, params string[] cmd) => cmd;
-    static int Limit(long bytes) => 180;
-    static (int, string) Exec(string[] args, int limitS) {
-        CompilerCalls++;
-        string file = args[Array.IndexOf(args, "-o") + 1];
-        File.WriteAllBytes(file, file.EndsWith(".metallib") ? Output : new byte[] {0});
-        return (0, "");
-    }
-    static string EnvProblem() => null;
-    static string DiskFull(string s) => null;
-    static string OpenFail(string s) => null;
-    static string CompilerWhy(string s) => s;
-    static string Trunc(string s, int n) => s;
-    static void Note(string s) {}
+    static void KeepSrc(string target, byte[] lib, byte[] src) {}
+    // 手机编译路数（MetalBackend.cs PhoneLanes）：本测走桌面路径，FixedLanes 恒 false，编译服务被杀的重试分支不进
+    static readonly bool FixedLanes = false;
+    static class PhoneLanes { public static bool IsServiceKilled(string m) => false; public static void Killed(string m) {} }
 __METHOD__
 }
 static class TestProgram {
@@ -110,13 +104,13 @@ static class TestProgram {
     public static int Main(string[] args) {
         Metal.Work = args[0];
         byte[] cold = Compile("plain", out var sourceKey);
-        Check(sourceKey == Expected() && Metal.CompilerCalls == 2 && CountedHash.Count == 2, "cold source-independent library key/compiler/hash count");
+        Check(sourceKey == Expected() && Metal.CompilerCalls == 1 && CountedHash.Count == 2, "cold source-independent library key/compiler/hash count");
         Store.Entries.Clear();
         Store.Put(Expected(), new() { ["lib"] = new byte[] {1, 2, 3} });
         byte[] hot = Compile("different-name", out var hotKey);
         Check(CountedHash.Count == 1, "source hit uses one full-source hash");
         Check(Store.Reads.SequenceEqual(new[] {sourceKey}), "source hit reads only source key");
-        Check(hot.SequenceEqual(cold) && hotKey == sourceKey && Metal.CompilerCalls == 2, "source hit preserves bytes/key and avoids compiler");
+        Check(hot.SequenceEqual(cold) && hotKey == sourceKey && Metal.CompilerCalls == 1, "source hit preserves bytes/key and avoids compiler");
         Check(Metal.St["mac reused"] == 1 && Metal.St["mac compiled"] == 1, "cache statistics preserved");
         Store.Entries.Clear();
         Metal.Output = Encoding.UTF8.GetBytes("synthetic global constructor: ctor.metal");
@@ -130,7 +124,7 @@ static class TestProgram {
         Check(namedHot.SequenceEqual(named) && namedHotKey == namedKey && Metal.CompilerCalls == before, "named hit preserves bytes/key and avoids compiler");
         Metal.Output = Encoding.UTF8.GetBytes("synthetic global constructor: 另一名称.metal");
         byte[] other = Compile("另一名称", out var otherKey);
-        Check(Metal.CompilerCalls == before + 2 && otherKey == Expected("另一名称") && !other.SequenceEqual(named), "other filename cannot reuse named library");
+        Check(Metal.CompilerCalls == before + 1 && otherKey == Expected("另一名称") && !other.SequenceEqual(named), "other filename cannot reuse named library");
         return failures == 0 ? 0 : 1;
     }
 }

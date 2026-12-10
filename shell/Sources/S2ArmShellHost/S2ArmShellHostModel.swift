@@ -524,7 +524,8 @@ public final class S2ArmShellHostModel {
         actions.onImportSigningCert = { s2a_shell_cert_p12() }
         actions.onSideStoreSigningCert = s2a_shell_cert_sidestore_ok() != 0 ? { s2a_shell_cert_sidestore() } : nil   // LiveContainer 里不给（#2226）
         actions.onGetSigningCert = { s2a_shell_cert_get() }   // 库卡片「需要签名证书」的主按钮
-        actions.onImportProgram = { id in s2a_shell_pick_s2arm(id) }   // 库卡片「导入 .s2arm…」：还缺 .s2arm 的款、0.5 老款
+        actions.onImportProgram = { id in s2a_shell_pick_s2arm(id) }
+        actions.onPackOnPhone = s2a_shell_onphone_pack_ok() != 0 ? { s2a_shell_onphone_pack() } : nil   // 游戏库设置「在这台 iPhone 上出包」（0.8.0，宿主 ios/onphone_pack_ui.m）；App 没带出包组件不出这一行   // 库卡片「导入 .s2arm…」：还缺 .s2arm 的款、0.5 老款
         actions.onExportGame = { id in s2a_shell_export_game(id) }   // 长按「导出这一款…」（0.6.3）：生成 .s2arm + .img 交「文件」App
         actions.onAddToHome = { [weak self] id in self?.openHomeShortcut(id) }   // 长按「添加到主屏幕…」：引导后开官网启动页（HomeShortcut.swift）
         // 游戏库设置「游戏来源」（GameSources.swift）：加文件夹 = 系统选择器选好后存书签、当场扫；移除 = 从它接来的款拿掉（外部文件不动）

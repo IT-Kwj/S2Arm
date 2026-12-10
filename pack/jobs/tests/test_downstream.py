@@ -689,5 +689,37 @@ class DownstreamInput(unittest.TestCase):
         self.assertEqual(ds._downstream_input(self.c, self.ex, self.d / "work"), (self.ex, None))
 
 
+class InstallIosBgTaskIds(unittest.TestCase):
+    """install_ios 改包名时后台任务标识前缀跟着换（直接赋 CFBundleIdentifier 留旧前缀：真机「继续处理任务注册不了」、后台只剩约 30 秒）。
+    期望手写（包名按 bundle_id 规则 io.s2arm.ds.<方案>.<团队号小写>）；ditto 真解，写完 Info.plist 后 install_entitlements 处截停读盘"""
+    def test_bgtask_prefix_follows_bundle_id(self):
+        import types
+        import install as inst
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d); ipa = d / "in.ipa"
+            with zipfile.ZipFile(ipa, "w") as z:
+                z.writestr("Payload/D.app/Info.plist", plistlib.dumps({"CFBundleIdentifier": "com.down.demo", "CFBundleExecutable": "D",
+                    "BGTaskSchedulerPermittedIdentifiers": ["com.down.demo.onphonepack.*", "other.vendor.task", "com.down.demox.y"]}))
+                z.writestr("Payload/D.app/D", b"bin")
+            (d / "private").mkdir()
+            c = types.SimpleNamespace(engine=d / "engine", private=d / "private", task="t", r={}, begin=lambda *a: None, env=lambda: {})
+            seen = {}
+            class Stop(Exception): pass
+            def ents(t, team):
+                app = next((p for p in (d / "private").glob("s2a-ds-install-*/Payload/D.app")))
+                seen["info"] = plistlib.loads((app / "Info.plist").read_bytes()); raise Stop
+            P = unittest.mock.patch.object
+            with P(ds, "need_record", return_value={"ipa": str(ipa)}), P(inst, "xcode_teams", return_value=[]), \
+                    P(inst, "pick_team", return_value={"id": "ABCDE12345"}), P(inst, "phone", return_value={"id": "dev"}), \
+                    P(inst, "udid_of", return_value="u"), P(ds, "install_entitlements", ents):
+                with self.assertRaises(Stop):
+                    ds.install_ios(c, {"id": TITLE}, {"id": "demo", "name": "Demo", "targets": {"ios": {}}})
+            got = seen["info"]
+            self.assertEqual(got["CFBundleIdentifier"], "io.s2arm.ds.demo.abcde12345")
+            self.assertEqual(got["BGTaskSchedulerPermittedIdentifiers"],
+                             ["io.s2arm.ds.demo.abcde12345.onphonepack.*", "other.vendor.task", "com.down.demox.y"])
+            self.assertEqual(got["CFBundleExecutable"], "D")
+
+
 if __name__ == "__main__":
     unittest.main()
