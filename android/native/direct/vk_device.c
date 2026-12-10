@@ -688,6 +688,9 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
         device_ext[device_ext_count++] = "VK_EXT_sampler_filter_minmax";
     }
     fprintf(stderr, "[s2a] vk sampler minmax: enabled=%d image_mapping=%d\n", out->sampler_minmax_enabled, out->minmax_image_mapping);
+    // VK_EXT_memory_budget：只读 heap usage/budget 监控（暂存预触只读余量，不参与淘汰）。
+    out->memory_budget_enabled = has_device_extension(out->physical, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    if (out->memory_budget_enabled) device_ext[device_ext_count++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
     out->device_extension_count = device_ext_count;
 
     // #975：NVN 16 位打包格式的路由（格式表在 nvn_vk_format.c 的 k_p16，弱引用同 #398 深度替换）。

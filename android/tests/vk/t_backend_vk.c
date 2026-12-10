@@ -61,6 +61,7 @@ void nvn_plat_safepoint(void) {}
 static int g_upscale_flag = -1;   // -1 = 后端缺省（关），>= 0 = 读成这个值
 static int g_compute_warm = -1;
 static int g_tex_upload_pool_off;   // 只在打开旧暂存池对照会话时置位
+static int g_stg_pretouch_off;      // 冷分配用例在打开会话时关闭预触
 static int g_xfer_batch_off;       // C210 的逐条拷贝对照
 #ifdef S2A_PIPE_CREATION_FEEDBACK_TEST
 static int g_creation_feedback_off;
@@ -91,6 +92,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_pool_rec") && g_pool_rec_flag >= 0) return g_pool_rec_flag;
     if (!strcmp(name, "nvk_compute_warm")) return g_compute_warm < 0 ? dflt : g_compute_warm;
     if (!strcmp(name, "nvk_tex_upload_pool") && g_tex_upload_pool_off) return 0;
+    if (!strcmp(name, "nvk_stg_pretouch") && g_stg_pretouch_off) return 0;
     if (!strcmp(name, "nvk_xfer_batch") && g_xfer_batch_off) return 0;
     if (!strcmp(name, "display_timing") && g_shown_timing_test) return 1;
     if (!strcmp(name, "nvk_dset_rec")) {
@@ -2201,11 +2203,11 @@ static void c197_bc_upload_in_segment(void) {
 
 // C198：同一段里大量 / 大尺寸 CPU BC 上传（三张 1024x1024 BC1 全 mip 链 + 一张 128x128x8 BC4 3D，共 41 片）。
 //   旧档按尺寸分配，大块随段释放，峰值不超过「压缩总量 + 每片对齐 + 两块标准块」。
-//   默认档每张 BC1 的首级 512 KiB 加对齐跨过桶边界，共占三个 1 MiB 桶，尾级和 BC4 切片都能放进已有块。
+//   默认档统一 16 MiB 块：三张 BC1 全链 + BC4 切片都在同一块里 bump，峰值就是一块。
 //   两档均核对 41 片解码临时图的保活与释放，并读回 BC1 两头 mip 和 BC4 全部八个切片。
 static nvn_gpu_tex make_tex_3d_levels(uint32_t w, uint32_t h, uint32_t depth, uint32_t levels, uint32_t fmt, uint32_t usage);
 static void c198_bc_bulk_upload(int pool_on) {
-    enum { N2 = 3, W2 = 1024, L2 = 11, W3 = 128, D3 = 8, STD = 256 * 1024, BUCKET = 1024 * 1024 };
+    enum { N2 = 3, W2 = 1024, L2 = 11, W3 = 128, D3 = 8, STD = 256 * 1024 };
     static const uint16_t col565[N2] = {0xf800, 0x07e0, 0x001f};
     static const uint8_t want[N2][4] = {{255,0,0,255},{0,255,0,255},{0,0,255,255}};
     nvn_gpu_tex tex[N2 + 1] = {0}; nvn_gpu_err e = {0}; nvn_gpu_rc r;
@@ -2247,8 +2249,8 @@ static void c198_bc_bulk_upload(int pool_on) {
     pthread_mutex_lock(&g_bc_track_mu); int img_peak = g_bc_img_peak; VkDeviceSize stage_peak = g_bc_stage_peak; pthread_mutex_unlock(&g_bc_track_mu);
     CHECK(img_peak == 2 * slices, "C198 段内应持有每片的临时图 + 输入图（%d 片 → %d 张），实得峰值 %d", slices, 2 * slices, img_peak);
     if (pool_on) {
-        CHECK(stage_peak == N2 * BUCKET, "C198 默认桶化暂存峰值：期望 %u → %llu 字节",
-              (unsigned)(N2 * BUCKET), (unsigned long long)stage_peak);
+        CHECK(stage_peak == (VkDeviceSize)(16u << 20), "C198 默认 16MiB 块暂存峰值：期望 %u → %llu 字节",
+              (unsigned)(16u << 20), (unsigned long long)stage_peak);
     } else {
         CHECK(stage_peak >= dedicated && stage_peak <= total + (VkDeviceSize)slices * 16 + 2u * STD,
               "C198 旧档新建暂存峰值 %llu 字节：应 ≥ 大切片合计 %llu、≤ 压缩总量 %llu + 对齐 + 两块标准块",
@@ -2276,7 +2278,7 @@ static void c198_bc_bulk_upload(int pool_on) {
     pthread_mutex_lock(&g_bc_track_mu); VkDeviceSize stage_left = 0;
     for (int k = 0; k < BC_TRACK_MAX; k++) if (g_bc_bufs[k] && g_bc_buf_size[k] != STD) stage_left += g_bc_buf_size[k];
     pthread_mutex_unlock(&g_bc_track_mu);
-    const unsigned want_left = pool_on ? N2 * BUCKET : 0;
+    const unsigned want_left = pool_on ? (16u << 20) : 0;   // 默认档段末把整块 16MiB 还给池，块还活着；旧档大块随段销毁
     CHECK(stage_left == want_left, "C198 段完成后大块暂存：期望 %u → %llu 字节",
           want_left, (unsigned long long)stage_left);
     g_bc_track = 0;
@@ -12813,7 +12815,10 @@ int main(int argc, char **argv) {
         c197_bc_upload_in_segment();
         CHECK(OK(nvn_gpu_close(5000000000ull, &e72)), "C197 close：%d %s", e72.rc.code, e72.why);
         for (int pool_on = 0; pool_on <= 1; pool_on++) {
-            if (!(pool_on ? open_backend() : open_backend_without_tex_upload_pool())) return 1;
+            g_stg_pretouch_off = 1;
+            const int opened = pool_on ? open_backend() : open_backend_without_tex_upload_pool();
+            g_stg_pretouch_off = 0;
+            if (!opened) return 1;
             c198_bc_bulk_upload(pool_on);
             CHECK(OK(nvn_gpu_close(5000000000ull, &e72)), "C198 close：%d %s", e72.rc.code, e72.why);
         }
