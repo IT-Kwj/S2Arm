@@ -493,6 +493,7 @@ class FlowTests(unittest.TestCase):
         r, it = self._ready([self._dev()])
         self.assertIn("（数据线）", it["connected"]["title"]); self.assertEqual(it["connected"]["detail"], "")   # 插着线：不提醒
 
+    @um.patch("sys.platform", "darwin")   # 测 Mac 出包机这支（读设备失败说原因）；Linux / Windows 只报连着的手机，另一支
     def test_probe_reports_why_device_list_unreadable(self):
         """出包页设备探测：读不到设备列表（超时）→ connected 空 + connectedError 带原因，界面据此说「读不到」而不是「把 iPhone 插上」；读得到 → connectedError 空"""
         self.c.r["developerDir"] = str(self.root / "synthetic-developer")   # 设备特征库查询都打桩：不读跑测这台机器上的 Xcode（没装 Xcode 的 Linux 门禁也能跑）

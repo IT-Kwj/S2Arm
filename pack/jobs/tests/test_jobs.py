@@ -744,6 +744,7 @@ class JobsTests(unittest.TestCase):
                     self.assertIn("重签", got[0]["summary"])
 
     @shared_extract
+    @unittest.mock.patch("ipa.LINUX", False)   # 测 Mac 发版应用这支（随包壳 + 应用自带读取器）；Linux 出包机走预编壳那支，另测
     def test_ipa_calls_oneclick_with_player_keys_fonts_and_ios(self):
         # 打 iPhone 包：没 SDK → 提示一键安装；有 SDK → 调引擎里的 oneclick.sh，带应用字体、iOS 平台、出到这款文件夹的 build/ios；交付件搬进 image/ios，单款 ipa 不留
         self.player_keys()   # 加密原件出包开头要 prod.keys（library.require_game，v0.3.1）
@@ -830,6 +831,7 @@ class JobsTests(unittest.TestCase):
         self.assertEqual(len(notes), 1); self.assertIn("清理中间产物没有完成", notes[0][0]); self.assertEqual(notes[0][1], "warning")
 
     @shared_extract
+    @unittest.mock.patch("ipa.LINUX", False)   # 测 Mac 发版应用这支（随包壳 + 应用自带读取器）；Linux 出包机走预编壳那支，另测
     def test_ipa_result_is_the_delivered_file_not_the_newest_in_output(self):
         # #67 qidian99 反证：输出目录里有修改时间更「新」（2100 年）的旧 IPA 和资源包，本轮交付的是 current-title.ipa → 搬进 image/ios 的必须是本轮的资源包，不按 mtime 挑
         self.player_keys()   # 加密原件出包开头要 prod.keys（library.require_game，v0.3.1）
@@ -943,6 +945,7 @@ class JobsTests(unittest.TestCase):
             p.wait()
 
     @shared_extract
+    @unittest.mock.patch("ipa.LINUX", False)   # 测 Mac 发版应用这支（随包壳 + 应用自带读取器）；Linux 出包机走预编壳那支，另测
     def test_ipa_aoc_missing_becomes_warning(self):
         # 审计 P1-74：追加内容没解出，本体照常出（不挡），但结果事件的 aoc_missing 要成一条黄字 aoc_missing，任务记「完成（有警告）」、完成页不画完成章
         self.player_keys()   # 加密原件出包开头要 prod.keys（library.require_game，v0.3.1）
@@ -1041,6 +1044,7 @@ class JobsTests(unittest.TestCase):
                     self.assertEqual(c.env().get("S2A_CRASH_QUIET"), want)
 
     @shared_extract
+    @unittest.mock.patch("ipa.LINUX", False)   # 测 Mac 发版应用这支（随包壳 + 应用自带读取器）；Linux 出包机走预编壳那支，另测
     def test_dotnet_wrapper_fallback_and_ipa_environment(self):
         self.player_keys()   # 加密原件出包开头要 prod.keys（library.require_game，v0.3.1）
         import unittest.mock as um, ipa, shlex
