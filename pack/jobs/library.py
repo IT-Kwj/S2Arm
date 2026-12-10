@@ -2149,6 +2149,7 @@ def catalog(c):
     if startup:
         sweep_residue(c)   # 崩溃 / 断电 / 被杀留下的解包与中间产物：启动时扫一次（剃刀 H14：原先每次刷新都扫两遍；正常失败与取消由 clean_after_stop 当场清）
         sweep_trash(c)   # 删除时挪进 .s2a-trash 而当时没删干净的：同在启动时清一次（玩家反馈 11-11 删除先挪再删）
+        sweep_shared_due(c)   # 删除时有别的款在出包、没清成的共用编译缓存：启动时补清（#2916）
         sweep_private_tmp(c)   # 作业被打断（卡死 / 强退 / 断电）留在私有目录的临时目录：同在启动时清一次（#1471）
         unseal_builds(c)   # 旧版本留下的只读 RomFS 共享存储：每款一次加回写权限，玩家手动删旧产物不再被挡
     cat = c.catalog()
@@ -2343,15 +2344,35 @@ def delete_shared_caches(c, gid, root):
     from core import trace
     out = []
     with c.idle("execution") as free:
+        caches = [p for p in (root / "cache" / "air", root / "cache" / "pso", root / "run" / "gal_dl_cache") if p.exists() or p.is_symlink()]   # = shared_compiler_caches：游戏文件夹已挪走，这里认不出这款，用删前取的根
         if not free:
-            trace(c, "删除游戏：有别的款在出包 / 在玩，这次不清共用编译缓存（air / pso / 直连库下载缓存）")  # 非玩家句
+            if caches:   # #2916：原先这次不清就再没人清（之后只在磁盘剩不到 10 GiB 时按款修剪），删掉的游戏留下几个 GB；记一笔，下次启动没人在出包 / 在玩时补清
+                (root / SHARED_DUE).write_text(gid, encoding="utf-8")
+            trace(c, "删除游戏：有别的款在出包 / 在玩，这次不清共用编译缓存（air / pso / 直连库下载缓存），记下次启动补清")  # 非玩家句
             return out
-        for p in (root / "cache" / "air", root / "cache" / "pso", root / "run" / "gal_dl_cache"):   # = shared_compiler_caches：游戏文件夹已挪走，这里认不出这款，用删前取的根
-            if p.exists() or p.is_symlink():
-                moved = _to_trash(c, root, p, gid)
-                if moved:
-                    out.append((root, moved))
+        for p in caches:
+            moved = _to_trash(c, root, p, gid)
+            if moved:
+                out.append((root, moved))
+        (root / SHARED_DUE).unlink(missing_ok=True)
     return out
+
+
+SHARED_DUE = ".s2a-shared-caches-due"   # 工具缓存根下：删除游戏时共用编译缓存没清成（delete_shared_caches），内容是那次删的游戏号
+
+
+def sweep_shared_due(c):
+    """删除游戏时没清成的共用编译缓存（#2916）：启动时补清。同样只在没有任何一款在出包 / 在玩时清，这次还清不了就留着标记下次再试"""
+    for root in dict.fromkeys([layout.resolve_path(loc) / "tool-cache" for _, loc, ok in layout.locations(c) if ok] + [c.tool_root()]):   # 同 layout.tool_root：各存放位置一份
+        mark = root / SHARED_DUE
+        if not mark.is_file():
+            continue
+        gid = mark.read_text(encoding="utf-8").strip() or "shared"
+        for r, p in delete_shared_caches(c, gid, root):
+            try:
+                _rm(c, r, p)
+            except (Failure, OSError):
+                pass   # 回收站里没删干净的 sweep_trash 下次接着删
 
 
 def _direct_base(c, direct):
@@ -2932,6 +2953,11 @@ def delete(c):
                 moved = _to_trash(c, root, d, gid)
                 if moved:
                     trashed.append((root, moved))
+        docs = c.library / "temp" / gid   # Mac 游玩的运行目录（build.launch 的 S2A_DOCS：现编着色器兜底等）只属于这一款，原先删游戏不删（#2916）
+        if docs.exists():
+            moved = _to_trash(c, c.library, docs, gid)
+            if moved:
+                trashed.append((c.library, moved))
         cat = c.catalog()
         cat["games"] = [g for g in cat["games"] if g["id"] != gid]
         atomic(c.library / "catalog.json", cat)
