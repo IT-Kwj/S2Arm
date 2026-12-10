@@ -462,6 +462,9 @@ static int write_manifest(NSString *root, char *why, size_t wn) {
 //   s2a_onphone_pipelines_bg_run（ios/onphone_pack_shader.m：已有输出跳过、可续、种子里的对先编）。装库完对这一款调一次；
 //   游戏库出现时（App 每次起来）对所有款再扫一遍——被杀、玩着游戏退出的接着编，编完的没有清单、当场返回
 void s2a_pipelines_bg_kick(const char *only_gid) {
+#if TARGET_OS_TV
+    (void)only_gid;   // tvOS 不编 onphone_pack_shader.m（没有段 7 着色器出库，不会留下 .bg 清单）
+#else
     static dispatch_queue_t q; static dispatch_once_t once;
     dispatch_once(&once, ^{ q = dispatch_queue_create("s2a.pipelines.bg", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0)); });
     char docs[1024]; s2a_container_docs(docs, sizeof docs);
@@ -485,6 +488,7 @@ void s2a_pipelines_bg_kick(const char *only_gid) {
             }
         }
     } });
+#endif
 }
 
 static int stage_install(char *why, size_t wn) {
