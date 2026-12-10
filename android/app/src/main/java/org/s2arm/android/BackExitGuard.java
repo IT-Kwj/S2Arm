@@ -23,6 +23,14 @@ public final class BackExitGuard {
         return false;
     }
 
+    /**
+     * 手柄发来的返回键（不少手柄的 B 键在系统里就是 KEYCODE_BACK）不进退出确认：游戏菜单里连按两下 B 是常事，不能因此退局。
+     * 这只手柄另有 BUTTON_B 时返回键吞掉（-1）；没有 BUTTON_B 时返回键就是它的 B，按 Switch B 位（0）交给游戏。
+     */
+    public static int padBackBit(boolean padHasButtonB) {
+        return padHasButtonB ? -1 : 0;
+    }
+
     /** 切后台或开始收局时清除待确认状态，避免回到前台后误触一次直接退出。 */
     public void reset() {
         armed = false;

@@ -422,6 +422,10 @@ def main():
     # 会话标记（#528 第 15 项）：原生收尾删 end 用的 files 目录只从这次调用来（lifecycle_android.c）；删掉或换参数，每次正常退局库页都会误报
     if actual.count('NativeBridge.configureGpuDriver(getFilesDir().getAbsolutePath(),') != 1:
         raise SystemExit('MainActivity must hand native its files dir via configureGpuDriver(getFilesDir()...) exactly once (session marker end cleanup)')
+    # #2920：手柄来源的返回键在 dispatchKeyEvent 里截下（吞掉或当 B），不落到 super 变成「返回」进退出确认
+    dispatch=method(actual,'public boolean dispatchKeyEvent(KeyEvent event)')
+    if 'case KeyEvent.KEYCODE_BACK:' not in dispatch or 'BackExitGuard.padBackBit(' not in dispatch:
+        raise SystemExit('dispatchKeyEvent must intercept controller KEYCODE_BACK via BackExitGuard.padBackBit (gamepad B must not exit the game)')
     methods='\n'.join(method(actual,s) for s in signatures)
     with tempfile.TemporaryDirectory(prefix='s2a-exit-order-') as temp:
         return run(a, methods, a.out or Path(temp))

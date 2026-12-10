@@ -40,6 +40,10 @@ public final class BackExitGuardTest {
         check(!guard.onBack(29999L), "clock rollback must not exit");
         check(guard.onBack(30500L), "subsequent back within window from rolled-back timestamp must exit");
 
+        // 手柄返回键：有 BUTTON_B 的手柄吞掉，没有的当 Switch B（位 0），两种都不进退出确认
+        check(BackExitGuard.padBackBit(true) == -1, "pad with BUTTON_B: back must be swallowed");
+        check(BackExitGuard.padBackBit(false) == 0, "pad without BUTTON_B: back is its B (Switch bit 0)");
+
         System.out.println("BackExitGuardTest: PASS");
     }
 }

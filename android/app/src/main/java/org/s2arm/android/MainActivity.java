@@ -1912,6 +1912,13 @@ public class MainActivity extends Activity
             case KeyEvent.KEYCODE_DPAD_UP: bit = 13; break;
             case KeyEvent.KEYCODE_DPAD_RIGHT: bit = 14; break;
             case KeyEvent.KEYCODE_DPAD_DOWN: bit = 15; break;
+            case KeyEvent.KEYCODE_BACK: {   // 手柄的返回键不走「再按一次退出」（BackExitGuard.padBackBit）
+                InputDevice pad = event.getDevice();
+                boolean[] hasB = pad != null ? pad.hasKeys(KeyEvent.KEYCODE_BUTTON_B) : new boolean[] {false};
+                bit = BackExitGuard.padBackBit(hasB.length > 0 && hasB[0]);
+                if (bit < 0) return true;
+                break;
+            }
             default: return super.dispatchKeyEvent(event);
         }
         if (event.getKeyCode() == KeyEvent.KEYCODE_BUTTON_START) watchStartHold(event);
