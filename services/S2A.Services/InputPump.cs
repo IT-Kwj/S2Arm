@@ -337,9 +337,12 @@ namespace S2A.Services
             }
             lock (device.Hid.Npads.RumbleSyncRoot)
             {
-                // S2A：主机模式配掌机档时让 Npad 的 Remap 别把它当「真机不可能」去掉（见 NpadDevices.S2AAllowHandheldWhenDocked）
+                // S2A：配掌机档时让 Npad 的 Remap 别把它当「真机不可能」去掉（见 NpadDevices.S2AAllowHandheldWhenDocked）。
+                //   不能按「当前是主机模式」判断：运行中从掌机切到主机时，ChangeDockedModeState 当场就 Remap 一次，
+                //   那时这里还没被调过、开关仍是 false，掌机档被删掉后输入泵又认为当前样式已受支持、不再重配 → 整手失灵
+                //   （2026-12-11 真机）；只认配置本身，切模式那一刻就允许保留
                 Ryujinx.HLE.HOS.Services.Hid.NpadDevices.S2AAllowHandheldWhenDocked =
-                    device.System.State.DockedMode && type == ControllerType.Handheld && player == PlayerIndex.Handheld && _pads == 1;
+                    type == ControllerType.Handheld && player == PlayerIndex.Handheld && _pads == 1;
                 PlayerIndex second = _pads > 1 ? (player == PlayerIndex.Player8 ? PlayerIndex.Player1 : player + 1) : PlayerIndex.Unknown;
                 if (_pads > 1)
                 {
