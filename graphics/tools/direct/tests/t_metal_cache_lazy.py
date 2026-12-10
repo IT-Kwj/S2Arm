@@ -73,6 +73,7 @@ static class Metal {
     public static readonly Dictionary<string, (IMetalBackend B, byte[] Ident)> T = new() {
         ["mac"] = (new FakeBackend(), Encoding.UTF8.GetBytes("synthetic-compiler")) };
     static volatile bool DFailed; static string DFailWhy;
+    static long CcTicks, StTicks;   // 编译 / 入仓计时（Build.cs Metal.CcTicks / StTicks，分段读数用）：本测不读
     public static string Work;
     static SemaphoreSlim Gate = new(1);
     public static readonly ConcurrentDictionary<string, long> St = new();
