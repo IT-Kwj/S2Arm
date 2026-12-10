@@ -369,7 +369,7 @@ def build_pipelines(out, osv, shader, log_path, capture_dir):
         if loc not in sha:
             sha[loc] = hashlib.sha256(lib.read(int(k, 16), kind)).hexdigest()
         return sha[loc]
-    rows = sorted(((seg(f, bp.K_B), seg(v, bp.K_BP), v, f, entry, fname) for v, f, entry, fname in jobs), key=lambda r: r[0])   # 按片元库段排：同一段源码连着编，Metal 侧只编一次
+    rows = sorted(((seg(f, bp.K_B), seg(v, bp.K_BP), v, f, entry, fname) for v, f, entry, fname in jobs), key=lambda r: (r[0], r[1]))   # 片元库段在外、段内按顶点库段：片元单槽每段编一次，顶点 LRU 连着命中（ios/onphone_pack_shader.m 顶点库缓存注释）
     # 逐对基础管线不在出包里编：清单 + 要用的 MSL 源码写进 <pdir>/.bg/，随资源包装进游戏库，
     #   装完由 App 后台逐对编（ios/onphone_pack_shader.m s2a_onphone_pipelines_bg_run：已有输出跳过、可续，种子里的对先编）。
     #   缺源码的对不进清单，计数报出（设备照旧首遇后台现建）
