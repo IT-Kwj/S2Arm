@@ -11887,6 +11887,7 @@ static void t_sync_mid(void) {
 //   线性回写：武装读保护（游戏读到该页时在缺页里等）；武装失败 / 超长 / 连续回写太多 → 放行前只等到那一笔落地；
 //   事件 / 计数器 / 遮挡 / 显卡写缓冲：放行前等到区间里最后一笔这样的提交；只有时间戳或什么都没有：不等（同 nvk_finish_lag=1 / mid_only_ts 口径）。
 //   期望值手算：一次提交在时间线上占 64（SUB_STEP），区间按 (prev, cur] 切。
+#ifdef S2A_TEST_LRW   // 读数函数只在 -DS2A_TEST_LRW 时声明 / 定义（rp_exec.h）；其余测试脚本不带这个宏也要编得过
 static void t_lrw_readwait(void) {
     g_flag_sync_lag = 6; g_buf_cpu_auto = 1;
     g_lrw_arm_ok = 1; g_lrw_arm_n = g_lrw_land_n = 0;
@@ -11965,6 +11966,7 @@ static void t_lrw_readwait(void) {
     while (g_npend) fake_complete(NVN_GPU_DONE_OK);
     nvn_be_pool_del(g_pmem); g_buf_cpu_auto = 0;
 }
+#endif
 
 // ---------- 「分时」按游戏申请的帧率分段（rp_fps_seg.h）----------
 // 一个窗口里 60 → 30 → 60：各段的目标、帧数、实际帧率、达标比例、慢帧计数都按手算的对；空窗口 0 值也打。时间都是整纳秒，期望值手算：
@@ -12801,7 +12803,9 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--cbuf-device-range")) { t_cbuf_device_range(); printf("CBUF range: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--ds-none")) { g_flag_ds_none = 1; t_ds_next_stale_clear(); printf("ds none: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--sync-mid")) { t_sync_mid(); printf("sync mid: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
+#ifdef S2A_TEST_LRW   // 只有带 -DS2A_TEST_LRW 的那份构建（runtime/tests/mk/nvn_replay.mk）有 rp_test_lrw_wait_n 等读数
     if (argc > 1 && !strcmp(argv[1], "--lrw-readwait")) { t_lrw_readwait(); printf("lrw readwait: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
+#endif
     if (argc > 1 && !strcmp(argv[1], "--sync-reuse")) { t_sync_reuse_after_gpu_write(); printf("sync reuse: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--mirror-disjoint")) { t_mirror_disjoint(); printf("mirror disjoint: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--pass-plan")) {
