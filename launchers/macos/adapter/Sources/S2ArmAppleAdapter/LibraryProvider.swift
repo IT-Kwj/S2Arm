@@ -114,7 +114,7 @@ public struct GameSummary: Identifiable, Equatable {
     /// 只换宿主（pack/jobs/host_update.py）：none / current / swap / incompatible（要重新准备才能用上新版修复）/ failed
     public let hostUpdate: String
     /// 存放位置（游戏库结构 v3）：state = ok / offline（位置没连上）/ missing（文件夹找不到）/ none（还没出过包）
-    public let location: GameLocation
+    public var location: GameLocation
     /// 手机上的 S2Arm 换过新宿主、游戏库留着上一版：可以「装回上一版」（installRestore 作业）
     public let iphoneRestorable: Bool
     /// 各部分大小（catalog 的 sizes；pack/jobs/sizes.py 在出包 / 清缓存等之后量好记下）

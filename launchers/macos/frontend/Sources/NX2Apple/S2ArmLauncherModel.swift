@@ -718,6 +718,10 @@ public final class S2ArmLauncherModel: ObservableObject {
                     //   （出包 / 开始 / 搬移都不可点），顶上横幅说清找不到哪个文件夹；文件夹回来后自动重读恢复
                     self.libraryOffline = true
                     if let known = self.provider.library.lastKnownGames(), !known.isEmpty { self.games = known }
+                    else {   // 拿不到上次的快照（库号为空 / 快照缺失或不符，11-30 0.6.12 候选复跑）：眼前这份列表照样逐款标「未连接」，不让它冒充可用
+                        let path = self.provider.client.environment.library
+                        self.games = self.games.map { g in var g = g; g.location.state = "offline"; if g.location.path.isEmpty { g.location.path = path }; g.location.folder = ""; return g }
+                    }
                     if self.selectedID == nil || !self.games.contains(where: { $0.id == self.selectedID }) { self.selectedID = self.games.first?.id }
                     self.showingSnapshot = !self.games.isEmpty
                     self.watchLibraryComesBack()
