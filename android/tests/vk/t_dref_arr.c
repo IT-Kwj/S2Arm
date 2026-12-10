@@ -61,6 +61,8 @@ int main(int argc, char **argv) {
     size_t nw; uint32_t *orig = load(argv[1], &nw);
     uint32_t rnw = 0, cnt = 0; uint32_t *rew = nvn_vk_dref_arr(orig, (uint32_t)nw, &rnw, &cnt);
     if (!rew || cnt != 1) { printf("FAIL 改写处数 %u（期望 1）\n", cnt); return 1; }
+    uint32_t sb[4]; const uint32_t nsb = nvn_vk_dref_arr_vars(orig, (uint32_t)nw, sb, 4);
+    if (nsb != 1 || sb[0] != 0) { printf("FAIL 改写处采样的变量 %u 个（期望 1 个 set 0 / binding 0）\n", nsb); return 1; }
     VkApplicationInfo ai = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_1 };
     VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai };
     VkInstance inst; CK(vkCreateInstance(&ici, NULL, &inst));

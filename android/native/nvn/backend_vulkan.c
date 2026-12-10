@@ -284,7 +284,8 @@ struct half_store_variant {
 };
 
 enum sampler_usage { SAMPLER_UNKNOWN, SAMPLER_PLAIN, SAMPLER_SHADOW };
-struct reflected_binding { VkFormat texel_format; enum sampler_usage sampling; };
+struct reflected_binding { VkFormat texel_format; enum sampler_usage sampling;
+                           uint8_t dref_arr; };   // 本项被显式 LOD 0 的 2D 阵列深度比较采样（nvn_vk_dref_arr.h 的改写处）：绑定时记实绑采样器
 
 struct nvn_gpu_shader_s {
     VkShaderModule mod;
@@ -364,7 +365,12 @@ struct nvn_gpu_samp_s {
     int released, refs;
     uint32_t border_slots;   // 占用的自定义边框色配额（sampler 与 int_sampler 各算一个；内置三档为 0）
     struct nvn_gpu_samp_s *all_next;
+    // 建时参数留底（dref_arr_note 判改写是否等价用）：放大 / 缩小过滤、级间模式、LOD 夹取与偏移、各向异性
+    uint8_t magf, minf, mipm;
+    float min_lod, max_lod, lod_bias, aniso;
 };
+struct nvn_gpu_view_s;
+static void dref_arr_note(int stage, const struct nvn_gpu_samp_s *sp, const struct nvn_gpu_view_s *v);   // 定义在 nvn_gpu_samp_create 前
 
 struct prs_use;     // 整池组回收的本段取用记录（见 backend_vulkan_pool.inc 的 prs_*）
 struct nvn_gpu_cmd_s;
@@ -5913,6 +5919,13 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
                 free(sh);
                 return tr;
             }
+            if (s->bytes / 4 <= UINT32_MAX) {   // 显式 LOD 0 的 2D 阵列深度比较采的是哪几项：绑定时记实绑采样器（改写开不开都记）
+                uint32_t sb[8], nsb = nvn_vk_dref_arr_vars(s->blob, (uint32_t)(s->bytes / 4), sb, 8);
+                for (uint32_t k = 0; k < nsb; k++)
+                    for (uint32_t i = 0; i < sh->nent; i++)
+                        if (sh->ents[i].cls == NVN_GPU_RES_TEX_SAMP && sh->ents[i].set == sb[k] >> 16 && sh->ents[i].binding == (sb[k] & 65535))
+                            sh->reflection[i].dref_arr = 1;
+            }
             sh->missing_storage_format_feature =
                 ((required & NVN_GPU_ACC_R) && !g.dev->core_features.shaderStorageImageReadWithoutFormat) ||
                 ((required & NVN_GPU_ACC_W) && !g.dev->core_features.shaderStorageImageWriteWithoutFormat);
@@ -9032,6 +9045,7 @@ static int write_binds(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, 
         case NVN_GPU_RES_TEX_SAMP:
             if (!b->u.ts.view || !b->u.ts.samp) { set_sticky(c, NVN_GPU_E_LAYOUT, "TEX_SAMP 绑定缺 view 或 samp"); return -1; }
             memset(im, 0, sizeof *im);
+            if (p->stage_reflection[st] && p->stage_reflection[st][b->ent].dref_arr) dref_arr_note(st, b->u.ts.samp, b->u.ts.view);
             im->imageView = feedback_view(c, b->u.ts.view);
             { nvn_fmt_info vfi; int vint = nvn_fmt_info_of(b->u.ts.view->nvn_format, &vfi) && (vfi.kind == NVN_FMT_UINT || vfi.kind == NVN_FMT_SINT);
               im->sampler = vint ? b->u.ts.samp->int_sampler : b->u.ts.samp->sampler;
@@ -10641,6 +10655,35 @@ static VkCompareOp samp_compare(uint8_t m) {
     }
 }
 
+// 显式 LOD 0 的 2D 阵列深度比较实绑的采样器（nvn_vk_dref_arr.h 改写处）：改写与原指令只在「第 0 级、线性过滤、不开各向异性」时等价。
+//   按 Vulkan 的 LOD 算法判：λ = clamp(0 + clamp(偏移, ±maxSamplerLodBias), minLod, maxLod)；λ ≤ 0 用放大过滤、否则缩小过滤，
+//   λ > 0 时还要落在第 0 级（视图只有 1 级，或级间最近点且 λ ≤ 0.5）。每种参数组合记一行（最多 32 种），eq=0 的记红。
+static void dref_arr_note(int stage, const struct nvn_gpu_samp_s *sp, const struct nvn_gpu_view_s *v) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static float seen[32][8];
+    static unsigned nseen;
+    const float maxb = g.dev->properties.limits.maxSamplerLodBias;
+    float lam = sp->lod_bias > maxb ? maxb : sp->lod_bias < -maxb ? -maxb : sp->lod_bias;
+    if (lam < sp->min_lod) lam = sp->min_lod;
+    if (lam > sp->max_lod) lam = sp->max_lod;
+    const int filt = lam <= 0.0f ? sp->magf : sp->minf;
+    const int level0 = lam <= 0.0f || v->levels <= 1 || (sp->mipm == VK_SAMPLER_MIPMAP_MODE_NEAREST && lam <= 0.5f);
+    const int eq = filt == VK_FILTER_LINEAR && level0 && sp->aniso <= 1.0f && sp->compare_enabled;
+    const float key[8] = {(float)stage, (float)(sp->magf | sp->minf << 4 | sp->mipm << 8 | sp->compare_enabled << 12),
+                          sp->min_lod, sp->max_lod, sp->lod_bias, sp->aniso, (float)v->levels, (float)eq};
+    pthread_mutex_lock(&mu);
+    unsigned k = 0;
+    while (k < nseen && memcmp(seen[k], key, sizeof key)) k++;
+    const int fresh = k == nseen && nseen < 32;
+    if (fresh) memcpy(seen[nseen++], key, sizeof key);
+    pthread_mutex_unlock(&mu);
+    if (!fresh) return;
+    char line[256];
+    snprintf(line, sizeof line, "dref-arr sampler stage=%d mag=%u min=%u mip=%u cmp=%u minLod=%g maxLod=%g bias=%g aniso=%g levels=%u lambda=%g eq=%d",
+             stage, sp->magf, sp->minf, sp->mipm, (unsigned)sp->compare_enabled, sp->min_lod, sp->max_lod, sp->lod_bias, sp->aniso,
+             (unsigned)v->levels, lam, eq);
+    nvn_plat_log(eq ? NVN_PLAT_LOG_INFO : NVN_PLAT_LOG_RED, "gpu", line);
+}
 nvn_gpu_rc nvn_gpu_samp_create(const samp_par *p, nvn_gpu_samp *out, nvn_gpu_err *err) {
     if (!session_accepting()) return fail(err, NVN_GPU_E_STOPPED, "会话正在关闭 / 未打开");
     if (!out) return fail(err, NVN_GPU_E_ARG, "out 为空");
@@ -10747,6 +10790,8 @@ nvn_gpu_rc nvn_gpu_samp_create(const samp_par *p, nvn_gpu_samp *out, nvn_gpu_err
         ci.pNext = &cb;
     }
     s->compare_enabled = ci.compareEnable;
+    s->magf = (uint8_t)ci.magFilter; s->minf = (uint8_t)ci.minFilter; s->mipm = (uint8_t)ci.mipmapMode;
+    s->min_lod = ci.minLod; s->max_lod = ci.maxLod; s->lod_bias = ci.mipLodBias; s->aniso = ci.anisotropyEnable ? ci.maxAnisotropy : 1.0f;
     if (s->reduction || s->compare_enabled) {
         s->plain_info = ci;
         s->plain_info.compareEnable = VK_FALSE;
