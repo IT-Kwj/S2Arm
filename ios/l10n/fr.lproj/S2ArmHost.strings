@@ -686,9 +686,10 @@
 "cert.source.p12" = ".p12 importé";
 "cert.source.pc" = "Depuis votre ordinateur";
 "addrshort.title" = "Le système de cet appareil ne peut pas donner aux apps assez de plage d'adresses pour ce jeu";
-"addrshort.body" = "Ce jeu a besoin au démarrage d'une grande plage d'adresses continue, et le système de cet appareil ne peut pas en donner assez aux apps (cela n'a rien à voir avec le stockage ; libérer de l'espace n'aidera pas) : il peut être très lent ou rester bloqué au début. Vous pouvez toucher « Lancer quand même » pour essayer ; pour jouer normalement, utilisez un iPhone ou un iPad avec plus de mémoire (ils donnent aux apps une plage d'adresses plus grande) ou attendez une version ultérieure.";
-"addrshort.body.tv" = "Ce jeu a besoin au démarrage d'une grande plage d'adresses continue, et le système de cet appareil ne peut pas en donner assez aux apps (cela n'a rien à voir avec le stockage ; libérer de l'espace n'aidera pas) : il peut être très lent ou rester bloqué au début. Vous pouvez sélectionner « Lancer quand même » pour essayer ; pour jouer normalement, utilisez un appareil avec plus de mémoire (son système donne aux apps une plage d'adresses plus grande) ou attendez une version ultérieure.";
-"host.startAnyway" = "Lancer quand même";
+"addrshort.body" = "Ce jeu a besoin au démarrage d'une grande plage d'adresses continue, et le système de cet appareil ne peut pas en donner assez aux apps (cela n'a rien à voir avec le stockage ; libérer de l'espace n'aidera pas) : il peut être très lent ou rester bloqué au début. Vous pouvez toucher « Essayer quand même » pour essayer ; pour jouer normalement, utilisez un iPhone ou un iPad avec plus de mémoire (ils donnent aux apps une plage d'adresses plus grande) ou attendez une version ultérieure.";
+"addrshort.body.tv" = "Ce jeu a besoin au démarrage d'une grande plage d'adresses continue, et le système de cet appareil ne peut pas en donner assez aux apps (cela n'a rien à voir avec le stockage ; libérer de l'espace n'aidera pas) : il peut être très lent ou rester bloqué au début. Vous pouvez sélectionner « Essayer quand même » pour essayer ; pour jouer normalement, utilisez un appareil avec plus de mémoire (son système donne aux apps une plage d'adresses plus grande) ou attendez une version ultérieure.";
+"host.tryAnyway" = "Essayer quand même";
+"host.back" = "Retour";
 /* iPad 外接键盘改键页（ios/keyboard_settings.m，#1869）：除菜单项 / 标题 / 说明外，文案同 Mac 启动器（launchers/shared input.*） */
 "kbd.menu" = "Clavier et souris…";
 "kbd.title" = "Clavier et souris";
