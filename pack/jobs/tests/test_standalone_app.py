@@ -344,6 +344,7 @@ class PutApp(unittest.TestCase):
         # 显式描述文件：独立 App 只能用它那一个包名 = 通用壳的包名，装上就顶掉了壳——壳号与各款清掉、apps 里同包名的旧款去掉，结果照实说
         layout.save_device(self.c, "UDID1", dict(shellId="SID2", bundleId="com.acme.one", games={G2: {}}, apps={G3: dict(bundleId="com.acme.one")}))
         self.ph.bid = "com.acme.one"
+        self.c.__dict__["_bids_on"] = {"UDID1": {"com.acme.one"}}   # 现查：手机上确实装着这个包名
         with use_devcert(self.c, distribution=True, bundle="com.acme.one", appid=f"{TEAM}.com.acme.one"):
             # #1941：装前先问——会顶掉 G3 那款和通用 S2Arm；没确认不装、记录不动
             with self.assertRaises(Failure) as e:

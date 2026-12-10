@@ -183,12 +183,15 @@ class DevcertDelivery(unittest.TestCase):
     def test_install_shell_asks_before_replacing_same_bundle_app(self):
         """#2715：显式描述文件只有一个包名，手机上这个包名装着某款的独立 App 时点「安装 S2Arm」会顶掉它。
         期望（手写）：没确认 → 报 app_bundle_replace_confirm、点名那一款和包名、没组壳没装；确认后（acceptBundleReplace）照装。
-        对照：独立 App 用的是别的包名 → 不问直接装"""
+        对照：独立 App 用的是别的包名 → 不问直接装；记录里有、手机上这个包名已经删了（现查不在）→ 什么也顶不掉，不问直接装"""
         import ipa as packer
         G = "0100000000010000"
-        for app_bid, accept, want in (("io.example.app", False, "ask"), ("io.example.app", True, "install"), ("io.example.other", False, "install")):
-            with self.subTest(app_bid=app_bid, accept=accept):
+        cases = (("io.example.app", False, {"io.example.app"}, "ask"), ("io.example.app", True, {"io.example.app"}, "install"),
+                 ("io.example.other", False, {"io.example.other"}, "install"), ("io.example.app", False, {"com.other.thing"}, "install"))
+        for app_bid, accept, on_phone, want in cases:
+            with self.subTest(app_bid=app_bid, accept=accept, on_phone=on_phone):
                 seen = []
+                self.c.__dict__["_bids_on"] = {"UDID1": on_phone}
                 self.c.r.pop("acceptBundleReplace", None)
                 if accept:
                     self.c.r["acceptBundleReplace"] = True
@@ -210,6 +213,7 @@ class DevcertDelivery(unittest.TestCase):
                         install.install_shell(self.c, ph, steps=False)
                         self.assertEqual(seen, ["assemble", "install"])
         self.c.r.pop("acceptBundleReplace", None)
+        self.c.__dict__.pop("_bids_on", None)
 
 if __name__ == "__main__":
     unittest.main()

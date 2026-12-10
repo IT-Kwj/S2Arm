@@ -3937,6 +3937,18 @@ APP_BUNDLE_REPLACE_ASK = "这次安装会顶掉手机上的{0}：你的描述文
 SHELL_NAME = "通用 S2Arm（里面的游戏都要重新推）"
 
 
+def bids_on_phone(c, udid):
+    """这台手机上实际装着的全部包名（小写集合）；本作业现查过就用记下的，没查过现查一次；列不出 → None"""
+    got = c.__dict__.get("_bids_on", {}).get(udid)
+    if got is None and udid:
+        try:
+            installed_s2arm_on(c, udid)
+        except (Failure, OSError, subprocess.SubprocessError):
+            return None
+        got = c.__dict__.get("_bids_on", {}).get(udid)
+    return got
+
+
 def bundle_replace_check(c, ph, gid, bid, *, shell=False):
     """显式描述文件（只允许一个包名）装独立 App：手机上同包名已装着别的款或通用 S2Arm → 先问玩家（#1941：原先装完才黄字说顶掉了，动森已经打不开）。
     shell=True：装的是通用 S2Arm 本身（install_shell，#2715：原先不问，装完才从记录里删掉被顶掉的独立 App），只问同包名的独立 App，gid 传空。
@@ -3948,6 +3960,8 @@ def bundle_replace_check(c, ph, gid, bid, *, shell=False):
     names = [app_meta(c, g)[1] for g, v in (rec.get("apps") or {}).items() if g != gid and same((v or {}).get("bundleId"))]
     if not shell and rec.get("shellId") and same(rec.get("bundleId")):
         names.append(SHELL_NAME)
+    if names and bid.lower() not in (bids_on_phone(c, ph.key) or {bid.lower()}):
+        return   # 记录里有、手机上这个包名已经没了（玩家在手机上删了）：什么也顶不掉，不问（#2715）；列不出照问
     if names:
         raise Failure(APP_BUNDLE_REPLACE_ASK.format("、".join(f"「{n}」" for n in names), bid), code="app_bundle_replace_confirm")
 SHELL_DISTRIBUTION = "现在用的证书缺「调试权限（get-task-allow）」（分发证书），通用 S2Arm 里的游戏打不开：在设置里把出法改成「独立 App」就能玩。"
