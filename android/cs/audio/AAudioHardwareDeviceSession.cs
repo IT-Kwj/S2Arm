@@ -138,6 +138,9 @@ namespace S2A.Audio.AAudio
             long dropped = _samples.Skip(dropBytes);
             if (dropped > 0)
             {
+                // 丢掉的样本从排队里出去、又按已播记账：同时记成「已入环」，在途（入环 − 已播）不变，深度只少这一次。
+                //   不记的话深度被减两遍（丢 51067 帧后深度 28933 而不是保留量 80000，单测 audio-focus-managed）。先加入环再记已播：读者最多短暂多看到一点深度，不会少看
+                Interlocked.Add(ref _fedFrames, dropped / _bytesPerFrame);
                 ProcessPlayedSamples((ulong)dropped);
             }
 
