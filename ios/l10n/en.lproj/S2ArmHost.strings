@@ -846,6 +846,7 @@
 "onphonePack.stage.package" = "Program package";
 "onphonePack.stage.sign" = "Sign";
 "onphonePack.stage.install" = "Add to your library";
+"onphonePack.stage.prebuild" = "Prepare the first launch";
 "onphonePack.stage.all" = "All steps";
 "onphonePack.stageOf" = "Step %d of %d: %@";
 "onphonePack.status.done" = "Done";

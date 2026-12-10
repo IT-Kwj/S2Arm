@@ -840,6 +840,7 @@
 "onphonePack.stage.package" = "プログラムパッケージ";
 "onphonePack.stage.sign" = "署名";
 "onphonePack.stage.install" = "ライブラリに追加";
+"onphonePack.stage.prebuild" = "初回起動の準備";
 "onphonePack.stage.all" = "すべてのステップ";
 "onphonePack.stageOf" = "ステップ %d / %d：%@";
 "onphonePack.status.done" = "完了";

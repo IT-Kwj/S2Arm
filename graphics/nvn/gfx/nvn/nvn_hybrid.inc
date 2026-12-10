@@ -168,6 +168,7 @@ static pbase_key pbase_key_of(MTLRenderPipelineDescriptor *d, NvShader *vs, NvSh
 static NSMutableSet<NSData *> *g_hy_pre_tried;   // g_pbase_lock
 static _Atomic uint64_t g_hy_pre_n, g_hy_pre_hit, g_hy_pre_ns;   // 预热里查了几把基底键 / 查中几把 / 查询耗时合计
 static int hybrid_prefetch(const pso_key *k, NvShader *vs, NvShader *fs) {   // → 1 查中、0 没查中、-1 没查（已有 / 查过 / 不走混合管线）
+    if (g_pb_only) return -1;   // 出包预建只写归档：取进 g_pbase 就一直常驻，留给开局首遇时自己取（nvn_pso_prebuild）
     if (!vs || !fs || !vs->has_pull || k->fc || k->fsfn || !hybrid_on()) return -1;
     if (pb_prefetch_full()) return -1;   // 管线额度到预热线：不再先取（不占额度），首遇时照旧在后台建
     if (@available(macOS 26.0, iOS 26.0, *)) {

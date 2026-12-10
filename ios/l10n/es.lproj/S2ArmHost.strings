@@ -840,6 +840,7 @@
 "onphonePack.stage.package" = "Paquete del programa";
 "onphonePack.stage.sign" = "Firmar";
 "onphonePack.stage.install" = "Añadir a tu biblioteca";
+"onphonePack.stage.prebuild" = "Preparar el primer inicio";
 "onphonePack.stage.all" = "Todos los pasos";
 "onphonePack.stageOf" = "Paso %d de %d: %@";
 "onphonePack.status.done" = "Hecho";
