@@ -69,6 +69,7 @@ static uint64_t afbc_generation(void) { return rp_tex_afbc_generation ? rp_tex_a
 // 弱链接[replay]：nvk_fu_unsafe_ms
 // 弱链接[replay]：nvk_pipe_warm_note_prog
 // 弱链接[replay]：nvk_shader_cs_lib_note
+// 弱链接[replay]：nvn_vk_depth_latez_needed
 // 弱链接[replay]：nvn_vk_pipe_demand_kick
 // 弱链接[replay]：nvn_vk_pipe_demand_claim
 // 弱链接[replay]：nvn_vk_pipe_demand_kick_urgent
@@ -131,6 +132,8 @@ extern int s2a_nvn_rast_flip;   // hle_nvn.c：当前提交队列的正面光栅
 // 没有身份（失败项 / 还没算出来）就不记。np 是刚取到的后端管线：清单在它上面存一个标签，之后换回同一条
 // 管线只加计数（不序列化、不散列、不查表）。
 int nvk_pipe_warm_note_prog(const nvn_gpu_pipe_desc *d, const struct rp_prog *p, nvn_gpu_pipe np) __attribute__((weak));
+int nvn_vk_depth_latez_needed(nvn_gpu_cmd c, nvn_gpu_shader fs, const ds_st *ds, const poly_st *poly,
+                             unsigned unsupported) __attribute__((weak));
 #if defined(__OHOS__)
 void nvk_prog_pairs_rt_note(const uint32_t cfmt[8], uint32_t out_mask, uint64_t frame) __attribute__((weak));   // nvn_vk_prog_pairs.h
 void nvk_prog_pairs_drawn(uint64_t serial) __attribute__((weak));
@@ -3482,13 +3485,18 @@ afbc_draw_rebind:;
     if (rp_dss_dirty) rp_pso_dirty = 1;
     // 命令对象的地址可被新段复用，新段必须重新绑定管线。
     const uint64_t seg_serial = rp_seg_serial();
-    if (rp_pso_dirty || !g_pipe || g_pipe_cmd != c || g_pipe_seg != seg_serial) {
+    const int late_depth = rp_S.ds.dt && !rp_S.ds.dw && nvn_vk_depth_latez_needed &&
+        nvn_vk_depth_latez_needed(c, g_prog->sh[NVN_GPU_SH_FS], &rp_S.ds, &rp_S.poly,
+                                cold_active || rp_S.rast_discard || rp_S.depth_clamp || rp_S.ms.a2c);
+    const int depth_recipe_changed = R->pipe_late_depth != late_depth;
+    if (rp_pso_dirty || !g_pipe || g_pipe_cmd != c || g_pipe_seg != seg_serial || depth_recipe_changed) {
         // 配方有没有可能变：只有状态真的变了（或本 cmd 还没取过管线）才值得记预热清单。换 cmd 时
         // g_pipe 会重取一次，但配方与上一笔相同——每次都记的话真机每帧 130 次配方序列化 + 散列，
         // 「开通道与取管线」会多 1 毫秒左右（旧包基线 4.35、预热包 5.3–6.05 就是这笔）。
-        const int recipe_new = rp_pso_dirty || !g_pipe;
+        const int recipe_new = rp_pso_dirty || !g_pipe || depth_recipe_changed;
         nvn_gpu_pipe_desc pd = replay_pipe_desc(&rp_S, g_prog, rt, prim, quads, zattr, zstream, &decoded, clip_neg1,
                                                 color_write_mask, pass_slot_mask(0), rp_pass_ds_attached(), g_layer_cur, 0, rec);
+        pd.late_depth = (uint8_t)late_depth;
 #if defined(__OHOS__)
         if (nvk_prog_pairs_rt_note && nvk_prog_pairs_drawn && recipe_new) {   // 状态变了才来：同一配方的后续绘制不进这里
             nvk_prog_pairs_rt_note(pd.cfmt, g_prog->color_out_mask, rp_frame());
@@ -3504,7 +3512,7 @@ afbc_draw_rebind:;
         if (pf_have && rp_pfail_hit(&pfk)) { nvn_unimpl("gpu", "pipe_get_cached_fail", rec); g_skips++; g_pipe = NULL; goto draw_done; }
         const poly_st pf_poly0 = pd.poly;   // 点 / 线退回填充重试会改描述；失败表的键按本笔原样算
         int fu_skip = 0;
-        nvn_gpu_rc r = rp_fu_enabled() ? rp_draw_pipe_async(&pd, rt, &np, &err, &fu_skip)
+        nvn_gpu_rc r = !late_depth && rp_fu_enabled() ? rp_draw_pipe_async(&pd, rt, &np, &err, &fu_skip)
                                        : rp_pipe_get_sync(&pd, &np, &err);
         if (!fu_skip && r.code == NVN_GPU_E_UNSUPPORTED && rp_S.poly.mode != NVN_POLYGON_MODE_FILL) {   // 设备没有点 / 线填充模式：记一笔，照旧按填充画（不让这笔绘制消失）
             nvn_unimpl("gpu", "polygon_mode_not_fill", rec);
@@ -3535,6 +3543,7 @@ afbc_draw_rebind:;
         }
         if (pf_have) rp_pfail_ok(&pfk);
         g_pipe = np; g_pipe_cmd = c; g_pipe_seg = seg_serial;
+        R->pipe_late_depth = (uint8_t)late_depth;
         if (recipe_new && nvk_pipe_warm_note_prog) nvk_pipe_warm_note_prog(&pd, g_prog, np);   // 下一局按这份配方提前建（验收看后端 warm 命中）；np 带清单标签，已记过的管线只加计数
         nvn_gpu_set_pipe(c, g_pipe); g_pipe_set = 1;
         if (tm_) rp_perf_add(RP_PERF_D_PGET, dt_now() - pg0_);   // 后端取管线 + 设管线（含在取管线那一项里）

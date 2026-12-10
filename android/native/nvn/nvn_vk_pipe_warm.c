@@ -45,7 +45,7 @@ int nvk_prog_warm_remap(const uint8_t old_id[32], uint8_t new_id[32]) __attribut
 // ---- 文件格式 ----
 // 头 32 字节：magic(8) + 格式版本 + 描述版本（=紧凑配方字节数）+ 条目大小 + 条数 + FNV-1a 整份校验。
 // 条目 388 字节：程序身份(32) + 紧凑配方(NVK_PW_DESC_BYTES) + uses(4)。任一项不符整份拒绝。
-#define NVK_PW_FORMAT 2u   // 2：程序身份是代表身份（同一组着色器句柄只记一条），旧清单里同一条管线按身份重复上万条，作废重采
+#define NVK_PW_FORMAT 3u   // 3: bit 1 of the last recipe byte distinguishes the late-depth fragment stage.
 #define NVK_PW_ENTRY (32 + NVK_PW_DESC_BYTES + 4)
 #define NVK_PW_HDR 32
 #define NVK_PW_MAX_HARD 8192          // 内存上限：8192 × 400 B ≈ 3.2 MiB
@@ -176,7 +176,7 @@ static void pw_desc_write(const nvn_gpu_pipe_desc *d, uint8_t *o) {
     o[at++] = d->rast_discard;
     o[at++] = d->clip_neg1;
     o[at++] = d->origin_ll;
-    o[at++] = d->depth_clamp;
+    o[at++] = (uint8_t)((d->depth_clamp != 0) | ((d->late_depth != 0) << 1));
 }
 
 // 紧凑字节 → 一条 memset 过的管线描述（st[].sh 留空，由 nc 侧用程序身份填）。0 = 字节数不符。
@@ -234,7 +234,8 @@ static int pw_desc_read(const uint8_t *b, uint32_t bytes, nvn_gpu_pipe_desc *d) 
     d->rast_discard = b[at++];
     d->clip_neg1 = b[at++];
     d->origin_ll = b[at++];
-    d->depth_clamp = b[at++];
+    d->depth_clamp = b[at] & 1u;
+    d->late_depth = (b[at++] >> 1) & 1u;
     return 1;
 }
 
@@ -418,7 +419,7 @@ static void pw_dg_field(uint32_t off, char *out, size_t n) {
     else if (off == 348) snprintf(out, n, "rast_discard");
     else if (off == 349) snprintf(out, n, "clip_neg1");
     else if (off == 350) snprintf(out, n, "origin_ll");
-    else if (off == 351) snprintf(out, n, "depth_clamp");
+    else if (off == 351) snprintf(out, n, "depth_clamp/late_depth");
     else snprintf(out, n, "?");
 }
 
@@ -1003,6 +1004,17 @@ static int pw_read_file(const char *path, int installed, uint8_t **out, size_t *
     return 0;
 }
 
+// V2 entries used only bit 0 of the last byte. Retain their coverage when
+// upgrading a local cache or using an older packaged seed.
+static int pw_read_compatible(const char *path, int seed, uint8_t **buf, size_t *bytes, int *missing) {
+    const int rc = pw_read_file(path, seed, buf, bytes, missing);
+    const char *slash = strrchr(path, '/');
+    if (rc || !*missing || !slash) return rc;
+    char legacy[sizeof g.path + 64];
+    snprintf(legacy, sizeof legacy, "%.*s/pipes-v2-%u.bin", (int)(slash - path), path, (unsigned)NVK_PW_DESC_BYTES);
+    return pw_read_file(legacy, seed, buf, bytes, missing);
+}
+
 int nvk_pipe_warm_load(void) {
     pthread_mutex_lock(&g.mu);
     if (g.loaded) { int n = (int)g.count; pthread_mutex_unlock(&g.mu); return n; }
@@ -1019,7 +1031,7 @@ int nvk_pipe_warm_load(void) {
     size_t bytes = 0;
     int capture = nvk_warm_capture_enabled();
     int enoent = capture;
-    if (!capture && pw_read_file(path, 0, &buf, &bytes, &enoent) != 0) {
+    if (!capture && pw_read_compatible(path, 0, &buf, &bytes, &enoent) != 0) {
         pw_log(1, "管线预热清单读失败：%s", path);
         return -1;   // 读不动：让预热线程稍后重试，不把「读失败」当「清单是空的」
     }
@@ -1037,11 +1049,11 @@ int nvk_pipe_warm_load(void) {
             snprintf(seed_path, sizeof seed_path, "%s%s/pipes-v%u-%u.bin", sd, subdir,
                      (unsigned)NVK_PW_FORMAT, (unsigned)NVK_PW_DESC_BYTES);
             int se = 0;
-            int rc = pw_read_file(seed_path, 1, &buf, &bytes, &se);
+            int rc = pw_read_compatible(seed_path, 1, &buf, &bytes, &se);
             if (!rc && se && alternate) {
                 snprintf(seed_path, sizeof seed_path, "%s/pipes-v%u-%u.bin", sd,
                          (unsigned)NVK_PW_FORMAT, (unsigned)NVK_PW_DESC_BYTES);
-                rc = pw_read_file(seed_path, 1, &buf, &bytes, &se);
+                rc = pw_read_compatible(seed_path, 1, &buf, &bytes, &se);
             }
             if (rc) pw_log(2, "【黄】管线预热清单随包种子读不动：%s，本局不用种子", seed_path);
             else if (!se) { from_seed = 1; enoent = 0; }
@@ -1057,7 +1069,7 @@ int nvk_pipe_warm_load(void) {
     const char *why = NULL;
     if (bytes < NVK_PW_HDR || memcmp(buf, k_magic, 8) != 0) why = "magic 不符";
     else if ((cnt = pw_r32(buf + 20)) > cap) why = "条数超过本局上限";
-    else if (pw_r32(buf + 8) != NVK_PW_FORMAT) why = "格式版本不符";
+    else if (pw_r32(buf + 8) != NVK_PW_FORMAT && pw_r32(buf + 8) != 2u) why = "格式版本不符";
     else if (pw_r32(buf + 12) != NVK_PW_DESC_BYTES) why = "描述版本不符（配方布局变了）";
     else if (pw_r32(buf + 16) != NVK_PW_ENTRY) why = "条目大小不符";
     else if (bytes != NVK_PW_HDR + (size_t)cnt * NVK_PW_ENTRY) why = "文件长度与条数不符";

@@ -10947,7 +10947,7 @@ int nvn_vk_dbg_pipe_same(const nvn_gpu_pipe_desc *a, const nvn_gpu_pipe_desc *b)
 void nvn_vk_dbg_pipe_test_mode(int m);
 static uint32_t c205_rng(uint32_t *s) { *s = *s * 1664525u + 1013904223u; return *s >> 8; }
 // C205_DESC_SIZE：nvn_gpu_pipe_desc 的大小。描述里加了字段，要同时改 same_pipe_desc、pipe_hash（backend_vulkan.c）和下面 c205_fields 的逐字段表，再改这个数
-enum { C205_NCH = 2100, C205_NST = 400, C205_N = C205_NCH + C205_NST, C205_NG = 700, C205_DESC_SIZE = 2360 };
+enum { C205_NCH = 2100, C205_NST = 400, C205_N = C205_NCH + C205_NST, C205_NG = 700, C205_DESC_SIZE = 2368 };
 // 第 i 条：前 C205_NCH 条只差颜色写掩码，后 C205_NST 条只差顶点流步长（改动前的散列没算顶点流：这 400 条全落进一个桶）
 static void c205_desc(const nvn_gpu_pipe_desc *base, int i, nvn_gpu_pipe_desc *o) {
     memcpy(o, base, sizeof *o);
@@ -10990,6 +10990,7 @@ static void c205_fields(const nvn_gpu_pipe_desc *base) {
     C205_MUT(m_.clip_neg1 ^= 1, "clip_neg1");
     C205_MUT(m_.origin_ll ^= 1, "origin_ll");
     C205_MUT(m_.depth_clamp ^= 1, "depth_clamp");
+    C205_MUT(m_.late_depth ^= 1, "late_depth");
     C205_MUT(m_.poly.cull ^= 1, "poly.cull");
     C205_MUT(m_.poly.front ^= 1, "poly.front");
     C205_MUT(m_.poly.mode ^= 1, "poly.mode");

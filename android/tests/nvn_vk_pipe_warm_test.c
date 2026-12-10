@@ -197,7 +197,7 @@ enum {
     K_DS_DT, K_DS_DW, K_DS_DF, K_DS_ST, K_DS_SF_F, K_DS_SF_B, K_DS_FAIL_F, K_DS_ZFAIL_F, K_DS_ZPASS_F,
     K_DS_FAIL_B, K_DS_ZFAIL_B, K_DS_ZPASS_B,
     K_POLY_CULL, K_POLY_FRONT, K_POLY_MODE, K_POLY_OFFSET_EN,
-    K_RAST_DISCARD, K_CLIP_NEG1, K_ORIGIN_LL, K_DEPTH_CLAMP
+    K_RAST_DISCARD, K_CLIP_NEG1, K_ORIGIN_LL, K_DEPTH_CLAMP, K_LATE_DEPTH
 };
 
 static void mutate(nvn_gpu_pipe_desc *d, int kind, int idx) {
@@ -252,6 +252,7 @@ static void mutate(nvn_gpu_pipe_desc *d, int kind, int idx) {
     case K_CLIP_NEG1: d->clip_neg1 ^= 1; break;
     case K_ORIGIN_LL: d->origin_ll ^= 1; break;
     case K_DEPTH_CLAMP: d->depth_clamp ^= 1; break;
+    case K_LATE_DEPTH: d->late_depth ^= 1; break;
     default: break;
     }
 }
@@ -273,7 +274,7 @@ static const struct mut k_muts[] = {
     {"poly.cull", K_POLY_CULL, 0}, {"poly.front", K_POLY_FRONT, 0}, {"poly.mode", K_POLY_MODE, 0},
     {"poly.offset_en", K_POLY_OFFSET_EN, 0},
     {"rast_discard", K_RAST_DISCARD, 0}, {"clip_neg1", K_CLIP_NEG1, 0},
-    {"origin_ll", K_ORIGIN_LL, 0}, {"depth_clamp", K_DEPTH_CLAMP, 0},
+    {"origin_ll", K_ORIGIN_LL, 0}, {"depth_clamp", K_DEPTH_CLAMP, 0}, {"late_depth", K_LATE_DEPTH, 0},
     // 数组：每个元素都扫（blend 的 11 个字段扫第 0、第 7 个元素；attr / stream 扫全部 16 个）
     {"blend0.target", K_BLEND_TARGET, 0}, {"blend0.src_rgb", K_BLEND_SRC_RGB, 0},
     {"blend0.dst_rgb", K_BLEND_DST_RGB, 0}, {"blend0.src_a", K_BLEND_SRC_A, 0},
@@ -559,7 +560,7 @@ static int mode_hardcap(void) { setenv("S2A_PW_MAX", "100000", 1); return mode_d
 static int file_path(char *out, size_t n) {
     const char *dir = getenv("S2A_PW_DIR");
     if (!dir || !*dir) return -1;
-    snprintf(out, n, "%s/pipes-v2-%d.bin", dir, NVK_PW_DESC_BYTES);
+    snprintf(out, n, "%s/pipes-v3-%d.bin", dir, NVK_PW_DESC_BYTES);
     return 0;
 }
 
@@ -1548,7 +1549,7 @@ static int diag_equiv(const char *self, const char *base) {
     for (int i = 0; i < 2; i++) {
         snprintf(dir[i], sizeof dir[i], "%s/diag-%s", base, i ? "on" : "off");
         mkdir(dir[i], 0700);
-        snprintf(file[i], sizeof file[i], "%.500s/pipes-v2-%d.bin", dir[i], NVK_PW_DESC_BYTES);
+        snprintf(file[i], sizeof file[i], "%.500s/pipes-v3-%d.bin", dir[i], NVK_PW_DESC_BYTES);
         unlink(file[i]);
         setenv("S2A_PW_DIR", dir[i], 1);
         if (flag[i]) setenv("S2A_PW_DIAG", flag[i], 1); else unsetenv("S2A_PW_DIAG");
@@ -1620,6 +1621,30 @@ int main(int argc, char **argv) {
     // 管线标签路径与完整路径：同一串换管线序列各跑一遍（各用自己的目录），清单文件必须逐字节相同
     char base[512];
     snprintf(base, sizeof base, "%s", getenv("S2A_PW_DIR"));   // 上面没给目录时是父进程自己建的临时目录（dir 还是空的）
+    {   // 升级兼容：本机只有 v2 清单时整份读回；v3 与 v2 并存时只认 v3（v2 写坏也不影响）
+        char dl[600], f3[700], f2[700];
+        snprintf(dl, sizeof dl, "%s/legacy", base);
+        (void)mkdir(dl, 0700);
+        snprintf(f3, sizeof f3, "%s/pipes-v3-%d.bin", dl, NVK_PW_DESC_BYTES);
+        snprintf(f2, sizeof f2, "%s/pipes-v2-%d.bin", dl, NVK_PW_DESC_BYTES);
+        setenv("S2A_PW_DIR", dl, 1);
+        int ok = run_child(argv[0], "save", NULL) == 0;
+        unsigned char *b = NULL; long nb = 0;
+        ok = ok && read_all(f3, &b, &nb) == 0 && nb > 32;
+        FILE *w = ok ? fopen(f2, "wb") : NULL;
+        if (w) { b[8] = 2; ok = fwrite(b, 1, (size_t)nb, w) == (size_t)nb; ok = !fclose(w) && ok; b[8] = 3; } else ok = 0;
+        ok = ok && unlink(f3) == 0;
+        const int only_v2 = ok && run_child(argv[0], "load", NULL) == 0;
+        w = fopen(f3, "wb");
+        int both = w && fwrite(b, 1, (size_t)nb, w) == (size_t)nb; if (w) both = !fclose(w) && both;
+        w = fopen(f2, "wb");
+        both = both && w && fwrite("broken", 1, 6, w) == 6; if (w) both = !fclose(w) && both;
+        both = both && run_child(argv[0], "load", NULL) == 0;
+        printf("legacy   只有 v2=%s v3 与坏 v2 并存=%s\n", only_v2 ? "ok" : "FAIL", both ? "ok" : "FAIL");
+        if (!only_v2 || !both) fail = 1;
+        free(b); unlink(f3); unlink(f2); rmdir(dl);
+        setenv("S2A_PW_DIR", base, 1);
+    }
     static const char *k_tag_name[] = {"keep", "evict", "recency"};
     for (int variant = 0; variant < 3; variant++) {
         char da[600], db[600], fa[700], fb[700], vs[8];
@@ -1634,8 +1659,8 @@ int main(int argc, char **argv) {
         int r2 = run_child(argv[0], "tag_new", vs);
         unsetenv("S2A_PW_MAX");
         setenv("S2A_PW_DIR", base, 1);
-        snprintf(fa, sizeof fa, "%s/pipes-v2-%d.bin", da, NVK_PW_DESC_BYTES);
-        snprintf(fb, sizeof fb, "%s/pipes-v2-%d.bin", db, NVK_PW_DESC_BYTES);
+        snprintf(fa, sizeof fa, "%s/pipes-v3-%d.bin", da, NVK_PW_DESC_BYTES);
+        snprintf(fb, sizeof fb, "%s/pipes-v3-%d.bin", db, NVK_PW_DESC_BYTES);
         unsigned char *ba = NULL, *bb = NULL; long na = 0, nb = 0;
         int same = read_all(fa, &ba, &na) == 0 && read_all(fb, &bb, &nb) == 0 && na > 32 && na == nb && memcmp(ba, bb, (size_t)na) == 0;
         printf("tag/%-7s 完整路径=%d 带标签=%d 清单 %ld 字节 %s\n", k_tag_name[variant], r1, r2, na, same ? "逐字节相同" : "不同");

@@ -52,6 +52,7 @@
 #include "nvn_diag.h"
 #include "nvn_vk_format.h"
 #include "nvn_vk_float_blend_nan.h"
+#include "nvn_vk_late_depth_spv.h"
 #include "nvn_pipe_flight.h"   // 配方级在途表（纯逻辑）：同配方合并成一份创建，不同配方不互相排队
 #include "nvn_vk_texview.h"
 #include "nvn_vk_bcdec.h"
@@ -191,6 +192,7 @@ struct dirty_landing {
 };
 
 struct nvn_gpu_tex_s {
+    _Atomic(_Atomic uint64_t *) late_depth_bits;
     uint64_t access_id;
     VkImage image;
     VkDeviceMemory memory;
@@ -260,7 +262,8 @@ struct nvn_vk_blend_shader {
     size_t words;
     VkShaderModule module;
     uint32_t spec_id;
-    uint8_t slots;
+    uint8_t slots, blend_prepared, late_source_needed;
+    VkShaderModule late_module[2];
 };
 
 enum { HALF_STORE_MAX_BINDINGS = 128 };
@@ -286,6 +289,8 @@ struct nvn_gpu_shader_s {
     VkShaderModule mod;
     struct half_store_shader *half_store;
     struct nvn_vk_blend_shader *blend_guard;
+    unsigned late_depth_facts;
+    int late_depth_safe;
     int missing_storage_format_feature;
     const char *missing_vertex_feature;   // #1072：顶点阶段写存储 / 写裁剪、剔除距离要的特性设备没启用（特性名）；NULL = 不缺
     nvn_gpu_stage stage;
@@ -310,6 +315,7 @@ struct nvn_gpu_shader_s {
 };
 
 struct nvn_gpu_pipe_s {
+    _Atomic uint64_t late_depth_frame;
     VkPipeline pipe;
     VkPipelineLayout layout;
     VkPipeline dirty_pipeline;
@@ -485,8 +491,16 @@ static void feedback_pool_drain(void) {
     pthread_mutex_unlock(&g_fb_pool_mu);
     while (f) { struct feedback_copy *next = f->next; free(f); f = next; }
 }
+struct late_depth_change {
+    struct nvn_gpu_tex_s *tex;
+    uint32_t level, levels, layer, layers;
+    int replaced;
+};
 
 struct nvn_gpu_cmd_s {
+    struct late_depth_change *late_depth_changes;
+    size_t late_depth_count, late_depth_cap;
+    int late_depth_load;
     struct vk_segment segment; // reserve before recording: commit cannot lose done to allocation failure
     struct vk_land_slot *land_slot;
     VkDeviceSize land_bytes, land_invalidate_bytes;
@@ -759,6 +773,10 @@ struct nvn_gpu_vk {
     uint32_t border_live;          // 存活的自定义边框色 VkSampler 个数，对照 dev->custom_border_max（g_mu 下改）
     struct nvn_gpu_shader_s *shaders;
     int float_blend_nan_guard;
+    int late_depth_diag;
+    _Atomic unsigned late_depth_writers, late_depth_draws, late_depth_pipes;
+    _Atomic unsigned late_depth_skip_fs, late_depth_skip_state, late_depth_skip_facts;
+    _Atomic uint64_t late_depth_frame;
     int half_store_rewrite;   // 三维半浮点存储要改写（设备把有限上溢写成无穷）；-1 = 这个会话还没自测（half_store_rewrite_needed）
     struct nvn_gpu_pipe_s *pipes;
     uint64_t stats[STAT_N];
@@ -803,17 +821,19 @@ static void pipe_creation_open(const struct s2a_vk_device *dev) {
 
 static struct nvn_gpu_vk g;
 static _Atomic int g_open;   // 跨线程：close 置 0 后其他线程据此拒收
-// 浮点混合 NaN 保护留存的片元 SPIR-V 副本账（会话级，跨装载 / 建管线 / 销毁线程原子更新；读数见 nvn_gpu_stats）
+// 两个变体共用一份片元 SPIR-V。按仍需原文的用途分别计账，共用期间字节数重叠。
 static _Atomic uint64_t g_float_nan_src_live;
 static _Atomic uint64_t g_float_nan_src_bytes;
 static _Atomic uint64_t g_float_nan_src_alloc;
 static _Atomic uint64_t g_float_nan_src_freed;
+static _Atomic uint64_t g_late_depth_src_bytes;
 
 static void float_nan_src_stats_reset(void) {
     atomic_store_explicit(&g_float_nan_src_live, 0, memory_order_relaxed);
     atomic_store_explicit(&g_float_nan_src_bytes, 0, memory_order_relaxed);
     atomic_store_explicit(&g_float_nan_src_alloc, 0, memory_order_relaxed);
     atomic_store_explicit(&g_float_nan_src_freed, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_late_depth_src_bytes, 0, memory_order_relaxed);
 }
 
 static void float_nan_src_note_alloc(size_t bytes) {
@@ -822,15 +842,29 @@ static void float_nan_src_note_alloc(size_t bytes) {
     atomic_fetch_add_explicit(&g_float_nan_src_alloc, 1, memory_order_relaxed);
 }
 
-static void float_nan_src_free(struct nvn_vk_blend_shader *guard) {
-    if (!guard || !guard->source) return;
+static void float_nan_src_done(struct nvn_vk_blend_shader *guard) {
+    if (guard->blend_prepared) return;
+    guard->blend_prepared = 1;
     const uint64_t bytes = (uint64_t)guard->words * sizeof *guard->source;
-    free(guard->source);
-    guard->source = NULL;
-    guard->words = 0;
     atomic_fetch_sub_explicit(&g_float_nan_src_live, 1, memory_order_relaxed);
     atomic_fetch_sub_explicit(&g_float_nan_src_bytes, bytes, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_float_nan_src_freed, 1, memory_order_relaxed);
+}
+
+static void late_depth_src_done(struct nvn_vk_blend_shader *guard) {
+    if (!guard->late_source_needed) return;
+    guard->late_source_needed = 0;
+    atomic_fetch_sub_explicit(&g_late_depth_src_bytes, guard->words * sizeof *guard->source, memory_order_relaxed);
+}
+
+static void variant_src_release_unused(struct nvn_vk_blend_shader *guard) {
+    if (guard->late_module[0] && guard->blend_prepared && (!guard->slots || guard->late_module[1]))
+        late_depth_src_done(guard);
+    if (guard->blend_prepared && !guard->late_source_needed) {
+        free(guard->source);
+        guard->source = NULL;
+        guard->words = 0;
+    }
 }
 static uint64_t g_border_nearest;     // sampler_border_color_nearest 计数（samp_border_nearest_note）
 static int g_border_nearest_said;     // 本局已打过边框色就近那一行：开会话时清零
@@ -1951,6 +1985,7 @@ static void destroy_tex_locked(struct nvn_gpu_vk *vk, struct nvn_gpu_tex_s *t) {
     LIFE_ADD(7);
     if (t->bc_sbuf) vkDestroyBuffer(vk->d, t->bc_sbuf, NULL);
     if (t->bc_smem) vkFreeMemory(vk->d, t->bc_smem, NULL);
+    free(atomic_load(&t->late_depth_bits));
     free(t);
 }
 
@@ -2787,6 +2822,7 @@ static void finish_cmd(struct nvn_gpu_cmd_s *c, int executed) {
     free(c->refs);
     free(c->refseen);
     free(c->staging);
+    free(c->late_depth_changes);
     free(c);
 }
 
@@ -3620,6 +3656,8 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     pipe_creation_open(dev);
     float_nan_src_stats_reset();
     g.float_blend_nan_guard = nvn_plat_flag("nvk_float_blend_nan_guard", 1) != 0;
+    g.late_depth_diag = nvn_plat_flag("nvk_depth_replaced_diag", 0) != 0;
+    g.late_depth_frame = 1;
     // 缺省用位图从镜像直读。调试档显式打开时，从首段起按映射属性决定是否暂存。
     if (nvn_plat_flag("nvk_land_readback", 0) == 1) {
         const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
@@ -3967,6 +4005,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
         if (tx->memory && !tx->sub_block1) vkFreeMemory(g.d, tx->memory, NULL);   // slab 里的子分配随下面 texsub_drain 整块释放
         if (tx->bc_sbuf) vkDestroyBuffer(g.d, tx->bc_sbuf, NULL);   // 现解贴图的压缩影子（同 destroy_tex_locked）
         if (tx->bc_smem) vkFreeMemory(g.d, tx->bc_smem, NULL);
+        free(atomic_load(&tx->late_depth_bits));
         free(tx);
         tx = tn;
     }
@@ -5321,7 +5360,11 @@ static void destroy_shader_objects(VkDevice dev, struct nvn_gpu_shader_s *sh) {
     if (sh->blend_guard) {
         struct nvn_vk_blend_shader *guard = sh->blend_guard;
         if (guard->module) vkDestroyShaderModule(dev, guard->module, NULL);
-        float_nan_src_free(guard);
+        for (int i = 0; i < 2; i++)
+            if (guard->late_module[i]) vkDestroyShaderModule(dev, guard->late_module[i], NULL);
+        float_nan_src_done(guard);
+        late_depth_src_done(guard);
+        free(guard->source);
         pthread_mutex_destroy(&guard->mu);
         free(guard);
     }
@@ -5825,6 +5868,15 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
             s2a_sha256_update(&hash, ci.pCode, ci.codeSize);
             s2a_sha256_final(&hash, sh->spirv_digest);
         }
+        if (sh->stage == NVN_GPU_SH_FS) {
+            const size_t words = ci.codeSize / sizeof(uint32_t);
+            sh->late_depth_facts = nvk_late_depth_facts(ci.pCode, words, sh->entry);
+            if (!(sh->late_depth_facts & NVK_FS_WRITES_DEPTH) &&
+                s2a_spirv_storage_need(ci.pCode, ci.codeSize, SpvExecutionModelFragment) != 0)
+                sh->late_depth_facts |= NVK_FS_SIDE_EFFECTS;
+            sh->late_depth_safe = !sh->late_depth_facts &&
+                nvk_late_depth_rewrite(ci.pCode, words, sh->entry, NULL, NULL) == 1;
+        }
         VkResult module_result = vkCreateShaderModule(g.d, &ci, NULL, &sh->mod);
         if (module_result == VK_SUCCESS) sh->xfb = spv_declares_xfb(ci.pCode, ci.codeSize);
         if (module_result == VK_SUCCESS &&
@@ -5853,7 +5905,7 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
             shader_write_bounds(sh, &ci);
             if (g.dirty_on) dirty_shader_prepare(sh, &ci);
         }
-        if (module_result == VK_SUCCESS && s->stage == NVN_GPU_SH_FS && g.float_blend_nan_guard) {
+        if (module_result == VK_SUCCESS && s->stage == NVN_GPU_SH_FS && (g.float_blend_nan_guard || sh->late_depth_safe)) {
             struct nvn_vk_blend_shader *guard = calloc(1, sizeof *guard);
             uint32_t *source = guard ? malloc(ci.codeSize) : NULL;
             if (!guard || !source || pthread_mutex_init(&guard->mu, NULL)) {
@@ -5866,8 +5918,11 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
             memcpy(source, ci.pCode, ci.codeSize);   // fp result/array_code can be freed after load
             guard->source = source;
             guard->words = ci.codeSize / sizeof *source;
+            guard->blend_prepared = !g.float_blend_nan_guard;
+            guard->late_source_needed = sh->late_depth_safe;
             sh->blend_guard = guard;
-            float_nan_src_note_alloc(guard->words * sizeof *guard->source);
+            if (g.float_blend_nan_guard) float_nan_src_note_alloc(ci.codeSize);
+            if (sh->late_depth_safe) atomic_fetch_add_explicit(&g_late_depth_src_bytes, ci.codeSize, memory_order_relaxed);
         }
         free(array_code);
         if (module_result != VK_SUCCESS) {
@@ -6034,7 +6089,7 @@ static uint32_t pipe_hash(const nvn_gpu_pipe_desc *d) {
     const uint32_t v[6] = {(uint32_t)d->prim, (uint32_t)d->dfmt, (uint32_t)d->sfmt, (uint32_t)d->samples, (uint32_t)d->patch_size,
                            (uint32_t)eff_restart(d)};   // #1102：same_pipe_desc 按实际生效的图元重启比
     h = pipe_mix(h, v, sizeof v);
-    const uint8_t fl[4] = {d->rast_discard, d->clip_neg1, d->origin_ll, d->depth_clamp};
+    const uint8_t fl[5] = {d->rast_discard, d->clip_neg1, d->origin_ll, d->depth_clamp, d->late_depth};
     h = pipe_mix(h, fl, sizeof fl);
     h = pipe_mix(h, d->cfmt, sizeof d->cfmt); h = pipe_mix(h, d->lmap, sizeof d->lmap);
     h = pipe_mix(h, d->blend, sizeof d->blend); h = pipe_mix(h, &d->color, sizeof d->color);
@@ -6074,7 +6129,7 @@ static void pipe_ht_add(struct nvn_gpu_pipe_s *p) {
 static int same_pipe_desc(const nvn_gpu_pipe_desc *a, const nvn_gpu_pipe_desc *b) {
     if (a->prim != b->prim || a->patch_size != b->patch_size || a->dfmt != b->dfmt || a->sfmt != b->sfmt ||
         a->samples != b->samples || a->rast_discard != b->rast_discard || a->clip_neg1 != b->clip_neg1 ||
-        eff_restart(a) != eff_restart(b))
+        a->late_depth != b->late_depth || eff_restart(a) != eff_restart(b))
         return 0;
     for (int i = 0; i < 5; i++)
         if (!same_spec(&a->st[i], &b->st[i])) return 0;
@@ -6408,7 +6463,7 @@ static nvn_gpu_rc float_blend_nan_module(const struct nvn_gpu_shader_s *sh, uint
                                         VkShaderModule *module, VkSpecializationMapEntry *map, nvn_gpu_err *err) {
     struct nvn_vk_blend_shader *guard = sh->blend_guard;
     pthread_mutex_lock(&guard->mu);
-    if (guard->source) {
+    if (guard->source && !guard->blend_prepared) {
         struct nvk_nan_spv patched;
         int result = nvk_nan_rewrite(guard->source, guard->words, sh->entry, &patched);
         if (result < 0) {
@@ -6430,7 +6485,8 @@ static nvn_gpu_rc float_blend_nan_module(const struct nvn_gpu_shader_s *sh, uint
             guard->spec_id = patched.spec_id;
             guard->slots = patched.slots;
         }
-        float_nan_src_free(guard);
+        float_nan_src_done(guard);
+        variant_src_release_unused(guard);
     }
     const uint32_t wanted = *slots;
     *slots &= guard->slots;
@@ -6441,6 +6497,43 @@ static nvn_gpu_rc float_blend_nan_module(const struct nvn_gpu_shader_s *sh, uint
     pthread_mutex_unlock(&guard->mu);
     if (wanted != *slots) nvn_unimpl("gpu", "float_blend_nan_output_unproven", NULL);
     return rc(NVN_GPU_OK);
+}
+
+static nvn_gpu_rc late_depth_module(struct nvn_gpu_shader_s *sh, int blend, VkShaderModule *out, nvn_gpu_err *err) {
+    if (!sh || !sh->late_depth_safe || !sh->blend_guard)
+        return fail(err, NVN_GPU_E_UNSUPPORTED, "深度替换：片元入口不能保真改写");
+    struct nvn_vk_blend_shader *guard = sh->blend_guard;
+    pthread_mutex_lock(&guard->mu);
+    nvn_gpu_rc r = rc(NVN_GPU_OK);
+    if (!guard->late_module[blend]) {
+        struct nvk_nan_spv nan = {0};
+        const uint32_t *source = guard->source;
+        size_t count = guard->words;
+        if (blend) {
+            if (nvk_nan_rewrite(source, count, sh->entry, &nan) > 0 && nan.spec_id == guard->spec_id) {
+                source = nan.words;
+                count = nan.count;
+            } else source = NULL;
+        }
+        uint32_t *words = NULL;
+        const int result = source ? nvk_late_depth_rewrite(source, count, sh->entry, &words, &count) : 0;
+        if (result <= 0) {
+            r = fail(err, result < 0 ? NVN_GPU_E_OOM : NVN_GPU_E_UNSUPPORTED, "深度替换：片元出口改写失败");
+        } else {
+            const VkShaderModuleCreateInfo ci = {.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                .pCode=words, .codeSize=count * sizeof *words};
+            VkShaderModule module = VK_NULL_HANDLE;
+            VkResult vr = vkCreateShaderModule(g.d, &ci, NULL, &module);
+            if (vr == VK_SUCCESS) guard->late_module[blend] = module;
+            else r = fail(err, pipe_vk_res_code(vr, NVN_GPU_E_COMPILE), "深度替换：vkCreateShaderModule 失败（%d）", (int)vr);
+        }
+        free(words);
+        free(nan.words);
+        variant_src_release_unused(guard);
+    }
+    *out = guard->late_module[blend];
+    pthread_mutex_unlock(&guard->mu);
+    return r;
 }
 
 #include "backend_vulkan_gpl.inc"
@@ -6517,11 +6610,19 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
     }
 
     struct nvn_gpu_shader_s *fs = d->st[NVN_GPU_SH_FS].sh;
-    uint32_t guard_slots = fs && fs->blend_guard ? float_blend_nan_slots(d) : 0;
+    uint32_t guard_slots = g.float_blend_nan_guard && fs && fs->blend_guard ? float_blend_nan_slots(d) : 0;
     VkShaderModule guarded_fs = VK_NULL_HANDLE;
     VkSpecializationMapEntry blend_map = {0};
     if (guard_slots) {
         nvn_gpu_rc ready = float_blend_nan_module(fs, &guard_slots, &guarded_fs, &blend_map, err);
+        if (!nvn_gpu_ok(ready)) return ready;
+    }
+    VkShaderModule late_fs = VK_NULL_HANDLE;
+    if (d->late_depth) {
+        if (d->samples > 1 || !d->dfmt || !d->ds.dt || d->ds.dw || d->ds.st || d->rast_discard || d->ms.a2c ||
+            d->depth_clamp || (d->poly.offset_en & (1u << d->poly.mode)))
+            return fail(err, NVN_GPU_E_UNSUPPORTED, "深度替换：管线状态不满足只读单采样");
+        nvn_gpu_rc ready = late_depth_module(fs, guard_slots != 0, &late_fs, err);
         if (!nvn_gpu_ok(ready)) return ready;
     }
     const VkSpecializationInfo blend_spec = {.mapEntryCount = 1, .pMapEntries = &blend_map,
@@ -6668,6 +6769,7 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
             stages[ns].module = guarded_fs;
             stages[ns].pSpecializationInfo = &blend_spec;
         }
+        if (st == NVN_GPU_SH_FS && late_fs) stages[ns].module = late_fs;
         ns++;
     }
 
@@ -7918,6 +8020,8 @@ static void pass_begin_query(struct nvn_gpu_cmd_s *c) {
     c->q_used[c->q_active] = 1;
 }
 
+#include "backend_vulkan_late_depth.inc"
+
 static void pass_record_begin(struct nvn_gpu_cmd_s *c, const VkRenderPassBeginInfo *bi,
                               const nvn_gpu_pass_desc *d, unsigned natt, int has_depth) {
     if (c->tsq && c->ntsp < TS_PASS_MAX) {
@@ -7928,6 +8032,10 @@ static void pass_record_begin(struct nvn_gpu_cmd_s *c, const VkRenderPassBeginIn
     }
     pd_pass_begin(c, d->occlusion);
     vkCmdBeginRenderPass(c->cb, bi, VK_SUBPASS_CONTENTS_INLINE);
+    c->late_depth_load = d->depth.view &&
+        (d->depth.load == NVN_GPU_LOAD_LOAD || (c->feedback_read_mask & (1u << 8)));
+    if (d->depth.load == NVN_GPU_LOAD_CLEAR && !(c->feedback_read_mask & (1u << 8)))
+        late_depth_clear_pass(c, d->depth.view, d->layers, bi->renderArea);
 }
 
 static void pass_materialize(struct nvn_gpu_cmd_s *c) {
@@ -8186,6 +8294,7 @@ static void pass_begin_held(struct nvn_gpu_cmd_s *c, const nvn_gpu_pass_desc *d,
     c->pass_ds_aspect = (d->depth.view ? d->depth.view->tex->aspect & VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (d->stencil.view ? d->stencil.view->tex->aspect & VK_IMAGE_ASPECT_STENCIL_BIT : 0);
     c->area_cuts = 0;
     c->pass_desc = *d;
+    c->late_depth_load = d->depth.view && has_depth && att[natt - 1].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
     c->pass_desc.area_x = bi.renderArea.offset.x;
     c->pass_desc.area_y = bi.renderArea.offset.y;
     c->pass_desc.area_w = c->pass_desc.area_h = 0;
@@ -9245,10 +9354,11 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
     // 普通绘制的存储写也要发布给后续通道的顶点与间接读取。
     if (dm != 1 && p->pd_store) pd_note_cb(c->cb, NVK_PD_W_GSTORE);
     if (dm != 1 && (a->ind ? !a->cnt || a->max_draws : a->count)) {
+        late_depth_draw(c, p);
         if (diag_on(NVN_DIAG_LONGFRAME))
             atomic_fetch_add_explicit(&g_draw_by_origin[p->prebuilt_for_draw], 1, memory_order_relaxed);
         loss_note_program(c, p);
-    }
+    } else if (dm != 1 && !a->ind && a->xfb_cnt) late_depth_draw(c, p);
     if (dtm) { const uint64_t dt3 = now_ns(); __atomic_fetch_add(&g_draw_ns[0], dt1 - dt0, __ATOMIC_RELAXED); __atomic_fetch_add(&g_draw_ns[1], dt2 - dt1, __ATOMIC_RELAXED); __atomic_fetch_add(&g_draw_ns[2], dt3 - dt2, __ATOMIC_RELAXED);
         // 每 5 秒一次：把后端逐笔的三段（描述符 / 状态 / 顶点索引与绘制调用）摊到每笔上打印，
         // 找到后端这笔 5 微秒里到底是谁（真机读数见坑记录续 27）。
@@ -9831,6 +9941,7 @@ nvn_gpu_rc nvn_gpu_tex_create(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, nvn_g
 
     struct nvn_gpu_tex_s *t = calloc(1, sizeof *t);
     if (!t) return fail(err, NVN_GPU_E_OOM, "贴图结构分配失败");
+    atomic_init(&t->late_depth_bits, NULL);
     t->format = fmt;
     t->sample_format = sample_fmt;
     t->bc_decoded = bc_decoded;
@@ -10772,6 +10883,7 @@ static void clear_view(nvn_gpu_cmd ch, nvn_gpu_view vh, const float rgba[4], con
         ds.depth = rgba ? rgba[0] : 1.0f;
         ds.stencil = 0;
         vkCmdClearDepthStencilImage(c->cb, t->image, layout, &ds, 1, &range);
+        late_depth_record(c, t, range.baseMipLevel, range.levelCount, range.baseArrayLayer, range.layerCount, 0);
     } else {
         VkClearColorValue col;
         memset(&col, 0, sizeof col);
@@ -10842,6 +10954,8 @@ static void clear_view_ds(nvn_gpu_cmd ch, nvn_gpu_view vh, uint32_t aspects, flo
     image_barrier(c, t, layout);
     VkClearDepthStencilValue ds = {depth, stencil};
     vkCmdClearDepthStencilImage(c->cb, t->image, layout, &ds, 1, &range);
+    if (aspects & VK_IMAGE_ASPECT_DEPTH_BIT)   // 只清模板不能撤掉深度的 late-depth 标记
+        late_depth_record(c, t, range.baseMipLevel, range.levelCount, range.baseArrayLayer, range.layerCount, 0);
     if (!batched) {
         if (g.xfer_general) full_barrier(c);
         else image_barrier(c, t, VK_IMAGE_LAYOUT_GENERAL);
@@ -12036,6 +12150,7 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
                 s->submitted = 1;
                 s->executed = 1;
                 publish_signal(signal, 0);
+                late_depth_publish(c);
                 if (g.cold_enabled) cold_commit_writes(c);
                 enqueue_segment(&g, s);   // 此后 cmd 归 worker（finish_cmd 负责摘链）
                 pthread_mutex_unlock(&g_submit_mu);
@@ -12254,6 +12369,7 @@ void nvn_gpu_stats(nvn_gpu_stat_fn fn, void *user, int take) {
     fn(user, "float_nan_src_bytes", atomic_load_explicit(&g_float_nan_src_bytes, memory_order_relaxed));
     fn(user, "float_nan_src_alloc", atomic_load_explicit(&g_float_nan_src_alloc, memory_order_relaxed));
     fn(user, "float_nan_src_freed", atomic_load_explicit(&g_float_nan_src_freed, memory_order_relaxed));
+    fn(user, "late_depth_src_bytes", atomic_load_explicit(&g_late_depth_src_bytes, memory_order_relaxed));
 }
 
 // 用例读：视图全局链与帧缓冲缓存的当前账。0 现存视图数；1 旧路径（nvk_ulist=0）摘链累计走过的节点数（缺省路径恒为 0）；
