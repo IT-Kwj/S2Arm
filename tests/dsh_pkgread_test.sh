@@ -38,10 +38,10 @@ if [ $rc -eq 1 ] && grep -q '^不通 mixed 块 ' "$OUT/neg.log"; then echo "通 
 echo "【负对照结束】"
 
 timeout 120 "$DN" "$GOOD" make "$T/big.bin" || { echo "不通 造 200 MB 包"; exit 1; }
-LIM=(env DOTNET_GCHeapHardLimit=4000000)   # 十六进制、不带 0x：64 MiB
-timeout 120 "${LIM[@]}" "$DN" "$GOOD" big "$T/big.bin" > "$OUT/big.log" 2>&1; rc=$?
+# 堆上限 DOTNET_GCHeapHardLimit=4000000：十六进制、不带 0x，64 MiB（直接写 env：外层 timeout 后不跟数组展开，tests/dotnet_lock_test.sh ⑭）
+timeout 120 env DOTNET_GCHeapHardLimit=4000000 "$DN" "$GOOD" big "$T/big.bin" > "$OUT/big.log" 2>&1; rc=$?
 if [ $rc -eq 0 ] && grep -q '^全通 big' "$OUT/big.log"; then echo "通 $(cat "$OUT/big.log")"; else echo "不通 大包 rc=${rc}（期望 0）"; sed -n '1,20p' "$OUT/big.log"; bad=1; fi
-timeout 120 "${LIM[@]}" "$DN" "$GOOD" readall "$T/big.bin" > "$OUT/readall.log" 2>&1; rc=$?
+timeout 120 env DOTNET_GCHeapHardLimit=4000000 "$DN" "$GOOD" readall "$T/big.bin" > "$OUT/readall.log" 2>&1; rc=$?
 if [ $rc -eq 2 ]; then echo "通 同一上限下整包读内存不足（上限生效）"; else echo "不通 整包读没撞上限 rc=${rc}（期望 2）"; sed -n '1,5p' "$OUT/readall.log"; bad=1; fi
 [ $bad -eq 0 ] && echo "全通" || echo "有不通"
 exit $bad
