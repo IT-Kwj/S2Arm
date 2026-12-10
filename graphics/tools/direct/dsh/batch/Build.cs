@@ -63,7 +63,18 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
     // 重活并行循环按序一次领一个（Parallel.ForEach 对 List 默认静态切块、对枚举攒块领：「大的先编」不成立，最大几批落进同一线程串行成长尾）
     static OrderablePartitioner<T> InOrder<T>(IEnumerable<T> s) => Partitioner.Create(s, EnumerablePartitionerOptions.NoBuffering);
     static readonly Stopwatch Clock = Stopwatch.StartNew(); static double LastPhase;
-    static void Phase(string name) { var t = Clock.Elapsed.TotalSeconds; Say($"[分段] {name} {t - LastPhase:F1} 秒（累计 {t:F1}）"); LastPhase = t; }   // 各段墙钟：定位哪一段没喂满 Metal
+    static double LastCpu; static long LastCc, LastSt, LastVb;
+    // 各段墙钟：定位哪一段没喂满 Metal。另记本段：本进程 CPU 秒（手机上编译在系统编译服务进程里，不计入，所以它就是编译以外的活）、编译器调用累计秒（各路相加）、
+    //   入仓 + 存源码累计秒（Store.Put / KeepSrc）、变体拼批累计秒（读回源码 + Unity.VarSrc）：变体段 358 秒里约四成不在编译器（12-09 sifu29），这几个数定它落在哪
+    static void Phase(string name)
+    {
+        var t = Clock.Elapsed.TotalSeconds; double cpu = Process.GetCurrentProcess().TotalProcessorTime.TotalSeconds;
+        long cc = Interlocked.Read(ref Metal.CcTicks), st = Interlocked.Read(ref Metal.StTicks), vb = Interlocked.Read(ref VbTicks);
+        static double S(long d) => (double)d / Stopwatch.Frequency;
+        Say($"[分段] {name} {t - LastPhase:F1} 秒（累计 {t:F1}）；本进程 CPU {cpu - LastCpu:F1} 秒、编译器调用 {S(cc - LastCc):F1} 秒、入仓存源码 {S(st - LastSt):F1} 秒、变体拼批 {S(vb - LastVb):F1} 秒");
+        LastPhase = t; LastCpu = cpu; LastCc = cc; LastSt = st; LastVb = vb;
+    }
+    internal static long VbTicks;
 
     public static int Entry(string[] argv)
     {
@@ -988,7 +999,7 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
 
         bool One(List<string> ks)   // 一批合编：成 → 各键 <键><sfx>.metallib 指向这份库；编不过 → false（调用方退回逐键）
         {
-            var src = Unity.VarSrc(ks.Select(k => (k, vs[k])));
+            long v0 = Stopwatch.GetTimestamp(); var src = Unity.VarSrc(ks.Select(k => (k, vs[k]))); Interlocked.Add(ref VbTicks, Stopwatch.GetTimestamp() - v0);
             string lib = ks[0] + sfx + ".metallib";
             var sides = new List<(string T, Side Sd)>(); if (!NoMac) sides.Add(("mac", MAC)); if (IosLib) sides.Add(("ios", IOS));
             try { foreach (var (t, sd) in sides) sd.Put(lib, Metal.Compile(t, src, tag + Unity.Dg(src))); }
@@ -1327,6 +1338,7 @@ static partial class Metal
     internal static int Cur;   // 当前放宽到的路数（Widen 期间；0 = 没放宽）：Build.Jobs 报给界面的「目标 / 任务池」
     static readonly ConcurrentDictionary<string, long> St = new();
     static readonly ConcurrentBag<(double S, string Target, int Bytes)> Times = new();
+    internal static long CcTicks, StTicks;   // 编译器调用 / 入仓 + 存源码 的累计计时周期（各路相加；Build.Phase 按段报）
     /// <summary>→ null 正常；编译工具用不了 → 一行【红】原因（调用方打出来、整次停，不再逐支翻译编译）</summary>
     public static string Init((string[] Cmd, string Rec, string Sdk)? mac, (string[] Cmd, string Rec, string Sdk)? ios, string work, int jobs)
     {
@@ -1541,12 +1553,14 @@ static partial class Metal
             {
                 // 手机：编译服务进程被杀（整机内存紧，XPC 中断）不是源码编不过——降一路、等它重起、重试这一批，最多 3 次（Metal.PhoneLanes.Killed 打【黄】）；
                 //   3 次都这样才按编不过记这一支（不让整单失败）
-                try { data = b.Compile(src, name); break; }   // 编不过抛 CompileError（这一支记失败、其余照出）；环境坏了抛 InvalidOperationException（整次停）；D 路失效抛 DFailError
+                long c0 = Stopwatch.GetTimestamp();
+                try { try { data = b.Compile(src, name); } finally { Interlocked.Add(ref CcTicks, Stopwatch.GetTimestamp() - c0); } break; }   // 编不过抛 CompileError（这一支记失败、其余照出）；环境坏了抛 InvalidOperationException（整次停）；D 路失效抛 DFailError
                 catch (CompileError ce) when (FixedLanes && tries < 3 && PhoneLanes.IsServiceKilled(ce.Message)) { PhoneLanes.Killed(ce.Message); Thread.Sleep(1000); }
             }
             key = data.AsSpan().IndexOf(fname) >= 0 ? kNamed : kSrc;
+            long s0 = Stopwatch.GetTimestamp();
             Store.Put(key, new Dictionary<string, byte[]> { ["lib"] = data, ["src"] = src });   // 源码随库入仓：批成员索引按键取库（Cached）时不经 MSL，存件靠它
-            KeepSrc(target, data, src);
+            KeepSrc(target, data, src); Interlocked.Add(ref StTicks, Stopwatch.GetTimestamp() - s0);
             St.AddOrUpdate(target + " compiled", 1, (_, v) => v + 1); Times.Add((sw.Elapsed.TotalSeconds, target, src.Length));
             return data;
         }
