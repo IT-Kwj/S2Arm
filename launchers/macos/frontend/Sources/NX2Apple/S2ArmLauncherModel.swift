@@ -1236,19 +1236,50 @@ public final class S2ArmLauncherModel: ObservableObject {
         return model
     }
 
+    /// 连续读不到设备列表几次才当「设备状态不明」（#2715）：5 秒一轮，3 次 ≈ 15 秒。devicectl 偶尔一轮读不到（超时 / 组件忙），
+    ///   原先一次就清空列表 → 没选中设备 → 证书状态说「没连手机，没法核对」，玩家只能开爱思之类的工具一直挂着连接
+    nonisolated static let deviceProbeGrace = 3
+    private var deviceProbeFailures = 0
+    /// 一轮设备探测之后的列表与原因：读到了（error 为 nil）就用这次的、计数清零；读不到时上次有设备、连续失败还没到 grace 次，
+    ///   留上次的列表、不报原因（拔线是「读到了、设备不在 / 离线」，不走这里，所以不会把拔掉的手机留住，11-11 那条照旧成立）；
+    ///   到 grace 次才清空并报原因。→ (列表, 原因, 是否该报一次失败)
+    nonisolated static func devicesAfterProbe(previous: [[String: Any]], fresh: [[String: Any]], error: String?, failures: inout Int)
+        -> (devices: [[String: Any]], error: String?, report: Bool) {
+        guard let error, !error.isEmpty else { failures = 0; return (fresh, nil, false) }
+        failures += 1
+        if !previous.isEmpty && failures < deviceProbeGrace { return (previous, nil, false) }
+        return ([], error, true)
+    }
+
+    /// 连续读不到、清空设备列表时在设备探测日志（logs/device-probe.log，作业层每次读不到记一行，诊断包整目录收）补一行汇总
+    private func noteProbeCleared(_ why: String) {
+        let url = S2ArmPaths.logsRoot(privateRoot: provider.client.environment.privateRoot).appendingPathComponent("device-probe.log")
+        let stamp = ISO8601DateFormatter.string(from: Date(), timeZone: .current, formatOptions: [.withFullDate, .withTime, .withColonSeparatorInTime, .withSpaceBetweenDateAndTime])
+        let line = "\(stamp)\t清空\t连续 \(deviceProbeFailures) 次读不到，启动器清空设备列表\t\(why.split(whereSeparator: \.isNewline).joined(separator: " "))\n"
+        guard let data = line.data(using: .utf8) else { return }
+        if let h = try? FileHandle(forWritingTo: url) { defer { try? h.close() }; _ = try? h.seekToEnd(); try? h.write(contentsOf: data) }
+        else { try? data.write(to: url) }
+    }
+
     func refreshTargets() async {
-        // 读失败 = 设备状态不明，不留上一次的列表（原先保留旧值：拔了手机还显示已插入，11-11 玩家反馈）；原因照实显示在设备行（deviceProbeError），
-        //   并按剃刀 M13 只报一次（5 秒轮询不重复弹）
+        // 读失败 = 这一轮设备状态不明：连续 deviceProbeGrace 次以内留上一次读到的列表（devicesAfterProbe）；到次数才清空、在设备行显示原因
+        //   （deviceProbeError），并按剃刀 M13 只报一次（5 秒轮询不重复弹）
         let probe: [String: Any]
-        do { probe = try await provider.targetDevices(); readOK("s2arm.fail.targets") }
+        do { probe = try await provider.targetDevices() }
         catch {
             // 探测被取消不是读不到：设备行一消失（装完换到完成页）SwiftUI 就取消这次轮询，原先当成失败清空设备、弹「读不到连接的设备 /
             //   任务已取消」（玩家截图：顶栏刚写「已推到 iPhone」就弹这框）。列表照旧，不弹
             if Task.isCancelled || (error as? JobFailure)?.state == .cancelled { return }
-            connectedDevices = []; deviceProbeError = error.localizedDescription; reportFailure("s2arm.fail.targets", error, passive: true); return
+            let r = Self.devicesAfterProbe(previous: connectedDevices, fresh: [], error: error.localizedDescription, failures: &deviceProbeFailures)
+            connectedDevices = r.devices; deviceProbeError = r.error
+            if r.report { noteProbeCleared(error.localizedDescription); reportFailure("s2arm.fail.targets", error, passive: true) }
+            return
         }
-        connectedDevices = probe["connected"] as? [[String: Any]] ?? []
-        deviceProbeError = (probe["connectedError"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        readOK("s2arm.fail.targets")
+        let r = Self.devicesAfterProbe(previous: connectedDevices, fresh: probe["connected"] as? [[String: Any]] ?? [],
+                                       error: probe["connectedError"] as? String, failures: &deviceProbeFailures)
+        connectedDevices = r.devices; deviceProbeError = r.error
+        if r.report, let why = r.error { noteProbeCleared(why) }
         targetModels = probe["models"] as? [[String: Any]] ?? []
         targetOS = probe["osChoices"] as? [Int] ?? []
         await askDevCertIfNew()
