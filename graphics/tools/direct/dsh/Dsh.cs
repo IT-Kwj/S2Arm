@@ -1226,6 +1226,34 @@ namespace S2A.Dsh
             foreach (Match m in All(@"^\s*sampler\s+(\w+)\s*" + IdAttr, body.Groups[1].Value, RegexOptions.Multiline)) smp[m.Groups[1].Value] = Int(m.Groups[2].Value);
             return (body, tex, smp);
         }
+        /// <summary>从后往前逐处改写的拼装（FsLb / FsRd / FsUvx）：原先每改一处就把整串重拼一次（main = main[..st] + 新 + main[i..]），一支着色器十来处采样就整段复制十来遍
+        /// （12-09 一款大型 3D 游戏 2 万支：FsLb 一步累计分配 52 GB，翻译段 GC 暂停占墙钟 66%）。这里改动先攒着、最后拼一次；解析从 st 读到 end（不含）：
+        /// end 不超过已攒改动里最左的起点（Bound）时，读到的字与逐处重拼的串逐字相同，直接用 Cur；越过了（外层调用的参数里套着已改的内层）先 Flush 落一次再解析，结果同原来</summary>
+        sealed class BackEdits
+        {
+            string cur; readonly List<(int St, int End, string Rep)> ed = new();   // 起点降序、互不重叠
+            public BackEdits(string s) { cur = s; }
+            public string Cur => cur;
+            public bool Pending => ed.Count > 0;
+            public int Bound => ed.Count == 0 ? int.MaxValue : ed[^1].St;
+            public void Put(int st, int end, string rep) => ed.Add((st, end, rep));
+            public void Flush() { if (ed.Count > 0) { cur = Text(); ed.Clear(); } }
+            public string Text()
+            {
+                if (ed.Count == 0) return cur;
+                int len = cur.Length; foreach (var (a, b, r) in ed) len += r.Length - (b - a);
+                var sb = new StringBuilder(len); int p = 0;
+                for (int k = ed.Count - 1; k >= 0; k--) { var (a, b, r) = ed[k]; sb.Append(cur, p, a - p).Append(r); p = b; }
+                return sb.Append(cur, p, cur.Length - p).ToString();
+            }
+        }
+        /// <summary>CallAt 在 be 上：解析读到了已攒改动（或没闭合、一路读到串尾）时先落一次再解析</summary>
+        static (int End, List<string> Args, string T)? CallAt(BackEdits be, int st, Regex call = null)
+        {
+            var ca = CallAt(be.Cur, st, call);
+            if (be.Pending && (ca == null || ca.Value.End > be.Bound)) { be.Flush(); ca = CallAt(be.Cur, st, call); }
+            return ca;
+        }
         /// <summary>= starts：main0 函数体里经贴图成员的采样从后往前的起点（内层先改，外层按改过的串重新解析）</summary>
         static List<int> Starts(string body, Dictionary<string, (string Kind, string Elem)> tex, Regex call = null)
         {
@@ -1311,13 +1339,13 @@ namespace S2A.Dsh
             bool frag = ent.Groups[2].Value == "fragment";
             int b0 = ent.Index + ent.Length, b1 = src.IndexOf("\n}\n", b0 - 1, StringComparison.Ordinal);
             if (b1 < 0) return src;
-            string main = src[b0..(b1 + 1)]; int n = 0;
+            string main = src[b0..(b1 + 1)]; int n = 0; var be = new BackEdits(main);
             foreach (int st in Starts(main, tex, s_lbCall))
             {
-                var ca = CallAt(main, st, s_lbCall);
+                var ca = CallAt(be, st, s_lbCall);
                 if (ca == null) continue;
                 var (i, args, t) = ca.Value;
-                string head = s_lbCall.Match(main, st).Value;   // 调用头原样（含 spvDepthCast( … ) 包法与方法名、左括号）：改写时照抄
+                string head = s_lbCall.Match(be.Cur, st).Value;   // 调用头原样（含 spvDepthCast( … ) 包法与方法名、左括号）：改写时照抄
                 bool cmp = head.EndsWith(".sample_compare(", StringComparison.Ordinal);
                 string kind = tex[t].Kind; int k = (kind.EndsWith("_array", StringComparison.Ordinal) ? 3 : 2) + (cmp ? 1 : 0);   // 比较采样：参考值在 LOD 之前
                 var sm = args.Count > 0 ? Full(@"spvDescriptorSet0\.(\w+)", args[0]) : null;
@@ -1342,10 +1370,10 @@ namespace S2A.Dsh
                 }
                 else if (!frag && lods.Count > 0) { var (j, lm) = lods[0]; na[j] = "level(max(" + b + ", " + lm.Groups[2].Value + "))"; }   // 计算、只带 min_lod_clamp(m)：level(max(b, m))
                 else na.Insert(k, frag ? "bias(" + b + ")" : "level(" + b + ")");
-                main = main[..st] + head + string.Join(", ", na) + ")" + main[i..]; n++;
+                be.Put(st, i, head + string.Join(", ", na) + ")"); n++;
             }
             if (n == 0) return src;
-            src = src[..b0] + main + src[(b1 + 1)..];
+            src = src[..b0] + be.Text() + src[(b1 + 1)..];
             var nb = Search(@"struct spvDescriptorSetBuffer0\s*\{(.*?)\};", src, RegexOptions.Singleline);   // 结构体在 main0 之前：位置没动
             int e = nb.Groups[1].Index + nb.Groups[1].Length;
             return src[..e] + "    constant float* " + LB + " [[id(" + nid + ")]];\n" + src[e..];
@@ -1373,10 +1401,10 @@ namespace S2A.Dsh
             if (tex.Count == 0 || smp.Count == 0 || Has(ent.Groups[4].Value, $"[[buffer({RED_SLOT})]]")) return src;
             int b0 = ent.Index + ent.Length, b1 = src.IndexOf("\n}\n", b0 - 1, StringComparison.Ordinal);
             if (b1 < 0) return src;
-            string main = src[b0..(b1 + 1)]; int n = 0;
+            string main = src[b0..(b1 + 1)]; int n = 0; var be = new BackEdits(main);
             foreach (int st in Starts(main, tex))
             {
-                var ca = CallAt(main, st);
+                var ca = CallAt(be, st);
                 if (ca == null) continue;
                 var (i, args, t) = ca.Value;
                 var (kind, elem) = tex[t]; bool arr = kind.EndsWith("_array", StringComparison.Ordinal); int k = arr ? 3 : 2;
@@ -1401,10 +1429,10 @@ namespace S2A.Dsh
                     string rs = "s2a_rs(spvDescriptorSet0." + t + ", " + args[1] + ", " + (arr ? args[2] : "0u") + ", " + lv + ", " + (args.Count > k + 1 ? args[k + 1] : "int2(0)") + ", " + q + ")";
                     rw = "(" + q + ".m.x != 0.0 ? (" + rs + ") : (" + bs + "))";
                 }
-                main = main[..st] + rw + main[i..]; n++;
+                be.Put(st, i, rw); n++;
             }
             if (n == 0) return src;
-            int p1 = b0 - ")\n{\n".Length;
+            main = be.Text(); int p1 = b0 - ")\n{\n".Length;
             return RED_BEGIN + src[..ent.Index] + RedHelp + "\n" + src[ent.Index..p1] + ", constant S2ASe* " + RED + " [[buffer(" + RED_SLOT + ")]]" + src[p1..b0] + main + src[(b1 + 1)..];
         }
         // 变体的辅助：表项 S2ASe（= nvn_red.h nvn_se_ent）、寻址折回 s2a_rw、取纹素 s2a_rt、边界色混合 s2a_bmix / s2a_bs、足迹归约 s2a_rs
@@ -1560,23 +1588,33 @@ namespace S2A.Dsh
             var starts = new List<int>();
             foreach (Match m in s_uvxCall.Matches(src)) if (tex.ContainsKey(m.Groups[1].Value)) starts.Add(m.Index);
             starts.Reverse();   // 从后往前：外层坐标里套着的内层访问先改
-            int n = 0;
-            foreach (int st in starts)
+            int n = 0; var be = new BackEdits(src);   // 改动攒着、最后拼一次（同 FsLb；原先每处整篇重拼）
+            // st 起的访问 → (结尾, 各参数区间, 贴图名)；读到串尾没闭合也照原来给出（参数不足 2 个，调用方跳过）
+            static (int End, List<(int A, int B)> Args, string T)? Parse(string s, int st)
             {
-                var m = s_uvxCall.Match(src, st);
-                if (!m.Success || m.Index != st) continue;
+                var m = s_uvxCall.Match(s, st);
+                if (!m.Success || m.Index != st) return null;
                 int i = m.Index + m.Length, a0 = i, depth = 1; var args = new List<(int A, int B)>();
-                while (depth > 0 && i < src.Length)
+                while (depth > 0 && i < s.Length)
                 {
-                    char c = src[i]; depth += c == '(' || c == '[' ? 1 : 0; depth -= c == ')' || c == ']' ? 1 : 0;
+                    char c = s[i]; depth += c == '(' || c == '[' ? 1 : 0; depth -= c == ')' || c == ']' ? 1 : 0;
                     if ((c == ',' && depth == 1) || depth == 0) { args.Add((a0, i)); a0 = i + 1; }
                     i++;
                 }
+                return (depth > 0 ? int.MaxValue : i, args, m.Groups[1].Value);   // 没闭合：结尾记作串尾之外，有攒着的改动就先落
+            }
+            foreach (int st in starts)
+            {
+                var pa = Parse(be.Cur, st);
+                if (be.Pending && (pa == null || pa.Value.End > be.Bound)) { be.Flush(); pa = Parse(be.Cur, st); }
+                if (pa == null) continue;
+                var (_, args, t) = pa.Value;
                 if (args.Count < 2) continue;
-                var (a, b) = args[1]; string arg = src[a..b]; int lead = arg.Length - arg.TrimStart().Length;
-                src = src[..(a + lead)] + "s2a_uv(" + src[(a + lead)..b].Trim() + ", spvDescriptorSet0." + UVX + "[" + tex[m.Groups[1].Value] + "])" + src[b..]; n++;
+                string cur = be.Cur; var (a, b) = args[1]; int lead = 0; while (a + lead < b && char.IsWhiteSpace(cur[a + lead])) lead++;
+                be.Put(a + lead, b, "s2a_uv(" + cur[(a + lead)..b].Trim() + ", spvDescriptorSet0." + UVX + "[" + tex[t] + "])"); n++;
             }
             if (n == 0) return src;
+            src = be.Text();
             body = Search(@"struct spvDescriptorSetBuffer0\s*\{(.*?)\};", src, RegexOptions.Singleline);
             long nid = NextId(body.Groups[1].Value) - 1;   // 同 FsLb：数组成员占 n 个 id、带第二属性的成员也算（原先取最大 id：数组排在最后时新成员撞它的第 2 个元素；审计 1101 18:00 P1-18 同族）
             int e1 = body.Groups[1].Index + body.Groups[1].Length, e2 = body.Index + body.Length;
