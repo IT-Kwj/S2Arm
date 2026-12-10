@@ -1387,13 +1387,13 @@ int main(void) {
             free(j);
         }
         s2a_libpack_close(dl);
-        // 图形侧：drvcb bank 2（句柄表，图形只映射 bank 0）与 img reg≥8 同样出库即拒——用 vs 塞死绑定 + 正常 fs 的程序对验证整程序 REJECT
+        // 图形侧：drvcb bank 3（图形只映射 bank 0 / 2）与 img reg≥8 同样出库即拒——用 vs 塞死绑定 + 正常 fs 的程序对验证整程序 REJECT
         static const char *VS_DRVCB_JSON =
             "{\"key\":\"0123456789abcdef_b\",\"stage\":\"vs\",\"dm_ctl\":\"0123456789abcdef\",\"bindings\":["
             "{\"msl_name\":\"vp_c3\",\"kind\":\"cbuf\",\"reg\":0,\"arg_id\":0},"
-            "{\"msl_name\":\"vp_cb\",\"kind\":\"drvcb\",\"bank\":2,\"arg_id\":1},"
+            "{\"msl_name\":\"vp_cb\",\"kind\":\"drvcb\",\"bank\":3,\"arg_id\":1},"
             "{\"msl_name\":\"vp_t0\",\"kind\":\"tex\",\"reg\":0,\"arg_id\":2},"
-            "{\"msl_name\":\"vp_c4\",\"kind\":\"cbuf\",\"reg\":1,\"arg_id\":4}]}";   // 绑定 12/24 各有覆盖——死点只剩 drvcb bank 2
+            "{\"msl_name\":\"vp_c4\",\"kind\":\"cbuf\",\"reg\":1,\"arg_id\":4}]}";   // 绑定 12/24 各有覆盖——死点只剩 drvcb bank 3
         static const char *VS_IMG9_JSON =
             "{\"key\":\"0123456789abcdef_b\",\"stage\":\"vs\",\"dm_ctl\":\"0123456789abcdef\",\"bindings\":["
             "{\"msl_name\":\"vp_c3\",\"kind\":\"cbuf\",\"reg\":0,\"arg_id\":0},"
@@ -1429,7 +1429,8 @@ int main(void) {
     // ---- 图形 c0 驱动常量段（drvcb bank 0）：_b.json 出处（bank 0）+ .spv 证实（同一绑定号是 set 0 的 Uniform Block）才映射成 slot 0（消费端 NVN_RB_DRV0）----
     // 期望（手算）：fp_c0 arg_id 3 → 绑定 3×6+4 = 22；vp_c0 arg_id 1 → 绑定 1×6+0 = 6。
     //   正例：出 {kind uniform, stage fs, binding 22, slot 0}，解析后 slot 0、非 support。
-    //   负控：bank 2 / bank 3（图形只映射 bank 0）→ REJECT「no consumable guest source」；arg_id 4（绑定 28，.spv 没有）、
+    //   bank 2（驱动句柄表 c2 当常量缓冲读）同口径：出 slot 2（消费端 NVN_RB_DRV2）。
+    //   负控：bank 3（图形只映射 bank 0 / 2）→ REJECT「no consumable guest source」；arg_id 4（绑定 28，.spv 没有）、
     //   StorageBuffer 存储类、BufferBlock（非 Block）、描述符集 1、同一绑定号两个变量 → REJECT「not a set 0 Uniform Block」；都不出半个程序。
     {
         snprintf(g_dir, sizeof g_dir, "%s/c0", tmpl);
@@ -1538,13 +1539,37 @@ int main(void) {
                 free(j); j = NULL;
             }
         }
+        // 驱动句柄表 c2（fp_c2，bank 2）：同一 .spv 绑定 22 → slot 2，解析后 slot 2（layout_ent → NVN_RB_DRV2）
+        snprintf(ps, sizeof ps, PS_C0_FMT, 2u, 2u, 3u);
+        w[0] = 0;
+        rc = c0_program(NULL, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, ps, libpack_c0_frag_spv, sizeof libpack_c0_frag_spv, &j, &jl, w, sizeof w);
+        if (rc != 0) printf("  fs drvcb bank 2: rc=%d why=%s\n", rc, w);
+        CHECK(rc == 0 && has(j, "\"kind\":\"uniform\",\"stage\":\"fs\",\"set\":0,\"binding\":22,\"slot\":2}"), "graphics fs c2 bank 2 → uniform binding 22 slot 2");
+        if (j) {
+            struct fd_program prog; char pw[192] = ""; memset(&prog, 0, sizeof prog);
+            int ok2 = 0;
+            if (nvn_vk_program_parse_graphics(j, jl, &prog, pw, sizeof pw) == 0)
+                for (int i = 0; i < prog.binding_count; i++)
+                    if (prog.bindings[i].binding == 22 && prog.bindings[i].kind == 0 && prog.bindings[i].slot == 2 && !prog.bindings[i].is_support) ok2 = 1;
+            CHECK(ok2, "parsed c2 binding: uniform, slot 2 (→ NVN_RB_DRV2), not support");
+            nvn_vk_program_free(&prog);
+        }
+        free(j); j = NULL;
+        // c2 也要 .spv 证实：_b.json 说 arg_id 4（绑定 28），.spv 在 28 没有声明 → 具名拒
+        snprintf(ps, sizeof ps, PS_C0_FMT, 2u, 2u, 4u);
+        w[0] = 0;
+        rc = c0_program(NULL, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, ps, libpack_c0_frag_spv, sizeof libpack_c0_frag_spv, &j, &jl, w, sizeof w);
+        if (!(rc == -1 && !j && strstr(w, "not a set 0 Uniform Block"))) printf("  fs drvcb bank 2 wrong binding: rc=%d why=%s\n", rc, w);
+        CHECK(rc == -1 && !j && strstr(w, "not a set 0 Uniform Block"), "graphics c2 at a binding the .spv does not declare → REJECT");
+        free(j); j = NULL;
         // 负控：异 bank
-        for (unsigned bank = 2; bank <= 3; bank++) {
+        {
+            unsigned bank = 3;
             snprintf(ps, sizeof ps, PS_C0_FMT, bank, bank, 3u);
             w[0] = 0;
             rc = c0_program(NULL, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, ps, libpack_c0_frag_spv, sizeof libpack_c0_frag_spv, &j, &jl, w, sizeof w);
             if (!(rc == -1 && !j && strstr(w, "no consumable guest source"))) printf("  fs drvcb bank %u: rc=%d why=%s\n", bank, rc, w);
-            CHECK(rc == -1 && !j && strstr(w, "no consumable guest source"), "graphics drvcb bank != 0 → REJECT (no consumable guest source)");
+            CHECK(rc == -1 && !j && strstr(w, "no consumable guest source"), "graphics drvcb bank 3 → REJECT (no consumable guest source)");
             free(j); j = NULL;
         }
         // 负控：错绑定号（_b.json 说 arg_id 4 = 绑定 28，.spv 在 28 没有声明）

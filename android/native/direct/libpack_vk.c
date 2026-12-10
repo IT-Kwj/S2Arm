@@ -625,19 +625,21 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
         } else if (!strcmp(kind, "drvcb")) {
             v1kind = "uniform";   // 宿主常量：真实 UBO 描述符、无 guest 槽（消费端还没接，按无槽如实拒）
             // 计算：bank 是 NVN cbuf 号本身（Dsh.cs Reflect：fp_c<n>，n∉{1,3..16} 记 drvcb+bank）。c0 = 驱动常量段，
-            //   v1 槽 0（现编结果同号，消费端 NVN_RB_DRV0）；c2 = 句柄表，槽 2 交给解析器如实拒；其余 bank 不挂槽
+            //   v1 槽 0（现编结果同号，消费端 NVN_RB_DRV0）；c2 = 句柄表，槽 2（解析器映射成 NVN_RB_DRV2）；其余 bank 不挂槽
             uint32_t bank = 0;
             int has_bank = !jf_u32(b, "bank", &bank);
             if (compute && has_bank && (bank == 0 || bank == 2)) { slot = bank; has_slot = 1; }
-            // 图形：只映射 bank 0（c0 = 驱动常量段，消费端 layout_ent 同样 slot 0 → NVN_RB_DRV0，rp_draw 按完整 0xA00 驱动段供数：
-            //   各阶段存储缓冲表 + 0x610 / 0x644 等宿主字）。出处（_b.json drvcb bank 0）之外还要 .spv 证实同一绑定号是 set 0 的
-            //   Uniform Block，对不上就具名拒、不出死绑定；bank 2（句柄表）等其余 bank 照旧无槽、落到下面的「无来源」拒。
-            else if (!compute && has_bank && bank == 0) {
+            // 图形：映射 bank 0 与 bank 2，槽号 = bank。c0 = 驱动常量段（消费端 layout_ent slot 0 → NVN_RB_DRV0，rp_draw 按完整 0xA00
+            //   驱动段供数：各阶段存储缓冲表 + 0x610 / 0x644 等宿主字）；c2 = 驱动句柄表被当常量缓冲读（vp_c2 / fp_c2；layout_ent
+            //   slot 2 → NVN_RB_DRV2，rp_draw 按完整驱动表填组合 / 图像 / 分离贴图 / 分离采样器四张表，同 iOS nvn_mtl.m DRV2；现编结果同号）。
+            //   出处（_b.json drvcb bank）之外还要 .spv 证实同一绑定号是 set 0 的 Uniform Block，对不上就具名拒、不出死绑定；
+            //   其余 bank 照旧无槽、落到下面的「无来源」拒。静态 c0 读数只认 bank 0（c0_count）。
+            else if (!compute && has_bank && (bank == 0 || bank == 2)) {
                 if (!lp_spv_binding_is_set0_ubo(spv, spv_size, binding))
-                    return lp_fail_reflect(why, why_size, "%s bindings[%u] %s drvcb bank 0 binding %u is not a set 0 Uniform Block in the SPIR-V",
-                                   lib_stage, i, msl, binding);
-                emitted->c0_count++; emitted->c0_binding = binding;
-                slot = 0; has_slot = 1;
+                    return lp_fail_reflect(why, why_size, "%s bindings[%u] %s drvcb bank %u binding %u is not a set 0 Uniform Block in the SPIR-V",
+                                   lib_stage, i, msl, bank, binding);
+                if (bank == 0) { emitted->c0_count++; emitted->c0_binding = binding; }
+                slot = bank; has_slot = 1;
             }
         } else if (!strcmp(kind, "geometry") || !strcmp(kind, "sbuf") || !strcmp(kind, "sbuf_ubo")
                    || !strcmp(kind, "ubo_ptr") || !strcmp(kind, "gmem_map") || !strcmp(kind, "gmem_log") || !strcmp(kind, "sbuf_push")) {
