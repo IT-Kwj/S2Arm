@@ -138,6 +138,8 @@ sd = os.path.join(T, 'bgt', 'wire'); os.makedirs(sd)
 pad = lambda k: (k + '_b').encode().ljust(24, b'\0')
 open(os.path.join(sd, 'pso_user.tsv'), 'w').write('S\tX\nR\t' + (pad(VK) + pad(K2B) + b'\1' * 40).hex() + '\nQ\tunknown\n')
 YF = ctypes.CFUNCTYPE(ctypes.c_int)
+# 1 路：「种子先编」判的是领取顺序；多路时各单元并行编，落盘先后不定（d4ca7035e 起同片元的对也切成单单元，按 mtime 判会偶发红）。多路由 ⑩ 管
+os.environ['S2A_BG_LANES'] = '1'
 L.s2a_onphone_pipelines_bg_run.argtypes = [c, c, YF, c, n]
 sm = ctypes.create_string_buffer(2048)
 brc = L.s2a_onphone_pipelines_bg_run(bd.encode(), sd.encode(), YF(), sm, ctypes.c_size_t(len(sm)))
