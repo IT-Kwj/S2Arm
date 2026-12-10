@@ -27,6 +27,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import hashlib
 import urllib.request
 import zipfile
 
@@ -290,12 +292,109 @@ def push_to_phone(adb, serial, s2arm, img, folder):
     if rc:
         fail(text)
     for path in (img, s2arm):   # .img 先、.s2arm 后：App 认 .s2arm 时同批的 .img 已在
-        rc, text = _adb(adb, serial, "push", path, f"{IMPORT_DIR}/{Path(path).name}", timeout=None)
-        if rc:
+        text = push_resumable(adb, serial, Path(path), f"{IMPORT_DIR}/{Path(path).name}")
+        if text is not None:
             fail(text)
     rc, text = _adb(adb, serial, "shell", "monkey", "-p", APP_PACKAGE, "-c", "android.intent.category.LAUNCHER", "1", timeout=60)
     if rc:
         fail(text)
+
+
+PUSH_CHUNK = 256 << 20   # 每次 exec-in 送这么多字节；断了从手机上已写到的字节续，块大小只管单次时限
+PUSH_STALLS = 5          # 连续这么多轮一个字节都没写进去才放弃（有进展就清零）
+PUSH_TAIL = 1 << 20      # 续传前核手机上 .part 末尾这么多字节与本地同位置一致
+
+
+def _sh(*words):
+    return " ".join(shlex.quote(str(w)) for w in words)
+
+
+def _remote_size(adb, serial, path):
+    rc, text = _adb(adb, serial, "shell", _sh("stat", "-c", "%s", path) + " 2>/dev/null", timeout=60)
+    return int(text.strip()) if rc == 0 and text.strip().isdigit() else None
+
+
+def _feed(adb, serial, local, part, off, n):
+    """本地 [off, off+n) 字节经 adb exec-in 追加到手机上的 part → (退出码, adb 原文)。断开 / 写失败 rc≠0，写进去多少由调用方回读手机上的大小定。"""
+    kw = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if os.name == "nt":
+        kw["creationflags"] = 0x08000000   # CREATE_NO_WINDOW
+    try:
+        # 重定向符不能过 shlex.quote（会成 '>>'，手机上变成 cat 读名叫 >> 的文件）；exec-in 不回传远端退出码，写进去多少只认回读的大小
+        proc = subprocess.Popen([str(adb), "-s", serial, "exec-in", "cat >> " + shlex.quote(part)], **kw)
+    except OSError as e:
+        return 1, f"adb 起不来：{e}"  # 非玩家句
+    try:
+        with open(local, "rb") as f:
+            f.seek(off)
+            left = n
+            while left:
+                b = f.read(min(left, 1 << 20))
+                if not b:
+                    break
+                proc.stdin.write(b)
+                left -= len(b)
+        proc.stdin.close()
+    except (BrokenPipeError, OSError):
+        pass   # adb 先断：原因在它的输出里
+    try:
+        out, _ = proc.communicate(timeout=max(300, n >> 20))   # 至少按 1 MiB/s 给时限
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        return 1, "adb 推送超时"  # 非玩家句
+    out = out.decode("utf-8", "replace") if isinstance(out, bytes) else (out or "")
+    return proc.returncode, out
+
+
+def _tail_matches(adb, serial, local, part, have):
+    n = min(have, PUSH_TAIL)
+    with open(local, "rb") as f:
+        f.seek(have - n)
+        want = hashlib.sha256(f.read(n)).hexdigest()
+    rc, text = _adb(adb, serial, "shell", _sh("tail", "-c", n, part) + " | sha256sum", timeout=120)
+    return rc == 0 and text.split()[:1] == [want]
+
+
+def push_resumable(adb, serial, local, remote):
+    """#2909：把 local 推成手机上的 remote，断了续传不整份重来 → 成功 None，失败返回 adb 原文。
+    先写导入文件夹里的隐藏文件 .<名字>.<字节数>-<修改时间>.part（App 只认 .s2arm / .img、跳过点开头的，半截永远不会被当成包），
+    按 PUSH_CHUNK 分块经 exec-in 追加；每块后回读手机上的实际大小，下一块从那里接（断在块中间也不重送已写进去的）。
+    上次没推完留下的同源 .part 核过末尾就接着推；换了源文件留下的 .part、尾巴对不上的 .part 删掉重来。推满后同目录改名成正式名。
+    连续 PUSH_STALLS 轮没有任何进展才放弃（每轮之间等设备重新连上）。"""
+    st = local.stat()
+    size = st.st_size
+    folder, name = remote.rsplit("/", 1)
+    part = f"{folder}/.{name}.{size}-{int(st.st_mtime)}.part"
+    rc, text = _adb(adb, serial, "shell", _sh("ls", "-a", folder), timeout=60)
+    stale = [f"{folder}/{x}" for x in text.split() if x.startswith(f".{name}.") and x.endswith(".part") and f"{folder}/{x}" != part] if rc == 0 else []
+    have = _remote_size(adb, serial, part) or 0
+    if have and (have > size or not _tail_matches(adb, serial, local, part, have)):
+        stale.append(part)
+        have = 0
+    if stale:
+        _adb(adb, serial, "shell", _sh("rm", "-f", *stale), timeout=60)
+    stalls, last = 0, ""
+    while have < size:
+        n = min(PUSH_CHUNK, size - have)
+        rc, last = _feed(adb, serial, local, part, have, n)
+        now = _remote_size(adb, serial, part)
+        if now is not None and now > size:   # 不该发生（同一份只有本进程在写）：当坏件重来
+            _adb(adb, serial, "shell", _sh("rm", "-f", part), timeout=60)
+            now = 0
+        if now is not None and now > have:
+            have, stalls = now, 0
+            continue
+        stalls += 1
+        if stalls > PUSH_STALLS:
+            return last or "adb 推送没有进展"  # 非玩家句
+        _adb(adb, serial, "wait-for-device", timeout=60)
+        time.sleep(min(2 * stalls, 10))
+        if now is None:
+            have = _remote_size(adb, serial, part) or 0
+    rc, text = _adb(adb, serial, "shell", _sh("mv", "-f", part, remote), timeout=60)
+    if rc:
+        return text or "改名失败"  # 非玩家句
+    return None
 
 
 def build_job(c):
