@@ -243,13 +243,12 @@ VkFormat nvn_vk_format(uint32_t f) {
     case NVN_FORMAT_RGBA_ASTC_10x10_SRGB: return VK_FORMAT_ASTC_10x10_SRGB_BLOCK;
     case NVN_FORMAT_RGBA_ASTC_12x10_SRGB: return VK_FORMAT_ASTC_12x10_SRGB_BLOCK;
     case NVN_FORMAT_RGBA_ASTC_12x12_SRGB: return VK_FORMAT_ASTC_12x12_SRGB_BLOCK;
-    // UI2F / I2F：整数存储、顶点取样时转换成 float（Metal vconv_i2f 同义，200 → 200.0），
-    // 是不归一化的整数→float 转换。Vulkan 的 USCALED/SSCALED 是归一化取数（200 → 200/65535），
-    // 与之不等价（DBXV2 的 Iggy 矢量字形 RGBA16_I2F 覆盖值 ±32 被压成千分之一、整字形消失，实测）：
-    // 这里的映射只作存储事实兜底，顶点路径不再消费它——nvn_vattr_must_cpu_decode 把全部
-    // UI2F/I2F（0x51–0x68）钉成必须 CPU 解码，整数→float 转换后经 R32G32B32A32_SFLOAT
-    // 合成 binding 进 shader（与 Metal 后端 vconv 同义）。贴图路径由 expand 指到同宽 float 格式。
-    // RGB10A2_UI2F/I2F 不在此列：Vulkan 有 USCALED/SSCALED_PACK32 且其语义与 NVN 一致（见下）。
+    // UI2F / I2F：整数存储、顶点取样时转换成 float（Metal vconv_i2f 同义，200 → 200.0）。Vulkan USCALED/SSCALED 语义相同
+    // （同为不归一化整数→float），但驱动实现不可信：#2945 作者真机（22081212C，Adreno 730）上 RGBA16_SSCALED 取数出错，
+    // Iggy 矢量字形整字消失，改走 CPU 解码后完整；vivo Adreno 830 上同格式取数正确（顶点着色器写回对拍，±32 / 200 原样）。
+    // 设备报支持也不能信，所以这里的映射只作存储事实兜底，顶点路径不消费它：nvn_vattr_must_cpu_decode 把 0x51–0x68
+    // 全部 UI2F/I2F 钉成必须 CPU 解码（与 Metal vconv_i2f 同范围），转成 float 后经 R32G32B32A32_SFLOAT 合成 binding 进 shader。
+    // 贴图路径由 expand 指到同宽 float 格式。RGB10A2_UI2F/I2F 不在此列（Metal vconv_i2f 同样不含；没有取数出错的读数）。
     case NVN_FORMAT_R8_UI2F: return VK_FORMAT_R8_USCALED;
     case NVN_FORMAT_R8_I2F: return VK_FORMAT_R8_SSCALED;
     case NVN_FORMAT_R16_UI2F: return VK_FORMAT_R16_USCALED;
@@ -515,10 +514,8 @@ static void vattr_i2f32(const uint8_t *src, float *out, int n, int is_signed) {
     }
 }
 
-// 顶点取数语义无原生 VkFormat 等价物、必须走 CPU 解码的 NVN 格式（不取决于设备能力）：
-// 全部 UI2F/I2F（0x51–0x68）——NVN 是整数不归一化转 float（200 → 200.0，Metal vconv_i2f
-// 同义），Vulkan 的 USCALED/SSCALED 是归一化取数（200 → 200/65535），32 位更无 SCALED 等价物。
-// 按 SCALED 绑定会把 ±32 量级的覆盖值压成千分之一（DBXV2 矢量字形全消失，实测）。
+// 顶点路径必须走 CPU 解码的 NVN 格式：0x51–0x68 全部 UI2F/I2F（与 Metal vconv_i2f 同范围）。32 位无 Vulkan 等价物；
+// 8/16 位的 USCALED/SSCALED 语义等价但驱动实现不可信（#2945：Adreno 730 取数出错、字形消失，Adreno 830 正确）。
 // 返回 1 = 顶点路径必须解码（回放层 cpu_decode_streams 据此合成 RGBA32F 流）。
 int nvn_vattr_must_cpu_decode(uint32_t nvn_format) {
     return nvn_format >= NVN_FORMAT_R8_UI2F && nvn_format <= NVN_FORMAT_RGBA32_I2F;

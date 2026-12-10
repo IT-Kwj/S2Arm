@@ -423,11 +423,9 @@ int main(void) {
                got[0], got[1], got[2], got[3], ok ? "ok" : "FAIL");
         if (!ok) bad++;
     }
-    // must_cpu_decode：全部 UI2F/I2F（0x51–0x68）必须解码。NVN 的 I2F 是整数不归一化转
-    // float（200 → 200.0，Metal vconv_i2f 同义），Vulkan USCALED/SSCALED 是归一化取数
-    // （200 → 200/65535），不等价——DBXV2 的 RGBA16_I2F 矢量字形覆盖值 ±32 被压成千分之一
-    // 而整字形消失（真机实测）。其余格式（含 RGB10A2_UI2F/I2F，其 SCALED_PACK32 语义一致）
-    // 不得标成必须解码。
+    // must_cpu_decode：全部 UI2F/I2F（0x51–0x68）必须解码，与 Metal vconv_i2f 同范围。Vulkan USCALED/SSCALED 语义等价
+    // （不归一化），但驱动实现不可信：#2945 作者真机 Adreno 730 上 RGBA16_SSCALED 取数出错、DBXV2 矢量字形整字消失。
+    // 其余格式（含 RGB10A2_UI2F/I2F，Metal 同样不转）不得标成必须解码。
     {
         uint32_t must[] = { NVN_FORMAT_R8_UI2F, NVN_FORMAT_R8_I2F,
                             NVN_FORMAT_R16_UI2F, NVN_FORMAT_R16_I2F,
