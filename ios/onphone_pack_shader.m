@@ -218,7 +218,12 @@ static NSData *lzfse_compress(NSData *src) {
 static unsigned char g_fs_sha[CC_SHA256_DIGEST_LENGTH];
 static id<MTLLibrary> g_fs_lib;
 
-void s2a_onphone_build_base_pipeline_end(void) { g_fs_lib = nil; }
+// 顶点库缓存（12-09）：原先每对都从源码现编顶点库，同一支顶点配多少个片元就编多少遍；按源码 sha256 留至多 VS_CACHE_MAX 份，满了清空重来
+//   （片元单槽缓存已证明库可跨 MTL4Compiler 复用、归档只收管线二进制）。调用串行，同片元缓存
+#define VS_CACHE_MAX 256
+static NSMutableDictionary<NSData *, id<MTLLibrary>> *g_vs_libs;
+
+void s2a_onphone_build_base_pipeline_end(void) { g_fs_lib = nil; g_vs_libs = nil; }
 
 // 拉取式顶点 MSL 加上固定 top-level 拉取头（生成 _bp 壳的替身：这里直接以编译入口的
 // 名字重建函数，不依赖拉取库容器——MSL 里 main0/main0_d 已是翻译器出的拉取入口）
@@ -245,16 +250,25 @@ static int build_pipeline_pair(
             snprintf(err, err_cap, "建 MTL4Compiler 失败：%s", e.localizedDescription.UTF8String ?: "?");
             return 1;
         }
-        MTL4LibraryDescriptor *vld = [MTL4LibraryDescriptor new];
-        vld.source = [[NSString alloc] initWithBytes:vs_msl length:vs_msl_len encoding:NSUTF8StringEncoding];
-        vld.options = [MTLCompileOptions new];
-        vld.name = @(vs_key);
-        e = nil;
-        id<MTLLibrary> vlib = [cc newLibraryWithDescriptor:vld error:&e];
+        unsigned char vsha[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(vs_msl, (CC_LONG)vs_msl_len, vsha);
+        NSData *vk = [NSData dataWithBytes:vsha length:sizeof vsha];
+        if (!g_vs_libs) g_vs_libs = [NSMutableDictionary dictionary];
+        id<MTLLibrary> vlib = g_vs_libs[vk];
         if (!vlib) {
-            snprintf(err, err_cap, "顶点库编失败（%s）：%s", vs_key,
-                     e.localizedDescription.UTF8String ?: "?");
-            return 1;
+            MTL4LibraryDescriptor *vld = [MTL4LibraryDescriptor new];
+            vld.source = [[NSString alloc] initWithBytes:vs_msl length:vs_msl_len encoding:NSUTF8StringEncoding];
+            vld.options = [MTLCompileOptions new];
+            vld.name = @(vs_key);
+            e = nil;
+            vlib = [cc newLibraryWithDescriptor:vld error:&e];
+            if (!vlib) {
+                snprintf(err, err_cap, "顶点库编失败（%s）：%s", vs_key,
+                         e.localizedDescription.UTF8String ?: "?");
+                return 1;
+            }
+            if (g_vs_libs.count >= VS_CACHE_MAX) [g_vs_libs removeAllObjects];
+            g_vs_libs[vk] = vlib;
         }
         // 片元库按源码 sha256 单槽缓存：一段批库源码被批里上百个键共用、整段几百 KB，逐对重编是同一份活；
         //   调用方（shader_build.py）按片元源码排好序，换源码时先放掉旧库再编新的，同一时刻只留一份
@@ -507,7 +521,7 @@ static int bg_run_locked(const char *pdir, const char *seed_dir, char *summary, 
                 else { fail++; if (!first_err[0]) snprintf(first_err, sizeof first_err, "%s+%s：%.300s", c[0].UTF8String, c[1].UTF8String, e); }
             }
         }
-        g_fs_lib = nil;
+        g_fs_lib = nil; g_vs_libs = nil;
         BG_PROG();
 #undef BG_PROG
         if (pf) fclose(pf);
