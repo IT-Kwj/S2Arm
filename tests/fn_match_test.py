@@ -132,6 +132,24 @@ class FnMatch(unittest.TestCase):
         self.assertNotEqual(self.i1.fingerprint(self.a1['f_call']), self.i2.fingerprint(self.a2['f_call']))
         self.assertEqual(self.i1.body(self.a1['f_call'])[0], self.i2.body(self.a2['f_call'])[0])   # 函数体本身归一化后相同
 
+    def test_bl_original_word_follows_callee(self):
+        # 第 4 版：f_five 与 f_seven 对调位置（f_call 不动），f_call +0x4 的 bl f_five 字随之改变，但指纹相同（被调者按大小 + 函数体记）。
+        #   精确表写死的原字在第 4 版上必然不符；derive 把它写成 bl:@<被调规则>+0x0，展开时按第 4 版里 f_five 的地址算出应有的字逐字核
+        F4 = [(n, {'f_five': 0x240, 'f_seven': 0x200}.get(n, s), g) for n, s, g in F]
+        raw4, a4 = nso(F4, B2)
+        (self.tmp / 'v4').write_bytes(raw4)
+        i4 = fm.Image(*fm.load_nso(self.tmp / 'v4')[:2])
+        w1, w4 = bl(self.a1['f_call'] + 4, self.a1['f_five']), bl(a4['f_call'] + 4, a4['f_five'])
+        self.assertNotEqual(w1, w4)                                                     # 前提：两版这个 bl 字不同
+        self.assertEqual(self.i1.fingerprint(self.a1['f_call']), i4.fingerprint(a4['f_call']))
+        rules = fm.derive(f'c main {self.a1["f_call"] + 4:#x} word {w1:08x} d503201f\n', self.i1, B1[:16])
+        self.assertIn(f'word\tbl:@f{self.a1["f_five"]:x}+0x0\td503201f', rules)
+        back, _, _ = fm.expand(rules, self.i1, B1, 'fps')                               # 原版本展开回原字
+        self.assertIn(f'c\tmain\t{self.a1["f_call"] + 4:#x}\tword\t{w1:08x}\td503201f', back)
+        out, applied, log = fm.expand(rules, i4, B2, 'fps')
+        self.assertEqual(applied, [B1[:16]], log)
+        self.assertIn(f'c\tmain\t{a4["f_call"] + 4:#x}\tword\t{w4:08x}\td503201f', out)
+
     def test_fix_reports_unchecked_build(self):
         text = self.rule(self.i1, 'f_uniq', [f'c main +0x4 word {NOP:08x} 52800062'])
         out, applied, log = fm.expand(text, self.i2, B2, 'fix')

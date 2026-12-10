@@ -199,8 +199,12 @@ class Image:
         return sorted(out)
 
 
-def _bl_tokens(fields):
-    return [i for i, f in enumerate(fields) if f.startswith('bl:')]
+def _bl_tokens(fields):   # 体字里的 bl:<偏移> 记号（第 5 列原字另算，见 _bl_word）
+    return [i for i, f in enumerate(fields) if f.startswith('bl:') and i != 4]
+
+
+def _bl_word(pc, target):
+    return 0x94000000 | (((target - pc) >> 2) & 0x3ffffff)
 
 
 def derive(table_text, img, bid16, module='main'):
@@ -236,6 +240,16 @@ def derive(table_text, img, bid16, module='main'):
             t = int(fields[i][3:], 16)
             ts = anchor(t)
             fields[i] = f'bl:@{funcs[ts][0]}+{t - ts:#x}'
+        # 原字是 bl：被调函数一挪，这个字跨版本就变（01008DD013200000 1.1.0 → 1.2.x 同一处 bl 94001762 → 94001872），写死字在别的版本上必然「原字不符」。
+        #   被调函数在本版指纹唯一时把原字写成 bl:@<规则>+<偏移>，展开时按那一版里定位到的地址算出应有的字再逐字核；不唯一就照旧写死字
+        w = int(body[4], 16)
+        if w & 0xfc000000 == 0x94000000:
+            t = off + (_signed(w & 0x3ffffff, 26) << 2)
+            try:
+                ts = anchor(t)
+                fields[4] = f'bl:@{funcs[ts][0]}+{t - ts:#x}'
+            except MatchError:
+                pass
         reason = line.split('#', 1)[1].strip() if '#' in line else ''
         out_rows.append((s, '\t'.join(fields) + (f'\t# {reason}' if reason else '')))
     text = [f'# 由 {bid16}.tsv 生成（pack/fn_match.py derive）：偏移相对函数起点，按函数指纹在别的版本里定位', f'group {bid16}', f'checked {bid16}']
@@ -347,10 +361,16 @@ def expand(text, img, bid16, kind, fix_applied=()):
                     if not m or m.group(1) not in where: ok = False; log.append(f'【红】fn_match {g["name"]}：{fields[i]} 指向组外或写法不对'); break
                     fields[i] = f'bl:{where[m.group(1)] + int(m.group(2), 16):x}'
                 if not ok: break
-                if not 0 <= off <= img.text_end - 4 or img.word(off) != int(body[4], 16):
+                want = body[4]
+                if want.startswith('bl:@'):
+                    m = re.fullmatch(r'bl:@([^+]+)\+(0x[0-9a-f]+)', want)
+                    if not m or m.group(1) not in where: ok = False; log.append(f'【红】fn_match {g["name"]}：原字 {want} 指向组外或写法不对'); break
+                    want = f'{_bl_word(off, where[m.group(1)] + int(m.group(2), 16)):08x}'
+                    fields[4] = want
+                if not 0 <= off <= img.text_end - 4 or img.word(off) != int(want, 16):
                     ok = False
                     have = f'{img.word(off):08x}' if 0 <= off <= img.text_end - 4 else '越界'
-                    log.append(f'【红】fn_match {g["name"]}/{r["name"]}：{off:#x} 原字 {have}，规则写的是 {body[4]}（指纹相同字却不同），整组不打')
+                    log.append(f'【红】fn_match {g["name"]}/{r["name"]}：{off:#x} 原字 {have}，规则要的是 {want}（{body[4]}；指纹相同字却不同），整组不打')
                     break
                 out.append('\t'.join(fields) + (f'\t# {reason}' if reason else ''))
             if not ok: break
