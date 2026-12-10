@@ -303,6 +303,28 @@ def store_meta_background(c, ids=None):
         return False
 
 
+def banner_for_export(c, gid, wait=STORE_QUIET_WAIT, budget=STORE_BUDGET):
+    """出包要这款的商店横图（#2913）：横图是导入后在后台抓的（store_meta_background，导入不等联网），导入后马上出包会赶在它前面，
+    包里只有方图标、手机上没地方补。所以出包前这款还缺横图、商店也还没给定论（store_todo：7 天内给过定论的不再查）时：
+    后台那一轮正在查就等它查完（store-meta 锁，最多 wait 秒；它一轮联网有 STORE_BUDGET 上限），还缺就当场查这一款（同 budget）。
+    等不到锁 / 断网 / 商店没有 → 照出，不挡出包（横图是锦上添花）。返回横图路径，没有给 None"""
+    def have():
+        d = layout.find_game(c, gid)
+        b = d / "banner.jpg" if d is not None else None
+        return b if b is not None and b.is_file() else None
+    if have() or os.environ.get("S2A_BANNER_FETCH", "1") == "0" or gid not in store_todo(c):
+        return have()
+    try:
+        with c.lock("store-meta", wait=wait):
+            layout.reload_index(c)   # 等锁期间后台那一轮可能已把横图写进（或建了）这款的文件夹
+            if not have() and gid in store_todo(c):
+                store_meta(c, {gid}, budget=budget)
+    except Failure as e:
+        if e.code not in ("library_busy", "library_lock_stuck"):   # 锁等不到：照出（横图不挡出包）
+            raise
+    return have()
+
+
 def store_meta(c, ids=None, budget=STORE_BUDGET):
     """游戏库的商店元数据（与出到哪个平台无关，Mac / iPhone / Windows 都读这一份）：按程序号打开美区商品页一次，
     取横版封面放进这款文件夹（banner.jpg）、英文标题补进 catalog 的 englishName（NACP 没有英文标题时的第二来源：NACP 有的导入时已记，优先）。

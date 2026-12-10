@@ -408,8 +408,10 @@ def build_job(c):
         extra["S2A_ANDROID_ENGINE"] = str(engine)
     # 商店横图（游戏库元数据，导入时抓好放在这款文件夹，同 iOS ipa.py 的 --banner）：交给安卓出包放进包里的 banner.jpg，
     #   手机上游戏库页（GameLibrary.java）横图优先、没有才退回 icon.jpg
-    banner = layout.path(c, c.r.get("gameId") or "", "banner.jpg", create=False)
-    if banner.is_file():
+    #   导入后马上出包会赶在后台抓横图前面（#2913：包里永远是方图标），先等 / 补抓这一款（library.banner_for_export，有上限、抓不到照出）
+    import library
+    banner = library.banner_for_export(c, c.r.get("gameId") or "")
+    if banner is not None:
         extra["S2A_ANDROID_BANNER"] = str(banner)
     serial = c.r.get("installSerial") or None
     inputs = export_inputs(c, extra)
