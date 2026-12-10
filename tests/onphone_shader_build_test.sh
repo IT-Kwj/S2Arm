@@ -17,6 +17,7 @@
 #   ⑨ 换包（同一路径换成另一份：装库 / 推送 / 重装）：编到一半把目录挪走、原路径放一份新包（只有清单）——
 #      开编前就换 → 退 5、新包清单原样、新包里没有统计也没有产物；编完 1 对后换 → 退 5、那 1 对落在旧的那份里、新包原样
 #   ⑪ bg_stats 的 step 分步计时：⑩ 那 8 对——建管线、归档各计 8 次，顶点 / 片元源码各一份、库各编 1–3 次（按路），四项微秒 > 0
+#   ⑫ 编译约定：出包编库与后台编基础管线的库都按 Mac 出包 iOS 链的约定编（Metal 3.2、relaxed 数学）：源码里 #if 守卫，版本或数学模式不对就编不过
 #   ⑩ 同一片元的长清单（单阶段程序的款，每个顶点配同一个覆盖片元）：8 对共用一段片元源码、S2A_BG_LANES=3 → bg_stats lanes 3、编成 8（原先按片元切只 1 个单元、只开 1 路）
 # 期望手写（不取自被测实现的输出）：文件名按设备同一公式另算；压缩件解压后前 4 字节应是归档魔数。
 set -u
@@ -97,6 +98,18 @@ print('warm_arc', os.path.isfile(os.path.join(pd, 's2a_warm.mtl4archive.lzfse'))
 brc, berr, _ = compile_(BAD, 'X_b')
 print('bad_rc', brc != 0, berr[:80])
 
+# ⑫ 编译约定同 Mac 出包 iOS 链（-mios-version-min=18.0 即 Metal 3.2、-fmetal-math-mode=relaxed）：版本不是 3.2 或开着快速数学，源码里的 #error 让它编不过
+GUARD = b'#if __METAL_VERSION__ != 320\n#error language version is not Metal 3.2\n#endif\n#ifdef __FAST_MATH__\n#error fast math is on\n#endif\n'
+crc, cerr, _ = compile_(GUARD + FF, 'conv_b')
+print('conv_rc', crc, cerr[:160])
+cd = os.path.join(T, 'pipelines.conv')
+os.makedirs(cd, exist_ok=True)
+cerr2 = ctypes.create_string_buffer(1024)
+cnm = ctypes.create_string_buffer(256)
+crc2 = L.s2a_onphone_build_base_pipeline(VK.encode(), FK.encode(), GUARD + VF, len(GUARD + VF), GUARD + FF, len(GUARD + FF),
+                                         b'main0_d', b'main0', cd.encode(), cnm, ctypes.c_size_t(len(cnm)), cerr2, ctypes.c_size_t(len(cerr2)))
+print('conv_pair_rc', crc2, cerr2.value.decode(errors='replace')[:160])
+
 # ⑤ 片元库缓存：同一段片元源码（两个片元函数）配同一顶点出两对
 F2 = (b'#include <metal_stdlib>\nusing namespace metal;\n'
       b'fragment float4 sAA_main0() { return float4(1); }\nfragment float4 sBB_main0() { return float4(0.5); }\n')
@@ -140,7 +153,9 @@ open(os.path.join(sd, 'pso_user.tsv'), 'w').write('S\tX\nR\t' + (pad(VK) + pad(K
 YF = ctypes.CFUNCTYPE(ctypes.c_int)
 L.s2a_onphone_pipelines_bg_run.argtypes = [c, c, YF, c, n]
 sm = ctypes.create_string_buffer(2048)
+os.environ['S2A_BG_LANES'] = '1'   # 「种子先编」按修改时间先后判：多路并行时两对同时编、谁先写完不定（12-10 编得快了以后 4 次红 2 次），只开 1 路判的才是领取顺序
 brc = L.s2a_onphone_pipelines_bg_run(bd.encode(), sd.encode(), YF(), sm, ctypes.c_size_t(len(sm)))
+del os.environ['S2A_BG_LANES']
 print('bg_rc', brc, sm.value.decode(errors='replace')[:300])
 st = json.load(open(os.path.join(bd, 'bg_stats.json')))
 print('bg_stats', {k: st[k] for k in ('n', 'seed_first', 'built', 'had', 'nosrc', 'fail')} == {'n': 4, 'seed_first': 1, 'built': 2, 'had': 1, 'nosrc': 1, 'fail': 0}, st)
@@ -227,6 +242,8 @@ ck "② 文件名同设备公式" "grep -qx 'pair_name True .*' <<< \"$out\""
 ck "② 归档在、原样不留" "grep -qx 'pair_file True' <<< \"$out\" && grep -qx 'pair_raw_gone True' <<< \"$out\""
 ck "③ 预热对库与归档都在" "grep -qx 'warm_rc 0 ' <<< \"$out\" && grep -qx 'warm_lib True' <<< \"$out\" && grep -qx 'warm_arc True' <<< \"$out\""
 ck "④ 反证：编不过返回非 0 且有原文" "grep -qx 'bad_rc True .*' <<< \"$out\""
+ck "⑫ 编译约定：出包编库是 Metal 3.2、relaxed 数学（同 Mac 出包 iOS 链）" "grep -qx 'conv_rc 0 ' <<< \"$out\""
+ck "⑫ 编译约定：后台编基础管线的顶点 / 片元库同一约定" "grep -qx 'conv_pair_rc 0 ' <<< \"$out\""
 ck "② 压缩件解压得出归档字节" "grep -qx 'arc_head True .*' <<< \"$out\""
 ck "⑤ 共用片元源码两对都出成（第二对用缓存的库）" "grep -q '^cache_pairs True' <<< \"$out\""
 ck "⑦ 后台编退 0" "grep -q '^bg_rc 0 ' <<< \"$out\""

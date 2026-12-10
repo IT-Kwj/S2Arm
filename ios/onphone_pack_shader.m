@@ -53,6 +53,23 @@ static id<MTLDevice> get_device(void) {
     return dev;
 }
 
+// 编译约定（12-10）：同 Mac 出包的 iOS 链（dsh Build.cs IosMetal：-mios-version-min=18.0 即 Metal 3.2、-fmetal-math-mode=relaxed、-fpreserve-invariance），
+//   出包编库、试编、后台编基础管线的顶点 / 片元库都用它（归档按函数查，库与管线两边编法要一样）。原先 [MTLCompileOptions new]：语言版本取系统最新
+//   （iOS 27 = Metal 4.1）、快速数学（编译器可认定没有 NaN / Inf，删掉翻译出的 isnan 选择）、不保 [[invariant]]——与 Mac 出的库语义不同；
+//   且 4.1 的标准库纹理模板实例化慢约一倍：手机出包的真实批源码 12 批，Mac 上编 10.9 → 5.6 秒（段 7 编库几乎全是编译服务算力，路数已满）
+static MTLCompileOptions *pack_msl_opts(void) {
+    MTLCompileOptions *o = [MTLCompileOptions new];
+    o.preserveInvariance = YES;
+    if (@available(macOS 15.0, iOS 18.0, *)) { o.languageVersion = MTLLanguageVersion3_2; o.mathMode = MTLMathModeRelaxed; }
+    else {   // 18 以前：系统最新就是 3.1，不另设
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        o.fastMathEnabled = NO;   // 18 以前没有 mathMode：关快速数学是最接近 relaxed 的一档（保 NaN / Inf）
+#pragma clang diagnostic pop
+    }
+    return o;
+}
+
 // ---- 读回抽验计数器 ----
 static _Atomic(size_t) g_rb_idx;    // 当前批已编库序号（0 起）
 static _Atomic(size_t) g_rb_total;  // 本批总键数（由外部 s2a_onphone_shader_batch_begin 设）
@@ -67,7 +84,7 @@ int s2a_dsh_check(const char *probe_out) {
     id<MTLDevice> dev = get_device();
     if (!dev) { SLOG_ERR("s2a_dsh_check: 无 Metal 设备"); return 0; }
     // 用空源码编一个最小库，只为拿到实例检查方法
-    MTLCompileOptions *o = [MTLCompileOptions new];
+    MTLCompileOptions *o = pack_msl_opts();
     NSError *e = nil;
     id<MTLLibrary> lib = [dev newLibraryWithSource:
         @"#include <metal_stdlib>\nusing namespace metal;\nkernel void _s2a_probe(uint i [[thread_position_in_grid]]) {}"
@@ -149,7 +166,7 @@ int s2a_metal_compile_impl(const char *msl, size_t msl_len,
     }
     NSString *src = [[NSString alloc] initWithBytes:msl length:msl_len
                                            encoding:NSUTF8StringEncoding];
-    MTLCompileOptions *o = [MTLCompileOptions new];
+    MTLCompileOptions *o = pack_msl_opts();
     NSError *e = nil;
     id<MTLLibrary> lib = [dev newLibraryWithSource:src options:o error:&e];
     if (!lib) {
@@ -281,7 +298,7 @@ static int build_pipeline_pair(S2ABpLane *L,
         if (!vlib) {
             MTL4LibraryDescriptor *vld = [MTL4LibraryDescriptor new];
             vld.source = [[NSString alloc] initWithBytes:vs_msl length:vs_msl_len encoding:NSUTF8StringEncoding];
-            vld.options = [MTLCompileOptions new];
+            vld.options = pack_msl_opts();
             vld.name = @(vs_key);
             e = nil;
             uint64_t tv = st_now();
@@ -308,7 +325,7 @@ static int build_pipeline_pair(S2ABpLane *L,
             L->fsLib = nil;
             MTL4LibraryDescriptor *fld = [MTL4LibraryDescriptor new];
             fld.source = [[NSString alloc] initWithBytes:fs_msl length:fs_msl_len encoding:NSUTF8StringEncoding];
-            fld.options = [MTLCompileOptions new];
+            fld.options = pack_msl_opts();
             fld.name = @(fs_key);
             e = nil;
             uint64_t tf = st_now();
