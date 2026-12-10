@@ -125,6 +125,14 @@ public class MainActivity extends Activity
     // 存档不能原子提交的提示（与 iOS dprompt 每秒轮询同一判定，文案 R.string.save_atomic_notice 口径同 S2A_DPROMPT_SAVE_ATOMIC_*，跟界面语言；
     // spec 检查只认共用头里的宏，安卓的展示件是 Toast 不是提示条）
     private final android.os.Handler saveAtomicProbe = new android.os.Handler(android.os.Looper.getMainLooper());
+    // 开局「正在准备图形」提示（P1，同 Peanuts 的 Preparing graphics）：复用已有的 warmProgress 进度，只在这局
+    //   预热清单没编完 / 首遇还在后台编时显示，编完自动消失（局内菜单里那行是同一份数据）。
+    private TextView warmNotice;
+    private FrameLayout.LayoutParams warmLayout;
+    private final android.os.Handler warmProbe = new android.os.Handler(android.os.Looper.getMainLooper());
+    private int warmTicks;
+    private long warmStartedAt;
+    private boolean warmSeen;
     private final Runnable saveAtomicSample = new Runnable() {
         @Override public void run() {
             if (!gameMode || gameStopping || !runtimeLoaded) return;
@@ -326,6 +334,16 @@ public class MainActivity extends Activity
             loadPage = buildLoadPage(getIntent().getStringExtra(GameActivity.NAME_EXTRA));
             root.addView(loadPage, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+            warmNotice = new TextView(this);
+            warmNotice.setTextColor(0xFFFFFFFF); warmNotice.setTextSize(12);
+            warmNotice.setBackgroundColor(0x99000000);
+            { int sp = Math.round(8 * getResources().getDisplayMetrics().density); warmNotice.setPadding(sp * 2, sp, sp * 2, sp); }
+            warmNotice.setVisibility(android.view.View.GONE);
+            warmLayout = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL);
+            warmLayout.topMargin = Math.round(8 * getResources().getDisplayMetrics().density);
+            root.addView(warmNotice, warmLayout);
             panel.bringToFront();
         }
         root.setOnApplyWindowInsetsListener((view, insets) -> {
@@ -335,6 +353,8 @@ public class MainActivity extends Activity
             panel.setPadding(pad + windowInsets[0], pad + windowInsets[1], pad + windowInsets[2], pad);
             if (touchPad != null) touchPad.setInsets(windowInsets[0], windowInsets[1], windowInsets[2], windowInsets[3]);
             if (ingameButtons != null) ingameButtons.setInsets(windowInsets[0], windowInsets[1]);
+            if (warmLayout != null) warmLayout.topMargin = windowInsets[1] + Math.round(8 * getResources().getDisplayMetrics().density);
+            if (warmNotice != null) warmNotice.setLayoutParams(warmLayout);
             fpsLayout.topMargin = windowInsets[1];
             if (frameRate != null) frameRate.setLayoutParams(fpsLayout);
             publishSurface();   // insets are part of the window state the renderer sees
@@ -701,12 +721,43 @@ public class MainActivity extends Activity
             saveAtomicProbe.postDelayed(saveAtomicSample, 1000);   // 存档原子提交判定（共用 direct_prompt.c）
             panel.setVisibility(android.view.View.GONE);
             if (loadPage != null) loadPage.setVisibility(android.view.View.GONE);   // 起局已受理：收起加载页，接着出游戏画面
+            startWarmNotice();
         } catch (java.io.IOException | RuntimeException | LinkageError error) {
             Log.e("S2Arm", "Game startup failed", error);
             showFailure(PlayerError.text(this, R.string.player_err_start, error), "Startup failed: " + error);
             stopGame("game startup failed", false);
         }
     }
+
+    /** 开局预热提示：由已有的 warmProgress + WarmLine 出文本；编完（行变 null）自动收起，最长 3 分钟。 */
+    private void startWarmNotice() {
+        if (warmNotice == null) return;
+        warmTicks = 0;
+        warmSeen = false;
+        warmStartedAt = android.os.SystemClock.elapsedRealtime();
+        warmProbe.removeCallbacksAndMessages(null);
+        warmProbe.post(warmTick);
+    }
+
+    private final Runnable warmTick = new Runnable() {
+        @Override public void run() {
+            if (warmNotice == null || isFinishing() || isDestroyed()) return;
+            long[] p = null;
+            try { p = NativeBridge.warmProgress(); } catch (UnsatisfiedLinkError | RuntimeException ignored) { }
+            String line = WarmLine.line(p, getString(R.string.warm_progress), getString(R.string.warm_title),
+                getString(R.string.warm_eta_seconds), getString(R.string.warm_eta_minutes), getString(R.string.warm_first));
+            long alive = android.os.SystemClock.elapsedRealtime() - warmStartedAt;
+            if (line != null) {
+                warmSeen = true;
+                warmTicks++;
+                warmNotice.setText(line);
+                warmNotice.setVisibility(android.view.View.VISIBLE);
+            }
+            boolean more = line != null ? warmTicks < 180 : (!warmSeen && alive < 30_000);
+            if (more) warmProbe.postDelayed(this, 1000);
+            else { warmNotice.setVisibility(android.view.View.GONE); warmProbe.removeCallbacks(this); }
+        }
+    };
 
     /** 游戏局的加载页（同 iOS ios/loadpage.m 之后启动的样子）：黑底居中，游戏名 + 转圈 + 「正在启动…」；名字没带来就只有后两样。 */
     private LinearLayout buildLoadPage(String name) {
