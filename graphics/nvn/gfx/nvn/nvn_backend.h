@@ -576,6 +576,10 @@ void nvn_gpu_blit(nvn_gpu_cmd c, nvn_gpu_view src, const NVNcopyRegion *sr, nvn_
 //   easu：FSR1 EASU（AMD FidelityFX，MIT）把 src 区域放大写满整张 dst（a = 1）。出错：粘滞 ORDER / ARG / UNSUPPORTED。线程：[提交]
 void nvn_gpu_tensor_domain(nvn_gpu_cmd c, nvn_gpu_view src, const int32_t sr[4], nvn_gpu_view dst, int dom);
 void nvn_gpu_easu(nvn_gpu_cmd c, nvn_gpu_view src, const int32_t sr[4], nvn_gpu_view dst);
+// 可选：CopyTextureToTexture 单层二维颜色变换。源为多采样浮点或归一化格式，目标为单采样颜色。
+// 源端点可反向，按目标中心选源纹素并平均全部样本。成功录制返回 1，失败令命令段报错并返回 0。
+int nvn_gpu_blit_msaa_color(nvn_gpu_cmd c, nvn_gpu_view src, const NVNcopyRegion *sr,
+                           nvn_gpu_view dst, const NVNcopyRegion *dr);
 // 延后清除前将视图保活，之后由同一命令段兑现。
 int nvn_gpu_cmd_keep_clear_view(nvn_gpu_cmd c, nvn_gpu_view v);
 // 仅用于已通过 keep_clear_view 在同段保活的视图。即使调用者已归还原句柄，仍可兑现原清除。
