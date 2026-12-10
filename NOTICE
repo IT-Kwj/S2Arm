@@ -131,6 +131,10 @@ payload-tools/fix_globalization.py、guest_fix.py、patch_interp.py、two_piece.
 原作者 zFitness（https://github.com/zFitness/S2Arm-Builder ，a419eb1 的 packaging/），其后本仓有修改。
 Apache-2.0：作者书面同意直接使用，https://github.com/jhaizhou-ops/S2Arm/issues/2526#issuecomment-7457805209
 
+安卓 HMMA 读取合并（android/native/nvn/nvn_vk_hmma_gather.h 的打包行布局与 A / B 复用）
+参照 Swap2-Native（https://github.com/mamcjr/Swap2-Native 提交 55bc818 的 dm/gfx/tools/vk_android_spv.py）。
+MIT，Copyright (c) 2026 Swap2-Native contributors、moceure (Banana Native)、seedds；许可全文在该文件头。
+
 着色器清单数据（社区补丁统一包里 kind = pso 的 ext_<来源>.tsv：管线预建种子，只有着色器键与管线描述，不含游戏数据；
 由 tools/ext_pso_collect.py 按 tools/ext_pso_sources.tsv 定期从各来源取，每份首行记来源库与提交，出包时按本包直连库的键滤）
 nxnative（https://github.com/seedds/nxnative，dm/games/<程序号>/pso_manifest.tsv）

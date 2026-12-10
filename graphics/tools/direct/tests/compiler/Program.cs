@@ -1187,6 +1187,41 @@ internal static unsafe class Program
             byte[] notNvn2 = (byte[])cs2.ctl.Clone(); notNvn2[4] = 1;
             string v1 = Fail(Patch(RequestJson(profile, "compute", 2, 1, "nvn2-compute-v1", cs: cs, localSize: 64, sharedBytes: 0x100), (0, cs2.code, notNvn2, cs2.c1)));
             Check(v1 != null && v1.Contains("control segment is shorter than 0x758"), "a non-NVN2 short control keeps the Switch 1 rule: " + v1);
+
+            // 安卓 HMMA 读取合并（android/native/nvn/nvn_vk_hmma_gather.h，standalone/hmma-gather.sh）的料：真编译器出的计算 SPIR-V，
+            //   里面是翻译器自己生成的 dmsh_hmma16816_f16（HelperFunctionManager.GenerateHmma16816F16）。改写只认这个辅助函数的规范化指纹，
+            //   所以料必须来自翻译器本身，不能用手写 GLSL 仿造；翻译器改了这个函数，安卓那边的判据就红。
+            //   三份：shared = 第二次 HMMA 与第一次共用 A / B（R4..R9），C 取第一次的结果；changed = 第二次的 B 换成 R14 / R15；
+            //   wide = shared 换成 128 线程的线程组（4 个子组，共享暂存块按线程组放大），指纹不该随它变
+            if (args.Length == 2 && args[0] == "--emit-hmma")
+            {
+                // HMMA.16816.F16（0x23c，同 tests/ampere_isa/cases.py）：Rd = D 两字、Ra = A 四字、Rb = B 两字、Rc = C 两字，75 位 = 16816
+                static UInt128 Hmma(int rd, int ra, int rb, int rc) => Ins(0x23c, (16, (ulong)rd), (24, (ulong)ra), (32, (ulong)rb), (64, (ulong)rc), (75, 1));
+                // 结果经 STG 写进存储槽 0（c[0][0x10] 是它的地址，同 cases.py LDC64 / STG32），HMMA 才不会被当死代码删
+                static UInt128 Ldc64(int rd, int off) => Ins(0xb82, (16, (ulong)rd), (24, 255), (38, (ulong)off), (73, 5));
+                static UInt128 Stg32(int ra, int rb, int off) => Ins(0x386, (24, (ulong)ra), (32, (ulong)rb), (40, (ulong)off), (72, 1), (73, 4));
+                // 线程组 threads×1×1；c[0] 布局：存储项 1（+0xb2）、大小 0x20（+0xba = 0x10 + 存储项 0x10，同 cases.py cs_shader）
+                static Action<byte[]> Group(uint threads) => c =>
+                {
+                    BinaryPrimitives.WriteUInt32LittleEndian(c.AsSpan(0x58), threads); BinaryPrimitives.WriteUInt32LittleEndian(c.AsSpan(0x5c), 1);
+                    BinaryPrimitives.WriteUInt32LittleEndian(c.AsSpan(0x60), 1);
+                    c[0xb2] = 1; BinaryPrimitives.WriteUInt16LittleEndian(c.AsSpan(0xba), 0x20);
+                };
+                var inputs = Enumerable.Range(4, 12).Select(r => Movi(r, 0x3c003c00u + (uint)r)).ToList();   // 各寄存器一个不同的 f16 对
+                var stores = new[] { Ldc64(20, 0x10), Stg32(20, 0, 0), Stg32(20, 1, 4), Stg32(20, 12, 8), Stg32(20, 13, 12) };
+                Directory.CreateDirectory(args[1]);
+                foreach (var (name, second, threads) in new[] { ("shared", Hmma(12, 4, 8, 0), 32u), ("changed", Hmma(12, 4, 14, 0), 32u), ("wide", Hmma(12, 4, 8, 0), 128u) })
+                {
+                    var prog = Nvn2(null, A(inputs.Concat(new[] { Hmma(0, 4, 8, 10), second }).Concat(stores).Append(exit).ToArray()), 5, Group(threads));
+                    byte[] req = Patch(RequestJson(profile, "compute", 2, 1, "hmma-" + name, cs: cs, localSize: threads, csCbUse: 1), (0, prog.code, prog.ctl, prog.c1));
+                    using JsonDocument doc = ParseResult(DirectShaderCompiler.Compile(req));
+                    byte[] spirv = doc.RootElement.GetProperty("content").GetProperty("stages")[0].GetProperty("spirv").GetBytesFromBase64();
+                    if (Encoding.ASCII.GetString(spirv).Split("dmsh_hmma16816_f16").Length != 2)
+                        throw new InvalidOperationException("hmma fixture " + name + ": the helper dmsh_hmma16816_f16 is missing from the SPIR-V");
+                    File.WriteAllBytes(Path.Combine(args[1], $"cs_hmma_{name}.spv"), spirv);
+                }
+                return;
+            }
         }
 
         if (args.Length == 1 && args[0] == "--legacy-artifact")
