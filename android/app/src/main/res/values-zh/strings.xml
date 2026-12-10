@@ -429,4 +429,7 @@
     <string name="odpack_channel">出包</string>
     <string name="game_session_channel">游戏会话</string>
     <string name="game_session_active">游戏运行中，切到后台保持运行</string>
+    <!-- #2921 游戏库这款的「满屏」开关：逐字同 iOS settings.toggle.fullscreen / settings.fullscreen.patchNote -->
+    <string name="settings_toggle_fullscreen">满屏</string>
+    <string name="settings_fullscreen_patch_note">社区满屏补丁接管</string>
 </resources>

@@ -409,4 +409,7 @@
     <string name="odpack_channel">パック作成</string>
     <string name="game_session_channel">ゲームセッション</string>
     <string name="game_session_active">ゲーム実行中・バックグラウンドでも維持</string>
+    <!-- #2921 游戏库这款的「满屏」开关：逐字同 iOS settings.toggle.fullscreen / settings.fullscreen.patchNote -->
+    <string name="settings_toggle_fullscreen">全画面</string>
+    <string name="settings_fullscreen_patch_note">コミュニティ全画面パッチ</string>
 </resources>
