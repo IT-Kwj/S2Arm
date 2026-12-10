@@ -113,10 +113,11 @@ cs = tuple(re.findall(r"\"([^\"]+)\"", re.search(r"SINGLE_STAGE = \{([^}]*)\}", 
 print(py == bp == cs, len(py))' "$H/translator/shader_split.py" "$H/graphics/tools/direct/base_pipelines.py" "$H/pack/onphone/native_extract/split/Readers2.cs")
 ck "⓪b 三处单阶段标记一致（shader_split.py / base_pipelines.py / Readers2.cs，实：${ss}）" '[ "$ss" = "True 7" ]'
 # ① ①b ②
-o=$(BP "$T/o1" --os "$MAJ" --arch "$ARCH" --cache "$T/cache" -j 2 2>&1); r=$?
+o=$(BP "$T/o1" --os "$MAJ" --arch "$ARCH" --cache "$T/cache" -j 2 --count "$T/o1.count" 2>&1); r=$?
 ck "① 退出 0、恰好 A×P / B×Q / A×Q / B×P 4 个设备名 + 预热对两份、没有 .lzfse（实：$(ls "$T/o1" 2> /dev/null | tr '\n' ' ')）" '[ $r = 0 ] && [ "$(ls "$T/o1" | sort)" = "$(want)" ]'
 ck "① 读数：7 对（只在配对表 1、只在种子 5、两边都有 1）、跳过 3、出 4 对、原样不压（$(tail -1 <<< "$o" | cut -c1-200)）" \
    '[[ "$(tail -1 <<< "$o")" == *"着色器对 7 对（只在配对表 1、只在种子 5、两边都有 1；跳过：顶点没有拉取库 1、写层号 1、片元不在库里 1），出 4 对"* ]] && [[ "$(tail -1 <<< "$o")" == *"原样不压"* ]]'
+ck "①c --count 往输出目录外的文件追加「目录名 \\t 出 \\t 共」= o1 4 4（出 4 对、共 = 要编的 4 对：读数里跳过的 3 对不出也不算缺；实：$(tr '\t' ' ' < "$T/o1.count" 2> /dev/null)）" '[ "$(cat "$T/o1.count")" = "$(printf "o1\t4\t4")" ]'
 ck "①b A×P 的归档只带本对函数：有 s<P>_main0，没有 s<Q>_main0 / s<R>_main0 / main0_z；读数「按整段库带函数 0 次」" \
    'grep -aq "s${P}_main0" "$T/o1/$FAP" && ! grep -aq "s${Q}_main0" "$T/o1/$FAP" && ! grep -aq "s${R}_main0" "$T/o1/$FAP" && ! grep -aq "main0_z" "$T/o1/$FAP" && [[ "$(tail -1 <<< "$o")" == *"按整段库带函数 0 次"* ]]'
 ck "② A×P：命中、能特化（$(probe "$T/o1/$FAP" A main0_d $P)）" '[ "$(probe "$T/o1/$FAP" A main0_d $P)" = "hit=1 spec=1" ]'

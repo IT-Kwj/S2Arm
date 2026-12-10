@@ -161,6 +161,7 @@ RECOVERY = {
     "direct_offline_empty": "游戏照常能玩，但着色器都要在游戏里现编，会明显更费电、更卡（编过的会记住）。请导出诊断反馈给我们，修好后重新出包就能提前编好。",
     "direct_kept_previous": "不用做什么，照常玩；手机上原来那份着色器库没动。想知道这次为什么没更新成，可以导出诊断反馈给我们。",
     "base_pipelines_missing": "游戏照常能玩，只是第一次遇到的画面要手机现编，开头会卡一下、更费电（编过的会记住）。导出时勾上要装的设备，或先把设备连到这台电脑一次，再重新出包就能带上。",   # 随包基础管线一份都没出（ipa.base_pipelines_note，12-02）
+    "base_pipelines_partial": "游戏照常能玩，只是没编成的那部分画面第一次遇到要手机现编，开头会卡一下、更费电（编过的会记住）。请导出诊断反馈给我们，修好后重新出包就能带全。",   # 随包基础管线出了但没出全（ipa.base_pipelines_note，12-09）
     "base_pipelines_default": "不用做什么。想让你的设备也不卡：导出时勾上它，或先把它连到这台电脑一次，再重新出包。",   # 一台设备都没见过、按常见机型表出的（ipa.base_pipelines_note）
     "sibling_clone_failed": "已改从解包目录准备，本次照常完成，只是多花一些时间；游戏库放在 APFS 格式的磁盘上（Mac 内置盘或格式化为 APFS 的外接盘）时，各平台导出可以共用已准备好的游戏数据。",
     "iml_missing": "按你装 S2Arm 的方式补上：\n· 电脑上的 S2Arm（免费或付费 Apple ID）：点游戏库第一格「S2Arm」里的「续签 S2Arm」重装一次；重装后还看到这条提示，就用下面的 GetMoreRam 补上，再点一次「续签 S2Arm」。\n· 自己的开发者证书（.p12 + 描述文件）：在苹果开发者网站给 S2Arm 的 App ID（苹果给每个 App 登记的身份）打开「Increased Memory Limit」，重新生成描述文件，用新描述文件重签再装。\n· AltStore：用 AltStore Classic 2.2 或更新版重装（不是刷新）。\n· SideStore 0.7.0：签名会丢这项权限，用下面的 GetMoreRam 补上后，在 SideStore 里重装。\n· Sideloadly：暂不支持，它没说免费账号会保留这项权限，自定义权限要付费开发者账号。\n· GetMoreRam：用装 S2Arm 的同一个 Apple ID 把它自签装到手机（占免费账号一个 App 名额，用完可删），登录后打开 App IDs、点刷新、选 S2Arm、点「Add Increased Memory Limit」，再用原来的方式重装 S2Arm。",

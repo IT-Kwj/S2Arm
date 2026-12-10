@@ -49,7 +49,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from cs_pipelines import container, lib_functions, tt_command, tt_suffix, run_tt, clone, sdk_tool, run_tool, WIN, win_tool   # 同一套库读法与 metal-tt 调法
+from cs_pipelines import container, lib_functions, single_fn_lib, tt_command, tt_suffix, run_tt, clone, sdk_tool, WIN, win_tool   # 同一套库读法与 metal-tt 调法
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'tools'))
 from pool_workers import cores   # 核数 / 进程池路数唯一来源（tools/pool_workers.py，#1332）
@@ -220,6 +220,7 @@ def main():
     ap.add_argument('--plat', choices=('ios', 'macos'), required=True); ap.add_argument('--os', type=int, required=True)
     ap.add_argument('--arch', action='append', required=True); ap.add_argument('--cache', type=Path)
     ap.add_argument('-j', type=int, default=cores())
+    ap.add_argument('--count', type=Path, help='往这个文件追加一行「输出目录名 \\t 出 \\t 共」（出包阶段写在产物根、不进包；出包完成页读它报「只出了 x / y」）')
     a = ap.parse_args()
     archs = sorted(set(a.arch))
     lib = container(a.direct)
@@ -267,13 +268,11 @@ def main():
             h, o, sz = fns[fn]; mod = data[o:o + sz]
             if mod and hashlib.sha256(mod).hexdigest() == h:
                 ml = work / f'm{h}.metallib'
-                if not ml.is_file():   # 两路同时包同一个模块：各写各的临时件、结果相同，后改名的覆盖先的
-                    t = f'm{h}.{threading.get_ident()}'; air, tmp = work / f'{t}.air', work / f'{t}.metallib'
-                    air.write_bytes(mod)
-                    p = run_tool(sdk_tool(sdk, 'metallib') + [str(air), '-o', str(tmp)])
-                    try: ok = not p.returncode and lib_functions(tmp.read_bytes()).get(fn, ('',))[0] == h
-                    except (OSError, ValueError, struct.error): ok = False
-                    if ok: os.replace(tmp, ml)
+                if not ml.is_file():   # 两路同时切同一个模块：各写各的临时件、结果相同，后改名的覆盖先的。逐字节切（single_fn_lib），不经 metallib 重包（会改写 HASH）
+                    try:
+                        one_lib = single_fn_lib(data, fn); ok = lib_functions(one_lib).get(fn, ('',))[0] == h
+                    except (ValueError, struct.error): ok = False
+                    if ok: tmp = work / f'm{h}.{threading.get_ident()}.metallib'; tmp.write_bytes(one_lib); os.replace(tmp, ml)
                 if ml.is_file(): return ml, 'm' + h, consts[fn], False
             sp = work / f's{sh}.metallib'
             with smu:
@@ -376,6 +375,8 @@ def main():
     print(f'{head}，出 {ok} 对（缓存命中 {stat["hit"]}、现编 {stat["built"]}，'
           f'其中按整段库带函数 {stat["whole"]} 次）、失败 {len(fail)} 对；首查预热对 {warm}；'
           f'{a.plat} {a.os}.0 × {len(archs)} 个架构（{" ".join(archs)}）；{how}，随包共 {used} 字节（含预热对），每对 {pair_bytes // ok if ok else 0} 字节')
+    if a.count:   # 出 / 共：出缺时完成页明说「随包管线只出了 x / y」（12-09 一款 23 对只出 2 对、只在日志里打黄）；不写进输出目录（那里整个随包）
+        with open(a.count, 'a', encoding='utf-8') as f: f.write(f'{a.out.name}\t{ok}\t{len(jobs)}\n')
     return 3 if fail or warm == '没编成' else 0
 
 

@@ -1099,6 +1099,22 @@ def base_pipelines_note(c, root, tgts, unknown, src="", win=None):
         names = " · ".join(f"iOS {v}: " + ", ".join(dict.fromkeys(m)) for v, m in sorted(by.items(), reverse=True) if f"pipelines.ios{v}" in have)   # 不带中文标点：译文里原样嵌
         why = f"随包管线按常见机型出了：{names}；你的设备不在其中的话，首次遇到的画面会现编"
         c.diagnostic(why, code="base_pipelines_default", severity="warning"); out.append(why)
+    part = []   # 出了但没出全的（出包阶段在产物根写 .stage_direct_cpso.count：目录名 \t 出 \t 共，base_pipelines.py --count）：12-09 一款 23 对只出 2 对，原先包里有就不提
+    try:
+        rows = (Path(root) / ".stage_direct_cpso.count").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        rows = []
+    for row in sorted(rows):
+        try:
+            v, got, total = row.split("\t")[:3]; got, total = int(got), int(total)
+        except ValueError:
+            continue
+        if 0 < got < total:
+            v = v[len("pipelines."):]
+            part.append(f"{'iOS ' + v[3:] if v.startswith('ios') else 'macOS ' + v[5:] if v.startswith('macos') else 'Mac'}: {got} / {total}")   # 不带中文标点：译文里原样嵌
+    if part:
+        why = f"这次随包管线只出了一部分（{' · '.join(part)}），没编成的画面第一次遇到要手机现编"
+        c.diagnostic(why, code="base_pipelines_partial", severity="warning"); out.append(why)
     if have or out:
         return "；".join(out) or None
     if unknown and not tgts:
