@@ -28,7 +28,7 @@ import java.util.regex.Pattern;
  */
 public final class CommunityPatchesTest {
     private static int checks;
-    private static void eq(Object got, Object want, String what) { checks++; if (!want.equals(got)) throw new AssertionError(what + ": got " + got + " want " + want); }
+    private static void eq(Object got, Object want, String what) { checks++; if (!java.util.Objects.equals(want, got)) throw new AssertionError(what + ": got " + got + " want " + want); }
     private static void demand(boolean ok, String what) { checks++; if (!ok) throw new AssertionError(what); }
 
     private static final String HEAD = "编号\t模块\t位\t类别\t段名\t许可\t来源\t数据写入\t缺省开\t目标帧率\t画幅\t模式\t组\t方向\n";

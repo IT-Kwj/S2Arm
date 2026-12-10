@@ -177,10 +177,10 @@ class CommunityPatchSettingsTest(unittest.TestCase):
     def test_negative_controls(self):
         for mutation in [
             ('if (value != null) intent.putExtra(EXTRA, value);', 'intent.putExtra(EXTRA, value == null ? "none" : value);'),   # 没选过也写成全关
-            ('if (value == null) return;', 'if (value == null) value = "none";'),                                              # 没带也设
+            ('if (value != null) Os.setenv("S2A_CPATCH_ON", value, true);', 'Os.setenv("S2A_CPATCH_ON", value == null ? "none" : value, true);'),   # 没带也设
             ('if (applied) return;', ''),                                                                                       # 不止设一次
-            ('String now = CommunityPatches.set(table, saved(activity, titleId), item.ident, checked);',
-             'String now = CommunityPatches.set(table, null, item.ident, checked);'),                                           # 拨开关时不看已存的
+            ('CommunityPatches.set(table, saved(activity, titleId), item.ident, checked)',
+             'CommunityPatches.set(table, null, item.ident, checked)'),                                                         # 拨开关时不看已存的
             ('game.apk.assetRoot + "/" + dir + TABLE', 'dir + TABLE'),                                                          # 资源路径少了 assetRoot
         ]:
             with self.subTest(mutation=mutation[1]):
