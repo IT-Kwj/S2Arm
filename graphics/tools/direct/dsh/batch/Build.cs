@@ -534,7 +534,7 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
             plan = Unity.MakePlan(new TextView(deferKeys, k => { var b = SrcB(k); prep.Step(); return b; }), Hot, UNITY, vinSrc, vinCap, unityCap: unityCap);   // MakePlan 每键源码只取一次
         var vinPickReps = plan.Reps.Where(vinSrc.ContainsKey).ToList();
         using var look = new Ticker("直连库·编批库准备·查缓存", plan.Reps.Count + vinPickReps.Count);
-        var dgMemo = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+        var dgMemo = new ConcurrentDictionary<string, string>(plan.DgOf, StringComparer.Ordinal);   // 计划里已按同一份源码算过摘要（Unity.Dg 同 MakePlan 的 sha256 前 16 位），不再读回重算
         string Dg(string k) => dgMemo.GetOrAdd(k, x => Unity.Dg(Text(x)));   // 按当前源码；同一份只算一次（换源码时作废，见 srcOver 处）
         List<string> Group(string k) => plan.Same.TryGetValue(k, out var l) ? new[] { k }.Concat(l).ToList() : new List<string> { k };
         Count("unity same MSL keys", plan.Same.Values.Sum(l => l.Count));
@@ -976,7 +976,7 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
     {
         long cap = Unity.VinBatchMax(Environment.GetEnvironmentVariable("DMSH_UNITY_BATCH_MB") ?? "0.5");
         var batches = new List<List<string>>();
-        foreach (var g in order.Where(vs.ContainsKey).GroupBy(k => string.Join("\n", Unity.Sig(vs[k])), StringComparer.Ordinal))
+        foreach (var g in order.Where(vs.ContainsKey).GroupBy(vs.Sig))
         {
             List<string> cur = null; long sz = 0;
             foreach (var k in g)
@@ -1201,7 +1201,12 @@ sealed class Side
 sealed class VarTexts
 {
     readonly TextStore text = new(); readonly ConcurrentDictionary<string, int> len = new(StringComparer.Ordinal);
-    public void Set(string k, string v) { text[k] = v; len[k] = v.Length; }
+    // 全局声明签名（Unity.Sig，VarBatches 按它切批）在改写线程里趁文本还在内存时算好，存成编号（同签名同编号；签名串只留不同的那几份）。
+    //   12-09：原先 VarBatches 单线程 GroupBy 逐键从 Spill 读回、解压、解码再跑签名正则，2 万键整段串行，合编时又读回一遍
+    readonly ConcurrentDictionary<string, int> sigId = new(StringComparer.Ordinal); readonly ConcurrentDictionary<string, int> sig = new(StringComparer.Ordinal);
+    public void Set(string k, string v) { text[k] = v; len[k] = v.Length; sig[k] = sigId.GetOrAdd(string.Join("\n", Unity.Sig(v)), _ => Interlocked.Increment(ref nSig)); }
+    int nSig;
+    public int Sig(string k) => sig[k];
     public bool ContainsKey(string k) => len.ContainsKey(k);
     public string this[string k] => text[k];
     public int Len(string k) => len[k];

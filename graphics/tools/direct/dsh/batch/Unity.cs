@@ -410,11 +410,14 @@ static class Unity
         var p = new Plan { DgOf = new(StringComparer.Ordinal), Same = new(StringComparer.Ordinal) };
         // 每键源码只取一次：摘要（前 16 位）、整段 sha256（同源去重的键）、码点数（编译顺序）当场算好，不留源码文本（src 可以是按需解码的视图，11-02 出包内存）
         var full = new Dictionary<string, string>(StringComparer.Ordinal); var len = new Dictionary<string, long>(StringComparer.Ordinal);
-        foreach (var kv in src) { var h = Sha256Hex(kv.Value); full[kv.Key] = h; p.DgOf[kv.Key] = h.Substring(0, 16); len[kv.Key] = PyLen(kv.Value); }
+        // 12-09：并行一遍、每键只读一次，摘要 / 码点数 / 签名同时算（原先单线程逐键读回解码算摘要，签名再各读一遍；src 的取值可并发：Side / Spill 读是线程安全的）
+        var ks0 = src.Keys.ToList(); var hs = new string[ks0.Count]; var ls = new long[ks0.Count]; var ss = new string[ks0.Count][];
+        System.Threading.Tasks.Parallel.For(0, ks0.Count, i => { var t = src[ks0[i]]; hs[i] = Sha256Hex(t); ls[i] = PyLen(t); ss[i] = Sig(t); });
+        var sigs = new Dictionary<string, string[]>(StringComparer.Ordinal);
+        for (int i = 0; i < ks0.Count; i++) { full[ks0[i]] = hs[i]; p.DgOf[ks0[i]] = hs[i].Substring(0, 16); len[ks0[i]] = ls[i]; sigs[ks0[i]] = ss[i]; }
         p.Len = len;
         string dg(string k) => p.DgOf[k];
-        var sigs = new Dictionary<string, string[]>(StringComparer.Ordinal);
-        string[] sig(string k) { if (!sigs.TryGetValue(k, out var s)) sigs[k] = s = Sig(src[k]); return s; }
+        string[] sig(string k) => sigs[k];
         var first = new Dictionary<string, string>(StringComparer.Ordinal);   // 整段 sha256 → 该源码的第一个键（= 原先按源码文本去重：整段摘要相同即文本相同）
         foreach (var k in src.Keys.OrderBy(k => !hot.Contains(k)).ThenBy(dg, PyCmp.I).ThenBy(k => k, PyCmp.I))
         {
