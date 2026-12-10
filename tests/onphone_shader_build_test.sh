@@ -16,6 +16,7 @@
 #      yield 第 1 问放行、第 2 问起要让 → 退 4、编成 1 对；再不让路跑一遍 → 退 0、编成 1、已有 1、.bg/ 删掉（续跑接得上）
 #   ⑨ 换包（同一路径换成另一份：装库 / 推送 / 重装）：编到一半把目录挪走、原路径放一份新包（只有清单）——
 #      开编前就换 → 退 5、新包清单原样、新包里没有统计也没有产物；编完 1 对后换 → 退 5、那 1 对落在旧的那份里、新包原样
+#   ⑫ 顶点库按最近使用淘汰（LRU，上限按源码字节 S2A_BG_VS_CACHE_BYTES）：1 路、上限放得下 2 份，A B A C A → 编 3 次、D E D F E → 4 次（FIFO / 满了清空 / 不淘汰都对不上）
 #   ⑪ bg_stats 的 step 分步计时：⑩ 那 8 对——建管线、归档各计 8 次，顶点 / 片元源码各一份、库各编 1–3 次（按路），四项微秒 > 0
 #   ⑩ 同一片元的长清单（单阶段程序的款，每个顶点配同一个覆盖片元）：8 对共用一段片元源码、S2A_BG_LANES=3 → bg_stats lanes 3、编成 8（原先按片元切只 1 个单元、只开 1 路）
 # 期望手写（不取自被测实现的输出）：文件名按设备同一公式另算；压缩件解压后前 4 字节应是归档魔数。
@@ -204,6 +205,22 @@ del os.environ['S2A_BG_LANES']
 stp = sm_.get('step') or {}
 print('step_time', stp.get('pso_n') == 8 and stp.get('archive_n') == 8 and 1 <= stp.get('vs_lib_n', 0) <= 3 and 1 <= stp.get('fs_lib_n', 0) <= 3
       and all(stp.get(k, 0) > 0 for k in ('vs_lib_us', 'fs_lib_us', 'pso_us', 'archive_us')), stp)
+# ⑫ 顶点库按最近使用淘汰（12-10）：1 路、上限 = 2.5 份源码字节（放得下 2 份），同一片元，顶点源码按序列编，看 step.vs_lib_n：
+#   A B A C A → 3（FIFO / 满了清空都是 4）；再换一组 D E D F E → 4（不淘汰——旧代码上限 256 份——是 3）
+os.environ['S2A_BG_LANES'] = '1'
+def lru_run(tag, seq):
+    vs = {c: VF + ('\n// pad %s\n' % c).encode() for c in sorted(set(seq))}
+    os.environ['S2A_BG_VS_CACHE_BYTES'] = str(int(len(next(iter(vs.values()))) * 2.5))
+    d = os.path.join(T, 'lru_' + tag, 'pipelines.ios26'); os.makedirs(os.path.join(d, '.bg', 'src'))
+    for b in list(vs.values()) + [F2]: open(os.path.join(d, '.bg', 'src', sh(b) + '.metal'), 'wb').write(b)
+    rr = [('%016X' % (0xC0 + 16 * ord(tag) + i), K2A, 'main0_d', 'sAA_main0', sh(vs[c]), sh(F2)) for i, c in enumerate(seq)]
+    open(os.path.join(d, '.bg', 'plan.tsv'), 'w').write('# 表头\n' + ''.join('\t'.join(r) + '\n' for r in rr))
+    r = L.s2a_onphone_pipelines_bg_run(d.encode(), None, YF(), sm, ctypes.c_size_t(len(sm)))
+    st = json.load(open(os.path.join(d, 'bg_stats.json'))) if os.path.isfile(os.path.join(d, 'bg_stats.json')) else {}
+    return r, st.get('built'), (st.get('step') or {}).get('vs_lib_n')
+l1, l2 = lru_run('a', 'ABACA'), lru_run('b', 'DEDFE')
+print('vs_lru', l1 == (0, 5, 3) and l2 == (0, 5, 4), l1, l2)
+del os.environ['S2A_BG_LANES'], os.environ['S2A_BG_VS_CACHE_BYTES']
 
 # 压缩件解压后应是归档（前 4 字节不是 lzfse 流的块头，而是解开的归档）
 lc = ctypes.CDLL('/usr/lib/libcompression.dylib')
@@ -243,6 +260,7 @@ ck "⑨ 开编前换包：退 5、新包清单原样、新包无统计无产物"
 ck "⑨ 编完 1 对后换包：退 5、那对落在旧的那份、新包原样" "grep -q '^swap_after1 True' <<< \"$out\""
 ck "⑩ 同一片元的 8 对清单指定 3 路：开 3 路、8 对全编成" "grep -q '^one_frag_lanes True' <<< \"$out\""
 ck "⑪ bg_stats 分步计时：建管线 / 归档各 8 次、顶点 / 片元库各 1–3 次、四项微秒 > 0" "grep -q '^step_time True' <<< \"$out\""
+ck "⑫ 顶点库按最近使用淘汰：A B A C A 编 3 次、D E D F E 编 4 次（上限放得下 2 份）" "grep -q '^vs_lru True' <<< \"$out\""
 cat > "$T/probe.m" <<'M'
 // 查归档：库按 D 路字节 newLibraryWithData 载入（设备读法），描述同 build_pipeline_pair（只给两个函数描述）
 #import <Metal/Metal.h>

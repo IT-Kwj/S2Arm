@@ -229,9 +229,11 @@ static NSData *lzfse_compress(NSData *src) {
 @end
 static S2ABpLane *g_lane0;   // 出包里逐对调（s2a_onphone_build_base_pipeline，调用串行）与预热对用的那一路
 
-// 顶点库缓存（12-09）：原先每对都从源码现编顶点库，同一支顶点配多少个片元就编多少遍；按源码 sha256 留至多 VS_CACHE_MAX 份，满了清空重来
-//   （库可跨 MTL4Compiler 复用、归档只收管线二进制）。各路共用，锁只护字典，编译在锁外（两路同时缺同一份各编各的，后到的覆盖，结果相同）
-#define VS_CACHE_MAX 256
+// 顶点库缓存（12-09）：原先每对都从源码现编顶点库，同一支顶点配多少个片元就编多少遍；按源码 sha256 缓存（库可跨 MTL4Compiler 复用、归档只收管线二进制）。
+//   12-10 起按最近使用淘汰（LRU），总量按源码字节计、上限 S2A_BG_VS_CACHE_BYTES（缺省 256 MB；一段批库源码约 0.5 MB，载入后常驻约 0.54 MB，Mac 实测 32 段）。
+//   原先满 256 份整个清空：清单按片元段排、段内顶点段来回切，顶点段多于 256 时反复重编（按材质配对的 1.8 万对模拟要编 5050 次，放得下全部 352 段时 352 次）。
+//   片元库不用 LRU：清单片元段在外层（shader_build.py 排序），一段在一路里是连着的，单槽就是每段编一次；反过来顶点在外层，片元有两三千段、放不下，要重编上万次。
+//   各路共用，锁只护字典，编译在锁外（两路同时缺同一份各编各的，后到的覆盖，结果相同）
 // 逐对分步计时（12-10：拆「每对 0.5 秒」花在哪）：顶点库编 / 片元库编 / 建管线 / 归档（落盘 + lzfse + 写）各自累计微秒与次数，各路共用、原子累加；
 //   bg_run 开头清零，bg_stats.json 的 step 记下（微秒）。只计成功走完的那一步
 enum { ST_VS, ST_FS, ST_PSO, ST_AR, ST_N };
@@ -239,9 +241,14 @@ static _Atomic uint64_t g_st_us[ST_N], g_st_n[ST_N];
 static inline uint64_t st_now(void) { return (uint64_t)(CFAbsoluteTimeGetCurrent() * 1e6); }
 static inline void st_add(int k, uint64_t t0) { atomic_fetch_add(&g_st_us[k], st_now() - t0); atomic_fetch_add(&g_st_n[k], 1); }
 static NSMutableDictionary<NSData *, id<MTLLibrary>> *g_vs_libs;
+static NSMutableArray<NSData *> *g_vs_order;   // 最近使用在尾
+static NSMutableDictionary<NSData *, NSNumber *> *g_vs_bytes; static uint64_t g_vs_total;
 static os_unfair_lock g_vs_mu = OS_UNFAIR_LOCK_INIT;
+static uint64_t vs_cache_cap(void) { const char *e = getenv("S2A_BG_VS_CACHE_BYTES"); long long v = e ? atoll(e) : 0; return v > 0 ? (uint64_t)v : 256ull << 20; }
+static void vs_init(void) { if (!g_vs_libs) { g_vs_libs = [NSMutableDictionary dictionary]; g_vs_order = [NSMutableArray array]; g_vs_bytes = [NSMutableDictionary dictionary]; g_vs_total = 0; } }   // 调用方持 g_vs_mu
+static void vs_touch(NSData *k) { [g_vs_order removeObject:k]; [g_vs_order addObject:k]; }   // 调用方持 g_vs_mu
 
-void s2a_onphone_build_base_pipeline_end(void) { g_lane0 = nil; os_unfair_lock_lock(&g_vs_mu); g_vs_libs = nil; os_unfair_lock_unlock(&g_vs_mu); }
+void s2a_onphone_build_base_pipeline_end(void) { g_lane0 = nil; os_unfair_lock_lock(&g_vs_mu); g_vs_libs = nil; g_vs_order = nil; g_vs_bytes = nil; g_vs_total = 0; os_unfair_lock_unlock(&g_vs_mu); }
 
 // 拉取式顶点 MSL 加上固定 top-level 拉取头（生成 _bp 壳的替身：这里直接以编译入口的
 // 名字重建函数，不依赖拉取库容器——MSL 里 main0/main0_d 已是翻译器出的拉取入口）
@@ -275,8 +282,9 @@ static int build_pipeline_pair(S2ABpLane *L,
         CC_SHA256(vs_msl, (CC_LONG)vs_msl_len, vsha);
         NSData *vk = [NSData dataWithBytes:vsha length:sizeof vsha];
         os_unfair_lock_lock(&g_vs_mu);
-        if (!g_vs_libs) g_vs_libs = [NSMutableDictionary dictionary];
+        vs_init();
         id<MTLLibrary> vlib = g_vs_libs[vk];
+        if (vlib) vs_touch(vk);
         os_unfair_lock_unlock(&g_vs_mu);
         if (!vlib) {
             MTL4LibraryDescriptor *vld = [MTL4LibraryDescriptor new];
@@ -293,9 +301,16 @@ static int build_pipeline_pair(S2ABpLane *L,
             }
             st_add(ST_VS, tv);
             os_unfair_lock_lock(&g_vs_mu);
-            if (!g_vs_libs) g_vs_libs = [NSMutableDictionary dictionary];
-            if (g_vs_libs.count >= VS_CACHE_MAX) [g_vs_libs removeAllObjects];
-            g_vs_libs[vk] = vlib;
+            vs_init();
+            if (!g_vs_libs[vk]) {
+                uint64_t cap = vs_cache_cap();
+                while (g_vs_order.count && g_vs_total + vs_msl_len > cap) {   // 先淘汰最久没用的，腾出这一份的字节
+                    NSData *old = g_vs_order.firstObject; [g_vs_order removeObjectAtIndex:0];
+                    g_vs_total -= g_vs_bytes[old].unsignedLongLongValue; [g_vs_bytes removeObjectForKey:old]; [g_vs_libs removeObjectForKey:old];
+                }
+                g_vs_bytes[vk] = @(vs_msl_len); g_vs_total += vs_msl_len;
+            }
+            g_vs_libs[vk] = vlib; vs_touch(vk);
             os_unfair_lock_unlock(&g_vs_mu);
         }
         // 片元库按源码 sha256 单槽缓存：一段批库源码被批里上百个键共用、整段几百 KB，逐对重编是同一份活；
