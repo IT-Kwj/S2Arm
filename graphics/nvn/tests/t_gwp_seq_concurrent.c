@@ -196,6 +196,54 @@ static void envelope_test(void) {
     puts("✓ actr envelope：乱序、两侧和内洞、最大地址、64/65 池，17 个结果与迭代次数符合预期");
 }
 
+// 原实现参照（修前 actr_any 逐池全扫，抄自 de30fa6d4）：表满 → 一律相交；否则任一池 addr >= lo ? addr - lo < sz : lo - addr < len
+static int actr_ref(const struct shadow *s, int n, uint64_t addr, uint64_t len) {
+    if (n > ACTR_N) return 1;
+    for (int i = 0; i < n; i++) {
+        const uint64_t lo = (uint64_t)(uintptr_t)s[i].mem, sz = s[i].size;
+        if (addr >= lo ? addr - lo < sz : lo - addr < len) return 1;
+    }
+    return 0;
+}
+static uint64_t ref_rng = 0x9e3779b97f4a7c15ull;
+static uint64_t rnd(void) { ref_rng ^= ref_rng << 13; ref_rng ^= ref_rng >> 7; ref_rng ^= ref_rng << 17; return ref_rng; }
+// 随机池集（乱序、重叠、相接、零长、贴 UINT64_MAX、过 64 池），查询偏向各池边界 ±1、空区间与超长区间，逐个对照原实现
+static void reference_test(void) {
+    flag_override = 2;
+    rp_gwp_seq_test_reset();
+    static struct shadow s[ACTR_N + 2];
+    unsigned long long cmp = 0, hit = 0;
+    pthread_mutex_lock(&g_bmu);
+    for (int round = 0; round < 3000; round++) {
+        const int n = round % 97 == 0 ? ACTR_N + 1 + (int)(rnd() % 2) : (int)(rnd() % 9);
+        const uint64_t base = round % 5 == 0 ? UINT64_MAX - 4096 : 4096 + (rnd() % 64) * 4096;
+        for (int i = 0; i < n; i++) {
+            uint64_t lo = i && rnd() % 4 == 0 ? (uint64_t)(uintptr_t)s[i - 1].mem + s[i - 1].size : base + rnd() % 2048;   // 四成之一与上一池首尾相接
+            uint64_t sz = rnd() % 8 == 0 ? 0 : 1 + rnd() % 512;
+            if (rnd() % 16 == 0) sz = UINT64_MAX - lo + 1 + rnd() % 64;   // 末字节越过 UINT64_MAX（饱和分支）
+            s[i] = (struct shadow){.mem = (const uint8_t *)(uintptr_t)lo, .size = sz};
+            act_add(&s[i]);
+        }
+        for (int q = 0; q < 200; q++) {
+            uint64_t addr, len;
+            const int k = n ? (int)(rnd() % (uint64_t)n) : 0;
+            const uint64_t lo = n ? (uint64_t)(uintptr_t)s[k].mem : base, end = n ? lo + s[k].size : base;
+            const uint64_t lens[] = {0, 1, 2, 1 + rnd() % 4096, UINT64_MAX, UINT64_MAX - rnd() % 8};
+            len = lens[rnd() % 6];
+            const uint64_t addrs[] = {lo, lo - 1, lo + 1, end, end - 1, lo - len, lo - len + 1, lo - len - 1, base + rnd() % 8192, rnd(), 0, UINT64_MAX};
+            addr = addrs[rnd() % 12];
+            const int want = actr_ref(s, n, addr, len), got = actr_any(addr, len);
+            if (got != want)
+                fprintf(stderr, "round=%d n=%d addr=%#llx len=%#llx want=%d got=%d\n", round, n, (unsigned long long)addr, (unsigned long long)len, want, got);
+            check(got == want, "包络与有序区间筛查与逐池全扫一致");
+            cmp++; hit += want;
+        }
+        for (int i = 0; i < n; i++) act_del(&s[i]);
+    }
+    pthread_mutex_unlock(&g_bmu);
+    printf("✓ actr 原实现参照：%llu 次查询与逐池全扫一致（相交 %llu、不相交 %llu）\n", cmp, hit, cmp - hit);
+}
+
 int main(void) {
     for (unsigned i = 0; i < POOL_COUNT; i++) atomic_store(&pool_sizes[i], POOL_BYTES);
     note(ANCHOR, OLD_OFF);
@@ -257,6 +305,8 @@ int main(void) {
     check(actr_any(address(ANCHOR, OLD_OFF), WRITE_LEN) == -1, "宿主缺省仍关闭");
     rp_buf_reset();
     envelope_test();
+    rp_buf_reset();
+    reference_test();
     rp_buf_reset();
     printf("✓ t_gwp_seq_concurrent：%d 读者，6 个发布阶段，%d 次活动表增删，%u 次锚池命中，0 假阴\n",
            READERS, CHURN_ROUNDS * 2, checks);
