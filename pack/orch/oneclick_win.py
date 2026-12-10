@@ -1058,6 +1058,10 @@ def share_walk_dir(out):
     os.environ.setdefault('S2A_ROMFS_WALK', str(Path(out).resolve() / '.romfs-walk'))
 
 
+# POSIX：Python multiprocessing 的套接字落在 <TMPDIR>/pymp-<8 位>/sock-<12 位>（多 32 字），整条要短于 sun_path（Linux 108、macOS 104，含结尾 0）。
+#   CPython 3.14 太长时本应退回 /tmp，但它按 sock-<8 位> 算、少算 4 字：TMPDIR 76–79 字时 Linux 起进程池（forkserver）bind 报 AF_UNIX path too long
+#   （12-10 Linux 出包安卓直连抽取 0/127 失败，TMPDIR 正好 79 字）。不依赖解释器修没修：超了就给 TMPDIR 一个短入口
+SUN_PATH_RESERVED, SUN_PATH_MAX = 32, (108 if sys.platform.startswith('linux') else 104)
 TEMP_MAX = 200   # TMP / TEMP 的上限：超过 MAX_PATH 时 CreateProcess 的兼容性查询（BasepQueryAppCompat）在 GetTempPath 上无限循环，子进程永远起不来
 
 
@@ -1103,6 +1107,22 @@ def _work_temp_root(out):
     return ntpath.abspath(path)
 
 
+def posix_short_temp(t):
+    """POSIX 临时目录短入口：/tmp/s2a-t<路径哈希 12 位> 软链到 t（文件照旧落工作盘，只有路径短）。同一路径每次同名；
+    已有同名软链指向别处（旧作业留下的）就换指向；本进程退出时拆掉（仍指向 t 才拆，只删软链本身）；/tmp 下建不了入口 → 退回系统临时目录（打一行黄）"""
+    import atexit, hashlib
+    s = Path('/tmp') / ('s2a-t' + hashlib.sha1(str(t).encode()).hexdigest()[:12])
+    try:
+        if not (s.is_symlink() and os.readlink(s) == str(t)):
+            if s.is_symlink(): s.unlink()
+            os.symlink(str(t), str(s))
+        atexit.register(lambda: s.is_symlink() and os.readlink(s) == str(t) and s.unlink())
+        return s
+    except OSError as e:
+        print(f'【黄】临时目录路径太长（{len(str(t))} 字）且建不了 /tmp 短入口（{e}），临时文件用系统临时目录', file=sys.stderr)
+        return Path('/tmp')
+
+
 def work_temp(out):
     """临时文件跟工作目录走（11-06 维护者：Windows 出包机 C 盘被编库临时文件写满，时之笛出库两次失败；玩家机 C 盘常常很小）：
     本进程与全部子进程（C# 编库 Path.GetTempPath、Python tempfile、dotnet、bash）的 TMP / TEMP / TMPDIR 指到 <工作目录>/tmp，
@@ -1113,6 +1133,7 @@ def work_temp(out):
         print('【黄】工作目录路径太长且建不了短路径入口，临时文件用系统 Temp', file=sys.stderr)
         return None
     t.mkdir(parents=True, exist_ok=True)
+    if not WIN and len(str(t)) + SUN_PATH_RESERVED >= SUN_PATH_MAX: t = posix_short_temp(t)
     for k in ('TMP', 'TEMP', 'TMPDIR'): os.environ[k] = str(t)
     tempfile.tempdir = None   # tempfile 缓存过系统 Temp 的话重新按环境变量取
     return t

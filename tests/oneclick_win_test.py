@@ -572,7 +572,26 @@ class Events(unittest.TestCase):   # ⑥ ⑦ ⑧ 机器读事件流与 --from-ex
             for k, v in old.items(): (os.environ.__setitem__(k, v) if v is not None else os.environ.pop(k, None))
             tempfile.tempdir = None
         want = str((out / 'tmp').resolve())
-        self.assertEqual((seen['env'], os.path.realpath(seen['py']), os.path.realpath(seen['child'])), (want, os.path.realpath(want), os.path.realpath(want)))
+        self.assertEqual((os.path.realpath(seen['env']), os.path.realpath(seen['py']), os.path.realpath(seen['child'])), (os.path.realpath(want),) * 3)   # 12-10：路径超套接字线时 TMPDIR 是指回它的短入口
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX 套接字路径')
+    def test_long_posix_temp_gets_short_entry(self):   # 12-10：TMPDIR 76–79 字时 CPython 3.14 forkserver bind 超长；期望：超线给短入口、指回工作目录 tmp，真能 bind
+        import shutil, socket
+        lim = 108 if sys.platform.startswith('linux') else 104
+        base = Path(tempfile.mkdtemp(dir='/tmp')); old = {k: os.environ.get(k) for k in ('TMP', 'TEMP', 'TMPDIR')}
+        try:
+            out = base / ('d' * max(1, lim - 32 - len(str(base)) - 5)); t = Path(out.resolve()) / 'tmp'   # t 长度恰好 = 线
+            got = oneclick_win.work_temp(out); e = os.environ['TMPDIR']
+            self.assertEqual((len(str(t)) + 32 >= lim, len(e) + 32 < lim, os.path.realpath(e), str(got) == e), (True, True, os.path.realpath(t), True))
+            d = Path(e) / 'pymp-abcdefgh'; d.mkdir(); sk = socket.socket(socket.AF_UNIX); sk.bind(str(d / 'sock-0123456789ab')); sk.close()
+            self.assertTrue((t / 'pymp-abcdefgh' / 'sock-0123456789ab').exists())   # 套接字实际落在工作目录 tmp
+            self.assertEqual(oneclick_win.work_temp(out), got)   # 再调同名、不换
+            short = base / 's'; self.assertEqual(oneclick_win.work_temp(short), Path(short.resolve()) / 'tmp')   # 没超线不动
+        finally:
+            for k, v in old.items(): (os.environ.__setitem__(k, v) if v is not None else os.environ.pop(k, None))
+            tempfile.tempdir = None
+            if 'got' in locals() and str(got).startswith('/tmp/s2a-t'): os.unlink(got)
+            shutil.rmtree(base, ignore_errors=True)
 
     def test_keep_system_temp(self):   # 排查开关：S2A_KEEP_SYSTEM_TEMP=1 不改环境
         old = os.environ.get('TMP'); os.environ['S2A_KEEP_SYSTEM_TEMP'] = '1'
