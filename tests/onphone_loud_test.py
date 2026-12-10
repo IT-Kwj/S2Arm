@@ -70,6 +70,20 @@ class Summary(unittest.TestCase):
         self.assertNotIn('degrade', r)
         self.assertEqual(r['verdict'], {'items': [['基础管线进装完后台编清单', 7, 9], ['输出文件', 5]], 'flags': ['到达 dsx'], 'zero_why': ''})
 
+    def test_cover_only_zero_is_not_yellow(self):
+        """单阶段程序的款：配对表全是覆盖对（基础管线不出）、种子表没有对 → 清单 0/0 合法，结论第一项是出库文件、写明原因（宿主不报零产出黄条）"""
+        with tempfile.TemporaryDirectory() as t:
+            r = D.shader_build_summary(*self.mk(t, False, {'base_ok': 0, 'base_n': 0, 'dsx': True, 'why0': 'x', 'cover': 4685, 'seed': 0}, nfiles=5))
+        self.assertEqual(r['verdict'], {'items': [['输出文件', 5], ['基础管线进装完后台编清单', 0, 0]],
+                                        'flags': ['到达 dsx', '配对表 4685 行全是单阶段程序的覆盖对、种子表没有对：基础管线不出'], 'zero_why': '出库退 0 但直连库目录里没有文件'})
+
+    def test_zero_without_cover_stays_yellow(self):
+        """清单 0 而不是覆盖对造成的（库容器读不出等）：照旧清单在前，宿主报零产出"""
+        with tempfile.TemporaryDirectory() as t:
+            r = D.shader_build_summary(*self.mk(t, False, {'base_ok': 0, 'base_n': 0, 'dsx': True, 'why0': '库容器里没有', 'cover': 0, 'seed': 0}, nfiles=5))
+        self.assertEqual(r['verdict']['items'][0], ['基础管线进装完后台编清单', 0, 0])
+        self.assertEqual(r['verdict']['zero_why'], '库容器里没有')
+
 
 class Note(unittest.TestCase):
     FMT = next(l.split(' = "', 1)[1][:-2] for l in (H / 'ios/l10n/zh-Hans.lproj/S2ArmHost.strings').read_text(encoding='utf-8').splitlines()

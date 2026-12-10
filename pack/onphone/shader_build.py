@@ -352,7 +352,7 @@ def build_pipelines(out, osv, shader, log_path, capture_dir):
     direct = Path(out)
     pdir = direct / f"pipelines.ios{osv}"
     pdir.mkdir(parents=True, exist_ok=True)
-    jobs = []
+    jobs, src = [], {}
     try:   # 空直连库（D 失效兜底）那份容器是最小形态，读法对不上：照旧出预热对，逐对基础管线跳过
         lib = bp.container(direct)
         pairs, src = bp.read_pairs(direct)
@@ -401,7 +401,7 @@ def build_pipelines(out, osv, shader, log_path, capture_dir):
     if wrc != 0:
         say(f"🟡 首查预热对没出成：{werr[:200]}")
     say(f"基础管线装完后台编：清单 {len(plan)}/{len(jobs)} 对（缺源码 {lack_n}），源码 {src_mb:.1f} MB → {pdir.name}/.bg；首查预热对 {'1 份' if wrc == 0 else '没出'}")
-    return len(plan), len(jobs)
+    return len(plan), len(jobs), src
 
 
 def phone_dsx():
@@ -548,11 +548,11 @@ def main(argv):
     if rc != 0:
         say(f"🔴 出库失败，退出码 {rc}")
         return rc
-    base_ok, base_n, why0 = 0, 0, ""
+    base_ok, base_n, why0, src = 0, 0, "", {}
     if shader is not None and not a.no_pipelines:
         sub("基础管线归档", 0.99, 1.0)   # 段内最后 1%：出库那 99% 由宿主按各计数器的时间占比折（ios/onphone_verdict.m s2a_opp_s7_frac）
         osv = a.osv if a.osv else _osv()
-        base_ok, base_n = build_pipelines(a.out, osv, shader, log_path, cap)   # base_ok = 进装完后台编清单的对数
+        base_ok, base_n, src = build_pipelines(a.out, osv, shader, log_path, cap)   # base_ok = 进装完后台编清单的对数；src：对的来源计数（含跳过的覆盖对）
         if not base_n:
             why0 = "库容器里没有可出的基础管线着色器对（见 shader_build.log「基础管线」行）"
         elif not base_ok:
@@ -561,7 +561,8 @@ def main(argv):
             shutil.rmtree(cap, ignore_errors=True)   # 源码存件是这一段的临时品
     else:
         why0 = "本进程里没有 Metal 侧实现，管线段不出" if shader is None else "调用方给了 --no-pipelines"
-    stats.write_text(json.dumps({"base_ok": base_ok, "base_n": base_n, "dsx": runner.dsx_hit, "why0": why0}, ensure_ascii=False), encoding="utf-8")
+    stats.write_text(json.dumps({"base_ok": base_ok, "base_n": base_n, "dsx": runner.dsx_hit, "why0": why0,
+                                 "cover": src.get("覆盖对（单阶段程序，不出）", 0), "seed": src.get("只在种子", 0) + src.get("两边都有", 0)}, ensure_ascii=False), encoding="utf-8")
     say(f"完成，用时 {time.monotonic() - T0:.1f} 秒")
     return 0
 
