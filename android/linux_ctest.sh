@@ -3,8 +3,7 @@
 #   Linux 上直接跑；macOS 上进本机 colima 的 aarch64 Linux 虚拟机跑（仓库须在家目录下：colima 只挂载家目录）。
 #   门禁接法：android/gate.sh 子项键 linux（android/gate.sh 文件头「# 门禁本机：linux」登记本机跑；gate-host 没有 colima）。
 #   10-28 起因：原生层线 vm-owner 断言给 svc_mem.c 加了外部符号，只补了一个夹具的桩，main 上 guest_page_test 链接红，门禁没 Linux 没拦下。
-#   colima 没起就起它（约 30 秒）；起之前拿单实例锁 ~/.colima/s2a-start.lock（10-29：列车门禁、各线自检、人工重建同时 colima start，
-#     共用 ~/Library/Caches/colima 里同一个 .downloading 镜像文件互相删改、SHA 校验失败，谁也起不来），别人在起就等它（≤ S2A_COLIMA_WAIT_S，缺省 300 秒）。
+#   colima 没起就起它（约 30 秒，tools/colima_up.sh：单实例锁、别人在起就等；本机闲置时由巡查停掉，见该文件头）。
 #   环境没备好退 75（门禁记「环境未就绪」、不当分支红），不在门禁里补环境：
 #     没有 colima 实例 default——建实例要下载约 600 MB 系统镜像再装 cmake / g++，远超门禁 600 秒时限（10-29 实例被删后每批起一次、
 #       600 秒被杀、半截下载作废，列车连红）；虚拟机里缺 cmake / g++（装：colima ssh -- sudo apt-get install -y cmake g++），不自动下载。
@@ -20,21 +19,12 @@ run_ctest='set -u; out=$(mktemp -d /tmp/s2a-android-ctest.XXXXXXXX); trap "rm -r
   bash android/tests/capacity/run_linux.sh "$out/capacity" || exit $?
   [ $b = 0 ] && [ $c = 0 ]'
 nr() { echo "安卓 Linux CTest：期望 编译 + 链接 + 全过 → 真结果 环境未就绪（$*）"; exit 75; }
-colima_up() {   # 虚拟机在跑就返回；有实例 default 就拿锁起它，别人在起就等；没有实例退 75
-  colima status > /dev/null 2>&1 && return 0
-  colima list 2> /dev/null | awk 'NR > 1 && $1 == "default" { f = 1 } END { exit !f }' ||
-    nr "本机没有 colima 实例 default；建一次要下载约 400 MB 系统镜像，门禁不建。在有代理的终端里一条命令备好：bash tools/colima_setup.sh"
-  local L=${COLIMA_HOME:-$HOME/.colima}/s2a-start.lock w=0 p rc
-  source "$root/tools/plock.sh"   # 内核文件锁（tools/plock.sh）：持锁者退出（含 kill -9）内核即放锁；原 mkdir 锁在「建了锁目录、还没写 pid」时被杀会让后来者永远干等
-  until plock_take "$L.flock" 0; do p=$(plock_holder "$L.flock")
-    colima status > /dev/null 2>&1 && return 0
-    [ $w -ge "${S2A_COLIMA_WAIT_S:-300}" ] && nr "别的进程（pid ${p:-?}）在起 colima，等了 $w 秒还没起好"
-    sleep 5; w=$((w + 5))
-  done
-  local lp=$PLOCK_PID
-  if colima status > /dev/null 2>&1; then rc=0; else echo "colima 没起，起它（aarch64）"; colima start --arch aarch64 --cpu 4 --memory 6 > /dev/null 2>&1; rc=$?; fi
-  plock_release "$lp"
-  [ $rc = 0 ] || { echo "安卓 Linux CTest：期望 编译 + 链接 + 全过 → 真结果 colima 起不来（rc=${rc}）→ 红"; exit 1; }
+colima_up() {   # 虚拟机按需拉起（tools/colima_up.sh：单实例锁、刷新闲置标记；本机巡查闲置 15 分钟会停它，这里现起）
+  source "$root/tools/colima_up.sh"
+  s2a_colima_up; local rc=$?
+  [ $rc = 0 ] && return 0
+  [ $rc = 75 ] && nr "$S2A_COLIMA_WHY"
+  echo "安卓 Linux CTest：期望 编译 + 链接 + 全过 → 真结果 ${S2A_COLIMA_WHY} → 红"; exit 1
 }
 case "$(uname -s)" in
   Linux) (cd "$root" && bash -c "$run_ctest"); rc=$? ;;

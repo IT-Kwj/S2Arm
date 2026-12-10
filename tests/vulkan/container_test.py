@@ -22,6 +22,9 @@ class Routing(unittest.TestCase):
         self.root = Path(self.tmp.name) / 'repo with spaces'
         for name in ('tests/vulkan',):
             shutil.copytree(ROOT / name, self.root / name)
+        for name in ('tools/colima_up.sh', 'tools/plock.sh', 'tools/flock_hold.py'):   # macOS 入口按需拉起 colima（tests/vulkan/run.sh）
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / name, self.root / name)
         for name in ('tests/shader_cases_test.sh', 'android/tests/vk/run.sh'):
             p = self.root / name
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -33,6 +36,19 @@ class Routing(unittest.TestCase):
                         FAKE_LOG=str(self.log), FAKE_OS='Darwin',
                         S2A_VULKAN_CACHE=str(Path(self.tmp.name) / 'cache'))
         self.script('uname', '#!/bin/sh\nprintf "%s\\n" "$FAKE_OS"\n')
+        # 假 colima：宿主真 colima 不进单测（会真起 / 停虚拟机）。缺省「在跑」；FAKE_COLIMA=stopped 没起、=none 没有实例 default
+        self.env['COLIMA_HOME'] = str(Path(self.tmp.name) / 'colima-home')
+        self.env['FAKE_COLIMA_LOG'] = str(Path(self.tmp.name) / 'colima.log')
+        self.script('colima', '''#!/bin/sh
+echo "$*" >> "$FAKE_COLIMA_LOG"
+st=${FAKE_COLIMA:-running}
+case "$1" in
+  status) [ "$st" = running ] || [ -e "$COLIMA_HOME/started" ] ;;
+  list) printf 'PROFILE STATUS\\n'; [ "$st" = none ] || printf 'default Stopped\\n' ;;
+  start) mkdir -p "$COLIMA_HOME"; touch "$COLIMA_HOME/started" ;;
+  *) exit 99 ;;
+esac
+''')
         h = hashlib.sha256()
         for name in ('Dockerfile', 'entrypoint.sh', 'result.sh'):
             h.update(name.encode() + b'\0' + (self.root / 'tests/vulkan' / name).read_bytes() + b'\0')
@@ -102,6 +118,33 @@ sys.exit(99)
         self.assertEqual(75, self.run_entry().returncode)
         self.assertEqual([['--context', 'colima', 'info']], self.calls())
 
+    def colima_calls(self):
+        p = Path(self.env['FAKE_COLIMA_LOG'])
+        return [l.split()[0] for l in p.read_text().splitlines()] if p.exists() else []
+
+    def test_stopped_colima_is_started_then_runs(self):
+        self.docker(); self.env['FAKE_COLIMA'] = 'stopped'
+        self.assertEqual(0, self.run_entry().returncode)
+        self.assertIn('start', self.colima_calls())
+        self.assertTrue(any('run' in a for a in self.calls()))
+
+    def test_no_colima_instance_is_75_without_docker(self):
+        self.docker(); self.env['FAKE_COLIMA'] = 'none'
+        p = self.run_entry()
+        self.assertEqual(75, p.returncode, p.stderr)
+        self.assertNotIn('start', self.colima_calls())
+        self.assertEqual([], self.calls())
+
+    def test_broken_start_lock_fails_fast_not_waits(self):
+        # 锁机制本身坏了（持锁小进程起不来，plock 返回 2）不是「别人在起」：当场报，不空等 S2A_COLIMA_WAIT_S（缺省 300 秒）
+        self.docker(); self.env['FAKE_COLIMA'] = 'stopped'
+        (self.root / 'tools/flock_hold.py').unlink()
+        p = subprocess.run(['/bin/bash', str(self.root / 'tests/shader_cases_test.sh')], env=self.env,
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(75, p.returncode, p.stderr)
+        self.assertIn('锁取不了', p.stderr)
+        self.assertNotIn('start', self.colima_calls())
+
     def test_missing_image_is_75_without_pull_or_build(self):
         self.docker(); self.env['FAKE_NO_IMAGE'] = '1'
         self.assertEqual(75, self.run_entry().returncode)
@@ -128,7 +171,7 @@ sys.exit(99)
         linked = Path(self.tmp.name) / 'linked worktree'
         subprocess.run(['git','-C',str(self.root),'worktree','add','--detach',str(linked)],
                        check=True, capture_output=True)
-        for name in ('tests','android'):   # 同 setUp 拷进假仓库的两棵（迁仓前安卓在 platforms/android，11-09 这里漏改，首次公开快照起一直红）
+        for name in ('tests','android','tools'):   # 同 setUp 拷进假仓库的几棵（迁仓前安卓在 platforms/android，11-09 这里漏改，首次公开快照起一直红）
             shutil.copytree(self.root / name, linked / name)
         self.root = linked
         self.assertTrue((linked / '.git').is_file())
