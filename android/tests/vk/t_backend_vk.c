@@ -441,11 +441,18 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateComputePipelines(VkDevice device, 
 
 // 限定注入：真实 R32_UINT 支持不变，仅模拟驱动只报告单一 texel 能力。
 static VkFormatFeatureFlags g_texel_feature_mask;
+static const VkFormat k_vertex_caps_formats[] = {
+    VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R32G32B32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT,
+};
+static _Thread_local const VkFormatProperties *g_vertex_caps_props;
 VKAPI_ATTR void VKAPI_CALL __real_vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice, VkFormat, VkFormatProperties *);
 VKAPI_ATTR void VKAPI_CALL __wrap_vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice device, VkFormat format, VkFormatProperties *props) {
     __real_vkGetPhysicalDeviceFormatProperties(device, format, props);
     if (g_texel_feature_mask && format == VK_FORMAT_R32_UINT)
         props->bufferFeatures &= ~g_texel_feature_mask;
+    if (g_vertex_caps_props)
+        for (size_t i = 0; i < sizeof k_vertex_caps_formats / sizeof k_vertex_caps_formats[0]; i++)
+            if (format == k_vertex_caps_formats[i]) *props = g_vertex_caps_props[i];
 }
 
 extern uint32_t nvn_gpu_vk_test_push_capacity(nvn_gpu_cmd c, nvn_gpu_stage st);
@@ -2863,6 +2870,32 @@ static void t28_rgb8_upload(void) {
 
 // C31：顶点路径证据——RGB32F 位置属性不能被展开成 RGBA32F（w 会读成下一个属性的字节），
 // RGBX8 也不能被展开成 RGBA8（多读 1 字节）。两者都画一个实色三角形并回读。
+// 仅注入能力查询的返回值，逐档核对真实 nvn_gpu_format_caps；不拿伪能力创建设备资源。
+static void t31_vertex_format_caps(void) {
+    const VkFormatFeatureFlags vertex = VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
+    const struct {
+        const char *name;
+        uint32_t format;
+        VkFormatProperties props[3];
+        int want;
+    } arms[] = {
+        {"buffer-only", NVN_FORMAT_RGBA8, {{.bufferFeatures = vertex}}, 1},
+        {"image-only", NVN_FORMAT_RGBA8, {{.optimalTilingFeatures = vertex}}, 0},
+        {"expanded-source-buffer-missing", NVN_FORMAT_RGB32F,
+         {{0}, {.optimalTilingFeatures = vertex}, {.optimalTilingFeatures = vertex, .bufferFeatures = vertex}}, 0},
+        {"expanded-source-buffer-only", NVN_FORMAT_RGB32F,
+         {{0}, {.bufferFeatures = vertex}, {.optimalTilingFeatures = vertex, .bufferFeatures = vertex}}, 1},
+    };
+    for (size_t k = 0; k < sizeof arms / sizeof arms[0]; k++) {
+        g_vertex_caps_props = arms[k].props;
+        const uint32_t caps = nvn_gpu_format_caps(arms[k].format);
+        g_vertex_caps_props = NULL;
+        const int got = (caps & NVN_GPU_FMT_VERTEX) != 0;
+        CHECK(got == arms[k].want, "vertex-format-caps %s: expected=%d got=%d", arms[k].name, arms[k].want, got);
+        printf("vertex-format-caps %s: expected=%d got=%d\n", arms[k].name, arms[k].want, got);
+    }
+}
+
 static void t31_vertex_formats(const char *dir) {
     char path[512];
     size_t vsz = 0, fsz = 0;
@@ -12167,6 +12200,7 @@ int main(int argc, char **argv) {
         g_desc.host_device = &g_dev;
         g_desc.app_label = "index-test";
         if (!open_backend()) return 1;
+        t31_vertex_format_caps();
         c36_40(argv[1]);
         nvn_gpu_err e;
         CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "C36–C40 close：%d %s", e.rc.code, e.why);
@@ -12634,6 +12668,7 @@ int main(int argc, char **argv) {
         CHECK(OK(nvn_gpu_close(5000000000ull, &e975)), "C975 close：%d %s", e975.rc.code, e975.why);
     }
     if (!open_backend()) return 1;
+    t31_vertex_format_caps();
     t31_vertex_formats(argv[1]);
     nvn_gpu_err e8;
     CHECK(OK(nvn_gpu_close(5000000000ull, &e8)), "t31 close：%d %s", e8.rc.code, e8.why);
