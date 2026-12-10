@@ -1119,16 +1119,31 @@ int main(void) {
             "{\"msl_name\":\"vp_c3\",\"kind\":\"cbuf\",\"reg\":0,\"arg_id\":0},"
             "{\"msl_name\":\"vp_s0\",\"kind\":\"sbuf\",\"index\":0,\"reg\":7,\"rw\":true,\"arg_id\":1},"
             "{\"msl_name\":\"vp_t_tcb_8\",\"kind\":\"tex\",\"reg\":5,\"arg_id\":2}]}";
-        struct { const char *vs, *ps; const uint8_t *fspv; size_t fn; int want; const char *what; } cs[4] = {
+        static const char *VS_TBLEAD_EXTRA =      // 标准顶点夹具 + 纹素缓冲前导 gal_tbl_*（Metal 加固 spv_tbias 才有，Vulkan 版 .spv 不声明：arg 7 → 绑定 42 不在 .spv 里）
+            "{\"key\":\"0123456789abcdef_b\",\"stage\":\"vs\",\"dm_ctl\":\"0123456789abcdef\",\"bindings\":["
+            "{\"msl_name\":\"vp_c3\",\"kind\":\"cbuf\",\"reg\":0,\"arg_id\":0},"
+            "{\"msl_name\":\"vp_s0\",\"kind\":\"sbuf\",\"index\":0,\"reg\":7,\"rw\":true,\"arg_id\":1},"
+            "{\"msl_name\":\"vp_t_tcb_8\",\"kind\":\"tex\",\"reg\":5,\"arg_id\":2},"
+            "{\"msl_name\":\"vp_c4\",\"kind\":\"cbuf\",\"reg\":1,\"arg_id\":4},"
+            "{\"msl_name\":\"gal_tbl_vp_t_tcb_8\",\"kind\":\"tblead\",\"for\":\"vp_t_tcb_8\",\"arg_id\":7}]}";
+        static const char *VS_TBLEAD_DECLARED =   // 绑定 24 在 .spv 里有，_b.json 只说它是 tblead（v1 不出行）：不能当没看见
+            "{\"key\":\"0123456789abcdef_b\",\"stage\":\"vs\",\"dm_ctl\":\"0123456789abcdef\",\"bindings\":["
+            "{\"msl_name\":\"vp_c3\",\"kind\":\"cbuf\",\"reg\":0,\"arg_id\":0},"
+            "{\"msl_name\":\"vp_s0\",\"kind\":\"sbuf\",\"index\":0,\"reg\":7,\"rw\":true,\"arg_id\":1},"
+            "{\"msl_name\":\"vp_t_tcb_8\",\"kind\":\"tex\",\"reg\":5,\"arg_id\":2},"
+            "{\"msl_name\":\"gal_tbl_vp_t_tcb_8\",\"kind\":\"tblead\",\"for\":\"vp_t_tcb_8\",\"arg_id\":4}]}";
+        struct { const char *vs, *ps; const uint8_t *fspv; size_t fn; int want; const char *what; } cs[6] = {
             { VS_JSON, PS_SUP_JSON, libpack_support_frag_spv, sizeof libpack_support_frag_spv, 0, "_b.json 不列 support" },
             { VS_JSON, PS_SUP_LISTED_JSON, libpack_support_frag_spv, sizeof libpack_support_frag_spv, 0, "_b.json 自己列了 support" },
             { VS_UBOLEN_DECLARED, PS_SUP_JSON, libpack_support_frag_spv, sizeof libpack_support_frag_spv, -1, "绑定 24 只有 ubolen 对应" },
             { VS_MISSING, PS_SUP_JSON, libpack_support_frag_spv, sizeof libpack_support_frag_spv, -1, "绑定 24 在 _b.json 里没有" },
+            { VS_TBLEAD_EXTRA, PS_SUP_JSON, libpack_support_frag_spv, sizeof libpack_support_frag_spv, 0, "_b.json 多一条 .spv 不声明的 tblead → 不出行、整份 HIT" },
+            { VS_TBLEAD_DECLARED, PS_SUP_JSON, libpack_support_frag_spv, sizeof libpack_support_frag_spv, -1, "绑定 24 只有 tblead 对应 → REJECT" },
         };
         uint8_t keys[6][8] = {{0}};
         const uint8_t kv[8] = { 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef }, kp[8] = { 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe };
         memcpy(keys[0], kv, 8); memcpy(keys[1], kp, 8);
-        for (int t = 0; t < 4; t++) {
+        for (int t = 0; t < 6; t++) {
             snprintf(g_dir, sizeof g_dir, "%s/sup%d", tmpl, t);
             CHECK(mkdir(g_dir, 0700) == 0, "create support pack directory");
             struct trec r[4] = {
