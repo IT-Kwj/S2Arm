@@ -170,5 +170,23 @@ class TestAction(unittest.TestCase):
         self.assertIn('s2a_onphone_pack_test_action();', boot[:boot.index('\n}\n')])
 
 
+
+class TestBgAfterPack(unittest.TestCase):
+    """装完后台编不和出包同时跑（12-09 真机冷态局：上一轮对着旧包编了 54 分钟、和出包抢机器，装库换包后余下 1985 对全记缺源码）：
+    装库段不再起后台编（那时出包还算在跑）；出包的三个结束口（出好 / 失败 / 取消）在清掉 G.active 之后起，出好的那款排最前；后台编每对之前问 s2a_onphone_pack_active 让路"""
+    def test_kick_after_pack_ends(self):
+        src = (H / 'ios/onphone_pack.m').read_text(encoding='utf-8')
+        inst = src[src.index('static int stage_install('):]
+        self.assertNotIn('s2a_pipelines_bg_kick', inst[:inst.index('\n}\n')])
+        run = src[src.index('static void *runner(void *a) {'):]
+        run = run[:run.index('\n}\n')]
+        ends = [i for i in range(len(run)) if run.startswith('bg_after_pack(', i)]
+        self.assertEqual(len(ends), 3)
+        for i in ends:   # 每处都在本结束口清 G.active 之后、return 之前
+            self.assertGreater(i, run.rindex('G.active = 0;', 0, i))
+            self.assertLess(run.index('return NULL;', i) - i, 40)
+        self.assertIn('bg_after_pack(done_gid);', run)
+        self.assertIn('s2a_onphone_pipelines_bg_run(pd.fileSystemRepresentation, seed.fileSystemRepresentation, s2a_onphone_pack_active,', src)
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

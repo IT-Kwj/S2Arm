@@ -478,6 +478,8 @@ int s2a_onphone_build_warm_pair(const char *out_dir, char *err, size_t err_cap) 
 // 顺序：本款管线种子（wire/<程序号>/pso_user.tsv、pso_cloud.tsv 与随包 pso_manifest.tsv 的 R 行）里出现的对排前面（开局前缀），
 //   其余按清单原序（片元源码相同的连着，单槽缓存只编一次）。
 // 同一进程同一时刻只跑一份（单槽片元库缓存不可并发）：已有一份在跑返回 3。
+// 让路（12-09）：出包在跑时不编——两者抢同一台机器，且装库会把正在编的这款资源包换进 trash（源码没了，余下的对全记成缺源码、白编一轮）；
+//   每对编之前问 yield，要让就停、返回 4，.bg/ 原样留着，出包结束后由 onphone_pack.m 再起。
 static pthread_mutex_t g_bg_mu = PTHREAD_MUTEX_INITIALIZER;
 
 // R 行 = pso_skey 十六进制：前 24 字节顶点键串、再 24 字节片元键串（C 字符串「<16 位键>_b」，同 base_pipelines.py seed_pairs）
@@ -501,7 +503,7 @@ static void bg_seed_pairs(NSString *f, NSMutableSet<NSString *> *out) {
     }
 }
 
-static int bg_run_locked(const char *pdir, const char *seed_dir, char *summary, size_t cap) {
+static int bg_run_locked(const char *pdir, const char *seed_dir, int (*yield)(void), char *summary, size_t cap) {
     NSString *P = @(pdir), *bg = [P stringByAppendingPathComponent:@".bg"], *plan = [bg stringByAppendingPathComponent:@"plan.tsv"];
     @autoreleasepool {
         CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
@@ -521,7 +523,7 @@ static int bg_run_locked(const char *pdir, const char *seed_dir, char *summary, 
             [([seed containsObject:[NSString stringWithFormat:@"%@\t%@", c[0], c[1]].uppercaseString] ? first : rest) addObject:c];
         NSUInteger nseed = first.count; [first addObjectsFromArray:rest];
         NSString *src = [bg stringByAppendingPathComponent:@"src"];
-        __block _Atomic(size_t) ok = 0, have = 0, fail = 0, nosrc = 0, done = 0; char first_err[400] = "", *fe = first_err;
+        __block _Atomic(size_t) ok = 0, have = 0, fail = 0, nosrc = 0, done = 0; __block _Atomic(int) stop = 0; char first_err[400] = "", *fe = first_err;
         // 按路数并行（12-09）：清单按片元源码切成连续的「单元」（同一段片元源码的对连着，一路里单槽片元缓存只编一次），各路按序领单元——种子对排在清单前面，所以先被领走。
         //   每路一个编译器（S2ABpLane），顶点库缓存各路共用。路数 = 核数一半、至多 4（编译在系统编译服务进程里跑；后台编可能与游戏同时，不吃满）；S2A_BG_LANES 可指定
         NSMutableArray<NSValue *> *units = [NSMutableArray array];
@@ -541,9 +543,10 @@ static int bg_run_locked(const char *pdir, const char *seed_dir, char *summary, 
         __block _Atomic(NSUInteger) next = 0;
         dispatch_apply((size_t)lanes, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t lane) {
             (void)lane; S2ABpLane *L = [S2ABpLane new];
-            for (NSUInteger u; (u = atomic_fetch_add(&next, 1)) < units.count;) {
+            for (NSUInteger u; !atomic_load(&stop) && (u = atomic_fetch_add(&next, 1)) < units.count;) {
                 NSRange r = units[u].rangeValue; NSData *fs = nil;
                 for (NSUInteger i = r.location; i < NSMaxRange(r); i++) {
+                    if (atomic_load(&stop) || (yield && yield())) { atomic_store(&stop, 1); break; }
                     NSArray<NSString *> *c = first[i];
                     size_t d = atomic_fetch_add(&done, 1) + 1;
                     if (d % step == 0 || time(NULL) - last >= 5) { os_unfair_lock_lock(&pmu); if (d < first.count) prog(d); os_unfair_lock_unlock(&pmu); }
@@ -566,9 +569,16 @@ static int bg_run_locked(const char *pdir, const char *seed_dir, char *summary, 
             }
         });
         os_unfair_lock_lock(&g_vs_mu); g_vs_libs = nil; os_unfair_lock_unlock(&g_vs_mu);
+        double secs = CFAbsoluteTimeGetCurrent() - t0;
+        if (atomic_load(&stop)) {   // 让路：不写 bg_stats、不删 .bg/（已出的对下次按「已有输出」跳过）
+            if (pf) fclose(pf);
+            if (summary) snprintf(summary, cap, "后台基础管线：让路给出包，停在 %zu/%zu 对（编成 %zu、已有 %zu、编不成 %zu、缺源码 %zu），清单留着下次接着编；%ld 路、用时 %.1f 秒",
+                                  (size_t)done, (size_t)first.count, (size_t)ok, (size_t)have, (size_t)fail, (size_t)nosrc, lanes, secs);
+            SLOG("%{public}s", summary ? summary : "pipelines bg yielded");
+            return 4;
+        }
         prog(first.count);
         if (pf) fclose(pf);
-        double secs = CFAbsoluteTimeGetCurrent() - t0;
         // 走完一遍：统计落盘（判官 / 诊断读），删 .bg/（编不成 / 缺源码的对留给运行时首遇后台现建，不无限重试）
         NSDictionary *st = @{@"n": @(first.count), @"seed_first": @(nseed), @"built": @((size_t)ok), @"had": @((size_t)have), @"fail": @((size_t)fail), @"nosrc": @((size_t)nosrc),
                              @"secs": @(secs), @"lanes": @(lanes), @"at": @((long long)time(NULL)), @"first_err": @(first_err)};
@@ -581,11 +591,11 @@ static int bg_run_locked(const char *pdir, const char *seed_dir, char *summary, 
     return 0;
 }
 
-int s2a_onphone_pipelines_bg_run(const char *pdir, const char *seed_dir, char *summary, size_t cap) {
+int s2a_onphone_pipelines_bg_run(const char *pdir, const char *seed_dir, int (*yield)(void), char *summary, size_t cap) {
     if (summary && cap) summary[0] = 0;
     if (!pdir || ![NSFileManager.defaultManager fileExistsAtPath:[@(pdir) stringByAppendingPathComponent:@".bg/plan.tsv"]]) return 1;
     if (pthread_mutex_trylock(&g_bg_mu)) return 3;
-    int rc = bg_run_locked(pdir, seed_dir, summary, cap);
+    int rc = bg_run_locked(pdir, seed_dir, yield, summary, cap);
     pthread_mutex_unlock(&g_bg_mu);
     return rc;
 }

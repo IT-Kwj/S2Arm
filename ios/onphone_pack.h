@@ -90,7 +90,7 @@ const char *s2a_onphone_pack_stage_key(int stage);   // 段名的本地化键（
 NSString *s2a_onphone_pack_stage_name(int stage);    // 段名（已按界面语言）
 #endif
 int s2a_onphone_pack_stage_needs_gpu(int stage);
-void s2a_pipelines_bg_kick(const char *only_gid);   // 装完后台编基础管线：only_gid 这一款，NULL = 游戏库里所有款（有没编完的清单才编；后台串行队列，立即返回）
+void s2a_pipelines_bg_kick(const char *first_gid);   // 装完后台编基础管线：游戏库里所有款（有没编完的清单才编），first_gid 这一款排最前（可 NULL）；出包在跑时让路；后台串行队列，立即返回
 int s2a_onphone_pack_active(void);   // 有一单在跑（含暂停中）
 
 // Python 段（pack/onphone/phone_pack.py 经 ctypes 调；不给别处用）
