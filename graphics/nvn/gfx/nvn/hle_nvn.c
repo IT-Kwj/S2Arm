@@ -6508,6 +6508,7 @@ int hle_snap_restore(FILE *f) {
     e |= hs_r(f, &g_snap_nft, 8); g_snap_ft_ser = malloc(8 * (g_snap_nft ? g_snap_nft : 1)); e |= hs_r(f, g_snap_ft_ser, 8 * g_snap_nft);
     if (e) return -1;
     pthread_mutex_lock(&g_sh_mu);
+    shl_cache_clear_locked();   // 先让无锁快查失效，再重映射命令块、重建录制（同 sh_shutdown）：读到旧条目的 CALL 不会跳进正被改写的块
     int nch; e |= hs_r(f, g_sh_free, sizeof g_sh_free) | hs_r(f, &nch, 4);
     if (!e && nch > g_sh_cchunk) { g_sh_chunk = realloc(g_sh_chunk, sizeof *g_sh_chunk * (size_t)nch); g_sh_cchunk = nch; }
     e |= e ? -1 : hs_r(f, g_sh_chunk, sizeof *g_sh_chunk * (size_t)nch); g_sh_nchunk = nch;
