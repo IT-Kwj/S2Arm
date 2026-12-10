@@ -773,7 +773,7 @@ void nvn_be_reg_samp(int id, const samp_par *p) {
     const uint8_t was_ok = r->ok;
     r->p = *p; r->ok = 1;
     // 先作废再读钉住深度：无锁窗口若在读到零之后才打开，必须看见新代号。
-    rev_samp(id);
+    rev_samp(id);   // 负对照锚点：samp-narrow
     pool_change_locked(__atomic_add_fetch(&g_treg_gen, 1, __ATOMIC_SEQ_CST), NVN_GPU_POOL_SAMPLER, id, 1);
     nvn_gpu_samp *old_s[2] = {&r->s, &r->sn};
     for (int k = 0; k < 2; k++) if (*old_s[k]) {

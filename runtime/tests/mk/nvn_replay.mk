@@ -43,6 +43,18 @@ native-test-nvn_replay:
 	  -o $(BUILD)/tests/t_nvn_replay_neg_vmtmp graphics/nvn/tests/t_nvn_replay.c graphics/nvn/tests/nvn_clear_view_unused.c $(filter-out $(NVN_REPLAY_DIR)/rp_res.c,$(NVN_REPLAY_CORE)) $(BUILD)/tests/rp_res_neg_vmtmp.c $(NVN_REPLAY_WEAK) -lm
 	@if T_VIEW_MEMO=1 timeout 30 $(BUILD)/tests/t_nvn_replay_neg_vmtmp --view-memo-tmp > $(BUILD)/tests/t_nvn_replay_neg_vmtmp.out 2>&1; then echo "【红】 负对照（撤掉临时视图置 g_res_volatile）没红"; cat $(BUILD)/tests/t_nvn_replay_neg_vmtmp.out; exit 1; \
 	  else grep -q 'stale=1' $(BUILD)/tests/t_nvn_replay_neg_vmtmp.out || { echo "【红】 负对照红了但不是 stale=1（场景没成立）"; cat $(BUILD)/tests/t_nvn_replay_neg_vmtmp.out; exit 1; }; echo "负对照：撤掉修法后 --view-memo-tmp 红（stale=1）"; fi
+	T_VIEW_MEMO=1 T_VIEW_REUSE=1 timeout 30 $(BUILD)/tests/t_nvn_replay --samp-memo-narrow   # 采样器备忘窄作废，沿用档（产品缺省）：无关贴图登记不作废、本采样器 / 本贴图格式变了必须看见
+	T_VIEW_MEMO=1 T_VIEW_REUSE=2 timeout 30 $(BUILD)/tests/t_nvn_replay --samp-memo-narrow   # 同上，比对档：沿用后按原路再取一次
+	@out=$(BUILD)/tests/t_nvn_replay_reuse2.out; rc=0; T_VIEW_MEMO=1 T_VIEW_REUSE=2 timeout 120 $(BUILD)/tests/t_nvn_replay > "$$out" 2>&1 || rc=$$?; \
+	  n=$$(grep -cE '【红】取(视图|采样器)沿用' "$$out"); \
+	  if [ "$$rc" != 0 ] || [ "$$n" != 0 ]; then tail -40 "$$out"; echo "【红】 整套用例比对档：rc=$$rc，沿用与原路不一致 $$n 处"; exit 1; fi; \
+	  echo "整套用例比对档（备忘开、窄作废沿用后逐次按原路比对）：rc=0，不一致 0 处（$$(tail -1 "$$out")）"
+	@n=$$(grep -c '负对照锚点：samp-narrow' $(NVN_REPLAY_DIR)/rp_res.c); if [ "$$n" != 1 ]; then echo "【红】 负对照锚点 samp-narrow 应恰 1 处，实为 $$n 处"; exit 1; fi; \
+	  perl -ne 'print unless /负对照锚点：samp-narrow/' $(NVN_REPLAY_DIR)/rp_res.c > $(BUILD)/tests/rp_res_neg_sampnar.c
+	$(CC) $(CFLAGS) -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_TEST_TREG_SCRUB -DS2A_TEST_SEL_MEMO -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
+	  -o $(BUILD)/tests/t_nvn_replay_neg_sampnar graphics/nvn/tests/t_nvn_replay.c graphics/nvn/tests/nvn_clear_view_unused.c $(filter-out $(NVN_REPLAY_DIR)/rp_res.c,$(NVN_REPLAY_CORE)) $(BUILD)/tests/rp_res_neg_sampnar.c $(NVN_REPLAY_WEAK) -lm
+	@if T_VIEW_MEMO=1 T_VIEW_REUSE=1 timeout 30 $(BUILD)/tests/t_nvn_replay_neg_sampnar --samp-memo-narrow > $(BUILD)/tests/t_nvn_replay_neg_sampnar.out 2>&1; then echo "【红】 负对照（采样器重登记不推本槽代号）没红"; cat $(BUILD)/tests/t_nvn_replay_neg_sampnar.out; exit 1; \
+	  else grep -qF 'updated != first' $(BUILD)/tests/t_nvn_replay_neg_sampnar.out || { echo "【红】 负对照红了但不是「重登记后仍取到旧采样器」（场景没成立）"; cat $(BUILD)/tests/t_nvn_replay_neg_sampnar.out; exit 1; }; echo "负对照：采样器重登记不推本槽代号后 --samp-memo-narrow 红（重登记后沿用到旧采样器 = 画面用错采样参数）"; fi
 	timeout 30 $(BUILD)/tests/t_nvn_replay --frec-gputex   # 帧回放载回只在 GPU 上的贴图：直接进后端存储、归 GPU，不经游戏内存（同址的不互相盖掉、同一存储的别的对象共用）
 	@n=$$(grep -c '负对照锚点：frec-gputex' $(NVN_REPLAY_DIR)/rp_res.c); if [ "$$n" != 1 ]; then echo "【红】 负对照锚点 frec-gputex 应恰 1 处，实为 $$n 处"; exit 1; fi; \
 	  perl -ne 'print unless /负对照锚点：frec-gputex/' $(NVN_REPLAY_DIR)/rp_res.c > $(BUILD)/tests/rp_res_neg_frec.c
