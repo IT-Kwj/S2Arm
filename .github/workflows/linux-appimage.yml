@@ -11,8 +11,9 @@
 # 外部输入（缺了会怎样）：
 #   iOS 预编壳   Release 资产 S2Arm-shell-ios-<壳号>.tar.zst（内含 manifest.json + root/；壳号须等于本提交 pack.shell.manifest.current_id()）。
 #                Linux runner 没有 Xcode，不能现出壳；取不到就在「取 iOS 预编壳」步报红并给出打包命令。
-#                仓库目前没有 Mac/Windows 发版 workflow，壳由维护方在 Mac 上 `pack/shell_build.sh` 出，
-#                再按 `pack/shell/cache.py` 的发布布局放上 Release（资产名可用仓库变量 S2A_SHELL_ASSET 改）。
+#                发版流程在 Mac 上出候选（App 里的通用壳就是按发版提交 pack/shell_build.sh 出的），把它原样打成
+#                S2Arm-shell-ios.tar.zst 传到同名 Release，再在这个 tag 上触发本 workflow；tag 运行从本 tag 的 Release 取。
+#                资产名可用仓库变量 S2A_SHELL_ASSET 整名覆盖；壳号对不上本提交照样红（下面「取 iOS 预编壳」末尾核）。
 #   7 份字体     pack/fonts/make_open_fonts.py 在 Ubuntu 现生成（纯 Python，ci.yml 已在托管机跑过；
 #                来源钉版 + sha256，下载缓存可复用）。若以后生成器改成 Mac 独占，把仓库变量
 #                S2A_FONTS_URL 指向 Release 资产即可，本 workflow 会优先用它；两者都取不到时
@@ -29,11 +30,16 @@
 #   appimagetool AppImage/appimagetool continuous；用 APPIMAGE_EXTRACT_AND_RUN 解包运行，避免 runner 没有 libfuse2。
 #   type2-runtime AppImage/type2-runtime continuous（sha256 钉死）：静态 FUSE，Ubuntu 24.04 起不用另装 libfuse2。
 #
-# 触发：手动 + tag v*。不挂 main 每次 push（整套要跑 AlmaLinux 容器和 Darling，分钟数贵）。
-# 上传：默认只传 Actions artifact；仓库变量 S2A_UPLOAD_RELEASE=true 时，tag v* 构建额外附到同名 Release。
+# 触发：手动 + Release 发布（release published）。不挂 main 每次 push（整套要跑 AlmaLinux 容器和 Darling，分钟数贵）。
+#   发版流程在 Mac 上出候选、把 iOS 预编壳 S2Arm-shell-ios.tar.zst 与其余附件一起传进草稿，发布那一刻触发本 workflow：
+#   在 tag 上构建、从本 tag 的 Release 取壳（壳号对不上本提交照样红），构建完把 AppImage 附回同一个 Release，不靠人记。
+#   只发安卓的版本（Release 不挂 update-manifest.json，桌面留基版）不构建：桌面端本版没有新包。
+# 上传：Release 发布触发的构建自动附到该 Release；手动在 tag 上触发时，仓库变量 S2A_UPLOAD_RELEASE=true 才附。
 name: linux-appimage
 
 on:
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       shell_release:
@@ -68,12 +74,15 @@ env:
   APPIMAGE_RUNTIME_SHA256: 617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46
   # Darling 缓存 epoch：上游 standalone 分支会移动，脚本哈希不变时要手动 +1 才会重编。
   S2A_DARLING_EPOCH: '1'
-  # 壳资产名缺省按本提交的壳号取（S2Arm-shell-ios-<壳号>.tar.*，壳号 = pack.shell.manifest.current_id()）；仓库变量 S2A_SHELL_ASSET 可整名覆盖。
+  # 壳资产名缺省认发版流程传的 S2Arm-shell-ios.tar.zst，也认带壳号的 S2Arm-shell-ios-<壳号>.tar.*（壳号 = pack.shell.manifest.current_id()）；
+  #   仓库变量 S2A_SHELL_ASSET 可整名覆盖。不管哪个名字，取到后都核壳号等于本提交的。
   S2A_SHELL_ASSET: ${{ vars.S2A_SHELL_ASSET }}
 
 jobs:
   build:
     name: 构建 AppImage（almalinux:9 / glibc 2.34）
+    # 只发安卓的 Release 不挂桌面更新清单 update-manifest.json：桌面留基版，不出本版 AppImage
+    if: github.event_name != 'release' || contains(github.event.release.assets.*.name, 'update-manifest.json')
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     env:
@@ -81,7 +90,8 @@ jobs:
       S2A_SHELL_URL: ${{ vars.S2A_SHELL_URL }}
       S2A_FONTS_URL: ${{ vars.S2A_FONTS_URL }}
       S2A_DARLING_URL: ${{ vars.S2A_DARLING_URL }}
-      S2A_SHELL_RELEASE: ${{ github.event.inputs.shell_release || vars.S2A_SHELL_RELEASE || 'latest' }}
+      # tag 运行（发版）从本 tag 自己的 Release 取壳，不取 latest：latest 在新版发布完之前还是上一版，壳号必然对不上
+      S2A_SHELL_RELEASE: ${{ github.event.inputs.shell_release || (github.ref_type == 'tag' && github.ref_name) || vars.S2A_SHELL_RELEASE || 'latest' }}
     steps:
       - name: 检出（tag 构建要完整历史，manifest 里记提交号）
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -117,7 +127,7 @@ jobs:
           echo "S2A_BUILD_CACHE=$RUNNER_TEMP/s2a-build-cache" >> "$GITHUB_ENV"
 
       - name: 取 iOS 预编壳（CI 无法现出；缺就停在这里并说明怎么补）
-        # 来源优先级：仓库变量 S2A_SHELL_URL（直链 tar.zst/tar.gz）→ Release 资产（tag 用 S2A_SHELL_RELEASE）。
+        # 来源优先级：仓库变量 S2A_SHELL_URL（直链 tar.zst/tar.gz）→ Release 资产（手动输入 → tag 运行用本 tag → 仓库变量 S2A_SHELL_RELEASE → latest）。
         # 资产格式：解包后根目录就是 manifest.json + root/（与 pack/shell/cache.py 的缓存版式相同）。
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -126,7 +136,8 @@ jobs:
           WORK="$RUNNER_TEMP/shell"
           # bundle_ios.py 只收壳号等于本引擎现算壳号的壳（check_shells）：按这个编号取
           WANT=$(python3 -c 'import sys; sys.path.insert(0, "."); from pack.shell import manifest; print(manifest.current_id())')
-          S2A_SHELL_ASSET="${S2A_SHELL_ASSET:-S2Arm-shell-ios-$WANT.tar.*}"
+          if [ -n "${S2A_SHELL_ASSET:-}" ]; then PATTERNS=(--pattern "$S2A_SHELL_ASSET")
+          else S2A_SHELL_ASSET="S2Arm-shell-ios.tar.zst 或 S2Arm-shell-ios-$WANT.tar.*"; PATTERNS=(--pattern "S2Arm-shell-ios.tar.zst" --pattern "S2Arm-shell-ios-$WANT.tar.*"); fi
           echo "本提交要的壳号：$WANT"
           rm -rf "$WORK"; mkdir -p "$WORK/unpack" build/linux
           if [ -n "${S2A_SHELL_URL:-}" ]; then
@@ -146,7 +157,7 @@ jobs:
               GH_RELEASE_ARGS=("$REL")
             fi
             if ! gh release download "${GH_RELEASE_ARGS[@]}" --repo "$GITHUB_REPOSITORY" \
-                 --pattern "${S2A_SHELL_ASSET}" --dir "$WORK"; then
+                 "${PATTERNS[@]}" --dir "$WORK"; then
               echo "::error::拿不到 iOS 预编壳（Release $REL / 资产 ${S2A_SHELL_ASSET}）。"
               echo "::error::Linux runner 没有 Xcode，无法现出壳。请在 Mac 上跑 pack/shell_build.sh <壳目录>，"
               echo "::error::把 <壳目录>/{manifest.json,root/} 打成 S2Arm-shell-ios.tar.zst 传到 Release，"
@@ -517,8 +528,8 @@ jobs:
   release:
     name: 附加到 Release（可选）
     needs: build
-    # 只在 tag 且仓库变量显式打开时传资产；默认 false，避免和现有发版流程抢同名文件。
-    if: startsWith(github.ref, 'refs/tags/v') && vars.S2A_UPLOAD_RELEASE == 'true'
+    # Release 发布触发的构建自动附回该 Release；手动在 tag 上跑只在仓库变量显式打开时传（避免手动试跑覆盖已发版附件）。
+    if: startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'release' || vars.S2A_UPLOAD_RELEASE == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
