@@ -1342,7 +1342,7 @@ static int tex_content_dirty(struct rp_tex *x, const tex_t *t) {
 static void vf_drop_of(const struct rp_tex *x);   // 按目标取视图的表里指着这份存储的项（定义在那张表后面）
 // 弱链接[replay]：nvn_gpu_tex_bc1_snapshot
 // 弱链接[replay]：nvn_gpu_tex_bc1_unwrap
-int nvn_gpu_tex_bc1_snapshot(nvn_gpu_cmd, nvn_gpu_tex, const void *, uint64_t, uint64_t, nvn_gpu_tex *) __attribute__((weak));
+int nvn_gpu_tex_bc1_snapshot(nvn_gpu_cmd, nvn_gpu_tex, const void *, uint64_t, uint64_t, nvn_gpu_tex *, uint64_t *) __attribute__((weak));
 int nvn_gpu_tex_bc1_unwrap(nvn_gpu_cmd, nvn_gpu_tex, nvn_gpu_tex *) __attribute__((weak));
 
 // 只换物理资源，保留逻辑串号和别名。旧视图走原有 pin 与后端在途引用保活。
@@ -1550,11 +1550,13 @@ static int upload_all(const tex_t *t, struct rp_tex *x, nvn_gpu_cmd c, int track
     if (candidate) {
         nvn_gpu_tex next = NULL;
         if (!tex_spare_node(x)) { rc = -2; goto done; }
-        int encoded = nvn_gpu_tex_bc1_snapshot(c, x->g, src, t->L.size, t->serial, &next);
+        uint64_t plain_bytes = 0;
+        int encoded = nvn_gpu_tex_bc1_snapshot(c, x->g, src, t->L.size, t->serial, &next, &plain_bytes);
         if (encoded < 0) { rc = -2; goto done; }
         if (next) tex_replace_storage(x, next);
         if (encoded > 0) {
             g_bc1_upload_sub = x->bc1_upload_sub = rp_sub_serial();
+            if (plain_bytes) up_bytes_add(gpu ? t->L.size : plain_bytes);
             goto done;
         }
         // 快照无法完整准备时，普通上传前确保仍使用原解码格式。

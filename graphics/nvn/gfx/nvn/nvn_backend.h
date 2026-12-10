@@ -242,7 +242,9 @@ void nvn_gpu_tex_info_get(nvn_gpu_tex t, nvn_gpu_tex_info *out);   // 实际尺�
 // 可选：整张 CPU 块线性快照上传时为已证不透明的 BC1 选宿主压缩存储。
 // 返回 1 = 已录完整上传，0 = 沿用普通上传，-1 = 失败（命令段报错）。
 // 替换存储时 *replacement 为新句柄，由回放更新视图和释放旧句柄。
-int nvn_gpu_tex_bc1_snapshot(nvn_gpu_cmd c, nvn_gpu_tex t, const void *bytes, uint64_t size, uint64_t serial, nvn_gpu_tex *replacement);
+// 复用快照录原普通存储时 *plain_bytes 为紧排字节数，供回放沿用普通上传统计；其余情况为 0。
+int nvn_gpu_tex_bc1_snapshot(nvn_gpu_cmd c, nvn_gpu_tex t, const void *bytes, uint64_t size, uint64_t serial,
+                             nvn_gpu_tex *replacement, uint64_t *plain_bytes);
 // 可选：从原始压缩影子重建普通解码存储，让后续写入 / 异格式拷贝沿用原行为。
 // 返回 1 = 重建已录，0 = 当前已是普通存储，-1 = 命令段失败。
 int nvn_gpu_tex_bc1_unwrap(nvn_gpu_cmd c, nvn_gpu_tex t, nvn_gpu_tex *replacement);

@@ -587,6 +587,7 @@ static void t_res_tex_window_gpu(void) {
 
 // 只替代物理存储选择，实际资源表、脏页核对、pin 与视图重建仍走回放入口。
 static unsigned g_bc1_snapshots;
+static int g_bc1_reuse_plain;
 static int fixture_bc1_replace(nvn_gpu_tex old, int opaque, nvn_gpu_tex *out) {
     nvn_gpu_tex_desc d = old->d;
     d.usage &= ~NVN_GPU_TEX_BC1_OPAQUE;
@@ -597,8 +598,9 @@ static int fixture_bc1_replace(nvn_gpu_tex old, int opaque, nvn_gpu_tex *out) {
 }
 
 int nvn_gpu_tex_bc1_snapshot(nvn_gpu_cmd c, nvn_gpu_tex tex, const void *bytes, uint64_t size,
-                            uint64_t serial, nvn_gpu_tex *out) {
+                            uint64_t serial, nvn_gpu_tex *out, uint64_t *plain_bytes) {
     *out = NULL;
+    *plain_bytes = 0;
     CHECK(c && serial == 9390 && tex->d.d.width == 4 && tex->d.d.height == 4 && tex->d.d.levels == 1);
     uint32_t words[2] = {0};
     nvn_texlayout layout;
@@ -607,6 +609,12 @@ int nvn_gpu_tex_bc1_snapshot(nvn_gpu_cmd c, nvn_gpu_tex tex, const void *bytes, 
     const uint32_t selectors = words[1] & (words[1] >> 1) & UINT32_C(0x55555555);
     const int opaque = (words[0] & 0xffff) > (words[0] >> 16) || !selectors;
     g_bc1_snapshots++;
+    if (g_bc1_reuse_plain && !opaque && !(tex->d.usage & NVN_GPU_TEX_BC1_OPAQUE)) {
+        const NVNcopyRegion r = {0, 0, 0, 4, 4, 1};
+        nvn_gpu_tex_upload(c, tex, 0, 0, &r, words, sizeof words, sizeof words);
+        *plain_bytes = sizeof words;
+        return 1;
+    }
     return fixture_bc1_replace(tex, opaque, out) < 0 ? -1 : 1;
 }
 
@@ -1053,6 +1061,47 @@ static void t_linear_in_render_pool(void) {
     pass_fresh();
 }
 
+static void t_res_bc1_plain_retry(void) {
+    res_fresh();
+    const uint32_t punch[] = {0xf80007e0, 0xc0000000};
+    tex_t t = mk_tex(9390, 0, NVN_FORMAT_RGBA_DXT1, 4, 4, 1, 0);
+    memset(t.mem, 0, t.L.size);
+    memcpy(t.mem, punch, sizeof punch);
+    g_caps_extra |= NVN_GPU_CAP_BC1_SNAPSHOT;
+    g_bc1_reuse_plain = 1;
+    unsigned snapshots = g_bc1_snapshots;
+    uint64_t expected_bytes = nvn_be_upload_bytes();
+    const unsigned failed = g_bc_failed_pre;
+
+    nvn_gpu_tex original = NULL;
+    for (unsigned i = 0; i < 2; i++) {
+        if (i == 1) g_caps_extra |= NVN_GPU_CAP_GPU_DESWIZZLE;
+        nvn_be_sub_begin();
+        const int up = g_nup;
+        nvn_gpu_tex tex = rp_tex_resolve(&t, &g_fake_cmd);
+        if (!i) original = tex;
+        CHECK(tex && tex == original && !(tex->d.usage & NVN_GPU_TEX_BC1_OPAQUE));
+        snapshots++;
+        CHECK(g_bc1_snapshots == snapshots && g_nup == up + 1);
+        CHECK(g_up[up].img == sizeof punch && !memcmp(g_up[up].first, punch, sizeof punch));
+        expected_bytes += i ? t.L.size : sizeof punch;
+        CHECK(nvn_be_upload_bytes() == expected_bytes);
+        if (!i) g_bc_fail_pre = 1;
+        nvn_be_sub_commit();
+        fake_complete(NVN_GPU_DONE_OK);
+    }
+    CHECK(g_bc_failed_pre == failed + 1);
+
+    // 没有写入且录制成功后，正常取用同一份存储，无重复上传。
+    nvn_be_sub_begin();
+    CHECK(rp_tex_resolve(&t, &g_fake_cmd) == original && g_bc1_snapshots == snapshots);
+    CHECK(nvn_be_upload_bytes() == expected_bytes);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    nvn_be_tex_release(&t);
+    g_bc1_reuse_plain = 0;
+    g_caps_extra &= ~(NVN_GPU_CAP_BC1_SNAPSHOT | NVN_GPU_CAP_GPU_DESWIZZLE);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && (!strcmp(argv[1], "--bc-byte-equal") || !strcmp(argv[1], "--bc-byte-equal-negative"))) {
         t_res_bc_byte_equal(!strcmp(argv[1], "--bc-byte-equal"));
@@ -1062,6 +1111,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--dirtylog-off")) g_flag_buf_dirtylog = 0;   // 整套以开关关再跑一遍：贴图核对走逐页退回路径
     if (argc > 1 && !strcmp(argv[1], "--gpu-window")) { t_res_tex_window_gpu(); return g_fail ? 1 : 0; }
     t_res_bc1_rebind();
+    t_res_bc1_plain_retry();
     if (argc > 1 && !strcmp(argv[1], "--bc1-rebind")) {
         printf("BC1 view rebind: %d checks, %d failures\n", g_checks, g_fail);
         return g_fail ? 1 : 0;

@@ -106,7 +106,7 @@ SIG(nvn_gpu_arena_fill_wait, uint64_t (*)(uint64_t));
 SIG(nvn_gpu_arena_fill_take, int (*)(uint64_t));
 SIG(nvn_gpu_tex_create, nvn_gpu_rc (*)(const nvn_gpu_tex_desc *, nvn_gpu_tex *, nvn_gpu_err *));
 SIG(nvn_gpu_tex_info_get, void (*)(nvn_gpu_tex, nvn_gpu_tex_info *));
-SIG(nvn_gpu_tex_bc1_snapshot, int (*)(nvn_gpu_cmd, nvn_gpu_tex, const void *, uint64_t, uint64_t, nvn_gpu_tex *));
+SIG(nvn_gpu_tex_bc1_snapshot, int (*)(nvn_gpu_cmd, nvn_gpu_tex, const void *, uint64_t, uint64_t, nvn_gpu_tex *, uint64_t *));
 SIG(nvn_gpu_tex_bc1_unwrap, int (*)(nvn_gpu_cmd, nvn_gpu_tex, nvn_gpu_tex *));
 SIG(nvn_gpu_cmd_record_ok, int (*)(nvn_gpu_cmd));
 SIG(nvn_gpu_tex_copy_storage, int (*)(nvn_gpu_cmd, nvn_gpu_tex, nvn_gpu_tex));

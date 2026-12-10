@@ -86,15 +86,39 @@ static int bc1_astc_image(const struct nvn_gpu_tex_s *t) {
     return t->bc_decoded && (t->format == VK_FORMAT_ASTC_4x4_UNORM_BLOCK || t->format == VK_FORMAT_ASTC_4x4_SRGB_BLOCK);
 }
 
-// 在宿主紧凑暂存快照上核准入。GPU 计算也标记这同一条件，供离线对拍。
+// GPU 编码器也标记这同一条件，供离线对拍。
+static int bc1_astc_block_opaque(uint32_t endpoints, uint32_t selectors) {
+    return (endpoints & 0xffffu) > (endpoints >> 16) ||
+           !((selectors & (selectors >> 1)) & 0x55555555u);
+}
+
 static int bc1_astc_opaque(const void *source, uint64_t bytes) {
     const uint8_t *data = source;
     for (uint64_t at = 0; at < bytes; at += 8) {
-        uint32_t endpoints, selectors;
-        memcpy(&endpoints, data + at, 4);
-        memcpy(&selectors, data + at + 4, 4);
-        if ((endpoints & 0xffffu) <= (endpoints >> 16) &&
-            ((selectors & (selectors >> 1)) & 0x55555555u)) return 0;
+        uint32_t block[2];
+        memcpy(block, data + at, sizeof block);
+        if (!bc1_astc_block_opaque(block[0], block[1])) return 0;
+    }
+    return 1;
+}
+
+// 从源抓一次块，核准同一份字节后写暂存。Mali 的映射暂存可能无 CPU 缓存，写后再读代价很高。
+static int bc_pack_slice(uint8_t *dst, const uint8_t *src, uint64_t packed_row,
+                         uint64_t rows, uint64_t row_bytes, int verify_opaque) {
+    if (!verify_opaque) {
+        for (uint64_t y = 0; y < rows; y++)
+            memcpy(dst + y * packed_row, src + y * row_bytes, (size_t)packed_row);
+        return 1;
+    }
+    for (uint64_t y = 0; y < rows; y++) {
+        const uint8_t *row = src + y * row_bytes;
+        uint8_t *packed = dst + y * packed_row;
+        for (uint64_t at = 0; at < packed_row; at += 8) {
+            uint32_t block[2];
+            memcpy(block, row + at, sizeof block);
+            if (!bc1_astc_block_opaque(block[0], block[1])) return 0;
+            memcpy(packed + at, block, sizeof block);
+        }
     }
     return 1;
 }
