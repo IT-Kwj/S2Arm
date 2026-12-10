@@ -17609,8 +17609,11 @@ static int state_op(uint32_t op, const void *a, uint32_t size) {
             break;
         }
         case OP_BIND_VATTR: {   // formats as the vertex fetch reads them (nvn_vattr_fmt_canon: RGBX → RGB), compared after that so a rebind of the same state stays clean
-            const p_bind_vattr *b = a; va_st at[16]; memcpy(at, b->st, 4 * b->n); for (int i = 0; i < b->n; i++) at[i].fmt = nvn_vattr_fmt_canon(at[i].fmt);
-            if (S.nattr != b->n || memcmp(S.attr, at, 4 * b->n)) { memcpy(S.attr, at, 4 * b->n); S.nattr = b->n; g_pso_dirty = 1; } break; }
+            const p_bind_vattr *b = a; va_st at[16];
+            const int n = b->n > 16 ? 16 : b->n;   // Metal 的顶点属性上限是 16（NVN2 的 32 条只有 Vulkan 安卓侧接）
+            if (b->n > 16) { static int once; if (!once++) MLOG("【红】 BindVertexAttribState n=%d：Metal 上限 16，后 %d 条属性不生效", b->n, b->n - 16); }
+            memcpy(at, b->st, 4 * n); for (int i = 0; i < n; i++) at[i].fmt = nvn_vattr_fmt_canon(at[i].fmt);
+            if (S.nattr != n || memcmp(S.attr, at, 4 * n)) { memcpy(S.attr, at, 4 * n); S.nattr = n; g_pso_dirty = 1; } break; }
         case OP_BIND_VSTREAM: { const p_bind_vstream *b = a; if (S.nstream != b->n || memcmp(S.stream, b->st, 8 * b->n)) { memcpy(S.stream, b->st, 8 * b->n); S.nstream = b->n; g_pso_dirty = 1; } break; }
         case OP_BIND_VBUF: { p_bind_vbuf t; const p_bind_vbuf *b = bind_vbuf_rec(a, size, &t); memcpy(&S.vbuf[b->first], b->r, sizeof *b->r * b->n); break; }
         case OP_BIND_UBO: { p_bind_buf bt; const p_bind_buf *b = bb_fresh(a, &bt); if (b->stage < 6 && b->index < 16 && memcmp(&S.ubo[b->stage][b->index], b, sizeof *b)) { S.ubo[b->stage][b->index] = *b; g_args_ubo[b->stage] = 1; } break; }

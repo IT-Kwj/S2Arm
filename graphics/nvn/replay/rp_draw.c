@@ -539,7 +539,7 @@ static rp_pfail_sig rp_pfail_sig_of(const nvn_gpu_pipe_desc *d) {
     rp_pfail_sig s; memset(&s, 0, sizeof s);
     for (int i = 0; i < 5; i++) if (d->st[i].sh) s.stages |= (uint8_t)(1u << i);
     for (int i = 0; i < 8; i++) if (d->cfmt[i]) s.ncolor++;
-    for (int i = 0; i < 16; i++) if (d->attr[i].fmt) s.nattr++;
+    for (int i = 0; i < NVN_VATTR_MAX; i++) if (d->attr[i].fmt) s.nattr++;
     s.depth = (uint8_t)(d->dfmt || d->sfmt); s.tf = (uint8_t)(rp_S.tf_on != 0); s.prim = d->prim; s.samples = d->samples;
     return s;
 }
@@ -2382,8 +2382,8 @@ static int dt_step_ix(int step) { switch (step) { case RP_PERF_D_PROG: return 1;
 #define DT(step) do { if (tm_) { uint64_t n_ = dt_now(); rp_perf_add(step, n_ - dt_); dt_ = n_; t_dt_last = n_; t_dt_step = dt_step_ix(step); } } while (0)
 struct rp_vertex_decode {
     uint32_t mask;
-    uint8_t stream[16];
-    nvn_gpu_slice slice[16];
+    uint8_t stream[NVN_VATTR_MAX];
+    nvn_gpu_slice slice[NVN_VATTR_MAX];
 };
 
 struct rp_vertex_range { uint64_t first, last; };
@@ -2562,7 +2562,7 @@ static uint32_t prim_shape(uint32_t prim, int gs, int ind, int restart, int *qua
 // *streams 并上着色器读的有格式属性用到的流，*zattr = 要补零的属性。返回补零属性绑的流；-1 = 不用补；-2 = 没有空流
 static int zero_attr_stream(const struct rp_state *S, const struct rp_prog *pg, uint32_t *streams, uint32_t *zattr) {
     uint32_t zused = 0; int zstream = -1;
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < NVN_VATTR_MAX; i++) {
         const int has = i < S->nattr && S->attr[i].fmt;
         if (has) zused |= 1u << S->attr[i].stream;   // 有格式的属性都会在后端占一条绑定（不论着色器读不读）
         if (pg->attr_mask >> i & 1) { if (has) *streams |= 1u << S->attr[i].stream; else *zattr |= 1u << i; }
@@ -2577,8 +2577,8 @@ static uint32_t cpu_decode_streams(const struct rp_state *S, const struct rp_pro
     d->mask = 0;
     if (!nvn_vattr_must_cpu_decode) return 0;
     uint32_t used = zstream >= 0 ? 1u << zstream : 0;
-    for (int i = 0; i < 16 && i < S->nattr; i++) if (S->attr[i].fmt && S->attr[i].stream < 16) used |= 1u << S->attr[i].stream;
-    for (int i = 0; i < 16 && i < S->nattr; i++) {
+    for (int i = 0; i < NVN_VATTR_MAX && i < S->nattr; i++) if (S->attr[i].fmt && S->attr[i].stream < 16) used |= 1u << S->attr[i].stream;
+    for (int i = 0; i < NVN_VATTR_MAX && i < S->nattr; i++) {
         if (!(pg->attr_mask >> i & 1) || !S->attr[i].fmt || !nvn_vattr_must_cpu_decode(S->attr[i].fmt)) continue;
         int st = 0; while (st < 16 && (used >> st & 1)) st++;
         if (st == 16) return UINT32_MAX;
@@ -2653,7 +2653,7 @@ static nvn_gpu_pipe_desc replay_pipe_desc(const struct rp_state *S, const struct
     // 参考 BOTWRecompAndroid #483「管线键不再烘入全部顶点属性」，在用管线降 35%），不读的属性格式在本设备没映射时还会让整条管线建失败。
     uint32_t pstreams = 0;
     // CPU 解码的属性（decoded，S2Arm：设备不支持的顶点格式在 CPU 上换成 RGBA32F 合成流）：管线里按合成流的 RGBA32F 声明；decoded 为空 = 没有
-    for (int i = 0; i < S->nattr && i < 16; i++) if (pg->attr_mask >> i & 1) {
+    for (int i = 0; i < S->nattr && i < NVN_VATTR_MAX; i++) if (pg->attr_mask >> i & 1) {
         const va_st *attr = &S->attr[i];
         if (decoded && (decoded->mask >> i & 1)) {
             const uint32_t stream = decoded->stream[i];
@@ -2667,7 +2667,7 @@ static nvn_gpu_pipe_desc replay_pipe_desc(const struct rp_state *S, const struct
     }
     for (int i = 0; i < S->nstream && i < 16; i++) if (pstreams >> i & 1) pd.stream[i] = S->stream[i];
     if (zattr) {
-        for (int i = 0; i < 16; i++) if (zattr >> i & 1) { pd.attr[i].fmt = NVN_FORMAT_RGBA32F; pd.attr[i].offset = 0; pd.attr[i].stream = (uint32_t)zstream; }
+        for (int i = 0; i < NVN_VATTR_MAX; i++) if (zattr >> i & 1) { pd.attr[i].fmt = NVN_FORMAT_RGBA32F; pd.attr[i].offset = 0; pd.attr[i].stream = (uint32_t)zstream; }
         pd.stream[zstream].stride = 0; pd.stream[zstream].divisor = 0;
     }
     pd.ds = S->ds; pd.poly = S->poly; diag_eq2le(&pd.ds); pd.rast_discard = (uint8_t)(S->rast_discard != 0);
@@ -2874,7 +2874,7 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
     struct rp_vertex_decode decoded;
     decoded.mask = 0;
     nvn_gpu_slice index_snapshot = {0};
-    for (int i = 0; i < 16 && i < rp_S.nattr; i++)
+    for (int i = 0; i < NVN_VATTR_MAX && i < rp_S.nattr; i++)
         if ((g_prog->attr_mask >> i & 1) && rp_S.attr[i].fmt && rp_S.attr[i].stream >= 16) { skip("vertex_stream_invalid", rec); return; }
     uint32_t zattr = 0; const int zstream = zero_attr_stream(&rp_S, g_prog, &streams, &zattr);
     if (zstream == -2) { skip("zero_attr_no_free_stream", rec); return; }
@@ -2883,7 +2883,7 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
     if (cpu_attrs == UINT32_MAX) { skip("vertex_cpu_decode_no_free_stream", rec); return; }
     if (cpu_attrs) {
         streams = 0;   // 原始流只取不走 CPU 解码的属性用到的
-        for (int i = 0; i < 16 && i < rp_S.nattr; i++)
+        for (int i = 0; i < NVN_VATTR_MAX && i < rp_S.nattr; i++)
             if ((g_prog->attr_mask >> i & 1) && rp_S.attr[i].fmt && !(cpu_attrs >> i & 1)) streams |= 1u << rp_S.attr[i].stream;
         if (ind || mcnt) { skip("vertex_cpu_decode_indirect", rec); return; }
         const int32_t instances = di ? di->instances : dr->instances;
@@ -2903,7 +2903,7 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
         } else {
             vertices = (struct rp_vertex_range){(uint32_t)dr->first, (uint64_t)(uint32_t)dr->first + count - 1};
         }
-        for (int i = 0; i < 16; i++) if (cpu_attrs >> i & 1)
+        for (int i = 0; i < NVN_VATTR_MAX; i++) if (cpu_attrs >> i & 1)
             if (!vertex_decode(c, vertices, (uint32_t)first_instance, instances ? (uint32_t)instances : 1,
                                &rp_S.attr[i], &decoded.slice[i], rec)) return;
     }
@@ -3585,7 +3585,7 @@ afbc_draw_rebind:;
                 name = logic_name;
             }
             if (r.code == NVN_GPU_E_UNSUPPORTED && name != logic_name) {   // #977：实例除数大于 1，设备没有除数扩展 / 超上限
-                for (int i = 0; i < 16; i++)
+                for (int i = 0; i < NVN_VATTR_MAX; i++)
                     if (pd.attr[i].fmt && pd.attr[i].stream < 16 && pd.stream[pd.attr[i].stream].divisor > 1) { name = "vertex_divisor_gt1"; break; }
             }
             const uint64_t un = nvn_unimpl("gpu", name, rec);
@@ -3631,7 +3631,7 @@ afbc_draw_rebind:;
         g_sm.sent |= 1u << i; g_sm.sent_vb[i] = vb_buf[i]; g_sm.sent_vo[i] = vb_off[i];
         nvn_gpu_set_vbuf(c, (uint32_t)i, vb_buf[i], vb_off[i]);
     }
-    for (int i = 0; i < 16 && decoded.mask; i++) if (decoded.mask >> i & 1) {
+    for (int i = 0; i < NVN_VATTR_MAX && decoded.mask; i++) if (decoded.mask >> i & 1) {
         g_sm.sent &= ~(1u << decoded.stream[i]);   // CPU 解码的合成流：不进「已发」登记（同零属性流）
         nvn_gpu_set_vbuf(c, decoded.stream[i], decoded.slice[i].buf, decoded.slice[i].off);
     }

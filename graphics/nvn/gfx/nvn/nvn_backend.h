@@ -347,7 +347,7 @@ typedef struct {
     uint8_t prim_restart;            // NVN 条带重启；重启值 = 索引类型的最大值（u8 0xFF / u16 0xFFFF / u32 0xFFFFFFFF）
     uint8_t _rsv_prim[3];
     blend_st blend[8]; color_st color; chmask_st chmask; ms_st ms;
-    va_st attr[16]; vs_st stream[16];
+    va_st attr[NVN_VATTR_MAX]; vs_st stream[16];
     /* 定稿 #4：静态状态一直带在 desc 里；只在实际启用了对应动态能力（CAP_DYN_DEPTH_STENCIL / CAP_DYN_RASTER）时后端才从自己的键里省略。
        不把变体查找推迟到 draw（预测预编要看得到这些状态）。没有对应能力时 dyn 里的同名字段必须与这里相同，否则粘滞 NVN_GPU_E_ARG。 */
     ds_st ds; poly_st poly;

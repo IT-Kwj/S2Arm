@@ -45,7 +45,7 @@ int nvk_prog_warm_remap(const uint8_t old_id[32], uint8_t new_id[32]) __attribut
 // ---- 文件格式 ----
 // 头 32 字节：magic(8) + 格式版本 + 描述版本（=紧凑配方字节数）+ 条目大小 + 条数 + FNV-1a 整份校验。
 // 条目 388 字节：程序身份(32) + 紧凑配方(NVK_PW_DESC_BYTES) + uses(4)。任一项不符整份拒绝。
-#define NVK_PW_FORMAT 3u   // 3: bit 1 of the last recipe byte distinguishes the late-depth fragment stage.
+#define NVK_PW_FORMAT 4u   // 3: bit 1 of the last recipe byte distinguishes the late-depth fragment stage; 4: 32 vertex-attribute slots.
 #define NVK_PW_ENTRY (32 + NVK_PW_DESC_BYTES + 4)
 #define NVK_PW_HDR 32
 #define NVK_PW_MAX_HARD 8192          // 内存上限：8192 × 400 B ≈ 3.2 MiB
@@ -60,7 +60,7 @@ static const char k_magic[8] = {'S', '2', 'A', 'P', 'W', '1', 0, 0};
 _Static_assert(sizeof(blend_st) == 8 && sizeof(ds_st) == 8 && sizeof(poly_st) == 4 && sizeof(va_st) == 4 &&
                sizeof(vs_st) == 8 && sizeof(color_st) == 4 && sizeof(chmask_st) == 4 && sizeof(ms_st) == 10,
                "NVN 状态记录字节宽变了：nvk_pw_desc_write / pw_desc_read 与 NVK_PW_DESC_BYTES 要同批改");
-#define NVK_PW_DESC_SUM (1u + 8u * 4u + 12u + 8u + 8u + 1u + 8u * 8u + 4u + 4u + 10u + 16u * 4u + 16u * 8u + 8u + 4u + 4u)
+#define NVK_PW_DESC_SUM (1u + 8u * 4u + 12u + 8u + 8u + 1u + 8u * 8u + 4u + 4u + 10u + 32u * 4u + 16u * 8u + 8u + 4u + 4u)
 _Static_assert(NVK_PW_DESC_SUM == NVK_PW_DESC_BYTES, "紧凑配方的字段长度与 NVK_PW_DESC_BYTES 不一致");
 
 // ---- 状态。全部字段受 g.mu 保护；只有这一把锁 ----
@@ -163,7 +163,7 @@ static void pw_desc_write(const nvn_gpu_pipe_desc *d, uint8_t *o) {
     pw_put32(o, &at, (uint32_t)d->color.blend_en | (uint32_t)d->color.logic_op << 8 | (uint32_t)d->color.alpha_func << 12);
     pw_put32(o, &at, d->chmask.mask);
     { const uint8_t *m = &d->ms.enable; for (int i = 0; i < 10; i++) o[at++] = m[i]; }
-    for (int i = 0; i < 16; i++)
+    for (int i = 0; i < NVN_VATTR_MAX; i++)
         pw_put32(o, &at, (uint32_t)d->attr[i].fmt | (uint32_t)d->attr[i].offset << 8 | (uint32_t)d->attr[i].stream << 27);
     for (int i = 0; i < 16; i++) { pw_put32(o, &at, d->stream[i].stride); pw_put32(o, &at, d->stream[i].divisor); }
     { const ds_st *s = &d->ds;
@@ -214,7 +214,7 @@ static int pw_desc_read(const uint8_t *b, uint32_t bytes, nvn_gpu_pipe_desc *d) 
       d->color.blend_en = v & 0xffu; d->color.logic_op = (v >> 8) & 0xfu; d->color.alpha_func = (v >> 12) & 0xfu; }
     d->chmask.mask = pw_get32(b, &at);
     { uint8_t *m = &d->ms.enable; for (int i = 0; i < 10; i++) m[i] = b[at++]; }
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < NVN_VATTR_MAX; i++) {
         uint32_t v = pw_get32(b, &at);
         d->attr[i].fmt = v & 0xffu;
         d->attr[i].offset = (v >> 8) & 0x7ffffu;
@@ -395,7 +395,7 @@ static void pw_dg_ev_add(uint64_t h) {
 }
 
 // 紧凑配方字节偏移 → 字段名（布局 = pw_desc_write 的写入顺序）。
-_Static_assert(NVK_PW_DESC_BYTES == 352, "诊断的字段名表按 352 字节布局写：pw_desc_write 改了布局，要同批改 pw_dg_field");
+_Static_assert(NVK_PW_DESC_BYTES == 416, "诊断的字段名表按 416 字节布局写：pw_desc_write 改了布局，要同批改 pw_dg_field");
 static void pw_dg_field(uint32_t off, char *out, size_t n) {
     static const char *const ms_f[10] = {"enable", "samples", "a2c", "a2c_dither", "raster_samples",
                                          "cov_mod", "cov2color_en", "cov2color_out", "sl_en", "sl_grid"};
@@ -412,14 +412,14 @@ static void pw_dg_field(uint32_t off, char *out, size_t n) {
     else if (off < 130) snprintf(out, n, "color");
     else if (off < 134) snprintf(out, n, "chmask");
     else if (off < 144) snprintf(out, n, "ms.%s", ms_f[off - 134]);
-    else if (off < 208) snprintf(out, n, "attr[%u]", (unsigned)((off - 144) / 4));
-    else if (off < 336) snprintf(out, n, "stream[%u].%s", (unsigned)((off - 208) / 8), ((off - 208) % 8) < 4 ? "stride" : "divisor");
-    else if (off < 344) snprintf(out, n, "ds");
-    else if (off < 348) snprintf(out, n, "poly");
-    else if (off == 348) snprintf(out, n, "rast_discard");
-    else if (off == 349) snprintf(out, n, "clip_neg1");
-    else if (off == 350) snprintf(out, n, "origin_ll");
-    else if (off == 351) snprintf(out, n, "depth_clamp/late_depth");
+    else if (off < 272) snprintf(out, n, "attr[%u]", (unsigned)((off - 144) / 4));
+    else if (off < 400) snprintf(out, n, "stream[%u].%s", (unsigned)((off - 272) / 8), ((off - 272) % 8) < 4 ? "stride" : "divisor");
+    else if (off < 408) snprintf(out, n, "ds");
+    else if (off < 412) snprintf(out, n, "poly");
+    else if (off == 412) snprintf(out, n, "rast_discard");
+    else if (off == 413) snprintf(out, n, "clip_neg1");
+    else if (off == 414) snprintf(out, n, "origin_ll");
+    else if (off == 415) snprintf(out, n, "depth_clamp/late_depth");
     else snprintf(out, n, "?");
 }
 
