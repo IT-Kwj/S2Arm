@@ -1024,8 +1024,8 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         // 位置只认 main0 的级间接口（DshCompiler UserLocs：片元 main0_in / 顶点 main0_out，同宿主建管线时核对的那份）；全文正则会把深度 / 变换反馈等别的入口里的 user(locn) 也算进来
         //   （第二次真包实测：顶点别处出现 locn1 被当成「已写」，运行时缺 0x2 的 96 对掩码不够）
         static uint Bits(List<object> ls) { uint b = 0; foreach (var o in ls ?? new()) { long l = Convert.ToInt64(o); if (l >= 0 && l < 32) b |= 1u << (int)l; } return b; }
-        foreach (var (k, st) in stage)
-            if (st == "ps" && MAC.Text(k + "_b.metal") is { } t) union |= Bits(DshCompiler.UserLocs(t, "ps"));
+        // 并行读（12-09：原先单线程逐支读回片元源码跑 UserLocs，上万支整段串行）；按位或与次序无关
+        Parallel.ForEach(stage.Where(x => x.Value == "ps").Select(x => x.Key), k => { if (MAC.Text(k + "_b.metal") is { } t) { uint b = Bits(DshCompiler.UserLocs(t, "ps")); if (b != 0) Interlocked.Or(ref union, b); } });
         var vs = stage.Where(x => x.Value == "vs").Select(x => x.Key).Where(k => MAC.Has(k + "_b.metal")).ToList();
         Count("vp vertex shaders", vs.Count);
         if (union == 0) return;
