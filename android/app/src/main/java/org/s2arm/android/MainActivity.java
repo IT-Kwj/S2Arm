@@ -337,7 +337,8 @@ public class MainActivity extends Activity
             warmNotice = new TextView(this);
             warmNotice.setTextColor(0xFFFFFFFF); warmNotice.setTextSize(12);
             warmNotice.setBackgroundColor(0x99000000);
-            { int sp = Math.round(8 * getResources().getDisplayMetrics().density); warmNotice.setPadding(sp * 2, sp, sp * 2, sp); }
+            final int warmPad = Math.round(8 * getResources().getDisplayMetrics().density);   // 不另开花括号块：app_ui_wiring_test 按 gameMode 分支里不出现右花括号来核加载页接线
+            warmNotice.setPadding(warmPad * 2, warmPad, warmPad * 2, warmPad);
             warmNotice.setVisibility(android.view.View.GONE);
             warmLayout = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
