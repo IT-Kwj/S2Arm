@@ -64,20 +64,22 @@ class SwitchTests(unittest.TestCase):
 
 class BannerTests(unittest.TestCase):
     def test_build_passes_library_banner(self):
-        # 游戏库这款文件夹里有商店横图 → 交给安卓出包（S2A_ANDROID_BANNER）；没有就不交
+        # 出包向游戏库要这款的横图（library.banner_for_export：缺了先等 / 补抓，#2913）：给了路径就交给安卓出包（S2A_ANDROID_BANNER），没有就不交
+        import library
         with tempfile.TemporaryDirectory() as tmp:
             banner = Path(tmp) / "banner.jpg"
             c = mock.Mock(engine=Path(tmp), r={"gameId": "0100000000ABCDEF"}, library=Path(tmp), **job_attrs(self))
             c.catalog.return_value = {"games": []}
-            seen = []
+            seen, asked = [], []
+            answers = iter([None, banner])
             fake = mock.Mock(build=lambda c, extra_env=None, on_line=None: seen.append(dict(extra_env)) or {})
             with mock.patch.dict(os.environ, {"S2A_ANDROID_EXPORT": "1"}), \
                     mock.patch.dict(sys.modules, {"pack.targets.android": mock.Mock(adapter=fake), "pack.targets.android.adapter": fake}), \
                     mock.patch.object(android_export, "engine_dir", return_value=None), \
-                    mock.patch.object(android_export.layout, "path", return_value=banner):
+                    mock.patch.object(library, "banner_for_export", lambda c_, gid: asked.append((c_, gid)) or next(answers)):
                 android_export.build_job(c)
-                banner.write_bytes(b"jpg")
                 android_export.build_job(c)
+            self.assertEqual(asked, [(c, "0100000000ABCDEF")] * 2)
             self.assertNotIn("S2A_ANDROID_BANNER", seen[0])
             self.assertEqual(seen[1]["S2A_ANDROID_BANNER"], str(banner))
 
