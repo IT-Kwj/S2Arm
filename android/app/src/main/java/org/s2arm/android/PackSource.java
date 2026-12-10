@@ -193,16 +193,54 @@ final class PackSource implements OnDevicePack.Source, AutoCloseable {
     }
 
     /**
+     * .nup 先复制成应用私有目录里的真实文件：guest 里的 nx_unpack（.NET）经 fd 软链打开时 CanSeek=false（实测），
+     * 随机读不了；真实文件没有这个问题。复制落在 run 目录的 src/，出包结束随 run 目录一起删。
+     */
+    @Override public void stageNup(File srcDir, OnDevicePack.Listener listener) throws IOException {
+        List<Doc> nups = new ArrayList<>();
+        for (Doc d : scan.games) if (isNup(d.rel)) nups.add(d);
+        if (nups.isEmpty()) return;
+        if (!srcDir.isDirectory() && !srcDir.mkdirs()) throw new OnDevicePack.Failure("建不出出包暂存目录：" + srcDir);
+        java.util.Set<String> used = new java.util.HashSet<>();
+        for (Doc d : nups) {
+            String base = d.rel.substring(d.rel.lastIndexOf('/') + 1);
+            String name = base;
+            for (int n = 2; used.contains(name); n++) name = n + "-" + base;
+            used.add(name);
+            File to = new File(srcDir, name);
+            listener.line(String.format(Locale.ROOT, "[复制] %s → 应用私有目录（%.1f GB，出包结束后自动删除）", d.rel, d.size / 1e9));
+            long done = 0, next = 512L << 20;
+            try (InputStream in = resolver.openInputStream(d.uri); OutputStream out = Files.newOutputStream(to.toPath())) {
+                byte[] buf = new byte[8 << 20];
+                for (int got; (got = in.read(buf)) > 0; ) {
+                    out.write(buf, 0, got);
+                    done += got;
+                    if (done >= next) { listener.line(String.format(Locale.ROOT, "  [复制] %.1f / %.1f GB", done / 1e9, d.size / 1e9)); next += 512L << 20; }
+                }
+            } catch (IOException e) {
+                throw new OnDevicePack.Failure("复制 " + d.rel + " 失败：" + e.getMessage(), e);
+            }
+            if (d.size > 0 && done != d.size) throw new OnDevicePack.Failure("复制 " + d.rel + " 不完整：" + done + " / " + d.size + " 字节");
+            listener.line(String.format(Locale.ROOT, "[复制] 完成：%s（%.1f GB）", name, done / 1e9));
+        }
+    }
+
+    @Override public long copyBytes() { long n = 0; for (Doc d : scan.games) if (isNup(d.rel)) n += d.size; return n; }
+
+    /**
      * 打开全部原件、起本地 socket 等 guest 的 fd_exec.py 连上：发一行 JSON（相对路径表，顺序同描述符）+ SCM_RIGHTS。
      * 只接一个连接；发完就关掉本进程这边的描述符（guest 收到的是各自的副本）。
      */
     @Override public String serve() throws IOException {
         if (scan.games.isEmpty()) throw new OnDevicePack.Failure("游戏目录里没有 .nsp / .xci / .nsz / .xcz / .nup");
         if (scan.games.size() > MAX_FILES) throw new OnDevicePack.Failure("游戏目录里的原件超过 " + MAX_FILES + " 份，请只放这一款的本体、更新和 DLC");
-        FileDescriptor[] fds = new FileDescriptor[scan.games.size()];
+        // .nup 已由 stageNup 复制成 src/ 里的真实文件，不再走描述符
+        List<Doc> sent = new ArrayList<>();
+        for (Doc d : scan.games) if (!isNup(d.rel)) sent.add(d);
+        FileDescriptor[] fds = new FileDescriptor[sent.size()];
         StringBuilder json = new StringBuilder("[");
         for (int i = 0; i < fds.length; i++) {
-            Doc d = scan.games.get(i);
+            Doc d = sent.get(i);
             ParcelFileDescriptor pfd;
             try {
                 pfd = resolver.openFileDescriptor(d.uri, "r");

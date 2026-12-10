@@ -84,6 +84,11 @@ final class OnDevicePack {
         File keys(File dir) throws IOException;
         /** 打开全部原件、开始等 guest 的 fd_exec.py 来取 → 本地抽象 socket 名。 */
         String serve() throws IOException;
+        /** .nup 容器先复制进 srcDir（真实文件，nx_unpack 才能随机读）：描述符通道对 .NET 不可 seek（2026-12-10 实测）。
+         *  srcDir 在本次 run 目录里，出包结束（成功 / 失败 / 取消）随 run 目录一起删。其它原件不复制。 */
+        default void stageNup(File srcDir, Listener listener) throws IOException { }
+        /** stageNup 会复制的字节数（估峰值用；没实现的来源不复制，为 0）。 */
+        default long copyBytes() { return 0; }
     }
 
     /** 进度：步骤（{@link Step}）、百分比（-1 = 不知道）、逐行输出。 */
@@ -206,6 +211,26 @@ final class OnDevicePack {
         return what + "失败（退出码 " + run.code + "）" + (tail.isEmpty() ? "" : "：" + String.join(" / ", tail.subList(from, tail.size())));
     }
 
+    /** 本次出包的完整日志：files/pack-out/last.log（run 目录失败会被删，这份留着，支持远程排错）。 */
+    static File packLogFile(File out) { return new File(out.getParentFile(), "last.log"); }
+
+    /** 日志同时转给界面与文件（逐行追加；文件写失败不影响出包）。 */
+    static Listener tee(final Listener listener, final File log) {
+        try { Files.write(log.toPath(), new byte[0]); } catch (java.io.IOException ignored) { }   // 每次出包从头记
+        return new Listener() {
+            @Override public void step(Step step, int percent) { listener.step(step, percent); }
+            @Override public void line(String text) {
+                listener.line(text);
+                byte[] body = text.getBytes(StandardCharsets.UTF_8);
+                byte[] line = java.util.Arrays.copyOf(body, body.length + 1);
+                line[body.length] = (byte) 10;
+                try {
+                    Files.write(log.toPath(), line, StandardOpenOption.APPEND);
+                } catch (java.io.IOException ignored) { }
+            }
+        };
+    }
+
     /** 留最后 n 行的收集器（报原因用），同时转给 listener。 */
     static final class Tail implements Lines {
         final List<String> lines = new ArrayList<>();
@@ -305,10 +330,13 @@ final class OnDevicePack {
             throws IOException, InterruptedException {
         File keys = source.keys(new File(out, "keys"));
         for (String g : source.games()) listener.line("[原件] " + g);
-        listener.line(String.format(Locale.ROOT, "[空间] 原件 %.1f GB，预计峰值 %.1f GB（含原件）",
-            source.gameBytes() / 1e9, peakBytes(source.gameBytes()) / 1e9));
+        listener.line(String.format(Locale.ROOT, "[空间] 原件 %.1f GB，预计峰值 %.1f GB（含原件%s）",
+            source.gameBytes() / 1e9, (peakBytes(source.gameBytes()) + source.copyBytes()) / 1e9,
+            source.copyBytes() > 0 ? String.format(Locale.ROOT, "与 %.1f GB 暂存副本", source.copyBytes() / 1e9) : ""));
         listener.step(Step.PACK, -1);
-        Tail tail = new Tail(listener, 40);
+        Listener sink = tee(listener, packLogFile(out));
+        source.stageNup(new File(out, "src"), sink);   // .nup 复制进 run 目录（出包结束随之删除）
+        Tail tail = new Tail(sink, 40);
         Run run = guest.run(p.python().getPath(), oneclickArgs(p, source.serve(), new File(out, "src"), keys, new File(out, "oneclick"), events, staging), tail);
         if (run.code != 0 || run.failure != null || run.cancelled) throw new Failure(reason("出包", run, tail.snapshot()));
         Map<String, Object> result = result(events);
@@ -320,7 +348,7 @@ final class OnDevicePack {
         Object gameName = result.get("name");
         String name = gameName instanceof String ? (String) gameName : "";
         listener.step(Step.ASSEMBLE, -1);
-        Tail tail2 = new Tail(listener, 40);
+        Tail tail2 = new Tail(sink, 40);
         Run assemble = guest.run(p.python().getPath(), twoPieceArgs(p, program, packDir, gameImg, staging, name), tail2);
         if (assemble.code != 0 || assemble.failure != null || assemble.cancelled) throw new Failure(reason("打两件套", assemble, tail2.snapshot()));
         Map<String, Object> done = null;
