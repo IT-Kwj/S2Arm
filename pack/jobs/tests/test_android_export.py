@@ -10,6 +10,7 @@ from pathlib import Path
 import struct
 import sys
 import tarfile
+import shutil
 import tempfile
 import threading
 import types
@@ -530,18 +531,6 @@ class PushTests(unittest.TestCase):
         with mock.patch.object(android_export.subprocess, "run", side_effect=self.fake_run):
             android_export.push_to_phone("adb", "SER1", Path("/lib/G/名字.s2arm"), Path("/lib/G/名字.img"), Path("/lib/G"))
 
-    def test_success_pushes_img_then_s2arm_then_starts_app(self):
-        self.answers["pm"] = (0, "package:/data/app/org.s2arm.android/base.apk\n")
-        self.push()
-        inbox = "/sdcard/Android/media/org.s2arm.android/放这里导入"
-        self.assertEqual(self.calls, [
-            ["shell", "pm", "path", "org.s2arm.android"],
-            ["shell", "mkdir", "-p", inbox],
-            ["push", "/lib/G/名字.img", inbox + "/名字.img"],
-            ["push", "/lib/G/名字.s2arm", inbox + "/名字.s2arm"],
-            ["shell", "monkey", "-p", "org.s2arm.android", "-c", "android.intent.category.LAUNCHER", "1"]])
-        self.assertFalse(any(c[0] == "install" for c in self.calls))   # 不再 adb install 每款 APK
-
     def test_app_missing_pushes_nothing(self):
         self.answers["pm"] = (1, "")
         with self.assertRaises(android_export.Failure) as raised:
@@ -550,14 +539,172 @@ class PushTests(unittest.TestCase):
         self.assertEqual(raised.exception.facts, dict(reason="app_missing", serial="SER1", s2arm="/lib/G/名字.s2arm", img="/lib/G/名字.img", folder="/lib/G"))
         self.assertEqual(len(self.calls), 1)   # 只查了 pm path：不推、不拉起
 
-    def test_push_failure_reason_and_facts(self):
-        self.answers["pm"] = (0, "package:/x\n")
-        self.answers["push"] = (1, "adb: error: failed to copy: No space left on device")
+
+class ResumablePushTests(unittest.TestCase):
+    """#2909：大文件推送断了从手机上已写到的字节续，不整份重来；写完之前导入文件夹里只有隐藏的 .part，App 看不到半截。
+    假 adb = 内存里的手机文件系统：shell 认 pm / mkdir / stat / tail|sha256sum / rm / mv / monkey，exec-in 认「cat >> 路径」。
+    期望值全按本地字节直接算（最终文件 == 本地字节、累计送出字节数），不复述实现。"""
+    INBOX = "/sdcard/Android/media/org.s2arm.android/放这里导入"
+
+    def setUp(self):
+        import hashlib, tempfile
+        self.hashlib = hashlib
+        self.tmp = Path(tempfile.mkdtemp(prefix="push2909-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.img = self.tmp / "名字.img"
+        self.s2arm = self.tmp / "名字.s2arm"
+        self.img.write_bytes(bytes((i * 7 + 3) % 251 for i in range(3_000_000)))
+        self.s2arm.write_bytes(bytes((i * 11 + 5) % 241 for i in range(700_000)))
+        self.fs = {}             # 手机路径 → bytearray
+        self.sent = 0            # exec-in 累计收到的字节
+        self.drops = []          # 每次 exec-in：收满这么多字节后断开（None = 不断）；用完照常
+        self.final_seen_early = []
+        self.cut_text = "adb: error: 65544-byte write failed: Undefined error: 0"
+        self.calls = []
+        self.chunk = mock.patch.object(android_export, "PUSH_CHUNK", 1 << 20)
+        self.chunk.start(); self.addCleanup(self.chunk.stop)
+        self.nap = mock.patch.object(android_export.time, "sleep")
+        self.nap.start(); self.addCleanup(self.nap.stop)
+
+    def part_name(self, local):
+        st = local.stat()
+        return f"{self.INBOX}/.{local.name}.{st.st_size}-{int(st.st_mtime)}.part"
+
+    def fake_run(self, cmd, **kw):
+        import shlex
+        cmd = [str(x) for x in cmd]
+        verb = cmd[3]
+        self.calls.append(verb if verb != "shell" else "shell:" + cmd[4].split()[0])
+        if verb == "wait-for-device":
+            return mock.Mock(returncode=0, stdout="", stderr="")
+        assert verb == "shell", cmd
+        line = " ".join(cmd[4:])
+        argv = [w for w in shlex.split(line) if not w.startswith("2>")]   # 照手机 sh：重定向不是参数
+        out, rc = "", 0
+        if argv[0] == "pm":
+            out = "package:/data/app/org.s2arm.android/base.apk\n"
+        elif argv[0] in ("mkdir", "monkey"):
+            pass
+        elif argv[0] == "stat":
+            f = self.fs.get(argv[-1]); out, rc = (f"{len(f)}\n", 0) if f is not None else ("stat: No such file\n", 1)
+        elif argv[0] == "tail":   # tail -c N 路径 | sha256sum
+            n, path = int(argv[2]), argv[3]
+            out = self.hashlib.sha256(bytes(self.fs[path][-n:])).hexdigest() + "  -\n"
+        elif argv[0] == "rm":
+            for path in argv[2:]:
+                self.fs.pop(path, None)
+        elif argv[0] == "ls":     # ls -a 目录
+            out = "".join(k.rsplit("/", 1)[1] + "\n" for k in self.fs if k.rsplit("/", 1)[0] == argv[-1])
+        elif argv[0] == "mv":
+            self.fs[argv[-1]] = self.fs.pop(argv[-2])
+        else:
+            raise AssertionError("假 adb 不认：" + line)
+        return mock.Mock(returncode=rc, stdout=out, stderr="")
+
+    def fake_popen(self, cmd, **kw):
+        import shlex
+        cmd = [str(x) for x in cmd]
+        assert cmd[3] == "exec-in", cmd
+        # 照手机 sh 认原串：重定向符必须是没加引号的 >>（'>>' 在 sh 里是文件名，cat 会去读它、什么也不写）；exec-in 不回传远端退出码
+        raw = cmd[4]
+        argv = shlex.split(raw[len("cat >> "):]) if raw.startswith("cat >> ") else []
+        if len(argv) != 1:
+            self.calls.append("exec-in")
+            return mock.Mock(stdin=io.BytesIO(), communicate=lambda timeout=None: ("", None), returncode=0, wait=lambda timeout=None: 0, kill=lambda: None)
+        path = argv[0]
+        test = self
+        limit = self.drops.pop(0) if self.drops else None
+        self.calls.append("exec-in")
+
+        class Sink:
+            def __init__(self):
+                self.got = 0
+                self.cut = False
+            def write(self, b):
+                if self.cut:
+                    raise BrokenPipeError()
+                if limit is not None and self.got + len(b) > limit:
+                    b = b[:limit - self.got]; self.cut = True
+                test.fs.setdefault(path, bytearray()).extend(b); self.got += len(b); test.sent += len(b)
+                for name in (test.img.name, test.s2arm.name):   # 推送途中导入文件夹里不该出现正式名
+                    if f"{test.INBOX}/{name}" in test.fs and len(test.fs[f"{test.INBOX}/{name}"]) < (test.img if name.endswith(".img") else test.s2arm).stat().st_size:
+                        test.final_seen_early.append(name)
+                if self.cut:
+                    raise BrokenPipeError()
+                return len(b)
+            def close(self):
+                pass
+
+        sink = Sink()
+        proc = mock.Mock()
+        proc.stdin = sink
+        proc.communicate = lambda timeout=None: ((self.cut_text if sink.cut else ""), None)
+        type(proc).returncode = property(lambda _s: 1 if sink.cut else 0)
+        proc.wait = lambda timeout=None: 1 if sink.cut else 0
+        proc.kill = lambda: None
+        return proc
+
+    def push(self):
+        with mock.patch.object(android_export.subprocess, "run", side_effect=self.fake_run), \
+                mock.patch.object(android_export.subprocess, "Popen", side_effect=self.fake_popen):
+            android_export.push_to_phone("adb", "SER1", self.s2arm, self.img, self.tmp)
+
+    def assert_landed(self):
+        self.assertEqual(bytes(self.fs[f"{self.INBOX}/名字.img"]), self.img.read_bytes())
+        self.assertEqual(bytes(self.fs[f"{self.INBOX}/名字.s2arm"]), self.s2arm.read_bytes())
+        self.assertEqual([k for k in self.fs if k.endswith(".part")], [])
+        self.assertEqual(self.final_seen_early, [])
+
+    def test_clean_push_lands_both_and_starts_app_last(self):
+        self.push()
+        self.assert_landed()
+        self.assertEqual(self.sent, 3_700_000)
+        self.assertEqual(self.calls[-1], "shell:monkey")
+
+    def test_drop_mid_chunk_resumes_without_resending(self):
+        # 第 1 块收 300 000 字节就断（有进展：直接接着送）；第 3 次一个字节没进（等设备重连再试）；第 4 次断在 10 字节
+        # 照样落成，累计送出 = 两个文件总长（断过的不重送）
+        self.drops = [300_000, None, 0, 10]
+        self.push()
+        self.assert_landed()
+        self.assertEqual(self.sent, 3_700_000)
+        self.assertEqual(self.calls.count("wait-for-device"), 1)
+
+    def test_part_from_earlier_run_is_resumed(self):
+        have = self.img.read_bytes()[:1_234_567]
+        self.fs[self.part_name(self.img)] = bytearray(have)
+        self.push()
+        self.assert_landed()
+        self.assertEqual(self.sent, 3_700_000 - 1_234_567)
+
+    def test_stale_or_corrupt_parts_are_dropped(self):
+        stale = f"{self.INBOX}/.名字.img.999-1.part"            # 换过源文件留下的
+        self.fs[stale] = bytearray(b"x" * 500)
+        bad = bytearray(self.img.read_bytes()[:2_000_000]); bad[-1] ^= 0xff   # 同源但尾巴对不上
+        self.fs[self.part_name(self.img)] = bad
+        self.fs[f"{self.INBOX}/名字.img"] = bytearray(b"half")    # 旧版本推断留下的半截正式名
+        self.push()
+        self.assertNotIn(stale, self.fs)
+        self.assertEqual(self.sent, 3_700_000)
+        self.assertEqual(bytes(self.fs[f"{self.INBOX}/名字.img"]), self.img.read_bytes())
+
+    def test_no_space_reason_and_facts(self):
+        self.drops = [0] * 50
+        self.cut_text = "cat: xwrite: No space left on device"
         with self.assertRaises(android_export.Failure) as raised:
             self.push()
         self.assertEqual((raised.exception.code, raised.exception.facts["reason"]), ("android_install_failed", "storage"))
         self.assertEqual(set(raised.exception.facts), {"reason", "serial", "s2arm", "img", "folder"})
-        self.assertNotIn("monkey", sum(self.calls, []))
+
+    def test_no_progress_gives_up_with_adb_text(self):
+        self.drops = [0] * 50
+        with self.assertRaises(android_export.Failure) as raised:
+            self.push()
+        self.assertEqual(raised.exception.code, "android_install_failed")
+        self.assertIn("65544-byte write failed", raised.exception.internal)
+        self.assertNotIn("shell:monkey", self.calls)
+        self.assertNotIn(f"{self.INBOX}/名字.img", self.fs)
+        self.assertLessEqual(self.calls.count("exec-in"), android_export.PUSH_STALLS + 1)
 
 
 class BuildJobTests(unittest.TestCase):
