@@ -516,5 +516,38 @@ with tempfile.TemporaryDirectory() as t:
         r = runv(NUP, nup('pos-' + tag, pkgs), out)
         chk(f'⑭{tag} 正对照：照常展开（退出 0、有 base/exefs/main）', (r.returncode, os.path.isfile(os.path.join(out, 'base', 'exefs', 'main')), MISS in r.stderr), (0, True, False))
 
+# ⑮ 三样 zstd 模块（compression.zstd / backports.zstd / zstandard）都没有（鸿蒙 App 内、Windows 启动器的 Python 3.12）：
+#   走仓库的 zstd_lib（ctypes 调 libzstd）流式解，zstd 存的文件逐字节等于写进去的原文（5 MB 随机 + 3 MB 可压内容，压缩后跨两个 4 MB 输入块；另一份 7 万字节）；
+#   负对照：去掉 zstd_lib 这一档（载入抛 ImportError）→ 报红「读 NUP 要 zstd」，不静默写出
+with tempfile.TemporaryDirectory() as t:
+    import io
+    from unittest import mock
+    sys.path.insert(0, os.path.join(ROOT, 'pack'))
+    import ns2_nup as N
+    LARGE = os.urandom(5 << 20) + b'S2Arm zstd_lib ' * 200000   # 随机部分压不小：压缩后跨两个 4 MB 输入块
+    src15 = os.path.join(t, 'z15.nup')
+    build(src15, [(0, APP, 0, 0, {'main': MAIN_B, 'main.npdm': npdm(APP)}, {'big.bin.z': LARGE, 'small.bin.z': BIG}, {})])
+
+    def unz():
+        got = {}
+        with N.Nup(src15) as n:
+            for i, f in enumerate(n.files):
+                if f[5] == 1 and f[1]:
+                    buf = io.BytesIO(); n.copy(i, buf); got[len(buf.getvalue())] = buf.getvalue()
+        return got
+
+    with mock.patch.object(N, '_zstd', None), mock.patch.object(N, '_zstandard', None):
+        kind = type(N._decompressor()[0]).__module__
+        got = unz()
+        chk('⑮ 三样模块都没有：解码器来自 zstd_lib', kind, 'zstd_lib')
+        chk('⑮ 三样模块都没有：zstd 文件逐字节解出（大 / 小两份）', (got.get(len(LARGE)) == LARGE, got.get(len(BIG)) == BIG), (True, True))
+        with mock.patch.object(N, '_zstd_lib', side_effect=ImportError('no zstd_lib')):
+            err = None
+            try:
+                unz()
+            except N.Error as e:
+                err = str(e)
+        chk('⑮ 负对照：去掉 zstd_lib 这一档 → 报红「读 NUP 要 zstd」', bool(err and '读 NUP 要 zstd' in err), True)
+
 print(f'{"✓" if not bad else "✗"} ns2_nup：{ok} 过 / {bad} 不过')
 sys.exit(1 if bad else 0)
