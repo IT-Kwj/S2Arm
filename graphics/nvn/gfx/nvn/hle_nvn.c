@@ -28,6 +28,7 @@
 #include "nvn_drvscan.h"   // nvn_drv_nvrm_recode：NvColorFormat 换成游戏自带驱动的编码
 #include "nvn_host_wait_lock.h"   // 取提交锁：争用时登记安全等待，先放锁再撤销登记（xq_lock）
 #include "nvn_gpu_busy.h"   // GPU 忙累计：拿到第一笔逐帧读数之前 s2a_gpu_busy_ms 报 -1（没有读数）
+#include "nvn_wide.h"        // 宽画布（安卓直连）：宽屏开时把 1920 宽的 16:9 画布放到屏幕宽；没开时每条规则原样返回
 #include <dlfcn.h>
 #include "../../../../runtime/include/s2a_lowva.h"   // #1143：安卓的虚拟池预留记进低区账（vpool_lv）
 #include <mach/mach_time.h>
@@ -582,13 +583,11 @@ NVN(nvnSamplerPoolGetSize, int, const NVNsamplerPool *sp) { return ((const dpool
 
 // ---------- Textures ----------
 #define TB(b) ((tex_builder_t *)(b))
-// 宽画布（安卓直连）：宽屏激活（原生层屏幕宽 > 1920）时，把游戏的 16:9 画布按屏幕宽放大——
-//   构建器宽度、窗口/显示层裁剪、视口、剪裁、纹理间拷贝矩形；视频面（R8/RG8 或 VIDEO_DECODE）与视频帧不放大，
-//   视频帧上屏按 1920x1080 原比例居中（宿主按裁剪区比例装屏）。宽屏未激活（s2a_screen_w 缺省 1920）时全部为空操作。
+// 宽画布（安卓直连）：规则见 nvn_wide.h。s2a_screen_w 只有安卓原生层有（弱符号，iOS / Mac 为空 → 宽屏不开，全部原样）。
 extern int s2a_screen_w(void) __attribute__((weak));
-static int wide_w(void) { int w = s2a_screen_w ? s2a_screen_w() : 0; return w > 1920 ? w : 0; }
-static int tex_video_like(const tex_t *t) { return t && ((t->d.flags & NVN_TEXTURE_FLAGS_VIDEO_DECODE) || t->d.format == NVN_FORMAT_R8 || t->d.format == NVN_FORMAT_RG8); }
-static _Atomic int g_wide_video_frame;   // 本帧有视频面写入（解码/清零/拷贝）
+static int wide_w(void) { return nvn_wide_w(s2a_screen_w ? s2a_screen_w() : 0); }
+static _Atomic int g_wide_video_frame;   // 本帧有视频面写入（解码/清零/拷贝）；只在宽屏开时记
+static void wide_note_write(const tex_t *t) { if (t && nvn_wide_mark_video(wide_w(), 0, &t->d)) atomic_store(&g_wide_video_frame, 1); }
 
 NVN(nvnTextureBuilderSetDefaults, void, NVNtextureBuilder *b) {
     NVNdevice *dev = TB(b)->dev; memset(b, 0, sizeof(tex_builder_t)); TB(b)->dev = dev;
@@ -598,8 +597,7 @@ NVN(nvnTextureBuilderSetDevice, void, NVNtextureBuilder *b, NVNdevice *d) { TB(b
 NVN(nvnTextureBuilderSetFlags, void, NVNtextureBuilder *b, int f) { TB(b)->d.flags = f; }
 NVN(nvnTextureBuilderSetTarget, void, NVNtextureBuilder *b, NVNtextureTarget t) { TB(b)->d.target = t; }
 NVN(nvnTextureBuilderSetWidth, void, NVNtextureBuilder *b, int v) {
-    const int ww = wide_w(); if (ww && v == 1920) v = ww;   // 与画布一致：游戏查询构建器尺寸时也拿到放大后的宽
-    TB(b)->d.width = v;
+    TB(b)->d.width = nvn_wide_width(wide_w(), 0, v);   // 宽画布：与画布一致，游戏查询构建器尺寸时也拿到放大后的宽
 }
 NVN(nvnTextureBuilderSetHeight, void, NVNtextureBuilder *b, int v) { TB(b)->d.height = v; }
 NVN(nvnTextureBuilderSetDepth, void, NVNtextureBuilder *b, int v) { TB(b)->d.depth = v; }
@@ -831,7 +829,7 @@ NVN(nvnTextureInitialize, NVNboolean, NVNtexture *t, const NVNtextureBuilder *b)
     memset(o, 0, sizeof *o);
     o->magic = MAGIC('T', 'E', 'X', 0); o->d = s->d; o->pool = s->pool; o->off = s->off;
     o->has_layout = s->has_layout; memcpy(o->layout, s->layout, 8); o->set_swz = s->set_swz; o->stencil = s->stencil; o->swz = s->swz;
-    { const int ww = wide_w(); if (ww && o->d.width == ww && tex_video_like(o)) o->d.width = 1920; }   // 视频面存储仍按原宽
+    o->d.width = (uint32_t)nvn_wide_store_width(wide_w(), &o->d);   // 宽画布：视频面存储仍按原宽
     nvn_tex_layout(&o->d, &o->L);
     o->mem = s->pool && s->pool->mem ? s->pool->mem + s->off : NULL;
     o->serial = nvn_new_serial(); nvn_be_tex_init(o);
@@ -2526,10 +2524,11 @@ NVN(nvnCommandBufferClearDepthStencil, void, NVNcommandBuffer *c, float depth, u
 NVN(nvnCommandBufferSetViewports, void, NVNcommandBuffer *c, int first, int n, const float *v) {
     if (n < 0 || first + n > 16) { LOG("【红】 SetViewports first=%d n=%d", first, n); return; }
     {   // 宽画布：整幅 1920 宽的视口放宽；视频帧不动
-        const int ww = wide_w();
-        if (ww && !atomic_load(&g_wide_video_frame) && n > 0 && n * 4 <= 64) {
-            static float buf[64]; memcpy(buf, v, (size_t)n * 16);
-            for (int i = 0; i < n; i++) if (buf[4 * i + 2] == 1920.0f) buf[4 * i + 2] = (float)ww;
+        const int ww = wide_w(), vf = atomic_load(&g_wide_video_frame);
+        float buf[64];   // 栈上：多条命令缓冲可能并发录
+        if (ww && !vf && n > 0) {
+            memcpy(buf, v, (size_t)n * 16);
+            for (int i = 0; i < n; i++) buf[4 * i + 2] = nvn_wide_width_f(ww, vf, buf[4 * i + 2]);
             v = buf;
         }
     }
@@ -2538,7 +2537,7 @@ NVN(nvnCommandBufferSetViewports, void, NVNcommandBuffer *c, int first, int n, c
     for (int i = 0; i < n; i++) memcpy(r->v[i], v + 4 * i, 16);
 }
 NVN(nvnCommandBufferSetScissor, void, NVNcommandBuffer *c, int x, int y, int w, int h) {
-    const int ww = wide_w(); if (ww && w == 1920 && !atomic_load(&g_wide_video_frame)) w = ww;
+    w = nvn_wide_width(wide_w(), atomic_load(&g_wide_video_frame), w);
     *REC(c, OP_SCISSOR, p_scissor) = (p_scissor){x, y, w, h};
 }
 NVN(nvnCommandBufferSetDepthRange, void, NVNcommandBuffer *c, float n, float f) { *REC(c, OP_DEPTH_RANGE, p_depth_range) = (p_depth_range){n, f}; }
@@ -2763,7 +2762,7 @@ NVN(nvnCommandBufferCopyBufferToTexture, void, NVNcommandBuffer *c, NVNbufferAdd
     p_copy_b2t *o = REC_SNAP(c, OP_COPY_B2T, p_copy_b2t, 1); o->src = GA(src); o->tex = tex_snap(o, SNAP_OFF(p_copy_b2t), 0, t, (uint64_t)__builtin_return_address(0)); copy_view(&o->view, &o->has_view, v); o->r = *r; o->flags = flags;
     o->row_stride = CB(c)->copy_row_stride; o->image_stride = CB(c)->copy_image_stride;
     if (o->tex) nvn_be_pool_gpu_written(o->tex->pool);
-    if (tex_video_like(CTX(t))) atomic_store(&g_wide_video_frame, 1);
+    wide_note_write(CTX(t));
 }
 NVN(nvnCommandBufferCopyTextureToBuffer, void, NVNcommandBuffer *c, const NVNtexture *t, const NVNtextureView *v, const NVNcopyRegion *r,
     NVNbufferAddress dst, int flags) {
@@ -2773,7 +2772,7 @@ NVN(nvnCommandBufferCopyTextureToBuffer, void, NVNcommandBuffer *c, const NVNtex
 // Clear a texture region with the given value (float / signed / unsigned integer; mask = channel write mask)
 NVN(nvnCommandBufferClearTexture, void, NVNcommandBuffer *c, const NVNtexture *t, const NVNtextureView *v, const NVNcopyRegion *r, const float *rgba, int mask) {
     p_clear_tex *o = REC_SNAP(c, OP_CLEAR_TEX, p_clear_tex, 1); o->tex = tex_snap(o, SNAP_OFF(p_clear_tex), 0, t, (uint64_t)__builtin_return_address(0)); copy_view(&o->view, &o->has_view, v); o->r = *r; o->mask = mask; o->value_type = CLEAR_TEX_FLOAT; memcpy(o->c.f, rgba, 16); if (o->tex) nvn_be_pool_gpu_written(o->tex->pool);
-    if (tex_video_like(CTX(t))) atomic_store(&g_wide_video_frame, 1);
+    wide_note_write(CTX(t));
 }
 NVN(nvnCommandBufferClearTexturei, void, NVNcommandBuffer *c, const NVNtexture *t, const NVNtextureView *v, const NVNcopyRegion *r, const int *rgba, int mask) {
     p_clear_tex *o = REC_SNAP(c, OP_CLEAR_TEX, p_clear_tex, 1); o->tex = tex_snap(o, SNAP_OFF(p_clear_tex), 0, t, (uint64_t)__builtin_return_address(0)); copy_view(&o->view, &o->has_view, v); o->r = *r; o->mask = mask; o->value_type = CLEAR_TEX_INT; memcpy(o->c.i, rgba, 16); if (o->tex) nvn_be_pool_gpu_written(o->tex->pool);
@@ -2784,12 +2783,11 @@ NVN(nvnCommandBufferClearTextureui, void, NVNcommandBuffer *c, const NVNtexture 
 NVN(nvnCommandBufferCopyTextureToTexture, void, NVNcommandBuffer *c, const NVNtexture *s, const NVNtextureView *sv, const NVNcopyRegion *sr,
     const NVNtexture *d, const NVNtextureView *dv, const NVNcopyRegion *dr, int flags) {
     NVNcopyRegion sr2 = *sr, dr2 = *dr;
-    if (tex_video_like(CTX(s)) || tex_video_like(CTX(d))) atomic_store(&g_wide_video_frame, 1);
-    const int ww = wide_w();
-    if (ww && !atomic_load(&g_wide_video_frame)) {   // 宽画布：源/目标矩形同宽放宽（视频帧不动）
-        const tex_t *dl = CTX(d), *sl = CTX(s);
-        if (dl && dr2.width == 1920 && dl->d.width == ww) dr2.width = ww;
-        if (sl && sr2.width == 1920 && sl->d.width == ww) sr2.width = ww;
+    wide_note_write(CTX(s)); wide_note_write(CTX(d));
+    {   // 宽画布：源/目标矩形同宽放宽（视频帧不动）
+        const int ww = wide_w(), vf = atomic_load(&g_wide_video_frame); const tex_t *dl = CTX(d), *sl = CTX(s);
+        dr2.width = nvn_wide_copy_width(ww, vf, dr2.width, dl ? &dl->d : NULL);
+        sr2.width = nvn_wide_copy_width(ww, vf, sr2.width, sl ? &sl->d : NULL);
     }
     p_copy_t2t *o = REC_SNAP(c, OP_COPY_T2T, p_copy_t2t, 2); o->src = tex_snap(o, SNAP_OFF(p_copy_t2t), 0, s, (uint64_t)__builtin_return_address(0)); o->dst = tex_snap(o, SNAP_OFF(p_copy_t2t), 1, d, (uint64_t)__builtin_return_address(0));
     copy_view(&o->sv, &o->has_sv, sv); copy_view(&o->dv, &o->has_dv, dv); o->sr = sr2; o->dr = dr2; o->flags = flags;
@@ -3571,7 +3569,7 @@ NVN(nvnWindowSetPresentInterval, void, NVNwindow *w, int v) {
 static pthread_mutex_t g_vi_mu = PTHREAD_MUTEX_INITIALIZER; static int g_vi_crop[4];
 int32_t h_vi_set_layer_crop(void *layer, int32_t x, int32_t y, int32_t w, int32_t h) {
     (void)layer; int v[4] = {x, y, w, h}; if (w <= 0 || h <= 0 || x < 0 || y < 0) v[0] = v[1] = v[2] = v[3] = 0;   // 宽或高为 0：SDK 传 NULL = 清空（整张）
-    { const int ww = wide_w(); if (ww && v[2] == 1920) v[2] = ww; }   // 宽画布：显示层裁剪放宽
+    v[2] = nvn_wide_width(wide_w(), 0, v[2]);   // 宽画布：显示层裁剪放宽
     pthread_mutex_lock(&g_vi_mu); int ch = memcmp(g_vi_crop, v, sizeof v); memcpy(g_vi_crop, v, sizeof v); pthread_mutex_unlock(&g_vi_mu);
     if (ch) LOG("[nvn] 游戏设显示层裁切 %d,%d %dx%d%s", v[0], v[1], v[2], v[3], v[2] ? "（上屏按它取窗口贴图的区域）" : "（清空：上屏整张）");
     return 0;
@@ -3582,7 +3580,7 @@ NVN(nvnWindowSetCrop, void, NVNwindow *w, int x, int y, int ww, int hh) {
     win_t *o = (win_t *)w;
     // A zero dimension restores the full texture, including x/y, rather than storing a zero rectangle.
     if ((!ww || !hh) && o->ntex > 0 && o->tex[0]) { x = y = 0; ww = (int)CTX(o->tex[0])->d.width; hh = (int)CTX(o->tex[0])->d.height; }
-    { const int w2 = wide_w(); if (w2 && ww == 1920) ww = w2; }
+    ww = nvn_wide_width(wide_w(), 0, ww);   // 宽画布：窗口裁剪放宽
     int v[4] = {x, y, ww, hh};
     if (memcmp(o->crop, v, sizeof v)) LOG("[nvn] WindowCrop %d,%d %dx%d", x, y, ww, hh);
     memcpy(o->crop, v, sizeof v);
@@ -4506,8 +4504,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     gfx_enter();
     uint64_t t0 = now_ns();
     int crop[4]; dm_vi_layer_crop(crop); if (!crop[2] || !crop[3]) memcpy(crop, o->crop, sizeof crop);   // 上屏区域 = 系统窗口裁切：游戏最后设的显示层裁切，没设就是窗口自己的
-    if (atomic_load(&g_wide_video_frame)) { crop[0] = 0; crop[1] = 0; crop[2] = 1920; crop[3] = 1080; }   // 视频帧：按 16:9 原比例居中
-    atomic_store(&g_wide_video_frame, 0);
+    nvn_wide_present_crop(wide_w(), atomic_exchange(&g_wide_video_frame, 0), crop);   // 宽画布视频帧：按 16:9 原比例居中
     if (idx >= 0 && idx < o->ntex && idx < 4) {
         xq_lock();
         if (dm_gfx_session_stopping()) { pthread_mutex_unlock(&g_sub_mu); gfx_leave(); return; }
@@ -5513,9 +5510,7 @@ NVN(nvnBufferBuilderGetSize, size_t, const NVNbufferBuilder *b) { return (size_t
 NVN(nvnBufferBuilderGetMemoryOffset, ptrdiff_t, const NVNbufferBuilder *b) { return (ptrdiff_t)((const buf_builder_t *)b)->off; }
 NVN(nvnTextureBuilderGetTarget, NVNtextureTarget, const NVNtextureBuilder *b) { return (NVNtextureTarget)((const tex_builder_t *)b)->d.target; }
 NVN(nvnTextureBuilderGetWidth, int, const NVNtextureBuilder *b) {
-    const tex_builder_t *o = (const tex_builder_t *)b; const int ww = wide_w();
-    if (ww && o->d.width == ww && tex_video_like((const tex_t *)o)) return 1920;   // 视频面按原宽
-    return (int)o->d.width;
+    return nvn_wide_store_width(wide_w(), &((const tex_builder_t *)b)->d);   // 宽画布：视频面按原宽（读构建器自己的描述）
 }
 NVN(nvnTextureBuilderGetHeight, int, const NVNtextureBuilder *b) { return (int)((const tex_builder_t *)b)->d.height; }
 NVN(nvnTextureBuilderGetDepth, int, const NVNtextureBuilder *b) { return (int)((const tex_builder_t *)b)->d.depth; }
