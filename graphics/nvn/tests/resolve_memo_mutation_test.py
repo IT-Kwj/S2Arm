@@ -104,6 +104,12 @@ def main():
             r = run('m%d' % i, RES, base_res.replace(old, new))
         if r.returncode == 0:
             raise SystemExit(name + '：变异体居然通过了')
+        if r.returncode < 0:
+            # 12-10 定因：「序号备忘忽略 g_ser_gen」把已释放的旧存储交回生产路径（贴图释放里按序号再查一次），
+            #   Linux 上当场用已释放内存崩（SIGSEGV），到不了期望断言；macOS 同一处侥幸没崩、照常红在期望断言上。
+            #   被信号杀死同样是变异体被拦住，照实标出，不当「红在别处」
+            print('  %s：已拦住（变异体被信号 %d 杀死：旧存储被交回生产路径后崩溃）' % (name, -r.returncode), flush=True)
+            continue
         if want not in r.stdout:
             reds = [l for l in r.stdout.splitlines() if '【红】' in l]
             raise SystemExit('%s：红在别处，期望含 %r\n%s' % (name, want, '\n'.join(reds[:8])))
