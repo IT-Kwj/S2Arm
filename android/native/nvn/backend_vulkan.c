@@ -996,7 +996,8 @@ static uint64_t g_plc_t_open;                // 开会话的时刻（单调时�
 static uint64_t g_plc_t_saved;               // 上一次局中保存（含「取了数据发现没变」）的时刻；0 = 本局还没有过。原子读写
 static uint64_t g_plc_made_saved;            // 那一次的 g_plc_made。原子读写
 // 持 g_plc_mu：已确认的快照字节数、内容摘要和代际；epoch 隔开跨 close 的旧写者。
-static size_t g_plc_size_saved;
+static size_t g_plc_size_saved, g_plc_required_saved;
+static int g_plc_partial_saved;
 static uint8_t g_plc_digest_saved[32];
 static size_t g_plc_loaded;   // 起局时交给驱动的旧缓存字节数（0 = 空缓存起步）；只进致命注记 plc=，玩家包里缓存日志不落会话日志
 static uint64_t g_plc_committed, g_plc_epoch;
@@ -3295,7 +3296,8 @@ static void plc_open(const char *dir) {
     __atomic_store_n(&g_plc_t_saved, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_plc_made_saved, 0, __ATOMIC_RELAXED);
     g_plcw_failed = 0;
-    g_plc_size_saved = 0;
+    g_plc_size_saved = g_plc_required_saved = 0;
+    g_plc_partial_saved = 0;
     g_plc_miss_log = nvn_plat_flag("nvk_pipe_miss_log", 0);
     __atomic_store_n(&g_plc_miss_logged, 0, __ATOMIC_RELAXED);
     memcpy(g_plc_uuid, g.dev->properties.pipelineCacheUUID, sizeof g_plc_uuid);
@@ -3311,6 +3313,7 @@ static void plc_open(const char *dir) {
     }
     void *blob = NULL;
     size_t bytes = 0;
+    int partial = 0;
     if (!dir || !dir[0]) {
         plc_logf(NVN_PLAT_LOG_INFO, "管线缓存：平台没给缓存目录，只在本局内复用，不落盘");
     } else if (strlen(dir) >= sizeof g_plc_dir) {
@@ -3319,7 +3322,7 @@ static void plc_open(const char *dir) {
         snprintf(g_plc_dir, sizeof g_plc_dir, "%s", dir);
         char why[96] = "";
         uint64_t t0 = now_ns();
-        int r = nvk_driver_cache_read(g_plc_dir, g_plc_uuid, &blob, &bytes, why, sizeof why);
+        int r = nvk_driver_cache_read(g_plc_dir, g_plc_uuid, &blob, &bytes, &partial, why, sizeof why);
         if (r < 0) {   // 损坏 / 版本不符 / 超限：当没有，本局收尾会换成新的
             g_plc_rejected++;
             blob = NULL;
@@ -3328,7 +3331,8 @@ static void plc_open(const char *dir) {
         } else if (r > 0) {
             plc_logf(NVN_PLAT_LOG_INFO, "管线缓存：目录里还没有旧文件（头一局，或被清过）");
         } else {
-            plc_logf(NVN_PLAT_LOG_INFO, "管线缓存：读到旧文件 %zu 字节（%.1f ms）", bytes, plc_ms(t0, now_ns()));
+            plc_logf(NVN_PLAT_LOG_INFO, "管线缓存：读到旧文件 %zu 字节（%.1f ms） partial=%d",
+                     bytes, plc_ms(t0, now_ns()), partial);
         }
     }
     VkPipelineCacheCreateInfo ci;
@@ -3362,6 +3366,7 @@ static void plc_open(const char *dir) {
     }
     g_plc_loaded = bytes;
     g_plc_size_saved = bytes;
+    g_plc_partial_saved = bytes ? partial : 0;
 }
 
 // 局中仍按原阈值取快照；Stop 和写盘期间新增的代际由同一个 worker 取最终快照。
@@ -3369,7 +3374,8 @@ static void plc_open(const char *dir) {
 struct plcw_job {
     uint64_t epoch, made;
     void *data;
-    size_t size;
+    size_t size, required;
+    int partial;
     char dir[sizeof g_plc_dir];
     uint8_t uuid[VK_UUID_SIZE];
     double get_ms;
@@ -3390,13 +3396,19 @@ static int plc_capture_locked(struct plcw_job *job, int midrun) {
     __atomic_store_n(&g_plc_t_saved, started, __ATOMIC_RELAXED);
     size_t size = 0;
     VkResult vr = vkGetPipelineCacheData(g.d, g_plc, &size, NULL);
-    if (vr != VK_SUCCESS || size == 0 || size > NVK_DRIVER_CACHE_MAX) {
+    if (vr != VK_SUCCESS || size == 0) {
         plc_logf(NVN_PLAT_LOG_WARN, "管线缓存：取不到有效大小（VkResult %d，%zu 字节）", (int)vr, size);
         return -1;
     }
-    if (midrun && size == g_plc_size_saved && !g_plcw_failed) return 0;
-    size_t cap = size + size / 4 + 4096;
-    if (cap > NVK_DRIVER_CACHE_MAX) cap = NVK_DRIVER_CACHE_MAX;
+    if (midrun && size == g_plc_size_saved && !g_plc_partial_saved && !g_plcw_failed) return 0;
+    // 已存的是部分快照：驱动报的完整大小没变 = 没有新数据，同样跳过。不跳的话，超过上限的缓存在热局（管线多数命中缓存、
+    //   大小不涨）里每次局中触发都要在建管线的线程上拷满上限字节、再在后台整份算摘要，才发现和盘上一样
+    if (midrun && g_plc_partial_saved && g_plc_required_saved && size == g_plc_required_saved && !g_plcw_failed) return 0;
+    size_t cap = NVK_DRIVER_CACHE_MAX;
+    if (size < cap) {
+        const size_t with_headroom = size + size / 4 + 4096;
+        if (with_headroom < cap) cap = with_headroom;
+    }
     void *buf = malloc(cap);
     if (!buf) {
         plc_logf(NVN_PLAT_LOG_WARN, "管线缓存：内存不够取数据（%zu 字节）", cap);
@@ -3404,17 +3416,39 @@ static int plc_capture_locked(struct plcw_job *job, int midrun) {
     }
     size_t got = cap;
     vr = vkGetPipelineCacheData(g.d, g_plc, &got, buf);
-    if (vr != VK_SUCCESS || got == 0 || got > cap) {
+    if ((vr != VK_SUCCESS && vr != VK_INCOMPLETE) || got == 0 || got > cap) {
         free(buf);
         plc_logf(NVN_PLAT_LOG_WARN, "管线缓存：取数据失败（VkResult %d，%zu 字节）", (int)vr, got);
         return -1;
     }
-    if (midrun && got == g_plc_size_saved && !g_plcw_failed) {
+    const int partial = vr == VK_INCOMPLETE;
+    if (partial) {
+        // Vulkan returns a valid (driver-selected) subset on VK_INCOMPLETE.
+        // The first query may predate growth. The bounded buffer size + 1 is a lower bound.
+        if (size <= cap) {
+            size_t current = 0;
+            size = cap + 1;
+            if (vkGetPipelineCacheData(g.d, g_plc, &current, NULL) == VK_SUCCESS && current > size) size = current;
+        }
+        uint32_t header_size = 0;
+        if (got >= sizeof header_size) memcpy(&header_size, buf, sizeof header_size);
+        if (header_size < sizeof(VkPipelineCacheHeaderVersionOne) || got <= header_size || got < g_plc_size_saved) {
+            plc_logf(NVN_PLAT_LOG_WARN, "管线缓存：部分数据过短，保留旧快照 partial=1 required_bytes=%zu actual_bytes=%zu retained_bytes=%zu",
+                     size, got, g_plc_size_saved);
+            free(buf);
+            return -1;
+        }
+        plc_logf(NVN_PLAT_LOG_WARN, "管线缓存：驱动返回有界部分快照 partial=1 required_bytes=%zu actual_bytes=%zu",
+                 size, got);
+    }
+    if (midrun && !partial && !g_plc_partial_saved && got == g_plc_size_saved && !g_plcw_failed) {
         free(buf);
         return 0;
     }
     job->data = buf;
     job->size = got;
+    job->required = partial ? size : got;
+    job->partial = partial;
     job->get_ms = plc_ms(started, now_ns());
     return 1;
 }
@@ -3437,15 +3471,18 @@ static void *plcw_main(void *arg) {
         }
         uint8_t previous[32];
         size_t previous_size = 0;
+        int previous_partial = 0;
         if (plcw_live_locked(job) && !g_plcw_failed) {
             memcpy(previous, g_plc_digest_saved, sizeof previous);
             previous_size = g_plc_size_saved;
+            previous_partial = g_plc_partial_saved;
         }
         pthread_mutex_unlock(&g_plc_mu);
 
         uint8_t digest[32];
         plc_digest(job->data, job->size, digest);
-        int same = job->size == previous_size && memcmp(digest, previous, sizeof digest) == 0;
+        int same = job->size == previous_size && job->partial == previous_partial &&
+                   memcmp(digest, previous, sizeof digest) == 0;
         int written = 0;
         if (same) {
             __atomic_fetch_add(&g_plcw_same, 1, __ATOMIC_RELAXED);
@@ -3454,11 +3491,11 @@ static void *plcw_main(void *arg) {
             char why[96] = "";
             uint64_t started = now_ns();
             plc_ensure_dir(job->dir);
-            written = nvk_driver_cache_write(job->dir, job->uuid, job->data, job->size, why, sizeof why) == 0;
+            written = nvk_driver_cache_write(job->dir, job->uuid, job->data, job->size, job->partial, why, sizeof why) == 0;
             if (written)
-                plc_logf(NVN_PLAT_LOG_INFO, "管线缓存：局中写出 %zu 字节（代际 %llu，取数据 %.1f ms，写盘 %.1f ms） driver_blob save_ok=1 saved_bytes=%zu pipelines_created=%llu",
+                plc_logf(NVN_PLAT_LOG_INFO, "管线缓存：局中写出 %zu 字节（代际 %llu，取数据 %.1f ms，写盘 %.1f ms） driver_blob save_ok=1 saved_bytes=%zu pipelines_created=%llu partial=%d required_bytes=%zu actual_bytes=%zu",
                          job->size, (unsigned long long)job->made, job->get_ms, plc_ms(started, now_ns()),
-                         job->size, (unsigned long long)job->made);
+                         job->size, (unsigned long long)job->made, job->partial, job->required, job->size);
             else
                 plc_logf(NVN_PLAT_LOG_WARN, "管线缓存：后台写盘没写成（代际 %llu，%s）", (unsigned long long)job->made, why);
         }
@@ -3473,6 +3510,8 @@ static void *plcw_main(void *arg) {
             if (same || written) {
                 g_plc_committed = job->made;
                 g_plc_size_saved = job->size;
+                g_plc_required_saved = job->required;
+                g_plc_partial_saved = job->partial;
                 memcpy(g_plc_digest_saved, digest, sizeof digest);
             }
         }
@@ -3586,11 +3625,16 @@ static void plc_flush_until(uint64_t deadline, int retained) {
             if (g_plc_size_saved && g_plc_committed == wanted) {
                 char hash[65];
                 s2a_sha256_hex(g_plc_digest_saved, hash);
-                size_t size = g_plc_size_saved;
+                size_t size = g_plc_size_saved, required = g_plc_required_saved;
+                int partial = g_plc_partial_saved;
                 if (!waited && retained) __atomic_fetch_add(&g_plcw_same, 1, __ATOMIC_RELAXED);
                 pthread_mutex_unlock(&g_plc_mu);
-                plc_logf(NVN_PLAT_LOG_INFO, "管线缓存：最终落盘已确认 driver_blob_final complete=1 generation=%llu saved_bytes=%zu sha256=%s wait_ms=%.1f",
-                         (unsigned long long)wanted, size, hash, plc_ms(t0, now_ns()));
+                if (partial)
+                    plc_logf(NVN_PLAT_LOG_WARN, "管线缓存：最终仅保存部分数据 driver_blob_final complete=0 partial=1 generation=%llu required_bytes=%zu actual_bytes=%zu sha256=%s wait_ms=%.1f",
+                             (unsigned long long)wanted, required, size, hash, plc_ms(t0, now_ns()));
+                else
+                    plc_logf(NVN_PLAT_LOG_INFO, "管线缓存：最终落盘已确认 driver_blob_final complete=1 generation=%llu saved_bytes=%zu sha256=%s wait_ms=%.1f",
+                             (unsigned long long)wanted, size, hash, plc_ms(t0, now_ns()));
                 return;
             }
             if (plcw_request_flush()) {

@@ -24,13 +24,15 @@ extern "C" {
 int nvk_driver_cache_name(const uint8_t uuid[16], char out[NVK_DRIVER_CACHE_NAME]);
 
 // 读：成功返回 0，*data = malloc 的负载（调用方 free），*size = 负载字节数。
+// partial 可为 NULL；有效时返回该文件是否为驱动裁剪的部分快照。
 // 文件不存在返回 1（不是错误）；损坏/超限返回负数并写 why。
-int nvk_driver_cache_read(const char *dir, const uint8_t uuid[16], void **data, size_t *size,
+int nvk_driver_cache_read(const char *dir, const uint8_t uuid[16], void **data, size_t *size, int *partial,
                           char *why, size_t why_size);
 
 // 写：先写同目录临时文件并 fsync，再 rename 原子替换；失败返回负数并写 why。
 // size 为 0 或超过上限直接拒绝（空缓存没有恢复价值）。
-int nvk_driver_cache_write(const char *dir, const uint8_t uuid[16], const void *data, size_t size,
+// 裁剪快照携带经 SHA-256 校验的 partial 位；完整快照沿用 v1 格式。
+int nvk_driver_cache_write(const char *dir, const uint8_t uuid[16], const void *data, size_t size, int partial,
                            char *why, size_t why_size);
 
 #ifdef __cplusplus
