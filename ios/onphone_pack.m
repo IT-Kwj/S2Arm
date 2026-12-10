@@ -549,6 +549,22 @@ fail:
 // 出包结束（出好 / 失败 / 取消，G.active 已清）：起装完后台编。出好的那款排最前（段 7 留下的逐对清单，种子里的对先编；没编到的运行时用基础版本顶上），
 //   其余款（出包时让路停下的）接着编
 static void bg_after_pack(const char *gid) { s2a_pipelines_bg_kick(gid && strlen(gid) == 16 ? gid : NULL); }
+// 删工作目录前留下本单的子步日志（<工作目录>/logs.last，上一单的挪成 logs.prev）：段 7 出库的路数、各计数器用时只在 job 里的
+//   shader_build.log / 出库 build.log / progress.tsv（12-09 第 10 局冷态段 7 3214 秒，出好后 job 整个删掉，拆不了账）。只拷 .log 与 progress.tsv，按相对路径放
+static void keep_job_logs(NSString *job) {
+    NSFileManager *fm = NSFileManager.defaultManager; NSString *work = job.stringByDeletingLastPathComponent;
+    NSString *last = [work stringByAppendingPathComponent:@"logs.last"], *prev = [work stringByAppendingPathComponent:@"logs.prev"];
+    [fm removeItemAtPath:prev error:nil]; [fm moveItemAtPath:last toPath:prev error:nil];
+    NSDirectoryEnumerator *en = [fm enumeratorAtPath:job]; NSString *rel; int n = 0;
+    while ((rel = en.nextObject)) {
+        if (![rel.pathExtension isEqualToString:@"log"] && ![rel.lastPathComponent isEqualToString:@"progress.tsv"]) continue;
+        NSString *src = [job stringByAppendingPathComponent:rel], *dst = [last stringByAppendingPathComponent:rel]; BOOL dir = NO;
+        if (![fm fileExistsAtPath:src isDirectory:&dir] || dir) continue;
+        [fm createDirectoryAtPath:dst.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+        if ([fm copyItemAtPath:src toPath:dst error:nil]) n++;
+    }
+    plog("子步日志 %d 份留在 %s（上一单的在 logs.prev）", n, last.UTF8String);
+}
 
 static void *runner(void *a) {
     (void)a;
@@ -605,7 +621,7 @@ static void *runner(void *a) {
         }
         G.state = S2A_OPP_DONE; clock_run_locked(0);
         plog("🟢 出好了：%s（%s），用时 %.0f 秒，全单 phys_footprint 峰值 %.1f MB%s%s", G.name, G.gid, G.elapsed_acc, G.peak / 1048576.0, G.note[0] ? "；" : "", G.note);
-        { NSString *j = @(G.job); pthread_mutex_unlock(&g_mu); [NSFileManager.defaultManager removeItemAtPath:j error:nil]; pthread_mutex_lock(&g_mu); }
+        { NSString *j = @(G.job); pthread_mutex_unlock(&g_mu); keep_job_logs(j); [NSFileManager.defaultManager removeItemAtPath:j error:nil]; pthread_mutex_lock(&g_mu); }
         char done_gid[sizeof G.gid]; snprintf(done_gid, sizeof done_gid, "%s", G.gid);
         notify_locked(1); G.active = 0; G.cb = NULL; pthread_mutex_unlock(&g_mu);
         if (scoped) [scoped stopAccessingSecurityScopedResource];
@@ -613,7 +629,7 @@ static void *runner(void *a) {
         return NULL;
     cancelled:
         G.state = S2A_OPP_CANCELLING; notify_locked(1);
-        { NSString *j = @(G.job); pthread_mutex_unlock(&g_mu); [NSFileManager.defaultManager removeItemAtPath:j error:nil]; pthread_mutex_lock(&g_mu); }
+        { NSString *j = @(G.job); pthread_mutex_unlock(&g_mu); keep_job_logs(j); [NSFileManager.defaultManager removeItemAtPath:j error:nil]; pthread_mutex_lock(&g_mu); }
         G.state = S2A_OPP_CANCELLED; clock_run_locked(0); plog("已取消：工作目录已删（段「%s」）", ST[G.stage].key);
         for (int i = 0; i < S2A_OPP_COUNT; i++) if (G.status[i] == S2A_OPP_ST_RUNNING) G.status[i] = S2A_OPP_ST_TODO;   // 没做完的段不再显示进行中
         notify_locked(1); G.active = 0; G.cb = NULL; pthread_mutex_unlock(&g_mu);
