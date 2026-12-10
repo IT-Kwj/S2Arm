@@ -11,8 +11,9 @@
   ① 冷编：一份批库（2 个片元键共用，库名是批名 u…，与键名无关）+ 一份拉取顶点库 <键>_bp；
   ② 缓存命中重跑（换一个空存件目录）：批库经批成员索引按键取（Metal.Cached），顶点库经 Metal.Compile 命中；
   ③ 老缓存条目（入仓时不带源码）经 Metal.Cached 取：不存件（不猜），管线段按「库段字节没有对应源码」点名。
-再造一份最小库容器（片元两键的库段指向同一段批库字节、顶点一段拉取库、各自反射），对 ①② 的存件目录各跑一遍 build_pipelines
-（Metal 侧换成只记参数的假实现），核：每对拿到的片元源码 = 整段批库源码、顶点源码 = 拉取库源码、函数名 = fn_prefix + entry。
+再造一份最小库容器（片元两键的库段指向同一段批库字节、顶点一段拉取库、各自反射），对 ①② 的存件目录各跑一遍 build_pipelines。
+逐对基础管线在装完后台编（12-09 起）：出包只写 <pipelines.ios26>/.bg/plan.tsv 清单并把用到的源码从存件目录挪进 .bg/src/，
+核：清单每对的片元源码 sha256 = 批库字节 sha256、顶点 = 拉取库，函数名 = fn_prefix + entry，.bg/src/ 里两份源码逐字节 = 本文件的字面量。
 期望值全部在本文件里另算（源码是本文件写的字面量、函数名按反射手拼），不取自被测实现的输出。
 """
 import hashlib
@@ -219,24 +220,28 @@ def main():
             (V, 1, refl({"pull": {"slot": 16, "entry": "main0_d", "depth": "runtime"}})),
         ])
         (direct / "shader_pairs.tsv").write_text(f"{V}\t{FA}\n{V}\t{FB}\n", encoding="utf-8")
-        want = sorted([(V, FA, VERT.encode(), BATCH.encode(), "main0_d", f"s{da}_main0"),
-                       (V, FB, VERT.encode(), BATCH.encode(), "main0_d", f"s{db}_main0")])
+        want = sorted([(V, FA, "main0_d", f"s{da}_main0", hv, hb), (V, FB, "main0_d", f"s{db}_main0", hv, hb)])
+        bg = direct / "pipelines.ios26" / ".bg"
+        plan = lambda: sorted(tuple(l.split("\t")) for l in (bg / "plan.tsv").read_text(encoding="utf-8").splitlines() if l and not l.startswith("#")) if (bg / "plan.tsv").is_file() else []
 
         from pack.onphone import shader_build as sb
         import io
         import contextlib
         for cap, label in (("cap1", "① 冷编"), ("cap2", "② 缓存命中重跑")):
+            ck(f"{label}：存件目录里批库与拉取库的源码都按库字节 sha256 在", (w / cap / f"{hb}.metal").is_file() and (w / cap / f"{hv}.metal").is_file(),
+               sorted(p.name[:12] for p in (w / cap).iterdir()))
             fs = FakeShader()
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 sb.build_pipelines(direct, 26, fs, str(w / "log.txt"), w / cap)
-            line = next((l for l in buf.getvalue().splitlines() if "基础管线出成" in l), "")
+            line = next((l for l in buf.getvalue().splitlines() if "基础管线装完后台编" in l), "")
             print("    " + line)
-            ck(f"{label}：存件目录里批库与拉取库的源码都按库字节 sha256 在", (w / cap / f"{hb}.metal").is_file() and (w / cap / f"{hv}.metal").is_file(),
-               sorted(p.name[:12] for p in (w / cap).iterdir()))
-            ck(f"{label}：基础管线出成 2/2", "基础管线出成 2/2 对" in line, line.split("基础管线出成")[-1][:60])
-            ck(f"{label}：两对的片元源码都是整段批库、顶点是拉取库、函数名 = fn_prefix + entry", sorted(fs.got) == want,
-               [(g[1], len(g[2]), len(g[3]), g[5]) for g in sorted(fs.got)])
+            ck(f"{label}：装完后台编清单 2/2", "清单 2/2 对" in line and not fs.got, line.split("基础管线装完后台编")[-1][:60])
+            ck(f"{label}：清单两对的片元源码都是整段批库、顶点是拉取库、函数名 = fn_prefix + entry", plan() == want, plan())
+            ck(f"{label}：.bg/src 里两份源码 = 批库 / 拉取库的源码字面量",
+               (bg / "src" / f"{hb}.metal").is_file() and (bg / "src" / f"{hb}.metal").read_bytes() == BATCH.encode()
+               and (bg / "src" / f"{hv}.metal").is_file() and (bg / "src" / f"{hv}.metal").read_bytes() == VERT.encode(),
+               sorted(p.name[:12] for p in (bg / "src").iterdir()) if (bg / "src").is_dir() else "没有 .bg/src")
 
         # ③ 旧格式号条目不被取用：重编出的库带 src 存件；管线段正常出对
         ck("③ 重编的旧源码存件在（新格式条目带 src）", (w / "cap3" / f"{ho}.metal").is_file(),
@@ -249,10 +254,10 @@ def main():
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             sb.build_pipelines(direct, 26, fs, str(w / "log.txt"), w / "cap3")
-        line = next((l for l in buf.getvalue().splitlines() if "基础管线出成" in l), "")
+        line = next((l for l in buf.getvalue().splitlines() if "基础管线装完后台编" in l), "")
         print("    " + line)
-        ck("③ 管线段用重编的库：基础管线出成 1/1（不再点名没有源码）", "基础管线出成 1/1 对" in line and len(fs.got) == 1,
-           line.split("基础管线出成")[-1][:60])
+        ck("③ 管线段用重编的库：装完后台编清单 1/1（不再点名没有源码）", "清单 1/1 对" in line and plan() == [(V, FA, "main0_d", f"s{da}_main0", hv, ho)],
+           line.split("基础管线装完后台编")[-1][:60])
     print("🟢 onphone bp src 全通" if not bad else "🔴 有不通的项")
     return bad
 
