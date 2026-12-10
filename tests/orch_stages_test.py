@@ -656,6 +656,36 @@ class StageTest(unittest.TestCase):
         finally:
             deps.close()
 
+    def test_tool_cache_keeps_only_current_identity(self):
+        # 期望手写：运行根下堆着 3 份旧身份 romfs_index_*（2 天没用）+ 1 个编到一半崩掉的 .tmp. 目录（2 天前）+ 1 份别的工作树 10 分钟前刚用过的身份
+        #   + 一个不同前缀的 nx_unpack_old；取当前身份后 → 只剩当前身份、10 分钟前那份（宽限期内）和 nx_unpack_old（前缀不同，不归这次管）
+        def fake_run(args, **kw):
+            command = [str(a) for a in args]
+            out = Path(command[command.index('-o') + 1]); out.mkdir(parents=True)
+            (out / 'romfs_index.dll').write_bytes(b'dll')
+            return '', 0
+        binroot = self.home / 'run/s2arm/bin'
+        now = __import__('time').time()
+        for name, age in (('romfs_index_old000000001', 2 * 86400), ('romfs_index_old000000002', 2 * 86400), ('romfs_index_old000000003', 3 * 86400),
+                          ('romfs_index_cur000000000.tmp.x1', 2 * 86400), ('romfs_index_peer00000000', 600), ('nx_unpack_old', 5 * 86400)):
+            d = binroot / name; d.mkdir(parents=True); (d / 'romfs_index.dll').write_bytes(b'old')
+            os.utime(d, (now - age, now - age))
+        log = self.home / 'build.log'
+        deps = stages.Dependencies('romfsidx', self.source)
+        try:
+            with patch.dict(os.environ, {'S2A_RUN_ROOT': str(self.home / 'run')}), patch.object(stages, 'run', side_effect=fake_run), \
+                 patch.object(stages, 'build_identity', side_effect=['cur000000000', 'cur000000000']):
+                engine = stages.Stages(self.store)
+                engine._index_tool('dotnet', deps, log)
+                self.assertEqual(sorted(p.name for p in binroot.iterdir()), ['nx_unpack_old', 'romfs_index_cur000000000', 'romfs_index_peer00000000'])
+                # 复用路径也淘汰：再放一份 2 天前的旧身份，复用当前身份后它也没了
+                stale = binroot / 'romfs_index_old000000004'; stale.mkdir(); os.utime(stale, (now - 2 * 86400, now - 2 * 86400))
+                engine._index_tool('dotnet', deps, log)
+                self.assertFalse(stale.exists())
+                self.assertTrue((binroot / 'romfs_index_cur000000000/romfs_index.dll').is_file())
+        finally:
+            deps.close()
+
     @unittest.skipUnless(os.name == 'nt', 'Windows Job timeout boundary')
     def test_tool_timeout_terminates_only_the_owned_process(self):
         with self.assertRaises(stages.StageError) as error:
