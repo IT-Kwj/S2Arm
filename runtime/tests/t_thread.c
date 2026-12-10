@@ -1158,6 +1158,19 @@ int main(void) {
     CHECK(s2a_handle_get(S2A_H_CUR_THREAD, &k, &ck) && k == S2A_OBJ_THREAD && ck == g_wtag, "当前线程伪句柄");
 
     CHECK(s2a_handle_get(S2A_H_CUR_PROCESS, &k, &ck) && k == S2A_OBJ_PROCESS && ck == s2a_process_id(), "进程伪句柄 → PROCESS 种类、cookie = 进程号");
+    {
+        uint32_t p1 = s2a_process_handle_new(), p2 = s2a_process_handle_new();
+        CHECK(p1 && p2 && p1 != p2 && p1 != S2A_H_CUR_PROCESS &&
+              s2a_handle_get(p1, &k, &ck) && k == S2A_OBJ_PROCESS && ck == s2a_process_id(),
+              "两次取得进程句柄分别占用不同的槽，指向同一客体进程");
+        uint64_t wait[31] = {0, (uint64_t)(uintptr_t)&p1, 1, 0};
+        svc_thread(0x18, wait);
+        CHECK(wait[0] == 0xEA01, "本进程未退出，等待进程句柄超时");
+        CHECK(s2a_handle_close(p1) == 1 && !s2a_process_handle_is(p1) && s2a_process_handle_is(p2) &&
+              s2a_process_handle_is(S2A_H_CUR_PROCESS) && !s2a_process_handle_is(h2),
+              "关闭一个进程句柄使其失效，另一个及进程伪句柄仍有效");
+        if (p2) s2a_handle_close(p2);
+    }
     { static uint8_t al[0x8000] __attribute__((aligned(0x4000)));
       CHECK(s2a_shmem_wrap(al + 0x1000, 0x1000) == 0, "非 16 KB 对齐的后备应拒");
       uint32_t hs = s2a_shmem_wrap(al, 0x4000); uint64_t sz = 0; void *s2a_shmem_lookup(uint32_t, uint64_t *);
