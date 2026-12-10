@@ -47,6 +47,12 @@ static uint64_t gl_pace0[5], gl_pace1[5], nv_pace0, nv_pace1, nv_period;   // �
 static int checked, failed, interval, windowed, check_hud, dynamic, return_one, deactivate, samples = 60;
 static int focus_probe, focus_lost, focus_restored, stall_probe, flap;
 static double flap_t[360]; static int flap_itv[360];
+static int cmp_ms(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
+static double median_ms(double *v, int n) {   // 原地排序取中位数；n = 0 → 0（判据按 0 报红）
+    if (n <= 0) return 0;
+    qsort(v, (size_t)n, sizeof *v, cmp_ms);
+    return n % 2 ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2;
+}
 static NSWindow *focus_window;
 static uint64_t focus_loss_ns;
 static const char *frontend;
@@ -364,11 +370,13 @@ static void run(void) {
         else if (!strcmp(frontend, "vk")) vk_frames();
         else exit(2);
         if (flap) {
-            // 期望（按 60 Hz 刻度手算，不跑被测实现）：间隔 3 的帧 50 ms、间隔 2 的帧 33.3 ms，各取第 90 帧以后的均值（避开开头换档）；
-            //   旧实现链路留在 30 Hz：间隔 3 取整成 2 刻度 ≈ 66.7 ms；留在 20 Hz：间隔 2 被拖成 50 ms；容差 ±10%
-            double sum[4] = {0}; int cnt[4] = {0};
-            for (int f = 90; f < 359; f++) { int i = flap_itv[f]; sum[i] += (flap_t[f + 1] - flap_t[f]) * 1000; cnt[i]++; }
-            double m3 = cnt[3] ? sum[3] / cnt[3] : 0, m2 = cnt[2] ? sum[2] / cnt[2] : 0;
+            // 期望（按 60 Hz 刻度手算，不跑被测实现）：间隔 3 的帧 50 ms、间隔 2 的帧 33.3 ms，各取第 90 帧以后的中位数（避开开头换档）；
+            //   旧实现链路留在 30 Hz：间隔 3 取整成 2 刻度 ≈ 66.7 ms；留在 20 Hz：间隔 2 被拖成 50 ms；容差 ±10%。
+            //   取中位数不取均值：间隔 2 的帧只有约 9 个，宿主忙时其中两帧各错过一个刻度（+16.7 ms）均值就到 37 ms 假红
+            //   （12-09 main 976d64b53 红 36.974 ms、复跑绿）；中位数量的是节拍器选的周期，旧实现的 50 / 66.7 ms 照样判红
+            static double d[4][360]; int cnt[4] = {0};
+            for (int f = 90; f < 359; f++) { int i = flap_itv[f]; d[i][cnt[i]++] = (flap_t[f + 1] - flap_t[f]) * 1000; }
+            double m3 = median_ms(d[3], cnt[3]), m2 = median_ms(d[2], cnt[2]);
             CHECK(m3 >= 50 * .90 && m3 <= 50 * 1.10, "来回切间隔3帧周期 %.3f ms（%d 帧），期望 50 ms", m3, cnt[3]);
             CHECK(m2 >= (1000.0 / 30) * .90 && m2 <= (1000.0 / 30) * 1.10, "来回切间隔2帧周期 %.3f ms（%d 帧），期望 33.333 ms", m2, cnt[2]);
         }
