@@ -776,6 +776,7 @@ def cpso(run, dlib, jobs, tid, plat='ios'):
     Mac 包（plat='macos'，Linux / Windows 出给 Mac）：出包机看不到那台 Mac，作业层没给目标就出表里全部 macOS「架构 × 大版本」（S2A_PSO_ARCHS_ALL=1，
     宁多不缺），Mac 宿主按本机大版本取 pipelines.macos<大版本>（graphics/nvn/gfx/nvn/pso_archive.h par_bundle_dir）。
     原先 Windows 一键出包没有这一段，Windows 出的包一份随包管线都没有、首遇全靠设备现编（12-02 根因②）；Linux 出包 12-08 前同样没有。出不了照常出包：打黄、记事件，作业层完成页明说没带上"""
+    cnt = run.out / 'cpso.count'; cnt.unlink(missing_ok=True)   # 各大版本基础管线「出 \t 共」（base_pipelines.py --count）：组工作根时拷成 .stage_direct_cpso.count，完成页读
     if not dlib or not Path(dlib).is_dir():
         return
     penv = dict(os.environ, PYTHONUTF8='1')
@@ -803,15 +804,22 @@ def cpso(run, dlib, jobs, tid, plat='ios'):
         arg = ['--plat', plat, '--os', str(osv)] + [x for a in archs for x in ('--arch', a)] + ['--cache', mixed(cache), '-j', str(jobs)]
         try:
             for tool in ('cs_pipelines', 'base_pipelines'):
-                run.step(f'随包管线 {name} {osv}（{tool}）', lambda: run.sh([PY, '-X', 'utf8', mixed(R / f'graphics/tools/direct/{tool}.py'), mixed(dlib), mixed(out)] + arg,
+                run.step(f'随包管线 {name} {osv}（{tool}）', lambda: run.sh([PY, '-X', 'utf8', mixed(R / f'graphics/tools/direct/{tool}.py'), mixed(dlib), mixed(out)] + arg
+                                                                   + (['--count', mixed(cnt)] if tool == 'base_pipelines' else []),
                                                                    f'{tool}_{plat}{osv}.log', env=env, ok=(0, 3)))
         except Fail as e:
             run.say(f'【黄】随包管线 {name} {osv} 这次没出：{e}')
         n = sum(1 for f in out.glob('p*.mtl4archive*')) if out.is_dir() else 0
-        if n: got.append(f'{name} {osv} × {" ".join(archs)}：{n} 对')
+        if n: got.append(f'{name} {osv} × {" ".join(archs)}：{n} 对' + ''.join(f'（基础管线 {r[1]} / {r[2]} 对）' for r in rows_of(cnt) if r[0] == out.name))
         else: rmtree_loud(out, strict=False); miss.append(osv)
     if miss: run.ev('cpso_skipped', reason='tool', os=miss); run.say(f'【黄】随包管线 {name} {"、".join(map(str, miss))} 没出（这台的 Metal 开发工具出不了），这些系统版本的设备首次遇到的画面现编')
     if got: run.say('🟢 随包管线：' + '；'.join(got))
+
+
+def rows_of(p):
+    """base_pipelines.py --count 写的「目录名 \t 出 \t 共」逐行 → [[目录名, 出, 共]]；没有 → []"""
+    try: return [l.split('\t') for l in Path(p).read_text(encoding='utf-8').splitlines() if l.count('\t') >= 2]
+    except OSError: return []
 
 
 def rmtree_loud(p, strict=True):
@@ -1169,6 +1177,7 @@ def main(argv=None):
         dlib = direct(run, cur, a.target, a.jobs, tid)
         if (WIN or LINUX) and a.target in ('ios', 'mac'): cpso(run, dlib, a.jobs, tid, 'ios' if a.target == 'ios' else 'macos')
         w = run.step('组工作根', lambda: product(run, cur, dlib))
+        if (run.out / 'cpso.count').is_file(): shutil.copy2(run.out / 'cpso.count', w / '.stage_direct_cpso.count')   # 完成页读（pack/jobs/ipa.py base_pipelines_note）
         sub_programs(run, a, x, w, src_dir)
         if a.target == 'ios':
             p, title = ipa(run, w, game, a.shell, a.bundle_id, a.suffix if a.suffix is not None else ('Win' if a.install else ''))

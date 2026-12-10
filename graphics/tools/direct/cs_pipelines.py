@@ -102,6 +102,44 @@ def lib_functions(b):
     return out
 
 
+
+def single_fn_lib(b, fn):
+    """从整段 metallib 逐字节切出只含 fn 的单函数库 → bytes；库里没有 fn / 模块 sha256 对不上函数表 HASH / 形状不认得 → ValueError。
+    函数表项原样（HASH、名字、类型、版本都不动），只把 OFFT 三个偏移改成 0；公开 / 私有元数据取这个函数那一片，位码模块原样。
+    不经 xcrun metallib：12-09 Xcode 27.1 的 metallib（32023.921.6）重包时把模块里的 producer 串改写成自己的版本（直连库是 32023.850.1 出的），
+      HASH 随之变了，设备拿原库按 HASH 查归档就不命中；校验不过只能退回整段库，而 metal-tt 对整段库里私有元数据偏移非 0 的函数报
+      「cannot find private metadata at offset N」（一款 23 对里只出 2 对）"""
+    if len(b) < 88 or b[:4] != b'MTLB':
+        raise ValueError('不是 metallib')
+    flo, fls, pubo, pubs, prvo, prvs, bco, bcs = struct.unpack_from('<8Q', b, 24)
+    if flo != 88 or bco + bcs != len(b) or not flo + fls <= pubo <= prvo <= bco:
+        raise ValueError('metallib 区段排布不认得')
+    n = struct.unpack_from('<I', b, flo)[0]; p = flo + 4; offs, hit = [], None
+    for _ in range(n):
+        ln = struct.unpack_from('<I', b, p)[0]; q, end = p + 4, p + ln; f = {}
+        while q + 4 <= end:
+            tag = b[q:q + 4]; q += 4
+            if tag == b'ENDT': break
+            tl = struct.unpack_from('<H', b, q)[0]; f[tag] = (q + 2, b[q + 2:q + 2 + tl]); q += 2 + tl
+        if b'OFFT' not in f or b'MDSZ' not in f or b'NAME' not in f:
+            raise ValueError('函数表项缺 NAME / OFFT / MDSZ')
+        o = struct.unpack_from('<3Q', f[b'OFFT'][1]); offs.append(o)
+        if f[b'NAME'][1].rstrip(b'\0').decode('utf-8', 'replace') == fn:
+            hit = (p, ln, f[b'OFFT'][0], o, struct.unpack_from('<Q', f[b'MDSZ'][1])[0], f.get(b'HASH', (0, b''))[1].hex())
+        p = end
+    if not hit:
+        raise ValueError(f'库里没有函数 {fn}')
+    ep, ln, op, (po, qo, mo), sz, h = hit
+    mod = b[bco + mo:bco + mo + sz]
+    if len(mod) != sz or hashlib.sha256(mod).hexdigest() != h:
+        raise ValueError('模块 sha256 与函数表 HASH 不符')
+    nxt = lambda i, at, total: min([o[i] for o in offs if o[i] > at] + [total])   # 这个函数那一片元数据到下一个函数的起点（或区段末尾）为止
+    pub, prv = b[pubo + po:pubo + nxt(0, po, pubs)], b[prvo + qo:prvo + nxt(1, qo, prvs)]
+    entry = bytearray(b[ep:ep + ln]); entry[op - ep:op - ep + 24] = bytes(24)
+    fl = struct.pack('<I', 1) + bytes(entry); gap = b[flo + fls:pubo]   # 函数表后到公开元数据前的扩展头结尾（ENDT），原样
+    o_pub = flo + len(fl) + len(gap); o_prv = o_pub + len(pub); o_bc = o_prv + len(prv); total = o_bc + len(mod)
+    return b[:16] + struct.pack('<Q', total) + struct.pack('<8Q', flo, len(fl), o_pub, len(pub), o_prv, len(prv), o_bc, len(mod)) + fl + gap + pub + prv + mod
+
 def tt_command(plat):
     sdk = 'iphoneos' if plat == 'ios' else 'macosx'
     if os.environ.get('S2A_METAL_TT'):
@@ -245,7 +283,6 @@ def main():
             else:
                 if sh not in segs: segs[sh] = work / f'{sh}.metallib'; segs[sh].write_bytes(data)
                 jobs.append((k, 's' + sh, fn, None))
-        sdk = 'iphoneos' if a.plat == 'ios' else 'macosx'
         tv = ['-arch'] * (2 * len(archs)); tv[1::2] = archs
         flag = f'-{a.plat}-version-min'
         stat, mu = {'hit': 0, 'built': 0, 'whole': 0, 'fail': []}, threading.Lock()
@@ -255,18 +292,16 @@ def main():
                 if k == 'fail': stat[k].append(v)
                 else: stat[k] += 1
 
-        def single(fn, h, mod):
-            """单函数库：模块原样存成 .air、metallib 包一下，核包出来的函数表里同名函数 HASH 不变；不成返回 None"""
-            air, ml = work / f'{h}.air', work / f'{h}.metallib'
+        def single(k, fn, h):
+            """单函数库：从库段逐字节切出（single_fn_lib，不经 metallib 重包），核切出的函数表里同名函数 HASH 不变；不成返回 None"""
+            ml = work / f'{h}.metallib'
             if ml.is_file(): return ml
-            tmp = work / f'{h}.{threading.get_ident()}.metallib'
-            air.write_bytes(mod)
-            p = run_tool(sdk_tool(sdk, 'metallib') + [str(air), '-o', str(tmp)])
             try:
-                if p.returncode or lib_functions(tmp.read_bytes()).get(fn, ('',))[0] != h: return None
-            except (OSError, ValueError, struct.error):
+                b = single_fn_lib(lib.read(int(k, 16), 0), fn)
+                if lib_functions(b).get(fn, ('',))[0] != h: return None
+            except (ValueError, struct.error):
                 return None
-            os.replace(tmp, ml); return ml
+            tmp = work / f'{h}.{threading.get_ident()}.metallib'; tmp.write_bytes(b); os.replace(tmp, ml); return ml
 
         def one(job):
             k, ident, fn, mod = job
@@ -275,7 +310,7 @@ def main():
             cf = a.cache / ck[:2] / f'{ck}.e' if a.cache else None
             if cf and cf.is_file() and cf.stat().st_size:
                 clone(cf, dst); os.utime(cf); note('hit', 1); return
-            libf = single(fn, ident[1:], mod) if mod else None
+            libf = single(k, fn, ident[1:]) if mod else None
             if not libf:   # 取不出单函数模块：按整段出（照样命中，归档背整段）
                 sh = hashlib.sha256(lib.read(int(k, 16), 0)).hexdigest()
                 with mu:
