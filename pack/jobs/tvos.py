@@ -362,6 +362,8 @@ def assemble(c, gid, others, shell, sid):
     out = Path(tempfile.mkdtemp(prefix=".tv-container-", dir=c.library))
     app, log = out / "S2Arm.app", c.logs / (c.task + "-container.log")
     (out / "custom.json").write_text(json.dumps(packer.container_custom(c), ensure_ascii=False), encoding="utf-8")
+    import library
+    library.banner_for_export(c, gid)   # 导入后马上出包会赶在后台抓横图前面（#2913，包里永远是方图标）：先等 / 补抓这一款，有上限、抓不到照出
     banners = [x for g in roots for b in [layout.path(c, g, "banner.jpg", create=False)] if b.is_file() for x in ("--banner", f"{g}={b}")]
     try:
         c.run([sys.executable, "-X", "utf8", "-B", c.engine / "pack/ship_ext.py", "container", "--shell", shell, "--out", app, "--bundle-id", packer.CONTAINER_BUNDLE,

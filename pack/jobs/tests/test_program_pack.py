@@ -85,6 +85,18 @@ class ProgramPackTests(JobCase):
         b.write_bytes(b"JPGbanner2"); self.build(banner=b)
         self.assertNotEqual((pkg / "meta.json").stat().st_mtime_ns, t0, "横图换了要重出")
 
+    def test_build_asks_library_for_late_banner(self):
+        """#2913 同款缺口（单款程序包）：没指定横图时向游戏库要（library.banner_for_export，缺了先等 / 补抓），桩里返回一份刚抓到的。
+        期望（手写）：问的是这款 GID；包里 Games/<GID>/banner.jpg 就是那份字节。显式给 banner（含 "" = 不要）时不问"""
+        import library
+        late = self.root / "late.jpg"; late.write_bytes(b"JPGlate")
+        asked = []
+        with mock.patch.object(library, "banner_for_export", lambda c_, gid: asked.append(gid) or late):
+            pkg = program_pack.build(self.c, GID, kit=self.kit, shell=self.shell, info=INFO)
+            self.assertEqual((pkg / "Games" / GID / "banner.jpg").read_bytes(), b"JPGlate")
+            self.build(banner="")
+        self.assertEqual(asked, [GID])
+
     def test_tvos_package_marked_tvos_and_cached_apart(self):
         # Apple TV 也走通用壳（11-19）。期望（手写，不跑被测的判法）：同一份程序件，iPhone 版镜像包 LC_BUILD_VERSION 平台 2（iOS）、
         #   Apple TV 版平台 3（tvOS，tvOS 的 dyld 不加载标 iOS 的库）；两份放不同目录（package / package-tvos、signed / signed-tvos），互不覆盖
