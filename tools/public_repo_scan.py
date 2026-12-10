@@ -52,9 +52,22 @@ def git(repo, *args):
         raise ScanError('git_read_failed') from None
 
 
-def load_rules():
+RULES_REL = 'tools/' + RULES_PATH.name
+
+
+def load_rules(repo=None, commit=None):
+    """给了 repo + commit：规则表从被扫的那个提交里读（git show <commit>:tools/public_repo_scan_rules.json），不读本脚本旁边那份——
+    在旧检出上扫新 ref 会拿旧规则报假红（12-10：旧检出缺 PYTHONUTF8 放行，扫 main 报 3 处团队号）。
+    那个提交里读不到 → ScanError('rules_not_in_ref')，不退回本地那份；不给 commit（合成夹具 / 辅助函数）才读本地"""
+    if commit is None:
+        text = None
+    else:
+        try:
+            text = git(repo, 'show', f'{commit}:{RULES_REL}').decode('utf-8')
+        except (ScanError, UnicodeError):
+            raise ScanError('rules_not_in_ref') from None
     try:
-        rules = json.loads(RULES_PATH.read_text(encoding='utf-8'))
+        rules = json.loads(RULES_PATH.read_text(encoding='utf-8') if text is None else text)
         if rules['version'] != 1:
             raise ValueError
         for row in rules['content_rules']:
@@ -339,8 +352,8 @@ def scan(repo, ref, paths, list_only=False, base=None):
             raise ScanError('repo_must_be_root')
     except (ScanError, UnicodeError):
         raise ScanError('repo_must_be_root') from None
-    rules = load_rules()
     commit = resolve(repo, ref)
+    rules = load_rules(repo, commit)
     base_commit, changed, renames, baseline = None, set(), {}, {}
     if base is not None:
         base_commit = resolve(repo, base)
@@ -497,7 +510,7 @@ MESSAGE_CATEGORIES = ('internal_name',)   # 提交信息查内部称呼（维护
 def scan_messages(repo, ref, base):
     """提交信息扫描（11-09 维护方：公开仓扫描只查文件，main 提交信息里漏进内部线名 / 设备代号这类内部称呼）：
     base..ref 每条提交信息逐行用同一份 content_rules 里 internal_name 类判；返回 [(短提交号, 行号, 规则 id)]，命中的词本身不外泄"""
-    rules = load_rules()
+    rules = load_rules(repo, resolve(repo, ref))
     rows = [r for r in rules['content_rules'] if r['category'] in MESSAGE_CATEGORIES or r.get('messages')] + rules['added_only_rules']
     revs = git(repo, 'rev-list', f'{base}..{ref}').decode().split()
     hits = []
@@ -511,6 +524,9 @@ def scan_messages(repo, ref, base):
                     if not allowed(row['category'], match[row.get('group', 0)], line, '', rules):
                         hits.append((rev[:9], n, row['id'])); break
     return hits, len(revs)
+
+
+RULES_NOT_IN_REF = f'（--ref 那个提交里读不到 {RULES_REL}：规则只从被扫的版本读，不退回本地那份；扫的不是本仓提交、或那一版还没有规则表）'
 
 
 def main():
@@ -529,7 +545,7 @@ def main():
         try:
             hits, n = scan_messages(args.repo, args.ref, args.messages)
         except (ScanError, OSError, subprocess.CalledProcessError) as exc:
-            print(f'【红】提交信息扫描没跑成：{exc}'); return 2
+            print(f'【红】提交信息扫描没跑成：{exc}' + (RULES_NOT_IN_REF if str(exc) == 'rules_not_in_ref' else '')); return 2
         for rev, line, rid in hits:
             print(f'🔴 提交 {rev} 信息第 {line} 行：' + ('任天堂第一方游戏名' if rid == 'compliance_first_party_titles' else '内部称呼') + f'（规则 {rid}）')
         if hits:
@@ -546,6 +562,8 @@ def main():
             dest.write_text(encoded, encoding='utf-8')
     except (ScanError, OSError) as exc:
         print(json.dumps({'error': str(exc) if isinstance(exc, ScanError) else 'report_write_failed'}))
+        if str(exc) == 'rules_not_in_ref':
+            print('【红】' + RULES_NOT_IN_REF.lstrip('（').rstrip('）'), file=sys.stderr)
         return 2
     if args.format == 'json':
         print(encoded, end='')
