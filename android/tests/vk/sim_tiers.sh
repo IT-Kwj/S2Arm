@@ -84,12 +84,14 @@ fi
 [ -f "$layer_dir/VkLayer_khronos_profiles.json" ] || env_missing "$layer_dir 下没有 VkLayer_khronos_profiles.json"
 
 out=$(mktemp -d "${TMPDIR:-/tmp}/s2a-vk-sim.XXXXXX")
-trap 'rm -rf "$out"' EXIT
+# 退出码非 0（红 / 环境不齐）时留下整个目录（各档 run.sh 原始日志、宿主档、展开后的模拟档），最后一行打路径；只有全绿才删
+trap 'rc=$?; if [ "$rc" -eq 0 ]; then rm -rf "$out"; else echo "日志留在：${out}（退出码 ${rc}）" >&2; fi' EXIT
 # 每次在自己的检出里跑（两片同检出并行会互删 build/ 下的夹具、互写 dotnet 产物；见 sim_tree.sh）
 . "$repo/android/tests/vk/sim_tree.sh"
 src_repo=$repo
 sim_tree_make "$src_repo" "$out/tree" || { echo "【红】建独立检出失败（$src_repo → $out/tree）" >&2; exit 1; }
-trap 'sim_tree_drop "$src_repo" "$out/tree"; rm -rf "$out"' EXIT
+# 独立检出不论红绿都拆（源码副本，不是日志）；日志目录照上面的规则留
+trap 'rc=$?; sim_tree_drop "$src_repo" "$out/tree"; if [ "$rc" -eq 0 ]; then rm -rf "$out"; else echo "日志留在：${out}（退出码 ${rc}）" >&2; fi' EXIT
 repo=$out/tree; tiers_json="$repo/android/tests/vk/profiles/s2a_sim_tiers.json"
 # 调用方开了编译缓存（CI：s2a_ccache_on "$PWD"）→ 改指独立检出：ccache 按 CCACHE_BASEDIR 把路径改成相对，换了检出照样命中原检出编过的
 if [ -n "${CCACHE_BASEDIR:-}" ] && [ "$CCACHE_BASEDIR" = "$src_repo" ]; then
@@ -200,10 +202,10 @@ check_tier() {
             [ "$rc" -eq 0 ] || red no_calibrated_timestamps "run.sh rc=$rc"
             has "$log" "calibrated_timestamps=0" || red no_calibrated_timestamps "层没去掉校准时间戳扩展（期望走完成点兜底）" ;;
         no_vertex_divisor)
-            run_tier no_vertex_divisor "$log" VK_KHRONOS_PROFILES_EXCLUDE_DEVICE_EXTENSIONS=VK_EXT_vertex_attribute_divisor || rc=$?
+            run_tier no_vertex_divisor "$log" VK_KHRONOS_PROFILES_EXCLUDE_DEVICE_EXTENSIONS=VK_KHR_vertex_attribute_divisor,VK_EXT_vertex_attribute_divisor || rc=$?
             [ "$rc" -eq 0 ] || red no_vertex_divisor "run.sh rc=$rc"
-            has "$log" "vk vertex divisor: enabled=0" || red no_vertex_divisor "层没去掉 VK_EXT_vertex_attribute_divisor"
-            has "$log" "C977b 实例除数：本设备没有 VK_EXT_vertex_attribute_divisor，除数 2 具名 UNSUPPORTED" || red no_vertex_divisor "C977b 没在缺除数扩展的设备上具名报 UNSUPPORTED（不能静默退回每实例一次）" ;;
+            has "$log" "vk vertex divisor: enabled=0" || red no_vertex_divisor "层没去掉 KHR/EXT vertex_attribute_divisor"
+            has "$log" "C977b 实例除数：本设备没有可用的 KHR/EXT vertex_attribute_divisor，除数 2 具名 UNSUPPORTED" || red no_vertex_divisor "C977b 没在缺除数扩展的设备上具名报 UNSUPPORTED（不能静默退回每实例一次）" ;;
         no_mirror_clamp)
             run_tier no_mirror_clamp "$log" VK_KHRONOS_PROFILES_EXCLUDE_DEVICE_EXTENSIONS=VK_KHR_sampler_mirror_clamp_to_edge || rc=$?
             [ "$rc" -eq 0 ] || red no_mirror_clamp "run.sh rc=${rc}，期望契约绿"

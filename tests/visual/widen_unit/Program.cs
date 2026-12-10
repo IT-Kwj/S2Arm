@@ -96,6 +96,13 @@ static class T
             var mm = s.Draw(0, 1564, 720, 1, sh, WidenSession.DrawColor, new[] { new WidenSession.Tex { Id = 7, W = 1024, H = 1024, Scale = 1 }, new WidenSession.Tex { Id = 9, W = 32, H = 32, Scale = 1 } }, push, out _);
             var mp = s.Draw(0, 1564, 720, 1, sh, WidenSession.DrawColor, new[] { new WidenSession.Tex { Id = 486, W = 1024, H = 512, Scale = 1 }, new WidenSession.Tex { Id = 8, W = 4, H = 4, Scale = 1 } }, push, out _);
             Check("采资源贴图 + 没放宽小渲染目标的材质笔 → 照旧按 k 铺满；离屏层 + 占位小图 → 原尺寸居中", "ScaleK CenterNative", $"{mm} {mp}");
+            // 12-09 #2905 天空后处理：全屏笔只采查找表（渲染目标，但形状不像横屏画面）→ 是整幅画面处理，按 k 铺满，不原尺寸居中。
+            //   手算期望：256×256 散射表 / 256×16 调色条 / 512×1024 竖图 → ScaleK；对照 1024×512（2:1 横屏形）仍 CenterNative（上面已核）
+            s.Texture(30, 256, 256, 1, WidenSession.UseRt); s.Texture(31, 256, 16, 1, WidenSession.UseRt); s.Texture(32, 512, 1024, 1, WidenSession.UseRt);
+            var lq = s.Draw(0, 1564, 720, 1, sh, WidenSession.DrawColor, new[] { new WidenSession.Tex { Id = 30, W = 256, H = 256, Scale = 1 } }, push, out _);
+            var ls = s.Draw(0, 1564, 720, 1, sh, WidenSession.DrawColor, new[] { new WidenSession.Tex { Id = 31, W = 256, H = 16, Scale = 1 } }, push, out _);
+            var lt = s.Draw(0, 1564, 720, 1, sh, WidenSession.DrawColor, new[] { new WidenSession.Tex { Id = 32, W = 512, H = 1024, Scale = 1 } }, push, out _);
+            Check("全屏笔只采查找表形状的渲染目标（方 / 细长条 / 竖）→ 按 k 铺满，不当离屏层", "ScaleK ScaleK ScaleK", $"{lq} {ls} {lt}");
         }
         // 游戏自己出宽图（第二层，Ui 模式）：宿主不放宽渲染目标，游戏的场景层按宽尺寸画（11-02 维护者 测试设备1 塞尔达：场景 1564×720 不属 16:9 一族、登记过渲染目标）。
         //   上屏目标 1 按屏幕比视口 1564×720 画（原生宽区域）、只采样场景层 50 的一笔 → 不收进原尺寸居中（期望 ScaleK，同 968a20ebe 之前）；改前是 CenterNative，整幅场景缩成中间 1/k

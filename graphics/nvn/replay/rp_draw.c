@@ -2699,6 +2699,7 @@ static void rp_draw_body(nvn_gpu_cmd c, const p_draw *dr, const p_draw_idx *di, 
     rp_state_probe_tex = rp_S.tex[1][5];
 #endif
     if (!c) return;
+    if (di && (di->itype < 0 || di->itype > 2)) { skip("index_type_invalid", rec); return; }
     if (__atomic_load_n(&g_cap_on, __ATOMIC_ACQUIRE) && cap_nofs_hit()) return;   // 诊断：抓帧窗口里按片元程序键整笔不画（触发文件 nofs=，见 cap_cfg）
     g_cold_drv.buf = NULL;
     memset(g_ind_drv_ok, 0, sizeof g_ind_drv_ok);
@@ -2719,7 +2720,8 @@ static void rp_draw_body(nvn_gpu_cmd c, const p_draw *dr, const p_draw_idx *di, 
         nvn_gpu_caps caps; nvn_gpu_caps_get(&caps);   // 设备没开 drawIndirectCount 就不交（交了后端整段判失败），照旧报名跳过
         if (!(caps.caps & NVN_GPU_CAP_INDIRECT_COUNT)) { skip(g_decoded_count_n ? "indirect_count_unsupported" : "indirect_count_no_device_support", rec); return; }
     }
-    if (ind && (prim == 2 || prim == 7 || prim == 8 || prim == 9 || (di && di->itype == 0))) {
+    if (ind && (prim == 2 || prim == 7 || prim == 8 || prim == 9 ||
+                (di && di->itype == 0 && !(caps_cached()->caps & NVN_GPU_CAP_INDEX_UINT8)))) {
         skip("indirect_topology_or_index_conversion", rec); return;
     }
     same_mode_tick(); same_report();
@@ -3006,7 +3008,6 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
     }
     nvn_gpu_draw_args a; memset(&a, 0, sizeof a);
     uint64_t indirect_bytes = 0, index_bytes = 0;
-    if (di && (di->itype < 0 || di->itype > 2)) { skip("index_type_invalid", rec); return; }
     if (ind) {
         const uint64_t isize = di ? 20 : 16, ispan = mdi_n ? (uint64_t)(mdi_n - 1) * mdi_stride + isize : isize;
         if (!rp_buf_resolve(c, ind, ispan, &a.ind, &a.ind_off) || (a.ind_off & 3)) {
@@ -3020,7 +3021,7 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
         }
         if (di) {
             const uint8_t *mem = NULL; uint64_t bytes = 0;
-            const uint64_t isz = di->itype == 1 ? 2 : 4;
+            const uint64_t isz = 1u << di->itype;
             // The GPU owns firstIndex/indexCount. Resolve the registered binding tail,
             // not a CPU-derived count, without reading index or argument bytes.
             if (!rp_pool_find(di->ibuf, isz, &mem, &bytes)) { skip("index_buffer_unresolved", rec); return; }

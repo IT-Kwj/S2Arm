@@ -336,6 +336,7 @@ struct nvn_gpu_pipe_s {
     uint32_t stage_push_off[6], stage_push_bytes[6];
     nvn_gpu_pipe_desc key;
     uint32_t actual_samples; // 主机实际管线样本数；key 保留请求以匹配预热与查找。
+    uint8_t first_instance_zero; // 活跃顶点流用了非 1 的 Vulkan 实例除数，且设备只支持 firstInstance=0
     uint8_t prebuilt_for_draw;  // 发布后不变，跨多次绘制保留来源
     uint8_t warm;          // 1 = 这份对象是预热带 / 预热线程建的，真实 draw 第一次命中时计数（见 nvn_gpu_pipe_get）
     uint64_t warm_tag;     // 管线预热清单的标签（槽号 + 槽代号，见 nvn_vk_pipe_warm.h）；0 = 没设过。原子读写，随对象销毁
@@ -2576,6 +2577,7 @@ static void fill_caps(struct nvn_gpu_vk *vk, const nvn_gpu_open_desc *d) {
     if (f.textureCompressionASTC_LDR) c->caps |= NVN_GPU_CAP_TEX_ASTC;
     if (vk->bc_time_on || bc1_astc_supported(&f))
         c->caps |= NVN_GPU_CAP_BC1_SNAPSHOT;
+    if (vk->dev->index_type_uint8_enabled) c->caps |= NVN_GPU_CAP_INDEX_UINT8;
     if (g_deswizzle.pipe) c->caps |= NVN_GPU_CAP_GPU_DESWIZZLE;
     c->caps |= NVN_GPU_CAP_BLIT_SCALED;   // vkCmdBlitImage；具体格式对行不行在 nvn_gpu_blit 里逐次按格式特性判
     c->caps |= NVN_GPU_CAP_BLIT_DEPTH_STENCIL; // 辅助绘制拷贝；具体格式仍须有采样与深度模板附件能力
@@ -6820,11 +6822,11 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
             vb[nvb].inputRate = d->stream[stream].divisor ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX;
             nvb++;
             // NVN 除数：0 = 逐顶点，1 = 每实例一次，n = 每 n 个实例一次（同 iOS stepRate = divisor）。
-            // 大于 1 要 VK_EXT_vertex_attribute_divisor；没有或超过设备上限就不建，不静默退回每实例一次。
+            // 大于 1 要 KHR/EXT vertex_attribute_divisor；没有或超过设备上限就不建，不静默退回每实例一次。
             uint32_t dv = d->stream[stream].divisor;
             if (dv > 1) {
                 if (!g.dev->vertex_divisor_enabled || dv > g.dev->max_vertex_attrib_divisor) {
-                    nvn_gpu_rc bad = fail(err, NVN_GPU_E_UNSUPPORTED, "顶点流 %u：实例除数 %u 要 VK_EXT_vertex_attribute_divisor（本设备%s，上限 %u）",
+                    nvn_gpu_rc bad = fail(err, NVN_GPU_E_UNSUPPORTED, "顶点流 %u：实例除数 %u 要 KHR/EXT vertex_attribute_divisor（本设备%s，上限 %u）",
                                           stream, dv, g.dev->vertex_divisor_enabled ? "超上限" : "没有", g.dev->max_vertex_attrib_divisor);
                     destroy_pipe_objects(p);
                     return bad;
@@ -6854,6 +6856,7 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
     vdi.vertexBindingDivisorCount = ndiv;
     vdi.pVertexBindingDivisors = vdiv;
     if (ndiv) vin.pNext = &vdi;
+    p->first_instance_zero = ndiv != 0 && g.dev->vertex_divisor_requires_zero_first_instance;
 
     VkPipelineInputAssemblyStateCreateInfo ia;
     memset(&ia, 0, sizeof ia);
@@ -9162,6 +9165,14 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
     struct nvn_gpu_cmd_s *c = ch;
     if (!c || !rc_is(c->sticky, NVN_GPU_OK)) return;
     if (!c->in_pass || !c->pipe || !a) { set_sticky(c, NVN_GPU_E_ORDER, "draw 缺通道 / 管线 / 参数"); return; }
+    struct nvn_gpu_pipe_s *p = c->pipe;
+    if (p->first_instance_zero && (a->base_instance || a->ind || a->cnt || a->xfb_cnt)) {
+        // GPU 产生的间接参数不能用 NVN 记录里残留的 base_instance 证明为零。
+        if (nvn_unimpl("gpu", "vertex_divisor_first_instance", NULL) == 1)
+            nvn_plat_log(NVN_PLAT_LOG_RED, "gpu",
+                         "vertex_divisor_first_instance：设备要求实例除数大于 1 的绘制使用 firstInstance=0；跳过无法保证该条件的绘制");
+        return;
+    }
     if (a->xfb_cnt) {   // v30 按捕获量画（NVN DrawTransformFeedback）
         if (!(g.caps.caps & NVN_GPU_CAP_XFB_DRAW)) { set_sticky(c, NVN_GPU_E_UNSUPPORTED, "按捕获量画：设备没有 transformFeedbackDraw"); return; }
         if (a->ibuf || a->ind || a->cnt || !a->xfb_stride || a->xfb_stride > g.dev->transform_feedback_max_stride ||
@@ -9192,7 +9203,6 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
         cmd_ref(c, a->cnt, REF_BUF);
         if (!rc_is(c->sticky, NVN_GPU_OK)) return;
     }
-    struct nvn_gpu_pipe_s *p = c->pipe;
     // A matching pipeline has already passed the feature and topology checks.
     if (a->prim != p->key.prim) {
         const char *refusal = topology_refusal(vk_topology(a->prim));

@@ -117,6 +117,7 @@ enum {
     NVN_GPU_CAP_BC1_SNAPSHOT      = 1u << 25,  // v22：后端接收整图 CPU 快照，决定 BC1 存储或记录透明度诊断
     NVN_GPU_CAP_XFB_DRAW          = 1u << 26,  // v30：按捕获量画（NVN DrawTransformFeedback；nvn_gpu_draw_args.xfb_cnt，Vulkan transformFeedbackDraw）
     NVN_GPU_CAP_REPORT_TS_DEVICE  = 1u << 27,  // v31（同步自 S2Harmony #336，那边是第 26 位；本仓第 26 位是 XFB_DRAW，规范值 27，反向对齐时改）：逐报告位置的时间戳是设备自己的钟（没校准到主机）：dev_ns 有效时同一设备上可以相减。只在没有 REPORT_TIMESTAMP 时置位
+    NVN_GPU_CAP_INDEX_UINT8        = 1u << 28,  // 原生 8 位索引（含 GPU 写索引及间接绘制，无需宿主展开）
 };
 // 绑定资源类别（布局项 cls；描述符上限按它分）
 enum { NVN_GPU_RES_UBO = 0, NVN_GPU_RES_SSBO, NVN_GPU_RES_TEX, NVN_GPU_RES_SAMP, NVN_GPU_RES_TEX_SAMP, NVN_GPU_RES_IMAGE,
