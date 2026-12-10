@@ -600,6 +600,8 @@ struct nvn_gpu_cmd_s {
     uint32_t xfb_fresh, xfb_mask;
     struct { nvn_gpu_binding b; } binds[6][64];   // 每阶段一张表，bind 只替换该阶段
     uint32_t nbinds[6];
+    nvn_gpu_pipe bind_pipe[6];
+    uint64_t bind_rel_gen[6];   // 最近一次完整成功的普通绑定上下文，随段清零
     uint8_t pool_active;
     nvn_gpu_pool_table pool_binds[6][64];  // 各阶段布局项上的池快照，cmd_ref 保活
     VkDescriptorPool *pool_dpools; uint32_t pool_ndpools, pool_dpool_cap;
@@ -8548,6 +8550,14 @@ static int binding_equal(const nvn_gpu_binding *a, const nvn_gpu_binding *b) {
     }
 }
 
+static int binding_dyn_offset_only(const struct nvn_gpu_pipe_s *p, nvn_gpu_stage st,
+                                   const nvn_gpu_binding *old, const nvn_gpu_binding *next) {
+    return old->cls == NVN_GPU_RES_UBO && next->cls == NVN_GPU_RES_UBO && old->ent == next->ent && old->elem == next->elem &&
+           old->u.b.buf == next->u.b.buf && old->u.b.len == next->u.b.len &&
+           ((old->u.b.off ^ next->u.b.off) & ~g_dyn_lo_mask) == 0 &&
+           p->stage_dyn[st] && old->ent < p->stage_nent[st] && p->stage_dyn[st][old->ent] >= 0;
+}
+
 void nvn_gpu_bind(nvn_gpu_cmd ch, nvn_gpu_stage st, const nvn_gpu_binding *b, uint32_t n) {
     struct nvn_gpu_cmd_s *c = ch;
     if (!c || !rc_is(c->sticky, NVN_GPU_OK)) return;
@@ -8556,39 +8566,46 @@ void nvn_gpu_bind(nvn_gpu_cmd ch, nvn_gpu_stage st, const nvn_gpu_binding *b, ui
     if (!b && n) { set_sticky(c, NVN_GPU_E_ARG, "bind 表为空"); return; }
     if (n > 64) { set_sticky(c, NVN_GPU_E_ARG, "一个阶段一次绑定 %u 项，超过上限 64（原先多出来的被悄悄丢掉）", n); return; }
     if ((uint32_t)st > NVN_GPU_SH_CS) { set_sticky(c, NVN_GPU_E_ARG, "bind 阶段越界"); return; }
-    if (c->desc_layout != c->pipe->layout) c->desc_dirty = 0xfu;
-    else {
-        uint32_t max = n > c->nbinds[st] ? n : c->nbinds[st];
-        for (uint32_t i = 0; i < max; i++) {
-            const nvn_gpu_binding *old = i < c->nbinds[st] ? &c->binds[st][i].b : NULL, *next = i < n ? &b[i] : NULL;
-            if (old && next && binding_equal(old, next)) continue;
-            if (old && next && c->pipe->stage_dyn[st] && old->cls == NVN_GPU_RES_UBO && next->cls == NVN_GPU_RES_UBO && old->ent == next->ent && old->elem == next->elem
-                && old->ent < c->pipe->stage_nent[st] && c->pipe->stage_dyn[st][old->ent] >= 0 && old->u.b.buf == next->u.b.buf && old->u.b.len == next->u.b.len
-                && ((old->u.b.off ^ next->u.b.off) & ~g_dyn_lo_mask) == 0) {   // 偏移的高位（缺省高 32 位）在描述符里（write_binds），不同就是内容变了，走脏组
-                c->dyn_dirty = 1;   // 动态 UBO 只换了偏移的低 32 位：组内容没变，不重写，只用新偏移重绑（见 bind_descriptor_groups）
-                __atomic_fetch_add(&g_dyn_fast, 1, __ATOMIC_RELAXED);
-                continue;
-            }
-            if (old && old->ent < c->pipe->stage_nent[st]) c->desc_dirty |= 1u << c->pipe->stage_ents[st][old->ent].set;
-            if (next && next->ent < c->pipe->stage_nent[st]) c->desc_dirty |= 1u << c->pipe->stage_ents[st][next->ent].set;
-        }
-    }
-    uint32_t count = 0;
-    for (uint32_t i = 0; i < n && i < 64; i++) {
-        if (b[i].ent < 64 && c->pool_binds[st][b[i].ent]) {
+    const struct nvn_gpu_pipe_s *p = c->pipe;
+    const uint32_t old_n = c->nbinds[st];
+    const uint64_t rel_gen = __atomic_load_n(&g_rel_epoch, __ATOMIC_ACQUIRE);
+    // 此阶段上一次绑定校验过同一条管线，且成功登记的对象一直由本段持有。
+    // release 代号一变就重新走校验。只发布入口采到的代号，避免给并发 release 后的新代号误盖章。
+    const int reuse = c->bind_pipe[st] == p && c->refseen && c->bind_rel_gen[st] == rel_gen;
+    const int same_layout = c->desc_layout == p->layout;
+    if (!same_layout) c->desc_dirty = 0xfu;
+    for (uint32_t i = 0; i < n; i++) {
+        const nvn_gpu_binding *old = i < old_n ? &c->binds[st][i].b : NULL;
+        const nvn_gpu_binding *next = &b[i];
+        if (c->pool_active && next->ent < 64 && c->pool_binds[st][next->ent]) {
             set_sticky(c, NVN_GPU_E_LAYOUT, "普通绑定与池表使用相同布局项"); return;
         }
-        if (c->pipe->stage_nent[st] && b[i].ent >= c->pipe->stage_nent[st]) {
+        if (old && (reuse || same_layout) && binding_equal(old, next)) {
+            if (reuse) continue;
+        } else if (old && (reuse || same_layout) && binding_dyn_offset_only(p, st, old, next)) {
+            if (same_layout) {
+                c->dyn_dirty = 1;
+                __atomic_fetch_add(&g_dyn_fast, 1, __ATOMIC_RELAXED);
+            }
+            if (reuse) {
+                c->binds[st][i].b.u.b.off = next->u.b.off;
+                continue;
+            }
+        } else if (same_layout) {
+            if (old && old->ent < p->stage_nent[st]) c->desc_dirty |= 1u << p->stage_ents[st][old->ent].set;
+            if (next->ent < p->stage_nent[st]) c->desc_dirty |= 1u << p->stage_ents[st][next->ent].set;
+        }
+        if (p->stage_nent[st] && b[i].ent >= p->stage_nent[st]) {
             set_sticky(c, NVN_GPU_E_LAYOUT, "绑定项 %u 的 ent %u 越界", i, b[i].ent);
             return;
         }
-        const nvn_gpu_layout_ent *e = c->pipe->stage_nent[st] ? &c->pipe->stage_ents[st][b[i].ent] : NULL;
+        const nvn_gpu_layout_ent *e = p->stage_nent[st] ? &p->stage_ents[st][b[i].ent] : NULL;
         if (e && e->cls != b[i].cls) { set_sticky(c, NVN_GPU_E_LAYOUT, "绑定项 %u 类别 %u != 布局 %u", i, b[i].cls, e->cls); return; }
         struct nvn_gpu_tex_s *bt = bind_tex_of(&b[i]);
         if (bt && bt->samples == 1 && (bt->target == NVN_TEXTURE_TARGET_2D_MULTISAMPLE || bt->target == NVN_TEXTURE_TARGET_2D_MULTISAMPLE_ARRAY)) {
             set_sticky(c, NVN_GPU_E_UNSUPPORTED, "msaa_sampled_single: 多重采样纹理降为单采样后不能作为多采样着色器输入"); return;
         }
-        c->binds[st][count].b = b[i];
+        c->binds[st][i].b = b[i];
         if (b[i].cls == NVN_GPU_RES_TEX_SAMP) {
             if (!b[i].u.ts.view || !b[i].u.ts.samp) {
                 set_sticky(c, NVN_GPU_E_LAYOUT, "TEX_SAMP 绑定缺 view 或 samp");
@@ -8609,9 +8626,15 @@ void nvn_gpu_bind(nvn_gpu_cmd ch, nvn_gpu_stage st, const nvn_gpu_binding *b, ui
             if (!cmd_ref_texel_view(c, b[i].u.view, b[i].cls)) return;
         }
         else if ((b[i].cls == NVN_GPU_RES_UBO || b[i].cls == NVN_GPU_RES_SSBO) && b[i].u.b.buf) cmd_ref(c, b[i].u.b.buf, REF_BUF);
-        count++;
     }
-    c->nbinds[st] = count;
+    if (same_layout) for (uint32_t i = n; i < old_n; i++) {
+        const uint32_t ent = c->binds[st][i].b.ent;
+        if (ent < p->stage_nent[st]) c->desc_dirty |= 1u << p->stage_ents[st][ent].set;
+    }
+    if (!rc_is(c->sticky, NVN_GPU_OK)) return;
+    c->nbinds[st] = n;
+    c->bind_pipe[st] = c->pipe;
+    c->bind_rel_gen[st] = rel_gen;
 }
 
 // 测试读数：各类状态命令实际录了几次（下标同 ES_*：管线、视口、裁剪、混合常量、模板、深度偏移、顶点缓冲、索引缓冲、push）
