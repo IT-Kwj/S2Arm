@@ -11,6 +11,6 @@ case "$(uname -s)/$(uname -m)" in
   *) echo "apple_audio_lifecycle：Apple 音频后端要 macOS，本机 $(uname -s) 没跑（环境未就绪）"; exit 75 ;;
 esac
 P=$H/services/AppleAudio.Lifecycle.Tests/AppleAudio.Lifecycle.Tests.csproj
-o=$(MSBUILDDISABLENODEREUSE=1 timeout 600 "$DN" publish "$P" -c Release -r $RID --artifacts-path "$T/a" -o "$T/pub" 2>&1 < /dev/null) && o=$(timeout 60 "$T/pub/Ryujinx.Audio.Backends.Apple" 2>&1 < /dev/null); r=$?
+o=$(MSBUILDDISABLENODEREUSE=1 env S2A_DOTNET_TIMEOUT_S=600 "$DN" publish "$P" -c Release -r $RID --artifacts-path "$T/a" -o "$T/pub" 2>&1 < /dev/null) && o=$(timeout 60 "$T/pub/Ryujinx.Audio.Backends.Apple" 2>&1 < /dev/null); r=$?
 if [ $r = 0 ]; then echo "通 ${P#$H/}（NativeAOT）：$(tail -1 <<< "$o" | cut -c1-120)"; echo "apple_audio_lifecycle 单测全过"; exit 0; fi
 echo "不通 ${P#$H/}（NativeAOT，rc=${r}）：$(tail -3 <<< "$o" | tr '\n' ' ' | cut -c1-300)"; echo "apple_audio_lifecycle 单测有不通"; exit 1
