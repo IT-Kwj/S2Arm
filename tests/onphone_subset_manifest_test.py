@@ -117,6 +117,8 @@ try:
 finally:
     builtins.open = _open
 have5 = {r for r, k in rows_kind(H / "pack/onphone/subset_manifest.tsv") if k == "文件"}
+# 只算仓库里的文件：同一进程里别的代码（门禁的读文件记录钩子写它自己的 gate2_reads.txt 等）经 open 碰到的仓库外文件与清单无关
+reads = {r for r in reads if r != ".." and not r.startswith("../")}
 miss5 = sorted(r for r in reads if not r.endswith(".csproj.user") and r not in have5)
 ck(f"⑤ 预编件源码摘要读的 {len(reads)} 个文件都在清单里（「文件」行）", reads and not miss5, str(miss5[:6]))
 print(f"{'✓' if not bad else '✗'} onphone_subset_manifest：{'全通' if not bad else '有不通'}")
