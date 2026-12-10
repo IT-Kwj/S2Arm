@@ -2962,7 +2962,7 @@ void rp_view_memo_stats(uint64_t *hit, uint64_t *miss) { *hit = atomic_load(&g_v
 // 窄作废（开关 nvk_view_reuse，缺省 0；1 = 按自己依赖的那几格判有效，2 = 照 1 命中再按原路取一遍逐次比对，不一致打红并用原路的）。每 1024 次重读，可局内切换。
 //   有效的条件：登记项（号）、序号→存储、存储本身（视图、可取用状态）三格都没动，且没有全表事件。等价判据：命中返回的视图 == 此刻按原路取到的视图（2 就是量它）。
 //   会错的条件：某个会改「取到哪个视图」的事件没有撞动对应的格——见 rev_* 的各调用处（与 g_memo_gen / g_ser_gen / g_treg_gen 的每一处一一对应）。
-static int view_reuse_mode(void) { static int v = -1; static unsigned k; if (v < 0 || !(++k & 1023)) v = nvn_plat_flag("nvk_view_reuse", 0); return v; }
+static int view_reuse_mode(void) { static int v = -1; static unsigned k; if (v < 0 || !(++k & 1023)) v = nvn_plat_flag("nvk_view_reuse", NVK_VIEW_REUSE_DEFAULT); return v; }
 static _Atomic uint64_t g_vr_hit, g_vr_chk, g_vr_bad;
 void rp_view_reuse_stats(uint64_t w[3]) { w[0] = atomic_load(&g_vr_hit) + __atomic_load_n(&g_vr_hit_own, __ATOMIC_RELAXED); w[1] = atomic_load(&g_vr_chk); w[2] = atomic_load(&g_vr_bad); }
 static int vr_fresh(const struct vm_ent *e) {
