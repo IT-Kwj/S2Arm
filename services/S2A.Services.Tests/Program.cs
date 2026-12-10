@@ -881,7 +881,8 @@ namespace S2A.Services.Tests
                 Check("游戏只收 Player1 → 虚拟手柄离开掌机格；再收掌机格 → 挪回", "Player1 / Player1 / Handheld", $"{only1} / {again} / {back}");
             }
             // 游戏声明的样式不收主手柄现在的样式（#359：开局「用你要用的手柄按 A」只收 掌机 / 单只 Joy-Con / 精灵球；Remap 只会 Pro ↔ 双 Joy-Con，原先直接断开）：
-            //   掌机档 → 掌机格；主机档（掌机格被 Remap 去掉）→ 单只右；游戏又收 Pro → 换回 Player1 的 Pro；只收双 Joy-Con 时 Pro 不动（Remap 自己换）
+            //   掌机档 → 掌机格；主机档（游戏不收 Pro / 双 Joy-Con）→ 改用掌机档（出图仍按主机分辨率，S2AAllowHandheldWhenDocked）；
+            //   游戏又收 Pro → 换回 Player1 的 Pro；只收双 Joy-Con 时 Pro 不动（Remap 自己换）
             {
                 var npads = Host.Device.Hid.Npads;
                 var full = npads.SupportedStyleSets; bool docked0 = Host.Device.System.State.DockedMode;
@@ -899,7 +900,7 @@ namespace S2A.Services.Tests
                 Host.Device.System.State.DockedMode = docked0; npads.SupportedStyleSets = full;
                 InputPump.SetPrimary(Host.Device, Ryujinx.HLE.HOS.Services.Hid.PlayerIndex.Handheld, Ryujinx.HLE.HOS.Services.Hid.ControllerType.Handheld);   // 还原
                 Check("游戏不收 Pro 手柄 → 换成它收的样式，再收 Pro 时换回（掌机档 / 主机档 / 只收双 Joy-Con）",
-                    "Handheld Handheld → Player1 ProController / Player1 JoyconRight → Player1 ProController / Player1 ProController → Player1 ProController", got);
+                    "Handheld Handheld → Player1 ProController / Handheld Handheld → Player1 ProController / Player1 ProController → Player1 ProController", got);
                 // D-JQGC：掌机档从掌机格起，手柄选择页只收 Pro / 双 Joy-Con → Player1 双 Joy-Con；游戏又收全部样式（含掌机）→ 留在双 Joy-Con、不退回掌机格；
                 //   之后游戏只收掌机（双 Joy-Con 不收了）→ 才退回掌机格
                 Host.Device.System.State.DockedMode = false; npads.SupportedStyleSets = full;
