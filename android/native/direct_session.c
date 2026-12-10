@@ -317,7 +317,6 @@ static void *custom_driver_open(const char *state_dir) {
     const char *how = "";
     if (driver_selection(selection, sizeof selection, &how)) {
         fprintf(stderr, "[vk-direct] 驱动选择：未设置\n");
-        fprintf(stderr, "[auto] vk driver: system（环境变量/系统属性/selected.txt 均未选择）\n");
         driver_log("选择：未设置");
         return NULL;
     }
@@ -405,16 +404,13 @@ static void *custom_driver_open(const char *state_dir) {
         return NULL;
     }
     fprintf(stderr, "[vk-direct] 自定义驱动已加载：%s%s（来源 %s；hooks 在 %s）\n", driver_dir, library, how, hooks);
-    driver_origin_set("外挂驱动 %s%s（选择来源 %s）", driver_dir, library, how);
+    // 驱动包自己报的名字 / 版本（meta.json 的 name / driverVersion）并进同一行来源：诊断包里一行看出这一局用的哪个驱动、从哪来（#2935）
+    char meta_name[96] = "", meta_version[96] = "";
+    s2a_meta_string(dir, "name", meta_name, sizeof meta_name);
+    s2a_meta_string(dir, "driverVersion", meta_version, sizeof meta_version);
+    driver_origin_set("外挂驱动 %s%s（name=%s，version=%s，选择来源 %s）", driver_dir, library,
+                      meta_name[0] ? meta_name : "无", meta_version[0] ? meta_version : "无", how);
     driver_log("adrenotools_open_libvulkan=ok");
-    // 逐驱动审计（同 Peanuts 的 [auto] 行）：支持日志里一眼看出这一局用的是哪个驱动、从哪来。
-    char auto_name[128] = "", auto_version[128] = "";
-    s2a_meta_string(dir, "name", auto_name, sizeof auto_name);
-    s2a_meta_string(dir, "driverVersion", auto_version, sizeof auto_version);
-    fprintf(stderr, "[auto] vk driver: custom name=%s version=%s selection=%s source=%s library=%s\n",
-            auto_name[0] ? auto_name : "(meta.json 无 name)",
-            auto_version[0] ? auto_version : "(meta.json 无 driverVersion)",
-            selection, how, library);
     g_custom_loader = handle;
     s2a_vk_loader_shim shim = {0};
     shim.gipa = (PFN_vkGetInstanceProcAddr)dlsym(handle, "vkGetInstanceProcAddr");
