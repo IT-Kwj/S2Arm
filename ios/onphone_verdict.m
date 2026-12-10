@@ -2,6 +2,7 @@
 // Copyright 2026 S2Arm contributors
 // 手机出包的段结论行与降级提示，说明见 ios/onphone_verdict.h。
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #include <string.h>
 #include "onphone_verdict.h"
 
@@ -85,4 +86,23 @@ double s2a_opp_eta(int n, const double *prior, const int *done, int cur, double 
     }
     if (rated) *rated = r;
     return rem;
+}
+
+int s2a_opp_test_action(const char *v, const char *docs, char *path, size_t cap) {
+    if (path && cap) path[0] = 0;
+    if (!v || !*v) return S2A_OPA_NONE;
+    static const struct { const char *name; int act; } plain[] = {{"open", S2A_OPA_OPEN}, {"resume", S2A_OPA_RESUME}, {"discard", S2A_OPA_DISCARD}};
+    for (size_t i = 0; i < sizeof plain / sizeof plain[0]; i++) if (!strcmp(v, plain[i].name)) return plain[i].act;
+    int act = !strncmp(v, "pack:", 5) ? S2A_OPA_PACK : !strncmp(v, "keys:", 5) ? S2A_OPA_KEYS : S2A_OPA_BAD;
+    if (act == S2A_OPA_BAD || !docs || !path) return S2A_OPA_BAD;
+    const char *rel = v + 5;
+    if (!*rel || *rel == '/') return S2A_OPA_BAD;
+    for (const char *c = rel; *c;) {   // 逐段看：任何一段是 .. 就拒（不让测试开关指到容器外）
+        size_t n = strcspn(c, "/");
+        if (n == 2 && c[0] == '.' && c[1] == '.') return S2A_OPA_BAD;
+        c += n; while (*c == '/') c++;
+    }
+    int w = snprintf(path, cap, "%s/%s", docs, rel);
+    if (w < 0 || (size_t)w >= cap) { if (cap) path[0] = 0; return S2A_OPA_BAD; }
+    return act;
 }

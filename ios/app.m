@@ -1290,6 +1290,7 @@ void s2a_shell_library_appeared(void) {
 #if !TARGET_OS_TV
     void s2a_pipelines_bg_kick(const char *); s2a_pipelines_bg_kick(NULL);   // ios/onphone_pack.m：上次没编完的装完后台基础管线接着编（被杀 / 玩着退出不丢进度）
     void s2a_onphone_pack_offer_resume(void); s2a_onphone_pack_offer_resume();   // 上次出包没做完（被杀 / 失败）：弹出包页等玩家继续或放弃
+    void s2a_onphone_pack_test_action(void); s2a_onphone_pack_test_action();   // 验收用测试开关 S2A_ONPHONE_ACTION（不设时什么都不做）
 #endif
 }
 int s2a_game_install_state(const char *proc_docs, const char *gid);   // pack_apply.c
