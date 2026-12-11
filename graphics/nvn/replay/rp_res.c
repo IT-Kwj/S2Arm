@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1   // process_vm_readv (rp_cpu_peek.h)
+#endif
 #include "rp_res.h"
 // 弱链接[replay]：nvn_gpu_pool_update
 // 弱链接[replay]：nvn_gpu_pool_texture_at
@@ -44,6 +47,8 @@ struct rp_tex {
                                //   贴图对象会先于存储释放、地址被别的对象复用（11-30 play15：按指针读到 25x1203777424 这类垃圾描述）
     uint8_t uploaded;
     uint8_t ever_uploaded;   // WriteTexels 会使 uploaded 失效，下一次传输仍属于重传
+    uint8_t pre;             // 跨局预上传（rp_tex_pre.inc）：0 = 非预上传，1 = 已预上传待首次真用，2 = 已命中
+    uint64_t pre_fp;         // 预上传时的首尾 4 KiB 指纹（首次真用时带入本帧录制，防隔局丢失）
     uint8_t need_init;         // 刚建的存储，初始内容还没定（init_content）
     uint8_t zero_pending;      // 初始内容该是全零、还没填：等第一个通道用清零载入做掉（rp_view_for_attach / rp_tex_take_zero）
     uint8_t in_alias;
@@ -96,6 +101,13 @@ static void rs_cpu_back_locked(const tex_t *t, struct rp_tex *x);   // rp_rscale
 static void rs_present_check(const tex_t *t);
 static void rs_pool_note(int base, uint32_t n);
 static void rs_reset_locked(void);
+static void tp_first_upload(const tex_t *t, uint64_t up_ns);
+static void tp_hit(const tex_t *t, struct rp_tex *x);
+static void tp_reset(void);
+static uint64_t tp_now_ns(void);
+static _Thread_local int g_tp_active;
+static _Thread_local nvn_gpu_cmd g_tp_pre_cmd;
+static _Thread_local uint64_t g_tp_pre_sub;
 enum { ALIAS_USE_FLAGS = NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_ADAPTIVE_ZCULL | NVN_TEXTURE_FLAGS_DEPTH16_PREFER_FAST_CLEAR | NVN_TEXTURE_FLAGS_ZCULL_SUPPORT_STENCIL };
 enum { SWZ_IDENTITY = 2 | 3 << 3 | 4 << 6 | 5 << 9 };   // tex_builder_t.swz 打包法下的 R G B A：等于没设
 static void alias_key_of(alias_key *k, const tex_t *t) { memset(k, 0, sizeof *k); k->pool = (uint64_t)(uintptr_t)t->pool; k->off = t->off; k->d = t->d; k->d.flags &= ~(int)ALIAS_USE_FLAGS; }
@@ -2281,6 +2293,10 @@ static void alias_take_over(const alias_key *nk, uint64_t nsize) {
 static int tex_clear_pending(nvn_gpu_cmd c) { return c && rp_pass_tex_clear_before_tex && &rp_tex_clear_active && rp_tex_clear_active; }
 static void tex_clear_before(const tex_t *t, nvn_gpu_cmd c) { if (tex_clear_pending(c)) rp_pass_tex_clear_before_tex(c, t); }
 static nvn_gpu_cmd tex_upload_cmd(const tex_t *t, struct rp_tex *x) {
+    if (g_tp_pre_cmd) {
+        x->up_sub = g_tp_pre_sub;
+        return g_tp_pre_cmd;
+    }
     if (rp_pass_tex_clear_xfer && rp_pass_tex_clear_xfer(NULL,
             &(struct rp_tex_clear_access){.tex = t, .image = x->g}))
         x->up_sub = rp_sub_serial();
@@ -2530,6 +2546,7 @@ static struct rp_tex *tex_resolve_locked(const tex_t *t, nvn_gpu_cmd c, int plai
         if (track_linear) x->cpu = 1;
         nvn_hm_put(&g_by_serial, &t->serial, x); sers_add(x, t->serial); ser_gen_bump(); rev_ser(t->serial); x->src = *t; x->has_src = 1;
     }
+    if (!g_tp_active && x->pre == 1) tp_hit(t, x);
     if (plain && c && bc1_replay_format(t->d.format) && nvn_gpu_tex_bc1_unwrap) {
         x->prefer_plain = 1;
         if (!tex_require_plain(x, c)) return NULL;
@@ -2593,11 +2610,17 @@ static struct rp_tex *tex_resolve_locked(const tex_t *t, nvn_gpu_cmd c, int plai
                 const char *trigger = NULL; texdiag_sample sample = {0};
                 if (diag) { trigger = first ? "first" : x->check_dirty ? "retry" : !x->span ? "untracked" : nvn_dirty_tracking_unreliable() ? "unreliable" : "dirty"; sample = texdiag_begin(t); }
                 const uint64_t u0_ = xc ? res_now() : 0;
+                const uint64_t tp_u0_ = (xc && first && !g_tp_active) ? tp_now_ns() : 0;
                 int pr = xc ? upload_linear_dirty(t, x, xc) : 1;   // 线性单级二维：只传脏行（不适用返回 -1 再整张传）
                 if (xc && pr < 0) pr = upload_bl_dirty(t, x, xc);   // 块线性：只传脏页装的纹素矩形（不适用返回 -1 再整张传）
                 int ur = xc && pr < 0 ? upload_all(t, x, xc, 1, NULL) : 0;
-                if (xc) up_ns_add(res_now() - u0_);
+                const uint64_t up_elapsed_ = xc ? res_now() - u0_ : 0;
+                if (xc) up_ns_add(up_elapsed_);
                 int success = xc && (pr == 0 || (pr < 0 && ur == 0));
+                if (!g_tp_active && first && success && !x->sparse) {
+                    const uint64_t tp_elapsed_ = tp_u0_ ? (tp_now_ns() - tp_u0_) : up_elapsed_;
+                    tp_first_upload(t, tp_elapsed_);
+                }
                 if (diag) texdiag_end(&sample, t, x, first, trigger, success);   // 先收尾：回收快照、记事件（-2 延迟也按 unknown_upload 记）
                 // 推迟（GPU 写还没落回游戏内存 / 池里有在途的缓冲写，-2 在动存储之前返回）：这次不传，下次取用必重查重传（check_dirty）。
                 //   存储里已有内容（传过）就用它画这一笔：读的是写入者自己那份时它就是 GPU 的最新内容，别的情形是上一版内容、晚一帧换新；
@@ -4225,6 +4248,7 @@ static void pool_cache_reset(void) {
 }
 
 void rp_res_reset(void) {
+    rp_tex_pre_stop_flush();
     pool_cache_reset();   // 池快照先放（引用着零贴图 / 视图 / 采样器）
     pthread_mutex_lock(&g_rmu);
     g_afbc_key_count = 0;
@@ -4277,6 +4301,7 @@ void rp_res_reset(void) {
     atomic_store_explicit(&g_sample_pin_lf, -1, memory_order_relaxed);
     rs_reset_locked();
     pthread_mutex_unlock(&g_rmu);
+    tp_reset();
 }
 
 int rp_res_tex_built(void) { pthread_mutex_lock(&g_rmu); int n = g_built; pthread_mutex_unlock(&g_rmu); return n; }
@@ -4334,6 +4359,13 @@ int rp_tex_storage_aliases(const tex_t *a, const tex_t *b) {
 }
 
 #include "rp_rscale.inc"
+// 弱链接[replay]：rp_tex_pre_live_and_pool
+// 弱链接[replay]：rp_post_sub_begin
+// 弱链接[replay]：rp_post_sub_commit
+// 弱链接[replay]：rp_post_sub_abort
+// 弱链接[replay]：rp_tex_pre_mem_avail
+// 弱链接[replay]：rp_tex_pre_now_ns
+#include "rp_tex_pre.inc"
 
 // ---------- 帧录（rp_frec.inc）：登记表存盘 / 恢复 ----------
 // 存的是「回放一帧之前必须先有」的登记：贴图 / 图像登记快照（tex_t / view_t 原样，里面的地址指向游戏窗口，回放按原址映射）、

@@ -467,6 +467,7 @@ s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/resolve_memo_mutation_test.py"
 # resolve_log 跨 64 页字合并连续脏区间：撤合并 / 桥接间隙 / 漏尾冲 / 错查尾字旧位 / 撤非对齐裁剪 / 撤单段上限，6 个变异各撤一处必红（纯宿主 C）
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/buf_log_coalesce_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/tex_bl_dirty_mutation_test.py"
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/tex_pre_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/ts_true_mutation_test.py"
 # ReadTexels 读 GPU 内容（rp_read_texels.inc / 旁路段 / rp_entry 分支）：等之前的活、提交锁、行距片距、READBACK 与块对齐、栅栏推进、提交内拒绝、修前，各撤一处必红（纯宿主 C）
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/read_texels_gpu_mutation_test.py"

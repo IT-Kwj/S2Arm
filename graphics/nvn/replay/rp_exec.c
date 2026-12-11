@@ -811,7 +811,6 @@ static void seg_cut(int next_occ) {
     rp_dirty_all();
 }
 
-static uint64_t sub_commit_body(void);
 // 本次提交里录的栅栏同步（nvnCommandBufferFenceSync → OP_FENCE_SYNC）：回放走到这条时只记下，提交交给后端之后再按这次提交的栅栏值发布。
 //   回放走到就发布的话，游戏线程能在提交之前看到这个值去等，后端回「从未提交过」，前端按超时报给游戏
 //   （真机：虚幻 NVNRHI 无限等拿到 TIMEOUT_EXPIRED 即断言中止，红行全是「所等 = 最近提交 + 一格」）。
@@ -828,15 +827,20 @@ static void fsync_defer(sync_t *s) {
     }
     g_fsync[g_nfsync++] = s;
 }
+// 弱链接[replay]：rp_tex_pre_tick
+void rp_tex_pre_tick(void) __attribute__((weak));
+static uint64_t sub_commit_body(int *committed_ok);
 uint64_t nvn_be_sub_commit(void) {
-    const uint64_t f = sub_commit_body();
+    int ok = 0;
+    const uint64_t f = sub_commit_body(&ok);
+    if (ok && rp_tex_pre_tick) rp_tex_pre_tick();
     rp_tex_hold_end();
     rp_buf_hold_end();   // 回放窗口关（各条返回路径都经过这里）：窗口里别的线程销毁池延后的镜像缓冲此刻才放，命令已 cmd_ref 的由后端保活
     return f;
 }
 // 弱链接[replay]：rp_pass_flush_submit
 void rp_pass_flush_submit(nvn_gpu_cmd c) __attribute__((weak));
-static uint64_t sub_commit_body(void) {
+static uint64_t sub_commit_body(int *committed_ok) {
     struct rp_rec *const R = rp_rec_cur;
     struct sub *s = g_sub;   // g_sub 留到线性回写登记之后再清（下面）
     if (rp_pass_flush_submit) rp_pass_flush_submit(g_cmd); else rp_pass_flush(g_cmd);   // 打开的通道与待折清除不跨提交（落地按「提交收尾」计数；单编本文件、通道换替身的宿主用例没有它）
@@ -885,6 +889,7 @@ static uint64_t sub_commit_body(void) {
     __atomic_store_n(&g_fence, f, __ATOMIC_RELEASE);   // 发布在回写环之后：等待线程按获取读到 f 时，这次提交的回写类别已经在环里（mid_only_ts）
     fsync_publish(f);   // 这次提交已交给后端：录在里面的栅栏同步此刻才对游戏线程可见
     rp_debug_dump_poll(&g_fence);   // 调试开关 nvk_dump：有登记才做事
+    if (committed_ok) *committed_ok = 1;
     return f;
 }
 
@@ -920,6 +925,30 @@ uint64_t rp_side_commit(nvn_gpu_cmd c) {
     if (!nvn_gpu_ok(rp_gt_commit(c, f, side_done, (void *)(uintptr_t)f, rp_frame(), &err))) { red("旁路段提交失败：%s", err.why); return 0; }
     pf_add(RP_PERF_SEG_SIDE, 1);
     return f;
+}
+nvn_gpu_cmd rp_post_sub_begin(const char *label, uint64_t *sub_serial_out) {
+    struct rp_rec *const R = rp_rec_cur;
+    if (g_sub || g_cmd || g_pre) return NULL;
+    nvn_gpu_err err = {0}; nvn_gpu_cmd_desc d = {0, label}; nvn_gpu_cmd c = NULL;
+    if (!nvn_gpu_ok(nvn_gpu_cmd_begin(&d, &c, &err)) || !c) return NULL;
+    g_sub_serial++;
+    if (sub_serial_out) *sub_serial_out = g_sub_serial;
+    return c;
+}
+int rp_post_sub_commit(nvn_gpu_cmd c) {
+    if (!c) return 0;
+    const uint64_t f = g_fence + SUB_STEP;
+    nvn_gpu_err err = {0};
+    __atomic_store_n(&g_fence, f, __ATOMIC_RELEASE);
+    if (!nvn_gpu_ok(rp_gt_commit(c, f, side_done, (void *)(uintptr_t)f, rp_frame(), &err))) {
+        red("贴图预上传旁路段提交失败：%s", err.why);
+        return 0;
+    }
+    pf_add(RP_PERF_SEG_SIDE, 1);
+    return 1;
+}
+void rp_post_sub_abort(nvn_gpu_cmd c) {
+    if (c) nvn_gpu_cmd_abort(c);
 }
 // 第 f 帧在 GPU 上的时间（毫秒，rp_gpu_time.h）；这一帧还有段没完成、有段没给时长、或没交段时 -1。rp_entry.c 的 nvn_be_gpu_ms 调
 double rp_gpu_frame_ms(uint64_t f) { return rp_gt_frame_ms(f); }

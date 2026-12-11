@@ -10,6 +10,8 @@ int rp_pool_count(void);                // 已登记的内存池个数
 uint64_t rp_pool_fast_hits(void);       // 调用线程的快路命中累计（只读；测试与调优观测点）
 void rp_pool_memo_stats(uint64_t *hits, uint64_t *lookups);   // 池查找的线程内备忘（rp_entry.c）：调用线程自己的累计命中数、查找数
 int rp_tex_live_n(void);                // 活贴图对象个数（只是登记数，不等于已建图的个数）
+int rp_tex_is_live(uint64_t serial);    // 贴图对象当前是否存活（未 Finalize）
+int rp_tex_pre_live_and_pool(uint64_t serial, uint64_t addr, uint64_t len);   // 同一把 g_mu 下原子校验存活与池覆盖
 int rp_depth_zero(void);                // NVN 深度模式：1 = 近平面为 0
 int rp_origin_lower_left(void);         // NVN 窗口原点：1 = 左下
 int rp_present_lower_left(void);        // 上屏翻转：被上屏窗口建时的原点（没有窗口说过 = 当前原点）
@@ -18,6 +20,10 @@ uint64_t rp_frame(void);                // 前端给的当前帧号
 int rp_in_submit(void);
 nvn_gpu_cmd rp_side_begin(const char *label);
 uint64_t rp_side_commit(nvn_gpu_cmd c);
+// 主段交出后、回放持锁/保活窗口关闭前的 post-commit 旁路段（仅用于帧间预算贴图预上传）
+nvn_gpu_cmd rp_post_sub_begin(const char *label, uint64_t *sub_serial_out);
+int rp_post_sub_commit(nvn_gpu_cmd c);
+void rp_post_sub_abort(nvn_gpu_cmd c);
 void nvn_be_read_texels_gpu_stats(uint64_t out[4]);   // rp_entry.c：ReadTexels 读 GPU 内容的读数（次数 / 等之前的活共纳秒 / 最长纳秒 / 读回共纳秒）
 
 // ---------- 内存池镜像（rp_buf.c）----------

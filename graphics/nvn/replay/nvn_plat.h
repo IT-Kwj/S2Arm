@@ -107,6 +107,15 @@ int nvn_plat_flag(const char *name, int dflt);
 #define NVK_SPLIT_IDLE_PASS_DEFAULT 0
 #endif
 
+// 跨局首用贴图双指纹验证预算预上传（nvk_tex_pre，rp_tex_pre.inc）：安卓缺省 1（录制+预上传）；
+//   0 = 全关（零指纹/零录制/零写盘，供纯净 ABBA 对照且保留既有 tex_pre.tsv）；2 = 仅录制不预上传。
+//   非安卓平台缺省 0，不干扰 iOS/macOS/鸿蒙。
+#if defined(__ANDROID__)
+#define NVK_TEX_PRE_DEFAULT 1
+#else
+#define NVK_TEX_PRE_DEFAULT 0
+#endif
+
 enum { NVN_PLAT_DIR_CACHE = 0, NVN_PLAT_DIR_DIAG = 1 };
 // 可写目录（管线缓存 / 诊断输出）。返回的指针进程内一直有效；没有这类目录返回 NULL，调用方不落盘。线程：任意。
 const char *nvn_plat_dir(int which);
