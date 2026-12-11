@@ -9,9 +9,6 @@
 #include <stdatomic.h>
 #include <string.h>
 #include "../../graphics/track/s2a_track.h"
-#if defined(__APPLE__)
-#include <mach/mach.h>
-#endif
 static _Atomic uint64_t g_frames;
 static _Atomic int g_stall_stop;
 static pthread_t g_stall_thread;
@@ -161,10 +158,8 @@ uint64_t s2a_ap_stall_ticks(void) { return atomic_load(&g_stall_ticks); }
 //   都按 dlsym 取，缺符号记 -1（同外因四态）
 static void stall_tag(char *w, size_t n, uint64_t f, int sec, int foc, int frz) {
     long long fp = -1, av = -1;
-#if defined(__APPLE__)
-    task_vm_info_data_t vi; mach_msg_type_number_t c = TASK_VM_INFO_COUNT;
-    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &c) == KERN_SUCCESS) fp = (long long)(vi.phys_footprint >> 20);
-#endif
+    uint64_t (*foot)(void) = (uint64_t (*)(void))dlsym(RTLD_DEFAULT, "s2a_host_footprint");   // hostmem_apple.c（平台件；读不到回 0）
+    if (foot) { uint64_t b = foot(); if (b) fp = (long long)(b >> 20); }
     uint64_t (*avail)(void) = (uint64_t (*)(void))dlsym(RTLD_DEFAULT, "s2a_host_mem_avail");   // hostmem_apple.c
     int (*thermal)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "dm_thermal_now");               // ios/app.m、Mac host_main.c
     if (avail) av = (long long)(avail() >> 20);
