@@ -242,6 +242,7 @@ lib graphics/nvn/gfx/gl/gl_tex.m
 lib graphics/nvn/gfx/gl/gl_widen.inc
 lib graphics/nvn/gfx/nvn/hle_nvn.c
 lib graphics/nvn/gfx/nvn/include/nvn.h
+lib graphics/nvn/gfx/nvn/mem_cap.h
 lib graphics/nvn/gfx/nvn/nvn2.c
 lib graphics/nvn/gfx/nvn/nvn2.h
 lib graphics/nvn/gfx/nvn/nvn2_cmd.h
