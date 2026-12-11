@@ -737,3 +737,4 @@
 20261208-0741-maxwell-prmt.patch
 20261208-1440-ldn-connect-event-order.patch
 20261210-0520-apple-audio-rebuild-spare.patch
+20261211-0142-bsd-fd-table-log.patch
