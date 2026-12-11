@@ -46,7 +46,10 @@ int rp_depth_zero(void) { return 0; }
 int rp_origin_lower_left(void) { return 0; }
 void rp_perf_add(int index, uint64_t value) { if (index == RP_PERF_BINST_ONE) first_instance_copies += (int)value; }
 uint64_t rp_frame(void) { return 1; }   // #996：rp_draw 首用策略按帧号判（rp_entry.c 的替身）
-uint64_t rp_seg_serial(void) { return 1; }
+// 段号：产品里每个后端段递增（rp_exec.c），回放的驱动表 / 绑定 / 管线复用都按「命令缓冲 + 段号」认。每个用例开一个新命令缓冲 = 新段；
+//   恒为 1 时命令缓冲指针一旦被复用，后一个用例会拿到前一个用例那一段的暂存（bank 2 画过之后，参照用例读到 DRV2 的全 0）。
+static uint64_t g_test_seg = 1;
+uint64_t rp_seg_serial(void) { return g_test_seg; }
 void rp_occl_draw(nvn_gpu_cmd c) { (void)c; }
 int rp_post_gpu_write(uint64_t a, uint64_t n) { (void)a; (void)n; return 0; }
 int rp_pool_find(uint64_t a, uint64_t n, const uint8_t **m, uint64_t *s) { (void)a; (void)n; (void)m; (void)s; return 0; }
@@ -182,6 +185,7 @@ static int run_case(const char *tag, const char *fs_json_fmt, const uint8_t *vs_
     uint64_t d0 = 0, k0 = 0; rp_draw_stats(&d0, &k0);
     nvn_gpu_buf rb = make_buf(64, NVN_GPU_MEM_SHARED, NULL);
     memset(buf_cpu(rb), 0xEE, 64);   // 没画时读回仍是哨兵，不会被误当像素
+    g_test_seg++;   // 新命令缓冲 = 新段
     nvn_gpu_cmd cmd = begin_cmd(); p_draw draw = {0}; draw.prim = 4; draw.count = 3; draw.instances = 1;
     pass_began = 0;
     if (indirect_buffer) draw.ind = (uintptr_t)&indirect_args;
@@ -267,7 +271,9 @@ int main(int argc, char **argv) {
         CHECK(nvk_shader_open() == 0, "start shader session for c0 read switch");
         const char *tag = static_reads ? "indirect-on" : "indirect-off";
         drew = run_case(tag, FS_BANK0, vs_spv, vs_n, fs_spv, fs_n, addr, px, &rej, &hit);
-        CHECK(drew && hit == 1 && !rej && !memcmp(px, expected, sizeof px), "%s: same 16 RGBA pixels", tag);
+        { int d = -1; for (int i = 0; i < 64 && d < 0; i++) if (px[i] != expected[i]) d = i;
+          CHECK(drew && hit == 1 && !rej && d < 0, "%s: same 16 RGBA pixels (drew %d hits+%llu rejects+%llu, first diff byte %d got %02x want %02x)",
+                tag, drew, (unsigned long long)hit, (unsigned long long)rej, d, d < 0 ? 0 : px[d], d < 0 ? 0 : expected[d]); }
         CHECK(first_instance_copies == !static_reads, "%s: copies=%d expected=%d", tag, first_instance_copies, !static_reads);
         drew = run_case(static_reads ? "read-on" : "read-off", FS_BANK0, vs_spv, vs_n, read_spv, read_n, addr, px, &rej, &hit);
         CHECK(drew && hit == 1 && !rej && first_instance_copies == 1, "%s: actual 0x644 read must copy", tag);
