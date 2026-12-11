@@ -161,6 +161,8 @@ struct nvn_gpu_buf_s {
     uint8_t *mapped;
     uint64_t bytes;
     uint64_t va;
+    uint64_t sub_off, sub_len;
+    uint16_t sub_block1;   // 0 = 此缓冲独占 memory，非零 = 共享 slab 的槽号加 1
     int mem_kind;
     VkMemoryPropertyFlags memory_flags;   // 实际分配的类型，回写按这个判断直接读或暂存
     int released;
@@ -720,6 +722,7 @@ enum bcdec_state { BCDEC_IDLE, BCDEC_RUNNING, BCDEC_READY, BCDEC_FAILED };
 struct nvn_gpu_vk {
     struct s2a_vk_device *dev;
     PFN_vkGetImageMemoryRequirements2 image_requirements2;
+    PFN_vkGetBufferMemoryRequirements2 bufsub_requirements2;
     int dedicated_rt_alloc;
     int rp_dep_narrow;
     struct nvn_vk_bcdec *bc;   // READY 后只读，随会话销毁
@@ -761,6 +764,7 @@ struct nvn_gpu_vk {
     int closed;
     _Atomic int stop;
     int busy;
+    int buf_creates_active;   // 已准入的共享 slab 缓冲创建，close 须等发布或回滚结束
     int commit_active;   // 正在 commit 的线程数：close 要等它归零才拆资源
     int pipe_calls_active;   // 已准入的图形 / 计算管线调用；close 锁住入口后等它们完整退出
     int close_active;    // 已有一个线程在跑 close，防止重复 join
@@ -2273,15 +2277,15 @@ static void unlink_buf_locked(struct nvn_gpu_vk *vk, struct nvn_gpu_buf_s *b) {
     b->all_next = NULL;
 }
 
+#include "backend_vulkan_buf_suballoc.inc"
+
 static void retire_one(struct nvn_gpu_vk *vk, struct nvn_gpu_buf_s *b) {
     nvn_gpu_retired_fn cb = b->retired;
     void *user = b->retired_user;
     pthread_mutex_lock(&g_mu);
     unlink_buf_locked(vk, b);
     pthread_mutex_unlock(&g_mu);
-    if (b->mapped && vk->d) vkUnmapMemory(vk->d, b->memory);
-    if (b->buffer) vkDestroyBuffer(vk->d, b->buffer, NULL);
-    if (b->memory) vkFreeMemory(vk->d, b->memory, NULL);
+    buffer_destroy_storage(vk->d, b);
     b->buffer = VK_NULL_HANDLE;
     b->memory = VK_NULL_HANDLE;
     b->mapped = NULL;
@@ -2793,9 +2797,7 @@ static void finish_cmd(struct nvn_gpu_cmd_s *c, int executed) {
         pthread_mutex_lock(&g_mu);
         unlink_buf_locked(&g, b);
         pthread_mutex_unlock(&g_mu);
-        if (b->mapped) vkUnmapMemory(g.d, b->memory);
-        if (b->buffer) vkDestroyBuffer(g.d, b->buffer, NULL);
-        if (b->memory) vkFreeMemory(g.d, b->memory, NULL);
+        buffer_destroy_storage(g.d, b);
         free(b);
     }
     for (uint32_t i = 0; i < c->npasses; i++) {
@@ -3787,6 +3789,9 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     g.dev = dev;
     if (s2a_vk_effective_api(dev->properties.apiVersion) >= VK_API_VERSION_1_1)
         g.image_requirements2 = (PFN_vkGetImageMemoryRequirements2)vkGetDeviceProcAddr(dev->device, "vkGetImageMemoryRequirements2");
+    if (s2a_vk_effective_api(dev->properties.apiVersion) >= VK_API_VERSION_1_1 &&
+        nvn_plat_flag("nvk_bufsub", 1))
+        g.bufsub_requirements2 = (PFN_vkGetBufferMemoryRequirements2)vkGetDeviceProcAddr(dev->device, "vkGetBufferMemoryRequirements2");
     g.dedicated_rt_alloc = g.image_requirements2 && nvn_plat_flag("nvk_dedicated_rt_alloc", 1) == 1;
     // 管线模板和实际通道的依赖必须兼容。属性变更从下一次打开后端起生效。
     g.rp_dep_narrow = nvn_plat_flag("nvk_rp_dep_narrow", 1) != 0;
@@ -4044,7 +4049,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     // ②③④ 等在途段 / 退休队列 / 并发 commit / 管线调用全部结束。
     pthread_mutex_lock(&g_mu);
     for (;;) {
-        if (!g.qhead && !g.busy && !g.rhead && g.commit_active == 0 && g.pipe_calls_active == 0) {
+        if (!g.qhead && !g.busy && !g.rhead && g.commit_active == 0 && g.pipe_calls_active == 0 && !g.buf_creates_active) {
             wsi_close_locked();   // 在途段都完成了：还接着的面连同交换链一起收掉
             // 先销毁视图、放下其持有的底层缓冲引用，再由 worker 完成退休回调。
             while (g.pools) pool_destroy_locked(g.pools);
@@ -4056,7 +4061,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
         if (now >= deadline) {
             g.close_active = 0;
             pthread_mutex_unlock(&g_mu);
-            return fail(err, NVN_GPU_E_TIMEOUT, "close 时限内未完成在途段 / 退休 / 提交 / 管线调用（保留资源，可再调一次）");
+            return fail(err, NVN_GPU_E_TIMEOUT, "close 时限内未完成在途段 / 退休 / 提交 / 管线调用 / 缓冲创建（保留资源，可再调一次）");
         }
         struct timespec ts;
         deadline_after(&ts, deadline - now);
@@ -4089,13 +4094,12 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     pthread_mutex_unlock(&g_mu);
     while (b) {
         struct nvn_gpu_buf_s *next = b->all_next;
-        if (b->mapped) vkUnmapMemory(g.d, b->memory);
-        if (b->buffer) vkDestroyBuffer(g.d, b->buffer, NULL);
-        if (b->memory) vkFreeMemory(g.d, b->memory, NULL);
+        buffer_destroy_storage(g.d, b);
         free(b->cold_ledger);
         free(b);
         b = next;
     }
+    bufsub_close(g.d);
     clr_close();
     dtx_close();
     depth_blit_close();
@@ -4280,24 +4284,45 @@ static void pipe_call_test_gate(void) {
 // prefer_cached：主机可见的缓冲优先挑 HOST_CACHED 的显存类型（本机有 DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT|HOST_CACHED，类型 6）。
 // 暂存缓冲（每帧约 9 MB 常量缓冲 + 顶点镜像落盘）是 CPU 反复小段写的：写在缓存内存上比写在不缓存映射上快数倍，
 // 且该类型带 coherent 位、不需要显式 flush（见坑记录续 21 的带宽争用读数）。
-enum { BUF_COHERENT, BUF_PREFER_CACHED, BUF_READBACK_CACHED };
+enum { BUF_COHERENT, BUF_PREFER_CACHED, BUF_READBACK_CACHED, BUF_ALLOW_SUBALLOC = 4 };
+
+static void buf_create_leave(const int *admitted) {
+    if (!*admitted) return;
+    pthread_mutex_lock(&g_mu);
+    g.buf_creates_active--;
+    if (g.closing) pthread_cond_broadcast(&g_cv);
+    pthread_mutex_unlock(&g_mu);
+}
 static nvn_gpu_rc buf_create_impl(uint64_t bytes, int mem, const void *init, int memory_policy, nvn_gpu_buf *out, nvn_gpu_err *err);
 nvn_gpu_rc nvn_gpu_buf_create(uint64_t bytes, int mem, const void *init, nvn_gpu_buf *out, nvn_gpu_err *err) {
     // 开关 nvk_mem_cached：所有主机可见缓冲（含池镜像）也走 HOST_CACHED 类型。缺省跟随重叠档（nvk_sync_lag≠0 时开）：
     // 默认档 A/B 中性（绑定 5.2 / 回放 33.2 / GPU 忙 39.0–39.5），而重叠档里 CPU 直写镜像 550 KB/帧与显卡抢带宽，
     // 开了之后顶点流 22–25 → 17.9 毫秒、帧 p50 52 → 50（读数见坑记录续 23）。
-    static int all_cached = -1; static unsigned k;
-    if (all_cached < 0 || !(++k & 255)) all_cached = nvn_plat_flag("nvk_mem_cached", nvn_plat_flag("nvk_sync_lag", 0) != 0) != 0;
-    return buf_create_impl(bytes, mem, init, all_cached, out, err);
+    static _Atomic int all_cached = -1;
+    static _Atomic unsigned calls;
+    const unsigned call = atomic_fetch_add_explicit(&calls, 1, memory_order_relaxed);
+    int cached = atomic_load_explicit(&all_cached, memory_order_relaxed);
+    if (cached < 0 || !((call + 1) & 255)) {
+        cached = nvn_plat_flag("nvk_mem_cached", nvn_plat_flag("nvk_sync_lag", 0) != 0) != 0;
+        atomic_store_explicit(&all_cached, cached, memory_order_relaxed);
+    }
+    const int pool = mem == NVN_GPU_MEM_SHARED && bytes && bytes <= BUF_SUB_MAX_BYTES ? BUF_ALLOW_SUBALLOC : 0;
+    return buf_create_impl(bytes, mem, init, cached | pool, out, err);
 }
 static nvn_gpu_rc buf_create_impl(uint64_t bytes, int mem, const void *init, int memory_policy, nvn_gpu_buf *out, nvn_gpu_err *err) {
     if (!out) return fail(err, NVN_GPU_E_ARG, "out 为空");
     *out = NULL;
     if (!g_open) return fail(err, NVN_GPU_E_STOPPED, "后端未打开");
+    int admitted __attribute__((cleanup(buf_create_leave))) = 0;
     pthread_mutex_lock(&g_mu);
     int closing = g.closing;
+    if (!closing && (memory_policy & BUF_ALLOW_SUBALLOC) && g.bufsub_requirements2) {
+        g.buf_creates_active++;
+        admitted = 1;
+    }
     pthread_mutex_unlock(&g_mu);
     if (closing) return fail(err, NVN_GPU_E_STOPPED, "会话正在关闭");
+    memory_policy &= ~BUF_ALLOW_SUBALLOC;
     // 不按 maxMemoryAllocationSize 预先拒：规范里它是提示（超过「可能」失败、不保证失败），Adreno 830 原厂驱动上
     //   1508 MiB 的分配实测成功，而上限报 1 GiB（11-14，#1070：1.47 GiB 的池镜像被这里拦下、整局黑屏）。真分配不出来时
     //   下面 vkAllocateMemory 照实报驱动的错误码。
@@ -4325,7 +4350,17 @@ static nvn_gpu_rc buf_create_impl(uint64_t bytes, int mem, const void *init, int
         return fail(err, NVN_GPU_E_OOM, "vkCreateBuffer 失败（%llu 字节）", (unsigned long long)bytes);
     }
     VkMemoryRequirements req;
-    vkGetBufferMemoryRequirements(g.d, b->buffer, &req);
+    VkMemoryDedicatedRequirements dedicated = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
+    if (admitted) {
+        const VkBufferMemoryRequirementsInfo2 query = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2, .buffer = b->buffer,
+        };
+        VkMemoryRequirements2 requirements = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &dedicated,
+        };
+        g.bufsub_requirements2(g.d, &query, &requirements);
+        req = requirements.memoryRequirements;
+    } else vkGetBufferMemoryRequirements(g.d, b->buffer, &req);
     VkMemoryPropertyFlags want = is_shared(mem) ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
                                                 : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     uint32_t type = UINT32_MAX;
@@ -4339,29 +4374,39 @@ static nvn_gpu_rc buf_create_impl(uint64_t bytes, int mem, const void *init, int
         return fail(err, readback ? NVN_GPU_E_UNSUPPORTED : NVN_GPU_E_OOM,
                     "找不到满足要求的显存类型（兼容类型位 0x%x）", req.memoryTypeBits);
     }
-    VkMemoryAllocateInfo ai;
-    memset(&ai, 0, sizeof ai);
-    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    ai.allocationSize = req.size;
-    ai.memoryTypeIndex = type;
-    if (vkAllocateMemory(g.d, &ai, NULL, &b->memory) != VK_SUCCESS) {
-        vkDestroyBuffer(g.d, b->buffer, NULL);
-        free(b);
-        return fail(err, NVN_GPU_E_OOM, "vkAllocateMemory 失败");
-    }
-    if (vkBindBufferMemory(g.d, b->buffer, b->memory, 0) != VK_SUCCESS) {
-        vkFreeMemory(g.d, b->memory, NULL);
-        vkDestroyBuffer(g.d, b->buffer, NULL);
-        free(b);
-        return fail(err, NVN_GPU_E_OOM, "vkBindBufferMemory 失败");
-    }
     b->bytes = bytes;
     b->mem_kind = mem;
     b->memory_flags = g.dev->memory.memoryTypes[type].propertyFlags;
-    if (is_shared(mem)) {
-        if (vkMapMemory(g.d, b->memory, 0, VK_WHOLE_SIZE, 0, (void **)&b->mapped) != VK_SUCCESS) {
+    // Keep the host pointer alignment of the original offset-zero mapping as
+    // well as the device's buffer binding alignment.
+    VkMemoryRequirements slice = req;
+    const size_t host_align = g.dev->properties.limits.minMemoryMapAlignment;
+    if (slice.alignment < host_align) slice.alignment = host_align;
+    const int sub = admitted && !readback && !dedicated.requiresDedicatedAllocation &&
+        (b->memory_flags & want) == want && bufsub_take(g.d, b, &slice, type);
+    if (!sub) {
+        VkMemoryDedicatedAllocateInfo exact = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .buffer = b->buffer,
+        };
+        VkMemoryAllocateInfo ai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = dedicated.requiresDedicatedAllocation ? &exact : NULL,
+            .allocationSize = req.size, .memoryTypeIndex = type,
+        };
+        if (vkAllocateMemory(g.d, &ai, NULL, &b->memory) != VK_SUCCESS) {
             vkDestroyBuffer(g.d, b->buffer, NULL);
-            vkFreeMemory(g.d, b->memory, NULL);
+            free(b);
+            return fail(err, NVN_GPU_E_OOM, "vkAllocateMemory 失败");
+        }
+    }
+    if (vkBindBufferMemory(g.d, b->buffer, b->memory, b->sub_off) != VK_SUCCESS) {
+        buffer_destroy_storage(g.d, b);
+        free(b);
+        return fail(err, NVN_GPU_E_OOM, "vkBindBufferMemory 失败");
+    }
+    if (is_shared(mem)) {
+        if (!sub && vkMapMemory(g.d, b->memory, 0, VK_WHOLE_SIZE, 0, (void **)&b->mapped) != VK_SUCCESS) {
+            buffer_destroy_storage(g.d, b);
             free(b);
             return fail(err, NVN_GPU_E_OOM, "vkMapMemory 失败");
         }
@@ -4370,17 +4415,19 @@ static nvn_gpu_rc buf_create_impl(uint64_t bytes, int mem, const void *init, int
     pthread_mutex_lock(&g_mu);
     if (g.closing || g.closed) {   // 与 close 的快照串行：close 开始后新建的对象不留在账上
         pthread_mutex_unlock(&g_mu);
-        if (b->mapped) vkUnmapMemory(g.d, b->memory);
-        vkDestroyBuffer(g.d, b->buffer, NULL);
-        vkFreeMemory(g.d, b->memory, NULL);
+        buffer_destroy_storage(g.d, b);
         free(b);
         return fail(err, NVN_GPU_E_STOPPED, "会话正在关闭");
     }
     b->all_next = g.bufs;
     g.bufs = b;
     g.stats[STAT_BUFS]++;
-    pthread_mutex_unlock(&g_mu);
     *out = b;
+    if (admitted) {
+        g.buf_creates_active--;
+        admitted = 0;   // 已发布且 close 还未开始，无需另抢锁唤醒
+    }
+    pthread_mutex_unlock(&g_mu);
     return rc(NVN_GPU_OK);
 }
 
