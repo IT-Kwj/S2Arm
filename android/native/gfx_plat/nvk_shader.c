@@ -27,6 +27,7 @@
 #include "../../../graphics/nvn/gfx/nvn/dmsh_chain.h"   // b-<DMSH_CHAIN>-vk：出包预编库目录名（同 nvn_vk_draw.c）
 #include "direct/program_cache.h"
 #include "../../../runtime/src/s2a_sha256.h"
+#include "direct/spirv_vs_link_pad.h"
 #include "direct/spirv_storage.h"   // s2a_spirv_declares_cap（#1340 Int16 按程序拒收）
 #include "direct/jv.h"
 #include "s2a_direct_host.h"
@@ -1269,6 +1270,8 @@ static void load_cold_fragment(struct rp_prog *p, const nvn_gpu_shader_src *sour
 
 // lib = 这份结果字节来自出包预编库（shader_src.precompiled=1）：装载闸对表外声明按拒收，
 //   调用方照旧 mark_bad 退回现编。离线库 / 跨局缓存 / 现编结果传 0。
+uint32_t nvn_vk_max_vertex_output_components(void) __attribute__((weak));
+static _Atomic uint64_t g_lp_link_padded;
 static _Atomic uint64_t g_lp_link_refused;   // 出包预编程序因两段接口对不上退回现编的份数（本局）
 // v26 的 64 位程序对象为 12560 字节。新增的普通程序固定开销只包括指针和阶段元数据。
 // 回放核心与 S2Harmony 合成一份后 13432 字节（原 12656）：内部分辨率的片元取图证明 rs_norm / rs_si 各 [3][128]（768）、
@@ -1317,6 +1320,32 @@ static struct entry *build_graphics(const uint8_t *bytes, size_t len,
             nvn_vk_program_free(&fp); e->failed = 1; return e;
         }
     }
+    uint64_t miss = 0;
+    int link_ok = 1, link_padded = 0;
+    if (lib && nst >= 2) {
+        const struct fd_stage *pre = nst >= 3 && fp.stage[2].present ? &fp.stage[2] : &fp.stage[0];
+        const struct fd_stage *fs = &fp.stage[1];
+        link_ok = nvn_vk_spirv_link_ok(pre->spirv, pre->spirv_bytes, fs->spirv, fs->spirv_bytes, &miss);
+        if (!link_ok && stages == 3u) {
+            const uint32_t limit = nvn_vk_max_vertex_output_components ? nvn_vk_max_vertex_output_components() : 0;
+            uint32_t *patched;
+            size_t patched_bytes;
+            // LibPack has already applied the depth remap for this variant. The parsed
+            // stage owns its decoded bytes. The pack mmap and synthesis memo stay immutable.
+            if (s2a_spirv_vs_link_pad((const uint32_t *)pre->spirv, pre->spirv_bytes,
+                                    (const uint32_t *)fs->spirv, fs->spirv_bytes, miss, limit ? limit : 64u,
+                                    &patched, &patched_bytes)) {
+                if (nvn_vk_spirv_link_ok((const uint8_t *)patched, patched_bytes, fs->spirv, fs->spirv_bytes, NULL)) {
+                    free(fp.stage[0].spirv);
+                    fp.stage[0].spirv = (uint8_t *)patched;
+                    fp.stage[0].spirv_bytes = patched_bytes;
+                    link_ok = link_padded = 1;
+                } else {
+                    free(patched);
+                }
+            }
+        }
+    }
     if (opt && opt->canon && !canon_make_desc(&fp, opt->canon, NULL)) {
         opt->canon_unproven = 1;
         nvn_vk_program_free(&fp);
@@ -1348,14 +1377,10 @@ static struct entry *build_graphics(const uint8_t *bytes, size_t len,
     // 顶点 / 几何阶段写层号：回放核心按分层通道开（八方旅人的 32x32x32 调色 LUT 每个实例写一层，单层通道只剩第 0 层 → 整幅画面黑）
     for (int st = 0; st < nst && st < FD_MAX_STAGES; st += 2)
         if (fp.stage[st].present && s2a_spirv_writes_layer((const uint32_t *)fp.stage[st].spirv, fp.stage[st].spirv_bytes)) e->prog.layer_out = 1;
-    // 出包预编库按阶段分别取、拼成一份，拼时不过链接（现编走 linked 请求、缺的输出由编译器补）：片元读了上一段没写的
-    //   位置，驱动按规范拒建管线（Adreno：input v_locN not declared in output from previous stage）。这份不用库，调用方
-    //   libpack_mark_bad 后走现编——同「状态 / 声明对得上才用预编库」。
+    // 不能证明补齐的接口仍拒收：调用方按原合同 mark_bad 后走 linked 现编。
     if (lib && nst >= 2) {
         e->outputs_unknown = s2a_libpack_spv_frag_interface(fp.stage[1].spirv, fp.stage[1].spirv_bytes, &e->outputs) != 0;
-        const struct fd_stage *pre = nst >= 3 && fp.stage[2].present ? &fp.stage[2] : &fp.stage[0];
-        uint64_t miss = 0;
-        if (!nvn_vk_spirv_link_ok(pre->spirv, pre->spirv_bytes, fp.stage[1].spirv, fp.stage[1].spirv_bytes, &miss)) {
+        if (!link_ok) {
 #ifdef S2A_ANDROID_DEBUG_ENV
             if (!(opt && opt->canon)) record_link_refusal(views, nst, miss);
 #endif
@@ -1438,6 +1463,7 @@ static struct entry *build_graphics(const uint8_t *bytes, size_t len,
     nvn_vk_program_free(&fp);
     if (e->failed) for (int st = 0; st < RP_PROG_STAGES; st++) if (e->prog.sh[st]) { nvn_gpu_shader_release(e->prog.sh[st]); e->prog.sh[st] = NULL; }
     if (!e->failed && rp_prog_read_mask_update) rp_prog_read_mask_update(&e->prog);   // 布局定了：计算读扫描的位图在这里算一次
+    if (!e->failed && link_padded) atomic_fetch_add_explicit(&g_lp_link_padded, 1, memory_order_relaxed);
     return e;
 }
 
@@ -2233,10 +2259,11 @@ static uint64_t lp_ssbo_text(char *b, size_t bn) {
 }
 // 程序累计一行：出包预编 / 离线库 / 跨局缓存 / 现场编 合计第 1 个和每 50 个打一次（每发布一份新程序合计正好加 1）
 static void prog_tally_text(char *b, size_t bn) {
-    int bo = snprintf(b, bn, "程序累计：出包预编（库%s）命中 %llu / 没有 %llu / 坏 %llu / 不可用 %llu（删 64 位能力声明 %llu）、离线库 %llu、跨局缓存 %llu、现场编 %llu、失败 %llu，VS 深度重映射 %llu",
+    int bo = snprintf(b, bn, "程序累计：出包预编（库%s）命中 %llu / 没有 %llu / 坏 %llu / 不可用 %llu（删 64 位能力声明 %llu）、离线库 %llu、跨局缓存 %llu、现场编 %llu、失败 %llu，VS 深度重映射 %llu、VS 接口补齐 %llu",
         k_lp_state[atomic_load(&g_lp_state)], (unsigned long long)atomic_load(&g_n_libpack), (unsigned long long)s2a_libpack_misses(), (unsigned long long)s2a_libpack_rejects(),
         (unsigned long long)atomic_load(&g_n_libpack_bad), (unsigned long long)s2a_libpack_caps_stripped(), (unsigned long long)atomic_load(&g_n_offline), (unsigned long long)atomic_load(&g_n_cache),
-        (unsigned long long)atomic_load(&g_n_compiled), (unsigned long long)atomic_load(&g_n_failed), (unsigned long long)s2a_libpack_vs_depth_patches());
+        (unsigned long long)atomic_load(&g_n_compiled), (unsigned long long)atomic_load(&g_n_failed), (unsigned long long)s2a_libpack_vs_depth_patches(),
+        (unsigned long long)atomic_load_explicit(&g_lp_link_padded, memory_order_relaxed));
     if (alias_on() && bo > 0 && (size_t)bo < bn) {   // 结果合并读数（开着才出）
         uint32_t resn = 0;
         pthread_mutex_lock(&g_progs_mu); resn = g_res_tab.n; pthread_mutex_unlock(&g_progs_mu);

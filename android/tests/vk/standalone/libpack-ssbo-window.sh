@@ -117,7 +117,7 @@ if [ -n "$mode" ]; then
     elif [ "$mode" = --negative-canon-clip ]; then
         pat='FAIL .*: graphics Canon depth clip control matches'; what='图形 Canon 深度裁剪'
     elif [ "$mode" = --negative-canon-remap ]; then
-        pat='FAIL .*: graphics Canon rewrites both VS variants without DCC'; what='图形 Canon 深度映射'
+        pat='FAIL .*: graphics Canon rewrites all VS variants without DCC'; what='图形 Canon 深度映射'
     elif [ "$mode" = --negative-canon-nan ]; then
         pat='FAIL .*: graphics Canon needs a rewritten FS and mask specialization'; what='图形 Canon NaN 防护'
     elif [ "$mode" = --negative-canon-source ]; then
