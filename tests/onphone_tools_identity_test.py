@@ -20,6 +20,14 @@ import sys
 import tempfile
 
 R = Path(__file__).resolve().parent.parent
+def _need_git_worktree(root, why):   # 不在 git 工作树里（例如 git archive 导出的树）：具名报红退出，不静默失败一串（12-11）
+    g = subprocess.run(["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"], capture_output=True, text=True)
+    if g.returncode != 0 or g.stdout.strip() != "true":
+        print(f"【红】{Path(__file__).name}：{root} 不是 git 工作树（{(g.stderr.strip() or g.stdout.strip())[-160:]}）——本单测{why}；用 git worktree / clone 跑，别用 git archive 导出的树")
+        sys.exit(1)
+
+
+_need_git_worktree(R, "要从 git HEAD 取旧实现（translator/dmsh_chain.py、pack/onphone/shader_build.py）作逐项对照与负对照")
 sys.path.insert(0, str(R / "translator"))
 
 bad = 0
