@@ -91,7 +91,7 @@ public class MainActivity extends Activity
     private static final String VULKAN_DIRECT_EXTRA = "s2arm.experimental_vulkan_direct";
     /** Extras a running Activity handles in onNewIntent (requestOrientation / requestDebugLifecycle / updateFrameRate). */
     private static final java.util.Set<String> CONTROL_EXTRAS = new java.util.HashSet<>(java.util.Arrays.asList(
-        "s2arm.finish", "s2arm.fps", "s2arm.orientation", "s2arm.panel", "s2arm.touchpad", "s2arm.touchlog", "s2arm.gamemap",
+        "s2arm.finish", "s2arm.fps", "s2arm.fps_pos", "s2arm.orientation", "s2arm.panel", "s2arm.touchpad", "s2arm.touchlog", "s2arm.gamemap",
         DebugEnvironment.EXTRA, "s2arm.experimental_touch", "s2arm.release_stall_ms", "s2arm.stop_stall_ms", "s2arm.request_stop",
         GameActivity.ICON_RESUME_EXTRA));
     /** NativeBridge.load succeeded; otherwise the Activity only shows why, and nothing native runs. */
@@ -1131,6 +1131,10 @@ public class MainActivity extends Activity
             String value = intent.getStringExtra("s2arm.fps");
             if ("on".equals(value) || "off".equals(value))
                 prefs.edit().putBoolean("fps", "on".equals(value)).apply();
+        }
+        if (intent != null && intent.hasExtra("s2arm.fps_pos")) {   // 0 上中 / 1 左上 / 2 右上 / 3 左下 / 4 右下，同库页位置下拉
+            String value = intent.getStringExtra("s2arm.fps_pos");
+            if (value != null && value.matches("[0-4]")) prefs.edit().putInt("fps_pos", Integer.parseInt(value)).apply();
         }
         frameRate.setEnabledForGame(gameMode && prefs.getBoolean("fps", false));
         placeFrameRate();
