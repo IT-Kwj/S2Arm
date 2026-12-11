@@ -155,6 +155,28 @@ if [ -n "$mode" ]; then
     fi
     exit 0
 fi
+for dq in 0 1; do
+    for prep in 0 1; do
+        log="$out/run-prepared-dq$dq-v$prep.log"
+        rc=0
+        (
+            unset S2A_TEST_NVK_DQ
+            if [ "$dq" = 1 ]; then export S2A_TEST_NVK_DQ=1; fi
+            S2A_TEST_LP_PREP="$prep" S2A_TEST_CANON_DCC=1 \
+                timeout 60 "$binary" "$out/shaders" "$stages" \
+                "$repo/graphics/nvn/games/01006F8002326000/pso_manifest.tsv"
+        ) > "$log" 2>&1 || rc=$?
+        if [ "$rc" != 0 ] || ! grep -q 'device: llvmpipe' "$log" ||
+            ! grep -q 'libpack prepared replay: failures=0' "$log" || grep -qE "$validation_diagnostic" "$log"; then
+            cat "$log"
+            echo "【红】LibPack Float 准备产物（DQ=$dq v2=${prep}）" >&2
+            exit 1
+        fi
+        grep 'nvk_lp_prep v2=' "$log"
+        echo "【绿】LibPack Float 准备产物 DQ=$dq v2=${prep}，RGBA 和 SSBO 逐字节通过，VVL + SyncVal 0 错 0 告警"
+    done
+done
+if [ "${S2A_TEST_LP_PREP_ONLY:-0}" = 1 ]; then exit 0; fi
 for dcc in 1 0; do
     if [ "${S2A_TEST_DRIVER_MARKERS_ONLY:-}" != 1 ]; then
         log="$out/run-dcc-$dcc.log"
