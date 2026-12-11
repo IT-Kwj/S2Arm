@@ -843,6 +843,9 @@ static void *cv_emitter(void *arg) {
             const struct cv_ahead *nx = &d->ah[(d->ah_h + 1) % CV_AHEAD_MAX];
             int64_t now = (int64_t)now_ns(), due_next = (int64_t)d->cu_t0 + (nx->pts - d->cu_p0);
             if (nx->gen == a->gen && nx->has && !nx->eos && nx->pts > a->pts && now >= due_next) {   // 下一帧都到时了：这一帧过时，丢
+                // 丢的这一帧也是解出来的片源帧：照样报给出图节奏（nvn_vpace 按片源时间戳判片源帧率）。只报交出的帧时，追帧隔帧丢让交出的时间戳间隔变成 33 ms，
+                //   60 帧片源被当成 ≤ 30 帧、出图封到 30；封顶后游戏按 30 取帧又一直隔帧丢，自己锁住（12-11 一款 Switch 2 游戏的 60 帧开场影片：带旧缓存开局、后台预热拖慢起播，片头稳在 30 帧）
+                if (s2a_video_frame_pts) s2a_video_frame_pts(a->pts);
                 d->ah_h = (d->ah_h + 1) % CV_AHEAD_MAX; d->ah_n--; d->cu_drop++;
                 pthread_cond_broadcast(&d->cv);
                 continue;
