@@ -8,8 +8,8 @@
 //     暂停 / 取消在它返回后的第一个检查点生效（界面显示「正在暂停…」）。
 //   续跑：每段跑完写 job.json（已完成的段、游戏号 / 名、原件书签、已用时间）。App 被杀再进来从第一个没完成的段重跑——每段都从段开头重做（各段幂等：
 //     解包先删 extract.tmp、改写先重新播种产物根、签名 / 装库按清单里实际指向的版本目录做），段内做了一半的不续。
-//   后台（界面层调 s2a_onphone_pack_set_background / bg_expired，ios/onphone_pack_ui.m 写清每段的预期）：GPU 段（着色器出库与预编）在后台停在检查点等回前台；
-//     其余段在系统给的后台时间里照跑，时间快到时停在下一个检查点（不丢进度，已完成的段都已落盘）。
+//   后台（界面层调 s2a_onphone_pack_set_background / bg_expired，ios/onphone_pack_ui.m 写清每段的预期）：各段在系统给的后台时间里照跑，时间快到时停在下一个检查点
+//     （不丢进度，已完成的段都已落盘）；只有声明了要 GPU 的那一步（段 7 末尾的首查预热，s2a_onphone_pack_py_gpu）在后台停在检查点等回前台。
 //   不设门：内存只采样记录（每 0.25 秒 phys_footprint / os_proc_available_memory，峰值进日志）和告警提示，不拦。
 #import <Foundation/Foundation.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -46,7 +46,7 @@ static const struct { const char *key, *py; double prior_s; int kind, gpu; } ST[
     [S2A_OPP_REWRITE]        = {"onphonePack.stage.rewrite", "rewrite", 50, K_PY, 0},
     [S2A_OPP_PROFILE]        = {"onphonePack.stage.profile", "profile", 3, K_PY, 0},
     [S2A_OPP_SHADER_EXTRACT] = {"onphonePack.stage.shaderExtract", "shaderextract", 20, K_PY, 0},   // ctypes 调 s2a_nx_unpack 库的 s2a_nx_extract_main（pack/onphone/driver.py shader_extract，Mac 审计跑同一个函数）
-    [S2A_OPP_SHADER_BUILD]   = {"onphonePack.stage.shaderBuild", "shaderbuild", 1800, K_PY, 1},   // 编排在嵌入 Python 里（pack/onphone/shader_build.py），Metal 侧经 ctypes 调 onphone_pack_shader.m；要 GPU，进后台停在检查点
+    [S2A_OPP_SHADER_BUILD]   = {"onphonePack.stage.shaderBuild", "shaderbuild", 1800, K_PY, 0},   // 段级不要 GPU：翻译 / 编库是编译服务的 CPU 活，后台照跑（12-11 真机：继续处理任务下后台编了 5.5 分钟、约 0.7 核）；只有首查预热那一步由 Python 声明要 GPU（s2a_onphone_pack_py_gpu）   // 编排在嵌入 Python 里（pack/onphone/shader_build.py），Metal 侧经 ctypes 调 onphone_pack_shader.m；要 GPU，进后台停在检查点
     [S2A_OPP_KIT]            = {"onphonePack.stage.kit", "kit", 1, K_PY, 0},
     [S2A_OPP_PACKAGE]        = {"onphonePack.stage.package", "package", 5, K_PY, 0},
     [S2A_OPP_SIGN]           = {"onphonePack.stage.sign", NULL, 5, K_C, 0},
@@ -78,6 +78,7 @@ static struct {
     int active;                       // 编排线程活着
     int state, stage, status[S2A_OPP_COUNT];
     double stage_frac, sub_lo, sub_hi; int frac_override;
+    int sub_gpu;   // 当前分步要 GPU（Python 经 s2a_onphone_pack_py_gpu 声明；段开始时清零）
     int pause_why, cancel, background, mem_warned;
     double elapsed_acc, run_t0, stage_acc, stage_t0;   // 只算在跑的时间：run_t0 / stage_t0 = 这一段连续在跑的起点，0 = 没在计
     uint64_t fp, av, peak;
@@ -194,6 +195,7 @@ static void apply_job_locked(NSDictionary *d) {
 }
 
 // ---- 检查点 ----
+static int stage_gpu_locked(int s) { return ST[s].gpu || (s == G.stage && G.sub_gpu); }   // 段级标志或当前分步声明了要 GPU（g_mu 内）
 static int gate_locked(int gpu) {   // → 1 = 取消
     for (;;) {
         if (G.cancel) return 1;
@@ -212,7 +214,12 @@ static int gate_locked(int gpu) {   // → 1 = 取消
     }
     return 0;
 }
-int s2a_onphone_pack_py_check(void) { pthread_mutex_lock(&g_mu); int r = gate_locked(ST[G.stage].gpu); pthread_mutex_unlock(&g_mu); return r; }
+int s2a_onphone_pack_py_check(void) { pthread_mutex_lock(&g_mu); int r = gate_locked(stage_gpu_locked(G.stage)); pthread_mutex_unlock(&g_mu); return r; }
+void s2a_onphone_pack_py_gpu(int on) {   // Python 声明接下来这一步要不要 GPU（iPhone 后台不能往 GPU 交活）；声明「要」之后由调用方过一次检查点（在后台就停着等回前台）
+    pthread_mutex_lock(&g_mu);
+    if (G.sub_gpu != !!on) { G.sub_gpu = !!on; plog("  · 这一步%s GPU（段「%s」）", on ? "要" : "不再要", ST[G.stage].key); }
+    pthread_mutex_unlock(&g_mu);
+}
 void s2a_onphone_pack_pause(void) {
     pthread_mutex_lock(&g_mu);
     if (G.active && !G.cancel) { G.pause_why |= S2A_OPP_PAUSE_USER; if (G.state == S2A_OPP_RUNNING) G.state = S2A_OPP_PAUSING; plog("玩家点了暂停"); notify_locked(1); }
@@ -227,7 +234,7 @@ void s2a_onphone_pack_continue(void) {
 }
 void s2a_onphone_pack_set_background(int bg) {
     pthread_mutex_lock(&g_mu);
-    if (G.background != !!bg) { G.background = !!bg; if (G.active) plog("App %s（当前段「%s」%s）", bg ? "进后台" : "回前台", ST[G.stage].key, ST[G.stage].gpu && bg ? "要 GPU，停在检查点等回前台" : ""); }
+    if (G.background != !!bg) { G.background = !!bg; if (G.active) plog("App %s（当前段「%s」%s）", bg ? "进后台" : "回前台", ST[G.stage].key, stage_gpu_locked(G.stage) && bg ? "要 GPU，停在检查点等回前台" : ""); }
     pthread_cond_broadcast(&g_cv); notify_locked(1);
     pthread_mutex_unlock(&g_mu);
 }
@@ -591,8 +598,8 @@ static void *runner(void *a) {
         for (int s = 0; s < S2A_OPP_COUNT; s++) {
             if (G.status[s] == S2A_OPP_ST_DONE || G.status[s] == S2A_OPP_ST_SKIPPED) continue;
             G.stage = s;
-            if (gate_locked(ST[s].gpu)) goto cancelled;
-            G.status[s] = S2A_OPP_ST_RUNNING; G.stage_frac = 0; G.sub_lo = 0; G.sub_hi = 1; G.frac_override = 0; G.stage_acc = 0; G.stage_t0 = G.run_t0 ? now_s() : 0;
+            if (gate_locked(stage_gpu_locked(s))) goto cancelled;
+            G.status[s] = S2A_OPP_ST_RUNNING; G.stage_frac = 0; G.sub_lo = 0; G.sub_hi = 1; G.frac_override = 0; G.sub_gpu = 0; G.stage_acc = 0; G.stage_t0 = G.run_t0 ? now_s() : 0;
             plog("▶ 段 %d「%s」开始：phys_footprint %.1f MB，可用 %.1f MB", s + 1, ST[s].key, footprint() / 1048576.0, os_proc_available_memory() / 1048576.0);
             notify_locked(1);
             pthread_mutex_unlock(&g_mu);
