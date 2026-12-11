@@ -409,4 +409,7 @@
     <string name="odpack_channel">Empaquetage</string>
     <string name="game_session_channel">Sessions de jeu</string>
     <string name="game_session_active">Jeu en cours ; reste actif en arrière-plan</string>
+    <!-- #2921 游戏库这款的「满屏」开关：逐字同 iOS settings.toggle.fullscreen / settings.fullscreen.patchNote -->
+    <string name="settings_toggle_fullscreen">Plein écran</string>
+    <string name="settings_fullscreen_patch_note">Correctif plein écran de la communauté</string>
 </resources>

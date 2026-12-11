@@ -80,6 +80,9 @@ public final class LibraryActivity extends Activity {
     private Button exportSaveButton, exportBackupButton;
     // #528 第 13 项：社区补丁开关（CommunityPatchSettings）。面板打开时读正中那款的表，包里有补丁才显示
     private Button patchesButton;
+    private CheckBox fullscreenBox;   // 满屏（#2921）：每款都列，状态见 loadPatches
+    private boolean fullscreenBlocked, fullscreenReady;
+    private TextView fullscreenNote;
     private String patchesTitle;
     private CommunityPatches.Table patchesTable;
     // 游戏语言（GameLanguageSettings，同 iOS 按款选）：面板打开时读正中那款支持哪些语言；想要的这款不支持时多一行说明
@@ -224,6 +227,27 @@ public final class LibraryActivity extends Activity {
         exportBackupButton.setText(R.string.export_save_backup);
         exportBackupButton.setOnClickListener(v -> exportSave(true));
         gameSection.addView(exportBackupButton);
+        // 满屏（#2921，同 iOS 设置页画面组「满屏」：同一句文案、同一套生效值 CommunityPatches.fullscreenOn）：每款都列；
+        //   开 = 有自适应满屏补丁的由补丁铺满、没有的走我方通用满屏；关 = 补丁不加载、我方满屏也不开，原比例加黑边；能力清单判满屏坏 = 显示关、拨不动。
+        //   带补丁的款下面一行「社区满屏补丁接管」。拨了马上存、下次起局生效
+        fullscreenBox = new CheckBox(this);
+        fullscreenBox.setText(R.string.settings_toggle_fullscreen);
+        fullscreenBox.setTextColor(0xFFFFFFFF);
+        fullscreenBox.setVisibility(android.view.View.GONE);
+        fullscreenBox.setOnCheckedChangeListener((button, checked) -> {
+            CommunityPatches.Table table = patchesTable; String titleId = patchesTitle;
+            if (titleId == null || !fullscreenReady) return;
+            if (fullscreenBlocked) return;
+            if (CommunityPatches.fullscreenOn(CommunityPatchSettings.fullscreenChosen(this, titleId), false, table) == checked) return;   // 按读到的状态摆开关不算玩家点
+            CommunityPatchSettings.setFullscreen(this, titleId, table, checked);
+        });
+        gameSection.addView(fullscreenBox);
+        fullscreenNote = new TextView(this);
+        fullscreenNote.setText(R.string.settings_fullscreen_patch_note);
+        fullscreenNote.setTextColor(0xFFB0B0B0);
+        fullscreenNote.setTextSize(12);
+        fullscreenNote.setVisibility(android.view.View.GONE);
+        gameSection.addView(fullscreenNote);
         patchesButton = new Button(this);
         patchesButton.setText(R.string.cpatch_open);
         patchesButton.setVisibility(android.view.View.GONE);
@@ -475,6 +499,8 @@ public final class LibraryActivity extends Activity {
             patchesTitle = null;
             patchesTable = null;
             patchesButton.setVisibility(android.view.View.GONE);
+            fullscreenBox.setVisibility(android.view.View.GONE);
+            fullscreenNote.setVisibility(android.view.View.GONE);
             languageTitle = null;
             languageButton.setVisibility(android.view.View.GONE);
             languageNote.setVisibility(android.view.View.GONE);
@@ -496,25 +522,36 @@ public final class LibraryActivity extends Activity {
     private void loadPatches(String titleId) {
         patchesTitle = titleId;
         patchesTable = null;
+        fullscreenReady = false;
         patchesButton.setVisibility(android.view.View.GONE);
+        fullscreenBox.setVisibility(android.view.View.GONE);
+        fullscreenNote.setVisibility(android.view.View.GONE);
         android.content.Context app = getApplicationContext();
         new Thread(() -> {
             CommunityPatches.Table table = null;
-            boolean failed = false;
+            boolean failed = false, blocked = false;
             try {
                 String text = CommunityPatchSettings.table(app, titleId);
                 if (text != null) table = CommunityPatches.parse(text);
+                blocked = CommunityPatches.fullscreenBlocked(CommunityPatchSettings.caps(app, titleId));
             } catch (java.io.IOException | BootContract.BadGame | RuntimeException error) {
                 android.util.Log.w("S2Arm", "Community patch table unreadable for " + titleId, error);   // 原因只进日志
                 failed = true;
             }
             CommunityPatches.Table loaded = table;
-            boolean unreadable = failed;
+            boolean unreadable = failed, broken = blocked;
             runOnUiThread(() -> {
                 if (isDestroyed() || !titleId.equals(patchesTitle)) return;
                 if (unreadable) { show(getString(R.string.cpatch_load_failed)); return; }
                 patchesTable = loaded;
                 patchesButton.setVisibility(loaded != null && !loaded.isEmpty() ? android.view.View.VISIBLE : android.view.View.GONE);
+                boolean adaptive = loaded != null && !loaded.families.isEmpty();
+                fullscreenBlocked = broken;
+                fullscreenBox.setChecked(CommunityPatches.fullscreenOn(CommunityPatchSettings.fullscreenChosen(this, titleId), broken, loaded));
+                fullscreenBox.setEnabled(!broken);
+                fullscreenReady = true;
+                fullscreenBox.setVisibility(android.view.View.VISIBLE);
+                fullscreenNote.setVisibility(adaptive && !broken ? android.view.View.VISIBLE : android.view.View.GONE);
             });
         }, "s2a-cpatch-table").start();
     }

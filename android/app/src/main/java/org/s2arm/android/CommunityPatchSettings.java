@@ -37,7 +37,9 @@ import java.util.Set;
  */
 final class CommunityPatchSettings {
     private static final String PREFS = "cpatch";
+    private static final String FULLSCREEN = "fullscreen";   // 游戏库「满屏」按款的明确选择（键 = 程序号，"1" / "0"；没有这个键 = 没选过）
     static final String EXTRA = "org.s2arm.android.CPATCH_ON";
+    static final String EXTRA_WIDESCREEN = "org.s2arm.android.WIDESCREEN";
     static final String TABLE = "cpatch.tsv";
     private static boolean applied;
 
@@ -52,23 +54,72 @@ final class CommunityPatchSettings {
         return preferences(context).getString(titleId, null);
     }
 
-    static void copyToLaunch(Context context, Intent intent, String titleId) {
-        String value = titleId == null ? null : saved(context, titleId);
-        if (value != null) intent.putExtra(EXTRA, value);
+    /** 存这款的选择（补丁页与游戏库「满屏」开关共用，下次起局生效）。 */
+    static void save(Context context, String titleId, String value) {
+        preferences(context).edit().putString(titleId, value).apply();
+        Log.i("S2Arm", "Community patches for " + titleId + ": " + value);
     }
 
-    /** :game 进程起宿主前调一次（同 AndroidLdnSettings.apply）：intent 带了这款的选择就设 S2A_CPATCH_ON，没带不动。 */
+    /** 这款的「满屏」明确选择（#2921，同 iOS S2AWidescreen 按款存）：null = 没选过。 */
+    static Boolean fullscreenChosen(Context context, String titleId) {
+        SharedPreferences p = context.getSharedPreferences(FULLSCREEN, Context.MODE_PRIVATE);
+        String v = p.getString(titleId, null);
+        return v == null ? null : v.equals("1");
+    }
+
+    /** 拨了「满屏」：存明确选择；这款有自适应满屏补丁就把族编号一并带上 / 拿掉（同 iOS s2a_ios_set_fullscreen）。 */
+    static void setFullscreen(Context context, String titleId, CommunityPatches.Table table, boolean on) {
+        context.getSharedPreferences(FULLSCREEN, Context.MODE_PRIVATE).edit().putString(titleId, on ? "1" : "0").apply();
+        if (table != null && !table.families.isEmpty()) save(context, titleId, CommunityPatches.setFullscreen(table, saved(context, titleId), on));
+        Log.i("S2Arm", "Full screen for " + titleId + ": " + (on ? "on" : "off"));
+    }
+
+    static void copyToLaunch(Context context, Intent intent, String titleId) {
+        if (titleId == null) return;
+        String value = saved(context, titleId);
+        if (value != null) intent.putExtra(EXTRA, value);
+        Boolean chosen = fullscreenChosen(context, titleId);
+        if (chosen == null) return;
+        String widescreen = "0";
+        if (chosen) {   // 明确开：改不动的款不放、有补丁的由补丁铺满，都不设；表 / 清单读不到不设（照运行时缺省）
+            try {
+                String text = table(context, titleId);
+                widescreen = CommunityPatches.fullscreenLaunch(true, CommunityPatches.fullscreenBlocked(caps(context, titleId)),
+                    text == null ? null : CommunityPatches.parse(text));
+            } catch (IOException | BootContract.BadGame | RuntimeException error) {
+                Log.w("S2Arm", "Full screen state unreadable at launch for " + titleId, error);
+                widescreen = null;
+            }
+        }
+        if (widescreen != null) intent.putExtra(EXTRA_WIDESCREEN, widescreen);
+    }
+
+    /** :game 进程起宿主前调一次（同 AndroidLdnSettings.apply）：intent 带了补丁选择就设 S2A_CPATCH_ON；带了满屏就设 S2A_WIDESCREEN
+     *  （明确开、没补丁时再设 S2A_WIDEN_VERIFIED=1）；没带不动。调试环境通道在这之后设，照样能盖。 */
     static synchronized void apply(Intent intent) {
         if (applied) return;
         applied = true;
-        String value = intent != null ? intent.getStringExtra(EXTRA) : null;
-        if (value == null) return;
+        if (intent == null) return;
+        String value = intent.getStringExtra(EXTRA), widescreen = intent.getStringExtra(EXTRA_WIDESCREEN);
         try {
-            Os.setenv("S2A_CPATCH_ON", value, true);
+            if (value != null) Os.setenv("S2A_CPATCH_ON", value, true);
+            if ("0".equals(widescreen)) Os.setenv("S2A_WIDESCREEN", "0", true);
+            if ("1".equals(widescreen)) { Os.setenv("S2A_WIDESCREEN", "1", true); Os.setenv("S2A_WIDEN_VERIFIED", "1", true); }
         } catch (ErrnoException error) {
-            throw new IllegalStateException("Cannot set S2A_CPATCH_ON", error);
+            throw new IllegalStateException("Cannot set S2A_CPATCH_ON / S2A_WIDESCREEN", error);
         }
-        Log.i("S2Arm", "Community patches: S2A_CPATCH_ON=" + value);
+        if (value != null) Log.i("S2Arm", "Community patches: S2A_CPATCH_ON=" + value);
+        if (widescreen != null) Log.i("S2Arm", "Full screen: S2A_WIDESCREEN=" + widescreen + ("1".equals(widescreen) ? ", S2A_WIDEN_VERIFIED=1" : ""));
+    }
+
+    /** 这款的能力清单原文（游戏数据根 s2a_caps.tsv，原生层 s2a_caps_apply 读的同一份）；没有 → null。 */
+    static String caps(Context context, String titleId) throws IOException, BootContract.BadGame {
+        File gameRoot = new File(context.getFilesDir(), "games/" + titleId);
+        BootContract.Game game = BootContract.open(gameRoot);
+        if (!titleId.equals(game.titleId)) throw new IOException("the selected game identity changed");
+        File file = new File(game.contentDir(gameRoot), "s2a_caps.tsv");
+        if (!Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) return null;
+        return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
     }
 
     /** 这款包里的社区补丁表原文；包里没有 → null。 */
@@ -114,9 +165,7 @@ final class CommunityPatchSettings {
                 toggle.setText(CommunityPatches.resolve(item.title, strings));
                 toggle.setChecked(on.contains(item.ident));
                 toggle.setOnCheckedChangeListener((button, checked) -> {
-                    String now = CommunityPatches.set(table, saved(activity, titleId), item.ident, checked);
-                    preferences(activity).edit().putString(titleId, now).apply();
-                    Log.i("S2Arm", "Community patches for " + titleId + ": " + now);
+                    save(activity, titleId, CommunityPatches.set(table, saved(activity, titleId), item.ident, checked));
                 });
                 content.addView(toggle);
                 TextView detail = new TextView(activity);

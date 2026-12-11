@@ -40,9 +40,15 @@ game's pack carries `cpatch.tsv` (#528 item 13). The page lists the patches
 with the iOS grouping, titles and strings (`CommunityPatches`, same rules as
 `ios/cpatch_model.m`), except that every `gfx:` patch is listed (the maintainer
 chose not to block quality-raising ones on Android) and `fps:` / `wsauto:` /
-`cheat:` / `mod:` rows are not (they follow their own switches; `wsauto:`
-families are written into the list so touching another switch does not turn
-adaptive full screen off). Each game keeps its own choice in the `cpatch`
+`cheat:` / `mod:` rows are not (they follow their own switches). The panel also has a
+"Full screen" switch for every game (#2921, same wording, default and rules as
+iOS): not chosen means on for games whose pack has an adaptive full-screen
+(`wsauto:`) patch and off otherwise. On lets the patch fill the screen, or for
+games without one launches with `S2A_WIDESCREEN=1 S2A_WIDEN_VERIFIED=1` (our
+generic full screen). Off drops the `wsauto:` families from the patch list and
+launches with `S2A_WIDESCREEN=0`, so the game keeps its original ratio with
+black bars. A capabilities list (`s2a_caps.tsv`) that marks full screen as
+broken on a strong signal shows the switch off and locked. Each game keeps its own choice in the `cpatch`
 preferences: not chosen (no `S2A_CPATCH_ON`, the runtime uses its defaults),
 only these ids, or `none`. The library puts the choice into the launch intent
 and the `:game` process sets `S2A_CPATCH_ON` once before the host starts; the
