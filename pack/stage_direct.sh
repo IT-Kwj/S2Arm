@@ -121,6 +121,10 @@ if [ "${S2A_PACK_PLAT:-ios}" = macos ]; then export S2A_DIRECT_PUBLISH=mac; elif
 # 出库退出码（10-25 维护者）：0 = 出成（可部分出库，黄行列没出成的类别与计数）；3 = 内容缺口、本款这次出不了直连库（打黄、refresh 走通用）；其余 = 基础设施出错（报红停住）
 # 抽取缺口（stage_extract.sh 写的 extract/direct_gap.txt，11-05）：NVN 款出一个合法的空直连库，运行时首遇现编——写法在 graphics/tools/direct/runtime_only_lib.sh
 #   （11-06 收成一份：Windows 出包机链 direct_lib.py 现场抽取退 3 时调同一个）。同 OpenGL 款离线 0 支的先例（下面「keys.tsv 为空也算出了库」）
+# 12-10：缺口是直连用的工具出错（stage_extract.sh 留的 direct_gap.tool，extract.py 退 4）且出安卓库 → 报红停住（安卓直连库失败即出包失败，pack/targets/android/target.json）；Apple 目标照旧出空库
+if [ -s "$CUR/extract/direct_gap.txt" ] && [ -e "$CUR/extract/direct_gap.tool" ] && [ -n "$VKT" ] && [ "${API%%	*}" != vulkan ] && [ "${API%%	*}" != gl ]; then
+  echo "【红】$G 直连抽取工具出错，安卓包不带直连库不出：$(head -1 "$CUR/extract/direct_gap.txt" | cut -c1-200)"; root_abort "$G" "$TAG"; exit 1
+fi
 if [ -s "$CUR/extract/direct_gap.txt" ] && [ "${API%%	*}" != vulkan ] && [ "${API%%	*}" != gl ]; then   # Vulkan / OpenGL 款不抽 NVN 着色器，不会有这个标记
   D=$W/direct.tmp; rm -rf "$D"; TID=$(awk -F'\t' '$1 == "title_id" {print toupper($2); exit}' "$CUR/unpack.tsv" 2> /dev/null) && [ -n "$TID" ] \
     && bash "$R/graphics/tools/direct/runtime_only_lib.sh" "$D" "$CV" "$TID" "${K:0:12}" "$CUR/extract/direct_gap.txt" "${PDIR:+$PDIR/game.tsv}" \

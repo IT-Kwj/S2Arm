@@ -572,7 +572,26 @@ class Events(unittest.TestCase):   # ⑥ ⑦ ⑧ 机器读事件流与 --from-ex
             for k, v in old.items(): (os.environ.__setitem__(k, v) if v is not None else os.environ.pop(k, None))
             tempfile.tempdir = None
         want = str((out / 'tmp').resolve())
-        self.assertEqual((seen['env'], os.path.realpath(seen['py']), os.path.realpath(seen['child'])), (want, os.path.realpath(want), os.path.realpath(want)))
+        self.assertEqual((os.path.realpath(seen['env']), os.path.realpath(seen['py']), os.path.realpath(seen['child'])), (os.path.realpath(want),) * 3)   # 12-10：路径超套接字线时 TMPDIR 是指回它的短入口
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX 套接字路径')
+    def test_long_posix_temp_gets_short_entry(self):   # 12-10：TMPDIR 76–79 字时 CPython 3.14 forkserver bind 超长；期望：超线给短入口、指回工作目录 tmp，真能 bind
+        import shutil, socket
+        lim = 108 if sys.platform.startswith('linux') else 104
+        base = Path(tempfile.mkdtemp(dir='/tmp')); old = {k: os.environ.get(k) for k in ('TMP', 'TEMP', 'TMPDIR')}
+        try:
+            out = base / ('d' * max(1, lim - 32 - len(str(base)) - 5)); t = Path(out.resolve()) / 'tmp'   # t 长度恰好 = 线
+            got = oneclick_win.work_temp(out); e = os.environ['TMPDIR']
+            self.assertEqual((len(str(t)) + 32 >= lim, len(e) + 32 < lim, os.path.realpath(e), str(got) == e), (True, True, os.path.realpath(t), True))
+            d = Path(e) / 'pymp-abcdefgh'; d.mkdir(); sk = socket.socket(socket.AF_UNIX); sk.bind(str(d / 'sock-0123456789ab')); sk.close()
+            self.assertTrue((t / 'pymp-abcdefgh' / 'sock-0123456789ab').exists())   # 套接字实际落在工作目录 tmp
+            self.assertEqual(oneclick_win.work_temp(out), got)   # 再调同名、不换
+            short = base / 's'; self.assertEqual(oneclick_win.work_temp(short), Path(short.resolve()) / 'tmp')   # 没超线不动
+        finally:
+            for k, v in old.items(): (os.environ.__setitem__(k, v) if v is not None else os.environ.pop(k, None))
+            tempfile.tempdir = None
+            if 'got' in locals() and str(got).startswith('/tmp/s2a-t'): os.unlink(got)
+            shutil.rmtree(base, ignore_errors=True)
 
     def test_keep_system_temp(self):   # 排查开关：S2A_KEEP_SYSTEM_TEMP=1 不改环境
         old = os.environ.get('TMP'); os.environ['S2A_KEEP_SYSTEM_TEMP'] = '1'
@@ -986,17 +1005,22 @@ class AndroidDirect(unittest.TestCase):
         want += [('product', cur, 'dlib'), ('android', 'w')]
         self.assertEqual(rc, 0); self.assertEqual(self.calls, want)
         self.assertIn(('refresh', 'direct_profile'), self.calls)   # 配置推导在链上（Mac 原先缺它）
-    def test_chain_failure_is_yellow_and_stops_chain(self):
+    # 12-10：缺直连库出包报红（同 iOS 直连单轨与 export_s2arm）。Linux 在 WSL 挂的 Windows 盘上出 NVN 款安卓包，直连库建临时目录失败（v9fs EINVAL）被黄口径吞掉、
+    #   包照出不带库。期望手写：链里任一段失败 → 退非 0、不组包（product / android 都不调）、不打「安卓直连库没出」黄行
+    def test_chain_failure_is_red_and_stops_packing(self):
         first = sorted((e for e in self.plan() if e.get('chain') and not e.get('windows')), key=lambda e: e['group'])[0]['id']
         self.fail_at = first
         rc, out = self.run_main()
-        self.assertEqual(rc, 0)
-        self.assertEqual(self.calls, [('refresh', first), ('product', 'cur', None), ('android', 'w')])
-        self.assertIn('🟡 安卓直连库没出', out)
-    def test_direct_lib_failure_is_yellow(self):
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(self.calls, [('refresh', first)])
+        self.assertNotIn('🟡 安卓直连库没出', out)
+    def test_direct_lib_failure_is_red(self):
         self.fail_at = 'direct_lib'
         rc, out = self.run_main()
-        self.assertEqual(rc, 0); self.assertEqual(self.calls[-2:], [('product', 'cur-direct_profile', None), ('android', 'w')])
+        self.assertNotEqual(rc, 0)
+        self.assertFalse([c for c in self.calls if c[0] in ('product', 'android')], self.calls)
+    def test_chain_stages_are_all_red_in_the_list(self):
+        self.assertEqual({e['id']: e['fail'] for e in self.plan() if e.get('chain')}, {'direct_profile': 'red', 'extract': 'red', 'direct': 'red'})
     def test_light_stages_come_from_the_list(self):
         from pack.orch.stages import LIGHT_ORDER
         want = ','.join(sorted((e['id'] for e in self.plan() if not e.get('chain')), key=LIGHT_ORDER.index))
