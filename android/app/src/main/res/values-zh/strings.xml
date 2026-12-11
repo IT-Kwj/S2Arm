@@ -78,13 +78,31 @@
     <string name="ldn_test_failed">未能在 3 秒内连上 %1$s:30456，或连接被拒绝。请先启动中继端游戏并保持前台，再检查 VPN／网络和防火墙；也可以先保存，稍后再试。</string>
     <string name="ldn_saved">已保存；完整退出 App 后重新打开生效。</string>
     <string name="ldn_help">所有人必须使用同一个中继，中继 App 请保持前台。填写公网、局域网或外部已配置 VPN 中可达的 IPv4；App 不内置 VPN。固定 TCP 30456 端口需可达。托管时本机会在所有网卡监听、对同一网络开放 30456 端口；只在信任的网络里使用。手动模式不自动发现或选举中继。修改后请完整退出 App 重开；返回正在运行的游戏仍使用原设置。</string>
-    <string name="fps_overlay_show">显示 FPS 和内存（FPS 为成功提交速率）</string>
+    <string name="fps_overlay_show">显示 FPS、内存和温度（FPS 为成功提交速率）</string>
     <string name="quality_high">高画质</string>
     <string name="quality_saver">更省电</string>
     <string name="quality_note">选择高画质模式会打开边缘自适应空间放大等功能，画面更清晰</string>
-    <string name="fps_overlay_description">游戏帧成功提交速率，每秒更新，不是屏幕刷新率；以及本 App 内存占用，每 5 秒更新</string>
+    <string name="fps_overlay_description">游戏帧成功提交速率，每秒更新，不是屏幕刷新率；本 App 内存占用，每 5 秒更新；电池温度与系统发热档，每秒更新</string>
     <!-- 局内浮层那一行：逐字同 s2a_ui_text.h 的 S2A_UI_HUD_BRIEF，%llu / %s 写成 %1$s / %2$s（#528 第 15 项） -->
     <string name="fps_overlay_brief">%1$s 帧 · %2$s</string>
+    <string name="fps_overlay_thermal">电池 %1$s · 发热 %2$s</string>
+    <string-array name="thermal_levels">
+        <item>正常</item>
+        <item>轻微</item>
+        <item>中等</item>
+        <item>严重</item>
+        <item>危急</item>
+        <item>紧急</item>
+        <item>即将关机</item>
+    </string-array>
+    <string name="fps_overlay_position">浮层位置</string>
+    <string-array name="fps_overlay_positions">
+        <item>上方居中</item>
+        <item>左上</item>
+        <item>右上</item>
+        <item>左下</item>
+        <item>右下</item>
+    </string-array>
 
     <!-- 触屏菜单（四指长按）与编辑条；术语对齐 iOS 的 zh-Hans 文案 -->
     <string name="touch_menu_title">触屏布局</string>

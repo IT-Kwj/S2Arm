@@ -188,6 +188,26 @@ public final class LibraryActivity extends Activity {
                 display.edit().putBoolean("fps", checked).apply();
         });
         appSection.addView(fpsOverlay);
+        // 浮层位置（#2993）：上中（缺省，原位置）/ 四角，存 display/fps_pos，游戏进程开局与回前台时读（MainActivity.placeFrameRate）
+        android.widget.LinearLayout fpsPosRow = new android.widget.LinearLayout(this);
+        fpsPosRow.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+        TextView fpsPosLabel = new TextView(this);
+        fpsPosLabel.setText(R.string.fps_overlay_position); fpsPosLabel.setTextColor(0xFFFFFFFF);
+        fpsPosRow.addView(fpsPosLabel);
+        android.widget.Spinner fpsPos = new android.widget.Spinner(this);
+        android.widget.ArrayAdapter<CharSequence> fpsPosItems = android.widget.ArrayAdapter.createFromResource(this,
+            R.array.fps_overlay_positions, android.R.layout.simple_spinner_item);
+        fpsPosItems.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        fpsPos.setAdapter(fpsPosItems);
+        fpsPos.setSelection(PerfBrief.position(display.getInt("fps_pos", PerfBrief.POS_TOP)));
+        fpsPos.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(android.widget.AdapterView<?> parent, android.view.View view, int which, long id) {
+                if (display.getInt("fps_pos", PerfBrief.POS_TOP) != which) display.edit().putInt("fps_pos", which).apply();
+            }
+            @Override public void onNothingSelected(android.widget.AdapterView<?> parent) { }
+        });
+        fpsPosRow.addView(fpsPos);
+        appSection.addView(fpsPosRow);
         // 画质：高画质（打开 EASU 等上屏增强）/ 更省电（缺省）。存在 display 偏好 quality_high，游戏进程开局时读（MainActivity → NativeBridge.configureHighQuality）
         android.widget.RadioGroup quality = new android.widget.RadioGroup(this);
         quality.setOrientation(android.widget.RadioGroup.HORIZONTAL);
