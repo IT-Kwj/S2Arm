@@ -10,15 +10,17 @@ import sys
 import tempfile
 from pathlib import Path
 from xml.etree import ElementTree
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '..', 'tools'))
+import dotnet_timeout  # noqa: E402  # dotnet build-class time limits start once the same-tree C# lock is held
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 
 
 def run(args, env, *, ok=True, cwd=ROOT):
-    result = subprocess.run(args, env=env, cwd=cwd, text=True, encoding="utf-8",
+    result = subprocess.run(args, cwd=cwd, text=True, encoding="utf-8",
                             errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            timeout=180)
+                            **dotnet_timeout.kw(args, 180, env))
     print(result.stdout, end="", flush=True)
     if ok and result.returncode:
         raise RuntimeError(f"host command exited {result.returncode}")
