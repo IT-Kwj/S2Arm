@@ -83,7 +83,7 @@ dirty_mutations = [
     # 写者纪律：开工 / 收工的代际括号
     ('登记收工不加代际', [('span_insert(base, end, (uint32_t)slot);\n    table_write_end();', 'span_insert(base, end, (uint32_t)slot);')], '写者「登记」收工后代际'),
     ('注销收工不加代际', [REMOVE_END_EDIT], '写者「注销」收工后代际'),
-    ('重置会话收工不加代际', [('atomic_store(&g_hooks_on, 0);\n    table_write_end();', 'atomic_store(&g_hooks_on, 0);')], '写者「重置会话」收工后代际'),
+    ('重置会话收工不加代际', [('atomic_store(&g_hooks_on, 0);\n    rw_reset();   // 回写读时等：旧窗口的保护随映射一起没了，槽表清空（enable 的回调与开关保留，新会话照样武装）\n    table_write_end();', 'atomic_store(&g_hooks_on, 0);\n    rw_reset();   // 回写读时等：旧窗口的保护随映射一起没了，槽表清空（enable 的回调与开关保留，新会话照样武装）')], '写者「重置会话」收工后代际'),
     ('原地换底收工不加代际',
      [('    table_write_end();\n    pthread_mutex_unlock(&g_slot_mu);\n    return 1;\n}\nuint64_t nvn_dirty_mapping_generation',
        '    pthread_mutex_unlock(&g_slot_mu);\n    return 1;\n}\nuint64_t nvn_dirty_mapping_generation')], '写者「原地换底」收工后代际'),
