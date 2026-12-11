@@ -1245,6 +1245,9 @@ void s2a_guest_backing_log(void) {
 }
 int s2a_window_ok(void) { return g_ok; }
 void s2a_window_get(uint64_t *base, uint64_t *size) { *base = g_base; *size = g_size; }
+// 换局留下的签名代码段（下面 s2a_window_session_reset 记，相邻的并成一段）：新会话算布局时当已占（svc_mem.c → layout.c s2a_layout_code_clash，D-3M7C）
+static uint64_t g_kept[32][2]; static int g_nkept;
+int s2a_window_kept_code(uint64_t (*sp)[2], int max) { int n = g_nkept < max ? g_nkept : max; memcpy(sp, g_kept, (size_t)n * sizeof g_kept[0]); return n; }
 int s2a_window_session_reset(void) {
     if (!g_ok || !g_size) return -1;
     // 只换客体区；尾部分配器中仍可能有宿主/运行时拥有的映射，不能清空。
@@ -1255,6 +1258,7 @@ int s2a_window_session_reset(void) {
     //   代码页判据：当前权限含执行，或最大权限有执行没写（imgpack.h s2a_prot_is_code）；那是装载器从 App 签名 __TEXT / 外置镜像包映射进窗口的客体代码，
     //   重启后同一款同一落点内容不变，装载器认出来直接复用（loader.c code_same）。段与段之间没映射的空洞也补回不可访问的占位（原先整段覆盖顺带补上）
     uint64_t end = g_base + g_size; vm_address_t a = g_base; int bad = 0, kept = 0; uint64_t kept_b = 0;
+    g_nkept = 0;
     // 文件后备溢出模式：整段文件先打洞（还盘），窗口逐段换回匿名占位（代码页照旧留着），块状态全清回「未定」、匿名累计清零——新局重新按预算定。
     //   整段进文件（预算 0，旧行为）照旧逐段打洞 + 重映射回文件（s2a_guest_zero）
     int ovf = g_gfd >= 0 && !g_gwhole && g_gchunk;
@@ -1268,7 +1272,9 @@ int s2a_window_session_reset(void) {
         if (r >= end) break;
         if (r < a) { sz -= a - r; r = a; }   // 段从窗口起点前开始：只管窗口里的那部分
         uint64_t n = r + sz > end ? end - r : sz;
-        if (s2a_prot_is_code(info.protection, info.max_protection)) { kept++; kept_b += n; a = r + sz; continue; }   // 代码页判据见 imgpack.h（外置镜像包的文件页最大权限原是 rwx，映射时压回 r-x）
+        if (s2a_prot_is_code(info.protection, info.max_protection)) { kept++; kept_b += n;
+            if (g_nkept && g_kept[g_nkept - 1][1] == r) g_kept[g_nkept - 1][1] = r + n; else if (g_nkept < 32) { g_kept[g_nkept][0] = r; g_kept[g_nkept][1] = r + n; g_nkept++; }
+            a = r + sz; continue; }   // 代码页判据见 imgpack.h（外置镜像包的文件页最大权限原是 rwx，映射时压回 r-x）
         void *q = !ovf && s2a_guest_zero(r, n) ? (void *)r : mmap((void *)r, n, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
         if (q != (void *)r && bad++ < 32)
             LOG("【红】重建客体窗口：盖不掉 %#llx +%#llx（errno=%d）：权限 %d / 最大 %d、标签 %u、共享方式 %u、子映射深 %u", (unsigned long long)r, (unsigned long long)n, errno,

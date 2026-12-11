@@ -667,6 +667,19 @@ static void layout_prepare(const char *npdm) {
         s2a_init_failed_mem(S2A_INIT_FAIL_E_DEVICE_ADDRESS, g_lay_need >> 20, ws >> 20);   // 宿主里不返回；提示页带「这款要多少（标准布局）、这次给了多少（窗口）」
         die("窗口放不下（没链宿主的失败出口）");
     }
+    // 进程内换局留下的签名代码段（vawin.c 重建窗口时记；iOS 盖不掉）只许落在新布局的模块区里：落在 TLS/IO / 栈 / 堆 / 别名区上就在窗口里避开它们、取最大一块重排
+    //   （layout.c s2a_layout_code_clash / _gap，12-11 D-3M7C：多程序合集切程序后 TLS/IO 压在上一支的代码页上，TLR 页 mprotect EACCES abort）
+    { int (*kept)(uint64_t (*)[2], int) = (int (*)(uint64_t (*)[2], int))dlsym(RTLD_DEFAULT, "s2a_window_kept_code");   // vawin.c；安卓 / 单测没有 = 没有留下的
+      uint64_t sp[32][2]; int n = kept ? kept(sp, 32) : 0;
+      uint64_t hi = L.alias_base + L.alias_size > L.win_base + L.win_size ? L.alias_base + L.alias_size : L.win_base + L.win_size;
+      if (n && s2a_layout_code_clash(L.win_base, hi, g_mod_base, g_mod_base + ((mod + (2ull << 20) - 1) & ~((2ull << 20) - 1)), sp, n)) {
+          uint64_t W2 = 0, S2 = 0, tmb = 0, tsb = 0; s2a_layout tl;
+          if (s2a_layout_code_gap(wb, ws, sp, n, &W2, &S2) && s2a_layout_compute(t, sr, mod, alias_gb, W2, S2, &tl, &tmb, &tsb) == 0 &&
+              !s2a_layout_code_clash(tl.win_base, tl.alias_base + tl.alias_size > tl.win_base + tl.win_size ? tl.alias_base + tl.alias_size : tl.win_base + tl.win_size, tmb, tmb + ((mod + (2ull << 20) - 1) & ~((2ull << 20) - 1)), sp, n)) {
+              LOG("地址布局：上一局留下的签名代码 %d 段压在本局布局的非模块区上，改在窗口 %#llx +%llu MB 里排（原从 %#llx 起）", n, (unsigned long long)W2, (unsigned long long)(S2 >> 20), (unsigned long long)L.win_base);
+              L = tl; g_mod_base = tmb; g_shadow_base = tsb;
+          } else LOG("【红】地址布局：上一局留下的签名代码 %d 段压在本局布局的非模块区上，窗口里避开它们排不下本款（线程 / 内存在那几段上会被拒）", n);
+      } }
     if (sr && !alias_gb && L.stack_size && L.stack_size < (2ull << 30))   // layout.c 丁：乙放不下时栈区压小、堆区给前段剩下的（12-04 D-7JWF Apple TV 4 GB 窗口）
         LOG("地址布局：窗口 %llu MB 放不下满尺寸前段，走紧凑档（丁）：栈区 %llu MB、堆区 %llu MB（应用池 %llu MB）；游戏要的堆超出时 SetHeapSize 回资源不足并记下，下一局按它给",
             (unsigned long long)(ws >> 20), (unsigned long long)(L.stack_size >> 20), (unsigned long long)(L.heap_size >> 20), (unsigned long long)(S2A_APP_POOL >> 20));
@@ -675,7 +688,7 @@ static void layout_prepare(const char *npdm) {
     if (g_shadow_base && far_direct_on()) {
         int (*ext)(uint64_t) = (int (*)(uint64_t))dlsym(RTLD_DEFAULT, "s2a_window_extend_up");
         uint64_t ae = L.alias_base + L.alias_size;
-        if (ext && ext(ae)) { s2a_window_get(&wb, &ws); L.win_size = ws; g_shadow_base = 0; }
+        if (ext && ext(ae)) { s2a_window_get(&wb, &ws); L.win_size = wb + ws - L.win_base; g_shadow_base = 0; }
     }
     if (L.win_size < g_lay_need && L.alias_base + L.alias_size <= L.win_base + L.win_size)   // 甲，或别名优先的乙放得下静态大区 + 余量（别名区收到窗口末，layout.c）
         LOG("地址按需：标准布局要 %llu MB，宿主占到 %llu MB——别名区 %llu MB 整段在窗口内（静态大区 %d GB），不伸出、不开远端",
@@ -692,7 +705,7 @@ static void layout_prepare(const char *npdm) {
       else if (full && s2a_alias_report_size(L.alias_base, L.alias_size, L.win_base + L.win_size, ws_hole, g_lay_need, alias_gb, 0) < L.alias_size)
           LOG("【黄】别名区不收小：本款上次收小后仍映射到收掉的那段（wire/%016llX/alias_full），这局照旧报 %llu GB、伸出段走远端", (unsigned long long)pid, (unsigned long long)(L.alias_size >> 30)); }
     { void (*late)(int) = (void (*)(int))dlsym(RTLD_DEFAULT, "s2a_window_snap_late"); if (late) late(!g_shadow_base); }   // 没有远端段的款：收尾还回去的那段里补放快照区（vawin.c）
-    s2a_window_trim(L.win_size);   // 布局之外的窗口尾部交给宿主（vawin.c）
+    s2a_window_trim(L.win_base + L.win_size - wb);   // 布局之外的窗口尾部交给宿主（vawin.c；布局为避开留下的代码段从窗口中间起排时，前面那段照旧占着）
     if (g_shadow_base) s2a_far_set(L.win_base + L.win_size, L.alias_base + L.alias_size, L.heap_base, L.heap_base + L.heap_size);   // 乙：别名区伸出窗口，伸出段走远端影子（far.c）
     g_lay_ok = 1;
     addr_short_note(alias_gb);
