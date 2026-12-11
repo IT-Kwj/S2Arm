@@ -80,6 +80,17 @@ static int mem_read(uint64_t a, void *out, size_t n) {
     return process_vm_readv(getpid(), &l, 1, &r, 1, 0) == (ssize_t)n;
 #endif
 }
+#include "reg_raw.inc"   // 崩溃时寄存器指向的原始内存（三端共用：苹果在下面完整报告里调 s2a_reg_raw，安卓 / 鸿蒙在 crash_android_fatal.inc 致命行之后）
+static int s2a_rr_in_module(uint64_t a) { return module_of((void *)(uintptr_t)a) != NULL; }
+#if !(defined(__ANDROID__) || defined(__OHOS__))
+static int s2a_rr_mem_read(uint64_t a, void *out, size_t n) { return mem_read(a, out, n); }
+// 苹果没有 /proc/self/maps：可读性由内核读（vm_read_overwrite）本身判，读不到回失败、不缺页
+void s2a_reg_raw(const uint64_t x[29], uint64_t sp) {
+    static char b[S2A_REG_RAW_CAP];
+    size_t n = s2a_reg_raw_fmt(b, sizeof b, x, sp, s2a_rr_in_module, NULL, s2a_rr_mem_read);
+    if (n) { ssize_t w = write(g_s2a_logfd, b, n); (void)w; }
+}
+#endif
 uint64_t s2a_call_target(uint64_t site, uint64_t *slot) {
     uint32_t w, st[2]; *slot = 0;
     if ((site & 3) || !mem_read(site, &w, 4) || (w & 0xFC000000u) != 0x94000000u) return 0;
@@ -286,6 +297,7 @@ static void on_crash(int sig, siginfo_t *si, void *context) {
     android_crash_fatal(sig, si, u);
 }
 static void android_install(void) {
+    s2a_fatal_in_module = s2a_rr_in_module;   // 寄存器原始内存一段排除游戏模块地址（crash_android_fatal.inc）
     s2a_android_fault_dispatch_reset();
     for (size_t i = 0; i < S2A_ANDROID_FATAL_SIGNAL_COUNT; ++i) {
         s2a_android_fatal_remember(s2a_android_fatal_signals[i], on_crash);
@@ -402,25 +414,6 @@ static void reg_objects(ucontext_t *uc) {
             at += (size_t)snprintf(line + at, sizeof line - at, " +%#x=%s%s", i * 8, kind, w); any = 1;
         }
         if (any) LOG("崩溃时寄存器指向：%s", line);
-    }
-}
-// 崩溃时寄存器指向的原始内存（12-10 野指针 main+0x136000：游戏缓存函数快路返回「obj1+160 的基址 + 缓存项里的偏移」，出事指针离堆尾 540 MB；
-//   obj1 在 x1、缓存项在 x2、输出结构在 sp+16，可上面那段只看 x19–x28、只打指向模块的字，基址、代际字节、缓存项原值一个都没留下，
-//   分不清是游戏自己的缓存失效还是宿主改了游戏内存）：x0–x28 与 sp 里每个能读、不在模块里的地址，从按 8 对齐处起打 0x40 字节原值（8 个 64 位字）。
-//   落在模块里的是代码 / 静态数据，code_note / 上面那段已管；同一起点只打一次（后面的写「同 xN」）。只经 mem_read，读不了跳过、不二次缺页
-void s2a_reg_raw(const uint64_t x[29], uint64_t sp) {
-    uint64_t seen[30]; int ns = 0, who[30];
-    for (int r = 0; r <= 29; r++) {
-        uint64_t a = r < 29 ? x[r] : sp, st = a & ~7ull, q[8]; char nm[8], dn[8];
-        if (r < 29) snprintf(nm, sizeof nm, "x%d", r); else snprintf(nm, sizeof nm, "sp");
-        if (a < 0x10000 || module_of((void *)(uintptr_t)a)) continue;
-        int dup = -1; for (int i = 0; i < ns; i++) if (seen[i] == st) { dup = who[i]; break; }
-        if (dup >= 0) { if (dup < 29) snprintf(dn, sizeof dn, "x%d", dup); else snprintf(dn, sizeof dn, "sp"); LOG("崩溃时寄存器内存：%s %#llx 同 %s 起点", nm, (unsigned long long)a, dn); continue; }
-        if (!mem_read(st, q, sizeof q)) continue;
-        seen[ns] = st; who[ns++] = r;
-        LOG("崩溃时寄存器内存：%s %#llx 起 %#llx：%016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx", nm, (unsigned long long)a, (unsigned long long)st,
-            (unsigned long long)q[0], (unsigned long long)q[1], (unsigned long long)q[2], (unsigned long long)q[3],
-            (unsigned long long)q[4], (unsigned long long)q[5], (unsigned long long)q[6], (unsigned long long)q[7]);
     }
 }
 // 跳到空地址（pc < 0x10000）而 lr 还在宿主 / 调用方（D-CHDX / D-5CVP：宿主调 SDK 入口、经导入跳板进了游戏代码、再按空函数指针尾跳 br 到 0）：
