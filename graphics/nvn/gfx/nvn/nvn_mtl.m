@@ -9431,6 +9431,7 @@ static void shmap_load_once(void) {
     id<MTLLibrary> at_lib; NSString *at_main, *at_u; NSMutableDictionary<NSNumber *, id<MTLFunction>> *at_fns; NSMutableArray *pb_specs; uint8_t has_atms, fout_fc, nd_fc; uint8_t pb_av, pb_av_done, pb_bad, pb_stav;   // gap families 34 / 37: a fragment main0 declaring S2A_AT / S2A_MSOFF (Dsh.cs FsAlphaMs): its library and entry names, specialized per (u, at, msoff, output types) on demand (fs_atms_fn); fout_fc: main0 also declares S2A_FU / S2A_FS (Dsh.cs FsFout), its output types are constants too
     NSMutableDictionary<NSNumber *, id> *advb;   // NVN advanced-blend variants (nvn_advblend.inc) by mode: @[library, its main0's constants] ready / @0 being made / NSNull failed (g_atfn_lock)
     int load_depth_zero;   // captured with the identity, also used by its layer variant
+    uint8_t lay_ent;   // 12-10：按图层入口载的那一版（shader_get_layer / 预热按种子键 PSO_SKEY_LAYER）：种子键带这一位、补回照它重载
     uint8_t u_mask;   // S2Arm gap 2 A: the colour outputs fn_u returns as uint, bit n = color(n) (json u_mask; dmsh_build.py fs_uint turns only the integer-bit writers)
     uint16_t tf_stride[4]; uint32_t cb_ext[16], cb_cext[16] /* cb_extent.tsv c<reg>:bytes — constant reads of a slot that also reads dynamically: zero-padding only, never cb_len */, sb_ro; nvn_refl rf; uint8_t t3d /* 0 not looked at, 1 no 3D texture slot, 2 has one (tex3d_prepare) */, fb_tex /* 0 not looked at, 1 no NVN_RB_TEX < NTEX, 2 has one (fb_prepare) */, has_img /* bit0 scanned, bit1 IMG/IMGU, bit2 IMGA, bit3 TEXP rw */; id<MTLArgumentEncoder> ae; NSUInteger arg_len; int stage, range_ro, afr, layer_out; const char *builtin; uint64_t logged; char key[24]; id<MTLBuffer> c1buf; uint64_t c1_gpu; size_t c1off;
     uint32_t geo_vertices, geo_invocations, geo_output, geo_stride, geo_index_stride;
@@ -9475,6 +9476,7 @@ static void shmap_load_once(void) {
 @implementation NvShader
 - (void)dealloc { free(rf.c1); free(rf.b); }
 @end
+#define PSO_SKEY_VS_LAYER(vs) ((vs)->lay_ent)
 #include "nvn_pso_skey.h"
 #include "nvn_pfkind.h"
 #include "nvn_geometry.h"
@@ -10184,7 +10186,7 @@ static NvShader *shader_build(NSString *pc, int stage, int layer, int depth_zero
             o->geo_tf_stride[b] = [e[0] unsignedIntValue]; o->geo_tf_n[b] = (uint32_t)ent.count;
             for (NSUInteger k = 0; k < ent.count; k++) { o->geo_tf_off[b][k] = [ent[k][0] unsignedIntValue]; o->geo_tf_comp[b][k] = [ent[k][1] unsignedIntValue]; } } }
     if (stage == 0) { int pr = pull_refl_ok(j); o->has_pull = pr != 0; o->pull_rt = pr == 2; }   // 混合管线（nvn_hybrid.inc）
-    o->fn = [lib newFunctionWithName:fnn(o, entry)]; o->plib = lib; o->stage = stage; o->load_depth_zero = depth_zero; strlcpy(o->key, pc.UTF8String, sizeof o->key); o->ventry = entry;
+    o->fn = [lib newFunctionWithName:fnn(o, entry)]; o->plib = lib; o->stage = stage; o->load_depth_zero = depth_zero; o->lay_ent = layer != 0; strlcpy(o->key, pc.UTF8String, sizeof o->key); o->ventry = entry;
     if (stage == 5 && tensor_native_json(j)) {
         o->tensor = 3;
         MLOG("compute shader %s: native HMMA.16816 F16 (%d instructions, SIMD-group matrix ABI 1)", pc.UTF8String, [j[@"tensor_mma_count"] intValue]);
@@ -10421,7 +10423,7 @@ static pthread_mutex_t g_hyd_mu = PTHREAD_MUTEX_INITIALIZER;
 static int sh_hydrate_locked(NvShader *o) {   // 1 = 成员都在（不是骨架，或补回成功）；0 = 补回失败（已报红）。调用方持 g_hyd_mu
     if (!o->skel) return 1;
     uint64_t t0 = bp_now(); int ro = t_refl_only; t_refl_only = 0; t_hydrate = 1;
-    NvShader *t = shader_build(@(o->key), o->stage, 0, o->load_depth_zero);
+    NvShader *t = shader_build(@(o->key), o->stage, o->lay_ent, o->load_depth_zero);   // 图层版照图层入口补回（不然补回成 main0、不写图层）
     t_hydrate = 0; t_refl_only = ro;
     if (!t || !t->fn) { atomic_fetch_add(&g_hyd_fail, 1); MLOG("【红】 shader %s: reloading its library after the prewarm released it failed (its draws are skipped as a failed load)", o->key); return 0; }
     o->fn = t->fn; o->fn_u = t->fn_u; o->tf_fn = t->tf_fn; o->geo_fn = t->geo_fn; o->plib = t->plib; o->at_lib = t->at_lib; o->se_lib = t->se_lib; o->se_name = t->se_name; o->skel = 0;
@@ -10448,8 +10450,13 @@ static NvShader *shader_get(NSString *pc, int stage) {
     return shader_used(o, pc, stage);
 }
 // A layer variant follows its bound vertex shader's captured depth convention.
+// 12-10：预热也会按种子键（PSO_SKEY_LAYER）建图层版，预热完可能被放成骨架（sh_release）——游戏用到时先补回，并记为用过（s_rec：此后不再放；
+//   不写 S 行：S 行只记普通入口，图层版靠 R / F 行的那一位进清单）
 static NvShader *shader_get_layer(NvShader *vs) {
-    return shader_load_submit(@(vs->key), 0, 1, vs->load_depth_zero);
+    NvShader *o = shader_load_submit(@(vs->key), 0, 1, vs->load_depth_zero);
+    if (!o) return nil;
+    pthread_mutex_lock(&g_hyd_mu); o->s_rec = 1; int ok = sh_hydrate_locked(o); pthread_mutex_unlock(&g_hyd_mu);
+    return ok ? o : nil;
 }
 // A program whose geometry shader is a slice writer (a stub with no function, shader_load) draws with its vertex shader's layer entry points instead, which write the layer the geometry
 // shader would have picked: the pass is layered (layer_out) and the geometry stage goes. Metal has no geometry stage. Unreal Engine binds each stage from a program of its own (DRAGON QUEST XI S:
@@ -13911,12 +13918,13 @@ static int fb_loadable(NSString *pc) {   // translated on this device before, by
     return [j isKindOfClass:[NSDictionary class]] && fb_json_current(j);
 }
 static int shader_loadable(NSString *pc) { return mtl_shlib_has(pc.UTF8String) || fb_loadable(pc); }
-static NvShader *warm_shader(NSString *key, int stage) {
+static NvShader *warm_shader(NSString *key, int stage) {   // stage：种子键的 vs_stage 原值（最高位 PSO_SKEY_LAYER = 按图层入口载，同 shader_get_layer）
+    int layer = (stage & PSO_SKEY_LAYER) != 0; stage &= ~(int)PSO_SKEY_LAYER;
     // an older translator's translation (warm_stale kept it, fb_retranslatable): retranslated here, in the background, from its guest input (dsh_miss.inc dm_shader_refresh)
     if (!shader_loadable(key) && key.length >= 16 && fb_retranslatable([key substringToIndex:16])) dm_shader_refresh([key substringToIndex:16].UTF8String);
     if (!shader_loadable(key)) { atomic_fetch_add_explicit(&g_cold_skips, 1, memory_order_relaxed); return nil; }
     int built = 0;
-    NvShader *o = shader_load_depth(key, stage, 0, stage_depth_moded(stage) && atomic_load(&g_depth_zero), &built, NULL, -1, NULL);
+    NvShader *o = shader_load_depth(key, stage, layer, stage_depth_moded(stage) && atomic_load(&g_depth_zero), &built, NULL, -1, NULL);
     if (!o) return nil;
     // D-92BW：预热亲手建、库来自库容器的，预热结束时可放（sh_release_unused）；已是骨架的（上一轮预热放过，多程序换程序后再预热）先补回
     pthread_mutex_lock(&g_hyd_mu);

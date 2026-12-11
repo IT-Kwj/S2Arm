@@ -74,12 +74,19 @@ static inline const char *pso_key_fmt_bad(const pso_key *k) {
     return 0;
 }
 
+// 12-10：vs_stage 最高位 = 顶点着色器用的是图层入口（entry_layer：几何着色器只写图层时 nvn_mtl.m prog_fold_gs 换上的那一版）。图层版的管线描述
+//   与同键的普通版不同（顶点函数换了、带输入图元类），键里不分就记成同一行：预热 / 出包预建按普通版建、归档里没有图层版，玩家首遇现编（真机 xse 首开
+//   第 213 帧一条 1092.8 ms）。键长与十六进制格式不变；旧种子没有这一位，照旧当普通版建。哪个着色器是图层版由引用方给 PSO_SKEY_VS_LAYER（宿主读 lay_ent）
+#define PSO_SKEY_LAYER 0x80u
+#ifndef PSO_SKEY_VS_LAYER
+#define PSO_SKEY_VS_LAYER(vs) 0
+#endif
 #ifdef __OBJC__
 static inline void pso_skey_from(const pso_key *k, NvShader *vs, NvShader *fs, int merged, const pso_fz_desc *fz, pso_skey *out) {
     memset(out, 0, sizeof *out);
     memcpy(&out->k, k, sizeof out->k);
     out->k.vs = out->k.fs = out->k.fsfn = NULL;
-    if (vs) { memcpy(out->vs, vs->key, sizeof out->vs); out->vs_stage = (uint8_t)vs->stage; }
+    if (vs) { memcpy(out->vs, vs->key, sizeof out->vs); out->vs_stage = (uint8_t)(vs->stage | (PSO_SKEY_VS_LAYER(vs) ? PSO_SKEY_LAYER : 0)); }
     if (fs) { memcpy(out->fs, fs->key, sizeof out->fs); out->fs_stage = (uint8_t)fs->stage; }
     out->merged = merged != 0;
     out->fz = k->fsfn != NULL;

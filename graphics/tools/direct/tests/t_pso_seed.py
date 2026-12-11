@@ -122,5 +122,20 @@ with tempfile.TemporaryDirectory() as t:
     got = [l.rstrip('\n') for l in open(p('out.tsv')) if not l.startswith('#')] if r.returncode == 0 else r.stderr[-300:]
     ck(f'附件格式：颜色槽深度格式 / 深度槽非深度 / 模板槽非模板的 4 行不收，合法 2 行收（得 {len(got)} 行；{r.stdout.strip()[-120:]}）',
        r.returncode == 0 and got == [f'R\t{ok1}', f'M\t{ok2}\t-\t0'] and '附件格式不合法丢掉 4 行' in r.stdout and '【黄】管线种子表：附件格式不合法' in r.stdout)
+# 图层版（12-10，nvn_pso_skey.h PSO_SKEY_LAYER = vs_stage 最高位，pso_skey 第 48 字节）：电脑出包合种子这条路上，带这一位的 R 行要原样进随包清单——
+#   经别名换代也只换前 48 字节的键名、这一位不动；与同键普通版是两行（预热按它分别建普通版 / 图层版）。期望按规则手写：
+#   来源 R(O1,O2) 图层位 + R(a,b) 普通 → 别名 O1→a、O2→b → 收 R(a,b) 图层位、R(a,b) 普通 两行，第一行第 48 字节 = 0x80
+def lay(h): b = bytearray(bytes.fromhex(h)); b[48] |= 0x80; return b.hex()
+with tempfile.TemporaryDirectory() as t:
+    p = lambda *a: os.path.join(t, *a)
+    O1, O2 = (f'{i:016x}' for i in (0x1001, 0x1002))
+    open(p('keys.tsv'), 'w').write(''.join(k + '\n' for k in (A, B)))
+    open(p('shader_map.tsv'), 'w').write('# map\n')
+    open(p('key_alias.tsv'), 'w').write(f'# old\tnew\n{O1}\t{A}\n{O2}\t{B}\n')
+    open(p('lay.tsv'), 'w').write(f'R\t{lay(rkey(O1, O2))}\nR\t{rkey(A, B)}\n')
+    r = subprocess.run([sys.executable, PS, p('out.tsv'), p('keys.tsv'), p('shader_map.tsv'), '64', p('lay.tsv')], capture_output=True, text=True)
+    got = [l.rstrip('\n') for l in open(p('out.tsv')) if not l.startswith('#')] if r.returncode == 0 else r.stderr[-300:]
+    ck(f'图层版 R 行经别名换代后图层位还在、与同键普通版各一行（得 {got}）',
+       r.returncode == 0 and got == [f'R\t{lay(rkey(A, B))}', f'R\t{rkey(A, B)}'] and bytes.fromhex(got[0].split('\t')[1])[48] == 0x80)
 print(f't_pso_seed：{n} 项，失败 {bad}')
 sys.exit(1 if bad else 0)
