@@ -404,6 +404,25 @@ static void reg_objects(ucontext_t *uc) {
         if (any) LOG("崩溃时寄存器指向：%s", line);
     }
 }
+// 崩溃时寄存器指向的原始内存（12-10 野指针 main+0x136000：游戏缓存函数快路返回「obj1+160 的基址 + 缓存项里的偏移」，出事指针离堆尾 540 MB；
+//   obj1 在 x1、缓存项在 x2、输出结构在 sp+16，可上面那段只看 x19–x28、只打指向模块的字，基址、代际字节、缓存项原值一个都没留下，
+//   分不清是游戏自己的缓存失效还是宿主改了游戏内存）：x0–x28 与 sp 里每个能读、不在模块里的地址，从按 8 对齐处起打 0x40 字节原值（8 个 64 位字）。
+//   落在模块里的是代码 / 静态数据，code_note / 上面那段已管；同一起点只打一次（后面的写「同 xN」）。只经 mem_read，读不了跳过、不二次缺页
+void s2a_reg_raw(const uint64_t x[29], uint64_t sp) {
+    uint64_t seen[30]; int ns = 0, who[30];
+    for (int r = 0; r <= 29; r++) {
+        uint64_t a = r < 29 ? x[r] : sp, st = a & ~7ull, q[8]; char nm[8], dn[8];
+        if (r < 29) snprintf(nm, sizeof nm, "x%d", r); else snprintf(nm, sizeof nm, "sp");
+        if (a < 0x10000 || module_of((void *)(uintptr_t)a)) continue;
+        int dup = -1; for (int i = 0; i < ns; i++) if (seen[i] == st) { dup = who[i]; break; }
+        if (dup >= 0) { if (dup < 29) snprintf(dn, sizeof dn, "x%d", dup); else snprintf(dn, sizeof dn, "sp"); LOG("崩溃时寄存器内存：%s %#llx 同 %s 起点", nm, (unsigned long long)a, dn); continue; }
+        if (!mem_read(st, q, sizeof q)) continue;
+        seen[ns] = st; who[ns++] = r;
+        LOG("崩溃时寄存器内存：%s %#llx 起 %#llx：%016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx", nm, (unsigned long long)a, (unsigned long long)st,
+            (unsigned long long)q[0], (unsigned long long)q[1], (unsigned long long)q[2], (unsigned long long)q[3],
+            (unsigned long long)q[4], (unsigned long long)q[5], (unsigned long long)q[6], (unsigned long long)q[7]);
+    }
+}
 // 跳到空地址（pc < 0x10000）而 lr 还在宿主 / 调用方（D-CHDX / D-5CVP：宿主调 SDK 入口、经导入跳板进了游戏代码、再按空函数指针尾跳 br 到 0）：
 //   pc 读不到、帧链里也没有游戏帧，原报告只剩寄存器数字。补一行：x16 / x17（跳板用的两个寄存器：x16 = 导入槽地址、x17 = 槽里的值）各自在哪、x16 是哪个导入槽；
 //   x17 落在游戏模块时打它起 12 条指令（跳板进去的那个函数开头，离线反汇编即可读出空指针从哪读的）；x0–x15 落在游戏模块的地址一并换成「模块+偏移（导出名）」
@@ -725,6 +744,7 @@ static void on_crash(int sig, siginfo_t *si, void *ctx) {
     code_note(pc, lr, fp, uc->uc_mcontext->__ss.__x);
     fault_region_note(sig, si, uc);
     reg_objects(uc);
+    s2a_reg_raw(uc->uc_mcontext->__ss.__x, uc->uc_mcontext->__ss.__sp);
     null_jump_note(uc);
     { uint64_t ht, hl, fs, fh; int fn; s2a_low_holes(&ht, &hl); s2a_fd_usage(&fn, &fs, &fh);   // 资源耗尽类崩溃先看这两样：低区地址 / 文件句柄
       LOG("崩溃时余量：低区空洞合计 %llu MB、最大一块 %llu MB；文件句柄已开 %d 个，软上限 %llu、硬上限 %llu", (unsigned long long)(ht >> 20), (unsigned long long)(hl >> 20), fn, (unsigned long long)fs, (unsigned long long)fh);
