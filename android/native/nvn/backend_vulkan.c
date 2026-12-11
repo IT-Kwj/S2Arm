@@ -106,6 +106,7 @@ static void pd_clear(VkCommandBuffer cb) { const int i = pd_slot(cb); if (i >= 0
 // 宿主后端夹具可能不链回放布局；缺来源时能力关闭并明确报原因。
 // 弱链接[androiddraw]：nvn_deswizzle_geom
 // 弱链接[androiddraw]：nvn_deswizzle
+// 弱链接[androiddraw]：nvn_bl_offset
 // 弱链接[androiddraw]：nvn_tex_layout
 // 弱链接[androiddraw]：nvn_tex_level_offset
 // 弱链接[androiddraw]：nvn_tex_level_gobs
@@ -115,6 +116,7 @@ static void pd_clear(VkCommandBuffer cb) { const int i = pd_slot(cb); if (i >= 0
 extern void nvn_tex_layout(const nvn_texdesc *, nvn_texlayout *) __attribute__((weak));
 extern int nvn_deswizzle_geom(const nvn_texdesc *, unsigned, unsigned, uint32_t *, uint32_t *, uint32_t *, uint64_t *, unsigned *, unsigned *, uint32_t *) __attribute__((weak));
 extern int nvn_deswizzle(const nvn_texdesc *, unsigned, unsigned, const void *, void *, size_t) __attribute__((weak));
+extern uint64_t nvn_bl_offset(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, unsigned, unsigned) __attribute__((weak));
 extern uint64_t nvn_tex_level_offset(const nvn_texdesc *, unsigned) __attribute__((weak));
 extern uint32_t nvn_tex_level_gobs(const nvn_texdesc *, unsigned) __attribute__((weak));
 extern const char *nvk_shader_cs_lib_note(const uint8_t key[8]) __attribute__((weak));   // 计算阶段键没走出包预编库的原因（诊断，gfx_plat/nvk_shader.c；苹果侧没有这个符号）
@@ -729,6 +731,7 @@ struct nvn_gpu_vk {
     pthread_t bc_worker;
     int bc_worker_started;
     int bc_time_on;
+    int bc1_fused_alpha;
     uint32_t bc_time_bits;
     VkDevice d;
     VkPhysicalDevice phys;
@@ -3892,6 +3895,7 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     pthread_mutex_unlock(&g_plc_mu);   // 缓存是加速不是前提：里面任何一步失败都落到「不带缓存」，不让 open 失败
     if (nvn_plat_flag("nvk_gpu_deswizzle", 1) && !deswizzle_open())
         nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", "【红】GPU 解排不可用，本局采用 CPU 解排");
+    g.bc1_fused_alpha = nvn_plat_flag("nvk_bc1_fused_alpha", 1) != 0;
     stage_watch_open();
     // 自校段可能需交给 close 等待；在 open 最后一个可失败的步骤之后才提交。
     report_timestamp_open();
