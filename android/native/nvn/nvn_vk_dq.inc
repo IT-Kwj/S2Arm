@@ -117,6 +117,7 @@ static inline void dq_cb_kill(VkCommandBuffer cb) {
 }
 #define DQ_ON() atomic_load_explicit(&g_dq_on, memory_order_relaxed)
 static uint64_t g_dq_drains, g_dq_direct;   // 两个诊断计数，各线程可能同时读写：一律 relaxed 原子访问
+static _Atomic uint64_t g_dq_drain_calls;   // 累计进入 vk_dq_drain() 次数（供用例验证退休段零误 drain）
 #include "nvn_vk_stage_watchdog.inc"
 static pthread_t g_dq_rec_th;                          // 录制线程（读它的 CPU 时间用，见 nvn_vk_dbg_dq_thread_cpu_ns）
 
@@ -225,6 +226,7 @@ static DQ_U void dq_lat_line(char *b, size_t n) {
 
 static void dq_wake(void) { if (atomic_load(&g_dq_sleeping)) { DQ_ST(DQS_WAKE, 1); pthread_mutex_lock(&g_dq_mu); pthread_cond_signal(&g_dq_cv); pthread_mutex_unlock(&g_dq_mu); } }
 static void vk_dq_drain(void) {
+    atomic_fetch_add_explicit(&g_dq_drain_calls, 1, memory_order_relaxed);
     if (!g_dq_ring) return;
     uint64_t w = atomic_load(&g_dq_pub);   // 到此刻已经写完的记录（原文在自旋锁里读写位置；这里读已发布的位置，免得开关关着时每个调用都过一次锁。别的线程正写到一半的那条不算，它那次调用还没返回）
     if (atomic_load_explicit(&g_dq_rd, memory_order_acquire) >= w) return;
@@ -987,6 +989,19 @@ uint64_t nvn_vk_dbg_dq_opcnt(const char *name) {   // 用例读：某一类调�
     for (int i = 0; i < OP_N; i++) if (g_dq_names[i] && !strcmp(g_dq_names[i], name)) return __atomic_load_n(&g_dq_cnt[i], __ATOMIC_RELAXED);
     return 0;
 }
+// 原始直调出口（零 vk_dq_drain）：供完成线程回收已过 GPU 围栏、绝不在 DQ 环里的段私有资源使用
+static DQ_U VkResult dq_raw_reset_cmd_pool(VkDevice d, VkCommandPool p, VkCommandPoolResetFlags f) { return vkResetCommandPool(d, p, f); }
+static DQ_U void dq_raw_destroy_cmd_pool(VkDevice d, VkCommandPool p, const VkAllocationCallbacks *a) { vkDestroyCommandPool(d, p, a); }
+static DQ_U void dq_raw_destroy_desc_pool(VkDevice d, VkDescriptorPool p, const VkAllocationCallbacks *a) { vkDestroyDescriptorPool(d, p, a); }
+static DQ_U void dq_raw_destroy_query_pool(VkDevice d, VkQueryPool p, const VkAllocationCallbacks *a) { vkDestroyQueryPool(d, p, a); }
+static DQ_U void dq_raw_destroy_framebuffer(VkDevice d, VkFramebuffer f, const VkAllocationCallbacks *a) { vkDestroyFramebuffer(d, f, a); }
+static DQ_U void dq_raw_destroy_render_pass(VkDevice d, VkRenderPass r, const VkAllocationCallbacks *a) { vkDestroyRenderPass(d, r, a); }
+static DQ_U void dq_raw_destroy_image_view(VkDevice d, VkImageView v, const VkAllocationCallbacks *a) { vkDestroyImageView(d, v, a); }
+static DQ_U void dq_raw_destroy_pipeline(VkDevice d, VkPipeline p, const VkAllocationCallbacks *a) { vkDestroyPipeline(d, p, a); }
+static DQ_U void dq_raw_destroy_buffer(VkDevice d, VkBuffer b, const VkAllocationCallbacks *a) { vkDestroyBuffer(d, b, a); }
+static DQ_U void dq_raw_free_memory(VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a) { vkFreeMemory(d, m, a); }
+
+uint64_t nvn_vk_dbg_dq_drain_calls(void) { return atomic_load_explicit(&g_dq_drain_calls, memory_order_relaxed); }   // 用例读：累计进入 vk_dq_drain() 次数
 uint64_t nvn_vk_dbg_dq_stat(int i) { return i >= 0 && i < DQS_N ? __atomic_load_n(&g_dq_st[i], __ATOMIC_RELAXED) : 0; }   // 用例读：等活读数（见 DQS_*；nvk_diag 的 GPUTIME 位 开着才计）
 int nvn_vk_dbg_dq_thread_cpu_ns(uint64_t *ns) {   // 用例读：录制线程至今用掉的 CPU 纳秒（没起来返回 -1）
     clockid_t cid; struct timespec ts;

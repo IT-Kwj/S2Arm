@@ -1326,11 +1326,15 @@ struct seg_cmd_entry {
     VkCommandBuffer cb, init_cb;
     uint32_t uses;
     int large;
+    int prereset;   // 1 = 已在归还前处于初始态，取出即可直接 vkBeginCommandBuffer
 };
 static struct seg_cmd_entry g_seg_cmd[SEGPOOL_CMD_N];
 static VkDescriptorPool g_seg_desc[SEGPOOL_DESC_N];
 static struct desc_memo *g_seg_memo[SEGPOOL_MEMO_N];
 static uint32_t g_seg_ncmd, g_seg_ndesc, g_seg_nmemo; static uint64_t g_seg_hit_cmd, g_seg_hit_desc;
+static int g_seg_cmd_prereset = 1;   // nvk_seg_cmd_prereset（缺省 1）：完成线程归还命令池前预重置，并消除 finish_cmd(executed=1) 误 drain
+static _Atomic uint64_t g_seg_cmd_prereset_n;
+uint64_t nvn_vk_dbg_seg_cmd_preresets(void) { return atomic_load_explicit(&g_seg_cmd_prereset_n, memory_order_relaxed); }
 static int g_seg_closed;   // 会话收尾已经清过表：之后再还回来的一律直接销毁（持 g_seg_mu 读写）
 static pthread_mutex_t g_seg_mu = PTHREAD_MUTEX_INITIALIZER;
 static int seg_reuse_on(void) { static int cur = -1; static uint32_t k; int c = __atomic_load_n(&cur, __ATOMIC_RELAXED); if (c < 0 || !(__atomic_add_fetch(&k, 1, __ATOMIC_RELAXED) & 63)) { c = nvn_plat_flag("nvk_seg_reuse", 1) != 0; __atomic_store_n(&cur, c, __ATOMIC_RELAXED); } return c; }
@@ -1355,36 +1359,75 @@ static int seg_take_cmd(struct nvn_gpu_cmd_s *c) {
     pthread_mutex_lock(&g_seg_mu);
     if (g_seg_ncmd) { entry = g_seg_cmd[--g_seg_ncmd]; g_seg_hit_cmd++; }
     pthread_mutex_unlock(&g_seg_mu);
-    // 仍在取用线程上重置。普通 reset 可让驱动留住历史录制内存，定期及大段后释放这些块。
+    // 已预重置的池（prereset=1）直接复用，零主线程/DQ 录制线程 vkResetCommandPool。
+    // 未预重置的池（nvk_seg_cmd_prereset=0）仍走原取用路径：按 32 次周期或上一段是大段（large）时带 RELEASE_RESOURCES 标志，
+    //   让驱动放掉历史录制内存。
     if (entry.pool) {
-        VkCommandPoolResetFlags flags = 0;
-        if (++entry.uses >= CMD_POOL_RELEASE_USES || entry.large) {
-            flags = VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT;
-            entry.uses = 0;
-        }
-        if (vkResetCommandPool(g.d, entry.pool, flags) == VK_SUCCESS) {
+        if (entry.prereset) {
             c->pool = entry.pool; c->cb = entry.cb; c->init_cb = entry.init_cb;
             c->cmd_pool_uses = entry.uses;
-        } else vkDestroyCommandPool(g.d, entry.pool, NULL);
+        } else {
+            VkCommandPoolResetFlags flags = 0;
+            if (++entry.uses >= CMD_POOL_RELEASE_USES || entry.large) {
+                flags = VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT;
+                entry.uses = 0;
+            }
+            if (vkResetCommandPool(g.d, entry.pool, flags) == VK_SUCCESS) {
+                c->pool = entry.pool; c->cb = entry.cb; c->init_cb = entry.init_cb;
+                c->cmd_pool_uses = entry.uses;
+            } else {
+                vkDestroyCommandPool(g.d, entry.pool, NULL);
+            }
+        }
     }
     __atomic_fetch_add(&g_segc[SEGC_RESET_NS], now_ns() - t0, __ATOMIC_RELAXED);
     return c->pool != VK_NULL_HANDLE;
 }
-static void seg_give_cmd(const struct nvn_gpu_cmd_s *c) {   // 已完成或放弃，池里没有在用的命令缓冲
+// executed=1（GPU 围栏已过、100% 由完成线程独占、不在 DQ 环）或 executed=0（finish_cmd 入口已排空 DQ）时，
+// 若开启 nvk_seg_cmd_prereset，在归还进空闲表之前于锁外先做 dq_raw_reset_cmd_pool，避免主线程/DQ 录制线程承担重置开销。
+static void seg_give_cmd(struct nvn_gpu_cmd_s *c, int executed) {
     if (!c->pool) return;
+    const int reuse_cmd = c->cb && seg_reuse_on();
+    uint32_t next_uses = c->cmd_pool_uses;
+    const int large = c->recorded_draws >= CMD_POOL_RELEASE_DRAWS;   // 大段：下次重置带 RELEASE_RESOURCES
+    int prereset = 0;
+    int pool_ok = 1;
+    if (reuse_cmd && g_seg_cmd_prereset) {
+        int want_reset = 0;
+        pthread_mutex_lock(&g_seg_mu);
+        want_reset = !g_seg_closed && g_seg_ncmd < SEGPOOL_CMD_N;
+        pthread_mutex_unlock(&g_seg_mu);
+        if (want_reset) {
+            VkCommandPoolResetFlags flags = 0;
+            if (++next_uses >= CMD_POOL_RELEASE_USES || large) {
+                flags = VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT;
+                next_uses = 0;
+            }
+            if (dq_raw_reset_cmd_pool(g.d, c->pool, flags) == VK_SUCCESS) {
+                prereset = 1;
+                atomic_fetch_add_explicit(&g_seg_cmd_prereset_n, 1, memory_order_relaxed);
+            } else {
+                pool_ok = 0;   // 重置失败绝不把脏池放回空闲表
+            }
+        }
+    }
     int kept = 0;
-    if (c->cb && seg_reuse_on()) {
+    if (reuse_cmd && pool_ok) {
         pthread_mutex_lock(&g_seg_mu);
         if (!g_seg_closed && g_seg_ncmd < SEGPOOL_CMD_N) {
             g_seg_cmd[g_seg_ncmd++] = (struct seg_cmd_entry){
-                .pool = c->pool, .cb = c->cb, .init_cb = c->init_cb, .uses = c->cmd_pool_uses,
-                .large = c->recorded_draws >= CMD_POOL_RELEASE_DRAWS,
+                .pool = c->pool, .cb = c->cb, .init_cb = c->init_cb, .uses = next_uses,
+                .large = large && !prereset,   // 已带 RELEASE 预重置过的不用再放
+                .prereset = prereset,
             };
             kept = 1;
         }
         pthread_mutex_unlock(&g_seg_mu);
     }
-    if (!kept) vkDestroyCommandPool(g.d, c->pool, NULL);
+    if (!kept) {
+        if (executed && g_seg_cmd_prereset) dq_raw_destroy_cmd_pool(g.d, c->pool, NULL);
+        else vkDestroyCommandPool(g.d, c->pool, NULL);   // 池同时回收它的命令缓冲
+    }
 }
 // #1504 诊断环：前置声明（钩子在环定义之前）
 static void s2a_dr_pool_create(VkDescriptorPool p);
@@ -1401,7 +1444,7 @@ static VkDescriptorPool seg_take_desc(void) {
     if (p) s2a_dr_pool_reset(p);
     return p;
 }
-static void seg_give_desc(VkDescriptorPool p) {
+static void seg_give_desc_ex(VkDescriptorPool p, int raw_destroy) {
     if (!p) return;
     int kept = 0;
     if (seg_reuse_on()) {
@@ -1409,7 +1452,11 @@ static void seg_give_desc(VkDescriptorPool p) {
         if (!g_seg_closed && g_seg_ndesc < SEGPOOL_DESC_N) { g_seg_desc[g_seg_ndesc++] = p; kept = 1; }
         pthread_mutex_unlock(&g_seg_mu);
     }
-    if (!kept) { s2a_dr_pool_destroy(p); vkDestroyDescriptorPool(g.d, p, NULL); }
+    if (!kept) {
+        s2a_dr_pool_destroy(p);
+        if (raw_destroy) dq_raw_destroy_desc_pool(g.d, p, NULL);
+        else vkDestroyDescriptorPool(g.d, p, NULL);
+    }
 }
 static struct desc_memo *seg_take_memo(void) {
     struct desc_memo *m = NULL;
@@ -1476,7 +1523,7 @@ static VkQueryPool seg_take_q(uint32_t n, VkQueryType t) {
     pthread_mutex_unlock(&g_seg_mu);
     return q;
 }
-static void seg_give_q(VkQueryPool q, uint32_t n, VkQueryType t) {
+static void seg_give_q_ex(VkQueryPool q, uint32_t n, VkQueryType t, int raw_destroy) {
     if (!q) return;
     int kept = 0;
     if (n && seg_reuse_on()) {
@@ -1484,7 +1531,10 @@ static void seg_give_q(VkQueryPool q, uint32_t n, VkQueryType t) {
         if (!g_seg_closed && g_seg_nq < SEGPOOL_Q_N) { g_seg_q[g_seg_nq].q = q; g_seg_q[g_seg_nq].n = n; g_seg_q[g_seg_nq].t = t; g_seg_nq++; kept = 1; }
         pthread_mutex_unlock(&g_seg_mu);
     }
-    if (!kept) vkDestroyQueryPool(g.d, q, NULL);
+    if (!kept) {
+        if (raw_destroy) dq_raw_destroy_query_pool(g.d, q, NULL);
+        else vkDestroyQueryPool(g.d, q, NULL);
+    }
 }
 // 会话开启预热 2 个 64 槽 VK_QUERY_TYPE_TIMESTAMP 查询池进 g_seg_q（<4 KiB），消除首帧首用 nvn_gpu_timestamp() 的冷建池毛刺。
 // 开关 debug.s2a.nvk_seg_prewarm（缺省 1，与段级热池共开关）；仅在设备支持校准时间戳（g.report_calibrate != NULL）且段池回收开启时预热。
@@ -2986,8 +3036,8 @@ static void detach_live(struct nvn_gpu_cmd_s *c) {
     pthread_mutex_unlock(&g_mu);
 }
 
-static void clr_cmd_free(struct nvn_gpu_cmd_s *c);   // backend_vulkan_clear.inc
-static void dtx_cmd_free(struct nvn_gpu_cmd_s *c);   // backend_vulkan_draw_tex.inc
+static void clr_cmd_free(struct nvn_gpu_cmd_s *c, int raw_retire);   // backend_vulkan_clear.inc
+static void dtx_cmd_free(struct nvn_gpu_cmd_s *c, int raw_retire);   // backend_vulkan_draw_tex.inc
 
 #include "backend_vulkan_bc_time.inc"
 #include "backend_vulkan_dirty_resources.inc"
@@ -3002,14 +3052,25 @@ static void finish_cmd(struct nvn_gpu_cmd_s *c, int executed) {
     prs_release(c, executed);   // 回收的整池组：先把反馈补丁写回正典再放回（要在下面销毁快照视图、归还表引用之前：补丁的正典内容引用着表里的视图）
     // 布局按段跟踪（c->lay）：段不执行时命令缓冲里什么都没跑，没有要回滚的；t->layout 只做诊断。
     detach_live(c);   // 已提交的 cmd 在 commit 时已摘下，这里兜底
-    if (c->cold_pool) { s2a_dr_pool_destroy(c->cold_pool); vkDestroyDescriptorPool(g.d, c->cold_pool, NULL); }
+    // executed=1 的段已经过 GPU 围栏退休，DQ 录制线程早在 QueueSubmit 前已完成该段全部命令，
+    // 段自有临时资源（cold_pool/feedback 视图/staging/passes/dpools/qpools/bc_temps/clear&dtx 管线/cmd pool）
+    // 100% 无在途 DQ 引用，直调 dq_raw_destroy_* 消除完成线程触发的全队误 drain。
+    const int raw_retire = executed && g_seg_cmd_prereset;
+    if (c->cold_pool) {
+        s2a_dr_pool_destroy(c->cold_pool);
+        if (raw_retire) dq_raw_destroy_desc_pool(g.d, c->cold_pool, NULL);
+        else vkDestroyDescriptorPool(g.d, c->cold_pool, NULL);
+    }
     free(c->cold_events);
     // 放弃 / 提交前失败的段仍可能有 DQ 待录命令引用快照；先排空录制，再销毁。
     if (c->feedback && !executed) vk_dq_drain();
     struct feedback_copy *fb_free = NULL;
     while (c->feedback) { // 必须先销毁快照视图，再归还下面持有的图像引用
         struct feedback_copy *f = c->feedback; c->feedback = f->next;
-        if (f->view && !f->borrowed) vkDestroyImageView(g.d, f->view, NULL);   // 借用的视图属于被借的那一条，由它销毁
+        if (f->view && !f->borrowed) {
+            if (raw_retire) dq_raw_destroy_image_view(g.d, f->view, NULL);
+            else vkDestroyImageView(g.d, f->view, NULL);   // 借用的视图属于被借的那一条，由它销毁
+        }
         // 段执行完（executed = 1 只在栅栏等到之后由完成线程传进来）：快照图已转出 UNDEFINED、GPU 不再用它，下面归还最后一份引用时可以放回快照池。
         // 段没执行：新建的图可能还是 UNDEFINED，不进池（fb_ready 保持 0，照旧销毁）。快照图同一时刻只属于一段，这一位只由持有它的段写。
         if (executed && f->snap) f->snap->fb_ready = 1;
@@ -3043,33 +3104,52 @@ static void finish_cmd(struct nvn_gpu_cmd_s *c, int executed) {
         pthread_mutex_lock(&g_mu);
         unlink_buf_locked(&g, b);
         pthread_mutex_unlock(&g_mu);
-        buffer_destroy_storage(g.d, b);
+        if (raw_retire && !b->sub_block1) {
+            if (b->buffer) dq_raw_destroy_buffer(g.d, b->buffer, NULL);
+            if (b->mapped) vkUnmapMemory(g.d, b->memory);
+            if (b->memory) dq_raw_free_memory(g.d, b->memory, NULL);
+        } else {
+            buffer_destroy_storage(g.d, b);
+        }
         free(b);
     }
     for (uint32_t i = 0; i < c->npasses; i++) {
-        if (c->passes[i].fb) vkDestroyFramebuffer(g.d, c->passes[i].fb, NULL);
-        if (c->passes[i].rp) vkDestroyRenderPass(g.d, c->passes[i].rp, NULL);
+        if (c->passes[i].fb) {
+            if (raw_retire) dq_raw_destroy_framebuffer(g.d, c->passes[i].fb, NULL);
+            else vkDestroyFramebuffer(g.d, c->passes[i].fb, NULL);
+        }
+        if (c->passes[i].rp) {
+            if (raw_retire) dq_raw_destroy_render_pass(g.d, c->passes[i].rp, NULL);
+            else vkDestroyRenderPass(g.d, c->passes[i].rp, NULL);
+        }
     }
-    for (uint32_t i = 0; i < c->pool_ndpools; i++) { s2a_dr_pool_destroy(c->pool_dpools[i]); vkDestroyDescriptorPool(g.d, c->pool_dpools[i], NULL); }
+    for (uint32_t i = 0; i < c->pool_ndpools; i++) {
+        s2a_dr_pool_destroy(c->pool_dpools[i]);
+        if (raw_retire) dq_raw_destroy_desc_pool(g.d, c->pool_dpools[i], NULL);
+        else vkDestroyDescriptorPool(g.d, c->pool_dpools[i], NULL);
+    }
     free(c->pool_dpools);
     free(c->passes);
     free(c->lay);
     seg_give_memo(c->memo);
     for (int i = 0; i < 6; i++) free(c->push_data[i]);
-    seg_give_desc(c->dpool);
-    for (uint32_t i = 0; i < c->ndpools_full; i++) seg_give_desc(c->dpools_full[i]);
+    seg_give_desc_ex(c->dpool, raw_retire);
+    for (uint32_t i = 0; i < c->ndpools_full; i++) seg_give_desc_ex(c->dpools_full[i], raw_retire);
     free(c->dpools_full);
     dset_release(c, executed);   // 按布局回收的描述符组：执行过的段放回空闲串，放弃的段还给池（#1096）
-    seg_give_q(c->report_ts, NVN_GPU_TIMESTAMP_SLOTS, VK_QUERY_TYPE_TIMESTAMP);   // 段已完成或放弃，GPU 不再写它；取用方照新建同样重置
-    seg_give_q(c->gtq, 2, VK_QUERY_TYPE_TIMESTAMP);   // 逐帧 GPU 时间的两槽池：同上
-    if (c->tsq) vkDestroyQueryPool(g.d, c->tsq, NULL);
-        seg_give_q(c->qpool, c->qcount, VK_QUERY_TYPE_OCCLUSION);
-    for (uint32_t k = 0; k < c->qnchunk; k++) seg_give_q(c->qchunk[k], OCC_CHUNK, VK_QUERY_TYPE_OCCLUSION);   // 续段块：同大小的池回收表里再用
+    seg_give_q_ex(c->report_ts, NVN_GPU_TIMESTAMP_SLOTS, VK_QUERY_TYPE_TIMESTAMP, raw_retire);   // 段已完成或放弃，GPU 不再写它；取用方照新建同样重置
+    seg_give_q_ex(c->gtq, 2, VK_QUERY_TYPE_TIMESTAMP, raw_retire);   // 逐帧 GPU 时间的两槽池：同上
+    if (c->tsq) {
+        if (raw_retire) dq_raw_destroy_query_pool(g.d, c->tsq, NULL);
+        else vkDestroyQueryPool(g.d, c->tsq, NULL);
+    }
+    seg_give_q_ex(c->qpool, c->qcount, VK_QUERY_TYPE_OCCLUSION, raw_retire);
+    for (uint32_t k = 0; k < c->qnchunk; k++) seg_give_q_ex(c->qchunk[k], OCC_CHUNK, VK_QUERY_TYPE_OCCLUSION, raw_retire);   // 续段块：同大小的池回收表里再用
     free(c->qchunk); free(c->q_owner);
     free(c->q_used);
     // 段内解码资源在 nvn_vk_bcdec.c 里销毁，那边的 vkDestroy* 不走两级回放的包装（不先清空录制队列）：
-    // 放弃的段里录制线程可能还没录到用它们的命令，先清空再销毁（开关关着时只是一次比较）。
-    if (c->bc_temps) vk_dq_drain();
+    // 仅放弃的段里录制线程可能还没录到用它们的命令；已过 GPU 围栏的执行段绝无在途 DQ 引用，免无谓全队 drain。
+    if (c->bc_temps && !raw_retire) vk_dq_drain();
     {   // 一段攒下的 BC 解码临时资源 ≥ 64 MiB 时报一行（临时图 + 输入块图，随段释放）
         uint64_t nb = 0, bytes = 0;
         for (struct bc_temp *b = c->bc_temps; b; b = b->next) { nb++; bytes += b->mem_len + b->rec.in_len; }
@@ -3086,12 +3166,12 @@ static void finish_cmd(struct nvn_gpu_cmd_s *c, int executed) {
         struct bc_temp *b = c->bc_temps; c->bc_temps = b->next;
         bc_pool_put(b);
     }
-    clr_cmd_free(c);   // 先解除旧命令的管线依赖，再把命令池交给另一线程复用
-    dtx_cmd_free(c);
+    clr_cmd_free(c, raw_retire);   // 先解除旧命令的管线依赖，再把命令池交给另一线程复用
+    dtx_cmd_free(c, raw_retire);
     if (c->gs_claim_map) vkUnmapMemory(g.d, c->gs_claim_mem);
-    if (c->gs_claim_buf) vkDestroyBuffer(g.d, c->gs_claim_buf, NULL);
-    if (c->gs_claim_mem) vkFreeMemory(g.d, c->gs_claim_mem, NULL);
-    seg_give_cmd(c);
+    if (c->gs_claim_buf) { if (raw_retire) dq_raw_destroy_buffer(g.d, c->gs_claim_buf, NULL); else vkDestroyBuffer(g.d, c->gs_claim_buf, NULL); }
+    if (c->gs_claim_mem) { if (raw_retire) dq_raw_free_memory(g.d, c->gs_claim_mem, NULL); else vkFreeMemory(g.d, c->gs_claim_mem, NULL); }
+    seg_give_cmd(c, executed);
     free(c->refs);
     free(c->refseen);
     free(c->staging);
@@ -4195,6 +4275,8 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     if (nvn_vk_format_depth_subst() && !d24_readback_open())
         nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", "D24 替换存储的回读转换管线创建失败");
     pthread_mutex_lock(&g_seg_mu); g_seg_closed = 0;
+    g_seg_cmd_prereset = nvn_plat_flag("nvk_seg_cmd_prereset", 1) != 0;
+    atomic_store_explicit(&g_seg_cmd_prereset_n, 0, memory_order_relaxed);
     g_seg_stg_std = nvn_plat_flag("nvk_stg_std", 1) != 0; g_seg_stg_hit = g_seg_stg_miss = g_seg_stg_kept = g_seg_stg_rej = g_seg_stg_full = 0;
     g_seg_stg_prewarm_n = 0;
     atomic_store_explicit(&g_stg_fr_miss_n, 0, memory_order_relaxed);
@@ -13530,22 +13612,22 @@ nvn_gpu_rc nvn_gpu_cmd_begin(const nvn_gpu_cmd_desc *d, nvn_gpu_cmd *out, nvn_gp
     pci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
     pci.queueFamilyIndex = g.dev->queue_family;
     if (!seg_reuse_on() || !seg_take_cmd(c)) {   // 空闲表里没有：新建一个池和它的命令缓冲
-    OC(OC_CPOOL); __atomic_fetch_add(&g_segc[SEGC_NEWPOOL_N], 1, __ATOMIC_RELAXED);
-    if (vkCreateCommandPool(g.d, &pci, NULL, &c->pool) != VK_SUCCESS) {
-        free(c);
-        return fail(err, NVN_GPU_E_OOM, "vkCreateCommandPool 失败");
-    }
-    VkCommandBufferAllocateInfo ai;
-    memset(&ai, 0, sizeof ai);
-    ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    ai.commandPool = c->pool;
-    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    ai.commandBufferCount = 1;
-    if (vkAllocateCommandBuffers(g.d, &ai, &c->cb) != VK_SUCCESS) {
-        vkDestroyCommandPool(g.d, c->pool, NULL);
-        free(c);
-        return fail(err, NVN_GPU_E_OOM, "vkAllocateCommandBuffers 失败");
-    }
+        OC(OC_CPOOL); __atomic_fetch_add(&g_segc[SEGC_NEWPOOL_N], 1, __ATOMIC_RELAXED);
+        if (vkCreateCommandPool(g.d, &pci, NULL, &c->pool) != VK_SUCCESS) {
+            free(c);
+            return fail(err, NVN_GPU_E_OOM, "vkCreateCommandPool 失败");
+        }
+        VkCommandBufferAllocateInfo ai;
+        memset(&ai, 0, sizeof ai);
+        ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        ai.commandPool = c->pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        if (vkAllocateCommandBuffers(g.d, &ai, &c->cb) != VK_SUCCESS) {
+            vkDestroyCommandPool(g.d, c->pool, NULL);
+            free(c);
+            return fail(err, NVN_GPU_E_OOM, "vkAllocateCommandBuffers 失败");
+        }
     }
     VkCommandBufferBeginInfo bi;
     memset(&bi, 0, sizeof bi);

@@ -22,11 +22,16 @@ static struct {
 } g_dtx;
 static pthread_mutex_t g_dtx_mu = PTHREAD_MUTEX_INITIALIZER;
 
-static void dtx_cmd_free(struct nvn_gpu_cmd_s *c) {
+static void dtx_cmd_free(struct nvn_gpu_cmd_s *c, int raw_retire) {
     while (c->dtx_pipes) {
         struct dtx_pipe_temp *p = c->dtx_pipes; c->dtx_pipes = p->next;
-        vkDestroyPipeline(g.d, p->pipe, NULL);
-        vkDestroyRenderPass(g.d, p->pass, NULL);
+        if (raw_retire) {
+            dq_raw_destroy_pipeline(g.d, p->pipe, NULL);
+            dq_raw_destroy_render_pass(g.d, p->pass, NULL);
+        } else {
+            vkDestroyPipeline(g.d, p->pipe, NULL);
+            vkDestroyRenderPass(g.d, p->pass, NULL);
+        }
         free(p);
     }
 }
