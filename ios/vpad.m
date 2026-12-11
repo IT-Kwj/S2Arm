@@ -307,7 +307,6 @@ void s2a_dprompt_ask(NSString *title, NSString *body, NSString *accept, NSString
     UILabel *_hud;                          // 触屏真值那一行（见 g_hud_on）
     S2AScreenLockView *_screenLock;
     _Atomic int _screenLocked;   // HID 线程也读，遮罩本身只在主线程操作
-    NSTimer *_warmTick;   // 齿轮菜单开着、预热行在时每秒刷新那一行；菜单收起或编完即停
     UIButton *_gear; NSTimer *_gearFade;    // 游戏内设置入口：屏幕左上角常驻，闲置时淡到看得见但不抢画面
     UIButton *_reportBtn;                   // 故障报修：左上角齿轮右边一颗（11-19 维护者定：从齿轮菜单里拿出来，玩家更容易提交），同样式、同淡出
     UIButton *_snapBtn; NSString *_snapDir; // 0.6.0 快照：右上角和齿轮对称的存档按钮（同样式、同淡出）；单击存、长按出「回到这一刻」。起局没开快照就不建
@@ -493,25 +492,6 @@ static UIAction *vp_warm_action(NSString *title) {
     UIAction *a = [UIAction actionWithTitle:title image:[UIImage systemImageNamed:@"hourglass"] identifier:@"vpad.warm" handler:^(__unused UIAction *x) {}];
     a.attributes = UIMenuElementAttributesDisabled; return a;
 }
-- (void)startWarmTick {
-    if (_warmTick) return;
-    __weak S2AVPadView *ws = self;
-    _warmTick = [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *t) { S2AVPadView *v = ws; if (!v) { [t invalidate]; return; } [v warmTicked]; }];
-}
-- (void)warmTicked {   // 只换预热那一行：编完就删掉；回调没被调到 = 菜单已收起，停表（下次打开菜单再起）
-    NSString *warm = vp_warm_line(); __block BOOL shown = NO; __weak S2AVPadView *ws = self;
-    [_gear.contextMenuInteraction updateVisibleMenuWithBlock:^UIMenu *(UIMenu *visible) { shown = YES; S2AVPadView *v = ws; return v ? [v menu:visible withWarm:warm] : visible; }];
-    if (!shown || !warm) { [_warmTick invalidate]; _warmTick = nil; }
-}
-- (UIMenu *)menu:(UIMenu *)m withWarm:(NSString *)warm {
-    NSMutableArray<UIMenuElement *> *kids = [NSMutableArray arrayWithCapacity:m.children.count];
-    for (UIMenuElement *e in m.children) {
-        if ([e isKindOfClass:UIMenu.class]) { UIMenu *c = [self menu:(UIMenu *)e withWarm:warm]; if (c.children.count || ((UIMenu *)e).children.count == 0) [kids addObject:c]; }
-        else if ([e isKindOfClass:UIAction.class] && [((UIAction *)e).identifier isEqual:@"vpad.warm"]) { if (warm) [kids addObject:vp_warm_action(warm)]; }
-        else [kids addObject:e];
-    }
-    return [m menuByReplacingChildren:kids];
-}
 - (void)refreshMenu {
     __weak S2AVPadView *ws = self;
     [_gear.contextMenuInteraction updateVisibleMenuWithBlock:^UIMenu *(UIMenu *visible) { S2AVPadView *v = ws; return v ? [v refreshedMenu:visible] : visible; }];
@@ -596,9 +576,11 @@ static NSString *vp_running_gid(void) { const char *g = getenv("S2A_LAUNCH_GAME_
     __weak S2AVPadView *ws = self; S2AVPadLayoutStore *st = _layoutStore; NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     _menuLive = [NSMutableDictionary dictionary];
     NSMutableArray<UIMenuElement *> *items = [NSMutableArray array];
-    // 后台预热行（#502）：清单没编完或首遇还在编才有，置灰不可点；编完自动消失。菜单开着时每秒刷新数字（warmTick）
+    // 后台预热行（#502）：清单没编完或首遇还在编才有，置灰不可点；编完自动消失。读数按打开菜单那一刻（不随开着刷新，见下）
     NSString *warm = vp_warm_line();
-    if (warm) { [items addObject:vp_inline(@[vp_warm_action(warm)])]; [self startWarmTick]; }
+    // 预热行按打开菜单那一刻的读数显示，菜单开着时不再刷新（#3031：原先每秒 updateVisibleMenuWithBlock 换这一行，UIKit 整个重建可见菜单——
+    //   文字跟着闪、往下拉的滚动位置被重置回顶部）；下次打开菜单再取新读数
+    if (warm) [items addObject:vp_inline(@[vp_warm_action(warm)])];
     // 显示 / 隐藏按键：第一层第一项，回按键不用进「按键布局」子菜单找。玩家显式选择 = 手动保存（同设置页），清掉本局覆盖（提示条 / 自动切）
     BOOL touch = _touchOnly;
     [items addObject:vp_inline(@[vp_act(touch ? S2AL(@"vpad.menu.showKeys") : S2AL(@"vpad.menu.hideKeys"), touch ? @"eye" : @"eye.slash", NO, ^{
