@@ -138,8 +138,8 @@ static void snap_locked(s2a_opp_snapshot *o) {
     }
     if (G.s7_keys > 0) prior[S2A_OPP_SHADER_BUILD] = G.s7_keys * S7_PER_KEY_S;
     int run = G.status[G.stage] == S2A_OPP_ST_RUNNING;
-    if (run && G.stage == S2A_OPP_SHADER_BUILD && G.s7_rem >= 0) {   // 段 7：按分步速度估（s2a_opp_s7_rem），后面各段照旧先验
-        o->eta_s = G.s7_rem + s2a_opp_eta(S2A_OPP_COUNT, prior, done, G.stage + 1, 0, 0, NULL); o->eta_rated = 1;
+    if (run && G.stage == S2A_OPP_SHADER_BUILD) {   // 段 7：按分步速度估（s2a_opp_s7_rem），没测出来按先验折剩余比例（s2a_opp_s7_eta，不按段内比例外推），后面各段照旧先验
+        o->eta_s = s2a_opp_s7_eta(G.s7_rem, prior[S2A_OPP_SHADER_BUILD], o->stage_frac, &o->eta_rated) + s2a_opp_eta(S2A_OPP_COUNT, prior, done, G.stage + 1, 0, 0, NULL);
     } else o->eta_s = s2a_opp_eta(S2A_OPP_COUNT, prior, done, run ? G.stage : G.stage + 1, run ? o->stage_frac : 0, run ? o->stage_elapsed_s : 0, &o->eta_rated);
     double tf = G.state == S2A_OPP_DONE ? 1 : o->elapsed_s + o->eta_s > 0 ? o->elapsed_s / (o->elapsed_s + o->eta_s) : 0;
     if (tf > G.total_shown) G.total_shown = tf;

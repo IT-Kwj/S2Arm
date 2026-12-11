@@ -42,6 +42,8 @@ def lib():
         L.s2a_opp_keep_awake.argtypes = [ctypes.c_int]
         L.s2a_opp_s7_rem.argtypes = [ctypes.c_char_p, ctypes.c_double, ctypes.c_double, ctypes.c_long, ctypes.c_double]
         L.s2a_opp_s7_rem.restype = ctypes.c_double
+        L.s2a_opp_s7_eta.argtypes = [ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.POINTER(ctypes.c_int)]
+        L.s2a_opp_s7_eta.restype = ctypes.c_double
         L.s2a_opp_keep_awake.restype = ctypes.c_int
         L.s2a_opp_state_json.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t]
         L.s2a_opp_state_json.restype = ctypes.c_int
@@ -166,6 +168,18 @@ class Progress(unittest.TestCase):
         self.assertEqual(r('直连库·拉取库', 0.5, 0, 20000, 30), 59.5)             # 0.5 × 1700 × 0.07
         self.assertEqual(r('直连库·采样模拟变体', 0.5, 0, 20000, 30), -1)        # 认不出：调用方退回整段算法
         self.assertEqual(r('直连库·编批库（MB）', 0.5, 0, 0, 30), -1)            # 还不知道着色器数
+
+    def test_s7_eta_resume_not_latched(self):   # ⑨ 段 7 整段还要：测出分步速度用它；没测出按先验折剩余比例，不按段内比例外推（12-11 续跑后总进度锁 98%）
+        def e(rem, prior, f):
+            r = ctypes.c_int(-1); v = lib().s2a_opp_s7_eta(rem, prior, f, ctypes.byref(r)); return round(v, 2), r.value
+        self.assertEqual(e(900.0, 2306.63, 0.56), (900.0, 1))            # 测出来了：原样
+        self.assertEqual(e(-1.0, 2306.63, 0.56), (1014.92, 0))           # 续跑头几秒：2306.63 × 0.44，不是外推的十几秒
+        self.assertEqual(e(-1.0, 2306.63, 1.5), (0.0, 0))                # 比例越界收进 [0, 1]
+        # 真机那一刻（已用 1300 秒、段 7 段内 56%、后面 4 段先验 26 秒）：总进度 = 1300 / (1300 + 还要)，应在杀前 58% 附近，不是 98%
+        tf = 1300 / (1300 + e(-1.0, 2306.63, 0.56)[0] + 26)
+        self.assertLess(tf, 0.60)
+        src = (H / 'ios/onphone_pack.m').read_text()
+        self.assertIn('s2a_opp_s7_eta(G.s7_rem, prior[S2A_OPP_SHADER_BUILD], o->stage_frac, &o->eta_rated)', src)   # 段 7 在跑一律走它
 
 
 

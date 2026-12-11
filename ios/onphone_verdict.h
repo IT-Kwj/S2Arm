@@ -40,6 +40,10 @@ int s2a_opp_test_action(const char *v, const char *docs, char *path, size_t cap)
 int s2a_opp_keep_awake(int state);
 // 段 7 还要多少秒：phase 进度文件分步名，frac 分步完成比，rate 本分步近 300 秒每秒完成比（≤ 0 = 没测出），keys 着色器数，phase_elapsed 本分步已用秒；认不出 → −1
 double s2a_opp_s7_rem(const char *phase, double frac, double rate, long keys, double phase_elapsed);
+// 段 7 在跑时整段还要多少秒（总进度与预计还要都用它）：s7_rem ≥ 0（分步速度测出来了）就用它，*rated = 1；没测出来按先验折剩余比例 prior7 ×（1 − frac），*rated = 0。
+//   不走 s2a_opp_eta 的「已用 × 剩余比例 / 完成比例」外推：段 7 的段内比例是分步占比表拼的，续跑时已编批次命中编译缓存、几秒冲到一半，
+//   按比例外推剩余近 0，总进度（只增不减）锁死 98%（12-11 真机：杀前 58%，续跑后 98%，段内才 58%→70%）
+double s2a_opp_s7_eta(double s7_rem, double prior7, double frac, int *rated);
 
 // 出包终态文件 <工作目录>/pack.state（12-10）：脚本判「这一单出完没有、成没成」只认这个，不 grep 给人看的日志文案（文案一改就失效）。
 //   一行 JSON：{"run_id":"<本单号>","state":"running|ok|fail|cancelled","gid":"<游戏号>","stage":<段序号，从 1 起>}。
