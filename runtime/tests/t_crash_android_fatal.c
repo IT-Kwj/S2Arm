@@ -32,6 +32,7 @@ static uint64_t g_wild_blk[8] __attribute__((aligned(64))) = {0x5eed000000000001
                                                           0x5eed000000000005ull, 0x5eed000000000006ull, 0x5eed000000000007ull, 0x5eed000000000008ull};   // ㉙
 static uint64_t t_rr_mod_addr;   // ㉘：假装这个地址在游戏模块里
 static int t_rr_in_mod(uint64_t a) { return a == t_rr_mod_addr; }
+static int t_rr_any_pc(uint64_t a) { (void)a; return 1; }   // ㉘㉙：把现场 pc 当成游戏代码
 static void eq(const char *what, long long want, long long got) {
     n++;
     if (want != got) { printf("✗ %s：期望 %lld → 真结果 %lld\n", what, want, got); bad++; }
@@ -260,6 +261,7 @@ static pid_t child_crash(int sig, int trigger, int mode, int fd) {
         s2a_maps_frozen = 1;
 #endif
         // 读 PROT_NONE 页：Linux / 安卓是 SIGSEGV，苹果是 SIGBUS——两个都装
+        s2a_fatal_guest_pc = t_rr_any_pc;
         s2a_android_fatal_remember(SIGSEGV, fatal_handler); s2a_android_fatal_remember(SIGBUS, fatal_handler);
         if (install_handler(SIGSEGV, fatal_handler) || install_handler(SIGBUS, fatal_handler)) _exit(92);
         register uint64_t r1 __asm__("x1") = (uint64_t)(uintptr_t)g_wild_blk + 3;
@@ -623,6 +625,8 @@ int main(void) {
         eq("㉙ 野指针 x2（PROT_NONE 页）不读", 0, strstr(wout, "崩溃时寄存器内存：x2 ") != NULL);
         eq("㉙ 寄存器内存一段排在致命行之后", 1, strstr(wout, wline) && strstr(wout, wline) < strstr(wout, "崩溃时寄存器内存："));
         if (!strstr(wout, want)) printf("  ㉙ 日志原文：%.3000s\n", wout);
+        else { const char *l = strstr(wout, "[s2a] 崩溃时寄存器内存："); const char *e = l ? strchr(l, '\n') : NULL;
+               if (l && e) printf("  ㉙ 实打（共 %d 行）：%.*s\n", count_str(wout, "崩溃时寄存器内存："), (int)(e - l), l); }
     }
 #endif
     ws = run_case(SIGSEGV, TRIG_NULL, MODE_FRAME_CHAIN, out, sizeof out);
@@ -781,7 +785,10 @@ int main(void) {
 #else
             uc.uc_mcontext.regs[1] = A; uc.uc_mcontext.regs[2] = H; uc.uc_mcontext.sp = 0x20;
 #endif
-            rn = s2a_android_reg_raw(rr, sizeof rr - 1, &uc); rr[rn] = 0;
+            rn = s2a_android_reg_raw(rr, sizeof rr - 1, &uc);
+            eq("㉘ 经 ucontext：pc 不在游戏模块（受管空引用等）→ 不打", 0, (long long)rn);
+            s2a_fatal_guest_pc = t_rr_any_pc;
+            rn = s2a_android_reg_raw(rr, sizeof rr - 1, &uc); rr[rn] = 0; s2a_fatal_guest_pc = NULL;
             snprintf(want, sizeof want, "[s2a] 崩溃时寄存器内存：x1 %#llx 起 %#llx：0000000000000101", (unsigned long long)A, (unsigned long long)A);
             eq("㉘ 经 ucontext：x1 那块打出", 1, strstr(rr, want) != NULL);
             eq("㉘ 经 ucontext：x2 映射表标 --- 不读（致命路径入口也先查映射表）", 0, strstr(rr, "x2 ") != NULL);

@@ -297,7 +297,8 @@ static void on_crash(int sig, siginfo_t *si, void *context) {
     android_crash_fatal(sig, si, u);
 }
 static void android_install(void) {
-    s2a_fatal_in_module = s2a_rr_in_module;   // 寄存器原始内存一段排除游戏模块地址（crash_android_fatal.inc）
+    s2a_fatal_in_module = s2a_rr_in_module;   // 寄存器原始内存一段：排除游戏模块地址、且只在 pc 落在游戏模块时打（crash_android_fatal.inc）
+    s2a_fatal_guest_pc = s2a_rr_in_module;
     s2a_android_fault_dispatch_reset();
     for (size_t i = 0; i < S2A_ANDROID_FATAL_SIGNAL_COUNT; ++i) {
         s2a_android_fatal_remember(s2a_android_fatal_signals[i], on_crash);

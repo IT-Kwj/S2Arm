@@ -628,6 +628,9 @@ static int s2a_android_fatal_dup(int sig, uintptr_t addr, uintptr_t pc) {
 //   再经内核读（s2a_fatal_pread 同口径）。游戏模块里的地址由 crash.c 装处理器时给的 s2a_fatal_in_module 排除；只编本文件的单测为空
 #include "reg_raw.inc"
 static int (*s2a_fatal_in_module)(uint64_t);
+// 只在 pc 落在游戏模块里时打（同一个判定）：致命处理器也接 NativeAOT 受管空引用（旧处置认领后进程续跑），那条路上每次多读多写
+//   几 KB 会拖慢恢复（真机 t_crash_android_fatal ⑦ 转换链 3 秒内只走完 2 次），而且这段本来就是给游戏野指针看的
+static int (*s2a_fatal_guest_pc)(uint64_t);
 static int s2a_rr_maps_ok(uint64_t a, size_t n) {
     if (!s2a_maps_len) return 0;
     if (s2a_maps_trunc) { static s2a_mstream_t st; return s2a_maps_stream(a, &st) && st.rd && st.hi - a >= n; }
@@ -646,17 +649,18 @@ static int s2a_rr_kread(uint64_t a, void *out, size_t n) {
 }
 static size_t s2a_android_reg_raw(char *out, size_t cap, const void *context) {
     if (!context) return 0;
-    const ucontext_t *u = context; uint64_t x[29], sp;
+    const ucontext_t *u = context; uint64_t x[29], sp, pc;
 #if defined(__APPLE__) && defined(__aarch64__)
     for (int i = 0; i < 29; ++i) x[i] = u->uc_mcontext->__ss.__x[i];
-    sp = u->uc_mcontext->__ss.__sp;
+    sp = u->uc_mcontext->__ss.__sp; pc = u->uc_mcontext->__ss.__pc;
 #elif defined(__linux__) && defined(__aarch64__)
     for (int i = 0; i < 29; ++i) x[i] = u->uc_mcontext.regs[i];
-    sp = u->uc_mcontext.sp;
+    sp = u->uc_mcontext.sp; pc = u->uc_mcontext.pc;
 #else
-    (void)u; (void)x; (void)sp; (void)out; (void)cap; return 0;
+    (void)u; (void)x; (void)sp; (void)pc; (void)out; (void)cap; return 0;
 #endif
 #if defined(__aarch64__)
+    if (!s2a_fatal_guest_pc || !s2a_fatal_guest_pc(pc)) return 0;
     return s2a_reg_raw_fmt(out, cap, x, sp, s2a_fatal_in_module, s2a_rr_maps_ok, s2a_rr_kread);
 #endif
 }
