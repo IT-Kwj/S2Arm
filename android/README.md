@@ -200,7 +200,7 @@ launches. The existing `s2arm.fps=on|off` Intent override writes the same
 `display` / `fps` preference; returning to the library refreshes its checkbox.
 **Overlay position** (below the checkbox) docks it top center (default), top left,
 top right, bottom left or bottom right (`display` / `fps_pos` 0–4; Intent override
-`s2arm.fps_pos=0..4`, also handled by a running session). The second line shows the
+`s2arm.fps_pos=0..4` on the launch intent; a running game picks up a change at its next start). The second line shows the
 battery temperature (sticky battery broadcast, tenths of a degree) and the system
 heat level (`PowerManager.getCurrentThermalStatus`, 0–6); either reads `—` when
 unavailable. CPU / GPU temperature, load and per-part power are not shown: an
