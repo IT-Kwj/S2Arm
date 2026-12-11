@@ -1245,6 +1245,9 @@ void s2a_guest_backing_log(void) {
 }
 int s2a_window_ok(void) { return g_ok; }
 void s2a_window_get(uint64_t *base, uint64_t *size) { *base = g_base; *size = g_size; }
+// 换局留下的签名代码段（下面 s2a_window_session_reset 记，相邻的并成一段）：新会话算布局时当已占（svc_mem.c → layout.c s2a_layout_code_clash，D-3M7C）
+static uint64_t g_kept[32][2]; static int g_nkept;
+int s2a_window_kept_code(uint64_t (*sp)[2], int max) { int n = g_nkept < max ? g_nkept : max; memcpy(sp, g_kept, (size_t)n * sizeof g_kept[0]); return n; }
 int s2a_window_session_reset(void) {
     if (!g_ok || !g_size) return -1;
     // 只换客体区；尾部分配器中仍可能有宿主/运行时拥有的映射，不能清空。
@@ -1255,6 +1258,7 @@ int s2a_window_session_reset(void) {
     //   代码页判据：当前权限含执行，或最大权限有执行没写（imgpack.h s2a_prot_is_code）；那是装载器从 App 签名 __TEXT / 外置镜像包映射进窗口的客体代码，
     //   重启后同一款同一落点内容不变，装载器认出来直接复用（loader.c code_same）。段与段之间没映射的空洞也补回不可访问的占位（原先整段覆盖顺带补上）
     uint64_t end = g_base + g_size; vm_address_t a = g_base; int bad = 0, kept = 0; uint64_t kept_b = 0;
+    g_nkept = 0;
     // 文件后备溢出模式：整段文件先打洞（还盘），窗口逐段换回匿名占位（代码页照旧留着），块状态全清回「未定」、匿名累计清零——新局重新按预算定。
     //   整段进文件（预算 0，旧行为）照旧逐段打洞 + 重映射回文件（s2a_guest_zero）
     int ovf = g_gfd >= 0 && !g_gwhole && g_gchunk;
@@ -1268,7 +1272,9 @@ int s2a_window_session_reset(void) {
         if (r >= end) break;
         if (r < a) { sz -= a - r; r = a; }   // 段从窗口起点前开始：只管窗口里的那部分
         uint64_t n = r + sz > end ? end - r : sz;
-        if (s2a_prot_is_code(info.protection, info.max_protection)) { kept++; kept_b += n; a = r + sz; continue; }   // 代码页判据见 imgpack.h（外置镜像包的文件页最大权限原是 rwx，映射时压回 r-x）
+        if (s2a_prot_is_code(info.protection, info.max_protection)) { kept++; kept_b += n;
+            if (g_nkept && g_kept[g_nkept - 1][1] == r) g_kept[g_nkept - 1][1] = r + n; else if (g_nkept < 32) { g_kept[g_nkept][0] = r; g_kept[g_nkept][1] = r + n; g_nkept++; }
+            a = r + sz; continue; }   // 代码页判据见 imgpack.h（外置镜像包的文件页最大权限原是 rwx，映射时压回 r-x）
         void *q = !ovf && s2a_guest_zero(r, n) ? (void *)r : mmap((void *)r, n, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
         if (q != (void *)r && bad++ < 32)
             LOG("【红】重建客体窗口：盖不掉 %#llx +%#llx（errno=%d）：权限 %d / 最大 %d、标签 %u、共享方式 %u、子映射深 %u", (unsigned long long)r, (unsigned long long)n, errno,
@@ -2464,12 +2470,29 @@ void s2a_low_holes(uint64_t *total, uint64_t *largest) {
 //   内核给 mmap(NULL) 挑最低的空洞，这两段要等 4 GB 起那段低区满了才轮到：大块、GC 之外的宿主映射（直连库段，graphics/nvn/lib_pack.inc lp_map）
 //   带地址提示 mmap（不带 MAP_FIXED，内核从提示往上找第一个放得下的空洞）并核落点。不预先占住：占住了 Metal / malloc 在低区满后就落不进来
 //   （10-24 怪猎尾部整段接管、开局即崩，坑记录）。没占到窗口回 0。调用方各自声明（graphics/nvn nvn_mtl.m 弱定义），不进 native.h：它是抽取阶段的冷输入
+// 宿主高位区怎么挑（纯函数，单测直接调）：keep_lo = 窗口下方留宿主那段的起点（0 = 没有），[base, base + size) = 窗口，[ca, ca + ca_len) = 命令记录区 + 虚拟池区
+//   （即时存档，0 = 没有），h = 高位区上限（2^39 与地址上限取小），far_at_end = 窗口之上是远端（乙布局）。→ 1 = 给 [*lo, *hi)，0 = 没有
+//   ① 窗口下方宿主段：段底放着命令记录区就从它之后算；扣完还有空就给它
+//   ② 没有宿主段、或被命令记录区占满：给窗口之上到 h（甲布局，同 t_vawin_tail）；窗口之上是远端（乙布局）不给
+//   12-11 D-F63J 定因：多款容器构造期按占位走乙布局（宿主段 0x7000000000 底部 3 GB 是命令记录区），起宿主前按导入的款放掉重占落成甲布局、
+//   窗口紧贴命令记录区（0x70c0000000）；原先只看 keep_lo、整段交出 [0x7000000000, 0x70c0000000)，这段全被命令记录区占着——写跟踪快照池、直连库段
+//   都放不进高位区、退回低区，低区耗尽 abort（窗口之上 25 GB 空着）。同 D-XJC2
+int s2a_host_hi_pick(uint64_t keep_lo, uint64_t base, uint64_t size, uint64_t ca, uint64_t ca_len, uint64_t h, int far_at_end, uint64_t *lo, uint64_t *hi) {
+    *lo = *hi = 0;
+    if (keep_lo && keep_lo < base) {
+        uint64_t a = keep_lo;
+        if (ca && ca <= a && ca + ca_len > a) a = ca + ca_len;
+        if (a < base) { *lo = a; *hi = base; return 1; }
+    }
+    if (far_at_end || base + size >= h) return 0;
+    *lo = base + size; *hi = h; return 1;
+}
 int s2a_host_hi_range(uint64_t *lo, uint64_t *hi) {
     *lo = *hi = 0; if (!g_ok) return 0;
-    if (g_keep_lo) { *lo = g_keep_lo; *hi = g_base; return 1; }
     uint64_t top = s2a_va_top(), h = 1ull << 39; if (top && top < h) h = top;
-    if (g_base + g_size >= h) return 0;
-    *lo = g_base + g_size; *hi = h; return 1;
+    int (*far_has)(uint64_t, uint64_t) = (int (*)(uint64_t, uint64_t))dlsym(RTLD_DEFAULT, "s2a_far_has");   // far.c（单测里可能没链：没有远端）
+    int far_at_end = far_has && far_has(g_base + g_size, 1);
+    return s2a_host_hi_pick(g_keep_lo, g_base, g_size, g_ca_base, s2a_snap_arena_len(), h, far_at_end, lo, hi);
 }
 
 // 文件句柄用量：已开句柄数（fcntl 逐号探到 min(软上限, 4096)，信号处理里也能调）+ RLIMIT_NOFILE 软 / 硬上限。
