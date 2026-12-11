@@ -321,6 +321,7 @@ lib graphics/nvn/gfx/nvn/pso_archive.h
 lib graphics/nvn/gfx/nvn/rt_demote.h
 lib graphics/nvn/gfx/nvn/s2a_warm.h
 lib graphics/nvn/gfx/nvn/shader_overlay.h
+lib graphics/nvn/gfx/nvn/tensor_rules.h
 lib graphics/nvn/gfx/nvn/tensor_widen.h
 lib graphics/nvn/gfx/nvn/vp_prog_pick.h
 lib graphics/nvn/gfx/tex/nvn_bcd_msl.h
