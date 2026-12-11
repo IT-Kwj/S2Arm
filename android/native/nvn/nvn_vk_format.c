@@ -3,6 +3,7 @@
 // 32 位没有 scaled 等价物：nvn_vk_format 仍给整数存储格式（映射描述存储事实），
 // 顶点路径一律走 CPU 解码（nvn_vattr_must_cpu_decode），不让 Float 输入拿到整数位模式。
 #include "nvn_vk_format.h"
+#include "nvn_vattr_i2f.h"
 #include "nvn_fmt_info.h"
 #include "include/nvn.h"
 #include <stdio.h>
@@ -243,12 +244,12 @@ VkFormat nvn_vk_format(uint32_t f) {
     case NVN_FORMAT_RGBA_ASTC_10x10_SRGB: return VK_FORMAT_ASTC_10x10_SRGB_BLOCK;
     case NVN_FORMAT_RGBA_ASTC_12x10_SRGB: return VK_FORMAT_ASTC_12x10_SRGB_BLOCK;
     case NVN_FORMAT_RGBA_ASTC_12x12_SRGB: return VK_FORMAT_ASTC_12x12_SRGB_BLOCK;
-    // UI2F / I2F：整数存储、顶点取样时转换成 float（Metal vconv_i2f 同义，200 → 200.0）。
-    // Vulkan 的 USCALED/SSCALED 正是这一换算，且编译事实（nvk_attribute_type）把这类输入
-    // 声明为 Float，所以 8 / 16 位与 10:10:10:2 一律走 USCALED/SSCALED。32 位没有
-    // USCALED/SSCALED 等价物：这里仍映射整数存储格式（存储事实如此），但顶点路径不再消费
-    // 这个映射——nvn_vattr_must_cpu_decode 把这 8 项钉成必须 CPU 解码，整数→float 转换后
-    // 经 R32G32B32A32_SFLOAT 合成 binding 进 shader。贴图路径由 expand 指到同宽 float 格式。
+    // UI2F / I2F：整数存储、顶点取样时转换成 float（Metal vconv_i2f 同义，200 → 200.0）。Vulkan USCALED/SSCALED 语义相同
+    // （同为不归一化整数→float），但驱动实现不可信：#2945 作者真机（22081212C，Adreno 730）上 RGBA16_SSCALED 取数出错，
+    // Iggy 矢量字形整字消失，改走 CPU 解码后完整；vivo Adreno 830 上同格式取数正确（顶点着色器写回对拍，±32 / 200 原样）。
+    // 设备报支持也不能信，所以这里的映射只作存储事实兜底，顶点路径不消费它：nvn_vattr_must_cpu_decode 把 0x51–0x68
+    // 全部 UI2F/I2F 钉成必须 CPU 解码（与 Metal vconv_i2f 同范围），转成 float 后经 R32G32B32A32_SFLOAT 合成 binding 进 shader。
+    // 贴图路径由 expand 指到同宽 float 格式。RGB10A2_UI2F/I2F 不在此列（Metal vconv_i2f 同样不含；没有取数出错的读数）。
     case NVN_FORMAT_R8_UI2F: return VK_FORMAT_R8_USCALED;
     case NVN_FORMAT_R8_I2F: return VK_FORMAT_R8_SSCALED;
     case NVN_FORMAT_R16_UI2F: return VK_FORMAT_R16_USCALED;
@@ -514,18 +515,10 @@ static void vattr_i2f32(const uint8_t *src, float *out, int n, int is_signed) {
     }
 }
 
-// 顶点取数语义无原生 VkFormat 等价物、必须走 CPU 解码的 NVN 格式（不取决于设备能力）：
-// 32 位 UI2F/I2F——Vulkan 无 32 位 USCALED/SSCALED；按 *_UINT/*_SINT 绑定会让声明为
-// Float 的着色器输入拿到整数位模式（静默读错值）。返回 1 = 顶点路径必须解码。
+// 顶点路径必须走 CPU 解码的 NVN 格式（区间判定见 nvn_vattr_i2f.h）。
+// 返回 1 = 顶点路径必须解码（回放层 cpu_decode_streams 据此合成 RGBA32F 流；它按弱链接取这个导出符号）。
 int nvn_vattr_must_cpu_decode(uint32_t nvn_format) {
-    switch (nvn_format) {
-    case NVN_FORMAT_R32_UI2F: case NVN_FORMAT_R32_I2F:
-    case NVN_FORMAT_RG32_UI2F: case NVN_FORMAT_RG32_I2F:
-    case NVN_FORMAT_RGB32_UI2F: case NVN_FORMAT_RGB32_I2F:
-    case NVN_FORMAT_RGBA32_UI2F: case NVN_FORMAT_RGBA32_I2F:
-        return 1;
-    default: return 0;
-    }
+    return nvn_vattr_is_i2f(nvn_format);
 }
 
 int nvn_vattr_cpu_decode(uint32_t nvn_format, const uint8_t *src, float out[4]) {
@@ -533,6 +526,22 @@ int nvn_vattr_cpu_decode(uint32_t nvn_format, const uint8_t *src, float out[4]) 
     uint32_t p;
     out[0] = out[1] = out[2] = 0.0f;
     out[3] = 1.0f;
+    // 8/16 位 UI2F/I2F（0x51–0x68 的前两档）：整数不归一化转 float，与 Metal vconv_i2f 同义
+    // （200 → 200.0）；32 位档走下面既有的 vattr_i2f32 分支。块内布局与 Metal vconv_i2f 同式：
+    // 每对 (无符号,有符号)、按 R/RG/RGB/RGBA × 8/16/32 排，索引 i 的分量数 i/3+1、位宽 8<<(i%3)。
+    if (nvn_format >= NVN_FORMAT_R8_UI2F && nvn_format <= NVN_FORMAT_RGBA32_I2F) {
+        const int idx = ((int)nvn_format - (int)NVN_FORMAT_R8_UI2F) >> 1;
+        const int bits = 8 << (idx % 3);
+        if (bits < 32) {
+            const int sgn = ((int)nvn_format - (int)NVN_FORMAT_R8_UI2F) & 1;
+            const int n = idx / 3 + 1;
+            for (int i = 0; i < n; i++) {
+                if (bits == 8) out[i] = sgn ? (float)(int8_t)src[i] : (float)src[i];
+                else { uint16_t h; memcpy(&h, src + 2 * i, 2); out[i] = sgn ? (float)(int16_t)h : (float)h; }
+            }
+            return n * bits / 8;
+        }
+    }
     switch (nvn_format) {
     // 8 位 sRGB：RGB 分量过 EOTF，alpha 恒为线性 unorm；RGBX/BGRX 的 X 是填充位取 1.0。
     case NVN_FORMAT_RGBX8_SRGB:
