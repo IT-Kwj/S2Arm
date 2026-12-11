@@ -634,6 +634,7 @@ void rp_exec_reset(void) {   // 会话收尾：遮挡计数与条件渲染的账
 
 extern int rp_split_pass_draws;   // 下面 pass_split 一节
 static int g_split_pass_thr;       // 开关 nvk_split_pass：开提交时读一次（每笔绘制都要看，见 rp_pass_flags_refresh）
+static int g_split_idle_pass_thr;  // 开关 nvk_split_idle_pass：同上，开提交时读一次（setprop 最迟一个属性缓存周期生效，不用重启）
 void nvn_be_sub_begin(void) {
     struct rp_rec *const R = rp_rec_cur;
     g_sub_begin_ns = now_ns();
@@ -647,6 +648,7 @@ void nvn_be_sub_begin(void) {
     g_cmd = NULL; g_pre = NULL; g_sub_serial++; g_seg_serial++; g_mid = 0; g_pass_cuts = 0; { uint64_t nd = 0, ns = 0; rp_draw_stats(&nd, &ns); g_split_base = nd; }
     if (!nvn_gpu_ok(nvn_gpu_cmd_begin(&d, &g_cmd, &err))) { g_cmd = NULL; static int said; if (!said++) red("开提交段失败（之后同样的失败不再逐条报）：%s", err.why); }
     g_split_pass_thr = nvn_plat_flag("nvk_split_pass", rp_split_pass_draws); rp_pass_flags_refresh();
+    g_split_idle_pass_thr = nvn_plat_flag("nvk_split_idle_pass", NVK_SPLIT_IDLE_PASS_DEFAULT);
     rp_dirty_all();   // 新段：已发给后端的状态全部重发；rp_S / rp_R 不动
 }
 
@@ -701,19 +703,29 @@ static void sub_split(void) {
     pf_add(RP_PERF_SEG_CUT_DRAWS, 1);
     seg_cut(g_occ_seg);
 }
-// 显卡空闲时通道中间交段（本地；开关改名 nvk_split_idle_pass 笔，缺省 64；0 = 关。原名 nvk_split_pass 让给上游的 pass_split：按笔数切超长通道）：Pura X 塞尔达 8.6 → 13.4 帧。长局里林克间歇发红是游戏低血量（半颗心）的闪烁，关着时同样有（连拍对照）。显卡空着、回放还在一个长通道里录（换目标处才能交，长通道录完之前显卡一直空等）时，
+// 显卡空闲时通道中间交段（本地；开关 nvk_split_idle_pass = 笔数；鸿蒙缺省 64、安卓缺省 0（关）。原名 nvk_split_pass 让给上游的 pass_split：按笔数切超长通道）：某立体标题 8.6 → 13.4 帧。长局里主角间歇发红是游戏低血量（半颗心）的闪烁，关着时同样有（连拍对照）。显卡空着、回放还在一个长通道里录（换目标处才能交，长通道录完之前显卡一直空等）时，
 // 收掉这个通道交段，下一笔在新段里按同一组目标重开通道（附件一律 STORE / LOAD，清除已在前半个通道落地）。
 // 只在绘制之间、没有攒着的多笔间接绘制组时调；做法同第一次遮挡复位的就地交段（occ_first_reset_cut）。
-int rp_split_idle_pass_draws = -1;   // 用例改它；-1 = 读开关 nvk_split_idle_pass（缺省 64）。整次提交只交一段（rp_split_draws / nvk_split 为 0）时也不在通道中间交
+// 后端要声明「通道中间交段不改变反馈采样语义」（nvn_gpu_cmd_pass_cut_ok）；安卓后端 12-11 起支持，缺省仍关，等真机 A/B。
+int rp_split_idle_pass_draws = -1;   // 用例改它；-1 = 读开关 nvk_split_idle_pass。整次提交只交一段（rp_split_draws / nvk_split 为 0）时也不在通道中间交
 static void sub_split_pass(void) {
     struct rp_rec *const R = rp_rec_cur;
-    static int thr_flag = -1; if (thr_flag < 0) thr_flag = nvn_plat_flag("nvk_split_idle_pass", NVK_SPLIT_IDLE_PASS_DEFAULT);
-    const int thr = rp_split_idle_pass_draws >= 0 ? rp_split_idle_pass_draws : thr_flag;
+    const int thr = rp_split_idle_pass_draws >= 0 ? rp_split_idle_pass_draws : g_split_idle_pass_thr;
     if (thr <= 0 || rp_split_draws <= 0 || !g_cmd || !g_sub || g_mid >= SUB_STEP - 4 || !rp_pass_is_open()) return;
+#if defined(__ANDROID__) || defined(S2A_TEST_ANDROID_SPLIT)
+    // 安卓：交段会把这一遍按 LOAD 收掉、下一笔重开。多采样的存 / 载带宽、影子附件要整张拷回、当前目标还挂着
+    //   待折清除（park_here）——沿用长遍切分的同一组排除；切分总数也和它共用每次提交的上限。
+    // 遮挡会话不再整场排除：活动的查询由后端 nvn_gpu_cmd_pass_cut_ok（q_active）挡住；没有活动查询时交段
+    //   与按笔数交段同路，槽号由 seg_cut 续接（4.3k 笔/帧的标题每帧 13.5 段已证）。
+    if (!rp_pass_split_ok() || g_pass_cuts >= rp_split_pass_max) return;
+#endif
     uint64_t nd = 0, ns = 0; rp_draw_stats(&nd, &ns);
     if (nd - g_split_base < (uint64_t)thr || !gpu_idle()) return;
     if (!nvn_gpu_cmd_pass_cut_ok(g_cmd)) { pf_add(RP_PERF_SPLIT_PASS_FB, 1); return; }   // 反馈快照沿用中：等它作废（屏障）再交
     g_split_base = nd; pf_add(RP_PERF_SPLIT_PASS, 1);
+#if defined(__ANDROID__) || defined(S2A_TEST_ANDROID_SPLIT)
+    g_pass_cuts++;
+#endif
     rp_pass_end(g_cmd);   // 只收通道，挂起的清除照旧留着折进之后的通道（同换目标处交段：sub_split）
     seg_cut(g_occ_seg);
 }
