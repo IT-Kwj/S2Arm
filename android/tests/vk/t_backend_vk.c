@@ -76,6 +76,7 @@ static int g_c207_nlog, g_c207_badlog; static char g_c207_firstbad[512];
 // C89（局中补写）：-1 = 用后端缺省；>= 0 = 把对应的调试开关读成这个值（后端在开会话时读一次，所以要在 open 之前设、open 之后撤）。
 static int g_plc_thr_new = -1, g_plc_thr_first_ms = -1, g_plc_thr_every_ms = -1;
 static int g_stg_std_flag = -1;   // C202：-1 = 后端缺省；>= 0 = 把调试开关 nvk_stg_std 读成这个值（后端在开会话时读一次，所以要在 open 之前设）
+static int g_test_bound_fb;   // C201 专测普通 framebuffer 的视图反查寿命。
 static int g_ulist_flag = -1, g_fbdrop_flag = -1;   // C201：nvk_ulist：-1 = 生产缺省，>= 0 = 读成这个值；nvk_fbdrop：-1 = 自检档（整套用例的默认），-2 = 生产缺省，>= 0 = 读成这个值（改完要让后端的开关缓存作废：nvn_vk_dbg_view_stat(5)）
 static int g_dsetrec_flag = -1;   // C204：nvk_dset_rec：-1 = 整套用例的默认（环境变量 S2A_TEST_DSET_REC=0 / 1 指定；没设就读生产缺省），-2 = 生产缺省，>= 0 = 读成这个值（后端在开会话时读一次）
 static int g_pool_rec_flag = -1;    // 整池组回收 nvk_pool_rec：-1 = 后端缺省（开），>= 0 = 读成这个值（t_pool_table.c 的回收用例用；改完调 nvn_gpu_vk_test_pool_memo_refresh）
@@ -102,6 +103,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     }
     if (!strcmp(name, "nvk_ulist") && g_ulist_flag >= 0) return g_ulist_flag;
     // 整套用例在 nvk_fbdrop=2（自检档）下跑：视图销毁走快路之后再全表扫一遍，扫到残留（反查表没记到的帧缓冲）就报红，main 末尾核「残留 0」。
+    if (g_test_bound_fb && !strcmp(name, "nvk_imageless_fb")) return 0;
     if (!strcmp(name, "nvk_fbdrop") && g_fbdrop_flag != -2) return g_fbdrop_flag >= 0 ? g_fbdrop_flag : 2;   // -2 = 读成生产缺省（C201 核缺省档的行为）
     if (!strcmp(name, "nvk_stg_std") && g_stg_std_flag >= 0) return g_stg_std_flag;
     if ((!strcmp(name, "nvk_gpu_deswizzle") || !strcmp(name, "nvk_bcdec_prewarm")) && g_plc_test_game_only) return 0;
@@ -7769,10 +7771,10 @@ static void c76_vs_only_depth(const char *dir) {
 // C77：颜色槽里有空位的通道（槽 0 没有附件、槽 1 有）。槽 1 清成蓝，片元着色器只写输出 1（绿），整屏画一笔。
 // 期望（手算）：槽 1 的图整屏绿。空位没处理对的话：通道 / 管线建不出来（提交失败），或者写到别处、槽 1 仍是蓝。
 // C78：颜色写掩码为 0 的绘制一个通道都不写。同一张图清成蓝后，用写掩码 0 的管线整屏画绿。期望：仍然整屏蓝。
-// C197：通道对象缓存。同一组目标反复开通道，渲染通道对象和帧缓冲只建一次；视图销毁后帧缓冲作废、换新视图再开要重建一个，
-// 渲染通道对象（只看附件描述）不重建。期望的次数按「开了几次、目标变没变」数出来，不看实现。
+// C197：同一组目标反复开通道，渲染通道对象和帧缓冲只建一次。换同规格视图后，
+// 普通 framebuffer 需要重建，imageless framebuffer 可继续复用；两种方式都应写到实际附件。
 uint64_t nvn_vk_dbg_created(int which);
-static void c197_pass_cache(void) {
+static void c197_pass_cache(int imageless) {
     nvn_gpu_err e; nvn_gpu_rc r;
     nvn_gpu_tex out = make_tex(64, 64, NVN_FORMAT_RGBA8, NVN_GPU_TEX_RENDER | NVN_GPU_TEX_SAMPLED);
     nvn_gpu_view ov = make_view(out);
@@ -7805,8 +7807,13 @@ static void c197_pass_cache(void) {
     nvn_gpu_copy_tex_buf(c, out, 0, 0, NULL, rb, 0, 64 * 4, 64 * 64 * 4);
     r = nvn_gpu_cmd_commit(c, 199, on_done, NULL, &e); CHECK(OK(r), "C197 commit 3：%d %s", r.code, e.why);
     r = nvn_gpu_fence_wait(199, S2A_TEST_FENCE_NS, &e); CHECK(OK(r), "C197 wait 3：%d %s", r.code, e.why);
-    CHECK(nvn_vk_dbg_created(0) == rp1 && nvn_vk_dbg_created(1) - fb0 == 2, "C197 旧视图销毁、换新视图再开：期望渲染通道不再新建、帧缓冲 2 → %llu、%llu",
-          (unsigned long long)(nvn_vk_dbg_created(0) - rp0), (unsigned long long)(nvn_vk_dbg_created(1) - fb0));
+    const uint64_t want_fbs = imageless ? 1 : 2;
+    const uint64_t actual_fbs = nvn_vk_dbg_created(1) - fb0;
+    CHECK(nvn_vk_dbg_created(0) == rp1 && actual_fbs == want_fbs,
+          "C197 换同规格视图：渲染通道复用，帧缓冲新建期望 %llu → %llu",
+          (unsigned long long)want_fbs, (unsigned long long)actual_fbs);
+    printf("FB C197 imageless=%d framebuffer expected=%llu actual=%llu\n",
+           imageless, (unsigned long long)want_fbs, (unsigned long long)actual_fbs);
     expect_rect(buf_cpu(rb), 0, 0, 64, 64, 0, 0, 255, "C197 新视图的帧缓冲清成蓝");
     nvn_gpu_view_release(ov2); nvn_gpu_tex_release(out);
 }
@@ -7822,6 +7829,12 @@ static void c197_pass_cache(void) {
 //    销毁「当过附件」的视图，缓存里恰好少 1 个帧缓冲（只有一个帧缓冲含它），全表扫仍 +0；
 //    颜色 + 深度两个附件的通道：先销毁深度视图，帧缓冲少 1；再用新深度视图开同一个颜色视图（槽可能复用、代数不同）后销毁颜色视图，新帧缓冲也要拆掉。
 uint64_t nvn_vk_dbg_view_stat(int which);
+static int c201_open_backend(void) {
+    g_test_bound_fb = 1;
+    const int opened = open_backend();
+    g_test_bound_fb = 0;
+    return opened;
+}
 static void c201_set_flags(int ulist, int fbdrop) { g_ulist_flag = ulist; g_fbdrop_flag = fbdrop; (void)nvn_vk_dbg_view_stat(5); }
 static void c201_check_chain(const char *what, int upto) {
     uint64_t bad = nvn_vk_dbg_view_stat(4);
@@ -12573,7 +12586,7 @@ int main(int argc, char **argv) {
     }
     if (getenv("S2A_TEST_C201_ONLY")) {   // 开发时只跑 C201（视图销毁的两处线性代价；run.sh 不设这个变量）
         memset(&g_desc, 0, sizeof g_desc); g_desc.host_device = &g_dev; g_desc.app_label = "nvn-backend-vk-test";
-        if (!open_backend()) return 1;
+        if (!c201_open_backend()) return 1;
         c201_view_list();
         c201_fb_scan(0);
         c201_fb_scan(1);
@@ -13062,7 +13075,7 @@ int main(int argc, char **argv) {
     cube_array_one_face();
     CHECK(OK(nvn_gpu_close(5000000000ull, &e18)), "cube-array view close：%d %s", e18.rc.code, e18.why);
     if (!open_backend()) return 1;   // C197 自己一个会话：围栏号从这里重新算，和前后用例不相干
-    c197_pass_cache();
+    c197_pass_cache(g_dev.imageless_framebuffer_enabled && nvn_plat_flag("nvk_imageless_fb", 1));
     CHECK(OK(nvn_gpu_close(5000000000ull, &e18)), "C197 close：%d %s", e18.rc.code, e18.why);
     if (!open_backend()) return 1;   // C61s 自己一个会话：围栏号从 1 起，不穿插在主会话 C61（108）/ C62（109）之间
     c61s_storage_srgb_alias(argv[1]);
@@ -13072,7 +13085,7 @@ int main(int argc, char **argv) {
     rp_dep_mode_test(argv[1]);
 #endif
     c208_dyn_ubo(argv[1]);   // 动态 UBO 偏移（#1233）：关 / 开两个臂各开一次会话
-    if (!open_backend()) return 1;   // C201 同样自己一个会话
+    if (!c201_open_backend()) return 1;   // C201 同样自己一个会话
     c201_view_list();
     c201_fb_scan(0);
     c201_fb_scan(1);
