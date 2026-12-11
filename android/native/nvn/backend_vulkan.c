@@ -13169,6 +13169,10 @@ static uint32_t submit_cbs(struct nvn_gpu_cmd_s *c, VkCommandBuffer cbs[2]) {
     if (c->report_ts && c->report_ts_host_reset)
         __atomic_fetch_add(&g_hqr_init_cb_saved, 1, __ATOMIC_RELAXED);
     if (!n && !need_ts_reset) { cbs[0] = c->cb; return 1; }
+    // c->pool / c->cb 可能仍有异步入队的 DQ 录制调用（如 OP_DQ_RESET_POOL / OP_DQ_END_CMD）在录制线程尚未消化；
+    // 首次触碰 c->pool 或 c->init_cb 前必须先清空 DQ，保证 VkCommandPool 外部同步。
+    // 随后的 vkQueueSubmit 会再调 vk_dq_drain()（届时队列已空只做一次原子读），零额外排空开销。
+    vk_dq_drain();
     c->newimg = v; c->n_newimg = n;
     VkCommandBufferAllocateInfo ai;
     memset(&ai, 0, sizeof ai);
@@ -13176,33 +13180,57 @@ static uint32_t submit_cbs(struct nvn_gpu_cmd_s *c, VkCommandBuffer cbs[2]) {
     ai.commandPool = c->pool;
     ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     ai.commandBufferCount = 1;
-    if (!c->init_cb && vkAllocateCommandBuffers(g.d, &ai, &c->init_cb) != VK_SUCCESS) { c->init_cb = VK_NULL_HANDLE; return 0; }
+    if (!c->init_cb && dq_direct_alloc_cb(g.d, &ai, &c->init_cb) != VK_SUCCESS) { c->init_cb = VK_NULL_HANDLE; return 0; }
     VkCommandBufferBeginInfo bi;
     memset(&bi, 0, sizeof bi);
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (vkBeginCommandBuffer(c->init_cb, &bi) != VK_SUCCESS) return 0;
+    if (dq_direct_begin_cb(c->init_cb, &bi) != VK_SUCCESS) return 0;
     // 首次报告可能在 render pass 内；未启用 host_query_reset 时，reset 必须在独立前置缓冲中，不能打断通道。
+    // submit_cbs 已在触碰 c->pool / c->init_cb 前显式清空 DQ 并持 g_submit_mu，c->init_cb 直录免二次 vk_dq_drain。
     if (need_ts_reset) {
-        vkCmdResetQueryPool(c->init_cb, c->report_ts, 0, NVN_GPU_TIMESTAMP_SLOTS);
+        dq_direct_reset_qp(c->init_cb, c->report_ts, 0, NVN_GPU_TIMESTAMP_SLOTS);
         __atomic_fetch_add(&g_hqr_cmd_resets, 1, __ATOMIC_RELAXED);
-        vkCmdPipelineBarrier(c->init_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        dq_direct_barrier(c->init_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 0, NULL);
     }
-    for (uint32_t i = 0; i < n; i++) {
-        VkImageMemoryBarrier b;
-        memset(&b, 0, sizeof b);
-        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.image = v[i]->image;
-        b.subresourceRange = (VkImageSubresourceRange){v[i]->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
-        b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-        vkCmdPipelineBarrier(c->init_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+    if (n) {
+        VkImageMemoryBarrier stack_bs[64];
+        VkImageMemoryBarrier *heap_bs = n > 64 ? malloc((size_t)n * sizeof *heap_bs) : NULL;
+        if (n <= 64 || heap_bs) {
+            VkImageMemoryBarrier *bs = heap_bs ? heap_bs : stack_bs;
+            memset(bs, 0, (size_t)n * sizeof *bs);
+            for (uint32_t i = 0; i < n; i++) {
+                bs[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                bs[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                bs[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                bs[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                bs[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                bs[i].image = v[i]->image;
+                bs[i].subresourceRange = (VkImageSubresourceRange){v[i]->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+                bs[i].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            }
+            dq_direct_barrier(c->init_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, n, bs);
+            free(heap_bs);
+        } else {
+            for (uint32_t off = 0; off < n; off += 64) {
+                const uint32_t chunk = (n - off) > 64 ? 64 : (n - off);
+                memset(stack_bs, 0, (size_t)chunk * sizeof *stack_bs);
+                for (uint32_t i = 0; i < chunk; i++) {
+                    stack_bs[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                    stack_bs[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                    stack_bs[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                    stack_bs[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    stack_bs[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    stack_bs[i].image = v[off + i]->image;
+                    stack_bs[i].subresourceRange = (VkImageSubresourceRange){v[off + i]->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+                    stack_bs[i].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+                }
+                dq_direct_barrier(c->init_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, chunk, stack_bs);
+            }
+        }
     }
-    if (vkEndCommandBuffer(c->init_cb) != VK_SUCCESS) return 0;
+    if (dq_direct_end_cb(c->init_cb) != VK_SUCCESS) return 0;
     cbs[0] = c->init_cb; cbs[1] = c->cb;
     return 2;
 }
@@ -13221,10 +13249,14 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
     s->user = user;
     s->cb = c->cb;
 
+    static int slow_commit = -1;
+    if (slow_commit < 0) slow_commit = nvn_plat_flag("nvk_hitch_log", 0) != 0;
     const int diagnose = diag_on(NVN_DIAG_SYNC);
-    const uint64_t submit_mu_start = diagnose ? now_ns() : 0;
+    const int prof_commit = diagnose || slow_commit;
+    const uint64_t submit_mu_start = prof_commit ? now_ns() : 0;
     pthread_mutex_lock(&g_submit_mu);
-    if (diagnose) __atomic_fetch_add(&g_segc[SEGC_SUBMIT_MU_NS], now_ns() - submit_mu_start, __ATOMIC_RELAXED);
+    const uint64_t t_locked = prof_commit ? now_ns() : 0;
+    if (diagnose) __atomic_fetch_add(&g_segc[SEGC_SUBMIT_MU_NS], t_locked - submit_mu_start, __ATOMIC_RELAXED);
 
     pthread_mutex_lock(&g_mu);
     int closing = g.closing, lost = g.device_lost, inject = g.fault_inject, failed_state = g.failed != 0;
@@ -13281,7 +13313,9 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
     if (c->tsq) vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->tsq, 1);
     else if (c->gtq) vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->gtq, 1);   // 逐帧 GPU 时间：段末
     // 结束录制并提交。
+    const uint64_t t_end0 = slow_commit ? now_ns() : 0;
     VkResult r = vkEndCommandBuffer(c->cb);
+    const uint64_t t_end1 = slow_commit ? now_ns() : 0;
     if (r == VK_SUCCESS) {
         VkFence fence = VK_NULL_HANDLE;
         r = fence_acquire(&g, &fence);
@@ -13290,12 +13324,16 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
             memset(&si, 0, sizeof si);
             si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
             VkCommandBuffer cbs[2];
+            const uint64_t t_init0 = slow_commit ? now_ns() : 0;
             si.commandBufferCount = submit_cbs(c, cbs);
+            const uint64_t t_init1 = slow_commit ? now_ns() : 0;
             si.pCommandBuffers = cbs;
             r = VK_ERROR_OUT_OF_HOST_MEMORY;
+            uint64_t t_sub0 = 0, t_sub1 = 0;
             if (si.commandBufferCount) {
                 atomic_store(&g.submitting, s);
                 c->gt_commit_ns = now_ns();   // 逐帧 GPU 时间：本段在 GPU 上不可能早于此刻开始（gpu_time_take 的上限）
+                t_sub0 = slow_commit ? now_ns() : 0;
                 if (diagnose) {
                     const int section = diag_begin_section("S2A.NVN.QueueSubmit");
                     s->diag_trace = diag_begin_fence(signal);
@@ -13306,8 +13344,10 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
                 } else {
                     r = vkQueueSubmit(g.queue, 1, &si, fence);
                 }
+                t_sub1 = slow_commit ? now_ns() : 0;
             }
             if (r == VK_SUCCESS) {
+                const uint32_t c_n_newimg = c->n_newimg;
                 s->fence = fence;
                 s->submitted = 1;
                 s->executed = 1;
@@ -13316,6 +13356,22 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
                 if (g.cold_enabled) cold_commit_writes(c);
                 enqueue_segment(&g, s);   // 此后 cmd 归 worker（finish_cmd 负责摘链）
                 pthread_mutex_unlock(&g_submit_mu);
+                if (slow_commit) {
+                    const uint64_t total_ns = now_ns() - submit_mu_start;
+                    if (total_ns >= 3000000ull) {
+                        char line[220];
+                        snprintf(line, sizeof line,
+                                 "慢提交 %.2fms（等锁 %.2f + 尾屏障 %.2f + 结束含DQ %.2f + init_cb %.2f[新图 %u] + QueueSubmit %.2f）",
+                                 (double)total_ns / 1e6,
+                                 (double)(t_locked - submit_mu_start) / 1e6,
+                                 (double)(t_end0 - t_locked) / 1e6,
+                                 (double)(t_end1 - t_end0) / 1e6,
+                                 (double)(t_init1 - t_init0) / 1e6,
+                                 c_n_newimg,
+                                 (double)(t_sub1 - t_sub0) / 1e6);
+                        nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);
+                    }
+                }
                 return rc(NVN_GPU_OK);
             }
             if (r == VK_ERROR_DEVICE_LOST) device_loss_report(&g, s, LOSS_SUBMIT_UNCERTAIN);

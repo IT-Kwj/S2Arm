@@ -829,11 +829,38 @@ static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkFreeDescriptorSets(VkDevice d, Vk
 static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkResetDescriptorPool(VkDevice d, VkDescriptorPool p, VkDescriptorPoolResetFlags f) { vk_dq_drain(); return vkResetDescriptorPool(d, p, f); }
 
 uint64_t nvn_vk_dbg_dq_recs(void) { return __atomic_load_n(&g_dq_recs, __ATOMIC_RELAXED); }   // 用例读：至今交给录制线程的调用数
+uint64_t nvn_vk_dbg_dq_pending(void) {   // 用例读：队列里尚未被录制线程消化的字节数（0 = 已清空）
+    if (!g_dq_ring) return 0;
+    const uint64_t w = atomic_load(&g_dq_pub);
+    const uint64_t rd = atomic_load_explicit(&g_dq_rd, memory_order_acquire);
+    return w > rd ? w - rd : 0;
+}
 uint64_t nvn_vk_dbg_dq_stat(int i) { return i >= 0 && i < DQS_N ? __atomic_load_n(&g_dq_st[i], __ATOMIC_RELAXED) : 0; }   // 用例读：等活读数（见 DQS_*；nvk_diag 的 GPUTIME 位 开着才计）
 int nvn_vk_dbg_dq_thread_cpu_ns(uint64_t *ns) {   // 用例读：录制线程至今用掉的 CPU 纳秒（没起来返回 -1）
     clockid_t cid; struct timespec ts;
     if (!g_dq_ring || pthread_getcpuclockid(g_dq_rec_th, &cid) || clock_gettime(cid, &ts)) return -1;
     *ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; return 0;
+}
+
+// submit_cbs() 前置缓冲（c->init_cb）直录入口：调用前 submit_cbs() 已显式调 vk_dq_drain() 且持 g_submit_mu，
+// c->pool 与 c->init_cb 归本段独占且队列里没有挂给它的记录（含异步入队的 OP_DQ_RESET_POOL / OP_DQ_END_CMD）；
+// 直调真实符号免去把 N 条建图屏障拆项入队并再做一次 vk_dq_drain，同时保留对宿主 -Wl,--wrap=vk* 测试桩的可见性。
+static DQ_U VkResult dq_direct_alloc_cb(VkDevice d, const VkCommandBufferAllocateInfo *ai, VkCommandBuffer *cb) {
+    return vkAllocateCommandBuffers(d, ai, cb);
+}
+static DQ_U VkResult dq_direct_begin_cb(VkCommandBuffer cb, const VkCommandBufferBeginInfo *bi) {
+    return vkBeginCommandBuffer(cb, bi);
+}
+static DQ_U VkResult dq_direct_end_cb(VkCommandBuffer cb) {
+    return vkEndCommandBuffer(cb);
+}
+static DQ_U void dq_direct_reset_qp(VkCommandBuffer cb, VkQueryPool qp, uint32_t first, uint32_t count) {
+    vkCmdResetQueryPool(cb, qp, first, count);
+}
+static DQ_U void dq_direct_barrier(VkCommandBuffer cb, VkPipelineStageFlags src, VkPipelineStageFlags dst, VkDependencyFlags dep,
+                                   uint32_t nm, const VkMemoryBarrier *m, uint32_t nb, const VkBufferMemoryBarrier *b,
+                                   uint32_t ni, const VkImageMemoryBarrier *im) {
+    vkCmdPipelineBarrier(cb, src, dst, dep, nm, m, nb, b, ni, im);
 }
 
 // ---- 从这里往下，后端里这些名字都走包装 ----
