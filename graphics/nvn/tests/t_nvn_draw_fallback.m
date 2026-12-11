@@ -7,7 +7,7 @@
 //      挂死但没在写回、或不是挂死的错误、或没有 ≥ 1 秒前的基准 → 照旧隔离。⑥ v2 文件（写回挂死也记过）读时作废重学
 //   ⑦ 系统不许后台提交（最里层每一条都是它，按错误域 + 码）→ 不隔离、文件不写；同时带着挂死 / 只有描述文字像 → 照旧隔离。⑧ v3 文件（后台拒绝也记过）读时作废重学
 //   反证：改前的 nvn_mtl.m 没有 quar_* / pso_err_transient，本单测编不过；去掉 quar_blameless 那行 → ③ 红；去掉版本头判断 → ④ 红；去掉挂死写回豁免 → ⑤a/⑤d/⑤f 红；去掉 gpu_err_background 那行 → ⑦ 红；版本头改回 v3 → ⑧ 红
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <sys/wait.h>
 
 static unsigned failures, checks;

@@ -14,7 +14,7 @@
 // 任意边界色（11-01，缺口族 31）：一项线性 + mip 线性、夹边框、边界色 (0.25, 0.5, 0.75, 0.6) 的普通采样器，期望 = CPU 三线性手算（界外权重 × 0.25），容差 1e-5（其余项逐位）；
 //   走 se_bind 填表项、samp_border_rid 建透明黑 / 不透明白两个采样器，两种 GPU 能力都用变体。
 // 反证：同一贴图配不带归约的采样器（取平均），与归约期望对不上的位置必须 > 0（判据不会绿着失效）。用法：make native-test-nvn_red（末行 ✓ / ✗）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <sys/wait.h>
 #include <regex.h>
 #include <fcntl.h>

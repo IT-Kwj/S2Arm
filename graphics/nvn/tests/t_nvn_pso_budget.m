@@ -25,7 +25,7 @@
 //   ⑳ 网格管线（g_pso_mtk）算常驻：渲染表 6 条（第 1000–1005 帧）+ 网格管线 6 条（第 0–500 帧）+ 1 个在建占位 + 1 条拒建记录（NSNull）→ 常驻 12；
 //      检查后放到 8 条：放掉的 4 条正是 0–3 号网格管线，渲染表 6 条全留、占位与拒建记录不算也不放；放掉的同时从名字表、首画记录里去掉（对象等 GPU 那拍后释放）；
 //      放掉的 0 号又建 → 网格条数 3、淘汰后重建计 1
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "SETUP FAIL %s:%d %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)
 #define CHECK(c, ...) do { checks++; int ok_ = !!(c); failures += !ok_; printf("%s ", ok_ ? "PASS" : "FAIL"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)

@@ -5,8 +5,8 @@
 uint64_t nvn_serial_now(void);   // hle_nvn.c
 void s2a_snap_arena_get(uint64_t *base, uint64_t *used, uint64_t *vused) __attribute__((weak));   // runtime/src/vawin.c
 void s2a_snap_arena_set(uint64_t used, uint64_t vused) __attribute__((weak));
-static int (*nvn2_snap_codec_save)(FILE *f), (*nvn2_snap_codec_restore)(FILE *f);   // nvn2_codec.c 开局时登记进来（不直接引用：图形单测不链视频解码模块和它要的宿主符号）
-void nvn_snap_codec_register(int (*save)(FILE *), int (*restore)(FILE *)) { nvn2_snap_codec_save = save; nvn2_snap_codec_restore = restore; }
+static int (*g_snap_codec_save)(FILE *f), (*g_snap_codec_restore)(FILE *f);   // nvn2_codec.c 开局时登记进来（不直接引用：图形单测不链视频解码模块和它要的宿主符号）
+void nvn_snap_codec_register(int (*save)(FILE *), int (*restore)(FILE *)) { g_snap_codec_save = save; g_snap_codec_restore = restore; }
 void s2a_gl_first_use(void) __attribute__((weak));
 int hle_snap_save(FILE *f); int hle_snap_restore(FILE *f); int hle_snap_ft_restore(const void *(*lookup)(uint64_t ser));   // hle_nvn.c
 int nvn2_snap_gs_save(FILE *f) __attribute__((weak)); int nvn2_snap_gs_restore(FILE *f) __attribute__((weak));   // nvn2.c   // host_adapt.m：着色器库路径（正常局在游戏第一次进 NVN 时定）
@@ -485,7 +485,7 @@ static int nvn_snap_save_body(const char *dir) {
     SNAP_AT("图形 gfx_mtl");
     { snprintf(p, sizeof p, "%s/gfx_mtl.bin", dir); FILE *f = fopen(p, "wb"); ok &= f && snap_mtl_save(f) == 0; if (f) ok &= fclose(f) == 0; }
     SNAP_AT("图形 gfx_codec");
-    { snprintf(p, sizeof p, "%s/gfx_codec.bin", dir); FILE *f = fopen(p, "wb"); int nc = f && nvn2_snap_codec_save ? nvn2_snap_codec_save(f) : 0; ok &= f && nc >= 0; if (f) ok &= fclose(f) == 0; if (nc > 0) MLOG("即时存档：视频解码器 %d 个", nc); }
+    { snprintf(p, sizeof p, "%s/gfx_codec.bin", dir); FILE *f = fopen(p, "wb"); int nc = f && g_snap_codec_save ? g_snap_codec_save(f) : 0; ok &= f && nc >= 0; if (f) ok &= fclose(f) == 0; if (nc > 0) MLOG("即时存档：视频解码器 %d 个", nc); }
     MLOG("%s即时存档：图形 栅栏 %llu/%llu、出图序号 %llu、对象序号 %llu、帧 %llu、命令记录宿主块 %d 段（区已用 %llu MB）", ok ? "" : "【红】", (unsigned long long)lv.fence, (unsigned long long)lv.done,
          (unsigned long long)lv.pq_in, (unsigned long long)lv.serial, (unsigned long long)lv.frame, nseg, (unsigned long long)(cu >> 20));
     return ok ? 0 : -1;
@@ -593,7 +593,7 @@ static int nvn_snap_restore_body(const char *dir) {
     SNAP_TG();
     { snprintf(p, sizeof p, "%s/gfx_mtl.bin", dir); FILE *f = fopen(p, "rb"); int r = f ? snap_mtl_restore(f) : -1; if (f) fclose(f);
       if (r) { MLOG("【红】 即时存档恢复：后端延续状态读不了"); return -1; } }
-    { snprintf(p, sizeof p, "%s/gfx_codec.bin", dir); FILE *f = fopen(p, "rb"); int nc = f && nvn2_snap_codec_restore ? nvn2_snap_codec_restore(f) : -1; if (f) fclose(f);
+    { snprintf(p, sizeof p, "%s/gfx_codec.bin", dir); FILE *f = fopen(p, "rb"); int nc = f && g_snap_codec_restore ? g_snap_codec_restore(f) : -1; if (f) fclose(f);
       if (nc < 0) { MLOG("【红】 即时存档恢复：视频解码器表读不了"); return -1; } if (nc) MLOG("即时存档恢复：视频解码器 %d 个按原参数重建", nc); }
     { snprintf(p, sizeof p, "%s/gfx_gl.bin", dir); if (!access(p, F_OK)) { if (!gl_snap_restore || gl_snap_restore(p)) { MLOG("【红】 即时存档恢复：GL 出图层状态没恢复"); return -1; } } }
     { snprintf(p, sizeof p, "%s/gfx_vk.bin", dir); if (!access(p, F_OK)) { if (!vk_snap_restore || vk_snap_restore(p)) { MLOG("【红】 即时存档恢复：Vulkan 出图层状态没恢复"); return -1; } } }

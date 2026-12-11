@@ -7,7 +7,7 @@
 //   ② 其余按旧局地址 / 序号 / 栅栏号记的表：跨队列挂起记录、共享存储最后写入、幽灵淘汰环、贴图 GPU 写入归属、GPU 写过的池（代数要变大）、宽屏贴图表与 3D 标记、
 //      兜底池键、条件渲染已提交记录、写过报告的地址、见过的事件地址各放一条 → 会话销毁后全空
 //   反证：去掉 nvn_session.inc 清访问位那一行 → ① 访问位一项红（1 个、位图首字 0x1）；去掉清其余表的几行 → ② 五项红（各表仍是 1 条）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr,"SETUP FAIL %s:%d %s\n",__FILE__,__LINE__,#c); exit(2); } } while (0)
