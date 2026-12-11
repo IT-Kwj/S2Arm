@@ -334,9 +334,10 @@ def _feed(adb, serial, local, part, off, n):
                     break
                 proc.stdin.write(b)
                 left -= len(b)
-        proc.stdin.close()
     except (BrokenPipeError, OSError):
         pass   # adb 先断：原因在它的输出里
+    # stdin 不自己关、交给 communicate 冲刷再关（它吞 BrokenPipeError）。先关了的话，Python 3.12 及以前（应用内置 3.12.16）的
+    # communicate 照样冲刷这个已关的管道，抛 ValueError「flush of closed file」，每块都崩
     try:
         out, _ = proc.communicate(timeout=max(300, n >> 20))   # 至少按 1 MiB/s 给时限
     except subprocess.TimeoutExpired:

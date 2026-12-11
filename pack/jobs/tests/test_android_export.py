@@ -630,6 +630,7 @@ class ResumablePushTests(unittest.TestCase):
             def __init__(self):
                 self.got = 0
                 self.cut = False
+                self.closed = False
             def write(self, b):
                 if self.cut:
                     raise BrokenPipeError()
@@ -644,13 +645,28 @@ class ResumablePushTests(unittest.TestCase):
                 if self.cut:
                     raise BrokenPipeError()
                 return len(b)
+            def flush(self):
+                if self.closed:
+                    raise ValueError("flush of closed file")
+                if self.cut:
+                    raise BrokenPipeError()
             def close(self):
-                pass
+                self.closed = True
 
         sink = Sink()
+
+        def communicate(timeout=None):
+            # 照 Python 3.12 及以前（应用内置 3.12.16 实测）的 Popen._communicate：不看 stdin 关没关，先冲刷（只吞 BrokenPipeError）再关
+            try:
+                sink.flush()
+            except BrokenPipeError:
+                pass
+            sink.close()
+            return (self.cut_text if sink.cut else ""), None
+
         proc = mock.Mock()
         proc.stdin = sink
-        proc.communicate = lambda timeout=None: ((self.cut_text if sink.cut else ""), None)
+        proc.communicate = communicate
         type(proc).returncode = property(lambda _s: 1 if sink.cut else 0)
         proc.wait = lambda timeout=None: 1 if sink.cut else 0
         proc.kill = lambda: None
