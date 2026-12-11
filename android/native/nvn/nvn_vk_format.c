@@ -3,6 +3,7 @@
 // 32 位没有 scaled 等价物：nvn_vk_format 仍给整数存储格式（映射描述存储事实），
 // 顶点路径一律走 CPU 解码（nvn_vattr_must_cpu_decode），不让 Float 输入拿到整数位模式。
 #include "nvn_vk_format.h"
+#include "nvn_vattr_i2f.h"
 #include "nvn_fmt_info.h"
 #include "include/nvn.h"
 #include <stdio.h>
@@ -514,11 +515,10 @@ static void vattr_i2f32(const uint8_t *src, float *out, int n, int is_signed) {
     }
 }
 
-// 顶点路径必须走 CPU 解码的 NVN 格式：0x51–0x68 全部 UI2F/I2F（与 Metal vconv_i2f 同范围）。32 位无 Vulkan 等价物；
-// 8/16 位的 USCALED/SSCALED 语义等价但驱动实现不可信（#2945：Adreno 730 取数出错、字形消失，Adreno 830 正确）。
-// 返回 1 = 顶点路径必须解码（回放层 cpu_decode_streams 据此合成 RGBA32F 流）。
+// 顶点路径必须走 CPU 解码的 NVN 格式（区间判定见 nvn_vattr_i2f.h）。
+// 返回 1 = 顶点路径必须解码（回放层 cpu_decode_streams 据此合成 RGBA32F 流；它按弱链接取这个导出符号）。
 int nvn_vattr_must_cpu_decode(uint32_t nvn_format) {
-    return nvn_format >= NVN_FORMAT_R8_UI2F && nvn_format <= NVN_FORMAT_RGBA32_I2F;
+    return nvn_vattr_is_i2f(nvn_format);
 }
 
 int nvn_vattr_cpu_decode(uint32_t nvn_format, const uint8_t *src, float out[4]) {
