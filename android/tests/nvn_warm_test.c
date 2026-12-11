@@ -114,11 +114,12 @@ static struct nvk_gfx_warm_plan {
     void *user;
 } g_gfx_plan;
 static int g_gfx_test, g_gfx_stop;
-static atomic_int g_gfx_begun, g_gfx_built, g_gfx_finished, g_gfx_persisted, g_gfx_ended;
+static atomic_int g_gfx_begun, g_gfx_built, g_gfx_finished, g_gfx_persisted, g_gfx_ended, g_prog_loaded;
 
 int nvk_gfx_warm_begin(struct nvk_gfx_warm_plan **out, int (*stopping)(void *), void *user) {
     *out = NULL;
     if (!g_gfx_test) return 0;
+    assert(atomic_load(&g_prog_loaded) > 0);   // 配方预热排在清单载入之后（之前不能定期落盘，先写会盖掉上一局清单）
     g_gfx_plan = (struct nvk_gfx_warm_plan){stopping, user};
     *out = &g_gfx_plan;
     return 2;
@@ -146,7 +147,10 @@ void nvk_gfx_warm_end(struct nvk_gfx_warm_plan *plan) {
 }
 
 int nvk_prog_warm_load(void) {
-    if (g_gfx_test) assert(atomic_load(&g_gfx_finished) == 1); return g_prog_total; }
+    if (g_gfx_test) assert(atomic_load(&g_gfx_begun) == 0);
+    atomic_fetch_add(&g_prog_loaded, 1);
+    return g_prog_total;
+}
 int nvk_prog_warm_pending(void) { return g_prog_total - g_prog_taken; }
 int nvk_prog_warm_take(struct nvk_prog_rec *out) {
     if (g_prog_taken >= g_prog_total) return 0;
