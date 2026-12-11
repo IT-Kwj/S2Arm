@@ -738,3 +738,4 @@
 20261208-1440-ldn-connect-event-order.patch
 20261210-0520-apple-audio-rebuild-spare.patch
 20261210-0724-save-owner-from-acl.patch
+20261211-1030-audio-enq-stuck-keep.patch
