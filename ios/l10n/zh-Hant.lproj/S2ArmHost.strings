@@ -349,7 +349,8 @@
 "diag.error.zip" = "打包失敗（寫入 zip 時出錯，可能是手機空間不足）";
 "diag.export" = "匯出診斷包";
 "diag.prompt.abnormalExit" = "上次 S2Arm 沒有正常結束（當機、卡住或被系統關閉）";
-"diag.prompt.imlLost" = "上次 S2Arm 沒有正常結束。這次安裝遺失了「提高記憶體上限」權限，玩大型遊戲時結束多半是記憶體不足。依你安裝 S2Arm 的方式補上：\n· 電腦上的 S2Arm（免費或付費 Apple ID）：點遊戲庫第一格「S2Arm」裡的「續簽 S2Arm」重裝一次；重裝後還看到這則提示，就用下面的 GetMoreRam 補上，再點一次「續簽 S2Arm」。\n· 自己的開發者憑證（.p12 + 描述檔）：在蘋果開發者網站替 S2Arm 的 App ID（蘋果替每個 App 登記的身分）開啟「Increased Memory Limit」，重新產生描述檔，用新描述檔重簽再裝。\n· AltStore：用 AltStore Classic 2.2 或更新版重新安裝（不是重新整理）。\n· SideStore 0.7.0：簽署會遺失這項權限，用下面的 GetMoreRam 補上後，在 SideStore 裡重新安裝。\n· Sideloadly：暫不支援，它沒說免費帳號會保留這項權限，自訂權限要付費開發者帳號。\n· GetMoreRam：用安裝 S2Arm 的同一個 Apple ID 把它自簽裝到手機（佔免費帳號一個 App 名額，用完可刪），登入後開啟 App IDs、點重新整理、選 S2Arm、點「Add Increased Memory Limit」，再用原來的方式重裝 S2Arm。";
+"diag.prompt.imlLost" = "上次 S2Arm 沒有正常結束。這次安裝遺失了「提高記憶體上限」權限，玩大型遊戲時結束多半是記憶體不足。依你安裝 S2Arm 的方式補上：\n· 電腦上的 S2Arm（免費或付費 Apple ID）：點遊戲庫第一格「S2Arm」裡的「續簽 S2Arm」重裝一次；重裝後還看到這則提示，就用下面的 GetMoreRam 補上，再點一次「續簽 S2Arm」。\n· 自己的開發者憑證（.p12 + 描述檔）：在蘋果開發者網站替 S2Arm 的 App ID（蘋果替每個 App 登記的身分）開啟「Increased Memory Limit」，重新產生描述檔，用新描述檔重簽再裝。\n· AltStore：用 AltStore Classic 2.2 或更新版重新安裝（不是重新整理）。\n· SideStore 0.7.0：簽署會遺失這項權限，用下面的 GetMoreRam 補上後，在 SideStore 裡重新安裝。\n· Sideloadly：暫不支援，它沒說免費帳號會保留這項權限，自訂權限要付費開發者帳號。\n· 第三方簽署工具 / 買的憑證（全能簽、輕鬆簽、ESign 之類）：給不了這項權限（描述檔是賣家的，沒辦法為 S2Arm 開啟），改用上面電腦上的 S2Arm 或 AltStore，用你自己的 Apple ID 安裝。\n· GetMoreRam：用安裝 S2Arm 的同一個 Apple ID 把它自簽裝到手機（佔免費帳號一個 App 名額，用完可刪），登入後開啟 App IDs、點重新整理、選 S2Arm、點「Add Increased Memory Limit」，再用原來的方式重裝 S2Arm。";
+"diag.prompt.imlLost.thirdParty" = "上次 S2Arm 沒有正常結束。你用第三方簽署工具或買的憑證（全能簽、輕鬆簽、ESign 之類，用的是萬用或別人的描述檔）重簽了 S2Arm。這類簽署給不了「提高記憶體上限」權限：描述檔是賣家的，沒辦法為 S2Arm 單獨開啟這一項，大型遊戲會記憶體不足而閃退或變慢。改用下面任一種安裝方式：\n· 電腦上的 S2Arm（免費或付費 Apple ID 都行）：電腦上裝 S2Arm、登入你自己的 Apple ID，點遊戲庫第一格「S2Arm」裡的「續簽 S2Arm」裝到手機，會自動帶上這項權限。\n· AltStore Classic 2.2 或更新版：用你自己的 Apple ID 安裝。\n· 你自己的付費開發者帳號：在蘋果開發者網站為 S2Arm 的 App ID 開啟「Increased Memory Limit」，產生描述檔後用它簽署。\n換安裝方式前先在存檔頁把存檔匯出備份。";
 "diag.prompt.crash" = "系統回報上次 S2Arm 當機或卡住了";
 "diag.prompt.message" = "%@。會上傳執行紀錄、當機紀錄和遊戲用過的圖形管線清單（只有著色器編號），不會上傳存檔、金鑰和遊戲檔案；上傳完成後會給你一組短碼。";
 "diag.prompt.no" = "不用了";
@@ -406,9 +407,12 @@
 "gfx.resolution" = "渲染解析度";
 "gfx.brightness" = "畫面亮度";
 "gfx.brightness.system" = "跟隨系統";
-"iml.lost.body" = "大型遊戲可能會記憶體不足而閃退或變慢。依你安裝 S2Arm 的方式補上：\n· 電腦上的 S2Arm（免費或付費 Apple ID）：點遊戲庫第一格「S2Arm」裡的「續簽 S2Arm」重裝一次；重裝後還看到這則提示，就用下面的 GetMoreRam 補上，再點一次「續簽 S2Arm」。\n· 自己的開發者憑證（.p12 + 描述檔）：在蘋果開發者網站替 S2Arm 的 App ID（蘋果替每個 App 登記的身分）開啟「Increased Memory Limit」，重新產生描述檔，用新描述檔重簽再裝。\n· AltStore：用 AltStore Classic 2.2 或更新版重新安裝（不是重新整理）。\n· SideStore 0.7.0：簽署會遺失這項權限，用下面的 GetMoreRam 補上後，在 SideStore 裡重新安裝。\n· Sideloadly：暫不支援，它沒說免費帳號會保留這項權限，自訂權限要付費開發者帳號。\n· GetMoreRam：用安裝 S2Arm 的同一個 Apple ID 把它自簽裝到手機（佔免費帳號一個 App 名額，用完可刪），登入後開啟 App IDs、點重新整理、選 S2Arm、點「Add Increased Memory Limit」，再用原來的方式重裝 S2Arm。";
+"iml.lost.body" = "大型遊戲可能會記憶體不足而閃退或變慢。依你安裝 S2Arm 的方式補上：\n· 電腦上的 S2Arm（免費或付費 Apple ID）：點遊戲庫第一格「S2Arm」裡的「續簽 S2Arm」重裝一次；重裝後還看到這則提示，就用下面的 GetMoreRam 補上，再點一次「續簽 S2Arm」。\n· 自己的開發者憑證（.p12 + 描述檔）：在蘋果開發者網站替 S2Arm 的 App ID（蘋果替每個 App 登記的身分）開啟「Increased Memory Limit」，重新產生描述檔，用新描述檔重簽再裝。\n· AltStore：用 AltStore Classic 2.2 或更新版重新安裝（不是重新整理）。\n· SideStore 0.7.0：簽署會遺失這項權限，用下面的 GetMoreRam 補上後，在 SideStore 裡重新安裝。\n· Sideloadly：暫不支援，它沒說免費帳號會保留這項權限，自訂權限要付費開發者帳號。\n· 第三方簽署工具 / 買的憑證（全能簽、輕鬆簽、ESign 之類）：給不了這項權限（描述檔是賣家的，沒辦法為 S2Arm 開啟），改用上面電腦上的 S2Arm 或 AltStore，用你自己的 Apple ID 安裝。\n· GetMoreRam：用安裝 S2Arm 的同一個 Apple ID 把它自簽裝到手機（佔免費帳號一個 App 名額，用完可刪），登入後開啟 App IDs、點重新整理、選 S2Arm、點「Add Increased Memory Limit」，再用原來的方式重裝 S2Arm。";
+"iml.lost.body.thirdParty" = "你用第三方簽署工具或買的憑證（全能簽、輕鬆簽、ESign 之類，用的是萬用或別人的描述檔）重簽了 S2Arm。這類簽署給不了「提高記憶體上限」權限：描述檔是賣家的，沒辦法為 S2Arm 單獨開啟這一項，大型遊戲會記憶體不足而閃退或變慢。改用下面任一種安裝方式：\n· 電腦上的 S2Arm（免費或付費 Apple ID 都行）：電腦上裝 S2Arm、登入你自己的 Apple ID，點遊戲庫第一格「S2Arm」裡的「續簽 S2Arm」裝到手機，會自動帶上這項權限。\n· AltStore Classic 2.2 或更新版：用你自己的 Apple ID 安裝。\n· 你自己的付費開發者帳號：在蘋果開發者網站為 S2Arm 的 App ID 開啟「Increased Memory Limit」，產生描述檔後用它簽署。\n換安裝方式前先在存檔頁把存檔匯出備份。";
 "iml.lost.short" = "大型遊戲可能會記憶體不足而閃退。點「了解詳情」看怎麼重新簽署帶上這項權限。";
+"iml.lost.short.thirdParty" = "你用第三方簽署工具或買的憑證（萬用 / 別人的描述檔）重簽了 S2Arm，這類簽署給不了「提高記憶體上限」，大型遊戲會記憶體不足而閃退。點「了解詳情」看換哪種安裝方式。";
 "iml.lost.title" = "這次安裝遺失了「提高記憶體上限」權限";
+"iml.lost.title.thirdParty" = "用第三方簽署工具 / 買的憑證重簽的 S2Arm 沒有「提高記憶體上限」權限";
 "lan.denied.later" = "以後再說";
 "lan.denied.message" = "系統沒有允許「%@」尋找區域網路中的裝置，連線遊玩時找不到其他玩家。\n\n請到「設定 › 隱私權與安全性 › 區域網路」，開啟「%@」，再回來重新進入連線遊玩。";
 "lan.denied.settings" = "前往設定";
@@ -830,8 +834,10 @@
 "initFail.reason.device.tv" = "這台裝置的記憶體和系統能給 App 的位址範圍不夠執行這款遊戲（和儲存空間無關），換一台記憶體更大的裝置再試；診斷裡有它要多少、這台裝置有多少。";
 "initFail.reason.device.numbers" = "這台裝置的系統能給 App 的位址範圍只有 %1$@ MB，這款遊戲要 %2$@ MB（和儲存空間無關，清理空間沒有用）：換一台記憶體更大的 iPhone / iPad 再試。";
 "initFail.reason.device.numbers.tv" = "這台裝置的系統能給 App 的位址範圍只有 %1$@ MB，這款遊戲要 %2$@ MB（和儲存空間無關，清理空間沒有用）：換一台記憶體更大的裝置再試。";
-"initFail.reason.deviceIml" = "這次安裝缺少「提高記憶體上限」權限，系統給 App 的位址範圍被壓小了，裝不下這款遊戲。請在電腦上的 S2Arm 點「S2Arm」卡片裡的「續簽 S2Arm」重裝（會自動帶上），或用 AltStore Classic 2.2 以上 / Xcode 個人團隊重裝、用 GetMoreRam 補開。";
-"initFail.reason.deviceIml.numbers" = "這次安裝缺少「提高記憶體上限」權限，系統只給 App %1$@ MB 位址範圍，這款要 %2$@ MB。請在電腦上的 S2Arm 點「S2Arm」卡片裡的「續簽 S2Arm」重裝（會自動帶上），或用 AltStore Classic 2.2 以上 / Xcode 個人團隊重裝、用 GetMoreRam 補開。";
+"initFail.reason.deviceIml" = "這次安裝缺少「提高記憶體上限」權限，系統給 App 的位址範圍被壓小了，裝不下這款遊戲。請在電腦上的 S2Arm 點「S2Arm」卡片裡的「續簽 S2Arm」重裝（會自動帶上），或用 AltStore Classic 2.2 以上 / Xcode 個人團隊重裝、用 GetMoreRam 補開。第三方簽署工具 / 買的憑證給不了這項權限。";
+"initFail.reason.deviceIml.thirdParty" = "你用第三方簽署工具或買的憑證（萬用 / 別人的描述檔）重簽了 S2Arm，這類簽署給不了「提高記憶體上限」權限，系統給 App 的位址範圍被壓小了，裝不下這款遊戲。請改用電腦上的 S2Arm（用你自己的 Apple ID 點「續簽 S2Arm」）或 AltStore Classic 2.2 以上重裝。";
+"initFail.reason.deviceIml.numbers" = "這次安裝缺少「提高記憶體上限」權限，系統只給 App %1$@ MB 位址範圍，這款要 %2$@ MB。請在電腦上的 S2Arm 點「S2Arm」卡片裡的「續簽 S2Arm」重裝（會自動帶上），或用 AltStore Classic 2.2 以上 / Xcode 個人團隊重裝、用 GetMoreRam 補開。第三方簽署工具 / 買的憑證給不了這項權限。";
+"initFail.reason.deviceIml.numbers.thirdParty" = "你用第三方簽署工具或買的憑證（萬用 / 別人的描述檔）重簽了 S2Arm，這類簽署給不了「提高記憶體上限」權限，系統只給 App %1$@ MB 位址範圍，這款要 %2$@ MB。請改用電腦上的 S2Arm（用你自己的 Apple ID 點「續簽 S2Arm」）或 AltStore Classic 2.2 以上重裝。";
 
 /* 手机出包（ios/onphone_pack.m、ios/onphone_pack_ui.m） */
 "onphonePack.title" = "在這台 iPhone 上出包";
