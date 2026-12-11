@@ -16,6 +16,9 @@
 规则文件（runtime/fix/match/<程序号>.tsv、runtime/fps/match/<程序号>.tsv）：
   group <组名>                         组内的函数要么全部恰好命中一个、全部核过原字，要么整组不打
   checked <bid16> [<bid16> …]          这一组在哪些构建号上人核过（缺陷修补类只在这些构建号上打；帧率 / 步长类命中即打）
+                                       例外：组里每一行都是「可重入锁包一次原调用」（_is_lock_row：原字 bl:@ 跟被调函数走、体字逐字等于 LOCK_BODY）→
+                                       命中即打、不看 checked。这类行不改游戏任何指令语义，只让调用依次进；同线程重入直接进（不会自锁），
+                                       所以正确性不靠「这一版里够不着重入」的人核。derive 生成这类组时不写 checked
   source <来源> [<提交>]               这一组来自社区实测（目前只有 nxnative，tools/nxn_rules.py 生成）：缺陷修补也在「指纹唯一命中 + 原字逐字全对 + 一组全有全无」
                                        时就打，日志标「社区实测」（维护者 11-29 定）；没有 source 的是我方规则，仍按 checked
   match <规则名> <模块> <函数大小> <指纹> 定位一个函数；后面的 c 行属于它
@@ -207,6 +210,18 @@ def _bl_word(pc, target):
     return 0x94000000 | (((target - pc) >> 2) & 0x3ffffff)
 
 
+# 修补表可重入锁跳板体字（runtime/fix/README.md「可重入锁」；锁在键页前 16 字节：+0 持有者线程指针、+8 重入层数）。{bl} = 被包的那次调用，与原字同一个被调函数。
+# 取锁前先比持有者：是本线程 → 层数 +1 直接调；否则 ldaxr / stxr 把 0 换成本线程（等的时候 wfe）。调完：层数 > 0 → 减一，= 0 → stlr 放锁
+LOCK_BODY = ('adrp:x16 d1004210 tid:x17 f9400209 eb11013f 540000a1 b9400a09 11000529 b9000a09 b40000ff d50320bf d503205f '
+             'c85ffe09 b5ffffc9 c80a7e11 35ffffaa {bl} adrp:x16 d1004210 b9400a09 34000089 51000529 b9000a09 b400005f c89ffe1f').split()
+
+
+def _is_lock_row(body):
+    """规则 c 行是不是「可重入锁包原调用」：veneer、原字写 bl:@（按被调函数核）、体字逐字等于 LOCK_BODY 且包的是同一个被调函数"""
+    return (len(body) > 5 and body[3] == 'veneer' and body[4].startswith('bl:@')
+            and body[5:] == [body[4] if t == '{bl}' else t for t in LOCK_BODY])
+
+
 def derive(table_text, img, bid16, module='main'):
     """精确表 → 规则文本（一组，checked = 本构建号）。表里每个改字点所在函数都要在本版本里指纹唯一"""
     rows, carry = [], []
@@ -252,7 +267,9 @@ def derive(table_text, img, bid16, module='main'):
                 pass
         reason = line.split('#', 1)[1].strip() if '#' in line else ''
         out_rows.append((s, '\t'.join(fields) + (f'\t# {reason}' if reason else '')))
-    text = [f'# 由 {bid16}.tsv 生成（pack/fn_match.py derive）：偏移相对函数起点，按函数指纹在别的版本里定位', f'group {bid16}', f'checked {bid16}']
+    lock = all(_is_lock_row(r.split('#', 1)[0].split()) for _, r in out_rows)
+    text = [f'# 由 {bid16}.tsv 生成（pack/fn_match.py derive）：偏移相对函数起点，按函数指纹在别的版本里定位', f'group {bid16}',
+            '# 全组都是可重入锁包原调用：命中即打，不写 checked（见本文件 LOCK_BODY）' if lock else f'checked {bid16}']
     for s in sorted(funcs):
         name, size, fp = funcs[s]
         text.append(f'match\t{name}\t{module}\t{size:#x}\t{fp}')
@@ -375,12 +392,14 @@ def expand(text, img, bid16, kind, fix_applied=()):
                 out.append('\t'.join(fields) + (f'\t# {reason}' if reason else ''))
             if not ok: break
         if not ok: continue
-        if kind == 'fix' and not g.get('source') and bid16 not in g['checked']:
+        lock = all(_is_lock_row(b) for r in g['rules'] for b, _ in r['rows'])
+        if kind == 'fix' and not g.get('source') and not lock and bid16 not in g['checked']:
             log.append(f'【黄】fn_match {g["name"]}：指纹在本版（{bid16}）命中，但这一版没核过；缺陷修补只报不打（人核后把 {bid16} 加进 checked）')
             continue
         lines += out; applied.append(g['name'])
         log.append(f'fn_match {g["name"]}：命中 {", ".join(f"{n}@{s:#x}" for n, s in where.items())}，打 {len(out)} 处'
-                   + (f'（社区实测：{g["source"]}；指纹唯一命中、原字逐字全对）' if g.get('source') else ''))
+                   + (f'（社区实测：{g["source"]}；指纹唯一命中、原字逐字全对）' if g.get('source') else '')
+                   + ('（可重入锁类：命中即打，不看 checked）' if lock and bid16 not in g['checked'] else ''))
     carry = spec['carry']
     if spec['when'] is not None:
         if spec['when'] not in fix_applied:
