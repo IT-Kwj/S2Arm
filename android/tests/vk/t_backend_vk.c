@@ -1008,6 +1008,11 @@ static void c1581_report_probe_timeout(void) {
     CHECK(g_report_probe_test.destroys == 0,
           "校时探针：首次超时后命令池必须保活，销毁次数=%u", g_report_probe_test.destroys);
     if (opened && g_report_probe_test.timeouts == 1 && !g_report_probe_test.destroys) {
+        // 慢驱动（CI 的 lavapipe）上 open 返回时探针可能还没完成：close(0) 的真实等待得 VK_TIMEOUT，替身不计「藏完成」，
+        //   第二次藏完成落到 close(5 s)，后端一直开着、后续用例全 -1006（#3007）。先用真实入口等到 fence 完成，计数与断言不变。
+        PFN_vkWaitForFences real_wait = (PFN_vkWaitForFences)vkGetDeviceProcAddr(g_dev.device, "vkWaitForFences");
+        CHECK(real_wait && real_wait(g_dev.device, 1, &g_report_probe_test.fence, VK_TRUE, 5000000000ull) == VK_SUCCESS,
+              "校时探针：close(0) 前探针 fence 须在 5 秒内完成");
         const nvn_gpu_rc first = nvn_gpu_close(0, &err);
         CHECK(first.code == NVN_GPU_E_TIMEOUT && g_report_probe_test.timeouts == 2 && !g_report_probe_test.destroys,
               "校时探针：close 超时须保留命令池，rc=%d timeouts=%u 销毁次数=%u",
