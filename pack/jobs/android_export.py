@@ -300,9 +300,9 @@ def push_to_phone(adb, serial, s2arm, img, folder):
         fail(text)
 
 
-PUSH_CHUNK = 256 << 20   # 每次 exec-in 送这么多字节；断了从手机上已写到的字节续，块大小只管单次时限
+PUSH_CHUNK = 256 << 20   # 分块：每块推满就核这一块的 sha256，对不上只重推这一块。必须是 1 MiB 的整数倍（手机上按 dd bs=1M 取块）
 PUSH_STALLS = 5          # 连续这么多轮一个字节都没写进去才放弃（有进展就清零）
-PUSH_TAIL = 1 << 20      # 续传前核手机上 .part 末尾这么多字节与本地同位置一致
+PUSH_BAD = 3             # 同一块连续这么多次推满后校验对不上才放弃（线 / 接口在坏数据，重推也没用）
 
 
 def _sh(*words):
@@ -334,9 +334,10 @@ def _feed(adb, serial, local, part, off, n):
                     break
                 proc.stdin.write(b)
                 left -= len(b)
-        proc.stdin.close()
     except (BrokenPipeError, OSError):
         pass   # adb 先断：原因在它的输出里
+    # stdin 不自己关、交给 communicate 冲刷再关（它吞 BrokenPipeError）。先关了的话，Python 3.12 及以前（应用内置 3.12.16）的
+    # communicate 照样冲刷这个已关的管道，抛 ValueError「flush of closed file」，每块都崩
     try:
         out, _ = proc.communicate(timeout=max(300, n >> 20))   # 至少按 1 MiB/s 给时限
     except subprocess.TimeoutExpired:
@@ -346,21 +347,31 @@ def _feed(adb, serial, local, part, off, n):
     return proc.returncode, out
 
 
-def _tail_matches(adb, serial, local, part, have):
-    n = min(have, PUSH_TAIL)
+def _chunk_matches(adb, serial, local, part, off, n):
+    """手机上 part 的 [off, off+n) 与本地同位置字节的 sha256 一致？off 是 1 MiB 的整数倍（块起点）"""
     with open(local, "rb") as f:
-        f.seek(have - n)
-        want = hashlib.sha256(f.read(n)).hexdigest()
-    rc, text = _adb(adb, serial, "shell", _sh("tail", "-c", n, part) + " | sha256sum", timeout=120)
-    return rc == 0 and text.split()[:1] == [want]
+        f.seek(off)
+        h = hashlib.sha256()
+        left = n
+        while left:
+            b = f.read(min(left, 1 << 20))
+            if not b:
+                break
+            h.update(b)
+            left -= len(b)
+    rc, text = _adb(adb, serial, "shell", _sh("dd", "if=" + part, "bs=1048576", f"skip={off >> 20}") + " 2>/dev/null | "
+                    + _sh("head", "-c", n) + " | sha256sum", timeout=max(120, n >> 20))
+    return rc == 0 and text.split()[:1] == [h.hexdigest()]
 
 
 def push_resumable(adb, serial, local, remote):
-    """#2909：把 local 推成手机上的 remote，断了续传不整份重来 → 成功 None，失败返回 adb 原文。
+    """#2909：把 local 推成手机上的 remote，分块推、每块核 sha256、断了续传不整份重来 → 成功 None，失败返回 adb 原文。
     先写导入文件夹里的隐藏文件 .<名字>.<字节数>-<修改时间>.part（App 只认 .s2arm / .img、跳过点开头的，半截永远不会被当成包），
-    按 PUSH_CHUNK 分块经 exec-in 追加；每块后回读手机上的实际大小，下一块从那里接（断在块中间也不重送已写进去的）。
-    上次没推完留下的同源 .part 核过末尾就接着推；换了源文件留下的 .part、尾巴对不上的 .part 删掉重来。推满后同目录改名成正式名。
-    连续 PUSH_STALLS 轮没有任何进展才放弃（每轮之间等设备重新连上）。"""
+    按 PUSH_CHUNK 分块经 exec-in 追加；断在块中间时回读手机上的实际大小，从那里接（已写进去的不重送）。
+    每块推满就比手机上这一块和本地同位置的 sha256：对得上再推下一块，对不上把 .part 截回块起点只重推这一块（玩家实测：
+    大文件偶发写坏，分块推完比对 sha256 能兜住）。所有块都对上 = 整个文件逐字节核过，才同目录改名成正式名。
+    上次没推完留下的同源 .part 走同一套：已写满的块逐块核，坏的从那块起重推；换了源文件留下的 .part 删掉。
+    连续 PUSH_STALLS 轮没有任何进展、或同一块连续 PUSH_BAD 次校验不一致才放弃。"""
     st = local.stat()
     size = st.st_size
     folder, name = remote.rsplit("/", 1)
@@ -368,29 +379,40 @@ def push_resumable(adb, serial, local, remote):
     rc, text = _adb(adb, serial, "shell", _sh("ls", "-a", folder), timeout=60)
     stale = [f"{folder}/{x}" for x in text.split() if x.startswith(f".{name}.") and x.endswith(".part") and f"{folder}/{x}" != part] if rc == 0 else []
     have = _remote_size(adb, serial, part) or 0
-    if have and (have > size or not _tail_matches(adb, serial, local, part, have)):
+    if have > size:
         stale.append(part)
         have = 0
     if stale:
         _adb(adb, serial, "shell", _sh("rm", "-f", *stale), timeout=60)
-    stalls, last = 0, ""
-    while have < size:
-        n = min(PUSH_CHUNK, size - have)
-        rc, last = _feed(adb, serial, local, part, have, n)
-        now = _remote_size(adb, serial, part)
-        if now is not None and now > size:   # 不该发生（同一份只有本进程在写）：当坏件重来
-            _adb(adb, serial, "shell", _sh("rm", "-f", part), timeout=60)
-            now = 0
-        if now is not None and now > have:
-            have, stalls = now, 0
+    ok, bad, stalls, last = 0, 0, 0, ""   # ok：已核对上的前缀（块边界）
+    while ok < size:
+        end = min(ok + PUSH_CHUNK, size)
+        while have < end:
+            rc, last = _feed(adb, serial, local, part, have, end - have)
+            now = _remote_size(adb, serial, part)
+            if now is not None and now > end:   # 不该发生（同一份只有本进程在写）：截回已核对的前缀重来
+                _adb(adb, serial, "shell", _sh("truncate", "-s", ok, part), timeout=60)
+                now = ok
+            if now is not None and now > have:
+                have, stalls = now, 0
+                continue
+            stalls += 1
+            if stalls > PUSH_STALLS:
+                return last or "adb 推送没有进展"  # 非玩家句
+            _adb(adb, serial, "wait-for-device", timeout=60)
+            time.sleep(min(2 * stalls, 10))
+            if now is None:
+                have = _remote_size(adb, serial, part) or 0
+        if _chunk_matches(adb, serial, local, part, ok, end - ok):
+            ok, bad = end, 0
             continue
-        stalls += 1
-        if stalls > PUSH_STALLS:
-            return last or "adb 推送没有进展"  # 非玩家句
-        _adb(adb, serial, "wait-for-device", timeout=60)
-        time.sleep(min(2 * stalls, 10))
-        if now is None:
-            have = _remote_size(adb, serial, part) or 0
+        bad += 1
+        if bad >= PUSH_BAD:
+            return f"推到手机的第 {ok >> 20} MiB 起这一块连续 {bad} 次校验不一致（sha256）"  # 非玩家句
+        rc, text = _adb(adb, serial, "shell", _sh("truncate", "-s", ok, part), timeout=60)
+        if rc:
+            return text or "截断失败"  # 非玩家句
+        have = ok
     rc, text = _adb(adb, serial, "shell", _sh("mv", "-f", part, remote), timeout=60)
     if rc:
         return text or "改名失败"  # 非玩家句
