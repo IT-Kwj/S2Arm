@@ -700,14 +700,14 @@ int s2a_direct_device_ok(void) {
     if (ok < 0) {
         ok = 0;
         // 直连回放层有 Metal 4 / Metal 3 两条路（graphics/nvn/gfx/nvn/nvn_be.h，#277 D3）：Metal 4 家族 GPU（系统 26 起）走 Metal 4；其余走 Metal 3，
-        //   要 GPU 在 Metal 3 家族（A13 / M1 起）且有旧队列的驻留集（macOS 15 / iOS 18 起，等于构建的部署下限 tools/toolchain.env）。两条都不行才不直连起手
+        //   要 GPU 在 Metal 3 家族（A14 / M1 起：12-10 D-25FK 实测 iPhone 11 Pro Max 的 A13、iOS 26.3 回 Metal 3 家族 0，同公开文档的 iPhone 最低 A14）且有旧队列的驻留集（macOS 15 / iOS 18 起，等于构建的部署下限 tools/toolchain.env）。两条都不行才不直连起手
         id<MTLDevice> d = MTLCreateSystemDefaultDevice(); int m4 = 0, m3 = 0;
         if (@available(macOS 26.0, iOS 26.0, *)) m4 = d && [d supportsFamily:MTLGPUFamilyMetal4];
         // Metal 3 路径在不在本构建里：问它自己导出的符号（参数表 D3-3 mtl_tab_selftest，叠在编码器 D3-2 之上，它在 = 整条路在）。弱引用、没链进来为空：
         //   路径没合入时没有 Metal 4 的设备照旧不直连起手，不靠合入顺序（10-25 维护者）
         if (@available(macOS 15.0, iOS 18.0, *)) m3 = mtl_tab_selftest && d && [d supportsFamily:MTLGPUFamilyMetal3];
         ok = m4 || m3;
-        // 读数逐项写出（红行，诊断定位卡只摘红行）：玩家诊断里两台 A13（苹果文档属 Metal 3 家族）也被判不能直连，手上没有 A13 实机，靠下一份诊断这行定因
+        // 读数逐项写出（红行，诊断定位卡只摘红行）。玩家诊断里 A13 被判不能直连，12-10 D-25FK 这一行定因：系统对 A13 回 Metal 3 家族 0（不是本构建缺路径），A13 跑不了直连
         if (!ok) {
             NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion; int f3 = d && [d supportsFamily:MTLGPUFamilyMetal3];
             LOG("【红】直连：这台设备既没有 Metal 4 也没有 Metal 3 路径，本局不直连起手（读数：设备 %s，系统 %ld.%ld，Metal 4 家族 %d，Metal 3 家族 %d，本构建 Metal 3 路径 %s）",
