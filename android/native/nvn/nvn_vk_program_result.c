@@ -190,9 +190,10 @@ static int parse_graphics(const uint8_t *bytes, size_t length, struct fd_program
         return fail(why, why_size, "result has no stages array");
     int count = s2a_jv_arr_count(stages);
     if (count <= 0 || count > FD_MAX_STAGES) return fail(why, why_size, "result stage count outside 1..2");
+    struct s2a_jv_it stages_it; s2a_jv_arr_begin(stages, &stages_it);   // 顺序取（见 jv.h s2a_jv_arr_next）
     for (int i = 0; i < count; i++) {
         struct s2a_jv st;
-        if (s2a_jv_arr_item(stages, i, &st) || compute_unique_fields(st)) return fail(why, why_size, "stage fields invalid or duplicate");
+        if (s2a_jv_arr_next(&stages_it, &st) != 1 || compute_unique_fields(st)) return fail(why, why_size, "stage fields invalid or duplicate");
         struct s2a_jv name, spirv;
         char name_text[8];
         if (s2a_jv_obj_find(st, "stage", &name) || s2a_jv_str(name, name_text, sizeof name_text))
@@ -225,9 +226,10 @@ static int parse_graphics(const uint8_t *bytes, size_t length, struct fd_program
             if (s2a_jv_is_null(reads)) continue;
             int rn = s2a_jv_arr_count(reads), hit = 0;
             if (rn < 0) return fail(why, why_size, "stage c0 reads must be an array or null");
+            struct s2a_jv_it reads_it; s2a_jv_arr_begin(reads, &reads_it);   // 顺序取（见 jv.h s2a_jv_arr_next）
             for (int r = 0; r < rn; r++) {
                 struct s2a_jv pair, off, size; uint32_t o = 0, z = 0;
-                if (s2a_jv_arr_item(reads, r, &pair) || s2a_jv_arr_count(pair) != 2 || s2a_jv_arr_item(pair, 0, &off) ||
+                if (s2a_jv_arr_next(&reads_it, &pair) != 1 || s2a_jv_arr_count(pair) != 2 || s2a_jv_arr_item(pair, 0, &off) ||
                     s2a_jv_arr_item(pair, 1, &size) || compute_u32(off, &o) || compute_u32(size, &z) || !z)
                     return fail(why, why_size, "stage c0 read range is invalid");
                 if ((uint64_t)o < FD_C0_BASE_INSTANCE + 4 && (uint64_t)o + z > FD_C0_BASE_INSTANCE) hit = 1;
@@ -245,9 +247,10 @@ static int parse_graphics(const uint8_t *bytes, size_t length, struct fd_program
     struct s2a_jv bindings;
     if (!s2a_jv_obj_find(content, "bindings", &bindings) && s2a_jv_is_array(bindings)) {
         int n = s2a_jv_arr_count(bindings);
+        struct s2a_jv_it bindings_it; s2a_jv_arr_begin(bindings, &bindings_it);   // 顺序取（见 jv.h s2a_jv_arr_next）
         for (int i = 0; i < n; i++) {
             struct s2a_jv b;
-            if (s2a_jv_arr_item(bindings, i, &b) || compute_unique_fields(b)) return fail(why, why_size, "binding fields invalid or duplicate");
+            if (s2a_jv_arr_next(&bindings_it, &b) != 1 || compute_unique_fields(b)) return fail(why, why_size, "binding fields invalid or duplicate");
             // 所有跨度先初始化：查找失败时绝不读未初始化的 p/n（旧代码对 "slot" 忽略了 s2a_jv_obj_find
             // 的结果，没 slot 的 support binding 会拿栈垃圾当跨度，是可疑的 SIGSEGV 来源）。
             struct s2a_jv kind = { NULL, 0 }, stage = { NULL, 0 }, set = { NULL, 0 }, binding = { NULL, 0 },
@@ -720,10 +723,11 @@ int nvn_vk_program_parse_compute(const uint8_t *bytes, size_t length,
         if (read_count < 0 || read_count > NVK_COMPUTE_C0_MAX_READS)
             CS_FAIL("compute c0 reads are unknown or excessive");
     }
+    struct s2a_jv_it reads_it2; s2a_jv_arr_begin(reads, &reads_it2);   // 顺序取（见 jv.h s2a_jv_arr_next）
     for (int i = 0; i < read_count; ++i) {
         struct s2a_jv pair, off, size;
         struct nvn_vk_c0_read *r = &out->c0_reads[i];
-        if (s2a_jv_arr_item(reads, i, &pair) || s2a_jv_arr_count(pair) != 2 ||
+        if (s2a_jv_arr_next(&reads_it2, &pair) != 1 || s2a_jv_arr_count(pair) != 2 ||
             s2a_jv_arr_item(pair, 0, &off) || s2a_jv_arr_item(pair, 1, &size) ||
             compute_u32(off, &r->offset) || compute_u32(size, &r->size) || !r->size)
             CS_FAIL("compute c0 read range is invalid");
@@ -747,9 +751,10 @@ int nvn_vk_program_parse_compute(const uint8_t *bytes, size_t length,
     if (s2a_jv_obj_find(content, "bindings", &bindings)) CS_FAIL("compute bindings are missing");
     int count = s2a_jv_arr_count(bindings);
     if (count < 0 || count > FD_MAX_BINDINGS) CS_FAIL("compute binding count exceeds limit");
+    struct s2a_jv_it bindings_it2; s2a_jv_arr_begin(bindings, &bindings_it2);   // 顺序取（见 jv.h s2a_jv_arr_next）
     for (int i = 0; i < count; ++i) {
         struct s2a_jv b, value;
-        if (s2a_jv_arr_item(bindings, i, &b) || compute_unique_fields(b)) CS_FAIL("compute binding fields invalid");
+        if (s2a_jv_arr_next(&bindings_it2, &b) != 1 || compute_unique_fields(b)) CS_FAIL("compute binding fields invalid");
         struct fd_binding *dst = &out->bindings[i];
         uint32_t u;
         if (s2a_jv_obj_find(b, "set", &value) || compute_u32(value, &u) || u > 3) CS_FAIL("compute descriptor set invalid");
@@ -940,10 +945,11 @@ int nvn_vk_program_parse_compute(const uint8_t *bytes, size_t length,
     uint64_t a_end = (uint64_t)a->offset + (uint64_t)(a->count - 1) * a->stride + a->element_bytes;
     uint64_t b_end = (uint64_t)b->offset + (uint64_t)(b->count - 1) * b->stride + b->element_bytes;
     if (a->offset < b_end && b->offset < a_end) CS_FAIL("compute support scale ranges overlap");
+    struct s2a_jv_it reads_it3; s2a_jv_arr_begin(reads, &reads_it3);   // 顺序取（见 jv.h s2a_jv_arr_next）
     for (int i = 0; i < read_count; ++i) {
         struct s2a_jv pair, off, size;
         struct nvn_vk_c0_read *r = &out->support_reads[i];
-        if (s2a_jv_arr_item(reads, i, &pair) || s2a_jv_arr_count(pair) != 2 || s2a_jv_arr_item(pair, 0, &off) || s2a_jv_arr_item(pair, 1, &size) ||
+        if (s2a_jv_arr_next(&reads_it3, &pair) != 1 || s2a_jv_arr_count(pair) != 2 || s2a_jv_arr_item(pair, 0, &off) || s2a_jv_arr_item(pair, 1, &size) ||
             compute_u32(off, &r->offset) || compute_u32(size, &r->size) || !r->size)
             CS_FAIL("compute support read range invalid");
         int known = 0;

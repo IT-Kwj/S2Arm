@@ -19,8 +19,9 @@ static inline int nvn_vk_program_warp_lanes(const uint8_t *bytes, size_t length)
     if (s2a_jv_obj_find(body, "dependencies", &deps) || !s2a_jv_is_array(deps)) return -1;
     int n = s2a_jv_arr_count(deps);
     if (n < 0) return -1;
+    struct s2a_jv_it deps_it; s2a_jv_arr_begin(deps, &deps_it);   // 顺序取（见 jv.h s2a_jv_arr_next）
     for (int i = 0; i < n; i++) {
-        if (s2a_jv_arr_item(deps, i, &item) || s2a_jv_obj_find(item, "method", &v) || s2a_jv_str(v, text, sizeof text)) return -1;
+        if (s2a_jv_arr_next(&deps_it, &item) != 1 || s2a_jv_obj_find(item, "method", &v) || s2a_jv_str(v, text, sizeof text)) return -1;
         if (strcmp(text, "QueryHostSubgroupSize")) continue;
         if (s2a_jv_obj_find(item, "value", &v) || s2a_jv_str(v, text, sizeof text)) return -1;
         char *e; unsigned long lanes = strtoul(text, &e, 10);
