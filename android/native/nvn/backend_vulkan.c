@@ -5799,6 +5799,7 @@ static nvn_gpu_rc spv_compliance_check(const nvn_gpu_shader_src *s, nvn_gpu_err 
 }
 
 #include "nvn_vk_array_query.h"
+#include "nvn_vk_cs_exit_barrier.h"   // 计算着色器：barrier 前的提前 return 改成「标记退出、只走 barrier」（非一致控制流里的 barrier，有的驱动整卡重置）
 #include "nvn_vk_subgroup_stage.h"
 #include "nvn_vk_hmma_gather.h"
 #include "nvn_vk_sg_inline.h"
@@ -6013,6 +6014,26 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
                                              (unsigned)s->stage, (unsigned)g.subgroup_stages);
                     nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", line);
                 }
+            }
+        }
+        // 提前退出后还有 barrier 的计算着色器（Maxwell 上 EXIT 的线程不计入 BAR.SYNC；Vulkan 下是非一致控制流里的 barrier，未定义行为，
+        //   有的驱动报 MISC_CTRL FAULT_BARRIER、整卡重置丢设备）。只改认得的形状，没退出的线程执行的指令不变；认不得的原样交驱动并报红。
+        //   链式改写的最后一步（控制流改写，接在前面各改写的结果上）。nvk_cs_exit_barrier=0 可关（只作定因对照）。
+        if (s->stage == NVN_GPU_SH_CS && ci.codeSize / 4 <= UINT32_MAX && nvn_plat_flag("nvk_cs_exit_barrier", 1)) {
+            uint32_t xb_words = 0, xb_rets = 0; const char *why = "";
+            uint32_t *xb_code = nvn_vk_cs_exit_barrier(ci.pCode, (uint32_t)(ci.codeSize / 4), &xb_words, &xb_rets, &why);
+            const int unsupported = !xb_code && nvn_vk_cs_exit_barrier_audit(ci.pCode, (uint32_t)(ci.codeSize / 4)) > 0;
+            static unsigned xb_logs;
+            if ((xb_code || unsupported) && __atomic_fetch_add(&xb_logs, 1, __ATOMIC_RELAXED) < 32) {
+                char line[200];
+                snprintf(line, sizeof line, "%s计算着色器 %02x%02x%02x%02x%02x%02x%02x%02x：barrier 前提前 return %u 处，%s",
+                         xb_code ? "" : "【红】", s->key[0], s->key[1], s->key[2], s->key[3], s->key[4], s->key[5], s->key[6], s->key[7], xb_rets, why);
+                nvn_plat_log(xb_code ? NVN_PLAT_LOG_INFO : NVN_PLAT_LOG_RED, "gpu", line);
+            }
+            if (xb_code) {
+                free(array_code);   // 链式改写：前面改写的结果已复制进 xb_code
+                array_code = xb_code;
+                ci.pCode = xb_code; ci.codeSize = (size_t)xb_words * 4;
             }
         }
         if (g.cold_enabled && !s->precompiled && s->stage == NVN_GPU_SH_FS) {
