@@ -132,11 +132,16 @@ int s2a_opp_keep_awake(int state) { return state == S2A_OPP_RUNNING || state == 
 //   rate = 本分步近 300 秒每秒完成的比例（≤ 0 = 还没测出）；没速度时按先验：翻译每键 S7_XL_KEY_S、编批库每键 S7_COMP_KEY_S；
 //   拉取库约为编批库耗时的 S7_PULL_OF_COMP。认不出的分步（旧库的采样模拟变体等）→ −1，调用方退回整段算法
 static const double S7_XL_KEY_S = 0.022, S7_COMP_KEY_S = 0.085, S7_PULL_OF_COMP = 0.07;   // 实机冷局实测：461 / 20733、1742 / 20604、123 / 1742
-double s2a_opp_s7_eta(double s7_rem, double prior7, double frac, int *rated) {
-    if (rated) *rated = s7_rem >= 0;
-    if (s7_rem >= 0) return s7_rem;
-    double f = frac < 0 ? 0 : frac > 1 ? 1 : frac;
-    return prior7 * (1 - f);
+double s2a_opp_total_eta(int n, const double *prior, const int *done, int stage, int running, double frac, double stage_el, int s7, double s7_rem, int *rated) {
+    if (rated) *rated = 0;
+    if (stage < 0 || stage >= n) return s2a_opp_eta(n, prior, done, 0, 0, 0, NULL);
+    if (!running) return s2a_opp_eta(n, prior, done, done[stage] ? stage + 1 : stage, 0, 0, NULL);
+    if (stage == s7) {
+        double f = frac < 0 ? 0 : frac > 1 ? 1 : frac;
+        if (rated) *rated = s7_rem >= 0;
+        return (s7_rem >= 0 ? s7_rem : prior[stage] * (1 - f)) + s2a_opp_eta(n, prior, done, stage + 1, 0, 0, NULL);
+    }
+    return s2a_opp_eta(n, prior, done, stage, frac, stage_el, rated);
 }
 double s2a_opp_s7_rem(const char *phase, double frac, double rate, long keys, double phase_elapsed) {
     if (!phase || keys <= 0) return -1;

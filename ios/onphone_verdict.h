@@ -40,10 +40,12 @@ int s2a_opp_test_action(const char *v, const char *docs, char *path, size_t cap)
 int s2a_opp_keep_awake(int state);
 // 段 7 还要多少秒：phase 进度文件分步名，frac 分步完成比，rate 本分步近 300 秒每秒完成比（≤ 0 = 没测出），keys 着色器数，phase_elapsed 本分步已用秒；认不出 → −1
 double s2a_opp_s7_rem(const char *phase, double frac, double rate, long keys, double phase_elapsed);
-// 段 7 在跑时整段还要多少秒（总进度与预计还要都用它）：s7_rem ≥ 0（分步速度测出来了）就用它，*rated = 1；没测出来按先验折剩余比例 prior7 ×（1 − frac），*rated = 0。
-//   不走 s2a_opp_eta 的「已用 × 剩余比例 / 完成比例」外推：段 7 的段内比例是分步占比表拼的，续跑时已编批次命中编译缓存、几秒冲到一半，
-//   按比例外推剩余近 0，总进度（只增不减）锁死 98%（12-11 真机：杀前 58%，续跑后 98%，段内才 58%→70%）
-double s2a_opp_s7_eta(double s7_rem, double prior7, double frac, int *rated);
+// 出包还要多少秒（总进度 = 已用 /（已用 + 它），只增不减；出包页「预计还要」也是它）。stage 当前段，running 它在不在跑，frac / stage_el 它的段内比例与已跑秒，
+//   s7 段 7 的下标，s7_rem 段 7 按分步速度估的剩余（< 0 = 还没测出）。规则：
+//   · 当前段没在跑：没做完就从它算起、按先验（续跑刚开始、段还没标在跑时也一样；12-11 真机：原先从下一段算起漏了段 7，1280 /（1280 + 26）= 98% 被锁死）
+//   · 段 7 在跑：分步速度测出来用 s7_rem（*rated = 1），没测出来按先验 ×（1 − frac）——不按段内比例外推（续跑时已编批次命中缓存、几秒冲到一半，外推剩余近 0）
+//   · 其余段在跑：s2a_opp_eta（有速度按速度、没速度按先验）
+double s2a_opp_total_eta(int n, const double *prior, const int *done, int stage, int running, double frac, double stage_el, int s7, double s7_rem, int *rated);
 
 // 出包终态文件 <工作目录>/pack.state（12-10）：脚本判「这一单出完没有、成没成」只认这个，不 grep 给人看的日志文案（文案一改就失效）。
 //   一行 JSON：{"run_id":"<本单号>","state":"running|ok|fail|cancelled","gid":"<游戏号>","stage":<段序号，从 1 起>}。
