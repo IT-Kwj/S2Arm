@@ -144,6 +144,11 @@ static int d24_readback_open(void);
 static void d24_readback_close(void);
 static struct { VkDescriptorSetLayout dsl; VkPipelineLayout layout; VkPipeline pipe; } g_bc1_astc;
 static void bc1_astc_close(void);
+static void bc1_astc_scratch_retire(struct nvn_gpu_cmd_s *c);
+struct bc1_astc_scratch {
+    nvn_gpu_buf buf;
+    struct bc1_astc_scratch *next;
+};
 static int bc1_astc_storage(uint32_t nvn_format, const nvn_gpu_tex_desc *d, VkImageType type,
                             uint32_t layers, VkImageCreateFlags flags, VkFormat *format);
 
@@ -599,6 +604,7 @@ struct nvn_gpu_cmd_s {
     uint64_t arena_used, arena_cap;
     nvn_gpu_slice deswizzle_scratch;   // GPU 中间输出，拷到贴图后可在本段重用；由 arena 持有到段完成
     uint64_t deswizzle_scratch_bytes;
+    struct bc1_astc_scratch *bc1_astc_scratch;  // 最新一块在表头，扩容后的旧块留到段退休
     VkCommandPool pool;
     uint32_t cmd_pool_uses, recorded_draws;
     VkDescriptorPool dpool;                  // 当前在分配的描述符池
@@ -774,6 +780,8 @@ struct nvn_gpu_vk {
     int bc_worker_started;
     int bc_time_on;
     int bc1_fused_alpha;
+    int bc1_astc_scratch_on;
+    struct bc1_astc_scratch *bc1_astc_spare;  // g_mu，至多缓存一块
     uint32_t bc_time_bits;
     VkDevice d;
     VkPhysicalDevice phys;
@@ -2901,6 +2909,7 @@ static void finish_cmd(struct nvn_gpu_cmd_s *c, int executed) {
     }
     pthread_mutex_unlock(&g_mu);
     dirty_cmd_free(c);
+    if (c->bc1_astc_scratch) bc1_astc_scratch_retire(c);
     for (uint32_t i = 0; i < c->nstaging; i++) {
         struct nvn_gpu_buf_s *b = c->staging[i].buf;
         if (!b) continue;
@@ -4040,6 +4049,7 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     if (nvn_plat_flag("nvk_gpu_deswizzle", 1) && !deswizzle_open())
         nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", "【红】GPU 解排不可用，本局采用 CPU 解排");
     g.bc1_fused_alpha = nvn_plat_flag("nvk_bc1_fused_alpha", 1) != 0;
+    g.bc1_astc_scratch_on = nvn_plat_flag("nvk_bc1_astc_scratch", 1) != 0;
     stage_watch_open();
     // 自校段可能需交给 close 等待；在 open 最后一个可失败的步骤之后才提交。
     report_timestamp_open();
@@ -4244,6 +4254,8 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
 
     // ⑤ 销毁所有仍活着的后端对象；已 release 的 retired 已由 worker 调完。
     pthread_mutex_lock(&g_mu);
+    free(g.bc1_astc_spare);   // 实际 VkBuffer 在 g.bufs 上，由下方统一销毁
+    g.bc1_astc_spare = NULL;
     struct nvn_gpu_buf_s *b = g.bufs;
     g.bufs = NULL;
     g.live = NULL;
@@ -4448,7 +4460,7 @@ static void pipe_call_test_gate(void) {
 // prefer_cached：主机可见的缓冲优先挑 HOST_CACHED 的显存类型（本机有 DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT|HOST_CACHED，类型 6）。
 // 暂存缓冲（每帧约 9 MB 常量缓冲 + 顶点镜像落盘）是 CPU 反复小段写的：写在缓存内存上比写在不缓存映射上快数倍，
 // 且该类型带 coherent 位、不需要显式 flush（见坑记录续 21 的带宽争用读数）。
-enum { BUF_COHERENT, BUF_PREFER_CACHED, BUF_READBACK_CACHED, BUF_ALLOW_SUBALLOC = 4 };
+enum { BUF_COHERENT, BUF_PREFER_CACHED, BUF_READBACK_CACHED, BUF_ASTC_SCRATCH, BUF_ALLOW_SUBALLOC = 4 };   // 前四个是取值，BUF_ALLOW_SUBALLOC 是位
 
 static void buf_create_leave(const int *admitted) {
     if (!*admitted) return;
@@ -4508,6 +4520,9 @@ static nvn_gpu_rc buf_create_impl(uint64_t bytes, int mem, const void *init, int
         bi.usage |= VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT;
     const int readback = memory_policy == BUF_READBACK_CACHED;
     if (readback) bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | (g.dirty_on ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0);
+    const int astc_scratch = memory_policy == BUF_ASTC_SCRATCH;
+    if (astc_scratch)
+        bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     if (vkCreateBuffer(g.d, &bi, NULL, &b->buffer) != VK_SUCCESS) {
         free(b);
@@ -4515,14 +4530,19 @@ static nvn_gpu_rc buf_create_impl(uint64_t bytes, int mem, const void *init, int
     }
     VkMemoryRequirements req;
     VkMemoryDedicatedRequirements dedicated = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
-    if (admitted) {
+    // 查专用分配要求：子分配接纳的缓冲（g.bufsub_requirements2，开关 nvk_bufsub）与 BC1→ASTC 编码输出暂存（#3022：驱动可能要求专用分配）。
+    //   子分配开关关着时 g.bufsub_requirements2 没取，ASTC 暂存自己按 1.1 核心名取一次。
+    PFN_vkGetBufferMemoryRequirements2 requirements2 = g.bufsub_requirements2;
+    if (!requirements2 && astc_scratch && s2a_vk_effective_api(g.dev->properties.apiVersion) >= VK_API_VERSION_1_1)
+        requirements2 = (PFN_vkGetBufferMemoryRequirements2)vkGetDeviceProcAddr(g.d, "vkGetBufferMemoryRequirements2");
+    if (requirements2 && (admitted || astc_scratch)) {
         const VkBufferMemoryRequirementsInfo2 query = {
             .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2, .buffer = b->buffer,
         };
         VkMemoryRequirements2 requirements = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &dedicated,
         };
-        g.bufsub_requirements2(g.d, &query, &requirements);
+        requirements2(g.d, &query, &requirements);
         req = requirements.memoryRequirements;
     } else vkGetBufferMemoryRequirements(g.d, b->buffer, &req);
     VkMemoryPropertyFlags want = is_shared(mem) ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
@@ -4531,7 +4551,14 @@ static nvn_gpu_rc buf_create_impl(uint64_t bytes, int mem, const void *init, int
     if (readback) want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
     else if (memory_policy == BUF_PREFER_CACHED && is_shared(mem))
         type = s2a_vk_memory_type(g.dev, req.memoryTypeBits, want | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, NULL);
-    if (type == UINT32_MAX) type = s2a_vk_memory_type(g.dev, req.memoryTypeBits, want, NULL);
+    uint32_t allowed = req.memoryTypeBits;
+    if (astc_scratch) {
+        for (uint32_t i = 0; i < g.dev->memory.memoryTypeCount; i++) {
+            if (g.dev->memory.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_PROTECTED_BIT)
+                allowed &= ~(1u << i);
+        }
+    }
+    if (type == UINT32_MAX) type = s2a_vk_memory_type(g.dev, allowed, want, NULL);
     if (type == UINT32_MAX) {
         vkDestroyBuffer(g.d, b->buffer, NULL);
         free(b);
