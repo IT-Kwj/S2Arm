@@ -1025,6 +1025,20 @@ static void brightness_hold(UIScreen *scr, double b) {
                                                 usingBlock:^(NSNotification *n) { (void)n; brightness_check(scr); }];
 }
 #endif
+// 起局套亮度（#1369）：玩家设置里的「画面亮度」由 settings.m 在起游戏时（host_run → s2a_ios_load_graphics_settings）才导出成 S2A_BRIGHTNESS，
+//   而建场景（scene:willConnectToSession）读它在那之前——玩家设置从来没在起局生效，只有启动环境直接带它（能耗测试）的才生效。
+//   导出之后由 host_run 调这里，在主线程设亮度并开保持；建场景时已按启动环境设过（g_bright_target ≥ 0）就不再设一遍
+void s2a_ios_brightness_start(void) {
+#if !TARGET_OS_TV
+    const char *e = getenv("S2A_BRIGHTNESS"); double b = e && *e ? atof(e) : -1;
+    if (!(b >= 0 && b <= 1)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_bright_target >= 0) return;
+        UIScreen *scr = UIScreen.mainScreen;
+        scr.brightness = b; LOG("屏幕亮度设为 %.2f（S2A_BRIGHTNESS，起局）", b); brightness_hold(scr, b); g_brightness = scr.brightness;
+    });
+#endif
+}
 // 收局 / 心跳都打：「亮度保持：设定 0.50，实际最小 0.50 最大 0.50，重设 N 次」（没设 S2A_BRIGHTNESS 不打）
 void s2a_brightness_hold_log(void) {
     if (g_bright_target < 0) return;
