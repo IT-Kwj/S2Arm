@@ -1098,30 +1098,62 @@ static prog_keys_t *pk_get(const void *p, int make) {
 //   程序内容（prog_t 拷贝）与各阶段键 / 阶段序号按序号在这里存一份。真机 NVN 绑定时只把着色器地址编进命令流；旧记录每条带 184 字节快照，游戏按真机体积给的命令内存被用满。
 // 序号只在 SetShaders（nvnProgramSetShaders 换新序号）时新增，同一序号的程序内容不再变，所以一个序号一份快照就够；键可能后来才算出（prog_key 补算、安卓绑定时补算），只合并变好的部分。
 // 只增不删：命令缓冲可以录一次、提交很多次，游戏也可能隔很多帧才提交同一段命令内存，引用某序号的记录何时回放完宿主不知道（维护者 11-01：不许环形 / 先进先出淘汰）。
-//   条目数 ≤ 绑定过（安卓：设置过）的程序序号数，增长等于程序 SetShaders 次数；每条 sizeof(psnap_ent) + 128 B（键组 64 B + 槽位与扩容旧表摊销），
-//   安卓的 psnap_ent 另含 6 个源快照 pin 引用（slot+seq+key+sha，352 B），苹果平台没有这段（条目仍 120 B，与改动前一致）。到 2 的幂打一行条目数
-// 线程：录制线程写（g_ps_mu 串行），回放线程无锁读：条目整份建好后才以 release 写进槽位，扩容建新表整体发布、旧表不回收（读端可能正在探测，旧表合计小于新表）；
-//   条目里的快照写入后不再变，回放层可长期持有它的指针（nvn_mtl.m prog_live）；键变好时换一份新的键组发布，旧键组不回收（每序号至多 12 次：6 个键位 + 6 个阶段位各变一次）
-typedef struct { prog_t snap; _Atomic(const prog_keys_t *) ks;
+// 线程：g_ps_mu 串行写入，回放无锁读。槽的 serial 在 ent 的 release 发布前写入；读者 acquire 看到非空 ent 后才比 serial。
+// 扩容只复制槽；旧表、条目 slab 和已发布的键组保持有效，回放可长期持有快照地址（nvn_mtl.m prog_live）。
+// 初始键组紧邻快照末尾的 serial；补键才分配新版本（每序号最多补 6 个键位与 6 个阶段位）。
+typedef struct {
+    prog_t snap;
+    _Atomic(const prog_keys_t *) ks;
+    prog_keys_t ks_init;
 #if defined(__ANDROID__) || defined(__OHOS__)
-                 struct nvn_program_pins pins;   // 该 serial 的源快照引用（g_ps_mu 保护）；苹果平台不占这份内存
+    struct nvn_program_pins *pins;   // 只有 g_ps_mu 内访问；退休后指向共享的 released 状态
 #endif
 } psnap_ent;
-typedef struct { uint64_t cap; _Atomic(psnap_ent *) slot[]; } psnap_tab;
+enum { PSNAP_SLAB_SIZE = 64 };
+typedef struct psnap_slab {
+    struct psnap_slab *older;
+    psnap_ent entries[PSNAP_SLAB_SIZE];
+} psnap_slab;
+typedef struct psnap_keys {
+    struct psnap_keys *older;
+    prog_keys_t keys;
+} psnap_keys;
+typedef struct { uint64_t serial; _Atomic(psnap_ent *) ent; } psnap_slot;
+typedef struct psnap_tab {
+    uint64_t cap;
+    struct psnap_tab *older;
+    psnap_slot slot[];
+} psnap_tab;
 static pthread_mutex_t g_ps_mu = PTHREAD_MUTEX_INITIALIZER;
-static _Atomic(psnap_tab *) g_ps_tab; static uint64_t g_ps_n;
+static _Atomic(psnap_tab *) g_ps_tab;
+static psnap_slab *g_ps_slab;
+static psnap_keys *g_ps_keys;
+static uint64_t g_ps_n;
 static uint64_t ps_hash(uint64_t s) { s *= 0x9e3779b97f4a7c15ull; return s ^ s >> 29; }
 static psnap_ent *ps_find(psnap_tab *t, uint64_t serial) {
     if (!t) return NULL;
     for (uint64_t i = ps_hash(serial) & (t->cap - 1);; i = (i + 1) & (t->cap - 1)) {
-        psnap_ent *e = atomic_load_explicit(&t->slot[i], memory_order_acquire);
-        if (!e || e->snap.serial == serial) return e;
+        psnap_slot *slot = &t->slot[i];
+        psnap_ent *e = atomic_load_explicit(&slot->ent, memory_order_acquire);
+        if (!e || slot->serial == serial) return e;
     }
 }
 static void ps_place(psnap_tab *t, psnap_ent *e) {
-    uint64_t i = ps_hash(e->snap.serial) & (t->cap - 1);
-    while (atomic_load_explicit(&t->slot[i], memory_order_relaxed)) i = (i + 1) & (t->cap - 1);
-    atomic_store_explicit(&t->slot[i], e, memory_order_release);
+    uint64_t serial = e->snap.serial;
+    uint64_t i = ps_hash(serial) & (t->cap - 1);
+    while (atomic_load_explicit(&t->slot[i].ent, memory_order_relaxed)) i = (i + 1) & (t->cap - 1);
+    t->slot[i].serial = serial;
+    atomic_store_explicit(&t->slot[i].ent, e, memory_order_release);
+}
+static psnap_ent *ps_alloc(void) {
+    size_t i = g_ps_n % PSNAP_SLAB_SIZE;
+    if (!i) {
+        psnap_slab *slab = calloc(1, sizeof *slab);
+        if (!slab) die("NVN program snapshot slab allocation failed");
+        slab->older = g_ps_slab;
+        g_ps_slab = slab;
+    }
+    return &g_ps_slab->entries[i];
 }
 // 存入或合并：p 是绑定 / 设置当时的程序对象（只读它的 nstage、sd、serial），keys / ok / stage 是那时已知的各阶段键、已算出的位、阶段序号（0xff = 认不出）
 static void prog_snap_put(const prog_t *p, const uint8_t keys[6][8], uint8_t ok, const uint8_t stage[6]) {
@@ -1135,21 +1167,39 @@ static void prog_snap_put(const prog_t *p, const uint8_t keys[6][8], uint8_t ok,
         if ((ok >> i & 1) && !(nk.ok >> i & 1)) { memcpy(nk.key[i], keys[i], 8); nk.ok |= (uint8_t)(1u << i); better = 1; }
         if (stage[i] != 0xff && nk.stage[i] == 0xff) { nk.stage[i] = stage[i]; better = 1; }
     }
-    if (better) {
-        prog_keys_t *k = malloc(sizeof *k); *k = nk;
-        if (e) atomic_store_explicit(&e->ks, k, memory_order_release);
-        else {
-            e = calloc(1, sizeof *e); e->snap = *p; e->snap.magic = MAGIC('P', 'R', 'O', 'G');
-            for (int st = 0; st < 6; st++) e->snap.sd[st].control = NULL;   // 控制段随游戏的程序走（与旧 prog_live 的快照一致：缺映射的键报红、不现译）
-            atomic_store_explicit(&e->ks, k, memory_order_relaxed);
-            if (!t || (g_ps_n + 1) * 2 > t->cap) {
-                uint64_t cap = t ? t->cap * 2 : 1024;
-                psnap_tab *n = calloc(1, sizeof *n + cap * sizeof n->slot[0]); n->cap = cap;
-                if (t) for (uint64_t i = 0; i < t->cap; i++) { psnap_ent *o = atomic_load_explicit(&t->slot[i], memory_order_relaxed); if (o) ps_place(n, o); }
-                atomic_store_explicit(&g_ps_tab, n, memory_order_release); t = n;   // 旧表不回收（见上）
+    if (better && e) {
+        psnap_keys *version = malloc(sizeof *version);
+        if (!version) die("NVN program snapshot key allocation failed");
+        version->older = g_ps_keys;
+        version->keys = nk;
+        g_ps_keys = version;
+        atomic_store_explicit(&e->ks, &version->keys, memory_order_release);
+    } else if (!e) {
+        e = ps_alloc();
+        e->snap = *p;
+        e->snap.magic = MAGIC('P', 'R', 'O', 'G');
+        for (int st = 0; st < 6; st++) e->snap.sd[st].control = NULL;   // 控制段随游戏的程序走（与旧 prog_live 的快照一致：缺映射的键报红、不现译）
+        e->ks_init = nk;
+        atomic_init(&e->ks, &e->ks_init);
+        if (!t || (g_ps_n + 1) * 2 > t->cap) {
+            uint64_t cap = t ? t->cap * 2 : 1024;
+            psnap_tab *n = calloc(1, sizeof *n + cap * sizeof n->slot[0]);
+            if (!n) die("NVN program snapshot table allocation failed");
+            n->cap = cap;
+            n->older = t;
+            if (t) for (uint64_t i = 0; i < t->cap; i++) {
+                psnap_ent *o = atomic_load_explicit(&t->slot[i].ent, memory_order_relaxed);
+                if (o) ps_place(n, o);
             }
-            ps_place(t, e);
-            if (++g_ps_n >= 1024 && !(g_ps_n & (g_ps_n - 1))) LOG("[nvn] program snapshot table: %llu serials (about %llu KB at %llu B/serial, grows with ProgramSetShaders calls, never evicted)", (unsigned long long)g_ps_n, (unsigned long long)(g_ps_n * (sizeof(psnap_ent) + 128) / 1024), (unsigned long long)(sizeof(psnap_ent) + 128));
+            atomic_store_explicit(&g_ps_tab, n, memory_order_release);
+            t = n;
+        }
+        ps_place(t, e);
+        if (++g_ps_n >= 1024 && !(g_ps_n & (g_ps_n - 1))) {
+            // 容量为条目数的两倍；旧表的总槽数小于当前表，另计按需分配的 pins 和补键版本。
+            size_t bytes_per_serial = sizeof(psnap_ent) + 4 * sizeof(psnap_slot);
+            LOG("[nvn] program snapshot table: %llu serials (about %llu KB for entries and tables at %zu B/serial, plus live pins and added key versions)",
+                (unsigned long long)g_ps_n, (unsigned long long)(g_ps_n * bytes_per_serial / 1024), bytes_per_serial);
         }
     }
     pthread_mutex_unlock(&g_ps_mu);
@@ -1169,11 +1219,21 @@ const prog_t *nvn_prog_snap_get(uint64_t serial, uint8_t keys[6][8], uint8_t *ok
 // SetShaders 换代 / program Finalize 时统一解 pin；同一 serial 的重复 Bind 去重。
 extern int s2a_source_pin_key(const uint8_t key[8], struct s2a_source_pin_ref *out) __attribute__((weak));
 extern int s2a_source_unpin_ref(const struct s2a_source_pin_ref *ref) __attribute__((weak));
+static struct nvn_program_pins g_ps_pins_released = {.released = 1};
+
+// 归属和引用都在锁内设置；首次 SetShaders 归属或 Bind 加 pin 才分配。
+static struct nvn_program_pins *prog_pin_state(psnap_ent *e) {
+    if (!e->pins) {
+        e->pins = calloc(1, sizeof *e->pins);
+        if (!e->pins) die("NVN program snapshot pin allocation failed");
+    }
+    return e->pins;
+}
 static void prog_pin_add(uint64_t serial, const void *owner, const struct s2a_source_pin_ref *ref) {
     int added = 0;
     pthread_mutex_lock(&g_ps_mu);
     psnap_ent *e = ps_find(atomic_load_explicit(&g_ps_tab, memory_order_relaxed), serial);
-    if (e) added = nvn_program_pins_add(&e->pins, owner, ref) == 1;
+    if (e) added = nvn_program_pins_add(prog_pin_state(e), owner, ref) == 1;
     pthread_mutex_unlock(&g_ps_mu);
     // 重复 / 已释放 / 没有 serial 条目：撤销刚拿到的 pin，保持计数平衡且不挂到已释放 serial。
     if (!added && s2a_source_unpin_ref) (void)s2a_source_unpin_ref(ref);
@@ -1183,7 +1243,7 @@ static void prog_pin_add(uint64_t serial, const void *owner, const struct s2a_so
 static void prog_pin_set_owner(uint64_t serial, const void *owner) {
     pthread_mutex_lock(&g_ps_mu);
     psnap_ent *e = ps_find(atomic_load_explicit(&g_ps_tab, memory_order_relaxed), serial);
-    if (e) nvn_program_pins_set_owner(&e->pins, owner);
+    if (e) nvn_program_pins_set_owner(prog_pin_state(e), owner);
     pthread_mutex_unlock(&g_ps_mu);
 }
 static void prog_pin_release(uint64_t serial, const void *owner) {
@@ -1191,7 +1251,13 @@ static void prog_pin_release(uint64_t serial, const void *owner) {
     int n = 0;
     pthread_mutex_lock(&g_ps_mu);
     psnap_ent *e = ps_find(atomic_load_explicit(&g_ps_tab, memory_order_relaxed), serial);
-    if (e) n = nvn_program_pins_release(&e->pins, owner, refs);
+    if (e && e->pins && e->pins != &g_ps_pins_released) {
+        n = nvn_program_pins_release(e->pins, owner, refs);
+        if (e->pins->released) {
+            free(e->pins);
+            e->pins = &g_ps_pins_released;
+        }
+    }
     pthread_mutex_unlock(&g_ps_mu);
     if (s2a_source_unpin_ref)
         for (int i = 0; i < n; i++) (void)s2a_source_unpin_ref(&refs[i]);
@@ -1281,8 +1347,9 @@ static void prog_source_pin(uint64_t serial, const void *owner, const uint8_t ke
     // host 侧先按 key 前缀去重：重复 Bind 不进入 source_store 的 g_mu，也不做全表扫描。
     pthread_mutex_lock(&g_ps_mu);
     psnap_ent *e = ps_find(atomic_load_explicit(&g_ps_tab, memory_order_relaxed), serial);
-    int have = e && nvn_program_pins_has_key(&e->pins, key);
-    int released = e && e->pins.released;
+    const struct nvn_program_pins *pins = e ? e->pins : NULL;
+    int have = pins && nvn_program_pins_has_key(pins, key);
+    int released = pins && pins->released;
     pthread_mutex_unlock(&g_ps_mu);
     if (have || released || !s2a_source_pin_key) return;
     struct s2a_source_pin_ref ref;
@@ -1300,7 +1367,7 @@ int s2a_hle_pk_save(FILE *f) {
     // 按序号的程序快照表随后：命令内存里的 OP_BIND_PROGRAM 只有序号，回放要靠它取程序内容
     pthread_mutex_lock(&g_ps_mu); psnap_tab *t = atomic_load_explicit(&g_ps_tab, memory_order_relaxed);
     fwrite(&g_ps_n, 8, 1, f);
-    if (t) for (uint64_t i = 0; i < t->cap; i++) { psnap_ent *e = atomic_load_explicit(&t->slot[i], memory_order_relaxed);
+    if (t) for (uint64_t i = 0; i < t->cap; i++) { psnap_ent *e = atomic_load_explicit(&t->slot[i].ent, memory_order_relaxed);
         if (e) { fwrite(&e->snap, sizeof e->snap, 1, f); fwrite(atomic_load_explicit(&e->ks, memory_order_relaxed), sizeof(prog_keys_t), 1, f); } }
     pthread_mutex_unlock(&g_ps_mu); return (int)n;
 }
@@ -2023,14 +2090,108 @@ static void shh_set(const uint8_t *h, uintptr_t st) { if (!h) return; uintptr_t 
 //   （同一块再被别的录制当开头用时覆盖；条目数以宿主块的开头位置数为上限）；g_shl：设备地址 → 此刻占着它的活录制句柄（录制死了就删）。
 //   长期列表 A 调用每帧在同一块内存里重录的 B：真机上 B 的句柄不变，A 跑的是此刻那块内存里的新内容；宿主每次重录换新句柄，靠这两张表从 A 记的旧句柄找到新录制
 static nvn_hmap g_shd = {.klen = 8}, g_shl = {.klen = 8};
+// g_shl 是真值。热 CALL 从一条缓存行取句柄，遇到淘汰或并发修改时走原锁路径。
+enum { SHL_CACHE_BITS = 11, SHL_CACHE_WAYS = 3 };
+struct shl_cache_set {
+    uint64_t seq, dev[SHL_CACHE_WAYS], live[SHL_CACHE_WAYS];
+    uint32_t rr, pad;
+};
+_Static_assert(sizeof(struct shl_cache_set) == 64, "one cache line per shl set");
+static _Alignas(64) struct shl_cache_set g_shl_cache[1u << SHL_CACHE_BITS];
+
+static inline unsigned shl_cache_index(uint64_t dev) {
+    return (unsigned)((dev * UINT64_C(0x9e3779b97f4a7c15)) >> (64 - SHL_CACHE_BITS));
+}
+
+static inline uint64_t shl_cache_get(uint64_t dev) {
+    const struct shl_cache_set *set = &g_shl_cache[shl_cache_index(dev)];
+    const uint64_t s = __atomic_load_n(&set->seq, __ATOMIC_ACQUIRE);
+    if (s & 1) return 0;
+    uint64_t live = 0;
+    for (unsigned w = 0; w < SHL_CACHE_WAYS; w++) {
+        if (__atomic_load_n(&set->dev[w], __ATOMIC_RELAXED) != dev) continue;
+        live = __atomic_load_n(&set->live[w], __ATOMIC_RELAXED);
+        break;
+    }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return __atomic_load_n(&set->seq, __ATOMIC_RELAXED) == s ? live : 0;
+}
+
+// g_sh_mu 串行化写者。任何读到本次写入的槽内容的读者都必须能看到奇数代号或更新的代号。
+static inline uint64_t shl_cache_write_begin(struct shl_cache_set *set) {
+    const uint64_t s = __atomic_load_n(&set->seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&set->seq, s + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    return s;
+}
+static inline void shl_cache_write_end(struct shl_cache_set *set, uint64_t s) {
+    __atomic_store_n(&set->seq, s + 2, __ATOMIC_RELEASE);
+}
+static inline void shl_cache_write_slot(struct shl_cache_set *set, unsigned w, uint64_t dev, uint64_t live) {
+    __atomic_store_n(&set->dev[w], dev, __ATOMIC_RELAXED);
+    __atomic_store_n(&set->live[w], live, __ATOMIC_RELAXED);
+}
+
+static void shl_cache_put_locked(uint64_t dev, uint64_t live) {
+    struct shl_cache_set *set = &g_shl_cache[shl_cache_index(dev)];
+    unsigned empty = SHL_CACHE_WAYS, w;
+    for (w = 0; w < SHL_CACHE_WAYS; w++) {
+        const uint64_t k = __atomic_load_n(&set->dev[w], __ATOMIC_RELAXED);
+        if (k == dev) {
+            if (__atomic_load_n(&set->live[w], __ATOMIC_RELAXED) == live) return;
+            break;
+        }
+        if (!k && empty == SHL_CACHE_WAYS) empty = w;
+    }
+    if (w == SHL_CACHE_WAYS) {
+        w = empty;
+        if (w == SHL_CACHE_WAYS) {
+            w = set->rr;
+            set->rr = (w + 1) % SHL_CACHE_WAYS;
+        }
+    }
+    const uint64_t s = shl_cache_write_begin(set);
+    shl_cache_write_slot(set, w, dev, live);
+    shl_cache_write_end(set, s);
+}
+
+static void shl_cache_del_locked(uint64_t dev) {
+    struct shl_cache_set *set = &g_shl_cache[shl_cache_index(dev)];
+    for (unsigned w = 0; w < SHL_CACHE_WAYS; w++) {
+        if (__atomic_load_n(&set->dev[w], __ATOMIC_RELAXED) != dev) continue;
+        const uint64_t s = shl_cache_write_begin(set);
+        shl_cache_write_slot(set, w, 0, 0);
+        shl_cache_write_end(set, s);
+        return;
+    }
+}
+
+static void shl_cache_clear_locked(void) {
+    for (unsigned i = 0; i < (1u << SHL_CACHE_BITS); i++) {
+        struct shl_cache_set *set = &g_shl_cache[i];
+        const uint64_t s = shl_cache_write_begin(set);
+        for (unsigned w = 0; w < SHL_CACHE_WAYS; w++) shl_cache_write_slot(set, w, 0, 0);
+        set->rr = 0;
+        shl_cache_write_end(set, s);
+    }
+}
+
+#ifdef S2A_SHL_CACHE_TEST
+static uint64_t g_shl_test_slow;
+#endif
 static void shd_end(const srec *r) {   // g_sh_mu held
     if (!r->dev0 || !r->begin) return;
     uintptr_t k = (uintptr_t)r->begin, d = r->dev0;
     nvn_hm_put(&g_shd, &k, (void *)d); nvn_hm_put(&g_shl, &d, (void *)k);
+    shl_cache_put_locked(d, k);
 }
 static void shd_kill(const srec *r) {   // g_sh_mu held：只删仍指向这条录制的项（同地址已有更新的录制就不动）
     if (!r->dev0 || !r->begin) return;
-    uintptr_t d = r->dev0; if ((uintptr_t)nvn_hm_get(&g_shl, &d) == (uintptr_t)r->begin) nvn_hm_del(&g_shl, &d);
+    uintptr_t d = r->dev0;
+    if ((uintptr_t)nvn_hm_get(&g_shl, &d) == (uintptr_t)r->begin) {
+        nvn_hm_del(&g_shl, &d);
+        shl_cache_del_locked(d);
+    }
 }
 static srec *g_sh_qhead, *g_sh_qtail; static uint64_t g_sh_qbytes;
 static uint64_t g_sh_nlive, g_sh_live_bytes, g_sh_unanchored;
@@ -2163,9 +2324,14 @@ int nvn_cmd_call_resolve_rec(const void *a, uint32_t size, uint64_t *to) {
     if (size >= 24) memcpy(&dev, (const uint8_t *)a + 8, 8);
     if (!dev) return nvn_cmd_call_resolve(h, to);
     uintptr_t k = (uintptr_t)h, d = (uintptr_t)dev; int r;
+    uintptr_t live = (uintptr_t)shl_cache_get(d);
+    if (live) { *to = live; return live == k ? 0 : 2; }
+#ifdef S2A_SHL_CACHE_TEST
+    __atomic_fetch_add(&g_shl_test_slow, 1, __ATOMIC_RELAXED);
+#endif
     pthread_mutex_lock(&g_sh_mu);
-    uintptr_t live = (uintptr_t)nvn_hm_get(&g_shl, &d);
-    if (live) { *to = live; r = live == k ? 0 : 2; }
+    live = (uintptr_t)nvn_hm_get(&g_shl, &d);
+    if (live) { shl_cache_put_locked(d, live); *to = live; r = live == k ? 0 : 2; }
     else { uintptr_t st = (uintptr_t)nvn_hm_get(&g_shh, &k), hd = (uintptr_t)nvn_hm_get(&g_shd, &k); r = st == 2 && hd == d ? 1 : -1; }
     pthread_mutex_unlock(&g_sh_mu);
     return r;
@@ -2178,6 +2344,7 @@ static void cmdshadow_pool_gone(const uint8_t *mem, size_t n) {
 }
 static void sh_shutdown(void) {   // session end: every recording and chunk goes
     pthread_mutex_lock(&g_sh_mu);
+    shl_cache_clear_locked();   // 先让无锁快查失效，再撤掉它可能返回的宿主块。
     for (srec *r = g_sh_all.next, *nx; r != &g_sh_all; r = nx) { nx = r->next; free(r->nodes); if (r->iv != r->ivs) free(r->iv); free(r); }
     for (srec *r = g_sh_qhead, *nx; r; r = nx) { nx = r->next; if (r->iv != r->ivs) free(r->iv); free(r); }
     for (int i = 0; i < g_sh_nchunk; i++) sh_chunk_unmap(g_sh_chunk[i].mem);
@@ -2188,6 +2355,28 @@ static void sh_shutdown(void) {   // session end: every recording and chunk goes
     g_sh_all.next = g_sh_all.prev = &g_sh_all; g_sh_qhead = g_sh_qtail = NULL; g_sh_qbytes = g_sh_nlive = g_sh_live_bytes = g_sh_unanchored = 0; free(g_sh_it); g_sh_it = NULL; g_sh_itcap = g_sh_itn = 0; g_sh_shared_n = 0;
     pthread_mutex_unlock(&g_sh_mu);
 }
+#ifdef S2A_SHL_CACHE_TEST
+unsigned s2a_hle_test_shl_index(uint64_t dev) { return shl_cache_index(dev); }
+unsigned s2a_hle_test_shl_matches(uint64_t dev) {
+    const struct shl_cache_set *set = &g_shl_cache[shl_cache_index(dev)];
+    unsigned n = 0;
+    pthread_mutex_lock(&g_sh_mu);
+    for (unsigned w = 0; w < SHL_CACHE_WAYS; w++)
+        n += __atomic_load_n(&set->dev[w], __ATOMIC_RELAXED) == dev;
+    pthread_mutex_unlock(&g_sh_mu);
+    return n;
+}
+uint64_t s2a_hle_test_shl_slow(void) { return __atomic_load_n(&g_shl_test_slow, __ATOMIC_RELAXED); }
+void s2a_hle_test_shl_record(uint64_t dev, uint64_t handle, int end) {
+    const srec r = {.dev0 = (uintptr_t)dev, .begin = (uint8_t *)(uintptr_t)handle};
+    pthread_mutex_lock(&g_sh_mu);
+    shh_set(r.begin, end ? 1 : 2);
+    if (end) shd_end(&r); else shd_kill(&r);
+    pthread_mutex_unlock(&g_sh_mu);
+}
+void s2a_hle_test_shl_shutdown(void) { sh_shutdown(); }
+#endif
+
 // The open recording leaves the command buffer's current window: note the device bytes it took there. In a host-lent window it took none of the game's memory; it hangs off
 // the byte where the game's memory ran out (vanc) and dies with whatever overwrites that byte
 static void sh_piece(cmd_t *o) {
@@ -6418,6 +6607,7 @@ int hle_snap_restore(FILE *f) {
     e |= hs_r(f, &g_snap_nft, 8); g_snap_ft_ser = malloc(8 * (g_snap_nft ? g_snap_nft : 1)); e |= hs_r(f, g_snap_ft_ser, 8 * g_snap_nft);
     if (e) return -1;
     pthread_mutex_lock(&g_sh_mu);
+    shl_cache_clear_locked();   // 先让无锁快查失效，再重映射命令块、重建录制（同 sh_shutdown）：读到旧条目的 CALL 不会跳进正被改写的块
     int nch; e |= hs_r(f, g_sh_free, sizeof g_sh_free) | hs_r(f, &nch, 4);
     if (!e && nch > g_sh_cchunk) { g_sh_chunk = realloc(g_sh_chunk, sizeof *g_sh_chunk * (size_t)nch); g_sh_cchunk = nch; }
     e |= e ? -1 : hs_r(f, g_sh_chunk, sizeof *g_sh_chunk * (size_t)nch); g_sh_nchunk = nch;
@@ -6447,6 +6637,7 @@ int hle_snap_restore(FILE *f) {
         else if (r->niv) { sh_index(r); nidx++; }
     }
     int a = e ? -1 : hs_hm_load(f, &g_shh), b = e ? -1 : hs_hm_load(f, &g_shd), c = e ? -1 : hs_hm_load(f, &g_shl);
+    shl_cache_clear_locked();   // 句柄表可能已部分载入，即使读取失败也作废派生表。
     pthread_mutex_unlock(&g_sh_mu);
     LOG("%s即时存档恢复：hle 层 贴图池 %d / 采样器池 %d、帧号 %llu、录制 %u 条（录制中 %u、重建索引 %u）、句柄表 %d/%d/%d", e || a < 0 || b < 0 || c < 0 ? "【红】" : "",
         nt, ns, (unsigned long long)g_frame, nr, nopen, nidx, a, b, c);

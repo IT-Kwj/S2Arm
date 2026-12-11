@@ -83,6 +83,8 @@ static tex_t TX[6], RT[2]; static samp_par SP[3]; static uint64_t g_base; static
 static void tex_fill(int k) { memset(TX[k].mem, (int)(0x10 + k + g_tx_gen++), 64); }
 static pool_t g_tpp;
 static void mk_texs(void) { g_tpp = g_tp; g_tpp.mem = g_pmem; g_tpp.size = sizeof g_pmem; for (int k = 0; k < 6; k++) { TX[k] = mk_tex((uint64_t)(400 + k), 0x20000 + 0x4000 * k, NVN_FORMAT_RGBA8, 8, 8, 1, 0); TX[k].pool = &g_tpp; TX[k].off = 6 * PG + k * 1024; TX[k].mem = g_pmem + TX[k].off; memset(TX[k].mem, 0x10 + k, 256); if (k & 1) nvn_be_tex_cpu_written(&TX[k]); nvn_be_tex_init(&TX[k]); nvn_be_reg_tex(7 + k, &TX[k], NULL); } for (int i = 0; i < 3; i++) { memset(&SP[i], 0, sizeof SP[i]); SP[i].ws = (uint32_t)(i + 1); nvn_be_reg_samp(3 + i, &SP[i]); } RT[0] = mk_tex(301, 0x100000, NVN_FORMAT_RGBA8, 64, 36, 1, 0); RT[1] = mk_tex(302, 0x140000, NVN_FORMAT_RGBA8, 32, 32, 1, 0); }
+// 换底 / 跟踪不可靠 / 跟踪区间撤掉恢复这三类事件同真实现 nvn_dirty.c 的 log_inval_begin/end：序号先推、事件做完再发布，
+//   否则替身里这些事件不推序号，按序号跳过日志的快路会沿用作废前的「干净」结论，逐笔对拍报出真实现不会有的差异。
 static uint64_t g_lser, g_lpub; static int g_lpend = -1;   // 开始追加 / 发布完的日志事件数（真实现：缺页时先于推代际变）；g_lpend：正写到一半的那页（-1 = 没有）
 uint64_t nvn_dirty_log_serial(int *settled) { if (settled) *settled = g_lpub == g_lser; return g_lser; }
 static void page_dirty(uint32_t k) { g_lser++; g_lpub++; g_pg_gen[k % NPG] = ++g_dirty_now; memset(g_pmem + (k % NPG) * PG + 300, (int)(rnd() & 0xff), 16); }
@@ -98,15 +100,19 @@ static void event(void) {
 
     case 5: { const int k = (int)(rnd() % 6); nvn_be_reg_tex(7 + (int)(rnd() % 6), &TX[k], NULL); break; }        // 重登记
     case 6: { const int k = (int)(rnd() % 3); SP[k].ws = rnd() % 5; nvn_be_reg_samp(3 + (int)(rnd() % 3), &SP[k]); break; }
-    case 7: g_dirty_map++; g_pg_gen[rnd() % NPG] = g_dirty_now + 1; break;       // 映射代号（换底：页代号推了、全局写代号没动）
+    case 7: { const uint32_t k = rnd(); const int ser = !(k >> 8 & 1);   // 只抽一次随机数：事件流与改前逐个相同（逐笔对拍的射程不变），半支由同一个数的第 8 位定（NPG = 8 只用低 3 位）
+              if (ser) g_lser++; g_dirty_map++; g_pg_gen[k % NPG] = g_dirty_now + 1; if (ser) g_lpub++; break; }   // 映射代号：ser = 原地换底（页代号推了、全局写代号没动，整段在日志作废括号里）；
+              //   !ser = 长度变的换底后半段（真实现 replace_range：remove_range 推完序号 → 无别名的 add_range 不推 → 才推映射代号），两笔之间只有映射代号变
     case 8: { const int k = (int)(rnd() % 6); nvn_be_tex_release(&TX[k]); TX[k].serial += 100; nvn_be_tex_init(&TX[k]); nvn_be_reg_tex(7 + k, &TX[k], NULL); break; }   // 释放再建
     case 9: rp_tex_mark_gpu_written(&TX[rnd() % 6]); break;
-    case 10: g_block_unreliable = (int)(rnd() % 8 == 0); break;
+    case 10: { const uint32_t k = rnd(); const int ser = !(k >> 8 & 1);   // 同 case 7 只抽一次
+               if (ser) g_lser++; g_block_unreliable = (int)(k % 8 == 0); if (ser) g_lpub++; break; }   // ser = tracking_mark_unreliable / 恢复（在日志作废括号里）；
+               //   !ser = 局部解防 ENOMEM 重试（真实现 g_local_fault_unprotects 进出不走日志作废括号）：只有「跟踪可靠」变
     case 12: { const uint32_t p = rnd() % 5; memset(g_pmem + p * PG + 40, (int)(rnd() & 0xff), 8); rp_write_note(g_base + p * PG + 40, 8); break; }   // 回放自己改游戏内存（三条按序写）
     case 13: { const uint32_t p = rnd() % 6; if (g_pm_unarmed[p]) { memset(g_pmem + p * PG + 200, (int)(rnd() & 0xff), 8); g_pm_unarmed[p] = rnd() & 1; } else { page_dirty(p); g_pm_unarmed[p] = 1; } break; }   // 加保护没落地：写不进日志、也不推代号，只靠「每次都重传」
     case 16: { const uint32_t p = rnd() % 6; g_lser++; g_lpub++; g_pg_gen[p] = g_dirty_now + 1; memset(g_pmem + p * PG + 500, (int)(rnd() & 0xff), 8); break; }   // 缺页的空窗：日志已追加、页已可写，全局写代号还没推（下一次写跟踪事件才推）
     case 17: if (g_lpend < 0) { g_lpend = (int)(rnd() % 6); g_lser++; } break;   // 日志事件写到一半：开始数已加、读者还看不见（游标停在它前面）
-    case 14: if (rnd() % 6 == 0) { g_pg_tracked = !g_pg_tracked && g_pg_was; g_dirty_map++; } break;     // 跟踪区间撤掉 / 恢复（映射代号随之变）：撤掉期间受跟踪的池取不到页代号，逐页路每次都整段传
+    case 14: if (rnd() % 6 == 0) { g_lser++; g_pg_tracked = !g_pg_tracked && g_pg_was; g_dirty_map++; g_lpub++; } break;     // 跟踪区间撤掉 / 恢复（映射代号随之变）：撤掉期间受跟踪的池取不到页代号，逐页路每次都整段传
     default: rp_buf_alias_set(0x7000000000ull + (rnd() % 3) * 0x10000, 0x8000, rnd() & 1 ? g_base : 0); break;
     }
 }

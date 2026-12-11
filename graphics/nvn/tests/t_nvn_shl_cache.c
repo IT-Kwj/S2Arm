@@ -1,0 +1,209 @@
+// g_shl 无锁快查表（hle_nvn.c shl_cache_*，#2947）：本测试链的是带 -DS2A_SHL_CACHE_TEST 另编的 hle_nvn.c（runtime/tests/mk/nvn_shl_cache.mk），
+//   测试钩子 s2a_hle_test_shl_* 只在那份对象里有，生产库不带。
+//   ① 活录制命中返回 0，热查 1 万次不走锁 + 大表；② 同地址重录返回 2 且指向新录制，旧录制死亡不删新录制；③ 覆盖删除后返回 1、宿主句柄复用返回 -1；
+//   ④ 关会话清表；⑤ 同组 5 键只驻留 3 路、被淘汰的键慢路回填一次、之后同键 50 次更新不重复；⑥ 快照重装后热键作废、按恢复后的大表回填；
+//   ⑦ 4 读者 × 16000 写轮（录制 / 覆写 / 删除 / 清空并发）：0 撕裂、0 陈旧（期望值按每轮写入的句柄公式算，不跑被测实现）
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+extern int nvn_cmd_call_resolve_rec(const void *, uint32_t, uint64_t *);
+extern unsigned s2a_hle_test_shl_index(uint64_t dev);
+extern unsigned s2a_hle_test_shl_matches(uint64_t dev);
+extern uint64_t s2a_hle_test_shl_slow(void);
+extern void s2a_hle_test_shl_record(uint64_t dev, uint64_t handle, int end);
+extern void s2a_hle_test_shl_shutdown(void);
+extern int hle_snap_save(FILE *);
+extern int hle_snap_restore(FILE *);
+extern int hle_snap_ft_restore(const void *(*lookup)(uint64_t));
+
+static unsigned checks;
+static const char *phase;
+#define CHECK(expr) do { checks++; if (!(expr)) { \
+    fprintf(stderr, "✗ t_nvn_shl_cache [%s] %s:%d：%s\n", phase, __FILE__, __LINE__, #expr); exit(1); \
+} } while (0)
+
+static int call_lookup(uint64_t handle, uint64_t dev, uint64_t *to) {
+    const uint64_t args[2] = {handle, dev};
+    return nvn_cmd_call_resolve_rec(args, 24, to);
+}
+
+static void call_expect(uint64_t handle, uint64_t dev, int rc, uint64_t target) {
+    uint64_t to;
+    const int got = call_lookup(handle, dev, &to);
+    CHECK(got == rc && to == target);
+}
+
+enum { CACHE_TEST_WAYS = 3, CACHE_TEST_KEYS = 5 };
+static void colliding_devs(uint64_t dev[CACHE_TEST_KEYS]) {
+    dev[0] = 0x10000;
+    const unsigned index = s2a_hle_test_shl_index(dev[0]);
+    unsigned n = 1;
+    for (uint64_t d = dev[0] + 8; d < 0x1000000 && n < CACHE_TEST_KEYS; d += 8)
+        if (s2a_hle_test_shl_index(d) == index) dev[n++] = d;
+    CHECK(n == CACHE_TEST_KEYS);
+}
+
+static void call_cache_lifetime(const uint64_t dev[CACHE_TEST_KEYS]) {
+    const uint64_t a = 0x12340, b = 0x32160;
+    uint64_t slow;
+    phase = "活录制命中 0，热查不走大表";
+    s2a_hle_test_shl_record(dev[0], a, 1);
+    slow = s2a_hle_test_shl_slow();
+    for (unsigned i = 0; i < 10000; i++) call_expect(a, dev[0], 0, a);
+    printf("热查 10000 次，慢查 %llu 次\n", (unsigned long long)(s2a_hle_test_shl_slow() - slow));
+    CHECK(s2a_hle_test_shl_slow() == slow);
+
+    phase = "覆写更新 2，旧录制死亡不删新录制";
+    s2a_hle_test_shl_record(dev[0], b, 1);
+    call_expect(a, dev[0], 2, b);
+    CHECK(s2a_hle_test_shl_matches(dev[0]) == 1);
+    s2a_hle_test_shl_record(dev[0], a, 0);
+    call_expect(a, dev[0], 2, b);
+
+    phase = "覆盖删除后隔离 1，宿主句柄复用 -1";
+    s2a_hle_test_shl_record(dev[0], b, 0);
+    call_expect(b, dev[0], 1, b);
+    CHECK(s2a_hle_test_shl_matches(dev[0]) == 0);
+    s2a_hle_test_shl_record(dev[1], b, 1);
+    call_expect(b, dev[0], -1, b);
+    call_expect(b, dev[1], 0, b);
+
+    phase = "关闭清缓存";
+    s2a_hle_test_shl_shutdown();
+    call_expect(b, dev[1], -1, b);
+    CHECK(s2a_hle_test_shl_matches(dev[1]) == 0);
+}
+
+static void call_cache_collisions(const uint64_t dev[CACHE_TEST_KEYS]) {
+    phase = "同组淘汰、慢路回填、同键原地更新";
+    for (unsigned i = 0; i < CACHE_TEST_KEYS; i++) s2a_hle_test_shl_record(dev[i], 0x20000 + 8 * i, 1);
+    unsigned cached = 0;
+    int evicted = -1;
+    for (unsigned i = 0; i < CACHE_TEST_KEYS; i++) {
+        const unsigned matches = s2a_hle_test_shl_matches(dev[i]);
+        CHECK(matches <= 1);
+        cached += matches;
+        if (!matches) evicted = (int)i;
+    }
+    CHECK(cached == CACHE_TEST_WAYS && evicted >= 0);
+    const uint64_t d = dev[evicted], h = 0x20000 + 8 * evicted;
+    const uint64_t slow = s2a_hle_test_shl_slow();
+    call_expect(h, d, 0, h);
+    CHECK(s2a_hle_test_shl_slow() == slow + 1 && s2a_hle_test_shl_matches(d) == 1);
+    for (unsigned i = 0; i < 50; i++) {
+        const uint64_t next = 0x30000 + 8 * i;
+        s2a_hle_test_shl_record(d, next, 1);
+        call_expect(h, d, 2, next);
+        CHECK(s2a_hle_test_shl_matches(d) == 1);
+    }
+    CHECK(s2a_hle_test_shl_slow() == slow + 1);
+    printf("同组 %u 键，驻留 %u，回填后 50 次更新无重复\n", CACHE_TEST_KEYS, cached);
+    s2a_hle_test_shl_shutdown();
+}
+
+static void call_cache_snapshot(uint64_t dev) {
+    phase = "快照重装清热键，按恢复后的大表回填";
+    const uint64_t before = 0x44440, after = 0x55550;
+    FILE *f = tmpfile();
+    CHECK(f != NULL);
+    s2a_hle_test_shl_record(dev, before, 1);
+    CHECK(hle_snap_save(f) == 0);
+    s2a_hle_test_shl_record(dev, after, 1);
+    call_expect(before, dev, 2, after);
+    rewind(f);
+    CHECK(hle_snap_restore(f) == 0);
+    CHECK(fclose(f) == 0);
+    CHECK(hle_snap_ft_restore(NULL) == 0);   // 夹具没有 CPU 后填纹理。
+    CHECK(s2a_hle_test_shl_matches(dev) == 0);
+    const uint64_t slow = s2a_hle_test_shl_slow();
+    call_expect(before, dev, 0, before);
+    call_expect(before, dev, 0, before);
+    CHECK(s2a_hle_test_shl_slow() == slow + 1);
+    s2a_hle_test_shl_shutdown();
+}
+
+enum { READERS = 4, WRITES = 16000, CLEAR_PERIOD = 17 };
+struct cache_race {
+    const uint64_t *dev;
+    _Atomic uint64_t step;
+    _Atomic unsigned ready;
+    _Atomic int stop;
+};
+struct cache_reader {
+    struct cache_race *race;
+    unsigned lane;
+    uint64_t stable, overlap, torn, stale;
+};
+static uint64_t race_handle(uint64_t round, unsigned lane) {
+    return (round << 16) | ((lane + 1u) << 3);
+}
+static void *call_cache_reader(void *arg) {
+    struct cache_reader *r = arg;
+    struct cache_race *race = r->race;
+    const uint64_t dev = race->dev[r->lane], missing = 1;
+    atomic_fetch_add(&race->ready, 1);
+    while (!atomic_load(&race->stop)) {
+        const uint64_t first = atomic_load(&race->step);
+        uint64_t target;
+        const int rc = call_lookup(missing, dev, &target);
+        const uint64_t last = atomic_load(&race->step);
+        if (!((rc == -1 && target == missing) ||
+              (rc == 2 && (target & 0xffff) == (race_handle(0, r->lane) & 0xffff) &&
+               (target >> 16) > 0 && (target >> 16) <= WRITES))) r->torn++;
+        if (first != last || (first & 1)) { r->overlap++; continue; }
+        r->stable++;
+        const uint64_t round = first / 2;
+        const int live = round % CLEAR_PERIOD && round % READERS != r->lane;
+        if (live ? rc != 2 || target != race_handle(round, r->lane) : rc != -1 || target != missing) r->stale++;
+    }
+    return NULL;
+}
+static void call_cache_stress(const uint64_t dev[CACHE_TEST_KEYS]) {
+    phase = "并发录制、覆写、删除、清空";
+    struct cache_race race = {.dev = dev};
+    struct cache_reader r[READERS];
+    pthread_t threads[READERS];
+    for (unsigned i = 0; i < READERS; i++) {
+        r[i] = (struct cache_reader){.race = &race, .lane = i};
+        CHECK(pthread_create(&threads[i], NULL, call_cache_reader, &r[i]) == 0);
+    }
+    while (atomic_load(&race.ready) != READERS) sched_yield();
+    for (uint64_t round = 1; round <= WRITES; round++) {
+        atomic_store(&race.step, round * 2 - 1);
+        if (round % CLEAR_PERIOD) {
+            for (unsigned i = 0; i < READERS; i++) s2a_hle_test_shl_record(dev[i], race_handle(round, i), 1);
+            const unsigned gone = round % READERS;
+            s2a_hle_test_shl_record(dev[gone], race_handle(round, gone), 0);
+        } else s2a_hle_test_shl_shutdown();
+        atomic_store(&race.step, round * 2);
+        if (!(round & 31)) sched_yield();
+    }
+    atomic_store(&race.stop, 1);
+    uint64_t stable = 0, overlap = 0, torn = 0, stale = 0;
+    for (unsigned i = 0; i < READERS; i++) {
+        CHECK(pthread_join(threads[i], NULL) == 0);
+        CHECK(r[i].stable && r[i].overlap);
+        stable += r[i].stable; overlap += r[i].overlap; torn += r[i].torn; stale += r[i].stale;
+    }
+    printf("并发 %u 轮 / %u 读者：稳定 %llu、跨写 %llu、撕裂 %llu、陈旧 %llu\n", WRITES, READERS,
+           (unsigned long long)stable, (unsigned long long)overlap,
+           (unsigned long long)torn, (unsigned long long)stale);
+    CHECK(torn == 0 && stale == 0);
+    s2a_hle_test_shl_shutdown();
+}
+
+int main(void) {
+    uint64_t dev[CACHE_TEST_KEYS];
+    phase = "同组地址夹具";
+    colliding_devs(dev);
+    call_cache_lifetime(dev);
+    call_cache_collisions(dev);
+    call_cache_snapshot(dev[0]);
+    call_cache_stress(dev);
+    printf("✓ t_nvn_shl_cache：%u 项，0 不符\n", checks);
+    return 0;
+}
