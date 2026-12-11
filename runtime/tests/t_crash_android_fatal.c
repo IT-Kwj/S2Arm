@@ -28,11 +28,13 @@
 #include <unistd.h>
 
 static int bad, n;
-static uint64_t g_wild_blk[8] __attribute__((aligned(64))) = {0x5eed000000000001ull, 0x5eed000000000002ull, 0x5eed000000000003ull, 0x5eed000000000004ull,
-                                                          0x5eed000000000005ull, 0x5eed000000000006ull, 0x5eed000000000007ull, 0x5eed000000000008ull};   // ㉙
 static uint64_t t_rr_mod_addr;   // ㉘：假装这个地址在游戏模块里
 static int t_rr_in_mod(uint64_t a) { return a == t_rr_mod_addr; }
+#if defined(__aarch64__)   // 下面两个只给 ㉘㉙ 用，那两组用例只在 aarch64 编（x1 / x2 寄存器与 ucontext 布局）：别的架构不定义，免 -Werror 未用定义
+static uint64_t g_wild_blk[8] __attribute__((aligned(64))) = {0x5eed000000000001ull, 0x5eed000000000002ull, 0x5eed000000000003ull, 0x5eed000000000004ull,
+                                                          0x5eed000000000005ull, 0x5eed000000000006ull, 0x5eed000000000007ull, 0x5eed000000000008ull};   // ㉙
 static int t_rr_any_pc(uint64_t a) { (void)a; return 1; }   // ㉘㉙：把现场 pc 当成游戏代码
+#endif
 static void eq(const char *what, long long want, long long got) {
     n++;
     if (want != got) { printf("✗ %s：期望 %lld → 真结果 %lld\n", what, want, got); bad++; }

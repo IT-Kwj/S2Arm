@@ -657,7 +657,7 @@ static size_t s2a_android_reg_raw(char *out, size_t cap, const void *context) {
     for (int i = 0; i < 29; ++i) x[i] = u->uc_mcontext.regs[i];
     sp = u->uc_mcontext.sp; pc = u->uc_mcontext.pc;
 #else
-    (void)u; (void)x; (void)sp; (void)pc; (void)out; (void)cap; return 0;
+    (void)u; (void)x; (void)sp; (void)pc; (void)out; (void)cap; (void)s2a_fatal_guest_pc; return 0;   // 非 aarch64：没有 x0–x28 现场，不打；s2a_fatal_guest_pc 只在下面 aarch64 读（crash.c 照常赋值）
 #endif
 #if defined(__aarch64__)
     if (!s2a_fatal_guest_pc || !s2a_fatal_guest_pc(pc)) return 0;
