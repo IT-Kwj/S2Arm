@@ -3214,7 +3214,9 @@ static nvn_gpu_view view_by_id_decl(int id, uint8_t dtt, uint8_t dcls, int elem,
             }
             snprintf(m, sizeof m, "贴图类型不符：着色器声明目标 %d，贴图是 %d（%ux%ux%u，贴图号 %d；%s）：按 iOS / Ryujinx 绑声明类型的零贴图", want, have,
                      (unsigned)t.d.width, (unsigned)t.d.height, (unsigned)t.d.depth, id, at);
-            nvn_plat_log(NVN_PLAT_LOG_WARN, "tex", m);
+            // 红行：玩家包只有红行进宿主日志（plat_nvn.c nvn_plat_log），这行原是黄行，玩家诊断里只剩计数、看不到是哪种组合（D-GGPT 4 局都缺）。
+            //   每种组合只打一次（mismatch_pair_new），不刷屏
+            nvn_plat_log(NVN_PLAT_LOG_RED, "tex", m);
         }
         nvn_gpu_view z = decl_zero(dtt, dcls, c);
         return z ? z : rp_view_by_id(id, c, t_out);
