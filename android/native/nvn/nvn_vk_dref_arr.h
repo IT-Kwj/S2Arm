@@ -14,7 +14,10 @@
 // Replacement (same result id %r):
 //   size = ivec2(OpImageQuerySizeLod(OpImage(%si), 0).xy)
 //   f    = fract(%coord.xy * size - 0.5)                 ; the linear-filter weights of the 2x2 footprint
-//   g    = OpImageDrefGather(%si, %coord, %dref)         ; the four compare results of that same footprint
+//   g    = OpImageDrefGather(%si, %coord.xyz, %dref)     ; the four compare results of that same footprint
+//          The coordinate is cut to exactly (u, v, layer): with the original vec4 (reference in .w) the Adreno 830 driver
+//          (E031.47.18.50) gathered the wrong texels (2714 / 4096 samples off by up to 1.0 against a CPU reference),
+//          although SPIR-V allows trailing unused components; with 3 components it matched (0 / 4096).
 //   %r   = mix(mix(g.w, g.z, f.x), mix(g.x, g.y, f.x), f.y)
 // The comparison function, address modes / border, and the 2x2 footprint stay in the sampler and the hardware, as before.
 // Equal to the original for a sampler with magFilter LINEAR at level 0 (within the device's subTexelPrecisionBits).
@@ -60,7 +63,7 @@ static int nvk_da_target(const uint32_t *w, const uint32_t *off, const uint32_t 
 struct nvk_da_scan {
     uint32_t *off;   // word offset of the instruction defining each id (types, constants, and function-body values)
     uint32_t *ty;    // result type of each value id
-    uint32_t bound, glsl, cap_query, f32, i32, v2f, v4f, v2i, v3i, half, izero, first_fn, memmodel;
+    uint32_t bound, glsl, cap_query, f32, i32, v2f, v3f, v4f, v2i, v3i, half, izero, first_fn, memmodel;
 };
 // 0: malformed or nothing to do (no memory model / function / float32); the arrays are freed by nvk_da_scan_free either way.
 static int nvk_da_scan_init(struct nvk_da_scan *S, const uint32_t *w, uint32_t nw) {
@@ -91,6 +94,7 @@ static int nvk_da_scan_init(struct nvk_da_scan *S, const uint32_t *w, uint32_t n
         const uint32_t wc = w[p] >> 16, op = w[p] & 65535; const uint32_t *a = w + p + 1;
         if (op == 23 && wc == 4) {
             if (a[1] == f32 && a[2] == 2) S->v2f = a[0];
+            if (a[1] == f32 && a[2] == 3) S->v3f = a[0];
             if (a[1] == f32 && a[2] == 4) S->v4f = a[0];
             if (i32 && a[1] == i32 && a[2] == 2) S->v2i = a[0];
             if (i32 && a[1] == i32 && a[2] == 3) S->v3i = a[0];
@@ -112,7 +116,7 @@ static uint32_t *nvn_vk_dref_arr(const uint32_t *w, uint32_t nw, uint32_t *onw, 
     if (!nvk_da_scan_init(&S, w, nw)) goto unchanged;
     const uint32_t bound = S.bound, *off = S.off, *ty = S.ty, f32 = S.f32, first_fn = S.first_fn, memmodel = S.memmodel;
     const uint32_t cap_query = S.cap_query;
-    uint32_t glsl = S.glsl, i32 = S.i32, v2f = S.v2f, v4f = S.v4f, v2i = S.v2i, v3i = S.v3i, half = S.half, izero = S.izero, half2 = 0;
+    uint32_t glsl = S.glsl, i32 = S.i32, v2f = S.v2f, v3f = S.v3f, v4f = S.v4f, v2i = S.v2i, v3i = S.v3i, half = S.half, izero = S.izero, half2 = 0;
     // targets
     for (uint32_t p = first_fn; p < nw; p += w[p] >> 16) {
         const uint32_t wc = w[p] >> 16, op = w[p] & 65535; const uint32_t *a = w + p + 1;
@@ -128,6 +132,7 @@ static uint32_t *nvn_vk_dref_arr(const uint32_t *w, uint32_t nw, uint32_t *onw, 
                              for (unsigned k_ = 1; k_ < sizeof t_ / sizeof t_[0]; ++k_) decl[nd++] = t_[k_]; } while (0)
         if (!i32) { i32 = next++; DA_EMIT(4, 21, i32, 32, 1); }
         if (!v2f) { v2f = next++; DA_EMIT(4, 23, v2f, f32, 2); }
+        if (!v3f) { v3f = next++; DA_EMIT(4, 23, v3f, f32, 3); }
         if (!v4f) { v4f = next++; DA_EMIT(4, 23, v4f, f32, 4); }
         if (!v2i) { v2i = next++; DA_EMIT(4, 23, v2i, i32, 2); }
         if (!v3i) { v3i = next++; DA_EMIT(4, 23, v3i, i32, 3); }
@@ -137,7 +142,7 @@ static uint32_t *nvn_vk_dref_arr(const uint32_t *w, uint32_t nw, uint32_t *onw, 
 #undef DA_EMIT
         const uint32_t new_glsl = glsl ? 0 : next++;
         if (!glsl) glsl = new_glsl;
-        const uint32_t per = 17;   // new ids per site
+        const uint32_t per = 18;   // new ids per site
         const uint64_t grow = (uint64_t)!cap_query * 2 + (new_glsl ? 6 : 0) + nd + (uint64_t)ntarget * 120;
         if ((uint64_t)next + (uint64_t)ntarget * per >= (1u << 22) || nw + grow > (1u << 26)) goto unchanged;
         out = malloc((nw + grow) * sizeof *out);
@@ -161,7 +166,7 @@ static uint32_t *nvn_vk_dref_arr(const uint32_t *w, uint32_t nw, uint32_t *onw, 
                     const uint32_t it = w[off[ty[si]] + 2];   // image type (nvk_da_target checked the chain)
                     const uint32_t img = next++, sz = next++, szxy = next++, szf = next++, cxy = next++, uv = next++, uvm = next++,
                                    fr = next++, g = next++, fx = next++, fy = next++, gx = next++, gy = next++, gz = next++,
-                                   gw = next++, top = next++, bot = next++;
+                                   gw = next++, top = next++, bot = next++, c3 = next++;
                     const uint32_t seq[] = {
                         4u << 16 | 100, it, img, si,                       // OpImage
                         5u << 16 | 103, v3i, sz, img, izero,               // OpImageQuerySizeLod
@@ -171,7 +176,8 @@ static uint32_t *nvn_vk_dref_arr(const uint32_t *w, uint32_t nw, uint32_t *onw, 
                         5u << 16 | 133, v2f, uv, cxy, szf,                 // OpFMul
                         5u << 16 | 131, v2f, uvm, uv, half2,               // OpFSub 0.5
                         6u << 16 | 12, v2f, fr, glsl, NVK_DA_FRACT, uvm,   // fract
-                        6u << 16 | 97, v4f, g, si, co, dref,               // OpImageDrefGather
+                        8u << 16 | 79, v3f, c3, co, co, 0, 1, 2,           // OpVectorShuffle coord.xyz（u, v, layer）
+                        6u << 16 | 97, v4f, g, si, c3, dref,               // OpImageDrefGather：坐标只给 3 分量
                         5u << 16 | 81, f32, fx, fr, 0, 5u << 16 | 81, f32, fy, fr, 1,
                         5u << 16 | 81, f32, gx, g, 0, 5u << 16 | 81, f32, gy, g, 1,
                         5u << 16 | 81, f32, gz, g, 2, 5u << 16 | 81, f32, gw, g, 3,
