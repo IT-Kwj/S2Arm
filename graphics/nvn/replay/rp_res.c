@@ -1839,16 +1839,24 @@ static int init_from_storage(const tex_t *t) {
 static uint64_t g_new_sizes[64]; static int g_new_nsizes;   // 诊断读数：这一窗口里新建贴图的宽高（只在提交线程记，呈现线程取时可能少看一条，不要紧）
 static void new_size_note(uint32_t w, uint32_t h) { uint64_t k = (uint64_t)w << 32 | h; for (int i = 0; i < g_new_nsizes; i++) if (g_new_sizes[i] == k) return; if (g_new_nsizes < 64) g_new_sizes[g_new_nsizes++] = k; }
 int rp_res_new_sizes_take(void) { int n = g_new_nsizes; g_new_nsizes = 0; return n; }
-static _Thread_local int g_attach_intent;   // 正在给颜色附件取视图（rp_view_for_attach）
-// 填零能不能交给第一个通道的清零载入：zero_fill 会填的格式里，只有一级一层的二维图（一个附件视图盖住整张图）
+static _Thread_local int g_attach_intent;   // 正在给颜色附件取视图（rp_view_for_attach：1 = 单级单层 2D；2 = 整面全层 2D_ARRAY/CUBEMAP）
+// 弱链接[replay]：nvn_gpu_tex_zero（后端单条 vkCmdClearColorImage 清全 mip/全层，零 CPU calloc/上传）
+int nvn_gpu_tex_zero(nvn_gpu_cmd c, nvn_gpu_tex t) __attribute__((weak));
+static int clear_skip_zero_on(void) { return nvn_plat_flag("nvk_clear_skip_zero", 1) != 0; }
+// 填零能不能交给第一个通道的清零载入：zero_fill 会填的格式里，单级单层二维图，或开关开启且附件视图覆盖全部层的单级数组/立方体图
 static int zero_deferrable(const tex_t *t) {
     int bw = 1, bh = 1; int bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
     if (!bpb || bw != 1 || bh != 1 || fmt_depth(t->d.format) || t->d.samples > 1) return 0;
-    return t->d.target == NVN_TEXTURE_TARGET_2D && t->d.levels <= 1 && t->L.layers <= 1;
+    if (t->d.target == NVN_TEXTURE_TARGET_2D && t->d.levels <= 1 && t->L.layers <= 1) return 1;
+    if (g_attach_intent == 2 && t->d.levels <= 1 &&
+        (t->d.target == NVN_TEXTURE_TARGET_2D_ARRAY || t->d.target == NVN_TEXTURE_TARGET_CUBEMAP ||
+         t->d.target == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY)) return 1;
+    return 0;
 }
 static void zero_fill(const tex_t *t, struct rp_tex *x, nvn_gpu_cmd c) {
     int bw = 1, bh = 1; int bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
     if (!bpb || bw != 1 || bh != 1 || fmt_depth(t->d.format) || t->d.samples > 1 || t->d.target == NVN_TEXTURE_TARGET_BUFFER) return;   // 压缩 / 深度模板 / 多重采样的不清（同 iOS）
+    if (nvn_gpu_tex_zero && clear_skip_zero_on() && nvn_gpu_tex_zero(c, x->g)) return;   // GPU 单条 vkCmdClearColorImage 清全 mip/全层，零 CPU calloc/暂存上传
     int is3d = t->d.target == NVN_TEXTURE_TARGET_3D;
     const int one_d = t->d.target == NVN_TEXTURE_TARGET_1D || t->d.target == NVN_TEXTURE_TARGET_1D_ARRAY;   // 一维每层一行；一维数组的 height 是层数（#1810）
     uint32_t w0 = t->d.width ? (uint32_t)t->d.width : 1, h0 = one_d ? 1 : t->d.height ? (uint32_t)t->d.height : 1, d0 = is3d && t->d.depth ? (uint32_t)t->d.depth : 1;
@@ -2684,7 +2692,18 @@ static void vf_drop_serial(uint64_t serial) {   // 持 g_rmu。serial = 0：全�
     if (serial && !g_vf_nk0) return;   // 没有按序号记的项：没有要放的
     for (int i = 0; i < VF_N; i++) if (g_vf[i].view && (!serial || (!g_vf[i].kmode && g_vf[i].serial == serial))) vf_drop(i);
 }
-nvn_gpu_view rp_view_for_attach(const tex_t *t, const view_t *v, nvn_gpu_cmd c) { g_attach_intent = 1; nvn_gpu_view o = rp_view_for(t, v, c); g_attach_intent = 0; return o; }
+nvn_gpu_view rp_view_for_attach(const tex_t *t, const view_t *v, nvn_gpu_cmd c) {
+    int intent = 1;
+    if (t && v && clear_skip_zero_on() && t->d.levels <= 1 && t->L.layers > 1 &&
+        v->set_layers && v->min_layer == 0 && v->nlayers == t->L.layers &&
+        (!v->set_levels || (v->base_level == 0 && v->nlevels == 1)) &&
+        (!v->set_target || v->target != NVN_TEXTURE_TARGET_2D))
+        intent = 2;
+    g_attach_intent = intent;
+    nvn_gpu_view o = rp_view_for(t, v, c);
+    g_attach_intent = 0;
+    return o;
+}
 int rp_tex_state(const tex_t *t) {
     if (!t || !t->serial) return 0;
     pthread_mutex_lock(&g_rmu); int r = nvn_hm_get(&g_by_serial, &t->serial) ? 2 : 1; pthread_mutex_unlock(&g_rmu);

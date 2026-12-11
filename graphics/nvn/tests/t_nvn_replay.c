@@ -87,6 +87,7 @@ void rp_test_scalar_lookup(int sampler) { if (g_count_scalar) g_scalar_lookup[sa
 #endif
 static int g_flag_ds_none = -1;   // --ds-none 档设 1：开关 nvk_ds_none（鸿蒙产品缺省开；其余档取代码缺省 0，ds_none_on 进程内只读一次）
 static int g_flag_ts_true = -1;   // 用例设：开关 nvk_ts_true（-1 = 缺省，同代码缺省：开）
+static int g_flag_clear_skip_zero = -1;   // 用例设：开关 nvk_clear_skip_zero（-1 = 缺省，同代码缺省：开）
 static int g_test_idle_split, g_test_split_override = -1;
 int nvn_plat_flag(const char *name, int dflt) {
     if (g_test_split_override >= 0 && !strcmp(name, "nvk_split")) return g_test_split_override;
@@ -105,6 +106,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_linear_upload")) { g_lup_dflt = dflt; return g_flag_linear_upload < 0 ? dflt : g_flag_linear_upload; }
     if (!strcmp(name, "nvk_gwp_seq")) { const char *e = getenv("T_GWP"); return e ? atoi(e) : dflt; }
     if (!strcmp(name, "nvk_ts_true")) return g_flag_ts_true < 0 ? dflt : g_flag_ts_true;
+    if (!strcmp(name, "nvk_clear_skip_zero")) return g_flag_clear_skip_zero < 0 ? dflt : g_flag_clear_skip_zero;
     if (!strcmp(name, "nvk_buf_dirtylog")) return g_flag_buf_dirtylog < 0 ? dflt : g_flag_buf_dirtylog;
     if (!strcmp(name, "nvk_land_noresync")) return g_flag_land_noresync < 0 ? dflt : g_flag_land_noresync;
     if (!strcmp(name, "pool_stats")) return g_flag_pool_stats;
@@ -4662,6 +4664,64 @@ static void t_pass_fresh_zero(void) {
       p_clear_color *cc = put(&s, OP_CLEAR_COLOR, sizeof *cc); cc->index = 0; cc->mask = 0xf; cc->rgba[1] = 0.75f; end(&s);
       submit1(&s); fake_complete(NVN_GPU_DONE_OK);
       CHECK(g_npd == 1 && g_pd[0].color[0].load == NVN_GPU_LOAD_CLEAR && g_pd[0].color[0].clear.f[1] == 0.75f && g_nup == 0); }   // 整屏清除：按它的值
+}
+
+static void t_clear_skip_zero(void) {
+    // Step 2D7-A 契约（开关 nvk_clear_skip_zero，缺省 1；0 = 退回旧行为）：
+    // ① 全层 2D_ARRAY（单级多层 + layered 视图覆盖全部层）附件：开时延后给通道 LOAD_CLEAR（g_nup==0），关时照旧逐层填零（g_nup==4）。
+    // ② 负对照（部分层视图、多 mip 的 2D_ARRAY 附件）：即使开关开也必须保留填零（未覆盖区不得跳过）。
+    for (int mode = 0; mode < 2; mode++) {
+        const int on = mode == 0;
+        g_flag_clear_skip_zero = on ? -1 : 0;
+
+        // 全层 2D_ARRAY（单级 4 层，分层通道覆盖全部 4 层）+ 挂起整面清除
+        pass_fresh();
+        tex_t arr = mk_tex(796, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+        arr.d.target = NVN_TEXTURE_TARGET_2D_ARRAY; arr.d.depth = 4; nvn_tex_layout(&arr.d, &arr.L);
+        nvn_be_sub_begin();
+        rp_pass_want_layered(&g_fake_cmd, 1);
+        p_set_rt rt = {.n = 1, .color = {&arr}};
+        rp_pass_set_rt(&g_fake_cmd, &rt);
+        p_clear_color cc = {.index = 0, .mask = 0xf, .rgba = {0.0f, 0.0f, 0.5f, 1.0f}};
+        rp_pass_clear_color(&g_fake_cmd, &cc, NULL);
+        rp_pass_prepare_draw(&g_fake_cmd, 0xfu);
+        CHECK(rp_pass_begin(&g_fake_cmd) == 1);
+        rp_pass_flush(&g_fake_cmd);
+        rp_pass_want_layered(&g_fake_cmd, 0);
+        nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_nup == (on ? 0 : 4) && g_npd == 1 && g_pd[0].layers == 4 && g_pd[0].color[0].load == NVN_GPU_LOAD_CLEAR);
+    }
+
+    // 负对照：部分层视图 / 多 mip 的 2D_ARRAY 附件在开关开时绝不跳过填零
+    g_flag_clear_skip_zero = -1;
+    {
+        pass_fresh();
+        tex_t arr = mk_tex(800, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+        arr.d.target = NVN_TEXTURE_TARGET_2D_ARRAY; arr.d.depth = 4; nvn_tex_layout(&arr.d, &arr.L);
+        stream s = {0};
+        put_set_rt(&s, &arr, NULL);   // 非分层通道只挂第 0 层：未覆盖的 1..3 层必须填零
+        p_clear_color *cc = put(&s, OP_CLEAR_COLOR, sizeof *cc);
+        cc->index = 0; cc->mask = 0xf; cc->rgba[0] = 0.5f; cc->rgba[3] = 1.0f;
+        end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_nup == 4);
+    }
+    {
+        pass_fresh();
+        tex_t marr = mk_tex(801, 0, NVN_FORMAT_RGBA8, 16, 16, 2, 0);
+        marr.d.target = NVN_TEXTURE_TARGET_2D_ARRAY; marr.d.depth = 2; nvn_tex_layout(&marr.d, &marr.L);
+        stream s = {0};
+        put_set_rt(&s, &marr, NULL);
+        p_clear_color *cc = put(&s, OP_CLEAR_COLOR, sizeof *cc);
+        cc->index = 0; cc->mask = 0xf; cc->rgba[0] = 0.5f; cc->rgba[3] = 1.0f;
+        end(&s);
+        nvn_be_sub_begin();
+        rp_pass_want_layered(&g_fake_cmd, 1);
+        nvn_be_exec(s.b);
+        nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+        rp_pass_want_layered(&g_fake_cmd, 0);
+        CHECK(g_nup == 4);   // 2 级 × 2 层：mip 1 未覆盖，必须填零
+    }
+    g_flag_clear_skip_zero = -1; pass_fresh(); nvn_unimpl_reset();
 }
 static void t_pass_target_persists(void) {   // 目标跨提交保留，且不依赖已经被复用的命令内存
     pass_fresh();
@@ -12555,6 +12615,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--cbuf-device-range")) { t_cbuf_device_range(); printf("CBUF range: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--ds-none")) { g_flag_ds_none = 1; t_ds_next_stale_clear(); printf("ds none: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--sync-mid")) { t_sync_mid(); printf("sync mid: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
+    if (argc > 1 && !strcmp(argv[1], "--clear-skip-zero")) { t_clear_skip_zero(); printf("clear skip zero: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--sync-reuse")) { t_sync_reuse_after_gpu_write(); printf("sync reuse: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--mirror-disjoint")) { t_mirror_disjoint(); printf("mirror disjoint: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--pass-plan")) {
@@ -12667,6 +12728,7 @@ int main(int argc, char **argv) {
     t_split_pass();
     t_split_long_pass();
     t_pass_fresh_zero();
+    t_clear_skip_zero();
     t_frame_overlap();
     t_tex_fact_gens();
     t_pass_target_persists();

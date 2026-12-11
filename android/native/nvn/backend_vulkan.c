@@ -11526,6 +11526,32 @@ int nvn_gpu_clear_att_image(nvn_gpu_cmd ch, nvn_gpu_view vh, uint32_t aspects, c
     return 1;
 }
 
+// 整图清零（弱链接[replay]：nvn_gpu_tex_zero）：单条 vkCmdClearColorImage 清所有 mip 与层（含 3D 全部深度片），
+// 消除多 mip/多层/3D/非附件首用贴图的 CPU calloc + 逐级逐层暂存上传；展开格式（如 RGB8→RGBA8 补 A=1）与压缩/深度/MSAA/通道内退回 CPU 路径。
+int nvn_gpu_tex_zero(nvn_gpu_cmd ch, nvn_gpu_tex th) {
+    struct nvn_gpu_cmd_s *c = ch;
+    struct nvn_gpu_tex_s *t = th;
+    if (!c || !t || !rc_is(c->sticky, NVN_GPU_OK) || c->in_pass) return 0;
+    if (!t->image || t->samples > 1 || t->bc_decoded) return 0;
+    if (t->aspect != VK_IMAGE_ASPECT_COLOR_BIT) return 0;
+    if (nvn_vk_format_is_compressed(t->format) || nvn_vk_format_is_depth(t->format)) return 0;
+    if (!(t->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return 0;
+    if (nvn_fmt_expand_target(t->nvn_format, NULL, NULL)) return 0;
+    if (c->wb_active) xfer_batch_flush(c);
+    if (c->tb_active) tex_batch_flush(c);
+    VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, t->levels, 0, t->layers};
+    VkImageLayout layout = xfer_layout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    full_barrier(c);
+    image_barrier(c, t, layout);
+    VkClearColorValue zero;
+    memset(&zero, 0, sizeof zero);
+    vkCmdClearColorImage(c->cb, t->image, layout, &zero, 1, &range);
+    if (g.xfer_general) full_barrier(c);
+    else image_barrier(c, t, VK_IMAGE_LAYOUT_GENERAL);
+    cmd_ref(c, t, REF_TEX);
+    return 1;
+}
+
 // 现解贴图（bc_decoded）的压缩原数据影子：显存里存的是解码后的格式，游戏按压缩字节回读（贴图 → 缓冲拷贝）时要的是原字节。
 // 这种贴图不能当渲染目标、不能当存储图像，也不接受压缩字节直拷（见 tex_create / copy_buf_tex_impl），内容只来自 bc_upload，
 // 所以在上传时留一份原字节就是准确的回读来源，不用重新压缩。影子是一块 GPU 缓冲，写它和读它都录在同一条命令流里：
