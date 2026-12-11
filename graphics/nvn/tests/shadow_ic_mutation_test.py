@@ -86,11 +86,19 @@ def run(root, buf, args):
             subprocess.run([cc, *flags, "-c", src, "-o", obj], cwd=root, check=True)
             objects.append(obj)
 
-        def build_run(source, option):
+        entry_at = 2 + MODULES.index("rp_entry")   # files 里 rp_entry.c 的位置：池区间备忘的变异只换这一个目标文件
+
+        def build_run(source, option, entry=None):
             src, obj, exe = tmp / "rp_buf.c", tmp / "buf.o", tmp / "test"
             src.write_text(instrument(source, args.baseline))
             subprocess.run([cc, *flags, "-c", src, "-o", obj], cwd=root, check=True)
-            subprocess.run([cc, *san, *objects, obj, *weak, "-lm", "-o", exe], cwd=root, check=True)
+            linked = list(objects)
+            if entry is not None:
+                esrc, eobj = tmp / "rp_entry.c", tmp / "entry.o"
+                esrc.write_text(entry)
+                subprocess.run([cc, *flags, "-c", esrc, "-o", eobj], cwd=root, check=True)
+                linked[entry_at] = eobj
+            subprocess.run([cc, *san, *linked, obj, *weak, "-lm", "-o", exe], cwd=root, check=True)
             return subprocess.run([exe, option], cwd=root, capture_output=True, text=True, timeout=75)
 
         result = build_run(buf, "--shadow-baseline" if args.baseline else "--shadow-ic")
@@ -110,7 +118,19 @@ def run(root, buf, args):
              "    return &g_shadow_ic[(((uintptr_t)mem * 0x9E3779B97F4A7C15ull) >> 58) ^ 1];",
              "rp_test_shadow_ic_at(slot, a)"),
         ]
+        entry = (root / REPLAY / "rp_entry.c").read_text()
+        # 两层缓存叠用（t_shadow_ic_pool_stack）：池区间最近一格不认代际，删池重建后用旧长度回答
+        entry_cases = [
+            ("池区间最近一格漏判代际", "    if (last->epoch == ep && addr >= last->lo && addr < last->lim &&",
+             "    if (addr >= last->lo && addr < last->lim &&", "!stale_last"),
+        ]
         print("【负对照开始】", flush=True)
+        for name, old, new, expected in entry_cases:
+            mutant = build_run(buf, "--shadow-ic", replace(entry, old, new))
+            output = mutant.stdout + mutant.stderr
+            if mutant.returncode != 1 or expected not in output:
+                raise SystemExit(f"{name} 未命中「{expected}」\n{output}")
+            print(f"{name} → {expected.strip()}", flush=True)
         for name, old, new, expected in cases:
             mutant = build_run(replace(buf, old, new), "--shadow-ic")
             output = mutant.stdout + mutant.stderr

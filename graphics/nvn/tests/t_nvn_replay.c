@@ -4069,6 +4069,33 @@ static unsigned expected_shadow_slot(const void *mem) {
     return (unsigned)(((uint64_t)(uintptr_t)mem * UINT64_C(0x9e3779b97f4a7c15)) >> 58);
 }
 
+// 两层查找缓存叠用（池区间线程内最近一格 + 池镜像查找缓存）：同一地址删池后按更小的长度重建，
+//   两层都不能拿删池前的那一项回答——旧长度内、新长度外的地址查不到池，新长度内的地址建新镜像。
+static void t_shadow_ic_pool_stack(void) {
+    static _Alignas(64) uint8_t pool[4 * PG];
+    nvn_be_shutdown_session();
+    nvn_unimpl_reset();
+    g_pg_tracked = 0;
+    g_buf_cpu_auto = 1;
+    pm_flag(1);
+    const unsigned slot = expected_shadow_slot(pool);
+    nvn_be_pool_add(pool, sizeof pool);
+    CHECK(rp_buf_resolve(&g_fake_cmd, (uintptr_t)pool + 3 * PG, 16, NULL, NULL));
+    CHECK(rp_buf_resolve(&g_fake_cmd, (uintptr_t)pool + 16, 16, NULL, NULL));   // 同池跨页：两次都留在最近一格和镜像缓存里
+    CHECK(rp_test_shadow_ic_at(slot, pool));
+    nvn_be_pool_del(pool);
+    nvn_be_pool_add(pool, PG);
+    const uint8_t *mem = NULL; uint64_t bytes = 0;
+    const int stale_last = !(rp_pool_find((uintptr_t)pool + 16, 8, &mem, &bytes) && mem == pool && bytes == PG);
+    CHECK(!stale_last);
+    const uint64_t reads = rp_test_shadow_map_reads(); const int creates = g_buf_creates;
+    CHECK(rp_buf_resolve(&g_fake_cmd, (uintptr_t)pool + 16, 16, NULL, NULL));
+    const int stale_shadow = rp_test_shadow_map_reads() == reads || g_buf_creates != creates + 1;
+    CHECK(!stale_shadow);
+    const int stale_range = rp_buf_resolve(&g_fake_cmd, (uintptr_t)pool + 3 * PG, 16, NULL, NULL);
+    CHECK(!stale_range);
+    nvn_be_pool_del(pool);
+}
 static void t_shadow_ic_lifetime(void) {
     static _Alignas(64) uint8_t pools[65][PG];
     uint8_t *first[64] = {0}, *a = NULL, *b = NULL;
@@ -13123,6 +13150,7 @@ int main(int argc, char **argv) {
         t_shadow_ic_count(!strcmp(argv[1], "--shadow-baseline"));
 #ifndef S2A_TEST_SHADOW_BASELINE
         t_shadow_ic_lifetime();
+        if (!g_fail) t_shadow_ic_pool_stack();
         if (!g_fail) t_shadow_ic_failed();
         if (!g_fail) t_shadow_ic_threads();
 #endif
