@@ -142,5 +142,7 @@ int  rp_shader_prog_borrowed(void);   // 当前未归还的借用数（静默 / 
 //   1 = 已标记，值得重取；0 = 不是出库版（没有可退的替代，照旧具名跳过）。线程：[提交]。
 int rp_shader_lib_reject(const struct rp_prog *p);
 void rp_shader_reset(void);     // 会话收尾：放掉全部着色器
+// 事实复用（#1187）别名表与变体表的项数之和：rp_shader_reset 之后必须为 0（单测据此判清空，不靠悬空别名解引用的未定义行为）
+unsigned rp_shader_fact_entries(void);
 // 游戏常量缓冲里的贴图句柄指向没登记的号、按默认描述符给了编译事实的次数（信息计数，不是未接；会话收尾清零）。#1594 片 4
 uint64_t rp_shader_ubo_default_fact_count(void);

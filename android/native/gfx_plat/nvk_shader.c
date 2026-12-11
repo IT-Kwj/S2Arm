@@ -3856,6 +3856,7 @@ int rp_shader_lib_reject(const struct rp_prog *p) {
         p->identity[0], p->identity[1], p->identity[2], p->identity[3]); nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", b); }
     return 1;
 }
+unsigned rp_shader_fact_entries(void) { return g_fact_aliases.n + g_fact_variants.n; }   // 只有提交线程读写，同别名表
 void rp_shader_reset(void) {
     fact_cache_reset();
     if (g_pool_programs || g_pool_request_rejected) pool_stats("reset");

@@ -1084,7 +1084,10 @@ static void graphics_fact_reuse_test(void) {
     const struct rp_prog *last=p; int before=compiler_calls;
     rp_S.tex[0][3]=77;
     CHECK(!rp_shader_resolve(&q,&p) && p==last && compiler_calls==before,"alias reuse before reset");
+    CHECK(rp_shader_fact_entries()>0,"fixture registered a fact alias before reset (%u entries)",rp_shader_fact_entries());
     rp_shader_reset();
+    // 先查表空：漏清时下一笔解析解引用已释放的程序，是崩是过取决于堆（12-10 #2987 合并后变成 SIGSEGV、读数全无），不能当判据
+    CHECK(rp_shader_fact_entries()==0,"reset clears aliases and dependency index (%u entries left)",rp_shader_fact_entries());
     CHECK(shader_release_count==shader_load_count,"owned shaders released once despite aliases: %d/%d",shader_release_count,shader_load_count);
     CHECK(!rp_shader_resolve(&q,&p) && compiler_calls==before+1,"reset clears aliases and dependency index before next resolve");
     rp_shader_reset();
