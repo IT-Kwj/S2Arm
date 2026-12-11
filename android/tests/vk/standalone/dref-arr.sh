@@ -21,7 +21,7 @@ rc=$?
 set -e
 cat "$out/run.log"
 if grep -qE 'Validation Error|VUID-' "$out/run.log"; then echo '【红】dref-arr: validation 报错' >&2; exit 1; fi
-if [ "$rc" -ne 0 ] || ! grep -q 'RESULT: PASS' "$out/run.log"; then echo "【红】dref-arr 对拍（rc=$rc）" >&2; exit 1; fi
+if [ "$rc" -ne 0 ] || ! grep -q 'RESULT: PASS' "$out/run.log"; then echo "【红】dref-arr 对拍（rc=${rc}）" >&2; exit 1; fi
 # 变异负控：权重行对调（j0 行与 j1 行互换），对拍必须判红
 mkdir -p "$out/mut"
 python3 - "$repo/android/native/nvn/nvn_vk_dref_arr.h" "$out/mut/nvn_vk_dref_arr.h" <<'PY'
