@@ -38,6 +38,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 
 try:
     from compression import zstd as _zstd   # Python 3.14+
@@ -78,14 +79,45 @@ class _ZstdCliError(Exception):
 
 
 class _ZstdCli:
-    """没有 zstd 模块时的退路：整帧交给 PATH 上的 zstd 解（出包环境本来就要有它，见 oneclick.sh）。"""
-    whole = True
+    """没有 zstd 模块时的退路：交给 PATH 上的 zstd 解（出包环境本来就要有它，见 oneclick.sh）。
+    边喂边收（各 4 MiB），不把整帧读进内存：SW2 单个文件可达数 GB，手机上整帧读入会爆内存。"""
+    stream = True
 
-    def decompress(self, data):
-        r = subprocess.run(['zstd', '-dc', '-q'], input=bytes(data), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if r.returncode != 0:
-            raise _ZstdCliError(r.stderr.decode(errors='replace').strip() or f'zstd 退出 {r.returncode}')
-        return r.stdout
+    def copy_to(self, view, off, ln, put, limit):
+        p = subprocess.Popen(['zstd', '-dc', '-q'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        def feed():
+            try:
+                for q in range(off, off + ln, 4 << 20):
+                    p.stdin.write(view[q:min(q + (4 << 20), off + ln)])
+            except (BrokenPipeError, ValueError):
+                pass   # zstd 先退（坏数据 / 已解够被杀）：原因看退出码与 stderr
+            finally:
+                try:
+                    p.stdin.close()
+                except BrokenPipeError:
+                    pass
+        t = threading.Thread(target=feed, daemon=True)
+        t.start()
+        got = 0
+        try:
+            for b in iter(lambda: p.stdout.read(4 << 20), b''):
+                put(b)
+                got += len(b)
+                if got > limit:   # 比清单大：不再往下解（调用方按大小对不上报红）
+                    p.kill()
+                    break
+        except BaseException:
+            p.kill()
+            raise
+        finally:
+            t.join()   # 喂数据的线程持有 mmap 的切片：等它退出，调用方才关得上映射
+            err = p.stderr.read()
+            rc = p.wait()
+            p.stdout.close()
+            p.stderr.close()
+        if rc != 0 and got <= limit:
+            raise _ZstdCliError(err.decode(errors='replace').strip() or f'zstd 退出 {rc}')
 
 
 def _decompressor():
@@ -252,8 +284,8 @@ class Nup:
             elif size:
                 d, zerr = _decompressor()
                 try:
-                    if getattr(d, 'whole', False):   # zstd 命令行退路：一帧一次解完，分块喂不进去
-                        put(d.decompress(view[eoff:eoff + esz]))
+                    if getattr(d, 'stream', False):   # zstd 命令行退路：子进程边喂边收
+                        d.copy_to(view, eoff, esz, put, size)
                     else:
                         for p in range(eoff, eoff + esz, 4 << 20):
                             put(d.decompress(view[p:min(p + (4 << 20), eoff + esz)]))

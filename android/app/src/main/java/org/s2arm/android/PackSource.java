@@ -51,8 +51,10 @@ final class PackSource implements OnDevicePack.Source, AutoCloseable {
         final List<Doc> games = new ArrayList<>();
         Doc keys, titleKeys;
         long gameBytes() { long n = 0; for (Doc d : games) n += d.size; return n; }
-        /** 源里有 NUP 容器：出包不需要 prod.keys（见 oneclick.sh 的 `[ -n "$FX$NS2D$NUPF" ] || [ -f "$KEYS" ]`）。 */
-        boolean hasNup() { for (Doc d : games) if (isNup(d.rel)) return true; return false; }
+        /** 原件全是 NUP 容器（不加密）：出包不需要 prod.keys。混着 .nsp / .xci 时它们仍要密钥解。 */
+        boolean onlyNup() { if (games.isEmpty()) return false; for (Doc d : games) if (!isNup(d.rel)) return false; return true; }
+        /** 出包前要复制进应用私有目录的 .nup 字节数（{@link PackSource#stageNup}）。 */
+        long nupBytes() { long n = 0; for (Doc d : games) if (isNup(d.rel)) n += d.size; return n; }
     }
 
     static boolean isGame(String name) {
@@ -175,7 +177,7 @@ final class PackSource implements OnDevicePack.Source, AutoCloseable {
     @Override public File keys(File dir) throws IOException {
         if (!dir.isDirectory() && !dir.mkdirs()) throw new OnDevicePack.Failure("建不出密钥目录：" + dir);
         Uri keys = scan.keys != null ? scan.keys.uri : keysFallback;
-        if (keys == null && scan.hasNup()) return new File(dir, OnDevicePack.KEYS);   // NUP 不加密：不拷密钥，oneclick 按 NUP 分支跳过
+        if (keys == null && scan.onlyNup()) return new File(dir, OnDevicePack.KEYS);   // 全是 NUP、不加密：不拷密钥，oneclick 按 NUP 分支跳过
         if (keys == null) throw new OnDevicePack.Failure("游戏目录里没有 " + OnDevicePack.KEYS + "，也没有单独选过");
         File out = new File(dir, OnDevicePack.KEYS);
         copy(keys, out);
@@ -225,7 +227,7 @@ final class PackSource implements OnDevicePack.Source, AutoCloseable {
         }
     }
 
-    @Override public long copyBytes() { long n = 0; for (Doc d : scan.games) if (isNup(d.rel)) n += d.size; return n; }
+    @Override public long copyBytes() { return scan.nupBytes(); }
 
     /**
      * 打开全部原件、起本地 socket 等 guest 的 fd_exec.py 连上：发一行 JSON（相对路径表，顺序同描述符）+ SCM_RIGHTS。
