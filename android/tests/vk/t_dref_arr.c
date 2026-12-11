@@ -187,7 +187,10 @@ int main(int argc, char **argv) {
                     acc += c * (dx ? fx : 1 - fx) * (dy ? fy : 1 - fy);
                 }
                 const double d1 = fabs(r_orig[i] - acc), d2 = fabs(r_rew[i] - acc);
-                if (d1 > eo) eo = d1; if (d2 > er) er = d2; bo += d1 > tol; br += d2 > tol;
+                if (d1 > eo) eo = d1;
+                if (d2 > er) er = d2;
+                bo += d1 > tol;
+                br += d2 > tol;
             }
             printf("CPU 参照（LINEAR LESS 夹边）：原指令 超差 %d/%d 最大 %.4f；改写 超差 %d/%d 最大 %.4f\n", bo, N, eo, br, N, er);
             if (br) cpu_bad = 1; }
