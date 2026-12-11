@@ -834,3 +834,91 @@ void s2a_adpf_test_reset(void) {
     pthread_mutex_lock(&scan_mu); scan_nprev = 0; scan_prev_ns = 0; pthread_mutex_unlock(&scan_mu);
 }
 #endif
+
+// ── Smart Idle 30 FPS Power-Saver (0ms instant condvar wakeup on any touch/stick/button) ──
+#if defined(__ANDROID__)
+#include <pthread.h>
+static pthread_mutex_t g_idle_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_idle_cv;
+static int g_idle_cv_ready = 0;
+static _Atomic uint64_t g_idle_last_input_ns = 0;
+static _Atomic int g_idle_active = 0;
+static uint32_t g_idle_prev_btn = 0;
+static int32_t  g_idle_prev_s[4] = {0, 0, 0, 0};
+
+static uint64_t idle_mono_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+static void idle_init_locked(void) {
+    if (g_idle_cv_ready) return;
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&g_idle_cv, &attr);
+    pthread_condattr_destroy(&attr);
+    g_idle_cv_ready = 1;
+}
+void s2a_idle_note_input(uint32_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
+    const int active = (buttons != 0 || lx != 0 || ly != 0 || rx != 0 || ry != 0);
+    const int changed = (buttons != g_idle_prev_btn || lx != g_idle_prev_s[0] || ly != g_idle_prev_s[1] ||
+                         rx != g_idle_prev_s[2] || ry != g_idle_prev_s[3]);
+    if (!active && !changed) return;
+    g_idle_prev_btn = buttons;
+    g_idle_prev_s[0] = lx; g_idle_prev_s[1] = ly; g_idle_prev_s[2] = rx; g_idle_prev_s[3] = ry;
+    atomic_store_explicit(&g_idle_last_input_ns, idle_mono_ns(), memory_order_relaxed);
+    if (atomic_load_explicit(&g_idle_active, memory_order_relaxed)) {
+        pthread_mutex_lock(&g_idle_mu);
+        atomic_store_explicit(&g_idle_active, 0, memory_order_relaxed);
+        if (g_idle_cv_ready) pthread_cond_signal(&g_idle_cv);
+        pthread_mutex_unlock(&g_idle_mu);
+        ADPF_LOG("[s2a-idle] instant 0ms wakeup -> 60 FPS");
+    }
+}
+int s2a_idle_is_active(void) {
+    return atomic_load_explicit(&g_idle_active, memory_order_relaxed);
+}
+void s2a_idle_pace_after_present(double period_s) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("S2A_IDLE_POWER_SAVE");
+        char prop[PROP_VALUE_MAX] = {0};
+        if (e && e[0] == '0' && !e[1]) enabled = 0;
+        else if (__system_property_get("debug.s2a.idle_save", prop) > 0 && prop[0] == '0') enabled = 0;
+        else enabled = 1;
+    }
+    if (!enabled || period_s > 0.020) return;
+    static uint64_t presents = 0;
+    static uint64_t prev_present_ns = 0;
+    const uint64_t now = idle_mono_ns();
+    if (++presents <= 600) {
+        if (presents == 1) atomic_store_explicit(&g_idle_last_input_ns, now, memory_order_relaxed);
+        prev_present_ns = now;
+        return;
+    }
+    const uint64_t last = atomic_load_explicit(&g_idle_last_input_ns, memory_order_relaxed);
+    if (now <= last || (now - last) < 5000000000ULL) {
+        prev_present_ns = now;
+        return;
+    }
+    pthread_mutex_lock(&g_idle_mu);
+    idle_init_locked();
+    const uint64_t last2 = atomic_load_explicit(&g_idle_last_input_ns, memory_order_relaxed);
+    if (now > last2 && (now - last2) >= 5000000000ULL) {
+        if (!atomic_exchange_explicit(&g_idle_active, 1, memory_order_relaxed)) {
+            ADPF_LOG("[s2a-idle] 5s no input -> smart 30 FPS power-save (0ms touch wakeup armed)");
+        }
+        const uint64_t target_period_ns = 33333333ULL; // exact 30.0 FPS pacing
+        uint64_t until_ns = (prev_present_ns && now > prev_present_ns && (now - prev_present_ns) < 100000000ULL)
+            ? (prev_present_ns + target_period_ns)
+            : (now + target_period_ns);
+        if (until_ns > now) {
+            struct timespec ts = { (time_t)(until_ns / 1000000000ULL), (long)(until_ns % 1000000000ULL) };
+            pthread_cond_timedwait(&g_idle_cv, &g_idle_mu, &ts);
+        }
+    }
+    pthread_mutex_unlock(&g_idle_mu);
+    prev_present_ns = idle_mono_ns();
+}
+#endif
