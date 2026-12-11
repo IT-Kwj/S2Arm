@@ -198,6 +198,13 @@ In the game library, **Show FPS and memory (FPS = successful frame submissions)*
 game overlay for this app package. It is off by default and persists across
 launches. The existing `s2arm.fps=on|off` Intent override writes the same
 `display` / `fps` preference; returning to the library refreshes its checkbox.
+**Overlay position** (below the checkbox) docks it top center (default), top left,
+top right, bottom left or bottom right (`display` / `fps_pos` 0–4; Intent override
+`s2arm.fps_pos=0..4` on the launch intent; a running game picks up a change at its next start). The second line shows the
+battery temperature (sticky battery broadcast, tenths of a degree) and the system
+heat level (`PowerManager.getCurrentThermalStatus`, 0–6); either reads `—` when
+unavailable. CPU / GPU temperature, load and per-part power are not shown: an
+ordinary app cannot read those sysfs nodes on Android 12+ on most devices.
 The library does not load the native runtime or start an overlay timer.
 
 The overlay refreshes once per second. NVN direct sessions read the atomic
@@ -1076,7 +1083,7 @@ are; the replacement is bound to that exact installed APK.
     extra the running Activity does not handle (cold-start extras such as
     `s2arm.console_mode`), or carries none at all (a plain `am start -n`).
   - A control intent carries only the extras the running Activity handles
-    (`MainActivity.CONTROL_EXTRAS`: `s2arm.finish`, `s2arm.fps`, `s2arm.orientation`,
+    (`MainActivity.CONTROL_EXTRAS`: `s2arm.finish`, `s2arm.fps`, `s2arm.fps_pos`, `s2arm.orientation`,
     `s2arm.panel`, `s2arm.touchpad`, `s2arm.touchlog`, `s2arm.experimental_touch`,
     `s2arm.release_stall_ms`, `s2arm.stop_stall_ms`, `s2arm.request_stop`). It steers the
     running session whatever library it runs.

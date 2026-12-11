@@ -69,12 +69,30 @@
     <string name="ldn_test_failed">No se pudo conectar a %1$s:30456 en 3 segundos, o se rechazó la conexión. Inicia el juego del relé, mantenlo en primer plano y revisa la VPN/red y el cortafuegos. Aun así puedes guardar e intentarlo más tarde.</string>
     <string name="ldn_saved">Guardado. Cierra la app por completo y vuelve a abrirla para aplicarlo.</string>
     <string name="ldn_help">Todos los jugadores deben usar el mismo relé. Mantén la app del relé en primer plano. Usa una IPv4 accesible: pública, de LAN o de una VPN configurada aparte; no se incluye ninguna VPN. El puerto TCP fijo 30456 debe ser accesible. Al alojar, se escucha en todas las interfaces de red y se abre el puerto 30456 a los equipos que puedan alcanzarlo; úsalo solo en redes de confianza. El modo manual no descubre ni elige un relé. Tras cambiar algo, cierra la app por completo y vuelve a abrirla; al volver a un juego en marcha se mantienen sus ajustes anteriores.</string>
-    <string name="fps_overlay_show">Mostrar FPS y memoria (FPS = envíos de fotogramas correctos)</string>
+    <string name="fps_overlay_show">Mostrar FPS, memoria y temperatura (FPS = envíos de fotogramas correctos)</string>
     <string name="quality_high">Alta calidad</string>
     <string name="quality_saver">Ahorro de batería</string>
     <string name="quality_note">Alta calidad activa el escalado espacial adaptativo a los bordes y funciones similares para una imagen más nítida.</string>
-    <string name="fps_overlay_description">Envíos correctos de fotogramas del juego por segundo, no la frecuencia de actualización de la pantalla; y la memoria de esta app, actualizada cada 5 segundos</string>
+    <string name="fps_overlay_description">Envíos correctos de fotogramas del juego por segundo, no la frecuencia de actualización de la pantalla; la memoria de esta app, actualizada cada 5 segundos; la temperatura de la batería y el nivel de calor del sistema, actualizados cada segundo</string>
     <string name="fps_overlay_brief">%1$s FPS · %2$s</string>
+    <string name="fps_overlay_thermal">Batería %1$s · Calor %2$s</string>
+    <string-array name="thermal_levels">
+        <item>normal</item>
+        <item>leve</item>
+        <item>moderado</item>
+        <item>alto</item>
+        <item>crítico</item>
+        <item>emergencia</item>
+        <item>apagado</item>
+    </string-array>
+    <string name="fps_overlay_position">Posición del indicador</string>
+    <string-array name="fps_overlay_positions">
+        <item>Arriba al centro</item>
+        <item>Arriba a la izquierda</item>
+        <item>Arriba a la derecha</item>
+        <item>Abajo a la izquierda</item>
+        <item>Abajo a la derecha</item>
+    </string-array>
     <string name="export_diagnostics">Exportar diagnóstico…</string>
     <string name="export_diagnostics_running">Exportando diagnóstico…</string>
     <string name="export_diagnostics_done">Diagnóstico listo: %1$s</string>
