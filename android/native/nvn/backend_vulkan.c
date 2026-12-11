@@ -3911,6 +3911,13 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     return rc(NVN_GPU_OK);
 }
 
+uint32_t nvn_vk_max_vertex_output_components(void) {
+    pthread_mutex_lock(&g_mu);
+    const uint32_t limit = g_open && g.dev ? g.dev->properties.limits.maxVertexOutputComponents : 0;
+    pthread_mutex_unlock(&g_mu);
+    return limit;
+}
+
 void nvn_gpu_caps_get(nvn_gpu_caps *out) {
     if (!out) return;
     if (!g_open) {

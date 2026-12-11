@@ -474,7 +474,7 @@ static int canon_test_stopping(void *unused) { (void)unused; return 0; }
 
 static int canon_capture, canon_expect_dcc, canon_skipped_old;
 static unsigned canon_dcc, canon_depth, canon_d32f, canon_specialized, canon_remapped;
-static VkRenderPass canon_depth_pass[4];
+static VkRenderPass canon_depth_pass[8];
 static unsigned canon_depth_pass_count;
 static int canon_capture_recipes, canon_fail_rg16;
 static struct {
@@ -492,8 +492,9 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateRenderPass(VkDevice device, const 
         const VkAttachmentReference *depth = ci->pSubpasses[0].pDepthStencilAttachment;
         if (depth && depth->attachment < ci->attachmentCount &&
             ci->pAttachments[depth->attachment].format == VK_FORMAT_D32_SFLOAT) {
-            CHECK(canon_depth_pass_count < 4, "graphics Canon depth pass capture capacity");
-            if (canon_depth_pass_count < 4) canon_depth_pass[canon_depth_pass_count++] = *out;
+            const size_t capacity = sizeof canon_depth_pass / sizeof canon_depth_pass[0];
+            CHECK(canon_depth_pass_count < capacity, "graphics Canon depth pass capture capacity");
+            if (canon_depth_pass_count < capacity) canon_depth_pass[canon_depth_pass_count++] = *out;
         }
     }
     if (canon_capture_recipes && result == VK_SUCCESS && ci->subpassCount) {
@@ -670,13 +671,13 @@ static void test_gfx_canon(void) {
     canon_base_fs = VK_NULL_HANDLE;
     canon_capture = 1;
     for (int i = 0; i < count; i++) nvk_gfx_warm_build(plan, (size_t)i);
-    receipt.created = 4;
+    receipt.created = 6;
     receipt.live_bytes = receipt.saved_bytes = 32768;
     nvk_gfx_warm_finished(plan);
     canon_capture = 0;
     nvk_gfx_warm_persist(plan);
     CHECK(access(marks, F_OK) != 0, "graphics Canon no marker for uncommitted generation");
-    receipt.committed = 4;
+    receipt.committed = 6;
     receipt.epoch++;
     nvk_gfx_warm_persist(plan);
     CHECK(access(marks, F_OK) != 0, "graphics Canon rejects a replaced cache generation");
@@ -695,14 +696,14 @@ static void test_gfx_canon(void) {
     CHECK(hits == s2a_libpack_hits() && misses == s2a_libpack_misses() && rejects == s2a_libpack_rejects(),
           "graphics Canon leaves runtime library counters unchanged");
     CHECK(built == shared, "graphics Canon uses the live shared Vulkan pipeline cache (%u/%u)", shared, built);
-    CHECK(built == 4, "graphics Canon emits base and NaN guard pipelines, including fallback (got %u)", built);
-    CHECK(canon_depth == 4 && canon_d32f == 4,
-          "graphics Canon matches depth test/write/compare and D32F attachment (%u/%u of 4)", canon_depth, canon_d32f);
+    CHECK(built == 6, "graphics Canon builds the padded pair and its guard (total %u/6)", built);
+    CHECK(canon_depth == 6 && canon_d32f == 6,
+          "graphics Canon matches depth test/write/compare and D32F attachment (%u/%u of 6)", canon_depth, canon_d32f);
     printf("graphics Canon DCC=%d negative-one-to-one=%u d32f=%u zremap=%u nan_guard=%u\n",
            canon_expect_dcc, canon_dcc, canon_d32f, canon_remapped, canon_specialized);
-    CHECK(canon_dcc == (unsigned)(canon_expect_dcc ? 4 : 0), "graphics Canon depth clip control matches (%u)", canon_dcc);
-    CHECK(canon_specialized == 2, "graphics Canon needs a rewritten FS and mask specialization (%u)", canon_specialized);
-    CHECK(canon_remapped == (canon_expect_dcc ? 0u : 2u), "graphics Canon rewrites both VS variants without DCC (%u)", canon_remapped);
+    CHECK(canon_dcc == (unsigned)(canon_expect_dcc ? 6 : 0), "graphics Canon depth clip control matches (%u)", canon_dcc);
+    CHECK(canon_specialized == 3, "graphics Canon needs a rewritten FS and mask specialization (%u)", canon_specialized);
+    CHECK(canon_remapped == (canon_expect_dcc ? 0u : 3u), "graphics Canon rewrites all VS variants without DCC (%u)", canon_remapped);
     receipt.epoch++;
     receipt.loaded_bytes = receipt.saved_bytes;
     receipt.created = receipt.committed = 0;

@@ -278,7 +278,8 @@ int nvk_gfx_warm_begin(struct nvk_gfx_warm_plan **out, int (*stopping)(void *), 
     if (s2a_direct_provider_compile_context(&p->pc) || !p->pc.profile_hash || !p->pc.translator_closure ||
         !nvn_gpu_vk_pipe_cache_status(&p->before, 0))
         goto skip;
-    lp_warm_marker(p->mark_dir, p->mark, root, "libpack-gfx-canon", "nvk-libpack-gfx-canon-v4", &p->before, &p->pc);
+    // v4 receipts could mark a blob complete while skipping the now-padded pairs.
+    lp_warm_marker(p->mark_dir, p->mark, root, "libpack-gfx-canon", "nvk-libpack-gfx-canon-v5", &p->before, &p->pc);
     if (lp_warm_mark_hit(p->mark_dir, p->mark, &p->before)) {
         nvn_plat_log(NVN_PLAT_LOG_INFO, "warm", "libpack_gfx_canon complete=1 source=driver_cache built=0");
         goto skip;
