@@ -13,6 +13,8 @@
 #   ⑦ 虚拟机里缺 cmake（CTest 段退 75）→ 整体退 75，不是红
 #   ⑧（12-10）线程联合单测 android/native/runtime/fault/tests/run_thread.py：有实例没在跑 → 自己按需拉起（start 1 次），
 #     不再报「colima 没在跑」退 75（本机巡查闲置 15 分钟会停 colima，原先这步在 Mac 门禁机上整段环境未就绪：start 0 次、退 75）
+#   ⑨（12-11）CTest 跑到一半虚拟机被停（colima ssh 失败、之后 status 不在）→ 退 75、点名「跑到一半」，不是红（12-11 一台 Mac 门禁机之鉴：列车据红退回无关的支）
+#   ⑩ 同样 ssh 失败但虚拟机还在（CTest 真红）→ 退 1，不被当成环境未就绪
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); bad=0; SL=
 trap '[ -n "$SL" ] && kill $SL 2> /dev/null; rm -rf "$T"' EXIT
 [ "$(uname -s)" = Darwin ] || { echo "跳过：只在 macOS 上走 colima"; exit 75; }   # 环境未就绪、不当绿；Linux 自检按 tools/contrib_tools.tsv 记「交 Mac 门禁」，不选这一步
@@ -23,7 +25,7 @@ case $1 in
   status) [ -f "$STUB/up" ];;
   list) echo "PROFILE    STATUS"; [ -f "$STUB/inst" ] && echo "default    Stopped"; exit 0;;
   start) echo start >> "$STUB/starts"; sleep "${STUB_START_S:-0}"; touch "$STUB/up";;
-  ssh) exit "${STUB_SSH_RC:-0}";;
+  ssh) [ -n "${STUB_SSH_DROP:-}" ] && rm -f "$STUB/up"; exit "${STUB_SSH_RC:-0}";;
 esac
 EOF
 chmod +x $T/bin/colima
@@ -54,4 +56,8 @@ ck "⑦ 虚拟机里缺编译工具 → 退 75（rc=${rc}；$(tail -1 <<< "$o" |
 RH=$(python3 -c 'import os,pwd;print(pwd.getpwuid(os.getuid()).pw_dir)'); mkdir -p "$RH/.s2arm/tmp"; TO=$(mktemp -d "$RH/.s2arm/tmp/colima-test-XXXXXX")   # --out 放真实家目录下：run_thread 不另建暂存目录，单测不留东西
 reset inst; o=$(HOME=$(dirname "$H") PATH=$T/bin:$PATH STUB=$T/s COLIMA_HOME=$T/ch python3 $H/android/native/runtime/fault/tests/run_thread.py --out $TO/out --cc /usr/bin/false 2>&1); rc=$?; rm -rf "$TO"
 ck "⑧ 线程联合单测：没在跑 → 按需 start 1 次、不报没在跑（rc=${rc}，$(starts) 次；$(grep -a "colima" <<< "$o" | tail -1 | cut -c1-80)）" '[ "$(starts)" = 1 ] && ! grep -q "colima 没在跑" <<< "$o"'
+reset inst; touch $T/s/up; o=$(STUB_SSH_DROP=1 STUB_SSH_RC=1 run); rc=$?
+ck "⑨ 跑到一半虚拟机被停 → 退 75、点名跑到一半（rc=${rc}；$(tail -1 <<< "$o" | cut -c1-80)）" '[ $rc = 75 ] && grep -q "跑到一半 colima 虚拟机不在了" <<< "$o"'
+reset inst; touch $T/s/up; o=$(STUB_SSH_RC=1 run); rc=$?
+ck "⑩ ssh 失败但虚拟机还在 → 退 1 红（rc=${rc}；$(tail -1 <<< "$o" | cut -c1-80)）" '[ $rc = 1 ] && ! grep -q "环境未就绪" <<< "$o"'
 [ $bad = 0 ] && echo "linux_ctest_colima 单测全过" || { echo "linux_ctest_colima 单测有不通"; exit 1; }
