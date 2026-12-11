@@ -206,6 +206,7 @@ public final class OnDevicePackTest {
             if (noKeys) throw new OnDevicePack.Failure("游戏目录里没有 prod.keys，也没有单独选过");
             return write(new File(dir, "prod.keys"), "k");
         }
+        @Override public void stageNup(File srcDir, OnDevicePack.Listener listener) { }
         @Override public String serve() { served++; return "sock"; }
     }
 
