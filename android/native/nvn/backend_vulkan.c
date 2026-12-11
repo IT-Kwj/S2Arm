@@ -214,6 +214,15 @@ struct dirty_landing {
     uint32_t list_word, list_count;
 };
 
+// 空白图像 / 渲染目标精确描述符键（backend_vulkan_teximg_pre.inc 跨局预建 + 局内专用 RT 配对池共用，全 uint32_t 零填充位）。
+struct teximg_key {
+    uint32_t itype, fmt, sample_fmt, vtype;
+    uint32_t w, h, d, levels, layers, samples;
+    uint32_t usage, flags;
+    uint32_t fmt_n, fmt_list[3];
+    uint32_t view_aspect, view_usage;
+};
+
 struct nvn_gpu_tex_s {
     _Atomic(_Atomic uint64_t *) late_depth_bits;
     uint64_t access_id;
@@ -245,6 +254,8 @@ struct nvn_gpu_tex_s {
     //   fb_snap = 是快照图、fbk 是建它时的整份建图请求（池的形状键）；fb_ready = 用它的段已执行完（栅栏到），图已离开 UNDEFINED、GPU 不再碰它。
     uint8_t fb_snap, fb_ready;
     struct fb_key { uint32_t target, nvn_format, w, h, depth, levels, samples, usage; } fbk;
+    uint8_t tip_key_valid, tip_tracked;
+    struct teximg_key tip_key;
     struct nvn_gpu_tex_s *all_next;
 };
 
@@ -2138,6 +2149,8 @@ static void tex_release_memory(VkDevice d, struct nvn_gpu_tex_s *t, int allow_po
     t->mem_offset = 0;
 }
 
+#include "backend_vulkan_teximg_pre.inc"
+
 // 调用方持 g_mu。贴图 / 视图没有 retired 回调，最后一次引用结束即可销毁。
 static void destroy_tex_locked(struct nvn_gpu_vk *vk, struct nvn_gpu_tex_s *t) {
     newimg_del_locked(t);
@@ -2146,9 +2159,18 @@ static void destroy_tex_locked(struct nvn_gpu_vk *vk, struct nvn_gpu_tex_s *t) {
     if (*pp) *pp = t->all_next;
     // 缺省采样视图不出现在 make_pass 的附件列表。
     LIFE_T0;
-    if (t->view) vkDestroyImageView(vk->d, t->view, NULL);
-    if (t->image) vkDestroyImage(vk->d, t->image, NULL);
-    tex_release_memory(vk->d, t, 1, vk->closing || vk->device_lost);
+    if (t->tip_tracked && t->tip_key_valid) tip_note_destroy(&t->tip_key);
+    if (!vk->closing && !vk->device_lost && t->memory_dedicated && t->tip_key_valid &&
+        !t->sub_block1 && (t->usage & TIP_RT_USAGE_MASK) &&
+        tip_pool_put(vk->d, &t->tip_key, t->image, t->memory, t->view, t->mem_size, t->mem_type)) {
+        t->view = VK_NULL_HANDLE;
+        t->image = VK_NULL_HANDLE;
+        t->memory = VK_NULL_HANDLE;
+    } else {
+        if (t->view) vkDestroyImageView(vk->d, t->view, NULL);
+        if (t->image) vkDestroyImage(vk->d, t->image, NULL);
+        tex_release_memory(vk->d, t, 1, vk->closing || vk->device_lost);
+    }
     LIFE_ADD(7);
     if (t->bc_sbuf) vkDestroyBuffer(vk->d, t->bc_sbuf, NULL);
     if (t->bc_smem) vkFreeMemory(vk->d, t->bc_smem, NULL);
@@ -4116,6 +4138,7 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     texsub_open(g.d);
     g_open = 1;
     rpp_open(d->cache_dir);
+    tip_open(d->cache_dir);
     tex_stg_prewarm();   // 只在这里轻触；不放进首个游戏帧（nvk_stg_pretouch=0 可关闭）
     report_ts_q_prewarm();   // 预热 2×64 槽 report_ts 时间戳查询池进 g_seg_q（nvk_seg_prewarm=0 可关闭）
     stg_headroom_prewarm();   // Step 2D10-B1：把标准 256 KiB 暂存池补齐预触至 192 块（48 MiB，遵守 1/3 预算与 OOM 熔断）
@@ -4240,6 +4263,12 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
         g.close_active = 0;
         pthread_mutex_unlock(&g_mu);
         return fail(err, NVN_GPU_E_TIMEOUT, "close 时限内 RenderPass 预暖线程仍在收尾（保留资源，可再调一次）");
+    }
+    if (!tip_stop_until(deadline)) {
+        pthread_mutex_lock(&g_mu);
+        g.close_active = 0;
+        pthread_mutex_unlock(&g_mu);
+        return fail(err, NVN_GPU_E_TIMEOUT, "close 时限内空白贴图预建线程仍在收尾（保留资源，可再调一次）");
     }
 
     if (g.pending_probe.fence) {
@@ -4399,6 +4428,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
         free(tx);
         tx = tn;
     }
+    tip_drain(g.d);
     texsub_drain(g.d);
     texmem_drain(g.d);
     seg_drain();
@@ -11121,6 +11151,45 @@ static nvn_gpu_rc tex_create_live(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, n
     t->usage = ci.usage;
     t->fb_image_flags = ci.flags;
     t->fb_image_known = 1;
+    VkImageViewUsageCreateInfo vu_def;
+    const void *vu_def_next = view_usage_next(t, sample_fmt, &vu_def);
+    const VkImageAspectFlags def_view_aspect = (t->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? VK_IMAGE_ASPECT_DEPTH_BIT : t->aspect;
+    struct teximg_key tkey;
+    memset(&tkey, 0, sizeof tkey);
+    tkey.itype = (uint32_t)itype;
+    tkey.fmt = (uint32_t)fmt;
+    tkey.sample_fmt = (uint32_t)sample_fmt;
+    tkey.vtype = (uint32_t)vtype;
+    tkey.w = d->d.width;
+    tkey.h = d->d.height;
+    tkey.d = itype == VK_IMAGE_TYPE_3D ? depth : 1u;
+    tkey.levels = levels;
+    tkey.layers = layers;
+    tkey.samples = samples;
+    tkey.usage = (uint32_t)ci.usage;
+    tkey.flags = (uint32_t)ci.flags;
+    tkey.fmt_n = t->fmt_n;
+    for (uint32_t i = 0; i < t->fmt_n && i < 3; i++) tkey.fmt_list[i] = (uint32_t)t->fmt_list[i];
+    tkey.view_aspect = (uint32_t)def_view_aspect;
+    tkey.view_usage = vu_def_next ? (uint32_t)vu_def.usage : 0u;
+    t->tip_key = tkey;
+    t->tip_key_valid = 1;
+
+    struct tip_handle claimed;
+    struct tip_miss miss = {TIP_MISS_NONE, -1};
+    if (tip_claim(&tkey, &claimed, g_tip_diag ? &miss : NULL)) {
+        t->image = claimed.image;
+        t->memory = claimed.memory;
+        t->view = claimed.view;
+        t->mem_size = claimed.mem_size;
+        t->mem_type = claimed.mem_type;
+        t->memory_dedicated = claimed.memory_dedicated;
+        t->tip_tracked = 1;
+        tip_note_live(&tkey, t->mem_size, 0, t->memory_dedicated);
+        goto publish_tex;
+    }
+
+    const uint64_t tip_t0 = g_tip_on ? now_ns() : 0;   // 独立于 tc_t0 / nvk_hitch_log，确保排序使用真实建图耗时
     if (vkCreateImage(g.d, &ci, NULL, &t->image) != VK_SUCCESS) {
         free(t);
         return fail(err, NVN_GPU_E_UNSUPPORTED, "vkCreateImage 拒绝（格式 0x%x / usage 0x%x / %ux%u）", d->d.format, usage, d->d.width, d->d.height);
@@ -11200,8 +11269,8 @@ static nvn_gpu_rc tex_create_live(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, n
     vi.image = t->image;
     vi.viewType = vtype;
     vi.format = sample_fmt;
-    VkImageViewUsageCreateInfo vu; vi.pNext = view_usage_next(t, sample_fmt, &vu);
-    vi.subresourceRange = (VkImageSubresourceRange){(t->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? VK_IMAGE_ASPECT_DEPTH_BIT : t->aspect, 0, levels, 0, itype == VK_IMAGE_TYPE_3D ? 1 : layers};   // 深度模板格式：采样只取深度面
+    vi.pNext = vu_def_next;
+    vi.subresourceRange = (VkImageSubresourceRange){def_view_aspect, 0, levels, 0, itype == VK_IMAGE_TYPE_3D ? 1 : layers};   // 深度模板格式：采样只取深度面
     if (vkCreateImageView(g.d, &vi, NULL, &t->view) != VK_SUCCESS) {
         vkDestroyImage(g.d, t->image, NULL);
         tex_release_memory(g.d, t, 0, 0);
@@ -11209,6 +11278,21 @@ static nvn_gpu_rc tex_create_live(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, n
         return fail(err, NVN_GPU_E_OOM, "默认贴图视图创建失败");
     }
     LIFE_ADD(2);
+    const int tip_learn = g_tip_on && !t->sub_block1 &&
+        ((t->memory_dedicated && (usage & TIP_RT_USAGE_MASK) && req.size >= TIP_MIN_DED_BYTES) ||
+         req.size > TEX_SUB_MAX_ALLOC) && req.size <= TIP_MAX_SINGLE_BYTES;
+    const int tip_miss_note = g_tip_diag && miss.reason != TIP_MISS_NONE &&
+        (t->memory_dedicated || req.size > TEX_SUB_MAX_ALLOC);
+    const uint64_t cold_ns = tip_learn || tip_miss_note ? now_ns() - tip_t0 : 0;
+    if (tip_learn) {
+        t->tip_tracked = 1;
+        tip_note_live(&tkey, req.size, cold_ns, t->memory_dedicated);
+    }
+    if (tip_miss_note) {
+        if (!tip_learn) miss = (struct tip_miss){TIP_MISS_INELIGIBLE, -1};
+        tip_diag_note_miss(&tkey, miss, cold_ns);
+    }
+publish_tex:
     pthread_mutex_lock(&g_mu);
     const int closing = g.closing;
     if (closing || !newimg_add_locked(t)) {
