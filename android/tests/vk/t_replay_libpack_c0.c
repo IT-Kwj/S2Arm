@@ -243,13 +243,18 @@ int main(int argc, char **argv) {
         int ok = 1; for (int c = 0; c < 4; c++) ok &= abs((int)v[c] - (int)want[c]) <= 1;
         CHECK(ok, "bank 0 c0 pixel (%d,%d) got %02x %02x %02x %02x want %02x %02x %02x %02x", x, y, v[0], v[1], v[2], v[3], want[0], want[1], want[2], want[3]);
     }
-    // 负：bank 2（句柄表）/ 错绑定号（arg_id 4 → 28，SPIR-V 没有）都必须出库拒、不画、不被现编兜底成成功
-    struct { const char *tag, *fmt; } neg[2] = {{"bank2", FS_BANK2}, {"arg4", FS_ARG4}};
-    for (int i = 0; i < 2; i++) {
-        compile_calls = 0;
-        drew = run_case(neg[i].tag, neg[i].fmt, vs_spv, vs_n, fs_spv, fs_n, addr, px, &rej, &hit);
-        CHECK(!drew && hit == 0 && rej == 1, "%s: library rejects (hits+%llu rejects+%llu), draw not made", neg[i].tag, (unsigned long long)hit, (unsigned long long)rej);
-    }
+    // 正：bank 2（驱动句柄表 c2 当常量缓冲读，f78924766 起出 slot 2 → NVN_RB_DRV2）→ 库命中、画出来。
+    //   DRV2 表 0x600 / 0x604 = 分离采样器槽 19（C2_SAMP 0x568 + 8 × 19）的低 / 高 4 字节；本夹具没绑任何采样器 → 全 0。
+    //   所以 16 个像素全 0：读的若是 DRV0 会是槽 15 地址字（上面 bank 0 的像素），没画则是读回哨兵 0xEE。
+    compile_calls = 0;
+    drew = run_case("bank2", FS_BANK2, vs_spv, vs_n, fs_spv, fs_n, addr, px, &rej, &hit);
+    CHECK(hit == 1 && rej == 0 && compile_calls == 0, "bank 2 c2: library hit (hits+%llu rejects+%llu, live compiles %d)", (unsigned long long)hit, (unsigned long long)rej, compile_calls);
+    CHECK(drew, "bank 2 c2: one replay draw, none skipped");
+    for (int i = 0; i < 64; i++) CHECK(px[i] == 0, "bank 2 c2: byte %d got %02x want 00 (DRV2 sampler slot 19 unbound)", i, px[i]);
+    // 负：错绑定号（arg_id 4 → 28，SPIR-V 没有）必须出库拒、不画、不被现编兜底成成功
+    compile_calls = 0;
+    drew = run_case("arg4", FS_ARG4, vs_spv, vs_n, fs_spv, fs_n, addr, px, &rej, &hit);
+    CHECK(!drew && hit == 0 && rej == 1, "arg4: library rejects (hits+%llu rejects+%llu), draw not made", (unsigned long long)hit, (unsigned long long)rej);
     uint8_t expected[64];
     drew = run_case("direct-reference", FS_BANK0, vs_spv, vs_n, fs_spv, fs_n, addr, expected, &rej, &hit);
     CHECK(drew && hit == 1, "direct reference rendered");
