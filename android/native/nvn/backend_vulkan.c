@@ -7013,10 +7013,10 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
     }
 
     VkVertexInputBindingDescription vb[16];
-    VkVertexInputAttributeDescription va[16];
+    VkVertexInputAttributeDescription va[NVN_VATTR_MAX];
     VkVertexInputBindingDivisorDescriptionEXT vdiv[16];   // #977：实例除数大于 1 的流
     uint32_t nvb = 0, nva = 0, ndiv = 0;
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < NVN_VATTR_MAX; i++) {
         if (!d->attr[i].fmt) continue;
         VkFormat f = nvn_vk_format(nvn_vattr_fmt_canon(d->attr[i].fmt));   // RGBX → 同宽 RGB（X 不参与）
         if (f == VK_FORMAT_UNDEFINED) {
@@ -7068,6 +7068,19 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
         va[nva].format = f;
         va[nva].offset = d->attr[i].offset;
         nva++;
+    }
+    {   // 属性槽上限按设备（Vulkan 最少 16，Adreno / Turnip 报 32）：超了不静默丢，明确报红。
+        static int vattr_max = -1;
+        if (vattr_max < 0) {
+            VkPhysicalDeviceProperties pp;
+            vkGetPhysicalDeviceProperties(g.phys, &pp);
+            vattr_max = (int)pp.limits.maxVertexInputAttributes;
+        }
+        if ((int)nva > vattr_max) {
+            nvn_gpu_rc bad = fail(err, NVN_GPU_E_UNSUPPORTED, "顶点属性 %u 条超过本设备上限 %d（NVN2 要 32）", nva, vattr_max);
+            destroy_pipe_objects(p);
+            return bad;
+        }
     }
 
     VkPipelineVertexInputStateCreateInfo vin;

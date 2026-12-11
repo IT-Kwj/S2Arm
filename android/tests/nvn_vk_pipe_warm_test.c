@@ -1288,9 +1288,9 @@ static int mode_diag_vary(void) {
     CHECK(d.scans == 43, "victim scans want 43, got %llu", U64(d.scans));
     CHECK(d.samples_fresh == 4 && d.samples_reins == 0, "samples want 4/0, got %llu/%llu", U64(d.samples_fresh), U64(d.samples_reins));
     CHECK_LOG("样本（此前没见过，第 1 条）：最近条目程序身份相同，配方差 1 字节：prim@53 04→07");
-    CHECK_LOG("样本（此前没见过，第 2 条）：最近条目程序身份不同，配方差 1 字节：stream[2].stride@224 00→64");
-    CHECK_LOG("样本（此前没见过，第 3 条）：最近条目程序身份相同，配方差 1 字节：stream[2].stride@224 00→64");
-    CHECK_LOG("样本（此前没见过，第 4 条）：最近条目程序身份相同，配方差 1 字节：stream[2].stride@224 00→65");
+    CHECK_LOG("样本（此前没见过，第 2 条）：最近条目程序身份不同，配方差 1 字节：stream[2].stride@288 00→64");
+    CHECK_LOG("样本（此前没见过，第 3 条）：最近条目程序身份相同，配方差 1 字节：stream[2].stride@288 00→64");
+    CHECK_LOG("样本（此前没见过，第 4 条）：最近条目程序身份相同，配方差 1 字节：stream[2].stride@288 00→65");
     // 开机行 1 + 窗口行 3（三次 flush）+ 样本行 4 = 8 条，每条出来时清单锁都得是空的
     CHECK(g_probe_n == g_nlogs && g_probe_n == 8, "lock probe must run once per diag line (probe %d, lines %d, want 8)", g_probe_n, g_nlogs);
     CHECK(g_probe_blocked == 0, "%d diag line(s) were logged while holding the list lock", g_probe_blocked);

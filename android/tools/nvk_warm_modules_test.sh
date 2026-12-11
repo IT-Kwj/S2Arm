@@ -207,7 +207,7 @@ import os, pathlib, subprocess, sys
 from contextlib import contextmanager
 tmp, revision = map(pathlib.Path, sys.argv[1:])
 program, = revision.glob('shaders/direct/warm-vk/*/programs-*.bin')
-pipe = program.with_name('pipes-v2-352.bin')
+pipe, = program.parent.glob('pipes-v2-*.bin')   # 名字带配方字节数（NVK_PW_DESC_BYTES），按通配取
 def check(programs, pipes):
     subprocess.run([tmp/'t_seed', '--installed', revision, tmp/'cache', str(programs), str(pipes)], check=True, timeout=10)
     print(f'loaded programs={programs} pipes={pipes}', flush=True)
@@ -303,7 +303,7 @@ for entry in list(warm_vk.iterdir()):   # 上一段把 cohort 目录换成了别
 seed_dir, = warm_vk.iterdir()
 nw = seed_dir/'nowindow'
 nw_prog, = nw.glob('*.program')
-nw_pipe = nw/'pipes-v2-352.bin'
+nw_pipe, = nw.glob('pipes-v2-*.bin')
 assert nw_prog.is_symlink() and nw_pipe.is_symlink(), 'installer must publish nowindow leaves as object links'
 
 class Red(Exception):
