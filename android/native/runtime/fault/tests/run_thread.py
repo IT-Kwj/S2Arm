@@ -35,6 +35,11 @@ def valid_output(status, text, expected_exit=0, contains=None):
             and (expected_exit!=0 or not re.search(r"\bFAIL\b",text)))
 
 def sha(p): return hashlib.sha256(p.read_bytes()).hexdigest()
+class ColimaGone(Exception):
+    """程序没进虚拟机就失败：回显里没有 S2A_EXIT 标记、且 colima ssh 报虚拟机不在（中途被停）。环境未就绪，不是被测代码的结论。"""
+COLIMA_GONE=re.compile(r'colima (is )?not running')
+def colima_gone(stdout):
+    return not re.search(r'^S2A_EXIT=\d+$',stdout,re.M) and bool(COLIMA_GONE.search(stdout))
 def main():
     ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--out',type=Path,required=True);ap.add_argument('--cc',default=None);args=ap.parse_args()
     final=args.out.resolve()
@@ -77,6 +82,8 @@ def main():
         p=subprocess.run([str(x) for x in cmd],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=30,env={**(cenv if guest and colima else os.environ),**env})
         status=p.returncode
         if guest and colima:
+            if colima_gone(p.stdout):
+                (out/(name+'.log')).write_text(p.stdout);raise ColimaGone(f'{name}：'+p.stdout.strip().splitlines()[-1][:200])
             m=re.search(r'^S2A_EXIT=(\d+)$',p.stdout,re.M);status=int(m.group(1)) if m else -1
         (out/(name+'.log')).write_text(p.stdout);ok=valid_output(status,p.stdout,code,contains)
         result['commands'].append({'argv':[str(x) for x in cmd],'exit':status,'expected_exit':code,'pass':ok,'log':name+'.log'})
@@ -149,6 +156,8 @@ def main():
         result['pass']=result['source_unchanged'] and all(c['pass'] for c in result['commands'])
         (out/'results.json').write_text(json.dumps(result,indent=2)+'\n')
         if not result['pass']:raise RuntimeError('source changed')
+    except ColimaGone as gone:   # 中途 colima 被停：整步按环境未就绪退 75，不记成某个变体退出码不符的红（列车会据此把无关的支判成「弄红的」退回）
+        print(f'🟡 线程联合单测：跑到一半 colima 虚拟机不在了（{gone}；环境未就绪）',flush=True);sys.exit(75)
     finally:   # 成败都把日志与 results.json 拷回 --out，再删真实家目录下的临时目录（门禁反复红也不在家目录攒变异体副本）
         if scratch:
             final.mkdir(parents=True,exist_ok=True)
