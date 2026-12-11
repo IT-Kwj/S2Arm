@@ -55,7 +55,7 @@ struct mirror_exact { uint64_t sub; unsigned n; struct byte_range ranges[EXACT_R
 struct buf_limbo { struct buf_limbo *next; nvn_gpu_buf buf; };
 struct mirror { nvn_gpu_buf buf; struct buf_limbo *lnode; /* 放 buf 时进待放链的节点：和 buf 同时备好，放出路径不分配 */ uint64_t *synced, *sub, *checked; uint64_t seen_map; uint8_t seen_ok, path; uint64_t use_sub, use_fence, prev_fence;
                 uint64_t *stale, *stale_sum; uint64_t log_cur, log_id, alias_sub; uint64_t rd_ser, rd_k;   // rd_*：读数（nvk_draw_same 比对档）：上次读这份镜像日志时的日志序号 / 第几次读
-                uint64_t rd_clean_ser; uint8_t rd_clean_ok;   // 成功读日志之前取到的已发布序号
+                uint64_t rd_clean_ser, rd_clean_map; uint8_t rd_clean_ok;   // 成功读日志之前取到的已发布序号 / 映射代号
                 struct read_set reads; struct mirror_exact *exact; };
 // 每个池最多两份镜像。平时只有第 0 份；游戏的 Finish 被放行、不等上一帧做完时（rp_exec.c nvn_be_finish_publish），每帧换一份用：
 // 上一帧的活显卡还在做，读的是另一份。两份各记各的页代号，换回来时自己把这两帧里变过的页补上。
@@ -959,9 +959,10 @@ static inline void sync_run(struct gw_cursor *cursor, struct shadow *s, struct m
 }
 static int resolve_part_locked(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t size, struct shadow *s, struct mirror *m, int count_resolve);
 // 收日志事件和重建只在序号缓存未命中时发生；回放的旧页位图独立于日志游标。
+static _Atomic uint64_t g_lser_env_moved;   // rp_lser_env_moved（rp_res.h）的缓冲镜像计数
 static __attribute__((noinline)) int log_read_events(struct shadow *s, struct mirror *m, uint64_t prev_ser, uint64_t prev_k) {
     int settled = 0;
-    const uint64_t rser = nvn_dirty_log_serial ? nvn_dirty_log_serial(&settled) : 0;
+    const uint64_t rser = nvn_dirty_log_serial ? nvn_dirty_log_serial(&settled) : 0, rmap = nvn_dirty_mapping_generation();
     struct log_fill f = {s, m, 0};
     const uint64_t cur0 = m->log_cur;
     const int read = nvn_dirty_log_read(s->span, m->log_id, &m->log_cur, log_event, &f);
@@ -971,7 +972,7 @@ static __attribute__((noinline)) int log_read_events(struct shadow *s, struct mi
         return log_rebuild(s, m);
     }
     m->rd_clean_ok = (uint8_t)(settled != 0);
-    m->rd_clean_ser = rser;
+    m->rd_clean_ser = rser; m->rd_clean_map = rmap;
     if (f.n) {
         g_tl_cur0 = cur0; g_tl_cur1 = m->log_cur; g_tl_prev_ser = prev_ser;
         g_tl_prev_gap = m->rd_k - prev_k;
@@ -986,7 +987,7 @@ static int resolve_log(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t
     const uint64_t prev_ser = m->rd_ser, prev_k = m->rd_k;
     m->rd_ser = rser; m->rd_k = ++g_rdk;
     // 缓存的号已发布，之后若有未发布的写者，也会先推进 ser。
-    if (!(m->rd_clean_ok && rser == m->rd_clean_ser) && !log_read_events(s, m, prev_ser, prev_k)) {
+    if (!(m->rd_clean_ok && rser == m->rd_clean_ser && !rp_lser_env_moved(m->rd_clean_map, &g_lser_env_moved, "缓冲镜像")) && !log_read_events(s, m, prev_ser, prev_k)) {
         log_drop(m);
         return resolve_part_locked(addr, len, mem, size, s, m, 0);
     }

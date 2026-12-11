@@ -77,7 +77,7 @@ struct rp_tex {
     uint64_t (*runs)[2]; int nruns;   // 虚拟池贴图：背后连续物理页的段（物理地址、字节数）；0 = 还没缓存，-1 = 段太多不缓存
     const void *span;          // 跟踪区间句柄（nvn_dirty_span）：NULL = 这段内存没被写跟踪，只能每次保守查
     const void *log_span; uint64_t log_id, log_cur; uint64_t rd_ser;   // rd_ser：读数（nvk_draw_same 比对档）：上次读这张贴图日志时的日志序号   // 脏页日志游标（tex_log_arm 起；log_ok 为 0 时不用）
-    uint64_t rd_clean_ser;
+    uint64_t rd_clean_ser, rd_clean_map;   // 成功读日志之前取到的已发布序号 / 映射代号（序号快路核对，见 rp_res.h rp_lser_env_moved）
     const uint8_t *mem; uint64_t size;
     uint32_t rs_w, rs_h;       // 内部分辨率：已缩时后端存储的实际宽高（游戏看到的仍是 d.width / d.height）
     nvn_gpu_tex_desc gd;       // 建图描述（只在内部分辨率开着时记）：换存储按它照建
@@ -1346,12 +1346,13 @@ static void tex_log_event(void *u, uintptr_t a, uintptr_t b) {
 // 弱链接[replay]：nvn_dirty_log_serial
 uint64_t nvn_dirty_log_serial(int *settled) __attribute__((weak));
 static uint64_t vt_lser(int *settled);   // 定义在取视图跟踪那一节
+static _Atomic uint64_t g_lser_env_moved;   // rp_lser_env_moved（rp_res.h）的 CPU 贴图计数
 static __attribute__((noinline)) int tex_check_dirty(struct rp_tex *x, const tex_t *t) {
     uint64_t wlo, whi; tex_window(t, &wlo, &whi);   // 只看池里那段：池外字节恒按 0（rp_tex_src），不会被写
     const uintptr_t a = (uintptr_t)t->mem + wlo; const uint64_t n = whi - wlo;
     if (x->log_ok) {
         int settled = 0;
-        const uint64_t rser = nvn_dirty_log_serial ? nvn_dirty_log_serial(&settled) : 0;
+        const uint64_t rser = nvn_dirty_log_serial ? nvn_dirty_log_serial(&settled) : 0, rmap = nvn_dirty_mapping_generation();
         struct tex_byte_runs runs;
         struct tex_log_q q = { .a = a, .b = a + n };
         if (x->byte_cache && !g_tex_auto.cooldown && !wlo && whi == t->L.size) {
@@ -1362,7 +1363,7 @@ static __attribute__((noinline)) int tex_check_dirty(struct rp_tex *x, const tex
         { int st_; g_tl_up_prevser = x->rd_ser; x->rd_ser = vt_lser(&st_); }
         if (x->log_span == x->span && nvn_dirty_log_read(x->log_span, x->log_id, &x->log_cur, tex_log_event, &q)) {
             x->rd_clean_ok = (uint8_t)(settled != 0);
-            x->rd_clean_ser = rser;
+            x->rd_clean_ser = rser; x->rd_clean_map = rmap;
             rp_perf_add(RP_PERF_TEX_LOG_N, 1); rp_perf_add(RP_PERF_TEX_LOG_EV, q.ev);
             return q.hit && (!q.runs || !tex_bytes_unchanged(x, t, &runs));
         }
@@ -1377,7 +1378,7 @@ static __attribute__((noinline)) int tex_check_dirty(struct rp_tex *x, const tex
 static inline __attribute__((always_inline)) int tex_content_dirty(struct rp_tex *x, const tex_t *t) {
     // 已发布的缓存序号若仍是当前号，期间没有新开始的追加或作废。
     if (x->log_ok && x->rd_clean_ok && x->log_span == x->span &&
-        nvn_dirty_log_serial && nvn_dirty_log_serial(NULL) == x->rd_clean_ser) {
+        nvn_dirty_log_serial && nvn_dirty_log_serial(NULL) == x->rd_clean_ser && !rp_lser_env_moved(x->rd_clean_map, &g_lser_env_moved, "CPU 贴图")) {
         rp_perf_add(RP_PERF_TEX_LOG_N, 1);
         return 0;
     }
