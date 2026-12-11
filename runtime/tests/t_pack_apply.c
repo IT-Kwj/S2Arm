@@ -741,6 +741,16 @@ int main(void) {
       CHECK(sh(c) == 0, "⑬d 已在且长度对的不重写（修改时间不变）");
       snprintf(c, sizeof c, "printf '\\011' | dd of='%s/game.img' bs=1 seek=8 conv=notrunc 2>/dev/null && rm -rf '%s/exefs' && printf '' > '%s/.applied'", G, G, G); sh(c);
       CHECK(s2a_pack_apply(D) == 0, "⑬e 格式号 9（维护者 11-17：版本号不认不再整个拒绝）→ 打一行后按格式 1 照常解开");
+      // ⑬g D-6BQ7（12-10 iPhone 实测）：新 IMG 里 ctl/control.nacp 内容变了、长度没变（NACP 固定 0x4000 字节，游戏更新 / 改存档属主都是这样），
+      //   机上旧的那份原先按「长度对就跳过」留着，宿主照读旧 NACP。期望 = 新夹具文件本身：同长度不同内容要换成新内容，.applied = 新清单号
+      snprintf(c, sizeof c, "printf NACQ > '%s/src/nacp2' && printf 'exefs/main.npdm\t%s/src/npdm\nctl/control.nacp\t%s/src/nacp2\n' > '%s/src/others2.tsv'"
+               " && python3 '%s/pack/img.py' build - '%s/src/others2.tsv' '%s/game.img' --gid 0100abcd00000000 --pack-id img124 > /dev/null"
+               " && printf 'game.img\t%%s\tx\nshaders/direct/keys.tsv\t1\tx\n' $(stat -f %%z '%s/game.img' 2>/dev/null || stat -c %%s '%s/game.img') > '%s/index.tsv'"
+               " && printf '{\"version\":3,\"format\":\"img\",\"imgFile\":\"game.img\",\"index_sha256\":\"img124\"}' > '%s/manifest.json'",
+               D, D, D, D, R, D, G, G, G, G, G); CHECK(sh(c) == 0, "⑬g 造同长度新 IMG 夹具");
+      CHECK(s2a_pack_apply(D) == 0, "⑬g 应用新 IMG 成功");
+      snprintf(c, sizeof c, "cmp -s '%s/src/nacp2' '%s/ctl/control.nacp' && cmp -s '%s/src/npdm' '%s/exefs/main.npdm' && test \"$(cat '%s/.applied')\" = img124", D, G, D, G, G);
+      CHECK(sh(c) == 0, "⑬g 同长度不同内容的 ctl/control.nacp 换成新 IMG 里的、内容相同的 main.npdm 照旧、.applied = img124");
       { // ⑬f D-4VAX（本体目录表路径区错位：表里出现「…/0100000000000823/」这种相邻两条路径首尾拼成的一截，原先当文件写 → 每次同一处 -4 EISDIR）：
         //   读表自检，路径以「/」结尾 / 有重复路径 = 本体被改坏 → 不硬解，判 IMG 坏（码 ios_install_img_corrupt），现场写明。期望手写
         // 两条都先用 img.py 造合法表、再在文件里改字节（img.py 自己不写「/」结尾项、也不写重复项，见 pack/img.py toc_bytes）：

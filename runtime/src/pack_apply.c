@@ -200,22 +200,31 @@ out:
     close(fd); return rc;
 }
 static void img_free(img_ent *e, size_t n) { for (size_t i = 0; i < n; i++) free(e[i].rel); free(e); }
-// 把目录表里的文件解到资源包根：已在且长度对的跳过（重复调用是空操作）；先写 .img.tmp 再改名，断了不留半个文件。→ 0 / 负数（g_untar_err 记现场）
+// 把目录表里的文件解到资源包根：已在且逐字节同 IMG 里那份的跳过（重复调用是空操作）；先写 .img.tmp 再改名，断了不留半个文件。→ 0 / 负数（g_untar_err 记现场）
+//   只比长度不够（12-10 D-6BQ7）：NACP 固定 0x4000 字节，游戏更新换了 control.nacp 内容、长度不变，机上旧的那份按「长度对」留着，宿主照读旧 NACP
 static int img_extract_at(const char *ip, const char *root, unsigned *nf, uint64_t *nb);
 static int img_extract(const char *root, unsigned *nf, uint64_t *nb) {
     char ip[2200]; snprintf(ip, sizeof ip, "%s/game.img", root); return img_extract_at(ip, root, nf, nb);
 }
 // 同上，IMG 在任意路径 ip（安卓两件套：.img 还在导入文件夹里，小文件解进暂存目录 root）
+// 机上文件 p 与 IMG（fd）里 [off, off+len) 逐字节相同 → 1（a、b 各 1 MB 缓冲）；打不开 / 读不全 / 不同 → 0（调用方重写）
+static int img_same(int fd, uint64_t off, uint64_t len, const char *p, uint8_t *a, uint8_t *b) {
+    int f = open(p, O_RDONLY); if (f < 0) return 0; int same = 1;
+    for (uint64_t done = 0; done < len && same;) { size_t want = len - done > (1u << 20) ? (1u << 20) : (size_t)(len - done);
+        if (pread(fd, a, want, (off_t)(off + done)) != (ssize_t)want || pread(f, b, want, (off_t)done) != (ssize_t)want || memcmp(a, b, want)) same = 0; else done += want; }
+    close(f); return same;
+}
 static int img_extract_at(const char *ip, const char *root, unsigned *nf, uint64_t *nb) {
     img_ent *e; size_t n; int rc = img_toc_file(ip, &e, &n); if (rc) return rc > 0 ? 0 : rc;
     int fd = open(ip, O_RDONLY); if (fd < 0) { img_free(e, n); return -10; }
-    uint8_t *buf = malloc(1 << 20); rc = 0;
+    uint8_t *buf = malloc(2u << 20), *cmp = buf ? buf + (1u << 20) : NULL; rc = 0;
+    if (!buf) { close(fd); img_free(e, n); untar_err("从 IMG 解（缓冲）", ip, ENOMEM); return -4; }
     uint64_t all = 0, got = 0; for (size_t i = 0; i < n; i++) all += e[i].len;
     PHASE(2, 0, all);
     for (size_t i = 0; i < n && !rc; i++) {
         if (!safe(e[i].rel)) { untar_err("IMG 路径不安全", e[i].rel, EINVAL); rc = -3; break; }
         char p[2400], tmp[2500]; struct stat st; snprintf(p, sizeof p, "%s/%s", root, e[i].rel);
-        if (!stat(p, &st) && S_ISREG(st.st_mode) && (uint64_t)st.st_size == e[i].len) { got += e[i].len; PHASE(2, got, all); continue; }
+        if (!stat(p, &st) && S_ISREG(st.st_mode) && (uint64_t)st.st_size == e[i].len && img_same(fd, e[i].off, e[i].len, p, buf, cmp)) { got += e[i].len; PHASE(2, got, all); continue; }
         clear_stale(root, p);
         if (mkdirs(p)) { rc = -4; break; }
         snprintf(tmp, sizeof tmp, "%s.img.tmp", p); int o = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
