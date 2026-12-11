@@ -1512,9 +1512,10 @@ static void link_map_side(struct s2a_jv map, const char *side, char *out, size_t
     struct s2a_jv arr; int n; size_t o = 0; out[0] = 0;
     if (s2a_jv_obj_find(map, side, &arr) || (n = s2a_jv_arr_count(arr)) < 0) { snprintf(out, cap, "?"); return; }
     if (!n) { snprintf(out, cap, "-"); return; }
+    struct s2a_jv_it arr_it; s2a_jv_arr_begin(arr, &arr_it);   // 顺序取（见 jv.h s2a_jv_arr_next）
     for (int i = 0; i < n && o < cap; i++) {
         struct s2a_jv pair, a, b; uint32_t lg, ph;
-        if (s2a_jv_arr_item(arr, i, &pair) || s2a_jv_arr_count(pair) != 2 || s2a_jv_arr_item(pair, 0, &a) || s2a_jv_arr_item(pair, 1, &b) ||
+        if (s2a_jv_arr_next(&arr_it, &pair) != 1 || s2a_jv_arr_count(pair) != 2 || s2a_jv_arr_item(pair, 0, &a) || s2a_jv_arr_item(pair, 1, &b) ||
             s2a_jv_u32(a, &lg) || s2a_jv_u32(b, &ph)) { snprintf(out, cap, "?"); return; }
         int w = snprintf(out + o, cap - o, "%s%u>%u", i ? "," : "", lg, ph);
         if (w < 0) return;
