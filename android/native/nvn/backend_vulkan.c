@@ -902,6 +902,7 @@ uint64_t nvn_vk_dbg_created(int which) { return which >= 0 && which < OC_N ? __a
 static void pc_drop_view(VkImageView v);
 static void pc_drop_view_fast(struct nvn_gpu_view_s *view, VkImageView v);   // 视图销毁：按反查表只拆它当过的帧缓冲
 static void pc_fb_note_desc(const nvn_gpu_pass_desc *d, int slot, uint32_t gen, VkFramebuffer fb);   // 记「这些附件视图当过这个帧缓冲」
+static _Thread_local struct nvn_gpu_view_s *t_noatt_used;   // 本线程上一次 make_pass 挂的零附件哑视图（没挂为 NULL）：pc_fb_note_desc 紧接着登记反查表
 static void pc_destroy_all(void);
 enum { PIPE_HT_N = 1024 };
 static uint64_t g_desc_ns[4], g_desc_nw, g_desc_sets, g_desc_hit;   // 描述符四步：分配 / 构造写入项 / 写入 / 绑定；写入的描述符条数；重写的组数
@@ -8123,6 +8124,8 @@ static void pc_fb_note_desc(const nvn_gpu_pass_desc *d, int slot, uint32_t gen, 
     for (uint32_t i = 0; i < d->ncolor && i < 8; i++) if (d->color[i].view) pc_fb_note(d->color[i].view, slot, gen, fb);
     if (d->depth.view) pc_fb_note(d->depth.view, slot, gen, fb);
     if (d->stencil.view && d->stencil.view != d->depth.view) pc_fb_note(d->stencil.view, slot, gen, fb);
+    // 零附件通道：帧缓冲挂的是哑视图（make_pass 里选的，同线程紧接着到这里），也要进反查表，否则 close 放哑视图时这项帧缓冲反查不到（C201 自检残留）
+    if (t_noatt_used) pc_fb_note(t_noatt_used, slot, gen, fb);
 }
 static void pc_destroy_all(void) {
     pthread_mutex_lock(&g_pc_mu);
@@ -8185,6 +8188,7 @@ static VkRenderPass make_pass(const nvn_gpu_pass_desc *d, VkImageView fb_views[9
                               VkExtent2D *granularity) {
     uint32_t a = 0, ncol = 0;
     VkAttachmentReference stencil_ref;
+    t_noatt_used = NULL;
     for (uint32_t i = 0; i < d->ncolor && i < 8; i++) {
         struct nvn_gpu_view_s *v = d->color[i].view;
         if (!v) { col[ncol].attachment = VK_ATTACHMENT_UNUSED; col[ncol].layout = VK_IMAGE_LAYOUT_UNDEFINED; ncol++; continue; }   // 颜色槽里的空位
@@ -8247,6 +8251,7 @@ static VkRenderPass make_pass(const nvn_gpu_pass_desc *d, VkImageView fb_views[9
     if (!a) {   // 零附件通道：挂哑颜色附件（尺寸 ≥ 帧缓冲、R8、1 样本、DONT_CARE），驱动按普通单附件通道走（#697 根修）
         struct nvn_gpu_view_s *v = noatt_dummy_view(d->w, d->h, d->layers ? d->layers : 1);
         if (!v) return VK_NULL_HANDLE;
+        t_noatt_used = v;
         att_tex[0] = v->tex;
         memset(&att[0], 0, sizeof att[0]);
         att[0].format = NOATT_DUMMY_VK_FORMAT;
