@@ -55,7 +55,7 @@ int nvn_plat_flag(const char *name, int dflt);
 #define NVK_VIEW_REUSE_DEFAULT 1
 
 // 管线里 UBO 超过设备动态上限时挑几个做动态（nvk_dyn_ubo_part，backend_vulkan.c）的缺省值：鸿蒙开，其余平台没有读数，缺省关。
-#if defined(__OHOS__)
+#if defined(__OHOS__) || defined(__ANDROID__)
 #define NVK_DYN_UBO_PART_DEFAULT 1
 #else
 #define NVK_DYN_UBO_PART_DEFAULT 0
@@ -64,14 +64,14 @@ int nvn_plat_flag(const char *name, int dflt);
 // 一笔绘制「和上一笔一样」的段短路（nvk_draw_same，rp_draw_same.inc）的缺省值：鸿蒙开、其余关。
 //   12-03：鸿蒙按 1 档编回放核整套（-D__OHOS__）有 14 项红，#293 已修（回放核心四档 0 红）。
 //   真机帧回放 f2c-archA-same1 / same2（f6600 走动重场景 2886 笔）：比对档没有新增红、开与比对出图逐遍相同；主回放循环开 28.05 / 28.04 对关 28.10 / 28.53 ms（约 1%）。
-#if defined(__OHOS__)
+#if defined(__OHOS__) || defined(__ANDROID__)
 #define NVK_DRAW_SAME_DEFAULT 1
 #else
 #define NVK_DRAW_SAME_DEFAULT 0
 #endif
 
 // 首用跳过时正在计遮挡的笔不跳（nvk_fu_occl，rp_draw.c rp_fu_skip_why；同苹果端 fd29da0ed2）的缺省值：鸿蒙开，安卓缺省关（没有读数）。
-#if defined(__OHOS__)
+#if defined(__OHOS__) || defined(__ANDROID__)
 #define NVK_FU_OCCL_DEFAULT 1
 #else
 #define NVK_FU_OCCL_DEFAULT 0
