@@ -813,8 +813,8 @@
 "initFail.reason.generic" = "Un problème est survenu au démarrage.";
 "initFail.reason.files" = "Des fichiers du jeu sont manquants. Importez-les à nouveau : dans S2Arm sur votre ordinateur, choisissez de nouveau « Envoyer sur l’iPhone » pour ce jeu.";
 "initFail.reason.files.tv" = "Des fichiers du jeu sont manquants. Importez-les à nouveau : dans S2Arm sur votre ordinateur, choisissez de nouveau « Installer sur l’Apple TV » pour ce jeu.";
-"initFail.reason.shaders" = "La puce graphique de cet appareil ne peut pas exécuter S2Arm (il faut une puce A13 / M1 ou plus récente). Essayez un iPhone ou un iPad plus récent.";
-"initFail.reason.shaders.tv" = "La puce graphique de cet appareil ne peut pas exécuter S2Arm (il faut une puce A13 / M1 ou plus récente). Essayez un appareil plus récent.";
+"initFail.reason.shaders" = "La puce graphique de cet appareil ne peut pas exécuter S2Arm (il faut une puce A14 / M1 ou plus récente). Essayez un iPhone ou un iPad plus récent.";
+"initFail.reason.shaders.tv" = "La puce graphique de cet appareil ne peut pas exécuter S2Arm (il faut une puce A14 / M1 ou plus récente). Essayez un appareil plus récent.";
 "initFail.reason.heap" = "Ce jeu a besoin de plus de mémoire. C’est noté : touchez à nouveau Démarrer et il se lancera.";
 "initFail.reason.exec" = "Le système n’autorise pas l’exécution du code de ce jeu : la signature de son programme n’est pas acceptée. Dans S2Arm sur votre ordinateur, choisissez « Envoyer sur l’iPhone » pour ce jeu afin de le réinstaller, puis rouvrez-le.";
 "initFail.reason.exec.tv" = "Le système n’autorise pas l’exécution du code de ce jeu : la signature de son programme n’est pas acceptée. Dans S2Arm sur votre ordinateur, choisissez « Installer sur l’Apple TV » pour ce jeu afin de le réinstaller, puis rouvrez-le.";

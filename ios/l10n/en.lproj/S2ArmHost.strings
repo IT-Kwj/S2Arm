@@ -819,8 +819,8 @@
 "initFail.reason.generic" = "Something went wrong during startup.";
 "initFail.reason.files" = "Game files are missing. Import them again: in S2Arm on your computer, choose \"Push to iPhone\" for this game again.";
 "initFail.reason.files.tv" = "Game files are missing. Import them again: in S2Arm on your computer, choose \"Install on Apple TV\" for this game again.";
-"initFail.reason.shaders" = "This device's graphics chip can't run S2Arm (it needs an A13 / M1 or newer chip). Try a newer iPhone or iPad.";
-"initFail.reason.shaders.tv" = "This device's graphics chip can't run S2Arm (it needs an A13 / M1 or newer chip). Try a newer device.";
+"initFail.reason.shaders" = "This device's graphics chip can't run S2Arm (it needs an A14 / M1 or newer chip). Try a newer iPhone or iPad.";
+"initFail.reason.shaders.tv" = "This device's graphics chip can't run S2Arm (it needs an A14 / M1 or newer chip). Try a newer device.";
 "initFail.reason.heap" = "This game needs more memory. It has been noted, so tap Start again and it will run.";
 "initFail.reason.exec" = "The system won't let this game's code run: the signature on this game's program isn't accepted. In S2Arm on your computer, choose \"Push to iPhone\" for this game to reinstall it, then open it again.";
 "initFail.reason.exec.tv" = "The system won't let this game's code run: the signature on this game's program isn't accepted. In S2Arm on your computer, choose \"Install on Apple TV\" for this game to reinstall it, then open it again.";

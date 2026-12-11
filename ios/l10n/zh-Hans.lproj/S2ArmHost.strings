@@ -819,8 +819,8 @@
 "initFail.reason.generic" = "启动过程中出了问题。";
 "initFail.reason.files" = "游戏文件缺失，请重新导入：在电脑上的 S2Arm 里对这款游戏再点一次「推到 iPhone」。";
 "initFail.reason.files.tv" = "游戏文件缺失，请重新导入：在电脑上的 S2Arm 里对这款游戏再点一次「装到 Apple TV」。";
-"initFail.reason.shaders" = "这台设备的图形芯片跑不了 S2Arm（需要 A13 / M1 或更新的芯片）：换一台更新的 iPhone / iPad 再试。";
-"initFail.reason.shaders.tv" = "这台设备的图形芯片跑不了 S2Arm（需要 A13 / M1 或更新的芯片）：换一台更新的设备再试。";
+"initFail.reason.shaders" = "这台设备的图形芯片跑不了 S2Arm（需要 A14 / M1 或更新的芯片）：换一台更新的 iPhone / iPad 再试。";
+"initFail.reason.shaders.tv" = "这台设备的图形芯片跑不了 S2Arm（需要 A14 / M1 或更新的芯片）：换一台更新的设备再试。";
 "initFail.reason.heap" = "这款需要更多内存，已经记下，再点一次开始就能进。";
 "initFail.reason.exec" = "系统不允许运行这款游戏的代码：这款游戏程序的签名不被系统认可。请在电脑上的 S2Arm 对这款游戏点「推到 iPhone」重新安装后再打开。";
 "initFail.reason.exec.tv" = "系统不允许运行这款游戏的代码：这款游戏程序的签名不被系统认可。请在电脑上的 S2Arm 对这款游戏点「装到 Apple TV」重新安装后再打开。";
