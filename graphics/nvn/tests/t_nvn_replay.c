@@ -231,7 +231,10 @@ int nvn_gpu_arena_fill_take(uint64_t t) {
     }
     return 0; }
 void nvn_gpu_cmd_abort(nvn_gpu_cmd c) { fill_run_to(UINT64_MAX); c->live = 0; g_aborts++; }
+// t_fence_sync：后端收到提交那一刻，被盯的同步对象是否已按这次的栅栏值对游戏线程可见（可见即可能等到后端还没见过的值）
+static const sync_t *g_watch_sync; static int g_watch_pub_at_commit = -1;
 nvn_gpu_rc nvn_gpu_cmd_commit(nvn_gpu_cmd c, uint64_t signal, nvn_gpu_done_fn done, void *user, nvn_gpu_err *err) {
+    if (g_watch_sync) { uint64_t v = 0; g_watch_pub_at_commit = sync_published(g_watch_sync, &v) && v == signal; }
     (void)err; fill_run_to(UINT64_MAX); c->live = 0; g_commits++; g_last_signal = signal; if (!c->is_pre) { g_main_commits++; if (g_ncd < 16) g_cd[g_ncd++] = g_gdraws; } g_pend[g_npend].fn = done; g_pend[g_npend].user = user; g_pend[g_npend].signal = signal; g_pend[g_npend].nts = c->nts; memcpy(g_pend[g_npend].ts, c->ts, sizeof c->ts); g_npend++; return (nvn_gpu_rc){NVN_GPU_OK}; }
 nvn_gpu_rc nvn_gpu_fence_wait(uint64_t v, uint64_t timeout_ns, nvn_gpu_err *err) { (void)timeout_ns; (void)err; if (g_auto_done && v > g_fdone && g_npend) fake_complete(NVN_GPU_DONE_OK); return (nvn_gpu_rc){v <= g_fdone ? NVN_GPU_OK : NVN_GPU_E_TIMEOUT}; }
 // 贴图 / 视图 / 采样器 / 上传：只记账。贴图的 echo：第 0 级第 0 层（三维 = 整个体积）最近一次上传的源，copy_tex_buf 读回它（帧回放载回核对）
@@ -895,8 +898,18 @@ static void t_fence_sync(void) {
     sync_t s; memset(&s, 0, sizeof s); stream a = {0};
     uint8_t *r = put(&a, OP_FENCE_SYNC, 8); sync_t *ps = &s; memcpy(r, &ps, 8); end(&a);
     uint64_t f0 = nvn_be_last_fence();
-    submit1(&a); fake_complete(NVN_GPU_DONE_OK);
-    uint64_t got = 0; CHECK(sync_published(&s, &got) == 1 && got == f0 + 64 && nvn_be_last_fence() == f0 + 64);
+    g_watch_sync = &s; g_watch_pub_at_commit = -1;
+    submit1(&a);
+    g_watch_sync = NULL;
+    // 提交交给后端之前不许可见：否则游戏线程等这个值，后端回「从未提交过」、前端报超时
+    CHECK(g_watch_pub_at_commit == 0);
+    uint64_t got = 0; CHECK(sync_published(&s, &got) == 1 && got == f0 + 64 && nvn_be_last_fence() == f0 + 64);   // 提交之后：按这次提交的栅栏值发布
+    fake_complete(NVN_GPU_DONE_OK);
+    // 同一次提交里先录栅栏、后等它（首次围栏的对象）：队列内顺序成立，不报未实现
+    sync_t s2; memset(&s2, 0, sizeof s2); stream b = {0}; sync_t *p2 = &s2;
+    uint8_t *r1 = put(&b, OP_FENCE_SYNC, 8); memcpy(r1, &p2, 8); uint8_t *r2 = put(&b, OP_WAIT_SYNC, 8); memcpy(r2, &p2, 8); end(&b);
+    const uint64_t un0 = nvn_unimpl_count("sync", "wait_sync_unpublished"); submit1(&b); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(nvn_unimpl_count("sync", "wait_sync_unpublished") == un0 && sync_published(&s2, &got) == 1 && got == f0 + 128);
 }
 
 // CALL 目标核对替身（真身在 hle_nvn.c，本单测不链前端）：缺省都算活录制；用例把 g_call_reused 设成某个句柄，它就回 -1（块已被复用）
