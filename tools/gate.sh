@@ -69,6 +69,10 @@ apple_step() {
 #   GATE_HOOK_ONLY 也原样转给钩子：认它的钩子（graphics/gate.sh 的子项键与它自己的 GATE_ONLY 本机键是两套）按它挑，其余钩子只看 GATE_ONLY；
 #   下文统一 unset GATE_ONLY / GATE_SKIP（远端计划用），这里先记下
 HONLY=${GATE_HOOK_ONLY:-}; HSKIP=${GATE_HOOK_SKIP:-}; unset GATE_HOOK_ONLY GATE_HOOK_SKIP
+# 调用方定派的钩子（12-10 列车：runtime 钩子派不派只看列车按组真实输入算出的「该跑组数 > 0」，路由表不再对这个钩子另判）：
+#   GATE_HOOK_FORCE=<钩子路径…> → 这几个钩子不论路由结果都排进清单（文件不在就不排）。路由表与组输入是两份真相，12-06 一笔改了某组自己的
+#   单测源文件，路由判「runtime 钩子不涉及」整步不跑算绿，合入后 main 连红 20 局；按 7 天回放两份对不上的占 41%
+HFORCE=${GATE_HOOK_FORCE:-}; unset GATE_HOOK_FORCE
 TIER=${GATE_TIER:-full}; PLANM=${GATE_PLAN:-}; RER=${GATE_RERUN:-}; NOLQ=${GATE_NO_LOADQ:-}   # 列车起的门禁（下文 unset 前先记下：本机预跑令牌豁免它）
 # 预跑必须按路由（11-11 维护者：各线预跑不给改动清单 → 表外代码路径按全跑算，整份 482 步、墙钟中位 1535 秒，挤占门禁机上列车的槽）：
 #   合入前层（GATE_LAYER=pre）、角色不是列车 / 热修、没给 GATE_CHANGED、不是远端那一份（GATE_PLAN，它随 --env 收本机算好的清单）、
@@ -201,6 +205,7 @@ fi
   # 钩子自报预算（10-21：宽屏门禁离线着色器库缓存键一变整份重建 912 秒，超固定的 600 秒）：钩子文件里有「# 门禁预算：--budget」这一行才问
   #   （不认 --budget 的钩子会把它当普通参数整份跑完），bash <钩子> --budget 打一个整数秒 → 本步墙钟上限；问不出来用缺省 GATE_HOOK_S
   # 吃显卡的钩子（渲染器单测 / 画幅回放对拍）经 Mac 局槽优先跑：各线 Mac 局让门禁（维护方工具 prio）
+  for hk in $HFORCE; do [ -f "$hk" ] || continue; case " $(tr '\n' ' ' <<< "$HOOKS") " in *" $hk "*) ;; *) HOOKS="${HOOKS:+$HOOKS }$hk";; esac; done
   for hk in $HOOKS; do bl=; inlayer "钩子 $hk" || { OTHER+=("钩子 $hk"); continue; }
     if { [ -z "$LINUX_LOCAL" ] || ! apple_step "钩子 $hk"; } && LC_ALL=C grep -q '^# 门禁预算：--budget' "$hk" 2> /dev/null; then bl=$(timeout 60 bash "$hk" --budget 2> /dev/null | tail -1); case $bl in ''|*[!0-9]*) bl=;; esac; fi
     [ -n "$bl" ] && [ "$bl" -gt "${BMAX:-0}" ] && BMAX=$bl
