@@ -2464,12 +2464,29 @@ void s2a_low_holes(uint64_t *total, uint64_t *largest) {
 //   内核给 mmap(NULL) 挑最低的空洞，这两段要等 4 GB 起那段低区满了才轮到：大块、GC 之外的宿主映射（直连库段，graphics/nvn/lib_pack.inc lp_map）
 //   带地址提示 mmap（不带 MAP_FIXED，内核从提示往上找第一个放得下的空洞）并核落点。不预先占住：占住了 Metal / malloc 在低区满后就落不进来
 //   （10-24 怪猎尾部整段接管、开局即崩，坑记录）。没占到窗口回 0。调用方各自声明（graphics/nvn nvn_mtl.m 弱定义），不进 native.h：它是抽取阶段的冷输入
+// 宿主高位区怎么挑（纯函数，单测直接调）：keep_lo = 窗口下方留宿主那段的起点（0 = 没有），[base, base + size) = 窗口，[ca, ca + ca_len) = 命令记录区 + 虚拟池区
+//   （即时存档，0 = 没有），h = 高位区上限（2^39 与地址上限取小），far_at_end = 窗口之上是远端（乙布局）。→ 1 = 给 [*lo, *hi)，0 = 没有
+//   ① 窗口下方宿主段：段底放着命令记录区就从它之后算；扣完还有空就给它
+//   ② 没有宿主段、或被命令记录区占满：给窗口之上到 h（甲布局，同 t_vawin_tail）；窗口之上是远端（乙布局）不给
+//   12-11 D-F63J 定因：多款容器构造期按占位走乙布局（宿主段 0x7000000000 底部 3 GB 是命令记录区），起宿主前按导入的款放掉重占落成甲布局、
+//   窗口紧贴命令记录区（0x70c0000000）；原先只看 keep_lo、整段交出 [0x7000000000, 0x70c0000000)，这段全被命令记录区占着——写跟踪快照池、直连库段
+//   都放不进高位区、退回低区，低区耗尽 abort（窗口之上 25 GB 空着）。同 D-XJC2
+int s2a_host_hi_pick(uint64_t keep_lo, uint64_t base, uint64_t size, uint64_t ca, uint64_t ca_len, uint64_t h, int far_at_end, uint64_t *lo, uint64_t *hi) {
+    *lo = *hi = 0;
+    if (keep_lo && keep_lo < base) {
+        uint64_t a = keep_lo;
+        if (ca && ca <= a && ca + ca_len > a) a = ca + ca_len;
+        if (a < base) { *lo = a; *hi = base; return 1; }
+    }
+    if (far_at_end || base + size >= h) return 0;
+    *lo = base + size; *hi = h; return 1;
+}
 int s2a_host_hi_range(uint64_t *lo, uint64_t *hi) {
     *lo = *hi = 0; if (!g_ok) return 0;
-    if (g_keep_lo) { *lo = g_keep_lo; *hi = g_base; return 1; }
     uint64_t top = s2a_va_top(), h = 1ull << 39; if (top && top < h) h = top;
-    if (g_base + g_size >= h) return 0;
-    *lo = g_base + g_size; *hi = h; return 1;
+    int (*far_has)(uint64_t, uint64_t) = (int (*)(uint64_t, uint64_t))dlsym(RTLD_DEFAULT, "s2a_far_has");   // far.c（单测里可能没链：没有远端）
+    int far_at_end = far_has && far_has(g_base + g_size, 1);
+    return s2a_host_hi_pick(g_keep_lo, g_base, g_size, g_ca_base, s2a_snap_arena_len(), h, far_at_end, lo, hi);
 }
 
 // 文件句柄用量：已开句柄数（fcntl 逐号探到 min(软上限, 4096)，信号处理里也能调）+ RLIMIT_NOFILE 软 / 硬上限。
