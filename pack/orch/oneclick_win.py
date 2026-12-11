@@ -28,7 +28,6 @@ import argparse, glob, importlib.util, json, ntpath, os, re, shutil, stat, subpr
 from pathlib import Path
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 from pack.orch import shortroot   # noqa: E402
-from pack.orch import roots as orch_roots   # noqa: E402  RomFS 镜像组工作根时克隆 / 硬链接（copy_file link_ok）
 from pack.multi_program import programs_of   # noqa: E402
 from pack.metal import toolchain as metal_toolchain   # noqa: E402  Metal 工具链目录与版本的唯一来源
 
@@ -876,7 +875,11 @@ def product(run, cur, dlib, w=None):
         s = cur / e
         if e in ('pkg', 'shaders'): continue
         if s.is_dir(): junction(w / e, os.path.realpath(s))
-        elif e == orch_roots.ROMFS_IMAGE: orch_roots.copy_file(os.path.realpath(s), w / e, link_ok=True)   # RomFS 镜像（几到几十 GB、不可变）：克隆 / 硬链接，不实拷（12-10 Linux 一款写满盘）
+        elif e == 'romfs.std':
+            # RomFS 镜像（几到几十 GB、不可变）：克隆 / 硬链接，不实拷（12-10 Linux 一款写满盘）。用到才导入 pack.orch.roots：它要 graphics/ 下的 romfs_list，
+            #   本模块还被 pack/jobs/winenv.py 拿来取 Metal 工具路径（metal_exe 等），Windows 原生单测的源只同步 pack / tools 等几个目录（12-11 合入后步红）
+            from pack.orch import roots as orch_roots
+            orch_roots.copy_file(os.path.realpath(s), w / e, link_ok=True)   # RomFS 镜像（几到几十 GB、不可变）：克隆 / 硬链接，不实拷（12-10 Linux 一款写满盘）
         else: shutil.copy2(s, w / e)
     (w / 'shaders').mkdir()
     if dlib: junction(w / 'shaders' / 'direct', dlib)
