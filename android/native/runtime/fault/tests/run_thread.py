@@ -46,8 +46,12 @@ def main():
         # colima 只挂载真实家目录（门禁里 HOME 可能是假家目录、--out 在 TMPDIR）：编译产物与日志放真实家目录下的临时目录，跑完把 results.json 拷回 --out
         real=Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
         cenv={**os.environ,'HOME':str(real)}   # colima 按 HOME 找实例配置：门禁的假家目录下找不到
-        if subprocess.run(['colima','status'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=cenv).returncode:
-            print('🟡 线程联合单测：本机 colima 没在跑（bash tools/colima_setup.sh；环境未就绪）');sys.exit(75)
+        # 按需拉起（同 android/linux_ctest.sh、tests/vulkan/run.sh）：本机巡查闲置 15 分钟会停 colima，这里没起就现起、在跑就刷新闲置标记。
+        #   12-10：原先只查 colima status、没起就退 75，巡查一停这步在 Mac 门禁机上整段报环境未就绪
+        up=subprocess.run(['bash','-c','source "$1"; s2a_colima_up; rc=$?; [ $rc = 0 ] || echo "$S2A_COLIMA_WHY"; exit $rc','_',str(ROOT/'tools/colima_up.sh')],
+                          stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,env=cenv)
+        if up.returncode:
+            print(f'🟡 线程联合单测：colima 起不来（{up.stdout.strip()[-300:]}；环境未就绪）');sys.exit(75)
         sys.path.insert(0,str(ROOT/'android/core-link'));import link_symbols   # 与同目录 run_xstack_link.py 同一固定 NDK 29.0.14206865
         ndk=link_symbols.find_ndk()
         if args.cc is None:
