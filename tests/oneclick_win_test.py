@@ -343,6 +343,25 @@ class Product(unittest.TestCase):
             self.assertFalse((w / 'pkg').exists()); self.assertEqual((w / 'aoc.tsv').read_text(), '1\n')
             self.assertEqual((w / 'romfs/a.bin').read_bytes(), b'x')
 
+    def test_romfs_image_linked_not_copied(self):
+        # 12-10 Linux（WSL ext4）一款 26 GB RomFS 的游戏：组工作根把现行版本的 romfs.std 当普通文件 shutil.copy2 整份实拷，出包峰值多占一份写满盘。
+        #   期望手写：没有块克隆时（Linux 平台、FICLONE 报不支持）工作根里的 romfs.std 与现行版本那份是同一个文件（硬链接、链接数 2）、字节相同；
+        #   别的普通文件（aoc.tsv）照旧是独立的一份
+        import errno, fcntl
+        from pack.orch import roots as orch_roots
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t); cur = t / 'ver'; cur.mkdir()
+            (cur / 'romfs.std').write_bytes(bytes(range(256)) * 9); (cur / 'aoc.tsv').write_text('1\n')
+            run = oneclick_win.Run(t / 'out')
+            try:
+                with patch.object(orch_roots.sys, 'platform', 'linux'), patch.object(fcntl, 'ioctl', side_effect=OSError(errno.EOPNOTSUPP, 'no reflink')):
+                    w = oneclick_win.product(run, cur, None)
+            finally: run.timing.close()
+            self.assertTrue(os.path.samefile(w / 'romfs.std', cur / 'romfs.std'))
+            self.assertEqual(os.stat(cur / 'romfs.std').st_nlink, 2)
+            self.assertEqual((w / 'romfs.std').read_bytes(), bytes(range(256)) * 9)
+            self.assertFalse(os.path.samefile(w / 'aoc.tsv', cur / 'aoc.tsv'))
+
     def test_stale_generic_shaders_not_shipped(self):
         with tempfile.TemporaryDirectory() as t:
             t = Path(t); cur = t / 'ver'; (cur / 'shaders/gal').mkdir(parents=True)
@@ -894,6 +913,107 @@ class InstallWin(unittest.TestCase):
         self.assertIsInstance(e, install_win.Fail); self.assertEqual(e.err, 'login_identity_rejected'); self.assertNotIn('push', got)
 
 
+
+
+class RomfsOneCopy(unittest.TestCase):
+    """12-11 出包占盘按读码定：RomFS 镜像从解包到资源包只留一份数据。一个小游戏走 iPhone 出包里碰 RomFS 的每一步——
+    播种（pack/orch/refresh.py seed）→ 轻阶段换版本（pack/orch/roots.py 事务）→ 组工作根（oneclick_win.product）→ 资源包（pack/pack.py）
+    → 资源包核对（pack/verify.py）→ 单文件镜像（pack/romfs_image.py）→ 虚拟 IMG（pack/img.py convert --virtual，同启动器交付）。
+    期望手写：各阶段的 romfs.std 都与解包那份是同一份数据（同一 inode，或克隆共用同一物理块）；整个工作目录按「同一份数据只算一次」
+    合计的字节 ≤ RomFS 镜像 + 64 KB（其余文件都是几十字节的元数据）——任何一步整份实拷都多出 1 MB、红。
+    反证：pack.py 的 Linux 分支原先 shutil.copy2 整份实拷；本机上把它换回实拷时本例红（见 test_pack_py_linux_links）"""
+    SIZE = 1 << 20
+
+    @staticmethod
+    def tiny_std(name, payload):   # 按标准 RomFS 公开格式手写的最小镜像（同 pack/jobs/tests/test_android_export.py tiny_std）
+        import struct
+        nm = name.encode(); nmp = nm + b'\0' * (-len(nm) % 4)
+        dmeta = struct.pack('<6I', 0, 0xFFFFFFFF, 0xFFFFFFFF, 0, 0xFFFFFFFF, 0)
+        fmeta = struct.pack('<IIQQII', 0, 0xFFFFFFFF, 0, len(payload), 0xFFFFFFFF, len(nm)) + nmp
+        dho, dmo = 0x50, 0x54; fho = dmo + len(dmeta); fmo = fho + 4; data = 0x200
+        b = struct.pack('<10Q', 0x50, dho, 4, dmo, len(dmeta), fho, 4, fmo, len(fmeta), data) + struct.pack('<I', 0) + dmeta + struct.pack('<I', 0) + fmeta
+        return b + b'\0' * (data - len(b)) + payload
+
+    @staticmethod
+    def data_id(p):
+        """同一份数据的标识：(设备, inode)；克隆（inode 不同、块共用）按第一块的物理地址认——macOS F_LOG2PHYS_EXT、Linux FIEMAP"""
+        import fcntl, struct
+        st = os.stat(p)
+        fd = os.open(p, os.O_RDONLY)
+        try:
+            if sys.platform == 'darwin':
+                return ('phys', st.st_dev, struct.unpack('=Iqq', fcntl.fcntl(fd, 65, struct.pack('=Iqq', 0, 4096, 0)))[2])
+            if sys.platform.startswith('linux'):
+                buf = bytearray(struct.pack('=QQIIII', 0, 4096, 0, 0, 1, 0) + b'\0' * 56)
+                try: fcntl.ioctl(fd, 0xC020660B, buf)
+                except OSError: return ('ino', st.st_dev, st.st_ino)   # 不支持 FIEMAP（tmpfs 等）：只认同一 inode
+                if struct.unpack_from('=I', buf, 20)[0]: return ('phys', st.st_dev, struct.unpack_from('=Q', buf, 40)[0])
+            return ('ino', st.st_dev, st.st_ino)
+        finally: os.close(fd)
+
+    def test_ios_pack_flow_keeps_one_romfs(self):
+        import struct
+        from pack.orch import refresh, roots as orch_roots
+        payload = os.urandom(self.SIZE); std = self.tiny_std('data.bin', payload)
+        with tempfile.TemporaryDirectory(prefix='s2a-onecopy-') as t:
+            t = Path(t); x = t / 'extract'; (x / 'exefs').mkdir(parents=True); (x / 'ctl').mkdir()
+            (x / 'exefs/main').write_bytes(b'M' * 64); (x / 'exefs/main.npdm').write_bytes(b'npdm' * 8)
+            (x / 'ctl/control.nacp').write_bytes(b'nacp' * 8); (x / 'unpack.tsv').write_text('title_id\t0100aaaa00000000\n')
+            (x / 'romfs.std').write_bytes(std)
+            store = orch_roots.Roots(t / 'roots', shared=False)
+            with patch.dict(os.environ, {'S2A_DUAL': '0'}):
+                cur = refresh.seed(store, 'kuan', x)
+            tx = store.begin('kuan', 'light')   # 轻阶段：新版本从现行克隆；RomFS 索引阶段写 romfs.s2aidx（格式同 pack/romfs_image.py parse_index：一个文件 data.bin）
+            (tx.path / 's2a_caps.tsv').write_text('plat\tios\n')
+            (tx.path / 'romfs.s2aidx').write_bytes(b'S2ARFS01' + struct.pack('<qi', self.SIZE, 1) + struct.pack('<qqii', 0, self.SIZE, 0, 8) + struct.pack('<i', 0) + b'data.bin')
+            cur = tx.commit()
+            run = oneclick_win.Run(t / 'out')
+            try: w = oneclick_win.product(run, Path(os.path.realpath(cur)), None)
+            finally: run.timing.close()
+            pkg = t / 'out/pkg'; srcs = pkg / 'srcs.txt'
+            sys.path.insert(0, str(R / 'pack')); import pkg_srcs; sys.path.pop(0)
+            srcs.write_text(''.join(f'{a}={b}\n' for a, b in pkg_srcs.srcs(str(w))), encoding='utf-8')
+            py = [sys.executable, '-X', 'utf8']
+            for args in ([str(R / 'pack/pack.py'), str(pkg / 'pack.files'), '@' + str(srcs)],
+                         [str(R / 'pack/verify.py'), str(pkg / 'pack.files'), '@' + str(srcs)],
+                         [str(R / 'pack/romfs_image.py'), str(pkg / 'pack.files'), str(pkg / 'pack'), '--root', str(w)],
+                         [str(R / 'pack/img.py'), 'convert', str(w), str(pkg / 'pack'), '--gid', '0100AAAA00000000', '--virtual']):
+                p = subprocess.run(py + args, capture_output=True, text=True, encoding='utf-8')
+                self.assertEqual(p.returncode, 0, f'{Path(args[0]).name}：{p.stdout[-400:]}{p.stderr[-400:]}')
+                self.assertNotIn('实拷', p.stderr, Path(args[0]).name); self.assertNotIn('整份复制', p.stderr, Path(args[0]).name)
+            want = self.data_id(x / 'romfs.std')
+            stds = sorted(str(q.relative_to(t)) for q in t.rglob('romfs.std') if q.is_file() and not q.is_symlink())
+            self.assertGreaterEqual(len(stds), 5, stds)   # 解包、两个版本根、工作根、资源包（含单文件镜像 / 虚拟 IMG 收进的那份）
+            self.assertEqual([s for s in stds if self.data_id(t / s) != want], [], f'各阶段 romfs.std 都该与解包那份同一份数据（共 {stds}）')
+            seen, total = set(), 0
+            for q in t.rglob('*'):
+                if q.is_file() and not q.is_symlink() and q.stat().st_size:   # 空文件没有数据块
+                    i = self.data_id(q)
+                    if i not in seen: seen.add(i); total += q.stat().st_size
+            self.assertLessEqual(total, len(std) + (64 << 10), f'按同一份数据只算一次合计 {total} 字节，RomFS 镜像 {len(std)}')
+
+    def test_pack_py_linux_links(self):
+        # pack/pack.py 资源包的 Linux 分支（12-10 一款 26 GB RomFS 的游戏：原先 shutil.copy2 整份实拷）：期望手写——FICLONE 报不支持时
+        #   RomFS 镜像 romfs.std 与源是同一个文件（硬链接、链接数 2），字节相同、不打「实拷」；别的文件仍是独立一份（改包里一字节源不变）
+        import errno, fcntl, importlib.util
+        from pack.orch import roots as orch_roots
+        sp = importlib.util.spec_from_file_location('s2a_pack_py_t', R / 'pack/pack.py'); pk = importlib.util.module_from_spec(sp); sp.loader.exec_module(pk)
+        with tempfile.TemporaryDirectory() as t:
+            src = Path(t) / 'romfs.std'; src.write_bytes(bytes(range(256)) * 9); dst = Path(t) / 'pack.files/romfs.std'
+            err = io.StringIO()
+            with patch.object(pk.sys, 'platform', 'linux'), patch.object(orch_roots.sys, 'platform', 'linux'), \
+                 patch.object(fcntl, 'ioctl', side_effect=OSError(errno.EOPNOTSUPP, 'no reflink')), contextlib.redirect_stderr(err):
+                pk.clone(str(src), str(dst))
+            self.assertTrue(os.path.samefile(src, dst)); self.assertEqual(os.stat(src).st_nlink, 2)
+            self.assertEqual(dst.read_bytes(), bytes(range(256)) * 9); self.assertNotIn('实拷', err.getvalue())
+            # 非 RomFS 镜像（追加内容、目录形态的 romfs 文件）照旧独立一份：核对靠包与源各自独立（改包里一字节源不变）
+            other = Path(t) / 'aoc.bin'; other.write_bytes(b'aoc' * 100); odst = Path(t) / 'pack.files/aoc/aoc.bin'
+            with patch.object(pk.sys, 'platform', 'linux'), patch.object(orch_roots.sys, 'platform', 'linux'), \
+                 patch.object(fcntl, 'ioctl', side_effect=OSError(errno.EOPNOTSUPP, 'no reflink')), contextlib.redirect_stderr(io.StringIO()):
+                pk.clone(str(other), str(odst))
+            self.assertFalse(os.path.samefile(other, odst)); self.assertEqual(odst.read_bytes(), b'aoc' * 100)
+            with open(odst, 'r+b') as f: f.write(b'X')
+            self.assertEqual(other.read_bytes(), b'aoc' * 100)
 
 
 class GlslcGate(unittest.TestCase):
