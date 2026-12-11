@@ -267,6 +267,8 @@ struct nvn_gpu_tex_s {
     uint64_t bc_shadow_cmd_id;     // 最近一次读写 bc_sbuf 的命令段序号（同段再次写影子时补窄 TRANSFER 屏障防 WAW/WAR）
     uint8_t bc_shadow_uninit;      // 1 = 影子缓冲新建后尚未清零，由 bc_batch_flush 按覆盖率决定跳过或补清零
     VkBuffer bc_sbuf; VkDeviceMemory bc_smem;   // bc_decoded 贴图的压缩原数据影子（GPU 缓冲，按级、按层 / 3D 切片、行紧排；见 bc_shadow_layout）
+    VkDeviceSize bc_soff, bc_slen;              // 压缩影子在 bc_sbuf 内的字节偏移与已分配长度（均 4 字节对齐；独占时 bc_soff = 0）
+    void *bc_sblk;                              // 非空 = 切自 16 MiB 共享压缩影子 slab（bcshsub_blk），销毁时归还而非单独 destroy/free
     uint16_t swz;   // 存储自带的通道映射（tex_builder_t.swz 打包法，0 = 恒等）：视图没自己设映射时用它
     // 反馈快照图（feedback_make 建的私有图）跨段复用（见 backend_vulkan_feedback.inc 的快照池）：
     //   fb_snap = 是快照图、fbk 是建它时的整份建图请求（池的形状键）；fb_ready = 用它的段已执行完（栅栏到），图已离开 UNDEFINED、GPU 不再碰它。
@@ -483,6 +485,13 @@ static void bc_pool_stats(uint64_t *hit, uint64_t *miss, uint64_t *bytes, int *n
 static void bc_sub_stats(uint64_t *subs, uint64_t *reals, uint64_t *bytes, int *nblk); static void bc_sub_drain(void);
 static int bc_sub_alloc(uint32_t type, const VkMemoryRequirements *mr, VkDeviceMemory *mem, VkDeviceSize *off, void **blk);
 static void bc_sub_free(VkDeviceMemory mem, VkDeviceSize off, VkDeviceSize len, void *blk);   // 复用池与显存子分配，定义在 bc_temp_image 前
+static void bc_shsub_open(void);
+static void bc_shsub_free(VkDeviceSize off, VkDeviceSize len, void *blk);
+static void bc_shsub_drain(void);
+static inline VkDeviceSize bc_shadow_fill_len(const struct nvn_gpu_tex_s *t) {
+    const uint64_t raw = t->bc_shadow_total ? t->bc_shadow_total : 4ull;
+    return (VkDeviceSize)((raw + 3ull) & ~3ull);
+}
 enum { TS_PASS_MAX = 250, TS_DISP_MAX = 128, TS_DISP_BASE = 2 + 2 * TS_PASS_MAX, TS_TOTAL_SLOTS = TS_DISP_BASE + 2 * TS_DISP_MAX };   // 调试读数：一段里逐个计时的通道数 / 计算派发数上限
 enum { OCC_CHUNK = 256, OCC_QUERY_SPARE_MAX = 65536 };   // 遮挡查询的续段槽按块给：一块 = 一个 OCC_CHUNK 槽的查询池，用到哪块才要哪块；OCC_QUERY_SPARE_MAX = 一个声明槽名下最多几个续段槽（保险丝：防失控，不是预期用量）
 
@@ -847,6 +856,7 @@ struct nvn_gpu_vk {
     int bc1_astc_scratch_on;
     struct bc1_astc_scratch *bc1_astc_spare;  // g_mu，至多缓存一块
     int bc_batch_on;
+    int bc_shadow_sub_on;
     uint32_t bc_time_bits;
     VkDevice d;
     VkPhysicalDevice phys;
@@ -2278,8 +2288,14 @@ static void destroy_tex_locked(struct nvn_gpu_vk *vk, struct nvn_gpu_tex_s *t) {
         atomic_load_explicit(&vk->closing, memory_order_acquire) ||
         atomic_load_explicit(&vk->device_lost, memory_order_acquire));
     LIFE_ADD(7);
-    if (t->bc_sbuf) vkDestroyBuffer(vk->d, t->bc_sbuf, NULL);
-    if (t->bc_smem) vkFreeMemory(vk->d, t->bc_smem, NULL);
+    if (t->bc_sblk) {
+        bc_shsub_free(t->bc_soff, t->bc_slen, t->bc_sblk);
+        t->bc_sbuf = VK_NULL_HANDLE;
+        t->bc_sblk = NULL;
+    } else {
+        if (t->bc_sbuf) vkDestroyBuffer(vk->d, t->bc_sbuf, NULL);
+        if (t->bc_smem) vkFreeMemory(vk->d, t->bc_smem, NULL);
+    }
     free(atomic_load(&t->late_depth_bits));
     free(t);
 }
@@ -4253,6 +4269,7 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     g.host_query_reset = (dev->host_query_reset_enabled && dev->reset_query_pool &&
                           nvn_plat_flag("nvk_host_query_reset", 1) != 0) ? dev->reset_query_pool : NULL;
     bc_time_open();
+    bc_shsub_open();
     g.half_store_rewrite = -1;
     g_ref_n = g_ref_hit = 0;
     __atomic_store_n(&g_border_nearest_said, 0, __ATOMIC_RELAXED);   // 边框色就近那一行每局首个打一次
@@ -4563,8 +4580,13 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
         if (tx->view) vkDestroyImageView(g.d, tx->view, NULL);
         if (tx->image) vkDestroyImage(g.d, tx->image, NULL);
         if (tx->memory && !tx->sub_block1) vkFreeMemory(g.d, tx->memory, NULL);   // slab 里的子分配随下面 texsub_drain 整块释放
-        if (tx->bc_sbuf) vkDestroyBuffer(g.d, tx->bc_sbuf, NULL);   // 现解贴图的压缩影子（同 destroy_tex_locked）
-        if (tx->bc_smem) vkFreeMemory(g.d, tx->bc_smem, NULL);
+        if (tx->bc_sblk) {
+            tx->bc_sbuf = VK_NULL_HANDLE;   // 压缩影子 slab 随下面 bc_shsub_drain 整块销毁
+            tx->bc_sblk = NULL;
+        } else {
+            if (tx->bc_sbuf) vkDestroyBuffer(g.d, tx->bc_sbuf, NULL);   // 现解贴图的压缩影子（同 destroy_tex_locked）
+            if (tx->bc_smem) vkFreeMemory(g.d, tx->bc_smem, NULL);
+        }
         free(atomic_load(&tx->late_depth_bits));
         free(tx);
         tx = tn;
@@ -4575,6 +4597,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     feedback_pool_drain();   // 段都完成了：反馈对象空闲链随会话收掉
     bc_pool_drain();   // 复用池里的 BC 解码临时资源：在解码器（管线 / 布局）之前拆
     bc_sub_drain();    // 再拆它们切自的显存大块（此时已没有切片在用）
+    bc_shsub_drain();  // 拆压缩影子共享缓冲 slab（此时所有贴图与在途段已清空）
     if (g.bc) nvn_vk_bcdec_destroy(g.dev, g.bc);
     deswizzle_close();
     d24_readback_close();
@@ -12650,7 +12673,7 @@ static void bc_readback(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, uint32
     if (!bc_shadow_ensure(c, t, total)) return;   // 一次都没上传过：影子建出来是全零（原机上是未定义内容）
     VkBufferCopy *rg = calloc((size_t)bh, sizeof *rg);
     if (!rg) { set_sticky(c, NVN_GPU_E_OOM, "BC 解码贴图回读：拷贝表分配失败"); return; }
-    uint64_t src = loff + (uint64_t)slice * sp + (uint64_t)(o.y / 4) * rp + (uint64_t)(o.x / 4) * (uint32_t)bb;
+    uint64_t src = t->bc_soff + loff + (uint64_t)slice * sp + (uint64_t)(o.y / 4) * rp + (uint64_t)(o.x / 4) * (uint32_t)bb;
     for (uint64_t y = 0; y < bh; y++) rg[y] = (VkBufferCopy){src + y * rp, off + y * row_bytes, packed_row};
     full_barrier(c);
     vkCmdCopyBuffer(c->cb, t->bc_sbuf, b->buffer, (uint32_t)bh, rg);
@@ -12662,6 +12685,201 @@ static void bc_readback(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, uint32
     cold_note_write(c, b, off, (bh - 1) * row_bytes + packed_row, 0, 0);
 }
 
+// BC 现解贴图压缩影子共享 VkBuffer 子分配器（开关 debug.s2a.nvk_bc_shadow_sub，缺省 1；0 回退每张独占）。
+// t->bc_sbuf 仅被 vkCmdCopyBuffer / vkCmdFillBuffer 读写，原先每张 BC1-BC7 贴图首传都同步走一次
+// vkCreateBuffer + vkAllocateMemory(DEVICE_LOCAL) + vkBindBufferMemory。改为 16 MiB 共享 DEVICE_LOCAL
+// VkBuffer slab（<=4 MiB 256B 对齐切分，>4 MiB 仍独占），区间随贴图 refs==0（GPU 围栏退役后）在
+// destroy_tex_locked 归还。
+enum {
+    BCSHSUB_BLK = 16u << 20,
+    BCSHSUB_MAX_ALLOC = 4u << 20,
+    BCSHSUB_ALIGN = 256u,
+    BCSHSUB_FREE_MAX = 4096,
+};
+struct bcshsub_blk {
+    VkBuffer buf;
+    VkDeviceMemory mem;
+    uint32_t nfr, live;
+    struct { VkDeviceSize off, len; } fr[BCSHSUB_FREE_MAX];
+    struct bcshsub_blk *next;
+};
+static pthread_mutex_t g_bcshsub_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct bcshsub_blk *g_bcshsub;
+static int g_bcshsub_nblk;
+static uint64_t g_bcshsub_keep_bytes = 32ull << 20;
+static uint64_t g_bcshsub_hits, g_bcshsub_reals, g_bcshsub_ded, g_bcshsub_freed;
+
+static void bc_shsub_open(void) {
+    g.bc_shadow_sub_on = nvn_plat_flag("nvk_bc_shadow_sub", 1) != 0;
+    int keep_mb = nvn_plat_flag("nvk_bc_shadow_sub_keep_mb", 32);
+    if (keep_mb < 0) keep_mb = 0;
+    pthread_mutex_lock(&g_bcshsub_mu);
+    g_bcshsub_keep_bytes = (uint64_t)keep_mb << 20;
+    g_bcshsub_hits = g_bcshsub_reals = g_bcshsub_ded = g_bcshsub_freed = 0;
+    pthread_mutex_unlock(&g_bcshsub_mu);
+}
+
+static int bcshsub_cut(struct bcshsub_blk *b, VkDeviceSize len, VkDeviceSize *off) {
+    for (uint32_t i = 0; i < b->nfr; i++) {
+        const VkDeviceSize lo = b->fr[i].off, hi = lo + b->fr[i].len;
+        const VkDeviceSize st = (lo + BCSHSUB_ALIGN - 1u) & ~(VkDeviceSize)(BCSHSUB_ALIGN - 1u);
+        if (st + len > hi) continue;
+        const VkDeviceSize tail_off = st + len, tail_len = hi - tail_off;
+        if (st > lo && tail_len) {
+            if (b->nfr >= BCSHSUB_FREE_MAX) continue;
+            memmove(&b->fr[i + 2], &b->fr[i + 1], (size_t)(b->nfr - i - 1) * sizeof b->fr[0]);
+            b->nfr++;
+            b->fr[i].len = st - lo;
+            b->fr[i + 1].off = tail_off;
+            b->fr[i + 1].len = tail_len;
+        } else if (st > lo) {
+            b->fr[i].len = st - lo;
+        } else if (tail_len) {
+            b->fr[i].off = tail_off;
+            b->fr[i].len = tail_len;
+        } else {
+            memmove(&b->fr[i], &b->fr[i + 1], (size_t)(b->nfr - i - 1) * sizeof b->fr[0]);
+            b->nfr--;
+        }
+        *off = st;
+        b->live++;
+        return 1;
+    }
+    return 0;
+}
+
+static int bc_shsub_alloc(VkDeviceSize raw_len, VkBuffer *buf_out, VkDeviceSize *off_out, VkDeviceSize *len_out, void **blk_out) {
+    if (!g.bc_shadow_sub_on || !raw_len || raw_len > BCSHSUB_MAX_ALLOC) return -1;
+    const VkDeviceSize len = (raw_len + BCSHSUB_ALIGN - 1u) & ~(VkDeviceSize)(BCSHSUB_ALIGN - 1u);
+    if (len > BCSHSUB_MAX_ALLOC) return -1;
+    pthread_mutex_lock(&g_bcshsub_mu);
+    struct bcshsub_blk *b = g_bcshsub;
+    for (; b; b = b->next) if (bcshsub_cut(b, len, off_out)) break;
+    if (!b) {
+        b = calloc(1, sizeof *b);
+        VkBufferCreateInfo bi = {0};
+        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bi.size = BCSHSUB_BLK;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VkMemoryRequirements req;
+        VkMemoryAllocateInfo ai = {0};
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        if (!b || vkCreateBuffer(g.d, &bi, NULL, &b->buf) != VK_SUCCESS) {
+            free(b);
+            pthread_mutex_unlock(&g_bcshsub_mu);
+            return -1;
+        }
+        vkGetBufferMemoryRequirements(g.d, b->buf, &req);
+        uint32_t type = s2a_vk_memory_type(g.dev, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, NULL);
+        if (type == UINT32_MAX) type = s2a_vk_memory_type(g.dev, req.memoryTypeBits, 0, NULL);
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = type;
+        if (type == UINT32_MAX || vkAllocateMemory(g.d, &ai, NULL, &b->mem) != VK_SUCCESS ||
+            vkBindBufferMemory(g.d, b->buf, b->mem, 0) != VK_SUCCESS) {
+            if (b->mem) vkFreeMemory(g.d, b->mem, NULL);
+            vkDestroyBuffer(g.d, b->buf, NULL);
+            free(b);
+            pthread_mutex_unlock(&g_bcshsub_mu);
+            return -1;
+        }
+        b->nfr = 1;
+        b->fr[0].off = 0;
+        b->fr[0].len = BCSHSUB_BLK;
+        b->next = g_bcshsub;
+        g_bcshsub = b;
+        g_bcshsub_nblk++;
+        g_bcshsub_reals++;
+        bcshsub_cut(b, len, off_out);
+    }
+    g_bcshsub_hits++;
+    pthread_mutex_unlock(&g_bcshsub_mu);
+    *buf_out = b->buf;
+    *len_out = len;
+    *blk_out = b;
+    return 0;
+}
+
+static void bc_shsub_free(VkDeviceSize off, VkDeviceSize len, void *blk) {
+    struct bcshsub_blk *b = blk;
+    if (!b) return;
+    VkBuffer drop_buf = VK_NULL_HANDLE;
+    VkDeviceMemory drop_mem = VK_NULL_HANDLE;
+    pthread_mutex_lock(&g_bcshsub_mu);
+    uint32_t i = 0;
+    while (i < b->nfr && b->fr[i].off < off) i++;
+    const int left = i > 0 && b->fr[i - 1].off + b->fr[i - 1].len == off;
+    const int right = i < b->nfr && off + len == b->fr[i].off;
+    if (left && right) {
+        b->fr[i - 1].len += len + b->fr[i].len;
+        memmove(&b->fr[i], &b->fr[i + 1], (size_t)(b->nfr - i - 1) * sizeof b->fr[0]);
+        b->nfr--;
+    } else if (left) {
+        b->fr[i - 1].len += len;
+    } else if (right) {
+        b->fr[i].off = off;
+        b->fr[i].len += len;
+    } else if (b->nfr < BCSHSUB_FREE_MAX) {
+        memmove(&b->fr[i + 1], &b->fr[i], (size_t)(b->nfr - i) * sizeof b->fr[0]);
+        b->fr[i].off = off;
+        b->fr[i].len = len;
+        b->nfr++;
+    }
+    b->live--;
+    g_bcshsub_freed++;
+    if (!b->live) {
+        b->nfr = 1;
+        b->fr[0].off = 0;
+        b->fr[0].len = BCSHSUB_BLK;
+        uint64_t idle = 0;
+        for (struct bcshsub_blk *x = g_bcshsub; x; x = x->next) if (!x->live) idle += BCSHSUB_BLK;
+        if (idle > g_bcshsub_keep_bytes) {
+            for (struct bcshsub_blk **pp = &g_bcshsub; *pp; pp = &(*pp)->next) {
+                if (*pp == b) { *pp = b->next; break; }
+            }
+            g_bcshsub_nblk--;
+            drop_buf = b->buf;
+            drop_mem = b->mem;
+        } else {
+            b = NULL;
+        }
+    } else {
+        b = NULL;
+    }
+    pthread_mutex_unlock(&g_bcshsub_mu);
+    if (drop_buf) vkDestroyBuffer(g.d, drop_buf, NULL);
+    if (drop_mem) vkFreeMemory(g.d, drop_mem, NULL);
+    free(b);
+}
+
+static void bc_shsub_drain(void) {
+    pthread_mutex_lock(&g_bcshsub_mu);
+    while (g_bcshsub) {
+        struct bcshsub_blk *b = g_bcshsub;
+        g_bcshsub = b->next;
+        if (b->buf) vkDestroyBuffer(g.d, b->buf, NULL);
+        if (b->mem) vkFreeMemory(g.d, b->mem, NULL);
+        free(b);
+    }
+    g_bcshsub_nblk = 0;
+    pthread_mutex_unlock(&g_bcshsub_mu);
+}
+
+void nvn_vk_dbg_bc_shadow_sub_stat(uint64_t out[6], int reset);
+void nvn_vk_dbg_bc_shadow_sub_stat(uint64_t out[6], int reset) {
+    pthread_mutex_lock(&g_bcshsub_mu);
+    if (out) {
+        out[0] = g_bcshsub_hits;
+        out[1] = g_bcshsub_reals;
+        out[2] = g_bcshsub_ded;
+        out[3] = g_bcshsub_freed;
+        out[4] = (uint64_t)g_bcshsub_nblk;
+        out[5] = (uint64_t)g_bcshsub_nblk * BCSHSUB_BLK;
+    }
+    if (reset) g_bcshsub_hits = g_bcshsub_reals = g_bcshsub_ded = g_bcshsub_freed = 0;
+    pthread_mutex_unlock(&g_bcshsub_mu);
+}
+
 // 第一次上传时建压缩影子缓冲（大小按 bc_shadow_layout 的总长）。失败置粘滞。
 // defer_zero=1（nvk_bc_batch 开着时）：不在建缓冲当下做 full_barrier + vkCmdFillBuffer(0)，
 //   而是标 bc_shadow_uninit=1，交 bc_batch_flush 按整图覆盖率决定跳过或补清零。
@@ -12670,13 +12888,13 @@ static int bc_shadow_ensure_ex(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t,
         if (!defer_zero && t->bc_shadow_uninit) {
             if (c->bcb_active) bc_batch_flush(c);
             if (t->bc_shadow_uninit) {
-                vkCmdFillBuffer(c->cb, t->bc_sbuf, 0, VK_WHOLE_SIZE, 0);
+                vkCmdFillBuffer(c->cb, t->bc_sbuf, t->bc_soff, bc_shadow_fill_len(t), 0);
                 const VkBufferMemoryBarrier zb = {
                     .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
                     .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                     .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
                     .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-                    .buffer = t->bc_sbuf, .offset = 0, .size = VK_WHOLE_SIZE,
+                    .buffer = t->bc_sbuf, .offset = t->bc_soff, .size = bc_shadow_fill_len(t),
                 };
                 vkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                      0, 0, NULL, 1, &zb, 0, NULL);
@@ -12684,27 +12902,46 @@ static int bc_shadow_ensure_ex(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t,
                 t->bc_shadow_uninit = 0;
             }
         }
+        cmd_ref(c, t, REF_TEX);
         return 1;
     }
-    VkBufferCreateInfo bi = {0}; bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO; bi.size = total ? total : 4;
-    bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT; bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; VkMemoryRequirements req;
-    if (vkCreateBuffer(g.d, &bi, NULL, &buf) != VK_SUCCESS) { set_sticky(c, NVN_GPU_E_OOM, "BC 上传：压缩影子缓冲建不出（%llu 字节）", (unsigned long long)total); return 0; }
-    vkGetBufferMemoryRequirements(g.d, buf, &req);
-    uint32_t type = s2a_vk_memory_type(g.dev, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, NULL);
-    if (type == UINT32_MAX) type = s2a_vk_memory_type(g.dev, req.memoryTypeBits, 0, NULL);
-    VkMemoryAllocateInfo ai = {0}; ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO; ai.allocationSize = req.size; ai.memoryTypeIndex = type;
-    if (type == UINT32_MAX || vkAllocateMemory(g.d, &ai, NULL, &mem) != VK_SUCCESS || vkBindBufferMemory(g.d, buf, mem, 0) != VK_SUCCESS) {
-        if (mem) vkFreeMemory(g.d, mem, NULL);
-        vkDestroyBuffer(g.d, buf, NULL);
-        set_sticky(c, NVN_GPU_E_OOM, "BC 上传：压缩影子显存分配失败（%llu 字节）", (unsigned long long)total); return 0;
+    const VkDeviceSize need = (VkDeviceSize)(((total ? total : 4ull) + 3ull) & ~3ull);
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkDeviceSize soff = 0, slen = 0;
+    void *sblk = NULL;
+    uint64_t acct_size = 0;
+    if (bc_shsub_alloc(need, &buf, &soff, &slen, &sblk) == 0) {
+        acct_size = slen;
+    } else {
+        VkBufferCreateInfo bi = {0}; bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO; bi.size = need;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT; bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VkMemoryRequirements req;
+        if (vkCreateBuffer(g.d, &bi, NULL, &buf) != VK_SUCCESS) { set_sticky(c, NVN_GPU_E_OOM, "BC 上传：压缩影子缓冲建不出（%llu 字节）", (unsigned long long)total); return 0; }
+        vkGetBufferMemoryRequirements(g.d, buf, &req);
+        uint32_t type = s2a_vk_memory_type(g.dev, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, NULL);
+        if (type == UINT32_MAX) type = s2a_vk_memory_type(g.dev, req.memoryTypeBits, 0, NULL);
+        VkMemoryAllocateInfo ai = {0}; ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO; ai.allocationSize = req.size; ai.memoryTypeIndex = type;
+        if (type == UINT32_MAX || vkAllocateMemory(g.d, &ai, NULL, &mem) != VK_SUCCESS || vkBindBufferMemory(g.d, buf, mem, 0) != VK_SUCCESS) {
+            if (mem) vkFreeMemory(g.d, mem, NULL);
+            vkDestroyBuffer(g.d, buf, NULL);
+            set_sticky(c, NVN_GPU_E_OOM, "BC 上传：压缩影子显存分配失败（%llu 字节）", (unsigned long long)total); return 0;
+        }
+        soff = 0;
+        slen = need;
+        acct_size = req.size;
+        pthread_mutex_lock(&g_bcshsub_mu);
+        g_bcshsub_ded++;
+        pthread_mutex_unlock(&g_bcshsub_mu);
     }
     t->bc_sbuf = buf; t->bc_smem = mem;
+    t->bc_soff = soff; t->bc_slen = slen; t->bc_sblk = sblk;
     t->bc_shadow_total = total;
     t->bc_shadow_cmd_id = 0;
+    cmd_ref(c, t, REF_TEX);
     if (g.bc_time_on) {
         pthread_mutex_lock(&g_mu);
-        t->bc_shadow_mem_size = req.size;
+        t->bc_shadow_mem_size = acct_size;
         pthread_mutex_unlock(&g_mu);
     }
     if (defer_zero) {
@@ -12712,18 +12949,19 @@ static int bc_shadow_ensure_ex(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t,
         return 1;
     }
     t->bc_shadow_uninit = 0;
+    const VkDeviceSize flen = bc_shadow_fill_len(t);   // 共享 slab：只清本张的区间，不碰同块里别的贴图
     if (!g.bc_batch_on) {
         full_barrier(c);
-        vkCmdFillBuffer(c->cb, buf, 0, VK_WHOLE_SIZE, 0);   // 没上传过的区域回读为零，不留上一块显存的旧内容
+        vkCmdFillBuffer(c->cb, buf, soff, flen, 0);   // 没上传过的区域回读为零，不留上一块显存的旧内容
     } else {
-        // 新建 VkBuffer 无前序 GPU 访问，无需 full_barrier；清零后补窄 TRANSFER 屏障防后续拷贝 WAW/RAW
-        vkCmdFillBuffer(c->cb, buf, 0, VK_WHOLE_SIZE, 0);
+        // 新建缓冲或 slab 里刚切出的区间：前一个占用者已随围栏退役，无需 full_barrier；清零后补窄 TRANSFER 屏障防后续拷贝 WAW/RAW
+        vkCmdFillBuffer(c->cb, buf, soff, flen, 0);
         const VkBufferMemoryBarrier zb = {
             .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
             .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-            .buffer = buf, .offset = 0, .size = VK_WHOLE_SIZE,
+            .buffer = buf, .offset = soff, .size = flen,
         };
         vkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                              0, 0, NULL, 1, &zb, 0, NULL);
@@ -13025,7 +13263,8 @@ static int bc_record_slice_ex(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, 
     }
     if (c->bcb_active) bc_batch_flush(c);
     __atomic_fetch_add(&g_bcb_stat[BCB_LEGACY_SLICES], 1, __ATOMIC_RELAXED);
-    VkBufferCopy tight = {soff, shadow_dst, packed_row * bh};
+    const uint64_t dst_base = t->bc_soff + shadow_dst;   // shadow_dst 是本张影子内的相对偏移
+    VkBufferCopy tight = {soff, dst_base, packed_row * bh};
     VkBufferCopy *rg = &tight;
     uint32_t count = 1;
     if (!(whole_mip && packed_row == sh_rp)) {
@@ -13033,7 +13272,7 @@ static int bc_record_slice_ex(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, 
         rg = calloc(count, sizeof *rg);
         if (!rg) { set_sticky(c, NVN_GPU_E_OOM, "BC 上传：压缩影子拷贝表分配失败"); return 0; }
         for (uint64_t y = 0; y < bh; y++)
-            rg[y] = (VkBufferCopy){soff + y * packed_row, shadow_dst + y * sh_rp, packed_row};
+            rg[y] = (VkBufferCopy){soff + y * packed_row, dst_base + y * sh_rp, packed_row};
     }
     const uint64_t cid = bc_cmd_id(c);
     const int shadow_waw = (t->bc_shadow_cmd_id == cid);
