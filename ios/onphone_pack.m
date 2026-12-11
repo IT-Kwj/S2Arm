@@ -84,6 +84,7 @@ static struct {
     char gid[20], name[256], version[64], src_name[256], why[1024], note[512];
     char degrade[512];                // 段 7 走空库的具名原因（phone_pack.py shaderbuild 交回的 degrade，取自报错原文首行）；续跑标记里存着
     char work[1024], job[1100], src[2048], keys[1024];
+    char run_id[40];                  // 本单号：开始出包时新给、续跑沿用（存进 job.json），写进终态文件 pack.state
     NSData *bookmark;
     s2a_opp_cb cb; void *ctx;
     double last_notify;
@@ -151,6 +152,14 @@ static void notify_locked(int force) {   // 回调到主线程；进度类最多
     dispatch_async(dispatch_get_main_queue(), ^{ cb(s, ctx); free(s); });
 }
 
+// ---- 终态文件 pack.state（脚本只认这个判出完没有，格式见 onphone_verdict.h s2a_opp_state_json） ----
+static void write_state_locked(const char *state) {
+    char line[512];
+    if (!G.work[0] || s2a_opp_state_json(G.run_id, state, G.gid, G.stage + 1, line, sizeof line) < 0) { plog("【红】终态文件写不出（单号「%s」，状态 %s）", G.run_id, state); return; }
+    NSString *p = [@(G.work) stringByAppendingPathComponent:@"pack.state"];
+    if (![[NSData dataWithBytes:line length:strlen(line)] writeToFile:p atomically:YES]) plog("【红】终态文件写不进 %s（状态 %s）", p.UTF8String, state);
+}
+
 // ---- 续跑标记 job.json ----
 static NSString *job_path(void) { return [@(G.job) stringByAppendingPathComponent:@"job.json"]; }
 static void save_job_locked(void) {
@@ -159,7 +168,7 @@ static void save_job_locked(void) {
     double el = G.elapsed_acc + (G.run_t0 ? now_s() - G.run_t0 : 0);
     NSDictionary *d = @{@"v": @1, @"src": @(G.src), @"bookmark": [G.bookmark base64EncodedStringWithOptions:0] ?: @"", @"status": st,
                         @"gid": @(G.gid), @"name": @(G.name), @"version": @(G.version), @"src_name": @(G.src_name), @"elapsed": @(el),
-                        @"failed": @(G.state == S2A_OPP_FAILED), @"why": @(G.why), @"note": @(G.note), @"degrade": @(G.degrade), @"stage": @(G.stage)};
+                        @"failed": @(G.state == S2A_OPP_FAILED), @"why": @(G.why), @"note": @(G.note), @"degrade": @(G.degrade), @"stage": @(G.stage), @"run_id": @(G.run_id)};
     NSData *j = [NSJSONSerialization dataWithJSONObject:d options:NSJSONWritingPrettyPrinted error:nil];
     if (![j writeToFile:job_path() atomically:YES]) plog("【黄】续跑标记写不进 %s（App 被杀后要从头来）", job_path().UTF8String);
 }
@@ -176,6 +185,7 @@ static void apply_job_locked(NSDictionary *d) {
     snprintf(G.version, sizeof G.version, "%s", str_of(d[@"version"]).UTF8String); snprintf(G.src_name, sizeof G.src_name, "%s", str_of(d[@"src_name"]).UTF8String);
     snprintf(G.why, sizeof G.why, "%s", str_of(d[@"why"]).UTF8String); snprintf(G.note, sizeof G.note, "%s", str_of(d[@"note"]).UTF8String);
     snprintf(G.degrade, sizeof G.degrade, "%s", str_of(d[@"degrade"]).UTF8String);
+    snprintf(G.run_id, sizeof G.run_id, "%s", str_of(d[@"run_id"]).UTF8String);
     NSArray *st = [d[@"status"] isKindOfClass:NSArray.class] ? d[@"status"] : @[];
     for (int i = 0; i < S2A_OPP_COUNT; i++) { int v = (int)st.count == S2A_OPP_COUNT ? [st[i] intValue] : 0; G.status[i] = v == S2A_OPP_ST_DONE || v == S2A_OPP_ST_SKIPPED ? v : S2A_OPP_ST_TODO; }   // 段数与存档不同（段表改过）：存的段号对不上，全部从头跑
     G.stage = [d[@"stage"] intValue]; G.elapsed_acc = [d[@"elapsed"] doubleValue];
@@ -603,7 +613,7 @@ static void *runner(void *a) {
             if (rc) {
                 G.status[s] = S2A_OPP_ST_FAILED; G.state = S2A_OPP_FAILED; clock_run_locked(0);
                 snprintf(G.why, sizeof G.why, S2AL(@"onphonePack.fail.stage").UTF8String, s2a_onphone_pack_stage_name(s).UTF8String, why[0] ? why : "?");
-                save_job_locked(); notify_locked(1); G.active = 0; G.cb = NULL; pthread_mutex_unlock(&g_mu);
+                save_job_locked(); write_state_locked("fail"); notify_locked(1); G.active = 0; G.cb = NULL; pthread_mutex_unlock(&g_mu);
                 if (scoped) [scoped stopAccessingSecurityScopedResource];
                 bg_after_pack(NULL);
                 return NULL;
@@ -623,6 +633,7 @@ static void *runner(void *a) {
         plog("🟢 出好了：%s（%s），用时 %.0f 秒，全单 phys_footprint 峰值 %.1f MB%s%s", G.name, G.gid, G.elapsed_acc, G.peak / 1048576.0, G.note[0] ? "；" : "", G.note);
         { NSString *j = @(G.job); pthread_mutex_unlock(&g_mu); keep_job_logs(j); [NSFileManager.defaultManager removeItemAtPath:j error:nil]; pthread_mutex_lock(&g_mu); }
         char done_gid[sizeof G.gid]; snprintf(done_gid, sizeof done_gid, "%s", G.gid);
+        write_state_locked("ok");
         notify_locked(1); G.active = 0; G.cb = NULL; pthread_mutex_unlock(&g_mu);
         if (scoped) [scoped stopAccessingSecurityScopedResource];
         bg_after_pack(done_gid);
@@ -630,7 +641,7 @@ static void *runner(void *a) {
     cancelled:
         G.state = S2A_OPP_CANCELLING; notify_locked(1);
         { NSString *j = @(G.job); pthread_mutex_unlock(&g_mu); keep_job_logs(j); [NSFileManager.defaultManager removeItemAtPath:j error:nil]; pthread_mutex_lock(&g_mu); }
-        G.state = S2A_OPP_CANCELLED; clock_run_locked(0); plog("已取消：工作目录已删（段「%s」）", ST[G.stage].key);
+        G.state = S2A_OPP_CANCELLED; clock_run_locked(0); plog("已取消：工作目录已删（段「%s」）", ST[G.stage].key); write_state_locked("cancelled");
         for (int i = 0; i < S2A_OPP_COUNT; i++) if (G.status[i] == S2A_OPP_ST_RUNNING) G.status[i] = S2A_OPP_ST_TODO;   // 没做完的段不再显示进行中
         notify_locked(1); G.active = 0; G.cb = NULL; pthread_mutex_unlock(&g_mu);
         if (scoped) [scoped stopAccessingSecurityScopedResource];
@@ -664,10 +675,12 @@ static int launch_locked(const char *work, const char *keys, s2a_opp_cb cb, void
     [NSFileManager.defaultManager createDirectoryAtPath:@(G.job) withIntermediateDirectories:YES attributes:nil error:nil];
     prepare_job_files(); save_job_locked(); clock_run_locked(1);
     char model[64] = "?"; size_t ml = sizeof model; sysctlbyname("hw.machine", model, &ml, NULL, 0);
-    plog("==== 开始：原件 %s，机型 %s，物理内存 %.0f MB，phys_footprint %.1f MB，可用 %.1f MB；Python 段见 py.log", G.src, model,
+    if (!G.run_id[0]) snprintf(G.run_id, sizeof G.run_id, "%08x%08x", (unsigned)time(NULL), arc4random());   // 老续跑标记里没有单号：这次补一个
+    plog("==== 开始（单号 %s）：原件 %s，机型 %s，物理内存 %.0f MB，phys_footprint %.1f MB，可用 %.1f MB；Python 段见 py.log", G.run_id, G.src, model,
          NSProcessInfo.processInfo.physicalMemory / 1048576.0, footprint() / 1048576.0, os_proc_available_memory() / 1048576.0);
+    write_state_locked("running");
     pthread_t th;
-    if (spawn16(&th, runner, NULL)) { G.active = 0; G.state = S2A_OPP_FAILED; return -1; }
+    if (spawn16(&th, runner, NULL)) { G.active = 0; G.state = S2A_OPP_FAILED; write_state_locked("fail"); return -1; }
     pthread_detach(th);
     if (!pthread_create(&th, NULL, sampler, NULL)) pthread_detach(th);
     notify_locked(1);
@@ -681,6 +694,7 @@ int s2a_onphone_pack_start(const char *src, const void *bm, size_t bmn, const ch
         if (G.active || load_job(job)) { pthread_mutex_unlock(&g_mu); return -1; }
         [NSFileManager.defaultManager removeItemAtPath:job error:nil];   // 没有续跑标记的残留（上一单写了一半）
         memset(G.status, 0, sizeof G.status); G.stage = 0; G.elapsed_acc = 0; G.s7_keys = 0; G.total_shown = 0; G.gid[0] = G.name[0] = G.version[0] = G.note[0] = G.degrade[0] = 0;
+        snprintf(G.run_id, sizeof G.run_id, "%08x%08x", (unsigned)time(NULL), arc4random());   // 新单新号（续跑沿用 job.json 里的）
         snprintf(G.src, sizeof G.src, "%s", src); snprintf(G.src_name, sizeof G.src_name, "%s", @(src).lastPathComponent.UTF8String);
         G.bookmark = bm && bmn ? [NSData dataWithBytes:bm length:bmn] : nil;
         [NSFileManager.defaultManager createDirectoryAtPath:@(work) withIntermediateDirectories:YES attributes:nil error:nil];
@@ -722,6 +736,7 @@ void s2a_onphone_pack_cancel(void) {
     G.state = S2A_OPP_CANCELLED;
     for (int i = 0; i < S2A_OPP_COUNT; i++) if (G.status[i] == S2A_OPP_ST_RUNNING) G.status[i] = S2A_OPP_ST_TODO;
     if (!g_log && G.work[0]) open_log(G.work, 0);   // 冷启动后放弃上次的活：本次进程还没开过本单日志，接着写 pack.log
+    if (G.run_id[0]) write_state_locked("cancelled");   // 放弃的是有单号的那单：终态落 cancelled
     pthread_mutex_unlock(&g_mu);
     if (job) { [NSFileManager.defaultManager removeItemAtPath:job error:nil]; plog("放弃上次的活：工作目录已删"); }
 }
