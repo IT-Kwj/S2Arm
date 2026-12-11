@@ -259,8 +259,9 @@ static pid_t child_crash(int sig, int trigger, int mode, int fd) {
                                         (unsigned long long)(uintptr_t)bad_page, (unsigned long long)(uintptr_t)bad_page + 0x4000);
         s2a_maps_frozen = 1;
 #endif
-        s2a_android_fatal_remember(sig, fatal_handler);
-        if (install_handler(sig, fatal_handler)) _exit(92);
+        // 读 PROT_NONE 页：Linux / 安卓是 SIGSEGV，苹果是 SIGBUS——两个都装
+        s2a_android_fatal_remember(SIGSEGV, fatal_handler); s2a_android_fatal_remember(SIGBUS, fatal_handler);
+        if (install_handler(SIGSEGV, fatal_handler) || install_handler(SIGBUS, fatal_handler)) _exit(92);
         register uint64_t r1 __asm__("x1") = (uint64_t)(uintptr_t)g_wild_blk + 3;
         register uint64_t r2 __asm__("x2") = (uint64_t)(uintptr_t)bad_page + 0x822;
         register uint64_t r3 __asm__("x3");
@@ -609,13 +610,18 @@ int main(void) {
     {   // ㉙ 故意野指针端到端：真信号、真映射表（苹果手搭）、真内核读
         static char wout[65536];
         int wws = run_case(SIGSEGV, TRIG_NULL, MODE_WILD, wout, sizeof wout);
-        eq("㉙ 野指针子进程按 SIGSEGV 终止", 1, WIFSIGNALED(wws) && WTERMSIG(wws) == SIGSEGV);
+#if defined(__APPLE__)
+        const int wsig = SIGBUS; const char *wline = "[s2a] Android fatal signal 10";
+#else
+        const int wsig = SIGSEGV; const char *wline = "[s2a] Android fatal signal 11";
+#endif
+        eq("㉙ 野指针子进程按原信号终止（安卓 / Linux SIGSEGV、苹果 SIGBUS）", 1, WIFSIGNALED(wws) && WTERMSIG(wws) == wsig);
         char want[400];
         snprintf(want, sizeof want, "[s2a] 崩溃时寄存器内存：x1 %#llx 起 %#llx：5eed000000000001 5eed000000000002 5eed000000000003 5eed000000000004 5eed000000000005 5eed000000000006 5eed000000000007 5eed000000000008\n",
                  (unsigned long long)(uintptr_t)g_wild_blk + 3, (unsigned long long)(uintptr_t)g_wild_blk);
         eq("㉙ 崩溃日志里有 x1 那块的 8 个字", 1, strstr(wout, want) != NULL);
         eq("㉙ 野指针 x2（PROT_NONE 页）不读", 0, strstr(wout, "崩溃时寄存器内存：x2 ") != NULL);
-        eq("㉙ 寄存器内存一段排在致命行之后", 1, strstr(wout, "[s2a] Android fatal signal 11") && strstr(wout, "[s2a] Android fatal signal 11") < strstr(wout, "崩溃时寄存器内存："));
+        eq("㉙ 寄存器内存一段排在致命行之后", 1, strstr(wout, wline) && strstr(wout, wline) < strstr(wout, "崩溃时寄存器内存："));
         if (!strstr(wout, want)) printf("  ㉙ 日志原文：%.3000s\n", wout);
     }
 #endif
@@ -766,17 +772,19 @@ int main(void) {
 #if defined(__aarch64__)
         // 经 ucontext 取寄存器（安卓 / 鸿蒙致命路径真用的入口）：x1 指向 blk
         {
-            ml = snprintf(s2a_maps_buf, sizeof s2a_maps_buf, "%llx-%llx rw-p 00000000 00:00 0 [anon:blk]\n", (unsigned long long)A, (unsigned long long)(A + 0x40));
+            ml = snprintf(s2a_maps_buf, sizeof s2a_maps_buf, "%llx-%llx rw-p 00000000 00:00 0 [anon:blk]\n%llx-%llx ---p 00000000 00:00 0 [anon:hid]\n",
+                          (unsigned long long)A, (unsigned long long)(A + 0x40), (unsigned long long)H, (unsigned long long)(H + 0x40));
             s2a_maps_len = (size_t)ml;
             ucontext_t uc; memset(&uc, 0, sizeof uc);
 #if defined(__APPLE__)
-            static _STRUCT_MCONTEXT64 mc; memset(&mc, 0, sizeof mc); uc.uc_mcontext = &mc; mc.__ss.__x[1] = A; mc.__ss.__sp = 0x20;
+            static _STRUCT_MCONTEXT64 mc; memset(&mc, 0, sizeof mc); uc.uc_mcontext = &mc; mc.__ss.__x[1] = A; mc.__ss.__x[2] = H; mc.__ss.__sp = 0x20;
 #else
-            uc.uc_mcontext.regs[1] = A; uc.uc_mcontext.sp = 0x20;
+            uc.uc_mcontext.regs[1] = A; uc.uc_mcontext.regs[2] = H; uc.uc_mcontext.sp = 0x20;
 #endif
             rn = s2a_android_reg_raw(rr, sizeof rr - 1, &uc); rr[rn] = 0;
             snprintf(want, sizeof want, "[s2a] 崩溃时寄存器内存：x1 %#llx 起 %#llx：0000000000000101", (unsigned long long)A, (unsigned long long)A);
             eq("㉘ 经 ucontext：x1 那块打出", 1, strstr(rr, want) != NULL);
+            eq("㉘ 经 ucontext：x2 映射表标 --- 不读（致命路径入口也先查映射表）", 0, strstr(rr, "x2 ") != NULL);
         }
 #endif
         s2a_fatal_in_module = NULL; s2a_maps_frozen = 0; s2a_maps_len = 0; munmap(np, 0x4000);
