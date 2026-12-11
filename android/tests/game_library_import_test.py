@@ -30,8 +30,8 @@ STUBS = {
 'android/content/ClipData.java': '''package android.content; import android.net.Uri; public class ClipData {
  public static ClipData newRawUri(CharSequence label,Uri uri){throw new AssertionError("diagnostic share unexpectedly called");} }''',
 'android/content/SharedPreferences.java': '''package android.content; public interface SharedPreferences {
- boolean getBoolean(String key,boolean fallback); Editor edit();
- interface Editor { Editor putBoolean(String key,boolean value); void apply(); } }''',
+ boolean getBoolean(String key,boolean fallback); int getInt(String key,int fallback); Editor edit();
+ interface Editor { Editor putBoolean(String key,boolean value); Editor putInt(String key,int value); void apply(); } }''',
 'android/provider/OpenableColumns.java': '''package android.provider; public interface OpenableColumns { String DISPLAY_NAME="_display_name"; }''',
 'android/database/Cursor.java': '''package android.database; public interface Cursor extends AutoCloseable {
  boolean moveToNext(); String getString(int i); void close(); }''',
@@ -55,10 +55,12 @@ STUBS = {
   if(id>=100&&id<113||id>=130&&id<=133)return id==100?"PLAYER_ERR "+java.util.Arrays.toString(args):"E"+id;   // PlayerError 玩家文案（130–133：原地读取的报错）；116–118 保存诊断不许被要
   throw new AssertionError("diagnostic string unexpectedly requested");}
  private static class MemoryPreferences implements SharedPreferences {
-  private final java.util.Map<String,Boolean> values=new java.util.HashMap<>();
-  public boolean getBoolean(String key,boolean fallback){return values.getOrDefault(key,fallback);}
-  public SharedPreferences.Editor edit(){return new SharedPreferences.Editor(){private final java.util.Map<String,Boolean> staged=new java.util.HashMap<>();
+  private final java.util.Map<String,Object> values=new java.util.HashMap<>();
+  public boolean getBoolean(String key,boolean fallback){return (Boolean)values.getOrDefault(key,fallback);}
+  public int getInt(String key,int fallback){return (Integer)values.getOrDefault(key,fallback);}
+  public SharedPreferences.Editor edit(){return new SharedPreferences.Editor(){private final java.util.Map<String,Object> staged=new java.util.HashMap<>();
    public SharedPreferences.Editor putBoolean(String key,boolean value){staged.put(key,value);return this;}
+   public SharedPreferences.Editor putInt(String key,int value){staged.put(key,value);return this;}
    public void apply(){values.putAll(staged);}
   };}
  } }''',
@@ -139,11 +141,17 @@ STUBS = {
 ,
 # 长按「删除游戏」的菜单与确认框（只编译：删除逻辑在 GameInstallTest.uninstallKeepsSaves 里测）
 'android/view/ViewGroup.java': '''package android.view; public class ViewGroup extends View { }''',
-'android/R.java': '''package android; public final class R { public static final class layout { public static final int simple_list_item_1=17367043; } }''',
+'android/R.java': '''package android; public final class R { public static final class layout { public static final int simple_list_item_1=17367043, simple_spinner_item=17367048, simple_spinner_dropdown_item=17367049; } }''',
 'android/widget/Toast.java': '''package android.widget; import android.content.Context; public class Toast { public static final int LENGTH_LONG=1; public static Toast makeText(Context c,CharSequence t,int d){return new Toast();} public void show(){} }''',
+'android/widget/AdapterView.java': '''package android.widget; import android.content.Context; import android.view.View; public abstract class AdapterView<T> extends android.view.ViewGroup {
+ public interface OnItemSelectedListener { void onItemSelected(AdapterView<?> parent,View view,int position,long id); void onNothingSelected(AdapterView<?> parent); }
+ public AdapterView(Context c){} }''',
+'android/widget/Spinner.java': '''package android.widget; import android.content.Context; public class Spinner extends AdapterView<ListAdapter> { private int selected; public Spinner(Context c){super(c);}
+ public void setAdapter(ListAdapter a){} public void setSelection(int p){selected=p;} public int getSelectedItemPosition(){return selected;} public void setOnItemSelectedListener(OnItemSelectedListener l){} }''',
 'android/widget/ListAdapter.java': '''package android.widget; public interface ListAdapter { }''',
 'android/widget/ArrayAdapter.java': '''package android.widget; import android.content.Context; import android.view.View; import android.view.ViewGroup;
  public class ArrayAdapter<T> implements ListAdapter { public ArrayAdapter(Context c,int res,java.util.List<T> items){}
+  public static ArrayAdapter<CharSequence> createFromResource(Context c,int array,int res){return new ArrayAdapter<CharSequence>(c,res,new java.util.ArrayList<CharSequence>());} public void setDropDownViewResource(int res){}
   public boolean areAllItemsEnabled(){return true;} public boolean isEnabled(int p){return true;} public View getView(int p,View c,ViewGroup g){return new View();} }''',
 # 首次进入游戏库的引导（Dialog + Canvas，另有 first_run_guide_test）：这里当作已看过，不弹
 'org/s2arm/android/FirstRunGuide.java': '''package org.s2arm.android; final class FirstRunGuide {
@@ -197,7 +205,8 @@ STUBS = {
  library_stale_text=9202,
  import_games=204, import_refresh=205, import_how=206, import_how_title=207, import_how_text=208, import_dismiss=209, import_running=210, import_opening=211,
  import_missing_img=212, import_missing_s2arm=213, import_pair_mismatch=214, import_format_unsupported=215, import_abi_mismatch=216, import_app_too_old=217,
- import_no_space=218, import_bad_file=219, import_failed_other=220, import_pack_too_old=221, import_no_space_need=222, import_game_running=223, import_version_mismatch=224, library_image_missing_title=225, library_image_missing_text=226, library_unusable_title=227, library_unusable_app_text=228, library_unusable_broken_text=229, odpack_entry=230, odpack_beta_note=231; } }''',
+ import_no_space=218, import_bad_file=219, import_failed_other=220, import_pack_too_old=221, import_no_space_need=222, import_game_running=223, import_version_mismatch=224, library_image_missing_title=225, library_image_missing_text=226, library_unusable_title=227, library_unusable_app_text=228, library_unusable_broken_text=229, odpack_entry=230, odpack_beta_note=231, fps_overlay_position=9301; }
+ public static class array { public static final int fps_overlay_positions=9302; } }''',
 'org/s2arm/android/NativeBridge.java': '''package org.s2arm.android; final class NativeBridge {
  static final int LIBRARY_STALE=2; static int libraryState(String revisionRoot){return 0;}
  static RuntimeLibrary loaded(){throw new AssertionError("save import unexpectedly called");}
