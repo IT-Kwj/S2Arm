@@ -9,6 +9,8 @@
   ⑤ 验收测试开关 S2A_ONPHONE_ACTION（12-09）：s2a_opp_test_action 认五个动作、拒绝绝对路径 / .. / 不认得的；出包页按钮、选择器回调与测试开关调同一个具名函数（源码结构核）
   ⑥ 终态文件 pack.state（12-10）：s2a_opp_state_json 出机器可读一行（四种状态、其余拒）；判读 tools/onphone_pack_state.py 只认单号换了的终态
      （上一单留下的 ok 不算本单、running 不算完、坏文件单列）；出包编排的四个结束口（出好 / 失败 / 取消 / 放弃）和起单都落终态（源码结构核）
+  ⑦ 关自动锁屏（12-11）：s2a_opp_keep_awake 只看出包状态——在跑 / 正在暂停 1，没活 / 停着 / 出完 / 失败 / 取消 / 上次没跑完 0；
+     出包页收起（g_page 不在窗口）照样在跑就不锁屏：onphone_pack_ui.m 的 keep_awake 不看出包页、走 app.m 保持亮屏的第 4 位，不再直接写 idleTimerDisabled（源码结构核）
 期望全部手写，不取自被测实现的输出。"""
 import ctypes, json, os, pathlib, subprocess, sys, tempfile, unittest
 
@@ -36,6 +38,8 @@ def lib():
         L.s2a_opp_eta.restype = ctypes.c_double
         L.s2a_opp_test_action.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t]
         L.s2a_opp_test_action.restype = ctypes.c_int
+        L.s2a_opp_keep_awake.argtypes = [ctypes.c_int]
+        L.s2a_opp_keep_awake.restype = ctypes.c_int
         L.s2a_opp_state_json.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t]
         L.s2a_opp_state_json.restype = ctypes.c_int
         lib.L = L
@@ -259,6 +263,33 @@ class PackState(unittest.TestCase):
         self.assertIn('snprintf(G.run_id,', start[:start.index('\n}\n')])       # 新单新号
         self.assertIn('@"run_id": @(G.run_id)', src)                               # 续跑沿用：存进 job.json
         self.assertIn('str_of(d[@"run_id"])', src)
+
+
+class KeepAwake(unittest.TestCase):
+    """⑦ 关自动锁屏只看出包状态，出包页收起照样不锁屏"""
+    def states(self):   # 枚举值按 onphone_pack.h 的书写顺序（从 0 起）
+        txt = (H / 'ios/onphone_pack.h').read_text(encoding='utf-8')
+        body = txt[txt.index('S2A_OPP_IDLE = 0'):]
+        body = body[:body.index('}')]
+        names = [w.split(',')[0].split('/')[0].split('=')[0].strip() for w in body.split('\n')]
+        return {n: i for i, n in enumerate(x for x in names if x.startswith('S2A_OPP_'))}
+
+    def test_by_state(self):
+        st = self.states()
+        want = {'S2A_OPP_IDLE': 0, 'S2A_OPP_RUNNING': 1, 'S2A_OPP_PAUSING': 1, 'S2A_OPP_PAUSED': 0, 'S2A_OPP_CANCELLING': 0,
+                'S2A_OPP_DONE': 0, 'S2A_OPP_FAILED': 0, 'S2A_OPP_CANCELLED': 0, 'S2A_OPP_SAVED': 0}
+        self.assertEqual(set(st), set(want), '状态枚举变了：期望表要跟着补')
+        for n, w in want.items():
+            self.assertEqual(lib().s2a_opp_keep_awake(st[n]), w, n)
+
+    def test_page_closed_still_awake(self):   # 出包页收起（g_page 不在窗口）时：keep_awake 只按状态判、走 app.m 第 4 位
+        ui = (H / 'ios/onphone_pack_ui.m').read_text(encoding='utf-8')
+        i = ui.index('static void keep_awake(void)'); body = ui[i:ui.index('\n', i)]
+        self.assertIn('s2a_ios_pack_awake(s2a_opp_keep_awake(g_last.state))', body)
+        self.assertNotIn('g_page', body)
+        self.assertNotIn('idleTimerDisabled', ui.replace('// ', ''), '出包界面不再直接写系统开关（会盖掉游戏库解包 / 游戏画面的亮屏）')
+        app = (H / 'ios/app.m').read_text(encoding='utf-8')
+        self.assertIn('void s2a_ios_pack_awake(int on) { s2a_ios_awake_set(4, on); }', app)
 
 
 if __name__ == '__main__':

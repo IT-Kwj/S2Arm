@@ -35,6 +35,9 @@ double s2a_opp_eta(int n, const double *prior, const int *done, int cur, double 
 //   v 空 / NULL → S2A_OPA_NONE；动作不认得、路径空 / 绝对 / 含 .. 段、path 放不下 → S2A_OPA_BAD（不猜，照原文报）。
 enum { S2A_OPA_BAD = -1, S2A_OPA_NONE = 0, S2A_OPA_OPEN, S2A_OPA_PACK, S2A_OPA_KEYS, S2A_OPA_RESUME, S2A_OPA_DISCARD };
 int s2a_opp_test_action(const char *v, const char *docs, char *path, size_t cap);
+// 手机出包要不要关自动锁屏（12-11：出包在跑、App 在前台就不锁屏，不管出包页开没开——锁屏就等于暂停出包）：
+//   state 是 onphone_pack.h 的 S2A_OPP_*；在跑 / 正在暂停（还没走到检查点）→ 1，其余（停着、出完、失败、取消、没活）→ 0
+int s2a_opp_keep_awake(int state);
 
 // 出包终态文件 <工作目录>/pack.state（12-10）：脚本判「这一单出完没有、成没成」只认这个，不 grep 给人看的日志文案（文案一改就失效）。
 //   一行 JSON：{"run_id":"<本单号>","state":"running|ok|fail|cancelled","gid":"<游戏号>","stage":<段序号，从 1 起>}。

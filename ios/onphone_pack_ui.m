@@ -14,7 +14,7 @@
 //     正在调的原生库（解包 / 改写某模块）不能中途停，若系统先把 App 挂起，回前台后从挂起处接着跑；若挂起期间 App 被杀，下次从最后完成的段重跑。
 //   · 着色器出库与预编：翻译与编库是编译服务的 CPU 活，同上在后台照跑（12-11 实机实测：继续处理任务下后台编了 5 分 31 秒后被系统收回，后台编译服务约 0.7 核、
 //     前台约 3.6 核）；只有段末的首查预热要 GPU，那一步在后台停在检查点，回前台自动接着跑。
-//   出包在跑且页面开着时关自动锁屏（锁屏 = 进后台），收起页面或跑完恢复。
+//   出包在跑（含正在暂停）就关自动锁屏，出包页收起也一样（锁屏 = 进后台）；出完 / 失败 / 取消 / 停着就交还（app.m 保持亮屏的第 4 位，s2a_opp_keep_awake 判）。
 #import <UIKit/UIKit.h>
 #if !TARGET_OS_TV   // 电视没有文件选择器，也不在电视上出包
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -88,10 +88,8 @@ static void cpt_progress(const s2a_opp_snapshot *s) {
               subtitle:[NSString stringWithFormat:S2AL(@"onphonePack.bg.subtitle"), s2a_onphone_pack_stage_name(s->stage), (int)(s->total_frac * 100)]];
     }
 }
-static void keep_awake(void) {
-    BOOL on = g_page && g_page.viewIfLoaded.window && (g_last.state == S2A_OPP_RUNNING || g_last.state == S2A_OPP_PAUSING);
-    if (UIApplication.sharedApplication.idleTimerDisabled != on) UIApplication.sharedApplication.idleTimerDisabled = on;
-}
+void s2a_ios_pack_awake(int on);   // app.m：保持亮屏的「手机出包」那一位（与游戏库解包、游戏画面各记各的，不互相关掉）
+static void keep_awake(void) { s2a_ios_pack_awake(s2a_opp_keep_awake(g_last.state)); }   // 出包在跑就不自动锁屏，出包页收起也一样（锁屏 = 进后台 = 出包变慢、约 5 分钟后停）
 static void on_snapshot(const s2a_opp_snapshot *s, void *ctx) {   // 主线程（编排层回调）
     (void)ctx; g_last = *s;
     [g_page apply:s];
@@ -195,8 +193,6 @@ static NSString *fmt_bytes(uint64_t b) { return [NSByteCountFormatter stringFrom
     _shownState = -1; _shownPause = -1;
     [self apply:&g_last];
 }
-- (void)viewDidAppear:(BOOL)a { [super viewDidAppear:a]; keep_awake(); }
-- (void)viewDidDisappear:(BOOL)a { [super viewDidDisappear:a]; keep_awake(); }
 - (NSString *)stateText:(const s2a_opp_snapshot *)s {
     switch (s->state) {
         case S2A_OPP_RUNNING: return S2AL(@"onphonePack.state.running");

@@ -739,7 +739,7 @@ void s2a_ios_qprompt(int kind, int secs) {   // 文案 维护者 11-02 定：「
     });
 }
 // 资源导入期间不让系统自动锁屏（锁屏后 App 被挂起、解包停住）；任意线程可调
-// 保持亮屏按原因记（#1199）：1 = 游戏库后台解开资源包，2 = 游戏画面在前台。任一原因在就不自动锁屏，都没了才交还系统。
+// 保持亮屏按原因记（#1199）：1 = 游戏库后台解开资源包，2 = 游戏画面在前台，4 = 手机出包在跑（12-11，onphone_pack_ui.m）。任一原因在就不自动锁屏，都没了才交还系统。
 //   原先只有解包一个原因、开关直接写，玩的时候没人开（过场 / 接外接屏时 iPhone 照样自动锁）；两个原因各管各的，解包结束不会把游戏中的亮屏关掉。
 //   App 退到后台时系统本来就不因它亮着；切回游戏它还在、接着生效。主机和原生手游的做法，不另设开关
 static int g_awake_mask;
@@ -750,6 +750,7 @@ static void s2a_ios_awake_set(int bit, int on) {
     });
 }
 void s2a_ios_keep_awake(int on) { s2a_ios_awake_set(1, on); }
+void s2a_ios_pack_awake(int on) { s2a_ios_awake_set(4, on); }   // 手机出包在跑（不管出包页开没开）
 // 根控制器共用方向 / 铰链 / 分屏区域；游戏层、触点、宽屏都读 play_layout 的同一份区域（屏幕比例与外接屏比例见 ios/play_layout.m screen_ratio）。
 id s2a_ios_ext_register(UIViewController *vc);   // extdisplay.m：登记外接屏场景配件（iOS 27 起系统靠它才给外接屏场景）
 @interface S2AGameVC : S2APlayViewController

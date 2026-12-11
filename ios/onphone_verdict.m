@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "onphone_verdict.h"
+#include "onphone_pack.h"   // S2A_OPP_* 状态（纯 C 头）
 
 static int put(NSString *s, char *out, size_t cap) {
     if (!out || !cap) return 0;
@@ -122,3 +123,5 @@ int s2a_opp_state_json(const char *run_id, const char *state, const char *gid, i
         return (int)j.length;
     }
 }
+
+int s2a_opp_keep_awake(int state) { return state == S2A_OPP_RUNNING || state == S2A_OPP_PAUSING; }
