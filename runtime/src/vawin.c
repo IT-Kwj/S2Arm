@@ -1507,20 +1507,27 @@ void s2a_window_fatal_msg(char *out, size_t cap, uint64_t need, uint64_t fit, ui
 }
 static char g_npdm[1100];   // 本款 main.npdm 路径（找不到可执行文件目录 / 模块目录时为空）：跨度算不出时按它说清原因
 static int g_ctr_needwin;   // 多款容器：包内有一款「要整个窗口」（s2a_snap_needwin），构造期还不知道玩哪款，快照区不从窗口里让
-static int g_ctr, g_ctr_astype = -1;   // 多款容器构造期（launchctx.c ③）：g_ctr = 1；g_ctr_astype = 包内各款一致的地址空间类型（不一致 / 读不到 = -1）
+enum { CTR_AST_MIXED = -2 };   // g_ctr_astype：包内各款地址空间类型不一致（36 位与 39 位混装）
+static int g_ctr, g_ctr_astype = -1;   // 多款容器构造期（launchctx.c ③）：g_ctr = 1；g_ctr_astype = 包内各款一致的地址空间类型（读不到 = -1，不一致 = CTR_AST_MIXED）
 // 多款容器构造期一款游戏都没有（全新安装后才导入、或删光了再导入）：原先不占窗口，起宿主前才补占（s2a_window_reserve_late）——那时宿主已用了一阵
 //   地址空间（Metal / malloc / 游戏库界面），2^39 以下最大一块从 65536 MB 碎到 37888 MB（#1903 D-D2YQ：iPhone 16 Pro 导入后第一局窗口只有 31744 MB，
 //   要约 41 GB 的款伸出窗口走远端，每秒 60 多万次缺页代执行，整局卡死；重开 App 后构造期占满 65536 MB 一点不卡）。
 //   改成构造期就按占位需求占：当成「没学到跨度的最大标准布局」把最大空洞占住（只占地址），起宿主前按真实的款核一次（s2a_window_late_keep）
-static int g_ctr_empty, g_placeholder;   // 本次 s2a_window_container_need：容器里一款都没有（且没别的错）；构造期占的是占位窗口
+static int g_ctr_empty, g_placeholder, g_late;   // g_late：起宿主前补占 / 重占期间（s2a_window_reserve_late）置 1，vawin_reserve 不再按占位占   // 本次 s2a_window_container_need：容器里一款都没有（且没别的错）；构造期占的是占位窗口
 #define EMPTY_CTR_NEED (76ull << 30)   // 占位需求：比任何标准布局都大（最大的 Switch 2 VAMM 款 75876 MB，t_vawin_container ③）→ 走「按需：占最大一块」
 uint64_t s2a_window_need_or_placeholder(uint64_t need, int empty) { return !need && empty ? EMPTY_CTR_NEED : need; }   // 纯函数，t_vawin_container 测
 // 多款容器构造期按占位占窗口（纯函数，t_vawin_container ⑫ 测）：空容器（#1903）之外，非空、各款都是 39 位（类型 3）的容器也占位——
 //   容器里原有小款、启动后导入大款时，构造期窗口按小款占在空洞底，游戏库界面阶段（上一份存档提示调 C#）拉起 .NET 运行时，GC 按构造期档位一次保留 10 GB、
 //   紧贴窗口上方；起宿主前按大款重占成乙，窗口只能缩到 GC 下方，别名区伸出段压上 GC，远端开不了、开局崩（D-6ZMK 等 15 局 11 台，iPhone 实机钩子局定因）。
 //   占位：最大空洞整块占住、只在底部留宿主段，界面期的 GC 与别的分配落宿主段 / 低区；窗口顶到空洞顶，之后不论重占与否伸出段都在其外。
-//   36 位款（类型 1，要 2^36 一带）、算不出需求（容器里有坏款，已报红）照旧
-int s2a_window_ctr_placeholder(int ctr, int empty, uint64_t need, int astype) { return ctr && (empty ? !need : need && astype == 3); }
+//   36 位款（类型 1，要 2^36 一带）、算不出需求（容器里有坏款，已报红）照旧。
+//   36 位与 39 位混装（astype = CTR_AST_MIXED，构造期需求 0）也占位：原先不占窗口、起宿主前才按选中的款补占，游戏库阶段的 GC / Metal / 字体
+//   散落进那块空洞——窗口被挤小（同 #1903），乙布局伸出段之下若已有宿主映射开不了远端（同 D-6ZMK）。占位后界面期分配只落宿主段 / 低区；
+//   起宿主前选中 39 位款留着，36 位款由 s2a_window_late_keep 判放掉、当场按那款重占（iPhone 那块 64 GB 空洞起点 0x70_0000_0000 本身按 2^36 对齐）
+//   只在构造期占位（late = 0）。起宿主前放掉重占（reserve_late_ 再调 vawin_reserve）时选中的款已定，need 是那一款的真实需求：
+//   原先这里照样判成占位、把需求又换回 76 GiB，恢复局按快照原址占的窗口（一款 32834 MB，整块放得下）被当成「放不下标准布局」，
+//   窗口之上 29.6 GB 全被围成别名区伸出段，宿主只剩低区约 400 MB、GC 不设上限，开局即崩（D-XJC2 / D-35WP / D-BSA9 / D-634Z / D-C9GV，0.7.0–0.7.3）
+int s2a_window_ctr_placeholder(int ctr, int empty, uint64_t need, int astype, int late) { return !late && ctr && (empty || astype == CTR_AST_MIXED ? !need : need && astype == 3); }
 // 起宿主前核占位窗口（纯函数，t_vawin_container 测）：真实的款装进占位窗口行不行 → 1 = 留着（只换回真实需求），0 = 放掉按真实的款重占。
 //   36 位款要 2^36 一带的空洞（占位按 39 位占的）；真实应用池要窗口下方少留宿主（小内存 iPad：本可以多给窗口）——这两种按真实的款重占，同改动前；
 //   真实需求 0（还是没有可算的款）也留着，等下一次
@@ -1614,9 +1621,9 @@ uint64_t s2a_window_container_need(const char *bundle, const char *home) {
         int t = astype_of(g_npdm);
         if (t < 0) { LOG("【红】地址窗口：多款容器里 %s 读不到 main.npdm（或不是 META），不知道要多大，不占窗口", gid); ok = 0; break; }
         if (ast >= 0 && t != ast) {
-            LOG("【红】地址窗口：多款容器里各款 NPDM 地址空间类型不一致（%s 类型 %d（%s）、%s 类型 %d（%s）），装不进同一个窗口，不占窗口",
+            LOG("地址窗口：多款容器里各款 NPDM 地址空间类型不一致（%s 类型 %d（%s）、%s 类型 %d（%s）），装不进同一个窗口：构造期按占位占，选了游戏再按那款核",
                 first, ast, s2a_as_type_bits((uint32_t)ast), gid, t, s2a_as_type_bits((uint32_t)t));
-            ast = -1; ok = 0; break; }
+            ast = CTR_AST_MIXED; ok = 0; break; }
         if (ast < 0) { ast = t; snprintf(first, sizeof first, "%s", gid); }
         if (span && span(img, why, sizeof why)) { LOG("【红】地址窗口：多款容器里 %s 的镜像包读不了偏移表：%s，不占窗口", gid, why); ok = 0; break; }
         uint64_t ni = need_dir(dir);
@@ -1717,10 +1724,11 @@ static void vawin_reserve(void) {
     { static int first = 1; const char *te = first ? getenv("S2A_TEST_CTOR_NEED_MB") : NULL; first = 0;
       if (te && atoll(te) > 0 && g_ctr && g_need > ((uint64_t)atoll(te) << 20)) { g_need = (uint64_t)atoll(te) << 20;
           LOG("【测试钩子】S2A_TEST_CTOR_NEED_MB：构造期多款容器需求压成 %llu MB（起宿主前按选中的款重占）", (unsigned long long)(g_need >> 20)); } }
-    if (s2a_window_ctr_placeholder(g_ctr, g_ctr_empty, g_need, g_ctr_astype)) {
+    if (s2a_window_ctr_placeholder(g_ctr, g_ctr_empty, g_need, g_ctr_astype, g_late)) {
         uint64_t had = g_need; g_need = EMPTY_CTR_NEED; g_placeholder = 1; g_ctr_astype = 3;
         if (!had) g_span_learned = 0;   // 空容器没有学到的跨度；非空容器留着各款学到的最大跨度：宿主段按它定（同 main 按需那条路），GC 档位不因占位变小（真机：清零时宿主段 9 GB、GC 总上限 2048 → 704 MB）
-        if (!had) LOG("地址窗口：多款容器构造期还没有游戏，先按占位需求 %llu MB 把最大空洞占住（只占地址），起宿主前按导入的款核一次", (unsigned long long)(g_need >> 20));
+        if (!had && !g_ctr_empty) LOG("地址窗口：多款容器各款地址空间类型不一致，构造期先按占位需求 %llu MB 把最大空洞占住（只占地址、底部留宿主段），起宿主前按选中的款核一次", (unsigned long long)(g_need >> 20));
+        else if (!had) LOG("地址窗口：多款容器构造期还没有游戏，先按占位需求 %llu MB 把最大空洞占住（只占地址），起宿主前按导入的款核一次", (unsigned long long)(g_need >> 20));
         else LOG("地址窗口：多款容器构造期各款最大要 %llu MB，也按占位需求 %llu MB 把最大空洞占住（只占地址、底部留宿主段），起宿主前按选中的款核一次", (unsigned long long)(had >> 20), (unsigned long long)(g_need >> 20)); }
     {   // 只读日志（11-03 大乱斗首局定因 / 宿主预留按实测补足的依据）：构造函数时低区 [4 GB, 6 GB) 空余，与主可执行文件映射大小（各段 vmsize，不含 __PAGEZERO）
         uint64_t lt = 0, ll = 0, ex = 0; holes_in(0x100000000ull, 0x180000000ull, &lt, &ll);
@@ -1873,7 +1881,7 @@ void s2a_vm_low(const char *when);
 //   文件映射按目录合计一次，下一份同族诊断就能把游戏库阶段吃掉的那段拆到使用者
 int s2a_window_reserve_late(void) {
     s2a_vm_low("起宿主前"); s2a_low_files("起宿主前");
-    int ok = reserve_late_();
+    g_late = 1; int ok = reserve_late_(); g_late = 0;
     if (g_noreserve) return ok;
     snap_retake();
     int held = g_sg_n;
