@@ -962,7 +962,30 @@ public sealed partial class EnvironmentWindow
             if (!await ChooseDownstreamAsync(game)) { exportRuns.Remove(game.Id); Render(); return; }   // 关掉方案确认页 = 这次不出，也不导出
             game = catalog?.Games.FirstOrDefault(g => g.Id == game.Id) ?? game;
         }
+        // 出 iPhone / iPad 包、这台电脑的 Metal 工具没就绪（#3030）：作业层照样能出，但包里不带着色器库，游戏里一路现编卡顿。
+        //   原先只在出包日志打一行黄，玩家看不到；现在先问：说清缺什么、后果、怎么装，玩家选「仍然出包」才照出
+        if ((exportIos || ExportRunPacking(game.Id)) && MetalHint is not null && !await ConfirmNoMetalAsync()) { exportRuns.Remove(game.Id); Render(); return; }
         StartPack(game);
+    }
+
+    /// <summary>缺 Metal 工具时出 iPhone 包的确认页（同玩家提示口径两个选项）：「返回」/「仍然出包」→ true 才出；怎么装写在正文里（「准备这台电脑」的打开官方页面，装好切回自动重查）</summary>
+    private async Task<bool> ConfirmNoMetalAsync()
+    {
+        var dialog = NewDialog(T("export.nometal.title"), 560);
+        var anyway = false;
+        var body = new StackPanel { Spacing = 14, Margin = new Thickness(28) };
+        body.Children.Add(Label(T("export.nometal.title"), 20));
+        body.Children.Add(new TextBlock { Text = T("export.nometal.body"), FontSize = 14, TextWrapping = TextWrapping.Wrap });
+        var buttons = new WrapPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+        var later = DialogButton(T("export.nometal.later"), true, () => dialog.Close());
+        AutomationId(later, "export.nometal.later");
+        var go = DialogButton(T("export.nometal.anyway"), false, () => { anyway = true; dialog.Close(); });
+        AutomationId(go, "export.nometal.anyway");
+        buttons.Children.Add(later); buttons.Children.Add(go);
+        body.Children.Add(buttons);
+        dialog.Content = body;
+        await dialog.ShowDialog(this);
+        return anyway;
     }
 
     /// <summary>弹确认页、记下选择、重读游戏库；没选（关掉）或记不下 → false（原因写在出包页「移植方案」下）</summary>
