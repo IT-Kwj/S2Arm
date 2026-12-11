@@ -5472,7 +5472,11 @@ static void t_view_reuse(void) {
       for (int k = 0; k < 24; k++) { nvn_be_sub_begin(); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK); }
       nvn_be_sub_begin(); rp_view_pin_begin();
       tex_t ov = mk_tex(8602, 0, NVN_FORMAT_RGBA8, 64, 64, 1, 0); nvn_be_reg_tex(47, &ov, NULL); CHECK(vr_get(47) != NULL);   // 与 8601 的存储重叠、描述不同：接管
-      const int c0 = g_tex_creates; nvn_gpu_view y2 = vr_get(46); CHECK(y2 && g_tex_creates == c0 + 1); }
+      // 46 号的备忘项依赖的序号与存储都已作废：沿用档（1 / 2）不得把它当有效——既不算沿用命中，也不进比对。
+      //   只靠比对档的「沿用的视图 != 原路取到的」会漏：旧视图放掉后新视图可能分配到同一地址，指针相等（Linux 上变异体约 1/4 漏网）
+      uint64_t r0[3], r1[3]; rp_view_reuse_stats(r0);
+      const int c0 = g_tex_creates; nvn_gpu_view y2 = vr_get(46); CHECK(y2 && g_tex_creates == c0 + 1);
+      rp_view_reuse_stats(r1); if (m && memo) CHECK(r1[0] == r0[0] && r1[1] == r0[1]); }
     rp_view_reuse_stats(s1); CHECK(s1[2] == 0);   // 比对档：不一致 0 次
     rp_view_pin_end(); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK); nvn_unimpl_reset(); res_fresh();
 }
