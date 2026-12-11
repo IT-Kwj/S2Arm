@@ -225,7 +225,18 @@ int main(void) { @autoreleasepool {
     NvShader *gs=warm_shader(key,2), *warm_vs=warm_shader(key,0), *vs=shader_get(key,0);
     CHECK(gs && vs && gs!=warm_vs && warm_vs==vs && gs->stage==2 && vs->stage==0 && vs->fn,"stage is part of identity: warm slice geometry differs from warm/runtime vertex");
     if(vs && vs->fn) vertex_gpu(vs,0.25f,0);
+    // 预热建的图层版被放成骨架（sh_release 的结果：fn / plib 清空、skel=1），游戏用到时 shader_get_layer 先补回、按图层入口：函数名 layered、GPU 写到图层 1（期望手写）
+    { NvShader *wl=warm_shader(key,PSO_SKEY_LAYER); REQUIRE(wl && wl->fn && wl!=vs);
+      pthread_mutex_lock(&g_hyd_mu); wl->fn=nil; wl->plib=nil; wl->skel=1; pthread_mutex_unlock(&g_hyd_mu);
+      NvShader *got=shader_get_layer(vs);
+      CHECK(got==wl && got->fn && !got->skel && [got->fn.name isEqual:@"layered"],"a released layer variant is reloaded with its layer entry when the game uses it (function %s; expected layered)",got&&got->fn?got->fn.name.UTF8String:"nil");
+      if(got && got->fn) vertex_gpu(got,0.75f,1); }
     NvShader *layer=shader_get_layer(runtime); CHECK(layer && layer!=runtime,"layer is part of identity"); vertex_gpu(layer,0.75f,1);
+    // 12-10 图层版进种子键（nvn_pso_skey.h PSO_SKEY_LAYER）。期望按规则手写：普通版 vs_stage 0、图层版 0x80、键名相同；预热按带这一位的阶段取到的是运行时那个图层版对象（入口 layered）
+    { pso_key pk; memset(&pk,0,sizeof pk); pso_skey a,b; pso_skey_from(&pk,runtime,nil,0,NULL,&a); pso_skey_from(&pk,layer,nil,0,NULL,&b);
+      CHECK(a.vs_stage==0 && b.vs_stage==PSO_SKEY_LAYER && !memcmp(a.vs,b.vs,sizeof a.vs),"seed key: plain vs_stage=%u (expected 0), layer variant vs_stage=0x%x (expected 0x80), same key name",a.vs_stage,b.vs_stage);
+      NvShader *wl=warm_shader(@"1111111111111111_b",PSO_SKEY_LAYER);
+      CHECK(wl==layer && wl && [wl->ventry isEqual:@"layered"],"prewarm by a seed key with the layer bit takes the runtime layer variant (same object %d, entry %s; expected 1, layered)",wl==layer,wl?wl->ventry.UTF8String:"-"); }
     // New requests have distinct identities; no already-bound NvProg is rebound.
     nvn_be_set_depth_zero(1); NvShader *zero=shader_get(@"1111111111111111_b",0);
     CHECK(zero && zero!=runtime && [zero->ventry isEqual:@"zero"],"depth convention is captured in vertex identity"); vertex_gpu(zero,0.5f,0);
