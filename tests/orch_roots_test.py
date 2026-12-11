@@ -287,6 +287,87 @@ class RootsTest(unittest.TestCase):
         self.assertFalse(os.path.samefile(src, self.home / 'fallback'))
         self.assertIn('硬链接不可用', out)
 
+    def test_linux_romfs_hardlink_without_reflink(self):
+        # 12-10 Linux（WSL ext4，没有块克隆）：RomFS 镜像在解包 / 两个版本根 / 工作根各实拷一份，一款 26 GB 的游戏出包要 105 GB。
+        #   期望手写：Linux 平台、FICLONE 报不支持 → link_ok 建硬链接（同 inode、链接数 2）、不打「实拷」；不给 link_ok → 独立文件、字节相同、
+        #   打「块克隆不可用：实拷」；建链接失败（跨卷）→ 退回实拷、打「硬链接不可用」
+        import fcntl
+        src = self.home / 'romfs-linux'
+        src.write_bytes(bytes(range(256)) * 13)
+        def run(dst, **kw):
+            err = io.StringIO()
+            with patch.object(roots.sys, 'platform', 'linux'), patch.object(fcntl, 'ioctl', side_effect=OSError(errno.EOPNOTSUPP, 'no reflink')), \
+                 contextlib.redirect_stderr(err):
+                roots.copy_file(src, dst, **kw)
+            return err.getvalue()
+        out = run(self.home / 'l-linked', link_ok=True)
+        self.assertTrue(os.path.samefile(src, self.home / 'l-linked'))
+        self.assertEqual(os.stat(src).st_nlink, 2)
+        self.assertNotIn('实拷', out)
+        out = run(self.home / 'l-copied')
+        self.assertFalse(os.path.samefile(src, self.home / 'l-copied'))
+        self.assertEqual(src.read_bytes(), (self.home / 'l-copied').read_bytes())
+        self.assertIn('块克隆不可用：实拷', out)
+        with patch.object(roots.os, 'link', side_effect=OSError(errno.EXDEV, 'cross-device')):
+            out = run(self.home / 'l-fallback', link_ok=True)
+        self.assertFalse(os.path.samefile(src, self.home / 'l-fallback'))
+        self.assertEqual(src.read_bytes(), (self.home / 'l-fallback').read_bytes())
+        self.assertIn('硬链接不可用', out)
+
+    def test_owning_stage_gets_private_romfs_image(self):
+        # 12-11 维护者定：拥有 RomFS 的阶段（own_romfs）会改权限 / 原地写拿到的 RomFS，开工时在 Roots._clone 一处断链。期望手写（Linux、FICLONE 报不支持）：
+        #   ① 不拥有的阶段：romfs.std 与现行是同一个文件（硬链接）；② 拥有的阶段：romfs.std 是独立一份、字节相同；对它原地写 + 改权限后，
+        #   现行那份字节与权限位都不变；③ 交给 copy_file 的 link_ok：不拥有 True、拥有 False（Windows #291 硬链接退路走同一个参数）
+        import fcntl
+        data = bytes(range(256)) * 17
+        tx = self.store.begin('原创', 'img0'); (tx.path / 'romfs.std').write_bytes(data); (tx.path / 'romfs.std').chmod(0o644)
+        cur = tx.commit()
+        def begin(tag, own):
+            with patch.object(roots.sys, 'platform', 'linux'), patch.object(fcntl, 'ioctl', side_effect=OSError(errno.EOPNOTSUPP, 'no reflink')), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                return self.store.begin('原创', tag, own_romfs=own)
+        a = begin('ro', False)
+        self.assertTrue(os.path.samefile(a.path / 'romfs.std', cur / 'romfs.std')); a.abort()
+        b = begin('own', True)
+        self.assertFalse(os.path.samefile(b.path / 'romfs.std', cur / 'romfs.std'))
+        self.assertEqual((b.path / 'romfs.std').read_bytes(), data)
+        mode = stat.S_IMODE(os.stat(cur / 'romfs.std').st_mode)
+        with open(b.path / 'romfs.std', 'r+b') as f: f.write(b'X' * 9)
+        (b.path / 'romfs.std').chmod(0o400)
+        self.assertEqual((cur / 'romfs.std').read_bytes(), data); self.assertEqual(stat.S_IMODE(os.stat(cur / 'romfs.std').st_mode), mode)
+        b.abort()
+        seen = []
+        real = roots.copy_file
+        def spy(src, dst, link_ok=False, refs=None):
+            if Path(dst).name == 'romfs.std': seen.append(link_ok)
+            return real(src, dst, link_ok=link_ok, refs=refs)
+        with patch.object(roots, 'copy_file', spy):
+            self.store.begin('原创', 'spy0').abort(); self.store.begin('原创', 'spy1', own_romfs=True).abort()
+        self.assertEqual(seen, [True, False])
+
+    def test_linked_romfs_survives_consume_copy(self):
+        # 硬链接后三处 romfs.std 是同一个 inode：任何阶段就地改写（截短 / 覆盖）都会连带改坏解包缓存与别的版本根。读码核过，流水线里唯一就地改它的是
+        #   出包收尾 pack/img.py copy_std 的「边写边腾」（从尾往前搬、每搬一块截短镜像），它只在链接数为 1 时截短。
+        #   期望手写：解包 / 版本根 / 工作根三个名字硬链接同一份（链接数 3）→ 对工作根那份跑 copy_std(consume=True)：写进 IMG 的段与原内容逐字节相同、
+        #   工作根这个名字被删，另两份内容与长度都不变（链接数 2）
+        import fcntl
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'pack'))
+        import img
+        data = bytes(range(256)) * (3 * 4096 + 7)   # 3 MB 多：跨 copy_std 的 4 MB 搬运块以内，也照样走截短分支（单块）
+        src = self.home / 'extract-romfs.std'; src.write_bytes(data)
+        a, b = self.home / 'rx-romfs.std', self.home / 'product-romfs.std'
+        with patch.object(roots.sys, 'platform', 'linux'), patch.object(fcntl, 'ioctl', side_effect=OSError(errno.EOPNOTSUPP, 'no reflink')), \
+             contextlib.redirect_stderr(io.StringIO()):
+            roots.copy_file(src, a, link_ok=True); roots.copy_file(a, b, link_ok=True)
+        self.assertEqual(os.stat(src).st_nlink, 3)
+        part = self.home / 'game.img.part'; part.write_bytes(b'\0' * (4096 + len(data)))
+        n = img.copy_std(str(b), str(part), 4096, lambda _: None, True)
+        self.assertEqual(n, len(data))
+        self.assertEqual(part.read_bytes()[4096:], data)
+        self.assertFalse(b.exists())
+        self.assertEqual(src.read_bytes(), data); self.assertEqual(a.read_bytes(), data)
+        self.assertEqual(os.stat(src).st_nlink, 2)
+
     def test_copy_tree_judges_volume_once_per_tree(self):
         # 11-16 出包轻阶段：每个阶段事务克隆现行，追加内容几千个文件原先逐个判「同一 ReFS 卷」（每个文件两次 realpath + 两次查卷）。
         #   期望手写：一棵 3 个文件、2 层子目录的树 → 判卷 1 次，判的是源根与目标根，判出的结果交给每个文件；字节逐个相同；

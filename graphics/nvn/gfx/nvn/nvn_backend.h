@@ -347,7 +347,7 @@ typedef struct {
     uint8_t prim_restart;            // NVN 条带重启；重启值 = 索引类型的最大值（u8 0xFF / u16 0xFFFF / u32 0xFFFFFFFF）
     uint8_t _rsv_prim[3];
     blend_st blend[8]; color_st color; chmask_st chmask; ms_st ms;
-    va_st attr[16]; vs_st stream[16];
+    va_st attr[NVN_VATTR_MAX]; vs_st stream[16];
     /* 定稿 #4：静态状态一直带在 desc 里；只在实际启用了对应动态能力（CAP_DYN_DEPTH_STENCIL / CAP_DYN_RASTER）时后端才从自己的键里省略。
        不把变体查找推迟到 draw（预测预编要看得到这些状态）。没有对应能力时 dyn 里的同名字段必须与这里相同，否则粘滞 NVN_GPU_E_ARG。 */
     ds_st ds; poly_st poly;
@@ -570,6 +570,12 @@ void nvn_gpu_copy_tex(nvn_gpu_cmd c, nvn_gpu_tex src, uint32_t slevel, uint32_t 
 // 另一端为 offset+extent；后端先校验归一化矩形，再保留端点次序。目标仍为正尺寸。
 // 该约定不扩展多采样解析、深度模板复制及三维复制。
 void nvn_gpu_blit(nvn_gpu_cmd c, nvn_gpu_view src, const NVNcopyRegion *sr, nvn_gpu_view dst, const NVNcopyRegion *dr, int linear);   // 要 CAP_BLIT_SCALED
+// 可选（只有 Vulkan 后端实现，核心按弱符号调）：张量核超分网络顶替（回放 rp_tensor.inc）的两步，都在通道外、前后各带全屏障。
+//   src：可采样的单采样二维视图，sr = {x, y, w, h} 是它起始级上的区域；dst：回放自持的 RGBA16F、可存储的二维单级视图（落到游戏贴图由核心再走 nvn_gpu_blit）。
+//   tensor_domain：dst 左上 w x h 逐像素 = src 区域换域（dom 1 带符号平方、2 sRGB 解码，公式同 tensor_rules.h 的 s2a_tensor_*_ref；a 原样）。
+//   easu：FSR1 EASU（AMD FidelityFX，MIT）把 src 区域放大写满整张 dst（a = 1）。出错：粘滞 ORDER / ARG / UNSUPPORTED。线程：[提交]
+void nvn_gpu_tensor_domain(nvn_gpu_cmd c, nvn_gpu_view src, const int32_t sr[4], nvn_gpu_view dst, int dom);
+void nvn_gpu_easu(nvn_gpu_cmd c, nvn_gpu_view src, const int32_t sr[4], nvn_gpu_view dst);
 // 延后清除前将视图保活，之后由同一命令段兑现。
 int nvn_gpu_cmd_keep_clear_view(nvn_gpu_cmd c, nvn_gpu_view v);
 // 仅用于已通过 keep_clear_view 在同段保活的视图。即使调用者已归还原句柄，仍可兑现原清除。

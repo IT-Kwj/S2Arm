@@ -178,6 +178,7 @@ hdr runtime/src/guest_main.h
 hdr runtime/src/imgpack.h
 hdr runtime/src/loader.h
 hdr runtime/src/native.h
+hdr runtime/src/reg_raw.inc
 hdr runtime/src/reloc_class.h
 hdr runtime/src/ro_find.h
 hdr runtime/src/selfsign_certs.inc
@@ -242,6 +243,7 @@ lib graphics/nvn/gfx/gl/gl_tex.m
 lib graphics/nvn/gfx/gl/gl_widen.inc
 lib graphics/nvn/gfx/nvn/hle_nvn.c
 lib graphics/nvn/gfx/nvn/include/nvn.h
+lib graphics/nvn/gfx/nvn/mem_cap.h
 lib graphics/nvn/gfx/nvn/nvn2.c
 lib graphics/nvn/gfx/nvn/nvn2.h
 lib graphics/nvn/gfx/nvn/nvn2_cmd.h
@@ -315,11 +317,13 @@ lib graphics/nvn/gfx/nvn/nvn_unnorm.inc
 lib graphics/nvn/gfx/nvn/nvn_vbuf_read.h
 lib graphics/nvn/gfx/nvn/nvn_vpace.h
 lib graphics/nvn/gfx/nvn/nvn_warm.h
+lib graphics/nvn/gfx/nvn/nvn_wide.h
 lib graphics/nvn/gfx/nvn/nvn_xqueue.inc
 lib graphics/nvn/gfx/nvn/pso_archive.h
 lib graphics/nvn/gfx/nvn/rt_demote.h
 lib graphics/nvn/gfx/nvn/s2a_warm.h
 lib graphics/nvn/gfx/nvn/shader_overlay.h
+lib graphics/nvn/gfx/nvn/tensor_rules.h
 lib graphics/nvn/gfx/nvn/tensor_widen.h
 lib graphics/nvn/gfx/nvn/vp_prog_pick.h
 lib graphics/nvn/gfx/tex/nvn_bcd_msl.h

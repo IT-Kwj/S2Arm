@@ -4,7 +4,7 @@
 // GPU indirect draw baseInstance -> c0 + 0x644 copy (nvn_mtl.m binst_run / binst_take):
 // Tests real public NVN recording -> Metal 4 & Metal 3 replay -> GPU readback.
 // Also serves as negative control that shaders with drv_read[0] == 0 still use mdx_next.
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "../gfx/nvn/nvn_protos.h"
 #include <sys/wait.h>
 

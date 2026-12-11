@@ -9,6 +9,7 @@
 #      反证：全 ✓ 的日志不出「判红行」段
 #   ⑥ runtime/gate.sh 红组摘录：前面 80 行【红】环境噪声（> 4 KB）、后面一行「FAIL ⑦ …」→ 摘录里有这行 FAIL，且排第一（11-23 nvn_hybrid 三次红都被截掉）；
 #      反证：没有 FAIL 的输出摘录照旧有【红】行和末尾行
+#   ⑩ 红组输出里有截断的半个汉字（坏 UTF-8）、在 UTF-8 区域设置下摘录：后面的【红】缺件行和 FAIL 行照样进摘录（12-11 m5 macOS awk towc 中止、整段丢失）
 #   ⑦⑧ 见用例处注释（12-06 红在长输出中段、门禁守护整份留全文）
 #   ⑨ 金样（12-03 main 上 present_residency 那次红的步日志形状，路径换短）：graphics/gate.sh 红项证据每行带「  ┊   」前缀，
 #      先是 make 回显的建库配方（里面有 echo "【红】…libspvc.a：建出的库成员数少于目标文件数"），后面才是真因「【红】_s2a_…wait_begin 链接后成了运行期查找」
@@ -68,6 +69,10 @@ eval "$(sed -n '/^red_excerpt() {/,/^}/p' "$H/runtime/gate.sh")"
   echo "PASS ⑥ 随包有这一对"; echo "FAIL ⑦ 只有 .lzfse：第一次首遇就拿到拉取管线 0（期望 1）"; for i in $(seq 1 25); do echo "尾 $i"; done; } > "$T/rt.out"
 o=$(red_excerpt < "$T/rt.out")
 { [ "$(head -1 <<< "$o")" = "FAIL ⑦ 只有 .lzfse：第一次首遇就拿到拉取管线 0（期望 1）" ] && [ "$(wc -c <<< "$o")" -le 4100 ]; } && ok "⑥ 判据行排第一、摘录不超 4 KB" || no "⑥ 摘录首行：$(head -1 <<< "$o" | cut -c1-120)"
+# ⑩ 坏 UTF-8（截断的半个汉字）不让摘录中止
+{ echo "make: 开始"; printf '\xe5\x85\n'; echo "【红】native-test-x：本机没有 libavc 源码包 /a/b.tar.gz（先预置）"; echo "FAIL ③ 缺件"; } > "$T/bad.out"
+o=$(LC_ALL=en_US.UTF-8 red_excerpt < "$T/bad.out" 2>&1)
+{ grep -q "本机没有 libavc 源码包" <<< "$o" && grep -q "FAIL ③ 缺件" <<< "$o" && ! grep -q towc <<< "$o"; } && ok "⑩ 坏 UTF-8 行后面的缺件行、FAIL 行照样进摘录" || no "⑩ 摘录：$(tr '\n' '|' <<< "$o" | cut -c1-200)"
 { echo "[x] 【红】 环境"; for i in $(seq 1 25); do echo "尾 $i"; done; } > "$T/rt2.out"
 o=$(red_excerpt < "$T/rt2.out")
 { grep -q "【红】 环境" <<< "$o" && grep -q "尾 25" <<< "$o"; } && ok "⑥ 反证：没有判据行时照旧留【红】行与末尾" || no "⑥ 反证实得：$o"

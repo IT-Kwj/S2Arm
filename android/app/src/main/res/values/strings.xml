@@ -81,13 +81,31 @@
     <string name="ldn_test_failed">Could not connect to %1$s:30456 within 3 seconds, or the connection was refused. Start the relay game, keep it in the foreground, and check the VPN/network and firewall. You can still save and try later.</string>
     <string name="ldn_saved">Saved. Fully exit the app and reopen to apply.</string>
     <string name="ldn_help">All players must use the same relay. Keep the relay app in the foreground. Use a reachable public, LAN or externally configured VPN IPv4; no VPN is included. Fixed TCP port 30456 must be reachable. Hosting listens on all network interfaces and opens port 30456 to reachable peers; use trusted networks only. Manual mode does not discover or elect a relay. Fully exit the app and reopen after changes; returning to a running game keeps its previous settings.</string>
-    <string name="fps_overlay_show">Show FPS and memory (FPS = successful frame submissions)</string>
+    <string name="fps_overlay_show">Show FPS, memory and temperature (FPS = successful frame submissions)</string>
     <string name="quality_high">High quality</string>
     <string name="quality_saver">Battery saver</string>
     <string name="quality_note">High quality turns on edge-adaptive spatial upscaling and similar features for a sharper picture.</string>
-    <string name="fps_overlay_description">Successful game frame submissions per second, not the screen refresh rate; and this app\'s memory, updated every 5 seconds</string>
+    <string name="fps_overlay_description">Successful game frame submissions per second, not the screen refresh rate; this app\'s memory, updated every 5 seconds; battery temperature and the system heat level, updated every second</string>
     <!-- In-game overlay line; verbatim S2A_UI_HUD_BRIEF_EN (runtime/include/s2a_ui_text.h) with %llu / %s as %1$s / %2$s (#528 item 15) -->
     <string name="fps_overlay_brief">%1$s FPS · %2$s</string>
+    <string name="fps_overlay_thermal">Battery %1$s · Heat %2$s</string>
+    <string-array name="thermal_levels">
+        <item>normal</item>
+        <item>light</item>
+        <item>moderate</item>
+        <item>severe</item>
+        <item>critical</item>
+        <item>emergency</item>
+        <item>shutdown</item>
+    </string-array>
+    <string name="fps_overlay_position">Overlay position</string>
+    <string-array name="fps_overlay_positions">
+        <item>Top center</item>
+        <item>Top left</item>
+        <item>Top right</item>
+        <item>Bottom left</item>
+        <item>Bottom right</item>
+    </string-array>
     <!-- #528 item 15: player diagnostic bundle (library screen) -->
     <string name="export_diagnostics">Export diagnostics…</string>
     <string name="export_diagnostics_running">Exporting diagnostics…</string>
@@ -405,7 +423,7 @@
     <string name="guide_art_code_hint">Paste this code in the group chat or a GitHub issue</string>
     <string name="odpack_entry">Pack on this phone (Beta)</string>
     <string name="odpack_beta_note">Beta: best tried by developers first. Feedback welcome so we can improve it together.</string>
-    <string name="odpack_how">Choose the folder on your phone that holds the game files (NSP / XCI: base game, update and DLC) and your prod.keys. The files are read where they are; nothing needs to be moved. Packing takes tens of minutes and keeps the screen on. Some phones (vivo, for example) pause it while S2Arm is in the background and it picks up again when you come back; to keep it running in the background, allow S2Arm to run in the background in the system settings. The finished game is imported into the library automatically.</string>
+    <string name="odpack_how">Choose the folder on your phone that holds the game files (NSP / XCI: base game, update and DLC, or one .nup container; a .nup needs no prod.keys) and your prod.keys. The files are read where they are; nothing needs to be moved. Packing takes tens of minutes and keeps the screen on. Some phones (vivo, for example) pause it while S2Arm is in the background and it picks up again when you come back; to keep it running in the background, allow S2Arm to run in the background in the system settings. The finished game is imported into the library automatically.</string>
     <string name="odpack_bg_settings">Allow running in the background</string>
     <string name="odpack_folder">Game folder: %1$s</string>
     <string name="odpack_folder_none">No game folder chosen yet</string>
@@ -413,7 +431,7 @@
     <string name="odpack_change_folder">Change folder</string>
     <string name="odpack_pick_keys_note">No prod.keys in this folder. Choose your prod.keys file.</string>
     <string name="odpack_scanning">Reading the game folder…</string>
-    <string name="odpack_no_games">No .nsp / .xci / .nsz / .xcz files in %1$s</string>
+    <string name="odpack_no_games">No .nsp / .xci / .nsz / .xcz / .nup files in %1$s</string>
     <string name="odpack_space">Your game files: %1$s. Packing needs about %2$s more free space while it runs (free now: %3$s). If space runs out, packing stops with an error.</string>
     <string name="odpack_no_folder">Choose the folder that holds the game files first.</string>
     <string name="odpack_start">Start packing</string>
@@ -432,4 +450,7 @@
     <string name="odpack_channel">Packing</string>
     <string name="game_session_channel">Game sessions</string>
     <string name="game_session_active">Game running; stays active in background</string>
+    <!-- #2921 游戏库这款的「满屏」开关：逐字同 iOS settings.toggle.fullscreen / settings.fullscreen.patchNote -->
+    <string name="settings_toggle_fullscreen">Full screen</string>
+    <string name="settings_fullscreen_patch_note">Community full-screen patch</string>
 </resources>

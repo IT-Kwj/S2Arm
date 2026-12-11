@@ -243,6 +243,7 @@
 不	tests/det_host_queue.c
 不	tests/det_mring_wrap.c
 不	tests/fit_judge_test.c
+不	tests/fix_lock_run.c
 不	tests/loader_jumpslot.c
 不	tests/loader_order.c
 不	tests/loader_ro_lookup.c

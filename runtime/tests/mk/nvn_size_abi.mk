@@ -22,11 +22,11 @@ $(NVN_SIZE_BINARY): graphics/nvn/tests/t_nvn_size_abi.m $(NVN_MTL_DEPS) \
     $(wildcard graphics/nvn/gfx/nvn/*.h graphics/nvn/gfx/nvn/*.inc graphics/nvn/gfx/tex/*.h graphics/nvn/host/*.h graphics/nvn/host/*.inc) \
     graphics/nvn/texture_extent.inc graphics/nvn/widen_glue.inc graphics/nvn/widen_fallback.inc graphics/nvn/lib_pack.inc graphics/nvn/lib_pack_core.inc \
     graphics/metal/gal_samp_caps.h graphics/metal/fit_judge.h \
-    $(NVN_TEST_HOST_OBJS) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN) $(NVN_SIZE_ASSETS)/manifest.json
+    $(NVN_TEST_HOST_OBJS) $(NVN_MTL_VIEW_LIB) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN) $(NVN_SIZE_ASSETS)/manifest.json
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -std=gnu11 -fobjc-arc -Wno-unused-function -Wno-unguarded-availability-new -Wno-unguarded-availability \
 	  $(NATIVE_INC) -Igraphics/nvn/host -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/third_party/vulkan-headers/include \
-	  -o $@ graphics/nvn/tests/t_nvn_size_abi.m $(NVN_TEST_HOST_OBJS) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN) \
+	  -o $@ graphics/nvn/tests/t_nvn_size_abi.m $(NVN_TEST_HOST_OBJS) $(NVN_MTL_VIEW_LIB) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN) \
 	  -Wl,-rpath,@executable_path/nvn/widen $(NVN_TEST_WEAK) \
 	  -framework Metal -framework Foundation -framework QuartzCore -framework CoreGraphics \
 	  -framework ImageIO -framework UniformTypeIdentifiers -lc++

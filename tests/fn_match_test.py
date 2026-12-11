@@ -150,6 +150,31 @@ class FnMatch(unittest.TestCase):
         self.assertEqual(applied, [B1[:16]], log)
         self.assertIn(f'c\tmain\t{a4["f_call"] + 4:#x}\tword\t{w4:08x}\td503201f', out)
 
+    def test_lock_group_applies_without_checked(self):
+        # 可重入锁包原调用（体字按 AArch64 编码手写，同 runtime/fix/README.md「可重入锁」）：derive 不写 checked，未核过的构建号命中也打；
+        #   体字改一个字（放锁写成 32 位 stlr wzr）就不是锁类，derive 照写 checked，未核过的构建号只报不打
+        c, five = self.a1['f_call'], self.a1['f_five']
+        w1 = bl(c + 4, five)
+        # 目标版本用第 4 版（f_five / f_seven 对调位置、f_call 指纹不变，构建号 B2 没核过）；第 2 版的 f_call 改调 f_seven，指纹本就不同
+        F4 = [(n, {'f_five': 0x240, 'f_seven': 0x200}.get(n, s), g) for n, s, g in F]
+        raw4, a4 = nso(F4, B2)
+        (self.tmp / 'v4l').write_bytes(raw4)
+        i4 = fm.Image(*fm.load_nso(self.tmp / 'v4l')[:2])
+        on = 'adrp:x16 d1004210 tid:x17 f9400209 eb11013f 540000a1 b9400a09 11000529 b9000a09 b40000ff d50320bf d503205f c85ffe09 b5ffffc9 c80a7e11 35ffffaa'
+        off = 'adrp:x16 d1004210 b9400a09 34000089 51000529 b9000a09 b400005f c89ffe1f'
+        row = f'c main {c + 4:#x} veneer {w1:08x} {on} bl:{five:x} {off}\n'
+        rules = fm.derive(row, self.i1, B1[:16])
+        self.assertFalse(any(l.startswith('checked') for l in rules.splitlines()), rules)
+        out, applied, log = fm.expand(rules, i4, B2, 'fix')
+        self.assertEqual(applied, [B1[:16]], log)
+        self.assertIn(f'c\tmain\t{a4["f_call"] + 4:#x}\tveneer\t{bl(a4["f_call"] + 4, a4["f_five"]):08x}', out)
+        self.assertTrue(any('可重入锁类' in l for l in log), log)
+        bad = fm.derive(row.replace('c89ffe1f', '889ffe1f'), self.i1, B1[:16])
+        self.assertIn(f'checked {B1[:16]}', bad)
+        out, applied, log = fm.expand(bad, i4, B2, 'fix')
+        self.assertIsNone(out)
+        self.assertTrue(any('没核过' in l for l in log), log)
+
     def test_fix_reports_unchecked_build(self):
         text = self.rule(self.i1, 'f_uniq', [f'c main +0x4 word {NOP:08x} 52800062'])
         out, applied, log = fm.expand(text, self.i2, B2, 'fix')

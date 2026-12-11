@@ -286,13 +286,30 @@ NVN_TEST_HOST_SRCS := $(filter-out runtime/src/host_main.c,$(NATIVE_SRCS)) $(APP
 NVN_TEST_HOST_OBJS := $(addprefix $(NVN_TEST_DIR)/host/,$(addsuffix .o,$(NVN_TEST_HOST_SRCS)))
 NVN_TEST_LIB := $(NVN_TEST_DIR)/nvn/mac/libnvn.a
 NVN_TEST_WIDEN := $(NVN_TEST_DIR)/widen/S2Arm.Gfx.Widen.dylib
+# nvn_mtl.m 只编一次、各单测共用（见下方 nvn_mtl_view 一段）
+NVN_MTL_VIEW_DIR := $(NVN_TEST_DIR)/mtl
+NVN_MTL_VIEW_LIB := $(NVN_MTL_VIEW_DIR)/libnvn_mtl_view.a
 # 宽屏核心 dylib 的 dotnet：不经 tools/gate.sh 的 dotnet 垫片直接 make native-test-*（脚本 / 门禁外的本机跑法）时 dotnet 常不在 PATH——
 #   按仓库惯例解析 ${DOTNET:-~/.dotnet/dotnet}（tools/gate.sh：各步大多按这个口径调，少数直接调 dotnet；直跑 make 就归到这里）。
 #   PATH 上有 dotnet（垫片或系统装）时行为不变
 DOTNET_CMD := $(or $(DOTNET),$(shell command -v dotnet 2>/dev/null),$(HOME)/.dotnet/dotnet)
 # Tests that include nvn_mtl.m use the same generated AA headers as their
 # production library prerequisite, including when BUILD selects another tree.
-$(BUILD)/tests/t_nvn_%: CFLAGS += -I$(abspath $(NVN_TEST_DIR)/nvn/gen)
+$(BUILD)/tests/t_nvn_%: CFLAGS += -I$(abspath $(NVN_TEST_DIR)/nvn/gen) -I$(NVN_MTL_VIEW_DIR) -iquote . -fno-common
+# nvn_mtl.m 只编一次、各单测共用（tools/nvn_mtl_view.py 头注释）：单测 #include "nvn_mtl_view.h"（声明视图）并在链接行
+#   $(NVN_TEST_LIB) 前面放 $(NVN_MTL_VIEW_LIB)（共用对象）。原先每个单测各自 #include 整个 nvn_mtl.m，改一行它一百多个单测全部冷编；
+#   现在只改函数体 / 注释时视图逐字不变，单测编译命中缓存，只重编共用对象一次、各单测重链。
+#   仍整份 #include 的：包含前自定义宏改 nvn_mtl.m 行为的、编译行带 -D 改它的、要 ASan 连 nvn_mtl.m 一起插桩的（各自一份编译才对）
+$(NVN_MTL_VIEW_DIR)/nvn_mtl_view.stamp: tools/nvn_mtl_view.py $(NVN_MTL_DEPS)
+	python3 tools/nvn_mtl_view.py graphics/nvn/gfx/nvn/nvn_mtl.m $(NVN_MTL_VIEW_DIR) && touch $@
+-include $(NVN_MTL_VIEW_DIR)/nvn_mtl_view.d
+$(NVN_MTL_VIEW_DIR)/nvn_mtl_view.h $(NVN_MTL_VIEW_DIR)/nvn_mtl_shared.m $(NVN_MTL_VIEW_DIR)/nvn_mtl_shared.inc: $(NVN_MTL_VIEW_DIR)/nvn_mtl_view.stamp ;
+# 编译选项同单测编 nvn_mtl.m 时（各分片的编译行 + 上面 t_nvn_% 的 -I）；-fno-common：文件级 static 改成外部符号后跟别处全局符号同名时报重复，不静默合并
+$(NVN_MTL_VIEW_DIR)/nvn_mtl_shared.o: $(NVN_MTL_VIEW_DIR)/nvn_mtl_shared.m $(NVN_MTL_VIEW_DIR)/nvn_mtl_shared.inc $(NVN_TEST_LIB)
+	$(CC) $(CFLAGS) -I$(abspath $(NVN_TEST_DIR)/nvn/gen) -iquote . -fno-common -std=gnu11 -fobjc-arc -Wno-unused-function -Wno-unguarded-availability-new -Wno-unguarded-availability \
+	  $(NATIVE_INC) -Igraphics/nvn/host -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/third_party/vulkan-headers/include -c $< -o $@
+$(NVN_MTL_VIEW_LIB): $(NVN_MTL_VIEW_DIR)/nvn_mtl_shared.o
+	rm -f $@ && ar rcs $@ $<
 # NVN 单测不链原生层 / 渲染器：libnvn 里弱引用的宿主符号在链接行一律放行（新单测照用这个变量，别逐行抄标志——10-25 t_nvn_a / t_nvn_event 两次漏 _s2a_autoplay_on 链接失败）
 # Switch 2 视频解码接管（graphics/nvn/gfx/nvn/nvn2_codec.c，在 libnvn.a 里）用 VideoToolbox / CoreMedia / CoreVideo：系统框架，在 nvn2_codec.c 里登记「// 系统库[nvntest]：…」，NVN 单测链 libnvn.a 时由 S2A_WEAK_U 一起带上（同 graphics/build.mk HOST_LIBS）
 # 链宿主目标文件（NVN_TEST_HOST_OBJS）必带的系统框架：手机端自签（runtime/src/selfsign.c）要 Security 与 CoreFoundation（宿主本体的 HOST_LIBS 经 Foundation 转出 CoreFoundation，
@@ -309,7 +326,7 @@ $(NVN_TEST_WIDEN): $(if $(NVN_TEST_PREBUILT),,FORCE)
 	DOTNET="$(DOTNET_CMD)" bash graphics/widen/publish_native.sh $(abspath $(NVN_TEST_DIR)/widen-artifacts) $(abspath $(NVN_TEST_DIR)/widen)
 # runtime/gate.sh 并行跑组前先建一次 NVN 组共用的前置（10-28 门禁提速）；之后各组带 NVN_TEST_PREBUILT=1，上面两个 FORCE 不再生效、不会多组同时重写同一个库
 .PHONY: native-test-prereq
-native-test-prereq: $(NVN_TEST_HOST_OBJS) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN)
+native-test-prereq: $(NVN_TEST_HOST_OBJS) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN) $(NVN_MTL_VIEW_LIB)
 endif
 
 # B组复用A组真实生产对象/libnvn/Widen；只单独编译查询用例和最终可执行文件。

@@ -16,6 +16,7 @@ bad=0
 "${S2A_PY:-python3}" "$H/tests/onphone_bp_src_test.py" || { echo "【红】tests/onphone_bp_src_test.py 退出非 0"; bad=1; }
 "${S2A_PY:-python3}" "$H/tests/prebuilt_digest_preflight_test.py" || { echo "【红】tests/prebuilt_digest_preflight_test.py 退出非 0"; bad=1; }
 "${S2A_PY:-python3}" "$H/tests/test_onphone_stage_guard.py" || { echo "【红】tests/test_onphone_stage_guard.py 退出非 0"; bad=1; }
+"${S2A_PY:-python3}" "$H/tests/onphone_resume_imports_test.py" || { echo "【红】tests/onphone_resume_imports_test.py 退出非 0"; bad=1; }
 "${S2A_PY:-python3}" "$H/tests/test_srcpack_content_min.py" || { echo "【红】tests/test_srcpack_content_min.py 退出非 0"; bad=1; }
 [ $bad = 0 ] && echo "🟢 onphone_py_suite 全通" || echo "🔴 onphone_py_suite 有红"
 exit $bad

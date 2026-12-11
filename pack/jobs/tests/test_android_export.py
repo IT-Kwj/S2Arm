@@ -544,7 +544,8 @@ class PushTests(unittest.TestCase):
 
 class ResumablePushTests(unittest.TestCase):
     """#2909：大文件推送断了从手机上已写到的字节续，不整份重来；写完之前导入文件夹里只有隐藏的 .part，App 看不到半截。
-    假 adb = 内存里的手机文件系统：shell 认 pm / mkdir / stat / tail|sha256sum / rm / mv / monkey，exec-in 认「cat >> 路径」。
+    假 adb = 内存里的手机文件系统：shell 认 pm / mkdir / stat / dd|head|sha256sum / truncate / rm / mv / monkey，exec-in 认「cat >> 路径」。
+    flips：每次 exec-in 把它收到的第几个字节悄悄写坏（None = 不坏），模拟玩家遇到的「推完了但内容不对」。
     期望值全按本地字节直接算（最终文件 == 本地字节、累计送出字节数），不复述实现。"""
     INBOX = "/sdcard/Android/media/org.s2arm.android/放这里导入"
 
@@ -560,6 +561,7 @@ class ResumablePushTests(unittest.TestCase):
         self.fs = {}             # 手机路径 → bytearray
         self.sent = 0            # exec-in 累计收到的字节
         self.drops = []          # 每次 exec-in：收满这么多字节后断开（None = 不断）；用完照常
+        self.flips = []          # 每次 exec-in：把这一次收到的第几个字节写坏（None = 不坏）；用完照常
         self.final_seen_early = []
         self.cut_text = "adb: error: 65544-byte write failed: Undefined error: 0"
         self.calls = []
@@ -589,9 +591,14 @@ class ResumablePushTests(unittest.TestCase):
             pass
         elif argv[0] == "stat":
             f = self.fs.get(argv[-1]); out, rc = (f"{len(f)}\n", 0) if f is not None else ("stat: No such file\n", 1)
-        elif argv[0] == "tail":   # tail -c N 路径 | sha256sum
-            n, path = int(argv[2]), argv[3]
-            out = self.hashlib.sha256(bytes(self.fs[path][-n:])).hexdigest() + "  -\n"
+        elif argv[0] == "dd":     # dd if=路径 bs=1048576 skip=K | head -c N | sha256sum
+            opt = dict(w.split("=", 1) for w in argv[1:4])
+            assert opt["bs"] == "1048576" and argv[4:7] == ["|", "head", "-c"] and argv[8:] == ["|", "sha256sum"], line
+            off, n = int(opt["skip"]) << 20, int(argv[7])
+            out = self.hashlib.sha256(bytes(self.fs.get(opt["if"], b"")[off:off + n])).hexdigest() + "  -\n"
+        elif argv[0] == "truncate":   # truncate -s N 路径
+            assert argv[1] == "-s", line
+            del self.fs[argv[3]][int(argv[2]):]
         elif argv[0] == "rm":
             for path in argv[2:]:
                 self.fs.pop(path, None)
@@ -616,17 +623,21 @@ class ResumablePushTests(unittest.TestCase):
         path = argv[0]
         test = self
         limit = self.drops.pop(0) if self.drops else None
+        flip = self.flips.pop(0) if self.flips else None
         self.calls.append("exec-in")
 
         class Sink:
             def __init__(self):
                 self.got = 0
                 self.cut = False
+                self.closed = False
             def write(self, b):
                 if self.cut:
                     raise BrokenPipeError()
                 if limit is not None and self.got + len(b) > limit:
                     b = b[:limit - self.got]; self.cut = True
+                if flip is not None and self.got <= flip < self.got + len(b):
+                    b = bytearray(b); b[flip - self.got] ^= 0xff
                 test.fs.setdefault(path, bytearray()).extend(b); self.got += len(b); test.sent += len(b)
                 for name in (test.img.name, test.s2arm.name):   # 推送途中导入文件夹里不该出现正式名
                     if f"{test.INBOX}/{name}" in test.fs and len(test.fs[f"{test.INBOX}/{name}"]) < (test.img if name.endswith(".img") else test.s2arm).stat().st_size:
@@ -634,13 +645,28 @@ class ResumablePushTests(unittest.TestCase):
                 if self.cut:
                     raise BrokenPipeError()
                 return len(b)
+            def flush(self):
+                if self.closed:
+                    raise ValueError("flush of closed file")
+                if self.cut:
+                    raise BrokenPipeError()
             def close(self):
-                pass
+                self.closed = True
 
         sink = Sink()
+
+        def communicate(timeout=None):
+            # 照 Python 3.12 及以前（应用内置 3.12.16 实测）的 Popen._communicate：不看 stdin 关没关，先冲刷（只吞 BrokenPipeError）再关
+            try:
+                sink.flush()
+            except BrokenPipeError:
+                pass
+            sink.close()
+            return (self.cut_text if sink.cut else ""), None
+
         proc = mock.Mock()
         proc.stdin = sink
-        proc.communicate = lambda timeout=None: ((self.cut_text if sink.cut else ""), None)
+        proc.communicate = communicate
         type(proc).returncode = property(lambda _s: 1 if sink.cut else 0)
         proc.wait = lambda timeout=None: 1 if sink.cut else 0
         proc.kill = lambda: None
@@ -679,6 +705,34 @@ class ResumablePushTests(unittest.TestCase):
         self.assert_landed()
         self.assertEqual(self.sent, 3_700_000 - 1_234_567)
 
+    def test_silent_corruption_repushes_only_that_chunk(self):
+        # 第 2 次 exec-in（.img 先推；第 2 次是 .img 的第 1 块）写坏它收到的第 5 个字节、adb 照报成功：
+        # 这一块（1 MiB）重推一次，其余不重送 → 累计 = 两文件总长 + 1 048 576
+        self.flips = [None, 5]
+        self.push()
+        self.assert_landed()
+        self.assertEqual(self.sent, 3_700_000 + 1_048_576)
+
+    def test_corrupt_chunk_inside_earlier_part_is_repushed(self):
+        # 上次留下的 .part 有 2 500 000 字节，坏在中间（第 1 块里的 1 500 000，不在末尾）：第 0 块核对上留着，
+        # 从第 1 块起点 1 048 576 重推 → .img 送 3 000 000 − 1 048 576，加 .s2arm 700 000
+        have = bytearray(self.img.read_bytes()[:2_500_000]); have[1_500_000] ^= 0xff
+        self.fs[self.part_name(self.img)] = have
+        self.push()
+        self.assert_landed()
+        self.assertEqual(self.sent, 3_000_000 - 1_048_576 + 700_000)
+
+    def test_persistent_corruption_gives_up_without_landing(self):
+        # 每次都写坏：同一块连续 PUSH_BAD 次对不上就放弃，正式名不落地、不拉起 App
+        self.flips = [0] * 50
+        with self.assertRaises(android_export.Failure) as raised:
+            self.push()
+        self.assertEqual(raised.exception.code, "android_install_failed")
+        self.assertIn("校验不一致", raised.exception.internal)
+        self.assertNotIn("shell:monkey", self.calls)
+        self.assertEqual([k for k in self.fs if not k.endswith(".part")], [])
+        self.assertEqual(self.calls.count("exec-in"), android_export.PUSH_BAD)
+
     def test_stale_or_corrupt_parts_are_dropped(self):
         stale = f"{self.INBOX}/.名字.img.999-1.part"            # 换过源文件留下的
         self.fs[stale] = bytearray(b"x" * 500)
@@ -687,7 +741,9 @@ class ResumablePushTests(unittest.TestCase):
         self.fs[f"{self.INBOX}/名字.img"] = bytearray(b"half")    # 旧版本推断留下的半截正式名
         self.push()
         self.assertNotIn(stale, self.fs)
-        self.assertEqual(self.sent, 3_700_000)
+        # 同源 .part 2 000 000 字节、坏在最后一个字节（第 1 块里）：第 0 块核对上留着；第 1 块先补满（97 152）再核，
+        # 对不上截回 1 048 576 重推整块，再推剩下的 902 848；加 .s2arm 700 000
+        self.assertEqual(self.sent, 97_152 + 1_048_576 + 902_848 + 700_000)
         self.assertEqual(bytes(self.fs[f"{self.INBOX}/名字.img"]), self.img.read_bytes())
 
     def test_no_space_reason_and_facts(self):

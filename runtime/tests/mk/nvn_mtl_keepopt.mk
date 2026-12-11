@@ -9,13 +9,19 @@ ifeq ($(S2A_UNAME),Darwin)
 NVN_KO_FLAGS := -DS2A_NVN_MTL_KEEP_OPT -fsanitize=undefined -fno-sanitize=alignment -fno-sanitize-recover=undefined
 NVN_KO_COMMON = $(CC) $(CFLAGS) $(NVN_KO_FLAGS) -std=gnu11 -fobjc-arc -Wno-unused-function -Wno-unguarded-availability-new -Wno-unguarded-availability \
 	  $(NATIVE_INC) -Igraphics/nvn/host -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/third_party/vulkan-headers/include
-NVN_KO_LINK = $(NVN_TEST_HOST_OBJS) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN) -Wl,-rpath,@executable_path/nvn/widen $(NVN_TEST_WEAK) \
+# nvn_mtl.m 这一份（tools/nvn_mtl_view.py 的共用对象源）也按本组的优化档 + UBSan 编（原先三个单测各自 #include 整个 nvn_mtl.m，同一编译行带上了这些标志）
+NVN_KO_VIEW_LIB := $(NVN_MTL_VIEW_DIR)/libnvn_mtl_view_ko.a
+$(NVN_MTL_VIEW_DIR)/nvn_mtl_shared_ko.o: $(NVN_MTL_VIEW_DIR)/nvn_mtl_shared.m $(NVN_MTL_VIEW_DIR)/nvn_mtl_shared.inc $(NVN_TEST_LIB)
+	$(NVN_KO_COMMON) -I$(abspath $(NVN_TEST_DIR)/nvn/gen) -iquote . -fno-common -c $< -o $@
+$(NVN_KO_VIEW_LIB): $(NVN_MTL_VIEW_DIR)/nvn_mtl_shared_ko.o
+	rm -f $@ && ar rcs $@ $<
+NVN_KO_LINK = $(NVN_TEST_HOST_OBJS) $(NVN_KO_VIEW_LIB) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN) -Wl,-rpath,@executable_path/nvn/widen $(NVN_TEST_WEAK) \
 	  -framework Metal -framework Foundation -framework QuartzCore -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers -lc++
-$(BUILD)/tests/t_nvn_rscale_ko: graphics/nvn/tests/t_nvn_rscale.m $(NVN_MTL_DEPS) graphics/nvn/gfx/nvn/nvn_protos.h graphics/nvn/gfx/nvn/include/nvn.h $(NVN_TEST_HOST_OBJS) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN)
+$(BUILD)/tests/t_nvn_rscale_ko: graphics/nvn/tests/t_nvn_rscale.m $(NVN_MTL_DEPS) graphics/nvn/gfx/nvn/nvn_protos.h graphics/nvn/gfx/nvn/include/nvn.h $(NVN_TEST_HOST_OBJS) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN) $(NVN_KO_VIEW_LIB)
 	$(NVN_KO_COMMON) -o $@ graphics/nvn/tests/t_nvn_rscale.m $(NVN_KO_LINK)
-$(BUILD)/tests/t_nvn_pool_tex_ko: graphics/nvn/tests/t_nvn_pool_tex.m $(NVN_MTL_DEPS) graphics/nvn/gfx/nvn/nvn_refl.m graphics/nvn/gfx/nvn/nvn_refl.h $(NVN_TEST_HOST_OBJS) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN)
+$(BUILD)/tests/t_nvn_pool_tex_ko: graphics/nvn/tests/t_nvn_pool_tex.m $(NVN_MTL_DEPS) graphics/nvn/gfx/nvn/nvn_refl.m graphics/nvn/gfx/nvn/nvn_refl.h $(NVN_TEST_HOST_OBJS) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN) $(NVN_KO_VIEW_LIB)
 	$(NVN_KO_COMMON) -o $@ graphics/nvn/tests/t_nvn_pool_tex.m $(NVN_KO_LINK)
-$(BUILD)/tests/t_nvn_mesh_ko: graphics/nvn/tests/t_nvn_mesh.m graphics/dsx/gal_colorround.c graphics/nvn/gfx/nvn/nvn_mtl.m graphics/nvn/gfx/nvn/nvn_geometry.inc graphics/nvn/gfx/nvn/nvn_rec.h graphics/nvn/gfx/nvn/nvn2_cmd.h $(NVN_TEST_HOST_OBJS) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN)
+$(BUILD)/tests/t_nvn_mesh_ko: graphics/nvn/tests/t_nvn_mesh.m graphics/dsx/gal_colorround.c graphics/nvn/gfx/nvn/nvn_mtl.m graphics/nvn/gfx/nvn/nvn_geometry.inc graphics/nvn/gfx/nvn/nvn_rec.h graphics/nvn/gfx/nvn/nvn2_cmd.h $(NVN_TEST_HOST_OBJS) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN) $(NVN_KO_VIEW_LIB)
 	$(NVN_KO_COMMON) -Igraphics/dsx -o $@ graphics/nvn/tests/t_nvn_mesh.m graphics/dsx/gal_colorround.c $(NVN_KO_LINK)
 .PHONY: native-test-nvn_mtl_keepopt
 native-test-nvn_mtl_keepopt: $(BUILD)/tests/t_nvn_rscale_ko $(BUILD)/tests/t_nvn_pool_tex_ko $(BUILD)/tests/t_nvn_mesh_ko $(NVN_MESH_LIBS)

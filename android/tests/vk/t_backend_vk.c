@@ -1008,6 +1008,11 @@ static void c1581_report_probe_timeout(void) {
     CHECK(g_report_probe_test.destroys == 0,
           "校时探针：首次超时后命令池必须保活，销毁次数=%u", g_report_probe_test.destroys);
     if (opened && g_report_probe_test.timeouts == 1 && !g_report_probe_test.destroys) {
+        // 慢驱动（CI 的 lavapipe）上 open 返回时探针可能还没完成：close(0) 的真实等待得 VK_TIMEOUT，替身不计「藏完成」，
+        //   第二次藏完成落到 close(5 s)，后端一直开着、后续用例全 -1006（#3007）。先用真实入口等到 fence 完成，计数与断言不变。
+        PFN_vkWaitForFences real_wait = (PFN_vkWaitForFences)vkGetDeviceProcAddr(g_dev.device, "vkWaitForFences");
+        CHECK(real_wait && real_wait(g_dev.device, 1, &g_report_probe_test.fence, VK_TRUE, 5000000000ull) == VK_SUCCESS,
+              "校时探针：close(0) 前探针 fence 须在 5 秒内完成");
         const nvn_gpu_rc first = nvn_gpu_close(0, &err);
         CHECK(first.code == NVN_GPU_E_TIMEOUT && g_report_probe_test.timeouts == 2 && !g_report_probe_test.destroys,
               "校时探针：close 超时须保留命令池，rc=%d timeouts=%u 销毁次数=%u",
@@ -8240,12 +8245,13 @@ static void c82_occlusion(const char *dir) {
 
 // C90：无附件渲染通道（NVN 不挂任何目标照样绘制：片元只写存储 / 只为遮挡计数；真机一款大作每帧约 4 笔）。
 // 通道 0 个颜色槽、无深度，帧缓冲 32x24；管线不挂任何颜色格式；整屏三角形开遮挡计数。
-// 期望（手算）：后端**不**对核心声明 NVN_GPU_CAP_NO_ATTACH_PASS（#697 撤回，核心照旧跳过这些笔）；直接开零附件通道仍可用：槽 0 样本数 = 32 × 24 = 768。
+// 期望（手算）：后端对核心声明 NVN_GPU_CAP_NO_ATTACH_PASS（哑附件实现，#697 根修）；零附件通道照常计数：槽 0 样本数 = 32 × 24 = 768。
+//   第二遍：管线要 4 样本（NVN 光栅多重采样、不挂目标），哑附件 1 样本——set_pipe 不得报 msaa_pipeline_mismatch，遮挡按像素计仍 768。
 static uint64_t g_c90_occ; static uint32_t g_c90_n;
 static void c90_done(void *user, const nvn_gpu_done *d) { (void)user; g_c90_n = d->nocclusion; if (d->nocclusion && d->occlusion) g_c90_occ = d->occlusion[0]; on_done(NULL, d); }
 static void c90_no_attachment(const char *dir) {
     nvn_gpu_caps caps; nvn_gpu_caps_get(&caps);
-    CHECK(!(caps.caps & NVN_GPU_CAP_NO_ATTACH_PASS), "C90 后端不声明无附件通道（#697 撤回）");
+    CHECK(caps.caps & NVN_GPU_CAP_NO_ATTACH_PASS, "C90 后端声明无附件通道（哑附件实现）");
     nvn_gpu_shader vs = NULL, fs = NULL; void *vm = NULL, *fm = NULL;
     if (!load_shader_pair(dir, "tri3.vert", "solid_green.frag", NULL, NULL, &vs, &fs, &vm, &fm)) { CHECK(0, "C90 读不到 solid_green"); return; }
     nvn_gpu_buf vb = full_vb();
@@ -8269,6 +8275,27 @@ static void c90_no_attachment(const char *dir) {
         r = nvn_gpu_fence_wait(200, S2A_TEST_FENCE_NS, &e);
         CHECK(OK(r), "C90 wait：%d %s", r.code, e.why);
         CHECK(g_c90_n == 1 && g_c90_occ == 768, "C90 无附件通道样本数：%u 槽 %llu（期望 1 槽 768）", g_c90_n, (unsigned long long)g_c90_occ);
+    }
+    // 第二遍：零附件 + 管线 4 样本
+    nvn_gpu_pipe pipe4 = NULL; pd.samples = 4;
+    CHECK(OK(nvn_gpu_pipe_get(&pd, NVN_GPU_PIPE_SYNC, &pipe4, &e)), "C90 4 样本 pipe：%d %s", e.rc.code, e.why);
+    nvn_gpu_cmd c4 = NULL; nvn_gpu_cmd_desc cd4 = {1, "C90ms"};
+    CHECK(OK(nvn_gpu_cmd_begin(&cd4, &c4, &e)), "C90 4 样本 cmd_begin：%d %s", e.rc.code, e.why);
+    if (pipe4 && c4) {
+        nvn_gpu_pass_desc p; memset(&p, 0, sizeof p);
+        p.ncolor = 0; p.w = 32; p.h = 24; p.layers = 1; p.occlusion = 1;
+        nvn_gpu_pass_begin(c4, &p);
+        nvn_gpu_dyn dyn; full_dyn(&dyn); dyn.vp[0][2] = 32; dyn.vp[0][3] = 24; dyn.sc[2] = 32; dyn.sc[3] = 24;
+        nvn_gpu_draw_args da; memset(&da, 0, sizeof da); da.prim = 4; da.count = 3; da.instances = 1;
+        nvn_gpu_set_pipe(c4, pipe4); nvn_gpu_set_dyn(c4, &dyn); nvn_gpu_set_vbuf(c4, 0, vb, 0);
+        nvn_gpu_occlusion(c4, 0); nvn_gpu_draw(c4, &da); nvn_gpu_occlusion(c4, -1);
+        nvn_gpu_pass_end(c4);
+        g_c90_n = 0; g_c90_occ = ~0ull;
+        nvn_gpu_rc r = nvn_gpu_cmd_commit(c4, 201, c90_done, NULL, &e);
+        CHECK(OK(r), "C90 4 样本 commit：%d %s", r.code, e.why);
+        r = nvn_gpu_fence_wait(201, S2A_TEST_FENCE_NS, &e);
+        CHECK(OK(r), "C90 4 样本 wait：%d %s", r.code, e.why);
+        CHECK(g_c90_n == 1 && g_c90_occ == 768, "C90 零附件 4 样本管线：%u 槽 %llu（期望 1 槽 768，按哑附件 1 样本按像素计）", g_c90_n, (unsigned long long)g_c90_occ);
     }
     nvn_gpu_buf_release(vb, NULL, NULL);
     nvn_gpu_shader_release(vs); nvn_gpu_shader_release(fs); free(vm); free(fm);
@@ -11139,7 +11166,7 @@ int nvn_vk_dbg_pipe_same(const nvn_gpu_pipe_desc *a, const nvn_gpu_pipe_desc *b)
 void nvn_vk_dbg_pipe_test_mode(int m);
 static uint32_t c205_rng(uint32_t *s) { *s = *s * 1664525u + 1013904223u; return *s >> 8; }
 // C205_DESC_SIZE：nvn_gpu_pipe_desc 的大小。描述里加了字段，要同时改 same_pipe_desc、pipe_hash（backend_vulkan.c）和下面 c205_fields 的逐字段表，再改这个数
-enum { C205_NCH = 2100, C205_NST = 400, C205_N = C205_NCH + C205_NST, C205_NG = 700, C205_DESC_SIZE = 2368 };
+enum { C205_NCH = 2100, C205_NST = 400, C205_N = C205_NCH + C205_NST, C205_NG = 700, C205_DESC_SIZE = 2432 };   // #2937 属性槽 16→32：attr 多 64 字节；same_pipe_desc 按 sizeof 整块比、逐字节表按 sizeof 取，新槽已覆盖
 // 第 i 条：前 C205_NCH 条只差颜色写掩码，后 C205_NST 条只差顶点流步长（改动前的散列没算顶点流：这 400 条全落进一个桶）
 static void c205_desc(const nvn_gpu_pipe_desc *base, int i, nvn_gpu_pipe_desc *o) {
     memcpy(o, base, sizeof *o);

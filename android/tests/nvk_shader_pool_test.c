@@ -95,6 +95,7 @@ static const char *capture_output;
 static const char phash[] = "sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 static prog_t gs_program;
 static uint8_t gs_keys[6][8], gs_stages[6], gs_keys_ok;
+void nvk_shader_test_fact_cache_size(uint32_t out[2]);
 #define CHECK(c, ...) do { checks++; if (!(c)) { failures++; fprintf(stderr, "FAIL: "); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } } while (0)
 
 static int fixture_ssbo_window = -1;
@@ -1084,9 +1085,15 @@ static void graphics_fact_reuse_test(void) {
     const struct rp_prog *last=p; int before=compiler_calls;
     rp_S.tex[0][3]=77;
     CHECK(!rp_shader_resolve(&q,&p) && p==last && compiler_calls==before,"alias reuse before reset");
+    CHECK(rp_shader_fact_entries()>0,"fixture registered a fact alias before reset (%u entries)",rp_shader_fact_entries());
     rp_shader_reset();
+    // 先查表空：漏清时下一笔解析解引用已释放的程序，是崩是过取决于堆（12-10 #2987 合并后变成 SIGSEGV、读数全无），不能当判据
+    CHECK(rp_shader_fact_entries()==0,"reset clears aliases and dependency index (%u entries left)",rp_shader_fact_entries());
     CHECK(shader_release_count==shader_load_count,"owned shaders released once despite aliases: %d/%d",shader_release_count,shader_load_count);
-    CHECK(!rp_shader_resolve(&q,&p) && compiler_calls==before+1,"reset clears aliases and dependency index before next resolve");
+    // 先直接读两张表的项数：没清空就当场红，且不再取程序（旧别名指向已释放的程序，再取是未定义行为）
+    { uint32_t fc[2]; nvk_shader_test_fact_cache_size(fc);
+      CHECK(!fc[0] && !fc[1],"reset clears aliases and dependency index (left: %u dependency, %u alias)",fc[0],fc[1]);
+      if (!fc[0] && !fc[1]) CHECK(!rp_shader_resolve(&q,&p) && compiler_calls==before+1,"reset clears aliases and dependency index before next resolve"); }
     rp_shader_reset();
     CHECK(shader_release_count==shader_load_count,"second session releases each shader once");
     fixture_depth_zero=fixture_origin_lower_left=0;

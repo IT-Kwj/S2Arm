@@ -4,7 +4,7 @@
 //   SIGSEGV。渲染器自己的整张哈希一向跳过（nvn_mtl.m pk->sparse），量测这处漏了。
 // 造法：虚拟池一页都不映射（地址段全空），在上面建一张 256×128 RGBA8 随包贴图，tex_mtl 先传一次（按页表读，未映射读成 0），再调 wd_flat_want。
 // 期望（手写）：① 不崩（旧实现在 full_hash 里读未映射地址，进程收信号退出 = 红）；② 这张不进磁盘缓存（内容哈希 0，g_wd_flat_hits 不变）。
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "nvn_protos.h"
 #include <stdio.h>
 #include <stdlib.h>

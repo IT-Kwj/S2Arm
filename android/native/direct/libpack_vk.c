@@ -243,6 +243,10 @@ int s2a_libpack_get(const struct s2a_libpack *lp, const uint8_t key[8], unsigned
     return S2A_LIBPACK_HIT;
 }
 
+int s2a_libpack_get_base_spirv(const struct s2a_libpack *lp, const uint8_t key[8], uint8_t **bytes, size_t *len) {
+    return s2a_libpack_get(lp, key, LP_K_BSPV, bytes, len, NULL, 0);
+}
+
 // ---------------- _b.json → s2a-direct-program-v1 ----------------
 
 // 阶段名 ↔ StageNo（DshVk.cs StageNo 表同值）/ NVN 位序 ↔ v1 阶段名
@@ -532,7 +536,7 @@ static int lp_kind_metal_only(const char *kind) {
 
 static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_stage,
                             int stage_no, const char *v1_stage, int compute, const uint8_t *spv, size_t spv_size,
-                            int *sep, struct lp_emitted_bindings *emitted, char *why, size_t why_size) {
+                            int reflect_only, int *sep, struct lp_emitted_bindings *emitted, char *why, size_t why_size) {
     struct s2a_jv arr;
     if (s2a_jv_obj_find(top, "bindings", &arr) || !s2a_jv_is_array(arr))
         return lp_fail(why, why_size, "%s: no bindings array", lib_stage);
@@ -629,6 +633,9 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
             uint32_t bank = 0;
             int has_bank = !jf_u32(b, "bank", &bank);
             if (compute && has_bank && (bank == 0 || bank == 2)) { slot = bank; has_slot = 1; }
+            // NVN2 推常量槽 k = c[24 + k]（Dsh.cs Reflect 记 drvcb + bank 24..31；nvn2_cmd.h NVN2_PUSH_BANK）：计算合同收 uniform 槽 24..31，
+            //   layout_ent 映 NVN_RB_PUSH（nvk_shader.c），与现编结果、iOS nvn_refl.m 同口径。张量核网络出口层的有效区域参数就在这里（tensor_rules.h）
+            else if (compute && has_bank && bank >= 24 && bank < 32) { slot = bank; has_slot = 1; }
             // 图形：映射 bank 0 与 bank 2，槽号 = bank。c0 = 驱动常量段（消费端 layout_ent slot 0 → NVN_RB_DRV0，rp_draw 按完整 0xA00
             //   驱动段供数：各阶段存储缓冲表 + 0x610 / 0x644 等宿主字）；c2 = 驱动句柄表被当常量缓冲读（vp_c2 / fp_c2；layout_ent
             //   slot 2 → NVN_RB_DRV2，rp_draw 按完整驱动表填组合 / 图像 / 分离贴图 / 分离采样器四张表，同 iOS nvn_mtl.m DRV2；现编结果同号）。
@@ -687,6 +694,10 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
         int mappable = is_support || has_slot || strstr(provenance, "\"uboHandle\"")
             || strstr(provenance, "\"nvnSlot\"")
             || (compute && (strstr(provenance, "\"uboPtr\"") || strstr(provenance, "\"uboSlot\"")));
+        // 只要绑定表（reflect_only，张量核网络顶替）：模块不执行，存储类绑定拿不到来源（gmem_map 池表等）也不会被读写——
+        //   不出这一行、记成已认领（覆盖核对照常过），其余绑定照常合成；顶替只看贴图 / 图 / 推常量（tensor_rules.h）。
+        //   真机 12-07 oot_tsi3：网络 8 键全因 cp_s2 / cp_s3 'gmem_map' 在这里整份拒，顶替拿不到绑定表 → 3D 全黑
+        if (!mappable && reflect_only && !strcmp(v1kind, "storage")) { lp_record_binding(emitted, binding, LP_BINDING_GUEST); continue; }
         if (!mappable)
             return lp_fail(why, why_size, "%s bindings[%u] %s kind '%s' has no consumable guest source", lib_stage, i, msl, kind);
         lp_record_binding(emitted, binding, is_support ? LP_BINDING_SUPPORT : LP_BINDING_GUEST);
@@ -1182,11 +1193,12 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
         }
         if (nvn == 1 && gfx) lp_adapt_fragment(gfx->color_outputs, &spv, &sn);
         const int stage_no = lp_stage_no(st);
-        {
+        const int refl = gfx && gfx->reflect_only;   // 只要绑定表（s2a_libpack_gfx.reflect_only）：下面三道「能不能在本设备上跑」的闸不核
+        if (!refl) {
             int window = lp_stage_ssbo_window(top, gfx, stage_no, spv, sn, contract, why, why_size);
             if (window != 0) { out = window; goto done; }
         }
-        {   char cw[128] = ""; const size_t sn0 = sn; const uint64_t il0 = s2a_libpack_interlock_dropped();
+        if (!refl) {   char cw[128] = ""; const size_t sn0 = sn; const uint64_t il0 = s2a_libpack_interlock_dropped();
             if (s2a_libpack_spv_admit_caps(spv, &sn, cw, sizeof cw)) { lp_fail_reflect(why, why_size, "%s %s %s", khex, sname, cw); goto done; }
             if (s2a_libpack_interlock_dropped() != il0 && !atomic_exchange(&lp->ilk_said, 1))   // 每局首次一行具名红，之后只计数
                 LP_RED("libpack_interlock_dropped: program %s %s uses a fragment interlock critical section; the device has no "
@@ -1221,7 +1233,7 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
             //   装不下的结果建不出计算管线（vkCreateComputePipelines 必败），出库前如实拒、退回现编
             //   （现编路径 DirectSharedSpill.Rewrite 会把溢出数组改写进宿主绑定的设备缓冲）。每个计算着色器都核：安卓原生绑定约定（12-02）
             //   的 _b.json 不再带 Metal 侧 32K 阈值的 spill 标记，原先只在带它时才核
-            if (compute) {
+            if (compute && !refl) {
                 uint64_t wg = 0;
                 const char *werr = s2a_spv_workgroup_bytes(spv, sn, &wg);
                 if (werr) { lp_fail_reflect(why, why_size, "%s %s: %s", khex, sname, werr); goto done; }
@@ -1236,7 +1248,7 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
         const char *v1_stage = lp_v1_stage_name(st);
         struct lp_emitted_bindings *emitted = &contract->emitted;
         struct lp_spv_bindings *declared = &contract->declared;
-        if (lp_emit_bindings(binds, top, st, stage_no, v1_stage, compute, spv, sn, bind_sep, emitted, why, why_size)) goto done;
+        if (lp_emit_bindings(binds, top, st, stage_no, v1_stage, compute, spv, sn, refl, bind_sep, emitted, why, why_size)) goto done;
         if (lp_spv_read_bindings(spv, sn, declared)) {
             lp_fail_reflect(why, why_size, "%s %s decorations unreadable", khex, sname);
             goto done;
@@ -1379,16 +1391,17 @@ int s2a_libpack_program_v1(const struct s2a_libpack *lp_c, const uint8_t keys[6]
     g_lp_why = S2A_LIBPACK_WHY_NONE;
     if (!lp || !lp->p.idx || !keys || !json || !json_len || !stages) return S2A_LIBPACK_INVALID;
     *json = NULL; *json_len = 0;
+    const int count = !gfx || !gfx->speculative;
     // 图形接受口径同现编（DirectProgram.Parse）：vs+fs，或 vs+gs+fs（几何走原生几何阶段），或只有 vs（只写深度的绘制：
     //   深度预通道、阴影图；解析侧 allow_vs_only、后端 C76 管线都已支持，不造 fs）；别的形状（只有 fs / 带 tcs|tes / cs 走
     //   compute 线）本函数产不出可采纳结果，按 miss 如实回。
     if (stages != 0x1 && stages != 0x3 && stages != 0x7) {
         if (why && why_size) snprintf(why, why_size, "stages=0x%x is not a vs, vs+fs or vs+gs+fs program", stages);
-        atomic_fetch_add(&g_misses, 1);
+        if (count) atomic_fetch_add(&g_misses, 1);
         return S2A_LIBPACK_MISS;
     }
     if (gfx && gfx->zremap && ((stages != 0x1 && stages != 0x3) || gfx->require_ssbo_window)) {
-        atomic_fetch_add(&g_rejects, 1);
+        if (count) atomic_fetch_add(&g_rejects, 1);
         return lp_fail(why, why_size, "vsdepth_program_shape");
     }
     // 几何程序：设备没开 geometryShader 照旧 miss（现编同判据：profile 的 supportsGeometryShader）；
@@ -1397,13 +1410,13 @@ int s2a_libpack_program_v1(const struct s2a_libpack *lp_c, const uint8_t keys[6]
     if (stages == 0x7) {
         if (!gfx || !s2a_libpack_profile_geometry_shader(gfx->profile_json, gfx->profile_bytes)) {
             if (why && why_size) snprintf(why, why_size, "geometryShader is not enabled in the profile");
-            atomic_fetch_add(&g_misses, 1);
+            if (count) atomic_fetch_add(&g_misses, 1);
             return S2A_LIBPACK_MISS;
         }
         gs_topology = lp_input_topology(gfx->topology);
         if (gs_topology < 0) {
             if (why && why_size) snprintf(why, why_size, "geometry input topology %s has no library variant", gfx->topology ? gfx->topology : "(none)");
-            atomic_fetch_add(&g_misses, 1);
+            if (count) atomic_fetch_add(&g_misses, 1);
             return S2A_LIBPACK_MISS;
         }
     }
@@ -1455,9 +1468,11 @@ int s2a_libpack_program_v1(const struct s2a_libpack *lp_c, const uint8_t keys[6]
     }
 out:
     free(st.b); free(bd.b);
-    if (worst == S2A_LIBPACK_HIT) atomic_fetch_add(&g_hits, 1);
-    else if (worst == S2A_LIBPACK_MISS) atomic_fetch_add(&g_misses, 1);
-    else atomic_fetch_add(&g_rejects, 1);
+    if (count) {
+        if (worst == S2A_LIBPACK_HIT) atomic_fetch_add(&g_hits, 1);
+        else if (worst == S2A_LIBPACK_MISS) atomic_fetch_add(&g_misses, 1);
+        else atomic_fetch_add(&g_rejects, 1);
+    }
     return worst;
 }
 

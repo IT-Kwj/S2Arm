@@ -28,7 +28,7 @@
 //   反证：DM_PSO_HYBRID=0（子进程）→ ② 拿到的是精确管线、g_pso_pull 0
 //   ① ⑥ ⑦ 的首遇经 get_held 取：精确那条闸到这次首遇踢了基础管线或取完。反证（11-24 本机）：⑥ ⑦ 改回直接 pso_get_，并在生产 pso_get_ 踢出精确编译与再查状态之间
 //      临时插 100 ms → 5 项红，拉取 / 踢 / 命中全零，与门禁 11-19..11-21 留下的 FAIL 行逐字同形；带 get_held 插 100 / 300 ms 照旧 19 项全过
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <sys/wait.h>
 
 static unsigned failures, checks;

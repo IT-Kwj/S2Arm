@@ -156,7 +156,7 @@ static int state_apply(struct rp_state *S, struct rp_target *R, int live, uint8_
             if (dst && memcmp(dst, b->bytes, n)) { if (b->kind == 4 || b->kind == 5) VERL(dyn); memcpy(dst, b->bytes, n); if (b->kind == 5) DSS_DIRTY(); else PSO_DIRTY(); }
             return 1; }
         case OP_BIND_VATTR: {
-            const p_bind_vattr *b = a; va_st at[16]; if (b->n < 0 || b->n > 16) return 1;
+            const p_bind_vattr *b = a; va_st at[NVN_VATTR_MAX]; if (b->n < 0 || b->n > NVN_VATTR_MAX) return 1;
             memcpy(at, b->st, 4 * (size_t)b->n); for (int i = 0; i < b->n; i++) at[i].fmt = nvn_vattr_fmt_canon(at[i].fmt);
             if (S->nattr != b->n || memcmp(S->attr, at, 4 * (size_t)b->n)) { memcpy(S->attr, at, 4 * (size_t)b->n); S->nattr = b->n; PSO_DIRTY(); VERL(vbuf); }
             return 1; }

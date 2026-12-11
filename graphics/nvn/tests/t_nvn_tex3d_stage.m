@@ -8,7 +8,7 @@
 //   ⑤ 同一张贴图（贴图号 3）再被别的着色器当 2D 数组读（tex_fit 建类型视图）：3D 副本仍在、tex_fit 仍交出它（#2685：两者原先共用一个槽，
 //     换视图就把副本扔了，下一笔 3D 读重建副本、插拷贝断渲染通道，一个地图页每帧约 1800 次）。12-07 在改前的树上加这一项跑过：⑤ 不过
 // 旧代码 ① 红（只看片元），② ③ 绿。需要 GPU：真 MTLTexture，副本用独立的拷贝命令读回
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned failures, checks;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FAIL setup %s:%d: %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)

@@ -47,12 +47,12 @@ int nvn_plat_flag(const char *name, int dflt);
 //   缓存建时不设 EXTERNALLY_SYNCHRONIZED（plc_open），按规范由驱动内部同步，同一缓存可多线程同时建（图形管线早就这么并发建）。
 #define NVK_WARM_COMPUTE_PAR_DEFAULT 0
 #define NVK_WARM_GATE_MS_DEFAULT 60000
-// 取贴图视图备忘（nvk_view_memo，rp_res.c）的缺省值：鸿蒙开（#190：Pura X 静止同包只切此项各 3 局 25.1 → 26.9 帧），其余平台没有同口径读数，缺省关。
-#if defined(__OHOS__)
+// 取贴图视图备忘（nvk_view_memo，rp_res.c）与它的窄作废（nvk_view_reuse）的缺省值：两端（安卓、鸿蒙）都开，以这里为唯一来源。
+//   nvk_view_memo：鸿蒙 #190 Pura X 静止同包只切此项各 3 局 25.1 → 26.9 帧；当初其它平台关只因「没有同口径读数」，没有红。
+//   nvk_view_reuse：1 = 备忘只按相关的号 / 序号 / 存储 / 采样器槽代号作废，命中直接沿用（产品档）；
+//     2 = 沿用之后再按原路取一次逐项比对，不一致打【红】（验证档，每次多一次原路取用，只给真机验收 / 单测用）；0 = 任何登记变动清空整表。
 #define NVK_VIEW_MEMO_DEFAULT 1
-#else
-#define NVK_VIEW_MEMO_DEFAULT 0
-#endif
+#define NVK_VIEW_REUSE_DEFAULT 1
 
 // 管线里 UBO 超过设备动态上限时挑几个做动态（nvk_dyn_ubo_part，backend_vulkan.c）的缺省值：鸿蒙开，其余平台没有读数，缺省关。
 #if defined(__OHOS__)
