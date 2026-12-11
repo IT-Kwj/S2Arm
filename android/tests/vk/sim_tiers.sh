@@ -62,6 +62,10 @@ if [ -z "$layer_dir" ]; then
     python3 -c 'import jsonschema, pyparsing' 2>/dev/null || env_missing "构建 profiles 层缺 Python 模块（apt: python3-jsonschema python3-pyparsing）"
     [ -f /usr/include/json/json.h ] || [ -f /usr/include/jsoncpp/json/json.h ] || env_missing "构建 profiles 层缺 jsoncpp（apt: libjsoncpp-dev）"
     src=${S2A_VK_PROFILES_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/s2arm/vk-profiles-${profiles_sha:0:12}}
+    # 两份 sim_tiers 同时首次构建同一缓存目录会互相踩：持锁构建，拿到锁再看一次（别人可能刚建好）
+    command -v flock >/dev/null || env_missing "缺 flock（apt: util-linux）"
+    mkdir -p "$(dirname "$src")"
+    exec 9>"$src.lock"; flock 9
     if [ ! -f "$src/build/layer/VkLayer_khronos_profiles.json" ]; then
         echo "构建 VK_LAYER_KHRONOS_profiles @ ${profiles_sha:0:12} → $src"
         {
@@ -74,6 +78,7 @@ if [ -z "$layer_dir" ]; then
         } || { tail -20 "$src/build.log" >&2 2>/dev/null || true; env_missing "profiles 层构建失败（见上面的构建日志尾部；常见原因：没网拉不到依赖）"; }
         cd "$repo"
     fi
+    flock -u 9; exec 9>&-
     layer_dir=$src/build/layer
 fi
 [ -f "$layer_dir/VkLayer_khronos_profiles.json" ] || env_missing "$layer_dir 下没有 VkLayer_khronos_profiles.json"
@@ -81,6 +86,19 @@ fi
 out=$(mktemp -d "${TMPDIR:-/tmp}/s2a-vk-sim.XXXXXX")
 # 退出码非 0（红 / 环境不齐）时留下整个目录（各档 run.sh 原始日志、宿主档、展开后的模拟档），最后一行打路径；只有全绿才删
 trap 'rc=$?; if [ "$rc" -eq 0 ]; then rm -rf "$out"; else echo "日志留在：${out}（退出码 ${rc}）" >&2; fi' EXIT
+# 每次在自己的检出里跑（两片同检出并行会互删 build/ 下的夹具、互写 dotnet 产物；见 sim_tree.sh）
+. "$repo/android/tests/vk/sim_tree.sh"
+src_repo=$repo
+sim_tree_make "$src_repo" "$out/tree" || { echo "【红】建独立检出失败（$src_repo → $out/tree）" >&2; exit 1; }
+# 独立检出不论红绿都拆（源码副本，不是日志）；日志目录照上面的规则留
+trap 'rc=$?; sim_tree_drop "$src_repo" "$out/tree"; if [ "$rc" -eq 0 ]; then rm -rf "$out"; else echo "日志留在：${out}（退出码 ${rc}）" >&2; fi' EXIT
+repo=$out/tree; tiers_json="$repo/android/tests/vk/profiles/s2a_sim_tiers.json"
+# 调用方开了编译缓存（CI：s2a_ccache_on "$PWD"）→ 改指独立检出：ccache 按 CCACHE_BASEDIR 把路径改成相对，换了检出照样命中原检出编过的
+if [ -n "${CCACHE_BASEDIR:-}" ] && [ "$CCACHE_BASEDIR" = "$src_repo" ]; then
+    . "$repo/tools/cc_cache.sh"; s2a_ccache_on "$repo"
+fi
+if [ -n "$SIM_TREE_REV" ]; then echo "独立检出：${repo}（${SIM_TREE_REV:0:12}$([ "$SIM_TREE_REV" = "$(git -C "$src_repo" rev-parse HEAD)" ] || echo '，含未提交改动')）"
+else echo "独立目录：${repo}（${src_repo} 不是 git 检出，整树拷贝、不含 build/）"; fi
 prof_dir=$out/profiles
 mkdir -p "$prof_dir"
 # 手写档只列要藏的格式；格式表其余部分按宿主 lavapipe 自己的补全（见 sim_profile.py）。
@@ -226,7 +244,9 @@ check_tier() {
     read -r n p < <(checks "$log")
     # no_depth_clamp 是负对照（设备就建不出来），按规矩 0 项
     [ "$tier" = no_depth_clamp ] || [ "$n" -gt 0 ] || red "$tier" "一项检查都没判（日志里没有「共 N 项检查」）"
-    if [ "$fails" -eq "$before" ]; then echo "【绿】${tier}（${t}s，检查 ${n} 项 / 整套 ${p} 遍）"; else show_fail "$log"; fi
+    if [ "$fails" -ne "$before" ]; then show_fail "$log"
+    elif [ "$tier" = no_depth_clamp ]; then echo "【绿】${tier}（${t}s，负对照 2 项：建设备失败 + 拒绝原因 depthClamp；设备没建成，没有整套检查）"
+    else echo "【绿】${tier}（${t}s，检查 ${n} 项 / 整套 ${p} 遍）"; fi
 }
 
 

@@ -11,6 +11,8 @@
 #   ⑤ 别人持锁、一直没起好、S2A_COLIMA_WAIT_S=5 → 退 75、点名「等了」
 #   ⑥ 两份同时跑（虚拟机没在跑、start 要 3 秒）→ 合计只 start 1 次，两份都退 0
 #   ⑦ 虚拟机里缺 cmake（CTest 段退 75）→ 整体退 75，不是红
+#   ⑧（12-10）线程联合单测 android/native/runtime/fault/tests/run_thread.py：有实例没在跑 → 自己按需拉起（start 1 次），
+#     不再报「colima 没在跑」退 75（本机巡查闲置 15 分钟会停 colima，原先这步在 Mac 门禁机上整段环境未就绪：start 0 次、退 75）
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); bad=0; SL=
 trap '[ -n "$SL" ] && kill $SL 2> /dev/null; rm -rf "$T"' EXIT
 [ "$(uname -s)" = Darwin ] || { echo "跳过：只在 macOS 上走 colima"; exit 75; }   # 环境未就绪、不当绿；Linux 自检按 tools/contrib_tools.tsv 记「交 Mac 门禁」，不选这一步
@@ -49,4 +51,7 @@ reset inst; export STUB_START_S=3; run > $T/o1 & p1=$!; run > $T/o2 & p2=$!; wai
 ck "⑥ 两份同时跑 → 合计 start 1 次、两份都退 0（rc=${r1}/${r2}，$(starts) 次）" '[ $r1 = 0 ] && [ $r2 = 0 ] && [ "$(starts)" = 1 ]'
 reset inst; touch $T/s/up; o=$(STUB_SSH_RC=75 run); rc=$?
 ck "⑦ 虚拟机里缺编译工具 → 退 75（rc=${rc}；$(tail -1 <<< "$o" | cut -c1-80)）" '[ $rc = 75 ] && grep -q "环境未就绪" <<< "$o"'
+RH=$(python3 -c 'import os,pwd;print(pwd.getpwuid(os.getuid()).pw_dir)'); mkdir -p "$RH/.s2arm/tmp"; TO=$(mktemp -d "$RH/.s2arm/tmp/colima-test-XXXXXX")   # --out 放真实家目录下：run_thread 不另建暂存目录，单测不留东西
+reset inst; o=$(HOME=$(dirname "$H") PATH=$T/bin:$PATH STUB=$T/s COLIMA_HOME=$T/ch python3 $H/android/native/runtime/fault/tests/run_thread.py --out $TO/out --cc /usr/bin/false 2>&1); rc=$?; rm -rf "$TO"
+ck "⑧ 线程联合单测：没在跑 → 按需 start 1 次、不报没在跑（rc=${rc}，$(starts) 次；$(grep -a "colima" <<< "$o" | tail -1 | cut -c1-80)）" '[ "$(starts)" = 1 ] && ! grep -q "colima 没在跑" <<< "$o"'
 [ $bad = 0 ] && echo "linux_ctest_colima 单测全过" || { echo "linux_ctest_colima 单测有不通"; exit 1; }

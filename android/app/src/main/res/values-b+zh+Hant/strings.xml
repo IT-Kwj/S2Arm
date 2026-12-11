@@ -69,12 +69,30 @@
     <string name="ldn_test_failed">未能在 3 秒內連上 %1$s:30456，或連線被拒絕。請先啟動中繼端遊戲並保持前景，再檢查 VPN／網路和防火牆；也可以先儲存，稍後再試。</string>
     <string name="ldn_saved">已儲存；完整結束 App 後重新開啟生效。</string>
     <string name="ldn_help">所有人必須使用同一個中繼，中繼 App 請保持前景。填寫公網、區域網路或外部已設定 VPN 中可達的 IPv4；App 不內建 VPN。固定 TCP 30456 連接埠需可達。託管時本機會在所有網路介面監聽、對可達的裝置開放 30456 連接埠；只在信任的網路裡使用。手動模式不自動發現或選舉中繼。修改後請完整結束 App 重開；返回正在執行的遊戲仍使用原設定。</string>
-    <string name="fps_overlay_show">顯示 FPS 和記憶體（FPS 為成功提交速率）</string>
+    <string name="fps_overlay_show">顯示 FPS、記憶體和溫度（FPS 為成功提交速率）</string>
     <string name="quality_high">高畫質</string>
     <string name="quality_saver">更省電</string>
     <string name="quality_note">選擇高畫質模式會開啟邊緣自適應空間放大等功能，畫面更清晰</string>
-    <string name="fps_overlay_description">遊戲幀成功提交速率，每秒更新，不是螢幕更新率；以及本 App 記憶體佔用，每 5 秒更新</string>
+    <string name="fps_overlay_description">遊戲幀成功提交速率，每秒更新，不是螢幕更新率；本 App 記憶體佔用，每 5 秒更新；電池溫度與系統發熱檔，每秒更新</string>
     <string name="fps_overlay_brief">%1$s 幀 · %2$s</string>
+    <string name="fps_overlay_thermal">電池 %1$s · 發熱 %2$s</string>
+    <string-array name="thermal_levels">
+        <item>正常</item>
+        <item>輕微</item>
+        <item>中等</item>
+        <item>嚴重</item>
+        <item>危急</item>
+        <item>緊急</item>
+        <item>即將關機</item>
+    </string-array>
+    <string name="fps_overlay_position">浮層位置</string>
+    <string-array name="fps_overlay_positions">
+        <item>上方置中</item>
+        <item>左上</item>
+        <item>右上</item>
+        <item>左下</item>
+        <item>右下</item>
+    </string-array>
     <string name="export_diagnostics">匯出診斷包…</string>
     <string name="export_diagnostics_running">正在匯出診斷包…</string>
     <string name="export_diagnostics_done">診斷包已產生：%1$s</string>
@@ -409,4 +427,7 @@
     <string name="odpack_channel">出包</string>
     <string name="game_session_channel">遊戲工作階段</string>
     <string name="game_session_active">遊戲執行中，切到背景保持執行</string>
+    <!-- #2921 游戏库这款的「满屏」开关：逐字同 iOS settings.toggle.fullscreen / settings.fullscreen.patchNote -->
+    <string name="settings_toggle_fullscreen">滿屏</string>
+    <string name="settings_fullscreen_patch_note">社區滿屏補丁接管</string>
 </resources>

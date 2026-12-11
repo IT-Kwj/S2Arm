@@ -9,7 +9,7 @@
 
 Platforms: iPhone / iPad (iOS / iPadOS 18 and later) · Mac (Apple silicon, macOS 15 and later) · Android (Beta: Snapdragon 8+ Gen 1 / Dimensity 9000 or newer, Android 11 or newer, Android 14+ guaranteed) · Mac or Windows launcher · License: Apache-2.0 · **Bring your own games**
 
-[Download the launcher](https://s2arm.com) · [All releases](https://github.com/jhaizhou-ops/S2Arm/releases) · [Evidence](docs/validation/EVIDENCE.md)
+[Download the launcher](https://s2arm.com) · [All releases](https://github.com/jhaizhou-ops/S2Arm/releases) · [Games verified on real devices](docs/兼容性清单.md) · [Evidence](docs/validation/EVIDENCE.md)
 
 <p align="center"><img src="docs/images/v060/poster-01.en.png" width="420" alt="One app for all your games"></p>
 

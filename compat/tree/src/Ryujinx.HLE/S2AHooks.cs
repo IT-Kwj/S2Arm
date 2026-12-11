@@ -67,6 +67,10 @@ namespace Ryujinx.HLE
 
         // Upstream silently defaulted on missing data in a few places; those now report through here (S2Arm red list)
         public static System.Action<string> Red;
+        // Owner to create the running application's saves with, given the NACP SaveDataOwnerId (D-6BQ7). fs only lets a program open a save whose owner is
+        //   its own program ID or one listed in its npdm FS access control; a NACP owner outside that set yields a save the game itself can never open
+        //   (2002-6400 at MountSaveData). The host answers from the program's own access control (services SaveOwner). Null = the NACP value as is
+        public static System.Func<ulong, ulong> SaveDataOwner;
         // 联机自动模式这一局走平台局域网发现（iOS：发现 → RyuLDN 中继）：宿主在 LdnInitializing 里定、置位；置位时 ldn:u 不建双协议自动客户端（LdnAutoClient），
         //   照旧按 MultiplayerMode（LdnRyu）建中继客户端。没有平台发现（Mac）或发现起不来时为 false，走双协议自动
         public static bool LdnPlatformDiscovery;

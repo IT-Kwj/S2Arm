@@ -347,6 +347,20 @@ def build_lib(root, out, runner, log_path):
     return direct_lib.main([str(root), str(out)])
 
 
+def need_gpu(on):
+    """声明接下来这一步要不要 GPU（宿主 ios/onphone_pack.m s2a_onphone_pack_py_gpu）；要时随即过一次检查点（inproc.CHECK：在后台就停着等回前台，取消抛异常）。
+    Mac / 旧宿主没有这个入口：空操作"""
+    try:
+        fn = ctypes.CDLL(None).s2a_onphone_pack_py_gpu
+    except AttributeError:
+        return
+    fn.argtypes = [ctypes.c_int]
+    fn(1 if on else 0)
+    chk = getattr(sys.modules.get("inproc"), "CHECK", None)
+    if on and chk:
+        chk()
+
+
 # ---- 预编：基础管线 + 首查预热对 ----
 def build_pipelines(out, osv, shader, log_path, capture_dir):
     direct = Path(out)
@@ -369,7 +383,7 @@ def build_pipelines(out, osv, shader, log_path, capture_dir):
         if loc not in sha:
             sha[loc] = hashlib.sha256(lib.read(int(k, 16), kind)).hexdigest()
         return sha[loc]
-    rows = sorted(((seg(f, bp.K_B), seg(v, bp.K_BP), v, f, entry, fname) for v, f, entry, fname in jobs), key=lambda r: r[0])   # 按片元库段排：同一段源码连着编，Metal 侧只编一次
+    rows = sorted(((seg(f, bp.K_B), seg(v, bp.K_BP), v, f, entry, fname) for v, f, entry, fname in jobs), key=lambda r: (r[0], r[1]))   # 片元库段在外、段内按顶点库段：片元单槽每段编一次，顶点 LRU 连着命中（ios/onphone_pack_shader.m 顶点库缓存注释）
     # 逐对基础管线不在出包里编：清单 + 要用的 MSL 源码写进 <pdir>/.bg/，随资源包装进游戏库，
     #   装完由 App 后台逐对编（ios/onphone_pack_shader.m s2a_onphone_pipelines_bg_run：已有输出跳过、可续，种子里的对先编）。
     #   缺源码的对不进清单，计数报出（设备照旧首遇后台现建）
@@ -397,7 +411,11 @@ def build_pipelines(out, osv, shader, log_path, capture_dir):
         shutil.rmtree(bg, ignore_errors=True)
     src_mb = sum(f.stat().st_size for f in (bg / "src").glob("*.metal")) / 1048576 if plan else 0
     # 首查预热对（设备开局把它付掉）
-    wrc, werr = shader.warm(str(pdir))
+    need_gpu(True)   # 首查预热要建管线：iPhone 后台不能往 GPU 交活，宿主在后台就停在检查点等回前台（段 7 其余部分后台照跑）
+    try:
+        wrc, werr = shader.warm(str(pdir))
+    finally:
+        need_gpu(False)
     if wrc != 0:
         say(f"🟡 首查预热对没出成：{werr[:200]}")
     say(f"基础管线装完后台编：清单 {len(plan)}/{len(jobs)} 对（缺源码 {lack_n}），源码 {src_mb:.1f} MB → {pdir.name}/.bg；首查预热对 {'1 份' if wrc == 0 else '没出'}")

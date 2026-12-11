@@ -8,7 +8,7 @@
 //   负对照 neg：登记后把反查表清空（等于删除时没记进待处理 / 登记时没挂链），①③ 必须红——证明本测真的在查反查表
 // 跑法：t_nvn_treg_sweep（正常，全绿退出 0）| t_nvn_treg_sweep neg（负对照，必须出现 FAIL，出现则退出 0）
 // 需要 GPU 吗：不需要。视图用普通对象占位（清扫只 CFRelease / 延后释放它们），不建 MTLTexture。
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "s2a_t_result.h"
 
 static unsigned checks, failures; static int g_neg;

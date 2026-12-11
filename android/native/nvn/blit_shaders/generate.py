@@ -69,3 +69,15 @@ single[2] = '// Generated from blit_shaders/wsi_single_pass.frag by blit_shaders
 with tempfile.TemporaryDirectory(prefix='s2a-wsi-single-pass-shader-') as directory:
     emit(directory, 'wsi_single_pass.frag', 'fs', single, 'k_wsi_single_pass_')
 (here.parent/'nvn_vk_wsi_single_pass_spv.h').write_text('\n'.join(single)+'\n')
+
+# Tensor-network stand-in (replay rp_tensor.inc): the domain kernel and the compute port of EASU. Own header so the headers above stay byte-identical.
+tsl = ['// SPDX-License-Identifier: Apache-2.0',
+       '// Copyright 2026 S2Arm contributors',
+       '// Generated from blit_shaders/tensor_dom.comp and blit_shaders/easu.comp by blit_shaders/generate.py.',
+       '// easu.comp is an MIT-licensed port of AMD FidelityFX FSR1 EASU; see nvn_vk_easu_license.txt.',
+       '// Regenerate: python3 android/native/nvn/blit_shaders/generate.py --glslc "$GLSLC"',
+       '#pragma once']
+with tempfile.TemporaryDirectory(prefix='s2a-tensor-shaders-') as directory:
+    emit(directory, 'tensor_dom.comp', 'dom_cs', tsl, 'k_tensor_')
+    emit(directory, 'easu.comp', 'easu_cs', tsl, 'k_tensor_')
+(here.parent/'nvn_vk_tensor_spv.h').write_text('\n'.join(tsl)+'\n')

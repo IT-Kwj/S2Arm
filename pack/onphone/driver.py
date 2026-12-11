@@ -465,6 +465,7 @@ def shader_build_summary(w, out):
 # ---------- 8 程序包（同 program_pack.build + catalogue 的未签名形态） ----------
 def program(gid, kit, shell, dest, engine_json):
     sys.path.insert(0, str(R / "pack/jobs"))
+    sys.path.insert(1, str(R / "pack"))   # rewriter.py 在 pack/：原先靠段 4 rewrite() 在同一进程里先加过，段 5 以后被杀再续跑时没跑段 4，打包报 No module named 'rewriter'（12-11 实机xres）
     import program_pack, host_update, rewriter
     gid = gid.upper()
     if dest.exists():

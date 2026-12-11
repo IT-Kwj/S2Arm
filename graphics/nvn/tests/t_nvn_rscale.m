@@ -24,7 +24,7 @@
 //   15 覆盖面读数的计数与汇总行（按本文件的步骤手数 / 手写）；16 待退回队列装满时不丢。手写 MSL 的读写位置都是常数纹素坐标，期望图照样手算。
 // 第 8 组起（带存储图像标志的渲染目标：当目标时缩、真被当存储图像用才退回）要真着色器走计算派发 / 片元图像槽，所以把 nvn_mtl.m 编进本单元
 //   （同 t_nvn_size_abi / t_nvn_pkg_gpu_write 的搭法）：录制、提交、读回照旧走公开 NVN，程序对象经 serial_put 挂手写 MSL（没有替换任何生产函数）。
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "../gfx/nvn/nvn_protos.h"
 
 extern void *h_nvnBootstrapLoader(const char *name);

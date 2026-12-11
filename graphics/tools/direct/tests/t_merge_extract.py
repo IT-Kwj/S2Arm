@@ -97,7 +97,7 @@ check(sum('【黄】' in l and '000084a91b9e57a2' in l for l in p.stdout.splitli
 st = json.load(open(os.path.join(out, 'merge.json')))
 check((st['direct'], st['s2arm'], st['交集'], st['s2arm独有'], st['并集']) == (2, 3, 1, 2, 4), f'其余计数与正常合并相同（实得 {st}）')
 print('· 大包不整份读进内存（12-09 苹果真机段 7：近 500 MB 的 ps 包整份 read() 再逐条复制，MemoryError）')
-def peak_mb(tool, big):   # 子进程里跑工具，tracemalloc 记 Python 分配峰值（MB）
+def peak_mb(tool, big, nopread=False):   # 子进程里跑工具，tracemalloc 记 Python 分配峰值（MB）；nopread：先删掉 os.pread（同 Windows 的 Python 没有它）
     t = tempfile.mkdtemp(prefix='t_merge_big_'); atexit.register(shutil.rmtree, t, True)
     nxp = os.path.join(t, 'nxpkg'); s2 = os.path.join(t, 's2'); os.makedirs(nxp); os.makedirs(os.path.join(s2, 'src'))
     cA, lA = code_of(1), ctl_of(0x880, 0x11, 0x200); kA = hashlib.sha256(z(lA) + cA).hexdigest()[:16]
@@ -106,13 +106,14 @@ def peak_mb(tool, big):   # 子进程里跑工具，tracemalloc 记 Python 分�
         for _ in range(big): f.write(blk)
     mp = os.path.join(t, 'map.tsv'); open(mp, 'w').write(f'package\tindex\tstage\tdm_ctl_sha16\tsource\nps_big.bin\t0\tpixel\t{kA}\tx#a\n')
     sw = srcpack.Writer(s2); sw.put(kA, cA, lA); sw.flush(); open(os.path.join(s2, 'index.tsv'), 'w').write(f'# 键\t阶段\t首个来源\t变体号\n{kA}\tps\tsrc/{kA}\t0\n')
-    code = ('import runpy, sys, tracemalloc; tracemalloc.start(); sys.argv = sys.argv[1:]\n'
+    code = (('import os\nif hasattr(os, "pread"): del os.pread\n' if nopread else '') +
+            'import runpy, sys, tracemalloc; tracemalloc.start(); sys.argv = sys.argv[1:]\n'
             'try: runpy.run_path(sys.argv[0], run_name="__main__")\n'
             'except SystemExit as e: rc = e.code\n'
             'print("PEAK", tracemalloc.get_traced_memory()[1] >> 20); sys.exit(rc)')
     p = subprocess.run([sys.executable, '-c', code, tool, s2, nxp, mp, os.path.join(t, 'out')], capture_output=True, text=True)
     pk = [int(l.split()[1]) for l in p.stdout.splitlines() if l.startswith('PEAK ')]
-    return p.returncode, (pk[0] if pk else -1), p.stdout.strip()[-200:]
+    return p.returncode, (pk[0] if pk else -1), p.stdout.strip()[-200:] + p.stderr.strip()[-200:]
 BIG = 256
 rc, pk, tail = peak_mb(TOOL, BIG)
 check(rc == 0 and 0 <= pk < 32, f'{BIG} MB 的包：退出 0、Python 分配峰值 < 32 MB（实得 退出 {rc}、峰值 {pk} MB；{tail[-100:]}）')
@@ -124,6 +125,18 @@ check(src_txt.count(o) == 1, '负对照改写点命中 1 处')
 open(neg, 'w', encoding='utf-8').write(src_txt.replace(o, o + "        self.whole = open(path, 'rb').read()   # 负对照：整份读\n"))
 rc, pk, tail = peak_mb(neg, BIG)
 check(pk >= BIG, f'负对照（整份读）：峰值 ≥ {BIG} MB，说明这条判据测得出整份读（实得 退出 {rc}、峰值 {pk} MB；{tail[-160:]}）')
+print('【负对照结束】', flush=True)
+print('· 没有 os.pread 的 Python（Windows）照样读得出记录（12-10 Windows 出 iOS 包合并抽取 AttributeError: os.pread 整单失败）')
+rc, pk, tail = peak_mb(TOOL, 1, nopread=True)
+check(rc == 0, f'删掉 os.pread 后合并抽取退出 0（实得 退出 {rc}；{tail[-160:]}）')
+neg2 = os.path.join(os.path.dirname(os.path.abspath(TOOL)), f'.t_merge_neg2_{os.getpid()}.py')
+atexit.register(lambda: os.path.exists(neg2) and os.remove(neg2))
+print('【负对照开始】', flush=True)
+o2 = "f.seek(self.at[i]); d = f.read(n)"
+check(src_txt.count(o2) == 1, '负对照改写点命中 1 处（os.pread 版）')
+open(neg2, 'w', encoding='utf-8').write(src_txt.replace(o2, "d = os.pread(f.fileno(), n, self.at[i])"))
+rc, pk, tail = peak_mb(neg2, 1, nopread=True)
+check(rc != 0 and 'pread' in tail, f'负对照（os.pread 版）在没有 os.pread 的 Python 上失败、报 pread（实得 退出 {rc}；{tail[-120:]}）')
 print('【负对照结束】', flush=True)
 n_checks = sum(1 for l in open(__file__, encoding='utf-8') if l.lstrip().startswith('check('))
 print(f'{"失败" if fails else "通过"}：{n_checks - len(fails)} / {n_checks} 项')

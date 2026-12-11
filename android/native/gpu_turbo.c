@@ -170,10 +170,14 @@ static void log_window(const struct stat_win *s) {
                               s->active ? "开" : s->latched ? "停用" : s->backoff ? "暂缓" : "关");
     if (o < sizeof text && s->max_khz) {
         if (s->avg_khz)
-            snprintf(text + o, sizeof text - o, " | GPU 均频 %u 上限 %u MHz", s->avg_khz / 1000, s->max_khz / 1000);
+            o += (size_t)snprintf(text + o, sizeof text - o, " | GPU 均频 %u 上限 %u MHz", s->avg_khz / 1000, s->max_khz / 1000);
         else
-            snprintf(text + o, sizeof text - o, " | GPU 上限 %u MHz，均频读不到", s->max_khz / 1000);
+            o += (size_t)snprintf(text + o, sizeof text - o, " | GPU 上限 %u MHz，均频读不到", s->max_khz / 1000);
     }
+    // 墙钟时刻（本机时区，同 logcat -v time）：宿主日志没有时间戳，靠它和 logcat 里的段界对齐，不再按局末倒推窗口
+    struct timespec wt; struct tm tmv;
+    if (o < sizeof text && !clock_gettime(CLOCK_REALTIME, &wt) && localtime_r(&wt.tv_sec, &tmv))
+        snprintf(text + o, sizeof text - o, " | 时刻 %02d:%02d:%02d.%03ld", tmv.tm_hour, tmv.tm_min, tmv.tm_sec, wt.tv_nsec / 1000000L);
     turbo_log(text);
 }
 
@@ -201,15 +205,27 @@ static int read_gpu_mode(void) {
     if (!strcmp(v, "1") || !strcmp(v, "on") || !strcmp(v, "always")) return S2A_TURBO_ALWAYS;
     return S2A_TURBO_AUTO;
 }
-struct gq_src { uint64_t work, time, last_ns; uint32_t cur_khz, max_khz; };
-static uint32_t sysfs_hz_khz(const char *path) {
+struct gq_src { uint64_t work, time, last_ns; uint32_t cur_khz, max_khz; int cur_gone, max_gone; };
+// 打不开是权限拒绝（SELinux：多数机型应用读不了 kgsl 频率）或文件不存在：本局再读也一样，*gone 置 1、记一行，之后不再读。
+//   12-10 vivo（Adreno 830）每秒被拒约 6 次，审计行记在应用名下，挤掉了应用自己的 logcat 行（帧间隔行整局丢）。
+static uint32_t sysfs_hz_khz(const char *path, int *gone) {
     char b[32] = {0};
-    if (sysfs_read(path, b, sizeof b) <= 0) return 0;
+    errno = 0;
+    if (sysfs_read(path, b, sizeof b) <= 0) {
+        const int e = errno;
+        if (e == EACCES || e == EPERM || e == ENOENT) {
+            *gone = 1;
+            char t[160]; snprintf(t, sizeof t, "GPU 频率文件读不了（%s）：%s，本局不再读", e == ENOENT ? "不存在" : "权限拒绝", path);
+            turbo_log(t);
+        }
+        return 0;
+    }
     unsigned long long hz = strtoull(b, NULL, 10);
     return hz >= 1000 && hz / 1000 <= UINT32_MAX ? (uint32_t)(hz / 1000) : 0;
 }
 static void gq_poll(struct gq_src *g, uint64_t now) {
-    uint32_t cur = sysfs_hz_khz("/sys/class/kgsl/kgsl-3d0/gpuclk"), max = sysfs_hz_khz("/sys/class/kgsl/kgsl-3d0/max_gpuclk");
+    uint32_t cur = g->cur_gone ? 0 : sysfs_hz_khz("/sys/class/kgsl/kgsl-3d0/gpuclk", &g->cur_gone);
+    uint32_t max = g->max_gone ? 0 : sysfs_hz_khz("/sys/class/kgsl/kgsl-3d0/max_gpuclk", &g->max_gone);
     if (cur) {
         if (g->cur_khz && g->last_ns && now > g->last_ns) { uint64_t dt = (now - g->last_ns) / 1000; g->work += (uint64_t)g->cur_khz * dt; g->time += dt; }
         g->cur_khz = cur; g->last_ns = now;

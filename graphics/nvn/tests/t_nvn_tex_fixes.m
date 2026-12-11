@@ -6,7 +6,7 @@
 //   ③ 32-bit 整数 TextureBuffer 绑到 float 声明图像/纹理槽（img_fit / tex_float_fit）：零拷贝返回同缓冲的 R32Float 视图
 //   ⑩ 起点不同、部分重叠的新描述首用读到 GPU 早先渲染进同一段内存的内容（王国之泪草）
 //   ⑪ 游戏 CPU 直接读 GPU 渲染过的贴图存储（没有新描述从这段内存上传）：写它的提交做完、下一帧起头就落回游戏内存（0100F2C0115B6000 草 09:30 后）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "../gfx/nvn/nvn_protos.h"
 #include <signal.h>
 

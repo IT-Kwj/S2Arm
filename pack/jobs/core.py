@@ -314,6 +314,18 @@ def library_offline(root):
     return Failure("游戏库未连接或标识不符，请重新选择游戏库。", code="library_offline")
 
 
+def offline_library_root(error):
+    """读写错 error 碰的路径落在某个登记的位置根里、而这个根现在不是目录（盘拔了 / 映射盘断了 / 被挪走）→ 该根；否则 None。
+    只认错误自己带的路径（filename / filename2）：别处的读写错（工作目录写满等）照报自己的诊断码，不因为某个根不在就改判。
+    os.path.isdir 吞掉一切 OSError：Windows 掉线盘的 WinError 433 / 55 在这里判成「不在」，不抛"""
+    paths = [os.path.abspath(os.fsdecode(p)) for p in (getattr(error, "filename", None), getattr(error, "filename2", None)) if p]
+    for r in _LIBRARY_ROOTS:
+        root = os.path.abspath(r)
+        if any(p == root or p.startswith(root.rstrip(os.sep) + os.sep) for p in paths) and not os.path.isdir(root):
+            return r
+    return None
+
+
 _WINDOWS = os.name == "nt"
 
 

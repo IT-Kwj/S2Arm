@@ -6,7 +6,7 @@
 //      （负对照：不清占用号时 present_now 等 g_pq_done 追到 900，2 s 内不返回）；命令分配器的占用号同样清零
 //   ② 旧局 900 号栅栏的 GPU 写入记录（大范围写入表、在途内联常量更新表）倒回后不算在途
 //      （负对照：不清 g_gw_wide / g_ifw_head 时仍在途，ubo_wait_submitted 会在提交线程上等 900 号栅栏）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "s2a_t_result.h"
 
 static int bad, checks;

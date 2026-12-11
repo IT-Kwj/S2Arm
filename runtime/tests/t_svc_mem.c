@@ -46,6 +46,9 @@ void s2a_mem_test_sysres(uint64_t v, uint64_t heap_region); void s2a_mem_test_al
 // svc_mem.c 的其余外部依赖（本单测不走到）
 void s2a_backtrace(uint64_t fp) { (void)fp; } int s2a_det_shmem_map(uint64_t ga, const void *h, uint64_t n, uint64_t sp, int pr) { (void)ga; (void)h; (void)n; (void)sp; (void)pr; return 0; } uint64_t s2a_det_tick(uint64_t t) { return t; } uint64_t s2a_entropy64(void) { return 0; }
 void s2a_host_shutdown(const char *w) { (void)w; }
+static uint32_t g_process_handle;
+uint32_t s2a_process_handle_new(void) { return g_process_handle; }
+int s2a_process_handle_is(uint32_t h) { return h == S2A_H_CUR_PROCESS || (g_process_handle && h == g_process_handle); }
 void s2a_low_holes(uint64_t *t, uint64_t *l) { *t = *l = 0; } uint64_t s2a_process_id(void) { return 0x51; } static uint8_t *g_shm; static uint64_t g_shm_n; void *s2a_shmem_lookup(uint32_t h, uint64_t *s) { if (h != 0x77 || !g_shm) return NULL; *s = g_shm_n; return g_shm; }   // 换页事务单测配
 void s2a_svc_frame(uint64_t pc) { (void)pc; } static int g_red_n; void s2a_svc_red(int n, const uint64_t *r, uint64_t o, const char *w) { (void)n; (void)r; (void)o; (void)w; g_red_n++; }   // 族 25 单测数报红次数
 // 族 28：s2a_thread_cpu_ns 替身——当前线程伪句柄 0xFFFF8000 累计 625 µs（= 12000 个 19.2 MHz 计数），其余句柄无效
@@ -911,6 +914,17 @@ int main(void) {
         void s2a_mem_test_svc_perm(int num, int on);
         uint64_t r[8];
         #define GI(t, h, s_) (memset(r, 0, sizeof r), r[1] = (t), r[2] = (h), r[3] = (uint64_t)(s_), svc_mem(0x29, r, 0), r[0])
+        g_process_handle = 0x10001;
+        CHECK(GI(65001, 0, 0) == 0 && r[1] == g_process_handle, "Mesosphere GetInfo 65001 返回当前客体进程句柄");
+        CHECK(GI(65001, S2A_H_CUR_PROCESS, 1) == 0xE401 && r[1] == 0, "GetInfo 65001 的输入句柄须为 0，先于子号校验");
+        CHECK(GI(65001, 0, 1) == 0xE801 && r[1] == 0, "GetInfo 65001 的子号须为 0");
+        CHECK(GI(33, g_process_handle, 0) == 0 && r[1] == 0x1000, "GetInfo 允许有效的当前进程句柄");
+        memset(r, 0, sizeof r);
+        r[1] = g_process_handle; svc_mem(0x24, r, 0);
+        CHECK(r[0] == 0 && r[1] == s2a_process_id(), "GetProcessId 允许有效的当前进程句柄");
+        g_process_handle = 0;
+        CHECK(GI(65001, 0, 0) == 0xD201 && r[1] == 0, "进程句柄表满时 GetInfo 65001 返回 HandleTableFull");
+        CHECK(GI(33, 0x10001, 0) == 0xE401 && r[1] == 0, "GetInfo 拒绝无效的进程句柄");
         uint64_t e25 = GI(25, 0xFFFF8000u, -1), v25 = r[1], eo = GI(0xF0000002u, 0xFFFF8000u, -1), vo = r[1], e25s = GI(25, 0xFFFF8000u, 4);
         CHECK(e25 == 0 && v25 == 12000 && eo == 0 && vo == 12000 && e25s == 0xE801,
               "族 28 类型 25：期望 0 / 12000、旧号 0 / 12000、子号 4 0xe801 → 实 %#llx / %llu、%#llx / %llu、%#llx",

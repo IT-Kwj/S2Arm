@@ -7,8 +7,12 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
+#include <time.h>
+#include "direct/jv.h"
 
 #include "nvn/nvn_vk_program_result.h"
+#include "nvn/nvn_vk_warp_lanes.h"
 #include "tbuf_spirv_fixtures.h"
 
 static int fails;
@@ -493,6 +497,58 @@ int main(void) {
             CHECK(rc == 0 && nvn_vk_binst_unread(&p.stage[0], 1) == cases[i].on && nvn_vk_binst_unread(&p.stage[0], 0) == cases[i].off, msg);
             nvn_vk_program_free(&p);
         }
+    }
+
+    {   // #2918：warp 指令记下的宿主子组宽度（Mali 16 要被认出来；没用 warp 指令是 0；坏结果是 -1，不当 0）
+        static const struct { const char *deps; int want; const char *why; } wc[] = {
+            {"[{\"method\":\"GetCode\",\"arguments\":\"\",\"value\":\"1\",\"source\":\"x\"},"
+             "{\"method\":\"QueryHostSubgroupSize\",\"arguments\":\"\",\"value\":\"16\",\"source\":\"profile:x\"}]", 16, "Mali 16 道"},
+            {"[{\"method\":\"QueryHostSubgroupSize\",\"arguments\":\"\",\"value\":\"64\",\"source\":\"profile:x\"}]", 64, "Adreno 64 道"},
+            {"[{\"method\":\"GetCode\",\"arguments\":\"\",\"value\":\"1\",\"source\":\"x\"}]", 0, "没用 warp 指令"},
+            {"[]", 0, "空依赖"},
+            {"[{\"method\":\"QueryHostSubgroupSize\",\"arguments\":\"\",\"value\":\"sixteen\",\"source\":\"x\"}]", -1, "值不是数"},
+            {"[{\"arguments\":\"\"}]", -1, "缺 method"},
+        };
+        for (size_t i = 0; i < sizeof wc / sizeof wc[0]; i++) {
+            char json[1024], msg[256];
+            int n = snprintf(json, sizeof json, "{\"schema\":\"s2a-direct-program-v1\",\"content\":{\"bindings\":[],\"dependencies\":%s}}", wc[i].deps);
+            int got = nvn_vk_program_warp_lanes((const uint8_t *)json, (size_t)n);
+            snprintf(msg, sizeof msg, "warp_lanes %s：期望 %d 得 %d", wc[i].why, wc[i].want, got);
+            CHECK(got == wc[i].want, msg);
+        }
+        const char *nodeps = "{\"schema\":\"s2a-direct-program-v1\",\"content\":{\"bindings\":[]}}";
+        CHECK(nvn_vk_program_warp_lanes((const uint8_t *)nodeps, strlen(nodeps)) == -1, "warp_lanes 缺 dependencies 要报坏（-1）");
+    }
+
+    {   // jv 顺序遍历（s2a_jv_arr_begin / next）：逐个取出的元素与按下标取的完全一致；空数组、带空白与嵌套、语法错、出错后再调
+        static const char *arrs[] = {"[]", "[ 1 ]", "[1,\"a,b\",{\"k\":[2,3]}, [ ] ,null]", "[1,,2]", "[1 2]"};
+        for (size_t a = 0; a < sizeof arrs / sizeof arrs[0]; a++) {
+            struct s2a_jv arr = {arrs[a], strlen(arrs[a])}, x, y; struct s2a_jv_it it; char msg[160];
+            CHECK(s2a_jv_arr_begin(arr, &it) == 0, "jv 顺序遍历：数组能开始");
+            int n = s2a_jv_arr_count(arr), i = 0, r;
+            while ((r = s2a_jv_arr_next(&it, &x)) == 1) {
+                snprintf(msg, sizeof msg, "jv 顺序遍历 %s 第 %d 项与按下标取相同", arrs[a], i);
+                CHECK(!s2a_jv_arr_item(arr, i, &y) && x.p == y.p && x.n == y.n, msg); i++;
+            }
+            snprintf(msg, sizeof msg, "jv 顺序遍历 %s：语法错同报 -1、否则取满 %d 项（得 %d 项、结束码 %d）", arrs[a], n, i, r);
+            CHECK(n < 0 ? r == -1 : r == 0 && i == n, msg);
+            if (r == -1) CHECK(s2a_jv_arr_next(&it, &x) == -1, "jv 顺序遍历：出错后再调仍 -1");
+        }
+        struct s2a_jv obj = {"{}", 2}; struct s2a_jv_it it;
+        CHECK(s2a_jv_arr_begin(obj, &it) == -1, "jv 顺序遍历：不是数组 -1");
+    }
+    {   // warp_lanes 依赖表很长（12-11 塌陷：建一个程序要扫几秒，按下标取是平方）：3 万项、子组宽度那项在最后，取对且 1 秒内
+        const int n = 30000; const char *item = "{\"method\":\"GetCode\",\"arguments\":\"\",\"value\":\"1\",\"source\":\"x\"},";
+        size_t cap = (size_t)n * strlen(item) + 512, o = 0; char *json = malloc(cap);
+        o += (size_t)snprintf(json + o, cap - o, "{\"schema\":\"s2a-direct-program-v1\",\"content\":{\"bindings\":[],\"dependencies\":[");
+        for (int i = 0; i < n; i++) { memcpy(json + o, item, strlen(item)); o += strlen(item); }
+        o += (size_t)snprintf(json + o, cap - o, "{\"method\":\"QueryHostSubgroupSize\",\"arguments\":\"\",\"value\":\"16\",\"source\":\"x\"}]}}");
+        struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
+        int got = nvn_vk_program_warp_lanes((const uint8_t *)json, o);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6; char msg[160];
+        snprintf(msg, sizeof msg, "warp_lanes 3 万项依赖：期望 16 且 1 秒内，得 %d、%.1f ms", got, ms);
+        printf("%s\n", msg); CHECK(got == 16 && ms < 1000.0, msg); free(json);
     }
 
     t_link();

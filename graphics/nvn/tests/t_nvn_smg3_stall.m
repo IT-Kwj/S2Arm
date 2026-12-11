@@ -6,7 +6,7 @@
 //   「立即返回」按生产计数判，不按墙钟（原判 < 20 ms：负载高时被抢占就假红）：g_pp_wait_n = pso_pend_take 进入等编完的次数，立即返回的不涨。
 //     「约 150 / 100 / 300 ms」那几条是产品承诺的时限，照旧量墙钟
 //   反证：改前的 nvn_mtl.m 立方体→立方体数组返回 nil、pso_pend_take 无上限（且只有一个参数，本单测编不过）；pso_pend_take 没有 may_skip（两个参数）同样编不过
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned failures, checks;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FAIL setup %s:%d: %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)

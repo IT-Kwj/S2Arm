@@ -8,6 +8,8 @@
 #   单实例锁 ~/.colima/s2a-start.lock.flock（tools/plock.sh 内核锁）：10-29 列车门禁、各线自检、人工重建同时 colima start，
 #     共用 ~/Library/Caches/colima 里同一个 .downloading 镜像文件互相删改、SHA 校验失败，谁也起不来；别人在起就等它（≤ S2A_COLIMA_WAIT_S，缺省 300 秒）。
 #   不建实例：没有实例 default 就返回 75——建一次要下载约 400 MB 系统镜像再装工具，远超门禁时限；在有代理的终端里跑 bash tools/colima_setup.sh 备好。
+#   起已有实例不带 --cpu / --memory（12-10：原写死 4 核 / 6 GB，命令行盖掉实例自己的配置——门禁专用的 18 核机按需拉起又被压回 4 核，
+#     两个用虚拟机的步同时跑互相挤到 300 秒无进展）；核数 / 内存由建实例时定（tools/colima_setup.sh，S2A_COLIMA_CPU / S2A_COLIMA_MEM_GB）或在实例配置里改
 S2A_COLIMA_WHY=
 s2a_colima_up() {
   local H=${COLIMA_HOME:-$HOME/.colima} w=0 p rc lp
@@ -25,7 +27,7 @@ s2a_colima_up() {
     sleep 5; w=$((w + 5))
   done
   lp=$PLOCK_PID
-  if colima status > /dev/null 2>&1; then rc=0; else echo "colima 没起，起它（aarch64）" >&2; colima start --arch aarch64 --cpu 4 --memory 6 > /dev/null 2>&1; rc=$?; fi
+  if colima status > /dev/null 2>&1; then rc=0; else echo "colima 没起，起它（aarch64）" >&2; colima start > /dev/null 2>&1; rc=$?; fi
   plock_release "$lp"
   touch "$H/s2a-last-use" 2> /dev/null
   [ $rc = 0 ] || { S2A_COLIMA_WHY="colima start 失败（rc=${rc}）"; return 1; }

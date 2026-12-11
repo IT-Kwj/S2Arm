@@ -16,7 +16,7 @@
 // ⑥ #798 偏移表（着色器有前导项时，tbl_view）：偏移 0x50008 的 4096 个 R32F，**本次提交里由 GPU 拷贝写入**（第 i 个 = 5000 + i；CPU 看见的是旧字节）。期望（按语义手写）：
 //   视图在池缓冲上（不拷贝）、缓冲偏移 = 0x50008 向下取整到 64 = 0x50000、宽 4096 + 2；前导数 2；GPU 核按着色器的挪法读 read(i + 前导) = 5000 + i（全部元素），
 //   get_width() − 前导 = 4096。反证：前导按 0 读（着色器没挪）→ 第 0 个读到取整前的字节
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, fails;
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "FAIL setup %s:%d %s\n", __FILE__, __LINE__, #x); exit(2); } } while (0)

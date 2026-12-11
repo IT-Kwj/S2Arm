@@ -97,6 +97,7 @@ int s2a_onphone_pack_active(void);   // 有一单在跑（含暂停中）
 const char *s2a_onphone_pack_py_wait(void);                 // 阻塞到有活：返回请求 JSON；退出时 NULL
 void s2a_onphone_pack_py_done(int rc, const char *json);    // rc 0 成功 / 1 失败 / 2 取消；json = {"why":…,"gid":…,…}
 int s2a_onphone_pack_py_check(void);                        // 检查点：暂停时阻塞；取消返回 1
+void s2a_onphone_pack_py_gpu(int on);                      // 声明当前分步要不要 GPU（只有段 7 的首查预热要）；要时随后过一次检查点
 void s2a_onphone_pack_py_sub(const char *label, double lo, double hi);   // 段内分步：段内比例区间 [lo, hi]，区间内按进度文件（tools/progress.py 协议）推进
 void s2a_onphone_pack_py_frac(double f);                    // 当前分步内的比例（0–1），盖过进度文件
 int s2a_onphone_pymem_install(void);                        // Python RAW 域 ≥ 1 MB 走 mmap、释放即还（ios/onphone_pymem.m）：0 装上 / 1 已装 / -1 没有 Python

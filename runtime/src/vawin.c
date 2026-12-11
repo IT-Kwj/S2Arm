@@ -1245,6 +1245,9 @@ void s2a_guest_backing_log(void) {
 }
 int s2a_window_ok(void) { return g_ok; }
 void s2a_window_get(uint64_t *base, uint64_t *size) { *base = g_base; *size = g_size; }
+// 换局留下的签名代码段（下面 s2a_window_session_reset 记，相邻的并成一段）：新会话算布局时当已占（svc_mem.c → layout.c s2a_layout_code_clash，D-3M7C）
+static uint64_t g_kept[32][2]; static int g_nkept;
+int s2a_window_kept_code(uint64_t (*sp)[2], int max) { int n = g_nkept < max ? g_nkept : max; memcpy(sp, g_kept, (size_t)n * sizeof g_kept[0]); return n; }
 int s2a_window_session_reset(void) {
     if (!g_ok || !g_size) return -1;
     // 只换客体区；尾部分配器中仍可能有宿主/运行时拥有的映射，不能清空。
@@ -1255,6 +1258,7 @@ int s2a_window_session_reset(void) {
     //   代码页判据：当前权限含执行，或最大权限有执行没写（imgpack.h s2a_prot_is_code）；那是装载器从 App 签名 __TEXT / 外置镜像包映射进窗口的客体代码，
     //   重启后同一款同一落点内容不变，装载器认出来直接复用（loader.c code_same）。段与段之间没映射的空洞也补回不可访问的占位（原先整段覆盖顺带补上）
     uint64_t end = g_base + g_size; vm_address_t a = g_base; int bad = 0, kept = 0; uint64_t kept_b = 0;
+    g_nkept = 0;
     // 文件后备溢出模式：整段文件先打洞（还盘），窗口逐段换回匿名占位（代码页照旧留着），块状态全清回「未定」、匿名累计清零——新局重新按预算定。
     //   整段进文件（预算 0，旧行为）照旧逐段打洞 + 重映射回文件（s2a_guest_zero）
     int ovf = g_gfd >= 0 && !g_gwhole && g_gchunk;
@@ -1268,7 +1272,9 @@ int s2a_window_session_reset(void) {
         if (r >= end) break;
         if (r < a) { sz -= a - r; r = a; }   // 段从窗口起点前开始：只管窗口里的那部分
         uint64_t n = r + sz > end ? end - r : sz;
-        if (s2a_prot_is_code(info.protection, info.max_protection)) { kept++; kept_b += n; a = r + sz; continue; }   // 代码页判据见 imgpack.h（外置镜像包的文件页最大权限原是 rwx，映射时压回 r-x）
+        if (s2a_prot_is_code(info.protection, info.max_protection)) { kept++; kept_b += n;
+            if (g_nkept && g_kept[g_nkept - 1][1] == r) g_kept[g_nkept - 1][1] = r + n; else if (g_nkept < 32) { g_kept[g_nkept][0] = r; g_kept[g_nkept][1] = r + n; g_nkept++; }
+            a = r + sz; continue; }   // 代码页判据见 imgpack.h（外置镜像包的文件页最大权限原是 rwx，映射时压回 r-x）
         void *q = !ovf && s2a_guest_zero(r, n) ? (void *)r : mmap((void *)r, n, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
         if (q != (void *)r && bad++ < 32)
             LOG("【红】重建客体窗口：盖不掉 %#llx +%#llx（errno=%d）：权限 %d / 最大 %d、标签 %u、共享方式 %u、子映射深 %u", (unsigned long long)r, (unsigned long long)n, errno,
@@ -1507,20 +1513,27 @@ void s2a_window_fatal_msg(char *out, size_t cap, uint64_t need, uint64_t fit, ui
 }
 static char g_npdm[1100];   // 本款 main.npdm 路径（找不到可执行文件目录 / 模块目录时为空）：跨度算不出时按它说清原因
 static int g_ctr_needwin;   // 多款容器：包内有一款「要整个窗口」（s2a_snap_needwin），构造期还不知道玩哪款，快照区不从窗口里让
-static int g_ctr, g_ctr_astype = -1;   // 多款容器构造期（launchctx.c ③）：g_ctr = 1；g_ctr_astype = 包内各款一致的地址空间类型（不一致 / 读不到 = -1）
+enum { CTR_AST_MIXED = -2 };   // g_ctr_astype：包内各款地址空间类型不一致（36 位与 39 位混装）
+static int g_ctr, g_ctr_astype = -1;   // 多款容器构造期（launchctx.c ③）：g_ctr = 1；g_ctr_astype = 包内各款一致的地址空间类型（读不到 = -1，不一致 = CTR_AST_MIXED）
 // 多款容器构造期一款游戏都没有（全新安装后才导入、或删光了再导入）：原先不占窗口，起宿主前才补占（s2a_window_reserve_late）——那时宿主已用了一阵
 //   地址空间（Metal / malloc / 游戏库界面），2^39 以下最大一块从 65536 MB 碎到 37888 MB（#1903 D-D2YQ：iPhone 16 Pro 导入后第一局窗口只有 31744 MB，
 //   要约 41 GB 的款伸出窗口走远端，每秒 60 多万次缺页代执行，整局卡死；重开 App 后构造期占满 65536 MB 一点不卡）。
 //   改成构造期就按占位需求占：当成「没学到跨度的最大标准布局」把最大空洞占住（只占地址），起宿主前按真实的款核一次（s2a_window_late_keep）
-static int g_ctr_empty, g_placeholder;   // 本次 s2a_window_container_need：容器里一款都没有（且没别的错）；构造期占的是占位窗口
+static int g_ctr_empty, g_placeholder, g_late;   // g_late：起宿主前补占 / 重占期间（s2a_window_reserve_late）置 1，vawin_reserve 不再按占位占   // 本次 s2a_window_container_need：容器里一款都没有（且没别的错）；构造期占的是占位窗口
 #define EMPTY_CTR_NEED (76ull << 30)   // 占位需求：比任何标准布局都大（最大的 Switch 2 VAMM 款 75876 MB，t_vawin_container ③）→ 走「按需：占最大一块」
 uint64_t s2a_window_need_or_placeholder(uint64_t need, int empty) { return !need && empty ? EMPTY_CTR_NEED : need; }   // 纯函数，t_vawin_container 测
 // 多款容器构造期按占位占窗口（纯函数，t_vawin_container ⑫ 测）：空容器（#1903）之外，非空、各款都是 39 位（类型 3）的容器也占位——
 //   容器里原有小款、启动后导入大款时，构造期窗口按小款占在空洞底，游戏库界面阶段（上一份存档提示调 C#）拉起 .NET 运行时，GC 按构造期档位一次保留 10 GB、
 //   紧贴窗口上方；起宿主前按大款重占成乙，窗口只能缩到 GC 下方，别名区伸出段压上 GC，远端开不了、开局崩（D-6ZMK 等 15 局 11 台，iPhone 实机钩子局定因）。
 //   占位：最大空洞整块占住、只在底部留宿主段，界面期的 GC 与别的分配落宿主段 / 低区；窗口顶到空洞顶，之后不论重占与否伸出段都在其外。
-//   36 位款（类型 1，要 2^36 一带）、算不出需求（容器里有坏款，已报红）照旧
-int s2a_window_ctr_placeholder(int ctr, int empty, uint64_t need, int astype) { return ctr && (empty ? !need : need && astype == 3); }
+//   36 位款（类型 1，要 2^36 一带）、算不出需求（容器里有坏款，已报红）照旧。
+//   36 位与 39 位混装（astype = CTR_AST_MIXED，构造期需求 0）也占位：原先不占窗口、起宿主前才按选中的款补占，游戏库阶段的 GC / Metal / 字体
+//   散落进那块空洞——窗口被挤小（同 #1903），乙布局伸出段之下若已有宿主映射开不了远端（同 D-6ZMK）。占位后界面期分配只落宿主段 / 低区；
+//   起宿主前选中 39 位款留着，36 位款由 s2a_window_late_keep 判放掉、当场按那款重占（iPhone 那块 64 GB 空洞起点 0x70_0000_0000 本身按 2^36 对齐）
+//   只在构造期占位（late = 0）。起宿主前放掉重占（reserve_late_ 再调 vawin_reserve）时选中的款已定，need 是那一款的真实需求：
+//   原先这里照样判成占位、把需求又换回 76 GiB，恢复局按快照原址占的窗口（一款 32834 MB，整块放得下）被当成「放不下标准布局」，
+//   窗口之上 29.6 GB 全被围成别名区伸出段，宿主只剩低区约 400 MB、GC 不设上限，开局即崩（D-XJC2 / D-35WP / D-BSA9 / D-634Z / D-C9GV，0.7.0–0.7.3）
+int s2a_window_ctr_placeholder(int ctr, int empty, uint64_t need, int astype, int late) { return !late && ctr && (empty || astype == CTR_AST_MIXED ? !need : need && astype == 3); }
 // 起宿主前核占位窗口（纯函数，t_vawin_container 测）：真实的款装进占位窗口行不行 → 1 = 留着（只换回真实需求），0 = 放掉按真实的款重占。
 //   36 位款要 2^36 一带的空洞（占位按 39 位占的）；真实应用池要窗口下方少留宿主（小内存 iPad：本可以多给窗口）——这两种按真实的款重占，同改动前；
 //   真实需求 0（还是没有可算的款）也留着，等下一次
@@ -1614,9 +1627,9 @@ uint64_t s2a_window_container_need(const char *bundle, const char *home) {
         int t = astype_of(g_npdm);
         if (t < 0) { LOG("【红】地址窗口：多款容器里 %s 读不到 main.npdm（或不是 META），不知道要多大，不占窗口", gid); ok = 0; break; }
         if (ast >= 0 && t != ast) {
-            LOG("【红】地址窗口：多款容器里各款 NPDM 地址空间类型不一致（%s 类型 %d（%s）、%s 类型 %d（%s）），装不进同一个窗口，不占窗口",
+            LOG("地址窗口：多款容器里各款 NPDM 地址空间类型不一致（%s 类型 %d（%s）、%s 类型 %d（%s）），装不进同一个窗口：构造期按占位占，选了游戏再按那款核",
                 first, ast, s2a_as_type_bits((uint32_t)ast), gid, t, s2a_as_type_bits((uint32_t)t));
-            ast = -1; ok = 0; break; }
+            ast = CTR_AST_MIXED; ok = 0; break; }
         if (ast < 0) { ast = t; snprintf(first, sizeof first, "%s", gid); }
         if (span && span(img, why, sizeof why)) { LOG("【红】地址窗口：多款容器里 %s 的镜像包读不了偏移表：%s，不占窗口", gid, why); ok = 0; break; }
         uint64_t ni = need_dir(dir);
@@ -1717,10 +1730,11 @@ static void vawin_reserve(void) {
     { static int first = 1; const char *te = first ? getenv("S2A_TEST_CTOR_NEED_MB") : NULL; first = 0;
       if (te && atoll(te) > 0 && g_ctr && g_need > ((uint64_t)atoll(te) << 20)) { g_need = (uint64_t)atoll(te) << 20;
           LOG("【测试钩子】S2A_TEST_CTOR_NEED_MB：构造期多款容器需求压成 %llu MB（起宿主前按选中的款重占）", (unsigned long long)(g_need >> 20)); } }
-    if (s2a_window_ctr_placeholder(g_ctr, g_ctr_empty, g_need, g_ctr_astype)) {
+    if (s2a_window_ctr_placeholder(g_ctr, g_ctr_empty, g_need, g_ctr_astype, g_late)) {
         uint64_t had = g_need; g_need = EMPTY_CTR_NEED; g_placeholder = 1; g_ctr_astype = 3;
         if (!had) g_span_learned = 0;   // 空容器没有学到的跨度；非空容器留着各款学到的最大跨度：宿主段按它定（同 main 按需那条路），GC 档位不因占位变小（真机：清零时宿主段 9 GB、GC 总上限 2048 → 704 MB）
-        if (!had) LOG("地址窗口：多款容器构造期还没有游戏，先按占位需求 %llu MB 把最大空洞占住（只占地址），起宿主前按导入的款核一次", (unsigned long long)(g_need >> 20));
+        if (!had && !g_ctr_empty) LOG("地址窗口：多款容器各款地址空间类型不一致，构造期先按占位需求 %llu MB 把最大空洞占住（只占地址、底部留宿主段），起宿主前按选中的款核一次", (unsigned long long)(g_need >> 20));
+        else if (!had) LOG("地址窗口：多款容器构造期还没有游戏，先按占位需求 %llu MB 把最大空洞占住（只占地址），起宿主前按导入的款核一次", (unsigned long long)(g_need >> 20));
         else LOG("地址窗口：多款容器构造期各款最大要 %llu MB，也按占位需求 %llu MB 把最大空洞占住（只占地址、底部留宿主段），起宿主前按选中的款核一次", (unsigned long long)(had >> 20), (unsigned long long)(g_need >> 20)); }
     {   // 只读日志（11-03 大乱斗首局定因 / 宿主预留按实测补足的依据）：构造函数时低区 [4 GB, 6 GB) 空余，与主可执行文件映射大小（各段 vmsize，不含 __PAGEZERO）
         uint64_t lt = 0, ll = 0, ex = 0; holes_in(0x100000000ull, 0x180000000ull, &lt, &ll);
@@ -1873,7 +1887,7 @@ void s2a_vm_low(const char *when);
 //   文件映射按目录合计一次，下一份同族诊断就能把游戏库阶段吃掉的那段拆到使用者
 int s2a_window_reserve_late(void) {
     s2a_vm_low("起宿主前"); s2a_low_files("起宿主前");
-    int ok = reserve_late_();
+    g_late = 1; int ok = reserve_late_(); g_late = 0;
     if (g_noreserve) return ok;
     snap_retake();
     int held = g_sg_n;
@@ -2456,12 +2470,29 @@ void s2a_low_holes(uint64_t *total, uint64_t *largest) {
 //   内核给 mmap(NULL) 挑最低的空洞，这两段要等 4 GB 起那段低区满了才轮到：大块、GC 之外的宿主映射（直连库段，graphics/nvn/lib_pack.inc lp_map）
 //   带地址提示 mmap（不带 MAP_FIXED，内核从提示往上找第一个放得下的空洞）并核落点。不预先占住：占住了 Metal / malloc 在低区满后就落不进来
 //   （10-24 怪猎尾部整段接管、开局即崩，坑记录）。没占到窗口回 0。调用方各自声明（graphics/nvn nvn_mtl.m 弱定义），不进 native.h：它是抽取阶段的冷输入
+// 宿主高位区怎么挑（纯函数，单测直接调）：keep_lo = 窗口下方留宿主那段的起点（0 = 没有），[base, base + size) = 窗口，[ca, ca + ca_len) = 命令记录区 + 虚拟池区
+//   （即时存档，0 = 没有），h = 高位区上限（2^39 与地址上限取小），far_at_end = 窗口之上是远端（乙布局）。→ 1 = 给 [*lo, *hi)，0 = 没有
+//   ① 窗口下方宿主段：段底放着命令记录区就从它之后算；扣完还有空就给它
+//   ② 没有宿主段、或被命令记录区占满：给窗口之上到 h（甲布局，同 t_vawin_tail）；窗口之上是远端（乙布局）不给
+//   12-11 D-F63J 定因：多款容器构造期按占位走乙布局（宿主段 0x7000000000 底部 3 GB 是命令记录区），起宿主前按导入的款放掉重占落成甲布局、
+//   窗口紧贴命令记录区（0x70c0000000）；原先只看 keep_lo、整段交出 [0x7000000000, 0x70c0000000)，这段全被命令记录区占着——写跟踪快照池、直连库段
+//   都放不进高位区、退回低区，低区耗尽 abort（窗口之上 25 GB 空着）。同 D-XJC2
+int s2a_host_hi_pick(uint64_t keep_lo, uint64_t base, uint64_t size, uint64_t ca, uint64_t ca_len, uint64_t h, int far_at_end, uint64_t *lo, uint64_t *hi) {
+    *lo = *hi = 0;
+    if (keep_lo && keep_lo < base) {
+        uint64_t a = keep_lo;
+        if (ca && ca <= a && ca + ca_len > a) a = ca + ca_len;
+        if (a < base) { *lo = a; *hi = base; return 1; }
+    }
+    if (far_at_end || base + size >= h) return 0;
+    *lo = base + size; *hi = h; return 1;
+}
 int s2a_host_hi_range(uint64_t *lo, uint64_t *hi) {
     *lo = *hi = 0; if (!g_ok) return 0;
-    if (g_keep_lo) { *lo = g_keep_lo; *hi = g_base; return 1; }
     uint64_t top = s2a_va_top(), h = 1ull << 39; if (top && top < h) h = top;
-    if (g_base + g_size >= h) return 0;
-    *lo = g_base + g_size; *hi = h; return 1;
+    int (*far_has)(uint64_t, uint64_t) = (int (*)(uint64_t, uint64_t))dlsym(RTLD_DEFAULT, "s2a_far_has");   // far.c（单测里可能没链：没有远端）
+    int far_at_end = far_has && far_has(g_base + g_size, 1);
+    return s2a_host_hi_pick(g_keep_lo, g_base, g_size, g_ca_base, s2a_snap_arena_len(), h, far_at_end, lo, hi);
 }
 
 // 文件句柄用量：已开句柄数（fcntl 逐号探到 min(软上限, 4096)，信号处理里也能调）+ RLIMIT_NOFILE 软 / 硬上限。

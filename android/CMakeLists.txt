@@ -654,6 +654,11 @@ else()
     target_compile_options(direct_choice_test PRIVATE -Wall -Wextra -Werror)
     add_test(NAME android_direct_choice
         COMMAND direct_choice_test "${CMAKE_CURRENT_SOURCE_DIR}/native/direct_session.c")
+    # meta.json 的最小字段读取（libraryName / [auto] 审计的 name、driverVersion）：缺失、目录分隔符、过长、超大文件。
+    add_executable(direct_meta_test tests/direct_meta_test.c native/direct_meta.c)
+    target_include_directories(direct_meta_test PRIVATE native)
+    target_compile_options(direct_meta_test PRIVATE -Wall -Wextra -Werror)
+    add_test(NAME android_direct_meta COMMAND direct_meta_test)
     # F4.1：编译诊断只能写私有目录；安装 revision 的逐文件清单/摘要前后不变。
     add_executable(direct_diag_test tests/direct_diag_test.c native/direct/diag.c ../runtime/src/s2a_sha256.c)
     add_executable(direct_program_cache_test tests/direct_program_cache_test.c

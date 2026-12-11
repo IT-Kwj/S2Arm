@@ -511,7 +511,8 @@ NXGAL_API void nxgal_va_note(char *o, size_t n) {   // 地址账（诊断）：�
              g_ndead, g_gres.allocatedSize / 1048576.0, g_gdev.currentAllocatedSize / 1048576.0, ca[0] / 1048576.0, ca[1] / 1048576.0, ca[2] / 1048576.0, (unsigned long long)g_seg_n[0], (unsigned long long)g_seg_n[1], (unsigned long long)g_ca_cap_refuse, g_ca_max, cad, (unsigned long long)g_gfence, (unsigned long long)g_idle_commits, bn);
 }
 // ---------- 只给 GPU 用的临时数据：私有存储成块，按提交栅栏回收（同上，CPU 不读不写）----------
-// 共享缓冲映射进进程地址空间；iPhone 上 VAMM 款（窗口 64 GB 全占）宿主只剩低区约 2 GB 地址，Metal 共享缓冲、GC、malloc、线程栈都挤在那里。
+// 共享缓冲映射进进程地址空间。iPhone 上宿主能用的地址 = 低区约 1.8 GB + 窗口下方的宿主段（放不下标准布局的款：3 / 6 GB，
+//   按本款已知跨度收窄窗口时更多；runtime/src/vawin.c s2a_window_host_below），Metal 共享缓冲、GC、malloc、线程栈都在这里，仍要省着用。
 // 私有存储不映射进进程（本机探针：8×32 MB 私有缓冲进程标签 100 增长 0 MB，共享 +256 MB；巫师3 真机 Metal 已分配 898 MB 而低区 IOAccelerator 483 MB）。
 // 曲面展开（点 / 索引上限各 16 MB）、索引转换输出这类只由 GPU 读写的大块走这里（10-21 巫师3 真机共享临时块 35 块 320 MB 吃空低区）。
 // 选块用最合身的空闲块（不把大块耗在小请求上，免得大请求总找不到空闲块而新建）；块按 4 MB 起、大请求按 4 MB 取整

@@ -282,6 +282,27 @@ with tempfile.TemporaryDirectory() as t:
         (type(err).__name__, any('关闭' in x or 'close' in x for x in getattr(err, '__notes__', []))), ('ValueError', True))
     if keep is not None:
         keep.release()
+    # ⑦b 没有 zstd 模块时退到 PATH 上的 zstd 命令行（手机出包环境的 Python 可能不带 compression.zstd）：
+    #   解出的内容同模块路径；写出时磁盘满照样抛原 OSError 28、映射关得上（喂数据的线程不留 mmap 切片）
+    if shutil.which('zstd'):
+        from unittest import mock
+        with N.Nup(src) as nn:
+            zi = first(1)
+            want7 = nn.read(zi)
+        with mock.patch.object(N, '_zstd', None), mock.patch.object(N, '_zstandard', None):
+            chk('⑦b 退到 zstd 命令行', type(N._decompressor()[0]).__name__, '_ZstdCli')
+            with N.Nup(src) as nn:
+                chk('⑦b zstd 命令行解出的内容同模块路径', nn.read(zi), want7)
+            err, nn = None, None
+            try:
+                with N.Nup(src) as nn:
+                    nn.copy(zi, Full())
+            except BaseException as e:
+                err = e
+            chk('⑦b zstd 命令行写出时磁盘满：抛原异常 OSError 28、映射已关',
+                (type(err).__name__, getattr(err, 'errno', None), bool(nn and nn.mm.closed)), ('OSError', 28, True))
+    else:
+        print('⑦b 跳过：PATH 上没有 zstd')
     # ⑧ 共用入口（11-07：启动器作业层 / 共享解包阶段都走它）：--inspect 出认包行（路径 字节 修改时间 程序号）；
     #   --to-extract 一步出解包目录（同 ① ② 两步的结果），中间的 <解包目录>.ns2_dump 不留；没给 --name、没控制分区时标题 = 文件名去掉「 [程序号][版本]」
     r8 = run(NUP, '--inspect', one)

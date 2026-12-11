@@ -59,6 +59,9 @@ def appledouble(name):
     return isinstance(name, str) and name.startswith('._')
 
 
+NOREPLACE_UNSUPPORTED = (errno.ENOTSUP, errno.EOPNOTSUPP) if platform == 'darwin' else (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP)
+
+
 def publish_noreplace(source, target):
     try:
         if platform == 'darwin':
@@ -69,8 +72,10 @@ def publish_noreplace(source, target):
         raise OSError(errno.ENOSYS, '宿主缺少原子不覆盖重命名') from exc
     if result != 0:
         e = ctypes.get_errno()
-        if platform == 'darwin' and e in (errno.ENOTSUP, errno.EOPNOTSUPP):
-            # exFAT 等外接盘不支持 RENAME_EXCL（实测回 errno 45）：先确认目标不存在再普通改名。
+        if e in NOREPLACE_UNSUPPORTED:
+            # 文件系统不支持不覆盖改名：macOS exFAT 等外接盘 RENAME_EXCL 回 ENOTSUP（实测 errno 45）；Linux v9fs / 9p（WSL 里挂的 Windows 盘 /mnt/<盘>）
+            #   renameat2 RENAME_NOREPLACE 回 EINVAL（12-10 实测：WSL 里 /mnt/<盘> 上出安卓包，直连库建临时输出目录失败、包不带直连库），老内核 ENOSYS。
+            #   先确认目标不存在再普通改名。
             #   同 UID 的并发恶意进程本就不在防护边界内（见文件头），这条退路不越出原边界
             if os.path.lexists(target):
                 raise OSError(errno.EEXIST, os.strerror(errno.EEXIST), target)

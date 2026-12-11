@@ -227,7 +227,7 @@ internal static unsafe class Program
 
     // 原创合成 Maxwell GS：普通（非 passthrough）几何阶段，读写 loc0，发出顶点并结束图元。
     // OUT 的 opcode / 类型域分别来自 InstTable 和 InstOutR，不依赖游戏输入。
-    private static byte[] GeometryGuest(bool viewportIndex = false, bool omitVaryingOutput = false, bool uniform = false)
+    private static byte[] GeometryGuest(bool viewportIndex = false, bool omitVaryingOutput = false, bool uniform = false, bool viewportMask = false)
     {
         ulong emit = 0xFBE0000000000000UL | (1UL << 39) | (0xFFUL << 20) | (7UL << 16) | (0xFFUL << 8) | 0xFFUL;
         ulong emitAndCut = 0xFBE0000000000000UL | (3UL << 39) | (0xFFUL << 20) | (7UL << 16) | (0xFFUL << 8) | 0xFFUL;
@@ -240,6 +240,8 @@ internal static unsafe class Program
         if (uniform) ops.Insert(1, Ldc(0, 0));
         // Maxwell AttributeConsts.ViewportIndex = 0x068；写到 GS 输出，不能以默认为 viewport 0 冒充。
         if (viewportIndex) ops.Insert(2, (Ast(0) & ~(0x7ffUL << 20)) | (0x68UL << 20));
+        // Maxwell a[0x3A0] = ViewportMask：几何阶段写视口掩码（#2897 尼尔机械纪元 370 条几何着色器）。
+        if (viewportMask) ops.Insert(2, (Ast(0) & ~(0x7ffUL << 20)) | (0x3A0UL << 20));
         byte[] code = Guest(false, ops.ToArray());
         BinaryPrimitives.WriteUInt32LittleEndian(code, 1u | (3u << 5) | (4u << 10));
         BinaryPrimitives.WriteUInt32LittleEndian(code.AsSpan(8), 1u << 24);
@@ -2027,6 +2029,22 @@ internal static unsafe class Program
                 viewport["program"]["stages"][2]["code"] = Convert.ToBase64String(GeometryGuest(viewportIndex: true));
                 Throws("UNSUPPORTED_PROGRAM", () => DirectShaderCompiler.Compile(Encoding.UTF8.GetBytes(viewport.ToJsonString())),
                     "GS viewport index remains unsupported");
+                // 几何阶段写视口掩码（#2897）：直连回放只有 1 个视口，翻译器照 Ryujinx 无视口数组扩展宿主的语义丢掉写入；
+                //   期望手写：编得出、GS 照常发 3 个顶点、依赖里记一条具名的 ViewportMask。视口号（上一条）仍拒，不因此放宽
+                var mask = requestNode.DeepClone();
+                mask["program"]["stages"][2]["code"] = Convert.ToBase64String(GeometryGuest(viewportMask: true));
+                try
+                {
+                    byte[] mr = DirectShaderCompiler.Compile(Encoding.UTF8.GetBytes(mask.ToJsonString()));
+                    var (_, me) = GsSpirv(mr);
+                    Check(me == 3, "GS viewport mask write compiles and still emits three vertices");
+                    using JsonDocument md = ParseResult(mr);
+                    Check(md.RootElement.GetProperty("content").GetProperty("dependencies").EnumerateArray().Any(d =>
+                        d.GetProperty("method").GetString() == "Log" && (d.GetProperty("value").GetString() ?? "") ==
+                        "Attribute offset 0x3A0 (ViewportMask) is not supported by the host for stage Geometry."),
+                        "GS viewport mask drop is recorded as a named dependency");
+                }
+                catch (DirectCompileException ex) { Console.Error.WriteLine("GS viewport mask rejected: " + ex.Code + " " + ex.Message); Check(false, "GS viewport mask write compiles and still emits three vertices"); }
             }
             try
             {
@@ -3828,6 +3846,102 @@ internal static unsafe class Program
                         Check(pairs == "-/2/160/260;90/-/-/257", "real translator: a c2 type-3 handle and a UBO type-3 handle in one shader keep their own sources: " + pairs);
                     }
                     catch (DirectCompileException error) { Check(false, "real translator: mixed type-3 handles must compile: " + error.Code + " " + error.Message); }
+                }
+            }
+            // ---- D-H78E（#2931）：类型 1 句柄（SeparateSamplerHandle）两半都在游戏 UBO（贴图 c15 / 采样器 c16）----
+            //   真机（Adreno 750，文明6）读到的数：cbufSlot = PackSlots(15, 16) = 15 | 17 << 16 = 1114127 = 0x11000F；
+            //   handle = PackOffsets(贴图字, 采样器字, 1)：0x10000000 = (0, 0)、0x10000004 = (4, 0)、0x10018004 = (4, 6)（6 << 14 = 0x18000）、0x10030000 = (0, 12)。
+            //   期望（手算，不跑被测实现）：事实取贴图那一半 (字, c15) 的精确事实；缺事实写拆开的 (字, 15)；
+            //   取到后绑 uboSlot 12 / uboOffset 字×4 + 采样器 uboSlot 13 / 字×4，写成 uboHandle + pair 与 sampler{source:ubo}。
+            {
+                string FactU(string stage, int word, int cbuf, string samplerType, bool isBuffer, bool separate) =>
+                    "{\"stage\":\"" + stage + "\",\"handle\":" + word + ",\"cbufSlot\":" + cbuf + ",\"samplerType\":\"" + samplerType + "\",\"format\":\"Unknown\",\"isBuffer\":" +
+                    (isBuffer ? "true" : "false") + ",\"normalized\":true,\"separate\":" + (separate ? "true" : "false") + ",\"arrayLength\":1}";
+                string factsU = "[" + string.Join(",", new[] {
+                    FactU("fs", 0, 15, "2d", false, false),      // fs 的 c15 字 0
+                    FactU("fs", 4, 15, "cube", false, false),    // fs 的 c15 字 4：和字 0 区分
+                    FactU("vs", 0, 15, "3d", false, false),      // vs 的 c15 字 0：和 fs 区分
+                    FactU("fs", 0, 16, "cube", false, false),    // 采样器所在 c16 的字 0：不当贴图事实借
+                    FactU("fs", 8, 15, "buffer", true, false),   // 纹素缓冲：不取
+                    FactU("fs", 12, 15, "2d", false, true) }) + "]";   // 分离事实：不取
+                using JsonDocument docU = JsonDocument.Parse(RequestJson(profile, "graphics", 1, 1, "sep-ubo", vs, fs, textureFacts: factsU));
+                DirectProgram progU = DirectProgram.Parse(docU.RootElement.GetProperty("program"), "program", p3);
+                var vaU = new DirectGpuAccessor(p3, progU, progU.StageOf("vs"), 1, new DirectAllocator(p3), new List<DirectQuery>());
+                var faU = new DirectGpuAccessor(p3, progU, progU.StageOf("fs"), 5, new DirectAllocator(p3), new List<DirectQuery>());
+                int SlotsU(int tex, int samp) => TextureHandle.PackSlots(tex, samp);
+                int Sep(int tex, int samp) => TextureHandle.PackOffsets(tex, samp, TextureHandleType.SeparateSamplerHandle);
+                Check(SlotsU(15, 16) == 1114127 && Sep(0, 0) == 0x10000000 && Sep(4, 0) == 0x10000004 && Sep(4, 6) == 0x10018004 && Sep(0, 12) == 0x10030000,
+                    "hand-computed type-1 UBO handles and slots equal the numbers read on the device");
+                try
+                {
+                    Check(faU.QuerySamplerType(Sep(0, 0), SlotsU(15, 16)) == SamplerType.Texture2D && faU.QuerySamplerType(Sep(4, 6), SlotsU(15, 16)) == SamplerType.TextureCube &&
+                          !faU.QueryTextureIsBuffer(Sep(4, 0), SlotsU(15, 16)),
+                        "a type-1 handle with both halves in user UBOs takes the texture half's exact (word, cbuf) fact");
+                    Check(faU.QuerySamplerType(Sep(0, 12), SlotsU(15, 16)) == SamplerType.Texture2D && faU.QuerySamplerType(Sep(0, 0), SlotsU(15, 3)) == SamplerType.Texture2D,
+                        "the sampler word and the sampler cbuf do not take part in the fact lookup");
+                    Check(vaU.QuerySamplerType(Sep(0, 0), SlotsU(15, 16)) == SamplerType.Texture3D, "the same handle in vs takes vs's own fact (type-1 UBO)");
+                }
+                catch (DirectCompileException e) { Check(false, "type-1 UBO fact queries should resolve: " + e.Code + " " + e.Message); }
+                string MissU(Action query)
+                {
+                    try { query(); return "no exception"; }
+                    catch (DirectCompileException e) { return e.Code + " " + e.Message; }
+                }
+                // 缺精确事实：写拆开的 (贴图字, 贴图 cbuf)，宿主 ubo_need_learn 学得到（真机那批写的是打包坐标，永远学不到）
+                foreach (var (what, query, want) in new (string, Action, string)[] {
+                    ("a word without any fact", () => faU.QuerySamplerType(Sep(20, 6), SlotsU(15, 16)), "stage=fs,handle=20,cbufSlot=15"),
+                    ("no fact in cbuf 17 (the c16 fact of the same word is not borrowed)", () => faU.QuerySamplerType(Sep(0, 0), SlotsU(17, 16)), "stage=fs,handle=0,cbufSlot=17"),
+                    ("no fact in another user cbuf", () => faU.QueryS2ASampledTextureFormat(Sep(0, 0), SlotsU(14, 16)), "stage=fs,handle=0,cbufSlot=14") })
+                {
+                    string r = MissU(query);
+                    Check(r.StartsWith("MISSING_FACT ", StringComparison.Ordinal) && r.EndsWith(" has no source (" + want + ")", StringComparison.Ordinal),
+                        "type-1 UBO handle, " + what + ": MISSING_FACT with the unpacked coordinates the host can learn: " + r);
+                }
+                // 事实在却不能取的、形态不是这一种的：坐标仍写打包的原样
+                foreach (var (what, handle, slots) in new (string, int, int)[] {
+                    ("a texel-buffer fact is not taken", Sep(8, 0), SlotsU(15, 16)),
+                    ("a separate fact is not taken", Sep(12, 0), SlotsU(15, 16)),
+                    ("a sampler half in c2 is not this form", Sep(0, 346), SlotsU(15, 2)),
+                    ("a texture half in c2 is not this form", Sep(90, 0), SlotsU(2, 16)),
+                    ("cbuf 19 is not a user cbuf", Sep(0, 0), SlotsU(19, 16)),
+                    ("both halves in c0 are not user cbufs", Sep(0, 0), TextureHandle.PackSlots(0, -1)),
+                    ("the same numbers as a type-2 handle", TextureHandle.PackOffsets(0, 0, TextureHandleType.SeparateSamplerId), SlotsU(15, 16)) })
+                {
+                    string r = MissU(() => faU.QuerySamplerType(handle, slots));
+                    Check(r.StartsWith("MISSING_FACT ", StringComparison.Ordinal) && r.EndsWith(" has no source (stage=fs,handle=" + handle + ",cbufSlot=" + slots + ")", StringComparison.Ordinal),
+                        "type-1 UBO handle, " + what + ": MISSING_FACT with the packed coordinates as they came: " + r);
+                }
+                // 解析口：取到事实后编成 uboSlot / uboOffset（贴图）+ UboSamplerSlot / UboSamplerOffset（采样器），不填 slot / samp_slot / constSampler
+                DirectStage fsStageU = progU.StageOf("fs");
+                foreach (var (what, tex, samp, uboT, offT, uboS, offS) in new[] {
+                    ("device handle 0x10018004", 4, 6, 12, 16, 13, 24),
+                    ("device handle 0x10030000", 0, 12, 12, 0, 13, 48) })
+                {
+                    string r = Resolve3(faU, fsStageU, "fs", ShaderStage.Fragment, Sep(tex, samp), SlotsU(15, 16), 1, out DirectBinding b);
+                    Check(r == "bound" && b.Slot == -1 && b.UboSlot == uboT && b.UboOffset == offT && b.UboSamplerSlot == uboS && b.UboSamplerOffset == offS &&
+                          b.SamplerSlot == -1 && b.ConstSampler == -1,
+                        "type-1 UBO " + what + ": " + r + " ubo=" + b.UboSlot + "/" + b.UboOffset + " samp=" + b.UboSamplerSlot + "/" + b.UboSamplerOffset);
+                }
+                string arrU = Resolve3(faU, fsStageU, "fs", ShaderStage.Fragment, Sep(0, 0), SlotsU(15, 16), 2, out DirectBinding bArrU);
+                Check(arrU.StartsWith("UNSUPPORTED_PROGRAM fs: texture handle from cbuf slot 1114127 is not implemented (separate sampler array)", StringComparison.Ordinal) &&
+                      bArrU.UboSlot == -1 && bArrU.UboSamplerSlot == -1,
+                    "a type-1 UBO handle array is rejected by name and binds nothing: " + arrU);
+                // 真实翻译器：LDC c15[0x10] 取贴图字、LDC c16[0x18] 取采样器字、LOP.OR 拼成句柄、TEX.B 取样；结果里贴图绑定写 uboHandle + pair 与 sampler{source:ubo}
+                {
+                    byte[] shaderU = Guest(true, new[] { Fadd32i(2, 0.5f), Fadd32i(3, 0.5f), Ldc(6, 0x10, 15), Ldc(7, 0x18, 16), LopOr(4, 6, 7), TexBindless2D(0, 2, 4) });
+                    try
+                    {
+                        using JsonDocument r = ParseResult(DirectShaderCompiler.Compile(RequestJson(profile, "graphics", 1, 1, "sep-ubo-real", vs, shaderU,
+                            textureFacts: factsU, fsCbUse: (1u << 15) | (1u << 16))));
+                        JsonElement b = r.RootElement.GetProperty("content").GetProperty("bindings").EnumerateArray().Single(x => x.GetProperty("kind").GetString() == "texture");
+                        string Word(JsonElement w) => w.GetProperty("slot").GetInt32() + "/" + w.GetProperty("offset").GetInt32() + "+" +
+                            w.GetProperty("pair").GetProperty("slot").GetInt32() + "/" + w.GetProperty("pair").GetProperty("offset").GetInt32() + "/" +
+                            w.GetProperty("pair").GetProperty("sid").GetBoolean();
+                        string got = Word(b.GetProperty("uboHandle")) + " " + b.GetProperty("sampler").GetProperty("source").GetString() + " " + Word(b.GetProperty("sampler").GetProperty("handle")) +
+                            " " + string.Join(",", new[] { "slot", "samp_slot", "constSampler", "uboSlot", "uboOffset" }.Where(f => b.TryGetProperty(f, out _)));
+                        Check(got == "12/16+13/24/False ubo 12/16+13/24/False ", "real translator: a type-1 handle from c15 / c16 emits uboHandle + pair and a ubo sampler on the same pair: " + got);
+                    }
+                    catch (DirectCompileException error) { Check(false, "real translator: a type-1 UBO handle must compile: " + error.Code + " " + error.Message); }
                 }
             }
         }

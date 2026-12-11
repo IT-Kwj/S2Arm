@@ -8,7 +8,7 @@
 //   ② GPU 忙（在途计数直接置 1 模拟，同 t_nvn_cut_busy）：不拆遍，分段计数 +0，渲染编码器 1 个；读回同样全 0.5
 // 第 9 笔不存在，所以 ① 只有一个够数的切段点，结果与 GPU 跑多快无关。
 // 反证：去掉 nvn_be_exec 里 OP_DRAW 前的 sub_cut_pass() → ① 红（提交 0 次、编码器 1 个），② 照绿
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr,"SETUP FAIL %s:%d %s\n",__FILE__,__LINE__,#c); exit(2); } } while (0)

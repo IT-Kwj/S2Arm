@@ -7,7 +7,7 @@
 //   ④ 手机上存着旧版本写的「gpu: ?」戳（12-02 玩家诊断 7 次因此整档删）：另起子进程开归档 → k1 还在、认得 k1、戳里 GPU 改写成本机名字
 //   ⑤ 随包管线按系统大版本分目录（par_bundle_dir）：有 pipelines.ios27 → iOS 27 用它；iOS 26 没有自己那份 → 用 pipelines/（老包形态）；
 //     只有单个 pipelines/ 的老包 → iOS 27 也用它；pipelines.ios27 是文件不是目录 → 不认
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <spawn.h>
 #include <sys/wait.h>
 extern char **environ;

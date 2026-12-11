@@ -140,6 +140,8 @@ namespace S2A.Services
         //   游戏又收回原来的样式就换回去。跟 FollowSupportedPlayers 同一个 250 ms 节拍，只读游戏的声明、不改它
         private static ControllerType _styleBefore = ControllerType.None;
         private static PlayerIndex _playerBefore;
+        // 离开掌机格只因为切到主机档（游戏的声明仍收掌机，D-ZT6J）：切回掌机档就退回掌机格（真机上 Joy-Con 插回主机即回掌机格），不套 D-JQGC「现在的样式还收着就留下」
+        private static bool _leftHandheldForDock;
         private static bool Accepts(Switch device, ControllerType styles, ControllerType type) =>
             type == ControllerType.Handheld ? (styles & type) != 0 && !device.System.State.DockedMode
             : device.Hid.Npads.StyleSupported(type, styles) || (type == ControllerType.ProController && (styles & ControllerType.JoyconPair) != 0)
@@ -244,10 +246,10 @@ namespace S2A.Services
             //   「也收掌机」、现在的样式仍收着，就不退回掌机格——退回去游戏看到的是插在主机上的 Joy-Con，体感关掉；真机上拆下来的 Joy-Con 也不会自己插回去。
             //   现在的样式不收了才退回；原来是 Pro 等外接样式的（#359）照旧换回
             if (_styleBefore != ControllerType.None && _type != _styleBefore && Accepts(device, styles, _styleBefore)
-                && (_styleBefore != ControllerType.Handheld || !Accepts(device, styles, _type)))
+                && (_styleBefore != ControllerType.Handheld || _leftHandheldForDock || !Accepts(device, styles, _type)))
             {
                 Console.Error.WriteLine($"S2A 虚拟手柄：游戏又收 {_styleBefore}，换回去");
-                ControllerType back = _styleBefore; _styleBefore = ControllerType.None;
+                ControllerType back = _styleBefore; _styleBefore = ControllerType.None; _leftHandheldForDock = false;
                 SetPrimary(device, _playerBefore, back);
                 return;
             }
@@ -261,8 +263,10 @@ namespace S2A.Services
                 : (styles & ControllerType.JoyconLeft) != 0 ? (PlayerIndex.Player1, ControllerType.JoyconLeft)
                 : (PlayerIndex.Unknown, ControllerType.None);
             if (pick.type == ControllerType.None) return;   // 只收精灵球之类的：没有能扮的，不动
-            if (_styleBefore == ControllerType.None) { _styleBefore = _type; _playerBefore = _player; }
-            Console.Error.WriteLine($"S2A 虚拟手柄：游戏只收 {styles}，不收 {_type}，改成 {pick.player} 的 {pick.type}");
+            bool dockOnly = _type == ControllerType.Handheld && (styles & ControllerType.Handheld) != 0;   // 游戏收掌机，只是主机档用不了掌机格
+            if (_styleBefore == ControllerType.None) { _styleBefore = _type; _playerBefore = _player; _leftHandheldForDock = dockOnly; }
+            Console.Error.WriteLine(dockOnly ? $"S2A 虚拟手柄：主机档用不了掌机格（游戏收 {styles}），改成 {pick.player} 的 {pick.type}；切回掌机档再退回掌机格"
+                                             : $"S2A 虚拟手柄：游戏只收 {styles}，不收 {_type}，改成 {pick.player} 的 {pick.type}");
             SetPrimary(device, pick.player, pick.type);
         }
 
@@ -489,7 +493,7 @@ namespace S2A.Services
             _second = PlayerIndex.Unknown;
             _lastSticks = default;
             _movedOffHandheld = false;   // 审计 P1-94：上一局「挪出掌机格」不带进下一局（同进程重启）
-            _styleBefore = ControllerType.None;   // 同上：上一局「按样式换过」不带进下一局
+            _styleBefore = ControllerType.None; _leftHandheldForDock = false;   // 同上：上一局「按样式换过」不带进下一局
             _joyconBefore = ControllerType.None;   // 同上：上一局「按单只 Joy-Con 换过」不带进下一局
             } finally { Monitor.Exit(_followSync); }
         }

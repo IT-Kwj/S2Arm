@@ -7,7 +7,7 @@
 //   ④ 放行后下一帧：解析出完整程序、不再待定；每个着色器只构建一次（后台那次的结果进缓存，不在提交线程重编）。
 //   反证：shader_load_submit 里 bound 恒为 -1（退回改前：提交线程上当场构建、无上限等）→ ① 等满 30 s 红，② ③ 跟着红
 //   （S2Arm 12-08 iPhone 实机冷缓存空库局：真绘制首遇的着色器在提交线程上现编 MSL，第 303 帧一笔等了约 30 s，看门狗报停）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned failures, checks;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FAIL setup %s:%d: %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)

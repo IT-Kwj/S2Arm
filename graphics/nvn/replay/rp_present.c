@@ -492,6 +492,10 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
                     snprintf(b, sizeof b, "取视图备忘：每帧命中 %.0f、未中 %.0f；作废原因每帧 登记 %.0f 序号 %.0f 放存储等 %.0f 钉轮 %.0f，窗口外 %.0f", (double)(vh - vh0) / f, (double)(vm - vm0) / f,
                              (double)(w[0] - w0[0]) / f, (double)(w[1] - w0[1]) / f, (double)(w[2] - w0[2]) / f, (double)(w[3] - w0[3]) / f, (double)(w[4] - w0[4]) / f); memcpy(w0, w, sizeof w0); nvn_plat_log(NVN_PLAT_LOG_INFO, "present", b); }
                   vh0 = vh; vm0 = vm; }
+                // 窄作废（nvk_view_reuse）真机读数：沿用命中（1 档）、按原路再取一遍比对（2 档）与其中不一致的次数（视图与采样器合计，累计）。原先只有单测读得到，真机局证不了比对档真跑过
+                { extern void rp_view_reuse_stats(uint64_t w[3]); static uint64_t r0[3]; uint64_t r[3]; rp_view_reuse_stats(r);
+                  if (memcmp(r, r0, sizeof r)) { snprintf(b, sizeof b, "取视图 / 采样器窄作废：累计沿用 %llu、比对 %llu、不一致 %llu", (unsigned long long)r[0], (unsigned long long)r[1], (unsigned long long)r[2]);
+                    nvn_plat_log(r[2] ? NVN_PLAT_LOG_RED : NVN_PLAT_LOG_INFO, "present", b); memcpy(r0, r, sizeof r0); } }
                 { char ops[420]; rp_exec_dump_ops(ops, sizeof ops); char lb[1200];
                   snprintf(lb, sizeof lb, "分时（其余命令里最费时的）：%s；派发 %.1f 次共 %.1f 毫秒（取程序 %.1f、取资源 %.1f、间接携程 %.1f、收通道 %.1f、取管线与绑定与交后端 %.1f；每次扫 %.1f 项）、换目标 %.1f 次（其中收通道共 %.1f 毫秒）、收通道 %.1f 次",
                            ops[0] ? ops : "（开关 nvk_exec_tm 关着）", (double)pf[RP_PERF_DISP_N] / f, (double)pf[RP_PERF_DISP_TOT_NS] / 1e6 / fs, (double)pf[RP_PERF_DISP_SHADER_NS] / 1e6 / fs, (double)pf[RP_PERF_DISP_RESOLVE_NS] / 1e6 / fs, (double)pf[RP_PERF_DISP_IND_NS] / 1e6 / fs, (double)pf[RP_PERF_DISP_FLUSH_NS] / 1e6 / fs, (double)pf[RP_PERF_DISP_BIND_NS] / 1e6 / fs,

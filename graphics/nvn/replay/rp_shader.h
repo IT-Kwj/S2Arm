@@ -115,6 +115,14 @@ int rp_shader_peek_fetch(const struct rp_state *S, const struct rp_shader_req *q
 void rp_shader_peek_fetch_stats(uint64_t *got, uint64_t *miss, uint64_t *full);   // 读数：后台取到 / 取不到 / 队列满没交的次数（累计）
 // 取当前回放状态下计算阶段（NVN 阶段 5）绑着的程序。返回值同上。
 int rp_shader_resolve_compute(const struct rp_prog **out);
+// 张量核超分网络顶替（rp_tensor.inc）的两件来源侧零件，都不现编、不装着色器、不建管线（安卓实现在 nvk_shader.c；回放核心按弱符号调，缺实现 = 不顶替）：
+//   rp_shader_cs_tensor：计算阶段键 key 的源快照（游戏原始代码区）按 tensor_rules.h 的 s2a_tensor_classify 认，cls = {HMMA, 带符号平方, sRGB 门限} 条数。
+//     1 = 有完整的 NVN2 源快照、cls 已填（cls[0] = 0 即不是网络）；0 = 没有源快照 / 不是 NVN2 程序。线程：[提交]
+//   rp_shader_reflect_compute：当前回放状态下计算阶段程序的绑定反射。程序已在来源缓存里就给它；否则只从在手的结果字节（离线库 → 跨局缓存 → 出包预编库）解析绑定；
+//     出包预编库只取绑定表，不核存储窗口变体 / SPIR-V 能力 / 计算共享内存上限这些执行闸（这份程序不会被执行）。
+//     0 = 得到（*out 只有 ent[0] / nent[0] / dtt / dcls / difmt / usrc 可用，sh[0] 可能为空，到 rp_shader_reset 前有效）；-1 = 在手的来源里没有（不现编）。线程：[提交]
+int rp_shader_cs_tensor(const uint8_t key[8], unsigned cls[3]);
+int rp_shader_reflect_compute(const struct rp_prog **out);
 uint64_t rp_shader_compile_ns(void);   // 现场编译墙钟合计（纳秒，进程累计），长帧行「现编毫秒」
 uint64_t rp_shader_compiled_programs(void);   // 前台解析取得的设备现编程序；每份程序一笔
 struct rp_shader_live_compile_stats {
@@ -142,5 +150,7 @@ int  rp_shader_prog_borrowed(void);   // 当前未归还的借用数（静默 / 
 //   1 = 已标记，值得重取；0 = 不是出库版（没有可退的替代，照旧具名跳过）。线程：[提交]。
 int rp_shader_lib_reject(const struct rp_prog *p);
 void rp_shader_reset(void);     // 会话收尾：放掉全部着色器
+// 事实复用（#1187）别名表与变体表的项数之和：rp_shader_reset 之后必须为 0（单测据此判清空，不靠悬空别名解引用的未定义行为）
+unsigned rp_shader_fact_entries(void);
 // 游戏常量缓冲里的贴图句柄指向没登记的号、按默认描述符给了编译事实的次数（信息计数，不是未接；会话收尾清零）。#1594 片 4
 uint64_t rp_shader_ubo_default_fact_count(void);

@@ -89,6 +89,7 @@ rin 'echo r3 > romfs/h'; b=$(cur); o=$(FAKE_FAIL=split S 2>&1); r=$?
 # 10-26 空洞骑士：只给直连用的直连抽取抽不出 → 退出 3（refresh 据此只出通用包），红行「直连库失败：」带切分器的原因
 ck "直连抽取失败 → 照常提交（11-05 运行时现编兜底）：退出 0（rc=${r}）、现行换新、extract/direct_gap.txt 带原因、【黄】抽取缺口、日志副本在 .failed/（$(echo "$o" | grep -a 抽取缺口 | cut -c1-90)）" '[ $r = 0 ] && [ "$(cur)" != "$b" ] && grep -q "直连库失败：直连抽取失败（Data/x: Unity serialized fi" "$(cur)/extract/direct_gap.txt" && [[ "$o" == *"【黄】acnh 抽取缺口：直连库失败：直连抽取失败"* ]] && [ -f $T/roots/.failed/acnh_extract.log ]'
 ck "直连抽取失败：degrade.extract.tsv 记 offline_zero 1、带玩家提示（实得 $(grep -v '^#' $(cur)/degrade.extract.tsv 2> /dev/null | cut -f1-4 | tr '\n\t' '; ' | cut -c1-80)）" '[ "$(grep -v "^#" $(cur)/degrade.extract.tsv | cut -f2,3 | tr "\n\t" "; ")" = "offline_zero 1;" ] && grep -q "第一次进新场景会卡一下" $(cur)/degrade.extract.tsv'
+ck "12-10 直连抽取进程出错（extract.py 退 4）→ 另留 extract/direct_gap.tool 标记（安卓直连库阶段据此报红）" '[ -e "$(cur)/extract/direct_gap.tool" ]'
 rin 'echo r3b > romfs/h2'; b=$(cur); o=$(FAKE_FAIL=s2x S 2>&1); r=$?   # 上一条照常提交了：换输入让这条真去重抽
 c=$(cur)
 ck "S2Arm 抽取失败 → 降级继续（v0.3.1）：退出 0（rc=${r}）、现行换新、extract/s2x/rows.tsv 只有表头、extract.log 有🟡" '[ $r = 0 ] && [ "$c" != "$b" ] && [ "$(grep -cv "^#" $c/extract/s2x/rows.tsv)" = 0 ] && grep -q "🟡 S2Arm 抽取没跑成" $c/extract.log'
@@ -96,6 +97,7 @@ ck "S2Arm 抽取失败：degrade.extract.tsv 记 partial 1 + s2x_failed 1，原�
 # 10-29 神之天平 外传：运行时 GLSLC 款两边都抽到 0 支 → 与直连抽取失败同一口径（退 3、红行写缺口类别、通用照出），不再一路出库到「一个键都没出」整包停住
 rin 'rm -f romfs/x.pak'; b=$(cur); h0=$(grep -c ^host $T/calls); o=$(FAKE_FAIL=zero S 2>&1); r=$?
 ck "两边抽取 0 支 → 照常提交：退出 0（rc=${r}）、现行换新、direct_gap.txt 写「直连抽取 0 支着色器」带切分器红行（$(cat "$(cur)/extract/direct_gap.txt" 2> /dev/null | cut -c1-120)）" '[ $r = 0 ] && [ "$(cur)" != "$b" ] && grep -q "直连库失败：直连抽取 0 支着色器（缺口：" "$(cur)/extract/direct_gap.txt" && [[ "$o" == *"【黄】acnh 抽取缺口：直连库失败：直连抽取 0 支着色器"* ]]'
+ck "12-10 两边抽取 0 支是合法缺口 → 不留 direct_gap.tool" '[ ! -e "$(cur)/extract/direct_gap.tool" ]'
 ck "没有 .pak、不需要离线编（--need no）→ 不编宿主、shader_split 不带 DM_GLSLC_CAPTURE（编宿主 $h0 → $(grep -c ^host $T/calls) 次、$(grep ^splitcap $T/calls | tail -1)）" '[ "$(grep -c ^host $T/calls)" = "$h0" ] && [ "$(grep ^splitcap $T/calls | tail -1)" = "splitcap -" ]'
 rin 'echo r4 > romfs/i'; o=$(FAKE_GLSLC=1 S 2>&1); r=$?; c=$(cur)
 ck "要离线编 → 先编宿主、glslc_offline 拿到 J（与 S2Arm 抽取并行时分到 6 − 3 = 3）与产物根、shader_split 拿到 DM_GLSLC_CAPTURE=extract/glslc_capture（rc=${r}，$(grep ^splitcap $T/calls | tail -1)；输出末尾 $(printf '%s' "$o" | tail -2 | tr '\n' ' ' | cut -c1-200)）" '[ $r = 0 ] && [ "$(grep -c ^host $T/calls)" = $((h0 + 1)) ] && grep "^glslc" $T/calls | tail -1 | grep -q "^glslc 3 " && grep ^splitcap $T/calls | tail -1 | grep -q "/extract/glslc_capture$" && [ -f $c/extract/glslc_capture/glslc_0.glslc ]'

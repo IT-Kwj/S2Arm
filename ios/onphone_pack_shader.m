@@ -53,6 +53,23 @@ static id<MTLDevice> get_device(void) {
     return dev;
 }
 
+// 编译约定（12-10）：同 Mac 出包的 iOS 链（dsh Build.cs IosMetal：-mios-version-min=18.0 即 Metal 3.2、-fmetal-math-mode=relaxed、-fpreserve-invariance），
+//   出包编库、试编、后台编基础管线的顶点 / 片元库都用它（归档按函数查，库与管线两边编法要一样）。原先 [MTLCompileOptions new]：语言版本取系统最新
+//   （iOS 27 = Metal 4.1）、快速数学（编译器可认定没有 NaN / Inf，删掉翻译出的 isnan 选择）、不保 [[invariant]]——与 Mac 出的库语义不同；
+//   且 4.1 的标准库纹理模板实例化慢约一倍：手机出包的真实批源码 12 批，Mac 上编 10.9 → 5.6 秒（段 7 编库几乎全是编译服务算力，路数已满）
+static MTLCompileOptions *pack_msl_opts(void) {
+    MTLCompileOptions *o = [MTLCompileOptions new];
+    o.preserveInvariance = YES;
+    if (@available(macOS 15.0, iOS 18.0, *)) { o.languageVersion = MTLLanguageVersion3_2; o.mathMode = MTLMathModeRelaxed; }
+    else {   // 18 以前：系统最新就是 3.1，不另设
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        o.fastMathEnabled = NO;   // 18 以前没有 mathMode：关快速数学是最接近 relaxed 的一档（保 NaN / Inf）
+#pragma clang diagnostic pop
+    }
+    return o;
+}
+
 // ---- 读回抽验计数器 ----
 static _Atomic(size_t) g_rb_idx;    // 当前批已编库序号（0 起）
 static _Atomic(size_t) g_rb_total;  // 本批总键数（由外部 s2a_onphone_shader_batch_begin 设）
@@ -67,7 +84,7 @@ int s2a_dsh_check(const char *probe_out) {
     id<MTLDevice> dev = get_device();
     if (!dev) { SLOG_ERR("s2a_dsh_check: 无 Metal 设备"); return 0; }
     // 用空源码编一个最小库，只为拿到实例检查方法
-    MTLCompileOptions *o = [MTLCompileOptions new];
+    MTLCompileOptions *o = pack_msl_opts();
     NSError *e = nil;
     id<MTLLibrary> lib = [dev newLibraryWithSource:
         @"#include <metal_stdlib>\nusing namespace metal;\nkernel void _s2a_probe(uint i [[thread_position_in_grid]]) {}"
@@ -149,7 +166,7 @@ int s2a_metal_compile_impl(const char *msl, size_t msl_len,
     }
     NSString *src = [[NSString alloc] initWithBytes:msl length:msl_len
                                            encoding:NSUTF8StringEncoding];
-    MTLCompileOptions *o = [MTLCompileOptions new];
+    MTLCompileOptions *o = pack_msl_opts();
     NSError *e = nil;
     id<MTLLibrary> lib = [dev newLibraryWithSource:src options:o error:&e];
     if (!lib) {
@@ -229,9 +246,11 @@ static NSData *lzfse_compress(NSData *src) {
 @end
 static S2ABpLane *g_lane0;   // 出包里逐对调（s2a_onphone_build_base_pipeline，调用串行）与预热对用的那一路
 
-// 顶点库缓存（12-09）：原先每对都从源码现编顶点库，同一支顶点配多少个片元就编多少遍；按源码 sha256 留至多 VS_CACHE_MAX 份，满了清空重来
-//   （库可跨 MTL4Compiler 复用、归档只收管线二进制）。各路共用，锁只护字典，编译在锁外（两路同时缺同一份各编各的，后到的覆盖，结果相同）
-#define VS_CACHE_MAX 256
+// 顶点库缓存（12-09）：原先每对都从源码现编顶点库，同一支顶点配多少个片元就编多少遍；按源码 sha256 缓存（库可跨 MTL4Compiler 复用、归档只收管线二进制）。
+//   12-10 起按最近使用淘汰（LRU），总量按源码字节计、上限 S2A_BG_VS_CACHE_BYTES（缺省 256 MB；一段批库源码约 0.5 MB，载入后常驻约 0.54 MB，Mac 实测 32 段）。
+//   原先满 256 份整个清空：清单按片元段排、段内顶点段来回切，顶点段多于 256 时反复重编（按材质配对的 1.8 万对模拟要编 5050 次，放得下全部 352 段时 352 次）。
+//   片元库不用 LRU：清单片元段在外层（shader_build.py 排序），一段在一路里是连着的，单槽就是每段编一次；反过来顶点在外层，片元有两三千段、放不下，要重编上万次。
+//   各路共用，锁只护字典，编译在锁外（两路同时缺同一份各编各的，后到的覆盖，结果相同）
 // 逐对分步计时（12-10：拆「每对 0.5 秒」花在哪）：顶点库编 / 片元库编 / 建管线 / 归档（落盘 + lzfse + 写）各自累计微秒与次数，各路共用、原子累加；
 //   bg_run 开头清零，bg_stats.json 的 step 记下（微秒）。只计成功走完的那一步
 enum { ST_VS, ST_FS, ST_PSO, ST_AR, ST_N };
@@ -239,9 +258,14 @@ static _Atomic uint64_t g_st_us[ST_N], g_st_n[ST_N];
 static inline uint64_t st_now(void) { return (uint64_t)(CFAbsoluteTimeGetCurrent() * 1e6); }
 static inline void st_add(int k, uint64_t t0) { atomic_fetch_add(&g_st_us[k], st_now() - t0); atomic_fetch_add(&g_st_n[k], 1); }
 static NSMutableDictionary<NSData *, id<MTLLibrary>> *g_vs_libs;
+static NSMutableArray<NSData *> *g_vs_order;   // 最近使用在尾
+static NSMutableDictionary<NSData *, NSNumber *> *g_vs_bytes; static uint64_t g_vs_total;
 static os_unfair_lock g_vs_mu = OS_UNFAIR_LOCK_INIT;
+static uint64_t vs_cache_cap(void) { const char *e = getenv("S2A_BG_VS_CACHE_BYTES"); long long v = e ? atoll(e) : 0; return v > 0 ? (uint64_t)v : 256ull << 20; }
+static void vs_init(void) { if (!g_vs_libs) { g_vs_libs = [NSMutableDictionary dictionary]; g_vs_order = [NSMutableArray array]; g_vs_bytes = [NSMutableDictionary dictionary]; g_vs_total = 0; } }   // 调用方持 g_vs_mu
+static void vs_touch(NSData *k) { [g_vs_order removeObject:k]; [g_vs_order addObject:k]; }   // 调用方持 g_vs_mu
 
-void s2a_onphone_build_base_pipeline_end(void) { g_lane0 = nil; os_unfair_lock_lock(&g_vs_mu); g_vs_libs = nil; os_unfair_lock_unlock(&g_vs_mu); }
+void s2a_onphone_build_base_pipeline_end(void) { g_lane0 = nil; os_unfair_lock_lock(&g_vs_mu); g_vs_libs = nil; g_vs_order = nil; g_vs_bytes = nil; g_vs_total = 0; os_unfair_lock_unlock(&g_vs_mu); }
 
 // 拉取式顶点 MSL 加上固定 top-level 拉取头（生成 _bp 壳的替身：这里直接以编译入口的
 // 名字重建函数，不依赖拉取库容器——MSL 里 main0/main0_d 已是翻译器出的拉取入口）
@@ -275,13 +299,14 @@ static int build_pipeline_pair(S2ABpLane *L,
         CC_SHA256(vs_msl, (CC_LONG)vs_msl_len, vsha);
         NSData *vk = [NSData dataWithBytes:vsha length:sizeof vsha];
         os_unfair_lock_lock(&g_vs_mu);
-        if (!g_vs_libs) g_vs_libs = [NSMutableDictionary dictionary];
+        vs_init();
         id<MTLLibrary> vlib = g_vs_libs[vk];
+        if (vlib) vs_touch(vk);
         os_unfair_lock_unlock(&g_vs_mu);
         if (!vlib) {
             MTL4LibraryDescriptor *vld = [MTL4LibraryDescriptor new];
             vld.source = [[NSString alloc] initWithBytes:vs_msl length:vs_msl_len encoding:NSUTF8StringEncoding];
-            vld.options = [MTLCompileOptions new];
+            vld.options = pack_msl_opts();
             vld.name = @(vs_key);
             e = nil;
             uint64_t tv = st_now();
@@ -293,9 +318,16 @@ static int build_pipeline_pair(S2ABpLane *L,
             }
             st_add(ST_VS, tv);
             os_unfair_lock_lock(&g_vs_mu);
-            if (!g_vs_libs) g_vs_libs = [NSMutableDictionary dictionary];
-            if (g_vs_libs.count >= VS_CACHE_MAX) [g_vs_libs removeAllObjects];
-            g_vs_libs[vk] = vlib;
+            vs_init();
+            if (!g_vs_libs[vk]) {
+                uint64_t cap = vs_cache_cap();
+                while (g_vs_order.count && g_vs_total + vs_msl_len > cap) {   // 先淘汰最久没用的，腾出这一份的字节
+                    NSData *old = g_vs_order.firstObject; [g_vs_order removeObjectAtIndex:0];
+                    g_vs_total -= g_vs_bytes[old].unsignedLongLongValue; [g_vs_bytes removeObjectForKey:old]; [g_vs_libs removeObjectForKey:old];
+                }
+                g_vs_bytes[vk] = @(vs_msl_len); g_vs_total += vs_msl_len;
+            }
+            g_vs_libs[vk] = vlib; vs_touch(vk);
             os_unfair_lock_unlock(&g_vs_mu);
         }
         // 片元库按源码 sha256 单槽缓存：一段批库源码被批里上百个键共用、整段几百 KB，逐对重编是同一份活；
@@ -308,7 +340,7 @@ static int build_pipeline_pair(S2ABpLane *L,
             L->fsLib = nil;
             MTL4LibraryDescriptor *fld = [MTL4LibraryDescriptor new];
             fld.source = [[NSString alloc] initWithBytes:fs_msl length:fs_msl_len encoding:NSUTF8StringEncoding];
-            fld.options = [MTLCompileOptions new];
+            fld.options = pack_msl_opts();
             fld.name = @(fs_key);
             e = nil;
             uint64_t tf = st_now();
@@ -676,13 +708,6 @@ int s2a_onphone_mem_probe(long long out[2]) {
     vm_statistics64_data_t vs; mach_msg_type_number_t m = HOST_VM_INFO64_COUNT; vm_size_t pg = 0;
     if (host_page_size(mach_host_self(), &pg) == KERN_SUCCESS && host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vs, &m) == KERN_SUCCESS)
         out[1] = (long long)((((uint64_t)vs.free_count + vs.inactive_count + vs.speculative_count + vs.purgeable_count) * (uint64_t)pg) >> 20);
-    return 0;
-}
-// 本机原生 min / max 采样归约（同 graphics/metal/gal_samp_caps.h s2a_reduce_native：系统 26 起且 Apple10 GPU，S2A_SAMP_EMU=1 强制模拟时为 0）：
-//   DshApi 每次出库开头 dlsym 取，1 → 采样模拟变体不生成足迹归约分支（宿主运行时在这种机上不给表项写归约，那段永远走不到）
-int s2a_onphone_reduce_native(void) {
-    const char *e = getenv("S2A_SAMP_EMU"); if (e && !strcmp(e, "1")) return 0;
-    if (@available(macOS 26.0, iOS 26.0, *)) { id<MTLDevice> d = MTLCreateSystemDefaultDevice(); return d && [d supportsFamily:MTLGPUFamilyApple10]; }
     return 0;
 }
 // 本机核数（路数上限）：activeProcessorCount（A19 Pro = 2 性能 + 4 能效 = 6；编译在服务进程里，能效核也分担）。Mac 替身认 S2A_E2E_CORES 模拟手机

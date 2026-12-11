@@ -56,6 +56,7 @@ public class MainActivity extends Activity
     private LegacyTextInput legacyTextInput;
     private DguardNotice dguardNotice;
     private FrameRateOverlay frameRate;
+    private FrameLayout.LayoutParams fpsLayout;   // 位置取偏好 display/fps_pos（#2993），边距随系统栏 / 刘海
     private TextView games;
     private boolean gameMode;
     // Accessed only on the Activity main thread. A recreated Activity shares the process observation.
@@ -90,7 +91,7 @@ public class MainActivity extends Activity
     private static final String VULKAN_DIRECT_EXTRA = "s2arm.experimental_vulkan_direct";
     /** Extras a running Activity handles in onNewIntent (requestOrientation / requestDebugLifecycle / updateFrameRate). */
     private static final java.util.Set<String> CONTROL_EXTRAS = new java.util.HashSet<>(java.util.Arrays.asList(
-        "s2arm.finish", "s2arm.fps", "s2arm.orientation", "s2arm.panel", "s2arm.touchpad", "s2arm.touchlog", "s2arm.gamemap",
+        "s2arm.finish", "s2arm.fps", "s2arm.fps_pos", "s2arm.orientation", "s2arm.panel", "s2arm.touchpad", "s2arm.touchlog", "s2arm.gamemap",
         DebugEnvironment.EXTRA, "s2arm.experimental_touch", "s2arm.release_stall_ms", "s2arm.stop_stall_ms", "s2arm.request_stop",
         GameActivity.ICON_RESUME_EXTRA));
     /** NativeBridge.load succeeded; otherwise the Activity only shows why, and nothing native runs. */
@@ -125,6 +126,14 @@ public class MainActivity extends Activity
     // 存档不能原子提交的提示（与 iOS dprompt 每秒轮询同一判定，文案 R.string.save_atomic_notice 口径同 S2A_DPROMPT_SAVE_ATOMIC_*，跟界面语言；
     // spec 检查只认共用头里的宏，安卓的展示件是 Toast 不是提示条）
     private final android.os.Handler saveAtomicProbe = new android.os.Handler(android.os.Looper.getMainLooper());
+    // 开局「正在准备图形」提示（P1，同 Peanuts 的 Preparing graphics）：复用已有的 warmProgress 进度，只在这局
+    //   预热清单没编完 / 首遇还在后台编时显示，编完自动消失（局内菜单里那行是同一份数据）。
+    private TextView warmNotice;
+    private FrameLayout.LayoutParams warmLayout;
+    private final android.os.Handler warmProbe = new android.os.Handler(android.os.Looper.getMainLooper());
+    private int warmTicks;
+    private long warmStartedAt;
+    private boolean warmSeen;
     private final Runnable saveAtomicSample = new Runnable() {
         @Override public void run() {
             if (!gameMode || gameStopping || !runtimeLoaded) return;
@@ -272,7 +281,7 @@ public class MainActivity extends Activity
         if (!debugPanel) panel.setVisibility(android.view.View.GONE);
         // Views whose layout, touch or timer paths call native code (TouchPadView: onSizeChanged -> relayout ->
         // touchViewportRevoke; FrameRateOverlay: gamePresentCount) exist only when the library is loaded.
-        FrameLayout.LayoutParams fpsLayout = new FrameLayout.LayoutParams(
+        fpsLayout = new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
             android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL);
         if (runtimeLoaded) {
@@ -326,6 +335,17 @@ public class MainActivity extends Activity
             loadPage = buildLoadPage(getIntent().getStringExtra(GameActivity.NAME_EXTRA));
             root.addView(loadPage, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+            warmNotice = new TextView(this);
+            warmNotice.setTextColor(0xFFFFFFFF); warmNotice.setTextSize(12);
+            warmNotice.setBackgroundColor(0x99000000);
+            final int warmPad = Math.round(8 * getResources().getDisplayMetrics().density);   // 不另开花括号块：app_ui_wiring_test 按 gameMode 分支里不出现右花括号来核加载页接线
+            warmNotice.setPadding(warmPad * 2, warmPad, warmPad * 2, warmPad);
+            warmNotice.setVisibility(android.view.View.GONE);
+            warmLayout = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL);
+            warmLayout.topMargin = Math.round(8 * getResources().getDisplayMetrics().density);
+            root.addView(warmNotice, warmLayout);
             panel.bringToFront();
         }
         root.setOnApplyWindowInsetsListener((view, insets) -> {
@@ -335,8 +355,9 @@ public class MainActivity extends Activity
             panel.setPadding(pad + windowInsets[0], pad + windowInsets[1], pad + windowInsets[2], pad);
             if (touchPad != null) touchPad.setInsets(windowInsets[0], windowInsets[1], windowInsets[2], windowInsets[3]);
             if (ingameButtons != null) ingameButtons.setInsets(windowInsets[0], windowInsets[1]);
-            fpsLayout.topMargin = windowInsets[1];
-            if (frameRate != null) frameRate.setLayoutParams(fpsLayout);
+            if (warmLayout != null) warmLayout.topMargin = windowInsets[1] + Math.round(8 * getResources().getDisplayMetrics().density);
+            if (warmNotice != null) warmNotice.setLayoutParams(warmLayout);
+            placeFrameRate();
             publishSurface();   // insets are part of the window state the renderer sees
             return insets;
         });
@@ -701,12 +722,43 @@ public class MainActivity extends Activity
             saveAtomicProbe.postDelayed(saveAtomicSample, 1000);   // 存档原子提交判定（共用 direct_prompt.c）
             panel.setVisibility(android.view.View.GONE);
             if (loadPage != null) loadPage.setVisibility(android.view.View.GONE);   // 起局已受理：收起加载页，接着出游戏画面
+            startWarmNotice();
         } catch (java.io.IOException | RuntimeException | LinkageError error) {
             Log.e("S2Arm", "Game startup failed", error);
             showFailure(PlayerError.text(this, R.string.player_err_start, error), "Startup failed: " + error);
             stopGame("game startup failed", false);
         }
     }
+
+    /** 开局预热提示：由已有的 warmProgress + WarmLine 出文本；编完（行变 null）自动收起，最长 3 分钟。 */
+    private void startWarmNotice() {
+        if (warmNotice == null) return;
+        warmTicks = 0;
+        warmSeen = false;
+        warmStartedAt = android.os.SystemClock.elapsedRealtime();
+        warmProbe.removeCallbacksAndMessages(null);
+        warmProbe.post(warmTick);
+    }
+
+    private final Runnable warmTick = new Runnable() {
+        @Override public void run() {
+            if (warmNotice == null || isFinishing() || isDestroyed()) return;
+            long[] p = null;
+            try { p = NativeBridge.warmProgress(); } catch (UnsatisfiedLinkError | RuntimeException ignored) { }
+            String line = WarmLine.line(p, getString(R.string.warm_progress), getString(R.string.warm_title),
+                getString(R.string.warm_eta_seconds), getString(R.string.warm_eta_minutes), getString(R.string.warm_first));
+            long alive = android.os.SystemClock.elapsedRealtime() - warmStartedAt;
+            if (line != null) {
+                warmSeen = true;
+                warmTicks++;
+                warmNotice.setText(line);
+                warmNotice.setVisibility(android.view.View.VISIBLE);
+            }
+            boolean more = line != null ? warmTicks < 180 : (!warmSeen && alive < 30_000);
+            if (more) warmProbe.postDelayed(this, 1000);
+            else { warmNotice.setVisibility(android.view.View.GONE); warmProbe.removeCallbacks(this); }
+        }
+    };
 
     /** 游戏局的加载页（同 iOS ios/loadpage.m 之后启动的样子）：黑底居中，游戏名 + 转圈 + 「正在启动…」；名字没带来就只有后两样。 */
     private LinearLayout buildLoadPage(String name) {
@@ -1080,7 +1132,25 @@ public class MainActivity extends Activity
             if ("on".equals(value) || "off".equals(value))
                 prefs.edit().putBoolean("fps", "on".equals(value)).apply();
         }
+        if (intent != null && intent.hasExtra("s2arm.fps_pos")) {   // 0 上中 / 1 左上 / 2 右上 / 3 左下 / 4 右下，同库页位置下拉
+            String value = intent.getStringExtra("s2arm.fps_pos");
+            if (value != null && value.matches("[0-4]")) prefs.edit().putInt("fps_pos", Integer.parseInt(value)).apply();
+        }
         frameRate.setEnabledForGame(gameMode && prefs.getBoolean("fps", false));
+        placeFrameRate();
+    }
+
+    // FPS 浮层停靠（#2993）：上中 / 四角，偏好 display/fps_pos；只让开系统栏 / 刘海所在那两边
+    private void placeFrameRate() {
+        if (fpsLayout == null) return;
+        int pos = PerfBrief.position(getSharedPreferences("display", MODE_PRIVATE).getInt("fps_pos", PerfBrief.POS_TOP));
+        fpsLayout.gravity = FrameRateOverlay.gravity(pos);
+        boolean bottom = PerfBrief.atBottom(pos);
+        fpsLayout.topMargin = bottom ? 0 : windowInsets[1];
+        fpsLayout.bottomMargin = bottom ? windowInsets[3] : 0;
+        fpsLayout.leftMargin = pos == PerfBrief.POS_TOP_START || pos == PerfBrief.POS_BOTTOM_START ? windowInsets[0] : 0;
+        fpsLayout.rightMargin = pos == PerfBrief.POS_TOP_END || pos == PerfBrief.POS_BOTTOM_END ? windowInsets[2] : 0;
+        if (frameRate != null) frameRate.setLayoutParams(fpsLayout);
     }
 
     /** 安卓只走直连（与 iOS 对齐）：不给、auto、direct 都按直连（2）起。

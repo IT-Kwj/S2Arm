@@ -1,7 +1,7 @@
 // #329 第 2 类：真实 GPU 的 counts → c0 → 间接计算派发回归。
 // 直接包含生产实现以访问 dispatch / encode_args；不替换生产函数或宿主符号。
 // MSL 与反射是人工定义的输入夹具，本测试不覆盖 Maxwell → MSL 翻译。
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <sys/wait.h>
 
 enum { SIDE = 8, WORDS = 8, PAYLOAD = SIDE * SIDE * SIDE * WORDS * 4,

@@ -96,7 +96,8 @@ static partial class Metal
         // 缓存身份 = 平台 + 「D 路私有序列化」格式号（设计页 §2 / §9）：设备上的库字节与 Mac 的 xcrun 产物天然不同，换个格式号 / 平台就不许拿旧库。
         //   格式号在改编译选项（MTLCompileOptions）、改序列化路径、改读回判据、改缓存条目内容（如加 src 字段）时加一
         //   1 → 2（a3b5c987b）：Compile 新编时 src 随 lib 一起入仓（Build.cs Metal.KeepSrc），老条目整体作废，新条目一律带 src
-        const int DFormat = 2;
+        //   2 → 3（12-10）：手机回调的编译选项改成同 Mac iOS 链的约定（Metal 3.2、relaxed 数学、保 invariance，ios/onphone_pack_shader.m pack_msl_opts），旧库作废重编
+        const int DFormat = 3;
         public byte[] Ident() => SHA256.HashData(Encoding.UTF8.GetBytes($"dshb-d {DFormat}\0{RuntimeInformation.RuntimeIdentifier}\0"));
         /// <summary>缓存身份的原文（手机出包的工具身份：dmsh_chain.py tools_now 的 metal_macosx / metal_iphoneos 用这句，经 s2a_dsh_metal_ident 交给 Python）</summary>
         internal static string Desc => $"dshb-d {DFormat} / {RuntimeInformation.RuntimeIdentifier}";
@@ -140,9 +141,6 @@ static partial class Metal
     // ---- 手机模式的进程级状态 ----
     /// <summary>手机出包模式（由 InitPhone 置位）：编译路数归 PhoneLanes 控制器管（整次出库一个），Mac 那套 LiveLanes / Widen 不另放宽</summary>
     internal static bool FixedLanes;
-    /// <summary>目标机原生 min / max 采样归约（Apple10 GPU 且系统 26 起）：采样模拟变体不生成足迹归约分支（DshCompiler.FsRd redNative）。
-    /// 只有手机出包知道目标机：DshApi.BuildMain 按宿主探针 s2a_onphone_reduce_native 置位，出库完复位；Mac 出包（装到哪台机不定）始终 false</summary>
-    internal static bool RedNative;
     /// <summary>手机：Widen 不另放宽（控制器已在按余量调）</summary>
     internal sealed class NoWiden : IDisposable { public void Dispose() { } }
 

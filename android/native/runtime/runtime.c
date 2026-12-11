@@ -315,8 +315,19 @@ static int run_common(const struct s2a_android_runtime_request *r,
     // 在执行任何 SDK 指令前解析全部必需入口。DT_INIT 仍由共享 loader 按逆依赖顺序遍历。
     static const char *const sdk[] = {"_init_libc0", "nnosInitialize", "_init_libc1",
         "nninitInitializeSdkModule", "nninitStartup", "_init_libc2", "nnMain"};
-    for (size_t i = 0; i < sizeof sdk / sizeof sdk[0]; i++)
-        if (!guest_sym(sdk[i])) return failed(S2A_RUNTIME_SDK, 0, "required SDK entry missing");
+    //   缺了就点名缺哪几个；七个一个都没有＝程序不是用任天堂 SDK 编的（自制工具链移植，#2998），起局方式不同、目前不支持。
+    enum { SDK_ENTRIES = sizeof sdk / sizeof sdk[0] };
+    static char sdk_why[256];
+    size_t absent = 0, used = 0;
+    for (size_t i = 0; i < SDK_ENTRIES; i++) {
+        if (guest_sym(sdk[i])) continue;
+        int n = snprintf(sdk_why + used, sizeof sdk_why - used, "%s%s", absent++ ? ", " : "required SDK entry missing: ", sdk[i]);
+        if (n > 0) used = used + (size_t)n < sizeof sdk_why ? used + (size_t)n : sizeof sdk_why - 1;
+    }
+    if (absent == SDK_ENTRIES)
+        snprintf(sdk_why, sizeof sdk_why, "required SDK entry missing: none of the %d SDK entries exist "
+                 "(非任天堂 SDK 程序：不是用官方 SDK 编的，起局方式不同，目前不支持)", (int)SDK_ENTRIES);
+    if (absent) return failed(S2A_RUNTIME_SDK, 0, sdk_why);
     if (stop_requested()) return failed(S2A_RUNTIME_STOP, 0, "stop before services");
     struct s2a_android_services_status services = {sizeof services, S2A_ANDROID_SERVICES_ABI, r->services.session_id, 0, 0};
     // 调用 Start 前就置 attempted（main 的时机）：一旦调用过，收局就要核验 managed 清理结果（含部分成功的 Start）。

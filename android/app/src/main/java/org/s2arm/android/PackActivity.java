@@ -194,8 +194,8 @@ public final class PackActivity extends Activity {
                 PackSource.Scan scan = PackSource.scan(app.getContentResolver(), tree);
                 if (scan.games.isEmpty()) problem = getString(R.string.odpack_no_games, PackSource.shown(tree));
                 else {
-                    needKeys = scan.keys == null && PackSource.keysDoc(app) == null;
-                    space = spaceNote(app, scan.gameBytes());
+                    needKeys = scan.keys == null && PackSource.keysDoc(app) == null && !scan.onlyNup();
+                    space = spaceNote(app, scan.gameBytes(), scan.nupBytes());
                 }
             } catch (java.io.IOException e) {
                 problem = e.getMessage();
@@ -215,13 +215,14 @@ public final class PackActivity extends Activity {
     /**
      * 开工前的空间提示（#2656，只提示、不拦）：原件多大、出包期间还要多少空闲（峰值 − 原件，OnDevicePack.peakBytes）、手机现在剩多少。
      * 剩余按 App 媒体目录所在的盘量（导入目录、出包工作目录、原件都在这块内部存储上）。
+     * copyBytes：.nup 出包前要整份复制进应用私有目录（PackSource.stageNup），峰值另加这么多。
      */
-    static String spaceNote(android.content.Context c, long sourceBytes) {
+    static String spaceNote(android.content.Context c, long sourceBytes, long copyBytes) {
         java.io.File[] media = c.getExternalMediaDirs();
         java.io.File where = media.length > 0 && media[0] != null ? media[0] : c.getFilesDir();
         long free = new android.os.StatFs(where.getPath()).getAvailableBytes();
         return c.getString(R.string.odpack_space, android.text.format.Formatter.formatShortFileSize(c, sourceBytes),
-            android.text.format.Formatter.formatShortFileSize(c, OnDevicePack.peakBytes(sourceBytes) - sourceBytes),
+            android.text.format.Formatter.formatShortFileSize(c, OnDevicePack.peakBytes(sourceBytes) - sourceBytes + copyBytes),
             android.text.format.Formatter.formatShortFileSize(c, free));
     }
 

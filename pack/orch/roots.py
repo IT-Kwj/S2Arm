@@ -266,11 +266,24 @@ def volume_note(path):
         return f'卷信息读不到（{e!r}）'
 
 
+def _hardlink(source, dest):
+    """RomFS 同卷建硬链接（copy_file link_ok）→ True；建不了（跨卷、FAT 类卷）打一行黄、→ False 由调用方实拷。
+    同一份数据：不改属性（copystat / 可写位会连带改到解包目录里那份）"""
+    try:
+        lp = long_path if sys.platform == 'win32' else str   # \\?\ 前缀只给 Win32 入口；POSIX 上原样
+        os.link(lp(str(source)), lp(str(dest)))
+        return True
+    except OSError as error:
+        print(f'【黄】硬链接不可用（{error.strerror or error}）：实拷 {source.name}', file=sys.stderr)
+        return False
+
+
 def copy_file(source, dest, link_ok=False, refs=None):
     """克隆优先（Mac clonefile / Linux FICLONE / Windows ReFS 块克隆，写时复制）；都没有时实拷。
-    link_ok（#291，只给 RomFS 用：播种的 romfs/ 与各版本的镜像 romfs.std）：Windows 上同卷非 ReFS（NTFS）先建硬链接，不逐文件实拷——RomFS 按设计不可变（没有阶段原地改它，
+    link_ok（#291，只给 RomFS 用：播种的 romfs/ 与各版本的镜像 romfs.std）：没有块克隆时（Windows 同卷非 ReFS、Linux ext4 等）先建硬链接，不实拷——RomFS 按设计不可变（没有阶段原地改它，
     门禁机上还封成拒写），写单一 IMG 时边写边腾删的是产物根里的这个名字，共用解包目录里的那份数据不受影响。
-    11-13 Windows NTFS 读数：18 万个文件的 RomFS 逐个实拷播种 1042 秒，8 万个的 433 秒。建不了（跨卷、FAT 类卷）照旧实拷"""
+    11-13 Windows NTFS 读数：18 万个文件的 RomFS 逐个实拷播种 1042 秒，8 万个的 433 秒。建不了（跨卷、FAT 类卷）照旧实拷。
+    12-10 Linux（WSL ext4）一款 26 GB RomFS 的游戏：解包 / 两个版本根 / 工作根各实拷一份 romfs.std，出包要 105 GB、写满 247 GB 的盘——硬链接不再只给 Windows"""
     source, dest = Path(source), Path(dest)
     if is_link(source) or not source.is_file():
         raise UnsafeRoot(f'不复制链接/特殊文件：{source}')
@@ -293,9 +306,14 @@ def copy_file(source, dest, link_ok=False, refs=None):
             except OSError as error:
                 if error.errno not in (errno.EXDEV, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOTTY):
                     raise
-                print(f'【黄】块克隆不可用：实拷 {source.name}', file=sys.stderr)
+        if not cloned:
+            dest.unlink()   # 上面 'xb' 建的空文件：下面建硬链接 / 实拷都要目标不在
+            if link_ok and _hardlink(source, dest):
+                return
+            print(f'【黄】块克隆不可用：实拷 {source.name}', file=sys.stderr)
+            with source.open('rb') as src, dest.open('xb') as dst:
                 shutil.copyfileobj(src, dst, 1024 * 1024)
-                cloned = True
+            cloned = True
     # refs：调用方已按整棵树判过「同一 ReFS 卷」就直接给（_copy_tree）；None = 这一个文件现判（每个文件两次 realpath + 两次查卷，11-16 出包轻阶段定因）
     if not cloned and (refs_same_volume(source, dest) if refs is None else refs):
         class Params(C.Structure):
@@ -309,11 +327,8 @@ def copy_file(source, dest, link_ok=False, refs=None):
         _win_acl(dest, False)
     elif not cloned:
         if link_ok and sys.platform == 'win32':
-            try:
-                os.link(long_path(str(source)), long_path(str(dest)))
-                return   # 同一份数据：不改属性（copystat / 可写位会连带改到解包目录里那份）
-            except OSError as error:
-                print(f'【黄】硬链接不可用（{error.strerror or error}）：实拷 {source.name}', file=sys.stderr)
+            if _hardlink(source, dest):
+                return
         else:
             print(f'【黄】非 ReFS 同卷克隆：实拷 {source.name}', file=sys.stderr)
         with source.open('rb') as src, dest.open('xb') as dst:
@@ -711,7 +726,10 @@ class Roots:
             elif p.is_dir():
                 self._copy_tree(p, dest / p.name, hardlink=p.name in SHARED_TREES)
             else:
-                copy_file(p, dest / p.name, link_ok=p.name == ROMFS_IMAGE)
+                # 拥有 RomFS 的阶段（own_romfs：ROOT_OWN_ROMFS=1 开工、重放声明了 romfs 路径）会改权限 / 原地写它拿到的 RomFS：在这一处断链，
+                #   镜像 romfs.std 不给 link_ok——克隆（写时复制）或实拷成私有副本，再交给阶段；同 romfs/ 目录走 _copy_tree 不给 link_ok。
+                #   硬链接（Linux 无块克隆、Windows #291 同卷非 ReFS）只给不拥有 RomFS 的阶段：它们不改它（12-11 维护者定：拥有阶段首次改前断链）
+                copy_file(p, dest / p.name, link_ok=p.name == ROMFS_IMAGE and not own_romfs)
         if not own_romfs and (dest / 'romfs').is_dir() and not target and sealing():
             seal(dest / 'romfs')
         self._resource('--root-clone', source, dest, env=env)

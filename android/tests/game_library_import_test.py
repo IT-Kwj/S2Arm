@@ -30,8 +30,8 @@ STUBS = {
 'android/content/ClipData.java': '''package android.content; import android.net.Uri; public class ClipData {
  public static ClipData newRawUri(CharSequence label,Uri uri){throw new AssertionError("diagnostic share unexpectedly called");} }''',
 'android/content/SharedPreferences.java': '''package android.content; public interface SharedPreferences {
- boolean getBoolean(String key,boolean fallback); Editor edit();
- interface Editor { Editor putBoolean(String key,boolean value); void apply(); } }''',
+ boolean getBoolean(String key,boolean fallback); int getInt(String key,int fallback); Editor edit();
+ interface Editor { Editor putBoolean(String key,boolean value); Editor putInt(String key,int value); void apply(); } }''',
 'android/provider/OpenableColumns.java': '''package android.provider; public interface OpenableColumns { String DISPLAY_NAME="_display_name"; }''',
 'android/database/Cursor.java': '''package android.database; public interface Cursor extends AutoCloseable {
  boolean moveToNext(); String getString(int i); void close(); }''',
@@ -55,10 +55,12 @@ STUBS = {
   if(id>=100&&id<113||id>=130&&id<=133)return id==100?"PLAYER_ERR "+java.util.Arrays.toString(args):"E"+id;   // PlayerError 玩家文案（130–133：原地读取的报错）；116–118 保存诊断不许被要
   throw new AssertionError("diagnostic string unexpectedly requested");}
  private static class MemoryPreferences implements SharedPreferences {
-  private final java.util.Map<String,Boolean> values=new java.util.HashMap<>();
-  public boolean getBoolean(String key,boolean fallback){return values.getOrDefault(key,fallback);}
-  public SharedPreferences.Editor edit(){return new SharedPreferences.Editor(){private final java.util.Map<String,Boolean> staged=new java.util.HashMap<>();
+  private final java.util.Map<String,Object> values=new java.util.HashMap<>();
+  public boolean getBoolean(String key,boolean fallback){return (Boolean)values.getOrDefault(key,fallback);}
+  public int getInt(String key,int fallback){return (Integer)values.getOrDefault(key,fallback);}
+  public SharedPreferences.Editor edit(){return new SharedPreferences.Editor(){private final java.util.Map<String,Object> staged=new java.util.HashMap<>();
    public SharedPreferences.Editor putBoolean(String key,boolean value){staged.put(key,value);return this;}
+   public SharedPreferences.Editor putInt(String key,int value){staged.put(key,value);return this;}
    public void apply(){values.putAll(staged);}
   };}
  } }''',
@@ -139,11 +141,17 @@ STUBS = {
 ,
 # 长按「删除游戏」的菜单与确认框（只编译：删除逻辑在 GameInstallTest.uninstallKeepsSaves 里测）
 'android/view/ViewGroup.java': '''package android.view; public class ViewGroup extends View { }''',
-'android/R.java': '''package android; public final class R { public static final class layout { public static final int simple_list_item_1=17367043; } }''',
+'android/R.java': '''package android; public final class R { public static final class layout { public static final int simple_list_item_1=17367043, simple_spinner_item=17367048, simple_spinner_dropdown_item=17367049; } }''',
 'android/widget/Toast.java': '''package android.widget; import android.content.Context; public class Toast { public static final int LENGTH_LONG=1; public static Toast makeText(Context c,CharSequence t,int d){return new Toast();} public void show(){} }''',
+'android/widget/AdapterView.java': '''package android.widget; import android.content.Context; import android.view.View; public abstract class AdapterView<T> extends android.view.ViewGroup {
+ public interface OnItemSelectedListener { void onItemSelected(AdapterView<?> parent,View view,int position,long id); void onNothingSelected(AdapterView<?> parent); }
+ public AdapterView(Context c){} }''',
+'android/widget/Spinner.java': '''package android.widget; import android.content.Context; public class Spinner extends AdapterView<ListAdapter> { private int selected; public Spinner(Context c){super(c);}
+ public void setAdapter(ListAdapter a){} public void setSelection(int p){selected=p;} public int getSelectedItemPosition(){return selected;} public void setOnItemSelectedListener(OnItemSelectedListener l){} }''',
 'android/widget/ListAdapter.java': '''package android.widget; public interface ListAdapter { }''',
 'android/widget/ArrayAdapter.java': '''package android.widget; import android.content.Context; import android.view.View; import android.view.ViewGroup;
  public class ArrayAdapter<T> implements ListAdapter { public ArrayAdapter(Context c,int res,java.util.List<T> items){}
+  public static ArrayAdapter<CharSequence> createFromResource(Context c,int array,int res){return new ArrayAdapter<CharSequence>(c,res,new java.util.ArrayList<CharSequence>());} public void setDropDownViewResource(int res){}
   public boolean areAllItemsEnabled(){return true;} public boolean isEnabled(int p){return true;} public View getView(int p,View c,ViewGroup g){return new View();} }''',
 # 首次进入游戏库的引导（Dialog + Canvas，另有 first_run_guide_test）：这里当作已看过，不弹
 'org/s2arm/android/FirstRunGuide.java': '''package org.s2arm.android; final class FirstRunGuide {
@@ -179,7 +187,7 @@ STUBS = {
   public Builder setView(android.view.View v){return this;} public Builder setPositiveButton(int id,DialogInterface.OnClickListener l){return this;} public Builder setNegativeButton(int id,DialogInterface.OnClickListener l){return this;} public Builder setNeutralButton(int id,DialogInterface.OnClickListener l){return this;}
   public AlertDialog create(){throw new AssertionError("save dialog unexpectedly called");}
   public AlertDialog show(){return new AlertDialog();} } }''',
-'org/s2arm/android/R.java': '''package org.s2arm.android; public class R { public static class string { public static final int panel_close=9001, import_game=1, fps_overlay_show=2, export_diagnostics=3, export_diagnostics_running=4, export_diagnostics_failed=5, export_diagnostics_done=6,
+'org/s2arm/android/R.java': '''package org.s2arm.android; public class R { public static class string { public static final int panel_close=9001, settings_toggle_fullscreen=9201, settings_fullscreen_patch_note=9202, import_game=1, fps_overlay_show=2, export_diagnostics=3, export_diagnostics_running=4, export_diagnostics_failed=5, export_diagnostics_done=6,
  library_delete=9101, library_delete_cancel=9102, library_delete_title=9103, library_delete_message=9104, library_delete_busy_playing=9105, library_delete_busy_import=9106, library_deleted=9107, library_delete_failed=9108, library_deleted_with_saves=9109, library_delete_saves=9110,
  library_game_starting=7, library_current_game=8, library_switch_title=9, library_switch_message=10, library_switch_confirm=11, library_switch_waiting=12, library_switch_timeout=13, library_launch_failed=14, library_switch_cancel=15, player_err_fmt=100, player_err_import=101, player_err_start=102, player_err_no_space=103, player_err_no_space_next=104, player_err_apk=105, player_err_apk_next=106, player_err_access=107, player_err_access_next=108, player_err_pack=109, player_err_pack_next=110, player_err_other=111, player_err_other_next=112, player_err_vulkan10=990, player_err_vulkan10_next=991, library_title=113, library_more=114, import_progress=115,
  save_diagnostics=116, save_diagnostics_done=117, save_diagnostics_failed=118,
@@ -197,7 +205,8 @@ STUBS = {
  library_stale_text=9202,
  import_games=204, import_refresh=205, import_how=206, import_how_title=207, import_how_text=208, import_dismiss=209, import_running=210, import_opening=211,
  import_missing_img=212, import_missing_s2arm=213, import_pair_mismatch=214, import_format_unsupported=215, import_abi_mismatch=216, import_app_too_old=217,
- import_no_space=218, import_bad_file=219, import_failed_other=220, import_pack_too_old=221, import_no_space_need=222, import_game_running=223, import_version_mismatch=224, library_image_missing_title=225, library_image_missing_text=226, library_unusable_title=227, library_unusable_app_text=228, library_unusable_broken_text=229, odpack_entry=230, odpack_beta_note=231; } }''',
+ import_no_space=218, import_bad_file=219, import_failed_other=220, import_pack_too_old=221, import_no_space_need=222, import_game_running=223, import_version_mismatch=224, library_image_missing_title=225, library_image_missing_text=226, library_unusable_title=227, library_unusable_app_text=228, library_unusable_broken_text=229, odpack_entry=230, odpack_beta_note=231, fps_overlay_position=9301; }
+ public static class array { public static final int fps_overlay_positions=9302; } }''',
 'org/s2arm/android/NativeBridge.java': '''package org.s2arm.android; final class NativeBridge {
  static final int LIBRARY_STALE=2; static int libraryState(String revisionRoot){return 0;}
  static RuntimeLibrary loaded(){throw new AssertionError("save import unexpectedly called");}
@@ -220,7 +229,10 @@ STUBS = {
 'org/s2arm/android/CommunityPatchSettings.java': '''package org.s2arm.android; final class CommunityPatchSettings {
  static String table(android.content.Context c, String t) throws java.io.IOException, BootContract.BadGame {return null;}
  static void show(android.app.Activity a, String t, CommunityPatches.Table x) {throw new AssertionError("community patches unexpectedly opened");}
- static void copyToLaunch(android.content.Context c, android.content.Intent i, String t) {} }''',
+ static void copyToLaunch(android.content.Context c, android.content.Intent i, String t) {}
+ static String caps(android.content.Context c, String t) {return null;}
+ static Boolean fullscreenChosen(android.content.Context c, String t) {return null;}
+ static void setFullscreen(android.content.Context c, String t, CommunityPatches.Table x, boolean on) {throw new AssertionError("fullscreen unexpectedly toggled");} }''',
 # 手柄钮的列表读系统输入设备表（只在真机上有）；导入用例里不该被点开
 'org/s2arm/android/ControllerList.java': '''package org.s2arm.android; final class ControllerList { static void show(android.app.Activity a) {throw new AssertionError("controller list unexpectedly opened");} }''',
 'org/s2arm/android/AndroidLdnSettings.java': '''package org.s2arm.android; final class AndroidLdnSettings { static void show(android.app.Activity a) {throw new AssertionError("LDN settings unexpectedly called");} }''',

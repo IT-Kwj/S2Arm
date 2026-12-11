@@ -10,7 +10,7 @@
 // up 模式（S2A_RES_SCALE=2，#1548：区域按游戏剪裁框去比放大后的存储，2 倍时只开到四分之一）：目标存储按游戏坐标 × 2，
 //   目标取 4096x2048（方形多通道目标放大时不放大），区域与读回都按存储像素：④ 剪裁 (16,16,32,32) → 区域 96x96；框内 (32,32)(95,95) = 128，框外 (31,31)(96,96)(4095,2047) = 64
 //   ⑤ 再剪裁 (0,900,64,64)：出了区域 → 重开 128x1928；(0,1800)(127,1927) = 128，(128,1800)(0,1799) = 64。反证：区域用游戏剪裁框（修前）→ ④ 区域 48x48、(60,60) 读回 64
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr,"SETUP FAIL %s:%d %s\n",__FILE__,__LINE__,#c); exit(2); } } while (0)

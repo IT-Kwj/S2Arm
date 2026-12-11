@@ -291,6 +291,7 @@ static int host_run(int argc, char **argv) {
     s2a_envfile_log_flush();
 #if TARGET_OS_IPHONE
     s2a_ios_load_graphics_settings();
+    { void s2a_ios_brightness_start(void); s2a_ios_brightness_start(); }   // ios/app.m：设置刚导出 S2A_BRIGHTNESS，此刻套上（#1369）
 #endif
     // 开着只改主机档渲染尺寸的社区宽屏补丁 → 主机模式（11-13 实机：宽屏补丁是给模拟器写的、只改主机档渲染宽高；掌机档下渲染目标按掌机 1280×720 分配、
     //   视口却按补丁的主机宽高算成 2064×864，每遍只画进左上一块，整局画面放大错位）。出包已把另一档补齐的自适应满屏（模式 both）不切，运行模式归玩家；

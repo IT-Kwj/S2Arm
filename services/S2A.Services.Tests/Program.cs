@@ -914,6 +914,20 @@ namespace S2A.Services.Tests
                 InputPump.SetPrimary(Host.Device, Ryujinx.HLE.HOS.Services.Hid.PlayerIndex.Handheld, Ryujinx.HLE.HOS.Services.Hid.ControllerType.Handheld);   // 还原
                 Check("掌机格被换成双 Joy-Con 后游戏又收掌机：留在双 Joy-Con；双 Joy-Con 不收了才退回掌机格",
                     "Player1 JoyconPair / Player1 JoyconPair / Handheld Handheld", $"{pair} / {stay} / {hh}");
+                // D-ZT6J：游戏收 掌机 / 双 Joy-Con，掌机档起在掌机格 → 运行中切主机档（掌机格用不了）→ Player1 双 Joy-Con → 切回掌机档 → 退回掌机格
+                //   （真机 Joy-Con 插回主机即回掌机格；改前留在双 Joy-Con，D-JQGC 那条只该管游戏声明换走的情形）
+                {
+                    var hj = Ryujinx.HLE.HOS.Services.Hid.ControllerType.Handheld | Ryujinx.HLE.HOS.Services.Hid.ControllerType.JoyconPair;
+                    Host.Device.System.State.DockedMode = false; npads.SupportedStyleSets = hj;
+                    InputPump.SetPrimary(Host.Device, Ryujinx.HLE.HOS.Services.Hid.PlayerIndex.Handheld, Ryujinx.HLE.HOS.Services.Hid.ControllerType.Handheld);
+                    Host.Device.System.State.DockedMode = true; InputPump.FollowSupportedStyles(Host.Device);
+                    string dk = $"{InputPump.Player} {InputPump.Type}";
+                    Host.Device.System.State.DockedMode = false; InputPump.FollowSupportedStyles(Host.Device);
+                    string un = $"{InputPump.Player} {InputPump.Type}";
+                    Host.Device.System.State.DockedMode = docked0; npads.SupportedStyleSets = full;
+                    InputPump.SetPrimary(Host.Device, Ryujinx.HLE.HOS.Services.Hid.PlayerIndex.Handheld, Ryujinx.HLE.HOS.Services.Hid.ControllerType.Handheld);   // 还原
+                    Check("D-ZT6J 掌机格只因切主机档离开：切回掌机档退回掌机格", "Player1 JoyconPair / Handheld Handheld", $"{dk} / {un}");
+                }
             }
             // 单只 Joy-Con 横握（11-03 010036B0034E4000）：横握后看到的 ABXY / 摇杆换成物理键 / 物理方向（右只顺时针 90°：A→X、B→A、X→Y、Y→B，摇杆 (x,y)→(−y,x)；
             //   左只逆时针 90°：A→下、B→左、X→右、Y→上，摇杆 (x,y)→(y,−x)）；竖握 / Pro 手柄不动。右只横握的物理摇杆是右摇杆（#592），读右摇杆槽

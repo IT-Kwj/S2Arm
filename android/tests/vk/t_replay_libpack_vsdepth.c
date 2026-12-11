@@ -78,6 +78,7 @@ int rp_pool_find(uint64_t a, uint64_t n, const uint8_t **m, uint64_t *s) { (void
 // 本夹具没有存储缓冲声明；空存储语义由真实 rp_buf GPU 用例验证。
 nvn_gpu_buf rp_buf_for_null_storage(void) { return NULL; }
 int rp_buf_resolve(nvn_gpu_cmd c, uint64_t a, uint64_t n, nvn_gpu_buf *b, uint64_t *o) { (void)c; (void)a; (void)n; (void)b; (void)o; return 0; }
+uint64_t rp_buf_alias_seq(void) { return 0; }   // 本夹具没有别名池。
 int rp_buf_gpu_pending(uint64_t a, uint64_t n) { (void)a; (void)n; return 0; }   // 本夹具没有 GPU 写回：恒无还没落地的写
 // #958 批量解析：逐段转给上面的单段替身（口径一致）
 int rp_buf_resolve_multi(int n, const uint64_t *a, const uint64_t *l, nvn_gpu_buf *b, uint64_t *o, unsigned char *ok) {
@@ -114,6 +115,7 @@ void rp_pass_note_draw(int d) { (void)d; }
 // #950 新增的回放核心依赖：替身取保守中性值（写日志恒报「写过」= 不让暂存命中；没有待折清除、不缩渲染区域）
 uint64_t rp_write_mark(void) { return 0; }
 int rp_write_touched(uint64_t mark, uint64_t addr, uint64_t len) { (void)mark; (void)addr; (void)len; return 1; }
+void rp_pass_sb_note_batch(const uint64_t *lo, const uint64_t *hi, int n) { (void)lo; (void)hi; (void)n; }
 void rp_pass_prepare_draw(nvn_gpu_cmd c, uint32_t color_write_mask) { (void)c; (void)color_write_mask; }
 void rp_pass_force_feedback(void) {}   // 高级混合每笔强制重拍（rp_draw.c）：本夹具不链 rp_pass.c，同 rp_pass_prepare_draw 补桩
 void rp_pass_want_layered(nvn_gpu_cmd c, int layered) { (void)c; (void)layered; }   // main efc48c8b2：rp_draw 每笔绘制都调，直接链 rp_draw.c 的用例要补空替身
@@ -387,7 +389,39 @@ static void test_warm_depth(nvn_gpu_tex depth) {
            warm_mode, created, __atomic_load_n(&g_plc_rec.gp_libraries, __ATOMIC_RELAXED) - libraries_before, g_fail);
 }
 
-static void zremap_draws(nvn_gpu_tex color, nvn_gpu_tex depth) {
+static void link_pad_draw(nvn_gpu_tex color) {
+    const p_draw draw = {.prim = 4, .count = 3, .instances = 1};
+    const struct rp_shader_req req = {.prim = 4, .rt_count = 1, .rt_format = {NVN_FORMAT_RGBA8}};
+    const struct rp_prog *program = NULL;
+    guest_depth_zero = 1;
+    if (rp_shader_resolve(&req, &program) || !program || !program->lib_sourced) {
+        CHECK(0, "link pad: missing input stays on LibPack");
+        return;
+    }
+    const p_bind_state bs = {5, {0}};
+    CHECK(rp_state_op(OP_BIND_STATE, &bs, sizeof bs), "link pad: disable depth for raw arm");
+    nvn_gpu_buf readback = make_buf(64, NVN_GPU_MEM_SHARED, NULL);
+    memset(buf_cpu(readback), 0xee, 64);
+    nvn_gpu_cmd cmd = begin_cmd();
+    rp_dirty_all();
+    pass_mode = 0;
+    rp_draw(cmd, &draw, NULL, &draw);
+    rp_pass_flush(cmd);
+    nvn_gpu_copy_tex_buf(cmd, color, 0, 0, NULL, readback, 0, 16, 64);
+    nvn_gpu_err e = {0};
+    CHECK(OK(nvn_gpu_cmd_commit(cmd, 1, on_done, NULL, &e)), "link pad: commit %s", e.why);
+    CHECK(OK(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &e)), "link pad: wait %s", e.why);
+    const uint8_t expected[] = {0, 0, 0, 255};
+    const uint8_t *pixels = buf_cpu(readback);
+    unsigned correct = 0;
+    for (unsigned i = 0; i < 16; i++) correct += !memcmp(pixels + 4 * i, expected, sizeof expected);
+    printf("link pad zremap=0 rgba=0,0,0,1 pixels=%u/16 compiler=%d\n", correct, compile_calls);
+    CHECK(correct == 16, "link pad: FS reads exact xyzw default");
+    CHECK(compile_calls == 0, "link pad: no foreground compilation");
+    nvn_gpu_buf_release(readback, NULL, NULL);
+}
+
+static void zremap_draws(nvn_gpu_tex color, nvn_gpu_tex depth, int link_pad) {
     const p_draw draw = {.prim = 4, .count = 3, .instances = 1};
     const struct rp_shader_req color_req = {.prim = 4, .rt_count = 1, .rt_format = {NVN_FORMAT_RGBA8}};
     const struct rp_shader_req depth_req = {.prim = 4};
@@ -440,15 +474,19 @@ static void zremap_draws(nvn_gpu_tex color, nvn_gpu_tex depth) {
     CHECK(OK(nvn_gpu_cmd_commit(cmd, 1, on_done, NULL, &e)), "zremap: commit %s", e.why);
     CHECK(OK(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &e)), "zremap: wait %s", e.why);
     unsigned depths = 0, colors = 0;
-    const uint8_t red[] = {255, 0, 0, 255};
+    const uint8_t expected[] = {link_pad ? 0 : 255, 0, 0, 255};
     const uint8_t *bytes = buf_cpu(readback);
     for (unsigned i = 0; i < 16; i++) {
         float z;
         memcpy(&z, bytes + 4 * i, 4);
         depths += z == 0.25f;
-        colors += !memcmp(bytes + 64 + 4 * i, red, sizeof red);
+        colors += !memcmp(bytes + 64 + 4 * i, expected, sizeof expected);
     }
     printf("libpack zremap depth=%u/16 equal_color=%u/16 compiler=%d\n", depths, colors, compile_calls);
+    if (link_pad) {
+        printf("link pad zremap=1 rgba=0,0,0,1 pixels=%u/16 compiler=%d\n", colors, compile_calls - 1);
+        CHECK(colors == 16, "link pad: FS reads exact xyzw default");
+    }
     CHECK(depths == 16, "zremap: independent live prepass wrote 0.25 to all pixels");
     CHECK(colors == 16, "zremap: LibPack EQUAL draw covers all pixels");
     CHECK(compile_calls == 1, "zremap: only the prepass compiled live");
@@ -467,13 +505,14 @@ static void zremap_draws(nvn_gpu_tex color, nvn_gpu_tex depth) {
 }
 
 int main(int argc, char **argv) {
-    test_zremap = argc == 3 && !strcmp(argv[2], "--zremap");
+    const int link_pad = argc == 3 && (!strcmp(argv[2], "--link-pad") || !strcmp(argv[2], "--link-pad-zremap"));
+    test_zremap = argc == 3 && (!strcmp(argv[2], "--zremap") || !strcmp(argv[2], "--link-pad-zremap"));
     const int clip_control = argc == 3 && !strcmp(argv[2], "--clip-control");
     test_fout_adapt_off = argc == 3 && !strcmp(argv[2], "mrt-adapt-low-off");
     test_fout_adapt = test_fout_adapt_off || (argc == 3 && (!strcmp(argv[2], "mrt-adapt-low") || !strcmp(argv[2], "mrt-adapt-high")));
     test_outputs = test_fout_adapt || (argc == 3 && (!strcmp(argv[2], "mrt-float") || !strcmp(argv[2], "mrt-uint")));
     if (argc != 2 && argc != 3) return 2;
-    if (argc == 3 && !clip_control && !test_outputs && !test_zremap) {
+    if (argc == 3 && !clip_control && !test_outputs && !test_zremap && !link_pad) {
         if (!strcmp(argv[2], "warm-donor")) warm_mode = WARM_DONOR;
         else if (!strcmp(argv[2], "warm-reuse")) warm_mode = WARM_REUSE;
         else if (!strcmp(argv[2], "warm-late")) warm_mode = WARM_LATE;
@@ -486,7 +525,7 @@ int main(int argc, char **argv) {
     size_t vs_n = 0, fs_n = 0;
     snprintf(path, sizeof path, "%s/%s.vert.spv", argv[1], test_zremap ? "libpack_vsdepth_remap" : clip_control ? "libpack_clip_control" : "libpack_depth");
     uint8_t *vs_spv = read_file(path, &vs_n);
-    snprintf(path, sizeof path, "%s/%s.spv", argv[1], test_fout_adapt_off ? "mrt-adapt-low" : test_outputs ? argv[2] : "libpack_support.frag"); uint8_t *fs_spv = read_file(path, &fs_n);
+    snprintf(path, sizeof path, "%s/%s.spv", argv[1], test_fout_adapt_off ? "mrt-adapt-low" : test_outputs ? argv[2] : link_pad ? "libpack_link_pad.frag" : "libpack_support.frag"); uint8_t *fs_spv = read_file(path, &fs_n);
     if (!vs_spv || !fs_spv) return 2;
     memset(&guest_program, 0, sizeof guest_program); guest_program.magic = MAGIC('P','R','O','G'); guest_program.serial = 100; guest_program.nstage = 2;
     memset(guest_stages, 0xff, sizeof guest_stages);
@@ -503,7 +542,7 @@ int main(int argc, char **argv) {
     if (!open_backend()) return 1;
     make_library(test_zremap ? "zremap" : clip_control ? "clip-control" : "vsonly", vs_spv, vs_n, fs_spv, fs_n);
     rp_shader_reset(); rp_state_reset();
-    if ((test_outputs || test_zremap) && nvk_shader_open()) return 1;
+    if ((test_outputs || test_zremap || link_pad) && nvk_shader_open()) return 1;
     p_bind_program_id bind = {&guest_program, guest_program.serial, clip_control ? 1u : 0x1fu, 0};
     CHECK(rp_state_op(OP_BIND_PROGRAM, &bind, sizeof bind + 8), "OP_BIND_PROGRAM accepted");
     dpool_t tp = {0}, sp = {0}; tp.n = 7; sp.n = 9; p_set_pool t = {&tp}, sm = {&sp};
@@ -527,8 +566,9 @@ int main(int argc, char **argv) {
     p_bind_state bs = {5, {0}}; memcpy(bs.bytes, &ds, sizeof ds);
     CHECK(rp_state_op(OP_BIND_STATE, &bs, sizeof bs), "depth state accepted");
 
-    if (test_zremap) {
-        zremap_draws(ctex, dtex);
+    if (test_zremap || link_pad) {
+        if (test_zremap) zremap_draws(ctex, dtex, link_pad);
+        else link_pad_draw(ctex);
         nvk_shader_stop();
         rp_draw_reset();
         rp_shader_reset();

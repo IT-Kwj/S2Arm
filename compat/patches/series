@@ -736,3 +736,8 @@
 20261207-0835-shader-outer-reroll.patch
 20261208-0741-maxwell-prmt.patch
 20261208-1440-ldn-connect-event-order.patch
+20261210-0520-apple-audio-rebuild-spare.patch
+20261210-0724-save-owner-from-acl.patch
+20261211-1030-audio-enq-stuck-keep.patch
+20261211-0922-vic-alloc-parts.patch
+20261211-0946-vic-pool-1080p.patch

@@ -21,7 +21,7 @@
 //   ⑥ 负对照：截图命令缓冲报挂死 → 照旧安全停、通知宿主
 //   ⑦ 快照读回显卡内容读不成（这里用安全停造出「命令缓冲没交」）：snap_dump_tex 记一次 g_fr_read_lost（nvn_snap_save_body 据此判这份快照没存成，不拿缺贴图的新快照盖旧的）；负对照：正常读回不记、存下 1 张
 //      反证：去掉 grab_present 里显存不足那一支 → ⑤ 红（安全停）；nvn_snap_grab 不判空 → ⑤ 回 0、写空文件；fr_blit_planes 换回 cb_run && !cb.error → ⑦ 红
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "s2a_t_result.h"
 
 static int bad, checks;

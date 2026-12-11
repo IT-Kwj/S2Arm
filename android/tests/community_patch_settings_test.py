@@ -98,6 +98,26 @@ public class PatchProbe {
   BootContract.next=new BootContract.Game(T,"exefs/main.patched.bin",new BootContract.Apk("game/modules"),true,null,"revisions/r1");
   act.assets.files.put("game/modules/exefs/cpatch.tsv",mk8d);
   ck(mk8d.equals(CommunityPatchSettings.table(act,T)),"apk modules: asset read");
+  // #2921 满屏：没选过不带；关 → S2A_WIDESCREEN=0；带补丁的款开 → 补丁铺满不带、族编号写进补丁选择；没补丁的款开 → 1 + S2A_WIDEN_VERIFIED=1；清单强信号判坏 → 不带
+  SharedPreferences fs=act.getSharedPreferences("fullscreen",0);
+  String wsTab="id\tmodule\tbit\tcat\tname\tlicense\tsrc\twrites\ton\nwsauto:f:w\tmain\t0\tw\tA\t\tw.pchtxt\t\t1\nwsauto:f:n\tmain\t1\tw\tA\t\tn.pchtxt\t\t1\n";
+  act.assets.files.put("game/modules/exefs/cpatch.tsv",wsTab);
+  CommunityPatches.Table wst=CommunityPatches.parse(wsTab);
+  prefs.data.remove(T); i=new Intent(); CommunityPatchSettings.copyToLaunch(act,i,T); ck(!i.hasExtra(CommunityPatchSettings.EXTRA_WIDESCREEN)&&!i.hasExtra(CommunityPatchSettings.EXTRA),"never chosen: no full screen extra");
+  CommunityPatchSettings.setFullscreen(act,T,wst,false);
+  ck("0".equals(fs.data.get(T))&&"none".equals(prefs.data.get(T)),"off: choice 0 stored, family dropped from the patch list: "+prefs.data.get(T));
+  i=new Intent(); CommunityPatchSettings.copyToLaunch(act,i,T); ck("0".equals(i.getStringExtra(CommunityPatchSettings.EXTRA_WIDESCREEN)),"off: S2A_WIDESCREEN=0 carried");
+  reset(); CommunityPatchSettings.apply(i); ck("none".equals(android.system.Os.env.get("S2A_CPATCH_ON"))&&"0".equals(android.system.Os.env.get("S2A_WIDESCREEN"))&&!android.system.Os.env.containsKey("S2A_WIDEN_VERIFIED"),"off: patches none + S2A_WIDESCREEN=0 in :game");
+  CommunityPatchSettings.setFullscreen(act,T,wst,true);
+  ck("1".equals(fs.data.get(T))&&"wsauto:f".equals(prefs.data.get(T)),"on: family back in the patch list");
+  i=new Intent(); CommunityPatchSettings.copyToLaunch(act,i,T); ck(!i.hasExtra(CommunityPatchSettings.EXTRA_WIDESCREEN),"on with an adaptive patch: the patch fills the screen, no widescreen extra");
+  act.assets.files.put("game/modules/exefs/cpatch.tsv","id\tmodule\tbit\tcat\tname\tlicense\tsrc\twrites\ton\nwidescreen:p\tmain\t0\tw\tA\t\tp.pchtxt\t\t1\n"); prefs.data.remove(T);   // 只有普通宽屏补丁、没有 wsauto: 族
+  i=new Intent(); CommunityPatchSettings.copyToLaunch(act,i,T); ck("1".equals(i.getStringExtra(CommunityPatchSettings.EXTRA_WIDESCREEN)),"on without an adaptive patch: our full screen (1)");
+  reset(); CommunityPatchSettings.apply(i); ck("1".equals(android.system.Os.env.get("S2A_WIDESCREEN"))&&"1".equals(android.system.Os.env.get("S2A_WIDEN_VERIFIED"))&&!android.system.Os.env.containsKey("S2A_CPATCH_ON"),"on without a patch: S2A_WIDESCREEN=1 + S2A_WIDEN_VERIFIED=1, patches untouched");
+  Path content=tmp.resolve("games/"+T+"/revisions/r1"); Files.createDirectories(content); Files.writeString(content.resolve("s2a_caps.tsv"),"plat\tandroid\nwiden\t0\t# 强信号：宽屏画面坏\n");
+  ck(CommunityPatches.fullscreenBlocked(CommunityPatchSettings.caps(act,T)),"caps read from the game data root");
+  i=new Intent(); CommunityPatchSettings.copyToLaunch(act,i,T); ck(!i.hasExtra(CommunityPatchSettings.EXTRA_WIDESCREEN),"strong broken signal: chosen on still not carried");
+  Files.delete(content.resolve("s2a_caps.tsv")); fs.data.remove(T); prefs.data.remove(T);
   ck(act.assets.opened.contains("game/modules/exefs/cpatch.tsv"),"asset path <assetRoot>/<module dir>/cpatch.tsv: "+act.assets.opened);
   ck(BootContract.opened.equals(new java.io.File(tmp.toFile(),"games/"+T)),"opens files/games/<title>");
   act.assets.files.clear(); ck(CommunityPatchSettings.table(act,T)==null,"apk without a table: null");
@@ -157,10 +177,10 @@ class CommunityPatchSettingsTest(unittest.TestCase):
     def test_negative_controls(self):
         for mutation in [
             ('if (value != null) intent.putExtra(EXTRA, value);', 'intent.putExtra(EXTRA, value == null ? "none" : value);'),   # 没选过也写成全关
-            ('if (value == null) return;', 'if (value == null) value = "none";'),                                              # 没带也设
+            ('if (value != null) Os.setenv("S2A_CPATCH_ON", value, true);', 'Os.setenv("S2A_CPATCH_ON", value == null ? "none" : value, true);'),   # 没带也设
             ('if (applied) return;', ''),                                                                                       # 不止设一次
-            ('String now = CommunityPatches.set(table, saved(activity, titleId), item.ident, checked);',
-             'String now = CommunityPatches.set(table, null, item.ident, checked);'),                                           # 拨开关时不看已存的
+            ('CommunityPatches.set(table, saved(activity, titleId), item.ident, checked)',
+             'CommunityPatches.set(table, null, item.ident, checked)'),                                                         # 拨开关时不看已存的
             ('game.apk.assetRoot + "/" + dir + TABLE', 'dir + TABLE'),                                                          # 资源路径少了 assetRoot
         ]:
             with self.subTest(mutation=mutation[1]):

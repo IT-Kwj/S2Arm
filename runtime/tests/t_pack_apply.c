@@ -662,7 +662,8 @@ int main(void) {
           CHECK(s2a_game_install_state(pd, "0100C2500FC20000") == 0, "没放资源 → 0 不显示");
           { char ec[2400]; snprintf(ec, sizeof ec, "mkdir -p '%s/games/0100C2500FC20001/资源包'", pd); sh(ec);
             CHECK(s2a_game_install_state(pd, "0100C2500FC20001") == 0, "剃刀 #26：资源包在但是空的 → 0 不显示（0 只留给这种）"); }
-          snprintf(qc, sizeof qc, "printf 'abc123' > '%s/.applied'", qr); sh(qc);
+          // .img_extracted：本版解开 IMG 后同时写的「按内容解过」标记（D-6BQ7）；夹具模拟本版已解开过的包，一并写上（没有它的存量机见 ⑬h）
+          snprintf(qc, sizeof qc, "printf 'abc123' > '%s/.applied' && printf 'abc123' > '%s/.img_extracted'", qr, qr); sh(qc);
           IS(2, ".applied 等于清单但缺 main.npdm（审计 P2-212）→ 2 待解开（库解开时核对报出缺文件；原先经「新清单没到」判在传、又没有 .transfer → 0 从库里消失，剃刀 #24 / #26）");
           snprintf(qc, sizeof qc, "printf x > '%s/exefs/main.npdm'", qr); sh(qc);
           IS(1, ".applied 等于清单、main.npdm 在 → 1 就绪");
@@ -741,6 +742,27 @@ int main(void) {
       CHECK(sh(c) == 0, "⑬d 已在且长度对的不重写（修改时间不变）");
       snprintf(c, sizeof c, "printf '\\011' | dd of='%s/game.img' bs=1 seek=8 conv=notrunc 2>/dev/null && rm -rf '%s/exefs' && printf '' > '%s/.applied'", G, G, G); sh(c);
       CHECK(s2a_pack_apply(D) == 0, "⑬e 格式号 9（维护者 11-17：版本号不认不再整个拒绝）→ 打一行后按格式 1 照常解开");
+      // ⑬g D-6BQ7（12-10 iPhone 实测）：新 IMG 里 ctl/control.nacp 内容变了、长度没变（NACP 固定 0x4000 字节，游戏更新 / 改存档属主都是这样），
+      //   机上旧的那份原先按「长度对就跳过」留着，宿主照读旧 NACP。期望 = 新夹具文件本身：同长度不同内容要换成新内容，.applied = 新清单号
+      snprintf(c, sizeof c, "printf NACQ > '%s/src/nacp2' && printf 'exefs/main.npdm\t%s/src/npdm\nctl/control.nacp\t%s/src/nacp2\n' > '%s/src/others2.tsv'"
+               " && python3 '%s/pack/img.py' build - '%s/src/others2.tsv' '%s/game.img' --gid 0100abcd00000000 --pack-id img124 > /dev/null"
+               " && printf 'game.img\t%%s\tx\nshaders/direct/keys.tsv\t1\tx\n' $(stat -f %%z '%s/game.img' 2>/dev/null || stat -c %%s '%s/game.img') > '%s/index.tsv'"
+               " && printf '{\"version\":3,\"format\":\"img\",\"imgFile\":\"game.img\",\"index_sha256\":\"img124\"}' > '%s/manifest.json'",
+               D, D, D, D, R, D, G, G, G, G, G); CHECK(sh(c) == 0, "⑬g 造同长度新 IMG 夹具");
+      CHECK(s2a_pack_apply(D) == 0, "⑬g 应用新 IMG 成功");
+      snprintf(c, sizeof c, "cmp -s '%s/src/nacp2' '%s/ctl/control.nacp' && cmp -s '%s/src/npdm' '%s/exefs/main.npdm' && test \"$(cat '%s/.applied')\" = img124", D, G, D, G, G);
+      CHECK(sh(c) == 0, "⑬g 同长度不同内容的 ctl/control.nacp 换成新 IMG 里的、内容相同的 main.npdm 照旧、.applied = img124");
+      // ⑬h 存量机（12-10）：修复前已应用过这份 IMG——.applied 已是 img124、没有 .img_extracted、机上 ctl 是同长旧内容。
+      //   期望：升级后首启判待导入（状态 1），解一遍后 ctl 换成 IMG 里的、内容相同的 main.npdm 不重写（修改时间不变）、标记 = img124、状态就绪
+      snprintf(c, sizeof c, "printf NACP > '%s/ctl/control.nacp' && rm -f '%s/.img_extracted' && touch -t 202001010000 '%s/exefs/main.npdm'", G, G, G);
+      CHECK(sh(c) == 0, "⑬h 造存量机现场");
+      CHECK(s2a_import_state(D) == 1, "⑬h 没有按内容解过的标记 → 待导入（状态 %d）", s2a_import_state(D));
+      CHECK(s2a_pack_apply(D) == 0, "⑬h 首启再解一遍成功");
+      snprintf(c, sizeof c, "cmp -s '%s/src/nacp2' '%s/ctl/control.nacp' && test \"$(cat '%s/.img_extracted')\" = img124"
+               " && test \"$(stat -f %%m '%s/exefs/main.npdm' 2>/dev/null || stat -c %%Y '%s/exefs/main.npdm')\" = \"$(date -j -f %%Y%%m%%d%%H%%M%%S 20200101000000 +%%s 2>/dev/null || date -d 2020-01-01T00:00 +%%s)\"",
+               D, G, G, G, G);
+      CHECK(sh(c) == 0, "⑬h 旧 ctl 被纠正、标记 = img124、内容相同的 main.npdm 没重写");
+      CHECK(s2a_import_state(D) == 0, "⑬h 纠正后就绪（状态 %d）", s2a_import_state(D));
       { // ⑬f D-4VAX（本体目录表路径区错位：表里出现「…/0100000000000823/」这种相邻两条路径首尾拼成的一截，原先当文件写 → 每次同一处 -4 EISDIR）：
         //   读表自检，路径以「/」结尾 / 有重复路径 = 本体被改坏 → 不硬解，判 IMG 坏（码 ios_install_img_corrupt），现场写明。期望手写
         // 两条都先用 img.py 造合法表、再在文件里改字节（img.py 自己不写「/」结尾项、也不写重复项，见 pack/img.py toc_bytes）：
@@ -1228,7 +1250,7 @@ int main(void) {
         snprintf(c, sizeof c, "chmod 755 '%s'; test -s '%s/.incoming/1_000.tar' && test ! -e '%s/manifest.json' && ! ls -d '%s'.s2a-old-* >/dev/null 2>&1 && grep -q q7 '%s/资源包/manifest.json'", G1, N1, N1, N1, G1);
         CHECK(r8 == -2 && sh(c) == 0, "⑮⑧c 第二步改名失败：返回 -2（实际 %d）、新位置原样（待解包在、没有清单）、没留挪开的副本、旧位置在", r8);
         snprintf(c, sizeof c, "rm -rf '%s/资源包'", G1); sh(c);
-        snprintf(c, sizeof c, "set -e; printf '{\"index_sha256\": \"abc\"}' > '%s/manifest.json'; printf abc > '%s/.applied'; mkdir -p '%s/exefs'; head -c 100 /dev/urandom > '%s/exefs/main.npdm'; rm -rf '%s/.incoming'", N1, N1, N1, N1, N1);
+        snprintf(c, sizeof c, "set -e; printf '{\"index_sha256\": \"abc\"}' > '%s/manifest.json'; printf abc > '%s/.applied'; printf abc > '%s/.img_extracted'; mkdir -p '%s/exefs'; head -c 100 /dev/urandom > '%s/exefs/main.npdm'; rm -rf '%s/.incoming'", N1, N1, N1, N1, N1, N1);
         sh(c);
         // ⑧e 审计 P1-169 余项（改前读数要的那一款）：新位置已就绪（清单 abc、.applied abc、本体 game.img 在），旧位置 .incoming 里只有一个 1024 字节全零 tar
         //   （空包：只有归档结束块，没有一个条目）、没有清单。期望按规则手写：空包不算新推送 → 新位置已就绪 → 删旧的重复（返回 1）；新位置的 game.img 还在、清单还是 abc

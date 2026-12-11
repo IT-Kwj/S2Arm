@@ -17,7 +17,7 @@
 //   ⑤ 包表都没有、兜底目录有旧版本按 v1 现编的产物（链号、翻译器指纹与本机相同）→ v1
 // 读档换键 R1–R3 的期望与反证见用例处。
 // 反证：keys_hash 不置零 → A / B 的 v2 期望红；去掉兜底（不调 nvn_be_shader_key_pick）→ ①⑤ 红；兜底先查 v1 → ④ 红
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 int s2a_hle_pk_load(FILE *f);   // hle_nvn.c：读档放回程序键表
 static unsigned checks, failures;

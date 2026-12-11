@@ -226,5 +226,24 @@ int main(void) {
       int r2 = s2a_layout_compute(3, 0, 36 * MB, 0, WB3, 15360 * MB, &T3, &tmb, &tsb);
       EQ(s2a_layout_cap_fits(r2, T3.heap_base, WB3 + 15360 * MB, WANT), 1);
       EQ(s2a_layout_cap_fits(-2, WB3, WB3 + 64 * GB, WANT), 0); }
+    {   // 换局留下的签名代码段（D-3M7C，期望手写）：窗口 W +55 GiB，上一支程序的代码 [W, W+64 MiB)
+        //   冲突：① 新布局模块区在 W+32 GiB（614 MiB），布局 [W, W+60 GiB) → 1（TLS/IO 压在代码上）；② 新模块区就是 [W, W+94 MiB)（同款重启）→ 0；
+        //         ③ 代码在布局之外 [W+70 GiB, +64 MiB) → 0
+        //   避开取最大一块：④ 一段 [W, W+64 MiB) → 从 W+1 GiB 起 54 GiB；⑤ 两段再加 [W+30 GiB, +100 MiB) → 前一空段 [W+1, W+30) GiB 29 GiB 比后一段 24 GiB 大；
+        //         ⑥ 没有留下的 → 整窗 W +55 GiB；⑦ 代码盖满整窗 → 没有（0）
+        uint64_t one[1][2] = {{W, W + 64 * MB}}, two[2][2] = {{W + 30 * GB, W + 30 * GB + 100 * MB}, {W, W + 64 * MB}}, far[1][2] = {{W + 70 * GB, W + 70 * GB + 64 * MB}}, all[1][2] = {{W, W + 55 * GB}};
+        EQ(s2a_layout_code_clash(W, W + 60 * GB, W + 32 * GB, W + 32 * GB + 614 * MB, (const uint64_t (*)[2])one, 1), 1);
+        EQ(s2a_layout_code_clash(W, W + 60 * GB, W, W + 94 * MB, (const uint64_t (*)[2])one, 1), 0);
+        EQ(s2a_layout_code_clash(W, W + 60 * GB, W + 32 * GB, W + 32 * GB + 614 * MB, (const uint64_t (*)[2])far, 1), 0);
+        uint64_t gw = 0, gs = 0;
+        EQ(s2a_layout_code_gap(W, 55 * GB, (const uint64_t (*)[2])one, 1, &gw, &gs), 1); EQ(gw, W + GB); EQ(gs, 54 * GB);
+        EQ(s2a_layout_code_gap(W, 55 * GB, (const uint64_t (*)[2])two, 2, &gw, &gs), 1); EQ(gw, W + GB); EQ(gs, 29 * GB);
+        EQ(s2a_layout_code_gap(W, 55 * GB, (const uint64_t (*)[2])one, 0, &gw, &gs), 1); EQ(gw, W); EQ(gs, 55 * GB);
+        EQ(s2a_layout_code_gap(W, 55 * GB, (const uint64_t (*)[2])all, 1, &gw, &gs), 0);
+        // ⑧ 避开后重排的布局不再冲突：类型 3、系统资源 0、模块 614 MiB 在 [W+1 GiB, +54 GiB) 里排（堆模式：模块在起点 +32 GiB），代码段 [W, W+64 MiB) 在布局之外
+        s2a_layout T8; uint64_t m8 = 0, s8 = 0;
+        EQ(s2a_layout_compute(3, 0, 614 * MB, 0, W + GB, 54 * GB, &T8, &m8, &s8), 0);
+        EQ(T8.tlsio_base >= W + GB, 1);
+        EQ(s2a_layout_code_clash(T8.win_base, T8.win_base + T8.win_size, m8, m8 + 614 * MB, (const uint64_t (*)[2])one, 1), 0); }
 return bad != 0;
 }

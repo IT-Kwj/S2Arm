@@ -69,12 +69,30 @@
     <string name="ldn_test_failed">3 秒以内に %1$s:30456 へ接続できなかったか、接続が拒否されました。中継側のゲームを起動して前面に表示したまま、VPN／ネットワークとファイアウォールを確認してください。保存して後で試すこともできます。</string>
     <string name="ldn_saved">保存しました。App を完全に終了してから開き直すと反映されます。</string>
     <string name="ldn_help">全員が同じ中継を使う必要があります。中継側の App は前面に表示したままにしてください。到達可能なパブリック、LAN、または別途設定した VPN の IPv4 を使います（VPN は内蔵していません）。固定の TCP ポート 30456 に到達できる必要があります。ホストすると全ネットワークインターフェイスで待ち受け、到達可能な相手にポート 30456 を開くため、信頼できるネットワークでのみ使ってください。手動モードでは中継の自動検出や選出は行いません。変更後は App を完全に終了して開き直してください。実行中のゲームに戻った場合は以前の設定のままです。</string>
-    <string name="fps_overlay_show">FPS とメモリを表示（FPS はフレーム提出の成功回数）</string>
+    <string name="fps_overlay_show">FPS・メモリ・温度を表示（FPS はフレーム提出の成功回数）</string>
     <string name="quality_high">高画質</string>
     <string name="quality_saver">省電力</string>
     <string name="quality_note">高画質を選ぶと、エッジ適応型の空間アップスケーリングなどが有効になり、画面がより鮮明になります。</string>
-    <string name="fps_overlay_description">ゲームのフレーム提出に成功した回数（毎秒更新、画面のリフレッシュレートではありません）と、この App のメモリ使用量（5 秒ごとに更新）</string>
+    <string name="fps_overlay_description">ゲームのフレーム提出に成功した回数（毎秒更新、画面のリフレッシュレートではありません）、この App のメモリ使用量（5 秒ごとに更新）、バッテリー温度とシステムの発熱レベル（毎秒更新）</string>
     <string name="fps_overlay_brief">%1$s FPS · %2$s</string>
+    <string name="fps_overlay_thermal">バッテリー %1$s · 発熱 %2$s</string>
+    <string-array name="thermal_levels">
+        <item>正常</item>
+        <item>軽度</item>
+        <item>中程度</item>
+        <item>高</item>
+        <item>重大</item>
+        <item>緊急</item>
+        <item>シャットダウン</item>
+    </string-array>
+    <string name="fps_overlay_position">表示位置</string>
+    <string-array name="fps_overlay_positions">
+        <item>上中央</item>
+        <item>左上</item>
+        <item>右上</item>
+        <item>左下</item>
+        <item>右下</item>
+    </string-array>
     <string name="export_diagnostics">診断をエクスポート…</string>
     <string name="export_diagnostics_running">診断をエクスポート中…</string>
     <string name="export_diagnostics_done">診断の準備ができました：%1$s</string>
@@ -409,4 +427,7 @@
     <string name="odpack_channel">パック作成</string>
     <string name="game_session_channel">ゲームセッション</string>
     <string name="game_session_active">ゲーム実行中・バックグラウンドでも維持</string>
+    <!-- #2921 游戏库这款的「满屏」开关：逐字同 iOS settings.toggle.fullscreen / settings.fullscreen.patchNote -->
+    <string name="settings_toggle_fullscreen">全画面</string>
+    <string name="settings_fullscreen_patch_note">コミュニティ全画面パッチ</string>
 </resources>
