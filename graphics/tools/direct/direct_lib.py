@@ -490,8 +490,28 @@ class Lib:
     #   出包时用 vk_shaders.py（spirv-cross）离线翻成一个库：<输出目录>/vk/vk_shaders.metallib + vk_shaders.tsv（运行时 <DM_MSL_DIR>/vk/）。
     #   不要配置档，按魔数扫 RomFS + 追加内容；keys.tsv 列 SPIR-V 键；运行时生成 SPIR-V 的款（银河）出包不起局，只出表头、全部设备首遇现编
     def vulkan(self):
-        R, NX, PY, ROOT, OUT, TID = self.R, self.NX, self.PY, self.ROOT, self.OUT, self.TID
-        if not which('spirv-cross'): die('🔴 Vulkan 款要 spirv-cross（brew install spirv-cross）')
+        say(self.vk_lib(self.OUT, True)); raise Exit(0)
+
+    # NVN 款另带 Vulkan（12-10 D-EFMQ Mewgenics：main 导入 nvnBootstrapLoader、引擎 SDLGPU 实际走 Vulkan；原先只出 NVN 库，运行时 vk/ 表打不开、着色器全靠现编）：
+    #   同 Vulkan 款分支再出一份 vk/ 着色器库，写进临时输出目录 $OS/vk，随 NVN 库一起原子换进位（同 NVN 款另带 GL）。两种都出，运行时用到哪个读哪个。
+    #   出不来只打黄、不挡 NVN 库发布；keys.tsv 仍是 NVN 的键
+    def vk_also(self):
+        if os.environ.get('S2A_DIRECT_TARGETS', '') == 'android': return '', '0\t安卓目标：SPIR-V 由安卓运行时自己编'
+        rc, VKX = run([self.PY, self.NX + '/tools/gfx_api.py', '--vk-also', self.ROOT + '/exefs', self.ROOT + '/romfs'], capture=True)
+        if rc != 0: VKX = '0\t判不了（gfx_api.py --vk-also 出错）'
+        if VKX.split('\t', 1)[0] != '1': return '', VKX
+        rmtree(self.OS + '/vk')
+        if not which('spirv-cross'): return '🟡 另带 Vulkan 的着色器库没出：缺 spirv-cross（brew install spirv-cross）', VKX
+        return self.vk_lib(self.OS, False), VKX
+
+    # Vulkan 着色器库出进 OUT/vk/：main = 本款主类别就是 Vulkan（出不来报红、keys.tsv 列 SPIR-V 键）；否则是 NVN 款另带 Vulkan（出不来回黄字、不碰 keys.tsv）。回给人看的一行
+    def vk_lib(self, OUT, main):
+        R, NX, PY, ROOT, TID = self.R, self.NX, self.PY, self.ROOT, self.TID
+        what = 'Vulkan 款' if main else '另带 Vulkan'
+        def fail(msg, cmd=None, rc=None, text=None, log=None):
+            if main: red(msg, cmd, rc, text, log)
+            rmtree(OUT + '/vk'); return f'🟡 另带 Vulkan 的着色器库没出：{msg}（{log or ""}）'
+        if main and not which('spirv-cross'): die('🔴 Vulkan 款要 spirv-cross（brew install spirv-cross）')
         C = self.cache_dir(); os.makedirs(C, exist_ok=True); os.makedirs(OUT, exist_ok=True); s = secs()
         # 出库期间在缓存目录放占用标记 vk.stage.<本进程号>（清理器 stage_live 认：进程活着就不删这款缓存）
         mark = f'{C}/vk.stage.{os.getpid()}'; open(mark, 'w').close(); self.cleanup.append(lambda: rmtree(mark))
@@ -505,41 +525,40 @@ class Lib:
         if not KN:
             KN = C + '/knowledge'
             cmd = [PY, R + '/graphics/tools/direct/run_knowledge.py', KN, TID]; rc = run(cmd, log=C + '/run_knowledge.log')
-            if rc != 0: red('跑局知识快照出不来', cmd, rc, log_text(C + '/run_knowledge.log'), C + '/run_knowledge.log')
+            if rc != 0: return fail('跑局知识快照出不来', cmd, rc, log_text(C + '/run_knowledge.log'), C + '/run_knowledge.log')
         try: nrt = sum(1 for n in os.listdir(KN + '/vk_spv') if not n.startswith('.') and n.endswith('.spv'))
         except OSError: nrt = 0
         if nrt: DIRS.append(KN + '/vk_spv')
         vlog = C + '/vk_shaders.log'
         if nospv and not nrt:
-            # 出包不起局（11-05 维护者）：只出表头、没有库，keys.tsv 为空，全部交设备首遇现编（hle_vk.m → vk_rt.inc 后台编、编好持久化）
+            # 出包不起局（11-05 维护者）：只出表头、没有库，全部交设备首遇现编（hle_vk.m → vk_rt.inc 后台编、编好持久化）
             cmd = [PY, self.TR + '/vk_shaders.py', '--header-only', C + '/vkmac', '--ios', OUT]; rc = run(cmd, log=vlog)
-            if rc != 0: red('Vulkan 表头没写出', cmd, rc, log_text(vlog), vlog)
-            if not nonempty(OUT + '/vk/vk_shaders.tsv'): red(f'没出 {OUT}/vk/vk_shaders.tsv（vk_shaders.py 退 0）', text=log_text(vlog), log=vlog)
-            open(OUT + '/keys.tsv', 'w').close()
-            say(f'🟡 Vulkan 款 {TID}：RomFS / 追加内容里没有 SPIR-V（游戏运行时生成），跑局知识里也没有，出包不起局，只出表头、全部设备首遇现编（vk/vk_shaders.tsv），{secs() - s} 秒')
-            raise Exit(0)
-        if nrt: say(f'Vulkan 款 {TID}：跑局知识里有设备现编存下的 SPIR-V {nrt} 支，照 RomFS 一起翻进离线库')
+            if rc != 0: return fail('Vulkan 表头没写出', cmd, rc, log_text(vlog), vlog)
+            if not nonempty(OUT + '/vk/vk_shaders.tsv'): return fail(f'没出 {OUT}/vk/vk_shaders.tsv（vk_shaders.py 退 0）', text=log_text(vlog), log=vlog)
+            if main: open(OUT + '/keys.tsv', 'w').close()
+            return f'🟡 {what} {TID}：RomFS / 追加内容里没有 SPIR-V（游戏运行时生成），跑局知识里也没有，{"出包不起局，" if main else ""}只出表头、全部设备首遇现编（vk/vk_shaders.tsv），{secs() - s} 秒'
+        if nrt: say(f'{what} {TID}：跑局知识里有设备现编存下的 SPIR-V {nrt} 支，照 RomFS 一起翻进离线库')
         cmd = [PY, self.TR + '/vk_shaders.py', *DIRS, C + '/vkmac', '--ios', OUT]; vrc = self.nostall([C + '/vkmac', OUT], cmd, vlog)
         if vrc != 0:
-            if vrc == 1: gap(vlog, 'Vulkan 着色器')
-            red(f'Vulkan 着色器离线翻译失败 rc={vrc}', cmd, vrc, log_text(vlog), vlog)
+            if vrc == 1 and main: gap(vlog, 'Vulkan 着色器')
+            return fail(f'Vulkan 着色器离线翻译失败 rc={vrc}', cmd, vrc, log_text(vlog), vlog)
         # 单支翻不了 / Metal 编不过的已剔掉（vk_shaders.py，v0.3.1），汇总行「Vulkan 汇总：成功 N、失败 M」：M > 0 记降级；N = 0 只出表头、全部设备首遇现编
         ok, bad = summary(vlog, 'Vulkan')
         if bad is not None and bad > 0:
             self.deg('vk_failed', bad, f'这款有 {bad} 个着色器没能提前编好，用到时会现场编译、可能卡一下，遇到请反馈', f'Vulkan 离线翻译剔掉的支（{vlog}）')
         if ok == 0:
-            if not nonempty(OUT + '/vk/vk_shaders.tsv'): red(f'没出 {OUT}/vk/vk_shaders.tsv（vk_shaders.py 退 0）', text=log_text(vlog), log=vlog)
-            open(OUT + '/keys.tsv', 'w').close()
-            say(f'🟡 Vulkan 款 {TID}：离线一支没编成（失败 {"" if bad is None else bad}），只出表头、全部设备首遇现编，{secs() - s} 秒'); raise Exit(0)
+            if not nonempty(OUT + '/vk/vk_shaders.tsv'): return fail(f'没出 {OUT}/vk/vk_shaders.tsv（vk_shaders.py 退 0）', text=log_text(vlog), log=vlog)
+            if main: open(OUT + '/keys.tsv', 'w').close()
+            return f'🟡 {what} {TID}：离线一支没编成（失败 {"" if bad is None else bad}），只出表头、全部设备首遇现编，{secs() - s} 秒'
         # 两个目标各剔各的（审计 P1-176）：别的目标编成、这个目标一支不剩时只有表头没有库，照出、keys.tsv 空
-        n = self.keys_from(OUT + '/vk/vk_shaders.tsv')
-        if n and not nonempty(OUT + '/vk/vk_shaders.metallib'): red(f'表里有 {n} 支却没出 {OUT}/vk/vk_shaders.metallib', text=log_text(vlog), log=vlog)
-        say(f'Vulkan 款 {TID}：SPIR-V {n} 支 → vk/vk_shaders.metallib {du_h(OUT + "/vk/vk_shaders.metallib")}，{secs() - s} 秒（{last_line(vlog)[:120]}）')
-        raise Exit(0)
+        n = self.keys_from(OUT + '/vk/vk_shaders.tsv', write=main)
+        if n and not nonempty(OUT + '/vk/vk_shaders.metallib'): return fail(f'表里有 {n} 支却没出 {OUT}/vk/vk_shaders.metallib', text=log_text(vlog), log=vlog)
+        return f'{what} {TID}：SPIR-V {n} 支 → vk/vk_shaders.metallib {du_h(OUT + "/vk/vk_shaders.metallib")}，{secs() - s} 秒（{last_line(vlog)[:120]}）'
 
-    def keys_from(self, tsv):   # = grep -v '^#' <表> | cut -f1 | sort -u > keys.tsv；返回行数
+    def keys_from(self, tsv, write=True):   # = grep -v '^#' <表> | cut -f1 | sort -u > keys.tsv（write=False 只数不写：NVN 款另带的库）；返回行数
         ks = sorted({l.split('\t', 1)[0] for l in lines_of(tsv) or [] if not l.startswith('#')})
-        with open(self.OUT + '/keys.tsv', 'w', encoding='utf-8', newline='\n') as f: f.write(''.join(k + '\n' for k in ks))
+        if write:
+            with open(self.OUT + '/keys.tsv', 'w', encoding='utf-8', newline='\n') as f: f.write(''.join(k + '\n' for k in ks))
         return len(ks)
 
     # OpenGL 款（main 导入 eglCreateWindowSurface、取 glShaderSource、带 GLSL：数码宝贝物语）：直连走 GL 层（graphics/nvn/gfx/gl），着色器是游戏运行时编的 GLSL 源码，
@@ -907,6 +926,7 @@ class Lib:
                                            'pso_seed': 'gen' if self.PSO_GEN else 'profile', 'jobs': int(self.J),
                                            'wall_s': {'split': st['ts'], 's2a_extract': st['tx'], 'merge': st['tm'], 'build': tb, 'total': secs() - st['T0']}})
         GLMSG, GLX = self.gl_also()
+        VKMSG, VKX = self.vk_also()
         self.prog('换进位')
         # ⑥ 核验齐全、发布哪一份、反射 -sdk 与目标相符、打成 lib.NNN.pak + lib.idx 已在整份出库里从内存做完，这里只看结果
         for l in ('核验齐全', '发布 ', '打包：'):
@@ -924,6 +944,7 @@ class Lib:
         head = '🟢' if miss == 0 else f'🟡 直连缺口（部分出库）：{GAPS or f"没出成 {miss} 支"}（运行时走现编 / 兜底）；'
         say(f'{head} {TID} 直连库 b-{V}{"（只出 iOS）" if st["NOMAC"] else ""}：并集 {nu}，出库 {nk}，没出成 {miss}；{self.J} 路并行，用时 抽取 {st["ts"]}+{st["tx"]} / 合并 {st["tm"]} / 出库 {tb} / 合计 {secs() - st["T0"]} 秒（{last_line(C + "/logs/build.log")[:80]}）')
         if GLMSG: say(f'{GLMSG}（{GLX.split(chr(9), 1)[-1]}）')
+        if VKMSG: say(f'{VKMSG}（{VKX.split(chr(9), 1)[-1]}）')
         raise Exit(0)
     def gl_also(self):
         """NVN 款另带 GL → (给人看的一行或空串, gfx_api.py --gl-also 的输出)"""

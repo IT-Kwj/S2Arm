@@ -37,7 +37,13 @@ KT="$KT gap-$GAPK"
 KT="$KT api-${API%%	*}"   # 图形接口类别进键（gfx_api.py 在 direct.tsv 记「外」：判法改了而类别没变的款不重出；与 direct_lib.py 同带 romfs，判出的是同一个类别）
 # NVN 款另带 GL（gfx_api.py --gl-also，direct_lib.py 据此再出一份 GL 着色器库）同样按判出的结果进键：判断结果变了的款才因这一项重出；不带 GL 的款键里没有这一项
 if [ "${API%%	*}" = nvn ]; then GLX=$("$VPY" "$R/graphics/nvn/tools/gfx_api.py" --gl-also "$CUR/exefs" "$CUR/romfs") || { echo "【红】$G 判另带 GL 失败（graphics/nvn/tools/gfx_api.py --gl-also）"; exit 1; }
-  [ "${GLX%%	*}" = 1 ] && KT="$KT gl-also"; fi
+  [ "${GLX%%	*}" = 1 ] && KT="$KT gl-also"
+  # NVN 款另带 Vulkan（gfx_api.py --vk-also，direct_lib.py 据此再出一份 vk/ 着色器库；安卓目标不出，运行时自己编 SPIR-V）：同上按判出的结果进键
+  if [ "${S2A_DIRECT_TARGETS-$([ "${S2A_PACK_PLAT:-ios}" = android ] && echo android)}" != android ]; then
+    VKX=$("$VPY" "$R/graphics/nvn/tools/gfx_api.py" --vk-also "$CUR/exefs" "$CUR/romfs") || { echo "【红】$G 判另带 Vulkan 失败（graphics/nvn/tools/gfx_api.py --vk-also）"; exit 1; }
+    [ "${VKX%%	*}" = 1 ] && KT="$KT vk-also"
+  fi
+fi
 # 改产物的出包环境变量进键（直连线 10-26 核）：出包平台（定只出 iOS 还是两份都出）、调用方给的出库目标
 KT="$KT env-${S2A_PACK_PLAT:-ios}/${S2A_DIRECT_TARGETS-}"
 # 安卓目标（#783）：Vulkan 侧指纹 VkFp（DshVk.cs + graphics/tools/direct/vklib/ 全部源码，vklib/VkFp.targets）进键。这些文件不进 direct.tsv「入」（改它们不让苹果款重出），
