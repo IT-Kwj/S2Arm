@@ -23,8 +23,12 @@ static NSString *const source = @"#include <metal_stdlib>\nusing namespace metal
 "fragment float4 fa(F0 i [[stage_in]]) { return i.a; }\n"
 "fragment float4 fb(F0 i [[stage_in]]) { return i.a.wzyx * 0.5; }\n";
 
+// 管线缓存 g_pso 的键是着色器对象地址（生产里着色器对象常驻，预热放库也留骨架）。用例里的局部着色器出作用域就被释放，
+//   后建的着色器可能分到同一地址、撞上旧管线键（macOS 27.2.1 上 ⑥ 的 7777 落在 ③ 的 3333 原址，前瞻判「已有管线」不踢，12-11）：
+//   夹具按生产口径留住本局建的每个着色器
+static NSMutableArray *g_keep_sh;
 static NvShader *shader(id<MTLLibrary> lib, NSString *fn, const char *key, int stage) {
-    NvShader *s = [NvShader new]; s->stage = stage; s->fn = [lib newFunctionWithName:fn]; REQUIRE(s->fn); strlcpy(s->key, key, sizeof s->key);
+    NvShader *s = [NvShader new]; if (!g_keep_sh) g_keep_sh = [NSMutableArray new]; [g_keep_sh addObject:s]; s->stage = stage; s->fn = [lib newFunctionWithName:fn]; REQUIRE(s->fn); strlcpy(s->key, key, sizeof s->key);
     s->rf.has_user = stage == 0 ? 1 : 2; if (stage == 0) s->rf.user_out = 1u; else s->rf.user_in = 1u;
     return s;
 }
