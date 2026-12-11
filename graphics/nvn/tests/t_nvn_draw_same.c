@@ -100,10 +100,14 @@ static void event(void) {
 
     case 5: { const int k = (int)(rnd() % 6); nvn_be_reg_tex(7 + (int)(rnd() % 6), &TX[k], NULL); break; }        // 重登记
     case 6: { const int k = (int)(rnd() % 3); SP[k].ws = rnd() % 5; nvn_be_reg_samp(3 + (int)(rnd() % 3), &SP[k]); break; }
-    case 7: g_lser++; g_dirty_map++; g_pg_gen[rnd() % NPG] = g_dirty_now + 1; g_lpub++; break;       // 映射代号（换底：页代号推了、全局写代号没动）
+    case 7: { const uint32_t k = rnd(); const int ser = !(k >> 8 & 1);   // 只抽一次随机数：事件流与改前逐个相同（逐笔对拍的射程不变），半支由同一个数的第 8 位定（NPG = 8 只用低 3 位）
+              if (ser) g_lser++; g_dirty_map++; g_pg_gen[k % NPG] = g_dirty_now + 1; if (ser) g_lpub++; break; }   // 映射代号：ser = 原地换底（页代号推了、全局写代号没动，整段在日志作废括号里）；
+              //   !ser = 长度变的换底后半段（真实现 replace_range：remove_range 推完序号 → 无别名的 add_range 不推 → 才推映射代号），两笔之间只有映射代号变
     case 8: { const int k = (int)(rnd() % 6); nvn_be_tex_release(&TX[k]); TX[k].serial += 100; nvn_be_tex_init(&TX[k]); nvn_be_reg_tex(7 + k, &TX[k], NULL); break; }   // 释放再建
     case 9: rp_tex_mark_gpu_written(&TX[rnd() % 6]); break;
-    case 10: g_lser++; g_block_unreliable = (int)(rnd() % 8 == 0); g_lpub++; break;
+    case 10: { const uint32_t k = rnd(); const int ser = !(k >> 8 & 1);   // 同 case 7 只抽一次
+               if (ser) g_lser++; g_block_unreliable = (int)(k % 8 == 0); if (ser) g_lpub++; break; }   // ser = tracking_mark_unreliable / 恢复（在日志作废括号里）；
+               //   !ser = 局部解防 ENOMEM 重试（真实现 g_local_fault_unprotects 进出不走日志作废括号）：只有「跟踪可靠」变
     case 12: { const uint32_t p = rnd() % 5; memset(g_pmem + p * PG + 40, (int)(rnd() & 0xff), 8); rp_write_note(g_base + p * PG + 40, 8); break; }   // 回放自己改游戏内存（三条按序写）
     case 13: { const uint32_t p = rnd() % 6; if (g_pm_unarmed[p]) { memset(g_pmem + p * PG + 200, (int)(rnd() & 0xff), 8); g_pm_unarmed[p] = rnd() & 1; } else { page_dirty(p); g_pm_unarmed[p] = 1; } break; }   // 加保护没落地：写不进日志、也不推代号，只靠「每次都重传」
     case 16: { const uint32_t p = rnd() % 6; g_lser++; g_lpub++; g_pg_gen[p] = g_dirty_now + 1; memset(g_pmem + p * PG + 500, (int)(rnd() & 0xff), 8); break; }   // 缺页的空窗：日志已追加、页已可写，全局写代号还没推（下一次写跟踪事件才推）
