@@ -23,6 +23,7 @@
 #include "../../../runtime/include/s2a_mono_wait.h"
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdarg.h>
@@ -3959,6 +3960,9 @@ static int bcdec_stop_until(uint64_t deadline) {
 
 #include "backend_vulkan_fp16_probe.inc"
 
+static void rpp_open(const char *cache_dir);
+static int rpp_stop_until(uint64_t deadline);
+
 // ---------------------------------------------------------------- 打开 / 关闭 / 能力
 
 nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
@@ -4111,6 +4115,7 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     bcdec_prewarm_open();
     texsub_open(g.d);
     g_open = 1;
+    rpp_open(d->cache_dir);
     tex_stg_prewarm();   // 只在这里轻触；不放进首个游戏帧（nvk_stg_pretouch=0 可关闭）
     report_ts_q_prewarm();   // 预热 2×64 槽 report_ts 时间戳查询池进 g_seg_q（nvk_seg_prewarm=0 可关闭）
     stg_headroom_prewarm();   // Step 2D10-B1：把标准 256 KiB 暂存池补齐预触至 192 块（48 MiB，遵守 1/3 预算与 OOM 熔断）
@@ -4229,6 +4234,12 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
         g.close_active = 0;
         pthread_mutex_unlock(&g_mu);
         return fail(err, NVN_GPU_E_TIMEOUT, "close 时限内 BC 解码管线仍在编译（保留资源，可再调一次）");
+    }
+    if (!rpp_stop_until(deadline)) {
+        pthread_mutex_lock(&g_mu);
+        g.close_active = 0;
+        pthread_mutex_unlock(&g_mu);
+        return fail(err, NVN_GPU_E_TIMEOUT, "close 时限内 RenderPass 预暖线程仍在收尾（保留资源，可再调一次）");
     }
 
     if (g.pending_probe.fence) {
@@ -8394,8 +8405,11 @@ struct pc_rp {
     VkAttachmentReference col[8], dref;
     VkRenderPass rp;
     VkExtent2D granularity;
+    uint64_t hash;
+    uint8_t prewarmed;
 };
 static struct pc_rp *g_pc_rp; static uint32_t g_pc_nrp, g_pc_rpcap;
+#include "backend_vulkan_rp_pre.inc"
 // 帧缓冲缓存：真机上「开通道内部」的帧缓冲一段读到 7.7–12.8 微秒/通道、未命中 25–34 个/帧
 // （未命中就只能 vkCreateFramebuffer，7–12 微秒一个）。表从 2048 加到 8192、探测 24 加到 32，专门压未命中率；
 // 反查表（pc_fb_note_desc / pc_drop_view_fast）在容量变大后仍然是按视图定点拆，不做全表扫描。
@@ -8428,11 +8442,16 @@ static VkRenderPass pc_pass(const VkRenderPassCreateInfo *ci, const VkAttachment
     }
     struct pc_rp k; memset(&k, 0, sizeof k); k.natt = natt; k.ncol = ncol; k.has_depth = dref != NULL;
     memcpy(k.att, att, natt * sizeof *att); memcpy(k.col, col, ncol * sizeof *col); if (dref) k.dref = *dref;
+    k.hash = pc_rp_key_hash(&k);
     pthread_mutex_lock(&g_pc_mu);
     for (uint32_t i = 0; i < g_pc_nrp; i++) {
         struct pc_rp *entry = &g_pc_rp[i];
-        if (memcmp(entry, &k, offsetof(struct pc_rp, rp))) continue;
+        if (entry->hash != k.hash || memcmp(entry, &k, offsetof(struct pc_rp, rp))) continue;
         pass = entry->rp;
+        if (entry->prewarmed) {
+            entry->prewarmed = 0;
+            __atomic_fetch_add(&g_rpp_stat[RPP_STAT_PRE_HIT], 1, __ATOMIC_RELAXED);
+        }
         if (granularity) {
             if (!entry->granularity.width || !entry->granularity.height)
                 vkGetRenderAreaGranularity(g.d, pass, &entry->granularity);
@@ -8447,6 +8466,7 @@ static VkRenderPass pc_pass(const VkRenderPassCreateInfo *ci, const VkAttachment
     if (g_pc_nrp == g_pc_rpcap) { uint32_t cap = g_pc_rpcap ? g_pc_rpcap * 2 : 64; struct pc_rp *n = realloc(g_pc_rp, cap * sizeof *n); if (n) { g_pc_rp = n; g_pc_rpcap = cap; } }
     if (g_pc_nrp < g_pc_rpcap) { k.rp = pass; g_pc_rp[g_pc_nrp++] = k; }   // 记不下（内存不够）：这个对象留到会话结束也没人销毁；只在分配失败时发生
     pthread_mutex_unlock(&g_pc_mu);
+    rpp_note_new(&k);
     return pass;
 }
 static uint32_t g_fb_gen;   // 帧缓冲缓存槽的代：槽被复用时，视图反查表里记的旧引用会因代不同而被忽略
