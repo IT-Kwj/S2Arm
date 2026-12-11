@@ -317,20 +317,6 @@ static void *warm_main(void *unused) {
     g_t0 = warm_now_ms();
     atomic_store(&g_wp_t0, warm_now_ns());
     struct nvk_gfx_warm_plan *gfx = NULL;
-    const int gfx_count = nvk_gfx_warm_begin(&gfx, warm_gfx_stopping, NULL);
-    if (gfx_count) {
-        atomic_store(&g_wp_total, gfx_count);
-        atomic_store(&g_wp_why, WARM_WHY_CONFIG);
-        atomic_store(&g_wp_phase, WARM_BG);
-        for (int i = 0; i < gfx_count; ++i) {
-            if (warm_stopping()) goto stopped;
-            nvk_gfx_warm_build(gfx, (size_t)i);
-            atomic_fetch_add(&g_gfx_done, 1);
-        }
-        if (warm_stopping()) goto stopped;
-        nvk_gfx_warm_finished(gfx);
-        nvk_gfx_warm_persist(gfx);
-    }
     int loaded = warm_load();
     if (loaded == -1) {   // 载入重试期间就收到 Stop：照常落盘退出（清单落盘归本线程）
         warm_log("nvk warm：载入清单时收到 Stop，清单没载入");
@@ -341,6 +327,28 @@ static void *warm_main(void *unused) {
         // Stop 时的清单落盘也要靠它（没有线程替它，那一步就只能回到 Stop 调用线程上做）。
         atomic_store(&g_why, WHY_NONE);
         warm_log("nvk warm：本局没有可用清单（%d），不预热，只做定期落盘", loaded);
+    }
+    // 包内配方预热排在清单载入之后：定期落盘要等「上一局清单已载入」这一步之后才做（先写会拿本局记录盖掉上一局的），
+    //   配方冷编可达数十秒（Mali-G710 冷局 38 秒），这段里照常定期落盘，进程被强杀也不丢本局前面的记录。
+    int64_t next_save = g_t0 + WARM_FIRST_SAVE_MS;
+    const int gfx_count = nvk_gfx_warm_begin(&gfx, warm_gfx_stopping, NULL);
+    if (gfx_count) {
+        atomic_store(&g_wp_total, gfx_count);
+        atomic_store(&g_wp_why, WARM_WHY_CONFIG);
+        atomic_store(&g_wp_phase, WARM_BG);
+        for (int i = 0; i < gfx_count; ++i) {
+            if (warm_stopping()) goto stopped;
+            nvk_gfx_warm_build(gfx, (size_t)i);
+            atomic_fetch_add(&g_gfx_done, 1);
+            const int64_t now = warm_now_ms();
+            if (now >= next_save) {
+                next_save = now + WARM_SAVE_MS;
+                warm_persist(0, "定期");
+            }
+        }
+        if (warm_stopping()) goto stopped;
+        nvk_gfx_warm_finished(gfx);
+        nvk_gfx_warm_persist(gfx);
     }
     struct nvk_prog_rec pr;
     struct nvk_pipe_rec qr;
@@ -356,7 +364,7 @@ static void *warm_main(void *unused) {
         atomic_store(&g_wp_why, WARM_WHY_CONFIG);
         atomic_store(&g_wp_phase, WARM_BG);
     }
-    int64_t last_log = warm_now_ms(), next_save = g_t0 + WARM_FIRST_SAVE_MS;
+    int64_t last_log = warm_now_ms();
     for (;;) {
         if (warm_stopping()) goto stopped;
         int did = 0;
