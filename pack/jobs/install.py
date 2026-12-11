@@ -4112,7 +4112,7 @@ def export_app(c, gid):
             devcert.stored(c)   # 证书缺件 → devcert_missing
             bid, _ = devcert.bundle_id(devcert.parse_profile(devcert.stored(c)[1]), gid)
             stage = tmp / "stage"
-            r = subprocess.run(["/usr/bin/ditto", "-x", "-k", str(ipa), str(stage)], capture_output=True, text=True) if os.name != "nt" else None
+            r = subprocess.run(["/usr/bin/ditto", "-x", "-k", str(ipa), str(stage)], capture_output=True, text=True) if sys.platform == "darwin" else None   # ditto 只有 Mac 有：Linux 原先也走它，FileNotFoundError
             if r is None:
                 import zipfile
                 with zipfile.ZipFile(ipa) as z:
