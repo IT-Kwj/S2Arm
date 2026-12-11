@@ -3366,7 +3366,9 @@ static int ub_skip(const char *key) {   // Whether this phase should drop draws 
     for (int i = 0; i < g_ub_nk[uc]; i++) { const char *k = g_ub_keys[uc][i]; if (k[0] == '@') continue; if (k[0] == '*' || !strncmp(key, k, strlen(k))) return 1; }
     return 0;
 }
-void nvn_be_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); if (g_ub_n) ub_frame(f); }
+static void par_footprint_mark(const char *why);   // pso_archive.h：强制打一行常驻管线（不等每满 256 条）
+void nvn_be_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); if (g_ub_n) ub_frame(f);
+    static _Atomic int first; if (f && !atomic_exchange(&first, 1)) par_footprint_mark("first frame"); }   // 首帧常驻（预建不得往上加：对照不预建的同款）
 // GPU timing registration: gpu_tag_begin(frame) before commit, gpu_tag_done(frame, GPU start, GPU end) on completion (seconds on the CACurrentMediaTime base).
 // Old-queue command buffers go through gpu_tag_f; the Metal 4 main submission backfills in the feedback of nvn_be_sub_commit (when switching to Metal 4 all the call sites were lost and the GPU column of the timing line became empty)
 static double gpu_tag_begin(uint64_t f) {   // 返回提交时刻（CACurrentMediaTime）：调用方原样交给 gpu_tag_done，GPU 不可能早于它开始
@@ -9790,15 +9792,21 @@ static void pso_user_record(const char *fmt, ...) {
 }
 #include "pso_archive.h"   // S2Arm: per-pipeline binary archive (after MacNativeGames, MIT)
 // Archive keys: a render pipeline by its pso_skey, as pso_user.tsv records it; nil (not archived) for a specialized fragment (readable-tile merge) or a diagnostic override
+// 键带深度模式（12-10）：同一顶点着色器两种深度模式用两个入口（main0 / main0_z，shader_build 按 load_depth_zero 取），编出的是两条不同的管线。
+//   原先键只按 pso_skey（着色器键 + 状态），两种模式同键：写手按键去重，分两批写时后一种被当重复丢掉；换模式开局拿另一种模式的批去查，没命中 par_drop 把好的条目也删了。
+//   两种都带（1 = near=0 入口，2 = GL 入口），没有回落到旧键：旧归档整体不命中、按新键重编重写一次
+static uint8_t par_depth_mode(NvShader *v) { return v ? (v->load_depth_zero ? 1 : 2) : 0; }
 static NSString *par_rkey(const pso_key *k, NvShader *vs, NvShader *fs, int merged, id fsfn) {
     if (fsfn || merged) return nil;
-    pso_skey sk; pso_skey_from(k, vs, fs, 0, NULL, &sk); return par_hash(&sk, sizeof sk);
+    struct { pso_skey sk; uint8_t depth; } b; memset(&b, 0, sizeof b);
+    pso_skey_from(k, vs, fs, 0, NULL, &b.sk); b.depth = par_depth_mode(vs);
+    return par_hash(&b, sizeof b);
 }
 static NSString *par_mkey(const pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs, uint32_t pad, int merged, id fsfn, NSString *opt_tag) {
     if (fsfn || merged || !ms) return nil;
-    struct { pso_skey sk; char tkey[24]; uint32_t pad; uint16_t mthr, tthr, tpay; uint8_t trelay; uint64_t opt_hash; } b;
+    struct { pso_skey sk; char tkey[24]; uint32_t pad; uint16_t mthr, tthr, tpay; uint8_t trelay, depth; uint64_t opt_hash; } b;
     memset(&b, 0, sizeof b);
-    pso_skey_from(k, ms, fs, 0, NULL, &b.sk);
+    pso_skey_from(k, ms, fs, 0, NULL, &b.sk); b.depth = par_depth_mode(ms);
     if (ts && ts->key[0]) memcpy(b.tkey, ts->key, strnlen(ts->key, sizeof b.tkey));
     b.pad = pad; b.mthr = ms->mesh_threads;
     if (ts) { b.tthr = ts->mesh_threads; b.tpay = ts->mesh_payload; b.trelay = ts->mesh_relay; }
@@ -13362,6 +13370,7 @@ static void spec_probe(MTLRenderPipelineDescriptor *d, NvShader *vs, NvShader *f
             g_sp.base_ns / 1e6 / n, g_sp.spec_ns / 1e6 / n, g_sp.full_ns / 1e6 / n);
     } } });
 }
+static int g_pb_only;   // nvn_pso_prebuild 在建：只写归档，建出的对象不交给开局、不进 g_pbase（不常驻，见那里）
 #include "nvn_hybrid.inc"   // 混合管线：拉取式顶点 + 特化（hybrid_get、pull_bind）
 // 单测闸门（t_nvn_hybrid）：非空时后台精确编译开始前先等它放行，单测据此让「精确那条还在编」这一刻确定成立，判据不随编译快慢 / 归档冷热变；产品里恒为空
 static dispatch_semaphore_t g_pp_test_hold;
@@ -13934,6 +13943,7 @@ static NvShader *warm_shader(NSString *key, int stage) {   // stage：种子键�
     return ok ? o : nil;
 }
 static void warm_enqueue(WarmItem *item) {
+    if (g_pb_only) return;   // 出包预建：建完即放
     os_unfair_lock_lock(&g_warm_lock);
     if (!g_warm_items) g_warm_items = [NSMutableArray array];   // the shader prefetch can come before (or without) the prewarm list
     [g_warm_items addObject:item];
@@ -14266,7 +14276,8 @@ static void warm_task_(WarmTask *t) {
             if (sh) { WarmItem *item = [WarmItem new]; item->kind = 0; item->key = t->key; item->shader = sh; warm_enqueue(item); g_warm_shaders++; }
             g_warm_done++; return;
         }
-        if ((t->kind == 1 || t->kind == 2) && pb_warm_full((g_warm_rps + g_warm_cps) - (g_warm_claim_rps + g_warm_claim_cps))) { g_warm_done += t->kind == 1 ? (long)t->rs.count : 1; return; }   // 管线额度：到预热线就停，剩下的首遇时建
+        // 出包预建（g_pb_only）不判这道线：建完即放、什么都不常驻，按「建了没认领」记数会把覆盖面砍掉（预编覆盖面不缩），还把没活着的条数写进地址额度（g_pb_unclaimed）
+        if ((t->kind == 1 || t->kind == 2) && !g_pb_only && pb_warm_full((g_warm_rps + g_warm_cps) - (g_warm_claim_rps + g_warm_claim_cps))) { g_warm_done += t->kind == 1 ? (long)t->rs.count : 1; return; }   // 管线额度：到预热线就停，剩下的首遇时建
         if (t->kind == 2) {
             NvShader *cs = warm_shader(t->key, 5); NSError *e = nil;
             if (cs && cs->tensor == 1) { g_warm_skip_fz++; g_warm_done++; return; }   // a tensor-core network program: never dispatched (nvn_tensor.inc), no pipeline
@@ -14572,6 +14583,10 @@ static int warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
              late == WARM_WHY_PLAYER ? "the player chose to play now" : late == WARM_WHY_FRONT ? "the load page let go (its own line gives why)" : late == WARM_WHY_LATER ? "a later start: this package was fully prewarmed before" : late == WARM_WHY_STALL ? "no line finished for DM_PSO_PREPARE_STALL_MS" :
              late == WARM_WHY_TAIL ? "every line taken, only the ones being built left; they finish on the prepare workers" : "the cap, DM_PSO_PREPARE_MAX_MS",
              (long)g_warm_done, lines, workers);
+        // 首帧前这段工人时间花在哪（12-10 真机：出包预建后首帧前 0 条真编译，等待仍到 11.9 秒；整局随包拉取基础管线查询 1327 次共 57 秒）：
+        //   截到此刻的拉取基础查询次数与耗时，余下（工人数 × 等待 − 查询）是从归档取精确管线等
+        if (atomic_load(&g_hy_pre_n)) MLOG("pipeline prepare: before the first frame the prewarm workers looked up %llu package pulling bases (%llu found), %.1f ms in all; %d prepare workers waited %.0f ms each",
+                                           (unsigned long long)atomic_load(&g_hy_pre_n), (unsigned long long)atomic_load(&g_hy_pre_hit), atomic_load(&g_hy_pre_ns) / 1e6, prepare_workers(), (bp_now() - t0) / 1e6);
         if (front) s2a_front_warm_released();
         { long left = lines - (long)g_warm_done; pthread_mutex_lock(&g_fe_mu); fe_bg_begin(&g_fe, left > 0 ? (uint64_t)left : 0, bp_now()); pthread_mutex_unlock(&g_fe_mu); }   // fe_stat.h ②
         dispatch_group_notify(g, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ pthread_mutex_lock(&g_fe_mu); fe_bg_end(&g_fe, bp_now()); pthread_mutex_unlock(&g_fe_mu); warm_finish();
@@ -14710,6 +14725,46 @@ int nvn_pso_harvest(const char *dir) {
     while (atomic_load(&g_warm_running)) usleep(10000);
     MLOG("pipeline harvest into %s: depth mode %s, %llu written, %llu failed to write, %.1f s", dir, dm, (unsigned long long)atomic_load(&g_par_written), (unsigned long long)atomic_load(&g_par_write_failed), (bp_now() - t0) / 1e9);
     return atomic_load(&g_par_written) ? 0 : 1;
+}
+// 出包末尾预建开局管线（iOS 手机出包，12-10）：这一款开局的前半段提前到出包末尾跑——同一进程接着点开始就是这一款（今天本来一进程一款），
+//   不另起一套：调用方先按开局同一套路径写好环境（S2A_GAME_DATA / DM_MSL_DIR / DM_NVN_SHMAP / DM_PSO_USER，host_adapt.m s2a_direct_paths_ahead），
+//   这里照开局建设备、读映射表、开本机归档（pipelines/ 在 DM_PSO_USER 旁、身份 identity.json 同开局：系统升级 / 换翻译链就整档作废重建，不另加门），
+//   按预热清单（随包种子 + 本机清单）在满核上建完，编出的管线照开局写进本机归档。深度模式出包时不知道（游戏开局 nvnDeviceSetDepthMode 才定），
+//   两种各建一遍：先 near=0、再 GL（NVN 缺省）。开局那一次预热不再跑（g_warm_started）：清单全建过了，游戏用到的这一种在内存里、另一种在归档里，
+//   加载页收不到预热进度 = 没有要等的（不给假进度）。本进程图形层已起过（已开局 / 已预建）回 2，不动任何状态。
+//   回 0 = 建完（*lines 清单行数，*compiled 真现编条数，*written 写进归档条数）；1 = 失败（原因已进日志）
+static void par_drain(void) { for (;;) { pthread_mutex_lock(&g_par_mu); int busy = g_par_writer || g_par_todo.count; pthread_mutex_unlock(&g_par_mu); if (!busy) return; usleep(10000); } }
+int nvn_pso_prebuild(long *lines, uint64_t *compiled, uint64_t *written) {
+    *lines = 0; *compiled = *written = 0;
+    if (g_dev || g_warm_started) { MLOG("pipeline prebuild: the graphics layer already started in this process (a run or an earlier prebuild): nothing done"); return 2; }
+    if (!getenv("DM_NVN_SHMAP") || !getenv("DM_MSL_DIR") || !pso_user_path()) { MLOG("【红】 pipeline prebuild: DM_NVN_SHMAP, DM_MSL_DIR and DM_PSO_USER (or DM_SAVE) must be set as a run sets them"); return 1; }
+    g_warm_started = 1;   // 映射表读完不起开局预热（shmap_load_once 末尾 warm_start）：下面按两种深度模式自己建
+    // 只写归档、不留对象（D-8JM3：长局常驻管线 4655 个、其中预热了没认领的 1274 个，Metal 到 6852 MB 爆内存）：建出的管线 / 着色器不进交接队列 g_warm_items、
+    //   不先取随包拉取基础进 g_pbase，建完即放；两种深度模式里开局只用得上一种，留着另一半永远没人认领。开局按归档命中现取，常驻同不预建时一样
+    g_pb_only = 1;
+    uint64_t t0 = bp_now();
+    mtl_init(); shmap_load(); par_open_dir();
+    if (!g_par_on) { MLOG("【红】 pipeline prebuild: the device pipeline archive did not open (DM_PSO_ARCHIVE=0, or no folder): nothing to keep the pipelines in"); return 1; }
+    NSArray<NSString *> *paths = warm_paths(1);
+    NSArray<WarmTask *> *tasks = paths ? warm_parse(paths, lines) : @[];
+    uint64_t c0 = atomic_load(&g_par_compiled), w0 = atomic_load(&g_par_written);
+    for (int pass = 0; pass < 2 && tasks.count; pass++) {
+        nvn_be_set_depth_zero(pass == 0);
+        uint64_t tp = bp_now(), cp = atomic_load(&g_par_compiled);
+        dispatch_apply(tasks.count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) { warm_task(tasks[i]); });
+        MLOG("pipeline prebuild: depth mode %s, %lu tasks in %.1f s, %llu really compiled", pass == 0 ? "near=0" : "near=-w (GL)", (unsigned long)tasks.count,
+             (bp_now() - tp) / 1e9, (unsigned long long)(atomic_load(&g_par_compiled) - cp));
+        g_warm_rps = g_warm_cps = g_warm_shaders = 0; g_warm_mps = 0;   // 建完即放：预建的计数不留给开局（常驻读数、单测 ⑥）
+        par_drain();   // 这一遍写完再起下一遍：两种模式分批写（键不带深度模式时后一批被当重复丢掉，单测 ① 判的就是这一种）
+    }
+    par_drain();   // 归档写手（par_writer，后台）把记下的都写完才算预建完：出包之后 App 被杀，下次开局照样命中
+    g_pb_only = 0;
+    sh_release_unused();   // 着色器库同预热结束时一样放（iOS 缺省放）：开局首用重读
+    atomic_store(&g_wp_phase, WARM_DONE);
+    *compiled = atomic_load(&g_par_compiled) - c0; *written = atomic_load(&g_par_written) - w0;
+    MLOG("pipeline prebuild into %s: %ld list lines × 2 depth modes, %llu really compiled, %llu written into the archive, %llu failed to write, %.1f s",
+         g_par_dir.UTF8String, *lines, (unsigned long long)*compiled, (unsigned long long)*written, (unsigned long long)atomic_load(&g_par_write_failed), (bp_now() - t0) / 1e9);
+    return 0;
 }
 static id<MTLDepthStencilState> dss_get(int has_depth, int has_stencil) {
     nvn_dss_key k = nvn_dss_key_of(S.ds, S.st_vmask, S.st_wmask, has_depth, has_stencil);   // 键只含生效字段（nvn_obj.h），描述也按它建

@@ -90,8 +90,11 @@ static _Atomic uint64_t g_par_ser_failed;   // 序列化没成的批（Metal 返
 static __thread int par_write_in_place;                                  // the prewarm's threads: what they compile is noted for writing (par_flush_bg)
 static NSMutableArray *g_par_todo;                                       // @[key, descriptor] noted by the prewarm, written beside it (par_writer)
 
+static _Atomic uint64_t g_par_stamp_dropped;     // 只读计数（单测 t_nvn_pso_identity ⑥⑨）：意外整目录删（没有戳 / 戳读坏，打红）删掉的归档条数
+static _Atomic uint64_t g_par_identity_rebuilt;  // 只读计数（单测 t_nvn_pso_identity ⑧）：身份某字段变了（os / chain / schema / gpu，普通行）一次性重编的条数
+// schema 2（12-10）：键带深度模式（nvn_mtl.m par_rkey / par_mkey）；按旧键写的归档整份作废重编，不留旧键条目
 static NSDictionary *par_identity(id<MTLDevice> dev) {
-    return @{@"schema": @1, @"chain": @DMSH_CHAIN, @"gpu": dev.name ?: @"?", @"os": NSProcessInfo.processInfo.operatingSystemVersionString ?: @"?"};
+    return @{@"schema": @2, @"chain": @DMSH_CHAIN, @"gpu": dev.name ?: @"?", @"os": NSProcessInfo.processInfo.operatingSystemVersionString ?: @"?"};
 }
 static NSString *par_hash(const void *bytes, size_t n) {
     uint8_t d[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(bytes, (CC_LONG)n, d);
@@ -213,6 +216,12 @@ static void par_open_dir(void) {
             if (n) MLOG("pipeline archive: removed %lu build folders Metal left behind in earlier runs", (unsigned long)n);
         });
         NSString *stamp_path = [g_par_dir stringByAppendingPathComponent:@"identity.json"];
+        // 收割（g_par_harvest）写的是出包的随包目录 shaders/direct/pipelines/：里面已有出包阶段 cs_pipelines.py 用 metal-tt 按目标 GPU 架构离线编的计算管线（多架构胖文件，
+        //   不属于哪一台设备），本机身份不适用——不比、不删、不写戳（12-10：原先没有 identity.json 就当身份不符整目录删，收割把出包编的 756 条计算管线清空）
+        if (g_par_harvest) {
+            NSUInteger had = 0; for (NSString *name in [fm contentsOfDirectoryAtPath:g_par_dir error:nil] ?: @[]) if ([name hasSuffix:@".metalarchive"]) had++;
+            MLOG("pipeline harvest into the package folder %s: %lu archives already there (made at packing time), kept", g_par_dir.UTF8String, (unsigned long)had);
+        } else {
         NSData *sd = [NSData dataWithContentsOfFile:stamp_path];
         NSDictionary *stamp = sd ? [NSJSONSerialization JSONObjectWithData:sd options:0 error:nil] : nil;
         NSDictionary *now = par_identity(g_dev);
@@ -223,18 +232,31 @@ static void par_open_dir(void) {
             MLOG("pipeline archive: the stored identity had no GPU name (written before the device existed by an older build): taken as this device's %s, kept", [now[@"gpu"] UTF8String]);
         }
         if (![stamp isEqual:now] && [fm fileExistsAtPath:g_par_dir]) {
-            if (stamp) {   // which entries differ, old → new: an archive dropped again on the next run with nothing visibly changed needs the values to place it
+            // 有戳、能读：系统升级（os）、App 更新（chain）、归档格式升级（schema）、换手机 / 备份恢复（gpu）都是预期的一次性重编，打普通行写明哪个字段变了；
+            //   没有戳、戳读坏才是意外（写坏了或被外部动过），打【红】（12-10 维护者：升级后每张诊断卡都会有的行打红，分诊会当缺陷查）
+            NSString *reason = sd ? @"identity.json unreadable" : @"no identity.json (folder not written by this layer, or by a build before identities)";
+            int expected = [stamp isKindOfClass:NSDictionary.class];
+            if (expected) {   // which entries differ, old → new: an archive dropped again on the next run with nothing visibly changed needs the values to place it
                 NSMutableString *diff = [NSMutableString string]; NSMutableSet *keys = [NSMutableSet setWithArray:now.allKeys]; [keys addObjectsFromArray:[stamp isKindOfClass:NSDictionary.class] ? stamp.allKeys : @[]];
                 for (NSString *k in [keys.allObjects sortedArrayUsingSelector:@selector(compare:)]) {
                     id o = [stamp isKindOfClass:NSDictionary.class] ? stamp[k] : nil, n = now[k];
                     if (!(o == n || [o isEqual:n])) [diff appendFormat:@"%s%@ \"%@\" → \"%@\"", diff.length ? "; " : "", k, o ?: @"(none)", n ?: @"(none)"];
                 }
-                MLOG("pipeline archive: the OS version, GPU or translation chain changed (%s): removed, built again", diff.length ? diff.UTF8String : "stamp unreadable");
+                reason = diff;
+            }
+            NSUInteger n = 0; for (NSString *name in [fm contentsOfDirectoryAtPath:g_par_dir error:nil] ?: @[]) if ([name hasSuffix:@".metalarchive"]) n++;
+            if (expected) {
+                atomic_fetch_add(&g_par_identity_rebuilt, n);
+                MLOG("pipeline archive %s: the OS version, translation chain, archive format or GPU changed (%s): %lu archives built again once", g_par_dir.UTF8String, reason.UTF8String, (unsigned long)n);
+            } else {
+                atomic_fetch_add(&g_par_stamp_dropped, n);
+                MLOG("【红】 pipeline archive %s: %lu archives removed, built again: %s", g_par_dir.UTF8String, (unsigned long)n, reason.UTF8String);
             }
             [fm removeItemAtPath:g_par_dir error:nil];
         }
         [fm createDirectoryAtPath:g_par_dir withIntermediateDirectories:YES attributes:nil error:nil];
         [[NSJSONSerialization dataWithJSONObject:now options:NSJSONWritingSortedKeys error:nil] writeToFile:stamp_path atomically:YES];
+        }
         g_par_have = [NSMutableSet set]; g_par_open = [NSMutableDictionary dictionary]; uint64_t bytes = 0;
         for (NSString *name in [fm contentsOfDirectoryAtPath:g_par_dir error:nil] ?: @[]) if ([name hasSuffix:@".metalarchive"] && ![name hasPrefix:@"batch-"]) {
             [g_par_have addObject:name.stringByDeletingPathExtension];
@@ -460,6 +482,7 @@ static void par_note(NSString *key, id desc) {
 //   正在写的那一批不等（收局有 1.5 s 兜底，丢一批下次再写），它随 _exit 结束；不留任何标记，下一局照常写
 void s2a_pso_archive_exit(void);
 void s2a_pso_archive_exit(void) {
+    par_footprint_mark("run end");   // 收局常驻（同首帧那行一起判预建没往上加）
     pthread_mutex_lock(&g_par_mkmu);
     atomic_store(&g_par_closing, 1);
     pthread_mutex_unlock(&g_par_mkmu);
@@ -475,6 +498,11 @@ static _Atomic uint64_t g_par_dedup, g_par_dedup_ns;   // 等了别人在编的�
 // 只读计数（单测按事件判、不量墙钟，t_nvn_pso_inflight）：进入「等别人在编的同键」的次数；编完时慢编译定时器还没到的次数。不改行为
 static _Atomic uint64_t g_par_wait_enter, g_par_slow_fast;
 static void pb_footprint_line(uint64_t built, uint64_t hit, uint64_t compiled);   // nvn_pso_budget.inc：每 256 条一行常驻条数与占用（D-EH7W）
+// 首帧 / 收局各强制打一行常驻（每满 256 条那行在建得少的局里可能一行都没有，判不了首帧常驻）
+static void par_footprint_mark(const char *why) {
+    uint64_t h = atomic_load(&g_par_hits), m = atomic_load(&g_par_misses);
+    MLOG("pipeline footprint at the %s:", why); pb_footprint_line(h + m, h, m);
+}
 static void par_count(int hit) {
     uint64_t h = hit ? atomic_fetch_add(&g_par_hits, 1) + 1 : atomic_load(&g_par_hits), m = hit ? atomic_load(&g_par_misses) : atomic_fetch_add(&g_par_misses, 1) + 1;
     if (!((h + m) & 255)) pb_footprint_line(h + m, h, m);

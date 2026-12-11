@@ -51,6 +51,7 @@ static const struct { const char *key, *py; double prior_s; int kind, gpu; } ST[
     [S2A_OPP_PACKAGE]        = {"onphonePack.stage.package", "package", 5, K_PY, 0},
     [S2A_OPP_SIGN]           = {"onphonePack.stage.sign", NULL, 5, K_C, 0},
     [S2A_OPP_INSTALL]        = {"onphonePack.stage.install", NULL, 15, K_C, 0},
+    [S2A_OPP_PREBUILD]       = {"onphonePack.stage.prebuild", NULL, 20, K_C, 1},   // 建管线用 Metal：后台不跑（同段 7）
 };
 
 const char *s2a_onphone_pack_stage_key(int s) { return s >= 0 && s < S2A_OPP_COUNT ? ST[s].key : ""; }
@@ -67,6 +68,7 @@ NSString *s2a_onphone_pack_stage_name(int s) {   // 键逐个写成字面量（t
         case S2A_OPP_PACKAGE: return S2AL(@"onphonePack.stage.package");
         case S2A_OPP_SIGN: return S2AL(@"onphonePack.stage.sign");
         case S2A_OPP_INSTALL: return S2AL(@"onphonePack.stage.install");
+        case S2A_OPP_PREBUILD: return S2AL(@"onphonePack.stage.prebuild");
         default: return @"";
     }
 }
@@ -576,6 +578,34 @@ fail:
     snprintf(why, wn, "%s", e.localizedDescription.UTF8String ?: "?"); plog("【红】装库失败：%s", e.description.UTF8String); return 1;
 }
 
+// ---- 预建开局管线（段 12，12-10） ----
+// 这一款开局的前半段提前到出包末尾跑：按开局同一套取法定路径（启动上下文按款解析 → S2A_GAME_DATA / S2A_DOCS，宿主 direct_paths 同一份逻辑 → 着色器库 /
+//   映射表 / DM_PSO_USER），图形层照开局建设备、读映射表、开本机归档（wire/<号>/pipelines，身份同开局），按种子两种深度模式各建一遍写进归档
+//   （graphics/nvn/gfx/nvn/nvn_mtl.m nvn_pso_prebuild）。本进程从此就是这一款的（今天本来一进程一款：app.m library_play_go），
+//   同进程接着点开始直接用；点别款走已有的「重开 App」。建不成不拦出包（游戏已装好，只是首局照旧现编），原因进日志与段结论
+void s2a_direct_paths_ahead(uint64_t pid) __attribute__((weak_import));                              // graphics/nvn/host_adapt.m
+int nvn_pso_prebuild(long *lines, uint64_t *compiled, uint64_t *written) __attribute__((weak_import));   // graphics/nvn/gfx/nvn/nvn_mtl.m
+int s2a_app_bind_game(const char *gid);   // ios/app.m：本进程绑定这一款；已绑别款 / 已开过局回非 0
+static int stage_prebuild(char *why, size_t wn) {
+    (void)why; (void)wn;
+    if (!s2a_direct_paths_ahead || !nvn_pso_prebuild) { cverdict("写进归档的开局管线", 0, "这个宿主没有直连图形层", NULL); return 0; }
+    s2a_launch_ctx c; char w[600] = "";
+    if (s2a_launch_ctx_resolve_game(&c, s2a_launch_ctx_bundle_dir(), getenv("HOME"), G.gid, w, sizeof w)) {
+        plog("【黄】预建开局管线：按款解析启动上下文失败（%s），不预建，首局开局时照旧建", w); cverdict("写进归档的开局管线", 0, "启动上下文解析失败：", w); return 0; }
+    if (s2a_app_bind_game(G.gid)) {
+        plog("预建开局管线：本进程已开过局或已为别的游戏预建（一进程一款），这一款不预建，开局时照旧建"); cverdict("写进归档的开局管线", 0, "本进程已绑定别的游戏", NULL); return 0; }
+    setenv("S2A_GAME_DATA", c.game_data, 1); setenv("S2A_DOCS", c.docs, 1);   // 同开局 launchctx.c export_env；选游戏时按同一上下文再写一遍，值相同
+    native_progress(0.05);
+    s2a_direct_paths_ahead(strtoull(G.gid, NULL, 16));   // 程序号 = 游戏号（单程序款；多程序合集根程序同号，切程序时宿主照旧换路径）
+    long lines = 0; uint64_t compiled = 0, written = 0;
+    int rc = nvn_pso_prebuild(&lines, &compiled, &written);
+    native_progress(1);
+    if (rc) { plog("【黄】预建开局管线没做成（退出 %d，原因见上面图形层的行），首局开局时照旧建", rc); cverdict("写进归档的开局管线", 0, "图形层预建失败，见 host.log", NULL); return 0; }
+    plog("预建开局管线：清单 %ld 行 × 两种深度模式，预建 %llu 条，写入归档 %llu 条（%s）", lines, (unsigned long long)compiled, (unsigned long long)written, getenv("DM_PSO_USER") ?: "?");
+    cverdict("写进归档的开局管线", (long)written, lines ? "清单里的管线归档里都已有（之前建过）" : "这一款没有预热清单（种子 / 本机清单都没有）", NULL);
+    return 0;
+}
+
 // ---- 编排线程 ----
 
 // 出包结束（出好 / 失败 / 取消，G.active 已清）：起装完后台编。出好的那款排最前（段 7 留下的逐对清单，种子里的对先编；没编到的运行时用基础版本顶上），
@@ -622,7 +652,7 @@ static void *runner(void *a) {
             g_cverdict[0] = 0;
             if (s == S2A_OPP_SHADER_BUILD) { pthread_mutex_lock(&g_mu); G.degrade[0] = 0; pthread_mutex_unlock(&g_mu); }   // 段 7 重跑：降级原因按这一次的结果重算
             if (ST[s].kind == K_PY) rc = run_py_stage(s, &res, why, sizeof why);
-            else rc = s == S2A_OPP_SIGN ? stage_sign(why, sizeof why) : stage_install(why, sizeof why);
+            else rc = s == S2A_OPP_SIGN ? stage_sign(why, sizeof why) : s == S2A_OPP_INSTALL ? stage_install(why, sizeof why) : stage_prebuild(why, sizeof why);
             pthread_mutex_lock(&g_mu);
             if (G.cancel || rc == 2) goto cancelled;
             if (s == S2A_OPP_IDENTIFY && !rc) {

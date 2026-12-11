@@ -1244,9 +1244,20 @@ int s2a_shell_game_sign_state(const char *gid) {
     g_sign_cache[@(gid)] = @[@(mt), @(g_cert_gen), @(rj != nil), @(st)];
     return st;
 }
+// 出包末尾预建开局管线（ios/onphone_pack.m stage_prebuild）把本进程绑定到那一款：图形层已按它建了设备、读了映射表、开了归档（一进程一款，
+//   同开局之后）。只在还没开过局、没绑过别款时绑上（回 0）；同一款再绑也回 0。出包线程调，主线程读：先写号再置标记
+static char g_bound_gid[17]; static _Atomic int g_bound;
+int s2a_app_bind_game(const char *gid) {
+    if (atomic_load(&g_game_picked)) return 1;
+    if (atomic_load(&g_bound)) return strcmp(g_bound_gid, gid) ? 1 : 0;
+    snprintf(g_bound_gid, sizeof g_bound_gid, "%s", gid); atomic_store(&g_bound, 1);
+    LOG("游戏库：本进程已为 %s 预建开局管线，同一进程只开这一款", gid);
+    return 0;
+}
 static void library_play_go(const char *gid, S2ASceneDelegate *sd) {
-    if (atomic_load(&g_game_picked)) {
-        LOG("游戏库：同一进程第二次 Play %s，拒绝（一进程一款）", gid);
+    if (atomic_load(&g_game_picked) || (atomic_load(&g_bound) && strcmp(g_bound_gid, gid))) {
+        if (atomic_load(&g_game_picked)) LOG("游戏库：同一进程第二次 Play %s，拒绝（一进程一款）", gid);
+        else LOG("游戏库：本进程已为 %s 预建开局管线，Play %s 拒绝（一进程一款）", g_bound_gid, gid);
         top_alert(sd.window, S2AL(@"app.library.reopen.title"), S2AL(@"app.library.reopen.message")); return;
     }
 #if !TARGET_OS_TV

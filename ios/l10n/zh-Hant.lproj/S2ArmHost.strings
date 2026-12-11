@@ -852,6 +852,7 @@
 "onphonePack.stage.package" = "程式包";
 "onphonePack.stage.sign" = "簽名";
 "onphonePack.stage.install" = "裝進遊戲庫";
+"onphonePack.stage.prebuild" = "預建開局管線";
 "onphonePack.stage.all" = "全部步驟";
 "onphonePack.stageOf" = "第 %d 段 / 共 %d 段：%@";
 "onphonePack.status.done" = "已完成";
