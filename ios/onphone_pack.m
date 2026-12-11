@@ -90,6 +90,9 @@ static struct {
     s2a_opp_cb cb; void *ctx;
     double last_notify;
     long s7_keys;                     // 段 7 着色器数（进度文件「直连库·翻译与收尾」的总数）：段 7 先验 = 数 × S7_PER_KEY_S
+    char s7_ph[64]; double s7_ph_t0;  // 段 7 当前分步名与它开始时的在跑时钟（暂停不计）
+    struct { double t, f; } s7_h[256]; int s7_hn;   // 本分步近 300 秒的（在跑时钟, 完成比），算速度用
+    double s7_rem;                    // 段 7 还要多少秒（s2a_opp_s7_rem；< 0 = 没有，退回整段算法）
     double total_shown;               // 显示过的总进度（只增不减）
 } G;
 // Python 线程（一个进程只起一次，常驻）
@@ -118,7 +121,9 @@ static void clock_run_locked(int on) {
     if (on && !G.run_t0) { G.run_t0 = t; G.stage_t0 = t; }
     if (!on && G.run_t0) { G.elapsed_acc += t - G.run_t0; G.stage_acc += t - G.stage_t0; G.run_t0 = G.stage_t0 = 0; }
 }
-static const double S7_PER_KEY_S = 0.07;   // 段 7 每支着色器先验秒数（12-09 Mac 判官一款大型 3D 游戏 4 路 20733 支 1615 秒 ≈ 0.078，含已挪出的基础管线约 385 秒）
+static const double S7_PER_KEY_S = 0.11;   // 段 7 每支着色器先验秒数（12-11 实机冷局一款大型 3D 游戏 20733 支 2299 秒 ≈ 0.11；原先 0.07 取自 Mac 判官 4 路）
+static double run_clock_locked(void) { return G.elapsed_acc + (G.run_t0 ? now_s() - G.run_t0 : 0); }   // 本单在跑时钟（暂停不计）
+static void s7_reset_locked(void) { G.s7_ph[0] = 0; G.s7_ph_t0 = 0; G.s7_hn = 0; G.s7_rem = -1; }
 static void snap_locked(s2a_opp_snapshot *o) {
     memset(o, 0, sizeof *o);
     o->state = G.state; o->stage = G.stage; memcpy(o->status, G.status, sizeof o->status);
@@ -133,7 +138,9 @@ static void snap_locked(s2a_opp_snapshot *o) {
     }
     if (G.s7_keys > 0) prior[S2A_OPP_SHADER_BUILD] = G.s7_keys * S7_PER_KEY_S;
     int run = G.status[G.stage] == S2A_OPP_ST_RUNNING;
-    o->eta_s = s2a_opp_eta(S2A_OPP_COUNT, prior, done, run ? G.stage : G.stage + 1, run ? o->stage_frac : 0, run ? o->stage_elapsed_s : 0, &o->eta_rated);
+    if (run && G.stage == S2A_OPP_SHADER_BUILD && G.s7_rem >= 0) {   // 段 7：按分步速度估（s2a_opp_s7_rem），后面各段照旧先验
+        o->eta_s = G.s7_rem + s2a_opp_eta(S2A_OPP_COUNT, prior, done, G.stage + 1, 0, 0, NULL); o->eta_rated = 1;
+    } else o->eta_s = s2a_opp_eta(S2A_OPP_COUNT, prior, done, run ? G.stage : G.stage + 1, run ? o->stage_frac : 0, run ? o->stage_elapsed_s : 0, &o->eta_rated);
     double tf = G.state == S2A_OPP_DONE ? 1 : o->elapsed_s + o->eta_s > 0 ? o->elapsed_s / (o->elapsed_s + o->eta_s) : 0;
     if (tf > G.total_shown) G.total_shown = tf;
     o->total_frac = G.total_shown;
@@ -273,7 +280,7 @@ static void tail_progress(void) {   // 读进度文件里这一分步开始后�
     pthread_mutex_lock(&g_mu); off_t off = g_progress_off; int ov = G.frac_override, s7 = G.stage == S2A_OPP_SHADER_BUILD; pthread_mutex_unlock(&g_mu);
     if (ov || !g_progress_path[0]) return;
     FILE *f = fopen(g_progress_path, "r"); if (!f) return;
-    char buf[65536]; long done = -1, total = 0, keys = 0; double f7 = -1; off_t end = off;
+    char buf[65536]; long done = -1, total = 0, keys = 0; double f7 = -1; off_t end = off; char ph[64] = ""; double phf = -1;
     if (!fseeko(f, off, SEEK_SET)) {
         size_t n = fread(buf, 1, sizeof buf - 1, f); buf[n] = 0;
         char *p = buf, *nl;
@@ -282,7 +289,7 @@ static void tail_progress(void) {   // 读进度文件里这一分步开始后�
             char *c[4] = {0}; int k = 0; for (char *q = p; k < 4 && q; k++) { c[k] = q; q = strchr(q, '\t'); if (q) *q++ = 0; }
             if (k == 4) {
                 long d = strtol(c[2], NULL, 10), tt = strtol(c[3], NULL, 10);
-                if (s7) { double x = s2a_opp_s7_frac(c[1], d, tt, &keys); if (x >= 0) f7 = x; }
+                if (s7) { double x = s2a_opp_s7_frac(c[1], d, tt, &keys); if (x >= 0) f7 = x; if (tt > 0) { snprintf(ph, sizeof ph, "%s", c[1]); phf = (double)(d < 0 ? 0 : d > tt ? tt : d) / tt; } }
                 else { done = d; total = tt; }
             }
             p = nl + 1;
@@ -294,6 +301,15 @@ static void tail_progress(void) {   // 读进度文件里这一分步开始后�
     if (g_progress_off == end && !G.frac_override) {
         if (keys > 0) G.s7_keys = keys;
         if (s7 && f7 >= 0) G.stage_frac = G.sub_lo + (G.sub_hi - G.sub_lo) * f7;
+        if (s7 && ph[0] && phf >= 0) {   // 段 7 分步速度：分步换了就从头记；只留近 300 秒
+            double rc = run_clock_locked();
+            if (strcmp(ph, G.s7_ph)) { snprintf(G.s7_ph, sizeof G.s7_ph, "%s", ph); G.s7_ph_t0 = rc; G.s7_hn = 0; }
+            int k = 0; for (int i = 0; i < G.s7_hn; i++) if (rc - G.s7_h[i].t <= 300) G.s7_h[k++] = G.s7_h[i];
+            G.s7_hn = k; if (G.s7_hn == (int)(sizeof G.s7_h / sizeof G.s7_h[0])) { memmove(G.s7_h, G.s7_h + 1, sizeof G.s7_h - sizeof G.s7_h[0]); G.s7_hn--; }
+            G.s7_h[G.s7_hn].t = rc; G.s7_h[G.s7_hn].f = phf; G.s7_hn++;
+            double dt = rc - G.s7_h[0].t, df = phf - G.s7_h[0].f, rate = dt >= 30 && df > 0 ? df / dt : 0;
+            G.s7_rem = s2a_opp_s7_rem(G.s7_ph, phf, rate, G.s7_keys, rc - G.s7_ph_t0);
+        }
         else if (!s7 && done >= 0 && total > 0) G.stage_frac = G.sub_lo + (G.sub_hi - G.sub_lo) * (double)(done > total ? total : done) / total;
     }
     pthread_mutex_unlock(&g_mu);
@@ -305,6 +321,7 @@ static void *sampler(void *a) {
         pthread_mutex_lock(&g_mu); int act = G.active; pthread_mutex_unlock(&g_mu);
         if (!act) return NULL;
         tail_progress();
+        static unsigned tick; if (++tick % 120 == 0) { pthread_mutex_lock(&g_mu); if (G.active && G.state == S2A_OPP_RUNNING) save_job_locked(); pthread_mutex_unlock(&g_mu); }   // 每 30 秒落一次已用时间（12-11 xres：段 7 中途被杀，续跑「已用」从 19:52 掉成 2:32）
         uint64_t fp = footprint(), av = os_proc_available_memory();
         pthread_mutex_lock(&g_mu); G.fp = fp; G.av = av; if (fp > G.peak) G.peak = fp; notify_locked(0); pthread_mutex_unlock(&g_mu);
     }
@@ -599,7 +616,7 @@ static void *runner(void *a) {
             if (G.status[s] == S2A_OPP_ST_DONE || G.status[s] == S2A_OPP_ST_SKIPPED) continue;
             G.stage = s;
             if (gate_locked(stage_gpu_locked(s))) goto cancelled;
-            G.status[s] = S2A_OPP_ST_RUNNING; G.stage_frac = 0; G.sub_lo = 0; G.sub_hi = 1; G.frac_override = 0; G.sub_gpu = 0; G.stage_acc = 0; G.stage_t0 = G.run_t0 ? now_s() : 0;
+            G.status[s] = S2A_OPP_ST_RUNNING; G.stage_frac = 0; G.sub_lo = 0; G.sub_hi = 1; G.frac_override = 0; G.sub_gpu = 0; s7_reset_locked(); G.stage_acc = 0; G.stage_t0 = G.run_t0 ? now_s() : 0;
             plog("▶ 段 %d「%s」开始：phys_footprint %.1f MB，可用 %.1f MB", s + 1, ST[s].key, footprint() / 1048576.0, os_proc_available_memory() / 1048576.0);
             notify_locked(1);
             pthread_mutex_unlock(&g_mu);

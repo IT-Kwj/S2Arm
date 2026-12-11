@@ -38,6 +38,8 @@ int s2a_opp_test_action(const char *v, const char *docs, char *path, size_t cap)
 // 手机出包要不要关自动锁屏（12-11：出包在跑、App 在前台就不锁屏，不管出包页开没开——锁屏就等于暂停出包）：
 //   state 是 onphone_pack.h 的 S2A_OPP_*；在跑 / 正在暂停（还没走到检查点）→ 1，其余（停着、出完、失败、取消、没活）→ 0
 int s2a_opp_keep_awake(int state);
+// 段 7 还要多少秒：phase 进度文件分步名，frac 分步完成比，rate 本分步近 300 秒每秒完成比（≤ 0 = 没测出），keys 着色器数，phase_elapsed 本分步已用秒；认不出 → −1
+double s2a_opp_s7_rem(const char *phase, double frac, double rate, long keys, double phase_elapsed);
 
 // 出包终态文件 <工作目录>/pack.state（12-10）：脚本判「这一单出完没有、成没成」只认这个，不 grep 给人看的日志文案（文案一改就失效）。
 //   一行 JSON：{"run_id":"<本单号>","state":"running|ok|fail|cancelled","gid":"<游戏号>","stage":<段序号，从 1 起>}。

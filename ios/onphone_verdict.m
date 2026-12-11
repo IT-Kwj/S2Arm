@@ -64,10 +64,11 @@ int s2a_opp_degrade_note(const char *fmt, const char *reason, char *out, size_t 
 //   12-10 起采样模拟并进 main0（S2A.Dsh FsSe），原先 478 秒的「采样模拟变体」两段没有了，按 395 : 327 重分）。
 //   原先段内比例取进度文件最后一行，五个计数器各自从 0 数到满，段内进度条反复跑满又回 0；按占比拼成一条随时间走的。段 7 最后 1% 留给基础管线清单
 static const struct { const char *name; double lo, hi; } S7[] = {
-    {"直连库·直连抽取", 0.00, 0.01}, {"直连库·翻译与收尾", 0.01, 0.54},
-    {"直连库·编批库准备·摘要", 0.54, 0.545}, {"直连库·两张表", 0.54, 0.545}, {"直连库·编批库准备·查缓存", 0.545, 0.55},
-    {"直连库·编批库（MB）", 0.55, 0.98},
-    {"直连库·顶点补齐变体改写", 0.98, 0.985}, {"直连库·顶点补齐变体", 0.985, 0.99},
+    // 12-11 按实机冷局实测重定（段 7 提速后，采样模拟并进 main0、不再单独成段）：翻译 17%、编批库 76%、拉取库 5%（xcold 2299 s：394 / 1742 / 123）
+    {"直连库·直连抽取", 0.00, 0.01}, {"直连库·翻译与收尾", 0.01, 0.18},
+    {"直连库·编批库准备·摘要", 0.18, 0.185}, {"直连库·两张表", 0.18, 0.185}, {"直连库·编批库准备·查缓存", 0.185, 0.19},
+    {"直连库·编批库（MB）", 0.19, 0.93}, {"直连库·顶点补齐变体改写", 0.93, 0.935}, {"直连库·顶点补齐变体", 0.935, 0.94},
+    {"直连库·拉取库", 0.94, 0.99},
 };
 double s2a_opp_s7_frac(const char *phase, long done, long total, long *keys) {
     if (!phase || total <= 0) return -1;
@@ -125,3 +126,25 @@ int s2a_opp_state_json(const char *run_id, const char *state, const char *gid, i
 }
 
 int s2a_opp_keep_awake(int state) { return state == S2A_OPP_RUNNING || state == S2A_OPP_PAUSING; }
+
+// 段 7 还要多少秒（12-11）：按当前分步的速度外推、后续分步用先验。原先按整段「已用 × (1 − 比例) / 比例」：段内比例是固定时间占比，
+//   翻译走缓存时一下跳过去、编批库越往后越慢，实机三局回放误差最坏 −64% / +554%，续跑 60 秒时报「约 2 分钟」实际 30 分钟。
+//   rate = 本分步近 300 秒每秒完成的比例（≤ 0 = 还没测出）；没速度时按先验：翻译每键 S7_XL_KEY_S、编批库每键 S7_COMP_KEY_S；
+//   拉取库约为编批库耗时的 S7_PULL_OF_COMP。认不出的分步（旧库的采样模拟变体等）→ −1，调用方退回整段算法
+static const double S7_XL_KEY_S = 0.022, S7_COMP_KEY_S = 0.085, S7_PULL_OF_COMP = 0.07;   // 实机冷局实测：461 / 20733、1742 / 20604、123 / 1742
+double s2a_opp_s7_rem(const char *phase, double frac, double rate, long keys, double phase_elapsed) {
+    if (!phase || keys <= 0) return -1;
+    if (frac < 0) frac = 0; if (frac > 1) frac = 1;
+    double comp = keys * S7_COMP_KEY_S;
+    if (!strcmp(phase, "直连库·直连抽取") || !strcmp(phase, "直连库·翻译与收尾"))
+        return (rate > 0 ? (1 - frac) / rate : (1 - frac) * keys * S7_XL_KEY_S) + comp * (1 + S7_PULL_OF_COMP);
+    if (!strcmp(phase, "直连库·编批库准备·摘要") || !strcmp(phase, "直连库·两张表") || !strcmp(phase, "直连库·编批库准备·查缓存"))
+        return comp * (1 + S7_PULL_OF_COMP);
+    if (!strcmp(phase, "直连库·编批库（MB）")) {
+        double rem = rate > 0 ? (1 - frac) / rate : (1 - frac) * comp;
+        return rem + (phase_elapsed + rem) * S7_PULL_OF_COMP;
+    }
+    if (!strcmp(phase, "直连库·顶点补齐变体改写") || !strcmp(phase, "直连库·顶点补齐变体")) return comp * S7_PULL_OF_COMP;
+    if (!strcmp(phase, "直连库·拉取库")) return rate > 0 ? (1 - frac) / rate : (1 - frac) * comp * S7_PULL_OF_COMP;
+    return -1;
+}

@@ -11,6 +11,7 @@
      （上一单留下的 ok 不算本单、running 不算完、坏文件单列）；出包编排的四个结束口（出好 / 失败 / 取消 / 放弃）和起单都落终态（源码结构核）
   ⑦ 关自动锁屏（12-11）：s2a_opp_keep_awake 只看出包状态——在跑 / 正在暂停 1，没活 / 停着 / 出完 / 失败 / 取消 / 上次没跑完 0；
      出包页收起（g_page 不在窗口）照样在跑就不锁屏：onphone_pack_ui.m 的 keep_awake 不看出包页、走 app.m 保持亮屏的第 4 位，不再直接写 idleTimerDisabled（源码结构核）
+  ⑧ 段 7 还要多少秒（12-11）：s2a_opp_s7_rem 按当前分步速度外推、后续分步按先验；认不出的分步 / 不知道着色器数返回 −1
 期望全部手写，不取自被测实现的输出。"""
 import ctypes, json, os, pathlib, subprocess, sys, tempfile, unittest
 
@@ -39,6 +40,8 @@ def lib():
         L.s2a_opp_test_action.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t]
         L.s2a_opp_test_action.restype = ctypes.c_int
         L.s2a_opp_keep_awake.argtypes = [ctypes.c_int]
+        L.s2a_opp_s7_rem.argtypes = [ctypes.c_char_p, ctypes.c_double, ctypes.c_double, ctypes.c_long, ctypes.c_double]
+        L.s2a_opp_s7_rem.restype = ctypes.c_double
         L.s2a_opp_keep_awake.restype = ctypes.c_int
         L.s2a_opp_state_json.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t]
         L.s2a_opp_state_json.restype = ctypes.c_int
@@ -132,9 +135,10 @@ def eta(prior, done, cur, frac, el):
 class Progress(unittest.TestCase):
     def test_s7_frac(self):
         f = lambda p, d, t: round(lib().s2a_opp_s7_frac(p.encode(), d, t, None), 6)
-        self.assertEqual(f('直连库·翻译与收尾', 10, 20), 0.275)       # 0.01 + 0.53 × 0.5
-        self.assertEqual(f('直连库·编批库（MB）', 3614, 3614), 0.98)
-        self.assertEqual(f('直连库·采样模拟变体', 0, 20732), -1)     # 12-10 起没有这段（采样模拟并进 main0）
+        self.assertEqual(f('直连库·翻译与收尾', 10, 20), 0.095)       # 0.01 + 0.17 × 0.5（12-11 按实机冷局实测占比重定）
+        self.assertEqual(f('直连库·编批库（MB）', 3614, 3614), 0.93)
+        self.assertEqual(f('直连库·拉取库', 4629, 4629), 0.99)
+        self.assertEqual(f('直连库·采样模拟变体', 0, 20732), -1)     # 段 7 提速后采样模拟并进 main0，不再单独成段
         self.assertEqual(f('编译着色器库', 3, 5), -1)                 # 步序计数不进段 7 段内比例
         self.assertEqual(f('#dsh_activity', 0, 0), -1)
         k = ctypes.c_long(0)
@@ -147,10 +151,21 @@ class Progress(unittest.TestCase):
         self.assertEqual(eta([10, 100, 5], [1, 0, 0], 1, 0.01, 95), (15.0, 0))    # 先验减已跑不足一成：留 10，加 5
 
     def test_big3d_stage7_start_not_61(self):
-        prior = [1, 5, 30, 50, 3, 20, 20733 * 0.07, 1, 5, 5, 15]   # 段先验同 ios/onphone_pack.m ST，段 7 = 着色器数 × S7_PER_KEY_S
+        prior = [1, 5, 30, 50, 3, 20, 20733 * 0.11, 1, 5, 5, 15]   # 段先验同 ios/onphone_pack.m ST，段 7 = 着色器数 × S7_PER_KEY_S（12-11 起 0.11，实机冷局实测）
         rem, rated = eta(prior, [1] * 6 + [0] * 5, 6, 0.0, 0.0)
-        self.assertEqual((round(rem, 2), rated), (1477.31, 0))      # 1451.31 + 1 + 5 + 5 + 15
-        self.assertLess(120 / (120 + rem), 0.10)                    # 7.5%，不是 61%
+        self.assertEqual((round(rem, 2), rated), (2306.63, 0))      # 2280.63 + 1 + 5 + 5 + 15
+        self.assertLess(120 / (120 + rem), 0.10)                    # 4.9%，不是 61%
+
+    def test_s7_rem_by_phase(self):   # ⑧ 段 7 还要多少秒：按分步速度、后续分步先验（编批库每键 0.085、翻译每键 0.022、拉取库 = 编批库 × 0.07）
+        r = lambda p, f, rate, keys, el: round(lib().s2a_opp_s7_rem(p.encode(), f, rate, keys, el), 2)
+        self.assertEqual(r('直连库·翻译与收尾', 0.5, 0, 20000, 100), 2039.0)       # 0.5 × 20000 × 0.022 + 1700 × 1.07
+        self.assertEqual(r('直连库·翻译与收尾', 0.5, 0.001, 20000, 100), 2319.0)   # 0.5 / 0.001 + 1819
+        self.assertEqual(r('直连库·两张表', 0.3, 0.01, 20000, 10), 1819.0)
+        self.assertEqual(r('直连库·编批库（MB）', 0.25, 0, 20000, 425), 1394.0)   # 0.75 × 1700 + (425 + 1275) × 0.07
+        self.assertEqual(r('直连库·编批库（MB）', 0.5, 0.0005, 20000, 1000), 1140.0)   # 1000 + 2000 × 0.07
+        self.assertEqual(r('直连库·拉取库', 0.5, 0, 20000, 30), 59.5)             # 0.5 × 1700 × 0.07
+        self.assertEqual(r('直连库·采样模拟变体', 0.5, 0, 20000, 30), -1)        # 认不出：调用方退回整段算法
+        self.assertEqual(r('直连库·编批库（MB）', 0.5, 0, 0, 30), -1)            # 还不知道着色器数
 
 
 
