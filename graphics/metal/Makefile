@@ -10,7 +10,7 @@ ROOT  := $(abspath ../..)
 _S2A_ENV_DD := $(DEVELOPER_DIR)
 include $(ROOT)/tools/toolchain.env
 # 前端 / 玩家机器用 S2A_DEVELOPER_DIR 指自己的 Xcode（同 tools/toolchain.sh，#49）：不设 = toolchain.env 那套（10-23 Spare-host 全新机器实测：Makefile 不认，没装 27.1 的机器着色器键算不出）
-DEVELOPER_DIR := $(or $(S2A_DEVELOPER_DIR),$(_S2A_ENV_DD),$(shell S2A_TC_QUIET=1 bash -c '. "$$1" > /dev/null && printf %s "$$DEVELOPER_DIR"' _ $(ROOT)/tools/toolchain.sh 2>/dev/null),$(shell xcode-select -p 2>/dev/null))
+DEVELOPER_DIR := $(or $(_S2A_ENV_DD),$(S2A_DEVELOPER_DIR),$(shell S2A_TC_QUIET=1 bash -c '. "$$1" > /dev/null && printf %s "$$DEVELOPER_DIR"' _ $(ROOT)/tools/toolchain.sh 2>/dev/null),$(shell xcode-select -p 2>/dev/null))
 export DEVELOPER_DIR MACOSX_DEPLOYMENT_TARGET   # iOS 下限只在 IOS_FLAGS 里显式用（见 tools/toolchain.sh）
 OUT   := $(ROOT)/build/gal
 # 配方失败就删掉它已写出的目标（10-25 门禁「首跑红、重跑绿」：t_fbrp_lib.sh 先写出 fbr.tsv、后面的合编核对才失败，
