@@ -945,7 +945,7 @@ static uint64_t g_prs_seq;   // 放回空闲串的序号发号器（持 g_prs_mu
 static uint64_t g_prs_evict;   // 按字节封顶淘汰掉的空闲组，会话内累计（原子累加，读数不加锁）
 static uint64_t g_prs_why[4];   // 没走回收的原因累计（原子）：碰锁或内存不够 / 写法不同 / 到上限 / 补丁太多
 static uint64_t g_pool_uid;                         // 池快照序号发号器（持 g_mu）
-enum { PN_NEED, PN_HIT, PN_NEW, PN_FB, PN_ELEMS, PN_RHIT, PN_RMISS, PN_RNEW, PN_RFALL, PN_RPATCH, PN_N };
+enum { PN_NEED, PN_HIT, PN_NEW, PN_FB, PN_ELEMS, PN_RHIT, PN_RMISS, PN_RNEW, PN_RFALL, PN_RPATCH, PN_RCHAIN, PN_N };   // PN_RCHAIN：空闲组沿前身链只写改动并集的次数
 // 回收（nvk_pool_rec）读数：PN_RHIT 取到键相同的空闲组（整池免写）/ PN_RMISS 取到键不同的空闲组（整表重写）/ PN_RNEW 向驱动新建 / PN_RFALL 没走回收（退回老路径）/ PN_RPATCH 反馈补丁写入的项数
 static uint64_t g_pool_n[PN_N], g_pool_ns[3];   // 整池组读数：要的组数 / 段内备忘命中 / 新建（建池 + 分组）/ 因反馈拷贝在用而绕开备忘 / 整池写入的描述符项数 / 回收：取到键相同的空闲组 / 取到键不同的 / 向驱动新建 / 没走回收 / 反馈补丁写入项数；新建（建池 + 分组）与整池写入的纳秒（nvk_diag 的 GPUTIME 位 开着才计）
 // 诊断累加器（g_desc_* / g_draw_ns）只增不清零：每个读者自带一份「上次读到的值」，读数 = 当前 − 上次。
@@ -9352,12 +9352,14 @@ static int write_binds(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, 
 }
 
 // 带整池数组的组的键：各池绑定（绑定号, 池快照序号）的两路无序混合和（进段内备忘 / 回收的键）；own = 这一组里按（阶段, 条目）顺序遇到的第一张池快照（NULL = 这一组没有池绑定）。
-struct pool_set_info { uint64_t k1, k2, prior_k1, prior_k2; nvn_gpu_pool_table own; int delta; };
+enum { PRS_HELD = 8 };   // 一组里记得住的池绑定数（实际 1–2 个：贴图池 + 采样器池）；超过就不走前身链，照旧整表写
+struct pool_set_info { uint64_t k1, k2, prior_k1, prior_k2; nvn_gpu_pool_table own; int delta;
+                       uint32_t nb, bind[PRS_HELD]; uint64_t uid[PRS_HELD]; };   // nb > PRS_HELD = 记不全
 enum { POOL_SET_FULL, POOL_SET_EXACT, POOL_SET_DELTA };
 static __attribute__((noinline)) int pool_set_mask(struct nvn_gpu_cmd_s *, const struct nvn_gpu_pipe_s *, int, uint32_t *, struct pool_set_info *);
 static int pool_alloc_set(struct nvn_gpu_cmd_s *, const struct nvn_gpu_pipe_s *, uint32_t, VkDescriptorSet *);
 static int pool_write_sets(struct nvn_gpu_cmd_s *, const struct nvn_gpu_pipe_s *, int, uint32_t, uint32_t);
-static void pool_write_delta(struct nvn_gpu_cmd_s *, const struct nvn_gpu_pipe_s *, int, uint32_t);
+static void pool_write_delta(struct nvn_gpu_cmd_s *, const struct nvn_gpu_pipe_s *, int, uint32_t, const uint32_t *);
 // 整池组回收（见 backend_vulkan_pool.inc 的 prs_*）。反馈拷贝在用时，这一笔整池（图像池）里要换成快照的项：
 enum { PRS_PATCH_MAX = 64 };
 struct prs_plan { uint32_t n; struct { uint32_t set, binding, idx; VkImageView view; VkDescriptorImageInfo canon; } e[PRS_PATCH_MAX]; };
@@ -9535,7 +9537,7 @@ static __attribute__((noinline)) int bind_descriptor_groups_write(
     if (pool_dirty & ~hit) {   // 命中的整池组已经写好，只写这一笔新建的；回收的组里整池内容已就绪的（valid_mask）也不用写
         const uint32_t full = pool_dirty & ~hit & ~valid_mask & ~delta_mask;
         if (full && !pool_write_sets(c, p, compute, full, rec_mask)) return 0;   // 回收的组整表写正典（反馈视图改走补丁），其余照旧
-        if (delta_mask) pool_write_delta(c, p, compute, delta_mask);
+        if (delta_mask) pool_write_delta(c, p, compute, delta_mask, uidx);
         for (uint32_t set = 0; set < 4; set++) if ((rec_mask & ~valid_mask) >> set & 1) prs_mark(c, uidx[set], &pinfo[set]);   // 整表写完才记里面写着哪几张表
         if (rec_mask && plan.n && !prs_apply(c, &plan, rec_mask, uidx)) return 0;   // 反馈快照的补丁
     }
