@@ -256,12 +256,22 @@ static unsigned zchunk_drop(const char *inc, const char *logp) {   // 删 .incom
 }
 // 资源包根有 game.img、还没按这份清单应用过（.applied ≠ manifest 的 index_sha256）→ 要先解开（导入状态判「待导入」，游戏库 / 闸门照常触发 s2a_pack_apply）
 static int manifest_sha(const char *path, char *out, size_t n);
+// 本体按内容解过的标记 .img_extracted（= 那次的清单号，12-10 D-6BQ7）：game.img 解小文件原先只比长度，同长不同内容（control.nacp 固定 0x4000）的旧文件留在机上。
+//   修复前已应用过的包 .applied 照样等于清单，不会再解——没有这个标记（或不等于当前清单）就按「要解」再走一遍按内容比对的解包，只重写不一致的文件，
+//   存量机首启自己纠正，不靠玩家重装。没有 game.img（旧形态散文件包）不用这个标记 → 1
+#define IMG_EXTRACTED ".img_extracted"
+static int img_extracted_current(const char *root, const char *want) {
+    char p[2200], got[200] = ""; struct stat st; snprintf(p, sizeof p, "%s/game.img", root); if (stat(p, &st)) return 1;
+    snprintf(p, sizeof p, "%s/" IMG_EXTRACTED, root); FILE *f = fopen(p, "r"); if (!f) return 0;
+    size_t k = fread(got, 1, sizeof got - 1, f); fclose(f); got[k] = 0; got[strcspn(got, "\r\n")] = 0;
+    return !strcmp(got, want);
+}
 //   清单读不出（推送开头置空了、还没写回）按「要解」：原先当「不用解」，闸门判就绪放行半截镜像（iOS 装机剃刀 #29）；在不在传由闸门另判（s2a_import_transferring）
 static int img_needs_apply(const char *root) {
     char p[2200], want[200], got[200] = ""; struct stat st; snprintf(p, sizeof p, "%s/game.img", root); if (stat(p, &st)) return 0;
     snprintf(p, sizeof p, "%s/manifest.json", root); if (manifest_sha(p, want, sizeof want)) return 1;
     snprintf(p, sizeof p, "%s/.applied", root); FILE *f = fopen(p, "r"); if (f) { size_t k = fread(got, 1, sizeof got - 1, f); got[k] = 0; got[strcspn(got, "\r\n")] = 0; fclose(f); }
-    return strcmp(got, want) != 0;
+    return strcmp(got, want) != 0 || !img_extracted_current(root, want);
 }
 
 static char **g_keep; static size_t g_nkeep, g_rootlen; static unsigned *g_nd; static uint64_t *g_db;
@@ -447,7 +457,7 @@ static int applied_by_other(const char *docs) {   // 待解包已空、.applied 
     snprintf(p, sizeof p, "%s/manifest.json", root); if (manifest_sha(p, want, sizeof want)) return 0;
     snprintf(p, sizeof p, "%s/.applied", root); FILE *f = fopen(p, "r"); if (!f) return 0;
     size_t k = fread(got, 1, sizeof got - 1, f); got[k] = 0; got[strcspn(got, "\r\n")] = 0; fclose(f);
-    return !strcmp(got, want);
+    return !strcmp(got, want) && img_extracted_current(root, want);
 }
 int s2a_pack_apply(const char *docs) {
     if (pthread_mutex_trylock(&g_apply_mu)) {   // 另一路正在解：等它做完
@@ -519,9 +529,11 @@ static int pack_apply_locked(const char *docs) {
         else if (partial) {   // 部分可玩：不存 index.applied.tsv（它说「机上都有」，执行器会以为齐了、不再补推缺的）、不写 .applied；写 .partial = 清单 sha、缺几个、例子
             char pv[2600]; snprintf(pv, sizeof pv, "%s\n%u\n%s\n", sha, partial, pex);
             if (write_atomic(root, ".partial", pv)) { rc = -4; g_fail_errno = errno; snprintf(what, sizeof what, "写 .partial"); }
+            else if (write_atomic(root, IMG_EXTRACTED, sha)) LOG("【黄】本体按内容解过的标记 " IMG_EXTRACTED " 写不进（下次起局再按内容核一遍小文件）");
             else { char tp[2100]; snprintf(tp, sizeof tp, "%s/.transfer", root); unlink(tp); } }
         else if (copy_atomic(root, "index.tsv", "index.applied.tsv")) { rc = -4; g_fail_errno = errno; snprintf(what, sizeof what, "存 index.applied.tsv"); }   // 「机上实际有什么」：执行器据它算补推
         else if (write_atomic(root, ".applied", sha)) { rc = -4; g_fail_errno = errno; snprintf(what, sizeof what, "写 .applied"); }
+        else if (write_atomic(root, IMG_EXTRACTED, sha)) LOG("【黄】本体按内容解过的标记 " IMG_EXTRACTED " 写不进（下次起局再按内容核一遍小文件）");
         else if (write_atomic(root, ".applied_by_shell", sha)) LOG("【黄】资源包来源标记 .applied_by_shell 写不进（游戏库会把还没收到程序的这款当成 0.5 老款）");   // 0.6 起解开的资源包（游戏库据此分清 0.5 老款与还没收到 .s2arm 的新款：shell Catalogue.swift）
         else { char tp[2100], pp[2100]; snprintf(tp, sizeof tp, "%s/.transfer", root); unlink(tp); snprintf(pp, sizeof pp, "%s/.partial", root); unlink(pp); } }   // 解开了：这次推送的传输清单（tools/push_pack.py 写）用完，游戏库不再按它画进度；齐了就撤掉部分可玩标记
     time_t now = time(NULL); char ts[32]; strftime(ts, sizeof ts, "%m-%d %H:%M:%S", localtime(&now));
@@ -1809,7 +1821,8 @@ static int applied_ready(const char *root) {   // 资源包目录 root：.applie
     FILE *f = fopen(ap, "r");
     if (f) { size_t k = fread(got, 1, sizeof got - 1, f); fclose(f); got[k] = 0; got[strcspn(got, "\r\n")] = 0; }
     // 快判也核程序描述 exefs/main.npdm 在、是普通文件（审计 P2-212：只认 .applied 时删掉它库里仍显示可玩，点开始才报缺）；只 stat 一个文件，不逐文件核
-    return got[0] && !manifest_sha(mf, want, sizeof want) && !strcmp(got, want) && !stat(np, &ns) && S_ISREG(ns.st_mode) && ns.st_size > 0 && img_whole_or_absent(root);
+    return got[0] && !manifest_sha(mf, want, sizeof want) && !strcmp(got, want) && !stat(np, &ns) && S_ISREG(ns.st_mode) && ns.st_size > 0 && img_whole_or_absent(root)
+           && img_extracted_current(root, want);
 }
 // 部分可玩（v0.3.1）：解包时只缺非核心文件写的 .partial 第一行 = 当前清单 sha、程序描述在
 static int partial_ready(const char *root) {
@@ -1817,7 +1830,8 @@ static int partial_ready(const char *root) {
     snprintf(mf, sizeof mf, "%s/manifest.json", root); snprintf(pp, sizeof pp, "%s/.partial", root); snprintf(np, sizeof np, "%s/exefs/main.npdm", root);
     FILE *f = fopen(pp, "r"); if (!f) return 0;
     size_t k = fread(got, 1, sizeof got - 1, f); fclose(f); got[k] = 0; got[strcspn(got, "\r\n")] = 0;
-    return got[0] && !manifest_sha(mf, want, sizeof want) && !strcmp(got, want) && !stat(np, &ns) && S_ISREG(ns.st_mode) && ns.st_size > 0 && img_whole_or_absent(root);
+    return got[0] && !manifest_sha(mf, want, sizeof want) && !strcmp(got, want) && !stat(np, &ns) && S_ISREG(ns.st_mode) && ns.st_size > 0 && img_whole_or_absent(root)
+           && img_extracted_current(root, want);
 }
 int s2a_import_state_game_quick(const char *proc_docs, const char *gid) {
     if (proc_docs && *proc_docs && gid && *gid && !strchr(gid, '/') && gid[0] != '.') {
