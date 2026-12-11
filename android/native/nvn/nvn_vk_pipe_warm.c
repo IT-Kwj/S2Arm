@@ -45,7 +45,7 @@ int nvk_prog_warm_remap(const uint8_t old_id[32], uint8_t new_id[32]) __attribut
 // ---- 文件格式 ----
 // 头 32 字节：magic(8) + 格式版本 + 描述版本（=紧凑配方字节数）+ 条目大小 + 条数 + FNV-1a 整份校验。
 // 条目 388 字节：程序身份(32) + 紧凑配方(NVK_PW_DESC_BYTES) + uses(4)。任一项不符整份拒绝。
-#define NVK_PW_FORMAT 4u   // 3: bit 1 of the last recipe byte distinguishes the late-depth fragment stage; 4: 32 vertex-attribute slots.
+#define NVK_PW_FORMAT 3u   // 3: bit 1 of the last recipe byte distinguishes the late-depth fragment stage. 32 vertex-attribute slots change NVK_PW_DESC_BYTES (352→416), which is in the file name, so old files never match without a format bump.
 #define NVK_PW_ENTRY (32 + NVK_PW_DESC_BYTES + 4)
 #define NVK_PW_HDR 32
 #define NVK_PW_MAX_HARD 8192          // 内存上限：8192 × 400 B ≈ 3.2 MiB
