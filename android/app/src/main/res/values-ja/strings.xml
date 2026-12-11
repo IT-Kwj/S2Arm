@@ -430,4 +430,5 @@
     <!-- #2921 游戏库这款的「满屏」开关：逐字同 iOS settings.toggle.fullscreen / settings.fullscreen.patchNote -->
     <string name="settings_toggle_fullscreen">全画面</string>
     <string name="settings_fullscreen_patch_note">コミュニティ全画面パッチ</string>
+    <string name="game_back_confirm">もう一度戻るを押すとゲームを終了します</string>
 </resources>

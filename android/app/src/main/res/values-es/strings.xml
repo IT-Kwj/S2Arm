@@ -430,4 +430,5 @@
     <!-- #2921 游戏库这款的「满屏」开关：逐字同 iOS settings.toggle.fullscreen / settings.fullscreen.patchNote -->
     <string name="settings_toggle_fullscreen">Pantalla completa</string>
     <string name="settings_fullscreen_patch_note">Parche de pantalla completa de la comunidad</string>
+    <string name="game_back_confirm">Pulsa Atrás de nuevo para salir del juego</string>
 </resources>

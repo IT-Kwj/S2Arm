@@ -450,4 +450,5 @@
     <!-- #2921 游戏库这款的「满屏」开关：逐字同 iOS settings.toggle.fullscreen / settings.fullscreen.patchNote -->
     <string name="settings_toggle_fullscreen">满屏</string>
     <string name="settings_fullscreen_patch_note">社区满屏补丁接管</string>
+    <string name="game_back_confirm">再按一次返回键退出游戏</string>
 </resources>
