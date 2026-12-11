@@ -835,7 +835,9 @@
       {"id": "mic_denied", "macro": "S2A_DPROMPT_MIC_DENIED", "zh-Hans": "游戏想用麦克风，但 S2Arm 没有麦克风权限，游戏只会收到静音。可到「系统设置 › 隐私与安全性 › 麦克风」打开 S2Arm，重开游戏后生效。", "en": "The game wants the microphone, but S2Arm has no microphone permission, so the game only hears silence. Turn on S2Arm in System Settings › Privacy & Security › Microphone, then reopen the game."},
       {"id": "mic_failed", "macro": "S2A_DPROMPT_MIC_FAILED", "zh-Hans": "游戏想用麦克风，但这台电脑上没有能用的收音设备，游戏只会收到静音。", "en": "The game wants the microphone, but no usable input device was found on this computer, so the game only hears silence."},
       {"id": "nopic_title", "macro": "S2A_DPROMPT_NOPIC_TITLE", "zh-Hans": "画面没出来", "en": "No picture"},
-      {"id": "nopic_body", "macro": "S2A_DPROMPT_NOPIC_BODY", "zh-Hans": "这款游戏的图形组件不完整。在电脑上用启动器重新出包并推送到手机就能解决。", "en": "This game's graphics data is incomplete. Export it again on your computer and send it to your iPhone to fix it."}
+      {"id": "nopic_body", "macro": "S2A_DPROMPT_NOPIC_BODY", "zh-Hans": "这款游戏的图形组件不完整。在电脑上用启动器重新出包并推送到手机就能解决。", "en": "This game's graphics data is incomplete. Export it again on your computer and send it to your iPhone to fix it."},
+      {"id": "nolib_title", "macro": "S2A_DPROMPT_NOLIB_TITLE", "zh-Hans": "这个包缺着色器库", "en": "This package is missing its shader library"},
+      {"id": "nolib_body", "macro": "S2A_DPROMPT_NOLIB_BODY", "zh-Hans": "游戏能玩，但画面首次出现时要现编，会明显卡顿（开头几分钟尤其严重）。在电脑上的 S2Arm 里重新出包即可补上；用 Windows 出包要先装好 Metal 工具。", "en": "The game runs, but scenes are compiled the first time they appear, so it will stutter noticeably (especially in the first few minutes). Export the package again in S2Arm on your computer to fix it; on Windows, install the Metal tools first."}
     ]
   },
 
@@ -1734,6 +1736,10 @@
       {"id": "update.error.update_app_busy", "zh-Hans": "S2Arm 没有退出，这次没有更新", "en": "S2Arm did not quit, so nothing was updated"},
       {"id": "environment.unzip_first", "zh-Hans": "要先解压：把下载的压缩包完整解压到一个文件夹，再打开里面的 S2Arm.exe", "en": "Extract first: unzip the whole download into a folder, then open S2Arm.exe from there"},
       {"id": "welcome.win.metal.pick", "zh-Hans": "已经装了但没识别到？手动指定安装文件夹", "en": "Installed but not detected? Choose the install folder"},
+      {"id": "export.nometal.title", "zh-Hans": "这台电脑还没装 Metal 工具", "en": "Metal tools aren't installed on this PC"},
+      {"id": "export.nometal.body", "zh-Hans": "出 iPhone / iPad 包要用 Metal 工具编着色器库。不装也能出包，但包里不带着色器库，游戏里画面第一次出现时要现编，会明显卡顿，开头几分钟尤其严重。\n建议先装：返回后在「准备这台电脑」里点「打开官方页面」，用 Apple ID 登录，下载并安装「Metal Developer Tools for Windows」；装好回到 S2Arm 会自动重新检查，再出包。", "en": "Exporting for iPhone / iPad uses the Metal tools to build the shader library. You can export without them, but the package won't have a shader library: scenes are compiled the first time they appear, so the game will stutter noticeably, especially in the first few minutes.\nWe recommend installing them first: go back, click \"Open the official page\" under \"Get this PC ready\", sign in with your Apple ID, then download and install \"Metal Developer Tools for Windows\". When you come back, S2Arm checks again automatically; then export."},
+      {"id": "export.nometal.later", "zh-Hans": "返回", "en": "Back"},
+      {"id": "export.nometal.anyway", "zh-Hans": "仍然出包", "en": "Export anyway"},
       {"id": "welcome.win.metal.pick_title", "zh-Hans": "选择 Metal Developer Tools 的安装文件夹", "en": "Choose the Metal Developer Tools install folder"},
       {"id": "envcopy.title", "zh-Hans": "S2Arm 环境检查未通过", "en": "S2Arm environment check failed"},
       {"id": "envcopy.app", "zh-Hans": "S2Arm：{0}", "en": "S2Arm: {0}"},
