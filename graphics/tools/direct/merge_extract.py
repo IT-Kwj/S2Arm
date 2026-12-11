@@ -61,8 +61,9 @@ class Pack:
 
     def __getitem__(self, i):
         if not 0 <= i < len(self): raise IndexError(i)
-        with open(self.path, 'rb', buffering=0) as f:
-            n = self.at[i + 1] - self.at[i]; d = os.pread(f.fileno(), n, self.at[i])
+        # seek + read，不用 os.pread：Windows 的 Python 没有 os.pread（12-10 Windows 出 iOS 包合并抽取 AttributeError 整单失败）
+        with open(self.path, 'rb') as f:
+            n = self.at[i + 1] - self.at[i]; f.seek(self.at[i]); d = f.read(n)
         if len(d) != n: raise OSError(f'{self.path}：记录 {i} 读到 {len(d)}/{n} 字节就到文件尾')
         return d
 
