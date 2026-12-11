@@ -380,7 +380,8 @@
 "diag.error.zip" = "打包失败（写 zip 出错，可能是手机空间不够）";
 "diag.export" = "导出诊断包";
 "diag.prompt.abnormalExit" = "上次 S2Arm 没有正常退出（崩溃、卡住或被系统关掉）";
-"diag.prompt.imlLost" = "上次 S2Arm 没有正常退出。这次安装丢了「提高内存上限」权限，玩大游戏时退出多半是内存不够。按你装 S2Arm 的方式补上：\n· 电脑上的 S2Arm（免费或付费 Apple ID）：点游戏库第一格「S2Arm」里的「续签 S2Arm」重装一次；重装后还看到这条提示，就用下面的 GetMoreRam 补上，再点一次「续签 S2Arm」。\n· 自己的开发者证书（.p12 + 描述文件）：在苹果开发者网站给 S2Arm 的 App ID（苹果给每个 App 登记的身份）打开「Increased Memory Limit」，重新生成描述文件，用新描述文件重签再装。\n· AltStore：用 AltStore Classic 2.2 或更新版重装（不是刷新）。\n· SideStore 0.7.0：签名会丢这项权限，用下面的 GetMoreRam 补上后，在 SideStore 里重装。\n· Sideloadly：暂不支持，它没说免费账号会保留这项权限，自定义权限要付费开发者账号。\n· GetMoreRam：用装 S2Arm 的同一个 Apple ID 把它自签装到手机（占免费账号一个 App 名额，用完可删），登录后打开 App IDs、点刷新、选 S2Arm、点「Add Increased Memory Limit」，再用原来的方式重装 S2Arm。";
+"diag.prompt.imlLost" = "上次 S2Arm 没有正常退出。这次安装丢了「提高内存上限」权限，玩大游戏时退出多半是内存不够。按你装 S2Arm 的方式补上：\n· 电脑上的 S2Arm（免费或付费 Apple ID）：点游戏库第一格「S2Arm」里的「续签 S2Arm」重装一次；重装后还看到这条提示，就用下面的 GetMoreRam 补上，再点一次「续签 S2Arm」。\n· 自己的开发者证书（.p12 + 描述文件）：在苹果开发者网站给 S2Arm 的 App ID（苹果给每个 App 登记的身份）打开「Increased Memory Limit」，重新生成描述文件，用新描述文件重签再装。\n· AltStore：用 AltStore Classic 2.2 或更新版重装（不是刷新）。\n· SideStore 0.7.0：签名会丢这项权限，用下面的 GetMoreRam 补上后，在 SideStore 里重装。\n· Sideloadly：暂不支持，它没说免费账号会保留这项权限，自定义权限要付费开发者账号。\n· 第三方签名工具 / 买的证书（全能签、轻松签、ESign 之类）：给不了这项权限（描述文件是卖家的，没法为 S2Arm 打开），换成上面电脑上的 S2Arm 或 AltStore，用你自己的 Apple ID 装。\n· GetMoreRam：用装 S2Arm 的同一个 Apple ID 把它自签装到手机（占免费账号一个 App 名额，用完可删），登录后打开 App IDs、点刷新、选 S2Arm、点「Add Increased Memory Limit」，再用原来的方式重装 S2Arm。";
+"diag.prompt.imlLost.thirdParty" = "上次 S2Arm 没有正常退出。你用第三方签名工具或买的证书（全能签、轻松签、ESign 之类，用的是通配或别人的描述文件）重签了 S2Arm。这类签名给不了「提高内存上限」权限：描述文件是卖家的，没法为 S2Arm 单独打开这一项，大游戏会内存不够闪退或变慢。换成下面任一种装法：\n· 电脑上的 S2Arm（免费或付费 Apple ID 都行）：电脑上装 S2Arm、登录你自己的 Apple ID，点游戏库第一格「S2Arm」里的「续签 S2Arm」装到手机，会自动带上这项权限。\n· AltStore Classic 2.2 或更新版：用你自己的 Apple ID 安装。\n· 你自己的付费开发者账号：在苹果开发者网站给 S2Arm 的 App ID 打开「Increased Memory Limit」，生成描述文件后用它签。\n换装法前先在存档页把存档导出备份。";
 "diag.prompt.crash" = "系统报告上次 S2Arm 崩溃或卡住了";
 "diag.prompt.message" = "%@。会上传运行日志、崩溃记录和游戏用过的图形管线清单（只有着色器编号），不传存档、密钥和游戏文件；传完给你一个短码。";
 "diag.prompt.no" = "不用了";
@@ -437,9 +438,12 @@
 "gfx.resolution" = "渲染分辨率";
 "gfx.brightness" = "画面亮度";
 "gfx.brightness.system" = "跟随系统";
-"iml.lost.body" = "大游戏可能内存不够闪退或变慢。按你装 S2Arm 的方式补上：\n· 电脑上的 S2Arm（免费或付费 Apple ID）：点游戏库第一格「S2Arm」里的「续签 S2Arm」重装一次；重装后还看到这条提示，就用下面的 GetMoreRam 补上，再点一次「续签 S2Arm」。\n· 自己的开发者证书（.p12 + 描述文件）：在苹果开发者网站给 S2Arm 的 App ID（苹果给每个 App 登记的身份）打开「Increased Memory Limit」，重新生成描述文件，用新描述文件重签再装。\n· AltStore：用 AltStore Classic 2.2 或更新版重装（不是刷新）。\n· SideStore 0.7.0：签名会丢这项权限，用下面的 GetMoreRam 补上后，在 SideStore 里重装。\n· Sideloadly：暂不支持，它没说免费账号会保留这项权限，自定义权限要付费开发者账号。\n· GetMoreRam：用装 S2Arm 的同一个 Apple ID 把它自签装到手机（占免费账号一个 App 名额，用完可删），登录后打开 App IDs、点刷新、选 S2Arm、点「Add Increased Memory Limit」，再用原来的方式重装 S2Arm。";
+"iml.lost.body" = "大游戏可能内存不够闪退或变慢。按你装 S2Arm 的方式补上：\n· 电脑上的 S2Arm（免费或付费 Apple ID）：点游戏库第一格「S2Arm」里的「续签 S2Arm」重装一次；重装后还看到这条提示，就用下面的 GetMoreRam 补上，再点一次「续签 S2Arm」。\n· 自己的开发者证书（.p12 + 描述文件）：在苹果开发者网站给 S2Arm 的 App ID（苹果给每个 App 登记的身份）打开「Increased Memory Limit」，重新生成描述文件，用新描述文件重签再装。\n· AltStore：用 AltStore Classic 2.2 或更新版重装（不是刷新）。\n· SideStore 0.7.0：签名会丢这项权限，用下面的 GetMoreRam 补上后，在 SideStore 里重装。\n· Sideloadly：暂不支持，它没说免费账号会保留这项权限，自定义权限要付费开发者账号。\n· 第三方签名工具 / 买的证书（全能签、轻松签、ESign 之类）：给不了这项权限（描述文件是卖家的，没法为 S2Arm 打开），换成上面电脑上的 S2Arm 或 AltStore，用你自己的 Apple ID 装。\n· GetMoreRam：用装 S2Arm 的同一个 Apple ID 把它自签装到手机（占免费账号一个 App 名额，用完可删），登录后打开 App IDs、点刷新、选 S2Arm、点「Add Increased Memory Limit」，再用原来的方式重装 S2Arm。";
+"iml.lost.body.thirdParty" = "你用第三方签名工具或买的证书（全能签、轻松签、ESign 之类，用的是通配或别人的描述文件）重签了 S2Arm。这类签名给不了「提高内存上限」权限：描述文件是卖家的，没法为 S2Arm 单独打开这一项，大游戏会内存不够闪退或变慢。换成下面任一种装法：\n· 电脑上的 S2Arm（免费或付费 Apple ID 都行）：电脑上装 S2Arm、登录你自己的 Apple ID，点游戏库第一格「S2Arm」里的「续签 S2Arm」装到手机，会自动带上这项权限。\n· AltStore Classic 2.2 或更新版：用你自己的 Apple ID 安装。\n· 你自己的付费开发者账号：在苹果开发者网站给 S2Arm 的 App ID 打开「Increased Memory Limit」，生成描述文件后用它签。\n换装法前先在存档页把存档导出备份。";
 "iml.lost.short" = "大游戏可能内存不够闪退。点「了解详情」看怎么重新签名带上这项权限。";
+"iml.lost.short.thirdParty" = "你用第三方签名工具或买的证书（通配 / 别人的描述文件）重签了 S2Arm，这类签名给不了「提高内存上限」，大游戏会内存不够闪退。点「了解详情」看换哪种装法。";
 "iml.lost.title" = "这次安装丢了「提高内存上限」权限";
+"iml.lost.title.thirdParty" = "用第三方签名工具 / 买的证书重签的 S2Arm 没有「提高内存上限」权限";
 "lan.denied.later" = "以后再说";
 "lan.denied.message" = "系统没有允许「%@」查找本地网络中的设备，联机找不到其他玩家。\n\n请到「设置 › 隐私与安全性 › 本地网络」，打开「%@」，再回来重新进联机。";
 "lan.denied.settings" = "去设置";
@@ -830,8 +834,10 @@
 "initFail.reason.device.tv" = "这台设备的内存和系统能给 App 的地址范围不够运行这款游戏（和存储空间无关），换一台内存更大的设备再试；诊断里有它要多少、这台设备有多少。";
 "initFail.reason.device.numbers" = "这台设备的系统能给 App 的地址范围只有 %1$@ MB，这款游戏要 %2$@ MB（和存储空间无关，清理空间没有用）：换一台内存更大的 iPhone / iPad 再试。";
 "initFail.reason.device.numbers.tv" = "这台设备的系统能给 App 的地址范围只有 %1$@ MB，这款游戏要 %2$@ MB（和存储空间无关，清理空间没有用）：换一台内存更大的设备再试。";
-"initFail.reason.deviceIml" = "这次安装缺少「提高内存上限」权限，系统给 App 的地址范围被压小了，装不下这款游戏。请在电脑上的 S2Arm 点「S2Arm」卡片里的「续签 S2Arm」重装（会自动带上），或用 AltStore Classic 2.2 以上 / Xcode 个人团队重装、用 GetMoreRam 补开。";
-"initFail.reason.deviceIml.numbers" = "这次安装缺少「提高内存上限」权限，系统只给 App %1$@ MB 地址范围，这款要 %2$@ MB。请在电脑上的 S2Arm 点「S2Arm」卡片里的「续签 S2Arm」重装（会自动带上），或用 AltStore Classic 2.2 以上 / Xcode 个人团队重装、用 GetMoreRam 补开。";
+"initFail.reason.deviceIml" = "这次安装缺少「提高内存上限」权限，系统给 App 的地址范围被压小了，装不下这款游戏。请在电脑上的 S2Arm 点「S2Arm」卡片里的「续签 S2Arm」重装（会自动带上），或用 AltStore Classic 2.2 以上 / Xcode 个人团队重装、用 GetMoreRam 补开。第三方签名工具 / 买的证书给不了这项权限。";
+"initFail.reason.deviceIml.thirdParty" = "你用第三方签名工具或买的证书（通配 / 别人的描述文件）重签了 S2Arm，这类签名给不了「提高内存上限」权限，系统给 App 的地址范围被压小了，装不下这款游戏。请改用电脑上的 S2Arm（用你自己的 Apple ID 点「续签 S2Arm」）或 AltStore Classic 2.2 以上重装。";
+"initFail.reason.deviceIml.numbers" = "这次安装缺少「提高内存上限」权限，系统只给 App %1$@ MB 地址范围，这款要 %2$@ MB。请在电脑上的 S2Arm 点「S2Arm」卡片里的「续签 S2Arm」重装（会自动带上），或用 AltStore Classic 2.2 以上 / Xcode 个人团队重装、用 GetMoreRam 补开。第三方签名工具 / 买的证书给不了这项权限。";
+"initFail.reason.deviceIml.numbers.thirdParty" = "你用第三方签名工具或买的证书（通配 / 别人的描述文件）重签了 S2Arm，这类签名给不了「提高内存上限」权限，系统只给 App %1$@ MB 地址范围，这款要 %2$@ MB。请改用电脑上的 S2Arm（用你自己的 Apple ID 点「续签 S2Arm」）或 AltStore Classic 2.2 以上重装。";
 
 /* 手机出包（ios/onphone_pack.m、ios/onphone_pack_ui.m） */
 "onphonePack.title" = "在这台 iPhone 上出包";

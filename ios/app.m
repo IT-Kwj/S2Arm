@@ -616,11 +616,15 @@ void s2a_ios_game_data_lost(const char *why) {
 // 初启失败页的原因句（12-02 起改走字符串表 initFail.*，六种界面语言；原先 C 层递中文原宏、只有中英两份）：按 C 层给的码 id 取句。
 //   码 id → 键的归类登记在 launchers/shared/experience.v1.json init_fail_page.codes，check_experience.py 核这里每个码 id 与键都在。
 //   地址空间不够那两类带两个数（have = 这次给了多少、need = 这款要多少，MB）：两个都有就用带数字的句子（「只有 X MB、这款要 Y MB」），否则用不带数字的
+// 弱链接[lab]：s2a_iml_third_party（ios/iml_text.m；输入工作台不编它，取不到按通用措辞）
+int s2a_iml_third_party(void) __attribute__((weak_import));   // ios/iml_text.m：第三方 / 通配描述文件重签（描述文件 App ID 与包名不符）→ .thirdParty 措辞（输入工作台工程没链它：照旧通用措辞）
 static NSString *init_fail_reason(NSString *cid, unsigned long long need_mb, unsigned long long have_mb) {
     NSString *have = [NSString stringWithFormat:@"%llu", have_mb], *need = [NSString stringWithFormat:@"%llu", need_mb];
     BOOL nums = need_mb && have_mb;
-    if ([cid isEqualToString:@"device_address_space_iml"])
-        return nums ? [NSString stringWithFormat:S2AL(@"initFail.reason.deviceIml.numbers"), have, need] : S2AL(@"initFail.reason.deviceIml");
+    if ([cid isEqualToString:@"device_address_space_iml"]) {
+        if (!s2a_iml_third_party || !s2a_iml_third_party()) return nums ? [NSString stringWithFormat:S2AL(@"initFail.reason.deviceIml.numbers"), have, need] : S2AL(@"initFail.reason.deviceIml");
+        return nums ? [NSString stringWithFormat:S2AL(@"initFail.reason.deviceIml.numbers.thirdParty"), have, need] : S2AL(@"initFail.reason.deviceIml.thirdParty");   // 第三方 / 通配描述文件重签：首句直接点名
+    }
     if ([cid isEqualToString:@"device_address_space"])
         return nums ? [NSString stringWithFormat:S2AL_TV(@"initFail.reason.device.numbers"), have, need] : S2AL_TV(@"initFail.reason.device");
     if ([cid isEqualToString:@"session_ctrl"]) return S2AL(@"initFail.reason.runtime");
