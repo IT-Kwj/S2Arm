@@ -122,7 +122,13 @@ extern void s2a_fatal_note(const char *text) __attribute__((weak));   // 本线�
 extern void s2a_fatal_note_blob(const void *p, size_t n) __attribute__((weak));   // 注记附件：本线程致命时把交给驱动的 SPIR-V 跟在致命行后写进会话日志（同上）
 extern void s2a_fatal_pipe_note(uint64_t a, uint64_t b, int compute) __attribute__((weak));   // 最近绑定的管线环（runtime/src/crash_android_fatal.inc）：任何线程的致命行尾带 recent=
 extern int nvn_gob_switch2 __attribute__((weak));
-static struct { VkDescriptorSetLayout dsl; VkPipelineLayout layout; VkShaderModule module; VkPipeline pipe; } g_deswizzle;
+static struct {
+    VkDescriptorSetLayout dsl;
+    VkPipelineLayout layout;
+    VkShaderModule module;
+    VkPipeline pipe;
+    int bc_upload;
+} g_deswizzle;
 static uint64_t g_deswizzle_count, g_deswizzle_bytes, g_deswizzle_fallbacks;
 static uint64_t g_deswizzle_reasons[5];
 static int deswizzle_open(void);
@@ -11611,20 +11617,23 @@ static int bc_shadow_ensure(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, ui
 }
 
 // BC 贴图写入区域与源排布的校验（bc_upload 与缓冲 → BC 贴图共用）。返回 1 = 合法，并给出区域、块尺寸、源切片行距。
+// c 为空时只判 GPU 紧排快路资格，原路径仍负责报告参数错误。
 static int bc_src_check(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, uint32_t level, uint32_t layer, const NVNcopyRegion *r,
                         uint64_t row_bytes, uint64_t image_bytes, VkOffset3D *offp, VkExtent3D *extp, int *bbp,
                         uint64_t *bwp, uint64_t *bhp, uint64_t *slice_stridep) {
     VkOffset3D off; VkExtent3D ext; int bb = 0;
     // 原先四种原因合成一句「子资源或区域非法」，真机读数分不出是哪一种（#697 Mali）：逐条报，带上数值
     if (level >= t->levels || layer >= t->layers) {
-        set_sticky(c, NVN_GPU_E_ARG, "BC 上传子资源越界：级 %u / 共 %u，层 %u / 共 %u", level, t->levels, layer, t->layers); return 0;
+        if (c) set_sticky(c, NVN_GPU_E_ARG, "BC 上传子资源越界：级 %u / 共 %u，层 %u / 共 %u", level, t->levels, layer, t->layers);
+        return 0;
     }
     if (!nvn_vk_bcdec_route(t->nvn_format, NULL, NULL, NULL, NULL, &bb)) {
-        set_sticky(c, NVN_GPU_E_ARG, "BC 上传：格式 %#x 没有现解路线", t->nvn_format); return 0;
+        if (c) set_sticky(c, NVN_GPU_E_ARG, "BC 上传：格式 %#x 没有现解路线", t->nvn_format);
+        return 0;
     }
     if (copy_region(t, level, r, &off, &ext) || !ext.width || !ext.height || !ext.depth) {
         uint32_t mw = t->w >> level, mh = t->h >> level, md = t->depth >> level;
-        set_sticky(c, NVN_GPU_E_ARG, "BC 上传区域超出这一级：级 %u（%ux%ux%u），区域 (%d,%d,%d) %dx%dx%d，目标 %u",
+        if (c) set_sticky(c, NVN_GPU_E_ARG, "BC 上传区域超出这一级：级 %u（%ux%ux%u），区域 (%d,%d,%d) %dx%dx%d，目标 %u",
                    level, mw ? mw : 1, mh ? mh : 1, md ? md : 1, r ? r->xoffset : 0, r ? r->yoffset : 0, r ? r->zoffset : 0,
                    r ? r->width : 0, r ? r->height : 0, r ? r->depth : 0, t->target);
         return 0;
@@ -11632,23 +11641,27 @@ static int bc_src_check(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, uint32
     uint32_t mw = t->w >> level, mh = t->h >> level; if (!mw) mw = 1; if (!mh) mh = 1;
     if ((off.x & 3) || (off.y & 3) || ((ext.width & 3) && (uint32_t)off.x + ext.width != mw) ||
         ((ext.height & 3) && (uint32_t)off.y + ext.height != mh)) {
-        set_sticky(c, NVN_GPU_E_ARG, "BC 上传区域未按压缩块对齐"); return 0;
+        if (c) set_sticky(c, NVN_GPU_E_ARG, "BC 上传区域未按压缩块对齐");
+        return 0;
     }
     uint64_t bw = ((uint64_t)ext.width + 3) / 4, bh = ((uint64_t)ext.height + 3) / 4;
     uint64_t packed_row = bw * (uint32_t)bb;
     if (row_bytes < packed_row || bh > SIZE_MAX / packed_row ||
         (bh > 1 && row_bytes > (UINT64_MAX - packed_row) / (bh - 1)) || image_bytes < (bh - 1) * row_bytes + packed_row) {
-        set_sticky(c, NVN_GPU_E_ARG, "BC 上传源行距或长度非法"); return 0;
+        if (c) set_sticky(c, NVN_GPU_E_ARG, "BC 上传源行距或长度非法");
+        return 0;
     }
     // image_bytes 是整个体积的可读长度；相邻 z 片相隔 bh 个源块行，不是 image_bytes。
     if (row_bytes > SIZE_MAX / bh) {
-        set_sticky(c, NVN_GPU_E_ARG, "BC 上传源切片行距溢出"); return 0;
+        if (c) set_sticky(c, NVN_GPU_E_ARG, "BC 上传源切片行距溢出");
+        return 0;
     }
     uint64_t slice_stride = row_bytes * bh;
     uint64_t last_slice = (bh - 1) * row_bytes + packed_row;
     if ((uint64_t)(ext.depth - 1) > (SIZE_MAX - last_slice) / slice_stride ||
         image_bytes < (uint64_t)(ext.depth - 1) * slice_stride + last_slice) {
-        set_sticky(c, NVN_GPU_E_ARG, "BC 上传源体积长度非法"); return 0;
+        if (c) set_sticky(c, NVN_GPU_E_ARG, "BC 上传源体积长度非法");
+        return 0;
     }
     *offp = off; *extp = ext; *bbp = bb; *bwp = bw; *bhp = bh; *slice_stridep = slice_stride;
     return 1;
