@@ -531,6 +531,18 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
                          (double)pf[RP_PERF_RES_LOCK] / 1e6 / fs, (double)pf[RP_PERF_RES_INIT] / 1e6 / fs, (double)pf[RP_PERF_RES_NEW] / f, (double)pf[RP_PERF_RES_VIEWMAKE] / f, (double)pf[RP_PERF_TEX_EPOCH] / f, (double)pf[RP_PERF_PB_SHADOW] / 1e6 / f,
                          (double)pf[RP_PERF_RES_MAKE] / 1e6 / f, (double)pf[RP_PERF_RES_SCAN] / 1e6 / f, (double)pf[RP_PERF_RES_UPN] / f, (double)pf[RP_PERF_RES_UP] / 1e6 / f, (double)pf[RP_PERF_RES_ZERON] / f, (double)pf[RP_PERF_RES_ZERO] / 1e6 / f, (double)pf[RP_PERF_RES_ZDEFER] / f);
                 snprintf(b + strlen(b), sizeof b - strlen(b), "；内容检查：纪元没命中 %.0f 次、逐页比对 %.0f 页", (double)pf[RP_PERF_TEX_EPOCH_MISS] / f, (double)pf[RP_PERF_TEX_CHECK_PAGES] / f);   // 缺省常开、只计数：纪元快路没跳成的次数与逐页比的页数（上限）
+                {   // 另起一行（原行已近缓冲上限）：缺省常开、只计数与计时
+                    char vb[512]; snprintf(vb, sizeof vb, "分时（建视图与组表，每帧）：后端建视图 %.1f 个 %.2f 毫秒（其中溢出临时 %.1f、组表建表期间 %.1f）；整池组表 整表重建 %.2f 次（逐项 %.0f 项）、增量 %.2f 次、共 %.2f 毫秒；整表原因：无旧表 %.2f、换底 %.2f、事件 %.2f、补丁失败 %.2f",
+                             (double)pf[RP_PERF_VMAKE_N] / f, (double)pf[RP_PERF_VMAKE_NS] / 1e6 / f, (double)pf[RP_PERF_VMAKE_TMP] / f, (double)pf[RP_PERF_VMAKE_POOL] / f,
+                             (double)pf[RP_PERF_POOL_FULL] / f, (double)pf[RP_PERF_POOL_ITEMS] / f, (double)pf[RP_PERF_POOL_DELTA] / f, (double)pf[RP_PERF_POOL_NS] / 1e6 / f,
+                             (double)pf[RP_PERF_POOL_F_NEW] / f, (double)pf[RP_PERF_POOL_F_BG] / f, (double)pf[RP_PERF_POOL_F_EV] / f, (double)pf[RP_PERF_POOL_F_UPD] / f);
+                    nvn_plat_log(NVN_PLAT_LOG_INFO, "present", vb);
+                    if (pf[RP_PERF_POOL_DELTA]) {   // 增量拆账（12-09 定增量耗时随时间涨在哪一段）
+                        snprintf(vb, sizeof vb, "分时（增量组表拆账，每帧）：补槽 %.0f 个、锁外解析 %.2f 毫秒、后端换表 %.2f 毫秒、等锁与锁内 %.2f 毫秒、锁外期间新唤醒 %.0f 条",
+                                 (double)pf[RP_PERF_POOL_D_SLOTS] / f, (double)pf[RP_PERF_POOL_D_RES_NS] / 1e6 / f, (double)pf[RP_PERF_POOL_D_UPD_NS] / 1e6 / f,
+                                 (double)pf[RP_PERF_POOL_D_LOCK_NS] / 1e6 / f, (double)pf[RP_PERF_POOL_D_REPLAY] / f);
+                        nvn_plat_log(NVN_PLAT_LOG_INFO, "present", vb); }
+                }
                 if (pf[RP_PERF_TEX_LOG_N] || pf[RP_PERF_TEX_LOG_FALLBACK])   // 脏页日志（nvk_buf_dirtylog）开着才有
                     snprintf(b + strlen(b), sizeof b - strlen(b), "；按脏页日志核对 %.0f 次（读事件 %.0f 条）、日志不可用退回逐页 %.2f 次", (double)pf[RP_PERF_TEX_LOG_N] / f, (double)pf[RP_PERF_TEX_LOG_EV] / f, (double)pf[RP_PERF_TEX_LOG_FALLBACK] / f);
                 if (pf[RP_PERF_TEX_UNARMED])   // 上传时加保护没落地（下一次必重传）

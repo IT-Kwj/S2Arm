@@ -1915,7 +1915,9 @@ static void sers_remove(struct rp_tex *x, uint64_t serial) {
     for (uint32_t i = 0; i < x->nsers; i++) if (x->sers[i] == serial) { x->sers[i] = x->sers[--x->nsers]; return; }
 }
 static void tex_free(struct rp_tex *x) {
-    g_pool_backing_gen++;
+    // 增量模式下只唤醒正显示这张图的组表槽（反索引按实际图像挂）；原先全局换底，每放一张贴图所有组表下一笔都整表重建
+    if (g_pool_delta_on == 1) { if (x->g) pool_image_wake_locked(x->g); }
+    else g_pool_backing_gen++;
     zero_pend_set(x, 0);
     if (x->rs == RS_SCALED || x->rs == RS_WOULD) __atomic_fetch_add(&g_rs_live, -1, __ATOMIC_RELAXED);   // 内部分辨率的现存计数跟着存储走
     __atomic_fetch_add(&g_memo_gen, 1, __ATOMIC_RELEASE); rev_uid(x->uid);
@@ -2797,7 +2799,12 @@ void rp_res_tex_gone(uint64_t serial) {
     vf_drop_serial(serial);
     struct rp_tex *x = nvn_hm_del(&g_by_serial, &serial);
     nvn_hm_del(&g_cpu_ser, &serial);
-    if (x) { sers_remove(x, serial); tex_unref(x); ser_gen_bump(); g_pool_backing_gen++; }
+    if (x) {   // 序号不再指向它：经这个序号取到它的组表槽按图像唤醒重取（同 tex_free）
+        sers_remove(x, serial);
+        if (g_pool_delta_on == 1) { if (x->g) pool_image_wake_locked(x->g); }
+        else g_pool_backing_gen++;
+        tex_unref(x); ser_gen_bump();
+    }
     rev_ser(serial);
     pthread_mutex_unlock(&g_rmu);
 }
@@ -3545,7 +3552,6 @@ struct rp_pool_cache {
     uint32_t n;
     uint8_t dtt, dcls;
     uint64_t treg_gen, ser_gen, backing_gen;
-    uint64_t wake_seq;
     int wake_pending;
     struct pool_watch *watch;
     uint64_t *wake;
@@ -3555,12 +3561,16 @@ static struct rp_pool_cache g_pcache[POOL_CACHE_N];
 static uint32_t g_pcache_next; static uint64_t g_pool_builds, g_pool_items;
 static nvn_hmap g_pool_watches = {.klen = 8};   // g_rmu，实际后备图像 → 已进入快照、会被 GPU 动态索引的槽
 
+// 唤醒日志（g_rmu）：每次按图像唤醒记一条。建表 / 增量在锁外逐槽取视图时新槽还没挂到反索引，挂好之后按日志补唤醒（pool_wake_replay_locked），
+//   代替原先「这期间 g_sample_content 变过就整表作废」——整表重建要逐项取上万个视图，期间几乎必有 CPU 写贴图，作废后下一笔又整表重建，停在每帧数次整表重建里出不来
+enum { POOL_WAKE_LOG_N = 4096 };
+static uint64_t g_pool_wake_seq, g_pool_wake_log[POOL_WAKE_LOG_N];
 static void pool_image_wake_locked(nvn_gpu_tex tex) {
     const uint64_t key = (uintptr_t)tex;
+    g_pool_wake_log[++g_pool_wake_seq % POOL_WAKE_LOG_N] = key;
     for (struct pool_watch *w = nvn_hm_get(&g_pool_watches, &key); w; w = w->next) {
         w->cache->wake[w->slot / 64] |= UINT64_C(1) << (w->slot % 64);
         w->cache->wake_pending = 1;
-        w->cache->wake_seq++;
     }
     // 反索引申请失败的表从未挂槽，收到图像事件时使它下次走整表核对。
     for (int k = 0; k < POOL_CACHE_N; k++) {
@@ -3603,6 +3613,16 @@ static void pool_watch_init_locked(struct rp_pool_cache *p) {
     for (uint32_t i = 0; i < p->n; i++) pool_watch_set_locked(p, i, nvn_gpu_pool_texture_at(p->t, i));
 }
 
+// 反索引挂好之后补上 since 以来的唤醒：等同于这段时间反索引已经挂着。日志被盖过（唤醒多于容量）才退回整表核对。
+static void pool_wake_replay_locked(struct rp_pool_cache *p, uint64_t since) {
+    if (g_pool_wake_seq - since > POOL_WAKE_LOG_N) { p->backing_gen = 0; return; }
+    for (uint64_t q = since + 1; q <= g_pool_wake_seq && q > since; q++) {
+        const uint64_t key = g_pool_wake_log[q % POOL_WAKE_LOG_N];
+        for (struct pool_watch *w = nvn_hm_get(&g_pool_watches, &key); w; w = w->next)
+            if (w->cache == p) { p->wake[w->slot / 64] |= UINT64_C(1) << (w->slot % 64); p->wake_pending = 1; }
+    }
+}
+
 static nvn_gpu_pool_item pool_resolve_item(const struct rp_pool_cache *p, uint32_t i, nvn_gpu_cmd c) {
     const int id = p->base + (int)i;
     if (p->samp) {
@@ -3614,20 +3634,21 @@ static nvn_gpu_pool_item pool_resolve_item(const struct rp_pool_cache *p, uint32
 }
 
 // 在锁内截取本表需要的登记事件，锁外按正常接口解析视图。超过日志容量或全局换底时走整表。
-static int pool_delta_locked(const struct rp_pool_cache *p, uint64_t tg, uint64_t bg, uint64_t *bits) {
-    if ((!p->samp && p->backing_gen != bg) || tg - p->treg_gen > POOL_EVENT_COUNT) return 0;
+static int pool_delta_locked(const struct rp_pool_cache *p, uint64_t tg, uint64_t bg, uint64_t *bits) {   // 做得成返回 0，否则返回整表原因（RP_PERF_POOL_F_*）
+    if (!p->samp && p->backing_gen != bg) return RP_PERF_POOL_F_BG;
+    if (tg - p->treg_gen > POOL_EVENT_COUNT) return RP_PERF_POOL_F_EV;
     const int kind = p->samp ? NVN_GPU_POOL_SAMPLER : NVN_GPU_POOL_IMAGE;
     for (uint64_t g = p->treg_gen; g < tg;) {
         ++g;
         const struct pool_event *e = &g_pool_events[g % POOL_EVENT_COUNT];
-        if (e->gen != g || (e->kind == 0 && !p->samp)) return 0;
+        if (e->gen != g || (e->kind == 0 && !p->samp)) return RP_PERF_POOL_F_EV;
         if (e->kind != kind) continue;
         const int64_t a = (int64_t)e->base - p->base, b = a + e->count;
         uint32_t start = a < 0 ? 0 : a > p->n ? p->n : (uint32_t)a;
         const uint32_t end = b < 0 ? 0 : b > p->n ? p->n : (uint32_t)b;
         for (; start < end; start++) bits[start / 64] |= UINT64_C(1) << (start % 64);
     }
-    return 1;
+    return 0;
 }
 
 // 同一笔先取全套快照再查依赖、绑表。窗口内撤下的表仍须可用，等绑定或放弃后才交还。
@@ -3644,58 +3665,81 @@ static int pool_defer_release_locked(nvn_gpu_pool_table *retired) {
     return 1;
 }
 
-static nvn_gpu_pool_table pool_update_delta(struct rp_pool_cache *p, uint64_t tg, uint64_t bg, nvn_gpu_cmd c) {
+// 增量取走唤醒位之后做不成：位还回去（多还了登记事件的位也无妨，只是下次多补几槽）。调用方会整表重建，但整表也失败时缓存里仍是旧表，
+//   位不还回去下一笔就会把旧表当成最新的直接返回
+static void pool_wake_putback(struct rp_pool_cache *p, const uint64_t *bits, uint32_t nw) {
+    pthread_mutex_lock(&g_rmu);
+    if (p->wake) for (uint32_t i = 0; i < nw; i++) if (bits[i]) { p->wake[i] |= bits[i]; p->wake_pending = 1; }
+    pthread_mutex_unlock(&g_rmu);
+}
+
+static nvn_gpu_pool_table pool_update_delta(struct rp_pool_cache *p, uint64_t tg, uint64_t bg, nvn_gpu_cmd c, int *fail) {
     uint64_t bits[1024] = {0};
     const uint32_t nw = (p->n + 63) / 64;
+    uint64_t lk0 = res_now();
     pthread_mutex_lock(&g_rmu);
-    int ok = pool_delta_locked(p, tg, bg, bits);
-    const uint64_t wake_seq = p->wake_seq;
+    *fail = pool_delta_locked(p, tg, bg, bits);
+    const uint64_t ws = g_pool_wake_seq;
     const uint64_t content = g_sample_content;
-    if (p->wake_pending) for (uint32_t i = 0; i < nw; i++) bits[i] |= p->wake[i];
+    // 唤醒位在这里整份取走、当场清零：之后（锁外解析期间）再来的唤醒重新置位，留给下一次。原先等补完、且这期间一次唤醒都没有才清，
+    //   CPU 写不停时（过场后几乎每帧都写）位只增不减，每次增量都把历史上唤醒过的槽全部重解析，耗时随时间线性涨（12-08 vivo 一款大型 3D 游戏 42 → 2100 ms/帧）。
+    //   取走后本次做不成就还回去（pool_wake_putback）
+    if (p->wake_pending) { for (uint32_t i = 0; i < nw; i++) bits[i] |= p->wake[i]; memset(p->wake, 0, nw * sizeof *p->wake); p->wake_pending = 0; }
     pthread_mutex_unlock(&g_rmu);
-    if (!ok) return NULL;
+    uint64_t lk_ns = res_now() - lk0;
+    if (*fail) { pool_wake_putback(p, bits, nw); return NULL; }
+    *fail = RP_PERF_POOL_F_UPD;
+    int ok;
     uint32_t n = 0;
     for (uint32_t i = 0; i < nw; i++) n += (uint32_t)__builtin_popcountll(bits[i]);
     if (!n) { p->treg_gen = tg; return p->t; }
     nvn_gpu_pool_patch *changes = malloc((size_t)n * sizeof *changes);
-    if (!changes) return NULL;
+    if (!changes) { pool_wake_putback(p, bits, nw); return NULL; }
     uint32_t used = 0;
+    const uint64_t rs0 = res_now();
     for (uint32_t i = 0; i < nw; i++) for (uint64_t b = bits[i]; b; b &= b - 1) {
         uint32_t at = i * 64 + (uint32_t)__builtin_ctzll(b);
         changes[used++] = (nvn_gpu_pool_patch){at, pool_resolve_item(p, at, c)};
     }
+    rp_perf_add(RP_PERF_POOL_D_SLOTS, used); rp_perf_add(RP_PERF_POOL_D_RES_NS, res_now() - rs0);
+    lk0 = res_now();
     pthread_mutex_lock(&g_rmu);
-    ok = p->samp || (bg == atomic_load_explicit(&g_pool_backing_gen, memory_order_acquire) && content == g_sample_content);
+    // 有反索引的表：这期间的 CPU 写由补唤醒接住（下面），不因内容纪元变了放弃补丁；没有反索引的照旧按内容纪元判
+    ok = p->samp || (bg == atomic_load_explicit(&g_pool_backing_gen, memory_order_acquire) && (p->watch || content == g_sample_content));
+    if (!ok && !p->samp) *fail = RP_PERF_POOL_F_BG;
     pthread_mutex_unlock(&g_rmu);
+    lk_ns += res_now() - lk0;
     nvn_gpu_pool_table next = NULL;
     nvn_gpu_err err = {0};
+    const uint64_t up0 = res_now();
     nvn_gpu_rc rc = ok ? nvn_gpu_pool_update(p->t, changes, used, &next, &err) : (nvn_gpu_rc){NVN_GPU_E_ORDER};
-    if (!nvn_gpu_ok(rc) || !next) { free(changes); return NULL; }
+    rp_perf_add(RP_PERF_POOL_D_UPD_NS, res_now() - up0);
+    if (!nvn_gpu_ok(rc) || !next) { free(changes); pool_wake_putback(p, bits, nw); return NULL; }
     nvn_gpu_pool_table retired = next != p->t ? p->t : NULL;
+    lk0 = res_now();
     pthread_mutex_lock(&g_rmu);
     if (!pool_defer_release_locked(&retired)) {
         pthread_mutex_unlock(&g_rmu);
         nvn_gpu_pool_release(next);
         free(changes);
+        pool_wake_putback(p, bits, nw);
         return NULL;
     }
     if (!p->samp) {
-        if (p->watch) {
+        if (p->watch)
             for (uint32_t i = 0; i < used; i++)
                 pool_watch_set_locked(p, changes[i].index, nvn_gpu_pool_texture_at(next, changes[i].index));
-            if (p->wake_seq == wake_seq && p->wake_pending) {
-                memset(p->wake, 0, nw * sizeof *p->wake);
-                p->wake_pending = 0;
-            }
-        }
-        // 此间新图的槽还没挂到反索引，不能假定看到了它的 CPU 写入事件。
-        if (content != g_sample_content) p->backing_gen = 0;
+        // 此间新图的槽还没挂到反索引：有反索引就按唤醒日志补，没有才整表核对
+        if (p->watch) { rp_perf_add(RP_PERF_POOL_D_REPLAY, g_pool_wake_seq - ws); pool_wake_replay_locked(p, ws); }
+        else if (content != g_sample_content) p->backing_gen = 0;
     }
     p->t = next;
     p->treg_gen = tg;
     pthread_mutex_unlock(&g_rmu);
+    rp_perf_add(RP_PERF_POOL_D_LOCK_NS, lk_ns + res_now() - lk0);
     free(changes);
     if (retired) nvn_gpu_pool_release(retired);
+    *fail = 0;
     return next;
 }
 
@@ -3707,7 +3751,7 @@ nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c, int samp, int base, uint32_t n, 
     const int incremental = g_pool_delta_on;
     const uint64_t tg = rp_tex_reg_gen();
     const uint64_t bg = atomic_load_explicit(&g_pool_backing_gen, memory_order_acquire);
-    const uint64_t content = g_sample_content;
+    const uint64_t content = g_sample_content, ws = g_pool_wake_seq;
     uint64_t sg = g_ser_gen;
     int slot = -1;
     for (int k = 0; k < POOL_CACHE_N; k++) {
@@ -3722,9 +3766,11 @@ nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c, int samp, int base, uint32_t n, 
         slot = k; break;   // 同键旧表：增量失败时按原路径重建
     }
     pthread_mutex_unlock(&g_rmu);
+    const uint64_t pt0 = res_now();
+    int fail = slot < 0 ? RP_PERF_POOL_F_NEW : RP_PERF_POOL_F_EV;   // 非增量模式的同键旧表：登记 / 序号 / 换底纪元变了
     if (incremental && slot >= 0) {
-        nvn_gpu_pool_table next = pool_update_delta(&g_pcache[slot], tg, bg, c);
-        if (next) return next;
+        nvn_gpu_pool_table next = pool_update_delta(&g_pcache[slot], tg, bg, c, &fail);
+        if (next) { rp_perf_add(RP_PERF_POOL_DELTA, 1); rp_perf_add(RP_PERF_POOL_NS, res_now() - pt0); return next; }
     }
     nvn_gpu_pool_item *items = calloc(n, sizeof *items);
     if (!items) { *why = "pool_table_alloc_failed"; return NULL; }
@@ -3762,6 +3808,7 @@ nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c, int samp, int base, uint32_t n, 
     // 序号纪元取建完之后的：本次建表自己取视图会建存储、让序号纪元前进（不是别人改了映射）；登记纪元用建表前读的，建表期间有新登记就下一笔再建
     pthread_mutex_lock(&g_rmu); sg = g_ser_gen; pthread_mutex_unlock(&g_rmu);
     g_pool_builds++; g_pool_items += n;
+    rp_perf_add(RP_PERF_POOL_FULL, 1); rp_perf_add(RP_PERF_POOL_ITEMS, n); rp_perf_add(RP_PERF_POOL_NS, res_now() - pt0); if (fail) rp_perf_add(fail, 1);
     if (slot < 0) { for (int k = 0; k < POOL_CACHE_N && slot < 0; k++) if (!g_pcache[k].used) slot = k;
                     if (slot < 0) slot = (int)(g_pcache_next++ % POOL_CACHE_N); }
     pthread_mutex_lock(&g_rmu);
@@ -3775,8 +3822,13 @@ nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c, int samp, int base, uint32_t n, 
     pool_watch_drop_locked(&g_pcache[slot]);
     g_pcache[slot].used = 1; g_pcache[slot].samp = samp; g_pcache[slot].base = base; g_pcache[slot].n = n;
     g_pcache[slot].dtt = dtt; g_pcache[slot].dcls = dcls; g_pcache[slot].treg_gen = tg; g_pcache[slot].ser_gen = sg; g_pcache[slot].t = t;
-    g_pcache[slot].backing_gen = incremental && !samp && content != g_sample_content ? 0 : bg;
-    if (incremental) pool_watch_init_locked(&g_pcache[slot]);
+    g_pcache[slot].backing_gen = bg;
+    if (incremental) {
+        pool_watch_init_locked(&g_pcache[slot]);
+        // 建表期间的 CPU 写：挂好反索引后按唤醒日志补到对应槽；挂不上反索引才整表核对（原先一律整表核对，见 POOL_WAKE_LOG_N）
+        if (!samp && g_pcache[slot].watch) pool_wake_replay_locked(&g_pcache[slot], ws);
+        else if (!samp && content != g_sample_content) g_pcache[slot].backing_gen = 0;
+    }
     pthread_mutex_unlock(&g_rmu);
     if (retired) nvn_gpu_pool_release(retired);
     if (!(g_pool_builds & (g_pool_builds - 1))) {   // 到 2 的幂打一行：重建频率与项数（流式加载时若每帧重建，这里看得出）

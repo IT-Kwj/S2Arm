@@ -3231,7 +3231,9 @@ static nvn_gpu_pool_table g_pool_retired;
 static uint64_t g_pool_written;
 static unsigned g_pool_patched;
 static nvn_gpu_pool_item g_pool_last[16]; static uint32_t g_pool_last_n, g_pool_last_kind;
+static void (*g_pool_create_hook)(void);   // 建表回调里插一件事（rp_pool_table 建表在锁外、逐项取完视图之后调它）：模拟建表期间别的线程的事件
 nvn_gpu_rc nvn_gpu_pool_create(const nvn_gpu_pool_desc *d, nvn_gpu_pool_table *out, nvn_gpu_err *err) {
+    if (g_pool_create_hook) g_pool_create_hook();
     (void)err; g_pool_creates++; g_pool_last_n = d->count; g_pool_last_kind = d->kind;
     g_pool_written += d->count;
     for (uint32_t i = 0; i < d->count && i < 16; i++) g_pool_last[i] = d->items[i];
@@ -3242,9 +3244,11 @@ nvn_gpu_rc nvn_gpu_pool_create(const nvn_gpu_pool_desc *d, nvn_gpu_pool_table *o
         if (d->items[i].state == NVN_GPU_POOL_READY) (*out)->views[i] = d->items[i].resource.view;
     return (nvn_gpu_rc){NVN_GPU_OK};
 }
+static void (*g_pool_update_hook)(void);   // 增量补丁回调里插一件事（pool_update_delta 逐槽解析完、交还唤醒位之前调它）：模拟增量期间别的线程的 CPU 写
 nvn_gpu_rc nvn_gpu_pool_update(nvn_gpu_pool_table old, const nvn_gpu_pool_patch *p, uint32_t n,
                               nvn_gpu_pool_table *out, nvn_gpu_err *err) {
     (void)err;
+    if (g_pool_update_hook) g_pool_update_hook();
     *out = NULL;
     if (old->kind != NVN_GPU_POOL_IMAGE) return (nvn_gpu_rc){NVN_GPU_E_UNSUPPORTED};
     g_pool_patched += n;
@@ -3402,6 +3406,88 @@ static void t_pool_table_inc(void) {
         rp_view_pin_end();
     }
     g_flag_bindless_inc = 0;
+    res_fresh();
+    nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+}
+
+// 整池组表只按图像作废（rp_res.c pool_wake_replay_locked、tex_free、rp_res_tex_gone）。池起点 16、长 16，号 18（第 2 槽）登记贴图 a。期望（手算）：
+//   ① 整表建表期间（建表回调里）游戏 CPU 写了 a → 建完下一次取表：建表 +0、补丁 1 项（只补 a 那槽）。改前：建表期间内容纪元变了 → 整表作废 → 建表 +1
+//   ② 放掉一张不在表里的贴图 c（号 40 建过存储，先注销再放）→ 再取表原表照用：建表 +0、补丁 0。改前：全局换底 → 建表 +1
+//   ③ 放掉表里 a 的贴图对象 → 它那槽重取：建表 +0、补丁 1 项
+static tex_t g_pwt_a;
+static void pwt_cpu_write(void) { nvn_be_tex_cpu_written(&g_pwt_a); }
+static void t_pool_wake_targeted(void) {
+    const int binc = g_flag_bindless_inc;
+    g_flag_bindless_inc = -1;   // -1 = 产品缺省（增量开）
+    nvn_be_sub_begin(); res_fresh();
+    const uint8_t dtt = NVN_TEXTURE_TARGET_2D + 1;
+    g_pwt_a = mk_tex(981, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+    tex_t c = mk_tex(982, 0x8000, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+    nvn_be_set_tex_pool_n(48);
+    nvn_be_reg_tex(18, &g_pwt_a, NULL);
+    const char *why = NULL;
+    const int c0 = g_pool_creates; unsigned p0 = g_pool_patched;
+    g_pool_create_hook = pwt_cpu_write;
+    nvn_gpu_pool_table t1 = rp_pool_table(&g_fake_cmd, 0, 16, 16, dtt, 0, &why);
+    g_pool_create_hook = NULL;
+    CHECK(t1 && !why && g_pool_creates - c0 == 1);
+    CHECK(rp_pool_table(&g_fake_cmd, 0, 16, 16, dtt, 0, &why) && !why);
+    const int full1 = g_pool_creates - c0 - 1; const unsigned patch1 = g_pool_patched - p0;
+    nvn_be_reg_tex(40, &c, NULL);
+    CHECK(rp_view_by_id(40, &g_fake_cmd, NULL) != NULL);
+    nvn_be_unreg_tex_range(40, 1);
+    nvn_be_tex_release(&c);
+    p0 = g_pool_patched; int c1 = g_pool_creates;
+    CHECK(rp_pool_table(&g_fake_cmd, 0, 16, 16, dtt, 0, &why) && !why);
+    const int full2 = g_pool_creates - c1; const unsigned patch2 = g_pool_patched - p0;
+    nvn_be_tex_release(&g_pwt_a);
+    p0 = g_pool_patched; c1 = g_pool_creates;
+    CHECK(rp_pool_table(&g_fake_cmd, 0, 16, 16, dtt, 0, &why) && !why);
+    const int full3 = g_pool_creates - c1; const unsigned patch3 = g_pool_patched - p0;
+    printf("pool wake targeted: cpu-write-in-build full=%d patch=%u; free-unrelated full=%d patch=%u; free-member full=%d patch=%u expected=0/1 0/0 0/1\n",
+           full1, patch1, full2, patch2, full3, patch3);
+    CHECK(full1 == 0 && patch1 == 1 && full2 == 0 && patch2 == 0 && full3 == 0 && patch3 == 1);
+    nvn_be_unreg_tex_range(16, 16);
+    g_flag_bindless_inc = binc;
+    res_fresh();
+    nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+}
+
+// 增量补丁期间又有别的图被 CPU 写（过场后游戏几乎每帧都写）：已补过的槽要清掉唤醒位，只留新写的那张。
+//   改前只有「这期间一次唤醒都没有」才清位，CPU 写不停时唤醒位只增不减，每次增量都把历史上唤醒过的槽全部重解析一遍，
+//   耗时随时间线性涨（12-08 安卓 vivo 一款大型 3D 游戏过场后：整表 0 次，增量 5 次/帧 42 → 2100 ms）。
+//   期望（手算）：表里 A、B 两张图；CPU 写 A 后取表，补丁期间 CPU 写 B → 这次补 1（A）；再取补 1（只有 B）；再取补 0。改前第二次补 2（A 又补一次）
+static tex_t g_pwr_b;
+static void pwr_cpu_write_b(void) { nvn_be_tex_cpu_written(&g_pwr_b); }
+static void t_pool_wake_clears_patched(void) {
+    const int binc = g_flag_bindless_inc;
+    g_flag_bindless_inc = -1;   // -1 = 产品缺省（增量开）
+    nvn_be_sub_begin(); res_fresh();
+    const uint8_t dtt = NVN_TEXTURE_TARGET_2D + 1;
+    tex_t a = mk_tex(983, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+    g_pwr_b = mk_tex(984, 0x4000, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+    nvn_be_set_tex_pool_n(48);
+    nvn_be_reg_tex(18, &a, NULL); nvn_be_reg_tex(19, &g_pwr_b, NULL);
+    const char *why = NULL;
+    CHECK(rp_pool_table(&g_fake_cmd, 0, 16, 16, dtt, 0, &why) && !why);
+    CHECK(rp_pool_table(&g_fake_cmd, 0, 16, 16, dtt, 0, &why) && !why);   // 建表期间可能有的唤醒先补掉，之后从 0 数
+    const int c0 = g_pool_creates; unsigned p0 = g_pool_patched;
+    nvn_be_tex_cpu_written(&a);
+    g_pool_update_hook = pwr_cpu_write_b;
+    CHECK(rp_pool_table(&g_fake_cmd, 0, 16, 16, dtt, 0, &why) && !why);
+    g_pool_update_hook = NULL;
+    const unsigned d1 = g_pool_patched - p0; p0 = g_pool_patched;
+    CHECK(rp_pool_table(&g_fake_cmd, 0, 16, 16, dtt, 0, &why) && !why);
+    const unsigned d2 = g_pool_patched - p0; p0 = g_pool_patched;
+    CHECK(rp_pool_table(&g_fake_cmd, 0, 16, 16, dtt, 0, &why) && !why);
+    const unsigned d3 = g_pool_patched - p0;
+    const int full = g_pool_creates - c0;
+    printf("pool wake clears patched: patch=%u/%u/%u full=%d expected=1/1/0 full=0\n", d1, d2, d3, full);
+    CHECK(d1 == 1 && d2 == 1 && d3 == 0 && full == 0);
+    nvn_be_unreg_tex_range(16, 16);
+    g_flag_bindless_inc = binc;
     res_fresh();
     nvn_be_sub_commit();
     fake_complete(NVN_GPU_DONE_OK);
@@ -12616,6 +12702,8 @@ int main(int argc, char **argv) {
     t_registry();
     t_alias_builder_swizzle();
     t_pool_table();
+    t_pool_wake_targeted();
+    t_pool_wake_clears_patched();
 #ifdef S2A_TEST_TREG_SCRUB
     t_view_snap_grow();
 #endif
