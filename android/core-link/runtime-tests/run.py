@@ -23,7 +23,7 @@ direct = [root / "android/native/direct" / name for name in
           ("selection.c", "attempt.c", "graphics.c", "json.c", "s2a_direct_abi.c")] + [root / "runtime/src/s2a_sha256.c"]
 exe = out / "runtime_test"
 subprocess.run(base + [str(test), str(runtime), str(guest)] + [str(p) for p in direct] + ["-o", str(exe)], check=True)
-cases = ["invalid", "long-path", "window", "selfcheck", "signals", "writers-init", "track-prepare", "vm-prepare", "unresolved", "stack", "identity", "sdk-missing",
+cases = ["invalid", "long-path", "window", "selfcheck", "signals", "writers-init", "track-prepare", "vm-prepare", "unresolved", "stack", "identity", "sdk-missing", "sdk-none",
          "service-fail", "false-ready", "service-session", "service-size", "service-version",
          "service-error", "stop-load", "stop-services", "vk-prepare", "ready", "args", "source-ready", "source-no-npdm", "source-relative-npdm",
          "v2-invalid", "v2-generic", "v2-direct", "v2-direct-manual", "v2-leftover",
@@ -42,7 +42,16 @@ results.append(dict(case="v2-closure-nostub", returncode=r.returncode, stdout=r.
 print(f"v2-closure-nostub: {'PASS' if r.returncode == 0 else 'FAIL'}")
 # 期望值手写：过期时 stderr 必须有这行【红】，其余两例不能有。
 RED = "【红】graphics descriptor closure ryujinx-2026.10-dsh1 is not this engine's compiler (s2a-dc1-engine-new)"
+# SDK 入口缺失（#2998）：日志点名缺哪几个；七个全无时判「非任天堂 SDK 程序」。期望行手写。
+SDK_RED = {
+    "sdk-missing": "【红】runtime failed -106 (services 0): required SDK entry missing: nninitStartup, _init_libc2\n",
+    "sdk-none": "【红】runtime failed -106 (services 0): required SDK entry missing: none of the 7 SDK entries exist "
+                "(非任天堂 SDK 程序：不是用官方 SDK 编的，起局方式不同，目前不支持)\n",
+}
 for item in results:
+    if item["case"] in SDK_RED and SDK_RED[item["case"]] not in item["stderr"]:
+        item["returncode"] = 1
+        print(f"{item['case']}: FAIL (SDK missing line not as expected)")
     if item["case"] == "v2-closure-stale" and RED not in item["stderr"]:
         item["returncode"] = 1
         print("v2-closure-stale: FAIL (no red line in stderr)")

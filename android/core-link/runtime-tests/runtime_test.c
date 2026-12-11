@@ -124,7 +124,9 @@ static void nnmain(void) {
 }
 void s2a_host_shutdown(const char *why) { assert(!strcmp(why,"nnMain 返回")); record("shutdown"); }
 void *guest_sym(const char *name) {
-    if (is("sdk-missing") && !strcmp(name,"nninitStartup")) return NULL;
+    if (is("sdk-missing") && (!strcmp(name,"nninitStartup") || !strcmp(name,"_init_libc2"))) return NULL;
+    if (is("sdk-none") && (!strcmp(name,"_init_libc0") || !strcmp(name,"nnosInitialize") || !strcmp(name,"_init_libc1") ||
+        !strcmp(name,"nninitInitializeSdkModule") || !strcmp(name,"nninitStartup") || !strcmp(name,"_init_libc2") || !strcmp(name,"nnMain"))) return NULL;
     if (!strcmp(name,"_init_libc0")) return libc0;
     if (!strcmp(name,"nnosInitialize")) return nnos;
     if (!strcmp(name,"_init_libc1")) return libc1;
@@ -389,7 +391,7 @@ int main(int argc,char **argv) {
                 else if (is("writers-init") || is("track-prepare") || is("vm-prepare")) assert(rc==S2A_RUNTIME_TRACKING && !service_calls);
                 else if (is("signals")) assert(rc==S2A_RUNTIME_SIGNALS && !service_calls && !strstr(trace,"load"));
                 else if (is("stack") || is("identity")) assert(rc==S2A_RUNTIME_MEMORY && !service_calls);
-                else if (is("sdk-missing")) assert(rc==S2A_RUNTIME_SDK && !service_calls);
+                else if (is("sdk-missing") || is("sdk-none")) assert(rc==S2A_RUNTIME_SDK && !service_calls);
                 else if (is("stop-load") || is("stop-services")) assert(rc==S2A_RUNTIME_STOP && s.state==S2A_RUNTIME_STOP_REQUESTED);
                 else if (is("vk-prepare")) assert(rc==S2A_RUNTIME_SERVICES && s.state==S2A_RUNTIME_FAILED && s.services_error==EINVAL &&
                                                   !service_calls && !strstr(trace,"load"));
