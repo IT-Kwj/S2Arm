@@ -185,7 +185,7 @@ def run_tool(argv):
     return subprocess.run(argv, capture_output=True, close_fds=False)
 
 
-# 工具级失败：metal-tt 不认这个目标（系统大版本 / 架构），和哪支函数无关（12-12 joe-win：Metal 32023.850 对 iOS 27 当场报
+# 工具级失败：metal-tt 不认这个目标（系统大版本 / 架构），和哪支函数无关（12-12 Windows 出包机实测：Metal 32023.850 对 iOS 27 当场报
 #   「Architectures not supported for deployment target 'iOS 27.0': 'applegpu_g18p'」）。原先照旧逐支起 metal-tt、支支同样失败，一款中型游戏白跑 26–45 分钟、什么都不出。
 #   撞上一次就置 TOOL_STOP，之后的 run_tt 不再起进程、直接按同一原因返回；按函数的普通失败（编不过、超时）照旧逐支处理
 TOOL_LEVEL = ('not supported for deployment target', 'Unsupported deployment target')
