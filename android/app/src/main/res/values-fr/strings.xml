@@ -69,8 +69,6 @@
     <string name="ldn_test_failed">Connexion à %1$s:30456 impossible en 3 secondes, ou connexion refusée. Lancez le jeu du relais, gardez-le au premier plan et vérifiez le VPN/réseau et le pare-feu. Vous pouvez quand même enregistrer et réessayer plus tard.</string>
     <string name="ldn_saved">Enregistré. Quittez complètement l\'app et rouvrez-la pour appliquer.</string>
     <string name="ldn_help">Tous les joueurs doivent utiliser le même relais. Gardez l\'app du relais au premier plan. Utilisez une IPv4 joignable : publique, de réseau local ou d\'un VPN configuré séparément ; aucun VPN n\'est inclus. Le port TCP fixe 30456 doit être joignable. L\'hébergement écoute sur toutes les interfaces réseau et ouvre le port 30456 aux appareils qui peuvent le joindre ; utilisez-le uniquement sur des réseaux de confiance. Le mode manuel ne découvre ni n\'élit de relais. Après une modification, quittez complètement l\'app et rouvrez-la ; revenir à un jeu en cours conserve ses réglages précédents.</string>
-    <string name="guest_disk">Utiliser le stockage temporaire pour la mémoire du jeu (expérimental, au prochain lancement). Nécessite 24 Gio libres. Peut écrire plusieurs Go et provoquer des saccades.</string>
-    <string name="guest_disk_error">Impossible de sauvegarder le réglage de la mémoire.</string>
     <string name="fps_overlay_show">Afficher les FPS, la mémoire et la température (FPS = images soumises avec succès)</string>
     <string name="quality_high">Haute qualité</string>
     <string name="quality_saver">Économie de batterie</string>

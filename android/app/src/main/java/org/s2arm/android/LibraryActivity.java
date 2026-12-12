@@ -191,22 +191,6 @@ public final class LibraryActivity extends Activity {
             if (display.getBoolean("fps", false) != checked)
                 display.edit().putBoolean("fps", checked).apply();
         });
-        // :game 是独立进程，启动时只看标记，不依赖跨进程 SharedPreferences 缓存。
-        File diskMarker = new File(getFilesDir(), "guest-disk.enabled");
-        CheckBox disk = new CheckBox(this);
-        disk.setText(R.string.guest_disk);
-        disk.setTextColor(0xFFFFFFFF);
-        disk.setChecked(diskMarker.isFile());
-        disk.setOnClickListener(v -> {
-            try {
-                if (disk.isChecked()) diskMarker.createNewFile();
-                else if (diskMarker.exists() && !diskMarker.delete()) throw new IOException();
-            } catch (IOException error) {
-                disk.setChecked(diskMarker.isFile());
-                show(getString(R.string.guest_disk_error));
-            }
-        });
-        appSection.addView(disk);
         appSection.addView(fpsOverlay);
         // 浮层位置（#2993）：上中（缺省，原位置）/ 四角，存 display/fps_pos，游戏进程开局与回前台时读（MainActivity.placeFrameRate）
         android.widget.LinearLayout fpsPosRow = new android.widget.LinearLayout(this);

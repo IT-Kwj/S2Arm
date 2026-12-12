@@ -69,8 +69,6 @@
     <string name="ldn_test_failed">No se pudo conectar a %1$s:30456 en 3 segundos, o se rechazó la conexión. Inicia el juego del relé, mantenlo en primer plano y revisa la VPN/red y el cortafuegos. Aun así puedes guardar e intentarlo más tarde.</string>
     <string name="ldn_saved">Guardado. Cierra la app por completo y vuelve a abrirla para aplicarlo.</string>
     <string name="ldn_help">Todos los jugadores deben usar el mismo relé. Mantén la app del relé en primer plano. Usa una IPv4 accesible: pública, de LAN o de una VPN configurada aparte; no se incluye ninguna VPN. El puerto TCP fijo 30456 debe ser accesible. Al alojar, se escucha en todas las interfaces de red y se abre el puerto 30456 a los equipos que puedan alcanzarlo; úsalo solo en redes de confianza. El modo manual no descubre ni elige un relé. Tras cambiar algo, cierra la app por completo y vuelve a abrirla; al volver a un juego en marcha se mantienen sus ajustes anteriores.</string>
-    <string name="guest_disk">Usar almacenamiento temporal para la memoria del juego (experimental, próximo inicio). Requiere 24 GiB libres. Puede escribir varios GB y provocar tirones.</string>
-    <string name="guest_disk_error">No se pudo guardar el ajuste de memoria.</string>
     <string name="fps_overlay_show">Mostrar FPS, memoria y temperatura (FPS = envíos de fotogramas correctos)</string>
     <string name="quality_high">Alta calidad</string>
     <string name="quality_saver">Ahorro de batería</string>

@@ -69,8 +69,6 @@
     <string name="ldn_test_failed">3 秒以内に %1$s:30456 へ接続できなかったか、接続が拒否されました。中継側のゲームを起動して前面に表示したまま、VPN／ネットワークとファイアウォールを確認してください。保存して後で試すこともできます。</string>
     <string name="ldn_saved">保存しました。App を完全に終了してから開き直すと反映されます。</string>
     <string name="ldn_help">全員が同じ中継を使う必要があります。中継側の App は前面に表示したままにしてください。到達可能なパブリック、LAN、または別途設定した VPN の IPv4 を使います（VPN は内蔵していません）。固定の TCP ポート 30456 に到達できる必要があります。ホストすると全ネットワークインターフェイスで待ち受け、到達可能な相手にポート 30456 を開くため、信頼できるネットワークでのみ使ってください。手動モードでは中継の自動検出や選出は行いません。変更後は App を完全に終了して開き直してください。実行中のゲームに戻った場合は以前の設定のままです。</string>
-    <string name="guest_disk">一時ストレージでメモリ不足を軽減（試験機能、次回起動時から）。空き容量が 24 GiB 以上必要です。数 GB の書き込みやカクつきが発生する場合があります。</string>
-    <string name="guest_disk_error">メモリ設定を保存できませんでした。</string>
     <string name="fps_overlay_show">FPS・メモリ・温度を表示（FPS はフレーム提出の成功回数）</string>
     <string name="quality_high">高画質</string>
     <string name="quality_saver">省電力</string>

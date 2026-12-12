@@ -78,8 +78,6 @@
     <string name="ldn_test_failed">未能在 3 秒内连上 %1$s:30456，或连接被拒绝。请先启动中继端游戏并保持前台，再检查 VPN／网络和防火墙；也可以先保存，稍后再试。</string>
     <string name="ldn_saved">已保存；完整退出 App 后重新打开生效。</string>
     <string name="ldn_help">所有人必须使用同一个中继，中继 App 请保持前台。填写公网、局域网或外部已配置 VPN 中可达的 IPv4；App 不内置 VPN。固定 TCP 30456 端口需可达。托管时本机会在所有网卡监听、对同一网络开放 30456 端口；只在信任的网络里使用。手动模式不自动发现或选举中继。修改后请完整退出 App 重开；返回正在运行的游戏仍使用原设置。</string>
-    <string name="guest_disk">使用临时存储缓解内存不足（实验性，下次启动游戏生效）。需至少 24 GiB 可用空间，每局可能写入数 GB 并引起卡顿。</string>
-    <string name="guest_disk_error">无法保存内存设置。</string>
     <string name="fps_overlay_show">显示 FPS、内存和温度（FPS 为成功提交速率）</string>
     <string name="quality_high">高画质</string>
     <string name="quality_saver">更省电</string>

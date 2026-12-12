@@ -81,8 +81,6 @@
     <string name="ldn_test_failed">Could not connect to %1$s:30456 within 3 seconds, or the connection was refused. Start the relay game, keep it in the foreground, and check the VPN/network and firewall. You can still save and try later.</string>
     <string name="ldn_saved">Saved. Fully exit the app and reopen to apply.</string>
     <string name="ldn_help">All players must use the same relay. Keep the relay app in the foreground. Use a reachable public, LAN or externally configured VPN IPv4; no VPN is included. Fixed TCP port 30456 must be reachable. Hosting listens on all network interfaces and opens port 30456 to reachable peers; use trusted networks only. Manual mode does not discover or elect a relay. Fully exit the app and reopen after changes; returning to a running game keeps its previous settings.</string>
-    <string name="guest_disk">Use temporary storage for game memory (experimental, next launch). Requires 24 GiB free. May prevent low-memory exits but writes several GB and can cause stutter.</string>
-    <string name="guest_disk_error">Could not save memory setting.</string>
     <string name="fps_overlay_show">Show FPS, memory and temperature (FPS = successful frame submissions)</string>
     <string name="quality_high">High quality</string>
     <string name="quality_saver">Battery saver</string>
