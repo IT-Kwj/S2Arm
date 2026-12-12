@@ -129,8 +129,10 @@ static unsigned g_msaa_log_2, g_msaa_log_8;
 #ifdef S2A_PIPE_CACHE_TAIL_TEST
 static _Atomic unsigned g_cache_final_complete, g_cache_final_partial;
 #endif
+static _Atomic unsigned g_xb_rewritten, g_xb_red;   // C55b：后端「barrier 前提前 return」改写的日志行（改写成功 / 认不得报红）
 void nvn_plat_log(int level, const char *cls, const char *text) {
     (void)level;
+    if (text && strstr(text, "：barrier 前提前 return ")) { if (strstr(text, "【红】")) g_xb_red++; else g_xb_rewritten++; }
 #ifdef S2A_PIPE_CACHE_TAIL_TEST
     if (text && strstr(text, "driver_blob_final ")) {
         g_cache_final_complete += strstr(text, " complete=1") != NULL;
@@ -4810,6 +4812,44 @@ static void c55_compute(const char *dir) {
     nvn_gpu_buf_release(ind, NULL, NULL);
     nvn_gpu_buf_release(buf, NULL, NULL);
     nvn_gpu_shader_release(sh); free(cm);
+}
+
+// C55b：barrier 前提前 return 的计算着色器（cs_exit_barrier.comp）经后端装载改写后在真驱动上派发。
+//   期望值按 GLSL 语义手算：i < 40 的线程写 d[i] = sh2[(i + 2) % 40]，其中 sh2[j] = sh0[(j + 1) % 48] + 1000、sh0[k] = 3k + 1；
+//   j < 40 时 (j + 1) % 48 = j + 1，所以 d[i] = 3 * ((i + 2) % 40 + 1) + 1 + 1000。i ≥ 40 的线程已退出，d[i] 保持哨兵。
+//   退出的线程若没被拦住、继续往下执行，会写 d[40..63]，这里就红。
+static nvn_gpu_pipe mk_cpipe(const char *dir, const char *name, const nvn_gpu_layout *lay, nvn_gpu_shader *sh_out);
+static void c55b_cs_exit_barrier(const char *dir) {
+    nvn_gpu_layout_ent ce; memset(&ce, 0, sizeof ce);
+    ce.set = 0; ce.cls = NVN_GPU_RES_SSBO; ce.access = NVN_GPU_ACC_W; ce.binding = 0; ce.count = 1; ce.stages = 1u << NVN_GPU_SH_CS;
+    nvn_gpu_layout cl; memset(&cl, 0, sizeof cl); cl.ent = &ce; cl.nent = 1;
+    const unsigned rew0 = g_xb_rewritten, red0 = g_xb_red;
+    nvn_gpu_shader sh = NULL;
+    nvn_gpu_pipe cp = mk_cpipe(dir, "cs_exit_barrier.comp", &cl, &sh);
+    CHECK(g_xb_rewritten == rew0 + 1 && g_xb_red == red0, "C55b 装载时改写：期望改写 1 次、报红 0 次 → 改写 %u 次、报红 %u 次",
+          g_xb_rewritten - rew0, g_xb_red - red0);
+    if (!cp) { if (sh) nvn_gpu_shader_release(sh); return; }
+    const uint32_t sentinel = 0xA5A5A5A5u;
+    uint32_t data[64]; for (uint32_t i = 0; i < 64; i++) data[i] = sentinel;
+    nvn_gpu_buf buf = make_buf(sizeof data, NVN_GPU_MEM_SHARED, data);
+    nvn_gpu_binding b; memset(&b, 0, sizeof b);
+    b.ent = 0; b.cls = NVN_GPU_RES_SSBO; b.u.b.buf = buf; b.u.b.off = 0; b.u.b.len = sizeof data;
+    nvn_gpu_cmd c = begin_cmd();
+    nvn_gpu_set_pipe(c, cp);
+    nvn_gpu_bind(c, NVN_GPU_SH_CS, &b, 1);
+    nvn_gpu_dispatch(c, cp, 1, 1, 1, NULL, 0);
+    nvn_gpu_err e;
+    CHECK(OK(nvn_gpu_cmd_commit(c, 21, on_done, NULL, &e)), "C55b commit：%d %s", e.rc.code, e.why);
+    CHECK(OK(nvn_gpu_fence_wait(21, S2A_TEST_FENCE_NS, &e)), "C55b wait：%d %s", e.rc.code, e.why);
+    uint32_t rd[64]; memcpy(rd, buf_cpu(buf), sizeof rd);
+    int bad = 0, first = -1;
+    for (uint32_t i = 0; i < 64; i++) {
+        const uint32_t want = i < 40 ? 3u * ((i + 2u) % 40u + 1u) + 1u + 1000u : sentinel;
+        if (rd[i] != want) { bad++; if (first < 0) first = (int)i; }
+    }
+    CHECK(bad == 0, "C55b 派发结果：期望 0 项不符 → %d 项（首个 d[%d] = 0x%x）", bad, first, first >= 0 ? rd[first] : 0);
+    nvn_gpu_buf_release(buf, NULL, NULL);
+    nvn_gpu_shader_release(sh);
 }
 
 // ---------- C56–C68：D8 补口（资源类别 + push 常量）契约用例 + D9 静默错复现 ----------
@@ -12958,6 +12998,7 @@ int main(int argc, char **argv) {
     c53_cube_array(argv[1]);
     c54_3d(argv[1]);
     c55_compute(argv[1]);
+    c55b_cs_exit_barrier(argv[1]);
     nvn_gpu_err e15;
     CHECK(OK(nvn_gpu_close(5000000000ull, &e15)), "C44 close：%d %s", e15.rc.code, e15.why);
     if (!open_backend()) return 1;
