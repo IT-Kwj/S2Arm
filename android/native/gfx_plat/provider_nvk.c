@@ -7,6 +7,7 @@
 //   - activate() 用同一个 device/queue 初始化 nvn_vk 适配层会话（着色器目录取 <revision>/shaders/vulkan/direct）；
 //     出图走 mtl_present → 适配层 swapchain，present 退休证明按 F4.4/F5.3 的判据；
 //   - destroy()/request_stop() 关会话并释放 device 与上下文。
+#include "../../../runtime/include/s2a_mono_wait.h"
 #include <android/log.h>
 #include <pthread.h>
 #include <errno.h>
@@ -125,7 +126,7 @@ static int ctl_wait_until(int64_t deadline_ns) {
     int64_t left = deadline_ns - ctl_now_ns();
     if (left <= 0) return 0;
     struct timespec dl;
-    clock_gettime(CLOCK_REALTIME, &dl);
+    clock_gettime(CLOCK_MONOTONIC, &dl);
     dl.tv_sec += (time_t)(left / 1000000000ll);
     dl.tv_nsec += (long)(left % 1000000000ll);
     if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
@@ -133,7 +134,7 @@ static int ctl_wait_until(int64_t deadline_ns) {
     uint64_t epoch = g_ctl_epoch;
     int woke = 0;
     while (g_ctl_epoch == epoch) {
-        if (pthread_cond_timedwait(&g_ctl_cv, &g_ctl_mu, &dl) == ETIMEDOUT) break;
+        if (s2a_cond_wait_mono(&g_ctl_cv, &g_ctl_mu, &dl) == ETIMEDOUT) break;
         woke = 1;
     }
     pthread_mutex_unlock(&g_ctl_mu);

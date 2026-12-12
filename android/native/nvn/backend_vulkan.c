@@ -20,6 +20,7 @@
 
 #define _POSIX_C_SOURCE 200809L
 
+#include "../../../runtime/include/s2a_mono_wait.h"
 #include <assert.h>
 #include <errno.h>
 #include <pthread.h>
@@ -4480,13 +4481,13 @@ void nvn_vk_pipe_call_test_hold(int hold) {
 
 int nvn_vk_pipe_call_test_wait(uint64_t timeout_ns) {
     struct timespec until;
-    clock_gettime(CLOCK_REALTIME, &until);
+    clock_gettime(CLOCK_MONOTONIC, &until);
     until.tv_sec += (time_t)(timeout_ns / 1000000000ull);
     until.tv_nsec += (long)(timeout_ns % 1000000000ull);
     if (until.tv_nsec >= 1000000000L) { until.tv_sec++; until.tv_nsec -= 1000000000L; }
     pthread_mutex_lock(&g_pipe_test_mu);
     while (!g_pipe_test_entered) {
-        if (pthread_cond_timedwait(&g_pipe_test_cv, &g_pipe_test_mu, &until) != 0) break;
+        if (s2a_cond_wait_mono(&g_pipe_test_cv, &g_pipe_test_mu, &until) != 0) break;
     }
     int entered = g_pipe_test_entered;
     pthread_mutex_unlock(&g_pipe_test_mu);

@@ -194,7 +194,7 @@ static void pd_note_cb(VkCommandBuffer cb, uint32_t writes) { (void)cb; (void)wr
 
 // ---- 被测：队列本体（包含之后，vkCmd* / vkEndCommandBuffer 等名字走它的包装）----
 // 只观察真实条件等待的进入，不伪造返回或唤醒，也不读取被测计数作期望。
-static int c5_timedwait(pthread_cond_t *cond, pthread_mutex_t *mu, const struct timespec *dl) {
+static __attribute__((unused)) int c5_timedwait(pthread_cond_t *cond, pthread_mutex_t *mu, const struct timespec *dl) {
     if (observe_drain && first_wait_yields < 0) {
         first_wait_yields = drain_yields;
         atomic_store(&g_c8_block, 0);
@@ -204,6 +204,19 @@ static int c5_timedwait(pthread_cond_t *cond, pthread_mutex_t *mu, const struct 
     return pthread_cond_timedwait(cond, mu, dl);
 }
 #define pthread_cond_timedwait c5_timedwait
+// 清空等录制线程的那一处按单调钟等（mono_wait.h）：同一套观察接到 s2a_cond_wait_mono 上，观察完照旧走真实的单调钟等待。
+//   先包含头文件（有防重复包含保护，被测代码里那次包含是空操作），再用宏把被测代码里的调用换成这里
+#include "../../runtime/include/s2a_mono_wait.h"
+static int c5_wait_mono(pthread_cond_t *cond, pthread_mutex_t *mu, const struct timespec *dl) {
+    if (observe_drain && first_wait_yields < 0) {
+        first_wait_yields = drain_yields;
+        atomic_store(&g_c8_block, 0);
+    }
+    if (g_c5_role) atomic_fetch_or(&g_c5_waiters, g_c5_role);
+    if (g_drain_untimed) return pthread_cond_wait(cond, mu);
+    return s2a_cond_wait_mono(cond, mu, dl);
+}
+#define s2a_cond_wait_mono c5_wait_mono
 // C8 的钩子：录制线程认领一笔填充（状态 0 → 1）之后、开拷之前。记下它拷了哪一笔（按票号计数）；票号等于 g_c8_pause 时停在这里，
 // 直到用例放行——这时这一笔的状态是「录制线程正在拷」，录制线程后面的记录也都没做
 enum { C8_MAXT = 1 << 16 };
@@ -221,6 +234,7 @@ static void c8_rec_hook(uint64_t seq) {
 #undef pthread_cond_wait
 #undef sched_yield
 #undef pthread_cond_timedwait
+#undef s2a_cond_wait_mono
 static int c5_drainer_count(void) { return atomic_load(&g_dq_draining); }
 
 // ---- 检查计数 ----

@@ -1,5 +1,6 @@
 // nvn_vk_pipe_demand 宿主集成测：fake 建管线驱动 demand 后台线程。
 // 覆盖：kick→PENDING→后台建→READY；后台失败；不同着色器配方隔离；超时 stop 保留 worker 并阻止重启，回收后可安全重开。
+#include "../../runtime/include/s2a_mono_wait.h"
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -93,11 +94,11 @@ static void set_ident(uint8_t *id, uint8_t v) { memset(id, v, 32); }
 enum { HANG_MS = 60000 };
 static uint64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 static int wait_gate_entered(uint32_t ms) {
-    struct timespec until; clock_gettime(CLOCK_REALTIME, &until);
+    struct timespec until; clock_gettime(CLOCK_MONOTONIC, &until);
     until.tv_sec += (time_t)(ms / 1000); until.tv_nsec += (long)(ms % 1000) * 1000000L;
     if (until.tv_nsec >= 1000000000L) { until.tv_sec++; until.tv_nsec -= 1000000000L; }
     pthread_mutex_lock(&g_mu);
-    while (!g_gate_entered) if (pthread_cond_timedwait(&g_cv, &g_mu, &until) != 0) break;
+    while (!g_gate_entered) if (s2a_cond_wait_mono(&g_cv, &g_mu, &until) != 0) break;
     int entered = g_gate_entered;
     pthread_mutex_unlock(&g_mu);
     return entered;
@@ -106,11 +107,11 @@ static void gate_release(void) {
     pthread_mutex_lock(&g_mu); g_gate_hold = 0; pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_mu);
 }
 static int wait_probe_entered(uint32_t ms) {
-    struct timespec until; clock_gettime(CLOCK_REALTIME, &until);
+    struct timespec until; clock_gettime(CLOCK_MONOTONIC, &until);
     until.tv_sec += (time_t)(ms / 1000); until.tv_nsec += (long)(ms % 1000) * 1000000L;
     if (until.tv_nsec >= 1000000000L) { until.tv_sec++; until.tv_nsec -= 1000000000L; }
     pthread_mutex_lock(&g_mu);
-    while (!g_probe_entered) if (pthread_cond_timedwait(&g_cv, &g_mu, &until) != 0) break;
+    while (!g_probe_entered) if (s2a_cond_wait_mono(&g_cv, &g_mu, &until) != 0) break;
     int entered = g_probe_entered;
     pthread_mutex_unlock(&g_mu);
     return entered;

@@ -1,4 +1,5 @@
 // 预热调度：见 nvn_warm.h 的合同。一个后台线程按「先程序、后管线」的顺序把清单喂完。
+#include "../../../runtime/include/s2a_mono_wait.h"
 #include "nvn_warm.h"
 #include "nvn_diag.h"
 #include "nvn_vk_prog_warm.h"
@@ -122,24 +123,24 @@ static int warm_stopping(void) {
 // 不依赖 pthread_timedjoin_np：bionic 要 _GNU_SOURCE，宿主与设备两边都要能编。
 static int warm_wait_flag_locked(uint32_t ms) {
     struct timespec dl;
-    clock_gettime(CLOCK_REALTIME, &dl);
+    clock_gettime(CLOCK_MONOTONIC, &dl);
     dl.tv_sec += ms / 1000;
     dl.tv_nsec += (long)(ms % 1000) * 1000000L;
     if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
-    return pthread_cond_timedwait(&g_exit, &g_mu, &dl) == ETIMEDOUT;
+    return s2a_cond_wait_mono(&g_exit, &g_mu, &dl) == ETIMEDOUT;
 }
 
 // 预热线程的睡眠一律走这里：Stop 一到就立刻醒（否则要等满一个睡眠粒度，那段延迟会直接吃掉
 // Stop 的 500 毫秒统一截止）。返回 1 = 已请停，调用方应尽快走到退出点。线程：[预热线程]。
 static int warm_sleep_or_stop(uint32_t ms) {
     struct timespec dl;
-    clock_gettime(CLOCK_REALTIME, &dl);
+    clock_gettime(CLOCK_MONOTONIC, &dl);
     dl.tv_sec += ms / 1000;
     dl.tv_nsec += (long)(ms % 1000) * 1000000L;
     if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
     pthread_mutex_lock(&g_mu);
     while (g_state != W_STOPPING)
-        if (pthread_cond_timedwait(&g_wake, &g_mu, &dl) == ETIMEDOUT) break;
+        if (s2a_cond_wait_mono(&g_wake, &g_mu, &dl) == ETIMEDOUT) break;
     int stop = g_state == W_STOPPING;
     pthread_mutex_unlock(&g_mu);
     return stop;
