@@ -600,10 +600,15 @@ def apk_cache(c, scheme):
                 for chunk in iter(lambda: r.read(1 << 20), b""):
                     f.write(chunk)
         except OSError as e:   # urllib 的网络错误都是 OSError 子类
-            last = str(e); part.unlink(missing_ok=True); continue
+            last = str(e); part.unlink(missing_ok=True)
+            print(f"安卓 App 下载失败：{url}：{last}", file=sys.stderr)  # 非玩家句
+            continue
         if file_sha256(part) == a["sha256"]:
-            os.replace(part, p); return p
+            os.replace(part, p)
+            print(f"安卓 App 已下载：{url}", file=sys.stderr)  # 非玩家句
+            return p
         last = "校验不对"; part.unlink(missing_ok=True)  # 非玩家句
+        print(f"安卓 App 下载校验不对：{url}", file=sys.stderr)  # 非玩家句
     raise Failure(f"{scheme['name']} 的安卓 App 下载不下来：{last}。检查网络后再点一次。", code="download_failed")
 
 
