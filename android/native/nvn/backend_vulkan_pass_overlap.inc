@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 S2Arm contributors
-// 独立渲染通道片元级重叠（debug.s2a.nvk_pass_overlap：0 = 关，1 = 不同图与 2D_ARRAY/CUBE 互不相交层，2 = 缺省，含 3D 互不相交 Z 切片）：
+// 独立渲染通道片元级重叠（debug.s2a.nvk_pass_overlap：0 = 关，1 = 不同图与 2D_ARRAY/CUBE 互不相交层，2 = 缺省，现同 1）：
+//   3D 图同一级的各 Z 切片在 Vulkan 里是同一个子资源，带 3D 瓦片压缩的 GPU 上跨切片并发写不安全，所有模式都按整级隔离（12-12 起；原 2 档零屏障重叠互不相交切片）。
 //   开启时，建管线模板、make_pass 与 rpp_prewarm 全部统一使用 dependencyCount = 0（保证 VUID-vkCmdDraw-renderPass-02684 完全兼容、零额外管线与通道变体），
 //   原 dep[0]/dep[1] 仅在需要时于通道外发显式内存屏障：
 //   每个已结束的可重叠通道将其写过的附件登记到 c->open_att（上限 64 项 + 64 位布隆过滤器）；
@@ -122,7 +123,7 @@ static int open_att_view_overlaps_ent(const struct open_att_ent *e, const struct
     if (e->mip < vmip0 || (uint64_t)e->mip >= (uint64_t)vmip0 + vmipn) return 0;
     if (e->whole_layers) return 1;
     if (!as_attachment && v->type == VK_IMAGE_VIEW_TYPE_3D) return 1;
-    if (as_attachment && v->tex->target == NVN_TEXTURE_TARGET_3D && g.pass_overlap < 2) return 1;
+    if (as_attachment && v->tex->target == NVN_TEXTURE_TARGET_3D) return 1;   // 3D 同一级整级隔离（见文件头）
     const uint32_t vl0 = as_attachment ? po_att_layer(v) : v->base_layer;
     const uint32_t vln = as_attachment ? (pass_layers ? pass_layers : 1u) : (v->layers ? v->layers : 1u);
     return (uint64_t)e->base_layer < (uint64_t)vl0 + vln &&
@@ -153,7 +154,7 @@ static void open_att_add_view(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_view
     e->base_layer = po_att_layer(v);
     e->layers = pass_layers ? pass_layers : 1u;
     e->aspect = po_aspect_bits(v->tex->aspect);
-    e->whole_layers = (v->tex->target == NVN_TEXTURE_TARGET_3D && g.pass_overlap < 2) ? 1u : 0u;
+    e->whole_layers = v->tex->target == NVN_TEXTURE_TARGET_3D ? 1u : 0u;   // 3D 同一级整级隔离（见文件头）
     c->open_att_bloom |= po_img_bloom(e->img);
 }
 
@@ -280,5 +281,21 @@ static int open_att_draw_check(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pip
     c->open_att_reopen_reason = 0;
     if (rc_is(c->sticky, NVN_GPU_OK))
         set_sticky(c, NVN_GPU_E_ORDER, "重叠通道的附件读冲突，无法重开渲染通道");
+    return 0;
+}
+
+// 内置采样绘制（draw_tex）读单个视图 v：同 open_att_draw_check（读到先前重叠写的附件 → 冲清，通道已开就重开），并登记读（写后读）
+static int open_att_view_read_check(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_view_s *v) {
+    if (c->pass_overlap_eligible && v && v->tex && v->tex->image) c->open_rd_bloom |= po_img_bloom(v->tex->image);
+    if (!c->open_att_n || !v || !v->tex || !po_bloom_hit(c->open_att_bloom, v->tex->image)) return 1;
+    uint32_t k = 0;
+    while (k < c->open_att_n && !open_att_view_overlaps_ent(&c->open_att[k], v, 0, 1)) k++;
+    if (k == c->open_att_n) return 1;
+    if (c->pending_pass.renderPass) { open_att_flush(c, PO_STAT_FLUSH_BIND); return 1; }
+    c->open_att_reopen_reason = PO_STAT_FLUSH_BIND;
+    if (pass_reopen(c, g.pd_occl_defer && c->feedback_on)) return 1;
+    c->open_att_reopen_reason = 0;
+    if (rc_is(c->sticky, NVN_GPU_OK))
+        set_sticky(c, NVN_GPU_E_ORDER, "重叠通道的附件被 draw_tex 读，无法重开渲染通道");
     return 0;
 }

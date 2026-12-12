@@ -91,7 +91,7 @@ done
 if [ "$failed" -ne 0 ]; then exit 1; fi
 
 echo '【负对照开始】'
-for mut in default-off skip-bind-flush skip-dispatch-flush skip-war-dep; do
+for mut in default-off skip-bind-flush skip-dispatch-flush skip-war-dep skip-drawtex-check 3d-slice-overlap; do
     mdir="$build/mut-$mut"
     mkdir -p "$mdir"
     cp "$repo/android/native/nvn/backend_vulkan.c" "$mdir/backend_vulkan.c"
@@ -121,6 +121,22 @@ elif mut == "skip-war-dep":
     new = ') ? 1u : 0u;'
     assert s.count(old) == 1, mut
     p.write_text(s.replace(old, new))
+elif mut == "skip-drawtex-check":
+    p = mdir / "backend_vulkan_pass_overlap.inc"
+    s = p.read_text()
+    old = '    if (k == c->open_att_n) return 1;\n    if (c->pending_pass.renderPass) { open_att_flush(c, PO_STAT_FLUSH_BIND); return 1; }'
+    new = '    return 1;\n    if (c->pending_pass.renderPass) { open_att_flush(c, PO_STAT_FLUSH_BIND); return 1; }'
+    assert s.count(old) == 1, mut
+    p.write_text(s.replace(old, new))
+elif mut == "3d-slice-overlap":
+    p = mdir / "backend_vulkan_pass_overlap.inc"
+    s = p.read_text()
+    old = '    if (as_attachment && v->tex->target == NVN_TEXTURE_TARGET_3D) return 1;'
+    new = '    if (as_attachment && v->tex->target == NVN_TEXTURE_TARGET_3D && g.pass_overlap < 2) return 1;'
+    old2 = '    e->whole_layers = v->tex->target == NVN_TEXTURE_TARGET_3D ? 1u : 0u;'
+    new2 = '    e->whole_layers = (v->tex->target == NVN_TEXTURE_TARGET_3D && g.pass_overlap < 2) ? 1u : 0u;'
+    assert s.count(old) == 1 and s.count(old2) == 1, mut
+    p.write_text(s.replace(old, new).replace(old2, new2))
 elif mut == "skip-dispatch-flush":
     p = mdir / "backend_vulkan.c"
     s = p.read_text()

@@ -225,14 +225,10 @@ static void case_3d_slices(const char *dir, int mode) {
     }
     CHECK(bad == 0, "3d mode=%d bad=%u", mode, bad);
     uint64_t st[PO_ST_N]; nvn_vk_pass_overlap_stats(st);
-    if (mode == 1) {
+    if (mode == 1 || mode == 2) {   // 3D 同一级的 Z 切片整级隔离：两档都不重叠、每相邻一对冲清一次
         CHECK(st[PO_ST_OVERLAP] == 0 && st[PO_ST_ATT] == PO_3D_D - 1,
-              "3d mode=1 overlap=%llu att=%llu expected=0/%d",
-              (unsigned long long)st[PO_ST_OVERLAP], (unsigned long long)st[PO_ST_ATT], PO_3D_D - 1);
-    } else if (mode == 2) {
-        CHECK(st[PO_ST_OVERLAP] == PO_3D_D - 1 && st[PO_ST_ATT] == 0,
-              "3d mode=2 overlap=%llu att=%llu expected=%d/0",
-              (unsigned long long)st[PO_ST_OVERLAP], (unsigned long long)st[PO_ST_ATT], PO_3D_D - 1);
+              "3d mode=%d overlap=%llu att=%llu expected=0/%d",
+              mode, (unsigned long long)st[PO_ST_OVERLAP], (unsigned long long)st[PO_ST_ATT], PO_3D_D - 1);
     }
     printf("pass-overlap 3d mode=%d overlap=%llu att=%llu bind=%llu other=%llu bad=%u\n",
            mode, (unsigned long long)st[0], (unsigned long long)st[1], (unsigned long long)st[2], (unsigned long long)st[4], bad);
@@ -337,8 +333,30 @@ static void case_hazards(const char *dir) {
         nvn_gpu_pass_end(cmd);
     }
     draw_solid_pass(cmd, fill, ve, PO_W, PO_H, NVN_GPU_LOAD_LOAD, c5);
+    // 6) draw_tex 读先前重叠写的附件：K 写 tf，L 通道（CLEAR，开通道即物化）里先画一笔再 draw_tex 采样 tf -> 必须重开冲清
+    nvn_gpu_tex tf = make_tex_ex(NVN_TEXTURE_TARGET_2D, PO_W, PO_H, 1, NVN_FORMAT_RGBA8);
+    nvn_gpu_tex tg = make_tex_ex(NVN_TEXTURE_TARGET_2D, PO_W, PO_H, 1, NVN_FORMAT_RGBA8);
+    nvn_gpu_view vf = make_view(tf), vg = make_view(tg);
+    nvn_gpu_buf rbg = make_buf(PO_W * PO_H * 4, NVN_GPU_MEM_SHARED, NULL);
+    const uint8_t exp6[4] = {0x50, 0xa0, 0x28, 0xff};
+    const float c6[4] = {exp6[0] / 255.0f, exp6[1] / 255.0f, exp6[2] / 255.0f, 1.0f};
+    draw_solid_pass(cmd, fill, vf, PO_W, PO_H, NVN_GPU_LOAD_LOAD, c6);
+    {
+        nvn_gpu_pass_desc pd = {.w = PO_W, .h = PO_H, .layers = 1, .ncolor = 1};
+        pd.color[0].view = vg; pd.color[0].load = NVN_GPU_LOAD_CLEAR; pd.color[0].store = NVN_GPU_STORE_STORE;
+        const float dummy[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        nvn_gpu_draw_args dr = {.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .count = 3, .instances = 1};
+        nvn_gpu_pass_begin(cmd, &pd);
+        nvn_gpu_set_pipe(cmd, fill);
+        nvn_gpu_push(cmd, NVN_GPU_SH_FS, 0, dummy, 16);
+        nvn_gpu_draw(cmd, &dr);
+        nvn_gpu_draw_tex_desc dt = {.src = vf, .samp = samp, .dst = {0, 0, PO_W, PO_H}, .uv = {0, 0, 1, 1}, .color_mask = 0xf};
+        nvn_gpu_draw_tex(cmd, &dt);
+        nvn_gpu_pass_end(cmd);
+    }
     nvn_gpu_copy_tex_buf(cmd, td, 0, 0, NULL, rbd, 0, PO_W * 4, PO_W * PO_H * 4);
     nvn_gpu_copy_tex_buf(cmd, te, 0, 0, NULL, rbe, 0, PO_W * 4, PO_W * PO_H * 4);
+    nvn_gpu_copy_tex_buf(cmd, tg, 0, 0, NULL, rbg, 0, PO_W * 4, PO_W * PO_H * 4);
 
     nvn_gpu_err err = {0};
     CHECK(OK(nvn_gpu_cmd_commit(cmd, 1, on_done, NULL, &err)), "hazards commit: %s", err.why);
@@ -349,6 +367,7 @@ static void case_hazards(const char *dir) {
     check_rgba8(buf_cpu(rba), PO_W * PO_H, exp3, "waw-same-att");
     check_rgba8(buf_cpu(rbd), PO_W * PO_H, exp4, "war-sampled-before");
     check_rgba8(buf_cpu(rbe), PO_W * PO_H, exp5, "war-att-after");
+    check_rgba8(buf_cpu(rbg), PO_W * PO_H, exp6, "raw-draw-tex");
     uint32_t cs_got[4] = {0};
     memcpy(cs_got, buf_cpu(cs_out), sizeof cs_got);
     CHECK(cs_got[0] == exp3[0] && cs_got[1] == exp3[1] && cs_got[2] == exp3[2] && cs_got[3] == exp3[3],
@@ -367,6 +386,8 @@ static void case_hazards(const char *dir) {
     nvn_gpu_buf_release(rba, NULL, NULL); nvn_gpu_buf_release(cs_out, NULL, NULL);
     nvn_gpu_view_release(vd); nvn_gpu_view_release(ve); nvn_gpu_tex_release(td); nvn_gpu_tex_release(te);
     nvn_gpu_buf_release(rbd, NULL, NULL); nvn_gpu_buf_release(rbe, NULL, NULL);
+    nvn_gpu_view_release(vf); nvn_gpu_view_release(vg); nvn_gpu_tex_release(tf); nvn_gpu_tex_release(tg);
+    nvn_gpu_buf_release(rbg, NULL, NULL);
     CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "close: %s", err.why);
 }
 
