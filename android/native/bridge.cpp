@@ -1630,6 +1630,7 @@ extern "C" JNIEXPORT void JNICALL
 Java_org_s2arm_android_NativeBridge_setStopStall(JNIEnv *, jclass, jlong handle, jint ms) {
     if (handle) get(handle)->window.set_stop_stall(ms);
 }
+// 闲时省电（idle_pace.c）：手柄 / 虚拟键算输入
 extern "C" void s2a_idle_note_input(uint32_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) __attribute__((weak));
 extern "C" JNIEXPORT void JNICALL
 Java_org_s2arm_android_NativeBridge_input(JNIEnv *, jclass, jint buttons, jint lx, jint ly, jint rx, jint ry) {
