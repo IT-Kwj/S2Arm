@@ -5,7 +5,8 @@
 #   ① 源码存件目录口：s2a_onphone_shader_capture_msl 设的目录经 s2a_onphone_shader_capture_dir 原样取回（dsh 出库开头取，按库字节 sha256 存件），
 #      NULL 关掉；编译回调自己不再存件（存件在 dsh 的 Metal.KeepSrc，tests/onphone_bp_src_test.py 核）
 #   ② 基础管线：给一对真实 MSL 出 .mtl4archive.lzfse，文件名 = p + sha256("<顶点键>_b\t<片元键>_b\t<拉取入口>") 前 40 位（设备 hybrid_pkg_name 同式）
-#   ③ 首查预热对：s2a_warm.metallib + s2a_warm.mtl4archive.lzfse 都在
+#   ③ 首查预热对：s2a_warm.metallib + s2a_warm.mtl4archive.lzfse 都在；库里两个函数（s2a_warm_v、s2a_warm_f）都在，且以这个库的两个函数按设备
+#      hybrid_pkg_warm 同一描述（unspec、采样 1）查归档查得中（12-11：原先库只编了顶点那段、没有 s2a_warm_f，设备每局「预热对没起作用」，只核文件在没拦住）
 #   ④ 反证：编不过的 MSL 返回非 0 且 err 有原文（不静默成功）
 #   ⑤ 片元库缓存：两对共用一段片元源码（批库形态：一段源码两个片元函数），第二对用缓存的库也出成；
 #      第二对的归档以 D 路库字节（newLibraryWithData，设备读法）按 build_pipeline_pair 同一描述查得中：缓存的库不改归档里的函数
@@ -94,6 +95,13 @@ wrc = L.s2a_onphone_build_warm_pair(pd.encode(), werr, ctypes.c_size_t(len(werr)
 print('warm_rc', wrc, werr.value.decode(errors='replace')[:200])
 print('warm_lib', os.path.isfile(os.path.join(pd, 's2a_warm.metallib')))
 print('warm_arc', os.path.isfile(os.path.join(pd, 's2a_warm.mtl4archive.lzfse')))
+if os.path.isfile(os.path.join(pd, 's2a_warm.mtl4archive.lzfse')):   # 设备读法：解压成原样归档，交给 t_base_pipelines 探针查
+    lcw = ctypes.CDLL('/usr/lib/libcompression.dylib'); lcw.compression_decode_buffer.restype = ctypes.c_size_t
+    lcw.compression_decode_buffer.argtypes = [c, n, c, n, c, n]
+    zw = open(os.path.join(pd, 's2a_warm.mtl4archive.lzfse'), 'rb').read(); obw = ctypes.create_string_buffer(len(zw) * 20 + 65536)
+    kw = lcw.compression_decode_buffer(obw, len(obw), zw, len(zw), None, 0x801)
+    open(os.path.join(T, 'warm.mtl4archive'), 'wb').write(obw.raw[:kw])
+    print('warm_probe_args', os.path.join(T, 'warm.mtl4archive'), os.path.join(pd, 's2a_warm.metallib'))
 
 # ④ 反证：编不过
 brc, berr, _ = compile_(BAD, 'X_b')
@@ -301,6 +309,10 @@ clang -fobjc-arc -O1 -o "$T/t_bp" "$H/graphics/tools/direct/tests/t_base_pipelin
 hit=$("$T/t_bp" "$arc" "$vl" main0_d "$fl" sBB_main0 u 1 2>&1)
 echo "    以 D 路库字节查第二对（unspec）：$hit"
 ck "⑤ 第二对（缓存的片元库）归档以 D 路库字节查得中" "grep -qx 'hit=1 spec=.*' <<< \"$hit\""
+read -r _ warc wlib <<< "$(grep '^warm_probe_args ' <<< "$out")"
+whit=$("$T/t_bp" "${warc:-none}" "${wlib:-none}" s2a_warm_v "${wlib:-none}" s2a_warm_f u 1 2>&1)
+echo "    预热对（库里两个函数、unspec 采样 1，同设备 hybrid_pkg_warm）：$whit"
+ck "③ 预热库里两个函数都在、以它们查预热归档查得中" "grep -qx 'hit=1 spec=.*' <<< \"$whit\""
 # ⑥ 建时 unspec / 查时 unspec 命中（后续项 1 的核心判据）：解压第一对归档，用 t_base_pipelines 探针以 unspec 描述查；负对照：附件 0 留空、1–7 写 Invalid（非 unspec）查不中
 want1=$(awk '/^pair_name / {print $3}' <<< "$out")   # shell 层拿第一对归档名（pair_name <bool> <name> <want>，第三列）
 clang -fobjc-arc -O1 -o "$T/t_bp" "$H/graphics/tools/direct/tests/t_base_pipelines.m" -framework Metal -framework Foundation 2> "$T/cc_bp.log" || { echo "红 编 t_base_pipelines 失败："; cat "$T/cc_bp.log"; bad=1; }
