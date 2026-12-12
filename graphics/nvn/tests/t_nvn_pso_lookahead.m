@@ -2,7 +2,10 @@
 //   ① 一次提交里第一次缺管线：先把本提交后面的绘制要的管线踢到后台（并行编），再等手头这条 → 手头这条拿到时，后面那条 B 已在后台表里（排着或编完）；
 //   ② 同一提交里画到 B：从后台取（拿到计数 +1），不在提交线程现建；同一提交第二次缺管线不再往前看（踢出计数只 +1 = B 自己那次已在表里，不重复踢）；
 //   ③ 后台表满、其中有编完没人取的 → 腾出一格给新踢的（回收计数 +1）；全在编 → 拒（新管线不进表，调用方照旧现建），回收计数不变；
-//   ④ 后台已有 PSO_AHEAD（8）条在编 → 往前看不再踢，只踢手头这条（踢出计数 +1、后面那笔状态 0）。
+//   ④ 后台已有 8 条在编 → 往前看照样踢（12-12 起不再有「在编满 8 条不踢」：首遇一律等之后，没踢出去的要到画到才踢、一条接一条等）：踢出计数 +2、后面那笔状态非 0。
+//   ⑦（12-12）最坏从「相加」压成「取最大」：一次提交里 N = 12 条同时未就绪的首遇、每条后台编译耗时 T = 300 ms（g_pp_test_delay_us 模拟）→ 第一次缺管线把后面 11 条
+//      全踢进后台并行编，逐笔取完 12 条的总等待 ≈ T（手算：12 条同时开编、都在 T 后编完），判据 < 2T = 600 ms；每笔都拿到管线、不跳（跳过标记 0、卡死阀计数不涨）。
+//      反证（手算）：按改前「后台在编满 8 条不再踢」，第 9–12 条要到画到才踢、各等一个 T → 总等待 ≈ T + 4T = 1500 ms，红
 //   反证（11-02 实跑）：pso_get_vs 换回改前顺序（手头这条先等、取到就返回，往前看从没跑；马力欧派对普查 11-02 整局 0 行「parallel precompile」、第 30722 帧 61 条串行 1796 ms）
 //   → ① 两项红（B 状态 0、踢出 1 条），② ③ 照过；③ 的反证按代码：改前表满一律拒，新管线不进表
 //   ⑤（审计 #1565 P1-101）往前看解析后面换画布的贴图只取格式 / 采样数：图像对象（IMAGE）落在没写权限的共享贴图上时，前瞻不升级（升级经 blit() 结束手头开着的渲染遍，
@@ -35,10 +38,8 @@ static NvShader *shader(id<MTLLibrary> lib, NSString *fn, const char *key, int s
 
 int main(void) {
     @autoreleasepool {
-        setenv("DM_NVN_FIRST_SKIP", "0", 1);   // 测的是等管线这条路径，不走首遇跳过
         char user[] = "/tmp/t_pso_lookahead_XXXXXX"; int fd = mkstemp(user); REQUIRE(fd >= 0); close(fd); setenv("DM_PSO_USER", user, 1);
         char map[] = "/tmp/t_pso_lookahead_map_XXXXXX"; fd = mkstemp(map); REQUIRE(fd >= 0); close(fd); setenv("DM_NVN_SHMAP", map, 1);
-        setenv("DM_NVN_PSO_FRAME_MS", "0", 1);   // 不让每帧等待预算掺进来：只看先后
         mtl_init();
         NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:source options:nil error:&e]; REQUIRE(lib);
         NvShader *vs = shader(lib, @"v0", "aaaaaaaaaaaaaaaa_b", 0), *fa = shader(lib, @"fa", "cccccccccccccccc_b", 1), *fb = shader(lib, @"fb", "dddddddddddddddd_b", 1);
@@ -66,27 +67,27 @@ int main(void) {
                (unsigned long long)(g_pp_taken - take0), (unsigned long long)(g_bp_pso_n - n0));
         VERIFY(g_pp_kicked - kick0 == 2, "② 同一提交第二次缺管线不再往前看、B 不重复踢（踢出计数仍 2，实得 %llu）", (unsigned long long)(g_pp_kicked - kick0));
 
-        // ④ 后台已有 PSO_AHEAD 条在编：往前看不再踢（只踢手头这条），后面那笔留到它自己画时再踢
+        // ④ 后台已有 8 条在编：往前看照样踢，后面那笔不留到它自己画时再踢
         pthread_mutex_lock(&g_pp_mu);
-        for (int i = 0; i < PSO_AHEAD; i++) { int s_ = PSO_PEND_MAX - 1 - i; memset(&g_pp[s_].k, 0, sizeof g_pp[s_].k); memcpy(&g_pp[s_].k, &s_, sizeof s_); g_pp[s_].ps = nil; g_pp[s_].done = 0; g_pp[s_].late = 0; g_pp[s_].stuck = 0; g_pp[s_].used = 1; }
+        for (int i = 0; i < 8; i++) { int s_ = PSO_PEND_MAX - 1 - i; memset(&g_pp[s_].k, 0, sizeof g_pp[s_].k); memcpy(&g_pp[s_].k, &s_, sizeof s_); g_pp[s_].ps = nil; g_pp[s_].done = 0; g_pp[s_].stuck = 0; g_pp[s_].used = 1; }
         pthread_mutex_unlock(&g_pp_mu);
         NvShader *fx = shader(lib, @"fa", "1111111111111111_b", 1), *fy = shader(lib, @"fb", "2222222222222222_b", 1);
         NvProg *px = [NvProg new]; px->sh[0] = vs; px->sh[1] = fx; NvProg *py = [NvProg new]; py->sh[0] = vs; py->sh[1] = fy;
         static prog_t gp_y; gp_y.serial = 0x7700cafeull; serial_put(gp_y.serial, py); S.prog = &gp_y; g_exec_next = cmds;
         pso_key ky; pso_key_fill(&ky, vs, fy, g_pass.cfmt, 0, 0, 1, 0);
         g_sub_serial++; kick0 = g_pp_kicked; ps = pso_get_(px, nil);
-        VERIFY(ps && pso_pend_state(&ky) == 0 && g_pp_kicked - kick0 == 1, "④ 已有 %d 条在编：只踢手头这条（踢出 %llu）、后面那笔不踢（状态 %d）", PSO_AHEAD, (unsigned long long)(g_pp_kicked - kick0), pso_pend_state(&ky));
+        VERIFY(ps && pso_pend_state(&ky) != 0 && g_pp_kicked - kick0 == 2, "④ 已有 8 条在编：手头这条 + 后面那笔都踢（踢出 %llu，期望 2）、后面那笔状态 %d（期望非 0）", (unsigned long long)(g_pp_kicked - kick0), pso_pend_state(&ky));
         S.prog = NULL; g_exec_next = NULL;
         pthread_mutex_lock(&g_pp_mu); for (int i = 0; i < PSO_PEND_MAX; i++) g_pp[i].used = 0; pthread_mutex_unlock(&g_pp_mu);
 
         // ③ 表满：全是编完没人取的 → 回收一格
         pthread_mutex_lock(&g_pp_mu);
-        for (int i = 0; i < PSO_PEND_MAX; i++) { memset(&g_pp[i].k, 0, sizeof g_pp[i].k); memcpy(&g_pp[i].k, &i, sizeof i); g_pp[i].ps = nil; g_pp[i].done = 1; g_pp[i].late = 0; g_pp[i].stuck = 0; g_pp[i].used = 1; }
+        for (int i = 0; i < PSO_PEND_MAX; i++) { memset(&g_pp[i].k, 0, sizeof g_pp[i].k); memcpy(&g_pp[i].k, &i, sizeof i); g_pp[i].ps = nil; g_pp[i].done = 1; g_pp[i].stuck = 0; g_pp[i].used = 1; }
         pthread_mutex_unlock(&g_pp_mu);
         NvShader *fc = shader(lib, @"fb", "eeeeeeeeeeeeeeee_b", 1); pso_key kc; pso_key_fill(&kc, vs, fc, g_pass.cfmt, 0, 0, 1, 0);
         uint64_t d0 = g_pp_dropped; pso_pend_kick(&kc, vs, fc);
         VERIFY(pso_pend_state(&kc) != 0 && g_pp_dropped == d0 + 1, "③ 表满、都编完没人取：腾出一格给新管线（回收 +%llu，新管线状态 %d）", (unsigned long long)(g_pp_dropped - d0), pso_pend_state(&kc));
-        { int t = 0; id got = pso_pend_take(&kc, &t, 0); VERIFY(got && !t, "③ 新管线编完能取到"); }
+        { int t = 0; id got = pso_pend_take(&kc, &t); VERIFY(got && !t, "③ 新管线编完能取到"); }
         pthread_mutex_lock(&g_pp_mu); for (int i = 0; i < PSO_PEND_MAX; i++) { g_pp[i].done = 0; g_pp[i].used = 1; } pthread_mutex_unlock(&g_pp_mu);
         NvShader *fd2 = shader(lib, @"fa", "ffffffffffffffff_b", 1); pso_key kd; pso_key_fill(&kd, vs, fd2, g_pass.cfmt, 0, 0, 1, 0);
         d0 = g_pp_dropped; pso_pend_kick(&kd, vs, fd2);
@@ -149,8 +150,50 @@ int main(void) {
             pthread_mutex_lock(&g_pp_mu); for (int i = 0; i < PSO_PEND_MAX; i++) g_pp[i].used = 0; pthread_mutex_unlock(&g_pp_mu);
         }
 
+        {   // ⑦ N 条同时未就绪的首遇：并行编，总等待接近最慢那一条（不是 N 条相加）
+            enum { N = 12 }; const unsigned T_US = 300000; const double T_MS = T_US / 1000.0;
+            NSMutableString *src = [NSMutableString stringWithString:@"#include <metal_stdlib>\nusing namespace metal;\nstruct F0 { float4 a [[user(locn0)]]; };\n"];
+            for (int i = 0; i < N; i++) [src appendFormat:@"fragment float4 f7_%d(F0 i [[stage_in]]) { return i.a * %d.0; }\n", i, i + 2];
+            id<MTLLibrary> l7 = [g_dev newLibraryWithSource:src options:nil error:&e]; REQUIRE(l7);
+            NvProg *p7[N]; static prog_t g7[N]; pso_key k7[N];
+            for (int i = 0; i < N; i++) {
+                char key[24]; snprintf(key, sizeof key, "7%015x_b", i + 1);
+                NvShader *f = shader(l7, [NSString stringWithFormat:@"f7_%d", i], key, 1);
+                p7[i] = [NvProg new]; p7[i]->sh[0] = vs; p7[i]->sh[1] = f;
+                memset(&g7[i], 0, sizeof g7[i]); g7[i].magic = MAGIC('P', 'R', 'O', 'G'); g7[i].serial = 0x7700770000ull + (uint64_t)i; serial_put(g7[i].serial, p7[i]);
+                pso_key_fill(&k7[i], vs, f, g_pass.cfmt, 0, 0, 1, 0);
+            }
+            // 本提交：绑 1 号程序 → 画 → 绑 2 号 → 画 → … → 绑 N-1 号 → 画 → 结束（0 号是手头那笔，由下面直接取）
+            static uint8_t c7[16384]; size_t o7 = 0, after[N]; after[0] = 0;
+            for (int i = 1; i < N; i++) {
+                op_hdr hb = {OP_BIND_PROGRAM, (uint32_t)(sizeof hb + sizeof(p_bind_program_id))}; p_bind_program_id bi = {&g7[i], g7[i].serial, 0x1f, 0};
+                REQUIRE(o7 + hb.size + h.size + sizeof end <= sizeof c7);
+                memcpy(c7 + o7, &hb, sizeof hb); memcpy(c7 + o7 + sizeof hb, &bi, sizeof bi); o7 += hb.size;
+                memcpy(c7 + o7, &h, sizeof h); o7 += h.size; after[i] = o7;
+            }
+            memcpy(c7 + o7, &end, sizeof end);
+            pthread_mutex_lock(&g_pp_mu); for (int i = 0; i < PSO_PEND_MAX; i++) g_pp[i].used = 0; pthread_mutex_unlock(&g_pp_mu);
+            S.prog = NULL; R.has_rt = 0; g_sub_serial++; g_pp_test_delay_us = T_US;
+            uint64_t to0 = g_pp_timeouts; int got = 0, skipped = 0; double each[N];
+            uint64_t t0 = bp_now();
+            for (int i = 0; i < N; i++) {   // 提交线程逐笔走：第 i 笔取管线时，回放游标停在它之后
+                g_exec_next = i + 1 < N ? c7 + after[i] : NULL; g_first_skipped = 0;
+                uint64_t ti = bp_now(); id pi = pso_get_(p7[i], nil); each[i] = (bp_now() - ti) / 1e6;
+                got += pi != nil; skipped += g_first_skipped;
+                if (i == 0) { int queued = 0; for (int j = 1; j < N; j++) queued += pso_pend_state(&k7[j]) != 0 || hm_get_id(&g_pso, &k7[j]) != nil;
+                    VERIFY(queued == N - 1, "⑦ 第一次缺管线后，本提交后面 %d 条都已在后台（实得 %d 条）", N - 1, queued); }
+            }
+            double total = (bp_now() - t0) / 1e6;
+            g_pp_test_delay_us = 0; S.prog = NULL; g_exec_next = NULL;
+            printf("⑦ 读数：N = %d，T = %.0f ms，总等待 %.0f ms（第 1 笔 %.0f ms，其余最长 %.0f ms）\n", N, T_MS, total, each[0],
+                   ({ double m = 0; for (int i = 1; i < N; i++) if (each[i] > m) m = each[i]; m; }));
+            VERIFY(got == N && skipped == 0 && g_pp_timeouts == to0, "⑦ %d 笔都拿到管线、不跳（拿到 %d、跳过 %d、卡死阀 +%llu）", N, got, skipped, (unsigned long long)(g_pp_timeouts - to0));
+            VERIFY(total >= T_MS * 0.9 && total < 2 * T_MS, "⑦ 总等待 %.0f ms：接近单条 T = %.0f ms、< 2T = %.0f ms（N 条相加会是 %.0f ms）", total, T_MS, 2 * T_MS, N * T_MS);
+            pthread_mutex_lock(&g_pp_mu); for (int i = 0; i < PSO_PEND_MAX; i++) g_pp[i].used = 0; pthread_mutex_unlock(&g_pp_mu);
+        }
+
         unlink(user); unlink(map);
     }
     if (failures) { printf("✗ t_nvn_pso_lookahead：%u 项里 %u 项不符\n", checks, failures); return 1; }   // 原生门禁按「✓ t_ / ✗ t_」逐组判
-    printf("✓ t_nvn_pso_lookahead：%u 项全过（第一次缺管线先往前看、后面的从后台取；在编满 8 条不再往前踢；表满回收编完没人取的；前瞻不升级共享贴图）\n", checks); return 0;
+    printf("✓ t_nvn_pso_lookahead：%u 项全过（第一次缺管线先往前看、后面的从后台取；在编 8 条照样往前踢；表满回收编完没人取的；前瞻不升级共享贴图；N 条首遇并行、总等待 < 2T）\n", checks); return 0;
 }
