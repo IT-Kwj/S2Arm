@@ -273,8 +273,18 @@ export S2A_LAVAPIPE_ICD="$icd" S2A_VK_LAYER_DIR="$layer"
 if [ "$mode" = --feedback-read-mask-repro ]; then   # 独立夹具 feedback-read 的诊断变体（带参数，不在默认档）
     exec bash "$repo/android/tests/vk/standalone/feedback-read.sh" --mask-repro
 fi
+# 负对照段（【负对照开始】…【负对照结束】）里打出来的是「故意打坏的变异被抓到」的预期输出，不是红：段内以 FAIL 开头或带【红】的行
+#   改写成「预期抓到（负对照）：…」，免得读日志的人把它当成本树的红（12-12 两条线被 BC 夹具负对照段的 FAIL 行误导过）。只改标准输出的段内行，
+#   段外原样；夹具自己的返回码不受影响（调用方取 PIPESTATUS[0]）。
+neg_relabel() {
+    awk '/【负对照开始】/ { inneg = 1; print; fflush(); next }
+         /【负对照结束】/ { inneg = 0; print; fflush(); next }
+         inneg && (/^FAIL/ || /【红】/) { line = $0; sub(/^FAIL:? ?/, "", line); gsub(/【红】/, "", line); print "预期抓到（负对照）：" line; fflush(); next }
+         { print; fflush() }'
+}
 if standalone_mode; then
-    exec bash "$repo/android/tests/vk/standalone/${mode#--}.sh"
+    set +e; bash "$repo/android/tests/vk/standalone/${mode#--}.sh" | neg_relabel; r=${PIPESTATUS[0]}; set -e
+    exit "$r"
 fi
 if [ "$mode" = --copy-t2b-core ]; then
     exec bash "$repo/android/tests/vk/run_replay_copy_t2b.sh"
@@ -285,7 +295,8 @@ if [ -z "$mode" ]; then
     # 独立夹具彼此无关：一个红了记下、接着跑后面的，最后按红集合判（原先 set -e 下第一个红就整步退出，后面的夹具不跑，
     #   一处已有的红会把同一棵树上别的红藏住；绿的结论不受影响——中途退出必定是非 0）
     for f in "$repo"/android/tests/vk/standalone/*.sh; do
-        bash "$f" || { r=$?; vk_fixture_reds+=("${f##*/} rc=$r"); echo "【红】独立夹具 ${f##*/} rc=${r}（接着跑后面的夹具，最后汇总）" >&2; }
+        set +e; bash "$f" | neg_relabel; r=${PIPESTATUS[0]}; set -e
+        [ "$r" = 0 ] || { vk_fixture_reds+=("${f##*/} rc=$r"); echo "【红】独立夹具 ${f##*/} rc=${r}（接着跑后面的夹具，最后汇总）" >&2; }
     done
 fi
 if [[ "$mode" == --pool-table* ]]; then
