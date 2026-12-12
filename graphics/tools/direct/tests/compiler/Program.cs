@@ -1381,6 +1381,11 @@ internal static unsafe class Program
                 .Where(d => d.GetProperty("method").GetString() == "QueryS2ASampledTextureFormat").ToArray();
             Check(deps.Length == 1 && deps[0].GetProperty("value").GetString() == "R16G16Uint",
                 "sampled c2 separate word 0x5c uses its uint format fact");
+            // 端到端：真编译路径出来的结果里带探查记录（宿主按它算事实复用的探查键）——查过的分离表字 92（cbuf 2）记为 hit
+            var probesE2e = doc.RootElement.GetProperty("content").GetProperty("dependencies").EnumerateArray()
+                .Where(d => d.GetProperty("method").GetString() == "ProbeTexture").Select(d => d.GetProperty("source").GetString() + "=" + d.GetProperty("value").GetString()).ToArray();
+            Console.WriteLine("e2e probes: " + string.Join(" ", probesE2e));
+            Check(probesE2e.Contains("texture-probe:fs:92:2=hit"), "compiled result carries the probe for the sampled separate word (texture-probe:fs:92:2=hit)");
             byte[] spv = doc.RootElement.GetProperty("content").GetProperty("stages")[1].GetProperty("spirv").GetBytesFromBase64();
             Check(SampledImageType(spv, 21, 0), "sampled c2 separate word 0x5c declares uint");
             if (sampledSpvDir != null) File.WriteAllBytes(Path.Combine(sampledSpvDir, "c2-5c.spv"), spv);
