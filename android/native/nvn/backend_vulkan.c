@@ -4533,6 +4533,44 @@ nvn_gpu_rc nvn_gpu_buf_create(uint64_t bytes, int mem, const void *init, nvn_gpu
     const int pool = mem == NVN_GPU_MEM_SHARED && bytes && bytes <= BUF_SUB_MAX_BYTES ? BUF_ALLOW_SUBALLOC : 0;
     return buf_create_impl(bytes, mem, init, cached | pool, out, err);
 }
+
+// 贴图读回暂存（rp_res.c gland）：优先分配 HOST_VISIBLE|HOST_CACHED，避免 ARM64 完成线程交织写回时以 WC 带宽（~150-300 MB/s）逐 16B 读未缓存映射。
+// 读前配对 nvn_gpu_buf_invalidate_cpu（非一致内存失效缓存；带 HOST_COHERENT 时零开销）；设备无 HOST_CACHED 类型或开关关时回退普通共享缓冲。
+nvn_gpu_rc nvn_gpu_buf_create_readback(uint64_t bytes, nvn_gpu_buf *out, nvn_gpu_err *err) {
+    if (nvn_plat_flag("nvk_gland_cached", 1) != 0) {
+        nvn_gpu_err re = {0};
+        const nvn_gpu_rc r = buf_create_impl(bytes, NVN_GPU_MEM_SHARED, NULL, BUF_READBACK_CACHED, out, &re);
+        if (nvn_gpu_ok(r) || !rc_is(r, NVN_GPU_E_UNSUPPORTED)) {
+            if (!nvn_gpu_ok(r) && err) *err = re;
+            return r;
+        }
+    }
+    return nvn_gpu_buf_create(bytes, NVN_GPU_MEM_SHARED, NULL, out, err);
+}
+
+int nvn_gpu_buf_invalidate_cpu(nvn_gpu_buf bh, uint64_t offset, uint64_t bytes) {
+    if (!bh || !bh->mapped || !g_open || !g.d || !g.dev) return 0;
+    if (bh->memory_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) return 1;
+    if (!bytes) return 1;
+    if (!bh->sub_block1 && offset == 0 && bytes >= bh->bytes) {
+        const VkMappedMemoryRange range = {
+            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+            .memory = bh->memory, .offset = 0, .size = VK_WHOLE_SIZE,
+        };
+        return vkInvalidateMappedMemoryRanges(g.d, 1, &range) == VK_SUCCESS;
+    }
+    const VkDeviceSize atom = g.dev->properties.limits.nonCoherentAtomSize ? g.dev->properties.limits.nonCoherentAtomSize : 1;
+    const VkDeviceSize mask = atom - 1;
+    const VkDeviceSize base = bh->sub_off + offset;
+    const VkDeviceSize start = base & ~mask;
+    const VkDeviceSize end = (base + bytes + mask) & ~mask;
+    const VkDeviceSize size = (!bh->sub_block1 && end >= bh->bytes) ? VK_WHOLE_SIZE : (end - start);
+    const VkMappedMemoryRange range = {
+        .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+        .memory = bh->memory, .offset = start, .size = size,
+    };
+    return vkInvalidateMappedMemoryRanges(g.d, 1, &range) == VK_SUCCESS;
+}
 static nvn_gpu_rc buf_create_impl(uint64_t bytes, int mem, const void *init, int memory_policy, nvn_gpu_buf *out, nvn_gpu_err *err) {
     if (!out) return fail(err, NVN_GPU_E_ARG, "out 为空");
     *out = NULL;
