@@ -2706,7 +2706,10 @@ void s2a_front_run(void (*guest_main)(void)) {
         { const char *fs = getenv("S2A_FULLSCREEN"); const char *from = "S2A_FULLSCREEN";
           if (!fs) { fs = getenv("S2A_FULLSCREEN_DEFAULT"); from = "启动器设置"; }
           if (fs && !strcmp(fs, "1")) { fprintf(stderr, "[s2a] 启动即全屏（来源 %s）\n", from); dispatch_async(dispatch_get_main_queue(), ^{ if (!window_fullscreen(window)) window_fullscreen_toggle(window); }); } }
-        [app activateIgnoringOtherApps:YES]; focused = YES; input_mute_refresh();
+        // S2A_FRONT_NO_ACTIVATE=1（只给上屏类测试用）：不抢前台。门禁机桌面有人在用时，每格测试起窗口都激活本 App 会抢走正在用的人的输入焦点；
+        //   测试进程里用模拟的前台 / key 状态投递同一批通知走同一条处理路径（graphics/nvn/tests/test_window_top.h test_focus_sim_install）
+        { const char *na = getenv("S2A_FRONT_NO_ACTIVATE"); if (!(na && !strcmp(na, "1"))) [app activateIgnoringOtherApps:YES]; }
+        focused = YES; input_mute_refresh();
         s2a_pad_set_active(1);
         if (focus_pause_off()) GCController.shouldMonitorBackgroundEvents = YES;   // 失焦后系统才继续投递手柄事件（pads_live）
         install_pad_handlers();

@@ -251,7 +251,7 @@ gpu_share() { local r; gpu_share_on "$@" || return; shift; "$@"; r=$?; gpu_share
 run_present_residency() {
   local out="build/tests/present-residency" widen_build="build/tests/present-residency/deps"
   local widen_target="$widen_build/tests/nvn/widen/S2Arm.Gfx.Widen.dylib"
-  local widen_lib="$PWD/$widen_target" build_status test_status fps_status=0 settings_status=0
+  local widen_lib="$PWD/$widen_target" build_status test_status fps_status=0 focus_status=0 settings_status=0
   timeout 240 make -s -j1 S2A_CS=0 BUILD="$widen_build" "$widen_target" > "$LOG/present_residency_widen.log" 2>&1
   build_status=$?; redlog $build_status "$LOG/present_residency_widen.log"
   if [ "$build_status" = 0 ]; then
@@ -273,13 +273,18 @@ run_present_residency() {
       bash graphics/nvn/tests/t_fps_limit.sh > "$LOG/fps_limit.log" 2>&1
     fps_status=$?; redlog $fps_status "$LOG/fps_limit.log"
     PRESENT_RESIDENCY_RESULT="$PRESENT_RESIDENCY_RESULT / 帧率上限核心矩阵：$(tail -2 "$LOG/fps_limit.log" | tr '\n' ' ')（退出 ${fps_status}；120 Hz 专项须在支持设备另跑）"
+    # 焦点专项（12-12）：失 / 得 key 在测试进程内投递（不碰系统真实焦点、不打断正在用桌面的人），含负对照（生产失 / 得 key 处理换成空实现必须红）；两项 + 负对照约 30 秒
+    gpu_excl 150 timeout 120 env FPS_HIGH_REFRESH=0 FPS_FOCUS_ONLY=1 FPS_WIDEN_LIB="$widen_lib" \
+      bash graphics/nvn/tests/t_fps_limit.sh > "$LOG/fps_focus.log" 2>&1
+    focus_status=$?; redlog $focus_status "$LOG/fps_focus.log"
+    PRESENT_RESIDENCY_RESULT="$PRESENT_RESIDENCY_RESULT / 焦点专项：$(/usr/bin/grep -aE '^(fps limit focus probes|PASS 负对照|FAIL 负对照)' "$LOG/fps_focus.log" | tr '\n' ' ')（退出 ${focus_status}）"
   fi
   if [ "$build_status" = 0 ] && need_present_settings; then
     gpu_excl 330 timeout 300 env PRESENT_WIDEN_LIB="$widen_lib" bash graphics/nvn/tests/t_present_settings.sh > "$LOG/present_settings.log" 2>&1
     settings_status=$?; redlog $settings_status "$LOG/present_settings.log"
     PRESENT_RESIDENCY_RESULT="$PRESENT_RESIDENCY_RESULT / 直连画面设置：$(tail -2 "$LOG/present_settings.log" | tr '\n' ' ')（退出 ${settings_status}）"
   fi
-  [ "$build_status" = 0 ] && [ "$test_status" = 0 ] && [ "$fps_status" = 0 ] && [ "$settings_status" = 0 ]
+  [ "$build_status" = 0 ] && [ "$test_status" = 0 ] && [ "$fps_status" = 0 ] && [ "$focus_status" = 0 ] && [ "$settings_status" = 0 ]
 }
 PYV=$HOME/.s2arm/venv/bin/python; [ -x "$PYV" ] || PYV=python3   # 出包同一个 venv（RE 引擎程序表等要 lz4；run_shdist 在 GATE_ONLY 分支也要用，故放在分支前）
 # shbake 分发组（子项键 shdist）：主流程与 GATE_ONLY=shdist 共用这一份；设 dt（及 dtc 汇总片段）；全过返回 0

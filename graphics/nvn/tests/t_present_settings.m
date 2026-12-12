@@ -707,5 +707,6 @@ int main(int argc, const char **argv) {
         // 原先 500 ms 后只看一次窗口可见：负载高时窗口还没上屏就判红。现在 500 ms 起每 50 ms 看一次，等到可见为止（兜底 30 秒，等不到判红）
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,500*NSEC_PER_MSEC),dispatch_get_main_queue(), ^{ awaitWindow(600); });
     });
+    test_focus_sim_install();   // S2A_FRONT_NO_ACTIVATE=1：不抢前台（s2a_front_run 之前装）
     s2a_front_run(NULL); return 1;
 }

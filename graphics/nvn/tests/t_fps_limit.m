@@ -198,6 +198,27 @@ static void nvn_frames(void) {
             dispatch_sync(dispatch_get_main_queue(), ^{
                 NSWindow *window = nil;
                 for (NSWindow *w in NSApp.windows) if ((__bridge void *)w.contentView.layer == s2a_mac_front_layer()) { window = w; break; }
+                if (test_focus_sim()) {   // 不碰系统真实焦点：改模拟 key 值并投递 AppKit 同一条通知，生产 windowDidResignKey / windowDidBecomeKey 照常处理
+                    if (frame == 10) {
+                        const char *brk = getenv("FPS_TEST_FOCUS_BREAK");   // 负对照：生产窗口委托的失 / 得 key 处理换成空实现（处理路径坏掉），本格必须红
+                        if (brk && !strcmp(brk, "1") && window.delegate) {
+                            Class dc = object_getClass(window.delegate); IMP nop = imp_implementationWithBlock(^(id self_, NSNotification *n) { (void)self_; (void)n; });
+                            Method a = class_getInstanceMethod(dc, @selector(windowDidResignKey:)), b = class_getInstanceMethod(dc, @selector(windowDidBecomeKey:));
+                            if (a) method_setImplementation(a, nop); if (b) method_setImplementation(b, nop);
+                            printf("负对照：生产窗口委托的 windowDidResignKey / windowDidBecomeKey 已换成空实现\n");
+                        }
+                        int was_focused = dm_focus_now();
+                        focus_loss_ns = now_ns(); test_focus_set_key(window, 0);
+                        focus_lost = window && was_focused == 1 && dm_focus_now() == 0;
+                        printf("FOCUS_LOST at %llu ns active=%d key=%d getter=%d since=%llu hit=%d（投递；之前 getter=%d）\n", (unsigned long long)now_ns(), NSApp.isActive, window.isKeyWindow, dm_focus_now(), (unsigned long long)dm_focus_in_since(), focus_lost, was_focused);
+                    } else {
+                        test_focus_set_key(window, 1);
+                        uint64_t t = now_ns(), since = dm_focus_in_since();
+                        focus_restored = focus_lost && dm_focus_now() == 1 && since > focus_loss_ns && since <= t;
+                        printf("FOCUS_RESTORED at %llu ns active=%d key=%d getter=%d since=%llu hit=%d（投递）\n", (unsigned long long)t, NSApp.isActive, window.isKeyWindow, dm_focus_now(), (unsigned long long)since, focus_restored);
+                    }
+                    fflush(stdout); return;
+                }
                 if (frame == 10) {
                     BOOL was_key = window.isKeyWindow;
                     int was_focused = dm_focus_now();
@@ -228,8 +249,8 @@ static void nvn_frames(void) {
         if (deactivate && frame == 75) {
             nvn_be_link_sample(&inactive_n, &inactive_ns);
             dispatch_sync(dispatch_get_main_queue(), ^{
-                printf("受控失活：本测试进程 deactivate，之前active=%d\n", NSApp.isActive);
-                [NSApp deactivate];
+                printf("受控失活：本测试进程%s，之前active=%d\n", test_focus_sim() ? "投递失活通知（不碰系统焦点）" : " deactivate", NSApp.isActive);
+                if (test_focus_sim()) test_focus_set_active(0); else [NSApp deactivate];
             });
             window_state(0, frame);
         }
@@ -384,9 +405,10 @@ static void run(void) {
             CHECK(m2 >= (1000.0 / 30) * .90 && m2 <= (1000.0 / 30) * 1.10, "来回切间隔2帧周期 %.3f ms（%d 帧），期望 33.333 ms", m2, cnt[2]);
         }
         if (dynamic || deactivate || focus_probe || stall_probe || flap) {
-            if (focus_probe && !focus_restored) puts("UNTESTED 真实失焦/恢复未完整命中，不激活App补造条件");
+            if (focus_probe && test_focus_sim()) CHECK(focus_lost && focus_restored, "焦点模拟：投递失 key 后生产焦点 1→0、投递得 key 后 0→1 且时刻更新（失 %d 恢复 %d）", focus_lost, focus_restored);
+            else if (focus_probe && !focus_restored) puts("UNTESTED 真实失焦/恢复未完整命中，不激活App补造条件");
             printf("fps limit: %d/%d passed\n", checked - failed, checked); printf("%s t_fps_limit\n", failed ? "✗" : "✓"); fflush(stdout);
-            exit(failed ? 1 : focus_probe && !focus_restored ? 2 : 0);
+            exit(failed ? 1 : focus_probe && !focus_restored && !test_focus_sim() ? 2 : 0);
         }
         double link_hz = link_end_ns > link_start_ns ? (link_end_n - link_start_n) * 1e9 / (link_end_ns - link_start_ns) : 0;
         if (windowed) printf("实际显示链接计数频率 %.3f Hz（%llu 拍 / %.3f ms）\n", link_hz,
@@ -498,6 +520,7 @@ int main(int argc, char **argv) {
     if (dynamic && (!windowed || strcmp(frontend, "nvn"))) { fputs("动态节拍只支持真实窗口NVN\n", stderr); return 2; }
     if (windowed && !strcmp(frontend, "gl") && !interval && !atoi(getenv("S2A_FPS"))) samples = 240;
     if (!windowed) { run(); return 1; }
+    test_focus_sim_install();   // S2A_FRONT_NO_ACTIVATE=1：不抢前台，焦点用模拟值（s2a_front_run 之前装）
     dispatch_async(dispatch_get_main_queue(), ^{
         CHECK(s2a_mac_front_layer() && front_metal_layer() == s2a_mac_front_layer(), "生产 Mac 前端出图层");
         [CATransaction flush];
