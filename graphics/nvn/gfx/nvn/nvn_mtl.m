@@ -14532,6 +14532,7 @@ static void sh_release_unused(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         MLOG("shader libraries after the prewarm: library segments in the host high range %.1f MB live (was %.1f MB before the release)", atomic_load(&g_lp_hi_live) / 1048576.0, live0 / 1048576.0); });
 }
+static void bf_start(void);   // 本机补随包计算管线（见 nvn_pso_prebuild 之后）
 static void warm_finish(void) {
     shader_load_stats();
     sh_release_unused();
@@ -14556,6 +14557,7 @@ static void warm_finish(void) {
     if (atomic_load(&g_wu_bumped)) MLOG("pipeline prewarm: %llu lines moved to the front when the game registered their programs, %llu of them built from the front", (unsigned long long)atomic_load(&g_wu_bumped), (unsigned long long)atomic_load(&g_wu_taken));
     warm_tick_full(atomic_load(&g_wp_total));   // the whole list is built (the front end's "fully prewarmed" mark)
     par_flush_bg();
+    bf_start();   // 本机补随包计算管线（随包没有本机系统大版本那一份时）
 }
 // Wait for the background warm-up to finish (at most timeout_ms): returns how many milliseconds were actually waited, 0 if it is not running. On first install the system shader cache is fully cold; if warm-up is slower than the player entering a run,
 // pipelines not yet warmed are compiled on the spot on the submit thread = in-run stutter; the loading screen on entering a run blocks the player anyway, so let it load a little longer (called where hle_nvn.c presents).
@@ -14822,7 +14824,7 @@ static void warm_start(void) {
     { NSString *cloud = cloud_seed_path(); if (cloud && [NSFileManager.defaultManager fileExistsAtPath:cloud]) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool { cloud_od_load(cloud); } }); }
     uint64_t ws1 = bp_now();
     NSArray<NSString *> *paths = warm_paths(1);
-    if (!paths) return;
+    if (!paths) { bf_start(); return; }   // 没有预热清单：本机补随包计算管线照样做（首帧之后）
     if (!g_warm_items) g_warm_items = [NSMutableArray array];
     g_warm_t0 = bp_now(); atomic_store(&g_wp_t0, g_warm_t0);
     atomic_store(&g_warm_running, 1);
@@ -14964,6 +14966,73 @@ int nvn_pso_prebuild(long *lines, uint64_t *compiled, uint64_t *written) {
     MLOG("pipeline prebuild into %s: %lu of %ld list lines × 2 depth modes, %llu really compiled, %llu written into the archive, %llu failed to write, %.1f s",
          g_par_dir.UTF8String, (unsigned long)tasks.count, *lines, (unsigned long long)*compiled, (unsigned long long)*written, (unsigned long long)atomic_load(&g_par_write_failed), (bp_now() - t0) / 1e9);
     return 0;
+}
+// ---- 本机补随包计算管线（12-12，苹果线 (b)）：随包没有本机系统大版本的计算管线归档时，在设备上把出包本该随包的那一份补进本机归档。
+//   为什么：Windows / Linux 出包机的 Metal 工具出不了 iOS 27 目标（graphics/tools/direct/cs_pipelines.py TOOL_LEVEL，12-12 Windows 版 Metal Developer Tools 最新 6.2 仍不行），
+//   这些包在 iOS 27 设备上 pipelines.ios27/ 不存在（par_bundle_dir 退回 pipelines/，里面是别的大版本、查不中）：每个计算着色器第一次派发都在提交线程现编
+//   （par_compute_wait，诊断里一停 5–60 秒），之后才进本机归档。这里不等首遇：首帧过后在后台按出包同一份清单（映射表里阶段为 compute 的键 = cs_pipelines.py compute_keys）
+//   逐支编、写进本机归档（同预热的写法：par_write_in_place → par_note → 写手），下一次首遇从本机归档取。只等开局一段：开局那一段照旧由预热（种子里的 C 行）在首帧前建，
+//   这里一条都不挡首帧。描述同 par_compute_（只设 computeFunction），键同 par_ckey(cs, 0)：与随包那份同键，出包机日后出得了这个目标、随包有了，这里就不再做。
+//   一次一支、后台 QoS，游戏自己在编管线（g_par_inflight > 0）时先让；收局（g_par_closing）就停，已写进的留着，下一局按本机归档已有的跳过、接着补。
+//   采样模拟变体（fc ≠ 0）与张量网络程序不补（出包同样不出：前者首遇按需建，后者从不派发）。DM_BUNDLE_FILL=0 关
+static _Atomic int g_bf_state;   // 0 没起 / 1 在跑 / 2 做完 / 3 不用做
+static _Atomic uint64_t g_bf_todo, g_bf_compiled, g_bf_hit, g_bf_skip, g_bf_fail, g_bf_yield;
+static NSString *par_ckey_pc(NSString *pc) { const char *k = pc.UTF8String; return [@"c" stringByAppendingString:par_hash(k, strlen(k))]; }   // = par_ckey(cs, 0)，cs->key 就是 pc
+// 要不要补：归档开着且能写、随包这一系统大版本一支计算管线归档都没有（随包有就照旧用随包，不补）
+static int bf_wanted(int par_on, int nowrite, unsigned long bundle_have, const char *env) {
+    if (env && !strcmp(env, "0")) return 0;
+    return par_on && !nowrite && bundle_have == 0;
+}
+// 要补的着色器（库名 <16 位键>_b）：映射表里阶段为 compute 的键，减去本机归档已有的；按键排序（每局同一顺序）
+static NSArray<NSString *> *bf_todo_of(NSDictionary<NSString *, NSString *> *shmap, NSSet<NSString *> *have) {
+    NSMutableArray<NSString *> *o = [NSMutableArray array];
+    for (NSString *k in shmap) {
+        if (k.length != 16 || ![shmap[k] isEqualToString:@"compute"]) continue;
+        NSString *pc = [lib_name_canon(k) stringByAppendingString:@"_b"];
+        if (![have containsObject:par_ckey_pc(pc)]) [o addObject:pc];
+    }
+    [o sortUsingSelector:@selector(compare:)];
+    return o;
+}
+static void bf_run(void) { @autoreleasepool {
+    const char *ev = getenv("DM_BUNDLE_FILL");
+    pthread_mutex_lock(&g_par_mu); unsigned long bh = (unsigned long)g_par_bhave.count; NSSet<NSString *> *have = [g_par_have copy] ?: [NSSet set]; pthread_mutex_unlock(&g_par_mu);
+    if (!bf_wanted(g_par_on, g_par_nowrite, bh, ev)) { atomic_store(&g_bf_state, 3); return; }
+    NSArray<NSString *> *todo = bf_todo_of(g_shmap ?: @{}, have);
+    atomic_store(&g_bf_todo, todo.count);
+    if (!todo.count) { atomic_store(&g_bf_state, 2); MLOG("pipeline bundle fill: the package has no compute pipeline archive for this OS (%s), and every compute pipeline is already in this device's archive", g_par_bdir.UTF8String ?: "?"); return; }
+    MLOG("pipeline bundle fill: the package has no compute pipeline archive for this OS (%s): %lu compute pipelines to build into this device's archive in the background, one at a time (%lu already there)",
+         g_par_bdir.UTF8String ?: "?", (unsigned long)todo.count, (unsigned long)have.count);
+    uint64_t t0 = bp_now(); unsigned long i = 0;
+    for (NSString *pc in todo) {
+        if (atomic_load(&g_par_closing)) break;
+        while (atomic_load(&g_par_inflight) > 0 && !atomic_load(&g_par_closing)) { atomic_fetch_add(&g_bf_yield, 1); usleep(20000); }   // 游戏自己在编：先让
+        @autoreleasepool {
+            NvShader *cs = warm_shader(pc, 5); NSError *e = nil;
+            if (!cs || cs->tensor == 1 || !cs->fn) { atomic_fetch_add(&g_bf_skip, 1); }
+            else {
+                uint64_t c0 = atomic_load(&g_par_compiled);
+                par_write_in_place = 1; id ps = par_compute(cs->fn, par_ckey(cs, 0), &e); par_write_in_place = 0;
+                if (!ps) { if (atomic_fetch_add(&g_bf_fail, 1) < 4) MLOG("【黄】 pipeline bundle fill: compute pipeline %s failed: %s", pc.UTF8String, e.localizedDescription.UTF8String ?: "?"); }
+                else atomic_fetch_add(atomic_load(&g_par_compiled) > c0 ? &g_bf_compiled : &g_bf_hit, 1);
+            }
+        }
+        if (!(++i % 64)) { sh_release_unused(); MLOG("pipeline bundle fill: %lu of %lu done (%llu compiled), %.1f s", i, (unsigned long)todo.count, (unsigned long long)atomic_load(&g_bf_compiled), (bp_now() - t0) / 1e9); }
+    }
+    sh_release_unused();
+    par_drain();   // 写手写完才算补完（之后 App 被杀，下一局照样命中）
+    MLOG("pipeline bundle fill %s: %lu of %lu compute pipelines, %llu compiled, %llu were already compiled in this run, %llu skipped (not loadable / tensor network), %llu failed, gave way to the game's own compiles %llu times, %.1f s",
+         atomic_load(&g_par_closing) ? "stopped at the run's end" : "done", i, (unsigned long)todo.count, (unsigned long long)atomic_load(&g_bf_compiled), (unsigned long long)atomic_load(&g_bf_hit),
+         (unsigned long long)atomic_load(&g_bf_skip), (unsigned long long)atomic_load(&g_bf_fail), (unsigned long long)atomic_load(&g_bf_yield), (bp_now() - t0) / 1e9);
+    atomic_store(&g_bf_state, 2);
+} }
+// 开局预热做完（warm_finish）或没有预热清单（warm_start）时调：首帧之后才开工
+static void bf_start(void) {
+    if (atomic_exchange(&g_bf_state, 1)) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
+        while (!atomic_load(&g_cur_frame) && !atomic_load(&g_par_closing)) usleep(100000);
+        par_open_dir(); bf_run();
+    });
 }
 static id<MTLDepthStencilState> dss_get(int has_depth, int has_stencil) {
     nvn_dss_key k = nvn_dss_key_of(S.ds, S.st_vmask, S.st_wmask, has_depth, has_stencil);   // 键只含生效字段（nvn_obj.h），描述也按它建
