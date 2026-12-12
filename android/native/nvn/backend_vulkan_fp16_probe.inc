@@ -69,7 +69,7 @@ static int half_store_overflow_probe(void) {
     const VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1};
     VkDescriptorPoolCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &ps};
     VkDescriptorSet set = VK_NULL_HANDLE;
-    if (vkCreateComputePipelines(g.d, VK_NULL_HANDLE, 1, &cp, NULL, &pipe) != VK_SUCCESS || vkCreateDescriptorPool(g.d, &di, NULL, &dpool) != VK_SUCCESS) goto out;
+    if (plc_create_aux_compute(&cp, &pipe) != VK_SUCCESS || vkCreateDescriptorPool(g.d, &di, NULL, &dpool) != VK_SUCCESS) goto out;
     VkDescriptorSetAllocateInfo da = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dpool, .descriptorSetCount = 1, .pSetLayouts = &dsl};
     if (vkAllocateDescriptorSets(g.d, &da, &set) != VK_SUCCESS) goto out;
     const VkDescriptorImageInfo ci = {VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};

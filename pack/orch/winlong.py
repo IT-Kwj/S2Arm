@@ -1,7 +1,7 @@
 """Windows 长路径（玩家反馈 Hades II：[WinError 206] 文件名或扩展名太长）。
 
 系统要开 LongPathsEnabled 才认 260 字符以上的普通路径，玩家机上多半没开、改它又要管理员权限。
-这里把文件操作的路径参数在够长时加上 \\\\?\\ 前缀（Windows 官方的长路径写法，不需要系统设置）；短路径原样不动。
+这里给文件操作的路径参数一律加上 \\\\?\\ 前缀（Windows 官方的长路径写法，不需要系统设置；规则见 long_path）。
 只在 Windows 生效。入口：pack.orch 包导入时、作业主程序、子 Python 进程的 sitecustomize（pack/orch/site）。
 """
 from __future__ import annotations
@@ -13,19 +13,26 @@ import os
 import stat
 import struct
 
-LIMIT = 240   # 留出目录内再拼文件名的余量；系统上限 260
 _done = False
+# DOS 设备名（不分大小写，扩展名与结尾空格不算）：\\\\?\\ 下它们是普通文件名，open("nul", "w") 会真建出一个叫 nul 的文件
+_DEVICES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {f"{p}{n}" for p in ("COM", "LPT") for n in "123456789\u00b9\u00b2\u00b3"}
 
 
 def long_path(path):
-    """够长的绝对或相对路径 → \\\\?\\ 形式（UNC 用 \\\\?\\UNC\\）；其余原样返回。非路径参数（文件描述符、None、bytes）不动"""
+    """绝对或相对路径 → \\\\?\\ 形式（UNC 用 \\\\?\\UNC\\）；非路径参数（文件描述符、None、bytes）、空串、设备名、已是 \\\\?\\ / \\\\.\\ 的原样返回。
+    不按长度设门槛（#2883：玩家 148 字符的目录报 WinError 206，原先 240 以下不加前缀）：ntpath.abspath 在 Windows 上就是 GetFullPathNameW，
+    与系统处理普通路径时的规整（盘符相对、..、/ 换 \\、末尾点和空格）是同一步，加前缀后只少了 MAX_PATH 那道长度检查"""
     try:
         s = os.fspath(path)
     except TypeError:
         return path
-    if not isinstance(s, str) or len(s) < LIMIT or s.startswith(("\\\\?\\", "\\\\.\\")):
+    if not isinstance(s, str) or not s or s.replace("/", "\\").startswith(("\\\\?\\", "\\\\.\\")):
+        return path
+    if ntpath.basename(s.rstrip("\\/")).split(".")[0].rstrip(" ").upper() in _DEVICES:
         return path
     full = ntpath.abspath(s)
+    if full.startswith(("\\\\?\\", "\\\\.\\")):   # Windows 上 abspath("nul") 之类本身就给设备路径
+        return path
     return "\\\\?\\UNC\\" + full[2:] if full.startswith("\\\\") else "\\\\?\\" + full
 
 
@@ -102,6 +109,27 @@ def _wrap(module, name, count):
     wrapper.__name__ = name
     wrapper.__doc__ = original.__doc__
     setattr(module, name, wrapper)
+
+
+_TARGET_LONG = 240   # 软链目标原样存进链接：只有绝对且超长的才非加前缀不可（CreateSymbolicLinkW 的目标同受 MAX_PATH 限制）
+
+
+def _wrap_symlink(module):
+    """os.symlink(目标, 链接)：链接路径同 _wrap；目标是存进链接的字符串、不是这次要访问的路径——相对目标（#461 之前的 v1）要原样保持相对
+    （pack/jobs/library.py 按 readlink 原样复制链接），绝对目标只在超长时加前缀（同 #2883 之前的规则，读的一侧 roots.link_target 会剥前缀）"""
+    original = module.symlink
+
+    def symlink(src, dst, *args, **kwargs):
+        s = os.fspath(src) if isinstance(src, (str, os.PathLike)) else src
+        target = long_path(src) if isinstance(s, str) and len(s) >= _TARGET_LONG and ntpath.isabs(s) else src
+        try:
+            return original(target, long_path(dst), *args, **kwargs)
+        except OSError as e:
+            _name_paths(e, [src, dst])
+            raise
+
+    symlink.__doc__ = original.__doc__
+    module.symlink = symlink
 
 
 def _open_keep_attrs(path, flags):
@@ -283,8 +311,9 @@ def install():
     for name in ("stat", "lstat", "open", "mkdir", "rmdir", "unlink", "remove", "listdir", "chmod", "utime", "readlink", "truncate", "access"):
         _wrap(os, name, 1)
     _wrap_scandir(os)
-    for name in ("rename", "replace", "link", "symlink"):
+    for name in ("rename", "replace", "link"):
         _wrap(os, name, 2)
+    _wrap_symlink(os)
     for name in ("exists", "lexists", "isfile", "isdir", "islink", "getsize", "getmtime", "getatime", "getctime", "isjunction"):
         _wrap(os.path, name, 1)
     _wrap_open(builtins)

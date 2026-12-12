@@ -14,9 +14,9 @@
 格式号只在字节布局真变时加一；新壳必须保留读旧号的代码（坑记录与发版步骤）。
 
 用法：img.py build <RomFS 目录 | 标准 RomFS 镜像文件> <其余文件清单 tsv：相对路径\\t源文件> <输出 .img> --gid <游戏号> [--pack-id <资源包号>] [--romfs-index <romfs_index 命令>]
-      img.py convert <产物根> <资源包目录> [--gid <游戏号>]   出包交付：资源包目录就地转 IMG 形态
+      img.py convert <产物根> <资源包目录> [--gid <游戏号>] [--virtual]   出包交付：资源包目录就地转 IMG 形态（--virtual：只写描述 game.img.v，见 VIRTUAL）
       img.py ls <img>   列目录表（单测 / 诊断）"""
-import argparse, os, re, shlex, struct, subprocess, sys
+import argparse, base64, bisect, io, json, os, re, shlex, struct, subprocess, sys
 # RomFS 目录遍历一律经 graphics/nvn/tools/romfs_list.py（tools/romfs_walk_lint.py 守卫）
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'graphics', 'nvn', 'tools'))
 import romfs_list  # noqa: E402
@@ -141,6 +141,123 @@ def build(romfs_dir, others, out, gid, pack_id='', romfs_index=None, say=print, 
         raise
     say(f'IMG v1：{out}（{total / 1e9:.2f} GB；RomFS {romfs_len / 1e9:.2f} GB，其余 {len(entries)} 个文件）')
     return out
+
+
+# 虚拟 IMG（12-09）：game.img 的每一段字节都来自已在盘上的文件（RomFS 段 = 标准镜像 romfs.std 整份，其余文件段 = 各源文件），只有头页、romfs.list、
+#   目录表是现算的几 MB。layout 算出与 build 逐字节相同的布局，game.img.v（JSON 描述：每段从哪个文件来、多长）代替 26 GB 的真 game.img 留在资源包里，
+#   读的人一律经 open_img：真文件照开，只有描述就按布局现拼（Virtual，只读、可 seek）。推送边拼边推（tools/push_pack.py），电脑上不落整份。
+#   原先收资源包（pack/jobs/ipa.py adopt_product）每次把 romfs.std 整份重写成 game.img（一款大型 3D 游戏 26 GB、几分钟），推完还占着一整份
+VIRTUAL = '.v'   # game.img → game.img.v
+VSRC = '.imgsrc'   # 虚拟 IMG 的源文件挪到资源包里这个目录（不在清单里、不推不导出；改名同卷不另占空间）
+
+
+def layout(std, others, gid, pack_id=''):
+    """标准 RomFS 镜像 std + 其余文件 others [(相对路径, 源文件)] → 与 build(std, others, …) 逐字节相同的 IMG 布局，不写盘：
+    dict(total, romfs=(偏移, 长), toc=(偏移, 长), segs=[(偏移, 长, 'file', 源文件) | (偏移, 长, 'bytes', 字节)])，段按偏移升序，段间是 0"""
+    if len(gid) != 16 or any(c not in '0123456789ABCDEFabcdef' for c in gid): raise Red(f'游戏号不对：{gid!r}')
+    names = [rel for rel, _, _ in _romfs_img().RomfsImage(std).entries()]
+    lst = ''.join(n + '\n' for n in names).encode('utf-8')
+    romfs_off, romfs_len = PAGE, os.path.getsize(std)
+    segs = [(romfs_off, romfs_len, 'file', std)]
+    pos, entries = up(romfs_off + romfs_len), []
+    for rel, src in sorted([*others, ('romfs.list', None)], key=lambda x: x[0]):   # 同 build：romfs.list 当一个其余文件，按路径排
+        size = len(lst) if src is None else os.path.getsize(src)
+        segs.append((pos, size, 'bytes', lst) if src is None else (pos, size, 'file', src))
+        entries.append((rel, pos, size)); pos = up(pos + size)
+    toc = toc_bytes(entries); total = pos + len(toc)
+    segs.append((pos, len(toc), 'bytes', toc))
+    head = HDR.pack(MAGIC, FORMAT, 0, gid.upper().encode('ascii'), pack_id.encode('ascii')[:64], romfs_off, romfs_len, pos, len(toc), total)
+    return dict(total=total, romfs=(romfs_off, romfs_len), toc=(pos, len(toc)), segs=[(0, len(head), 'bytes', head), *segs])
+
+
+class Virtual(io.RawIOBase):
+    """按 layout 现拼的只读 IMG（可 seek）：段内读源文件 / 字节，段间补 0。源文件同一时间只开一个（换段时关上一个）：
+    一款几千个其余文件，全开着顺序读完整份会撞进程打开文件数上限（真资源包 7842 个文件实测 Errno 24）"""
+    def __init__(self, lay):
+        self.lay, self.pos, self.cur = lay, 0, (None, None)
+        self.offs = [s[0] for s in lay['segs']]
+    def readable(self): return True
+    def seekable(self): return True
+    def tell(self): return self.pos
+    def seek(self, off, whence=0):
+        self.pos = max(0, off if whence == 0 else self.pos + off if whence == 1 else self.lay['total'] + off); return self.pos
+    def readinto(self, b):
+        n = min(len(b), self.lay['total'] - self.pos)
+        if n <= 0: return 0
+        i = bisect.bisect_right(self.offs, self.pos) - 1
+        off, size, kind, val = self.lay['segs'][i] if i >= 0 else (0, 0, 'bytes', b'')
+        if self.pos >= off + size:   # 段间空隙（页对齐补的 0）：读到下一段起点为止
+            nxt = self.offs[i + 1] if i + 1 < len(self.offs) else self.lay['total']
+            n = min(n, nxt - self.pos); b[:n] = bytes(n)
+        else:
+            n = min(n, off + size - self.pos)
+            if kind == 'bytes': b[:n] = val[self.pos - off: self.pos - off + n]
+            else:
+                if self.cur[0] != val:
+                    if self.cur[1]: self.cur[1].close()
+                    self.cur = (val, open(val, 'rb'))
+                f = self.cur[1]; f.seek(self.pos - off); got = f.readinto(memoryview(b)[:n])
+                if got != n: raise Red(f'虚拟 IMG 的源文件 {val} 读不满（偏移 {self.pos - off}，要 {n} 得 {got}）：资源包被改过，要重新收')
+        self.pos += n; return n
+    def close(self):
+        if self.cur[1]: self.cur[1].close()
+        self.cur = (None, None); super().close()
+
+
+def save_virtual(lay, path):
+    """布局写成描述文件 path（game.img.v）：源文件记相对 path 所在目录的路径 + 长度（读时核长度，源文件被换过当场报红）。原子写"""
+    base = os.path.dirname(os.path.abspath(path))
+    segs = [[o, n, 'file', os.path.relpath(v, base).replace(os.sep, '/')] if k == 'file' else [o, n, 'b64', base64.b64encode(v).decode('ascii')]
+            for o, n, k, v in lay['segs']]
+    with open(path + '.tmp', 'w', encoding='utf-8', newline='\n') as f:
+        json.dump(dict(schema=1, total=lay['total'], romfs=lay['romfs'], toc=lay['toc'], segs=segs), f)
+    os.replace(path + '.tmp', path)
+
+
+def load_virtual(path):
+    d = json.load(open(path, encoding='utf-8')); base = os.path.dirname(os.path.abspath(path)); segs = []
+    for o, n, k, v in d['segs']:
+        if k == 'file':
+            src = os.path.join(base, v)
+            if not os.path.isfile(src) or os.path.getsize(src) != n:
+                raise Red(f'虚拟 IMG {path} 的源文件 {v} 不在或长度不对（应 {n}）：资源包被改过，要重新收 / 重新出包')
+            segs.append((o, n, 'file', src))
+        else: segs.append((o, n, 'bytes', base64.b64decode(v)))
+    return dict(total=d['total'], romfs=tuple(d['romfs']), toc=tuple(d['toc']), segs=segs)
+
+
+def img_exists(path):
+    """IMG 在不在：真文件，或虚拟描述 <path>.v"""
+    return os.path.isfile(path) or os.path.isfile(path + VIRTUAL)
+
+
+def img_size(path):
+    return os.path.getsize(path) if os.path.isfile(path) else json.load(open(path + VIRTUAL, encoding='utf-8'))['total']
+
+
+def open_img(path):
+    """读 IMG 的唯一入口：真文件照开；只有虚拟描述 <path>.v 就按布局现拼（只读、可 seek）。→ 二进制只读文件对象"""
+    if os.path.isfile(path) or not os.path.isfile(path + VIRTUAL): return open(path, 'rb')
+    return io.BufferedReader(Virtual(load_virtual(path + VIRTUAL)), 1 << 20)
+
+
+def romfs_source(path):
+    """IMG 的 RomFS 段落在哪个真文件的哪个偏移 → (文件, 偏移)：真 IMG 是它自己的段起点；虚拟 IMG 是源镜像 romfs.std 的 0（读元数据、拷 RomFS 都不经现拼）"""
+    if os.path.isfile(path) or not os.path.isfile(path + VIRTUAL): return path, header(path)['romfs'][0]
+    lay = load_virtual(path + VIRTUAL)
+    seg = next(s for s in lay['segs'] if s[0] == lay['romfs'][0] and s[2] == 'file')
+    return seg[3], 0
+
+
+def emit(path, out, skip=0, progress=None):
+    """IMG（真或虚拟）从 skip 起的字节依次写进 out（可写文件对象）→ 写出的字节数。推送端边拼边推用"""
+    done = 0
+    with open_img(path) as f:
+        f.seek(skip)
+        while b := f.read(1 << 22):
+            out.write(b); done += len(b)
+            if progress: progress(done)
+    return done
 
 
 def copy_std(std, part, at, progress, consume):
@@ -271,8 +388,11 @@ def _romfs_img():
 
 
 def std_files(path, base):
-    """IMG 里标准 RomFS 段（起点 base）的文件表 → {相对路径: (game.img 里的绝对偏移, 长度)}；按公开格式只读元数据，不读文件数据（解析只此一份：pack/romfs_img.py）"""
-    return _romfs_img().RomfsImage(path, base).files()
+    """IMG 里标准 RomFS 段（起点 base）的文件表 → {相对路径: (game.img 里的绝对偏移, 长度)}；按公开格式只读元数据，不读文件数据（解析只此一份：pack/romfs_img.py）。
+    虚拟 IMG 读源镜像 romfs.std 的元数据，偏移加回段起点"""
+    if os.path.isfile(path) or not os.path.isfile(path + VIRTUAL): return _romfs_img().RomfsImage(path, base).files()
+    src, at = romfs_source(path)
+    return {r: (o - at + base, n) for r, (o, n) in _romfs_img().RomfsImage(src, at).files().items()}
 
 
 def write_map(pack_dir, img_path):
@@ -387,6 +507,11 @@ def free_clones(root, keep, pack_dir, work=None):
             for ident in romfs_list.listdir(os.path.join(store, g)):
                 d = os.path.join(store, g, ident)
                 if os.path.isdir(d) and other(d): drop_tree(d)
+    trash = os.path.join(roots_dir, '.s2a-trash')   # prune 挪进回收站、还没删完的旧版本 / RomFS 身份（pack/orch/roots.py drain_trash，#3081）：同样占着克隆块
+    if os.path.isdir(trash):
+        for v in romfs_list.listdir(trash):
+            d = os.path.join(trash, v)
+            if os.path.isdir(d) and not os.path.islink(d) and not _is_junction(d) and other(d): drop_tree(d)
     sf = os.path.join(root, 'seed.txt')
     src = next((l[4:].strip() for l in open(sf, encoding='utf-8') if l.startswith('src=')), '') if os.path.isfile(sf) else ''
     if src:
@@ -425,7 +550,55 @@ def _free_real(root, work):
     return lambda real: real.startswith(work) and not real.startswith(roots)
 
 
-def write(root, pack_dir, out_path, progress=None, romfs_index=None, gid=None, consume=False, work=None, keep=KEEP):
+def _keep_src(src, pack_dir, rel):
+    """虚拟 IMG 的一个源文件收进资源包的 VSRC/<rel>（读时按这里找）：资源包里的真文件同卷改名；软链 / 资源包外的真文件建硬链接、建不了再克隆
+    （都不另占空间）→ 新路径；都不行 → None（调用方退回写真 IMG）"""
+    dst = os.path.join(pack_dir, VSRC, rel); os.makedirs(os.path.dirname(dst), exist_ok=True)
+    real = os.path.realpath(src); inside = os.path.abspath(src).startswith(os.path.abspath(pack_dir) + os.sep)
+    if inside and not os.path.islink(src): os.replace(src, dst); return dst
+    try: os.link(real, dst); return dst
+    except OSError: pass
+    if sys.platform == 'darwin' and subprocess.run(['cp', '-c', real, dst], capture_output=True).returncode == 0: return dst
+    return None
+
+
+def write_virtual(rom, others, pack_dir, out_path, gid, pack_id, consume=False):
+    """同 build 的输入，只写虚拟描述 out_path.v（见 VIRTUAL）：源文件收进资源包 VSRC/。RomFS 不是单个标准镜像（散文件目录要现建标准段）、
+    或源文件收不进来 → None，调用方照旧写真 IMG。
+    consume（出包收尾，同 copy_std）：描述写成之后删掉产物根那份镜像的名字（软链连同它指向的共享存储那份）——数据由资源包里的硬链接接着持有，
+    不另占空间；原先这一步把整份 RomFS 重写进 game.img（一款大型 3D 游戏 26 GB、一到两分钟）"""
+    if not rom or not os.path.isfile(rom): return None
+    moved = []
+    try:
+        std = _keep_src(rom, pack_dir, 'romfs.std')
+        if not std: return None
+        moved.append((std, rom))
+        kept = []
+        for rel, src in others:
+            dst = _keep_src(src, pack_dir, rel)
+            if not dst: raise OSError(f'{rel} 收不进 {VSRC}')
+            moved.append((dst, src)); kept.append((rel, dst))
+        lay = layout(std, kept, gid, pack_id)
+        for p in (out_path, out_path + '.part'):   # 旧的真 IMG（重收）/ 上次断下的半份：描述生效后它们只会被误读
+            try: os.unlink(p)
+            except FileNotFoundError: pass
+        save_virtual(lay, out_path + VIRTUAL)
+    except BaseException:
+        for dst, src in reversed(moved):   # 改了名的挪回原处，链接 / 克隆的删掉：资源包回到原样，调用方可再写真 IMG
+            if not os.path.lexists(src): os.replace(dst, src)
+            else: os.unlink(dst)
+        raise
+    if consume and os.path.lexists(rom):   # 产物根那份（资源包外，资源包里的已改名挪走）：数据已由 VSRC 里的硬链接 / 克隆持有
+        import stat
+        real = os.path.realpath(rom); d = os.path.dirname(real)
+        os.chmod(d, os.stat(d).st_mode | stat.S_IWUSR | stat.S_IXUSR)   # RomFS 共享存储整棵只读（pack/roots.sh）：删要目录可写
+        os.unlink(real)
+        if os.path.islink(rom): os.unlink(rom)
+    print(f'IMG v1（虚拟）：{out_path}{VIRTUAL}（{lay["total"] / 1e9:.2f} GB，不落盘；RomFS {lay["romfs"][1] / 1e9:.2f} GB，其余 {len(others)} 个文件）', flush=True)
+    return out_path
+
+
+def write(root, pack_dir, out_path, progress=None, romfs_index=None, gid=None, consume=False, work=None, keep=KEEP, virtual=False):
     """产物根 root 的完整原始 romfs/ 建标准 RomFS 段（库里的 romfs.files 缺被覆盖层替换的原文件，不能用它建；产物根只有 romfs.std 时原样拷这段），
     资源包 pack_dir 清单（index.tsv）里的其余原始资源进其余文件段；游戏号 gid（没给取 root/unpack.tsv），资源包号 = image_id。
     多程序合集序号 1.. 的 programs/<n>/…（#1545）同其余资源一样进其余文件段：手机解包（pack_apply.c img_extract）按原路径解回 资源包/programs/<n>/，
@@ -442,6 +615,7 @@ def write(root, pack_dir, out_path, progress=None, romfs_index=None, gid=None, c
     if rom is None and os.path.isfile(os.path.join(pack_dir, 'romfs.std')):   # 产物根不带 RomFS（adoptProduct 收的程序件根）：资源包里的库内镜像是产物根原版 romfs.std 的硬链（pack/romfs_image.py），同一份原版
         rom = os.path.join(pack_dir, 'romfs.std')
     try:
+        if virtual and write_virtual(rom, others, pack_dir, out_path, gid, image_id(pack_dir, keep), consume): return out_path
         if consume and rom: free_clones(root, rom, pack_dir, work)
         return build(rom, others, out_path, gid, image_id(pack_dir, keep), romfs_index or default_romfs_index(), say=say, consume=consume,
                      free_real=_free_real(root, work) if consume and work else None)   # 没给工作目录就只删链接，不猜
@@ -450,15 +624,16 @@ def write(root, pack_dir, out_path, progress=None, romfs_index=None, gid=None, c
             import shutil; shutil.rmtree(tmp, ignore_errors=True)
 
 
-def convert(root, pack_dir, progress=None, romfs_index=None, gid=None, consume=False, work=None, keep=KEEP):
+def convert(root, pack_dir, progress=None, romfs_index=None, gid=None, consume=False, work=None, keep=KEEP, virtual=False):
     """出包交付（pack/jobs/ipa.py deliver）：资源包目录就地转成 IMG 形态——game.img（游戏原始资源）+ 照旧按文件的着色器库 / 覆盖层 +
     新 index.tsv（game.img 一行，第三列 = 资源包号；其余行原样）+ manifest.json v3（format img、imgFile、index_sha256 = 新 index.tsv 的 SHA-256）。
     进了 IMG 的旧形态文件删掉（多程序合集的 programs/ 同样进 IMG，见 write）。
-    keep：照旧按文件留在资源包里、不进 IMG 的派生件前缀（缺省 KEEP；安卓出包另把能力表、封面等派生件留在外面，pack/targets/android/package.py）。→ game.img 路径"""
+    keep：照旧按文件留在资源包里、不进 IMG 的派生件前缀（缺省 KEEP；安卓出包另把能力表、封面等派生件留在外面，pack/targets/android/package.py）。
+    virtual：只写虚拟描述 game.img.v（RomFS 是单个标准镜像时；否则照写真 game.img），清单 / 资源包号与真 IMG 完全相同。→ game.img 路径"""
     import hashlib, json
     rows = pack_rows(pack_dir)
     out = os.path.join(pack_dir, 'game.img')
-    write(root, pack_dir, out, progress, romfs_index, gid, consume, work, keep)
+    write(root, pack_dir, out, progress, romfs_index, gid, consume, work, keep, virtual)
     h = header(out)
     mp = write_map(pack_dir, out)
     ix = f"game.img\t{h['total']}\t{h['pack_id']}\n" + ''.join(l for r, l in rows if r.startswith(keep))
@@ -483,6 +658,7 @@ def convert(root, pack_dir, progress=None, romfs_index=None, gid=None, consume=F
     except FileNotFoundError: pass
     for d, subs, files in os.walk(pack_dir, topdown=False):   # 删空了的目录
         if d != pack_dir and not os.listdir(d): os.rmdir(d)
+    if os.path.isfile(out) and os.path.isfile(out + VIRTUAL): os.unlink(out + VIRTUAL)   # 这次写了真 IMG：上次的虚拟描述作废
     return out
 
 
@@ -495,6 +671,8 @@ def export(pack_dir, out_path):
     src = os.path.join(pack_dir, 'game.img'); h = header(src)
     old = entries(src); have = {p for p, _, _ in old}
     extras = sorted((rel, os.path.join(pack_dir, rel)) for rel, _ in pack_rows(pack_dir) if rel.startswith(KEEP))
+    if not any(r.startswith('shaders/') for r in have) and not any(r.startswith('shaders/') for r, _ in extras):   # 12-10：不带着色器库的单文件 IMG 导进手机全靠现编（卡）：不导出
+        raise Red(f'资源包里没有着色器库（{pack_dir} 的清单和 game.img 目录表里都没有 shaders/）：重新出包后再导出')
     for rel, p in extras:
         if rel in have: raise Red(f'{rel} 已在 game.img 目录表里')
         if not os.path.isfile(p): raise Red(f'资源包清单里的 {rel} 不在 {pack_dir}')
@@ -564,7 +742,7 @@ def is_img(path):
 
 
 def header(path):
-    with open(path, 'rb') as f: b = f.read(HDR.size)
+    with open_img(path) as f: b = f.read(HDR.size)
     m, fmt, _, gid, pid, ro, rl, to, tl, total = HDR.unpack(b)
     if m != MAGIC: raise Red('不是 IMG')
     return dict(format=fmt, gid=gid.decode('ascii'), pack_id=pid.rstrip(b'\0').decode('ascii'), romfs=(ro, rl), toc=(to, tl), total=total)
@@ -572,7 +750,7 @@ def header(path):
 
 def entries(path):
     h = header(path)
-    with open(path, 'rb') as f:
+    with open_img(path) as f:
         f.seek(h['toc'][0]); t = f.read(h['toc'][1])
     slots, n = struct.unpack_from('<II', t, 0); base = 8 + slots * SLOT.size; out = []
     for i in range(slots):
@@ -584,7 +762,7 @@ def entries(path):
 def find(path, rel):
     """按路径 O(1) 查目录表 → (偏移, 长度) 或 None（与运行时读法同一算法）"""
     h = header(path)
-    with open(path, 'rb') as f:
+    with open_img(path) as f:
         f.seek(h['toc'][0]); t = f.read(h['toc'][1])
     slots, _ = struct.unpack_from('<II', t, 0); base = 8 + slots * SLOT.size; want = fnv(rel); k = want & (slots - 1)
     while True:
@@ -601,6 +779,7 @@ def main(argv=None):
     v = sp.add_parser('convert', help='资源包目录就地转 IMG 形态（出包交付）'); v.add_argument('root'); v.add_argument('pack_dir'); v.add_argument('--gid')
     v.add_argument('--consume', action='store_true', help='边写边删解包出来的 RomFS（#746：出包收尾本来就清，提前到写 IMG 时；写到一半失败要重新解包）')
     v.add_argument('--work', help='这款的出包工作目录：--consume 只删它里面的（玩家原件、外面的解包目录不碰）')
+    v.add_argument('--virtual', action='store_true', help='只写虚拟描述 game.img.v（RomFS 是单个标准镜像时）：不在电脑上落整份 game.img，推送边拼边推')
     x = sp.add_parser('export', help='自签导出：game.img + 着色器库等派生件写成一个文件'); x.add_argument('pack_dir'); x.add_argument('out')
     u = sp.add_parser('update', help='自签导出的着色器更新包：只含派生件，配同款同构建的本体'); u.add_argument('pack_dir'); u.add_argument('out')
     l = sp.add_parser('ls'); l.add_argument('img')
@@ -614,7 +793,7 @@ def main(argv=None):
         elif a.cmd == 'update':
             print(update_pack(a.pack_dir, a.out))
         elif a.cmd == 'convert':
-            print(convert(a.root, a.pack_dir, gid=a.gid, consume=a.consume, work=a.work))
+            print(convert(a.root, a.pack_dir, gid=a.gid, consume=a.consume, work=a.work, virtual=a.virtual))
         else:
             print(header(a.img))
             for e in entries(a.img): print(*e, sep='\t')

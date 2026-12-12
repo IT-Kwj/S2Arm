@@ -62,6 +62,7 @@ uint64_t nvn_unimpl(const char *cls, const char *name, const void *site) {
 void rp_perf_add(int index, uint64_t value) { (void)index; (void)value; }
 uint64_t rp_sub_serial(void) { return 1; }
 uint64_t rp_sub_fence(void) { return 1; }
+int rp_fence_done(uint64_t f) { (void)f; return 1; }   // #3009 起 mirror_pick 查上一提交是否做完；本夹具不换镜像
 nvn_gpu_rc nvn_gpu_buf_create(uint64_t bytes, int mem, const void *init, nvn_gpu_buf *out, nvn_gpu_err *err) {
     (void)mem; (void)init; (void)err;
     *out = calloc(1, (size_t)bytes);

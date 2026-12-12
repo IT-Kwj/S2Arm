@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 S2Arm contributors
-# 门禁手动：要 Vulkan 测试容器环境（读 S2A_VK_LAYER_DIR / lavapipe），宿主直接跑 KeyError；该接进 android/tests/vk/run.sh 还是 tests/android_vk_test.sh 待 owner 定（改 vk 夹具须在 CI 同版本容器跑整套）
+# 门禁间接：tests/android_vk_extra_test.sh 调它（Linux 原生 lavapipe + Khronos validation；缺环境时调用方退 75）
 """Run the original SPIR-V image-size fixture with lavapipe and Vulkan validation."""
 import os
 from pathlib import Path
@@ -19,11 +19,18 @@ def main():
     ndk = link_symbols.find_ndk()
     if not ndk:
         raise RuntimeError('requires pinned NDK 29 Vulkan headers')
-    layers = Path(os.environ['S2A_VK_LAYER_DIR'])
-    if not (layers / 'VkLayer_khronos_validation.json').is_file():
+    # Same lookup order as android/tests/vk/run.sh (find_layer / find_icd): explicit env, then ~/.local, then /usr.
+    home = Path.home() / '.local/share/vulkan'
+    layers = next((d for d in ([Path(os.environ['S2A_VK_LAYER_DIR'])] if os.environ.get('S2A_VK_LAYER_DIR') else
+                               [home / 'explicit_layer.d', Path('/usr/share/vulkan/explicit_layer.d')])
+                   if (d / 'VkLayer_khronos_validation.json').is_file()), None)
+    if layers is None:
         raise RuntimeError('requires Khronos validation layer')
-    icd = Path(os.environ.get('S2A_LAVAPIPE_ICD', '/usr/share/vulkan/icd.d/lvp_icd.json'))
-    if not icd.is_file():
+    icd = next((f for f in ([Path(os.environ['S2A_LAVAPIPE_ICD'])] if os.environ.get('S2A_LAVAPIPE_ICD') else
+                            [home / 'icd.d/lvp_icd.json', *sorted(home.glob('icd.d/lvp_icd.*.json')),
+                             Path('/usr/share/vulkan/icd.d/lvp_icd.json'), *sorted(Path('/usr/share/vulkan/icd.d').glob('lvp_icd.*.json'))])
+                if f.is_file()), None)
+    if icd is None:
         raise RuntimeError('requires lavapipe ICD')
     with tempfile.TemporaryDirectory(prefix='s2a-image-query-') as tmp:
         out = Path(tmp)
@@ -49,10 +56,12 @@ def main():
         print(result.stdout, end=''); print(result.stderr, end='', file=sys.stderr)
         if result.returncode or 'Validation Error' in result.stderr:
             raise RuntimeError('GPU readback or Vulkan validation failed')
+        print('【负对照开始】', flush=True)
         negative = subprocess.run([str(out / 'test')], env=dict(env, S2A_IMAGE_QUERY_WRONG_VIEW='1'),
                                   capture_output=True, text=True, timeout=60)
         if not negative.returncode or 'actual == width' not in negative.stderr or 'Validation Error' in negative.stderr:
             raise RuntimeError(f'wrong-view negative control failed: {negative.stderr}')
+        print('【负对照结束】', flush=True)
         print('PASS: wrong view failed the width assertion')
 
 

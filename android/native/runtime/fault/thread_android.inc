@@ -218,6 +218,7 @@ typedef struct {
         uint64_t id, tid;
         unsigned ack;
         int in_svc, off_guest, wait_safe, admission_wait, wcore, exited, closed;
+        uint32_t ipc_handle; int32_t ipc_cmd;
         int last_svc;
         uint64_t pc, lr, blk_ra, sig_pc, sig_lr, sig_bt[4];
     } rows[ANDROID_VM_TIMEOUT_ROWS];
@@ -262,6 +263,8 @@ static void android_vm_capture_locked(int reason, int error, unsigned epoch, uin
         snapshot->rows[rows].ack = atomic_load(&thread->vm_ack);
         snapshot->rows[rows].in_svc = atomic_load(&thread->in_svc);
         snapshot->rows[rows].off_guest = atomic_load(&thread->off_guest);
+        snapshot->rows[rows].ipc_handle = atomic_load_explicit(&thread->ipc_handle, memory_order_acquire);
+        snapshot->rows[rows].ipc_cmd = atomic_load_explicit(&thread->ipc_cmd, memory_order_relaxed);
         snapshot->rows[rows].wait_safe = thread->vm_wait_safe;
         snapshot->rows[rows].admission_wait = thread->vm_admission_wait;
         snapshot->rows[rows].wcore = atomic_load(&thread->wcore);
@@ -311,6 +314,7 @@ static const char *android_vm_dec_or_unknown(uint64_t value, char *buffer, size_
     snprintf(buffer, capacity, "%llu", (unsigned long long)value);
     return buffer;
 }
+__attribute__((weak)) const char *s2a_gate_ipc_name(uint32_t handle);   // gate.c：会话句柄 → 服务名；线程单测不链 gate.c
 static void android_vm_report_timeout(void) {
     android_vm_timeout_snapshot *snapshot = &android_vm_timeout;
     if (!snapshot->valid) return;
@@ -346,8 +350,12 @@ static void android_vm_report_timeout(void) {
                     (unsigned long long)(where[k] - (uint64_t)(uintptr_t)di.dli_fbase), di.dli_sname ? di.dli_sname : "?");
             else LOG("【红】writer未停稳[%zu] %s：%#llx（无模块）", i, what[k], (unsigned long long)where[k]);
         }
-        char handle[24], id[24], tid[24], last_svc[24], pc[24], lr[24];
-        LOG("【红】writer未停稳[%zu]：handle=%s id=%s tid=%s state=%s in_svc=%d off_guest=%d wait_safe=%d admission_wait=%d wcore=%d exited=%d closed=%d ack=%u last_svc=%s pc=%s lr=%s blk_ra=%#llx callback=unknown callback_stack=unknown",
+        char handle[24], id[24], tid[24], last_svc[24], pc[24], lr[24], callback[64] = "unknown";
+        if (snapshot->rows[i].ipc_handle) {   // 正在进行的服务调用（gate.c 进 C# 前记）：服务名 + 命令号 + 会话句柄；不在服务里照旧 unknown
+            const char *name = s2a_gate_ipc_name ? s2a_gate_ipc_name(snapshot->rows[i].ipc_handle) : "?";
+            snprintf(callback, sizeof callback, "ipc:%s#%d(h=%#x)", name, (int)snapshot->rows[i].ipc_cmd, (unsigned)snapshot->rows[i].ipc_handle);
+        }
+        LOG("【红】writer未停稳[%zu]：handle=%s id=%s tid=%s state=%s in_svc=%d off_guest=%d wait_safe=%d admission_wait=%d wcore=%d exited=%d closed=%d ack=%u last_svc=%s pc=%s lr=%s blk_ra=%#llx callback=%s callback_stack=unknown",
             i, android_vm_hex_or_unknown(snapshot->rows[i].handle, handle, sizeof handle),
             android_vm_dec_or_unknown(snapshot->rows[i].id, id, sizeof id),
             android_vm_dec_or_unknown(snapshot->rows[i].tid, tid, sizeof tid),
@@ -357,7 +365,7 @@ static void android_vm_report_timeout(void) {
             android_vm_hex_or_unknown((unsigned)snapshot->rows[i].last_svc, last_svc, sizeof last_svc),
             android_vm_hex_or_unknown(snapshot->rows[i].pc, pc, sizeof pc),
             android_vm_hex_or_unknown(snapshot->rows[i].lr, lr, sizeof lr),
-            (unsigned long long)snapshot->rows[i].blk_ra);
+            (unsigned long long)snapshot->rows[i].blk_ra, callback);
     }
     if (!snapshot->pending)
         LOG("【红】writer未停稳线程明细：无（名册内线程均已停稳，失败在名册锁/串行锁/升级路径） callback=unknown callback_stack=unknown");
@@ -826,6 +834,10 @@ void s2a_android_guest_host_safepoint_quiesce(void (*quiesce)(void)) {
     if (!thread || atomic_load(&android_vm_owner) == thread) return;
     if (quiesce) quiesce();
     android_vm_barrier(thread);
+}
+
+const _Atomic unsigned *s2a_android_guest_host_safepoint_epoch_ptr(void) {
+    return &android_vm_epoch;
 }
 
 // Called only by gate.c's terminal shutdown park, never by a live native

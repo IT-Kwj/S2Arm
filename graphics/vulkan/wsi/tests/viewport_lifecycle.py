@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# 门禁手动：要传参数：--assemblies 预构建 Ryujinx.Common / GAL / Silk.NET.Core / Silk.NET.Vulkan DLL 目录（门禁机没有固定路径）
+# 门禁输入：compat/tree/src/Ryujinx.Graphics.Vulkan/ compat/tree/src/Ryujinx.Graphics.GAL/ compat/tree/src/Ryujinx.Common/ compat/tree/Directory.Packages.props compat/tree/global.json graphics/vulkan/harness_deps.py
 """Exercise exact AndroidWindow create/poll methods with real lease/retirement consumers.
 
 Only driver observations and the existing lease ABI producer are controlled. No
@@ -11,14 +11,20 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import harness_deps  # noqa: E402  不给依赖 / 输出目录时离线现编、建临时目录（graphics/vulkan/harness_deps.py）
+import os
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '..', 'tools'))
+import dotnet_timeout  # noqa: E402  # dotnet build-class time limits start once the same-tree C# lock is held
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('--wsi', required=True, type=Path)
-parser.add_argument('--assemblies', required=True, type=Path)
-parser.add_argument('--dotnet', required=True, type=Path)
-parser.add_argument('--output', required=True, type=Path)
+parser.add_argument('--wsi', type=Path, default=Path(__file__).resolve().parents[1])
+parser.add_argument('--assemblies', type=Path)
+parser.add_argument('--dotnet', type=Path)
+parser.add_argument('--output', type=Path)
 parser.add_argument('--case', action='append', default=[])
-args = parser.parse_args()
+args = harness_deps.complete(parser.parse_args(), 'assemblies', 'output', 'viewport_lifecycle')
 out = args.output.resolve()
 out.mkdir(parents=True, exist_ok=False)
 source_path = args.wsi / 'AndroidWindow.cs'
@@ -71,7 +77,7 @@ paths = [source_path, args.wsi / 'NativeLease.cs', args.wsi / 'RetirementLedger.
 results = []
 for command, log in [([str(args.dotnet), 'build', str(out / 'Proof.csproj'), '--configfile', str(out / 'NuGet.Config'), '-v:q'], 'build.log'),
                      ([str(args.dotnet), str(out / 'bin/Debug/net10.0/Proof.dll'), *args.case], 'tests.log')]:
-    result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    result = subprocess.run(command, capture_output=True, text=True, **dotnet_timeout.kw(command, 60))
     (out / log).write_text(result.stdout + result.stderr)
     results.append({'command': command, 'exit': result.returncode, 'log': log})
     (out / 'results.json').write_text(json.dumps(results, indent=2) + '\n')

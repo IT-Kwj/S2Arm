@@ -63,7 +63,7 @@ def snapshot(c, root):
     for p in sorted(root.rglob("*")):
         if p.is_file() and not layout.os_junk(p.name):   # 访达 .DS_Store / ._ 等系统文件不进清单：出包期间会被写入 / 改动 / 删掉（#382）
             c.check()
-            result[str(p.relative_to(root))] = [p.stat().st_size, ""]
+            result[p.relative_to(root).as_posix()] = [p.stat().st_size, ""]   # 键一律正斜杠（12-10 Windows 原记「romfs\\a.bin」，同一份清单两种写法）；读侧 root / 键 两种都认
     return result
 
 

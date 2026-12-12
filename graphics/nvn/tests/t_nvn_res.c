@@ -266,6 +266,156 @@ static void t_res_tex_unarmed(void) {
     }
 }
 
+// 每笔 resolve 的地址换算 / 序号查存储备忘（C 波方案 2）：
+//   别名：按映射区间或空洞复用。表代际与发布副本仍共同判定，换物理段或销毁池后旧条目失效。
+//   序号：64 格直接映射，键 = 序号 + g_ser_gen；同序号第二次命中、删除后同序号重建 miss。
+static int g_memo_window_probe = -1;
+static void memo_pub_window(void) {   // alias_pub 换了副本、还没推进代际的那一刻（持 g_bmu，只许读原子量与线程局部的备忘）
+    g_memo_window_probe = rp_alias_memo_probe(0x7100000000ull + 0x100, 0x40);
+}
+static uint64_t g_memo_envelope_addr, g_memo_envelope_result;
+static void memo_envelope_window(void) {
+    g_memo_envelope_result = rp_alias_test_resolve(g_memo_envelope_addr, 4);
+}
+
+static void t_alias_range_memo(void) {
+    rp_buf_reset();
+    static _Alignas(4096) uint8_t amem[0x10000];
+    const uint64_t phys = (uintptr_t)amem, virt = UINT64_C(0x7200000000);
+    nvn_be_pool_add(amem, sizeof amem);
+    CHECK(rp_buf_alias_set(virt, 0x4000, phys));
+
+    // 新映射在原包络外。副本刚换上、代际尚未动时，旧包络不能拦这次查询。
+    g_memo_envelope_addr = virt + 0x8010;
+    g_memo_envelope_result = 0;
+    rp_alias_pub_hook = memo_envelope_window;
+    CHECK(rp_buf_alias_set(virt + 0x8000, 0x2000, phys + 0x8000));
+    rp_alias_pub_hook = NULL;
+    CHECK(g_memo_envelope_result == phys + 0x8010);
+    CHECK(rp_alias_test_resolve(virt + 0x8010, 4) == phys + 0x8010);
+
+    rp_alias_memo_test_reset();
+    CHECK(rp_alias_test_resolve(virt - 0x100, 0x100) == virt - 0x100);
+    CHECK(rp_alias_test_resolve(virt + 0xa000, 0) == virt + 0xa000);
+    CHECK(rp_alias_test_resolve(UINT64_MAX, 1) == UINT64_MAX);
+    uint64_t hits = 0, lookups = 0;
+    rp_alias_memo_stats(&hits, &lookups);
+    CHECK(lookups == 0 && hits == 0);   // 包络外没有进入别名备忘，也没有进入其后的 RCU 查找
+    CHECK(!rp_alias_memo_probe(virt - 0x100, 0x100));
+
+    CHECK(rp_alias_test_resolve(virt + 0x20, 16) == phys + 0x20);
+    CHECK(rp_alias_test_resolve(virt + 0x2345, 7) == phys + 0x2345);
+    CHECK(rp_alias_test_resolve(virt + 0x3ff0, 16) == phys + 0x3ff0);
+    CHECK(rp_alias_test_resolve(virt + 0x3fff, 0) == phys + 0x3fff);
+    rp_alias_memo_stats(&hits, &lookups);
+    CHECK(hits == 3 && lookups == 4);
+    CHECK(rp_alias_test_resolve(virt + 0x3ff0, 17) == virt + 0x3ff0);
+    CHECK(!rp_alias_memo_probe(virt + 0x3ff0, 17));
+    CHECK(rp_alias_test_resolve(virt + 0x4000, 0) == virt + 0x4000);
+    rp_alias_memo_stats(&hits, &lookups);
+    const uint64_t gap_hits = hits;
+    CHECK(rp_alias_test_resolve(virt + 0x5010, 32) == virt + 0x5010);
+    rp_alias_memo_stats(&hits, &lookups);
+    CHECK(hits == gap_hits + 1);
+    CHECK(rp_alias_memo_probe(virt + 0x6050, 7));
+
+    CHECK(rp_buf_alias_set(virt + 0x6000, 0x1000, phys + 0x6000));
+    CHECK(!rp_alias_memo_probe(virt + 0x6050, 7));
+    CHECK(rp_alias_test_resolve(virt + 0x6050, 7) == phys + 0x6050);
+    CHECK(rp_buf_alias_set(virt + 0x6200, 0x100, 0));   // 切分：旧的映射不能盖过新空洞
+    CHECK(!rp_alias_memo_probe(virt + 0x6210, 8));
+    CHECK(rp_alias_test_resolve(virt + 0x6210, 8) == virt + 0x6210);
+    CHECK(rp_alias_memo_probe(virt + 0x6250, 12));
+    CHECK(rp_buf_alias_set(virt + 0x6000, 0x1000, 0));   // 删除后空洞扩大，旧代际必须失效
+    CHECK(!rp_alias_memo_probe(virt + 0x6250, 12));
+    CHECK(rp_alias_test_resolve(virt + 0x6050, 7) == virt + 0x6050);
+    CHECK(rp_alias_memo_probe(virt + 0x7050, 12));
+
+    nvn_be_pool_del(amem);
+    rp_buf_reset();
+}
+
+static void t_res_resolve_memos(void) {
+    extern void rp_buf_reset(void);
+    extern int rp_buf_alias_set(uint64_t, uint64_t, uint64_t);
+    extern void (*rp_alias_pub_hook)(void);
+    rp_buf_reset();
+    res_fresh();
+    static _Alignas(4096) uint8_t amem[0x10000];
+    nvn_be_pool_add(amem, sizeof amem);
+    const uint64_t phys = (uint64_t)(uintptr_t)amem, virt = 0x7100000000ull;
+    CHECK(rp_buf_alias_set(virt, 0x8000, phys));
+    rp_alias_memo_test_reset();
+    uint64_t h0 = 0, l0 = 0, h1 = 0, l1 = 0;
+    CHECK(rp_alias_test_resolve(virt + 0x100, 0x40) == phys + 0x100);
+    rp_alias_memo_stats(&h0, &l0);
+    CHECK(h0 == 0 && l0 == 1);
+    CHECK(rp_alias_test_resolve(virt + 0x100, 0x40) == phys + 0x100);
+    rp_alias_memo_stats(&h1, &l1);
+    CHECK(h1 == h0 + 1 && l1 == l0 + 1);
+    CHECK(rp_alias_memo_probe(virt + 0x100, 0x40) == 1);
+    // 别名表变：同一虚拟地址换到另一段物理地址，代际推进，旧条目不得命中
+    const uint64_t hz = h1, lz = l1;
+    // 发布窗口：alias_pub 先把新副本换上去、再推进代际。两步之间表已经变了而代际还没动，
+    //   只比代际的实现在这里会拿旧条目答 phys + 0x100（写到已被换掉的物理段），所以钩子此刻 probe 必须是 0。
+    g_memo_window_probe = -1;
+    rp_alias_pub_hook = memo_pub_window;
+    CHECK(rp_buf_alias_set(virt, 0x8000, phys + 0x4000));
+    rp_alias_pub_hook = NULL;
+    CHECK(g_memo_window_probe == 0);   // 先确认钩子跑过（不是 -1），再核窗口里不命中
+    CHECK(rp_alias_test_resolve(virt + 0x100, 0x40) == phys + 0x4100);
+    rp_alias_memo_stats(&h1, &l1);
+    CHECK(h1 == hz && l1 == lz + 1);
+    // 同一映射内换长度也命中；长度仍需落在区间内。
+    CHECK(rp_alias_test_resolve(virt + 0x100, 0x87) == phys + 0x4100);
+    rp_alias_memo_stats(&h1, &l1);
+    CHECK(h1 == hz + 1 && l1 == lz + 2);
+    // 池销毁：别名撤掉，这个虚拟地址回到身份映射；表空时走一次 load 快路径，旧条目不得命中
+    nvn_be_pool_del(amem);
+    CHECK(rp_alias_test_resolve(virt + 0x100, 0x40) == virt + 0x100);
+    CHECK(rp_alias_memo_probe(virt + 0x100, 0x40) == 0);
+    // 同址重新登记 + 重新映射：代际继续推进，旧条目仍不得命中
+    nvn_be_pool_add(amem, sizeof amem);
+    CHECK(rp_buf_alias_set(virt, 0x8000, phys));
+    CHECK(rp_alias_test_resolve(virt + 0x100, 0x40) == phys + 0x100);
+    rp_alias_memo_stats(&h1, &l1);
+    CHECK(h1 == hz + 1 && l1 == lz + 3);
+    nvn_be_pool_del(amem);
+
+    tex_t t = mk_tex(5000, 0x1000, NVN_FORMAT_RGBA8, 8, 8, 1, 0);
+    nvn_be_reg_tex(3, &t, NULL);
+    nvn_be_sub_begin(); rp_view_pin_begin();
+    CHECK(rp_view_by_id(3, &g_fake_cmd, NULL));   // 首建：by_serial_fast 查不到，备忘不记 miss
+    rp_serial_memo_test_reset();
+    CHECK(rp_view_by_id(3, &g_fake_cmd, NULL));   // 第二次：哈希表查一次并回填
+    uint64_t sh0 = 0, sl0 = 0, sh1 = 0, sl1 = 0;
+    rp_serial_memo_stats(&sh0, &sl0);
+    CHECK(sh0 == 0 && sl0 == 1);
+    CHECK(rp_view_by_id(3, &g_fake_cmd, NULL));   // 第三次：备忘命中
+    rp_serial_memo_stats(&sh1, &sl1);
+    CHECK(sh1 == sh0 + 1 && sl1 == sl0 + 1);
+    CHECK(rp_serial_memo_probe(t.serial) == 1);
+    rp_view_pin_end(); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    // 删除后同序号重建：g_ser_gen 推进，旧 rp_tex * 一律不得复用
+    nvn_be_tex_release(&t);
+    CHECK(rp_serial_test_resolve(t.serial) == NULL);   // 备忘本身也不得把旧指针当命中
+    CHECK(rp_serial_memo_probe(t.serial) == 0);
+    nvn_be_reg_tex(3, &t, NULL);
+    rp_serial_memo_test_reset();
+    nvn_be_sub_begin(); rp_view_pin_begin();
+    CHECK(rp_view_by_id(3, &g_fake_cmd, NULL));   // 首建新存储：查不到，备忘不记
+    CHECK(rp_view_by_id(3, &g_fake_cmd, NULL));   // 再查：哈希表查一次并回填
+    rp_serial_memo_stats(&sh1, &sl1);
+    CHECK(sh1 == 0 && sl1 == 2);                  // 删除后同序号重建没有沿用旧条目
+    CHECK(rp_serial_memo_probe(t.serial) == 1);
+    CHECK(rp_view_by_id(3, &g_fake_cmd, NULL));   // 第三次：新条目命中
+    rp_serial_memo_stats(&sh1, &sl1);
+    CHECK(sh1 == 1 && sl1 == 3);
+    rp_view_pin_end(); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    nvn_be_tex_release(&t);
+    rp_buf_reset();
+}
+
 // ---------- ② B1 整组沿用 + B3 驱动段按内容命中（rp_draw.c）----------
 // 连续四笔同一程序、同一 base_instance：
 //   ① 首次：三个阶段各发一次绑定（完整构造）；
@@ -587,6 +737,7 @@ static void t_res_tex_window_gpu(void) {
 
 // 只替代物理存储选择，实际资源表、脏页核对、pin 与视图重建仍走回放入口。
 static unsigned g_bc1_snapshots;
+static int g_bc1_reuse_plain;
 static int fixture_bc1_replace(nvn_gpu_tex old, int opaque, nvn_gpu_tex *out) {
     nvn_gpu_tex_desc d = old->d;
     d.usage &= ~NVN_GPU_TEX_BC1_OPAQUE;
@@ -597,8 +748,9 @@ static int fixture_bc1_replace(nvn_gpu_tex old, int opaque, nvn_gpu_tex *out) {
 }
 
 int nvn_gpu_tex_bc1_snapshot(nvn_gpu_cmd c, nvn_gpu_tex tex, const void *bytes, uint64_t size,
-                            uint64_t serial, nvn_gpu_tex *out) {
+                            uint64_t serial, nvn_gpu_tex *out, uint64_t *plain_bytes) {
     *out = NULL;
+    *plain_bytes = 0;
     CHECK(c && serial == 9390 && tex->d.d.width == 4 && tex->d.d.height == 4 && tex->d.d.levels == 1);
     uint32_t words[2] = {0};
     nvn_texlayout layout;
@@ -607,6 +759,12 @@ int nvn_gpu_tex_bc1_snapshot(nvn_gpu_cmd c, nvn_gpu_tex tex, const void *bytes, 
     const uint32_t selectors = words[1] & (words[1] >> 1) & UINT32_C(0x55555555);
     const int opaque = (words[0] & 0xffff) > (words[0] >> 16) || !selectors;
     g_bc1_snapshots++;
+    if (g_bc1_reuse_plain && !opaque && !(tex->d.usage & NVN_GPU_TEX_BC1_OPAQUE)) {
+        const NVNcopyRegion r = {0, 0, 0, 4, 4, 1};
+        nvn_gpu_tex_upload(c, tex, 0, 0, &r, words, sizeof words, sizeof words);
+        *plain_bytes = sizeof words;
+        return 1;
+    }
     return fixture_bc1_replace(tex, opaque, out) < 0 ? -1 : 1;
 }
 
@@ -1053,7 +1211,49 @@ static void t_linear_in_render_pool(void) {
     pass_fresh();
 }
 
+static void t_res_bc1_plain_retry(void) {
+    res_fresh();
+    const uint32_t punch[] = {0xf80007e0, 0xc0000000};
+    tex_t t = mk_tex(9390, 0, NVN_FORMAT_RGBA_DXT1, 4, 4, 1, 0);
+    memset(t.mem, 0, t.L.size);
+    memcpy(t.mem, punch, sizeof punch);
+    g_caps_extra |= NVN_GPU_CAP_BC1_SNAPSHOT;
+    g_bc1_reuse_plain = 1;
+    unsigned snapshots = g_bc1_snapshots;
+    uint64_t expected_bytes = nvn_be_upload_bytes();
+    const unsigned failed = g_bc_failed_pre;
+
+    nvn_gpu_tex original = NULL;
+    for (unsigned i = 0; i < 2; i++) {
+        if (i == 1) g_caps_extra |= NVN_GPU_CAP_GPU_DESWIZZLE;
+        nvn_be_sub_begin();
+        const int up = g_nup;
+        nvn_gpu_tex tex = rp_tex_resolve(&t, &g_fake_cmd);
+        if (!i) original = tex;
+        CHECK(tex && tex == original && !(tex->d.usage & NVN_GPU_TEX_BC1_OPAQUE));
+        snapshots++;
+        CHECK(g_bc1_snapshots == snapshots && g_nup == up + 1);
+        CHECK(g_up[up].img == sizeof punch && !memcmp(g_up[up].first, punch, sizeof punch));
+        expected_bytes += i ? t.L.size : sizeof punch;
+        CHECK(nvn_be_upload_bytes() == expected_bytes);
+        if (!i) g_bc_fail_pre = 1;
+        nvn_be_sub_commit();
+        fake_complete(NVN_GPU_DONE_OK);
+    }
+    CHECK(g_bc_failed_pre == failed + 1);
+
+    // 没有写入且录制成功后，正常取用同一份存储，无重复上传。
+    nvn_be_sub_begin();
+    CHECK(rp_tex_resolve(&t, &g_fake_cmd) == original && g_bc1_snapshots == snapshots);
+    CHECK(nvn_be_upload_bytes() == expected_bytes);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    nvn_be_tex_release(&t);
+    g_bc1_reuse_plain = 0;
+    g_caps_extra &= ~(NVN_GPU_CAP_BC1_SNAPSHOT | NVN_GPU_CAP_GPU_DESWIZZLE);
+}
+
 int main(int argc, char **argv) {
+    rp_perf_refresh();
     if (argc > 1 && (!strcmp(argv[1], "--bc-byte-equal") || !strcmp(argv[1], "--bc-byte-equal-negative"))) {
         t_res_bc_byte_equal(!strcmp(argv[1], "--bc-byte-equal"));
         printf("BC source equality: %d checks, %d failures\n", g_checks, g_fail);
@@ -1062,6 +1262,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--dirtylog-off")) g_flag_buf_dirtylog = 0;   // 整套以开关关再跑一遍：贴图核对走逐页退回路径
     if (argc > 1 && !strcmp(argv[1], "--gpu-window")) { t_res_tex_window_gpu(); return g_fail ? 1 : 0; }
     t_res_bc1_rebind();
+    t_res_bc1_plain_retry();
     if (argc > 1 && !strcmp(argv[1], "--bc1-rebind")) {
         printf("BC1 view rebind: %d checks, %d failures\n", g_checks, g_fail);
         return g_fail ? 1 : 0;
@@ -1072,6 +1273,8 @@ int main(int argc, char **argv) {
     for (int mode = -1; mode <= 1; mode++) bc_auto_workload(mode);
     t_res_tex_epoch_unrelated();
     t_res_tex_unarmed();
+    t_res_resolve_memos();
+    t_alias_range_memo();
     t_linear_unarmed_retry();
     t_res_bind_fast();
     t_res_drv0_binst();

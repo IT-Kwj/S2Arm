@@ -30,6 +30,7 @@ Environment:
 """
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -38,6 +39,8 @@ import sys
 
 # Darling mounts the host root inside the guest at this fixed path (not a user directory).
 SYSTEM_ROOT = os.path.join("/Volumes", "SystemRoot")
+# xcrun -f <工具> 交出的同名入口（_entry，都指回本文件）：调用方直接执行也能经 Darling 起
+ENTRY_TOOLS = ("metal", "metallib", "metal-tt", "air-tt")
 
 
 def _toolchain() -> Path:
@@ -56,6 +59,28 @@ def _tool_path(tool: str) -> Path:
         if path.is_file():
             return path
     raise SystemExit(f"xcrun(darling): {tool} not found under {root}")
+
+
+def _host_home() -> Path:
+    """S2A_DARLING_HOME 在宿主上的路径（写成客体路径 /Volumes/SystemRoot/... 时去掉前缀）"""
+    home = os.environ.get("S2A_DARLING_HOME")
+    if not home:
+        return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "S2Arm" / "darling-home"
+    return Path(home[len(SYSTEM_ROOT):] if home.startswith(SYSTEM_ROOT + "/") else home)
+
+
+def _entry(tool: str) -> Path:
+    """<S2A_DARLING_HOME>/entry/<工具>：指回本垫片的符号链接，用时现建（仓库不收符号链接；AppImage 每次挂载点不同，
+    指向变了就原子换掉）"""
+    me = Path(__file__).resolve()
+    entry = _host_home() / "entry" / tool
+    if not (entry.is_symlink() and Path(os.readlink(entry)) == me):
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        tmp = entry.with_name(f".{tool}.{os.getpid()}")
+        tmp.unlink(missing_ok=True)
+        tmp.symlink_to(me)
+        os.replace(tmp, entry)
+    return entry
 
 
 def _darling_launcher() -> list[str]:
@@ -140,6 +165,68 @@ def _map_args(args: list[str]) -> list[str]:
     return out
 
 
+# metal-tt 的管线脚本（Metal 4 .mtl4-json / Metal 3 .mtlp-json，graphics/tools/direct/base_pipelines.py / cs_pipelines.py 写）：
+#   里面 libraries 的 "path" 是宿主绝对路径，客体里要同样经 SYSTEM_ROOT 才找得到
+SCRIPT_SUFFIXES = (".mtl4-json", ".mtlp-json")
+
+
+def _map_json(value):
+    if isinstance(value, dict):
+        return {k: (_map_path(v) if k == "path" and isinstance(v, str) else _map_json(v)) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_map_json(v) for v in value]
+    return value
+
+
+def _map_scripts(args: list[str]) -> tuple[list[str], list[Path]]:
+    """管线脚本参数换成路径已映射的副本（同目录、同后缀，用完由调用方删）→ (新参数, 副本)"""
+    out, made = [], []
+    for arg in args:
+        path = Path(arg)
+        if arg.endswith(SCRIPT_SUFFIXES) and path.is_file():
+            data = _map_json(json.loads(path.read_text(encoding="utf-8")))
+            copy = path.with_name(f"{path.name[:-len(path.suffix)]}.darling{path.suffix}")
+            copy.write_text(json.dumps(data), encoding="utf-8")
+            made.append(copy)
+            arg = str(copy)
+        out.append(arg)
+    return out, made
+
+
+# 前端要一份 SDK 描述才把 SDK 版本写进 AIR（macOS 上是 Xcode 的 MacOSX.sdk）；Linux 上没有 SDK，缺了它 AIR 少
+# SDK Version 段，随包归档与 Mac 产物对不上（实测同名归档逐字节相同 0/2798）。这里放一份最小描述：
+# 只要 Version 与 MaximumDeploymentTarget 两个字段（实测把其余字段删掉后，同一源产出的 AIR 与 xcrun 逐字节相同）。
+# 只在 metal 上注入 -isysroot：metal-tt 不认这个参数，它把 AIR 里的 SDK Version 原样带进归档。
+SDK_FRONTENDS = ("metal",)
+
+
+def _sdk_version(args: list[str]) -> str:
+    value = os.environ.get("S2A_METAL_SDK_SETTINGS_VERSION", "")
+    if value:
+        return value
+    for arg in args:
+        for prefix in ("-mmacosx-version-min=", "-mios-version-min=", "-mtvos-version-min="):
+            if arg.startswith(prefix):
+                return arg[len(prefix):]
+    return "27.0"
+
+
+def _sdk_root(args: list[str]) -> Path:
+    """最小 SDK 目录（只有 SDKSettings.json，建在工具链旁的 sdk/MacOSX.sdk，不进仓库、不拷苹果的 SDK 文件）"""
+    root = _toolchain() / "sdk" / "MacOSX.sdk"
+    settings = root / "SDKSettings.json"
+    version = _sdk_version(args)
+    want = json.dumps({"Version": version, "MaximumDeploymentTarget": f"{version}.99"}) + "\n"
+    try:
+        if settings.read_text(encoding="utf-8") == want:
+            return root
+    except OSError:
+        pass
+    root.mkdir(parents=True, exist_ok=True)
+    settings.write_text(want, encoding="utf-8")
+    return root
+
+
 def _run_tool(tool: str, args: list[str]) -> int:
     if tool in ("clang", "clang++"):
         # The Linux port compiles its own host library with the host compiler.
@@ -147,14 +234,24 @@ def _run_tool(tool: str, args: list[str]) -> int:
         if not exe:
             raise SystemExit(f"xcrun(darling): host {tool} not found")
         return subprocess.run([exe, *args]).returncode
+    args, made = _map_scripts(args) if tool in ("metal-tt", "air-tt") else (args, [])
+    if tool in SDK_FRONTENDS and not any(a == "-isysroot" or a.startswith("--sysroot") for a in args):
+        args = ["-isysroot", str(_sdk_root(args)), *args]
     mapped = _map_args(args)
     # Darling forwards guest signals to its process group.  A compiler crash (SIGFPE on a bad
     # shader) must not take down the Python parents (dsh_batch / direct_lib): give the guest its
     # own session; the shim survives and reports the failing shader as a normal nonzero exit.
-    return subprocess.run(_darling_command(tool, mapped), env=_darling_env(), start_new_session=True).returncode
+    try:
+        return subprocess.run(_darling_command(tool, mapped), env=_darling_env(), start_new_session=True).returncode
+    finally:
+        for copy in made:
+            copy.unlink(missing_ok=True)
 
 
 def main(argv: list[str]) -> int:
+    called = Path(sys.argv[0]).name
+    if called != "xcrun" and called in ENTRY_TOOLS:   # _entry 入口：按调用名起同名工具，参数原样
+        return _run_tool(called, list(argv))
     args = list(argv)
     sdk = ""
     tool = ""
@@ -179,7 +276,13 @@ def main(argv: list[str]) -> int:
             if len(args) < 2:
                 raise SystemExit("xcrun(darling): --find needs a tool")
             tool = args[1]
-            print(_tool_path(tool) if tool not in ("clang", "clang++") else (shutil.which(tool) or tool))
+            if tool in ("clang", "clang++"):
+                print(shutil.which(tool) or tool)
+                return 0
+            _tool_path(tool)   # 工具链里没有就照旧报错
+            # 调用方会按这个路径直接执行（cs_pipelines.py / base_pipelines.py 用 posix_spawn 起 metal-tt）。工具链里是苹果的 Mach-O，
+            #   Linux 上直接执行报 Exec format error；交出指回本垫片的同名入口，按调用名经 Darling 起
+            print(_entry(tool) if tool in ENTRY_TOOLS else _tool_path(tool))
             return 0
         if arg == "--version":
             print("xcrun(darling) 1")

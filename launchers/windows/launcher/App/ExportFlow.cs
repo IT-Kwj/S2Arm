@@ -148,15 +148,25 @@ public sealed partial class EnvironmentWindow
         Button button;
         if (gameUpdating.TryGetValue(game.Id, out var now))
         {
-            var text = "⟳ " + T("update.button.running") + (now.Fraction is { } f ? " " + (int)Math.Round(100 * Math.Clamp(f, 0, 1)) + "%" : "");
+            // #2875：百分比只在 overall > 0 时写；没有计数时旁边写当前步骤（阶段名）+ 不定进度动画，不写一直不动的「0%」（ExportChoice.UpdateProgress）
+            var view = ExportChoice.UpdateProgress(now.Fraction, UpdateCountText(game.Id), now.Message);
+            var text = "⟳ " + T("update.button.running") + (view.Percent is { } p ? " " + p : "");
             button = Primary(text, () => { }, enabled: false);
             if (now.Message.Length > 0) ToolTip.SetTip(button, B(now.Message));
-            if (UpdateCountText(game.Id) is { Length: > 0 } line)
+            if (view.Line is { Length: > 0 } line)
             {
+                var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Children = { button } };
+                if (view.Indeterminate)
+                {
+                    var spin = new ProgressBar { IsIndeterminate = true, Width = 80, VerticalAlignment = VerticalAlignment.Center };
+                    AutomationId(spin, "library.hero.update.busy");
+                    row.Children.Add(spin);
+                }
                 var count = new TextBlock { Text = line, Foreground = Brush.Parse("#A0A0A8"), FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
                 AutomationId(count, "library.hero.update.count");
                 AutomationId(button, "library.hero.update");
-                return new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Children = { button, count } };
+                row.Children.Add(count);
+                return row;
             }
         }
         else if (state == ExportChoice.Update.Suggested)

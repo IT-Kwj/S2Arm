@@ -33,7 +33,8 @@ from errors import Failure, library_lock_failure
 import filelock
 
 OPERATION = {"mac": "build", "iphone": "ipa", "appletv": "ipa", "android": "android"}   # Apple TV：同一个 ipa 作业，请求带 platform = "tvos"（tvOS 壳与 image/tvos 由出包流程出）
-SUPPORTED = ("mac", "iphone", "appletv") if sys.platform == "darwin" else ("iphone", "appletv")   # 这台电脑能出的平台：Mac 版只能在 Mac 上出；Apple TV 包 Windows 也能出（要安装包带的 Shell-tvOS，tvos.derive）
+SUPPORTED = ("mac", "iphone", "appletv")   # 这台电脑能出的平台：12-09 起 Mac 包在 x86_64 Linux / Windows 上也出得来（一键出包 --target mac + Darling Metal 的随包管线），
+#   出好的产物根由 Mac 端 adoptMac 收进游戏库（ipa.adopt_mac_product）；Apple TV 包 Windows 也能出（要安装包带的 Shell-tvOS，tvos.derive）   # 这台电脑能出的平台：Mac 版只能在 Mac 上出；Apple TV 包 Windows 也能出（要安装包带的 Shell-tvOS，tvos.derive）
 UNSUPPORTED_MESSAGE = "这台电脑出不了这个平台的包"
 
 
@@ -46,7 +47,9 @@ def supported(platform):
 CHILD_ENTRY = Path(__file__).resolve().with_name("main.py")
 # 子作业也是作业进程：作业层自己读的开关要原样传下去（c.env() 是给外部工具的环境，会清掉 S2A_*，从那里起的子作业永远读到缺省）
 CHILD_SWITCHES = ("S2A_ANDROID_EXPORT", "S2A_ANDROID_ENGINE")
-CHILD_KEYS_DROPPED = ("plan", "taskId", "jobId", "operation", "gameId", "target", "followUp", "location", "spaceOverride", "parentPid", "installSerial")
+# 子作业自己的字段只认计划里的那一份（_run_step 从 plan 填）：放在 export 请求最外层的这几个会被丢掉
+MISPLACED_KEYS = {"installSerial": "plan.androidSerial", "target": "plan.deviceTarget"}
+CHILD_KEYS_DROPPED = ("plan", "taskId", "jobId", "operation", "gameId", "target", "followUp", "location", "spaceOverride", "withoutShaders", "parentPid", "installSerial")
 
 
 def child_command(request_file):
@@ -60,6 +63,10 @@ def export(c):
     plan = c.r.get("plan")
     if not isinstance(plan, dict) or plan.get("source") not in ("inline", "batch"):
         raise Failure("出包计划不完整：plan.source 只认 inline / batch。")
+    for key, where in MISPLACED_KEYS.items():   # 放错层的字段拆子作业时按 CHILD_KEYS_DROPPED 丢掉：记一行黄，别静默不生效（不拦）
+        if key in c.r:
+            print(f"[s2a] 【黄】出包请求最外层的 {key} 不生效（拆子作业时丢弃），要放 {where}；作业 {c.r.get('taskId') or '?'}",
+                  file=sys.stderr, flush=True)  # 非玩家句
     c.begin("出包")
     try:
         with filelock.held(c.private / "export.lock", holder=c.lock_holder()):
@@ -166,6 +173,8 @@ def _run_step(c, child, gid, platform, plan, location, followUp):
         request["location"] = location
     if plan.get("spaceOverride"):
         request["spaceOverride"] = True
+    if plan.get("withoutShaders") is True and platform in ("mac", "iphone", "appletv"):   # 玩家明说不带着色器库也出（Linux 缺离线着色器，oneclick_win.py no_shader_gate）
+        request["withoutShaders"] = True
     if platform == "iphone" and plan.get("deviceTarget"):
         request["target"] = plan["deviceTarget"]
     if platform == "android" and plan.get("androidSerial"):   # 出好接着装到这台已连接的手机（adb 序列号，androidDevices 列出的）

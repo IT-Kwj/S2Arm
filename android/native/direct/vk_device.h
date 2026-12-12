@@ -10,6 +10,21 @@
 #define S2A_VK_APP_API_VERSION VK_API_VERSION_1_1
 static inline uint32_t s2a_vk_effective_api(uint32_t device_api) { return device_api < S2A_VK_APP_API_VERSION ? device_api : S2A_VK_APP_API_VERSION; }
 
+// 设备 / 实例函数按「申请的版本」取名（#2952，ahearnlam 的 core / KHR / EXT 分档）：
+//   有效版本已含这条命令并入核心的版本（core_since）→ 取 core 名；否则只取已启用扩展的名字；扩展没启用 → NULL（没这个能力）。
+//   不按「驱动给不给地址」试：超出申请版本的核心名、没启用的扩展名，驱动照样可能给地址（vivo Adreno 830 0x80320049 对 1.1 实例
+//   给出 vkCmdDrawIndirectCount 的 core 地址，与 KHR 不同地址），按规范不能用。core_since = 0 表示从没进核心（如 calibrated timestamps）。
+static inline const char *s2a_vk_pick_entry(uint32_t effective_api, uint32_t core_since, const char *core_name,
+                                            int ext_enabled, const char *ext_name) {
+    if (core_since && core_name && effective_api >= core_since) return core_name;
+    return ext_enabled ? ext_name : NULL;
+}
+static inline PFN_vkVoidFunction s2a_vk_dev_entry(VkDevice dev, uint32_t effective_api, uint32_t core_since,
+                                                  const char *core_name, int ext_enabled, const char *ext_name) {
+    const char *name = s2a_vk_pick_entry(effective_api, core_since, core_name, ext_enabled, ext_name);
+    return name ? vkGetDeviceProcAddr(dev, name) : NULL;
+}
+
 // 等栅栏，按墙钟算时限。有的驱动在等待被信号打断时不接着等，直接返回 VK_TIMEOUT（#697：天玑 9000+ / Mali-G710 r32p1 上，
 // 一次计算解码的提交之后 vkWaitForFences(5 秒) 不到 1 毫秒就返回超时、栅栏其实稍后才触发；等待期间屏蔽本线程的异步信号后正常）。
 // 我们的进程里信号很多（写跟踪的缺页、游戏线程的挂起），所以超时返回不能当真：没到墙钟时限就接着等。
@@ -42,10 +57,11 @@ struct s2a_vk_device {
     int timeline_semaphore_enabled;
     int index_type_uint8_enabled;
     int draw_indirect_count_enabled; // KHR extension actually enabled, both entry points present
-    // #977：VK_EXT_vertex_attribute_divisor 的 vertexAttributeInstanceRateDivisor 已启用（实例除数大于 1 要它）；
+    // #977：KHR/EXT vertex_attribute_divisor 的 vertexAttributeInstanceRateDivisor 已启用（实例除数大于 1 要它）；
     // max_vertex_attrib_divisor 是设备上限（未启用时为 0）。
     int vertex_divisor_enabled;
     uint32_t max_vertex_attrib_divisor;
+    int vertex_divisor_requires_zero_first_instance; // KHR 的 supportsNonZeroFirstInstance 为 false
     PFN_vkCmdDrawIndirectCountKHR draw_indirect_count;
     PFN_vkCmdDrawIndexedIndirectCountKHR draw_indexed_indirect_count;
     int shader_draw_parameters_enabled;
@@ -60,6 +76,7 @@ struct s2a_vk_device {
     int pipeline_creation_feedback_enabled; // 逻辑设备已启用 EXT，或有效 Vulkan 版本已达 1.3
     int graphics_pipeline_library_enabled;
     int pipeline_creation_cache_control_enabled; // VK_EXT_pipeline_creation_cache_control + pipelineCreationCacheControl 已启用（非阻塞缓存命中探测）
+    int imageless_framebuffer_enabled;   // 逻辑设备实际开启 KHR 扩展及 imagelessFramebuffer 特性。
     int image_format_list_enabled;   // 启用了 VK_KHR_image_format_list（应用 apiVersion 1.1，1.2 核心的格式列表结构要靠这条扩展；保 Adreno UBWC 用）
     // VK_EXT_custom_border_color 已启用且 customBorderColors 特性开着：CLAMP_TO_BORDER 的采样器可用任意边框色（#976）。
     // custom_border_without_format：customBorderColorWithoutFormat 也开着，建采样器时可以不给视图格式。
@@ -75,7 +92,11 @@ struct s2a_vk_device {
     // GPU 时间戳换算到游戏时钟需要用它求 GPU 域与 CLOCK_MONOTONIC 的偏移。
     int calibrated_timestamps;
     VkPhysicalDeviceFeatures core_features;
+    // #3033：几何着色器只看设备支持不支持；「几何 + 遮挡查询」组合安不安全另记（capprobe 判 supported 才算安全）。
+    //   不安全时后端在带几何阶段的绘制前结束遮挡查询、该查询按可见处理（backend_vulkan.c OCC_FORCED_VISIBLE），不再整个关掉几何着色器
+    VkBool32 gs_occlusion_ok;
     uint32_t device_extension_count;
+    int memory_budget_enabled;   // VK_EXT_memory_budget 已启用（只读 heap usage/budget 监控；不参与淘汰）
     // descriptor indexing 仅建可选设备能力；编译器的 non-uniform profile 仍独立关闭。
     // ext_state: -1 枚举失败（未知），0 未列出，1 列出。后续位为物理设备支持，不等于启用。
     int descriptor_indexing_ext_state, descriptor_indexing_enabled;

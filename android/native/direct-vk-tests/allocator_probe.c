@@ -17,6 +17,9 @@ extern void sw_xstack_thread_fini(void);
 extern void sw_call_on_stack(void (*)(void), uint64_t);
 uint64_t gate_dispatch(uint64_t ret, uint64_t *regs) { (void)ret; (void)regs; abort(); }
 void sw_thread_returned(void) { abort(); }
+// entry.S 惰性取核钩子引用的两个符号（生产在 runtime/src/thread.c）；同 nvn_bigstack_probe.c：0 = 关，s2a_guest_return 不可达
+int g_lazy_core;
+void s2a_guest_return(void) {}
 
 static uintptr_t guest_low, guest_high, host_low, host_high;
 static pthread_t caller;

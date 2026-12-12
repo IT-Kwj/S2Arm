@@ -153,7 +153,9 @@ void  s2a_tail_unmap(void *p, uint64_t len, int user);
 int   s2a_tail_has(const void *p);
 void  s2a_tail_note(char *o, size_t cap);
 void s2a_fd_usage(int *open_n, uint64_t *soft, uint64_t *hard);   // 已开文件句柄数（探到 min(软上限, 4096)）+ RLIMIT_NOFILE 软 / 硬上限
-int s2a_gc_limit_pick(uint64_t now, uint64_t later); void s2a_gc_limit_apply(void); void s2a_low_holes_unguarded(uint64_t *largest);   // GC 上限自适应三档（gclimit.c）：0 不设 / 1 总 2 GB / 2 分堆
+int s2a_gc_limit_pick(uint64_t now, uint64_t later); void s2a_gc_limit_apply(void); void s2a_low_holes_unguarded(uint64_t *largest);   // GC 上限自适应四档（gclimit.c）：0 不设 / 1 总 2 GB / 2 分堆 / 3 按需
+int s2a_gc_limit_pick_pack(uint64_t now, uint64_t later);   // 同 pick，按出包余量 1 GB（出包时没有游戏在跑）
+void s2a_gc_limit_for_pack(void (*nx_init)(void));   // 出包库那份 .NET 运行时单独选档：临时改变量 → nx_init（让该运行时初始化）→ 还原；只第一次生效
 uint64_t s2a_window_for_span(uint64_t learned);                     // vawin.c：按学到的跨度该给多大窗口（learned × 1.25 + 2 GiB，1 GiB 取整；0 = 没学到、不限）
 uint64_t s2a_window_host_floor(uint64_t fit);   // vawin.c：宿主下限（空洞 ≥ 22 GiB 给 6 GiB，更小 3 GiB；依据见定义处）
 uint64_t s2a_window_host_below(uint64_t fit, uint64_t learned);   // vawin.c：放不下标准布局时窗口下方留给宿主多少（按学到的跨度，#783）
@@ -208,6 +210,8 @@ int s2a_alias_import_note(const char *module, const char *name);   // svc_mem.c�
 //   乙另回 *shadow_base = 堆区起点：远端影子块从堆区顶往下分（far.c），与堆共用这段地址；别名区没伸出窗口（甲，或别名优先收在窗口内）为 0
 #define S2A_FAR_SLACK (256ull << 20)   // 乙的堆区比应用池多给这么多：影子按 2 MiB 块取整的余量
 int s2a_layout_cap_fits(int rc, uint64_t heap_base, uint64_t win_end, uint64_t heap_want);   // layout.c：按学到跨度收窗口前的试算判据（D-PR33）
+int s2a_layout_code_clash(uint64_t lo, uint64_t hi, uint64_t mod_lo, uint64_t mod_hi, const uint64_t (*sp)[2], int n);   // layout.c：换局留下的代码页压不压布局（D-3M7C）
+int s2a_layout_code_gap(uint64_t wb, uint64_t ws, const uint64_t (*sp)[2], int n, uint64_t *W, uint64_t *S);   // layout.c：避开留下的代码页取最大一块
 int s2a_layout_compute(uint32_t as_type, uint64_t sys_resource_size, uint64_t module_span, int alias_gb, uint64_t win_base, uint64_t win_size, s2a_layout *out, uint64_t *mod_base, uint64_t *shadow_base);
 
 // ---------- 远端（far.c，乙布局一律开）：别名区伸出宿主窗口那段的内容放影子区，游戏一碰即缺页代执行并记点 ----------

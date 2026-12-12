@@ -212,16 +212,19 @@ def ios_lib_reasons(c, gid, ios=None, want=None):
     if not ios or not want or not ios_direct_lib(c, gid):
         return []
     why = []
+    # 本版「更新这款」已重编过、得空库而沿用旧库（sgrade_bf.rechain_ios 'kept' 记 libKept = 本版）：再更新也一样，库内容那几条（libGen / xlateFix）这一版不列，
+    #   否则点完还在、一直循环（#502 D-5TDG）；下一版引擎 libKept 变旧，照常再列再试
+    kept = bool(ios.get("libKept")) and not built_older(c, ios.get("libKept"))
     if ios.get("dmshChain", LEGACY_CHAIN) != want["dmshChain"]:
         why.append("shader")
-    if lib_stale(ios.get("libGen")):
+    if lib_stale(ios.get("libGen")) and not kept:
         why.append("libGen")
     if shader_misses(c, gid)["ios"] > 0 and built_older(c, ios.get("builtBy")):
         why.append("shaderMiss")
     if ios_runtime_only(c, gid) and built_older(c, ios.get("builtBy")):
         why.append("shaderGap")
     # 翻译器修复（链号不变、已出的包不会因链号被提示）：维护者清单 translator/xlate_affected.tsv 里这款包之后的修复步有它的键（xlate_affected.affected）
-    if xlate_affected.affected(getattr(c, "engine", None), ios, Path(layout.ios_pack(c, gid)) / "shaders/direct") > 0:
+    if not kept and xlate_affected.affected(getattr(c, "engine", None), ios, Path(layout.ios_pack(c, gid)) / "shaders/direct") > 0:
         why.append("xlateFix")
     return why
 
@@ -404,7 +407,8 @@ def phone_overview(c):
                      shellCurrent=None if external else bool(sid) and rec.get("shellId") == sid, signedAt=at, free=free,
                      signMode="external" if external else _sign_mode(c, rec, signed),
                      expiresAtEstimate=until, remainingDays=max(0, math.ceil((until - time.time()) / 86400)) if until else None, expiresKnown=known,
-                     lastSeen=rec.get("at") if isinstance(rec.get("at"), (int, float)) else None, canSign=_can_sign(rec), games=games, apps=_app_rows(rec, sid))
+                     lastSeen=rec.get("at") if isinstance(rec.get("at"), (int, float)) else None, canSign=_can_sign(rec), games=games,
+                     apps=_app_rows(rec, sid, c.__dict__.get("_bids_on", {}).get(key) if online and online.get(key) else None))
         if external:   # 别的工具装的：给它自己的一套按钮，不出「安装 S2Arm」（会新建证书、顶掉玩家 AltStore 的证书）
             phone["actions"] = list(EXTERNAL_PHONE_ACTIONS)
             import install
@@ -437,12 +441,16 @@ def _cert_imported(c, udid, rec, bid):
     return not app or not app.get("team") or app["team"] == team
 
 
-def _app_rows(rec, sid):
+def _app_rows(rec, sid, present=None):
     """这台手机上的独立 App（设备记录 apps，一 App 一游戏，0.6.3）→ [{gameId, bundleId, shellCurrent, signedAt, free, expiresAtEstimate, remainingDays, expiresKnown}]，
-    按游戏号排；到期口径同通用壳那行（签好的包里读到的真实值优先，没有按苹果规则估）"""
+    按游戏号排；到期口径同通用壳那行（签好的包里读到的真实值优先，没有按苹果规则估）。
+    present = 现查到手机上实际装着的包名集合（连着、列得出时才有）：记录里有、手机上已经没有的（玩家在手机上删了）不列（#2715：原先照记录写「已装好」带续签，
+    通用壳那行却按现查写「还没装」，自相矛盾）；没现查（None）照记录"""
     rows = []
     for g, v in sorted((rec.get("apps") or {}).items()):
         if not isinstance(v, dict):
+            continue
+        if present is not None and str(v.get("bundleId") or "").lower() not in present:
             continue
         signed = v.get("signed") or {}
         at = signed.get("at") if isinstance(signed.get("at"), (int, float)) else None

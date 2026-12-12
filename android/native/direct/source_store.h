@@ -19,8 +19,12 @@
 extern "C" {
 #endif
 #define S2A_SOURCE_MAX_ENTRIES 4096      // 未 pin 条目的容量；淘汰只在这部分里选最旧
+// 活 program pin 的额外槽位。P5R 真机（2026-12-09）：16,384 个 pin 槽 + 4,096 个可淘汰槽在启动约 13 秒后全部占满
+//   （entries=20480 bytes=93204480 slots=20480/20480），之后注册的每个程序 keep 失败；绘制时算不出输入身份、整笔跳过
+//   （shader source_snapshot_missing → program_unresolved）。晚绑定的动态文字着色器全落在这之后，排版文字整屏不画
+//   （预烘焙的精灵字照常）。提到 65,536：槽位不再是瓶颈；内存仍由 S2A_SOURCE_HARD_BYTES 兜底（实测每条约 4.5 KB）。
 #ifndef S2A_SOURCE_MAX_PINNED
-#define S2A_SOURCE_MAX_PINNED 16384     // 活 program pin 的额外槽位（硬上限；字节预算另计）
+#define S2A_SOURCE_MAX_PINNED 65536     // 活 program pin 的额外槽位（硬上限；字节预算另计）
 #endif
 #define S2A_SOURCE_SLOTS (S2A_SOURCE_MAX_ENTRIES + S2A_SOURCE_MAX_PINNED)
 #define S2A_SOURCE_MAX_BYTES (64u * 1024u * 1024u)   // 软预算：只约束可淘汰（未 pin）的条目，超了先淘汰最旧的未 pin 条目
@@ -112,6 +116,8 @@ void s2a_source_drop_pending_stage(uint64_t prog_serial, uint32_t stage);   // �
 uint32_t s2a_source_pending_count(void);   // 现存自持控制段条数（单测 / 诊断用）
 
 void s2a_source_stats(uint32_t *entries, uint32_t *bytes, uint32_t *dropped);
+// 一行文本回执（呈现回执用）：调用方只依赖这一个符号，不依赖本文件的结构体布局
+void s2a_source_report(char *buf, size_t cap);
 void s2a_source_clear(void);
 #ifdef __cplusplus
 }

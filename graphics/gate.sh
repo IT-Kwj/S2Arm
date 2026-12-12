@@ -361,6 +361,7 @@ lane_metal() {
   has "$RUNG" m3pack && job cs_pipelines timeout 300 bash graphics/tools/direct/tests/t_cs_pipelines.sh   # 直连计算管线随包归档：出包 → 设备同一描述命中 / 反证不命中 / 阶段键
   has "$RUNG" m3pack && job base_pipelines timeout 300 bash graphics/tools/direct/tests/t_base_pipelines.sh   # 直连拉取基础管线随包归档：出包 → 设备同一描述命中 / 反证不命中 / 阶段
   has "$RUNG" m3pack && job pipelines_clone timeout 120 python3 graphics/tools/direct/tests/t_pipelines_clone.py   # 管线缓存 clone 多线程同写一个目标不报错（临时件名带线程号）
+  has "$RUNG" m3pack && job single_fn_lib timeout 60 python3 graphics/tools/direct/tests/t_single_fn_lib.py   # 随包 / 计算管线的单函数库逐字节切出：HASH、模块、元数据片原样（不经 metallib 重包，12-09 Xcode 27.1 改写 producer 串）
   has "$RUNG" m3pack && job pipelines_spawn timeout 120 python3 graphics/tools/direct/tests/t_pipelines_spawn.py   # 管线出包子进程不走 fork（posix_spawn / clonefile；fork 在线程池里排队，每次约 300 ms）
   # NVN 直连层 / GL / Vulkan 前端（graphics/nvn 与根 Makefile 的 make，链 libnvn.a、build/dsx/mac/libspvc.a）：同一道先后
   need_nvn && job nvn_m3 timeout 300 make -s -C graphics/nvn test
@@ -527,6 +528,7 @@ py_items() {
   HOOK_REST=1 job lib_pack_sys timeout 120 python3 graphics/tools/direct/tests/t_lib_pack.py
   HOOK_REST=1 job lib_swap timeout 120 python3 graphics/tools/direct/tests/t_lib_swap.py
   HOOK_REST=1 job metal_nospace timeout 120 python3 graphics/tools/direct/tests/t_metal_nospace.py
+  HOOK_REST=1 job metal_key_lanes timeout 300 python3 graphics/tools/direct/tests/t_metal_key_lanes.py
   HOOK_REST=1 job pch_breaker timeout 120 python3 graphics/tools/direct/tests/t_pch_breaker.py
   HOOK_REST=1 job fbrvars timeout 30 python3 graphics/tools/shbake/tests/t_fbrvars.py
   HOOK_REST=1 job specpipe timeout 30 python3 graphics/tools/shbake/tests/t_specpipe.py
@@ -790,6 +792,8 @@ rcof unity_layouts; r=$?; reg $r "Unity 无树布局：$(tail -1 "$LOG/unity_lay
 rcof lib_swap; r=$?; reg $r "直连库发布核验：$(tail -1 "$LOG/lib_swap.log")（退出 ${r}）" "$LOG/lib_swap.log"
 # 编译时盘写满整次停、不当成单支编不过（#265，Build.cs Metal.DiskFull；假 xcrun 注入编译器输出）
 rcof metal_nospace; r=$?; reg $r "编译盘写满：$(tail -1 "$LOG/metal_nospace.log")（退出 ${r}）" "$LOG/metal_nospace.log"
+# 单键超封顶按源码大小记 metal 内存：大键同时在编至多 min(路数, 预算 ÷ 估值)（Build.cs Metal.WeightMb；假 xcrun 记同时在编数）
+rcof metal_key_lanes; r=$?; reg $r "大键 metal 内存：$(tail -1 "$LOG/metal_key_lanes.log")（退出 ${r}）" "$LOG/metal_key_lanes.log"
 # 预编头熔断：带预编头连续编不过、一支没成就整次关掉，不每支编两遍（Build.cs Metal.PchTrip；假 xcrun 注入）
 rcof pch_breaker; r=$?; reg $r "预编头熔断：$(tail -1 "$LOG/pch_breaker.log")（退出 ${r}）" "$LOG/pch_breaker.log"
 # 直连库成批合编（dmsh_build.py unity_flush，10-26）：一批只合编一次、每键 fn_prefix / fn_lib、批编不过逐键退回且日志写明、带额外入口的去掉重编；打包时一批只存一段（lib_pack.py）

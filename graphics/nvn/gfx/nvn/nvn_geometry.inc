@@ -1309,7 +1309,6 @@ static id mtk_wait(const mtk_key *mk, const char *why) {
 static const char *mtk_sync_why(NvShader *ts, NvShader *ms, NvShader *fs) {
     if (!first_skip_on()) return "first-use skip off (DM_NVN_FIRST_SKIP=0)";
     if (shader_writes(ts) || shader_writes(ms) || shader_writes(fs)) return "a stage writes storage";
-    if (!zskip_vis_dead()) return "an occlusion query counts it";
     for (int i = 0; i < R.rt.n; i++) if (R.rt.color[i] && !rt_fresh_now(R.rt.color[i])) return "a target not started fresh this frame";
     if (R.rt.depth && !rt_fresh_now(R.rt.depth)) return "a target not started fresh this frame";
     for (int i = 0; i < R.rt.n; i++) if (R.rt.color[i] && !rt_seen_steady(R.rt.color[i])) return "a target not drawn in the last two frames";

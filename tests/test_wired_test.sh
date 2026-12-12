@@ -22,7 +22,7 @@ ck "① 本仓库：全部接线或在白名单（$(echo "$o" | tail -1 | cut -c
 o=$(sed '$d' "$T/empty.out"); r=$(tail -1 "$T/empty.out" | sed 's/^退出码 //')
 ck "② 空白名单：退出 1（rc=${r}）" '[ $r = 1 ]'
 # 拼扩展名：现有扫描器会把断言里的完整文件名误当调用（#484 另行修复）。
-for stem in t_pkz_real t_smbw_bnsh t_fout_rule; do
+for stem in t_pkz_real t_smbw_bnsh; do   # t_fout_rule 12-09 起由 tests/shbake_fout_rule_test.sh 接进门禁，不再是手动单测
     t=$stem.py
     ck "② 空白名单：点名手动单测 $t" 'grep -Fq "graphics/tools/shbake/tests/$t 没有门禁脚本调它" <<< "$o"'
 done

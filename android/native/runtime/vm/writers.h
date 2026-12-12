@@ -36,6 +36,9 @@ int s2a_android_guest_writers_revoked(void);
 int s2a_android_guest_writers_serial_only(void);
 unsigned s2a_android_guest_writers_epoch(void);
 void s2a_android_guest_writers_end(void);
+// 宿主安全等待（thread_android.inc）：本线程接下来阻塞、不碰客体内存，全体停稳不必等它；end 时过屏障。svc_mem 协调到期重试的间隙用
+void s2a_android_guest_host_wait_begin(void);
+void s2a_android_guest_host_wait_end(void);
 #ifdef __cplusplus
 }
 #endif

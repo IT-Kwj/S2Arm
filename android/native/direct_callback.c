@@ -1,4 +1,6 @@
-// Same-thread reverse calls for the Vulkan allocator ABI. No guest SDK hooks.
+// Same-thread reverse calls for the Vulkan allocator ABI. No guest SDK hooks, with one exception:
+// nvn/nvgr_import_guard.c wraps the SDK import nvgr_import_nvrmsurface by name (its caller ignores a failure and uses
+// an unwritten output slot; the wrapper is the only place the host can null it) and calls the original through here.
 // xs_slot and the xs_entry frame (runtime/src/xs_frame.h, shared with entry.S)
 // are private native xstack ABI; t_xstack_args checks the frame offsets.
 #include "direct_callback.h"

@@ -314,6 +314,18 @@ def library_offline(root):
     return Failure("游戏库未连接或标识不符，请重新选择游戏库。", code="library_offline")
 
 
+def offline_library_root(error):
+    """读写错 error 碰的路径落在某个登记的位置根里、而这个根现在不是目录（盘拔了 / 映射盘断了 / 被挪走）→ 该根；否则 None。
+    只认错误自己带的路径（filename / filename2）：别处的读写错（工作目录写满等）照报自己的诊断码，不因为某个根不在就改判。
+    os.path.isdir 吞掉一切 OSError：Windows 掉线盘的 WinError 433 / 55 在这里判成「不在」，不抛"""
+    paths = [os.path.abspath(os.fsdecode(p)) for p in (getattr(error, "filename", None), getattr(error, "filename2", None)) if p]
+    for r in _LIBRARY_ROOTS:
+        root = os.path.abspath(r)
+        if any(p == root or p.startswith(root.rstrip(os.sep) + os.sep) for p in paths) and not os.path.isdir(root):
+            return r
+    return None
+
+
 _WINDOWS = os.name == "nt"
 
 
@@ -603,7 +615,7 @@ def clone(source, destination, progress=None):
     # macOS clonefile is an optimization, never part of the data format.
     import ctypes
     copied = False
-    if sys.platform == "darwin" and hasattr(ctypes.CDLL(None), "clonefile"):   # Windows 上 CDLL(None) 直接抛 TypeError（11-07 内置引擎初始化）
+    if sys.platform in ("darwin", "ios", "tvos") and hasattr(ctypes.CDLL(None), "clonefile"):   # iOS / tvOS：App 内出包，同为 APFS   # Windows 上 CDLL(None) 直接抛 TypeError（11-07 内置引擎初始化）
         libc = ctypes.CDLL(None, use_errno=True)
         copied = libc.clonefile(os.fsencode(source), os.fsencode(destination), 0) == 0
     if not copied:
@@ -624,7 +636,7 @@ def clone_tree(source, destination):
     逐文件 10.6 秒；真机测试链收资源包那天逐文件拖到 600 秒）。源里有软链（逐文件那条跟随软链拷内容，整棵克隆会原样留软链）、
     跨卷、非 APFS、Windows：退回逐文件（能克隆的仍克隆）。→ True = 整棵一次克隆成"""
     source, destination = Path(source), Path(destination)
-    if sys.platform == "darwin" and not any(os.path.islink(os.path.join(d, n)) for d, ds, fs in os.walk(source) for n in ds + fs):
+    if sys.platform in ("darwin", "ios", "tvos") and not any(os.path.islink(os.path.join(d, n)) for d, ds, fs in os.walk(source) for n in ds + fs):
         import ctypes
         libc = ctypes.CDLL(None, use_errno=True)
         make_dirs(destination.parent)
@@ -755,6 +767,8 @@ class Context:
         # 空间预检没过、玩家点「仍然继续」重交的出包任务（library.check_pack_space）：只认布尔值、只给 Mac 打包 / 打 iPhone 包
         if "spaceOverride" in request and (not isinstance(request["spaceOverride"], bool) or request.get("operation") not in ("build", "ipa")):
             raise Failure("spaceOverride 仅支持 Mac 打包（build）与打 iPhone 包（ipa）任务的布尔值。")
+        if "withoutShaders" in request and (not isinstance(request["withoutShaders"], bool) or request.get("operation") not in ("build", "ipa")):
+            raise Failure("withoutShaders 仅支持 Mac 打包（build）与打 iPhone 包（ipa）任务的布尔值。")
         # 同一次出包后面还有平台（pack/contracts/README.md「同一次出包后面还有平台」）：只给打 iPhone 包，只认布尔值
         if "followUp" in request and (not isinstance(request["followUp"], bool) or request.get("operation") != "ipa"):
             raise Failure("followUp 仅支持打 iPhone 包（ipa）任务的布尔值。")
@@ -1238,6 +1252,8 @@ class Context:
         #   照旧交给系统；只有启动器按 --control 测试实例起（S2ARM_CONTROL=1）时也静默
         if getattr(self, "operation", None) != "launch" or os.environ.get("S2ARM_CONTROL") == "1":
             env["S2A_CRASH_QUIET"] = "1"
+        if self.r.get("withoutShaders") is True:   # 玩家明说不带着色器库也出（Linux 缺离线着色器时的确认页 / 控制口 withoutShaders；pack/orch/oneclick_win.py no_shader_gate）
+            env["S2A_NO_SHADER_LIB_OK"] = "1"
         if self.r.get("spaceOverride") is True:   # 玩家点过「仍然继续」：直连阶段开工前的空间复核也只打黄（pack/jobs/space_rule.py）
             env["S2A_SPACE_OVERRIDE"] = "1"
         gid = self.r.get("gameId")
@@ -1406,6 +1422,18 @@ class Context:
     def stop(self):
         self.cancelled = True
 
+    def _on_windows(self):
+        return os.name == "nt"
+
+    def _tool_usage(self, process):
+        """(CPU 100 纳秒, I/O 字节)：Windows 私有作业对象的记账（winproc.progress），别的平台 / 量不到 = None"""
+        if os.name != "nt":
+            return None
+        try:
+            return winproc.progress(process)
+        except Exception:
+            return None
+
     def run(self, args, log=None, env=None, cwd=None, on_line=None, timeout=None, ok_codes=(0,), until=None):
         # ok_codes：哪些退出码算这一步成功（如 refresh.sh 3 = 直连没出成、只出通用）；实际退出码留在 self.last_rc
         # until：可选，返回真表示「产物已经就绪」。这类工具（xcodebuild -downloadPlatform）把活干完后常在收尾步挂住，
@@ -1423,6 +1451,14 @@ class Context:
         if getattr(self, "_batch_activity", None):
             self._batch_activity.clear()
         with self.last_log.open("a", encoding="utf-8") as out:
+            # #3081：s2armctl 等直调作业时请求没带 resources（安装目录），私有目录下也没有随包运行时 → 作业只能用系统环境，
+            #   后面的工具再报「找不到 python / nx_unpack」就看不出缘由。照常继续（不拦），每个作业在日志里点明一次
+            if self._on_windows() and not self.r.get("resources") and not getattr(self, "_said_no_runtime", False) \
+                    and not (Path(self.private) / "Runtime" / "s2arm_env.cmd").is_file():
+                self._said_no_runtime = True
+                out.write("[s2a] 【黄】作业请求没有 resources（S2Arm 安装目录），私有目录下也没有随包运行时 Runtime\\s2arm_env.cmd："
+                          "本作业用系统环境，随包的 python / 工具都不在；直调作业时请带 resources=<安装目录>\n")  # 非玩家句
+                out.flush()
             if run_env.get("S2A_DEVELOPER_DIR"):
                 # [s2a] 开头：作业层自己记的，不是工具输出——工具一行没打就退（被信号结束）时，tool_reason 原先把这行当失败原因（#2295）
                 out.write("[s2a] S2Arm frontend toolchain: DEVELOPER_DIR=" + run_env["DEVELOPER_DIR"] + "\n")
@@ -1447,10 +1483,12 @@ class Context:
                 # Drain in a reader thread so cancellation is responsive even
                 # when a compiler or the running game produces no output.
                 reader_errors = []
+                said = [0]   # 工具自己打了几行（零输出退出的判据，#3081）
                 def drain():
                     try:
                         for raw in output_lines(p.stdout):
                             line = raw.decode(errors="replace")
+                            said[0] += 1
                             out.write(line + "\n")
                             out.flush()
                             if on_line and line.strip():
@@ -1496,7 +1534,9 @@ class Context:
                     self.check()
                     self.last_rc = p.returncode
                     return self.last_log
-                # 工具退出了：先收它会话里的残留进程（还占着输出管道的也在内，否则读线程等不到结束、整个任务判「输出未关闭」），再等读线程
+                # 工具退出了：先量它的 CPU / I/O（Windows 私有作业对象的记账；收进程前量，作业还在），零输出退出时用来判是不是刚起就被结束
+                usage = self._tool_usage(p)
+                # 再收它会话里的残留进程（还占着输出管道的也在内，否则读线程等不到结束、整个任务判「输出未关闭」），再等读线程
                 self.reap(p, out)
                 # 子进程树已收完、不会再写：补读一次进度。循环只在子进程活着时每秒读，退出前那一秒写的行原先发不出去，界面停在旧读数
                 #   （失败退出也读：错误页看得到停在哪一步）
@@ -1511,6 +1551,13 @@ class Context:
                 #   摘要、诊断、按退出码分类的地方照旧看到 139 / 134（runtime/src/crash.c crash_reraise）
                 rc = 128 - p.returncode if p.returncode < 0 and os.name != "nt" else p.returncode
                 self.last_rc = rc
+                if rc not in ok_codes and not said[0]:
+                    # 工具一行没打就以非 0 退出（#3081 Windows：nx_unpack 退出码 5、0 字节，同一条命令再跑就好；全仓没有任何地方用 5）：
+                    #   记退出码与它用掉的 CPU / I/O——CPU ≈ 0 = 还没开始干活就被外部结束。只记诊断、不自动重跑（退避兜底不是根修，定因后按根因修）
+                    cpu_ms = usage[0] / 10000 if usage else None
+                    spent = f"、CPU {cpu_ms:.0f} 毫秒、I/O {usage[1] / 1048576:.1f} MB" if usage else ""  # 非玩家句
+                    out.write(f"[s2a] 【黄】工具没有任何输出就退出：退出码 {rc}{spent}\n")  # 非玩家句
+                    out.flush()
                 if rc not in ok_codes:
                     if self.operation == "build":
                         from errors import build_tool_failure
@@ -1645,8 +1692,8 @@ def pid_start(pid):
         return winproc.pid_start(pid)
     try:
         result = subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(int(pid))], capture_output=True, text=True, timeout=5, check=False)
-    except OSError:
-        # 沙箱/受限运行时可能连 /bin/ps 都不许 exec：退化为空串，辨陌生人检查自动跳过（构建期 bundle-engine 就在这类环境里）。
+    except (OSError, subprocess.TimeoutExpired):
+        # 沙箱/受限运行时可能连 /bin/ps 都不许 exec；机器满载时 ps 也可能 5 秒没回：都退化为空串，辨陌生人检查自动跳过（构建期 bundle-engine 就在这类环境里）。
         return ""
     return result.stdout.strip()
 
@@ -1673,7 +1720,11 @@ def win_runtime_env(runtime, engine, system_root):
                 S2A_BASH=ntpath.join(rt, r"git\usr\bin\bash.exe"), PYTHONHOME=ntpath.join(rt, "python"), PYTHONUTF8="1",
                 LC_ALL="C.UTF-8",   # 机器上设了 LANG=C / en_US 时 cygpath -m 在第一个中文字符处截断路径（#85：D:/浏览器下载/… → D:/）；与 MSYS 无语言变量时的缺省相同
                 S2A_PREBUILT_TOOLS=ntpath.join(str(engine), r"Binaries\Prepare"),
-                PYTHONPATH=ntpath.join(str(engine), r"pack\orch\site"))   # 子 Python 进程的长路径处理（pack/orch/winlong.py）
+                PYTHONPATH=ntpath.join(str(engine), r"pack\orch\site"),   # 子 Python 进程的长路径处理（pack/orch/winlong.py）
+                # 随包 Python 的 ._pth 隔离下只认 S2A_ENGINE 之下的 PYTHONPATH 条目（bundle_runtime_win.py ENGINE_SITE）。启动器设的 S2A_ENGINE 是安装目录，
+                #   作业实际跑的是库里 hosts\engine.noindex 那份副本（经短入口），钩子目录不在安装目录下、被当成引擎外条目丢掉，子进程没有 winlong（#2892）。
+                #   子进程的引擎就是这一份：一并设成它
+                S2A_ENGINE=str(engine))
 
 
 LINUX_RUNTIME_PATH = ["python/bin", "zstd"]   # 同随包 launchers/linux/s2arm_env.sh 的 PATH（tests 核两处一致）
@@ -1904,6 +1955,7 @@ def carry_darling(env, source=None):
     return env
 
 
+
 def reap_session(sid, grace=2.0):
     """收掉会话 sid（本任务工具的会话：run() 用 start_new_session 起，会话号 = 工具 pid）里还活着的进程，返回收掉的进程名。
     工具退出后组长已不在，孙进程照跑：10-26 斯普拉遁3 Spare-host 出包，dl_gen 超时只杀了 metal-tt，air-tt / applegpu-nt 过继给 launchd 占 2 核 16 分钟，
@@ -1913,8 +1965,14 @@ def reap_session(sid, grace=2.0):
     # 列进程走 libproc（proc_listallpids / proc_name，在 libSystem 里），不起 /bin/ps：ps 是 setuid root 程序，
     #   D-SZH8 玩家机（macOS 27.2.1）上执行它每次 EPERM，残留进程一次也收不掉，那行黄字还把 npdm 位数判定顶成了「不是 AArch64」
     if sys.platform.startswith("linux"):   # Linux 没有 libSystem：列 /proc，进程名读 /proc/<pid>/comm
+        def zombie(d):   # 已死、只等父进程收尸的僵尸：收不了也不用收，算进来会白等满 grace 再报成残留（12-09）
+            try:
+                with open(f"/proc/{d}/stat", "rb") as f:
+                    return f.read().rpartition(b")")[2].split()[:1] == [b"Z"]
+            except OSError:
+                return False
         def pids():
-            return [int(d) for d in os.listdir("/proc") if d.isdigit()]
+            return [int(d) for d in os.listdir("/proc") if d.isdigit() and not zombie(d)]
         def pname(pid):
             try:
                 return Path(f"/proc/{pid}/comm").read_text(errors="replace").strip() or str(pid)

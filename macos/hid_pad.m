@@ -67,7 +67,7 @@ int s2a_gip_parse(const uint8_t *r, size_t n, uint32_t *buttons, int16_t ax[4]) 
 
 typedef struct { IOHIDDeviceRef dev; uint32_t buttons, hat; int16_t ax[4]; char name[96];
     int pro, vid, gc_hint, joined, is_xbox, xbox_relay; uint8_t relay_slot; uint64_t entry, attach_us; s2a_hidg g;   // pro：走 Switch Pro 协议那一支；g：通用手柄的状态（hid_generic.h）；joined：通用手柄按过键；is_xbox：走 Xbox GIP 协议；xbox_relay：由 S2Arm 启动器中继
-    int full; uint8_t cnt, rep[64]; s2a_pro_cal cl, cr;
+    int full, stock_pro_bluetooth; uint64_t full_report_us; uint8_t cnt, rep[64]; s2a_pro_cal cl, cr;
     int betop_axes, betop_sticks_logged; int16_t betop_sticks[4]; uint64_t betop_sticks_us;
     s2a_pad_motion motion; uint64_t motion_us; int imu_said; uint32_t logged;
     uint32_t stick_extreme_logged;   // S2A_HID_LOG=1：每根轴正 / 负极值只记一次
@@ -166,6 +166,7 @@ static void report_cb(void *ctx, IOReturn r, void *sender, IOHIDReportType type,
                     d->name, l.cx, l.cy, l.xmax, l.xmin, l.ymax, l.ymin, rc.cx, rc.cy, rc.xmax, rc.xmin, rc.ymax, rc.ymin, accepted ? "是" : "否"); }
         uint32_t bt; int16_t ax[4];
         if (s2a_pro_parse(b, m, &d->cl, &d->cr, &bt, ax)) {
+            if (id == 0x30) d->full_report_us = hp_now_us();
             if (id == 0x30 && !d->full) { d->full = 1; d->hat = 0; fprintf(stderr, "[输入] 兜底手柄 %s：收到完整报告 0x30，改按 Switch Pro 协议读（摇杆 12 位、按校准换算）\n", d->name); }
             if (d->full) { d->buttons = bt; memcpy(d->ax, ax, sizeof ax); }
             if (id == 0x30 && g_hid_log) {
@@ -260,6 +261,7 @@ static void attach(void *ctx, IOReturn r, void *sender, IOHIDDeviceRef dev) {
     for (int i = 0; i < S2A_HID_PAD_MAX && !d; i++) if (!g_dev[i].dev && !g_dev[i].is_xbox) d = &g_dev[i];
     if (!d) { pthread_mutex_unlock(&g_mu); fprintf(stderr, "[输入] 兜底手柄：已满 %d 只，%s 不接\n", S2A_HID_PAD_MAX, name); return; }
     memset(d, 0, sizeof *d); d->dev = dev; snprintf(d->name, sizeof d->name, "%s", name);
+    d->stock_pro_bluetooth = pro && vid == 0x057e && pid == 0x2009 && [transport isEqual:@"Bluetooth"];
     d->betop_axes = betop_axes; d->pro = pro; d->vid = vid; d->gc_hint = gc_hint; d->entry = entry; d->attach_us = hp_now_us();
     if (!pro) {
         const char *map = getenv("S2A_HID_MAP"); if (!map) map = getenv("DM_HID_MAP");   // 也认参考实现的变量名
@@ -786,7 +788,9 @@ int s2a_mac_hid_pad_read(s2a_hid_pad out[S2A_HID_PAD_MAX]) {
         if (d->pro) { o->buttons = d->buttons | d->hat; o->lx = d->ax[0]; o->ly = d->ax[1]; o->rx = d->ax[2]; o->ry = d->ax[3]; }
         else { int16_t st[4]; s2a_hidg_sticks(&d->g, st); o->buttons = s2a_hidg_buttons(&d->g); o->lx = st[0]; o->ly = st[1]; o->rx = st[2]; o->ry = st[3]; }
         o->id = &g_dev[i]; snprintf(o->name, sizeof o->name, "%s", d->name);
-        o->pro = d->pro; o->vid = d->vid; o->gc_hint = d->gc_hint; o->age_us = hp_now_us() - d->attach_us;
+        uint64_t now = hp_now_us();
+        o->pro = d->pro; o->vid = d->vid; o->gc_hint = d->gc_hint; o->age_us = now - d->attach_us;
+        o->prefer_raw = d->stock_pro_bluetooth && d->full_report_us && now - d->full_report_us < 250000;
     }
     pthread_mutex_unlock(&g_mu);
     return n;

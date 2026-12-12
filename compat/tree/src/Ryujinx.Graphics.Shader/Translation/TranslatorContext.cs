@@ -752,7 +752,7 @@ namespace Ryujinx.Graphics.Shader.Translation
                 funcs.Add(null);
             }
 
-            HelperFunctionManager hfm = new(funcs, Definitions.Stage);
+            HelperFunctionManager hfm = new(funcs, Definitions.Stage, Options.Flags.HasFlag(TranslationFlags.OrderedHmma));
             // S2A（F1）：钳位不生效（Metal、NVIDIA）时不算哈希、不收集，GlobalToStorage 走改前原样代码
             StorageRangeContext storageRange = GpuAccessor.QueryHostStorageWindowClamp() ? S2ACreateStorageRangeContext() : null;
 

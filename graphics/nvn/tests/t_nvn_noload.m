@@ -11,7 +11,7 @@
 //      下一遍开遍前瞻按它判附件 1 没人写、不读入，后面写附件 1 的分块灯光只留下画到的块，其余块全黑）：先回放一遍「P0 按映射 {0, 不写…} 取管线」
 //      （同 ⑤ / 延后回放给 g_pso_lmap 的做法），再回放 ② 的命令流 → 期望同 ②：B 照常读入（+0），左半 0.75、右半保留 0.25
 //   反证：去掉 draw() 开头清 g_udc_lmap / g_udc_fsfn 那一行 → ④ 计数 +1、B 右半不是 0.25（红）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr,"SETUP FAIL %s:%d %s\n",__FILE__,__LINE__,#c); exit(2); } } while (0)

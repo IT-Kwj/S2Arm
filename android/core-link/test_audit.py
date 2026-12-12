@@ -259,7 +259,8 @@ class CoreLinkAuditTest(unittest.TestCase):
         library = self.root / "real-phase.so"
         flag = "-dynamiclib" if sys.platform == "darwin" else "-shared"
         # 相位与 now_ns 都来自真实 owner；只在平台边界提供可控时钟输入。
-        subprocess.run([self.cc, flag, "-fPIC", "-I", str(source_root / "runtime/include"),
+        # real owner 的 native.h 用 dlsym(RTLD_DEFAULT, …)：glibc 2.34 之前只在 _GNU_SOURCE 下声明（同 runtime-tests/*/run.py）。
+        subprocess.run([self.cc, flag, "-fPIC", "-D_GNU_SOURCE", "-I", str(source_root / "runtime/include"),
                         str(self.stub), str(owner), str(clock_owner), str(clock), "-o", str(library)], check=True)
         report = self.run_audit(archive=archive, source_list=sources, library=library)
         self.assertTrue(report["diagnostic_link_complete"])

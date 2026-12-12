@@ -29,7 +29,7 @@ static int d24_readback_open(void) {
     const VkComputePipelineCreateInfo pi = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT,
                    .module = shader, .pName = "main" }, .layout = g_d24_readback.layout };
-    VkResult r = vkCreateComputePipelines(g.d, VK_NULL_HANDLE, 1, &pi, NULL, &g_d24_readback.pipe);
+    VkResult r = plc_create_aux_compute(&pi, &g_d24_readback.pipe);
     vkDestroyShaderModule(g.d, shader, NULL);
     if (r == VK_SUCCESS) return 1;
 fail:

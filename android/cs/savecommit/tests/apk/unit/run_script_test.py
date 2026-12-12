@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# 门禁手动：APP 测试壳的离线 fake-adb 结果校验回归；仅显式运行，不接设备门禁。
+# 离线 fake-adb 结果校验回归，不碰设备；门禁由 tests/savecommit_run_script_test.sh 调（12-09 起，原标「门禁手动」）。
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 S2Arm contributors
 """Offline fake-adb validation of readback checks; never touches a device."""
@@ -61,6 +61,7 @@ with tempfile.TemporaryDirectory(prefix="savecommit-runner-unit-") as temporary:
         if case in ("wrong-suite", "wrong-package", "unsafe-path"):
             assert "run-as" not in calls.read_text(), "Unexpected readback after path refusal"
         print(f"PASS {suite}/{case}: exit {result.returncode}")
+    print("【负对照开始】")
     # One-variable negative control: remove only the managed count guard in a copy.
     source = RUNNER.read_text()
     start = source.index('    if [ "$entry" = Managed ]')
@@ -83,4 +84,5 @@ with tempfile.TemporaryDirectory(prefix="savecommit-runner-unit-") as temporary:
                             capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, "Terminal negative control did not reproduce false success"
     print("PASS effective negative control: missing terminal guard falsely accepts Java exception")
+    print("【负对照结束】")
 print(f"PASS {len(cases)} fake-adb cases and two effective negative controls; no device execution")

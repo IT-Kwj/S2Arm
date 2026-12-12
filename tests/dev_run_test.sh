@@ -31,7 +31,9 @@ grp() {   # grp <组名>：建本组环境（作业目录从模板复制），�
   G=$T/g_$1; mkdir -p $G/lock $G/dev; cp -R $T/job $G/job; J=$G/job
   export S2A_TEST_ROOT=$G/lock FAKE_DEV=$G/dev SW_DEVLOCK_HIST=$G/h.tsv SW_DEVLOCK_WD_LOG=$G/wd.log; DV=$G/dev/00000000-0000-0000-0000-000000000001
 }
-run() { local o; o=$(timeout 200 bash $H/tools/dev_run.sh $J 2>&1); RES=$(printf '%s\n' "$o" | grep '^RESULT=' | tail -1); OUT=$(printf '%s' "$RES" | sed -n 's/.*out=\([^ ]*\).*/\1/p'); LOG="$o"; }
+# 虚拟时钟（12-11 去墙钟）：每局一个从 0 开始的时钟文件（放本组目录 ${G}：各组并行、计数各自从 1 起，放 $T 会撞名共用一个时钟），执行器 / 假 devicectl / 假 App 锁步推进，时序判据不随机器负载漂（门禁机上 7 天红过 14 次，全是这类）
+CLKN=0
+run() { local o; CLKN=$((CLKN + 1)); echo 0 > "$G/clock_$CLKN"; o=$(S2A_DR_CLOCK=$G/clock_$CLKN timeout 200 bash $H/tools/dev_run.sh $J 2>&1); RES=$(printf '%s\n' "$o" | grep '^RESULT=' | tail -1); OUT=$(printf '%s' "$RES" | sed -n 's/.*out=\([^ ]*\).*/\1/p'); LOG="$o"; }
 ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; echo "    $RES"; printf '%s\n' "$LOG" | tail -8 | sed 's/^/    | /'; fi; }
 
 g_incr() { grp incr   # 增量装包 / 推送：同一台假设备上依次跑
@@ -152,6 +154,10 @@ g_restart() { grp restart   # 进程内重启（11-04 维护者转 Windows 出�
   echo ACT_S=2 >> $J/job.env; FAKE_SCENE=restart MARK_AT=60 run
   ck "MARK 后进程内重启、帧号归零 → done（按重启分段累计帧号，不判「窗口内没出新帧」）" '[[ $RES == RESULT=done* ]] && grep -q "收局：窗口" $OUT/run.log && ! grep -q "没出新帧" $OUT/run.log'
   [ -z "${S2A_PRIVATE_TOOLS:-}" ] || ck "重启局进统一账本：窗口列「重启后段」（MARK 在重启前，读数取重启后那段）" 'LC_ALL=C awk -F"\t" -v o=$OUT "\$NF==o && \$7==\"重启后段\"{f=1} END{exit !f}" $S2A_DEVICE_LEDGER'; }
+g_starve() { grp starve   # 去墙钟（12-11）：假 App 每 30 帧被饿住 3 秒真实时间（FAKE_REAL_LAG，模拟满载机器），停顿判据 2 秒、窗口 4 秒 → 照常 done。
+  #   时序判据走虚拟时钟（S2A_DR_CLOCK）：饿住期间执行器拉文件等假 App 追上，虚拟时间不走，不会误判停帧；改回读真实时间就红（12-11 旧版注入同样饿住：lag / restart 两组红）
+  sed_edit 's/^ACT_S=1$/ACT_S=4/' $J/job.env; FAKE_REAL_LAG=3 S2A_STALL_S=2 MARK_AT=5 run
+  ck "假 App 中途被饿住 3 秒（> 停顿判据 2 秒）→ 不判停帧、照常 done" '[[ $RES == RESULT=done* ]] && ! grep -q "出图停在" $OUT/run.log'; }
 g_nomark() { grp nomark; sed_edit 's/^ARRIVE_S=30$/ARRIVE_S=3/' $J/job.env; FAKE_SCENE=nomark run; ck "没 MARK → 红（没到达代表场景）" '[[ $RES == RESULT=red*没到达* ]]'
 [ -z "${S2A_PRIVATE_TOOLS:-}" ] || ck "没 MARK 的红局也进统一账本：本局目录一行、结果 red、窗口「整局」（tools/device_ledger.py）" 'LC_ALL=C awk -F"\t" -v o=$OUT "\$NF==o && \$6==\"red\" && \$7==\"整局\"{f=1} END{exit !f}" $S2A_DEVICE_LEDGER'; }
 g_guard() { grp guard   # 起局前的拦截：都不该起局
@@ -227,6 +233,7 @@ ck "心跳也停 → 满 3 倍判据判红、原因写明「host.log 也 N 秒�
 sed_edit 's/^ACT_S=.*/ACT_S=20/' $J/job.env; FAKE_HB_EVERY=7 FAKE_STALL_NO_HB=1 FAKE_STALL_CHATTER=1 S2A_STALL_S=2 FAKE_SCENE=stall FAKE_STALL_RESUME_S=4 run
 ck "心跳迟到 4 秒（期间别的行照常写）、之后恢复出帧 → 不判停、照常 done（实得：${RES:0:60}）" '[[ $RES == RESULT=done* ]] && ! grep -q "【红】出错即停：出图停在" $OUT/run.log'; }
 g_recheck() { grp recheck   # 判红前重读的截止保护（维护方 A3 第 6 条）：拉取超时按测试段剩余秒数截短，剩余 ≤ 0 不重读
+now() { date +%s; }   # 摘出来的函数用执行器的时钟函数 now（12-11 去墙钟）；本组只测截短逻辑，用真实秒
 eval "$(sed -n '/^frame_now() {/,/^}/p' $H/tools/dev_run.sh)"
 eval "$(sed -n '/^reframe() {/,/^}/p' $H/tools/dev_run.sh)"
 eval "$(sed -n '/^freshmark() {/p' $H/tools/dev_run.sh)"; HB0=0; HG_T=0   # reframe 拉到新副本后调它记心跳（原先没摘，报 freshmark: command not found）
@@ -398,7 +405,7 @@ g_stream() { grp stream
 }
 # 起组顺序按用时从长到短（11-14 慢单测提速：最长的 stale ≈ 100 秒、hang ≈ 90 秒原先排在第 6 / 22 位，限 8 组并行时它们起得晚、最后单独拖尾；
 #   长组先起、短组填空，墙钟贴近「总组秒数 / 并行数」）。组集合不变，新组按实测用时插进对应位置
-GS=${DEV_RUN_GROUPS:-"stale hang incr apcrash lag apq ${S2A_PRIVATE_TOOLS:+prune }dlib livef shot ownplay alt gpuhang space con procs vbr own shc screen pso smoke wire trunc stream stalepush vkspv vpush psod stall restart stall2 nomark crash gc batt recheck guard"}   # 单跑某组：DEV_RUN_GROUPS=hang
+GS=${DEV_RUN_GROUPS:-"stale hang incr starve apcrash lag apq ${S2A_PRIVATE_TOOLS:+prune }dlib livef shot ownplay alt gpuhang space con procs vbr own shc screen pso smoke wire trunc stream stalepush vkspv vpush psod stall restart stall2 nomark crash gc batt recheck guard"}   # 单跑某组：DEV_RUN_GROUPS=hang
 # 组并行限流（11-02 体验线定因：每组执行器按 0.2 秒轮询、每轮起一个 python 假 devicectl，单份约 150 个滚动短命进程；
 #   30 组全并行、门禁里两三份并发把 gate-host 负载顶到 200+）：同时最多 DEV_RUN_PAR 组，缺省核数 × 2/3（2–8；本机 18 核 / gate-host 12 核都是 8）。
 #   同负载实测（本机）：全并行 84 秒、子孙进程峰值 244 → 限 8 组 82 秒、峰值 82；限 6 组 93 秒、峰值 60。轮询间隔不动（alt / lag 等组的时序断言按 0.2 秒算）
@@ -408,5 +415,5 @@ d=$( { tr ' ' '\n' <<< "$GS" | grep .; } | sort | uniq -d; grep -o '^g_[a-z0-9_]
 for g in $GS; do while [ "$(jobs -rp | wc -l)" -ge "$NP" ]; do sleep 0.2; done; ( g_$g ) > $T/out_$g 2>&1 & done; wait
 for g in $GS; do cat $T/out_$g; done; grep -q '^不通' $T/out_* && bad=1
 for g in $GS; do grep -q '^通' $T/out_$g || { echo "不通 组 $g 一条结果都没出（组脚本中途出错？）"; tail -3 $T/out_$g | sed 's/^/    | /'; bad=1; }; done   # 组脚本自己出错时没有「不通」行，不能算绿
-for p in $T/g_*/dev/*/app.pid; do [ -f "$p" ] && kill "$(cat "$p")" 2>/dev/null; done; rm -rf $T   # 只收本单测起的假 App（门禁里几份单测并行）
+for p in $T/g_*/dev/*/app.pid; do [ -f "$p" ] && kill "$(cat "$p")" 2>/dev/null; done; [ -n "${DEV_RUN_KEEP:-}" ] && echo "保留 $T" || rm -rf $T   # 只收本单测起的假 App（门禁里几份单测并行）
 [ $bad = 0 ] && echo "dev_run 单测全过" || { echo "dev_run 单测有不通"; exit 1; }

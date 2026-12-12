@@ -40,18 +40,41 @@ class LongPathTest(unittest.TestCase):
             mod.named("E:\\a", "C:\\b")
         self.assertEqual((c.exception.filename, c.exception.filename2), ("X:\\own", None))
 
-    def test_short_paths_untouched(self):
-        self.assertEqual(winlong.long_path("C:\\a\\b.txt"), "C:\\a\\b.txt")
+    def test_non_paths_untouched(self):
         self.assertEqual(winlong.long_path(7), 7)     # 文件描述符
         self.assertIsNone(winlong.long_path(None))
+        self.assertEqual(winlong.long_path(b"C:\\a"), b"C:\\a")
+        self.assertEqual(winlong.long_path(""), "")   # 空串：加了前缀会变成「当前目录」，stat("") 本该报错
 
-    def test_long_paths_prefixed(self):
+    def test_every_path_prefixed(self):   # #2883：不按长度设门槛（玩家 148 字符的目录报 WinError 206）。期望手写
+        self.assertEqual(winlong.long_path("C:\\a\\b.txt"), "\\\\?\\C:\\a\\b.txt")
+        self.assertEqual(winlong.long_path("C:/a/../b/c.txt"), "\\\\?\\C:\\b\\c.txt")   # / 换 \\、.. 先规整（同系统对普通路径的处理）
         path = "C:\\" + "a\\" * 130 + "f.txt"
-        self.assertGreater(len(path), winlong.LIMIT)
         self.assertEqual(winlong.long_path(path), "\\\\?\\" + path)
         self.assertEqual(winlong.long_path("\\\\?\\" + path), "\\\\?\\" + path)   # 不重复加
-        unc = "\\\\srv\\share\\" + "a\\" * 130 + "f"
-        self.assertEqual(winlong.long_path(unc), "\\\\?\\UNC\\srv\\share\\" + "a\\" * 130 + "f")
+        self.assertEqual(winlong.long_path("//?/C:/x"), "//?/C:/x")
+        self.assertEqual(winlong.long_path("\\\\srv\\share\\f"), "\\\\?\\UNC\\srv\\share\\f")
+        if os.name == "nt":   # 相对路径按当前目录补全（Windows 上 abspath 走 GetFullPathNameW 用进程当前目录；Mac 上走 os.getcwd）
+            self.assertEqual(winlong.long_path("sub\\x.bin"), "\\\\?\\" + os.getcwd() + "\\sub\\x.bin")
+        else:
+            with patch("os.getcwd", return_value="D:\\w"):
+                self.assertEqual(winlong.long_path("sub\\x.bin"), "\\\\?\\D:\\w\\sub\\x.bin")
+
+    def test_symlink_target_kept_as_given(self):   # 软链目标是存进链接的字符串：相对的原样（#461 之前的 v1），绝对的只在超长时加前缀；链接路径照加
+        import types
+        seen = []
+        mod = types.SimpleNamespace(symlink=lambda s, d, *a, **k: seen.append((s, d)))
+        winlong._wrap_symlink(mod)
+        mod.symlink("v1", "C:\\r\\old"); mod.symlink("C:\\r\\v1", "C:\\r\\new")
+        far = "C:\\" + "a\\" * 130 + "v"
+        mod.symlink(far, "C:\\r\\far")
+        self.assertEqual(seen, [("v1", "\\\\?\\C:\\r\\old"), ("C:\\r\\v1", "\\\\?\\C:\\r\\new"), ("\\\\?\\" + far, "\\\\?\\C:\\r\\far")])
+
+    def test_devices_and_device_paths_untouched(self):   # \\\\?\\ 下设备名是普通文件名：open("nul", "w") 会真建出文件
+        for p in ("nul", "NUL", "con", "C:\\x\\nul", "aux.txt", "COM1", "lpt9.log", "CONOUT$", "nul ", "\\\\.\\pipe\\x", "\\\\.\\nul"):
+            self.assertEqual(winlong.long_path(p), p, p)
+        self.assertEqual(winlong.long_path("C:\\x\\null"), "\\\\?\\C:\\x\\null")   # 只是像设备名的普通名字照加
+        self.assertEqual(winlong.long_path("C:\\x\\com10"), "\\\\?\\C:\\x\\com10")
 
     def test_reparse_buffer_layout(self):   # 期望按 Windows REPARSE_DATA_BUFFER 挂载点版手写：替换名 8 个宽字符、显示名 4 个宽字符
         sub = "\\??\\C:\\a".encode("utf-16-le"); shown = "C:\\a".encode("utf-16-le")
@@ -80,7 +103,7 @@ class LongPathTest(unittest.TestCase):
         self.assertEqual(closed, [True])
         short = "C:\\a"
         fake.scandir(short)
-        self.assertEqual(seen[-1], short)
+        self.assertEqual(seen[-1], "\\\\?\\" + short)   # #2883：短路径同样加前缀（不设长度门槛）
 
     def test_realpath_invalid_handle_falls_back(self):
         # #1582 D-AHTT：有的盘取最终路径回 WinError 6（Python 不严格模式不吞这个码）→ 退回规整后的绝对路径；strict=True 照旧抛

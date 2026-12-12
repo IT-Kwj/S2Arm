@@ -40,6 +40,8 @@ namespace S2A.DirectCompiler
         // 贴图也用 UboSlot / UboOffset：句柄在游戏 UBO 里时的来源（NVN UBO 号、句柄字的字节偏移），此时 Slot = -1。
         public int CbSlot = -1, CbOffset = -1;
         public int NvnSlot = -1, UboPtr = -1, UboSlot = -1, UboOffset = -1;
+        // 类型 1 句柄两半都在游戏 UBO（D-H78E）：采样器那一半的 NVN UBO 号 / 字节偏移；有它时贴图按 uboHandle + pair 写，采样器取同一对字的高 12 位。
+        public int UboSamplerSlot = -1, UboSamplerOffset = -1;
         public bool Writable;
         public DirectBinding(string stage, string kind, string source, int set, int binding, int count, int slot = -1)
         { Stage = stage; Kind = kind; Source = source; Set = set; Binding = binding; Count = count; Slot = slot; }
@@ -334,6 +336,8 @@ namespace S2A.DirectCompiler
                     fact = FindTexture(constTexWord, HandleTableCbuf);
                 else if (TrySeparateConstUbo(handle, cbufSlot, out int uboWord, out int uboCbuf, out _))
                     fact = FindTexture(uboWord, uboCbuf);
+                else if (TrySeparateUbo(handle, cbufSlot, out int sepWord, out int sepCbuf, out _, out _))
+                    fact = FindTexture(sepWord, sepCbuf);
             }
             if (fact != null) return fact;
             // #1594 片 3：类型 3 句柄、贴图字在游戏 UBO 里，缺的是拆开后的精确事实（字, 贴图所在 cbuf）时，MISSING_FACT 里写拆开的坐标，
@@ -342,6 +346,9 @@ namespace S2A.DirectCompiler
             //   事实在却不能取（纹素缓冲 / 分离事实）、或形态不是这一种：仍写打包坐标，宿主不学，原样如实报缺。
             if (TryUnpackConstUbo(handle, cbufSlot, out int missWord, out int missCbuf, out _) && FindTexture(missWord, missCbuf) == null)
                 throw Missing(method, $"stage={_stage.Stage},handle={missWord},cbufSlot={missCbuf}");
+            //   类型 1 句柄两半都在游戏 UBO（D-H78E）同理：缺的是贴图那一半 (字, cbuf) 的精确事实，写拆开的坐标让宿主学。
+            if (TryUnpackSepUbo(handle, cbufSlot, out int sepMissWord, out int sepMissCbuf, out _, out _) && FindTexture(sepMissWord, sepMissCbuf) == null)
+                throw Missing(method, $"stage={_stage.Stage},handle={sepMissWord},cbufSlot={sepMissCbuf}");
             throw Missing(method, $"stage={_stage.Stage},handle={handle},cbufSlot={cbufSlot}");
         }
 
@@ -388,6 +395,35 @@ namespace S2A.DirectCompiler
             if (fact == null || fact.Separate || fact.IsBuffer) return false;
             texWord = word; texCbuf = cbuf; samplerIndex = sampler;
             return true;
+        }
+
+        // D-H78E（#2931）：类型 1 句柄（SeparateSamplerHandle）的两半都在游戏自己的 UBO（c3..c18）里。翻译器给 PackOffsets(贴图字, 采样器字, 1)、
+        //   PackSlots(贴图所在 cbuf, 采样器所在 cbuf)；运行时句柄 = 两个字原样相或（Ryujinx TextureBindingsManager.ReadPackedId：类型 1 不移位），
+        //   低 20 位贴图号、高 12 位采样器号。第一个偏移是贴图那一半（BindlessElimination 掩码形态把 & 0xFFFFF 的放 src0）。
+        //   真机（文明6，Adreno 750）：handle 0x10000000 / 0x10000004 / 0x10018004 / 0x10030000、cbufSlot 0x11000F = 贴图 c15 字 0 / 4、采样器 c16 字 0 / 6 / 12。
+        //   只看形态：类型 1、两个 cbuf 都在 3..18；两半都在 c2 的是 TrySeparateC2，一半在 c2 一半在 UBO 的不在这里（仍缺事实）。字只有 14 位，不会超出 64 KiB。
+        private static bool TryUnpackSepUbo(int handle, int cbufSlot, out int texWord, out int texCbuf, out int samplerWord, out int samplerCbuf)
+        {
+            texWord = texCbuf = samplerWord = samplerCbuf = -1;
+            if (cbufSlot < 0) return false;
+            (int tex, int sampler, TextureHandleType type) = TextureHandle.UnpackOffsets(handle);
+            if (type != TextureHandleType.SeparateSamplerHandle) return false;
+            (int tc, int sc) = TextureHandle.UnpackSlots(cbufSlot, -1);
+            static bool User(int c) => c >= DirectShaderCompiler.UserUboFirstCbuf && c <= DirectShaderCompiler.UserUboLastCbuf;
+            if (!User(tc) || !User(sc)) return false;
+            texWord = tex; texCbuf = tc; samplerWord = sampler; samplerCbuf = sc;
+            return true;
+        }
+
+        // 取这个句柄的事实：贴图那一半 (字, 贴图所在 cbuf) 的精确事实（宿主读那个字的低 20 位定贴图，同普通 UBO 句柄）；
+        //   采样器那一半只决定采样器号，不参与取事实。纹素缓冲 / 分离事实不取（同类型 3 的 UBO 规则），仍按缺事实拒。
+        public bool TrySeparateUbo(int handle, int cbufSlot, out int texWord, out int texCbuf, out int samplerWord, out int samplerCbuf)
+        {
+            if (!TryUnpackSepUbo(handle, cbufSlot, out texWord, out texCbuf, out samplerWord, out samplerCbuf)) return false;
+            DirectTextureFact fact = FindTexture(texWord, texCbuf);
+            if (fact != null && !fact.Separate && !fact.IsBuffer) return true;
+            texWord = texCbuf = samplerWord = samplerCbuf = -1;
+            return false;
         }
 
         // The packed operands can occur in either order; require one from each c2 table
@@ -561,6 +597,16 @@ namespace S2A.DirectCompiler
                 Queries.Add(new DirectQuery("Log", "", message, "translator: single viewport, viewport index fixed at 0"));
                 return;
             }
+            // 几何阶段写视口掩码（a[0x3A0]）：掩码选这个图元发往哪些视口。直连回放只建 1 个视口，丢掉写入 = 一律发往视口 0；
+            //   掩码不含视口 0 的图元也会画出来（与下一行 Ryujinx 无扩展宿主的行为相同），比整条管线拒掉、整片场景不画近得多。
+            //   Ryujinx 在无视图口数组扩展的宿主（AMD / Intel）上也是丢掉写入、读回 0；不当致命诊断拒掉整条管线
+            //   （12-10 尼尔机械纪元一局 370 条几何着色器被拒，场景大面积不画）。
+            if (message == "Attribute offset 0x3A0 (ViewportMask) is not supported by the host for stage Geometry.")
+            {
+                ViewportMaskDropped++;
+                Queries.Add(new DirectQuery("Log", "", message, "translator: single viewport, viewport mask write dropped"));
+                return;
+            }
             // 顶点 / 曲面 / 几何阶段写 a[0x5C]：Switch 2 的编译器给大量顶点着色器加了这个输出，含义未知，
             //   下一阶段不读、Maxwell 属性表也没有它。翻译器照 Ryujinx 原语义丢掉写入，苹果端 ShaderBake 同样照常出管线；
             //   不当致命诊断拒掉整条管线（12-06 安卓 vivo 一局 445 条顶点着色器被拒，上屏那笔被跳过、整屏黑）。片元阶段不放。
@@ -574,6 +620,8 @@ namespace S2A.DirectCompiler
         }
 
         public int ViewportIndexDropped { get; private set; }
+
+        public int ViewportMaskDropped { get; private set; }
 
         // 文案出自 compat 翻译器 AttributeMap.cs 两处「is not supported by the host」，只认 ViewportIndex 与顶点 / 曲面阶段
         private static bool IsSingleViewportDrop(string message) =>

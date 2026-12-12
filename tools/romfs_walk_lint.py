@@ -43,6 +43,14 @@ ALLOW = {
     ("tools/clonedir.py", "mac_snapshot:walk"):
         "误判：pack/roots.sh 给 clonedir 的 romfs 是「跳过名单」（RomFS 是共享存储软链，克隆时跳过、另建软链），不是要它遍历的目录；"
         "这处 os.walk 是克隆完给目录补写权限，整根快照本来就要逐目录走",
+    ("pack/onphone/native_extract/nxsh/NxshExtract.cs", "*"):
+        "误判：LoadZdicts 列的是出包输出目录下的 zsdict/（FindZsdicts 刚从 RomFS 挑出写进去的 zstd 字典，或 NXSH_ZSDICT 指的目录），不是 RomFS；RomFS 本身经 RomfsList 读",
+    ("pack/onphone/native_extract/split/ShaderSplit.cs", "*"):
+        "误判：列的是 RomFS 旁边的 glslc_capture/、ue_shaders/（路径由 RomFS 的上一级拼出，同 translator/shader_split.py）和输出包目录 pkg（删旧 .bin），不是 RomFS",
+    ("pack/onphone/native_extract/ue_orch/ExtractOrch.cs", "*"):
+        "误判：看的是抽取输出根 X 下的 glslc_capture/ 有没有抓到的着色器，不是 RomFS",
+    ("pack/onphone/native_extract/ue_orch/GlslcNeed.cs", "*"):
+        "误判：列的是 exefs 目录（找带 glslc 的模块），不是 RomFS",
     ("services/S2A.Services/RomFsIndex.cs", "*"):
         "不给清单时的现枚举只给运行期 / 单测（安卓 core-runtime 单测直接调 Write(目录, 输出)）；出包期 romfsidx 阶段一律带 --list（romfs_list.py sizes 盘点）",
     ("services/S2A.Services/Application.cs", "*"):

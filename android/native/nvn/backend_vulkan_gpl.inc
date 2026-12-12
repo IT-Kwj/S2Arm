@@ -48,6 +48,7 @@ static void gpl_key(unsigned part, const nvn_gpu_pipe_desc *d, const VkGraphicsP
         GPL_FIELD(*gp->pDepthStencilState);
         GPL_FIELD(*gp->pMultisampleState);
         GPL_FIELD(guard_slots);
+        GPL_FIELD(d->late_depth);
     } else {
         const VkPipelineColorBlendStateCreateInfo *cb = gp->pColorBlendState;
         GPL_ARRAY(cb->pAttachments, cb->attachmentCount);

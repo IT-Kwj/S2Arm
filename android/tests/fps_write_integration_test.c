@@ -35,6 +35,8 @@ int s2a_android_vm_writer_held(void) { return writer_active; }
 int s2a_thread_hw_cores(void) { return 4; }
 uint64_t s2a_ns_to_tick(uint64_t ns) { return (uint64_t)((unsigned __int128)ns * 19200000u / 1000000000u); }
 int s2a_android_guest_writers_begin(void) { assert(!writer_active); writer_active = 1; return 0; }
+void s2a_android_guest_host_wait_begin(void) {}   // svc_mem 协调到期重试间隙用；本替身的 begin 不到期，不会走到
+void s2a_android_guest_host_wait_end(void) {}
 int s2a_android_guest_writers_begin_serial(void) { return s2a_android_guest_writers_begin(); }
 int s2a_android_guest_writers_quiesce(void) { assert(writer_active); return 0; }
 void s2a_android_guest_writers_end(void) { assert(writer_active); writer_active = 0; }

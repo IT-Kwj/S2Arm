@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# 门禁手动：要传参数：--library 编好的安卓解码库，手动跑
+# 门禁间接：android/codecs/tests/run.py 编好真垫片后以 --library 调用（入口 tests/avc_codec_test.sh）
 """Execute the real shim and pinned decoder against independent per-AU hashes."""
 import argparse
 import ctypes as C

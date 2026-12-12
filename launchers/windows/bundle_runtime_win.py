@@ -75,10 +75,36 @@ def module_paths(d):
     site = d / "Lib/site-packages"; site.mkdir(parents=True, exist_ok=True)
     # 引擎根（启动器设 S2A_ENGINE=<引擎目录>：python -m pack.… 不依赖当前目录），再把 CPython 缺省的 sys.path[0] 插到最前（._pth 下解释器不加）：
     #   跑脚本 → 脚本所在目录，-m → 当前目录，-c / 交互 → ''（site 执行 .pth 时 sys.argv 已就位）
-    (site / "s2arm_engine.pth").write_text(
-        "import os, sys; p = os.environ.get('S2A_ENGINE'); p and sys.path.insert(0, p); a = (getattr(sys, 'argv', None) or [''])[0]; "
-        "sys.path.insert(0, os.getcwd() if a == '-m' else '' if a in ('', '-', '-c') else os.path.dirname(os.path.abspath(a)))\n", encoding="utf-8")
+    #   PYTHONPATH 里位于引擎目录下的条目也插回去（排在脚本目录之后、引擎根之前，保持原顺序）：._pth 下解释器不读 PYTHONPATH，引擎靠它挂的两个启动钩子
+    #   （stages.py 的 tools\stage_deps_hook 依赖记账、pack/jobs/core.py win_runtime_env 的 pack\orch\site 长路径 winlong）在随包 Python 的子进程里都没加载
+    #   （#2883 D-NDWM：0.7.3 起 pack/sysdata_synth.py 的 os.makedirs 调用栈里没有 winlong 一帧）。site 处理完 .pth 再 import sitecustomize，按 sys.path 找到它们。
+    #   引擎目录以外的条目照旧不认（D-JSCG：玩家机上别的 Python 设的 PYTHONPATH 不混进来）
+    (site / "s2a_engine_site.py").write_text(ENGINE_SITE, encoding="utf-8")
+    (site / "s2arm_engine.pth").write_text("import s2a_engine_site\n", encoding="utf-8")
     return site
+
+
+ENGINE_SITE = '''# 随包 Python 的模块路径补充（launchers/windows/bundle_runtime_win.py module_paths 生成，s2arm_engine.pth 导入）
+import os, sys
+
+
+def _under(path, root):
+    path, root = os.path.normcase(os.path.abspath(path)), os.path.normcase(os.path.abspath(root)).rstrip("\\\\/")
+    return path == root or path.startswith(root + os.sep)
+
+
+def _apply(environ, argv, cwd):
+    engine = environ.get("S2A_ENGINE")
+    if engine:
+        sys.path.insert(0, engine)
+        hooks = [p for p in (environ.get("PYTHONPATH") or "").split(os.pathsep) if p and _under(p, engine)]
+        sys.path[0:0] = hooks
+    a = (argv or [""])[0]
+    sys.path.insert(0, cwd if a == "-m" else "" if a in ("", "-", "-c") else os.path.dirname(os.path.abspath(a)))
+
+
+_apply(os.environ, getattr(sys, "argv", None), os.getcwd())
+'''
 
 
 def python(rt, versions):

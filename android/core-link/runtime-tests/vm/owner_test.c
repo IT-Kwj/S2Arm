@@ -20,6 +20,8 @@ int svc_mem(int num, uint64_t *regs, uint64_t orig);
 static int held;
 int s2a_android_vm_writer_held(void) { return held; }
 int s2a_android_guest_writers_begin(void) { return 0; }
+void s2a_android_guest_host_wait_begin(void) {}   // svc_mem 协调到期重试间隙用；本替身的 begin 不到期，不会走到
+void s2a_android_guest_host_wait_end(void) {}
 int s2a_android_guest_writers_begin_serial(void) { return 0; }
 int s2a_android_guest_writers_quiesce(void) { return 0; }
 // 此夹具只验证 writer epoch，镜像由独立真实 VM 测试验证。

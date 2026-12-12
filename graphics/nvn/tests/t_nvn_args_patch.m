@@ -11,7 +11,7 @@
 //   ⑦ DRV0 / DRV2 缓存；⑧ PUSH 同值去重仍打补丁、改值整块；⑨ TEXP 池表安定时打补丁，池快照代号 / 渲染写代号前进、钉住条目待回查时整块；
 //   ⑩ pool_gpu_settled 逐条（pool_gpu 开头每一步有活都判没安定）
 // 反证：args_ubo_patchable 恒返回 0 → ② 打补丁 +0、整块 +1（红）；补丁不重算界长表 → ② 界长表仍 256（红）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <sys/mman.h>
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FAIL setup %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)

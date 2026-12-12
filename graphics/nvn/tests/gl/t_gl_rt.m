@@ -10,10 +10,14 @@
 //     元素偏移错（第 1 个元素写进第 0 个的位置）会读成 0 128 0 128 一类的值；翻不过（修前「类型 / 数组尚未接入运行时」）则链接失败
 //   G D-TTP7 / #852：顶点里 uniform float 减 const int（ES 不许 int 隐式转 float，NVIDIA 放过，Darkest Dungeon 一支顶点因此编不过）：
 //     api_conv.vert + api_es300.frag 现编（片元已缓存，只新翻顶点 1 支）→ 编译 / 链接成；z = uZero − K = 0，画面同 tri：左红、右蓝
+//   M varying 按名配对矩阵 / 一维数组 / 结构体 / 带矩阵的接口块（D-RHP9 var_tng_vew_mtx、D-R5PY VS_OUT_tbn；修前整支「数组 / 接口块 / 矩阵尚未接入按名链接」、链接失败）：
+//     api_vmat.* 两支现编（首遇 +2），片元里四样的声明次序与顶点不同、接口块实例名不同（vs_out / fs_in）。aCol = (1, 0, 0)：
+//     g = (vM · vCol).g，vM 第 0 列 (0, 1, 0) → 1；r = vA[1].y = 0.5（取第 1 个元素，元素错位读成 vA[0].y = 0）；
+//     b = vS.c.b × vS.k × tbn[1][1] = 0.25 × 2 × 0.5 = 0.25（矩阵列错位读成 tbn[0][0] = 0）→ 左 128 255 64 255（±1）、右蓝
 //   C 翻译失败照旧报红：调未声明函数的片元 → 编译状态 0、日志以「翻译失败」开头、链接失败、坏计数 +1、直连异常计数 gl_bad_err +1；同一源码再编一次不重翻（坏计数不变）
 //   V 命名统一块反射（#2283）：api_ubo.* 两支现编（首遇 +2），gl_xlate.c 出的 m: 字段走 t_gl_ubo.inc 同一组查询与画（期望见该文件头，同 t_gl_api 离线库那一份）
 // 第 2 遍（T_GL_RT_PASS=2，同一缓存目录、新进程）：
-//   D 第二次命中缓存：开机预编上次 8 支（B 的 4 支 + F 的片元 1 支 + G 的顶点 1 支 + V 的 2 支），api_es300 / texture100 编译状态 1，首遇计数 0、读缓存计数 4；两个程序画出同第 1 遍的颜色
+//   D 第二次命中缓存：开机预编上次 10 支（B 的 4 支 + F 的片元 1 支 + G 的顶点 1 支 + M 的 2 支 + V 的 2 支），api_es300 / texture100 编译状态 1，首遇计数 0、读缓存计数 4；两个程序画出同第 1 遍的颜色
 // 两遍都核 E 直连就绪判定（s2a_gl_lib_ready，gfxmode 选直连靠它）：只有表头（gl_shaders.py 离线 0 支的产物，第 3 行工具版本超 256 字节）→ 1；
 //   离线库（tri 两行 + metallib）→ 1；同一张两行表、拿走 metallib → 0（11-03 AM2R 真机：长表头后半截被数成 1 行、判「有行没库」走了通用）
 // 期望都按着色器写法与 GL 规范手算（纯色四边形、1×1 贴图），不跑被测实现。
@@ -149,6 +153,10 @@ int main(void) { alarm(120); @autoreleasepool {
         uint64_t g0 = st[0]; GLuint cv = program("api_conv.vert", "api_es300.frag", &vok, &fok, &lok); stats();
         CHECK(vok == 1 && fok == 1 && lok == 1 && st[0] == g0 + 1, "编译 %d / %d、链接 %d、首遇 +%llu（期望 1）", vok, fok, lok, (unsigned long long)(st[0] - g0));
         draw_left_red(cv, l, r, ls, rs); CHECK(is(l, 255, 0, 0, 255) && is(r, 0, 0, 255, 255) && !glGetError(), "左红（%s）、右蓝（%s）", ls, rs);
+        printf("M varying 矩阵 / 数组 / 结构体 / 接口块按名配对\n");
+        uint64_t x0 = st[0]; GLuint vm = program("api_vmat.vert", "api_vmat.frag", &vok, &fok, &lok); stats();
+        CHECK(vok == 1 && fok == 1 && lok == 1 && st[0] == x0 + 2, "编译 %d / %d、链接 %d、首遇 +%llu（期望 2）", vok, fok, lok, (unsigned long long)(st[0] - x0));
+        draw_left_red(vm, l, r, ls, rs); CHECK(is(l, 128, 255, 64, 255) && is(r, 0, 0, 255, 255) && !glGetError(), "左 (0.5, 1, 0.25, 1)（%s）、右蓝（%s）", ls, rs);
         uint64_t v0 = st[0]; GLuint ubo = program("api_ubo.vert", "api_ubo.frag", &vok, &fok, &lok); stats();
         CHECK(vok == 1 && fok == 1 && lok == 1 && st[0] == v0 + 2, "api_ubo 现编：编译 %d / %d、链接 %d、首遇 +%llu（期望 2）", vok, fok, lok, (unsigned long long)(st[0] - v0));
         if (lok == 1) t_ubo_reflect(ubo);
@@ -157,8 +165,8 @@ int main(void) { alarm(120); @autoreleasepool {
         GLuint es3 = program("api_es300.vert", "api_es300.frag", &vok, &fok, &lok); GLint vok1 = 0, fok1 = 0, lok1 = 0;
         GLuint es1 = program("texture100.vs", "texture100.fs", &vok1, &fok1, &lok1);
         draw_left_red(es3, l, r, ls, rs); draw_tex_green(es1, m, ms); stats();
-        CHECK(vok == 1 && fok == 1 && vok1 == 1 && fok1 == 1 && lok == 1 && lok1 == 1 && st[0] == 0 && st[3] == 8 && st[1] == 0,
-              "编译 / 链接全成；首遇 %llu（期望 0）、读缓存 %llu（期望 8）、新翻 %llu（期望 0）", (unsigned long long)st[0], (unsigned long long)st[3], (unsigned long long)st[1]);
+        CHECK(vok == 1 && fok == 1 && vok1 == 1 && fok1 == 1 && lok == 1 && lok1 == 1 && st[0] == 0 && st[3] == 10 && st[1] == 0,
+              "编译 / 链接全成；首遇 %llu（期望 0）、读缓存 %llu（期望 10）、新翻 %llu（期望 0）", (unsigned long long)st[0], (unsigned long long)st[3], (unsigned long long)st[1]);
         CHECK(is(l, 255, 0, 0, 255) && is(r, 0, 0, 255, 255) && is(m, 0, 255, 0, 255) && !glGetError(), "ES 3.00 左红（%s）右蓝（%s）；ES 1.00 中心绿（%s）", ls, rs, ms);
     }
     printf("E 直连就绪判定\n");

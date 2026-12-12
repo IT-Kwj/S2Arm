@@ -480,7 +480,9 @@ def deliver(c, gid, root, pack_dir, ipa):
         kit = None if root is None else save_container_kit(c, gid, root)
     if kit is None:
         raise Failure("一键出包结束了，但产物根里没有组装 iPhone 版要用的文件（main.npdm），请查看日志。", code="package_failed")
-    to_img(c, gid, root, pack_dir)
+    # 只写虚拟描述 game.img.v（12-09，pack/img.py VIRTUAL）：产物根的 romfs.std 硬链进资源包，推送边拼边推；原先整份重写成 game.img，
+    #   一款大型 3D 游戏 26 GB、一到两分钟。RomFS 不是单个镜像 / 建不了硬链接（跨盘、exFAT）时 img.py 照旧写真 game.img
+    to_img(c, gid, root, pack_dir, virtual=True)
     want = read(Path(pack_dir) / "manifest.json", {}).get("index_sha256")
     if not want:
         raise Failure(f"资源包缺清单或清单没有 index_sha256（{pack_dir}）：请重新打 iPhone 包。", code="package_failed")
@@ -557,9 +559,11 @@ def adopt_product(c):
     whole = clone_tree(src, tmp)
     lap("克隆资源包" + ("（整棵一次）" if whole else "（逐文件）"))  # 非玩家句
     if read(tmp / "manifest.json", {}).get("format") != "img":   # 已是 IMG 形态（来源本来就是出包交付件）不再转
-        to_img(c, gid, root, tmp, consume=False)
+        # 只写虚拟描述（12-09）：源镜像 romfs.std 是克隆进来的，game.img 的每段字节都已在盘上，推送边拼边推；原先整份重写成 game.img，
+        #   一款大型 3D 游戏 26 GB、几分钟，测试数据盘每收一次多一整份
+        to_img(c, gid, root, tmp, consume=False, virtual=True)
         want = read(tmp / "manifest.json", {}).get("index_sha256") or want
-        lap("转单一 IMG")  # 非玩家句
+        lap("转单一 IMG（虚拟）")  # 非玩家句
     with program_locks(c, [gid]):
         old = _swap_pack(c, gid, tmp, want)
     lap("锁里换包")  # 非玩家句
@@ -571,6 +575,61 @@ def adopt_product(c):
     lap("记 S 级状态")  # 非玩家句
     trace(c, "adoptProduct 分段：" + "，".join(marks))  # 非玩家句
     return dict(gameId=gid, kit=str(layout.ios_kit(c, gid)), pack=str(layout.ios_pack(c, gid)), packId=want)
+
+
+def adopt_mac_product(c):
+    """作业 adoptMac（跨机出包 / 内部测试链）：别处出好的 macOS 产物根收进本游戏库的 image/mac，等同这款刚「打 Mac 包」完
+    （起局、S 级优化、换宿主照常）。出包的不是 Mac（x86_64 Linux / Windows 一键出包 --target mac）时，用它把产物搬进来。
+    请求：gameId；productRoot = 产物根（同一键出包 pkg/product 那一份：顶层程序件 + ctl/ + exefs/ + systemdata/ + shaders/direct）。
+    产物根原样克隆进镜像，一个文件都不重写；manifest.json 按收进来的镜像当场量（files=snapshot，字段与 Mac 本地出包同一套），
+    起局后的 missing_after_crash 按它核。宿主不在产物里：manifest 不带宿主兼容记号，起局时 host_update.choose 按本版内置宿主换上。
+    同一份产物再收一次（身份相同）什么都不做。→ {gameId, image, imageKey, skipped?}"""
+    import hashlib
+    from core import trace
+    from build import prune_runtime_extras, snapshot
+    gid = str(c.r.get("gameId") or "").upper()
+    root = Path(c.r.get("productRoot") or "")
+    if not gid:
+        raise Failure("没给游戏号。", code="package_failed")  # 非玩家句
+    if not (root / "main.npdm").is_file():
+        raise Failure(f"产物根里没有程序描述（{root}）。", code="package_failed")  # 非玩家句
+    if not (root / "shaders/direct/keys.tsv").is_file():   # 直连库没有 / 出成 0 键：收进来也是首遇现编，不如当场说清
+        raise Failure(f"产物根里没有直连着色器库（{root}）。", code="package_failed")  # 非玩家句
+    game = c.game()
+    image = contained(layout.root_of(c, gid), layout.image_mac(c, gid))
+    ident = adopt_identity(root, "", current_shell_id(c))
+    if layout.game_info(c, gid).get("adoptedMacFrom") == ident and (image / "manifest.json").is_file():
+        trace(c, f"adoptMac：同一份产物（{ident}）已收过，镜像原样留着，跳过")  # 非玩家句
+        return dict(gameId=gid, image=str(image), skipped=True)
+    temporary, old = image.with_name("mac.partial"), image.with_name("mac.old")
+    if temporary.exists():
+        layout.remove_tree(temporary)
+    make_dirs(temporary.parent)
+    try:
+        from core import clone_tree
+        clone_tree(root, temporary)   # 产物根是出包机组工作根（product() 用 junction 联的）：逐文件拷时跟随软链，收进来是实体文件 / 目录
+        prune_runtime_extras(temporary)
+        identity = dict(schema=1, target="macos-arm64", source="foreign", productIdentity=ident,
+                        engineBundleId=read(Path(c.engine) / "engine.json", {}).get("id"))
+        key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:24]
+        manifest = dict(identity, memoryRequirementsVersion=2,
+                        memoryRequirementsSha256=(hashlib.sha256((temporary / "addr_need.tsv").read_bytes()).hexdigest()
+                                                  if (temporary / "addr_need.tsv").is_file() else ""),
+                        engine="S2Arm", gameId=gid, gameName=game["name"], compatibility="unverified",
+                        files=snapshot(c, temporary))
+        atomic(temporary / "manifest.json", manifest)
+        if old.exists():
+            layout.remove_tree(old)
+        if image.exists():
+            os.replace(image, old)
+        os.replace(temporary, image)
+    finally:
+        if temporary.exists():
+            layout.remove_tree(temporary)
+    if old.exists():
+        layout.remove_tree(old)
+    layout.update_info(c, gid, imageKey=key, adoptedMacFrom=ident, hostFailed=[])
+    return dict(gameId=gid, image=str(image), imageKey=key)
 
 
 def _swap_pack(c, gid, pack_dir, want):
@@ -636,10 +695,11 @@ def drop_half_consumed(c, gid):
         clear_build(c, gid)
 
 
-def to_img(c, gid, root, pack_dir, consume=None):
+def to_img(c, gid, root, pack_dir, consume=None, virtual=False):
     """资源包就地转单一 IMG 形态（v0.3.0，pack/img.py convert）：游戏原始资源进 game.img（之后字节不变），着色器库 / 覆盖层照旧按文件。
     多程序合集的 programs/ 一并进 IMG（#1545）。转失败 = 出包失败（不交一半）。
-    consume：None = 出包收尾的规矩（不接着出别的平台就边写边删产物根 RomFS）；adoptProduct 传 False（产物根是别处的来源，不动）"""
+    consume：None = 出包收尾的规矩（不接着出别的平台就边写边删产物根 RomFS）；adoptProduct 传 False（产物根是别处的来源，不动）。
+    virtual：只写虚拟描述 game.img.v、不落整份 game.img（pack/img.py VIRTUAL；adoptProduct 传 True）"""
     c.begin("把游戏资源写成单一 IMG（game.img）")
     # 按作业分份（#1880）：原先所有游戏、所有作业共用一份 logs/img.log 追加写，失败摘要取它末尾 16000 字节、归因也读它，
     #   前一款写 IMG 的输出（别的游戏的路径、它当时的盘满）串进这一款的失败里。<作业号>-img.log 归这次作业：诊断包、错误摘要都按作业号收
@@ -654,7 +714,7 @@ def to_img(c, gid, root, pack_dir, consume=None):
     #   不删它边写边腾腾不出空间——#2164：Windows 上镜像硬链接数 2，img.py 退回从头整份拷，峰值多一整份 RomFS（25 GB），空间预检按「不另占」放行后写满盘。
     #   build/ 下这些出包成功本来整个删（prune_build），失败 / 被杀也整个清（clear_build / drop_half_consumed），提前删不丢东西
     try:   # 走 c.run：它每秒读 S2A_PROGRESS，img.py 按已写字节报进度，出包页这一步有进度条（几十 GB 要写一两分钟）
-        c.run([os.sys.executable, "-X", "utf8", "pack/img.py", "convert", str(root), str(pack_dir), "--gid", gid.upper(), *(["--consume", "--work", str(layout.build_dir(c, gid))] if consume else [])],
+        c.run([os.sys.executable, "-X", "utf8", "pack/img.py", "convert", str(root), str(pack_dir), "--gid", gid.upper(), *(["--consume", "--work", str(layout.build_dir(c, gid))] if consume else []), *(["--virtual"] if virtual else [])],
               log, c.env(), cwd=c.engine)
     except BaseException as e:
         # 解包已删了一部分：清掉整个出包工作目录（同出包成功的收尾），重试从解包重做，不拿残缺的产物根接着出。
@@ -830,6 +890,8 @@ def assemble(c, gid, others=(), *, failed=(), root=None, dest=None, agreed=None,
     shutil.rmtree(app, ignore_errors=True)
     (out / "custom.json").write_text(json.dumps(container_custom(c), ensure_ascii=False), encoding="utf-8")
     # 横图取游戏库那份（导入时作业层抓好，library.store_meta）：组装不联网，Mac / iPhone / Windows 读同一份
+    import library
+    library.banner_for_export(c, gid)   # 导入后马上出包会赶在后台抓横图前面（#2913，包里永远是方图标）：先等 / 补抓这一款，有上限、抓不到照出
     banners = {g: layout.path(c, g, "banner.jpg", create=False) for g in roots}
     banner_args = [x for g, b in banners.items() if b.is_file() for x in ("--banner", f"{g}={b}")]
     from core import trace
@@ -1039,6 +1101,22 @@ def base_pipelines_note(c, root, tgts, unknown, src="", win=None):
         names = " · ".join(f"iOS {v}: " + ", ".join(dict.fromkeys(m)) for v, m in sorted(by.items(), reverse=True) if f"pipelines.ios{v}" in have)   # 不带中文标点：译文里原样嵌
         why = f"随包管线按常见机型出了：{names}；你的设备不在其中的话，首次遇到的画面会现编"
         c.diagnostic(why, code="base_pipelines_default", severity="warning"); out.append(why)
+    part = []   # 出了但没出全的（出包阶段在产物根写 .stage_direct_cpso.count：目录名 \t 出 \t 共，base_pipelines.py --count）：12-09 一款 23 对只出 2 对，原先包里有就不提
+    try:
+        rows = (Path(root) / ".stage_direct_cpso.count").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        rows = []
+    for row in sorted(rows):
+        try:
+            v, got, total = row.split("\t")[:3]; got, total = int(got), int(total)
+        except ValueError:
+            continue
+        if 0 < got < total:
+            v = v[len("pipelines."):]
+            part.append(f"{'iOS ' + v[3:] if v.startswith('ios') else 'macOS ' + v[5:] if v.startswith('macos') else 'Mac'}: {got} / {total}")   # 不带中文标点：译文里原样嵌
+    if part:
+        why = f"这次随包管线只出了一部分（{' · '.join(part)}），没编成的画面第一次遇到要手机现编"
+        c.diagnostic(why, code="base_pipelines_partial", severity="warning"); out.append(why)
     if have or out:
         return "；".join(out) or None
     if unknown and not tgts:

@@ -157,6 +157,21 @@ public sealed record PhoneOverview(IReadOnlyList<PhoneOverview.Phone> Phones)
 
     /// <summary>「更新所选」（作业 pushSelected）失败时诊断带的逐款结果 facts {games: [{gameId, ok, code?, message?}]}（install.push_selected）→ 没推成的那几款，按推的顺序。
     /// 换哪款都做不下去整轮停（没装 App / 手机断开…）的失败不带逐款结果 → 空：失败页只写作业原因，「重试」走续推</summary>
+    /// <summary>总控台底下那排按钮能不能点（#2875）：要选了游戏；设备没连上时只挡「推所选到 iPhone」（别的工具装的，只能推）——
+    /// 「更新所选」不挡：作业层设备没连上就只在电脑上更新所选（device_offline_local），连上后再点一次推过去；「导出所选」本来就不连设备</summary>
+    public static bool SelectionEnabled(string action, int selected, bool offline) => selected > 0 && !(offline && action == Act.PushS2arm);
+
+    /// <summary>「更新所选」设备没连上、只在电脑上做完时的那句黄字（诊断 device_offline_local 的原句）；没有 → null</summary>
+    public static string? OfflineLocalLine(JsonElement diagnostics)
+    {
+        if (diagnostics.ValueKind != JsonValueKind.Array) return null;
+        foreach (var d in diagnostics.EnumerateArray())
+            if (d.ValueKind == JsonValueKind.Object && d.TryGetProperty("code", out var c) && c.ValueKind == JsonValueKind.String && c.GetString() == "device_offline_local"
+                && d.TryGetProperty("summary", out var s) && s.ValueKind == JsonValueKind.String && s.GetString() is { Length: > 0 } line)
+                return line;
+        return null;
+    }
+
     public static IReadOnlyList<PushFailure> PushFailures(JsonElement diagnostics)
     {
         static string? S(JsonElement o, string k) => o.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;

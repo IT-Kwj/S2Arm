@@ -28,6 +28,8 @@ void s2a_svc_ctx_done(void) { n_done++; }
 static uint32_t g_tlr[64];   // ⑥ 假 TLS 消息区：IPC 请求 / 应答都在这里（同真机 0x21）
 void s2a_svc_ctx_fill(s2a_svc_ctx *c, int num, uint64_t *regs) { memset(c, 0, sizeof *c); c->num = (uint32_t)num; c->regs = regs; c->tlr = g_tlr; }
 void *s2a_thread_tlr(void) { return NULL; }
+static uint32_t ipc_h = 0xffff; static int ipc_cmd = -1;   // thread.c 停世界明细「在途服务调用」（#2817）：gate.c 进 C# 前记句柄 + 命令号、回来清 0
+void s2a_thread_ipc_now(uint32_t h, int cmd) { ipc_h = h; ipc_cmd = cmd; }
 void s2a_widen_gate(int idx, uint64_t *regs, uint64_t orig) { (void)idx; (void)regs; (void)orig; }
 void s2a_spin_wait(uint64_t site) { (void)site; }
 void s2a_tick_wait(uint64_t key) { (void)key; }
@@ -38,10 +40,12 @@ int svc_mem(int num, uint64_t *regs, uint64_t orig) { (void)num; (void)regs; (vo
 int s2a_svc_park_all(int wait_ms);
 
 static int handled = 1;
+static uint32_t seen_h; static int seen_cmd = -1;
 static int reply_mode;   // ⑥：1 = 回 GetService（转移一个句柄 0x1234）；2 = 回 CMIF 结果 0x2a2
 static int cs_svc(s2a_svc_ctx *c) {
     c->regs[0] = 0;
     if (reply_mode == 1) { memset(g_tlr, 0, sizeof g_tlr); g_tlr[0] = 0; g_tlr[1] = 1u << 31; g_tlr[2] = 1u << 5; g_tlr[3] = 0x1234; }
+    if (reply_mode == 2) seen_h = ipc_h, seen_cmd = ipc_cmd;   // C# 处理中：此刻在途记录应是本次会话 + 命令
     if (reply_mode == 2) { memset(g_tlr, 0, sizeof g_tlr); g_tlr[0] = 4; g_tlr[1] = 8; g_tlr[4] = 0x4F434653; g_tlr[6] = 0x2a2; }
     return handled ? S2A_SVC_HANDLED : 0; }
 static void *ipc_thread(void *a) { uint64_t r[32] = {0}; gate_dispatch((uint64_t)a, r); return NULL; }
@@ -98,6 +102,8 @@ int main(void) {
         check("⑥ 最近 IPC：sm 那条记成命令 1", strstr(out, "句柄 0（?）命令 1 → 结果 0") != NULL);
         check("⑥ 最近 IPC：0x1234 认出是 fsp-srv、命令 7、结果 0x2a2", strstr(out, "句柄 0x1234（fsp-srv）命令 7 → 结果 0x2a2") != NULL);
         if (!strstr(out, "fsp-srv")) printf("%s\n", out);
+        check("⑥ 在途服务调用：C# 处理中记的是句柄 0x1234 命令 7", seen_h == 0x1234 && seen_cmd == 7);
+        check("⑥ 在途服务调用：从 C# 回来清成 0 / 0", ipc_h == 0 && ipc_cmd == 0);
     }
     // at_core 先清：前面每次 IPC 都置过
     atomic_store(&at_core, 0); atomic_store(&block_core, 1); pthread_t th; pthread_create(&th, NULL, ipc_thread, (void *)ret);
@@ -118,6 +124,6 @@ int main(void) {
             printf("✗ 门数过 2048：应登记 %d 个、表 ≥ 4 倍、全部查回；实 %d 个、表 2^%u、查回错 %d\n", n0 + 5000, s2a_gate_count(), bits, bad_back); fails++; }
         else printf("  门数过 2048：登记 %d 个，表扩到 2^%u 槽，5000 个全部查回\n", s2a_gate_count(), bits);
     }
-    printf("%s t_gate：%d 处不符（共 17 项）\n", fails ? "✗" : "✓", fails);
+    printf("%s t_gate：%d 处不符（共 19 项）\n", fails ? "✗" : "✓", fails);
     return fails != 0;
 }

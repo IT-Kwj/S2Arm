@@ -21,6 +21,9 @@ import main   # noqa: E402
 
 JOBS = Path(__file__).resolve().parents[1]
 A, B = "0100000000000A00", "0100000000000B00"
+# 编排规则（同一款先 Mac 后 iPhone 等）按 Mac 出包机手写：「这台电脑能出的平台」钉成 Mac 那一组（export_plan.SUPPORTED 按 sys.platform 取，
+#   非 Mac 上 Mac 版那步直接记「出不了」、不起子作业）；只测「出不了的平台」的那条在用例里另行收窄
+MAC_SUPPORTED = ("mac", "iphone", "appletv")
 
 # 桩子作业：按 scenario.json 里给这一款这一平台的结局打事件；把收到的请求存一份（核 followUp / parentPid / location / target）
 STUB = textwrap.dedent('''
@@ -59,6 +62,7 @@ HARNESS = textwrap.dedent('''
     import sys
     sys.path.insert(0, sys.argv[1])
     import export_plan, main
+    export_plan.SUPPORTED = ("mac", "iphone", "appletv")   # 同 MAC_SUPPORTED：子进程里也按 Mac 出包机走
     export_plan.child_command = lambda p: [sys.executable, sys.argv[2], "run", "--request", str(p)]
     sys.exit(main.run_request(sys.argv[3]))
 ''')
@@ -67,6 +71,7 @@ HARNESS = textwrap.dedent('''
 class ExportPlanTests(JobCase):
     def setUp(self):
         super().setUp()
+        self.enterContext(mock.patch.object(export_plan, "SUPPORTED", MAC_SUPPORTED))
         self.stubdir = self.root / "stub"; self.stubdir.mkdir()
         (self.stubdir / "stub.py").write_text(STUB)
         self.scenario({})
@@ -110,6 +115,23 @@ class ExportPlanTests(JobCase):
             self.assertEqual(self.run_inline(path), 0)
         child = self.seen(f"{task}-1")
         self.assertEqual((child["operation"], child["installSerial"], child["_switch"]), ("android", "10AF4N00TA002NC", "1"))
+
+    # 设备号放在 export 请求最外层（应放 plan.androidSerial）：照常出包、不装机，但要记一行黄点名字段和作业号，不能静默（12-09 D2R 验收撞到）
+    def test_misplaced_install_serial_warns(self):
+        import contextlib, io
+        task, path = self.new_request({"source": "inline", "items": [{"gameId": A, "name": "甲", "platforms": ["android"]}]},
+                                      installSerial="10AF4N00TA002NC")
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {"S2A_ANDROID_EXPORT": "1"}), contextlib.redirect_stderr(err):
+            self.assertEqual(self.run_inline(path), 0)
+        self.assertNotIn("installSerial", self.seen(f"{task}-1"))
+        self.assertIn(f"【黄】出包请求最外层的 installSerial 不生效（拆子作业时丢弃），要放 plan.androidSerial；作业 {task}", err.getvalue())
+        task2, path2 = self.new_request({"source": "inline", "items": [{"gameId": A, "name": "甲", "platforms": ["android"]}],
+                                         "androidSerial": "10AF4N00TA002NC"})
+        err2 = io.StringIO()
+        with mock.patch.dict(os.environ, {"S2A_ANDROID_EXPORT": "1"}), contextlib.redirect_stderr(err2):
+            self.assertEqual(self.run_inline(path2), 0)
+        self.assertNotIn("【黄】出包请求最外层", err2.getvalue())   # 放对了不报
 
     # Linux 离线着色器：s2arm_env.sh 给作业进程设的 Darling / Metal 工具链配置要传到出 iPhone 包的子作业（c.env() 清 S2A_*，
     #   原先子作业一项都拿不到，随包 Darling 判成没装、Linux 出的包不带着色器库）；别的 S2A_* 照旧不传

@@ -1423,9 +1423,12 @@ int main(int argc, char **argv) {
         generic = self.base / 'generic-pack'
         profile = generic / 'vulkan' / 'generic' / 'profile-key'
         profile.mkdir(parents=True)
+        payload = b'generic cache'
+        (profile / 'payload.bin').write_bytes(payload)
         (profile / 'manifest.json').write_text(json.dumps(
-            {'schema': 's2a-vulkan-pack-v1', 'contentRoot': root}))
-        (profile / 'payload.bin').write_bytes(b'generic cache')
+            {'schema': 's2a-vulkan-pack-v1', 'contentRoot': root,
+             'files': [{'path': 'payload.bin', 'bytes': len(payload),
+                        'sha256': direct_library.sha256_bytes(payload)}]}))
         completed = subprocess.run([sys.executable, str(TOOLS / 'attach_shaders.py'),
                                     str(resources), str(generic)], capture_output=True, text=True)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)

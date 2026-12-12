@@ -44,9 +44,9 @@ control-tests 的 run.py 额外编译生产 WSI 的 native 测试绑定；独立
 
 `det-poison` 在确定性共享内存的真实 alias 路径注入权限设置与目标保留恢复双失败，要求生产代码在目标所有权无法保证时直接终止；不得继续把目标交给备用映射。测试使用 Linux ARM64 内核及平台故障注入点，不代表 Android/Bionic 真机执行。
 
-W3 增量（0x2C 全空宿主页增页免全体停稳）：`callback-map` 让真实登记线程 A 停在宿主回调（`off_guest`、不持虚拟核），线程 B 走生产 gate→0x2C→内核映射；B 必须由只串行 epoch 完成，A 仍未退出。`callback-unmap` 在同样条件下走 0x2D，释放 A 前 B 不得完成。`callback-unmap-stuck` 不释放 A：B 必须在唯一预算到期时先输出 `writer协调到期`（SVC、epoch/owner、预算、未停稳线程、callback=unknown），再以 errno=110 终止。`callback-map-adjacent`/`callback-map-16k-adjacent` 在 4 KiB 与模拟 16 KiB 宿主页下检查相邻活页内容保留、新页为零；`map-partial16`/`callback-map-partial16` 用 `--wrap=plat_page_size` 模拟 16 KiB 宿主页，验证部分页不被只串行接住；`fast-map-rollback` 注入真实 `mmap` 分配失败，要求 metadata/epoch 回滚后重试成功；`fast-stop` 验证 Stop 先于只串行入口取消；`race-map-map`/`race-map-unmap` 让两条真实 guest 线程并发走不同内存 SVC。
+W3 增量（0x2C 全空宿主页增页免全体停稳）：`callback-map` 让真实登记线程 A 停在宿主回调（`off_guest`、不持虚拟核），线程 B 走生产 gate→0x2C→内核映射；B 必须由只串行 epoch 完成，A 仍未退出。`callback-unmap` 在同样条件下走 0x2D，释放 A 前 B 不得完成。`callback-unmap-stuck` 让 A 卡 9 s（超过旧的 4 轮 × 2 s 上限）：B 每轮到期输出 `writer协调到期`（SVC、epoch/owner、预算、未停稳线程、callback=unknown）、放开全体后不限次重试，不得终止；A 回来后 B 完成解除（`callback-ipc-stuck` 同形，明细点名在途服务调用）。`callback-map-adjacent`/`callback-map-16k-adjacent` 在 4 KiB 与模拟 16 KiB 宿主页下检查相邻活页内容保留、新页为零；`map-partial16`/`callback-map-partial16` 用 `--wrap=plat_page_size` 模拟 16 KiB 宿主页，验证部分页不被只串行接住；`fast-map-rollback` 注入真实 `mmap` 分配失败，要求 metadata/epoch 回滚后重试成功；`fast-stop` 验证 Stop 先于只串行入口取消；`race-map-map`/`race-map-unmap` 让两条真实 guest 线程并发走不同内存 SVC。
 
-负控：把 `svc_mem.c` 的 0x2C 选择改回全体停稳，`callback-map` 必须因预期的协调超时失败（errno=110）；把 0x2D 错改成只串行，`callback-unmap` 的“释放前不完成”断言必须失败。两者都调用真实生产 gate/VM，不只 mock 返回值。
+负控：把 `svc_mem.c` 的 0x2C 选择改回全体停稳，`callback-map` 的 0x2C 在回调存活时完不成（到期后不限次重试，用例等完成超时退出 1）；把 0x2D 错改成只串行，`callback-unmap` 的“释放前不完成”断言必须失败。两者都调用真实生产 gate/VM，不只 mock 返回值。
 
 真机入口：`run_android.py --serial <arm64 设备> --out <仓库外私有输出>` 用 NDK clang 编同一源清单/链接参数，经 adb 在 Android/Bionic aarch64 上跑同一批用例和上述两份 W3 负控。`--all` 跑宿主默认全部用例（跳过 `external-published`），默认只跑 W3/核心准入子集。它不替代 `run.py`（Linux/glibc ARM64）；`--wrap=plat_page_size` 只是 16 KiB 模型，不是真实 16 KiB 设备。APK/游戏、managed GPU 和真实 16 KiB 设备仍不在本夹具内。
 

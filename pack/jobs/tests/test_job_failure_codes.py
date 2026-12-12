@@ -546,6 +546,27 @@ class LogCauses(JobCase):
         self.assertEqual(d["summary"], "这款游戏暂时出不了包：没认出它用的图形接口（NVN / Vulkan / OpenGL）。请把诊断发给我们，我们会核对是不是没认出来。")
         self.assertEqual(d["suggestion"], RECOVERY["graphics_api_unsupported"])
 
+    def test_base_shell_only_says_incomplete_base(self):
+        # #2877 现场（Mac 0.7.3）：玩家选的本体 1.28 MB，只剩 main 外壳（main 导入 0 个），原先报「没认出图形接口」，玩家判断不了。
+        #   期望手写：归可恢复的 content_invalid；上屏说本体不完整、只有多大、缺主程序；建议重新导出完整本体
+        from errors import RECOVERY
+        error, d = self.mac_refresh(["【黄】直连缺口：配置推导不支持本款：unsupported graphics API: unknown（没有 NVN / Vulkan / OpenGL 任一接口的证据；"
+                                     "依据：main 导入 0 个、按名查找（nn::ro::LookupSymbol）无、映像里 nvnBootstrapLoader 名字串有、带 nvn 的导入 无、ExeFS 模块 main main.npdm、本体解出共 1.21 MB）",
+                                     "【红】0100289584648000 直连单轨停在 直连配置推导：直连缺口：配置推导不支持本款（direct_profile rc=3）"])
+        self.assertEqual(error.code, "content_invalid")
+        self.assertEqual(d["summary"], "所选本体文件不完整（只有 1.21 MB，缺游戏主程序）：出包读不到游戏程序，不是这款不支持。")
+        self.assertEqual(d["suggestion"], "从自己的主机重新导出这款的完整本体（通常有几 GB），确认文件大小正常后重新导入再出包。")
+        self.assertNotEqual(d["suggestion"], RECOVERY["graphics_api_unsupported"])
+
+    def test_unknown_api_with_imports_unchanged(self):
+        # 对照：main 有导入（完整本体）、判不出图形接口 → 照旧 graphics_api_unsupported，不说本体不完整
+        from errors import RECOVERY
+        error, d = self.mac_refresh(["【黄】直连缺口：配置推导不支持本款：unsupported graphics API: unknown（没有 NVN / Vulkan / OpenGL 任一接口的证据；"
+                                     "依据：main 导入 812 个、按名查找（nn::ro::LookupSymbol）有、映像里 nvnBootstrapLoader 名字串有、带 nvn 的导入 无、ExeFS 模块 main main.npdm rtld sdk）",
+                                     "【红】0100289584648000 直连单轨停在 直连配置推导：直连缺口：配置推导不支持本款（direct_profile rc=3）"])
+        self.assertEqual(error.code, "graphics_api_unsupported")
+        self.assertEqual(d["suggestion"], RECOVERY["graphics_api_unsupported"])
+
     def test_font_copy_denied_says_grant_access(self):
         # 11-09 玩家现场：只见「拷字体失败」、原因被脱敏吃掉。sysdata.sh 红行现带 cp 原文（脱敏只换路径）→ 归到没权限，提示去系统设置授权
         from errors import RECOVERY
@@ -597,10 +618,10 @@ class LogCauses(JobCase):
             self.assertNotIn(internal, d["summary"])
 
     def test_direct_stage_without_readable_cause_asks_for_summary(self):
-        # 子日志读不到（已清 / 路径截断）：说不清是 direct 的哪一步，不猜——package_failed，下一步请玩家复制错误摘要
+        # 子日志读不到（已清 / 路径截断）：说不清是 direct 的哪一步，不猜——package_failed，下一步请玩家点「故障报修」
         error, d = self.mac_refresh(self.direct_refresh_lines(self.root / "gone/work.stage.1/build.log"))
         self.assertEqual(error.code, "package_failed")
-        self.assertIn("复制错误摘要", d["suggestion"])
+        self.assertIn("「故障报修」", d["suggestion"])
 
     def test_unclassified_failure_carries_subcommand_text_into_summary(self):
         # #1725 / #1730 / #1744（Mac 0.5.8 玩家）：判不出原因落 package_failed，错误摘要只剩「出包未完成。」。直连库子命令以 1 退出、stderr 带特征串：
@@ -811,7 +832,7 @@ class LogCauses(JobCase):
         error, d = self.mac_refresh(["【红】fixture 刷新停在 sysdata 阶段（rc=1），现行 = fixture@ex-1"])
         self.assertEqual(d["code"], "package_failed")
         self.assertEqual(d["summary"], "出包未完成。")
-        self.assertIn("「复制错误摘要」", d["suggestion"])
+        self.assertIn("「故障报修」", d["suggestion"])
         self.assertIn("刷新停在 sysdata 阶段", d["detail"])
 
 

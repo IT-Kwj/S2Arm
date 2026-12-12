@@ -22,10 +22,13 @@ from core import make_dirs
 import os
 import re
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import hashlib
 import urllib.request
 import zipfile
 
@@ -258,12 +261,17 @@ def install_reason(text, app_found=True):
 
 
 def _adb(adb, serial, *args, timeout=600):
-    """adb -s <序列号> …  → (退出码, 合并后的原文)"""
+    """adb -s <序列号> …  → (退出码, 合并后的原文)。
+    shell 后面多个参数：adb 会用空格拼成一条命令交给手机上的 sh 再拆，这里先按 shell 规则整条引好（shlex.join），
+    带空格的路径仍是一个参数、元字符不被解释（12-09 vivo：「D2R Mobile」被拆成两段）。shell 后只给一条命令串 = 调用方手写的脚本，原样交出"""
+    args = [str(a) for a in args]
+    if args[:1] == ["shell"] and len(args) > 2:
+        args = ["shell", shlex.join(args[1:])]
     kw = dict(capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
     if os.name == "nt":
         kw["creationflags"] = 0x08000000   # CREATE_NO_WINDOW
     try:
-        out = subprocess.run([str(adb), "-s", serial, *map(str, args)], **kw)
+        out = subprocess.run([str(adb), "-s", serial, *args], **kw)
     except subprocess.TimeoutExpired as e:
         return 1, f"adb 超时：{e}"  # 非玩家句
     except OSError as e:
@@ -271,7 +279,7 @@ def _adb(adb, serial, *args, timeout=600):
     return out.returncode, (out.stdout or "") + (out.stderr or "")
 
 
-def push_to_phone(adb, serial, s2arm, img, folder):
+def push_to_phone(adb, serial, s2arm, img, folder, progress=None):
     """两件套推进手机上通用 App 的「放这里导入」文件夹，再拉起 App（App 启动 / 回前台时扫这个文件夹导入）。
     先 pm path 查通用 App 在不在：不在就不推也不拉起（app_missing）。失败 → Failure android_install_failed，facts = {reason, serial, s2arm, img, folder}"""
     def fail(text, app_found=True):
@@ -283,13 +291,137 @@ def push_to_phone(adb, serial, s2arm, img, folder):
     rc, text = _adb(adb, serial, "shell", "mkdir", "-p", IMPORT_DIR, timeout=60)
     if rc:
         fail(text)
-    for path in (img, s2arm):   # .img 先、.s2arm 后：App 认 .s2arm 时同批的 .img 已在
-        rc, text = _adb(adb, serial, "push", path, f"{IMPORT_DIR}/{Path(path).name}", timeout=None)
-        if rc:
+    # progress(已推字节, 总字节)：两个文件合计，每核对上一块报一次（#3081：大包推送几十分钟界面一动不动，玩家只能 adb shell ls 看文件涨）
+    sizes = [Path(x).stat().st_size for x in (img, s2arm)] if progress else [0, 0]
+    for k, path in enumerate((img, s2arm)):   # .img 先、.s2arm 后：App 认 .s2arm 时同批的 .img 已在
+        on = (lambda done, b=sum(sizes[:k]): progress(b + done, sum(sizes))) if progress else None
+        text = push_resumable(adb, serial, Path(path), f"{IMPORT_DIR}/{Path(path).name}", on)
+        if text is not None:
             fail(text)
     rc, text = _adb(adb, serial, "shell", "monkey", "-p", APP_PACKAGE, "-c", "android.intent.category.LAUNCHER", "1", timeout=60)
     if rc:
         fail(text)
+
+
+PUSH_CHUNK = 256 << 20   # 分块：每块推满就核这一块的 sha256，对不上只重推这一块。必须是 1 MiB 的整数倍（手机上按 dd bs=1M 取块）
+PUSH_STALLS = 5          # 连续这么多轮一个字节都没写进去才放弃（有进展就清零）
+PUSH_BAD = 3             # 同一块连续这么多次推满后校验对不上才放弃（线 / 接口在坏数据，重推也没用）
+
+
+def _sh(*words):
+    return " ".join(shlex.quote(str(w)) for w in words)
+
+
+def _remote_size(adb, serial, path):
+    rc, text = _adb(adb, serial, "shell", _sh("stat", "-c", "%s", path) + " 2>/dev/null", timeout=60)
+    return int(text.strip()) if rc == 0 and text.strip().isdigit() else None
+
+
+def _feed(adb, serial, local, part, off, n):
+    """本地 [off, off+n) 字节经 adb exec-in 追加到手机上的 part → (退出码, adb 原文)。断开 / 写失败 rc≠0，写进去多少由调用方回读手机上的大小定。"""
+    kw = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if os.name == "nt":
+        kw["creationflags"] = 0x08000000   # CREATE_NO_WINDOW
+    try:
+        # 重定向符不能过 shlex.quote（会成 '>>'，手机上变成 cat 读名叫 >> 的文件）；exec-in 不回传远端退出码，写进去多少只认回读的大小
+        proc = subprocess.Popen([str(adb), "-s", serial, "exec-in", "cat >> " + shlex.quote(part)], **kw)
+    except OSError as e:
+        return 1, f"adb 起不来：{e}"  # 非玩家句
+    try:
+        with open(local, "rb") as f:
+            f.seek(off)
+            left = n
+            while left:
+                b = f.read(min(left, 1 << 20))
+                if not b:
+                    break
+                proc.stdin.write(b)
+                left -= len(b)
+    except (BrokenPipeError, OSError):
+        pass   # adb 先断：原因在它的输出里
+    # stdin 不自己关、交给 communicate 冲刷再关（它吞 BrokenPipeError）。先关了的话，Python 3.12 及以前（应用内置 3.12.16）的
+    # communicate 照样冲刷这个已关的管道，抛 ValueError「flush of closed file」，每块都崩
+    try:
+        out, _ = proc.communicate(timeout=max(300, n >> 20))   # 至少按 1 MiB/s 给时限
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        return 1, "adb 推送超时"  # 非玩家句
+    out = out.decode("utf-8", "replace") if isinstance(out, bytes) else (out or "")
+    return proc.returncode, out
+
+
+def _chunk_matches(adb, serial, local, part, off, n):
+    """手机上 part 的 [off, off+n) 与本地同位置字节的 sha256 一致？off 是 1 MiB 的整数倍（块起点）"""
+    with open(local, "rb") as f:
+        f.seek(off)
+        h = hashlib.sha256()
+        left = n
+        while left:
+            b = f.read(min(left, 1 << 20))
+            if not b:
+                break
+            h.update(b)
+            left -= len(b)
+    rc, text = _adb(adb, serial, "shell", _sh("dd", "if=" + part, "bs=1048576", f"skip={off >> 20}") + " 2>/dev/null | "
+                    + _sh("head", "-c", n) + " | sha256sum", timeout=max(120, n >> 20))
+    return rc == 0 and text.split()[:1] == [h.hexdigest()]
+
+
+def push_resumable(adb, serial, local, remote, on_progress=None):
+    """#2909：把 local 推成手机上的 remote，分块推、每块核 sha256、断了续传不整份重来 → 成功 None，失败返回 adb 原文。
+    先写导入文件夹里的隐藏文件 .<名字>.<字节数>-<修改时间>.part（App 只认 .s2arm / .img、跳过点开头的，半截永远不会被当成包），
+    按 PUSH_CHUNK 分块经 exec-in 追加；断在块中间时回读手机上的实际大小，从那里接（已写进去的不重送）。
+    每块推满就比手机上这一块和本地同位置的 sha256：对得上再推下一块，对不上把 .part 截回块起点只重推这一块（玩家实测：
+    大文件偶发写坏，分块推完比对 sha256 能兜住）。所有块都对上 = 整个文件逐字节核过，才同目录改名成正式名。
+    上次没推完留下的同源 .part 走同一套：已写满的块逐块核，坏的从那块起重推；换了源文件留下的 .part 删掉。
+    连续 PUSH_STALLS 轮没有任何进展、或同一块连续 PUSH_BAD 次校验不一致才放弃。"""
+    st = local.stat()
+    size = st.st_size
+    folder, name = remote.rsplit("/", 1)
+    part = f"{folder}/.{name}.{size}-{int(st.st_mtime)}.part"
+    rc, text = _adb(adb, serial, "shell", _sh("ls", "-a", folder), timeout=60)
+    stale = [f"{folder}/{x}" for x in text.split() if x.startswith(f".{name}.") and x.endswith(".part") and f"{folder}/{x}" != part] if rc == 0 else []
+    have = _remote_size(adb, serial, part) or 0
+    if have > size:
+        stale.append(part)
+        have = 0
+    if stale:
+        _adb(adb, serial, "shell", _sh("rm", "-f", *stale), timeout=60)
+    ok, bad, stalls, last = 0, 0, 0, ""   # ok：已核对上的前缀（块边界）
+    while ok < size:
+        end = min(ok + PUSH_CHUNK, size)
+        while have < end:
+            rc, last = _feed(adb, serial, local, part, have, end - have)
+            now = _remote_size(adb, serial, part)
+            if now is not None and now > end:   # 不该发生（同一份只有本进程在写）：截回已核对的前缀重来
+                _adb(adb, serial, "shell", _sh("truncate", "-s", ok, part), timeout=60)
+                now = ok
+            if now is not None and now > have:
+                have, stalls = now, 0
+                continue
+            stalls += 1
+            if stalls > PUSH_STALLS:
+                return last or "adb 推送没有进展"  # 非玩家句
+            _adb(adb, serial, "wait-for-device", timeout=60)
+            time.sleep(min(2 * stalls, 10))
+            if now is None:
+                have = _remote_size(adb, serial, part) or 0
+        if _chunk_matches(adb, serial, local, part, ok, end - ok):
+            ok, bad = end, 0
+            if on_progress:
+                on_progress(ok)   # 只报核对上的前缀：推了没核对的不算进度
+            continue
+        bad += 1
+        if bad >= PUSH_BAD:
+            return f"推到手机的第 {ok >> 20} MiB 起这一块连续 {bad} 次校验不一致（sha256）"  # 非玩家句
+        rc, text = _adb(adb, serial, "shell", _sh("truncate", "-s", ok, part), timeout=60)
+        if rc:
+            return text or "截断失败"  # 非玩家句
+        have = ok
+    rc, text = _adb(adb, serial, "shell", _sh("mv", "-f", part, remote), timeout=60)
+    if rc:
+        return text or "改名失败"  # 非玩家句
+    return None
 
 
 def build_job(c):
@@ -308,8 +440,10 @@ def build_job(c):
         extra["S2A_ANDROID_ENGINE"] = str(engine)
     # 商店横图（游戏库元数据，导入时抓好放在这款文件夹，同 iOS ipa.py 的 --banner）：交给安卓出包放进包里的 banner.jpg，
     #   手机上游戏库页（GameLibrary.java）横图优先、没有才退回 icon.jpg
-    banner = layout.path(c, c.r.get("gameId") or "", "banner.jpg", create=False)
-    if banner.is_file():
+    #   导入后马上出包会赶在后台抓横图前面（#2913：包里永远是方图标），先等 / 补抓这一款（library.banner_for_export，有上限、抓不到照出）
+    import library
+    banner = library.banner_for_export(c, c.r.get("gameId") or "")
+    if banner is not None:
         extra["S2A_ANDROID_BANNER"] = str(banner)
     serial = c.r.get("installSerial") or None
     inputs = export_inputs(c, extra)
@@ -480,4 +614,4 @@ def _push(c, serial, result):
         raise Failure("安卓包已出好，装到手机没成功。", code="android_install_failed", internal=f"{info['code']}: {info['message']}"[-600:],
                       facts=dict(reason="adb_missing", serial=serial, s2arm=str(result["s2arm"]), img=str(result["img"]),
                                  folder=str(result["folder"]))) from None
-    push_to_phone(adb, serial, result["s2arm"], result["img"], result["folder"])
+    push_to_phone(adb, serial, result["s2arm"], result["img"], result["folder"], progress=getattr(c, "progress", None))

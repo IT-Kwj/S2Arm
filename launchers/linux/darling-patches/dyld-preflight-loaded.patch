@@ -1,0 +1,19 @@
+diff --git a/src/dyldAPIs.cpp b/src/dyldAPIs.cpp
+index 428f08f..898a8eb 100644
+--- a/src/dyldAPIs.cpp
++++ b/src/dyldAPIs.cpp
+@@ -1472,7 +1472,13 @@ bool dlopen_preflight_internal(const char* path, void* callerAddress)
+ 
+ 		unsigned cacheIndex;
+ 		image = load(path, context, cacheIndex);
+-		if ( image != NULL ) {
++		if ( image != NULL && image->getState() >= dyld_image_state_bound ) {
++			// Darling: already loaded and linked (e.g. a plugin preflighting itself, as Apple's Metal translator
++			// wrapper-nt.dylib does).  Nothing to check; running the preflight link + garbage collection on a live
++			// image crashed the process ("Pure virtual function called!").  macOS answers true here as well.
++			result = true;
++		}
++		else if ( image != NULL ) {
+ 			dyld::preflight(image, callersRPaths, cacheIndex);	// image object deleted by dyld::preflight()
+ 			result = true;
+ 		}

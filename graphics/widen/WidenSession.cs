@@ -333,7 +333,7 @@ namespace S2Arm.Gfx.Widen
                 {
                     uint r = Root(t.Id); bool isRt = _rt.Contains(t.Id) || _rt.Contains(r);
                     if (!isRt && !Small(t)) { narrowRt = false; break; }
-                    if (isRt && !WidenRewriter.Family(t.W, t.H)) narrowRt = true;
+                    if (isRt && !WidenRewriter.Family(t.W, t.H) && ScreenShaped(t.W, t.H)) narrowRt = true;
                 }
             Frame.DrawSamplesNarrowRt = narrowRt;
             bool fragY = (flags & DrawFragCoord) != 0, colorOut = (flags & DrawColor) != 0;
@@ -520,6 +520,10 @@ namespace S2Arm.Gfx.Widen
             foreach (ref readonly Tex t in tex) sb.Append($" {t.Id}:{t.W}×{t.H}");
             Console.Error.WriteLine($"[宽屏·核心] 铺满画布的{what}：目标 {Frame.Target0}（原宽 {Frame.TargetW0} → {Frame.TargetW1}）视口 {vpX},{vpW}×{MathF.Abs(vpH)}；采样{(sb.Length > 0 ? sb.ToString() : " 无")}（第 {n} 笔）");
         }
+        /// <summary>形状像一幅横屏画面（宽 > 高、不宽过 4:1：最宽的屏 32:9 ≈ 3.6）：只有这样的渲染目标才可能是按原比例画好的离屏层。
+        /// 方的（256×256 天空散射表、阴影图、探针）、竖的、细长条（256×16 调色表）是查找表：采它们的全屏笔仍是整幅画面处理，按 k 铺满。
+        /// 12-09 #2905：天空后处理只采 256×256 散射表，被判成离屏层原尺寸居中，iPad 上下加高的两条没画，第 72 行一道横缝</summary>
+        internal static bool ScreenShaped(int w, int h) => w > h && w <= 4 * h;
         bool Small(in Tex t) => WidenFrame.IsSmallTexture(t.W, t.H, t.Scale > 0 ? t.Scale : 1f, SmallTex);
         // 整屏副本登记（同包装层 WidenRenderer.NoteScreenCopy，WidenFrame.OnTargetFilled）：视口铺满整张颜色目标 0、采样的全是整屏画面（宽 = 高 × 屏幕比）/ 整屏副本
         //   （≤8×8 的噪声 / 查找表不算）→ 目标记为整屏副本；采样它的铺满层按「采样了宽内容」铺满，不当界面层收进中间。

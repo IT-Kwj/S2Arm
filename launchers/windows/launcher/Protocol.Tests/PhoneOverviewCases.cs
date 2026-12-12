@@ -10,6 +10,14 @@ internal static class PhoneOverviewCases
     public static void Run(Action<bool, string> check)
     {
         static JsonElement J(string s) => JsonDocument.Parse(s).RootElement.Clone();
+        // #2875「更新所选」不绑设备：设备没连上时仍可点（作业层只在电脑上更新），只挡「推所选到 iPhone」；没选游戏都不能点。期望手写
+        check(PhoneOverview.SelectionEnabled(PhoneOverview.Act.UpdateSelected, 3, offline: true), "console: update selected stays enabled while the device is offline");
+        check(!PhoneOverview.SelectionEnabled(PhoneOverview.Act.PushS2arm, 3, offline: true), "console: push selected (other tool) still needs the device");
+        check(PhoneOverview.SelectionEnabled(PhoneOverview.Act.ExportS2arm, 1, offline: true), "console: export selected never needs the device");
+        check(!PhoneOverview.SelectionEnabled(PhoneOverview.Act.UpdateSelected, 0, offline: false), "console: nothing selected → disabled");
+        check(PhoneOverview.OfflineLocalLine(J("""[{"code":"update_incomplete","summary":"x"},{"code":"device_offline_local","severity":"warning","summary":"设备没连上：所选 2 款已在电脑上更新好。"}]""")) == "设备没连上：所选 2 款已在电脑上更新好。",
+            "console: the offline-local yellow line comes from device_offline_local");
+        check(PhoneOverview.OfflineLocalLine(J("""[{"code":"update_incomplete","summary":"x"}]""")) is null && PhoneOverview.OfflineLocalLine(J("{}")) is null, "console: no device_offline_local → no line");
         check(PhoneOverview.Parse(J("""{}""")) is null, "console: no phones key (old job layer) → no first card");
         var o = PhoneOverview.Parse(J("""{"phones":[ {"device":"D1","name":"我的手机","installed":true,"shellCurrent":false,"online":null,"lastSeen":1999990000,"signMode":"devCert", "games":[{"gameId":"0100a","state":"suggested","reasons":["hostAbi"]},{"gameId":"0100B","state":"needsData","dataOnComputer":false},{"gameId":"0100C","state":"weird"}]}, {"device":"D2","name":"旧手机","lastSeen":1999000000}]}"""))!;
         var p = o.Phones[0];

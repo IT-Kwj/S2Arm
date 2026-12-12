@@ -27,7 +27,7 @@ _jobs_lock = threading.RLock()
 
 
 def win_path(path):
-    """直接调 Win32 的路径参数一律过这里：>240 字符加 \\\\?\\ 前缀（规则同 pack/orch/winlong.long_path；注册表 LongPathsEnabled 关着、
+    """直接调 Win32 的路径参数一律过这里：加 \\\\?\\ 前缀（规则同 pack/orch/winlong.long_path；注册表 LongPathsEnabled 关着、
     进程清单又没声明 longPathAware 时，裸长路径会得 WinError 3 / 123，v0.1.6 玩家 C:\\tool\\game 播种报 roots.py _win_acl 123）。
     作业层按文件路径装 winlong，不依赖 pack 包在 sys.path 上。"""
     global _long_path

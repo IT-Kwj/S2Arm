@@ -966,6 +966,23 @@ class BatchCommandTests(unittest.TestCase):
         self.assertIn("跳过 0100A：keys", out.getvalue())
 
 
+
+class UpdateGamesCommand(unittest.TestCase):
+    """#2875：s2armctl update <游戏号…> = 几款的「更新这款」（POST /update-game）；update restart / retry / 不带参数照旧是 S2Arm 本身的更新。期望手写"""
+    def run_cmd(self, *args):
+        with mock.patch.object(ctl, "call", return_value={"ok": True}) as call, mock.patch.object(sys, "argv", ["s2armctl", "update", *args]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            ctl.main()
+        return call.call_args_list
+
+    def test_game_ids_go_to_update_game(self):
+        calls = self.run_cmd("0100a0000000c000", "01006BB00C6F0000")
+        self.assertEqual([c.args for c in calls], [("POST", "/update-game", {"gameIds": ["0100A0000000C000", "01006BB00C6F0000"]})])
+
+    def test_self_update_unchanged(self):
+        self.assertEqual([c.args for c in self.run_cmd("restart")], [("POST", "/update", {"action": "restart"})])
+        self.assertEqual([c.args for c in self.run_cmd()], [("GET", "/state")])
+
 if __name__ == "__main__":
     unittest.main()
 

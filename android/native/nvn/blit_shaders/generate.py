@@ -11,6 +11,7 @@ import tempfile
 here = Path(__file__).resolve().parent
 parser = argparse.ArgumentParser()
 parser.add_argument('--glslc', default='glslc')
+parser.add_argument('--color-resolve-only', action='store_true')
 args = parser.parse_args()
 lines = ['// SPDX-License-Identifier: Apache-2.0', '// Copyright 2026 S2Arm contributors', '// Generated from blit_shaders/*.vert and *.frag by blit_shaders/generate.py.',
          '// Regenerate: python3 android/native/nvn/blit_shaders/generate.py --glslc "$GLSLC"',
@@ -27,6 +28,17 @@ def emit(directory, source, name, out, prefix):
         out.append('    '+', '.join(f'0x{word:08x}u' for word in words[offset:offset+8])+',')
     out.append('};')
 
+
+resolve = lines[:5]
+resolve[3] = '// Regenerate: python3 android/native/nvn/blit_shaders/generate.py --color-resolve-only --glslc "$GLSLC"'
+resolve[2] = '// Generated from blit_shaders/fullscreen.vert and blit_shaders/color_resolve.frag by blit_shaders/generate.py.'
+with tempfile.TemporaryDirectory(prefix='s2a-color-resolve-shaders-') as directory:
+    emit(directory, 'fullscreen.vert', 'vs', resolve, 'k_color_resolve_')
+    emit(directory, 'color_resolve.frag', 'fs', resolve, 'k_color_resolve_')
+(here.parent/'backend_vulkan_color_resolve_spv.h').write_text('\n'.join(resolve)+'\n')
+
+if args.color_resolve_only:
+    raise SystemExit(0)
 
 with tempfile.TemporaryDirectory(prefix='s2a-depth-shaders-') as directory:
     for source, name in [('fullscreen.vert', 'vs'), ('depth.frag', 'depth'), ('stencil.frag', 'stencil'), ('depth_msaa.frag', 'depth_msaa')]:
@@ -69,3 +81,15 @@ single[2] = '// Generated from blit_shaders/wsi_single_pass.frag by blit_shaders
 with tempfile.TemporaryDirectory(prefix='s2a-wsi-single-pass-shader-') as directory:
     emit(directory, 'wsi_single_pass.frag', 'fs', single, 'k_wsi_single_pass_')
 (here.parent/'nvn_vk_wsi_single_pass_spv.h').write_text('\n'.join(single)+'\n')
+
+# Tensor-network stand-in (replay rp_tensor.inc): the domain kernel and the compute port of EASU. Own header so the headers above stay byte-identical.
+tsl = ['// SPDX-License-Identifier: Apache-2.0',
+       '// Copyright 2026 S2Arm contributors',
+       '// Generated from blit_shaders/tensor_dom.comp and blit_shaders/easu.comp by blit_shaders/generate.py.',
+       '// easu.comp is an MIT-licensed port of AMD FidelityFX FSR1 EASU; see nvn_vk_easu_license.txt.',
+       '// Regenerate: python3 android/native/nvn/blit_shaders/generate.py --glslc "$GLSLC"',
+       '#pragma once']
+with tempfile.TemporaryDirectory(prefix='s2a-tensor-shaders-') as directory:
+    emit(directory, 'tensor_dom.comp', 'dom_cs', tsl, 'k_tensor_')
+    emit(directory, 'easu.comp', 'easu_cs', tsl, 'k_tensor_')
+(here.parent/'nvn_vk_tensor_spv.h').write_text('\n'.join(tsl)+'\n')

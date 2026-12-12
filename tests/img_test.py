@@ -330,6 +330,14 @@ try:
     ck(rd('exefs/main') == b'MAIN' * 1000 and rd('shaders/direct/a.bin') == b'SHADER' * 500 and rd('romfs.s2aidx') == b'IDX' * 10, '⑩ 各项字节与资源包里的相同')
     m = rd('game.imgmap'); ck(m[:8] == b'S2ARIM01' and struct.unpack_from('<q', m, 8)[0] == h['total'] and m[20:] == mp[20:], '⑩ game.imgmap 头里的长度改成导出文件的、偏移不变')
     f.close(); ck((pk / 'game.img').read_bytes() == g0, '⑩ 原 game.img 字节不变')
+    # ⑩b 12-10：资源包清单和 game.img 目录表里都没有 shaders/ → 报红点名「着色器库」、不留输出（不交出导进手机会卡的包）
+    pk2 = T / 'pack2'; pk2.mkdir(); shutil.copy(pk / 'game.img', pk2 / 'game.img'); shutil.copy(pk / 'romfs.s2aidx', pk2 / 'romfs.s2aidx')
+    (pk2 / 'index.tsv').write_text(f'game.img\t{n0}\tpk10\nromfs.s2aidx\t30\th\n', encoding='utf-8')
+    out2 = str(T / 'two.img')
+    try:
+        img.export(str(pk2), out2); ck(False, '⑩b 没有着色器库照样导出了')
+    except img.Red as e:
+        ck('着色器库' in str(e) and not os.path.exists(out2) and not os.path.exists(out2 + '.part'), f'⑩b 没有着色器库：报红、不留输出（{e}）')
 finally:
     shutil.rmtree(T, ignore_errors=True)
 
@@ -438,5 +446,96 @@ try:
     ck(not (pk / 'romfs.std').exists() and files_under(root) == before, f'⑯ 转完资源包里不再有 romfs.std、产物根原样（{files_under(root)}）')
 finally:
     shutil.rmtree(T16, ignore_errors=True)
+
+# ⑰ 虚拟 IMG（12-09：收资源包不再把 romfs.std 整份重写成 game.img）：同一份资源包复制两份，一份 convert 写真 IMG、一份 convert(virtual=True) 只写描述。
+#   期望手写：虚拟那份资源包里没有 game.img 真文件、只有 game.img.v（几 KB）；open_img 现拼出的整份字节 = 真 game.img；index.tsv / manifest.json /
+#   game.imgmap 两份逐字节相同（资源包号同、手机认得是同一份）；header / find / std_files 经虚拟读出同样结果；任意偏移 seek 读回相同；
+#   源文件长度被改过 → open_img 报红，不悄悄拼出错字节
+T17 = Path(tempfile.mkdtemp(prefix='img test 17 '))
+try:
+    root = T17 / 'kit'; root.mkdir(); (root / 'unpack.tsv').write_text('title_id\t0100F43008C44000\n', encoding='utf-8')
+    payload = os.urandom(70000); blob = tiny_std('data.bin', payload)
+    src = T17 / 'src'; (src / 'exefs').mkdir(parents=True); (src / 'exefs' / 'main').write_bytes(os.urandom(300))
+    (src / 'ctl').mkdir(); (src / 'ctl' / 'control.nacp').write_bytes(b'NACP' * 10)
+    (src / 'shaders').mkdir(); (src / 'shaders' / 'lib.bin').write_bytes(b'SH')
+    (src / 'romfs.std').write_bytes(blob)
+    nm = b'data.bin'
+    s2aidx = b'S2ARFS01' + struct.pack('<qi', len(payload), 1) + struct.pack('<qqii', 0, len(payload), 0, len(nm)) + struct.pack('<i', len(nm)) + nm + struct.pack('<i', 0)
+    (src / 'romfs.s2aidx').write_bytes(s2aidx)
+    (src / 'index.tsv').write_text(f'exefs/main\t300\th1\nctl/control.nacp\t40\th2\nshaders/lib.bin\t2\th3\nromfs.s2aidx\t{len(s2aidx)}\th4\n', encoding='utf-8')
+    real, virt = T17 / 'real', T17 / 'virt'; shutil.copytree(src, real); shutil.copytree(src, virt)
+    with contextlib.redirect_stdout(io.StringIO()):
+        g_real = img.convert(str(root), str(real), gid='0100F43008C44000')
+        g_virt = img.convert(str(root), str(virt), gid='0100F43008C44000', virtual=True)
+    want = Path(g_real).read_bytes()
+    ck(not (virt / 'game.img').exists() and (virt / 'game.img.v').is_file() and (virt / 'game.img.v').stat().st_size < 64 << 10,
+       f"⑰ 虚拟那份只有描述 game.img.v、没有真 game.img（描述 {(virt / 'game.img.v').stat().st_size if (virt / 'game.img.v').exists() else '无'} 字节）")
+    with img.open_img(g_virt) as f: got = f.read()
+    ck(got == want, f'⑰ 现拼字节 = 真 game.img（{len(got)} / {len(want)} 字节）')
+    for name in ('index.tsv', 'manifest.json', 'game.imgmap'):
+        ck((virt / name).read_bytes() == (real / name).read_bytes(), f'⑰ {name} 两份逐字节相同')
+    ck(img.header(g_virt) == img.header(g_real) and img.find(g_virt, 'ctl/control.nacp') == img.find(g_real, 'ctl/control.nacp')
+       and img.std_files(g_virt, img.header(g_virt)['romfs'][0]) == img.std_files(g_real, img.header(g_real)['romfs'][0])
+       and img.img_size(g_virt) == len(want), '⑰ 头 / 目录表 / RomFS 文件表 / 长度经虚拟读出与真 IMG 相同')
+    import random
+    rnd = random.Random(17); bad_at = []
+    with img.open_img(g_virt) as f:
+        for _ in range(200):
+            a = rnd.randrange(len(want)); n = rnd.randrange(1, 40000); f.seek(a)
+            if f.read(n) != want[a:a + n]: bad_at.append(a)
+    ck(not bad_at, f'⑰ 200 处随机 seek 读回与真 IMG 相同（不同的起点 {bad_at[:3]}）')
+    buf = io.BytesIO(); img.emit(g_virt, buf, skip=12345)
+    ck(buf.getvalue() == want[12345:], '⑰ emit 从 12345 起的字节 = 真 IMG 同一段（续推）')
+    # 源文件同一时间只开一个：打开文件数上限压到 当前已开 + 8，照样顺序读完整份（原先每个源文件读过就一直开着，真资源包 7842 个文件撞 Errno 24）
+    import resource
+    many = T17 / 'many'; shutil.copytree(src, many)
+    for i in range(64): (many / 'ctl' / f'f{i:02d}').write_bytes(bytes([i]) * (i + 1))
+    (many / 'index.tsv').write_text((many / 'index.tsv').read_text() + ''.join(f'ctl/f{i:02d}\t{i + 1}\th\n' for i in range(64)), encoding='utf-8')
+    with contextlib.redirect_stdout(io.StringIO()): g_many = img.convert(str(root), str(many), gid='0100F43008C44000', virtual=True)
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE); opened = len(os.listdir('/dev/fd'))
+    resource.setrlimit(resource.RLIMIT_NOFILE, (opened + 8, hard))
+    try:
+        try: n_many = img.emit(g_many, io.BytesIO()); err = ''
+        except OSError as e: n_many, err = -1, str(e)
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    ck(n_many == img.img_size(g_many), f'⑰ 64 个其余文件、打开文件数上限只比已开多 8，顺序读完整份（{n_many} / {img.img_size(g_many)} 字节 {err}）')
+    with open(virt / img.VSRC / 'ctl' / 'control.nacp', 'ab') as f: f.write(b'x')
+    try:
+        with img.open_img(g_virt) as f: f.read(); ck(False, '⑰ 源文件长度变了应报红')
+    except img.Red as e: ck('长度不对' in str(e), f'⑰ 源文件长度变了 → 报红（{e}）')
+finally:
+    shutil.rmtree(T17, ignore_errors=True)
+
+# ⑱ 玩家出包收尾也只写虚拟描述（12-09，pack/jobs/ipa.py deliver）：产物根 romfs.std 是指向 RomFS 共享存储（整棵只读）的软链，同出包现场。
+#   期望手写：consume=True → 资源包只有 game.img.v、现拼字节 = 同一份资源包写的真 game.img；共享存储那份与产物根软链都不在了，
+#   资源包 .imgsrc/romfs.std 链接数 1（数据只由资源包持有，不另占）；consume=False → 存储与软链原样、链接数 2
+T18 = Path(tempfile.mkdtemp(prefix='img test 18 '))
+try:
+    blob = tiny_std('data.bin', os.urandom(70000))
+    for consume in (True, False):
+        B = T18 / str(consume); store = B / 'store' / 'id1'; store.mkdir(parents=True); (store / 'romfs.std').write_bytes(blob)
+        os.chmod(store, 0o555)
+        root = B / 'root'; root.mkdir(); (root / 'unpack.tsv').write_text('title_id\t0100F43008C44000\n', encoding='utf-8')
+        os.symlink(store / 'romfs.std', root / 'romfs.std')
+        src = B / 'src'; (src / 'exefs').mkdir(parents=True); (src / 'exefs' / 'main').write_bytes(b'M' * 300)
+        (src / 'index.tsv').write_text('exefs/main\t300\th\n', encoding='utf-8')
+        real, pk = B / 'real', B / 'pack'; shutil.copytree(src, real); shutil.copytree(src, pk)
+        with contextlib.redirect_stdout(io.StringIO()):
+            want = Path(img.convert(str(root), str(real), gid='0100F43008C44000')).read_bytes()
+            g = img.convert(str(root), str(pk), gid='0100F43008C44000', consume=consume, virtual=True)
+        with img.open_img(g) as f: got = f.read()
+        kept = pk / img.VSRC / 'romfs.std'
+        ck(not (pk / 'game.img').exists() and (pk / 'game.img.v').is_file() and got == want,
+           f'⑱ consume={consume}：只有描述、现拼字节 = 真 game.img（{len(got)} / {len(want)}）')
+        if consume:
+            ck(not (store / 'romfs.std').exists() and not os.path.lexists(root / 'romfs.std') and kept.stat().st_nlink == 1,
+               f"⑱ consume：存储那份与产物根软链都删了、资源包独持（链接数 {kept.stat().st_nlink}）")
+        else:
+            ck((store / 'romfs.std').read_bytes() == blob and os.path.islink(root / 'romfs.std') and kept.stat().st_nlink == 2,
+               f"⑱ 不带 consume：存储与软链原样、资源包那份是硬链（链接数 {kept.stat().st_nlink}）")
+        os.chmod(store, 0o755)
+finally:
+    shutil.rmtree(T18, ignore_errors=True)
 
 print(f'img 单测：{"全通" if not bad else f"{bad} 项不通"}'); sys.exit(1 if bad else 0)

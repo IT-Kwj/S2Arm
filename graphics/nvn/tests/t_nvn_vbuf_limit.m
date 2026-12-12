@@ -2,7 +2,7 @@
 // Maxwell's vertex fetch stops at the bound range's size and an attribute past it reads zero; Metal fetches by address with no length. A four-vertex stream sits in a pool whose
 // bytes after it are a marker (as Breath of the Wild's Malice projection read index and descriptor bytes past a 128-byte quad): every vertex id past the range must read 0.
 // The test owns the MSL, its reflection, the vertex bytes and the indices; the expected records are written out by hand below, not computed by the code under test.
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <sys/wait.h>
 
 enum { POOL_BYTES = 16384, STRIDE = 16, NVERT = 4, REC_WORDS = 4, OUT_RECS = 64 };

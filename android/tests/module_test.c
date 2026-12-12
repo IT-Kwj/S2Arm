@@ -142,6 +142,10 @@ int main(int argc, char **argv) {
     CHECK(s2a_module_layout_mem(bad, text_len, "embedded NUL", &l, err, sizeof err) == EINVAL);
     snprintf(bad, sizeof bad, "%.*s0x100\tx18\n", (int)text_len, text);
     CHECK(s2a_module_layout_mem(bad, strlen(bad), "old table rows", &l, err, sizeof err) == EINVAL);
+    // 改写器每个兜底点写一行 # TRAP、每条远跳写一行 # FAR（多列、键重复）：表行跳过，不当单值表头解析（#2862）
+    snprintf(bad, sizeof bad, "%.*s# TRAP_SITES\t2\n# TRAP\t0x100\tx18\t3\t0xd503201f\n# TRAP\t0x104\tx18\t4\t0xd503201f\n"
+             "# FAR_JUMPS\t1\n# FAR\t0x200\t-0x20000\tE\n", (int)text_len, text);
+    CHECK(s2a_module_layout_mem(bad, strlen(bad), "trap and far rows", &l, err, sizeof err) == 0);
     snprintf(bad, sizeof bad, "%.*s# KEY_K18_IDX\t4294967296\n", (int)text_len, text);
     CHECK(s2a_module_layout_mem(bad, strlen(bad), "huge key", &l, err, sizeof err) == EINVAL);
     snprintf(bad, sizeof bad, "%.*s# PATCH_OFF\t-8000000000000000\n", (int)text_len, text);

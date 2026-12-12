@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-# 门禁手动：要传参数：--deps 预构建 Ryujinx.Common.dll / Spv.Generator.dll 目录（门禁机没有固定的依赖目录）；Varying.Tests.csproj 无参部分已由 tests/vulkan_backend_test.sh 门禁跑
+# 门禁输入：compat/tree/src/Ryujinx.Graphics.Vulkan/ compat/tree/src/Ryujinx.Graphics.Gpu/ compat/tree/src/Ryujinx.Graphics.GAL/ compat/tree/src/Ryujinx.Graphics.Shader/ compat/tree/src/Ryujinx.Common/ compat/tree/src/Spv.Generator/ compat/tree/Directory.Packages.props compat/tree/global.json graphics/vulkan/harness_deps.py
 """Snapshot actual translator inputs, then compile/run offline in an isolated output directory."""
 import argparse, hashlib, json, pathlib, shutil, subprocess
 p=argparse.ArgumentParser()
-p.add_argument('--dotnet', required=True); p.add_argument('--deps', type=pathlib.Path, required=True)
+p.add_argument('--dotnet'); p.add_argument('--deps', type=pathlib.Path)
 group=p.add_mutually_exclusive_group()
 group.add_argument('--late-interface', action='store_true')
 group.add_argument('--vtg-layer', action='store_true')
 group.add_argument('--spirv-layer', action='store_true')
 p.add_argument('--mutation', choices=('omit-input-map','omit-passthrough-map','omit-producer-union','omit-cache-policy','collide-locations','omit-budget','omit-decoder-predicate','omit-gs-map','omit-identity','omit-late-guard','omit-language','omit-language-policy','omit-indexed-domain','omit-vtg-producer','omit-core-layer','rotate-legacy-metal','omit-legacy-route-key'))
-p.add_argument('--out', type=pathlib.Path, required=True); p.add_argument('--source-root', type=pathlib.Path)
-a=p.parse_args(); here=pathlib.Path(__file__).resolve().parent
+p.add_argument('--out', type=pathlib.Path); p.add_argument('--source-root', type=pathlib.Path)
+import sys; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2])); import harness_deps  # noqa: E402,E401  不给依赖 / 输出目录时离线现编、建临时目录
+a=harness_deps.complete(p.parse_args(), 'deps', 'out', 'varying', dotnet_type=str); here=pathlib.Path(__file__).resolve().parent
 repo=(a.source_root or here.parents[3]).resolve(); out=a.out.resolve()
 shader=(repo/'compat/tree/src/Ryujinx.Graphics.Shader').resolve(); deps=a.deps.resolve()
 # Reject before mkdir: otherwise rglob can discover and recursively copy its own output.

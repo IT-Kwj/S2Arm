@@ -443,10 +443,13 @@ public sealed partial class EnvironmentWindow
 
     /// <summary>打开选中这款的出包页：正在出的 / 刚出完的就是这款 → 进度页；别的款在出时打开这款自己的出包页（点开始会排在后面），
     ///   不带到正在出的那款的进度页（玩家反馈：A 在出包时点 B 的出包，进的是 A 的页面）</summary>
-    private void OpenBuild()
+    private void OpenBuild() => OpenBuildPage(showLastResult: true);
+
+    // 右键明确要出包，刚出完也进配置页；上次结果仍可从「查看出包结果」打开。
+    private void OpenBuildPage(bool showLastResult)
     {
         locationsFor = null;   // 出包页每次打开都重读存放位置（剩余空间是当时的）
-        if (packGame?.Id == selectedGame && (packRunning || packState == "succeeded")) { Navigate("progress"); return; }
+        if (packGame?.Id == selectedGame && (packRunning || (showLastResult && packState == "succeeded"))) { Navigate("progress"); return; }
         Navigate("build");
     }
 
@@ -962,7 +965,30 @@ public sealed partial class EnvironmentWindow
             if (!await ChooseDownstreamAsync(game)) { exportRuns.Remove(game.Id); Render(); return; }   // 关掉方案确认页 = 这次不出，也不导出
             game = catalog?.Games.FirstOrDefault(g => g.Id == game.Id) ?? game;
         }
+        // 出 iPhone / iPad 包、这台电脑的 Metal 工具没就绪（#3030）：作业层照样能出，但包里不带着色器库，游戏里一路现编卡顿。
+        //   原先只在出包日志打一行黄，玩家看不到；现在先问：说清缺什么、后果、怎么装，玩家选「仍然出包」才照出
+        if ((exportIos || ExportRunPacking(game.Id)) && MetalHint is not null && !await ConfirmNoMetalAsync()) { exportRuns.Remove(game.Id); Render(); return; }
         StartPack(game);
+    }
+
+    /// <summary>缺 Metal 工具时出 iPhone 包的确认页（同玩家提示口径两个选项）：「返回」/「仍然出包」→ true 才出；怎么装写在正文里（「准备这台电脑」的打开官方页面，装好切回自动重查）</summary>
+    private async Task<bool> ConfirmNoMetalAsync()
+    {
+        var dialog = NewDialog(T("export.nometal.title"), 560);
+        var anyway = false;
+        var body = new StackPanel { Spacing = 14, Margin = new Thickness(28) };
+        body.Children.Add(Label(T("export.nometal.title"), 20));
+        body.Children.Add(new TextBlock { Text = T("export.nometal.body"), FontSize = 14, TextWrapping = TextWrapping.Wrap });
+        var buttons = new WrapPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+        var later = DialogButton(T("export.nometal.later"), true, () => dialog.Close());
+        AutomationId(later, "export.nometal.later");
+        var go = DialogButton(T("export.nometal.anyway"), false, () => { anyway = true; dialog.Close(); });
+        AutomationId(go, "export.nometal.anyway");
+        buttons.Children.Add(later); buttons.Children.Add(go);
+        body.Children.Add(buttons);
+        dialog.Content = body;
+        await dialog.ShowDialog(this);
+        return anyway;
     }
 
     /// <summary>弹确认页、记下选择、重读游戏库；没选（关掉）或记不下 → false（原因写在出包页「移植方案」下）</summary>
@@ -1174,6 +1200,7 @@ public sealed partial class EnvironmentWindow
             {
                 // 收尾第一件事撤作业登记（EndJob 的约定）：下面读结局时再出什么异常，按钮也不会一直灰到重开启动器（#2191）
                 EndJob(front); if (packJob == front) packJob = null;
+                if (!batch) { exportStartSignal?.TrySetResult(false); exportStartSignal = null; }   // 一条事件都没发就收尾 = 没起来（控制口 /build 回 409）
                 if (!exportStepEnded && packGame is not null && !batch)
                 {
                     // 第一步还没结束编排作业就停了：整个作业的结局就是这一款的结局（被拒、已有一个在出、取消、起不来）。
@@ -1193,9 +1220,13 @@ public sealed partial class EnvironmentWindow
         }
     }
 
+    // 控制口 /build 等这次出包作业起来（ControlCommands.ControlExport）：第一条事件 → true；第一步前就收尾 → false
+    private TaskCompletionSource<bool>? exportStartSignal;
+
     /// <summary>编排作业的一条事件（UI 线程）：step 换到这一款、child 喂进度、stepEnded 记这一款的结局</summary>
     private void OnExportEvent(JsonElement e, bool batch)
     {
+        if (!batch) { exportStartSignal?.TrySetResult(true); exportStartSignal = null; }
         ExportStream.Event? ev;
         try { ev = ExportStream.Read(e); }
         catch (LibraryProtocolException error) { if (batch) batchError = error.Message; else packDiagnostics = error.Message; return; }

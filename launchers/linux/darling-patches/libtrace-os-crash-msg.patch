@@ -1,0 +1,55 @@
+diff --git a/libsystem_trace/os_log.c b/libsystem_trace/os_log.c
+index ac8958e..62d9249 100644
+--- a/libsystem_trace/os_log.c
++++ b/libsystem_trace/os_log.c
+@@ -29,6 +29,9 @@
+ #include "libtrace_assert.h"
+ #include <asl.h>
+ #include <os/log.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
+ #import <os/object_private.h>
+ 
+ #ifdef os_log_create
+@@ -159,6 +162,40 @@ _os_log_fault_impl(void *dso, os_log_t log, os_log_type_t type, const char *form
+ 	_os_log_impl(dso, log, type, format, buf, size);
+ }
+ 
++// Crash-message entry points used by Apple's Metal translators (lib/libapplegpu*-nt.dylib in the
++// MetalToolchain asset).  They are bound when the dylib loads, so without them metal-tt cannot load
++// any Apple GPU backend at all ("Symbol not found: __os_crash_msg").  Call site:
++//   char *heap = NULL;
++//   char *msg = _os_log_send_and_compose_impl(enabled, &heap, buf, sizeof buf, dso, log, type, fmt, fbuf, fsize);
++//   _os_crash_msg(heap, msg);   // does not return
++// The composed text goes to the caller's buffer when it fits, otherwise to a heap copy stored in *heap.
++char *
++_os_log_send_and_compose_impl(bool send, char **heap, char *buf, size_t buflen, void *dso, os_log_t log,
++		os_log_type_t type, const char *format, uint8_t *fbuf, uint32_t fsize) {
++	if (heap) *heap = NULL;
++	if (send && log) _os_log_impl(dso, log, type, format, fbuf, fsize);
++	char *text = os_log_decode_buffer(format, fbuf, fsize);
++	if (!text) {
++		if (buf && buflen) { strlcpy(buf, format, buflen); return buf; }
++		return (char *)format;
++	}
++	if (buf && strlen(text) < buflen) {
++		strlcpy(buf, text, buflen);
++		free(text);
++		return buf;
++	}
++	if (heap) *heap = text;
++	return text;
++}
++
++void
++_os_crash_msg(char *heap __unused, const char *message) {
++	const char *text = message ? message : "(no message)";
++	write(STDERR_FILENO, text, strlen(text));
++	write(STDERR_FILENO, "\n", 1);
++	abort();
++}
++
+ #pragma mark Legacy Functions
+ 
+ os_log_t _os_log_create(void *dso __unused, const char *subsystem, const char *category) {

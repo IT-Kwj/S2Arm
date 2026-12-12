@@ -3,6 +3,11 @@ project(s2arm_android LANGUAGES C CXX)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+# 出库可复现：源码树 / 构建目录的绝对路径不进产物（Debug 留着断言，assert 的 __FILE__ 会把路径编进 .so，Build ID 随之变）。
+#   12-08 实测：同一提交在两个目录出库，libs2arm_android.so 只差 backend_vulkan_dirty_dispatch.inc 的绝对路径与随之变的 Build ID。
+#   判据：同一提交在两个不同目录各从零出 w2 包，libs2arm_android.so 逐字节相同。改写器依赖目录在 core-link/Runtime.cmake 另映射。
+get_filename_component(S2A_REPRO_SRC_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+add_compile_options("-ffile-prefix-map=${S2A_REPRO_SRC_ROOT}/=" "-ffile-prefix-map=${CMAKE_BINARY_DIR}/=build/")
 option(S2A_ANDROID_EXPERIMENTAL_TOUCH "Build opt-in touch transport and HID consumer" OFF)
 # 性能构建：APK 仍走 Debug 安装流程（-g/断言/符号），但游戏 native 热点必须优化。
 # 不能只优化探针 target 或 Java；NativeAOT 已是 Release。
@@ -91,7 +96,8 @@ if(ANDROID)
         # 新回放层直接实现 nvn_be_*：没有名字转接头，没有 shim。回放核心与后端源在 LinkSources.cmake 的 nvk 清单里。
         target_sources(s2arm_android PRIVATE ${s2a_frontend_c}
             native/gfx_plat/provider_nvk.c native/direct/profile_compose.c
-            native/nvn/guest_window_crop.c native/nvn/guest_window_crop.S)
+            native/nvn/guest_window_crop.c native/nvn/guest_window_crop.S
+            native/nvn/nvgr_import_guard.c)
         target_compile_definitions(s2arm_android PRIVATE S2A_ANDROID_VK_BACKEND_NVK=1)
         # S2A_ANDROID_VK_BACKEND_NVN_VK 是历史名，代码里的含义是「不是已删除的 d2r 旧引擎」（vk_device.c 的必需特性表），照旧定义。
         target_compile_definitions(s2arm_android PRIVATE S2A_ANDROID_VK_ENGINE=1 S2A_ANDROID_VK_BACKEND_NVN_VK=1)
@@ -648,6 +654,11 @@ else()
     target_compile_options(direct_choice_test PRIVATE -Wall -Wextra -Werror)
     add_test(NAME android_direct_choice
         COMMAND direct_choice_test "${CMAKE_CURRENT_SOURCE_DIR}/native/direct_session.c")
+    # meta.json 的最小字段读取（libraryName / [auto] 审计的 name、driverVersion）：缺失、目录分隔符、过长、超大文件。
+    add_executable(direct_meta_test tests/direct_meta_test.c native/direct_meta.c)
+    target_include_directories(direct_meta_test PRIVATE native)
+    target_compile_options(direct_meta_test PRIVATE -Wall -Wextra -Werror)
+    add_test(NAME android_direct_meta COMMAND direct_meta_test)
     # F4.1：编译诊断只能写私有目录；安装 revision 的逐文件清单/摘要前后不变。
     add_executable(direct_diag_test tests/direct_diag_test.c native/direct/diag.c ../runtime/src/s2a_sha256.c)
     add_executable(direct_program_cache_test tests/direct_program_cache_test.c

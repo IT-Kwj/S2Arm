@@ -24,7 +24,7 @@ enum { PK_KICK_MAX = 64, PK_SCAN_MAX = 200000, PK_QUEUED_MAX = 512, PK_DEPTH = 6
 #define PK_BUDGET_SUB_NS 1500000ull
 static int g_pk_on = -1;
 static int pk_on(void) {
-    if (g_pk_on < 0) g_pk_on = rp_fu_enabled() && nvn_vk_pipe_demand_kick_urgent && rp_shader_peek && rp_exec_cursor && nvn_plat_flag("nvk_fu_peek", 0) != 0;
+    if (g_pk_on < 0) g_pk_on = rp_fu_enabled() && nvn_vk_pipe_demand_kick_urgent && rp_shader_peek && rp_exec_cursor && nvn_plat_flag("nvk_fu_peek", 1) != 0;
     return g_pk_on;
 }
 static struct pk_walk {
@@ -206,7 +206,7 @@ static void pk_draw(struct pk_walk *k, const uint8_t *rec, op_hdr hd) {
     struct rp_vertex_decode dec;   // CPU 解码属性的合成流：同真绘制（cpu_decode_streams），管线键才一致
     if (cpu_decode_streams(S, pg, zs, &dec) == UINT32_MAX) return;
     const nvn_gpu_pipe_desc pd = replay_pipe_desc(S, pg, rt, p2, quads, (int)zattr, zs, &dec, !rp_depth_zero(), cwm, colors, ds_att, 0, 1, rec);
-    if (g_pipe_bad.n || g_pipe_retry.n) {   // 失败表里的 / 还在退避的：真绘制也不交后端，不推（只读，不记挡下）
+    if (rp_pfail_may_hit(&pd)) {   // 失败表里的 / 还在退避的：真绘制也不交后端，不推（只读，不记挡下）
         const rp_pfail_k fk = rp_pfail_key(&pd);
         if (nvn_hm_get(&g_pipe_bad, &fk) || nvn_hm_get(&g_pipe_retry, &fk)) return;
     }

@@ -120,7 +120,7 @@ final class PadFeedback {
         motors = found != null && rumble() ? found : null;
         if (old != null && motors == null) cancel(old);
         boolean motion = chosen != null && sensorsOf(chosen) != null;
-        NativeBridge.configurePadFeedback(motors != null, chosen != null ? chosen.getVendorId() : 0, motion, changed);
+        NativeBridge.configurePadFeedback(motors != null, hasMotor, chosen != null ? chosen.getVendorId() : 0, motion, changed);
         if (changed) Log.i(TAG, "Controller for rumble / six-axis: " + (chosen == null ? "none"
             : chosen.getName() + String.format(java.util.Locale.ROOT, " (%04x:%04x)", chosen.getVendorId(), chosen.getProductId())
               + ", motor " + hasMotor + ", sensors " + motion));

@@ -23,7 +23,6 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 ZSTD_WANT = "1.5.7"
-TOOLCHAIN_DEFAULT = Path.home() / ".local/share/S2Arm/metal/toolchain"
 APPLE_DOWNLOAD = "https://developer.apple.com/download/all/?q=metal%20toolchain"
 
 
@@ -47,8 +46,24 @@ def _item(id: str, name: str, status: str, message: str, *, source: str, code=No
     }
 
 
+_METAL_TOOLCHAIN = None
+
+
+def _metal():
+    """Metal 工具链目录与版本的唯一来源 pack/metal/toolchain.py（作业层在 pack/jobs，它在上一级）：按文件路径加载，
+    同 core._pkg_srcs——Mac 应用照 python -B -I 起作业层，引擎根不在 sys.path 里，不能顶层 from pack.metal import"""
+    global _METAL_TOOLCHAIN
+    if _METAL_TOOLCHAIN is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("s2a_metal_toolchain", Path(__file__).resolve().parents[1] / "metal/toolchain.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _METAL_TOOLCHAIN = mod
+    return _METAL_TOOLCHAIN
+
+
 def _toolchain() -> Path:
-    return Path(os.environ.get("S2A_METAL_TOOLCHAIN") or TOOLCHAIN_DEFAULT)
+    return _metal().default_root()
 
 
 def _darling() -> str | None:
@@ -100,13 +115,12 @@ def _check(request: dict) -> list[dict]:
         blocking=True, detected=darling))
 
     root = _toolchain()
-    metal = root / "bin" / "metal"
-    air = root / "bin" / "air-lld"
-    ready_metal = metal.is_file() and air.is_file()
+    bad = _metal().mismatches(root)
+    ready_metal = not bad
     checks.append(_item(
         "metal", "Apple Metal 工具链",
         "ok" if ready_metal else "missing",
-        f"{root}" if ready_metal else f"{root} 里没有 metal / air-lld；需要下载 Apple Metal Toolchain",
+        f"{root}" if ready_metal else f"{root} 里的 metal / air-lld 不是 MetalToolchain {_metal().VERSION}（{'、'.join(bad)}）；需要重新下载",
         source="S2A_METAL_TOOLCHAIN", code=None if ready_metal else "tool_missing",
         action=None if ready_metal else "在设置里点“下载并安装离线着色器”，自动下载",
         url=None if ready_metal else APPLE_DOWNLOAD,

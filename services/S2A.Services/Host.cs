@@ -760,6 +760,9 @@ namespace S2A.Services
             // 系统数据（如 0100000000000802 Mii 资源、0100000000000823 屏蔽词）：游戏数据的 systemdata/<号>/，按需打开的 RomFS 镜像（同游戏 RomFS）
             string game = configuration?.GameDirectory ?? Environment.GetEnvironmentVariable("S2A_GAME_DATA");
             Ryujinx.HLE.S2AHooks.SystemDataRoot = string.IsNullOrEmpty(game) ? null : Path.Combine(game, "systemdata");
+            // 离线网页小程序（WebPage.cs）：游戏自带的页面在游戏数据的 html/（出包 nx_unpack 解出）
+            WebPage.GameDir = () => game;
+            WebPage.Register();
             // 游戏内存原地视图（游戏地址 = 宿主地址）：AM 传输内存存储不再按大小拷一份托管数组；确定性档要经 det 写回，不给视图（照旧拷贝）
             Ryujinx.HLE.S2AHooks.GuestView = GuestViewOf;
             // IPC 缓冲描述符地址补回第 39 位（macOS 别名区伸到 2^39 之上，native svc_mem.c s2a_ipc_addr39）；宿主没导出（单测）= 原样

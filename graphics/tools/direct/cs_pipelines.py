@@ -47,6 +47,7 @@ REPO = Path(__file__).resolve().parents[3]
 # Windows 出包机（pack/orch/oneclick_win.py）：没有 xcrun，Metal 工具在 S2A_METAL_BIN（Windows 版 Metal Developer Tools 的 bin，metal / metallib / metal-tt.exe，
 #   与直连库同一套安装）；没有 posix_spawn / 进程组 / clonefile，按普通子进程起、超时杀这一个、普通拷贝（12-02：Windows 出的包原先一份随包管线都没有）
 WIN = os.name == 'nt'
+LINUX = sys.platform.startswith('linux')
 
 
 def win_tool(name):
@@ -101,6 +102,44 @@ def lib_functions(b):
     return out
 
 
+
+def single_fn_lib(b, fn):
+    """从整段 metallib 逐字节切出只含 fn 的单函数库 → bytes；库里没有 fn / 模块 sha256 对不上函数表 HASH / 形状不认得 → ValueError。
+    函数表项原样（HASH、名字、类型、版本都不动），只把 OFFT 三个偏移改成 0；公开 / 私有元数据取这个函数那一片，位码模块原样。
+    不经 xcrun metallib：12-09 Xcode 27.1 的 metallib（32023.921.6）重包时把模块里的 producer 串改写成自己的版本（直连库是 32023.850.1 出的），
+      HASH 随之变了，设备拿原库按 HASH 查归档就不命中；校验不过只能退回整段库，而 metal-tt 对整段库里私有元数据偏移非 0 的函数报
+      「cannot find private metadata at offset N」（一款 23 对里只出 2 对）"""
+    if len(b) < 88 or b[:4] != b'MTLB':
+        raise ValueError('不是 metallib')
+    flo, fls, pubo, pubs, prvo, prvs, bco, bcs = struct.unpack_from('<8Q', b, 24)
+    if flo != 88 or bco + bcs != len(b) or not flo + fls <= pubo <= prvo <= bco:
+        raise ValueError('metallib 区段排布不认得')
+    n = struct.unpack_from('<I', b, flo)[0]; p = flo + 4; offs, hit = [], None
+    for _ in range(n):
+        ln = struct.unpack_from('<I', b, p)[0]; q, end = p + 4, p + ln; f = {}
+        while q + 4 <= end:
+            tag = b[q:q + 4]; q += 4
+            if tag == b'ENDT': break
+            tl = struct.unpack_from('<H', b, q)[0]; f[tag] = (q + 2, b[q + 2:q + 2 + tl]); q += 2 + tl
+        if b'OFFT' not in f or b'MDSZ' not in f or b'NAME' not in f:
+            raise ValueError('函数表项缺 NAME / OFFT / MDSZ')
+        o = struct.unpack_from('<3Q', f[b'OFFT'][1]); offs.append(o)
+        if f[b'NAME'][1].rstrip(b'\0').decode('utf-8', 'replace') == fn:
+            hit = (p, ln, f[b'OFFT'][0], o, struct.unpack_from('<Q', f[b'MDSZ'][1])[0], f.get(b'HASH', (0, b''))[1].hex())
+        p = end
+    if not hit:
+        raise ValueError(f'库里没有函数 {fn}')
+    ep, ln, op, (po, qo, mo), sz, h = hit
+    mod = b[bco + mo:bco + mo + sz]
+    if len(mod) != sz or hashlib.sha256(mod).hexdigest() != h:
+        raise ValueError('模块 sha256 与函数表 HASH 不符')
+    nxt = lambda i, at, total: min([o[i] for o in offs if o[i] > at] + [total])   # 这个函数那一片元数据到下一个函数的起点（或区段末尾）为止
+    pub, prv = b[pubo + po:pubo + nxt(0, po, pubs)], b[prvo + qo:prvo + nxt(1, qo, prvs)]
+    entry = bytearray(b[ep:ep + ln]); entry[op - ep:op - ep + 24] = bytes(24)
+    fl = struct.pack('<I', 1) + bytes(entry); gap = b[flo + fls:pubo]   # 函数表后到公开元数据前的扩展头结尾（ENDT），原样
+    o_pub = flo + len(fl) + len(gap); o_prv = o_pub + len(pub); o_bc = o_prv + len(prv); total = o_bc + len(mod)
+    return b[:16] + struct.pack('<Q', total) + struct.pack('<8Q', flo, len(fl), o_pub, len(pub), o_prv, len(prv), o_bc, len(mod)) + fl + gap + pub + prv + mod
+
 def tt_command(plat):
     sdk = 'iphoneos' if plat == 'ios' else 'macosx'
     if os.environ.get('S2A_METAL_TT'):
@@ -146,8 +185,29 @@ def run_tool(argv):
     return subprocess.run(argv, capture_output=True, close_fds=False)
 
 
+# 工具级失败：metal-tt 不认这个目标（系统大版本 / 架构），和哪支函数无关（12-12 Windows 出包机实测：Metal 32023.850 对 iOS 27 当场报
+#   「Architectures not supported for deployment target 'iOS 27.0': 'applegpu_g18p'」）。原先照旧逐支起 metal-tt、支支同样失败，一款中型游戏白跑 26–45 分钟、什么都不出。
+#   撞上一次就置 TOOL_STOP，之后的 run_tt 不再起进程、直接按同一原因返回；按函数的普通失败（编不过、超时）照旧逐支处理
+TOOL_LEVEL = ('not supported for deployment target', 'Unsupported deployment target')
+TOOL_STOP = threading.Event(); TOOL_WHY = []
+
+
+def tool_level(text):
+    return any(s in text for s in TOOL_LEVEL)
+
+
 def run_tt(argv, env, log):
-    """跑一次 metal-tt（新会话 = 新进程组，posix_spawn 起、输出直接写 log）；600 秒超时整组杀。→ (退出码, 输出)"""
+    """跑一次 metal-tt（新会话 = 新进程组，posix_spawn 起、输出直接写 log）；600 秒超时整组杀。→ (退出码, 输出)
+    工具级失败（TOOL_LEVEL）撞上过就不再起进程，回 (1, 那句原话)"""
+    if TOOL_STOP.is_set():
+        return 1, TOOL_WHY[0] if TOOL_WHY else 'metal-tt 不认这个目标'
+    rc, text = _run_tt(argv, env, log)
+    if rc and tool_level(text) and not TOOL_STOP.is_set():
+        TOOL_WHY.append((text.strip().splitlines() or [''])[-1][:200]); TOOL_STOP.set()
+    return rc, text
+
+
+def _run_tt(argv, env, log):
     if WIN:   # Windows：普通子进程，超时杀它（metal-tt.exe 自己起的 applegpu-nt / air-nt 随它退出）
         with open(log, 'wb') as f:
             try:
@@ -159,8 +219,14 @@ def run_tt(argv, env, log):
             text += f'\ncs_pipelines: metal-tt ran past {TT_TIMEOUT} s, killed'; log.write_text(text)
         return rc, text
     fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    proc = None
     try:
-        pid = os.posix_spawnp(argv[0], argv, env, setsid=True, file_actions=[(os.POSIX_SPAWN_DUP2, fd, 1), (os.POSIX_SPAWN_DUP2, fd, 2)])
+        if LINUX:   # Linux 随包 Python（python-build-standalone，按旧 glibc 编）的 posix_spawn 不带 setsid（NotImplementedError）；CPython 在 Linux 上
+            #   subprocess 走 vfork + exec，同样不复制父进程。新会话同 setsid，超时照旧整组杀
+            proc = subprocess.Popen(argv, env=env, stdout=fd, stderr=fd, start_new_session=True)
+            pid = proc.pid
+        else:
+            pid = os.posix_spawnp(argv[0], argv, env, setsid=True, file_actions=[(os.POSIX_SPAWN_DUP2, fd, 1), (os.POSIX_SPAWN_DUP2, fd, 2)])
     finally:
         os.close(fd)
     late = []
@@ -172,10 +238,9 @@ def run_tt(argv, env, log):
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     tm = threading.Timer(TT_TIMEOUT, kill); tm.daemon = True; tm.start()
     try:
-        st = os.waitpid(pid, 0)[1]
+        rc = proc.wait() if proc else os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
     finally:
         tm.cancel()
-    rc = os.waitstatus_to_exitcode(st)
     text = log.read_bytes().decode('utf-8', 'replace')
     if late:
         text += f'\ncs_pipelines: metal-tt ran past {TT_TIMEOUT} s, process group killed'; rc = 124
@@ -239,7 +304,6 @@ def main():
             else:
                 if sh not in segs: segs[sh] = work / f'{sh}.metallib'; segs[sh].write_bytes(data)
                 jobs.append((k, 's' + sh, fn, None))
-        sdk = 'iphoneos' if a.plat == 'ios' else 'macosx'
         tv = ['-arch'] * (2 * len(archs)); tv[1::2] = archs
         flag = f'-{a.plat}-version-min'
         stat, mu = {'hit': 0, 'built': 0, 'whole': 0, 'fail': []}, threading.Lock()
@@ -249,18 +313,16 @@ def main():
                 if k == 'fail': stat[k].append(v)
                 else: stat[k] += 1
 
-        def single(fn, h, mod):
-            """单函数库：模块原样存成 .air、metallib 包一下，核包出来的函数表里同名函数 HASH 不变；不成返回 None"""
-            air, ml = work / f'{h}.air', work / f'{h}.metallib'
+        def single(k, fn, h):
+            """单函数库：从库段逐字节切出（single_fn_lib，不经 metallib 重包），核切出的函数表里同名函数 HASH 不变；不成返回 None"""
+            ml = work / f'{h}.metallib'
             if ml.is_file(): return ml
-            tmp = work / f'{h}.{threading.get_ident()}.metallib'
-            air.write_bytes(mod)
-            p = run_tool(sdk_tool(sdk, 'metallib') + [str(air), '-o', str(tmp)])
             try:
-                if p.returncode or lib_functions(tmp.read_bytes()).get(fn, ('',))[0] != h: return None
-            except (OSError, ValueError, struct.error):
+                b = single_fn_lib(lib.read(int(k, 16), 0), fn)
+                if lib_functions(b).get(fn, ('',))[0] != h: return None
+            except (ValueError, struct.error):
                 return None
-            os.replace(tmp, ml); return ml
+            tmp = work / f'{h}.{threading.get_ident()}.metallib'; tmp.write_bytes(b); os.replace(tmp, ml); return ml
 
         def one(job):
             k, ident, fn, mod = job
@@ -269,7 +331,7 @@ def main():
             cf = a.cache / ck[:2] / f'{ck}.e' if a.cache else None
             if cf and cf.is_file() and cf.stat().st_size:
                 clone(cf, dst); os.utime(cf); note('hit', 1); return
-            libf = single(fn, ident[1:], mod) if mod else None
+            libf = single(k, fn, ident[1:]) if mod else None
             if not libf:   # 取不出单函数模块：按整段出（照样命中，归档背整段）
                 sh = hashlib.sha256(lib.read(int(k, 16), 0)).hexdigest()
                 with mu:
@@ -300,7 +362,9 @@ def main():
     files = [a.out / f'{ckey(k)}.metalarchive' for k in keys]
     size = sum(p.stat().st_size for p in files if p.is_file())
     ok = len(keys) - len(stat['fail'])
-    for k, rc, why in stat['fail'][:8]:
+    if TOOL_STOP.is_set():   # 工具级：只报一句，不逐支列
+        print(f'【黄】计算管线这一步停了：这台的 Metal 工具出不了 {a.plat} {a.os}.0 这个目标（{TOOL_WHY[0] if TOOL_WHY else "?"}），其余 {len(stat["fail"]) - 1} 支没再试', file=sys.stderr)
+    for k, rc, why in ([] if TOOL_STOP.is_set() else stat['fail'][:8]):
         print(f'【黄】计算管线 {k} 没编成（metal-tt 退出 {rc}）：{why}', file=sys.stderr)
     print(f'计算管线归档：计算着色器 {len(keys)} 支（表里有、库里缺 {nolib} 支不算），出 {ok} 支（缓存命中 {stat["hit"]}、现编 {stat["built"]}，其中按整段库出 {stat["whole"]}）、'
           f'失败 {len(stat["fail"])} 支；{a.plat} {a.os}.0 × {len(archs)} 个架构（{" ".join(archs)}）；共 {size} 字节，每支 {size // ok if ok else 0} 字节')

@@ -679,6 +679,30 @@ static FakeController *fake_controller(FakePad *pad) { FakeController *c = [Fake
 @end
 @implementation FakeProSensor
 @end
+static void test_preferred_bluetooth_pro_input(void) {
+    s2a_hid_pad pads[] = {
+        {.name = "Pro Controller", .prefer_raw = 1},
+        {.name = "Other Controller"},
+    };
+    s2a_pro_cal left, right;
+    s2a_hpp_cal_default(&left);
+    s2a_hpp_cal_default(&right);
+    uint8_t report[12] = {0x30, 0, 0, 0x08, 0, 0x02};
+    int16_t axes[4];
+    expect(s2a_hpp_pro_parse(report, sizeof report, &left, &right, &pads[0].buttons, axes), "Pro 0x30 fixture parses");
+    const s2a_hid_pad *raw = s2a_mac_hid_preferred(pads, 2, "Pro Controller");
+    expect(raw && raw->buttons == (S2A_HPB_EAST | S2A_HPB_UP), "active Pro HID supplies A and Up despite a system listing");
+    report[3] = report[5] = 0;
+    expect(s2a_hpp_pro_parse(report, sizeof report, &left, &right, &pads[0].buttons, axes) && !raw->buttons, "Pro HID supplies release");
+    expect(!s2a_mac_hid_preferred(pads, 2, "Other Controller"), "unaffected controller keeps system input");
+    pads[0].prefer_raw = 0;
+    expect(!s2a_mac_hid_preferred(pads, 2, "Pro Controller"), "inactive Pro HID yields to system input");
+    pads[0].prefer_raw = 1;
+    strlcpy(pads[1].name, "Pro Controller", sizeof pads[1].name);
+    expect(!s2a_mac_hid_preferred(pads, 2, "Pro Controller"), "ambiguous Pro HID name yields to system input");
+    puts("Mac Bluetooth Pro HID: 6/6 checks passed");
+}
+
 static void test_pro_sensor_control(void) {
     FakePad *pad = [FakePad new]; FakeController *c = fake_controller(pad);
     FakeProSensor *m = [FakeProSensor new]; m.sensorsRequireManualActivation = YES; m.hasRotationRate = YES; c.motion = m;
@@ -2121,6 +2145,7 @@ int main(int argc, const char **argv) {
         if (argc == 2 && !strcmp(argv[1], "--guide-preview")) { guide_preview = YES; s2a_front_run(NULL); return 0; }
         test_shared_input_config();
         test_active_pad();
+        test_preferred_bluetooth_pro_input();
         test_pro_sensor_control();
         test_multi_pro_hid_motion_routing();
         test_pad_slots();

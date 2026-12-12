@@ -1,4 +1,10 @@
 // 时钟与熵源。游戏能读到的系统计数器（mrs cntpct 门、svc GetSystemTick）都经 guest_ns；新架构不做时间倍率 / 确定时钟（旧库测试专用，删）。
+// glibc 2.34 之前 RTLD_DEFAULT（<dlfcn.h>）只在 _GNU_SOURCE 下声明；本文件 dlsym(RTLD_DEFAULT, …) 与
+//   pthread_setname_np 都属 GNU 扩展，安卓 bionic / macOS 无 _GNU_SOURCE 也声明。放在第一个 include 之前：glibc 的 features.h
+//   只在首次展开前读它。宿主编译入口（android/core-link 的 test_audit.py 等）不必各自加 -D_GNU_SOURCE。
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <pthread.h>
 #include <dlfcn.h>
 #include "native.h"

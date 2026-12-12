@@ -80,6 +80,10 @@
       "type": "boolean",
       "description": "Player chose to continue after the disk-space preflight blocked this build: do not block, emit a warning diagnostic."
     },
+    "withoutShaders": {
+      "type": "boolean",
+      "description": "Player explicitly chose to build without the offline shader library when the shader toolchain is missing (Linux: Darling + Apple Metal Toolchain): without it the build stops at the start and names what to install."
+    },
     "followUp": {
       "type": "boolean",
       "description": "ipa: another platform of the same game is exported right after this job in the same run; keep the shared unpack (skip prune_build) so it does not unpack again. The job layer decides what to keep, the launcher only says more is coming."
@@ -130,6 +134,26 @@
       "if": {
         "required": [
           "spaceOverride"
+        ]
+      },
+      "then": {
+        "properties": {
+          "operation": {
+            "enum": [
+              "build",
+              "ipa"
+            ]
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "withoutShaders"
         ]
       },
       "then": {

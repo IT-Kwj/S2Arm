@@ -39,7 +39,7 @@ struct rp_target rp_R;
 
 static uint64_t g_vt;   // 虚拟钟（纳秒）：只有「干活」替身推进它，回放实现自己不许动
 static int g_tm;        // 1 = 打开 debug.s2a.nvk_exec_tm（第二遍运行）；rp_exec.c 在第一次回放时读一次
-static int g_hitch = 1; // 1 = 打开 debug.s2a.nvk_hitch_log（长帧日志 / 逐帧分项账）；rp_exec.c 在第一次累加时读一次
+static int g_hitch = 1; // 1 = 打开 debug.s2a.nvk_hitch_log（长帧日志 / 逐帧分项账）；rp_exec.c 只在提交 / 上屏边界（rp_perf_refresh）读开关，run_frame 开头照生产补这一次
 uint64_t s2a_rp_test_clock_ns(void) { return g_vt; }   // 供 rp_exec.c 的 now_ns（见文件头）
 
 // ---------- 平台 / 未接 / 后端 / 回放核心其余文件的替身 ----------
@@ -177,6 +177,7 @@ static void put_end(uint8_t *b) { put_hdr(b, OP_END, 8); }
 
 // 回放一次命令列表，取走本帧的帧级账（与 rp_present 取账同一个入口），返回回放耗时（纳秒）。
 static uint64_t run_frame(const uint8_t *list, uint64_t *draws, uint64_t *subs) {
+    rp_perf_refresh();   // 生产在上屏 / 提交边界发布诊断与长帧开关（rp_present、nvn_be_sub_begin），热路径只读已发布的掩码；这里直接回放列表，没走那两个边界
     nvn_be_exec(list);
     uint64_t exec_ns = 0, dr = 0, sb = 0;
     rp_frame_take(&exec_ns, &dr, &sb);

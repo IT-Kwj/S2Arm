@@ -60,8 +60,8 @@ enum { CAPS_OR = NVN_GPU_CAP_HOST_IMPORT | NVN_GPU_CAP_GPU_VA | NVN_GPU_CAP_TILE
        | NVN_GPU_CAP_TEX_BC | NVN_GPU_CAP_TEX_ASTC | NVN_GPU_CAP_GPU_DURATION | NVN_GPU_CAP_GPU_TIME_HOST | NVN_GPU_CAP_SHOWN_TIME
        | NVN_GPU_CAP_DYN_DEPTH_STENCIL | NVN_GPU_CAP_DYN_RASTER | NVN_GPU_CAP_BLIT_SCALED | NVN_GPU_CAP_GPU_DESWIZZLE | NVN_GPU_CAP_BLIT_DEPTH_STENCIL
        | NVN_GPU_CAP_NO_ATTACH_PASS | NVN_GPU_CAP_REPORT_TIMESTAMP | NVN_GPU_CAP_STORAGE_SRGB_ALIAS | NVN_GPU_CAP_DRAW_TEX | NVN_GPU_CAP_BC1_SNAPSHOT
-       | NVN_GPU_CAP_XFB_DRAW | NVN_GPU_CAP_REPORT_TS_DEVICE };
-_Static_assert(CAPS_OR == (1u << 28) - 1, "能力位应为连续且不重叠的 28 位");
+       | NVN_GPU_CAP_XFB_DRAW | NVN_GPU_CAP_REPORT_TS_DEVICE | NVN_GPU_CAP_INDEX_UINT8 };
+_Static_assert(CAPS_OR == (1u << 29) - 1, "能力位应为连续且不重叠的 29 位");
 _Static_assert(NVN_GPU_CAP_REPORT_TS_DEVICE == (1u << 27), "REPORT_TS_DEVICE 规范位是第 27 位（第 26 位是 XFB_DRAW）");
 // v31 新增值钉死（两端共用的规范值；S2Harmony 反向对齐时以这里为准）
 _Static_assert(NVN_GPU_FMT_BLIT == (1u << 12), "FMT_BLIT 规范位是第 12 位（第 11 位是 CLEAR_FOLD）");
@@ -106,7 +106,7 @@ SIG(nvn_gpu_arena_fill_wait, uint64_t (*)(uint64_t));
 SIG(nvn_gpu_arena_fill_take, int (*)(uint64_t));
 SIG(nvn_gpu_tex_create, nvn_gpu_rc (*)(const nvn_gpu_tex_desc *, nvn_gpu_tex *, nvn_gpu_err *));
 SIG(nvn_gpu_tex_info_get, void (*)(nvn_gpu_tex, nvn_gpu_tex_info *));
-SIG(nvn_gpu_tex_bc1_snapshot, int (*)(nvn_gpu_cmd, nvn_gpu_tex, const void *, uint64_t, uint64_t, nvn_gpu_tex *));
+SIG(nvn_gpu_tex_bc1_snapshot, int (*)(nvn_gpu_cmd, nvn_gpu_tex, const void *, uint64_t, uint64_t, nvn_gpu_tex *, uint64_t *));
 SIG(nvn_gpu_tex_bc1_unwrap, int (*)(nvn_gpu_cmd, nvn_gpu_tex, nvn_gpu_tex *));
 SIG(nvn_gpu_cmd_record_ok, int (*)(nvn_gpu_cmd));
 SIG(nvn_gpu_tex_copy_storage, int (*)(nvn_gpu_cmd, nvn_gpu_tex, nvn_gpu_tex));
@@ -159,6 +159,7 @@ SIG(nvn_gpu_copy_buf_tex, void (*)(nvn_gpu_cmd, nvn_gpu_buf, uint64_t, uint64_t,
 SIG(nvn_gpu_copy_tex_buf, void (*)(nvn_gpu_cmd, nvn_gpu_tex, uint32_t, uint32_t, const NVNcopyRegion *, nvn_gpu_buf, uint64_t, uint64_t, uint64_t));
 SIG(nvn_gpu_copy_tex, void (*)(nvn_gpu_cmd, nvn_gpu_tex, uint32_t, uint32_t, const NVNcopyRegion *, nvn_gpu_tex, uint32_t, uint32_t, const NVNcopyRegion *));
 SIG(nvn_gpu_blit, void (*)(nvn_gpu_cmd, nvn_gpu_view, const NVNcopyRegion *, nvn_gpu_view, const NVNcopyRegion *, int));
+SIG(nvn_gpu_blit_msaa_color, int (*)(nvn_gpu_cmd, nvn_gpu_view, const NVNcopyRegion *, nvn_gpu_view, const NVNcopyRegion *));
 SIG(nvn_gpu_cmd_keep_clear_view, int (*)(nvn_gpu_cmd, nvn_gpu_view));
 SIG(nvn_gpu_clear_kept_view, void (*)(nvn_gpu_cmd, nvn_gpu_view, const float *, const uint32_t *, int));
 SIG(nvn_gpu_clear_kept_batch, void (*)(nvn_gpu_cmd, const nvn_gpu_kept_clear *, unsigned));
@@ -188,6 +189,8 @@ SIG(nvn_gpu_drawable_acquire, nvn_gpu_rc (*)(nvn_gpu_surface, uint64_t, void *, 
 SIG(nvn_gpu_drawable_release, void (*)(nvn_gpu_surface, const nvn_gpu_drawable *));
 SIG(nvn_gpu_present, nvn_gpu_rc (*)(nvn_gpu_surface, const nvn_gpu_drawable *, const nvn_gpu_present_desc *, uint64_t, nvn_gpu_presented_fn, void *, nvn_gpu_err *));
 SIG(nvn_gpu_stats, void (*)(nvn_gpu_stat_fn, void *, int));
+SIG(nvn_gpu_tensor_domain, void (*)(nvn_gpu_cmd, nvn_gpu_view, const int32_t[4], nvn_gpu_view, int));
+SIG(nvn_gpu_easu, void (*)(nvn_gpu_cmd, nvn_gpu_view, const int32_t[4], nvn_gpu_view));
 // 平台节拍接口 nvn_vsync.h（定稿 #9，不属 nvn_gpu_*）
 SIG(nvn_vsync_start, int (*)(uint32_t, nvn_vsync_fn, void *, char *, size_t));
 SIG(nvn_vsync_stop, void (*)(void));

@@ -193,6 +193,19 @@ public final class BootContractTest {
         check(game.contentRoot.startsWith("sha256-"), "content root");
         check(game.modules.size() == 1 && game.modules.get(0).name.equals("main"), "module list");
         check(game.rewriteAbi.equals(BootContract.REWRITE_ABI), "rewrite ABI");
+        {   // #2862：改写器每个兜底点 / 远跳各写一行 # TRAP / # FAR（键重复、多列），是表行不是表头，不能按重复声明拒；单值表头重复仍拒
+            String rows = "# TARGET\tandroid\n# REWRITE_ABI\t" + BootContract.REWRITE_ABI + "\n# TRAP_SITES\t2\n"
+                + "# TRAP\t0x100\tx18\t3\t0xd503201f\n# TRAP\t0x104\tx18\t4\t0xd503201f\n# FAR_JUMPS\t1\n# FAR\t0x200\t-0x20000\tE\n";
+            java.util.Map<String, String> h = BootContract.fixupHeaders(rows, "rows");
+            check("android".equals(h.get("TARGET")) && "2".equals(h.get("TRAP_SITES")) && !h.containsKey("TRAP") && !h.containsKey("FAR"),
+                  "repeated TRAP / FAR rows are skipped, single-value headers kept");
+            try {
+                BootContract.fixupHeaders(rows + "# TARGET\tandroid\n", "dup");
+                check(false, "duplicate single-value header still rejected");
+            } catch (BootContract.BadGame e) {
+                check(e.getMessage().contains("declares # TARGET twice"), "duplicate single-value header message: " + e.getMessage());
+            }
+        }
         check(game.packedByVersion == null && game.packedByBuild == null, "artifact without packed_by_*: pack version not recorded");
         {   // 出包版本（12-03）：artifact 记了就读出来；不参与校验，非字符串当没记
             File packedRoot = valid();

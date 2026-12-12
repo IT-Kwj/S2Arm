@@ -101,11 +101,17 @@ class ShaderPackStageTest(unittest.TestCase):
         profile = out / 'vulkan' / 'generic' / key
         profile.mkdir(parents=True)
         (profile / 'profile.json').write_text(json.dumps({'schema': 's2a-vulkan-profile-v2'}))
-        (profile / 'shcache' / TITLE.lower()).mkdir(parents=True)
-        (profile / 'shcache' / TITLE.lower() / '0001.vkpb').write_bytes(payload)
+        cache = profile / 'shcache' / TITLE.lower() / '0001.vkpb'
+        cache.parent.mkdir(parents=True)
+        cache.write_bytes(payload)
         expected = bake_shaders.package_content_root(str(self.pack))
+        files = []
+        for path in (profile / 'profile.json', cache):
+            data = path.read_bytes()
+            files.append({'path': path.relative_to(profile).as_posix(),
+                          'bytes': len(data), 'sha256': sha256(data)})
         (profile / 'manifest.json').write_text(json.dumps(
-            {'schema': 's2a-vulkan-pack-v1', 'contentRoot': expected, 'profile': key}))
+            {'schema': 's2a-vulkan-pack-v1', 'contentRoot': expected, 'profile': key, 'files': files}))
         return out
 
     def make_apk(self, game_dir, out=None):
@@ -247,6 +253,92 @@ class ShaderPackStageTest(unittest.TestCase):
                                     str(self.pack), str(bad)],
                                    capture_output=True, text=True)
         self.assertNotEqual(completed.returncode, 0)
+
+    def snapshot(self, root):
+        return {path.relative_to(root).as_posix(): path.read_bytes() if path.is_file() else None
+                for path in root.rglob('*')}
+
+    def attach(self, resources, shader_pack):
+        return subprocess.run([sys.executable, str(TOOLS / 'attach_shaders.py'),
+                               str(resources), str(shader_pack)], capture_output=True, text=True)
+
+    def test_attach_leaves_package_untouched_for_bad_shader_files(self):
+        for fault in ('missing', 'corrupt', 'unlisted'):   # unlisted：包里多出清单没列的文件（复审补）
+            with self.subTest(fault=fault):
+                _, _, resources = self.run_recipe(tag=f'-{fault}')
+                payload = b'program-record-v1'
+                shader_pack = self.bake_pack(self.base / f'bake-{fault}', payload)
+                cache = next(shader_pack.rglob('*.vkpb'))
+                extra = cache.with_name('extra.vkpb')
+                if fault == 'missing':
+                    cache.unlink()
+                elif fault == 'corrupt':
+                    cache.write_bytes(b'X' + payload[1:])
+                else:
+                    extra.write_bytes(payload)
+                before = self.snapshot(resources)
+
+                completed = self.attach(resources, shader_pack)
+
+                self.assertEqual(self.snapshot(resources), before)
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertIn((extra if fault == 'unlisted' else cache).name, completed.stderr)
+                extra.unlink(missing_ok=True)
+                cache.write_bytes(payload)
+                completed = self.attach(resources, shader_pack)
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+
+    def test_attach_leaves_package_untouched_for_bad_build_artifact(self):
+        shader_pack = self.bake_pack(self.base / 'bake-out')
+        for fault in ('missing', 'corrupt'):
+            with self.subTest(fault=fault):
+                _, _, resources = self.run_recipe(tag=f'-{fault}')
+                artifact = resources / 'game-build-artifact.json'
+                if fault == 'missing':
+                    artifact.unlink()
+                else:
+                    artifact.write_bytes(b'{')
+                before = self.snapshot(resources)
+
+                completed = self.attach(resources, shader_pack)
+
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertEqual(self.snapshot(resources), before)
+
+    def test_attach_preserves_successful_package_bytes(self):
+        _, _, resources = self.run_recipe()
+        shader_pack = self.bake_pack(self.base / 'bake-out')
+        expected = self.snapshot(resources)
+        profile = f'vulkan/generic/{PROFILE_KEY}'
+        payloads = [f'{profile}/manifest.json', f'{profile}/profile.json',
+                    f'{profile}/shcache/{TITLE.lower()}/0001.vkpb']
+        index = expected['index.tsv']
+        for relative in payloads:
+            path = 'shaders/' + relative
+            data = (shader_pack / relative).read_bytes()
+            expected[path] = data
+            for parent in Path(path).parents:
+                if parent.parts:
+                    expected[parent.as_posix()] = None
+            index += f'{path}\t{len(data)}\t{sha256(data)}\n'.encode()
+        expected['index.tsv'] = index
+        rows = index.splitlines()
+        index_sha = sha256(index)
+        total = sum(int(row.split(b'\t')[1]) for row in rows)
+        manifest = json.loads(expected['manifest.json'])
+        manifest.update(files=len(rows), total=total, index_sha256=index_sha)
+        expected['manifest.json'] = (json.dumps(manifest, indent=1) + '\n').encode()
+        artifact = json.loads(expected['game-build-artifact.json'])
+        artifact.update(contentRoot='sha256-' + index_sha,
+                        package={'manifest': 'manifest.json', 'indexSha256': index_sha,
+                                 'files': len(rows), 'bytes': total})
+        expected['game-build-artifact.json'] = (json.dumps(artifact, ensure_ascii=False, indent=1)
+                                                + '\n').encode()
+
+        completed = self.attach(resources, shader_pack)
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(self.snapshot(resources), expected)
 
     def test_target_recipe_declares_the_stage_and_its_contacts(self):
         """配方声明与真实接点不脱节：stage 在 rewrite 与 bundle.s2arm 之间，

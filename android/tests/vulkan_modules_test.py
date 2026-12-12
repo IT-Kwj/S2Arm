@@ -82,6 +82,29 @@ class Selection(unittest.TestCase):
             self.assertTrue((staging / 'subsdk0.patched.bin').is_file())
             self.assertTrue((staging / 'subsdk1.patched.bin').is_file())
 
+    def test_shader_pair_tables_are_packed_without_metal_or_warm(self):
+        # #2879：直连 Vulkan 收包从 shaders/direct/ 收 b-<链>-vk/ 离线库与 shader_pairs.tsv / pso_manifest.tsv；
+        #   Metal 库（b-<链>-mtl）、旧 warm-vk/、别的文件不进安卓包
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(make_pack.synthetic_root(temp)); staging = Path(temp) / 'work/modules'
+            libs = root / 'shaders/direct'
+            for d in ('b-abc-vk', 'b-abc-mtl', 'warm-vk'):
+                (libs / d).mkdir(parents=True)
+            for f in ('shader_pairs.tsv', 'pso_manifest.tsv', 'notes.txt'):
+                (libs / f).write_text('x\n')
+            def rewrite(exefs, out):
+                Path(out).mkdir(parents=True)
+                for module in ['main', 'sdk', 'subsdk0', 'subsdk1']:
+                    (Path(out) / (module + '.patched.bin')).write_bytes(b'fixture')
+            with patch.object(make_pack, 'rewrite', side_effect=rewrite), \
+                 patch.object(make_pack, 'stage_system_data', return_value=None), \
+                 patch('vulkan_modules.replaced_modules', return_value=[]), \
+                 patch.dict('os.environ', {'S2A_ANDROID_SKIP_APPLE_ARTIFACTS': '1'}):
+                got = sorted(k for k, _ in make_pack.entries_from_root(str(root), str(staging), direct_vulkan=True)
+                             if k.startswith('shaders/direct/'))
+            self.assertEqual(got, ['shaders/direct/b-abc-vk', 'shaders/direct/pso_manifest.tsv',
+                                   'shaders/direct/shader_pairs.tsv'])
+
 
 if __name__ == "__main__":
     unittest.main()

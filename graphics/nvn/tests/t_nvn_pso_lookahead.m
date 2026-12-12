@@ -8,7 +8,9 @@
 //   ⑤（审计 #1565 P1-101）往前看解析后面换画布的贴图只取格式 / 采样数：图像对象（IMAGE）落在没写权限的共享贴图上时，前瞻不升级（升级经 blit() 结束手头开着的渲染遍，
 //   并把升级拷贝提前到这一遍剩下的绘制之前），后面那条管线照样按 RGBA8 踢出；真正解析这个对象时才升级一次。
 //   反证（11-05 手工）：去掉 tex_mtl_ 里 g_tex_peek 那一行早返 → ⑤ 前两项红（前瞻里升级 +1、对象已登记）
-#include "../gfx/nvn/nvn_mtl.m"
+//   ⑥（12-08）往前看重放绑程序只用已加载的程序：没加载的不解析（不在提交线程上加载、现编）、不为它新建合成槽；已加载的照样往前踢。
+//   反证：bind_stages 去掉 g_la_bind 分支（前瞻也走 prog_get）→ ⑥ 前两项红
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned failures, checks;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FAIL setup %s:%d: %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)
@@ -21,8 +23,12 @@ static NSString *const source = @"#include <metal_stdlib>\nusing namespace metal
 "fragment float4 fa(F0 i [[stage_in]]) { return i.a; }\n"
 "fragment float4 fb(F0 i [[stage_in]]) { return i.a.wzyx * 0.5; }\n";
 
+// 管线缓存 g_pso 的键是着色器对象地址（生产里着色器对象常驻，预热放库也留骨架）。用例里的局部着色器出作用域就被释放，
+//   后建的着色器可能分到同一地址、撞上旧管线键（macOS 27.2.1 上 ⑥ 的 7777 落在 ③ 的 3333 原址，前瞻判「已有管线」不踢，12-11）：
+//   夹具按生产口径留住本局建的每个着色器
+static NSMutableArray *g_keep_sh;
 static NvShader *shader(id<MTLLibrary> lib, NSString *fn, const char *key, int stage) {
-    NvShader *s = [NvShader new]; s->stage = stage; s->fn = [lib newFunctionWithName:fn]; REQUIRE(s->fn); strlcpy(s->key, key, sizeof s->key);
+    NvShader *s = [NvShader new]; if (!g_keep_sh) g_keep_sh = [NSMutableArray new]; [g_keep_sh addObject:s]; s->stage = stage; s->fn = [lib newFunctionWithName:fn]; REQUIRE(s->fn); strlcpy(s->key, key, sizeof s->key);
     s->rf.has_user = stage == 0 ? 1 : 2; if (stage == 0) s->rf.user_out = 1u; else s->rf.user_in = 1u;
     return s;
 }
@@ -115,6 +121,31 @@ int main(void) {
             VERIFY(t1m && (t1m.usage & MTLTextureUsageShaderWrite) && g_pfv_upgrades == up0 + 1, "⑤ 真正解析图像对象时才升级（写权限 %d，升级 +%llu，期望 1）",
                    t1m ? !!(t1m.usage & MTLTextureUsageShaderWrite) : -1, (unsigned long long)(g_pfv_upgrades - up0));
             uint64_t f = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f, 10000000000ull)); REQUIRE(!mtl_last_commit_error());
+            pthread_mutex_lock(&g_pp_mu); for (int i = 0; i < PSO_PEND_MAX; i++) g_pp[i].used = 0; pthread_mutex_unlock(&g_pp_mu);
+        }
+
+        {   // ⑥ 前瞻重放绑程序：没加载的程序不解析（不在提交线程上加载 / 现编）、不为它新建合成槽；已加载的照样往前踢
+            static uint8_t zc[0x880]; static prog_t gu; memset(&gu, 0, sizeof gu); gu.magic = MAGIC('P', 'R', 'O', 'G'); gu.nstage = 1; gu.sd[0].control = zc; gu.serial = 0x7700dead01ull;
+            NvProg *pv = [NvProg new]; pv->sh[0] = vs; pv->smask = 1; static prog_t gv; memset(&gv, 0, sizeof gv); gv.magic = MAGIC('P', 'R', 'O', 'G'); gv.serial = 0x7700dead02ull; serial_put(gv.serial, pv);
+            NvShader *fl = shader(lib, @"fb", "7777777777777777_b", 1); NvProg *pl = [NvProg new]; pl->sh[0] = vs; pl->sh[1] = fl;
+            static prog_t gl; memset(&gl, 0, sizeof gl); gl.magic = MAGIC('P', 'R', 'O', 'G'); gl.serial = 0x7700dead03ull; serial_put(gl.serial, pl);
+            static uint8_t c6[512]; size_t o6 = 0;
+            #define PUT_BIND(pp, stg) do { op_hdr hb = {OP_BIND_PROGRAM, (uint32_t)(sizeof hb + sizeof(p_bind_program_id))}; p_bind_program_id bi = {(pp), (pp)->serial, (stg), 0}; \
+                memcpy(c6 + o6, &hb, sizeof hb); memcpy(c6 + o6 + sizeof hb, &bi, sizeof bi); o6 += hb.size; } while (0)
+            PUT_BIND(&gu, 0x1f); memcpy(c6 + o6, &h, sizeof h); o6 += h.size;                          // 绑没加载的整程序 → 画
+            PUT_BIND(&gv, 0x1); PUT_BIND(&gu, 0x2); memcpy(c6 + o6, &h, sizeof h); o6 += h.size;     // 按阶段绑：顶点已加载、片元没加载 → 要合成 → 画
+            PUT_BIND(&gl, 0x1f); memcpy(c6 + o6, &h, sizeof h); o6 += h.size;                          // 绑已加载的整程序 → 画
+            #undef PUT_BIND
+            REQUIRE(o6 + sizeof end <= sizeof c6); memcpy(c6 + o6, &end, sizeof end);
+            NvShader *f6 = shader(lib, @"fa", "8888888888888888_b", 1); NvProg *p6 = [NvProg new]; p6->sh[0] = vs; p6->sh[1] = f6;
+            pso_key kl; pso_key_fill(&kl, vs, fl, g_pass.cfmt, 0, 0, 1, 0);
+            int ncp0 = g_bind_cache.ncp, nx0 = g_bind_cache.next;
+            S.prog = NULL; g_exec_next = c6; R.has_rt = 0; g_sub_serial++;
+            ps = pso_get_(p6, nil);
+            VERIFY(ps && serial_get(gu.serial) == nil, "⑥ 前瞻绑没加载的程序：不解析它（序号表里仍没有，期望 nil）");
+            VERIFY(g_bind_cache.ncp == ncp0 && g_bind_cache.next == nx0, "⑥ 前瞻遇到没加载的阶段：不新建合成槽（环 %d→%d、轮转 %d→%d，期望不变）", ncp0, g_bind_cache.ncp, nx0, g_bind_cache.next);
+            VERIFY(pso_pend_state(&kl) != 0, "⑥ 同一前瞻里已加载的程序照样往前踢（状态 %d，期望非 0）", pso_pend_state(&kl));
+            S.prog = NULL; g_exec_next = NULL;
             pthread_mutex_lock(&g_pp_mu); for (int i = 0; i < PSO_PEND_MAX; i++) g_pp[i].used = 0; pthread_mutex_unlock(&g_pp_mu);
         }
 

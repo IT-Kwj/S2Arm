@@ -722,8 +722,9 @@ static uint32_t movz_hi(int reg, uint32_t value) {
  * 改写器别处只认代码形状、不认具体游戏；这里是例外，所以只收两种最窄的（行格式同帧率表 c 行）——
  *   c <模块> <偏移> word <原字> <新字>    # 理由          原位换一条指令；分析前改（phase 0，后面的分析看到的就是改好的代码）
  *   c <模块> <偏移> veneer <原字> <体字…>  # 理由          原位改成 B 跳板，体字与记号同帧率表 veneer（veneer_row）；同宽屏点在生成之后（phase 1）。
- *                                                          用途：游戏自己无锁的并发改，按调用点包一把客体自旋锁（锁字 = 本模块键页前 FIX_LOCK_TAIL 字节处，
- *                                                          体字 adrp:x16 + sub x16, x16, #0x10 取到；pack/cpatch.py 给 FPSLocker 变量的区间不含这 16 字节）
+ *                                                          用途：游戏自己无锁的并发改，按调用点包一把客体可重入自旋锁（键页前 FIX_LOCK_TAIL 16 字节：
+ *                                                          +0 持有者线程指针（tid:x<n>，0 = 空闲）、+8 同线程重入层数；体字 adrp:x16 + sub x16, x16, #0x10 取到；
+ *                                                          pack/cpatch.py 给 FPSLocker 变量的区间不含这 16 字节；锁体见 runtime/fix/README.md）
  * 原字不符（不是这一版）、点不在代码段 → 记缺口不改。与帧率表分开放：帧率表的存在本身有含义
  * （「本款已有我方帧率表」→ 社区帧率补丁不收，pack/cpatch.py），修补表不该带上它。以后与按款旋钮表并成一套时按同一格式合并 */
 static int veneer_row(A off, char* a1, char* a2, char* a3, const char* tag);
@@ -2380,8 +2381,8 @@ static void data_in_text(void) {
 }
 /* 社区补丁写进代码段尾巴（代码段结尾到 ro 开头之间的填充）的新代码字（#1628：FPSLocker 在旷野之息 1.9.0 主程序末尾放新函数，里面读计时器）。
    这段不在代码段里，分析不覆盖；scan() 把这里的字也当代码看，要改写的（读计时器 / svc / 线程寄存器 / ctr）照常记成改写点，生成时同代码段里的点 */
-static A g_cptail[4096];
-static int g_ncptail;
+static TLS A g_cptail[4096];
+static TLS int g_ncptail;
 static int cp_tail(A a) {
   for (int i = 0; i < g_ncptail; i++)
     if (g_cptail[i] == a) return 1;
@@ -4058,8 +4059,10 @@ static void sdk_as36_ranges(void) {
  *                                用 STR Wt 不用 STRB：STRB 的偏移按字节、最大 4095，够不着键页尾部的槽（槽 2042 = +0x3fd0，10-26 反汇编核出编成了 LDRSB）
  *   veneer <体字1> … <体字n>      原位改成 B 跳板，跳板依次是这 n 条指令字、再接 b <偏移+4>（补丁区，同 bl_rec 生成）。体字须与位置无关：
  *                                不许 B / BL / ADR / ADRP / 字面量 LDR；条件跳（B.cond / CBZ / CBNZ / TBZ / TBNZ）只许落在跳板内（含末尾那条回跳），
- *                                原位那条指令的语义由表自己写进体字（如旷野之息镜头过渡首帧：首步乘 max(比率, 1)）。n 为 1–16。
- *                                两个记号由生成器按跳板位置编码：adrp:x<n> = adrp Xn, <本模块键页>（跳板里读键页槽）；
+ *                                原位那条指令的语义由表自己写进体字（如一款游戏的镜头过渡首帧：首步乘 max(比率, 1)）。n 为 1–32。
+ *                                三个记号由生成器编码：adrp:x<n> = adrp Xn, <本模块键页>（跳板里读键页槽）；
+ *                                tid:x<n> = 把本宿主线程的线程指针读进 Xn（Apple mrs tpidrro_el0、安卓 / 鸿蒙 mrs tpidr_el0，同 tp()；只当线程身份比较用，
+ *                                  如修补表的可重入锁记持有者）；
  *                                bl:<偏移> = bl <本模块偏移>（如王国之泪布料时钟：调用点先改参数再调原函数，原函数返回到跳板、跳板再回原位下一条）
  * 槽只许键页尾部 2032–2047（宽屏占 16–2031，runtime/src/widen.c）。前三种在分析前改（后面的分析看到的就是改好的代码），bl_rec 与宽屏点同在生成之后 */
 #define FPS_SLOT_LO 2032
@@ -4076,18 +4079,21 @@ static void gen_blrec(void* p) {
   emit(branch(here(), b->target));
   put(b->off, branch(b->off, start) | 0x80000000u); /* BL 跳板：返回地址仍是原 bl 的下一条 */
 }
-#define FPS_VEN_MAX 16
+#define FPS_VEN_MAX 32
 typedef struct {
   A off;
   int n;
   uint32_t w[FPS_VEN_MAX];
-  char kind[FPS_VEN_MAX]; /* 0 = 原样；'a' = adrp:x<w>（w 存寄存器号）；'l' = bl:<w>（w 存目标偏移） */
+  char kind[FPS_VEN_MAX]; /* 0 = 原样；'a' = adrp:x<w>（w 存寄存器号）；'t' = tid:x<w>（w 存寄存器号）；'l' = bl:<w>（w 存目标偏移） */
 } FpsVeneer;
 static void gen_fps_veneer(void* p) {
   FpsVeneer* v = p;
   A start = here();
   for (int i = 0; i < v->n; i++)
-    emit(v->kind[i] == 'a' ? adrp((int)v->w[i], here(), g->key) : v->kind[i] == 'l' ? branch(here(), (A)v->w[i]) | 0x80000000u : v->w[i]);
+    emit(v->kind[i] == 'a'   ? adrp((int)v->w[i], here(), g->key)
+         : v->kind[i] == 't' ? (noredzone() ? 0xd53bd040u : 0xd53bd060u) | v->w[i] /* mrs Xn, tpidr_el0 / tpidrro_el0：同 tp() 的平台分法 */
+         : v->kind[i] == 'l' ? branch(here(), (A)v->w[i]) | 0x80000000u
+                             : v->w[i]);
   emit(branch(here(), v->off + 4));
   put(v->off, branch(v->off, start)); /* B，不是 BL：跳板末尾自己跳回原位下一条 */
 }
@@ -4113,12 +4119,17 @@ static int veneer_row(A off, char* a1, char* a2, char* a3, const char* tag) {
   FpsVeneer v = {off, 0, {0}, {0}};
   const char* why = NULL;
   for (char* t = a1; t && !why; t = v.n == 1 ? a2 : v.n == 2 ? a3 : strtok(NULL, " \t\r\n")) {
-    if (v.n == FPS_VEN_MAX) { why = "体字超过 16 条"; break; }
+    if (v.n == FPS_VEN_MAX) { why = "体字超过 32 条"; break; }
     char* e;
     if (!strncmp(t, "adrp:", 5)) {
       int x = fps_reg(t + 5, 'x');
       if (x < 0) { why = "adrp: 后寄存器不认"; break; }
       v.kind[v.n] = 'a'; v.w[v.n++] = (uint32_t)x; continue;
+    }
+    if (!strncmp(t, "tid:", 4)) {
+      int x = fps_reg(t + 4, 'x');
+      if (x < 0) { why = "tid: 后寄存器不认"; break; }
+      v.kind[v.n] = 't'; v.w[v.n++] = (uint32_t)x; continue;
     }
     if (!strncmp(t, "bl:", 3)) {
       unsigned long x = strtoul(t + 3, &e, 16);
@@ -4146,7 +4157,7 @@ static int veneer_row(A off, char* a1, char* a2, char* a3, const char* tag) {
 /* 改前先核本模块所有 c 行原字（在原始代码上、一次）：同表的行成组配合（word 跳过两条 + adrp_slot / ldr_slot 读槽），只改一半会拿游戏原来的寄存器当基址读、
  * 或步长读到垃圾值，所以全有或全无（原生层线 10-26 审出）。有一行不符：本模块的 c 行一行都不改，打一行 [黄] 列出不符的偏移、计 fps_orig_skip、不算缺口；
  * 表的运行时行（w / slot 等，runtime/src/fps.c）照常生效（维护者 10-26：版本对不上也要试，不整款放弃） */
-static int fps_skip;
+static TLS int fps_skip;
 static int fps_precheck(FILE* f) {
   char line[512], bad[400] = "";
   int nbad = 0;
@@ -4259,8 +4270,8 @@ typedef struct {
   A off, at; /* at：搬进补丁区后的地址 */
   uint32_t w;
 } CaveW;
-static CaveW* g_cave;
-static int g_ncave, g_ccave, g_cave_ok;
+static TLS CaveW* g_cave;
+static TLS int g_ncave, g_ccave, g_cave_ok;
 static int cave_find(A t) {
   int lo = 0, hi = g_ncave;
   while (lo < hi) {
@@ -4394,8 +4405,8 @@ static void gen_cpatch(void* q) {
 }
 /* 社区补丁认领的指令（cpatch_rows(0) 收全部 w / p 行的偏移）：widen() 跳过落在这里的宽屏候选点——补丁表只在本款没有我方宽屏表时才放行
    宽屏候选点（pack/cpatch.py taken_at），同一条指令让给补丁，不两套叠改 */
-static A g_cpclaim[4096];
-static int g_ncpclaim;
+static TLS A g_cpclaim[4096];
+static TLS int g_ncpclaim;
 static int cp_claimed(A off, A n) {
   for (int i = 0; i < g_ncpclaim; i++)
     if (g_cpclaim[i] >= off && g_cpclaim[i] < off + n) return 1;

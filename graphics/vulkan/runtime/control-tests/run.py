@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# 门禁手动：要传参数：--dependencies 已离线构建的 GAL/Vulkan 托管依赖 DLL 目录（门禁机没有固定的依赖目录）+ --gpu-source / --output；验收是十连约 15 分钟，见 android/tests/gate_not_default.tsv；CPU 部分 Control.Tests.csproj 已由 tests/vulkan_backend_test.sh 门禁跑
+# 单跑约 90 秒；验收十连约 15 分钟（android/tests/gate_not_default.tsv），门禁只跑一次
+# 门禁输入：compat/tree/src/Ryujinx.Graphics.Vulkan/ compat/tree/src/Ryujinx.Graphics.Gpu/ compat/tree/src/Ryujinx.Graphics.GAL/ compat/tree/src/Ryujinx.Graphics.Shader/ compat/tree/src/Ryujinx.Common/ compat/tree/src/Spv.Generator/ compat/tree/Directory.Packages.props compat/tree/global.json graphics/vulkan/harness_deps.py
 """Compile actual GPU sources and Runtime against controlled platform boundaries, offline."""
 import argparse
 import hashlib
@@ -11,16 +12,20 @@ import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import harness_deps  # noqa: E402  不给依赖 / 输出目录时离线现编、建临时目录（graphics/vulkan/harness_deps.py）
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '..', 'tools'))
+import dotnet_timeout  # noqa: E402  # dotnet build-class time limits start once the same-tree C# lock is held
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('--dotnet', required=True, type=Path)
-parser.add_argument('--dependencies', required=True, type=Path)
-parser.add_argument('--gpu-source', required=True, type=Path)
-parser.add_argument('--output', required=True, type=Path)
+parser.add_argument('--dotnet', type=Path)
+parser.add_argument('--dependencies', type=Path)
+parser.add_argument('--gpu-source', type=Path, default=Path(__file__).resolve().parents[4] / 'compat/tree/src/Ryujinx.Graphics.Gpu')
+parser.add_argument('--output', type=Path)
 parser.add_argument('--fifo-source', type=Path)
 parser.add_argument('--admission-probe', action='store_true', help='Instrument the accepted/pre-publication boundary only in the isolated copy')
 parser.add_argument('--runtime-source', type=Path, default=Path(__file__).resolve().parents[1] / 'AndroidVulkanRuntime.cs')
-args = parser.parse_args()
+args = harness_deps.complete(parser.parse_args(), 'dependencies', 'output', 'control')
 out = args.output.resolve()
 out.mkdir(parents=True, exist_ok=False)
 src = out / 'gpu-source'
@@ -60,7 +65,7 @@ ET.ElementTree(project).write(producer, encoding='unicode')
 
 def run(command, log, env=None):
     with (out / log).open('w') as stream:
-        result = subprocess.run([str(arg) for arg in command], stdout=stream, stderr=subprocess.STDOUT, timeout=150, env=env)
+        result = subprocess.run([str(arg) for arg in command], stdout=stream, stderr=subprocess.STDOUT, **dotnet_timeout.kw(command, 150, env))
     if result.returncode:
         print((out / log).read_text())
         raise SystemExit(result.returncode)
@@ -80,7 +85,7 @@ run([os.environ.get('CC', 'cc'), '-shared', '-fPIC', '-pthread', '-std=gnu11',
 run([os.environ.get('CC', 'cc'), '-shared', '-fPIC', Path(__file__).with_name('capacity_stub.c'),
      '-o', libdir / ('libs2arm_android' + suffix)], 'capacity-stub-build.log')
 test_inputs = list(Path(__file__).parent.glob('*.cs')) + [Path(__file__).with_name('backing_test.c'), Path(__file__).with_name('capacity_stub.c'),
-    runtime/'wsi_lease.c', runtime/'wsi_lease.h', runtime/'backing_wait.h',
+    native/'wsi_lease.c', native/'wsi_lease.h', native/'backing_wait.h',
     native.parent/'core-link/runtime-tests/writers-gate/backing_test.h']
 (out/'test-input-sha256.json').write_text(json.dumps({str(p.resolve()):hashlib.sha256(p.read_bytes()).hexdigest() for p in test_inputs},indent=2)+'\n')
 for key in ['LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH']:

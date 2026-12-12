@@ -25,6 +25,8 @@ void s2a_thread_dump(void) { abort(); }
 void s2a_det_apply_host(uint32_t id,int op) { (void)id;(void)op; abort(); }
 static int writer_active;
 int s2a_android_guest_writers_begin(void) { assert(!writer_active); writer_active=1; return 0; }
+void s2a_android_guest_host_wait_begin(void) {}   // svc_mem 协调到期重试间隙用；本替身的 begin 不到期，不会走到
+void s2a_android_guest_host_wait_end(void) {}
 // #1003（c105bd4fc）起 svc_mem.c 的 0x2C 全空页增页走「只串行」准入，条件不成立时升级为全体停稳：
 //   本测试里写者只有一个，串行与全体停稳等价——begin_serial 同 begin 占住写者，quiesce 只能在已持有时调用。
 int s2a_android_guest_writers_begin_serial(void) { assert(!writer_active); writer_active=1; return 0; }

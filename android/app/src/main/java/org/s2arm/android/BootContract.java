@@ -603,12 +603,16 @@ final class BootContract {
         return out;
     }
 
+    /** 改写器按兜底点 / 远跳逐条写的「# 键\t列…」表行（runtime/rewriter/rewriter.c trap_rows / FAR）：键可重复，不进表头查重 */
+    private static final java.util.Set<String> REPEATED_ROWS = java.util.Set.of("TRAP", "FAR");
+
     /** 一行头 → out；不是头（header ends at the first table row）返回 false */
     private static boolean fixupHeaderLine(Map<String, String> out, String line, String what) throws BadGame {
         if (!line.startsWith("# ")) return false;
         int tab = line.indexOf('\t');
         if (tab < 0) return true;
         String key = line.substring(2, tab).trim();
+        if (REPEATED_ROWS.contains(key)) return true;   // 表行，不是单值表头：同 android/native/module.c 跳过，由 runtime/src/loader.c 读
         String value = line.substring(tab + 1).trim();
         if (out.containsKey(key)) throw new BadGame(what + " declares # " + key + " twice");
         out.put(key, value);

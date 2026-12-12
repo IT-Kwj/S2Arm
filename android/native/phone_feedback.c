@@ -25,7 +25,8 @@
 #define S2A_PHONE_SESSION_BASE 0x5048000000000000ull   // 手机马达的震动会话号（同 iOS，与 NS2 的小整数会话号不相交）
 #define S2A_PAD_SESSION_BASE 0x5044000000000000ull     // 外接手柄马达的震动会话号（高 16 位区分，低位是这一代的序号）
 #define S2A_SESSION_KIND(s) ((s) & 0xffff000000000000ull)
-// 只给体感的会话（同 iOS controller.m MOTION_ONLY_SESSION 的用法）：在前台但没有能震的马达（设置关了 / 没马达 / 接着手柄）时报它，
+// 只给体感的会话（同 iOS controller.m MOTION_ONLY_SESSION 的用法）：在前台但没有能震的马达（设置关了 / 手机没马达 /
+//   接着有马达的手柄但「手柄震动」关着）时报它；没马达的手柄不算，改走手机马达。
 //   服务层的反馈对象照留（InputPump.RefreshFeedback 见 0 会拆掉整个对象，六轴也跟着没了）；拿它提交的震动一律丢
 #define S2A_MOTION_ONLY_SESSION 0x4d4f000000000001ull
 enum { SENSOR_PERIOD_US = 5000 };   // 200 Hz，同 iOS；安卓 12+ 不申请 HIGH_SAMPLING_RATE_SENSORS 时的上限正好是 200 Hz
@@ -33,8 +34,9 @@ enum { SENSOR_PERIOD_US = 5000 };   // 200 Hz，同 iOS；安卓 12+ 不申请 H
 // ---------- 设置与前后台（主线程写，HID / 反馈线程读）----------
 static _Atomic int g_gyro_pref = 1, g_rumble_pref = 1, g_has_vibrator, g_gamepad, g_foreground = 1, g_rotation = 1;
 static _Atomic uint64_t g_session = S2A_PHONE_SESSION_BASE + 1;   // 手机马达这一代的会话号：退后台、改设置、接拔手柄换号
-// 外接手柄（PadFeedback.java 报）：能不能震（有马达且「手柄震动」开）、六轴坐标系（S2A_ANDROID_PAD_FRAME_*，NONE = 不给六轴）
-static _Atomic int g_pad_rumble, g_pad_frame;
+// 外接手柄（PadFeedback.java 报）：能不能震（有马达且「手柄震动」开）、有没有马达（与设置无关；没马达时手机马达回落）、
+//   六轴坐标系（S2A_ANDROID_PAD_FRAME_*，NONE = 不给六轴）
+static _Atomic int g_pad_rumble, g_pad_motor, g_pad_frame;
 static _Atomic uint64_t g_pad_session = S2A_PAD_SESSION_BASE + 1;   // 手柄马达这一代：换手柄、改设置、退后台换号
 
 // ---------- 六轴 ----------
@@ -278,12 +280,14 @@ static void rumble_apply(const s2a_pad_vibration v[2], int kind) {
     static int said; if (send > 0 && !said++) LOGI("手机震动：首次 振幅 %d/255", send);
 }
 
-// 接着有马达的手柄（且「手柄震动」开着）就震手柄；手机马达只在没接手柄时震（同 iOS：接着外接手柄时手机多半放在一边）
+// 接着能震的手柄（有马达且「手柄震动」开着）就震手柄；没接手柄、或手柄根本没有马达时走手机马达
+// （没马达的手柄给不了反馈，手机这时多半还在手上）；手柄有马达但「手柄震动」关着保持原意不震。
 EXPORT uint64_t s2a_pad_rumble_session(void) {
     if (!atomic_load(&g_foreground)) return 0;
     if (atomic_load(&g_gamepad) && atomic_load(&g_pad_rumble)) return atomic_load(&g_pad_session);
-    if (!atomic_load(&g_rumble_pref) || !atomic_load(&g_has_vibrator) || atomic_load(&g_gamepad)) return S2A_MOTION_ONLY_SESSION;
-    return atomic_load(&g_session);
+    if (!atomic_load(&g_rumble_pref) || !atomic_load(&g_has_vibrator)) return S2A_MOTION_ONLY_SESSION;
+    if (!atomic_load(&g_gamepad) || !atomic_load(&g_pad_motor)) return atomic_load(&g_session);
+    return S2A_MOTION_ONLY_SESSION;
 }
 
 static int owns(uint64_t session) {
@@ -392,8 +396,8 @@ Java_org_s2arm_android_NativeBridge_setDisplayRotation(JNIEnv *env, jclass bridg
 // PadFeedback.publish（主线程）：玩家 1 的手柄能不能震、六轴坐标系（S2A_ANDROID_PAD_FRAME_*，厂商号由 Java 换）。
 //   changed = 换了一只手柄：手柄会话换号、旧样本作废（两只手柄是两台刚体）
 JNIEXPORT void JNICALL
-Java_org_s2arm_android_NativeBridge_configurePadFeedback(JNIEnv *env, jclass bridge, jboolean rumble, jint vendor_id, jboolean motion,
-                                                         jboolean changed) {
+Java_org_s2arm_android_NativeBridge_configurePadFeedback(JNIEnv *env, jclass bridge, jboolean rumble, jboolean has_motor, jint vendor_id,
+                                                         jboolean motion, jboolean changed) {
     (void)bridge;
     if (!g_vm) (*env)->GetJavaVM(env, &g_vm);
     if (!g_pad_class) {
@@ -412,15 +416,22 @@ Java_org_s2arm_android_NativeBridge_configurePadFeedback(JNIEnv *env, jclass bri
     if (motion != JNI_FALSE && !frame) {
         static int said; if (!said++) LOGI("手柄六轴：厂商 %04x 的坐标系认不出，不用它的六轴（体感走手机陀螺仪）", vendor_id & 0xffff);
     }
+    int motor = has_motor != JNI_FALSE;
+    uint64_t before = s2a_pad_rumble_session();
     int was_rumble = atomic_exchange(&g_pad_rumble, can_rumble);
+    int was_motor = atomic_exchange(&g_pad_motor, motor);
     int was_frame = atomic_exchange(&g_pad_frame, frame);
-    if (changed != JNI_FALSE || was_rumble != can_rumble) {
-        if (was_rumble) rumble_stop();
+    if (changed != JNI_FALSE || was_rumble != can_rumble || was_motor != motor) {
+        const uint64_t after = s2a_pad_rumble_session();
+        if (was_rumble || after != before) rumble_stop();   // 换路（含手机 ↔ 不震）先把上一路停掉
         atomic_fetch_add(&g_pad_session, 1);
+        // 路由变了也换手机会话号（同 configure 里「能不能震变了就换会话号」）：回到手机路时不认离开前那一代的迟到提交
+        if (after != before) atomic_fetch_add(&g_session, 1);
     }
     if (changed != JNI_FALSE || was_frame != frame) pad_motion_clear();
-    if (changed != JNI_FALSE || was_rumble != can_rumble || was_frame != frame)
-        LOGI("手柄：震动 %s，六轴 %s", can_rumble ? "接手柄马达" : "不接", frame == S2A_ANDROID_PAD_FRAME_PLAYSTATION ? "PlayStation 坐标" :
+    if (changed != JNI_FALSE || was_rumble != can_rumble || was_motor != motor || was_frame != frame)
+        LOGI("手柄：震动 %s，六轴 %s", can_rumble ? "接手柄马达" : motor ? "不接（设置关）" : "不接（无马达，走手机）",
+             frame == S2A_ANDROID_PAD_FRAME_PLAYSTATION ? "PlayStation 坐标" :
              frame == S2A_ANDROID_PAD_FRAME_NINTENDO ? "任天堂坐标" : "不接");
     // 游戏已经要了六轴、这时才接上手柄：把开关补给 Java（它按「要不要 + 手柄有没有传感器」开）
     pthread_mutex_lock(&g_mu);

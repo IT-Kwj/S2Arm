@@ -88,6 +88,7 @@ stage_deps_key() {
     f=$(cd -P "$(dirname "$f")" 2> /dev/null && pwd)/$(basename "$f"); case $f in "$r"/*) rel=R:${f#"$r"/};; *) rel=$f;; esac
     grep -q "^f	$rel	" "$m" || { echo "$base~d"; return 0; }
   done
+  grep -q "^h	hook	on$" "$m" || { echo "$base~d"; return 0; }   # 没有钩子标记 = 本解释器装不上记账钩子、读入没记全（tools/stage_deps.py HOOKED，#2883）
   cmp -s <(env -u S2A_DEPS_OUT "$(_sd_py)" "$r/tools/stage_deps.py" rehash "$m" "$r") "$m" && echo "$base" || echo "$base~d"
 }
 stage_deps_save() {

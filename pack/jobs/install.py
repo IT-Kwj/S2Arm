@@ -1498,12 +1498,24 @@ def link_resource(src, dst):
 
 def pack_files(pack):
     """.s2arm 的 pack/ 条目：资源包目录里除 game.img 以外的派生件（资源本体 game.img 另作 .img 交）→ [(条目名, 文件)]，iOS / 安卓同一取法"""
+    # 虚拟 game.img（pack/img.py VIRTUAL：收资源包只写描述 game.img.v，源文件在 .imgsrc/）同样是资源本体：描述与源文件都不进 .s2arm（源镜像几十 GB）
     return [("pack/" + p.relative_to(pack).as_posix(), p) for p in sorted(Path(pack).rglob("*"))
-            if p.is_file() and p.relative_to(pack).as_posix() != "game.img"]
+            if p.is_file() and p.relative_to(pack).as_posix() not in ("game.img", "game.img.v") and not p.relative_to(pack).as_posix().startswith(".imgsrc/")]
 
 
-def s2arm_bytes(gid, cat, files, *, source_sha, pack_id, signer):
-    """.s2arm 容器（iOS 与安卓同一份格式，《文件与程序管理体系》B 项）→ 压好的字节：tar（只用 ustar、只有普通文件条目；路径放不进 ustar 就报错）
+def require_shaders(entries, pack):
+    """导出的 .s2arm 必须带着色器库（12-10：没带的包导进手机，起局缺 b-<链>、全靠现编、玩起来卡；这是我们产物的缺陷，导出失败、不交出去）。
+    entries = pack_files 的结果；资源包目录里一个 shaders/ 文件都没有 → Failure"""
+    if not any(n.startswith("pack/shaders/") for n, _ in entries):
+        raise Failure("这款的资源包里没有着色器库（shaders/），导出的包玩起来会卡，没有导出。请重新「打 iPhone 包」后再导出。",
+                      code="pack_missing", internal=f"{pack}：pack_files 里没有 pack/shaders/ 条目")  # 非玩家句
+
+
+def write_s2arm(out, gid, cat, files, *, source_sha, pack_id, signer):
+    """.s2arm 容器（iOS 与安卓同一份格式，《文件与程序管理体系》B 项）边打边压、原子写到 out（同目录临时名再改名，半路断了不留半个文件）→ out。
+    12-11 D-G3K5：原先整份 tar 先拼进内存、再整块多线程压（programs._compress），资源包里的派生件（含着色器库）几个 GB，
+    内存紧的电脑上「ZstdError: cannot compress: Allocation error : not enough memory」；改成 tar 流式写进 programs.zstd_writer（同级别、同内容校验）。
+    格式不变：tar（只用 ustar、只有普通文件条目；路径放不进 ustar 就报错）
     整体压一个带内容校验的 zstd 帧；第一个条目 s2arm.json（格式、程序号、名字版本、host_abi、约定号、改写器指纹、程序 sha、资源包号、
     bytes = 其余条目内容字节合计、signer、出包版本），第二个 program/catalogue.json（= cat），其后 files（[(条目名, 文件)]，program/… 与 pack/…）。
     cat 给 name / display_version / host_abi / chain / rewriter_id / image / image_sha256 与出包版本；pack_id = 配对的资源包号；signer = None 表示未签"""
@@ -1516,8 +1528,9 @@ def s2arm_bytes(gid, cat, files, *, source_sha, pack_id, signer):
                 host_abi=cat["host_abi"], chain=cat["chain"], rewriter_id=cat["rewriter_id"], image=cat["image"],
                 image_sha256=cat["image_sha256"], source_sha256=source_sha, pack=pack_id, bytes=nbytes, signer=signer,
                 **{k: cat[k] for k in program_pack.PACKED_BY if cat.get(k)})   # 出包版本（同程序包清单）
-    buf = _io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as t:
+    tmp = out.with_name(f".{out.name}.{os.getpid()}.partial")
+    try:
+      with programs.zstd_writer(tmp, checksum=True) as z, tarfile.open(fileobj=z, mode="w|", format=tarfile.USTAR_FORMAT) as t:
         def add(name, data=None, path=None):
             info = tarfile.TarInfo(name)
             info.mode, info.mtime = 0o644, 0
@@ -1535,14 +1548,10 @@ def s2arm_bytes(gid, cat, files, *, source_sha, pack_id, signer):
                 add(name, path=p)
         except ValueError as e:   # ustar 放不下的路径（name 100 + prefix 155）：不改用 pax / GNU 长名（手机只认 ustar）
             raise Failure(f"{gid} 有文件路径太长，打不进 .s2arm：{e}", code="job_failed") from e  # 非玩家句
-    return programs._compress(buf.getvalue(), checksum=True)   # 带内容校验（与手机导入侧对定）；核数只在 programs 里取（tools/pool_size_lint.py 白名单）
-
-
-def put_s2arm(out, data):
-    """.s2arm 原子写到 out（先写同目录临时名再改名，半路断了不留半个文件）→ out"""
-    tmp = out.with_name(f".{out.name}.{os.getpid()}.partial")
-    tmp.write_bytes(data)
-    os.replace(tmp, out)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    os.replace(tmp, out)   # 带内容校验的一个 zstd 帧（与手机导入侧对定）；级别与核数只在 programs.zstd_writer 里取
     return out
 
 
@@ -1599,20 +1608,43 @@ def export_s2arm(c, gid, *, folder=None, sign=True, step=0, total=3):
         files = [("program/" + p.relative_to(pkg).as_posix(), p) for p in sorted(pkg.rglob("*"))
                  if p.is_file() and p.name not in (program_pack.META, program_pack.KEY, program_pack.CATALOGUE)]
         manifest = read(Path(pack) / "manifest.json", {})
-        data = s2arm_bytes(gid, cat, files + pack_files(pack), source_sha=source_sha, pack_id=(manifest or {}).get("index_sha256", ""),
-                           signer=dict(mode=signed_with["mode"], team=signed_with["team"]) if signed_with else None)
+        pf = pack_files(pack)
+        require_shaders(pf, pack)
+        s2arm_args = dict(gid=gid, cat=cat, files=files + pf, source_sha=source_sha, pack_id=(manifest or {}).get("index_sha256", ""),
+                          signer=dict(mode=signed_with["mode"], team=signed_with["team"]) if signed_with else None)
     c.begin("写进「S2Arm 游戏包」文件夹" if folder is None else "写进这款的游戏文件夹", step + 3, total)
     own = folder is None
     folder = s2arm_dir(c) if own else Path(folder)
     make_dirs(folder)   # 玩家删了文件夹也照样重建；不设特殊权限
-    out = put_s2arm(folder / s2arm_name(c, gid), data)
+    out = write_s2arm(folder / s2arm_name(c, gid), **s2arm_args)
     if own:
         write_s2arm_readme(folder, ui_lang(c))   # 这份文件夹的说明（玩家删了下次导出照样写回）
     game_img = Path(pack) / "game.img"
+    if not game_img.is_file() and (Path(pack) / "game.img.v").is_file():
+        # 虚拟 game.img（收资源包时只写了描述）：没有可硬链的文件，玩家要拷的 .img 在这里现拼一份（唯一一次落盘，就是交给玩家的那份）
+        game_img = _emit_img(c, game_img, out.with_suffix(".img"))
     linked = link_resource(game_img, out.with_suffix(".img")) if game_img.is_file() else None
-    return dict(gameId=gid, s2armPath=str(out), s2armBytes=len(data), sha256=hashlib.sha256(data).hexdigest(),
+    digest = hashlib.sha256()   # 写好的 .s2arm 逐块读回算摘要（不整份进内存）
+    with open(out, "rb") as f:
+        for blk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(blk)
+    return dict(gameId=gid, s2armPath=str(out), s2armBytes=out.stat().st_size, sha256=digest.hexdigest(),
                 resourcePath=str(linked or game_img) if game_img.is_file() else "", resourceLinked=bool(linked), exported=True,
                 signedWith=signed_with or dict(mode="none", name="", team=None))   # 完成页：「已用 Apple ID {name} 签好」/「未签名，导入后由手机签」
+
+
+def _emit_img(c, src, dst):
+    """虚拟 game.img（pack/img.py open_img / emit）现拼成真文件 dst：先写同目录临时名，写完改名。→ dst"""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("s2a_pack_img", Path(c.engine) / "pack/img.py")
+    img = importlib.util.module_from_spec(spec); spec.loader.exec_module(img)
+    tmp = dst.with_name(f".{dst.name}.{os.getpid()}.part")
+    try:
+        with open(tmp, "wb") as f: img.emit(str(src), f)
+        os.replace(tmp, dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return dst
 
 
 def _img_name(name, gid, used):
@@ -1856,7 +1888,7 @@ def sign_and_install(c, ipa, team, dev, udid, bid, games, steps=True, standalone
         if r.returncode or not app:
             raise Failure("解不开 iPhone 包：" + (r.stderr.strip()[-200:] or str(ipa)), code="job_failed")  # 非玩家句
         info = app / "Info.plist"
-        pl = plistlib.loads(info.read_bytes()); pl["CFBundleIdentifier"] = bid
+        pl = bundle_mod(c).set_bundle_id(plistlib.loads(info.read_bytes()), bid)   # 包名连同后台任务标识前缀一起换（出壳按旧包名写的 <包名>.onphonepack.*）
         shown = container_display_name(app)
         if shown:
             pl["CFBundleDisplayName"] = shown
@@ -1937,6 +1969,17 @@ def widget_mod(c):
         sys.path.insert(0, str(root))
     from pack import widget_ext
     return widget_ext
+
+
+def bundle_mod(c):
+    """pack/app_bundle.py（改主包名的唯一入口 set_bundle_id：包名与后台任务标识前缀一起换）：同 widget_mod 按引擎树导入，单测的空引擎退回源码树"""
+    root = Path(c.engine)
+    if not (root / "pack" / "app_bundle.py").is_file():
+        root = Path(__file__).resolve().parents[2]
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from pack import app_bundle
+    return app_bundle
 
 
 def widget_group(team_id):
@@ -3148,6 +3191,8 @@ def await_import(c, ph, gid, want):
 UPDATE_SHADER_NO_TOOLS = "这款的着色器库这次没能重编：这台电脑没装 Metal 开发工具。在「准备这台电脑」装好后再点「更新这款」；「建议更新」会继续显示。"
 UPDATE_NEEDS_REPACK_SOURCE = "这款的着色器库这次没能重编：游戏库里重编要用的游戏文件不在了。原件还在，点「重新出包」可以从原件重新出整个包（时间较长）。"
 UPDATE_NEEDS_SOURCE = "这款的着色器库这次没能重编：游戏库里重编要用的游戏文件和这款的原件都不在了。点「重新添加原件…」选这款的原件，找回后再点「重新出包」从原件重新出整个包。"
+UPDATE_ALREADY_RUNNING = "这款已在更新中：等它做完就好，不用再点。"
+UPDATE_QUEUE_WAIT_S = 6 * 3600   # 同一游戏库的「更新这款」一单一单做：后点的排队等前一单（重编着色器库一单可能半小时以上），最多等这么久
 UPDATE_MAC_BUSY = "这款在这台 Mac 上正在运行，Mac 版的着色器库这次没更新：退出游戏后再点一次「更新这款」。"
 UPDATE_NEEDS_REPACK = "这款要整款重新出包才能更新完（运行环境的约定变了，只换着色器库不够）：原件还在，点「重新出包」可以从原件重新出整个包（时间较长）。"
 UPDATE_NEEDS_REPACK_NO_SOURCE = "这款要整款重新出包才能更新完（运行环境的约定变了，只换着色器库不够），但这款的原件不在了。点「重新添加原件…」选这款的原件，找回后再点「重新出包」从原件重新出整个包。"
@@ -3513,6 +3558,7 @@ def installed_s2arm_on(c, udid, rec=None):
         rows = devpush_client(c, udid, "-", w).apps()
     if rows is None:
         return None
+    c.__dict__.setdefault("_bids_on", {})[udid] = {str(r[0]).lower() for r in rows if r}   # 手机上实际装着的全部包名（总控台按它核独立 App 记录，host_update._app_rows）
     main = main_executable(c)
     skip = standalone_bids(rec)
     apps = []
@@ -3804,15 +3850,32 @@ def update_game(c):
     """作业 updateGame（11-21 维护者定：游戏页只有「更新」「导出」两件事）：「更新这款」只在电脑上做——重编这款的 iPhone 与 Mac 着色器库、
     按本版改写器刷新程序，不找设备、不推、不签名、不二次确认。做完再判一次 → {gameId, reasons}：还剩的「建议更新」原因，空 = 已是最新。
     做不齐（缺原料 / 约定号变了 / Mac 上正在运行）照实给黄字 update_incomplete，作业照常算成功。没做过 iPhone 版 → ios_pack 照实报"""
-    import ipa as packer, host_update
+    import host_update
     gid = (c.r.get("gameId") or "").upper()
     ios_pack(c, gid)
-    c.begin("更新这款的 iPhone 程序与着色器库", 1, 2)
-    with packer.program_locks(c, [gid]):
-        refresh_local(c, gid, game_page=True)
-    c.begin("更新这款的 Mac 着色器库", 2, 2)
-    update_mac_lib(c, gid)
+    update_local(c, gid)
     return dict(gameId=gid, reasons=host_update.game_reasons(c, gid))
+
+
+def update_local(c, gid, step=(1, 1)):
+    """「更新这款」在电脑上的那两步（updateGame 与设备没连上时的「更新所选」共用）：重编 / 刷新 iPhone 程序与着色器库，再更新 Mac 着色器库。
+    step = (第几款, 共几款)：几款连着做时步骤写成「第 k 款的…」，单款时按原来两步"""
+    import ipa as packer, filelock
+    from errors import library_lock_failure
+    k, n = step
+    # 12-09 #2875：Windows 3 分钟点 15 次（9 款）起了 10 个 worker、45 个 python 抢同一个库，metal 排队超过 180 秒整款失败。
+    #   这款已有一单在更新（在跑或在排队）→ 当场说「已在更新中」，不再起第二单；不同款按游戏库「update」锁一单一单做，后点的排队（进度写在等谁）
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(filelock.held(c.library / (".update-" + gid + ".lock"), holder=c.lock_holder()))
+        except filelock.Busy as busy:
+            raise library_lock_failure(busy.holder, UPDATE_ALREADY_RUNNING, f"{gid} 已有一单「更新这款」在跑或在排队") from None  # 非玩家句
+        stack.enter_context(c.lock("update", wait=UPDATE_QUEUE_WAIT_S))
+        c.begin("更新这款的 iPhone 程序与着色器库", 2 * k - 1, 2 * n)
+        with packer.program_locks(c, [gid]):
+            refresh_local(c, gid, game_page=n == 1)
+        c.begin("更新这款的 Mac 着色器库", 2 * k, 2 * n)
+        update_mac_lib(c, gid)
 
 
 def push_game(c, gid, ph, steps=True):
@@ -3895,20 +3958,35 @@ def push_game(c, gid, ph, steps=True):
 #   资源包照通用壳的位置推（ph.push / push_pack 不改）。设备记录 apps[游戏号] 记独立 App，games[游戏号] 只给通用壳用
 APP_STAGE = "组这款的独立 App"
 APP_BUNDLE_FIXED = "描述文件是显式 App ID，只能用它那一个包名 {0}：每款独立 App 和通用 S2Arm 都装成它，装一个会顶掉另一个。"
-APP_BUNDLE_REPLACE_ASK = "装这款会顶掉手机上的{0}：你的描述文件只允许一个包名（{1}），装上后被顶掉的那个就打不开了。它的存档还留在手机上这个包名的数据里，以后换回来接着能玩。"
+APP_BUNDLE_REPLACE_ASK = "这次安装会顶掉手机上的{0}：你的描述文件只允许一个包名（{1}），装上后被顶掉的那个就打不开了。它的存档还留在手机上这个包名的数据里，以后换回来接着能玩。"
 SHELL_NAME = "通用 S2Arm（里面的游戏都要重新推）"
 
 
-def bundle_replace_check(c, ph, gid, bid):
+def bids_on_phone(c, udid):
+    """这台手机上实际装着的全部包名（小写集合）；本作业现查过就用记下的，没查过现查一次；列不出 → None"""
+    got = c.__dict__.get("_bids_on", {}).get(udid)
+    if got is None and udid:
+        try:
+            installed_s2arm_on(c, udid)
+        except (Failure, OSError, subprocess.SubprocessError):
+            return None
+        got = c.__dict__.get("_bids_on", {}).get(udid)
+    return got
+
+
+def bundle_replace_check(c, ph, gid, bid, *, shell=False):
     """显式描述文件（只允许一个包名）装独立 App：手机上同包名已装着别的款或通用 S2Arm → 先问玩家（#1941：原先装完才黄字说顶掉了，动森已经打不开）。
+    shell=True：装的是通用 S2Arm 本身（install_shell，#2715：原先不问，装完才从记录里删掉被顶掉的独立 App），只问同包名的独立 App，gid 传空。
     玩家点继续（请求带 acceptBundleReplace）才装；设备记录里没有同包名的别的东西不问"""
     if c.r.get("acceptBundleReplace") is True:
         return
     rec = layout.load_device(c, ph.key)
     same = lambda b: str(b or "").lower() == bid.lower()
     names = [app_meta(c, g)[1] for g, v in (rec.get("apps") or {}).items() if g != gid and same((v or {}).get("bundleId"))]
-    if rec.get("shellId") and same(rec.get("bundleId")):
+    if not shell and rec.get("shellId") and same(rec.get("bundleId")):
         names.append(SHELL_NAME)
+    if names and bid.lower() not in (bids_on_phone(c, ph.key) or {bid.lower()}):
+        return   # 记录里有、手机上这个包名已经没了（玩家在手机上删了）：什么也顶不掉，不问（#2715）；列不出照问
     if names:
         raise Failure(APP_BUNDLE_REPLACE_ASK.format("、".join(f"「{n}」" for n in names), bid), code="app_bundle_replace_confirm")
 SHELL_DISTRIBUTION = "现在用的证书缺「调试权限（get-task-allow）」（分发证书），通用 S2Arm 里的游戏打不开：在设置里把出法改成「独立 App」就能玩。"
@@ -4038,7 +4116,7 @@ def export_app(c, gid):
             devcert.stored(c)   # 证书缺件 → devcert_missing
             bid, _ = devcert.bundle_id(devcert.parse_profile(devcert.stored(c)[1]), gid)
             stage = tmp / "stage"
-            r = subprocess.run(["/usr/bin/ditto", "-x", "-k", str(ipa), str(stage)], capture_output=True, text=True) if os.name != "nt" else None
+            r = subprocess.run(["/usr/bin/ditto", "-x", "-k", str(ipa), str(stage)], capture_output=True, text=True) if sys.platform == "darwin" else None   # ditto 只有 Mac 有：Linux 原先也走它，FileNotFoundError
             if r is None:
                 import zipfile
                 with zipfile.ZipFile(ipa) as z:
@@ -4179,6 +4257,8 @@ def update_apps(c, ph, sid):
 
 PUSH_SELECTED = "push_selected.json"   # 「更新所选」这一轮的进度（私有目录）：{device, games, done, failed}，续推按它接着来
 # 换哪一款都一样做不下去的：手机上没装 / 壳不是本版、手机断开或没准备好——整轮停下报这个原因；别的失败只记这一款、接着推下一款
+PUSH_OFFLINE = ("device_not_connected", "device_not_ready", "device_pairing_required")   # 设备没连上 / 没就绪：「更新所选」改成只在电脑上更新（#2875）
+PUSH_OFFLINE_LOCAL = "设备没连上：所选 {0} 款已在电脑上更新好。连上设备后再点「更新所选」把它们推过去（只推变了的）。"
 PUSH_SELECTED_STOP = ("shell_install_required", "shell_update_required", "device_not_connected", "device_not_ready", "device_required")
 
 
@@ -4199,7 +4279,45 @@ def ensure_ios_pack(c, gid):
         raise Failure(out.get("message") or "这款的 iPhone 包没做成。", code=out.get("code") or "job_failed")
 
 
+class _Offline(Exception):
+    def __init__(self, games, why):
+        super().__init__(str(why)); self.games, self.why = games, why
+
+
 def push_selected(c):
+    """作业 pushSelected 的入口。12-09 #2875（11-21 维护者「游戏页只有更新与导出两件事」：更新本不绑设备，设备只属于导出 / 推送）：
+    设备没连上（PUSH_OFFLINE）时不再整单失败，改成把所选各款在电脑上更新好（同「更新这款」，一单一单），给一条黄字说连上后再推。续推（resume）照旧要设备"""
+    try:
+        return _push_selected(c)
+    except _Offline as off:
+        return update_selected_local(c, off.games, off.why)
+
+
+def update_selected_local(c, games, why):
+    """设备没连上时的「更新所选」：各款依次 update_local；一款失败记下接着做下一款（同推送）。→ {games, done, failed, remaining: 所选款数, local: True}"""
+    from core import Cancelled
+    trace(c, f"找设备没成（{getattr(why, 'code', '')}：{why}），所选 {len(games)} 款改为只在电脑上更新")  # 非玩家句
+    rows = []
+    for i, g in enumerate(games, 1):
+        c.check()
+        try:
+            ios_pack(c, g)
+            update_local(c, g, step=(i, len(games)))
+            rows.append(dict(gameId=g, ok=True))
+        except Cancelled:
+            raise
+        except Failure as e:
+            rows.append(dict(gameId=g, ok=False, code=e.code, message=str(e)))
+    ok = [r for r in rows if r["ok"]]
+    if ok:
+        c.diagnostic(PUSH_OFFLINE_LOCAL.format(len(ok)), code="device_offline_local", severity="warning", facts=dict(games=[r["gameId"] for r in ok]))
+    if len(ok) < len(rows):
+        first = next(r for r in rows if not r["ok"])
+        raise Failure(first["message"], code=first["code"], facts=dict(games=rows))
+    return dict(games=rows, done=0, failed=0, remaining=len(games), local=True)
+
+
+def _push_selected(c):
     """作业 pushSelected（总控台「更新所选」，0.6.0 通用壳）：所选几款按顺序各推一次（同单款「推到 iPhone」：push_game，只做这一款、要改写就前台改写）。
     一款失败记下原因、接着推下一款；换哪款都做不下去（PUSH_SELECTED_STOP）才整轮停。玩家点停 = 取消作业，推完的留着。
     每推完一款记一次进度：请求带 resume: true 就从上一轮没推成的（没推到的 + 失败的）接着推；带 gameIds 就开新一轮。
@@ -4221,7 +4339,12 @@ def push_selected(c):
         # 所选全是独立 App（0.6.3 起）：只要签名用的手机，不找通用壳——手机上装着几个 S2Arm、没选用哪个，也不挡独立 App；
         #   有推进通用壳的款才取 push_phone（别的工具装的 S2Arm 推进它自己的包名，结构 4）
         alone = bool(games) and all(chosen_layout(c, g) == "standalone" for g in games)
-        ph = phone_for(c) if alone else push_phone(c)
+        try:
+            ph = phone_for(c) if alone else push_phone(c)
+        except Failure as e:
+            if e.code in PUSH_OFFLINE and c.r.get("resume") is not True and games:
+                raise _Offline(games, e) from e
+            raise
         if c.r.get("resume") is True and old.get("device") != ph.key:
             games = []
         state = dict(device=ph.key, games=games, done=[], failed={})
@@ -4295,6 +4418,8 @@ def install_shell(c, ph, steps=True):
         tools = ph.W.impactor.bundled(c.r.get("resources")) or {}
         exe = ph.W.plumesign_path(tools.get("plumesign"))
         win_cert_gate(c, ph.W, exe)
+    if ph.bid:   # 显式描述文件只有一个包名：同包名装着独立 App 的话，装壳会顶掉它，先问（#2715，同 put_app）
+        bundle_replace_check(c, ph, "", ph.bid, shell=True)
     games = list(rec.get("games") or {})
     stages = 4 if games else 3
     backup = save_backup_wanted(c)
@@ -4701,6 +4826,23 @@ def update_prepare(c):
     return dict(prepared=[], updated=[], manual=True)
 
 
+def forget_gone_apps(c, ph, rec):
+    """设备记录里的独立 App，手机上已经没有了（玩家在手机上删了）→ 从记录里去掉并写回，返回新记录；列不出手机上的 App 照原记录。
+    #2715 D-HBWC：手机上壳和独立 App 都删了，记录里还留着独立 App、没有壳号，「安装 S2Arm」走「只装了独立 App → 只重签它们」那条，
+    0.6 秒报完成、什么都没装，玩家装不回去"""
+    apps = rec.get("apps") or {}
+    present = bids_on_phone(c, ph.key) if apps else None
+    if present is None:
+        return rec
+    keep = {g: v for g, v in apps.items() if str((v or {}).get("bundleId") or "").lower() in present}
+    if len(keep) == len(apps):
+        return rec
+    note(c, f"手机上已经没有这些独立 App，从设备记录里去掉：{', '.join(sorted(set(apps) - set(keep)))}")  # 非玩家句
+    rec = dict(rec, apps=keep)
+    layout.save_device(c, ph.key, rec)
+    return rec
+
+
 def update_phone(c):
     """「更新 iPhone 上的 S2Arm」：用本版壳 + 手机上各款已有的程序模块组新容器 → 签名 → 只装 App；资源包（IMG）、直连库只推变了的（通常一个都不推），
     手机上的游戏库、存档不动。新壳认不得的款（要按新版重新出包）：没带 acceptStale 就停下报 container_stale 列出它们，玩家确认后不带它们装
@@ -4720,7 +4862,7 @@ def _update_phone(c):
         if hint:
             raise Failure(hint, code="device_not_connected") from e
         raise
-    rec = layout.load_device(c, ph.key)
+    rec = forget_gone_apps(c, ph, layout.load_device(c, ph.key))
     if rec.get("apps") and not rec.get("shellId") and not wants_shell(c):
         # 这台只装了独立 App、游戏库里也没有哪款选通用 S2Arm（分发证书玩家的常态）：「更新」只重签独立 App，不顺手装一个通用壳（占 App 名额，分发证书签的还打不开游戏）。
         #   有款选了通用 S2Arm 就照装（11-21 D-R23F：只装着独立 App 的手机推通用 S2Arm 的款报「先装 S2Arm」，点「安装 S2Arm」却 0.4 秒「完成」、什么都没装，死循环）

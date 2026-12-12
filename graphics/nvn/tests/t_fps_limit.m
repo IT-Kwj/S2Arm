@@ -47,6 +47,12 @@ static uint64_t gl_pace0[5], gl_pace1[5], nv_pace0, nv_pace1, nv_period;   // �
 static int checked, failed, interval, windowed, check_hud, dynamic, return_one, deactivate, samples = 60;
 static int focus_probe, focus_lost, focus_restored, stall_probe, flap;
 static double flap_t[360]; static int flap_itv[360];
+static int cmp_ms(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
+static double median_ms(double *v, int n) {   // 原地排序取中位数；n = 0 → 0（判据按 0 报红）
+    if (n <= 0) return 0;
+    qsort(v, (size_t)n, sizeof *v, cmp_ms);
+    return n % 2 ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2;
+}
 static NSWindow *focus_window;
 static uint64_t focus_loss_ns;
 static const char *frontend;
@@ -364,11 +370,13 @@ static void run(void) {
         else if (!strcmp(frontend, "vk")) vk_frames();
         else exit(2);
         if (flap) {
-            // 期望（按 60 Hz 刻度手算，不跑被测实现）：间隔 3 的帧 50 ms、间隔 2 的帧 33.3 ms，各取第 90 帧以后的均值（避开开头换档）；
-            //   旧实现链路留在 30 Hz：间隔 3 取整成 2 刻度 ≈ 66.7 ms；留在 20 Hz：间隔 2 被拖成 50 ms；容差 ±10%
-            double sum[4] = {0}; int cnt[4] = {0};
-            for (int f = 90; f < 359; f++) { int i = flap_itv[f]; sum[i] += (flap_t[f + 1] - flap_t[f]) * 1000; cnt[i]++; }
-            double m3 = cnt[3] ? sum[3] / cnt[3] : 0, m2 = cnt[2] ? sum[2] / cnt[2] : 0;
+            // 期望（按 60 Hz 刻度手算，不跑被测实现）：间隔 3 的帧 50 ms、间隔 2 的帧 33.3 ms，各取第 90 帧以后的中位数（避开开头换档）；
+            //   旧实现链路留在 30 Hz：间隔 3 取整成 2 刻度 ≈ 66.7 ms；留在 20 Hz：间隔 2 被拖成 50 ms；容差 ±10%。
+            //   取中位数不取均值：间隔 2 的帧只有约 9 个，宿主忙时其中两帧各错过一个刻度（+16.7 ms）均值就到 37 ms 假红
+            //   （12-09 main 976d64b53 红 36.974 ms、复跑绿）；中位数量的是节拍器选的周期，旧实现的 50 / 66.7 ms 照样判红
+            static double d[4][360]; int cnt[4] = {0};
+            for (int f = 90; f < 359; f++) { int i = flap_itv[f]; d[i][cnt[i]++] = (flap_t[f + 1] - flap_t[f]) * 1000; }
+            double m3 = median_ms(d[3], cnt[3]), m2 = median_ms(d[2], cnt[2]);
             CHECK(m3 >= 50 * .90 && m3 <= 50 * 1.10, "来回切间隔3帧周期 %.3f ms（%d 帧），期望 50 ms", m3, cnt[3]);
             CHECK(m2 >= (1000.0 / 30) * .90 && m2 <= (1000.0 / 30) * 1.10, "来回切间隔2帧周期 %.3f ms（%d 帧），期望 33.333 ms", m2, cnt[2]);
         }
@@ -428,21 +436,34 @@ static void run(void) {
                 if (shown_n >= 45) break;
                 struct timespec pause = {0, 1000000}; nanosleep(&pause, NULL);
             } while (clock_s() < deadline);
-            double previous = 0, sum = 0; unsigned intervals = 0, unconfirmed = 0, discarded = 0;
+            double previous = 0, sum = 0, t0 = 0, t1 = 0; uint64_t n0 = 0, n1 = 0; unsigned intervals = 0, unconfirmed = 0, discarded = 0;
             // 无节拍控制扩大到240个实际周期（约1秒），覆盖合法FIFO合并；至少45次真实显示与时间判据不变。
             for (uint64_t n = first; n <= count; n++) {
                 double t = nvn_be_presented_time(n);
-                if (t > 0) { actual++; if (previous > 0) { sum += t - previous; intervals++; } previous = t; }
+                if (t > 0) { actual++; if (previous > 0) { sum += t - previous; intervals++; } previous = t; if (!n0) { n0 = n; t0 = t; } n1 = n; t1 = t; }
                 else if (t < 0) discarded++;
                 else unconfirmed++;
             }
             printf("呈现票号%llu..%llu：真实显示%d，明确丢弃%u，未确认显示%u（0不计成功）\n",
                 (unsigned long long)first, (unsigned long long)count, actual, discarded, unconfirmed);
-            CHECK(actual >= 45, "真实 GPU 呈现回调 %d/%d（系统丢弃不算显示）", actual, samples);
-            double shown = intervals ? sum * 1000 / intervals : 0;
             double display_ms = unpaced && link_hz > 0 ? 1000 / link_hz : target_ms;
-            CHECK(display_ms > 0 && shown >= display_ms * .90 && shown <= display_ms * 1.30,
-                "实际显示周期 %.3f ms / %u 次；期望 %.3f ms", shown, intervals, display_ms);
+            if (unpaced) {
+                CHECK(actual >= 45, "真实 GPU 呈现回调 %d/%d（系统丢弃不算显示）", actual, samples);
+                double shown = intervals ? sum * 1000 / intervals : 0;
+                CHECK(display_ms > 0 && shown >= display_ms * .90 && shown <= display_ms * 1.30,
+                    "实际显示周期 %.3f ms / %u 次；期望 %.3f ms", shown, intervals, display_ms);
+            } else {
+                // 有节拍：一票 = 一个游戏帧，按票号算显示周期 =（末张真实显示时刻 − 首张）÷ 两张之间的票数。
+                //   12-08 门禁机高负载两次红（gl / vk 浮层 60 Hz 格）：60 票只确认显示 42 / 44 张，确认张之间的间隔均值 24.4 / 22.9 ms，
+                //   但「间隔数 × 均值」= 1000 / 983 ms，60 票最多跨 59 个周期，每票约 16.9 / 16.7 ms：节拍没错，是窗口服务器没按时取图、中间的张被系统换掉。
+                //   旧判据把跨过丢张的间隔当一个周期，丢张就被算成周期变长。按票号算不受中间丢张影响；节拍真错（如按 33.3 ms 出帧）照样红。
+                //   丢张多少由负载决定，只要过半张真实显示；每隔一张丢一张（呈现路径系统性重复入队）正好一半，仍判红。
+                CHECK(actual * 2 > samples, "真实 GPU 呈现回调 %d/%d，须过半（系统丢弃不算显示；负载下丢张只作读数）", actual, samples);
+                double shown = n1 > n0 ? (t1 - t0) * 1000 / (double)(n1 - n0) : 0;
+                CHECK(display_ms > 0 && shown >= display_ms * .90 && shown <= display_ms * 1.30,
+                    "实际显示周期 %.3f ms（票 %llu..%llu 真实显示时刻跨度 ÷ 票数；确认张间隔均值 %.3f ms / %u 次，读数）；期望 %.3f ms",
+                    shown, (unsigned long long)n0, (unsigned long long)n1, intervals ? sum * 1000 / intervals : 0, intervals, display_ms);
+            }
         }
         if (check_hud) hud_result();
         printf("fps limit: %d/%d passed\n", checked - failed, checked); printf("%s t_fps_limit\n", failed ? "✗" : "✓"); fflush(stdout); exit(failed ? 1 : 0);

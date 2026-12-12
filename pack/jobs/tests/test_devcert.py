@@ -854,5 +854,27 @@ class RcodesignEnts(unittest.TestCase):
         self.assertFalse(any(":" in a for a in args))
 
 
+class SignAppBgTaskIds(unittest.TestCase):
+    """sign_app 改包名时后台任务标识前缀跟着换（真机：证书签名后 BGTaskSchedulerPermittedIdentifiers 还停在出壳包名上，「继续处理任务注册不了」、后台只剩约 30 秒）。
+    期望手写；写完 Info.plist 后第一步 entitlements 处截停，读盘上的 Info.plist"""
+    def test_bgtask_prefix_follows_bundle_id(self):
+        with tempfile.TemporaryDirectory() as d:
+            app = Path(d) / "S2Arm.app"; app.mkdir()
+            (app / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "dev.s2arm.shell", "CFBundleExecutable": "S2Arm",
+                "BGTaskSchedulerPermittedIdentifiers": ["dev.s2arm.shell.onphonepack.*", "other.vendor.task", "dev.s2arm.shellx.y"]}))
+            c = types.SimpleNamespace(engine=Path(d) / "engine")
+            class Stop(Exception): pass
+            with patch.object(devcert, "stored", return_value=("p12", b"prof", "pw")), patch.object(devcert, "rcodesign_path", return_value="rcs"), \
+                    patch.object(devcert, "inspect", return_value={"blocking": [], "bundleId": "io.s2arm.games.abcde12345", "teamId": "T"}), \
+                    patch.object(devcert, "parse_profile", return_value={}), patch.object(devcert, "entitlements", side_effect=Stop):
+                with self.assertRaises(Stop):
+                    devcert.sign_app(c, app, Path(d) / "sign.log")
+            got = plistlib.loads((app / "Info.plist").read_bytes())
+            self.assertEqual(got["CFBundleIdentifier"], "io.s2arm.games.abcde12345")
+            self.assertEqual(got["BGTaskSchedulerPermittedIdentifiers"],
+                             ["io.s2arm.games.abcde12345.onphonepack.*", "other.vendor.task", "dev.s2arm.shellx.y"])
+            self.assertEqual(got["CFBundleExecutable"], "S2Arm")
+
+
 if __name__ == "__main__":
     unittest.main()

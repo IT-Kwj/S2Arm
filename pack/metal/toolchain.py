@@ -8,7 +8,13 @@ downloads the pinned Apple MobileAsset, verifies its SHA-256, decrypts it with
   bin/metal
   bin/air-lld  (bin/metallib is a symlink)
   lib/clang/<version>/include/...
-  lib/clang/<version>/lib/darwin/libmetal_rt_osx.a
+  lib/clang/<version>/lib/darwin/libmetal_rt_*.a
+  bin/air-tt, bin/air-nt, bin/air-pack, bin/air-lipo (metal-tt / applegpu-nt / metal-nt / metal-pack / metal-lipo are symlinks;
+      metal-tt runs air-lipo beside itself to merge a multi-GPU archive),
+  lib/air-nt/, lib/applegpu*-nt/ (runtime metallibs), lib/libapplegpu*-nt.dylib, lib/wrapper-nt.dylib, lib/libMTLPasses.dylib
+      the pipeline-archive translator (metal-tt) and its Apple GPU backends: packs
+      ship pre-built pipelines (graphics/tools/direct/cs_pipelines.py /
+      base_pipelines.py), otherwise a device compiles every pipeline on first use
 
 It is used by the Linux launcher's one-click "offline shaders" setup.  The
 Metal tools are then executed through Darling (tools/darling-metal/xcrun), not
@@ -20,7 +26,9 @@ import argparse
 import base64
 import hashlib
 import json
+import mmap
 import os
+import re
 from pathlib import Path
 import shutil
 import ssl
@@ -30,14 +38,16 @@ import tempfile
 import urllib.error
 import urllib.request
 
-# Build 17B54 (Metal 32023.830), the minimal asset used by mini-metal-toolchain.
+# Build 27A266a (Metal 32023.921.5): the asset Xcode 27.1 installs.  12-08 moved off 17B54 (32023.830): that one
+# rejects iOS / macOS 27 deployment targets for metal-tt ("Architectures not supported for deployment target"), so
+# packs for 27 devices shipped no pipeline archives; Apple ships the 27 GPU backends (lib/applegpu25-nt) from this one.
 # Apple posts newer builds; S2Arm pins one so a release is reproducible.
 # The shader compiler is Apple's tool.
-VERSION = "17B54"
-URL = ("https://updates.cdn-apple.com/2025/mobileassets/022-20354/"
-       "192ADD28-31EE-43C8-972D-E5BED5FB1845/com_apple_MobileAsset_MetalToolchain/"
-       "637B0E26-E00A-488B-BA3B-CB50A8ECFD74.aar")
-SHA256 = "84f1cec3984878294777349e794f7bff0407e501a728bd600dc8605fa36abf6f"
+VERSION = "27A266a"
+URL = ("https://updates.cdn-apple.com/MobileAssets2026/mobileassets/022-22694/"
+       "A83C2B89-364B-4954-A45C-B86E3193F828/com_apple_MobileAsset_MetalToolchain/"
+       "E0AAC6EC-858D-41B2-91C3-3E653FC184CD.aar")
+SHA256 = "12e44e8047ca8ace6af3ff76d2800e4c45b2e245f15c24feeb4757400ee9ef09"
 # The archive key is not kept here: it is read at install time from Apple's own
 # MobileAsset catalog (Pallas), the same entry the asset URL above comes from.
 CATALOG_URL = "https://gdmf.apple.com/v2/assets"
@@ -86,9 +96,51 @@ def default_root() -> Path:
     return Path(value) if value else Path.home() / ".local/share/S2Arm/metal/toolchain"
 
 
-def available(root: Path | None = None) -> bool:
+# 随包管线（metal-tt）要的件：工具链根下的相对路径（glob），与 metal / air-lld 同一份资产、同一版本。
+#   只要 Apple GPU 后端，AMD / Intel 的不解（Mac 包与 iPhone 包都只给 Apple 芯片）
+TRANSLATOR_FILES = ("bin/air-tt", "bin/air-nt", "bin/air-pack", "bin/air-lipo", "lib/air-nt/*", "lib/applegpu-nt/*", "lib/applegpu25-nt/*", "lib/libapplegpu*-nt.dylib", "lib/wrapper-nt.dylib", "lib/libMTLPasses.dylib")
+# 同名入口：metal-tt 按调用名找 air-tt，air-tt 按 <厂商>-nt 名找翻译器、26 起的目标还要 metal-pack（都是指向本体的符号链接）
+# 认件只认二进制里自带的编译器版本串，不认 version.txt：那是安装时照常量写的，手拼的混装目录也会写成钉死版本。
+#   期望值实测自钉死资产（27A266a）解出的 bin/metal、air-lld、air-nt、air-pack，四件同为这一串。
+FRONTEND = "metalfe-32023.921.6"
+FRONTEND_FILES = ("bin/metal", "bin/air-lld")
+TRANSLATOR_VERSIONED = ("bin/air-nt", "bin/air-pack")
+_STAMP = re.compile(rb"metalfe-\d+(?:\.\d+)+")
+LINKS = {"metallib": "air-lld", "metal-tt": "air-tt", "applegpu-nt": "air-nt", "metal-nt": "air-nt", "metal-pack": "air-pack", "metal-lipo": "air-lipo"}
+
+
+def tool_version(path: Path) -> str | None:
+    """件里的 metalfe-<版本> 串（不止一种就按序用逗号连）；文件不在为 None，没有串为空串"""
+    path = Path(path)
+    if not path.is_file():
+        return None
+    with path.open("rb") as handle:
+        if os.fstat(handle.fileno()).st_size == 0:
+            return ""
+        with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            return ",".join(sorted({found.decode() for found in _STAMP.findall(data)}))
+
+
+def mismatches(root: Path | None = None, translator: bool = False) -> list[str]:
+    """不是钉死版本的件，如 ['bin/metal=metalfe-32023.830.2']；全对为空。translator 为真时连随包管线的件一起核"""
     root = Path(root or default_root())
-    return (root / "bin/metal").is_file() and (root / "bin/air-lld").is_file()
+    out = []
+    for rel in FRONTEND_FILES + (TRANSLATOR_VERSIONED if translator else ()):
+        got = tool_version(root / rel)
+        if got != FRONTEND:
+            out.append(f"{rel}={'缺' if got is None else got or '无版本串'}")
+    return out
+
+
+def available(root: Path | None = None) -> bool:
+    return not mismatches(root)
+
+
+def translator_available(root: Path | None = None) -> bool:
+    """随包管线能不能出：metal-tt 与至少一个 Apple GPU 后端都在"""
+    root = Path(root or default_root())
+    return ((root / "bin/air-tt").is_file() and any((root / "lib").glob("libapplegpu*-nt.dylib"))
+            and not mismatches(root, translator=True))
 
 
 def _run(command: list[str], **kwargs) -> subprocess.CompletedProcess:
@@ -178,59 +230,63 @@ def _find_one(root: Path, pattern: str) -> Path:
     return matches[0]
 
 
-def _extract_minimal(dmg: Path, work: Path) -> tuple[Path, Path]:
-    """Extract the Metal files from the cryptex DMG; return (metal, resource dir)."""
+def _extract_minimal(dmg: Path, work: Path) -> Path:
+    """Extract the Metal files from the cryptex DMG; return the usr/metal/<version> directory."""
     seven = os.environ.get("S2A_7Z") or shutil.which("7z") or shutil.which("7zz")
     if not seven:
         raise ToolchainError("7z is required to unpack Apple's MetalToolchain DMG")
     out = work / "xctoolchain"
+    base = "Metal.xctoolchain/usr/metal/*/"
     patterns = [
         "Metal.xctoolchain/usr/metal/current",
-        "Metal.xctoolchain/usr/metal/*/bin/metal",
-        "Metal.xctoolchain/usr/metal/*/bin/air-lld",
+        base + "bin/metal",
+        base + "bin/air-lld",
         # All clang resources: headers and every libmetal_rt_*/libair_rt_* for ios/osx/tvos/...
         # (extracting only libmetal_rt_osx.a makes `metal -target air64-apple-ios...` fail to open
         #  libmetal_rt_ios.a).
-        "Metal.xctoolchain/usr/metal/*/lib/clang/*",
+        base + "lib/clang/*",
+        *(base + pattern for pattern in TRANSLATOR_FILES),
         "Metal.xctoolchain/ToolchainInfo.plist",
     ]
     _run([seven, "x", "-y", f"-o{out}", str(dmg), *patterns])
-    metal = _find_one(out, "Metal.xctoolchain/usr/metal/*/bin/metal")
-    resource = metal.parent.parent / "lib/clang"
-    return metal, resource
+    return _find_one(out, "Metal.xctoolchain/usr/metal/*/bin/metal").parent.parent
 
 
 def install_from_directory(source: Path, root: Path | None = None) -> Path:
     """Normalize an existing Metal.xctoolchain / toolchain directory."""
     source = Path(source)
     root = Path(root or default_root())
-    if (source / "bin/metal").is_file():
-        metal, air, resource = source / "bin/metal", source / "bin/air-lld", source / "lib/clang"
-    else:
-        metal, resource = _extract_layout(source)
-        air = metal.parent / "air-lld"
-    if not metal.is_file() or not air.is_file():
+    version = source if (source / "bin/metal").is_file() else _find_one(source, "usr/metal/*/bin/metal").parent.parent
+    if not (version / "bin/metal").is_file() or not (version / "bin/air-lld").is_file():
         raise ToolchainError(f"{source} is not a Metal toolchain (metal / air-lld missing)")
-    _install(metal, air, resource, root)
+    _install(version, root)
     return root
 
 
-def _extract_layout(xctoolchain: Path) -> tuple[Path, Path]:
-    metal = _find_one(xctoolchain, "usr/metal/*/bin/metal")
-    return metal, metal.parent.parent / "lib/clang"
-
-
-def _install(metal: Path, air: Path, resource: Path, root: Path) -> None:
+def _install(version: Path, root: Path) -> None:
+    """version = 一份 usr/metal/<版本> 布局（bin/、lib/）：照原相对路径拷进 root，同名入口按 LINKS 现建。
+    先核源件版本串，不是钉死版本就整份拒装、root 里一个文件都不写"""
+    bad = mismatches(version, translator=(version / "bin/air-nt").is_file())
+    if bad:
+        raise ToolchainError(f"{version} is not MetalToolchain {VERSION} ({FRONTEND}): {', '.join(bad)}")
     root.mkdir(parents=True, exist_ok=True)
     bin_dir = root / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(metal, bin_dir / "metal")
-    shutil.copy2(air, bin_dir / "air-lld")
-    for path in (bin_dir / "metal", bin_dir / "air-lld"):
-        path.chmod(path.stat().st_mode | 0o111)
-    link = bin_dir / "metallib"
-    link.unlink(missing_ok=True)
-    link.symlink_to("air-lld")
+    for pattern in ("bin/metal", "bin/air-lld", *TRANSLATOR_FILES):
+        for path in sorted(version.glob(pattern)):
+            if path.is_symlink() or not path.is_file():
+                continue
+            destination = root / path.relative_to(version)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, destination)
+            if destination.parent == bin_dir:
+                destination.chmod(destination.stat().st_mode | 0o111)
+    for name, target in LINKS.items():
+        link = bin_dir / name
+        link.unlink(missing_ok=True)
+        if (bin_dir / target).is_file():
+            link.symlink_to(target)
+    resource = version / "lib/clang"
     if resource.is_dir():
         destination = root / "lib/clang"
         if destination.exists():
@@ -255,9 +311,7 @@ def install(root: Path | None = None,
         _download(url, asset, sha256, progress)
         _run([ipsw, "ota", "extract", str(asset), "--key-val", key, "-o", str(work / "unpack")])
         dmg = _find_one(work / "unpack", "**/*.dmg")
-        metal, resource = _extract_minimal(dmg, work)
-        air = metal.parent / "air-lld"
-        _install(metal, air, resource, root)
+        _install(_extract_minimal(dmg, work), root)
     return root
 
 

@@ -30,8 +30,11 @@ static id<MTLFunction> pull_fn(NvShader *vs) {   // 拉取入口（pull_entry）
     if (!vs->pfn_state) {
         vs->pfn_state = 2;
         size_t kl = strlen(vs->key); NSString *path = [NSString stringWithFormat:@"%.*s_bp", (int)(kl > 2 ? kl - 2 : kl), vs->key];
-        // _bp 逐键编（Build.cs PullBuild），不进合批库：入口就叫 main0_d（旧包 main0 / main0_z），不带 _b 合批的 fn_prefix（fnn）
-        NSError *e = nil; id<MTLLibrary> lib = lib_from_pack(path.UTF8String, &e); id<MTLFunction> f = lib_entry(lib, pull_entry(vs));
+        // _bp 按批合编（12-09 起，Build.cs PullFinish → VarBatches，同 _se / _vp）：批库里入口是 s<键>_main0_d；一批编不过退回逐键、旧包逐键编的入口就叫 main0_d（旧包 main0 / main0_z）。
+        //   按库里有没有带前缀的那个名字认（同 nvn_mtl.m se_packed）
+        NSError *e = nil; id<MTLLibrary> lib = lib_from_pack(path.UTF8String, &e);
+        NSString *pe = pull_entry(vs), *pb = [NSString stringWithFormat:@"s%.16s_%@", vs->key, pe];
+        id<MTLFunction> f = lib_entry(lib, lib && [lib.functionNames containsObject:pb] ? pb : pe);
         const char *why = !lib ? "no library" : !f ? "no entry point" : NULL;
         if (f && vs->rf.nb && argcheck_on() && [f newArgumentEncoderWithBufferIndex:vs->rf.abi].encodedLength != vs->arg_len) { why = "its argument buffer differs from the base library's"; f = nil; }
         if (f) { vs->pfn = f; vs->pull_lib = lib; vs->pfn_state = 1; g_pull_loaded++; }
@@ -126,12 +129,23 @@ static void hybrid_pkg_warm(void) API_AVAILABLE(macos(26.0), ios(26.0)) {
     if (!ps) MLOG("【黄】 hybrid pipelines: the package's warm-up pair did not serve (%s): the first lookup in the package's pulling bases pays the one-time setup",
                   e ? [e.localizedDescription componentsSeparatedByString:@"\n"].firstObject.UTF8String : !lib ? "its library did not load" : !vf || !ff ? "its functions are not in its library" : "no archive");
 }
+// 查一次随包拉取基础分两段计时（12-10 真机 x8：每次 43 ms，x7 2.2 ms、11-19 0.4–0.5 ms）：开（解压 + 写临时 + 打开）/ 查（按描述取管线），
+//   各记墙钟与本线程 CPU 时间：CPU 远小于墙钟 = 在等别的（编译服务、其他工人），不是查询本身慢
+static _Atomic uint64_t g_hy_q_open_ns, g_hy_q_open_cpu, g_hy_q_get_ns, g_hy_q_get_cpu, g_hy_q_n;
+static _Atomic uint64_t g_hy_q_infl_sum, g_hy_q_infl_max;   // 每次「查」开始时编译服务里在编的条数（g_par_inflight）：累加与最大，整局一行
+static uint64_t hy_cpu_ns(void) { struct timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 static id<MTLRenderPipelineState> hybrid_pkg_base(id bd, NvShader *vs, NvShader *fs) API_AVAILABLE(macos(26.0), ios(26.0)) {
     par_open_dir(); if (!g_par_bdir) return nil;
     NSString *path = [g_par_bdir stringByAppendingPathComponent:hybrid_pkg_name(vs, fs)];
+    uint64_t w0 = bp_now(), c0 = hy_cpu_ns();
     NSError *e = nil; int had = 0; id a = hybrid_pkg_open(path, &had, &e, 1);
+    uint64_t w1 = bp_now(), c1 = hy_cpu_ns();
     if (!had) { g_hy_pkg_nofile++; return nil; }
+    { uint64_t q = (uint64_t)atomic_load_explicit(&g_par_inflight, memory_order_relaxed), m = atomic_load_explicit(&g_hy_q_infl_max, memory_order_relaxed);
+      atomic_fetch_add_explicit(&g_hy_q_infl_sum, q, memory_order_relaxed); while (q > m && !atomic_compare_exchange_weak(&g_hy_q_infl_max, &m, q)) {} }
     id<MTLRenderPipelineState> ps = a ? [a newRenderPipelineStateWithDescriptor:bd error:&e] : nil;
+    atomic_fetch_add(&g_hy_q_n, 1); atomic_fetch_add(&g_hy_q_open_ns, w1 - w0); atomic_fetch_add(&g_hy_q_open_cpu, c1 - c0);
+    atomic_fetch_add(&g_hy_q_get_ns, bp_now() - w1); atomic_fetch_add(&g_hy_q_get_cpu, hy_cpu_ns() - c1);
     if (a) { os_unfair_lock_lock(&g_pbase_lock); if (!g_hy_pkg_open) g_hy_pkg_open = [NSMutableArray array]; [g_hy_pkg_open addObject:a]; os_unfair_lock_unlock(&g_pbase_lock); }
     if (ps) { g_hy_pkg_hit++; return ps; }
     uint64_t n = ++g_hy_pkg_miss;
@@ -165,6 +179,7 @@ static pbase_key pbase_key_of(MTLRenderPipelineDescriptor *d, NvShader *vs, NvSh
 static NSMutableSet<NSData *> *g_hy_pre_tried;   // g_pbase_lock
 static _Atomic uint64_t g_hy_pre_n, g_hy_pre_hit, g_hy_pre_ns;   // 预热里查了几把基底键 / 查中几把 / 查询耗时合计
 static int hybrid_prefetch(const pso_key *k, NvShader *vs, NvShader *fs) {   // → 1 查中、0 没查中、-1 没查（已有 / 查过 / 不走混合管线）
+    if (g_pb_only) return -1;   // 出包预建只写归档：取进 g_pbase 就一直常驻，留给开局首遇时自己取（nvn_pso_prebuild）
     if (!vs || !fs || !vs->has_pull || k->fc || k->fsfn || !hybrid_on()) return -1;
     if (pb_prefetch_full()) return -1;   // 管线额度到预热线：不再先取（不占额度），首遇时照旧在后台建
     if (@available(macOS 26.0, iOS 26.0, *)) {
@@ -207,7 +222,7 @@ static int hybrid_prebuild(const pso_key *k, NvShader *vs, NvShader *fs) {
         if (skip) return -1;
         id bd = pull_desc4(d, vs, fs, 1); NSError *e = nil; uint64_t t0 = bp_now();
         id<MTLRenderPipelineState> ps = hybrid_pkg_base(bd, vs, fs); int pkg = ps != nil;
-        if (!ps) ps = [g_hy_comp newRenderPipelineStateWithDescriptor:bd compilerTaskOptions:nil error:&e];
+        if (!ps) ps = PAR_INFLIGHT([g_hy_comp newRenderPipelineStateWithDescriptor:bd compilerTaskOptions:nil error:&e]);
         if (!pkg) atomic_fetch_add(&g_hy_pb_ns, bp_now() - t0);
         if (!ps) { uint64_t n = atomic_fetch_add(&g_hy_pb_fail, 1) + 1; if (n <= 8) MLOG("【红】 hybrid pipelines: building the pulling base ahead for vertex %s fragment %s failed: %s (that pair's first uses wait)", vs->key, fs->key, e.localizedDescription.UTF8String); return 0; }   // 占位留着：同 hybrid_get 建不出的那对
         atomic_fetch_add(pkg ? &g_hy_pb_pkg : &g_hy_pb_built, 1);
@@ -256,7 +271,7 @@ static __unsafe_unretained id<MTLRenderPipelineState> hybrid_get(const pso_key *
         if (!base) {
             g_hy_kicked++;
             dispatch_async(hybrid_q(), ^{ @autoreleasepool { NSError *e = nil; id<MTLRenderPipelineState> ps = hybrid_pkg_base(bd, vs, fs);
-                if (!ps) ps = [g_hy_comp newRenderPipelineStateWithDescriptor:bd compilerTaskOptions:nil error:&e];
+                if (!ps) ps = PAR_INFLIGHT([g_hy_comp newRenderPipelineStateWithDescriptor:bd compilerTaskOptions:nil error:&e]);
                 if (ps) { os_unfair_lock_lock(&g_pbase_lock); pb_base_put_locked(&bk, ps); os_unfair_lock_unlock(&g_pbase_lock); g_hy_bases++; }
                 else { uint64_t n = ++g_hy_base_fail; if (n <= 8) MLOG("【红】 hybrid pipelines: pulling base for vertex %s fragment %s failed: %s (that pair's first uses wait)", vs->key, fs->key, e.localizedDescription.UTF8String); } } });
             g_hy_none++; g_hy_last = HYW_FIRST; return nil;

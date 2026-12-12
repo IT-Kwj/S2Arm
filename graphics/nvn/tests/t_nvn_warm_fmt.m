@@ -5,7 +5,7 @@
 //      深度 260 + 模板 260、颜色全空 → 合法
 //   ② warm_parse 一份清单：R(颜色 0 = 252) + R(颜色 0 = 80、深度 252) + M(颜色 0 = 252) → 渲染任务 1 个（合法那行），网格任务 0 个，丢掉计数 2
 // 反证（修前）：同一单测编改前的 nvn_mtl.m → ② 渲染任务 2 个（坏行照建，设备上即中止）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, fails;
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "FAIL setup %s:%d %s\n", __FILE__, __LINE__, #x); exit(2); } } while (0)

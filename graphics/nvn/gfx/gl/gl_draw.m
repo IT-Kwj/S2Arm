@@ -518,8 +518,22 @@ static id<MTLRenderCommandEncoder> setup(MTLPrimitiveType primitive, uint32_t ve
     for (int k = 0; k < p->nblk; k++) {   // 命名统一块：绑定点上 glBindBufferBase 给的缓冲（存储随 BufferData / SubData 换新，已编码的绘制持有旧存储）
         struct gl_buffer *b = gl_name_get(&gl_buffers, gl_cur->ubo[p->blk[k].binding]);
         if (!b || !b->buf) { GLRED1("统一块 %s 的绑定点 %u 上没有缓冲（游戏没 glBindBufferBase）：不画", p->blk[k].name, p->blk[k].binding); gl_bad_feat++; return nil; }
-        size_t off = (size_t)gl_cur->ubo_off[p->blk[k].binding];
-        if (off + (size_t)p->blk[k].size > b->size) GLRED1("统一块 %s 要 %d 字节，绑定点缓冲只有 %zu 字节", p->blk[k].name, p->blk[k].size, b->size - off);
+        size_t off = (size_t)gl_cur->ubo_off[p->blk[k].binding], need = (size_t)p->blk[k].size;
+        if (off + need > b->size) {   // 绑的缓冲比块短（#2123 一款 2D 游戏：块 300、缓冲 288）：Switch 上越界读常量缓冲得 0；Metal 把小缓冲按 512 字节切片子分配，
+            //   越过长度读到的是切片里上一个被释放缓冲的残留（12-09 实测 M6：288 字节缓冲尾部 12 字节 199 / 200 次非 0）——按块大小补 0、拷本笔当时内容交给着色器
+            size_t have = off < b->size ? b->size - off : 0, mtl = (need + 15) & ~(size_t)15;   // MSL 结构按最大成员对齐取整（≤ 16）：块 20 字节在 Metal 里是 32
+            static int once_; if (!once_) { once_ = 1; GLOG("【黄】 统一块 %s 要 %zu 字节，绑定点缓冲只有 %zu 字节：按块大小补 0（同 Switch 越界读 0）", p->blk[k].name, need, have); }
+            id<MTLBuffer> tb = mtl > 4096 ? [gl_dev newBufferWithLength:mtl options:MTLResourceStorageModeShared] : nil;
+            uint8_t small[4096], *dst = tb ? (uint8_t *)tb.contents : small;
+            if (mtl > 4096 && !tb) { GLOG("【红】 统一块 %s 补 0 的临时缓冲分配失败（%zu 字节）：不画", p->blk[k].name, mtl); gl_bad_err++; return nil; }
+            memset(dst, 0, mtl); if (have) memcpy(dst, (const uint8_t *)b->buf.contents + off, have);
+            for (int st = 0; st < 2; st++) if (p->blk[k].slot[st] >= 0) {
+                NSUInteger at = (NSUInteger)p->blk[k].slot[st];
+                if (tb) { if (st) [re setFragmentBuffer:tb offset:0 atIndex:at]; else [re setVertexBuffer:tb offset:0 atIndex:at]; }
+                else if (st) [re setFragmentBytes:small length:mtl atIndex:at]; else [re setVertexBytes:small length:mtl atIndex:at];
+            }
+            continue;
+        }
         gl_buffer_ref(b);
         if (p->blk[k].slot[0] >= 0) [re setVertexBuffer:b->buf offset:off atIndex:(NSUInteger)p->blk[k].slot[0]];
         if (p->blk[k].slot[1] >= 0) [re setFragmentBuffer:b->buf offset:off atIndex:(NSUInteger)p->blk[k].slot[1]];

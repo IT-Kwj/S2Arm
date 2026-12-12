@@ -90,6 +90,22 @@ class Replay(unittest.TestCase):
         self.assertEqual(o.feed("progress", 4.0, None, "running", 1, 2, 3, 7), round((0 + 3 / 7) / 2, 4))
         self.assertEqual(o.feed("stage", 5.0, None, "running", 2, 2), 0.5)
 
+    def test_update_without_own_counter_moves_by_long_sub_counters(self):
+        # 12-09 #2875 Windows「更新这款」：共 2 步，第 1 步作业自己不报计数，只有阶段工具的子计数（直连库·翻译与收尾 n / 9069）。
+        #   原先子计数一概不认，第 1 步几小时 overall 恒 0。期望手算：本步没有自己的计数 → 按总数 ≥ 20 的子计数推（最多 0.95）；
+        #   短子计数 1/1 不算；两个长子计数同时在走取平均；换到第 2 步按步数从 0.5 起；成功才 1
+        o = overall.Overall()
+        self.assertEqual(o.feed("stage", 0.1, None, "running", 1, 2), 0.0)
+        self.assertEqual(o.feed("progress", 1.0, None, "running", 1, 2, 1, 1, sub=True), 0.0, "短子计数 1/1 不把本步算完")
+        self.assertEqual(o.feed("progress", 2.0, None, "running", 1, 2, 4534, 9069, sub=True), round((0 + 4534 / 9069) / 2, 4))
+        self.assertEqual(o.feed("progress", 3.0, None, "running", 1, 2, 9064, 9069, sub=True), round((0 + 0.95) / 2, 4), "本步子计数最多算到 0.95")
+        p = overall.Overall()
+        p.feed("stage", 0.1, None, "running", 1, 2)
+        self.assertEqual(p.feed("progress", 1.0, None, "running", 1, 2, 30, 100, sub=True, updates=[("直连抽取", 30, 100), ("S2Arm 抽取", 10, 100), ("拉取", 1, 1)]),
+                         round((0 + (0.3 + 0.1) / 2) / 2, 4), "两个长子计数取平均，短计数不进")
+        self.assertEqual(o.feed("stage", 4.0, None, "running", 2, 2), 0.5)
+        self.assertEqual(o.feed("result", 5.0, None, "succeeded"), 1.0)
+
     # ---- 12-05：没有历史（untimed）时，本步内按本步自己的进度条推（本机第一次出某种包，解包 79 秒整体一直 0%）。期望按事件手算 ----
     UNTIMED = [{"id": i, "expected": None, "source": "none", "samples": 0} for i in ("unpack", "refresh", "direct", "ipa")]   # 4 步等权
 

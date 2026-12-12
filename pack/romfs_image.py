@@ -134,9 +134,11 @@ def build(src_dir, out, root):
     print(f'🟢 单文件镜像 {img / 1e9:.2f} GB；资源包 {len(rows)} → {len(new)} 个文件，{out}')
 
 
-def materialize(pack, img_rel, size, want_sha, say=print, progress=None):
-    """按 <前缀>romfs.s2aidx 的文件顺序、<前缀>romfs.imgmap 的偏移，把 <前缀>romfs.files/ 里的文件（镜像形态：<前缀>romfs.std 里的）拼成 <前缀>romfs.img（先写 .part 再改名），
-    边拼边核：长度、sha256 都要等于 index.tsv 记的（size / want_sha），对不上删掉半份、报红。→ 写出的路径（调用方推完删）"""
+def stream_image(pack, img_rel, size, out, progress=None, skip=0):
+    """按 <前缀>romfs.s2aidx 的文件顺序、<前缀>romfs.imgmap 的偏移，把 <前缀>romfs.files/ 里的文件（镜像形态：<前缀>romfs.std 里的）依次写进 out（可写文件对象），
+    边写边算 sha256（长度、sha256 与 index.tsv 记的 size / want_sha 比，由调用方判）。→ (写出的字节, sha256 十六进制)。
+    推送端（tools/push_pack.py）直接喂给推送进程的标准输入，镜像不在电脑上落整份（12-09：现拼 26 GB 的 romfs.img 落在作业目录，外接盘被写满）。
+    skip：前这么多字节只读来算 sha256、不写（续传：机上已有前 skip 字节）"""
     pack = os.fspath(pack); prefix = img_rel[:-len('romfs.img')]
     std = os.path.join(pack, prefix + STD)
     im = std_image(std) if not os.path.isdir(os.path.join(pack, prefix, FILES)) and os.path.isfile(std) else None
@@ -146,24 +148,33 @@ def materialize(pack, img_rel, size, want_sha, say=print, progress=None):
     total, nf = struct.unpack_from('<qi', mb, 8)
     if nf != len(files) or total != size: raise Red(f'{prefix}romfs.imgmap 与索引对不上（文件 {nf} / {len(files)}，镜像长 {total} / {size}）')
     offsets = struct.unpack_from(f'<{nf}q', mb, 20)
-    dst = os.path.join(pack, img_rel); part = dst + '.part'
     h, pos = sha256_fast.new(), 0
-    import time; last = time.monotonic()   # progress(已拼字节)：每秒一次（装机页「准备资源（拼镜像）X / Y GB」）
+    import time; last = time.monotonic()   # progress(已拼字节)：每秒一次
+    for o, (_, n, rel) in zip(offsets, files):
+        if o < 0: continue
+        if o != pos: raise Red(f'{prefix}romfs.imgmap 偏移不连续：{rel} 记 {o}、应为 {pos}')
+        if im is not None and rel not in im: raise Red(f'{prefix}{STD} 里没有 {rel}')
+        with (im.open(rel) if im is not None else open(os.path.join(pack, prefix, FILES, rel), 'rb')) as f:
+            left = n
+            while left:
+                b = f.read(min(CHUNK, left))
+                if not b: raise Red(f'{prefix}{FILES}/{rel} 读不满')
+                h.update(b)
+                if pos + len(b) > skip: out.write(b[max(0, skip - pos):])
+                left -= len(b); pos += len(b)
+                if progress and time.monotonic() - last >= 1: progress(pos); last = time.monotonic()
+    return pos, h.hexdigest()
+
+
+def materialize(pack, img_rel, size, want_sha, say=print, progress=None):
+    """把镜像拼成 <前缀>romfs.img 落盘（先写 .part 再改名）：只给推不了流的路（没有 s2a-devpush、或工具太旧不认标准输入）用，推送端优先 stream_image。
+    长度或 sha256 与索引不符时照常推（维护者 11-17：校验不过不再整个拒绝，黄字说清）。→ 写出的路径（调用方推完删）"""
+    dst = os.path.join(os.fspath(pack), img_rel); part = dst + '.part'
     try:
         with open(part, 'wb') as w:
-            for o, (_, n, rel) in zip(offsets, files):
-                if o < 0: continue
-                if o != pos: raise Red(f'{prefix}romfs.imgmap 偏移不连续：{rel} 记 {o}、应为 {pos}')
-                if im is not None and rel not in im: raise Red(f'{prefix}{STD} 里没有 {rel}')
-                with (im.open(rel) if im is not None else open(os.path.join(pack, prefix, FILES, rel), 'rb')) as f:
-                    left = n
-                    while left:
-                        b = f.read(min(CHUNK, left))
-                        if not b: raise Red(f'{prefix}{FILES}/{rel} 读不满')
-                        h.update(b); w.write(b); left -= len(b); pos += len(b)
-                        if progress and time.monotonic() - last >= 1: progress(pos); last = time.monotonic()
-        if pos != size or h.hexdigest() != want_sha:   # 维护者 11-17：校验不过不再整个拒绝——坏也只坏这款的包，黄字说清后照常推
-            say(f'🟡 现拼的 {img_rel} 与索引不符（长 {pos} / {size}，sha256 {h.hexdigest()[:12]} / {want_sha[:12]}）：资源包里的文件被改过，照常继续；游戏里出问题时重打 iPhone 包')
+            pos, got = stream_image(pack, img_rel, size, w, progress)
+        if pos != size or got != want_sha:
+            say(f'🟡 现拼的 {img_rel} 与索引不符（长 {pos} / {size}，sha256 {got[:12]} / {want_sha[:12]}）：资源包里的文件被改过，照常继续；游戏里出问题时重打 iPhone 包')
         os.replace(part, dst)
     except BaseException:
         try: os.unlink(part)

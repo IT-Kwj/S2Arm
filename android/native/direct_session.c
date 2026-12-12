@@ -2,6 +2,7 @@
 #include "direct_session.h"
 #include "direct_vk.h"
 #include "direct_choice.h"   // direct-vulkan.txt 的唯一解析、AUTO 判定与 attempt 标记（#274）
+#include "direct_meta.h"     // meta.json 的 libraryName 与 [auto] 审计字段（宿主可测）
 #include "direct_callback.h"
 #include "direct/selection.h"   // NVN 直连的冻结选择（s2a_direct_lookup 的 nvnBootstrapLoader 分支）
 #include "vk_loader_shim.h"  // 窄 shim 的入口表（__wrap_* 在 vk_loader_shim.c；拦的是 Vulkan loader 一级的实例创建，归平台壳）
@@ -134,6 +135,17 @@ static void driver_log(const char *fmt, ...) {
     }
 }
 
+// 这一局实际用的驱动来源（外挂 / 系统 / 外挂失败回落），供宿主日志的 GPU 身份行后面打一行：driver_log 写在 loadRuntime 早期，
+//   不进诊断包里的宿主日志，玩家诊断里看不出驱动是不是自己导入的（12-09 高通编译器崩溃 7 份全判不了来源）
+static char g_driver_origin[384] = "系统驱动（没有选外挂驱动）";
+static void driver_origin_set(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_driver_origin, sizeof g_driver_origin, fmt, ap);
+    va_end(ap);
+}
+const char *s2a_android_vk_driver_origin(void) { return g_driver_origin; }
+
 // 回落系统驱动必须留一条红级（玩家与维护方在 logcat 只看【红】）；stderr 与 probe-result.txt 通道保留。
 static void driver_log_red(const char *fmt, ...) {
     char buf[1024];
@@ -143,6 +155,7 @@ static void driver_log_red(const char *fmt, ...) {
     va_end(ap);
     fprintf(stderr, "[vk-direct] %s\n", buf);
     __android_log_print(ANDROID_LOG_ERROR, "S2Arm", "【红】nvk driver: %s", buf);
+    driver_origin_set("系统驱动（外挂驱动没加载上，回落：%s）", buf);
     const char *ext = s2a_android_gpu_driver_external_dir ? s2a_android_gpu_driver_external_dir() : NULL;
     if (ext && ext[0] == '/') {
         char path[PATH_MAX];
@@ -218,28 +231,6 @@ static int stage_driver_dir(const char *src, const char *dst) {
     return result;
 }
 
-// meta.json 的 libraryName（只有一个键，不做完整 JSON 解析；目录分隔符一律拒绝）。
-static int meta_library(const char *dir, char *out, size_t cap) {
-    char path[PATH_MAX];
-    if (snprintf(path, sizeof path, "%s/meta.json", dir) >= (int)sizeof path) return -1;
-    FILE *f = fopen(path, "rb");
-    if (!f) return -1;
-    char buf[8192];
-    size_t n = fread(buf, 1, sizeof buf - 1, f);
-    fclose(f);
-    buf[n] = 0;
-    const char *key = strstr(buf, "\"libraryName\"");
-    if (!key) return -1;
-    const char *colon = strchr(key + 13, ':');
-    if (!colon) return -1;
-    const char *begin = strchr(colon, '"');
-    if (!begin) return -1;
-    const char *end = strchr(begin + 1, '"');
-    if (!end || end == begin + 1 || (size_t)(end - begin - 1) >= cap) return -1;
-    memcpy(out, begin + 1, (size_t)(end - begin - 1));
-    out[end - begin - 1] = 0;
-    return strchr(out, '/') || strchr(out, '\\') ? -1 : 0;
-}
 
 // 选择值：环境变量 > 系统属性 > 外部私有目录的 selected.txt。
 // 来源口径：发布包里玩家只能走第二支的界面选驱动；这三条都是开发入口，只有 adb / 调试环境写得进去。
@@ -351,7 +342,7 @@ static void *custom_driver_open(const char *state_dir) {
         char staged[PATH_MAX], staged_lib[PATH_MAX], library[128];
         struct stat st;
         if (snprintf(staged, sizeof staged, "%s/gpu_drivers/%s", files, base) >= (int)sizeof staged ||
-            meta_library(dir, library, sizeof library) != 0 ||
+            s2a_meta_library(dir, library, sizeof library) != 0 ||
             snprintf(staged_lib, sizeof staged_lib, "%s/%s", staged, library) >= (int)sizeof staged_lib) {
             fprintf(stderr, "[vk-direct] 自定义驱动：%s 不像驱动目录（meta.json/libraryName）\n", dir);
             driver_log("外部驱动目录不可用（meta.json/libraryName）");
@@ -369,7 +360,7 @@ static void *custom_driver_open(const char *state_dir) {
     }
     driver_log("加载目录=%s", dir);
     char library[128], lib[PATH_MAX], hooks[PATH_MAX], driver_dir[PATH_MAX + 1];
-    if (meta_library(dir, library, sizeof library) != 0) {
+    if (s2a_meta_library(dir, library, sizeof library) != 0) {
         fprintf(stderr, "[vk-direct] 自定义驱动：%s/meta.json 没有可用的 libraryName\n", dir);
         driver_log_red("驱动加载失败：%s/meta.json 没有可用的 libraryName（来源 %s）；回落系统驱动", dir, how);
         return NULL;
@@ -413,6 +404,12 @@ static void *custom_driver_open(const char *state_dir) {
         return NULL;
     }
     fprintf(stderr, "[vk-direct] 自定义驱动已加载：%s%s（来源 %s；hooks 在 %s）\n", driver_dir, library, how, hooks);
+    // 驱动包自己报的名字 / 版本（meta.json 的 name / driverVersion）并进同一行来源：诊断包里一行看出这一局用的哪个驱动、从哪来（#2935）
+    char meta_name[96] = "", meta_version[96] = "";
+    s2a_meta_string(dir, "name", meta_name, sizeof meta_name);
+    s2a_meta_string(dir, "driverVersion", meta_version, sizeof meta_version);
+    driver_origin_set("外挂驱动 %s%s（name=%s，version=%s，选择来源 %s）", driver_dir, library,
+                      meta_name[0] ? meta_name : "无", meta_version[0] ? meta_version : "无", how);
     driver_log("adrenotools_open_libvulkan=ok");
     g_custom_loader = handle;
     s2a_vk_loader_shim shim = {0};
@@ -765,6 +762,14 @@ uint64_t s2a_direct_lookup(const char *name) {
             abort();
         }
         return (uint64_t)(uintptr_t)sw_xstack_wrap(name, (void *)h_nvnBootstrapLoader);   // 对齐 gfxmode.c 的 Apple 侧包装
+    }
+    // 直连档唯一按 SDK 函数名接管的例外（理由与范围见 nvn/nvgr_import_guard.c）：gralloc 句柄导入失败时输出置空并打一行
+    if (name && !strcmp(name, "nvgr_import_nvrmsurface")) {
+        const struct s2a_direct_selection *selection = s2a_direct_selection_current();
+        extern uint64_t s2a_guest_resolve(const char *name) __attribute__((weak));
+        extern void *s2a_nvgr_import_guard_entry(uint64_t original) __attribute__((weak));
+        if (!selection || selection->mode != 1 || !s2a_guest_resolve || !s2a_nvgr_import_guard_entry) return 0;
+        return (uint64_t)(uintptr_t)s2a_nvgr_import_guard_entry(s2a_guest_resolve(name));
     }
     void *ns2 = name ? ns2_sdk_entry(name) : NULL;
     if (ns2) {

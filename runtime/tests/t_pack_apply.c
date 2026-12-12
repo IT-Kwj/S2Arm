@@ -94,9 +94,9 @@ static void boundary_cases(const char *T) {
 unsigned s2a_pack_repair_modes_as(const char *docs, const char *root, unsigned self_uid); extern unsigned s2a_pack_repair_self_override; unsigned s2a_pack_repair_tree(const char *dir);
 const char *s2a_img_scan_skipped(void);
 unsigned s2a_foreign_scan(const char *home, uint64_t *bytes, char *line, size_t n); unsigned s2a_foreign_scan_as(const char *home, unsigned self_uid, uint64_t *bytes, char *line, size_t n);
-// 压缩传输的 game.img 块（v0.5.0，runtime/src/pack_apply.c img_unzst；块大小本单测编成 64 KB，见 runtime/tests/mk/pack_apply.mk）。
-//   夹具：合成单一 IMG（头 + 规律字节 + 文件尾 40 字节空目录表，长 2 × 64 KB + 5000），按 64 KB 切 3 块，每块用 zstd 命令行（没有就 Python zstd 模块）
-//   各压成一帧，放进 .incoming。期望手写：解完 game.img 与源逐字节相同、块全删、.applied = 清单号；缺块 / 坏帧 / 截短 → 截短包码、块与 .pushed 都删
+// 旧版电脑压缩推留下的 game.img 块（v0.5.0–0.7.x：.incoming/game.img.<号>.<块>.zst；12-09 起电脑原样直写 game.img，runtime/src/pack_apply.c zchunk_drop 只删不解）。
+//   夹具：合成单一 IMG（头 + 规律字节 + 文件尾 40 字节空目录表，长 2 × 64 KB + 5000）当电脑直写好的 game.img；另把一份内容不同的旧镜像按 64 KB 切 3 块，
+//   每块用 zstd 命令行（没有就 Python zstd 模块）压成一帧放进 .incoming（同一份包号，改前会被解开盖掉 game.img）。期望手写见各条
 #define ZC 65536
 static char g_zcmd[64];   // 压缩命令：zstd 命令行或 python3
 static int zstd_pick(void) {
@@ -128,44 +128,32 @@ static void zsetup(const char *docs, const uint8_t *src, size_t L, unsigned chun
 }
 static int zleft(const char *root) { char c[1600]; snprintf(c, sizeof c, "ls '%s/.incoming' | grep -c 'zst$' | grep -qx 0", root); return sh(c) != 0; }   // 还有 .zst → 1
 static void zst_cases(const char *T) {
-    if (!zstd_pick()) { printf("⚠ t_pack_apply：没有 zstd 命令行也没有 Python zstd 模块，压缩块用例没跑\n"); return; }
-    size_t L = 2 * ZC + 5000; uint8_t *src = calloc(1, L);
+    if (!zstd_pick()) { printf("⚠ t_pack_apply：没有 zstd 命令行也没有 Python zstd 模块，旧压缩块用例没跑\n"); return; }
+    size_t L = 2 * ZC + 5000; uint8_t *src = calloc(1, L), *old = malloc(L);
     memcpy(src, "S2AIMG01", 8); uint32_t fmt = 1; memcpy(src + 8, &fmt, 4);
     uint64_t to = L - 40, tl = 40, tot = L; memcpy(src + 112, &to, 8); memcpy(src + 120, &tl, 8); memcpy(src + 128, &tot, 8);
     for (size_t i = 16384; i < L - 40; i++) src[i] = (uint8_t)(i / 7 * 13);
     uint32_t slots = 1; memcpy(src + L - 40, &slots, 4);   // 空目录表：1 个空槽、0 条
-    char D[1300], R[1400], p[1600], c[3000], sp[1400]; struct stat st;
+    memcpy(old, src, L); for (size_t i = 16384; i < L - 40; i++) old[i] ^= 0x5a;   // 旧镜像：同头、正文不同
+    char D[1300], R[1400], p[1600], c[3000], sp[1400];
     snprintf(sp, sizeof sp, "%s/zsrc.img", T); wfile(sp, src, L);
-    // Ⓐ 三块齐、机上有一份更长的旧 game.img、另有别的版本的块和一个空的本版块名：待导入 → 解开后逐字节相同、块全删、.applied = zz1、日志 3 行进度
-    snprintf(D, sizeof D, "%s/zA", T); s2a_pack_root(R, sizeof R, D); zsetup(D, src, L, 7, -1);
+    // Ⓐ 电脑已直写好 game.img（= src），.incoming 里有同一份包号的 3 个旧块（解开是 old）、别的版本的一块、一个空块 →
+    //   解包成功、game.img 仍与 src 逐字节相同（改前：旧块被解开盖成 old）、.incoming 不留 .zst、日志 5 行「删掉旧版电脑压缩推留下的块」、.applied = zz1
+    snprintf(D, sizeof D, "%s/zA", T); s2a_pack_root(R, sizeof R, D); zsetup(D, old, L, 7, 0);
+    snprintf(p, sizeof p, "%s/game.img", R); wfile(p, src, L);
     snprintf(p, sizeof p, "%s/.incoming/game.img.eeeeeeeeeeeeeeee.0000.zst", R); wfile(p, "old", 3);
     snprintf(p, sizeof p, "%s/.incoming/game.img.%s.0009.zst", R, ZSHA); wfile(p, "", 0);
-    CHECK(s2a_import_state(D) == 1, "Ⓐ 有压缩块 → 待导入（实际 %d）", s2a_import_state(D));
     int rc = s2a_pack_apply(D); snprintf(p, sizeof p, "%s/game.img", R);
-    CHECK(rc == 0, "Ⓐ 解压缩块应成功：%s", s2a_pack_apply_failure());
-    CHECK(same(p, sp), "Ⓐ 解出的 game.img 应与源逐字节相同");
-    CHECK(!zleft(R), "Ⓐ 解完 .incoming 里不留 .zst（含别的版本、空块）");
-    snprintf(c, sizeof c, "test \"$(cat '%s/.applied')\" = zz1 && test \"$(grep -c '进度：解开 game.img.%s.000' '%s/unpack.log')\" = 3", R, ZSHA, D);
-    CHECK(sh(c) == 0, "Ⓐ .applied = zz1、解包日志 3 行块进度");
-    // Ⓑ 第 0 块上次已解进去（game.img 有前 64 KB、块已删），只剩第 1、2 块 → 接着解，逐字节相同
-    snprintf(D, sizeof D, "%s/zB", T); s2a_pack_root(R, sizeof R, D); zsetup(D, src, L, 6, ZC);
-    rc = s2a_pack_apply(D); snprintf(p, sizeof p, "%s/game.img", R);
-    CHECK(rc == 0 && same(p, sp), "Ⓑ 接着解剩下的块应成功且逐字节相同（rc %d：%s）", rc, s2a_pack_apply_failure());
-    // Ⓒ 缺中间一块（只有第 0、2 块）→ 失败、截短包码、块与 .pushed 都删
-    // Ⓓ 第 1 块中间改一个字节（帧坏 / 校验不对）→ 同上
-    // Ⓔ 第 2 块去掉最后一个字节（截短）→ 同上
-    for (int v = 0; v < 3; v++) {
-        snprintf(D, sizeof D, "%s/z%c", T, 'C' + v); s2a_pack_root(R, sizeof R, D); zsetup(D, src, L, v == 0 ? 5 : 7, 0);
-        if (v) { snprintf(p, sizeof p, "%s/.incoming/game.img.%s.%04d.zst", R, ZSHA, v); CHECK(stat(p, &st) == 0, "Ⓓ/Ⓔ 块在");
-            if (v == 1) { FILE *f = fopen(p, "r+b"); fseek(f, st.st_size / 2, SEEK_SET); int ch = fgetc(f); fseek(f, st.st_size / 2, SEEK_SET); fputc(ch ^ 0x5a, f); fclose(f); }
-            else CHECK(truncate(p, st.st_size - 1) == 0, "Ⓔ 截掉一个字节"); }
-        rc = s2a_pack_apply(D);
-        snprintf(p, sizeof p, "%s/.pushed", R);
-        CHECK(rc != 0 && !strcmp(s2a_pack_apply_code(), "ios_install_pack_truncated"), "%s 应失败且给截短包码（rc %d 码 %s：%s）", v == 0 ? "Ⓒ 缺块" : v == 1 ? "Ⓓ 坏帧" : "Ⓔ 截短", rc, s2a_pack_apply_code(), s2a_pack_apply_failure());
-        CHECK(!zleft(R) && stat(p, &st) != 0, "%s 失败后块与 .pushed 都应删掉（下次电脑端整份重推）", v == 0 ? "Ⓒ" : v == 1 ? "Ⓓ" : "Ⓔ");
-        CHECK(strstr(s2a_pack_apply_failure(), v == 0 ? "缺压缩块" : v == 1 ? "压缩块" : "截短"), "%s 失败原因应说清（%s）", v == 0 ? "Ⓒ" : v == 1 ? "Ⓓ" : "Ⓔ", s2a_pack_apply_failure());
-    }
-    free(src);
+    CHECK(rc == 0, "Ⓐ 解包应成功：%s", s2a_pack_apply_failure());
+    CHECK(same(p, sp), "Ⓐ game.img 应仍是电脑直写的那份（旧压缩块不解）");
+    CHECK(!zleft(R), "Ⓐ .incoming 里不留 .zst（本版旧块、别的版本、空块都删）");
+    snprintf(c, sizeof c, "test \"$(cat '%s/.applied')\" = zz1 && test \"$(grep -c '删掉旧版电脑压缩推留下的块' '%s/unpack.log')\" = 5", R, D);
+    CHECK(sh(c) == 0, "Ⓐ .applied = zz1、解包日志 5 行删块");
+    // Ⓑ 已就绪的这款 .incoming 里再出现一个旧块：导入状态不变（改前判成「待导入」）
+    int st0 = s2a_import_state(D);
+    snprintf(p, sizeof p, "%s/.incoming/game.img.%s.0000.zst", R, ZSHA); wfile(p, "x", 1);
+    CHECK(s2a_import_state(D) == st0, "Ⓑ 旧压缩块不让已就绪的这款变成待导入（前 %d 后 %d）", st0, s2a_import_state(D));
+    free(src); free(old);
 }
 // 小游戏包 .s2arm 导入（s2a_s2arm_import，0.6.0 通用壳）：合成包（无游戏数据），期望手写：
 //   ① 导好：程序进 program/v-<image_sha256 前 16 位>-s2arm/、清单补上 dir 换上、派生件进 资源包/、临时 tar 不留；游戏号按大写
@@ -674,7 +662,8 @@ int main(void) {
           CHECK(s2a_game_install_state(pd, "0100C2500FC20000") == 0, "没放资源 → 0 不显示");
           { char ec[2400]; snprintf(ec, sizeof ec, "mkdir -p '%s/games/0100C2500FC20001/资源包'", pd); sh(ec);
             CHECK(s2a_game_install_state(pd, "0100C2500FC20001") == 0, "剃刀 #26：资源包在但是空的 → 0 不显示（0 只留给这种）"); }
-          snprintf(qc, sizeof qc, "printf 'abc123' > '%s/.applied'", qr); sh(qc);
+          // .img_extracted：本版解开 IMG 后同时写的「按内容解过」标记（D-6BQ7）；夹具模拟本版已解开过的包，一并写上（没有它的存量机见 ⑬h）
+          snprintf(qc, sizeof qc, "printf 'abc123' > '%s/.applied' && printf 'abc123' > '%s/.img_extracted'", qr, qr); sh(qc);
           IS(2, ".applied 等于清单但缺 main.npdm（审计 P2-212）→ 2 待解开（库解开时核对报出缺文件；原先经「新清单没到」判在传、又没有 .transfer → 0 从库里消失，剃刀 #24 / #26）");
           snprintf(qc, sizeof qc, "printf x > '%s/exefs/main.npdm'", qr); sh(qc);
           IS(1, ".applied 等于清单、main.npdm 在 → 1 就绪");
@@ -753,6 +742,27 @@ int main(void) {
       CHECK(sh(c) == 0, "⑬d 已在且长度对的不重写（修改时间不变）");
       snprintf(c, sizeof c, "printf '\\011' | dd of='%s/game.img' bs=1 seek=8 conv=notrunc 2>/dev/null && rm -rf '%s/exefs' && printf '' > '%s/.applied'", G, G, G); sh(c);
       CHECK(s2a_pack_apply(D) == 0, "⑬e 格式号 9（维护者 11-17：版本号不认不再整个拒绝）→ 打一行后按格式 1 照常解开");
+      // ⑬g D-6BQ7（12-10 iPhone 实测）：新 IMG 里 ctl/control.nacp 内容变了、长度没变（NACP 固定 0x4000 字节，游戏更新 / 改存档属主都是这样），
+      //   机上旧的那份原先按「长度对就跳过」留着，宿主照读旧 NACP。期望 = 新夹具文件本身：同长度不同内容要换成新内容，.applied = 新清单号
+      snprintf(c, sizeof c, "printf NACQ > '%s/src/nacp2' && printf 'exefs/main.npdm\t%s/src/npdm\nctl/control.nacp\t%s/src/nacp2\n' > '%s/src/others2.tsv'"
+               " && python3 '%s/pack/img.py' build - '%s/src/others2.tsv' '%s/game.img' --gid 0100abcd00000000 --pack-id img124 > /dev/null"
+               " && printf 'game.img\t%%s\tx\nshaders/direct/keys.tsv\t1\tx\n' $(stat -f %%z '%s/game.img' 2>/dev/null || stat -c %%s '%s/game.img') > '%s/index.tsv'"
+               " && printf '{\"version\":3,\"format\":\"img\",\"imgFile\":\"game.img\",\"index_sha256\":\"img124\"}' > '%s/manifest.json'",
+               D, D, D, D, R, D, G, G, G, G, G); CHECK(sh(c) == 0, "⑬g 造同长度新 IMG 夹具");
+      CHECK(s2a_pack_apply(D) == 0, "⑬g 应用新 IMG 成功");
+      snprintf(c, sizeof c, "cmp -s '%s/src/nacp2' '%s/ctl/control.nacp' && cmp -s '%s/src/npdm' '%s/exefs/main.npdm' && test \"$(cat '%s/.applied')\" = img124", D, G, D, G, G);
+      CHECK(sh(c) == 0, "⑬g 同长度不同内容的 ctl/control.nacp 换成新 IMG 里的、内容相同的 main.npdm 照旧、.applied = img124");
+      // ⑬h 存量机（12-10）：修复前已应用过这份 IMG——.applied 已是 img124、没有 .img_extracted、机上 ctl 是同长旧内容。
+      //   期望：升级后首启判待导入（状态 1），解一遍后 ctl 换成 IMG 里的、内容相同的 main.npdm 不重写（修改时间不变）、标记 = img124、状态就绪
+      snprintf(c, sizeof c, "printf NACP > '%s/ctl/control.nacp' && rm -f '%s/.img_extracted' && touch -t 202001010000 '%s/exefs/main.npdm'", G, G, G);
+      CHECK(sh(c) == 0, "⑬h 造存量机现场");
+      CHECK(s2a_import_state(D) == 1, "⑬h 没有按内容解过的标记 → 待导入（状态 %d）", s2a_import_state(D));
+      CHECK(s2a_pack_apply(D) == 0, "⑬h 首启再解一遍成功");
+      snprintf(c, sizeof c, "cmp -s '%s/src/nacp2' '%s/ctl/control.nacp' && test \"$(cat '%s/.img_extracted')\" = img124"
+               " && test \"$(stat -f %%m '%s/exefs/main.npdm' 2>/dev/null || stat -c %%Y '%s/exefs/main.npdm')\" = \"$(date -j -f %%Y%%m%%d%%H%%M%%S 20200101000000 +%%s 2>/dev/null || date -d 2020-01-01T00:00 +%%s)\"",
+               D, G, G, G, G);
+      CHECK(sh(c) == 0, "⑬h 旧 ctl 被纠正、标记 = img124、内容相同的 main.npdm 没重写");
+      CHECK(s2a_import_state(D) == 0, "⑬h 纠正后就绪（状态 %d）", s2a_import_state(D));
       { // ⑬f D-4VAX（本体目录表路径区错位：表里出现「…/0100000000000823/」这种相邻两条路径首尾拼成的一截，原先当文件写 → 每次同一处 -4 EISDIR）：
         //   读表自检，路径以「/」结尾 / 有重复路径 = 本体被改坏 → 不硬解，判 IMG 坏（码 ios_install_img_corrupt），现场写明。期望手写
         // 两条都先用 img.py 造合法表、再在文件里改字节（img.py 自己不写「/」结尾项、也不写重复项，见 pack/img.py toc_bytes）：
@@ -1240,7 +1250,7 @@ int main(void) {
         snprintf(c, sizeof c, "chmod 755 '%s'; test -s '%s/.incoming/1_000.tar' && test ! -e '%s/manifest.json' && ! ls -d '%s'.s2a-old-* >/dev/null 2>&1 && grep -q q7 '%s/资源包/manifest.json'", G1, N1, N1, N1, G1);
         CHECK(r8 == -2 && sh(c) == 0, "⑮⑧c 第二步改名失败：返回 -2（实际 %d）、新位置原样（待解包在、没有清单）、没留挪开的副本、旧位置在", r8);
         snprintf(c, sizeof c, "rm -rf '%s/资源包'", G1); sh(c);
-        snprintf(c, sizeof c, "set -e; printf '{\"index_sha256\": \"abc\"}' > '%s/manifest.json'; printf abc > '%s/.applied'; mkdir -p '%s/exefs'; head -c 100 /dev/urandom > '%s/exefs/main.npdm'; rm -rf '%s/.incoming'", N1, N1, N1, N1, N1);
+        snprintf(c, sizeof c, "set -e; printf '{\"index_sha256\": \"abc\"}' > '%s/manifest.json'; printf abc > '%s/.applied'; printf abc > '%s/.img_extracted'; mkdir -p '%s/exefs'; head -c 100 /dev/urandom > '%s/exefs/main.npdm'; rm -rf '%s/.incoming'", N1, N1, N1, N1, N1, N1);
         sh(c);
         // ⑧e 审计 P1-169 余项（改前读数要的那一款）：新位置已就绪（清单 abc、.applied abc、本体 game.img 在），旧位置 .incoming 里只有一个 1024 字节全零 tar
         //   （空包：只有归档结束块，没有一个条目）、没有清单。期望按规则手写：空包不算新推送 → 新位置已就绪 → 删旧的重复（返回 1）；新位置的 game.img 还在、清单还是 abc

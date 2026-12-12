@@ -111,7 +111,7 @@ run	测试出包	记分板 / 全绿 / 里程碑 tsv	只追加单行（< 4 KB 原
 ~/.s2arm/run/s2arm/apponly	测试出包	只换 App 程序快道的包目录（tools/app_only.sh：<款>-<提交>/pkg = 新 ipa + 登记包快照克隆）	每款只留最近两份；登记时 sched.sh pkg 另存快照，删这里不影响已登记的
 ~/.s2arm/run/s2arm/gate_data/dsh	测试出包	S2A.Dsh 门禁考卷的冻结输入（动森包目录 + 表，graphics/tools/direct/tests/t_dsh.sh freeze 写，inputs.sha 核内容）；生产出库不读不写	只读；只有人工 freeze 时写（已在就拒绝）
 ~/.s2arm/run/s2arm/cache/gate_dsh	测试出包	S2A.Dsh 门禁考卷：被测树的离线链对冻结输入只出抽样键（<输入指纹>-<链版本>-<键表>/，cas/ 内容寻址）；生产出库不读不写	临时目录出完 mv 成品（先到的留下）；只留最近 3 份
-~/.colima	基础设施线（本机 colima 虚拟机，安卓 Linux CTest 门禁子项）	colima 实例与配置；s2a-start.lock 是起实例的单实例锁（android/linux_ctest.sh、tools/colima_setup.sh 共用）	起实例先 mkdir 锁、pid 写进锁目录，持锁进程已死才清；只有 colima 自己写实例数据
+~/.colima	基础设施线（本机 colima 虚拟机，安卓 Linux CTest / Vulkan 容器门禁子项）	colima 实例与配置；s2a-start.lock.flock 是起 / 停实例的单实例锁（tools/colima_up.sh、tools/colima_setup.sh 与本机闲置巡查共用）；s2a-last-use 是最近一次按需拉起的时刻（巡查判闲置用）	起停都先拿内核文件锁（tools/plock.sh），持锁进程退出内核即放；s2a-last-use 只 touch；只有 colima 自己写实例数据
 ~/Library/Caches/colima/caches	基础设施线（colima 镜像缓存）	colima 系统镜像缓存（文件名 = 镜像地址的 sha256）；tools/colima_setup.sh 经代理下好、核过 SHA512 后放进来	先下到缓存外临时文件，核对通过才 mv 进来（colima start 失败会清空整个缓存目录，10-29）
 ~/Library/Caches/s2a_vulkan	一次成功线（Vulkan 容器单测）	tests/vulkan/run.sh 挂进容器 /cache；shader_cases/<编译输入摘要>/translator 存编好的 ShaderCases.dll（tests/shader_cases/run.py build_key）	内容寻址：未命中编完拷进同目录临时名再整目录 rename，同键并发只落一份；只留最近 8 份；删了只让下次冷编
 ~/.s2arm/run/s2arm/cache/testres	列车线	门禁单测结果缓存（tools/test_cache.py，tools/gate.sh 用；键 = 单测名 + 输入文件内容哈希 + 工具链指纹，一键一个空文件，只记绿；gate-host 上在远端假家目录下）	内容寻址；写 .<键>.<pid>.tmp 再 os.replace，同键并发写结果相同；读方只看文件在不在
@@ -127,3 +127,6 @@ run	测试出包	记分板 / 全绿 / 里程碑 tsv	只追加单行（< 4 KB 原
 ~/.s2arm/run/s2arm/gate_depskip	合入运维	runtime 钩子按源文件跳组的缓存（src.<规则哈希>/<组>.txt 源文件清单、full.<日期> 当天已全跑标记）	写入只发生在钩子跑时；规则文件一变换新目录，旧的可随时删
 ~/.cargo/bin/cargo	构建工具	Rust 工具链（门禁机 PATH 里没有 cargo 时按它找，tests/pc_selfsign_test.sh；同 launchers/macos/bundle_engine.py）	只读
 /tmp/s2a-plumesign-target	构建工具	自编 plumesign 的 macOS 编译目录（tools/plumesign_build.py FIXED_TARGET：苹果链接器把目标文件绝对路径算进 LC_UUID，固定路径才能逐字节可重复）	cargo 自带编译目录文件锁，同时编会排队；--clean 只在核可重复时手动用
+~/.local/share/vulkan	构建工具	Linux 宿主用户级装的 Vulkan 加载器配置（icd.d/lvp_icd*.json 的 lavapipe ICD、explicit_layer.d 的 Khronos validation 层；tests/android_vk_extra_test.sh 与 android/tests/vk/run.sh 同一查找顺序）	只读：单测只查找、不写；由宿主环境准备时装好
+~/.cache/s2arm-build/codecs/sources	构建工具	codecs 固定版本源码包 <sha256>.tar.gz|tar.xz（android/codecs/cache.sh codec_source_path；codecs/build.sh --prepare-sources 写入；门禁 tests/avc_codec_test.sh 只读取 libavc 包；跟 S2A_BUILD_CACHE 走）	写方同目录 mktemp 临时文件、核过 sha256 才 mv 落位，读方只见完整文件；读方用前核 sha256；按 sha 命名不覆盖不同内容；可整目录删，缺件门禁退 75（环境未就绪）
+/tmp/s2a-t	出包编排	POSIX 临时目录短入口（pack/orch/oneclick_win.py posix_short_temp：工作目录 tmp 超套接字路径线时 TMPDIR 指这里，软链回工作目录）	名字 = 目标路径哈希，同一工作目录同名、不同目录不撞；建入口的进程退出时拆（仍指向自己的目录才拆）

@@ -96,6 +96,11 @@ SCN=ok      run padrec  FAKE_MAP=$MAP_OK S2A_AP_PADREC=$T/pad.tsv@100 &
 mkdir -p $T/padrel/padrec; cp $T/pad.tsv $T/padrel/padrec/pad.tsv
 SCN=ok      run padrel  FAKE_MAP=$MAP_OK S2A_AP_PADREC=padrec/pad.tsv@100 &
 SCN=ok      run padbad  FAKE_MAP=$MAP_OK S2A_AP_PADREC=/nonexistent/pad.tsv@100 &
+# ㊿c 局时按录像长度定（12-09：录像比局时长，放到一半记成「导航卡住」）：录像自第 100 帧起、最后一次变化在第 400 帧（300 帧长），末行 99999 不改状态不算长度；
+#   假宿主标称 30 帧 → 放完要 300 ÷ 30 × 1.15 + 10 = 21.5 ≈ 22 秒 > 局时 20 秒：有顺延上限就顺延、放完；没有就当场报红、给出要设的局秒数
+printf '90\t0x2\t0\t0\t0\t0\t0\n100\t0x1\t0\t0\t0\t0\t0\n250\t0\t0\t0\t0\t0\t0\n400\t0x2\t0\t0\t0\t0\t0\n99999\t0x2\t0\t0\t0\t0\t0\n' > $T/padlong.tsv
+SCN=ok      run padext   FAKE_MAP=$MAP_OK S2A_AP_PADREC=$T/padlong.tsv@100 S2A_RUN_S=20 S2A_RUN_EXTEND_MAX=300 S2A_AP_END_LEFT_S=2 S2A_AP_VIS_LEFT_S=2 &
+SCN=ok      run padshort FAKE_MAP=$MAP_OK S2A_AP_PADREC=$T/padlong.tsv@100 S2A_RUN_S=20 S2A_AP_END_LEFT_S=2 S2A_AP_VIS_LEFT_S=2 &
 # ㉗ 远程信箱（iOS 真机局：Mac 侧 tools/vision_bridge.sh 经 devicectl 答）：本机没有脚本也没有密钥；假桥只答本会话的请求、写 done；
 #   开局前放一份上一局残留（v01.done 旧会话 + v01.json 答 B），自动玩家要清掉、不认
 mkdir -p $T/remote/vision; echo old-1 > $T/remote/vision/v01.done; echo '{"keys": ["B"], "playable": false, "why": "残留"}' > $T/remote/vision/v01.json
@@ -171,9 +176,14 @@ ck "㉑b 自动玩家没开、只开实时通道：通道照起（相对路径�
 # ㉒ vision.sh 试过没用过滤（按完整动作比）：拷进临时目录，升级后端换成打印固定答案的桩（不发网络），S2A_VISION_ESCALATE=1 跳过 Jev
 mkdir -p $T/vf; cp $H/autoplay/vision.sh $H/autoplay/nav_rules.txt $T/vf/; python3 -c 'import zlib,struct,sys; r=b"".join(b"\0"+b"\0"*3*64 for _ in range(36)); c=lambda t,d: struct.pack(">I",len(d))+t+d+struct.pack(">I",zlib.crc32(t+d)); open(sys.argv[1],"wb").write(b"\x89PNG\r\n\x1a\n"+c(b"IHDR",struct.pack(">IIBBBBB",64,36,8,2,0,0,0))+c(b"IDAT",zlib.compress(r))+c(b"IEND",b""))' $T/vf/s.png
 vf() { printf 'import sys; print(%s)\n' "'$2'" > $T/vf/vision_or.py; S2A_VISION_BACKEND=or S2A_VISION_ESCALATE=1 S2A_VISION_TRIED="$1" bash $T/vf/vision.sh $T/vf/s.png $T/vf/o.json > /dev/null 2>&1; echo "$? $(cat $T/vf/o.json 2> /dev/null | python3 -c 'import json,sys; d = json.load(sys.stdin); print("+".join(d["keys"]) or d.get("empty", ""))' 2> /dev/null)"; rm -f $T/vf/o.json*; }
-r1=$(vf "DOWN,A" '{"keys":["DOWN","A"],"playable":false,"why":"x"}'); r2=$(vf "A" '{"keys":["A:2"],"playable":false,"why":"x"}')
+r1=$(vf "DOWN,LS_DOWN,A" '{"keys":["DOWN","A"],"playable":false,"why":"x"}'); r2=$(vf "A" '{"keys":["A:2"],"playable":false,"why":"x"}')
 r3=$(vf "LS_RIGHT" '{"keys":["LS_RIGHT"],"playable":true,"why":"x"}'); r4=$(vf "DOWN+A" '{"keys":["DOWN","A"],"playable":false,"why":"x"}')
 ck "㉒ 试过没用按完整动作比：DOWN、A 各自试过答 DOWN+A 照用（实为 ${r1}）、A 试过答长按 A:2 照用（${r2}）、说可操控不滤（${r3}）、整组 DOWN+A 试过才滤空（${r4}，11-03 起滤空不算失败：退出 0、keys 空、带 "empty": "tried" 交自动玩家兜底）" '[ "$r1" = "0 DOWN+A" ] && [ "$r2" = "0 A:2" ] && [ "$r3" = "0 LS_RIGHT" ] && [ "$r4" = "0 tried" ]'
+# ㉒c 十字键按过没反应 → 同方向左摇杆（规则，不问模型）：桩答 A。期望手写：DOWN 试过 → LS_DOWN（不调桩）；DOWN、LS_DOWN 都试过、UP 试过 → LS_UP；
+#   四个方向的左摇杆都试过 / 没试过十字键 → 照常问模型（答 A）
+c1=$(vf "A,DOWN" '{"keys":["A"],"playable":false,"why":"x"}'); c2=$(vf "DOWN,LS_DOWN,UP" '{"keys":["A"],"playable":false,"why":"x"}')
+c3=$(vf "UP,DOWN,LS_UP,LS_DOWN" '{"keys":["A"],"playable":false,"why":"x"}'); c4=$(vf "B" '{"keys":["A"],"playable":false,"why":"x"}')
+ck "㉒c 十字键没反应改左摇杆：DOWN 试过答 LS_DOWN（实为 ${c1}）、再试过 LS_DOWN 和 UP 答 LS_UP（${c2}）、同方向摇杆都试过问模型（${c3}）、没试过十字键问模型（${c4}）" '[ "$c1" = "0 LS_DOWN" ] && [ "$c2" = "0 LS_UP" ] && [ "$c3" = "0 A" ] && [ "$c4" = "0 A" ]'
 # ㉒b 点触换算画布：78×36 截图（比 16:9 宽）答 TOUCH:39,18（正中）——给 S2A_VISION_TOUCH_W=1280（游戏不知道宽屏）x 按 1280 宽缩成 640；不给（游戏自己出宽图）宽随比例 780
 python3 -c 'import zlib,struct,sys; r=b"".join(b"\0"+b"\0"*3*78 for _ in range(36)); c=lambda t,d: struct.pack(">I",len(d))+t+d+struct.pack(">I",zlib.crc32(t+d)); open(sys.argv[1],"wb").write(b"\x89PNG\r\n\x1a\n"+c(b"IHDR",struct.pack(">IIBBBBB",78,36,8,2,0,0,0))+c(b"IDAT",zlib.compress(r))+c(b"IEND",b""))' $T/vf/w.png
 vw() { printf 'import sys; print(%s)\n' "'{\"keys\":[\"TOUCH:39,18\"],\"playable\":false,\"why\":\"x\"}'" > $T/vf/vision_or.py; env S2A_VISION_BACKEND=or S2A_VISION_ESCALATE=1 "$@" bash $T/vf/vision.sh $T/vf/w.png $T/vf/o.json > /dev/null 2>&1; python3 -c 'import json,sys; print("+".join(json.load(sys.stdin)["keys"]))' < $T/vf/o.json 2> /dev/null; rm -f $T/vf/o.json*; }
@@ -292,8 +302,8 @@ ck "㊸ 弹窗唯一出口第一次回到更早的页不拉黑（11-03 归族 C�
 ck "㊹ 单只 Joy-Con 横握页要 SL+SR 同按（11-03 归族 E：Super Mario Party）：驾驶员答 SL|SR 认得、同按进菜单、打 MARK" \
   'L sideways | grep -q "按键 \[SL|SR\]" && [ "$(J sideways marked)" = True ]'
 px=$($T/t_autoplay $T pixmove 2> /dev/null | tr '\n' ' ')
-ck "㊺ 浅色细焦点框挪动（11-03 归族 F：泡姆泡姆条款页 DOWN 实际挪了焦点、细节摘要最大 4.3 < 6 判没变）：逐像素判据认得出、细节摘要认不出；同帧、只闪一个小点都不算变（实为 ${px}）" \
-  '[ "$px" = "挪框 逐像素 1 细节摘要 0 同帧 逐像素 0 细节摘要 0 小点 逐像素 0 细节摘要 0 " ]'
+ck "㊺ 浅色细焦点框挪动（11-03 归族 F：泡姆泡姆条款页 DOWN 实际挪了焦点、细节摘要最大 4.3 < 6 判没变）：逐像素判据认得出、细节摘要认不出；同帧、只闪一个小点都不算变；箭头光标在上下相邻两格间挪动算变（12-09 横版清版游戏标题菜单），同样一块跨两格亮起不算（实为 ${px}）" \
+  '[ "${px%% 光标*}" = "挪框 逐像素 1 细节摘要 0 同帧 逐像素 0 细节摘要 0 小点 逐像素 0 细节摘要 0" ] && echo "$px" | grep -q "光标 逐像素 1 " && echo "$px" | grep -q "亮起 逐像素 0 "'
 st=$($T/t_autoplay $T stseen 2>/dev/null | tr '\n' ' ')
 ck "㊼ 同版式弹窗连弹只换标题字（11-04 归族 B：真女神转生V / 数码宝贝）：页内状态逐像素第三道认得出换字、同帧仍判见过；旧两道摘要判同（实为 ${st}）" \
   '[ "$st" = "首帧 见过 0 同帧 见过 1 换字 见过 0 旧两道判同 1 " ]'
@@ -314,6 +324,8 @@ pa=$(L padrec | sed -n 's/^\[游戏\] 局内 \([0-9]*\) 帧，A 最长连按 \([
 ck "㉟ 局内段回放 padrec：自第 100 帧起 5 行（录像 52 帧长）、放完，A 连按 ≥ 35 帧（局内帧 / A 最长连按 = ${pa:-无}；不回放时 ${oa:-无}）" \
   'L padrec | grep -q "回放手柄 .*自第 100 帧起 5 行（录像 52 帧长）" && L padrec | grep -q "手柄回放放完" && [ "${pa#* }" -ge 35 ] && [ "$(J padrec marked)" = True ]'
 pr=$(L padrel | sed -n 's/^\[游戏\] 局内 \([0-9]*\) 帧，A 最长连按 \([0-9]*\) 帧$/\1 \2/p'); pb=$(L padbad | sed -n 's/^\[游戏\] 局内 \([0-9]*\) 帧，A 最长连按 \([0-9]*\) 帧$/\1 \2/p')
+ck "㊿c 局时按录像长度定：末行不改状态不算长度（300 帧长、3 行）；要 22 秒 > 局时 20 秒，有顺延上限就顺延并放完，没有就当场报红给要设的局秒数" \
+  'L padext | grep -q "自第 100 帧起 3 行（录像 300 帧长）" && L padext | grep -q "手柄录像放完要 22 秒，局时只剩 .* 秒：局时顺延" && L padext | grep -q "手柄回放放完" && L padshort | grep -q "【红】自动玩家：手柄录像放完要 22 秒.*起局把局时设到 ≥"'
 ck "㊱ 相对路径 padrec/pad.tsv 按输出目录解析：放完、A 连按 ≥ 35 帧（实为 ${pr:-无}）" \
   'L padrel | grep -q "回放手柄 $T/padrel/padrec/pad.tsv 自第 100 帧起 5 行" && L padrel | grep -q "手柄回放放完" && [ "${pr#* }" -ge 35 ]'
 # ㊲ 局内有键帧数判 ≤ 5：菜单里进局那一下 A 的尾巴会落进局内头几帧；随机动作局几乎每帧都按着键（几十到上百帧）

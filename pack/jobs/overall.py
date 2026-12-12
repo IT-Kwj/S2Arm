@@ -36,7 +36,8 @@
 - 成功的结果事件（state succeeded / completed）才到 1。失败、取消停在原处。
 - 没有 plan 的作业（装到手机、续签、删除、装回、更新手机上的 S2Arm…）：按「第几步 / 共几步」（core.begin 的 number / count）推，
   本步内按本步计数 done / total 插进去：(第几步 − 1 + 本步完成度) ÷ 共几步；同样只增不减、成功才到 1（11-11 维护者：更新页做完还写「正在更新」）。
-  本步计数只认作业自己发的计数（core.progress / emit("progress", done, total)），不认阶段工具进度文件里的子计数（core.emit_stage_counter，带 counters）：
+  本步计数优先认作业自己发的计数（core.progress / emit("progress", done, total)）；本步没有它时才认阶段工具进度文件里的子计数（core.emit_stage_counter，带 counters），
+  且只认总数 ≥ FINE_TOTAL 的、几个取平均、最多 STEP_CAP（12-09 #2875：Windows「更新这款」第 1 步只有子计数，原先一概不认、几小时恒 0）。不认短子计数的原因：
   子计数在一步里先后出现、互不嵌套，一个小计数报满（如某段 1/1）就会把本步算成做完——「更新这款」因此第一步一开头就到 50%，
   之后编批库 3214 / 8191 MB 走了几小时整单还是 50%（11-21）。子计数照常随事件发出，由前端单独显示（已完成 / 总数 / 速度）。
   plan 先到、或作业中途才到 plan：从那以后按 plan 算（按步算出的值只用在 plan 到之前，plan 一到从 0 重新按 plan 推）。
@@ -77,7 +78,7 @@ class Overall:
         """一条事件 → 这条事件该带的 overall（None = 本作业没有整单进度）；sub = 阶段工具的子计数（只对没有 plan 的作业有意义：那里不参与按步插值；有 plan 的 untimed 步内照认，见文件头）；
         updates = 这条事件读到的各个计数 [(名字, 已完成, 总数)]（core.stage_progress 一次读到的全部行，各取最新），没给就按 done / total 算一个无名计数"""
         if self.weights is None:
-            return self._by_steps(kind, state, step, steps, None if sub else done, None if sub else total)
+            return self._by_steps(kind, state, step, steps, done, total, sub, updates)
         if kind == "result":
             if state in ("succeeded", "completed"):
                 self.value = 1.0
@@ -103,7 +104,10 @@ class Overall:
             self.value = max(self.value, raw)
         return round(self.value, 4)
 
-    def _by_steps(self, kind, state, step, steps, done, total):
+    def _by_steps(self, kind, state, step, steps, done, total, sub=False, updates=None):
+        """没有 plan：(第几步 − 1 + 本步完成度) ÷ 共几步。本步完成度：作业自己报过本步计数（core.progress，覆盖整步）就按它；
+        没报过时按阶段工具的子计数——只认总数 ≥ FINE_TOTAL 的（短计数 1/1 报满不把整步算完，11-21），几个同时在走按名字取平均，最多 STEP_CAP。
+        12-09 #2875：Windows「更新这款」第 1 步只有子计数（直连库·翻译与收尾 9064/9069），原先子计数一概不认，整单 overall 几小时恒为 0"""
         if kind == "result":
             if self.value is None:
                 return None
@@ -112,7 +116,18 @@ class Overall:
             return round(self.value, 4)
         if not steps or not step:
             return None if self.value is None else round(self.value, 4)
-        inside = min(1.0, max(0.0, done / total)) if kind == "progress" and isinstance(done, (int, float)) and isinstance(total, (int, float)) and total > 0 else 0.0
+        if step != getattr(self, "step_at", None):
+            self.step_at, self.own, self.subs = step, None, {}
+        if kind == "progress":
+            rows = updates if sub and updates is not None else [(None, done, total)]
+            for name, d, t in rows:
+                if not (isinstance(d, (int, float)) and isinstance(t, (int, float)) and t > 0):
+                    continue
+                if not sub:
+                    self.own = min(1.0, max(0.0, d / t))
+                elif t >= FINE_TOTAL:
+                    self.subs[name] = min(1.0, max(0.0, d / t))
+        inside = self.own if self.own is not None else min(STEP_CAP, sum(self.subs.values()) / len(self.subs)) if self.subs else 0.0
         raw = min(RUN_CAP, (min(step, steps) - 1 + inside) / steps)
         self.value = max(self.value or 0.0, raw)
         self.stepped = True

@@ -11,6 +11,21 @@ internal static class ExportChoiceCases
 {
     public static void Run(Action<bool, string> check)
     {
+        // #2875「更新这款」进行中：overall 恒 0 时界面一直「0%」像卡死。期望手写：
+        //   overall 0、没计数、有步骤原句 → 不写百分比、旁边写步骤原句、不定进度动画；
+        //   有计数 → 旁边写计数、不转圈；overall 0.475 → 写「48%」；overall null、无计数无原句 → 什么都不写、转圈
+        var stage = ExportChoice.UpdateProgress(0.0, "", "更新这款的 iPhone 程序与着色器库");
+        check(stage.Percent is null && stage.Line == "更新这款的 iPhone 程序与着色器库" && stage.Indeterminate,
+            "update progress: overall 0 and no counter → stage name + indeterminate, never a frozen 0%");
+        var counted = ExportChoice.UpdateProgress(0.475, "9064 / 9069", "直连库·翻译与收尾");
+        check(counted.Percent == "48%" && counted.Line == "9064 / 9069" && !counted.Indeterminate,
+            "update progress: overall 0.475 with a counter → 48% and the counter, no spinner");
+        var countNoPct = ExportChoice.UpdateProgress(0.0, "3214 / 8191 MB", "x");
+        check(countNoPct.Percent is null && countNoPct.Line == "3214 / 8191 MB" && !countNoPct.Indeterminate,
+            "update progress: counter but overall 0 → counter shown, no percent, no spinner");
+        var nothing = ExportChoice.UpdateProgress(null, null, null);
+        check(nothing.Percent is null && nothing.Line is null && nothing.Indeterminate, "update progress: nothing known → spinner only");
+
         // 更新三态
         check(ExportChoice.UpdateState(false, []) == ExportChoice.Update.Hidden, "update: never prepared for iPhone → no button");
         check(ExportChoice.UpdateState(false, ["shader"]) == ExportChoice.Update.Hidden, "update: no iPhone version, even with a stray reason → no button");

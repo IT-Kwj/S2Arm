@@ -47,8 +47,8 @@ PROJ=("${PROJ_C[@]}" "${PROJ_X[@]}")
 sln() { echo '<Solution>'; for p in "$@"; do echo "  <Project Path=\"$p\" />"; done; echo '</Solution>'; }
 sln "${PROJ_C[@]}" > "$T/vulkan_backend_cached.slnx"; sln "${PROJ_X[@]}" > "$T/vulkan_backend_exec.slnx"
 built=1
-o=$(MSBUILDDISABLENODEREUSE=1 timeout 600 bash "$H/tools/cs_cache.sh" "$ART/artifacts" "${PROJ_C[@]}" -- "$DN" build "$T/vulkan_backend_cached.slnx" "${P[@]}" -nologo -v q 2>&1 < /dev/null) \
-  && o=$(MSBUILDDISABLENODEREUSE=1 timeout 600 "$DN" build "$T/vulkan_backend_exec.slnx" "${P[@]}" -nologo -v q 2>&1 < /dev/null) || {
+o=$(MSBUILDDISABLENODEREUSE=1 env S2A_DOTNET_TIMEOUT_S=600 bash "$H/tools/cs_cache.sh" "$ART/artifacts" "${PROJ_C[@]}" -- "$DN" build "$T/vulkan_backend_cached.slnx" "${P[@]}" -nologo -v q 2>&1 < /dev/null) \
+  && o=$(MSBUILDDISABLENODEREUSE=1 env S2A_DOTNET_TIMEOUT_S=600 "$DN" build "$T/vulkan_backend_exec.slnx" "${P[@]}" -nologo -v q 2>&1 < /dev/null) || {
   echo "不通 13 个工程合编（rc=$?）：$(grep -E ' error ' <<< "$o" | sort -u | head -3 | tr '\n' ' ' | cut -c1-400)"; bad=1; built=; }
 # 合编过了就直接用 dotnet 起编好的程序（与 dotnet run --no-build 起的是同一个程序、同样的工作目录与参数；省掉每个工程再起一次 MSBuild 评估，一个约 2–3 秒）
 exe() { local d c; d=$ART/artifacts/bin/$(basename "$1" .csproj)/release; c=("$d"/*.runtimeconfig.json)

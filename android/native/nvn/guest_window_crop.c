@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 S2Arm contributors
 // 观察 NVN 原生窗口公开 perform 回调，不按游戏 SDK 的函数名/地址接管入口。
+// 唯一例外是 nvgr_import_nvrmsurface（nvgr_import_guard.c）：游戏电影库不查它的返回值，失败时输出槽是栈上残值，
+//   宿主只能在这个导入上把输出置空，别处没有拦截点。
 #include "guest_window_abi.h"
 #include "nvn_plat.h"
 #include "s2a_native.h"

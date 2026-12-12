@@ -103,6 +103,7 @@ rule	runtime-host	android/tests/host_output_isolation_test.py
 rule	runtime-host	android/tests/threaded_python_selection_test.py
 rule	runtime-host	android/tests/copy_3d_depth_test.py
 rule	runtime-host	android/tests/guest_window_crop_test.py
+rule	runtime-host	android/tests/nvgr_import_guard_test.py
 rule	runtime-host	android/tools/cmake_pick_test.sh
 
 # —— 运行时核心：core-link 运行时夹具、native/runtime、存档 / 退出 / 关停、故障栈、键盘 / 帧率 / 指标

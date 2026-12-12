@@ -61,11 +61,11 @@ static void ap_sleep_us(double us) { usleep((useconds_t)(us / tscale())); }
 static uint64_t g_t0;   // 自动玩家起点（判据时钟）
 // 局时预算：S2A_RUN_S（run_mac.sh 设的局秒数，宿主到点收局）给了时，离收局不足 S2A_AP_VIS_LEFT_S（缺省 45）秒不再问模型（一问 5–90 秒），
 //   不足 S2A_AP_END_LEFT_S（缺省 20）秒还没进局就主动收尾写结论
-static double g_vis_s;
-static double run_left_s(void) {   // 宿主开了局时顺延（S2A_RUN_EXTEND_MAX）就把等模型的秒数（封顶）加回来，与 host_main.c run_timer 同口径
+static double g_vis_s, g_rec_s;   // 局时顺延的两份来源：等视觉模型的真秒；手柄录像按长度要补的秒数（padrec_play 开放时算）
+static double run_left_s(void) {   // 宿主开了局时顺延（S2A_RUN_EXTEND_MAX）就把要顺延的秒数（封顶）加回来，与 host_main.c run_timer 同口径
     static double rs = -1, ext = -1; if (rs < 0) { rs = envd("S2A_RUN_S", 0); ext = envd("S2A_RUN_EXTEND_MAX", 0); }
     if (getenv("S2A_SNAP_RESTORE")) return 1e9;   // 即时存档恢复局：局时从恢复完成起由宿主计（host_main.c），自动玩家不按进程起点算剩余
-    return rs > 0 ? rs + (g_vis_s < ext ? g_vis_s : ext) - (double)(now_ns() - g_t0) / 1e9 / tscale() : 1e9; }
+    double w = g_vis_s + g_rec_s; return rs > 0 ? rs + (w < ext ? w : ext) - (double)(now_ns() - g_t0) / 1e9 / tscale() : 1e9; }
 // ---- MARK 后段登记（autoplay_host.h s2a_ap_seg_open；11-04 普查提前收局）：段表只增不删，销号记结束时刻；收局判据只看「还有没有没销号的段」----
 enum { SEG_MAX = 16 };
 static struct { char name[48]; int open, perturb; } g_seg[SEG_MAX]; static int g_seg_n; static uint64_t g_seg_perturb_end;   // 最后一个改出帧状态的段销号时刻（判据时钟）
@@ -729,27 +729,37 @@ static void pix_snap(void) {
 }
 static int pix_moved(void) {
     if (!g_pre_w || g_cur_lw != g_pre_w || g_cur_lh != g_pre_h) return 0;
-    int cnt[NG] = {0}, tot = 0;
+    int cnt[NG] = {0}, up[NG] = {0}, tot = 0;
     for (int y = 0; y < g_pre_h; y++) { int gy = y * GH / g_pre_h;
         for (int x = 0; x < g_pre_w; x++) { int c = gy * GW + x * GW / g_pre_w; if (g_mm[c] || g_me[c]) continue;
-            int d = (int)g_cur_lum[(size_t)y * g_pre_w + x] - g_pre_lum[(size_t)y * g_pre_w + x]; if (d >= 24 || d <= -24) { cnt[c]++; tot++; } } }
-    int cells = 0; for (int i = 0; i < NG; i++) cells += cnt[i] >= 8;
-    return tot >= 60 && cells >= 3;
+            int d = (int)g_cur_lum[(size_t)y * g_pre_w + x] - g_pre_lum[(size_t)y * g_pre_w + x]; if (d >= 24 || d <= -24) { cnt[c]++; up[c] += d > 0; tot++; } } }
+    // 只落在 2 格（12-09 一款横版清版游戏的标题菜单：14×18 的箭头光标从 STORY 挪到 2P DUEL，150 点全在上下相邻两格，原先要 ≥ 3 格判「没变」，
+    //   方向键实际挪了光标被拉黑）：一格变暗（光标离开）、另一格变亮（光标到达）才算挪动；同向（原地闪烁 / 一块亮起）照旧不算
+    int cells = 0, brighter = 0, darker = 0;
+    for (int i = 0; i < NG; i++) if (cnt[i] >= 8) { cells++; brighter += up[i] * 4 >= cnt[i] * 3; darker += up[i] * 4 <= cnt[i]; }
+    return tot >= 60 && (cells >= 3 || (cells == 2 && brighter && darker));
 }
 // 单测入口（t_autoplay pixmove）：1280×720 浅灰底上一个亮度差 30、2 像素宽的焦点框从 y 302 挪到 403（仿泡姆泡姆条款页）、同帧再给一次、底上只闪一个 3×3 小点；
-//   打印「逐像素 / 细节摘要」两种判据各自的结论（期望：挪框 逐像素 1、细节摘要 0；同帧 0 / 0；小点 0 / 0）
+//   黑底上 14×18 的亮箭头光标从 y 377 挪到 417（仿横版清版游戏标题菜单，落在上下相邻两格）、黑底上同样一块在 y 393 跨两格亮起（同向，不是挪动）；
+//   打印「逐像素 / 细节摘要」两种判据各自的结论（期望：挪框 逐像素 1、细节摘要 0；同帧 0 / 0；小点 0 / 0；光标 逐像素 1；亮起 逐像素 0）
 static void selftest_frame(uint8_t *f, int w, int h, int fy, int dot) {
     for (int i = 0; i < w * h; i++) { f[4 * i] = f[4 * i + 1] = f[4 * i + 2] = 200; f[4 * i + 3] = 255; }
     for (int y = fy; y < fy + 120; y++) for (int x = 420; x < 832; x++) if (y < fy + 2 || y >= fy + 118 || x < 422 || x >= 830) { uint8_t *p = f + ((size_t)y * w + x) * 4; p[0] = p[1] = p[2] = 230; }
     if (dot) for (int y = 600; y < 603; y++) for (int x = 100; x < 103; x++) { uint8_t *p = f + ((size_t)y * w + x) * 4; p[0] = p[1] = p[2] = 120; }
 }
+static void selftest_cursor(uint8_t *f, int w, int h, int cy) {   // cy < 0 = 不画光标
+    for (int i = 0; i < w * h; i++) { f[4 * i] = f[4 * i + 1] = f[4 * i + 2] = 0; f[4 * i + 3] = 255; }
+    if (cy >= 0) for (int y = cy; y < cy + 18; y++) for (int x = 487; x < 501; x++) { uint8_t *p = f + ((size_t)y * w + x) * 4; p[0] = p[1] = p[2] = 230; }
+}
 void s2a_ap_pix_selftest(void);
 void s2a_ap_pix_selftest(void) {
     const int w = 1280, h = 720; uint8_t *a = malloc((size_t)w * h * 4), *b = malloc((size_t)w * h * 4); if (!a || !b) return;
     float ea[NG], eb[NG];
-    const char *nm[] = {"挪框", "同帧", "小点"}; int fy2[] = {403, 302, 302}, dot2[] = {0, 0, 1};
-    for (int t = 0; t < 3; t++) {
-        selftest_frame(a, w, h, 302, 0); selftest_frame(b, w, h, fy2[t], dot2[t]); memset(g_mm, 0, sizeof g_mm); memset(g_me, 0, sizeof g_me);
+    const char *nm[] = {"挪框", "同帧", "小点", "光标", "亮起"}; int fy2[] = {403, 302, 302}, dot2[] = {0, 0, 1}, ca[] = {377, -1}, cb[] = {417, 393};
+    for (int t = 0; t < 5; t++) {
+        if (t < 3) { selftest_frame(a, w, h, 302, 0); selftest_frame(b, w, h, fy2[t], dot2[t]); }
+        else { selftest_cursor(a, w, h, ca[t - 3]); selftest_cursor(b, w, h, cb[t - 3]); }
+        memset(g_mm, 0, sizeof g_mm); memset(g_me, 0, sizeof g_me);
         lum_buf(a, w, h); lum_publish(); lum_take(); pix_snap(); edge_buf(a, w, h, ea);
         lum_buf(b, w, h); lum_publish(); lum_take(); edge_buf(b, w, h, eb);
         printf("%s 逐像素 %d 细节摘要 %d\n", nm[t], pix_moved(), edge_moved(eb, ea)); }
@@ -852,8 +862,9 @@ static void lrn_save(const float *mark_pg) {   // mark_pg = NULL：没到 MARK�
 // ---- 视觉驾驶员：截图 → vision.sh → keys / playable / why ----
 static double g_last_p_play;   // 最近一问「可操控」的概率（Jev 给；升级后端答是 = 1）
 static int g_vis_n;   // 问了几次、累计等模型真秒
-// 宿主局时顺延（runtime/src/host_main.c run_timer，S2A_RUN_EXTEND_MAX > 0 时）：到点后按这个数顺延收局，模型等待不占游戏局时
-__attribute__((visibility("default"), used)) double s2a_autoplay_wait_s(void) { return g_vis_s; }
+// 宿主局时顺延（runtime/src/host_main.c run_timer，S2A_RUN_EXTEND_MAX > 0 时）：到点后按这个数顺延收局，模型等待不占游戏局时；
+//   手柄录像比剩余局时长时补的秒数也算进来（局时按录像长度定，12-09 一款录像 31000 帧、局时 1000 秒只放到 925 / 1202 行）
+__attribute__((visibility("default"), used)) double s2a_autoplay_wait_s(void) { return g_vis_s + g_rec_s; }
 // 两种问法，同一份截图 / 题面 / 答案格式（vision.sh 写的 JSON：keys / playable / p_play / why）：
 //   本机：起 bash vision.sh <png> <json>（Mac 局）。
 //   远程信箱（S2A_VISION_REMOTE=1，iOS 真机局由 tools/dev_run.sh 起、Mac 侧 tools/vision_bridge.sh 接）：真机上没有脚本也没有密钥，
@@ -1110,8 +1121,19 @@ static int padrec_play(const char *spec, uint64_t t_end) {
     }
     fclose(f);
     if (!nr) { LOG("【红】自动玩家：S2A_AP_PADREC %s 第 %ld 帧之后没有手柄行", path, s0); return 0; }
+    // 录像长度 = 最后一次按键状态变化的帧：末尾不改状态的行（录像收尾常写一行远处的全松开，如 99999）不算长度、不等它
+    while (nr > 1 && row[nr - 1].m == row[nr - 2].m) nr--;
     uint64_t b = s2a_ap_frames(); atomic_store(&g_mask, m0);
     LOG("自动玩家：局内段回放手柄 %s 自第 %ld 帧起 %d 行（录像 %ld 帧长），起点上屏帧 %llu", path, s0, nr, row[nr - 1].f, (unsigned long long)b);
+    // 局时按录像长度定：录像按上屏帧对齐，放完要 帧数 ÷ 标称帧率 秒，留 15% + 10 秒余量；本段截止或局时不够就顺延，
+    //   局时顺延上限（S2A_RUN_EXTEND_MAX，外层墙钟按它放宽）补不够时当场报红、给出要设的局秒数，不再放到一半记成「导航卡住」
+    { int nf = s2a_ap_nominal_fps(); double need = row[nr - 1].f / (double)(nf > 0 ? nf : 30) * 1.15 + 10, left = run_left_s(), now = (double)now_ns() / 1e9;
+      if (now + need > (double)t_end / 1e9) t_end = now_ns() + (uint64_t)(need * 1e9);
+      if (need > left && left < 1e8) {
+          double ext = envd("S2A_RUN_EXTEND_MAX", 0); g_rec_s += need - left;
+          if (g_vis_s + g_rec_s > ext) LOG("【红】自动玩家：手柄录像放完要 %.0f 秒，局时只剩 %.0f 秒、局时顺延上限 S2A_RUN_EXTEND_MAX=%.0f 秒补不够：起局把局时设到 ≥ %.0f 秒或放宽顺延上限",
+                                         need, left, ext, envd("S2A_RUN_S", 0) + g_vis_s + g_rec_s);
+          else LOG("自动玩家：手柄录像放完要 %.0f 秒，局时只剩 %.0f 秒：局时顺延 %.0f 秒", need, left, need - left); } }
     for (int i = 0; i < nr; i++) {
         while (s2a_ap_frames() - b < (uint64_t)row[i].f) {
             if (now_ns() >= t_end || (real_ns() - g_last_new_f_t) / 1e9 > 60) { atomic_store(&g_mask, 0); LOG("【红】自动玩家：手柄回放第 %d / %d 行没放完就到点或出图停了", i, nr); return 1; }

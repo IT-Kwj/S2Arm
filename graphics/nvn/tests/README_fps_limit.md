@@ -44,7 +44,7 @@ FPS_HIGH_REFRESH=1 FPS_WIDEN_LIB=/绝对路径/S2Arm.Gfx.Widen.dylib \
 
 测试只读使用预先准备的生产 Widen，不发布、不还原 NuGet。缺失依赖退出 2。NVN/GAL、完整原生宿主与 Mac 前端均从被测树编译；通过生产静态库和真实入口调用三前端，不提供宿主、链接或图形替身。核心默认产物在 `build/tests/fps-limit`，高刷新率默认在 `build/tests/fps-limit-high-refresh`；`FPS_LIMIT_BUILD` 可指定私有输出目录，`link-inputs.sha256` 记录实际链接身份。
 
-有节拍场景量 60 个周期；GL 无节拍、上限 0 的窗口控制量 240 周期，给合法 FIFO 合并留下足够真实显示样本。窗口检查有界等待足够的正时间戳，保持至少 45 次实际显示及原周期判据；0 单列为未确认显示，明确丢弃单列，均不计成功。NVN 同时核公开 GetPresentInterval 未改、present 不承担限帧等待；runner 保留生产 GPU 完成/错误检查，核实际后端选路并拒绝 GPU/Metal 验证错误。
+有节拍场景量 60 个周期；GL 无节拍、上限 0 的窗口控制量 240 周期，给合法 FIFO 合并留下足够真实显示样本。窗口检查有界等待足够的正时间戳。无节拍控制保持至少 45 次实际显示、按相邻真实显示间隔均值判周期；有节拍场景一票即一个游戏帧，显示周期按票号算（首末真实显示时刻跨度 ÷ 票数），中间被系统换掉的张不把周期算长，真实显示须过半（每隔一张丢一张仍红；12-08 门禁机高负载 60 票确认 42 张、旧判据算出 24.4 ms，而 41 个间隔总长 1000 ms，60 票最多跨 59 个周期）；0 单列为未确认显示，明确丢弃单列，均不计成功。NVN 同时核公开 GetPresentInterval 未改、present 不承担限帧等待；runner 保留生产 GPU 完成/错误检查，核实际后端选路并拒绝 GPU/Metal 验证错误。
 
 不能要求每票都触发呈现回调：[addPresentedHandler](https://developer.apple.com/documentation/metal/mtldrawable/addpresentedhandler(_:))约定在已呈现后回调，[presentedTime](https://developer.apple.com/documentation/metal/mtldrawable/presentedtime) 的 0 同时涵盖尚未显示和系统跳过。修正这一 API 契约不降低实际显示数量或时间阈值，也不把 GPU 完成当作已经显示。
 

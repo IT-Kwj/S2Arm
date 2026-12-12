@@ -1,0 +1,8 @@
+<Project>
+  <!-- native_extract 下只做一件事：带上仓库根的 Directory.Build.props（往上一层就看不到它）。
+       各类库的中间目录由 pack/onphone/build_native.sh 的 artifacts-path 参数按工程分开，这里不再另指。 -->
+  <PropertyGroup>
+    <_S2AParentProps>$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '$(MSBuildThisFileDirectory)../'))</_S2AParentProps>
+  </PropertyGroup>
+  <Import Project="$(_S2AParentProps)" Condition="'$(_S2AParentProps)' != '' and Exists('$(_S2AParentProps)')" />
+</Project>

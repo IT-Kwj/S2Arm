@@ -124,11 +124,20 @@ public sealed partial class EnvironmentWindow
         return connectedFolder is not null && libraryId is not null;
     }
 
-    private ControlReply ControlExport(LibraryGame game, bool spaceOverride = false)
+    private async Task<ControlReply> ControlExport(LibraryGame game, bool spaceOverride = false)
     {
         selectedGame = game.Id;
-        if (ExportStops(game) && ExportBlocker(game) is { } why) return ControlReply.Bad(why, 409);
+        if (ExportBlockerKind(game) == "queued") return ControlReply.Json(new Dictionary<string, object?> { ["ok"] = true, ["queued"] = true });   // 已在出包队列里
+        if (ExportStops(game)) return ControlReply.Bad(ExportBlocker(game) ?? "这款现在出不了（出包页看原因）", 409);   // 原先拦下却没原因时照回 ok、什么也没起（#3081）
+        var started = exportStartSignal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         StartPack(game, spaceOverride);
+        // 等出包作业真起来再回（#3081：原先调完 StartPack 就回 ok，作业在后台起不来——游戏库没连上、请求被拒——只记在出包页，s2armctl 拿到 ok 却什么都没出；
+        //   同 /batch 等批次建成，审计 P1-166）。排在别的出包后面：回 queued；作业发出第一条事件 = 起来了；第一步前就结束 = 没起来，回 409 带原因
+        if (exportQueue.Any(q => q.Game.Id == game.Id)) { exportStartSignal = null; return ControlReply.Json(new Dictionary<string, object?> { ["ok"] = true, ["queued"] = true }); }
+        if (await Task.WhenAny(started.Task, Task.Delay(TimeSpan.FromSeconds(30))) != started.Task)
+            return ControlReply.Json(new Dictionary<string, object?> { ["ok"] = true, ["pending"] = true });   // 30 秒还没第一条事件：作业进程在，还没开始报进度
+        if (!started.Task.Result)
+            return ControlReply.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = string.Join("\n", new[] { packSummary, packDiagnostics }.Where(s => s.Length > 0).DefaultIfEmpty("出包作业没起来")) }, 409);
         return ControlReply.Ok();
     }
 
@@ -183,7 +192,25 @@ public sealed partial class EnvironmentWindow
                 return ControlReply.Ok();
             }
             case ("POST", "/ipa"):
-                return ControlGame(r) is { } ipaGame ? ControlExport(ipaGame, r.Flag("spaceOverride")) : NoGame;
+                if (!await ControlConnected()) return ControlReply.Bad(LibraryNotReady(), 409);
+                return ControlGame(r) is { } ipaGame ? await ControlExport(ipaGame, r.Flag("spaceOverride")) : NoGame;
+            case ("POST", "/update-game"):   // #2875：同游戏库详情区「更新这款」，可一次给几款（s2armctl update <游戏号…>）；只在电脑上做、不要设备。
+            {                                 //   各款按按钮同一判据：没出过 iPhone 包 / 无需更新 / 已在更新 / 按钮置灰的跳过并写原因；作业层同库一单一单做（后点的排队）
+                if (r.Strings("gameIds") is not { Length: > 0 } ids) return ControlReply.Bad("缺 gameIds：要更新的游戏号列表");
+                var started = new List<string>(); var skipped = new Dictionary<string, object?>();
+                foreach (var id in ids.Distinct(StringComparer.OrdinalIgnoreCase))
+                {
+                    if (catalog?.Games.FirstOrDefault(g => !g.Hidden && g.Id.Equals(id, StringComparison.OrdinalIgnoreCase)) is not { } game) { skipped[id] = "没有这个 gameId"; continue; }
+                    var state = UpdateStateOf(game);
+                    var block = ExportChoice.BlockReasonKey(game.LocationState, SGradeUpgrading(game), BlockingJob(game));
+                    string? why = state == ExportChoice.Update.Hidden ? "这款没出过 iPhone 包" : state == ExportChoice.Update.UpToDate ? "无需更新"
+                        : GameUpdating(game.Id) ? "已在更新中" : block is not null ? "这款此刻不能更新：" + T(block) : null;
+                    if (why is not null) { skipped[game.Id] = why; continue; }
+                    _ = UpdateGameAsync(game); started.Add(game.Id);
+                }
+                var reply = new Dictionary<string, object?> { ["ok"] = started.Count > 0, ["started"] = started, ["skipped"] = skipped };
+                return started.Count > 0 ? ControlReply.Json(reply) : ControlReply.Bad("一款都没起：" + string.Join("；", skipped.Select(kv => kv.Key + " " + kv.Value)), 409);
+            }
             case ("POST", "/android-update"):   // 同详情区安卓「更新这款」按钮（0.7.2，同 Mac 控制口）：同一个 StartAndroidExport，按钮不出 / 置灰时同样不做
             {
                 if (ControlGame(r) is not { } androidGame) return NoGame;
@@ -222,17 +249,18 @@ public sealed partial class EnvironmentWindow
                 return ControlReply.Json(new Dictionary<string, object?> { ["ok"] = true, ["skipped"] = skipped });
             }
             case ("POST", "/build"):
+                if (!await ControlConnected()) return ControlReply.Bad(LibraryNotReady(), 409);   // 同 /keys：先把游戏库连上，catalog 空时不报「没有这个 gameId」（#3081）
                 switch (r.Text("target") ?? "ios")
                 {
                     case "ios" or "iphone" or "ipad" when OperatingSystem.IsLinux(): return MacOnly("iPhone / iPad 出包");
-                    case "ios" or "iphone" or "ipad": return ControlGame(r) is { } buildGame ? ControlExport(buildGame, r.Flag("spaceOverride")) : NoGame;
+                    case "ios" or "iphone" or "ipad": return ControlGame(r) is { } buildGame ? await ControlExport(buildGame, r.Flag("spaceOverride")) : NoGame;
                     case "mac" or "macos": return MacOnly("Mac 版导出");
                     case "android":   // 开关缺省开；只有作业层 androidDevices 明说关（S2A_ANDROID_EXPORT=0）才 409，探测失败不算关：serial = 出好装到哪台（s2armctl build <gid> android --serial）
                         if (!androidEnabled) await LoadAndroidPhonesAsync();
                         if (!androidEnabled) return ControlReply.Json(new Dictionary<string, object?> { ["error"] = "即将上线，敬请期待", ["comingSoon"] = true }, 409);
                         if (ControlGame(r) is not { } androidGame) return NoGame;
                         exportIos = false; exportTv = false; exportAndroid = true; androidPhoneChoice = r.Text("serial") ?? "";
-                        return ControlExport(androidGame, r.Flag("spaceOverride"));
+                        return await ControlExport(androidGame, r.Flag("spaceOverride"));
                     case "harmony" or "ohos": return ControlReply.Json(new Dictionary<string, object?> { ["error"] = "即将上线，敬请期待", ["comingSoon"] = true }, 409);
                     default: return ControlReply.Bad("target 只认 ios / android / harmony");
                 }
@@ -350,7 +378,7 @@ public sealed partial class EnvironmentWindow
                 var game = catalog?.Games.FirstOrDefault(g => g.Id == id && !g.Hidden);
                 return (task.GetProperty("operation").GetString(), game) switch
                 {
-                    ("ipa", { } g) => ControlExport(g),
+                    ("ipa", { } g) => await ControlExport(g),
                     ("install", { } g) => ControlInstall(g, AcceptFlags(r)),
                     _ => ControlReply.Bad("这条任务不能直接重试：照原样再发一次命令（keys / games 带路径）")
                 };
@@ -418,6 +446,7 @@ public sealed partial class EnvironmentWindow
         ("POST /keys {path}", "导入 prod.keys"),
         ("POST /games {paths:[…]}", "放入游戏（NSP / XCI 文件、游戏文件夹或解包好的游戏文件夹）"),
         ("POST /build {gameId, target, spaceOverride?, serial?}", "出包：spaceOverride = true 同界面「仍然继续」；target = ios（iPhone / iPad，缺省）；android 在开关后（缺省开，S2A_ANDROID_EXPORT=0 关、关着回 409），serial = 出好装到那台手机；harmony 回 409「即将上线」"),
+        ("POST /update-game {gameIds:[…]}", "同详情区「更新这款」，可一次给几款：只在电脑上重编 / 刷新、不要设备；同库一单一单做（后起的排队），没出过 iPhone 包 / 无需更新 / 已在更新的跳过并写原因；进度看 GET /state"),
         ("POST /android-update {gameId}", "同详情区安卓「更新这款」：重出这款的安卓包，连着唯一一台安卓手机就接着推；没出过 / 无需更新 / 这款在忙回 409"),
         ("POST /customize {gameId, name?, coverPath?}", "改游戏显示名 / 封面（JPG、PNG）；不传的不动，传空字符串恢复默认；下次装到 iPhone 时带上"),
         ("POST /ipa {gameId, spaceOverride?}", "打 iPhone 包（出 IPA + 资源包）；spaceOverride = true 同界面「仍然继续」"),

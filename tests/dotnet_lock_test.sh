@@ -1,4 +1,6 @@
 #!/bin/bash
+# 门禁输入：*.sh
+#   （12-10：扫描范围进键——只认覆盖文件时，被扫的文件改了键不变，列车拿旧红退回）
 # 门禁覆盖：tools/dotnet_lock.c graphics/gate.sh runtime/gate.sh
 # 同一棵树 C# 编译串行（tools/dotnet_lock.c，门禁开头现编；11-10 / 11-11）：假 dotnet 也是编出来的程序（记子命令、开始 / 结束时刻、两个环境变量，睡 NAP 秒），约 15 秒
 #   期望按规则手写：① 两份 build 同时起 → 运行区间不重叠；② 别人持锁时 dotnet x.dll 不等锁（持锁者没结束它就跑完）；③ 持锁的 build 被 kill -9 → 下一份照常跑完；
@@ -75,6 +77,9 @@ ck "⑪ 等锁约 8 秒 + 编 0 秒、时限 5 秒 → 不算超时（rc=${r11}�
 ck "⑫ 拿到锁后编 6 秒、时限 1 秒 → 退出 124、假 dotnet 已被停（rc=${r12}，残留 [${p12}]）" '[ $r12 = 124 ] && [ -z "$p12" ] && grep -q "编译超过 1 秒" $T/e12 && ! grep -q "结束" $T/log'
 : > $T/log; NAP=6 S2A_DOTNET_LOCK= S2A_DOTNET_TIMEOUT_S=1 "$D" build 2> /dev/null; r13=$?
 ck "⑬ 不拿锁（S2A_DOTNET_LOCK 空）时限照样生效（rc=${r13}）" '[ $r13 = 124 ]'
-w14=$(cd "$H" && git grep -nE 'timeout +[0-9]+[smh]? +("?\$\{?DOTNET\}?"?|dotnet) +(build|publish|restore|test|pack|msbuild) ' -- '*.sh' 2> /dev/null)
+# 12-09 放宽：f3a778f83 的正则只认「timeout N dotnet|$DOTNET <编译>」连写，漏了数组展开写法（ns2_nup / ns2_dump 的 RIB 数组）、
+#   $DN build / publish、外层 timeout 包 tools/cs_cache.sh（未命中缓存时同样等锁）——并发预检时 ns2_nup_test.sh:17 被误杀报红。
+#   services/romfs_index.sh、services/nxaot.sh 是出包路径（玩家机上没有锁包装，换成 env 写法就没时限了），单独处理，这里先放过
+w14=$(cd "$H" && git grep -nE 'timeout +[0-9]+[smh]? +(("?\$\{?(DOTNET|DN)\}?"?|dotnet) +(build|publish|restore|test|pack|msbuild) |"\$\{[A-Za-z_]+\[@\]\}"|bash +"?\$\{?[A-Za-z_]+\}?"?/tools/cs_cache\.sh)' -- '*.sh' ':!services/romfs_index.sh' ':!services/nxaot.sh' 2> /dev/null)
 ck "⑭ 仓里不再用外层 timeout 包 dotnet 编译（改用 env S2A_DOTNET_TIMEOUT_S=<秒>）$( [ -n "$w14" ] && echo "：$(head -3 <<< "$w14" | tr '\n' ' ')")" '[ -z "$w14" ]'
 [ $bad = 0 ] && echo "C# 构建锁单测全过" || { echo "C# 构建锁单测有不通"; cat $T/log; exit 1; }

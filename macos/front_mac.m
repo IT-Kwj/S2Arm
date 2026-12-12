@@ -349,6 +349,11 @@ static void reset_mouse_input(void) {
     sample_input();
 }
 static BOOL camera_mouse(void) { return [config[@"mouseOptions"][@"mode"] isEqualToString:@"camera"]; }
+// 第一次锁鼠标时提示一次（#3069：2D 游戏点一下画面光标就没了，玩家不知道按 Esc、也不知道能按款关掉）：每款只提示一次，
+//   记在本机偏好 S2AMouseHinted.<程序号>；缺省模式不动（转动视角）。文案在 ios/l10n/*/S2ArmHost.strings mouse.capture.hint.*，
+//   设置项的字样照启动器（launchers/shared/experience.v1.json input.title / input.mouseOptions / input.mouse.mode / input.mouse.mode.off）。
+//   横幅被别的提示占着就 5 秒后再试（同 s2a_mic_notice）
+static void mouse_capture_hint(void);
 // Called on the AppKit thread. A click captures; Esc/focus loss/termination releases.
 static void set_mouse_capture(BOOL capture) {
     if ((capture && mouse_captured) || (!capture && !mouse_captured && !mouse_release_pending)) return;
@@ -368,6 +373,7 @@ static void set_mouse_capture(BOOL capture) {
     if (capture) set_mouse_visible(NO); else if (mouse_captured) set_mouse_visible(YES);
     mouse_captured = capture; mouse_release_pending = NO; reset_mouse_input();
     fprintf(stderr, "[s2a] Mac 鼠标视角：%s\n", capture ? "已锁定（Esc 释放）" : "已释放");
+    if (capture) mouse_capture_hint();
 }
 // ---- 鼠标左键点画面 = 触屏（11-04 维护者定，对齐 Ryujinx Ryujinx.Input/HLE/TouchScreenManager：按下 Start、拖动跟点、抬起 End，坐标落在游戏画面里）----
 //   脑锻炼（010062200D392000）标题页「开始」只认点按，Mac 原先鼠标只当视角 / 按键，开不了局。
@@ -1662,7 +1668,10 @@ static void sample_input(void) {
             live_ids[n] = u; live_pads[n] = nil; live_ctrls[n] = nil; live_ble[n] = S2A_PAD_ORDER_GEN1; live_key[n] = u->key; n++;
         }
     }
-    for (GCController *c in GCController.controllers) {
+    static s2a_hid_pad hid[S2A_HID_PAD_MAX];
+    int nh = s2a_mac_hid_pad_read(hid);
+    NSArray<GCController *> *systemControllers = GCController.controllers;
+    for (GCController *c in systemControllers) {
         GCExtendedGamepad *p = c.extendedGamepad;
         if (!p && !pad_has_profile_buttons(c)) continue;   // 只有通用物理描述的手柄也进槽位（sample_profile_state）
         // 同一只 NS2 手柄也出现在系统手柄列表里：通道那一路已经读了，这里不再占一位玩家
@@ -1672,12 +1681,26 @@ static void sample_input(void) {
             continue;
         }
         if (n >= S2A_LIVE_MAX) break;
-        live_ids[n] = (__bridge const void *)c; live_pads[n] = p; live_ctrls[n] = c; live_ble[n] = -1; n++;
+        // An active Bluetooth Pro report can carry buttons even when the system profile stays neutral.
+        // Match by name only when there is exactly one candidate on each side.
+        const s2a_hid_pad *raw = NULL;
+        if ([c.productCategory isEqualToString:@"Switch Pro Controller"] && c.vendorName.length) {
+            raw = s2a_mac_hid_preferred(hid, nh, c.vendorName.UTF8String);
+            if (raw) {
+                int systemMatches = 0;
+                for (GCController *other in systemControllers)
+                    if ([c.vendorName isEqualToString:other.vendorName]) systemMatches++;
+                if (systemMatches != 1) raw = NULL;
+            }
+        }
+        if (raw) {
+            live_ids[n] = raw->id; live_pads[n] = nil; live_ctrls[n] = nil; live_ble[n] = -1; live_hid[n] = raw; n++;
+        } else {
+            live_ids[n] = (__bridge const void *)c; live_pads[n] = p; live_ctrls[n] = c; live_ble[n] = -1; n++;
+        }
     }
     // 兜底手柄（macos/hid_pad.m，#934）：GameController 认不出的 HID 手柄，排在系统手柄后面；占不占位按 s2a_hidg_route（hid_generic.h）：
     //   系统已枚举到同名手柄就让位（不变成两个玩家，后被认出也照判）；通用手柄另让原生厂商、系统说认得的先等 2 秒。分配玩家里同系统手柄（按名字 + 第几只认）
-    static s2a_hid_pad hid[S2A_HID_PAD_MAX];
-    int nh = s2a_mac_hid_pad_read(hid);
     for (int h = 0; h < nh && n < S2A_LIVE_MAX; h++) {
         BOOL seen = NO;
         for (GCController *c in GCController.controllers) if ([c.vendorName isEqualToString:@(hid[h].name)]) { seen = YES; break; }
@@ -2264,6 +2287,25 @@ void s2a_mic_notice(int reason) {
         int zh = s2a_ui_zh();
         NSString *body = reason == 1 ? (zh ? @S2A_DPROMPT_MIC_DENIED : @S2A_DPROMPT_MIC_DENIED_EN) : (zh ? @S2A_DPROMPT_MIC_FAILED : @S2A_DPROMPT_MIC_FAILED_EN);
         b.onAnswer = nil; [b showTitle:zh ? @S2A_DPROMPT_MIC_TITLE : @S2A_DPROMPT_MIC_TITLE_EN body:body accept:nil decline:nil seconds:12]; show = nil; };
+    dispatch_async(dispatch_get_main_queue(), show);
+}
+static void mouse_capture_hint(void) {
+    NSString *key = [NSString stringWithFormat:@"S2AMouseHinted.%016llX", (unsigned long long)s2a_program_id()];
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    if ([d boolForKey:key]) return;
+    __block void (^show)(void);
+    show = ^{
+        S2APromptBanner *b = g_delegate.banner; if (!b) { show = nil; return; }
+        if (!b.hidden) { dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), show); return; }
+        if (![d boolForKey:key]) {
+            [d setBool:YES forKey:key];
+            fprintf(stderr, "[s2a] Mac 鼠标视角：本款第一次锁定，已提示 Esc 释放与在手柄设置里关掉\n");
+            b.onAnswer = nil;
+            [b showTitle:s2a_mac_cheat_text(@"mouse.capture.hint.title", @"Mouse captured")
+                    body:s2a_mac_cheat_text(@"mouse.capture.hint.body", @"Moving the mouse turns the camera; press Esc to release it. To stop capturing: Controller settings → Mouse → Moving the mouse, choose “Does nothing” (this game only).")
+                  accept:nil decline:nil seconds:12];
+        }
+        show = nil; };
     dispatch_async(dispatch_get_main_queue(), show);
 }
 @implementation S2AMacDelegate

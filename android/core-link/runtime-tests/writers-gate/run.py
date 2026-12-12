@@ -47,10 +47,25 @@ CASES = {
     "invalid-published": ["invalid-published", "cores"],
     "timeout-published": [], "nested-fatal": [], "progress-published": [], "progress-stall-published": [],
     "stop-published": [], "stop-acquired-published": [], "query-stop-published": [],
-    "callback-map": [], "callback-unmap": [], "callback-unmap-stuck": [],
+    "callback-map": [], "callback-unmap": [], "callback-unmap-stuck": [], "callback-ipc-stuck": [],
     "callback-map-adjacent": [], "callback-map-16k-adjacent": [], "callback-map-partial16": [], "map-partial16": [],
     "fast-map-rollback": [], "fast-stop": [], "race-map-map": [], "race-map-unmap": [],
 }
+
+
+# 停世界到期改为放开全体、不限次重试（svc_mem.c）：这几例到期后不 die，须留下到期证据并最终完成
+RETRY_CASES = ("timeout-published", "progress-stall-published", "callback-unmap-stuck", "callback-ipc-stuck", "callback-map-partial16")
+
+
+def retry_evidence(name, log):
+    """到期证据：重试行；卡住回调类还要未停稳明细；卡 9 s 的两例须到期 ≥4 轮（越过旧的 4 轮上限）。"""
+    ok = "第 1 轮到期" in log and "宿主writer协调失败" not in log
+    if name in ("callback-unmap-stuck", "callback-ipc-stuck", "callback-map-partial16"):
+        callback = "callback=ipc:?#7(h=0x1234)" if name == "callback-ipc-stuck" else "callback=unknown"
+        ok &= "writer协调到期" in log and "state=host-callback" in log and callback in log and "errno=110" in log
+    if name in ("callback-unmap-stuck", "callback-ipc-stuck"):
+        ok &= log.count("writer协调到期") >= 4
+    return ok
 
 
 def sha(path):
@@ -88,9 +103,10 @@ def main():
             passed &= "MapMemory首失败：" not in log
         elif name == "negative-diag-race-stack":
             passed &= (log.count("MapMemory首失败：") == 1 and "原因=writer-admission-fatal result=none errno=16" in log and "账本可用=0 采样=unavailable" in log)
-        elif name in ("callback-unmap-stuck", "callback-map-partial16"):
-            passed &= ("writer协调到期" in log and "state=host-callback" in log
-                       and "callback=unknown" in log and "errno=110" in log)
+        elif name in RETRY_CASES:   # #2817：callback-ipc-stuck 的到期明细点名在途服务调用（没登记的句柄是「?」）、命令号、句柄
+            passed &= retry_evidence(name, log)
+        elif name == "progress-published":   # 推进中续期：不得到期
+            passed &= "第 1 轮到期" not in log
         result["commands"].append({"argv": command, "exit": p.returncode,
                                    "expected_exit": expected, "passed": passed, "log": name + ".log"})
         (out / "results.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
@@ -175,7 +191,7 @@ def main():
         print("PASS two-guest admission regression; Android and managed GPU not executed")
         return
     for case in args.case or [c for c in CASES if c != "external-published"]:
-        expected = -6 if case == "det-poison" else 134 if case in ("timeout-published", "nested-fatal", "progress-stall-published", "diag-writer-fatal", "diag-mprotect-fatal", "callback-unmap-stuck", "callback-map-partial16") else 0
+        expected = -6 if case == "det-poison" else 134 if case in ("nested-fatal", "diag-writer-fatal", "diag-mprotect-fatal") else 0
         message = ("确定性共享内存无法恢复地址保留" if case == "det-poison" else
                    "宿主writer协调失败 errno=" + ("35" if case == "nested-fatal" else "110") if expected else
                    {"callback-map": "PASS callback-map", "callback-unmap": "PASS callback-unmap",
@@ -183,6 +199,8 @@ def main():
                     "callback-map-16k-adjacent": "PASS callback-map-16k-adjacent",
                     "map-partial16": "PASS map-partial16", "fast-map-rollback": "PASS fast-map-rollback",
                     "fast-stop": "PASS fast-stop", "race-map-map": "PASS race-map-map",
+                    "callback-unmap-stuck": "PASS callback-stuck", "callback-ipc-stuck": "PASS callback-stuck",
+                    "callback-map-partial16": "PASS callback-map-partial16",
                     "race-map-unmap": "PASS race-map-unmap"}.get(case, "PASS actual-gate"))
         if case.startswith("diag-") and expected: message = None
         run([binary, *(CASES[case] or [case])], case, expected, message)
@@ -209,7 +227,7 @@ def main():
     compile_source(private, SOURCES[0], mutant_obj)
     mutant = link([mutant_obj, *objects[1:]], "negative-admission")
     run([mutant, "busy-published"], "negative-admission", 134, "宿主writer协调失败 errno=16")
-    # 负控：把 0x2C 改回全体停稳 → 宿主回调未退出时 callback-map 必须按预期协调超时失败（errno=110）。
+    # 负控：把 0x2C 改回全体停稳 → 宿主回调未退出时 callback-map 的 0x2C 完不成（到期后不限次重试，用例 3 s 等不到完成退出 1）。
     svc_index = SOURCES.index(Path("runtime/src/svc_mem.c"))
     private = out / "negative-fast-full-source"
     for path in files:
@@ -225,7 +243,7 @@ def main():
     mutant_obj = out / "negative-fast-full.o"
     compile_source(private, Path("runtime/src/svc_mem.c"), mutant_obj)
     mutant = link([*objects[:svc_index], mutant_obj, *objects[svc_index + 1:]], "negative-fast-full")
-    run([mutant, "callback-map"], "negative-fast-full", 134, "宿主writer协调失败 errno=110")
+    run([mutant, "callback-map"], "negative-fast-full", 1, "timeout phase 1 expected 3")
     # 负控：段会合并的平台（安卓，解除改 PROT_NONE）把 0x2D 也错改成只串行 → callback-unmap 的“释放前不完成”断言必须失败。
     private = out / "negative-unmap-fast-source"
     for path in files:

@@ -87,7 +87,8 @@ int s2a_module_layout_mem(const char *text, size_t len, const char *what, struct
                 return fail(err, n, ENOEXEC, "%s: expected one REWRITE_ABI " S2A_MODULE_ABI, path);
             continue;
         }
-        if (!strcmp(key, "BUILD_ID") || !strcmp(key, "TRAP")) continue;   // TRAP 行（brk 兜底点）由 runtime/src/loader.c 读
+        // TRAP / FAR 是表行（每个兜底点 / 远跳各一行，键可重复、值是多列），由 runtime/src/loader.c 按 TRAP_SITES / FAR_JUMPS 计数读
+        if (!strcmp(key, "BUILD_ID") || !strcmp(key, "TRAP") || !strcmp(key, "FAR")) continue;
 #if defined(__OHOS__)
         // Enhancement headers are authenticated with the signed carrier's
         // complete fixups bytes. They are strings, not layout integers.

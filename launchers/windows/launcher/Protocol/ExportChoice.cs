@@ -13,6 +13,19 @@ public static class ExportChoice
     /// <summary>详情区更新按钮：没做过 iPhone 版不出（导出时会先做好）；做过且全对上 = 灰色「无需更新」；有原因 = 主色「更新这款」</summary>
     public enum Update { Hidden, UpToDate, Suggested }
 
+    /// <summary>「更新这款」进行中按钮的显示（#2875：作业 overall 几小时恒 0，界面一直「0%」像卡死）：
+    /// 百分比只在 overall &gt; 0 时写；旁边一行优先写本段计数（「9064 / 9069 · …」），还没有计数时写作业当前步骤原句（阶段名）；
+    /// 既没有百分比也没有计数 → 不定进度动画（在动、但说不出几成），不写「0%」</summary>
+    public readonly record struct UpdateProgressView(string? Percent, string? Line, bool Indeterminate);
+
+    public static UpdateProgressView UpdateProgress(double? overall, string? countLine, string? message)
+    {
+        var percent = overall is > 0 ? (int)Math.Round(100 * Math.Clamp(overall.Value, 0, 1)) + "%" : null;
+        var counted = !string.IsNullOrEmpty(countLine);
+        var line = counted ? countLine : string.IsNullOrEmpty(message) ? null : message;
+        return new UpdateProgressView(percent, line, percent is null && !counted);
+    }
+
     public static Update UpdateState(bool iphoneReady, IReadOnlyCollection<string> reasons) =>
         !iphoneReady ? Update.Hidden : reasons.Count == 0 ? Update.UpToDate : Update.Suggested;
 

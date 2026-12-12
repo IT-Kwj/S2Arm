@@ -391,7 +391,8 @@ class LightTest(unittest.TestCase):
         self.assertFalse(os.path.lexists(cur / 'romfs'))
         self.assertEqual((src / 'romfs.std').read_bytes(), blob)
         self.assertEqual(list((self.home / 'roots/.romfs_store').glob('原创/*')), [])
-        with patch.object(roots.sys, 'platform', 'win32'), patch.object(roots, 'refs_same_volume', return_value=False):
+        with patch.object(roots.sys, 'platform', 'win32'), patch.object(roots, 'refs_same_volume', return_value=False), \
+                patch.object(roots, 'long_path', lambda p: p):   # 本机路径是 POSIX 写法：不套 \\?\ 前缀（#2883 起短路径也加）
             tx = self.store.begin('原创', 'after-image')
             self.assertTrue(os.path.samefile(cur / 'romfs.std', tx.path / 'romfs.std'), 'NTFS：版本间硬链接同一份镜像，不实拷')
         nxt = tx.commit()

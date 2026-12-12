@@ -656,6 +656,23 @@ void s2a_source_stats(uint32_t *entries, uint32_t *bytes, uint32_t *dropped) {
     pthread_mutex_unlock(&g_mu);
 }
 
+// 一行文本回执（呈现回执用）：条数 / 字节 / 槽位 / 活 program pin / keep 失败次数 / 自持控制段。
+// 调用方（rp_present.c）只按符号名取这一个函数，不依赖本文件的结构体布局。
+void s2a_source_report(char *buf, size_t cap) {
+    if (!buf || !cap) return;
+    buf[0] = 0;
+    struct s2a_source_pin_stats ps;
+    s2a_source_pin_stats(&ps);   // 它自己取锁；这里之后再取锁
+    pthread_mutex_lock(&g_mu);
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < g_count; i++) if (live(&g_entries[i])) n++;
+    snprintf(buf, cap, "源快照：%u 条 / %u KiB（淘汰 %u，槽位 %u/%u）；活 program pin %u 条共 %llu 次（调用 %llu、未命中 %llu、解 %llu）；keep 失败 槽位 %llu 次、字节 %llu 次；越过软预算 %llu 次；自持控制段 %u 条",
+             n, g_bytes >> 10, g_dropped, g_count, (unsigned)S2A_SOURCE_SLOTS, ps.pinned_entries,
+             (unsigned long long)ps.pins, (unsigned long long)ps.pin_calls, (unsigned long long)ps.pin_misses, (unsigned long long)ps.unpins,
+             (unsigned long long)ps.keep_fail_slots, (unsigned long long)ps.keep_fail_bytes, (unsigned long long)ps.keep_over_budget, g_pending_n);
+    pthread_mutex_unlock(&g_mu);
+}
+
 void s2a_source_clear(void) {
     pthread_mutex_lock(&g_mu);
     for (uint32_t i = 0; i < g_count; i++) {

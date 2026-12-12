@@ -102,6 +102,12 @@ class Tail(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(ipa_tail.Red):
             ipa_tail.check_pack_inputs(half, "t010062b01525c000")
 
+        # 12-10（59753d38d）：产物根一点直连库都没有（没 keys.tsv、没 gl、不是空库）→ 出包失败，不再打黄照出一个起局缺库、全靠现编的包
+        none = self.mk("none", {"exefs/main.npdm": b"npdm", "ctl/control.nacp": b"nacp", "systemdata/fonts/x.ttf": b"font"})
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(ipa_tail.Red) as got:
+            ipa_tail.check_pack_inputs(none, "t010062b01525c000")
+        self.assertIn("没带直连库", str(got.exception))
+
     @staticmethod
     def libidx(chain, n, shards=1, pad=0):
         """手写 lib.idx（格式见 graphics/nvn/lib_pack_core.inc 头注）：48 字节头 + 分片表 16 × shards + 记录 24 × n（pad 多写几字节造长度不对）"""
@@ -167,6 +173,14 @@ class Tail(unittest.TestCase):
             self.assertEqual(r.returncode, 1); self.assertIn("只能在 Mac", r.stdout)
 
 
+class _DarwinSys:
+    """只给 ipa_tail 模块看的 sys：platform 是 darwin，其余转真 sys。不改全局 sys.platform——
+    改了全局，main() 里中途 import 的 urllib.request 会按 Mac 去导 _scproxy，Linux 门禁机上没有这个模块就红"""
+    platform = "darwin"
+    def __getattr__(self, name):
+        return getattr(sys, name)
+
+
 class ProgressTotal(unittest.TestCase):
     """⑨ 期望按分支手数：组装 1 + 签名（adhoc / dev 才有）1 + 打 ipa 1 + 资源包 / 核对 / 单文件镜像（不是只出程序才有）3，再加调用方已走的出壳步"""
     def run_tail(self, sign, app_only, done):
@@ -186,7 +200,7 @@ class ProgressTotal(unittest.TestCase):
              mock.patch.object(ipa_tail, "PROG", [done, 0]), mock.patch.object(ipa_tail, "step", step), mock.patch.object(ipa_tail, "run", lambda *x, **k: 0), \
              mock.patch.object(ipa_tail, "build_id", lambda k: "id"), mock.patch.object(ipa_tail, "pso_target", lambda w: ""), \
              mock.patch.object(ipa_tail, "direct_lib_version", lambda w: ""), mock.patch.object(ipa_tail, "check_pack_inputs", lambda w, g: None), \
-             mock.patch.object(ipa_tail.pkg_srcs, "srcs", lambda w: []), mock.patch.object(ipa_tail.sys, "platform", "darwin"), \
+             mock.patch.object(ipa_tail.pkg_srcs, "srcs", lambda w: []), mock.patch.object(ipa_tail, "sys", _DarwinSys()), \
              mock.patch.object(ipa_tail, "test_udids", lambda: ""), mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(ipa_tail.main(), 0)
         return [tuple(int(x) for x in l.split("\t")[2:4]) for l in prog.read_text(encoding="utf-8").splitlines() if l.split("\t")[1] == "出包"]

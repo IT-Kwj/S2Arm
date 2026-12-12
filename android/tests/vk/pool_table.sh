@@ -33,11 +33,13 @@ if [ "$mode" = -race ] || [[ "$mode" == -race-neg-* ]]; then
     for i in "${!src[@]}"; do src[$i]="$repo/${src[$i]}"; done
     if [ "$mode" != -race ]; then
         cp "$repo/android/native/nvn/backend_vulkan.c" "$out/race_mutant.c"
-        python3 - "$repo/android/native/nvn/backend_vulkan_pool.inc" "$out/backend_vulkan_pool.inc" "$mode" <<'PYRACE'
+        # 变异既有改 .inc 的，也有改 backend_vulkan.c 的（视图索引的登记侧在那里），第 4 个参数是拷贝出来的 mutant.c
+        python3 - "$repo/android/native/nvn/backend_vulkan_pool.inc" "$out/backend_vulkan_pool.inc" "$mode" "$out/race_mutant.c" <<'PYRACE'
 import pathlib, sys
-src, dst, mode = sys.argv[1:]
+src, dst, mode, cpath = sys.argv[1:]
 s = pathlib.Path(src).read_text()
 mutations = {
+ '-race-neg-view-lookup': ('const int linear = g.pool_view_lookup_linear;', 'const int linear = 1;'),
  '-race-neg-atomic': (
    "    if (!p || p->released) { pthread_mutex_unlock(&g_mu); return 0; }\n    p->refs++;\n    pthread_mutex_unlock(&g_mu);\n",
    "    if (!p || p->released) { pthread_mutex_unlock(&g_mu); return 0; }\n    pthread_mutex_unlock(&g_mu);\n#ifdef S2A_NVK_POOL_HOST_TEST\n    if (g_pool_test_hook) { void (*hook)(nvn_gpu_pool_table) = g_pool_test_hook; g_pool_test_hook = NULL; hook(t); }\n#endif\n    pthread_mutex_lock(&g_mu);\n    p->refs++;\n    pthread_mutex_unlock(&g_mu);\n"),
@@ -48,10 +50,33 @@ mutations = {
    "static void pool_cmd_unref(struct nvn_gpu_cmd_s *c, nvn_gpu_pool_table t) {\n    if (c->nrefs && c->refs[c->nrefs - 1].obj == t && c->refs[c->nrefs - 1].type == REF_POOL) c->nrefs--;\n    pthread_mutex_lock(&g_mu);\n    unref_locked(&g, t, REF_POOL);\n    pthread_mutex_unlock(&g_mu);\n}",
    "static void pool_cmd_unref(struct nvn_gpu_cmd_s *c, nvn_gpu_pool_table t) { (void)c; (void)t; }"),
 }
-if mode not in mutations: raise SystemExit('unknown pool race mutation: ' + mode)
-a, b = mutations[mode]
-if s.count(a) != 1: raise SystemExit('pool race mutation anchor changed: ' + mode)
-pathlib.Path(dst).write_text(s.replace(a, b))
+cmutations = {
+ # 登记侧把视图放进相邻的桶（索引同步差一）：链表照旧，查找按自己的桶走 → 查不到
+ '-race-neg-view-link-bucket': (
+   "    struct nvn_gpu_view_s **bucket = &vk->pool_views[pool_view_bucket(v)];",
+   "    struct nvn_gpu_view_s **bucket = &vk->pool_views[(pool_view_bucket(v) + 1) & (POOL_VIEW_BUCKETS - 1)];"),
+ # 摘除侧不同步：只摘全链表、不摘桶链 → 视图销毁后索引里还留着它，查找把死视图当活的
+ '-race-neg-view-unlink': (
+   "    pp = &vk->pool_views[pool_view_bucket(v)];\n    while (*pp && *pp != v) pp = &(*pp)->pool_next;\n    if (*pp) *pp = v->pool_next;\n    v->pool_next = NULL;\n",
+   "    v->pool_next = NULL;   // mutation: 摘除时不摘桶链\n"),
+}
+# 查的桶与登记的桶差一
+mutations['-race-neg-view-bucket'] = ('g.pool_views[pool_view_bucket(h)]',
+                                    'g.pool_views[(pool_view_bucket(h) + 1) & (POOL_VIEW_BUCKETS - 1)]')
+# 丢掉「已释放的视图要拒」这一条：桶里命中的已释放视图被当成活的
+mutations['-race-neg-view-released'] = ('if (v == h) return v->released ? NULL : v;', 'if (v == h) return v;')
+if mode in mutations:
+    a, b = mutations[mode]
+    if s.count(a) != 1: raise SystemExit('pool race mutation anchor changed: ' + mode)
+    pathlib.Path(dst).write_text(s.replace(a, b))
+elif mode in cmutations:
+    cs = pathlib.Path(cpath).read_text()
+    a, b = cmutations[mode]
+    if cs.count(a) != 1: raise SystemExit('pool race mutation anchor changed: ' + mode)
+    pathlib.Path(cpath).write_text(cs.replace(a, b))
+    pathlib.Path(dst).write_text(s)
+else:
+    raise SystemExit('unknown pool race mutation: ' + mode)
 PYRACE
         src[1]="$out/race_mutant.c"
     fi
@@ -70,6 +95,11 @@ PYRACE
         -race-neg-atomic) expected='AddressSanitizer|FAIL race bind' ;;
         -race-neg-released) expected='FAIL released table resurrected' ;;
         -race-neg-unref) expected='FAIL layout failure leaked ref' ;;
+        -race-neg-view-lookup) expected='FAIL pool view lookup: 4096 views, 8390656 probes' ;;
+        -race-neg-view-link-bucket) expected='FAIL pool view equivalence' ;;
+        -race-neg-view-bucket) expected='FAIL pool view equivalence' ;;
+        -race-neg-view-released) expected='FAIL pool view equivalence' ;;
+        -race-neg-view-unlink) expected='FAIL pool view equivalence' ;;
         *) exit 2 ;;
     esac
     grep -qE "$expected" "$out/race.log" || { echo "mutation $mode failed somewhere else" >&2; exit 1; }

@@ -11,9 +11,14 @@
 
 struct s2a_vk_device;
 struct nvn_vk_bcdec;
+struct nvn_vk_bcdec_pool;
 
 // 建四条族的全部管线变体；任何一族失败返回非零，why 写明族名（整局不进直连的上层凭此报红）。
+enum { NVN_VK_BCDEC_VARIANTS = 11 };
+int nvn_vk_bcdec_create_cached(struct s2a_vk_device *d, VkPipelineCache cache,
+                              struct nvn_vk_bcdec **out, char *why, size_t why_size);
 int nvn_vk_bcdec_create(struct s2a_vk_device *d, struct nvn_vk_bcdec **out, char *why, size_t why_size);
+// 调用前须释放所有段内解码套件（包括已退休后仍在复用池的套件）。
 void nvn_vk_bcdec_destroy(struct s2a_vk_device *d, struct nvn_vk_bcdec *bc);
 // 等所有未证明完成的解码并回收内部资源；0 = 全部完成，-1 = 未证明完成（对象与目标图继续由调用方保活）。
 // destroy 内部也会尝试等待；未完成时保留对象，调用方可稍后再调 wait / destroy。
@@ -39,11 +44,12 @@ int nvn_vk_bcdec_decode(struct nvn_vk_bcdec *bc, struct s2a_vk_device *d,
 // 输入图 8 字节块用 RG32_UINT、16 字节块用 RGBA32_UINT（一个纹素一块；S3TC / RGTC 的 8 字节块着色器只读 .xy）。
 // 调用方要录的：in 从 UNDEFINED 转 TRANSFER_DST → 源（16 字节对齐的紧凑块）CopyBufferToImage 到 in（bw×bh）→ in 转 GENERAL
 // → dst 子资源 UNDEFINED 转 GENERAL → 绑 pipe / ds（布局 pl）→ 推 {w, h} 8 字节 → Dispatch((w+7)/8, (h+7)/8, 1)。
-// 资源要等段执行完才能 nvn_vk_bcdec_rec_free；返回非 0 时 rec 已清空。
+// 资源随套件持有，跨段复用不换 set。段完成或放弃且录制队列排空后，才可 nvn_vk_bcdec_rec_free；
+// rec_free 归还的 set 可由下一套件完整重写两个绑定。prepare 返回非 0 时 rec 已清空。
 // 输入块图的显存：设了子分配钩子（nvn_vk_bcdec_set_suballoc）就从调用方的大块里切（in_off / in_len / in_blk，释放走 in_free），否则独占一次分配（in_off = 0）。
 typedef int (*nvn_vk_bc_suballoc_fn)(uint32_t type, const VkMemoryRequirements *mr, VkDeviceMemory *mem, VkDeviceSize *off, void **blk);
 typedef void (*nvn_vk_bc_subfree_fn)(VkDeviceMemory mem, VkDeviceSize off, VkDeviceSize len, void *blk);
-struct nvn_vk_bcdec_rec { VkImage in; VkDeviceMemory in_mem; VkImageView in_view, out_view; VkDescriptorPool pool;
+struct nvn_vk_bcdec_rec { VkImage in; VkDeviceMemory in_mem; VkImageView in_view, out_view; struct nvn_vk_bcdec_pool *pool_block;
                           VkDescriptorSet ds; VkPipeline pipe; VkPipelineLayout pl; uint32_t bw, bh;
                           VkDeviceSize in_off, in_len; void *in_blk; nvn_vk_bc_subfree_fn in_free; };
 void nvn_vk_bcdec_set_suballoc(struct nvn_vk_bcdec *bc, nvn_vk_bc_suballoc_fn alloc, nvn_vk_bc_subfree_fn release);

@@ -30,6 +30,7 @@
 #include "nvn_diag.h"
 #include "../../android/native/nvn/nvn_warm.h"
 #include "../../android/native/nvn/nvn_vk_prog_warm.h"
+#include "../../android/native/nvn/nvn_vk_gfx_warm.h"
 #include "../../android/native/nvn/nvn_vk_pipe_warm.h"
 #include "../../graphics/nvn/gfx/nvn/nvn_warm.h"   // s2a_warm_progress / s2a_warm_state（两端同一份）
 
@@ -108,9 +109,52 @@ static int64_t now_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-int nvk_prog_warm_load(void) { return g_prog_total; }
+static struct nvk_gfx_warm_plan {
+    int (*stopping)(void *);
+    void *user;
+} g_gfx_plan;
+static int g_gfx_test, g_gfx_stop;
+static atomic_int g_gfx_begun, g_gfx_built, g_gfx_finished, g_gfx_persisted, g_gfx_ended, g_prog_loaded;
+
+int nvk_gfx_warm_begin(struct nvk_gfx_warm_plan **out, int (*stopping)(void *), void *user) {
+    *out = NULL;
+    if (!g_gfx_test) return 0;
+    assert(atomic_load(&g_prog_loaded) > 0);   // 配方预热排在清单载入之后（之前不能定期落盘，先写会盖掉上一局清单）
+    g_gfx_plan = (struct nvk_gfx_warm_plan){stopping, user};
+    *out = &g_gfx_plan;
+    return 2;
+}
+void nvk_gfx_warm_build(struct nvk_gfx_warm_plan *plan, size_t index) {
+    assert(plan == &g_gfx_plan && index == (size_t)atomic_load(&g_gfx_built));
+    atomic_fetch_add(&g_gfx_begun, 1);
+    if (g_gfx_stop)
+        while (!plan->stopping(plan->user)) usleep(1000);
+    atomic_fetch_add(&g_gfx_built, 1);
+}
+void nvk_gfx_warm_finished(struct nvk_gfx_warm_plan *plan) {
+    assert(plan == &g_gfx_plan && atomic_load(&g_gfx_built) == 2);
+    atomic_fetch_add(&g_gfx_finished, 1);
+}
+void nvk_gfx_warm_persist(struct nvk_gfx_warm_plan *plan) {
+    if (!plan) return;
+    assert(plan == &g_gfx_plan && atomic_load(&g_gfx_finished) == 1);
+    atomic_fetch_add(&g_gfx_persisted, 1);
+}
+void nvk_gfx_warm_end(struct nvk_gfx_warm_plan *plan) {
+    if (!plan) return;
+    assert(plan == &g_gfx_plan);
+    atomic_fetch_add(&g_gfx_ended, 1);
+}
+
+int nvk_prog_warm_load(void) {
+    if (g_gfx_test) assert(atomic_load(&g_gfx_begun) == 0);
+    atomic_fetch_add(&g_prog_loaded, 1);
+    return g_prog_total;
+}
 int nvk_prog_warm_pending(void) { return g_prog_total - g_prog_taken; }
+static atomic_int g_take_gate;   // 1 = 取程序前先等（冻结用例：等用例在冻结后追加完新身份再放行，取走一定发生在追加之后）
 int nvk_prog_warm_take(struct nvk_prog_rec *out) {
+    for (int i = 0; i < 10000 && atomic_load(&g_take_gate); i++) usleep(1000);
     if (g_prog_taken >= g_prog_total) return 0;
     memset(out, 0, sizeof *out);
     out->identity[0] = (uint8_t)g_prog_taken++;
@@ -163,10 +207,13 @@ void nvk_prog_warm_stats(struct nvk_prog_warm_stats *o) {
 }
 
 int nvk_pipe_warm_load(void) { return g_pipe_total; }
-int nvk_pipe_warm_pending(void) { return g_pipe_total - g_pipe_taken; }
+static atomic_int g_pipe_pending_reads;   // 预热线程读管线预算的次数：nvn_warm.c 只在开局冻结预算时读一次（紧跟程序预算之后）
+int nvk_pipe_warm_pending(void) { atomic_fetch_add(&g_pipe_pending_reads, 1); return g_pipe_total - g_pipe_taken; }
 int nvk_pipe_warm_take(struct nvk_pipe_rec *out) {
     if (g_pipe_taken >= g_pipe_total) return 0;
-    if (g_prog_taken < g_prog_total) atomic_store(&g_order_violation, 1);   // 程序没走完就取管线 = 违约
+    // 程序没走完就取管线 = 违约。「走完」按本局预热集算：开局冻结之后游戏追加的身份不在这一轮里（冻结用例追加了 50 条）
+    const int prog_need = g_prog_frozen > 0 && g_prog_frozen < g_prog_total ? g_prog_frozen : g_prog_total;
+    if (g_prog_taken < prog_need) atomic_store(&g_order_violation, 1);
     memset(out, 0, sizeof *out);
     out->prog_identity[0] = (uint8_t)g_pipe_taken++;
     return 1;
@@ -272,11 +319,16 @@ static void t_order_and_counts(void) {
     atomic_store(&g_prog_built, 0); atomic_store(&g_prog_failed, 0);
     atomic_store(&g_pipe_built, 0); atomic_store(&g_pipe_failed, 0);
     memset((void *)g_prog_attempts, 0, sizeof g_prog_attempts);
+    const int reads0 = atomic_load(&g_pipe_pending_reads);
+    atomic_store(&g_take_gate, 1);
     nvk_warm_start();
-    // 预热线程开工后，模拟游戏持续产生新身份：预热集不得因此扩大。
-    usleep(2000);
+    // 预热线程冻结预算（读过程序、管线预算）之后，模拟游戏持续产生新身份：预热集不得因此扩大。
+    // 按冻结这一事件同步，不按墙钟猜：原先睡 2 毫秒，门禁满载时预热线程还没冻结，读到的预算已含追加的 50 条（12-11 main 先红后绿）。
+    for (int i = 0; i < 10000 && atomic_load(&g_pipe_pending_reads) == reads0; i++) usleep(1000);
+    assert(atomic_load(&g_pipe_pending_reads) > reads0);   // 10 秒内预热线程必须走到冻结点
     g_prog_total = prog0 + 50;
     g_pipe_total = pipe0 + 50;
+    atomic_store(&g_take_gate, 0);   // 追加完才放行取：不冻结的实现此时会把追加的 50 条也取走
     for (int i = 0; i < 3000; i++) { if (g_prog_taken >= prog0 && g_pipe_taken >= pipe0) break; usleep(1000); }
     wait_idle(2000);
     assert(atomic_load(&g_order_violation) == 0);          // 程序先于管线
@@ -418,6 +470,27 @@ static void t_progress_race(void) {
     printf("t_progress_race ok（两个读线程共读 %ld 次，done %ld / total %ld）\n", reads, w.done, w.total);
 }
 
+static void t_libpack_gfx(int stop) {
+    g_gfx_test = 1;
+    g_gfx_stop = stop;
+    nvk_warm_start();
+    if (stop) {
+        int64_t deadline = now_ms() + 3000;
+        while (!atomic_load(&g_gfx_begun) && now_ms() < deadline) usleep(1000);
+        assert(atomic_load(&g_gfx_begun) == 1);
+    } else {
+        s2a_warm_state w;
+        assert(wait_done(12, 3000, &w) && w.total == 12);
+    }
+    assert(nvk_warm_stop() == 0);
+    assert(atomic_load(&g_gfx_built) == (stop ? 1 : 2));
+    assert(atomic_load(&g_gfx_finished) == !stop);
+    assert((atomic_load(&g_gfx_persisted) != 0) == !stop);
+    assert(atomic_load(&g_gfx_ended) == 1);
+    printf("LibPack graphics background: built=%d finished=%d persisted=%d released=1\n",
+           atomic_load(&g_gfx_built), atomic_load(&g_gfx_finished), atomic_load(&g_gfx_persisted));
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);   // 断言跳 abort 时不丢读数行（负对照要看到真实的 Stop 耗时）
     g_nvn_diag = getenv("NVK_TEST_LONGFRAME") ? NVN_DIAG_LONGFRAME : 0;
@@ -425,6 +498,8 @@ int main(void) {
     const char *slow = getenv("NVK_WARM_SLOW_SAVE_US");
     const int delay_us = slow && slow[0] ? atoi(slow) : 0;
     g_flag = off && off[0] == '1' ? 0 : 1;
+    const char *gfx = getenv("NVK_TEST_LIBPACK_GFX");
+    if (gfx) { t_libpack_gfx(!strcmp(gfx, "stop")); return 0; }
     if (getenv("NVK_TEST_PROGRESS")) { t_progress(); printf("nvk warm scheduler test: ok（进度）\n"); return 0; }
     if (getenv("NVK_TEST_PROGRESS_RACE")) { t_progress_race(); printf("nvk warm scheduler test: ok（进度并发）\n"); return 0; }
     if (!g_flag) {

@@ -174,6 +174,8 @@ int s2a_android_guest_writers_ready(void) { return 0; }
 static int full_begins, serial_begins, quiesces;
 static int writers_enter(void) { assert(!in_quiesce); if (fail_quiesce) return ENOTSUP; in_quiesce=1; return 0; }
 int s2a_android_guest_writers_begin(void) { full_begins++; return writers_enter(); }
+void s2a_android_guest_host_wait_begin(void) {}   // svc_mem 协调到期重试间隙用；本替身的 begin 不到期，不会走到
+void s2a_android_guest_host_wait_end(void) {}
 int s2a_android_guest_writers_begin_serial(void) { serial_begins++; return writers_enter(); }
 int s2a_android_guest_writers_quiesce(void) { assert(in_quiesce); quiesces++; return 0; }
 void s2a_android_guest_writers_end(void) { assert(in_quiesce); in_quiesce=0; }

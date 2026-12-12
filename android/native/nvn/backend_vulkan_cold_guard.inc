@@ -47,7 +47,7 @@ static int cold_guard_open(void) {
                       .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = "main"},
             .layout = g.cold_layout,
         };
-        made = vkCreateComputePipelines(g.d, VK_NULL_HANDLE, 1, &pipeline, NULL, &g.cold_pipe);
+        made = plc_create_aux_compute(&pipeline, &g.cold_pipe);
         vkDestroyShaderModule(g.d, module, NULL);
     }
     if (made == VK_SUCCESS) return 1;
@@ -65,7 +65,9 @@ static int cold_guard_direct(const nvn_gpu_draw_args *a) {
 static int cold_guard_pipes(const struct nvn_gpu_pipe_s *a, const struct nvn_gpu_pipe_s *b,
                             uint32_t ent) {
     const nvn_gpu_stage fs = NVN_GPU_SH_FS;
+    // 这条路径把直绘改成两笔间接绘制；受 firstInstance 限制时走原始直绘。
     if (!a || !b || a == b || !a->pass || !b->pass || a->actual_samples != b->actual_samples ||
+        a->first_instance_zero || b->first_instance_zero ||
         !a->key.st[NVN_GPU_SH_VS].sh || !a->key.st[fs].sh || !b->key.st[fs].sh ||
         a->key.st[NVN_GPU_SH_GS].sh || a->key.st[NVN_GPU_SH_TCS].sh || a->key.st[NVN_GPU_SH_TES].sh ||
         ent >= a->stage_nent[fs] || a->stage_nent[fs] != b->stage_nent[fs] ||

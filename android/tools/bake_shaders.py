@@ -238,7 +238,7 @@ def bake(package, root, profile, out, extract_dir=None, refs=(), jobs=None, dotn
             _red(f'--ref 不是目录：{ref}')
     content_root = package_content_root(package)
     title = package_title(package)
-    env = dict(os.environ, DOTNET_gcServer='1', DOTNET_GCHeapHardLimit='0x200000000')
+    env = dict(os.environ, DOTNET_gcServer='1')
     os.makedirs(out)
     if extract_dir is None:
         extract_dir = os.path.join(out, 'extract')

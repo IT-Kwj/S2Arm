@@ -557,8 +557,8 @@ static int g_fl_park = -1, g_fl_area = -1;
 void rp_pass_flags_refresh(void) {
     g_fl_park = nvn_plat_flag("nvk_clear_park", 1) != 0;
     g_fl_area = nvn_plat_flag("nvk_pass_area", 1) != 0;
-    g_plan_full = nvn_plat_flag("nvk_pass_plan_full", 0) != 0;
-    g_fl_misc = nvn_plat_flag("nvk_misc_fast", 0) != 0;
+    g_plan_full = nvn_plat_flag("nvk_pass_plan_full", 1) != 0;
+    g_fl_misc = nvn_plat_flag("nvk_misc_fast", 1) != 0;
     if (g_fl_misc) {
         g_fl_diag_load = nvn_plat_flag("nvk_diag_load_dontcare", 0) != 0;
         g_fl_diag_store = nvn_plat_flag("nvk_diag_store_dontcare", 0) != 0;
@@ -1312,15 +1312,19 @@ static int tex_clear_slot(const parked_tex_clear *p, const nvn_gpu_pass_desc *d,
     return found;
 }
 
-// ---------- 薄通道 b：纯清除通道改通道外清（开关 nvk_thin_clear，缺省 1）----------
+// ---------- 薄通道 b：纯清除通道改通道外清（开关 nvk_thin_clear；鸿蒙 / 安卓缺省 1，debug.s2a.nvk_thin_clear=0 回退）----------
 // 挂起的整屏清除没被下一个用这组目标的通道吃掉、要单独落地时（落地原因见 park_land_group 的计数），旧做法开一个只做清除的通道；
 // 这组目标里另有按 LOAD 挂上、又裁不掉的附件（trim_park_clear 不成：尺寸不一、别名、影子、视图换格式……）时，那几个附件整片载入再原样存回，
 // 是纯浪费。这时改为只把要清的附件在通道外清（后端 nvn_gpu_clear_att_image：同一级同一层、同一个值，同步同通道外传输），通道不开。
 // 只在「要清的每个附件后端都接得住」时才改，任何一个接不住就照旧开通道（一个都不先清）；影子附件、分层、缩比例、诊断开关开着的不改。
 // 弱链接[replay]：nvn_gpu_clear_att_image
 // 弱链接[replay]：nvn_gpu_clear_att_image_ok
+// 弱链接[replay]：nvn_gpu_clear_att_begin
+// 弱链接[replay]：nvn_gpu_clear_att_end
 int nvn_gpu_clear_att_image(nvn_gpu_cmd c, nvn_gpu_view v, uint32_t aspects, const void *color16, float depth, uint32_t stencil) __attribute__((weak));
 int nvn_gpu_clear_att_image_ok(nvn_gpu_view v, uint32_t aspects) __attribute__((weak));
+void nvn_gpu_clear_att_begin(nvn_gpu_cmd c) __attribute__((weak));   // 同组多个外清只包一次 full_barrier（安卓后端；没有就逐笔）
+void nvn_gpu_clear_att_end(nvn_gpu_cmd c) __attribute__((weak));
 enum { THIN_ASP_DEPTH = 2, THIN_ASP_STENCIL = 4 };   // = VK_IMAGE_ASPECT_DEPTH_BIT / STENCIL_BIT（回放核心不含 Vulkan 头）
 static int thin_clear_on(void) { static int v = -1; if (v < 0) v = nvn_plat_flag("nvk_thin_clear", NVK_THIN_CLEAR_DEFAULT) != 0; return v; }
 // d 里要清的附件全部改通道外清：回 1 = 都清了（调用方不开通道）；0 = 有一个接不住，什么都没录
@@ -1341,10 +1345,13 @@ static int thin_clear_outside(nvn_gpu_cmd c, const nvn_gpu_pass_desc *d) {
         if (dasp) { clears++; if (!nvn_gpu_clear_att_image_ok(dsv, dasp)) return 0; }
         if ((d->depth.view && d->depth.load == NVN_GPU_LOAD_LOAD) || (d->stencil.view && d->stencil.load == NVN_GPU_LOAD_LOAD)) loads++;
     }
-    if (!clears || !loads) return 0;   // 没有白载入（全是要清的）：开通道清本来就不读，不改
+    if (!clears) return 0;   // 纯清零（loads=0）也走这里：开通道清本来不读，通道外清能省整段 RenderPass
+    const int batch = nvn_gpu_clear_att_begin && nvn_gpu_clear_att_end;
+    if (batch) nvn_gpu_clear_att_begin(c);
     for (uint32_t i = 0; i < d->ncolor && i < 8; i++)
         if (d->color[i].view && d->color[i].load == NVN_GPU_LOAD_CLEAR) (void)nvn_gpu_clear_att_image(c, d->color[i].view, 0, &d->color[i].clear, 0, 0);
     if (dasp) (void)nvn_gpu_clear_att_image(c, dsv, dasp, NULL, d->clear_depth, d->clear_stencil);
+    if (batch) nvn_gpu_clear_att_end(c);
     rp_perf_add(RP_PERF_P_THIN_CLR, 1); rp_perf_add(RP_PERF_P_THIN_CLR_LOADS, (uint64_t)loads);
     return 1;
 }
@@ -1447,7 +1454,7 @@ static int pass_begin_colors(nvn_gpu_cmd c, uint8_t colors, int layered, int cle
     PB(RP_PERF_PB_VIEW);
     if (P.barrier_bits) { nvn_gpu_barrier(c, P.barrier_bits); P.barrier_bits = 0; }
     PB(RP_PERF_PB_BAR);
-    d.occlusion = (uint8_t)rp_occl_want();
+    d.occlusion = clear_only ? 0 : (uint8_t)rp_occl_want();   // 纯清零通道不画，不声明遮挡计数
     rp_perf_add(RP_PERF_P_KPIX, (uint64_t)d.w * d.h / 1000);
     P.cur_kpix = (uint32_t)((uint64_t)d.w * d.h / 1000);
     uint32_t color_loads = 0;
@@ -1458,8 +1465,6 @@ static int pass_begin_colors(nvn_gpu_cmd c, uint8_t colors, int layered, int cle
     const int mf = misc_fast_on();
     const int diag_load = mf ? g_fl_diag_load : nvn_plat_flag("nvk_diag_load_dontcare", 0);
     const int diag_store = mf ? g_fl_diag_store : nvn_plat_flag("nvk_diag_store_dontcare", 0);
-    const int trimmed = clear_only && !diag_load && !diag_store &&
-        (mf ? g_fl_clear_only : nvn_plat_flag("nvk_clear_only_attachments", 1)) && trim_park_clear(&d, cw, ch, dw, dh);
     const int use_area = !clear_only && area_want && !diag_load && !diag_store &&
         (area_want != 2 || rp_auto_probe(&P.area_window)) && pass_area_safe(&d, cw, ch, dw, dh);
     P.area_sample = use_area && area_want == 2;
@@ -1503,8 +1508,7 @@ static int pass_begin_colors(nvn_gpu_cmd c, uint8_t colors, int layered, int cle
     }
     P.ds_ro_used = P.dw_used = 0;
     P.has_ds = d.depth.view || d.stencil.view; P.ds_used = pcd || pcs; P.ndraw = 0; P.sw_pend = P.sw_split = 0; P.nsb = P.sb_over = 0;
-    if (trimmed) rp_perf_add(RP_PERF_P_TRIM, 1);
-    if (clear_only && !trimmed && !diag_load && !diag_store && thin_clear_outside(c, &d)) {   // 薄通道 b：只清要清的附件，通道不开
+    if (clear_only && !diag_load && !diag_store && thin_clear_outside(c, &d)) {   // 薄通道 b：只清要清的附件，通道不开
         if (rp_pass_fu_enabled()) {
             const uint64_t ff = rp_frame();
             for (uint32_t i = 0; i < d.ncolor && i < 8; i++) if (d.color[i].view && d.color[i].load == NVN_GPU_LOAD_CLEAR && P.rt.color[i]) s2a_fu_rt_mark_fresh(P.rt.color[i]->serial, ff);
@@ -1526,6 +1530,9 @@ static int pass_begin_colors(nvn_gpu_cmd c, uint8_t colors, int layered, int cle
         rp_dirty_all();   // 同矩形清：通道外录过传输，后端状态不保证
         return 0;
     }
+    const int trimmed = clear_only && !diag_load && !diag_store &&
+        (mf ? g_fl_clear_only : nvn_plat_flag("nvk_clear_only_attachments", 1)) && trim_park_clear(&d, cw, ch, dw, dh);
+    if (trimmed) rp_perf_add(RP_PERF_P_TRIM, 1);
     if (!trimmed && color_loads) rp_perf_add(RP_PERF_P_LOADC, color_loads);
     for (int i = 0; i < P.rt.n && i < 8; i++)
         if (d.color[i].view && d.color[i].load == NVN_GPU_LOAD_CLEAR && (cw[i] > d.w || ch[i] > d.h))
@@ -1871,8 +1878,8 @@ int rp_pass_sb_hit(uint64_t lo, uint64_t hi) {
     for (int i = 0; i < P.nsb; i++) if (lo < P.sb[i].hi && P.sb[i].lo < hi) return 1;
     return 0;
 }
-void rp_pass_sb_note(uint64_t lo, uint64_t hi) {
-    if (!P.open || lo >= hi || P.sb_over) return;
+static inline void sb_note_range(uint64_t lo, uint64_t hi) {
+    if (lo >= hi) return;
     for (int i = 0; i < P.nsb; i++) if (lo <= P.sb[i].hi && P.sb[i].lo <= hi) {   // 相交或首尾相接：并成一段
         if (lo < P.sb[i].lo) P.sb[i].lo = lo;
         if (hi > P.sb[i].hi) P.sb[i].hi = hi;
@@ -1880,6 +1887,21 @@ void rp_pass_sb_note(uint64_t lo, uint64_t hi) {
     }
     if (P.nsb == (int)(sizeof P.sb / sizeof P.sb[0])) { P.sb_over = 1; return; }
     P.sb[P.nsb].lo = lo; P.sb[P.nsb].hi = hi; P.nsb++;
+}
+void rp_pass_sb_note(uint64_t lo, uint64_t hi) {
+    if (!P.open || P.sb_over) return;
+    sb_note_range(lo, hi);
+}
+void rp_pass_sb_note_batch(const uint64_t *lo, const uint64_t *hi, int n) {
+    if (!P.open || P.sb_over || n <= 0) return;
+    for (int i = 0; i < n; i++) {
+#ifdef S2A_TEST_STORE_ORDER
+        void rp_test_store_note_range(void);
+        rp_test_store_note_range();
+#endif
+        sb_note_range(lo[i], hi[i]);
+        if (P.sb_over) break;
+    }
 }
 void rp_pass_order_split(nvn_gpu_cmd c) {
     rp_perf_add(RP_PERF_P_CUT_VSW, 1);

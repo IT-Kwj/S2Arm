@@ -122,6 +122,43 @@ class StageTest(unittest.TestCase):
             bare = b''.join(line for line in full.splitlines(keepends=True) if b'R:pack/orch/' not in line)
             (tx.path / '.stage_romfsidx.deps').write_bytes(bare)
             self.assertEqual(deps.key('known'), 'known~d')
+            # #2883：钩子标记行（tools/stage_deps.py HOOKED）去掉 = 读入没记全，不能命中
+            self.assertTrue(full.endswith(b'h\thook\ton\n'), full[-80:])
+            (tx.path / '.stage_romfsidx.deps').write_bytes(full.replace(b'h\thook\ton\n', b''))
+            self.assertEqual(deps.key('known'), 'known~d')
+            tx.abort()
+        finally:
+            deps.close()
+
+    def test_dependencies_without_python_child_still_hit(self):   # 阶段不起任何 Python 进程（追加内容阶段只跑 C# 解包工具）：解释器装得上钩子 → 带标记、照常命中
+        current = refresh.seed(self.store, '原创', self.source)
+        deps = stages.Dependencies('romfsidx', current)
+        try:
+            tx = self.store.begin('原创', 'nochild')
+            deps.save(tx.path, 'known')   # 记录目录只有 save 自己写的 scripts.tsv
+            m = (tx.path / '.stage_romfsidx.deps').read_bytes()
+            self.assertIn(b'f\tR:pack/orch/stages.py\t', m)
+            self.assertTrue(m.endswith(b'h\thook\ton\n'), m[-80:])
+            deps.root = tx.path
+            self.assertEqual(deps.key('known'), 'known')
+            tx.abort()
+        finally:
+            deps.close()
+
+    @unittest.skipIf(os.name == 'nt', '用 sh 包一层 -E 解释器模拟随包 Python 不读 PYTHONPATH')
+    def test_dependencies_with_interpreter_ignoring_pythonpath_never_hit(self):   # #2883：随包 Python 的 ._pth 不读 PYTHONPATH，钩子装不上 → 清单不带标记、永不命中
+        current = refresh.seed(self.store, '原创', self.source)
+        noenv = self.home / 'py-noenv'; noenv.write_text(f'#!/bin/sh\nexec "{sys.executable}" -E "$@"\n'); noenv.chmod(0o755)
+        with patch.dict(os.environ, {'S2A_PYTHON': str(noenv)}):
+            deps = stages.Dependencies('romfsidx', current)
+        try:
+            tx = self.store.begin('原创', 'nohook')
+            deps.save(tx.path, 'known')
+            m = (tx.path / '.stage_romfsidx.deps').read_bytes()
+            self.assertIn(b'f\tR:pack/orch/stages.py\t', m)
+            self.assertNotIn(b'h\thook\ton', m)
+            deps.root = tx.path
+            self.assertEqual(deps.key('known'), 'known~d')
             tx.abort()
         finally:
             deps.close()
@@ -317,7 +354,7 @@ class StageTest(unittest.TestCase):
         original = stages.REPO
         mirror = self.home / 'key-repo'
         listed = subprocess.check_output(['git', '-C', str(original), 'ls-files', '-z', '--',
-            'pack/roots.sh', 'pack/stage_rewrite.sh', 'pack/stage_keyfiles.sh', 'pack/rewriter.py', 'pack/fn_match.py', 'graphics/nvn/tools/lz4blk.py',
+            'pack/roots.sh', 'pack/stage_rewrite.sh', 'pack/stage_keyfiles.sh', 'pack/rewriter.py', 'pack/fn_match.py', 'graphics/nvn/tools/lz4blk.py', 'graphics/nvn/tools/nso_image.py',
             'pack/cpatch.py', 'runtime/rewriter', 'graphics/widen/scan', 'tools/addr_need.py',
             'tools/stage_deps.py', 'tools/stage_deps_hook', 'graphics/nvn/tools/romfs_list.py',
             'tools/nso_plain.py', 'pack/pkg_srcs.py', 'tools/pool_workers.py', 'tools/progress.py'])   # 11-06：10b9156f3 起 addr_need.py 顶层 import nso_plain、stages.selected_tables 加载 pack/pkg_srcs.py，镜像少这两个 8 例红；#1332 起 wide_scan / romfs_list / stages 经 tools/pool_workers.py 取核数与进程池路数
@@ -619,6 +656,36 @@ class StageTest(unittest.TestCase):
         finally:
             deps.close()
 
+    def test_tool_cache_keeps_only_current_identity(self):
+        # 期望手写：运行根下堆着 3 份旧身份 romfs_index_*（2 天没用）+ 1 个编到一半崩掉的 .tmp. 目录（2 天前）+ 1 份别的工作树 10 分钟前刚用过的身份
+        #   + 一个不同前缀的 nx_unpack_old；取当前身份后 → 只剩当前身份、10 分钟前那份（宽限期内）和 nx_unpack_old（前缀不同，不归这次管）
+        def fake_run(args, **kw):
+            command = [str(a) for a in args]
+            out = Path(command[command.index('-o') + 1]); out.mkdir(parents=True)
+            (out / 'romfs_index.dll').write_bytes(b'dll')
+            return '', 0
+        binroot = self.home / 'run/s2arm/bin'
+        now = __import__('time').time()
+        for name, age in (('romfs_index_old000000001', 2 * 86400), ('romfs_index_old000000002', 2 * 86400), ('romfs_index_old000000003', 3 * 86400),
+                          ('romfs_index_cur000000000.tmp.x1', 2 * 86400), ('romfs_index_peer00000000', 600), ('nx_unpack_old', 5 * 86400)):
+            d = binroot / name; d.mkdir(parents=True); (d / 'romfs_index.dll').write_bytes(b'old')
+            os.utime(d, (now - age, now - age))
+        log = self.home / 'build.log'
+        deps = stages.Dependencies('romfsidx', self.source)
+        try:
+            with patch.dict(os.environ, {'S2A_RUN_ROOT': str(self.home / 'run')}), patch.object(stages, 'run', side_effect=fake_run), \
+                 patch.object(stages, 'build_identity', side_effect=['cur000000000', 'cur000000000']):
+                engine = stages.Stages(self.store)
+                engine._index_tool('dotnet', deps, log)
+                self.assertEqual(sorted(p.name for p in binroot.iterdir()), ['nx_unpack_old', 'romfs_index_cur000000000', 'romfs_index_peer00000000'])
+                # 复用路径也淘汰：再放一份 2 天前的旧身份，复用当前身份后它也没了
+                stale = binroot / 'romfs_index_old000000004'; stale.mkdir(); os.utime(stale, (now - 2 * 86400, now - 2 * 86400))
+                engine._index_tool('dotnet', deps, log)
+                self.assertFalse(stale.exists())
+                self.assertTrue((binroot / 'romfs_index_cur000000000/romfs_index.dll').is_file())
+        finally:
+            deps.close()
+
     @unittest.skipUnless(os.name == 'nt', 'Windows Job timeout boundary')
     def test_tool_timeout_terminates_only_the_owned_process(self):
         with self.assertRaises(stages.StageError) as error:
@@ -661,7 +728,7 @@ class StageTest(unittest.TestCase):
             'R:graphics/nvn/tools/romfs_list.py', 'R:pack/resource_input_key.py',
             'R:pack/stage_keyfiles.sh', 'R:pack/stages/romfsidx.sh',
             'R:tools/clonedir.py', 'R:tools/direct_shards.py', 'R:tools/pool_workers.py', 'R:tools/progress.py', 'R:tools/stage_deps.py',
-            'R:tools/stage_deps_hook/sitecustomize.py'])
+            'R:tools/stage_deps_hook/sitecustomize.py', 'hook'])   # 末行钩子标记（tools/stage_deps.py HOOKED，#2883）
 
     @unittest.skipUnless(os.environ.get('S2A_ORCH_TEST_DOTNET') or shutil.which('dotnet'), 'existing .NET tool required; never downloaded')
     def test_unrestored_index_build_is75_without_running_old_dll(self):

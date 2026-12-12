@@ -15,12 +15,56 @@ static int bc1_snapshot_eligible(const struct nvn_gpu_tex_s *t) {
     return g.bc_time_on || bc1_astc_supported(&g.dev->core_features);
 }
 
+// 前四个 16 字节片在 GOB 内的 x 偏移与行无关；后续 GOB 沿 x 每次跨一整个块。
+static int bc1_snapshot_move(const nvn_texdesc *desc, uint32_t level, uint32_t layer, const uint8_t *src,
+                             uint8_t *dst, uint64_t pitch, uint64_t plane, int *opaque) {
+    uint32_t row, rows, slices, bpb;
+    uint64_t base;
+    unsigned h, d;
+    if (nvn_deswizzle_geom(desc, level, layer, &row, &rows, &slices, &base, &h, &d, &bpb) ||
+        bpb != 8 || slices != 1 || row != pitch || (uint64_t)row * rows != plane)
+        return 0;
+    uint32_t stride = nvn_tex_level_gobs(desc, level) * 64u;
+    if (stride < row) stride = row;
+    const uint64_t gob_stride = nvn_bl_offset(64, 0, 0, stride, rows, h, d);
+    uint64_t piece[4];
+    for (uint32_t i = 0; i < 4; i++)
+        piece[i] = nvn_bl_offset(i * 16, 0, 0, stride, rows, h, d);
+
+    for (uint32_t y = 0; y < rows; y++) {
+        uint64_t gob = base + nvn_bl_offset(0, y, 0, stride, rows, h, d);
+        uint8_t *out = dst + (size_t)y * row;
+        for (uint32_t x = 0; x < row; gob += gob_stride) {
+            const uint32_t end = row - x < 64 ? row : x + 64;
+            for (uint32_t i = 0; x < end; i++, x += 16) {
+                const uint8_t *in = src + gob + piece[i];
+                const int full = end - x >= 16;
+                if (!*opaque) {
+                    if (full) memcpy(out + x, in, 16);
+                    else memcpy(out + x, in, 8);
+                    continue;
+                }
+                uint32_t block[4];
+                if (full) memcpy(block, in, 16);
+                else memcpy(block, in, 8);
+                *opaque = bc1_astc_block_opaque(block[0], block[1]) &&
+                          (!full || bc1_astc_block_opaque(block[2], block[3]));
+                // 判定和快照写入消费同一份局部字节。
+                if (full) memcpy(out + x, block, 16);
+                else memcpy(out + x, block, 8);
+            }
+        }
+    }
+    return 1;
+}
+
 // 收齐各级各层的同一份 CPU 快照，再决定存储格式；透明块检测与后续上传使用完全相同的字节。
 int nvn_gpu_tex_bc1_snapshot(nvn_gpu_cmd ch, nvn_gpu_tex tex, const void *src, uint64_t size,
-                             uint64_t serial, nvn_gpu_tex *replacement) {
+                             uint64_t serial, nvn_gpu_tex *replacement, uint64_t *plain_bytes) {
     struct nvn_gpu_cmd_s *c = ch;
     struct nvn_gpu_tex_s *t = tex;
     *replacement = NULL;
+    *plain_bytes = 0;
     if (!c || !t || !src || c->in_pass || !bc1_snapshot_eligible(t)) return 0;
     if (!nvn_tex_layout || !nvn_deswizzle) return 0;
     nvn_texlayout layout;
@@ -40,10 +84,14 @@ int nvn_gpu_tex_bc1_snapshot(nvn_gpu_cmd ch, nvn_gpu_tex tex, const void *src, u
     uint8_t *snapshot = malloc((size_t)total);
     if (!snapshot) return 0;
     int opaque = 1;
+    const int fused = g.bc1_fused_alpha && nvn_deswizzle_geom && nvn_bl_offset && nvn_tex_level_gobs &&
+        !(t->original_desc.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_SPARSE));
     for (uint32_t l = 0; l < t->levels; l++) {
         const struct span s = level[l];
         for (uint32_t layer = 0; layer < t->layers; layer++) {
             uint8_t *data = snapshot + s.offset + (uint64_t)layer * s.plane;
+            if (opaque && fused && bc1_snapshot_move(&t->original_desc, l, layer, src, data, s.row, s.plane, &opaque))
+                continue;
             if (nvn_deswizzle(&t->original_desc, l, layer, src, data, (size_t)s.row)) {
                 free(snapshot);
                 return 0;
@@ -59,10 +107,7 @@ int nvn_gpu_tex_bc1_snapshot(nvn_gpu_cmd ch, nvn_gpu_tex tex, const void *src, u
         nvn_plat_log(NVN_PLAT_LOG_INFO, "bc-upload", line);
     }
     opaque = opaque && bc1_astc_supported(&g.dev->core_features);
-    if (!opaque && !bc1_astc_image(t)) {
-        free(snapshot);
-        return 0;   // 当前布局已经正确，沿用普通传输
-    }
+    const int reuse_plain = !opaque && !bc1_astc_image(t);
     if (!rc_is(c->sticky, NVN_GPU_OK)) {
         free(snapshot);
         return -1;
@@ -82,10 +127,15 @@ int nvn_gpu_tex_bc1_snapshot(nvn_gpu_cmd ch, nvn_gpu_tex tex, const void *src, u
             return 0;
         }
     }
+    if (reuse_plain) {   // 复用已经解排的完整快照，沿用普通上传与前置传输的顺序
+        if (c->wb_active) xfer_batch_flush(c);
+        if (c->tb_active) tex_batch_flush(c);
+    }
     for (uint32_t l = 0; l < t->levels && rc_is(c->sticky, NVN_GPU_OK); l++) {
         const struct span s = level[l];
         for (uint32_t layer = 0; layer < t->layers && rc_is(c->sticky, NVN_GPU_OK); layer++)
-            bc_upload(c, target, l, layer, NULL, snapshot + s.offset + (uint64_t)layer * s.plane, s.row, s.plane);
+            bc_upload_impl(c, target, l, layer, NULL, snapshot + s.offset + (uint64_t)layer * s.plane,
+                           s.row, s.plane, opaque);
     }
     free(snapshot);
     if (!rc_is(c->sticky, NVN_GPU_OK)) {
@@ -93,6 +143,7 @@ int nvn_gpu_tex_bc1_snapshot(nvn_gpu_cmd ch, nvn_gpu_tex tex, const void *src, u
         return -1;
     }
     if (target != t) *replacement = target;
+    if (reuse_plain) *plain_bytes = total;
     return 1;
 }
 

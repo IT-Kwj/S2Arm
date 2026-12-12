@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# 门禁手动：当前跑红（适配层与 thread.c 结构体字段 pins / paused_ack 重复），修后接线；见 #1309
 # Copyright 2026 S2Arm contributors
 """Darwin pthread 协议适配器，不是 Android/Bionic 执行。
 直接编译真实 Android 普通上下文的暂停/SVC/条件等待函数体；

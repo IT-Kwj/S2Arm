@@ -9,6 +9,8 @@ iPhone 资源包 image/ios/.pack/game.img 是真身；Mac 运行版本 image/mac
 旧库（11-16 前）的 Mac 运行版本是 romfs/ 散文件目录：逐文件核与 game.img 的 RomFS 段同一份（文件集合相同、每个文件逐字节相同）才合并，
 删 romfs/ 与它的索引 romfs.s2aidx；有一个文件不同（老的就地改界面布局）就原样不动。
 按款加锁（拿不到就跳过：别的进程正在做）。
+iPhone 资源包是虚拟 IMG（12-09 起只写描述 game.img.v，pack/img.py VIRTUAL）时真身是资源包里的 .imgsrc/romfs.std：Mac 运行版本留 romfs.std
+（宿主 OpenStd 直接交给游戏，不要索引），换成它的硬链接；Mac 原先连着旧真 game.img 的，核完换成 romfs.std 再删 game.img。旧散文件形态不合并（原样不动）。
 谁调：出完 iPhone 包（ipa 换包之后）、出完 Mac 版、Mac 起局后游戏跑满 MIGRATE_AFTER_S 秒在后台做（玩家不等；游戏退出就停，下次再做）。"""
 from __future__ import annotations
 
@@ -50,6 +52,8 @@ def dedupe(c, gid, stop=None, keep_dir=False):
     stop = stop or (lambda: False)
     mac = layout.image_mac(c, gid, create=False)
     std, link, img = mac / "romfs.std", mac / "game.img", layout.ios_pack(c, gid) / "game.img"
+    if not img.exists() and Path(str(img) + ".v").is_file():
+        return _locked(c, gid, lambda: _dedupe_virtual(c, gid, mac, std, link, img, stop or (lambda: False)))
     if not img.is_file() or img.is_symlink():
         return "skip", "没有 iPhone 资源包的 game.img"  # 非玩家句
     if link.exists() and not std.exists() and not (mac / "romfs").is_dir() and os.path.samefile(link, img):
@@ -65,6 +69,62 @@ def dedupe(c, gid, stop=None, keep_dir=False):
         if e.code == "library_busy":
             return "skip", "别的任务正在合并这款"  # 非玩家句
         raise
+
+
+def _locked(c, gid, run):
+    lock = getattr(c, "lock", None)
+    try:
+        with (lock("onerom-" + gid.upper(), wait=0) if lock else _nolock()):
+            return run()
+    except Failure as e:
+        if e.code == "library_busy":
+            return "skip", "别的任务正在合并这款"  # 非玩家句
+        raise
+
+
+def _dedupe_virtual(c, gid, mac, std, link, img, stop):
+    """iPhone 资源包是虚拟 IMG：Mac 的 romfs.std 换成资源包 .imgsrc/romfs.std 的硬链接（逐字节核过才换），连着的旧 game.img 删掉"""
+    tgt = Path(_img_mod(c).romfs_source(str(img))[0])
+    if std.exists() and os.path.samefile(std, tgt):
+        return _finish_virtual(c, mac, std, link, done=True)   # 上次换好链之后断了：接着改清单、删 game.img
+    if std.exists():
+        src, off, n = std, 0, std.stat().st_size
+    elif link.is_file() and not link.is_symlink():
+        h = _img_mod(c).header(str(link)); (off, n), src = h["romfs"], link
+    else:
+        return "skip", "Mac 运行版本没有 romfs.std / game.img（旧散文件形态不合并到虚拟资源包）"  # 非玩家句
+    if tgt.stat().st_dev != src.stat().st_dev:
+        return "skip", "两边不在同一块盘，建不了硬链接"  # 非玩家句
+    if tgt.stat().st_size != n:
+        return "skip", f"RomFS 长 {tgt.stat().st_size} 与 Mac 那份 {n} 不同（不是同一份资源）"  # 非玩家句
+    same = _same_range(tgt, 0, src, off, n, stop)
+    if same is None:
+        return "stopped", "核到一半游戏退出 / 被取消，下次再做"  # 非玩家句
+    if not same:
+        return "skip", "RomFS 与 Mac 那份内容不同（不是同一份资源）"  # 非玩家句
+    part = mac / "romfs.std.part"
+    part.unlink(missing_ok=True)
+    try:
+        os.link(tgt, part)
+    except OSError as e:
+        return "skip", f"建不了硬链接（{e.strerror}，多半是 exFAT 这类盘）"  # 非玩家句
+    os.replace(part, std)
+    return _finish_virtual(c, mac, std, link)
+
+
+def _finish_virtual(c, mac, std, link, done=False):
+    """清单记 romfs.std、去掉 game.img，再删 Mac 的 game.img（起局时宿主先认 game.img：删之前它仍是一份完整的同一 RomFS，断在哪一步都能起局）"""
+    manifest = read(mac / "manifest.json", {})
+    files = manifest.get("files")
+    if isinstance(files, dict):
+        files = {k: v for k, v in files.items() if k != "game.img"}
+        files["romfs.std"] = [std.stat().st_size, ""]   # 同 build.snapshot：只记大小
+        atomic(mac / "manifest.json", dict(manifest, files=files))
+    if not link.exists():
+        return ("done", "已合并") if done else ("linked", f"Mac 运行版本改用 iPhone 资源包那份 RomFS 镜像，腾出 {std.stat().st_size / 1e9:.2f} GB")  # 非玩家句
+    saved = link.stat().st_size if link.stat().st_nlink == 1 else 0
+    link.unlink()
+    return "linked", f"Mac 运行版本改用 iPhone 资源包那份 RomFS 镜像（不再连旧 game.img），腾出 {saved / 1e9:.2f} GB"  # 非玩家句
 
 
 class _nolock:

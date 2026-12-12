@@ -560,22 +560,34 @@ async fn run(a: &[String]) -> Result<(), String> {
             let mut parts: Vec<&str> = remote.split('/').collect(); parts.pop();
             let mut cur = String::new();
             for p in parts { if p.is_empty() { continue; } cur = if cur.is_empty() { p.to_string() } else { format!("{cur}/{p}") }; let _ = afc.mk_dir(cur.clone()).await; }
-            let mut src = tokio::fs::File::open(local).await.map_err(|e| format!("读不了 {local}：{e}"))?;   // 流式：镜像可达十几 GB，不整份读进内存
-            let f = afc.open(remote.clone(), AfcFopenMode::WrOnly).await.map_err(|e| format!("打不开 {remote}：{e}"))?;
-            let mut f = Box::pin(f);
-            let total = write_file(&mut src, &mut f, &mut progress()).await.map_err(|e| format!("推 {remote} 失败：{e}"))?;
+            // 本地名「-」= 从标准输入读（12-09）：推送端边拼边喂（库内形态的镜像不在电脑上落整份，tools/push_pack.py Devpush.put_stream）；
+            //   读到 EOF 就收，长度由调用方推完核机上实长
+            let f = if local == "-" { None } else { Some(tokio::fs::File::open(local).await.map_err(|e| format!("读不了 {local}：{e}"))?) };   // 流式：镜像可达十几 GB，不整份读进内存
+            let dst = afc.open(remote.clone(), AfcFopenMode::WrOnly).await.map_err(|e| format!("打不开 {remote}：{e}"))?;
+            let mut dst = Box::pin(dst);
+            let total = match f {
+                Some(mut src) => write_file(&mut src, &mut dst, &mut progress()).await,
+                None => write_file(&mut tokio::io::stdin(), &mut dst, &mut progress()).await,
+            }.map_err(|e| format!("推 {remote} 失败：{e}"))?;
             println!("put {total} 字节 → {remote}");
         }
         "put-at" => {   // 单文件 IMG 断点续传（v0.3.0）：机上已有前 offset 字节是同一份（调用方按 head 核过头），本地从 offset 起接着写进机上同一位置；
             //   不截短（r+ 打开），调用方只在机上长度 ≤ 本地长度时用，写完由调用方再核总长
             let (local, remote) = (&a[4], a[5].trim_start_matches('/').to_string());
             let off: u64 = a.get(6).and_then(|v| v.parse().ok()).ok_or("put-at 缺偏移")?;
-            let mut src = tokio::fs::File::open(local).await.map_err(|e| format!("读不了 {local}：{e}"))?;
-            src.seek(std::io::SeekFrom::Start(off)).await.map_err(|e| format!("读 {local} 定位失败：{e}"))?;
+            //   本地名「-」= 从标准输入读：推送端只喂 off 之后的字节（边拼边推的库内形态镜像续传）
+            let src = if local == "-" { None } else {
+                let mut src = tokio::fs::File::open(local).await.map_err(|e| format!("读不了 {local}：{e}"))?;
+                src.seek(std::io::SeekFrom::Start(off)).await.map_err(|e| format!("读 {local} 定位失败：{e}"))?;
+                Some(src)
+            };
             let f = afc.open(remote.clone(), AfcFopenMode::Rw).await.map_err(|e| format!("打不开 {remote}：{e}"))?;
             let mut f = Box::pin(f);
             f.seek(std::io::SeekFrom::Start(off)).await.map_err(|e| format!("{remote} 定位失败：{e}"))?;
-            let total = write_file(&mut src, &mut f, &mut progress()).await.map_err(|e| format!("续推 {remote} 失败：{e}"))?;
+            let total = match src {
+                Some(mut src) => write_file(&mut src, &mut f, &mut progress()).await,
+                None => write_file(&mut tokio::io::stdin(), &mut f, &mut progress()).await,
+            }.map_err(|e| format!("续推 {remote} 失败：{e}"))?;
             println!("put-at {off}+{total} 字节 → {remote}");
         }
         "head" => {   // 机上文件的长度与开头至多 n 字节写到本地（续传前核是不是同一份 IMG）：不在 → 打「head -1」、退 0

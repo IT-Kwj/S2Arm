@@ -120,12 +120,16 @@ def _win_profile(c, root):
 
 
 # WIN_DIRECT 先调 ow.work_temp(work)：编库临时文件（dsh_batch 的 spill / side，大款几十 GB）跟工作目录走、不落系统盘 %TEMP%（#2590：只有一键出包的 main 设过，「更新这款」这条入口漏了）
+# 再过一键出包解包后同样的两道（oneclick_win main：host_decoder_gate / glslc_gate）：要游戏自带解码器（Oodle / LZ5）的款设 DM_OODLE_HOST / DM_OODLE_MODULES，
+#   运行时 GLSLC 款设 DM_GLSLC_HOST。#502 D-5TDG：「更新这款」这条入口原先没有这两道，Oodle 压缩的 Unreal 款抽取 1 秒退 3、出空库、沿用旧库，「建议更新」点完还在
 WIN_DIRECT = """import os, sys
 from pathlib import Path
 from pack.orch import oneclick_win as ow
 root, work, tid = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
 ow.work_temp(work)
-out = ow.direct(ow.Run(work), root, "ios", os.cpu_count() or 4, tid)
+run = ow.Run(work)
+ow.host_decoder_gate(run, root); ow.glslc_gate(run, root)
+out = ow.direct(run, root, "ios", os.cpu_count() or 4, tid)
 (work / "direct_result.txt").write_text(str(out) if out else "", encoding="utf-8")
 """
 
@@ -147,14 +151,14 @@ def _rebuild_win(c, gid, src_root, work):
     logs = Path(c.logs) / c.task; make_dirs(logs)
     try:
         c.run([sys.executable, "-X", "utf8", "-c", WIN_DIRECT, str(root), str(work), gid.upper()], logs / "sgbf_win_direct.log", env, cwd=c.engine)
-    except Failure:
-        # D-Z2VA：直连库那一步的日志（direct_lib.log 等，oneclick_win.Run.sh 写在工作目录下）随临时目录删掉、诊断包里没有，定不了崩因：失败时拷进本任务日志目录
+    finally:
+        # D-Z2VA：直连库那一步的日志（direct_lib.log 等，oneclick_win.Run.sh 写在工作目录下）随临时目录删掉、诊断包里没有，定不了崩因：拷进本任务日志目录。
+        #   #502 D-5TDG：成功路径也拷——重编出空库、沿用旧库时，空库原因（抽取日志末行「直连库失败：…」）只在这些日志里，原先诊断包看不到
         keep = logs / "win-direct"
         for p in sorted(work.glob("*.log")):
             if p.is_file() and p.stat().st_size <= 8 << 20:
                 keep.mkdir(exist_ok=True)
                 shutil.copyfile(p, keep / p.name)
-        raise
     got = (work / "direct_result.txt").read_text(encoding="utf-8").strip() if (work / "direct_result.txt").is_file() else None
     if got is None:
         raise Failure("重出直连着色器库的进程没交回结果")  # 非玩家句
@@ -280,13 +284,17 @@ def ios_inputs(c, gid, work):
     mac = layout.image_mac(c, gid, create=False)
     exefs = sgrade.saved_program(c, gid) or ((mac / "exefs") if (mac / "exefs/main").is_file() and (mac / "exefs/main.npdm").is_file() else None)
     gimg = pack / "game.img"
-    if gimg.is_file() and exefs is not None:
+    if img.img_exists(str(gimg)) and exefs is not None:   # 真 game.img，或收资源包时只写的虚拟描述 game.img.v（pack/img.py VIRTUAL）
         root = Path(work) / "src"
         h = img.header(str(gimg))
         make_dirs(root, exist_ok=False)
-        with open(gimg, "rb") as f:
-            # 标准 RomFS 段原样拷成产物根的镜像 romfs.std（段内偏移相对段首，拷出来就是独立的标准 RomFS），不再展开成几十万个散文件
-            if h["romfs"][1]:
+        src, _ = img.romfs_source(str(gimg))
+        with img.open_img(str(gimg)) as f:
+            # 标准 RomFS 段原样拷成产物根的镜像 romfs.std（段内偏移相对段首，拷出来就是独立的标准 RomFS），不再展开成几十万个散文件；
+            #   虚拟 IMG 的 RomFS 段本来就是一个独立的 romfs.std：同卷克隆过来，不拷
+            if h["romfs"][1] and src != str(gimg):
+                _clone_file(src, root / "romfs.std")
+            elif h["romfs"][1]:
                 _copy_range(f, h["romfs"][0], h["romfs"][1], root / "romfs.std")
             else:
                 (root / "romfs").mkdir()
@@ -574,8 +582,11 @@ def rechain_ios(c, gid, mode="now"):
                 #   记本版 builtBy：同一原因不再每次推送都重编一遍（下一版引擎 builtBy 变旧，会再试）；链号 / 代数照旧（库没换）
                 why = ((new / "runtime_only.txt").read_text(encoding="utf-8", errors="replace").strip().splitlines() or [""])[0][:300]
                 c.diagnostic("这次没能更新着色器库，沿用手机上已有的" + (f"（{why}）" if why else ""), code="direct_kept_previous", severity="warning")  # 非玩家句
+                # #502 D-5TDG：只记 builtBy 时，判定里的 libGen / xlateFix / shader 这次做不掉、点完还在（违反 host_update.ios_lib_reasons「判定列出的，更新一定会做」）。
+                #   另记 libKept = 本版：本版已重编过、得空库而沿用（旧库对当前链有效，链号照实记当前链），判定这一版不再为库内容列原因，下一版引擎再试
+                bb = host_update.built_by(c)
                 with _install_lock(c, gid, mode):
-                    layout.update_info(c, gid, ios={**(layout.game_info(c, gid).get("ios") or {}), "builtBy": host_update.built_by(c)})
+                    layout.update_info(c, gid, ios={**(layout.game_info(c, gid).get("ios") or {}), "dmshChain": want["dmshChain"], "builtBy": bb, "libKept": bb})
                 return "kept"
             key = key or cache_key(c, gid, direct, want)
             if key is None:   # 引擎三项算不出：不进缓存，直接换上这次重编的
@@ -601,7 +612,9 @@ def _install_lock(c, gid, mode):
 
 
 BG_SCRIPT = "lib_rebuild_bg.py"
-BG_FIELDS = ("schema", "privateRoot", "library", "libraryId", "engineDir", "engineBundle", "shellDir", "uiLanguage", "device")
+# resources：随包资源目录（启动器目录）。作业环境（core.Context.env）按它找随包 Runtime（Windows s2arm_env.cmd → 随包预编件 S2A_PREBUILT_TOOLS）；
+#   原先没带，后台重建在 Windows 上找不到随包 dsx.dll、退去用 clang 现编，没装 clang 就 FileNotFoundError，记成「沿用旧库、离线 0 支」（#3091，同 #3081 ⑤ 缺 resources 一类）
+BG_FIELDS = ("schema", "privateRoot", "library", "libraryId", "engineDir", "engineBundle", "shellDir", "uiLanguage", "device", "resources")
 
 
 def rebuild_background(c, gid):

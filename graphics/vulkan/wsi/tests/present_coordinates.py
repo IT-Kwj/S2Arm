@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# 门禁手动：要传参数：--common-assembly 预构建 Ryujinx.Common.dll（门禁机没有固定路径）+ --dotnet / --output
+# 门禁输入：compat/tree/src/Ryujinx.Graphics.Vulkan/ compat/tree/src/Ryujinx.Graphics.GAL/ compat/tree/src/Ryujinx.Common/ compat/tree/Directory.Packages.props compat/tree/global.json graphics/vulkan/harness_deps.py
 """Compile exact presentation-coordinate and helper UV blocks; no Vulkan driver required.
 
 The production Present methods are not copied into a maintained test implementation:
@@ -14,21 +14,32 @@ import re
 import shutil
 import subprocess
 import xml.etree.ElementTree as ET
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import harness_deps  # noqa: E402  不给依赖 / 输出目录时离线现编、建临时目录（graphics/vulkan/harness_deps.py）
+import os
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '..', 'tools'))
+import dotnet_timeout  # noqa: E402  # dotnet build-class time limits start once the same-tree C# lock is held
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('--android-window', required=True, type=Path)
-parser.add_argument('--reference-root', required=True, type=Path)
-parser.add_argument('--common-assembly', required=True, type=Path)
-parser.add_argument('--dotnet', required=True, type=Path)
-parser.add_argument('--output', required=True, type=Path)
+parser.add_argument('--android-window', type=Path, default=Path(__file__).resolve().parents[1] / 'AndroidWindow.cs')
+parser.add_argument('--reference-root', type=Path, default=Path(__file__).resolve().parents[4])
+parser.add_argument('--common-assembly', type=Path)
+parser.add_argument('--dotnet', type=Path)
+parser.add_argument('--output', type=Path)
+parser.add_argument('--deps', type=Path, help='预构建 DLL 目录（给了就取其中的 Ryujinx.Common.dll，不现编）')
 args = parser.parse_args()
+harness_deps.complete(args, None if args.common_assembly else 'deps', 'output', 'present_coordinates')
+if args.common_assembly is None:
+    args.common_assembly = args.deps / 'Ryujinx.Common.dll'
 out = args.output.resolve()
 out.mkdir(parents=True, exist_ok=False)
 root = args.reference_root
+fit_file = args.android_window.with_name('AndroidPresentFit.cs')   # 12-09：几何从 AndroidWindow.cs 原样挪进这个文件（#1574 F7），整文件编进来
 files = [args.android_window, root / 'compat/tree/src/Ryujinx.Graphics.Vulkan/Window.cs',
          root / 'compat/tree/src/Ryujinx.Graphics.Vulkan/HelperShader.cs',
          root / 'compat/tree/src/Ryujinx.Graphics.GAL/ImageCrop.cs',
-         root / 'compat/tree/src/Ryujinx.Graphics.GAL/Extents2D.cs']
+         root / 'compat/tree/src/Ryujinx.Graphics.GAL/Extents2D.cs', fit_file]
 (out / 'input-sha256.json').write_text(json.dumps({str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}, indent=2) + '\n')
 android, upstream, helper = [p.read_text() for p in files[:3]]
 
@@ -41,10 +52,12 @@ def extents(source):
     assert match, 'Actual final BlitColor arguments changed'
     return 'return (' + ', '.join(match.groups()) + ');'
 
-android_body = 'int x0 = ' + block(android, '            int x0 = ', '            _renderer.HelperShader.BlitColor(')
+fit_start = '            AndroidPresentFit.Rect fit = '
+assert android.count(fit_start) == 1, 'Production boundary changed: ' + fit_start
+android_body = android[android.index(fit_start):android.index(';', android.index(fit_start)) + 1]
 # The touch rectangle is published after the lease/drain check (a revoked frame must not
 # republish its stale generation/revision), so pull that statement from its own location.
-touch_start = android.index('            bool switchRegion = ')
+touch_start = android.index('            s2a_android_game_touch_viewport(fit.')
 touch_end = android.index(');', android.index('s2a_android_game_touch_viewport(', touch_start)) + 2
 android_body += '\n' + android[touch_start:touch_end].replace('\n            ', '\n    ') + '\n' + extents(android)
 upstream_body = 'int srcX0, srcX1, srcY0, srcY1;' + block(upstream, '            int srcX0, srcX1, srcY0, srcY1;', '            if (ScreenCaptureRequested)')
@@ -53,9 +66,11 @@ helper_method = helper.split('        public void BlitColor(', 1)[1].split('    
 helper_body = 'region[0] = ' + block(helper_method, '            region[0] = ', '            using ScopedTemporaryBuffer buffer')
 source = '''using System;
 using Ryujinx.Graphics.GAL;
+using S2Arm.Backends.Vulkan.Wsi;
+namespace S2Arm.Backends.Vulkan.Wsi { struct NativeLeaseState { public int InsetLeft, InsetTop, InsetRight, InsetBottom; } }   // 受控边界：AndroidPresentFit.Fit 只读这四个字段
 record Texture(int Width, int Height);
 record Insets(int InsetLeft, int InsetTop, int InsetRight, int InsetBottom);
-record TestLease(Insets State);
+record TestLease(NativeLeaseState State);
 record Frame(ulong Generation);
 record Touch(ulong Generation, int Left, int Top, int Width, int Height, int BufferWidth, int BufferHeight);
 static class Program
@@ -88,7 +103,7 @@ static class Program
             Texture src = new(size.Item1, size.Item2);
             ImageCrop crop = new(cropped ? 77 : 0, cropped ? size.Item1 - 13 : 0,
                 cropped ? 33 : 0, cropped ? size.Item2 - 55 : 0, flipX, flipY, stretch, aspect.Item1, aspect.Item2);
-            var actual = Android(src, crop, target.Item1, target.Item2, new TestLease(inset));
+            var actual = Android(src, crop, target.Item1, target.Item2, new TestLease(new NativeLeaseState { InsetLeft = inset.InsetLeft, InsetTop = inset.InsetTop, InsetRight = inset.InsetRight, InsetBottom = inset.InsetBottom }));
             var reference = Upstream(src, crop, target.Item1 - inset.InsetLeft - inset.InsetRight,
                 target.Item2 - inset.InsetTop - inset.InsetBottom);
             Extents2D expected = new(reference.dst.X1 + inset.InsetLeft, reference.dst.Y1 + inset.InsetTop,
@@ -131,7 +146,7 @@ ET.SubElement(ET.SubElement(project, 'ItemGroup'), 'Reference', Include=str(args
 ET.ElementTree(project).write(out / 'PresentCoordinates.csproj', encoding='unicode')
 for command, log in [([str(args.dotnet), 'build', str(out / 'PresentCoordinates.csproj'), '--configfile', str(config), '-v:q'], 'build.log'),
                      ([str(args.dotnet), str(out / 'bin/Debug/net10.0/PresentCoordinates.dll')], 'test.log')]:
-    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **dotnet_timeout.kw(command, 60))
     (out / log).write_text(result.stdout)
     print(result.stdout, end='')
     if result.returncode:

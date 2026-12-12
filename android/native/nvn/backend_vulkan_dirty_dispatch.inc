@@ -68,7 +68,7 @@ static VkPipeline dirty_make_pipeline(struct nvn_gpu_pipe_s *p, VkShaderModule m
         .layout = p->dirty_layout,
     };
     VkPipeline result = VK_NULL_HANDLE;
-    if (vkCreateComputePipelines(g.d, VK_NULL_HANDLE, 1, &ci, NULL, &result) != VK_SUCCESS) {
+    if (plc_create_aux_compute(&ci, &result) != VK_SUCCESS) {
         if (result) vkDestroyPipeline(g.d, result, NULL);
         return VK_NULL_HANDLE;
     }

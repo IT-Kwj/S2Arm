@@ -482,7 +482,7 @@ class RecoveryContractError(ValueError):
 
 @functools.lru_cache(maxsize=1)
 def _long_path():
-    """pack/orch/winlong.long_path：>240 字符的路径给 Win32 前先加 \\\\?\\（按路径加载，不依赖 sys.path）"""
+    """pack/orch/winlong.long_path：路径给 Win32 前先加 \\\\?\\（按路径加载，不依赖 sys.path）"""
     spec = importlib.util.spec_from_file_location("_s2a_winenv_winlong", ROOT / "pack/orch/winlong.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

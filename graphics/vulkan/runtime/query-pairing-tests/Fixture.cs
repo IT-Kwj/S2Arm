@@ -50,6 +50,10 @@ internal unsafe static class Proof
             Set(GetField(gd, "_counters"), "_counterQueues", Array.Empty<CounterQueue>());
             var barriers = (BarrierBatch)RuntimeHelpers.GetUninitializedObject(typeof(BarrierBatch));
             Set(gd, "<Barriers>k__BackingField", barriers); Set(barriers, "_gd", gd);
+            // EndRenderPass 先落 texel 写回账（BufferManager.FlushArmedAlignedTexelWritebacks）：给一个空账的 BufferManager，只带这条路径读的两个字段
+            var bm = (BufferManager)RuntimeHelpers.GetUninitializedObject(typeof(BufferManager));
+            Set(bm, "_alignedTexelWritebackHolders", new HashSet<BufferHolder>()); Set(bm, "_alignedTexelWritebackLock", new object());
+            Set(gd, "<BufferManager>k__BackingField", bm);
             Gd = gd;
             var p = (PipelineFull)RuntimeHelpers.GetUninitializedObject(typeof(PipelineFull));
             Set(p, "Gd", gd); Set(p, "Device", Device);

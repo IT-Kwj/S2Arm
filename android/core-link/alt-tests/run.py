@@ -41,7 +41,8 @@ def main():
         print(f"PASS {name}")
         return result
 
-    flags = [cc, "-std=c11", "-D_POSIX_C_SOURCE=200809L", "-O2", "-Wall", "-Wextra", "-Werror",
+    # _GNU_SOURCE：alt.c 经 native.h 用 dlsym(RTLD_DEFAULT, …)，glibc 2.34 之前只在 _GNU_SOURCE 下声明。
+    flags = [cc, "-std=c11", "-D_GNU_SOURCE", "-D_POSIX_C_SOURCE=200809L", "-O2", "-Wall", "-Wextra", "-Werror",
              "-I", ROOT / "runtime/include"]
     if sys.platform == "darwin":
         # 真实 Apple 平台层还使用 BSD / Mach 扩展，不能仅暴露 POSIX 声明。

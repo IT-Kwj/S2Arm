@@ -35,14 +35,18 @@ for f in android/native/nvn/backend_vulkan.c android/native/nvn/nvn_pipe_flight.
 done
 cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
     -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 -DS2A_BCDEC_HOST_TEST \
-    "${inc[@]}" "${src[@]}" -Wl,--gc-sections -lvulkan -lpthread -lm -o "$out/test"
+    "${inc[@]}" "${src[@]}" -Wl,--gc-sections -Wl,--wrap=vkGetDeviceProcAddr -lvulkan -lpthread -lm -o "$out/test"
 
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR"
 export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
 export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
-rc=0
-timeout 180 "$out/test" "$out" > "$out/run.log" 2>&1 || rc=$?
-cat "$out/run.log"
-[ "$rc" = 0 ] && grep -q '^device: llvmpipe' "$out/run.log" &&
-    grep -qx 'plain-sampler: failures=0' "$out/run.log" &&
-    ! grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/run.log"
+# 两档都跑：DQ 关（用例缺省）与 DQ 开（生产缺省，描述符更新经录制线程、函数指针走 vkGetDeviceProcAddr，#2718）
+for dq in 0 1; do
+    rc=0
+    if [ "$dq" = 1 ]; then dqenv=(env S2A_TEST_NVK_DQ=1); else dqenv=(env -u S2A_TEST_NVK_DQ); fi   # 用例按 getenv 非空判开：关档要真删掉变量
+    "${dqenv[@]}" timeout 180 "$out/test" "$out" > "$out/run-dq$dq.log" 2>&1 || rc=$?
+    cat "$out/run-dq$dq.log"
+    [ "$rc" = 0 ] && grep -q '^device: llvmpipe' "$out/run-dq$dq.log" &&
+        grep -qx 'plain-sampler: failures=0' "$out/run-dq$dq.log" &&
+        ! grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/run-dq$dq.log" || { echo "【红】plain-sampler DQ=$dq"; exit 1; }
+done

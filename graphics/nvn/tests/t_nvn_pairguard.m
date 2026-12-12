@@ -4,7 +4,7 @@
 // 首遇现建读数（graphics/nvn/fe_stat.h，10-29 删直连链接版后）：
 //   纯计算按手算值核两行固定格式（MARK 前 / 后、转后台前 / 中 / 后各一笔，耗时取整到 0.1 ms 不碰 .x5）；
 //   真路径：MARK 前建的两条不进 MARK 口径（0 条），宿主 s2a_ap_log 打「S2A 标记 MARK」后再建一对 → MARK 口径 1 条，与建管线计数增量相同
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 void s2a_ap_log(const char *fmt, ...);   // runtime/src/ap_host.c（本单测链宿主对象）
 
 static unsigned failures, checks;

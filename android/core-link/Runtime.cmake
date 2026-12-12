@@ -3,8 +3,8 @@ get_filename_component(S2A_ANDROID_RUNTIME_ROOT "${CMAKE_CURRENT_LIST_DIR}/../..
 function(s2a_android_game_sources output)
     set(repo "${S2A_ANDROID_RUNTIME_ROOT}")
     # Apple 专用触页优化与诊断不用于 Android；Android 使用实际 fault dispatcher。
-    set(core alt ap_host boot caps cpatch gdefaults crash det dguard direct_host direct_prompt emul_ld emul_sp emul_st fps gate layout libc lifecycle loader loadprog logcap logcon lowva nrodefer
-        glslc_tool oodle_tool os pack_apply pad patch patch_data playtime qladder qladder_host qprompt qprompt_host selfcheck session snapsw svc_mem text_input thread traps vawin widen
+    set(core alt ap_host boot caps cpatch gdefaults guest_why crash det dguard direct_host direct_prompt emul_ld emul_sp emul_st fps gate layout libc lifecycle loader loadprog logcap logcon lowva nrodefer
+        glslc_tool oodle_tool os pack_apply pad patch patch_data playtime qladder qladder_host qprompt qprompt_host selfcheck session snapsw svc_mem text_input thread traps vawin web_page widen
         widen_remember xstack)
     set(sources)
     foreach(name IN LISTS core)
@@ -12,6 +12,7 @@ function(s2a_android_game_sources output)
     endforeach()
     list(APPEND sources
         "${repo}/runtime/src/entry.S"
+        "${repo}/runtime/src/guest_why.S"   # guest_why.c 的 __cxa_throw 接管桩（s2a_why_throw）
         "${repo}/runtime/src/guest_main.c"
         "${repo}/graphics/track/track.c"
         "${repo}/android/native/runtime/runtime.c"
@@ -56,6 +57,8 @@ function(s2a_android_link_rewriter target)
             "${repo}/build/rewriter-deps、${run_root}/s2arm/deps/rewriter-deps。先跑 python3 runtime/rewriter/prepare_deps.py <目录>，构建本身不下载")
     endif()
     set(S2A_REWRITER_DEPS "${found}" CACHE PATH "prepare_deps.py 生成的依赖目录（离线构建）" FORCE)
+    # 出库可复现（同 android/CMakeLists.txt 顶部）：依赖目录随机器 / 用户名变，Capstone 的断言路径不带它
+    add_compile_options("-ffile-prefix-map=${found}/=rewriter-deps/")
     add_subdirectory("${repo}/runtime/rewriter" rewriter-core EXCLUDE_FROM_ALL)
     set_target_properties(s2a_rewriter capstone PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_link_libraries(${target} PRIVATE s2a_rewriter)

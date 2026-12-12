@@ -27,10 +27,24 @@
 #     画进离屏帧缓冲的不必导入 eglCreateWindowSurface）；② 有 GL 入口（glShaderSource 导入或名字串，或导入 eglGetProcAddress）；③ 有 GLSL 源码（main 里 #version，或 romfs 明文里）。
 #     11-03 火影忍者 终极风暴羁绊：主画面 NVN，界面中间件 Scaleform 走 GL（无表面上下文 + 帧缓冲对象），main 里 421 段 GLSL；原先只出 NVN 库，GL 程序全部链接失败、界面不画。
 #     只为 SDL 导入 EGL 的 NVN 款没有 ③（SDL 的 GLES 渲染器着色器不写 #version）；glslc 现编的 NVN 款（马车8）没有 ①。
+#   NVN 款另带 Vulkan（--vk-also，同 --gl-also：只供直连出库再出一份 vk/ 着色器库，主类别不变）：判成 nvn 的款，以下任一条——① main 静态导入 vk*；
+#     ② ExeFS 里 main 以外的模块导入 vk*；③ main 导入 nn::ro::LookupSymbol、映像里有 vkGetInstanceProcAddr 整串（按名取 Vulkan 入口）。
+#     12-10 D-EFMQ Mewgenics（Switch 2 版）：main 导入 nvnBootstrapLoader，引擎 SDLGPU 实际走 Vulkan；原先只出 NVN 库，运行时 vk/ 表打不开、着色器全靠现编
 #   32 位（main.npdm 的 META 头 0xC 字节 bit0 = 0，AArch32）：先于一切判掉 → arm32，退出码 3（Apple 芯片没有 32 位 ARM 执行状态，这类游戏跑不了；
 #     它的 NSO 动态段是 ELF32，原先按 ELF64 解析直接 KeyError 崩——10-26 285 款普查 5 款：二之国、奇诺比奥队长、怪猎XX、新超马U豪华版、模拟山羊）
 # 用法：gfx_api.py <exefs 目录> [romfs 目录]   → 打印「nvn|vulkan|gl|unknown<TAB>依据」
 import os, re, struct, sys
+
+def shell_bytes(exefs, romfs=None):
+    """本体解出多大：exefs 各模块 + RomFS（目录经 romfs_list 遍历；只有镜像 <目录>.std 时取镜像大小）；不在的部分按 0"""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import romfs_list
+    n = sum(os.path.getsize(os.path.join(exefs, x)) for x in os.listdir(exefs) if os.path.isfile(os.path.join(exefs, x)))
+    if romfs:
+        img = romfs_list.image_of(str(romfs))
+        if img is not None: n += os.path.getsize(img)
+        elif os.path.isdir(romfs): n += sum(romfs_list.file_size(os.path.join(d, x)) for d, _, fs in romfs_list.walk(str(romfs)) for x in fs)
+    return n
+
 
 def features(exefs, romfs=None):
     try:
@@ -47,7 +61,7 @@ def features(exefs, romfs=None):
     f = {'egl_window': 'eglCreateWindowSurface' in imp, 'egl_ctx': 'eglCreateContext' in imp and 'eglMakeCurrent' in imp, 'gl_source': 'glShaderSource' in imp or b'glShaderSource\0' in img,
          'egl_proc': 'eglGetProcAddress' in imp, 'gl_driver': None,
          'glsl_main': len(re.findall(rb'#version[ \t]+\d+', img)), 'glsl_romfs': 0,
-         'nvn': 'nvnBootstrapLoader' in imp, 'vk': vk_imports(imp), 'vk_lookup': None,
+         'nvn': 'nvnBootstrapLoader' in imp, 'vk': vk_imports(imp), 'vk_lookup': None, 'vk_name': VK_NAME in img and RO_LOOKUP in imp,
          # 判不出时写进依据（11-20 D-Z6WZ：一款 Switch 2 第一方游戏判成 unknown，没原件，日志里得有能定因的读数）：main 导入总数、
          #   是否导入按名查找（nn::ro::LookupSymbol）、映像里有没有 nvnBootstrapLoader 名字串、导入里带 nvn 的名字、ExeFS 模块
          'evidence': dict(imports=len(imp), ro_lookup=RO_LOOKUP in imp, nvn_name=b'nvnBootstrapLoader\0' in img,
@@ -60,6 +74,8 @@ def features(exefs, romfs=None):
         f['nvn_module'] = nvn_module(exefs_syms(exefs), (lambda: romfs_nros(romfs)) if RO_LOAD & imp and romfs else None)   # main 判不出：NVN 渲染器在别的模块（模块头注释 NVN 第 ① ② 条）
     if (f['egl_window'] or f['egl_ctx']) and (f['gl_source'] or f['egl_proc']) and not f['glsl_main'] and romfs:   # 只给前两条都中的候选扫 romfs（贵）：碰到第一个就停（含 NVN 款另带 GL 的候选）
         f['glsl_romfs'] = romfs_glsl(romfs)
+    if not imp:   # #2877：main 一个导入都没有 = 只剩外壳（完整游戏的 main 总要从 sdk 导入）：量一下本体解出多大，给「本体不完整」那句话用；正常款不量（romfs 大）
+        f['evidence']['bytes'] = shell_bytes(exefs, romfs)
     return f
 
 GLSL_VERSION = re.compile(rb'#version[ \t]+\d+')
@@ -191,6 +207,8 @@ def classify(f):
     e = f.get('evidence')
     tail = ('；依据：main 导入 %d 个、按名查找（nn::ro::LookupSymbol）%s、映像里 nvnBootstrapLoader 名字串%s、带 nvn 的导入 %s、ExeFS 模块 %s' %
             (e['imports'], '有' if e['ro_lookup'] else '无', '有' if e['nvn_name'] else '无', '、'.join(e['nvn_like']) or '无', ' '.join(e['mods']))) if e else ''
+    if e and 'bytes' in e:
+        tail += '、本体解出共 %.2f MB' % (e['bytes'] / 1048576)
     if e and (e.get('ns') or e.get('others')):
         tail += '、nn 命名空间 %s、其余导入（前 30）%s' % (' '.join('%s×%d' % x for x in e.get('ns') or []) or '无', ' '.join(e.get('others') or []) or '无')
     return 'unknown', '没有 NVN / Vulkan / OpenGL 任一接口的证据' + tail
@@ -204,13 +222,26 @@ def gl_also(f):
     if not glsl: return 0, '没有 GLSL 源码（main 与 romfs 都没有 #version）'
     return 1, f'main 导入 eglCreateContext / eglMakeCurrent、有 GL 入口、带 GLSL 源码（main 里 {f["glsl_main"]} 处 #version）'
 
+def vk_also(f, others):
+    """f：features() 的结果，others：惰性给出 main 以外模块 (名, 导出集, 导入集)（exefs_syms）→ (0 / 1, 依据)：判成 nvn 的款是否另带 Vulkan（模块头注释三条）"""
+    if classify(f)[0] != 'nvn': return 0, '主类别不是 nvn'
+    if f['vk']: return 1, f'main 另导入 {f["vk"]} 个 vk*'
+    if f.get('vk_name'): return 1, f'main 导入 nn::ro::LookupSymbol、映像里有 {VK_ENTRY} 名字串（按名取 Vulkan）'
+    for n, _, imp in others():
+        k = vk_imports(imp)
+        if k: return 1, f'{n} 导入 {k} 个 vk*'
+    return 0, 'main 与 ExeFS 其他模块都不导入 vk*、main 不按名取 Vulkan'
+
 if __name__ == '__main__':
-    a = [x for x in sys.argv[1:] if x != '--gl-also']
-    if not a: sys.exit('用法：gfx_api.py [--gl-also] <exefs 目录> [romfs 目录]')
+    a = [x for x in sys.argv[1:] if x not in ('--gl-also', '--vk-also')]
+    if not a: sys.exit('用法：gfx_api.py [--gl-also | --vk-also] <exefs 目录> [romfs 目录]')
     f = features(a[0], a[1] if len(a) > 1 else None)
     if '--gl-also' in sys.argv[1:]:   # 另带 GL 判断（只给直连出库用）：打印「0|1<TAB>依据」，32 位等判不了的按 0
         if f and f.get('arm32'): print('0\t32 位'); sys.exit(0)
         g, why = gl_also(f) if f else (0, '判不了'); print(f'{g}\t{why}'); sys.exit(0)
+    if '--vk-also' in sys.argv[1:]:   # 另带 Vulkan 判断（只给直连出库用）：同 --gl-also 的输出格式
+        if f and f.get('arm32'): print('0\t32 位'); sys.exit(0)
+        g, why = vk_also(f, lambda: exefs_syms(a[0])) if f else (0, '判不了'); print(f'{g}\t{why}'); sys.exit(0)
     api, why = classify(f)
     print(f'{api}\t{why}')
     if api == 'arm32': sys.exit(3)   # 调用方按「判图形接口失败」停，红行里带这句原因

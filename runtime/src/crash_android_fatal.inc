@@ -324,7 +324,7 @@ static int s2a_android_fatal_restore(int sig, const siginfo_t *si) {
 //   按线程占槽，信号处理里只读内存、不拿锁不分配；槽满就不记（只少一句注记，不影响别的）。线程退出不还槽：记注记的线程是固定的几条建管线线程。
 #define S2A_FATAL_NOTE_SLOTS 16
 #define S2A_FATAL_NOTE_LEN 160
-static struct { _Atomic uintptr_t owner; char text[S2A_FATAL_NOTE_LEN]; } g_fatal_note[S2A_FATAL_NOTE_SLOTS];
+static struct { _Atomic uintptr_t owner; char text[S2A_FATAL_NOTE_LEN]; const void *blob; size_t blob_n; } g_fatal_note[S2A_FATAL_NOTE_SLOTS];
 static uintptr_t s2a_fatal_note_self(void) { return (uintptr_t)pthread_self(); }
 void s2a_fatal_note(const char *text) {
     const uintptr_t me = s2a_fatal_note_self();
@@ -337,6 +337,7 @@ void s2a_fatal_note(const char *text) {
     }
     if (slot < 0) return;
     char *t = g_fatal_note[slot].text;
+    g_fatal_note[slot].blob = NULL; g_fatal_note[slot].blob_n = 0;   // 新注记 / 清注记都先摘掉旧附件（附件只属于它挂上时的那件事）
     if (!text) { t[0] = 0; return; }
     size_t n = strlen(text);
     if (n >= S2A_FATAL_NOTE_LEN) n = S2A_FATAL_NOTE_LEN - 1;
@@ -353,6 +354,47 @@ static const char *s2a_fatal_note_mine(void) {
     for (int i = 0; i < S2A_FATAL_NOTE_SLOTS; ++i)
         if (atomic_load_explicit(&g_fatal_note[i].owner, memory_order_relaxed) == me && g_fatal_note[i].text[0]) return g_fatal_note[i].text;
     return NULL;
+}
+// 注记附件（Mali 族 doing=cpipe：r44p1 驱动在 vkCreateComputePipelines 里读空指针，每次是不同的计算着色器、我们手上没有 Mali 机）：
+//   记注记之后挂上本次交给驱动的 SPIR-V（调用方保证到清注记前有效，不拷贝）；本线程致命时跟在致命行后按十六进制分行写进会话日志，
+//   玩家诊断包里就有那条着色器、离机能 spirv-val / 逐条对照。只写会话日志（g_s2a_logfd）：red.log 与 logd 崩溃缓冲只收致命行本身。
+//   取回：grep 'fatal spv cs=<键>' 会话日志 | 按 i/n 排好取末列 | xxd -r -p > cs.spv
+void s2a_fatal_note_blob(const void *p, size_t n) {
+    const uintptr_t me = s2a_fatal_note_self();
+    for (int i = 0; i < S2A_FATAL_NOTE_SLOTS; ++i)
+        if (atomic_load_explicit(&g_fatal_note[i].owner, memory_order_relaxed) == me) {
+            if (!g_fatal_note[i].text[0]) return;   // 没有注记就没有可挂的事
+            g_fatal_note[i].blob = p; g_fatal_note[i].blob_n = p ? n : 0;
+            return;
+        }
+}
+#define S2A_FATAL_SPV_ROW 1024u                 // 每行原始字节数（十六进制 2 KB，远低于各日志行上限）
+#define S2A_FATAL_SPV_MAX (512u * 1024u)        // 超过只写前这么多（Mali 族已见的计算着色器都在几十 KB）
+static void s2a_fatal_blob_write(const char *note) {
+    const uintptr_t me = s2a_fatal_note_self();
+    const unsigned char *b = NULL; size_t n = 0;
+    for (int i = 0; i < S2A_FATAL_NOTE_SLOTS && !b; ++i)
+        if (atomic_load_explicit(&g_fatal_note[i].owner, memory_order_relaxed) == me && g_fatal_note[i].text[0]) {
+            b = g_fatal_note[i].blob; n = g_fatal_note[i].blob_n;
+        }
+    if (!b || !n) return;
+    const size_t total = n;
+    if (n > S2A_FATAL_SPV_MAX) n = S2A_FATAL_SPV_MAX;
+    const char *key = strstr(note, " cs=");   // 只取计算阶段键作标签（注记形如「cpipe cs=…」）
+    const unsigned rows = (unsigned)((n + S2A_FATAL_SPV_ROW - 1) / S2A_FATAL_SPV_ROW);
+    static char line[2 * S2A_FATAL_SPV_ROW + 160];   // 静态：信号栈上不占 2 KB（两线程同时致命只损这几行）
+    static const char h[] = "0123456789abcdef";
+    for (unsigned r = 0; r < rows; ++r) {
+        s2a_w_t w = {line, 0, sizeof line};
+        s2a_w_raw(&w, "[s2a] fatal spv");
+        if (key) { const char *e = key + 4; while (*e && *e != ' ') ++e; s2a_w_mem(&w, key, (size_t)(e - key)); }
+        s2a_w_raw(&w, " bytes="); s2a_w_dec(&w, (unsigned)total);
+        s2a_w_ch(&w, ' '); s2a_w_dec(&w, r + 1); s2a_w_ch(&w, '/'); s2a_w_dec(&w, rows); s2a_w_ch(&w, ' ');
+        const size_t lo = (size_t)r * S2A_FATAL_SPV_ROW, hi = lo + S2A_FATAL_SPV_ROW < n ? lo + S2A_FATAL_SPV_ROW : n;
+        for (size_t k = lo; k < hi; ++k) { s2a_w_ch(&w, h[b[k] >> 4]); s2a_w_ch(&w, h[b[k] & 15]); }
+        s2a_w_ch(&w, '\n');
+        ssize_t ignored = write(g_s2a_logfd, line, w.n); (void)ignored;
+    }
 }
 
 // ===== 现场落三处：日志管道 / red.log / logd 崩溃缓冲（12-03） =====
@@ -528,6 +570,14 @@ static void s2a_android_fatal_line(int sig, uintptr_t addr, uintptr_t pc, uintpt
     if (chained) s2a_w_raw(&w, " chained");
     s2a_w_ch(&w, '\n');
     s2a_fatal_emit(message, w.n);
+    if (note) s2a_fatal_blob_write(note);   // 附件在致命行之后：致命行先落盘，附件写不完也不丢现场
+    // #1504 诊断环（默认关；开了才有输出）：放在 fatal 行写出之后——环用 snprintf / nvn_plat_log，不是信号安全的，
+    //   万一卡在日志锁上，fatal 行也已经落盘
+    //   只在安卓 / 鸿蒙下引用（同上面 s2a_android_redlog_write）：实现在 Vulkan 后端 android/native/nvn/backend_vulkan.c，
+    //   宿主单测（make native-test-crash_android_fatal，单个 .c 直接链）没有它，macOS ld64 拒绝未定义弱引用
+#if defined(__ANDROID__) || defined(__OHOS__)
+    { void s2a_vk_desc_ring_dump(void) __attribute__((weak)); if (s2a_vk_desc_ring_dump) s2a_vk_desc_ring_dump(); }
+#endif
 }
 
 // 可链回 = 装库前记下的旧处置是有效处理器且有现场（context）可传。
@@ -573,6 +623,47 @@ static int s2a_android_fatal_dup(int sig, uintptr_t addr, uintptr_t pc) {
     return 0;
 }
 
+// ===== 崩溃时寄存器指向的原始内存（reg_raw.inc，三端共用；12-10）=====
+// 读前先查映射表：整 0x40 字节落在同一个可读段才读（快照完整查快照，快照截断走流式补查；一份映射表都拿不到就不读），
+//   再经内核读（s2a_fatal_pread 同口径）。游戏模块里的地址由 crash.c 装处理器时给的 s2a_fatal_in_module 排除；只编本文件的单测为空
+#include "reg_raw.inc"
+static int (*s2a_fatal_in_module)(uint64_t);
+// 只在 pc 落在游戏模块里时打（同一个判定）：致命处理器也接 NativeAOT 受管空引用（旧处置认领后进程续跑），那条路上每次多读多写
+//   几 KB 会拖慢恢复（真机 t_crash_android_fatal ⑦ 转换链 3 秒内只走完 2 次），而且这段本来就是给游戏野指针看的
+static int (*s2a_fatal_guest_pc)(uint64_t);
+static int s2a_rr_maps_ok(uint64_t a, size_t n) {
+    if (!s2a_maps_len) return 0;
+    if (s2a_maps_trunc) { static s2a_mstream_t st; return s2a_maps_stream(a, &st) && st.rd && st.hi - a >= n; }
+    s2a_seg_t g; return s2a_maps_find(s2a_maps_buf, s2a_maps_len, a, &g) && g.rd && g.hi - a >= n;
+}
+static int s2a_rr_kread(uint64_t a, void *out, size_t n) {
+#if defined(__APPLE__)
+    vm_size_t got = 0;
+    return vm_read_overwrite(mach_task_self(), (vm_address_t)a, (vm_size_t)n, (vm_address_t)out, &got) == KERN_SUCCESS && got == n;
+#elif defined(__linux__)
+    struct iovec l = {out, n}, r = {(void *)(uintptr_t)a, n};
+    return process_vm_readv(getpid(), &l, 1, &r, 1, 0) == (ssize_t)n;
+#else
+    (void)a; (void)out; (void)n; return 0;
+#endif
+}
+static size_t s2a_android_reg_raw(char *out, size_t cap, const void *context) {
+    if (!context) return 0;
+    const ucontext_t *u = context; uint64_t x[29], sp, pc;
+#if defined(__APPLE__) && defined(__aarch64__)
+    for (int i = 0; i < 29; ++i) x[i] = u->uc_mcontext->__ss.__x[i];
+    sp = u->uc_mcontext->__ss.__sp; pc = u->uc_mcontext->__ss.__pc;
+#elif defined(__linux__) && defined(__aarch64__)
+    for (int i = 0; i < 29; ++i) x[i] = u->uc_mcontext.regs[i];
+    sp = u->uc_mcontext.sp; pc = u->uc_mcontext.pc;
+#else
+    (void)u; (void)x; (void)sp; (void)pc; (void)out; (void)cap; (void)s2a_fatal_guest_pc; return 0;   // 非 aarch64：没有 x0–x28 现场，不打；s2a_fatal_guest_pc 只在下面 aarch64 读（crash.c 照常赋值）
+#endif
+#if defined(__aarch64__)
+    if (!s2a_fatal_guest_pc || !s2a_fatal_guest_pc(pc)) return 0;
+    return s2a_reg_raw_fmt(out, cap, x, sp, s2a_fatal_in_module, s2a_rr_maps_ok, s2a_rr_kread);
+#endif
+}
 static void s2a_android_fatal(int sig, const siginfo_t *si, uintptr_t pc, uintptr_t sp, void *context) {
     uintptr_t addr = (uintptr_t)si->si_addr;
     const struct sigaction *old = s2a_android_fatal_chainable(sig, context);
@@ -581,6 +672,8 @@ static void s2a_android_fatal(int sig, const siginfo_t *si, uintptr_t pc, uintpt
         s2a_android_fatal_line(sig, addr, pc, sp, old != NULL, s2a_fatal_ctx_fp(context), s2a_maps_buf, ml);
         static char scene[4096];   // 处理器里不分配：静态缓冲（同址重复已被 dup 压掉，并发两线程同时致命时后写者覆盖前者，只损现场行）
         s2a_fatal_emit(scene, s2a_android_fatal_scene(scene, sizeof scene, context, addr, pc, s2a_maps_buf, ml));
+        static char rraw[S2A_REG_RAW_CAP];   // 排在致命行与现场行之后：这段读写不完，前两段也已落盘
+        s2a_fatal_emit(rraw, s2a_android_reg_raw(rraw, sizeof rraw, context));
     }
     if (old) { s2a_android_fatal_chain(sig, old, si, context); return; }
     // 没有可链回的处理器（旧处置缺省 / 忽略）：恢复旧处置重放 / 重投，与现行一致

@@ -667,6 +667,19 @@ static void layout_prepare(const char *npdm) {
         s2a_init_failed_mem(S2A_INIT_FAIL_E_DEVICE_ADDRESS, g_lay_need >> 20, ws >> 20);   // 宿主里不返回；提示页带「这款要多少（标准布局）、这次给了多少（窗口）」
         die("窗口放不下（没链宿主的失败出口）");
     }
+    // 进程内换局留下的签名代码段（vawin.c 重建窗口时记；iOS 盖不掉）只许落在新布局的模块区里：落在 TLS/IO / 栈 / 堆 / 别名区上就在窗口里避开它们、取最大一块重排
+    //   （layout.c s2a_layout_code_clash / _gap，12-11 D-3M7C：多程序合集切程序后 TLS/IO 压在上一支的代码页上，TLR 页 mprotect EACCES abort）
+    { int (*kept)(uint64_t (*)[2], int) = (int (*)(uint64_t (*)[2], int))dlsym(RTLD_DEFAULT, "s2a_window_kept_code");   // vawin.c；安卓 / 单测没有 = 没有留下的
+      uint64_t sp[32][2]; int n = kept ? kept(sp, 32) : 0;
+      uint64_t hi = L.alias_base + L.alias_size > L.win_base + L.win_size ? L.alias_base + L.alias_size : L.win_base + L.win_size;
+      if (n && s2a_layout_code_clash(L.win_base, hi, g_mod_base, g_mod_base + ((mod + (2ull << 20) - 1) & ~((2ull << 20) - 1)), sp, n)) {
+          uint64_t W2 = 0, S2 = 0, tmb = 0, tsb = 0; s2a_layout tl;
+          if (s2a_layout_code_gap(wb, ws, sp, n, &W2, &S2) && s2a_layout_compute(t, sr, mod, alias_gb, W2, S2, &tl, &tmb, &tsb) == 0 &&
+              !s2a_layout_code_clash(tl.win_base, tl.alias_base + tl.alias_size > tl.win_base + tl.win_size ? tl.alias_base + tl.alias_size : tl.win_base + tl.win_size, tmb, tmb + ((mod + (2ull << 20) - 1) & ~((2ull << 20) - 1)), sp, n)) {
+              LOG("地址布局：上一局留下的签名代码 %d 段压在本局布局的非模块区上，改在窗口 %#llx +%llu MB 里排（原从 %#llx 起）", n, (unsigned long long)W2, (unsigned long long)(S2 >> 20), (unsigned long long)L.win_base);
+              L = tl; g_mod_base = tmb; g_shadow_base = tsb;
+          } else LOG("【红】地址布局：上一局留下的签名代码 %d 段压在本局布局的非模块区上，窗口里避开它们排不下本款（线程 / 内存在那几段上会被拒）", n);
+      } }
     if (sr && !alias_gb && L.stack_size && L.stack_size < (2ull << 30))   // layout.c 丁：乙放不下时栈区压小、堆区给前段剩下的（12-04 D-7JWF Apple TV 4 GB 窗口）
         LOG("地址布局：窗口 %llu MB 放不下满尺寸前段，走紧凑档（丁）：栈区 %llu MB、堆区 %llu MB（应用池 %llu MB）；游戏要的堆超出时 SetHeapSize 回资源不足并记下，下一局按它给",
             (unsigned long long)(ws >> 20), (unsigned long long)(L.stack_size >> 20), (unsigned long long)(L.heap_size >> 20), (unsigned long long)(S2A_APP_POOL >> 20));
@@ -675,7 +688,7 @@ static void layout_prepare(const char *npdm) {
     if (g_shadow_base && far_direct_on()) {
         int (*ext)(uint64_t) = (int (*)(uint64_t))dlsym(RTLD_DEFAULT, "s2a_window_extend_up");
         uint64_t ae = L.alias_base + L.alias_size;
-        if (ext && ext(ae)) { s2a_window_get(&wb, &ws); L.win_size = ws; g_shadow_base = 0; }
+        if (ext && ext(ae)) { s2a_window_get(&wb, &ws); L.win_size = wb + ws - L.win_base; g_shadow_base = 0; }
     }
     if (L.win_size < g_lay_need && L.alias_base + L.alias_size <= L.win_base + L.win_size)   // 甲，或别名优先的乙放得下静态大区 + 余量（别名区收到窗口末，layout.c）
         LOG("地址按需：标准布局要 %llu MB，宿主占到 %llu MB——别名区 %llu MB 整段在窗口内（静态大区 %d GB），不伸出、不开远端",
@@ -692,7 +705,7 @@ static void layout_prepare(const char *npdm) {
       else if (full && s2a_alias_report_size(L.alias_base, L.alias_size, L.win_base + L.win_size, ws_hole, g_lay_need, alias_gb, 0) < L.alias_size)
           LOG("【黄】别名区不收小：本款上次收小后仍映射到收掉的那段（wire/%016llX/alias_full），这局照旧报 %llu GB、伸出段走远端", (unsigned long long)pid, (unsigned long long)(L.alias_size >> 30)); }
     { void (*late)(int) = (void (*)(int))dlsym(RTLD_DEFAULT, "s2a_window_snap_late"); if (late) late(!g_shadow_base); }   // 没有远端段的款：收尾还回去的那段里补放快照区（vawin.c）
-    s2a_window_trim(L.win_size);   // 布局之外的窗口尾部交给宿主（vawin.c）
+    s2a_window_trim(L.win_base + L.win_size - wb);   // 布局之外的窗口尾部交给宿主（vawin.c；布局为避开留下的代码段从窗口中间起排时，前面那段照旧占着）
     if (g_shadow_base) s2a_far_set(L.win_base + L.win_size, L.alias_base + L.alias_size, L.heap_base, L.heap_base + L.heap_size);   // 乙：别名区伸出窗口，伸出段走远端影子（far.c）
     g_lay_ok = 1;
     addr_short_note(alias_gb);
@@ -1305,7 +1318,7 @@ enum { I_CoreMask = 0, I_PriorityMask = 1, I_AliasAddr = 2, I_AliasSize = 3, I_H
        I_SysResTotal = 16, I_SysResUsed = 17, I_ProgramId = 18, I_UserExcAddr = 20, I_TotalNonSys = 21, I_UsedNonSys = 22, I_IsApplication = 23,
        I_FreeThreadCount = 24, I_ThreadTickCount = 25, I_IsSvcPermitted = 26, I_AliasExtraSize = 28,
        I_RemoteAddr = 29, I_RemoteSize = 30, I_RemoteUsage = 31, I_RemoteUsagePeak = 32, I_PageSize = 33,   // Switch 2（switchbrew SVC [S2]）
-       I_ThreadTickCountOld = 0xF0000002 };   // 25 是 4.0.0 起的正式号，0xF0000002 是旧号
+       I_MesosphereCurrentProcess = 65001, I_ThreadTickCountOld = 0xF0000002 };   // 25 是 4.0.0 起的正式号，0xF0000002 是旧号
 
 static uint64_t heap_region(void) { return L.heap_size; }
 // ---------- 资源上限对象（系统调用批 B，照 Ryujinx KResourceLimit / ProcessLoaderHelper）----------
@@ -1376,6 +1389,9 @@ static uint64_t va_short(int num, uint64_t a, uint64_t n, const char *region) {
 // 只链本文件的单测没有 far.c：弱定义（探针关）；宿主链了 far.c 用它的
 __attribute__((weak)) void s2a_far_set(uint64_t lo, uint64_t hi, uint64_t sh_lo, uint64_t sh_hi) { (void)lo; (void)hi; (void)sh_lo; (void)sh_hi; }
 __attribute__((weak)) uint64_t s2a_far_floor(void) { return UINT64_MAX; }
+// guest_why.c 强定义（游戏中止时写明断言原文 / 没接住的 C++ 异常 / 最后的调试输出）；只链本文件的单测用这两份空的
+__attribute__((weak)) int s2a_guest_why(uint64_t sp) { (void)sp; return 0; }
+__attribute__((weak)) void s2a_guest_why_dbg(const char *s, size_t n) { (void)s; (void)n; }
 __attribute__((weak)) int s2a_far_has(uint64_t a, uint64_t n) { (void)a; (void)n; return 0; }
 __attribute__((weak)) int s2a_far_map(uint64_t a, uint64_t n) { (void)a; (void)n; return -1; }
 __attribute__((weak)) void s2a_far_report(const char *when) { (void)when; }
@@ -2397,9 +2413,9 @@ static int svc_mem_impl(int num, uint64_t *regs, uint64_t orig) {
         if (atomic_load(&g_heap_noted) && !s2a_mem_heap_learned_restart()) { LOG("游戏在堆不够后退出：本款要的堆已记下，下一局按它给"); s2a_init_failed(S2A_INIT_FAIL_E_HEAP_LEARNED); }
         session_guest_end("游戏调 ExitProcess"); s2a_host_shutdown("游戏调 ExitProcess"); for (;;) pause();
     case 0x1E: { uint64_t s2a_det_tick(uint64_t); regs[0] = s2a_det_tick(guest_tick()); return 1; }   // GetSystemTick：x0 = 计数（无 Result）
-    case 0x24: {  // GetProcessId(→x1; w1 句柄)：只认本进程 / 本线程伪句柄
-        uint32_t h = (uint32_t)regs[1]; uint64_t s2a_process_id(void);
-        if (h != S2A_H_CUR_PROCESS && h != S2A_H_CUR_THREAD) { svc_fail_log(num, 0xE401, "句柄不是本进程 / 本线程伪句柄"); regs[0] = 0xE401; return 1; }
+    case 0x24: {  // GetProcessId(→x1; w1 句柄)：当前客体进程或当前线程伪句柄
+        uint32_t h = (uint32_t)regs[1];
+        if (h != S2A_H_CUR_THREAD && !s2a_process_handle_is(h)) { svc_fail_log(num, 0xE401, "句柄不是本进程或本线程伪句柄"); regs[0] = 0xE401; return 1; }
         regs[0] = 0; regs[1] = s2a_process_id(); return 1;
     }
     case 0x26: {  // Break(x0 原因, x1 指针, x2 大小)：SDK 致命中止
@@ -2420,6 +2436,7 @@ static int svc_mem_impl(int num, uint64_t *regs, uint64_t orig) {
             LOG("【红】Break 载荷结果码 %#x（%04u-%04u：模块 %u、描述 %u）", r, 2000 + (r & 0x1FF), (r >> 9) & 0x1FFF, r & 0x1FF, (r >> 9) & 0x1FFF);
         }
         s2a_backtrace(regs[29]);
+        s2a_guest_why(regs[100]);   // regs[100] = 客体 sp（entry.S 门帧 [800]）；断言原文 / 没接住的 C++ 异常 / 最后的调试输出（guest_why.c）
         // 这一局普通堆超出堆区、已记下要的堆（D-NGH9）：游戏拿到 0xD001 自己中止。告诉玩家「需要更多内存、已记下、再点一次开始」，不按崩溃说
         //   （iOS 人手局停提示页，Mac / 自动化局失败退出，Mac 启动器按同一句话报，pack/jobs/build.py）。没记下（写不进）照旧走下面
         if (atomic_load(&g_heap_noted) && !s2a_mem_heap_learned_restart()) { LOG("游戏在堆不够后中止：本款要的堆已记下，下一局按它给"); s2a_init_failed(S2A_INIT_FAIL_E_HEAP_LEARNED); }
@@ -2433,6 +2450,7 @@ static int svc_mem_impl(int num, uint64_t *regs, uint64_t orig) {
     }
     case 0x27: { static int dbg = -1; if (dbg < 0) { const char *e = getenv("S2A_GUEST_LOG"); dbg = e && *e == '1'; }   // OutputDebugString(x0 串, x1 长)
         if (dbg) LOG("[游戏] %.*s", (int)regs[1], (const char *)regs[0]);
+        if (regs[1] && win_has(regs[0], regs[1] < 1024 ? regs[1] : 1024)) s2a_guest_why_dbg((const char *)regs[0], (size_t)regs[1]);   // 一直留最近 4 KB，游戏中止时打出（guest_why.c）
         regs[0] = 0; return 1; }
     case 0x30: case 0x31: case 0x37: {   // GetResourceLimitLimit / Current / PeakValue(→x1; w1 句柄, w2 资源)
         int64_t v = 0; int e = rl_value((uint32_t)regs[1], (uint32_t)regs[2], num == 0x30 ? 0 : num == 0x31 ? 1 : 2, &v);
@@ -2604,7 +2622,7 @@ static int svc_mem_impl(int num, uint64_t *regs, uint64_t orig) {
     case 0x2A: case 0x2B: regs[0] = 0; return 1;   // Flush(Entire)DataCache：苹果芯片 CPU 与显卡缓存一致，无可做
     case 0x29: {  // GetInfo(→x1; w1 类型, w2 句柄, x3 子号)
         uint64_t id = regs[1], v = 0; uint32_t hd = (uint32_t)regs[2]; int64_t sub = (int64_t)regs[3];
-        // 参数校验照 Ryujinx Syscall.GetInfo：进程类各项子号须 0（InvalidCombination）、句柄须是本进程（伪句柄 0xFFFF8001，InvalidHandle）；
+        // 参数校验照 Ryujinx Syscall.GetInfo：进程类各项子号须 0（InvalidCombination）、句柄须是本进程（InvalidHandle）；
         //   调试器 / 资源上限 / 随机熵句柄须 0；随机熵子号 0–3
         switch (id) {
         case I_CoreMask: case I_PriorityMask: case I_AliasAddr: case I_AliasSize: case I_HeapAddr: case I_HeapSize: case I_TotalMem: case I_UsedMem:
@@ -2612,8 +2630,14 @@ static int svc_mem_impl(int num, uint64_t *regs, uint64_t orig) {
         case I_TotalNonSys: case I_UsedNonSys: case I_IsApplication: case I_FreeThreadCount: case I_AliasExtraSize:
         case I_RemoteAddr: case I_RemoteSize: case I_RemoteUsage: case I_RemoteUsagePeak: case I_PageSize:
             if (sub != 0) { regs[0] = 0xE801; regs[1] = 0; return 1; }
-            if (hd != 0xFFFF8001u) { regs[0] = 0xE401; regs[1] = 0; return 1; }
+            if (!s2a_process_handle_is(hd)) { regs[0] = 0xE401; regs[1] = 0; return 1; }
             break;
+        case I_MesosphereCurrentProcess:   // Atmosphère 扩展，照 Ryujinx 返回当前客体进程的独立句柄
+            if (hd) { regs[0] = 0xE401; regs[1] = 0; return 1; }
+            if (sub != 0) { regs[0] = 0xE801; regs[1] = 0; return 1; }
+            regs[1] = s2a_process_handle_new();
+            regs[0] = regs[1] ? 0 : 0xD201;
+            return 1;
         case I_DebuggerAttached: case I_ResourceLimit:
             if (hd) { regs[0] = 0xE401; regs[1] = 0; return 1; }
             if (sub != 0) { regs[0] = 0xE801; regs[1] = 0; return 1; }
@@ -2792,24 +2816,25 @@ int svc_mem(int num, uint64_t *regs, uint64_t orig) {
     g_phys_retry = 0;
     int handled = 0;
     for (;;) {
-    // 停世界/名册协调超时（errno=110 ETIMEDOUT）是负载问题：真机 11-06 23:14 在 frame 4.7 s 的
-    // 编译/上传高峰里，guest 线程还在游戏代码里没响应停车信号，2 s 预算到期 → 这里 die → abort
-    // （会话日志 `FATAL Android memory SVC 0x2d宿主writer协调失败 errno=110` → SIGABRT）。映射表
-    // 还没改，重来是安全的：每次 begin 自带预算，重试前让其它 guest 线程再跑一会儿。
+    // 停世界/名册协调超时（errno=110 ETIMEDOUT）不限次重试，不 die：
+    //   到期时映射一字未改，begin 到期已撤销 epoch、全体恢复运行（android_vm_release），重来是安全的；
+    //   卡住的线程无论在等什么（托管等待、阻塞套接字、等某条客体线程），间隙里世界都在跑，有限时长的阻塞总会过去。
+    //   原先 4 轮 × 2 s 到期 die：映射没改、die 不保护任何东西，只把「再等几秒就过」变成闪退（真机 11-06 编译高峰、
+    //   #2817 联机 SSL 握手卡在宿主回调里）。永久不回来的线程只让本次内存调用的这条客体线程一直等，其余照跑，红字持续点名卡在谁。
+    //   间隙登记宿主安全等待：本线程不碰客体内存，别的线程的内存调用此刻发起全体停稳不必等它（否则两条同时重试的线程互相拖到期）。
     int writer_error = 0;
+    //   只串行准入（等别的事务的串行锁）到期同理：持锁的那笔自己也在不限次重试，等它的线程不能先 die。
     if (backing) {
-        if (fast || num == 0x02) {
-            writer_error = s2a_android_guest_writers_begin_serial();
-        } else {
-            for (int attempt = 0; attempt < 4; ++attempt) {
-                writer_error = s2a_android_guest_writers_begin();
-                if (!writer_error || writer_error != ETIMEDOUT) break;
-                if (attempt < 3) {
-                    struct timespec pause = {0, (long)(50u + 50u * (unsigned)attempt) * 1000000L};
-                    nanosleep(&pause, NULL);
-                    LOG("【黄】writer 协调超时 errno=110，映射未改：重试第 %d/4 次", attempt + 2);
-                }
-            }
+        for (unsigned attempt = 1;; ++attempt) {
+            writer_error = fast || num == 0x02 ? s2a_android_guest_writers_begin_serial() : s2a_android_guest_writers_begin();
+            if (writer_error != ETIMEDOUT) break;
+            if (s2a_svc_stopping()) { writer_error = ECANCELED; break; }
+            if (attempt == 1 || attempt % 10 == 0)
+                LOG("【黄】writer 协调超时 errno=110，映射未改：第 %u 轮到期，放开全体后重试（不限次，卡住的线程见上面的未停稳行）", attempt);
+            struct timespec pause = {0, (long)(attempt < 4 ? 50u * attempt : 200u) * 1000000L};
+            s2a_android_guest_host_wait_begin();
+            nanosleep(&pause, NULL);
+            s2a_android_guest_host_wait_end();
         }
     }
     if (writer_error) {

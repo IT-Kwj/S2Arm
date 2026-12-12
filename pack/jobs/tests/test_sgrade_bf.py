@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import json
 import shutil
+import struct
 import os
 import tempfile
 import types
@@ -217,6 +218,37 @@ class IosInputsImage(unittest.TestCase):
             self.assertTrue(sgrade_bf._has_romfs(root))
 
 
+    def test_virtual_img_gives_source_image(self):
+        # 12-09：收资源包只写虚拟描述 game.img.v（pack/img.py VIRTUAL）。原料照取：romfs.std = 源镜像逐字节（同卷克隆，不经现拼拷 26 GB）、aoc 条目照放回；
+        #   原先只认真 game.img，虚拟那份会被当成没原料
+        import contextlib, io, os, struct
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t); engine = Path(sgrade_bf.__file__).resolve().parents[2]
+            c = types.SimpleNamespace(engine=engine); img = sgrade_bf._img(c)
+            payload, nm = os.urandom(70000), b"data.bin"   # 标准 RomFS：根目录 + 一个文件（按公开格式手写，同 tests/img_test.py tiny_std）
+            nmp = nm + b"\0" * (-len(nm) % 4)
+            dmeta = struct.pack("<6I", 0, 0xFFFFFFFF, 0xFFFFFFFF, 0, 0xFFFFFFFF, 0)
+            fmeta = struct.pack("<IIQQII", 0, 0xFFFFFFFF, 0, len(payload), 0xFFFFFFFF, len(nm)) + nmp
+            dmo = 0x54; fho = dmo + len(dmeta); fmo = fho + 4
+            b = struct.pack("<10Q", 0x50, 0x50, 4, dmo, len(dmeta), fho, 4, fmo, len(fmeta), 0x200) + struct.pack("<I", 0) + dmeta + struct.pack("<I", 0) + fmeta
+            std = b + b"\0" * (0x200 - len(b)) + payload
+            pack, kit, exefs, root0 = t / "pack", t / "kit", t / "exefs", t / "r0"
+            for d in (kit, exefs, root0): d.mkdir()
+            (root0 / "unpack.tsv").write_text("title_id\t0100AAAA00000000\n", encoding="utf-8")
+            (pack / "aoc/1").mkdir(parents=True); (pack / "aoc/1/data").write_bytes(b"dlc payload"); (pack / "romfs.std").write_bytes(std)
+            (pack / "index.tsv").write_text("aoc/1/data\t11\th\n", encoding="utf-8")
+            (exefs / "main").write_bytes(b"main")
+            with contextlib.redirect_stdout(io.StringIO()): img.convert(str(root0), str(pack), gid="0100AAAA00000000", virtual=True)
+            self.assertFalse((pack / "game.img").exists()); self.assertTrue((pack / "game.img.v").is_file())
+            fake_sgrade = types.SimpleNamespace(saved_program=lambda c, g: exefs)
+            with patch.object(sgrade_bf.layout, "ios_pack", return_value=pack), patch.object(sgrade_bf.layout, "ios_kit", return_value=kit), \
+                 patch.object(sgrade_bf.layout, "image_mac", return_value=t / "no-mac"), patch.dict("sys.modules", {"sgrade": fake_sgrade}):
+                root, how = sgrade_bf.ios_inputs(c, "0100AAAA00000000", t / "work")
+            self.assertEqual(how, "game.img")
+            self.assertEqual((root / "romfs.std").read_bytes(), std, "镜像 = 源 romfs.std，逐字节相同")
+            self.assertEqual((root / "aoc/1/data").read_bytes(), b"dlc payload")
+
+
 class IosInputsLoose(unittest.TestCase):
     """#1961：旧版出包留下的散文件形态（.pack/romfs/ + index.tsv，没有 game.img）也是原料——原先回 (None, 'none')，「更新这款」误报「游戏文件不在了」"""
 
@@ -390,6 +422,28 @@ class RechainIos(unittest.TestCase):
         self.info["ios"].update(dmshChain=cv, builtBy={"version": "0.5.8", "display": "0.5.8"})
         r, _ = self.run_rechain(chain=cv, ios_miss=3, rebuilt=self.empty_rebuild(cv))
         self.assertEqual(r, "updated"); self.assertTrue((self.pack / "shaders/direct/runtime_only.txt").is_file()); self.assertEqual(diags, [])
+
+    def test_kept_clears_lib_reasons_until_next_engine(self):
+        """#502 D-5TDG：旧库库内容代数旧（libGen）、重编出空库而沿用 → 原先只记 builtBy，libGen 还在，「建议更新」点完还在、每次更新都同样结果（玩家 4 次）。
+        改后：'kept' 记 libKept = 本版、dmshChain = 当前链；判定本版不再列 libGen；下一版引擎（libKept 比当前旧）照常再列。期望手写；
+        负对照：去掉 libKept（= 改前只记 builtBy）→ libGen 仍在"""
+        cv = "0be3f28548fd"
+        shutil.rmtree(self.pack / "shaders/direct/b-old")
+        (self.pack / f"shaders/direct/b-{cv}").mkdir(); (self.pack / f"shaders/direct/b-{cv}/lib.idx").write_bytes(self.libidx(cv, 2))
+        (self.pack / "shaders/direct/shader_map.tsv").write_text("m\n")
+        self.info["ios"].update(dmshChain=cv, libGen=1, builtBy={"version": "0.5.8", "display": "0.5.8"})
+        diags = []; self.c.diagnostic = lambda msg, code=None, severity=None, **k: diags.append((code, msg))
+        self.assertEqual(self.reasons(cv), ["libGen"])
+        r, _ = self.run_rechain(chain=cv, rebuilt=self.empty_rebuild(cv))
+        self.assertEqual(r, "kept"); self.assertEqual([d[0] for d in diags], ["direct_kept_previous"])
+        self.assertEqual((self.info["ios"]["libKept"], self.info["ios"]["dmshChain"], self.info["ios"]["libGen"]), (self.BUILT, cv, 1), "记本版 libKept、链号照实、库代数不假装更新")
+        self.assertEqual(self.reasons(cv), [], "本版已沿用过：不再列 libGen（点完就消）")
+        print("【负对照开始】")
+        del self.info["ios"]["libKept"]
+        self.assertEqual(self.reasons(cv), ["libGen"], "负对照：只记 builtBy（改前）→ libGen 还在、循环")
+        self.info["ios"]["libKept"] = {"version": "0.5.8", "display": "0.5.8"}
+        self.assertEqual(self.reasons(cv), ["libGen"], "下一版引擎（libKept 比当前旧）照常再列、再试")
+        print("【负对照结束】")
 
     def test_gl_only_game_never_flagged(self):
         """走查原样：只走 GL（shaders/direct 下只有 gl/）、链号是本引擎的、记录里没有 libGen → 不标「建议更新」，更新也不动它"""
@@ -692,6 +746,19 @@ class WindowsRebuildTests(unittest.TestCase):
         self.metal = False
         self.assertIsNone(self.rebuild())
 
+    def test_success_keeps_direct_logs(self):
+        """#502 D-5TDG：重编出空库、沿用旧库这条成功路径，空库原因只在工作目录的 *.log 里（抽取日志末行），原先只在失败时拷、诊断包看不到。
+        期望：成功也拷进 <logs>/<任务>/win-direct/，内容原样。负对照：改前的写法（只在 except Failure 里拷）此处不会有这个文件"""
+        run0 = self.c.run
+        def run(args, log, env, cwd=None, **k):
+            work = Path(args[-2]); work.mkdir(parents=True, exist_ok=True)
+            (work / "direct_lib.log").write_text("🟡 离线 0 支、运行时首遇现编（直连库失败：Unreal 着色器存档抽不出）\n", encoding="utf-8")
+            run0(args, log, env, cwd=cwd, **k)
+        self.c.run = run
+        self.assertIsNotNone(self.rebuild())
+        kept = Path(self.c.logs) / "t" / "win-direct" / "direct_lib.log"
+        self.assertIn("Unreal 着色器存档抽不出", kept.read_text(encoding="utf-8"))
+
     def test_failure_keeps_direct_lib_log(self):
         # D-Z2VA：直连库那一步失败时，它的日志 direct_lib.log 写在临时工作目录里（oneclick_win.Run.sh），随临时目录删掉、诊断包里没有，定不了崩因。
         #   期望：失败照旧上抛，工作目录下的 *.log 拷进本任务的日志目录 <logs>/<任务>/win-direct/
@@ -720,7 +787,8 @@ class WinDirectTemp(unittest.TestCase):
                  "def fake(run, root, plat, j, tid):\n"
                  "    Path(sys.argv[2], 'env.json').write_text(json.dumps({k: os.environ.get(k) for k in ('TMP', 'TEMP', 'TMPDIR')}))\n"
                  "    return None\n"
-                 "ow.direct = fake\n") + script
+                 "ow.direct = fake\n"
+                 "ow.host_decoder_gate = ow.glslc_gate = lambda run, x: None\n") + script   # 两道解包后判定不归本例管（WinDirectDecoder 测）
         env = dict(os.environ, TMP=tmp0, TEMP=tmp0, TMPDIR=tmp0)
         env.pop('S2A_KEEP_SYSTEM_TEMP', None)
         subprocess.run([sys.executable, '-c', probe, str(work / 'root'), str(work), '0100F2C0115B6000'], cwd=repo, env=env, check=True)
@@ -739,3 +807,60 @@ class WinDirectTemp(unittest.TestCase):
             (work / 'env.json').unlink()
             self.assertEqual(self.run_script(old, work, tmp0), {'TMP': tmp0, 'TEMP': tmp0, 'TMPDIR': tmp0}, '负对照：不设就沿用调用方的系统 Temp')
             print('【负对照结束】')
+
+
+class WinDirectDecoder(unittest.TestCase):
+    """#502 D-5TDG：Windows「更新这款」重编直连库（WIN_DIRECT）要过一键出包解包后同样的两道判定（oneclick_win.host_decoder_gate / glslc_gate），
+    原先没有：Oodle 压缩的 Unreal 款抽取读不了 pak、1 秒退 3 出空库、沿用旧库，「建议更新」点完还在。
+    真跑 WIN_DIRECT：产物根 romfs 里放一个旧版尾部的 Unreal pak（host_decoder 判「要游戏解码器」，同 tests/host_decoder_test.py ⑧ 的 pak_v4），
+    gamedec 换成返回固定路径的桩、glslc_gate 换成记下参数的桩、direct 换成记下当时环境的桩。期望手写：
+    direct 起来时 DM_OODLE_HOST = 桩给的 gamedec 路径、DM_OODLE_MODULES = 产物根，glslc_gate 收到的也是产物根；
+    负对照（改前的脚本，没有两道判定那行）：DM_OODLE_HOST / DM_OODLE_MODULES 都没设，glslc_gate 没被调"""
+    PAK_V4 = b"\0" * 64 + b"\0" + struct.pack("<IIQQ", 0x5A6F12E1, 4, 0, 0) + b"\0" * 20   # Unreal pak 旧版尾部：加密 u8、魔数、版本 4、索引偏移 / 长、SHA-1
+
+    def run_script(self, script, work, root, exe):
+        import subprocess, sys
+        repo = Path(__file__).resolve().parents[3]
+        probe = ("import os, json, sys\nfrom pathlib import Path\nfrom pack.orch import oneclick_win as ow\n"
+                 f"ow.gamedec = lambda run: Path({str(exe)!r})\n"
+                 "seen = []\n"
+                 "ow.glslc_gate = lambda run, x: seen.append(str(x))\n"
+                 "def fake(run, root, plat, j, tid):\n"
+                 "    Path(sys.argv[2], 'env.json').write_text(json.dumps(dict({k: os.environ.get(k) for k in ('DM_OODLE_HOST', 'DM_OODLE_MODULES')}, glslc=seen)))\n"
+                 "    return None\n"
+                 "ow.direct = fake\n") + script
+        env = {k: v for k, v in os.environ.items() if k not in ("DM_OODLE_HOST", "DM_OODLE_MODULES", "DM_GLSLC_HOST")}
+        subprocess.run([sys.executable, "-c", probe, str(root), str(work), "0100606026F12000"], cwd=repo, env=env, check=True)
+        return json.loads((work / "env.json").read_text())
+
+    def test_decoder_gate_before_direct(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t).resolve(); work, root, exe = t / "w", t / "root", t / "bin" / "gamedec.exe"
+            work.mkdir(); (root / "romfs/J/Paks").mkdir(parents=True); (root / "romfs/J/Paks/p.pak").write_bytes(self.PAK_V4)
+            got = self.run_script(sgrade_bf.WIN_DIRECT, work, root, exe)
+            self.assertEqual(got, {"DM_OODLE_HOST": str(exe), "DM_OODLE_MODULES": str(root), "glslc": [str(root)]},
+                             "重编直连库前要按产物根判出游戏解码器并设好，GLSLC 那道也要过")
+            print("【负对照开始】")
+            old = sgrade_bf.WIN_DIRECT.replace("run = ow.Run(work)\now.host_decoder_gate(run, root); ow.glslc_gate(run, root)\nout = ow.direct(run,",
+                                               "out = ow.direct(ow.Run(work),")   # 改前的脚本
+            self.assertNotEqual(old, sgrade_bf.WIN_DIRECT)
+            (work / "env.json").unlink()
+            self.assertEqual(self.run_script(old, work, root, exe), {"DM_OODLE_HOST": None, "DM_OODLE_MODULES": None, "glslc": []},
+                             "负对照：改前的脚本不判游戏解码器，抽取读不了 Oodle pak")
+            print("【负对照结束】")
+
+
+class BackgroundRequestTest(unittest.TestCase):
+    """后台重建请求（rebuild_background → lib_rebuild_bg.py）要带上作业环境找随包工具用的字段（#3091）。期望手写：
+    作业请求里有 resources（随包资源目录）→ 后台请求原样带上；作业自己的操作名不带；gameId 按本款大写"""
+    def test_request_carries_resources(self):
+        with tempfile.TemporaryDirectory() as t:
+            c = types.SimpleNamespace(r={"schema": 1, "resources": "D:/S2Arm/Launcher", "libraryId": "lib-1", "operation": "installUpdate"},
+                                      private=Path(t) / "priv", library=Path(t) / "lib", engine=Path(t) / "eng")
+            with patch("subprocess.Popen") as po:
+                sgrade_bf.rebuild_background(c, "0100aaaa00000000")
+            req = json.loads((Path(t) / "priv" / sgrade_bf.CACHE / "0100AAAA00000000.request.json").read_text(encoding="utf-8"))
+            self.assertEqual(req.get("resources"), "D:/S2Arm/Launcher", "后台请求带上随包资源目录（没带 Windows 找不到随包预编件）")
+            self.assertEqual(req["gameId"], "0100AAAA00000000")
+            self.assertNotIn("operation", req, "作业自己的操作名不带进后台请求")
+            self.assertTrue(po.called)

@@ -88,6 +88,20 @@ for directory in "$SOURCE"/src/external/*/; do
     fi
 done
 
+# S2Arm patches on Darling submodules (launchers/linux/darling-patches/<file>.patch, applied in the submodule
+# named by PATCHES below).  Both are what Apple's Metal pipeline translator (metal-tt → air-nt → wrapper-nt.dylib →
+# lib/libapplegpu*-nt.dylib) needs to run; metal / metallib alone run without them.  Re-runs keep an applied patch.
+PATCHES="src/external/libtrace:libtrace-os-crash-msg src/external/dyld:dyld-preflight-loaded"
+for entry in $PATCHES; do
+    module=${entry%%:*}; patch=$ROOT/launchers/linux/darling-patches/${entry#*:}.patch
+    if git -C "$SOURCE/$module" apply --reverse --check "$patch" 2>/dev/null; then
+        say "patch already applied: ${entry#*:}"
+    else
+        say "apply patch: ${entry#*:}"
+        git -C "$SOURCE/$module" apply "$patch"
+    fi
+done
+
 say "configure (components=system, no i386, no Swift/Metal)"
 mkdir -p "$SOURCE/build"
 (

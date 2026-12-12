@@ -20,13 +20,21 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateSampler(VkDevice d, const VkSamplerCreate
     }
     return rc;
 }
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL __real_vkGetDeviceProcAddr(VkDevice d, const char *name);
 VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(VkDevice d, uint32_t n, const VkWriteDescriptorSet *w,
         uint32_t copies, const VkCopyDescriptorSet *copy) {
-    PFN_vkUpdateDescriptorSets real = (PFN_vkUpdateDescriptorSets)vkGetDeviceProcAddr(d, "vkUpdateDescriptorSets");
+    PFN_vkUpdateDescriptorSets real = (PFN_vkUpdateDescriptorSets)__real_vkGetDeviceProcAddr(d, "vkUpdateDescriptorSets");
     for (uint32_t i = 0; i < n; i++)
         if (recording && w[i].descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && w[i].dstBinding == 0)
             bound = w[i].pImageInfo->sampler;
     real(d, n, w, copies, copy);
+}
+
+// DQ（nvn_vk_dq.inc）经 vkGetDeviceProcAddr 取 vkUpdateDescriptorSets，DQ=0 也不走链接期符号；按名把它指回上面的拦截，
+//   不然 bound 一直是空、compare_bit 恒 -1（#2718 在 contract-sim 15 档各红 5 条的根因）
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL __wrap_vkGetDeviceProcAddr(VkDevice d, const char *name) {
+    if (name && !strcmp(name, "vkUpdateDescriptorSets")) return (PFN_vkVoidFunction)vkUpdateDescriptorSets;
+    return __real_vkGetDeviceProcAddr(d, name);
 }
 
 static int compare_bit(void) {

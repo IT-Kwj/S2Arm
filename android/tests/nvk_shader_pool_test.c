@@ -95,6 +95,7 @@ static const char *capture_output;
 static const char phash[] = "sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 static prog_t gs_program;
 static uint8_t gs_keys[6][8], gs_stages[6], gs_keys_ok;
+void nvk_shader_test_fact_cache_size(uint32_t out[2]);
 #define CHECK(c, ...) do { checks++; if (!(c)) { failures++; fprintf(stderr, "FAIL: "); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } } while (0)
 
 static int fixture_ssbo_window = -1;
@@ -357,7 +358,9 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *o, n
             fixture_fragment_outputs = out;
         }
 #endif
-        shader_load_count++; gs_loads[s->stage]++; gs_blob_bytes[s->stage] = s->bytes; *o = (nvn_gpu_shader)(uintptr_t)(s->stage + 1); return (nvn_gpu_rc){NVN_GPU_OK};
+        shader_load_count++; gs_loads[s->stage]++; gs_blob_bytes[s->stage] = s->bytes;
+        *o = (nvn_gpu_shader)(uintptr_t)(fixture_libpack_prepare ? shader_load_count : (int)s->stage + 1);
+        return (nvn_gpu_rc){NVN_GPU_OK};
     }
     if (fake_array_count) { *o = (nvn_gpu_shader)(uintptr_t)1; return (nvn_gpu_rc){NVN_GPU_OK}; }
     if (fake_cs_success && s->stage == NVN_GPU_SH_CS) { cs_loads++; *o = (nvn_gpu_shader)(uintptr_t)7; return (nvn_gpu_rc){NVN_GPU_OK}; }
@@ -1084,9 +1087,15 @@ static void graphics_fact_reuse_test(void) {
     const struct rp_prog *last=p; int before=compiler_calls;
     rp_S.tex[0][3]=77;
     CHECK(!rp_shader_resolve(&q,&p) && p==last && compiler_calls==before,"alias reuse before reset");
+    CHECK(rp_shader_fact_entries()>0,"fixture registered a fact alias before reset (%u entries)",rp_shader_fact_entries());
     rp_shader_reset();
+    // 先查表空：漏清时下一笔解析解引用已释放的程序，是崩是过取决于堆（12-10 #2987 合并后变成 SIGSEGV、读数全无），不能当判据
+    CHECK(rp_shader_fact_entries()==0,"reset clears aliases and dependency index (%u entries left)",rp_shader_fact_entries());
     CHECK(shader_release_count==shader_load_count,"owned shaders released once despite aliases: %d/%d",shader_release_count,shader_load_count);
-    CHECK(!rp_shader_resolve(&q,&p) && compiler_calls==before+1,"reset clears aliases and dependency index before next resolve");
+    // 先直接读两张表的项数：没清空就当场红，且不再取程序（旧别名指向已释放的程序，再取是未定义行为）
+    { uint32_t fc[2]; nvk_shader_test_fact_cache_size(fc);
+      CHECK(!fc[0] && !fc[1],"reset clears aliases and dependency index (left: %u dependency, %u alias)",fc[0],fc[1]);
+      if (!fc[0] && !fc[1]) CHECK(!rp_shader_resolve(&q,&p) && compiler_calls==before+1,"reset clears aliases and dependency index before next resolve"); }
     rp_shader_reset();
     CHECK(shader_release_count==shader_load_count,"second session releases each shader once");
     fixture_depth_zero=fixture_origin_lower_left=0;
@@ -2235,6 +2244,10 @@ static void test_libpack_outputs(const uint8_t keys[3][8]) {
 #endif
 
 static const char *prepare_shape;
+#ifdef S2A_TEST_LP_PREPARED
+int lp_prepared_facts_test(void);
+int lp_prepared_test_equal(const struct rp_prog *seed, const struct rp_prog *clone);
+#endif
 static void test_prepared_fragment(const uint8_t alternate_vs[8]) {
     rp_shader_reset();
     rp_S.bser[2] = 0;
@@ -2266,6 +2279,28 @@ static void test_prepared_fragment(const uint8_t alternate_vs[8]) {
     CHECK(shader_load_count == 2 && compiler_calls == 0 && first->c1[0] &&
           first->c1[0] == second->c1[0] && first->c1[0][0] == 0x31,
           "scalar unused slot reuses stage load and the same immutable C1, loads=%d", shader_load_count);
+#ifdef S2A_TEST_LP_PREPARED
+    const uint32_t float_formats[] = {
+        NVN_FORMAT_R8, NVN_FORMAT_RGBA8SN, NVN_FORMAT_RGBA16F, NVN_FORMAT_RGBA_DXT1,
+        NVN_FORMAT_BPTC_UNORM, NVN_FORMAT_RGBA8_SRGB, NVN_FORMAT_DEPTH16,
+    };
+    const int float_start = shader_load_count;
+    for (unsigned i = 0; i < sizeof float_formats / sizeof float_formats[0]; i++) {
+        sampled_fixture_format = float_formats[i];
+        // BC1, BC7, sRGB and depth produce the same explicit Unknown fact.
+        // A new pool size forces another identity without changing the library key.
+        bind_pools(110 + i);
+        const int before = shader_load_count;
+        CHECK(!rp_shader_resolve(&q, &p) && p && p != second && p->lib_sourced &&
+              !memcmp(p->sh, second->sh, sizeof p->sh) && shader_load_count == before &&
+              lp_prepared_test_equal(second, p),
+              "same Float class reuses loaded program and outputs (NVN format %#x)", float_formats[i]);
+    }
+    printf("prepared Float format changes: %zu, additional stage loads=%d\n",
+           sizeof float_formats / sizeof float_formats[0], shader_load_count - float_start);
+    sampled_fixture_format = 0;
+    bind_pools(100);
+#endif
     CHECK(rp_shader_lib_reject(first) && first->lib_bad && !second->lib_bad,
           "backend rejection affects only its exact identity");
     CHECK(!rp_shader_resolve(&q, &p) && p == second && p->lib_sourced && compiler_calls == 0,
@@ -2276,7 +2311,7 @@ static void test_prepared_fragment(const uint8_t alternate_vs[8]) {
     rp_S.tex[1][7] = 79;
 
     for (unsigned signedness = 0; signedness < 2; signedness++) {
-        sampled_fixture_format = signedness ? NVN_FORMAT_RGBA8I : NVN_FORMAT_RGBA8UI;
+        sampled_fixture_format = signedness ? NVN_FORMAT_R16I : NVN_FORMAT_R8UI;
         const int calls = compiler_calls;
         CHECK(!rp_shader_resolve(&q, &p) && p && !p->lib_sourced && compiler_calls == calls + 1,
               "changed used slot float to %s reruns numeric admission", signedness ? "sint" : "uint");
@@ -3147,7 +3182,18 @@ static int lp_gate_test(void) {
 #ifdef S2A_TEST_FILL_FACTS
 int fill_facts_case(int phase, FILE *bytes, int bench);
 #endif
+#ifdef S2A_TEST_INPUT_SIG
+void shader_input_sig_advance_registry(void) { fake_reg_generation++; }
+#endif
+
 int main(int argc, char **argv) {
+#ifdef S2A_TEST_INPUT_SIG
+    if (argc == 2 && !strcmp(argv[1], "--input-sig")) {
+        extern int shader_input_sig_test(void);
+        fake_reg_changes = 0;
+        return shader_input_sig_test();
+    }
+#endif
 #ifdef S2A_TEST_FILL_FACTS
     if (argc >= 3 && !strcmp(argv[1], "--fill-facts")) {
         FILE *bytes = fopen(argv[2], "wb");
@@ -3181,6 +3227,9 @@ int main(int argc, char **argv) {
         return gs_libpack_test(0, 0);
     }
     if (argc == 2 && !strcmp(argv[1], "--lp-numeric")) return gs_libpack_test(0, 1);
+#ifdef S2A_TEST_LP_PREPARED
+    if (argc == 2 && !strcmp(argv[1], "--lp-prepared-facts")) return lp_prepared_facts_test();
+#endif
     if (argc == 4 && !strcmp(argv[1], "--lp-prepared")) {
         fixture_libpack_prepare = 1;
         output_fixture_path = argv[2];
@@ -3352,6 +3401,24 @@ int main(int argc, char **argv) {
         // 抄进 reason[320]（≤ 319 个字符），信封 {"schema":…,"code":"UNSUPPORTED_PROGRAM","message":"…"} 占 74 个，245 + 74 = 319 正好装下；
         // 再多一个字符 JSON 被截断、compiler_rejected 解析不出来，整条归成 unclassified。恰好 245 个字符的消息必须仍照常归类
         char edge[640], edge_msg[300];
+        // 超长消息（编译器把中间码 / 现场接在后面，整段 JSON 远超 319 个字符）：compile_request.c 按信封重拼、只截消息，code 与消息前缀保住，
+        //   照常归类，不再整条 unclassified（鸿蒙 MateBook 一款大型开放世界游戏：几何阶段折不掉的拒收带 [ir: …]，11 万笔全落成 unclassified）
+        char long_gs[1400], long_fact[1400], long_u[1400];
+        {
+            size_t n = (size_t)snprintf(long_gs, sizeof long_gs, "{\"schema\":\"s2a-direct-error-v1\",\"code\":\"UNSUPPORTED_PROGRAM\",\"message\":\""
+                "geometryShader is not enabled in the profile and the geometry stage cannot be folded: geometry shader reads its outputs [ir:");
+            for (int i = 0; i < 200; i++) n += (size_t)snprintf(long_gs + n, sizeof long_gs - n, " Copy");
+            snprintf(long_gs + n, sizeof long_gs - n, "]\"}");
+            n = (size_t)snprintf(long_fact, sizeof long_fact, "{\"schema\":\"s2a-direct-error-v1\",\"code\":\"MISSING_FACT\",\"message\":\""
+                "QueryTextureFormat has no source (stage=fs,handle=3,cbufSlot=-1,format=Unknown");
+            for (int i = 0; i < 150; i++) n += (size_t)snprintf(long_fact + n, sizeof long_fact - n, ",x%d=1", i);
+            snprintf(long_fact + n, sizeof long_fact - n, ")\"}");
+            // \uXXXX 转义铺满（C# 输出非 ASCII 时这样写）：截断点无论落在哪，都不能把一个 \uXXXX 截成半截
+            n = (size_t)snprintf(long_u, sizeof long_u, "{\"schema\":\"s2a-direct-error-v1\",\"code\":\"UNSUPPORTED_PROGRAM\",\"message\":\"fs: texture handle from cbuf slot 4 is not implemented ");
+            for (int i = 0; i < 160; i++) n += (size_t)snprintf(long_u + n, sizeof long_u - n, "\\u4e2d");
+            snprintf(long_u + n, sizeof long_u - n, "\"}");
+            CHECK(strlen(long_gs) > 1000 && strlen(long_fact) > 1000 && strlen(long_u) > 900, "long error JSONs are far over 319 characters");
+        }
         {
             size_t n = (size_t)snprintf(edge_msg, sizeof edge_msg,
                 "fs: texture handle from cbuf slot 65538 is not implemented (handle=809517146, arrayLength=1, count=1, request=%064d)"
@@ -3375,11 +3442,13 @@ int main(int argc, char **argv) {
             "{\"schema\":\"s2a-direct-error-v1\",\"code\":\"UNSUPPORTED_PROGRAM\",\"message\":\"fs: texture handle from cbuf slot 4 is not implemented (offset outside 64 KiB)"
                 " [kind=texture handle=-2147483648 word=0 word2=0 type=8 count=1 array=1 key=0123456789abcdef0123456789abcdef0123456789abcdef]\"}",
             edge,
+            long_gs, long_fact, long_u,
             "invalid error"};
         const char *reasons[] = {"cbuf_handle_unsupported", "separate_sampler_unsupported",
             "MISSING_FACT.QueryTextureArrayLengthFromBuffer", "MISSING_FACT.QueryTextureFormat",
             "MISSING_FACT.QueryTextureCoordNormalized", "MISSING_FACT.unclassified",
-            "cbuf_handle_unsupported", "cbuf_handle_unsupported", "cbuf_handle_unsupported", "unclassified"};
+            "cbuf_handle_unsupported", "cbuf_handle_unsupported", "cbuf_handle_unsupported",
+            "UNSUPPORTED_PROGRAM", "MISSING_FACT.QueryTextureFormat", "cbuf_handle_unsupported", "unclassified"};
         for (unsigned i = 0; i < sizeof errors / sizeof errors[0]; i++) {
             rp_shader_reset(); nvn_unimpl_reset(); last_stats[0] = last_reason[0] = 0;
             fake_compile_error = errors[i]; bind_pools(524288); compiler_calls = 0;

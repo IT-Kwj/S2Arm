@@ -90,6 +90,32 @@ uint64_t s2a_layout_need(uint32_t as_type, uint64_t sys_resource_size, uint64_t 
 
 // 多款容器选定游戏后按学到的跨度收窗口前的试算判据（svc_mem.c layout_prepare，D-PR33）：收窄后布局算得出（rc 0），且堆区起点到窗口末端
 //   装得下这款要的堆，才收（堆区本身可以伸出窗口，只是承诺；游戏真要堆时按窗口末端判，同 svc_mem.c「本机地址空间装不下」那条）
+// 进程内换局留下的签名代码页（vawin.c s2a_window_session_reset：iOS 27 盖不掉、最大权限 r-x，留给同款重启复用）不能再给别的用途——
+//   压在上面的 TLS/IO / 栈 / 堆页一设读写就 EACCES（12-11 D-3M7C：多程序合集序号 0 的模块段在窗口起点，切到序号 2 后 TLS/IO 区放在窗口起点，
+//   新线程的 TLR 页 mprotect errno=13 abort）。规则一条：留下的代码段只许落在新布局的模块区 [mod_lo, mod_hi) 里（同款重启布局不变、正好复用）；
+//   落在布局 [lo, hi) 其余地方就算冲突。sp[i] = {起, 止}
+int s2a_layout_code_clash(uint64_t lo, uint64_t hi, uint64_t mod_lo, uint64_t mod_hi, const uint64_t (*sp)[2], int n) {
+    for (int i = 0; i < n; i++) {
+        uint64_t a = sp[i][0], e = sp[i][1];
+        if (e <= lo || a >= hi) continue;
+        if (a >= mod_lo && e <= mod_hi) continue;
+        return 1;
+    }
+    return 0;
+}
+// 冲突时换个地方排：窗口 [wb, wb + ws) 里避开留下的代码段，取最大的一块（起点按 GiB 对齐，布局要求）→ *W / *S；没有回 0
+int s2a_layout_code_gap(uint64_t wb, uint64_t ws, const uint64_t (*sp)[2], int n, uint64_t *W, uint64_t *S) {
+    uint64_t s[32][2]; int m = 0;
+    for (int i = 0; i < n && m < 32; i++) if (sp[i][1] > sp[i][0]) { s[m][0] = sp[i][0]; s[m][1] = sp[i][1]; m++; }
+    for (int i = 1; i < m; i++) for (int j = i; j > 0 && s[j][0] < s[j - 1][0]; j--) { uint64_t t0 = s[j][0], t1 = s[j][1]; s[j][0] = s[j - 1][0]; s[j][1] = s[j - 1][1]; s[j - 1][0] = t0; s[j - 1][1] = t1; }
+    uint64_t end = wb + ws, cur = wb, best = 0; *W = *S = 0;
+    for (int i = 0; i <= m; i++) {
+        uint64_t g0 = AGB(cur), g1 = i < m ? (s[i][0] < end ? s[i][0] : end) : end;
+        if (g1 > g0 && g1 - g0 > best) { best = g1 - g0; *W = g0; *S = best; }
+        if (i < m && s[i][1] > cur) cur = s[i][1];
+    }
+    return best > 0;
+}
 int s2a_layout_cap_fits(int rc, uint64_t heap_base, uint64_t win_end, uint64_t heap_want) { return rc == 0 && win_end > heap_base && win_end - heap_base >= heap_want; }
 // 报给游戏的别名区大小（GetInfo AliasSize，#1441）。内部布局不动（别名区仍按标准尺寸、伸出窗口那段照旧走远端兜底），只是告诉游戏小一点：
 //   SDK 给新地址区挑「最高那段空隙的底部」，报多大游戏就往多高爬（上面「别名优先」那段的火炬之光3 读码），报到窗口末，内存就落在窗口里、不再缺页代执行。

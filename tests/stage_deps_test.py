@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# 门禁输入：pack/*.sh
+#   （12-10：扫描范围进键——只认覆盖文件时，被扫的文件改了键不变，列车拿旧红退回）
 """tools/stage_deps.py + tools/stage_deps_hook/sitecustomize.py 单测（10-30 改写阶段缓存键漏输入的根修）。
 临时「仓库」里放一个生成器 gen.py：函数里才导入 helper（延迟导入，同 fps_generic 导 ue_cvar_loc）、helper 读表 table.tsv、列目录 data/、
 写一个输出文件再读回来。在钩子下跑两遍（第二遍走 .pyc，导入不打开 .py），期望（按规则手写，不用被测函数算）：
@@ -108,6 +110,25 @@ class StageDeps(unittest.TestCase):
                            env=dict(os.environ, TMPDIR=str(tmp), S2A_ROOTS=str(roots), S2A_JOB_TMP=str(job), S2A_DEPS_EXTERNAL=''))
         self.assertEqual((r.returncode, r.stdout.strip()), (0, 'BASEKEY'), r.stdout + r.stderr)
 
+    @unittest.skipIf(os.name == 'nt', '用 sh 包一层 -E 解释器模拟随包 Python 不读 PYTHONPATH')
+    def test_key_needs_hook_loadable(self):
+        # #2883：0.7.3 起 Windows 随包 Python（._pth）不读 PYTHONPATH，钩子没装上，清单只剩脚本自身，增量出包沿用旧产物。
+        #   期望按规则手写：阶段里不起任何 Python 进程（追加内容阶段就是这样）——解释器装得上钩子 → 清单末行是「h hook on」、stage_deps_key 原样打 BASEKEY，
+        #   rehash 原样保留标记行；同样的阶段换成不读 PYTHONPATH 的解释器（-E，同 ._pth 效果）→ 清单不带标记、打 BASEKEY~d
+        b = Path(self.t.name); roots = b / 'stage-roots'; roots.mkdir()
+        noenv = b / 'py-noenv'; noenv.write_text(f'#!/bin/sh\nexec "{sys.executable}" -E "$@"\n'); noenv.chmod(0o755)
+        for py, want in ((sys.executable, 'BASEKEY'), (str(noenv), 'BASEKEY~d')):
+            w = roots / f'k@{len(want)}'; w.mkdir()
+            env = dict(os.environ, S2A_ROOTS=str(roots), S2A_DEPS_EXTERNAL='', S2A_PYTHON=py)
+            script = (f'source {ROOT}/pack/stage_keyfiles.sh; stage_deps_on || exit 9; true; '
+                      f'stage_deps_save {w} t BASEKEY {ROOT}/pack/stage_keyfiles.sh > /dev/null || exit 7; '
+                      f'stage_deps_key {w} t BASEKEY {ROOT}/pack/stage_keyfiles.sh')
+            r = subprocess.run(['bash', '-c', script], capture_output=True, text=True, env=env)
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, want), r.stdout + r.stderr)
+            m = (w / '.stage_t.deps').read_text()
+            self.assertEqual(m.endswith('h\thook\ton\n'), want == 'BASEKEY', m)
+            if want == 'BASEKEY': self.assertEqual(self.rehash(m).splitlines()[-1], 'h\thook\ton')
+
     def test_skips_macos_metadata_in_records(self):
         """#812：记录目录在游戏库卷上；exFAT / FAT 上 macOS 把扩展属性存成旁边的 ._<名>（AppleDouble 二进制，头里有 0x09 后跟 NUL），
         还可能有 .DS_Store。期望：collect 只读本机制写的记录，清单只有真实记录里那一行；修前读到 ._ 文件报 ValueError: embedded null character"""
@@ -118,7 +139,7 @@ class StageDeps(unittest.TestCase):
         (raw / '._1-2.tsv').write_bytes(apple_double)   # 真实 exFAT 卷上 xattr -w 后系统生成的头（11-13 本机 hdiutil exFAT 镜像实录）
         (raw / '.DS_Store').write_bytes(b'\x00\x00\x00\x01Bud1\t\x00')
         import hashlib
-        want = [('f', 'R:table.tsv', hashlib.sha256(b'a\t1\n').hexdigest()[:16])]
+        want = [('f', 'R:table.tsv', hashlib.sha256(b'a\t1\n').hexdigest()[:16]), ('h', 'hook', 'on')]   # 有钩子记录（1-2.tsv）→ 末尾带钩子标记
         self.assertEqual(stage_deps.collect(str(raw), str(self.repo), [str(self.excl)]), want)
 
     def test_hook_off_without_env(self):
@@ -210,7 +231,8 @@ class SnapshotListing(unittest.TestCase):
             self.assertEqual(got[('d', 'R:.')], want)
             self.assertEqual(got[('f', 'R:b.txt')], hashlib.sha256(b'b').hexdigest()[:16])
             self.assertEqual(got[('f', 'R:build/missing.bin')], '缺')
-            self.assertEqual(len(got), 3)
+            self.assertEqual(got[('h', 'hook')], 'on')   # 记录目录里有钩子记录（1-1.tsv）→ 带钩子标记（#2883）
+            self.assertEqual(len(got), 4)
 
 
 if __name__ == '__main__':

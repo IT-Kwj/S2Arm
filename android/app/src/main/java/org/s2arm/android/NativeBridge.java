@@ -227,10 +227,11 @@ final class NativeBridge {
     static native void setDisplayRotation(int rotation);
     /**
      * Player 1's physical controller (native/phone_feedback.c, PadFeedback): whether its motor rumbles (it has one
-     * and controller rumble is on), its USB vendor id (picks the sensor axis convention), whether it has six-axis
-     * sensors, and whether this is a different controller than last time. Main thread; repeatable.
+     * and controller rumble is on), whether it has a motor at all (the phone motor takes over when it has none),
+     * its USB vendor id (picks the sensor axis convention), whether it has six-axis sensors, and whether this is a
+     * different controller than last time. Main thread; repeatable.
      */
-    static native void configurePadFeedback(boolean rumble, int vendorId, boolean motion, boolean changed);
+    static native void configurePadFeedback(boolean rumble, boolean hasMotor, int vendorId, boolean motion, boolean changed);
     /** One controller sensor event as Android reports it (gyro: rad/s, else accelerometer m/s²). Sensor thread. */
     static native void padSensor(boolean gyro, float x, float y, float z);
     /** Maps each rewritten module in an installed game's modules/ (load check; nothing runs). Any thread. */

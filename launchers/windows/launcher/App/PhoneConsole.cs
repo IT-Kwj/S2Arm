@@ -20,6 +20,7 @@ public sealed partial class EnvironmentWindow
     private string? consoleDevice;
     private readonly HashSet<string> consoleSelection = new(StringComparer.OrdinalIgnoreCase);
     private HashSet<string> consoleSeeded = new(StringComparer.OrdinalIgnoreCase);
+    private string? consoleLocalNote;             // 上一次「更新所选」设备没连上、只在电脑上更新好的那句黄字（#2875）；null = 没有
     private FrontJob? consoleJob;                 // 「更新所选」那一单（作业 pushSelected）；null = 没在更新
     private int consoleDone, consoleTotal;        // 这一轮推完几款 / 共几款（作业 progress 事件 done / total）
     private string? consolePushing;               // 正在推的那款（progress 事件 current）
@@ -104,7 +105,7 @@ public sealed partial class EnvironmentWindow
     private async Task PushSelectedAsync(IReadOnlyList<string> order, string device, bool resume = false)
     {
         if (QueuePhone(null, () => PushSelectedAsync(order, device, resume))) return;   // 手机上有作业在跑 → 排队
-        var front = BeginJob(JobKind.Phone); consoleJob = front; consoleDone = 0; consoleTotal = order.Count; consolePushing = null; consolePushChoice = null; consolePushFailed = null;
+        var front = BeginJob(JobKind.Phone); consoleJob = front; consoleDone = 0; consoleTotal = order.Count; consolePushing = null; consolePushChoice = null; consolePushFailed = null; consoleLocalNote = null;
         var state = "running";
         Render();
         try
@@ -124,6 +125,7 @@ public sealed partial class EnvironmentWindow
                 Render();
             }), front.Token, front.Next());
             state = job.Report.State;
+            consoleLocalNote = job.Report.Succeeded ? PhoneOverview.OfflineLocalLine(job.Report.Diagnostics) : null;
             if (!job.Report.Succeeded && PhoneOverview.ChoiceFacts(job.Report.Diagnostics) is { } choice)
                 consolePushChoice = new PushChoice(choice.Device, choice.Candidates, job.Report.Message, () => PushSelectedAsync(order, device, resume));
             else if (state is "failed" or "interrupted" or "invalid")
@@ -578,10 +580,11 @@ public sealed partial class EnvironmentWindow
             foreach (var a in actions.Where(a => a is PhoneOverview.Act.UpdateSelected or PhoneOverview.Act.PushS2arm or PhoneOverview.Act.ExportS2arm))
             {
                 var push = a != PhoneOverview.Act.ExportS2arm;
-                var enabled = consoleSelection.Count > 0 && !(push && offline);
-                run.Children.Add(ConsoleButton(a, phone.Device, enabled, primary: push));
+                run.Children.Add(ConsoleButton(a, phone.Device, PhoneOverview.SelectionEnabled(a, consoleSelection.Count, offline), primary: push));
             }
             if (offline) run.Children.Add(Offline());
+            if (consoleLocalNote is { Length: > 0 } note)
+                run.Children.Add(new TextBlock { Text = B(note), Foreground = Brush.Parse("#FF9F0A"), FontSize = 12, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap, MaxWidth = 520 });
         }
         else
         {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# 门禁手动：要传参数：--archive 按 codecs/build.sh 固定 SHA 预置的 libavc 源码包（门禁不联网），见 android/tests/gate_not_default.tsv
+# 门禁间接：tests/avc_codec_test.sh 普通档与 --sanitize-shim 档各跑一遍（非 ARM64 宿主经 S2A_ARM64_ROOT chroot）
 """Offline real libavc/shim tests. Source acquisition is a separate explicit build."""
 import argparse
 import importlib.util

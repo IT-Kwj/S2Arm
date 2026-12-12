@@ -73,5 +73,33 @@ class SmokeTest(unittest.TestCase):
                 bundle.smoke(self.runtime)
 
 
+class ModulePathsTest(unittest.TestCase):
+    """#2883 D-NDWM：._pth 下解释器不读 PYTHONPATH，引擎挂在 PYTHONPATH 上的启动钩子（依赖记账、长路径 winlong）在随包 Python 子进程里没加载。
+    生成的 .pth 要把 PYTHONPATH 里位于引擎目录下的条目按原顺序插到脚本目录之后、引擎根之前，引擎外的不认（D-JSCG）。
+    期望按规则手写：-E -S 起解释器（不读环境、不跑 site，模拟 ._pth 隔离），再 site.addsitedir 执行生成的 .pth、import sitecustomize。
+    反证：module_paths 换回只插引擎根和脚本目录的旧 .pth 时，钩子目录不在 sys.path、执行到的不是钩子的 sitecustomize（本用例红）"""
+
+    def test_engine_hooks_from_pythonpath(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t).resolve(); py = t / "python"; py.mkdir(); (py / "python312.zip").write_bytes(b"")
+            site = bundle.module_paths(py)
+            self.assertEqual((py / "python312._pth").read_text(encoding="ascii"), "python312.zip\n.\nLib\\site-packages\nimport site\n")
+            eng, other = t / "Engine", t / "Other"
+            hook, orch = eng / "tools/stage_deps_hook", eng / "pack/orch/site"
+            for d, mark in ((hook, "hook"), (orch, "orch"), (other, "other")):
+                d.mkdir(parents=True); (d / "sitecustomize.py").write_text(f"import sys; sys._s2a_site = {mark!r}\n", encoding="utf-8")
+            code = ("import site, sys; site.addsitedir(sys.argv[1])\ntry: import sitecustomize\nexcept ImportError: pass\n"
+                    "print(repr([sys.path[:4], getattr(sys, '_s2a_site', None)]))")
+            env = dict(os.environ, S2A_ENGINE=str(eng), PYTHONPATH=os.pathsep.join(map(str, (hook, other, orch))))
+            out = subprocess.run([sys.executable, "-E", "-S", "-c", code, str(site)], env=env, capture_output=True, text=True, check=True).stdout
+            path, mark = eval(out)
+            self.assertEqual(path, ["", str(hook), str(orch), str(eng)])   # -c → ''；引擎内两条按 PYTHONPATH 原顺序；Other 不在
+            self.assertNotIn(str(other), out)
+            self.assertEqual(mark, "hook")   # 依赖记账钩子排最前（它再接续 pack/orch/site）
+            env.pop("S2A_ENGINE")   # 没设引擎目录：PYTHONPATH 一条都不认
+            out = subprocess.run([sys.executable, "-E", "-S", "-c", code, str(site)], env=env, capture_output=True, text=True, check=True).stdout
+            self.assertEqual(eval(out)[0][:1], [""]); self.assertNotIn(str(hook), out); self.assertNotIn(str(orch), out)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -20,6 +20,7 @@
 #include "s2a_dguard.h"
 #include "s2a_ui_text.h"   // GPU 卡住暂停页文案（S2A_GPU_STUCK_*，与 macos/front_mac.m 同一套）
 #include "s2a_direct_prompt.h"   // 「切换游戏」确认框文案（规格 prompts，S2APICK）
+#include "ask_pick.h"         // 开局前提示页两颗按钮只认第一次点
 #include "s2a_selfcheck_page.h"   // 起局自检提示页文案：C 层（selfcheck.c）递中文原宏，这里按 App 语言换成 <宏>_EN（host_text）
 void s2a_loadpage_attach(UIView *root); void s2a_loadpage_front(void);   // loadpage.m：首次加载页 / 简短启动画面
 #import <Metal/Metal.h>   // NSProcessPerformanceProfileSustained 定义在 Metal 的 MTLDeviceCertification.h（心跳打持续执行档用）
@@ -389,25 +390,37 @@ void s2a_ios_show_notice(const char *symbol, const char *title, const char *body
 }
 // 带「继续」按钮的提示页，调用线程等玩家点（v0.3.1：起局自检只差内存上限时「仍要启动」）。只在宿主工作线程上用（游戏库已在主线程跑 UIKit）：
 //   主线程上等就把界面卡死了，返回 0（调用方照旧只给提示）。玩家点了 → 收起提示页、返回 1；不点就一直停在提示页（同原先）
-int s2a_ios_ask_continue(const char *symbol, const char *title, const char *body, const char *go) {
+//   back 非空：多一个「返回」（12-10 维护者：开局前「内存 / 地址不够」提示不拦，但要给玩家退路）——点了同「切换游戏」收尾退出、下次打开回到游戏库，本线程不再返回
+static int ask_continue(const char *symbol, const char *title, const char *body, const char *go, const char *back) {
     if (NSThread.isMainThread) return 0;
     title = host_text(title); body = host_text(body); go = host_text(go);
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     NSString *sy = @(symbol), *t = @(title), *b = @(body ?: ""), *label = @(go), *key = [NSString stringWithFormat:@"%@\n\n%@", t, b];
+    NSString *backLabel = back ? @(back) : nil, *noteTitle = t;
     NSArray *n = @[sy, t, b, @(-1.0f), @"", @YES];
+    __block int picked = 0;   // 两颗按钮只认第一次点（ios/ask_pick.h）：点了「返回」后「仍然试试」再被点到也不放宿主线程
     dispatch_async(dispatch_get_main_queue(), ^{ after_diag_prompt(^{
         g_msg = key; g_note = n; g_note_alt = nil; [g_help removeFromSuperview]; g_help = nil; g_help_args = nil;
-        g_note_go = @[label, ^{ g_note_go = nil; g_note = nil; g_msg = nil; note_drop(); dispatch_semaphore_signal(done); }];
+        g_note_go = @[label, ^{ if (!s2a_ask_pick(&picked, S2A_ASK_GO)) { LOG("开局前提示：已选过，这次「%s」忽略", label.UTF8String); return; }
+            g_note_go = nil; g_note_alt = nil; g_note = nil; g_msg = nil; note_drop(); dispatch_semaphore_signal(done); }];
+        if (backLabel) g_note_alt = @[backLabel, ^{
+            if (!s2a_ask_pick(&picked, S2A_ASK_BACK)) { LOG("开局前提示：已选过，这次「返回」忽略"); return; }
+            g_note_go = nil; g_note_alt = nil; g_note = nil; g_msg = nil; note_drop();   // 先收掉整页：不留「仍然试试」可点（点了会放宿主线程接着装模块、与收局并跑）
+            LOG("开局前提示「%s」：玩家点了返回，收尾退出（多款容器下次打开回到游戏库；单款 App 退回主屏）", noteTitle.UTF8String);
+            void s2a_host_shutdown(const char *why);
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ s2a_host_shutdown("开局前提示，玩家选返回"); });
+        }];
         note_build();
     }); });
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
     return 1;
 }
-// 同上，文案按 S2ArmHost.strings 的键取（五语）：<键>.title / <键>.body + host.startAnyway。C 层只认得键名（svc_mem.c 地址空间不够这款，11-20）
+int s2a_ios_ask_continue(const char *symbol, const char *title, const char *body, const char *go) { return ask_continue(symbol, title, body, go, NULL); }
+// 同上，文案按 S2ArmHost.strings 的键取（五语）：<键>.title / <键>.body +「仍然试试 / 返回」。C 层只认得键名（svc_mem.c 地址空间不够这款，11-20）
 int s2a_ios_ask_continue_l10n(const char *key) {
     if (!key) return 0;
     if ([@(key) isEqualToString:@"addrshort"])
-        return s2a_ios_ask_continue("exclamationmark.triangle.fill", S2AL(@"addrshort.title").UTF8String, S2AL_TV(@"addrshort.body").UTF8String, S2AL(@"host.startAnyway").UTF8String);
+        return ask_continue("exclamationmark.triangle.fill", S2AL(@"addrshort.title").UTF8String, S2AL_TV(@"addrshort.body").UTF8String, S2AL(@"host.tryAnyway").UTF8String, S2AL(@"host.back").UTF8String);
     return 0;
 }
 // 老入口（停帧看门 ap_host.c 经 dlsym 调）：第一段当标题、其余当正文
@@ -603,11 +616,15 @@ void s2a_ios_game_data_lost(const char *why) {
 // 初启失败页的原因句（12-02 起改走字符串表 initFail.*，六种界面语言；原先 C 层递中文原宏、只有中英两份）：按 C 层给的码 id 取句。
 //   码 id → 键的归类登记在 launchers/shared/experience.v1.json init_fail_page.codes，check_experience.py 核这里每个码 id 与键都在。
 //   地址空间不够那两类带两个数（have = 这次给了多少、need = 这款要多少，MB）：两个都有就用带数字的句子（「只有 X MB、这款要 Y MB」），否则用不带数字的
+// 弱链接[lab]：s2a_iml_third_party（ios/iml_text.m；输入工作台不编它，取不到按通用措辞）
+int s2a_iml_third_party(void) __attribute__((weak_import));   // ios/iml_text.m：第三方 / 通配描述文件重签（描述文件 App ID 与包名不符）→ .thirdParty 措辞（输入工作台工程没链它：照旧通用措辞）
 static NSString *init_fail_reason(NSString *cid, unsigned long long need_mb, unsigned long long have_mb) {
     NSString *have = [NSString stringWithFormat:@"%llu", have_mb], *need = [NSString stringWithFormat:@"%llu", need_mb];
     BOOL nums = need_mb && have_mb;
-    if ([cid isEqualToString:@"device_address_space_iml"])
-        return nums ? [NSString stringWithFormat:S2AL(@"initFail.reason.deviceIml.numbers"), have, need] : S2AL(@"initFail.reason.deviceIml");
+    if ([cid isEqualToString:@"device_address_space_iml"]) {
+        if (!s2a_iml_third_party || !s2a_iml_third_party()) return nums ? [NSString stringWithFormat:S2AL(@"initFail.reason.deviceIml.numbers"), have, need] : S2AL(@"initFail.reason.deviceIml");
+        return nums ? [NSString stringWithFormat:S2AL(@"initFail.reason.deviceIml.numbers.thirdParty"), have, need] : S2AL(@"initFail.reason.deviceIml.thirdParty");   // 第三方 / 通配描述文件重签：首句直接点名
+    }
     if ([cid isEqualToString:@"device_address_space"])
         return nums ? [NSString stringWithFormat:S2AL_TV(@"initFail.reason.device.numbers"), have, need] : S2AL_TV(@"initFail.reason.device");
     if ([cid isEqualToString:@"session_ctrl"]) return S2AL(@"initFail.reason.runtime");
@@ -679,7 +696,7 @@ void s2a_dprompt_notice(NSString *title, NSString *body, double delay, double se
 static NSString *gb_text(uint64_t mb) { double g = round(mb / 102.4) / 10; return g == floor(g) ? [NSString stringWithFormat:@"%.0f", g] : [NSString stringWithFormat:@"%.1f", g]; }
 int s2a_ios_low_ram_ask(uint64_t need_mb, uint64_t phys_mb) {
     NSString *body = [NSString stringWithFormat:S2AL(@"app.lowRam.body"), gb_text(need_mb), gb_text(phys_mb)];
-    return s2a_ios_ask_continue("memorychip", S2AL(@"app.lowRam.title").UTF8String, body.UTF8String, S2AL(@"host.startAnyway").UTF8String);
+    return ask_continue("memorychip", S2AL(@"app.lowRam.title").UTF8String, body.UTF8String, S2AL(@"host.tryAnyway").UTF8String, S2AL(@"host.back").UTF8String);
 }
 //   压回时带「再试 60 帧」按钮（#1688）：点了梯子回 60 帧档（s2a_ql_retry60）；下一局本来就从 60 帧起
 void s2a_dprompt_ask(NSString *title, NSString *body, NSString *accept, NSString *decline, double delay, double seconds, void (^cb)(BOOL));   // dprompt.m
@@ -726,7 +743,7 @@ void s2a_ios_qprompt(int kind, int secs) {   // 文案 维护者 11-02 定：「
     });
 }
 // 资源导入期间不让系统自动锁屏（锁屏后 App 被挂起、解包停住）；任意线程可调
-// 保持亮屏按原因记（#1199）：1 = 游戏库后台解开资源包，2 = 游戏画面在前台。任一原因在就不自动锁屏，都没了才交还系统。
+// 保持亮屏按原因记（#1199）：1 = 游戏库后台解开资源包，2 = 游戏画面在前台，4 = 手机出包在跑（12-11，onphone_pack_ui.m）。任一原因在就不自动锁屏，都没了才交还系统。
 //   原先只有解包一个原因、开关直接写，玩的时候没人开（过场 / 接外接屏时 iPhone 照样自动锁）；两个原因各管各的，解包结束不会把游戏中的亮屏关掉。
 //   App 退到后台时系统本来就不因它亮着；切回游戏它还在、接着生效。主机和原生手游的做法，不另设开关
 static int g_awake_mask;
@@ -737,6 +754,7 @@ static void s2a_ios_awake_set(int bit, int on) {
     });
 }
 void s2a_ios_keep_awake(int on) { s2a_ios_awake_set(1, on); }
+void s2a_ios_pack_awake(int on) { s2a_ios_awake_set(4, on); }   // 手机出包在跑（不管出包页开没开）
 // 根控制器共用方向 / 铰链 / 分屏区域；游戏层、触点、宽屏都读 play_layout 的同一份区域（屏幕比例与外接屏比例见 ios/play_layout.m screen_ratio）。
 id s2a_ios_ext_register(UIViewController *vc);   // extdisplay.m：登记外接屏场景配件（iOS 27 起系统靠它才给外接屏场景）
 @interface S2AGameVC : S2APlayViewController
@@ -1012,6 +1030,20 @@ static void brightness_hold(UIScreen *scr, double b) {
                                                 usingBlock:^(NSNotification *n) { (void)n; brightness_check(scr); }];
 }
 #endif
+// 起局套亮度（#1369）：玩家设置里的「画面亮度」由 settings.m 在起游戏时（host_run → s2a_ios_load_graphics_settings）才导出成 S2A_BRIGHTNESS，
+//   而建场景（scene:willConnectToSession）读它在那之前——玩家设置从来没在起局生效，只有启动环境直接带它（能耗测试）的才生效。
+//   导出之后由 host_run 调这里，在主线程设亮度并开保持；建场景时已按启动环境设过（g_bright_target ≥ 0）就不再设一遍
+void s2a_ios_brightness_start(void) {
+#if !TARGET_OS_TV
+    const char *e = getenv("S2A_BRIGHTNESS"); double b = e && *e ? atof(e) : -1;
+    if (!(b >= 0 && b <= 1)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_bright_target >= 0) return;
+        UIScreen *scr = UIScreen.mainScreen;
+        scr.brightness = b; LOG("屏幕亮度设为 %.2f（S2A_BRIGHTNESS，起局）", b); brightness_hold(scr, b); g_brightness = scr.brightness;
+    });
+#endif
+}
 // 收局 / 心跳都打：「亮度保持：设定 0.50，实际最小 0.50 最大 0.50，重设 N 次」（没设 S2A_BRIGHTNESS 不打）
 void s2a_brightness_hold_log(void) {
     if (g_bright_target < 0) return;
@@ -1212,9 +1244,20 @@ int s2a_shell_game_sign_state(const char *gid) {
     g_sign_cache[@(gid)] = @[@(mt), @(g_cert_gen), @(rj != nil), @(st)];
     return st;
 }
+// 出包末尾预建开局管线（ios/onphone_pack.m stage_prebuild）把本进程绑定到那一款：图形层已按它建了设备、读了映射表、开了归档（一进程一款，
+//   同开局之后）。只在还没开过局、没绑过别款时绑上（回 0）；同一款再绑也回 0。出包线程调，主线程读：先写号再置标记
+static char g_bound_gid[17]; static _Atomic int g_bound;
+int s2a_app_bind_game(const char *gid) {
+    if (atomic_load(&g_game_picked)) return 1;
+    if (atomic_load(&g_bound)) return strcmp(g_bound_gid, gid) ? 1 : 0;
+    snprintf(g_bound_gid, sizeof g_bound_gid, "%s", gid); atomic_store(&g_bound, 1);
+    LOG("游戏库：本进程已为 %s 预建开局管线，同一进程只开这一款", gid);
+    return 0;
+}
 static void library_play_go(const char *gid, S2ASceneDelegate *sd) {
-    if (atomic_load(&g_game_picked)) {
-        LOG("游戏库：同一进程第二次 Play %s，拒绝（一进程一款）", gid);
+    if (atomic_load(&g_game_picked) || (atomic_load(&g_bound) && strcmp(g_bound_gid, gid))) {
+        if (atomic_load(&g_game_picked)) LOG("游戏库：同一进程第二次 Play %s，拒绝（一进程一款）", gid);
+        else LOG("游戏库：本进程已为 %s 预建开局管线，Play %s 拒绝（一进程一款）", g_bound_gid, gid);
         top_alert(sd.window, S2AL(@"app.library.reopen.title"), S2AL(@"app.library.reopen.message")); return;
     }
 #if !TARGET_OS_TV
@@ -1284,7 +1327,15 @@ static void cloud_seed_prefetch(void) {
     }
     LOG("云端管线种子：游戏库出现，%d 款按需补取（已有的按 ETag 比对，没变不重取）", n);
 }
-void s2a_shell_library_appeared(void) { static int once; if (!once++) { BOOT_MARK("游戏库界面可操作"); test_picker(); cloud_seed_prefetch(); } }
+void s2a_shell_library_appeared(void) {
+    static int once; if (once++) return;
+    BOOT_MARK("游戏库界面可操作"); test_picker(); cloud_seed_prefetch();
+#if !TARGET_OS_TV
+    void s2a_pipelines_bg_kick(const char *); s2a_pipelines_bg_kick(NULL);   // ios/onphone_pack.m：上次没编完的装完后台基础管线接着编（被杀 / 玩着退出不丢进度）
+    void s2a_onphone_pack_offer_resume(void); s2a_onphone_pack_offer_resume();   // 上次出包没做完（被杀 / 失败）：弹出包页等玩家继续或放弃
+    void s2a_onphone_pack_test_action(void); s2a_onphone_pack_test_action();   // 验收用测试开关 S2A_ONPHONE_ACTION（不设时什么都不做）
+#endif
+}
 int s2a_game_install_state(const char *proc_docs, const char *gid);   // pack_apply.c
 int s2a_shell_game_install_state(const char *gid) {
 #if !TARGET_OS_TV

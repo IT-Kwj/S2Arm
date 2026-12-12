@@ -30,7 +30,8 @@ static int deswizzle_open(void) {
     VkComputePipelineCreateInfo pi = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT,
                    .module = g_deswizzle.module, .pName = "main" }, .layout = g_deswizzle.layout };
-    if (vkCreateComputePipelines(g.d, VK_NULL_HANDLE, 1, &pi, NULL, &g_deswizzle.pipe) != VK_SUCCESS) goto bad;
+    if (plc_create_aux_compute(&pi, &g_deswizzle.pipe) != VK_SUCCESS) goto bad;
+    g_deswizzle.bc_upload = nvn_plat_flag("nvk_bc_gpu_desw", 1) != 0;
     return 1;
 bad:
     deswizzle_close(); return 0;
@@ -58,6 +59,37 @@ static nvn_gpu_rc deswizzle_fallback(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex
     free(linear);
     return rc != NVN_GPU_OK ? dwz_fail(rc, "解排回退失败") : (nvn_gpu_rc){ .code = NVN_GPU_OK };
 }
+struct bc_deswizzle_layout {
+    VkOffset3D off;
+    VkExtent3D extent;
+    uint64_t shadow_offset, shadow_total;
+};
+
+static int bc_deswizzle_layout(struct nvn_gpu_tex_s *t, uint32_t level, uint32_t layer,
+                              uint32_t row, uint32_t rows, uint32_t slices, uint64_t linear,
+                              struct bc_deswizzle_layout *bc) {
+    if (!g_deswizzle.bc_upload || t->samples != 1 || slices != 1 || t->layers != 1 || layer ||
+        t->target != NVN_TEXTURE_TARGET_2D || t->original_desc.target != NVN_TEXTURE_TARGET_2D ||
+        (t->original_desc.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_SPARSE)))
+        return 0;
+    switch (t->nvn_format) {
+    case NVN_FORMAT_RGB_DXT1:
+    case NVN_FORMAT_RGBA_DXT1:
+    case NVN_FORMAT_RGB_DXT1_SRGB:
+    case NVN_FORMAT_RGBA_DXT1_SRGB:
+        return 0;
+    }
+    if (bc1_astc_image(t)) return 0;
+
+    int bb;
+    uint64_t bw, bh, stride, shadow_row, shadow_slice;
+    uint32_t shadow_slices;
+    return bc_src_check(NULL, t, level, layer, NULL, row, linear, &bc->off, &bc->extent, &bb, &bw, &bh, &stride) &&
+           bc->extent.depth == 1 && bw * (uint32_t)bb == row && bh == rows && stride == linear &&
+           bc_shadow_layout(t, (uint32_t)bb, level, &bc->shadow_offset, &shadow_row, &shadow_slice, &shadow_slices, &bc->shadow_total) &&
+           shadow_row == row && shadow_slice == linear && shadow_slices == 1;
+}
+
 nvn_gpu_rc nvn_gpu_tex_upload_blocklinear(nvn_gpu_cmd ch, nvn_gpu_tex th, uint32_t level, uint32_t layer, const nvn_texlayout *L,
                                           const void *src, uint64_t bytes) {
     struct nvn_gpu_cmd_s *c = ch; struct nvn_gpu_tex_s *t = th;
@@ -87,9 +119,12 @@ nvn_gpu_rc nvn_gpu_tex_upload_blocklinear(nvn_gpu_cmd ch, nvn_gpu_tex th, uint32
     uint64_t groups = ((linear + 3u) / 4u + 63u) / 64u;
     uint32_t gobs = nvn_tex_level_gobs(&t->original_desc, level);
     if (gobs < ((uint64_t)row + 63u) / 64u) gobs = (row + 63u) / 64u;
+    struct bc_deswizzle_layout bc;
     const char *why = NULL; unsigned fallback = 0;
     if (!g_deswizzle.pipe) { fallback = 0; why = "pipeline_unavailable"; }
-    else if (t->bc_decoded) { fallback = 1; why = "bc_decode"; }
+    else if (t->bc_decoded && !bc_deswizzle_layout(t, level, layer, row, rows, slices, linear, &bc)) {
+        fallback = 1; why = "bc_decode";
+    }
     else if (nvn_fmt_expand_target(t->nvn_format, NULL, NULL)) { fallback = 2; why = "format_expand"; }
     else if (nvn_vk_format_substituted(t->nvn_format) || t->aspect != VK_IMAGE_ASPECT_COLOR_BIT) { fallback = 3; why = "depth_stencil"; }
     else if (!raw || h > 15 || d > 15 || h + d > 22 || !gobs || !linear || linear > UINT32_MAX - 3u ||
@@ -116,6 +151,13 @@ nvn_gpu_rc nvn_gpu_tex_upload_blocklinear(nvn_gpu_cmd ch, nvn_gpu_tex th, uint32
     if (src_padded > raw) memset(input.cpu + raw, 0, (size_t)(src_padded - raw));
     VkDescriptorSet set;
     if (!alloc_sets(c, &g_deswizzle.dsl, 1, &set, NULL, 0, 0)) return dwz_fail(NVN_GPU_E_OOM, "GPU 解排描述符集分配失败");
+    if (t->bc_decoded) {
+        if (c->wb_active) xfer_batch_flush(c);
+        if (c->tb_active) tex_batch_flush(c);
+        cmd_ref(c, t, REF_TEX);
+        if (!rc_is(c->sticky, NVN_GPU_OK) || !bc_decoder_ready(c) || !bc_shadow_ensure(c, t, bc.shadow_total))
+            return c->sticky;
+    }
     VkDescriptorBufferInfo bi[2] = { { input.buf->buffer, input.off, src_padded }, { output.buf->buffer, output.off, padded } };
     VkWriteDescriptorSet wr[2] = {
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[0] },
@@ -127,7 +169,7 @@ nvn_gpu_rc nvn_gpu_tex_upload_blocklinear(nvn_gpu_cmd ch, nvn_gpu_tex th, uint32
         .buffer = input.buf->buffer, .offset = input.off, .size = src_padded };
     vkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 1, &barrier, 0, NULL);
     if (reuse) {
-        // 上一笔在本段内先解排再拷到图像。重用同一段缓冲前，等待两处都结束。
+        // 重写暂存前，等待上一笔计算写和所有传输读（BC 的压缩影子、解码输入图）。
         VkBufferMemoryBarrier reuse_barrier = barrier;
         reuse_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
         reuse_barrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -146,8 +188,14 @@ nvn_gpu_rc nvn_gpu_tex_upload_blocklinear(nvn_gpu_cmd ch, nvn_gpu_tex th, uint32
     barrier.buffer = output.buf->buffer; barrier.offset = output.off; barrier.size = padded;
     vkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &barrier, 0, NULL);
     es_reset(c); c->desc_layout = VK_NULL_HANDLE; c->desc_dirty = 0xfu;
-    NVNcopyRegion region = {0, 0, 0, (int)(t->w >> level ? t->w >> level : 1), (int)(t->h >> level ? t->h >> level : 1), (int)slices};
-    copy_buf_tex_impl(c, output.buf, output.off, row, linear, t, level, layer, &region, COPY_FACE_DEFAULT, COPY_SRC_DESWIZZLE);
+    if (t->bc_decoded) {
+        // 两处传输直接读本段 GPU 写出的紧排块，共用已有的压缩回读与解码路径。
+        bc_record_slice(c, t, output.buf->buffer, output.off, rows, row,
+                        bc.shadow_offset, row, level, layer, bc.off, bc.extent, 0);
+    } else {
+        NVNcopyRegion region = {0, 0, 0, (int)(t->w >> level ? t->w >> level : 1), (int)(t->h >> level ? t->h >> level : 1), (int)slices};
+        copy_buf_tex_impl(c, output.buf, output.off, row, linear, t, level, layer, &region, COPY_FACE_DEFAULT, COPY_SRC_DESWIZZLE);
+    }
     if (rc_is(c->sticky, NVN_GPU_OK)) { __atomic_add_fetch(&g_deswizzle_count, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&g_deswizzle_bytes, raw, __ATOMIC_RELAXED); }
     return c->sticky;
 }

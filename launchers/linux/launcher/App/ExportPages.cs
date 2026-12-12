@@ -980,7 +980,7 @@ public sealed partial class EnvironmentWindow
     {
         // Linux 的离线着色器靠 Darling + Apple Metal Toolchain；没装好时包照样能出、能玩，
         // 只是首局遇到的画面现编、前几分钟会卡。讲清后果让玩家选，不替玩家拒绝（玩家操作原则）。
-        if (OperatingSystem.IsLinux() && !shadersAcknowledged && report?.Ready != true)
+        if (NeedsShaderConfirm)
         {
             _ = AskPackWithoutShadersAsync(game, spaceOverride);
             return;
@@ -988,13 +988,20 @@ public sealed partial class EnvironmentWindow
         StartPackNow(game, spaceOverride);
     }
 
+    /// <summary>Linux 缺离线着色器、还没确认过：要先弹确认页（单款出包、批量出包同一口径）</summary>
+    private bool NeedsShaderConfirm => OperatingSystem.IsLinux() && !shadersAcknowledged && report?.Ready != true;
+
     /// <summary>Linux 缺离线着色器时出包前的确认页：「先去安装」回设置页，「仍然出包」照常出。</summary>
-    private async Task AskPackWithoutShadersAsync(LibraryGame game, bool spaceOverride)
+    private Task AskPackWithoutShadersAsync(LibraryGame game, bool spaceOverride) =>
+        AskWithoutShadersAsync(game.Name, () => StartPackNow(game, spaceOverride));
+
+    /// <summary>确认页本体：subtitle = 这款名字 / 批量的款数；选「仍然出包」记下确认（之后的出包请求带 withoutShaders）再接着出</summary>
+    private async Task AskWithoutShadersAsync(string subtitle, Action proceed)
     {
         var dialog = NewDialog(L("没有离线着色器", "No offline shaders"), 520);
         var body = new StackPanel { Spacing = 14, Margin = new Thickness(28) };
         body.Children.Add(Label(L("没有离线着色器", "No offline shaders"), 20));
-        body.Children.Add(Muted(game.Name, 13));
+        body.Children.Add(Muted(subtitle, 13));
         body.Children.Add(new TextBlock
         {
             Text = L("这台电脑还没装好 Darling 或 Apple Metal Toolchain。包能照常出、也能玩，但首局遇到的画面要在设备上当场编着色器，前几分钟会卡。现在装上，之后出的包就不卡。",
@@ -1003,7 +1010,7 @@ public sealed partial class EnvironmentWindow
         });
         var buttons = new WrapPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
         buttons.Children.Add(DialogButton(L("先去安装", "Install first"), true, () => { dialog.Close(); Navigate("settings"); _ = CheckAsync(); Render(); }));
-        var anyway = DialogButton(L("仍然出包", "Pack anyway"), false, () => { shadersAcknowledged = true; dialog.Close(); StartPackNow(game, spaceOverride); });
+        var anyway = DialogButton(L("仍然出包", "Pack anyway"), false, () => { shadersAcknowledged = true; dialog.Close(); proceed(); });
         AutomationId(anyway, "export.pack_anyway");
         buttons.Children.Add(anyway);
         body.Children.Add(buttons);
@@ -1076,7 +1083,7 @@ public sealed partial class EnvironmentWindow
         if (exportIos || forExport is not null) platforms.Add("iphone");
         if (exportTv && forExport is null) platforms.Add("appletv");
         if (exportAndroid && androidEnabled && forExport is null) platforms.Add("android");
-        var plan = ExportStream.InlinePlan(game.Id, game.Name, platforms, packLocation, spaceOverride);
+        var plan = ExportStream.InlinePlan(game.Id, game.Name, platforms, packLocation, spaceOverride, shadersAcknowledged);
         if (platforms.Contains("android") && AndroidPhone is { } serial) plan["androidSerial"] = serial;   // 出好接着装到这台安卓手机（export_plan → installSerial）
         if (SGradeOff().Contains(game.Id)) plan["sgrade"] = false;   // 出包页取消「S 级优化（Beta）」：这次不带社区补丁与金手指（pack/jobs/patches.py prepare）
         return RunExportAsync(plan, batch: false, mode: forExport is { Devices.Count: 0 } ? "export" : null);   // 出完导出到文件夹：步骤名照自签路写
@@ -1116,6 +1123,7 @@ public sealed partial class EnvironmentWindow
             {
                 // 收尾第一件事撤作业登记（EndJob 的约定）：下面读结局时再出什么异常，按钮也不会一直灰到重开启动器（#2191）
                 EndJob(front); if (packJob == front) packJob = null;
+                if (!batch) { exportStartSignal?.TrySetResult(false); exportStartSignal = null; }   // 一条事件都没发就收尾 = 没起来（控制口 /build 回 409）
                 if (!exportStepEnded && packGame is not null && !batch)
                 {
                     // 第一步还没结束编排作业就停了：整个作业的结局就是这一款的结局（被拒、已有一个在出、取消、起不来）。
@@ -1135,9 +1143,13 @@ public sealed partial class EnvironmentWindow
         }
     }
 
+    // 控制口 /build 等这次出包作业起来（ControlCommands.ControlExport）：第一条事件 → true；第一步前就收尾 → false
+    private TaskCompletionSource<bool>? exportStartSignal;
+
     /// <summary>编排作业的一条事件（UI 线程）：step 换到这一款、child 喂进度、stepEnded 记这一款的结局</summary>
     private void OnExportEvent(JsonElement e, bool batch)
     {
+        if (!batch) { exportStartSignal?.TrySetResult(true); exportStartSignal = null; }
         ExportStream.Event? ev;
         try { ev = ExportStream.Read(e); }
         catch (LibraryProtocolException error) { if (batch) batchError = error.Message; else packDiagnostics = error.Message; return; }

@@ -86,6 +86,16 @@ static void t_ubo_reflect(GLuint p) {
     uint8_t px[4] = {0}; glReadPixels(4, 4, 1, 1, 0x1908, 0x1401, px); GLenum ed = glGetError();
     CHECK(b2 == 2 && b3 == 3 && near(px[0], 0) && near(px[1], 255) && near(px[2], 0) && near(px[3], 255) && !ed,
           "按反射填缓冲、绑到 %d / %d（期望 2 / 3）后画满：中心 %u %u %u %u（期望 0 255 0 255）、错 %#x", b2, b3, px[0], px[1], px[2], px[3], ed);
+    // 绑的缓冲比块短（#2123：块 300、缓冲 288）：Tint 块 20 字节、绑定点 3 只给 16 字节（uTint，uGain 在缓冲外）。约定同 Switch 越界读常量缓冲得 0：
+    //   uGain = 0 → (0, 0.5, 0, 0.5) × 0 = 0 0 0 0。先在本层设备上反复建 / 放 512 字节全是 2.0f 的缓冲：Metal 小缓冲按 512 字节切片子分配，
+    //   新建的 16 字节缓冲大多落进放掉的切片，尾部是 2.0f 残留——不补 0 时读到 uGain = 2 → 0 255 0 255（12-09 实测 M6 尾部残留 199 / 200）
+    {   float two[128]; for (int j = 0; j < 128; j++) two[j] = 2.0f;
+        for (int j = 0; j < 64; j++) @autoreleasepool { id<MTLBuffer> t = [gl_dev newBufferWithBytes:two length:sizeof two options:MTLResourceStorageModeShared]; (void)t; }
+        GLuint sb; glGenBuffers(1, &sb); glBindBuffer(0x8A11, sb); glBufferData(0x8A11, 16, fbuf + off[3], 0x88E4); glBindBufferBase(0x8A11, 3, sb);
+        glClearColor(1, 0, 0, 1); glClear(0x4000); glDrawArrays(4, 0, 6); glFinish();
+        uint8_t q[4] = {9, 9, 9, 9}; glReadPixels(4, 4, 1, 1, 0x1908, 0x1401, q); GLenum es = glGetError();
+        CHECK(off[3] == 0 && off[4] == 16 && q[0] == 0 && q[1] == 0 && q[2] == 0 && q[3] == 0 && !es,
+              "块 20 字节、缓冲只给 16 字节：越界的 uGain 按 0 读，中心 %u %u %u %u（期望 0 0 0 0；读到残留 2.0 是 0 255 0 255）、错 %#x", q[0], q[1], q[2], q[3], es); }
     glBindFramebuffer(0x8D40, (GLuint)prev_fb); glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
 }
 #undef UG

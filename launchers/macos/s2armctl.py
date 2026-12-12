@@ -23,7 +23,9 @@
 # 公共参数：--data-root <目录> 或 --data-root=<目录>（与 App 的 --data-root 一致；缺省 ~/Library/Application Support/S2Arm，Windows 是 %LOCALAPPDATA%\S2Arm\WindowsLauncher，Linux 是 $XDG_DATA_HOME/S2Arm（缺省 ~/.local/share/S2Arm））
 # Windows（11-08 启动器线）：协议和命令同一份，启动器自带 s2armctl.cmd；Windows 只出 iPhone / iPad 包，Mac 专属命令由启动器回 409。
 import argparse
-import glob, json, os, subprocess, sys, time, urllib.request, urllib.error
+import glob, json, os, re, subprocess, sys, time, urllib.request, urllib.error
+
+GAME_ID = re.compile(r'[0-9A-Fa-f]{16}')   # 游戏号：16 位十六进制（update 按它区分「更新这几款」与「更新 S2Arm 本身」restart / retry）
 
 USAGE = """s2armctl —— 让 AI 助手操作 S2Arm（每条命令 = 玩家点了对应按钮，屏幕上看得到）
 
@@ -55,6 +57,7 @@ USAGE = """s2armctl —— 让 AI 助手操作 S2Arm（每条命令 = 玩家点�
   targets [--models|--json]         打 iPhone 包的目标设备：当前目标、连着的设备（含设备名）、可选系统；--models 列可选机型
   target probe | target <机型号> <系统大版本>   重新检测连着的设备 / 没连时选机型
   update [restart|retry]            新版后台下载的状态；restart = 重启并换上已下载好的新版，retry = 重试下载（出包中不能重启）
+  update <游戏号>...                更新这几款（同游戏库「更新这款」）：只在电脑上重编 / 刷新，不要设备；同库一单一单做，没出过 iPhone 包 / 无需更新的跳过
   library <目录> [--move]            换游戏库位置（外接盘也行）；--move 把现有游戏、成品、缓存和存档一起搬到这个空文件夹
   cloud-folder [<iCloud 云盘里的文件夹>]   开 iCloud 存档同步（不给路径 = 关闭）；iPhone / iPad 上选同一个文件夹
   cloud-sync <游戏号>   这款立即同步一次（开局前 / 退出后会自动做）
@@ -807,6 +810,8 @@ def main():
         print('可选系统大版本：' + '、'.join(map(str, t['osChoices'])) + f'；可选机型 {len(t["models"])} 种' + ('：' if '--models' in rest else '（加 --models 列全）'))
         if '--models' in rest: [print(f'  {m["productType"]:12} {m["model"]}（{m["gpuArch"]}）') for m in t['models']]
         return
+    if cmd == 'update' and rest and all(GAME_ID.fullmatch(x) for x in rest):   # #2875：update <游戏号…> = 点这几款的「更新这款」（只在电脑上做，不要设备）
+        print(json.dumps(call('POST', '/update-game', {'gameIds': [x.upper() for x in rest]}), ensure_ascii=False)); return
     if cmd == 'update':
         if rest: print(json.dumps(call('POST', '/update', {'action': rest[0]}), ensure_ascii=False))
         else: print(json.dumps(call('GET', '/state').get('update'), ensure_ascii=False))

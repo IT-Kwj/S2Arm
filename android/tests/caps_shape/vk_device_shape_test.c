@@ -105,6 +105,19 @@ int main(int argc, char **argv) {
     const int hqr = cs_has_ext(s, VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME) && s->hostQueryReset;
     EXPECT(d.host_query_reset_enabled == hqr && (d.reset_query_pool != NULL) == hqr,
            "host_query_reset_enabled=%d entry=%d，期望 %d", d.host_query_reset_enabled, d.reset_query_pool != NULL, hqr);
+    // #2952：实例申请 1.1，1.2 才进核心的命令按已启用扩展的名字取，不拿驱动照样给的核心名地址
+    EXPECT(!cs_is_core_alias_entry((const void *)d.reset_query_pool), "vkResetQueryPool 取了核心名入口（申请 1.1，应取 vkResetQueryPoolEXT）");
+    EXPECT(!cs_is_core_alias_entry((const void *)d.draw_indirect_count) && !cs_is_core_alias_entry((const void *)d.draw_indexed_indirect_count),
+           "vkCmdDraw(Indexed)IndirectCount 取了核心名入口（申请 1.1，应取 KHR 名）");
+    // 取名规则本身（s2a_vk_pick_entry，期望按规范手算）：申请 1.1 取 KHR；申请 1.2 取 core；扩展没启用且没进核心 → NULL
+    EXPECT(!strcmp(s2a_vk_pick_entry(VK_API_VERSION_1_1, VK_API_VERSION_1_2, "vkCmdDrawIndirectCount", 1, "vkCmdDrawIndirectCountKHR"), "vkCmdDrawIndirectCountKHR"),
+           "申请 1.1 时 IndirectCount 应取 KHR 名");
+    EXPECT(!strcmp(s2a_vk_pick_entry(VK_API_VERSION_1_2, VK_API_VERSION_1_2, "vkCmdDrawIndirectCount", 1, "vkCmdDrawIndirectCountKHR"), "vkCmdDrawIndirectCount"),
+           "申请 1.2 时 IndirectCount 应取 core 名");
+    EXPECT(s2a_vk_pick_entry(VK_API_VERSION_1_1, VK_API_VERSION_1_2, "vkCmdDrawIndirectCount", 0, "vkCmdDrawIndirectCountKHR") == NULL,
+           "申请 1.1、扩展没启用时 IndirectCount 应为空");
+    EXPECT(s2a_vk_pick_entry(VK_API_VERSION_1_3, 0, NULL, 0, "vkGetCalibratedTimestampsEXT") == NULL,
+           "没进核心、扩展没启用的 calibrated timestamps 应为空");
     // BC 路由（C6，#1199）：bit i ↔ NVN 格式 0x41+i，逐格式查原生采样位，缺的走计算解码；两者互补。
     //   期望按 NVN 格式映射（nvn_vk_format.c）逐位由形态档的 optimal 采样位推出，不另抄 vk_device.c 的表；半有半无（拼装档 Xclipse 920 的 BC1–3）也覆盖
     uint32_t bc_want = 0;

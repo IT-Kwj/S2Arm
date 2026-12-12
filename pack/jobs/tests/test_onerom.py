@@ -195,3 +195,61 @@ class OneRomLooseDir(JobCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OneRomVirtual(JobCase):
+    """12-09：iPhone 资源包是虚拟 IMG（只有描述 game.img.v，RomFS 真身是资源包 .imgsrc/romfs.std，pack/img.py VIRTUAL）。期望手写：
+      V1 Mac 是 romfs.std、内容相同 → linked：Mac romfs.std 与 .imgsrc/romfs.std 同 inode，清单记 romfs.std，宿主认得；再跑 → done
+      V2 Mac 连着旧的真 game.img（RomFS 段相同）→ linked：换成 romfs.std 硬链、删 game.img、清单去掉 game.img
+      V3 差一个字节 → skip，原样不动
+      V4 换好链后断了（game.img 还在）→ 再跑删掉 game.img、清单改好"""
+    def setUp(self):
+        super().setUp()
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("img_v", Path(build.__file__).parents[1] / "img.py")
+        self.m = importlib.util.module_from_spec(spec); spec.loader.exec_module(self.m)
+        library.atomic(self.c.library / "catalog.json", dict(schema=1, games=[dict(id=GID, name="一款", packages=[])]))
+        self.romfs = std_romfs({"a.bin": bytes(range(256)) * 4096, "b.txt": b"tail"})
+        self.mac = layout.image_mac(self.c, GID); (self.mac / "exefs").mkdir(parents=True); (self.mac / "exefs/main").write_bytes(b"MAIN")
+        pack = layout.ios_pack(self.c, GID); (pack / ".imgsrc").mkdir(parents=True)
+        self.tgt = pack / ".imgsrc/romfs.std"; self.tgt.write_bytes(self.romfs)
+        self.img = pack / "game.img"
+        self.m.save_virtual(self.m.layout(str(self.tgt), [], GID, "pk"), str(self.img) + ".v")
+        on = mock.patch.dict(os.environ, {"S2A_UNIVERSAL_SHELL": "1"}); on.start(); self.addCleanup(on.stop)
+
+    def mac_with(self, name, data):
+        (self.mac / name).write_bytes(data) if name == "romfs.std" else write_img(self.mac / name, data)
+        (self.mac / "manifest.json").write_text(json.dumps(dict(schema=1, engine="S2Arm", target="macos-arm64",
+                                                                files={"exefs/main": [4, ""], name: [(self.mac / name).stat().st_size, ""]})))
+
+    def files(self):
+        return json.loads((self.mac / "manifest.json").read_text())["files"]
+
+    def test_v1_std_linked(self):
+        self.mac_with("romfs.std", self.romfs)
+        self.assertEqual(onerom.dedupe(self.c, GID)[0], "linked")
+        self.assertTrue(os.path.samefile(self.mac / "romfs.std", self.tgt))
+        self.assertEqual(self.files()["romfs.std"], [len(self.romfs), ""]); self.assertNotIn("game.img", self.files())
+        self.assertTrue(build.has_runtime_romfs(self.mac))
+        self.assertEqual(onerom.dedupe(self.c, GID)[0], "done")
+
+    def test_v2_old_game_img_replaced(self):
+        self.mac_with("game.img", self.romfs)
+        self.assertEqual(onerom.dedupe(self.c, GID)[0], "linked")
+        self.assertTrue(os.path.samefile(self.mac / "romfs.std", self.tgt))
+        self.assertFalse((self.mac / "game.img").exists())
+        self.assertNotIn("game.img", self.files()); self.assertEqual(self.files()["romfs.std"], [len(self.romfs), ""])
+        self.assertTrue(build.has_runtime_romfs(self.mac))
+
+    def test_v3_one_byte_differs(self):
+        other = bytearray(self.romfs); other[-1] ^= 1
+        self.mac_with("romfs.std", bytes(other))
+        self.assertEqual(onerom.dedupe(self.c, GID)[0], "skip")
+        self.assertFalse(os.path.samefile(self.mac / "romfs.std", self.tgt))
+        self.assertEqual((self.mac / "romfs.std").read_bytes(), bytes(other))
+
+    def test_v4_resume_after_link(self):
+        self.mac_with("game.img", self.romfs)
+        os.link(self.tgt, self.mac / "romfs.std")   # 上次换好链就断了：game.img 与旧清单还在
+        self.assertEqual(onerom.dedupe(self.c, GID)[0], "linked")
+        self.assertFalse((self.mac / "game.img").exists()); self.assertNotIn("game.img", self.files())

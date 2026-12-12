@@ -90,6 +90,11 @@ def bnsh_codes(b):
             # 容器控制块可能比控制段自报长度多 12 字节（惊奇 1.2.1）；容器尾部不进入控制段或键，key_of 仍严格核长度。
             out.append((v, STAGES[si], b[pd:pd + dsz], ctl[:cn], pc))   # （机器码，控制段，控制段在容器内的偏移）
     return out
+def put_blob(blobs, key, code, ctl):
+    """同键多内容：留 (控制段, 机器码) 字节序最小的那份。任务怎么划、谁先扫到都不影响留下的内容（见 srcpack.py 头注）"""
+    old = blobs.get(key)
+    if old is None or (ctl, code) < (old[1], old[0]): blobs[key] = (code, ctl)
+
 def scan_raw(path, data, rows, blobs, stat):
     """不在标准容器里的着色器（字体库自带的、SDK 模块内嵌的）：控制段以 34127698 开头并自带长度，机器码以 78563412 开头、长度记在控制段 +0x704。
     容器格式不认识就不猜对应关系：同一个文件里的控制段与机器码两两配对算键（数量小），运行时只会用到真正成对的那些键。"""
@@ -111,7 +116,7 @@ def scan_raw(path, data, rows, blobs, stat):
             key = key_of(ctl, code)
             if not key: continue
             stat['裸配对'] += 1; rows.append((key, st, f'{path}@ctl{c:#x}+code{d:#x}', 0))
-            if key not in blobs: blobs[key] = (code, ctl)
+            put_blob(blobs, key, code, ctl)
 def scan_bahs(path, data, rows, blobs, stat):
     """引擎自带的着色器归档（魔数 BAHS，塞尔达 / 任天堂本家引擎的 .sharcb）：不是标准容器 BNSH。布局（10-14 对着塞尔达的文件定的）：
     头 +0x1c = 机器码区起点。记录区里每个着色器一条记录：[记录长 S][阶段 0/1][0][S−0x10] 之后在 x 处依次是
@@ -134,7 +139,7 @@ def scan_bahs(path, data, rows, blobs, stat):
         ctl = data[c:c + cn]; st = 'cs' if comp else {1: 'vs', 2: 'hs', 3: 'ds', 4: 'gs', 5: 'ps'}.get(struct.unpack_from('<I', code, 0x30)[0] >> 10 & 0xf); key = key_of(ctl, code)
         if not st or not key: stat['BAHS 记录对不上'] += 1; continue
         rows.append((key, st, f'{path}@bahs{x:#x}', 0)); n += 1; owned.add(c)
-        if key not in blobs: blobs[key] = (code, ctl)
+        put_blob(blobs, key, code, ctl)
     stat['BAHS 归档'] += 1; stat['BAHS 着色器'] += n
     return owned
 def scan_nxfs(path, data, rows, blobs, stat):
@@ -156,7 +161,7 @@ def scan_nxfs(path, data, rows, blobs, stat):
     key = key_of(ctl, code)
     if not st or not key: return owned
     rows.append((key, st, f'{path}@nxfs{co:#x}', 0)); owned.add(co)
-    if key not in blobs: blobs[key] = (code, ctl)
+    put_blob(blobs, key, code, ctl)
     stat['NXFS 容器'] += 1; stat['NXFS 着色器'] += 1
     return owned
 def scan_offhdr(path, data, rows, blobs, stat):
@@ -178,7 +183,7 @@ def scan_offhdr(path, data, rows, blobs, stat):
         got.append((key, st, c, data[d:d + dn], data[c:c + cn]))
     for key, st, c, code, ctl in got:
         rows.append((key, st, f'{path}@hdr{c:#x}', 0)); owned.add(c)
-        if key not in blobs: blobs[key] = (code, ctl)
+        put_blob(blobs, key, code, ctl)
     stat['偏移头着色器文件'] += 1; stat['偏移头着色器'] += len(got)
     return owned
 def scan_sdf(path, data, rows, blobs, stat):
@@ -211,7 +216,7 @@ def scan_sdf(path, data, rows, blobs, stat):
     for r, (nm, st) in enumerate(got):
         for key, want, c, code, ctl in st:
             rows.append((key, want, f'{path}#sdf|{nm}', r)); owned.add(c)
-            if key not in blobs: blobs[key] = (code, ctl)
+            put_blob(blobs, key, code, ctl)
     stat['SDF 文件'] += 1; stat['SDF 记录'] += sum(1 for _, st in got if st)
     return owned
 def scan_spch(path, data, rows, blobs, stat):
@@ -249,7 +254,7 @@ def scan_spch(path, data, rows, blobs, stat):
             stat['【红】SPCH 结构对不上（不认，退回相邻扫描）'] += 1; continue
         for key, st, src, i, c, code, ctl in got:
             rows.append((key, st, src, i)); owned.add(c)
-            if key not in blobs: blobs[key] = (code, ctl)
+            put_blob(blobs, key, code, ctl)
         stat['SPCH'] += 1; stat['SPCH 阶段记录'] += len(got)
     return owned
 _NOP, _BRA, _EXIT = 0x50b0000000070f00, (0xe2400fffff87000f, 0xe2400fffff07000f), 0xe30000000007000f
@@ -291,7 +296,7 @@ def scan_adj(path, data, rows, blobs, stat, tag='adj', owned=frozenset()):
             stat['无头且线程组为 0（不是计算着色器，丢弃）'] += 1; return
         if not key: return
         rows.append((key, st, f'{path}@{tag}{how}{c:#x}', 0)); n += 1
-        if key not in blobs: blobs[key] = (code, ctl)
+        put_blob(blobs, key, code, ctl)
     # 「机器码在前」背靠背排的（11-02 Unravel Two 的 PhyreEngine 集群：机器码 1、控制段 1、机器码 2、控制段 2…）：控制段后面带头的是下一支的机器码，按正向带头会切给上一支，
     #   出幽灵键、丢真着色器；「控制段在前」的（暗黑三 / 怪猎崛起）两支长度相同时前面也恰好是一段像样的机器码。两头都像的分不出，按这段字节里只有一头像的控制段多数定方向：
     #   反向（前面紧贴一段带头、像指令的机器码）多才对两头都像的取前面那段，正向多或一样多照旧取后面
@@ -402,7 +407,9 @@ def scan_ue_archive(path, data, rows, blobs, stat, oodle=None):
             if not key or got[0] != want: raise ValueError('着色器存档控制段与代码不能唯一配对')
             if st == 'cs' and got[2][:4] != bytes.fromhex('79563412') and 0 in struct.unpack_from('<3I', got[1], 0x748): raise ValueError('着色器存档里的计算着色器没有线程组')
             rr, bb = [(key, st, f'{path}@uearc{i:x}+lslg', 0)], {key: (got[2], got[1])}; stat['UE 存档条目按 LSLG 结构取'] += 1
-        rows.extend(rr); blobs.update(bb); stat['UE 存档条目'] += 1
+        rows.extend(rr)
+        for _k, _v in bb.items(): put_blob(blobs, _k, _v[0], _v[1])   # 后到者覆盖会让产物随任务次序变；同键取字节序最小
+        stat['UE 存档条目'] += 1
     stat['UE 着色器存档'] += 1
 def _zlib_try(mv, i, lim, zdict=None, want=None):
     """从 i 起解一条 zlib 流。返回 (输出, 用掉的输入字节, 结局)：结局 'ok' 完整解完；'far' 流里回指了窗口之前的数据
@@ -586,7 +593,7 @@ def _scan_blob(path, data, rows, blobs, stat):
             owned.add(m.start() + co); key = key_of(ctl, code)
             if not key: stat['控制段与机器码长度对不上'] += 1; continue
             rows.append((key, st, f'{path}#{k}', v))
-            if key not in blobs: blobs[key] = (code, ctl)
+            put_blob(blobs, key, code, ctl)
     scan_adj(path, data, rows, blobs, stat, owned=owned)
 # zstd（.zs：动物森友会的界面包 / 模型包 / 字体包全是它）：直接用本机 libzstd，不引第三方 Python 包
 _zstd = None
@@ -769,7 +776,7 @@ def scan_nso_zstd(path, img, rows, blobs, stat):   # 主程序镜像里内嵌字
         try: fr = zstd_frame(img, i)
         except Exception: fr = None
         sh = fr and nso_zstd.frame_shader(fr[0], code_ok); key = sh and sh != 'bad' and key_of(sh[1], sh[2])
-        if key: rows.append((key, sh[0], f'{path}@zs{i:#x}', 0)); blobs.setdefault(key, (sh[2], sh[1])); stat['主程序 zstd 着色器帧'] += 1
+        if key: rows.append((key, sh[0], f'{path}@zs{i:#x}', 0)); put_blob(blobs, key, sh[2], sh[1]); stat['主程序 zstd 着色器帧'] += 1
         elif sh: stat['主程序 zstd 着色器帧对不上（丢弃）'] += 1
         i = img.find(b'\x28\xb5\x2f\xfd', i + (fr[1] if fr else 4))
 # CRI CRILAYLA（CPK 里逐文件压缩；P5R 等 CRI 中间件游戏）：同目录 crilayla.c（按公开算法写），首次用时按源码内容哈希编成 <仓库>/build/shbake/libcrilayla_<哈希>.dylib
@@ -904,7 +911,7 @@ def visit(path, data, rows, blobs, stat, depth=0, zl=True, in_pkz=False):
             else:
                 stage, ctl, code = pkz.shader(data); key = key_of(ctl, code)
                 if key is None: raise pkz.FormatError('着色器运行时键无效')
-                rows.append((key, stage, path, 0)); blobs.setdefault(key, (code, ctl)); stat['PKZ/DAT 着色器'] += 1
+                rows.append((key, stage, path, 0)); put_blob(blobs, key, code, ctl); stat['PKZ/DAT 着色器'] += 1
         except pkz.FormatError as e:
             stat['【红】PKZ/DAT 解析失败'] += 1
             print(f'【红】PKZ/DAT 抽取：{path}：{e}', file=sys.stderr, flush=True)
@@ -1079,7 +1086,7 @@ def work_members(args):   # 带索引 / 分卷的厂商档案的一批条目（k
             ctl, code = sh; key = key_of(ctl, code)
             if not key: raise ValueError(f'{nm}：控制段 / 机器码长度对不上')
             rows.append((key, {1: 'vs', 2: 'hs', 3: 'ds', 4: 'gs', 5: 'ps'}.get(struct.unpack_from('<I', code, 0x30)[0] >> 10 & 0xf, 'cs') if code[:4] == bytes.fromhex('78563412') else 'cs', where, 0))
-            blobs.setdefault(key, (code, ctl)); stat[f'{mod} 着色器'] += 1
+            put_blob(blobs, key, code, ctl); stat[f'{mod} 着色器'] += 1
     except (ValueError, RuntimeError) as e: stat['【红】厂商档案读不了'] += 1; print(f'【红】{mod}：{_rel(p, root)} 读不了（{e}）', file=sys.stderr, flush=True)   # RuntimeError：没有 Oodle 宿主
     flush(blobs, outdir); return rows, stat
 def work_kpka(args):   # RE 引擎 pak 的一批条目（已按补丁链取最新版）：逐条解出再当普通文件 visit；来源 = kpka:<pak 文件名>@<路径哈希>
@@ -1172,7 +1179,7 @@ def scan_unity(root, files, stat, known=None, pool=None):
     rows, blobs = [], {}
     for r, s, _, b in rb + rd:
         rows += r; stat.update(s)
-        for k, v in b.items(): blobs.setdefault(k, v)   # 先到先得，同原串行 _scan_blob
+        for k, v in b.items(): put_blob(blobs, k, v[0], v[1])   # 先到先得，同原串行 _scan_blob
     return rows, blobs
 def work_casc(args):
     import casc_flat
@@ -1293,10 +1300,16 @@ if __name__ == '__main__':
             if key != f[:-4]: stat['缺失目录里键对不上的'] += 1; continue
             ty = struct.unpack_from('<I', code, 0x30)[0] >> 10 & 0xf if code[:4] == bytes.fromhex('78563412') else 0
             st = {1: 'vs', 2: 'hs', 3: 'ds', 4: 'gs', 5: 'ps'}.get(ty, 'cs'); stat['运行时落盘'] += 1
-            rows.append((key, st, 'miss:' + f[:-4], 0)); blobs[key] = (code, ctl)
+            rows.append((key, st, 'miss:' + f[:-4], 0)); put_blob(blobs, key, code, ctl)
         flush(blobs, outdir)
+    # 各进程的 p<进程号>.pk 合成一份 p0.pk：同键取 (控制段, 机器码) 字节序最小、记录按键排序——产物与 J / 进程号 / 写盘先后无关（见 srcpack.py 头注）
+    import srcpack
+    srcpack.consolidate(outdir)
+    # 同键多来源（多内容键的各份来自不同文件）取 (阶段, 来源, 变体号) 最小的一行：只依赖行内容，不依赖合并次序（次序随 J 变）
     uniq = {}
-    for key, st, src, v in rows: uniq.setdefault(key, (st, src, v))
+    for key, st, src, v in rows:
+        old = uniq.get(key)
+        if old is None or (st, src, v) < old: uniq[key] = (st, src, v)
     with open(os.path.join(outdir, 'index.tsv'), 'w') as f:
         f.write('# 键\t阶段\t首个来源\t变体号\n')
         for key in sorted(uniq): f.write('\t'.join(map(str, (key,) + uniq[key])) + '\n')

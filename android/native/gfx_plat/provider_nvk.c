@@ -1026,6 +1026,9 @@ static int32_t prepare(const struct s2a_graphics_descriptor_v1 *descriptor, uint
                                  ctx->device.driver_info,
                                  identity, sizeof identity) == 0)
             fprintf(stderr, "[s2a] %s\n", identity);
+        // 驱动来源紧跟身份行：诊断里同一驱动构建号出现在不同厂商机器上时，能直接分清是系统驱动还是玩家导入的驱动包
+        extern const char *s2a_android_vk_driver_origin(void) __attribute__((weak));
+        fprintf(stderr, "[s2a] GPU 驱动来源：%s\n", s2a_android_vk_driver_origin ? s2a_android_vk_driver_origin() : "未知（没链接驱动选择）");
     }
     return S2A_DIRECT_RES_OK;
 }

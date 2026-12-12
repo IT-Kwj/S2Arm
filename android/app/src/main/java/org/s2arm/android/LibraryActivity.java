@@ -56,7 +56,8 @@ public final class LibraryActivity extends Activity {
     private final java.util.Map<String, String> names = new java.util.HashMap<>();
     private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
     private static final int SAVE_DIAGNOSTICS = 4,
-        PICK_MOD_ZIP = 5, PICK_MOD_DIR = 6, PICK_SAVE = 7, EXPORT_SAVE = 8;
+        PICK_MOD_ZIP = 5, PICK_MOD_DIR = 6, PICK_SAVE = 7, EXPORT_SAVE = 8,
+        PICK_DRIVER_ZIP = 10, PICK_DRIVER_DIR = 11;
     private static final int REQUEST_GAME_NOTIFICATIONS = 9;
     private static final String STATE_NOTIFICATION_LAUNCH = "pendingNotificationLaunch";
     private String pendingNotificationLaunch;
@@ -65,6 +66,9 @@ public final class LibraryActivity extends Activity {
     private boolean modsBusy;
     private TextView modsGame;
     private Button modsZip, modsFolder;
+    private Button driverImport, driverClear;
+    private TextView driverStatus;
+    private Button readinessButton;
     private LinearLayout modsList;
     private LinearLayout stallRow;   // 停帧救场关掉的帧率补丁：有标记才显示（StallOff）
     // Bundle name waiting for the system file picker (kept across activity recreation).
@@ -80,6 +84,9 @@ public final class LibraryActivity extends Activity {
     private Button exportSaveButton, exportBackupButton;
     // #528 第 13 项：社区补丁开关（CommunityPatchSettings）。面板打开时读正中那款的表，包里有补丁才显示
     private Button patchesButton;
+    private CheckBox fullscreenBox;   // 满屏（#2921）：每款都列，状态见 loadPatches
+    private boolean fullscreenBlocked, fullscreenReady;
+    private TextView fullscreenNote;
     private String patchesTitle;
     private CommunityPatches.Table patchesTable;
     // 游戏语言（GameLanguageSettings，同 iOS 按款选）：面板打开时读正中那款支持哪些语言；想要的这款不支持时多一行说明
@@ -185,6 +192,26 @@ public final class LibraryActivity extends Activity {
                 display.edit().putBoolean("fps", checked).apply();
         });
         appSection.addView(fpsOverlay);
+        // 浮层位置（#2993）：上中（缺省，原位置）/ 四角，存 display/fps_pos，游戏进程开局与回前台时读（MainActivity.placeFrameRate）
+        android.widget.LinearLayout fpsPosRow = new android.widget.LinearLayout(this);
+        fpsPosRow.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+        TextView fpsPosLabel = new TextView(this);
+        fpsPosLabel.setText(R.string.fps_overlay_position); fpsPosLabel.setTextColor(0xFFFFFFFF);
+        fpsPosRow.addView(fpsPosLabel);
+        android.widget.Spinner fpsPos = new android.widget.Spinner(this);
+        android.widget.ArrayAdapter<CharSequence> fpsPosItems = android.widget.ArrayAdapter.createFromResource(this,
+            R.array.fps_overlay_positions, android.R.layout.simple_spinner_item);
+        fpsPosItems.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        fpsPos.setAdapter(fpsPosItems);
+        fpsPos.setSelection(PerfBrief.position(display.getInt("fps_pos", PerfBrief.POS_TOP)));
+        fpsPos.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(android.widget.AdapterView<?> parent, android.view.View view, int which, long id) {
+                if (display.getInt("fps_pos", PerfBrief.POS_TOP) != which) display.edit().putInt("fps_pos", which).apply();
+            }
+            @Override public void onNothingSelected(android.widget.AdapterView<?> parent) { }
+        });
+        fpsPosRow.addView(fpsPos);
+        appSection.addView(fpsPosRow);
         // 画质：高画质（打开 EASU 等上屏增强）/ 更省电（缺省）。存在 display 偏好 quality_high，游戏进程开局时读（MainActivity → NativeBridge.configureHighQuality）
         android.widget.RadioGroup quality = new android.widget.RadioGroup(this);
         quality.setOrientation(android.widget.RadioGroup.HORIZONTAL);
@@ -211,6 +238,49 @@ public final class LibraryActivity extends Activity {
         Button exportButton = new Button(this); exportButton.setText(R.string.report_problem);
         exportButton.setOnClickListener(v -> ReportDialog.show(this, () -> exportDiagnostics(exportButton, false), () -> exportDiagnostics(exportButton, true)));
         appSection.addView(exportButton);
+        // GPU 就绪检查：读原生写的 files/devprofile/*.json（GPU/驱动身份、Vulkan 扩展与特性、内存、子组）与
+        //   files/capprobe 判定，整理成一页可复制的报告（Peanuts 的 readiness 同一思路）。
+        readinessButton = new Button(this); readinessButton.setText(R.string.gpu_readiness_open);
+        readinessButton.setOnClickListener(v -> showReadiness());
+        appSection.addView(readinessButton);
+        // 第三方 Vulkan 驱动（Turnip 等）：玩家入口。原生读 <externalFilesDir>/gpu_drivers/selected.txt，下次起局生效。
+        driverImport = new Button(this); driverImport.setText(R.string.gpu_driver_import);
+        driverImport.setOnClickListener(v -> new android.app.AlertDialog.Builder(this)
+            .setTitle(R.string.gpu_driver_import)
+            .setItems(new CharSequence[] {getString(R.string.gpu_driver_zip), getString(R.string.gpu_driver_folder)},
+                (dialog, which) -> startActivityForResult(which == 0
+                    ? new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                    : new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), which == 0 ? PICK_DRIVER_ZIP : PICK_DRIVER_DIR))
+            .show());
+        appSection.addView(driverImport);
+        driverStatus = new TextView(this); driverStatus.setTextColor(0xFFB0B0B0); driverStatus.setTextSize(12);
+        appSection.addView(driverStatus);
+        driverClear = new Button(this); driverClear.setText(R.string.gpu_driver_clear);
+        driverClear.setOnClickListener(v -> {
+            GpuDriverImport.clear(this);
+            showDriver();
+            android.widget.Toast.makeText(this, R.string.gpu_driver_cleared, android.widget.Toast.LENGTH_LONG).show();
+        });
+        appSection.addView(driverClear);
+        showDriver();
+        // 调试入口：am start -n <pkg>/.LibraryActivity --es s2arm.debug_gpu_driver_zip <绝对路径>（门开才认）
+        String cliZip = DebugGate.open() ? getIntent().getStringExtra("s2arm.debug_gpu_driver_zip") : null;
+        if (cliZip != null && !cliZip.isEmpty()) {
+            File picked = new File(cliZip);
+            new Thread(() -> {
+                GpuDriverImport.Result result = GpuDriverImport.importFile(this, picked);
+                runOnUiThread(() -> {
+                    showDriver();
+                    android.widget.Toast.makeText(this, driverMessage(result), android.widget.Toast.LENGTH_LONG).show();
+                });
+            }, "s2a-gpu-driver-cli").start();
+        }
+        // 调试入口：am start -n <pkg>/.LibraryActivity --es s2arm.debug_gpu_readiness true（把报告打进 logcat）
+        if (DebugGate.open() && getIntent().getBooleanExtra("s2arm.debug_gpu_readiness", false)) {
+            GpuReadiness.Report report = GpuReadiness.build(this);
+            for (String line : GpuReadiness.text(report).split("\n"))
+                android.util.Log.i("S2Arm", "gpu readiness| " + line);
+        }
         importSaveButton = new Button(this);
         importSaveButton.setText(R.string.import_save);
         importSaveButton.setOnClickListener(v -> pickSave());
@@ -224,6 +294,27 @@ public final class LibraryActivity extends Activity {
         exportBackupButton.setText(R.string.export_save_backup);
         exportBackupButton.setOnClickListener(v -> exportSave(true));
         gameSection.addView(exportBackupButton);
+        // 满屏（#2921，同 iOS 设置页画面组「满屏」：同一句文案、同一套生效值 CommunityPatches.fullscreenOn）：每款都列；
+        //   开 = 有自适应满屏补丁的由补丁铺满、没有的走我方通用满屏；关 = 补丁不加载、我方满屏也不开，原比例加黑边；能力清单判满屏坏 = 显示关、拨不动。
+        //   带补丁的款下面一行「社区满屏补丁接管」。拨了马上存、下次起局生效
+        fullscreenBox = new CheckBox(this);
+        fullscreenBox.setText(R.string.settings_toggle_fullscreen);
+        fullscreenBox.setTextColor(0xFFFFFFFF);
+        fullscreenBox.setVisibility(android.view.View.GONE);
+        fullscreenBox.setOnCheckedChangeListener((button, checked) -> {
+            CommunityPatches.Table table = patchesTable; String titleId = patchesTitle;
+            if (titleId == null || !fullscreenReady) return;
+            if (fullscreenBlocked) return;
+            if (CommunityPatches.fullscreenOn(CommunityPatchSettings.fullscreenChosen(this, titleId), false, table) == checked) return;   // 按读到的状态摆开关不算玩家点
+            CommunityPatchSettings.setFullscreen(this, titleId, table, checked);
+        });
+        gameSection.addView(fullscreenBox);
+        fullscreenNote = new TextView(this);
+        fullscreenNote.setText(R.string.settings_fullscreen_patch_note);
+        fullscreenNote.setTextColor(0xFFB0B0B0);
+        fullscreenNote.setTextSize(12);
+        fullscreenNote.setVisibility(android.view.View.GONE);
+        gameSection.addView(fullscreenNote);
         patchesButton = new Button(this);
         patchesButton.setText(R.string.cpatch_open);
         patchesButton.setVisibility(android.view.View.GONE);
@@ -475,6 +566,8 @@ public final class LibraryActivity extends Activity {
             patchesTitle = null;
             patchesTable = null;
             patchesButton.setVisibility(android.view.View.GONE);
+            fullscreenBox.setVisibility(android.view.View.GONE);
+            fullscreenNote.setVisibility(android.view.View.GONE);
             languageTitle = null;
             languageButton.setVisibility(android.view.View.GONE);
             languageNote.setVisibility(android.view.View.GONE);
@@ -496,25 +589,36 @@ public final class LibraryActivity extends Activity {
     private void loadPatches(String titleId) {
         patchesTitle = titleId;
         patchesTable = null;
+        fullscreenReady = false;
         patchesButton.setVisibility(android.view.View.GONE);
+        fullscreenBox.setVisibility(android.view.View.GONE);
+        fullscreenNote.setVisibility(android.view.View.GONE);
         android.content.Context app = getApplicationContext();
         new Thread(() -> {
             CommunityPatches.Table table = null;
-            boolean failed = false;
+            boolean failed = false, blocked = false;
             try {
                 String text = CommunityPatchSettings.table(app, titleId);
                 if (text != null) table = CommunityPatches.parse(text);
+                blocked = CommunityPatches.fullscreenBlocked(CommunityPatchSettings.caps(app, titleId));
             } catch (java.io.IOException | BootContract.BadGame | RuntimeException error) {
                 android.util.Log.w("S2Arm", "Community patch table unreadable for " + titleId, error);   // 原因只进日志
                 failed = true;
             }
             CommunityPatches.Table loaded = table;
-            boolean unreadable = failed;
+            boolean unreadable = failed, broken = blocked;
             runOnUiThread(() -> {
                 if (isDestroyed() || !titleId.equals(patchesTitle)) return;
                 if (unreadable) { show(getString(R.string.cpatch_load_failed)); return; }
                 patchesTable = loaded;
                 patchesButton.setVisibility(loaded != null && !loaded.isEmpty() ? android.view.View.VISIBLE : android.view.View.GONE);
+                boolean adaptive = loaded != null && !loaded.families.isEmpty();
+                fullscreenBlocked = broken;
+                fullscreenBox.setChecked(CommunityPatches.fullscreenOn(CommunityPatchSettings.fullscreenChosen(this, titleId), broken, loaded));
+                fullscreenBox.setEnabled(!broken);
+                fullscreenReady = true;
+                fullscreenBox.setVisibility(android.view.View.VISIBLE);
+                fullscreenNote.setVisibility(adaptive && !broken ? android.view.View.VISIBLE : android.view.View.GONE);
             });
         }, "s2a-cpatch-table").start();
     }
@@ -714,6 +818,68 @@ public final class LibraryActivity extends Activity {
 
     private void show(String text) { status.setText(text); status.setVisibility(android.view.View.VISIBLE); }
 
+    /** GPU 就绪检查：设备档案 + capprobe 判定，一页文本，可复制。 */
+    private void showReadiness() {
+        GpuReadiness.Report report = GpuReadiness.build(this);
+        if (report.empty) { show(getString(R.string.gpu_readiness_empty)); return; }
+        String text = GpuReadiness.text(report);
+        android.widget.TextView body = new android.widget.TextView(this);
+        body.setText(text);
+        body.setTextSize(12);
+        body.setTypeface(android.graphics.Typeface.MONOSPACE);
+        body.setTextIsSelectable(true);
+        int pad = Math.round(16 * getResources().getDisplayMetrics().density);
+        body.setPadding(pad, pad, pad, pad);
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        scroll.addView(body);
+        new android.app.AlertDialog.Builder(this)
+            .setTitle(R.string.gpu_readiness_title)
+            .setView(scroll)
+            .setPositiveButton(R.string.gpu_readiness_copy, (dialog, which) -> {
+                android.content.ClipboardManager clip = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                clip.setPrimaryClip(android.content.ClipData.newPlainText("S2Arm GPU", text));
+                android.widget.Toast.makeText(this, R.string.gpu_readiness_copied, android.widget.Toast.LENGTH_SHORT).show();
+            })
+            .setNegativeButton(R.string.panel_close, null)
+            .show();
+    }
+
+    /** 第三方 Vulkan 驱动：状态行 + 「恢复系统驱动」只在选了驱动时出现。 */
+    private void showDriver() {
+        String name = GpuDriverImport.current(this);
+        driverStatus.setText(name == null ? getString(R.string.gpu_driver_none) : getString(R.string.gpu_driver_current, name));
+        driverClear.setVisibility(name == null ? android.view.View.GONE : android.view.View.VISIBLE);
+    }
+
+    private void importDriver(boolean zip, android.net.Uri picked) {
+        driverImport.setEnabled(false);
+        new Thread(() -> {
+            GpuDriverImport.Result result = zip ? GpuDriverImport.importZip(this, picked) : GpuDriverImport.importTree(this, picked);
+            runOnUiThread(() -> {
+                driverImport.setEnabled(true);
+                showDriver();
+                android.widget.Toast.makeText(this, driverMessage(result), android.widget.Toast.LENGTH_LONG).show();
+            });
+        }, "s2a-gpu-driver-import").start();
+    }
+
+    private String driverMessage(GpuDriverImport.Result result) {
+        String text = driverMessageBase(result);
+        return result.warning == null ? text : text + "\n" + getString(R.string.gpu_driver_known_bad, result.warning);
+    }
+
+    private String driverMessageBase(GpuDriverImport.Result result) {
+        switch (result.reason) {
+            case OK: return getString(R.string.gpu_driver_ok, result.name);
+            case NOT_ARCHIVE: return getString(R.string.gpu_driver_not_archive);
+            case TOO_MANY_FILES: case TOO_LARGE: return getString(R.string.gpu_driver_too_big);
+            case NO_META: case NO_LIBRARY: return getString(R.string.gpu_driver_bad);
+            case NO_EXTERNAL: return getString(R.string.gpu_driver_no_external);
+            default: return result.detail == null ? getString(R.string.gpu_driver_io)
+                : getString(R.string.gpu_driver_io_detail, result.detail);
+        }
+    }
+
     // #528 item 15: the last game session died in the foreground or its shutdown never finished ("fg" / "end" in LastSession, the marker the :game process keeps).
     //   Asked once: the marker is cleared before the notice shows. Not while a game process lives (split screen can
     //   keep the game in front next to the library); "bg" or no marker never asks.
@@ -771,24 +937,28 @@ public final class LibraryActivity extends Activity {
     }
 
     private void confirmDelete(String titleId, String name) {
-        library.footprint(titleId, bytes -> runOnUiThread(() -> {
+        library.footprint(titleId, (freed, kept) -> runOnUiThread(() -> {
             if (isDestroyed()) return;
+            // 「同时删除存档」（#2915，同 iOS 删除框的开关）：缺省不勾，只删包、mod、金手指
+            CheckBox saves = new CheckBox(this);
+            saves.setText(R.string.library_delete_saves);
             new android.app.AlertDialog.Builder(this)
                 .setTitle(getString(R.string.library_delete_title, name))
-                .setMessage(getString(R.string.library_delete_message, GameMods.size(bytes)))
-                .setPositiveButton(R.string.library_delete, (d, w) -> deleteGame(titleId, name))
+                .setMessage(getString(R.string.library_delete_message, GameMods.size(freed), GameMods.size(kept)))
+                .setView(saves)
+                .setPositiveButton(R.string.library_delete, (d, w) -> deleteGame(titleId, name, saves.isChecked()))
                 .setNegativeButton(R.string.library_delete_cancel, null)
                 .show();
         }));
     }
 
-    private void deleteGame(String titleId, String name) {
-        library.uninstall(titleId, (bytes, error) -> runOnUiThread(() -> {
+    private void deleteGame(String titleId, String name, boolean saves) {
+        library.uninstall(titleId, saves, (bytes, error) -> runOnUiThread(() -> {
             if (isDestroyed()) return;
             if (error == null) {
                 listed.remove(titleId); names.remove(titleId); imageMissing.remove(titleId); unusable.remove(titleId); libraryStale.remove(titleId);
                 shelf.removeGame(titleId);
-                show(getString(R.string.library_deleted, name, GameMods.size(bytes)));
+                show(getString(saves ? R.string.library_deleted_with_saves : R.string.library_deleted, name, GameMods.size(bytes)));
             } else if (error instanceof GameStorage.Busy busy) {
                 show(getString(busy.otherProcess ? R.string.library_delete_busy_playing : R.string.library_delete_busy_import));
             } else {
@@ -1296,6 +1466,8 @@ public final class LibraryActivity extends Activity {
             android.net.Uri picked = data.getData();
             mods(request == PICK_MOD_ZIP ? (home, id) -> importModZip(picked, home, id) : (home, id) -> importModTree(picked, home, id));
         }
+        if ((request == PICK_DRIVER_ZIP || request == PICK_DRIVER_DIR) && result == RESULT_OK && data != null && data.getData() != null)
+            importDriver(request == PICK_DRIVER_ZIP, data.getData());
         if (request == SAVE_DIAGNOSTICS) {
             String name = pendingSave;
             pendingSave = null;

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-# 门禁手动：要真机：含经 adb 推到自有设备执行的段（--device-file），按规矩不进门禁；离线构建段还要传 --ndk
+# 门禁：tests/direct_vk_stage1_test.sh 只跑离线构建段（固定 NDK 29 编出全部探针与变异体、核签名，不传 --device-file）；
+#   经 adb 推到自有设备执行的段（--device-file）要真机，手动跑。12-09 前整文件标「门禁手动」，
+#   entry.S 惰性取核引用的 g_lazy_core / s2a_guest_return 让 xstack-probe 自 v0.1.0 起编不过，门禁看不到
 """Build stage-1 Vulkan bridge tests offline; optionally execute on an owned device.
 
 The controlled driver validates adapter semantics. driver_probe uses the actual
@@ -43,6 +45,7 @@ def main():
               NATIVE / "direct_allocator.inc",
               NATIVE / "direct_callback.c", NATIVE / "direct_callback.h", NATIVE / "direct_callback.S",
               NATIVE / "direct_session.c", NATIVE / "direct_session.h", NATIVE / "direct_choice.c", NATIVE / "direct_choice.h",
+              NATIVE / "vk_loader_shim.c", NATIVE / "vk_loader_shim.h",
               NATIVE / "wsi_lease.h", NATIVE / "tsd.c", NATIVE / "plat_android.c",
               ROOT / "runtime/src/xstack.c", ROOT / "runtime/src/entry.S",
               ROOT / "platform/plat_asm.h", NATIVE / "runtime/fault/elf_host.c"] + sorted(TESTS.glob("*.*"))
@@ -90,13 +93,14 @@ def main():
     run(common + [TESTS / "nvn_bigstack_probe.c", *xstack, "-ldl", "-o", out / "nvn-bigstack-probe"], "compile-nvn-bigstack-probe")
     hle = (ROOT / "graphics/nvn/gfx/nvn/hle_nvn.c").read_text()
     sess = (NATIVE / "direct_session.c").read_text()
-    if hle.count("s2a_nvn_set_xwrap") != 1 or sess.count("s2a_nvn_set_xwrap(sw_xstack_wrap)") != 1:
+    # 核定义那一行（hle_nvn.c 的注释里也提到这个名字，按裸名计数从 v0.1.0 起就是 2，这条一直红）
+    if hle.count("void s2a_nvn_set_xwrap(") != 1 or sess.count("s2a_nvn_set_xwrap(sw_xstack_wrap)") != 1:
         raise RuntimeError("nvn big-stack wrap marker changed")
     # direct_session.c 的 s2a_direct_lookup 引用 NVN 选择器（direct/selection.c 及其依赖），一并编入才链得上
     selection = [NATIVE / "direct" / name for name in
                  ("selection.c", "attempt.c", "graphics.c", "json.c", "s2a_direct_abi.c")] + [ROOT / "runtime/src/s2a_sha256.c"]
-    run(common + ["-DS2A_ANDROID_GAME_RUNTIME=1", bridge, NATIVE / "direct_session.c", NATIVE / "direct_choice.c",
-        NATIVE / "wsi_lease.c", *selection, TESTS / "session_test.c", "-ldl", "-lm", "-o", out / "session-test"], "compile-session-test")
+    run(common + ["-DS2A_ANDROID_GAME_RUNTIME=1", bridge, NATIVE / "direct_session.c", NATIVE / "direct_choice.c", NATIVE / "direct_meta.c",
+        NATIVE / "wsi_lease.c", NATIVE / "vk_loader_shim.c", *selection, TESTS / "session_test.c", "-ldl", "-lm", "-o", out / "session-test"], "compile-session-test")
     def allocator_compile(name, asm=None, source=None):
         run(common + ["-DS2A_DIRECT_CALLBACK_TEST=1", source or bridge,
             NATIVE / "direct_callback.c", asm or NATIVE / "direct_callback.S",

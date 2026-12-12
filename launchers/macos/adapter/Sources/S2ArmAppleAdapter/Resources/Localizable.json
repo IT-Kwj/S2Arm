@@ -4,10 +4,6 @@
   "en": "Try again with this game's original file (nsp, xci and so on); the one you picked wasn't added to the library."
  },
  {
-  "source": "装这款会顶掉手机上的{0}：你的描述文件只允许一个包名（{1}），装上后被顶掉的那个就打不开了。它的存档还留在手机上这个包名的数据里，以后换回来接着能玩。",
-  "en": "Installing this game replaces {0} on the device: your provisioning profile allows only one bundle ID ({1}), so the replaced app stops opening. Its saves stay on the device under that bundle ID and come back if you switch back."
- },
- {
   "source": "通用 S2Arm（里面的游戏都要重新推）",
   "en": "the universal S2Arm (its games will need to be sent again)"
  },
@@ -2852,10 +2848,6 @@
   "en": "Review the failed shader log and verify game/engine versions before retrying. A completed build does not guarantee correct graphics in every scene."
  },
  {
-  "source": "查看本任务日志和失败阶段，按提示修复后重试；反馈时复制错误摘要。",
-  "en": "Review this task's log and failed stage, follow the repair instructions and retry. Copy the error summary when reporting the problem."
- },
- {
   "source": "查看本任务的具体日志，修复提示的问题后重试；反馈时复制已脱敏的错误摘要。",
   "en": "Open this task's log, fix the reported problem and retry. Copy the redacted error summary when reporting it."
  },
@@ -3944,10 +3936,6 @@
   "en": "32-bit ARM game programs are not supported. Retrying will not fix this; choose a 64-bit ARM game."
  },
  {
-  "source": "检查原始游戏文件是否完整，重新导入后再试；仍失败时复制错误摘要并保留对应日志。",
-  "en": "Check that the original game files are complete, then import and retry. If it still fails, copy the error summary and keep the task log."
- },
- {
   "source": "释放任务所在磁盘的空间，检查游戏库和应用数据所在磁盘后重试；不要删除存档或上次成功的运行版本。",
   "en": "Free space on the task disk. Check both the game-library and app-data disks before retrying; keep your saves and last working release."
  },
@@ -4992,10 +4980,6 @@
   "en": "Check resource preparation errors and input permissions, then prepare complete resources again. Do not delete saves or the last successful package."
  },
  {
-  "source": "这一步的失败还没归类：错误摘要里有失败阶段、退出码和错误原文，点「复制错误摘要」发给我们。",
-  "en": "This failure is not classified yet: the error summary has the failed stage, exit code and error text. Click \"Copy error summary\" and send it to us."
- },
- {
   "source": "磁盘空间不够：准备这个游戏需要更多空余空间。",
   "en": "Not enough disk space. Preparing this game needs more free space."
  },
@@ -5656,10 +5640,6 @@
   "en": "Open System Settings › Privacy & Security › Files and Folders (Removable Volumes for external drives) and allow this app to read the game file's location, or copy the game file to a local folder other than Downloads, then try again."
  },
  {
-  "source": "确认游戏文件所在磁盘已连接、文件没有损坏（换一个位置拷一份再放），然后重试；反馈时复制错误摘要。",
-  "en": "Make sure the drive holding the game file is connected and the file isn't damaged (copy it to another location and add it again), then try again. Copy the error summary when reporting."
- },
- {
   "source": "已自动安装 .NET SDK，但复查仍未通过，iPhone 包没有开始出。请在「设置 → 环境检查」查看 .NET 一项的说明，处理后再点「打 iPhone 包」。",
   "en": ".NET SDK was installed automatically, but the recheck still fails, so the iPhone package was not started. Open Settings → Environment check, follow the .NET item's instructions, then click “Pack for iPhone” again."
  },
@@ -5922,10 +5902,6 @@
  {
   "source": "检查网络后重试；还是不行就到下载页下载新版覆盖安装，当前版本和存档不受影响。",
   "en": "Check your network and try again. If it still fails, download the new version from the download page and install it over this one. Your current version and saves are not affected."
- },
- {
-  "source": "之前已经装到 iPhone 上的这款可以照常接着玩。点「复制错误摘要」发给我们，修好后更新 S2Arm 再出一次包。",
-  "en": "If this game is already on your iPhone, you can keep playing that copy. Click Copy error summary and send it to us; after the fix, update S2Arm and build again."
  },
  {
   "source": "这款游戏的着色器编译目前只能在 Mac 上完成，Windows 版暂不支持；请改用 Mac 版 S2Arm 出包。",
@@ -6714,14 +6690,6 @@
  {
   "source": "记下手机上现在的版本",
   "en": "Recording the version now on iPhone"
- },
- {
-  "source": "这款暂时打不了包，换一款官方游戏试试；如果确定是正版游戏，点「复制错误摘要」发给我们。",
-  "en": "This game can't be packaged yet. Try an official game; if you are sure this is a retail game, click \"Copy error summary\" and send it to us."
- },
- {
-  "source": "这款还没适配，点「复制错误摘要」发给我们，我们按它补上。",
-  "en": "This game isn't supported yet. Click \"Copy error summary\" and send it to us, and we'll add support."
  },
  {
   "source": "正在传输资源",
@@ -10912,10 +10880,6 @@
   "en": "This game can't be packed yet: we couldn't identify which graphics API it uses (NVN / Vulkan / OpenGL). Please send us a diagnostic so we can check whether we missed it."
  },
  {
-  "source": "苹果的登录服务器拒收了这次登录请求（回了「服务暂不可用」，还没到核对账号密码那一步），不是这台电脑的网络、Apple ID 或密码的问题，换网络、换 DNS 也没用。多半是苹果又调整了对第三方签名工具的规则：把 S2Arm 更新到最新版后再登录；最新版仍这样，点「复制错误摘要」发给我们。手机、已装的 App 和存档都没动。",
-  "en": "Apple's sign-in server refused this sign-in request (it answered \"service unavailable\" before checking your account). This is not a problem with this computer's network, your Apple ID or your password, and switching networks or DNS will not help. Apple most likely changed its rules for third-party signing tools: update S2Arm to the latest version and sign in again. If the latest version still shows this, click \"Copy error summary\" and send it to us. Your phone, installed apps and saves were not touched."
- },
- {
   "source": "开发者证书设置文件夹被系统锁住、S2Arm 进不去（多半是以前用管理员身份运行过 S2Arm），已把它挪到一边、建了新的：如果你用过自己的开发者证书，请在设置里重新导入一次。",
   "en": "Windows locked S2Arm out of its developer certificate settings folder (most likely because S2Arm was once run as administrator), so S2Arm moved it aside and made a new one. If you used your own developer certificate, import it again in Settings."
  },
@@ -11188,22 +11152,6 @@
   "en": "Install a general S2Arm (the \"S2Arm\" card at the front of the game library) and push again; if it really is a general S2Arm, reinstall this version's S2Arm.ipa with the tool you originally used, then click Retry for this device."
  },
  {
-  "source": "你的 Apple ID 在多个团队里，签名时没能定下用哪一个，所以没签。重新登录没有用。先把 S2Arm 更新到最新版再试；最新版仍这样，点「复制错误摘要」发给我们，或者换一个只在一个团队里的 Apple ID。手机、已装的 App 和存档都没动。",
-  "en": "Your Apple ID is in more than one team and it was not possible to tell which one to sign with, so nothing was signed. Signing in again will not help. Update S2Arm to the latest version and try again; if the latest version still shows this, click \"Copy error summary\" and send it to us, or use an Apple ID that is in only one team. Your phone, installed apps and saves were not touched."
- },
- {
-  "source": "你的 Apple ID 在多个团队里，签名时没能定下用哪一个，所以没签。重新登录没有用。在导出页点「打开 Impactor」→「设置」，给你的 Apple ID 选一次团队，再点这台的「重试」；还不行就把 S2Arm 更新到最新版，或点「复制错误摘要」发给我们。手机、已装的 App 和存档都没动。",
-  "en": "Your Apple ID is in more than one team and it was not possible to tell which one to sign with, so nothing was signed. Signing in again will not help. On the export page click \"Open Impactor\", go to Settings, pick a team for your Apple ID once, then click Retry for this device; if it still fails, update S2Arm to the latest version, or click \"Copy error summary\" and send it to us. Your phone, installed apps and saves were not touched."
- },
- {
-  "source": "苹果那边没有给这个 Apple ID 建签名团队，签不了。重新登录没有用。在浏览器打开 developer.apple.com/account，用这个 Apple ID 登录一次，同意开发者协议（免费，不用付费加入），再点「重试」；还不行就换一个 Apple ID，或点「复制错误摘要」发给我们。手机、已装的 App 和存档都没动。",
-  "en": "Apple has not set up a signing team for this Apple ID, so it cannot sign. Signing in again will not help. Open developer.apple.com/account in a browser, sign in with this Apple ID once and accept the developer agreement (free, no paid membership needed), then click \"Retry\"; if it still fails, use another Apple ID, or click \"Copy error summary\" and send it to us. Your phone, installed apps and saves are untouched."
- },
- {
-  "source": "签名工具停在一个要人选的问题上，S2Arm 没法替你回答，所以没签。和登录、手机连接没有关系。先把 S2Arm 更新到最新版再试；最新版仍这样，点「复制错误摘要」发给我们。手机、已装的 App 和存档都没动。",
-  "en": "The signing tool stopped at a question that needs a person's answer; S2Arm cannot answer it for you, so nothing was signed. It has nothing to do with the sign-in or the phone connection. Update S2Arm to the latest version and try again; if the latest version still shows this, click \"Copy error summary\" and send it to us. Your phone, installed apps and saves are untouched."
- },
- {
   "source": "手机上的 S2Arm 是用另一个签名团队（{0}）装的，这个 Apple ID 现在用不了那个团队。继续的话，会用团队 {1} 另装一个：手机上会有两个 S2Arm，旧存档留在原来那个里，不会删，但新的里看不见。",
   "en": "The S2Arm on your phone was installed with another signing team ({0}). This Apple ID can no longer use that team. If you continue, another S2Arm is installed with team {1}: the phone will have two S2Arm apps. Your old saves stay in the original one; they are not deleted, but the new one will not show them."
  },
@@ -11274,10 +11222,6 @@
  {
   "source": "这是内部真机测试用的检查：S 级优化补丁没打进程序，这次不起局。修好补丁或改写器后再跑一次。",
   "en": "This is an internal device-test check: the S-grade optimization patches did not go into the program, so this run was not started. Fix the patch or the rewriter and run it again."
- },
- {
-  "source": "推到手机没成功：按原因处理后点「重新推到手机」（没允许调试 → 在手机上允许这台电脑的 USB 调试；断开或没找到 → 检查数据线、重新连上；空间不足 → 在手机上腾出空间，游戏有几 GB；没装 S2Arm → 先在手机上装一次 S2Arm-Android 安装包（.apk）；其他 → 也可以手动把两个文件拷进手机的「放这里导入」文件夹，或复制错误摘要发给我们）。",
-  "en": "Sending to the phone failed. Fix the cause, then click Send to phone again (USB debugging not allowed → allow USB debugging from this computer on the phone; disconnected or not found → check the cable and reconnect; out of space → free up space on the phone, a game takes several GB; S2Arm not installed → install the S2Arm-Android .apk on the phone once; anything else → copy the two files into the phone's 放这里导入 folder yourself, or copy the error summary and send it to us)."
  },
  {
   "source": "adb 出错：{0}: {0}",
@@ -11378,10 +11322,6 @@
  {
   "source": "没找到 darling-run（bin/darling-run + libexec/darling）；离线着色器需要 Darling standalone",
   "en": "darling-run not found (bin/darling-run + libexec/darling); offline shaders need Darling standalone."
- },
- {
-  "source": "{0} 里没有 metal / air-lld；需要下载 Apple Metal Toolchain",
-  "en": "No metal / air-lld in {0}; download the Apple Metal Toolchain."
  },
  {
   "source": "没有 manifest.json / root/；需要随应用带的 Shell/",
@@ -11522,5 +11462,109 @@
  {
   "source": "先备份存档再卸载：打开手机上那个 App，把存档备份出来（它的文档里写了怎么备份），再从手机设置里卸载它，然后点「重新推到手机」。同一个包名、不同签名不能覆盖安装，卸载会把 App 里的存档一起删掉，所以这一步不替你点。",
   "en": "Back up your saves before uninstalling: open that app on the phone and back up its saves (its documentation explains how), uninstall it from the phone's Settings, then click Send to phone again. An app with the same package name but a different signature can't be installed over, and uninstalling deletes the saves inside the app, so S2Arm won't do this step for you."
+ },
+ {
+  "source": "这款的资源包里没有着色器库（shaders/），导出的包玩起来会卡，没有导出。请重新「打 iPhone 包」后再导出。",
+  "en": "This game's resource pack has no shader library (shaders/), so the exported package would stutter; nothing was exported. Build for iPhone again, then export."
+ },
+ {
+  "source": "资源传输中断（{0}）：{1} 太大，这次无法无线传输。请用数据线把 iPhone 连到 Mac，解锁后重新装到 iPhone。已传部分核对一致后会续传。",
+  "en": "Resource transfer interrupted ({0}): {1} is too large for this wireless transfer. Connect the iPhone to the Mac with a data cable, unlock it, and retry the installation. The transfer will resume if the part already copied matches."
+ },
+ {
+  "source": "withoutShaders 仅支持 Mac 打包（build）与打 iPhone 包（ipa）任务的布尔值。",
+  "en": "withoutShaders only accepts a boolean for Mac build (build) and iPhone package (ipa) tasks."
+ },
+ {
+  "source": "所选本体文件不完整（只有 {0} MB，缺游戏主程序）：出包读不到游戏程序，不是这款不支持。",
+  "en": "The selected base game file is incomplete (only {0} MB, the game's main program is missing): the build can't read the game's program. This doesn't mean the game is unsupported."
+ },
+ {
+  "source": "所选本体文件不完整（缺游戏主程序）：出包读不到游戏程序，不是这款不支持。",
+  "en": "The selected base game file is incomplete (the game's main program is missing): the build can't read the game's program. This doesn't mean the game is unsupported."
+ },
+ {
+  "source": "从自己的主机重新导出这款的完整本体（通常有几 GB），确认文件大小正常后重新导入再出包。",
+  "en": "Export the complete base game again from your own console (usually several GB), check that the file size looks right, then import it again and build."
+ },
+ {
+  "source": "这次随包管线只出了一部分（{0}），没编成的画面第一次遇到要手机现编",
+  "en": "Prebuilt pipelines were only partly made this time ({0}); scenes that were not compiled are compiled on the device the first time they appear"
+ },
+ {
+  "source": "游戏照常能玩，只是没编成的那部分画面第一次遇到要手机现编，开头会卡一下、更费电（编过的会记住）。请导出诊断反馈给我们，修好后重新出包就能带全。",
+  "en": "The game still works; only the scenes that were not compiled are compiled on the device the first time they appear, so the start stutters a little and uses more power (compiled ones are remembered). Please export diagnostics and send them to us; once fixed, exporting again will include them all."
+ },
+ {
+  "source": "{0} 里的 metal / air-lld 不是 MetalToolchain {1}（{2}）；需要重新下载",
+  "en": "The metal / air-lld in {0} are not MetalToolchain {1} ({2}); download it again."
+ },
+ {
+  "source": "设备没连上：所选 {0} 款已在电脑上更新好。连上设备后再点「更新所选」把它们推过去（只推变了的）。",
+  "en": "The device is not connected: the {0} selected games were updated on this computer. Connect the device and choose \"Update selected\" again to send them (only what changed is sent)."
+ },
+ {
+  "source": "连上设备、解锁并信任这台电脑后，再点一次「更新所选」：只推这次更新过的部分。",
+  "en": "Connect the device, unlock it and trust this computer, then choose \"Update selected\" again: only the updated parts are sent."
+ },
+ {
+  "source": "这款已在更新中：等它做完就好，不用再点。",
+  "en": "This game is already updating: wait for it to finish, no need to click again."
+ },
+ {
+  "source": "查看本任务日志和失败阶段，按提示修复后重试；还不行就点「故障报修」发给我们。",
+  "en": "Review this task's log and failed stage, follow the repair instructions and retry. If it still fails, click \"Report a problem\" to send it to us."
+ },
+ {
+  "source": "检查原始游戏文件是否完整，重新导入后再试；仍失败就点「故障报修」发给我们。",
+  "en": "Check that the original game files are complete, then import and retry. If it still fails, click \"Report a problem\" to send it to us."
+ },
+ {
+  "source": "这一步的失败还没归类：点「故障报修」把诊断发给我们，里面带着失败阶段、退出码和错误原文。",
+  "en": "This failure is not classified yet: click \"Report a problem\" to send us the diagnostics; they include the failed stage, exit code and error text."
+ },
+ {
+  "source": "确认游戏文件所在磁盘已连接、文件没有损坏（换一个位置拷一份再放），然后重试；还不行就点「故障报修」发给我们。",
+  "en": "Make sure the drive holding the game file is connected and the file isn't damaged (copy it to another location and add it again), then try again. If it still fails, click \"Report a problem\" to send it to us."
+ },
+ {
+  "source": "之前已经装到 iPhone 上的这款可以照常接着玩。点「故障报修」发给我们，修好后更新 S2Arm 再出一次包。",
+  "en": "If this game is already on your iPhone, you can keep playing that copy. Click \"Report a problem\" to send it to us; after the fix, update S2Arm and build again."
+ },
+ {
+  "source": "这款暂时打不了包，换一款官方游戏试试；如果确定是正版游戏，点「故障报修」发给我们。",
+  "en": "This game can't be packaged yet. Try an official game; if you are sure this is a retail game, click \"Report a problem\" and send it to us."
+ },
+ {
+  "source": "这款还没适配，点「故障报修」发给我们，我们按它补上。",
+  "en": "This game isn't supported yet. Click \"Report a problem\" and send it to us, and we'll add support."
+ },
+ {
+  "source": "苹果的登录服务器拒收了这次登录请求（回了「服务暂不可用」，还没到核对账号密码那一步），不是这台电脑的网络、Apple ID 或密码的问题，换网络、换 DNS 也没用。多半是苹果又调整了对第三方签名工具的规则：把 S2Arm 更新到最新版后再登录；最新版仍这样，点「故障报修」发给我们。手机、已装的 App 和存档都没动。",
+  "en": "Apple's sign-in server refused this sign-in request (it answered \"service unavailable\" before checking your account). This is not a problem with this computer's network, your Apple ID or your password, and switching networks or DNS will not help. Apple most likely changed its rules for third-party signing tools: update S2Arm to the latest version and sign in again. If the latest version still shows this, click \"Report a problem\" and send it to us. Your phone, installed apps and saves were not touched."
+ },
+ {
+  "source": "你的 Apple ID 在多个团队里，签名时没能定下用哪一个，所以没签。重新登录没有用。先把 S2Arm 更新到最新版再试；最新版仍这样，点「故障报修」发给我们，或者换一个只在一个团队里的 Apple ID。手机、已装的 App 和存档都没动。",
+  "en": "Your Apple ID is in more than one team and it was not possible to tell which one to sign with, so nothing was signed. Signing in again will not help. Update S2Arm to the latest version and try again; if the latest version still shows this, click \"Report a problem\" and send it to us, or use an Apple ID that is in only one team. Your phone, installed apps and saves were not touched."
+ },
+ {
+  "source": "你的 Apple ID 在多个团队里，签名时没能定下用哪一个，所以没签。重新登录没有用。在导出页点「打开 Impactor」→「设置」，给你的 Apple ID 选一次团队，再点这台的「重试」；还不行就把 S2Arm 更新到最新版，或点「故障报修」发给我们。手机、已装的 App 和存档都没动。",
+  "en": "Your Apple ID is in more than one team and it was not possible to tell which one to sign with, so nothing was signed. Signing in again will not help. On the export page click \"Open Impactor\", go to Settings, pick a team for your Apple ID once, then click Retry for this device; if it still fails, update S2Arm to the latest version, or click \"Report a problem\" and send it to us. Your phone, installed apps and saves were not touched."
+ },
+ {
+  "source": "苹果那边没有给这个 Apple ID 建签名团队，签不了。重新登录没有用。在浏览器打开 developer.apple.com/account，用这个 Apple ID 登录一次，同意开发者协议（免费，不用付费加入），再点「重试」；还不行就换一个 Apple ID，或点「故障报修」发给我们。手机、已装的 App 和存档都没动。",
+  "en": "Apple has not set up a signing team for this Apple ID, so it cannot sign. Signing in again will not help. Open developer.apple.com/account in a browser, sign in with this Apple ID once and accept the developer agreement (free, no paid membership needed), then click \"Retry\"; if it still fails, use another Apple ID, or click \"Report a problem\" and send it to us. Your phone, installed apps and saves are untouched."
+ },
+ {
+  "source": "签名工具停在一个要人选的问题上，S2Arm 没法替你回答，所以没签。和登录、手机连接没有关系。先把 S2Arm 更新到最新版再试；最新版仍这样，点「故障报修」发给我们。手机、已装的 App 和存档都没动。",
+  "en": "The signing tool stopped at a question that needs a person's answer; S2Arm cannot answer it for you, so nothing was signed. It has nothing to do with the sign-in or the phone connection. Update S2Arm to the latest version and try again; if the latest version still shows this, click \"Report a problem\" and send it to us. Your phone, installed apps and saves are untouched."
+ },
+ {
+  "source": "推到手机没成功：按原因处理后点「重新推到手机」（没允许调试 → 在手机上允许这台电脑的 USB 调试；断开或没找到 → 检查数据线、重新连上；空间不足 → 在手机上腾出空间，游戏有几 GB；没装 S2Arm → 先在手机上装一次 S2Arm-Android 安装包（.apk）；其他 → 也可以手动把两个文件拷进手机的「放这里导入」文件夹，或点「故障报修」发给我们）。",
+  "en": "Sending to the phone failed. Fix the cause, then click Send to phone again (USB debugging not allowed → allow USB debugging from this computer on the phone; disconnected or not found → check the cable and reconnect; out of space → free up space on the phone, a game takes several GB; S2Arm not installed → install the S2Arm-Android .apk on the phone once; anything else → copy the two files into the phone's 放这里导入 folder yourself, or click \"Report a problem\" to send it to us)."
+ },
+ {
+  "source": "这次安装会顶掉手机上的{0}：你的描述文件只允许一个包名（{1}），装上后被顶掉的那个就打不开了。它的存档还留在手机上这个包名的数据里，以后换回来接着能玩。",
+  "en": "This install replaces {0} on the device: your provisioning profile allows only one bundle ID ({1}), so the replaced app stops opening. Its saves stay on the device under that bundle ID and come back if you switch back."
  }
 ]

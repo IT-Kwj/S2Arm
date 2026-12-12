@@ -8,6 +8,7 @@
 void mtl_init(void);
 void nvn_be_vbuf_stats(uint64_t *resolve, uint64_t *reuse, uint64_t *set, uint64_t *skip);
 void nvn_be_set_depth_zero(int on);          // NVN depth mode: 1 = near is 0 (D3D / Metal), 0 = near is -w (GL, NVN's default); picks the vertex shaders' entry point (see shader_load in nvn_mtl.m)
+int nvn_pso_prebuild(long *lines, uint64_t *compiled, uint64_t *written);   // 出包末尾预建开局管线（nvn_mtl.m）：0 建完 / 1 失败 / 2 本进程图形层已起过
 void nvn_be_set_origin_lower_left(int on);
 void nvn_be_set_present_lower_left(int on);   // the presented window's origin at WindowInitialize (hle_nvn.c win_t.present_ll): 1 = its image is stored bottom-up, flipped at present   // NVN window origin: 1 = lower left (GL, NVN's default), 0 = upper left (D3D / Metal); see nvn_mtl.m
 void bf_want_note(const char *key);
@@ -57,6 +58,9 @@ int nvn_be_xq_owed(const void *sync, void **q);                 // 这个同步�
 int nvn_be_xq_owed_wait(const void *sync, uint64_t ns);         // 等欠着的栅栏发布，最多 ns 纳秒；1 = 已发布
 void nvn_be_xq_wait_queue(void *q, void *owner);                // QueueWaitSync(q, 欠在 owner 上的栅栏)：q 之后的提交排在 owner 停住的工作后面
 
+#define NVN_FENCE_SOLO (1ull << 62)   // XQ2: a sync fence taken on an NVN queue that replays onto the second Metal queue; reached when that queue's work is (not everything before it)
+uint64_t nvn_be_queue_fence(void *q);                   // QueueFenceSync's value for queue q: the last fence, NVN_FENCE_SOLO-tagged when q's work is on the second Metal queue
+void nvn_be_xq2_queue_wait_sync(void *q, uint64_t fence);   // QueueWaitSync: queue q's later work waits for that fence on the GPU (XQ2: only the second Metal queue needs it)
 uint64_t nvn_be_last_fence(void);                       // Fence value of the most recent submit (0 = never submitted)
 int nvn_be_wait(uint64_t fence, uint64_t timeout_ns);   // Returns 1 when the GPU has completed up to fence, 0 on timeout
 void nvn_be_finish(void);                               // Wait for all submitted commands to complete

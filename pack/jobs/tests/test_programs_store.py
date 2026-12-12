@@ -222,8 +222,13 @@ class ProgramStoreTests(unittest.TestCase):
                 return ipa.adopt_product(self.c)
         r = go()
         pack = layout.ios_pack(self.c, GID); man = json.loads((pack / "manifest.json").read_text())
-        self.assertTrue((pack / "game.img").is_file(), "① 库里有 game.img")
-        self.assertFalse((pack / "romfs.std").exists(), "① 库里不再有 romfs.std")
+        # 12-09 起只写虚拟描述 game.img.v（pack/img.py VIRTUAL）：不落整份 game.img；现拼出的 IMG 的 RomFS 段 = 来源 romfs.std 逐字节
+        import importlib.util as _iu; _s = _iu.spec_from_file_location("s2a_pack_img_t", Path(programs.__file__).resolve().parents[1] / "img.py"); img = _iu.module_from_spec(_s); _s.loader.exec_module(img)   # 按文件路径加载（同 sgrade_bf._img）：别把 pack/ 插进模块路径，pack/pack.py 会顶掉包名 pack
+        self.assertFalse((pack / "game.img").exists(), "① 库里不落整份 game.img"); self.assertTrue((pack / "game.img.v").is_file(), "① 库里有虚拟描述 game.img.v")
+        h = img.header(str(pack / "game.img"))
+        with img.open_img(str(pack / "game.img")) as f: f.seek(h["romfs"][0]); seg = f.read(h["romfs"][1])
+        self.assertEqual(seg, (src / "romfs.std").read_bytes(), "① 现拼 IMG 的 RomFS 段 = 来源 romfs.std")
+        self.assertFalse((pack / "romfs.std").exists(), "① 库里顶层不再有 romfs.std")
         self.assertEqual(man.get("format"), "img"); self.assertNotEqual(man.get("index_sha256"), "P1"); self.assertEqual(r["packId"], man["index_sha256"])
         self.assertEqual(sorted(str(p.relative_to(src)) for p in src.rglob("*")), before, "② 来源不动")
         r2 = go()
