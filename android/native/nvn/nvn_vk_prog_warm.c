@@ -512,13 +512,10 @@ int nvk_prog_warm_input(const uint8_t identity[32], uint8_t *out, size_t cap, si
     uint8_t psha[32], csha[32], dkey[32], now[32]; int32_t abi = 0;
     char closure[S2A_INPUT_IDENTITY_CLOSURE_MAX];
     struct s2a_input_identity_decoded *d = malloc(sizeof *d);
-    int ok = d && !fetch_facts(psha, csha, dkey, &abi, closure) &&
-             !reident(d, out, blank, blen, sm, abi, closure, psha, now) && !memcmp(now, identity, 32);
-    if (ok) {   // reident 只写了 enc，长度按同一编码器再量一次（同输入同输出）
-        size_t n = 0;
-        ok = !s2a_input_identity_encode(&d->id, out, cap, &n);
-        *out_len = n;
-    }
+    size_t n = 0;
+    int ok = d && !fetch_facts(psha, csha, dkey, &abi, closure, NULL) &&
+             !reident(d, out, blank, blen, sm, abi, closure, psha, now, &n) && !memcmp(now, identity, 32);
+    if (ok) *out_len = n;   // reident 写进 out 的编码长度
     free(d); free(blank);
     return ok;
 }
