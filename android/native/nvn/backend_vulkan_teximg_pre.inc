@@ -72,7 +72,7 @@ static pthread_cond_t g_tip_cv;
 static int g_tip_cv_ready;
 static pthread_t g_tip_thread;
 static int g_tip_on;
-static int g_tip_started, g_tip_running, g_tip_stopping;
+static int g_tip_started, g_tip_running, g_tip_stopping, g_tip_load_manifest;
 static int g_tip_dirty;
 static uint64_t g_tip_dirty_since;
 static uint64_t g_tip_budget_bytes, g_tip_open_ns;
@@ -649,7 +649,11 @@ static int tip_prewarm_one(const struct tip_row *r, int *out_stop, int *out_full
 
 static void *tip_worker(void *unused) {
     (void)unused;
-    struct tip_row *disk = calloc(TIP_MAX_ROWS, sizeof *disk);
+    pthread_mutex_lock(&g_tip_mu);
+    const int load_manifest = g_tip_load_manifest;
+    g_tip_load_manifest = 0;
+    pthread_mutex_unlock(&g_tip_mu);
+    struct tip_row *disk = load_manifest ? calloc(TIP_MAX_ROWS, sizeof *disk) : NULL;
     uint32_t n_disk = 0;
     if (disk) {
         unsigned version = 0;
@@ -854,6 +858,16 @@ static void *tip_worker(void *unused) {
     return NULL;
 }
 
+static void tip_ensure_worker_locked(void) {
+    if (g_tip_started || g_tip_stopping || !g_tip_path[0]) return;
+    g_tip_running = 1;
+    if (pthread_create(&g_tip_thread, NULL, tip_worker, NULL) == 0) {
+        g_tip_started = 1;
+    } else {
+        g_tip_running = 0;
+    }
+}
+
 static void tip_open(const char *cache_dir) {
     pthread_mutex_lock(&g_tip_mu);
     if (!g_tip_cv_ready) {
@@ -878,7 +892,7 @@ static void tip_open(const char *cache_dir) {
     __atomic_store_n(&g_tip_refill_ok, 0, __ATOMIC_RELAXED);
     memset(g_tip_stat, 0, sizeof g_tip_stat);
     tip_sync_avail_locked();
-    g_tip_started = g_tip_running = g_tip_stopping = g_tip_dirty = 0;
+    g_tip_started = g_tip_running = g_tip_stopping = g_tip_load_manifest = g_tip_dirty = 0;
     g_tip_dirty_since = 0;
     g_tip_dir[0] = g_tip_path[0] = 0;
 
@@ -902,11 +916,11 @@ static void tip_open(const char *cache_dir) {
     if (g_tip_on && cache_dir && cache_dir[0] && g_tip_budget_bytes > 0) {
         snprintf(g_tip_dir, sizeof g_tip_dir, "%s", cache_dir);
         snprintf(g_tip_path, sizeof g_tip_path, "%s/teximg_pre.tsv", cache_dir);
-        g_tip_running = 1;
-        if (pthread_create(&g_tip_thread, NULL, tip_worker, NULL) == 0) {
-            g_tip_started = 1;
-        } else {
-            g_tip_running = 0;
+        if (access(g_tip_path, R_OK) == 0) {
+            g_tip_load_manifest = 1;
+            tip_ensure_worker_locked();
+        } else if (g_tip_diag) {
+            g_tip_diag_scanned = 1;
         }
     }
     pthread_mutex_unlock(&g_tip_mu);
@@ -916,7 +930,19 @@ static int tip_stop_until(uint64_t deadline) {
     pthread_mutex_lock(&g_tip_mu);
     if (!g_tip_started) {
         g_tip_stopping = 1;
+        struct tip_row *snap = NULL;
+        uint32_t snap_n = 0;
+        if (g_tip_dirty && g_tip_path[0] && g_tip_nrow) {
+            snap_n = g_tip_nrow;
+            snap = malloc(snap_n * sizeof *snap);
+            if (snap) memcpy(snap, g_tip_rows, snap_n * sizeof *snap);
+            g_tip_dirty = 0;
+        }
         pthread_mutex_unlock(&g_tip_mu);
+        if (snap) {
+            tip_write_manifest(snap, snap_n);
+            free(snap);
+        }
         return 1;
     }
     g_tip_stopping = 1;
@@ -1075,11 +1101,12 @@ static void tip_note_live(const struct teximg_key *key, uint64_t req_bytes, uint
         const int pi = tip_plan_find_locked(h, key);
         if (pi >= 0) g_tip_plan[pi].fg_cold++;
     }
-    if (changed && g_tip_path[0]) {
+    if (changed && g_tip_path[0] && !g_tip_stopping) {
         if (!g_tip_dirty) {
             g_tip_dirty = 1;
             g_tip_dirty_since = now_ns();
         }
+        tip_ensure_worker_locked();
         pthread_cond_signal(&g_tip_cv);
     }
     pthread_mutex_unlock(&g_tip_mu);
