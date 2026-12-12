@@ -213,6 +213,17 @@ def file_sha256(path):
     return h.hexdigest()
 
 
+# 自家镜像（维护者 12-12：国内直连 GitHub 常读超时）：登记了 SHA-256 的下载项先试 <镜像>/<SHA-256>，取不到再按登记的地址逐个试；
+#   发版流程把登记表里每一项按 SHA-256 灌进镜像（以后新加的项不用逐个补地址）。按 SHA-256 核，镜像里放的不对照样不用
+MIRROR = os.environ.get("S2A_DOWNSTREAM_MIRROR", "https://dl.s2arm.com/mirror/")
+
+
+def fetch_order(urls, sha):
+    """下载尝试顺序：镜像（有 SHA-256 才有）试一遍在最前，登记的地址各试两遍（核不上 / 断了重下一遍）"""
+    m = MIRROR + sha if MIRROR and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha) else None
+    return ([m] if m else []) + [u for u in urls if u != m for _ in (1, 2)]
+
+
 def bundle_dir(c, scheme):
     b = scheme["bundle"]
     return contained(c.private, c.private / "downstream" / scheme["id"] / b["sha256"][:16])
@@ -236,7 +247,7 @@ def fetch_bundle(c, scheme, progress=None):
         last = ""
         if not (z.is_file() and file_sha256(z) == b["sha256"]):
             z.unlink(missing_ok=True)
-            for url in [u for u in b["urls"] for _ in (1, 2)]:
+            for url in fetch_order(b["urls"], b["sha256"]):
                 part = z.with_suffix(".part")
                 try:
                     with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "S2Arm"}), timeout=60) as r, open(part, "wb") as f:
