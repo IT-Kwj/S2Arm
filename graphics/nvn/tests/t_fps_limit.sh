@@ -155,7 +155,7 @@ run_case() {
         # 门禁的树会被下一局复用，格子日志留不住、只剩红摘要：把这一格判红的那几行和末 4 行随红打出来。
         #   行首用「✗」：graphics/gate.sh evidence 摘 ^(✗ |不通 |FAIL) 前 20 行（同 t_present_settings.sh）
         #   先打窗口状态（被测窗口可见 / 被遮挡 / 前台）：真实呈现回调 0 张时用它分「窗口没上屏（环境）」和「上屏路径在负载下饿死（缺陷）」
-        { /usr/bin/grep -a '^窗口状态' "$out/$name.log" | sort -u | head -n 2
+        { /usr/bin/grep -a '^窗口状态' "$out/$name.log" | head -n 4
           /usr/bin/grep -aE '^(FAIL |UNTESTED)|command buffer.*error|GPU Address Fault|Page ?Fault|FATAL|failed assertion|Metal Validation Error' "$out/$name.log" | head -n 6
           tail -n 4 "$out/$name.log"; } 2> /dev/null | cut -c1-200 | sed "s/^/✗ 尾 ${name}｜/" >&2
     fi
