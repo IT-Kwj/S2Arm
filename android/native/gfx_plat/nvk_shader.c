@@ -156,7 +156,11 @@ static int shader_compile_admit(void) {
 
 struct warm_rep_key { void *sh[RP_PROG_STAGES]; struct nvk_warm_draw draw; };
 struct lp_prepared;
-struct entry { struct rp_prog prog; struct nvk_prog_note_proof note_proof; struct nvk_warm_draw draw; struct lp_prepared *prepared; int failed; int warm; int warm_hit; uint8_t nowindow_seed; uint8_t nowindow_reused; uint8_t numeric_checked; struct s2a_frag_outputs outputs; uint8_t outputs_unknown; uint8_t fact_ok; uint32_t fact_mask[4]; uint8_t res_ok; uint8_t res_key[32]; uint8_t seen; };   // res_key：这份程序的结果合并比对键（结果摘要 / 负载长度 / 阶段数 / c1 的 SHA-256，见 alias_key_hash；结果合并 #1355）；seen：rp_shader_reset 按「同一 entry 只释放一次」去重时的临时标记   // fact_*：结果字节里读出的「编译器实际读了哪些绑定事实」（nvk_shader_fact_cache.h），work_run 里算好，发布后由提交线程入表   // warm：预热带发布；warm_hit：已被真实 draw 采用过一次（验收计数口径）
+// 事实复用的探查键（nvk_shader_fact_cache.h 头注释）：编译器探查过的贴图事实位置。p 指向会话级只增区，条目按值拷也安全。
+#define FACT_PROBE_MAX 64
+struct fact_probe { uint32_t handle; int16_t cb; uint8_t st; };
+struct fact_probes { uint16_t n; uint8_t on; const struct fact_probe *p; };
+struct entry { struct rp_prog prog; struct nvk_prog_note_proof note_proof; struct nvk_warm_draw draw; struct lp_prepared *prepared; int failed; int warm; int warm_hit; uint8_t nowindow_seed; uint8_t nowindow_reused; uint8_t numeric_checked; struct s2a_frag_outputs outputs; uint8_t outputs_unknown; uint8_t fact_ok; uint32_t fact_mask[4]; struct fact_probes fact_probes; uint8_t res_ok; uint8_t res_key[32]; uint8_t seen; };   // res_key：这份程序的结果合并比对键（结果摘要 / 负载长度 / 阶段数 / c1 的 SHA-256，见 alias_key_hash；结果合并 #1355）；seen：rp_shader_reset 按「同一 entry 只释放一次」去重时的临时标记   // fact_*：结果字节里读出的「编译器实际读了哪些绑定事实」（nvk_shader_fact_cache.h），work_run 里算好，发布后由提交线程入表   // warm：预热带发布；warm_hit：已被真实 draw 采用过一次（验收计数口径）
 // 只要绑定反射（rp_shader_reflect_compute，张量核超分网络顶替）：置位期间 build_compute 只解析绑定、不装着色器，resolve_compute_slow 只取在手的结果字节（离线库 / 跨局缓存 / 出包预编库）、
 //   不现编、不发布进 g_progs（同 iOS nvn_mtl.m t_refl_only）。出包预编库按 reflect_only 取（libpack_fetch）：只要绑定表，不核存储窗口变体 / 能力 / 共享内存这些执行闸。只在提交线程上置位
 static _Thread_local int t_cs_refl;
@@ -1116,6 +1120,58 @@ static void fill_facts(const struct rp_shader_req *q, const struct s2a_direct_co
 }
 
 #include "nvk_shader_fact_cache.h"
+// 预热带发布的程序进事实复用表（12-12）：变体表只有提交线程读写，预热线程把「基键 + 变体键 + 掩码 / 探查」算好放进这条待登记链，
+//   提交线程在查表前（rp 解析 1b）倒进表里。没有这一步，上一局的程序这一局按新身份（只差没读过的贴图事实）来查时永远查不到，
+//   每局都现编、现建管线（真机：同路线每局约 120 个程序换新身份，两局新记身份交集 0）。epoch：会话换代后旧链作废（条目已随 reset 释放）。
+struct fact_warm_pend { struct fact_warm_pend *next; uint64_t epoch; uint8_t base[32], key[32]; uint32_t mask[4]; struct fact_probes probes; const struct rp_prog *prog; };
+static pthread_mutex_t g_fwp_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct fact_warm_pend *g_fwp;
+static _Atomic unsigned g_fwp_n;
+static _Atomic unsigned long long g_n_fact_warm;   // 读数：预热程序登记进复用表的份数
+static void fact_warm_drop_all(void) {
+    pthread_mutex_lock(&g_fwp_mu);
+    struct fact_warm_pend *q = g_fwp; g_fwp = NULL; atomic_store(&g_fwp_n, 0);
+    pthread_mutex_unlock(&g_fwp_mu);
+    while (q) { struct fact_warm_pend *n = q->next; free(q); q = n; }
+}
+// [预热线程] 发布之前（entry 还归本线程）：取这份程序的本局规范输入，算基键与变体键，备好一条待登记项。只备能复用的：
+//   带探查记录的（不看形状），或位置掩码且本身份事实表形状合格的；其余照旧只按全身份命中。发布成功后 fact_warm_push 挂链
+//   （发布之后 entry 归缓存，会话收尾可能释放它，所以这里不在发布后读 entry）。
+static struct fact_warm_pend *fact_warm_prepare(const uint8_t identity[32], const struct entry *e) {
+    if (!e || e->failed || !e->fact_ok) return NULL;
+    uint8_t *buf = malloc(S2A_INPUT_IDENTITY_MAX);
+    struct s2a_input_identity_decoded *d = malloc(sizeof *d);
+    size_t n = 0;
+    struct fact_warm_pend *pe = calloc(1, sizeof *pe);
+    int ok = buf && d && pe && nvk_prog_warm_input(identity, buf, S2A_INPUT_IDENTITY_MAX, &n) &&
+             !s2a_input_identity_decode(buf, n, d, NULL, 0) &&
+             (e->fact_probes.on || fact_cache_shape(&d->id)) &&
+             fact_cache_hash(&d->id, NULL, pe->base) && fact_cache_key(&d->id, e->fact_mask, &e->fact_probes, pe->key);
+    if (ok) { memcpy(pe->mask, e->fact_mask, sizeof pe->mask); pe->probes = e->fact_probes; pe->prog = &e->prog; }
+    else { free(pe); pe = NULL; }
+    free(d); free(buf);
+    return pe;
+}
+static void fact_warm_push(struct fact_warm_pend *pe, uint64_t epoch) {
+    if (!pe) return;
+    pe->epoch = epoch;
+    pthread_mutex_lock(&g_fwp_mu);
+    pe->next = g_fwp; g_fwp = pe; atomic_fetch_add(&g_fwp_n, 1);
+    pthread_mutex_unlock(&g_fwp_mu);
+}
+// [提交线程] 待登记链倒进变体表（同一会话代际的才收）。
+static void fact_warm_drain(void) {
+    if (!atomic_load_explicit(&g_fwp_n, memory_order_relaxed)) return;
+    pthread_mutex_lock(&g_fwp_mu);
+    struct fact_warm_pend *q = g_fwp; g_fwp = NULL; atomic_store(&g_fwp_n, 0);
+    pthread_mutex_unlock(&g_fwp_mu);
+    const uint64_t now = g_progs_epoch;
+    while (q) {
+        struct fact_warm_pend *n = q->next;
+        if (q->epoch == now) { fact_cache_put(q->base, q->key, q->mask, &q->probes, q->prog); atomic_fetch_add(&g_n_fact_warm, 1); }
+        free(q); q = n;
+    }
+}
 
 // fd_binding → 后端布局项（核心按 src_kind / src_reg 绑定）。0 = 这一项首版不支持
 static int layout_ent(const struct fd_binding *b, nvn_gpu_layout_ent *e) {
@@ -2431,7 +2487,7 @@ static void prog_tally_text(char *b, size_t bn) {
             (unsigned long long)atomic_load(&g_n_alias_nores), (unsigned long long)atomic_load(&g_n_alias_nofile), (unsigned long long)atomic_load(&g_n_alias_badfile), (unsigned)resn);
     }
     const size_t used = strnlen(b, bn);   // 事实复用读数：命中的新身份数（不进「合计」节拍：命中不发布新程序）
-    if (used + 1 < bn) snprintf(b + used, bn - used, "、事实复用 命中 %llu、句柄坐标 照库种 %llu / 报缺学 %llu", (unsigned long long)atomic_load(&g_n_fact),
+    if (used + 1 < bn) snprintf(b + used, bn - used, "、事实复用 命中 %llu（预热登记 %llu）、句柄坐标 照库种 %llu / 报缺学 %llu", (unsigned long long)atomic_load(&g_n_fact), (unsigned long long)atomic_load(&g_n_fact_warm),
                                 (unsigned long long)atomic_load(&g_ubo_seeded), (unsigned long long)atomic_load(&g_ubo_learnt));
     {   // 库键去重读数（见 lp_note_keys）
         uint32_t nks = 0, nsk = 0;
@@ -2909,7 +2965,7 @@ static struct entry *work_run(const struct work_snap *s, enum nvn_lf_event lf_re
 #endif
     if (e && !e->failed && have_res && alias_on()) entry_set_res(e, rsha, (uint64_t)len, s->nst);
     // 事实复用（#1187 nvk_shader_fact_cache.h）：结果字节在这里释放，掩码先算好挂在 entry 上（纯函数，后台线程也能算）
-    if (e && !e->failed && !(s->stages & 0x18u)) e->fact_ok = (uint8_t)fact_cache_mask(bytes, len, &e->prog, e->fact_mask);
+    if (e && !e->failed && !(s->stages & 0x18u)) e->fact_ok = (uint8_t)fact_cache_mask(bytes, len, &e->prog, e->fact_mask, &e->fact_probes);
     free(bytes);
     return e;
 }
@@ -3061,7 +3117,8 @@ static struct entry *warm_work_run(const struct nvk_prog_rec *rec, int nst) {
     if (!compute && e && !e->failed && have_res && alias_on()) entry_set_res(e, rsha, (uint64_t)len, nst);
     // 结果合并命中时前台要把事实复用（#1187）登记到这份程序上，登记要用「编译器实际读了哪些绑定事实」的掩码：
     // 前台自己建的（work_run）本来就算好了，预热带建的也要算（纯函数，后台线程能算）。关着开关时保持原样不算。
-    if (!compute && e && !e->failed && !(rec->stage_mask & 0x18u) && alias_on()) e->fact_ok = (uint8_t)fact_cache_mask(bytes, len, &e->prog, e->fact_mask);
+    // 事实复用掩码 / 探查（纯函数，后台能算）：前台结果合并命中时要它，预热发布的程序登记进复用表也要它（fact_warm_note）。
+    if (!compute && e && !e->failed && !(rec->stage_mask & 0x18u)) e->fact_ok = (uint8_t)fact_cache_mask(bytes, len, &e->prog, e->fact_mask, &e->fact_probes);
     free(bytes);
     return e;
 }
@@ -3907,8 +3964,11 @@ static int resolve_candidate(const struct rp_shader_req *q, const struct rp_prog
     { const struct rp_prog *fa = nvn_hm_get(&g_fact_aliases, sha);
       if (fa && !fa->lib_bad) { *out = fa; return 0; } }
     uint8_t fact_base[32];
-    const int reusable = fact_cache_shape(&id) && fact_cache_hash(&id, NULL, fact_base);
-    if (reusable && (*out = fact_cache_find(&id, fact_base)) && !(*out)->lib_bad) {
+    // 基键能算就可复用；形状只约束位置掩码变体（探查变体不看形状，见 nvk_shader_fact_cache.h）。
+    const int shape_ok = fact_cache_shape(&id);
+    const int reusable = fact_cache_hash(&id, NULL, fact_base);
+    if (reusable) fact_warm_drain();   // 预热带发布的程序先登记进变体表（提交线程独占这张表）
+    if (reusable && (*out = fact_cache_find(&id, fact_base, shape_ok)) && !(*out)->lib_bad) {
         nvn_hm_put(&g_fact_aliases, sha, (void *)*out);
         atomic_fetch_add_explicit(&g_n_fact, 1, memory_order_relaxed);
         return 0;
@@ -3923,7 +3983,7 @@ static int resolve_candidate(const struct rp_shader_req *q, const struct rp_prog
             *out = &ae->prog;
             // 与下面「正常发布后」同一处登记：合并命中的身份也进事实复用表。否则只靠前台建过的程序登记事实，合并之后前台几乎不建了，
             // 「只差编译器没读的贴图事实」的新身份（盘上没有它的文件）就失去复用、退回现场编（真机一局 3 → 198 次）。
-            if (reusable && ae->fact_ok) fact_cache_keep_mask(&id, fact_base, ae->fact_mask, &ae->prog);
+            if (reusable && ae->fact_ok) fact_cache_keep_mask(&id, fact_base, ae->fact_mask, &ae->fact_probes, shape_ok, &ae->prog);
             const uint64_t note_begin = prog_diag_start(diag);
             prog_note_use(sha, stages, nst, &id, idbuf, idlen, ae, NULL, proof, diag);
             prog_diag_end(diag, GPD_NOTE, note_begin);
@@ -4035,7 +4095,7 @@ static int resolve_candidate(const struct rp_shader_req *q, const struct rp_prog
         return rc;
     }
     *out = &use->prog;
-    if (reusable && use->fact_ok) fact_cache_keep_mask(&id, fact_base, use->fact_mask, &use->prog);
+    if (reusable && use->fact_ok) fact_cache_keep_mask(&id, fact_base, use->fact_mask, &use->fact_probes, shape_ok, &use->prog);
     // c1 整段从发布出去的程序对象抄（它就是按这次快照建的，逐字节一致；对象归缓存、活到会话收尾，快照已经放了）：
     //   预热产品必须与这次真实解析的程序逐位一致（rp_draw 对 c1 不齐直接跳过绘制）。
     const uint64_t note_begin = prog_diag_start(diag);
@@ -4441,6 +4501,7 @@ int rp_shader_lib_reject(const struct rp_prog *p) {
 }
 unsigned rp_shader_fact_entries(void) { return g_fact_aliases.n + g_fact_variants.n; }   // 只有提交线程读写，同别名表
 void rp_shader_reset(void) {
+    fact_warm_drop_all();
     fact_cache_reset();
     if (g_pool_programs || g_pool_request_rejected) pool_stats("reset");
     // 后台预热一律不得越过这一步进会话收尾：先有界静默（置位后后台不再发布），再释放。
@@ -4688,7 +4749,9 @@ int nvk_prog_warm_build(const struct nvk_prog_rec *rec) {
     }
     struct entry *used = NULL;
     int failed = 1;
+    struct fact_warm_pend *fwp = rec->stage_mask != 32u ? fact_warm_prepare(rec->identity, e) : NULL;   // 发布前备好（见 fact_warm_prepare）
     int pr = progs_publish(rec->identity, e, rec, epoch, &used, &failed);
+    if (pr == 1 && !failed) fact_warm_push(fwp, epoch); else free(fwp);   // 只登记本线程发布成功的那份
     if (pr < 0) { warm_diag("程序预热：发布被拒（停局 / 换代 / 预热已静默）"); entry_free(e); nvk_prog_warm_stat_build(-1); return -1; }   // 停局 / 换代 / 已静默：丢弃
     if (pr == 0) entry_free(e);   // 首次结果为准（同身份早已发布，含失败项）
     int rc = failed ? -1 : 0;     // 失败标志在发布锁内读好带出来（发布后 entry 归缓存，不能再碰）

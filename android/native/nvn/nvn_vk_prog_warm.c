@@ -496,6 +496,33 @@ static int reident(struct s2a_input_identity_decoded *d, uint8_t enc[S2A_INPUT_I
 }
 static int idmap_cmp(const void *a, const void *b) { return memcmp(((const struct idmap *)a)->old_id, ((const struct idmap *)b)->old_id, 32); }
 static void free_slots(struct slot *v, uint32_t n) { for (uint32_t i = 0; i < n; i++) slot_payload_free(&v[i]); }
+// 本局身份 → 本局规范输入原文（存盘形式填回本局闭包 / profile / directABI 重编码，并核 SHA-256 = 身份）。给事实复用登记预热发布的程序用：
+//   提交线程要按「基键 + 编译器探查过的事实」把预热那份程序登记成可复用的变体（nvk_shader.c fact_warm_note），得有这份程序的完整输入。
+//   1 = 写进 out（*out_len 字节）；0 = 清单里没有这个身份 / 存盘形式对不上本局身份 / 本局事实还没就绪。
+int nvk_prog_warm_input(const uint8_t identity[32], uint8_t *out, size_t cap, size_t *out_len) {
+    if (!identity || !out || !out_len || cap < S2A_INPUT_IDENTITY_MAX) return 0;
+    uint8_t *blank = NULL; uint32_t blen = 0, sm = 0;
+    pthread_mutex_lock(&g.mu);
+    uint32_t at;
+    if (find_locked(identity, &at) && g.v[at].blank && g.v[at].blank_len && (blank = malloc(g.v[at].blank_len))) {
+        memcpy(blank, g.v[at].blank, g.v[at].blank_len); blen = g.v[at].blank_len; sm = g.v[at].rec.stage_mask;
+    }
+    pthread_mutex_unlock(&g.mu);
+    if (!blank) return 0;
+    uint8_t psha[32], csha[32], dkey[32], now[32]; int32_t abi = 0;
+    char closure[S2A_INPUT_IDENTITY_CLOSURE_MAX];
+    struct s2a_input_identity_decoded *d = malloc(sizeof *d);
+    int ok = d && !fetch_facts(psha, csha, dkey, &abi, closure) &&
+             !reident(d, out, blank, blen, sm, abi, closure, psha, now) && !memcmp(now, identity, 32);
+    if (ok) {   // reident 只写了 enc，长度按同一编码器再量一次（同输入同输出）
+        size_t n = 0;
+        ok = !s2a_input_identity_encode(&d->id, out, cap, &n);
+        *out_len = n;
+    }
+    free(d); free(blank);
+    return ok;
+}
+
 
 int nvk_prog_warm_load(void) {
     pthread_mutex_lock(&g.mu);

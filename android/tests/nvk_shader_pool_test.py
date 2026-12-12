@@ -1130,13 +1130,20 @@ void main() {{
              '} else if (fact_wide() && !strncmp(text, "request:", 8)) {',
              wide + 'another request:* source keeps the exact identity path'),
             # 问过高槽句柄（没有这条事实）的程序不进复用
-            ('high-handle-guard-removed', 'header', 'fact_args_high_handle(text)) return 0;', 'fact_args_high_handle(text) && 0) return 0;',
+            ('high-handle-guard-removed', 'header', 'fact_args_high_handle(text)) pos_ok = 0;', 'fact_args_high_handle(text) && 0) pos_ok = 0;',
              wide + 'a handle-72 query is never answered from another identity (unbound'),
+            # 探查键（12-12）：键里不放查过位置上的事实 / 解析时丢掉分离表（cbuf 2）的查询记录 → 查过的位置换贴图也被复用，必红
+            ('probe-key-drops-fact', 'header', 'tex[selected.texture_count++] = *t; break;', 'break;',
+             'fact probe: a probed separate-table word stays in the key'),
+            ('probe-record-dropped', 'header', 'if (npb < FACT_PROBE_MAX) pb[npb++] =', 'if (cb == 2 && handle == 90) {} else if (npb < FACT_PROBE_MAX) pb[npb++] =',
+             'fact probe: a probed separate-table word stays in the key'),
+            ('probe-miss-dropped', 'header', 'if (npb < FACT_PROBE_MAX) pb[npb++] =', 'if (cb == 2 && handle == 94) {} else if (npb < FACT_PROBE_MAX) pb[npb++] =',
+             'fact probe: a probed-absent word that appears forces a recompile'),
             # 计数与读数
             ('fact-counter-not-counted', 'source', 'atomic_fetch_add_explicit(&g_n_fact, 1, memory_order_relaxed);', '(void)0;',
              wide + 'tally counts the 4 new identities served by reuse'),
-            ('fact-tally-not-printed', 'source', 'if (used + 1 < bn) snprintf(b + used, bn - used, "、事实复用 命中 %llu、',
-             'if (0) snprintf(b + used, bn - used, "、事实复用 命中 %llu、', wide + 'tally counts the 4 new identities served by reuse'),
+            ('fact-tally-not-printed', 'source', 'if (used + 1 < bn) snprintf(b + used, bn - used, "、事实复用 命中 %llu（预热登记 %llu）、',
+             'if (0) snprintf(b + used, bn - used, "、事实复用 命中 %llu（预热登记 %llu）、', wide + 'tally counts the 4 new identities served by reuse'),
             # 开关：读了不用（开关关闭态另起进程跑），以及头文件里每处放宽各自不看开关
             ('flag-ignored', 'source', 'if (v < 0) v = nvn_plat_flag("nvk_fact_wide", NVK_FACT_WIDE_DEFAULT) ? 1 : 0; return v;',
              'if (v < 0) { (void)nvn_plat_flag("nvk_fact_wide", NVK_FACT_WIDE_DEFAULT); v = 1; } return v;', 'fact wide off: the request-flag source still blocks reuse', ('--fact-wide-off',)),
