@@ -154,7 +154,7 @@ xenv bash "$H/tools/mem_admit.sh" dsh huge -- python3 -c 'import os, sys, time; 
 waitg "$X/mem/admit.log" '【排队】mem_admit dsh/huge'; sleep 0.5
 ck "⑮ 估值 20 GB > 物理内存 8 GB、账里有 h：huge 排队等（命令没起、进程还在），不是退 125" '[ ! -e "$X/ran" ] && kill -0 "$xp" 2> /dev/null && grep "【排队】mem_admit dsh/huge" "$X/mem/admit.log" | grep -q "需 5.6 GB"'
 touch "$X/h.go"; wait "$xp"; xrc=$?
-ck "⑮ h 结束后 huge 按上限 5.6 GB 独占放行：退出 ${xrc}（期望 0）、命令起了、有封顶【黄】、无【红】" '[ "$xrc" = 0 ] && [ -e "$X/ran" ] && grep -q "【黄】mem_admit dsh/huge：估值 20.0 GB（估）超过上限 5.6 GB（本机物理内存 8.0 GB），估值不是实测：按上限预留、账空独占跑" "$X/mem/admit.log" && grep -q "放行 dsh/huge：预留 5.6 GB" "$X/mem/admit.log" && ! grep -q "【红】" "$X/mem/admit.log"'
+ck "⑮ h 结束后 huge 按上限 5.6 GB 独占放行：退出 ${xrc}（期望 0）、命令起了、有封顶黄行、无红行" '[ "$xrc" = 0 ] && [ -e "$X/ran" ] && grep -q "【黄】mem_admit dsh/huge：估值 20.0 GB（估）超过上限 5.6 GB（本机物理内存 8.0 GB），估值不是实测：按上限预留、账空独占跑" "$X/mem/admit.log" && grep -q "放行 dsh/huge：预留 5.6 GB" "$X/mem/admit.log" && ! grep -q "【红】" "$X/mem/admit.log"'
 ck "⑮ 跑完写回 dsh/huge 实测（来源实、第 7 列退出码 0），下次按实测、不再封顶" '[ "$(awk -F"\t" "\$2==\"huge\"{print \$4 \"|\" \$7}" "$X/mem/peak.tsv")" = "实|0" ]'
 wait
 # ⑮b #1229 的形状：物理内存 24 GiB、10 核，实测表 dsh 3 行：1.5、2.4（rc 0）、143.2（旧行没记退出码，跑飞）→ 剔除 143.2，生键 dsh/new 10 路估 6.5（直连库实测模型 1740 + 1065 + 9 × 420 = 6585 MB，向上取 0.1 GB；> 2.4 × 1.5；metal 两个数用环境钉成 1065 / 420，本例验剔除跑飞样本、不验缺省常数）；
@@ -184,14 +184,14 @@ Y=$T/nosysctl; mkdir -p "$Y/mem" "$Y/bin"; printf 'dsh\tp\t6\t估\n' > "$Y/seed.
 PATH=$Y/bin:$PATH S2A_MEM_DIR=$Y/mem S2A_MEM_LOCK=$Y/mem.flock S2A_MEM_SEED=$Y/seed.tsv S2A_MEM_MEMINFO=$Y/meminfo bash "$H/tools/mem_admit.sh" dsh p -- touch "$Y/ran" > /dev/null 2>&1; yrc=$?
 ck "⑰ 没有 sysctl、MemTotal 16 GiB：估值 6 GB 放行，退出 ${yrc}（期望 0）、命令起了" '[ "$yrc" = 0 ] && [ -e "$Y/ran" ]'
 PATH=$Y/bin:$PATH env -u S2A_MEM_TOTAL_GB S2A_MEM_DIR=$Y/mem S2A_MEM_LOCK=$Y/mem.flock S2A_MEM_SEED=$Y/seed.tsv S2A_MEM_MEMINFO=$Y/none bash "$H/tools/mem_admit.sh" dsh p -- true > /dev/null 2>&1; nrc=$?
-ck "⑰ 负对照：没有 sysctl 也没有 meminfo、也没给 S2A_MEM_TOTAL_GB → 退出 ${nrc}（期望 125，读不到物理内存报【红】）" '[ "$nrc" = 125 ] && grep -q "【红】mem_admit dsh/p：读不到本机物理内存" "$Y/mem/admit.log"'
+ck "⑰ 负对照：没有 sysctl 也没有 meminfo、也没给 S2A_MEM_TOTAL_GB → 退出 ${nrc}（期望 125，读不到物理内存报红行）" '[ "$nrc" = 125 ] && grep -q "【红】mem_admit dsh/p：读不到本机物理内存" "$Y/mem/admit.log"'
 PATH=$Y/bin:$PATH S2A_MEM_TOTAL_GB=10 S2A_MEM_DIR=$Y/mem S2A_MEM_LOCK=$Y/mem.flock S2A_MEM_SEED=$Y/seed.tsv S2A_MEM_MEMINFO=$Y/none bash "$H/tools/mem_admit.sh" dsh p -- touch "$Y/ran2" > /dev/null 2>&1; trc=$?
 ck "⑰b 读不到物理内存但给了 S2A_MEM_TOTAL_GB=10：本款（实）照常放行，退出 ${trc}（期望 0）、命令起了" '[ "$trc" = 0 ] && [ -e "$Y/ran2" ]'
 
 # ⑯ 单测防线：门禁步内（GATE_IN_STEP=1）没给 S2A_MEM_DIR，缺省账本在 HOME 下 → 【红】退出 125、命令没起、缺省目录没建
 G=$T/guard; mkdir -p "$G/home"
 env -u S2A_MEM_DIR -u S2A_MEM_LOCK HOME="$G/home" GATE_IN_STEP=1 bash "$H/tools/mem_admit.sh" dsh fixture -- touch "$G/ran" > /dev/null 2> "$G/err"; grc=$?
-ck "⑯ 门禁步里没给 S2A_MEM_DIR：退出 ${grc}（期望 125）、命令没起、缺省账本目录没建、报【红】" '[ "$grc" = 125 ] && [ ! -e "$G/ran" ] && [ ! -e "$G/home/.s2arm" ] && grep -q "【红】mem_admit dsh/fixture：在门禁步" "$G/err"'
+ck "⑯ 门禁步里没给 S2A_MEM_DIR：退出 ${grc}（期望 125）、命令没起、缺省账本目录没建、报红行" '[ "$grc" = 125 ] && [ ! -e "$G/ran" ] && [ ! -e "$G/home/.s2arm" ] && grep -q "【红】mem_admit dsh/fixture：在门禁步" "$G/err"'
 env -u S2A_MEM_DIR -u S2A_MEM_LOCK -u GATE_IN_STEP HOME="$G/home" S2A_TEST_ROOT="$G" bash "$H/tools/mem_admit.sh" dsh fixture -- touch "$G/ran" > /dev/null 2>&1; grc=$?
 ck "⑯ 单测（S2A_TEST_ROOT）里没给 S2A_MEM_DIR：同样退出 ${grc}（期望 125）、缺省目录没建" '[ "$grc" = 125 ] && [ ! -e "$G/ran" ] && [ ! -e "$G/home/.s2arm" ]'
 GATE_IN_STEP=1 S2A_MEM_DIR=$G/mem S2A_MEM_LOCK=$G/mem.flock bash "$H/tools/mem_admit.sh" dsh fixture -- touch "$G/ran" > /dev/null 2>&1; grc=$?
