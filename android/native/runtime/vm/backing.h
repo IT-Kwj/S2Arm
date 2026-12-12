@@ -1,4 +1,4 @@
-// Android 背板（memfd）核心接口。单一 memfd、pgoff 等于 guest 地址、
+// Android 背板核心接口。单一 fd（默认 memfd，可选无名文件）、pgoff 等于 guest 地址、
 // 打洞按宿主页；失败一律回正 errno，由调用方决定终止，不提供匿名映射回退。
 //
 // 本头只属于 Android 组合层（android/native），不进 platform/plat.h，

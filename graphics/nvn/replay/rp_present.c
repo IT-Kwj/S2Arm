@@ -106,6 +106,8 @@ static int g_hitch_hms = -1;
 #ifdef S2A_TEST_BIND_DQ_HEADROOM
 void rp_present_test_hitch_reset(void) { g_gap_last = 0; g_hitch_hms = -1; }
 #endif
+// 弱链接[replay]：nvk_prog_epoch_hitch_take
+void nvk_prog_epoch_hitch_take(char *line, size_t n) __attribute__((weak));
 static void frame_gap_note(void) {
     uint64_t now = plat_now_ns(), d = g_gap_last ? now - g_gap_last : 0; g_gap_last = now;
     if (!d) return;
@@ -162,8 +164,13 @@ static void frame_gap_note(void) {
                 if (nvn_gpu_hitch_dq_take(db, sizeof db, fr[RP_FR_UBF_STEAL_N], fr[RP_FR_UBF_STEAL_B], 1) > 0)
                     nvn_plat_log(NVN_PLAT_LOG_INFO, "present", db);
             }
-        } else if (nvn_gpu_hitch_dq_take) {
-            nvn_gpu_hitch_dq_take(NULL, 0, 0, 0, 0);   // 正常帧清零后端帧级 DQ/staging 增量，不滞留到下一长帧
+            if (nvk_prog_epoch_hitch_take) {
+                nvk_prog_epoch_hitch_take(lb, sizeof lb);
+                nvn_plat_log(NVN_PLAT_LOG_INFO, "present", lb);
+            }
+        } else {
+            if (nvn_gpu_hitch_dq_take) nvn_gpu_hitch_dq_take(NULL, 0, 0, 0, 0);   // 正常帧清零后端帧级 DQ/staging 增量，不滞留到下一长帧
+            if (nvk_prog_epoch_hitch_take) nvk_prog_epoch_hitch_take(NULL, 0);
         }
     }
 }

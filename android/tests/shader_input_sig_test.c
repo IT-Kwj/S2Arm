@@ -100,7 +100,7 @@ static uint64_t input_sig_reference(const struct rp_shader_req *q,
                                    const struct s2a_direct_compile_context *pc, uint32_t stages, int with_tex_facts) {
     uint64_t hash = 1469598103934665603ull;
 #define ADD(value) (hash = (hash ^ (uint64_t)(value)) * 1099511628211ull)
-    ADD(s2a_source_epoch()); ADD(stages); ADD(rp_S.chmask.mask); ADD(q->prim);
+    ADD(prog_epoch_reval_on() ? 0 : s2a_source_epoch()); ADD(stages); ADD(rp_S.chmask.mask); ADD(q->prim);
     ADD(adv_blend_fact(q)); ADD(q->rt_count);
     for (int i = 0; i < 8; i++) ADD(q->rt_format[i]);
     for (unsigned st = 0; st < RP_PROG_STAGES; st++) if (stages & (1u << st)) {
@@ -190,7 +190,7 @@ static void check_input(void) {
         rp_S.tex[st][128 + i] = (n & 1) ? (UINT64_C(1) << 20) : 0;
         rp_tex_sep_gen[st]++;
         for (int with_facts = 0; with_facts <= 1; with_facts++) {
-            const uint64_t actual = input_sig(&q, &pc, stages, keys, with_facts);
+            const uint64_t actual = input_sig(&q, &pc, stages, keys, with_facts, 0);   // 非规范键分支：逐字段与旧顺序一致
             expect(actual == input_sig_reference(&q, &pc, stages, with_facts), "input digest exactly matches prior field order");
         }
     }

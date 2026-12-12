@@ -216,6 +216,7 @@
 入	tools/module_order.py
 入	tools/nospace.sh
 入	tools/toolchain.env
+入	tools/pathfix.mk
 入	tools/vp9hw.sh
 入	tools/weak_link_decl.py
 外	.gitignore	出壳过程里 git 命令读的忽略规则，不影响壳内容

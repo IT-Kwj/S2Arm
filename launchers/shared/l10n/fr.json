@@ -4511,7 +4511,7 @@
   "放好游戏资源（同盘不另占空间）": "Mise en place des données du jeu (sans espace supplémentaire sur le même disque)",
   "写说明": "Rédaction des instructions",
   "{0} 的资源包不完整：重新导出 iPhone 包。": "Les données du jeu {0} sont incomplètes : exportez de nouveau la version iPhone.",
-  "下游方案只能装到 iPhone": "Ce portage ne peut être installé que sur l'iPhone",
+  "下游方案只能装到它自己的手机 App": "Ce portage ne peut être installé que dans sa propre application sur le téléphone",
   "这款选了下游深度方案（独立 App），它的资源要由电脑推进手机，导出的自签包里装不下。": "Ce jeu utilise un portage dédié (une app distincte). Ses ressources sont copiées sur le téléphone depuis votre ordinateur, elles ne peuvent donc pas aller dans un paquet exporté à signer vous-même.",
   "有几张开发者证书，这台设备还没选用哪一张：在启动器里给这台选一张证书再装。": "Plusieurs certificats de développeur sont enregistrés et aucun n'est encore choisi pour cet appareil. Choisissez-en un dans le lanceur, puis réinstallez.",
   "在出包页「我的开发者证书」里给这台设备选一张证书，再点「重试」。": "Sur la page d'exportation, sous « Mon certificat de développeur », choisissez un certificat pour cet appareil, puis cliquez sur « Réessayer ».",
@@ -4729,6 +4729,9 @@
   "PATH 上没有 zstd": "zstd est introuvable dans le PATH",
   "磁盘空间": "Espace disque",
   "可用 {0} 字节": "{0} octets disponibles",
-  "，需要 {0} 字节": ", {0} octets nécessaires"
+  "，需要 {0} 字节": ", {0} octets nécessaires",
+  "手机上装着别的签名的同一个 App": "Votre téléphone a la même app signée par quelqu'un d'autre",
+  "这个包名的 App 已经装在手机上，签名和这个安装包不一样，安卓不允许覆盖安装。卸载会把这个 App 里的存档一起删掉。": "Une app avec ce nom de paquet est déjà installée sur le téléphone avec une autre signature, donc Android refuse de l'écraser. La désinstaller supprime aussi les parties sauvegardées dans cette app.",
+  "先备份存档再卸载：打开手机上那个 App，把存档备份出来（它的文档里写了怎么备份），再从手机设置里卸载它，然后点「重新推到手机」。同一个包名、不同签名不能覆盖安装，卸载会把 App 里的存档一起删掉，所以这一步不替你点。": "Sauvegardez vos parties avant de désinstaller : ouvrez cette app sur le téléphone et sauvegardez ses parties (sa documentation explique comment), désinstallez-la depuis les Réglages du téléphone, puis cliquez sur Renvoyer sur le téléphone. Une app au même nom de paquet mais à la signature différente ne peut pas être installée par-dessus, et la désinstaller supprime les parties enregistrées dans l’app : cette étape n’est donc pas faite à votre place."
  }
 }

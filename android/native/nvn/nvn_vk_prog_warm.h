@@ -87,6 +87,15 @@ int nvk_prog_warm_seed_dir(char *out, size_t n);
 //   1 = old 是清单里记的旧身份、本局身份不同，new_id 写本局身份；0 = 不用换（new_id 写 old）。线程：[任意]。
 int nvk_prog_warm_remap(const uint8_t old_id[32], uint8_t new_id[32]);
 
+// 载入时已重算 SHA 的本局规范输入。只有暖发布取走所有权，未取走的随清单槽释放。
+struct nvk_prog_canon_input {
+    uint64_t session, generation;
+    uint8_t identity[32];
+    uint32_t len;
+    uint8_t bytes[];
+};
+struct nvk_prog_canon_input *nvk_prog_warm_take_input(const uint8_t identity[32], struct nvk_prog_rec *rec);
+
 // 预热带游标：1 = 取到一条（游标推进）；0 = 没有更多。
 int nvk_prog_warm_take(struct nvk_prog_rec *out);
 int nvk_prog_warm_pending(void);
@@ -104,6 +113,15 @@ int nvk_prog_warm_build(const struct nvk_prog_rec *rec);
 // uses++、刷新记录）与有界（上限按 uses 淘汰最冷的一条；`debug.s2a.nvk_warm_max` 可改，缺省 8192、硬顶 16384）。
 void nvk_prog_warm_note(const struct nvk_prog_rec *rec);
 int nvk_prog_warm_touch(const uint8_t identity[32]);   // 清单里有这个身份就加一次使用（不改内容）：1 = 有
+
+// 证明绑定到调用方的不可变程序对象。prove 校验槽内载荷；touch 不再读取 C1 字节，调用方仍传同一份不可变 C1。
+struct nvk_prog_note_proof {
+    uint64_t generation, version, rep_version;
+    uint32_t slot, rep_slot;
+    uint64_t source_c1[NVK_PROG_REC_STAGES]; // 从源后补的 C1 绑定到实际捕获的条目版本
+};
+int nvk_prog_warm_prove(struct nvk_prog_note_proof *out, const struct nvk_prog_rec *rec, const uint8_t rep[32]);
+int nvk_prog_warm_touch_proven(const struct nvk_prog_note_proof *proof, const struct nvk_prog_rec *rec, const uint8_t rep[32]);
 
 // 同步落盘（Stop / 会话收尾）。失败只计数，不影响收尾。
 void nvk_prog_warm_save(void);

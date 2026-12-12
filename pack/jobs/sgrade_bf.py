@@ -612,7 +612,9 @@ def _install_lock(c, gid, mode):
 
 
 BG_SCRIPT = "lib_rebuild_bg.py"
-BG_FIELDS = ("schema", "privateRoot", "library", "libraryId", "engineDir", "engineBundle", "shellDir", "uiLanguage", "device")
+# resources：随包资源目录（启动器目录）。作业环境（core.Context.env）按它找随包 Runtime（Windows s2arm_env.cmd → 随包预编件 S2A_PREBUILT_TOOLS）；
+#   原先没带，后台重建在 Windows 上找不到随包 dsx.dll、退去用 clang 现编，没装 clang 就 FileNotFoundError，记成「沿用旧库、离线 0 支」（#3091，同 #3081 ⑤ 缺 resources 一类）
+BG_FIELDS = ("schema", "privateRoot", "library", "libraryId", "engineDir", "engineBundle", "shellDir", "uiLanguage", "device", "resources")
 
 
 def rebuild_background(c, gid):

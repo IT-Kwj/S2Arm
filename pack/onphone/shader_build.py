@@ -85,7 +85,23 @@ def say(msg):
     print(f"[着色器出库] {msg}", flush=True)
 
 
-# ---- 具名兜底日志 onphonePack.shader.dFallback（设计页 §4：触发点 / 键数 / 首个报错原文）----
+def fail_detail(log_path):
+    """出库失败的原因原文（12-12）：本段输出（手机上 = driver / phone_pack 给 inproc.run_py 的 stdout 文件 logs/shader_build.log，direct_lib 的报红行、
+    dsh 异常行都在里面）与本段工作日志里最后一条报红行，接在「出库失败，退出码 N」后面——这一句就是段失败原因，进宿主日志、完成页与诊断包；
+    原先只有退出码，玩家和我们都看不到为什么。找不到报红行 = 不加；读不了 = 不加"""
+    lines = []
+    for p in (getattr(sys.stdout, "name", None), log_path):
+        if not isinstance(p, str) or not os.path.isfile(p):
+            continue
+        try:
+            sys.stdout.flush()
+            lines += [l.strip() for l in Path(p).read_text(encoding="utf-8", errors="replace").splitlines() if l.strip()]
+        except OSError:
+            pass
+    red = [l for l in lines if (l.startswith("🔴") or "[RED]" in l or "【红】" in l or "🔴" in l) and "出库失败，退出码" not in l]
+    return f"：{red[-1][:600]}" if red else ""
+
+
 def dfall(trigger, keys, err, log_path=""):
     line = f"[onphonePack.shader.dFallback] 触发点={trigger} 键数={keys} 首个报错={str(err).replace(chr(10), ' ')[:300]}"
     print(line, flush=True)
@@ -263,7 +279,9 @@ class Runner:
         if "--no-mac" not in args:
             args.append("--no-mac")
         log = log or str(self.work / "build.log")
-        err = str(self.work / "build.err")
+        # 错误流与标准输出写同一份（12-12：原先单写 build.err，没人读——出库抛异常（「[RED] 直连出库出错：…」整份原文）只进了这份，
+        #   direct_lib 报红读的是 log 末尾，玩家 / 宿主日志只剩「出库失败，退出码 1」，作业目录一删原文就没了）。DshApi.BuildMain 同路径共用一个写入器
+        err = log
         saved = {k: os.environ.get(k) for k in (env or {})}
         try:
             for k, v in (env or {}).items():
@@ -564,7 +582,7 @@ def main(argv):
 
     rc = build_lib(a.root, a.out, runner, log_path)
     if rc != 0:
-        say(f"🔴 出库失败，退出码 {rc}")
+        say(f"🔴 出库失败，退出码 {rc}{fail_detail(log_path)}")
         return rc
     base_ok, base_n, why0, src = 0, 0, "", {}
     if shader is not None and not a.no_pipelines:

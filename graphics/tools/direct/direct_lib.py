@@ -25,7 +25,7 @@ S2A_DIRECT_TARGETS=android（#783，发布目标 S2A_DIRECT_PUBLISH=android）�
 环境变量：S2A_DIRECT_TARGETS / S2A_DIRECT_PUBLISH / S2A_DIRECT_CACHE / S2A_RUN_ROOT / J、S2A_CPU_BAKE、S2A_JOBS / S2A_DIRECT_KEEP / S2A_PSO_SEED_STAGE /
   S2A_RUN_KNOWLEDGE / S2A_NOSTALL_S / DSX_LIB / GLSLANG / S2A_PYTHON、S2A_PY（子工具用的 Python，缺省本解释器）/ S2A_PROGRESS / S2A_DISK_FREE_G（单测注入余量）
 """
-import ctypes, ctypes.util, collections, errno, fnmatch, glob, json, os, re, shutil, signal, subprocess, sys, time
+import ctypes, ctypes.util, collections, errno, fnmatch, glob, json, os, re, shutil, signal, subprocess, sys, threading, time
 
 WIN = os.name == 'nt'
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -136,6 +136,22 @@ def rmtree(p):
     elif os.path.lexists(p):
         try: os.unlink(p)
         except OSError: pass
+
+
+def pkg_dropper(marker, dirs, period=2.0):
+    """出库进程读完着色器包记录（Build.cs 在 Packs.Clear 之后写 marker）就删掉本次的抽取输入 dirs：之后编库 / 发布都不再读它们，
+    原先留到整单结束、正压在编库峰值上（12-12 Windows 出 iOS 包中型款实测 work.stage 5.44 GiB，峰值超 O+L+2 的主因）。
+    → (stop, thread)：调用方出库结束后 stop.set()；没等到 marker（出库失败 / 旧程序不写）就什么都不删，收尾照原先整份清"""
+    stop = threading.Event()
+    def loop():
+        while not stop.is_set():
+            if os.path.exists(marker):
+                for d in dirs: rmtree(d)
+                say(f'着色器包记录已读完：放掉本次抽取输入 {len(dirs)} 处（{"、".join(os.path.basename(d.rstrip("/")) for d in dirs)}）')
+                return
+            stop.wait(period)
+    t = threading.Thread(target=loop, daemon=True); t.start()
+    return stop, t
 
 
 def rm_bg(p):
@@ -862,7 +878,10 @@ class Lib:
         os.makedirs(BT, exist_ok=True)
         log = W + '/build.log'
         bcmd = [PY, self.TR + '/dsh_batch.py', 'build', *BA]
-        try: brc = self.nostall([MS, OUT], bcmd, log, env=dict(os.environ, TMPDIR=BT, TMP=BT, TEMP=BT))   # Windows 上 .NET 的 Path.GetTempPath 认 TMP / TEMP、不认 TMPDIR（#2660）
+        # 出库读完包记录即放抽取输入（pkg_dropper）：本次的 x/（自己抽的；用抽取阶段的 <产物根>/extract 不在这里、不删）、pkg / split / s2x 硬链、merged/pkg
+        PKR = W + '/pkg.read'; rmtree(PKR)
+        drop_stop, drop_t = pkg_dropper(PKR, [W + '/x', W + '/pkg', W + '/split', W + '/s2x', W + '/merged/pkg'])
+        try: brc = self.nostall([MS, OUT], bcmd, log, env=dict(os.environ, TMPDIR=BT, TMP=BT, TEMP=BT, S2A_PKG_READ=PKR))   # Windows 上 .NET 的 Path.GetTempPath 认 TMP / TEMP、不认 TMPDIR（#2660）
         except MetalUnavailable as e:   # 手机出包 D 路失效：库段字节一个也落不了盘，走空直连库（库种类 0 的段全缺），其余照常出
             put(W + '/direct_gap.txt', f'直连库失败：Metal 库序列化不可用（{e}）；库段不写，运行时首遇现编\n')
             cmd = [PY, R + '/graphics/tools/direct/runtime_only_lib.py', OS, V, TID, 'auto', W + '/direct_gap.txt', P + '/game.tsv',
@@ -871,6 +890,7 @@ class Lib:
             if o: print(o, flush=True)
             if rc != 0: red('出运行时现编空直连库失败', cmd, rc, run.err + '\n' + o)
             self.done[0] = True; raise Exit(0)
+        finally: drop_stop.set(); drop_t.join(timeout=60)
         DF = rc127_note(brc, log, [BT, C])
         if brc != 0:
             un = all_untranslatable(log) if brc == 1 else None

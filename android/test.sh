@@ -412,6 +412,10 @@ s2a_gate_step "$PY" "$android_dir/tests/host_link_test.py"   # 宿主单测链�
 s2a_gate_step "$PY" "$android_dir/tests/shader_key_fields_test.py"   # 着色器合并键用到装载参数的每个字段
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --fill-facts
+s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --graphics-epoch
+s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --graphics-epoch-mutants
+s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --graphics-canon
+s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --graphics-canon-mutants
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --binding-index
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --withdraw
 # 事实复用放宽（#2166）：高槽直连事实不拆程序 / 请求开关依赖来源可复用；尾部事实判据、掩码越界、请求来源白名单、高槽句柄拦截、
@@ -820,6 +824,7 @@ s2a_gate_step "$PY" "$android_dir/tests/direct_library_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/shader_pack_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/direct_qa_compare_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/mutex_timedlock_test.py"   # macOS 无 pthread_mutex_timedlock：可移植实现的超时 / 获锁 / 不空转
+s2a_gate_step bash "$android_dir/tests/mono_wait_test.sh"   # 等待按单调钟：墙钟前跳不提前醒（带负对照）+ 生产代码不按墙钟算截止时刻
 s2a_gate_step "$PY" "$android_dir/tests/vulkan_modules_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/filecopy_test.py"
 

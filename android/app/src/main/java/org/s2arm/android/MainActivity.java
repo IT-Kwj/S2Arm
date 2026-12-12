@@ -706,6 +706,7 @@ public class MainActivity extends Activity
                 gates[i] = module.gates; widen[i] = module.widen;
             }
             configureCapProbe();
+            prepareGuestDisk(frozen.titleId);
             // 直连安全网的宿主标识：dguard 记录按（程序号、出包指纹、宿主版本）认包，换宿主从 0 数
             NativeBridge.setHostBuild(BuildConfig.VERSION_NAME);
             int rc = NativeBridge.startGame(host, getAssets(), frozen.assetRoot,
@@ -846,6 +847,37 @@ public class MainActivity extends Activity
     private void markSession(boolean foreground) {
         if (!gameMode || !runtimeLoaded || host == 0 || gameStopping) return;
         sessionMark(foreground ? LastSession.FOREGROUND : LastSession.BACKGROUND);
+    }
+    // #3088：游戏内存后备（GuestDisk）。必须在 startGame 之前：原生侧第一次建后备时读 files/guest-disk.enabled。
+    //   读一次系统退出记录（一次 binder 调用）；取不到记录或写不了文件就照旧 memfd，不挡起局。
+    private void prepareGuestDisk(String titleId) {
+        String[] processes = new String[0];
+        long[] timestamps = new long[0];
+        int[] reasons = new int[0], importance = new int[0];
+        try {
+            android.app.ActivityManager am = getSystemService(android.app.ActivityManager.class);
+            java.util.List<android.app.ApplicationExitInfo> exits = am == null ? java.util.List.of()
+                : am.getHistoricalProcessExitReasons(getPackageName(), 0, DiagnosticExits.MAX_RECORDS);
+            int n = exits.size();
+            processes = new String[n]; timestamps = new long[n]; reasons = new int[n]; importance = new int[n];
+            for (int i = 0; i < n; i++) {
+                android.app.ApplicationExitInfo e = exits.get(i);
+                processes[i] = e.getProcessName(); timestamps[i] = e.getTimestamp();
+                reasons[i] = e.getReason(); importance[i] = e.getImportance();
+            }
+        } catch (RuntimeException unavailable) {
+            Log.w("S2Arm", "Exit records unavailable for the guest memory backing choice", unavailable);
+        }
+        try {
+            boolean file = GuestDisk.prepare(getFilesDir(), titleId, System.currentTimeMillis(),
+                getPackageName() + ":game", processes, timestamps, reasons, importance);
+            Log.i("S2Arm", "Guest memory backing requested: " + (file
+                ? "file (a previous session of this game was ended for low memory in the foreground)" : "memfd"));
+        } catch (java.io.IOException | RuntimeException error) {
+            Log.e("S2Arm", "Guest memory backing choice failed, memfd", error);
+            //noinspection ResultOfMethodCallIgnored: absent is the wanted state too
+            new java.io.File(getFilesDir(), GuestDisk.MARKER).delete();
+        }
     }
     private void sessionMark(int state) {
         try { LastSession.mark(getFilesDir(), state); }

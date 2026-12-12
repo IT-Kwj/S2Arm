@@ -30,6 +30,8 @@ CS = re.compile(r"Directory\.(Enumerate|Get)(Files|Directories|FileSystemEntries
 
 # (文件, 范围（Python 函数名 / shell 行内特征串 / C# 方法外层：*）) → 理由
 ALLOW = {
+    ("pack/jobs/downstream.py", "build_android:rglob"):
+        "误判：rglob 的是下游做包工具写出的安卓导入包目录 <out>/android（只为报大小），不是 RomFS；RomFS 由做包工具自己读",
     ("pack/img.py", "convert:walk"):
         "误判：删的是出包目录 pack_dir 里搬进 game.img 后留下的空目录（自下而上），不是 RomFS",
     ("translator/shader_split.py", "main:listdir"):

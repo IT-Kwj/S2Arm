@@ -93,4 +93,8 @@ if [ -n "$g" ] && [ -n "${CCACHE_BASEDIR:-}" ]; then
   #   逻辑路径（${PWD}，ccache 算键用）与物理路径（clang 写调试信息用；macOS 的 /var → /private/var）都判、都映射
   for cw in "$PWD" "$(pwd -P)"; do case $cw/ in "$CCACHE_BASEDIR"/?*|"$(cd "$CCACHE_BASEDIR" 2> /dev/null && pwd -P)"/?*) set -- "-fdebug-prefix-map=$cw=." "$@" "-fdebug-prefix-map=$cw=." ;; esac; done
 fi
+# 预处理模式（12-12）：直接模式只核上次记下的那些头文件变没变，看不出新放进排在前面的 -I 目录里的同名文件遮住了原文件
+#   （夹具拷改坏的同名 .inc / .h 打变异时命中原版目标文件，负对照恒「未命中」）；预处理模式按预处理后的全文算键，遮挡必变键。
+#   代价：命中时多一次预处理（实测热缓存每个文件约多 40 ms），冷编译不变
+export CCACHE_NODIRECT=1
 exec "$S2A_CCACHE_BIN" "$real" "$@"

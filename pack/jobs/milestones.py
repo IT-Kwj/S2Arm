@@ -62,6 +62,8 @@ PLANS = {"ipa_dual": ["unpack", "refresh", "analyze", "direct", "ipa"],
          "ipa_downstream": ["unpack", "ipa"],   # 下游深度方案出 iPhone 包：共用解包 → 下游做包工具（pack/jobs/downstream.py）
          "build_dual": ["unpack", "refresh", "analyze", "direct", "host", "install"],
          "android_dual": ["unpack", "refresh", "analyze", "direct", "android"],
+         "android_downstream": ["unpack", "android"],   # 下游深度方案出安卓导入包：共用解包 → 下游做包工具（pack/jobs/downstream.py）
+         "android_downstream_push": ["unpack", "android", "push"],   # 同上，出好接着装到手机
          "android_push": ["unpack", "refresh", "analyze", "direct", "android", "push"],
          "android_repush": ["push"]}
 
