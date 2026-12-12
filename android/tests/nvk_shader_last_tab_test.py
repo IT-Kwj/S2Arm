@@ -58,8 +58,10 @@ def instrument(source, baseline):
     bucket = "    struct last_ent *b = " + ("g_last_tab" if baseline else "t") + "->e["
     source = replace(source, bucket, "    test_last_scans++;\n" + bucket)
     if not baseline:
-        for slow in ("    int rc = resolve_slow(q, out, &pc, stages, nst, group);",
-                     "    int rc = resolve_compute_slow(out, &pc);"):
+        gfx_slow = "    int rc = resolve_slow(q, out, &pc, stages, nst, group, need_proof ? &proof : NULL, diag, canon ? 1 + !!check : 0);"
+        if gfx_slow not in source:
+            gfx_slow = "    int rc = resolve_slow(q, out, &pc, stages, nst, group);"
+        for slow in (gfx_slow, "    int rc = resolve_compute_slow(out, &pc);"):
             source = replace(source, slow, "    test_last_before_slow();\n" + slow)
     return ("static unsigned test_last_scans;\nvoid test_last_before_slow(void);\n" + source
             + PROBES + (BASELINE if baseline else CURRENT))
@@ -148,14 +150,15 @@ def main():
             return
 
         print("【负对照开始】", flush=True)
+        put_return = "return 0;" if "static int last_put(" in source else "return;"
         for old, new, want in [
             ("    atomic_fetch_add_explicit(&g_lib_bad_gen, 1, memory_order_release);", "",
              "retire_advances_generation"),
-            ("    if (atomic_load_explicit(&g_lib_bad_gen, memory_order_acquire) != bad_gen0) return;", "",
+            (f"    if (atomic_load_explicit(&g_lib_bad_gen, memory_order_acquire) != bad_gen0) {put_return}", "",
              "mid_slow_gen_discards_graphics_put"),
             ("    t->hot_prog = NULL;", "", "session_clears_hot"),
             ("    memset(t->e, 0, sizeof t->e);", "", "session_clears_buckets"),
-            ("        if (bad) return;", "        (void)bad;", "retired_program_cannot_be_reinserted"),
+            (f"        if (bad) {put_return}", "        (void)bad;", "retired_program_cannot_be_reinserted"),
         ]:
             result = run(build(replace(source, old, new)))
             expect_red(result, want)

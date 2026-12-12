@@ -412,6 +412,10 @@ s2a_gate_step "$PY" "$android_dir/tests/host_link_test.py"   # 宿主单测链�
 s2a_gate_step "$PY" "$android_dir/tests/shader_key_fields_test.py"   # 着色器合并键用到装载参数的每个字段
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --fill-facts
+s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --graphics-epoch
+s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --graphics-epoch-mutants
+s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --graphics-canon
+s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --graphics-canon-mutants
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --binding-index
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --withdraw
 # 事实复用放宽（#2166）：高槽直连事实不拆程序 / 请求开关依赖来源可复用；尾部事实判据、掩码越界、请求来源白名单、高槽句柄拦截、
