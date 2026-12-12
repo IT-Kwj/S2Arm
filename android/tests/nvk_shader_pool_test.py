@@ -1135,18 +1135,18 @@ void main() {{
             # 探查键（12-12）：键里不放查过位置上的事实 / 解析时丢掉分离表（cbuf 2）的查询记录 → 查过的位置换贴图也被复用，必红
             ('probe-key-drops-fact', 'header', 'tex[selected.texture_count++] = *t; break;', 'break;',
              'fact probe: a probed separate-table word stays in the key'),
-            ('probe-record-dropped', 'header', 'if (npb < FACT_PROBE_MAX) pb[npb++] =', 'if (cb == 2 && handle == 90) {} else if (npb < FACT_PROBE_MAX) pb[npb++] =',
+            ('probe-record-dropped', 'header', 'if (npb < FACT_PROBE_HARD && fact_grow((void **)&t_fp_pb, &t_fp_pb_cap, npb + 1, sizeof *t_fp_pb)) t_fp_pb[npb++] =', 'if (cb == 2 && handle == 90) {} else if (npb < FACT_PROBE_HARD && fact_grow((void **)&t_fp_pb, &t_fp_pb_cap, npb + 1, sizeof *t_fp_pb)) t_fp_pb[npb++] =',
              'fact probe: a probed separate-table word stays in the key'),
             ('bypass-source-accepted', 'header', 'strcmp(text, "first-version-four-sets") && strcmp(text, "first-version-no-transform-feedback")) {',
              'strcmp(text, "first-version-four-sets") && strcmp(text, "first-version-no-transform-feedback") && strncmp(text, "texture-buffer-lengths:", 23)) {',
              'fact probe: a non-probe fact source keeps the exact identity path'),
-            ('probe-miss-dropped', 'header', 'if (npb < FACT_PROBE_MAX) pb[npb++] =', 'if (cb == 2 && handle == 94) {} else if (npb < FACT_PROBE_MAX) pb[npb++] =',
+            ('probe-miss-dropped', 'header', 'if (npb < FACT_PROBE_HARD && fact_grow((void **)&t_fp_pb, &t_fp_pb_cap, npb + 1, sizeof *t_fp_pb)) t_fp_pb[npb++] =', 'if (cb == 2 && handle == 94) {} else if (npb < FACT_PROBE_HARD && fact_grow((void **)&t_fp_pb, &t_fp_pb_cap, npb + 1, sizeof *t_fp_pb)) t_fp_pb[npb++] =',
              'fact probe: a probed-absent word that appears forces a recompile'),
             # 计数与读数
             ('fact-counter-not-counted', 'source', 'atomic_fetch_add_explicit(&g_n_fact, 1, memory_order_relaxed);', '(void)0;',
              wide + 'tally counts the 4 new identities served by reuse'),
-            ('fact-tally-not-printed', 'source', 'if (used + 1 < bn) snprintf(b + used, bn - used, "、事实复用 命中 %llu（预热登记 %llu；探查键 收 %llu / 超容量 %llu / 没覆盖 %llu）、',
-             'if (0) snprintf(b + used, bn - used, "、事实复用 命中 %llu（预热登记 %llu；探查键 收 %llu / 超容量 %llu / 没覆盖 %llu）、', wide + 'tally counts the 4 new identities served by reuse'),
+            ('fact-tally-not-printed', 'source', 'if (used + 1 < bn) snprintf(b + used, bn - used, "、事实复用 命中 %llu（预热登记 %llu；探查键 收 %llu / 超硬顶 %llu / 没覆盖 %llu，每程序探查 最大 %u / P99 %u）、',
+             'if (0) snprintf(b + used, bn - used, "、事实复用 命中 %llu（预热登记 %llu；探查键 收 %llu / 超硬顶 %llu / 没覆盖 %llu，每程序探查 最大 %u / P99 %u）、', wide + 'tally counts the 4 new identities served by reuse'),
             # 开关：读了不用（开关关闭态另起进程跑），以及头文件里每处放宽各自不看开关
             ('flag-ignored', 'source', 'if (v < 0) v = nvn_plat_flag("nvk_fact_wide", NVK_FACT_WIDE_DEFAULT) ? 1 : 0; return v;',
              'if (v < 0) { (void)nvn_plat_flag("nvk_fact_wide", NVK_FACT_WIDE_DEFAULT); v = 1; } return v;', 'fact wide off: the request-flag source still blocks reuse', ('--fact-wide-off',)),

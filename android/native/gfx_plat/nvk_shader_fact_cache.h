@@ -24,7 +24,7 @@
  * 有了就可能走另一条分支）。键 = 基键 + 这些位置上本身份的事实（没有就不出现）。没查过的位置——分离贴图表、高位槽、组合表里没用的槽——
  * 绑着什么都不进键，所以不要求表的形状（组合表齐整 / 没有分离表），分离表游戏也能复用；位置掩码那条老路照旧（没有探查记录的旧结果）。
  * 探查数组放在会话级的只增区里（fact_arena），程序条目与变体只存指针，fact_cache_reset 一并释放，不随条目逐个 free（条目会被按值拷）。 */
-/* FACT_PROBE_MAX / struct fact_probe / struct fact_probes 定义在 nvk_shader.c（struct entry 之前，条目要内嵌 fact_probes）。 */
+/* FACT_PROBE_HARD / struct fact_probe / struct fact_probes 定义在 nvk_shader.c（struct entry 之前，条目要内嵌 fact_probes）。 */
 static pthread_mutex_t g_fact_arena_mu = PTHREAD_MUTEX_INITIALIZER;
 struct fact_arena_blk { struct fact_arena_blk *next; size_t used, cap; unsigned char b[]; };
 static struct fact_arena_blk *g_fact_arena;
@@ -46,8 +46,28 @@ static void fact_arena_reset(void) {
     while (g_fact_arena) { struct fact_arena_blk *n = g_fact_arena->next; free(g_fact_arena); g_fact_arena = n; }
     pthread_mutex_unlock(&g_fact_arena_mu);
 }
-/* 读数（「程序累计」行）：结果带探查记录的程序里，走上探查键的 / 探查记录超容量退回位置掩码的 / 点名事实没被探查覆盖退回的。 */
-static _Atomic unsigned long long g_n_probe_ok, g_n_probe_over, g_n_probe_uncovered;
+/* 探查记录与选中事实的线程内可增长缓冲（按程序真实需要长，不设固定容量；只增不减，线程退出随进程回收）。 */
+static _Thread_local struct fact_probe *t_fp_pb, *t_fp_tf; static _Thread_local unsigned t_fp_pb_cap, t_fp_tf_cap;
+static _Thread_local struct s2a_compile_texture_src *t_fp_tex; static _Thread_local unsigned t_fp_tex_cap;
+static int fact_grow(void **buf, unsigned *cap, unsigned need, size_t elem) {
+    if (need <= *cap) return 1;
+    unsigned nc = *cap ? *cap : 64; while (nc < need) nc *= 2;
+    void *nb = realloc(*buf, (size_t)nc * elem);
+    if (!nb) return 0;
+    *buf = nb; *cap = nc; return 1;
+}
+/* 每程序探查条数分布（实测最大值与 P99 进「程序累计」行）：下标 = 条数（> FACT_PROBE_HARD 记在最后一格）。 */
+static _Atomic unsigned g_fp_hist[FACT_PROBE_HARD + 2];
+static _Atomic unsigned long long g_n_probe_hard;   /* 超硬顶的程序数（打红） */
+static void fact_probe_dist(unsigned *maxv, unsigned *p99) {
+    unsigned long long tot = 0; *maxv = *p99 = 0;
+    for (unsigned i = 0; i <= FACT_PROBE_HARD + 1; i++) { const unsigned c = atomic_load_explicit(&g_fp_hist[i], memory_order_relaxed); tot += c; if (c) *maxv = i; }
+    if (!tot) return;
+    unsigned long long acc = 0; const unsigned long long want = (tot * 99 + 99) / 100;
+    for (unsigned i = 0; i <= FACT_PROBE_HARD + 1; i++) { acc += atomic_load_explicit(&g_fp_hist[i], memory_order_relaxed); if (acc >= want) { *p99 = i; break; } }
+}
+/* 读数（「程序累计」行）：结果带探查记录的程序里，走上探查键的 / 点名事实没被探查覆盖退回的。 */
+static _Atomic unsigned long long g_n_probe_ok, g_n_probe_uncovered;
 static const char *fact_stage_name(unsigned st) { return st == 0 ? "vs" : st == 1 ? "fs" : st == 2 ? "gs" : NULL; }
 
 static unsigned fact_cache_stages(const struct s2a_input_identity *id) {
@@ -109,9 +129,10 @@ static int fact_cache_hash(const struct s2a_input_identity *id, const uint32_t m
 
 /* 探查键：基键的同一份编码，贴图事实只放「探查过的位置上本身份的那条事实」（按探查记录的顺序；同位置多条取第一条，同 FindTexture）。 */
 static int fact_cache_hash_probe(const struct s2a_input_identity *id, const struct fact_probes *pr, uint8_t out[32]) {
-    if (!pr || !pr->on || pr->n > FACT_PROBE_MAX) return 0;
+    if (!pr || !pr->on || pr->n > FACT_PROBE_HARD) return 0;
     struct s2a_input_identity selected = *id;
-    struct s2a_compile_texture_src tex[FACT_PROBE_MAX];
+    if (!fact_grow((void **)&t_fp_tex, &t_fp_tex_cap, pr->n ? pr->n : 1, sizeof *t_fp_tex)) return 0;
+    struct s2a_compile_texture_src *tex = t_fp_tex;
     struct s2a_compile_graphics_src graphics = *id->gfx;
     graphics.rt_count = 0; selected.gfx = &graphics;
     selected.texture_count = 0; selected.textures = tex;
@@ -150,8 +171,7 @@ static int fact_cache_mask(const uint8_t *bytes, size_t len, const struct rp_pro
             else mask[st] |= 1u << e->src_reg;
         } else if (e->src_kind == NVN_RB_TBUF || e->cls == NVN_GPU_RES_IMAGE || e->cls == NVN_GPU_RES_IMAGE_TBUF) pos_ok = 0;
     }
-    struct fact_probe pb[FACT_PROBE_MAX]; unsigned npb = 0; int pb_over = 0;
-    struct fact_probe tf[FACT_PROBE_MAX]; unsigned ntf = 0;   /* texture-fact 来源点名的 (阶段, 句柄, cbuf)：探查键要求它们都在探查集合里 */
+    unsigned npb = 0, ntf = 0; int pb_over = 0;   /* 探查 / 点名事实：线程内可增长缓冲（t_fp_pb / t_fp_tf），没有固定容量 */   /* texture-fact 来源点名的 (阶段, 句柄, cbuf)：探查键要求它们都在探查集合里 */
     /* Walk once: arr_item for every query would repeatedly scan long code-read
      * traces. No dependency string or game code is retained by this cache. */
     const char *p = s2a_jv_ws(deps.p + 1, deps.p + deps.n), *end = deps.p + deps.n;
@@ -179,7 +199,7 @@ static int fact_cache_mask(const uint8_t *bytes, size_t len, const struct rp_pro
                 handle < 0 || handle > 0xffffffffLL || cb < -1) return 0;
             int st = !strcmp(stage, "vs") ? 0 : !strcmp(stage, "fs") ? 1 : !strcmp(stage, "gs") ? 2 : -1;
             if (st < 0) return 0;
-            if (npb < FACT_PROBE_MAX) pb[npb++] = (struct fact_probe){(uint32_t)handle, (int32_t)cb, (uint8_t)st};
+            if (npb < FACT_PROBE_HARD && fact_grow((void **)&t_fp_pb, &t_fp_pb_cap, npb + 1, sizeof *t_fp_pb)) t_fp_pb[npb++] = (struct fact_probe){(uint32_t)handle, (int32_t)cb, (uint8_t)st};
             else pb_over = 1;
         } else if (!strncmp(text, "texture-fact:", 13)) {
             char stage[3]; long long handle; int cb, consumed = 0;
@@ -187,7 +207,7 @@ static int fact_cache_mask(const uint8_t *bytes, size_t len, const struct rp_pro
                 handle < 0 || handle > 0xffffffffLL) return 0;
             int st = !strcmp(stage, "vs") ? 0 : !strcmp(stage, "fs") ? 1 : !strcmp(stage, "gs") ? 2 : -1;
             if (st < 0) return 0;
-            if (ntf < FACT_PROBE_MAX) tf[ntf++] = (struct fact_probe){(uint32_t)handle, (int32_t)cb, (uint8_t)st};
+            if (ntf < FACT_PROBE_HARD && fact_grow((void **)&t_fp_tf, &t_fp_tf_cap, ntf + 1, sizeof *t_fp_tf)) t_fp_tf[ntf++] = (struct fact_probe){(uint32_t)handle, (int32_t)cb, (uint8_t)st};
             else pb_over = 1;
             if ((cb != -1 && cb != 2) || handle < 8 || handle > 70 || (handle & 1)) pos_ok = 0;
             else mask[st] |= 1u << ((handle - 8) / 2);
@@ -210,19 +230,24 @@ static int fact_cache_mask(const uint8_t *bytes, size_t len, const struct rp_pro
     }
     if (!code_reads || p >= end || *p != ']') return 0;
     /* 探查键：结果带探查记录（新编译器），点名的事实位置都被探查过、没超容量。旧结果（没有探查记录）照位置掩码老路。 */
-    if (probes && npb && pb_over) atomic_fetch_add_explicit(&g_n_probe_over, 1, memory_order_relaxed);
+    if (probes && npb) atomic_fetch_add_explicit(&g_fp_hist[npb > FACT_PROBE_HARD ? FACT_PROBE_HARD + 1 : npb], 1, memory_order_relaxed);
+    if (probes && npb && pb_over) {   /* 超硬顶（或内存不够）：打红计数，整程序不进复用（不悄悄退回位置掩码） */
+        const unsigned long long k = atomic_fetch_add_explicit(&g_n_probe_hard, 1, memory_order_relaxed);
+        if (k < 4) { char m[160]; snprintf(m, sizeof m, "事实复用：一个程序的探查记录超过硬顶 %d 条（或内存不够），整程序不进复用（本局第 %llu 个）", FACT_PROBE_HARD, k + 1); nvn_plat_log(NVN_PLAT_LOG_RED, "shader", m); }
+        return 0;
+    }
     if (probes && npb && !pb_over) {
         int covered = 1;
         for (unsigned i = 0; i < ntf && covered; i++) {
             int f = 0;
-            for (unsigned k = 0; k < npb && !f; k++) f = pb[k].st == tf[i].st && pb[k].handle == tf[i].handle && pb[k].cb == tf[i].cb;
+            for (unsigned k = 0; k < npb && !f; k++) f = t_fp_pb[k].st == t_fp_tf[i].st && t_fp_pb[k].handle == t_fp_tf[i].handle && t_fp_pb[k].cb == t_fp_tf[i].cb;
             covered = f;
         }
         if (!covered) atomic_fetch_add_explicit(&g_n_probe_uncovered, 1, memory_order_relaxed);
         if (covered) {
             atomic_fetch_add_explicit(&g_n_probe_ok, 1, memory_order_relaxed);
             struct fact_probe *keep = fact_arena_alloc(npb * sizeof *keep);
-            if (keep) { memcpy(keep, pb, npb * sizeof *keep); probes->p = keep; probes->n = (uint16_t)npb; probes->on = 1; return 1; }
+            if (keep) { memcpy(keep, t_fp_pb, npb * sizeof *keep); probes->p = keep; probes->n = (uint16_t)npb; probes->on = 1; return 1; }
         }
     }
     return pos_ok;
