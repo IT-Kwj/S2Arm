@@ -315,7 +315,13 @@ static int32_t fake_compile(uint64_t session, uint64_t gen, s2a_direct_bytes req
                 ",{\"source\":\"texture-probe:fs:10:2\",\"method\":\"ProbeTexture\",\"value\":\"miss\"}"
                 ",{\"source\":\"texture-probe:fs:10:-1\",\"method\":\"ProbeTexture\",\"value\":\"hit\"}"
                 ",{\"source\":\"texture-probe:fs:90:2\",\"method\":\"ProbeTexture\",\"value\":\"hit\"}"
-                ",{\"source\":\"texture-probe:fs:94:2\",\"method\":\"ProbeTexture\",\"value\":\"miss\"}" : "";
+                ",{\"source\":\"texture-probe:fs:94:2\",\"method\":\"ProbeTexture\",\"value\":\"miss\"}" :
+            // 6 = 同 5，再多一次不经 FindTexture 的事实读取（QueryTextureArrayLengthFromBuffer，来源 texture-buffer-lengths:*）：旁路 → 整程序拒收
+            fake_gs_dep_extra == 6 ? ",{\"source\":\"request:requiresLinkedVaryingInterface\",\"method\":\"QueryHostRequiresLinkedVaryingInterface\",\"value\":\"true\"}"
+                ",{\"source\":\"texture-probe:vs:8:-1\",\"method\":\"ProbeTexture\",\"value\":\"hit\"}"
+                ",{\"source\":\"texture-probe:fs:10:2\",\"method\":\"ProbeTexture\",\"value\":\"miss\"}"
+                ",{\"source\":\"texture-probe:fs:10:-1\",\"method\":\"ProbeTexture\",\"value\":\"hit\"}"
+                ",{\"source\":\"texture-buffer-lengths:3\",\"method\":\"QueryTextureArrayLengthFromBuffer\",\"arguments\":\"slot=3\"}" : "";
         if (fake_gs_fact_deps) snprintf(depbuf, sizeof depbuf,
             ",\"contract\":\"s2a-direct-program-content-v1\",\"dependencies\":[{\"source\":\"code:sha256:synthetic\",\"method\":\"GetCode\"},{\"source\":\"%s\",\"method\":\"QuerySamplerType\"},{\"source\":\"texture-fact:fs:10:2\",\"method\":\"QueryTextureCoordNormalized\"},{\"source\":\"code:sha256:synthetic#cbUse\",\"method\":\"QueryConstantBufferUse\",\"arguments\":\"stage=vs\"}%s]", source, extra_dep);
         if (fake_gs_result_tag) { size_t dn = strlen(depbuf); snprintf(depbuf + dn, sizeof depbuf - dn, ",\"fixtureTag\":%d", fake_gs_result_tag); }
@@ -1413,6 +1419,13 @@ static void graphics_fact_probe_test(void) {
     CHECK(!rp_shader_resolve(&q, &p) && p && compiler_calls == 1, "fact probe: compiled with word 94 absent (calls=%d)", compiler_calls);
     bind_separate(1, 2, 1, 77);   // 字 94 现在有事实了
     CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 2, "fact probe: a probed-absent word that appears forces a recompile (calls=%d)", compiler_calls);
+    fact_wide_end();
+    // 3) 旁路：依赖里有不经探查的事实读取（texture-buffer-lengths）——探查集合不再是全部依赖，整程序走完整身份
+    fact_wide_begin(1, 6, 972);
+    bind_separate(1, 0, 1, 77);
+    CHECK(!rp_shader_resolve(&q, &p) && p && compiler_calls == 1, "fact probe: program with a texture-buffer-lengths read compiles (calls=%d)", compiler_calls);
+    bind_separate(1, 1, 1, 77);   // 没探查过的分离表字 92
+    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 2, "fact probe: a non-probe fact source keeps the exact identity path (calls=%d)", compiler_calls);
     fact_wide_end();
 }
 

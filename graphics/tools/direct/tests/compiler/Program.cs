@@ -2783,6 +2783,35 @@ internal static unsafe class Program
                 Check(accessor.CreateS2AStorageOobRecordBinding(stage) == new SetBindingPair(-1, -1), "no undeclared OOB binding for " + stage);
             Check(accessor.QuerySamplerType(3, 2) == (SamplerType.Texture2D | SamplerType.Array), "sampler type fact");
             Check(accessor.QueryTextureFormat(3, 2) == TextureFormat.R8G8B8A8Unorm, "texture format fact");
+            // 探查记录（12-12）：每次查贴图事实都记 ProbeTexture，查到 hit / 没有 miss，同一 (阶段, 句柄, cbuf) 只记一次——宿主据此算复用键，
+            //   漏记一次就会把「查过的位置」当成没查过，换贴图时错误复用。
+            {
+                var pq = new List<DirectQuery>();
+                var pa = new DirectGpuAccessor(parsedProfile, program, program.StageOf("fs"), 5, allocator, pq);
+                bool hit1 = pa.HasTextureFact(3, 2), hit2 = pa.HasTextureFact(3, 2), miss = pa.HasTextureFact(90, 2), direct = pa.HasDirectTextureFact(10, 2);
+                var probes = pq.Where(x => x.Method == "ProbeTexture").ToList();
+                Check(hit1 && hit2 && !miss && direct && probes.Count == 3 &&
+                      probes[0].Source == "texture-probe:fs:3:2" && probes[0].Value == "hit" &&
+                      probes[1].Source == "texture-probe:fs:90:2" && probes[1].Value == "miss" &&
+                      probes[2].Source == "texture-probe:fs:10:-1" && probes[2].Value == "hit",
+                      "texture probes: hit / miss recorded once per (stage, handle, cbuf), HasDirectTextureFact probes the -1 fact");
+                var sq = new List<DirectQuery>();
+                var sa = new DirectGpuAccessor(parsedProfile, program, program.StageOf("fs"), 5, allocator, sq);
+                sa.QuerySamplerType(3, 2);
+                int ip = sq.FindIndex(x => x.Method == "ProbeTexture" && x.Source == "texture-probe:fs:3:2"), iq = sq.FindIndex(x => x.Method == "QuerySamplerType");
+                Check(ip >= 0 && iq > ip, "texture probes: a fact query records its probe before the query itself");
+            }
+            // 安全地基：程序的贴图事实表只经 FindTexture 读（它先记探查）。别处直接读这张表就是绕开探查的旁路，宿主的复用键会漏掉它——
+            //   源码核对：DirectGpuAccessor.cs 里「_program.Textures」只许出现在 FindTexture 里那一处。
+            {
+                string src = File.ReadAllText(Path.Combine(FindRepoRoot(), "graphics/tools/direct/compiler/DirectGpuAccessor.cs"));
+                int count = 0; for (int at = src.IndexOf("_program.Textures", StringComparison.Ordinal); at >= 0; at = src.IndexOf("_program.Textures", at + 1, StringComparison.Ordinal)) count++;
+                int find = src.IndexOf("private DirectTextureFact FindTexture(int handle, int cbufSlot)", StringComparison.Ordinal);
+                int body = find < 0 ? -1 : src.IndexOf("_program.Textures", find, StringComparison.Ordinal);
+                int probe = find < 0 ? -1 : src.IndexOf("Probe(handle, cbufSlot, fact != null);", find, StringComparison.Ordinal);
+                int end = find < 0 ? -1 : src.IndexOf("\n        }", find, StringComparison.Ordinal);
+                Check(count == 1 && body > find && probe > body && end > probe, $"texture facts: the program fact table is read only inside FindTexture, which records the probe (occurrences={count})");
+            }
             Check(accessor.QueryTextureCoordNormalized(3, 2) && !accessor.QueryTextureIsBuffer(3, 2), "normalized/non-buffer fact");
             Throws("MISSING_FACT", () => accessor.QuerySamplerType(4, 2), "unbound texture is a missing fact");
             Check(accessor.QueryTextureCoordNormalized(10, -1) && accessor.QuerySamplerType(10, -1) == SamplerType.Texture2D, "sampled-only texture (format Unknown) answers sampler type and normalization");

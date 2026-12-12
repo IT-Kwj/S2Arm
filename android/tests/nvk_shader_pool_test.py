@@ -1137,6 +1137,9 @@ void main() {{
              'fact probe: a probed separate-table word stays in the key'),
             ('probe-record-dropped', 'header', 'if (npb < FACT_PROBE_MAX) pb[npb++] =', 'if (cb == 2 && handle == 90) {} else if (npb < FACT_PROBE_MAX) pb[npb++] =',
              'fact probe: a probed separate-table word stays in the key'),
+            ('bypass-source-accepted', 'header', 'strcmp(text, "first-version-four-sets") && strcmp(text, "first-version-no-transform-feedback")) {',
+             'strcmp(text, "first-version-four-sets") && strcmp(text, "first-version-no-transform-feedback") && strncmp(text, "texture-buffer-lengths:", 23)) {',
+             'fact probe: a non-probe fact source keeps the exact identity path'),
             ('probe-miss-dropped', 'header', 'if (npb < FACT_PROBE_MAX) pb[npb++] =', 'if (cb == 2 && handle == 94) {} else if (npb < FACT_PROBE_MAX) pb[npb++] =',
              'fact probe: a probed-absent word that appears forces a recompile'),
             # 计数与读数
