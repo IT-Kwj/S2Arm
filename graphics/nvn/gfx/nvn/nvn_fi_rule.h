@@ -19,3 +19,27 @@ static inline int dm_fi_budget_ok(int was_ok, double declared_period, double gam
     if (declared_period <= 0 || game_s <= 0 || fi_s <= 0) return 1;
     return game_s + fi_s <= declared_period * (was_ok ? FI_BUDGET_HI : FI_BUDGET_LO);
 }
+
+// 停补期间退避试恢复（12-12 #3041 D-NA43：预算闸用的插值耗时是近期均值，只在真补时更新；开局加载那下 GPU 争用把它抬到 24.8 ms 停补后，
+//   再没有新样本，均值冻在 24.8，恢复要游戏画面低于约 3.5 ms，整局九成以上时间锁在停补，实际插值稳态只有约 8 ms）。
+//   停补满 retry_at 就「试恢复」：真补、真上屏 FI_TRIAL_FRAMES 帧，调用方在试恢复开头（*trial_start）把插值耗时均值清掉、用这几帧的新样本重算；
+//   试满按恢复线（FI_BUDGET_LO）重判：够余量就恢复、退避归位；不够就再停，下次间隔加倍（FI_RETRY_FIRST 起、FI_RETRY_MAX 封顶），稳态超预算也不来回抖。
+//   now：秒（单调钟）；game_s / fi_s 同 dm_fi_budget_ok。返回 1 = 这一帧可以补（含试恢复帧）
+#define FI_RETRY_FIRST 2.0
+#define FI_RETRY_MAX 16.0
+#define FI_TRIAL_FRAMES 6
+typedef struct { int over, trial_left; double retry_at, backoff; unsigned trials; } dm_fi_gate;
+static inline int dm_fi_gate_step(dm_fi_gate *g, double now, double declared_period, double game_s, double fi_s, int *trial_start) {
+    *trial_start = 0;
+    if (g->backoff <= 0) g->backoff = FI_RETRY_FIRST;
+    if (g->trial_left > 0) {
+        if (--g->trial_left > 0) return 1;
+        if (dm_fi_budget_ok(0, declared_period, game_s, fi_s)) { g->over = 0; g->backoff = FI_RETRY_FIRST; return 1; }
+        g->backoff = g->backoff * 2 > FI_RETRY_MAX ? FI_RETRY_MAX : g->backoff * 2; g->retry_at = now + g->backoff; return 0;
+    }
+    int ok = dm_fi_budget_ok(!g->over, declared_period, game_s, fi_s);
+    if (!g->over) { if (ok) return 1; g->over = 1; g->retry_at = now + g->backoff; return 0; }
+    if (ok) { g->over = 0; g->backoff = FI_RETRY_FIRST; return 1; }
+    if (now >= g->retry_at) { g->trial_left = FI_TRIAL_FRAMES; g->trials++; *trial_start = 1; return 1; }
+    return 0;
+}
