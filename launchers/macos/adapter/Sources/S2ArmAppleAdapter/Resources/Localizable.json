@@ -11610,5 +11610,9 @@
  {
   "source": "拉起 App",
   "en": "Launch the app"
+ },
+ {
+  "source": "DLC %s 不带程序，代码补丁没收",
+  "en": "DLC %s has no program of its own, so its code patches weren't imported"
  }
 ]
