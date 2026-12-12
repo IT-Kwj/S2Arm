@@ -40,9 +40,9 @@ static inline int dm_fi_gate_step(dm_fi_gate *g, double now, double declared_per
     int ok = dm_fi_budget_ok(!g->over, declared_period, game_s, fi_s);
     if (!g->over) {
         if (ok) return 1;
-        // 恢复后不到 FI_RETRY_MAX 秒又超：那次恢复不算数（负载贴着预算线，试恢复用的轻负载样本过了、负载一上来又超），退避接着加倍，不来回抖；
+        // 恢复后不到 FI_RETRY_MAX 秒又超：负载贴着预算线（试恢复用的轻负载样本过了、负载一上来又超），退避直接到封顶，之后每 FI_RETRY_MAX 秒最多一来一回；
         //   稳住过 FI_RETRY_MAX 秒（或从没恢复过）才从 FI_RETRY_FIRST 重新起（12-12 真机：恢复即归位 2 s，230 秒切 63 次）
-        g->backoff = g->resumed_at > 0 && now - g->resumed_at < FI_RETRY_MAX ? (g->backoff * 2 > FI_RETRY_MAX ? FI_RETRY_MAX : g->backoff * 2) : FI_RETRY_FIRST;
+        g->backoff = g->resumed_at > 0 && now - g->resumed_at < FI_RETRY_MAX ? FI_RETRY_MAX : FI_RETRY_FIRST;
         g->over = 1; g->retry_at = now + g->backoff; return 0;
     }
     if (ok) { g->over = 0; g->resumed_at = now; return 1; }
