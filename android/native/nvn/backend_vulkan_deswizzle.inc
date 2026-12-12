@@ -96,7 +96,7 @@ static struct desw_scratch *desw_scratch_take(struct nvn_gpu_cmd_s *c, uint64_t 
             if (cap < bytes) cap = bytes;
         }
         nvn_gpu_err err = {0};
-        if (!rc_is(buf_create_impl(cap, NVN_GPU_MEM_DEVICE, NULL, BUF_COHERENT, &slot->buf, &err), NVN_GPU_OK)) {
+        if (!rc_is(buf_create_impl(cap, NVN_GPU_MEM_DEVICE, NULL, BUF_COHERENT, NVK_MA_OTHER, &slot->buf, &err), NVN_GPU_OK)) {
             free(slot);
             return NULL;
         }
