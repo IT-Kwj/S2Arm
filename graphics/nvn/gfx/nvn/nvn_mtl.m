@@ -14171,9 +14171,11 @@ static void skey_canon(pso_skey *sk) {
 // The lists' lines as tasks; *lines: the lines they hold
 // marks（可 NULL）：本次读到的 F 行（规整后的种子键）交给调用方（warm_front_apply）。不放全局：清单会被几条线程同时解析
 //   （云端种子在另一条队列上、本机清单同时在预热路径上），全局在这里重新赋值会被并发释放（12-11 t_nvn_warm_fb ⑫ 4 线程 × 30 轮崩在 objc_release）
+static unsigned long long warm_mark_frames(void) { const char *e = getenv("DM_PSO_MARK_FRAMES"); return e && *e ? strtoull(e, NULL, 10) : 300; }   // 放行只等帧号 ≤ N 的标记；0 = 标记机制关
+static int warm_marks_on(void) { return warm_mark_frames() > 0; }
 static NSArray<WarmTask *> *warm_parse_marks(NSArray<NSString *> *paths, long *lines, NSSet<NSData *> **marks) {
     NSMutableSet<NSData *> *mk = [NSMutableSet set];
-    const char *mne = getenv("DM_PSO_MARK_FRAMES"); unsigned long long mark_n = mne && *mne ? strtoull(mne, NULL, 10) : 300;   // 放行只等帧号 ≤ N 的标记（见 warm_front_apply）
+    unsigned long long mark_n = warm_mark_frames();   // 放行只等帧号 ≤ N 的标记（见 warm_front_apply）
     NSMutableArray<WarmTask *> *tasks = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set], *stale = [NSMutableSet set]; long n = 0;
     for (NSString *path in paths) {
@@ -14700,6 +14702,10 @@ static int warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
     int f0 = s2a_front_warm_tick(0, lines), front = f0 >= 0;   // a front end decides when to stop waiting (it was told the total); else this file's guards
     // 11-27 之后的启动（前端：本包已完整预热过）开等这一拍就放行：首帧前不等，整张清单转后台（加载页 GO_LATER，runtime/src/loadprog.c）。不先等 50 ms 那一拍
     if (f0 == 1) late = WARM_WHY_LATER;
+    // 12-12（010015100B514000 真机：云端种子 43 行开局用、清单 2 万行，没有 F 行时首帧按清单顺序取到 12 秒上限才放行）：清单一条首帧标记都没有，首帧前预取哪几行都是瞎猜，
+    //   等多久都不能让开局要的那几条更早到——不等，整张清单从头转后台（游戏真用到时首遇照常现取 / 现编，基础版本顶上）。首局记下 F 行后下一局只等标记行（MARK）。
+    //   标记机制关着（DM_PSO_MARK_FRAMES=0）与「等全部」（没有前端、上限 0：出包收集 nvn_pso_harvest）照旧等
+    if (!late && g_warm_mk == 0 && warm_marks_on() && (front || lim)) late = WARM_WHY_NOMARK;
     while (!late && dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, 50 * (int64_t)NSEC_PER_MSEC))) {
         uint64_t now = bp_now(), el = now - t0; long done = g_warm_done; double rest = done ? (double)el * (double)(lines - done) / (double)done : 1e18;
         if (done != seen) { seen = done; moved = now; }
@@ -14743,7 +14749,7 @@ static int warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
         atomic_store(&g_wp_why, late); atomic_store(&g_wp_phase, WARM_BG);
         MLOG("pipeline prepare: the first frame waited %.0f ms (%s); %ld of %ld lines done, the rest goes on in the background on %d workers", (bp_now() - t0) / 1e6,
              late == WARM_WHY_PLAYER ? "the player chose to play now" : late == WARM_WHY_FRONT ? "the load page let go (its own line gives why)" : late == WARM_WHY_LATER ? "a later start: this package was fully prewarmed before" : late == WARM_WHY_STALL ? "no line finished for DM_PSO_PREPARE_STALL_MS" :
-             late == WARM_WHY_TAIL ? "every line taken, only the ones being built left; they finish on the prepare workers" : late == WARM_WHY_MARK ? "every line the start used before is taken (F lines); the ones being built finish on the prepare workers" : "the cap, DM_PSO_PREPARE_MAX_MS",
+             late == WARM_WHY_TAIL ? "every line taken, only the ones being built left; they finish on the prepare workers" : late == WARM_WHY_MARK ? "every line the start used before is taken (F lines); the ones being built finish on the prepare workers" : late == WARM_WHY_NOMARK ? "no first-frame mark in the lists: nothing known to wait for, the whole list goes to the background" : "the cap, DM_PSO_PREPARE_MAX_MS",
              (long)g_warm_done, lines, workers);
         // 首帧前这段工人时间花在哪（12-10 真机：出包预建后首帧前 0 条真编译，等待仍到 11.9 秒；整局随包拉取基础管线查询 1327 次共 57 秒）：
         //   截到此刻的拉取基础查询次数与耗时，余下（工人数 × 等待 − 查询）是从归档取精确管线等
@@ -14914,6 +14920,14 @@ int nvn_pso_harvest(const char *dir) {
 //   两种各建一遍：先 near=0、再 GL（NVN 缺省）。开局那一次预热不再跑（g_warm_started）：清单全建过了，游戏用到的这一种在内存里、另一种在归档里，
 //   加载页收不到预热进度 = 没有要等的（不给假进度）。本进程图形层已起过（已开局 / 已预建）回 2，不动任何状态。
 //   回 0 = 建完（*lines 清单行数，*compiled 真现编条数，*written 写进归档条数）；1 = 失败（原因已进日志）
+// 预建范围（12-12，010015100B514000 真机段 12 整张清单 1.3 万行 × 两种深度模式 1150 秒、0100000000010000 2735 秒，开局 180 秒只用到几十条）：只建开局那一段——
+//   清单带首帧标记时就是标记行（开局首帧前等的正是它们，warm_prepare MARK）；没有标记时取清单前 PB_PREFIX_ROWS 行（种子按首用先后排，前缀就是开局最先用到的）。
+//   其余照开局后台预热 / 首遇现取。→ 预建要建的行（ordered 已按标记排到最前，mk = 带标记的行数）
+#define PB_PREFIX_ROWS 512
+static NSArray<WarmTask *> *pb_scope(NSArray<WarmTask *> *ordered, long mk) {
+    NSUInteger n = mk > 0 ? (NSUInteger)mk : MIN(ordered.count, (NSUInteger)PB_PREFIX_ROWS);
+    return n >= ordered.count ? ordered : [ordered subarrayWithRange:NSMakeRange(0, n)];
+}
 static void par_drain(void) { for (;;) { pthread_mutex_lock(&g_par_mu); int busy = g_par_writer || g_par_todo.count; pthread_mutex_unlock(&g_par_mu); if (!busy) return; usleep(10000); } }
 int nvn_pso_prebuild(long *lines, uint64_t *compiled, uint64_t *written) {
     *lines = 0; *compiled = *written = 0;
@@ -14927,7 +14941,11 @@ int nvn_pso_prebuild(long *lines, uint64_t *compiled, uint64_t *written) {
     mtl_init(); shmap_load(); par_open_dir();
     if (!g_par_on) { MLOG("【红】 pipeline prebuild: the device pipeline archive did not open (DM_PSO_ARCHIVE=0, or no folder): nothing to keep the pipelines in"); return 1; }
     NSArray<NSString *> *paths = warm_paths(1);
-    NSArray<WarmTask *> *tasks = paths ? warm_parse(paths, lines) : @[];
+    NSSet<NSData *> *marks = nil; long mk = 0;
+    NSArray<WarmTask *> *all = paths ? warm_front_order(warm_parse_marks(paths, lines, &marks), marks, &mk) : @[];
+    NSArray<WarmTask *> *tasks = pb_scope(all, mk);
+    MLOG("pipeline prebuild: %lu of %lu list lines (%s)", (unsigned long)tasks.count, (unsigned long)all.count,
+         mk > 0 ? "the lines carrying the first-frame mark" : "no first-frame mark: the list's first lines, in first-use order");
     uint64_t c0 = atomic_load(&g_par_compiled), w0 = atomic_load(&g_par_written);
     for (int pass = 0; pass < 2 && tasks.count; pass++) {
         nvn_be_set_depth_zero(pass == 0);
@@ -14943,8 +14961,8 @@ int nvn_pso_prebuild(long *lines, uint64_t *compiled, uint64_t *written) {
     sh_release_unused();   // 着色器库同预热结束时一样放（iOS 缺省放）：开局首用重读
     atomic_store(&g_wp_phase, WARM_DONE);
     *compiled = atomic_load(&g_par_compiled) - c0; *written = atomic_load(&g_par_written) - w0;
-    MLOG("pipeline prebuild into %s: %ld list lines × 2 depth modes, %llu really compiled, %llu written into the archive, %llu failed to write, %.1f s",
-         g_par_dir.UTF8String, *lines, (unsigned long long)*compiled, (unsigned long long)*written, (unsigned long long)atomic_load(&g_par_write_failed), (bp_now() - t0) / 1e9);
+    MLOG("pipeline prebuild into %s: %lu of %ld list lines × 2 depth modes, %llu really compiled, %llu written into the archive, %llu failed to write, %.1f s",
+         g_par_dir.UTF8String, (unsigned long)tasks.count, *lines, (unsigned long long)*compiled, (unsigned long long)*written, (unsigned long long)atomic_load(&g_par_write_failed), (bp_now() - t0) / 1e9);
     return 0;
 }
 static id<MTLDepthStencilState> dss_get(int has_depth, int has_stencil) {
