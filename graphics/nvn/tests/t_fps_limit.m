@@ -31,6 +31,7 @@ void *dm_vk_lookup(const char *name);
 void *gl_entry(const char *name);
 void s2a_front_run(void (*guest_main)(void));
 void *s2a_mac_front_layer(void);
+#include "test_window_top.h"   // 被测窗口提到屏保层（桌面有人在用时照样上屏）
 void *front_metal_layer(void);
 double nvn_be_presented_time(uint64_t ticket);
 uint64_t mtl_present_count(void);
@@ -500,6 +501,7 @@ int main(int argc, char **argv) {
     dispatch_async(dispatch_get_main_queue(), ^{
         CHECK(s2a_mac_front_layer() && front_metal_layer() == s2a_mac_front_layer(), "生产 Mac 前端出图层");
         [CATransaction flush];
+        test_window_top();
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
             NSWindow *window = nil;
             for (NSWindow *candidate in NSApp.windows)
