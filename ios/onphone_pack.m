@@ -683,7 +683,10 @@ static void *runner(void *a) {
             if (rc) {
                 G.status[s] = S2A_OPP_ST_FAILED; G.state = S2A_OPP_FAILED; clock_run_locked(0);
                 snprintf(G.why, sizeof G.why, S2AL(@"onphonePack.fail.stage").UTF8String, s2a_onphone_pack_stage_name(s).UTF8String, why[0] ? why : "?");
-                save_job_locked(); write_state_locked("fail"); notify_locked(1); G.active = 0; G.cb = NULL; pthread_mutex_unlock(&g_mu);
+                save_job_locked(); write_state_locked("fail"); notify_locked(1); G.active = 0; G.cb = NULL;
+                // 失败单的子步日志也留一份到 logs.last（12-12：原先只有出好 / 取消才留，失败单的作业目录被「放弃」或下一单开新单删掉后，
+                //   出库报错原文跟着没了，诊断包里只有「退出码 1」）。作业目录照旧不删（续跑要用）
+                { NSString *j = @(G.job); pthread_mutex_unlock(&g_mu); keep_job_logs(j); }
                 if (scoped) [scoped stopAccessingSecurityScopedResource];
                 bg_after_pack(NULL);
                 return NULL;
