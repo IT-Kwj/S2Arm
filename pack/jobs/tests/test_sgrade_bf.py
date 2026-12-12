@@ -795,7 +795,9 @@ class WinDirectTemp(unittest.TestCase):
         return json.loads((work / 'env.json').read_text())
 
     def test_work_temp_before_direct(self):
-        with tempfile.TemporaryDirectory() as t:
+        # 非 Windows 建在 /tmp 下（12-12）：沙箱临时目录很深时 <工作目录>/tmp 超过 unix 套接字路径上限，work_temp 有意改用 /tmp/s2a-t… 短路径，
+        #   期望「临时目录在工作目录下」就随跑它的机器的临时目录深浅变红（门禁沙箱下稳定红）；本例只验「设到工作目录」这一条，路径要短
+        with tempfile.TemporaryDirectory(dir=None if os.name == "nt" else "/tmp") as t:
             work = Path(t).resolve() / 'w'; work.mkdir(); (work / 'root').mkdir(); tmp0 = str(Path(t) / 'systemp')
             got = self.run_script(sgrade_bf.WIN_DIRECT, work, tmp0)
             want = str(work / 'tmp')
