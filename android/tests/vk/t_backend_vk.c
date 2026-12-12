@@ -86,9 +86,19 @@ static int g_pool_memo_flag = -1;   // 整池数组组备忘 nvk_pool_memo：-1 
 #ifdef S2A_RP_DEP_MODE_TEST
 static int rp_dep_requested = -1;
 #endif
+#ifdef S2A_PASS_OVERLAP_TEST
+static int pass_overlap_requested = -1;
+static int pass_overlap_dflt_seen = -1;
+#endif
 int nvn_plat_flag(const char *name, int dflt) {
 #ifdef S2A_RP_DEP_MODE_TEST
     if (!strcmp(name, "nvk_rp_dep_narrow") && rp_dep_requested >= 0) return rp_dep_requested;
+#endif
+#ifdef S2A_PASS_OVERLAP_TEST
+    if (!strcmp(name, "nvk_pass_overlap")) {
+        pass_overlap_dflt_seen = dflt;
+        return pass_overlap_requested >= 0 ? pass_overlap_requested : dflt;
+    }
 #endif
     if (!strcmp(name, "nvk_land_readback") && g_land_test_on >= 0) return g_land_test_on;
     // land 用例按 DQ 调用计数核 begin/end/reset 是否交给录制线程；计数只在 GPUTIME 诊断位开着时累加（nvn_vk_dq.inc DQ_COUNT），这一局两档都开它，「DQ 关着记 0 条」才不是因为没计。

@@ -85,7 +85,7 @@ _Static_assert(NVN_GPU_CONTRACT_VERSION == 32, "核对 Vulkan 后端与新版 NV
 //   包装里按命令种类记一笔（dq_pd_kind），不靠各调用点自觉。表里查不到的命令缓冲一律按「全部待可见」算（宁多补不漏补）。
 enum { PD_SLOTS = 64 };
 uint32_t g_nvn_diag;
-static struct { _Atomic uintptr_t cb; _Atomic uint32_t pending; } g_pd[PD_SLOTS];
+static struct { _Atomic uintptr_t cb; _Atomic uint32_t pending, frag_pending; } g_pd[PD_SLOTS];
 static _Atomic uint32_t g_pd_next;
 #define PD_ALL (NVK_PD_W_XFER | NVK_PD_W_COMPUTE | NVK_PD_W_GSTORE | NVK_PD_W_ATTACH | NVK_PD_W_XFER_IMG)
 static int pd_slot(VkCommandBuffer cb) {
@@ -97,14 +97,23 @@ static void pd_register(VkCommandBuffer cb) {
     int i = pd_slot(cb);
     if (i < 0) { i = (int)(atomic_fetch_add_explicit(&g_pd_next, 1, memory_order_relaxed) % PD_SLOTS); atomic_store_explicit(&g_pd[i].cb, (uintptr_t)cb, memory_order_release); }
     atomic_store_explicit(&g_pd[i].pending, PD_ALL, memory_order_release);
+    atomic_store_explicit(&g_pd[i].frag_pending, PD_ALL, memory_order_release);
 }
-static void pd_note_cb(VkCommandBuffer cb, uint32_t w) { const int i = pd_slot(cb); if (i >= 0) atomic_fetch_or_explicit(&g_pd[i].pending, w, memory_order_acq_rel); }
+static void pd_note_cb(VkCommandBuffer cb, uint32_t w) {
+    const int i = pd_slot(cb);
+    if (i < 0) return;
+    atomic_fetch_or_explicit(&g_pd[i].pending, w, memory_order_acq_rel);
+    const uint32_t fw = w & ~(uint32_t)NVK_PD_W_ATTACH;
+    if (fw) atomic_fetch_or_explicit(&g_pd[i].frag_pending, fw, memory_order_acq_rel);
+}
 static uint32_t pd_get(VkCommandBuffer cb) { const int i = pd_slot(cb); return i < 0 ? PD_ALL : atomic_load_explicit(&g_pd[i].pending, memory_order_acquire); }
+static uint32_t pd_frag_get(VkCommandBuffer cb) { const int i = pd_slot(cb); return i < 0 ? PD_ALL : atomic_load_explicit(&g_pd[i].frag_pending, memory_order_acquire); }
 // 计算写的可见性只归一处管（11-29 定）：回放派发（nvn_gpu_dispatch）的写由回放核心按图形实际读取的范围精确发布（rp_access → nvn_gpu_barrier /
 //   nvn_gpu_compute_to_graphics），这里不记，免得兜底屏障把它架空（漏发抓不到、有跟踪时多一道重复屏障）；后端内部的计算派发（BC / ASTC 解码、
 //   D24 回读、解排、冷路径守卫）不经回放核心，照记、由 pd 兜底。nvn_gpu_dispatch 调 vkCmdDispatch* 期间置位，包装（dq_pd_kind）见到就不记。
 static _Thread_local int g_pd_replay_dispatch;
 static void pd_clear(VkCommandBuffer cb) { const int i = pd_slot(cb); if (i >= 0) atomic_store_explicit(&g_pd[i].pending, 0u, memory_order_release); }
+static void pd_frag_clear(VkCommandBuffer cb) { const int i = pd_slot(cb); if (i >= 0) atomic_store_explicit(&g_pd[i].frag_pending, 0u, memory_order_release); }
 
 #include "nvn_vk_dq.inc"   // 两级回放：从这里往下 vkCmd* 等名字走它的包装（调试开关 nvk_dq，缺省开）
 // 宿主后端夹具可能不链回放布局；缺来源时能力关闭并明确报原因。
@@ -541,6 +550,19 @@ struct late_depth_change {
 //   32 = 强制可见（#3033）：设备的「几何 + 遮挡查询」组合不安全（s2a_vk_device.gs_occlusion_ok = 0），查询进行中遇到带几何阶段的绘制，
 //   先结束查询、本次查询剩下的不再计数，读回至少 1（按可见处理：宁可多画，不让游戏按「看不见」把东西剔掉）
 enum { OCC_FORCED_VISIBLE = 32 };
+enum { OPEN_ATT_MAX = 64 };
+enum { PO_STAT_OVERLAP_PASS = 0, PO_STAT_FLUSH_ATT = 1, PO_STAT_FLUSH_BIND = 2, PO_STAT_FLUSH_POOL = 3, PO_STAT_FLUSH_OTHER = 4, PO_STAT_N = 5 };
+static _Atomic uint64_t g_po_stat[PO_STAT_N];
+struct open_att_ent {
+    VkImage img;
+    uint32_t mip, base_layer, layers;
+    uint8_t aspect, whole_layers;
+};
+struct nvn_gpu_cmd_s;
+static void open_att_flush(struct nvn_gpu_cmd_s *c, int reason);
+static void open_att_emit_in_dep(struct nvn_gpu_cmd_s *c);
+static void open_att_emit_out_dep(struct nvn_gpu_cmd_s *c);
+
 struct nvn_gpu_cmd_s {
     struct late_depth_change *late_depth_changes;
     size_t late_depth_count, late_depth_cap;
@@ -591,6 +613,9 @@ struct nvn_gpu_cmd_s {
     int xfer_dirty;
     uint32_t pd_begin;           // 开这个通道时还没对顶点阶段可见的写（只剩附件写 / 只写图像的传输时才留着，见 pd_pass_begin）：通道里遇到 pd_prefrag 的笔要先补屏障重开
     uint8_t pd_reopen_bar;       // pass_reopen 收通道之后、重开之前补一道到顶点阶段的屏障
+    struct open_att_ent open_att[OPEN_ATT_MAX];
+    uint64_t open_att_bloom;
+    uint8_t open_att_n, open_att_frag_dirty, pass_need_in_dep, pass_overlap_eligible, open_att_reopen_reason;
     nvn_gpu_rc sticky;
     char why[192];
     struct vk_ref *refs;
@@ -772,6 +797,7 @@ struct nvn_gpu_vk {
     PFN_vkGetBufferMemoryRequirements2 bufsub_requirements2;
     int dedicated_rt_alloc;
     int rp_dep_narrow;
+    int pass_overlap;
     struct nvn_vk_bcdec *bc;   // READY 后只读，随会话销毁
     enum bcdec_state bc_state;
     int bc_stopping;
@@ -3984,6 +4010,10 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     g.dedicated_rt_alloc = g.image_requirements2 && nvn_plat_flag("nvk_dedicated_rt_alloc", 1) == 1;
     // 管线模板和实际通道的依赖必须兼容。属性变更从下一次打开后端起生效。
     g.rp_dep_narrow = nvn_plat_flag("nvk_rp_dep_narrow", 1) != 0;
+    {
+        const int po = nvn_plat_flag("nvk_pass_overlap", 2);
+        g.pass_overlap = (po == 1 || po == 2) ? po : 0;
+    }
     pipe_creation_open(dev);
     float_nan_src_stats_reset();
     g.float_blend_nan_guard = nvn_plat_flag("nvk_float_blend_nan_guard", 1) != 0;
@@ -4930,7 +4960,14 @@ static void full_barrier(struct nvn_gpu_cmd_s *c) {
     mem_barrier(c, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
     pd_clear(c->cb);   // 此前的写对之后一切阶段（含顶点前各阶段）都可见了
+    pd_frag_clear(c->cb);
     c->xfer_dirty = 0;
+    if (c->open_att_n) {
+        c->open_att_n = 0;
+        c->open_att_bloom = 0;
+        atomic_fetch_add_explicit(&g_po_stat[PO_STAT_FLUSH_OTHER], 1, memory_order_relaxed);
+    }
+    c->open_att_frag_dirty = 0;
     if (g.cold_enabled) c->cold_barriers++;
 }
 
@@ -6596,7 +6633,8 @@ static VkRenderPass make_pipeline_pass(const nvn_gpu_pipe_desc *d) {
     sp.pColorAttachments = ncol ? col : NULL;
     sp.pDepthStencilAttachment = has_depth ? &dref : NULL;
     VkSubpassDependency dep[2];
-    pass_deps(dep);   // 建管线用的通道模板与实际通道同一份依赖
+    const uint32_t ndep = g.pass_overlap ? 0u : 2u;
+    if (ndep) pass_deps(dep);   // 建管线用的通道模板与实际通道同一份依赖（含 dependencyCount）
     VkRenderPassCreateInfo rp;
     memset(&rp, 0, sizeof rp);
     rp.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
@@ -6604,8 +6642,8 @@ static VkRenderPass make_pipeline_pass(const nvn_gpu_pipe_desc *d) {
     rp.pAttachments = att;
     rp.subpassCount = 1;
     rp.pSubpasses = &sp;
-    rp.dependencyCount = 2;
-    rp.pDependencies = dep;
+    rp.dependencyCount = ndep;
+    rp.pDependencies = ndep ? dep : NULL;
     VkRenderPass pass = VK_NULL_HANDLE;
     OC(OC_RP);
     if (vkCreateRenderPass(g.d, &rp, NULL, &pass) != VK_SUCCESS) return VK_NULL_HANDLE;
@@ -8779,7 +8817,8 @@ static VkRenderPass make_pass(const nvn_gpu_pass_desc *d, VkImageView fb_views[9
     sp.pColorAttachments = ncol ? col : NULL;
     sp.pDepthStencilAttachment = *has_depth ? dref : NULL;
     VkSubpassDependency dep[2];
-    pass_deps(dep);   // 建管线用的通道模板与实际通道同一份依赖
+    const uint32_t ndep = g.pass_overlap ? 0u : 2u;
+    if (ndep) pass_deps(dep);   // 与建管线模板一致：nvk_pass_overlap 开时全部通道均为 0 外部依赖，屏障按需放在通道外
     VkRenderPassCreateInfo rp;
     memset(&rp, 0, sizeof rp);
     rp.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
@@ -8787,8 +8826,8 @@ static VkRenderPass make_pass(const nvn_gpu_pass_desc *d, VkImageView fb_views[9
     rp.pAttachments = att;
     rp.subpassCount = 1;
     rp.pSubpasses = &sp;
-    rp.dependencyCount = 2;
-    rp.pDependencies = dep;
+    rp.dependencyCount = ndep;
+    rp.pDependencies = ndep ? dep : NULL;
     *natt_out = a;
     if (granularity) {
         if (!a || d->layers > 1 || d->occlusion || d->fb_fetch || read_mask || !feedback) granularity = NULL;
@@ -8877,6 +8916,7 @@ static VkImageLayout xfer_layout(VkImageLayout optimal) {
 
 static void xfer_images_begin(nvn_gpu_cmd c, nvn_gpu_tex src, nvn_gpu_tex dst, int legacy_full) {
     if (legacy_full || g.xfer_general) full_barrier(c);
+    else if (c->open_att_n) open_att_flush(c, PO_STAT_FLUSH_OTHER);
     image_barrier(c, src, xfer_layout(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL));
     image_barrier(c, dst, xfer_layout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL));
 }
@@ -8902,6 +8942,13 @@ static void pass_prefix_dependency(struct nvn_gpu_cmd_s *c) {
     VkSubpassDependency dep[2];
     pass_deps(dep);
     mem_barrier(c, dep[0].srcStageMask, dep[0].srcAccessMask, dep[1].dstStageMask, dep[1].dstAccessMask);
+    if (c->open_att_n) {
+        c->open_att_n = 0;
+        c->open_att_bloom = 0;
+        atomic_fetch_add_explicit(&g_po_stat[PO_STAT_FLUSH_OTHER], 1, memory_order_relaxed);
+    }
+    pd_frag_clear(c->cb);
+    c->open_att_frag_dirty = 0;
 }
 
 static void occl_begin(struct nvn_gpu_cmd_s *c, VkQueryPool pool, uint32_t idx);
@@ -8933,6 +8980,14 @@ static void pass_record_begin(struct nvn_gpu_cmd_s *c, VkRenderPassBeginInfo bi,
         vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->tsq, 2 + 2 * c->ntsp);
     }
     pd_pass_begin(c, d->occlusion);
+    if (g.pass_overlap) {
+        if (c->pass_need_in_dep) {
+            open_att_emit_in_dep(c);
+            c->open_att_frag_dirty = 0;
+        } else if (c->open_att_n) {
+            atomic_fetch_add_explicit(&g_po_stat[PO_STAT_OVERLAP_PASS], 1, memory_order_relaxed);
+        }
+    }
     vkCmdBeginRenderPass(c->cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
     c->late_depth_load = d->depth.view &&
         (d->depth.load == NVN_GPU_LOAD_LOAD || (c->feedback_read_mask & (1u << 8)));
@@ -8940,7 +8995,7 @@ static void pass_record_begin(struct nvn_gpu_cmd_s *c, VkRenderPassBeginInfo bi,
         late_depth_clear_pass(c, d->depth.view, d->layers, bi.renderArea);
 }
 
-static void pass_materialize(struct nvn_gpu_cmd_s *c) {
+static void pass_materialize_checked(struct nvn_gpu_cmd_s *c) {
     if (!c->pending_pass.renderPass) return;
     const nvn_gpu_pass_desc *d = &c->pass_desc;
     pass_record_begin(c, c->pending_pass, c->pending_fb_count ? c->pending_fb_views : NULL,
@@ -8948,6 +9003,12 @@ static void pass_materialize(struct nvn_gpu_cmd_s *c) {
     c->pending_fb_count = 0;
     c->pending_pass.renderPass = VK_NULL_HANDLE;
     pass_begin_query(c);
+}
+
+static void pass_materialize(struct nvn_gpu_cmd_s *c) {
+    if (!c->pending_pass.renderPass) return;
+    if (c->open_att_n) open_att_flush(c, PO_STAT_FLUSH_OTHER);
+    pass_materialize_checked(c);
 }
 
 static int pass_all_load_store(const VkAttachmentDescription *att, struct nvn_gpu_tex_s **tex, unsigned n) {
@@ -8983,6 +9044,17 @@ static int pass_reopen(struct nvn_gpu_cmd_s *c, int continue_occlusion) {
     c->pass_occl = 0;
     xfb_after_pass(c);
     pass_read_sync(c);
+    if (g.pass_overlap) {
+        if (c->open_att_n)
+            open_att_flush(c, c->open_att_reopen_reason ? (int)c->open_att_reopen_reason : PO_STAT_FLUSH_OTHER);
+        else
+            open_att_emit_out_dep(c);
+        c->pass_need_in_dep = 1;
+    } else if (c->open_att_n) {
+        open_att_flush(c, c->open_att_reopen_reason ? (int)c->open_att_reopen_reason : PO_STAT_FLUSH_OTHER);
+    }
+    c->open_att_reopen_reason = 0;
+    c->pass_overlap_eligible = 0;
     if (cont_ok) occl_spare_reset(c, &cont);   // 通道外：新要的续段块整块重置
     VkImageView fb_views[9];
     struct pc_fb_attachment shapes[9];
@@ -9028,6 +9100,8 @@ static int pass_reopen(struct nvn_gpu_cmd_s *c, int continue_occlusion) {
     for (uint32_t i = 0; i < natt; i++) c->pass_tex[i] = att_tex[i];
     return 1;
 }
+
+#include "backend_vulkan_pass_overlap.inc"
 
 // 延后到实际消费这笔附件写的绘制。此时反馈视图和绘制区域均已确定。
 static int pd_draw_check(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p) {
@@ -9150,14 +9224,16 @@ static void pass_begin_held(struct nvn_gpu_cmd_s *c, const nvn_gpu_pass_desc *d,
     int has_depth = 0;
     g_pc_use = pc_on();
     if (pass_p16_reject(c, d)) return;
+    if (c->wb_active) xfer_batch_flush(c);
+    if (c->tb_active) tex_batch_flush(c);
+    uint8_t po_eligible = 0, need_in_dep = 0;
+    open_att_prepare_pass(c, d, held, d->layers ? d->layers : 1u, &po_eligible, &need_in_dep);
     VkExtent2D granularity = {0};
     struct pc_fb_attachment *shape = g.imageless_fb && g_pc_use ? shapes : NULL;
     VkRenderPass pass = make_pass(d, fb_views, shape, att, col, &dref, &natt, &has_depth, att_tex, c->feedback_on,
                                   c->feedback_read_mask, d->area_w && d->area_h ? &granularity : NULL);
     PBP_STEP(0);
     if (!pass) { set_sticky(c, NVN_GPU_E_UNSUPPORTED, "渲染通道创建失败（附件格式 / 采样数）"); return; }
-    if (c->wb_active) xfer_batch_flush(c);
-    if (c->tb_active) tex_batch_flush(c);
     // 附件先从现在的布局迁到这一段要用的布局：必须在 vkCmdBeginRenderPass 之前，通道内不许再迁
     for (uint32_t i = 0; i < natt; i++) {
         image_barrier(c, att_tex[i], VK_IMAGE_LAYOUT_GENERAL);
@@ -9189,6 +9265,8 @@ static void pass_begin_held(struct nvn_gpu_cmd_s *c, const nvn_gpu_pass_desc *d,
     VkClearValue clear[9];
     if (!pass_keep_uncached(c, g_pc_use ? VK_NULL_HANDLE : pass, fb_cached ? VK_NULL_HANDLE : fb)) return;
     pass_begin_info(d, pass, fb, natt, has_depth, &bi, clear, granularity);
+    c->pass_need_in_dep = need_in_dep;
+    c->pass_overlap_eligible = po_eligible;
     if (!held && pass_all_load_store(att, att_tex, natt)) {
         c->pending_pass = bi;
         c->pending_pass.clearValueCount = 0;
@@ -9251,6 +9329,8 @@ void nvn_gpu_pass_end(nvn_gpu_cmd ch) {
         c->in_pass = 0;
         c->pass_occl = 0;
         c->pass_natt = 0;
+        c->pass_need_in_dep = 0;
+        c->pass_overlap_eligible = 0;
         c->feedback_read_mask = 0;
         c->q_active = -1;
         return;
@@ -9259,6 +9339,12 @@ void nvn_gpu_pass_end(nvn_gpu_cmd ch) {
     c->pass_occl = 0;
     xfb_pause(c);   // 捕获不跨通道（want 留着：下一个通道的第一笔绘制前续上）
     vkCmdEndRenderPass(c->cb);
+    if (g.pass_overlap) {
+        if (c->pass_overlap_eligible) open_att_record_pass(c);
+        else open_att_emit_out_dep(c);
+    }
+    c->pass_need_in_dep = 0;
+    c->pass_overlap_eligible = 0;
     c->in_pass = 0;
     c->pass_natt = 0;
     xfb_after_pass(c);
@@ -10263,7 +10349,8 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
     if (!pass_ensure_area(c, sc)) return;
 
     if (!feedback_prepare(c, 0)) return;
-    pass_materialize(c);
+    if (!open_att_draw_check(c, p)) return;
+    pass_materialize_checked(c);
     if (p->has_gs && c->q_active >= 0 && !g.dev->gs_occlusion_ok) {   // #3033：见 OCC_FORCED_VISIBLE
         vkCmdEndQuery(c->cb, c->q_active_pool, c->q_active_idx);
         c->q_used[c->q_active] |= OCC_FORCED_VISIBLE;
@@ -10461,7 +10548,7 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
         DIAG_DRAW(vkCmdDraw(c->cb, a->count, inst, a->first, a->base_instance));
     }
     // 普通绘制的存储写也要发布给后续通道的顶点与间接读取。
-    if (dm != 1 && p->pd_store) pd_note_cb(c->cb, NVK_PD_W_GSTORE);
+    if (dm != 1 && p->pd_store) { pd_note_cb(c->cb, NVK_PD_W_GSTORE); c->open_att_frag_dirty = 1; }
     if (dm != 1 && (a->ind ? !a->cnt || a->max_draws : a->count)) {
         late_depth_draw(c, p);
         if (diag_on(NVN_DIAG_LONGFRAME))
@@ -10627,6 +10714,8 @@ void nvn_gpu_dispatch(nvn_gpu_cmd ch, nvn_gpu_pipe ph, uint32_t x, uint32_t y, u
     // 传输自己只在开头带屏障，这里补一道再派发；连续派发之间不加（NVN 不保证无屏障的派发之间的顺序，游戏屏障另走 nvn_gpu_barrier）
     const uint8_t had_xfer_bar = (c->xfer_dirty && !g_test_no_xfer_bar) ? 1 : 0;
     if (had_xfer_bar) full_barrier(c);
+    if (c->open_att_n) open_att_flush(c, PO_STAT_FLUSH_OTHER);
+    c->open_att_frag_dirty = 1;
     const int rec_ts = (c->tsq && c->ntsd < TS_DISP_MAX);
     const uint32_t ts_idx = c->ntsd;
     if (rec_ts) {
@@ -12864,7 +12953,7 @@ void nvn_gpu_clear_rect(nvn_gpu_cmd ch, const nvn_gpu_clear *d) {
     if (!cm || !sm) { set_sticky(c, NVN_GPU_E_ARG, "clear_rect 写掩码为 0（颜色 %#x 模板 %#x）", (unsigned)d->color_mask, (unsigned)d->stencil_mask); return; }
     if (c->feedback_read_mask && !feedback_restart(c, 0, 0)) return;
     if (!pass_ensure_area(c, (VkRect2D){{d->x, d->y}, {d->w, d->h}})) return;
-    pass_materialize(c);
+    pass_materialize_checked(c);
     // 一律画一笔整屏三角形（backend_vulkan_clear.inc：不用附件清除命令，理由见那里）。颜色、深度、模板同一笔做
     clr_draw(c, d->color, cm, &d->value, d->depth != 0, d->stencil ? sm : 0, d->stencil_value, d);
     c->desc_layout = VK_NULL_HANDLE; c->desc_dirty = 0xfu;   // 内部清除改绑状态：下一笔全部重建
@@ -13196,6 +13285,7 @@ nvn_gpu_rc nvn_gpu_cmd_begin(const nvn_gpu_cmd_desc *d, nvn_gpu_cmd *out, nvn_gp
     c->recording = 1;
     pd_register(c->cb);   // 段首：提交次序更早的写一律算还没对顶点阶段可见
     c->pd_begin = 0; c->pd_reopen_bar = 0;
+    c->open_att_n = 0; c->open_att_bloom = 0; c->open_att_frag_dirty = 1;
     c->xfer_dirty = 1;   // 前置段 / 上一段的传输写：段末屏障只对主机可见，本段第一次派发前补一道
     c->sticky = rc(NVN_GPU_OK);
     c->q_active = -1;
@@ -13458,6 +13548,7 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
     if (c->wb_active) xfer_batch_flush(c);
     // 段末：先刷新仍在批中的连续宿主 tex_upload，再转图像回 GENERAL 与主机可见性屏障。
     if (c->tb_active) tex_batch_flush(c);
+    if (c->open_att_n) open_att_flush(c, PO_STAT_FLUSH_OTHER);
     // 段末：本段动过的图一律转回 GENERAL（段与段之间的静止布局约定，见「图像布局」）。
     lay_rest_at_commit(c);
     // 段末：让本段的所有 GPU 写对主机可见（fence 只保证执行完，不保证主机可见）。
