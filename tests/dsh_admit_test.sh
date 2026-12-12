@@ -7,6 +7,7 @@
 #   ③ 余量充足（预算 100000）、48 键各 100：12 路全开（不降速）、最高 1200、超额 0
 #   ④ 不启用（预算 0）：12 键全部完成；同样序列在不准入时超额 > 0——判据会响（③ 的「超额 0」不是因为判据坏了）
 #   ⑤ Build.Translate 每键都过准入（Enter / Exit 成对、按输入字节估）
+#   ⑥ FinishOne 存进 Side 的取值函数只捕获仓键（StoredSrc）：就地 lambda 会和 VarSrc 那行共用闭包类、把这个键全部翻译产物钉在内存里（12-12 实机每键约 50 KB 常驻）
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d "${TMPDIR:-/tmp}/dsh_admit.XXXXXX"); trap 'rm -rf "$T"' EXIT; bad=0
 ck() { if [ "$2" = "$3" ]; then echo "✓ $1"; else echo "✗ $1：期望 $2，实际 $3"; bad=1; fi; }
 (cd "$H/translator" && python3 -c 'import dsh_batch, shlex; print(shlex.join(dsh_batch.build()[0]))') > "$T/cmd" 2> "$T/b.log" || { echo "✗ dsh_batch 编不过：$(tail -2 "$T/b.log")"; exit 1; }
@@ -19,5 +20,8 @@ o=$($CMD --admit-sim 0 200 12 $(k 12 100)); ck "④ 不启用：完成 12" "done
 ck "④ 反证：同序列不准入时超额 > 0（判据会响）" 1 "$([ "$(grep -o 'over [0-9]*' <<< "$o" | cut -d' ' -f2)" -gt 0 ] && echo 1 || echo 0)"
 B=$H/graphics/tools/direct/dsh/batch/Build.cs
 ck "⑤ Translate 每键按输入字节估、过准入（Enter / Exit 成对）" "1 1 1" "$(grep -c 'est = admit.On ? need.Need(inLen) : 0;' "$B") $(grep -c 'admit.Enter(est);' "$B") $(grep -c 'admit.Exit(est); need.Record(inLen, got);' "$B")"
+FO=$(awk '/static \(string Key, string St, string Why, PyDict Refl\) FinishOne\(string key\)/,/^    }$/' "$B")
+ck "⑥ FinishOne 里 PutStored 只用 StoredSrc（没有就地 lambda）" "1 0" "$(grep -c 'MAC.PutStored(key + "_b.metal", StoredSrc(' <<< "$FO") $(grep -c 'PutStored([^)]*() =>' <<< "$FO")"
+ck "⑥ StoredSrc 是只吃仓键的静态函数" 1 "$(grep -c 'static Func<byte\[\]> StoredSrc(string xk) => () =>' "$B")"
 [ $bad = 0 ] && echo "dsh_admit 单测全过" || echo "dsh_admit 单测有不通"
 exit $bad
