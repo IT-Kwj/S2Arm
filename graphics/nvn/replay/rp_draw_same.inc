@@ -50,13 +50,21 @@ static void same_red(int s, const char *why) {
 }
 static struct sm_env g_sm_open[3];
 static uint64_t g_ub_alias_seq;
+// 常量缓冲预解析（rp_draw.c cbuf_prepared_clear）用的代号：每笔准备时都取，不随 nvk_draw_same 档位。
+//   原先借 g_sm_open[SM_UB]，那份只在 nvk_draw_same 开着时才更新：安卓 / iOS / Mac 缺省关，比的是开局的全零快照，
+//   结论恒为「准备后变了」，快路从不生效，部分沿用的写入区间核对也走不到（bind_part_mutation_test「不核写入区间」测不出）。
+static uint64_t g_ub_prep_ep, g_ub_prep_pool;
 static inline int cbuf_alias_unchanged(void) {
     return !(g_ub_alias_seq & 1) && g_ub_alias_seq == rp_buf_alias_seq();
 }
 static uint64_t g_sm_runs, g_sm_lev, g_sm_lrb, g_sm_ls_prev, g_sm_ls_now; void rp_buf_thread_log(uint64_t *ev, uint64_t *rebuild); void rp_buf_thread_log_mark(void); void rp_buf_thread_log3(uint64_t *, uint64_t *); void rp_buf_thread_log2(uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *); uint64_t rp_buf_thread_syncs(uint64_t *last_addr); uint64_t rp_res_thread_uploads(void);
 static uint64_t sm_runs(void) { return rp_buf_thread_syncs(NULL); }
 static void same_open(int s) {
-    if (s == SM_UB) g_ub_alias_seq = rp_buf_alias_seq();
+    if (s == SM_UB) {
+        g_ub_alias_seq = rp_buf_alias_seq();
+        g_ub_prep_ep = rp_buf_epoch();
+        g_ub_prep_pool = rp_pool_mirror_epoch ? rp_pool_mirror_epoch(NULL, 0) : 0;
+    }
     g_sm_l[s].ok = 0;
     if (!g_sm_mode) return;
     g_sm_open[s] = sm_env_now(NULL); if (g_sm_mode == 2) { g_sm_runs = sm_runs(); rp_buf_thread_log(&g_sm_lev, &g_sm_lrb); rp_buf_thread_log_mark(); }

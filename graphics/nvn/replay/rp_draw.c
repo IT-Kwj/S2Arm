@@ -1753,8 +1753,7 @@ static inline int cbuf_prepared_clear(int st, unsigned entry) {
     // 同时覆盖区间登记变化与池表重叠时的查找结果变化。
     // 虚拟池别名可在解析代号推进之后发布，另核发布序号。序号从准备前到这里
     // 持续为同一个偶数，才说明这段期间查询用的是同一张别名表。
-    const struct sm_env *prep = &g_sm_open[SM_UB];
-    return prep->ep == rp_buf_epoch() && rp_pool_mirror_epoch && prep->pool == rp_pool_mirror_epoch(NULL, 0) && cbuf_alias_unchanged();
+    return g_ub_prep_ep == rp_buf_epoch() && rp_pool_mirror_epoch && g_ub_prep_pool == rp_pool_mirror_epoch(NULL, 0) && cbuf_alias_unchanged();
 }
 
 enum cbuf_source { CBUF_STAGED, CBUF_MIRROR, CBUF_UNPREPARED, CBUF_UNBINDABLE };

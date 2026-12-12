@@ -47,9 +47,9 @@ reuse_mutations = [
      'if (!rp_buf_gpu_pending(ub->addr, len)) return CBUF_STAGED;',
      'if (!(prepared && (unsigned)st < RP_PROG_STAGES && entry < RP_PROG_ENT_MAX && g_ub_pq[st][entry] == 2) && '
      '!rp_buf_gpu_pending(ub->addr, len)) return CBUF_STAGED;', 'RED CBUF-land'),
-    ('不核新增写回的代号', 'prep->ep == rp_buf_epoch() && ', '', 'RED CBUF-write-after-prepare'),
+    ('不核新增写回的代号', 'g_ub_prep_ep == rp_buf_epoch() && ', '', 'RED CBUF-write-after-prepare'),
     ('不核池表代号',
-     ' && rp_pool_mirror_epoch && prep->pool == rp_pool_mirror_epoch(NULL, 0)', '', 'RED CBUF-pool-after-prepare'),
+     ' && rp_pool_mirror_epoch && g_ub_prep_pool == rp_pool_mirror_epoch(NULL, 0)', '', 'RED CBUF-pool-after-prepare'),
     ('把没查过的槽当成无待写回', 'g_ub_pq[st][entry] != 1', 'g_ub_pq[st][entry] == 2', 'RED CBUF-unknown'),
     ('有活跃别名就放弃复用', ' && cbuf_alias_unchanged();', ' && !rp_buf_has_aliases() && cbuf_alias_unchanged();', 'RED CBUF-alias-steady'),
     ('不核同笔绑定的别名发布序号', ' && cbuf_alias_unchanged();', ';', 'RED CBUF-alias-after-prepare'),
