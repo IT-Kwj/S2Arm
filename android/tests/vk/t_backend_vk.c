@@ -59,6 +59,7 @@ static int g_bcdec_prewarm_off;     // 1 = 本用例的后端不起 BC 解码预
 static int g_memo_dflt_seen = -1;   // 没设环境变量时后端传给 nvn_plat_flag("nvk_desc_memo", dflt) 的缺省值（C208 核它 = 1：缺省开）
 static int g_shown_timing_test;
 static int g_land_test_on = -1;
+static int g_gland_cached_flag = -1;
 void nvn_plat_safepoint(void) {}
 static int g_upscale_flag = -1;   // -1 = 后端缺省（关），>= 0 = 读成这个值
 static int g_compute_warm = -1;
@@ -93,6 +94,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_land_readback") && g_land_test_on >= 0) return g_land_test_on;
     // land 用例按 DQ 调用计数核 begin/end/reset 是否交给录制线程；计数只在 GPUTIME 诊断位开着时累加（nvn_vk_dq.inc DQ_COUNT），这一局两档都开它，「DQ 关着记 0 条」才不是因为没计。
     if (!strcmp(name, "nvk_diag") && g_land_test_on >= 0) return NVN_DIAG_GPUTIME;
+    if (!strcmp(name, "nvk_gland_cached") && g_gland_cached_flag >= 0) return g_gland_cached_flag;
     if (!strcmp(name, "nvk_pool_memo") && g_pool_memo_flag >= 0) return g_pool_memo_flag;
     if (!strcmp(name, "nvk_pool_rec") && g_pool_rec_flag >= 0) return g_pool_rec_flag;
     if (!strcmp(name, "nvk_compute_warm")) return g_compute_warm < 0 ? dflt : g_compute_warm;
@@ -12561,6 +12563,53 @@ static void test_land_direct(const char *dir, int explicit_off) {
     nvn_gpu_vk_test_land_gate(NULL);
     g_land_test_on = -1;
 }
+
+extern nvn_gpu_rc nvn_gpu_buf_create_readback(uint64_t bytes, nvn_gpu_buf *out, nvn_gpu_err *err);
+extern int nvn_gpu_buf_invalidate_cpu(nvn_gpu_buf b, uint64_t offset, uint64_t bytes);
+
+static void test_tex_readback_buf(int cached_flag) {
+    memset(&g_desc, 0, sizeof g_desc);
+    g_desc.host_device = &g_dev;
+    g_desc.app_label = cached_flag ? "tex-readback-cached" : "tex-readback-uncached";
+    g_gland_cached_flag = cached_flag;
+    if (!open_backend()) {
+        g_gland_cached_flag = -1;
+        return;
+    }
+    nvn_gpu_err err = {0};
+    nvn_gpu_tex_desc td = {0};
+    td.d.target = NVN_TEXTURE_TARGET_2D;
+    td.d.format = NVN_FORMAT_RG8;
+    td.d.width = 64;
+    td.d.height = 64;
+    td.d.depth = 1;
+    td.d.levels = 1;
+    td.d.samples = 1;
+    td.usage = NVN_GPU_TEX_SAMPLED | NVN_GPU_TEX_RENDER;
+    nvn_gpu_tex tex = NULL;
+    nvn_gpu_buf rb = NULL;
+    const uint64_t bytes = 64ull * 64ull * 2ull;
+    CHECK(OK(nvn_gpu_tex_create(&td, &tex, &err)) && tex, "tex-rb: tex_create %s", err.why);
+    CHECK(OK(nvn_gpu_buf_create_readback(bytes, &rb, &err)) && rb, "tex-rb: buf_create_readback %s", err.why);
+    if (tex && rb) {
+        uint8_t src[64 * 64 * 2];
+        for (size_t i = 0; i < sizeof src; i++) src[i] = (uint8_t)((i * 37u + 11u + (unsigned)cached_flag) & 0xFFu);
+        NVNcopyRegion reg = {0, 0, 0, 64, 64, 1};
+        nvn_gpu_cmd c = begin_cmd();
+        nvn_gpu_tex_upload(c, tex, 0, 0, &reg, src, 128, bytes);
+        nvn_gpu_copy_tex_buf(c, tex, 0, 0, &reg, rb, 0, 128, bytes);
+        CHECK(OK(nvn_gpu_cmd_commit(c, 1, on_done, NULL, &err)), "tex-rb: commit %s", err.why);
+        CHECK(OK(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &err)), "tex-rb: fence_wait %s", err.why);
+        CHECK(nvn_gpu_buf_invalidate_cpu(rb, 0, bytes) == 1, "tex-rb: invalidate failed");
+        const uint8_t *got = nvn_gpu_buf_cpu(rb);
+        CHECK(got && !memcmp(got, src, sizeof src), "tex-rb: readback pixel mismatch (cached=%d)", cached_flag);
+        CHECK(nvn_gpu_buf_invalidate_cpu(NULL, 0, bytes) == 0, "tex-rb: NULL invalidate must return 0");
+    }
+    if (rb) nvn_gpu_buf_release(rb, NULL, NULL);
+    if (tex) nvn_gpu_tex_release(tex);
+    CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "tex-rb: close %s", err.why);
+    g_gland_cached_flag = -1;
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -12669,6 +12718,8 @@ int main(int argc, char **argv) {
         test_land_readback(1);
         test_land_direct(argv[1], 0);
         test_land_direct(argv[1], 1);
+        test_tex_readback_buf(1);
+        test_tex_readback_buf(0);
         printf("LAND_READBACK valid and invalidated paths: failures=%d\n", g_fail);
         s2a_vk_device_destroy(&g_dev, 1);
         return g_fail ? 1 : 0;

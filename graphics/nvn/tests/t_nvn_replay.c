@@ -80,6 +80,7 @@ static int g_flag_split_pass = -1, g_flag_diag_load_dc, g_flag_diag_store_dc;   
 static int g_flag_pool_stats;   // 用例设：开关 pool_stats（缺省同产品：关）
 static int g_flag_gland;   // 用例设：开关 nvk_tex_gpu_land（产品缺省开；这里缺省 0：别的用例不受按需落回的推迟影响）
 static int g_flag_gland_eager;   // 用例设：开关 nvk_gland_eager（主动落回；产品缺省开，这里缺省 0：按需落回各用例照原样验）
+static int g_flag_gland_skip_same = -1;
 static int g_gland_dflt = -1, g_gland_eager_dflt = -1;   // 产品代码读这两个开关时写的缺省值（核「各平台缺省开」）
 static int g_flag_linear_wb = -1, g_flag_linear_upload = -1;   // 用例设：开关 nvk_linear_wb / nvk_linear_upload（-1 = 取产品写的缺省）
 static int g_lwb_dflt = -1, g_lup_dflt = -1, g_bind_part_dflt = -1;                    // 产品代码读这两个开关时写的缺省值（核「各平台缺省开」）
@@ -127,6 +128,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_tex_reupload_diag")) return g_flag_tdiag;
     if (!strcmp(name, "nvk_tex_gpu_land")) { g_gland_dflt = dflt; return g_flag_gland; }
     if (!strcmp(name, "nvk_gland_eager")) { g_gland_eager_dflt = dflt; return g_flag_gland_eager; }
+    if (!strcmp(name, "nvk_gland_skip_same")) return g_flag_gland_skip_same < 0 ? dflt : g_flag_gland_skip_same;
     if (!strcmp(name, "nvk_linear_wb")) { g_lwb_dflt = dflt; return g_flag_linear_wb < 0 ? dflt : g_flag_linear_wb; }
     if (!strcmp(name, "nvk_linear_upload")) { g_lup_dflt = dflt; return g_flag_linear_upload < 0 ? dflt : g_flag_linear_upload; }
     if (!strcmp(name, "nvk_gwp_seq")) { const char *e = getenv("T_GWP"); return e ? atoi(e) : dflt; }
@@ -407,6 +409,24 @@ nvn_gpu_rc nvn_gpu_buf_create(uint64_t bytes, int mem, const void *init, nvn_gpu
     if (g_buf_cpu_auto) (*out)->cpu = calloc(1, bytes);
     return (nvn_gpu_rc){NVN_GPU_OK};
 }
+static int g_rb_buf_creates, g_rb_inval_calls, g_rb_inval_fail;
+nvn_gpu_rc nvn_gpu_buf_create_readback(uint64_t bytes, nvn_gpu_buf *out, nvn_gpu_err *err) {
+    g_rb_buf_creates++;
+    return nvn_gpu_buf_create(bytes, NVN_GPU_MEM_SHARED, NULL, out, err);
+}
+int nvn_gpu_buf_invalidate_cpu(nvn_gpu_buf b, uint64_t offset, uint64_t bytes) {
+    (void)offset; (void)bytes;
+    g_rb_inval_calls++;
+    if (!b || g_rb_inval_fail) return 0;
+    return 1;
+}
+static int g_dm_prep_calls;
+static struct { void *addr; size_t len; } g_dm_prep[64];
+void dm_guest_write_prepare(void *addr, size_t len) {
+    if (g_dm_prep_calls < 64) { g_dm_prep[g_dm_prep_calls].addr = addr; g_dm_prep[g_dm_prep_calls].len = len; }
+    g_dm_prep_calls++;
+}
+static uint8_t g_tb_xor;
 void nvn_gpu_tex_info_get(nvn_gpu_tex t, nvn_gpu_tex_info *out) { memset(out, 0, sizeof *out); (void)t; }   // 调试读回用；用例不开那个开关
 static struct { nvn_gpu_tex s, d; uint32_t sl, sy, dl, dy; NVNcopyRegion sr, dr; } g_ct[8]; static int g_nct;
 void nvn_gpu_copy_tex(nvn_gpu_cmd c, nvn_gpu_tex src, uint32_t slevel, uint32_t slayer, const NVNcopyRegion *sr, nvn_gpu_tex dst, uint32_t dlevel, uint32_t dlayer, const NVNcopyRegion *dr) {
@@ -423,7 +443,7 @@ static int g_tb_misaligned;   // 拷到缓冲的偏移不满足后端规则（4 
 void nvn_gpu_copy_tex_buf(nvn_gpu_cmd c, nvn_gpu_tex src, uint32_t level, uint32_t layer, const NVNcopyRegion *r, nvn_gpu_buf dst, uint64_t off, uint64_t row_bytes, uint64_t image_bytes) {
     (void)c; tb_note(0, src, level, layer, r, row_bytes, image_bytes); if (off & 3) g_tb_misaligned++;
     if (g_tb_fill && dst && dst->cpu && r && row_bytes && image_bytes / row_bytes * row_bytes <= dst->bytes - off) {   // 「GPU 内容」= gpu_byte(层, 级, 区域原点, 行, 字节)
-        for (uint64_t y = 0; y < image_bytes / row_bytes; y++) for (uint64_t i = 0; i < row_bytes; i++) dst->cpu[off + y * row_bytes + i] = gpu_byte(layer, level, r->yoffset, r->xoffset, y, i);
+        for (uint64_t y = 0; y < image_bytes / row_bytes; y++) for (uint64_t i = 0; i < row_bytes; i++) dst->cpu[off + y * row_bytes + i] = (uint8_t)(gpu_byte(layer, level, r->yoffset, r->xoffset, y, i) ^ g_tb_xor);
     } else if (src && src->echo && dst && dst->cpu && r && !level && !r->xoffset && !r->yoffset && row_bytes == src->echo_row && image_bytes <= src->echo_slice &&
                (uint64_t)layer * src->echo_slice + image_bytes <= src->echo_n && off + image_bytes <= dst->bytes) {   // 读回最近一次上传的内容（三维 layer = 片号）
         memcpy(dst->cpu + off, src->echo + (uint64_t)layer * src->echo_slice, (size_t)image_bytes);
@@ -2632,6 +2652,75 @@ static void t_tex_gpu_land_eager(void) {
         for (int f = 1; f <= 40; f++) { nvn_be_set_frame(1100 + (uint64_t)f); nvn_be_sub_begin(); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK); }
         CHECK(rp_tex_gland_eager() == ez && rp_tex_gland_count() == cz && all_zero(z.mem, z.L.size));
     }
+    g_flag_gland_eager = 0; g_flag_gland = 0; g_buf_cpu_auto = cpu_auto; g_tb_fill = tb; g_caps_readback[2] = rb2; nvn_be_set_frame(0); res_fresh();
+}
+uint64_t rp_tex_gland_skip_same(void);
+static void t_tex_gpu_land_fast(void) {
+    res_fresh(); nvn_unimpl_reset();
+    const int cpu_auto = g_buf_cpu_auto, tb = g_tb_fill, rb2 = g_caps_readback[2];
+    g_buf_cpu_auto = 1; g_tb_fill = 1; g_tb_xor = 0; g_flag_gland = 1; g_flag_gland_eager = 1; g_flag_gland_skip_same = 1;
+    g_caps_readback[2] = NVN_FORMAT_RG8;
+    // 128x128 RG8 = 32 KiB (8 个 4 KiB 块)：验证读回缓冲走缓存口、读前失效、连续脏页合并单次 dm_guest_write_prepare、线性源哈希跳过未变重交织，以及负对照
+    tex_t a = mk_tex(9451, 0, NVN_FORMAT_RG8, 128, 128, 1, 0);
+    static uint8_t lin[128 * 128 * 2], want[128 * 128 * 2 + 8192], want2[128 * 128 * 2 + 8192];
+    for (int y = 0; y < 128; y++) for (int i = 0; i < 256; i++) lin[y * 256 + i] = gpu_byte(0, 0, 0, 0, (uint64_t)y, (uint64_t)i);
+    memset(want, 0, sizeof want); CHECK(a.L.size <= sizeof want && a.L.size >= 32768 && nvn_swizzle(&a.d, 0, 0, lin, 256, want) == 0);
+    for (int y = 0; y < 128; y++) for (int i = 0; i < 256; i++) lin[y * 256 + i] = (uint8_t)(gpu_byte(0, 0, 0, 0, (uint64_t)y, (uint64_t)i) ^ 0x5Au);
+    memset(want2, 0, sizeof want2); CHECK(nvn_swizzle(&a.d, 0, 0, lin, 256, want2) == 0);
+
+    // ① 首次落回：走 nvn_gpu_buf_create_readback + 读前 nvn_gpu_buf_invalidate_cpu + 连续 8 块合并成 1 次 dm_guest_write_prepare
+    const int rb0 = g_rb_buf_creates, inv0 = g_rb_inval_calls;
+    const uint64_t sk0 = rp_tex_gland_skip_same();
+    g_dm_prep_calls = 0;
+    nvn_be_set_frame(2000);
+    gland_gpu_write(&a, 1);
+    CHECK(g_rb_buf_creates == rb0 + 1 && g_rb_inval_calls == inv0 + 1);
+    CHECK(g_dm_prep_calls == 1 && g_dm_prep[0].addr == a.mem && g_dm_prep[0].len == (size_t)a.L.size);
+    CHECK(rp_tex_gland_skip_same() == sk0 && !memcmp(a.mem, want, a.L.size));
+
+    // ② GPU 再写完全相同像素：30 帧后再次主动落回，命中线性源哈希跳过，不调 dm_guest_write_prepare，内容不变
+    g_dm_prep_calls = 0;
+    nvn_be_set_frame(2030);
+    gland_gpu_write(&a, 0);
+    CHECK(rp_tex_gland_skip_same() == sk0 + 1 && g_dm_prep_calls == 0 && !memcmp(a.mem, want, a.L.size));
+
+    // ③ 负对照 1：CPU 改写客体内存后，GPU 再写与上次相同的像素 V → gland_note 查出客体内存变了并清 land_src_ok，不得误跳过，必须把 V 落回覆盖 CPU 旧字节
+    a.mem[8192 + 7] ^= 0xFFu;
+    g_dm_prep_calls = 0;
+    nvn_be_set_frame(2060);
+    gland_gpu_write(&a, 0);
+    CHECK(rp_tex_gland_skip_same() == sk0 + 1 && g_dm_prep_calls == 1 && !memcmp(a.mem, want, a.L.size));
+
+    // ④ 负对照 2：GPU 写不同像素 V2 → 不得误跳过，落回 V2，并把整段连续块合并成 1 次 dm_guest_write_prepare
+    g_tb_xor = 0x5Au;
+    g_dm_prep_calls = 0;
+    nvn_be_set_frame(2090);
+    gland_gpu_write(&a, 0);
+    CHECK(rp_tex_gland_skip_same() == sk0 + 1 && g_dm_prep_calls == 1 && g_dm_prep[0].len == (size_t)a.L.size && !memcmp(a.mem, want2, a.L.size));
+
+    // ⑤ 中间 1 块被 CPU 在 GPU 写之后改过（kept）：合并拆成前后 2 段 dm_guest_write_prepare，中间块原样保留不碰
+    g_tb_xor = 0;
+    g_flag_gland_eager = 0;
+    tex_t b = mk_tex(9452, 0x40000, NVN_FORMAT_RG8, 128, 128, 1, 0);
+    gland_gpu_write(&b, 1);
+    b.mem[8192 + 13] = 0xCC;   // 第 2 块（offset 8192..12288）被 CPU 改过
+    g_dm_prep_calls = 0;
+    tex_t rb = mk_tex(9453, 0x41000, NVN_FORMAT_RG8, 128, 128, 1, 0);
+    CHECK(gland_read(&rb) == 2);
+    CHECK(g_dm_prep_calls == 2 && g_dm_prep[0].addr == b.mem && g_dm_prep[0].len == 8192 &&
+          g_dm_prep[1].addr == b.mem + 12288 && g_dm_prep[1].len == (size_t)b.L.size - 12288);
+    CHECK(b.mem[8192 + 13] == 0xCC && !memcmp(b.mem, want, 8192) && !memcmp(b.mem + 12288, want + 12288, b.L.size - 12288));
+
+    // ⑥ 负对照 3：nvn_gpu_buf_invalidate_cpu 失败时不得用脏缓存覆写客体内存
+    g_flag_gland_eager = 1;
+    g_rb_inval_fail = 1;
+    tex_t c = mk_tex(9454, 0x80000, NVN_FORMAT_RG8, 128, 128, 1, 0);
+    g_dm_prep_calls = 0;
+    nvn_be_set_frame(2120);
+    gland_gpu_write(&c, 1);
+    CHECK(g_dm_prep_calls == 0 && all_zero(c.mem, c.L.size));
+
+    g_rb_inval_fail = 0; g_tb_xor = 0; g_flag_gland_skip_same = -1;
     g_flag_gland_eager = 0; g_flag_gland = 0; g_buf_cpu_auto = cpu_auto; g_tb_fill = tb; g_caps_readback[2] = rb2; nvn_be_set_frame(0); res_fresh();
 }
 static void t_tex_gpu_land(void) {
@@ -14322,6 +14411,7 @@ int main(int argc, char **argv) {
     t_gpu_tex_reregister();
     t_tex_gpu_land();
     t_tex_gpu_land_eager();
+    t_tex_gpu_land_fast();
     t_linear_wb_land(); t_linear_wb_retry(); t_linear_rt_upload(); t_linear_cpu_no_access_upload(); t_linear_rt_video_pool_upload();
     t_tex_gpu_land_pool_wake();
     t_tex_gpu_land_sync();
