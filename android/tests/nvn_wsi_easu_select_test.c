@@ -60,6 +60,9 @@ static void wsi_swap_barrier(VkCommandBuffer cb,VkImage image,VkImageLayout old,
 VKAPI_ATTR void VKAPI_CALL vkCmdClearColorImage(VkCommandBuffer c,VkImage i,VkImageLayout l,const VkClearColorValue *v,uint32_t n,const VkImageSubresourceRange *r){(void)c;(void)i;CHECK(l==VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);CHECK(v->float32[0]==0&&v->float32[1]==0&&v->float32[2]==0&&v->float32[3]==1);CHECK(n==1&&r->aspectMask==VK_IMAGE_ASPECT_COLOR_BIT);clear_calls++;clear_at=++tick;}
 VKAPI_ATTR void VKAPI_CALL vkCmdBlitImage(VkCommandBuffer c,VkImage src,VkImageLayout sl,VkImage dst,VkImageLayout dl,uint32_t n,const VkImageBlit *r,VkFilter filter){(void)c;(void)src;(void)dst;CHECK(sl==VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL&&dl==VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL&&n==1);observed_blit=*r;observed_filter=filter;blits++;blit_at=++tick;}
 VKAPI_ATTR void VKAPI_CALL vkCmdCopyImage(VkCommandBuffer c,VkImage src,VkImageLayout sl,VkImage dst,VkImageLayout dl,uint32_t n,const VkImageCopy *r){(void)c;(void)src;(void)dst;CHECK(sl==VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL&&dl==VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL&&n==1);CHECK(r->extent.width>0&&r->extent.height>0);copies++;tick++;}
+// 帧号条码诊断（nvk_diag_stamp，缺省关）：生产里 wsi_diag_stamp 先判开关、关着什么都不录；这里按缺省关替身
+static int wsi_stamp_on(void){return 0;}
+static void wsi_diag_stamp(struct nvn_gpu_cmd_s *c,VkImage target,VkExtent2D ext){(void)c;(void)target;(void)ext;}
 struct easu_rects;
 static VkRect2D wsi_present_scissor(const struct nvn_gpu_surface_s *s,const struct easu_rects *rect){
  (void)rect;return (VkRect2D){{0,0},s->extent};
