@@ -310,6 +310,16 @@
     <string name="game_volume_item">Son : %1$s</string>
     <string name="game_volume_mute">Muet</string>
     <string name="game_volume_save_failed">Impossible d’enregistrer le réglage du son pour ce jeu.</string>
+    <!-- 震动强度档位（GameRumbleSettings，文案同 iOS vpad.rumble.strength / vpad.rumble.level.0–5） -->
+    <string name="rumble_strength">Intensité de vibration</string>
+    <string name="rumble_strength_item">Intensité de vibration : %1$s</string>
+    <string name="rumble_level_0">Très faible</string>
+    <string name="rumble_level_1">Faible</string>
+    <string name="rumble_level_2">Standard</string>
+    <string name="rumble_level_3">Fort</string>
+    <string name="rumble_level_4">Très fort</string>
+    <string name="rumble_level_5">Explosion maximale</string>
+    <string name="rumble_strength_save_failed">Impossible d’enregistrer l’intensité de vibration pour ce jeu.</string>
     <string name="cheats_title">Codes de triche</string>
     <string name="cheats_import">Importer .txt</string>
     <string name="cheats_footer">Activez les entrées une par une ; chacune prend effet en environ une seconde, sans redémarrage. Les codes de triche peuvent affecter les sauvegardes, faites une copie d\'abord.</string>

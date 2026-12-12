@@ -303,18 +303,23 @@ static void rumble_stop(void) {
     if (atomic_load(&g_mb_ready)) s2a_phone_rumble_mailbox_submit_stop();   // STOP 在信箱里压过 PLAY
 }
 
-EXPORT void s2a_pad_set_rumble_pair(uint64_t session, const s2a_pad_vibration values[2]) {
-    if (!values) return;
-    pthread_mutex_lock(&g_pair_mu);
-    memcpy(g_pair, values, sizeof g_pair);
-    pthread_mutex_unlock(&g_pair_mu);
-    if (!owns(session)) return;   // 旧会话（退过后台 / 关了设置 / 换了手柄）的迟到提交不再震
+// 交给反馈线程：定这次震哪一路（手柄会话 = 手柄马达，否则手机马达），按需起线程，投进信箱
+static void rumble_submit(uint64_t session, const s2a_pad_vibration values[2]) {
     atomic_store(&g_rumble_target, S2A_SESSION_KIND(session) == S2A_PAD_SESSION_BASE);
     if (!atomic_load(&g_mb_ready)) {
         if (!s2a_phone_rumble_mailbox_start(rumble_apply)) { static int said; if (!said++) LOGE("【红】手机震动：反馈线程起不来"); return; }
         atomic_store(&g_mb_ready, 1);
     }
     s2a_phone_rumble_mailbox_submit(values);
+}
+
+EXPORT void s2a_pad_set_rumble_pair(uint64_t session, const s2a_pad_vibration values[2]) {
+    if (!values) return;
+    pthread_mutex_lock(&g_pair_mu);
+    memcpy(g_pair, values, sizeof g_pair);
+    pthread_mutex_unlock(&g_pair_mu);
+    if (!owns(session)) return;   // 旧会话（退过后台 / 关了设置 / 换了手柄）的迟到提交不再震
+    rumble_submit(session, values);
 }
 
 EXPORT void s2a_pad_set_rumble(uint64_t session, unsigned side, float low_amp, float low_hz, float high_amp, float high_hz) {
@@ -404,6 +409,27 @@ Java_org_s2arm_android_NativeBridge_setRumbleLevel(JNIEnv *env, jclass bridge, j
     int lv = level < 0 ? 0 : level >= S2A_ANDROID_RUMBLE_LEVELS ? S2A_ANDROID_RUMBLE_LEVELS - 1 : (int)level;
     int was = atomic_exchange(&g_rumble_level, lv);
     if (was != lv) LOGI("震动强度：档位 %d（倍率 %.2f）", lv, (double)s2a_android_rumble_gain(lv));
+}
+
+// 四指菜单换震动强度档位时试震一下（同 iOS s2a_rumble_preview）：走游戏震动同一条出口（当前该震手机马达还是手柄、按当前档位乘），
+//   不改游戏自己记的左右两路（g_pair）。Java 那一层 0.3 秒后调 stopRumblePreview 停。
+//   基准振幅 S2A_ANDROID_RUMBLE_PREVIEW_AMP（0.5，理由见 phone_feedback_policy.h），六档下发 45 / 89 / 128 / 179 / 230 / 255（单测核）。
+//   眼下没有能震的出口（后台、两个震动开关都关、没马达）→ 不震、回 false
+JNIEXPORT jboolean JNICALL
+Java_org_s2arm_android_NativeBridge_previewRumble(JNIEnv *env, jclass bridge) {
+    (void)env; (void)bridge;
+    uint64_t session = s2a_pad_rumble_session();
+    if (!session || session == S2A_MOTION_ONLY_SESSION) return JNI_FALSE;
+    const float a = S2A_ANDROID_RUMBLE_PREVIEW_AMP;
+    const s2a_pad_vibration v[2] = {{a, 160, a, 320}, {a, 160, a, 320}};
+    rumble_submit(session, v);
+    return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL
+Java_org_s2arm_android_NativeBridge_stopRumblePreview(JNIEnv *env, jclass bridge) {
+    (void)env; (void)bridge;
+    rumble_stop();
 }
 
 // PadFeedback.publish（主线程）：玩家 1 的手柄能不能震、六轴坐标系（S2A_ANDROID_PAD_FRAME_*，厂商号由 Java 换）。

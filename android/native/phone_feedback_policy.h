@@ -26,6 +26,8 @@ static inline void s2a_android_accel_to_coremotion(const float a[3], double out[
 //   launchers/shared/game_settings.v1.json rumbleLevel.scale 与 ios/controller.m s2a_rumble_apply_settings 的 gains（单测逐档核这两处）；
 //   超范围按 iOS 截到 0 / 5。标准档倍率正好 1：没调过档位时振幅与原来逐个相同
 enum { S2A_ANDROID_RUMBLE_LEVELS = 6, S2A_ANDROID_RUMBLE_LEVEL_DEFAULT = 2 };
+// 换档试震的基准振幅（phone_feedback.c previewRumble）：iOS 用 0.06，过它的体感曲线后约 0.5；安卓没有体感曲线，直接取 0.5
+#define S2A_ANDROID_RUMBLE_PREVIEW_AMP 0.5f
 static inline float s2a_android_rumble_gain(int level) {
     static const float gains[S2A_ANDROID_RUMBLE_LEVELS] = {0.35f, 0.7f, 1, 1.4f, 1.8f, 5};
     return gains[level < 0 ? 0 : level >= S2A_ANDROID_RUMBLE_LEVELS ? S2A_ANDROID_RUMBLE_LEVELS - 1 : level];

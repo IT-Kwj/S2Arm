@@ -227,6 +227,9 @@ final class NativeBridge {
     static native void setDisplayRotation(int rotation);
     /** 震动强度档位（同 iOS S2ARumbleLevel，0..5，缺省 2「标准」；超范围截到两头）：手机马达和手柄马达同一档，下一次下发起生效。 */
     static native void setRumbleLevel(int level);
+    /** 换档试震（同 iOS s2a_rumble_preview）：走游戏震动同一条出口、按当前档位乘；没有能震的出口回 false。0.3 秒后调 {@link #stopRumblePreview}。 */
+    static native boolean previewRumble();
+    static native void stopRumblePreview();
     /**
      * Player 1's physical controller (native/phone_feedback.c, PadFeedback): whether its motor rumbles (it has one
      * and controller rumble is on), whether it has a motor at all (the phone motor takes over when it has none),

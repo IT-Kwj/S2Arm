@@ -472,6 +472,8 @@ public class MainActivity extends Activity
                 GameLanguageSettings.apply(getIntent());
                 // 这款的游戏音量（同 iOS 按款 0–100）：不是 100 才设 S2A_AUDIO_VOLUME（共用 runtime/src/game_volume.c），一个进程只设一次
                 GameVolumeSettings.apply(this, getIntent());
+                // 这款的震动强度档位（同 iOS 按款 0..5，缺省「标准」）：交给原生，手机马达和手柄马达同一档，一个进程只设一次
+                GameRumbleSettings.apply(this, getIntent());
                 // 金手指（同 iOS 面板，四指菜单进入）：起宿主前登记金手指宿主、设这款的金手指目录；服务层 Cheats.cs 的线程只在登记过的宿主上起
                 cheatsDir = CheatsPanel.configure(getFilesDir(), getIntent().getStringExtra(GameActivity.TITLE_EXTRA));
             }
@@ -1598,6 +1600,15 @@ public class MainActivity extends Activity
             boolean on = feedback.rumble();
             labels.add(getString(on ? R.string.pad_rumble_on : R.string.pad_rumble_off));
             actions.add(() -> feedback.setRumble(!on));
+        }
+        if (gameMode) {   // 震动强度（同 iOS 震动菜单的档位，按款存、当场生效、换档试震）：手机马达和手柄马达都震不了时变灰
+            String titleId = getIntent() != null ? getIntent().getStringExtra(GameActivity.TITLE_EXTRA) : null;
+            if (GameRumble.file(getFilesDir(), titleId) != null) {
+                boolean canRumble = (phoneFeedback != null && phoneFeedback.hasVibrator() && phoneFeedback.rumble())
+                    || (padFeedback != null && padFeedback.hasMotor() && padFeedback.rumble());
+                labels.add(GameRumbleSettings.item(this, titleId));
+                actions.add(canRumble ? () -> GameRumbleSettings.showInGame(this, titleId) : null);
+            }
         }
         if (gamepadConnected()) {   // 手柄按键布局（同 iOS / Mac 设置 padFace，所有游戏共用；#528 第 10 项起按组、可自定义，同 Mac）
             int[] faceNames = {R.string.pad_face_auto, R.string.pad_face_switch, R.string.pad_face_xbox, R.string.pad_face_custom};

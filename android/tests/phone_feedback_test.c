@@ -177,6 +177,14 @@ static void rumble_levels(void) {
     // 手柄两路各自乘：左 0.2、右 0.5，「较强」档 → 左 71、右 179（0.7 × 255 = 178.5 → 179）
     v[0].low_amp = 0.2f; v[1].high_amp = 0.5f;
     CHECK(s2a_android_pad_rumble_key(v, s2a_android_rumble_gain(3)) == (71 << 8 | 179));
+    // 换档试震（previewRumble）：基准 0.5 在六档下发 45 / 89 / 128 / 179 / 230 / 255，手柄两路同样——几档之间摸得出差别
+    { static const int pv[S2A_ANDROID_RUMBLE_LEVELS] = {45, 89, 128, 179, 230, 255};
+      const float a = S2A_ANDROID_RUMBLE_PREVIEW_AMP;
+      s2a_pad_vibration p[2] = {{a, 160, a, 320}, {a, 160, a, 320}};
+      for (int lv = 0; lv < S2A_ANDROID_RUMBLE_LEVELS; lv++) {
+          CHECK(s2a_android_rumble_level(p, s2a_android_rumble_gain(lv)) == pv[lv]);
+          CHECK(s2a_android_pad_rumble_key(p, s2a_android_rumble_gain(lv)) == (pv[lv] << 8 | pv[lv]));
+      } }
     // 「标准」档与改动前的换算逐个相同（改动前：≤ 0.01 当停、> 1 封顶、× 255 四舍五入、至少 1）
     for (int i = -5; i <= 1200; i++) {
         float amp = i / 1000.0f;
