@@ -129,6 +129,7 @@ int nvn_gpu_tex_bc1_snapshot(nvn_gpu_cmd ch, nvn_gpu_tex tex, const void *src, u
     }
     if (reuse_plain) {   // 复用已经解排的完整快照，沿用普通上传与前置传输的顺序
         if (c->wb_active) xfer_batch_flush(c);
+        if (c->desw_n) desw_batch_flush(c);
         if (c->tb_active) tex_batch_flush(c);
     }
     for (uint32_t l = 0; l < t->levels && rc_is(c->sticky, NVN_GPU_OK); l++) {

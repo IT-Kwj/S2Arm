@@ -134,11 +134,27 @@ static struct {
     VkShaderModule module;
     VkPipeline pipe;
     int bc_upload;
+    int batch_on;
+    uint64_t min_bytes;
 } g_deswizzle;
 static uint64_t g_deswizzle_count, g_deswizzle_bytes, g_deswizzle_fallbacks;
 static uint64_t g_deswizzle_reasons[5];
+static uint64_t g_desw_stat[8];   // 0=cpu_fast 1=gpu_batch_slices 2=gpu_batch_flushes 3=gpu_batch_reuses
+enum { DESW_BATCH_MAX = 64, DESW_BATCH_BYTES = 16u << 20, DESW_CPU_STACK_MAX = 16384 };
+struct desw_scratch { struct nvn_gpu_buf_s *buf; struct desw_scratch *next; };
+struct desw_batch_item {
+    struct nvn_gpu_tex_s *tex;
+    nvn_gpu_slice input;
+    uint64_t src_padded, linear, padded, out_off;
+    uint32_t level, layer, row, rows, slices, gobs, groups, align;
+    unsigned h, d;
+    NVNcopyRegion region;
+    VkDescriptorSet set;
+};
 static int deswizzle_open(void);
 static void deswizzle_close(void);
+static void desw_batch_flush(struct nvn_gpu_cmd_s *c);
+static void desw_scratch_retire(struct nvn_gpu_cmd_s *c);
 static struct { VkDescriptorSetLayout dsl; VkPipelineLayout layout; VkPipeline pipe; } g_d24_readback;
 static int d24_readback_open(void);
 static void d24_readback_close(void);
@@ -729,6 +745,12 @@ struct nvn_gpu_cmd_s {
     struct { uint32_t aspect, level, layer; int32_t x0, y0, z0, x1, y1, z1; } tb_ranges[64];
     uint32_t tb_n, tb_nranges;
     uint8_t tb_active;
+    // 2-Phase 非 BC GPU 解排批录（开关 debug.s2a.nvk_desw_batch，缺省 1，见 backend_vulkan_deswizzle.inc）
+    struct desw_scratch *desw_scratch;
+    uint8_t desw_scratch_used;
+    uint32_t desw_n;
+    uint64_t desw_bytes;
+    struct desw_batch_item *desw_items;
     struct nvn_gpu_cmd_s *live_next;
 };
 enum { TB_REG_MAX = 64, TB_RANGE_MAX = 64 };
@@ -863,6 +885,7 @@ struct nvn_gpu_vk {
     int xfer_general, clear_batch;
     int xfer_batch;                 // 会话内固定；debug.s2a.nvk_xfer_batch 缺省 1
     int tex_upload_pool;            // 会话内固定；debug.s2a.nvk_tex_upload_pool 缺省 1
+    struct desw_scratch *desw_scratch_spare;   // g_mu：跨段复用的非 BC 解排设备本地暂存块
     int fault_inject;
     uint64_t test_fail_signal;    // 测试钩子：让指定 signal 的段表现为 fence 失败
     uint64_t test_delay_signal;   // 测试钩子：让指定 signal 的段先睡 ms
@@ -2949,6 +2972,8 @@ static void finish_cmd(struct nvn_gpu_cmd_s *c, int executed) {
         __atomic_fetch_add(&g_xb_stat[4], 1, __ATOMIC_RELAXED);
     }
     pthread_mutex_unlock(&g_mu);
+    if (c->desw_scratch) desw_scratch_retire(c);
+    free(c->desw_items); c->desw_items = NULL; c->desw_n = 0; c->desw_bytes = 0;
     dirty_cmd_free(c);
     if (c->bc1_astc_scratch) bc1_astc_scratch_retire(c);
     for (uint32_t i = 0; i < c->nstaging; i++) {
@@ -4072,6 +4097,7 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     prs_open();    // 整池组回收（nvk_pool_rec）
     g_deswizzle_count = g_deswizzle_bytes = g_deswizzle_fallbacks = 0;
     memset(g_deswizzle_reasons, 0, sizeof g_deswizzle_reasons);
+    memset(g_desw_stat, 0, sizeof g_desw_stat);
     __atomic_store_n(&g_hqr_host_resets, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_hqr_cmd_resets, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_hqr_init_cb_saved, 0, __ATOMIC_RELAXED);
@@ -4299,6 +4325,10 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     }
 
     // ⑤ 销毁所有仍活着的后端对象；已 release 的 retired 已由 worker 调完。
+    if (g.desw_scratch_spare) {
+        free(g.desw_scratch_spare);
+        g.desw_scratch_spare = NULL;   // buf 挂在 g.bufs 上，随下面一起销毁
+    }
     pthread_mutex_lock(&g_mu);
     free(g.bc1_astc_spare);   // 实际 VkBuffer 在 g.bufs 上，由下方统一销毁
     g.bc1_astc_spare = NULL;
@@ -4793,6 +4823,7 @@ static void mem_barrier_raw(struct nvn_gpu_cmd_s *c, VkPipelineStageFlags src_st
 static void mem_barrier(struct nvn_gpu_cmd_s *c, VkPipelineStageFlags src_stage, VkAccessFlags src_access,
                         VkPipelineStageFlags dst_stage, VkAccessFlags dst_access) {
     if (c->wb_active) xfer_batch_flush(c);
+    if (c->desw_n) desw_batch_flush(c);
     if (c->tb_active) tex_batch_flush(c);
     mem_barrier_raw(c, src_stage, src_access, dst_stage, dst_access);
 }
@@ -9157,6 +9188,7 @@ static void pass_begin_held(struct nvn_gpu_cmd_s *c, const nvn_gpu_pass_desc *d,
     PBP_STEP(0);
     if (!pass) { set_sticky(c, NVN_GPU_E_UNSUPPORTED, "渲染通道创建失败（附件格式 / 采样数）"); return; }
     if (c->wb_active) xfer_batch_flush(c);
+    if (c->desw_n) desw_batch_flush(c);
     if (c->tb_active) tex_batch_flush(c);
     // 附件先从现在的布局迁到这一段要用的布局：必须在 vkCmdBeginRenderPass 之前，通道内不许再迁
     for (uint32_t i = 0; i < natt; i++) {
@@ -10598,6 +10630,7 @@ void nvn_gpu_dispatch(nvn_gpu_cmd ch, nvn_gpu_pipe ph, uint32_t x, uint32_t y, u
     if (!ind && (!x || !y || !z)) return;   // 0 组：空操作，不录、不置错（对齐 Ryujinx）
     if (c->in_pass) { set_sticky(c, NVN_GPU_E_ORDER, "dispatch 在通道内"); return; }
     if (c->wb_active) xfer_batch_flush(c);
+    if (c->desw_n) desw_batch_flush(c);
     if (c->tb_active) tex_batch_flush(c);
     es_reset(c);   // push 常量的范围按管线布局、不分绑定点：保守起见计算派发之后图形这边全部重发（#708）
     if (ph && c->pipe && ph != c->pipe) { set_sticky(c, NVN_GPU_E_ARG, "dispatch 管线与 bind 时的管线不一致"); return; }
@@ -10744,6 +10777,7 @@ static VkAccessFlags layout_src_access(VkImageLayout l) {
 // 录一次布局迁移：本段内跟踪，段首一律按 GENERAL 算（见「图像布局」）
 static void image_barrier_from(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, VkImageLayout from, VkImageLayout to) {
     if (c->wb_active) xfer_batch_flush(c);
+    if (c->desw_n) desw_batch_flush(c);
     if (c->tb_active) tex_batch_flush(c);
     VkImageMemoryBarrier b;
     memset(&b, 0, sizeof b);
@@ -11846,7 +11880,8 @@ static void copy_buf_tex_impl(nvn_gpu_cmd ch, nvn_gpu_buf bh, uint64_t off, uint
     struct nvn_gpu_cmd_s *c = ch;
     if (!c || !rc_is(c->sticky, NVN_GPU_OK)) return;
     if (c->wb_active) xfer_batch_flush(c);
-    if (source_ready != COPY_SRC_HOST_UPLOAD && c->tb_active) tex_batch_flush(c);
+    if (source_ready != COPY_SRC_DESWIZZLE && c->desw_n) desw_batch_flush(c);
+    if (source_ready != COPY_SRC_HOST_UPLOAD && !(source_ready == COPY_SRC_DESWIZZLE && g_deswizzle.batch_on) && c->tb_active) tex_batch_flush(c);
     struct nvn_gpu_tex_s *t = th;
     struct nvn_gpu_buf_s *b = bh;
     if (t && t->bc_decoded) {   // 压缩字节进现解贴图：在段里解码（#697），不直拷
@@ -11905,7 +11940,7 @@ static void copy_buf_tex_impl(nvn_gpu_cmd ch, nvn_gpu_buf bh, uint64_t off, uint
                                                      t->target == NVN_TEXTURE_TARGET_3D ? 0 : layer, 1};
     bc.imageOffset = o;
     bc.imageExtent = e;
-    if (source_ready == COPY_SRC_HOST_UPLOAD && g.tex_upload_pool) {
+    if ((source_ready == COPY_SRC_HOST_UPLOAD || (source_ready == COPY_SRC_DESWIZZLE && g_deswizzle.batch_on)) && g.tex_upload_pool) {
         tex_batch_record(c, b, t, &bc);
         return;
     }
@@ -11936,6 +11971,7 @@ void nvn_gpu_copy_tex_buf(nvn_gpu_cmd ch, nvn_gpu_tex th, uint32_t level, uint32
     struct nvn_gpu_cmd_s *c = ch;
     if (!c || !rc_is(c->sticky, NVN_GPU_OK)) return;
     if (c->wb_active) xfer_batch_flush(c);
+    if (c->desw_n) desw_batch_flush(c);
     if (c->tb_active) tex_batch_flush(c);
     struct nvn_gpu_tex_s *t = th;
     struct nvn_gpu_buf_s *b = bh;
@@ -12789,7 +12825,7 @@ void nvn_gpu_tex_upload(nvn_gpu_cmd ch, nvn_gpu_tex th, uint32_t level, uint32_t
     if (!src) { set_sticky(c, NVN_GPU_E_ARG, "tex_upload src 为空"); return; }
     struct nvn_gpu_tex_s *t = th;
     if (!t) { set_sticky(c, NVN_GPU_E_ARG, "tex_upload 贴图为空"); return; }
-    if (t->bc_decoded) { if (c->tb_active) tex_batch_flush(c); bc_upload(c, t, level, layer, r, src, row_bytes, image_bytes); return; }
+    if (t->bc_decoded) { if (c->desw_n) desw_batch_flush(c); if (c->tb_active) tex_batch_flush(c); bc_upload(c, t, level, layer, r, src, row_bytes, image_bytes); return; }
     int ebpp = 0;
     int expand = nvn_fmt_expand_target(t->nvn_format, NULL, &ebpp);
     uint32_t ew = r ? (uint32_t)r->width : (t->w >> level);
@@ -13129,6 +13165,7 @@ void nvn_gpu_timestamp(nvn_gpu_cmd ch, uint32_t slot, uint32_t type) {
         c->report_begin_ns = now_ns();
     }
     if (c->wb_active) xfer_batch_flush(c);
+    if (c->desw_n) desw_batch_flush(c);
     if (c->tb_active) tex_batch_flush(c);
     pass_materialize(c);
     vkCmdWriteTimestamp(c->cb, type == NVN_COUNTER_TYPE_TIMESTAMP_TOP ?
@@ -13456,6 +13493,7 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
 
     // 段末：先刷新仍在批中的连续 buf_write，再转图像回 GENERAL 与主机可见性屏障。
     if (c->wb_active) xfer_batch_flush(c);
+    if (c->desw_n) desw_batch_flush(c);
     // 段末：先刷新仍在批中的连续宿主 tex_upload，再转图像回 GENERAL 与主机可见性屏障。
     if (c->tb_active) tex_batch_flush(c);
     // 段末：本段动过的图一律转回 GENERAL（段与段之间的静止布局约定，见「图像布局」）。
