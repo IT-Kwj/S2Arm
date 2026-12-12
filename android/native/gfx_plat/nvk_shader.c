@@ -6,6 +6,7 @@
 // 代际未变才发布到 g_progs。预热带（nvn/nvn_warm.c）按跨会话清单在后台重建热点程序，真实 draw 直接命中；
 // 缓存未命中时由提交线程生成请求；启用需求编译后，worker 只执行不可变请求并返回字节。
 // 线程：后台线程不读 rp_S、不编码命令、不提交；nvn_gpu_shader_load 的契约明确允许 [后台]（预取）。
+#include "../../../runtime/include/s2a_mono_wait.h"
 #include "rp_shader.h"
 #include "rp_state.h"
 #include "rp_res.h"
@@ -497,10 +498,10 @@ static int await_inflight(const uint8_t identity[32], struct entry **out) {
             continue;
         }
         struct timespec dl;
-        clock_gettime(CLOCK_REALTIME, &dl);
+        clock_gettime(CLOCK_MONOTONIC, &dl);
         dl.tv_nsec += 20L * 1000000L;
         while (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
-        (void)pthread_cond_timedwait(&g_progs_cv, &g_progs_mu, &dl);
+        (void)s2a_cond_wait_mono(&g_progs_cv, &g_progs_mu, &dl);
     }
 }
 // 拒绝原因（兜底直连编译器 ResolvePoolSlots 拒绝的按原因计数）在玩家包里也数、也打：拒绝只在编译时偶发，不在每帧热路径上；
@@ -4272,10 +4273,10 @@ int nvk_shader_warm_quiesce(uint32_t budget_ms) {
         uint64_t left = deadline - now;
         uint32_t slice = left > 20 ? 20u : (uint32_t)left;
         struct timespec dl;
-        clock_gettime(CLOCK_REALTIME, &dl);
+        clock_gettime(CLOCK_MONOTONIC, &dl);
         dl.tv_nsec += (long)slice * 1000000L;
         while (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
-        (void)pthread_cond_timedwait(&g_progs_cv, &g_progs_mu, &dl);
+        (void)s2a_cond_wait_mono(&g_progs_cv, &g_progs_mu, &dl);
     }
     int busy = (int)(g_inflight_bg + g_borrowed);
     pthread_mutex_unlock(&g_progs_mu);
