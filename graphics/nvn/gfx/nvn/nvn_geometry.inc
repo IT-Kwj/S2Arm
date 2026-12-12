@@ -1298,6 +1298,7 @@ static id mtk_wait(const mtk_key *mk, const char *why) {
     }
     uint64_t dt = bp_now() - t0; g_mtk_waits++; g_mtk_wait_ns += dt; if (dt > g_mtk_wait_max) g_mtk_wait_max = dt;
     if (!done) g_mtk_wait_over++;
+    fuw_note(FUW_MESH, dt);   // (g)（诊断）
     if (!(g_mtk_waits & (g_mtk_waits - 1)) || !done) MLOG("%stask / mesh first use (%s) waited for its background pipeline %.1f ms (%s); %llu waits so far, %.1f ms in all, longest %.1f ms, %llu not ready in time (skipped; stuck-compiler cap DM_NVN_PSO_UNSAFE_WAIT_MS %d ms)",
         done ? "" : "【红】 ", why, dt / 1e6, done ? "ready" : "not ready: skipped this frame", (unsigned long long)g_mtk_waits, g_mtk_wait_ns / 1e6, g_mtk_wait_max / 1e6, (unsigned long long)g_mtk_wait_over,
         pso_unsafe_wait_ms());

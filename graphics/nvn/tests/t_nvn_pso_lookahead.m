@@ -6,6 +6,8 @@
 //   ⑦（12-12）最坏从「相加」压成「取最大」：一次提交里 N = 12 条同时未就绪的首遇、每条后台编译耗时 T = 300 ms（g_pp_test_delay_us 模拟）→ 第一次缺管线把后面 11 条
 //      全踢进后台并行编，逐笔取完 12 条的总等待 ≈ T（手算：12 条同时开编、都在 T 后编完），判据 < 2T = 600 ms；每笔都拿到管线、不跳（跳过标记 0、卡死阀计数不涨）。
 //      反证（手算）：按改前「后台在编满 8 条不再踢」，第 9–12 条要到画到才踢、各等一个 T → 总等待 ≈ T + 4T = 1500 ms，红
+//      归类（诊断 fuw_note）：第 1 笔是首遇自己投的 → (a)；后面 11 笔是前瞻投的 → (b)（取时编完了也记 (b)）
+//   ⑧ 后台表满且全在编：新首遇投不进后台、提交线程上同步建 → 归 (c)
 //   反证（11-02 实跑）：pso_get_vs 换回改前顺序（手头这条先等、取到就返回，往前看从没跑；马力欧派对普查 11-02 整局 0 行「parallel precompile」、第 30722 帧 61 条串行 1796 ms）
 //   → ① 两项红（B 状态 0、踢出 1 条），② ③ 照过；③ 的反证按代码：改前表满一律拒，新管线不进表
 //   ⑤（审计 #1565 P1-101）往前看解析后面换画布的贴图只取格式 / 采样数：图像对象（IMAGE）落在没写权限的共享贴图上时，前瞻不升级（升级经 blit() 结束手头开着的渲染遍，
@@ -174,11 +176,11 @@ int main(void) {
             memcpy(c7 + o7, &end, sizeof end);
             pthread_mutex_lock(&g_pp_mu); for (int i = 0; i < PSO_PEND_MAX; i++) g_pp[i].used = 0; pthread_mutex_unlock(&g_pp_mu);
             S.prog = NULL; R.has_rt = 0; g_sub_serial++; g_pp_test_delay_us = T_US;
-            uint64_t to0 = g_pp_timeouts; int got = 0, skipped = 0; double each[N];
+            uint64_t to0 = g_pp_timeouts; int got = 0, skipped = 0; double each[N]; int cls[N];
             uint64_t t0 = bp_now();
             for (int i = 0; i < N; i++) {   // 提交线程逐笔走：第 i 笔取管线时，回放游标停在它之后
-                g_exec_next = i + 1 < N ? c7 + after[i] : NULL; g_first_skipped = 0;
-                uint64_t ti = bp_now(); id pi = pso_get_(p7[i], nil); each[i] = (bp_now() - ti) / 1e6;
+                g_exec_next = i + 1 < N ? c7 + after[i] : NULL; g_first_skipped = 0; g_fuw_last = -1;
+                uint64_t ti = bp_now(); id pi = pso_get_(p7[i], nil); each[i] = (bp_now() - ti) / 1e6; cls[i] = g_fuw_last;
                 got += pi != nil; skipped += g_first_skipped;
                 if (i == 0) { int queued = 0; for (int j = 1; j < N; j++) queued += pso_pend_state(&k7[j]) != 0 || hm_get_id(&g_pso, &k7[j]) != nil;
                     VERIFY(queued == N - 1, "⑦ 第一次缺管线后，本提交后面 %d 条都已在后台（实得 %d 条）", N - 1, queued); }
@@ -188,8 +190,23 @@ int main(void) {
             printf("⑦ 读数：N = %d，T = %.0f ms，总等待 %.0f ms（第 1 笔 %.0f ms，其余最长 %.0f ms）\n", N, T_MS, total, each[0],
                    ({ double m = 0; for (int i = 1; i < N; i++) if (each[i] > m) m = each[i]; m; }));
             VERIFY(got == N && skipped == 0 && g_pp_timeouts == to0, "⑦ %d 笔都拿到管线、不跳（拿到 %d、跳过 %d、卡死阀 +%llu）", N, got, skipped, (unsigned long long)(g_pp_timeouts - to0));
+            { int nb = 0; for (int i = 1; i < N; i++) nb += cls[i] == FUW_LATE;
+              VERIFY(cls[0] == FUW_MISS && nb == N - 1, "⑦ 归类：第 1 笔 (a) 前瞻没预测到（实得 %s）、后面 %d 笔都是 (b) 前瞻投的（实得 %d 笔）", cls[0] >= 0 ? g_fuw_tag[cls[0]] : "无", N - 1, nb); }
             VERIFY(total >= T_MS * 0.9 && total < 2 * T_MS, "⑦ 总等待 %.0f ms：接近单条 T = %.0f ms、< 2T = %.0f ms（N 条相加会是 %.0f ms）", total, T_MS, 2 * T_MS, N * T_MS);
             pthread_mutex_lock(&g_pp_mu); for (int i = 0; i < PSO_PEND_MAX; i++) g_pp[i].used = 0; pthread_mutex_unlock(&g_pp_mu);
+        }
+
+        {   // ⑧ 归类 (c)：后台表满、全在编（回收不了）→ 新首遇投不进后台，在提交线程上同步建，记 (c)；拿到管线、不跳
+            pthread_mutex_lock(&g_pp_mu);
+            for (int i = 0; i < PSO_PEND_MAX; i++) { memset(&g_pp[i].k, 0, sizeof g_pp[i].k); memcpy(&g_pp[i].k, &i, sizeof i); g_pp[i].ps = nil; g_pp[i].done = 0; g_pp[i].stuck = 0; g_pp[i].used = 1; }
+            pthread_mutex_unlock(&g_pp_mu);
+            NvShader *f8 = shader(lib, @"fb", "8888000088880000_b", 1); NvProg *p8 = [NvProg new]; p8->sh[0] = vs; p8->sh[1] = f8;
+            pso_key k8; pso_key_fill(&k8, vs, f8, g_pass.cfmt, 0, 0, 1, 0);
+            S.prog = NULL; g_exec_next = NULL; g_sub_serial++; g_fuw_last = -1; g_first_skipped = 0;
+            id got8 = pso_get_(p8, nil);
+            VERIFY(got8 && !g_first_skipped && pso_pend_state(&k8) == 0 && g_fuw_last == FUW_FULL, "⑧ 后台表满：同步建、拿到管线、不进表，归 (c)（实得 %s）", g_fuw_last >= 0 ? g_fuw_tag[g_fuw_last] : "无");
+            pthread_mutex_lock(&g_pp_mu); for (int i = 0; i < PSO_PEND_MAX; i++) g_pp[i].used = 0; pthread_mutex_unlock(&g_pp_mu);
+            fuw_report(atomic_load(&g_cur_frame));   // 只为日志里看得到两行汇总的样子（不判）
         }
 
         unlink(user); unlink(map);

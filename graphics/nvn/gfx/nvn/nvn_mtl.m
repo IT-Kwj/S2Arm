@@ -7940,6 +7940,7 @@ static void nvn_mem_detail(unsigned long long frame);   // DM_NVN_MEM_DETAIL, de
 static void fb_report(uint64_t frame);   // same-pass feedback sampling counts (defined with fb_prepare)
 static void icl_report(uint64_t frame);   // indirect draw arguments clamped on the GPU (defined with mdx_mask)
 static void fu_cls_report(uint64_t frame);   // first-use waits by prewarm list (#1001, defined with fu_list_class)
+static void fuw_report(uint64_t frame);   // first-use waits by cause, worst frames (defined before shader_load_submit)
 static void samp_report(uint64_t frame);   // sampler IDs registered again with another state (defined with nvn_be_reg_samp)
 // Metal allocation size of a texture / buffer object held in a table (0 for anything else); for the memory report (#357)
 static uint64_t res_bytes(id o) { return [o conformsToProtocol:@protocol(MTLResource)] ? (uint64_t)((id<MTLResource>)o).allocatedSize : 0; }
@@ -8083,7 +8084,7 @@ void nvn_be_mem_stat(unsigned long long frame, unsigned long long rss_mb) {
     tex_top_report(frame);
     alias_orphan_pass();   // #357: before the line cap below, which only limits the readout
     nvn_mem_detail(frame);   // before the line cap below: the detailed accounting has its own interval and must not be starved by the 400-line budget
-    fb_report(frame); samp_report(frame); audit_probe_report(frame); fu_cls_report(frame); icl_report(frame);
+    fb_report(frame); samp_report(frame); audit_probe_report(frame); fu_cls_report(frame); fuw_report(frame); icl_report(frame);
     rs_report(frame);   // internal resolution coverage line (nvn_rscale_ops.inc; nothing when the scale is 1)
     static unsigned long long last_rss, last_gpu, last_frame; static int lines; unsigned long long gpu = (unsigned long long)(g_dev.currentAllocatedSize >> 20);
     unsigned long long dr = rss_mb > last_rss ? rss_mb - last_rss : last_rss - rss_mb, dg = gpu > last_gpu ? gpu - last_gpu : last_gpu - gpu;
@@ -10376,6 +10377,45 @@ static NvShader *shader_load_depth(NSString *pc, int stage, int layer, int depth
 static NvShader *shader_load(NSString *pc, int stage, int layer) {
     return shader_load_depth(pc, stage, layer, stage_depth_moded(stage) && atomic_load(&g_depth_zero), NULL, NULL, -1, NULL);
 }
+// 首遇等待按原因归类（12-12，只诊断、不改行为）：每次首遇在提交线程上等 / 建的时间记进一类，按帧累计；每 300 帧那一行（nvn_be_mem_stat → fuw_report）
+//   报各类累计与「最坏 5 帧」（该帧总 ms、按类拆分）。(a) 前瞻没预测到：首遇自己才投编（后台表条目 by = PP_BY_FIRST）；(b) 前瞻预测到了、取时还没编完
+//   （by = PP_BY_AHEAD，编完了也记、耗时近 0）；(c) 后台表满、提交线程上同步建；(d) 编译服务失败（后台建出空 / 暂时性失败当场重建）；(e) 着色器库加载；
+//   (f) 高级混合变体；(g) 网格管线；(h) 本来就不进后台表的（合并遍 / 特化片元 / 诊断换函数）在提交线程上建。
+//   提交线程写；报告在呈现那条线程上只读、不加锁（同 fu_cls_report，读到的可能差一两次）
+enum { FUW_MISS, FUW_LATE, FUW_FULL, FUW_RETRY, FUW_SHADER, FUW_ADVB, FUW_MESH, FUW_HERE, FUW_N };
+static const char *const g_fuw_tag[FUW_N] = {"a", "b", "c", "d", "e", "f", "g", "h"};
+static const char *const g_fuw_nm[FUW_N] = {"(a) not predicted by the lookahead", "(b) predicted by the lookahead, still compiling", "(c) background table full, built here",
+    "(d) compiler service failed, built again here", "(e) shader library load", "(f) advanced-blend variant", "(g) task / mesh pipeline", "(h) not queued (merged pass / specialized fragment), built here"};
+typedef struct { uint64_t f, tot, ns[FUW_N]; } fuw_frame;
+static uint64_t g_fuw_n[FUW_N], g_fuw_ns[FUW_N];   // run totals
+static fuw_frame g_fuw_cur = {.f = UINT64_MAX}, g_fuw_top[5];   // the frame being accumulated; the 5 worst closed frames, worst first
+static int g_fuw_last = -1;   // the class of the last pipeline first use (pso_get_vs: its wait for the background table, else where it was built); unit tests read it
+static void fuw_close(void) {   // the frame just ended goes into the worst 5 if it is worse than the least of them
+    fuw_frame c = g_fuw_cur; if (!c.tot || c.f == UINT64_MAX) return;
+    int at = 5; while (at > 0 && g_fuw_top[at - 1].tot < c.tot) at--;
+    if (at >= 5) return;
+    memmove(&g_fuw_top[at + 1], &g_fuw_top[at], (4 - at) * sizeof c); g_fuw_top[at] = c;
+}
+static void fuw_note(int c, uint64_t ns) {
+    uint64_t f = atomic_load_explicit(&g_cur_frame, memory_order_relaxed);
+    if (f != g_fuw_cur.f) { fuw_close(); memset(&g_fuw_cur, 0, sizeof g_fuw_cur); g_fuw_cur.f = f; }
+    g_fuw_cur.ns[c] += ns; g_fuw_cur.tot += ns; g_fuw_n[c]++; g_fuw_ns[c] += ns;
+}
+static int fuw_fmt(char *b, size_t n, const uint64_t ns[FUW_N]) {   // "a 12.3 b 0.4": the classes with time, ms
+    int o = 0; for (int i = 0; i < FUW_N && o < (int)n - 24; i++) if (ns[i] >= 50000) o += snprintf(b + o, n - o, "%s%s %.1f", o ? " " : "", g_fuw_tag[i], ns[i] / 1e6);
+    if (!o) snprintf(b, n, "-"); return o;
+}
+static void fuw_report(uint64_t frame) {
+    static uint64_t last; uint64_t all = 0; for (int i = 0; i < FUW_N; i++) all += g_fuw_n[i]; if (all == last) return; last = all;
+    char b[1600]; int o = 0;
+    for (int i = 0; i < FUW_N && o < (int)sizeof b - 120; i++) if (g_fuw_n[i]) o += snprintf(b + o, sizeof b - o, "%s%s %llu, %.1f ms", o ? "; " : "", g_fuw_nm[i], (unsigned long long)g_fuw_n[i], g_fuw_ns[i] / 1e6);
+    MLOG("first-use waits up to frame %llu by cause: %s", (unsigned long long)frame, b);
+    fuw_frame top[6]; memcpy(top, g_fuw_top, sizeof g_fuw_top); fuw_frame cur = g_fuw_cur; int nt = 5;   // the frame still being accumulated counts too
+    if (cur.tot && cur.f != UINT64_MAX) { int at = 5; while (at > 0 && top[at - 1].tot < cur.tot) at--; if (at < 5) { memmove(&top[at + 1], &top[at], (5 - at) * sizeof cur); top[at] = cur; } }
+    o = 0; for (int i = 0; i < nt && top[i].tot && o < (int)sizeof b - 200; i++) { char c[200]; fuw_fmt(c, sizeof c, top[i].ns);
+        o += snprintf(b + o, sizeof b - o, "%sframe %llu %.1f ms (%s)", o ? "; " : "", (unsigned long long)top[i].f, top[i].tot / 1e6, c); }
+    if (o) MLOG("first-use waits, worst 5 frames (frame, total ms, ms by cause a-h): %s", b);
+}
 // Set by prog_get_ptr while it resolves a program: each of its shader loads waits for that one load only, capped by the stuck-compiler cap every first use goes by
 //   (pso_unsafe_wait_ms, DM_NVN_PSO_UNSAFE_WAIT_MS, default 10 s; 0 = no cap). 12-12 起不再按每帧预算截断（原先本帧 100 ms 用完就挂起、绘制跳过）。
 //   A load still going past the cap (the compiler service is stuck, not slow) counts in g_sh_pend_n and leaves the program pending (NvProg pend: its draws skip this frame, red line). Submit thread only
@@ -10386,6 +10426,7 @@ static NvShader *shader_load_submit(NSString *pc, int stage, int layer, int dept
     if (g_sh_bound && pso_unsafe_wait_ms()) bound = pso_unsafe_wait_ms();
     NvShader *shader = shader_load_depth(pc, stage, layer, depth_zero, &built, &wait_ns, bound, &pend);
     if (pend) g_sh_pend_n++;
+    if (g_sh_bound && (built || wait_ns)) fuw_note(FUW_SHADER, built && bound < 0 ? bp_now() - start : wait_ns);   // (e)：提交线程解析程序时等 / 建着色器库
     // A shared load can block this frame even when another thread constructs
     // it, and a failed attempt still consumed time. Never count a waiter as a
     // construction; expose its time both in the frame ledger and separately.
@@ -13289,7 +13330,9 @@ static void pso_key_fill(pso_key *k, NvShader *vs, NvShader *fs, const uint32_t 
 // Now: on the first pipeline miss in a submission, scan ahead once along the remaining commands (replaying state only, no drawing) and kick all the normal-pass pipelines that will also miss later to the background to compile in parallel;
 // when the submit thread reaches that draw it only waits for 'the remaining time not yet compiled'. The compiled pipelines are identical to synchronously compiled ones (same descriptor). Pipeline keys of merged passes / specialized fragments depend on the planning result at replay time, are not predicted, and are compiled synchronously as before.
 #define PSO_PEND_MAX 384
-static struct { pso_key k; id<MTLRenderPipelineState> ps; int used, done, stuck; } g_pp[PSO_PEND_MAX];   // stuck: a draw waited the stuck-compiler cap for it once (pso_pend_take)
+static struct { pso_key k; id<MTLRenderPipelineState> ps; int used, done, stuck, by; } g_pp[PSO_PEND_MAX];   // stuck: a draw waited the stuck-compiler cap for it once (pso_pend_take); by: who queued it (PP_BY_*, diagnosis: fuw_note)
+enum { PP_BY_FIRST = 1, PP_BY_AHEAD = 2 };   // the first use itself / the lookahead (pso_predict_rest); the prewarm does not use this table
+static int g_pp_kick_by = PP_BY_FIRST;   // pso_predict_rest sets PP_BY_AHEAD around its kicks (submit thread only)
 static pthread_mutex_t g_pp_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_pp_cv = PTHREAD_COND_INITIALIZER;
 static uint64_t g_pp_submit_mark, g_pp_kicked, g_pp_taken, g_pp_dropped;   // Whether this submission has already been predicted (by submission serial); cumulative kicked / taken / dropped untaken (pso_pend_kick) counts
 static void pso_predict_rest(void);
@@ -13391,7 +13434,7 @@ static void pso_pend_kick(const pso_key *k, NvShader *vs, NvShader *fs) {   // C
     //   those stayed for the whole run and a full table sent every later first use back to a synchronous build. Dropped, it costs nothing later: Metal keeps what this process
     //   compiled, and building the same descriptor again took 0.0 ms (M5 Max, 24 pipelines, 11-02 microbenchmark), and its records are written when a draw builds it
     if (at < 0 && slot < 0) for (int i = 0; i < PSO_PEND_MAX; i++) if (g_pp[i].used && g_pp[i].done) { slot = i; g_pp[i].ps = nil; g_pp_dropped++; break; }
-    if (at < 0 && slot >= 0) { g_pp[slot].k = *k; g_pp[slot].ps = nil; g_pp[slot].done = 0; g_pp[slot].stuck = 0; g_pp[slot].used = 1; }
+    if (at < 0 && slot >= 0) { g_pp[slot].k = *k; g_pp[slot].ps = nil; g_pp[slot].done = 0; g_pp[slot].stuck = 0; g_pp[slot].by = g_pp_kick_by; g_pp[slot].used = 1; }
     pthread_mutex_unlock(&g_pp_mu);
     if (at >= 0 || slot < 0) return;
     g_pp_kicked++; NSString *pkey = par_rkey(k, vs, fs, 0, nil); pso_key kc = *k;
@@ -13442,6 +13485,9 @@ static id<MTLRenderPipelineState> pso_pend_take(const pso_key *k, int *timed_out
     pthread_mutex_unlock(&g_pp_mu);
     if (blk) DM_BLOCK_END();   // take the core back only after unlocking: its holder may be waiting for this lock
     return ps;
+}
+static int pso_pend_by(const pso_key *k) {   // who queued it (PP_BY_*), 0 = not in the table (fuw_note)
+    pthread_mutex_lock(&g_pp_mu); int at = pso_pend_find(k), by = at < 0 ? 0 : g_pp[at].by; pthread_mutex_unlock(&g_pp_mu); return by;
 }
 static int pso_pend_state(const pso_key *k) {   // 2 compiled in the background / 1 compiling / 0 not in the table (hybrid)
     pthread_mutex_lock(&g_pp_mu); int at = pso_pend_find(k), st = at < 0 ? 0 : g_pp[at].done ? 2 : 1; pthread_mutex_unlock(&g_pp_mu); return st;
@@ -13685,10 +13731,10 @@ static int advb_gate(const prog_t *p, NvShader *vs, NvShader *fs) {
     if (!mode) return 0;
     int st = advb_state(fs, mode, NULL, NULL);
     if (st == ADVB_READY || st == ADVB_FAIL) return 0;
-    (void)vs;
+    (void)vs; uint64_t fw0 = bp_now();   // (f)：从这里到放行都是等变体（诊断）
     if (st == ADVB_NONE) {
         os_unfair_lock_lock(&g_atfn_lock); int mine = !fs->advb[@(mode)]; if (mine) { if (!fs->advb) fs->advb = [NSMutableDictionary dictionary]; fs->advb[@(mode)] = @0; } os_unfair_lock_unlock(&g_atfn_lock);
-        if (mine) { advb_kick(p, fs, mode, advb_sync()); if (advb_sync()) return 0; }
+        if (mine) { advb_kick(p, fs, mode, advb_sync()); if (advb_sync()) { fuw_note(FUW_ADVB, bp_now() - fw0); return 0; } }
     }
     // being made in the background: wait for it, up to the stuck-compiler cap
     int ms = pso_unsafe_wait_ms(), busy; uint64_t w0 = bp_now();
@@ -13696,6 +13742,7 @@ static int advb_gate(const prog_t *p, NvShader *vs, NvShader *fs) {
     pthread_mutex_lock(&g_advb_mu);
     while ((busy = advb_state(fs, mode, NULL, NULL) == ADVB_BUSY)) if (ms ? pthread_cond_timedwait(&g_advb_cv, &g_advb_mu, &dl) == ETIMEDOUT : pthread_cond_wait(&g_advb_cv, &g_advb_mu)) { busy = advb_state(fs, mode, NULL, NULL) == ADVB_BUSY; break; }
     pthread_mutex_unlock(&g_advb_mu);
+    fuw_note(FUW_ADVB, bp_now() - fw0);
     if (!busy) return 0;
     uint64_t n = ++g_advb_cap_skips;
     if (n <= 8 || !(n & (n - 1))) MLOG("【红】 NVN advanced-blend variant (fragment %s mode %#x) still being made after %.0f ms, past the stuck-compiler cap DM_NVN_PSO_UNSAFE_WAIT_MS: draw skipped (%llu so far)", fs->key, mode, (bp_now() - w0) / 1e6, (unsigned long long)n);
@@ -13754,8 +13801,10 @@ static void *pso_get_vs_ptr(NvProg *pr, NvShader *vs) {   // borrowed: g_pso hol
     }
     int fu_cls = fu_list_class(&k, vs, fs);   // 分类取开始等的那一刻（#1001）
     atomic_fetch_add(&g_fu_waiting, 1); int fu_busy0 = atomic_load(&g_warm_busy); uint64_t fu_t0 = bp_now(), fu_take = 0, fu_build = 0;
+    int pp_by = g_pso_lmap || ms_fn ? 0 : pso_pend_by(&k), fuw_take = pp_by == PP_BY_AHEAD ? FUW_LATE : FUW_MISS, fuw_build = -1;   // 首遇等待归类（诊断）
     ps = g_pso_lmap || ms_fn ? nil : pso_pend_take(&k, &pp_late);
     fu_take = bp_now() - fu_t0;
+    if (pp_by) { fuw_note(fuw_take, fu_take); g_fuw_last = fuw_take; }
     if (pp_late) {   // 卡死阀: still compiling past the stuck-compiler cap (pso_unsafe_wait_ms): skip this draw, keep the compile queued; a synchronous build here would queue behind the same stuck compiler service
         atomic_fetch_sub(&g_fu_waiting, 1);
         { uint64_t n = g_pp_timeouts; static uint64_t last; if (n != last && (n <= 8 || !(n & (n - 1)))) MLOG("【红】 stuck-compiler cap: pipeline still compiling in the background after %d ms (vertex %s fragment %s): draw skipped so the frame goes on (%llu pipelines past the cap so far)", pso_unsafe_wait_ms(), vs->key, fs ? fs->key : "-", (unsigned long long)n); last = n; }
@@ -13774,6 +13823,8 @@ static void *pso_get_vs_ptr(NvProg *pr, NvShader *vs) {   // borrowed: g_pso hol
             e = nil; d = pso_desc(&k, vs, fs, ms_fn ? ms_fn : g_pso_fsfn, g_pso_lmap != NULL); ps = par_render(d, akey, &e);
         }
         fu_build = bp_now() - fu_t0 - fu_take;
+        fuw_build = g_pso_lmap || ms_fn || g_pso_fsfn ? FUW_HERE : pp_by ? FUW_RETRY : FUW_FULL;   // 在后台表里却没拿到 = 后台建出空（编译服务失败），这里重建
+        fuw_note(fuw_build, fu_build); g_fuw_last = fuw_build;
     }
     atomic_fetch_sub(&g_fu_waiting, 1);
     if (!ps && fs && !ms_fn && !g_pso_fsfn && pso_fout_variant(pr, fs, &k, g_pso_lmap != NULL)) {   // S2Arm: integer attachments the library's entry points do not match
@@ -13794,8 +13845,9 @@ static void *pso_get_vs_ptr(NvProg *pr, NvShader *vs) {   // borrowed: g_pso hol
           if (R.rt.depth && o < (int)sizeof tg - 80) snprintf(tg + o, sizeof tg - o, " d ser=%llu %ux%u fmt=%#x fresh=%d steady=%d", (unsigned long long)R.rt.depth->serial, R.rt.depth->d.width, R.rt.depth->d.height, R.rt.depth->d.format, rt_fresh_now(R.rt.depth), rt_seen_steady(R.rt.depth));
           NSString *ak = par_rkey(&k, vs, fs, g_pso_lmap != NULL, ms_fn ? ms_fn : g_pso_fsfn);
           char sa[48]; if (set_ms >= 0) snprintf(sa, sizeof sa, "%.0f ms before", set_ms); else strlcpy(sa, nvn_prog_set_ns ? "not recorded (DM_NVN_FU_SETAT=1)" : "not recorded", sizeof sa);
-          MLOG("first-use wait #%llu frame %llu: %.1f ms for vertex %s fragment %s (archive key %s; %s; storage writes %d; waited for the queued compile %.1f ms, built here %.1f ms; prewarm lines compiling when it began %d, prewarm yields %s; prewarm list: %s; program set %s) targets:%s",
-               (unsigned long long)k_, (unsigned long long)atomic_load(&g_cur_frame), d_ / 1e6, vs->key, fs ? fs->key : "-", ak ? ak.UTF8String : "-",
+          char cz[160]; snprintf(cz, sizeof cz, "%s%s%s", pp_by ? g_fuw_nm[fuw_take] : "", pp_by && fuw_build >= 0 ? ", then " : "", fuw_build >= 0 ? g_fuw_nm[fuw_build] : "");
+          MLOG("first-use wait #%llu frame %llu: %.1f ms for vertex %s fragment %s (cause %s; archive key %s; %s; storage writes %d; waited for the queued compile %.1f ms, built here %.1f ms; prewarm lines compiling when it began %d, prewarm yields %s; prewarm list: %s; program set %s) targets:%s",
+               (unsigned long long)k_, (unsigned long long)atomic_load(&g_cur_frame), d_ / 1e6, vs->key, fs ? fs->key : "-", cz, ak ? ak.UTF8String : "-",
                pp_late ? "past the stuck-compiler cap" : skip_safe(vs, fs) ? "waited (its targets are redrawn every frame)" : "waited (its targets keep content across frames)", shader_writes(vs) || shader_writes(fs),
                fu_take / 1e6, fu_build / 1e6, fu_busy0, fu_yield_on() ? "on" : "off",
                fu_cls < 0 ? "none this run" : fu_cls == 0 ? "not listed" : fu_cls == 1 ? "listed, not reached yet" : "listed, being built", sa, tg);
@@ -13804,13 +13856,14 @@ static void *pso_get_vs_ptr(NvProg *pr, NvShader *vs) {   // borrowed: g_pso hol
         //   连续失败 PSO_RETRY_MAX 次 = 编译服务编不了这一对（nvn_pso_retry.h），进失败名单；上限先到才退回按帧退避重试（nvn_pso_retry.h），期间这一对的绘制跳过（卡死阀，红行）
         NSNumber *r = hm_get_id(&g_pso_retry, &k);
         unsigned fails = (r ? pso_retry_fails(r.unsignedLongLongValue) : 0) + 1; g_pso_transient++;
-        uint64_t cap = (uint64_t)pso_unsafe_wait_ms() * 1000000ull;
-        while (!ps && pso_err_transient(e) && fails < PSO_RETRY_MAX && (!cap || bp_now() - bt < cap)) {
+        uint64_t cap = (uint64_t)pso_unsafe_wait_ms() * 1000000ull, rt0 = bp_now(); int rn = 0;
+        while (!ps && pso_err_transient(e) && fails < PSO_RETRY_MAX && (!cap || bp_now() - bt < cap)) { rn++;
             { static unsigned n; if (n++ < 8) MLOG("【红】 render pipeline (vertex %s fragment %s) not built, the system compiler service failed (%s): built again now (failure %u of this pair, at most %d; %llu so far)",
                                                    vs->key, fs ? fs->key : "-", e.localizedDescription.UTF8String, fails, PSO_RETRY_MAX, (unsigned long long)g_pso_transient); }
             e = nil; ps = par_render(pso_desc(&k, vs, fs, ms_fn ? ms_fn : g_pso_fsfn, g_pso_lmap != NULL), par_rkey(&k, vs, fs, g_pso_lmap != NULL, ms_fn ? ms_fn : g_pso_fsfn), &e);
             if (!ps && pso_err_transient(e)) { fails++; g_pso_transient++; }
         }
+        if (rn) { fuw_note(FUW_RETRY, bp_now() - rt0); g_fuw_last = FUW_RETRY; }   // (d)：当场重建花的时间（诊断）
         if (!ps && pso_err_transient(e)) {
             uint64_t now = atomic_load(&g_cur_frame), at = pso_retry_at(now, fails);
             if (!at) {
@@ -18088,7 +18141,7 @@ static void pso_predict_rest_(void) {
         state_op(hq.op, aq, hq.size);
     }
     (void)df; (void)sf; g_la_bind = 0;
-    for (int i = 0; i < na; i++) pso_pend_kick(&qa[i].k, (__bridge NvShader *)qa[i].vs, (__bridge NvShader *)qa[i].fs);
+    g_pp_kick_by = PP_BY_AHEAD; for (int i = 0; i < na; i++) pso_pend_kick(&qa[i].k, (__bridge NvShader *)qa[i].vs, (__bridge NvShader *)qa[i].fs); g_pp_kick_by = PP_BY_FIRST;
     memcpy(&S, &Ssave, sizeof S); R = Rsave; args_dirty_all(); g_pso_dirty = pso_dirty; g_dss_dirty = dss_dirty; prog_resolve();
     static uint64_t logged; if (g_pp_kicked > (uint64_t)kicked0 && (++logged <= 20 || !(logged & (logged - 1))))   // the first 20, then every power of two
         MLOG("parallel precompile #%llu: %d draws left in this submission, %d pipelines handed to the background (so far kicked %llu, taken by their draw %llu, dropped untaken %llu); "
