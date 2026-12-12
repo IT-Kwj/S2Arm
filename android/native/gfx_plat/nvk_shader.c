@@ -3099,7 +3099,11 @@ _Static_assert(sizeof(((struct last_tab *)0)->e[0]) == 64 &&
                offsetof(struct last_tab, e) == 64, "last table bucket alignment");
 
 static const struct rp_prog g_prog_failed_mark;
-// lib_entry_retire 发布拒收标记。快表只借用程序，代号变化时整表失效。
+// lib_entry_retire 发布拒收标记：退役第 n 个（从 0 数）把程序指针写进环的 n % LAST_RETIRED 格，再把代号推到 n + 1（同在 g_progs_mu 里）。
+// 快表发现代号变了，只摘掉指向这几个程序的项（定点清）；落后超过一环（格子已被覆盖）才整表清。
+// 为什么不一律整表清：真机一局出库拒收几百次（开局 2 秒内上百次，之后每秒 0.5–2 次），每次整表清后几百个程序都要各走一遍慢路。
+// 被退役的程序对象不在会话内释放（转孤儿表，收尾统一回收），所以按指针比对不会撞上复用的地址。
+enum { LAST_RETIRED = 64 };
 static _Atomic uint64_t g_lib_bad_gen;
 static int g_prog_epoch_reval = -1;
 static int prog_epoch_reval_on(void) {
@@ -3111,9 +3115,12 @@ static void last_tab_free(struct last_tab *t) {
     free(t->proofs);
     free(t);
 }
+static const struct rp_prog *g_retired[LAST_RETIRED];   // g_progs_mu 保护
+static uint64_t g_last_full, g_last_spot, g_last_spot_dropped;   // 读数：整表清 / 定点清次数 / 定点清摘掉的项（提交线程独占）
 
 static __attribute__((noinline, cold)) const struct rp_prog *last_tab_reset(
         struct last_tab *t, uint64_t session, uint64_t generation, uint64_t bad_gen) {
+    g_last_full++;
     memset(t->e, 0, sizeof t->e);
     memset(t->next, 0, sizeof t->next);
     t->hot_prog = NULL;
@@ -3124,11 +3131,43 @@ static __attribute__((noinline, cold)) const struct rp_prog *last_tab_reset(
     return NULL;
 }
 
+// 代号从 t->lib_bad_gen 走到 bad_gen：摘掉指向这期间退役程序的项。环里这段已被覆盖（落后超过一环）就整表清。
+static __attribute__((noinline, cold)) void last_tab_retired(struct last_tab *t, uint64_t bad_gen) {
+    const uint64_t g0 = t->lib_bad_gen;
+    const struct rp_prog *gone[LAST_RETIRED];
+    unsigned k = 0;
+    int ok = 0;
+    if (g0 < bad_gen) {
+        pthread_mutex_lock(&g_progs_mu);
+        // 这期间又退役的会继续写环：以现在的代号核这段格子还没被覆盖
+        if (atomic_load_explicit(&g_lib_bad_gen, memory_order_relaxed) - g0 <= LAST_RETIRED) {
+            for (uint64_t n = g0; n < bad_gen && k < LAST_RETIRED; n++) gone[k++] = g_retired[n & (LAST_RETIRED - 1)];
+            ok = 1;
+        }
+        pthread_mutex_unlock(&g_progs_mu);
+    }
+    if (!ok) { last_tab_reset(t, t->session, t->generation, bad_gen); return; }
+    unsigned dropped = 0;
+    for (unsigned b = 0; b < LAST_BUCKETS; b++)
+        for (unsigned w = 0; w < LAST_WAYS; w++) {
+            const struct rp_prog *p = t->e[b][w].prog;
+            if (!p) continue;
+            for (unsigned i = 0; i < k; i++)
+                if (p == gone[i]) { t->e[b][w].prog = NULL; dropped++; break; }
+        }
+    for (unsigned i = 0; i < k && t->hot_prog; i++)
+        if (t->hot_prog == gone[i]) t->hot_prog = NULL;
+    t->lib_bad_gen = bad_gen;
+    g_last_spot++;
+    g_last_spot_dropped += dropped;
+}
+
 static const struct rp_prog *last_find(uint64_t key, uint64_t session, uint64_t generation, uint64_t bad_gen) {
     struct last_tab *t = g_last_tab;
     if (!t) return NULL;
-    if (t->session != session || t->generation != generation || t->lib_bad_gen != bad_gen)
+    if (t->session != session || t->generation != generation)
         return last_tab_reset(t, session, generation, bad_gen);
+    if (t->lib_bad_gen != bad_gen) last_tab_retired(t, bad_gen);
     if (t->hot_prog && t->hot_key == key) return t->hot_prog;
     const unsigned bucket = (key ^ (key >> 32)) & (LAST_BUCKETS - 1);
     struct last_ent *b = t->e[bucket];
@@ -3164,8 +3203,10 @@ static int last_put(uint64_t key, uint64_t session, uint64_t generation, uint64_
         t->generation = generation;
         t->lib_bad_gen = bad_gen0;
         g_last_tab = t;
-    } else if (t->session != session || t->generation != generation || t->lib_bad_gen != bad_gen0) {
+    } else if (t->session != session || t->generation != generation) {
         last_tab_reset(t, session, generation, bad_gen0);
+    } else if (t->lib_bad_gen != bad_gen0) {
+        last_tab_retired(t, bad_gen0);
     }
     const unsigned b = (unsigned)((key ^ (key >> 32)) & (LAST_BUCKETS - 1));
     unsigned w = t->next[b];
@@ -3203,12 +3244,15 @@ static uint64_t now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC
 static void cache_log(void) {
     const uint64_t calls = g_cache_calls - g_mark_calls, hits = g_cache_hits - g_mark_hits, misses = g_cache_misses - g_mark_misses;
     const uint64_t hit_ns = g_cache_hit_ns - g_mark_hit_ns, miss_ns = g_cache_miss_ns - g_mark_miss_ns;
-    char line[208];
+    char line[288];
     // sig = 这一窗重算组合槽事实摘要的次数（每个它 = 32 次随机访存 + 一次取锁）：它不随笔数涨就说明摘要缓存命中了。
-    snprintf(line, sizeof line, "shader_cache window calls=%llu hits=%llu misses=%llu hit_permille=%llu sig=%llu hit_ns=%llu miss_ns=%llu",
+    snprintf(line, sizeof line, "shader_cache window calls=%llu hits=%llu misses=%llu hit_permille=%llu sig=%llu hit_ns=%llu miss_ns=%llu"
+        " tab_full=%llu tab_spot=%llu tab_spot_dropped=%llu retired=%llu",
         (unsigned long long)calls, (unsigned long long)hits, (unsigned long long)misses,
         (unsigned long long)(calls ? hits * 1000 / calls : 0), (unsigned long long)(g_sig_recomp - g_mark_sig),
-        (unsigned long long)(hits ? hit_ns / hits : 0), (unsigned long long)(misses ? miss_ns / misses : 0));
+        (unsigned long long)(hits ? hit_ns / hits : 0), (unsigned long long)(misses ? miss_ns / misses : 0),
+        (unsigned long long)g_last_full, (unsigned long long)g_last_spot, (unsigned long long)g_last_spot_dropped,
+        (unsigned long long)atomic_load_explicit(&g_lib_bad_gen, memory_order_relaxed));   // 后四项是会话累计
     nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", line);
     g_mark_calls = g_cache_calls; g_mark_hits = g_cache_hits; g_mark_misses = g_cache_misses;
     g_mark_hit_ns = g_cache_hit_ns; g_mark_miss_ns = g_cache_miss_ns; g_mark_sig = g_sig_recomp;
@@ -4007,6 +4051,7 @@ static int resolve_candidate(const struct rp_shader_req *q, const struct rp_prog
 static void lib_entry_retire(const struct rp_prog *p) {
     pthread_mutex_lock(&g_progs_mu);
     ((struct rp_prog *)p)->lib_bad = 1;
+    g_retired[atomic_load_explicit(&g_lib_bad_gen, memory_order_relaxed) & (LAST_RETIRED - 1)] = p;
     atomic_fetch_add_explicit(&g_lib_bad_gen, 1, memory_order_release);
     pthread_mutex_unlock(&g_progs_mu);
 }
