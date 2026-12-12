@@ -95,6 +95,9 @@ int nvn_plat_flag(const char *name, int dflt) {
 #ifdef S2A_RP_DEP_MODE_TEST
     if (!strcmp(name, "nvk_rp_dep_narrow") && rp_dep_requested >= 0) return rp_dep_requested;
 #endif
+#ifdef S2A_GPU_DESWIZZLE_TEST
+    if (!strcmp(name, "nvk_desw_min_kb")) return 0;
+#endif
 #ifdef S2A_PASS_OVERLAP_TEST
     if (!strcmp(name, "nvk_pass_overlap")) {
         pass_overlap_dflt_seen = dflt;
