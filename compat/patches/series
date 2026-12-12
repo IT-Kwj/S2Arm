@@ -741,3 +741,4 @@
 20261211-1030-audio-enq-stuck-keep.patch
 20261211-0922-vic-alloc-parts.patch
 20261211-0946-vic-pool-1080p.patch
+20261211-0142-bsd-fd-table-log.patch
