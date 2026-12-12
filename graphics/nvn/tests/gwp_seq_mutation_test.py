@@ -27,7 +27,7 @@ mutations = [
     ('登记后不发布', RES, 'g_act[g_nact++] = s; s->act = g_nact;\n    actr_pub();', 'g_act[g_nact++] = s; s->act = g_nact;'),
     ('表满时截断而不标一律相交', RES, 'g_nact > ACTR_N ? -1 : g_nact', 'g_nact > ACTR_N ? ACTR_N : g_nact'),
     ('开关开着也不走快照', RES, 'if (!enabled) return -1;', 'return -1;'),
-    ('改映射后不发布别名副本', ALIAS, '    alias_pub();\n    pthread_mutex_unlock(&g_bmu);\n    return 1;', '    pthread_mutex_unlock(&g_bmu);\n    return 1;'),
+    ('改映射后不发布别名副本', ALIAS, '    alias_pub();\n    alias_seq_step();\n    pthread_mutex_unlock(&g_bmu);\n    return 1;', '    alias_seq_step();\n    pthread_mutex_unlock(&g_bmu);\n    return 1;'),   # #2975 起发布前后各推一次别名序号
 ]
 srcs = ['graphics/nvn/tests/t_nvn_replay.c', 'graphics/nvn/tests/nvn_clear_view_unused.c',
         *('graphics/nvn/replay/' + x for x in ('rp_exec.c', 'rp_split.c', 'rp_copy_t2b.c', 'rp_clear_tex.c', 'rp_draw_tex.c', 'rp_state.c', 'rp_draw.c', 'rp_entry.c', 'rp_res.c', 'rp_buf.c', 'rp_pass.c', 'rp_present.c', 'nvn_unimpl.c')),
