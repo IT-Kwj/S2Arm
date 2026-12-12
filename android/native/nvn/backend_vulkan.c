@@ -144,6 +144,11 @@ static int d24_readback_open(void);
 static void d24_readback_close(void);
 static struct { VkDescriptorSetLayout dsl; VkPipelineLayout layout; VkPipeline pipe; } g_bc1_astc;
 static void bc1_astc_close(void);
+static void bc1_astc_scratch_retire(struct nvn_gpu_cmd_s *c);
+struct bc1_astc_scratch {
+    nvn_gpu_buf buf;
+    struct bc1_astc_scratch *next;
+};
 static int bc1_astc_storage(uint32_t nvn_format, const nvn_gpu_tex_desc *d, VkImageType type,
                             uint32_t layers, VkImageCreateFlags flags, VkFormat *format);
 
@@ -599,6 +604,7 @@ struct nvn_gpu_cmd_s {
     uint64_t arena_used, arena_cap;
     nvn_gpu_slice deswizzle_scratch;   // GPU 中间输出，拷到贴图后可在本段重用；由 arena 持有到段完成
     uint64_t deswizzle_scratch_bytes;
+    struct bc1_astc_scratch *bc1_astc_scratch;  // 最新一块在表头，扩容后的旧块留到段退休
     VkCommandPool pool;
     uint32_t cmd_pool_uses, recorded_draws;
     VkDescriptorPool dpool;                  // 当前在分配的描述符池
@@ -774,6 +780,8 @@ struct nvn_gpu_vk {
     int bc_worker_started;
     int bc_time_on;
     int bc1_fused_alpha;
+    int bc1_astc_scratch_on;
+    struct bc1_astc_scratch *bc1_astc_spare;  // g_mu，至多缓存一块
     uint32_t bc_time_bits;
     VkDevice d;
     VkPhysicalDevice phys;
@@ -2942,6 +2950,7 @@ static void finish_cmd(struct nvn_gpu_cmd_s *c, int executed) {
     }
     pthread_mutex_unlock(&g_mu);
     dirty_cmd_free(c);
+    if (c->bc1_astc_scratch) bc1_astc_scratch_retire(c);
     for (uint32_t i = 0; i < c->nstaging; i++) {
         struct nvn_gpu_buf_s *b = c->staging[i].buf;
         if (!b) continue;
@@ -4081,6 +4090,7 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     if (nvn_plat_flag("nvk_gpu_deswizzle", 1) && !deswizzle_open())
         nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", "【红】GPU 解排不可用，本局采用 CPU 解排");
     g.bc1_fused_alpha = nvn_plat_flag("nvk_bc1_fused_alpha", 1) != 0;
+    g.bc1_astc_scratch_on = nvn_plat_flag("nvk_bc1_astc_scratch", 1) != 0;
     stage_watch_open();
     // 自校段可能需交给 close 等待；在 open 最后一个可失败的步骤之后才提交。
     report_timestamp_open();
@@ -4290,6 +4300,8 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
 
     // ⑤ 销毁所有仍活着的后端对象；已 release 的 retired 已由 worker 调完。
     pthread_mutex_lock(&g_mu);
+    free(g.bc1_astc_spare);   // 实际 VkBuffer 在 g.bufs 上，由下方统一销毁
+    g.bc1_astc_spare = NULL;
     struct nvn_gpu_buf_s *b = g.bufs;
     g.bufs = NULL;
     g.live = NULL;
@@ -4495,7 +4507,7 @@ static void pipe_call_test_gate(void) {
 // prefer_cached：主机可见的缓冲优先挑 HOST_CACHED 的显存类型（本机有 DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT|HOST_CACHED，类型 6）。
 // 暂存缓冲（每帧约 9 MB 常量缓冲 + 顶点镜像落盘）是 CPU 反复小段写的：写在缓存内存上比写在不缓存映射上快数倍，
 // 且该类型带 coherent 位、不需要显式 flush（见坑记录续 21 的带宽争用读数）。
-enum { BUF_COHERENT, BUF_PREFER_CACHED, BUF_READBACK_CACHED, BUF_ALLOW_SUBALLOC = 4 };
+enum { BUF_COHERENT, BUF_PREFER_CACHED, BUF_READBACK_CACHED, BUF_ASTC_SCRATCH, BUF_ALLOW_SUBALLOC = 4 };   // 前四个是取值，BUF_ALLOW_SUBALLOC 是位
 
 static void buf_create_leave(const int *admitted) {
     if (!*admitted) return;
@@ -4555,6 +4567,9 @@ static nvn_gpu_rc buf_create_impl(uint64_t bytes, int mem, const void *init, int
         bi.usage |= VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT;
     const int readback = memory_policy == BUF_READBACK_CACHED;
     if (readback) bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | (g.dirty_on ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0);
+    const int astc_scratch = memory_policy == BUF_ASTC_SCRATCH;
+    if (astc_scratch)
+        bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     if (vkCreateBuffer(g.d, &bi, NULL, &b->buffer) != VK_SUCCESS) {
         free(b);
@@ -4562,14 +4577,19 @@ static nvn_gpu_rc buf_create_impl(uint64_t bytes, int mem, const void *init, int
     }
     VkMemoryRequirements req;
     VkMemoryDedicatedRequirements dedicated = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
-    if (admitted) {
+    // 查专用分配要求：子分配接纳的缓冲（g.bufsub_requirements2，开关 nvk_bufsub）与 BC1→ASTC 编码输出暂存（#3022：驱动可能要求专用分配）。
+    //   子分配开关关着时 g.bufsub_requirements2 没取，ASTC 暂存自己按 1.1 核心名取一次。
+    PFN_vkGetBufferMemoryRequirements2 requirements2 = g.bufsub_requirements2;
+    if (!requirements2 && astc_scratch && s2a_vk_effective_api(g.dev->properties.apiVersion) >= VK_API_VERSION_1_1)
+        requirements2 = (PFN_vkGetBufferMemoryRequirements2)vkGetDeviceProcAddr(g.d, "vkGetBufferMemoryRequirements2");
+    if (requirements2 && (admitted || astc_scratch)) {
         const VkBufferMemoryRequirementsInfo2 query = {
             .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2, .buffer = b->buffer,
         };
         VkMemoryRequirements2 requirements = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &dedicated,
         };
-        g.bufsub_requirements2(g.d, &query, &requirements);
+        requirements2(g.d, &query, &requirements);
         req = requirements.memoryRequirements;
     } else vkGetBufferMemoryRequirements(g.d, b->buffer, &req);
     VkMemoryPropertyFlags want = is_shared(mem) ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
@@ -4578,7 +4598,14 @@ static nvn_gpu_rc buf_create_impl(uint64_t bytes, int mem, const void *init, int
     if (readback) want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
     else if (memory_policy == BUF_PREFER_CACHED && is_shared(mem))
         type = s2a_vk_memory_type(g.dev, req.memoryTypeBits, want | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, NULL);
-    if (type == UINT32_MAX) type = s2a_vk_memory_type(g.dev, req.memoryTypeBits, want, NULL);
+    uint32_t allowed = req.memoryTypeBits;
+    if (astc_scratch) {
+        for (uint32_t i = 0; i < g.dev->memory.memoryTypeCount; i++) {
+            if (g.dev->memory.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_PROTECTED_BIT)
+                allowed &= ~(1u << i);
+        }
+    }
+    if (type == UINT32_MAX) type = s2a_vk_memory_type(g.dev, allowed, want, NULL);
     if (type == UINT32_MAX) {
         vkDestroyBuffer(g.d, b->buffer, NULL);
         free(b);
@@ -13295,6 +13322,10 @@ static uint32_t submit_cbs(struct nvn_gpu_cmd_s *c, VkCommandBuffer cbs[2]) {
     if (c->report_ts && c->report_ts_host_reset)
         __atomic_fetch_add(&g_hqr_init_cb_saved, 1, __ATOMIC_RELAXED);
     if (!n && !need_ts_reset) { cbs[0] = c->cb; return 1; }
+    // c->pool / c->cb 可能仍有异步入队的 DQ 录制调用（如 OP_DQ_RESET_POOL / OP_DQ_END_CMD）在录制线程尚未消化；
+    // 首次触碰 c->pool 或 c->init_cb 前必须先清空 DQ，保证 VkCommandPool 外部同步。
+    // 随后的 vkQueueSubmit 会再调 vk_dq_drain()（届时队列已空只做一次原子读），零额外排空开销。
+    vk_dq_drain();
     c->newimg = v; c->n_newimg = n;
     VkCommandBufferAllocateInfo ai;
     memset(&ai, 0, sizeof ai);
@@ -13302,33 +13333,57 @@ static uint32_t submit_cbs(struct nvn_gpu_cmd_s *c, VkCommandBuffer cbs[2]) {
     ai.commandPool = c->pool;
     ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     ai.commandBufferCount = 1;
-    if (!c->init_cb && vkAllocateCommandBuffers(g.d, &ai, &c->init_cb) != VK_SUCCESS) { c->init_cb = VK_NULL_HANDLE; return 0; }
+    if (!c->init_cb && dq_direct_alloc_cb(g.d, &ai, &c->init_cb) != VK_SUCCESS) { c->init_cb = VK_NULL_HANDLE; return 0; }
     VkCommandBufferBeginInfo bi;
     memset(&bi, 0, sizeof bi);
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (vkBeginCommandBuffer(c->init_cb, &bi) != VK_SUCCESS) return 0;
+    if (dq_direct_begin_cb(c->init_cb, &bi) != VK_SUCCESS) return 0;
     // 首次报告可能在 render pass 内；未启用 host_query_reset 时，reset 必须在独立前置缓冲中，不能打断通道。
+    // submit_cbs 已在触碰 c->pool / c->init_cb 前显式清空 DQ 并持 g_submit_mu，c->init_cb 直录免二次 vk_dq_drain。
     if (need_ts_reset) {
-        vkCmdResetQueryPool(c->init_cb, c->report_ts, 0, NVN_GPU_TIMESTAMP_SLOTS);
+        dq_direct_reset_qp(c->init_cb, c->report_ts, 0, NVN_GPU_TIMESTAMP_SLOTS);
         __atomic_fetch_add(&g_hqr_cmd_resets, 1, __ATOMIC_RELAXED);
-        vkCmdPipelineBarrier(c->init_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        dq_direct_barrier(c->init_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 0, NULL);
     }
-    for (uint32_t i = 0; i < n; i++) {
-        VkImageMemoryBarrier b;
-        memset(&b, 0, sizeof b);
-        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.image = v[i]->image;
-        b.subresourceRange = (VkImageSubresourceRange){v[i]->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
-        b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-        vkCmdPipelineBarrier(c->init_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+    if (n) {
+        VkImageMemoryBarrier stack_bs[64];
+        VkImageMemoryBarrier *heap_bs = n > 64 ? malloc((size_t)n * sizeof *heap_bs) : NULL;
+        if (n <= 64 || heap_bs) {
+            VkImageMemoryBarrier *bs = heap_bs ? heap_bs : stack_bs;
+            memset(bs, 0, (size_t)n * sizeof *bs);
+            for (uint32_t i = 0; i < n; i++) {
+                bs[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                bs[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                bs[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                bs[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                bs[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                bs[i].image = v[i]->image;
+                bs[i].subresourceRange = (VkImageSubresourceRange){v[i]->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+                bs[i].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            }
+            dq_direct_barrier(c->init_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, n, bs);
+            free(heap_bs);
+        } else {
+            for (uint32_t off = 0; off < n; off += 64) {
+                const uint32_t chunk = (n - off) > 64 ? 64 : (n - off);
+                memset(stack_bs, 0, (size_t)chunk * sizeof *stack_bs);
+                for (uint32_t i = 0; i < chunk; i++) {
+                    stack_bs[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                    stack_bs[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                    stack_bs[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                    stack_bs[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    stack_bs[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    stack_bs[i].image = v[off + i]->image;
+                    stack_bs[i].subresourceRange = (VkImageSubresourceRange){v[off + i]->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+                    stack_bs[i].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+                }
+                dq_direct_barrier(c->init_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, chunk, stack_bs);
+            }
+        }
     }
-    if (vkEndCommandBuffer(c->init_cb) != VK_SUCCESS) return 0;
+    if (dq_direct_end_cb(c->init_cb) != VK_SUCCESS) return 0;
     cbs[0] = c->init_cb; cbs[1] = c->cb;
     return 2;
 }
@@ -13347,10 +13402,14 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
     s->user = user;
     s->cb = c->cb;
 
+    static int slow_commit = -1;
+    if (slow_commit < 0) slow_commit = nvn_plat_flag("nvk_hitch_log", 0) != 0;
     const int diagnose = diag_on(NVN_DIAG_SYNC);
-    const uint64_t submit_mu_start = diagnose ? now_ns() : 0;
+    const int prof_commit = diagnose || slow_commit;
+    const uint64_t submit_mu_start = prof_commit ? now_ns() : 0;
     pthread_mutex_lock(&g_submit_mu);
-    if (diagnose) __atomic_fetch_add(&g_segc[SEGC_SUBMIT_MU_NS], now_ns() - submit_mu_start, __ATOMIC_RELAXED);
+    const uint64_t t_locked = prof_commit ? now_ns() : 0;
+    if (diagnose) __atomic_fetch_add(&g_segc[SEGC_SUBMIT_MU_NS], t_locked - submit_mu_start, __ATOMIC_RELAXED);
 
     pthread_mutex_lock(&g_mu);
     int closing = g.closing, lost = g.device_lost, inject = g.fault_inject, failed_state = g.failed != 0;
@@ -13407,7 +13466,9 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
     if (c->tsq) vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->tsq, 1);
     else if (c->gtq) vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->gtq, 1);   // 逐帧 GPU 时间：段末
     // 结束录制并提交。
+    const uint64_t t_end0 = slow_commit ? now_ns() : 0;
     VkResult r = vkEndCommandBuffer(c->cb);
+    const uint64_t t_end1 = slow_commit ? now_ns() : 0;
     if (r == VK_SUCCESS) {
         VkFence fence = VK_NULL_HANDLE;
         r = fence_acquire(&g, &fence);
@@ -13416,12 +13477,16 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
             memset(&si, 0, sizeof si);
             si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
             VkCommandBuffer cbs[2];
+            const uint64_t t_init0 = slow_commit ? now_ns() : 0;
             si.commandBufferCount = submit_cbs(c, cbs);
+            const uint64_t t_init1 = slow_commit ? now_ns() : 0;
             si.pCommandBuffers = cbs;
             r = VK_ERROR_OUT_OF_HOST_MEMORY;
+            uint64_t t_sub0 = 0, t_sub1 = 0;
             if (si.commandBufferCount) {
                 atomic_store(&g.submitting, s);
                 c->gt_commit_ns = now_ns();   // 逐帧 GPU 时间：本段在 GPU 上不可能早于此刻开始（gpu_time_take 的上限）
+                t_sub0 = slow_commit ? now_ns() : 0;
                 if (diagnose) {
                     const int section = diag_begin_section("S2A.NVN.QueueSubmit");
                     s->diag_trace = diag_begin_fence(signal);
@@ -13432,8 +13497,10 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
                 } else {
                     r = vkQueueSubmit(g.queue, 1, &si, fence);
                 }
+                t_sub1 = slow_commit ? now_ns() : 0;
             }
             if (r == VK_SUCCESS) {
+                const uint32_t c_n_newimg = c->n_newimg;
                 s->fence = fence;
                 s->submitted = 1;
                 s->executed = 1;
@@ -13442,6 +13509,22 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
                 if (g.cold_enabled) cold_commit_writes(c);
                 enqueue_segment(&g, s);   // 此后 cmd 归 worker（finish_cmd 负责摘链）
                 pthread_mutex_unlock(&g_submit_mu);
+                if (slow_commit) {
+                    const uint64_t total_ns = now_ns() - submit_mu_start;
+                    if (total_ns >= 3000000ull) {
+                        char line[220];
+                        snprintf(line, sizeof line,
+                                 "慢提交 %.2fms（等锁 %.2f + 尾屏障 %.2f + 结束含DQ %.2f + init_cb %.2f[新图 %u] + QueueSubmit %.2f）",
+                                 (double)total_ns / 1e6,
+                                 (double)(t_locked - submit_mu_start) / 1e6,
+                                 (double)(t_end0 - t_locked) / 1e6,
+                                 (double)(t_end1 - t_end0) / 1e6,
+                                 (double)(t_init1 - t_init0) / 1e6,
+                                 c_n_newimg,
+                                 (double)(t_sub1 - t_sub0) / 1e6);
+                        nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);
+                    }
+                }
                 return rc(NVN_GPU_OK);
             }
             if (r == VK_ERROR_DEVICE_LOST) device_loss_report(&g, s, LOSS_SUBMIT_UNCERTAIN);
