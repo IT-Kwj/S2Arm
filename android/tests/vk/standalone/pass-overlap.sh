@@ -156,6 +156,7 @@ PYM
     unset S2A_TEST_NVK_DQ
     arm="hazards"
     if [ "$mut" = "default-off" ]; then arm="disjoint"; fi
+    if [ "$mut" = "3d-slice-overlap" ]; then arm="3d-mode2"; fi
     mlog="$out/mut-${mut}.log"
     mrc=0
     timeout 90 "$mdir/test" "$out/shaders" "$arm" > "$mlog" 2>&1 || mrc=$?
