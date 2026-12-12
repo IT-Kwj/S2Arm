@@ -48,7 +48,6 @@ android/tests/vk/run_replay_draw_tex.sh	11-23 存量，待加标记
 android/tests/vk/sim_tiers.sh	11-23 存量，待加标记
 android/tests/vk/standalone/device-lost-candidates.sh	11-23 存量，待加标记
 android/tests/vk/standalone/feedback-core.sh	11-23 存量，待加标记
-android/tests/vk/standalone/feedback-snap-pool.sh	11-23 存量，待加标记
 android/tests/vk/standalone/image-tbuf-core.sh	11-23 存量，待加标记
 android/tests/vk/standalone/libpack-c0.sh	11-23 存量，待加标记
 android/tests/vk/standalone/wsi-extent.sh	11-23 存量，待加标记
