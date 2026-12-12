@@ -13,6 +13,7 @@
 
 int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_diag") && getenv("S2A_TEST_BC_DETAIL")) return NVN_DIAG_LONGFRAME;
+    if (!strcmp(name, "nvk_bc_batch") && getenv("S2A_TEST_BC_BATCH")) return atoi(getenv("S2A_TEST_BC_BATCH"));   // 中止臂两种批状态都要过
     return backend_fixture_flag(name, dflt);
 }
 
@@ -451,7 +452,13 @@ int main(int argc, char **argv) {
     CHECK(alloc_calls == BURST / BATCH + 1 && creates == 3, "BC abort arm uses a spare set");
     nvn_gpu_cmd_abort(abandoned);
     unsigned abort_recorded = atomic_load_explicit(&dispatched, memory_order_relaxed) - dispatch_before;
-    CHECK(abort_recorded == 1, "BC abort must complete DQ recording before returning");
+    // 中止返回之后不许再有这一段的录制落地：排空两级回放后派发数不涨（BC 批开 / 关都成立）。
+    nvn_vk_dbg_dq_drain();
+    unsigned late = atomic_load_explicit(&dispatched, memory_order_relaxed) - dispatch_before - abort_recorded;
+    CHECK(late == 0, "BC abort must complete DQ recording before returning (late %u)", late);
+    // 中止前录了几条：BC 批关（nvk_bc_batch=0）时解码当场录 1 条；批开时解码还在批里，中止整批丢弃、一条不录。
+    CHECK(abort_recorded == (g.bc_batch_on ? 0u : 1u), "BC abort records the decode only when not batched (nvk_bc_batch=%d, recorded %u)",
+          g.bc_batch_on, abort_recorded);
     nvn_vk_bc_pool_trim();
     CHECK(wait_for_retirement(2 * (BURST + 1), 1) >= 2 * (BURST + 1) && !resets && !destroys,
           "BC abort/trim must preserve the other segment");

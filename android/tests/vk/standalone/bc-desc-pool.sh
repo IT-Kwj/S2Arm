@@ -127,10 +127,13 @@ done
 [ "$failed" = 0 ] || exit 1
 
 failed=0
+# BC 批（nvk_bc_batch）缺省开；关着再跑一遍：中止臂两种状态的期望不同（批开整批丢弃、批关当场录 1 条），都要验
+for bcb in 1 0; do
 for dq in 0 1; do
     unset S2A_TEST_NVK_DQ S2A_TEST_BC_DETAIL
+    export S2A_TEST_BC_BATCH=$bcb
     if [ "$dq" = 1 ]; then export S2A_TEST_NVK_DQ=1 S2A_TEST_BC_DETAIL=1; fi
-    log="$out/dq$dq.log"
+    log="$out/dq$dq-bcb$bcb.log"
     rc=0
     timeout 180 "$out/test" > "$log" 2>&1 || rc=$?
     cat "$log"
@@ -140,11 +143,13 @@ for dq in 0 1; do
     elif grep -q 'bc_build_detail' "$log"; then rc=1
     fi
     errors=$(grep -cE 'Validation (Error|Warning)|VUID-|SYNC-HAZARD-' "$log" || true)
-    printf 'bc-desc-pool dq=%s rc=%s VVL+SyncVal=%s\n' "$dq" "$rc" "$errors"
+    printf 'bc-desc-pool dq=%s bcb=%s rc=%s VVL+SyncVal=%s\n' "$dq" "$bcb" "$rc" "$errors"
     if [ "$rc" != 0 ] || [ "$errors" != 0 ] || ! grep -q '^device: llvmpipe' "$log"; then
         failed=1
     fi
 done
+done
+unset S2A_TEST_BC_BATCH
 [ "$failed" = 0 ] || exit 1
 
 # Mutate only copies of the decoder, with the same real driver and validation settings.
