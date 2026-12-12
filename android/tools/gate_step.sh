@@ -56,7 +56,7 @@ s2a_gate_step() {
         if [ -n "${GATE_ONLY:-}" ] && [[ " $GATE_ONLY " != *" $S2A_GK_KEY "* ]]; then S2A_GK_SKIP=$((S2A_GK_SKIP + 1)); return 0; fi
         S2A_GK_RUN=$((S2A_GK_RUN + 1))
     fi
-    # Direct test.sh users retain its original stdout/stderr and exit semantics.
+    # 没开摘要目录（没调 s2a_gate_init）的调用方保留原样的输出与退出语义。android/test.sh 直接运行时会自己 init（12-12），走下面的汇总。
     if [ -z "${S2A_GATE_SUMMARY_FILE:-}" ]; then "$@"; return $?; fi
     if s2a_gate_par_on; then s2a_gate_par_spawn "$@"; return 0; fi
     s2a_gate_run_one serial "$@"
