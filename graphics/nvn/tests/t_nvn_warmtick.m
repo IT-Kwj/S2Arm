@@ -1,7 +1,7 @@
 // 加载页节拍（nvn_mtl.m warm_prepare ↔ 前端 s2a_front_warm_tick，10-30 与真机 / 原生线对齐）：直接包含生产 nvn_mtl.m，前端替身在 warmtick_front_stub.c。
 // 清单 = N 条键不在映射表里的着色器行（每条立刻跳过并计完成，1 个工作线程，N 取大让等待循环转好几圈）。期望按约定手写：
 //   A 前端第 2 次周期调用返回 1：warm_prepare 返回 0（剩下的转后台），转后台原因 = 玩家；开始那次参数 (0, N)；后台编完后 (N, N) 正好一次
-//   B 前端一直返回 0：warm_prepare 返回 1（全部编完才进），之后 warm_finish 发 (N, N) 正好一次（再调一次也不重发）
+//   B 前端一直返回 0：全部编完才进（12-12 起 warm_prepare 返回 0、原因 NONE，补查工人收工后 notify 里 warm_finish；旧口径返回 1 同样认），(N, N) 正好一次（再调一次也不重发）
 //   E 有前端时上限不放行（11-22 #502：编译还在往前走就等，等不等由玩家定）：DM_PSO_PREPARE_MAX_MS=100、前端一直返回 0 → 原因从不是上限：全部编完返回 1，
 //     或只剩最后在编的一行时 TAIL 放行（同 B）；(N, N) 一次
 //   E2 没有前端（替身回 -1，同弱定义：Mac、单测）上限照旧：DM_PSO_PREPARE_MAX_MS=100 → warm_prepare 返回 0、原因 = 上限、返回那一刻还没全部编完，
@@ -48,11 +48,14 @@ static int run(int enter_at) {   // in a child: 0 = everything as expected
     if (all) warm_finish();
     for (int i = 0; i < 3000 && atomic_load(&g_tick_full) == 0; i++) usleep(10000);   // A: the rest finishes in the background, then warm_finish
     warm_finish();   // a second call must not send (N, N) again
-    long fr = atomic_load(&g_t_front_runs), want = all ? N : fr;   // P：首帧前全部做完补整张清单；转后台的补首帧前领走的行（≥ 首帧前跑过的）
+    // 首帧前全部做完：12-12 起 warm_prepare 返回 0、放行原因 NONE，收尾（warm_finish 放库）交给补查工人组收工后的 notify（补查期间不放库，
+    //   原先返回 1 由调用方当场 warm_finish，补查工人拿到被清成 nil 的拉取入口建管线中止）。返回 1 的旧口径同样认
+    int done_all = all == 1 || atomic_load(&g_wp_why) == WARM_WHY_NONE;
+    long fr = atomic_load(&g_t_front_runs), want = done_all ? N : fr;   // P：首帧前全部做完补整张清单；转后台的补首帧前领走的行（≥ 首帧前跑过的）
     for (int i = 0; i < 3000 && atomic_load(&g_t_pre) < want; i++) usleep(10000);
     long pre = atomic_load(&g_t_pre), bad = atomic_load(&g_t_pre_bad);
     printf("  P：首帧前跑过 %ld 行、放行后补查 %ld 条（期望 %s %ld）、放行前补查 %ld 次\n", fr, pre, all ? "=" : "≥", want, bad);
-    int pok = bad == 0 && (fr > 0 || g_tick_first_ret == 1) && (all ? pre == N : pre >= fr);
+    int pok = bad == 0 && (fr > 0 || g_tick_first_ret == 1) && (done_all ? pre == N : pre >= fr);
     long calls = atomic_load(&g_tick_calls), full = atomic_load(&g_tick_full);
     printf("  enter_at=%d：返回 %d、原因 %d、调用 %ld 次、开始 (%ld, %ld)、(N, N) %ld 次、用时 %.2f s\n", enter_at, all, atomic_load(&g_wp_why), calls,
            atomic_load(&g_tick_first_done), atomic_load(&g_tick_first_total), full, (bp_now() - t0) / 1e9);
@@ -63,12 +66,12 @@ static int run(int enter_at) {   // in a child: 0 = everything as expected
     else if (getenv("T_WARM_CAP") && g_tick_absent) { printf("  没有前端、上限：返回 %d、原因 %d、%.0f ms 后放行、后台接着编 %ld 行\n", all, atomic_load(&g_wp_why), back / 1e6, atomic_load(&g_warm_bg_after_cap));
         ok = ok && all == 0 && atomic_load(&g_wp_why) == WARM_WHY_LIMIT && full_at_back == 0 && atomic_load(&g_warm_bg_after_cap) > 0; }   // 到点放行 = 原因上限 + 放行时还没编完 + 后台接着编（11-09 原「< 250 ms」负载重时偶发红）
     else if (getenv("T_WARM_CAP")) { printf("  有前端、上限 100 ms：返回 %d、原因 %d、%.0f ms 后返回\n", all, atomic_load(&g_wp_why), back / 1e6);
-        ok = ok && atomic_load(&g_wp_why) != WARM_WHY_LIMIT && (all == 1 || atomic_load(&g_wp_why) == WARM_WHY_TAIL); }
+        ok = ok && atomic_load(&g_wp_why) != WARM_WHY_LIMIT && (done_all || atomic_load(&g_wp_why) == WARM_WHY_TAIL); }
     else if (g_warm_mk) { printf("  首帧标记放行：返回 %d、原因 %d、%.0f ms 后放行、放行时 (N, N) %ld 次、通知前端 %ld 次\n", all, atomic_load(&g_wp_why), back / 1e6, full_at_back, atomic_load(&g_tick_released));
         ok = ok && all == 0 && atomic_load(&g_wp_why) == WARM_WHY_MARK && full_at_back == 0 && atomic_load(&g_tick_released) == 1; }
     else if (g_t_hold) { printf("  领完放行：返回 %d、原因 %d、%.0f ms 后放行、通知前端 %ld 次\n", all, atomic_load(&g_wp_why), back / 1e6, atomic_load(&g_tick_released));
         ok = ok && all == 0 && atomic_load(&g_wp_why) == WARM_WHY_TAIL && full_at_back == 0 && atomic_load(&g_tick_released) == 1; }   // 不等最后那行 = 原因 TAIL + 放行时那行还没编完（11-09 原「< 1 s」负载重时偶发红）
-    else ok = ok && (all == 1 || atomic_load(&g_wp_why) == WARM_WHY_TAIL);
+    else ok = ok && (done_all || atomic_load(&g_wp_why) == WARM_WHY_TAIL);
     if (!pok) printf("  ✗ P 不符\n");
     return !(ok && pok);
 }
