@@ -231,7 +231,7 @@ int main(void) { @autoreleasepool {
       NvShader *got=shader_get_layer(vs);
       CHECK(got==wl && got->fn && !got->skel && [got->fn.name isEqual:@"layered"],"a released layer variant is reloaded with its layer entry when the game uses it (function %s; expected layered)",got&&got->fn?got->fn.name.UTF8String:"nil");
       if(got && got->fn) vertex_gpu(got,0.75f,1); }
-    // 12-12 预热任务持有着色器期间不放库（丝之歌：补查工人刚确认拉取入口在、另一线程 sh_release 清成 nil，拿 nil 建管线中止）。闭式交错，期望手写：
+    // 12-12 预热任务持有着色器期间不放库（010013C00E930000：补查工人刚确认拉取入口在、另一线程 sh_release 清成 nil，拿 nil 建管线中止）。闭式交错，期望手写：
     //   ① 预热任务作用域里 warm_shader 取到 h（持有 1 次）→ 另一线程 sh_release(h) 返回 0、h->fn 仍在；② 作用域结束（持有归 0）→ sh_release 返回 1、h->fn 为 nil、成骨架；
     //   ③ 负对照：同样状态把持有强行清 0（等于没有持有计数）→ 放库线程照放，作用域里的人拿到 nil
     { NSString *hk=@"d2d2d2d2d2d2d2d2_b"; fixture(hk,vertex_source,@"plain");
