@@ -70,8 +70,10 @@ static void *entry(void *(*lookup)(const char *), const char *name) {
 #define GL(name, ret, ...) ret (*name)(__VA_ARGS__) = (ret (*)(__VA_ARGS__))entry(gl_entry, #name)
 static void window_state(int phase, int frame) {
     dispatch_sync(dispatch_get_main_queue(), ^{
-        for (NSWindow *w in NSApp.windows) printf("窗口状态 phase%d frame%d：active=%d visible=%d occluded=%d minimized=%d key=%d\n",
-            phase, frame, NSApp.isActive, w.isVisible, !(w.occlusionState & NSWindowOcclusionStateVisible), w.isMiniaturized, w.isKeyWindow);
+        // render=1 是被测窗口（内容层即生产上屏层）；NSApp.windows 里可能还有别的窗口，摘要只看 render=1 那行才能判被测窗口被不被遮
+        for (NSWindow *w in NSApp.windows) printf("窗口状态 phase%d frame%d：render=%d active=%d visible=%d occluded=%d minimized=%d key=%d title=%s\n",
+            phase, frame, (__bridge void *)w.contentView.layer == s2a_mac_front_layer(), NSApp.isActive, w.isVisible,
+            !(w.occlusionState & NSWindowOcclusionStateVisible), w.isMiniaturized, w.isKeyWindow, w.title.UTF8String ?: "");
         fflush(stdout);
     });
 }
