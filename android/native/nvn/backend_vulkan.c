@@ -10819,7 +10819,7 @@ static int check_copy_params(const struct nvn_gpu_tex_s *t, uint32_t level, cons
 //   回放核心给每张贴图都要 NVN_GPU_TEX_VIEW_FMT（同一份存储会按别的格式看），所以按用途分三种：
 //   · 存储用途（原始位读写要跨类格式，且这类图本来难有 UBWC）/ BC 解码 / 采样格式与本格式不同：照旧自由 MUTABLE；
 //   · 深度 / 模板图：不开 MUTABLE（深度视图只能取本格式）；
-//   · 其余颜色图：MUTABLE + VkImageFormatListCreateInfo 只列本格式、采样格式与 sRGB / UNORM 孪生（VK_KHR_image_format_list，见 vk_device.c）。
+//   · 其余颜色图：MUTABLE + VkImageFormatListCreateInfo 列本格式、sRGB / UNORM 孪生与下述原始位采样格式（VK_KHR_image_format_list，见 vk_device.c）。
 //   列表外的视图格式退回本格式建视图、记一次红行并计数（tex_view_fallbacks），不让整笔跳掉。
 static VkFormat srgb_twin(VkFormat f) {
     switch (f) {
@@ -11042,6 +11042,18 @@ static nvn_gpu_rc tex_create_live(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, n
     if (fmt_list) {
         t->fmt_list[t->fmt_n++] = fmt;
         if (twin != VK_FORMAT_UNDEFINED) t->fmt_list[t->fmt_n++] = twin;
+        // RGB9E5 的共享指数和 RGBA8 的通道都可能被 usampler 按同一 32 位字读。
+        // 回退为浮点 / 归一化视图会丢失位模式。只扩展采样图，保留 RT 的压缩与按需升级策略。
+        // 回放层也为能作附件的上传贴图预留 RENDER 用途，不能只靠该位区分来源。
+        if (!rt_list && samples == 1 && (usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
+            (fmt == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 ||
+             (fmt == VK_FORMAT_R8G8B8A8_UNORM && (d->usage & NVN_GPU_TEX_CPU_UPLOAD)))) {
+            VkFormatProperties raw;
+            vkGetPhysicalDeviceFormatProperties(g.phys, VK_FORMAT_R32_UINT, &raw);
+            VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+            if (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) need |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+            if ((raw.optimalTilingFeatures & need) == need) t->fmt_list[t->fmt_n++] = VK_FORMAT_R32_UINT;
+        }
     }
     t->ext_usage = (uint8_t)ext_usage;
     t->swz = d->swz;
