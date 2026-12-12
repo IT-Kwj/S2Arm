@@ -315,9 +315,9 @@ int main(void) {
         // 报给游戏的别名区 = 内部别名区（12-12 起不另收，layout.c）：GetInfo 3 回 PAS
         memset(r, 0, sizeof r); r[1] = 3; r[2] = 0xFFFF8001; svc_mem(0x29, r, 0);
         CHECK(r[0] == 0 && r[1] == PAS, "别名区大小（GetInfo 3）= 内部别名区 %llu MB：实 %llu MB", (unsigned long long)(PAS >> 20), (unsigned long long)(r[1] >> 20));
-        // SDK 申请地址区失败（gate.c 返回门调 s2a_aregion_failed）：按「设备地址空间不够」停局（宿主里不返回；单测的 s2a_init_failed 记下码就回来），不再记「下一局恢复原值」
+        // SDK 申请地址区失败（gate.c 返回门调 s2a_aregion_failed）：只报红、不停局（结果码由 gate.c 原样还给游戏），不再记「下一局恢复原值」
         { void s2a_aregion_failed(uint32_t); g_if_code = 0; s2a_aregion_failed(0x1803);
-          CHECK(g_if_code == S2A_INIT_FAIL_E_DEVICE_ADDRESS, "申请地址区失败 0x1803：停局码 %d（期望 %d = device_address_space）", g_if_code, S2A_INIT_FAIL_E_DEVICE_ADDRESS); g_if_code = 0; }
+          CHECK(g_if_code == 0, "申请地址区失败 0x1803：只报红、不停局（停局码 %d，期望 0）", g_if_code); }
         // Switch 2 新类型（switchbrew SVC [S2]）：29–32 远端区地址 / 大小 / 用量 / 峰值 = 0（宿主不给远端区），33 页大小 = Horizon 4 KB；子号非 0 回 InvalidCombination
         { uint64_t ok = 1; for (int t = 29; t <= 33; t++) { memset(r, 0, sizeof r); r[1] = t; r[2] = 0xFFFF8001; r[1] = (uint64_t)t; svc_mem(0x29, r, 0); ok &= r[0] == 0 && r[1] == (t == 33 ? 0x1000u : 0); }
           memset(r, 0, sizeof r); r[1] = 29; r[2] = 0xFFFF8001; r[3] = 1; svc_mem(0x29, r, 0);

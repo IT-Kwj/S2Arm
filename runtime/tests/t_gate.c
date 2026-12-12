@@ -72,7 +72,7 @@ int main(void) {
         uint64_t r[32] = {0}; uint64_t g0 = gate_dispatch(ar, r);
         check("aregion 门：返回 0（成功）→ 回 0、不打别名区账、不停局", g0 == 0 && r[0] == 0 && n_va == 0 && n_af == 0);
         r[0] = 0xE401; uint64_t g1 = gate_dispatch(ar, r);
-        check("aregion 门：返回 0xE401（失败）→ 打一次别名区账、交停局处理一次（带 0xE401）；停局没接管（单测桩返回）时原样回 0xE401", g1 == 0xE401 && r[0] == 0xE401 && n_va == 1 && n_af == 1 && af_rc == 0xE401);
+        check("aregion 门：返回 0xE401（失败）→ 打一次别名区账、交失败报红一次（带 0xE401），结果码原样回 0xE401（不停局）", g1 == 0xE401 && r[0] == 0xE401 && n_va == 1 && n_af == 1 && af_rc == 0xE401);
     }
     {   // 分配器初始化闸（aregion 参数 1，改写器挂在 StandardAllocator 初始化入口；进门前 x0 已清零）：交给 s2a_sainit_gate 改 x2，不走「地址区分配失败」报红
         static uint8_t sc[16]; uint64_t sr = (uint64_t)&sc[4]; gate_register(sr, "aregion", 1, (uint64_t)&sc[0]);

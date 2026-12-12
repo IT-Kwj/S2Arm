@@ -564,10 +564,9 @@ int s2a_mem_heap_learned_restart(void) {
 void s2a_aregion_failed(uint32_t rc) {
     static _Atomic int said; if (atomic_exchange(&said, 1)) return;
     uint64_t (*pc)(void) = (uint64_t (*)(void))dlsym(RTLD_DEFAULT, "mtl_present_count"); uint64_t frames = pc ? pc() : 0;   // 直连图形层；单测 / 安卓没有 = 按开局算
-    LOG("【红】%s申请地址区失败、停局：SDK AllocateAddressRegion 回 %#x（已出 %llu 帧），别名区 %#llx +%llu MB（窗口末 %#llx）已放不下游戏要的地址区；不把 0 当地址交给游戏",
+    // 只报红、不停局（12-12 定：只有物理上做不下去才停）：结果码原样还给游戏（同真机），游戏看结果码换小尺寸重试的照常跑；真用完别名区后游戏崩了，诊断里有这一行直接定因
+    LOG("【红】%s申请地址区失败：SDK AllocateAddressRegion 回 %#x（已出 %llu 帧），别名区 %#llx +%llu MB（窗口末 %#llx）已放不下游戏要的地址区；结果码原样还给游戏（游戏若不看结果码会把 0 当地址用）",
         frames ? "局中" : "开局", rc, (unsigned long long)frames, (unsigned long long)L.alias_base, (unsigned long long)(L.alias_size >> 20), (unsigned long long)(L.win_base + L.win_size));
-    { void (*ab)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "s2a_sesmark_abort_home"); if (ab) ab(); }
-    s2a_init_failed_mem(S2A_INIT_FAIL_E_DEVICE_ADDRESS, (L.alias_base + L.alias_size - L.win_base) >> 20, L.win_size >> 20);   // 提示页两个数：这款要的 = 窗口起点到别名区末，给了的 = 本机窗口
 }
 // 地址空间不够这款（layout.c s2a_alias_big_tops_window）：静态大区末端顶到窗口末、别名区又伸出窗口 → 游戏其余地址区必落远端，可能非常卡或停在开头。
 //   日志打黄；iOS 人手局弹「仍要启动」页（不拦，点了照常起局）；自动化局不弹；Mac 只打日志（宿主没有确认页通道）
