@@ -9321,6 +9321,29 @@ uint64_t nvn_gpu_pass_area_saved(nvn_gpu_cmd c, unsigned *extra_cuts) {
     return (uint64_t)d->w * d->h - (uint64_t)d->area_w * d->area_h;
 }
 
+// 小地图诊断（见下面 mmp_after_pass）：命中目标的通道，记下开通道参数、绘制笔数和第一笔的管线 / 动态状态
+struct mmp_info { int load, store, ncolor, slot, has_ds, draws_n; uint32_t clear[4]; int32_t ax, ay; uint32_t aw, ah;
+                  uint32_t chmask, blend_en, logic, b0src, b0dst, b0srca, b0dsta; float vp[4]; int32_t sc[4]; int has_sc;
+                  char binds[900]; char draws[2400]; size_t dlen; struct nvn_gpu_tex_s *src_tex; };
+static int g_mmp_in; static struct mmp_info g_mmp_cur, g_mmp_rec;
+static uint32_t fmt_bpp(VkFormat f);
+static int bc1_astc_image(const struct nvn_gpu_tex_s *t);   // backend_vulkan_bc1_astc.inc：BC1 转码成 ASTC 4x4 存的图
+static int mmp_on(void);
+static int mmp_match_tex(const struct nvn_gpu_tex_s *x);
+static void mmp_pass_begin(const nvn_gpu_pass_desc *d) {
+    g_mmp_in = 0;
+    for (uint32_t i = 0; i < d->ncolor && i < 8; i++) {
+        if (!d->color[i].view || !mmp_match_tex(d->color[i].view->tex)) continue;
+        memset(&g_mmp_cur, 0, sizeof g_mmp_cur);
+        g_mmp_cur.load = d->color[i].load; g_mmp_cur.store = d->color[i].store; g_mmp_cur.ncolor = (int)d->ncolor; g_mmp_cur.slot = (int)i;
+        g_mmp_cur.has_ds = d->depth.view || d->stencil.view;
+        memcpy(g_mmp_cur.clear, d->color[i].clear.u, sizeof g_mmp_cur.clear);
+        g_mmp_cur.ax = d->area_x; g_mmp_cur.ay = d->area_y; g_mmp_cur.aw = d->area_w; g_mmp_cur.ah = d->area_h;
+        g_mmp_in = 1; return;
+    }
+}
+static void mmp_draw(const struct nvn_gpu_cmd_s *c, const nvn_gpu_draw_args *a);
+
 // held = 1：后端在同一个逻辑通道里拆物理通道后续开（feedback_restart 拿 c->pass_desc 重开）。描述里的附件视图本段在原 pass_begin
 //   已登记过引用、到整段完成才退役，调用方之后放掉句柄是合法的（录过的命令照样保活）；续开再按「新使用」登记会把合法的放出
 //   误报成「release 之后仍在使用」粘滞 E_ARG，整段作废（真机：钉住临时视图随建它的窗口收尾放出，逻辑通道还开着，下一笔反馈拆通道就红）。
@@ -9335,6 +9358,7 @@ static void pass_begin_held(struct nvn_gpu_cmd_s *c, const nvn_gpu_pass_desc *d,
     es_reset(c);   // 冗余状态消除：新通道先保守地全部重发（#708）
     if (!d || !d->w || !d->h) { set_sticky(c, NVN_GPU_E_ARG, "pass_begin 参数非法（尺寸为 0）"); return; }   // 一个附件都没有也合法（NVN_GPU_CAP_NO_ATTACH_PASS）：帧缓冲按 w / h
     if (d->depth.view && d->stencil.view && d->depth.view != d->stencil.view) { set_sticky(c, NVN_GPU_E_ARG, "pass_begin 的深度与模板必须是同一个视图"); return; }
+    if (mmp_on()) mmp_pass_begin(d);
     uint32_t attachment_samples = 0;
     for (uint32_t i = 0; i < d->ncolor && i < 8; i++) if (d->color[i].view) {
         if (!pass_attachment_fits(c, d, d->color[i].view)) return;
@@ -9454,6 +9478,137 @@ static void pass_begin_held(struct nvn_gpu_cmd_s *c, const nvn_gpu_pass_desc *d,
 }
 void nvn_gpu_pass_begin(nvn_gpu_cmd ch, const nvn_gpu_pass_desc *d) { pass_begin_held(ch, d, 0); }
 
+// ---- 小地图诊断读回（开关 nvk_mm_probe，鸿蒙上即 DEBUG_S2A_NVK_MM_PROBE=1；缺省关，只读数不改画面）----
+// 抓帧回放里 192×192 RGB10A2 底图有内容、实机合成是透明的（02-知识库/小地图_抓帧回放正常_实机透明_2026-11-22.md）。
+// 每 64 次画进这种图的通道结束后，把整张图拷进一个主机可见缓冲；32 次之后（GPU 早已做完）读出来报统计：
+// 非零纹素占比、各通道均值、alpha 分布。全零 → 问题在通道 442 的绘制本身；有内容 → 问题在合成（通道 443）或之后。
+#define MMP_W 192
+#define MMP_H 192
+static struct nvn_gpu_buf_s *g_mmp_buf, *g_mmp_sbuf; static uint32_t g_mmp_sw, g_mmp_sh; static int g_mmp_sok;
+static int g_mmp_state;            // 0 空闲、1 已录拷贝待读、-1 放弃
+static unsigned g_mmp_n, g_mmp_at, g_mmp_reads;
+static void *g_mmp_tex; static VkFormat g_mmp_fmt;
+static int mmp_on(void) { static int v = -1; if (v < 0) v = nvn_plat_flag("nvk_mm_probe", 0) != 0; return v; }
+static int mmp_match_tex(const struct nvn_gpu_tex_s *x) {
+    return x && x->w == MMP_W && x->h == MMP_H && x->samples <= 1 && x->layers == 1 && (x->aspect & VK_IMAGE_ASPECT_COLOR_BIT) &&
+           (x->format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || x->format == VK_FORMAT_A2R10G10B10_UNORM_PACK32);
+}
+static void mmp_draw(const struct nvn_gpu_cmd_s *c, const nvn_gpu_draw_args *a) {
+    if (g_mmp_cur.dlen + 140 < sizeof g_mmp_cur.draws) {
+        float v2[8] = {0}; int hv = 0;
+        for (uint32_t i = 0; i < c->nbinds[0] && i < 64; i++) { const nvn_gpu_binding *bb = &c->binds[0][i].b;
+            if (bb->cls == NVN_GPU_RES_UBO && bb->u.b.len == 32 && bb->u.b.buf && ((const struct nvn_gpu_buf_s *)bb->u.b.buf)->mapped) {
+                memcpy(v2, ((const struct nvn_gpu_buf_s *)bb->u.b.buf)->mapped + bb->u.b.off, sizeof v2); hv = 1; break; } }
+        int w = snprintf(g_mmp_cur.draws + g_mmp_cur.dlen, sizeof g_mmp_cur.draws - g_mmp_cur.dlen, " [n%u%s V2%s %.3g %.3g %.3g %.3g %.3g %.3g %.3g %.3g]", a->count,
+                         a->ind ? " IND" : "", hv ? "" : "?", v2[0], v2[1], v2[2], v2[3], v2[4], v2[5], v2[6], v2[7]);
+        if (w > 0) g_mmp_cur.dlen += (size_t)w;
+    }
+    if (g_mmp_cur.draws_n++ || !c->pipe) return;
+    const struct nvn_gpu_pipe_s *p = c->pipe; int sl = g_mmp_cur.slot;
+    g_mmp_cur.chmask = (p->key.chmask.mask >> (sl * 4)) & 0xF; g_mmp_cur.blend_en = p->key.color.blend_en; g_mmp_cur.logic = p->key.color.logic_op;
+    for (int k = 0; k < 8; k++) if (p->key.blend[k].target == (unsigned)sl) {
+        g_mmp_cur.b0src = p->key.blend[k].src_rgb; g_mmp_cur.b0dst = p->key.blend[k].dst_rgb; g_mmp_cur.b0srca = p->key.blend[k].src_a; g_mmp_cur.b0dsta = p->key.blend[k].dst_a; break; }
+    if (c->has_dyn) { memcpy(g_mmp_cur.vp, c->dyn.vp[0], sizeof g_mmp_cur.vp); memcpy(g_mmp_cur.sc, c->dyn.sc, sizeof g_mmp_cur.sc); g_mmp_cur.has_sc = c->dyn.has_sc; }
+    char *o = g_mmp_cur.binds; size_t left = sizeof g_mmp_cur.binds; g_mmp_cur.src_tex = NULL;
+    { const struct nvn_gpu_buf_s *vb = c->vbuf[0].buf; int w0 = 0;
+      if (vb && vb->mapped && c->vbuf[0].off + 32 <= vb->bytes) { const float *f = (const float *)(vb->mapped + c->vbuf[0].off);
+          w0 = snprintf(o, left, " VB0 off=%llu [%.3g %.3g %.3g %.3g %.3g %.3g %.3g %.3g]", (unsigned long long)c->vbuf[0].off, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]); }
+      else w0 = snprintf(o, left, " VB0 %s", vb ? (vb->mapped ? "越界" : "设备内存") : "空");
+      if (w0 > 0 && (size_t)w0 < left) { o += w0; left -= (size_t)w0; } }
+    for (int st = 0; st <= 1; st++) for (uint32_t i = 0; i < c->nbinds[st] && i < 64 && left > 96; i++) {
+        const nvn_gpu_binding *b = &c->binds[st][i].b; int w = 0;
+        if (b->cls == NVN_GPU_RES_UBO || b->cls == NVN_GPU_RES_SSBO) {
+            const struct nvn_gpu_buf_s *bb = b->u.b.buf;
+            w = snprintf(o, left, " %s%u:%s len=%llu", st ? "F" : "V", i, b->cls ? "SSBO" : "UBO", (unsigned long long)b->u.b.len);
+            if (bb && bb->mapped && b->u.b.off + 64 <= bb->bytes && w > 0 && (size_t)w < left) {
+                const float *f = (const float *)(bb->mapped + b->u.b.off); int w2 = snprintf(o + w, left - (size_t)w, " [%.3g %.3g %.3g %.3g | %.3g %.3g %.3g %.3g | %.3g %.3g %.3g %.3g | %.3g %.3g %.3g %.3g]",
+                    f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]); if (w2 > 0) w += w2;
+            }
+        } else if (b->cls == NVN_GPU_RES_TEX || b->cls == NVN_GPU_RES_TEX_SAMP || b->cls == NVN_GPU_RES_IMAGE) {
+            const struct nvn_gpu_view_s *v = b->cls == NVN_GPU_RES_TEX_SAMP ? b->u.ts.view : b->u.view;
+            const struct nvn_gpu_tex_s *t = v ? v->tex : NULL;
+            w = snprintf(o, left, " %s%u:T%u %ux%u vk%d nvn0x%x bc%d astc%d", st ? "F" : "V", i, b->cls, t ? t->w : 0, t ? t->h : 0, t ? (int)t->format : -1,
+                         t ? t->nvn_format : 0, t ? t->bc_decoded : 0, t ? bc1_astc_image(t) : 0);
+            if (st == 1 && t && !g_mmp_cur.src_tex && t->w >= 64) g_mmp_cur.src_tex = (struct nvn_gpu_tex_s *)t;
+        } else w = snprintf(o, left, " %s%u:c%u", st ? "F" : "V", i, b->cls);
+        if (w <= 0 || (size_t)w >= left) break;
+        o += w; left -= (size_t)w;
+    }
+}
+static void mmp_report(void) {
+    const uint32_t *px = (const uint32_t *)g_mmp_buf->mapped;
+    uint64_t nz = 0, sr = 0, sg = 0, sb = 0; uint32_t ah[4] = {0, 0, 0, 0}, first_nz = UINT32_MAX;
+    for (uint32_t i = 0; i < MMP_W * MMP_H; i++) {
+        uint32_t v = px[i];
+        if (v) { nz++; if (first_nz == UINT32_MAX) first_nz = i; }
+        sr += v & 1023; sg += (v >> 10) & 1023; sb += (v >> 20) & 1023; ah[v >> 30]++;
+    }
+    double n = MMP_W * MMP_H;
+    fprintf(stderr, "[s2a mmprobe] #%u tex=%p fmt=%d 通道次数=%u：非零 %.1f%%，均值 R %.1f G %.1f B %.1f（/1023），alpha 0/1/2/3 = %u/%u/%u/%u，第一个非零 %d，中心纹素 0x%08x\n",
+            g_mmp_reads, g_mmp_tex, (int)g_mmp_fmt, g_mmp_at, 100.0 * (double)nz / n, sr / n, sg / n, sb / n, ah[0], ah[1], ah[2], ah[3],
+            first_nz == UINT32_MAX ? -1 : (int)first_nz, px[(MMP_H / 2) * MMP_W + MMP_W / 2]);
+    const struct mmp_info *m = &g_mmp_rec;
+    fprintf(stderr, "[s2a mmprobe] #%u 通道：load=%d store=%d 槽 %d/%d 深度模板=%d 清除值 0x%08x 0x%08x 0x%08x 0x%08x（浮点 %.3f %.3f %.3f %.3f）区域 %d,%d %ux%u；"
+            "绘制 %d 笔，第一笔 写掩码 0x%x 混合开 0x%x 逻辑 %u 因子 %u/%u/%u/%u 视口 %.0f,%.0f %.0fx%.0f 裁剪(%d) %d,%d %dx%d\n",
+            g_mmp_reads, m->load, m->store, m->slot, m->ncolor, m->has_ds, m->clear[0], m->clear[1], m->clear[2], m->clear[3],
+            ((const float *)m->clear)[0], ((const float *)m->clear)[1], ((const float *)m->clear)[2], ((const float *)m->clear)[3],
+            m->ax, m->ay, m->aw, m->ah, m->draws_n, m->chmask, m->blend_en, m->logic, m->b0src, m->b0dst, m->b0srca, m->b0dsta,
+            m->vp[0], m->vp[1], m->vp[2], m->vp[3], m->has_sc, m->sc[0], m->sc[1], m->sc[2], m->sc[3]);
+    fprintf(stderr, "[s2a mmprobe] #%u 绑定：%s\n", g_mmp_reads, m->binds);
+    fprintf(stderr, "[s2a mmprobe] #%u 各笔：%s\n", g_mmp_reads, m->draws);
+    if (g_mmp_sok) {
+        const uint32_t *sp = (const uint32_t *)g_mmp_sbuf->mapped; uint64_t snz = 0, sa = 0, sent = 0, a0 = 0; uint32_t npx = g_mmp_sw * g_mmp_sh;
+        for (uint32_t i = 0; i < npx; i++) { uint32_t v = sp[i]; if (v == 0xA5A5A5A5u) sent++; if (v) snz++; sa += v >> 24; if (!(v >> 24)) a0++; }
+        fprintf(stderr, "[s2a mmprobe] #%u 源图 %p %ux%u：非零 %.1f%%，alpha 均值 %.1f，alpha=0 %.1f%%，哨兵残留 %llu，中心 0x%08x\n", g_mmp_reads, (void *)g_mmp_rec.src_tex, g_mmp_sw, g_mmp_sh,
+                100.0 * (double)snz / npx, (double)sa / npx, 100.0 * (double)a0 / npx, (unsigned long long)sent, sp[(g_mmp_sh / 2) * g_mmp_sw + g_mmp_sw / 2]);
+    }
+    g_mmp_reads++;
+}
+static void mmp_after_pass(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *const *tex, uint32_t natt) {
+    struct nvn_gpu_tex_s *t = NULL;
+    int was_in = g_mmp_in; g_mmp_in = 0;
+    for (uint32_t i = 0; i < natt; i++) if (mmp_match_tex(tex[i])) { t = tex[i]; break; }
+    if (!t) return;
+    if (!was_in) memset(&g_mmp_cur, 0, sizeof g_mmp_cur), g_mmp_cur.load = -1;
+    g_mmp_n++;
+    if (g_mmp_state == 1 && g_mmp_n - g_mmp_at >= 32) { mmp_report(); g_mmp_state = 0; }
+    if (g_mmp_state != 0 || (g_mmp_n & 63) != 1 || g_mmp_reads >= 40) return;
+    if (!g_mmp_buf) {
+        nvn_gpu_buf b = NULL; nvn_gpu_err e;
+        if (!rc_is(buf_create_impl((uint64_t)MMP_W * MMP_H * 4, NVN_GPU_MEM_SHARED, NULL, 1, NVK_MA_STAGING, &b, &e), NVN_GPU_OK) || !b) { g_mmp_state = -1; return; }
+        g_mmp_buf = b;
+        if (!g_mmp_buf->mapped) { g_mmp_state = -1; return; }
+    }
+    memset(g_mmp_buf->mapped, 0xA5, (size_t)MMP_W * MMP_H * 4);   // 先填哨兵：读回来还是 0xA5A5A5A5 说明拷贝没执行
+    full_barrier(c);
+    image_barrier(c, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkBufferImageCopy bc; memset(&bc, 0, sizeof bc);
+    bc.imageSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    bc.imageExtent = (VkExtent3D){MMP_W, MMP_H, 1};
+    vkCmdCopyImageToBuffer(c->cb, t->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_mmp_buf->buffer, 1, &bc);
+    c->xfer_dirty = 1;
+    image_barrier(c, t, VK_IMAGE_LAYOUT_GENERAL);
+    cmd_ref(c, g_mmp_buf, REF_BUF);
+    g_mmp_tex = t; g_mmp_fmt = t->format; g_mmp_at = g_mmp_n; g_mmp_state = 1; g_mmp_rec = g_mmp_cur;
+    g_mmp_sok = 0;
+    struct nvn_gpu_tex_s *st = g_mmp_cur.src_tex;
+    if (st && st->w <= 1024 && st->h <= 1024 && st->samples <= 1 && fmt_bpp(st->format) == 4 && !bc1_astc_image(st)) {
+        if (!g_mmp_sbuf) { nvn_gpu_buf b = NULL; nvn_gpu_err e;
+            if (rc_is(buf_create_impl(1024ull * 1024 * 4, NVN_GPU_MEM_SHARED, NULL, 1, NVK_MA_STAGING, &b, &e), NVN_GPU_OK) && b && ((struct nvn_gpu_buf_s *)b)->mapped) g_mmp_sbuf = b; }
+        if (g_mmp_sbuf) {
+            memset(g_mmp_sbuf->mapped, 0xA5, (size_t)st->w * st->h * 4);
+            image_barrier(c, st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            VkBufferImageCopy sc2; memset(&sc2, 0, sizeof sc2);
+            sc2.imageSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            sc2.imageExtent = (VkExtent3D){st->w, st->h, 1};
+            vkCmdCopyImageToBuffer(c->cb, st->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_mmp_sbuf->buffer, 1, &sc2);
+            image_barrier(c, st, VK_IMAGE_LAYOUT_GENERAL);
+            cmd_ref(c, g_mmp_sbuf, REF_BUF); cmd_ref(c, st, REF_TEX);
+            g_mmp_sw = st->w; g_mmp_sh = st->h; g_mmp_sok = 1;
+        }
+    }
+}
+
 void nvn_gpu_pass_end(nvn_gpu_cmd ch) {
     struct nvn_gpu_cmd_s *c = ch;
     if (!c) return;
@@ -9482,9 +9637,11 @@ void nvn_gpu_pass_end(nvn_gpu_cmd ch) {
     c->pass_need_in_dep = 0;
     c->pass_overlap_eligible = 0;
     c->in_pass = 0;
+    uint32_t mmp_natt = c->pass_natt;
     c->pass_natt = 0;
     xfb_after_pass(c);
     pass_read_sync(c);
+    if (mmp_on()) mmp_after_pass(c, c->pass_tex, mmp_natt);
     c->feedback_read_mask = 0;
     if (c->tsq && c->ntsp < TS_PASS_MAX) { vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->tsq, 3 + 2 * c->ntsp); c->ntsp++; }
     // render pass / framebuffer 被已录制的命令引用，等 cmd 真正完成后再销毁（finish_cmd）。
@@ -10434,6 +10591,7 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
     struct nvn_gpu_cmd_s *c = ch;
     if (!c || !rc_is(c->sticky, NVN_GPU_OK)) return;
     if (!c->in_pass || !c->pipe || !a) { set_sticky(c, NVN_GPU_E_ORDER, "draw 缺通道 / 管线 / 参数"); return; }
+    if (g_mmp_in) mmp_draw(c, a);
     struct nvn_gpu_pipe_s *p = c->pipe;
     if (p->first_instance_zero && (a->base_instance || a->ind || a->cnt || a->xfb_cnt)) {
         // GPU 产生的间接参数不能用 NVN 记录里残留的 base_instance 证明为零。
@@ -11213,6 +11371,15 @@ static nvn_gpu_rc tex_create_live(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, n
         usage |= nvn_vk_format_is_depth(fmt) ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     }
     if (d->usage & NVN_GPU_TEX_STORAGE) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    // 诊断开关 nvk_rt_storage（缺省 0）：RGB10A2 颜色目标额外带 STORAGE 用途（Maleoon 上带 STORAGE 的图不走 HEBC 压缩，见 nvk_srgb_alias 那条注释）。
+    //   1 = 只对 ≤ 256×256 的（小地图底图 192×192），2 = 所有 RGB10A2 颜色目标。抓帧回放画得对、实机全零，查是不是压缩格式下的驱动问题。
+    {   static int rts = -1; if (rts < 0) rts = nvn_plat_flag("nvk_rt_storage", 0);
+        if (rts && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && !(usage & VK_IMAGE_USAGE_STORAGE_BIT) && samples == 1 &&
+            (fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || fmt == VK_FORMAT_A2R10G10B10_UNORM_PACK32) && (rts >= 2 || (d->d.width <= 256 && d->d.height <= 256))) {
+            VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(g.phys, fmt, &fp);
+            if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+        }
+    }
     // 多重采样 + 存储用途而设备不支持多重采样存储图像（Adreno 8xx 多数、Mali 全部）：这种图在 Vulkan 里能用的采样数只剩 1。
     //   NVN 游戏常给多重采样渲染目标带图像标志（核心按标志一律申请存储用途），若照此降采样，颜色降成 1 倍、同通道深度仍是 4 倍，
     //   第一次提交就 msaa_attachment_mismatch，时间线进失败终态、整局黑屏。保采样数、去存储用途：这张图真被当图像绑定时
