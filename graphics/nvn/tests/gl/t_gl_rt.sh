@@ -31,7 +31,9 @@ done
 SL="T_GL_RT_PASS=2 T_GD_EMPTY=$T/gd_empty T_GD_LIB=$T/gd_lib T_GD_NOLIB=$T/gd_nolib S2A_WIDEN_DIRECT=0 T_GL_DIR=$H DM_MSL_DIR=$T/lib DM_MSL_FALLBACK=$T/fb T_GL_SLOW_MS=1500 T_GL_SLOW_SUB=Lights,uZero,vM,uGain,Xform"
 if env $SL "$T/t_gl_rt" > "$T/slow.log" 2>&1 && grep -q "^✓ t_gl_rt 第 2 遍" "$T/slow.log"; then echo "✓ t_gl_rt 拖慢后台编时第 2 遍照样全过（等到开机预编全部完成）"
 else rc=1; echo "✗ t_gl_rt 拖慢后台编时第 2 遍没过"; grep -E "^(  败|✗)" "$T/slow.log"; fi
+echo "【负对照开始】"
 if env $SL T_GL_NO_WAIT=1 "$T/t_gl_rt" > "$T/nowait.log" 2>&1; then rc=1; echo "✗ t_gl_rt 负对照：拖慢 + 不等时第 2 遍居然过了（判据空转）"
 else echo "✓ t_gl_rt 负对照：拖慢 + 不等时第 2 遍红（$(grep -o '读缓存 [0-9]*（期望 10）' "$T/nowait.log" | head -1)）"; fi
+echo "【负对照结束】"
 [ $rc = 0 ] && echo "✓ t_gl_rt：两遍全过" || echo "✗ t_gl_rt：有失败"
 exit $rc
