@@ -848,3 +848,19 @@ class WinDirectDecoder(unittest.TestCase):
             self.assertEqual(self.run_script(old, work, root, exe), {"DM_OODLE_HOST": None, "DM_OODLE_MODULES": None, "glslc": []},
                              "负对照：改前的脚本不判游戏解码器，抽取读不了 Oodle pak")
             print("【负对照结束】")
+
+
+class BackgroundRequestTest(unittest.TestCase):
+    """后台重建请求（rebuild_background → lib_rebuild_bg.py）要带上作业环境找随包工具用的字段（#3091）。期望手写：
+    作业请求里有 resources（随包资源目录）→ 后台请求原样带上；作业自己的操作名不带；gameId 按本款大写"""
+    def test_request_carries_resources(self):
+        with tempfile.TemporaryDirectory() as t:
+            c = types.SimpleNamespace(r={"schema": 1, "resources": "D:/S2Arm/Launcher", "libraryId": "lib-1", "operation": "installUpdate"},
+                                      private=Path(t) / "priv", library=Path(t) / "lib", engine=Path(t) / "eng")
+            with patch("subprocess.Popen") as po:
+                sgrade_bf.rebuild_background(c, "0100aaaa00000000")
+            req = json.loads((Path(t) / "priv" / sgrade_bf.CACHE / "0100AAAA00000000.request.json").read_text(encoding="utf-8"))
+            self.assertEqual(req.get("resources"), "D:/S2Arm/Launcher", "后台请求带上随包资源目录（没带 Windows 找不到随包预编件）")
+            self.assertEqual(req["gameId"], "0100AAAA00000000")
+            self.assertNotIn("operation", req, "作业自己的操作名不带进后台请求")
+            self.assertTrue(po.called)
