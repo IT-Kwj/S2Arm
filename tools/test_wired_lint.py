@@ -555,6 +555,9 @@ def verdict(okl, okp):
 # 负对照标记（11-23 维护者：反证输出混进门禁红步摘要，误导两轮定位）：单测入口里做负对照 / 变异（文中提到 负对照 / negative control / mutant）的，
 #   反证那次的输出要包在「【负对照开始】」「【负对照结束】」之间（tools/gate.sh red_view、gate2 red_reason 据此剔除，按设计红出的行不进摘要与签名）。
 #   存量在 tools/negctl_unmarked.tsv（11-23 生成，只减不增：改到哪支顺手加标记、删这一行）；新单测不在表里又没标记 → 红
+#   输出口径（12-12 商定）：包装脚本自己打的负对照总结行，抓到预期失败（负对照该红、红了）打「负对照·预期：<原句>」，不带【红】；
+#   只有真失败（负对照没红在预期处 / 正控红）才打【红】，且打在段外。夹具二进制自己 CHECK 打的 FAIL / RED 行不逐个改，靠段标记剔除
+#   （android/tests/vk/run.sh neg_relabel 把段内这类行改写成同一前缀）。守望签名、门禁红摘要都不读段内行
 NEGCTL = re.compile(r'负对照|negative control|mutant', re.I)
 negctl_base = {l.split('\t', 1)[0] for l in open(os.path.join(root, 'tools/negctl_unmarked.tsv'), encoding='utf-8') if l.strip() and not l.startswith('#')} \
     if os.path.exists(os.path.join(root, 'tools/negctl_unmarked.tsv')) else set()
