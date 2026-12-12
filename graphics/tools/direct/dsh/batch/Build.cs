@@ -287,6 +287,17 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         return 0;
     }
 
+    // ---------------- 翻译内存准入的两个读数（Admit.cs） ----------------
+    // 小对象堆预算 = 运行时生效的 GCHeapHardLimitSOH（GC.GetConfigurationVariables：本进程运行时初始化时读到的值；宿主事后把环境变量还原了，不能读环境）× 0.85；没设 = 0（不启用）
+    static long SohBudget()
+    {
+        try { if (GC.GetConfigurationVariables().TryGetValue("GCHeapHardLimitSOH", out var v) && v != null && Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture) is long l && l > 0) return l / 100 * 85; }
+        catch (Exception) { }
+        return 0;
+    }
+    // 小对象堆已用 = 上次 GC 后 0–2 代存活之和（大对象堆 / 固定对象堆另有各自上限，不计）
+    static long SohUsed() { var g = GC.GetGCMemoryInfo().GenerationInfo; long s = 0; for (int i = 0; i < 3 && i < g.Length; i++) s += g[i].SizeAfterBytes; return s; }
+
     // ---------------- 翻译（命中缓存的取缓存，其余进程内并发翻） ----------------
     static void Translate()
     {
@@ -308,10 +319,20 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         var ms = misses.OrderBy(x => x, StringComparer.Ordinal).ToList(); var miss = new HashSet<string>(ms, StringComparer.Ordinal);
         using var tk = new Ticker("直连库·翻译与收尾", Keys.Count);
         var perKey = new ConcurrentBag<(long Mb, string Key)>();   // 单路读数：每键「翻译 + 收尾」在本线程上的托管分配（MB），并发路数按内存预算定的依据
+        // 内存准入（Admit.cs，12-12）：有小对象堆上限时（手机出包），开键前按输入字节估内存，在途估计 + 已用不超过上限 − 余量才放行
+        var admit = new HeapAdmit(SohBudget(), SohUsed); var need = new NeedModel();
+        long InputLen(string k) => Loc.TryGetValue(k, out var l) ? Records(l.Item1).Len(l.Item2) : 0;
         void Both(string k)
         {
+            long inLen = InputLen(k), est = admit.On ? need.Need(inLen) : 0;
+            admit.Enter(est);
             long a0 = GC.GetAllocatedBytesForCurrentThread();
-            try { BothIn(k); } finally { perKey.Add(((GC.GetAllocatedBytesForCurrentThread() - a0) >> 20, k)); }
+            try { BothIn(k); }
+            finally
+            {
+                long got = GC.GetAllocatedBytesForCurrentThread() - a0;
+                admit.Exit(est); need.Record(inLen, got); perKey.Add((got >> 20, k));
+            }
         }
         void BothIn(string k)
         {
@@ -336,6 +357,7 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
             if (why.StartsWith("EntryPointNotFoundException", StringComparison.Ordinal) || why.StartsWith("DllNotFoundException", StringComparison.Ordinal)) { Say($"[RED] 原生库缺件（出包机环境，不是游戏内容）：{why}（{k}）"); Environment.Exit(1); }
         }
         Say($"dsh_batch：{ms.Count} 个键，成 {ms.Count(k => XlSt[k].St == "ok")}，败 {ms.Count(k => XlSt[k].St != "ok")}");
+        if (admit.On) Say($"直连库翻译内存准入：小对象堆预算 {SohBudget() >> 20} MB；在途估计最高 {admit.PeakInflight >> 20} MB、同时在途最多 {admit.MaxLanes} 键（上限 {po.MaxDegreeOfParallelism} 路）、因超额等过 {admit.Waits} 次");
         if (!perKey.IsEmpty)
         {
             var mb = perKey.Select(x => x.Mb).OrderBy(x => x).ToList(); var top = perKey.MaxBy(x => x.Mb);
@@ -396,6 +418,10 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         int n = int.Parse(v, System.Globalization.CultureInfo.InvariantCulture); Count("astmem counted"); Count("astmem kept", n); if (n > 0) Count("astmem keys");
     }
 
+    // 取值函数单独生成（12-12）：只捕获仓键。原先在 FinishOne 里就地写 lambda，C# 把同一作用域里被捕获的局部变量（xk，以及 VarSrc 那行 lambda 捕获的 have
+    //   ——这个键的全部翻译产物文本）放进同一个闭包类，存进 Side.stored 留到最后的取值函数就把 have 一直钉住：每键几十 KB 常驻、随键数线性涨。
+    //   iPhone 实机一款 2.8 万着色器的大型 3D 游戏翻译与收尾回收后存活每 5% 涨约 70 MB，到 1 GB 撞出包分堆档小对象堆上限
+    static Func<byte[]> StoredSrc(string xk) => () => Store.Get(xk)?.GetValueOrDefault("_b.metal") ?? throw new IOException($"缓存仓里 {xk} 的 _b.metal 读不到（仓被删 / 坏了）");
     static (string Key, string St, string Why, PyDict Refl) FinishOne(string key)
     {
         var (st, why) = XlSt.GetValueOrDefault(key, ("translation failed", "not translated"));
@@ -437,8 +463,7 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         Defer[key] = plain;   // 库随它那一批编（UnityFlush）；编不过时退回逐键、再不行去掉额外入口
         // 源码不在 Side 再存一份（12-11 Windows 出 iOS 包峰值）：这份就是缓存仓 xl/<摘要> 里的 _b.metal（命中读回的 / 刚翻好写进去的同一份字节），
         //   Side 只记「去仓里取」，取值时现读。原先 Side 源码文件另存一份压缩全量（9.9 万键的款 5.4 GB），与缓存仓 xl 重复
-        string xk = "xl/" + Digest[key];
-        MAC.PutStored(key + "_b.metal", () => Store.Get(xk)?.GetValueOrDefault("_b.metal") ?? throw new IOException($"缓存仓里 {xk} 的 _b.metal 读不到（仓被删 / 坏了）"));
+        MAC.PutStored(key + "_b.metal", StoredSrc("xl/" + Digest[key]));
         return (key, "ok", "", Variants(key, refl, srcB));
     }
     static bool PyIn(string x, object c) => c switch { string s => s.Contains(x, StringComparison.Ordinal), PyDict d => d.ContainsKey(x), System.Collections.IList l => l.Cast<object>().Any(e => e is string es && es == x), _ => false };   // Python 的 x in c

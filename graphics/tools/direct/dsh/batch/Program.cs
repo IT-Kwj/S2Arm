@@ -58,6 +58,7 @@ static class DshBatch
         }
         if (argv.Length >= 1 && argv[0] == "build") return Build.Entry(argv[1..]);
         if (argv.Length >= 1 && argv[0] == "--c1cb") return C1Cb.Cli(argv[1..]);
+        if (argv.Length >= 4 && argv[0] == "--admit-sim") return AdmitSim.Cli(argv[1..]);   // 翻译内存准入的单测入口（Admit.cs）
         if (argv.Length == 1 && argv[0] == "--c1cb-fp") { Console.WriteLine(Build.C1CbFpPublic()); return 0; }   // 两张表的算法指纹（C1Cb.cs 源码 sha256 前 16 位；t_dmsh_reuse 核）
         if (argv.Length == 3 && argv[0] == "--spvc-file") return InprocSpvCross.FileCli(argv[1], argv[2]);   // 单测：线程池线程上翻一支 SPIR-V（tests/spvc_deep_stack_test.sh）
         if (argv.Length >= 1 && argv[0] == "--libpack") return LibPack.Cli(argv[1..]);

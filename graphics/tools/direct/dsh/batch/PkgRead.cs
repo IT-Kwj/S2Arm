@@ -19,6 +19,7 @@ static class PkgRead
         internal Pack(string path, long[] at) { this.path = path; this.at = at; }
         internal static readonly Pack Empty = new(null, new long[] { 0 });
         internal int Count => at.Length - 1;
+        internal long Len(int i) => (uint)i < (uint)Count ? at[i + 1] - at[i] : 0;   // 第 i 条记录的字节数（不读内容；翻译准入按它估内存，Build.Translate）
         internal byte[] this[int i]
         {
             get
