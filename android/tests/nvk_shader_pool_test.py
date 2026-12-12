@@ -104,6 +104,7 @@ def main():
             print(f'{name}: expected assertion failure: {expected}', flush=True)
         print('【负对照结束】', flush=True)
         print(f'PASS: input signature and {len(variants)} targeted mutations')
+        return 0
 
     if sys.argv[1:] == ['--graphics-canon']:
         result = run('graphics-canon', original, args=('--graphics-canon',))
