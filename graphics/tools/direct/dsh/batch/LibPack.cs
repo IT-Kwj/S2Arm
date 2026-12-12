@@ -376,6 +376,8 @@ static partial class LibPack
                     recs.Add((key, k, s0.S, (uint)s0.Len, (ulong)s0.Off)); dup++;
                     if (sn != null) put[sn] = s0;
                     if (id != null) byId[id] = s0;
+                    // 这一段读过了、字节已在分片里：同样放掉暂存、仓里换成引用（12-12：原先直接 continue，这些段的暂存一直不放，块删不掉）
+                    if (consumed != null && (sn ?? n)[0] != '\0') { OnPacked?.Invoke(sn ?? n, s0.S, s0.Off, (int)s0.Len, h); consumed(sn ?? n); }
                     continue;
                 }
                 if (cur == null || (cur.Position != 0 && cur.Position + b.Length > SHARD_MAX))

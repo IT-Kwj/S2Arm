@@ -250,6 +250,9 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         Phase("读表 / 键摘要");
         Translate(); Phase("翻译与逐键收尾");   // 翻译段单独计时：GuestBuild 末尾自己打「客体输入」，原先放在它之后，翻译耗时全记到「客体输入」名下、这一段恒为 0（12-06 #2647 误读 4138 秒）
         GuestBuild(); Packs.Clear(); var res = Finish();   // 着色器包记录只在键摘要与翻译里读：翻完即放（审计 #1417 P1-77：原先留到进程结束）
+        // 告诉调用方包记录读完了（direct_lib.py pkg_dropper 收到就删本次的抽取输入，之后编库 / 发布都不读包；12-12 Windows 出 iOS 峰值）
+        if (Environment.GetEnvironmentVariable("S2A_PKG_READ") is { Length: > 0 } pkgRead)
+            try { File.WriteAllText(pkgRead, ""); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         bool flushed = Defer.Count > 0;
         var c1cb = Task.Run(C1CbFill);   // 两张表：编批库期间并发算（批库只往反射写库名，不动两张表读的 MSL / c1 / 绑定）
         if (flushed)
@@ -1227,10 +1230,33 @@ sealed class Side
     public void Put(string n, byte[] b)
     {
         var (file, sn) = IsText(n) ? (Of(n), seenTx) : (bf, seen);
-        if (!sn.TryGetValue(b, out var box)) { box = new(file.Write(b)); sn.AddOrUpdate(b, box); }
-        f[n] = box.Value;
+        bool gone; lock (released) gone = sn.TryGetValue(b, out var old) && ReferenceEquals(sn, seen) && released.Contains(old.Value.Item1);   // 去重指回的段已放掉：重写一份
+        if (!sn.TryGetValue(b, out var box) || gone) { box = new(file.Write(b)); sn.AddOrUpdate(b, box); }
+        Point(n, box.Value);
     }
-    public void Drop(string n) => f.TryRemove(n, out _);
+    public void Drop(string n) { if (f.TryRemove(n, out var old)) Unref(n, old); }
+    // 库 / 反射段按位置记被几个名字指着（12-12 Windows 出 iOS 峰值：同名再 Put（反射 json 补字段）、Drop（编不过去掉的变体）原先不放旧段，
+    //   每个 256 MB 块里都留着垃圾段、活字节到不了 0，「发布读完一段就放、整块放完即删」几乎不缩暂存）。名字都不指了就放（同 Release，同一位置只放一次）
+    readonly Dictionary<long, int> refs = new();
+    void Point(string n, (long, int) e)
+    {
+        var had = f.TryGetValue(n, out var old); f[n] = e;
+        if (IsText(n) || e.Item2 == -1) { if (had) Unref(n, old); return; }
+        lock (released) refs[e.Item1] = refs.GetValueOrDefault(e.Item1) + 1;
+        if (had) Unref(n, old);
+    }
+    void Unref(string n, (long, int) e)
+    {
+        if (IsText(n) || e.Item2 == -1) return;
+        lock (released)
+        {
+            if (!refs.TryGetValue(e.Item1, out var c)) return;
+            if (--c > 0) { refs[e.Item1] = c; return; }
+            refs.Remove(e.Item1);
+            if (!released.Add(e.Item1)) return;
+        }
+        bf.Release(e);
+    }
     /// <summary>库 / 反射分块写的块大小（256 MB；单测经构造参数给小值）：发布打包读完一段就放（Release），整块放完即删块文件</summary>
     const long ChunkBytes = 256L << 20;
     readonly HashSet<long> released = new();
@@ -1244,7 +1270,7 @@ sealed class Side
     public int LiveChunks => bf.LiveChunks;
     /// <summary>to 指向 from 已有的那份字节（不再写一遍）；from 不在 → false。批库给同批各键（Build.UnityFlush Put）：原先 Get 出新数组再 Put，
     /// 同一份批库在数据文件里多写一遍（v0.2.6：0400A3A01EE4C000 冷出到编批库 11.5 GB 时盘涨约 3 倍于批库量，这是其中一倍）</summary>
-    public bool Alias(string from, string to) { if (!f.TryGetValue(from, out var e) || IsText(from) != IsText(to)) return false; f[to] = e; return true; }
+    public bool Alias(string from, string to) { if (!f.TryGetValue(from, out var e) || IsText(from) != IsText(to)) return false; Point(to, e); return true; }
     public void DropText() { txGone = true; tx.Close(); }
     public (long Bin, long Text, long TextRaw) Usage() => (bf.Length, tx.Length, tx.RawLength);
     public List<string> Names() => f.Keys.ToList();
@@ -2021,6 +2047,35 @@ static partial class LibPack
         var o2 = Path.Combine(d2, "out"); Directory.CreateDirectory(o2);
         var (bad2, _) = PackFiles(six, s2.Get, o2, "0a7dae3c1e7b", null, s2.Ident);
         check(bad2.Count == 0 && s2.LiveChunks == 3, $"对照：不给 consumed（原样按键序）→ 3 块都还在（实得 {s2.LiveChunks}）");
+        // ⑤ 同名再 Put / Drop 放旧段（12-12 Windows 出 iOS 峰值：原先不放，块的活字节到不了 0、整块删不掉）。块 300 KB、每支 100 KB（每块 2 支，同 ③ 手算）：
+        //   A、B 进块 1，C 进块 2（块 1 封口）→ 2 块；A 换新字节（进块 2）、Drop B → 块 1 已封口且没有名字指着 → 删，剩 1 块；取 A 得新字节、取 C 照旧。
+        //   负对照：去掉 Point / Unref 的放段（旧行为）→ 仍 2 块
+        {
+            var d5 = Path.Combine(tmp, "chunk-reput"); Directory.CreateDirectory(d5);
+            var s5 = new Side(d5, chunk: 300_000);
+            byte[] Rnd(int seed) { var b = new byte[100_000]; new Random(seed).NextBytes(b); return b; }
+            byte[] a = Rnd(5001), bb = Rnd(5002), c = Rnd(5003), a2 = Rnd(5004);
+            s5.Put("00000000000000c1_b.json", a); s5.Put("00000000000000c2_b.json", bb); s5.Put("00000000000000c3_b.json", c);
+            check(s5.LiveChunks == 2, $"⑤ A、B 进块 1、C 进块 2 → 2 块（实得 {s5.LiveChunks}）");
+            s5.Put("00000000000000c1_b.json", a2); s5.Drop("00000000000000c2_b.json");
+            check(s5.LiveChunks == 1 && s5.Get("00000000000000c1_b.json").AsSpan().SequenceEqual(a2) && s5.Get("00000000000000c3_b.json").AsSpan().SequenceEqual(c),
+                $"⑤ A 换新字节、Drop B → 块 1 放掉剩 1 块（实得 {s5.LiveChunks}），A 取回新字节、C 照旧");
+            s5.Put("00000000000000c4_b.json", a);   // 去重表指回已放掉的段：要重写一份，取得回
+            check(s5.Get("00000000000000c4_b.json").AsSpan().SequenceEqual(a), "⑤ 再 Put 原先那份字节（去重表指回已放掉的段）→ 重写一份、取得回");
+        }
+        // ⑥ 打包时字节相同的段（same 分支）也放暂存：X1、X2 内容相同但是两个数组（各写一份）进块 1，C 进块 2（块 1 封口）→ 2 块；
+        //   给 consumed 打包 [X1, X2, C]：X1 新写进分片并放，X2 走「字节相同只存一次」也放 → 块 1 归零即删，剩未封口的块 2 → 1 块。负对照：旧码 X2 不放 → 仍 2 块
+        {
+            var d6 = Path.Combine(tmp, "chunk-same"); Directory.CreateDirectory(d6);
+            var s6 = new Side(d6, chunk: 300_000);
+            var x1 = new byte[100_000]; new Random(6001).NextBytes(x1); var x2 = (byte[])x1.Clone(); var c6 = new byte[100_000]; new Random(6002).NextBytes(c6);
+            string[] n6 = { "00000000000000d1_bv.metallib", "00000000000000d2_bv.metallib", "00000000000000d3_bv.metallib" };
+            s6.Put(n6[0], x1); s6.Put(n6[1], x2); s6.Put(n6[2], c6);
+            check(s6.LiveChunks == 2, $"⑥ X1、X2 进块 1、C 进块 2 → 2 块（实得 {s6.LiveChunks}）");
+            var o6 = Path.Combine(d6, "out"); Directory.CreateDirectory(o6);
+            var (bad6, _) = PackFiles(n6, s6.Get, o6, "0a7dae3c1e7b", null, s6.Ident, consumed: s6.Release);
+            check(bad6.Count == 0 && s6.LiveChunks == 1, $"⑥ 打包后 same 分支的 X2 也放、块 1 删，剩 1 块（实得 {s6.LiveChunks} 块；{string.Join(" / ", bad6)}）");
+        }
         // ④ 源码按仓里那份记（12-11 Windows 出 iOS 包峰值）：PutStored 不在 Side 源码文件里写字节（原始字节计数仍 0），取值 = 取值函数给的那份；
         //   对照：同样的源码按 Put 写，原始字节计数 = 源码长度。之后同名 Put 实字节即换成实字节；源码条目没有存储身份（Ident null）
         Directory.CreateDirectory(Path.Combine(tmp, "side4")); var side4 = new Side(Path.Combine(tmp, "side4"));
