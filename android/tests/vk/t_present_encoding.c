@@ -150,6 +150,7 @@ static void idle_sig_case(nvn_gpu_surface sf, uint64_t *ticket) {
     memcpy(b, a, sizeof a); memcpy(c2, a, sizeof a);
     for (unsigned y = 20; y < 22; y++) for (unsigned x = 30; x < 32; x++) b[4 * (y * 64 + x) + 2] = 250;    // 中间 2×2
     for (unsigned y = 34; y < 36; y++) for (unsigned x = 62; x < 64; x++) c2[4 * (y * 64 + x) + 1] = 0;    // 右下角 2×2
+    (*ticket)++;   // 上一段（post rebuild）用当前 ticket 提交并上屏后没有自增：从下一个号起，提交号必须严格递增
     sig_n = 0; sig_want = 1;
     sig_present(sf, a, ticket); sig_present(sf, a, ticket); sig_present(sf, b, ticket);
     sig_present(sf, a, ticket); sig_present(sf, c2, ticket);
