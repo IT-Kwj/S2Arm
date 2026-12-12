@@ -275,6 +275,7 @@ struct nvn_gpu_tex_s {
     uint8_t fb_snap, fb_ready;
     struct fb_key { uint32_t target, nvn_format, w, h, depth, levels, samples, usage; } fbk;
     uint32_t ma_bkt; uint8_t ma_on, ma_dangled;   // 显存账的贴图分桶（backend_vulkan_memacct.inc）：桶号、登记过、release 时还被引用
+    uint8_t ma_grp;   // 悬着持有者普查（ma_holders_report）的临时分组号：0xff = 不在本次普查里；只在 g_mu 下、普查期间用
     struct nvn_gpu_tex_s *all_next;
 };
 
@@ -299,6 +300,8 @@ struct nvn_gpu_view_s {
     VkFormat format;       // 视图自己的原生格式：当附件时渲染通道按它声明（视图换了格式，硬件就按视图的格式写，比如经 sRGB 视图写线性存储）
     uint32_t base_level, levels, base_layer, layers;
     int released, refs;
+    uint8_t dbg_tag;          // 建它的核心调用点（nvn_be_view_tag：登记表 / 按目标取视图 / 附件 / 溢出 / 呈现 / 零贴图；0 = 后端或别处）：悬着持有者普查按它分
+    uint16_t ma_pool, ma_seg; // 普查临时计数：被几张池表 / 几个排队段引用着（只在 g_mu 下、普查期间用）
     int swizzled;   // 通道映射非恒等：只能采样，不能当附件
     int p16_remap;  // #975：16 位打包格式在本设备走退回格式，通道映射里合进了格式自带的分量换位：不能当附件 / 存储图像
     VkImageViewType type;
@@ -11487,6 +11490,129 @@ void nvn_gpu_tex_info_get(nvn_gpu_tex th, nvn_gpu_tex_info *out) {
     out->fmt_flags = nvn_gpu_format_caps(t->nvn_format);
 }
 
+// ---- 悬着贴图的持有者普查（诊断，常开、限速）：贴图 release 时 t->refs > 0 就只记「悬着」。读档时一种 1024x1024x8 R16 立方体兼容二维数组
+// 建 167 拆 0、悬着 166 张（3.5 GB）。后端里能持 t->refs 的只有：建在它上面的视图（每个 +1）、段的引用表（REF_TEX）、段的待转布局表（newimg）；
+// 视图自己的 refs 又只来自池表（整池数组快照，每项 +1）和段的引用表（REF_VIEW）。所以把每张悬着贴图的引用拆成：
+//   视图：还没 release 的（核心某个缓存还拿着，按建它的调用点 dbg_tag 分）/ 已 release 但被池表或段拿着的；按视图类型分（立方体视图看得出来）；
+//   池表：还没 release 的（核心池快照缓存 g_pcache 拿着）/ 已 release 等段完成的；
+//   段：排队等栅栏的段（g.qhead，引用表已封口、可读）各引用了多少；正在录制的段（g.live）只报个数和引用条数（录制线程还在改表，不读内容）。
+// 对不上的记 resid：在 worker 刚摘下、还没 finish_cmd 的段里，或者在录制中的段里。
+// 触发：tex-top 台阶表报过、且有悬着的贴图时置位，下一次 nvn_gpu_tex_release 持 g_mu 做一遍（每秒最多一次），锁外打印。
+// 宿主日志 grep "memacct holders"。
+int nvn_be_view_tag(void) __attribute__((weak));                     // 回放核心（rp_res.c）：当前线程正在建的视图来自哪个调用点（nvn_gpu_view_create 记进 dbg_tag）
+void nvn_be_view_census_request(void) __attribute__((weak));   // 回放核心（rp_res.c）：请它在自己的安全点（不持核心锁时）报一行核心侧视图缓存现存量。
+// 不能在这里直接数：nvn_gpu_tex_release 常在核心持着自己的锁（g_rmu，tex_free）时被调，回调过去再取那把锁就自锁死。
+// dbg_tag 低 3 位 = 调用点（与 rp_res.c 的 VTAG_* 同序），第 3 位 = 建于整池数组快照建表期间
+static const char *const ma_tag_names[8] = {"other", "treg", "vf", "vf-att", "pin-tmp", "present", "zero", "tag7"};
+enum { MH_GRP = 4, MH_LINE = 560 };
+static int ma_tag_list(char *b, size_t n, const uint32_t c[8]) {
+    int at = 0;
+    for (int i = 0; i < 8 && at >= 0 && (size_t)at < n; i++)
+        if (c[i]) at += snprintf(b + at, n - (size_t)at, "%s%s=%u", at ? "," : "", ma_tag_names[i], c[i]);
+    if (!at && n > 1) { b[0] = '-'; b[1] = 0; at = 1; }
+    return at;
+}
+static int ma_holders_report_locked(char *buf, int maxl) {
+    struct { int32_t fmt; uint32_t w, h, layers, levels; uint64_t ntex, bytes, refs, nview, tex_seg, tex_newimg;
+             uint32_t own[8], held[8], type[6]; uint64_t pool_built, vpool, vseg, vresid, pools_live, pools_rel; } G[MH_GRP + 1];
+    memset(G, 0, sizeof G);
+    int ng = 0; uint64_t ndang = 0;
+    for (struct nvn_gpu_tex_s *t = g.texs; t; t = t->all_next) {
+        t->ma_grp = 0xff;
+        if (!t->released || t->refs <= 0) continue;
+        ndang++;
+        int k = 0;
+        for (; k < ng; k++)
+            if (G[k].fmt == (int32_t)t->format && G[k].w == t->w && G[k].h == t->h && G[k].layers == t->layers && G[k].levels == t->levels) break;
+        if (k == ng) {
+            if (ng < MH_GRP) { G[k].fmt = (int32_t)t->format; G[k].w = t->w; G[k].h = t->h; G[k].layers = t->layers; G[k].levels = t->levels; ng++; }
+            else k = MH_GRP;
+        }
+        t->ma_grp = (uint8_t)k; G[k].ntex++; G[k].bytes += t->mem_size; G[k].refs += (uint64_t)t->refs;
+    }
+    if (!ndang) return 0;
+    for (struct nvn_gpu_view_s *v = g.views; v; v = v->all_next) { v->ma_pool = 0; v->ma_seg = 0; }
+    for (struct nvn_gpu_pool_table_s *p = g.pools; p; p = p->next) {
+        if (p->kind != NVN_GPU_POOL_IMAGE || !p->objects) continue;
+        int hit[MH_GRP + 1] = {0};
+        for (uint32_t i = 0; i <= p->count; i++) {
+            struct nvn_gpu_view_s *v = p->objects[i];
+            if (!v || !v->tex || v->tex->ma_grp == 0xff) continue;
+            if (v->ma_pool < UINT16_MAX) v->ma_pool++;
+            hit[v->tex->ma_grp] = 1;
+        }
+        for (int k = 0; k <= MH_GRP; k++) if (hit[k]) { if (p->released) G[k].pools_rel++; else G[k].pools_live++; }
+    }
+    uint32_t nq = 0; uint64_t oldest = 0;
+    for (struct vk_segment *s = g.qhead; s; s = s->next) {
+        nq++;
+        if (!oldest || s->signal < oldest) oldest = s->signal;
+        struct nvn_gpu_cmd_s *c = s->cmd;
+        if (!c) continue;
+        for (uint32_t i = 0; i < c->nrefs; i++) {
+            if (c->refs[i].type == REF_VIEW) {
+                struct nvn_gpu_view_s *v = c->refs[i].obj;
+                if (v->tex && v->tex->ma_grp != 0xff && v->ma_seg < UINT16_MAX) v->ma_seg++;
+            } else if (c->refs[i].type == REF_TEX) {
+                struct nvn_gpu_tex_s *t = c->refs[i].obj;
+                if (t->ma_grp != 0xff) G[t->ma_grp].tex_seg++;
+            }
+        }
+        for (uint32_t i = 0; i < c->n_newimg; i++) if (c->newimg[i]->ma_grp != 0xff) G[c->newimg[i]->ma_grp].tex_newimg++;
+    }
+    uint32_t nlive = 0; uint64_t live_refs = 0;
+    for (struct nvn_gpu_cmd_s *c = g.live; c; c = c->live_next) { nlive++; live_refs += __atomic_load_n(&c->nrefs, __ATOMIC_RELAXED); }
+    for (struct nvn_gpu_view_s *v = g.views; v; v = v->all_next) {
+        if (!v->tex || v->tex->ma_grp == 0xff) continue;
+        const int k = v->tex->ma_grp, tg = v->dbg_tag & 7;
+        G[k].nview++;
+        if (!v->released) G[k].own[tg]++; else G[k].held[tg]++;
+        if (v->dbg_tag & 8) G[k].pool_built++;   // 核心建整池数组快照时逐项取视图建出来的
+        const int ty = v->type == VK_IMAGE_VIEW_TYPE_2D ? 0 : v->type == VK_IMAGE_VIEW_TYPE_2D_ARRAY ? 1 : v->type == VK_IMAGE_VIEW_TYPE_CUBE ? 2 :
+                       v->type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY ? 3 : v->type == VK_IMAGE_VIEW_TYPE_3D ? 4 : 5;
+        G[k].type[ty]++;
+        G[k].vpool += v->ma_pool; G[k].vseg += v->ma_seg;
+        const int64_t r = (int64_t)v->refs - v->ma_pool - v->ma_seg;
+        if (r > 0) G[k].vresid += (uint64_t)r;
+    }
+    snprintf(buf, MH_LINE, "memacct holders: dangling=%llu groups=%d | queued-segs=%u oldest-signal=%llu completed=%llu last-signal=%llu | recording-cmds=%u refs=%llu",
+             (unsigned long long)ndang, ng, nq, (unsigned long long)oldest, (unsigned long long)g.completed, (unsigned long long)g.last_signal,
+             nlive, (unsigned long long)live_refs);
+    int nl = 1;
+    for (int k = 0; k <= MH_GRP && nl < maxl; k++) {
+        if (!G[k].ntex) continue;
+        char own[128], held[128], *line = buf + (size_t)nl * MH_LINE;
+        ma_tag_list(own, sizeof own, G[k].own); ma_tag_list(held, sizeof held, G[k].held);
+        const long long tex_resid = (long long)G[k].refs - (long long)G[k].nview - (long long)G[k].tex_seg - (long long)G[k].tex_newimg;
+        int at = k < MH_GRP ? snprintf(line, MH_LINE, "memacct holders #%d: vk %d %ux%ux%u L%u", k + 1, G[k].fmt, G[k].w, G[k].h, G[k].layers, G[k].levels)
+                            : snprintf(line, MH_LINE, "memacct holders #other:");
+        if (at > 0 && at < MH_LINE)
+            snprintf(line + at, MH_LINE - (size_t)at,
+                     " tex=%llu %.1fMiB refs=%llu = views %llu + seg-tex %llu + newimg %llu + resid %lld | views unreleased[%s] released-held[%s]"
+                     " type[2D=%u 2DA=%u CUBE=%u CA=%u 3D=%u ?=%u] made-in-pool-build=%llu | view-refs pool %llu seg %llu resid %llu | pool-tables live %llu released %llu",
+                     (unsigned long long)G[k].ntex, (double)G[k].bytes / 1048576.0, (unsigned long long)G[k].refs, (unsigned long long)G[k].nview,
+                     (unsigned long long)G[k].tex_seg, (unsigned long long)G[k].tex_newimg, tex_resid, own, held,
+                     G[k].type[0], G[k].type[1], G[k].type[2], G[k].type[3], G[k].type[4], G[k].type[5], (unsigned long long)G[k].pool_built,
+                     (unsigned long long)G[k].vpool, (unsigned long long)G[k].vseg, (unsigned long long)G[k].vresid,
+                     (unsigned long long)G[k].pools_live, (unsigned long long)G[k].pools_rel);
+        nl++;
+    }
+    return nl;
+}
+static void ma_holders_maybe(void) {   // 不持 g_mu 时调
+    if (!__atomic_load_n(&g_mt_hold_pending, __ATOMIC_RELAXED)) return;
+    static uint64_t last_ns; static char buf[(MH_GRP + 2) * MH_LINE]; static int busy;
+    pthread_mutex_lock(&g_mu);
+    const uint64_t now = now_ns();
+    if (busy || !g_mt_hold_pending || (last_ns && now - last_ns < 1000000000ull)) { pthread_mutex_unlock(&g_mu); return; }
+    g_mt_hold_pending = 0; last_ns = now; busy = 1;
+    const int nl = ma_holders_report_locked(buf, MH_GRP + 2);
+    pthread_mutex_unlock(&g_mu);
+    for (int i = 0; i < nl; i++) nvn_plat_log(NVN_PLAT_LOG_INFO, "mem", buf + (size_t)i * MH_LINE);
+    if (nl && nvn_be_view_census_request) nvn_be_view_census_request();
+    pthread_mutex_lock(&g_mu); busy = 0; pthread_mutex_unlock(&g_mu);
+}
+
 void nvn_gpu_tex_release(nvn_gpu_tex th) {
     struct nvn_gpu_tex_s *t = th;
     if (!t) return;
@@ -11498,6 +11624,7 @@ void nvn_gpu_tex_release(nvn_gpu_tex th) {
         else if (t->ma_on) { t->ma_dangled = 1; ma_tex_dangle(t->ma_bkt, t->mem_size); }
     }
     pthread_mutex_unlock(&g_mu);
+    ma_holders_maybe();
 }
 
 // NVN 里第 4 通道读作 1 的格式（RGBX / BGRX / RGB5 / BGR5 / RGB_DXT1）：这些格式的存储没有 alpha，
@@ -11663,6 +11790,7 @@ static nvn_gpu_rc view_create(nvn_gpu_tex th, const view_t *v, int color_attachm
     o->levels = levels;
     o->base_layer = base_layer;
     o->layers = layers;
+    o->dbg_tag = nvn_be_view_tag ? (uint8_t)nvn_be_view_tag() : 0;
     gmu_lock_rt();
     t->refs++;   // 视图让贴图活到视图 release
     view_link_locked(&g, o);

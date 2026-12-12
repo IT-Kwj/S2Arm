@@ -50,6 +50,7 @@ typedef struct { int32_t vkfmt; uint32_t nvnfmt, w, h, d, levels, samples, usage
 static struct { mt_key k; uint64_t live, bytes, created, destroyed, dangling, theo, req; } g_mt[MT_BKT];
 static uint64_t g_mt_created[MT_NREASON], g_mt_destroyed[MT_NREASON], g_mt_dangling, g_mt_dangling_bytes;
 static uint64_t g_mt_pad_n, g_mt_pad_bytes, g_mt_dump_ns; static int g_mt_dump_pending;
+static int g_mt_hold_pending;   // 台阶表报过且有悬着的贴图：下一次贴图 release 时做一遍持有者普查（backend_vulkan.c ma_holders_maybe）
 static void ma_tex_dump_maybe(void);
 static uint64_t texmem_bytes_now(void);   // texmem 池现存字节（定义在池那一节；拆掉的贴图显存留在池里时不在桶里）
 void nvn_be_tex_counters(uint64_t *init, uint64_t *rel) __attribute__((weak));   // 回放核心（rp_entry.c）：游戏 Initialize / Finalize 的贴图累计数；没链进来时为空
@@ -135,6 +136,7 @@ static void ma_tex_del(uint32_t b, uint64_t bytes, int dangled) {
     }
     pthread_mutex_unlock(&g_ma_mu);
 }
+static _Atomic uint64_t g_mt_mut_saved;   // 建图时 nvk_rt_mutable_min 省掉 MUTABLE_FORMAT 的累计张数（backend_vulkan.c nvn_gpu_tex_create 加；tex-top 行 mut-min=）
 static void ma_tex_dump_maybe(void) {
     enum { TOP = 15, LINE = 280 };
     static char buf[(TOP + 1) * LINE];   // 只在持 g_ma_mu 时写；打印在锁外，靠 dumping 标志防两个线程同时用
@@ -150,11 +152,11 @@ static void ma_tex_dump_maybe(void) {
     for (uint32_t i = 0; i < MT_BKT; i++) if (g_mt[i].k.used) { live += g_mt[i].live; bytes += g_mt[i].bytes; }
     uint64_t gi = 0, gr = 0;
     if (nvn_be_tex_counters) nvn_be_tex_counters(&gi, &gr);
-    int at = snprintf(buf, LINE, "memacct tex-top @%.0fMiB: live=%llu %.1fMiB dangling=%llu/%.1fMiB pad=%llu/%.1fMiB texmem-pool=%.1fMiB guest-init=%llu guest-rel=%llu |",
+    int at = snprintf(buf, LINE, "memacct tex-top @%.0fMiB: live=%llu %.1fMiB dangling=%llu/%.1fMiB pad=%llu/%.1fMiB texmem-pool=%.1fMiB guest-init=%llu guest-rel=%llu mut-min=%llu |",
                       (double)g_ma_total / 1048576.0, (unsigned long long)live, (double)bytes / 1048576.0,
                       (unsigned long long)g_mt_dangling, (double)g_mt_dangling_bytes / 1048576.0,
                       (unsigned long long)g_mt_pad_n, (double)g_mt_pad_bytes / 1048576.0, (double)pool / 1048576.0,
-                      (unsigned long long)gi, (unsigned long long)gr);
+                      (unsigned long long)gi, (unsigned long long)gr, (unsigned long long)atomic_load_explicit(&g_mt_mut_saved, memory_order_relaxed));
     for (int r = 0; r < MT_NREASON && at > 0 && at < LINE; r++)
         at += snprintf(buf + at, LINE - (size_t)at, " %s=+%llu/-%llu", mt_names[r], (unsigned long long)g_mt_created[r], (unsigned long long)g_mt_destroyed[r]);
     nl = 1;
@@ -176,6 +178,7 @@ static void ma_tex_dump_maybe(void) {
                  mt_names[k->reason], (double)g_mt[best].req / 1048576.0, (double)g_mt[best].theo / 1048576.0);
         nl++;
     }
+    if (g_mt_dangling) __atomic_store_n(&g_mt_hold_pending, 1, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&g_ma_mu);
     for (int i = 0; i < nl; i++) nvn_plat_log(NVN_PLAT_LOG_INFO, "mem", buf + (size_t)i * LINE);
     pthread_mutex_lock(&g_ma_mu); dumping = 0; pthread_mutex_unlock(&g_ma_mu);
