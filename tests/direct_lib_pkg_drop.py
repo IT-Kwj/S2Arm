@@ -7,7 +7,7 @@
   ② 一直不写 marker、调用方 stop → 什么都不删
   ③ Build.cs 在 Packs.Clear 之后按 S2A_PKG_READ 写 marker（源码核：写在 Packs.Clear 那一行之后、Finish 之前）
   ④ 标记已写、包已删、出库随后失败 → 重跑起步清扫（recover）不出错、残目录照清
-  负对照：pkg_dropper 换成「不删」，① 不通"""
+  （入车前手工核过：pkg_dropper 改成不删时 ① 判红）"""
 import os, re, sys, tempfile, threading, time
 HERE = os.path.dirname(os.path.abspath(__file__)); R = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(R, 'graphics/tools/direct')); import direct_lib
