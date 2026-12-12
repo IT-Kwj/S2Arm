@@ -43,6 +43,9 @@ static void open_rd_clear(struct nvn_gpu_cmd_s *c) {
     c->open_rd_bloom = 0; c->open_rd_npool = 0; c->open_rd_any = 0;
 }
 
+// 这道屏障的源含计算着色器写：派发之后它也罩住回放核心派发的计算写对片元读的可见性（回放核心按范围发布那道因此在重叠开时不承重）。
+//   计算读回关跟踪负控为此改在重叠关下跑（android/tests/vk/t_replay_compute_read.c nvk_pass_overlap）；收窄这里的源阶段 / 访问之前，
+//   必须先把那组负控搬回重叠开，否则回放核心漏发布时没有任何测试能红。
 static void open_att_emit_in_dep(struct nvn_gpu_cmd_s *c) {
     VkSubpassDependency dep[2];
     pass_deps(dep);
