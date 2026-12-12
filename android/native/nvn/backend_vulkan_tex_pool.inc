@@ -199,7 +199,7 @@ static void tex_stg_prewarm(void) {
     for (uint64_t made = 0; made + TEX_STG_MAX <= want; made += TEX_STG_MAX) {
         nvn_gpu_err e = {0};
         nvn_gpu_buf b = NULL;
-        if (!nvn_gpu_ok(buf_create_impl(TEX_STG_MAX, NVN_GPU_MEM_SHARED, NULL, stg_cached_policy(), &b, &e)) || !b || !b->mapped) {
+        if (!nvn_gpu_ok(buf_create_impl(TEX_STG_MAX, NVN_GPU_MEM_SHARED, NULL, stg_cached_policy(), NVK_MA_STAGING, &b, &e)) || !b || !b->mapped) {
             if (b) nvn_gpu_buf_release(b, NULL, NULL);
             break;
         }

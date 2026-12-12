@@ -33,7 +33,7 @@ static int bufsub_grow_locked(VkDevice d, const VkMemoryRequirements *req, uint3
         .allocationSize = size, .memoryTypeIndex = type,
     };
     struct bufsub_slab slab = {0};
-    if (vkAllocateMemory(d, &ai, NULL, &slab.memory) != VK_SUCCESS) goto fail;
+    if (ma_alloc(d, &ai, &slab.memory, NVK_MA_FRONT_BUF) != VK_SUCCESS) goto fail;   // 显存账：子分配大块只服务 nvn_gpu_buf_create 的小共享缓冲
     void *mapped = NULL;
     if (vkMapMemory(d, slab.memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
         vkFreeMemory(d, slab.memory, NULL);

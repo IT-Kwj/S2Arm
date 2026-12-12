@@ -164,7 +164,7 @@ static struct bc1_astc_scratch *bc1_astc_scratch_take(struct nvn_gpu_cmd_s *c, u
         uint64_t cap = VK_ARENA_MIN;
         while (cap < bytes) cap *= 2;   // 每段扩容留下的总容量小于最后一块的两倍
         nvn_gpu_err err = {0};
-        if (!rc_is(buf_create_impl(cap, NVN_GPU_MEM_DEVICE, NULL, BUF_ASTC_SCRATCH, &slot->buf, &err), NVN_GPU_OK)) {
+        if (!rc_is(buf_create_impl(cap, NVN_GPU_MEM_DEVICE, NULL, BUF_ASTC_SCRATCH, NVK_MA_OTHER, &slot->buf, &err), NVN_GPU_OK)) {
             free(slot);
             return NULL;
         }

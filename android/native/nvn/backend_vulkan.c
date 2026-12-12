@@ -117,6 +117,8 @@ static void pd_clear(VkCommandBuffer cb) { const int i = pd_slot(cb); if (i >= 0
 static void pd_frag_clear(VkCommandBuffer cb) { const int i = pd_slot(cb); if (i >= 0) atomic_store_explicit(&g_pd[i].frag_pending, 0u, memory_order_release); }
 
 #include "nvn_vk_dq.inc"   // 两级回放：从这里往下 vkCmd* 等名字走它的包装（调试开关 nvk_dq，缺省开）
+#include "nvn_vk_memacct.h"
+#include "backend_vulkan_memacct.inc"   // 设备显存账（诊断，常开）：从这里往下 vkFreeMemory 过账
 // 宿主后端夹具可能不链回放布局；缺来源时能力关闭并明确报原因。
 // 弱链接[androiddraw]：nvn_deswizzle_geom
 // 弱链接[androiddraw]：nvn_deswizzle
@@ -2030,8 +2032,9 @@ static void texsub_claim_locked(int block, uint64_t off, VkDeviceSize size, int 
 
 // Reclaim only unused speculative backing on the exhausted heap. Calls to the
 // driver, including those on the foreground fallback, stay outside the pool lock.
-static VkResult texsub_fg_allocate(VkDevice device, const VkMemoryAllocateInfo *info, VkDeviceMemory *out) {
-    const VkResult result = vkAllocateMemory(device, info, NULL, out);
+// ma_cat：显存账类别（nvn_vk_memacct.h；建图直分按 tex / tex-bcdec，子分配大块记 tex）。
+static VkResult texsub_fg_allocate(VkDevice device, const VkMemoryAllocateInfo *info, VkDeviceMemory *out, int ma_cat) {
+    const VkResult result = ma_alloc(device, info, out, ma_cat);
     if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY) return result;
     VkDeviceMemory evict[TEX_SUB_IDLE_KEEP];
     unsigned n = 0;
@@ -2045,7 +2048,7 @@ static VkResult texsub_fg_allocate(VkDevice device, const VkMemoryAllocateInfo *
     }
     pthread_mutex_unlock(&g_texsub_mu);
     for (unsigned i = 0; i < n; i++) vkFreeMemory(device, evict[i], NULL);
-    return n ? vkAllocateMemory(device, info, NULL, out) : result;
+    return n ? ma_alloc(device, info, out, ma_cat) : result;
 }
 
 static int texsub_alloc(VkDevice d, VkDeviceSize size, VkDeviceSize align, uint32_t type,
@@ -2089,11 +2092,11 @@ static int texsub_alloc(VkDevice d, VkDeviceSize size, VkDeviceSize align, uint3
     };
     VkDeviceMemory mem = VK_NULL_HANDLE;
     const uint64_t grow_start = prof ? now_ns() : 0;
-    VkResult result = texsub_fg_allocate(d, &info, &mem);
+    VkResult result = texsub_fg_allocate(d, &info, &mem, NVK_MA_TEX);
     const VkDeviceSize min_size = 8ull << 20;
     if (result != VK_SUCCESS && info.allocationSize > min_size) {
         info.allocationSize = min_size;
-        result = texsub_fg_allocate(d, &info, &mem);
+        result = texsub_fg_allocate(d, &info, &mem, NVK_MA_TEX);
     }
     if (prof) atomic_fetch_add_explicit(&g_texsub_async.sync_grow_ns, now_ns() - grow_start, memory_order_relaxed);
 
@@ -3057,14 +3060,14 @@ static void finish_cmd(struct nvn_gpu_cmd_s *c, int executed) {
     // 段内解码资源在 nvn_vk_bcdec.c 里销毁，那边的 vkDestroy* 不走两级回放的包装（不先清空录制队列）：
     // 放弃的段里录制线程可能还没录到用它们的命令，先清空再销毁（开关关着时只是一次比较）。
     if (c->bc_temps) vk_dq_drain();
-    {   // 一段攒下的 BC 解码临时资源 ≥ 64 MiB 时报一行（临时图 + 输入块图，随段释放）
+    {   // 显存账：一段攒下的 BC 解码临时资源 ≥ 64 MiB 时报一行（临时图 + 输入块图，随段释放）
         uint64_t nb = 0, bytes = 0;
         for (struct bc_temp *b = c->bc_temps; b; b = b->next) { nb++; bytes += b->mem_len + b->rec.in_len; }
-        if (bytes >= (64ull << 20)) {
+        if (bytes >= MA_BIG) {
             uint64_t ph, pm, pb; int pn; bc_pool_stats(&ph, &pm, &pb, &pn);
             uint64_t sn, sr, sb; int sk; bc_sub_stats(&sn, &sr, &sb, &sk);
-            char line[420]; snprintf(line, sizeof line, "memacct seg-bc: 段释放 BC 解码临时 %llu 份共 %.1f MiB；复用池累计命中 %llu、新建 %llu，池里现有 %d 套 %.1f MiB（上限 %llu MiB）；显存子分配累计 %llu 次、真分配显存 %llu 次（大块与临时图独占；大输入块图独占不计），大块 %d 个 %.1f MiB",
-                                     (unsigned long long)nb, (double)bytes / 1048576.0, (unsigned long long)ph, (unsigned long long)pm, pn, (double)pb / 1048576.0, (unsigned long long)(bc_pool_cap() >> 20),
+            char line[420]; snprintf(line, sizeof line, "memacct seg-bc: 段（%s）释放 BC 解码临时 %llu 份共 %.1f MiB；复用池累计命中 %llu、新建 %llu，池里现有 %d 套 %.1f MiB（上限 %llu MiB）；显存子分配累计 %llu 次、真分配显存 %llu 次（大块与临时图独占；大输入块图独占不计），大块 %d 个 %.1f MiB",
+                                     executed ? "执行过" : "放弃", (unsigned long long)nb, (double)bytes / 1048576.0, (unsigned long long)ph, (unsigned long long)pm, pn, (double)pb / 1048576.0, (unsigned long long)(bc_pool_cap() >> 20),
                                      (unsigned long long)sn, (unsigned long long)sr, sk, (double)sb / 1048576.0);
             nvn_plat_log(NVN_PLAT_LOG_INFO, "mem", line);
         }
@@ -4603,7 +4606,7 @@ static void buf_create_leave(const int *admitted) {
     if (g.closing) pthread_cond_broadcast(&g_cv);
     pthread_mutex_unlock(&g_mu);
 }
-static nvn_gpu_rc buf_create_impl(uint64_t bytes, int mem, const void *init, int memory_policy, nvn_gpu_buf *out, nvn_gpu_err *err);
+static nvn_gpu_rc buf_create_impl(uint64_t bytes, int mem, const void *init, int memory_policy, int ma_cat, nvn_gpu_buf *out, nvn_gpu_err *err);
 nvn_gpu_rc nvn_gpu_buf_create(uint64_t bytes, int mem, const void *init, nvn_gpu_buf *out, nvn_gpu_err *err) {
     // 开关 nvk_mem_cached：所有主机可见缓冲（含池镜像）也走 HOST_CACHED 类型。缺省跟随重叠档（nvk_sync_lag≠0 时开）：
     // 默认档 A/B 中性（绑定 5.2 / 回放 33.2 / GPU 忙 39.0–39.5），而重叠档里 CPU 直写镜像 550 KB/帧与显卡抢带宽，
@@ -4617,7 +4620,7 @@ nvn_gpu_rc nvn_gpu_buf_create(uint64_t bytes, int mem, const void *init, nvn_gpu
         atomic_store_explicit(&all_cached, cached, memory_order_relaxed);
     }
     const int pool = mem == NVN_GPU_MEM_SHARED && bytes && bytes <= BUF_SUB_MAX_BYTES ? BUF_ALLOW_SUBALLOC : 0;
-    return buf_create_impl(bytes, mem, init, cached | pool, out, err);
+    return buf_create_impl(bytes, mem, init, cached | pool, NVK_MA_FRONT_BUF, out, err);
 }
 
 // 贴图读回暂存（rp_res.c gland）：优先分配 HOST_VISIBLE|HOST_CACHED，避免 ARM64 完成线程交织写回时以 WC 带宽（~150-300 MB/s）逐 16B 读未缓存映射。
@@ -4625,7 +4628,7 @@ nvn_gpu_rc nvn_gpu_buf_create(uint64_t bytes, int mem, const void *init, nvn_gpu
 nvn_gpu_rc nvn_gpu_buf_create_readback(uint64_t bytes, nvn_gpu_buf *out, nvn_gpu_err *err) {
     if (nvn_plat_flag("nvk_gland_cached", 1) != 0) {
         nvn_gpu_err re = {0};
-        const nvn_gpu_rc r = buf_create_impl(bytes, NVN_GPU_MEM_SHARED, NULL, BUF_READBACK_CACHED, out, &re);
+        const nvn_gpu_rc r = buf_create_impl(bytes, NVN_GPU_MEM_SHARED, NULL, BUF_READBACK_CACHED, NVK_MA_STAGING, out, &re);
         if (nvn_gpu_ok(r) || !rc_is(r, NVN_GPU_E_UNSUPPORTED)) {
             if (!nvn_gpu_ok(r) && err) *err = re;
             return r;
@@ -4657,7 +4660,7 @@ int nvn_gpu_buf_invalidate_cpu(nvn_gpu_buf bh, uint64_t offset, uint64_t bytes) 
     };
     return vkInvalidateMappedMemoryRanges(g.d, 1, &range) == VK_SUCCESS;
 }
-static nvn_gpu_rc buf_create_impl(uint64_t bytes, int mem, const void *init, int memory_policy, nvn_gpu_buf *out, nvn_gpu_err *err) {
+static nvn_gpu_rc buf_create_impl(uint64_t bytes, int mem, const void *init, int memory_policy, int ma_cat, nvn_gpu_buf *out, nvn_gpu_err *err) {
     if (!out) return fail(err, NVN_GPU_E_ARG, "out 为空");
     *out = NULL;
     if (!g_open) return fail(err, NVN_GPU_E_STOPPED, "后端未打开");
@@ -4756,7 +4759,7 @@ static nvn_gpu_rc buf_create_impl(uint64_t bytes, int mem, const void *init, int
             .pNext = dedicated.requiresDedicatedAllocation ? &exact : NULL,
             .allocationSize = req.size, .memoryTypeIndex = type,
         };
-        if (vkAllocateMemory(g.d, &ai, NULL, &b->memory) != VK_SUCCESS) {
+        if (ma_alloc(g.d, &ai, &b->memory, ma_cat) != VK_SUCCESS) {
             vkDestroyBuffer(g.d, b->buffer, NULL);
             free(b);
             return fail(err, NVN_GPU_E_OOM, "vkAllocateMemory 失败");
@@ -4836,10 +4839,10 @@ static struct nvn_gpu_buf_s *new_staging(struct nvn_gpu_cmd_s *c, uint64_t reque
     static int cached_on = -1; if (cached_on < 0) cached_on = nvn_plat_flag("nvk_stage_cached", 1) != 0;
     if (!b) {
         if (!g.tex_upload_pool && cap > VK_ARENA_MIN) tex_stg_note_miss();
-        nvn_gpu_rc result = buf_create_impl(cap, NVN_GPU_MEM_SHARED, NULL, cached_on, &b, &e);
+        nvn_gpu_rc result = buf_create_impl(cap, NVN_GPU_MEM_SHARED, NULL, cached_on, NVK_MA_STAGING, &b, &e);
         // 桶取整只为复用，内存紧张时仍尝试原路径需要的大小。
         if (rc_is(result, NVN_GPU_E_OOM) && cap > requested)
-            result = buf_create_impl(requested, NVN_GPU_MEM_SHARED, NULL, cached_on, &b, &e);
+            result = buf_create_impl(requested, NVN_GPU_MEM_SHARED, NULL, cached_on, NVK_MA_STAGING, &b, &e);
         if (!nvn_gpu_ok(result)) return NULL;
         __atomic_add_fetch(&g_stg_wr[4], 1, __ATOMIC_RELAXED); __atomic_add_fetch(&g_stg_wr[5], b->bytes, __ATOMIC_RELAXED);   // 新建的暂存块（表里没取到）
         if (__builtin_expect(atomic_load_explicit(&g_dq_hitch_log, memory_order_relaxed), 0)) {
@@ -5203,7 +5206,7 @@ static struct vk_land_slot *land_slot_take(VkDeviceSize size) {
     if (slot->buf) nvn_gpu_buf_release(slot->buf, NULL, NULL);
     const VkDeviceSize capacity = (size + LAND_SLOT_GRANULARITY - 1) & ~(VkDeviceSize)(LAND_SLOT_GRANULARITY - 1);
     nvn_gpu_err err = {0};
-    const nvn_gpu_rc r = buf_create_impl(capacity, NVN_GPU_MEM_SHARED, NULL, BUF_READBACK_CACHED, &slot->buf, &err);
+    const nvn_gpu_rc r = buf_create_impl(capacity, NVN_GPU_MEM_SHARED, NULL, BUF_READBACK_CACHED, NVK_MA_STAGING, &slot->buf, &err);
     if (!nvn_gpu_ok(r)) {
         pthread_mutex_lock(&g_mu);
         slot->busy = 0;
@@ -10383,7 +10386,7 @@ static int gs_claim_slice(struct nvn_gpu_cmd_s *c, uint64_t need_words) {
         ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
         ai.allocationSize = req.size;
         ai.memoryTypeIndex = type;
-        if (type == UINT32_MAX || vkAllocateMemory(g.d, &ai, NULL, &c->gs_claim_mem) != VK_SUCCESS ||
+        if (type == UINT32_MAX || ma_alloc(g.d, &ai, &c->gs_claim_mem, NVK_MA_OTHER) != VK_SUCCESS ||
             vkBindBufferMemory(g.d, c->gs_claim_buf, c->gs_claim_mem, 0) != VK_SUCCESS ||
             vkMapMemory(g.d, c->gs_claim_mem, 0, VK_WHOLE_SIZE, 0, &c->gs_claim_map) != VK_SUCCESS) {
             if (c->gs_claim_mem) vkFreeMemory(g.d, c->gs_claim_mem, NULL);
@@ -11351,6 +11354,8 @@ static nvn_gpu_rc tex_create_live(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, n
     ai.allocationSize = req.size;
     ai.memoryTypeIndex = type;
     t->mem_size = req.size; t->mem_type = type;
+    const int ma_cat = bc_decoded ? NVK_MA_TEX_BC : NVK_MA_TEX;
+    int ma_new = 0;   // 显存账：这次真向驱动要了独占的一块（不是子分配 / 池里复用的）
     const int required = dedicated_req.requiresDedicatedAllocation;
     const int preferred = g.dedicated_rt_alloc && dedicated_req.prefersDedicatedAllocation &&
         req.size >= g.dedicated_rt_min_bytes &&
@@ -11362,10 +11367,11 @@ static nvn_gpu_rc tex_create_live(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, n
         VkMemoryAllocateInfo exact = ai;
         exact.pNext = &dedicated;
         VkDeviceMemory memory;
-        if (texsub_fg_allocate(g.d, &exact, &memory) == VK_SUCCESS) {
+        if (texsub_fg_allocate(g.d, &exact, &memory, ma_cat) == VK_SUCCESS) {
             t->memory = memory;
             t->memory_dedicated = 1;
             texsub_note_vk_alloc(1);
+            ma_new = 1;
         }
     }
     // 显式关闭只禁用偏好。驱动强制专用时不可用普通池代替。
@@ -11384,9 +11390,10 @@ static nvn_gpu_rc tex_create_live(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, n
         if (!t->memory && texmem_on()) t->memory = texmem_take(req.size, type, &t->mem_size);
         if (!t->memory) {
             VkDeviceMemory memory;
-            if (texsub_fg_allocate(g.d, &ai, &memory) == VK_SUCCESS) {
+            if (texsub_fg_allocate(g.d, &ai, &memory, ma_cat) == VK_SUCCESS) {
                 t->memory = memory;
                 texsub_note_vk_alloc(0);
+                ma_new = 1;
             }
         }
     }
@@ -11395,6 +11402,16 @@ static nvn_gpu_rc tex_create_live(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, n
         tex_release_memory(g.d, t, 0, 0);
         free(t);
         return fail(err, NVN_GPU_E_OOM, "贴图显存分配失败（%ux%u，%u 级）", d->d.width, d->d.height, levels);
+    }
+    if (ma_new && req.size >= MA_BIG) {   // 大块贴图：补一行形状（同一秒内的限速跟 memacct big 共用）
+        char b[200]; b[0] = 0;
+        pthread_mutex_lock(&g_ma_mu);
+        if (ma_big_ok_locked())
+            snprintf(b, sizeof b, "memacct big tex: %.1f MiB %ux%ux%u 层 %u 级 %u 格式 %#x vk %d 目标 %d bcdec %d 采样 %u",
+                     (double)req.size / 1048576.0, d->d.width, d->d.height, d->d.depth, layers, levels, d->d.format, (int)fmt,
+                     (int)d->d.target, bc_decoded, samples);
+        pthread_mutex_unlock(&g_ma_mu);
+        if (b[0]) nvn_plat_log(NVN_PLAT_LOG_INFO, "mem", b);
     }
     LIFE_ADD(1);
     VkImageViewCreateInfo vi;
@@ -12036,7 +12053,7 @@ static void stg_headroom_prewarm(void) {
 #endif
         nvn_gpu_err e = {0};
         nvn_gpu_buf b = NULL;
-        if (!nvn_gpu_ok(buf_create_impl(VK_ARENA_MIN, NVN_GPU_MEM_SHARED, NULL, stg_cached_policy(), &b, &e)) || !b || !b->mapped) {
+        if (!nvn_gpu_ok(buf_create_impl(VK_ARENA_MIN, NVN_GPU_MEM_SHARED, NULL, stg_cached_policy(), NVK_MA_STAGING, &b, &e)) || !b || !b->mapped) {
             if (b) nvn_gpu_buf_release(b, NULL, NULL);
             break;
         }
@@ -12582,7 +12599,7 @@ static int bc_shadow_ensure_ex(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t,
     uint32_t type = s2a_vk_memory_type(g.dev, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, NULL);
     if (type == UINT32_MAX) type = s2a_vk_memory_type(g.dev, req.memoryTypeBits, 0, NULL);
     VkMemoryAllocateInfo ai = {0}; ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO; ai.allocationSize = req.size; ai.memoryTypeIndex = type;
-    if (type == UINT32_MAX || vkAllocateMemory(g.d, &ai, NULL, &mem) != VK_SUCCESS || vkBindBufferMemory(g.d, buf, mem, 0) != VK_SUCCESS) {
+    if (type == UINT32_MAX || ma_alloc(g.d, &ai, &mem, NVK_MA_BC_SHADOW) != VK_SUCCESS || vkBindBufferMemory(g.d, buf, mem, 0) != VK_SUCCESS) {
         if (mem) vkFreeMemory(g.d, mem, NULL);
         vkDestroyBuffer(g.d, buf, NULL);
         set_sticky(c, NVN_GPU_E_OOM, "BC 上传：压缩影子显存分配失败（%llu 字节）", (unsigned long long)total); return 0;
@@ -12720,7 +12737,7 @@ static int bc_sub_alloc(uint32_t type, const VkMemoryRequirements *mr, VkDeviceM
     if (!b) {
         b = calloc(1, sizeof *b);
         VkMemoryAllocateInfo ai = {0}; ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO; ai.allocationSize = BCSUB_BLK; ai.memoryTypeIndex = type;
-        if (!b || vkAllocateMemory(g.d, &ai, NULL, &b->mem) != VK_SUCCESS) { free(b); pthread_mutex_unlock(&g_bcsub_mu); return -1; }
+        if (!b || ma_alloc(g.d, &ai, &b->mem, NVK_MA_BC_DST) != VK_SUCCESS) { free(b); pthread_mutex_unlock(&g_bcsub_mu); return -1; }
         b->type = type; b->nfr = 1; b->fr[0].off = 0; b->fr[0].len = BCSUB_BLK; b->next = g_bcsub; g_bcsub = b; g_bcsub_nblk++; __atomic_fetch_add(&g_bcsub_real, 1, __ATOMIC_RELAXED);
         bcsub_cut(b, mr, off);
     }
@@ -12828,7 +12845,7 @@ static struct bc_temp *bc_temp_image(const struct nvn_gpu_tex_s *t, VkExtent3D e
     tmp->mem_len = mr.size;
     if (bc_sub_alloc(ai.memoryTypeIndex, &mr, &tmp->memory, &tmp->mem_off, &tmp->mem_blk) != 0) {   // 切不出来：独占一次分配
         tmp->mem_off = 0; tmp->mem_blk = NULL;
-        if (vkAllocateMemory(g.d, &ai, NULL, &tmp->memory) != VK_SUCCESS) { tmp->memory = VK_NULL_HANDLE; goto fail; }
+        if (ma_alloc(g.d, &ai, &tmp->memory, NVK_MA_BC_DST) != VK_SUCCESS) { tmp->memory = VK_NULL_HANDLE; goto fail; }
         __atomic_fetch_add(&g_bcsub_real, 1, __ATOMIC_RELAXED);
     }
     if (vkBindImageMemory(g.d, tmp->image, tmp->memory, tmp->mem_off) != VK_SUCCESS) goto fail;

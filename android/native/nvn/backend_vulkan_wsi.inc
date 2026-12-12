@@ -433,7 +433,7 @@ static nvn_gpu_rc wsi_compose_image(VkExtent2D extent, VkFormat format, VkImageU
     if (type == UINT32_MAX) type = s2a_vk_memory_type(g.dev, req.memoryTypeBits, 0, NULL);
     VkMemoryAllocateInfo ai = {0}; ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     ai.allocationSize = req.size; ai.memoryTypeIndex = type;
-    r = type == UINT32_MAX ? VK_ERROR_FEATURE_NOT_PRESENT : vkAllocateMemory(g.d, &ai, NULL, &memory);
+    r = type == UINT32_MAX ? VK_ERROR_FEATURE_NOT_PRESENT : ma_alloc(g.d, &ai, &memory, NVK_MA_WSI);
     if (r == VK_SUCCESS) r = vkBindImageMemory(g.d, image, memory, 0);
     if (r != VK_SUCCESS) {
         vkDestroyImage(g.d, image, NULL); if (memory) vkFreeMemory(g.d, memory, NULL);
