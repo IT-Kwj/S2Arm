@@ -20,8 +20,13 @@ trap 's2a_gate_finish $?' EXIT
 s2a_gate_step bash -c 'echo "【红】earlier expected negative control"; exit 0'
 s2a_gate_step bash -c "$2"
 '''
-        return subprocess.run(['bash', '-c', script, 'fixture', str(HELPER), failing],
-                              text=True, capture_output=True)
+        # 夹具里先跑一个按设计打【红】的负对照子项：这段运行期包进负对照标记（tools/test_wired_lint.py），判定在段外
+        print('【负对照开始】', flush=True)
+        try:
+            return subprocess.run(['bash', '-c', script, 'fixture', str(HELPER), failing],
+                                  text=True, capture_output=True)
+        finally:
+            print('【负对照结束】', flush=True)
 
     def test_first_red_of_failing_child_is_final_line_and_rc_is_preserved(self):
         result = self.run_steps('echo "【红】actual failing child" >&2; echo "【红】later detail"; echo "success-looking output"; exit 7')
