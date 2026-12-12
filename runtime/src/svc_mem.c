@@ -370,13 +370,35 @@ static uint64_t code_bytes(void) {
 static uint64_t g_pool_headroom_div = 8;
 static uint64_t g_pool_grown;   // 扩过的池（0 = 没扩过）
 static uint64_t pool_eff(void) { return g_pool_grown > APP_POOL ? g_pool_grown : APP_POOL; }
+// 宿主余量的取法（纯函数，各平台都编、单测直接测）：宿主接口给了完整的内存读数就按 MemAvailable（可回收的页缓存也算），
+//   否则退回完全空闲页数 avphys（只会更保守）。安卓 host_avail 取齐这几个数交给它
+uint64_t s2a_host_avail_pick(int meminfo_ok, uint64_t mem_available, uint64_t mem_total, uint64_t avphys);
+uint64_t s2a_host_avail_pick(int meminfo_ok, uint64_t mem_available, uint64_t mem_total, uint64_t avphys) {
+    return meminfo_ok && mem_available && mem_available <= mem_total ? mem_available : avphys;
+}
 #ifdef S2A_UNIT_TEST
 static uint64_t g_test_host_avail;
 void s2a_mem_test_host_avail(uint64_t v) { g_test_host_avail = v; g_pool_grown = 0; }
+void s2a_mem_test_host_meminfo(int ok, uint64_t avail, uint64_t total, uint64_t avphys) { s2a_mem_test_host_avail(s2a_host_avail_pick(ok, avail, total, avphys)); }
 void s2a_mem_test_headroom_div(uint64_t d) { g_pool_headroom_div = d ? d : 8; }
 static uint64_t host_avail(void) { return g_test_host_avail; }
 #elif defined(__ANDROID__)
-static uint64_t host_avail(void) { long n = sysconf(_SC_AVPHYS_PAGES), pg = sysconf(_SC_PAGESIZE); return n > 0 && pg > 0 ? (uint64_t)n * (uint64_t)pg : 0; }
+// 安卓按 MemAvailable 算宿主余量（宿主接口 meminfo：/proc/meminfo，ActivityManager 同口径；开局自检「当前可用」也读它）。
+//   原先用 sysconf(_SC_AVPHYS_PAGES)：只数完全空闲的页、不算可回收的页缓存，安卓把大部分内存拿去做页缓存，它常年只有几百 MB——
+//   D-BW2D（16 GB 机，起局即按池上限挂物理内存的一款）：开局自检「当前可用 4961 MB」，超池那一刻这里读到 632 MB，扣掉留的 512 MB 池只扩了 4 MB 就拒，
+//   游戏拿到 ResLimitExceeded 用了垃圾指针、起局 1.3 秒必崩。接口没就绪时退回旧口径（只会更保守）
+#include "s2a_hostapi.h"
+// 弱链接[host]：s2a_host_get（安卓宿主提供；只链运行时的单测目标里没有，取不到按接口没就绪、退回旧口径）
+#pragma weak s2a_host_get
+static uint64_t host_avail(void) {
+    const s2a_host_api_v1 *h = s2a_host_get ? s2a_host_get() : NULL;
+    long n = sysconf(_SC_AVPHYS_PAGES), pg = sysconf(_SC_PAGESIZE); const uint64_t avphys = n > 0 && pg > 0 ? (uint64_t)n * (uint64_t)pg : 0;
+    s2a_host_meminfo m = {.size = sizeof m, .abi_version = S2A_HOST_API_ABI_VERSION};
+    int ok = h && h->hdr.size >= sizeof *h && h->hdr.abi_version == S2A_HOST_API_ABI_VERSION && (h->capabilities & S2A_HOST_CAP_MEMINFO) &&
+             h->meminfo && h->meminfo->hdr.size >= sizeof *h->meminfo && h->meminfo->hdr.abi_version == S2A_HOST_API_ABI_VERSION && h->meminfo->query &&
+             !h->meminfo->query(h->host, &m) && m.size >= sizeof m;
+    return s2a_host_avail_pick(ok, m.available_bytes, m.total_bytes, avphys);
+}
 #else
 uint64_t s2a_host_mem_avail(void);   // 苹果平台实现 runtime/src/hostmem_apple.c（iPhone：离系统给本 App 的上限还剩多少；Mac：空闲 + 可回收页）
 static uint64_t host_avail(void) { return s2a_host_mem_avail(); }

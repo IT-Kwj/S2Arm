@@ -33,7 +33,7 @@ uint64_t s2a_mem_test_punch_pending(void); void s2a_mem_test_punch_stats(uint64_
 void s2a_mem_test_subpage(uint64_t a, int on); void s2a_mem_test_map(uint64_t b, uint64_t n);
 void s2a_mem_test_map_diag_reset(void); void s2a_mem_test_stack(uint64_t base, uint64_t size);
 void s2a_mem_test_astype(uint32_t t);
-void s2a_mem_test_host_avail(uint64_t v); void s2a_mem_test_headroom_div(uint64_t d);   // 扩池上限 = 池 + 池 / d（缺省 8；单测调大好用小映射测到边界）   // 应用池按宿主余量扩：测试里的宿主余量（缺省 0 = 宿主给不了，照模拟的池拒）
+void s2a_mem_test_host_avail(uint64_t v); void s2a_mem_test_headroom_div(uint64_t d); void s2a_mem_test_host_meminfo(int ok, uint64_t avail, uint64_t total, uint64_t avphys);   // 扩池上限 = 池 + 池 / d（缺省 8；单测调大好用小映射测到边界）   // 应用池按宿主余量扩：测试里的宿主余量（缺省 0 = 宿主给不了，照模拟的池拒）
 int s2a_mem_mapped(uint64_t addr, uint64_t size);
 int s2a_mem_readable(uint64_t addr, uint64_t size);
 uint32_t s2a_mem_tmem_borrow(uint64_t a, uint64_t n, uint32_t perm); void s2a_mem_tmem_unborrow(uint64_t a, uint64_t n); void s2a_mem_tmem_close(uint64_t a, uint64_t n);
@@ -375,6 +375,23 @@ int main(void) {
             s2a_mem_test_host_avail(0);
             memset(r, 0, sizeof r); r[1] = 6; r[2] = 0xFFFF8001; svc_mem(0x29, r, 0);
             CHECK(r[1] == POOL, "余量归 0、扩过的池清掉：总量回到池：实 %llu MB", (unsigned long long)(r[1] >> 20));
+        }
+        // 宿主余量的口径（D-BW2D）：宿主接口给了 MemAvailable 就按它，不按完全空闲页。现场数字：MemAvailable 4961 MB、完全空闲页 516 MB（留 512 MB 不动 → 旧口径只能多给 4 MB）。
+        //   扩池上限放到 池 + 池（d = 1），本段只测余量口径、不测上限。期望按规则手写：新口径超池 8 MB 成功；负对照（接口没就绪，退回完全空闲页）多给 4 MB 成功、再 4 MB 回 0x10801
+        {
+            uint64_t base = b + 32 * MB;
+            s2a_mem_test_headroom_div(1);
+            s2a_mem_test_host_meminfo(1, 4961 * MB, 15432 * MB, 516 * MB);
+            CHECK(PHYS(0x2C, base, 8 * MB) == 0 && s2a_mem_test_phys() == 17 * MB, "MemAvailable 4961 MB：超池 8 MB 应成功（记账 %llu KB）", (unsigned long long)(s2a_mem_test_phys() >> 10));
+            CHECK(PHYS(0x2D, base, 8 * MB) == 0 && s2a_mem_test_phys() == 9 * MB, "解除那 8 MB：记账回 9 MB");
+            s2a_mem_test_host_meminfo(0, 4961 * MB, 15432 * MB, 516 * MB);
+            CHECK(PHYS(0x2C, base, 8 * MB) == 0x10801 && s2a_mem_test_phys() == 9 * MB, "负对照（接口没就绪 → 完全空闲页 516 MB，只能多给 4 MB）：超池 8 MB 应回 0x10801（D-BW2D 现场）");
+            CHECK(PHYS(0x2C, base, 4 * MB) == 0 && s2a_mem_test_phys() == 13 * MB, "负对照：超池 4 MB 以内应成功");
+            CHECK(PHYS(0x2D, base, 4 * MB) == 0 && s2a_mem_test_phys() == 9 * MB, "解除那 4 MB：记账回 9 MB");
+            s2a_mem_test_host_meminfo(1, 15432 * MB + 1, 15432 * MB, 516 * MB);   // MemAvailable 超过总量（读数坏了）→ 退回完全空闲页
+            CHECK(PHYS(0x2C, base, 8 * MB) == 0x10801 && s2a_mem_test_phys() == 9 * MB, "MemAvailable 大于总量（读数不可信）：应退回完全空闲页、8 MB 被拒");
+            s2a_mem_test_headroom_div(8);
+            s2a_mem_test_host_avail(0);
         }
         memset(r, 0, sizeof r); r[1] = 3 * MB + 0x1000; svc_mem(0x01, r, 0);
         CHECK(r[0] == 0xCA01 && r[1] == 0, "SetHeapSize 大小不对齐：应回 0xCA01 且 x1 为 0，实 %#llx / %#llx", (unsigned long long)r[0], (unsigned long long)r[1]);
