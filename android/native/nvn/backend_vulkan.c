@@ -274,6 +274,7 @@ struct nvn_gpu_tex_s {
     //   fb_snap = 是快照图、fbk 是建它时的整份建图请求（池的形状键）；fb_ready = 用它的段已执行完（栅栏到），图已离开 UNDEFINED、GPU 不再碰它。
     uint8_t fb_snap, fb_ready;
     struct fb_key { uint32_t target, nvn_format, w, h, depth, levels, samples, usage; } fbk;
+    uint32_t ma_bkt; uint8_t ma_on, ma_dangled;   // 显存账的贴图分桶（backend_vulkan_memacct.inc）：桶号、登记过、release 时还被引用
     struct nvn_gpu_tex_s *all_next;
 };
 
@@ -1923,6 +1924,7 @@ static void texmem_give(VkDevice d, VkDeviceMemory m, VkDeviceSize size, uint32_
     pthread_mutex_unlock(&g_texmem_mu);
     for (uint32_t i = 0; i < nout; i++) vkFreeMemory(d, out[i], NULL);
 }
+static uint64_t texmem_bytes_now(void) { pthread_mutex_lock(&g_texmem_mu); uint64_t b = g_texmem_bytes; pthread_mutex_unlock(&g_texmem_mu); return b; }
 static void texmem_drain(VkDevice d) {
     pthread_mutex_lock(&g_texmem_mu);
     for (uint32_t i = 0; i < g_texmem_n; i++) vkFreeMemory(d, g_texmem[i].m, NULL);
@@ -2216,6 +2218,7 @@ static void destroy_tex_locked(struct nvn_gpu_vk *vk, struct nvn_gpu_tex_s *t) {
     LIFE_T0;
     if (t->view) vkDestroyImageView(vk->d, t->view, NULL);
     if (t->image) vkDestroyImage(vk->d, t->image, NULL);
+    if (t->ma_on) ma_tex_del(t->ma_bkt, t->mem_size, t->ma_dangled);
     tex_release_memory(vk->d, t, 1, vk->closing || vk->device_lost);
     LIFE_ADD(7);
     if (t->bc_sbuf) vkDestroyBuffer(vk->d, t->bc_sbuf, NULL);
@@ -11429,10 +11432,20 @@ static nvn_gpu_rc tex_create_live(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, n
         return fail(err, NVN_GPU_E_OOM, "默认贴图视图创建失败");
     }
     LIFE_ADD(2);
+    {   // 显存账的贴图分桶：建图成功、进全局表之前登记（别的线程还看不到这张图）
+        mt_key k; memset(&k, 0, sizeof k);
+        k.vkfmt = (int32_t)fmt; k.nvnfmt = (uint32_t)d->d.format; k.w = d->d.width; k.h = d->d.height;
+        k.d = itype == VK_IMAGE_TYPE_3D ? depth : layers; k.levels = levels; k.samples = samples; k.usage = d->usage; k.flags = ci.flags;
+        k.reason = (uint8_t)mt_reason(bc_decoded, d->usage);
+        uint64_t theo = mt_theo_bytes((uint32_t)d->d.format, fmt, bc_decoded, d->d.width, d->d.height, itype == VK_IMAGE_TYPE_3D ? depth : 1,
+                                      layers, levels, samples);
+        t->ma_bkt = ma_tex_add(&k, t->mem_size, req.size, theo, fmt); t->ma_on = 1;
+    }
     pthread_mutex_lock(&g_mu);
     const int closing = g.closing;
     if (closing || !newimg_add_locked(t)) {
         pthread_mutex_unlock(&g_mu);
+        ma_tex_del(t->ma_bkt, t->mem_size, 0);
         vkDestroyImageView(g.d, t->view, NULL);
         vkDestroyImage(g.d, t->image, NULL);
         tex_release_memory(g.d, t, 0, 0);
@@ -11482,6 +11495,7 @@ void nvn_gpu_tex_release(nvn_gpu_tex th) {
         t->released = 1;
         rel_epoch_bump();
         if (t->refs == 0) destroy_tex_locked(&g, t);
+        else if (t->ma_on) { t->ma_dangled = 1; ma_tex_dangle(t->ma_bkt, t->mem_size); }
     }
     pthread_mutex_unlock(&g_mu);
 }
