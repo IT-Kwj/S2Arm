@@ -93,11 +93,34 @@ s2a_gate_note "🔴 门禁找不到 JDK 17 的 javac"; exit 1'''
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(result.stderr.splitlines()[-1], '🔴 门禁找不到 JDK 17 的 javac')
 
+    def test_runs_all_and_counts_steps(self):
+        # 跑完全部再汇总（12-12）：一步失败、一步没登记子项键都不挡后面的步；汇总行报跑了几步、红几步，退出码取第一个失败子项的
+        import tempfile, os
+        with tempfile.TemporaryDirectory() as d:
+            tsv = os.path.join(d, 'k.tsv')
+            open(tsv, 'w').write('rule\tapp\tstep_ok\nrule\tapp\tstep_bad\n')
+            script = ('set -euo pipefail; repo_dir=/nonexist; out=/nonexist2; source "$1"; s2a_gate_init; trap \'s2a_gate_finish $?\' EXIT; '
+                      's2a_gate_keys_init "$2"; '
+                      's2a_gate_step bash -c "echo step_ok"; s2a_gate_step bash -c "echo step_bad; exit 3"; '
+                      's2a_gate_step bash -c "echo unreg_ran"; s2a_gate_step bash -c "echo step_ok again"')
+            r = subprocess.run(['bash', '-c', script, 'fixture', str(HELPER), tsv], text=True, capture_output=True)
+            self.assertEqual(r.returncode, 3, r.stderr)
+            self.assertIn('unreg_ran', r.stdout)
+            self.assertIn('step_ok again', r.stdout)
+            self.assertIn('安卓单测汇总：跑了 4 步，红 2 步（退出码 3）', r.stdout)
+            self.assertIn('✗ 子项键没登记：bash -c echo unreg_ran', r.stderr)
+            r = subprocess.run(['bash', '-c', script, 'fixture', str(HELPER), tsv], text=True, capture_output=True,
+                               env={**os.environ, 'S2A_GATE_STOP_FIRST': '1'})
+            self.assertEqual(r.returncode, 3, r.stderr)
+            self.assertNotIn('unreg_ran', r.stdout)
+            self.assertIn('安卓单测汇总：跑了 2 步，红 1 步（退出码 3）', r.stdout)
+
     def test_success_has_no_failure_summary(self):
         script = 'set -euo pipefail; source "$1"; s2a_gate_init; trap \'s2a_gate_finish $?\' EXIT; s2a_gate_step bash -c "echo ok"'
         result = subprocess.run(['bash', '-c', script, 'fixture', str(HELPER)], text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), 'ok')
+        # 成功也打一行射程（跑了几步、红几步），在标准输出；标准错误保持为空
+        self.assertEqual(result.stdout.strip().splitlines(), ['ok', '安卓单测汇总：跑了 1 步，红 0 步（退出码 0）'])
         self.assertEqual(result.stderr, '')
 
 
