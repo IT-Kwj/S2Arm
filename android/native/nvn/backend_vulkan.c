@@ -3992,6 +3992,7 @@ static int bcdec_stop_until(uint64_t deadline) {
 }
 
 #include "backend_vulkan_fp16_probe.inc"
+#include "backend_vulkan_pre.inc"
 #include "backend_vulkan_buf_pre.inc"
 
 // ---------------------------------------------------------------- 打开 / 关闭 / 能力
@@ -4149,6 +4150,7 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     // 同步的会话管线已建好，避免与预热争用同一驱动缓存而延长 open。
     bcdec_prewarm_open();
     texsub_open(g.d);
+    pre_open();   // 跨局预建共用层（backend_vulkan_pre.inc）：先定设备指纹，各类再登记
     bp_open();
     g_open = 1;
     tex_stg_prewarm();   // 只在这里轻触；不放进首个游戏帧（nvk_stg_pretouch=0 可关闭）
@@ -4264,12 +4266,13 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     atomic_store_explicit(&g_texsub_accepting, 0, memory_order_release);
     pthread_mutex_unlock(&g_mu);
     uint64_t deadline = add_sat(now_ns(), timeout_ns);
-    if (!bp_stop_until(deadline)) {
+    if (!pre_stop_until(deadline)) {
         pthread_mutex_lock(&g_mu);
         g.close_active = 0;
         pthread_mutex_unlock(&g_mu);
-        return fail(err, NVN_GPU_E_TIMEOUT, "close 时限内大池预分配仍在进行（保留设备，可再调一次）");
+        return fail(err, NVN_GPU_E_TIMEOUT, "close 时限内跨局预建仍在进行（保留设备，可再调一次）");
     }
+    bp_close();
     if (!bcdec_stop_until(deadline)) {
         pthread_mutex_lock(&g_mu);
         g.close_active = 0;

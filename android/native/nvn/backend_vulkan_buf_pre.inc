@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 S2Arm contributors
-// 大池首镜像的未发布空壳。worker 存活即借用当前 VkDevice，close 在拆设备前等它退出。
-// 票与清单持 bp_mu。worker 不访问回放、guest 地址、g_bmu，也不跨 Vulkan/I/O 持 bp_mu。
+// 大池首镜像的未发布空壳（跨局预建共用层 backend_vulkan_pre.inc 的一类，类名 buf，清单 buf_pre.tsv）。
+// 后台建由共用层的工作线程调 bp_build_one；共用层的工作线程存活即借用当前 VkDevice，close 在拆设备前等它退出。
+// 票与清单持 bp_mu。工作线程在本类里不访问回放、guest 地址、g_bmu，也不跨 Vulkan/I/O 持 bp_mu。
+// 预算：本类未认领项自己封顶 320 MiB（BP_LIMIT），再向共用层领（MemAvailable 与显存预算两条水位）。
 
 #define BP_MIB (1024ull * 1024)
 #define BP_MIN (4 * BP_MIB)
@@ -34,21 +36,20 @@ struct bp_attempt {
 };
 
 static pthread_mutex_t bp_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t bp_cv;
-static pthread_t bp_thread;
+static pthread_cond_t bp_cv;   // 只给前台等「同一份正在建」的领取者用；工作线程归共用层
 static _Atomic int bp_active;
-static int bp_cv_ready, bp_started, bp_running, bp_stopping, bp_dirty, bp_diag;
+static int bp_cv_ready, bp_stopping, bp_diag;
+static unsigned bp_saved_rows;
 static uint64_t bp_token, bp_reserved;
 static struct bp_pool bp_pools[BP_POOLS];
 static struct bp_row bp_rows[BP_ROWS];
-static char bp_dir[512], bp_path[544], bp_scope[256];
+static const struct pre_kind bp_kind;
 
 static int buf_memory_policy(int foreground);
 static nvn_gpu_rc buf_create_storage(uint64_t bytes, int mem, const void *init, int policy, int publish,
                                     struct bp_attempt *attempt, nvn_gpu_buf *out, nvn_gpu_err *err);
 static int buf_publish(nvn_gpu_buf b);
 static void buf_discard(nvn_gpu_buf b);
-const s2a_host_api_v1 *s2a_host_get(void) __attribute__((weak));
 
 static void bp_log(const char *fmt, ...) {
     char line[400];
@@ -109,7 +110,7 @@ static void bp_schedule_locked(struct bp_pool *p) {
     const struct bp_row *row = bp_row_locked(p->bytes, p->flags);
     if (row && row->bytes && !row->blocked) {
         p->state = BP_QUEUED;
-        pthread_cond_signal(&bp_cv);
+        pre_kick();
     }
 }
 
@@ -136,7 +137,7 @@ void nvn_vk_buf_pre_pool_add(const void *mem, uint64_t bytes, uint32_t flags) {
     if (ambiguous) {
         struct bp_row *row = bp_row_locked(bytes, flags);
         if (row) {
-            if (row->bytes && !row->blocked) bp_dirty = 1;
+            if (row->bytes && !row->blocked) pre_dirty(&bp_kind);
             *row = (struct bp_row){.bytes = bytes, .flags = flags, .blocked = 1};
         }
     }
@@ -182,45 +183,49 @@ void nvn_vk_buf_pre_used(const void *mem, uint64_t token) {
         struct bp_row *row = bp_row_locked(p->bytes, p->flags);
         if (row && !row->bytes) {
             *row = (struct bp_row){.bytes = p->bytes, .lead_ns = now_ns() - p->registered_ns, .flags = p->flags};
-            bp_dirty = 1;
-            pthread_cond_signal(&bp_cv);
+            pre_dirty(&bp_kind);
         }
     }
     pthread_mutex_unlock(&bp_mu);
 }
 
 static int bp_reserve(struct bp_pool *p, uint64_t need) {
-    const s2a_host_api_v1 *host = s2a_host_get ? s2a_host_get() : NULL;
-    s2a_host_meminfo memory = {.size = sizeof memory};
-    if (need > BP_LIMIT || !host || !host->meminfo || !host->meminfo->query ||
-        host->meminfo->query(host->host, &memory) != 0 || !memory.total_bytes)
-        return 0;
-    uint64_t headroom = memory.total_bytes / 12;
-    if (headroom < 512 * BP_MIB) headroom = 512 * BP_MIB;
-    if (headroom > 1024 * BP_MIB) headroom = 1024 * BP_MIB;
     pthread_mutex_lock(&bp_mu);
-    const int ok = !bp_stopping && p->valid && now_ns() - p->registered_ns < BP_TTL_NS &&
-                   need <= BP_LIMIT - bp_reserved && memory.available_bytes >= headroom + need;
-    if (ok) {
+    const char *why = NULL;
+    if (bp_stopping) why = "stopping";
+    else if (!p->valid || now_ns() - p->registered_ns >= BP_TTL_NS) why = "stale";
+    else if (!(need <= BP_LIMIT - bp_reserved)) why = "kind_cap";
+    else {
+        bp_reserved += need;   // 先占本类额度，共用层不给再退
         p->held = need;
-        bp_reserved += need;
     }
     pthread_mutex_unlock(&bp_mu);
-    if (!ok && bp_diag)
-        bp_log("reserve-denied token=%llu req=%llu available=%llu headroom=%llu",
-               (unsigned long long)p->token, (unsigned long long)need,
-               (unsigned long long)memory.available_bytes, (unsigned long long)headroom);
-    return ok;
+    if (!why && !pre_budget_take(need, &why)) {
+        pthread_mutex_lock(&bp_mu);
+        bp_reserved -= need;
+        p->held = 0;
+        pthread_mutex_unlock(&bp_mu);
+    }
+    if (why && bp_diag)
+        bp_log("reserve-denied token=%llu req=%llu why=%s reserved=%llu limit=%llu",
+               (unsigned long long)p->token, (unsigned long long)need, why,
+               (unsigned long long)bp_reserved, (unsigned long long)BP_LIMIT);
+    return !why;
 }
 
-static void bp_read(struct bp_row out[BP_ROWS]) {
-    FILE *f = fopen(bp_path, "r");
-    if (!f) return;
-    char line[sizeof bp_scope + 24], header[sizeof line];
-    snprintf(header, sizeof header, "S2A_BUF_PRE_V1\t%s\n", bp_scope);
-    if (!fgets(line, sizeof line, f) || strcmp(line, header)) goto invalid;
+// 清单正文（头由共用层核过：设备指纹 + title / content / modules）：每行「字节数\t标志（8 位十六进制）\t首用前置纳秒」。
+//   任一行不规范就整份不用（同原版：宁可这局不预建，不按半份猜）。
+static void bp_parse(const char *body, size_t len, struct bp_row out[BP_ROWS]) {
     size_t n = 0;
-    while (fgets(line, sizeof line, f)) {
+    for (size_t at = 0; at < len;) {
+        const char *nl = memchr(body + at, '\n', len - at);
+        if (!nl) goto invalid;   // 最后一行也必须以换行结尾
+        char line[96];
+        const size_t ln = (size_t)(nl - (body + at)) + 1;
+        if (ln >= sizeof line) goto invalid;
+        memcpy(line, body + at, ln);
+        line[ln] = 0;
+        at += ln;
         unsigned long long bytes, lead;
         unsigned flags;
         int end = -1;
@@ -235,59 +240,47 @@ static void bp_read(struct bp_row out[BP_ROWS]) {
             if (out[i].bytes == bytes && out[i].flags == flags) goto invalid;
         out[n++] = (struct bp_row){.bytes = bytes, .lead_ns = lead, .flags = flags};
     }
-    if (ferror(f)) goto invalid;
-    fclose(f);
     return;
 invalid:
     memset(out, 0, BP_ROWS * sizeof *out);
-    fclose(f);
-    if (bp_diag) bp_log("manifest ignored: invalid or other scope");
+    if (bp_diag) bp_log("manifest ignored: invalid rows");
 }
 
-static int bp_cache_mkdir(void) {
-    if (mkdir(bp_dir, 0700) == 0 || errno == EEXIST) return 1;
-    if (errno != ENOENT) return 0;
-    char parent[sizeof bp_dir];
-    memcpy(parent, bp_dir, sizeof parent);
-    char *slash = strrchr(parent, '/');
-    if (!slash || slash == parent) return 0;
-    *slash = 0;
-    if (mkdir(parent, 0700) != 0 && errno != EEXIST) return 0;
-    return mkdir(bp_dir, 0700) == 0 || errno == EEXIST;
-}
-
-static void bp_write(const struct bp_row rows[BP_ROWS]) {
-    if (!bp_cache_mkdir()) return;
-    char tmp[sizeof bp_path + 16];
-    snprintf(tmp, sizeof tmp, "%s.tmp.XXXXXX", bp_path);
-    int fd = mkstemp(tmp);
-    if (fd < 0) return;
-    FILE *f = fdopen(fd, "w");
-    if (!f) {
-        close(fd);
-        unlink(tmp);
-        return;
+// 共用层回调：读到清单 → 并进本局记录、按记录给已登记的池排队
+static void bp_load(const char *body, size_t len) {
+    struct bp_row disk[BP_ROWS] = {0};
+    bp_parse(body, len, disk);
+    pthread_mutex_lock(&bp_mu);
+    for (size_t i = 0; i < BP_ROWS && disk[i].bytes; ++i) {
+        struct bp_row *r = bp_row_locked(disk[i].bytes, disk[i].flags);
+        if (r && !r->bytes) *r = disk[i];
+        else if (r && r->blocked) pre_dirty(&bp_kind);
     }
+    if (!bp_stopping)
+        for (size_t i = 0; i < BP_POOLS; ++i) bp_schedule_locked(&bp_pools[i]);
+    pthread_mutex_unlock(&bp_mu);
+}
+
+static void bp_save(FILE *out) {
+    struct bp_row rows[BP_ROWS];
+    pthread_mutex_lock(&bp_mu);
+    memcpy(rows, bp_rows, sizeof rows);
+    pthread_mutex_unlock(&bp_mu);
     unsigned count = 0;
-    int ok = fprintf(f, "S2A_BUF_PRE_V1\t%s\n", bp_scope) > 0;
-    for (size_t i = 0; ok && i < BP_ROWS; ++i) {
+    for (size_t i = 0; i < BP_ROWS; ++i) {
         const struct bp_row *r = &rows[i];
         if (!r->bytes || r->blocked) continue;
-        ok = fprintf(f, "%llu\t%08x\t%llu\n", (unsigned long long)r->bytes, r->flags,
-                     (unsigned long long)r->lead_ns) > 0;
+        fprintf(out, "%llu\t%08x\t%llu\n", (unsigned long long)r->bytes, r->flags, (unsigned long long)r->lead_ns);
         ++count;
     }
-    ok = ok && fflush(f) == 0 && fsync(fd) == 0;
-    if (fclose(f) != 0) ok = 0;
-    if (!ok || rename(tmp, bp_path) != 0) {
-        unlink(tmp);
-        if (bp_diag) bp_log("manifest write failed");
-        return;
+    bp_saved_rows = count;
+}
+
+static void bp_saved(int ok) {
+    if (bp_diag) {
+        if (ok) bp_log("manifest published rows=%u", bp_saved_rows);
+        else bp_log("manifest write failed");
     }
-    int dir = open(bp_dir, O_RDONLY);
-    const int durable = dir >= 0 && fsync(dir) == 0;
-    if (dir >= 0) close(dir);
-    if (bp_diag) bp_log("manifest published rows=%u dir_fsync=%d", count, durable);
 }
 
 #ifdef S2A_BUF_PRE_TEST
@@ -298,8 +291,16 @@ void nvn_vk_buf_pre_test_expire(const void *mem) {
     if (p && p->state == BP_READY) p->registered_ns = now_ns() - BP_TTL_NS;
     pthread_cond_broadcast(&bp_cv);
     pthread_mutex_unlock(&bp_mu);
+    pre_kick();
 }
 #endif
+
+// 还额度：本类账与共用层账一起还（共用层只在 pre_mu 下记账，bp_mu → pre_mu 的顺序全文一致）
+static void bp_give_locked(struct bp_pool *p) {
+    bp_reserved -= p->held;
+    pre_budget_give(p->held);
+    p->held = 0;
+}
 
 static void bp_drop_locked(struct bp_pool *p) {
     nvn_gpu_buf b = p->buf;
@@ -308,134 +309,114 @@ static void bp_drop_locked(struct bp_pool *p) {
     pthread_mutex_unlock(&bp_mu);
     if (b) buf_discard(b);
     pthread_mutex_lock(&bp_mu);
-    bp_reserved -= p->held;
-    p->held = 0;
+    bp_give_locked(p);
     p->state = BP_SPENT;
     pthread_cond_broadcast(&bp_cv);
 }
 
-static void *bp_worker(void *unused) {
-    (void)unused;
-    struct bp_row disk[BP_ROWS] = {0};
-    bp_read(disk);
+// 共用层回调：回收作废 / 到期 / 停止时的就绪项，到期的排队项作废；回下一个就绪项到期时刻
+static uint64_t bp_expire(uint64_t now) {
+    uint64_t next = UINT64_MAX;
     pthread_mutex_lock(&bp_mu);
-    for (size_t i = 0; i < BP_ROWS && disk[i].bytes; ++i) {
-        struct bp_row *r = bp_row_locked(disk[i].bytes, disk[i].flags);
-        if (r && !r->bytes) *r = disk[i];
-        else if (r && r->blocked) bp_dirty = 1;
+    for (size_t i = 0; i < BP_POOLS; ++i) {
+        struct bp_pool *p = &bp_pools[i];
+        const uint64_t expires = add_sat(p->registered_ns, BP_TTL_NS);
+        if (p->state == BP_READY) {
+            if (!p->valid || bp_stopping || now >= expires) {
+                bp_timeline(now >= expires ? "expire" : "discard", p, now);
+                bp_drop_locked(p);   // 中途放锁：表可能变，从头再扫
+                i = (size_t)-1;
+                next = UINT64_MAX;
+                continue;
+            }
+            if (expires < next) next = expires;
+        } else if (p->state == BP_QUEUED && !bp_stopping && now >= expires) p->state = BP_SPENT;
     }
-    if (!bp_stopping)
-        for (size_t i = 0; i < BP_POOLS; ++i) bp_schedule_locked(&bp_pools[i]);
-
-    for (;;) {
-        struct bp_pool *work = NULL;
-        int dropped = 0;
-        uint64_t best = UINT64_MAX, next_expiry = UINT64_MAX;
-        const uint64_t now = now_ns();
-        for (size_t i = 0; i < BP_POOLS; ++i) {
-            struct bp_pool *p = &bp_pools[i];
-            const uint64_t expires = add_sat(p->registered_ns, BP_TTL_NS);
-            if (p->state == BP_READY) {
-                if (!p->valid || bp_stopping || now >= expires) {
-                    bp_timeline(now >= expires ? "expire" : "discard", p, now);
-                    bp_drop_locked(p);
-                    dropped = 1;
-                    break;
-                } else if (expires < next_expiry) next_expiry = expires;
-            }
-            if (p->state == BP_QUEUED && !bp_stopping) {
-                if (now >= expires) {
-                    p->state = BP_SPENT;
-                    continue;
-                }
-                const struct bp_row *row = bp_row_locked(p->bytes, p->flags);
-                if (row && row->bytes && !row->blocked) {
-                    const uint64_t expected = add_sat(p->registered_ns, row->lead_ns);
-                    if (expected < best) {
-                        work = p;
-                        best = expected;
-                    }
-                }
-            }
-        }
-        if (dropped) continue;
-        if (bp_dirty) {
-            struct bp_row snapshot[BP_ROWS];
-            memcpy(snapshot, bp_rows, sizeof snapshot);
-            bp_dirty = 0;
-            pthread_mutex_unlock(&bp_mu);
-            bp_write(snapshot);
-            pthread_mutex_lock(&bp_mu);
-            continue;
-        }
-        if (bp_stopping) break;
-        if (work) {
-            work->state = BP_ALLOCATING;
-            work->policy = buf_memory_policy(0);
-            work->begin_ns = now_ns();
-            bp_timeline("worker-begin", work, work->begin_ns);
-            struct bp_attempt attempt = {.pool = work, .diag = bp_diag};
-            pthread_mutex_unlock(&bp_mu);
-            nvn_gpu_buf b = NULL;
-            nvn_gpu_err err;
-            nvn_gpu_rc r = buf_create_storage(work->bytes, NVN_GPU_MEM_SHARED, NULL, work->policy, 0,
-                                             &attempt, &b, &err);
-            bp_phases("worker-cold", work->token, work->bytes, &attempt, r);
-            pthread_mutex_lock(&bp_mu);
-            work->buf = b;
-            work->finish_ns = now_ns();
-            bp_timeline(nvn_gpu_ok(r) ? "worker-end" : "worker-rejected", work, work->finish_ns);
-            if (b && work->valid && !bp_stopping && work->finish_ns - work->registered_ns < BP_TTL_NS) {
-                work->state = BP_READY;
-                bp_timeline("worker-ready", work, work->finish_ns);
-                pthread_cond_broadcast(&bp_cv);
-            } else {
-                if (b) bp_timeline("worker-discard", work, work->finish_ns);
-                bp_drop_locked(work);
-            }
-            continue;
-        }
-        if (next_expiry != UINT64_MAX) {
-            const struct timespec deadline = {.tv_sec = (time_t)(next_expiry / 1000000000),
-                                              .tv_nsec = (long)(next_expiry % 1000000000)};
-            pthread_cond_timedwait(&bp_cv, &bp_mu, &deadline);
-        } else pthread_cond_wait(&bp_cv, &bp_mu);
-    }
-    bp_running = 0;
-    pthread_cond_broadcast(&bp_cv);
     pthread_mutex_unlock(&bp_mu);
-    return NULL;
+    return next;
 }
 
-void nvn_vk_buf_pre_start(const char *dir, const char *title, const char *content, const char *modules) {
-    if (!dir || !title || !*title || !content || !*content || !modules || !*modules ||
-        !nvn_plat_flag("nvk_buf_pre", 1)) return;
+// 共用层回调：按「首用预计时刻 = 登记 + 上局前置时长」最早的排队项建一份；没有排队项回 0
+static int bp_build_one(uint64_t now) {
     pthread_mutex_lock(&bp_mu);
-    if (!bp_cv_ready || bp_started || bp_stopping) goto done;
-    const int len = snprintf(bp_dir, sizeof bp_dir, "%s", dir);
-    if (len <= 0 || (size_t)len >= sizeof bp_dir || bp_dir[0] != '/') goto done;
-    snprintf(bp_path, sizeof bp_path, "%s/buf_pre.tsv", bp_dir);
-    const VkPhysicalDeviceProperties *prop = &g.dev->properties;
-    char uuid[2 * VK_UUID_SIZE + 1];
-    for (size_t i = 0; i < VK_UUID_SIZE; ++i) snprintf(uuid + 2 * i, 3, "%02x", prop->pipelineCacheUUID[i]);
-    const int scope_len = snprintf(bp_scope, sizeof bp_scope, "%s/%s/%s/%x/%x/%x/%x/%d/%s", title, content, modules,
-                                   prop->vendorID, prop->deviceID, prop->driverVersion, prop->apiVersion,
-                                   g.dev->transform_feedback_enabled != 0, uuid);
-    if (scope_len <= 0 || (size_t)scope_len >= sizeof bp_scope) goto done;
-    bp_diag = nvn_plat_flag("nvk_buf_pre_diag", 0) != 0;
-    if (pthread_create(&bp_thread, NULL, bp_worker, NULL) == 0) {
-        bp_started = bp_running = 1;
-        atomic_store_explicit(&bp_active, 1, memory_order_release);
+    struct bp_pool *work = NULL;
+    uint64_t best = UINT64_MAX;
+    for (size_t i = 0; i < BP_POOLS && !bp_stopping; ++i) {
+        struct bp_pool *p = &bp_pools[i];
+        if (p->state != BP_QUEUED || now >= add_sat(p->registered_ns, BP_TTL_NS)) continue;
+        const struct bp_row *row = bp_row_locked(p->bytes, p->flags);
+        if (row && row->bytes && !row->blocked) {
+            const uint64_t expected = add_sat(p->registered_ns, row->lead_ns);
+            if (expected < best) { work = p; best = expected; }
+        }
     }
-done:
+    if (!work) { pthread_mutex_unlock(&bp_mu); return 0; }
+    work->state = BP_ALLOCATING;
+    work->policy = buf_memory_policy(0);
+    work->begin_ns = now_ns();
+    bp_timeline("worker-begin", work, work->begin_ns);
+    struct bp_attempt attempt = {.pool = work, .diag = bp_diag};
     pthread_mutex_unlock(&bp_mu);
+    nvn_gpu_buf b = NULL;
+    nvn_gpu_err err;
+    nvn_gpu_rc r = buf_create_storage(work->bytes, NVN_GPU_MEM_SHARED, NULL, work->policy, 0,
+                                     &attempt, &b, &err);
+    bp_phases("worker-cold", work->token, work->bytes, &attempt, r);
+    pthread_mutex_lock(&bp_mu);
+    work->buf = b;
+    work->finish_ns = now_ns();
+    bp_timeline(nvn_gpu_ok(r) ? "worker-end" : "worker-rejected", work, work->finish_ns);
+    if (b && work->valid && !bp_stopping && work->finish_ns - work->registered_ns < BP_TTL_NS) {
+        work->state = BP_READY;
+        bp_timeline("worker-ready", work, work->finish_ns);
+        pthread_cond_broadcast(&bp_cv);
+    } else {
+        if (b) bp_timeline("worker-discard", work, work->finish_ns);
+        bp_drop_locked(work);
+    }
+    pthread_mutex_unlock(&bp_mu);
+    return 1;
 }
 
+// 共用层回调：停止。置停止、叫醒前台等待者（它们回「正在关闭」）
 void nvn_vk_buf_pre_stop(void) {
     pthread_mutex_lock(&bp_mu);
     bp_stopping = 1;
     if (bp_cv_ready) pthread_cond_broadcast(&bp_cv);
     pthread_mutex_unlock(&bp_mu);
+}
+
+// 共用层回调：工作线程退出前放掉全部未认领的就绪项
+static void bp_drop_all(void) {
+    pthread_mutex_lock(&bp_mu);
+    for (size_t i = 0; i < BP_POOLS; ++i) {
+        struct bp_pool *p = &bp_pools[i];
+        if (p->state == BP_READY) {
+            bp_timeline("discard", p, now_ns());
+            bp_drop_locked(p);
+            i = (size_t)-1;
+        }
+    }
+    pthread_mutex_unlock(&bp_mu);
+}
+
+static const struct pre_kind bp_kind = {
+    .name = "buf", .file = "buf_pre.tsv", .order = 2, .debounce_ns = 0,
+    .load = bp_load, .save = bp_save, .saved = bp_saved, .build_one = bp_build_one,
+    .expire = bp_expire, .stop = nvn_vk_buf_pre_stop, .drop_all = bp_drop_all,
+};
+
+// 会话开始（provider_nvk.c，带游戏身份）：登记本类。作用域 = 设备指纹（共用层）+ title / content / modules
+void nvn_vk_buf_pre_start(const char *dir, const char *title, const char *content, const char *modules) {
+    if (!dir || !title || !*title || !content || !*content || !modules || !*modules ||
+        !nvn_plat_flag("nvk_buf_pre", 1)) return;
+    char extra[384];
+    if (snprintf(extra, sizeof extra, "%s/%s/%s", title, content, modules) >= (int)sizeof extra) return;
+    pthread_mutex_lock(&bp_mu);
+    const int ok = bp_cv_ready && !bp_stopping;
+    if (ok) bp_diag = nvn_plat_flag("nvk_buf_pre_diag", 0) != 0;
+    pthread_mutex_unlock(&bp_mu);
+    if (ok && pre_activate(&bp_kind, dir, extra)) atomic_store_explicit(&bp_active, 1, memory_order_release);
 }
 
 static void bp_open(void) {
@@ -450,32 +431,15 @@ static void bp_open(void) {
     }
     memset(bp_pools, 0, sizeof bp_pools);
     memset(bp_rows, 0, sizeof bp_rows);
-    bp_stopping = bp_dirty = bp_diag = 0;
+    bp_stopping = bp_diag = 0;
     bp_reserved = 0;
+    atomic_store_explicit(&bp_active, 0, memory_order_release);
     pthread_mutex_unlock(&bp_mu);
 }
 
-static int bp_stop_until(uint64_t deadline) {
-    nvn_vk_buf_pre_stop();
-    pthread_mutex_lock(&bp_mu);
-    while (bp_running) {
-        const uint64_t now = now_ns();
-        if (now >= deadline) {
-            pthread_mutex_unlock(&bp_mu);
-            return 0;
-        }
-        struct timespec ts;
-        deadline_after(&ts, deadline - now);
-        pthread_cond_timedwait(&bp_cv, &bp_mu, &ts);
-    }
-    const int started = bp_started;
-    pthread_mutex_unlock(&bp_mu);
-    if (started) pthread_join(bp_thread, NULL);
-    pthread_mutex_lock(&bp_mu);
-    bp_started = 0;
+// close：共用层工作线程已退出（pre_stop_until 成功）之后调
+static void bp_close(void) {
     atomic_store_explicit(&bp_active, 0, memory_order_release);
-    pthread_mutex_unlock(&bp_mu);
-    return 1;
 }
 
 nvn_gpu_rc nvn_vk_buf_pre_mirror_create(const void *mem, uint64_t bytes, uint64_t *proof,
@@ -504,8 +468,7 @@ nvn_gpu_rc nvn_vk_buf_pre_mirror_create(const void *mem, uint64_t bytes, uint64_
                 }
                 *out = p->buf;
                 p->buf = NULL;
-                bp_reserved -= p->held;
-                p->held = 0;
+                bp_give_locked(p);
                 p->state = BP_SPENT;
                 bp_timeline(waited ? "claim-waited" : "claim-ready", p, bp_diag ? now_ns() : 0);
                 pthread_mutex_unlock(&bp_mu);

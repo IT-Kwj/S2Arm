@@ -29,8 +29,9 @@ MUTATIONS = {
         "atomic_load(&worker_10m) == 0",
     ),
     "wrong-scope": (
-        "strcmp(line, header)",
-        'strncmp(line, header, sizeof "S2A_BUF_PRE_V1\\t" - 1)',
+        "backend_vulkan_pre.inc",   # 作用域在跨局预建共用层核（清单头 S2A_PRE_V1\t<类>\t<设备指纹>/<title>/<content>/<modules>）
+        "strcmp(head, want)",
+        'strncmp(head, want, sizeof "S2A_PRE_V1\\t" - 1)',
         "atomic_load(&async_allocs) == 0",
     ),
     "disabled-still-loads": (
@@ -39,8 +40,8 @@ MUTATIONS = {
         "atomic_load(&manifest_reads) == prior_reads",
     ),
     "no-total-budget": (
-        "need <= BP_LIMIT - bp_reserved && memory.available_bytes",
-        "memory.available_bytes",
+        "else if (!(need <= BP_LIMIT - bp_reserved)) why = \"kind_cap\";",
+        "else if (0) why = \"kind_cap\";",
         "wait_for(&reservations_denied, 1)",
     ),
     "no-overlap-with-same-key": (
@@ -56,17 +57,23 @@ MUTATIONS = {
 }
 
 
+# 变异落在哪个文件：缺省 backend_vulkan_buf_pre.inc；四元组的第一项指定（共用层 backend_vulkan_pre.inc）
+FILES = ("backend_vulkan_buf_pre.inc", "backend_vulkan_pre.inc")
+
+
 def main():
-    original = (NVK / "backend_vulkan_buf_pre.inc").read_text()
+    originals = {f: (NVK / f).read_text() for f in FILES}
     (ROOT / "build").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="vk-buf-pre-mut-", dir=ROOT / "build") as directory:
         variant = Path(directory)
         backend = variant / "backend_vulkan.c"
         backend.write_bytes((NVK / backend.name).read_bytes())
-        for name, (old, new, expected) in MUTATIONS.items():
-            if original.count(old) != 1:
+        for name, spec in MUTATIONS.items():
+            target, old, new, expected = spec if len(spec) == 4 else (FILES[0],) + spec
+            if originals[target].count(old) != 1:
                 raise SystemExit(f"{name}: production anchor drifted")
-            (variant / "backend_vulkan_buf_pre.inc").write_text(original.replace(old, new))
+            for f in FILES:   # 两个包含文件都放进变体目录（backend_vulkan.c 先按本目录找），只改目标那份
+                (variant / f).write_text(originals[f].replace(old, new) if f == target else originals[f])
             env = dict(os.environ, S2A_BUF_PRE_BACKEND=str(backend), S2A_BUF_PRE_DQ="0")
             result = subprocess.run(
                 ["bash", str(FIXTURE)], cwd=ROOT, env=env,
