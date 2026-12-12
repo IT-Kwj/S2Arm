@@ -45,16 +45,20 @@ SETTINGS
 export VK_LAYER_SETTINGS_PATH="$out/vk_layer_settings.txt"
 
 if [ "$layout_mode" = --upload-layout ]; then
+    # BC 批（nvk_bc_batch，缺省开）开 / 关各验一遍：批开时上传走段内批解码，批关时走逐片路径
+    for bcb in 1 0; do
     for dq in 0 1; do
         unset S2A_TEST_NVK_DQ
+        export S2A_TEST_BC_BATCH=$bcb
         if [ "$dq" = 1 ]; then export S2A_TEST_NVK_DQ=1; fi
-        log="$out/upload-layout-dq$dq.log"
+        log="$out/upload-layout-dq$dq-bcb$bcb.log"
         rc=0
         timeout 180 "$out/test" upload-layout > "$log" 2>&1 || rc=$?
         cat "$log"
         if [ "$rc" != 0 ] || grep -qE 'Validation (Error|Warning)|VUID-|SYNC-HAZARD-|descriptor pool destroyed with' "$log"; then exit 1; fi
     done
-    echo "PASS BC upload layouts DQ0/1, VVL+SyncVal=0"
+    done
+    echo "PASS BC upload layouts DQ0/1 × BC 批开/关, VVL+SyncVal=0"
     python3 - "${src[2]}" "$out" <<'PYMUT'
 from pathlib import Path
 import sys
@@ -74,6 +78,9 @@ for name, anchor, replacement in (
     (out / f"{name}.c").write_text(source.replace(anchor, replacement))
 PYMUT
     unset S2A_TEST_NVK_DQ
+    # 下面 4 个变异都改在逐片上传路径上：BC 批开着时这条路径不执行、变异打不中，所以变异段固定在批关下跑
+    #   （批解码路径自己的变异覆盖另补）
+    export S2A_TEST_BC_BATCH=0
     for mut in shadow-rows pack-rows partial-coalesced strided-packed; do
         case "$mut" in
             shadow-rows) expected='BC shadow region count for tight' ;;
