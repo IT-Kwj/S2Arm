@@ -137,5 +137,17 @@ with tempfile.TemporaryDirectory() as t:
     got = [l.rstrip('\n') for l in open(p('out.tsv')) if not l.startswith('#')] if r.returncode == 0 else r.stderr[-300:]
     ck(f'图层版 R 行经别名换代后图层位还在、与同键普通版各一行（得 {got}）',
        r.returncode == 0 and got == [f'R\t{lay(rkey(A, B))}', f'R\t{rkey(A, B)}'] and bytes.fromhex(got[0].split('\t')[1])[48] == 0x80)
+# 开局标记 F 行（12-10，nvn_mtl.m warm_front_apply）：键同 R 行核格式与库键、第 3 列帧号；只留本表有同键 R 行的（R 行在它后面出现也认），同键取最小帧号，放在表末（只装库的 S 行之后）
+#   来源：F(a,b) 40（R 在后一行）、R(a,b)、F(a,b) 7（另一局）、F(d) 3（本表没有 R(d)）、F(a,x) 1（片元不在库里）、F(长度不对) 1、F(a,b) 没帧号、S d（只装库）
+#   → 期望 R(a,b) / S d / F(a,b) 7
+with tempfile.TemporaryDirectory() as t:
+    p = lambda *a: os.path.join(t, *a)
+    open(p('keys.tsv'), 'w').write(''.join(k + '\n' for k in (A, B, D))); open(p('shader_map.tsv'), 'w').write('# map\n')
+    RAB, RD, RAX = rkey(A, B), rkey(D, '', tag=7), rkey(A, X)
+    open(p('f.tsv'), 'w').write(f'F\t{RAB}\t40\nR\t{RAB}\nF\t{RAB}\t7\nF\t{RD}\t3\nF\t{RAX}\t1\nF\t{RAB}00\t1\nF\t{RAB}\nS\t{D}_b\t0\n')
+    r = subprocess.run([sys.executable, PS, p('out.tsv'), p('keys.tsv'), p('shader_map.tsv'), '64', p('f.tsv')], capture_output=True, text=True)
+    got = [l.rstrip('\n') for l in open(p('out.tsv')) if not l.startswith('#')] if r.returncode == 0 else r.stderr[-300:]
+    ck(f'F 行：只留有同键 R 行的、同键取最小帧号、放表末（得 {got if isinstance(got, str) else len(got)} 行；{r.stdout.strip()[:90]}）',
+       r.returncode == 0 and got == [f'R\t{RAB}', f'S\t{D}_b\t0', f'F\t{RAB}\t7'] and 'F（开局标记）1' in r.stdout)
 print(f't_pso_seed：{n} 项，失败 {bad}')
 sys.exit(1 if bad else 0)

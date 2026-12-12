@@ -213,7 +213,7 @@ public sealed partial class EnvironmentWindow
         if (batchState is null)
         {
             var count = batchDraft.Count(r => r.Iphone);
-            var start = Primary(T("batch.start").Replace("{0}", count.ToString()), () => _ = StartBatchAsync(), count > 0 && !PackBusy && !libraryBusy && !batchRunning);
+            var start = Primary(T("batch.start").Replace("{0}", count.ToString()), () => { if (NeedsShaderConfirm) _ = AskWithoutShadersAsync(T("batch.start").Replace("{0}", count.ToString()), () => _ = StartBatchAsync()); else _ = StartBatchAsync(); }, count > 0 && !PackBusy && !libraryBusy && !batchRunning);
             AutomationId(start, "batch.start");
             Put(start, 3);
         }
@@ -293,7 +293,7 @@ public sealed partial class EnvironmentWindow
         packJob = BeginJob(JobKind.Pack);
         sessionHidden = true;
         Render();
-        packOperation = RunExportAsync(ExportStream.BatchPlan(), batch: true);
+        packOperation = RunExportAsync(ExportStream.BatchPlan(shadersAcknowledged), batch: true);
     }
 
     /// <summary>编排作业结束（ExportPages.cs RunExportAsync 收尾调）：重读批次；整批出完接着装（更新发起的那批）</summary>

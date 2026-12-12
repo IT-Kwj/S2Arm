@@ -507,6 +507,11 @@ def free_clones(root, keep, pack_dir, work=None):
             for ident in romfs_list.listdir(os.path.join(store, g)):
                 d = os.path.join(store, g, ident)
                 if os.path.isdir(d) and other(d): drop_tree(d)
+    trash = os.path.join(roots_dir, '.s2a-trash')   # prune 挪进回收站、还没删完的旧版本 / RomFS 身份（pack/orch/roots.py drain_trash，#3081）：同样占着克隆块
+    if os.path.isdir(trash):
+        for v in romfs_list.listdir(trash):
+            d = os.path.join(trash, v)
+            if os.path.isdir(d) and not os.path.islink(d) and not _is_junction(d) and other(d): drop_tree(d)
     sf = os.path.join(root, 'seed.txt')
     src = next((l[4:].strip() for l in open(sf, encoding='utf-8') if l.startswith('src=')), '') if os.path.isfile(sf) else ''
     if src:

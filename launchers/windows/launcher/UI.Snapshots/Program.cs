@@ -48,6 +48,8 @@ var walkProbe = args.Length > 0 && args[0] == "--walk-probe";
 var coverProbe = args.Length > 0 && args[0] == "--cover-probe";
 // --endjob-probe <目录>：出包客户端抛 catch 列表之外的异常时，收尾照样撤作业登记、按钮恢复（#2191，EndJobProbe.cs）
 var endJobProbe = args.Length > 0 && args[0] == "--endjob-probe";
+// --control-build-probe <目录>：控制口 /build 作业没起来回 409、自动更新连败退避（#3081，ControlBuildProbe.cs）
+var controlBuildProbe = args.Length > 0 && args[0] == "--control-build-probe";
 // --pack-mutex-probe <目录>：出包时只挡正在出的那一款（#2191，PackMutexProbe.cs）
 var packMutexProbe = args.Length > 0 && args[0] == "--pack-mutex-probe";
 // --android-cards-probe <目录>：出包页安卓卡（Beta 小标 + 备注）六语截图，备注不截断、Beta 不挤行（AndroidCardsProbe.cs）
@@ -56,7 +58,7 @@ var androidCardsProbe = args.Length > 0 && args[0] == "--android-cards-probe";
 var welcomeMetalProbe = args.Length > 0 && args[0] == "--welcome-metal-probe";
 // --android-entry-probe <目录>：安卓入口（游戏库导出… / 欢迎页下一步进出包页、批量出包安卓一栏，AndroidEntryProbe.cs）
 var androidEntryProbe = args.Length > 0 && args[0] == "--android-entry-probe";
-if (androidEntryProbe || welcomeMetalProbe || reportProbe || buildRouteProbe || dismissProbe || installActionProbe || detailsProbe || consoleProbe || updateExportProbe || walkProbe || confirmProbe || coverProbe || endJobProbe || packMutexProbe) args = args[1..];
+if (androidEntryProbe || welcomeMetalProbe || reportProbe || buildRouteProbe || dismissProbe || installActionProbe || detailsProbe || consoleProbe || updateExportProbe || walkProbe || confirmProbe || coverProbe || endJobProbe || packMutexProbe || controlBuildProbe) args = args[1..];
 var outDir = args.Length > 0 ? args[0] : Path.Combine(
     Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
     ".s2arm/run/s2arm/cmdr/evidence/launcher/win");
@@ -83,6 +85,7 @@ if (consoleProbe) { Environment.Exit(ConsoleProbe.Run(outDir)); }
 if (updateExportProbe) { Environment.Exit(UpdateExportProbe.Run(outDir)); }
 if (coverProbe) { Environment.Exit(CoverProbe.Run(outDir)); }
 if (endJobProbe) { Environment.Exit(EndJobProbe.Run(outDir)); }
+if (controlBuildProbe) { Environment.Exit(ControlBuildProbe.Run(outDir)); }
 if (packMutexProbe) { Environment.Exit(PackMutexProbe.Run(outDir)); }
 if (walkProbe) { Environment.Exit(WalkProbe.Run(outDir)); }
 if (androidCardsProbe) { Environment.Exit(AndroidCardsProbe.Run(outDir)); }

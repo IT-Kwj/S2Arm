@@ -8,6 +8,7 @@
 void mtl_init(void);
 void nvn_be_vbuf_stats(uint64_t *resolve, uint64_t *reuse, uint64_t *set, uint64_t *skip);
 void nvn_be_set_depth_zero(int on);          // NVN depth mode: 1 = near is 0 (D3D / Metal), 0 = near is -w (GL, NVN's default); picks the vertex shaders' entry point (see shader_load in nvn_mtl.m)
+int nvn_pso_prebuild(long *lines, uint64_t *compiled, uint64_t *written);   // 出包末尾预建开局管线（nvn_mtl.m）：0 建完 / 1 失败 / 2 本进程图形层已起过
 void nvn_be_set_origin_lower_left(int on);
 void nvn_be_set_present_lower_left(int on);   // the presented window's origin at WindowInitialize (hle_nvn.c win_t.present_ll): 1 = its image is stored bottom-up, flipped at present   // NVN window origin: 1 = lower left (GL, NVN's default), 0 = upper left (D3D / Metal); see nvn_mtl.m
 void bf_want_note(const char *key);

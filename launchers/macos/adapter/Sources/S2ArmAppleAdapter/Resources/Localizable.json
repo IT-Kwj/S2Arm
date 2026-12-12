@@ -7152,6 +7152,10 @@
   "en": "This folder already has other files. S2Arm only reads and writes the files and subfolders it creates, and never changes or deletes them; if you move the library later, they move with it. Use this folder anyway? Otherwise choose an empty folder."
  },
  {
+  "source": "资源传输中断（{0}）：{1} 太大，这次无法无线传输。请用数据线把 iPhone 连到 Mac，解锁后重新装到 iPhone。已传部分核对一致后会续传。",
+  "en": "Resource transfer interrupted ({0}): {1} is too large for this wireless transfer. Connect the iPhone to the Mac with a data cable, unlock it, and retry the installation. The transfer will resume if the part already copied matches."
+ },
+ {
   "source": "资源传输中断（{0}）：{1} 没传完，重新装到 iPhone 会接着已传的部分续传",
   "en": "Resource transfer interrupted ({0}): {1} was not fully copied. Installing to the iPhone again resumes from what was already copied."
  },
@@ -8318,6 +8322,10 @@
  {
   "source": "spaceOverride 仅支持 Mac 打包（build）与打 iPhone 包（ipa）任务的布尔值。",
   "en": "spaceOverride only accepts a boolean for Mac build (build) and iPhone package (ipa) tasks."
+ },
+ {
+  "source": "withoutShaders 仅支持 Mac 打包（build）与打 iPhone 包（ipa）任务的布尔值。",
+  "en": "withoutShaders only accepts a boolean for Mac build (build) and iPhone package (ipa) tasks."
  },
  {
   "source": "followUp 仅支持打 iPhone 包（ipa）任务的布尔值。",

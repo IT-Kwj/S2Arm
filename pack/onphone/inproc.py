@@ -117,13 +117,28 @@ def run_py(script, args, *, stdout=None, stderr=None, env=None, cwd=None):
         return rc, cap.getvalue()
 
 
+_SELF = []
+
+
+def _self():
+    """本进程已载入符号的句柄（dlopen(NULL)）；拿不到 → None，之后取符号是 AttributeError，各调用处原有的 except 照样接住。
+    Windows 上 ctypes.CDLL 必须给库名，CDLL(None) 抛 TypeError（不是 OSError）：12-11 电脑出 iOS 包在组装预编壳时 embed.py 进程内跑、
+    peak() 进出各调一次，TypeError 直接抛穿，整单「预编壳组装失败」"""
+    if not _SELF:
+        try:
+            _SELF.append(ctypes.CDLL(None))
+        except (OSError, TypeError):
+            _SELF.append(None)
+    return _SELF[0]
+
+
 _MARK = []
 
 
 def mark(name):
     if not _MARK:
         try:
-            _MARK.append(getattr(ctypes.CDLL(None), "s2a_onphone_probe_mark"))
+            _MARK.append(getattr(_self(), "s2a_onphone_probe_mark"))
             _MARK[0].argtypes = [ctypes.c_char_p]
         except (OSError, AttributeError):
             _MARK.append(None)
@@ -147,7 +162,7 @@ def _ri(i):
     """rusage_info_v4 第 i 个 u64（9 = phys_footprint、35 = interval_max_phys_footprint）→ MB；拿不到 → None"""
     try:
         buf = (ctypes.c_uint64 * 40)()
-        if ctypes.CDLL(None).proc_pid_rusage(os.getpid(), 4, ctypes.byref(buf)) != 0:
+        if _self().proc_pid_rusage(os.getpid(), 4, ctypes.byref(buf)) != 0:
             return None
         return buf[i] >> 20
     except (OSError, AttributeError):
@@ -164,7 +179,7 @@ def peak(name):
     _PEAK_DEPTH.n = 1
     try:
         try:
-            ctypes.CDLL(None).proc_reset_footprint_interval(os.getpid())
+            _self().proc_reset_footprint_interval(os.getpid())
         except (OSError, AttributeError):
             pass
         a = _ri(9)
@@ -180,7 +195,7 @@ def footprint_mb():
     """本进程 phys_footprint（MB，iOS 按它记 App 的内存账、超了就杀）：proc_pid_rusage(RUSAGE_INFO_V4) 的 ri_phys_footprint；拿不到（非 Apple 平台）→ None"""
     try:
         buf = (ctypes.c_uint64 * 64)()
-        if ctypes.CDLL(None).proc_pid_rusage(os.getpid(), 4, ctypes.byref(buf)) != 0:
+        if _self().proc_pid_rusage(os.getpid(), 4, ctypes.byref(buf)) != 0:
             return None
         return buf[9] >> 20   # rusage_info_v4：uuid 16 字节（2 个 u64）后依次 user / system / pkg_idle / interrupt / pageins / wired / resident / phys_footprint
     except (OSError, AttributeError):
@@ -194,7 +209,7 @@ class _MallocStats(ctypes.Structure):
 def _malloc_relief():
     """Apple malloc：把各区里已释放、还留着备用的页还给系统（malloc_zone_pressure_relief，iOS 收到内存警告时系统也调它）→ (还了多少 MB, 此刻在用 MB)；非 Apple → (None, None)"""
     try:
-        libc = ctypes.CDLL(None)
+        libc = _self()
         libc.malloc_zone_pressure_relief.restype = ctypes.c_size_t
         libc.malloc_zone_pressure_relief.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
         rel = libc.malloc_zone_pressure_relief(None, 0)

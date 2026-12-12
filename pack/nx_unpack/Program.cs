@@ -7,6 +7,7 @@
 //   里面的 .ncz（nsz / xcz 的压缩 NCA）由 Ncz.cs 还原成原 NCA 再交 LibHac。
 // --nacp-only：只写 ctl/control.nacp、icon.jpg、unpack.tsv（给已有产物根补元数据，不重解资源）。
 // --exefs-only：只写 exefs/ 与 unpack.tsv 就返回（普查判图形接口 / 位宽用，不解资源）。
+// --html-only：只写 html/（离线网页 HtmlDocument 内容，游戏开离线网页小程序时读），给已有产物根补上，不动别的。
 // --program-index=<n>：多程序合集（一个应用里多支程序，程序号末位 = 序号）解第 n 支：本体 / 更新清单里的 Program、Control 按内容自己的序号挑（ProgramPick.cs），
 //   unpack.tsv 的 title_id 写这支程序的程序号（应用号 + n），多程序合集另写 programs（支数）/ program_index 两行；DLC 仍按应用号认。缺省 0。
 // --romfs-image <清单> <输出镜像>：不要密钥，按清单建标准 RomFS 镜像（RomfsImageList.cs；Switch 2 镜像形态用）。
@@ -369,12 +370,12 @@ static partial class P {
         }
         if (a.Length >= 3 && a[1] == "--inspect") return Inspect(a);
         if (a.Length < 3) {
-            Console.Error.WriteLine("用法：nx_unpack <prod.keys> <输出目录> [--nacp-only | --aoc-only | --exefs-only] [--aoc-index] [--title-id=<16 hex>] [--program-index=<0..15>] [--title-keys=<title.keys>] [--base-only] <xci/nsp…>");
+            Console.Error.WriteLine("用法：nx_unpack <prod.keys> <输出目录> [--nacp-only | --aoc-only | --exefs-only | --html-only] [--aoc-index] [--title-id=<16 hex>] [--program-index=<0..15>] [--title-keys=<title.keys>] [--base-only] <xci/nsp…>");
             Console.Error.WriteLine("测试专用：nx_unpack --test-romfs-publish <尚不存在的测试目录>");
             return 2;
         }
         var t0 = DateTime.UtcNow;
-        Ks = ExternalKeyReader.ReadKeyFile(a[0]); string D = a[1]; OutDir = D; bool nacpOnly = false, aocOnly = false, aocIndex = false, exefsOnly = false;
+        Ks = ExternalKeyReader.ReadKeyFile(a[0]); string D = a[1]; OutDir = D; bool nacpOnly = false, aocOnly = false, aocIndex = false, exefsOnly = false, htmlOnly = false;
         // 单测注入（tests/nx_unpack_fail_test.sh，#792）：Windows 目录改名被拦的原样异常（IOException + E_ACCESSDENIED），被拒路径在输出目录里 / 外
         if (Environment.GetEnvironmentVariable("S2A_NXUNPACK_TEST_THROW") is "denied-out" or "denied-src")
             throw new IOException($"Access to the path '{(Environment.GetEnvironmentVariable("S2A_NXUNPACK_TEST_THROW") == "denied-out" ? Path.Combine(D, "build", "extract", ".romfs-extract-40b3") : Path.Combine(Path.GetTempPath(), "src.xci"))}' is denied.", unchecked((int)0x80070005));
@@ -387,6 +388,7 @@ static partial class P {
             else if (a[i] == "--exefs-only") exefsOnly = true;
             else if (a[i] == "--base-only") baseOnly = true;
             else if (a[i] == "--aoc-only") aocOnly = true;
+            else if (a[i] == "--html-only") htmlOnly = true;
             else if (a[i].StartsWith("--title-keys=", StringComparison.Ordinal)) titleKeys = a[i].Substring(13);
             // 多程序合集（ProgramPick.cs）：解同一应用里第几支程序（Program / Control 按内容自己的序号挑），缺省 0
             else if (a[i].StartsWith("--program-index=", StringComparison.Ordinal)) {
@@ -400,7 +402,7 @@ static partial class P {
                 selectedTitle = title;
             } else srcs.Add(a[i]);
         }
-        if (!nacpOnly && !aocOnly && File.Exists(Path.Combine(D, "exefs", "main"))) { Console.Error.WriteLine($"🔴 {D}/exefs 已有内容；要重解先自己挪走（不覆盖）"); return 1; }
+        if (!nacpOnly && !aocOnly && !htmlOnly && File.Exists(Path.Combine(D, "exefs", "main"))) { Console.Error.WriteLine($"🔴 {D}/exefs 已有内容；要重解先自己挪走（不覆盖）"); return 1; }
         NczCore.TempDir = Path.GetDirectoryName(Path.GetFullPath(D.TrimEnd('/')));
         LoadTitleKeys(a[0], titleKeys);
         // 源文件坏（0 字节 / 分区表打不开）：只跳过这一个文件并点名，其余照常；本体 / 更新缺了，下面「不在给的文件里」照样报红并附上这些坏文件
@@ -483,6 +485,8 @@ static partial class P {
             return 0;
         }
 
+        // --html-only：只给已有产物根补离线网页（html/），不动别的
+        if (htmlOnly) { Directory.CreateDirectory(D); ExtractHtml(); return 0; }
         // ---- 控制数据：名称、显示版本、图标 ----
         Directory.CreateDirectory(D); string name = "", nameZh = "", dver = "";
         if (!aocOnly && ctrlId != null && Where.ContainsKey(ctrlId)) {
@@ -493,6 +497,33 @@ static partial class P {
             foreach (string lang in IconLangs) { byte[] ic = ReadAll(cfs, $"/icon_{lang}.dat"); if (ic != null) { File.WriteAllBytes(Path.Combine(D, "icon.jpg"), ic); break; } }
         }
 
+        // ---- 离线网页（HtmlDocument 内容）：游戏开「离线网页」小程序（说明书 / 操作说明 / 部分游戏的内嵌菜单）时读它，解成 <输出目录>/html/ 散文件。
+        //   更新带了同类内容就叠在本体上（同资源分区）；这份内容缺失或解不开只打黄跳过：不影响启动，真开页面时宿主按「页面不在」报具名原因
+        void ExtractHtml() {
+        string htmlBase = Cid(app, ContentType.HtmlDocument), htmlPat = pat == null ? null : Cid(pat, ContentType.HtmlDocument);
+        if (htmlBase != null || htmlPat != null) {
+            string hb = htmlBase != null && Where.ContainsKey(htmlBase) ? htmlBase : null, hp = htmlPat != null && Where.ContainsKey(htmlPat) ? htmlPat : null;
+            Stage = $"离线网页（内容 {(hb ?? hp ?? htmlBase ?? htmlPat)[..8]}）";
+            try {
+                if (hb == null && hp == null) throw new IOException("内容不在给的文件里");
+                // 更新里的这份是增量段（BKTR）才叠本体；是完整段就单用它
+                bool delta = hp != null && hb != null && IsPatchData(new Nca(Ks, Where[hp]()));
+                Func<IStorage> hopen = () => delta ? new Nca(Ks, Where[hb]()).OpenStorageWithPatch(new Nca(Ks, Where[hp]()), NcaSectionType.Data, IntegrityCheckLevel.ErrorOnInvalid)
+                    : new Nca(Ks, Where[hp ?? hb]()).OpenStorage(NcaSectionType.Data, IntegrityCheckLevel.ErrorOnInvalid);
+                var hitems = new List<Item>(); var hfs = new RomFsFileSystem(hopen()); string hdst = Path.Combine(D, "html");
+                Walk(hfs, "/", "html", hdst, hopen, hitems);
+                foreach (Item it in hitems) {
+                    Directory.CreateDirectory(Path.GetDirectoryName(it.Dst));
+                    using var f = new UniqueRef<IFile>(); hfs.OpenFile(ref f.Ref, it.Path.ToU8Span(), OpenMode.Read).ThrowIfFailure();
+                    using var o = File.Create(it.Dst); byte[] buf = new byte[1 << 20];
+                    for (long p = 0; p < it.Size;) { f.Get.Read(out long got, p, buf.AsSpan(0, (int)Math.Min(buf.Length, it.Size - p)), ReadOption.None).ThrowIfFailure(); if (got <= 0) throw new IOException($"读不出 {it.Rel} @{p}"); o.Write(buf, 0, (int)got); p += got; }
+                }
+                Console.WriteLine($"离线网页：{hitems.Count} 个文件 {hitems.Sum(i => i.Size) >> 10} KB → html/");
+            } catch (Exception e) when (e is not LibHac.Common.Keys.MissingKeyException) {
+                Console.WriteLine($"🟡 离线网页（HtmlDocument）解不开（{e.GetType().Name}：{e.Message.Split('\n')[0]}），跳过；游戏开离线网页时会报页面不在");
+            }
+        }
+        }
         if (nacpOnly || aocOnly) {
             if (nacpOnly && !File.Exists(Path.Combine(D, "ctl", "control.nacp"))) { Console.Error.WriteLine("🔴 清单里没有控制分区（或不在给的文件里）"); return 1; }
             // 版本核对：元数据必须和输出目录里已有的 exefs 同一版本——比 main 模块的构建号（NSO 头 0x40 起 16 字节）
@@ -635,6 +666,7 @@ static partial class P {
             Console.WriteLine($"🟢 追加内容：程序号 {tid:x16}；清单里 {dlc.Count} 个，解出 {aocIdx.Count} 个（{items.Sum(i => i.Size) >> 20} MB）{string.Concat(aocRows.Select(r => "；" + r.Split('\t')[1]))}；{(DateTime.UtcNow - t0).TotalSeconds:F0} 秒");
             return 0;
         }
+        ExtractHtml();
         if (aocIndex) File.WriteAllText(Path.Combine(D, "aoc.tsv"), "idx\ttitle_id\tversion\tfiles\tbytes\n" + string.Concat(aocRows.Select(r => r + "\n")));
         WriteResourceManifest(Path.Combine(D, "unpack.tsv"), $"title_id\t{pid:x16}\nname\t{name}\nname_zh\t{nameZh}\ndisplay_version\t{dver}\n{vers}{multi}builds\t{string.Join(' ', builds)}\naoc\t{string.Join(',', aocIdx)}\n", romfsResult);
         int nromfs = romfsResult?.Files ?? items.Count(i => i.Rel.StartsWith("romfs/"));
@@ -790,6 +822,7 @@ static partial class P {
         value = v; return true;
     }
     static int HexVal(char c) => c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+    static bool IsPatchData(Nca n) => n.GetFsHeader(Nca.GetSectionIndexFromType(NcaSectionType.Data, n.Header.ContentType)).IsPatchSection();
     static byte[] ReadAll(IFileSystem fs, string path) {
         using var f = new UniqueRef<IFile>(); if (fs.OpenFile(ref f.Ref, path.ToU8Span(), OpenMode.Read).IsFailure()) return null;
         f.Get.GetSize(out long n).ThrowIfFailure(); byte[] v = new byte[n]; f.Get.Read(out _, 0, v, ReadOption.None).ThrowIfFailure(); return v;

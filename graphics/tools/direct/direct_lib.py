@@ -721,7 +721,7 @@ class Lib:
         if src != 0: say(f'🟡 直连库开工前的空间复核没跑成（pack/jobs/space_rule.py 退 {src}），照常开编；真写满时会按盘满停')
         try:
             rmtree(W + '/pkg')
-            for n in ('pkg', 'split', 's2x'): copy_tree(X + '/' + n, W + '/' + n)
+            for n in ('pkg', 'split', 's2x'): link_tree(X + '/' + n, W + '/' + n)
             for n in ('split.log', 's2x.log'): copy_file(X + '/' + n, W + '/' + n)
         except OSError as e: red(f'抽取结果克隆进工作目录失败（{X} → {W}）', text=str(e))
         # 抽取的表写临时目录，不盖配置档：着色器表用抽取的；答案表 = 配置档 + 抽取里配置档没有的键；配对表 = 两边并集。配置档里有、本次抽不到的行只报 🟡 计数
@@ -1013,6 +1013,22 @@ def copy_tree(a, b):
     elif not WIN: cmd = ['cp', '-R', a, b]
     else: shutil.copytree(a, b, dirs_exist_ok=True); return
     if subprocess.run(cmd).returncode != 0: raise OSError(f'{" ".join(cmd)} 失败')
+
+
+def link_tree(a, b):
+    """抽取结果（只读输入：之后只新增文件、不改已有的）进工作目录：能克隆就克隆（同 copy_tree）；没有克隆的盘（Windows NTFS、Linux ext4）
+    逐文件建硬链接，不实拷。12-11 Windows 出 iOS 包实测：抽取的包在 extract/ → work.stage/pkg → work.stage/merged/pkg 实拷三份，
+    一款 9.9 万键的游戏约 12 GB 白占。建不了硬链接（跨卷、FAT 类卷）的那个文件照旧实拷"""
+    if CLONE or sys.platform == 'darwin': copy_tree(a, b); return
+    for top, dirs, names in os.walk(a):
+        d = os.path.join(b, os.path.relpath(top, a)); os.makedirs(d, exist_ok=True)
+        for n in names: link_file(os.path.join(top, n), os.path.join(d, n))
+
+
+def link_file(s, d):
+    """单个只读输入文件：硬链接，建不了就实拷（不改源的属性：同一份数据）"""
+    try: os.link(s, d)
+    except OSError: shutil.copyfile(s, d)
 
 
 def copy_soft(a, b):   # 拷不成只记一句、照常往下（原先这几处 cp 不查退出码，行为不变）

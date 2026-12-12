@@ -5,7 +5,7 @@ import importlib.util, pathlib, subprocess, sys, unittest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('compat_list', ROOT / 'tools/compat_list.py')
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
-H = '程序号\t平台\t机型\t系统\tApp版本\t日期\t平均帧率\t判据\n'
+H = '程序号\t平台\t机型\t系统\tApp版本\t日期\t帧率\t判据\n'
 
 
 class T(unittest.TestCase):

@@ -148,6 +148,8 @@ public class MainActivity extends Activity
     private SystemPowerSampler powerSampler;   // #48 A5：应用内电池净放电读数（仅游戏局）
     private PowerStateSampler powerState;      // #48 P8：热状态 / 省电模式进共用降档接缝（仅游戏局）
     private android.window.OnBackInvokedCallback gameBackCallback;
+    private final BackExitGuard backExitGuard = new BackExitGuard();
+    private android.widget.Toast backExitToast;
     /** #48 A3+A4：直连刷新率投票 + 省电档限帧；只有 :game 会话（gameMode）才起轮询。 */
     private SystemTuning systemTuning;
 
@@ -714,6 +716,10 @@ public class MainActivity extends Activity
             if (rc != 0) throw new IllegalStateException("game launch rejected: " + rc);
             Log.i("S2Arm", "Game startup accepted: " + frozen.titleId + " session " + frozen.sessionId
                 + " consoleMode " + frozen.consoleMode.value);
+            // 逐驱动审计：已知坏驱动只在日志里点名，不阻断开局（同 Peanuts KnownDrivers 的口径）。
+            String badDriver = GpuDriverImport.knownBadSelected(this);
+            if (badDriver != null)
+                Log.w("S2Arm", "[auto] known-bad driver selected: " + badDriver + " (rendering may be broken)");
             if (gameSession.bootTiming != null && gameSession.bootTiming.readyNanos != 0)
                 Log.d("S2ArmBootTiming", "phase=ready_to_accepted ns="
                     + (System.nanoTime() - gameSession.bootTiming.readyNanos));
@@ -900,6 +906,8 @@ public class MainActivity extends Activity
     }
     @Override protected void onPause() {
         resumed = false;
+        backExitGuard.reset();
+        if (backExitToast != null) { backExitToast.cancel(); backExitToast = null; }
         markSession(false);
         if (gameAudioFocus != null) gameAudioFocus.pause();
         if (legacyTextInput != null) legacyTextInput.pause();
@@ -1373,6 +1381,15 @@ public class MainActivity extends Activity
     //   对话框（金手指、触屏菜单、报修）有自己的窗口，返回先落在对话框上，不会到这里
     private void onGameBack() {
         if (touchPad != null && touchPad.editing()) { endTouchEdit(); loadTouchLayout(); return; }
+        if (gameStopping) return;
+        if (!backExitGuard.onBack(android.os.SystemClock.elapsedRealtime())) {
+            if (backExitToast != null) backExitToast.cancel();
+            backExitToast = android.widget.Toast.makeText(
+                this, R.string.game_back_confirm, android.widget.Toast.LENGTH_SHORT);
+            backExitToast.show();
+            return;
+        }
+        if (backExitToast != null) { backExitToast.cancel(); backExitToast = null; }
         stopGame("back requested", true);
     }
 
@@ -1895,6 +1912,9 @@ public class MainActivity extends Activity
         return (source & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
             || (source & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK;
     }
+    // 只收手柄 / 摇杆来源的键（其余照交系统，系统返回走上面登记的 OnBackInvokedCallback / onBackPressed）：手柄的 BACK 键是一颗游戏按键，
+    //   按 BackExitGuard.padBackBit 映射成 B 或吞掉，不是导航返回，lint 的 GestureBackNavigation 在这里不适用
+    @android.annotation.SuppressLint("GestureBackNavigation")
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
         if (!controller(event.getSource()) || !resumed) return super.dispatchKeyEvent(event);
         int bit;
@@ -1917,6 +1937,13 @@ public class MainActivity extends Activity
             case KeyEvent.KEYCODE_DPAD_UP: bit = 13; break;
             case KeyEvent.KEYCODE_DPAD_RIGHT: bit = 14; break;
             case KeyEvent.KEYCODE_DPAD_DOWN: bit = 15; break;
+            case KeyEvent.KEYCODE_BACK: {   // 手柄的返回键不走「再按一次退出」（BackExitGuard.padBackBit）
+                InputDevice pad = event.getDevice();
+                boolean[] hasB = pad != null ? pad.hasKeys(KeyEvent.KEYCODE_BUTTON_B) : new boolean[] {false};
+                bit = BackExitGuard.padBackBit(hasB.length > 0 && hasB[0]);
+                if (bit < 0) return true;
+                break;
+            }
             default: return super.dispatchKeyEvent(event);
         }
         if (event.getKeyCode() == KeyEvent.KEYCODE_BUTTON_START) watchStartHold(event);

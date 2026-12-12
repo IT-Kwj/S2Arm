@@ -46,6 +46,8 @@
 "cheats.unnamed" = "未命名";
 "cheats.mac.settings" = "遊戲設定";
 "cheats.mac.empty" = "此遊戲沒有金手指項目";
+"mouse.capture.hint.title" = "滑鼠已鎖定";
+"mouse.capture.hint.body" = "移動滑鼠用來轉動視角，按 Esc 釋放。不想鎖定：鍵位設定 → 滑鼠 → 移動滑鼠時，選「不起作用」（只改這一款）。";
 "cheats.mac.readError" = "讀不到金手指";
 "common.cancel" = "取消";
 "common.delete" = "刪除";
@@ -823,8 +825,8 @@
 "initFail.reason.generic" = "啟動過程中出了問題。";
 "initFail.reason.files" = "遊戲檔案缺失，請重新匯入：在電腦上的 S2Arm 裡對這款遊戲再點一次「推到 iPhone」。";
 "initFail.reason.files.tv" = "遊戲檔案缺失，請重新匯入：在電腦上的 S2Arm 裡對這款遊戲再點一次「裝到 Apple TV」。";
-"initFail.reason.shaders" = "這台裝置的圖形晶片跑不了 S2Arm（需要 A13 / M1 或更新的晶片）：換一台更新的 iPhone / iPad 再試。";
-"initFail.reason.shaders.tv" = "這台裝置的圖形晶片跑不了 S2Arm（需要 A13 / M1 或更新的晶片）：換一台更新的裝置再試。";
+"initFail.reason.shaders" = "這台裝置的圖形晶片跑不了 S2Arm（需要 A14 / M1 或更新的晶片）：換一台更新的 iPhone / iPad 再試。";
+"initFail.reason.shaders.tv" = "這台裝置的圖形晶片跑不了 S2Arm（需要 A14 / M1 或更新的晶片）：換一台更新的裝置再試。";
 "initFail.reason.heap" = "這款需要更多記憶體，已經記下，再點一次開始就能進入。";
 "initFail.reason.exec" = "系統不允許執行這款遊戲的程式碼：這款遊戲程式的簽名不被系統認可。請在電腦上的 S2Arm 對這款遊戲點「推到 iPhone」重新安裝後再打開。";
 "initFail.reason.exec.tv" = "系統不允許執行這款遊戲的程式碼：這款遊戲程式的簽名不被系統認可。請在電腦上的 S2Arm 對這款遊戲點「裝到 Apple TV」重新安裝後再打開。";
@@ -852,6 +854,7 @@
 "onphonePack.stage.package" = "程式包";
 "onphonePack.stage.sign" = "簽名";
 "onphonePack.stage.install" = "裝進遊戲庫";
+"onphonePack.stage.prebuild" = "預建開局管線";
 "onphonePack.stage.all" = "全部步驟";
 "onphonePack.stageOf" = "第 %d 段 / 共 %d 段：%@";
 "onphonePack.status.done" = "已完成";

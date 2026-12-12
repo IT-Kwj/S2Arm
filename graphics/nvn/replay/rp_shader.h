@@ -46,6 +46,9 @@ struct rp_prog {
     uint32_t attr_mask;                                       // 顶点着色器实际读的属性位
     uint32_t color_out_mask;                                  // 片元着色器写了哪些输出分量：每个颜色目标 4 位（RGBA）。没有片元阶段 / 不知道 = 全 1
     const uint8_t *c1[RP_PROG_STAGES]; uint32_t c1_len[RP_PROG_STAGES]; uint8_t c1_ok;   // NVN_RB_C1：着色器自带的常量段，整段（位 i = 阶段 i 有；长度至少 0x100，
+    // 回放线程专用 C1 落位（零表）：0 未落 / 1 已落 slab / 2 永久回退；epoch 防会话收尾 / 结构体拷贝后读旧句柄；sig = 首尾签名。
+    uint64_t c1_epoch; uint8_t c1_state[RP_PROG_STAGES]; nvn_gpu_buf c1_buf[RP_PROG_STAGES]; uint64_t c1_off[RP_PROG_STAGES]; uint64_t c1_sig[RP_PROG_STAGES];
+    const void *c1_src[RP_PROG_STAGES];   // 落位时的源指针：结构体拷贝后换同长、同首尾签名的另一块缓冲也必须失配
                                                               //   着色器按 vec4 下标可读到整段末尾——八方旅人调色 LUT 读到 2304 字节；iOS nvn_mtl.m c1_store 同样整段，专用缓冲 64 KB）
                                                               //   存储至少有 c1_len 向上补齐到 16 字节那么长（补齐部分为 0），绑定按补齐后的长度
     uint32_t spill_bytes;                                     // 计算：共享内存溢出缓冲每个线程组的字节数（NVN_RB_SPILL 项）；0 = 没有
@@ -69,7 +72,10 @@ struct rp_prog {
     const struct rp_cold_proof *cold;
     const struct rp_vac *vac;                                 // 顶点存储拆分（编译结果 vertexCompute）：这笔绘制之前派发的计算版；NULL = 没有。来源持有，随程序释放
     uint64_t read_mask[RP_PROG_STAGES][2];                    // 位 i = 布局项 i 参与「计算写之后逐项找读」的扫描：有读访问位或常量缓冲项
-    uint8_t read_mask_ready;                                  // 1 = 上面这份位图已按最终布局算好
+    uint8_t read_mask_ready;                                  // 1 = 位图与存储访问事实已按最终布局算好
+    uint16_t sbo_ssbo_mask[RP_PROG_STAGES], sbo_ssbo_prew[RP_PROG_STAGES];
+    uint8_t sbo_ssbo_stages, sbo_wany, shader_writes;
+    uint8_t sbo_ordered;                                      // 每阶段的有效 SSBO 槽严格升序，可按位图保留登记顺序
 };
 // 按最终布局算 read_mask（程序发布后布局不再变；注册 / 编译完成时调一次）。
 void rp_prog_read_mask_update(struct rp_prog *p) __attribute__((weak));   // 宿主链接替身可不链 rp_draw.c

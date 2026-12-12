@@ -97,7 +97,7 @@ done
 echo 'PASS GS topology replay (2 recording modes, 0 VUID/SYNC)'
 
 log="$out/no-cap.log"
-if ! env -u S2A_CAPPROBE_RESULT timeout 60 "$out/test" "$out/shaders" --no-cap > "$log" 2>&1 ||
+if ! env -u S2A_CAPPROBE_RESULT S2A_VK_TEST_HIDE_GS=1 timeout 60 "$out/test" "$out/shaders" --no-cap > "$log" 2>&1 ||
    ! valid_log "$log" || ! grep -q '^PASS no GS capability:' "$log"; then cat "$log"; exit 1; fi
 grep '^PASS no GS capability:' "$log"
 

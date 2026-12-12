@@ -14,6 +14,8 @@ import sys
 import xml.etree.ElementTree as ET
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import harness_deps  # noqa: E402  不给依赖 / 输出目录时离线现编、建临时目录（graphics/vulkan/harness_deps.py）
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '..', 'tools'))
+import dotnet_timeout  # noqa: E402  # dotnet build-class time limits start once the same-tree C# lock is held
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--dotnet', type=Path)
@@ -63,7 +65,7 @@ ET.ElementTree(project).write(producer, encoding='unicode')
 
 def run(command, log, env=None):
     with (out / log).open('w') as stream:
-        result = subprocess.run([str(arg) for arg in command], stdout=stream, stderr=subprocess.STDOUT, timeout=150, env=env)
+        result = subprocess.run([str(arg) for arg in command], stdout=stream, stderr=subprocess.STDOUT, **dotnet_timeout.kw(command, 150, env))
     if result.returncode:
         print((out / log).read_text())
         raise SystemExit(result.returncode)

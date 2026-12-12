@@ -138,6 +138,31 @@ open(neg2, 'w', encoding='utf-8').write(src_txt.replace(o2, "d = os.pread(f.file
 rc, pk, tail = peak_mb(neg2, 1, nopread=True)
 check(rc != 0 and 'pread' in tail, f'负对照（os.pread 版）在没有 os.pread 的 Python 上失败、报 pread（实得 退出 {rc}；{tail[-120:]}）')
 print('【负对照结束】', flush=True)
+# 没有块克隆的盘（Windows NTFS、Linux ext4）：抽取的包进工作目录建硬链接、不实拷（12-11 Windows 出 iOS 包一款多占约 12 GB）。
+#   本机按非 Apple 平台走一遍：merge_extract.clone 与 direct_lib.link_tree 出来的文件和源同一 inode（期望按「硬链接 = 同 inode、链接数 +1」手写）；
+#   之后在目标目录新增文件不影响源目录
+import importlib.util, types
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); return m
+lt = tempfile.mkdtemp(prefix='t_merge_link_'); atexit.register(shutil.rmtree, lt, True)
+src = os.path.join(lt, 'src'); os.makedirs(os.path.join(src, 'sub')); open(os.path.join(src, 'vs.bin'), 'wb').write(b'x' * 4096); open(os.path.join(src, 'sub', 'ps.bin'), 'wb').write(b'y' * 100)
+me = load('merge_extract_under_test', TOOL)
+real = sys.platform
+try:
+    me.sys.platform = 'linux'
+    me.clone(os.path.join(src, 'vs.bin'), os.path.join(lt, 'vs_clone.bin'))
+finally:
+    me.sys.platform = real
+a, b = os.stat(os.path.join(src, 'vs.bin')), os.stat(os.path.join(lt, 'vs_clone.bin'))
+check(a.st_ino == b.st_ino and a.st_nlink == 2, f'merge_extract.clone 在非 Apple 平台建硬链接（同 inode、链接数 2；实得 inode 同 {a.st_ino == b.st_ino}、链接数 {a.st_nlink}）')
+dl = load('direct_lib_under_test', os.path.join(HERE, '..', 'direct_lib.py'))
+fake = types.SimpleNamespace(**{k: getattr(sys, k) for k in dir(sys) if not k.startswith('__')}); fake.platform = 'linux'
+dl.sys = fake; dl.CLONE = None
+dst = os.path.join(lt, 'dst'); dl.link_tree(src, dst)
+pairs = [(os.path.join(src, 'vs.bin'), os.path.join(dst, 'vs.bin')), (os.path.join(src, 'sub', 'ps.bin'), os.path.join(dst, 'sub', 'ps.bin'))]
+check(all(os.stat(x).st_ino == os.stat(y).st_ino for x, y in pairs), 'direct_lib.link_tree 在非 Apple 平台逐文件硬链接（含子目录，2 个文件都同 inode）')
+open(os.path.join(dst, 'vs_s2a.bin'), 'wb').write(b'new')
+check(sorted(os.listdir(src)) == ['sub', 'vs.bin'], f'目标目录新增文件不进源目录（源目录实得 {sorted(os.listdir(src))}）')
 n_checks = sum(1 for l in open(__file__, encoding='utf-8') if l.lstrip().startswith('check('))
 print(f'{"失败" if fails else "通过"}：{n_checks - len(fails)} / {n_checks} 项')
 sys.exit(1 if fails else 0)

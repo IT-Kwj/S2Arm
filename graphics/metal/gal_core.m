@@ -1774,8 +1774,12 @@ static void ca_trim(uint64_t done, int pick) {
         if (b <= CA_CB_BYTES) continue;   // 空的 / 只剩一个命令缓冲的量：放了也省不下多少
         id a = ca_new(), p = ca_new();
         if (!a || !p) return;   // 建不出来就留着旧的（下次再试）
+        // 先补记它上次被挑中之后长出来的量（ca_note 只在挑中时记、记的是挑中那一刻，这一帧编码长出的要等下次挑中才进账）：
+        //   只被挑中过一次就闲置的分配器，账上一直是挑中前的量（常为 0），换掉时账面减不掉它真占的。12-11 单测 t_nobreak ⑦ 在 GPU 慢的机器偶发
+        //   「放掉 7 组 57770776 B、账面增减 0」：哪个分配器被挑中几次取决于 GPU 完成时机。补记算正常记账，不算放掉这一动作
+        ca_note(i);
         g_galloc[i] = a; g_palloc[i] = p; g_xalloc[i] = nil; g_ca_hw[i] = 0;
-        g_ca_trim_noted += ca_note(i);   // 账面按新分配器（0）销掉这组记过的量
+        g_ca_trim_noted += ca_note(i);   // 账面按新分配器（0）销掉这组的全部实占
         g_ca_trim_n++; g_ca_trim_bytes += b; g_galloc_used[i] = g_gp_frame;
     }
 }

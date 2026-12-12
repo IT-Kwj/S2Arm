@@ -68,6 +68,7 @@ def is_direct(rel): return bool(IMG.fullmatch(rel))   # 资源包里哪些文件
 #   CoreDeviceService 内存（#641 实测 12.2 GiB 的资源包：服务涨到约 20 GB、整机换页 10 GB 并卡死，下一次流式写在 0 字节就失败）。
 #   批次 tar（≤1 GB）照旧可以退回
 DC_FALLBACK_MAX = 2 << 30
+USB_MISSING = "USB 看不到手机（没插数据线，或手机只在无线连接上）"
 DENIED = "Permission denied"   # afc 打开写被拒的原文（s2a-devpush「打不开 <远端>：afc error: Permission denied」）
 REINSTALL_STEP = "先试这两步：①在 iPhone 上打开一次 S2Arm，等游戏库界面出来；②回电脑对这款游戏再点一次「装到 iPhone」，会接着已传的部分继续，不用从头来。还是写不进，就要删掉 iPhone 上的 S2Arm App 再重装：先在游戏菜单「存档管理」里导出存档，存到 S2Arm 文件夹以外（比如 iCloud 云盘）；再在 iPhone 桌面长按 S2Arm，删除 App；然后在电脑上的 S2Arm 里对这款游戏再点一次「装到 iPhone」；装好后在「存档管理」里导回存档。电脑上的游戏和 S2Arm 都不用删。"   # 机上目录 App 写不进时唯一走得通的下一步（同失败码 ios_install_dir_unwritable）
 
@@ -81,7 +82,7 @@ def push_reason(text):
     USB 看不到手机 / 手机锁屏 / 连接断了；认不出就空串（照原文报）。按 s2a-devpush 与 devicectl 的报错特征认，不看英文全文"""
     t = str(text or "")
     if nospace(t): return "手机空间写满了"
-    if "找不到设备" in t or "No device" in t or "usbmuxd" in t.lower() and "connect" in t.lower(): return "USB 看不到手机（没插数据线，或手机只在无线连接上）"
+    if "找不到设备" in t or "No device" in t or "usbmuxd" in t.lower() and "connect" in t.lower(): return USB_MISSING
     if DENIED in t: return "手机上这个文件 App 写不进（Permission denied）"
     if "锁屏" in t or "locked" in t.lower() or "passcode" in t.lower(): return "手机锁屏了"
     if "没有任何进展" in t or "socket io failed" in t or "Broken pipe" in t or "Connection reset" in t or "disconnected" in t.lower(): return "和手机的连接断了（数据线松了 / Wi-Fi 断开）"
@@ -136,6 +137,10 @@ NOT_FOUND = "找不到设备"   # s2a-devpush 的原话（pack/devpush/src/main.
 
 class Fail(Exception):
     """推包失败：reason 是给调用方 fin / 启动器看的一句话"""
+
+
+class DevicectlTooLarge(Fail):
+    """文件超过 devicectl 整份拷的内存上限。"""
 
 
 class NoStream(Fail):
@@ -490,8 +495,9 @@ class Devicectl:
         if tv(self.env): return   # Apple TV 没有数据线、没有流式工具，devicectl 是唯一的路：照旧整份推（大镜像改分块推之前不拦，否则装不上）
         mem = avail_mem(); cap = max(int((self.env or os.environ).get("S2A_DC_FALLBACK_MAX") or DC_FALLBACK_MAX), mem // 2)
         if size > cap:
-            raise Fail(f"{why}。{Path(rel).name} 有 {size / 2**30:.1f} GB，本机可用内存 {mem / 2**30:.1f} GB，"
-                       "交给 devicectl 会把整份读进内存、拖垮系统的设备服务（本机内存和磁盘被撑满，同时在推的别的手机也会一起超时），不改走 devicectl") from None
+            raise DevicectlTooLarge(
+                f"{why}。{Path(rel).name} 有 {size / 2**30:.1f} GB，本机可用内存 {mem / 2**30:.1f} GB，"
+                "交给 devicectl 会把整份读进内存、拖垮系统的设备服务（本机内存和磁盘被撑满，同时在推的别的手机也会一起超时），不改走 devicectl") from None
 
     def owner_note(self, rel):
         """写不进时读机上「文件所在目录」与文件本身的属主 / 权限（devicectl device info files --no-recurse --json-output，只列一层）→ 一句非玩家读数。
@@ -952,6 +958,9 @@ def _send(dev, pack, work, say=print, progress=None, stream=()):
             if attempt == 1:
                 say(f"【黄】传 {w[0]} 中断（{str(e)[-200:]}），原地再试一次"); done -= off; continue
             why = push_reason(e)
+            if w[0] == "game.img" and isinstance(e, DevicectlTooLarge) and why == USB_MISSING:
+                say(f"【红】传 {w[0]} 中断（{e}）；机上这份不完整，不会被当成可用")
+                raise Fail(f"资源传输中断（{why}）：{w[0]} 太大，这次无法无线传输。请用数据线把 iPhone 连到 Mac，解锁后重新装到 iPhone。已传部分核对一致后会续传。")
             again = "接着已传的部分续传" if w[0] == "game.img" else "从头重传"
             say(f"【红】传 {w[0]} 中断（{e}）；机上这份不完整，不会被当成可用，重新装机会{again}")
             # 旧形态 romfs.img 没有 IMG 头，续传不了（resume_offset）；就地转 game.img 要原始 romfs（产物根），沿用的旧包一般已没有：说清新版能续传、怎么换。

@@ -268,6 +268,15 @@ static VKAPI_ATTR void VKAPI_CALL fake_draw_count(VkCommandBuffer c, VkBuffer b,
 static VKAPI_ATTR void VKAPI_CALL fake_reset_query_pool(VkDevice d, VkQueryPool qp, uint32_t first, uint32_t count) {
     (void)d; (void)qp; (void)first; (void)count;
 }
+// 同真驱动（vivo Adreno 830 0x80320049 实测）：1.1 实例也给 1.2 核心名 vkCmdDraw*IndirectCount / vkResetQueryPool 地址，且和扩展名不是同一地址。
+//   按规范超出申请版本的核心名不能用（#2952 复审）；给不同的桩，用例据此断言设备层取的是已启用扩展的入口
+static VKAPI_ATTR void VKAPI_CALL fake_draw_count_core(VkCommandBuffer c, VkBuffer b, VkDeviceSize o, VkBuffer cb, VkDeviceSize co, uint32_t m, uint32_t st) {
+    (void)c; (void)b; (void)o; (void)cb; (void)co; (void)m; (void)st;
+}
+static VKAPI_ATTR void VKAPI_CALL fake_reset_query_pool_core(VkDevice d, VkQueryPool qp, uint32_t first, uint32_t count) {
+    (void)d; (void)qp; (void)first; (void)count;
+}
+int cs_is_core_alias_entry(const void *f) { return f == (const void *)fake_draw_count_core || f == (const void *)fake_reset_query_pool_core; }
 static VKAPI_ATTR VkResult VKAPI_CALL fake_fault_info(VkDevice d, VkDeviceFaultCountsEXT *counts, VkDeviceFaultInfoEXT *info) {
     (void)d; (void)counts; (void)info;
     abort(); // No device loss is injected in the feature-negotiation fixture.
@@ -281,6 +290,8 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice d, const c
         return NULL;
     }
     if (!strcmp(name, "vkResetQueryPoolEXT")) return (PFN_vkVoidFunction)fake_reset_query_pool;
+    if (!strcmp(name, "vkCmdDrawIndirectCount") || !strcmp(name, "vkCmdDrawIndexedIndirectCount")) return (PFN_vkVoidFunction)fake_draw_count_core;
+    if (!strcmp(name, "vkResetQueryPool")) return (PFN_vkVoidFunction)fake_reset_query_pool_core;
     return NULL;
 }
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance i, const char *name) {

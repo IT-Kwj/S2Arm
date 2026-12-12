@@ -33,10 +33,15 @@ nx_key = nvn_key.skey   # 第 2 代键（两段易变字段置零，translator/n
 
 
 def clone(s, d):
-    """APFS 克隆（不占空间）：macOS / iOS 用 libc clonefile（进程内；原先起 cp -c，手机出包与 Mac 审计都不许起进程），不支持就普通拷；别的系统直接普通拷"""
+    """APFS 克隆（不占空间）：macOS / iOS 用 libc clonefile（进程内；原先起 cp -c，手机出包与 Mac 审计都不许起进程），不支持就普通拷；
+    别的系统（Windows NTFS、Linux ext4 没有块克隆）建硬链接：包目录里已有的 .bin 之后只读、本工具和 rt_dump_merge 都只新增文件，
+    共用一份数据安全（12-11：原先实拷，Windows 出 iOS 包抽取的包在工作目录多占一整份）；建不了硬链接（跨卷等）才普通拷"""
     if sys.platform in ('darwin', 'ios'):
         import ctypes
         if ctypes.CDLL(None, use_errno=True).clonefile(os.fsencode(s), os.fsencode(d), 0) == 0: return
+    else:
+        try: os.link(s, d); return
+        except OSError: pass
     shutil.copyfile(s, d)
 
 

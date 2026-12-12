@@ -95,8 +95,9 @@ endif
 # Apple TV（S2A_APPLE_OS=tvos，11-15）：电视上没有的 iPhone 界面整文件不编（触屏虚拟手柄与它的设置 / 金手指 / Mod 页、「文件」App 存档导入导出、
 #   外接屏、手机当手柄、外接键盘改键页（含它的两层存取 keyboard_store.m）/ 分配玩家（入口在 vpad.m 齿轮菜单）、触控板 / 鼠标（指针锁定 tvOS 没有）），它们被别处调到的入口由 ios/tv_host.m 给电视版；iOS 不编 tv_host.m
 TVOS_EXCLUDE := ios/vpad.m ios/vpad_settings.m ios/vpad_mods.m ios/vpad_cheats.m ios/vpad_shell.m ios/app_settings.m ios/cpatch_settings.m \
-  ios/touch_config.m ios/save_transfer.m ios/extdisplay.m ios/phone_motion.m ios/keyboard_settings.m ios/keyboard_store.m ios/mouse.m ios/player_assign.m
+  ios/touch_config.m ios/save_transfer.m ios/extdisplay.m ios/phone_motion.m ios/keyboard_settings.m ios/keyboard_store.m ios/mouse.m ios/player_assign.m ios/web_page.m
 IOS_SRCS   += $(HOST_SRCS) $(filter-out $(if $(filter tvos,$(S2A_APPLE_OS)),$(TVOS_EXCLUDE),ios/tv_host.m),$(sort $(wildcard ios/*.m)))
+IOS_LIBS   += $(if $(filter tvos,$(S2A_APPLE_OS)),,-framework WebKit)   # 离线网页小程序的网页视图（ios/web_page.m；tvOS 没有 WebKit，不编、离线网页照旧应答）
 # 桌面显示名（pack/ipa.sh 传「<游戏自带名> S2Arm[ 后缀]」，取名见 pack/display_name.py；注释单独成行：make 会把值后到 # 前的空格算进值）
 IOS_DISPLAY ?= S2Arm
 ifneq ($(origin IOS_VAMM_LAYOUT),undefined)

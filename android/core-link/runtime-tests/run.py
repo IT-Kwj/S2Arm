@@ -48,7 +48,15 @@ SDK_RED = {
     "sdk-none": "【红】runtime failed -106 (services 0): required SDK entry missing: none of the 7 SDK entries exist "
                 "(非任天堂 SDK 程序：不是用官方 SDK 编的，起局方式不同，目前不支持)\n",
 }
+# 程序本体号与起局请求号不同（D-PTVW）：照常起局、stderr 打一行【红】点名两个号；其余例不许有这行。期望行手写（桩里本体号 = 请求号 + 1）
+ID_RED = "【红】程序本体号 "
 for item in results:
+    if item["case"] == "identity" and (ID_RED not in item["stderr"] or "照常起局" not in item["stderr"]):
+        item["returncode"] = 1
+        print("identity: FAIL (no program-id red line)")
+    if item["case"] != "identity" and ID_RED in item["stderr"]:
+        item["returncode"] = 1
+        print(f"{item['case']}: FAIL (unexpected program-id red line)")
     if item["case"] in SDK_RED and SDK_RED[item["case"]] not in item["stderr"]:
         item["returncode"] = 1
         print(f"{item['case']}: FAIL (SDK missing line not as expected)")

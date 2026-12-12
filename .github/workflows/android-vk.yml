@@ -45,6 +45,9 @@ jobs:
     timeout-minutes: 45
     strategy:
       fail-fast: false
+      # PR 上同时最多 3 片、main 8 片全开（12-11）：几轮 PR 各 8 片顶满账户同时作业上限（20），main 的轮次排不上 runner，
+      #   排队中被下一次推送顶掉（同组只留最新排队者），一连十几轮 cancelled 且一个作业都没开跑；PR 限片后 main 总能排上
+      max-parallel: ${{ github.event_name == 'pull_request' && 3 || 8 }}
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:

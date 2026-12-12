@@ -514,6 +514,7 @@ LOG_CAUSES = (
     (r"配置推导不支持本款", "game_structure_unsupported"),  # 非玩家句
     # 直连库 Metal 一份都没出（Build.cs Metal.Tally）：这台机器上的 Metal 编译器用不了
     (r"Metal 库一份都没出", "metal_unavailable"),  # 非玩家句
+    (r"这台电脑没装好离线着色器（Darling", "metal_unavailable"),  # 非玩家句：Linux 出 iPhone 包缺离线着色器、玩家没选不带着色器库（oneclick_win.py no_shader_gate）
     # 资源包核对（pack/verify.py）：包里那份读出的 SHA 和 pack.py 记进 index 的不一样——同一个文件（NTFS 硬链接 / 克隆）两次读出不同，
     #   多见于读盘不稳定或有程序在改游戏库里的文件；核对已让这几个文件下次重算（11-13 玩家报错原先落成未归类 package_failed）
     (r"SHA 与 index 不符", "package_verify_mismatch"),  # 非玩家句
@@ -591,7 +592,9 @@ def gather_evidence(log, texts=()):
         if text is None:
             continue
         followed += 1
-        chunks.append((path, text))
+        # 来源只记文件名（同上主日志）：整条路径写进「归因 …：<路径> 里「<原文>」」后，脱敏按路径吞到行尾、把引号里的错误原文一起换成占位
+        #   （玩家机路径都在 /Users 下；12-11 门禁台临时目录在 /private/var 下时同样显形：「No space left on device」「build.log」都没了）
+        chunks.append((Path(path).name, text))
         queue += list(_log_paths(text))
     return chunks
 

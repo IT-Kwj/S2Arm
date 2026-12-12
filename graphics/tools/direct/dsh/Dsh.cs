@@ -64,7 +64,7 @@ namespace S2A.Dsh
         /// 没有离线答案表时用空表（查询按缺省）；返回 control 键（也是 .xgs 文件名）与 c1。
         /// imgLoadRaw = 目标档案的 shaderStorageImageReadWithoutFormat（job imgload_raw）：缺省 false = 最低档案，只读非缓冲图像声明具体格式。</summary>
         public static (string Key, byte[] Spv, JsonObject Res, byte[] C1) TranslateForVulkan(
-            string stage, byte[] code, byte[] ctl, string workRoot = null, bool imgLoadRaw = false)
+            string stage, byte[] code, byte[] ctl, string workRoot = null, bool imgLoadRaw = false, bool orderedHmma = true)
         {
             if (Array.IndexOf(Stages, stage) is < 0 or > 5) throw new DshError("bad stage", "阶段 " + stage + " 不支持（只认 vs / ps / cs / gs）");   // 安卓 Vulkan 不接曲面阶段（hs / ds）
             if (ctl == null || ctl.Length < 0x880) throw new DshError("bad record", $"控制段只有 0x{ctl?.Length ?? 0:x} 字节（要 0x880）");
@@ -75,6 +75,7 @@ namespace S2A.Dsh
             try
             {
                 (JsonObject j, byte[] c1) = c.JobFor(stage, code, ctl);
+                if (stage == "cs" && orderedHmma) j["ordered_hmma"] = true;
                 c.TranslateFirst(j);
                 byte[] spv = File.ReadAllBytes(Path.Combine(w, key + ".spv"));
                 var res = JsonNode.Parse(File.ReadAllText(Path.Combine(w, key + ".res.json"))).AsObject();

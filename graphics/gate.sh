@@ -528,6 +528,7 @@ py_items() {
   HOOK_REST=1 job lib_pack_sys timeout 120 python3 graphics/tools/direct/tests/t_lib_pack.py
   HOOK_REST=1 job lib_swap timeout 120 python3 graphics/tools/direct/tests/t_lib_swap.py
   HOOK_REST=1 job metal_nospace timeout 120 python3 graphics/tools/direct/tests/t_metal_nospace.py
+  HOOK_REST=1 job metal_key_lanes timeout 300 python3 graphics/tools/direct/tests/t_metal_key_lanes.py
   HOOK_REST=1 job pch_breaker timeout 120 python3 graphics/tools/direct/tests/t_pch_breaker.py
   HOOK_REST=1 job fbrvars timeout 30 python3 graphics/tools/shbake/tests/t_fbrvars.py
   HOOK_REST=1 job specpipe timeout 30 python3 graphics/tools/shbake/tests/t_specpipe.py
@@ -791,6 +792,8 @@ rcof unity_layouts; r=$?; reg $r "Unity 无树布局：$(tail -1 "$LOG/unity_lay
 rcof lib_swap; r=$?; reg $r "直连库发布核验：$(tail -1 "$LOG/lib_swap.log")（退出 ${r}）" "$LOG/lib_swap.log"
 # 编译时盘写满整次停、不当成单支编不过（#265，Build.cs Metal.DiskFull；假 xcrun 注入编译器输出）
 rcof metal_nospace; r=$?; reg $r "编译盘写满：$(tail -1 "$LOG/metal_nospace.log")（退出 ${r}）" "$LOG/metal_nospace.log"
+# 单键超封顶按源码大小记 metal 内存：大键同时在编至多 min(路数, 预算 ÷ 估值)（Build.cs Metal.WeightMb；假 xcrun 记同时在编数）
+rcof metal_key_lanes; r=$?; reg $r "大键 metal 内存：$(tail -1 "$LOG/metal_key_lanes.log")（退出 ${r}）" "$LOG/metal_key_lanes.log"
 # 预编头熔断：带预编头连续编不过、一支没成就整次关掉，不每支编两遍（Build.cs Metal.PchTrip；假 xcrun 注入）
 rcof pch_breaker; r=$?; reg $r "预编头熔断：$(tail -1 "$LOG/pch_breaker.log")（退出 ${r}）" "$LOG/pch_breaker.log"
 # 直连库成批合编（dmsh_build.py unity_flush，10-26）：一批只合编一次、每键 fn_prefix / fn_lib、批编不过逐键退回且日志写明、带额外入口的去掉重编；打包时一批只存一段（lib_pack.py）

@@ -188,6 +188,42 @@ class RewriteBytes:
         self.tk.step(self.tk.total - self.tk.done)
 
 
+_GAME_TABLES = {}
+
+
+def game_tables(root, work, repo=REPO):
+    """这款的逐款表 → (游戏缺陷修补表 | None, 帧率表 | None)，同桌面出包 pack/orch/stages.py rewrite_plan 的规则、从本引擎仓库取：
+    pack/fn_match.py tables（本构建号精确表 runtime/{fix,fps}/<前 16 位>.tsv 优先，没有按 match/<程序号>.tsv 的函数指纹展开进 work）；
+    帧率表只收实时步长表（fn_match.step_only），内部对照口径 S2A_CAPS_OWN=1 才收带改指令的我方表；仓库没有时用产物根自己出的 fps.tsv
+    （出包阶段按名定位出的通用帧率表等）。repo 只供单测换表来源（挑表代码始终是本引擎的 pack/fn_match.py）。12-11：原先修补表从仓库取、步长表只认产物根，产物根早于步长表出的款（一款动作冒险游戏 #2248）
+    修补打进程序、步长表没随包 → 游戏改读的槽一直是 0，低帧率照样按帧推进、慢动作。同一主程序只挑一次（随包与改写用同一份）"""
+    exefs = Path(root, 'exefs')
+    main, npdm = exefs / 'main', exefs / 'main.npdm'
+    if not main.is_file():
+        return None, None
+    key = (main.resolve(), os.path.abspath(work), os.path.abspath(repo))
+    if key not in _GAME_TABLES:
+        pid = ''
+        raw = npdm.read_bytes() if npdm.is_file() else b''
+        aci = struct.unpack_from('<I', raw, 0x70)[0] if len(raw) >= 0x74 else -1
+        if 0 <= aci and len(raw) >= aci + 0x18 and raw[aci:aci + 4] == b'ACI0':   # 头不全 / 不是 NPDM（合成夹具）：没有程序号，只认精确表
+            pid = f'{struct.unpack_from("<Q", raw, aci + 0x10)[0]:016X}'
+        # 按文件路径载入（同 pack/jobs/rewrite_refresh.py _fn_match）：不把 pack/ 放进 sys.path，那里的 pack.py 会顶替 pack 包、后面 import pack.orch 失败
+        spec = importlib.util.spec_from_file_location('s2a_fn_match', os.path.join(REPO, 'pack', 'fn_match.py'))
+        fn_match = importlib.util.module_from_spec(spec); spec.loader.exec_module(fn_match)
+        try:
+            fix, fps, log = fn_match.tables(pid, main, Path(work) / 'fn_match', repo)
+        except fn_match.MatchError as error:
+            sys.exit(f'【红】逐款表：{error}')
+        for line in log:
+            print(line, file=sys.stderr)
+        fps = fps if fps and (os.environ.get('S2A_CAPS_OWN') == '1' or fn_match.step_only(fps)) else None
+        if fps is None and Path(root, 'fps.tsv').is_file():
+            fps = Path(root, 'fps.tsv')
+        _GAME_TABLES[key] = (fix, fps)
+    return _GAME_TABLES[key]
+
+
 def rewrite(exefs, staging):
     """Rewrite with explicit Android semantics; never fall back after C failure.
     Returns the loader table of community patches (cpatch.tsv next to staging) or None."""
@@ -200,12 +236,11 @@ def rewrite(exefs, staging):
     #   同一份随包进游戏数据根、由 fps.c 起局读的表（entries_from_root 收 fps.tsv；android/native/runtime/runtime.c 起表）
     # 社区补丁行（S2A_CPATCH_TSV）同理不从环境继承：只交本次按安卓改写器出的那份（下面 cpatch 轮），它和进包的 cpatch.tsv 是同一次 plan 出的
     env = {k: v for k, v in os.environ.items() if k not in ('S2A_FPS_TSV', 'S2A_CPATCH_TSV', 'S2A_FIX_TSV')}
-    fps_table = Path(exefs).parent / 'fps.tsv'
-    if fps_table.is_file():
+    # 修补表与步长表同一处取（game_tables）：修补表常让游戏改读步长表写的槽（#2248），只打修补、不随包步长表 = 槽一直是 0、修补空转
+    fix_table, fps_table = game_tables(os.path.dirname(exefs), os.path.dirname(staging))
+    if fps_table:
         env['S2A_FPS_TSV'] = str(fps_table)
-    # 游戏缺陷修补表（同 pack/orch/stages.py）：仓库 runtime/fix/<main 构建号前 16 位>.tsv
-    fix_table = Path(REPO) / 'runtime/fix' / (Path(exefs, 'main').read_bytes()[0x40:0x48].hex() + '.tsv') if Path(exefs, 'main').is_file() else None
-    if fix_table and fix_table.is_file():
+    if fix_table:
         env['S2A_FIX_TSV'] = str(fix_table)
     env.update(S2A_TARGET='android',
                # 自旋闸缺省开，同 iOS 出包（pack/stage_rewrite.sh）与重改写（pack/jobs/rewrite_refresh.py）；运行时 S2A_SPIN=0 可关
@@ -245,7 +280,7 @@ def rewrite(exefs, staging):
                 _winapi.CreateJunction(os.path.abspath(exefs), os.path.join(work, 'exefs'))
             else:
                 os.symlink(os.path.abspath(exefs), os.path.join(work, 'exefs'))
-            if fps_table.is_file():
+            if fps_table:
                 shutil.copy2(fps_table, os.path.join(work, 'fps.tsv'))
             if sites:
                 shutil.copy2(sites, os.path.join(work, 'widen_sites.tsv'))
@@ -577,6 +612,10 @@ def game_resource_entries(root, staging, sysdata=None):
                     sys.exit('【红】s2a_caps.tsv 不是安卓清单（首行要 plat\\tandroid）：可能混进了苹果产物根的清单；'
                              '先按 S2A_PACK_PLAT=android 跑 pack/refresh.sh 出安卓清单')
             out.append((name, caps_path))
+        elif name == 'fps.tsv':   # 随包的与交改写器的是同一份（game_tables）
+            fps_table = game_tables(root, os.path.dirname(staging))[1]
+            if fps_table:
+                out.append((name, os.fspath(fps_table)))
         elif os.path.exists(os.path.join(root, name)):
             out.append((name, os.path.join(root, name)))
         elif name == 'banner.jpg' and os.path.isfile(os.environ.get('S2A_ANDROID_BANNER', '')):

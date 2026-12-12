@@ -432,7 +432,10 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         }
         var srcB = have["_b.metal"]; var plain = have.GetValueOrDefault("_b.plain.metal");
         Defer[key] = plain;   // 库随它那一批编（UnityFlush）；编不过时退回逐键、再不行去掉额外入口
-        MAC.Put(key + "_b.metal", U8.GetBytes(srcB));
+        // 源码不在 Side 再存一份（12-11 Windows 出 iOS 包峰值）：这份就是缓存仓 xl/<摘要> 里的 _b.metal（命中读回的 / 刚翻好写进去的同一份字节），
+        //   Side 只记「去仓里取」，取值时现读。原先 Side 源码文件另存一份压缩全量（9.9 万键的款 5.4 GB），与缓存仓 xl 重复
+        string xk = "xl/" + Digest[key];
+        MAC.PutStored(key + "_b.metal", () => Store.Get(xk)?.GetValueOrDefault("_b.metal") ?? throw new IOException($"缓存仓里 {xk} 的 _b.metal 读不到（仓被删 / 坏了）"));
         return (key, "ok", "", Variants(key, refl, srcB));
     }
     static bool PyIn(string x, object c) => c switch { string s => s.Contains(x, StringComparison.Ordinal), PyDict d => d.ContainsKey(x), System.Collections.IList l => l.Cast<object>().Any(e => e is string es && es == x), _ => false };   // Python 的 x in c
@@ -595,7 +598,7 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
             var src = Unity.Src(ks.Select(k => (Dg(k), Text(k))), out int shared); Count("unity main0_u shared", shared);
             var at = new Dictionary<string, string>();
             foreach (var (t, sd) in tg)
-                try { sd.Put(name + ".metallib", Metal.Compile(t, src, name, out var mk)); at[t] = mk; }
+                try { sd.Put(name + ".metallib", Metal.Compile(t, src, name, out var mk, batch: ks.Count > 1)); at[t] = mk; }
                 catch (CompileError e)
                 {
                     Say($"[unity] batch {name} ({ks.Count} keys, {src.Length / 1024} KB) {t} {(e is CompileTimeout ? "timed out" : "failed")}, building key by key next: {Trunc(e.Message, 160)}");
@@ -635,7 +638,7 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         {
             var src = Unity.Src(kk.Select(k => (Dg(k), vinSrc[k])), out _);
             var libs = new Dictionary<string, byte[]>(); var at = new Dictionary<string, string>(); var vn = Unity.VinFile(Dg(kk[0]), kk.Count)[..^6];
-            foreach (var (t, _) in tg) try { libs[t] = Metal.Compile(t, src, vn, out var mk); at[t] = mk; } catch (CompileError e) { return $"{t}: {Trunc(e.Message, 160)}"; }
+            foreach (var (t, _) in tg) try { libs[t] = Metal.Compile(t, src, vn, out var mk, batch: kk.Count > 1); at[t] = mk; } catch (CompileError e) { return $"{t}: {Trunc(e.Message, 160)}"; }
             foreach (var (t, sd) in tg) foreach (var k in kk) foreach (var m in Group(k)) sd.Put(m + "_bv.metallib", libs[t]);
             Unity.ReuseIndex.Record("v", vn, at, Metal.IdentHex, kk.Select(k => (Dg(k) + "_" + Unity.Sha256Hex(vinSrc[k])[..16], Dg(k), vinSrc[k])).ToList());
             return null;
@@ -664,6 +667,11 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
                 Say($"[unity] reused batch {h.Name} is gone from the cache, building its {h.Keys.Count} keys again");
                 if (vin) VinOne(h.Keys); else OneBatch(h.Keys);
                 return;
+            }
+            if (h.Mtl.TryGetValue("ios", out var iosKey) && libs.ContainsKey("ios"))   // 拿来的这份 iOS 库在仓里的键：发布打包后同样换成指向本次产物的引用（Metal.Packed）
+            {
+                if (vin) { foreach (var k in h.Keys) foreach (var m in Group(k)) Metal.IosKeys[m + "_bv"] = iosKey; }
+                else Metal.IosKeys[h.Name] = iosKey;
             }
             if (vin) { foreach (var (t, sd) in tg) foreach (var k in h.Keys) foreach (var m in Group(k)) sd.Put(m + "_bv.metallib", libs[t]); vinBuilt[string.Join(',', h.Keys)] = true; Count("vin reused batches"); Count("vin reused keys", h.Keys.Count); return; }
             foreach (var (t, sd) in tg) sd.Put(h.Name + ".metallib", libs[t]);
@@ -876,7 +884,10 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         if (IosOut != null && Publish != null)
         {
             var w = new StringWriter();
+            if (Publish == "ios") { Metal.RefDir = Metal.FinalDir(Path.GetFullPath(IosOut)); LibPack.OnPacked = Metal.Packed; }
             var err = LibPack.Publish(MAC.All, IOS?.All, NoMac, Publish, IosOut, Chain, w, sourcesDone, GuestIn);
+            if (Metal.RefDir != null) Say($"library refs: {Metal.RefsWritten} store entries now point at the published library");
+            Say($"library store hits (iOS): {Metal.HitsLib} lib at original key, {Metal.HitsRef} via ref/ key, {Metal.HitsOldRef} old-format ref at original key");
             foreach (var l in w.ToString().Split('\n').Where(l => l.Length > 0)) Say(l);
             if (err != null) { Say(err); return 1; }
         }
@@ -903,13 +914,20 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
     //   玩家机开着别的程序时常常只剩 1 路，且整次出库都按它。到这几段开头，主进程已经在跑、它的内存已算在「已用」里：
     //   按此刻空闲内存重算同一公式（不再扣主进程），上限本单核数 S2A_JOBS，下限 -j。读不到空闲内存（Windows 等）照旧 -j。
     //   实测（16 GB / 8 核、开头空闲 4.8–5.8 GB → -j 1）：编批库单核约 16 分钟、1 万多键的 _se 单核二十多分钟；到这两段时空闲 5.4–5.6 GB，重算是 4 路
-    static int LiveLanes(string phase)
+    // 一个 metal 编译进程的内存（MB）：峰值 / 每路 p90，按平台取（环境 S2A_DIRECT_METAL_PEAK_MB / _P90_MB 覆盖）。
+    //   Mac 256 / 128（12-10 重量：编批库每批源码封顶 0.5 MB 后，1508 个进程 RSS 最大 103、p90 88，另一款最大 189、p90 102；原 1065 / 420 是封顶前 11-04 量的，同 tools/cores.sh）；Windows 128 / 96（12-10 实测 metal.exe 编批库段 1503 个进程峰值工作集 max 93、p90 84，向上取整，同 pack/orch/oneclick_win.py WIN_METAL_PEAK_MB）。
+    //   原先 Windows 也按 Mac 的数算，32 线程机器空闲 2.5 GB 时只开 1 路
+    //   Linux 256 / 160（12-10 实测 Darling 里 Apple metal 编批库段 1503 个进程 VmHWM max 196、p90 120，同 oneclick_win.py LINUX_METAL_PEAK_MB）
+    internal static readonly int MetalPeakMb = OperatingSystem.IsWindows() ? 128 : 256, MetalP90Mb = OperatingSystem.IsWindows() ? 96 : OperatingSystem.IsLinux() ? 160 : 128;   // 平台例外：Windows metal.exe、Linux（Darling）与 Mac 编译器内存不同
+    internal static int LiveLanes(string phase)
     {
         static int Env(string n, int d) => int.TryParse(Environment.GetEnvironmentVariable(n), out var v) && v > 0 ? v : d;
         if (Metal.FixedLanes) return Metal.PhoneLanes.Lanes;   // 手机：路数由 Metal.PhoneLanes 控制器按余量调（Widen 不另放宽）
         long avail = AvailMb();
+        int jobs = Env("S2A_JOBS", Environment.ProcessorCount), peak = Env("S2A_DIRECT_METAL_PEAK_MB", MetalPeakMb), p90 = Env("S2A_DIRECT_METAL_P90_MB", MetalP90Mb);
+        // metal 内存预算（Metal.MemBudget）：此刻空闲的一半，同路数公式的口径；读不到空闲内存时按 -j 反推（峰值 + (J − 1) × p90，同 tools/cores.sh）
+        Metal.SetBudget(avail > 0 ? avail / 2 : peak + (long)(NJ - 1) * p90);
         if (avail <= 0) return NJ;
-        int jobs = Env("S2A_JOBS", Environment.ProcessorCount), peak = Env("S2A_DIRECT_METAL_PEAK_MB", 1065), p90 = Env("S2A_DIRECT_METAL_P90_MB", 420);
         // 可以收窄到 -j 以下（D-CMAE，Windows 15 GB 王国之泪：-j 是开工那一刻按空闲内存定的 12 路，出到后段主进程已很大，照开 12 路 metal，
         //   提交内存用尽，连解压一块缓存都申请不到、出库失败）；至少 1 路
         int lanes = (int)Math.Max(1, Math.Min(jobs, 1 + Math.Max(0, avail / 2 - peak) / p90));
@@ -998,7 +1016,7 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
             long v0 = Stopwatch.GetTimestamp(); var src = Unity.VarSrc(ks.Select(k => (k, vs[k]))); Interlocked.Add(ref VbTicks, Stopwatch.GetTimestamp() - v0);
             string lib = ks[0] + sfx + ".metallib";
             var sides = new List<(string T, Side Sd)>(); if (!NoMac) sides.Add(("mac", MAC)); if (IosLib) sides.Add(("ios", IOS));
-            try { foreach (var (t, sd) in sides) sd.Put(lib, Metal.Compile(t, src, tag + Unity.Dg(src))); }
+            try { foreach (var (t, sd) in sides) sd.Put(lib, Metal.Compile(t, src, tag + Unity.Dg(src), batch: ks.Count > 1)); }
             catch (Exception e) when (e is CompileError || e is CompileTimeout) { foreach (var (_, sd) in sides) sd.Drop(lib); return false; }
             foreach (var (_, sd) in sides) foreach (var k in ks.Skip(1)) sd.Alias(lib, k + sfx + ".metallib");
             Count(tag + " batched keys", ks.Count);
@@ -1104,11 +1122,50 @@ sealed class BlobFile
     //   段 = 1 字节标记（0 原样 / 1 zlib）+ 4 字节原长 + 数据；不到 MinZ 字节的小段（反射 json 等）原样存，省压缩开销
     const int MinZ = 512;
     //   只压文本（compress = true：MSL 源码、待编源码）。库与反射不压：发布打包单线程逐个读库，解压让它从 10 秒变 32 秒（怪猎崛起两局同负载对比），省下的不值
-    readonly Microsoft.Win32.SafeHandles.SafeFileHandle h; readonly bool z; long tail, raw;
-    public BlobFile(string path, bool compress) { z = compress; h = File.OpenHandle(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, FileOptions.DeleteOnClose); }
-    public long Length => Interlocked.Read(ref tail);   // 盘上字节（压缩后）
+    // 分块（chunk > 0，12-11 Windows 出 iOS 包峰值）：按约 chunk 字节一块分文件写（一条不跨块，超过 chunk 的一条独占一块），每块记还活着的字节；
+    //   Release(段) 减活字节，块已封口（后面开了新块）且活字节为 0 就关句柄（DeleteOnClose，文件即删）。发布打包边读边放，
+    //   编好的库不再「暂存全量 + 包里全量」两份并存。chunk = 0：一个文件（原样）。偏移是全局的（各块首尾相接），调用方不感知分块
+    sealed class Chunk { public long Start, Size, Live; public Microsoft.Win32.SafeHandles.SafeFileHandle H; public bool Sealed, Gone; }
+    readonly List<Chunk> chunks = new(); readonly object gate = new(); readonly string path; readonly long chunk; readonly bool z; long tail, raw;
+    public BlobFile(string path, bool compress, long chunk = 0) { z = compress; this.path = path; this.chunk = chunk; }
+    public long Length => Interlocked.Read(ref tail);   // 盘上字节（压缩后；分块时含已放掉的块）
     public long RawLength => Interlocked.Read(ref raw);   // 写进来的原始字节
-    public void Close() => h.Dispose();   // DeleteOnClose：文件随之删掉，之后再读抛 ObjectDisposedException
+    public int LiveChunks { get { lock (gate) return chunks.Count(c => !c.Gone); } }   // 还在盘上的块数（单测读）
+    public void Close() { lock (gate) foreach (var c in chunks) if (!c.Gone) { c.H.Dispose(); c.Gone = true; } }   // DeleteOnClose：文件随之删掉，之后再读抛错
+    Chunk Alloc(int len, out long off)   // 在当前块尾留 len 字节（锁内）；当前块装不下（且不空）就封口、开新块
+    {
+        lock (gate)
+        {
+            var cur = chunks.Count > 0 ? chunks[^1] : null;
+            if (cur == null || (chunk > 0 && cur.Size > 0 && cur.Size + len > chunk))
+            {
+                if (cur != null) { cur.Sealed = true; if (cur.Live <= 0 && !cur.Gone) { cur.H.Dispose(); cur.Gone = true; } }
+                cur = new Chunk { Start = tail, H = File.OpenHandle(chunks.Count == 0 ? path : $"{path}.{chunks.Count}", FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, FileOptions.DeleteOnClose) };
+                chunks.Add(cur);
+            }
+            off = tail; tail += len; cur.Size += len; cur.Live += len; return cur;
+        }
+    }
+    Chunk At(long off)
+    {
+        lock (gate)
+        {
+            int lo = 0, hi = chunks.Count - 1;
+            while (lo < hi) { int mid = (lo + hi + 1) / 2; if (chunks[mid].Start <= off) lo = mid; else hi = mid - 1; }
+            var c = chunks[lo]; if (c.Gone) throw new IOException($"出库数据文件的这一段已放掉（偏移 {off}）"); return c;
+        }
+    }
+    /// <summary>这一段不再读：所在块已封口且活字节归零就删块文件（同一段只该放一次，调用方保证）</summary>
+    public void Release((long Off, int Len) e)
+    {
+        lock (gate)
+        {
+            int lo = 0, hi = chunks.Count - 1;
+            while (lo < hi) { int mid = (lo + hi + 1) / 2; if (chunks[mid].Start <= e.Off) lo = mid; else hi = mid - 1; }
+            var c = chunks[lo]; if (c.Gone) return;
+            c.Live -= e.Len; if (c.Sealed && c.Live <= 0) { c.H.Dispose(); c.Gone = true; }
+        }
+    }
     // 写读都不整段另拷（12-09 出包分堆档大对象堆 OOM：库与源码是 MB 级，原先写时拼一份「头 + 数据」、读时先读整段再切出数据，每次多一份进大对象堆的整段拷贝）：
     //   原样段分两次写头与数据；压缩段直接写 MemoryStream 的内部缓冲；原样段读先读 5 字节头、数据直接读进结果数组
     public (long Off, int Len) Write(ReadOnlySpan<byte> b)
@@ -1117,15 +1174,15 @@ sealed class BlobFile
         Interlocked.Add(ref raw, b.Length);
         if (!z || b.Length < MinZ)
         {
-            int len = 5 + b.Length; long off = Interlocked.Add(ref tail, len) - len;
-            RandomAccess.Write(h, hd, off); RandomAccess.Write(h, b, off + 5); return (off, len);
+            int len = 5 + b.Length; var c = Alloc(len, out long off);
+            RandomAccess.Write(c.H, hd, off - c.Start); RandomAccess.Write(c.H, b, off - c.Start + 5); return (off, len);
         }
         var ms = new MemoryStream(b.Length / 3 + 64); hd[0] = 1; ms.Write(hd);
         using (var zs = new ZLibStream(ms, CompressionLevel.Fastest, leaveOpen: true)) zs.Write(b);
-        int n = (int)ms.Length; long o = Interlocked.Add(ref tail, n) - n;
-        RandomAccess.Write(h, ms.GetBuffer().AsSpan(0, n), o); return (o, n);
+        int n = (int)ms.Length; var c2 = Alloc(n, out long o);
+        RandomAccess.Write(c2.H, ms.GetBuffer().AsSpan(0, n), o - c2.Start); return (o, n);
     }
-    void ReadAt(Span<byte> dst, long off) { for (int got = 0; got < dst.Length;) { int n = RandomAccess.Read(h, dst[got..], off + got); if (n <= 0) throw new IOException("出库数据文件读不全"); got += n; } }
+    void ReadAt(Span<byte> dst, long off) { var c = At(off); for (int got = 0; got < dst.Length;) { int n = RandomAccess.Read(c.H, dst[got..], off - c.Start + got); if (n <= 0) throw new IOException("出库数据文件读不全"); got += n; } }
     public byte[] Read((long Off, int Len) e)
     {
         Span<byte> hd = stackalloc byte[5]; ReadAt(hd, e.Off);
@@ -1146,14 +1203,27 @@ sealed class Side
 {
     readonly BlobFile bf, tx; volatile bool txGone; readonly ConcurrentDictionary<string, (long, int)> f = new(StringComparer.Ordinal);
     readonly System.Runtime.CompilerServices.ConditionalWeakTable<byte[], System.Runtime.CompilerServices.StrongBox<(long, int)>> seen = new(), seenTx = new();
-    public Side(string dir) { bf = new BlobFile(Path.Combine(dir, $"side_{Guid.NewGuid():N}.dat"), compress: false); tx = new BlobFile(Path.Combine(dir, $"side_{Guid.NewGuid():N}.src.dat"), compress: true); }
+    public Side(string dir, long chunk = 0) { bf = new BlobFile(Path.Combine(dir, $"side_{Guid.NewGuid():N}.dat"), compress: false, chunk: chunk > 0 ? chunk : ChunkBytes); tx = new BlobFile(Path.Combine(dir, $"side_{Guid.NewGuid():N}.src.dat"), compress: true); }
     static bool IsText(string n) => n.EndsWith(".metal", StringComparison.Ordinal);
     BlobFile Of(string n) { if (!IsText(n)) return bf; if (txGone) throw new InvalidOperationException($"源码已放（DropText 之后）还在取 {n}"); return tx; }
-    public byte[] Get(string n) => f.TryGetValue(n, out var e) ? Of(n).Read(e) : null;
+    readonly List<Func<byte[]>> stored = new();   // PutStored 的取值函数；f 里的位置记成 (−1 − 下标, −1)
+    public byte[] Get(string n)
+    {
+        if (!f.TryGetValue(n, out var e)) return null;
+        if (e.Item2 == -1) { if (txGone) throw new InvalidOperationException($"源码已放（DropText 之后）还在取 {n}"); Func<byte[]> g; lock (stored) g = stored[(int)(-1 - e.Item1)]; return g(); }
+        return Of(n).Read(e);
+    }
+    /// <summary>源码不在本侧另存：取值时调 load 现取（缓存仓里本来就有的那份）。同名再 Put 实字节就换成实字节</summary>
+    public void PutStored(string n, Func<byte[]> load)
+    {
+        if (!IsText(n)) throw new ArgumentException($"只有源码能按仓里那份记：{n}");
+        int i; lock (stored) { stored.Add(load); i = stored.Count - 1; }
+        f[n] = (-1 - (long)i, -1);
+    }
     public string Text(string n) { var b = Get(n); return b == null ? null : Encoding.UTF8.GetString(b); }
     public bool Has(string n) => f.ContainsKey(n);
     /// <summary>n 的字节在数据文件里的位置（只追加写，同位置 = 同一份字节；Put 同一个数组、Alias 都落到同一位置）；源码或不在 → null（LibPack.ISharedBytes）</summary>
-    public string Ident(string n) => !IsText(n) && f.TryGetValue(n, out var e) ? $"{e.Item1}:{e.Item2}" : null;
+    public string Ident(string n) => !IsText(n) && f.TryGetValue(n, out var e) && e.Item2 != -1 ? $"{e.Item1}:{e.Item2}" : null;
     public void Put(string n, byte[] b)
     {
         var (file, sn) = IsText(n) ? (Of(n), seenTx) : (bf, seen);
@@ -1161,6 +1231,17 @@ sealed class Side
         f[n] = box.Value;
     }
     public void Drop(string n) => f.TryRemove(n, out _);
+    /// <summary>库 / 反射分块写的块大小（256 MB；单测经构造参数给小值）：发布打包读完一段就放（Release），整块放完即删块文件</summary>
+    const long ChunkBytes = 256L << 20;
+    readonly HashSet<long> released = new();
+    /// <summary>n 的字节之后不再读（发布打包写进分片之后）：同一位置（Alias / 同一数组 Put）只放一次；源码不在这里放（DropText）</summary>
+    public void Release(string n)
+    {
+        if (IsText(n) || !f.TryGetValue(n, out var e)) return;
+        lock (released) if (!released.Add(e.Item1)) return;
+        bf.Release(e);
+    }
+    public int LiveChunks => bf.LiveChunks;
     /// <summary>to 指向 from 已有的那份字节（不再写一遍）；from 不在 → false。批库给同批各键（Build.UnityFlush Put）：原先 Get 出新数组再 Put，
     /// 同一份批库在数据文件里多写一遍（v0.2.6：0400A3A01EE4C000 冷出到编批库 11.5 GB 时盘涨约 3 倍于批库量，这是其中一倍）</summary>
     public bool Alias(string from, string to) { if (!f.TryGetValue(from, out var e) || IsText(from) != IsText(to)) return false; f[to] = e; return true; }
@@ -1179,6 +1260,7 @@ sealed class Side
     {
         readonly Side s; public View(Side side) { s = side; }
         public string Ident(string k) => s.Ident(k);
+        public void Release(string k) => s.Release(k);
         public byte[] this[string k] => s.Get(k) ?? throw new KeyNotFoundException(k);
         public IEnumerable<string> Keys => s.f.Keys;
         public IEnumerable<byte[]> Values => s.f.Keys.Select(s.Get);
@@ -1335,6 +1417,41 @@ static partial class Metal
 {
     static readonly Dictionary<string, (IMetalBackend B, byte[] Ident)> T = new();   // 目标 → 编法（Mac / Windows 子进程 / 手机回调）+ 缓存身份
     static string Work; static SemaphoreSlim Gate; static int Cap;
+    // ---- metal 内存预算（12-10）：单键超封顶的那一支按源码大小估内存 ----
+    //   路数（Gate）是按「metal 峰值 + 每路 p90」从空闲内存反推的，前提是每个 metal 进程的内存都在峰值以内：编批库每批源码封顶 DMSH_UNITY_BATCH_MB（0.5 MB），
+    //   重量下来 1508 个进程最大 103–189 MB。但一支键自己就超过封顶时只能单独成一批（变体也是逐键编），它的内存跟着源码走：
+    //   12-10 Mac 实机实测一款动作冒险大作的三支大键，iOS 同一套参数单独编：9.3 MB 源码 maxrss 1754 MB、3.0 MB 1160 MB、3.5 MB 345 MB，
+    //   最坏每 MB 源码约 580 MB，是常数峰值的 6–7 倍，几支同时编就把按常数开出来的路数压爆（Windows 4 GB 时 13 路）。
+    //   所以同时在编的 metal 进程再按内存记账：预算 = 此刻空闲的一半（同路数公式，Build.LiveLanes 每段开头设；段内放宽一路加一份 p90；
+    //   段外按 -j 反推）；普通的一路记 p90，「不是多键合批、源码超过封顶」的一支记 max(峰值, 源码 MB × 每 MB 估值)（S2A_DIRECT_METAL_KEY_MB_PER_MB，缺省 600，
+    //   取实测最坏斜率向上取整）。超了就等别的编完再开；在编的为 0 时总放一支（再大也编，只是独占）。没有超封顶的键时，普通各路合计 ≤ 预算，行为不变。
+    //   这样同时在编的大键至多 min(路数, 预算 ÷ 估值) 支。手机（FixedLanes）路数由 PhoneLanes 按实时余量调，不走这里
+    static readonly object BudMu = new(); static long BudMb, UsedMb, PeakUsedMb; static int BigKeys, BigWaits, BigMaxRun, BigRun;
+    static long KeyCap = -1;
+    static int EnvI(string n, int d) => int.TryParse(Environment.GetEnvironmentVariable(n), out var v) && v > 0 ? v : d;
+    internal static void SetBudget(long mb) { lock (BudMu) { BudMb = Math.Max(1, mb); Monitor.PulseAll(BudMu); } }
+    /// <summary>这一支 metal 进程按多少 MB 记账：不是多键合批、源码超过编批库封顶的 → max(峰值, 源码 MB × 每 MB 估值)；其余 → 每路 p90</summary>
+    internal static long WeightMb(long bytes, bool batch)
+    {
+        if (KeyCap < 0) KeyCap = Unity.VinBatchMax(Environment.GetEnvironmentVariable("DMSH_UNITY_BATCH_MB") ?? "0.5");
+        int peak = EnvI("S2A_DIRECT_METAL_PEAK_MB", Build.MetalPeakMb), p90 = EnvI("S2A_DIRECT_METAL_P90_MB", Build.MetalP90Mb), per = EnvI("S2A_DIRECT_METAL_KEY_MB_PER_MB", 600);
+        if (batch || KeyCap <= 0 || bytes <= KeyCap) return p90;
+        return Math.Max(peak, (long)Math.Ceiling(bytes / 1048576.0 * per));
+    }
+    static long TakeBudget(long bytes, bool batch)
+    {
+        if (FixedLanes) return 0;
+        long w = WeightMb(bytes, batch); bool big = !batch && KeyCap > 0 && bytes > KeyCap;
+        lock (BudMu)
+        {
+            bool waited = false;
+            while (UsedMb > 0 && UsedMb + w > BudMb) { waited = true; Monitor.Wait(BudMu); }
+            UsedMb += w; PeakUsedMb = Math.Max(PeakUsedMb, UsedMb);
+            if (big) { BigKeys++; if (waited) BigWaits++; BigRun++; BigMaxRun = Math.Max(BigMaxRun, BigRun); }
+        }
+        return big ? -w : w;   // 负 = 大键（还的时候减 BigRun）
+    }
+    static void GiveBudget(long t) { if (t == 0) return; lock (BudMu) { UsedMb -= Math.Abs(t); if (t < 0) BigRun--; Monitor.PulseAll(BudMu); } }
     internal static int Cur;   // 当前放宽到的路数（Widen 期间；0 = 没放宽）：Build.Jobs 报给界面的「目标 / 任务池」
     static readonly ConcurrentDictionary<string, long> St = new();
     static readonly ConcurrentBag<(double S, string Target, int Bytes)> Times = new();
@@ -1343,6 +1460,7 @@ static partial class Metal
     public static string Init((string[] Cmd, string Rec, string Sdk)? mac, (string[] Cmd, string Rec, string Sdk)? ios, string work, int jobs)
     {
         Work = work; Gate = new SemaphoreSlim(jobs); Cap = jobs;
+        SetBudget(EnvI("S2A_DIRECT_METAL_PEAK_MB", Build.MetalPeakMb) + (long)(jobs - 1) * EnvI("S2A_DIRECT_METAL_P90_MB", Build.MetalP90Mb));   // 段外按 -j 反推（各段开头 LiveLanes 按空闲内存重设）
         foreach (var (name, t) in new[] { ("mac", mac), ("ios", ios) })
             if (t is { } v)
             {
@@ -1486,14 +1604,14 @@ static partial class Metal
         void Grow()
         {
             static int Env(string n, int d) => int.TryParse(Environment.GetEnvironmentVariable(n), out var v) && v > 0 ? v : d;
-            int cap = Env("S2A_JOBS", Environment.ProcessorCount), peak = Env("S2A_DIRECT_METAL_PEAK_MB", 1065), p90 = Env("S2A_DIRECT_METAL_P90_MB", 420);
+            int cap = Env("S2A_JOBS", Environment.ProcessorCount), peak = Env("S2A_DIRECT_METAL_PEAK_MB", Build.MetalPeakMb), p90 = Env("S2A_DIRECT_METAL_P90_MB", Build.MetalP90Mb);
             lock (mu)
             {
                 if (timer == null || Cap + extra - held >= cap) return;
                 long avail = Build.AvailMb();
                 if (avail <= 0 || avail / 2 < peak + 2L * p90) return;
                 if (held > 0) held--; else extra++;   // 收窄过的先还扣住的闸位
-                grown++; Cur = Cap + extra - held; Gate.Release(1);
+                grown++; Cur = Cap + extra - held; lock (BudMu) { BudMb += p90; Monitor.PulseAll(BudMu); } Gate.Release(1);
             }
         }
         public void Dispose()
@@ -1502,19 +1620,81 @@ static partial class Metal
             if (g > 0) Build.Say($"{phase}：段内按此刻空闲内存又放宽 {g} 路，最多 {Cap + n - h} 路");
             if (h > 0) Gate.Release(h);
             for (int i = 0; i < n; i++) Gate.Wait(); Cur = 0;
+            SetBudget(EnvI("S2A_DIRECT_METAL_PEAK_MB", Build.MetalPeakMb) + (long)(Cap - 1) * EnvI("S2A_DIRECT_METAL_P90_MB", Build.MetalP90Mb));   // 段外回到按 -j 反推
         }
     }
-    public static byte[] Compile(string target, string msl, string name) => Compile(target, msl, name, out _);
+    public static byte[] Compile(string target, string msl, string name, bool batch = false) => Compile(target, msl, name, out _, batch);
     /// <summary>编译身份（编译约定 + 编译器版本）的十六进制：批成员索引按它分键，换编译器不拿旧库</summary>
     public static string IdentHex(string target) => Convert.ToHexString(T[target].Ident).ToLowerInvariant()[..16];
     /// <summary>取缓存仓里一份库（批成员索引给的键）；没有 → null。命中记作复用。
     /// 条目里的源码（"src"）照 KeepSrc 存件；老条目没有源码的不补、不猜：管线段按「库段字节没有对应源码」点名</summary>
     public static byte[] Cached(string target, string key)
     {
-        var e = key != null && key.StartsWith("mtl/" + target + "/", StringComparison.Ordinal) ? Store.Get(key) : null;
-        if (e == null || !e.TryGetValue("lib", out var lib)) return null;
+        var e = key != null && key.StartsWith("mtl/" + target + "/", StringComparison.Ordinal) ? GetLib(key) : null;
+        var lib = LibOf(e); if (lib == null) return null;
         St.AddOrUpdate(target + " reused", 1, (_, v) => v + 1); KeepSrc(target, lib, e.GetValueOrDefault("src")); return lib;
     }
+
+    // ---- 缓存仓的库换成「指向产物」（12-11 Windows 出 iOS 包峰值 c）----
+    //   编译时照旧把库存进缓存仓（出包中途失败重跑时不用重编）；发布打包每写进 pak 一段，就把这份库在仓里的条目换成小引用
+    //   「产物库目录 \t 分片号 \t 偏移 \t 长度 \t sha256」，库字节不再在「缓存仓 + 产物」两份并存。之后同链号重出按键命中时从上次产物的 pak 取字节、
+    //   核 sha256：分片被删 / 半截 / 被覆盖（上次打包写到一半失败、或之后换成了别的库）一律当没命中、照常重编（不猜）。
+    //   产物库目录写最终位置：出库写在 <输出>.stage.<进程号>/b-<链>，direct_lib 收尾换进 <输出>/b-<链>，引用按换进之后的位置记。
+    //   手机出包（SrcDir 设了：条目里还要带源码给管线段存件）不换
+    //   引用不写在原键上，写在「ref/」+原键、再删原键那条：缓存仓按键寻址、各版本共用（玩家回装旧版启动器同一份仓），
+    //   旧版按原键取到引用条目没有 "lib" 就 KeyNotFoundException 整单出库失败（12-11 同机 0.7.4 出包实测）；放在别的键上，旧版只是没命中、照常重编
+    /// <summary>iOS 库名（不带 .metallib）→ 这次编 / 命中的缓存仓键</summary>
+    internal static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> IosKeys = new(StringComparer.Ordinal);
+    /// <summary>发布的产物库目录（最终位置）；null = 不换引用</summary>
+    internal static string RefDir;
+    /// <summary>单测负对照：false = 取引用时不核 sha256（应能读到坏字节）</summary>
+    internal static bool RefCheck = Environment.GetEnvironmentVariable("S2A_LIBREF_NOCHECK") != "1";
+    internal static string FinalDir(string dir) => System.Text.RegularExpressions.Regex.Replace(dir, @"\.stage\.\d+(?=[/\\]|$)", "");
+    internal static string RefKey(string key) => "ref/" + key;
+    /// <summary>按库键取条目：原键（库字节）没有再看引用键。按取到的是哪种分别计数，收尾打一行（12-12：跨版本往返里同链号再出变快，
+    /// 分不清命中的是 ref/ 引用、还是旧版回写在原键上的库字节）</summary>
+    static Dictionary<string, byte[]> GetLib(string key)
+    {
+        var e = Store.Get(key);
+        var ios = key.StartsWith("mtl/ios/", StringComparison.Ordinal);   // 只数 iOS 库：引用只给 iOS 库用（Packed），Mac 库照旧存库字节
+        if (e != null) { if (ios) { if (e.ContainsKey("lib")) Interlocked.Increment(ref HitsLib); else Interlocked.Increment(ref HitsOldRef); } return e; }
+        e = Store.Get(RefKey(key));
+        if (e != null && ios) Interlocked.Increment(ref HitsRef);
+        return e;
+    }
+    /// <summary>iOS 库取库命中：原键上的库字节 / ref/ 键上的引用 / 原键上的旧格式引用（修复前写的，旧版读到会 KeyNotFound）</summary>
+    internal static int HitsLib, HitsRef, HitsOldRef;
+    internal static bool LibExists(string key) => Store.Exists(key) || Store.Exists(RefKey(key));
+    static byte[] LibOf(Dictionary<string, byte[]> e)
+    {
+        if (e == null) return null;
+        if (e.TryGetValue("lib", out var lib)) return lib;
+        return e.TryGetValue("ref", out var r) ? ReadRef(Encoding.UTF8.GetString(r)) : null;
+    }
+    static byte[] ReadRef(string r)
+    {
+        var c = r.Split('\t'); if (c.Length != 5) return null;
+        try
+        {
+            using var f = File.OpenRead(Path.Combine(c[0], $"lib.{int.Parse(c[1]):D3}.pak"));
+            long off = long.Parse(c[2]); int len = int.Parse(c[3]);
+            if (off + len > f.Length) return null;   // 分片半截（写到一半失败 / 换成了更短的）
+            f.Seek(off, SeekOrigin.Begin); var b = new byte[len]; f.ReadExactly(b);
+            if (RefCheck && !string.Equals(Convert.ToHexString(SHA256.HashData(b)), c[4], StringComparison.OrdinalIgnoreCase)) return null;   // 被覆盖 / 不是这份
+            return b;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or FormatException) { return null; }
+    }
+    /// <summary>发布打包写进 pak 的一段（LibPack.OnPacked）：是本次编 / 命中的 iOS 库就把仓里的条目换成引用</summary>
+    internal static void Packed(string name, int shard, long off, int len, string sha)
+    {
+        if (RefDir == null || SrcDir != null || !name.EndsWith(".metallib", StringComparison.Ordinal)) return;
+        if (!IosKeys.TryGetValue(name[..^".metallib".Length], out var key)) return;
+        Store.Put(RefKey(key), new Dictionary<string, byte[]> { ["ref"] = Encoding.UTF8.GetBytes($"{RefDir}\t{shard}\t{off}\t{len}\t{sha}") });
+        Store.Delete(key);   // 先写引用再删原条：中间任何时刻按键都取得到
+        Interlocked.Increment(ref RefsWritten);
+    }
+    internal static int RefsWritten;
     /// <summary>源码存件目录（手机出包管线段；null = 不存）：DshApi 每次出库开头从宿主取（ios/onphone_pack_shader.h s2a_onphone_shader_capture_dir）</summary>
     internal static string SrcDir;
     /// <summary>iOS 库的 MSL 源写成 SrcDir/&lt;sha256(库字节)&gt;.metal（已有不重写）。按库字节内容寻址：批库（库名是批名、各键 _b 只是别名）、
@@ -1529,7 +1709,8 @@ static partial class Metal
         File.WriteAllBytes(tmp, src); File.Move(tmp, p, true);   // 先临时文件再改名：同一份库两路同时存，谁后到都是同样字节
     }
     // key：这份库在缓存仓里的键（命中或新写入的那个）。缓存寻址、并发闸、入仓留在这里，「怎么编」交给后端（MetalBackend.cs）
-    public static byte[] Compile(string target, string msl, string name, out string key)
+    // batch：多键合编的一批（批里每支都在封顶以内，按 p90 记账）；单支 / 一支成批的按源码大小记账（见 WeightMb）
+    public static byte[] Compile(string target, string msl, string name, out string key, bool batch = false)
     {
         var (b, ident) = T[target];
         if (DFailed) throw new DFailError(DFailWhy ?? "D 路已失效（宿主回调返回 2）");   // 一次出包里 D 坏了：后面每支的判定都一样，不再进宿主、不再落盘
@@ -1541,10 +1722,13 @@ static partial class Metal
         }
         var fname = Encoding.UTF8.GetBytes(name + ".metal");
         string kSrc = Key(new byte[] { 0 }), kNamed = null;
-        key = kSrc; var hit = Store.Get(kSrc);
-        if (hit == null) { kNamed = Key(Encoding.UTF8.GetBytes("\0" + name + "\0")); key = kNamed; hit = Store.Get(kNamed); }
-        if (hit != null) { St.AddOrUpdate(target + " reused", 1, (_, v) => v + 1); KeepSrc(target, hit["lib"], src); return hit["lib"]; }   // 命中：键含源码摘要，src 就是这份库的源码
-        Gate.Wait();
+        key = kSrc; var hit = GetLib(kSrc);
+        if (hit == null) { kNamed = Key(Encoding.UTF8.GetBytes("\0" + name + "\0")); key = kNamed; hit = GetLib(kNamed); }
+        var hitLib = LibOf(hit);
+        if (hitLib == null && hit != null && kNamed == null) { kNamed = Key(Encoding.UTF8.GetBytes("\0" + name + "\0")); key = kNamed; hitLib = LibOf(GetLib(kNamed)); }   // 源码键的引用坏了：再看带名键
+        if (hitLib != null) { St.AddOrUpdate(target + " reused", 1, (_, v) => v + 1); if (target == "ios") IosKeys[name] = key; KeepSrc(target, hitLib, src); return hitLib; }
+        if (hit != null) key = kSrc;   // 引用失效：当没命中，照常编、按源码键重新入仓   // 命中：键含源码摘要，src 就是这份库的源码
+        Gate.Wait(); long bud = TakeBudget(src.Length, batch);
         var sw = Stopwatch.StartNew();
         try
         {
@@ -1559,12 +1743,17 @@ static partial class Metal
             }
             key = data.AsSpan().IndexOf(fname) >= 0 ? kNamed : kSrc;
             long s0 = Stopwatch.GetTimestamp();
-            Store.Put(key, new Dictionary<string, byte[]> { ["lib"] = data, ["src"] = src });   // 源码随库入仓：批成员索引按键取库（Cached）时不经 MSL，存件靠它
+            // 源码随库入仓只在用得上时（12-11）：批成员索引按键取库（Cached）时不经 MSL，手机出包的管线段存件（KeepSrc）靠它——只有 SrcDir（手机出包进程）+ iOS 才读。
+            //   桌面 / Windows 出包从不读，原先每条都存一份，同一份 MSL 在缓存仓里存两遍（xl/<键> 的 b.metal 与这里的 src）：一款 9.9 万键的游戏约占仓一半
+            var files = new Dictionary<string, byte[]> { ["lib"] = data };
+            if (SrcDir != null && target == "ios") files["src"] = src;
+            Store.Put(key, files);
+            if (target == "ios") IosKeys[name] = key;
             KeepSrc(target, data, src); Interlocked.Add(ref StTicks, Stopwatch.GetTimestamp() - s0);
             St.AddOrUpdate(target + " compiled", 1, (_, v) => v + 1); Times.Add((sw.Elapsed.TotalSeconds, target, src.Length));
             return data;
         }
-        finally { Gate.Release(); }
+        finally { GiveBudget(bud); Gate.Release(); }
     }
     // 编不过的一句（出库清单 / 普查「直连编不过」列读它，截 160 字）：编译器的 error 行，去掉临时目录路径只留「文件名:行:列: error: …」；没有 error 行回 null（用整串）。
     //   11-02：原先命令行在前，160 字被 xcrun 参数占满，究极4 315 支编不过一支原文都没留下
@@ -1663,6 +1852,25 @@ static partial class Metal
         }
         catch (InvalidOperationException e) { Console.WriteLine("stop: " + e.Message); return 2; }
     }
+    /// <summary>单测入口（graphics/tools/direct/tests/t_metal_key_lanes.py）：--metal-lanes &lt;工作区&gt; &lt;支数&gt; &lt;每支源码字节&gt;。走真实的 Init → LiveLanes → Widen → 并发 Compile，
+    ///   路数 / 预算按环境（S2A_MEM_AVAIL_MB、S2A_JOBS、峰值 / p90）算；各支源码不同（不命中缓存），编译器由测试放在 PATH 前面的假 xcrun 记同时在编的个数</summary>
+    internal static int LanesCli(string[] a)
+    {
+        Store.Open(Path.Combine(a[0], "store"));
+        if (Init((Build.MacMetal, Build.MacRecord, "macosx"), null, a[0], 1) is { } broken) { Console.WriteLine("stop: " + broken); return 2; }
+        int n = int.Parse(a[1]); long bytes = long.Parse(a[2]);
+        int lanes = Build.LiveLanes("模拟"); long bud;
+        using (Widen(lanes, "模拟"))
+        {
+            lock (BudMu) bud = BudMb;
+            Parallel.For(0, n, new ParallelOptions { MaxDegreeOfParallelism = n }, i =>
+            {
+                string head = $"// k{i}\n"; Compile("mac", head + new string('x', (int)Math.Max(0, bytes - head.Length)), "k" + i);
+            });
+        }
+        Console.WriteLine($"lanes {lanes} budget {bud} weight {WeightMb(bytes, false)}"); Console.WriteLine(Summary());
+        return 0;
+    }
     static string EnvProblem()
     {
         try { _ = Directory.GetCurrentDirectory(); } catch (Exception e) { return $"当前工作目录已不存在（{e.Message}）"; }
@@ -1687,7 +1895,8 @@ static partial class Metal
         var parts = T.Keys.Select(t => $"{t} {St.GetValueOrDefault(t + " reused")} reused, {St.GetValueOrDefault(t + " compiled")} compiled, {St.GetValueOrDefault(t + " failed")} failed" + (St.GetValueOrDefault(t + " retried") > 0 ? $", {St[t + " retried"]} retried" : ""));
         var ts = Times.Select(x => x.S).OrderBy(x => x).ToList();
         var dist = ts.Count == 0 ? "" : $"; compile seconds: {ts.Count} compiles, sum {ts.Sum():F0} s, p50 {ts[ts.Count / 2]:F1} / p90 {ts[(int)(ts.Count * 0.9)]:F1} / max {ts[^1]:F1}";
-        return "Metal cache: " + string.Join("; ", parts) + dist;
+        string big; lock (BudMu) big = BigKeys == 0 ? "" : $"; oversized single keys {BigKeys} (memory by source size, at most {BigMaxRun} at once, waited {BigWaits}; metal memory peak {PeakUsedMb} of {BudMb} MB)";
+        return "Metal cache: " + string.Join("; ", parts) + dist + big;
     }
 }
 
@@ -1788,5 +1997,41 @@ static partial class LibPack
         var view = side.All;
         check(view is ISharedBytes, "Side.All 实现 ISharedBytes（发布打包据此给 ident）");
         @case("side", side.Get, view is ISharedBytes sb ? sb.Ident : null, names[..3]);
+
+        // ③ 分块暂存 + 发布打包边读边放（12-11 Windows 出 iOS 包峰值）：6 支各约 100 KB 的库，块 300 KB → 3 块（一条不跨块，期望按 300 000 ÷ (100 000 + 5) 手算每块 2 支）。
+        //   给 consumed 打包后：已封口的前 2 块读完即删，只剩还没封口的最后 1 块；每个键从索引取回的字节 = 原字节（按 Packed 读容器，不调被测打包）。
+        //   对照：同样的暂存不给 consumed（原样按键序）→ 3 块都还在
+        string[] six = Enumerable.Range(0, 6).Select(i => $"00000000000000a{i}_bv.metallib").ToArray();
+        var blobs = six.Select((n, i) => { var b = new byte[100_000]; new Random(4000 + i).NextBytes(b); return b; }).ToArray();
+        (Side S, string Dir) Fill(string label)
+        {
+            var dir = Path.Combine(tmp, label); Directory.CreateDirectory(dir);
+            var sd = new Side(dir, chunk: 300_000); for (int i = 0; i < 6; i++) sd.Put(six[5 - i], blobs[5 - i]);   // 写入顺序与键序相反：证明按暂存位置读
+            return (sd, dir);
+        }
+        var (s1, d1) = Fill("chunk-rel");
+        check(s1.LiveChunks == 3, $"分块：6 支 × 100 KB、块 300 KB → 3 块（实得 {s1.LiveChunks}）");
+        var o1 = Path.Combine(d1, "out"); Directory.CreateDirectory(o1);
+        var (bad1, _) = PackFiles(six, s1.Get, o1, "0a7dae3c1e7b", null, s1.Ident, consumed: s1.Release);
+        check(bad1.Count == 0 && s1.LiveChunks == 1, $"给 consumed 打包后已封口的 2 块读完即删、只剩未封口的 1 块（实得 {s1.LiveChunks} 块；{string.Join(" / ", bad1)}）");
+        var pk = new Packed(o1);
+        check(six.Select((n, i) => (n, i)).All(t => pk.Get(Convert.ToUInt64(t.n[..16], 16), 3)?.AsSpan().SequenceEqual(blobs[t.i]) == true),
+            "按暂存位置写分片后，每个键从索引取回的字节 = 原字节（索引仍按键序）");
+        var (s2, d2) = Fill("chunk-keep");
+        var o2 = Path.Combine(d2, "out"); Directory.CreateDirectory(o2);
+        var (bad2, _) = PackFiles(six, s2.Get, o2, "0a7dae3c1e7b", null, s2.Ident);
+        check(bad2.Count == 0 && s2.LiveChunks == 3, $"对照：不给 consumed（原样按键序）→ 3 块都还在（实得 {s2.LiveChunks}）");
+        // ④ 源码按仓里那份记（12-11 Windows 出 iOS 包峰值）：PutStored 不在 Side 源码文件里写字节（原始字节计数仍 0），取值 = 取值函数给的那份；
+        //   对照：同样的源码按 Put 写，原始字节计数 = 源码长度。之后同名 Put 实字节即换成实字节；源码条目没有存储身份（Ident null）
+        Directory.CreateDirectory(Path.Combine(tmp, "side4")); var side4 = new Side(Path.Combine(tmp, "side4"));
+        var msl = Encoding.UTF8.GetBytes("#include <metal_stdlib>\nkernel void main0() {}\n"); int loads = 0;
+        side4.PutStored("00000000000000b1_b.metal", () => { loads++; return msl; });
+        check(side4.Usage().TextRaw == 0 && side4.Get("00000000000000b1_b.metal")?.AsSpan().SequenceEqual(msl) == true && loads == 1 && side4.Has("00000000000000b1_b.metal"),
+            $"PutStored：Side 源码文件 0 字节（实得 {side4.Usage().TextRaw}），取值 = 仓里那份、调 1 次取值函数（实得 {loads}）");
+        check(side4.Ident("00000000000000b1_b.metal") == null, "PutStored 的源码条目没有存储身份");
+        side4.Put("00000000000000b2_b.metal", msl);
+        check(side4.Usage().TextRaw == msl.Length, $"对照：Put 写同样的源码，原始字节 = {msl.Length}（实得 {side4.Usage().TextRaw}）");
+        side4.Put("00000000000000b1_b.metal", Encoding.UTF8.GetBytes("override"));
+        check(side4.Text("00000000000000b1_b.metal") == "override" && loads == 1, "同名再 Put 实字节就换成实字节，不再调取值函数");
     }
 }

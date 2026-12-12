@@ -1178,6 +1178,31 @@ internal static unsafe class Program
                     .Where(d => d.GetProperty("method").GetString() == "QueryAmpereComputeC0Layout").Select(d => d.GetProperty("value").GetString()).ToArray();
                 Check(layout.Length >= 1 && layout.All(v => v == "1,2,3,256,16,5,6,8"), "NVN2 compute c0 layout read from its control (" + string.Join(" | ", layout) + ")");
             }
+            var hmmaCode = Enumerable.Range(0, 8).Select(i => MovC(i + 4, 0, i)).ToList();
+            hmmaCode.Add(Ins(0x23c, (16, 0), (24, 4), (32, 8), (64, 10), (75, 1)));
+            hmmaCode.Add(Ins(0xb82, (16, 12), (24, 255), (38, 0x10), (73, 5)));
+            hmmaCode.Add(Ins(0x386, (24, 12), (73, 4), (76, 1)));
+            hmmaCode.Add(Ins(0x386, (24, 12), (32, 1), (40, 4), (73, 4), (76, 1)));
+            hmmaCode.Add(exit);
+            var hmmaStage = Nvn2(null, A(hmmaCode.ToArray()), 5, csFacts);
+            byte[] hmmaReq = Patch(RequestJson(profile, "compute", 2, 1, "nvn2-hmma", cs: cs, localSize: 64, sharedBytes: 0x100),
+                (0, hmmaStage.code, hmmaStage.ctl, hmmaStage.c1));
+            using (JsonDocument doc = ParseResult(DirectShaderCompiler.Compile(hmmaReq)))
+            {
+                uint[] words = MemoryMarshal.Cast<byte, uint>(doc.RootElement.GetProperty("content")
+                    .GetProperty("stages")[0].GetProperty("spirv").GetBytesFromBase64()).ToArray();
+                HashSet<uint> unsignedTypes = [], rowTypes = [];
+                int loads = 0;
+                for (int i = 5; i < words.Length; i += (int)(words[i] >> 16))
+                {
+                    uint op = words[i] & 0xffff;
+                    if (op == 21 && words[i + 2] == 32 && words[i + 3] == 0) unsignedTypes.Add(words[i + 1]);
+                    if (op == 23 && words[i + 3] == 4 && unsignedTypes.Contains(words[i + 2])) rowTypes.Add(words[i + 1]);
+                    if (op == 61 && rowTypes.Contains(words[i + 1])) loads++;
+                }
+                Check(loads == 8, $"NVN2 runtime HMMA: expected eight packed row loads, got {loads}");
+            }
+
             // 控制段 +0x58 是 64、请求说 32：按 NVN2 控制段核出不一致（读的是 +0x58，不是 Switch 1 的 +0x748）
             string mismatch = Fail(Patch(RequestJson(profile, "compute", 2, 1, "nvn2-compute-mismatch", cs: cs, localSize: 32, sharedBytes: 0x100), (0, cs2.code, cs2.ctl, cs2.c1)));
             Check(mismatch != null && mismatch.StartsWith("CONTROL_MISMATCH") && mismatch.Contains("control 64x1x1 shared 256"), "NVN2 compute control facts come from +0x58 / +0x64: " + mismatch);

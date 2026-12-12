@@ -75,6 +75,11 @@ namespace Ryujinx.HLE
         //   照旧按 MultiplayerMode（LdnRyu）建中继客户端。没有平台发现（Mac）或发现起不来时为 false，走双协议自动
         public static bool LdnPlatformDiscovery;
 
+        // 离线网页小程序（BrowserApplet，Shim Offline）：宿主显示游戏自带页面（services WebPage 设）。参数：请求、页面发给游戏的内容消息、页面结束（退出原因、最后 URL，任何线程，
+        //   恰好一次）。返回 null = 宿主这次不显示，小程序照旧答 WindowClosed。Null（单测 / 没有宿主）= 照旧
+        public static System.Func<Ryujinx.HLE.HOS.Applets.Browser.S2AWebRequest, System.Action<string>, System.Action<Ryujinx.HLE.HOS.Applets.Browser.WebExitReason, string>,
+            Ryujinx.HLE.HOS.Applets.Browser.IS2AWebPage> OfflineWebPage;
+
         // Platform JPEG encoding; null preserves the existing Skia implementation on default hosts.
         public static Ryujinx.HLE.UI.ScreenshotJpegEncoder EncodeScreenshotJpeg;
 

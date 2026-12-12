@@ -10,15 +10,17 @@ import sys
 import tempfile
 from pathlib import Path
 from xml.etree import ElementTree
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '..', 'tools'))
+import dotnet_timeout  # noqa: E402  # dotnet build-class time limits start once the same-tree C# lock is held
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 
 
 def run(args, env, *, ok=True, cwd=ROOT):
-    result = subprocess.run(args, env=env, cwd=cwd, text=True, encoding="utf-8",
+    result = subprocess.run(args, cwd=cwd, text=True, encoding="utf-8",
                             errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            timeout=180)
+                            **dotnet_timeout.kw(args, 180, env))
     print(result.stdout, end="", flush=True)
     if ok and result.returncode:
         raise RuntimeError(f"host command exited {result.returncode}")
@@ -210,6 +212,12 @@ def main():
                        "--endjob-probe", str(Path(temporary) / "out"), "--data-root=" + str(Path(temporary) / "data")], env)
             if "✓ 出包异常收尾撤登记" not in out.stdout:
                 raise RuntimeError("endjob probe did not report success")
+        # #3081：控制口 /build 作业没起来回 409（原先先回 ok）、自动更新连败退避 2→30 分钟（UI.Snapshots/ControlBuildProbe.cs）
+        with tempfile.TemporaryDirectory(prefix="s2arm-control-build-probe-") as temporary:
+            out = run([dotnet, "run", "--project", str(probe), "--no-build", "--configuration", "Release", "--",
+                       "--control-build-probe", str(Path(temporary) / "out"), "--data-root=" + str(Path(temporary) / "data")], env)
+            if "✓ 控制口出包回执与自动更新退避" not in out.stdout:
+                raise RuntimeError("control build probe did not report success")
         # #2191：出包时只挡正在出的那一款，别的款的金手指 / 删除 / 移动照常（UI.Snapshots/PackMutexProbe.cs）
         with tempfile.TemporaryDirectory(prefix="s2arm-pack-mutex-probe-") as temporary:
             out = run([dotnet, "run", "--project", str(probe), "--no-build", "--configuration", "Release", "--",

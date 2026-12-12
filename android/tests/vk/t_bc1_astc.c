@@ -27,6 +27,7 @@ void nvn_plat_log(int level, const char *category, const char *message) {
 
 int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_bc_upload_time")) return bc_timing;
+    if (!strcmp(name, "nvk_bc1_fused_alpha")) return 0;  // plain_snapshot 用旧解排调用数验证快照复用。
     return backend_fixture_flag(name, dflt);
 }
 

@@ -2524,7 +2524,8 @@ static uint32_t thr_pause(thr_t *t) {
         arm_thread_state64_t st; arm_neon_state64_t ns; mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
         int guest = !atomic_load(&t->in_svc) && thread_get_state(t->mport, ARM_THREAD_STATE64, (thread_state_t)&st, &n) == KERN_SUCCESS && pc_in_guest_text(__darwin_arm_thread_state64_get_pc(st));
         if (guest) { mach_msg_type_number_t nn = ARM_NEON_STATE64_COUNT; thread_get_state(t->mport, ARM_NEON_STATE64, (thread_state_t)&ns, &nn); }
-        else in_host = thr_in_host_call(t);   // 挂住时读目标的切栈槽：在切过栈的宿主调用里 = 回客体前必经钩子
+        else if (thr_in_host_call(t)) in_host = 1;   // 挂住时读目标的切栈槽：在切过栈的宿主调用里 = 回客体前必经钩子。
+        //   见到一次就一直算：它出宿主调用到进钩子（s2a_guest_return → pause_park）之间槽已清、还没停住，这段路上某一轮读到「不在」不改结论
         pthread_mutex_unlock(&g_susp_mu);   // 先放 g_susp_mu 再拿 G（thr_pc_lr 是持 G 再拿 g_susp_mu）
         if (guest) {
 #ifdef S2A_UNIT_TEST
@@ -2552,6 +2553,13 @@ static uint32_t thr_pause(thr_t *t) {
             usleep(1000); continue;
         }
         if (now_ns() - t0 > 2000000000ull) {
+            // 判死前在 G 下重查一次：循环开头查过停住 / 系统调用之后、本轮挂起之前，目标可能刚停进 pause_park（置了 paused_ack、睡在条件等待里）
+            //   或刚进系统调用——本轮读到的现场「不在游戏代码、不在系统调用」已过时。回到开头按正常路径收（12-10 / 12-11 Mac 实机单测偶发判死：
+            //   最后一次挂住时 pc 落在 __psynch_cvwait、lr _pthread_cond_wait，正是 pause_park 的等待）
+            glock();
+            const int settled = t->exited || !atomic_load(&t->pause) || atomic_load_explicit(&t->paused_ack, memory_order_acquire) || atomic_load(&t->in_svc);
+            pthread_mutex_unlock(&G);
+            if (settled) continue;
             // 取证（D-QJTH）：目标这 2 秒一直在宿主代码里（不在游戏代码、不在系统调用）——记下最后一次挂住时的 pc / lr 落在哪个宿主函数，
             //   定它是在哪种宿主调用里长时间不回（图形 API 等 GPU？），再判该等它回游戏代码还是直接致命
             uint64_t pc = __darwin_arm_thread_state64_get_pc(st), lr = __darwin_arm_thread_state64_get_lr(st); Dl_info di = {0}, dl = {0};

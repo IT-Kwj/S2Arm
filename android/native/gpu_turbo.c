@@ -247,7 +247,7 @@ static void *gpu_turbo_main(void *arg) {
     struct s2a_turbo_state state;
     s2a_turbo_reset_all(&state);
     struct gq_src gq = {0};
-    int active = 0, unavailable = 0, kick = atomic_load(&g_kick);
+    int active = 0, unavailable = 0, calm_wins = 0, kick = atomic_load(&g_kick);
     uint64_t next_tick = 0, next_stat = 0, stat_ns = 0;
     uint64_t stat_proc = 0, stat_thread = 0, stat_fw = 0, stat_ft = 0;
     while (!atomic_load(&g_stop)) {
@@ -302,6 +302,23 @@ static void *gpu_turbo_main(void *arg) {
                     if (gq.time > stat_ft && gq.work >= stat_fw)
                         win.avg_khz = (uint32_t)((gq.work - stat_fw) / (gq.time - stat_ft));
                     log_window(&win);
+                    unsigned slow_cnt = hist[2] + hist[3] + hist[4] + hist[5] + hist[6] + hist[7];
+                    if (active && in.mode == S2A_TURBO_AUTO) {
+                        if (slow_cnt == 0) {
+                            if (++calm_wins >= 2) {
+                                if (!gpu_turbo_set(0)) {
+                                    active = 0;
+                                    calm_wins = 0;
+                                    s2a_turbo_reset_all(&state);
+                                    turbo_log("GPU 锁频关 原因=稳态0慢帧10s自动节能释放");
+                                }
+                            }
+                        } else {
+                            calm_wins = 0;
+                        }
+                    } else {
+                        calm_wins = 0;
+                    }
                 }
                 stat_ns = now;
                 next_stat = now + S2A_TURBO_STAT_NS;

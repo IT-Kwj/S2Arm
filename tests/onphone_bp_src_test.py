@@ -55,7 +55,7 @@ def method(src, sig, required=True):
 
 
 SRC = (R / "graphics/tools/direct/dsh/batch/Build.cs").read_text(encoding="utf-8")
-COMPILE = method(SRC, "    public static byte[] Compile(string target, string msl, string name, out string key)")
+COMPILE = method(SRC, "    public static byte[] Compile(string target, string msl, string name, out string key, bool batch = false)")
 CACHED = method(SRC, "    public static byte[] Cached(string target, string key)")
 KEEP = method(SRC, "    static void KeepSrc(string target, byte[] lib, byte[] src)", required=False)
 SRCDIR = "" if KEEP else "    internal static string SrcDir;\n"   # 改前的 Build.cs 没有存件：照样编得过，读数就是「全缺」
@@ -93,9 +93,14 @@ static partial class Metal {
     static readonly SemaphoreSlim Gate = new(1);
     static readonly ConcurrentDictionary<string, long> St = new();
     static readonly ConcurrentBag<(double S, string Target, int Bytes)> Times = new();
+    // 缓存仓条目取库（Build.cs Metal.LibOf：lib 字节或指向产物的 ref）：本测的条目都带 lib；库名 → 仓键（发布后换引用用）只记不读
+    static byte[] LibOf(Dictionary<string, byte[]> e) => e != null && e.TryGetValue("lib", out var l) ? l : null;
+    static Dictionary<string, byte[]> GetLib(string key) => Store.Get(key);   // 引用键（Build.cs RefKey）本测不出现
+    internal static readonly ConcurrentDictionary<string, string> IosKeys = new();
     static volatile bool DFailed; static string DFailWhy;
     static long CcTicks, StTicks;   // 编译 / 入仓计时（Build.cs Metal.CcTicks / StTicks，分段读数用）：本测不读
     static bool FixedLanes;   // 手机编译路数控制器（MetalBackend.cs）：本测是 Mac 出库路径，恒关
+    static long TakeBudget(long bytes, bool batch) => 0; static void GiveBudget(long t) {}   // metal 内存记账（Build.cs）：本测单线程只测出库路径，换成空操作
     static class PhoneLanes { public static bool IsServiceKilled(string m) => false; public static void Killed(string m) { } }
 __SRCDIR__
 __METHODS__

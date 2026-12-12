@@ -28,6 +28,7 @@ enum {   // 段号（顺序即执行顺序）
     S2A_OPP_PACKAGE,        // 程序包：ship_ext.py program + meta / 未签名清单（Python）
     S2A_OPP_SIGN,           // 签名：用手机上的签名证书签程序库（ios/program_resign.m；没证书只提示，不拦）
     S2A_OPP_INSTALL,        // 装进游戏库：程序包与资源包改名就位、写清单，刷新游戏库
+    S2A_OPP_PREBUILD,       // 预建开局管线：这一款开局的前半段提前跑，按种子把首装开局那一段的管线建进本机归档（graphics/nvn nvn_pso_prebuild）
     S2A_OPP_COUNT
 };
 

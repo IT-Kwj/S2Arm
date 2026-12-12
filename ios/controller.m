@@ -442,7 +442,7 @@ static _Atomic int32_t g_slot_sticks[S2A_IOS_MAX_PADS][4];
 static _Atomic int g_slot_live = 1;    // 占到的最高槽位 + 1（触屏也算一位，同 Mac 键盘）
 static _Atomic int g_slots_active;     // 前台才喂槽 1–3（后台清零，同 pad.c s2a_pad_set_active）
 // 单只一代 Joy-Con 的样式（#2244 D-75PV：iPad 上拆开的两只都被配成 Pro，游戏手柄设置要横握、样式收左 / 右单只）：
-//   g_slot_phys = 每格实体是不是单只（左 8 / 右 16，planSlots 写，服务层任意线程读）；g_slot_game = 服务层告诉的这一格现在报给游戏的样式（s2a_vpad_set_slot_style）。
+//   g_slot_phys = 每格实体样式（单只左 8 / 右 16、合起来的一对 4，pad_profile.h s2a_pad_slot_phys；planSlots 写，服务层任意线程读）；g_slot_game = 服务层告诉的这一格现在报给游戏的样式（s2a_vpad_set_slot_style）。
 //   两者都是同一只单只时采样换回物理键位（pad_profile.h s2a_pad_single_physical），同 Mac 宿主照它那一格定原始方向 / 横握（macos/front_mac.m）
 static _Atomic int g_slot_phys[S2A_IOS_MAX_PADS], g_slot_game[S2A_IOS_MAX_PADS];
 static void slot_single_physical(int slot, uint32_t *buttons, int32_t axes[4]) {
@@ -908,8 +908,10 @@ static void pad_face_sync(void) {
     for (int i = 0; i < S2A_IOS_MAX_PADS; i++) { old[i] = _slotOwner[i]; _slotId[i] = NULL; _slotOwner[i] = nil; }
     for (int j = 0; j < n; j++) if (slot_of[j] >= 0) { _slotId[slot_of[j]] = ids[j]; _slotOwner[slot_of[j]] = ctrls[j]; }
     for (int i = 0; i < S2A_IOS_MAX_PADS; i++) {   // 每格实体样式（#2244）：单只左 8 / 右 16，别的 0（一对 / Pro / NS2 Pro 照服务层原来的配法，不在这里改）
-        GCController *c = _slotOwner[i]; int phys = c ? s2a_pad_single_joycon(c.productCategory, c.extendedGamepad != nil) : 0;
-        if (atomic_exchange(&g_slot_phys[i], phys) != phys && phys) LOG("系统手柄：玩家 %d 是单只 Joy-Con（%s），游戏收单只样式时报这一侧", i + 1, phys == 1 << 3 ? "左" : "右");
+        GCController *c = _slotOwner[i]; int phys = c ? s2a_pad_slot_phys(c.productCategory, c.extendedGamepad != nil) : 0;
+        if (atomic_exchange(&g_slot_phys[i], phys) != phys && phys)
+            LOG("系统手柄：玩家 %d 是%s，游戏收%s样式时报这%s", i + 1, phys == 1 << 3 ? "单只 Joy-Con（左）" : phys == 1 << 4 ? "单只 Joy-Con（右）" : "合起来的一对 Joy-Con",
+                phys == 1 << 2 ? "双 Joy-Con " : "单只", phys == 1 << 2 ? "一对" : "一侧");
     }
     // 系统玩家号（#2142）：分到槽的手柄按槽号设 playerIndex（玩家灯固定亮第 N 颗），没分到的清掉。一般 iOS 游戏都会设；有的兼容 Pro 手柄
     //   （D-FZCQ / D-4X5W 同型、盖世小鸡启明星 NS 蓝牙）没被分配玩家号就不送体感：打开传感器后只回 1 个全 0 样本，原装 Pro 不在乎（约 240 个 / 秒）
@@ -1300,7 +1302,7 @@ void s2a_controller_set_foreground(int foreground) {
 //   read_pad 读槽 1–3。槽 0（玩家 1）服务层走 s2a_pad_read_ex，这里不代读——那次读会清掉 pad.c 的短按锁存，回零
 __attribute__((visibility("default"), used)) int s2a_vpad_pad_count(void) { return atomic_load(&g_slot_live); }
 // 单只 Joy-Con 样式（#2244，同 Mac 游戏窗口 macos/front_mac.m 的同名导出；服务层 InputPump 按符号查，四个都在才接）：
-//   s2a_vpad_slot_style：这一格的实体样式（单只左 8 / 右 16，别的 0）——多手柄时 SetPrimary 照它配格（SlotPick：游戏收就用）
+//   s2a_vpad_slot_style：这一格的实体样式（单只左 8 / 右 16、合起来的一对 4，别的 0）——多手柄时 SetPrimary 照它配格（SlotPick：游戏收就用）
 //   s2a_vpad_joycon_style：玩家 1 是单只时它那一侧（FollowJoyconStyle：只有一个手柄时游戏收这个样式就改成它）
 //   s2a_vpad_set_style / s2a_vpad_set_slot_style：每次改配告诉宿主每格现在报给游戏的样式，宿主据此给物理键位还是横握视角（slot_single_physical）
 __attribute__((visibility("default"), used)) int s2a_vpad_slot_style(int slot) { return slot >= 0 && slot < S2A_IOS_MAX_PADS ? atomic_load(&g_slot_phys[slot]) : 0; }

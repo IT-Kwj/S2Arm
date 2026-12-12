@@ -16,7 +16,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[4]
 source = (ROOT / 'graphics/tools/direct/dsh/batch/Build.cs').read_text(encoding='utf-8')
-signature = '    public static byte[] Compile(string target, string msl, string name, out string key)'
+signature = '    public static byte[] Compile(string target, string msl, string name, out string key, bool batch = false)'
 assert source.count(signature) == 1, 'Metal.Compile signature must be unique'
 start = source.index(signature)
 brace = source.index('{', start)
@@ -71,7 +71,8 @@ sealed class FakeBackend : IMetalBackend {   // 编译后端（MetalBackend.cs �
 }
 static class Metal {
     public static readonly Dictionary<string, (IMetalBackend B, byte[] Ident)> T = new() {
-        ["mac"] = (new FakeBackend(), Encoding.UTF8.GetBytes("synthetic-compiler")) };
+        ["mac"] = (new FakeBackend(), Encoding.UTF8.GetBytes("synthetic-compiler")), ["ios"] = (new FakeBackend(), Encoding.UTF8.GetBytes("synthetic-compiler")) };
+    public static string SrcDir;   // 手机出包的存件目录（Build.cs Metal.SrcDir）：null = 桌面 / Windows 出包
     static volatile bool DFailed; static string DFailWhy;
     static long CcTicks, StTicks;   // 编译 / 入仓计时（Build.cs Metal.CcTicks / StTicks，分段读数用）：本测不读
     public static string Work;
@@ -81,9 +82,15 @@ static class Metal {
     public static byte[] Output = new byte[] {1, 2, 3};
     public static int CompilerCalls;
     static void KeepSrc(string target, byte[] lib, byte[] src) {}
+    // 缓存仓条目取库（Build.cs Metal.LibOf：lib 字节或指向产物的 ref）：本测的假仓只有 lib；库名 → 仓键（发布后换引用用）只记不读
+    static byte[] LibOf(Dictionary<string, byte[]> e) => e != null && e.TryGetValue("lib", out var l) ? l : null;
+    static Dictionary<string, byte[]> GetLib(string key) => Store.Get(key);   // 引用键（Build.cs RefKey）本测不出现
+    public static readonly ConcurrentDictionary<string, string> IosKeys = new();
     // 手机编译路数（MetalBackend.cs PhoneLanes）：本测走桌面路径，FixedLanes 恒 false，编译服务被杀的重试分支不进
     static readonly bool FixedLanes = false;
     static class PhoneLanes { public static bool IsServiceKilled(string m) => false; public static void Killed(string m) {} }
+    // metal 内存记账（Build.cs Metal.TakeBudget / GiveBudget，单键超封顶按源码大小记）：本测只测缓存，单线程不会超预算，换成空操作
+    static long TakeBudget(long bytes, bool batch) => 0; static void GiveBudget(long t) {}
 __METHOD__
 }
 static class TestProgram {
@@ -125,6 +132,19 @@ static class TestProgram {
         Metal.Output = Encoding.UTF8.GetBytes("synthetic global constructor: 另一名称.metal");
         byte[] other = Compile("另一名称", out var otherKey);
         Check(Metal.CompilerCalls == before + 1 && otherKey == Expected("另一名称") && !other.SequenceEqual(named), "other filename cannot reuse named library");
+        // 缓存仓不再存第二份源码（12-11）：桌面出包（SrcDir = null）入仓只有 lib；手机出包（SrcDir + iOS）才带 src（管线段存件靠它）；
+        //   去掉 src 后命中照旧（只读库，不重编）
+        Store.Entries.Clear(); Metal.Output = new byte[] {1, 2, 3};
+        Compile("plain", out var dk);
+        Check(Store.Entries[dk].Keys.SequenceEqual(new[] {"lib"}), "desktop cold entry stores only lib (no second MSL copy)");
+        int calls = Metal.CompilerCalls;
+        byte[] dh = Compile("plain", out var dk2);
+        Check(dh.SequenceEqual(new byte[] {1, 2, 3}) && dk2 == dk && Metal.CompilerCalls == calls, "hit on a src-less entry returns the library without recompiling");
+        Store.Entries.Clear(); Metal.SrcDir = Metal.Work;
+        CountedHash.Count = 0; Store.Reads.Clear();
+        Metal.Compile("ios", "synthetic MSL", "plain", out var pk);
+        Check(Store.Entries[pk].TryGetValue("src", out var ps) && Encoding.UTF8.GetString(ps) == "synthetic MSL", "phone iOS entry keeps src for the pipeline stage");
+        Metal.SrcDir = null;
         return failures == 0 ? 0 : 1;
     }
 }

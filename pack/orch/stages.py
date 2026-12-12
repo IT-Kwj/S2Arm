@@ -372,13 +372,6 @@ def community_selection(env, pid, bid):
     return dirs, selection, on
 
 
-def step_only_table(path):
-    """帧率表只有 build / speed 行（至少一行 speed）：游戏按实测帧时推进的款（键页槽由 runtime/src/fps.c 每次出图写），不放开帧率、不改指令"""
-    rows = [line.split('#', 1)[0].split() for line in path.read_text(encoding='utf-8', errors='replace').splitlines()]
-    rows = [r for r in rows if r]
-    return any(r[0] == 'speed' for r in rows) and all(r[0] in ('build', 'speed') for r in rows)
-
-
 def rewrite_plan(game, current, deps):
     env = deps.env
     main, npdm = current / 'exefs/main', current / 'exefs/main.npdm'
@@ -407,7 +400,7 @@ def rewrite_plan(game, current, deps):
         print(line, file=sys.stderr)
     # 我方帧率表（c 行改指令）只在内部对照口径 S2A_CAPS_OWN=1 进包，同 stage_rewrite.sh FT（11-18，#1607：60 帧关着游戏也被解锁）
     #   只有 build / speed 行的表（实时步长表）不提高帧率、不改指令，只让宿主每次出图把实测帧时写进槽：缺省口径也进包，同 stage_rewrite.sh
-    fps = fps if fps and (env.get('S2A_CAPS_OWN') == '1' or step_only_table(fps)) else None
+    fps = fps if fps and (env.get('S2A_CAPS_OWN') == '1' or fn_match.step_only(fps)) else None
     # fix：游戏缺陷修补表（改写器 fix_rows）：仓库源表或展开结果，改写器直接读，不进产物根
     dirs, selection, on = community_selection(env, pid, bid)
     if env.get('S2A_COMMUNITY_SELECT'):

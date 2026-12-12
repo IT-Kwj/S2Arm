@@ -49,6 +49,11 @@ s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
     "$android_dir/app/src/main/java/org/s2arm/android/PrivateFilesAccess.java" \
     "$android_dir/tests/PrivateFilesAccessTest.java"
 s2a_gate_step java -ea -cp "$out/java" org.s2arm.android.PrivateFilesAccessTest
+# 游戏内返回键防误触状态机（2 秒窗口 / 边界 / 超时重武装 / reset / 时钟回拨保护）
+s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/BackExitGuard.java" \
+    "$android_dir/tests/BackExitGuardTest.java"
+s2a_gate_step java -ea -cp "$out/java" org.s2arm.android.BackExitGuardTest
 # Diagnostic archive preflight: synthetic names and sizes only; never reads logs.
 s2a_gate_step bash "$android_dir/tests/diagnostics/run.sh"
 # Capacity selection is shared by the production Android host implementation.
@@ -459,6 +464,8 @@ s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/dirty_log_serial_mutation_test
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/dirty_log_serial_link_test.py"
 # 每笔 resolve 的地址换算 / 序号查存储备忘：别名发布副本 / 长度、序号 g_ser_gen，3 个变异各撤一处必红
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/resolve_memo_mutation_test.py"
+# resolve_log 跨 64 页字合并连续脏区间：撤合并 / 桥接间隙 / 漏尾冲 / 错查尾字旧位 / 撤非对齐裁剪 / 撤单段上限，6 个变异各撤一处必红（纯宿主 C）
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/buf_log_coalesce_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/tex_bl_dirty_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/ts_true_mutation_test.py"
 # ReadTexels 读 GPU 内容（rp_read_texels.inc / 旁路段 / rp_entry 分支）：等之前的活、提交锁、行距片距、READBACK 与块对齐、栅栏推进、提交内拒绝、修前，各撤一处必红（纯宿主 C）
@@ -478,6 +485,14 @@ s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/rp_rec_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/rp_state_thread_mutation_test.py"
 # OP_BIND_TEX1 快路：不写槽 / 不升分离槽代号 / AT 也走快路，3 个变异各撤一处必红（纯宿主 C）
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/tex1_fast_mutation_test.py"
+# Step 2D8-C：写保护预过滤（避免已 PG_PROT 页发无谓 CAS RMW）+ resolve_log 整字快清 + 长帧 mp_n 诊断（含 ASan/UBSan + 6 变异负控）
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/dirty_fast_clear_mutation_test.py"
+# Step 2D8-C2：冷池加保护自适应前瞻窗（nvk_dirty_rearm_win）+ MP_FAULT/PROACTIVE 瞬时退避 + 三类 mp 分账（含 ASan/UBSan + 5 变异负控）
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/dirty_rearm_win_mutation_test.py"
+# 绑定热路径 UBO 异步填充槽扩容、C1 预热与长帧分账：5 组点变异各撤一处必红（纯宿主 C + ASan/UBSan）
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/bind_dq_headroom_mutation_test.py"
+# C1 零表落位：重复重拷 / 建不出来不回退 / 硬帽失效 / 会话收尾不换代 / 永久回退还分配 / 签名不判内容 / 签名不含指针，7 处撤改各必红（纯宿主 C）
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/c1_persist_mutation_test.py"
 # 原创 Maxwell 经生产请求、真实编译器与生产结果解析；GPU 像素由 Vulkan 门禁另验。
 s2a_gate_step "$PY" "$android_dir/tests/gs_compiler_chain_test.py"
 # 细分请求保留 GS 空槽，用真实统一编译器生成并装载 TCS/TES。

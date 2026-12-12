@@ -970,6 +970,40 @@ class GameImgResume(Base):
         self.dev = dev
         push.plan(dev, self.pk, self.w, full=True, say=self.log.append); push.send(dev, self.pk, self.w, say=self.log.append)
 
+    def mac_large_image_error(self, error):
+        dev = self.device()
+        mac = push.Devicectl("phone", "app", self.w, "U", "devpush", env={"S2A_DC_FALLBACK_MAX": "1024"})
+        mac.say = self.log.append
+        mac.dp.call = mock.Mock(return_value=(1, error))
+        mac.put = mock.Mock()
+        dev.put_big = mac.put_big
+        with mock.patch.object(push, "avail_mem", return_value=8192), mock.patch.object(time, "sleep"):
+            with self.assertRaises(push.Fail) as cm:
+                self.push_it(dev)
+        mac.put.assert_not_called()
+        self.assertEqual(mac.dp.call.call_count, 4)   # 两轮直写，每轮流式重试一次
+        return str(cm.exception)
+
+    def test_mac_large_image_missing_usb_needs_cable_to_resume(self):
+        m = self.mac_large_image_error("找不到设备 U: device not found")
+        self.assertIn("USB 看不到手机", m)
+        self.assertIn("game.img", m)
+        self.assertIn("无法无线传输", m)
+        self.assertIn("用数据线", m)
+        self.assertIn("解锁", m)
+        self.assertIn("重新装到 iPhone", m)
+        self.assertIn("核对一致后会续传", m)
+        self.assertTrue(localized(m), m)
+
+    def test_wireless_hint_requires_both_missing_usb_and_size_limit(self):
+        self.assertNotIn("无法无线传输", self.mac_large_image_error("device socket io failed"))
+        dev = self.device()
+        dev.put_big = mock.Mock(side_effect=push.Fail("找不到设备 U: device not found"))
+        with self.assertRaises(push.Fail) as cm:
+            self.push_it(dev)
+        self.assertNotIn("无法无线传输", str(cm.exception))
+        self.assertIn("续传", str(cm.exception))
+
     def test_v3_img_manifest_plans(self):   # v0.3.0 单一 IMG 的清单是 v3（pack/img.py convert）：照推，game.img 直写（原先只认 v2，启动器 / dev_run 推 IMG 报「资源包不是 v2」）
         (self.pk / "manifest.json").write_text('{"version": 3, "format": "img", "imgFile": "game.img", "index_sha256": "x"}')
         self.dev = Fake({}); push.plan(self.dev, self.pk, self.w, full=True, say=self.log.append)

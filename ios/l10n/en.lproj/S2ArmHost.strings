@@ -48,6 +48,8 @@
 "cheats.unnamed" = "Untitled";
 "cheats.mac.settings" = "Game Settings";
 "cheats.mac.empty" = "No cheats for this game";
+"mouse.capture.hint.title" = "Mouse captured";
+"mouse.capture.hint.body" = "Moving the mouse turns the camera; press Esc to release it. To stop capturing: Controller settings → Mouse → Moving the mouse, choose “Does nothing” (this game only).";
 "cheats.mac.readError" = "Couldn’t read cheats";
 "common.cancel" = "Cancel";
 "common.delete" = "Delete";
@@ -823,8 +825,8 @@
 "initFail.reason.generic" = "Something went wrong during startup.";
 "initFail.reason.files" = "Game files are missing. Import them again: in S2Arm on your computer, choose \"Push to iPhone\" for this game again.";
 "initFail.reason.files.tv" = "Game files are missing. Import them again: in S2Arm on your computer, choose \"Install on Apple TV\" for this game again.";
-"initFail.reason.shaders" = "This device's graphics chip can't run S2Arm (it needs an A13 / M1 or newer chip). Try a newer iPhone or iPad.";
-"initFail.reason.shaders.tv" = "This device's graphics chip can't run S2Arm (it needs an A13 / M1 or newer chip). Try a newer device.";
+"initFail.reason.shaders" = "This device's graphics chip can't run S2Arm (it needs an A14 / M1 or newer chip). Try a newer iPhone or iPad.";
+"initFail.reason.shaders.tv" = "This device's graphics chip can't run S2Arm (it needs an A14 / M1 or newer chip). Try a newer device.";
 "initFail.reason.heap" = "This game needs more memory. It has been noted, so tap Start again and it will run.";
 "initFail.reason.exec" = "The system won't let this game's code run: the signature on this game's program isn't accepted. In S2Arm on your computer, choose \"Push to iPhone\" for this game to reinstall it, then open it again.";
 "initFail.reason.exec.tv" = "The system won't let this game's code run: the signature on this game's program isn't accepted. In S2Arm on your computer, choose \"Install on Apple TV\" for this game to reinstall it, then open it again.";
@@ -852,6 +854,7 @@
 "onphonePack.stage.package" = "Program package";
 "onphonePack.stage.sign" = "Sign";
 "onphonePack.stage.install" = "Add to your library";
+"onphonePack.stage.prebuild" = "Prepare the first launch";
 "onphonePack.stage.all" = "All steps";
 "onphonePack.stageOf" = "Step %d of %d: %@";
 "onphonePack.status.done" = "Done";

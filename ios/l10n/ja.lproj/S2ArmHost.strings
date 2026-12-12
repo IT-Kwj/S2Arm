@@ -47,6 +47,8 @@
 "cheats.unnamed" = "無題";
 "cheats.mac.settings" = "ゲーム設定";
 "cheats.mac.empty" = "このゲームにチートの項目はありません";
+"mouse.capture.hint.title" = "マウスをロックしました";
+"mouse.capture.hint.body" = "マウスを動かすとカメラが回転します。Esc で解除できます。ロックしないようにするには：コントローラー → マウス → マウスを動かすと で「何もしない」を選びます（このゲームだけ）。";
 "cheats.mac.readError" = "チートを読み込めませんでした";
 "common.cancel" = "キャンセル";
 "common.delete" = "削除";
@@ -817,8 +819,8 @@
 "initFail.reason.generic" = "起動中に問題が発生しました。";
 "initFail.reason.files" = "ゲームファイルが見つかりません。もう一度インポートしてください：コンピュータの S2Arm で、このゲームの「iPhone に送る」をもう一度選んでください。";
 "initFail.reason.files.tv" = "ゲームファイルが見つかりません。もう一度インポートしてください：コンピュータの S2Arm で、このゲームの「Apple TV にインストール」をもう一度選んでください。";
-"initFail.reason.shaders" = "このデバイスのグラフィックチップでは S2Arm を実行できません（A13 / M1 以降のチップが必要です）。より新しい iPhone / iPad でお試しください。";
-"initFail.reason.shaders.tv" = "このデバイスのグラフィックチップでは S2Arm を実行できません（A13 / M1 以降のチップが必要です）。より新しいデバイスでお試しください。";
+"initFail.reason.shaders" = "このデバイスのグラフィックチップでは S2Arm を実行できません（A14 / M1 以降のチップが必要です）。より新しい iPhone / iPad でお試しください。";
+"initFail.reason.shaders.tv" = "このデバイスのグラフィックチップでは S2Arm を実行できません（A14 / M1 以降のチップが必要です）。より新しいデバイスでお試しください。";
 "initFail.reason.heap" = "このゲームにはもっと多くのメモリが必要です。記録したので、もう一度「開始」をタップすれば起動します。";
 "initFail.reason.exec" = "システムがこのゲームのコードの実行を許可しません：このゲームプログラムの署名がシステムに認められていません。コンピュータの S2Arm でこのゲームの「iPhone に送る」を選んで再インストールしてから、もう一度開いてください。";
 "initFail.reason.exec.tv" = "システムがこのゲームのコードの実行を許可しません：このゲームプログラムの署名がシステムに認められていません。コンピュータの S2Arm でこのゲームの「Apple TV にインストール」を選んで再インストールしてから、もう一度開いてください。";
@@ -846,6 +848,7 @@
 "onphonePack.stage.package" = "プログラムパッケージ";
 "onphonePack.stage.sign" = "署名";
 "onphonePack.stage.install" = "ライブラリに追加";
+"onphonePack.stage.prebuild" = "初回起動の準備";
 "onphonePack.stage.all" = "すべてのステップ";
 "onphonePack.stageOf" = "ステップ %d / %d：%@";
 "onphonePack.status.done" = "完了";

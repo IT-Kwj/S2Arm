@@ -1389,6 +1389,9 @@ static uint64_t va_short(int num, uint64_t a, uint64_t n, const char *region) {
 // 只链本文件的单测没有 far.c：弱定义（探针关）；宿主链了 far.c 用它的
 __attribute__((weak)) void s2a_far_set(uint64_t lo, uint64_t hi, uint64_t sh_lo, uint64_t sh_hi) { (void)lo; (void)hi; (void)sh_lo; (void)sh_hi; }
 __attribute__((weak)) uint64_t s2a_far_floor(void) { return UINT64_MAX; }
+// guest_why.c 强定义（游戏中止时写明断言原文 / 没接住的 C++ 异常 / 最后的调试输出）；只链本文件的单测用这两份空的
+__attribute__((weak)) int s2a_guest_why(uint64_t sp) { (void)sp; return 0; }
+__attribute__((weak)) void s2a_guest_why_dbg(const char *s, size_t n) { (void)s; (void)n; }
 __attribute__((weak)) int s2a_far_has(uint64_t a, uint64_t n) { (void)a; (void)n; return 0; }
 __attribute__((weak)) int s2a_far_map(uint64_t a, uint64_t n) { (void)a; (void)n; return -1; }
 __attribute__((weak)) void s2a_far_report(const char *when) { (void)when; }
@@ -2433,6 +2436,7 @@ static int svc_mem_impl(int num, uint64_t *regs, uint64_t orig) {
             LOG("【红】Break 载荷结果码 %#x（%04u-%04u：模块 %u、描述 %u）", r, 2000 + (r & 0x1FF), (r >> 9) & 0x1FFF, r & 0x1FF, (r >> 9) & 0x1FFF);
         }
         s2a_backtrace(regs[29]);
+        s2a_guest_why(regs[100]);   // regs[100] = 客体 sp（entry.S 门帧 [800]）；断言原文 / 没接住的 C++ 异常 / 最后的调试输出（guest_why.c）
         // 这一局普通堆超出堆区、已记下要的堆（D-NGH9）：游戏拿到 0xD001 自己中止。告诉玩家「需要更多内存、已记下、再点一次开始」，不按崩溃说
         //   （iOS 人手局停提示页，Mac / 自动化局失败退出，Mac 启动器按同一句话报，pack/jobs/build.py）。没记下（写不进）照旧走下面
         if (atomic_load(&g_heap_noted) && !s2a_mem_heap_learned_restart()) { LOG("游戏在堆不够后中止：本款要的堆已记下，下一局按它给"); s2a_init_failed(S2A_INIT_FAIL_E_HEAP_LEARNED); }
@@ -2446,6 +2450,7 @@ static int svc_mem_impl(int num, uint64_t *regs, uint64_t orig) {
     }
     case 0x27: { static int dbg = -1; if (dbg < 0) { const char *e = getenv("S2A_GUEST_LOG"); dbg = e && *e == '1'; }   // OutputDebugString(x0 串, x1 长)
         if (dbg) LOG("[游戏] %.*s", (int)regs[1], (const char *)regs[0]);
+        if (regs[1] && win_has(regs[0], regs[1] < 1024 ? regs[1] : 1024)) s2a_guest_why_dbg((const char *)regs[0], (size_t)regs[1]);   // 一直留最近 4 KB，游戏中止时打出（guest_why.c）
         regs[0] = 0; return 1; }
     case 0x30: case 0x31: case 0x37: {   // GetResourceLimitLimit / Current / PeakValue(→x1; w1 句柄, w2 资源)
         int64_t v = 0; int e = rl_value((uint32_t)regs[1], (uint32_t)regs[2], num == 0x30 ? 0 : num == 0x31 ? 1 : 2, &v);

@@ -30,6 +30,9 @@ for src in "$root"/runtime/src/*.c "$root"/runtime/src/*.S "$root/platform/apple
 done
 front_srcs=$(printf '%s\n' 'fps-limit-front:;@echo $(HOST_SRCS)' | make -s -f "$root/launchers/macos/build.mk" -f - fps-limit-front S2A_MAC_FRONTEND=1)
 read -r -a front_srcs <<< "$front_srcs"
+# Mac 前端要的系统框架同样从 launchers/macos/build.mk 的 HOST_LIBS 读、不手抄（12-12：#2833 前端加 ios/web_page.m 与 -framework WebKit，手抄的框架表没跟上，链接报 _OBJC_CLASS_$_WKWebView 未定义）
+front_libs=$(printf '%s\n' 'fps-limit-front-libs:;@echo $(HOST_LIBS)' | make -s -f "$root/launchers/macos/build.mk" -f - fps-limit-front-libs S2A_MAC_FRONTEND=1)
+read -r -a front_libs <<< "$front_libs"
 [[ ${#front_srcs[@]} -gt 0 ]] || { echo '生产 Mac 前端源文件清单为空' >&2; exit 2; }
 for rel in "${front_srcs[@]}"; do
     object="$out/front_${rel//\//_}.o"
@@ -44,7 +47,7 @@ xcrun --sdk macosx clang "${common[@]}" -std=gnu11 -fobjc-arc \
     -I"$root/graphics/nvn/gfx/nvn" -I"$root/graphics/nvn/gfx/nvn/include" -I"$root/graphics/nvn/host" \
     -I"$root/graphics/nvn/third_party/vulkan-headers/include" \
     "$test_root/graphics/nvn/tests/t_fps_limit.m" "${objects[@]}" "$out/nvn/mac/libnvn.a" "$out/gal/mac/libnxgal.a" "$out/dsx/mac/libdsx.a" "$widen" \
-    -o "$out/t_fps_limit" -Wl,-dead_strip -Wl,-export_dynamic -Wl,-u,_s2a_mac_front_layer -Wl,-u,_nxgal_gpu_hold "${weak_flags[@]}" \
+    -o "$out/t_fps_limit" -Wl,-dead_strip -Wl,-export_dynamic -Wl,-u,_s2a_mac_front_layer -Wl,-u,_nxgal_gpu_hold "${weak_flags[@]}" "${front_libs[@]}" \
     -Wl,-rpath,"$(dirname "$widen")" -framework AppKit -framework GameController -framework CoreHaptics -framework CoreBluetooth -framework IOKit -framework Metal -framework Foundation \
     -framework QuartzCore -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers -lc++ > "$out/link.log" 2>&1
 shasum -a 256 "$test_root/graphics/nvn/tests/t_fps_limit.m" "${objects[@]}" "$out/nvn/mac/libnvn.a" "$out/gal/mac/libnxgal.a" "$out/dsx/mac/libdsx.a" "$widen" "$out/t_fps_limit" > "$out/link-inputs.sha256"

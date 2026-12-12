@@ -260,5 +260,27 @@ os.utime(f'{k}/a/base/f', ns=(t, t)); os.utime(f'{k}/b/base/f', ns=(t + 500_000_
 sys.exit(0 if ns2_dump.src_key(f'{k}/a') != ns2_dump.src_key(f'{k}/b') else 1)
 PYEOF
 rm -rf $K
+# #3081 Windows：建 romfs.std 的 nx_unpack 刚启动就被结束（退出码 5、stderr 0 字节）。不自动重试（维护者 12-12：退避兜底不是根修）。期望（手写）：
+#   ① 零输出退 5 → 退出 1、调 1 次、红字说「刚启动就被结束，不是 nx_unpack 自己退出的」（原先冒号后空白）
+#   ② 自己报错（stderr 有字）退 3 → 红字带它的原话、不说「刚启动就被结束」
+K=$(mktemp -d)
+cat > $K/nxu <<'SH'
+#!/bin/bash
+n=$(cat "$K_N" 2>/dev/null || echo 0); echo $((n+1)) > "$K_N"
+case "$K_MODE" in quiet) exit 5;; said) echo "自己报的错" >&2; exit 3;; esac
+SH
+chmod +x $K/nxu
+for mode in quiet said; do
+  o=$(K_N=$K/$mode.n K_MODE=$mode S2A_NX_UNPACK=$K/nxu "$PY" - "$H/pack" "$K/$mode.std" 2>&1 <<'PYEOF'
+import sys; sys.path.insert(0, sys.argv[1]); import ns2_dump
+ns2_dump.write_image({}, sys.argv[2])
+PYEOF
+  ); rc=$?; calls=$(cat $K/$mode.n)
+  case $mode in
+    quiet) [ $rc = 1 ] && [ $calls = 1 ] && [[ "$o" == *刚启动就被结束，不是\ nx_unpack\ 自己退出的* ]] || { echo "✗ 零输出退出应照实报红、不重试（rc=$rc 调 $calls 次）：$o"; r=1; } ;;
+    said) [ $rc = 1 ] && [ $calls = 1 ] && [[ "$o" == *自己报的错* ]] && [[ "$o" != *刚启动就被结束* ]] || { echo "✗ 自己报错的退出应带原话（rc=$rc 调 $calls 次）：$o"; r=1; } ;;
+  esac
+done
+rm -rf $K
 [ $r = 0 ] && echo "✓ t_ns2_dump"
 exit $r

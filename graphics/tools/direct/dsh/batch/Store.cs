@@ -17,6 +17,8 @@ static class Store
     public static void Open(string root) { Root = root; Directory.CreateDirectory(root); }
     static string PathOf(string key) { var h = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key))).ToLowerInvariant(); return Path.Combine(Root, h[..2], h + ".e"); }
     public static bool Exists(string key) { var p = PathOf(key); if (!File.Exists(p)) return false; Used[p] = 0; return true; }
+    /// <summary>删一条（没有就算了）：库条目换成引用后，原键那条带库字节的要去掉</summary>
+    public static void Delete(string key) { var p = PathOf(key); Used.TryRemove(p, out _); try { File.Delete(p); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
     public static Dictionary<string, byte[]> Get(string key)
     {
         var p = PathOf(key); Used[p] = 0;

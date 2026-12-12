@@ -44,7 +44,9 @@ mutations = [
      [('        if (rp_tex_is_read(park_texture(e), reads, n)) groups |= group;', '        (void)reads; (void)n;')],
      '当时已开通道 1 个'),
     ('b：改通道外清后不记 GPU 写过', PASS,
-     [('        for (uint32_t i = 0; i < d.ncolor && i < 8; i++) if (d.color[i].view && d.color[i].load == NVN_GPU_LOAD_CLEAR) rp_tex_mark_gpu_written(P.rt.color[i]);\n', '')],
+     [('        for (uint32_t i = 0; i < d.ncolor && i < 8; i++) if (d.color[i].view && d.color[i].load == NVN_GPU_LOAD_CLEAR) rp_tex_mark_gpu_written(P.rt.color[i]);\n', ''),
+      # 两条登记路都去掉（nvk_misc_fast 开时走批量登记，#2893 起缺省开）：只删逐个那条，缺省档根本不走它，变异体白「过」
+      ('            rp_tex_mark_gpu_written_multi(wl, nw);\n', '')],
      'P_THIN_CLR_LOADS] == 1 && p1[RP_PERF_P_LAND_SUBMIT] == 1 && nvn_be_tex_gpu_owned(a.serial) == 1'),
 ]
 

@@ -17,6 +17,8 @@ static pthread_t bc_worker;
 static _Thread_local int watching_upload;
 
 int nvn_plat_flag(const char *name, int dflt) {
+    // Count the completion and BC prewarm workers without the texture allocator worker.
+    if (!strcmp(name, "nvk_texsub_async")) return 0;
     if (!strcmp(name, "nvk_bcdec_prewarm") && prewarm_flag >= 0) return prewarm_flag;
     return backend_fixture_flag(name, dflt);
 }

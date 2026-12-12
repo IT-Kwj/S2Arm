@@ -400,7 +400,7 @@ static class Unity
                 if (h.Keys.Count * 2 < h.N) continue;   // 过半成员已不在用：重编更省（库里少带废函数）
                 var rk = kind == "u" ? h.Name : gk;
                 if (res.ContainsKey(rk)) continue;
-                if (targets.All(t => h.Mtl[t].StartsWith("mtl/" + t + "/", StringComparison.Ordinal) && Store.Exists(h.Mtl[t]))) res[rk] = h;   // 库在用时才读（Build Reused），不在这里整批读进内存
+                if (targets.All(t => h.Mtl[t].StartsWith("mtl/" + t + "/", StringComparison.Ordinal) && Metal.LibExists(h.Mtl[t]))) res[rk] = h;   // 库在用时才读（Build Reused），不在这里整批读进内存
             }
             return res;
         }

@@ -6,7 +6,7 @@
 #   回放真去解析的存储地址逐位对账，再检查「只看程序真用到的槽」的引擎判定（nvk_shader.c gfx_ssbo_align）与同一套编号对得上。
 # 门禁间接：android/tests/vk/run.sh 默认档按 standalone/*.sh 通配逐个跑，单独跑用 run.sh --libpack-sbuf-slots
 # 撤改负控（各自必须红在指定断言）：
-#   --negative-replay 把回放按槽号取存储缓冲的地方整体挪一位（rp_draw.c 全部五处 rp_S.ssbo[阶段][src_reg]）；
+#   --negative-replay 把回放按槽号取存储缓冲的地方整体挪一位（rp_draw.c 按布局项取的四处 rp_S.ssbo[阶段][src_reg] 与存储访问快路 sbo_slot 按槽号取的一处）；
 #   --negative-lib    把库侧报的槽集合挪一位（libpack_vk.c s2a_libpack_stage_sbuf_slots）；
 #   --negative-engine 把引擎记「哪个槽非对齐」的位挪一位（nvk_shader.c gfx_ssbo_align）；
 #   --negative-stage  把引擎读库时的阶段号换成另一段（nvk_shader.c gfx_ssbo_align）。
@@ -43,19 +43,23 @@ import pathlib, sys
 repo, out, mode = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
 if mode == '--negative-replay':
     path, name = repo / 'graphics/nvn/replay/rp_draw.c', 'rp_draw_mutant.c'
-    before, after, count = '&rp_S.ssbo[st][e->src_reg]', '&rp_S.ssbo[st][(e->src_reg + 1) & 15]', 5
+    # 按布局项现取的四处 + 存储访问快路按槽号登记的一处（sbo_slot，程序事实预算后槽号来自位图）
+    edits = [('&rp_S.ssbo[st][e->src_reg]', '&rp_S.ssbo[st][(e->src_reg + 1) & 15]', 4),
+             ('&rp_S.ssbo[st][reg];', '&rp_S.ssbo[st][(reg + 1) & 15];', 1)]
 elif mode == '--negative-lib':
     path, name = repo / 'android/native/direct/libpack_vk.c', 'libpack_mutant.c'
-    before, after, count = '            mask |= 1u << reg;', '            mask |= 1u << ((reg + 1) & 15);', 1
+    edits = [('            mask |= 1u << reg;', '            mask |= 1u << ((reg + 1) & 15);', 1)]
 elif mode == '--negative-engine':
     path, name = repo / 'android/native/gfx_plat/nvk_shader.c', 'nvk_shader_mutant.c'
-    before, after, count = '{ un = 1; um[st] |= 1u << i; }', '{ un = 1; um[st] |= 1u << ((i + 1) & 15); }', 1
+    edits = [('{ un = 1; um[st] |= 1u << i; }', '{ un = 1; um[st] |= 1u << ((i + 1) & 15); }', 1)]
 else:
     path, name = repo / 'android/native/gfx_plat/nvk_shader.c', 'nvk_shader_mutant.c'
-    before, after, count = 'sbu_stage_slots(stage_key((unsigned)st), (unsigned)st, q->prim, &used)', 'sbu_stage_slots(stage_key((unsigned)st), (unsigned)(st ^ 1), q->prim, &used)', 1
+    edits = [('sbu_stage_slots(stage_key((unsigned)st), (unsigned)st, q->prim, &used)', 'sbu_stage_slots(stage_key((unsigned)st), (unsigned)(st ^ 1), q->prim, &used)', 1)]
 s = path.read_text()
-assert s.count(before) == count, 'mutation anchor changed: ' + mode
-(out / name).write_text(s.replace(before, after))
+for before, after, count in edits:
+    assert s.count(before) == count, 'mutation anchor changed: ' + mode + ' ' + before
+    s = s.replace(before, after)
+(out / name).write_text(s)
 PY
     case "$mode" in
         --negative-replay) src[1]="$out/rp_draw_mutant.c" ;;

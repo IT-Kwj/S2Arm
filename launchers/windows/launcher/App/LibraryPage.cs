@@ -498,7 +498,9 @@ public sealed partial class EnvironmentWindow
             BlockHint(item, block);
             menu.Items.Add(item);
         }
-        Add(T("nav.build"), "export", () => { libraryFolder = libraryFolderBox.Text ?? ""; selectedGame = game.Id; OpenBuild(); }, true, where);
+        var built = game.IphoneReady || game.AndroidReady || finishedPacks.ContainsKey(game.Id);
+        Add(built ? T("update.repackButton") + "…" : T("nav.build"), "export",
+            () => { libraryFolder = libraryFolderBox.Text ?? ""; selectedGame = game.Id; OpenBuildPage(showLastResult: false); }, true, where);
         Add(T("cheats.page.menu"), "cheats", () => OpenCheats(game), true, busy);
         Add(T("mods.page.menu"), "mods", () => OpenMods(game), true, busy);   // 资源替换 mod：看 / 导入 / 删除（ModsPage.cs，同 Mac 启动设置里的「资源 Mod」）   // 金手指：看 / 导入（CheatsPage.cs，同 Mac 启动设置里的金手指）
         menu.Items.Add(new Separator());

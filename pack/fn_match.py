@@ -410,6 +410,14 @@ def expand(text, img, bid16, kind, fix_applied=()):
     return '\n'.join(head + ([f'build {bid16}'] if kind == 'fps' else []) + carry + lines) + '\n', applied, log
 
 
+def step_only(path):
+    """帧率表只有 build / speed 行（至少一行 speed）：游戏按实测帧时推进的款（键页槽由 runtime/src/fps.c 每次出图写），不放开帧率、不改指令，
+    缺省口径也进包（pack/stage_rewrite.sh FT 同一规则）；带 c / w / slot 等行的我方帧率表只在内部对照口径 S2A_CAPS_OWN=1 进包"""
+    rows = [line.split('#', 1)[0].split() for line in Path(path).read_text(encoding='utf-8', errors='replace').splitlines()]
+    rows = [r for r in rows if r]
+    return any(r[0] == 'speed' for r in rows) and all(r[0] in ('build', 'speed') for r in rows)
+
+
 def tables(pid, main, work, repo=REPO):
     """出包挑表：(修补表路径 | None, 帧率表路径 | None, 日志行)。精确表优先；没有才展开 match 规则写进 work。
     构建号先只读 NSO 头；真要展开规则才解压 main（纯 Python 的 lz4 解码慢，精确表或没有规则的款不付这份钱）"""

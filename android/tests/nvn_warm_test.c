@@ -152,7 +152,9 @@ int nvk_prog_warm_load(void) {
     return g_prog_total;
 }
 int nvk_prog_warm_pending(void) { return g_prog_total - g_prog_taken; }
+static atomic_int g_take_gate;   // 1 = 取程序前先等（冻结用例：等用例在冻结后追加完新身份再放行，取走一定发生在追加之后）
 int nvk_prog_warm_take(struct nvk_prog_rec *out) {
+    for (int i = 0; i < 10000 && atomic_load(&g_take_gate); i++) usleep(1000);
     if (g_prog_taken >= g_prog_total) return 0;
     memset(out, 0, sizeof *out);
     out->identity[0] = (uint8_t)g_prog_taken++;
@@ -205,10 +207,13 @@ void nvk_prog_warm_stats(struct nvk_prog_warm_stats *o) {
 }
 
 int nvk_pipe_warm_load(void) { return g_pipe_total; }
-int nvk_pipe_warm_pending(void) { return g_pipe_total - g_pipe_taken; }
+static atomic_int g_pipe_pending_reads;   // 预热线程读管线预算的次数：nvn_warm.c 只在开局冻结预算时读一次（紧跟程序预算之后）
+int nvk_pipe_warm_pending(void) { atomic_fetch_add(&g_pipe_pending_reads, 1); return g_pipe_total - g_pipe_taken; }
 int nvk_pipe_warm_take(struct nvk_pipe_rec *out) {
     if (g_pipe_taken >= g_pipe_total) return 0;
-    if (g_prog_taken < g_prog_total) atomic_store(&g_order_violation, 1);   // 程序没走完就取管线 = 违约
+    // 程序没走完就取管线 = 违约。「走完」按本局预热集算：开局冻结之后游戏追加的身份不在这一轮里（冻结用例追加了 50 条）
+    const int prog_need = g_prog_frozen > 0 && g_prog_frozen < g_prog_total ? g_prog_frozen : g_prog_total;
+    if (g_prog_taken < prog_need) atomic_store(&g_order_violation, 1);
     memset(out, 0, sizeof *out);
     out->prog_identity[0] = (uint8_t)g_pipe_taken++;
     return 1;
@@ -314,11 +319,16 @@ static void t_order_and_counts(void) {
     atomic_store(&g_prog_built, 0); atomic_store(&g_prog_failed, 0);
     atomic_store(&g_pipe_built, 0); atomic_store(&g_pipe_failed, 0);
     memset((void *)g_prog_attempts, 0, sizeof g_prog_attempts);
+    const int reads0 = atomic_load(&g_pipe_pending_reads);
+    atomic_store(&g_take_gate, 1);
     nvk_warm_start();
-    // 预热线程开工后，模拟游戏持续产生新身份：预热集不得因此扩大。
-    usleep(2000);
+    // 预热线程冻结预算（读过程序、管线预算）之后，模拟游戏持续产生新身份：预热集不得因此扩大。
+    // 按冻结这一事件同步，不按墙钟猜：原先睡 2 毫秒，门禁满载时预热线程还没冻结，读到的预算已含追加的 50 条（12-11 main 先红后绿）。
+    for (int i = 0; i < 10000 && atomic_load(&g_pipe_pending_reads) == reads0; i++) usleep(1000);
+    assert(atomic_load(&g_pipe_pending_reads) > reads0);   // 10 秒内预热线程必须走到冻结点
     g_prog_total = prog0 + 50;
     g_pipe_total = pipe0 + 50;
+    atomic_store(&g_take_gate, 0);   // 追加完才放行取：不冻结的实现此时会把追加的 50 条也取走
     for (int i = 0; i < 3000; i++) { if (g_prog_taken >= prog0 && g_pipe_taken >= pipe0) break; usleep(1000); }
     wait_idle(2000);
     assert(atomic_load(&g_order_violation) == 0);          // 程序先于管线

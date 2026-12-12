@@ -104,6 +104,7 @@ hdr graphics/metal/gal_abi.h
 hdr graphics/nvn/gfx/nvn/dmsh_chain.h
 hdr graphics/nvn/gfx/nvn/nvn_mtl.h
 hdr graphics/nvn/gfx/nvn/nvn_present_fit.h
+hdr graphics/nvn/gfx/nvn/par_ident.h
 hdr graphics/track/s2a_track.h
 hdr ios/cheats_parse.h
 hdr ios/haptic_retry.h
@@ -182,7 +183,10 @@ hdr runtime/src/reg_raw.inc
 hdr runtime/src/reloc_class.h
 hdr runtime/src/ro_find.h
 hdr runtime/src/selfsign_certs.inc
+hdr runtime/src/snap_dw.h
+hdr runtime/src/snap_hofix.h
 hdr runtime/src/snap_memfile.h
+hdr runtime/src/snap_wq.h
 hdr runtime/src/snapalias.h
 hdr runtime/src/snapfile.h
 hdr runtime/src/snapfmt.h
@@ -278,6 +282,7 @@ lib graphics/nvn/gfx/nvn/nvn_hmap.h
 lib graphics/nvn/gfx/nvn/nvn_host_wait_lock.h
 lib graphics/nvn/gfx/nvn/nvn_hybrid.inc
 lib graphics/nvn/gfx/nvn/nvn_key.h
+lib graphics/nvn/gfx/nvn/nvn_land_log.h
 lib graphics/nvn/gfx/nvn/nvn_link_backoff.h
 lib graphics/nvn/gfx/nvn/nvn_mdx_msl.h
 lib graphics/nvn/gfx/nvn/nvn_mem_account.inc
@@ -305,6 +310,9 @@ lib graphics/nvn/gfx/nvn/nvn_rscale_ops.inc
 lib graphics/nvn/gfx/nvn/nvn_session.inc
 lib graphics/nvn/gfx/nvn/nvn_size_abi.inc
 lib graphics/nvn/gfx/nvn/nvn_snap.inc
+lib graphics/nvn/gfx/nvn/nvn_snap_gpu.inc
+lib graphics/nvn/gfx/nvn/nvn_snap_rb.inc
+lib graphics/nvn/gfx/nvn/nvn_snap_src.inc
 lib graphics/nvn/gfx/nvn/nvn_sparse_tex.inc
 lib graphics/nvn/gfx/nvn/nvn_stex.inc
 lib graphics/nvn/gfx/nvn/nvn_tensor.inc

@@ -23,6 +23,7 @@
 
 #include <pthread.h>
 #include <time.h>
+#include <stdatomic.h>
 #include "nvn_vk_pipe_demand.h"
 #include "nvn_first_use.h"
 
@@ -141,10 +142,23 @@ static int open_and_wait_published(int k) {
 }
 // 等待超时次数（需求模块：一笔按上限等、到点没建好 = 1 次）。「第二笔不再等」「不按首用等」按这个计数判，不量墙钟
 static uint64_t demand_timeouts(void) { struct nvn_pipe_demand_stats st; nvn_vk_pipe_demand_stats(&st); return st.timeouts; }
-// 定时放闸：ms 毫秒后放第 k 次
-struct rel { int k; unsigned ms; };
-static void *rel_main(void *a) { struct rel *r = a; sleep_ms(r->ms); gate_open(r->k); return NULL; }
-static pthread_t release_after(struct rel *r) { pthread_t t; pthread_create(&t, NULL, rel_main, r); return t; }
+// 等到就放闸：提交线程进入「等后台建好」时（rp_draw.c 在 nvn_vk_pipe_demand_wait 之前调宿主阻塞段 nvn_plat_host_block_begin），
+//   当场放第 k 次的闸。原先用定时线程 60 / 80 / 400 ms 后放，拿墙钟赌两件先后：放闸线程不晚过 unsafe 上限（晚了这笔超时跳过）、
+//   提交线程在放闸前已开始计时（晚了量到的 ms 不足）——负载高时都会输（12-11 main 门禁先红后绿）。现在按事件，先后由代码定
+static _Atomic int g_open_on_wait = -1;
+static _Atomic unsigned g_waits;   // 提交线程进入宿主阻塞段（等后台建 / 现场建）的次数
+void nvn_plat_host_block_begin(void) {
+    if (!pthread_equal(pthread_self(), g_main)) return;
+    atomic_fetch_add(&g_waits, 1);
+    const int k = atomic_exchange(&g_open_on_wait, -1);
+    if (k >= 0) gate_open(k);
+}
+void nvn_plat_host_block_end(void) {}
+static void open_on_wait(int k) { atomic_store(&g_open_on_wait, k); }
+// 首用等待按「为什么不可跳」分类的读数（rp_draw.c rp_fu_wait_count；下标同那里的 RP_FU_NO_*）：「等到建好才画」判的是这一笔
+//   按哪条不可跳的理由在等——判定错成可跳时理由会变成 0（可跳），断言就红。原先靠「60 ms 放闸晚于单项上限」间接拦，现在直接看判定
+uint64_t rp_fu_wait_count(int why);
+enum { FU_OK = 0, FU_STORAGE = 1, FU_STEADY = 3, FU_OCCL = 5 };
 static void session_begin(void) {
     pass_fresh(); g_gdraws = 0; g_bad_draw = 0; g_last_set = NULL; gate_reset();
     pthread_mutex_lock(&g_bmu); g_session++; pthread_mutex_unlock(&g_bmu);
@@ -188,23 +202,23 @@ static void c_steady_skip(void) {
 static void c_first_frame_waits(void) {
     CASE_BEGIN(); session_begin();
     const int k = bg_entered(); gate_hold(k);
-    struct rel r = {k, 60}; pthread_t t = release_after(&r);
-    const double ms = run_frame(1, F_CLEAR, TRI, 1);
-    pthread_join(t, NULL);
+    const unsigned w0 = atomic_load(&g_waits); const uint64_t to0 = demand_timeouts(), why0 = rp_fu_wait_count(FU_STEADY), ok0 = rp_fu_wait_count(FU_OK); open_on_wait(k);
+    run_frame(1, F_CLEAR, TRI, 1);
     CHECK(g_gdraws == 1 && g_bad_draw == 0);
-    CHECK(ms >= 55);
+    CHECK(atomic_load(&g_waits) > w0 && demand_timeouts() == to0);   // 真进了等待、没超时：等到建好才画
+    CHECK(rp_fu_wait_count(FU_STEADY) == why0 + 1 && rp_fu_wait_count(FU_OK) == ok0);   // 按「目标近两帧没画」不可跳在等
     session_end(); CASE_END("首帧目标：不跳，等到建好再画");
 }
 // 3) 绑了存储缓冲（可能写 storage）：目标虽然满足清过 + 近两帧画过，也不可跳，等到建好才画。
 static void c_ssbo_waits(void) {
     CASE_BEGIN(); session_begin(); steady_target();
     const int k = bg_entered(); gate_hold(k);
-    struct rel r = {k, 60}; pthread_t t = release_after(&r);
+    const unsigned w0 = atomic_load(&g_waits); const uint64_t to0 = demand_timeouts(), why0 = rp_fu_wait_count(FU_STORAGE), ok0 = rp_fu_wait_count(FU_OK); open_on_wait(k);
     const int pts1[] = {0};
-    const double ms = run_frame(3, F_CLEAR | F_SSBO, pts1, 1);
-    pthread_join(t, NULL);
+    run_frame(3, F_CLEAR | F_SSBO, pts1, 1);
     CHECK(g_gdraws == 3 && g_bad_draw == 0);
-    CHECK(ms >= 55);
+    CHECK(atomic_load(&g_waits) > w0 && demand_timeouts() == to0);
+    CHECK(rp_fu_wait_count(FU_STORAGE) == why0 + 1 && rp_fu_wait_count(FU_OK) == ok0);   // 按「写 storage」不可跳在等
     session_end(); CASE_END("绑了 SSBO：不跳，等到建好再画");
 }
 // 3b) 正在计遮挡（复位了 SAMPLES_PASSED 之后的笔）：目标虽然满足清过 + 近两帧画过，也不可跳，等到建好才画——跳了游戏读到的计数偏低。
@@ -214,12 +228,12 @@ static void c_occl_waits(void) {
     CHECK(run_frame(1, F_CLEAR | F_OCC, TRI, 1) >= 0 && g_gdraws == 1);
     CHECK(run_frame(2, F_CLEAR | F_OCC, TRI, 1) >= 0 && g_gdraws == 2);
     const int k = bg_entered(); gate_hold(k);
-    struct rel r = {k, 60}; pthread_t t = release_after(&r);
+    const unsigned w0 = atomic_load(&g_waits); const uint64_t to0 = demand_timeouts(), why0 = rp_fu_wait_count(FU_OCCL), ok0 = rp_fu_wait_count(FU_OK); open_on_wait(k);
     const int pts1[] = {0};
-    const double ms = run_frame(3, F_CLEAR | F_OCC, pts1, 1);
-    pthread_join(t, NULL);
+    run_frame(3, F_CLEAR | F_OCC, pts1, 1);
     CHECK(g_gdraws == 3 && g_bad_draw == 0);
-    CHECK(ms >= 55);
+    CHECK(atomic_load(&g_waits) > w0 && demand_timeouts() == to0);
+    CHECK(rp_fu_wait_count(FU_OCCL) == why0 + 1 && rp_fu_wait_count(FU_OK) == ok0);   // 按「正在计遮挡」不可跳在等
     session_end(); CASE_END("正在计遮挡：不跳，等到建好再画");
 }
 // 4) 开着变换反馈：不能算成「首用跳过」。新层整笔按未接 transform_feedback_active 具名拒画（在取管线之前），不进后台建、不计首用跳过。
@@ -328,22 +342,26 @@ static void c_stop_discards(void) {
 static void c_unbounded(void) {
     CASE_BEGIN(); session_begin();
     const int k = bg_entered(); gate_hold(k);
-    struct rel r = {k, 400}; pthread_t t = release_after(&r);
-    const double ms = run_frame(1, F_CLEAR, TRI, 1);
-    pthread_join(t, NULL);
+    const unsigned w0 = atomic_load(&g_waits); const uint64_t to0 = demand_timeouts(), why0 = rp_fu_wait_count(FU_STEADY); open_on_wait(k);
+    run_frame(1, F_CLEAR, TRI, 1);
     CHECK(g_gdraws == 1 && g_bad_draw == 0);
-    CHECK(ms >= 395);
+    CHECK(atomic_load(&g_waits) > w0 && demand_timeouts() == to0 && rp_fu_wait_count(FU_STEADY) == why0 + 1);   // 不设限：按不可跳进了等待、等到有结果，不当超时
     session_end(); CASE_END("unsafe 上限 0（不设限）：一直等到建好再画");
 }
 
+// 可跳（期望 2 笔）：闸一直扣着，这笔必等满单项上限后跳过，放闸交 session_end。原先定时 80 ms 放闸，
+//   赌「20 ms 的单项等待一定在 80 ms 前回来」：负载高时等待被拖过 80 ms，闸已放、后台建好，这笔就画了（12-11 main 42c8e2adf 门禁红 draws=3、复跑绿）。
+//   不可跳（期望 3 笔）：等到就放（open_on_wait），不赌定时线程不晚过 unsafe 上限
 static void c_reflect(int proof, int expected_draws) {
     CASE_BEGIN(); session_begin();
     steady_target();
     const int k = bg_entered(); gate_hold(k);
-    struct rel r = {k, 80}; pthread_t t = release_after(&r);
+    const uint64_t ok0 = rp_fu_wait_count(FU_OK);
+    if (expected_draws == 3) open_on_wait(k);
     const int pts[] = {0};
     run_frame(3, F_CLEAR | F_SSBO | proof, pts, 1);
-    pthread_join(t, NULL);
+    atomic_store(&g_open_on_wait, -1);   // 可跳那组不放闸：撤掉，不留给下一个用例
+    CHECK(rp_fu_wait_count(FU_OK) == ok0 + (expected_draws == 2));   // 判成可跳的恰好是期望 2 笔的那组
     CHECK(g_gdraws == expected_draws && g_bad_draw == 0);
     printf("首用反射：override=%d proof=%d draws=%d expected=%d\n", g_reflect_override, proof, g_gdraws, expected_draws);
     session_end(); CASE_END("首用反射实际判决");

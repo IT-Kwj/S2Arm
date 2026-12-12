@@ -212,6 +212,15 @@ sys.exit(99)
             p = subprocess.run(['/bin/bash','-c','source "$1"; s2a_vulkan_result 0 "$2"',
                                 '_',str(helper),str(log)],capture_output=True,text=True)
             self.assertEqual(1,p.returncode,p.stderr)
+        # 负对照段里的反证输出不算（期望手写）：段内 VUID → 0；段外（段后）照红 → 1；段前照红 → 1
+        for text, expected in [('ok\n【负对照开始】\nValidation Error: [ VUID-x ] mutant\n【负对照结束】\nok\n', 0),
+                               ('【负对照开始】\nexpected VUID-x\n【负对照结束】\nValidation Error: real\n', 1),
+                               ('VUID-real\n【负对照开始】\nVUID-x\n【负对照结束】\n', 1)]:
+            log.write_text(text)
+            with self.subTest(text=text):
+                p = subprocess.run(['/bin/bash','-c','source "$1"; s2a_vulkan_result 0 "$2"',
+                                    '_',str(helper),str(log)],capture_output=True,text=True)
+                self.assertEqual(expected,p.returncode,p.stderr)
 
     def test_linux_does_not_invoke_docker(self):
         self.docker(); self.env['FAKE_OS'] = 'Linux'

@@ -169,9 +169,15 @@ namespace S2A.Services
                                                   _slotStyle(0) == (int)ControllerType.JoyconPair;
         // 多手柄时这一格配什么样式（同原机：手柄号的样式由连着的那只手柄定）：实体是单只 Joy-Con（左 / 右只）、游戏收这一侧 → 就用它
         //   （改前一律「一号右只、二号左只」交替或同一种，拆开的左只当 P1 时游戏以为是右只：按 A 确认不了、震动给错侧）；
-        //   别的（Pro / 一对 / 系统手柄 / 游戏不收这一侧）照原来的配法 fallback。纯函数，单测 --joycon-style
+        //   实体是合起来的一对（宿主报 JoyconPair，iOS / Mac 同口径）、游戏收一对 → 也用它（#2244 D-GKAP：拆开两人玩后合回整只，这一格还停在单只右只，
+        //   宿主照单只横握换键、整只按什么都对不上）。别的（Pro / 系统手柄 / 游戏不收这一样式）照原来的配法 fallback。纯函数，单测 --joycon-style
+        internal static bool SlotFollowsPhysical(ControllerType physical) =>
+            physical is ControllerType.JoyconLeft or ControllerType.JoyconRight or ControllerType.JoyconPair;
         internal static ControllerType SlotPick(ControllerType physical, ControllerType fallback, Func<ControllerType, bool> supported) =>
-            physical is ControllerType.JoyconLeft or ControllerType.JoyconRight && supported(physical) ? physical : fallback;
+            SlotFollowsPhysical(physical) && supported(physical) ? physical : fallback;
+        // 已配好的一格要不要照实体重配（SlotStylesChanged 逐格判；supported 由调用方按游戏声明算好传进来，免得每 250 ms 分配闭包）。纯函数，单测 --joycon-style
+        internal static bool SlotNeedsRepick(ControllerType physical, ControllerType configured, bool supported) =>
+            SlotFollowsPhysical(physical) && physical != configured && supported;
         private static delegate* unmanaged<int, int, int, int> _assign;   // 游戏的手柄设置画面交给启动器分配玩家（macos/front_mac.m s2a_vpad_assign，#520 E）
         // 手柄设置画面：Mac 宿主有这个导出就先请启动器面板分配（玩家按 L + R / SL + SR 登记），回登记了几位；没有 / 没人接 / 取消回 0（调用方照旧自动应答）
         public static int AssignViaLauncher(int min, int max, ControllerType styles)
@@ -225,8 +231,8 @@ namespace S2A.Services
             {
                 if (mask >= 0 && (mask & (1 << i)) == 0) continue;
                 ControllerType physical = (ControllerType)_slotStyle(i);
-                if (physical is not (ControllerType.JoyconLeft or ControllerType.JoyconRight)) continue;
-                if (physical != _slotTypes[i] && device.Hid.Npads.StyleSupported(physical, styles)) return true;
+                if (!SlotFollowsPhysical(physical)) continue;
+                if (SlotNeedsRepick(physical, _slotTypes[i], device.Hid.Npads.StyleSupported(physical, styles))) return true;
             }
             return false;
         }
@@ -238,7 +244,7 @@ namespace S2A.Services
             if (FollowJoyconStyle(device, styles)) return;
             if (SlotStylesChanged(device, styles))   // 多手柄：哪一格换了一只（左只 ↔ 右只）就照实体重配
             {
-                Console.Error.WriteLine("S2A 虚拟手柄：有一格换了单只 Joy-Con（左 / 右只），照连着的那只重配");
+                Console.Error.WriteLine("S2A 虚拟手柄：有一格的实体换了（单只左 / 右只 / 合起来的一对），照连着的那只重配");
                 SetPrimary(device, _player, _type);
                 return;
             }
@@ -614,7 +620,7 @@ namespace S2A.Services
         {
             ulong* bits = stackalloc ulong[4]; uint mods;
             _kbRead(bits, &mods);
-            bool text = TextInput.Open;
+            bool text = TextInput.Open || WebPage.Shown;   // 离线网页显示着同样不进游戏
             for (int i = 0; i < 4; i++) _kbState[i] = text ? 0 : bits[i];
             device.Hid.Keyboard.Update(new KeyboardInput { Modifier = text ? 0 : (int)mods, Keys = _kbState });
         }
@@ -1031,7 +1037,10 @@ namespace S2A.Services
                 else while (states.Count > 1) states.RemoveAt(states.Count - 1);
                 // 系统键盘开着（TextInput）：玩家在打字，手柄 / 触屏手柄的输入不进游戏（确定键 A 误触会让游戏把半截名字当确定、摇杆误移光标）；
                 //   按着的键在开框这一帧起按松开报，收框后照常
-                if (TextInput.Open)
+                // 离线网页显示着（WebPage）：一号手柄交给页面（方向键 / 摇杆移焦点、A 确定、B 返回），游戏同样读到全零
+                bool web = WebPage.Shown;
+                if (web && states.Count > 0) WebPage.Pad((ulong)states[0].Buttons, states[0].LStick.Dx, states[0].LStick.Dy, states[0].RStick.Dx, states[0].RStick.Dy);
+                if (TextInput.Open || web)
                     for (int i = 0; i < states.Count; i++) states[i] = new GamepadInput { PlayerId = states[i].PlayerId };
                 if (effectiveMask < 0)
                 {

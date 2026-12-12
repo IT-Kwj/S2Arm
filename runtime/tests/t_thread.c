@@ -96,6 +96,7 @@ static void np_iter(void *t) {   // 0x32 查完句柄之后：放目标退出（
 // ── 宿主调用里停（#2253 D-2Y9H）：目标在切过栈的宿主调用里睡 2 秒以上，暂停方不判死、等它回游戏代码时（entry.S 钩子 = s2a_guest_return）自己停 ──
 //   切栈槽用本测试自己的键与假槽（cur ≠ top = 在宿主调用里），顶掉 thread.c 的弱缺省（键 0 = 不知道）
 static pthread_key_t g_hr_key; static uint64_t g_hr_slot[2] = {1, 2}; static _Atomic int g_hr_ready, g_hr_back, g_hr_after;
+static unsigned g_hr_gap_us;   // 出宿主调用（清槽）到进钩子之间停多久：把「槽已清、还没停住」的窗口放大到暂停方 1 ms 轮询必撞上
 uint64_t sw_xstack_pause_key(void) { return (uint64_t)g_hr_key; }
 int sw_xstack_slot_in_call(uint64_t slotp) { const uint64_t *sl = (const uint64_t *)(uintptr_t)slotp; return sl && sl[0] != sl[1]; }
 void s2a_guest_return(void);
@@ -103,6 +104,7 @@ static void hr_target(uint64_t arg) {
     (void)arg; pthread_setspecific(g_hr_key, g_hr_slot); atomic_store(&g_hr_ready, 1);
     usleep(2600000);                                   // 宿主函数里睡 2.6 秒（> 2 秒判死线），不在游戏代码、不在系统调用
     pthread_setspecific(g_hr_key, NULL); atomic_store(&g_hr_back, 1);
+    if (g_hr_gap_us) usleep(g_hr_gap_us);              // 不在游戏代码、不在系统调用、也不在切栈宿主调用里，但已在回游戏代码、必经钩子的路上
     s2a_guest_return();                                // = entry.S xs_entry 里 blr 之后、ret 回游戏代码之前：暂停在这里自己停
     atomic_store(&g_hr_after, 1);
     uint64_t e[31] = {0}; svc_thread(0x0A, e);
@@ -1302,8 +1304,10 @@ int main(void) {
     }
 #endif
 #if defined(__APPLE__) && defined(S2A_TEST_REAL_PLAT)   // 读目标线程的切栈槽要真平台层的 TSD 偏移（tsd_slot）；假平台层读不到，照旧判死
-    {   // 宿主调用里停（#2253 D-2Y9H）：期望按规则手写——暂停 rc 0（不判死）；返回时目标已回到钩子、没越过钩子、停住；恢复后越过钩子
-        g_case = "宿主调用里停";
+    // 间隔 0：原用例。间隔 50 ms：出宿主调用后 50 ms 才进钩子（12-11 偶发判死的那段窗口放大成必现），期望不变——见过一次「在宿主调用里」就等它到钩子停住
+    for (int gi = 0; gi < 2; gi++) {   // 宿主调用里停（#2253 D-2Y9H）：期望按规则手写——暂停 rc 0（不判死）；返回时目标已回到钩子、没越过钩子、停住；恢复后越过钩子
+        g_hr_gap_us = gi ? 50000 : 0; atomic_store(&g_hr_ready, 0); atomic_store(&g_hr_back, 0); atomic_store(&g_hr_after, 0);
+        g_case = gi ? "宿主调用里停（出调用后 50 ms 才进钩子）" : "宿主调用里停";
         void s2a_core_leave(void);
         if (!g_hr_key) { pthread_key_create(&g_hr_key, NULL); if (!g_hr_key) pthread_key_create(&g_hr_key, NULL); }   // 键 0 在 thread.c 里表示「不知道」
         uint32_t h; spawn(hr_target, 0, &h); s2a_core_leave();

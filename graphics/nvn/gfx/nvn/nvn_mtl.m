@@ -32,6 +32,7 @@
 #include "../../../metal/mtl_slot.h"   // machine-wide Metal client slot
 #include "../../../dsx/gal_colorround.h"   // GAL_PBST_FC0：可编程混合的混合状态函数常量编号（库与宿主的契约）
 #include "nvn_fps.h"
+#include "nvn_land_log.h"   // 回写明细行的打印规则（#3028）
 #include "nvn_link_backoff.h"   // 低频链路档降档退避（link_sync）
 #include "nvn_pass_clears.h"   // 开遍时哪些要清的附件单开一遍清（pass_clears；纯判定）
 #include "nvn_pso_retry.h"   // 编译服务失败的管线重试节奏（pso_get_vs）
@@ -182,7 +183,10 @@ static uint64_t g_vt_addr[31]; static uint32_t g_vt_valid;
 static uint64_t g_vbuf_resolve, g_vbuf_reuse, g_vbuf_set, g_vbuf_skip;
 static id g_present_args;   // tab_new
 static id<MTLBuffer> g_present_uv[3];
-static uint64_t g_present_alloc_fence[3];
+// 上屏分配器（按票号 % 3 轮用）在 GPU 上还有命令缓冲：提交时置、这次提交的完成回调清。不能用 g_pq_done 判——它是「已交出」，
+//   显示链接回调取下一张时就把上一张记成交出、后台丢帧与卡顿兜底也直接推进它，都不等 GPU 做完；GPU 落后三次上屏时按它放行，
+//   reset 掉的分配器底下还有在跑的命令缓冲 → GPU 地址缺页（门禁机同时跑多组图形单测时 fps30 / interval 1 链接档出过两次，随后 GPU 重启）
+static BOOL g_present_alloc_busy[3];
 static pthread_mutex_t g_pq_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_pq_cv = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t g_link_cv = PTHREAD_COND_INITIALIZER;
@@ -3366,7 +3370,11 @@ static int ub_skip(const char *key) {   // Whether this phase should drop draws 
     for (int i = 0; i < g_ub_nk[uc]; i++) { const char *k = g_ub_keys[uc][i]; if (k[0] == '@') continue; if (k[0] == '*' || !strncmp(key, k, strlen(k))) return 1; }
     return 0;
 }
-void nvn_be_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); if (g_ub_n) ub_frame(f); }
+static void par_footprint_mark(const char *why);   // pso_archive.h：强制打一行常驻管线（不等每满 256 条）
+static void ffrec_frame(uint64_t f);   // 开局标记：到记录窗口末帧，记下的键交提交线程写成 pso_user.tsv 的 F 行（见 warm_front_apply）
+void nvn_be_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); if (g_ub_n) ub_frame(f);
+    static _Atomic int first; if (f && !atomic_exchange(&first, 1)) { par_footprint_mark("first frame"); }
+    ffrec_frame(f); }   // 首帧常驻（预建不得往上加：对照不预建的同款）
 // GPU timing registration: gpu_tag_begin(frame) before commit, gpu_tag_done(frame, GPU start, GPU end) on completion (seconds on the CACurrentMediaTime base).
 // Old-queue command buffers go through gpu_tag_f; the Metal 4 main submission backfills in the feedback of nvn_be_sub_commit (when switching to Metal 4 all the call sites were lost and the GPU column of the timing line became empty)
 static double gpu_tag_begin(uint64_t f) {   // 返回提交时刻（CACurrentMediaTime）：调用方原样交给 gpu_tag_done，GPU 不可能早于它开始
@@ -4684,6 +4692,11 @@ static int tex_swap_locked(id<MTLTexture> base, id<MTLTexture> w, int do_pkg, ui
         void *old = nvn_hm_val_at(&g_alias, i); nvn_hm_val_set(&g_alias, i, (void *)CFBridgingRetain(w)); CFRelease(old); n++;
     }
     if (g_alias_set && CFSetContainsValue(g_alias_set, bp)) { CFSetRemoveValue(g_alias_set, bp); CFSetAddValue(g_alias_set, wp); }
+    // 虚拟池上「GPU 写过」的记录（g_vpw，#2382）认的是那次写进去的贴图对象：存储换了（内容已拷进新存储），记录跟着换。
+    //   不换：内部分辨率把共享表里那张换成放大的存储后，记录还指着旧对象，vpkg_gpu_shared 判「不是共享表里那张写的」、经页表的描述按页重读
+    //   （页里没有 GPU 画的），它再被画时又把原尺寸、按页建的贴图交给共享表，开遍前再放大——每遍丢一次先前画的。
+    //   010015100B514000 的场景颜色缓冲（虚拟池 1920x1080 R11G11B10F、无用途位）：匹配屏幕 1.26 倍下读即时存档后场景整片黑、界面照画（t_nvn_vpool_rscale_swap）
+    for (uint32_t i = 0; i < g_vpw.cap; i++) { vpw_rec *r = nvn_hm_val_at(&g_vpw, i); if (r && r->o == bp) r->o = wp; }
     return n;
 }
 static uint64_t g_pkg_uploads, g_pkg_reuploads, g_pkg_miss, g_pkg_same, g_pkg_gpu_writes, g_pkg_gpu_kept, g_pkg_partial;
@@ -6693,6 +6706,8 @@ static void alias_wb_drain(int wait) {
 //   its next use). Writes in the submission still being recorded cannot be waited for here: those runs stay as before (zero in a GPU texture's fill).
 // DM_NVN_GPU_LAND=0 turns it off (A/B only)
 static uint64_t g_land_calls, g_land_tex, g_land_b, g_land_ns, g_land_left_b, g_land_unreadable_b;
+static land_log_win g_land_log;   // 明细行的打印规则（nvn_land_log.h，#3028）：慢回写按 10 秒窗汇总、破纪录才单打
+static pthread_mutex_t g_land_log_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_land_off = -1;   // DM_NVN_GPU_LAND=0 (read once); a test may set it around a negative control
 typedef struct { alias_key k; void *o; uint64_t wf; size_t sz; int scaled, bad; } land_e;   // scaled: storage at another size, read through rs_read_down; bad: that read failed (not landed)
 static int land_cmp(const void *a, const void *b) { uint64_t x = ((const land_e *)a)->wf, y = ((const land_e *)b)->wf; return x < y ? 1 : x > y ? -1 : 0; }   // latest write first
@@ -6757,7 +6772,10 @@ static void land_finish(land_job *j, int ok) {
     uint64_t *r1 = NULL, left = 0; gpw_stale(j->mem, j->size, &r1, &left); free(r1); __atomic_fetch_add(&g_land_left_b, left, __ATOMIC_RELAXED);   // stale bytes no known GPU texture covered (or a write still being recorded)
     // the first 256 calls and every call over 2 ms get their line (frame number and the stall it adds to that frame, to set against frames.tsv): wait for the writers' last write / read back / lay out and write the guest bytes
     //   异步那一路（主动回写）不占提交线程：行里写「off the submit thread」，合计时间另记（g_land_async_ns）
-    uint64_t c = g_land_calls; if (c <= 256 || !(c & (c - 1)) || t3 - t0 > 2000000) MLOG("GPU content landed in guest memory %s: ser=%llu %ux%u format %#x, %u GPU texture(s) over its window, %llu bytes landed, %llu stale bytes left, %llu skipped as rewritten since the read back, frame %llu, "
+    uint64_t c = g_land_calls; land_log_sum ls; pthread_mutex_lock(&g_land_log_mu); int lr = land_log_note(&g_land_log, c, t3, t3 - t0, &ls); pthread_mutex_unlock(&g_land_log_mu);
+    if (lr & LAND_LOG_SUM) MLOG("GPU content landed in guest memory, slow ones (over %.0f ms) in the last %.0f s: %llu, %.1f ms in all, longest %.2f ms (only record-breaking ones get their own line)",
+        LAND_LOG_SLOW_NS / 1e6, LAND_LOG_WIN_NS / 1e9, (unsigned long long)ls.n, ls.ns / 1e6, ls.max / 1e6);
+    if (lr & LAND_LOG_LINE) MLOG("GPU content landed in guest memory %s: ser=%llu %ux%u format %#x, %u GPU texture(s) over its window, %llu bytes landed, %llu stale bytes left, %llu skipped as rewritten since the read back, frame %llu, "
         "%.2f ms %s (wait %.2f, read back %.2f, write %.2f = guest read %.2f + swizzle %.2f + readable check %.2f + write prepare %.2f + copy %.2f + stale clear %.2f over %llu runs) (%llu calls, %llu MB, %.1f ms on the submit thread, %llu off it %.1f ms so far; %llu textures drawn back from internal resolution, %llu could not be)",
         j->why, (unsigned long long)j->serial, j->w, j->h, j->fmt, n, (unsigned long long)landed, (unsigned long long)left, (unsigned long long)skipped, (unsigned long long)atomic_load(&g_cur_frame),
         (t3 - t0) / 1e6, j->async ? "off the submit thread" : "on the submit thread", (t1 - t0) / 1e6, (t2 - t1) / 1e6, (t3 - t2) / 1e6, w_rd / 1e6, w_swz / 1e6, w_chk / 1e6, w_prep / 1e6, w_cpy / 1e6, w_clr / 1e6, (unsigned long long)w_runs,
@@ -9790,15 +9808,21 @@ static void pso_user_record(const char *fmt, ...) {
 }
 #include "pso_archive.h"   // S2Arm: per-pipeline binary archive (after MacNativeGames, MIT)
 // Archive keys: a render pipeline by its pso_skey, as pso_user.tsv records it; nil (not archived) for a specialized fragment (readable-tile merge) or a diagnostic override
+// 键带深度模式（12-10）：同一顶点着色器两种深度模式用两个入口（main0 / main0_z，shader_build 按 load_depth_zero 取），编出的是两条不同的管线。
+//   原先键只按 pso_skey（着色器键 + 状态），两种模式同键：写手按键去重，分两批写时后一种被当重复丢掉；换模式开局拿另一种模式的批去查，没命中 par_drop 把好的条目也删了。
+//   两种都带（1 = near=0 入口，2 = GL 入口），没有回落到旧键：旧归档整体不命中、按新键重编重写一次
+static uint8_t par_depth_mode(NvShader *v) { return v ? (v->load_depth_zero ? 1 : 2) : 0; }
 static NSString *par_rkey(const pso_key *k, NvShader *vs, NvShader *fs, int merged, id fsfn) {
     if (fsfn || merged) return nil;
-    pso_skey sk; pso_skey_from(k, vs, fs, 0, NULL, &sk); return par_hash(&sk, sizeof sk);
+    struct { pso_skey sk; uint8_t depth; } b; memset(&b, 0, sizeof b);
+    pso_skey_from(k, vs, fs, 0, NULL, &b.sk); b.depth = par_depth_mode(vs);
+    return par_hash(&b, sizeof b);
 }
 static NSString *par_mkey(const pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs, uint32_t pad, int merged, id fsfn, NSString *opt_tag) {
     if (fsfn || merged || !ms) return nil;
-    struct { pso_skey sk; char tkey[24]; uint32_t pad; uint16_t mthr, tthr, tpay; uint8_t trelay; uint64_t opt_hash; } b;
+    struct { pso_skey sk; char tkey[24]; uint32_t pad; uint16_t mthr, tthr, tpay; uint8_t trelay, depth; uint64_t opt_hash; } b;
     memset(&b, 0, sizeof b);
-    pso_skey_from(k, ms, fs, 0, NULL, &b.sk);
+    pso_skey_from(k, ms, fs, 0, NULL, &b.sk); b.depth = par_depth_mode(ms);
     if (ts && ts->key[0]) memcpy(b.tkey, ts->key, strnlen(ts->key, sizeof b.tkey));
     b.pad = pad; b.mthr = ms->mesh_threads;
     if (ts) { b.tthr = ts->mesh_threads; b.tpay = ts->mesh_payload; b.trelay = ts->mesh_relay; }
@@ -13362,6 +13386,7 @@ static void spec_probe(MTLRenderPipelineDescriptor *d, NvShader *vs, NvShader *f
             g_sp.base_ns / 1e6 / n, g_sp.spec_ns / 1e6 / n, g_sp.full_ns / 1e6 / n);
     } } });
 }
+static int g_pb_only;   // nvn_pso_prebuild 在建：只写归档，建出的对象不交给开局、不进 g_pbase（不常驻，见那里）
 #include "nvn_hybrid.inc"   // 混合管线：拉取式顶点 + 特化（hybrid_get、pull_bind）
 // 单测闸门（t_nvn_hybrid）：非空时后台精确编译开始前先等它放行，单测据此让「精确那条还在编」这一刻确定成立，判据不随编译快慢 / 归档冷热变；产品里恒为空
 static dispatch_semaphore_t g_pp_test_hold;
@@ -13600,6 +13625,8 @@ static void first_skip_note(void) {
 //   the same pair built in every other run. It used to go on the failed list for the whole run, its draws lost for good. #618 (11-13, M1 Max): the service crashed on the same pair
 //   every time, retried every 30 frames all run long; retries now back off and stop after PSO_RETRY_MAX failures in a row (nvn_pso_retry.h)
 static int fu_list_class(const pso_key *k, NvShader *vs, NvShader *fs);   // 首遇等待按预热清单分类（#1001，见 warm_urgent_index）
+static _Atomic int g_ffrec_st = 1;   // 开局标记：1 在记（记录窗口里的每次取管线）、2 到窗口末帧待写、0 写完（见 warm_front_apply）
+static void ffrec_step(int st, const pso_key *k, NvShader *vs, NvShader *fs);
 static void fu_cls_note(int cls, uint64_t ns, double set_ms);
 static nvn_hmap g_pso_retry = {.klen = sizeof(pso_key)}; static uint64_t g_pso_transient;
 static int pso_err_transient(NSError *e) {
@@ -13750,6 +13777,7 @@ static void *pso_get_vs_ptr(NvProg *pr, NvShader *vs) {   // borrowed: g_pso hol
     id<MTLFunction> ms_fn = ms_fs_override(fs); if (ms_fn) k.fsfn = (__bridge void *)ms_fn;   // DM_NVN_MAGSCAN phases 2 / 3
     g_pso_color_round = ms_fn ? 0 : pso_color_round_mask(&k, fs, g_pso_lmap != NULL);
     pso_pb_pick(&k, fs, g_pso_lmap != NULL, ms_fn || g_pso_fsfn);
+    { int st = atomic_load_explicit(&g_ffrec_st, memory_order_relaxed); if (st) ffrec_step(st, &k, vs, fs); }   // 开局标记：记录窗口里用到的每条都记（命中的也记）连同第一次用到的帧号，窗口末帧后在这条线程写盘
     // 诊断（DM_NVN_SKIP_SAFE_AT=<n>，帧回放里用）：第 n 个建管线的帧（从 1 数，回放第 n 遍）每笔 skip_safe 判可跳的都当「管线还没编好」跳掉，
     //   验证首遇跳过只丢一帧——下一遍画面应与全不跳逐像素一致
     { static long at = -2, f0 = -1; if (at == -2) { const char *e = getenv("DM_NVN_SKIP_SAFE_AT"); at = e && *e ? atol(e) : -1; }
@@ -13863,7 +13891,10 @@ static NSString *warm_key(const char *s, size_t n) {
 @interface WarmTask : NSObject { @public int kind, stage, fc; uint32_t pad; NSString *key, *vkey, *fkey, *tkey; NSMutableArray<NSData *> *rs; } @end   // fc: a C line's sampler-emulation bits this GPU runs (#800, warm_parse)
 @implementation WarmTask @end
 static _Atomic long g_warm_done;   // lines done (the prepare step's progress)
-static _Atomic int g_wp_phase, g_wp_why, g_wp_play; static _Atomic long g_wp_total; static _Atomic uint64_t g_wp_t0;
+static _Atomic int g_wp_phase, g_wp_why, g_wp_play;
+// 首帧前（warm_prepare 放行之前）预热工人不查随包拉取基础（hybrid_prefetch）：12-10 真机出包预建后首帧前 0 条真编译，等待仍撞满 12 秒门槛，
+//   从归档取精确管线本是几千行一秒，首帧前的时间耗在每行顺手的拉取基础查询上（每次 43 ms，经编译服务特化函数）。放行后后台按行补查（warm_task_prefetch）
+static _Atomic int g_warm_front; static _Atomic long g_wp_total; static _Atomic uint64_t g_wp_t0;
 static void warm_tick_full(long total);   // the front end's (total, total) tick (see s2a_front_warm_tick)   // the host's progress (nvn_warm.h, s2a_warm_progress)
 // A prewarm list may name shaders of another version of the game: the bundled list of the version the profile was brought up on, packed with another version (the NSP script's
 // derived profile: Hollow Knight: Silksong's 1.0.30000 list named 16 shaders its base game 1.0.27776 does not have), or a device's pso_user.tsv kept across a game update.
@@ -13890,6 +13921,34 @@ static NSMutableSet<NSString *> *g_warm_fb_ok;   // keys found current in the fa
 static os_unfair_lock g_warm_fb_lk = OS_UNFAIR_LOCK_INIT;
 static int warm_fb_ok_has(NSString *key) { os_unfair_lock_lock(&g_warm_fb_lk); int r = [g_warm_fb_ok containsObject:key]; os_unfair_lock_unlock(&g_warm_fb_lk); return r; }
 static void warm_fb_ok_add(NSString *key) { os_unfair_lock_lock(&g_warm_fb_lk); if (!g_warm_fb_ok) g_warm_fb_ok = [NSMutableSet set]; [g_warm_fb_ok addObject:key]; os_unfair_lock_unlock(&g_warm_fb_lk); }
+static _Atomic uint64_t g_warm_fb_calls, g_warm_fb_ns;   // warm_stale 里读兜底文件（fb_loadable / fb_retranslatable）的次数与用时：warm_start 的「预热启动拆账」行报
+// 解析清单之前，把兜底目录里的 <键>.json 多核过一遍：fb_loadable 判是当前翻译器译的记进 g_warm_fb_ok；不是当前的、但文件读得到（access R_OK，即 fb_retranslatable
+//   看的那一条）记进 g_warm_fb_seen。warm_stale 据此少读文件（warm_fb_state 一把锁里同时看两个集合）：在 g_warm_fb_ok 里 → 不读；在 g_warm_fb_seen 里（先过时判过、读得到、
+//   不是当前翻译器的）→ 不再读一遍；fb_retranslatable 要看的 <16 位键>_b.json 在两个集合之一里 → 不再 access。目录里没有的、读不到的键照旧当场读。
+//   iPad Pro 11 M4、创の軌跡：清单里 4578 个键不在着色器映射表里（其中旧翻译器译的 2697 个、目录里没有的 816 个），warm_stale 一条线程上逐个读 + 解析 json
+//   共 1.63 秒（每个 0.36 毫秒），占了预热启动 1.73 秒的绝大部分；Mac 同样 4578 次只要 0.029 秒。判定仍是 fb_loadable / access 本身，只是提前、并行做。
+//   g_warm_fb_seen 只在 warm_start 自己那一次解析期间有（解析完 warm_fb_seen_drop 清掉）：文件之后可能被后台重译成当前翻译器的，留着就成了过期的「不是当前」；
+//   之后的解析（云端种子后到）照旧逐个读。先记 g_warm_fb_ok、再公布 g_warm_fb_seen，查的一方一把锁里看两个：查到「见过」时当前的必已都在 g_warm_fb_ok 里。
+//   S2A_WARM_FB_PAR=0 关掉（回到逐个读）。files / ok：看了几个 json、其中当前翻译器的几个
+static NSSet<NSString *> *g_warm_fb_seen;   // g_warm_fb_lk
+static int warm_fb_state(NSString *key) {   // 1 = 在 g_warm_fb_ok 里；2 = 只在 g_warm_fb_seen 里；0 = 都不在
+    os_unfair_lock_lock(&g_warm_fb_lk); int r = [g_warm_fb_ok containsObject:key] ? 1 : [g_warm_fb_seen containsObject:key] ? 2 : 0; os_unfair_lock_unlock(&g_warm_fb_lk); return r; }
+static void warm_fb_seen_drop(void) { os_unfair_lock_lock(&g_warm_fb_lk); g_warm_fb_seen = nil; os_unfair_lock_unlock(&g_warm_fb_lk); }
+static void warm_fb_prefill(long *files, long *ok) {
+    *files = *ok = 0;
+    const char *off = getenv("S2A_WARM_FB_PAR"); if (off && *off == '0') return;
+    const char *fb = getenv("DM_MSL_FALLBACK"); if (!fb || !*fb) return;
+    NSMutableArray<NSString *> *keys = [NSMutableArray array];
+    for (NSString *nm in [NSFileManager.defaultManager contentsOfDirectoryAtPath:@(fb) error:nil] ?: @[]) if ([nm hasSuffix:@".json"]) [keys addObject:[nm substringToIndex:nm.length - 5]];
+    size_t n = keys.count; if (!n) return;
+    uint8_t *hit = calloc(n, 1); if (!hit) return;   // 1 = 当前翻译器的；2 = 不是当前的、读得到；0 = 读不到（不记，照旧当场读）
+    dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) { @autoreleasepool {
+        hit[i] = fb_loadable(keys[i]) ? 1 : !access([NSString stringWithFormat:@"%s/%@.json", fb, keys[i]].fileSystemRepresentation, R_OK) ? 2 : 0; } });
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (size_t i = 0; i < n; i++) { if (hit[i] == 1) { warm_fb_ok_add(keys[i]); (*ok)++; } else if (hit[i] == 2) [seen addObject:keys[i]]; }
+    free(hit); *files = (long)n;
+    os_unfair_lock_lock(&g_warm_fb_lk); g_warm_fb_seen = seen; os_unfair_lock_unlock(&g_warm_fb_lk);
+}
 static int warm_stale(NSString *key, NSMutableSet<NSString *> *stale) {
     // library names are <map key>_b; a geometry-emulation stage's are <map key>_bgv / _bg<i> (lp_kind_of): their map key is the same 16 digits. 11-05 Switch Sports: only _b was stripped,
     //   so the menu transitions' geometry pipelines (pso_user.tsv R rows with a _bgv vertex key) counted as "another game version" and were built on the submit thread every run
@@ -13898,12 +13957,18 @@ static int warm_stale(NSString *key, NSMutableSet<NSString *> *stale) {
     // S2Arm 11-06: a library this device translated before (DM_MSL_FALLBACK, same chain and translator: fb_loadable) is this game's, not another version's. pso_user.tsv lists the pipelines
     //   built with it; dropping them left the library and its pipelines to the submit thread at their first draw in every run (DRAGON BALL Sparking! ZERO, 测试设备1: all 25 libraries loaded
     //   from the fallback directory in a run were outside the package's map, and the prewarm counted 429 stale keys)
-    if (warm_fb_ok_has(key)) return 0;
+    int fst = warm_fb_state(key);   // 一把锁里同时看「当前的」和「先过兜底目录时见过、不是当前的」（warm_fb_prefill）
+    if (fst == 1) return 0;
     if (![stale containsObject:key]) {
-        if (fb_loadable(key)) { warm_fb_ok_add(key); return 0; }
+        // 读兜底文件计次计时；先过时见过、不是当前翻译器的（fst == 2）不再读一遍
+        uint64_t fb0 = bp_now(); int fbl = 0;
+        if (fst != 2) { fbl = fb_loadable(key); atomic_fetch_add(&g_warm_fb_ns, bp_now() - fb0); atomic_fetch_add(&g_warm_fb_calls, 1); }
+        if (fbl) { warm_fb_ok_add(key); return 0; }
         // S2Arm D-NJC8 (#2158): translated on this device by an older translator (S2Arm updated since): this game's, not another version's. The prewarm task retranslates it (warm_shader →
         //   dm_shader_refresh) and builds as usual; dropping them made the first run after every update compile each one on the submit thread (616 in a run, 14 stalls of 0.3-2.6 s)
-        if (fb_retranslatable(mk)) { warm_fb_ok_add(key); atomic_fetch_add(&g_warm_rf_cand, 1); return 0; }
+        // <mk>_b 在两个集合之一里（它的 json 读得到）的不再 access
+        fb0 = bp_now(); int fbr = (mk.length == 16 && warm_fb_state([mk stringByAppendingString:@"_b"])) || fb_retranslatable(mk); atomic_fetch_add(&g_warm_fb_ns, bp_now() - fb0);
+        if (fbr) { warm_fb_ok_add(key); atomic_fetch_add(&g_warm_rf_cand, 1); return 0; }
         [stale addObject:key]; g_warm_skip_stale++;
     }
     return 1;
@@ -13934,6 +13999,7 @@ static NvShader *warm_shader(NSString *key, int stage) {   // stage：种子键�
     return ok ? o : nil;
 }
 static void warm_enqueue(WarmItem *item) {
+    if (g_pb_only) return;   // 出包预建：建完即放
     os_unfair_lock_lock(&g_warm_lock);
     if (!g_warm_items) g_warm_items = [NSMutableArray array];   // the shader prefetch can come before (or without) the prewarm list
     [g_warm_items addObject:item];
@@ -14091,19 +14157,30 @@ static void skey_canon(pso_skey *sk) {
     }
 }
 // The lists' lines as tasks; *lines: the lines they hold
-static NSArray<WarmTask *> *warm_parse(NSArray<NSString *> *paths, long *lines) {
+// marks（可 NULL）：本次读到的 F 行（规整后的种子键）交给调用方（warm_front_apply）。不放全局：清单会被几条线程同时解析
+//   （云端种子在另一条队列上、本机清单同时在预热路径上），全局在这里重新赋值会被并发释放（12-11 t_nvn_warm_fb ⑫ 4 线程 × 30 轮崩在 objc_release）
+static NSArray<WarmTask *> *warm_parse_marks(NSArray<NSString *> *paths, long *lines, NSSet<NSData *> **marks) {
+    NSMutableSet<NSData *> *mk = [NSMutableSet set];
+    const char *mne = getenv("DM_PSO_MARK_FRAMES"); unsigned long long mark_n = mne && *mne ? strtoull(mne, NULL, 10) : 300;   // 放行只等帧号 ≤ N 的标记（见 warm_front_apply）
     NSMutableArray<WarmTask *> *tasks = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set], *stale = [NSMutableSet set]; long n = 0;
     for (NSString *path in paths) {
         NSString *txt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
         if (!txt) { MLOG("【红】 cannot read prewarm list: %s", path.UTF8String); continue; }
-        { unsigned long nl = 0; for (NSString *l in [txt componentsSeparatedByString:@"\n"]) nl += l.length && ![l hasPrefix:@"#"];
+        { unsigned long nl = 0; for (NSString *l in [txt componentsSeparatedByString:@"\n"]) nl += l.length && ![l hasPrefix:@"#"] && ![l hasPrefix:@"F\t"];
           MLOG("pipeline prewarm list %s: %lu lines", path.UTF8String, nl); }   // Diagnostics: how many lines each manifest gave (when a device warms up 0, shows which one was missing)
         for (NSString *line in [txt componentsSeparatedByString:@"\n"]) {
             if (!line.length || [line hasPrefix:@"#"] || [seen containsObject:line]) continue;
             [seen addObject:line];
             NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
             WarmTask *t = nil;
+            if ([c[0] isEqualToString:@"F"]) {   // 首帧标记（见 warm_front_apply）：同 R 行的规整，不是要建的行、不计行数
+                pso_skey sk; if (c.count < 3 || pso_skey_parse(c[1].UTF8String, &sk)) continue;
+                const char *fe = c[2].UTF8String; char *fend; unsigned long long fr = strtoull(fe, &fend, 10);
+                if (fend == fe || *fend || fr > mark_n) continue;   // 帧号 > N：记下了，这次放行不等它
+                skey_canon(&sk); sk.k.fc &= (uint8_t)se_mask();
+                [mk addObject:[NSData dataWithBytes:&sk length:sizeof sk]]; continue;
+            }
             // S2Arm #800: a reduction-variant pipeline line (an R line's fc, a C line's third column: recorded where a GPU without the native reduction built one; the package's seed may
             //   carry them) is built as fc & the bits this GPU runs (se_mask): 0 on an Apple10 GPU, where it is the main0 pipeline and goes when another line already names that
             int fc = 0;
@@ -14168,8 +14245,10 @@ static NSArray<WarmTask *> *warm_parse(NSArray<NSString *> *paths, long *lines) 
               [tasks insertObjects:ms atIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(at, ms.count)]];
               MLOG("pipeline prewarm: %lu task / mesh lines after the first %d graphics / compute lines moved up to there (the list predates mesh rows in the package seed)", (unsigned long)ms.count, (int)WARM_M_AFTER);
           } } }
+    if (marks) *marks = mk;
     *lines = n; return tasks;
 }
+static NSArray<WarmTask *> *warm_parse(NSArray<NSString *> *paths, long *lines) { return warm_parse_marks(paths, lines, NULL); }   // 不要标记的调用方
 // 预热插队（11-06 卡顿线，异度3 测试设备1 冷装读档）：清单按录制局「首次用到的先后」排，读档直接进的场景，它的管线在 12796 行的清单里排第 12679–12744 行；
 //   加载页到点放行时只编到第 5341 行，场景第一帧整个 G-buffer 都是新开的目标（不能跳），13 条管线排在后台队列里没编到，提交线程干等，最长一条 2714 ms。
 //   游戏读档装载场景时先登记着色器程序（ProgramSetShaders，见上面 prog 登记处）、几秒后才画第一帧：登记那一刻按（顶点键，片元键）在清单里查到这对的 R 行，
@@ -14238,6 +14317,55 @@ static int fu_list_class(const pso_key *k, NvShader *vs, NvShader *fs) {
     os_unfair_lock_unlock(&g_wu_lock);
     return c;
 }
+// 首帧标记（12-10）：首次开局（换包后、前端说本包没完整预热过）首帧前要等清单全部领完才放行——真机出包预建后 3481 行全从归档取，仍要 4.4 秒，
+//   开局头一段真用到的只是其中一部分。开局时把头 FFREC_FRAMES 帧（含首帧前，1800 ≈ 30 帧/秒下 60 秒）每次取管线的种子键（同 R 行那把 pso_skey）
+//   连同第一次用到的帧号记下，窗口末帧写进 pso_user.tsv 的 F 行（F<TAB>pso_skey<TAB>帧号）。放行只等帧号 ≤ N 的（DM_PSO_MARK_FRAMES，缺省 300 ≈ 10 秒）：
+//   记录与放行分开，一局记录就能画出「头 X 帧要几条」的曲线，按拐点定 N，调 N 不用重跑记录局。窗口不能只到首帧：12-10 真机 x9e，宿主的首帧上屏
+//   在提交线程取第一条管线之前（首帧常驻 tables 0），首帧前的集合是空的；那一款第一次首用等待在帧 276
+//   （键同 R 行格式；只追加、按整行去重，同 pso_user_record；多局同键不同帧号各留一行，读时任一行 ≤ N 即算）。F 行是游戏侧信息（这款游戏开局画哪些管线），
+//   跟 R 行走同一条路进种子：真机局 / Mac 局 / 手机出包收 pso_user.tsv → run_knowledge.py → pso_seed.py 写进随包 pso_manifest.tsv，
+//   所以玩家出完包的第一次开局就有标记。开局读清单时 warm_parse 收 F 行（同 R 行的规整），带标记的行排到最前，首帧前只等它们全部领走
+//   （WARM_WHY_MARK），其余照旧转后台；在编的那几条同 TAIL：游戏真用到时首遇按同键等那一条（不重编）。没有 F 行 / 一条都对不上：同原先
+#define FFREC_FRAMES 1800   // 开局标记记录窗口（帧）；放行用的 N 在读清单时按 DM_PSO_MARK_FRAMES 取（warm_parse）
+static NSMutableDictionary<NSData *, NSNumber *> *g_ffrec;   // 记录窗口里用到的键 → 第一次用到的帧号（只在提交线程读写）
+static long g_warm_mk;   // 本局清单最前面带首帧标记的行数（0 = 没有标记）
+static void ffrec_commit(void) { @autoreleasepool {   // 提交线程：F 行写进 pso_user.tsv（按帧号先后），打一行「头 X 帧要几条」曲线
+    NSDictionary<NSData *, NSNumber *> *keys = g_ffrec; g_ffrec = nil;
+    if (!keys.count) return;
+    long listed = 0; os_unfair_lock_lock(&g_wu_lock); NSDictionary *rows = g_wu_rows; os_unfair_lock_unlock(&g_wu_lock); for (NSData *d in keys) listed += rows[d] != nil;
+    for (NSData *d in [keys keysSortedByValueUsingSelector:@selector(compare:)]) {
+        char hx[sizeof(pso_skey) * 2 + 1]; pso_skey_hex(d.bytes, hx); pso_user_record("F\t%s\t%llu\n", hx, keys[d].unsignedLongLongValue); }
+    static const unsigned long long at[] = {30, 60, 120, 300, 600, 900, 1200, FFREC_FRAMES}; char cv[256]; int o = 0;
+    for (size_t i = 0; i < sizeof at / sizeof *at; i++) { long n = 0; for (NSNumber *f in keys.allValues) n += f.unsignedLongLongValue <= at[i];
+        o += snprintf(cv + o, sizeof cv - o, "%s<=%llu: %ld", i ? ", " : "", at[i], n); }
+    MLOG("pipeline prepare: the first %d frames used %lu render pipelines (%ld of them in this run's prewarm lists, %ld lines marked ahead this run); by first-use frame %s; kept as F lines in pso_user.tsv for the next start and the seed",
+         FFREC_FRAMES, (unsigned long)keys.count, listed, g_warm_mk, cv);
+} }
+static void ffrec_step(int st, const pso_key *k, NvShader *vs, NvShader *fs) {   // 提交线程（pso_get_vs_ptr）：不进自动释放池（alloc / init）
+    if (st == 2) { if (atomic_exchange(&g_ffrec_st, 0) == 2) ffrec_commit(); return; }
+    pso_skey sk; pso_skey_from(k, vs, fs, g_pso_lmap != NULL, g_pso_lmap ? &g_pso_fz : NULL, &sk);
+    if (!g_ffrec) g_ffrec = [[NSMutableDictionary alloc] init];
+    NSData *d = [[NSData alloc] initWithBytes:&sk length:sizeof sk];
+    if (!g_ffrec[d]) g_ffrec[d] = [[NSNumber alloc] initWithUnsignedLongLong:atomic_load_explicit(&g_cur_frame, memory_order_relaxed)];
+}
+static void ffrec_frame(uint64_t f) {   // 呈现线程，每帧：到窗口末帧交给提交线程下一次取管线时写（写盘、MLOG 不在呈现线程）
+    if (atomic_load_explicit(&g_ffrec_st, memory_order_relaxed) != 1 || f < FFREC_FRAMES) return;
+    int one = 1; atomic_compare_exchange_strong(&g_ffrec_st, &one, 2);
+}
+// 清单排序：带标记的行（R / 网格行，任一条种子键在标记里）按原顺序排到最前，其余按原顺序跟在后面。→ 新顺序，*mk = 带标记的行数
+static NSArray<WarmTask *> *warm_front_order(NSArray<WarmTask *> *tasks, NSSet<NSData *> *marks, long *mk) {
+    *mk = 0; if (!marks.count) return tasks;
+    NSMutableArray<WarmTask *> *a = [NSMutableArray arrayWithCapacity:tasks.count], *b = [NSMutableArray arrayWithCapacity:tasks.count];
+    for (WarmTask *t in tasks) { int m = 0; if (t->kind == 1 || t->kind == 4) for (NSData *r in t->rs) if ([marks containsObject:r]) { m = 1; break; } [(m ? a : b) addObject:t]; }
+    *mk = (long)a.count; if (!*mk) return tasks;
+    [a addObjectsFromArray:b]; return a;
+}
+static NSArray<WarmTask *> *warm_front_apply(NSArray<WarmTask *> *tasks, NSSet<NSData *> *marks) {
+    long mk = 0; NSArray<WarmTask *> *o = warm_front_order(tasks, marks, &mk); g_warm_mk = mk;
+    if (marks.count) MLOG("pipeline prepare: %ld of %lu lines carry the first-frame mark (%lu F lines in the lists): they go first, and the first frame waits for those only",
+                          mk, (unsigned long)tasks.count, (unsigned long)marks.count);
+    return o;
+}
 // 分类累计（提交线程写；每 300 帧 fu_cls_report 在呈现那条线程上只读、不加锁，读到的可能差一两次）：[类 + 1]，下标 0 = 本局没有预热清单。全部首遇等待计次数与耗时，≥ 4 ms 的另计；
 //   SetShaders 到首次绘制的间隔只在开了 DM_NVN_FU_SETAT 时有，记个数、最短和合计
 static struct { uint64_t n, ns, n4, ns4, set_n; double set_ms, set_min; } g_fu_cls[4];
@@ -14266,7 +14394,8 @@ static void warm_task_(WarmTask *t) {
             if (sh) { WarmItem *item = [WarmItem new]; item->kind = 0; item->key = t->key; item->shader = sh; warm_enqueue(item); g_warm_shaders++; }
             g_warm_done++; return;
         }
-        if ((t->kind == 1 || t->kind == 2) && pb_warm_full((g_warm_rps + g_warm_cps) - (g_warm_claim_rps + g_warm_claim_cps))) { g_warm_done += t->kind == 1 ? (long)t->rs.count : 1; return; }   // 管线额度：到预热线就停，剩下的首遇时建
+        // 出包预建（g_pb_only）不判这道线：建完即放、什么都不常驻，按「建了没认领」记数会把覆盖面砍掉（预编覆盖面不缩），还把没活着的条数写进地址额度（g_pb_unclaimed）
+        if ((t->kind == 1 || t->kind == 2) && !g_pb_only && pb_warm_full((g_warm_rps + g_warm_cps) - (g_warm_claim_rps + g_warm_claim_cps))) { g_warm_done += t->kind == 1 ? (long)t->rs.count : 1; return; }   // 管线额度：到预热线就停，剩下的首遇时建
         if (t->kind == 2) {
             NvShader *cs = warm_shader(t->key, 5); NSError *e = nil;
             if (cs && cs->tensor == 1) { g_warm_skip_fz++; g_warm_done++; return; }   // a tensor-core network program: never dispatched (nvn_tensor.inc), no pipeline
@@ -14309,7 +14438,7 @@ static void warm_task_(WarmTask *t) {
             if (!ps) { MLOG("【红】 background render pipeline creation failed: %s", e.localizedDescription.UTF8String); continue; }
             WarmItem *item = [WarmItem new]; item->kind = 1; item->vs_key = t->vkey; item->fs_key = t->fkey; item->vs = vs; item->fs = fs; item->fsfn = fsfn; item->pso = k; item->object = ps;
             warm_enqueue(item); g_warm_rps++;
-            if (!sk.merged) hybrid_prefetch(&k, vs, fs);   // 这对的随包拉取基础管线也先取好：不在清单里的新状态首遇时直接用拉取管线画（nvn_hybrid.inc）
+            if (!sk.merged && !atomic_load(&g_warm_front)) hybrid_prefetch(&k, vs, fs);   // 首帧前不查（g_warm_front），放行后由 warm_task_prefetch 补   // 这对的随包拉取基础管线也先取好：不在清单里的新状态首遇时直接用拉取管线画（nvn_hybrid.inc）
         }
     }
 }
@@ -14326,6 +14455,21 @@ static void warm_task_base(WarmTask *t) {
             if (sk.fz || sk.merged) continue;
             pso_key k = sk.k; k.vs = (__bridge void *)vs; k.fs = (__bridge void *)fs; k.fsfn = NULL; pso_key_norm(&k, vs, fs, sk.merged);
             hybrid_prebuild(&k, vs, fs);
+        }
+    }
+}
+// 放行后补查首帧前跳过的随包拉取基础（g_warm_front）：同 warm_task_ 绘制行的键规整与筛选，只查、不建精确管线。查过的基底键 hybrid_prefetch 自己去重
+static void warm_task_prefetch(WarmTask *t) {
+    @autoreleasepool {
+        if (t->kind != 1 || !hybrid_on()) return;
+        pso_skey sk; [t->rs[0] getBytes:&sk length:sizeof sk];
+        NvShader *vs = warm_shader(t->vkey, sk.vs_stage), *fs = t->fkey.length ? warm_shader(t->fkey, sk.fs_stage) : nil;
+        if (!vs || !fs || !pso_pair_ok(vs, fs, 0)) return;
+        for (NSData *row in t->rs) {
+            [row getBytes:&sk length:sizeof sk];
+            if (sk.fz || sk.merged) continue;
+            pso_key k = sk.k; k.vs = (__bridge void *)vs; k.fs = (__bridge void *)fs; k.fsfn = NULL; pso_key_norm(&k, vs, fs, sk.merged);
+            hybrid_prefetch(&k, vs, fs);
         }
     }
 }
@@ -14372,6 +14516,9 @@ static void warm_finish(void) {
     shader_load_stats();
     sh_release_unused();
     if (g_warm_mps) MLOG("pipeline prewarm: %llu task / mesh pipelines built (M lines)", (unsigned long long)g_warm_mps);
+    if (atomic_load(&g_hy_q_n)) MLOG("pipeline prewarm: package pulling base lookups split: %llu lookups, opening (unpack + temp file + open) %.1f ms wall / %.1f ms CPU, getting the pipeline %.1f ms wall / %.1f ms CPU; true compiles in flight when a lookup started: mean %.1f, max %llu",
+                                      (unsigned long long)atomic_load(&g_hy_q_n), atomic_load(&g_hy_q_open_ns) / 1e6, atomic_load(&g_hy_q_open_cpu) / 1e6, atomic_load(&g_hy_q_get_ns) / 1e6, atomic_load(&g_hy_q_get_cpu) / 1e6,
+                                      (double)atomic_load(&g_hy_q_infl_sum) / (double)atomic_load(&g_hy_q_n), (unsigned long long)atomic_load(&g_hy_q_infl_max));
     if (atomic_load(&g_hy_pre_n)) MLOG("pipeline prewarm: package pulling bases looked up for %llu shader pairs, %llu found (%.1f ms in all, on the prewarm workers)",
                                        (unsigned long long)atomic_load(&g_hy_pre_n), (unsigned long long)atomic_load(&g_hy_pre_hit), atomic_load(&g_hy_pre_ns) / 1e6);
     MLOG("pipeline prewarm done: shaders %llu / render pipelines %llu (specialized fragment skipped %llu) / compute pipelines %llu, background time %.1f ms; shader keys not in the shader map (another game version) %llu; not in the library yet (compiled at their first use) %llu",
@@ -14496,10 +14643,16 @@ static int warm_roll_low(void) {
 #ifndef WARM_BG_TASK
 #define WARM_BG_TASK warm_task   // 单测换成记顺序的
 #endif
+#ifndef WARM_PRE_R   // 与 WARM_BG_TASK 各自独立：单测只换其一时另一个照样有缺省（原先嵌在 WARM_BG_TASK 里，换了 BG_TASK 的单测编不过）
+#define WARM_PRE_R warm_task_prefetch   // 放行后补查拉取基础（单测可换）
+#endif
 // 放行之后的后台工人：窗口（真首装）→ 窗外先建基础 → 按序精确。急件始终在最前
-typedef struct { NSArray<WarmTask *> *__unsafe_unretained tasks; long n; _Atomic long next, bnext, wnext; long *worder, wm; int base_first; _Atomic int left; uint64_t t0; } warm_bg;
+typedef struct { NSArray<WarmTask *> *__unsafe_unretained tasks; long n, pw; _Atomic long next, bnext, wnext, pnext; long *worder, wm; int base_first; _Atomic int left; uint64_t t0; } warm_bg;
 static int warm_bg_urgent(warm_bg *b) { long u = warm_pick_urgent(); if (u < 0) return 0; atomic_fetch_add(&g_warm_bg_after_cap, 1); WARM_BG_TASK(b->tasks[(NSUInteger)u]); return 1; }
 static void warm_bg_worker(warm_bg *b) {
+    for (;;) { warm_yield(); if (dm_gfx_session_stopping()) break;   // 先补首帧前跳过的拉取基础查询（g_warm_front）：它们盖住清单外的新状态，比窗外的精确管线先要
+        if (warm_bg_urgent(b)) continue;
+        long q = atomic_fetch_add(&b->pnext, 1); if (q >= b->pw) break; WARM_PRE_R(b->tasks[(NSUInteger)q]); }
     if (b->base_first) {
         for (;;) { warm_yield(); if (dm_gfx_session_stopping()) break;
             if (warm_bg_urgent(b)) continue;
@@ -14518,7 +14671,7 @@ static void warm_bg_worker(warm_bg *b) {
 }
 static int warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
     int workers = prepare_workers(); long n = (long)tasks.count; uint64_t t0 = bp_now(), lim = (uint64_t)prepare_max_ms() * 1000000ull, stall = (uint64_t)prepare_stall_ms() * 1000000ull;
-    atomic_store(&g_wp_total, lines); atomic_store(&g_wp_phase, WARM_FRONT);
+    atomic_store(&g_wp_total, lines); atomic_store(&g_wp_phase, WARM_FRONT); atomic_store(&g_warm_front, 1);
     __block _Atomic long next = 0; __block _Atomic int stop = 0;   // stop：到点放行后满核的准备工人不再领新行（剩下的交后台低优先，见下）
     dispatch_group_t g = dispatch_group_create();
     for (int w = 0; w < workers; w++) dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -14541,6 +14694,7 @@ static int warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
         // 11-06（异度3 测试设备1 再启动局：归档 2048 / 2048 全命中，首帧仍等满 15 s，12523 行剩 26 行）：清单每一行都已有工人领走、只剩在编的几条时不再挡首帧——
         //   再等也不会让任何一条更早开编；游戏真用到其中一条时，首遇路径按同键等那一条在编的（不重编），用不到的不该拖住进局。在编的照常在满核工人上编完
         if (!why && atomic_load(&next) >= n) why = WARM_WHY_TAIL;
+        if (!why && g_warm_mk > 0 && atomic_load(&next) >= g_warm_mk) why = WARM_WHY_MARK;   // 首帧标记：上一局首帧用到的行都领走了（在编的同 TAIL），其余转后台
         if (why) { late = why; break; }
         if (!shown && el >= 500000000ull && rest >= 3e8) { shown = 1;   // the estimate from real compiles only (archive hits run at thousands a second: lines / s would say seconds, s2a_front_warm_compiled)
             if (compiled >= 32) MLOG("pipeline prepare: %ld of %ld lines done after %.1f s, %ld really compiled (estimate %.1f s more at that compile rate)", done, lines, el / 1e9, compiled, (double)el * (double)(lines - done) / (double)compiled / 1e9);
@@ -14548,7 +14702,7 @@ static int warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
     }
     warm_bg *bgctx = NULL;
     if (late) {
-        atomic_store(&stop, 1);   // 满核的准备工人做完手上这行就退；剩下的从同一位置交给后台 DM_PSO_BG_THREADS 路 WARM_BG_QOS（11-02 怪猎发热：别让满核 user-initiated 一直编下去）
+        atomic_store(&stop, 1); atomic_store(&g_warm_front, 0);   // 满核的准备工人做完手上这行就退；剩下的从同一位置交给后台 DM_PSO_BG_THREADS 路 WARM_BG_QOS（11-02 怪猎发热：别让满核 user-initiated 一直编下去）
         { const char *e = getenv("DM_PSO_BG_THREADS"); int bw = e && atoi(e) > 0 ? atoi(e) : 2; workers = bw;
           // 真首装（放行时还在真现编、混合管线开着，不是之后的启动）：截断之后的窗口里先编精确的（nvn_warm.h warm_win_order：头几条网格、图形 / 计算、其余网格），
           //   一窗编完再走「先建基础」（11-27 维护者：「没编好的先用基础版本顶上」，窗外剩下的每一对先建拉取基础管线，计算 / 网格行当场编精确的）、再按顺序编精确的；
@@ -14565,18 +14719,29 @@ static int warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
           }
           bgctx = calloc(1, sizeof *bgctx); if (!bgctx) abort();
           warm_bg *b = bgctx; CFRetain((__bridge CFTypeRef)tasks); b->tasks = tasks;   // 工人在本函数返回后还在跑：收尾（下面 notify）放
-          b->n = n; atomic_store(&b->next, w0); atomic_store(&b->bnext, wend); b->worder = worder; b->wm = wm; b->base_first = base_first; atomic_store(&b->left, bw); b->t0 = bp_now();
+          b->n = n; b->pw = w0 < n ? w0 : n; atomic_store(&b->pnext, 0);   // w0 可以 > n：领空的工人 fetch_add 后才判 ≥ n，6 工人时 next 推到 n+5（12-10 真机补查越界崩溃）
+          atomic_store(&b->next, w0); atomic_store(&b->bnext, wend); b->worder = worder; b->wm = wm; b->base_first = base_first; atomic_store(&b->left, bw); b->t0 = bp_now();
           for (int w = 0; w < bw; w++) dispatch_group_async(g, dispatch_get_global_queue(WARM_BG_QOS, 0), ^{ warm_bg_worker(b); }); }
         atomic_store(&g_wp_why, late); atomic_store(&g_wp_phase, WARM_BG);
         MLOG("pipeline prepare: the first frame waited %.0f ms (%s); %ld of %ld lines done, the rest goes on in the background on %d workers", (bp_now() - t0) / 1e6,
              late == WARM_WHY_PLAYER ? "the player chose to play now" : late == WARM_WHY_FRONT ? "the load page let go (its own line gives why)" : late == WARM_WHY_LATER ? "a later start: this package was fully prewarmed before" : late == WARM_WHY_STALL ? "no line finished for DM_PSO_PREPARE_STALL_MS" :
-             late == WARM_WHY_TAIL ? "every line taken, only the ones being built left; they finish on the prepare workers" : "the cap, DM_PSO_PREPARE_MAX_MS",
+             late == WARM_WHY_TAIL ? "every line taken, only the ones being built left; they finish on the prepare workers" : late == WARM_WHY_MARK ? "every line the start used before is taken (F lines); the ones being built finish on the prepare workers" : "the cap, DM_PSO_PREPARE_MAX_MS",
              (long)g_warm_done, lines, workers);
+        // 首帧前这段工人时间花在哪（12-10 真机：出包预建后首帧前 0 条真编译，等待仍到 11.9 秒；整局随包拉取基础管线查询 1327 次共 57 秒）：
+        //   截到此刻的拉取基础查询次数与耗时，余下（工人数 × 等待 − 查询）是从归档取精确管线等
+        if (atomic_load(&g_hy_pre_n)) MLOG("pipeline prepare: before the first frame the prewarm workers looked up %llu package pulling bases (%llu found), %.1f ms in all; %d prepare workers waited %.0f ms each",
+                                           (unsigned long long)atomic_load(&g_hy_pre_n), (unsigned long long)atomic_load(&g_hy_pre_hit), atomic_load(&g_hy_pre_ns) / 1e6, prepare_workers(), (bp_now() - t0) / 1e6);
         if (front) s2a_front_warm_released();
         { long left = lines - (long)g_warm_done; pthread_mutex_lock(&g_fe_mu); fe_bg_begin(&g_fe, left > 0 ? (uint64_t)left : 0, bp_now()); pthread_mutex_unlock(&g_fe_mu); }   // fe_stat.h ②
         dispatch_group_notify(g, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ pthread_mutex_lock(&g_fe_mu); fe_bg_end(&g_fe, bp_now()); pthread_mutex_unlock(&g_fe_mu); warm_finish();
             if (bgctx) { CFRelease((__bridge CFTypeRef)bgctx->tasks); free(bgctx->worder); free(bgctx); } });
         return 0;
+    }
+    atomic_store(&g_warm_front, 0);
+    {   // 首帧前全部做完：跳过的拉取基础查询整张清单转后台补（同放行后 warm_bg_worker 的第一遍；混合管线关着时 warm_task_prefetch 直接返回）
+        const char *e = getenv("DM_PSO_BG_THREADS"); int bw = e && atoi(e) > 0 ? atoi(e) : 2; __block _Atomic long pn = 0;
+        for (int w = 0; w < bw; w++) dispatch_async(dispatch_get_global_queue(WARM_BG_QOS, 0), ^{
+            for (;;) { warm_yield(); if (dm_gfx_session_stopping()) break; long q = atomic_fetch_add(&pn, 1); if (q >= n) break; WARM_PRE_R(tasks[(NSUInteger)q]); } });
     }
     MLOG("pipeline prepare: %ld lines (%llu shaders, %llu render pipelines, %llu compute pipelines) in %.2f s on %d workers before the first frame (the first frame waited %.0f ms)%s",
          lines, (unsigned long long)g_warm_shaders, (unsigned long long)g_warm_rps, (unsigned long long)g_warm_cps, (bp_now() - t0) / 1e9, workers, (bp_now() - t0) / 1e6, shown ? ", a long wait" : "");
@@ -14613,7 +14778,7 @@ static void warm_announce(void) {
     if (!prepare_on()) return;
     NSArray<NSString *> *paths = warm_paths(0); long n = 0;
     for (NSString *path in paths) { NSString *txt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
-        for (NSString *l in [txt componentsSeparatedByString:@"\n"]) n += l.length && ![l hasPrefix:@"#"]; }
+        for (NSString *l in [txt componentsSeparatedByString:@"\n"]) n += l.length && ![l hasPrefix:@"#"] && ![l hasPrefix:@"F\t"]; }   // F 行是首帧标记，不是要建的行
     if (n <= 0) return;
     int r = s2a_front_warm_tick(0, n);
     MLOG("pipeline prepare: announced before the first frame (%ld list lines; front end %s)", n, r < 0 ? "absent" : "told");
@@ -14621,25 +14786,34 @@ static void warm_announce(void) {
 static void mtk_emu_prebuild(void);   // nvn_geometry.inc：宿主自跑任务 / 网格阶段的库按上一局清单开局后台先编
 static void warm_start(void) {
     if (g_warm_started++) return;
+    uint64_t ws0 = bp_now();   // 预热启动各步计时，下面 prepare_on() 那一支报「预热启动拆账」
     mtk_emu_prebuild();
     // 混合管线的随包首查预热（nvn_hybrid.inc hybrid_pkg_warm）：进程里第一次从 Metal 4 归档查中有一次性初始化，开局在后台付掉，不落在提交线程的第一次首遇上
     if (@available(macOS 26.0, iOS 26.0, *)) if (hybrid_on()) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool { if (@available(macOS 26.0, iOS 26.0, *)) hybrid_pkg_warm(); } });
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ pso_user_seen_load(); });   // the record's dedupe set, off the submit thread (pso_user_seen_load)
     { NSString *cloud = cloud_seed_path(); if (cloud && [NSFileManager.defaultManager fileExistsAtPath:cloud]) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool { cloud_od_load(cloud); } }); }
+    uint64_t ws1 = bp_now();
     NSArray<NSString *> *paths = warm_paths(1);
     if (!paths) return;
     if (!g_warm_items) g_warm_items = [NSMutableArray array];
     g_warm_t0 = bp_now(); atomic_store(&g_wp_t0, g_warm_t0);
     atomic_store(&g_warm_running, 1);
     if (prepare_on()) {
-        long lines = 0; NSArray<WarmTask *> *tasks = warm_parse(paths, &lines); warm_urgent_index(tasks);
-        if (!lines) { MLOG("pipeline prepare: the prewarm lists hold nothing to build"); warm_finish(); }
-        else if (warm_prepare(tasks, lines)) warm_finish();
+        long pf_files = 0, pf_ok = 0; uint64_t wsp = bp_now(); warm_fb_prefill(&pf_files, &pf_ok);
+        uint64_t ws2 = bp_now(), fbc0 = atomic_load(&g_warm_fb_calls), fbn0 = atomic_load(&g_warm_fb_ns);
+        long lines = 0; NSSet<NSData *> *marks = nil; NSArray<WarmTask *> *pt = warm_parse_marks(paths, &lines, &marks); NSArray<WarmTask *> *tasks = warm_front_apply(pt, marks); warm_fb_seen_drop(); uint64_t ws3 = bp_now(); warm_urgent_index(tasks); uint64_t ws4 = bp_now();
+        int fin = 0;
+        if (!lines) { MLOG("pipeline prepare: the prewarm lists hold nothing to build"); fin = 1; }
+        else fin = warm_prepare(tasks, lines);
+        // 「读兜底文件」算在「解析清单」里；云端种子同时在另一条线程上解析时它的那几次也会计进来
+        MLOG("预热启动拆账：任务 / 网格库预编 %.3f、其余开头 + 找清单 %.3f、多核先过兜底目录 %.3f（%ld 个 json、当前翻译器的 %ld 个）、解析清单 %.3f（%ld 行、%lu 个任务；其中读兜底文件 %llu 次 %.3f）、插队索引 %.3f、准备 %.3f（秒）",
+             (ws1 - ws0) / 1e9, (wsp - ws1) / 1e9, (ws2 - wsp) / 1e9, pf_files, pf_ok, (ws3 - ws2) / 1e9, lines, (unsigned long)tasks.count, (unsigned long long)(atomic_load(&g_warm_fb_calls) - fbc0), (atomic_load(&g_warm_fb_ns) - fbn0) / 1e9, (ws4 - ws3) / 1e9, (bp_now() - ws4) / 1e9);
+        if (fin) warm_finish();
         return;
     }
     // warm_bg: DM_PSO_BG_THREADS workers (default 2) at WARM_BG_QOS while the game plays: first uses (pso_pend, user-initiated) go ahead of them at the compiler service, and two
     //   workers keep the compile load off the cores the game and the system need (six at user-initiated were the heat above)
-    dispatch_async(dispatch_get_global_queue(WARM_BG_QOS, 0), ^{ @autoreleasepool { long lines = 0; NSArray<WarmTask *> *ts = warm_parse(paths, &lines); warm_urgent_index(ts);
+    dispatch_async(dispatch_get_global_queue(WARM_BG_QOS, 0), ^{ @autoreleasepool { long lines = 0; NSSet<NSData *> *marks = nil; NSArray<WarmTask *> *pt = warm_parse_marks(paths, &lines, &marks); NSArray<WarmTask *> *ts = warm_front_apply(pt, marks); warm_urgent_index(ts);
         atomic_store(&g_wp_total, lines); atomic_store(&g_wp_why, WARM_WHY_CONFIG); atomic_store(&g_wp_phase, WARM_BG);
         const char *e = getenv("DM_PSO_BG_THREADS"); int workers = e && atoi(e) > 0 ? atoi(e) : 2; long n = (long)ts.count;
         MLOG("pipeline prewarm: %ld lines in the background on %d workers at default QoS, the game does not wait for it", lines, workers);
@@ -14710,6 +14884,46 @@ int nvn_pso_harvest(const char *dir) {
     while (atomic_load(&g_warm_running)) usleep(10000);
     MLOG("pipeline harvest into %s: depth mode %s, %llu written, %llu failed to write, %.1f s", dir, dm, (unsigned long long)atomic_load(&g_par_written), (unsigned long long)atomic_load(&g_par_write_failed), (bp_now() - t0) / 1e9);
     return atomic_load(&g_par_written) ? 0 : 1;
+}
+// 出包末尾预建开局管线（iOS 手机出包，12-10）：这一款开局的前半段提前到出包末尾跑——同一进程接着点开始就是这一款（今天本来一进程一款），
+//   不另起一套：调用方先按开局同一套路径写好环境（S2A_GAME_DATA / DM_MSL_DIR / DM_NVN_SHMAP / DM_PSO_USER，host_adapt.m s2a_direct_paths_ahead），
+//   这里照开局建设备、读映射表、开本机归档（pipelines/ 在 DM_PSO_USER 旁、身份 identity.json 同开局：系统升级 / 换翻译链就整档作废重建，不另加门），
+//   按预热清单（随包种子 + 本机清单）在满核上建完，编出的管线照开局写进本机归档。深度模式出包时不知道（游戏开局 nvnDeviceSetDepthMode 才定），
+//   两种各建一遍：先 near=0、再 GL（NVN 缺省）。开局那一次预热不再跑（g_warm_started）：清单全建过了，游戏用到的这一种在内存里、另一种在归档里，
+//   加载页收不到预热进度 = 没有要等的（不给假进度）。本进程图形层已起过（已开局 / 已预建）回 2，不动任何状态。
+//   回 0 = 建完（*lines 清单行数，*compiled 真现编条数，*written 写进归档条数）；1 = 失败（原因已进日志）
+static void par_drain(void) { for (;;) { pthread_mutex_lock(&g_par_mu); int busy = g_par_writer || g_par_todo.count; pthread_mutex_unlock(&g_par_mu); if (!busy) return; usleep(10000); } }
+int nvn_pso_prebuild(long *lines, uint64_t *compiled, uint64_t *written) {
+    *lines = 0; *compiled = *written = 0;
+    if (g_dev || g_warm_started) { MLOG("pipeline prebuild: the graphics layer already started in this process (a run or an earlier prebuild): nothing done"); return 2; }
+    if (!getenv("DM_NVN_SHMAP") || !getenv("DM_MSL_DIR") || !pso_user_path()) { MLOG("【红】 pipeline prebuild: DM_NVN_SHMAP, DM_MSL_DIR and DM_PSO_USER (or DM_SAVE) must be set as a run sets them"); return 1; }
+    g_warm_started = 1;   // 映射表读完不起开局预热（shmap_load_once 末尾 warm_start）：下面按两种深度模式自己建
+    // 只写归档、不留对象（D-8JM3：长局常驻管线 4655 个、其中预热了没认领的 1274 个，Metal 到 6852 MB 爆内存）：建出的管线 / 着色器不进交接队列 g_warm_items、
+    //   不先取随包拉取基础进 g_pbase，建完即放；两种深度模式里开局只用得上一种，留着另一半永远没人认领。开局按归档命中现取，常驻同不预建时一样
+    g_pb_only = 1;
+    uint64_t t0 = bp_now();
+    mtl_init(); shmap_load(); par_open_dir();
+    if (!g_par_on) { MLOG("【红】 pipeline prebuild: the device pipeline archive did not open (DM_PSO_ARCHIVE=0, or no folder): nothing to keep the pipelines in"); return 1; }
+    NSArray<NSString *> *paths = warm_paths(1);
+    NSArray<WarmTask *> *tasks = paths ? warm_parse(paths, lines) : @[];
+    uint64_t c0 = atomic_load(&g_par_compiled), w0 = atomic_load(&g_par_written);
+    for (int pass = 0; pass < 2 && tasks.count; pass++) {
+        nvn_be_set_depth_zero(pass == 0);
+        uint64_t tp = bp_now(), cp = atomic_load(&g_par_compiled);
+        dispatch_apply(tasks.count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) { warm_task(tasks[i]); });
+        MLOG("pipeline prebuild: depth mode %s, %lu tasks in %.1f s, %llu really compiled", pass == 0 ? "near=0" : "near=-w (GL)", (unsigned long)tasks.count,
+             (bp_now() - tp) / 1e9, (unsigned long long)(atomic_load(&g_par_compiled) - cp));
+        g_warm_rps = g_warm_cps = g_warm_shaders = 0; g_warm_mps = 0;   // 建完即放：预建的计数不留给开局（常驻读数、单测 ⑥）
+        par_drain();   // 这一遍写完再起下一遍：两种模式分批写（键不带深度模式时后一批被当重复丢掉，单测 ① 判的就是这一种）
+    }
+    par_drain();   // 归档写手（par_writer，后台）把记下的都写完才算预建完：出包之后 App 被杀，下次开局照样命中
+    g_pb_only = 0;
+    sh_release_unused();   // 着色器库同预热结束时一样放（iOS 缺省放）：开局首用重读
+    atomic_store(&g_wp_phase, WARM_DONE);
+    *compiled = atomic_load(&g_par_compiled) - c0; *written = atomic_load(&g_par_written) - w0;
+    MLOG("pipeline prebuild into %s: %ld list lines × 2 depth modes, %llu really compiled, %llu written into the archive, %llu failed to write, %.1f s",
+         g_par_dir.UTF8String, *lines, (unsigned long long)*compiled, (unsigned long long)*written, (unsigned long long)atomic_load(&g_par_write_failed), (bp_now() - t0) / 1e9);
+    return 0;
 }
 static id<MTLDepthStencilState> dss_get(int has_depth, int has_stencil) {
     nvn_dss_key k = nvn_dss_key_of(S.ds, S.st_vmask, S.st_wmask, has_depth, has_stencil);   // 键只含生效字段（nvn_obj.h），描述也按它建
@@ -24709,11 +24923,12 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
         while (g_present_fsr_slots[alloc_i] && g_present_fsr_slots[alloc_i]->busy) pthread_cond_wait(&g_pq_cv, &g_pq_mu);
         pthread_mutex_unlock(&g_pq_mu);
     }
-    if (g_present_alloc_fence[alloc_i]) {
-        DM_BLOCK_BEGIN(); pthread_mutex_lock(&g_pq_mu);
-        while (g_pq_done < g_present_alloc_fence[alloc_i]) pthread_cond_wait(&g_pq_cv, &g_pq_mu);
+    pthread_mutex_lock(&g_pq_mu);
+    if (g_present_alloc_busy[alloc_i]) {
+        pthread_mutex_unlock(&g_pq_mu); DM_BLOCK_BEGIN(); pthread_mutex_lock(&g_pq_mu);
+        while (g_present_alloc_busy[alloc_i]) pthread_cond_wait(&g_pq_cv, &g_pq_mu);
         pthread_mutex_unlock(&g_pq_mu); DM_BLOCK_END();
-    }
+    } else pthread_mutex_unlock(&g_pq_mu);
     id<MTL4CommandBuffer> cb = nil; id<MTLCommandBuffer> cb3 = nil;
     if (g_m3) {
         cb3 = [g_q3 commandBuffer];   // retained references: keeps the drawable and the source until it is done
@@ -24743,9 +24958,9 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
     if (fsrs) fb_add(o, ^(id f) { (void)f; pthread_mutex_lock(&g_pq_mu); fsrs->busy = NO; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu); });
     fb_add(o, ^(id<MTL4CommitFeedback> f) {
         if (f.error && !mtl_gpu_cb_error(f.error, "present", ticket)) MLOG("【红】 display command buffer error: %s", f.error.description.UTF8String);
-        pthread_mutex_lock(&g_pq_mu); if (aa) aa->busy = NO; if (fxs) fxs->busy = NO; if (ticket > g_pq_done) g_pq_done = ticket; g_pq_inflight--; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
+        pthread_mutex_lock(&g_pq_mu); if (aa) aa->busy = NO; if (fxs) fxs->busy = NO; g_present_alloc_busy[alloc_i] = NO; if (ticket > g_pq_done) g_pq_done = ticket; g_pq_inflight--; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
     });
-    pthread_mutex_lock(&g_pq_mu); if (aa) aa->busy = YES; if (fxs) fxs->busy = YES; g_pq_inflight++; pthread_mutex_unlock(&g_pq_mu);
+    pthread_mutex_lock(&g_pq_mu); if (aa) aa->busy = YES; if (fxs) fxs->busy = YES; g_present_alloc_busy[alloc_i] = YES; g_pq_inflight++; pthread_mutex_unlock(&g_pq_mu);
     if (fsrs) { pthread_mutex_lock(&g_pq_mu); fsrs->busy = YES; pthread_mutex_unlock(&g_pq_mu); }   // FSR 槽
     if (g_m3) { present_m3(cb3, dr, ticket, period, target_ts); m3_commit(cb3, o, nil, 0); atomic_store(&g_prs_committed, ticket); atomic_store(&g_prs_called, ticket); }   // Metal 3：present 随命令缓冲
     else {
@@ -24769,7 +24984,6 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
         }
     }
     if (!g_m3) [g_q4 signalDrawable:dr];
-    g_present_alloc_fence[alloc_i] = ticket;
     if (g_m3) { (void)frame; return 1; }   // presented by its command buffer (present_m3)
 #if TARGET_OS_SIMULATOR   // The iOS simulator SDK has no presentation-time callback and no minimum display duration (used only for picture acceptance, display-link ticks are not counted)
     (void)period; [dr present];

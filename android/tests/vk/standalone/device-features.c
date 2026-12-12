@@ -291,7 +291,7 @@ VkResult __wrap_vkCreateDevice(VkPhysicalDevice physical, const VkDeviceCreateIn
 #define COPY(f) expected.f = supported.f;
         ALLOWED(COPY)
 #undef COPY
-        expected.geometryShader = VK_FALSE; // 未链接 GS 探针，与生产弱引用缺省路径相同。
+        // #3033：几何着色器按设备支持启用（探针只决定「几何 + 遮挡查询」组合是否安全），未链接探针也照开，与 supported 一致
         check(!memcmp(features, &expected, sizeof expected), "whitelist: supported required/optional feature lost");
     }
     int timeline_ext = contains(info->enabledExtensionCount, info->ppEnabledExtensionNames, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);

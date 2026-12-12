@@ -49,7 +49,7 @@ CHILD_ENTRY = Path(__file__).resolve().with_name("main.py")
 CHILD_SWITCHES = ("S2A_ANDROID_EXPORT", "S2A_ANDROID_ENGINE")
 # 子作业自己的字段只认计划里的那一份（_run_step 从 plan 填）：放在 export 请求最外层的这几个会被丢掉
 MISPLACED_KEYS = {"installSerial": "plan.androidSerial", "target": "plan.deviceTarget"}
-CHILD_KEYS_DROPPED = ("plan", "taskId", "jobId", "operation", "gameId", "target", "followUp", "location", "spaceOverride", "parentPid", "installSerial")
+CHILD_KEYS_DROPPED = ("plan", "taskId", "jobId", "operation", "gameId", "target", "followUp", "location", "spaceOverride", "withoutShaders", "parentPid", "installSerial")
 
 
 def child_command(request_file):
@@ -173,6 +173,8 @@ def _run_step(c, child, gid, platform, plan, location, followUp):
         request["location"] = location
     if plan.get("spaceOverride"):
         request["spaceOverride"] = True
+    if plan.get("withoutShaders") is True and platform in ("mac", "iphone", "appletv"):   # 玩家明说不带着色器库也出（Linux 缺离线着色器，oneclick_win.py no_shader_gate）
+        request["withoutShaders"] = True
     if platform == "iphone" and plan.get("deviceTarget"):
         request["target"] = plan["deviceTarget"]
     if platform == "android" and plan.get("androidSerial"):   # 出好接着装到这台已连接的手机（adb 序列号，androidDevices 列出的）

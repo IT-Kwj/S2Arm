@@ -190,9 +190,8 @@ neg 'BC 原生采样位不查' vk_device.c \
   'if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)' 'if (0)' adreno-8xx-qcom 'bc_native_mask'
 neg '裁剪距离不看支持就开' vk_device.c \
   'enabled_features.shaderClipDistance = features.shaderClipDistance;' 'enabled_features.shaderClipDistance = VK_TRUE;' 'mali-g710-r32p1 minimal-1.1' 'shaderClipDistance'
-neg '几何着色器只看判定不看能力' gs_path.c 'const char *why = "hw-missing";
-    if (hw_geometry_shader) {' 'const char *why = "hw-missing";
-    if (1) {' minimal-1.1 'geometryShader'
+# #3033 起几何着色器按设备支持启用（vk_device.c hw_gs），gs_path.c 只判「几何 + 遮挡查询」组合：变异点跟着挪到 vk_device.c
+neg '几何着色器不看设备支持就开' vk_device.c '    enabled_features.geometryShader = hw_gs;' '    enabled_features.geometryShader = VK_TRUE;' minimal-1.1 'geometryShader'
 neg '数组层夹取缺省对谁都开' array_query_default.inc \
   'return g.dev->properties.vendorID == 0x19E5u && !strncmp(g.dev->driver_name, "Maleoon", 7);' 'return 1;' 'adreno-8xx-qcom mali-g710-r32p1 minimal-1.1' 'array_query_default'
 neg '查询链不看扩展就挂 index_type_uint8' vk_device.c 'if (u8_ext) { *tail = &index_u8;' 'if (u8_ext || 1) { *tail = &index_u8;' minimal-1.1 'index_type_uint8 特性结构'

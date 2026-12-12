@@ -46,6 +46,8 @@ namespace S2A.DirectCompiler
             if (!cs.Ampere) return ShaderCache.DecodeComputeShader(accessor, TargetApi.Vulkan, 0);
             TargetLanguage language = GraphicsConfig.EnableSpirvCompilationOnVulkan ? TargetLanguage.Spirv : TargetLanguage.Glsl;
             var flags = ShaderCache.DefaultFlags | TranslationFlags.Compute | TranslationFlags.Ampere;
+            if (language == TargetLanguage.Spirv)
+                flags |= TranslationFlags.OrderedHmma;
             return Translator.CreateContext(0, accessor, new TranslationOptions(language, TargetApi.Vulkan, flags));
         }
 

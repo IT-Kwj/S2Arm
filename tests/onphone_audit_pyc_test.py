@@ -41,7 +41,7 @@ with tempfile.TemporaryDirectory() as d:
     t = Path(d).resolve()
     (t / "pkg").mkdir()
     (t / "pkg" / "m.py").write_text("X = 1\n")
-    subprocess.run([sys.executable, "-I", "-c", f"import sys; sys.path.insert(0, {str(t / 'pkg')!r}); import m"], check=True)   # 先写好缓存
+    subprocess.run([sys.executable, "-I", "-c", f"import sys; sys.dont_write_bytecode = False; sys.path.insert(0, {str(t / 'pkg')!r}); import m"], check=True)   # 先写好缓存（自己打开写字节码：Xcode 自带的 python3 缺省不写，-I 也关不掉，12-11 Mac 实机上「前提」因此不通）
     pyc = sorted(p.relative_to(t).as_posix() for p in (t / "pkg" / "__pycache__").glob("m.*.pyc"))
     ck("前提：缓存已写好", len(pyc) == 1, str(pyc))
     o = run("map", t)

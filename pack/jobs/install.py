@@ -1511,8 +1511,11 @@ def require_shaders(entries, pack):
                       code="pack_missing", internal=f"{pack}：pack_files 里没有 pack/shaders/ 条目")  # 非玩家句
 
 
-def s2arm_bytes(gid, cat, files, *, source_sha, pack_id, signer):
-    """.s2arm 容器（iOS 与安卓同一份格式，《文件与程序管理体系》B 项）→ 压好的字节：tar（只用 ustar、只有普通文件条目；路径放不进 ustar 就报错）
+def write_s2arm(out, gid, cat, files, *, source_sha, pack_id, signer):
+    """.s2arm 容器（iOS 与安卓同一份格式，《文件与程序管理体系》B 项）边打边压、原子写到 out（同目录临时名再改名，半路断了不留半个文件）→ out。
+    12-11 D-G3K5：原先整份 tar 先拼进内存、再整块多线程压（programs._compress），资源包里的派生件（含着色器库）几个 GB，
+    内存紧的电脑上「ZstdError: cannot compress: Allocation error : not enough memory」；改成 tar 流式写进 programs.zstd_writer（同级别、同内容校验）。
+    格式不变：tar（只用 ustar、只有普通文件条目；路径放不进 ustar 就报错）
     整体压一个带内容校验的 zstd 帧；第一个条目 s2arm.json（格式、程序号、名字版本、host_abi、约定号、改写器指纹、程序 sha、资源包号、
     bytes = 其余条目内容字节合计、signer、出包版本），第二个 program/catalogue.json（= cat），其后 files（[(条目名, 文件)]，program/… 与 pack/…）。
     cat 给 name / display_version / host_abi / chain / rewriter_id / image / image_sha256 与出包版本；pack_id = 配对的资源包号；signer = None 表示未签"""
@@ -1525,8 +1528,9 @@ def s2arm_bytes(gid, cat, files, *, source_sha, pack_id, signer):
                 host_abi=cat["host_abi"], chain=cat["chain"], rewriter_id=cat["rewriter_id"], image=cat["image"],
                 image_sha256=cat["image_sha256"], source_sha256=source_sha, pack=pack_id, bytes=nbytes, signer=signer,
                 **{k: cat[k] for k in program_pack.PACKED_BY if cat.get(k)})   # 出包版本（同程序包清单）
-    buf = _io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as t:
+    tmp = out.with_name(f".{out.name}.{os.getpid()}.partial")
+    try:
+      with programs.zstd_writer(tmp, checksum=True) as z, tarfile.open(fileobj=z, mode="w|", format=tarfile.USTAR_FORMAT) as t:
         def add(name, data=None, path=None):
             info = tarfile.TarInfo(name)
             info.mode, info.mtime = 0o644, 0
@@ -1544,14 +1548,10 @@ def s2arm_bytes(gid, cat, files, *, source_sha, pack_id, signer):
                 add(name, path=p)
         except ValueError as e:   # ustar 放不下的路径（name 100 + prefix 155）：不改用 pax / GNU 长名（手机只认 ustar）
             raise Failure(f"{gid} 有文件路径太长，打不进 .s2arm：{e}", code="job_failed") from e  # 非玩家句
-    return programs._compress(buf.getvalue(), checksum=True)   # 带内容校验（与手机导入侧对定）；核数只在 programs 里取（tools/pool_size_lint.py 白名单）
-
-
-def put_s2arm(out, data):
-    """.s2arm 原子写到 out（先写同目录临时名再改名，半路断了不留半个文件）→ out"""
-    tmp = out.with_name(f".{out.name}.{os.getpid()}.partial")
-    tmp.write_bytes(data)
-    os.replace(tmp, out)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    os.replace(tmp, out)   # 带内容校验的一个 zstd 帧（与手机导入侧对定）；级别与核数只在 programs.zstd_writer 里取
     return out
 
 
@@ -1610,13 +1610,13 @@ def export_s2arm(c, gid, *, folder=None, sign=True, step=0, total=3):
         manifest = read(Path(pack) / "manifest.json", {})
         pf = pack_files(pack)
         require_shaders(pf, pack)
-        data = s2arm_bytes(gid, cat, files + pf, source_sha=source_sha, pack_id=(manifest or {}).get("index_sha256", ""),
-                           signer=dict(mode=signed_with["mode"], team=signed_with["team"]) if signed_with else None)
+        s2arm_args = dict(gid=gid, cat=cat, files=files + pf, source_sha=source_sha, pack_id=(manifest or {}).get("index_sha256", ""),
+                          signer=dict(mode=signed_with["mode"], team=signed_with["team"]) if signed_with else None)
     c.begin("写进「S2Arm 游戏包」文件夹" if folder is None else "写进这款的游戏文件夹", step + 3, total)
     own = folder is None
     folder = s2arm_dir(c) if own else Path(folder)
     make_dirs(folder)   # 玩家删了文件夹也照样重建；不设特殊权限
-    out = put_s2arm(folder / s2arm_name(c, gid), data)
+    out = write_s2arm(folder / s2arm_name(c, gid), **s2arm_args)
     if own:
         write_s2arm_readme(folder, ui_lang(c))   # 这份文件夹的说明（玩家删了下次导出照样写回）
     game_img = Path(pack) / "game.img"
@@ -1624,7 +1624,11 @@ def export_s2arm(c, gid, *, folder=None, sign=True, step=0, total=3):
         # 虚拟 game.img（收资源包时只写了描述）：没有可硬链的文件，玩家要拷的 .img 在这里现拼一份（唯一一次落盘，就是交给玩家的那份）
         game_img = _emit_img(c, game_img, out.with_suffix(".img"))
     linked = link_resource(game_img, out.with_suffix(".img")) if game_img.is_file() else None
-    return dict(gameId=gid, s2armPath=str(out), s2armBytes=len(data), sha256=hashlib.sha256(data).hexdigest(),
+    digest = hashlib.sha256()   # 写好的 .s2arm 逐块读回算摘要（不整份进内存）
+    with open(out, "rb") as f:
+        for blk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(blk)
+    return dict(gameId=gid, s2armPath=str(out), s2armBytes=out.stat().st_size, sha256=digest.hexdigest(),
                 resourcePath=str(linked or game_img) if game_img.is_file() else "", resourceLinked=bool(linked), exported=True,
                 signedWith=signed_with or dict(mode="none", name="", team=None))   # 完成页：「已用 Apple ID {name} 签好」/「未签名，导入后由手机签」
 

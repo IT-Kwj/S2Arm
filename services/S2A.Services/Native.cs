@@ -403,6 +403,12 @@ namespace S2A.Services
             // 系统键盘桥接（runtime/src/text_input.c，TextInput.cs）：0 = 平台没登记输入框（安卓 / 开发宿主）或无人值守
             [DllImport(Lib)] public static extern unsafe int s2a_host_text_input(long id, byte* json, delegate* unmanaged<long, int, byte*, void> cb);
             [DllImport(Lib)] public static extern void s2a_host_text_input_cancel(long id);
+            // 离线网页小程序（runtime/src/web_page.c，WebPage.cs）：open 0 = 平台没登记网页视图或无人值守
+            [DllImport(Lib)] public static extern unsafe int s2a_host_web_open(long id, byte* json, delegate* unmanaged<long, byte*, void> msg, delegate* unmanaged<long, uint, byte*, void> ended);
+            [DllImport(Lib)] public static extern void s2a_host_web_show(long id);
+            [DllImport(Lib)] public static extern unsafe void s2a_host_web_send(long id, byte* utf8);
+            [DllImport(Lib)] public static extern void s2a_host_web_close(long id);
+            [DllImport(Lib)] public static extern void s2a_host_web_pad(ulong buttons, int lx, int ly, int rx, int ry);
             [DllImport(Lib)] public static extern int s2a_thread_session_joined();
             [DllImport(Lib)] public static extern int s2a_gate_inflight();
             [DllImport(Lib)] public static extern int s2a_handle_get(uint h, uint* kind, ulong* cookie);

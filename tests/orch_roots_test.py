@@ -110,6 +110,18 @@ class RootsTest(unittest.TestCase):
             cur = refresh.seed(self.store, '原创', src)
         self.assertEqual(((cur / 'icon.jpg').read_bytes(), (cur / 'ctl/control.nacp').read_bytes()), (b'i2', b'n2'))
 
+    def test_seed_carries_offline_html(self):   # #2833：Windows 播种漏 html/，资源包没有离线网页、游戏开说明书 / 条款页时宿主报「包里没有离线网页」；期望手写：页面原样进现行、资源包源清单带 html
+        from pack.orch import refresh
+        from pack import pkg_srcs
+        src = self.home / 'ex'; (src / 'exefs').mkdir(parents=True); (src / 'exefs/main').write_bytes(b'm')
+        (src / 'romfs').mkdir(); (src / 'romfs/a').write_bytes(b'r')
+        (src / 'html/html-document/legalterms.htdocs').mkdir(parents=True)
+        (src / 'html/html-document/legalterms.htdocs/termsofservice.html').write_bytes(b'<html>tos</html>')
+        with patch.dict(os.environ, {'S2A_DUAL': '0'}):
+            cur = refresh.seed(self.store, '原创', src)
+        self.assertEqual((cur / 'html/html-document/legalterms.htdocs/termsofservice.html').read_bytes(), b'<html>tos</html>')
+        self.assertIn(('html', f'{cur}/html'), pkg_srcs.srcs(str(cur)))
+
     def test_reseed_with_dlc_replaces_aoc(self):   # 12-05 D-CHH9：带追加内容的款第二次播种撞「原地改了共用数据 aoc/…」整单红；期望手写：第二次照常提交、aoc/ 是新解包的
         from pack.orch import refresh
         src = self.home / 'ex'; (src / 'exefs').mkdir(parents=True); (src / 'exefs/main').write_bytes(b'm')
@@ -544,9 +556,10 @@ class RootsTest(unittest.TestCase):
         self.seed()
         for tag in ('v2', 'v3'):
             self.store.begin('原创', tag).commit()
+        #   #3081 起旧版本先挪进 .s2a-trash/ 再在锁外删：删不掉的留在回收站（不再算版本），下次提交接着删
         real = roots.remove_owned
         def stuck(p):
-            if Path(p).name == '原创@v2':
+            if Path(p).name.startswith('原创@v2.'):
                 raise OSError(errno.ENOTEMPTY, '目录不是空的。', str(p))
             return real(p)
         err = io.StringIO()
@@ -554,10 +567,67 @@ class RootsTest(unittest.TestCase):
             final = self.store.begin('原创', 'v4').commit()
         self.assertEqual(final.name, '原创@v4')
         self.assertEqual(self.store.cur('原创', pin=False).name, '原创@v4')
-        self.assertIn('原创@v2', sorted(p.name for p in self.store.path.glob('原创@*') if p.is_dir()), '删不掉的留着')
+        self.assertEqual(sorted(p.name for p in self.store.path.glob('原创@*') if p.is_dir()), ['原创@v3', '原创@v4'])
+        trash = self.store.path / roots.TRASH
+        self.assertEqual([p.name.split('.')[0] for p in trash.iterdir()], ['原创@v2'], '删不掉的留在回收站')
         self.assertIn('【黄】旧版本没删干净', err.getvalue())
-        self.store.begin('原创', 'v5').commit()   # 下次 prune 删得掉了就删
+        self.store.begin('原创', 'v5').commit()   # 下次提交删得掉了就删
         self.assertEqual(sorted(p.name for p in self.store.path.glob('原创@*') if p.is_dir()), ['原创@v4', '原创@v5'])
+        self.assertEqual(list(trash.iterdir()), [])
+
+    def test_prune_deletes_outside_lock_with_progress(self):
+        # #3081：旧版本 27 GB / 约 25 万个文件原先在提交锁里逐文件删（NTFS 80 多分钟、一行不打、别的作业等锁）。期望（手写）：
+        #   ① 删旧版本时提交锁已放开（另一处能在 0.2 秒内拿到锁）；② 每份打一行「【进度】清理旧版本 i/n」；③ 删完回收站为空
+        self.seed()
+        for tag in ('v2', 'v3'):
+            self.store.begin('原创', tag).commit()
+        real, free = roots.remove_owned, []
+        script = ('from pack.orch.roots import Roots; import sys; r=Roots(sys.argv[1],shared=False); '
+                  'exec("try:\\n with r.locked(\'原创\',timeout=.2): pass\\nexcept TimeoutError:\\n sys.exit(7)")')
+        def probe(p):   # 文件锁按进程算：另起进程拿锁才看得出锁放没放（同 test_kernel_lock_excludes_another_process）
+            if Path(p).parent.name == roots.TRASH:
+                r = subprocess.run([sys.executable, '-X', 'utf8', '-c', script, str(self.store.path)], cwd=roots.REPO, capture_output=True)
+                if r.returncode == 0:
+                    free.append(Path(p).name)
+            return real(p)
+        err = io.StringIO()
+        with patch.object(roots, 'remove_owned', side_effect=probe), contextlib.redirect_stderr(err):
+            self.store.begin('原创', 'v4').commit()
+        self.assertEqual([n.split('.')[0] for n in free], ['原创@v2'], '删的时候锁已放开')
+        self.assertIn('【进度】清理旧版本 1/1：原创@v2.', err.getvalue())
+        self.assertEqual(list((self.store.path / roots.TRASH).iterdir()), [])
+
+    def test_drain_trash_stops_at_budget(self):
+        # 限时到了就停，剩下的留在回收站、说剩几份；下次 drain 接着删完
+        self.seed()
+        for tag in ('v2', 'v3'):
+            self.store.begin('原创', tag).commit()
+        with patch.object(roots.Roots, 'drain_trash', lambda self, budget=60.0: None):
+            self.store.begin('原创', 'v4').commit()
+        trash = self.store.path / roots.TRASH
+        self.assertEqual(len(list(trash.iterdir())), 1)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.store.drain_trash(budget=0)
+        self.assertIn('剩 1 份下次出包接着删', err.getvalue())
+        self.assertEqual(len(list(trash.iterdir())), 1)
+        self.store.drain_trash()
+        self.assertEqual(list(trash.iterdir()), [])
+
+    def test_lock_wait_says_so(self):
+        # 等锁超过 5 秒打一行「【等待】…已等 N 秒」，之后每分钟一行（手写期望：钟走 0 → 6 → 30 → 67 秒，打两行：6 秒、67 秒）
+        ticks = iter([0, 6, 30, 67, 68])
+        tries = iter([BlockingIOError(), BlockingIOError(), BlockingIOError(), None])
+        def try_lock(_):
+            e = next(tries)
+            if e: raise e
+        err = io.StringIO()
+        with patch.object(roots.time, 'monotonic', lambda: next(ticks)), patch.object(roots.time, 'sleep', lambda _: None), \
+                patch.object(roots.filelock, 'try_lock', try_lock), contextlib.redirect_stderr(err):
+            with self.store.locked('原创'):
+                pass
+        lines = [l for l in err.getvalue().splitlines() if l.startswith('【等待】')]
+        self.assertEqual([l.split('已等 ')[1] for l in lines], ['6 秒', '67 秒'])
 
     def test_replay_exclusion_preserves_new_nested_data(self):
         self.seed()
