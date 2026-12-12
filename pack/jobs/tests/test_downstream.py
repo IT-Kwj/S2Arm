@@ -226,7 +226,18 @@ class WorkDirTest(unittest.TestCase):
             self.assertFalse(stale.exists())                                  # 修复前留下的、没记归属：清一次
 
 
+def um_patch(obj, name, value):
+    import unittest.mock as um
+    return um.patch.object(obj, name, value)
+
+
 class BundleTest(unittest.TestCase):
+    def setUp(self):   # 这组用例只验登记地址的行为：关掉自家镜像（镜像另见 MirrorTest）
+        self._mirror, ds.MIRROR = ds.MIRROR, ""
+
+    def tearDown(self):
+        ds.MIRROR = self._mirror
+
     def make(self, d, commit=COMMIT):
         z = Path(d) / "bundle.zip"
         with zipfile.ZipFile(z, "w") as zf:
@@ -296,6 +307,37 @@ class BundleTest(unittest.TestCase):
                     ds.fetch_bundle(c, s)
             self.assertEqual(len(calls), 2)
             self.assertFalse(list((c.private / "downstream").rglob("*.zip")))
+
+    def test_mirror_first_then_registered(self):
+        """12-12 自家镜像：期望手写——① 镜像有 → 只请求镜像 1 次就用；② 镜像没有（404）→ 接着按登记地址取，共 2 次请求，照常解开"""
+        import io, urllib.error, unittest.mock as um
+        with tempfile.TemporaryDirectory() as d:
+            z, sha = self.make(d); good = z.read_bytes()
+            class Resp(io.BytesIO):
+                headers = {}
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+            for have, want in ((True, ["https://m.invalid/mirror/" + sha]), (False, ["https://m.invalid/mirror/" + sha, "https://example.invalid/b.zip"])):
+                calls = []
+                def fake(req, timeout=None):
+                    calls.append(req.full_url)
+                    if req.full_url.startswith("https://m.invalid/") and not have:
+                        raise urllib.error.HTTPError(req.full_url, 404, "nf", {}, None)
+                    return Resp(good)
+                s = scheme(bundle=dict(tag="v1", commit=COMMIT, urls=["https://example.invalid/b.zip"], sha256=sha))
+                c = FakeContext(Path(d) / f"private{have}"); c.private.mkdir()
+                with um.patch.object(ds, "MIRROR", "https://m.invalid/mirror/"), um.patch.object(ds.urllib.request, "urlopen", fake):
+                    root = ds.fetch_bundle(c, s)
+                self.assertEqual((root / "src/dm/tools/d2rm_pack.py").read_bytes(), b"print(1)\n")
+                self.assertEqual(calls, want)
+
+    def test_fetch_order(self):
+        """镜像只在登记了 64 位 SHA-256 时前置、只试一遍；登记地址各两遍；没镜像 / 没 SHA 照旧"""
+        with um_patch(ds, "MIRROR", "https://m/"):
+            self.assertEqual(ds.fetch_order(["a"], "e" * 64), ["https://m/" + "e" * 64, "a", "a"])
+            self.assertEqual(ds.fetch_order(["a"], "短"), ["a", "a"])
+        with um_patch(ds, "MIRROR", ""):
+            self.assertEqual(ds.fetch_order(["a", "b"], "e" * 64), ["a", "a", "b", "b"])
 
     def test_unpublished_bundle_says_so(self):
         with self.assertRaisesRegex(Failure, "还没上线"):
