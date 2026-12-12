@@ -3,6 +3,8 @@
 # FPS_WIDEN_LIB 指向与被测源码一致、预先准备的生产 Widen。
 # FPS_SOURCE_ROOT 可指固定旧工作树；测试源码始终使用本脚本旁的同一份，用于旧红 / 新绿。
 set -euo pipefail
+# 上屏类测试不抢前台（12-12）：生产前端不激活本 App，焦点事件在测试进程内投递（graphics/nvn/tests/test_window_top.h）；手调时可设 0 退回旧行为
+export S2A_FRONT_NO_ACTIVATE=${S2A_FRONT_NO_ACTIVATE:-1}
 test_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 root=${FPS_SOURCE_ROOT:-$test_root}
 cd "$root"
@@ -81,6 +83,7 @@ run_case() {
     if [[ "$pin" != 0 ]]; then run_env+=(DM_FPS="$pin"); fi
     if [[ "$return_one" == 1 ]]; then run_env+=(FPS_TEST_RETURN_ONE=1); fi
     if [[ "$focus" == 1 ]]; then run_env+=(FPS_TEST_FOCUS=1); fi
+    if [[ "$focus" == 1 && ${FPS_FOCUS_BREAK_RUN:-0} == 1 ]]; then run_env+=(FPS_TEST_FOCUS_BREAK=1); fi
     if [[ "$stall" == 1 ]]; then run_env+=(FPS_TEST_STALL=1 DM_TEST_LINK_STALL=0.5,0.5); fi
     if [[ "$split" == 1 ]]; then run_env+=(FPS_TEST_SPLIT=1); fi
     if [[ "$flap" == 1 ]]; then run_env+=(FPS_TEST_FLAP=1); fi
@@ -164,6 +167,13 @@ run_case() {
 if [[ ${FPS_FOCUS_ONLY:-0} == 1 ]]; then
     for backend in mtl4 mtl3; do run_case "$backend" 1 nvn 30 3 60 50 1 0 0 0 0 1; done
     printf 'fps limit focus probes: %d/2 passed, %d untested (logs: %s)\n' "$((cases - bad))" "$incomplete" "$out"
+    # 【负对照开始】焦点模拟开着时，把生产窗口委托的失 / 得 key 处理换成空实现（处理路径坏掉）：焦点格必须红
+    if [[ "$S2A_FRONT_NO_ACTIVATE" == 1 ]]; then
+        b0=$bad; FPS_FOCUS_BREAK_RUN=1 run_case mtl4 1 nvn 30 3 60 50 1 0 0 0 0 1 2> /dev/null || true
+        if [[ $bad -gt $b0 ]]; then bad=$b0; echo 'PASS 负对照：生产失 / 得 key 处理换成空实现后焦点格判红'
+        else bad=$((b0 + 1)); echo 'FAIL 负对照：处理路径坏掉焦点格仍判绿（焦点判据测不出处理路径）'; fi
+    fi
+    # 【负对照结束】
 elif [[ ${FPS_SPLIT_ONLY:-0} == 1 ]]; then
     # 取图与上屏分在两个线程（牧场物语形态）：节拍仍是 60 / 30 帧，不随上屏线程走丢
     run_case mtl4 0 nvn 0 1 60 16.666667 0 0 0 0 0 0 0 1; run_case mtl4 0 nvn 30 1 60 33.333333 0 0 0 0 0 0 0 1
