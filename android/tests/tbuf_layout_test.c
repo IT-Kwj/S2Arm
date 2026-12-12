@@ -43,11 +43,11 @@ int main(int argc, char **argv) {
         struct rp_prog pg = {0}; uint32_t mask[4];
         pg.nent[1] = 1; pg.ent[1][0].src_kind = NVN_RB_TEX;
         pg.ent[1][0].count = 1; pg.ent[1][0].src_reg = 0; pg.ent[1][0].src_reg2 = UINT16_MAX;
-        if (!fact_cache_mask((const uint8_t *)deps, sizeof deps - 1, &pg, mask)) {
+        if (!fact_cache_mask((const uint8_t *)deps, sizeof deps - 1, &pg, mask, NULL)) {
             fprintf(stderr, "SETUP FAILED: ordinary reflected texture should permit dependency identity\n"); return 2;
         }
         pg.ent[1][0].cls = NVN_GPU_RES_TBUF; pg.ent[1][0].src_kind = NVN_RB_TBUF;
-        if (fact_cache_mask((const uint8_t *)deps, sizeof deps - 1, &pg, mask)) {
+        if (fact_cache_mask((const uint8_t *)deps, sizeof deps - 1, &pg, mask, NULL)) {
             fprintf(stderr, "FAIL: reflected TBUF prevents dependency identity reuse\n"); return 1;
         }
         puts("PASS: reflected TBUF prevents dependency identity reuse");
