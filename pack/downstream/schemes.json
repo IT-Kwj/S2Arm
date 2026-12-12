@@ -34,7 +34,8 @@
           "hosts": ["mac"],
           "package": "com.xiaoboluo.d2r",
           "apk": {
-            "urls": ["https://github.com/jhaizhou-ops/d2r-mobile/releases/download/v2.3.8/D2RMobile-android.apk"],
+            "urls": ["https://dl.s2arm.com/d2r/v2.3.8/D2RMobile-android.apk",
+                     "https://github.com/jhaizhou-ops/d2r-mobile/releases/download/v2.3.8/D2RMobile-android.apk"],
             "sha256": "6d12bd88746486b2af718efd8914b5116b98467910b0e677e078c7a5a0d46fd8",
             "tag": "v2.3.8"
           }
