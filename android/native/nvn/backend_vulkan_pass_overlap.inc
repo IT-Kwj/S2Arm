@@ -38,11 +38,63 @@ static inline uint32_t po_att_layer(const struct nvn_gpu_view_s *v) {
     return v->tex->target == NVN_TEXTURE_TARGET_3D && v->tex->depth > 1 ? v->att_layer : v->base_layer;
 }
 
+static void open_rd_clear(struct nvn_gpu_cmd_s *c) {
+    c->open_rd_bloom = 0; c->open_rd_npool = 0; c->open_rd_any = 0;
+}
+
 static void open_att_emit_in_dep(struct nvn_gpu_cmd_s *c) {
     VkSubpassDependency dep[2];
     pass_deps(dep);
     mem_barrier_raw(c, dep[0].srcStageMask, dep[0].srcAccessMask, dep[0].dstStageMask, dep[0].dstAccessMask);
     pd_frag_clear(c->cb);
+    open_rd_clear(c);   // dep[0] 源阶段含片元着色器：此前的采样读都已排在之后的附件写之前
+}
+
+// 可重叠通道的绘制：登记这笔读的图（逐槽绑定 → 布隆；IMAGE 池 → 表指针，满 8 张记「不知道」）
+static void open_rd_note(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p) {
+    if (c->open_rd_any) return;
+    for (int st = 0; st < 5; st++) {
+        const uint32_t sn = p->stage_nent[st], nb = c->nbinds[st];
+        for (uint32_t i = 0; sn && i < nb; i++) {
+            const nvn_gpu_binding *b = &c->binds[st][i].b;
+            if (b->cls != NVN_GPU_RES_TEX_SAMP && b->cls != NVN_GPU_RES_TEX && b->cls != NVN_GPU_RES_IMAGE) continue;
+            if (b->ent >= sn || p->stage_ents[st][b->ent].cls != b->cls) continue;
+            const struct nvn_gpu_view_s *v = b->cls == NVN_GPU_RES_TEX_SAMP ? b->u.ts.view : b->u.view;
+            if (v && v->tex && v->tex->image) c->open_rd_bloom |= po_img_bloom(v->tex->image);
+        }
+        if (!c->pool_active) continue;
+        for (uint32_t i = 0; i < sn && i < 64; i++) {
+            nvn_gpu_pool_table t = c->pool_binds[st][i];
+            if (!t || t->kind != NVN_GPU_POOL_IMAGE) continue;
+            uint32_t k = 0;
+            while (k < c->open_rd_npool && c->open_rd_pool[k] != t) k++;
+            if (k < c->open_rd_npool) continue;
+            if (c->open_rd_npool == 8) { c->open_rd_any = 1; return; }
+            c->open_rd_pool[c->open_rd_npool++] = t;
+        }
+    }
+}
+
+static int open_rd_view_hit(const struct nvn_gpu_cmd_s *c, const struct nvn_gpu_view_s *v) {
+    if (!v || !v->tex || !v->tex->image) return 0;
+    if (c->open_rd_any || po_bloom_hit(c->open_rd_bloom, v->tex->image)) return 1;
+    for (uint32_t k = 0; k < c->open_rd_npool; k++) {
+        nvn_gpu_pool_table t = c->open_rd_pool[k];
+        if (t->ikey) { if (pool_img_first(t, (uint64_t)(uintptr_t)v->tex->image) != UINT32_MAX) return 1; continue; }
+        for (uint32_t j = 0; j <= t->count; j++) {
+            const struct nvn_gpu_view_s *o = t->objects[j];
+            if (o && o->tex && o->tex->image == v->tex->image) return 1;
+        }
+    }
+    return 0;
+}
+
+// 新通道的附件被此前可重叠通道读过（且其后没有源阶段含片元着色器的屏障）：要补 dep[0]
+static int open_rd_att_conflict(const struct nvn_gpu_cmd_s *c, const nvn_gpu_pass_desc *d) {
+    if (!c->open_rd_any && !c->open_rd_bloom && !c->open_rd_npool) return 0;
+    for (uint32_t i = 0; i < d->ncolor && i < 8; i++)
+        if (open_rd_view_hit(c, d->color[i].view)) return 1;
+    return open_rd_view_hit(c, d->depth.view ? d->depth.view : d->stencil.view);
 }
 
 static void open_att_emit_out_dep(struct nvn_gpu_cmd_s *c) {
@@ -156,7 +208,7 @@ static void open_att_prepare_pass(struct nvn_gpu_cmd_s *c, const nvn_gpu_pass_de
             open_att_flush(c, PO_STAT_FLUSH_ATT);
         }
     }
-    *need_in_out = (c->open_att_frag_dirty || pd_frag_get(c->cb) != 0) ? 1u : 0u;
+    *need_in_out = (c->open_att_frag_dirty || pd_frag_get(c->cb) != 0 || open_rd_att_conflict(c, d)) ? 1u : 0u;
 }
 
 static int open_att_binds_conflict(const struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, int *reason_out) {
@@ -215,6 +267,7 @@ static int open_att_binds_conflict(const struct nvn_gpu_cmd_s *c, const struct n
 }
 
 static int open_att_draw_check(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p) {
+    if (c->pass_overlap_eligible) open_rd_note(c, p);
     if (!c->open_att_n) return 1;
     int reason = PO_STAT_FLUSH_BIND;
     if (!open_att_binds_conflict(c, p, &reason)) return 1;

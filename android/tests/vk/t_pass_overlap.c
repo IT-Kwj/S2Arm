@@ -313,6 +313,32 @@ static void case_hazards(const char *dir) {
     nvn_gpu_copy_tex_buf(cmd, tb, 0, 0, NULL, rbb, 0, PO_W * 4, PO_W * PO_H * 4);
     nvn_gpu_copy_tex_buf(cmd, tc, 0, 0, NULL, rbc, 0, PO_W * 4, PO_W * PO_H * 4);
     nvn_gpu_copy_tex_buf(cmd, ta, 0, 0, NULL, rba, 0, PO_W * 4, PO_W * PO_H * 4);
+    // 5) 乒乓写后读：G 通道采样 te（写 td），紧接着 H 通道把 te 当附件写 -> H 开通道前必须补 dep[0]
+    //    （dep[1] 源阶段不含片元着色器，挡不住采样读；漏了 SyncVal 报 WRITE_AFTER_READ）
+    nvn_gpu_tex td = make_tex_ex(NVN_TEXTURE_TARGET_2D, PO_W, PO_H, 1, NVN_FORMAT_RGBA8);
+    nvn_gpu_tex te = make_tex_ex(NVN_TEXTURE_TARGET_2D, PO_W, PO_H, 1, NVN_FORMAT_RGBA8);
+    nvn_gpu_view vd = make_view(td), ve = make_view(te);
+    nvn_gpu_buf rbd = make_buf(PO_W * PO_H * 4, NVN_GPU_MEM_SHARED, NULL);
+    nvn_gpu_buf rbe = make_buf(PO_W * PO_H * 4, NVN_GPU_MEM_SHARED, NULL);
+    const uint8_t exp4[4] = {0x30, 0x60, 0x90, 0xff}, exp5[4] = {0xc0, 0x20, 0x40, 0xff};
+    const float c4[4] = {exp4[0] / 255.0f, exp4[1] / 255.0f, exp4[2] / 255.0f, 1.0f};
+    const float c5[4] = {exp5[0] / 255.0f, exp5[1] / 255.0f, exp5[2] / 255.0f, 1.0f};
+    draw_solid_pass(cmd, fill, ve, PO_W, PO_H, NVN_GPU_LOAD_LOAD, c4);
+    nvn_gpu_barrier(cmd, ~0u);   // te 的写已可见、此前的读写都已排好：下面只剩 G 采样 te 与 H 写 te 这一对
+    {
+        nvn_gpu_pass_desc pd = {.w = PO_W, .h = PO_H, .layers = 1, .ncolor = 1};
+        pd.color[0].view = vd; pd.color[0].load = NVN_GPU_LOAD_LOAD; pd.color[0].store = NVN_GPU_STORE_STORE;
+        nvn_gpu_binding b = {.cls = NVN_GPU_RES_TEX_SAMP, .ent = 0, .u.ts = {ve, samp}};
+        nvn_gpu_draw_args dr = {.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .count = 3, .instances = 1};
+        nvn_gpu_pass_begin(cmd, &pd);
+        nvn_gpu_set_pipe(cmd, samp_pipe);
+        nvn_gpu_bind(cmd, NVN_GPU_SH_FS, &b, 1);
+        nvn_gpu_draw(cmd, &dr);
+        nvn_gpu_pass_end(cmd);
+    }
+    draw_solid_pass(cmd, fill, ve, PO_W, PO_H, NVN_GPU_LOAD_LOAD, c5);
+    nvn_gpu_copy_tex_buf(cmd, td, 0, 0, NULL, rbd, 0, PO_W * 4, PO_W * PO_H * 4);
+    nvn_gpu_copy_tex_buf(cmd, te, 0, 0, NULL, rbe, 0, PO_W * 4, PO_W * PO_H * 4);
 
     nvn_gpu_err err = {0};
     CHECK(OK(nvn_gpu_cmd_commit(cmd, 1, on_done, NULL, &err)), "hazards commit: %s", err.why);
@@ -321,6 +347,8 @@ static void case_hazards(const char *dir) {
     check_rgba8(buf_cpu(rbb), PO_W * PO_H, exp1, "raw-first-draw");
     check_rgba8(buf_cpu(rbc), PO_W * PO_H, exp1, "raw-reopen-draw");
     check_rgba8(buf_cpu(rba), PO_W * PO_H, exp3, "waw-same-att");
+    check_rgba8(buf_cpu(rbd), PO_W * PO_H, exp4, "war-sampled-before");
+    check_rgba8(buf_cpu(rbe), PO_W * PO_H, exp5, "war-att-after");
     uint32_t cs_got[4] = {0};
     memcpy(cs_got, buf_cpu(cs_out), sizeof cs_got);
     CHECK(cs_got[0] == exp3[0] && cs_got[1] == exp3[1] && cs_got[2] == exp3[2] && cs_got[3] == exp3[3],
@@ -337,6 +365,8 @@ static void case_hazards(const char *dir) {
     nvn_gpu_tex_release(ta); nvn_gpu_tex_release(tb); nvn_gpu_tex_release(tc);
     nvn_gpu_buf_release(rbb, NULL, NULL); nvn_gpu_buf_release(rbc, NULL, NULL);
     nvn_gpu_buf_release(rba, NULL, NULL); nvn_gpu_buf_release(cs_out, NULL, NULL);
+    nvn_gpu_view_release(vd); nvn_gpu_view_release(ve); nvn_gpu_tex_release(td); nvn_gpu_tex_release(te);
+    nvn_gpu_buf_release(rbd, NULL, NULL); nvn_gpu_buf_release(rbe, NULL, NULL);
     CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "close: %s", err.why);
 }
 

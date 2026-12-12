@@ -562,6 +562,7 @@ struct nvn_gpu_cmd_s;
 static void open_att_flush(struct nvn_gpu_cmd_s *c, int reason);
 static void open_att_emit_in_dep(struct nvn_gpu_cmd_s *c);
 static void open_att_emit_out_dep(struct nvn_gpu_cmd_s *c);
+static void open_rd_clear(struct nvn_gpu_cmd_s *c);
 
 struct nvn_gpu_cmd_s {
     struct late_depth_change *late_depth_changes;
@@ -615,6 +616,11 @@ struct nvn_gpu_cmd_s {
     uint8_t pd_reopen_bar;       // pass_reopen 收通道之后、重开之前补一道到顶点阶段的屏障
     struct open_att_ent open_att[OPEN_ATT_MAX];
     uint64_t open_att_bloom;
+    // 可重叠通道里绘制采样 / 存储读过的图（写后读：之后的通道把它当附件写，要补 dep[0]——dep[1] 的源阶段不含片元着色器挡不住）：
+    //   逐槽绑定进布隆过滤器，IMAGE 池记表指针（满了记 open_rd_any = 不知道读了谁）；只在发了源阶段含片元着色器的屏障后清空（open_rd_clear）
+    uint64_t open_rd_bloom;
+    nvn_gpu_pool_table open_rd_pool[8];
+    uint8_t open_rd_npool, open_rd_any;
     uint8_t open_att_n, open_att_frag_dirty, pass_need_in_dep, pass_overlap_eligible, open_att_reopen_reason;
     nvn_gpu_rc sticky;
     char why[192];
@@ -4962,6 +4968,7 @@ static void full_barrier(struct nvn_gpu_cmd_s *c) {
     pd_clear(c->cb);   // 此前的写对之后一切阶段（含顶点前各阶段）都可见了
     pd_frag_clear(c->cb);
     c->xfer_dirty = 0;
+    open_rd_clear(c);
     if (c->open_att_n) {
         c->open_att_n = 0;
         c->open_att_bloom = 0;
@@ -8935,6 +8942,7 @@ static void pass_read_sync(struct nvn_gpu_cmd_s *c) {
     // 放在通道外：不能只改实际 pass 的依赖，否则不再兼容建管线的 pass 模板。
     mem_barrier(c, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+    open_rd_clear(c);
 }
 
 // 消掉全 LOAD 前缀后，保留原两条 external 依赖把先前写发布给后续消费者的范围。
@@ -8942,6 +8950,7 @@ static void pass_prefix_dependency(struct nvn_gpu_cmd_s *c) {
     VkSubpassDependency dep[2];
     pass_deps(dep);
     mem_barrier(c, dep[0].srcStageMask, dep[0].srcAccessMask, dep[1].dstStageMask, dep[1].dstAccessMask);
+    open_rd_clear(c);
     if (c->open_att_n) {
         c->open_att_n = 0;
         c->open_att_bloom = 0;
@@ -13285,7 +13294,8 @@ nvn_gpu_rc nvn_gpu_cmd_begin(const nvn_gpu_cmd_desc *d, nvn_gpu_cmd *out, nvn_gp
     c->recording = 1;
     pd_register(c->cb);   // 段首：提交次序更早的写一律算还没对顶点阶段可见
     c->pd_begin = 0; c->pd_reopen_bar = 0;
-    c->open_att_n = 0; c->open_att_bloom = 0; c->open_att_frag_dirty = 1;
+    c->open_att_n = 0; c->open_att_bloom = 0; c->open_att_frag_dirty = 1;   // frag_dirty：本段首个通道必补 dep[0]
+    open_rd_clear(c);
     c->xfer_dirty = 1;   // 前置段 / 上一段的传输写：段末屏障只对主机可见，本段第一次派发前补一道
     c->sticky = rc(NVN_GPU_OK);
     c->q_active = -1;

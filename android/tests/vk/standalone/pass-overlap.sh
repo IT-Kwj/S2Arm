@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 S2Arm contributors
 # 门禁间接：android/tests/vk/run.sh 默认按 standalone/*.sh 通配执行，单跑用 --pass-overlap。
-# 真实 Vulkan 后端 + VVL + SyncVal：验证独立通道片元级重叠（nvk_pass_overlap 0/1/2）与读后写 / 写后写 / 计算冲突冲清。
+# 真实 Vulkan 后端 + VVL + SyncVal：验证独立通道片元级重叠（nvk_pass_overlap 0/1/2）与读后写 / 写后写 / 写后读（乒乓：采样过的图下一通道当附件写） / 计算冲突冲清。
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
 out="$repo/build/vk-pass-overlap"
@@ -91,7 +91,7 @@ done
 if [ "$failed" -ne 0 ]; then exit 1; fi
 
 echo '【负对照开始】'
-for mut in default-off skip-bind-flush skip-dispatch-flush; do
+for mut in default-off skip-bind-flush skip-dispatch-flush skip-war-dep; do
     mdir="$build/mut-$mut"
     mkdir -p "$mdir"
     cp "$repo/android/native/nvn/backend_vulkan.c" "$mdir/backend_vulkan.c"
@@ -112,6 +112,13 @@ elif mut == "skip-bind-flush":
     s = p.read_text()
     old = 'if (!open_att_binds_conflict(c, p, &reason)) return 1;'
     new = 'if (1 || !open_att_binds_conflict(c, p, &reason)) return 1;'
+    assert s.count(old) == 1, mut
+    p.write_text(s.replace(old, new))
+elif mut == "skip-war-dep":
+    p = mdir / "backend_vulkan_pass_overlap.inc"
+    s = p.read_text()
+    old = ' || open_rd_att_conflict(c, d)) ? 1u : 0u;'
+    new = ') ? 1u : 0u;'
     assert s.count(old) == 1, mut
     p.write_text(s.replace(old, new))
 elif mut == "skip-dispatch-flush":
