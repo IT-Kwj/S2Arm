@@ -1762,7 +1762,7 @@ enum cbuf_source { CBUF_STAGED, CBUF_MIRROR, CBUF_UNPREPARED, CBUF_UNBINDABLE };
 // descriptor binding and hazard tracking must choose the current source.
 static enum cbuf_source cbuf_mirror(nvn_gpu_cmd c, int st, unsigned entry, int prepared,
                                     const p_bind_buf *ub, nvn_gpu_binding *binding) {
-    if (prepared && cbuf_prepared_clear(st, entry)) return CBUF_STAGED;
+    if (prepared && cbuf_prepared_clear(st, entry)) { rp_perf_add(RP_PERF_UBO_PREP_HIT, 1); return CBUF_STAGED; }
     const uint64_t len = cbuf_len(ub);
     if (!rp_buf_gpu_pending(ub->addr, len)) return CBUF_STAGED;
     nvn_gpu_buf buf;

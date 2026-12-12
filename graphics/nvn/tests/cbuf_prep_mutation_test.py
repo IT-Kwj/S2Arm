@@ -41,8 +41,8 @@ mutations = [
 ]
 reuse_mutations = [
     ('强制第二次查询',
-     'if (prepared && cbuf_prepared_clear(st, entry)) return CBUF_STAGED;',
-     'if (0 && prepared && cbuf_prepared_clear(st, entry)) return CBUF_STAGED;', 'RED CBUF-clear-repeat'),
+     'if (prepared && cbuf_prepared_clear(st, entry)) {',
+     'if (0 && prepared && cbuf_prepared_clear(st, entry)) {', 'RED CBUF-clear-repeat'),
     ('把准备时仍有待写回的结果当成最终结果',
      'if (!rp_buf_gpu_pending(ub->addr, len)) return CBUF_STAGED;',
      'if (!(prepared && (unsigned)st < RP_PROG_STAGES && entry < RP_PROG_ENT_MAX && g_ub_pq[st][entry] == 2) && '
@@ -54,8 +54,8 @@ reuse_mutations = [
     ('有活跃别名就放弃复用', ' && cbuf_alias_unchanged();', ' && !rp_buf_has_aliases() && cbuf_alias_unchanged();', 'RED CBUF-alias-steady'),
     ('不核同笔绑定的别名发布序号', ' && cbuf_alias_unchanged();', ';', 'RED CBUF-alias-after-prepare'),
     ('没有本笔图形准备也读准备表',
-     'if (prepared && cbuf_prepared_clear(st, entry)) return CBUF_STAGED;',
-     'if (cbuf_prepared_clear(st, entry)) return CBUF_STAGED;', 'RED CBUF-without-graphics-prepare'),
+     'if (prepared && cbuf_prepared_clear(st, entry)) {',
+     'if (cbuf_prepared_clear(st, entry)) {', 'RED CBUF-without-graphics-prepare'),
 ]
 same_mutations = [
     ('发布完成才作废，发布中的旧序号仍可用',
