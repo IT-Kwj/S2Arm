@@ -234,7 +234,7 @@ int main(void) { @autoreleasepool {
     // 12-12 预热任务持有着色器期间不放库（丝之歌：补查工人刚确认拉取入口在、另一线程 sh_release 清成 nil，拿 nil 建管线中止）。闭式交错，期望手写：
     //   ① 预热任务作用域里 warm_shader 取到 h（持有 1 次）→ 另一线程 sh_release(h) 返回 0、h->fn 仍在；② 作用域结束（持有归 0）→ sh_release 返回 1、h->fn 为 nil、成骨架；
     //   ③ 负对照：同样状态把持有强行清 0（等于没有持有计数）→ 放库线程照放，作用域里的人拿到 nil
-    { NSString *hk=@"8888888888888888_b"; fixture(hk,vertex_source,@"plain");
+    { NSString *hk=@"d2d2d2d2d2d2d2d2_b"; fixture(hk,vertex_source,@"plain");
       warm_hold_begin(); NvShader *h=warm_shader(hk,0); REQUIRE(h && h->fn);
       pthread_mutex_lock(&g_hyd_mu); h->warm_lib=1; h->pkg_lib=1; pthread_mutex_unlock(&g_hyd_mu);   // 当成库来自库容器、只有预热用过（sh_release 能放的那种）
       __block int r1=-1; dispatch_semaphore_t done=dispatch_semaphore_create(0);
