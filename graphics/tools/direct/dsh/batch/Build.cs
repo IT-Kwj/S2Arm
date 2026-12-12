@@ -287,6 +287,17 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         return 0;
     }
 
+    // ---------------- 翻译内存准入的两个读数（Admit.cs） ----------------
+    // 小对象堆预算 = 运行时生效的 GCHeapHardLimitSOH（GC.GetConfigurationVariables：本进程运行时初始化时读到的值；宿主事后把环境变量还原了，不能读环境）× 0.85；没设 = 0（不启用）
+    static long SohBudget()
+    {
+        try { if (GC.GetConfigurationVariables().TryGetValue("GCHeapHardLimitSOH", out var v) && v != null && Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture) is long l && l > 0) return l / 100 * 85; }
+        catch (Exception) { }
+        return 0;
+    }
+    // 小对象堆已用 = 上次 GC 后 0–2 代存活之和（大对象堆 / 固定对象堆另有各自上限，不计）
+    static long SohUsed() { var g = GC.GetGCMemoryInfo().GenerationInfo; long s = 0; for (int i = 0; i < 3 && i < g.Length; i++) s += g[i].SizeAfterBytes; return s; }
+
     // ---------------- 翻译（命中缓存的取缓存，其余进程内并发翻） ----------------
     static void Translate()
     {
@@ -308,10 +319,20 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         var ms = misses.OrderBy(x => x, StringComparer.Ordinal).ToList(); var miss = new HashSet<string>(ms, StringComparer.Ordinal);
         using var tk = new Ticker("直连库·翻译与收尾", Keys.Count);
         var perKey = new ConcurrentBag<(long Mb, string Key)>();   // 单路读数：每键「翻译 + 收尾」在本线程上的托管分配（MB），并发路数按内存预算定的依据
+        // 内存准入（Admit.cs，12-12）：有小对象堆上限时（手机出包），开键前按输入字节估内存，在途估计 + 已用不超过上限 − 余量才放行
+        var admit = new HeapAdmit(SohBudget(), SohUsed); var need = new NeedModel();
+        long InputLen(string k) => Loc.TryGetValue(k, out var l) ? Records(l.Item1).Len(l.Item2) : 0;
         void Both(string k)
         {
+            long inLen = InputLen(k), est = admit.On ? need.Need(inLen) : 0;
+            admit.Enter(est);
             long a0 = GC.GetAllocatedBytesForCurrentThread();
-            try { BothIn(k); } finally { perKey.Add(((GC.GetAllocatedBytesForCurrentThread() - a0) >> 20, k)); }
+            try { BothIn(k); }
+            finally
+            {
+                long got = GC.GetAllocatedBytesForCurrentThread() - a0;
+                admit.Exit(est); need.Record(inLen, got); perKey.Add((got >> 20, k));
+            }
         }
         void BothIn(string k)
         {
@@ -336,6 +357,7 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
             if (why.StartsWith("EntryPointNotFoundException", StringComparison.Ordinal) || why.StartsWith("DllNotFoundException", StringComparison.Ordinal)) { Say($"[RED] 原生库缺件（出包机环境，不是游戏内容）：{why}（{k}）"); Environment.Exit(1); }
         }
         Say($"dsh_batch：{ms.Count} 个键，成 {ms.Count(k => XlSt[k].St == "ok")}，败 {ms.Count(k => XlSt[k].St != "ok")}");
+        if (admit.On) Say($"直连库翻译内存准入：小对象堆预算 {SohBudget() >> 20} MB；在途估计最高 {admit.PeakInflight >> 20} MB、同时在途最多 {admit.MaxLanes} 键（上限 {po.MaxDegreeOfParallelism} 路）、因超额等过 {admit.Waits} 次");
         if (!perKey.IsEmpty)
         {
             var mb = perKey.Select(x => x.Mb).OrderBy(x => x).ToList(); var top = perKey.MaxBy(x => x.Mb);
