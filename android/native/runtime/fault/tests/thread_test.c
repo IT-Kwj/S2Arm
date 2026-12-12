@@ -6,6 +6,7 @@
 #ifndef S2A_UNIT_TEST
 #define S2A_UNIT_TEST
 #endif
+#include "../../../../../runtime/include/s2a_mono_wait.h"
 #include <pthread.h>
 static int pw_pthread_cond_signal(pthread_cond_t *);
 static int pw_pthread_mutex_lock(pthread_mutex_t *);
@@ -98,9 +99,9 @@ static struct s2a_managed_monitor g_mm = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_CO
 static _Atomic int g_mm_go, g_mm_in, g_mm_out;
 void __real_SystemNative_LowLevelMonitor_Wait(struct s2a_managed_monitor *m) { pthread_cond_wait(&m->cv, &m->mu); }
 int32_t __real_SystemNative_LowLevelMonitor_TimedWait(struct s2a_managed_monitor *m, int32_t ms) {
-    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_sec += ms / 1000; ts.tv_nsec += (long)(ms % 1000) * 1000000L;
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); ts.tv_sec += ms / 1000; ts.tv_nsec += (long)(ms % 1000) * 1000000L;
     if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-    return pthread_cond_timedwait(&m->cv, &m->mu, &ts) == 0;
+    return s2a_cond_wait_mono(&m->cv, &m->mu, &ts) == 0;
 }
 void SystemNative_LowLevelMonitor_Acquire(struct s2a_managed_monitor *m) { pthread_mutex_lock(&m->mu); }
 void SystemNative_LowLevelMonitor_Release(struct s2a_managed_monitor *m) { pthread_mutex_unlock(&m->mu); }

@@ -101,6 +101,7 @@ namespace S2A.Services
 
         public static void Start(Switch device)
         {
+            lock (_followSync) _disarmed = false;
             SetPrimary(device, Host.Docked ? PlayerIndex.Player1 : PlayerIndex.Handheld, Host.Docked ? ControllerType.ProController : ControllerType.Handheld);
             // 游戏声明收哪些手柄号 / 样式时，在那次服务调用里就跟随改接（NpadDevices.S2ASupportedChanged）。原先只靠下面采样泵 250 ms 一拍：
             //   11-14 #cef2ab 一款游戏起局只声明 Player1，泵下一拍（0.6–1.2 s，或它后来再声明后的 11 / 22 / 102 s）才把掌机格改接到 Player1 Pro，
@@ -108,8 +109,15 @@ namespace S2A.Services
             Ryujinx.HLE.HOS.Services.Hid.NpadDevices.S2ASupportedChanged = FollowNow;
         }
         private static readonly object _followSync = new();
+        // 已拆（12-12）：Stop 起置位、Start 清零，持 _followSync 读写。服务线程的声明回调（S2ASupportedChanged → FollowNow）可能在 Stop 摘回调前
+        //   已经读到委托、正等这把锁：原先等到 Stop 复位完再进来，SetPrimary 见 _thread 为空就另起一个采样泵（僵尸泵，改的还是已拆掉的手柄）。
+        //   已拆时跟随直接返回（僵尸泵只会从这条路来）；显式调 SetPrimary 仍按原约定「没泵就起泵」并清掉已拆（单测与宿主有 Stop 后 SetPrimary 重启的用法）；
+        //   起泵本身在这把锁里复核，Start 与服务线程并发时不会起出两个泵
+        private static bool _disarmed;
+        internal static bool PumpRunning { get { lock (_followSync) return _thread != null; } }
+        internal static Action TestStopLockedHook;   // 仅单测：Stop 已持 _followSync、复位之前调（用例借它让服务线程的跟随卡在这把锁上）
         // 改接之后立刻把配置写进手柄共享内存（S2AApplyConfiguration，审计 P1-192）：游戏在这次声明的服务调用返回后读到的就是新连接，不等输入泵下一拍
-        internal static void FollowNow(Switch device) { lock (_followSync) { FollowSupportedPlayers(device); FollowSupportedStyles(device); device.Hid.Npads.S2AApplyConfiguration(); } }
+        internal static void FollowNow(Switch device) { lock (_followSync) { if (_disarmed) return; FollowSupportedPlayers(device); FollowSupportedStyles(device); device.Hid.Npads.S2AApplyConfiguration(); } }
 
         // 游戏声明的手柄号不含掌机格、含 Player1 时（11-02 维护者 手测七龙珠电光炸裂ZERO 010035F022078000：SetSupportedNpadIdType 只给 Player1，
         //   掌机格被 Remap 断开、「No matching controllers found」，触屏手柄按什么都没反应；真机掌机模式下这时握着的 Joy-Con 当 Player1 用）：
@@ -361,7 +369,7 @@ namespace S2A.Services
             }
             ReportStyle(device);   // 宿主按这一格的样式决定单只 Joy-Con 报原始方向还是转横握（#520 A）
 
-            if (_thread != null)
+            if (_thread != null)   // 已在跑：唤醒即可
             {
                 if (_padWake != null) _padWake();
                 return;
@@ -463,15 +471,21 @@ namespace S2A.Services
                 }
             }
 
-            _stop = false;
-            _thread = new Thread(() => Loop(device)) { Name = "S2A.HID", IsBackground = true };
-            _thread.Start();
+            lock (_followSync)   // 复核后起泵：并发的另一次 SetPrimary 已起就不再起
+            {
+                if (_thread != null) { if (_padWake != null) _padWake(); return; }
+                _disarmed = false;   // 显式起泵：这一局重新接受声明跟随
+                _stop = false;
+                _thread = new Thread(() => Loop(device)) { Name = "S2A.HID", IsBackground = true };
+                _thread.Start();
+            }
         }
 
         public static void Stop()
         {
             if (_thread == Thread.CurrentThread)
                 throw new InvalidOperationException("不能在 HID 采样线程上拆除服务会话");
+            lock (_followSync) _disarmed = true;   // 先于摘回调：此后迟到的跟随不再改手柄、不再起泵
             _stop = true;
             if (_padWake != null) _padWake();
             _thread?.Join();
@@ -480,6 +494,7 @@ namespace S2A.Services
             if (Ryujinx.HLE.HOS.Services.Hid.NpadDevices.S2ASupportedChanged == follow) Ryujinx.HLE.HOS.Services.Hid.NpadDevices.S2ASupportedChanged = null;
             Monitor.Enter(_followSync);
             try {
+            TestStopLockedHook?.Invoke();
             if (_device != null) lock (_device.Hid.Npads.RumbleSyncRoot)
             {
                 _feedback?.Stop();

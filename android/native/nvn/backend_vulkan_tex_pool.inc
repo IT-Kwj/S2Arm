@@ -279,6 +279,7 @@ static void tex_batch_waw_barrier(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s 
 
 static void tex_batch_flush(struct nvn_gpu_cmd_s *c) {
     if (!c->tb_active) return;
+    if (c->open_att_n) open_att_flush(c, PO_STAT_FLUSH_OTHER);
     struct nvn_gpu_tex_s *dst = c->tb_dst;
     tex_batch_emit_copies(c);
     // 先清 tb_active 再调 image_barrier，防止 image_barrier_from 递归调用 tex_batch_flush

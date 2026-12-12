@@ -46,7 +46,10 @@ if r.returncode or '，0 项红' not in last or 'runtime error' in r.stderr: die
 print('ASan / UBSan：' + last, flush=True)
 RES, EXEC = 'graphics/nvn/replay/rp_res.c', 'graphics/nvn/replay/rp_exec.c'
 MUT = [('不登记', RES, 'if (!gland_note(t, x, fresh) && fresh) x->gw_ok = (uint8_t)guest_hash(t, &x->gw_hash);', 'if (fresh) x->gw_ok = (uint8_t)guest_hash(t, &x->gw_hash);'),
-       ('不比块哈希：CPU 之后改过也覆盖', RES, '        if (cur_h != s->pg[i]) { kept++; s->pg[i] = cur_h; continue; }', ''),
+       ('不比块哈希：CPU 之后改过也覆盖', RES, 'if (cur_h != s->pg[i]) { kept++; s->pg[i] = cur_h; }   // CPU 在 GPU 写之后改过这块', 'if (0) { kept++; s->pg[i] = cur_h; }   // CPU 在 GPU 写之后改过这块'),
+       ('免交织不看「上次完整落回仍有效」（作废 / 客体改动后仍跳过）', RES, 'return s->land_src_ok && !s->ninv && h0 == s->land_src_h0', 'return !s->ninv && h0 == s->land_src_h0'),
+       ('锁外落回读前不作废读回缓存', RES, '                if (src && nvn_gpu_buf_invalidate_cpu && !nvn_gpu_buf_invalidate_cpu(s->buf, 0, s->bytes)) src = NULL;   // 读回缓冲可能是带 CPU 缓存的内存：读前作废缓存\n                img =', '                img ='),
+       ('合并写回漏刷最后一段', RES, '        if (run_len) {\n            if (dm_guest_write_prepare) dm_guest_write_prepare(s->t.mem + run_lo, (size_t)run_len);\n            memcpy(s->t.mem + run_lo, img + run_lo, (size_t)run_len);\n        }', ''),
        ('不要求按 CPU 内容传过', RES, 'if (!x->ever_uploaded || !gland_on()', 'if (!gland_on()'),
        ('各级偏移紧排不对齐', RES, 's->bytes = (s->bytes + s->pitch[lv] * hh + 15) & ~(uint64_t)15;', 's->bytes += s->pitch[lv] * hh;'),
        ('不按块线性排布', RES, 'nvn_swizzle(&s->t.d, lv, 0, src + s->off[lv], (size_t)s->pitch[lv], img);', 'memcpy(img + s->off[lv], src + s->off[lv], (size_t)s->pitch[lv]);'),
@@ -66,7 +69,7 @@ MUT = [('不登记', RES, 'if (!gland_note(t, x, fresh) && fresh) x->gw_ok = (ui
        ('GPU 再写不清作废位图', RES, '        memset(s->inv, 0, (size_t)(s->npg + 63) / 64 * sizeof *s->inv); s->ninv = 0;', ''),   # 同步自 S2Harmony
        ('有作废块的项 GPU 再写仍直接返回（镜像不看作废块）', RES, 's->x->gl = st == GL_CAND && !s->ninv ? GL_CAND : GL_STAGING;', 's->x->gl = st == GL_CAND ? GL_CAND : GL_STAGING;'),   # 同步自 S2Harmony
        ('推迟时存储传过也整笔不画（改前：返回空，调用方按 texture_slot_unresolved 跳笔）', RES, 'if (ur == -2) { x->check_dirty = 1; x->up_sub = up_sub0; if (!x->uploaded && !x->ever_uploaded) return deferred_first_use(t, c, plain); }', 'if (ur == -2) { x->check_dirty = 1; x->up_sub = up_sub0; return deferred_first_use(t, c, plain); }'),   # 同步自 S2Harmony
-       ('没传过的存储被推迟不同步落回（改前：照旧推迟、首用整笔 / 整个通道丢）', RES, '    if (!g_gland_in_sync && gland_sync(t)) {', '    if (0) {'),   # 同步自 S2Harmony
+       ('没传过的存储被推迟不同步落回（改前：照旧推迟、首用整笔 / 整个通道丢）', RES, '    if (!g_rtls.gland_in_sync && gland_sync(t)) {', '    if (0) {'),   # 同步自 S2Harmony
        ('本次提交里刚写的也同步落回（拷贝排在写之前，落回旧内容）', RES, '        if (s->wsub > cur) { g_gland_sync_fail++; return 0; }   // 本次提交里写的', ''),   # 同步自 S2Harmony
        ('同步落回放锁期间登记被改仍用放锁前的快照（旧贴图的视图记进新登记）', RES, 'if (!r || !r->ok || r->t.serial != t.serial || r->has_v != has_v || (has_v && memcmp(&r->v, &v, sizeof v))) {', 'if (0) {'),   # 同步自 S2Harmony
        ('登记被改时静默跳过（不计未接、不打原因）', RES, 'if (nvn_unimpl("gpu", "treg_changed_during_resolve", NULL) <= 8) {', 'if (0) {'),   # 同步自 S2Harmony

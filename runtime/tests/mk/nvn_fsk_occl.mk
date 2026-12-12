@@ -1,4 +1,4 @@
-# native-test-nvn_fsk_occl：首遇跳过不跳遮挡查询正在计数（重置前还要报告）的绘制；生产 skip_safe / first_skip_ok / zskip_vis_dead 直接调，回放游标指向手写命令
+# native-test-nvn_fsk_occl：跳过的绘制（卡死阀 / 诊断）落在遮挡查询计数中时按可见报；生产 skip_safe / zskip_vis_dead 直接调，回放游标指向手写命令
 NATIVE_TEST_OWN += nvn_fsk_occl
 ifeq ($(S2A_UNAME),Darwin)
 $(BUILD)/tests/t_nvn_fsk_occl: graphics/nvn/tests/t_nvn_fsk_occl.m $(NVN_MTL_DEPS) graphics/nvn/gfx/nvn/nvn_session.inc $(NVN_TEST_HOST_OBJS) $(NVN_MTL_VIEW_LIB) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN)
@@ -12,6 +12,5 @@ $(BUILD)/tests/t_nvn_fsk_occl: graphics/nvn/tests/t_nvn_fsk_occl.m $(NVN_MTL_DEP
 .PHONY: native-test-nvn_fsk_occl
 native-test-nvn_fsk_occl: $(BUILD)/tests/t_nvn_fsk_occl
 	$(BUILD)/tests/t_nvn_fsk_occl
-	DM_NVN_FIRST_SKIP=0 $(BUILD)/tests/t_nvn_fsk_occl
 TEST_TARGETS += native-test-nvn_fsk_occl
 endif

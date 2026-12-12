@@ -6236,10 +6236,6 @@
   "en": "This game has no iPhone package yet: click Build for iPhone first."
  },
  {
-  "source": "这款的资源包里没有着色器库（shaders/），导出的包玩起来会卡，没有导出。请重新「打 iPhone 包」后再导出。",
-  "en": "This game's resource pack has no shader library (shaders/), so the exported package would stutter; nothing was exported. Build for iPhone again, then export."
- },
- {
   "source": "没找到要装的那台 iPhone：插上数据线并解锁，在手机上点「信任」。",
   "en": "The iPhone to install on was not found: connect the cable, unlock it and tap Trust on the phone."
  },
@@ -7150,10 +7146,6 @@
  {
   "source": "这个文件夹里已有别的文件。S2Arm 只在自己建的文件和子文件夹里读写，不改也不删它们；以后「搬游戏库」时它们会跟着一起搬到新位置。仍要用这个文件夹吗？不想这样就选一个空文件夹。",
   "en": "This folder already has other files. S2Arm only reads and writes the files and subfolders it creates, and never changes or deletes them; if you move the library later, they move with it. Use this folder anyway? Otherwise choose an empty folder."
- },
- {
-  "source": "资源传输中断（{0}）：{1} 太大，这次无法无线传输。请用数据线把 iPhone 连到 Mac，解锁后重新装到 iPhone。已传部分核对一致后会续传。",
-  "en": "Resource transfer interrupted ({0}): {1} is too large for this wireless transfer. Connect the iPhone to the Mac with a data cable, unlock it, and retry the installation. The transfer will resume if the part already copied matches."
  },
  {
   "source": "资源传输中断（{0}）：{1} 没传完，重新装到 iPhone 会接着已传的部分续传",
@@ -8322,10 +8314,6 @@
  {
   "source": "spaceOverride 仅支持 Mac 打包（build）与打 iPhone 包（ipa）任务的布尔值。",
   "en": "spaceOverride only accepts a boolean for Mac build (build) and iPhone package (ipa) tasks."
- },
- {
-  "source": "withoutShaders 仅支持 Mac 打包（build）与打 iPhone 包（ipa）任务的布尔值。",
-  "en": "withoutShaders only accepts a boolean for Mac build (build) and iPhone package (ipa) tasks."
  },
  {
   "source": "followUp 仅支持打 iPhone 包（ipa）任务的布尔值。",
@@ -9860,10 +9848,6 @@
   "en": "The {0} game data is incomplete: export the iPhone version again."
  },
  {
-  "source": "下游方案只能装到 iPhone",
-  "en": "This port can only be installed on iPhone"
- },
- {
   "source": "这款选了下游深度方案（独立 App），它的资源要由电脑推进手机，导出的自签包里装不下。",
   "en": "This game uses a dedicated port (a separate app). Its resources are copied to the phone from your computer, so they can't go into an exported self-sign package."
  },
@@ -10608,18 +10592,6 @@
   "en": "Export the signing certificate in AltStore or SideStore settings, then open S2Arm on your phone → “Signing certificate” → “Import .p12…”. To have the launcher create a certificate, click “Install S2Arm” (it first explains which certificate would stop working)."
  },
  {
-  "source": "所选本体文件不完整（只有 {0} MB，缺游戏主程序）：出包读不到游戏程序，不是这款不支持。",
-  "en": "The selected base game file is incomplete (only {0} MB, the game's main program is missing): the build can't read the game's program. This doesn't mean the game is unsupported."
- },
- {
-  "source": "所选本体文件不完整（缺游戏主程序）：出包读不到游戏程序，不是这款不支持。",
-  "en": "The selected base game file is incomplete (the game's main program is missing): the build can't read the game's program. This doesn't mean the game is unsupported."
- },
- {
-  "source": "从自己的主机重新导出这款的完整本体（通常有几 GB），确认文件大小正常后重新导入再出包。",
-  "en": "Export the complete base game again from your own console (usually several GB), check that the file size looks right, then import it again and build."
- },
- {
   "source": "「{0}」空间不够：这一步还要约 {1} GB，盘上只剩 {2} GB。",
   "en": "Not enough space on “{0}”: this step needs about {1} GB, but only {2} GB is free."
  },
@@ -11236,14 +11208,6 @@
   "en": "Prebuilt pipelines were not included: they could not be compiled during this export"
  },
  {
-  "source": "这次随包管线只出了一部分（{0}），没编成的画面第一次遇到要手机现编",
-  "en": "Prebuilt pipelines were only partly made this time ({0}); scenes that were not compiled are compiled on the device the first time they appear"
- },
- {
-  "source": "游戏照常能玩，只是没编成的那部分画面第一次遇到要手机现编，开头会卡一下、更费电（编过的会记住）。请导出诊断反馈给我们，修好后重新出包就能带全。",
-  "en": "The game still works; only the scenes that were not compiled are compiled on the device the first time they appear, so the start stutters a little and uses more power (compiled ones are remembered). Please export diagnostics and send them to us; once fixed, exporting again will include them all."
- },
- {
   "source": "随包管线按常见机型出了：{0}；你的设备不在其中的话，首次遇到的画面会现编",
   "en": "Prebuilt pipelines were made for common devices: {0}. If your device is not among them, scenes met for the first time are compiled on the device"
  },
@@ -11358,10 +11322,6 @@
  {
   "source": "没找到 darling-run（bin/darling-run + libexec/darling）；离线着色器需要 Darling standalone",
   "en": "darling-run not found (bin/darling-run + libexec/darling); offline shaders need Darling standalone."
- },
- {
-  "source": "{0} 里的 metal / air-lld 不是 MetalToolchain {1}（{2}）；需要重新下载",
-  "en": "The metal / air-lld in {0} are not MetalToolchain {1} ({2}); download it again."
  },
  {
   "source": "没有 manifest.json / root/；需要随应用带的 Shell/",
@@ -11496,6 +11456,50 @@
   "en": "{0} / {1} (the bundled prebuilt tools are x86_64 Linux only)"
  },
  {
+  "source": "下游方案只能装到它自己的手机 App",
+  "en": "This port can only be installed into its own phone app"
+ },
+ {
+  "source": "先备份存档再卸载：打开手机上那个 App，把存档备份出来（它的文档里写了怎么备份），再从手机设置里卸载它，然后点「重新推到手机」。同一个包名、不同签名不能覆盖安装，卸载会把 App 里的存档一起删掉，所以这一步不替你点。",
+  "en": "Back up your saves before uninstalling: open that app on the phone and back up its saves (its documentation explains how), uninstall it from the phone's Settings, then click Send to phone again. An app with the same package name but a different signature can't be installed over, and uninstalling deletes the saves inside the app, so S2Arm won't do this step for you."
+ },
+ {
+  "source": "这款的资源包里没有着色器库（shaders/），导出的包玩起来会卡，没有导出。请重新「打 iPhone 包」后再导出。",
+  "en": "This game's resource pack has no shader library (shaders/), so the exported package would stutter; nothing was exported. Build for iPhone again, then export."
+ },
+ {
+  "source": "资源传输中断（{0}）：{1} 太大，这次无法无线传输。请用数据线把 iPhone 连到 Mac，解锁后重新装到 iPhone。已传部分核对一致后会续传。",
+  "en": "Resource transfer interrupted ({0}): {1} is too large for this wireless transfer. Connect the iPhone to the Mac with a data cable, unlock it, and retry the installation. The transfer will resume if the part already copied matches."
+ },
+ {
+  "source": "withoutShaders 仅支持 Mac 打包（build）与打 iPhone 包（ipa）任务的布尔值。",
+  "en": "withoutShaders only accepts a boolean for Mac build (build) and iPhone package (ipa) tasks."
+ },
+ {
+  "source": "所选本体文件不完整（只有 {0} MB，缺游戏主程序）：出包读不到游戏程序，不是这款不支持。",
+  "en": "The selected base game file is incomplete (only {0} MB, the game's main program is missing): the build can't read the game's program. This doesn't mean the game is unsupported."
+ },
+ {
+  "source": "所选本体文件不完整（缺游戏主程序）：出包读不到游戏程序，不是这款不支持。",
+  "en": "The selected base game file is incomplete (the game's main program is missing): the build can't read the game's program. This doesn't mean the game is unsupported."
+ },
+ {
+  "source": "从自己的主机重新导出这款的完整本体（通常有几 GB），确认文件大小正常后重新导入再出包。",
+  "en": "Export the complete base game again from your own console (usually several GB), check that the file size looks right, then import it again and build."
+ },
+ {
+  "source": "这次随包管线只出了一部分（{0}），没编成的画面第一次遇到要手机现编",
+  "en": "Prebuilt pipelines were only partly made this time ({0}); scenes that were not compiled are compiled on the device the first time they appear"
+ },
+ {
+  "source": "游戏照常能玩，只是没编成的那部分画面第一次遇到要手机现编，开头会卡一下、更费电（编过的会记住）。请导出诊断反馈给我们，修好后重新出包就能带全。",
+  "en": "The game still works; only the scenes that were not compiled are compiled on the device the first time they appear, so the start stutters a little and uses more power (compiled ones are remembered). Please export diagnostics and send them to us; once fixed, exporting again will include them all."
+ },
+ {
+  "source": "{0} 里的 metal / air-lld 不是 MetalToolchain {1}（{2}）；需要重新下载",
+  "en": "The metal / air-lld in {0} are not MetalToolchain {1} ({2}); download it again."
+ },
+ {
   "source": "设备没连上：所选 {0} 款已在电脑上更新好。连上设备后再点「更新所选」把它们推过去（只推变了的）。",
   "en": "The device is not connected: the {0} selected games were updated on this computer. Connect the device and choose \"Update selected\" again to send them (only what changed is sent)."
  },
@@ -11562,5 +11566,49 @@
  {
   "source": "这次安装会顶掉手机上的{0}：你的描述文件只允许一个包名（{1}），装上后被顶掉的那个就打不开了。它的存档还留在手机上这个包名的数据里，以后换回来接着能玩。",
   "en": "This install replaces {0} on the device: your provisioning profile allows only one bundle ID ({1}), so the replaced app stops opening. Its saves stay on the device under that bundle ID and come back if you switch back."
+ },
+ {
+  "source": "这款还没用 {0} 出过安卓包：先导出安卓包。",
+  "en": "This game hasn't been built for Android with {0} yet. Export the Android build first."
+ },
+ {
+  "source": "{0} 的安卓包只能在 Mac 上出：用 Mac 版 S2Arm 才能选它。",
+  "en": "The Android build of {0} can only be made on a Mac. Use S2Arm for Mac to choose it."
+ },
+ {
+  "source": "{0} 的安卓 App 还没登记，现在只能用原版方案出安卓包。",
+  "en": "The Android app for {0} isn't registered yet, so for now Android builds can only use the original route."
+ },
+ {
+  "source": "{0} 的安卓 App 下载不下来：{1}。检查网络后再点一次。",
+  "en": "Couldn't download the Android app for {0}: {1}. Check your network and try again."
+ },
+ {
+  "source": "{0} 没登记安卓。",
+  "en": "{0} isn't registered for Android."
+ },
+ {
+  "source": "安卓 App 已出好，装到手机没成功。",
+  "en": "The Android app is ready, but installing it on the phone failed."
+ },
+ {
+  "source": "装安卓 App",
+  "en": "Install the Android app"
+ },
+ {
+  "source": "手机上装着同一个包名、别的签名的 {0}，装不上。先打开它在 App 里备份存档，再从手机设置里卸载那个版本，然后点「重新推到手机」。",
+  "en": "The phone already has {0} with the same package name but a different signature, so it can't be installed. Open it and back up your saves in the app, uninstall that version from the phone's Settings, then click Send to phone again."
+ },
+ {
+  "source": "推游戏资源（只推手机上还没有的；第一次要几分钟）",
+  "en": "Send game data (only what the phone doesn't have yet; the first time takes a few minutes)"
+ },
+ {
+  "source": "推导入包（先删掉手机上的旧导入包）",
+  "en": "Send the import package (removing the old one on the phone first)"
+ },
+ {
+  "source": "拉起 App",
+  "en": "Launch the app"
  }
 ]

@@ -370,13 +370,44 @@ static uint64_t code_bytes(void) {
 static uint64_t g_pool_headroom_div = 8;
 static uint64_t g_pool_grown;   // 扩过的池（0 = 没扩过）
 static uint64_t pool_eff(void) { return g_pool_grown > APP_POOL ? g_pool_grown : APP_POOL; }
+// 宿主余量的取法（纯函数，各平台都编、单测直接测）：宿主接口给了完整的内存读数就按 MemAvailable（可回收的页缓存也算），
+//   否则退回完全空闲页数 avphys（只会更保守）。安卓 host_avail 取齐这几个数交给它
+uint64_t s2a_host_avail_pick(int meminfo_ok, uint64_t mem_available, uint64_t mem_total, uint64_t avphys);
+uint64_t s2a_host_avail_pick(int meminfo_ok, uint64_t mem_available, uint64_t mem_total, uint64_t avphys) {
+    return meminfo_ok && mem_available && mem_available <= mem_total ? mem_available : avphys;
+}
 #ifdef S2A_UNIT_TEST
 static uint64_t g_test_host_avail;
 void s2a_mem_test_host_avail(uint64_t v) { g_test_host_avail = v; g_pool_grown = 0; }
+void s2a_mem_test_host_meminfo(int ok, uint64_t avail, uint64_t total, uint64_t avphys) { s2a_mem_test_host_avail(s2a_host_avail_pick(ok, avail, total, avphys)); }
 void s2a_mem_test_headroom_div(uint64_t d) { g_pool_headroom_div = d ? d : 8; }
 static uint64_t host_avail(void) { return g_test_host_avail; }
 #elif defined(__ANDROID__)
-static uint64_t host_avail(void) { long n = sysconf(_SC_AVPHYS_PAGES), pg = sysconf(_SC_PAGESIZE); return n > 0 && pg > 0 ? (uint64_t)n * (uint64_t)pg : 0; }
+// 安卓按 MemAvailable 算宿主余量（宿主接口 meminfo：/proc/meminfo，ActivityManager 同口径；开局自检「当前可用」也读它）。
+//   原先用 sysconf(_SC_AVPHYS_PAGES)：只数完全空闲的页、不算可回收的页缓存，安卓把大部分内存拿去做页缓存，它常年只有几百 MB——
+//   D-BW2D（16 GB 机，起局即按池上限挂物理内存的一款）：开局自检「当前可用 4961 MB」，超池那一刻这里读到 632 MB，扣掉留的 512 MB 池只扩了 4 MB 就拒，
+//   游戏拿到 ResLimitExceeded 用了垃圾指针、起局 1.3 秒必崩。接口没就绪时退回旧口径（只会更保守）
+#include "s2a_hostapi.h"
+// 弱链接[host]：s2a_host_get（安卓宿主提供；只链运行时的单测目标里没有，取不到按接口没就绪、退回旧口径）
+#pragma weak s2a_host_get
+static uint64_t host_avail_read(int *ok_out, uint64_t *mem_available, uint64_t *avphys_out) {
+    const s2a_host_api_v1 *h = s2a_host_get ? s2a_host_get() : NULL;
+    long n = sysconf(_SC_AVPHYS_PAGES), pg = sysconf(_SC_PAGESIZE); const uint64_t avphys = n > 0 && pg > 0 ? (uint64_t)n * (uint64_t)pg : 0;
+    s2a_host_meminfo m = {.size = sizeof m, .abi_version = S2A_HOST_API_ABI_VERSION};
+    int ok = h && h->hdr.size >= sizeof *h && h->hdr.abi_version == S2A_HOST_API_ABI_VERSION && (h->capabilities & S2A_HOST_CAP_MEMINFO) &&
+             h->meminfo && h->meminfo->hdr.size >= sizeof *h->meminfo && h->meminfo->hdr.abi_version == S2A_HOST_API_ABI_VERSION && h->meminfo->query &&
+             !h->meminfo->query(h->host, &m) && m.size >= sizeof m;
+    *ok_out = ok; *mem_available = ok ? m.available_bytes : 0; *avphys_out = avphys;
+    return s2a_host_avail_pick(ok, m.available_bytes, m.total_bytes, avphys);
+}
+static uint64_t host_avail(void) { int ok; uint64_t ma, ap; return host_avail_read(&ok, &ma, &ap); }
+// 起局布局后打一行：扩池会用的宿主余量此刻读到多少、取的是哪个口径（旧口径空闲页并列作对照）。正常局不超池、host_avail 不会被调，
+//   没有这一行就看不出真机上新口径生效没有；以后查内存问题（超池、被系统杀）也先看它
+static void host_avail_report(void) {
+    int ok; uint64_t ma, ap; const uint64_t v = host_avail_read(&ok, &ma, &ap);
+    LOG("宿主余量口径：MemAvailable %s%llu MB｜空闲页 %llu MB｜扩池取 %llu MB（%s）", ok ? "" : "未取到 ", (unsigned long long)(ma >> 20),
+        (unsigned long long)(ap >> 20), (unsigned long long)(v >> 20), ok && ma && v == ma ? "MemAvailable" : "空闲页");
+}
 #else
 uint64_t s2a_host_mem_avail(void);   // 苹果平台实现 runtime/src/hostmem_apple.c（iPhone：离系统给本 App 的上限还剩多少；Mac：空闲 + 可回收页）
 static uint64_t host_avail(void) { return s2a_host_mem_avail(); }
@@ -804,6 +835,9 @@ uint64_t s2a_mem_init(const char *npdm) {
     if (g_npdm_ounce) { void s2a_guest_tick_hz_set(uint64_t); s2a_guest_tick_hz_set(31250000); LOG("NPDM 是 Switch 2 布局：系统计数器按 31.25 MHz"); }
     LOG("布局：程序号 %016llx 类型 %u SystemResourceSize %#llx｜别名 %#llx+%#llx 堆 %#llx+%#llx 栈 %#llx+%#llx TLS/IO %#llx+%#llx 可随机 %#llx+%#llx",
         (unsigned long long)g_program_id, t, (unsigned long long)sr, (unsigned long long)L.alias_base, (unsigned long long)L.alias_size, (unsigned long long)L.heap_base, (unsigned long long)L.heap_size, (unsigned long long)L.stack_base, (unsigned long long)L.stack_size, (unsigned long long)L.tlsio_base, (unsigned long long)L.tlsio_size, (unsigned long long)L.aslr_base, (unsigned long long)L.aslr_size);
+#if defined(__ANDROID__) && !defined(S2A_UNIT_TEST)
+    host_avail_report();
+#endif
 #if !defined(__ANDROID__) && !defined(__OHOS__)
     { void (*carve)(uint64_t, uint64_t) = (void (*)(uint64_t, uint64_t))dlsym(RTLD_DEFAULT, "s2a_guest_file_carve"); if (carve) carve(L.alias_base, L.alias_size); }   // 按名字取：只链本文件的单测没有 vawin.c   // 文件后备时物理映射区（GPU 每帧写的内存池）保持匿名（vawin.c，#964 a）
 #endif

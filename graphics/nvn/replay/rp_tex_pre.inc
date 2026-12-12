@@ -578,7 +578,7 @@ static void tp_abort_pre_sub(uint64_t sub) {
 static int tp_resolve_pre(const tex_t *t, const pool_t *snap, uint64_t wlo, uint64_t whi,
                           uint64_t fp, nvn_gpu_cmd pre_c, uint64_t pre_sub) {
     res_lock();
-    if (!tp_storage_ok_snap(t, snap, wlo, whi) || by_serial_fast(t->serial)) {
+    if (!tp_storage_ok_snap(t, snap, wlo, whi) || by_serial_fast(res_tls(), t->serial)) {
         pthread_mutex_unlock(&g_rmu);
         return 0;
     }

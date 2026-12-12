@@ -69,9 +69,9 @@ need_dsh_vk() { touched graphics/tools/direct/dsh/ graphics/tools/direct/tests/d
 need_dsh_vklib() { need_dsh_vk || touched graphics/tools/direct/vklib/ graphics/tools/direct/tests/dsh_vklib/ graphics/tools/direct/tests/t_dsh_vklib.sh graphics/tools/direct/tests/t_vklib_exit.py translator/dmsh_chain.py pack/stage_inputs/direct.tsv; }   # 出包 Vulkan 独立入口单测（#783）：同 dsh_vk 的条件，外加改到 vklib 工程与它的单测；它还核苹果侧指纹不含 vklib/，改 xlate_fp 清单 / 直连阶段键时也跑
 need_gl() { touched graphics/nvn/gfx/gl/ graphics/nvn/tests/gl/ translator/gl_shaders.py translator/mbundle.py graphics/third_party/glslang/ graphics/third_party/spirv_cross/; }
 need_vk() { touched graphics/nvn/gfx/vk/ translator/vk_shaders.py graphics/metal/gal_vkx.m tests/vk_indirect_count/ tests/vk_core/ tests/vk_xlate/ graphics/nvn/tests/host_stubs.h graphics/nvn/Makefile graphics/gate.sh; }
-need_present_residency() { touched graphics/nvn/gfx/nvn/ graphics/nvn/gfx/gl/egl.m graphics/nvn/gfx/vk/hle_vk.m graphics/nvn/host/ graphics/nvn/Makefile graphics/nvn/tests/t_present_residency. graphics/nvn/tests/t_fps_limit. graphics/nvn/tests/t_present_settings. graphics/metal/ macos/ platform/apple/plat_apple.c platform/plat.h platform/plat_asm.h runtime/src/ runtime/include/ graphics/track/ graphics/widen/ runtime/build.mk tools/toolchain.sh tools/toolchain.env Directory.Build. Makefile graphics/gate.sh; }
+need_present_residency() { touched graphics/nvn/gfx/nvn/ graphics/nvn/gfx/gl/egl.m graphics/nvn/gfx/vk/hle_vk.m graphics/nvn/host/ graphics/nvn/Makefile graphics/nvn/tests/t_present_residency. graphics/nvn/tests/t_fps_limit. graphics/nvn/tests/t_present_settings. graphics/nvn/tests/test_window_top.h graphics/metal/ macos/ platform/apple/plat_apple.c platform/plat.h platform/plat_asm.h runtime/src/ runtime/include/ graphics/track/ graphics/widen/ runtime/build.mk tools/toolchain.sh tools/toolchain.env Directory.Build. Makefile graphics/gate.sh; }
 need_fps_limit() { touched graphics/nvn/gfx/nvn/nvn_fps. graphics/nvn/gfx/nvn/hle_nvn.c graphics/nvn/gfx/nvn/nvn_mtl. graphics/nvn/gfx/nvn/nvn_obj.h graphics/nvn/gfx/gl/egl.m graphics/nvn/gfx/vk/hle_vk.m graphics/nvn/tests/t_fps_limit. runtime/src/hud.c graphics/gate.sh; }
-need_present_settings() { touched graphics/nvn/gfx/nvn/nvn_mtl.m graphics/nvn/gfx/nvn/nvn_present_aa.inc graphics/nvn/Makefile graphics/nvn/tests/t_present_settings. graphics/metal/shaders/aa_ graphics/metal/tools/embed_ graphics/gate.sh; }
+need_present_settings() { touched graphics/nvn/gfx/nvn/nvn_mtl.m graphics/nvn/gfx/nvn/nvn_present_aa.inc graphics/nvn/Makefile graphics/nvn/tests/t_present_settings. graphics/nvn/tests/test_window_top.h graphics/metal/shaders/aa_ graphics/metal/tools/embed_ graphics/gate.sh; }
 # 主流程按依赖分组（10-29 列车提速：本钩子 432 次中位 284 秒、p90 598 秒，只改 runtime/src/crash.c 也整份跑）：每组的触发前缀按该组子测试真实编进 / 链进 / 运行时调用的文件推出，
 #   .NET 组按 .csproj 的 ProjectReference / Compile Include 闭包现算（csproj_pfx，不手抄 Ryujinx 依赖表）；改到本文件或超时垫片 → 全跑；GATE_CHANGED 空 → 全跑（touched）。
 #   没列进分组的子项（棘轮、宏表、Python 工具单测、图形接口判法）依赖面拿不准或只要几秒，照旧总是跑。GFX_GATE_PLAN=1：只打印各组跑 / 不跑后退出（不看 GATE_SKIP、不跑任何测试）
@@ -251,7 +251,7 @@ gpu_share() { local r; gpu_share_on "$@" || return; shift; "$@"; r=$?; gpu_share
 run_present_residency() {
   local out="build/tests/present-residency" widen_build="build/tests/present-residency/deps"
   local widen_target="$widen_build/tests/nvn/widen/S2Arm.Gfx.Widen.dylib"
-  local widen_lib="$PWD/$widen_target" build_status test_status fps_status=0 settings_status=0
+  local widen_lib="$PWD/$widen_target" build_status test_status fps_status=0 focus_status=0 settings_status=0
   timeout 240 make -s -j1 S2A_CS=0 BUILD="$widen_build" "$widen_target" > "$LOG/present_residency_widen.log" 2>&1
   build_status=$?; redlog $build_status "$LOG/present_residency_widen.log"
   if [ "$build_status" = 0 ]; then
@@ -273,13 +273,18 @@ run_present_residency() {
       bash graphics/nvn/tests/t_fps_limit.sh > "$LOG/fps_limit.log" 2>&1
     fps_status=$?; redlog $fps_status "$LOG/fps_limit.log"
     PRESENT_RESIDENCY_RESULT="$PRESENT_RESIDENCY_RESULT / 帧率上限核心矩阵：$(tail -2 "$LOG/fps_limit.log" | tr '\n' ' ')（退出 ${fps_status}；120 Hz 专项须在支持设备另跑）"
+    # 焦点专项（12-12）：失 / 得 key 在测试进程内投递（不碰系统真实焦点、不打断正在用桌面的人），含负对照（生产失 / 得 key 处理换成空实现必须红）；两项 + 负对照约 30 秒
+    gpu_excl 150 timeout 120 env FPS_HIGH_REFRESH=0 FPS_FOCUS_ONLY=1 FPS_WIDEN_LIB="$widen_lib" \
+      bash graphics/nvn/tests/t_fps_limit.sh > "$LOG/fps_focus.log" 2>&1
+    focus_status=$?; redlog $focus_status "$LOG/fps_focus.log"
+    PRESENT_RESIDENCY_RESULT="$PRESENT_RESIDENCY_RESULT / 焦点专项：$(/usr/bin/grep -aE '^(fps limit focus probes|PASS 负对照|FAIL 负对照)' "$LOG/fps_focus.log" | tr '\n' ' ')（退出 ${focus_status}）"
   fi
   if [ "$build_status" = 0 ] && need_present_settings; then
     gpu_excl 330 timeout 300 env PRESENT_WIDEN_LIB="$widen_lib" bash graphics/nvn/tests/t_present_settings.sh > "$LOG/present_settings.log" 2>&1
     settings_status=$?; redlog $settings_status "$LOG/present_settings.log"
     PRESENT_RESIDENCY_RESULT="$PRESENT_RESIDENCY_RESULT / 直连画面设置：$(tail -2 "$LOG/present_settings.log" | tr '\n' ' ')（退出 ${settings_status}）"
   fi
-  [ "$build_status" = 0 ] && [ "$test_status" = 0 ] && [ "$fps_status" = 0 ] && [ "$settings_status" = 0 ]
+  [ "$build_status" = 0 ] && [ "$test_status" = 0 ] && [ "$fps_status" = 0 ] && [ "$focus_status" = 0 ] && [ "$settings_status" = 0 ]
 }
 PYV=$HOME/.s2arm/venv/bin/python; [ -x "$PYV" ] || PYV=python3   # 出包同一个 venv（RE 引擎程序表等要 lz4；run_shdist 在 GATE_ONLY 分支也要用，故放在分支前）
 # shbake 分发组（子项键 shdist）：主流程与 GATE_ONLY=shdist 共用这一份；设 dt（及 dtc 汇总片段）；全过返回 0

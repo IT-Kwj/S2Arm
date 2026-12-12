@@ -15,7 +15,8 @@ SRCDIR ?= $(ROOT)/graphics/dsx
 SRCS  := $(sort $(notdir $(wildcard $(SRCDIR)/*.c)))
 HDRS  := $(wildcard $(SRCDIR)/*.h)
 # 路径映射（PFX / MACSYS）同 graphics/metal/Makefile：发布的库不带出包机用户目录，各机同一份 SDK 路径映射成固定名
-PFX   := -ffile-prefix-map=$(ROOT)=.
+include $(ROOT)/tools/pathfix.mk
+PFX   := $(call s2a_pathfix,$(ROOT))
 MAC_SDK := $(shell DEVELOPER_DIR=$(DEVELOPER_DIR) xcrun --sdk macosx --show-sdk-path 2>/dev/null)
 XC_APP := $(if $(DEVELOPER_DIR),$(abspath $(DEVELOPER_DIR)/../..))
 XC_APP_REAL := $(if $(XC_APP),$(shell cd $(XC_APP) 2>/dev/null && pwd -P))

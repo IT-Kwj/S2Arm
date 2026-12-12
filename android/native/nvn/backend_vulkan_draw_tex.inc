@@ -200,6 +200,7 @@ void nvn_gpu_draw_tex(nvn_gpu_cmd ch, const nvn_gpu_draw_tex_desc *d) {
     w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w.dstSet = set; w.dstBinding = 0; w.descriptorCount = 1;
     w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w.pImageInfo = &ii;
     vkUpdateDescriptorSets(g.d, 1, &w, 0, NULL);
+    if (!open_att_view_read_check(c, v)) return;   // 源是先前重叠通道写的附件：通道已开时 pass_materialize 不冲清，这里补
     pass_materialize(c);
     es_reset(c);   // 换了内置管线、视口裁剪与混合常量、描述符组：下一笔绘制全部重发（同 clear_rect，#708）
     xfb_pause(c);   // 捕获进行中不能换管线（下一笔游戏绘制前续上）

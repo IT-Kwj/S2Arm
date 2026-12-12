@@ -428,6 +428,11 @@ def build_job(c):
     if not enabled():
         raise Failure("安卓出包还没开放。", code="android_disabled")
     sys.path.insert(0, str(c.engine))
+    import downstream
+    # 玩家选了下游深度方案、方案登记了安卓：这一单不走一键出包，改用下游做包工具出导入包 + 登记的那份 APK（pack/jobs/downstream.py）
+    scheme = downstream.requested(c, dict(id=c.r.get("gameId") or ""))
+    if scheme and downstream.target(scheme, "android"):
+        return _build_downstream(c, scheme)
     from pack.targets.android import adapter
     extra = {}
     engine = engine_dir(c)
@@ -468,6 +473,31 @@ def build_job(c):
         _push(c, serial, result)
     ms.record(c, size_gb, gameId=gid)
     return dict(result, installedSerial=serial)
+
+
+def _build_downstream(c, scheme):
+    """下游深度方案的安卓一单（不走 adapter.build / 一键出包）：下游做包工具出导入包 + 登记的那份 APK（downstream.build_android），
+    请求带 installSerial 就接着装到那台手机（装 APK、推游戏资源与导入包、拉起 App；downstream.install_android）。
+    里程碑与「推到手机」同原版路线：只少了中间几步（安卓一份计划 android_downstream / _push）"""
+    import downstream
+    import milestones as ms
+    gid = (c.r.get("gameId") or "").upper()
+    game = next((g for g in c.catalog()["games"] if g["id"].upper() == gid), None)
+    if not game:
+        raise Failure("游戏库里没有这款游戏。")
+    serial = c.r.get("installSerial") or None
+    if downstream.HOST not in downstream.hosts(scheme, "android"):
+        raise Failure(f"{scheme['name']} 的安卓包只能在 Mac 上出：用 Mac 版 S2Arm 才能选它。", code="downstream_ineligible")
+    size_gb = _size_gb(c, gid)
+    result = downstream.build_android(c, game, scheme, keep_input=bool(serial))
+    try:
+        if serial:
+            ms.enter(c, "push")
+            result.update(installedSerial=serial, installed=downstream.install_android(c, serial, result["downstream"]))
+    finally:
+        downstream.release_android_input(result["downstream"])   # 展开的 RomFS 是一整份游戏资源（5.6 GB）：装机完就删
+    ms.record(c, size_gb, gameId=gid)
+    return result
 
 
 def _size_gb(c, gid):

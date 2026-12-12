@@ -106,6 +106,100 @@ def main():
         print(f'PASS: input signature and {len(variants)} targeted mutations')
         return 0
 
+    if sys.argv[1:] == ['--graphics-canon']:
+        result = run('graphics-canon', original, args=('--graphics-canon',))
+        results = [result]
+        if result.returncode == 0:
+            for variant in ('off', 'note-off', 'check', 'c1-repair'):
+                results.append(subprocess.run([str(out / 'graphics-canon'), '--graphics-canon', variant],
+                                              capture_output=True, text=True, timeout=30))
+            results.append(subprocess.run([str(out / 'graphics-canon'), '--graphics-canon-alias'],
+                                          capture_output=True, text=True, timeout=30))
+        for result in results:
+            sys.stdout.write(result.stdout)
+            sys.stderr.write(result.stderr)
+        return int(any(result.returncode for result in results))
+
+    if sys.argv[1:] == ['--graphics-canon-mutants']:
+        collision = ('return nvn_hm_hash(bytes, len);', 'return 1;')
+        cases = (
+            ('collision-control', (collision,), None),
+            ('digest-only', (collision, ('e->len != n || memcmp(e->bytes, bytes, n)', 'e->len != n')),
+             'changed sampled texture format bypasses the warm identity'),
+            ('inactive-fs', (('if (!canon || (stages & 2u)) MIX(combined_fact_sig(1));', 'MIX(combined_fact_sig(1));'),),
+             'equivalent raw fields hit canonical L1'),
+            ('effective-writes', (('MIX(gfx_color_writes(q));', 'MIX(0);'),), 'effective colour writes split L1'),
+            ('native-rt', (('num_type_code(q->rt_format[i], 0) << (2 * i)', '(q->rt_format[i] & 0xffu) << (2 * i)'),),
+             'equivalent raw fields hit canonical L1'),
+            ('quad-topology', ((' | ((q->prim == 0x7u) << 4)', ''),), 'quad primitive ID rule keeps its own identity'),
+            ('ignore-ssbo', (('MIX(any); MIX(un | (unused << 1));', '(void)unused;'),),
+             'changed SSBO gate bypasses the aligned warm identity'),
+            ('ignore-registry', (('m->registry == registry && m->snap.id == id', 'm->snap.id == id'),),
+             'changed sampled texture format bypasses the warm identity'),
+            ('ignore-provider', (('e->session != pc->session || e->generation != pc->generation ||', ''),),
+             'old canonical index cannot cross provider generation'),
+            ('no-seed', (('if (from_warm && !e->failed) canon_publish_locked(identity, e);', ''),),
+             'first draw uses the preseeded canonical index'),
+            ('accept-retired', (('if (!p || p != pub->entry || p->failed || p->prog.lib_bad) continue;', 'if (!p || p != pub->entry || p->failed) continue;'),),
+             'canonical candidate is rejected before adoption'),
+        )
+        cases += (
+            ('ignore-c1-version', (('note->source_c1[st] == source->stamps[i].version', '((void)i, 1)'),),
+             'source version change requires C1 to be acquired again'),
+        )
+        for name, edits, expected in cases:
+            text = original.read_text()
+            for old, new in edits:
+                assert text.count(old) == 1, (name, old)
+                text = text.replace(old, new)
+            mutant = out / f'canon-{name}.c'
+            mutant.write_text(text)
+            args = ('--graphics-canon', 'c1-repair') if name == 'ignore-c1-version' else ('--graphics-canon',)
+            result = run('canon-' + name, mutant, args=args)
+            sys.stdout.write(result.stdout)
+            sys.stderr.write(result.stderr)
+            if expected is None:
+                assert result.returncode == 0, name
+                print('PASS: equal locator hashes still require exact canonical bytes', flush=True)
+            else:
+                assert result.returncode == 1 and 'FAIL: ' + expected in result.stderr, name
+                print('Mutation detected: ' + expected, flush=True)
+        return 0
+
+    if sys.argv[1:] == ['--graphics-epoch']:
+        result = run('graphics-epoch', original, args=('--graphics-epoch',))
+        results = [result]
+        if result.returncode == 0:
+            for variant in ('off', 'check'):
+                results.append(subprocess.run([str(out / 'graphics-epoch'), '--graphics-epoch', variant],
+                                              capture_output=True, text=True, timeout=30))
+        for result in results:
+            sys.stdout.write(result.stdout)
+            sys.stderr.write(result.stderr)
+        return int(any(result.returncode for result in results))
+
+    if sys.argv[1:] == ['--graphics-epoch-mutants']:
+        store = native/'direct/source_store.c'
+        for src, removed, replacement, expected in (
+            (original, 'nvn_plat_flag("nvk_prog_epoch_reval", 1)', 'nvn_plat_flag("nvk_prog_epoch_reval", 0)',
+             'unrelated source: expected 1 fast hit'),
+            (store, ' || e->seq != want->version', '',
+             'evicted and reinserted active source takes the slow path'),
+            (store, 'memcmp(e->content_sha, want->sha, sizeof want->sha)', '0',
+             'short key match cannot hide a full SHA mismatch'),
+        ):
+            contents = src.read_text()
+            assert contents.count(removed) == 1, removed
+            mutant = out / ('mutant-' + src.name)
+            mutant.write_text(contents.replace(removed, replacement))
+            result = run('graphics-epoch-mutant', mutant if src == original else original,
+                         extra_libs=[mutant if lib == src else lib for lib in libs], args=('--graphics-epoch',))
+            sys.stdout.write(result.stdout)
+            sys.stderr.write(result.stderr)
+            assert result.returncode == 1 and 'FAIL: ' + expected in result.stderr, expected
+            print('Mutation detected: ' + expected, flush=True)
+        return 0
+
     if sys.argv[1:] == ['--binding-index']:
         exe = out/'binding-index'
         tests = ROOT/'android/tests'
@@ -832,6 +926,9 @@ void main() {{
         return result.returncode
     if sys.argv[1:] == ['--withdraw']:
         text = original.read_text(encoding='utf-8')
+        legacy_gs = ('--gs-legacy-source-epoch',)
+        control = run('gs-legacy-source-epoch-control', original, args=legacy_gs)
+        assert control.returncode == 0, (control.stdout, control.stderr)
         changes = [
             # 出包预编库缺失 / 坏要说出来（--gs-libpack 单独进程；offline-shader-miss 修法）
             ('libpack-missing-silent', "                nvn_plat_log(NVN_PLAT_LOG_WARN, \"shader\", b);\n            }\n        }\n    }\n    return lp;",
@@ -840,7 +937,10 @@ void main() {{
             ('libpack-state-not-set', 'atomic_store(&g_lp_state, orc == S2A_LIBPACK_ROOT_BAD ? LP_ST_BAD : orc == S2A_LIBPACK_ROOT_STALE ? LP_ST_STALE : LP_ST_MISSING);', '(void)0;', 1, 'libpack tally says the library is missing', ('--gs-libpack',)),
             ('libpack-bad-as-missing', 'atomic_store(&g_lp_state, orc == S2A_LIBPACK_ROOT_BAD ? LP_ST_BAD : orc == S2A_LIBPACK_ROOT_STALE ? LP_ST_STALE : LP_ST_MISSING);', 'atomic_store(&g_lp_state, orc == S2A_LIBPACK_ROOT_STALE ? LP_ST_STALE : LP_ST_MISSING);', 1, 'broken container: tally says bad', ('--gs-libpack',)),
             ('libpack-stale-as-missing', 'orc == S2A_LIBPACK_ROOT_STALE ? LP_ST_STALE : LP_ST_MISSING', 'LP_ST_MISSING', 1, 'stale libpack: tally says old', ('--gs-libpack',)),
-            ('gs-source-epoch', 'MIX(s2a_source_epoch());\n    MIX(stages);', '(void)s2a_source_epoch();\n    MIX(stages);', 1, 'poisoned GS source cannot hit fast cache'),
+            ('gs-source-epoch', 'if (hit && reval) {', 'if (hit && reval && !(stages & 4u)) {',
+             1, 'poisoned GS source cannot hit fast cache'),
+            ('gs-legacy-source-epoch', 'MIX(prog_epoch_reval_on() ? 0 : s2a_source_epoch());', 'MIX(0);',
+             1, 'poisoned GS source cannot hit fast cache', legacy_gs),
             ('cs-query-proof-omitted', 'e->prog.sampler_unused[0][e->prog.nent[0]] = (uint8_t)s2a_spirv_sampler_unused(',
              'e->prog.sampler_unused[0][e->prog.nent[0]] = 0 && (uint8_t)s2a_spirv_sampler_unused(', 1,
              'production compute builder retains sampler use proof: query=1'),
@@ -914,9 +1014,10 @@ void main() {{
             # 图形 / 计算共用的快表（#1146）：桶数退回 512，「同一旧桶里的 5 个键共存」必须变红；收尾不释放表，「会话收尾释放」必须变红；
             # 存项时不分配（表永远建不起来），所有访问都落空，同一条必须变红。
             ('last-table-512', 'enum { LAST_BITS = 12,', 'enum { LAST_BITS = 9,', 1, 'coexist in the fast table'),
-            ('last-table-kept', 'free(g_last_tab); g_last_tab = NULL;', '(void)g_last_tab;', 1, 'released at session retirement'),
-            ('last-table-never-built', 'if (posix_memalign(&p, 64, sizeof *t)) return;',
-             'if (1 || posix_memalign(&p, 64, sizeof *t)) return;', 1, 'coexist in the fast table'),
+            ('last-table-kept', 'last_tab_free(g_last_tab); g_last_tab = NULL;',
+             '(void)g_last_tab;', 1, 'released at session retirement'),
+            ('last-table-never-built', 'if (posix_memalign(&p, 64, sizeof *t)) return 0;',
+             'if (1 || posix_memalign(&p, 64, sizeof *t)) return 0;', 1, 'coexist in the fast table'),
             # 结果合并（#1355）前台路径：每一道判据撤一次，对应的用例必须变红
             ('alias-fg-disabled', '    if (alias_on()) {\n        int a_adopted = 0;', '    if (0 && alias_on()) {\n        int a_adopted = 0;', 1,
              'same result -> same program object'),

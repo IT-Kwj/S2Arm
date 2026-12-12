@@ -199,6 +199,13 @@ void nvk_prog_warm_stat_build(int rc) { (void)rc; }
 void nvk_prog_warm_stat_draw_hit(void) {}
 void nvk_prog_warm_stat_draw_miss(void) {}
 void nvk_prog_warm_note(const struct nvk_prog_rec *rec) { (void)rec; }
+struct nvk_prog_canon_input *nvk_prog_warm_take_input(const uint8_t identity[32], struct nvk_prog_rec *rec) { (void)identity; (void)rec; return NULL; }
+int nvk_prog_warm_prove(struct nvk_prog_note_proof *proof, const struct nvk_prog_rec *rec, const uint8_t rep[32]) {
+    (void)proof; (void)rec; (void)rep; return 0;
+}
+int nvk_prog_warm_touch_proven(const struct nvk_prog_note_proof *proof, const struct nvk_prog_rec *rec, const uint8_t rep[32]) {
+    (void)proof; (void)rec; (void)rep; return 0;
+}
 int nvk_prog_warm_contains(const uint8_t identity[32]) { (void)identity; return 0; }
 
 // ---- 夹具 ----

@@ -86,6 +86,7 @@ static class Metal {
     static byte[] LibOf(Dictionary<string, byte[]> e) => e != null && e.TryGetValue("lib", out var l) ? l : null;
     static Dictionary<string, byte[]> GetLib(string key) => Store.Get(key);   // 引用键（Build.cs RefKey）本测不出现
     public static readonly ConcurrentDictionary<string, string> IosKeys = new();
+    public static readonly System.Runtime.CompilerServices.ConditionalWeakTable<byte[], string> LibKeyOf = new();   // 库字节 → 仓键（Build.cs Metal.LibKeyOf，iOS 侧只存仓用）：本测只记不读
     // 手机编译路数（MetalBackend.cs PhoneLanes）：本测走桌面路径，FixedLanes 恒 false，编译服务被杀的重试分支不进
     static readonly bool FixedLanes = false;
     static class PhoneLanes { public static bool IsServiceKilled(string m) => false; public static void Killed(string m) {} }

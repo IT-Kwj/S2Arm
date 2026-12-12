@@ -27,7 +27,7 @@ API_AVAILABLE(macos(26.0), ios(26.0))
     dispatch_semaphore_t slot_free[3];
     uint64_t last_seq, last_pair_seq, jobs;
     uint64_t made, shown_mid, declined, last_in_ns, made_win0;   // declined：按规则不补的帧（60 帧档 / 跑不满），原图直接上屏
-    int over_budget; uint64_t budget_skips, budget_flips; double gpu_ema;   // GPU 预算（dm_fi_budget_ok）：现在是否超预算不补 / 因此不补的帧数 / 进出预算的次数；gpu_ema：每次插值 GPU 的近期均值（ms，g_pq_mu）
+    int over_budget; uint64_t budget_skips, budget_flips; double gpu_ema; dm_fi_gate gate;   // gate：停补期间退避试恢复（dm_fi_gate_step）   // GPU 预算（dm_fi_budget_ok）：现在是否超预算不补 / 因此不补的帧数 / 进出预算的次数；gpu_ema：每次插值 GPU 的近期均值（ms，g_pq_mu）
     uint64_t unpaired, gpu_n, cuts; double gpu_sum, gpu_max; _Atomic uint64_t cut_seq;   // cuts / cut_seq：判成切镜头的次数 / 最近一次的帧号（完成回调里写；下一次插值据此重置历史）   // unpaired：上一帧没进输入图 / 没取到画布，这一帧只当下一帧的前一帧；gpu_*：插值那一槽（缩拷 + 运动矢量 + MetalFX + 画进画布）的 GPU 时间，完成回调里在 g_pq_mu 下累计（每 300 帧一行）
 }
 @end
@@ -459,9 +459,9 @@ static void fi_job(NvPresentFI *f, CAMetalLayer *layer, id<MTLTexture> src, fi_c
     } else fi_ticket_done(ticket);
     if (++f->jobs % 300 == 0) {
         pthread_mutex_lock(&g_pq_mu); uint64_t gn = f->gpu_n, cuts = f->cuts; double gsum = f->gpu_sum, gmax = f->gpu_max; f->gpu_n = 0; f->gpu_sum = f->gpu_max = 0; pthread_mutex_unlock(&g_pq_mu);
-        MLOG("present frame interpolation up to game frame %llu: interpolated %llu (scene cuts shown as the game frame %llu), not interpolated by the rule %llu (60 fps tier or frame late; of them over the GPU budget %llu, %llu switches), not paired %llu (previous frame not in the input or no drawable), shown %llu; "
+        MLOG("present frame interpolation up to game frame %llu: interpolated %llu (scene cuts shown as the game frame %llu), not interpolated by the rule %llu (60 fps tier or frame late; of them over the GPU budget %llu, %llu switches, %u retries), not paired %llu (previous frame not in the input or no drawable), shown %llu; "
              "GPU per interpolation (copy + motion + MetalFX + present, on the present queue) mean %.2f ms, max %.2f ms over %llu; on screen (system reported) interpolated %llu, game frames %llu",
-             (unsigned long long)f->jobs, (unsigned long long)f->made, (unsigned long long)cuts, (unsigned long long)f->declined, (unsigned long long)f->budget_skips, (unsigned long long)f->budget_flips, (unsigned long long)f->unpaired, (unsigned long long)f->shown_mid,
+             (unsigned long long)f->jobs, (unsigned long long)f->made, (unsigned long long)cuts, (unsigned long long)f->declined, (unsigned long long)f->budget_skips, (unsigned long long)f->budget_flips, f->gate.trials, (unsigned long long)f->unpaired, (unsigned long long)f->shown_mid,
              gn ? gsum / (double)gn : 0, gmax, (unsigned long long)gn, (unsigned long long)atomic_load(&g_fi_on_mid), (unsigned long long)atomic_load(&g_fi_on_real));
     }
     fi_inflight_add(-1);   // 两张画布都交完（或没取到）：显示链可以挂了
@@ -491,13 +491,15 @@ static int fi_frame(id<MTLTexture> src, const int crop[4], CAMetalLayer *layer, 
     if (dm_fi_tier(period)) {   // GPU 预算：游戏画面 + 一次插值装不进声明周期就不补（dm_fi_budget_ok）
         pthread_mutex_lock(&g_pq_mu); double fims = f->gpu_ema; pthread_mutex_unlock(&g_pq_mu);
         double gms = fi_game_gpu_ms();
-        int ok = dm_fi_budget_ok(!f->over_budget, period, gms / 1e3, fims / 1e3);
-        if (ok == f->over_budget) {
-            f->over_budget = !ok; f->budget_flips++;
-            if (f->budget_flips <= 8) MLOG("present frame interpolation: %s the GPU budget (game picture %.1f ms + interpolation %.1f ms vs period %.1f ms; out above %.0f%%, back below %.0f%%)%s",
-                                           ok ? "back within" : "paused, over", gms, fims, period * 1e3, FI_BUDGET_HI * 100, FI_BUDGET_LO * 100, f->budget_flips == 8 ? "; further switches only counted in the report" : "");
+        int trial = 0, was = f->gate.over;
+        int ok = dm_fi_gate_step(&f->gate, now / 1e9, period, gms / 1e3, fims / 1e3, &trial);
+        if (trial) { pthread_mutex_lock(&g_pq_mu); f->gpu_ema = 0; pthread_mutex_unlock(&g_pq_mu); }   // 试恢复：插值耗时均值从这几帧的新样本重算（不拿停补前冻住的旧值）
+        if (f->gate.over != was) {
+            f->over_budget = f->gate.over; f->budget_flips++;
+            if (f->budget_flips <= 8) MLOG("present frame interpolation: %s the GPU budget (game picture %.1f ms + interpolation %.1f ms vs period %.1f ms; out above %.0f%%, back below %.0f%%; retry every %.0f s while paused)%s",
+                                           f->gate.over ? "paused, over" : "back within", gms, fims, period * 1e3, FI_BUDGET_HI * 100, FI_BUDGET_LO * 100, f->gate.backoff, f->budget_flips == 8 ? "; further switches only counted in the report" : "");
         }
-        if (f->over_budget) { allow = 0; f->budget_skips++; }
+        if (!ok) { allow = 0; f->budget_skips++; }
     }
     uint64_t seq = f->n++; BOOL flip = present_ll() != 0;   // the presented window's origin (nvn_mtl.m g_present_ll)
     fi_crop cr = {0}; if (crop) { cr.has = 1; memcpy(cr.c, crop, sizeof cr.c); }

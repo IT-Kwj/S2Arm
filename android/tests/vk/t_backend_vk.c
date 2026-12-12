@@ -59,6 +59,7 @@ static int g_bcdec_prewarm_off;     // 1 = 本用例的后端不起 BC 解码预
 static int g_memo_dflt_seen = -1;   // 没设环境变量时后端传给 nvn_plat_flag("nvk_desc_memo", dflt) 的缺省值（C208 核它 = 1：缺省开）
 static int g_shown_timing_test;
 static int g_land_test_on = -1;
+static int g_gland_cached_flag = -1;
 void nvn_plat_safepoint(void) {}
 static int g_upscale_flag = -1;   // -1 = 后端缺省（关），>= 0 = 读成这个值
 static int g_compute_warm = -1;
@@ -86,13 +87,27 @@ static int g_pool_memo_flag = -1;   // 整池数组组备忘 nvk_pool_memo：-1 
 #ifdef S2A_RP_DEP_MODE_TEST
 static int rp_dep_requested = -1;
 #endif
+#ifdef S2A_PASS_OVERLAP_TEST
+static int pass_overlap_requested = -1;
+static int pass_overlap_dflt_seen = -1;
+#endif
 int nvn_plat_flag(const char *name, int dflt) {
 #ifdef S2A_RP_DEP_MODE_TEST
     if (!strcmp(name, "nvk_rp_dep_narrow") && rp_dep_requested >= 0) return rp_dep_requested;
 #endif
+#ifdef S2A_GPU_DESWIZZLE_TEST
+    if (!strcmp(name, "nvk_desw_min_kb")) return 0;
+#endif
+#ifdef S2A_PASS_OVERLAP_TEST
+    if (!strcmp(name, "nvk_pass_overlap")) {
+        pass_overlap_dflt_seen = dflt;
+        return pass_overlap_requested >= 0 ? pass_overlap_requested : dflt;
+    }
+#endif
     if (!strcmp(name, "nvk_land_readback") && g_land_test_on >= 0) return g_land_test_on;
     // land 用例按 DQ 调用计数核 begin/end/reset 是否交给录制线程；计数只在 GPUTIME 诊断位开着时累加（nvn_vk_dq.inc DQ_COUNT），这一局两档都开它，「DQ 关着记 0 条」才不是因为没计。
     if (!strcmp(name, "nvk_diag") && g_land_test_on >= 0) return NVN_DIAG_GPUTIME;
+    if (!strcmp(name, "nvk_gland_cached") && g_gland_cached_flag >= 0) return g_gland_cached_flag;
     if (!strcmp(name, "nvk_pool_memo") && g_pool_memo_flag >= 0) return g_pool_memo_flag;
     if (!strcmp(name, "nvk_pool_rec") && g_pool_rec_flag >= 0) return g_pool_rec_flag;
     if (!strcmp(name, "nvk_compute_warm")) return g_compute_warm < 0 ? dflt : g_compute_warm;
@@ -8287,16 +8302,34 @@ static void c80_front_face(const char *dir) {
 
 // C81：整数格式的贴图绑进采样槽。游戏的采样器是线性过滤也照绑（整数格式不能线性过滤：后端给它换最近点的那一个）。
 // 期望（手算）：2x2 的 R32UI 贴图存四个位模式（含浮点里是非数、次正规数的那两种），画到 2x2 的 R32UI 目标，逐像素读回来与存进去的位相同；校验层 0 条。
-static void c81_int_sampled(const char *dir) {
+static void c81_int_sampled(const char *dir, uint32_t fmt, uint64_t signal) {
     static const uint32_t bits[4] = {0x12345678u, 0xFFFFFFFFu, 0x00000123u, 0x7FC00001u};
     nvn_gpu_layout_ent ent; memset(&ent, 0, sizeof ent);
     ent.set = 0; ent.cls = NVN_GPU_RES_TEX_SAMP; ent.access = NVN_GPU_ACC_R; ent.binding = 0; ent.count = 1; ent.stages = 1u << NVN_GPU_SH_FS;
     nvn_gpu_layout fl; memset(&fl, 0, sizeof fl); fl.ent = &ent; fl.nent = 1;
     nvn_gpu_shader vs = NULL, fs = NULL; void *vm = NULL, *fm = NULL;
     if (!load_shader_pair(dir, "tri3.vert", "tex_u.frag", NULL, &fl, &vs, &fs, &vm, &fm)) { CHECK(0, "读不到 tex_u"); return; }
-    nvn_gpu_tex src = make_tex(2, 2, NVN_FORMAT_R32UI, NVN_GPU_TEX_SAMPLED);
+    // 同一组原始位也从打包 HDR / 普通 RGBA 上传图按 R32UI 读取。
+    const int raw = fmt != NVN_FORMAT_R32UI;
+    nvn_gpu_tex src = make_tex(2, 2, fmt, NVN_GPU_TEX_SAMPLED |
+        (raw ? NVN_GPU_TEX_VIEW_FMT | NVN_GPU_TEX_CPU_UPLOAD : 0));
     nvn_gpu_tex out = make_tex(2, 2, NVN_FORMAT_R32UI, NVN_GPU_TEX_RENDER | NVN_GPU_TEX_SAMPLED);
-    nvn_gpu_view sv = make_view(src), ov = make_view(out);
+    nvn_gpu_view sv = NULL, ov = make_view(out);
+    if (raw) {
+        const uint64_t before = nvn_vk_tex_view_fallbacks();
+        view_t vd = {0}; vd.set_format = 1; vd.format = NVN_FORMAT_R32UI;
+        nvn_gpu_err ve = {0};
+        nvn_gpu_rc vr = nvn_gpu_view_create(src, &vd, &sv, &ve);
+        CHECK(OK(vr) && sv, "C81 raw view fmt=%u: %s", fmt, ve.why);
+        int exact = nvn_vk_tex_view_fallbacks() == before;
+        CHECK(exact, "C81 fmt=%u: R32UI view fell back to a color format", fmt);
+        if (!exact || !sv) {   // 不把浮点视图交给 usampler2D
+            if (sv) nvn_gpu_view_release(sv);
+            nvn_gpu_view_release(ov); nvn_gpu_tex_release(src); nvn_gpu_tex_release(out);
+            nvn_gpu_shader_release(vs); nvn_gpu_shader_release(fs); free(vm); free(fm);
+            return;
+        }
+    } else sv = make_view(src);
     nvn_gpu_buf rb = make_buf(16, NVN_GPU_MEM_SHARED, NULL);
     nvn_gpu_buf vb = full_vb();
     nvn_gpu_err e; samp_par sp; memset(&sp, 0, sizeof sp);
@@ -8319,9 +8352,9 @@ static void c81_int_sampled(const char *dir) {
         nvn_gpu_set_pipe(c, pipe); nvn_gpu_set_dyn(c, &dyn); nvn_gpu_set_vbuf(c, 0, vb, 0); nvn_gpu_bind(c, NVN_GPU_SH_FS, &b, 1); nvn_gpu_draw(c, &da);
         nvn_gpu_pass_end(c);
         nvn_gpu_copy_tex_buf(c, out, 0, 0, NULL, rb, 0, 8, 16);
-        nvn_gpu_rc r = nvn_gpu_cmd_commit(c, 124, on_done, NULL, &e);
+        nvn_gpu_rc r = nvn_gpu_cmd_commit(c, signal, on_done, NULL, &e);
         CHECK(OK(r), "C81 commit：%d %s", r.code, e.why);
-        r = nvn_gpu_fence_wait(124, S2A_TEST_FENCE_NS, &e);
+        r = nvn_gpu_fence_wait(signal, S2A_TEST_FENCE_NS, &e);
         CHECK(OK(r), "C81 wait：%d %s", r.code, e.why);
         uint32_t got[4]; memcpy(got, buf_cpu(rb), 16);
         CHECK(!memcmp(got, bits, 16), "C81 整数贴图读回的位：%#x %#x %#x %#x（期望 %#x %#x %#x %#x）", got[0], got[1], got[2], got[3], bits[0], bits[1], bits[2], bits[3]);
@@ -12561,6 +12594,53 @@ static void test_land_direct(const char *dir, int explicit_off) {
     nvn_gpu_vk_test_land_gate(NULL);
     g_land_test_on = -1;
 }
+
+extern nvn_gpu_rc nvn_gpu_buf_create_readback(uint64_t bytes, nvn_gpu_buf *out, nvn_gpu_err *err);
+extern int nvn_gpu_buf_invalidate_cpu(nvn_gpu_buf b, uint64_t offset, uint64_t bytes);
+
+static void test_tex_readback_buf(int cached_flag) {
+    memset(&g_desc, 0, sizeof g_desc);
+    g_desc.host_device = &g_dev;
+    g_desc.app_label = cached_flag ? "tex-readback-cached" : "tex-readback-uncached";
+    g_gland_cached_flag = cached_flag;
+    if (!open_backend()) {
+        g_gland_cached_flag = -1;
+        return;
+    }
+    nvn_gpu_err err = {0};
+    nvn_gpu_tex_desc td = {0};
+    td.d.target = NVN_TEXTURE_TARGET_2D;
+    td.d.format = NVN_FORMAT_RG8;
+    td.d.width = 64;
+    td.d.height = 64;
+    td.d.depth = 1;
+    td.d.levels = 1;
+    td.d.samples = 1;
+    td.usage = NVN_GPU_TEX_SAMPLED | NVN_GPU_TEX_RENDER;
+    nvn_gpu_tex tex = NULL;
+    nvn_gpu_buf rb = NULL;
+    const uint64_t bytes = 64ull * 64ull * 2ull;
+    CHECK(OK(nvn_gpu_tex_create(&td, &tex, &err)) && tex, "tex-rb: tex_create %s", err.why);
+    CHECK(OK(nvn_gpu_buf_create_readback(bytes, &rb, &err)) && rb, "tex-rb: buf_create_readback %s", err.why);
+    if (tex && rb) {
+        uint8_t src[64 * 64 * 2];
+        for (size_t i = 0; i < sizeof src; i++) src[i] = (uint8_t)((i * 37u + 11u + (unsigned)cached_flag) & 0xFFu);
+        NVNcopyRegion reg = {0, 0, 0, 64, 64, 1};
+        nvn_gpu_cmd c = begin_cmd();
+        nvn_gpu_tex_upload(c, tex, 0, 0, &reg, src, 128, bytes);
+        nvn_gpu_copy_tex_buf(c, tex, 0, 0, &reg, rb, 0, 128, bytes);
+        CHECK(OK(nvn_gpu_cmd_commit(c, 1, on_done, NULL, &err)), "tex-rb: commit %s", err.why);
+        CHECK(OK(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &err)), "tex-rb: fence_wait %s", err.why);
+        CHECK(nvn_gpu_buf_invalidate_cpu(rb, 0, bytes) == 1, "tex-rb: invalidate failed");
+        const uint8_t *got = nvn_gpu_buf_cpu(rb);
+        CHECK(got && !memcmp(got, src, sizeof src), "tex-rb: readback pixel mismatch (cached=%d)", cached_flag);
+        CHECK(nvn_gpu_buf_invalidate_cpu(NULL, 0, bytes) == 0, "tex-rb: NULL invalidate must return 0");
+    }
+    if (rb) nvn_gpu_buf_release(rb, NULL, NULL);
+    if (tex) nvn_gpu_tex_release(tex);
+    CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "tex-rb: close %s", err.why);
+    g_gland_cached_flag = -1;
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -12669,6 +12749,8 @@ int main(int argc, char **argv) {
         test_land_readback(1);
         test_land_direct(argv[1], 0);
         test_land_direct(argv[1], 1);
+        test_tex_readback_buf(1);
+        test_tex_readback_buf(0);
         printf("LAND_READBACK valid and invalidated paths: failures=%d\n", g_fail);
         s2a_vk_device_destroy(&g_dev, 1);
         return g_fail ? 1 : 0;
@@ -13021,6 +13103,10 @@ int main(int argc, char **argv) {
     nvn_gpu_err e6;
     CHECK(OK(nvn_gpu_close(5000000000ull, &e6)), "t22 close：%d %s", e6.rc.code, e6.why);
     if (!open_backend()) return 1;
+    c81_int_sampled(argv[1], NVN_FORMAT_RGB9E5F, 1);
+    c81_int_sampled(argv[1], NVN_FORMAT_RGBA8, 2);
+    CHECK(OK(nvn_gpu_close(5000000000ull, &e6)), "C81 raw close：%s", e6.why);
+    if (!open_backend()) return 1;
     t30_rgb8_sampled(argv[1]);
     t28_rgb8_upload();
     nvn_gpu_err e7;
@@ -13189,7 +13275,7 @@ int main(int argc, char **argv) {
     c77_null_color_slot(argv[1]);
     c79_masked_clear(argv[1]);
     c80_front_face(argv[1]);
-    c81_int_sampled(argv[1]);
+    c81_int_sampled(argv[1], NVN_FORMAT_R32UI, 124);
     c82_occlusion(argv[1]);
     c83_blit();
     c84_validation_classes(); c84b_bc_block_copy();

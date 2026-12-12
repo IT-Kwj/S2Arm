@@ -509,6 +509,7 @@
 文件	graphics/tools/direct/dsh/Tensor.cs
 文件	graphics/tools/direct/dsh/Vin.cs
 目录	graphics/tools/direct/dsh/batch
+文件	graphics/tools/direct/dsh/batch/Admit.cs
 文件	graphics/tools/direct/dsh/batch/Build.cs
 文件	graphics/tools/direct/dsh/batch/BuildXlate.cs
 文件	graphics/tools/direct/dsh/batch/C1Cb.cs

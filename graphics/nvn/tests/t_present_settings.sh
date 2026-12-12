@@ -3,6 +3,8 @@
 # M3/M4 x four AA modes x three filters (MetalFX: 10-30, spatial upscale on the present). No game files or host/render substitutes.
 # PRESENT_WIDEN_LIB may select a prepared production Widen library.
 set -euo pipefail
+# 上屏类测试不抢前台（12-12）：生产前端不激活本 App，焦点事件在测试进程内投递（graphics/nvn/tests/test_window_top.h）；手调时可设 0 退回旧行为
+export S2A_FRONT_NO_ACTIVATE=${S2A_FRONT_NO_ACTIVATE:-1}
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 cd "$root"
 source "$root/tools/toolchain.sh"

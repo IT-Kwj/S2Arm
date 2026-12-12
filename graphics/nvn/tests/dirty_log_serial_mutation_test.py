@@ -17,6 +17,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / 'tools'))
+import cc_cache  # noqa: E402  同一局各变异测试共享不变源的目标文件（tools/cc_cache.py，S2A_CC_CACHE_DIR）
 OUT = ROOT / 'build/dirty-log-serial-mutations'
 OUT.mkdir(parents=True, exist_ok=True)
 CC = os.environ.get('CC', 'cc')
@@ -55,7 +57,7 @@ def build_run(name, dirty_src, strict=True):
     src.write_text(dirty_src, encoding='utf-8')
     exe = d / 't'
     flags = FLAGS if strict else [*FLAGS, '-w']
-    subprocess.run([CC, *flags, '-o', str(exe), str(ROOT / TEST), str(src), '-lpthread'], check=True, cwd=ROOT)
+    cc_cache.run([CC, *flags, '-o', str(exe), str(ROOT / TEST), str(src), '-lpthread'], check=True, cwd=ROOT)
     return subprocess.run([str(exe)], capture_output=True, text=True, cwd=ROOT, timeout=120)
 
 

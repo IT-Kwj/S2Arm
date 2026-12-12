@@ -273,7 +273,7 @@ int main(int argc,char **argv) { @autoreleasepool {
     setenv("DM_MSL_DIR",argv[1],1); setenv("S2A_WIDEN_DIRECT",wide?"1":"0",1);
     if(wide) { setenv("S2A_SCREEN_W","2346",1); setenv("S2A_SCREEN_H","1080",1); setenv("S2A_WIDEN_VERIFIED","1",1); setenv("S2A_WIDEN_FULL","1",1); }
     setenv("DM_NVN_SHMAP",[[@(argv[1]) stringByAppendingPathComponent:@"shader_map.tsv"] fileSystemRepresentation],1);
-    setenv("DM_NVN_FIRST_SKIP","0",1); setenv("DM_PSO_MANIFEST","off",1); setenv("DM_PSO_ARCHIVE","0",1);
+    setenv("DM_PSO_MANIFEST","off",1); setenv("DM_PSO_ARCHIVE","0",1);
     NSData *json=[NSData dataWithContentsOfFile:[@(argv[1]) stringByAppendingPathComponent:@"manifest.json"]]; REQUIRE(json);
     NSDictionary *manifest=[NSJSONSerialization JSONObjectWithData:json options:0 error:nil]; REQUIRE([manifest[@"chain"] isEqual:@DMSH_CHAIN]);
     assets=manifest[@"assets"]; REQUIRE(assets); setup(); shmap_load();

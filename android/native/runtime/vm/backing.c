@@ -1,5 +1,4 @@
-// Android 背板核心：单一 memfd、pgoff 等于 guest 地址、按宿主页打洞。
-// 本文件没有生产调用方（P1）；调用方负责把任何非 0 返回当终止条件。
+// Android 背板：默认 memfd，可选私有无名文件。pgoff 等于 guest 地址、按宿主页打洞。
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -16,6 +15,8 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <stdio.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -213,7 +214,7 @@ static int backing_native_prot(uint32_t prot, int *out) {
     return 0;
 }
 
-// open 自检：同一 memfd 上映射、写入、打洞、读回零。任何一步失败都回 errno，
+// open 自检：同一背板上映射、写入、打洞、读回零。任何一步失败都回 errno，
 // 不退回共享匿名映射。
 static int backing_selfcheck_locked(void) {
     uint64_t page;
@@ -228,6 +229,48 @@ static int backing_selfcheck_locked(void) {
     error = backing_punch_locked(0, (size_t)page, &deferred);
     if (!error && (deferred || probe[0] != 0 || probe[page - 1] != 0)) error = EIO;
     if (munmap(probe, (size_t)page)) { if (!error) error = errno; }
+    return error;
+}
+
+// bridge.cpp 提供应用私有 files 目录。独立 VM 工具不链接外壳，保持默认路径。
+extern const char *s2a_android_gpu_driver_files_dir(void) __attribute__((weak));
+
+// 仅启动时选一次。共用同一个 fd，避免不同别名落到不同的页。
+// O_TMPFILE 没有可见的文件名，进程被杀时最后一个引用释放后由内核回收。
+static int backing_disk_fd(void) {
+    if (!s2a_android_gpu_driver_files_dir) return -1;
+    const char *dir = s2a_android_gpu_driver_files_dir();
+    if (!dir || *dir != '/') return -1;
+    int root = open(dir, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    if (root < 0) return -1;
+    struct stat marker;
+    int fd = -1;
+    if (!fstatat(root, "guest-disk.enabled", &marker, AT_SYMLINK_NOFOLLOW) &&
+        S_ISREG(marker.st_mode)) {
+        // mmap 的实际写入晚于稀疏文件扩展。留出空间余量，避免在已接近满盘时启用。
+        struct statvfs fs;
+        if (!fstatvfs(root, &fs) && (uint64_t)fs.f_bavail * fs.f_frsize >= (24ull << 30))
+            fd = openat(root, ".", O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+        if (fd < 0) fprintf(stderr, "s2a: guest disk unavailable, using memfd\n");
+    }
+    close(root);
+    return fd;
+}
+
+// 候选背板必须先通过稀疏扩展、共享写和打洞读零；失败时不留下可用的半初始化状态。
+static int backing_install_locked(int fd, uint64_t rounded) {
+    int error;
+    if (ftruncate(fd, (off_t)rounded)) {
+        error = errno;
+    } else {
+        g_bk_fd = fd;
+        g_bk_limit = rounded;
+        error = backing_selfcheck_locked();
+        if (!error) return 0;
+        g_bk_fd = -1;
+        g_bk_limit = 0;
+    }
+    close(fd);
     return error;
 }
 
@@ -246,28 +289,19 @@ int plat_backing_open(uint64_t limit) {
         pthread_mutex_unlock(&g_bk_mu);
         return error;
     }
+    int disk = backing_disk_fd();
+    if (disk >= 0) {
+        error = backing_install_locked(disk, rounded);
+        if (!error) {
+            pthread_mutex_unlock(&g_bk_mu);
+            return 0;
+        }
+        fprintf(stderr, "s2a: guest disk selfcheck errno=%d, using memfd\n", error);
+    }
     int fd = (int)syscall(SYS_memfd_create, "s2a-guest", MFD_CLOEXEC | MFD_NOEXEC_SEAL);
     if (fd < 0 && errno == EINVAL)
         fd = (int)syscall(SYS_memfd_create, "s2a-guest", MFD_CLOEXEC);
-    if (fd < 0) {
-        error = errno;
-        pthread_mutex_unlock(&g_bk_mu);
-        return error;
-    }
-    if (ftruncate(fd, (off_t)rounded)) {
-        error = errno;
-        close(fd);
-        pthread_mutex_unlock(&g_bk_mu);
-        return error;
-    }
-    g_bk_fd = fd;
-    g_bk_limit = rounded;
-    error = backing_selfcheck_locked();
-    if (error) {
-        close(fd);
-        g_bk_fd = -1;
-        g_bk_limit = 0;
-    }
+    error = fd < 0 ? errno : backing_install_locked(fd, rounded);
     pthread_mutex_unlock(&g_bk_mu);
     return error;
 }

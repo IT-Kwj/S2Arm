@@ -49,7 +49,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from cs_pipelines import container, lib_functions, single_fn_lib, tt_command, tt_suffix, run_tt, clone, sdk_tool, WIN, win_tool   # 同一套库读法与 metal-tt 调法
+from cs_pipelines import container, lib_functions, single_fn_lib, tt_command, tt_suffix, run_tt, clone, sdk_tool, WIN, win_tool, TOOL_STOP, TOOL_WHY   # 同一套库读法与 metal-tt 调法
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'tools'))
 from pool_workers import cores   # 核数 / 进程池路数唯一来源（tools/pool_workers.py，#1332）
@@ -367,7 +367,9 @@ def main():
         if isinstance(r, tuple): fail.append(job[:2] + r)
         else: stat[r] += 1
     ok = len(jobs) - len(fail)
-    for v, f, rc, who, why in fail[:8]:
+    if TOOL_STOP.is_set():   # 工具级（cs_pipelines.TOOL_LEVEL）：只报一句，不逐对列
+        print(f'【黄】拉取基础管线这一步停了：这台的 Metal 工具出不了这个目标（{TOOL_WHY[0] if TOOL_WHY else "?"}），其余对没再试', file=sys.stderr)
+    for v, f, rc, who, why in ([] if TOOL_STOP.is_set() else fail[:8]):
         print(f'【黄】拉取基础管线 {v} × {f} 没编成（{who}，退出 {rc}）：{why}', file=sys.stderr)
     how = '逐对 lzfse 压缩' if pack else '原样不压'
     pair_bytes = sum(path(job).stat().st_size for job in jobs if path(job).is_file())
