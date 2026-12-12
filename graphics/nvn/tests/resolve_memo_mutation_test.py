@@ -70,7 +70,7 @@ def run(name, target, code, extra=None, strict=False):
 
 ALIAS_COND = 'return e->gen == gen && e->pub == pub && addr >= e->lo && addr < e->hi && len <= e->hi - addr;'
 BOUNDS_MAX = '    __atomic_store_n(&g_alias_max, alias_count ? aliases[alias_count - 1].hi : 0, __ATOMIC_RELAXED);'
-SERIAL_COND = 'if (e->gen == gen && e->serial == serial) { g_serial_memo.hits++; return e->x; }'
+SERIAL_COND = 'if (e->gen == gen && e->serial == serial) { tl->serial_memo.hits++; return e->x; }'
 
 MUTANTS = [
     ('别名备忘忽略发布副本', BUF,
@@ -86,7 +86,7 @@ MUTANTS = [
      '    if (seq & 1) return 0;', '',
      'g_memo_envelope_result == phys + 0x8010'),
     ('序号备忘忽略 g_ser_gen', RES,
-     SERIAL_COND, 'if (e->serial == serial) { g_serial_memo.hits++; return e->x; }',
+     SERIAL_COND, 'if (e->serial == serial) { tl->serial_memo.hits++; return e->x; }',
      'rp_serial_test_resolve(t.serial) == NULL'),
 ]
 
