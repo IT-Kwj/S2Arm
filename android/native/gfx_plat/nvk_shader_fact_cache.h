@@ -159,8 +159,13 @@ static int fact_cache_mask(const uint8_t *bytes, size_t len, const struct rp_pro
     memset(mask, 0, 4 * sizeof *mask);
     if (probes) { probes->n = 0; probes->on = 0; probes->p = NULL; }
     if (s2a_jv_obj_find(doc, "content", &content) || s2a_jv_obj_find(content, "contract", &v) ||
-        s2a_jv_str(v, text, sizeof text) || strcmp(text, "s2a-direct-program-content-v1") ||
+        s2a_jv_str(v, text, sizeof text) ||
+        (strcmp(text, "s2a-direct-program-content-v1") && strcmp(text, "s2a-direct-program-content-v2")) ||
         s2a_jv_obj_find(content, "dependencies", &deps) || !s2a_jv_is_array(deps)) return 0;
+    /* v2 内容契约（分离采样器 / 常量采样器 / 整池绑定的程序，DirectShaderCompiler 按绑定新字段写 v2）只走探查键：
+     * 多出的字段都是编译期从结果定的绑定，探查集合覆盖了结果依赖的全部贴图事实；位置掩码那条老路照旧只认 v1（12-12：
+     * 真机分离表程序全是 v2，原先在这里整份拒收，探查记录一条都数不到）。 */
+    const int contract_v2 = !strcmp(text, "s2a-direct-program-content-v2");
     /* 位置掩码这条路（没有探查记录的结果）的额外条件记在 pos_ok，探查键不看它：探查集合本身就是全部依赖。 */
     int pos_ok = 1;
     /* Reflected resource use is included even if a future translator elides a
@@ -251,6 +256,7 @@ static int fact_cache_mask(const uint8_t *bytes, size_t len, const struct rp_pro
             if (keep) { memcpy(keep, t_fp_pb, npb * sizeof *keep); probes->p = keep; probes->n = (uint16_t)npb; probes->on = 1; return 1; }
         }
     }
+    if (contract_v2) { return 0; }   /* v2 没走上探查键：位置掩码不认 v2 */
     return pos_ok;
 }
 

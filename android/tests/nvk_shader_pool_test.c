@@ -70,6 +70,7 @@ static int fake_gs_fact_deps;
 // 与 fake_gs_fact_deps 一起用：结果的依赖清单末尾再多一条（真编译器的形状）：1 = 请求开关 requiresLinkedVaryingInterface；
 //   2 = 句柄 72 的查询、来源 unbound（没有这条事实）；3 = 句柄 72 的查询、来源 texture-fact:fs:72:-1（找到了）；4 = 不认得的 request:* 来源
 static int fake_gs_dep_extra;
+static int fake_gs_v2;   // 1 = 结果写成 v2 内容契约（见 GS 结果夹具）
 static const char *probe_many_deps(void) {   // dep_extra=7 的依赖尾巴（见结果夹具）
     static char b[16384]; size_t n = 0;
     n += (size_t)snprintf(b + n, sizeof b - n, "%s", ",{\"source\":\"request:requiresLinkedVaryingInterface\",\"method\":\"QueryHostRequiresLinkedVaryingInterface\",\"value\":\"true\"}"
@@ -351,6 +352,10 @@ static int32_t fake_compile(uint64_t session, uint64_t gen, s2a_direct_bytes req
         const char *fs = fake_gs_result_mode == 4 ? "" : ",{\"stage\":\"fs\",\"spirv\":\"AwIjBwABAwAAAAAAAQAAAAAAAAA=\"}";
         int n = snprintf(result, sizeof result, "{\"schema\":\"s2a-direct-program-v1\",\"content\":{\"stages\":[{\"stage\":\"vs\",\"spirv\":\"AwIjBwABAwAAAAAAAQAAAAAAAAA=\"}%s%s],\"bindings\":[]%s}%s}", fs, extra, deps, link_map);
         CHECK(n > 0 && (size_t)n < sizeof result, "GS result fixture fits");
+        if (fake_gs_v2) {   // v2 内容契约（分离采样器 / 整池绑定的程序真编译器按 v2 写）：schema 与 contract 原地改成 v2（同长度）
+            for (char *q = result; (q = strstr(q, "s2a-direct-program-v1")) != NULL; q++) q[20] = '2';
+            for (char *q = result; (q = strstr(q, "s2a-direct-program-content-v1")) != NULL; q++) q[28] = '2';
+        }
         s2a_direct_bytes payload = {(const uint8_t *)result, (uint64_t)n};
         return emit(sink, payload);
     }
@@ -1435,6 +1440,18 @@ static void graphics_fact_probe_test(void) {
     bind_separate(1, 2, 1, 77);   // 字 94 现在有事实了
     CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 2, "fact probe: a probed-absent word that appears forces a recompile (calls=%d)", compiler_calls);
     fact_wide_end();
+    // 2a) v2 内容契约（真机分离表程序都是 v2）：带探查记录就走探查键复用；没有探查记录（老结果）不复用
+    fact_wide_begin(1, 5, 976); fake_gs_v2 = 1;
+    bind_separate(1, 0, 1, 77); bind_separate(1, 1, 1, 77);
+    CHECK(!rp_shader_resolve(&q, &p) && p && compiler_calls == 1, "fact probe v2: v2 program with probes compiles (calls=%d)", compiler_calls);
+    bind_separate(1, 1, 1, 78);
+    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 1, "fact probe v2: a v2 program with probes reuses for an unprobed word (calls=%d)", compiler_calls);
+    fake_gs_v2 = 0; fact_wide_end();
+    fact_wide_begin(1, 1, 977); fake_gs_v2 = 1;   // 无探查记录的 v2：位置掩码不认 v2
+    CHECK(!rp_shader_resolve(&q, &p) && p && compiler_calls == 1, "fact probe v2: v2 program without probes compiles (calls=%d)", compiler_calls);
+    rp_S.tex[0][2] = 77;
+    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 2, "fact probe v2: a v2 program without probes keeps the exact identity path (calls=%d)", compiler_calls);
+    fake_gs_v2 = 0; fact_wide_end();
     // 2b) 探查记录多（超过旧容量 64）且带打包 cbuf 的探查：照样走探查键，没查过的分离表字换贴图复用
     fact_wide_begin(1, 7, 973);
     bind_separate(1, 0, 1, 77); bind_separate(1, 1, 1, 77);

@@ -1145,6 +1145,11 @@ void main() {{
              'const unsigned long long k = 99;', 'fact probe hard cap: the tally counts the over-cap program'),
             ('probe-hard-ignored', 'header', 'if (npb < g_fact_probe_hard && fact_grow(', 'if (npb < FACT_PROBE_HARD && fact_grow(',
              'fact probe hard cap: an over-cap program is not reused'),
+            # v2 内容契约被整份拒收（12-12 前的行为）→ 带探查记录的 v2 程序不复用，必红；位置掩码收 v2 → 无探查的 v2 被复用，必红
+            ('probe-v2-rejected', 'header', '(strcmp(text, "s2a-direct-program-content-v1") && strcmp(text, "s2a-direct-program-content-v2"))',
+             'strcmp(text, "s2a-direct-program-content-v1")', 'fact probe v2: a v2 program with probes reuses for an unprobed word'),
+            ('pos-accepts-v2', 'header', '    if (contract_v2) {', '    if (0 && contract_v2) {',
+             'fact probe v2: a v2 program without probes keeps the exact identity path'),
             ('probe-miss-dropped', 'header', 'if (npb < g_fact_probe_hard && fact_grow((void **)&t_fp_pb, &t_fp_pb_cap, npb + 1, sizeof *t_fp_pb)) t_fp_pb[npb++] =', 'if (cb == 2 && handle == 94) {} else if (npb < g_fact_probe_hard && fact_grow((void **)&t_fp_pb, &t_fp_pb_cap, npb + 1, sizeof *t_fp_pb)) t_fp_pb[npb++] =',
              'fact probe: a probed-absent word that appears forces a recompile'),
             # 计数与读数
