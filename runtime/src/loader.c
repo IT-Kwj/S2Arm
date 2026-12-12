@@ -653,7 +653,6 @@ static void relocate(module_t *m) {
                     if (nforeign <= 4) snprintf(foreign + strlen(foreign), sizeof foreign - strlen(foreign), "%s%s", nforeign > 1 ? " " : "", nm);
                 }
             } else {
-                s2a_alias_import_note(m->name, nm);   // 带远端内存的新一代 sdk：别名区不收小（svc_mem.c，#1441 第四条）；游戏代码跑之前、第一次问 GetInfo 3 之前（放在 #if 之前：夹进 else 与下一句之间会让 else 只管它、直连 LookupSymbol 跳板被覆盖）
 #if defined(__aarch64__)
                 if (!strcmp(nm, RO_LOOKUP_SYMBOL) && s2a_gfx_mode() == S2A_GFX_DIRECT) v = ro_lookup_bind(m->name);   // 按名查符号：直连先问图形层（上面的跳板）
                 else
