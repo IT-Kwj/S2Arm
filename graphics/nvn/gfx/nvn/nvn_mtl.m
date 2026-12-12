@@ -14739,13 +14739,17 @@ static int warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
     }
     atomic_store(&g_warm_front, 0);
     {   // 首帧前全部做完：跳过的拉取基础查询整张清单转后台补（同放行后 warm_bg_worker 的第一遍；混合管线关着时 warm_task_prefetch 直接返回）
+        //   补查工人收工后才收尾（warm_finish → sh_release_unused 放库）：原先派完就返回 1、调用方当场 warm_finish，工人刚确认拉取入口在（pull_fn），
+        //   另一条线程就把 pfn / pull_lib 清成 nil，工人拿 nil 拼 Metal 4 描述，系统转换时中止「vertexFunction must not be nil」（12-12 手机出包首开局 177/177 命中、首帧前做完必中，丝之歌）
         const char *e = getenv("DM_PSO_BG_THREADS"); int bw = e && atoi(e) > 0 ? atoi(e) : 2; __block _Atomic long pn = 0;
-        for (int w = 0; w < bw; w++) dispatch_async(dispatch_get_global_queue(WARM_BG_QOS, 0), ^{
+        dispatch_group_t pg = dispatch_group_create();
+        for (int w = 0; w < bw; w++) dispatch_group_async(pg, dispatch_get_global_queue(WARM_BG_QOS, 0), ^{
             for (;;) { warm_yield(); if (dm_gfx_session_stopping()) break; long q = atomic_fetch_add(&pn, 1); if (q >= n) break; WARM_PRE_R(tasks[(NSUInteger)q]); } });
+        dispatch_group_notify(pg, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ warm_finish(); });
     }
     MLOG("pipeline prepare: %ld lines (%llu shaders, %llu render pipelines, %llu compute pipelines) in %.2f s on %d workers before the first frame (the first frame waited %.0f ms)%s",
          lines, (unsigned long long)g_warm_shaders, (unsigned long long)g_warm_rps, (unsigned long long)g_warm_cps, (bp_now() - t0) / 1e9, workers, (bp_now() - t0) / 1e6, shown ? ", a long wait" : "");
-    return 1;
+    return 0;   // 收尾交给上面补查工人组的 notify（不能当场 warm_finish：工人还在读着色器的拉取入口）
 }
 // The prewarm lists: DM_PSO_MANIFEST (off = none), else the package's seed beside the shader map and this device's user list, each when it exists. nil = none. say: log why
 //   The cloud seed (pso_cloud.tsv) is not a prewarm list: it is the on-demand table (cloud_od_load, nvn_warm.h warm_od)
