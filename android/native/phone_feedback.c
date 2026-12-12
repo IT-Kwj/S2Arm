@@ -37,6 +37,9 @@ static _Atomic uint64_t g_session = S2A_PHONE_SESSION_BASE + 1;   // 手机马�
 // 外接手柄（PadFeedback.java 报）：能不能震（有马达且「手柄震动」开）、有没有马达（与设置无关；没马达时手机马达回落）、
 //   六轴坐标系（S2A_ANDROID_PAD_FRAME_*，NONE = 不给六轴）
 static _Atomic int g_pad_rumble, g_pad_motor, g_pad_frame;
+// 震动强度档位（同 iOS S2ARumbleLevel，0..5，缺省 2「标准」= 倍率 1）：Java 经 NativeBridge.setRumbleLevel 设，反馈线程每次下发前读，
+//   手机马达和手柄马达同一档（同 iOS g_rumble_gain 管全部出口）。存在哪、谁来设由 Java 那一层定
+static _Atomic int g_rumble_level = S2A_ANDROID_RUMBLE_LEVEL_DEFAULT;
 static _Atomic uint64_t g_pad_session = S2A_PAD_SESSION_BASE + 1;   // 手柄马达这一代：换手柄、改设置、退后台换号
 
 // ---------- 六轴 ----------
@@ -267,14 +270,15 @@ static void rumble_apply(const s2a_pad_vibration v[2], int kind) {
         else if (s2a_android_rumble_step(&g_rumble, 0, now) == 0) java_vibrate(0);
         g_applied_target = target;
     }
+    float gain = s2a_android_rumble_gain(atomic_load(&g_rumble_level));
     if (target) {
-        int send = s2a_android_rumble_step(&g_pad_rumble_state, s2a_android_pad_rumble_key(v), now);
+        int send = s2a_android_rumble_step(&g_pad_rumble_state, s2a_android_pad_rumble_key(v, gain), now);
         if (send < 0) return;
         java_pad_vibrate(send);
         static int said; if (send > 0 && !said++) LOGI("手柄震动：首次 左 %d/255、右 %d/255", send >> 8, send & 255);
         return;
     }
-    int send = s2a_android_rumble_step(&g_rumble, s2a_android_rumble_level(v), now);
+    int send = s2a_android_rumble_step(&g_rumble, s2a_android_rumble_level(v, gain), now);
     if (send < 0) return;
     java_vibrate(send);
     static int said; if (send > 0 && !said++) LOGI("手机震动：首次 振幅 %d/255", send);
@@ -391,6 +395,15 @@ Java_org_s2arm_android_NativeBridge_setDisplayRotation(JNIEnv *env, jclass bridg
     (void)env; (void)bridge;
     int was = atomic_exchange(&g_rotation, rotation & 3);
     if (was != (rotation & 3)) LOGI("手机六轴：屏幕方向 ROTATION_%d", (rotation & 3) * 90);
+}
+
+// 震动强度档位（同 iOS S2ARumbleLevel）：0..5，超范围截到两头。下一次下发起生效：正在震时振幅变了，节流后就按新档重发
+JNIEXPORT void JNICALL
+Java_org_s2arm_android_NativeBridge_setRumbleLevel(JNIEnv *env, jclass bridge, jint level) {
+    (void)env; (void)bridge;
+    int lv = level < 0 ? 0 : level >= S2A_ANDROID_RUMBLE_LEVELS ? S2A_ANDROID_RUMBLE_LEVELS - 1 : (int)level;
+    int was = atomic_exchange(&g_rumble_level, lv);
+    if (was != lv) LOGI("震动强度：档位 %d（倍率 %.2f）", lv, (double)s2a_android_rumble_gain(lv));
 }
 
 // PadFeedback.publish（主线程）：玩家 1 的手柄能不能震、六轴坐标系（S2A_ANDROID_PAD_FRAME_*，厂商号由 Java 换）。

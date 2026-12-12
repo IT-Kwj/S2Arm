@@ -22,18 +22,41 @@ static inline void s2a_android_accel_to_coremotion(const float a[3], double out[
     for (int i = 0; i < 3; i++) out[i] = -(double)a[i] / S2A_ANDROID_STANDARD_GRAVITY;
 }
 
-// 一次左右合成的震动 → 安卓 VibrationEffect 振幅（1..255；0 = 停）。同 iOS hp_apply：四路振幅取最大，≤ 0.01 当停。
-//   频率在安卓上没有通用的控制口（Vibrator 频率档 API 34 起才有、多数机型不给），只按振幅震。
-static inline int s2a_android_rumble_level(const s2a_pad_vibration v[2]) {
+// 震动强度档位（同 iOS S2ARumbleLevel，0..5，缺省 2「标准」）→ 振幅倍率。倍率逐档同共用定义表
+//   launchers/shared/game_settings.v1.json rumbleLevel.scale 与 ios/controller.m s2a_rumble_apply_settings 的 gains（单测逐档核这两处）；
+//   超范围按 iOS 截到 0 / 5。标准档倍率正好 1：没调过档位时振幅与原来逐个相同
+enum { S2A_ANDROID_RUMBLE_LEVELS = 6, S2A_ANDROID_RUMBLE_LEVEL_DEFAULT = 2 };
+static inline float s2a_android_rumble_gain(int level) {
+    static const float gains[S2A_ANDROID_RUMBLE_LEVELS] = {0.35f, 0.7f, 1, 1.4f, 1.8f, 5};
+    return gains[level < 0 ? 0 : level >= S2A_ANDROID_RUMBLE_LEVELS ? S2A_ANDROID_RUMBLE_LEVELS - 1 : level];
+}
+
+// 一路振幅乘档位倍率（同 iOS rumble_scaled 不过体感曲线那一支：先截到 0..1，乘倍率，再封顶 1）；NaN / 负数当 0。
+//   iOS 在提交时就乘（ios/controller.m 交给马达信箱之前），之后 hp_apply 才看 ≤ 0.01 当停；这里同样先乘后判停
+static inline float s2a_android_rumble_scaled(float amp, float gain) {
+    if (!(amp > 0)) return 0;
+    if (amp > 1) amp = 1;
+    amp *= gain;
+    return amp > 1 ? 1 : amp;
+}
+
+// 振幅（已乘倍率，0..1）→ 安卓 VibrationEffect 振幅 1..255；≤ 0.01 当停（0）
+static inline int s2a_android_amp255(float amp) {
+    if (!(amp > 0.01f)) return 0;   // 也挡 NaN
+    int level = (int)(amp * 255 + 0.5f);
+    return level < 1 ? 1 : level > 255 ? 255 : level;
+}
+
+// 一次左右合成的震动 → 安卓 VibrationEffect 振幅（1..255；0 = 停）。同 iOS hp_apply：四路振幅取最大，乘档位倍率后 ≤ 0.01 当停。
+//   频率在安卓上没有通用的控制口（Vibrator 频率档 API 34 起才有、多数机型不给），只按振幅震。gain = s2a_android_rumble_gain(档位)
+static inline int s2a_android_rumble_level(const s2a_pad_vibration v[2], float gain) {
     float amp = 0;
     for (int i = 0; i < 2; i++) {
-        if (v[i].low_amp > amp) amp = v[i].low_amp;
-        if (v[i].high_amp > amp) amp = v[i].high_amp;
+        float lo = s2a_android_rumble_scaled(v[i].low_amp, gain), hi = s2a_android_rumble_scaled(v[i].high_amp, gain);
+        if (lo > amp) amp = lo;
+        if (hi > amp) amp = hi;
     }
-    if (!(amp > 0.01f)) return 0;   // 也挡 NaN
-    if (amp > 1) amp = 1;
-    int level = (int)(amp * 255 + 0.5f);
-    return level < 1 ? 1 : level;
+    return s2a_android_amp255(amp);
 }
 
 // 马达节奏：每次下发是一段 S2A_ANDROID_RUMBLE_LEASE_MS 的单次震动（租约，进程卡住 / 漏了停止也最多震这么久，不会一直震下去）。
@@ -58,17 +81,15 @@ static inline int s2a_android_rumble_step(s2a_android_rumble_state *s, int level
 
 // ---------- 外接手柄自己的马达 / 六轴（#528 第 10 项第二块）----------
 // 手柄两路马达（安卓 InputDevice 的 VibratorManager：id 0 = 左 / 强马达、id 1 = 右 / 弱马达，EventHub 的 FF_RUMBLE strong / weak）：
-//   同 iOS 系统手柄分左右（ios/controller.m LeftHandle / RightHandle）：左侧 low / high 取大给左马达，右侧给右马达。≤ 0.01 当停
-static inline int s2a_android_side_level(const s2a_pad_vibration *v) {
-    float amp = v->low_amp > v->high_amp ? v->low_amp : v->high_amp;
-    if (!(amp > 0.01f)) return 0;   // 也挡 NaN（任一路 NaN 时比较取到 NaN 那路或另一路，NaN 一样落进这里）
-    if (amp > 1) amp = 1;
-    int level = (int)(amp * 255 + 0.5f);
-    return level < 1 ? 1 : level;
+//   同 iOS 系统手柄分左右（ios/controller.m LeftHandle / RightHandle）：左侧 low / high 取大给左马达，右侧给右马达。
+//   两路各自乘档位倍率（同 iOS 手柄那一路 rumble_scale_pair），乘后 ≤ 0.01 当停
+static inline int s2a_android_side_level(const s2a_pad_vibration *v, float gain) {
+    float lo = s2a_android_rumble_scaled(v->low_amp, gain), hi = s2a_android_rumble_scaled(v->high_amp, gain);
+    return s2a_android_amp255(lo > hi ? lo : hi);   // NaN 已在 scaled 里当 0
 }
 // 左右两路合成一个节奏键交给 s2a_android_rumble_step（左 << 8 | 右；两路都停才是 0）：任一侧变了都算振幅变了，节流 / 续租规矩同手机
-static inline int s2a_android_pad_rumble_key(const s2a_pad_vibration v[2]) {
-    return s2a_android_side_level(&v[0]) << 8 | s2a_android_side_level(&v[1]);
+static inline int s2a_android_pad_rumble_key(const s2a_pad_vibration v[2], float gain) {
+    return s2a_android_side_level(&v[0], gain) << 8 | s2a_android_side_level(&v[1], gain);
 }
 
 // 手柄六轴的坐标系：安卓（InputDevice.getSensorManager，API 31）只把 Linux 驱动的读数换成 m/s²、rad/s，不统一轴向，

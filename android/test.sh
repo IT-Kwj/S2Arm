@@ -714,6 +714,9 @@ s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
     "$android_dir/tests/GameVolumeTest.java"
 s2a_gate_step java -cp "$out/java" org.s2arm.android.GameVolumeTest "$android_dir/.." "$android_dir/app/src/main/res"
 s2a_gate_step "$PY" "$android_dir/tests/game_volume_settings_test.py"
+# 震动强度档位（同 iOS S2ARumbleLevel）原生那一层：倍率表逐档对共用定义表与 ios/controller.m，手机 / 手柄两路都乘、JNI setRumbleLevel 接线，
+# 真编真跑 phone_feedback_test.c（各档振幅、先乘后判停、乘后封顶、「标准」档与改动前逐个相同），含负对照
+s2a_gate_step "$PY" "$android_dir/tests/rumble_level_reference_test.py"
 # 游戏内金手指面板（Cheats / CheatsPanel，同 iOS，四指菜单进入）：切段、列哪些、版本口径（Mac #2489：公开库来源且不符不列，全等）、开关 / 状态文件、导入、文案对 iOS；
 # 切段逐个对服务层 Cheats.Parse 原文、列表逐个对启动器 listing()（C# / Python 当参照，含负对照）；接线（JNI 登记、起局顺序、四指菜单、目录、状态表、范围）
 s2a_gate_step javac -encoding UTF-8 -d "$out/java" \

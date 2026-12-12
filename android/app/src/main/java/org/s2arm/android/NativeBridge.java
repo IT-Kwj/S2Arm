@@ -225,6 +225,8 @@ final class NativeBridge {
                                               boolean gamepad);
     /** Display.getRotation() of the default display, for the phone six-axis axes. Any thread. */
     static native void setDisplayRotation(int rotation);
+    /** 震动强度档位（同 iOS S2ARumbleLevel，0..5，缺省 2「标准」；超范围截到两头）：手机马达和手柄马达同一档，下一次下发起生效。 */
+    static native void setRumbleLevel(int level);
     /**
      * Player 1's physical controller (native/phone_feedback.c, PadFeedback): whether its motor rumbles (it has one
      * and controller rumble is on), whether it has a motor at all (the phone motor takes over when it has none),
