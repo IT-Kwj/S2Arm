@@ -794,6 +794,9 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
           snprintf(b, sizeof b, "只读反馈（每帧，近 300 帧，录制计数）：只读采样 %.2f 笔、快照拷贝 %.2f 次、重开 %.2f 次、深度模板留只读免拆 %.2f 笔、快照图新建 %.2f / 复用 %.2f；nvk_fb_read=%d none_ext=%d",
               ro / 300.0, cp / 300.0, split / 300.0, keep_ds / 300.0, snew / 300.0, sreuse / 300.0, feedback_read_enabled(nvn_plat_flag("nvk_fb_copy", 1)), g.dev->load_store_op_none_enabled);
           nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", b);
+          { static uint64_t last_ff[130]; int o = snprintf(b, sizeof b, "反馈读法（每帧，要拷快照的采样项；键 = 种类<<5|来源位：种类 1 取数 2 采样，来源 1 片元坐标 2 算术 4 常量缓冲 8 属性 16 其它；128 非片元 129 图池）：");
+            for (int i = 0; i < 130 && o > 0 && o < (int)sizeof b - 24; i++) { uint64_t d = diag_delta(&g_feedback_ff[i], &last_ff[i]); if (d) o += snprintf(b + o, sizeof b - o, " %d=%.2f", i, d / 300.0); }
+            nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", b); }
           uint64_t pskip = diag_delta(&g_feedback_stats[3], &last_feedback[3]);
           snprintf(b, sizeof b, "整池数组读数（每帧，近 300 帧，录制计数）：整池数组与写着的附件重叠而免拷 %.2f 笔", pskip / 300.0);
           nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", b);

@@ -73,6 +73,7 @@
 #include "vk_device.h"
 #include "spirv_storage.h"   // 顶点阶段的存储写检查（与直连接纳同一份，按 Vulkan 规范的 NonWritable 判）
 #include "spirv_workgroup.h" // 最终 SPIR-V 的实际计算工作组尺寸（含 WorkgroupSize 的优先级）
+#include "spirv_frag_fetch.h" // 诊断：反馈采样是不是只读本像素（tile image 可行性，nvk_diag 的 GPUTIME 位开着才算）
 #include "spirv_write_bound.h"
 #include "spirv_compliance.h"   // #1865 统一装载闸：能力 / 扩展 / 存储类字节声明扫描
 #include "../capprobe/capprobe.h"
@@ -373,6 +374,7 @@ struct nvn_gpu_shader_s {
     uint32_t *fatal_spv;         // 计算阶段交给驱动的最终 SPIR-V 副本（只在 fatal_spv_keep 开时留；建计算管线时挂成致命注记附件）
     size_t fatal_spv_bytes;
     nvn_gpu_layout_ent *ents;
+    uint8_t ff[64];              // 诊断（nvk_diag 的 GPUTIME 位）：片元阶段每项采样图的读法（s2a_spirv_frag_fetch 返回值），下标 = ents 下标（< 64）
     struct reflected_binding *reflection;   // 与布局项同下标，来自实际 SPIR-V
     uint32_t nent;
     uint32_t push_off, push_bytes;
@@ -399,6 +401,7 @@ struct nvn_gpu_pipe_s {
     uint8_t ndyn[4];         // 每组的动态描述符个数
     uint8_t dyn_all;         // 整条管线布局里动态描述符总数（≤ 设备 maxDescriptorSetUniformBuffersDynamic 且 ≤ 32）；0 = 这条管线的 UBO 都是静态的
     struct reflected_binding *stage_reflection[6];
+    uint8_t stage_ff[6][64];   // 同 shader.ff，建管线时拷入
     int8_t texel_binds;   // 有没有纹素缓冲类的绑定项：0 还没数，1 有，-1 没有（见 bind_descriptor_groups）
     uint32_t stage_nent[6];
     uint32_t stage_push_off[6], stage_push_bytes[6];
@@ -1085,6 +1088,7 @@ static uint64_t g_life_ns[8], g_life_n[8];
 #define LIFE_ADD(i) do { if (g_draw_tm) { uint64_t ln_ = now_ns(); __atomic_fetch_add(&g_life_ns[i], ln_ - lt_, __ATOMIC_RELAXED); __atomic_fetch_add(&g_life_n[i], 1, __ATOMIC_RELAXED); lt_ = ln_; } } while (0)
 static uint64_t now_ns(void);
 static int g_draw_tm; static uint64_t g_draw_ns[3];   // 绘制入口分段计时：描述符 / 状态 / 顶点索引与绘制调用
+static uint64_t g_feedback_ff[130];   // nvk_diag 的 GPUTIME 位：要拷快照的反馈采样，按 s2a_spirv_frag_fetch 的返回值（< 128）分档；128 = 非片元阶段；129 = 图池项
 static uint64_t g_feedback_stats[5]; // nvk_diag 的 GPUTIME 位：只读采样 draw / 快照 vkCmdCopyImage / 反馈重开次数 / 整池数组与写着的附件重叠而免拷的 draw 数 / 深度模板留在只读通道而免拆的 draw 数，只增不清零
 static uint64_t g_feedback_snap[2];  // nvk_diag 的 GPUTIME 位：反馈快照图 新建 / 同段同源复用 次数，只增不清零
 // 反馈快照池（跨段复用快照图，见 backend_vulkan_feedback.inc）：放在 g_mu 下。数组按放回先后排，[0] 最久没用。
@@ -6388,6 +6392,10 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
                 ((required & NVN_GPU_ACC_W) && !g.dev->core_features.shaderStorageImageWriteWithoutFormat);
         }
     }
+    if (s->stage == NVN_GPU_SH_FS && g_draw_tm)
+        for (uint32_t i = 0; i < sh->nent && i < 64; i++)
+            if (sh->ents[i].cls == NVN_GPU_RES_TEX_SAMP || sh->ents[i].cls == NVN_GPU_RES_TEX)
+                sh->ff[i] = (uint8_t)s2a_spirv_frag_fetch(s->blob, s->bytes, sh->ents[i].set, sh->ents[i].binding);
     sh->missing_vertex_feature = s->stage == NVN_GPU_SH_CS ? NULL : spv_vertex_missing(s->blob, s->bytes, s->stage);
     if (sh->missing_vertex_feature) {   // 具名报红：每种缺的特性头一次点名，之后只计数（读数见 nvn_gpu_stats 的 shader_missing_*）
         static int said[3];
@@ -7845,6 +7853,7 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
         if (!sh) continue;
         if (sh->precompiled) p->lib_stages |= 1u << st;
         p->stage_nent[st] = sh->nent;
+        memcpy(p->stage_ff[st], sh->ff, sizeof sh->ff);
         p->stage_push_off[st] = sh->push_off;
         p->stage_push_bytes[st] = sh->push_bytes;
         if (sh->nent) {

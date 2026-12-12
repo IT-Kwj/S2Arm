@@ -97,14 +97,18 @@ static int feedback_read_enabled(int copy_on) {
     return copy_on && g.dev->load_store_op_none_enabled && nvn_plat_flag("nvk_fb_read", 1) != 0;
 }
 
-static int feedback_add(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *v, uint32_t set,
-                        uint16_t writes, uint16_t *read_mask, int from_pool, int *skipped) {
-    if (!v || !v->tex) return 1;
+static uint16_t feedback_att_of(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *v) {
     uint16_t attached = 0;
     const nvn_gpu_pass_desc *d = &c->pass_desc;
     for (uint32_t i = 0; i < d->ncolor && i < 8; i++)
         if (feedback_overlap(v, d->color[i].view, c->pass_layers)) attached |= 1u << i;
     if (feedback_overlap(v, d->depth.view, c->pass_layers) || feedback_overlap(v, d->stencil.view, c->pass_layers)) attached |= 1u << 8;
+    return attached;
+}
+static int feedback_add(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *v, uint32_t set,
+                        uint16_t writes, uint16_t *read_mask, int from_pool, int *skipped) {
+    if (!v || !v->tex) return 1;
+    uint16_t attached = feedback_att_of(c, v);
     if (!attached) return 1;
     const int skip_copy = from_pool && (attached & writes);
     if (skip_copy) {
@@ -238,6 +242,18 @@ static int feedback_make(struct nvn_gpu_cmd_s *c, struct feedback_copy *f) {
         }
     } else if (g_draw_tm) __atomic_fetch_add(&g_feedback_snap[1], 1, __ATOMIC_RELAXED);
     f->snap = t; f->snap_src = s;   // 新建的此刻已登记进本段引用表，下面失败也活到段结束
+    if (g_draw_tm) {   // 诊断：游戏里（前 15 万次之后）抽 48 次，看反馈源与附件的形状
+        static _Atomic uint64_t nmk; uint64_t k = atomic_fetch_add(&nmk, 1);
+        if (k >= 150000 && k < 150048) {
+            const nvn_gpu_pass_desc *d = &c->pass_desc; char m[320]; int slot = -1; struct nvn_gpu_view_s *av = NULL;
+            for (uint32_t i = 0; i < d->ncolor && i < 8; i++) if (feedback_overlap(v, d->color[i].view, c->pass_layers)) { slot = (int)i; av = d->color[i].view; break; }
+            if (!av && feedback_overlap(v, d->depth.view, c->pass_layers)) { slot = 8; av = d->depth.view; }
+            snprintf(m, sizeof m, "反馈源 #%llu：图 %ux%u 格式 %u 级 %u 层 %u 目标 %u 面 %#x；采样视图 级 %u+%u 层 %u+%u 类型 %d；撞附件槽 %d（级 %u 层 %u）；通道 %ux%u 区域 %d,%d %ux%u 颜色 %u 个",
+                (unsigned long long)k, s->w, s->h, (unsigned)s->format, s->levels, s->layers, s->target, (unsigned)v->aspect, v->base_level, v->levels, v->base_layer, v->layers, (int)v->type,
+                slot, av ? av->base_level : 0, av ? av->base_layer : 0, d->w, d->h, d->area_x, d->area_y, d->area_w, d->area_h, d->ncolor);
+            nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", m);
+        }
+    }
     VkImageViewCreateInfo vi = {0}; vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     vi.image = t->image; vi.viewType = v->type; vi.format = v->format; vi.components = v->components;
     vi.subresourceRange = (VkImageSubresourceRange){v->aspect, v->base_level, v->levels, v->base_layer, v->layers};
@@ -412,6 +428,8 @@ static int feedback_prepare(struct nvn_gpu_cmd_s *c, int compute) {
                 }
             } else if (!alloc_failed) {
                 feedback_writes_once(c, &writes);
+                if (g_draw_tm && (feedback_att_of(c, v) & writes))
+                    __atomic_fetch_add(&g_feedback_ff[st == NVN_GPU_SH_FS ? (b->ent < 64 ? c->pipe->stage_ff[st][b->ent] & 127 : 0) : 128], 1, __ATOMIC_RELAXED);
                 if (!feedback_add(c, v, e->set, writes, &read_mask, 0, &pool_skipped)) alloc_failed = 1;
             }
         }
@@ -428,6 +446,7 @@ static int feedback_prepare(struct nvn_gpu_cmd_s *c, int compute) {
                     struct nvn_gpu_view_s *v = t->objects[j];
                     if (!feedback_maybe_attached(att_bloom, v)) continue;
                     feedback_writes_once(c, &writes);
+                    if (g_draw_tm && (feedback_att_of(c, v) & writes)) __atomic_fetch_add(&g_feedback_ff[129], 1, __ATOMIC_RELAXED);
                     if (!feedback_add(c, v, set, writes, &read_mask, 1, &pool_skipped)) goto oom;
                 }
                 continue;
@@ -435,6 +454,7 @@ static int feedback_prepare(struct nvn_gpu_cmd_s *c, int compute) {
             for (uint32_t k = 0; k < n_att_imgs; k++)
                 for (uint32_t j = pool_img_first(t, att_imgs[k]); j != UINT32_MAX; j = t->unext[j]) {
                     feedback_writes_once(c, &writes);
+                    if (g_draw_tm && (feedback_att_of(c, t->uviews[j]) & writes)) __atomic_fetch_add(&g_feedback_ff[129], 1, __ATOMIC_RELAXED);
                     if (!feedback_add(c, t->uviews[j], set, writes, &read_mask, 1, &pool_skipped)) goto oom;
                 }
         }
