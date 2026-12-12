@@ -8481,7 +8481,8 @@ static VkRenderPass pc_pass(const VkRenderPassCreateInfo *ci, const VkAttachment
         pass = entry->rp;
         if (entry->prewarmed) {
             entry->prewarmed = 0;
-            __atomic_fetch_add(&g_rpp_stat[RPP_STAT_PRE_HIT], 1, __ATOMIC_RELAXED);
+            const uint64_t nh = __atomic_add_fetch(&g_rpp_stat[RPP_STAT_PRE_HIT], 1, __ATOMIC_RELAXED);
+            if (!(nh & (nh - 1))) rpp_summary_log("summary（局中：命中到 2 的幂）");   // 局中读数（强停收尾的局也能读到命中）
         }
         if (granularity) {
             if (!entry->granularity.width || !entry->granularity.height)

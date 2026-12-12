@@ -21,6 +21,7 @@ enum {
     RPP_STAT_N
 };
 
+
 struct rpp_key {
     uint32_t natt, ncol;
     int has_depth;
@@ -42,6 +43,18 @@ static char g_rpp_dir[512], g_rpp_path[544], g_rpp_scope[128];
 static struct rpp_key g_rpp_rows[RPP_MAX_ROWS];
 static uint32_t g_rpp_nrow;
 static uint64_t g_rpp_stat[RPP_STAT_N];
+
+// 读数行：会话关闭时打一次（tag "summary"）；局中命中数每到 2 的幂、预暖做完各打一次（tag「summary（…）」）——
+//   真机局大多强停进程收尾、走不到关闭（12-12 安卓真机：N1 / N2 一行都没有）。
+static void rpp_summary_log(const char *tag) {
+    char b[220];
+    snprintf(b, sizeof b, "%s: manifest=%llu pre_ok=%llu pre_hit=%llu saved=%llu", tag,
+             (unsigned long long)__atomic_load_n(&g_rpp_stat[RPP_STAT_MANIFEST_ROWS], __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&g_rpp_stat[RPP_STAT_PRE_OK], __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&g_rpp_stat[RPP_STAT_PRE_HIT], __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&g_rpp_stat[RPP_STAT_SAVED_ROWS], __ATOMIC_RELAXED));
+    nvn_plat_log(NVN_PLAT_LOG_INFO, "rp_pre", b);
+}
 
 static uint64_t pc_rp_hash_bytes(const void *p, size_t n) {
     const uint8_t *b = (const uint8_t *)p;
@@ -299,6 +312,7 @@ static void *rpp_worker(void *unused) {
             rpp_prewarm_one(&disk[i]);
         }
         free(disk);
+        rpp_summary_log("summary（局中：预暖做完）");
     }
 
     pthread_mutex_lock(&g_rpp_mu);
@@ -439,15 +453,7 @@ static int rpp_stop_until(uint64_t deadline) {
     const int was_on = g_rpp_on;
     pthread_mutex_unlock(&g_rpp_mu);
     pthread_join(th, NULL);
-    if (was_on && (st[RPP_STAT_MANIFEST_ROWS] || st[RPP_STAT_PRE_OK] || st[RPP_STAT_SAVED_ROWS])) {
-        char b[192];
-        snprintf(b, sizeof b, "summary: manifest=%llu pre_ok=%llu pre_hit=%llu saved=%llu",
-                 (unsigned long long)st[RPP_STAT_MANIFEST_ROWS],
-                 (unsigned long long)st[RPP_STAT_PRE_OK],
-                 (unsigned long long)st[RPP_STAT_PRE_HIT],
-                 (unsigned long long)st[RPP_STAT_SAVED_ROWS]);
-        nvn_plat_log(NVN_PLAT_LOG_INFO, "rp_pre", b);
-    }
+    if (was_on && (st[RPP_STAT_MANIFEST_ROWS] || st[RPP_STAT_PRE_OK] || st[RPP_STAT_SAVED_ROWS])) rpp_summary_log("summary");
     return 1;
 }
 

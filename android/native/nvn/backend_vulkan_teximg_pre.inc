@@ -27,6 +27,7 @@
 #define TIP_MAX_SAMPLE_NS     UINT64_C(60000000000)
 #define TIP_MAX_DEMAND        65535u
 #define TIP_RT_USAGE_MASK     (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)
+static void tip_summary_log(const char *tag);
 
 struct tip_handle {
     struct teximg_key key;
@@ -699,6 +700,7 @@ static void *tip_worker(void *unused) {
             }
         }
         free(disk);
+        tip_summary_log("summary（局中：预建做完）");
     }
 
     // 第二阶段：定时回收 60 秒 TTL 到期未认领项 + 防抖落盘清单（force-stop 亦保留清单）。
@@ -978,9 +980,18 @@ static void tip_drain(VkDevice d) {
 
     if (was_on && (st[TIP_STAT_MANIFEST_ROWS] || st[TIP_STAT_PRE_OK] || st[TIP_STAT_PRE_HIT] ||
                    st[TIP_STAT_POOL_PUT] || st[TIP_STAT_POOL_HIT])) {
-        char b[272];
+        tip_summary_log("summary");
+    }
+}
+// 读数行：会话关闭时打一次（tag "summary"）；局中也打（tag「summary（…）」）——真机局大多强停进程收尾、走不到关闭（12-12 安卓真机：N1 / N2 一行都没有）。
+//   局中两个触发点：预建做完一次（worker），命中数每到 2 的幂（1、2、4、8…）一次，命中多了也不刷屏。
+static void tip_summary_log(const char *tag) {
+    uint64_t st[TIP_STAT_N];
+    for (int i = 0; i < TIP_STAT_N; i++) st[i] = __atomic_load_n(&g_tip_stat[i], __ATOMIC_RELAXED);
+    {
+        char b[300];
         snprintf(b, sizeof b,
-                 "summary: manifest=%llu pre_ok=%llu refill_ok=%llu skip_mem=%llu pre_hit=%llu pool_put=%llu pool_hit=%llu expired=%llu",
+                 "%s: manifest=%llu pre_ok=%llu refill_ok=%llu skip_mem=%llu pre_hit=%llu pool_put=%llu pool_hit=%llu expired=%llu", tag,
                  (unsigned long long)st[TIP_STAT_MANIFEST_ROWS],
                  (unsigned long long)st[TIP_STAT_PRE_OK],
                  (unsigned long long)__atomic_load_n(&g_tip_refill_ok, __ATOMIC_RELAXED),
@@ -1025,7 +1036,8 @@ static int tip_claim(const struct teximg_key *key, struct tip_handle *out, struc
                     pthread_cond_signal(&g_tip_cv);
                 }
                 tip_sync_avail_locked();
-                __atomic_fetch_add(&g_tip_stat[TIP_STAT_PRE_HIT], 1, __ATOMIC_RELAXED);
+                { const uint64_t nh = __atomic_add_fetch(&g_tip_stat[TIP_STAT_PRE_HIT], 1, __ATOMIC_RELAXED);
+                  if (!(nh & (nh - 1))) tip_summary_log("summary（局中：命中到 2 的幂）"); }
                 hit = 2;
                 break;
             }
