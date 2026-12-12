@@ -4730,6 +4730,8 @@
   "磁盘空间": "Espace disque",
   "可用 {0} 字节": "{0} octets disponibles",
   "，需要 {0} 字节": ", {0} octets nécessaires",
+  "手机上装着别的签名的同一个 App": "Votre téléphone a la même app signée par quelqu'un d'autre",
+  "这个包名的 App 已经装在手机上，签名和这个安装包不一样，安卓不允许覆盖安装。卸载会把这个 App 里的存档一起删掉。": "Une app avec ce nom de paquet est déjà installée sur le téléphone avec une autre signature, donc Android refuse de l'écraser. La désinstaller supprime aussi les parties sauvegardées dans cette app.",
   "先备份存档再卸载：打开手机上那个 App，把存档备份出来（它的文档里写了怎么备份），再从手机设置里卸载它，然后点「重新推到手机」。同一个包名、不同签名不能覆盖安装，卸载会把 App 里的存档一起删掉，所以这一步不替你点。": "Sauvegardez vos parties avant de désinstaller : ouvrez cette app sur le téléphone et sauvegardez ses parties (sa documentation explique comment), désinstallez-la depuis les Réglages du téléphone, puis cliquez sur Renvoyer sur le téléphone. Une app au même nom de paquet mais à la signature différente ne peut pas être installée par-dessus, et la désinstaller supprime les parties enregistrées dans l’app : cette étape n’est donc pas faite à votre place."
  }
 }

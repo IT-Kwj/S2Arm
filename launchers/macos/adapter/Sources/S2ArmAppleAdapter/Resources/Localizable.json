@@ -11566,5 +11566,49 @@
  {
   "source": "这次安装会顶掉手机上的{0}：你的描述文件只允许一个包名（{1}），装上后被顶掉的那个就打不开了。它的存档还留在手机上这个包名的数据里，以后换回来接着能玩。",
   "en": "This install replaces {0} on the device: your provisioning profile allows only one bundle ID ({1}), so the replaced app stops opening. Its saves stay on the device under that bundle ID and come back if you switch back."
+ },
+ {
+  "source": "这款还没用 {0} 出过安卓包：先导出安卓包。",
+  "en": "This game hasn't been built for Android with {0} yet. Export the Android build first."
+ },
+ {
+  "source": "{0} 的安卓包只能在 Mac 上出：用 Mac 版 S2Arm 才能选它。",
+  "en": "The Android build of {0} can only be made on a Mac. Use S2Arm for Mac to choose it."
+ },
+ {
+  "source": "{0} 的安卓 App 还没登记，现在只能用原版方案出安卓包。",
+  "en": "The Android app for {0} isn't registered yet, so for now Android builds can only use the original route."
+ },
+ {
+  "source": "{0} 的安卓 App 下载不下来：{1}。检查网络后再点一次。",
+  "en": "Couldn't download the Android app for {0}: {1}. Check your network and try again."
+ },
+ {
+  "source": "{0} 没登记安卓。",
+  "en": "{0} isn't registered for Android."
+ },
+ {
+  "source": "安卓 App 已出好，装到手机没成功。",
+  "en": "The Android app is ready, but installing it on the phone failed."
+ },
+ {
+  "source": "装安卓 App",
+  "en": "Install the Android app"
+ },
+ {
+  "source": "手机上装着同一个包名、别的签名的 {0}，装不上。先打开它在 App 里备份存档，再从手机设置里卸载那个版本，然后点「重新推到手机」。",
+  "en": "The phone already has {0} with the same package name but a different signature, so it can't be installed. Open it and back up your saves in the app, uninstall that version from the phone's Settings, then click Send to phone again."
+ },
+ {
+  "source": "推游戏资源（只推手机上还没有的；第一次要几分钟）",
+  "en": "Send game data (only what the phone doesn't have yet; the first time takes a few minutes)"
+ },
+ {
+  "source": "推导入包（先删掉手机上的旧导入包）",
+  "en": "Send the import package (removing the old one on the phone first)"
+ },
+ {
+  "source": "拉起 App",
+  "en": "Launch the app"
  }
 ]

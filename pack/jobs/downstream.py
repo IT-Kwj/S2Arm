@@ -486,8 +486,8 @@ def need_record(c, gid, scheme, plat="ios"):
     认得出的风险让玩家确认后继续（11-11 原则），不替他拒"""
     rec = last_record(c, gid, scheme, plat)
     if not rec:
-        what = { "ios": "iPhone 包", "android": "安卓包" }.get(plat, plat + " 包")
-        raise Failure(f"这款还没用 {scheme['name']} 出过 {what}：先导出 {what}。", code="job_failed")
+        raise Failure(f"这款还没用 {scheme['name']} 出过安卓包：先导出安卓包。" if plat == "android"
+                      else f"这款还没用 {scheme['name']} 出过 iPhone 包：先导出 iPhone 包。", code="job_failed")
     # 按产物代号判新旧（12-02 v2.3.7：包件提交号变了，但 1.0.34 的产物与 v2.3.6 逐字节相同、代号仍是 3.3.94012-r46）：
     #   出包记录里的 product 等于登记表 bundle.product 就是同一套产物，照装不问；记录或登记表没写代号时退回按提交号比
     same = (rec.get("product") == scheme["bundle"]["product"]) if rec.get("product") and scheme["bundle"].get("product") \
