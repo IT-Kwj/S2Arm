@@ -99,8 +99,8 @@ static __attribute__((noinline)) void state_bind_program(struct rp_state *S, int
         for (int st = 0; st < 5; st++) {
             if (!(bp->stages >> st & 1)) continue;   // 本次掩码没覆盖的阶段：保留原绑定（NVN 按阶段绑定）
             if (prog_known && !(prog_st >> st & 1)) {
-                if (st < 2) continue;   // 顶点 / 片元不能被关：程序没有就保留原绑定（同 iOS bind_stages，太鼓达人）
-                if (S->bser[st]) ch = 1;   // 几何 / 细分：程序没有就解绑旧程序（同 iOS，异度 3）
+                if (st < 2) continue;   // 顶点 / 片元不能被关：程序没有就保留原绑定（同 iOS bind_stages）
+                if (S->bser[st]) ch = 1;   // 几何 / 细分：程序没有就解绑旧程序（同 iOS）
                 S->bser[st] = 0; S->skey_ok &= (uint8_t)~(1u << st);
                 continue;
             }
