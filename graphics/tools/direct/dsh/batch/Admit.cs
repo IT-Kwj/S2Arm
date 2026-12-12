@@ -19,6 +19,8 @@ sealed class HeapAdmit
     public long PeakInflight { get; private set; }   // 在途估计的最高值（单测 / 汇总行读）
     public long Waits { get; private set; }          // 因超额等过的次数
     public int MaxLanes { get; private set; }        // 同时在途的最多键数
+    public int Blocked { get { lock (m) return blocked; } }   // 此刻被挡住在等的键数（单测按它判全体到稳态）
+    int blocked;
     /// <param name="budget">小对象堆上限 − 余量（字节）；≤ 0 = 不启用（没有小对象堆上限）</param>
     /// <param name="used">此刻小对象堆已用（字节；生产取上次 GC 后 0–2 代存活之和）</param>
     public HeapAdmit(long budget, Func<long> used) { this.budget = budget; this.used = used; }
@@ -29,7 +31,7 @@ sealed class HeapAdmit
         if (!On) return;
         lock (m)
         {
-            while (n > 0 && used() + inflight + need > budget) { Waits++; Monitor.Wait(m); }
+            while (n > 0 && used() + inflight + need > budget) { Waits++; blocked++; Monitor.Wait(m); blocked--; }
             inflight += need; n++;
             if (inflight > PeakInflight) PeakInflight = inflight;
             if (n > MaxLanes) MaxLanes = n;
@@ -65,22 +67,44 @@ sealed class NeedModel
 
 static class AdmitSim
 {
-    /// <summary>单测入口：dsh_batch --admit-sim &lt;预算 MB&gt; &lt;已用 MB&gt; &lt;路数&gt; &lt;各键估计 MB…&gt;：按给定路数并发跑这批键（每键持有 5 ms），
-    /// 打印「peak &lt;在途估计最高 MB&gt; lanes &lt;同时在途最多键数&gt; done &lt;完成数&gt; over &lt;在途估计 + 已用超过预算的次数（有在途时）&gt;」</summary>
+    /// <summary>单测入口：dsh_batch --admit-sim &lt;预算 MB&gt; &lt;已用 MB&gt; &lt;路数&gt; &lt;各键估计 MB…&gt;：路数条专用线程按序领键，
+    /// 打印「peak &lt;在途估计最高 MB&gt; lanes &lt;同时在途最多键数&gt; done &lt;完成数&gt; over &lt;在途估计 + 已用超过预算的次数（有在途时）&gt;」。
+    /// 确定性（12-12 门禁机满载时假红：原先每键睡 5 ms，线程没排满、同时在途到不了期望）：放行的键一直持有，直到每条领了键的线程都到稳态
+    /// （要么在途、要么被准入挡住在等；准入不启用时以模拟自己的在途计数为准），才放；键按序申请（第 k 个等前 k 个都在途 / 被挡 / 做完）——
+    /// 同时在途 / 最高只由准入规则与键序定，与调度快慢无关。兜底每次至多等 10 秒</summary>
     public static int Cli(string[] a)
     {
         long mb(string x) => long.Parse(x, CultureInfo.InvariantCulture) << 20;
         long budget = mb(a[0]), used = mb(a[1]); int lanes = int.Parse(a[2], CultureInfo.InvariantCulture);
         var needs = a.Skip(3).Select(mb).ToList();
-        var ad = new HeapAdmit(budget, () => used); int done = 0, over = 0; long cur = 0; int n = 0; object g = new();
-        Parallel.ForEach(needs, new ParallelOptions { MaxDegreeOfParallelism = lanes }, need =>
+        var ad = new HeapAdmit(budget, () => used); int done = 0, over = 0, next = 0, active = 0, n = 0, fin = 0; long cur = 0; object g = new();
+        bool Steady() => (active == lanes || next >= needs.Count) && n + ad.Blocked == active;   // 线程都领到了键（或键发完），且每个领了键的都在途或被挡
+        var ts = Enumerable.Range(0, lanes).Select(_ => new Thread(() =>
         {
-            ad.Enter(need);
-            lock (g) { cur += need; n++; if (n > 1 && used + cur > budget) over++; }
-            Thread.Sleep(5);
-            lock (g) { cur -= need; n--; }
-            ad.Exit(need); Interlocked.Increment(ref done);
-        });
+            for (;;)
+            {
+                long need;
+                lock (g)
+                {
+                    if (next >= needs.Count) return; int k = next; need = needs[next++]; active++;
+                    var t1 = Environment.TickCount64;   // 按序申请：前 k 个键都已在途、被挡或做完，第 k 个才申请（谁先到不看调度）
+                    while (n + ad.Blocked + fin < k && Environment.TickCount64 - t1 < 10000) Monitor.Wait(g, 20);
+                }
+                ad.Enter(need);
+                lock (g)
+                {
+                    cur += need; n++; if (n > 1 && used + cur > budget) over++;
+                    Monitor.PulseAll(g);
+                    var t0 = Environment.TickCount64;
+                    while (!Steady() && Environment.TickCount64 - t0 < 10000) Monitor.Wait(g, 20);
+                    cur -= need; n--; active--; fin++;
+                }
+                ad.Exit(need); Interlocked.Increment(ref done);
+                lock (g) Monitor.PulseAll(g);
+            }
+        })).ToList();
+        foreach (var t in ts) t.Start();
+        foreach (var t in ts) t.Join();
         Console.WriteLine($"peak {ad.PeakInflight >> 20} lanes {ad.MaxLanes} done {done} over {over}");
         return 0;
     }

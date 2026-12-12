@@ -1,7 +1,7 @@
 #!/bin/bash
 # 门禁覆盖：graphics/tools/direct/dsh/batch/Admit.cs graphics/tools/direct/dsh/batch/Build.cs tests/dsh_admit_test.sh
 # 直连出库翻译与收尾的内存准入（Admit.cs，12-12）：bash tests/dsh_admit_test.sh（编 dsh_batch 约 30 秒，跑几十毫秒）
-#   闭式序列：dsh_batch --admit-sim <预算 MB> <已用 MB> <路数> <各键估计 MB…>，每键持有 5 ms；期望全部手算：
+#   闭式序列：dsh_batch --admit-sim <预算 MB> <已用 MB> <路数> <各键估计 MB…>，每键持有到全体稳态（在途或被挡）再放，结果只由准入规则定、与负载无关；期望全部手算：
 #   ① 预算 1000、已用 200、12 路、12 键各 100：可用 800 → 同时最多 8 键、在途估计最高 800、超额 0、完成 12
 #   ② 同上中间夹一个 1500 的超大键（大于整个预算）：它只在没有在途时放行（独占），完成 13、超额 0、最高 1500
 #   ③ 余量充足（预算 100000）、48 键各 100：12 路全开（不降速）、最高 1200、超额 0
