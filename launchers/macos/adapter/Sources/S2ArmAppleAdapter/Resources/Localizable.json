@@ -10600,6 +10600,10 @@
   "en": "Code patches for subprogram %s aren't supported yet, so they weren't imported"
  },
  {
+  "source": "DLC %s 不带程序，代码补丁没收",
+  "en": "DLC %s has no program of its own, so its code patches weren't imported"
+ },
+ {
   "source": "这台电脑上没有这个 Apple ID 能交给手机的签名证书，启动器不会为此新建（账号证书满了时，新建会让苹果撤掉一张，可能正是 AltStore 或 SideStore 在用的那张）。用 AltStore 或 SideStore 装的 S2Arm：在 AltStore 或 SideStore 的设置里导出签名证书，到手机上 S2Arm 的「签名证书」里导入就行。确实想让启动器新建证书，就点「安装 S2Arm」，它会先告诉你可能撤掉哪张证书，再由你决定。",
   "en": "This computer has no signing certificate for this Apple ID to hand to the phone, and the launcher won't create one for this (if your account's certificates are full, a new one makes Apple revoke one, possibly the one AltStore or SideStore is using). For S2Arm installed with AltStore or SideStore: export the signing certificate in AltStore or SideStore settings and import it under “Signing certificate” in S2Arm on your phone. If you really want the launcher to create a certificate, click “Install S2Arm”; it first tells you which certificate might be revoked and lets you decide."
  },
