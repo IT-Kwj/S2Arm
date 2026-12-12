@@ -1292,6 +1292,10 @@ uint64_t s2a_window_spare(void) { uint64_t t = 0, l = 0; if (!g_ok) return 0; ho
 
 // [lo, hi) 里的空洞用不可访问的保留占住（只占空洞，不盖已有映射：不带 MAP_FIXED 按提示放，落点不对就退还记 *bad）；累计段数 / 字节。
 //   不用 mach_vm.h：iOS SDK 里它不可用（进 App 的代码按 iOS SDK 编），真机上也要占（S2A_VA_IOS26 在 iOS 27 测试设备上复现 iOS 26 的宿主地址预算）
+// S2A_VA_CAP_MB 占死的空洞记账（12-12）：多款容器构造期按占位占窗口后，选了游戏「放掉按导入的款重占」时要先把这些段放掉，
+//   否则重占只剩被占死的地址、最大一块 0 MB 起不了局（iPhone 诊断复现小地址机型用；没设开关时这张表永远空）
+static struct { uint64_t a, n; } g_cap_dead[64]; static int g_cap_dead_n, g_cap_fencing;
+static void cap_dead_release(void) { for (int i = 0; i < g_cap_dead_n; i++) munmap((void *)g_cap_dead[i].a, g_cap_dead[i].n); g_cap_dead_n = 0; }
 static void fence_holes(uint64_t lo, uint64_t hi, uint64_t *tot, int *n, int *bad) {
     vm_address_t a = lo;
     while (a < hi) {
@@ -1301,6 +1305,7 @@ static void fence_holes(uint64_t lo, uint64_t hi, uint64_t *tot, int *n, int *ba
         if (he > a) {
             void *f = mmap((void *)a, he - a, PROT_NONE, MAP_PRIVATE | MAP_ANON, VM_MAKE_TAG(VM_MEMORY_GUARD), 0);
             if (f == (void *)a) { *tot += he - a; (*n)++; } else { if (f != MAP_FAILED) munmap(f, he - a); (*bad)++; }
+            if (f == (void *)a && g_cap_fencing && g_cap_dead_n < 64) { g_cap_dead[g_cap_dead_n].a = a; g_cap_dead[g_cap_dead_n].n = he - a; g_cap_dead_n++; }
         }
         if (!ok || r >= hi) break;
         a = r + sz;
@@ -1754,7 +1759,8 @@ static void vawin_reserve(void) {
     //   窗口照下面「放不下」的取法占，之后到 2^39 的空洞占死：别名区伸出段落进 Mac 的 GPU 保留区（不可访问），同设备上伸出段越过地址上限
     const char *ce = getenv("S2A_VA_CAP_MB"); uint64_t cap = ce && atoll(ce) > 0 ? (uint64_t)atoll(ce) << 20 : 0, fat, lat, want;
     pick_hole(hi, g_need, &at, &sz, &g_fit, &fat, cap, &lat);
-    if (cap) { if (lat) { fat = lat; g_fit = cap; } else g_fit = 0; sz = 0; }
+    // 没有整块放得下 cap 的空洞（多款容器重占时命令记录区已占着最大空洞底部）：开关只往小压，退回最大一块（fat / g_fit 原样），不压成 0
+    if (cap) { if (lat) { fat = lat; g_fit = cap; } sz = 0; }
     // 36 位款 2^36 以下放不下（#1419：macOS 27 / iOS 27 的 [6, 64) GB 是系统只读区与保护区，只剩 [4, 6) GB 零散 1.8 GB）：改在 2^36 以上找一块按 2^36 对齐的 64 GiB，
     //   窗口整段落在这一块里（as_type.h s2a_as_type_end）。游戏地址仍等于宿主地址；老 SDK 打包 IPC 描述符丢掉的 36 位以上由服务层按块补回（svc_mem.c s2a_ipc_addr39）。
     //   先找放得下整个标准布局的、地址最低的一块；都放不下就记各块里最大的一段，走下面「按需」那条
@@ -1854,7 +1860,7 @@ static void vawin_reserve(void) {
     guest_file_attach();
     LOG("窗口已占 %#llx +%llu MB（本款要 %llu MB + 尾部统一分配 %llu MB；所在空洞 %llu MB、%s 以下最大一块 %llu MB、地址上限 %#llx）", (unsigned long long)at, (unsigned long long)(want >> 20),
         (unsigned long long)(g_need >> 20), (unsigned long long)((want > g_need ? want - g_need : 0) >> 20), (unsigned long long)(sz >> 20), hb, (unsigned long long)(g_fit >> 20), (unsigned long long)top);
-    if (cap) { uint64_t ft = 0; int fn = 0, fb = 0; fence_holes(at + want, 1ull << 39, &ft, &fn, &fb);   // 宿主保留段（窗口下方）由 iphone_va_fence 按低区规则处理
+    if (cap) { uint64_t ft = 0; int fn = 0, fb = 0; g_cap_fencing = 1; fence_holes(at + want, 1ull << 39, &ft, &fn, &fb); g_cap_fencing = 0;   // 宿主保留段（窗口下方）由 iphone_va_fence 按低区规则处理
         LOG("地址窗口压到 %llu MB（S2A_VA_CAP_MB）：窗口之后到 2^39 的空洞 %d 段 %llu GB 已占死%s", (unsigned long long)(want >> 20), fn, (unsigned long long)(ft >> 30), fb ? "【红】有段没占上" : ""); }
     cmd_arena_reserve();   // 要在 iPhone 地址围栏之前：围栏把 2^39 之上的空洞几乎全占死（11-05 旷野之息录 / 放都报「2^39 之上没有 1024 MB 的空洞」）
     snap_guard_take();     // 有快照的款：快照那局的窗口 / 命令记录区落点先占住，GC 与宿主的库进不去（要在 GC 上限重选之前）
@@ -1931,7 +1937,7 @@ static int reserve_late_(void) {
             npdm_astype(), (unsigned long long)(below_now >> 20), (unsigned long long)(below_real >> 20), g_ok ? "占位窗口占到了" : "占位窗口没占成");
         if (g_ok) munmap((void *)g_base, g_res);
         g_ok = 0; g_base = g_size = g_res = 0; g_need = 0;
-        snap_guard_drop(); vawin_reserve();
+        cap_dead_release(); snap_guard_drop(); vawin_reserve();
         return g_ok;
     }
     if (!g_ok && !g_need) {
@@ -1945,7 +1951,7 @@ static int reserve_late_(void) {
             LOG("地址窗口：构造期按 %llu MB 占的窗口 %#llx +%llu MB，启动后导入的款要 %llu MB，起宿主前放掉重占",
                 (unsigned long long)(was >> 20), (unsigned long long)g_base, (unsigned long long)(g_res >> 20), (unsigned long long)(now >> 20));
             munmap((void *)g_base, g_res); g_ok = 0; g_base = g_size = g_res = 0;
-            snap_guard_drop(); vawin_reserve();
+            cap_dead_release(); snap_guard_drop(); vawin_reserve();
         }
     }
     return g_ok;
