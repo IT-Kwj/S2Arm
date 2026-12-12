@@ -46,6 +46,8 @@ static void fact_arena_reset(void) {
     while (g_fact_arena) { struct fact_arena_blk *n = g_fact_arena->next; free(g_fact_arena); g_fact_arena = n; }
     pthread_mutex_unlock(&g_fact_arena_mu);
 }
+/* 读数（「程序累计」行）：结果带探查记录的程序里，走上探查键的 / 探查记录超容量退回位置掩码的 / 点名事实没被探查覆盖退回的。 */
+static _Atomic unsigned long long g_n_probe_ok, g_n_probe_over, g_n_probe_uncovered;
 static const char *fact_stage_name(unsigned st) { return st == 0 ? "vs" : st == 1 ? "fs" : st == 2 ? "gs" : NULL; }
 
 static unsigned fact_cache_stages(const struct s2a_input_identity *id) {
@@ -174,10 +176,10 @@ static int fact_cache_mask(const uint8_t *bytes, size_t len, const struct rp_pro
         if (!strncmp(text, "texture-probe:", 14)) {
             char stage[3]; long long handle; int cb, consumed = 0;
             if (sscanf(text + 14, "%2[^:]:%lld:%d%n", stage, &handle, &cb, &consumed) != 3 || text[14 + consumed] ||
-                handle < 0 || handle > 0xffffffffLL || cb < -1 || cb > 0x7fff) return 0;
+                handle < 0 || handle > 0xffffffffLL || cb < -1) return 0;
             int st = !strcmp(stage, "vs") ? 0 : !strcmp(stage, "fs") ? 1 : !strcmp(stage, "gs") ? 2 : -1;
             if (st < 0) return 0;
-            if (npb < FACT_PROBE_MAX) pb[npb++] = (struct fact_probe){(uint32_t)handle, (int16_t)cb, (uint8_t)st};
+            if (npb < FACT_PROBE_MAX) pb[npb++] = (struct fact_probe){(uint32_t)handle, (int32_t)cb, (uint8_t)st};
             else pb_over = 1;
         } else if (!strncmp(text, "texture-fact:", 13)) {
             char stage[3]; long long handle; int cb, consumed = 0;
@@ -185,7 +187,7 @@ static int fact_cache_mask(const uint8_t *bytes, size_t len, const struct rp_pro
                 handle < 0 || handle > 0xffffffffLL) return 0;
             int st = !strcmp(stage, "vs") ? 0 : !strcmp(stage, "fs") ? 1 : !strcmp(stage, "gs") ? 2 : -1;
             if (st < 0) return 0;
-            if (ntf < FACT_PROBE_MAX) tf[ntf++] = (struct fact_probe){(uint32_t)handle, (int16_t)cb, (uint8_t)st};
+            if (ntf < FACT_PROBE_MAX) tf[ntf++] = (struct fact_probe){(uint32_t)handle, (int32_t)cb, (uint8_t)st};
             else pb_over = 1;
             if ((cb != -1 && cb != 2) || handle < 8 || handle > 70 || (handle & 1)) pos_ok = 0;
             else mask[st] |= 1u << ((handle - 8) / 2);
@@ -208,6 +210,7 @@ static int fact_cache_mask(const uint8_t *bytes, size_t len, const struct rp_pro
     }
     if (!code_reads || p >= end || *p != ']') return 0;
     /* 探查键：结果带探查记录（新编译器），点名的事实位置都被探查过、没超容量。旧结果（没有探查记录）照位置掩码老路。 */
+    if (probes && npb && pb_over) atomic_fetch_add_explicit(&g_n_probe_over, 1, memory_order_relaxed);
     if (probes && npb && !pb_over) {
         int covered = 1;
         for (unsigned i = 0; i < ntf && covered; i++) {
@@ -215,7 +218,9 @@ static int fact_cache_mask(const uint8_t *bytes, size_t len, const struct rp_pro
             for (unsigned k = 0; k < npb && !f; k++) f = pb[k].st == tf[i].st && pb[k].handle == tf[i].handle && pb[k].cb == tf[i].cb;
             covered = f;
         }
+        if (!covered) atomic_fetch_add_explicit(&g_n_probe_uncovered, 1, memory_order_relaxed);
         if (covered) {
+            atomic_fetch_add_explicit(&g_n_probe_ok, 1, memory_order_relaxed);
             struct fact_probe *keep = fact_arena_alloc(npb * sizeof *keep);
             if (keep) { memcpy(keep, pb, npb * sizeof *keep); probes->p = keep; probes->n = (uint16_t)npb; probes->on = 1; return 1; }
         }

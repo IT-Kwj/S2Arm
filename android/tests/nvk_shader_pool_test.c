@@ -70,6 +70,18 @@ static int fake_gs_fact_deps;
 // 与 fake_gs_fact_deps 一起用：结果的依赖清单末尾再多一条（真编译器的形状）：1 = 请求开关 requiresLinkedVaryingInterface；
 //   2 = 句柄 72 的查询、来源 unbound（没有这条事实）；3 = 句柄 72 的查询、来源 texture-fact:fs:72:-1（找到了）；4 = 不认得的 request:* 来源
 static int fake_gs_dep_extra;
+static const char *probe_many_deps(void) {   // dep_extra=7 的依赖尾巴（见结果夹具）
+    static char b[16384]; size_t n = 0;
+    n += (size_t)snprintf(b + n, sizeof b - n, "%s", ",{\"source\":\"request:requiresLinkedVaryingInterface\",\"method\":\"QueryHostRequiresLinkedVaryingInterface\",\"value\":\"true\"}"
+        ",{\"source\":\"texture-probe:vs:8:-1\",\"method\":\"ProbeTexture\",\"value\":\"hit\"}"
+        ",{\"source\":\"texture-probe:fs:10:2\",\"method\":\"ProbeTexture\",\"value\":\"miss\"}"
+        ",{\"source\":\"texture-probe:fs:10:-1\",\"method\":\"ProbeTexture\",\"value\":\"hit\"}"
+        ",{\"source\":\"texture-probe:fs:90:2\",\"method\":\"ProbeTexture\",\"value\":\"hit\"}"
+        ",{\"source\":\"texture-probe:fs:4:1114127\",\"method\":\"ProbeTexture\",\"value\":\"miss\"}");
+    for (int i = 0; i < 70 && n < sizeof b - 200; i++)
+        n += (size_t)snprintf(b + n, sizeof b - n, ",{\"source\":\"texture-probe:fs:%d:2\",\"method\":\"ProbeTexture\",\"value\":\"miss\"}", 200 + 2 * i);
+    return b;
+}
 static int fixture_fact_wide = -1;    // 事实复用放宽开关（debug.s2a.nvk_fact_wide）：-1 = 取生产缺省（NVK_FACT_WIDE_DEFAULT），1 = 开，0 = 关
 static int fixture_libpack_prepare, fixture_libpack_prepare_off;
 static unsigned fixture_compile_session = 4, fixture_compile_generation = 6;
@@ -294,12 +306,12 @@ static int32_t fake_compile(uint64_t session, uint64_t gen, s2a_direct_bytes req
         return emit(sink, payload);
     }
     if (fake_gs_success) {
-        char result[2048];
+        static char result[32768];   // 探查记录多的夹具（dep_extra=7）要几 KB
         const char *extra = (fake_gs_result_mode == 1 || fake_gs_result_mode == 4) ? "" :
             fake_gs_result_mode == 2 ? ",{\"stage\":\"gs\",\"spirv\":\"AwIjBwABAwAAAAAAAQAAAAAAAAA=\"},{\"stage\":\"gs\",\"spirv\":\"AwIjBwABAwAAAAAAAQAAAAAAAAA=\"}" :
             fake_gs_result_mode == 3 ? ",{\"stage\":\"gs\",\"spirv\":\"AwIjBwABAwAAAAAAAQAAAAAAAAA=\"},{\"stage\":\"tcs\",\"spirv\":\"AwIjBwABAwAAAAAAAQAAAAAAAAA=\"}" :
             ",{\"stage\":\"gs\",\"spirv\":\"AwIjBwABAwAAAAAAAQAAAAAAAAA=\"}";
-        char depbuf[1024] = "";
+        char depbuf[20480] = "";
         const char *source = fake_gs_fact_deps == 2 ? "texture-fact:zz:8:-1" :
             fake_gs_fact_deps == 3 ? "texture-fact:vs:71:-1" :
             fake_gs_fact_deps == 4 ? "texture-fact:vs:8:99" :
@@ -316,6 +328,9 @@ static int32_t fake_compile(uint64_t session, uint64_t gen, s2a_direct_bytes req
                 ",{\"source\":\"texture-probe:fs:10:-1\",\"method\":\"ProbeTexture\",\"value\":\"hit\"}"
                 ",{\"source\":\"texture-probe:fs:90:2\",\"method\":\"ProbeTexture\",\"value\":\"hit\"}"
                 ",{\"source\":\"texture-probe:fs:94:2\",\"method\":\"ProbeTexture\",\"value\":\"miss\"}" :
+            // 7 = 同 5，另加 70 条查过却没有的探查（真机分离表一张贴图要走多次回退，超过旧容量 64）和一条打包 cbuf 的探查（用户常量缓冲里的分离句柄，
+            //   cbufSlot 0x11000F）：都不该把程序挡在探查键外
+            fake_gs_dep_extra == 7 ? probe_many_deps() :
             // 6 = 同 5，再多一次不经 FindTexture 的事实读取（QueryTextureArrayLengthFromBuffer，来源 texture-buffer-lengths:*）：旁路 → 整程序拒收
             fake_gs_dep_extra == 6 ? ",{\"source\":\"request:requiresLinkedVaryingInterface\",\"method\":\"QueryHostRequiresLinkedVaryingInterface\",\"value\":\"true\"}"
                 ",{\"source\":\"texture-probe:vs:8:-1\",\"method\":\"ProbeTexture\",\"value\":\"hit\"}"
@@ -1419,6 +1434,13 @@ static void graphics_fact_probe_test(void) {
     CHECK(!rp_shader_resolve(&q, &p) && p && compiler_calls == 1, "fact probe: compiled with word 94 absent (calls=%d)", compiler_calls);
     bind_separate(1, 2, 1, 77);   // 字 94 现在有事实了
     CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 2, "fact probe: a probed-absent word that appears forces a recompile (calls=%d)", compiler_calls);
+    fact_wide_end();
+    // 2b) 探查记录多（超过旧容量 64）且带打包 cbuf 的探查：照样走探查键，没查过的分离表字换贴图复用
+    fact_wide_begin(1, 7, 973);
+    bind_separate(1, 0, 1, 77); bind_separate(1, 1, 1, 77);
+    CHECK(!rp_shader_resolve(&q, &p) && p && compiler_calls == 1, "fact probe: program with many probes compiles (calls=%d)", compiler_calls);
+    bind_separate(1, 1, 1, 78);
+    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 1, "fact probe: many probes and a packed cbuf probe still reuse for an unprobed word (calls=%d)", compiler_calls);
     fact_wide_end();
     // 3) 旁路：依赖里有不经探查的事实读取（texture-buffer-lengths）——探查集合不再是全部依赖，整程序走完整身份
     fact_wide_begin(1, 6, 972);
