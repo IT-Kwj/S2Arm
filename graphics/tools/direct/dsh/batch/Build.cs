@@ -2063,6 +2063,19 @@ static partial class LibPack
             s5.Put("00000000000000c4_b.json", a);   // 去重表指回已放掉的段：要重写一份，取得回
             check(s5.Get("00000000000000c4_b.json").AsSpan().SequenceEqual(a), "⑤ 再 Put 原先那份字节（去重表指回已放掉的段）→ 重写一份、取得回");
         }
+        // ⑥ 打包时字节相同的段（same 分支）也放暂存：X1、X2 内容相同但是两个数组（各写一份）进块 1，C 进块 2（块 1 封口）→ 2 块；
+        //   给 consumed 打包 [X1, X2, C]：X1 新写进分片并放，X2 走「字节相同只存一次」也放 → 块 1 归零即删，剩未封口的块 2 → 1 块。负对照：旧码 X2 不放 → 仍 2 块
+        {
+            var d6 = Path.Combine(tmp, "chunk-same"); Directory.CreateDirectory(d6);
+            var s6 = new Side(d6, chunk: 300_000);
+            var x1 = new byte[100_000]; new Random(6001).NextBytes(x1); var x2 = (byte[])x1.Clone(); var c6 = new byte[100_000]; new Random(6002).NextBytes(c6);
+            string[] n6 = { "00000000000000d1_bv.metallib", "00000000000000d2_bv.metallib", "00000000000000d3_bv.metallib" };
+            s6.Put(n6[0], x1); s6.Put(n6[1], x2); s6.Put(n6[2], c6);
+            check(s6.LiveChunks == 2, $"⑥ X1、X2 进块 1、C 进块 2 → 2 块（实得 {s6.LiveChunks}）");
+            var o6 = Path.Combine(d6, "out"); Directory.CreateDirectory(o6);
+            var (bad6, _) = PackFiles(n6, s6.Get, o6, "0a7dae3c1e7b", null, s6.Ident, consumed: s6.Release);
+            check(bad6.Count == 0 && s6.LiveChunks == 1, $"⑥ 打包后 same 分支的 X2 也放、块 1 删，剩 1 块（实得 {s6.LiveChunks} 块；{string.Join(" / ", bad6)}）");
+        }
         // ④ 源码按仓里那份记（12-11 Windows 出 iOS 包峰值）：PutStored 不在 Side 源码文件里写字节（原始字节计数仍 0），取值 = 取值函数给的那份；
         //   对照：同样的源码按 Put 写，原始字节计数 = 源码长度。之后同名 Put 实字节即换成实字节；源码条目没有存储身份（Ident null）
         Directory.CreateDirectory(Path.Combine(tmp, "side4")); var side4 = new Side(Path.Combine(tmp, "side4"));

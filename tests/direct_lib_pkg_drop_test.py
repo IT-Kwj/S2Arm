@@ -6,6 +6,7 @@
   ① 0.3 秒后写 marker → 1 秒内 5 处输入全删，旁边不在名单里的 merged/shader_map.tsv 留着
   ② 一直不写 marker、调用方 stop → 什么都不删
   ③ Build.cs 在 Packs.Clear 之后按 S2A_PKG_READ 写 marker（源码核：写在 Packs.Clear 那一行之后、Finish 之前）
+  ④ 标记已写、包已删、出库随后失败 → 重跑起步清扫（recover）不出错、残目录照清
   负对照：pkg_dropper 换成「不删」，① 不通"""
 import os, re, sys, tempfile, threading, time
 HERE = os.path.dirname(os.path.abspath(__file__)); R = os.path.dirname(HERE)
@@ -28,6 +29,13 @@ with tempfile.TemporaryDirectory() as t:
     W2 = os.path.join(t, 'work.stage.2'); d2 = [W2 + '/pkg']; os.makedirs(d2[0])
     stop, th = direct_lib.pkg_dropper(W2 + '/pkg.read', d2, period=0.05); time.sleep(0.3); stop.set(); th.join(2)
     check(os.path.isdir(d2[0]), '② 没有 marker → 不删')
+    # ④ 标记已写、包已删、这次出库随后失败（work.stage 按失败留着看日志）→ 下次重跑起步清扫（recover）不因缺 x / pkg 出错，残目录照清；
+    #   重跑是新进程、新的 work.stage.<进程号>，抽取在新目录里重做（direct_lib.py：没有 <产物根>/extract/ok 就抽到 $W/x）
+    C = os.path.join(t, 'cache'); OUT = os.path.join(t, 'out'); os.makedirs(OUT)
+    dead = os.path.join(C, 'work.stage.999999999'); os.makedirs(dead + '/merged'); open(dead + '/pkg.read', 'w').close(); open(dead + '/build.log', 'w').write('失败\n')
+    try: direct_lib.recover(C, OUT); err = None
+    except Exception as e: err = e
+    check(err is None and not os.path.exists(dead), f'④ 标记已写、包已删、失败后重跑：起步清扫不出错（{err}）、残目录已清 {not os.path.exists(dead)}')
 src = open(os.path.join(R, 'graphics/tools/direct/dsh/batch/Build.cs'), encoding='utf-8').read()
 i = src.find('GuestBuild(); Packs.Clear(); var res = Finish();'); j = src.find('S2A_PKG_READ', i)
 check(i >= 0 and 0 < j - i < 600 and re.search(r'File\.WriteAllText\(pkgRead', src[j:j + 200]), '③ Build.cs 在 Packs.Clear 之后按 S2A_PKG_READ 写 marker')
