@@ -1053,7 +1053,8 @@ public final class S2ArmLauncherModel: ObservableObject {
                 mode: String? = nil, androidSerial: String? = nil) -> ExportBlocker? {
         if let blocker = exportBlocker(game, platforms: chosen), blocker.stopsStart { return blocker }
         // 这款有下游深度方案、玩家还没选过、这次要出 iPhone：先问一次（选完 chooseDownstream 接着导出）。选过就照选的走，作业层按记下的选择分流
-        if game.downstream != nil, game.downstream?.choice == nil, (chosen ?? exportTargets).contains(.ios) {
+        if game.downstream != nil, game.downstream?.choice == nil,
+           let d = game.downstream, (chosen ?? exportTargets).contains(where: { d.targets.contains($0.rawValue) }) {
             downstreamPending = (chosen, deviceTarget, spaceOverride, location)
             downstreamPromptFor = game.id
             return nil

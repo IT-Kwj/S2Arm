@@ -20,6 +20,7 @@ from unittest import mock
 JOBS = Path(__file__).resolve().parents[1]
 ROOT = JOBS.parents[1]
 sys.path.insert(0, str(JOBS))
+import downstream as ds
 sys.path.insert(0, str(ROOT))
 import android_export  # noqa: E402
 import export_plan  # noqa: E402
@@ -74,10 +75,14 @@ class BannerTests(unittest.TestCase):
             seen, asked = [], []
             answers = iter([None, banner])
             fake = mock.Mock(build=lambda c, extra_env=None, on_line=None: seen.append(dict(extra_env)) or {})
+            real_path = android_export.layout.path   # layout 是共用模块：只把查横图那一次换成 banner，别的调用仍走真的
+            def layout_path(c, gid, *parts, **kw):
+                return banner if parts == ("banner.jpg",) else real_path(c, gid, *parts, **kw)
             with mock.patch.dict(os.environ, {"S2A_ANDROID_EXPORT": "1"}), \
                     mock.patch.dict(sys.modules, {"pack.targets.android": mock.Mock(adapter=fake), "pack.targets.android.adapter": fake}), \
                     mock.patch.object(android_export, "engine_dir", return_value=None), \
-                    mock.patch.object(library, "banner_for_export", lambda c_, gid: asked.append((c_, gid)) or next(answers)):
+                    mock.patch.object(library, "banner_for_export", lambda c_, gid: asked.append((c_, gid)) or next(answers)), \
+                    mock.patch.object(ds, "chosen", lambda c, g: ""):   # 这条测横图：这单没选下游方案
                 android_export.build_job(c)
                 android_export.build_job(c)
             self.assertEqual(asked, [(c, "0100000000ABCDEF")] * 2)
@@ -1199,3 +1204,99 @@ class AdbShellQuoteTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DownstreamRouteTests(unittest.TestCase):
+    """玩家选了深度优化方案、方案登记了安卓：安卓这一单只走下游做包工具（downstream.build_android），不跑 adapter.build；
+    没选方案 / 方案没登记安卓 → 照原版一键出包"""
+    TITLE = "0100726014352000"
+
+    def ctx(self):
+        c = mock.Mock(engine=ROOT, r={"gameId": self.TITLE}, library=Path("/tmp/none"), **job_attrs(self))
+        c.catalog.return_value = dict(games=[dict(id=self.TITLE)])
+        return c
+
+    def scheme(self):
+        return dict(id="demo", name="Demo", repo="o/demo", license="MIT", titleIds=[self.TITLE], needs={}, bundle=dict(tag="v1", commit="c" * 40, sha256="", urls=[]),
+                    targets=dict(android=dict(tool="t.py", hosts=["mac"], package="p", apk=dict(urls=[], sha256="a" * 64, tag="v1"))), copy={})
+
+    def test_selected_scheme_skips_adapter_build(self):
+        import downstream
+        import milestones as ms
+        calls = {}
+        with mock.patch.dict(os.environ, {"S2A_ANDROID_EXPORT": "1"}), \
+             mock.patch.object(downstream, "requested", lambda c, g: self.scheme()), \
+             mock.patch.object(downstream, "hosts", lambda s, plat="ios": ["mac", "windows"]), \
+             mock.patch.object(downstream, "build_android", lambda c, g, s, **k: calls.update(build=True, keep=k.get("keep_input")) or dict(outputPath="/o", downstream={})), \
+             mock.patch.object(downstream, "install_android", lambda c, serial, rec: calls.update(install=serial) or dict(installedSerial=serial)), \
+             mock.patch.object(downstream, "release_android_input", lambda rec: None), \
+             mock.patch.object(android_export, "_size_gb", lambda c, g: 1.0), \
+             mock.patch.object(ms, "record", lambda *a, **k: None), \
+             mock.patch("pack.targets.android.adapter.build", side_effect=AssertionError("不该跑一键出包")):
+            android_export.build_job(self.ctx())
+        self.assertTrue(calls.get("build")); self.assertNotIn("install", calls)   # 没带 installSerial：只出包不装机
+
+    def test_selected_scheme_with_serial_installs_after_build(self):
+        import downstream
+        import milestones as ms
+        calls = {}
+        c = self.ctx(); c.r["installSerial"] = "SERIAL9"
+        with mock.patch.dict(os.environ, {"S2A_ANDROID_EXPORT": "1"}), \
+             mock.patch.object(downstream, "requested", lambda c, g: self.scheme()), \
+             mock.patch.object(downstream, "hosts", lambda s, plat="ios": ["mac", "windows"]), \
+             mock.patch.object(downstream, "build_android", lambda c, g, s, **k: calls.update(keep=k.get("keep_input")) or dict(outputPath="/o", downstream={"x": 1})), \
+             mock.patch.object(downstream, "install_android", lambda c, serial, rec: calls.update(install=serial) or dict(installedSerial=serial)), \
+             mock.patch.object(downstream, "release_android_input", lambda rec: calls.update(released=rec)), \
+             mock.patch.object(android_export, "_size_gb", lambda c, g: 1.0), \
+             mock.patch.object(ms, "enter", lambda c, mid: None), \
+             mock.patch.object(ms, "record", lambda *a, **k: None), \
+             mock.patch("pack.targets.android.adapter.build", side_effect=AssertionError("不该跑一键出包")):
+            r = android_export.build_job(c)
+        self.assertEqual(calls.get("install"), "SERIAL9")
+        self.assertTrue(calls.get("keep"), "要装机就得留住展开的 RomFS（data 从那里推）")
+        self.assertEqual(r["installedSerial"], "SERIAL9")
+
+    def test_no_scheme_keeps_the_original_route(self):
+        import downstream
+        import milestones as ms
+        built = []
+        c = self.ctx()
+        with mock.patch.dict(os.environ, {"S2A_ANDROID_EXPORT": "1"}), \
+             mock.patch.object(downstream, "requested", lambda c, g: None), \
+             mock.patch.object(downstream, "build_android", side_effect=AssertionError("没选方案不该走下游")), \
+             mock.patch.object(android_export, "export_inputs", lambda c, extra: None), \
+             mock.patch("library.banner_for_export", lambda c, gid: None), \
+             mock.patch.object(android_export, "_size_gb", lambda c, gid: 0.0), \
+             mock.patch.object(ms, "plan", lambda *a, **k: None), mock.patch.object(ms, "enter", lambda *a, **k: None), mock.patch.object(ms, "record", lambda *a, **k: None), \
+             mock.patch("pack.targets.android.adapter.build", lambda c, **k: built.append(1) or dict(target="android", s2arm="/s.s2arm", img="/s.img", folder="/f", outputBytes=1)):
+            android_export.build_job(c)
+        self.assertEqual(built, [1])
+
+    def test_scheme_without_android_target_keeps_the_original_route(self):
+        import downstream
+        import milestones as ms
+        built = []
+        c = self.ctx()
+        with mock.patch.dict(os.environ, {"S2A_ANDROID_EXPORT": "1"}), \
+             mock.patch.object(downstream, "requested", lambda c, g: dict(self.scheme(), targets=dict(ios=dict(tool="t.py")))), \
+             mock.patch.object(downstream, "build_android", side_effect=AssertionError("方案没登记安卓不该走下游")), \
+             mock.patch.object(android_export, "export_inputs", lambda c, extra: None), \
+             mock.patch("library.banner_for_export", lambda c, gid: None), \
+             mock.patch.object(android_export, "_size_gb", lambda c, gid: 0.0), \
+             mock.patch.object(ms, "plan", lambda *a, **k: None), mock.patch.object(ms, "enter", lambda *a, **k: None), mock.patch.object(ms, "record", lambda *a, **k: None), \
+             mock.patch("pack.targets.android.adapter.build", lambda c, **k: built.append(1) or dict(target="android", s2arm="/s.s2arm", img="/s.img", folder="/f", outputBytes=1)):
+            android_export.build_job(c)
+        self.assertEqual(built, [1])
+
+    def test_windows_host_refuses_before_building(self):
+        import downstream
+        c = self.ctx()
+        with mock.patch.dict(os.environ, {"S2A_ANDROID_EXPORT": "1"}), \
+             mock.patch.object(downstream, "requested", lambda c, g: self.scheme()), \
+             mock.patch.object(downstream, "hosts", lambda s, plat="ios": ["mac"]), \
+             mock.patch.object(downstream, "build_android", side_effect=AssertionError("这台电脑出不了")):
+            old = android_export.downstream if hasattr(android_export, "downstream") else None
+            with mock.patch.object(downstream, "HOST", "windows"):
+                with self.assertRaises(android_export.Failure) as e:
+                    android_export.build_job(c)
+        self.assertEqual(e.exception.code, "downstream_ineligible")
