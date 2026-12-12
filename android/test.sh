@@ -15,7 +15,8 @@ source "$repo_dir/tools/_timeout.sh"
 # 这里每次一个独有目录，退出即删；不重试、不放宽超时。
 source "$android_dir/tools/host_out.sh"
 out=$(s2a_host_out) || { echo '【红】建不出主机测试输出目录（S2A_HOST_OUT_ROOT / TMPDIR 不可写）' >&2; exit 1; }
-trap 'rm -rf "$out"' EXIT
+# 退出前先等并行子步（gate_step.sh s2a_gate_par_*）跑完：子步在本进程后台起，汇总判定在外层 gate.sh，先删 $out / 先退出都会提前判
+trap '! type s2a_gate_par_wait > /dev/null 2>&1 || s2a_gate_par_wait; rm -rf "$out"' EXIT
 # 原生段的 CMake：$CMAKE → PATH 上的 cmake → SDK cmake/*/bin/cmake 里版本最高的（tools/cmake_pick.sh，#1568 定）
 source "$android_dir/tools/cmake_pick.sh"
 # 与 gate.sh / 共享改写器门禁同选固定解释器；PY 保留显式开发入口。
@@ -26,6 +27,9 @@ elif [ ! "${PY+x}" ]; then
     PY="$HOME/.s2arm/venv/bin/python3"
 fi
 export PY S2A_PY="$PY"
+# 变异测试（graphics/nvn/tests/*_mutation_test.py）经 tools/cc_cache.py 编译：本局各测试共享不变源的目标文件（12-12，同一批 rp_*.c 原先每个测试各编一遍）。
+#   放在本局独有的 $out 下，随局删；调用方已给就沿用（门禁拆子步时给同一局的各子步同一个目录）
+export S2A_CC_CACHE_DIR="${S2A_CC_CACHE_DIR:-$out/cc-cache}"
 # 环境下限（bash 5 / Python = PYTHON_MINIMUM，tools/env_floor.sh）：错环境跑出的红是假红，不够就不跑
 source "$repo_dir/tools/env_floor.sh"; s2a_env_floor "$repo_dir" "$PY" || exit 2
 # JDK 17：与宿主构建同一个解析器（tools/jdk17.sh：S2A_JAVAC → JAVA_HOME → macOS java_home -v 17 → Homebrew → 发行版 → PATH，只认真报 17 的）。
@@ -38,6 +42,19 @@ fi
 source "$android_dir/tools/gate_step.sh"
 # 子项键（GATE_ONLY=<键…> 只跑这些键的步；门禁里每步都要在表里登记，见 android/tools/gate_keys.tsv）
 s2a_gate_keys_init "$android_dir/tools/gate_keys.tsv" || exit 1
+# 子步并行（12-12，gate_step.sh s2a_gate_par_*）：replay 键的子步互不依赖（变异测试各写 build/<名>-mutations 或临时目录，同一脚本两遍排同道），
+#   只跑这些键时后台并行。并发 = min(门禁领到的核 GATE2_PAR, 硬上限 8, 可用内存一半 ÷ 单个子步峰值 S2A_GATE_PAR_PEAK_MB)。
+#   峰值 400 MB：12-12 门禁 Linux 机单进程逐个实测 36 步，最大 324 MB（present_tc / present_cpatch_mutation_test），留约两成余量；新子步更吃内存要同笔改这里
+export S2A_GATE_PAR_KEYS=replay
+S2A_GATE_PAR_N=$(s2a_gate_par_n "${GATE2_PAR:-1}" "${S2A_GATE_PAR_MAX:-8}" "${S2A_GATE_PAR_PEAK_MB:-400}")
+# 只跑 replay 键时（门禁拆的子步）：编译依赖采集包装进 PATH 最前、CC 指它（android/tools/ccdeps/cc），每次编译的 .d 写 build/ccdeps，
+#   门禁 step.sh 收进实读、补学进 replay 键（replay 的声明只有子步脚本与脚手架，见 android/tools/gate_keys.py DEPS_KEYS）。CC 是别的编译器路径就不换
+if [ "${GATE_ONLY:-}" = replay ]; then
+    export S2A_CCDEPS_DIR="$repo_dir/build/ccdeps"
+    rm -rf "$S2A_CCDEPS_DIR"; mkdir -p "$S2A_CCDEPS_DIR"
+    case ${CC:-cc} in cc|clang|gcc) export CC="$android_dir/tools/ccdeps/${CC:-cc}";; esac
+    export PATH="$android_dir/tools/ccdeps:$PATH"
+fi
 # Audio focus policy: lifecycle, denial and late callbacks without Android hardware.
 s2a_gate_step mkdir -p "$out/java"
 s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
@@ -811,6 +828,8 @@ s2a_gate_step "$PY" "$android_dir/tests/filecopy_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/verify_apk_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/threaded_python_selection_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/gate_failure_summary_test.py"
+# 门禁子步并行（gate_step.sh s2a_gate_par_*，12-12）：真缩短墙钟 / 并发上限 / 同脚本同道 / 并行下红照判且不交错 / 混键退回串行 / test.sh 式子进程等待
+s2a_gate_step "$PY" "$android_dir/tests/gate_step_par_test.py"
 # 主机测试输出目录隔离（#919）：并行门禁与上一次被中断的残留都不得成为本次输入。
 s2a_gate_step "$PY" "$android_dir/tests/host_output_isolation_test.py"
 s2a_gate_step bash "$android_dir/tests/threaded_host_suites.sh"

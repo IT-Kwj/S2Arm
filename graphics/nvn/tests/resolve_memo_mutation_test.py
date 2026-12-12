@@ -19,6 +19,8 @@ from pathlib import Path
 from alias_rcu_sanitizer_test import build as build_alias_rcu
 
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / 'tools'))
+import cc_cache  # noqa: E402  同一局各变异测试共享不变源的目标文件（tools/cc_cache.py，S2A_CC_CACHE_DIR）
 OUT = ROOT / 'build/resolve-memo-mutations'
 OUT.mkdir(parents=True, exist_ok=True)
 CC = os.environ.get('CC', 'cc')
@@ -45,7 +47,7 @@ OBJ = {}
 def build_base():
     for x in [*CORE, *TESTS]:
         o = BASE / (Path(x).stem + '.o')
-        subprocess.run([CC, *FLAGS, '-c', str(ROOT / x), '-o', str(o)], check=True, cwd=ROOT)
+        cc_cache.run([CC, *FLAGS, '-c', str(ROOT / x), '-o', str(o)], check=True, cwd=ROOT)
         OBJ[x] = str(o)
 
 
@@ -59,10 +61,10 @@ def run(name, target, code, extra=None, strict=False):
         for fn, text in extra.items():
             (d / fn).write_text(text, encoding='utf-8')
     o = d / (Path(target).stem + '.o')
-    subprocess.run([CC, *FLAGS, *(['-w'] if not strict else []), '-c', str(src), '-o', str(o)], check=True, cwd=ROOT)
+    cc_cache.run([CC, *FLAGS, *(['-w'] if not strict else []), '-c', str(src), '-o', str(o)], check=True, cwd=ROOT)
     exe = d / 't'
     parts = [v for k, v in OBJ.items() if k != target]
-    subprocess.run([CC, *parts, str(o), *LINK, '-lm', '-o', str(exe)], check=True, cwd=ROOT)
+    cc_cache.run([CC, *parts, str(o), *LINK, '-lm', '-o', str(exe)], check=True, cwd=ROOT)
     return subprocess.run([str(exe), '--resolve-memos'], capture_output=True, text=True, cwd=ROOT, timeout=120)
 
 

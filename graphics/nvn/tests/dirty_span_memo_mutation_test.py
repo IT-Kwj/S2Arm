@@ -27,6 +27,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from mut_red imp
 CRASH = object()   # 期望表里的特殊项：进程被信号杀掉也算拦住（只给会越界写的变异体用）
 
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / 'tools'))
+import cc_cache  # noqa: E402  同一局各变异测试共享不变源的目标文件（tools/cc_cache.py，S2A_CC_CACHE_DIR）
 OUT = ROOT / 'build/span-memo-mutations'
 OUT.mkdir(parents=True, exist_ok=True)
 CC = os.environ.get('CC', 'cc')
@@ -137,7 +139,7 @@ def run_dirty(name, code):
     src.write_text(code, encoding='utf-8')
     exe = OUT / ('dirty_%s' % name)
     flags = compile_flags if name == 'positive' else [*compile_flags, '-w']   # 变异副本必然带「没用到」类告警（删了调用点），只有正对照的告警有意义
-    subprocess.run([CC, *flags, '-I' + str(ROOT / 'runtime/include'), '-I' + str(ROOT / 'graphics/nvn/gfx/nvn'), '-pthread',
+    cc_cache.run([CC, *flags, '-I' + str(ROOT / 'runtime/include'), '-I' + str(ROOT / 'graphics/nvn/gfx/nvn'), '-pthread',
                     '-DNVN_DIRTY_SPAN_SOURCE="%s"' % src, '-o', str(exe), str(ROOT / 'graphics/nvn/tests/t_dirty_span_index.c')],
                    check=True, cwd=ROOT)
     return subprocess.run([str(exe)], capture_output=True, text=True, cwd=ROOT, timeout=300)
@@ -157,7 +159,7 @@ pool_link = subprocess.run([sys.executable, str(ROOT / 'tools/weak_link_decl.py'
 def pool_build_others(test_source=pool_other[0]):
     for x in [test_source, *pool_other[1:]]:   # 不变的部分只编一次，每个变异体只重编 rp_entry.c 再链接
         o = OUT / ('pool_obj_%s.o' % Path(x).stem)
-        subprocess.run([CC, *pool_flags, '-c', str(ROOT / x), '-o', str(o)], check=True, cwd=ROOT)
+        cc_cache.run([CC, *pool_flags, '-c', str(ROOT / x), '-o', str(o)], check=True, cwd=ROOT)
         pool_objs.append(str(o))
 
 
@@ -165,9 +167,9 @@ def run_pool(name, code, test_args=('docs/直连_Vulkan回放接线表.tsv',)):
     src = OUT / ('pool_%s.c' % name)
     src.write_text(code, encoding='utf-8')
     obj = OUT / ('pool_%s.o' % name)
-    subprocess.run([CC, *pool_flags, '-c', str(src), '-o', str(obj)], check=True, cwd=ROOT)
+    cc_cache.run([CC, *pool_flags, '-c', str(src), '-o', str(obj)], check=True, cwd=ROOT)
     exe = OUT / ('pool_%s' % name)
-    subprocess.run([CC, *pool_objs, str(obj), *pool_link, '-lm', '-o', str(exe)], check=True, cwd=ROOT)
+    cc_cache.run([CC, *pool_objs, str(obj), *pool_link, '-lm', '-o', str(exe)], check=True, cwd=ROOT)
     return subprocess.run([str(exe), *test_args], capture_output=True, text=True, cwd=ROOT, timeout=180)
 
 

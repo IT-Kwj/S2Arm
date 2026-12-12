@@ -15,6 +15,8 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from mut_red import red_exit   # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / 'tools'))
+import cc_cache  # noqa: E402  同一局各变异测试共享不变源的目标文件（tools/cc_cache.py，S2A_CC_CACHE_DIR）
 OUT = ROOT / 'build/shader-write-barrier-mutations'
 OUT.mkdir(parents=True, exist_ok=True)
 CC = os.environ.get('CC', 'cc')
@@ -108,7 +110,7 @@ objs = []
 def compile_one(d, rel, code, strict):
     src = d / Path(rel).name; src.write_text(code, encoding='utf-8')
     o = d / (Path(rel).stem + '.o')
-    subprocess.run([CC, *flags, *(['-Werror'] if strict else ['-w']), '-c', str(src), '-o', str(o)], check=True, cwd=ROOT)
+    cc_cache.run([CC, *flags, *(['-Werror'] if strict else ['-w']), '-c', str(src), '-o', str(o)], check=True, cwd=ROOT)
     return str(o)
 
 
@@ -117,7 +119,7 @@ def run(name, rel, code, base_objs, mode=None):   # rel：被改的文件；base
     shutil.rmtree(d, ignore_errors=True); d.mkdir(parents=True)
     mine = compile_one(d, rel, code, name == 'positive')
     exe = d / 't'
-    subprocess.run([CC, *objs, *(v for k, v in base_objs.items() if k != rel), mine, *link, '-lm', '-o', str(exe)], check=True, cwd=ROOT)
+    cc_cache.run([CC, *objs, *(v for k, v in base_objs.items() if k != rel), mine, *link, '-lm', '-o', str(exe)], check=True, cwd=ROOT)
     return subprocess.run([str(exe), mode or str(ROOT / 'docs/直连_Vulkan回放接线表.tsv')], capture_output=True, text=True, cwd=ROOT, timeout=180)
 
 
@@ -127,7 +129,7 @@ def main():
     args = parser.parse_args()
     for x in others:
         o = OUT / ('obj_%s.o' % Path(x).stem)
-        subprocess.run([CC, *flags, '-Werror', '-c', str(ROOT / x), '-o', str(o)], check=True, cwd=ROOT)
+        cc_cache.run([CC, *flags, '-Werror', '-c', str(ROOT / x), '-o', str(o)], check=True, cwd=ROOT)
         objs.append(str(o))
     src = {rel: (ROOT / rel).read_text(encoding='utf-8') for rel in (PASS, DRAW)}
     base_objs = {}

@@ -14,6 +14,8 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from mut_red import red_exit   # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / 'tools'))
+import cc_cache  # noqa: E402  同一局各变异测试共享不变源的目标文件（tools/cc_cache.py，S2A_CC_CACHE_DIR）
 OUT = ROOT / 'build/thin-pass-mutations'
 OUT.mkdir(parents=True, exist_ok=True)
 CC = os.environ.get('CC', 'cc')
@@ -61,13 +63,13 @@ link = subprocess.run([sys.executable, str(ROOT / 'tools/weak_link_decl.py'), 'f
 def obj(rel, d, src=None, pre_inc=None, strict=True):
     o = d / (Path(rel).stem + '.o')
     incs = ([] if pre_inc is None else ['-I' + str(pre_inc)]) + ['-I' + str(ROOT / x) for x in INC]
-    subprocess.run([CC, *flags, *(['-Werror'] if strict else ['-w']), *incs, '-c', str(src or ROOT / rel), '-o', str(o)], check=True, cwd=ROOT)
+    cc_cache.run([CC, *flags, *(['-Werror'] if strict else ['-w']), *incs, '-c', str(src or ROOT / rel), '-o', str(o)], check=True, cwd=ROOT)
     return o
 
 
 def run_exe(objs, d):
     exe = d / 't'
-    subprocess.run([CC, *map(str, objs), *link, '-lm', '-o', str(exe)], check=True, cwd=ROOT)
+    cc_cache.run([CC, *map(str, objs), *link, '-lm', '-o', str(exe)], check=True, cwd=ROOT)
     return subprocess.run([str(exe), str(ROOT / 'docs/直连_Vulkan回放接线表.tsv')], capture_output=True, text=True, cwd=ROOT, timeout=300)
 
 
