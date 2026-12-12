@@ -431,4 +431,26 @@
     <string name="settings_toggle_fullscreen">Pantalla completa</string>
     <string name="settings_fullscreen_patch_note">Parche de pantalla completa de la comunidad</string>
     <string name="game_back_confirm">Pulsa Atrás de nuevo para salir del juego</string>
+    <!-- #2926 第三方驱动导入 / GPU 就绪检查（ahearnlam） -->
+    <string name="gpu_driver_import">Importar un controlador de GPU de terceros…</string>
+    <string name="gpu_driver_zip">Desde un paquete .zip</string>
+    <string name="gpu_driver_folder">Desde una carpeta</string>
+    <string name="gpu_driver_clear">Volver al controlador del sistema</string>
+    <string name="gpu_driver_none">Controlador actual: sistema</string>
+    <string name="gpu_driver_current">Controlador actual: %1$s (se aplica la próxima vez que se inicie un juego)</string>
+    <string name="gpu_driver_ok">Controlador %1$s importado; se aplica la próxima vez que se inicie un juego</string>
+    <string name="gpu_driver_cleared">Se vuelve al controlador del sistema; se aplica la próxima vez que se inicie un juego</string>
+    <string name="gpu_driver_not_archive">Ese archivo no es un paquete .zip</string>
+    <string name="gpu_driver_too_big">El paquete del controlador es demasiado grande (como máximo 256 archivos y 512 MB)</string>
+    <string name="gpu_driver_bad">No parece un paquete de controlador (necesita meta.json con libraryName y el archivo de la biblioteca)</string>
+    <string name="gpu_driver_no_external">Esta app no tiene una carpeta de almacenamiento externo donde guardar la selección</string>
+    <string name="gpu_driver_io">La importación falló; vuelve a intentarlo</string>
+    <string name="gpu_driver_io_detail">La importación falló: %1$s</string>
+    <string name="gpu_readiness_open">Comprobación de la GPU…</string>
+    <string name="gpu_readiness_title">Estado de la GPU</string>
+    <string name="gpu_readiness_copy">Copiar</string>
+    <string name="gpu_readiness_copied">Informe copiado</string>
+    <string name="gpu_readiness_system">Controlador del sistema</string>
+    <string name="gpu_readiness_empty">Aún no hay perfil del dispositivo. Inicia un juego una vez y vuelve a abrir esto.</string>
+    <string name="gpu_driver_known_bad">Aviso: %1$s es una versión con problemas conocidos (imagen a rayas o menús rotos en algunos teléfonos Adreno). Se ha importado igualmente; elige otro controlador si el juego se ve mal.</string>
 </resources>

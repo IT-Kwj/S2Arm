@@ -716,6 +716,10 @@ public class MainActivity extends Activity
             if (rc != 0) throw new IllegalStateException("game launch rejected: " + rc);
             Log.i("S2Arm", "Game startup accepted: " + frozen.titleId + " session " + frozen.sessionId
                 + " consoleMode " + frozen.consoleMode.value);
+            // 逐驱动审计：已知坏驱动只在日志里点名，不阻断开局（同 Peanuts KnownDrivers 的口径）。
+            String badDriver = GpuDriverImport.knownBadSelected(this);
+            if (badDriver != null)
+                Log.w("S2Arm", "[auto] known-bad driver selected: " + badDriver + " (rendering may be broken)");
             if (gameSession.bootTiming != null && gameSession.bootTiming.readyNanos != 0)
                 Log.d("S2ArmBootTiming", "phase=ready_to_accepted ns="
                     + (System.nanoTime() - gameSession.bootTiming.readyNanos));

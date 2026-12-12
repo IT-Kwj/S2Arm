@@ -705,13 +705,13 @@ static void wd_dispatch(NvShader *cs, uint32_t *gx, uint32_t *gy, int indirect) 
         if (r <= im[i].d.width && rh <= im[i].d.height) s2a_widen_gpu_wrote((uint32_t)im[i].serial, 0);   // 放不宽 / 不放宽的也是 GPU 写的，不是 CPU 供图（原比例页的来源只认 CPU 供图）
         pthread_mutex_unlock(&g_wd_mu);
         if ((r <= im[i].d.width && rh <= im[i].d.height) || !tex_widen(&im[i], r, rh)) continue;
-        on_wide = 1; if (r > im[i].d.width) wide_ser[nwide++] = (uint32_t)im[i].serial;
+        on_wide = 1; if (r > im[i].d.width || rh > im[i].d.height) wide_ser[nwide++] = (uint32_t)im[i].serial;
         if (nx < 0 && !indirect && r > im[i].d.width) nx = s2a_widen_groups_x((int)*gx, (int)*gy, (int)im[i].d.width, (int)r, (int)im[i].d.height);
         if (ny < 0 && !indirect && rh > im[i].d.height) ny = s2a_widen_groups_x((int)*gy, (int)*gx, (int)im[i].d.height, (int)rh, (int)im[i].d.width);   // 纯函数，两轴对调即纵向
     }
     pthread_mutex_lock(&g_wd_mu);
-    // 组数补到放宽宽度的派发整张写了放宽图像（含两侧带）：报给核心，本帧两侧有确定内容（S2A_WIDEN_DRAW_WRITES 的约定；没补到的派发两侧没写，不报）
-    if (nx > 0) for (int i = 0; i < nwide; i++) s2a_widen_gpu_wrote(wide_ser[i], 0);
+    // 组数补到放宽宽 / 高的派发整张写了放宽图像（含条带）：报给核心，本帧两侧 / 上下有确定内容（S2A_WIDEN_DRAW_WRITES 的约定；没补到的派发条带没写，不报）
+    if (nx > 0 || ny > 0) for (int i = 0; i < nwide; i++) s2a_widen_gpu_wrote(wide_ser[i], 0);
     if (g_wd == S2A_WIDEN_UI) for (int i = 0; i < nim; i++) wd_s3d_set(im[i].serial, 1);   // 满屏判据：计算着色器写过的图像保守算有 3D（同通用模式 WidenTexture.Scene3D）
     g_wd_disp++;
     if (on_wide) { if (nx > 0 || ny > 0) { if (nx > 0) *gx = (uint32_t)nx; if (ny > 0) *gy = (uint32_t)ny; g_wd_disp_wide++; } else g_wd_disp_flat++; }
@@ -792,15 +792,13 @@ static void wd_draw_(NvProg *pr) {
     static s2a_widen_tex tx[64]; static tex_t txt[64]; int ntx = 0; __unsafe_unretained NvShader *fs = pr->sh[1];   // 片元实际采样的贴图：核心据此认「采样了放宽 / 原生宽图」与上屏的合成源
     if (fs) { rmu_lock(); ntx = wd_frag_tex(fs, tx, txt);
         rmu_unlock();
-        // 共享存储的另一个序号（回放层 g_alias：同池同偏移同描述 = 同一张 MTLTexture）：存储已被放宽（比游戏给的宽宽）、这个序号却没登记过——它就是放宽过的 GPU 内容，
-        //   补登记成渲染目标（核心据此认「采样了放宽图」，不当 CPU 供图起 16:9 原比例页）。10-26 八方2：场景图 1802（896 宽）与放宽到 1094 的目标共用存储，
-        //   采样它的那笔被起成页、按原宽 896 平移 99 画，清晰层只铺中间、右侧拉丝
-        // 同一组贴图（序号逐个相同）且 g_ser_gen 没变（存储换过 / 放宽 / 重传都会加，同贴图 ID 视图缓存的失效条件）：上一笔已按同样的存储登记过，不再逐张取 MTLTexture
-        //   （11-02 塞尔达回放：tex_mtl 占提交线程 4%，进核心的笔 83% 与上一笔采样同一组贴图）
-        static uint64_t fl_ser[64], fl_gen = ~0ull; static int fl_n = -1;
-        int fl_same = ntx == fl_n && fl_gen == g_ser_gen; for (int i = 0; fl_same && i < ntx; i++) fl_same = fl_ser[i] == txt[i].serial;
-        if (!fl_same) { for (int i = 0; i < ntx; i++) { id<MTLTexture> mt = tex_mtl(&txt[i]); if (mt && rs_cw(mt) > txt[i].d.width) { g_wd_src = 3; wd_tex(&txt[i], 0, 0); g_wd_src = 0; } fl_ser[i] = txt[i].serial; }
-                        fl_n = ntx; fl_gen = g_ser_gen; } }
+        // 共享存储的另一个序号（回放层 g_alias：同池同偏移同描述 = 同一张 MTLTexture）：存储已被放宽或加高（rs_cw > d.width || rs_ch > d.height）、这个序号却没登记过——
+        //   它就是放宽 / 加高过的 GPU 内容，补登记成渲染目标（核心据此认「采样了放宽图」，不当 CPU 供图起 16:9 原比例页并清黑）。
+        //   同一组贴图（序号逐个相同）且 g_ser_gen 与换屏代 g_wd_reaspects 均没变：上一笔已按同样的存储与会话表登记过，不再逐张取 MTLTexture
+        static uint64_t fl_ser[64], fl_gen = ~0ull, fl_ra = ~0ull; static int fl_n = -1;
+        int fl_same = ntx == fl_n && fl_gen == g_ser_gen && fl_ra == g_wd_reaspects; for (int i = 0; fl_same && i < ntx; i++) fl_same = fl_ser[i] == txt[i].serial;
+        if (!fl_same) { for (int i = 0; i < ntx; i++) { id<MTLTexture> mt = tex_mtl(&txt[i]); if (mt && (rs_cw(mt) > txt[i].d.width || rs_ch(mt) > txt[i].d.height)) { g_wd_src = 3; wd_tex(&txt[i], 0, 0); g_wd_src = 0; } fl_ser[i] = txt[i].serial; }
+                        fl_n = ntx; fl_gen = g_ser_gen; fl_ra = g_wd_reaspects; } }
     in.tex = tx; in.ntex = ntx;
     // 写深度 3D 笔旁路（核心 WidenSession.DrawLight，满屏线审）：游戏自出宽图、原生宽场景目标、开深度测试且写深度 → 核心只记账、画法 ScaleK、出数 0，
     //   不交常量（wd_bind_stage）、不出数（wd_emit_stage）。胶水与核心两边的「上次交过什么」都没动，下一笔全量照常比对续交

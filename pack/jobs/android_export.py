@@ -279,7 +279,7 @@ def _adb(adb, serial, *args, timeout=600):
     return out.returncode, (out.stdout or "") + (out.stderr or "")
 
 
-def push_to_phone(adb, serial, s2arm, img, folder):
+def push_to_phone(adb, serial, s2arm, img, folder, progress=None):
     """两件套推进手机上通用 App 的「放这里导入」文件夹，再拉起 App（App 启动 / 回前台时扫这个文件夹导入）。
     先 pm path 查通用 App 在不在：不在就不推也不拉起（app_missing）。失败 → Failure android_install_failed，facts = {reason, serial, s2arm, img, folder}"""
     def fail(text, app_found=True):
@@ -291,8 +291,11 @@ def push_to_phone(adb, serial, s2arm, img, folder):
     rc, text = _adb(adb, serial, "shell", "mkdir", "-p", IMPORT_DIR, timeout=60)
     if rc:
         fail(text)
-    for path in (img, s2arm):   # .img 先、.s2arm 后：App 认 .s2arm 时同批的 .img 已在
-        text = push_resumable(adb, serial, Path(path), f"{IMPORT_DIR}/{Path(path).name}")
+    # progress(已推字节, 总字节)：两个文件合计，每核对上一块报一次（#3081：大包推送几十分钟界面一动不动，玩家只能 adb shell ls 看文件涨）
+    sizes = [Path(x).stat().st_size for x in (img, s2arm)] if progress else [0, 0]
+    for k, path in enumerate((img, s2arm)):   # .img 先、.s2arm 后：App 认 .s2arm 时同批的 .img 已在
+        on = (lambda done, b=sum(sizes[:k]): progress(b + done, sum(sizes))) if progress else None
+        text = push_resumable(adb, serial, Path(path), f"{IMPORT_DIR}/{Path(path).name}", on)
         if text is not None:
             fail(text)
     rc, text = _adb(adb, serial, "shell", "monkey", "-p", APP_PACKAGE, "-c", "android.intent.category.LAUNCHER", "1", timeout=60)
@@ -364,7 +367,7 @@ def _chunk_matches(adb, serial, local, part, off, n):
     return rc == 0 and text.split()[:1] == [h.hexdigest()]
 
 
-def push_resumable(adb, serial, local, remote):
+def push_resumable(adb, serial, local, remote, on_progress=None):
     """#2909：把 local 推成手机上的 remote，分块推、每块核 sha256、断了续传不整份重来 → 成功 None，失败返回 adb 原文。
     先写导入文件夹里的隐藏文件 .<名字>.<字节数>-<修改时间>.part（App 只认 .s2arm / .img、跳过点开头的，半截永远不会被当成包），
     按 PUSH_CHUNK 分块经 exec-in 追加；断在块中间时回读手机上的实际大小，从那里接（已写进去的不重送）。
@@ -405,6 +408,8 @@ def push_resumable(adb, serial, local, remote):
                 have = _remote_size(adb, serial, part) or 0
         if _chunk_matches(adb, serial, local, part, ok, end - ok):
             ok, bad = end, 0
+            if on_progress:
+                on_progress(ok)   # 只报核对上的前缀：推了没核对的不算进度
             continue
         bad += 1
         if bad >= PUSH_BAD:
@@ -579,4 +584,4 @@ def _push(c, serial, result):
         raise Failure("安卓包已出好，装到手机没成功。", code="android_install_failed", internal=f"{info['code']}: {info['message']}"[-600:],
                       facts=dict(reason="adb_missing", serial=serial, s2arm=str(result["s2arm"]), img=str(result["img"]),
                                  folder=str(result["folder"]))) from None
-    push_to_phone(adb, serial, result["s2arm"], result["img"], result["folder"])
+    push_to_phone(adb, serial, result["s2arm"], result["img"], result["folder"], progress=getattr(c, "progress", None))

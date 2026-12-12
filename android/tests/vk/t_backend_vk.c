@@ -36,6 +36,7 @@
 #include "nvn_plat_vk.h"
 #include "nvn_vk_pipe_warm.h"
 #include "nvn_vk_pipe_demand.h"
+#include "nvn_diag.h"
 
 // 平台件替身：无头表面（lavapipe 没有窗口系统）。交换链、取图、呈现段、信号量与布局都是真的，校验层照查。
 const char *const *nvn_plat_vk_instance_exts(uint32_t *n) {
@@ -90,6 +91,8 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_rp_dep_narrow") && rp_dep_requested >= 0) return rp_dep_requested;
 #endif
     if (!strcmp(name, "nvk_land_readback") && g_land_test_on >= 0) return g_land_test_on;
+    // land 用例按 DQ 调用计数核 begin/end/reset 是否交给录制线程；计数只在 GPUTIME 诊断位开着时累加（nvn_vk_dq.inc DQ_COUNT），这一局两档都开它，「DQ 关着记 0 条」才不是因为没计。
+    if (!strcmp(name, "nvk_diag") && g_land_test_on >= 0) return NVN_DIAG_GPUTIME;
     if (!strcmp(name, "nvk_pool_memo") && g_pool_memo_flag >= 0) return g_pool_memo_flag;
     if (!strcmp(name, "nvk_pool_rec") && g_pool_rec_flag >= 0) return g_pool_rec_flag;
     if (!strcmp(name, "nvk_compute_warm")) return g_compute_warm < 0 ? dflt : g_compute_warm;
@@ -9398,7 +9401,10 @@ static void stg_round(nvn_gpu_buf scratch, int n, uint64_t bytes0, uint64_t step
 }
 static void c202_arm(int std_flag, const char *tag) {
     g_stg_std_flag = std_flag;
-    if (!open_backend_without_tex_upload_pool()) { g_stg_std_flag = -1; return; }
+    g_stg_pretouch_off = 1;
+    const int opened = open_backend_without_tex_upload_pool();
+    g_stg_pretouch_off = 0;
+    if (!opened) { g_stg_std_flag = -1; return; }
     nvn_gpu_buf scratch = make_buf(64, NVN_GPU_MEM_SHARED, NULL);
     uint32_t fence = 1; struct stg_stats s, p;
     int std_on = std_flag != 0;   // 缺省档（-1）与显式 1 都是「只留标准块」
@@ -9442,13 +9448,13 @@ static void c202_stg_pool(void) {
 // ---- C210：池镜像同步的暂存写按标准块切开（nvn_gpu_buf_write，stg_chunk 一节）----
 // 背景：一笔写要的暂存超过一个标准块（256 KB）时，旧做法新建一个 bytes + 4 字节的非标准块，回收表不收，段完成就销毁，下一次又是一段新映射的内存（memcpy 逐页缺页）。
 // 真机（Adreno 8 系，一款 3D 游戏的世界场景，R29 调试包）：每帧池镜像同步约 90 MB，其中约 34 MB 走这条暂存路径，主线程每秒约 20.8 万次缺页。
-// 现在：一笔超过一个标准块就按 STG_CHUNK = 262140（= 标准块 262144 - 4：arena_alloc 要 bytes + 4 字节的块，整块用满时恰好是标准块）切开；
+// 现在：一笔超过一个标准块就按 STG_CHUNK = 262144 字节切开；
 // 当前块还剩 4096 字节以上先用满它；回收表放大到 256 个位置。
 // 期望（手算，不取自被测实现；会话开始时表空、计数全 0；每轮开 A、B 两个段各一次提交，等它们的暂存块都放回，共 3 轮）：
-//  段 A：对 24 MB 目标缓冲，先写 6292456 字节（= 24 × 262140 + 1096）到偏移 12，再写 100 字节到偏移 6300000。
-//        分块：前 24 块各 262140 字节（每块只剩 4 字节，不到 4096，下一块另开）+ 1 块 1096 字节；第二笔 100 字节放进最后一块的余量。→ 暂存块 25 个、拷贝命令 26 条；
+//  段 A：对 24 MB 目标缓冲，先写 6292456 字节（= 24 × 262144 + 1000）到偏移 12，再写 100 字节到偏移 6300000。
+//        分块：前 24 块各 262144 字节 + 1 块 1000 字节；第二笔 100 字节放进最后一块的余量。→ 暂存块 25 个、拷贝命令 26 条；
 //  段 B：先写 100000 字节到偏移 7000000，再写 300000 字节到偏移 7200000，最后把第一笔的区间用新内容再写一遍（100000 字节，与第一笔重叠：两次写同一段，之间必须有屏障）。
-//        第一笔占一个新块（余 162144）；第二笔 300000 超过一块：当前块余量 162144 在 [4096, 262140) 之内，先写 162144，余下 137856 放进新的标准块（余 124288）；
+//        第一笔占一个新块（余 162144）；第二笔 300000 超过一块：当前块余量 162144 在 [4096, 262144) 之内，先写 162144，余下 137856 放进新的标准块（余 124288）；
 //        第三笔 100000 放进这块的余量。→ 暂存块 2 个、拷贝命令 1 + 2 + 1 = 4 条。
 //  每轮写 5 笔，2 笔超过一块，使用 27 个块。逐条档发 30 条拷贝命令。默认合并档在 A、B 各合并一组同源区域，发 28 条。
 //  B 第三笔覆盖第一笔，仍插入写后写屏障。两档的暂存池期望相同：
@@ -9456,7 +9462,7 @@ static void c202_stg_pool(void) {
 //        第 2、3 轮 命中 27 / 没命中 0 / 新建 0，放回再留 27、累计 54、81。
 //  内容：每轮写完核对目标缓冲里写入区逐字节等于源（段 B 第一笔的区间要是第三笔的新内容；源每轮换种子，旧内容蒙混不过去），空隙保持开局的哨兵 0xEE（切错偏移 / 越界写会改到它）。
 //  同步校验：整个单跑过程不许有 Validation Error / SYNC-HAZARD（一笔写之间缺屏障、或把屏障漏掉，段 B 的重叠两笔会报写后写冒险）。
-//  表的上限：一笔写 264 × 262140 = 69204960 字节（264 个整块），段完成放回：表里留 256（SEGPOOL_STG_BIG_N）、表满没留 8；
+//  表的上限：一笔写 264 × 262144 = 69206016 字节（264 个整块），段完成放回：表里留 256（SEGPOOL_STG_BIG_N）、表满没留 8；
 //        紧接着再写一次同样的：命中 256 / 没命中 8（表被放大的上限封住，内存有界）。
 struct stg_wr_stats { uint64_t hit, miss, kept, rej, full, n, bytes, copies, big, nblk, nbytes; int seen; };
 static void stg_wr_cb(void *u, const char *name, uint64_t v) {
@@ -9489,7 +9495,9 @@ static void c210_wait_returned(uint64_t target, const char *what) {
 static void c210_arm(int batch_on) {
     enum { DST = 24 << 20, A1N = 6292456, A1O = 12, A2N = 100, A2O = 6300000, B1N = 100000, B1O = 7000000, B2N = 300000, B2O = 7200000 };
     g_xfer_batch_off = !batch_on;
+    g_stg_pretouch_off = 1;
     const int opened = open_backend();
+    g_stg_pretouch_off = 0;
     g_xfer_batch_off = 0;
     CHECK(opened, "C210 开会话：batch=%d", batch_on);
     if (!opened) return;
@@ -9540,7 +9548,7 @@ static void c210_arm(int batch_on) {
         for (int g = 0; g < 5; g++) { uint64_t bad = c210_sentinel(m, gaps[g][0], gaps[g][1]); CHECK(bad == UINT64_MAX, "C210 第 %d 轮：空隙 [%llu, %llu) 的哨兵在 %llu 处被改写", r, (unsigned long long)gaps[g][0], (unsigned long long)gaps[g][1], (unsigned long long)bad); }
     }
     {   // 表的上限
-        enum { CH = 262140, NB = 264 };
+        enum { CH = 262144, NB = 264 };
         const uint64_t total = (uint64_t)NB * CH;
         nvn_gpu_buf big_dst = make_buf(total, NVN_GPU_MEM_SHARED, NULL);
         uint8_t *src = malloc(total);
@@ -9562,7 +9570,7 @@ static void c210_arm(int batch_on) {
                 CHECK(s.hit - p.hit == whit && s.miss - p.miss == wmiss && s.kept - p.kept == 256 && s.full - p.full == 8 && s.rej - p.rej == 0,
                       "C210 表的上限 第 %d 遍：命中 %llu / 没命中 %llu / 留 256 / 表满没留 8 / 非标准 0 → %llu/%llu/%llu/%llu/%llu", pass + 1, (unsigned long long)whit, (unsigned long long)wmiss,
                       (unsigned long long)(s.hit - p.hit), (unsigned long long)(s.miss - p.miss), (unsigned long long)(s.kept - p.kept), (unsigned long long)(s.full - p.full), (unsigned long long)(s.rej - p.rej));
-                CHECK(!memcmp(buf_cpu(big_dst), src, total), "C210 表的上限 第 %d 遍：69204960 字节内容与源不符", pass + 1);
+                CHECK(!memcmp(buf_cpu(big_dst), src, total), "C210 表的上限 第 %d 遍：69206016 字节内容与源不符", pass + 1);
             }
         }
         free(src); nvn_gpu_buf_release(big_dst, NULL, NULL);
@@ -9572,7 +9580,34 @@ out:
     if (dst) nvn_gpu_buf_release(dst, NULL, NULL);
     nvn_gpu_err ce; CHECK(OK(nvn_gpu_close(5000000000ull, &ce)), "C210 close：%d %s", ce.rc.code, ce.why);
 }
+// 新块从偏移 0 开始。正好占满标准块的请求不应因对齐跨入大块池。
+static void c210_exact_block(int pool_on) {
+    g_stg_pretouch_off = 1;
+    const int opened = pool_on ? open_backend() : open_backend_without_tex_upload_pool();
+    g_stg_pretouch_off = 0;
+    if (!opened) return;
+    const uint64_t block = 256u << 10;
+    nvn_gpu_err e;
+    nvn_gpu_cmd c = begin_cmd();
+    if (c) {
+        nvn_gpu_slice a = {0}, b = {0}, d = {0};
+        const struct stg_wr_stats before = stg_wr_read();
+        nvn_gpu_rc r = nvn_gpu_arena_alloc(c, block, 256, &a, &e);
+        CHECK(OK(r) && a.off == 0, "C210 exact first slice: %d", r.code);
+        const struct stg_wr_stats first = stg_wr_read();
+        CHECK(first.nbytes - before.nbytes == block, "C210 exact pool=%d expected 262144 bytes, got %llu",
+              pool_on, (unsigned long long)(first.nbytes - before.nbytes));
+        r = nvn_gpu_arena_alloc(c, 1, 4, &b, &e);
+        CHECK(OK(r) && b.buf != a.buf && b.off == 0, "C210 exact next block: %d", r.code);
+        r = nvn_gpu_arena_alloc(c, block - 256, 256, &d, &e);
+        CHECK(OK(r) && d.buf == b.buf && d.off == 256, "C210 exact aligned tail: %d", r.code);
+        nvn_gpu_cmd_abort(c);
+    }
+    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "C210 exact close: %s", e.why);
+}
 static void c210_stg_chunk(void) {
+    c210_exact_block(1);
+    c210_exact_block(0);
     c210_arm(1);
     c210_arm(0);
 }
@@ -11853,6 +11888,14 @@ static int present_upscale_only(void) {
     return g_fail ? 1 : 0;
 }
 
+// 期望规则（#3078）：先向下找不低于 2x 的支持档；向下只剩 1x 时向上取最近的支持档（≤16x）；都没有才 1x。
+//   按宿主支持集合独立算，不调被测实现。
+static uint32_t c1072_expect(uint32_t want, VkSampleCountFlags have) {
+    for (uint32_t n = want; n > 1; n >>= 1) if (have & n) return n;
+    for (uint32_t n = want << 1; n <= 16; n <<= 1) if (have & n) return n;
+    return (have & 1) ? 1 : 0;
+}
+
 // 设备真实支持集合提供独立期望；只检查缺失的档，不能把支持原数当降级证据。
 static void c1072_msaa_red(const char *dir) {
     VkImageFormatProperties ip = {0};
@@ -11864,10 +11907,9 @@ static void c1072_msaa_red(const char *dir) {
     unsigned ran = 0;
     const uint32_t wants[] = {2, 8};
     for (unsigned i = 0; i < 2; i++) {
-        uint32_t want = wants[i], expected = want;
+        uint32_t want = wants[i], expected = c1072_expect(want, ip.sampleCounts);
         if (ip.sampleCounts & want) continue;
-        while (expected > 1 && !(ip.sampleCounts & expected)) expected >>= 1;
-        if (!(ip.sampleCounts & expected)) continue;
+        if (!expected) continue;
         nvn_gpu_tex_desc td = {0}; td.d.target = NVN_TEXTURE_TARGET_2D_MULTISAMPLE;
         td.d.format = NVN_FORMAT_RGBA8; td.d.width = td.d.height = 4;
         td.d.depth = td.d.levels = 1; td.d.samples = (int)want; td.usage = NVN_GPU_TEX_RENDER;
@@ -11941,16 +11983,24 @@ static void c1072_msaa_red(const char *dir) {
     } else printf("C1072 diagnostic R8 case unavailable, mask=%#x rc=%d\n", (unsigned)r8.sampleCounts, (int)r8rc);
 }
 
-// 真实 SPIR-V 声明 sampler2DMS；降为单采样后必须在绑定前拒绝，不能向驱动发错类型的图。
+// 真实 SPIR-V 声明 sampler2DMS。#3078：宿主缺 2x 时 2x 贴图应升到最近的支持档（Mali-G610 报 1/4x → 4x），
+//   绑给多重采样着色器照常提交；只有真落到 1x 时才在绑定前具名拒绝，不能向驱动发错类型的图。
 static void c1072_sample_guard(const char *dir) {
     nvn_gpu_tex_desc td = {0}; td.d.target = NVN_TEXTURE_TARGET_2D_MULTISAMPLE;
     td.d.format = NVN_FORMAT_RGBA8; td.d.width = td.d.height = 4; td.d.depth = td.d.levels = 1; td.d.samples = 2;
     td.usage = NVN_GPU_TEX_RENDER | NVN_GPU_TEX_SAMPLED;
+    VkImageFormatProperties ip = {0};
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkResult qr = vkGetPhysicalDeviceImageFormatProperties(g_dev.physical, VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &ip);
+    CHECK(qr == VK_SUCCESS, "C1072 sampled format query rc=%d", (int)qr);
+    const uint32_t expected = qr == VK_SUCCESS ? c1072_expect(2, ip.sampleCounts) : 0;
     nvn_gpu_err e = {0}; nvn_gpu_tex tex = NULL;
     CHECK(OK(nvn_gpu_tex_create(&td, &tex, &e)) && tex, "C1072 sampled target: %s", e.why);
     if (!tex) return;
     nvn_gpu_tex_info info = {0}; nvn_gpu_tex_info_get(tex, &info);
-    CHECK(info.samples == 1, "C1072 sampled target must be downgraded to 1x");
+    CHECK(info.samples == expected, "C1072 2x sampled actual=%u expect=%u support=%#x", info.samples, expected, (unsigned)ip.sampleCounts);
     nvn_gpu_layout_ent ent = {0}; ent.cls = NVN_GPU_RES_TEX_SAMP; ent.count = 1;
     ent.access = NVN_GPU_ACC_R; ent.stages = 1u << NVN_GPU_SH_FS;
     nvn_gpu_layout fl = {0}; fl.ent = &ent; fl.nent = 1;
@@ -11971,12 +12021,18 @@ static void c1072_sample_guard(const char *dir) {
             pass.color[0].view = ov; pass.color[0].load = NVN_GPU_LOAD_CLEAR; pass.color[0].store = NVN_GPU_STORE_STORE;
             nvn_gpu_pass_begin(c, &pass); nvn_gpu_set_pipe(c, pipe);
             nvn_gpu_binding b = {0}; b.cls = NVN_GPU_RES_TEX_SAMP; b.u.ts.view = tv; b.u.ts.samp = samp;
-            nvn_gpu_bind(c, NVN_GPU_SH_FS, &b, 1);
+            nvn_gpu_bind(c, NVN_GPU_SH_FS, &b, 1); nvn_gpu_pass_end(c);
             nvn_gpu_rc cr = nvn_gpu_cmd_commit(c, 1, on_done, NULL, &e);
-            CHECK(cr.code == NVN_GPU_E_UNSUPPORTED && strstr(e.why, "msaa_sampled_single"),
-                  "C1072 single sample must reject MS shader before draw: rc=%d %s", cr.code, e.why);
-            if (cr.code == NVN_GPU_E_UNSUPPORTED && strstr(e.why, "msaa_sampled_single"))
-                printf("C1072 guard sampled: rejected before draw\n");
+            if (info.samples == 1) {
+                CHECK(cr.code == NVN_GPU_E_UNSUPPORTED && strstr(e.why, "msaa_sampled_single"),
+                      "C1072 single sample must reject MS shader before draw: rc=%d %s", cr.code, e.why);
+                if (cr.code == NVN_GPU_E_UNSUPPORTED && strstr(e.why, "msaa_sampled_single"))
+                    printf("C1072 guard sampled: rejected before draw\n");
+            } else {
+                CHECK(OK(cr), "C1072 %ux MS texture binds to MS shader and commits: rc=%d %s", info.samples, cr.code, e.why);
+                if (OK(cr)) { CHECK(OK(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &e)), "C1072 sampled fence: %s", e.why);
+                    printf("C1072 sampled 2x -> %ux: bound to MS shader, committed\n", info.samples); }
+            }
             nvn_gpu_samp_release(samp); nvn_gpu_view_release(tv); nvn_gpu_view_release(ov); nvn_gpu_tex_release(out);
         }
         nvn_gpu_shader_release(vs); nvn_gpu_shader_release(fs);
@@ -11987,8 +12043,9 @@ static void c1072_sample_guard(const char *dir) {
 static void c1072_attachment_guard(void) {
     nvn_gpu_tex_desc td = {0}; td.d.target = NVN_TEXTURE_TARGET_2D_MULTISAMPLE;
     td.d.format = NVN_FORMAT_RGBA8; td.d.width = td.d.height = 4; td.d.depth = td.d.levels = 1; td.d.samples = 2; td.usage = NVN_GPU_TEX_RENDER;
-    nvn_gpu_tex a = NULL, b = NULL; nvn_gpu_err e = {0};
-    CHECK(OK(nvn_gpu_tex_create(&td, &a, &e)) && a, "C1072 1x attachment: %s", e.why);
+    // 1x 一侧用普通二维渲染目标：2x 现在会升档（#3078），不再能靠宿主缺 2x 造出不一致的一对
+    nvn_gpu_tex a = make_tex(4, 4, NVN_FORMAT_RGBA8, NVN_GPU_TEX_RENDER), b = NULL; nvn_gpu_err e = {0};
+    CHECK(a != NULL, "C1072 1x attachment");
     td.d.samples = 4; CHECK(OK(nvn_gpu_tex_create(&td, &b, &e)) && b, "C1072 4x attachment: %s", e.why);
     if (a && b) {
         nvn_gpu_view av = make_view(a), bv = make_view(b); nvn_gpu_cmd c = begin_cmd();
@@ -12408,6 +12465,17 @@ static void test_land_readback(int fail_invalidate) {
     }
     nvn_gpu_vk_test_land_gate(NULL);
     g_land_test_on = -1;
+    {   // 命令缓冲 begin/end 与整池 reset 是否真的交给录制线程：DQ=1 时三类都必须有记录，DQ=0 时一条也不许记。
+        extern uint64_t nvn_vk_dbg_dq_opcnt(const char *name);
+        const uint64_t nb = nvn_vk_dbg_dq_opcnt("begin_command_buffer"), ne = nvn_vk_dbg_dq_opcnt("end_command_buffer"),
+                       nr = nvn_vk_dbg_dq_opcnt("reset_command_pool");
+        if (getenv("S2A_TEST_NVK_DQ"))
+            CHECK(nb > 0 && ne > 0 && nr > 0, "land: DQ 未接管 begin/end/reset（记录 %llu/%llu/%llu）",
+                  (unsigned long long)nb, (unsigned long long)ne, (unsigned long long)nr);
+        else
+            CHECK(nb == 0 && ne == 0 && nr == 0, "land: DQ 关着仍记录了 begin/end/reset（%llu/%llu/%llu）",
+                  (unsigned long long)nb, (unsigned long long)ne, (unsigned long long)nr);
+    }
 }
 
 enum { LAND_PAGE = 4096, LAND_BITMAP_BYTES = 256 * 1024 };

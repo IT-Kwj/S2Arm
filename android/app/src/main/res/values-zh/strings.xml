@@ -451,4 +451,25 @@
     <string name="settings_toggle_fullscreen">满屏</string>
     <string name="settings_fullscreen_patch_note">社区满屏补丁接管</string>
     <string name="game_back_confirm">再按一次返回键退出游戏</string>
+    <string name="gpu_driver_import">导入第三方驱动…</string>
+    <string name="gpu_driver_zip">从 zip 包导入</string>
+    <string name="gpu_driver_folder">从文件夹导入</string>
+    <string name="gpu_driver_clear">恢复系统驱动</string>
+    <string name="gpu_driver_none">当前驱动：系统驱动</string>
+    <string name="gpu_driver_current">当前驱动：%1$s（下次启动游戏生效）</string>
+    <string name="gpu_driver_ok">已导入驱动 %1$s，下次启动游戏生效</string>
+    <string name="gpu_driver_cleared">已恢复系统驱动，下次启动游戏生效</string>
+    <string name="gpu_driver_not_archive">这个文件不是 zip 包</string>
+    <string name="gpu_driver_too_big">驱动包太大（最多 256 个文件、512 MB）</string>
+    <string name="gpu_driver_bad">这个不像驱动包（需要 meta.json 的 libraryName 和对应的库文件）</string>
+    <string name="gpu_driver_no_external">App 没有可用的外部存储目录来记录选择</string>
+    <string name="gpu_driver_io">导入失败，请重试</string>
+    <string name="gpu_driver_io_detail">导入失败：%1$s</string>
+    <string name="gpu_readiness_open">GPU 就绪检查…</string>
+    <string name="gpu_readiness_title">GPU 就绪检查</string>
+    <string name="gpu_readiness_copy">复制</string>
+    <string name="gpu_readiness_copied">报告已复制</string>
+    <string name="gpu_readiness_system">系统驱动</string>
+    <string name="gpu_readiness_empty">还没有设备档案：先启动一局游戏，再看这里。</string>
+    <string name="gpu_driver_known_bad">注意：%1$s 是已知有问题的版本（部分 Adreno 机型会花屏、菜单破损）。仍然导入了；游戏画错就换一个驱动。</string>
 </resources>

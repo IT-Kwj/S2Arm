@@ -454,4 +454,25 @@
     <string name="settings_toggle_fullscreen">Full screen</string>
     <string name="settings_fullscreen_patch_note">Community full-screen patch</string>
     <string name="game_back_confirm">Press Back again to exit the game</string>
+    <string name="gpu_driver_import">Import a third-party GPU driver…</string>
+    <string name="gpu_driver_zip">From a .zip package</string>
+    <string name="gpu_driver_folder">From a folder</string>
+    <string name="gpu_driver_clear">Use the system driver again</string>
+    <string name="gpu_driver_none">Current driver: system</string>
+    <string name="gpu_driver_current">Current driver: %1$s (takes effect the next time a game starts)</string>
+    <string name="gpu_driver_ok">Driver %1$s imported; it takes effect the next time a game starts</string>
+    <string name="gpu_driver_cleared">Back to the system driver; it takes effect the next time a game starts</string>
+    <string name="gpu_driver_not_archive">That file is not a .zip package</string>
+    <string name="gpu_driver_too_big">That driver package is too large (at most 256 files and 512 MB)</string>
+    <string name="gpu_driver_bad">That does not look like a driver package (it needs meta.json with libraryName and the library file)</string>
+    <string name="gpu_driver_no_external">This app has no external storage folder to record the selection in</string>
+    <string name="gpu_driver_io">Import failed; please try again</string>
+    <string name="gpu_driver_io_detail">Import failed: %1$s</string>
+    <string name="gpu_readiness_open">GPU readiness check…</string>
+    <string name="gpu_readiness_title">GPU readiness</string>
+    <string name="gpu_readiness_copy">Copy</string>
+    <string name="gpu_readiness_copied">Report copied</string>
+    <string name="gpu_readiness_system">System driver</string>
+    <string name="gpu_readiness_empty">No device profile yet. Start a game once, then open this again.</string>
+    <string name="gpu_driver_known_bad">Note: %1$s is a known problematic build (striped picture or broken menus on some Adreno phones). Imported anyway; pick another driver if the game draws wrong.</string>
 </resources>

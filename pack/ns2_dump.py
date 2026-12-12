@@ -345,7 +345,10 @@ def write_image(rom, out):
     finally:
         os.unlink(lst)
     if r.returncode:
-        red(f'建 romfs.std 失败（nx_unpack 退出 {r.returncode}）：{(r.stderr or "").strip()[-300:]}')
+        # nx_unpack 自己失败的每条路径都先往标准错误写一行红字；非 0 又一个字节都没有 = 刚启动就被外部结束（#3081 Windows：退出码 5、0 字节，再跑就好）
+        why = (r.stderr or '').strip()[-300:] or ('没有任何输出：刚启动就被结束，不是 nx_unpack 自己退出的；'
+                                                  '装了安全软件的话，把 S2Arm 安装目录和游戏库目录加进信任后再试')
+        red(f'建 romfs.std 失败（nx_unpack 退出 {r.returncode}）：{why}')
 
 
 def same_file(rb, ru, limit=64):

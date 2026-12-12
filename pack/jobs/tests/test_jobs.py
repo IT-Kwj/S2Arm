@@ -906,6 +906,41 @@ class JobsTests(unittest.TestCase):
             self.assertEqual(trim.call_count, 2, 'failed packaging must not trim caches')
             self.assertEqual(cache.read_bytes(), b'synthetic reusable AIR')
 
+    def test_run_logs_tool_silent_exit(self):
+        # #3081 Windows：工具刚启动就被外部结束（退出码 5、0 字节输出）。期望（手写）：不自动重跑（维护者 12-12：退避兜底不是根修），
+        #   ① 零输出非 0 → tool_exit、只跑 1 次，日志一行黄字记退出码与 CPU / I/O（CPU 0 毫秒、I/O 0.0 MB）
+        #   ② 有输出的非 0 退出不打这行
+        import shlex
+        from unittest.mock import patch
+        d = self.root / "silent"; d.mkdir()
+        def tool(name, body):
+            n = d / (name + ".n"); q = shlex.quote(str(n))
+            return ["bash", "-c", f'c=$(cat {q} 2>/dev/null || echo 0); echo $((c+1)) > {q}; {body}'], n
+        with patch.object(type(self.c), "_tool_usage", lambda self, p: (0, 0)):
+            args, n = tool("quiet", "exit 5")
+            with self.assertRaises(Failure) as quiet:
+                self.c.run(args, log=d / "quiet.log")
+            self.assertEqual((int(n.read_text()), quiet.exception.code), (1, "tool_exit"))
+            self.assertIn("工具没有任何输出就退出：退出码 5、CPU 0 毫秒、I/O 0.0 MB", (d / "quiet.log").read_text())
+            args, n = tool("said", "echo 自己报的错; exit 5")
+            with self.assertRaises(Failure):
+                self.c.run(args, log=d / "said.log")
+            self.assertNotIn("工具没有任何输出就退出", (d / "said.log").read_text())
+
+    def test_run_says_once_when_windows_runtime_missing(self):
+        # #3081：Windows 上请求没带 resources、私有目录也没有 Runtime\\s2arm_env.cmd → 作业照常跑，日志点明一次（同一作业跑两个工具也只一次）；
+        #   带了 resources 不说。期望（手写）
+        from unittest.mock import patch
+        d = self.root / "noruntime"; d.mkdir()
+        with patch.object(type(self.c), "_on_windows", lambda self: True):
+            self.c.r.pop("resources", None)
+            self.c.run(["true"], log=d / "a.log"); self.c.run(["true"], log=d / "b.log")
+            self.c._said_no_runtime = False
+            self.c.r["resources"] = str(d)
+            self.c.run(["true"], log=d / "c.log")
+        said = [(d / n).read_text().count("作业请求没有 resources") for n in ("a.log", "b.log", "c.log")]
+        self.assertEqual(said, [1, 0, 0])
+
     def test_run_reaps_leftover_session_processes(self):
         # 10-26 0100C2500FC20000 Spare-host：工具退出后，留在它会话里的孙进程（dl_gen 超时只杀 metal-tt，air-tt 过继给 launchd 继续编）要收掉；
         #   有意活得比任务久、自立会话的（宽屏自动出表，perl setsid）不收

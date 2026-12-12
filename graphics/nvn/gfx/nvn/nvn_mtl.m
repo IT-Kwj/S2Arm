@@ -183,7 +183,10 @@ static uint64_t g_vt_addr[31]; static uint32_t g_vt_valid;
 static uint64_t g_vbuf_resolve, g_vbuf_reuse, g_vbuf_set, g_vbuf_skip;
 static id g_present_args;   // tab_new
 static id<MTLBuffer> g_present_uv[3];
-static uint64_t g_present_alloc_fence[3];
+// 上屏分配器（按票号 % 3 轮用）在 GPU 上还有命令缓冲：提交时置、这次提交的完成回调清。不能用 g_pq_done 判——它是「已交出」，
+//   显示链接回调取下一张时就把上一张记成交出、后台丢帧与卡顿兜底也直接推进它，都不等 GPU 做完；GPU 落后三次上屏时按它放行，
+//   reset 掉的分配器底下还有在跑的命令缓冲 → GPU 地址缺页（门禁机同时跑多组图形单测时 fps30 / interval 1 链接档出过两次，随后 GPU 重启）
+static BOOL g_present_alloc_busy[3];
 static pthread_mutex_t g_pq_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_pq_cv = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t g_link_cv = PTHREAD_COND_INITIALIZER;
@@ -24920,11 +24923,12 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
         while (g_present_fsr_slots[alloc_i] && g_present_fsr_slots[alloc_i]->busy) pthread_cond_wait(&g_pq_cv, &g_pq_mu);
         pthread_mutex_unlock(&g_pq_mu);
     }
-    if (g_present_alloc_fence[alloc_i]) {
-        DM_BLOCK_BEGIN(); pthread_mutex_lock(&g_pq_mu);
-        while (g_pq_done < g_present_alloc_fence[alloc_i]) pthread_cond_wait(&g_pq_cv, &g_pq_mu);
+    pthread_mutex_lock(&g_pq_mu);
+    if (g_present_alloc_busy[alloc_i]) {
+        pthread_mutex_unlock(&g_pq_mu); DM_BLOCK_BEGIN(); pthread_mutex_lock(&g_pq_mu);
+        while (g_present_alloc_busy[alloc_i]) pthread_cond_wait(&g_pq_cv, &g_pq_mu);
         pthread_mutex_unlock(&g_pq_mu); DM_BLOCK_END();
-    }
+    } else pthread_mutex_unlock(&g_pq_mu);
     id<MTL4CommandBuffer> cb = nil; id<MTLCommandBuffer> cb3 = nil;
     if (g_m3) {
         cb3 = [g_q3 commandBuffer];   // retained references: keeps the drawable and the source until it is done
@@ -24954,9 +24958,9 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
     if (fsrs) fb_add(o, ^(id f) { (void)f; pthread_mutex_lock(&g_pq_mu); fsrs->busy = NO; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu); });
     fb_add(o, ^(id<MTL4CommitFeedback> f) {
         if (f.error && !mtl_gpu_cb_error(f.error, "present", ticket)) MLOG("【红】 display command buffer error: %s", f.error.description.UTF8String);
-        pthread_mutex_lock(&g_pq_mu); if (aa) aa->busy = NO; if (fxs) fxs->busy = NO; if (ticket > g_pq_done) g_pq_done = ticket; g_pq_inflight--; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
+        pthread_mutex_lock(&g_pq_mu); if (aa) aa->busy = NO; if (fxs) fxs->busy = NO; g_present_alloc_busy[alloc_i] = NO; if (ticket > g_pq_done) g_pq_done = ticket; g_pq_inflight--; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
     });
-    pthread_mutex_lock(&g_pq_mu); if (aa) aa->busy = YES; if (fxs) fxs->busy = YES; g_pq_inflight++; pthread_mutex_unlock(&g_pq_mu);
+    pthread_mutex_lock(&g_pq_mu); if (aa) aa->busy = YES; if (fxs) fxs->busy = YES; g_present_alloc_busy[alloc_i] = YES; g_pq_inflight++; pthread_mutex_unlock(&g_pq_mu);
     if (fsrs) { pthread_mutex_lock(&g_pq_mu); fsrs->busy = YES; pthread_mutex_unlock(&g_pq_mu); }   // FSR 槽
     if (g_m3) { present_m3(cb3, dr, ticket, period, target_ts); m3_commit(cb3, o, nil, 0); atomic_store(&g_prs_committed, ticket); atomic_store(&g_prs_called, ticket); }   // Metal 3：present 随命令缓冲
     else {
@@ -24980,7 +24984,6 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
         }
     }
     if (!g_m3) [g_q4 signalDrawable:dr];
-    g_present_alloc_fence[alloc_i] = ticket;
     if (g_m3) { (void)frame; return 1; }   // presented by its command buffer (present_m3)
 #if TARGET_OS_SIMULATOR   // The iOS simulator SDK has no presentation-time callback and no minimum display duration (used only for picture acceptance, display-link ticks are not counted)
     (void)period; [dr present];

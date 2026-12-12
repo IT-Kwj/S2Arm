@@ -434,7 +434,7 @@ case "$mode" in
     --asan) cflags+=(-fsanitize=address,undefined -fno-omit-frame-pointer) ;;
     --shown-only) cflags+=(-DS2A_C883_TEST=1) ;;
     --pipe-call-lifetime) cflags+=(-DS2A_BACKEND_PIPE_CALL_TEST=1) ;;
-    ""|--rp-dep-mode|--pipe-cache-tail|--pipe-creation-feedback|--high-binding|--index-only|--pipe-creation-feedback-neg-valid|--sampler-minmax-only|--c63-same-view|--stencil8-only|--read-texels-core|--ds-upload-only|--gpu-deswizzle|--gpu-deswizzle-neg-height|--gpu-deswizzle-neg-stride|--gpu-deswizzle-neg-barrier|--msaa-only|--msaa-neg-pick|--msaa-neg-pipe|--msaa-neg-sampled|--msaa-neg-attachment|--present-only|--present-upscale|--separate-core|--separate-neg-sampler|--tbuf-core|--tbuf-compiler-core|--tbuf-neg-resolve|--tbuf-neg-format|--tbuf-neg-elements|--gs-only|--gs-compiler|--gs-core|--gs-no-cap|--gs-occ|--gs-occ-neg|--gs-neg-stage|--gs-neg-flags|--gs-neg-cap|--clear-capacity|--clear-capacity-neg|--land-readback|--compute-warm-core|--cmdpool-only|--cmdpool-neg|--clear-att-only|--fb-pool-only) ;;
+    ""|--rp-dep-mode|--pipe-cache-tail|--pipe-creation-feedback|--high-binding|--index-only|--pipe-creation-feedback-neg-valid|--sampler-minmax-only|--c63-same-view|--stencil8-only|--read-texels-core|--ds-upload-only|--gpu-deswizzle|--gpu-deswizzle-neg-height|--gpu-deswizzle-neg-stride|--gpu-deswizzle-neg-barrier|--msaa-only|--msaa-neg-pick|--msaa-neg-pipe|--msaa-neg-sampled|--msaa-neg-up|--msaa-neg-attachment|--present-only|--present-upscale|--separate-core|--separate-neg-sampler|--tbuf-core|--tbuf-compiler-core|--tbuf-neg-resolve|--tbuf-neg-format|--tbuf-neg-elements|--gs-only|--gs-compiler|--gs-core|--gs-no-cap|--gs-occ|--gs-occ-neg|--gs-neg-stage|--gs-neg-flags|--gs-neg-cap|--clear-capacity|--clear-capacity-neg|--land-readback|--compute-warm-core|--cmdpool-only|--cmdpool-neg|--clear-att-only|--fb-pool-only) ;;
     *) echo "未知参数：${mode}（可用 --tsan / --asan）" >&2; exit 64 ;;
 esac
 # 撤改只写入临时源码副本；逐项必须红在指定行为断言。
@@ -482,15 +482,21 @@ if [[ "$mode" == --msaa-neg-* ]]; then
 import pathlib, sys
 mode, source, target = sys.argv[1:]
 s = pathlib.Path(source).read_text()
+UP = '    if (want > 1) for (uint32_t n = want << 1; n <= 16; n <<= 1) if (available & n) return n;\n'
 changes = {
     '--msaa-neg-pick': ('uint32_t actual = samples <= 16 ? msaa_pick(samples, ip.sampleCounts) : 0;', 'uint32_t actual = 0;'),
     '--msaa-neg-pipe': ('c->pass_natt && p->pass && p->actual_samples != c->pass_samples', 'c->pass_natt && p->pass && 0 && p->actual_samples != c->pass_samples'),
-    '--msaa-neg-sampled': ('if (bt && bt->samples == 1 && (bt->target', 'if (bt && 0 && bt->samples == 1 && (bt->target'),
+    # 守卫负控要先落到 1x：一并去掉向上取档（#3078），否则宿主缺 2x 时贴图升到 4x、守卫根本不触发
+    '--msaa-neg-sampled': [(UP, ''), ('if (bt && bt->samples == 1 && (bt->target', 'if (bt && 0 && bt->samples == 1 && (bt->target')],
+    # #3078 负控：退回「只向下」→ 2x 落到 1x，C1072 采样用例必须红在升档断言
+    '--msaa-neg-up': [(UP, '')],
     '--msaa-neg-attachment': ('if (attachment_samples && attachment_samples != n) { set_sticky(c, NVN_GPU_E_UNSUPPORTED, "msaa_attachment_mismatch: 颜色附件样本数不一致"); return; }', 'if (0 && attachment_samples && attachment_samples != n) { set_sticky(c, NVN_GPU_E_UNSUPPORTED, "msaa_attachment_mismatch: 颜色附件样本数不一致"); return; }'),
 }
-a, b = changes[mode]
-if s.count(a) != 1: raise SystemExit('MSAA negative control anchor changed: ' + mode)
-pathlib.Path(target).write_text(s.replace(a, b))
+edits = changes[mode]
+for a, b in (edits if isinstance(edits, list) else [edits]):
+    if s.count(a) != 1: raise SystemExit('MSAA negative control anchor changed: ' + mode)
+    s = s.replace(a, b)
+pathlib.Path(target).write_text(s)
 PYMSAA
     src[1]="$out/msaa_mutant.c"
 fi
@@ -806,7 +812,8 @@ if [[ "$mode" == --msaa-* ]]; then
         exit "$rc"
     fi
     case "$mode" in
-        --msaa-neg-pick) expected='C1072 2x requested, expect 1x image' ;;
+        --msaa-neg-pick) expected='C1072 2x requested, expect ' ;;
+        --msaa-neg-up) expected='C1072 2x sampled actual=1 expect=' ;;
         --msaa-neg-pipe) expected='C1072 pipeline mismatch rejected before draw' ;;
         --msaa-neg-sampled) expected='C1072 single sample must reject MS shader before draw' ;;
         --msaa-neg-attachment) expected='C1072 inconsistent attachments rejected before renderpass' ;;

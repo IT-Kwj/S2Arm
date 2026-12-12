@@ -286,6 +286,50 @@ int main(void) {
             uint32_t a = px_at(tex_mtl(&d2), 0, 0), b = px_at(tex_mtl(&d2), 1279, 719);
             VERIFY(a == 0xffff0000u && b == 0xffff0000u, "⑯b 源图经后端清红、同一次提交里同尺寸 RGBA8 → BGRA8 Downsample（编码线程%s）：(0, 0) = %08x、(1279, 719) = %08x（期望都是 ffff0000）", rec_on() ? "开" : "关", a, b);
         }
+        {   // ⑰ 窄屏加高下（k = 1、ky > 1，如 16:10）：片元采样与加高渲染目标共享存储（g_alias）的另一个未登记序号时，
+            //   按存储加高补登记成渲染目标（widen_glue.inc wd_draw_），不得当成 CPU 供图起 16:9 原比例页并上下清黑（0100A3501946E000 实局黑条成因）
+            static tex_t rt_src, alias_src, dst;
+            make_tex(&rt_src, 1280, 720, 1); make_tex(&dst, 1280, 720, 1);
+            nvn_be_sub_begin(); memset(&R.rt, 0, sizeof R.rt); R.rt.n = 2; R.rt.color[0] = &rt_src; R.rt.color[1] = &dst; R.has_rt = 1; wd_widen_rts(); rp_end();
+            uint64_t f0 = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f0, 10000000000ull));
+            REQUIRE(tex_mtl(&rt_src).width == 1280 && tex_mtl(&rt_src).height == 878);
+            REQUIRE(tex_mtl(&dst).width == 1280 && tex_mtl(&dst).height == 878);
+            alias_src = rt_src; alias_src.serial = nvn_new_serial();
+            nvn_be_tex_init(&alias_src); REQUIRE(tex_mtl(&alias_src) == tex_mtl(&rt_src));
+            nvn_be_reg_tex(1, &alias_src, NULL);
+            memset(&S, 0, sizeof S); S.tex[1][0] = 1; S.has_vp = 1; S.vp[0][2] = 1280; S.vp[0][3] = 720; S.chmask.mask = 0xf;
+            memset(&R.rt, 0, sizeof R.rt); R.rt.n = 1; R.rt.color[0] = &dst; R.has_rt = 1;
+            NvShader *fs = [NvShader new]; fs->rf.nb = 1; fs->rf.b = calloc(1, sizeof *fs->rf.b); REQUIRE(fs->rf.b);
+            fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = 0}; snprintf(fs->key, sizeof fs->key, "t_alias_tall");
+            NvProg *pr = [NvProg new]; pr->sh[1] = fs;
+            uint64_t rereg0 = g_wd_new_by_src[3];
+            wd_draw(pr);
+            VERIFY(g_wd_mode != S2A_WIDEN_PAGE && !g_wd_row_on && g_wd_new_by_src[3] > rereg0,
+                   "⑰ 加高屏采样共享存储的未登记贴图：画法 %d（非原比例页 %d）、上下清黑条 %d（期望 0）、采样补登记 %llu → %llu（改前只比宽、误起原比例页清黑）",
+                   g_wd_mode, S2A_WIDEN_PAGE, g_wd_row_on, (unsigned long long)rereg0, (unsigned long long)g_wd_new_by_src[3]);
+            S.tex[1][0] = 0; nvn_be_reg_tex(1, NULL, NULL); memset(&R.rt, 0, sizeof R.rt); R.has_rt = 0; memset(&S, 0, sizeof S);
+        }
+        {   // ⑱ 窄屏加高下（k = 1、ky > 1）：计算派发按加高后 Y 组数写满存储图像时，须同横向补组一样调 s2a_widen_gpu_wrote（widen_glue.inc wd_dispatch）
+            static tex_t cs_img;
+            make_tex(&cs_img, 800, 450, 1);
+            nvn_be_reg_tex(2, &cs_img, NULL);
+            memset(&S, 0, sizeof S); S.img[5][0] = 2;
+            NvShader *cs = [NvShader new]; cs->rf.nb = 1; cs->rf.b = calloc(1, sizeof *cs->rf.b); REQUIRE(cs->rf.b);
+            cs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_IMG, .reg = 0}; snprintf(cs->key, sizeof cs->key, "t_cs_tall");
+            uint32_t gx = 100, gy = 57;
+            nvn_be_sub_begin();
+            wd_dispatch(cs, &gx, &gy, 0);
+            rp_end();
+            uint64_t f0 = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f0, 10000000000ull));
+            REQUIRE(gy > 57 && tex_mtl(&cs_img).width == 800 && tex_mtl(&cs_img).height > 450);
+            s2a_widen_targets((uint32_t)cs_img.serial, 0); REQUIRE(s2a_widen_viewport(0, 560, 315, 1.0f));
+            s2a_widen_draw_in in; memset(&in, 0, sizeof in); in.vp_w = 560; in.vp_h = 315; in.target_scale = 1; in.flags = S2A_WIDEN_DRAW_COLOR | S2A_WIDEN_DRAW_WRITES;
+            s2a_widen_draw_out out; memset(&out, 0, sizeof out); s2a_widen_draw(&in, &out);
+            VERIFY((out.flags & S2A_WIDEN_OUT_PAGE_SIDES) == 0,
+                   "⑱ 加高屏计算派发扩 Y 组写满存储图像后：首笔子视口交条带标志 %d（期望 0：已调 gpu_wrote 记两侧确定；改前只看横向 nx / width）",
+                   (out.flags & S2A_WIDEN_OUT_PAGE_SIDES) != 0);
+            S.img[5][0] = 0; nvn_be_reg_tex(2, NULL, NULL); memset(&S, 0, sizeof S);
+        }
         nvn_be_drain();
         printf("%s t_nvn_wdresolve：%u 项，%u 项失败（%s）\n", failures ? "✗" : "✓", checks, failures, g_m3 ? "Metal 3" : "Metal 4");
         return failures != 0;

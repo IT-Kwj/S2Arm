@@ -431,4 +431,26 @@
     <string name="settings_toggle_fullscreen">全画面</string>
     <string name="settings_fullscreen_patch_note">コミュニティ全画面パッチ</string>
     <string name="game_back_confirm">もう一度戻るを押すとゲームを終了します</string>
+    <!-- #2926 第三方驱动导入 / GPU 就绪检查（ahearnlam） -->
+    <string name="gpu_driver_import">サードパーティの GPU ドライバーを読み込む…</string>
+    <string name="gpu_driver_zip">.zip パッケージから</string>
+    <string name="gpu_driver_folder">フォルダーから</string>
+    <string name="gpu_driver_clear">システムのドライバーに戻す</string>
+    <string name="gpu_driver_none">現在のドライバー：システム</string>
+    <string name="gpu_driver_current">現在のドライバー：%1$s（次にゲームを起動したときに反映）</string>
+    <string name="gpu_driver_ok">ドライバー %1$s を読み込みました。次にゲームを起動したときに反映されます</string>
+    <string name="gpu_driver_cleared">システムのドライバーに戻しました。次にゲームを起動したときに反映されます</string>
+    <string name="gpu_driver_not_archive">このファイルは .zip パッケージではありません</string>
+    <string name="gpu_driver_too_big">ドライバーパッケージが大きすぎます（最大 256 ファイル・512 MB）</string>
+    <string name="gpu_driver_bad">ドライバーパッケージではないようです（libraryName を含む meta.json とライブラリファイルが必要です）</string>
+    <string name="gpu_driver_no_external">選択を記録する外部ストレージのフォルダーがありません</string>
+    <string name="gpu_driver_io">読み込みに失敗しました。もう一度お試しください</string>
+    <string name="gpu_driver_io_detail">読み込みに失敗しました：%1$s</string>
+    <string name="gpu_readiness_open">GPU の準備状況を確認…</string>
+    <string name="gpu_readiness_title">GPU の準備状況</string>
+    <string name="gpu_readiness_copy">コピー</string>
+    <string name="gpu_readiness_copied">レポートをコピーしました</string>
+    <string name="gpu_readiness_system">システムのドライバー</string>
+    <string name="gpu_readiness_empty">デバイスプロファイルがまだありません。一度ゲームを起動してから、もう一度開いてください。</string>
+    <string name="gpu_driver_known_bad">注意：%1$s は問題が知られているビルドです（一部の Adreno 端末で縞模様の画面やメニューの崩れ）。そのまま読み込みました。表示がおかしい場合は別のドライバーを選んでください。</string>
 </resources>

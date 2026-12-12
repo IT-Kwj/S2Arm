@@ -68,14 +68,21 @@ static struct { _Atomic uint64_t a, n, lo, lim, epoch; } g_pool_lh;
 // 代际：与上面同一个 g_pool_epoch（加池 / 删池都会推进）；记录发生在锁内，读到的代际与表同时成立；代际一变整张作废。
 typedef struct { uint64_t a, n, lo, lim, epoch; } pool_memo;   // [lo, lim) 内装得下的请求可由起点 a、长 n 的池回答
 enum { POOL_MEMO_N = 16 };   // 2 的幂
+// 前置直接映射（按地址高位散列）：先 1 次探测，命中就不扫 16 格 MRU。目标设备分时里
+// rp_pool_find 的自耗大头是 16 格线性扫描本身（数万次/帧 × 约 30 ns），慢路只占很小一部分；
+// 把常用的那批地址各记一格，直接把线性扫描绕开。格数取 512：一帧反复查的池 / 地址是
+// 几十个量级，256 格也够，512 给散列碰撞留余量。
+enum { POOL_MEMO_L2 = 512 };   // 2 的幂
+static unsigned pool_l2_slot(uint64_t addr) { return (unsigned)(((addr >> 12) * UINT64_C(0x9E3779B97F4A7C15)) >> 55) & (POOL_MEMO_L2 - 1); }
 // 一个线程一份、整块放进同一个 _Thread_local 对象：每个 _Thread_local 变量在动态装载的 .so 里（安卓 dlopen 进来的游戏库）每次取址都要
 // 调一次 TLS 描述符的解析函数（linker64 里，约几十条指令、还要查 DTV 代际）。原先 memo 数组 / put / mru / hits / lookups / tick 是六个独立变量，
 // rp_pool_find 每次调用要解析五六次（真机取样 linker64 占回放线程 1.4%，样本全落在 rp_entry.c 取这几个变量的行上）；合成一个对象后每次调用只解析一次。
 typedef struct {
-    pool_memo last;
+    pool_memo last;   // 本线程上一次答出的池：最常见的同池连查 1 次比较就答
     unsigned tick, mru, put;
     uint64_t hits, lookups;
-    uint64_t fast_hits;
+    uint64_t fast_hits, l2_hits;
+    pool_memo l2[POOL_MEMO_L2];   // 第二级：按查询地址散列的直接映射，单格不中时 1 次探测，命中不再扫 16 格 MRU
     pool_memo memo[POOL_MEMO_N];
 } pool_tls;
 static _Thread_local pool_tls g_pool_tls;
@@ -84,6 +91,7 @@ int rp_hot_own(void);
 static pool_tls *pool_tls_cur(void) { return rp_hot_own() ? &g_pool_own : &g_pool_tls; }
 static int g_pool_memo_on = -1;   // nvn_plat_flag("nvk_pool_memo", 1)：缺省开；每 4096 次查找重读一次（release 包里直接是缺省）
 void rp_pool_memo_stats(uint64_t *hits, uint64_t *lookups) { const pool_tls *t = pool_tls_cur(); *hits = t->hits; *lookups = t->lookups; }   // 调用线程自己的累计
+uint64_t rp_pool_l2_hits(void) { return pool_tls_cur()->l2_hits; }   // 直接映射命中的累计（用例 / 读数）
 static inline __attribute__((always_inline)) int pool_find_memo_ready(pool_tls *const t, uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size) {
     t->lookups++;
     const uint64_t ep = __atomic_load_n(&g_pool_epoch, __ATOMIC_ACQUIRE);
@@ -95,12 +103,22 @@ static inline __attribute__((always_inline)) int pool_find_memo_ready(pool_tls *
         if (size) *size = last->n;
         return 1;
     }
+    const pool_memo *const d = &t->l2[pool_l2_slot(addr)];
+    if (d->epoch == ep && addr >= d->lo && addr < d->lim &&
+        addr - d->a <= d->n && len <= d->n - (addr - d->a)) {   // 1 次探测就答，绕开 16 格线性扫描
+        t->hits++; t->l2_hits++;
+        if (mem) *mem = (const uint8_t *)(uintptr_t)d->a;
+        if (size) *size = d->n;
+        t->last = *d;
+        return 1;
+    }
     for (unsigned j = 0; j < POOL_MEMO_N; j++) {
         const unsigned i = (t->mru + j) & (POOL_MEMO_N - 1);   // 先看上次命中的那一项：相邻两次查找多半在同一个池
         const pool_memo *m = &t->memo[i];
         if (m->epoch != ep || addr < m->lo || addr >= m->lim) continue;
         if (addr - m->a > m->n || len > m->n - (addr - m->a)) continue;   // 区间内但装不下：池可能嵌套，看后面的记录，都不行再落回锁内
         t->mru = i; t->hits++;
+        t->l2[pool_l2_slot(addr)] = *m;   // 这次命中的池也写进前置直接映射：下一次同址 1 次探测就返回
         if (mem) *mem = (const uint8_t *)(uintptr_t)m->a;
         if (size) *size = m->n;
         t->last = *m;
@@ -163,6 +181,7 @@ static int pool_find_locked(uint64_t addr, uint64_t len, const uint8_t **mem, ui
         pool_tls *const t = pool_tls_cur();
         t->last = (pool_memo){b, sz, alo, lim, ep};
         t->memo[t->put++ & (POOL_MEMO_N - 1)] = t->last;
+        t->l2[pool_l2_slot(addr)] = t->last;   // 直接映射按查询地址的散列格记（不同长度 / 嵌套由 epoch + 区间 + 装得下判据兜住）
     }
     return 1;
 }
@@ -404,7 +423,7 @@ int nvn_be_link_wait_tick(int vsyncs, uint64_t timeout_ns) { (void)vsyncs; (void
 void nvn_be_ub_present(double iv_ms) { (void)iv_ms; }
 
 // ---------- 会话 ----------
-void nvn_be_begin_session(void) {}
+void nvn_be_begin_session(void) { (void)rp_draw_prewarm_c1(); }
 int nvn_be_request_stop(void) { return 0; }
 int nvn_be_drain_session(void) { nvn_be_finish(); return 0; }
 void rp_exec_reset(void);

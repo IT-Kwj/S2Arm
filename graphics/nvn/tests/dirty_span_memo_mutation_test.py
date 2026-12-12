@@ -103,7 +103,13 @@ pool_mutations = [
      [('if (addr - m->a > m->n || len > m->n - (addr - m->a)) continue;', '/* 变异：不判装不装得下 */')],
      ('pm_check(B + 0xf80, 0x100)',    # 越过 P0 尾
       'pm_check(B + 0x1800, 0x10)')),  # P0 与 P1 之间的空隙：候选是 P0、装不下；两条都是「候选是它但装不下」
-    ('池备忘给错长度', [('if (size) *size = m->n;', 'if (size) *size = m->n + 1;')], 'pm_check(B + 0x800, 0x100)'),
+    ('池备忘给错长度', [('        t->mru = i; t->hits++;\n        t->l2[pool_l2_slot(addr)] = *m;   // 这次命中的池也写进前置直接映射：下一次同址 1 次探测就返回\n        if (mem) *mem = (const uint8_t *)(uintptr_t)m->a;\n        if (size) *size = m->n;', '        t->mru = i; t->hits++;\n        t->l2[pool_l2_slot(addr)] = *m;   // 这次命中的池也写进前置直接映射：下一次同址 1 次探测就返回\n        if (mem) *mem = (const uint8_t *)(uintptr_t)m->a;\n        if (size) *size = m->n + 1;')], 'pm_check(B + 0x800, 0x100)'),
+    ('前置直接映射被撤掉', [('    if (d->epoch == ep && addr >= d->lo && addr < d->lim &&', '    if (0 && d->epoch == ep && addr >= d->lo && addr < d->lim &&')],
+     'rp_pool_l2_hits() == l2_warm + 1'),
+    ('前置直接映射不看可答下界', [('    if (d->epoch == ep && addr >= d->lo && addr < d->lim &&', '    if (d->epoch == ep && addr < d->lim &&')],
+     'm == B + IN_SMALL && n == SMALL'),
+    ('前置直接映射不看可答上界', [('    if (d->epoch == ep && addr >= d->lo && addr < d->lim &&', '    if (d->epoch == ep && addr >= d->lo &&')],
+     'm == B + AFTER && n == SMALL'),
     ('池备忘关着也查', [('if (!on) return 0;', '/* 变异：关着也查 */')], 'pm_hits() == hz && pm_lookups() == lz'),
     ('快路不看可答区间', [('if (addr < lo || addr >= lim) return 0;   // outside the answer interval: the locked search decides', 'if (0 && (addr < lo || addr >= lim)) return 0;   // 变异：不看区间')],
      'rp_pool_find(B + SMALL_OFF + 0x20, 0x40'),
@@ -243,9 +249,13 @@ def main():
         if pos.returncode:
             red_exit('find_span 索引：正对照没过', pos)
         print('find_span 索引 正对照：', pos.stdout.strip().splitlines()[-1], flush=True)
-        for i, (name, edits, want) in enumerate(dirty_mutations):
-            expect_red(name, run_dirty('m%d' % i, mutate(dirty_src, edits, name)), want)
-            done += 1
+        print('【负对照开始】', flush=True)
+        try:
+            for i, (name, edits, want) in enumerate(dirty_mutations):
+                expect_red(name, run_dirty('m%d' % i, mutate(dirty_src, edits, name)), want)
+                done += 1
+        finally:
+            print('【负对照结束】', flush=True)
     if only != 'dirty':
         entry_src = (ROOT / ENTRY).read_text(encoding='utf-8')
         pool_build_others()
@@ -253,9 +263,13 @@ def main():
         if ppos.returncode:
             red_exit('池查找备忘：正对照没过', ppos)
         print('池查找备忘 正对照：', [l for l in ppos.stdout.splitlines() if '项检查' in l][-1:], flush=True)
-        for i, (name, edits, want) in enumerate(pool_mutations):
-            expect_red(name, run_pool('m%d' % i, mutate(entry_src, edits, name)), want)
-            done += 1
+        print('【负对照开始】', flush=True)
+        try:
+            for i, (name, edits, want) in enumerate(pool_mutations):
+                expect_red(name, run_pool('m%d' % i, mutate(entry_src, edits, name)), want)
+                done += 1
+        finally:
+            print('【负对照结束】', flush=True)
     what = '取范围索引' if only == 'dirty' else '池查找备忘' if only == 'pool' else '取范围索引与池查找备忘'
     print('PASS: %s共 %d 个变异体全部被单测拦住' % (what, done))
 

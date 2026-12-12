@@ -307,6 +307,9 @@ check(refk and all(k.startswith('ref/mtl/ios/') for k in refk) and not left,
 rc, o, _, r2, _, _ = build('r2', 'cas_r', '--publish', 'ios')
 m2 = metal(o, 'ios')
 check(rc == 0 and m2 and m2[0] > 0 and m2[1] == 0 and paks(r2) == first, f'⑯ 同链号再出按键全命中上次产物：iOS (复用, 新编) = {m2}（期望新编 0），分片与首出逐字节相同 {paks(r2) == first}')
+# ⑯ 命中种类一行（只数 iOS 库，Mac 库不换引用）：首出后仓里 iOS 库全换成引用（上面 nlib == 0），再出只能经 ref/ 键命中——期望 原键库字节 0、ref/ 键 > 0、原键旧引用 0
+hl = re.search(r'^library store hits \(iOS\): (\d+) lib at original key, (\d+) via ref/ key, (\d+) old-format ref at original key', o, re.M)
+check(hl and int(hl[1]) == 0 and int(hl[2]) > 0 and int(hl[3]) == 0, f'⑯ 再出命中种类：{hl and hl.groups()}（期望 原键库 0、ref/ > 0、旧引用 0）')
 half = {n: 16 for n in paks(r2)}   # 截到 16 字节：引用的那段（偏移 0、几 KB）一定只剩开头
 for n, z in half.items(): os.truncate(os.path.join(r2, n), z)   # 上次（r2）分片只写了开头：打包写到一半失败的样子
 check(half and all(os.path.getsize(os.path.join(r2, n)) == z for n, z in half.items()), f'⑯ 夹具：上次分片已截到 16 字节 {half}')

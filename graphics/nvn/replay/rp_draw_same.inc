@@ -24,6 +24,10 @@ static struct {
     nvn_gpu_cmd sent_c; uint64_t sent_all; uint32_t sent; nvn_gpu_buf sent_vb[16]; uint64_t sent_vo[16];
 } g_sm;
 static struct sm_env sm_env_now(nvn_gpu_cmd c) {
+#ifdef S2A_TEST_REPLAY_PERF
+    void rp_test_same_env_read(void);
+    rp_test_same_env_read();
+#endif
     struct sm_env e; e.sub = rp_sub_serial(); e.ep = rp_buf_epoch(); e.dirty = nvn_dirty_now(); int st = 1; e.lser = nvn_dirty_log_serial ? nvn_dirty_log_serial(&st) : 0; e.lbusy = !st; e.map = nvn_dirty_mapping_generation(); e.pool = rp_pool_mirror_epoch ? rp_pool_mirror_epoch(NULL, 0) : 0; e.c = c; return e;
 }
 // 按类开（nvk_draw_same_mask，缺省 31 = 全开）：位 0 顶点流、1 存储、2 常量待写回、3 贴图、4 动态。只管 1 档真短路：没开的类照走完整路径（判定与计数照常）；2 档比对全部类
@@ -48,7 +52,9 @@ static struct sm_env g_sm_open[3];
 static uint64_t g_sm_runs, g_sm_lev, g_sm_lrb, g_sm_ls_prev, g_sm_ls_now; void rp_buf_thread_log(uint64_t *ev, uint64_t *rebuild); void rp_buf_thread_log_mark(void); void rp_buf_thread_log3(uint64_t *, uint64_t *); void rp_buf_thread_log2(uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *); uint64_t rp_buf_thread_syncs(uint64_t *last_addr); uint64_t rp_res_thread_uploads(void);
 static uint64_t sm_runs(void) { return rp_buf_thread_syncs(NULL); }
 static void same_open(int s) {
-    g_sm_l[s].ok = 0; g_sm_open[s] = sm_env_now(NULL); if (g_sm_mode == 2) { g_sm_runs = sm_runs(); rp_buf_thread_log(&g_sm_lev, &g_sm_lrb); rp_buf_thread_log_mark(); }
+    g_sm_l[s].ok = 0;
+    if (!g_sm_mode) return;
+    g_sm_open[s] = sm_env_now(NULL); if (g_sm_mode == 2) { g_sm_runs = sm_runs(); rp_buf_thread_log(&g_sm_lev, &g_sm_lrb); rp_buf_thread_log_mark(); }
 }   // 解析之前读代号：解析中途代号动了，下一笔比对不等、重走完整路径
 static uint64_t g_sm_late[SM_N];   // 比对档：完整路径同步了，但读到的事件是判定之后才记下的（游戏在判定与解析之间又写了一笔）：不算判定漏，单独计
 uint64_t rp_buf_thread_ev_ser(void);
@@ -65,8 +71,10 @@ static void same_synced(int s) {   // 比对档：说「相同」的这一笔，
     same_red(s, b);
 }   // 比对档：说「相同」的这一笔，完整路径却真同步了字节 = 判定漏了
 static int same_list(int s, nvn_gpu_cmd c, uint32_t key, int n, const uint64_t *a, const uint64_t *l, const struct rp_prog *pg) {   // 1 = 上一笔的结果还是这一笔的
-    struct sm_list *p = &g_sm_l[s]; const struct sm_env now = sm_env_now(c);
-    int w = !g_sm_mode || pg->vac || g_layer_iter ? SMW_ENV : !p->ok ? SMW_FIRST : p->pg != pg ? SMW_PROG : p->key != key || p->n != n || memcmp(p->a, a, sizeof *a * (size_t)n) || memcmp(p->l, l, sizeof *l * (size_t)n) ? SMW_INPUT
+    struct sm_list *p = &g_sm_l[s];
+    if (!g_sm_mode) { p->ok = 0; return sm_note(s, SMW_ENV); }
+    const struct sm_env now = sm_env_now(c);
+    int w = pg->vac || g_layer_iter ? SMW_ENV : !p->ok ? SMW_FIRST : p->pg != pg ? SMW_PROG : p->key != key || p->n != n || memcmp(p->a, a, sizeof *a * (size_t)n) || memcmp(p->l, l, sizeof *l * (size_t)n) ? SMW_INPUT
           : p->e.sub != now.sub ? SMW_SUB : p->e.ep != now.ep ? SMW_EPOCH : p->e.dirty != now.dirty || p->e.lser != now.lser ? SMW_DIRTY : p->e.map != now.map || p->e.pool != now.pool ? SMW_MAP
           : nvn_dirty_tracking_unreliable() || !rp_buf_reuse_ok() || __atomic_load_n(&g_cap_on, __ATOMIC_ACQUIRE) ? SMW_ENV : SMW_SAME;
     sm_note(s, w); if (n > SM_NB) w = SMW_ENV;

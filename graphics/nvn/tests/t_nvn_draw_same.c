@@ -1,6 +1,9 @@
 // 「和上一笔一样」的段短路（rp_draw_same.inc，开关 nvk_draw_same）：随机命令流，穿插写跟踪事件、镜像登记与落地、换镜像、重登记贴图 / 采样器、释放贴图、换池、换命令段。
 //   每笔绘制发到后端时，把后端此刻真正持有的状态（管线、动态状态、顶点流、各阶段绑定）与之前发生的同步 / 上传写散列成一行；三档各跑一遍，
 //   0 档是基准：1 档（真短路）必须逐行相同；2 档（比对）逐行相同且一条「说相同而结果不同」都没有。编译与链接同 t_nvn_replay（重命名它的 main 与几个替身后 include）。
+#include <stdint.h>
+static uint64_t g_lser, g_lpub;   // 开始追加 / 发布完的日志事件数（声明在包含 t_nvn_replay.c 之前：它的写页钩子 T_LOG_APPEND 要推这两个）
+#define T_LOG_APPEND() ((void)(g_lser++, g_lpub++))
 #define main replay_main
 #define nvn_gpu_set_dyn base_set_dyn
 #define nvn_gpu_set_vbuf base_set_vbuf
@@ -85,7 +88,7 @@ static pool_t g_tpp;
 static void mk_texs(void) { g_tpp = g_tp; g_tpp.mem = g_pmem; g_tpp.size = sizeof g_pmem; for (int k = 0; k < 6; k++) { TX[k] = mk_tex((uint64_t)(400 + k), 0x20000 + 0x4000 * k, NVN_FORMAT_RGBA8, 8, 8, 1, 0); TX[k].pool = &g_tpp; TX[k].off = 6 * PG + k * 1024; TX[k].mem = g_pmem + TX[k].off; memset(TX[k].mem, 0x10 + k, 256); if (k & 1) nvn_be_tex_cpu_written(&TX[k]); nvn_be_tex_init(&TX[k]); nvn_be_reg_tex(7 + k, &TX[k], NULL); } for (int i = 0; i < 3; i++) { memset(&SP[i], 0, sizeof SP[i]); SP[i].ws = (uint32_t)(i + 1); nvn_be_reg_samp(3 + i, &SP[i]); } RT[0] = mk_tex(301, 0x100000, NVN_FORMAT_RGBA8, 64, 36, 1, 0); RT[1] = mk_tex(302, 0x140000, NVN_FORMAT_RGBA8, 32, 32, 1, 0); }
 // 换底 / 跟踪不可靠 / 跟踪区间撤掉恢复这三类事件同真实现 nvn_dirty.c 的 log_inval_begin/end：序号先推、事件做完再发布，
 //   否则替身里这些事件不推序号，按序号跳过日志的快路会沿用作废前的「干净」结论，逐笔对拍报出真实现不会有的差异。
-static uint64_t g_lser, g_lpub; static int g_lpend = -1;   // 开始追加 / 发布完的日志事件数（真实现：缺页时先于推代际变）；g_lpend：正写到一半的那页（-1 = 没有）
+static int g_lpend = -1;   // 开始追加 / 发布完的日志事件数（真实现：缺页时先于推代际变）；g_lpend：正写到一半的那页（-1 = 没有）
 uint64_t nvn_dirty_log_serial(int *settled) { if (settled) *settled = g_lpub == g_lser; return g_lser; }
 static void page_dirty(uint32_t k) { g_lser++; g_lpub++; g_pg_gen[k % NPG] = ++g_dirty_now; memset(g_pmem + (k % NPG) * PG + 300, (int)(rnd() & 0xff), 16); }
 // 会让解析结果失效的事：都发生在两笔绘制之间
@@ -93,7 +96,7 @@ static void event(void) {
     if (g_lpend >= 0 && rnd() % 2) { g_pg_gen[g_lpend] = g_dirty_now + 1; memset(g_pmem + (size_t)g_lpend * PG + 600, (int)(rnd() & 0xff), 8); g_lpub++; g_lpend = -1; return; }   // 写到一半的事件写完：日志里这才看得见
     switch (rnd() % 19) {
     case 0: case 1: page_dirty(rnd()); break;                                   // 写跟踪事件：这一页要重新同步
-    case 2: rp_buf_frame_flip(); break;                                          // 换到另一份镜像
+    case 2: rp_buf_frame_flip(); break;                                          // 帧间翻转偏好
     case 3: case 15: if (!g_land_id) g_land_id = rp_buf_gpu_write_note(g_base + (rnd() % 6) * PG + 64, 64, &g_land_key); else { rp_buf_gpu_write_land(g_land_key, g_land_id, (int)(rnd() & 1)); g_land_id = 0; } break;   // GPU 写登记 / 落地
     case 4: { const int k = (int)(rnd() % 6); tex_fill(k); nvn_be_tex_cpu_written(&TX[k]); g_dirty_written = ++g_dirty_now; break; }   // CPU 写贴图（显式通知）
     case 11: { const int k = 1 + 2 * (int)(rnd() % 3); tex_fill(k); g_dirty_written = g_dirty_now + 1; g_dirty_now += 2; break; }   // CPU 写已在册的贴图：只有页脏
@@ -160,6 +163,24 @@ static void run(int seed, int subs) {
     }
     g_rec = 0;
 }
+static void mirror_flip_epoch(void) {
+    pass_fresh();
+    g_flag_mirror2_max_mb = 0;
+    const uint64_t base = (uintptr_t)g_pmem;
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    nvn_be_sub_begin();
+    nvn_gpu_buf first = NULL, second = NULL;
+    CHECK(rp_buf_resolve(&g_fake_cmd, base, PG, &first, NULL) && first);
+    const uint64_t epoch = rp_buf_epoch();
+    rp_buf_frame_flip();
+    CHECK(rp_buf_epoch() != epoch);
+    CHECK(rp_buf_resolve(&g_fake_cmd, base, PG, &second, NULL) && second && second != first);
+    nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+    g_flag_mirror2_max_mb = -1;
+    pass_fresh();
+}
+
 static int unit(void) {   // 取视图跟踪：不归备忘管的不沿用；沿用要把表里的视图标成本轮已交出
     g_flag_vf_sets = 128;   // 下面插 6000 个视图要把沿用的那组挤满：按旧容量 128 组 x 8 格（1024 组时那组平均只进 6 个，不标交出也挤不掉）
     pass_fresh(); g_buf_cpu_auto = 1; g_dirty_now = 100; mk_texs(); nvn_be_pool_add(g_pmem, sizeof g_pmem);
@@ -251,6 +272,8 @@ static int unit(void) {   // 取视图跟踪：不归备忘管的不沿用；沿
         if (g_same_red1[0]) printf("  %s\n", g_same_red1);
         rp_draw_same_force = -1;
     }
+    mirror_flip_epoch();
+    t_mirror_on_demand();  // 已初始化脏页与在途读相撞：默认策略换份时也要作废解析代号。
     printf("unit %d 项 %d 红\n", g_checks, g_fail); printf("%s t_nvn_draw_same：单元 %s\n", g_fail ? "✗" : "✓", g_fail ? "有红" : "全过"); return g_fail;
 }
 int main(int argc, char **argv) {

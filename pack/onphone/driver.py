@@ -9,7 +9,7 @@ S2AImages-<游戏号>.dylib + Games/<游戏号>/ + meta.json，外加未签名�
   1 认游戏   nx_unpack --inspect（库）每个原件 → pack/source_pick.py（进程内）
   2 存档身份 pack/save_identity.py --inspect（进程内）
   3 解包     nx_unpack 完整解包（库）→ <输出>/extract
-  4 播种     同 pack/seed_root.sh：exefs / romfs(.std) / aoc / ctl/control.nacp / icon.jpg / unpack.tsv 进产物根（tools/clonedir.py 进程内）
+  4 播种     同 pack/seed_root.sh：exefs / romfs(.std) / aoc / ctl/control.nacp / icon.jpg / unpack.tsv 进产物根（tools/clonedir.py 进程内）；systemdata/ 克隆随 App 的模板
   5 改写     同 pack/stage_rewrite.sh 的产物部分：逐款表 / 地址需求 / NRO 转换 / 宽屏候选扫描 / 各模块改写（改写器库，多线程）/ 降级汇总 / 导出表 / 驱动模块 / 通用帧率表
   6 能力清单 同 pack/stage_caps.sh → pack/gen_caps.sh：tools/caps_policy.py decide（进程内）写 s2a_caps.tsv / s2a_caps.all.tsv
   6b 推导临时档 同 pack/orch/stages.py _direct_profile：pack/direct_profile_stage.py（进程内）→ <产物根>/direct-profile/<键> + direct_profile.json（仓内有档的款不写）
@@ -17,7 +17,7 @@ S2AImages-<游戏号>.dylib + Games/<游戏号>/ + meta.json，外加未签名�
   7b 着色器出库 同 pack/stage_direct.sh：pack/onphone/shader_build.py（进程内；dsh 出库入口在 nx_unpack 库）→ <产物根>/shaders/direct
   7 程序件   存档身份核进产物根（同 pack/ipa_tail.py）+ library.kit_files 取件（同 save_container_kit）
   8 程序包   pack/ship_ext.py program（进程内；镜像包 ios/embed.py 纯 Python 写 Mach-O）+ meta.json / catalogue.json（同 program_pack.build / catalogue）
-不做（与程序包无关或手机上另有兜底，见实验报告）：系统数据 / 界面布局 / 追加内容阶段 / RomFS 索引 / 资源包、宽屏自动出表、社区补丁、多程序合集、签名。
+不做（与程序包无关或手机上另有兜底，见实验报告）：界面布局 / 追加内容阶段 / RomFS 索引 / 资源包、宽屏自动出表、社区补丁、多程序合集、签名。
 6b / 7a / 7b 与手机 phone_pack.py 的 profile / shaderextract / shaderbuild 三段调同一批函数（selected_profile / direct_profile / shader_extract / shader_build）。
 
 用法：driver.py <源包文件夹> --out <输出目录> --shell <壳目录> (--libs <放两个原生库的目录> | --nxu-lib <库> --rw-lib <库>) [--keys <prod.keys>] [--engine-json <引擎清单>] [--jobs N]
@@ -158,6 +158,18 @@ def seed(x, w):
     for rel in ("aoc.tsv", "ctl/control.nacp", "icon.jpg", "unpack.tsv"):
         if (x / rel).is_file():
             clone(x / rel, w / rel)
+    # 系统数据（12-12）：服务层的共享字体 / 时区 / Mii、屏蔽词只认游戏数据的 systemdata/（services/S2A.Services/Host.cs）。解包结果没有就克隆随 App 的模板
+    #   （出壳时 pack/onphone/stage_ios.sh 用 pack/onphone/sysdata_template.sh 做好，在 App 的 onphone/systemdata；S2A_ONPHONE_SYSDATA 可换，单测用）。
+    #   原先这里不放，手机出的包用共享字体的款开局即崩（「共享字体：缺系统数据 FontStandard」）
+    if not (w / "systemdata").is_dir():
+        tpl = Path(os.environ.get("S2A_ONPHONE_SYSDATA") or R.parent / "systemdata")
+        if (tpl / "fonts").is_dir():
+            rc, out = py("tools/clonedir.py", tpl.resolve(), w / "systemdata", stderr="stdout")
+            if rc:
+                raise Red(f"克隆系统数据模板失败：{out.strip()[-200:]}")
+            say(f"系统数据：克隆随 App 的模板 {tpl}（字体 {len(list((w / 'systemdata/fonts').glob('*.bfttf')))} 个）")
+        else:
+            say(f"【黄】系统数据：没有随 App 的模板（{tpl}），包里没有 systemdata/，用共享字体 / 时区的游戏会缺系统数据")
     (w / "seed.txt").write_text(f"src={x}\ntag=onphone\nat={time.strftime('%F %T')}\n")
 
 

@@ -717,6 +717,16 @@ class ResumablePushTests(unittest.TestCase):
         self.assertEqual([k for k in self.fs if k.endswith(".part")], [])
         self.assertEqual(self.final_seen_early, [])
 
+    def test_push_reports_verified_bytes_progress(self):
+        # #3081：推送要报进度（已核对上的字节 / 两个文件合计）。期望（手写，块 1 MiB = 1048576）：
+        #   .img 3 000 000 字节 → 1048576、2097152、3000000；再 .s2arm 700 000 字节 → 3000000 + 700000 = 3700000；总数恒为 3700000
+        seen = []
+        with mock.patch.object(android_export.subprocess, "run", side_effect=self.fake_run), \
+                mock.patch.object(android_export.subprocess, "Popen", side_effect=self.fake_popen):
+            android_export.push_to_phone("adb", "SER1", self.s2arm, self.img, self.tmp, progress=lambda d, t: seen.append((d, t)))
+        self.assert_landed()
+        self.assertEqual(seen, [(1048576, 3700000), (2097152, 3700000), (3000000, 3700000), (3700000, 3700000)])
+
     def test_clean_push_lands_both_and_starts_app_last(self):
         self.push()
         self.assert_landed()
@@ -813,7 +823,7 @@ class BuildJobTests(unittest.TestCase):
                 result = android_export.build_job(c)
             self.assertEqual(result, dict(made, installedSerial=serial))
             if serial:
-                push.assert_called_once_with("adb", "SER1", made["s2arm"], made["img"], made["folder"])
+                push.assert_called_once_with("adb", "SER1", made["s2arm"], made["img"], made["folder"], progress=mock.ANY)
             else:
                 push.assert_not_called()
 
@@ -913,7 +923,7 @@ class ReuseTests(unittest.TestCase):
         again, push = self.job()
         self.assertEqual(self.builds, 1, "产物对得上还整单重出了")
         self.assertTrue(again.get("reused"))
-        push.assert_called_once_with("adb", "SER1", first["s2arm"], first["img"], first["folder"])
+        push.assert_called_once_with("adb", "SER1", first["s2arm"], first["img"], first["folder"], progress=mock.ANY)
         self.assertEqual({k: again[k] for k in ("s2arm", "img", "folder", "installedSerial")},
                          {k: first[k] for k in ("s2arm", "img", "folder", "installedSerial")})
 
@@ -1098,7 +1108,7 @@ class ProgressTests(unittest.TestCase):
         pushed_at = []
         with mock.patch.dict(os.environ, {"S2A_ANDROID_EXPORT": "1"}), mock.patch.object(adapter, "build", side_effect=fake_build), \
                 mock.patch.object(module, "fetch_adb", return_value="adb"), \
-                mock.patch.object(module, "push_to_phone", side_effect=lambda *a: pushed_at.append(c.milestone)), \
+                mock.patch.object(module, "push_to_phone", side_effect=lambda *a, **k: pushed_at.append(c.milestone)), \
                 mock.patch.object(module, "engine_dir", return_value=None), \
                 mock.patch("core.packed_by", return_value=dict(packed_by_version="1.0", packed_by_build="abc")), \
                 mock.patch.object(module.layout, "path", return_value=Path("/nonexistent/banner.jpg")), \

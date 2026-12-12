@@ -1422,6 +1422,18 @@ class Context:
     def stop(self):
         self.cancelled = True
 
+    def _on_windows(self):
+        return os.name == "nt"
+
+    def _tool_usage(self, process):
+        """(CPU 100 纳秒, I/O 字节)：Windows 私有作业对象的记账（winproc.progress），别的平台 / 量不到 = None"""
+        if os.name != "nt":
+            return None
+        try:
+            return winproc.progress(process)
+        except Exception:
+            return None
+
     def run(self, args, log=None, env=None, cwd=None, on_line=None, timeout=None, ok_codes=(0,), until=None):
         # ok_codes：哪些退出码算这一步成功（如 refresh.sh 3 = 直连没出成、只出通用）；实际退出码留在 self.last_rc
         # until：可选，返回真表示「产物已经就绪」。这类工具（xcodebuild -downloadPlatform）把活干完后常在收尾步挂住，
@@ -1439,6 +1451,14 @@ class Context:
         if getattr(self, "_batch_activity", None):
             self._batch_activity.clear()
         with self.last_log.open("a", encoding="utf-8") as out:
+            # #3081：s2armctl 等直调作业时请求没带 resources（安装目录），私有目录下也没有随包运行时 → 作业只能用系统环境，
+            #   后面的工具再报「找不到 python / nx_unpack」就看不出缘由。照常继续（不拦），每个作业在日志里点明一次
+            if self._on_windows() and not self.r.get("resources") and not getattr(self, "_said_no_runtime", False) \
+                    and not (Path(self.private) / "Runtime" / "s2arm_env.cmd").is_file():
+                self._said_no_runtime = True
+                out.write("[s2a] 【黄】作业请求没有 resources（S2Arm 安装目录），私有目录下也没有随包运行时 Runtime\\s2arm_env.cmd："
+                          "本作业用系统环境，随包的 python / 工具都不在；直调作业时请带 resources=<安装目录>\n")  # 非玩家句
+                out.flush()
             if run_env.get("S2A_DEVELOPER_DIR"):
                 # [s2a] 开头：作业层自己记的，不是工具输出——工具一行没打就退（被信号结束）时，tool_reason 原先把这行当失败原因（#2295）
                 out.write("[s2a] S2Arm frontend toolchain: DEVELOPER_DIR=" + run_env["DEVELOPER_DIR"] + "\n")
@@ -1463,10 +1483,12 @@ class Context:
                 # Drain in a reader thread so cancellation is responsive even
                 # when a compiler or the running game produces no output.
                 reader_errors = []
+                said = [0]   # 工具自己打了几行（零输出退出的判据，#3081）
                 def drain():
                     try:
                         for raw in output_lines(p.stdout):
                             line = raw.decode(errors="replace")
+                            said[0] += 1
                             out.write(line + "\n")
                             out.flush()
                             if on_line and line.strip():
@@ -1512,7 +1534,9 @@ class Context:
                     self.check()
                     self.last_rc = p.returncode
                     return self.last_log
-                # 工具退出了：先收它会话里的残留进程（还占着输出管道的也在内，否则读线程等不到结束、整个任务判「输出未关闭」），再等读线程
+                # 工具退出了：先量它的 CPU / I/O（Windows 私有作业对象的记账；收进程前量，作业还在），零输出退出时用来判是不是刚起就被结束
+                usage = self._tool_usage(p)
+                # 再收它会话里的残留进程（还占着输出管道的也在内，否则读线程等不到结束、整个任务判「输出未关闭」），再等读线程
                 self.reap(p, out)
                 # 子进程树已收完、不会再写：补读一次进度。循环只在子进程活着时每秒读，退出前那一秒写的行原先发不出去，界面停在旧读数
                 #   （失败退出也读：错误页看得到停在哪一步）
@@ -1527,6 +1551,13 @@ class Context:
                 #   摘要、诊断、按退出码分类的地方照旧看到 139 / 134（runtime/src/crash.c crash_reraise）
                 rc = 128 - p.returncode if p.returncode < 0 and os.name != "nt" else p.returncode
                 self.last_rc = rc
+                if rc not in ok_codes and not said[0]:
+                    # 工具一行没打就以非 0 退出（#3081 Windows：nx_unpack 退出码 5、0 字节，同一条命令再跑就好；全仓没有任何地方用 5）：
+                    #   记退出码与它用掉的 CPU / I/O——CPU ≈ 0 = 还没开始干活就被外部结束。只记诊断、不自动重跑（退避兜底不是根修，定因后按根因修）
+                    cpu_ms = usage[0] / 10000 if usage else None
+                    spent = f"、CPU {cpu_ms:.0f} 毫秒、I/O {usage[1] / 1048576:.1f} MB" if usage else ""  # 非玩家句
+                    out.write(f"[s2a] 【黄】工具没有任何输出就退出：退出码 {rc}{spent}\n")  # 非玩家句
+                    out.flush()
                 if rc not in ok_codes:
                     if self.operation == "build":
                         from errors import build_tool_failure
@@ -1922,6 +1953,7 @@ def carry_darling(env, source=None):
     source = os.environ if source is None else source
     env.update({k: v for k, v in source.items() if k.startswith(("S2A_DARLING_", "S2A_METAL_"))})
     return env
+
 
 
 def reap_session(sid, grace=2.0):

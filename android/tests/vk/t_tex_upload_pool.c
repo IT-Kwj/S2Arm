@@ -92,17 +92,19 @@ static void check_bucket_pressure(void) {
     nvn_gpu_cmd cmd = NULL;
     nvn_gpu_slice first = {0}, tail = {0};
     GPU(nvn_gpu_cmd_begin(NULL, &cmd, &err));
-    allocation_limit = BYTES + 4;
+    // The fallback starts at offset zero. Test an exact fit and then one byte short.
+    allocation_limit = BYTES;
     nvn_gpu_rc result = nvn_gpu_arena_alloc(cmd, BYTES, 4, &first, &err);
     CHECK(nvn_gpu_ok(result) && rejected_buffers == 1, "rounded bucket refused; requested size must still fit");
     if (nvn_gpu_ok(result)) {
-        GPU(nvn_gpu_arena_alloc(cmd, 32, 4, &tail, &err));
+        GPU(nvn_gpu_arena_alloc(cmd, 4, 4, &tail, &err));
         CHECK(first.buf != tail.buf, "arena must use actual allocation capacity");
     }
     nvn_gpu_cmd_abort(cmd);
     GPU(nvn_gpu_cmd_begin(NULL, &cmd, &err));
-    allocation_limit = BYTES;
+    allocation_limit = BYTES - 1;
     result = nvn_gpu_arena_alloc(cmd, BYTES, 4, &first, &err);
+    CHECK(rejected_buffers == 3, "expected one bucket rejection, then both bucket and exact-size rejections");
     CHECK(result.code == NVN_GPU_E_OOM && !first.buf, "both allocations refused must report OOM");
     allocation_limit = 0;
     nvn_gpu_cmd_abort(cmd);

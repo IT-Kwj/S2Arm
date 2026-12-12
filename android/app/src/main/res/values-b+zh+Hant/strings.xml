@@ -431,4 +431,26 @@
     <string name="settings_toggle_fullscreen">滿屏</string>
     <string name="settings_fullscreen_patch_note">社區滿屏補丁接管</string>
     <string name="game_back_confirm">再按一次返回鍵退出遊戲</string>
+    <!-- #2926 第三方驅動程式匯入 / GPU 就緒檢查（ahearnlam） -->
+    <string name="gpu_driver_import">匯入第三方驅動程式…</string>
+    <string name="gpu_driver_zip">從 zip 套件匯入</string>
+    <string name="gpu_driver_folder">從資料夾匯入</string>
+    <string name="gpu_driver_clear">恢復系統驅動程式</string>
+    <string name="gpu_driver_none">目前驅動程式：系統驅動程式</string>
+    <string name="gpu_driver_current">目前驅動程式：%1$s（下次啟動遊戲時生效）</string>
+    <string name="gpu_driver_ok">已匯入驅動程式 %1$s，下次啟動遊戲時生效</string>
+    <string name="gpu_driver_cleared">已恢復系統驅動程式，下次啟動遊戲時生效</string>
+    <string name="gpu_driver_not_archive">這個檔案不是 zip 套件</string>
+    <string name="gpu_driver_too_big">驅動程式套件太大（最多 256 個檔案、512 MB）</string>
+    <string name="gpu_driver_bad">這不像驅動程式套件（需要含 libraryName 的 meta.json 與對應的程式庫檔案）</string>
+    <string name="gpu_driver_no_external">App 沒有可用的外部儲存資料夾來記錄選擇</string>
+    <string name="gpu_driver_io">匯入失敗，請再試一次</string>
+    <string name="gpu_driver_io_detail">匯入失敗：%1$s</string>
+    <string name="gpu_readiness_open">GPU 就緒檢查…</string>
+    <string name="gpu_readiness_title">GPU 就緒檢查</string>
+    <string name="gpu_readiness_copy">複製</string>
+    <string name="gpu_readiness_copied">報告已複製</string>
+    <string name="gpu_readiness_system">系統驅動程式</string>
+    <string name="gpu_readiness_empty">還沒有裝置檔案：先啟動一次遊戲，再回來查看。</string>
+    <string name="gpu_driver_known_bad">注意：%1$s 是已知有問題的版本（部分 Adreno 機型會出現條紋畫面或選單破損）。仍已匯入；遊戲畫面不對時請換一個驅動程式。</string>
 </resources>

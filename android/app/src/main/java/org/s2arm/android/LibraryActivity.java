@@ -56,7 +56,8 @@ public final class LibraryActivity extends Activity {
     private final java.util.Map<String, String> names = new java.util.HashMap<>();
     private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
     private static final int SAVE_DIAGNOSTICS = 4,
-        PICK_MOD_ZIP = 5, PICK_MOD_DIR = 6, PICK_SAVE = 7, EXPORT_SAVE = 8;
+        PICK_MOD_ZIP = 5, PICK_MOD_DIR = 6, PICK_SAVE = 7, EXPORT_SAVE = 8,
+        PICK_DRIVER_ZIP = 10, PICK_DRIVER_DIR = 11;
     private static final int REQUEST_GAME_NOTIFICATIONS = 9;
     private static final String STATE_NOTIFICATION_LAUNCH = "pendingNotificationLaunch";
     private String pendingNotificationLaunch;
@@ -65,6 +66,9 @@ public final class LibraryActivity extends Activity {
     private boolean modsBusy;
     private TextView modsGame;
     private Button modsZip, modsFolder;
+    private Button driverImport, driverClear;
+    private TextView driverStatus;
+    private Button readinessButton;
     private LinearLayout modsList;
     private LinearLayout stallRow;   // 停帧救场关掉的帧率补丁：有标记才显示（StallOff）
     // Bundle name waiting for the system file picker (kept across activity recreation).
@@ -234,6 +238,49 @@ public final class LibraryActivity extends Activity {
         Button exportButton = new Button(this); exportButton.setText(R.string.report_problem);
         exportButton.setOnClickListener(v -> ReportDialog.show(this, () -> exportDiagnostics(exportButton, false), () -> exportDiagnostics(exportButton, true)));
         appSection.addView(exportButton);
+        // GPU 就绪检查：读原生写的 files/devprofile/*.json（GPU/驱动身份、Vulkan 扩展与特性、内存、子组）与
+        //   files/capprobe 判定，整理成一页可复制的报告（Peanuts 的 readiness 同一思路）。
+        readinessButton = new Button(this); readinessButton.setText(R.string.gpu_readiness_open);
+        readinessButton.setOnClickListener(v -> showReadiness());
+        appSection.addView(readinessButton);
+        // 第三方 Vulkan 驱动（Turnip 等）：玩家入口。原生读 <externalFilesDir>/gpu_drivers/selected.txt，下次起局生效。
+        driverImport = new Button(this); driverImport.setText(R.string.gpu_driver_import);
+        driverImport.setOnClickListener(v -> new android.app.AlertDialog.Builder(this)
+            .setTitle(R.string.gpu_driver_import)
+            .setItems(new CharSequence[] {getString(R.string.gpu_driver_zip), getString(R.string.gpu_driver_folder)},
+                (dialog, which) -> startActivityForResult(which == 0
+                    ? new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                    : new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), which == 0 ? PICK_DRIVER_ZIP : PICK_DRIVER_DIR))
+            .show());
+        appSection.addView(driverImport);
+        driverStatus = new TextView(this); driverStatus.setTextColor(0xFFB0B0B0); driverStatus.setTextSize(12);
+        appSection.addView(driverStatus);
+        driverClear = new Button(this); driverClear.setText(R.string.gpu_driver_clear);
+        driverClear.setOnClickListener(v -> {
+            GpuDriverImport.clear(this);
+            showDriver();
+            android.widget.Toast.makeText(this, R.string.gpu_driver_cleared, android.widget.Toast.LENGTH_LONG).show();
+        });
+        appSection.addView(driverClear);
+        showDriver();
+        // 调试入口：am start -n <pkg>/.LibraryActivity --es s2arm.debug_gpu_driver_zip <绝对路径>（门开才认）
+        String cliZip = DebugGate.open() ? getIntent().getStringExtra("s2arm.debug_gpu_driver_zip") : null;
+        if (cliZip != null && !cliZip.isEmpty()) {
+            File picked = new File(cliZip);
+            new Thread(() -> {
+                GpuDriverImport.Result result = GpuDriverImport.importFile(this, picked);
+                runOnUiThread(() -> {
+                    showDriver();
+                    android.widget.Toast.makeText(this, driverMessage(result), android.widget.Toast.LENGTH_LONG).show();
+                });
+            }, "s2a-gpu-driver-cli").start();
+        }
+        // 调试入口：am start -n <pkg>/.LibraryActivity --es s2arm.debug_gpu_readiness true（把报告打进 logcat）
+        if (DebugGate.open() && getIntent().getBooleanExtra("s2arm.debug_gpu_readiness", false)) {
+            GpuReadiness.Report report = GpuReadiness.build(this);
+            for (String line : GpuReadiness.text(report).split("\n"))
+                android.util.Log.i("S2Arm", "gpu readiness| " + line);
+        }
         importSaveButton = new Button(this);
         importSaveButton.setText(R.string.import_save);
         importSaveButton.setOnClickListener(v -> pickSave());
@@ -770,6 +817,68 @@ public final class LibraryActivity extends Activity {
     }
 
     private void show(String text) { status.setText(text); status.setVisibility(android.view.View.VISIBLE); }
+
+    /** GPU 就绪检查：设备档案 + capprobe 判定，一页文本，可复制。 */
+    private void showReadiness() {
+        GpuReadiness.Report report = GpuReadiness.build(this);
+        if (report.empty) { show(getString(R.string.gpu_readiness_empty)); return; }
+        String text = GpuReadiness.text(report);
+        android.widget.TextView body = new android.widget.TextView(this);
+        body.setText(text);
+        body.setTextSize(12);
+        body.setTypeface(android.graphics.Typeface.MONOSPACE);
+        body.setTextIsSelectable(true);
+        int pad = Math.round(16 * getResources().getDisplayMetrics().density);
+        body.setPadding(pad, pad, pad, pad);
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        scroll.addView(body);
+        new android.app.AlertDialog.Builder(this)
+            .setTitle(R.string.gpu_readiness_title)
+            .setView(scroll)
+            .setPositiveButton(R.string.gpu_readiness_copy, (dialog, which) -> {
+                android.content.ClipboardManager clip = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                clip.setPrimaryClip(android.content.ClipData.newPlainText("S2Arm GPU", text));
+                android.widget.Toast.makeText(this, R.string.gpu_readiness_copied, android.widget.Toast.LENGTH_SHORT).show();
+            })
+            .setNegativeButton(R.string.panel_close, null)
+            .show();
+    }
+
+    /** 第三方 Vulkan 驱动：状态行 + 「恢复系统驱动」只在选了驱动时出现。 */
+    private void showDriver() {
+        String name = GpuDriverImport.current(this);
+        driverStatus.setText(name == null ? getString(R.string.gpu_driver_none) : getString(R.string.gpu_driver_current, name));
+        driverClear.setVisibility(name == null ? android.view.View.GONE : android.view.View.VISIBLE);
+    }
+
+    private void importDriver(boolean zip, android.net.Uri picked) {
+        driverImport.setEnabled(false);
+        new Thread(() -> {
+            GpuDriverImport.Result result = zip ? GpuDriverImport.importZip(this, picked) : GpuDriverImport.importTree(this, picked);
+            runOnUiThread(() -> {
+                driverImport.setEnabled(true);
+                showDriver();
+                android.widget.Toast.makeText(this, driverMessage(result), android.widget.Toast.LENGTH_LONG).show();
+            });
+        }, "s2a-gpu-driver-import").start();
+    }
+
+    private String driverMessage(GpuDriverImport.Result result) {
+        String text = driverMessageBase(result);
+        return result.warning == null ? text : text + "\n" + getString(R.string.gpu_driver_known_bad, result.warning);
+    }
+
+    private String driverMessageBase(GpuDriverImport.Result result) {
+        switch (result.reason) {
+            case OK: return getString(R.string.gpu_driver_ok, result.name);
+            case NOT_ARCHIVE: return getString(R.string.gpu_driver_not_archive);
+            case TOO_MANY_FILES: case TOO_LARGE: return getString(R.string.gpu_driver_too_big);
+            case NO_META: case NO_LIBRARY: return getString(R.string.gpu_driver_bad);
+            case NO_EXTERNAL: return getString(R.string.gpu_driver_no_external);
+            default: return result.detail == null ? getString(R.string.gpu_driver_io)
+                : getString(R.string.gpu_driver_io_detail, result.detail);
+        }
+    }
 
     // #528 item 15: the last game session died in the foreground or its shutdown never finished ("fg" / "end" in LastSession, the marker the :game process keeps).
     //   Asked once: the marker is cleared before the notice shows. Not while a game process lives (split screen can
@@ -1357,6 +1466,8 @@ public final class LibraryActivity extends Activity {
             android.net.Uri picked = data.getData();
             mods(request == PICK_MOD_ZIP ? (home, id) -> importModZip(picked, home, id) : (home, id) -> importModTree(picked, home, id));
         }
+        if ((request == PICK_DRIVER_ZIP || request == PICK_DRIVER_DIR) && result == RESULT_OK && data != null && data.getData() != null)
+            importDriver(request == PICK_DRIVER_ZIP, data.getData());
         if (request == SAVE_DIAGNOSTICS) {
             String name = pendingSave;
             pendingSave = null;

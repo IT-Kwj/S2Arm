@@ -12,6 +12,7 @@
 #                                                                          （同 Python.xcframework/build/utils.sh install_dylib：原位置留 .fwork、framework 里留 .origin）
 #   onphone/python/lib/python3.15/                                         标准库（PYTHONHOME = App/onphone/python；去掉 test / idlelib / tkinter / turtledemo / ensurepip 与测试用扩展模块）
 #   onphone/s2a_py/                                                        driver 流水要读的仓库子集（按清单拷；不带 __pycache__）+ pack/onphone/pyshim（lz4 替身）
+#   onphone/systemdata/                                                    系统数据模板（pack/onphone/sysdata_template.sh：开源替代字体、时区、合成系统数据），播种时克隆进产物根
 # 暂存目录已存在报红（不覆盖）。签名：改过安装名的两个库重做 ad-hoc 签名；整包签名留给装机 / 侧载工具（同壳的其余部分）。
 set -euo pipefail
 DEST=${1:?暂存目录}; XC=${2:?Python.xcframework}; RW=${3:?改写器库}; NXU=${4:?nx_unpack 库}; LIST=${5:-}   # 不给 → 下面现生成（subset_manifest.py 的产物）
@@ -83,6 +84,9 @@ while IFS=$'\t' read -r kind rel; do
 done < "$LIST"
 rsync -a --exclude __pycache__ "$R/pack/onphone/pyshim/" "$PY/pack/onphone/pyshim/" || { echo "【红】同步进暂存目录失败：$R/pack/onphone/pyshim/"; exit 1; }
 for f in driver.py inproc.py phone_main.py phone_pack.py; do cp -p "$R/pack/onphone/$f" "$PY/pack/onphone/$f" || { echo "【红】拷 pack/onphone/$f 失败"; exit 1; }; done
+
+# ---- 系统数据模板：手机出包播种时克隆进产物根 systemdata/（pack/onphone/driver.py seed；字体 / 时区 / 合成系统数据，同电脑出包 pack/stages/sysdata.sh）----
+bash "$R/pack/onphone/sysdata_template.sh" "$ST/onphone/systemdata" || { echo "【红】系统数据模板做不出来（pack/onphone/sysdata_template.sh）"; exit 1; }
 
 # ---- 随件记录：手机出包的工具身份来源（同发版 Binaries/Prepare 的口径，translator/dmsh_chain.py tools_now 的 S2A_ONPHONE_INPROC 支按它认）----
 #   dsh_batch：预编件就是 App 里的进程内库（s2a_nx_unpack 的 s2a_dsh_build_main）。.src_digest 与 App 内源码摘要同一判据（dsh_batch.prebuilt），

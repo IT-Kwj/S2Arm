@@ -431,4 +431,26 @@
     <string name="settings_toggle_fullscreen">Plein écran</string>
     <string name="settings_fullscreen_patch_note">Correctif plein écran de la communauté</string>
     <string name="game_back_confirm">Appuyez de nouveau sur Retour pour quitter le jeu</string>
+    <!-- #2926 第三方驱动导入 / GPU 就绪检查（ahearnlam） -->
+    <string name="gpu_driver_import">Importer un pilote GPU tiers…</string>
+    <string name="gpu_driver_zip">Depuis une archive .zip</string>
+    <string name="gpu_driver_folder">Depuis un dossier</string>
+    <string name="gpu_driver_clear">Revenir au pilote du système</string>
+    <string name="gpu_driver_none">Pilote actuel : système</string>
+    <string name="gpu_driver_current">Pilote actuel : %1$s (pris en compte au prochain lancement d\'un jeu)</string>
+    <string name="gpu_driver_ok">Pilote %1$s importé ; pris en compte au prochain lancement d\'un jeu</string>
+    <string name="gpu_driver_cleared">Retour au pilote du système ; pris en compte au prochain lancement d\'un jeu</string>
+    <string name="gpu_driver_not_archive">Ce fichier n\'est pas une archive .zip</string>
+    <string name="gpu_driver_too_big">Ce paquet de pilote est trop volumineux (256 fichiers et 512 Mo au maximum)</string>
+    <string name="gpu_driver_bad">Cela ne ressemble pas à un paquet de pilote (il faut meta.json avec libraryName et le fichier de bibliothèque)</string>
+    <string name="gpu_driver_no_external">Cette app n\'a pas de dossier de stockage externe où enregistrer le choix</string>
+    <string name="gpu_driver_io">Échec de l\'importation ; réessayez</string>
+    <string name="gpu_driver_io_detail">Échec de l\'importation : %1$s</string>
+    <string name="gpu_readiness_open">Vérification du GPU…</string>
+    <string name="gpu_readiness_title">État du GPU</string>
+    <string name="gpu_readiness_copy">Copier</string>
+    <string name="gpu_readiness_copied">Rapport copié</string>
+    <string name="gpu_readiness_system">Pilote du système</string>
+    <string name="gpu_readiness_empty">Pas encore de profil d\'appareil. Lancez un jeu une fois, puis rouvrez cette page.</string>
+    <string name="gpu_driver_known_bad">Remarque : %1$s est une version connue pour poser problème (image rayée ou menus cassés sur certains téléphones Adreno). Importé quand même ; choisissez un autre pilote si le jeu s\'affiche mal.</string>
 </resources>

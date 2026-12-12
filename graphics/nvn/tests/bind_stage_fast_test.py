@@ -102,8 +102,8 @@ def main():
             return
         print("【负对照开始】", flush=True)
         for name, old, new, mode, want in [
-            ("整组快退失效", 'if (keep && !patch_ubo && flag_read("nvk_bind_fast"))',
-             'if (0 && keep && !patch_ubo && flag_read("nvk_bind_fast"))', "0", "keep_skipped_build"),
+            ("整组快退失效", 'if (keep && !patch_ubo && flag_read(DRAW_BIND_FAST))',
+             'if (0 && keep && !patch_ubo && flag_read(DRAW_BIND_FAST))', "0", "keep_skipped_build"),
             ("空阶段快退失效", "if (gfx && pg->nent[pi] == 0 && g_lb[pi].ok",
              "if (0 && gfx && pg->nent[pi] == 0 && g_lb[pi].ok", "empty", "empty_skipped_build"),
             ("跳过前漏计已沿用项", "__atomic_fetch_add(&g_bp[chk ? 2 : 1], 1, __ATOMIC_RELAXED)",

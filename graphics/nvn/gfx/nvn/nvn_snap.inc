@@ -497,9 +497,9 @@ static int nvn_snap_save_body(const char *dir) {
          (unsigned long long)lv.pq_in, (unsigned long long)lv.serial, (unsigned long long)lv.frame, nseg, (unsigned long long)(cu >> 20));
     return ok ? 0 : -1;
 }
-// 恢复把栅栏号 / 出图票号倒回快照里的数。「这份分配器占用到几号」的两张表（g_alloc_fence / g_present_alloc_fence）记的是旧局的大号，
-//   进程内恢复时不清就等不到：显示链接回调在 present_now 里等 g_pq_done 追上旧票号，画面停在恢复那一帧，追上后下一槽等的正是自己这张票，永久停。
-//   走到这里时旧局的提交与上屏都已排空（session_wait_backend / nvn_be_present_shutdown），两张表清零即「全部空闲」；冷启动恢复本来就是零
+// 恢复把栅栏号 / 出图票号倒回快照里的数。「这份分配器占用到几号」的表（g_alloc_fence）记的是旧局的大号，
+//   进程内恢复时不清就等不到。走到这里时旧局的提交与上屏都已排空（session_wait_backend / nvn_be_present_shutdown），清零即「全部空闲」；冷启动恢复本来就是零。
+//   上屏分配器不按票号记（g_present_alloc_busy：GPU 做完那次提交就清），票号倒回不用动它
 static void snap_seq_rewind(uint64_t fence, uint64_t pq_in) {
     pthread_mutex_lock(&g_mu); g_fence = g_done = fence; memset(g_alloc_fence, 0, sizeof g_alloc_fence); pthread_mutex_unlock(&g_mu);
     // 同理「这段内存的 GPU 写入到几号栅栏才落地」的表：会话清理只清 g_gw / g_gw_all，大范围写入表与在途内联常量更新表的旧号留着，
@@ -508,7 +508,7 @@ static void snap_seq_rewind(uint64_t fence, uint64_t pq_in) {
     g_ifw_nfb = 0; g_ifw_spill = (ifw_fbox){0};   // ifw 在途外包随桶头一起清（旧局大号栅栏留着会让查询一直走桶链）
     g_reclaim_next = 0;   // 低内存贴图回收「下一次到几号栅栏」：留着旧的大号，追上之前不回收
     g_ev.signaledValue = fence;
-    pthread_mutex_lock(&g_pq_mu); g_pq_in = g_pq_done = g_pq_read = pq_in; memset(g_present_alloc_fence, 0, sizeof g_present_alloc_fence); pthread_mutex_unlock(&g_pq_mu);
+    pthread_mutex_lock(&g_pq_mu); g_pq_in = g_pq_done = g_pq_read = pq_in; pthread_mutex_unlock(&g_pq_mu);
 }
 static nvn_hmap *g_snap_addr_lk;
 static const void *snap_addr_lookup(uint64_t ser) { return g_snap_addr_lk ? nvn_hm_get(g_snap_addr_lk, &ser) : NULL; }
