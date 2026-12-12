@@ -793,6 +793,7 @@ struct nvn_gpu_vk {
     PFN_vkGetImageMemoryRequirements2 image_requirements2;
     PFN_vkGetBufferMemoryRequirements2 bufsub_requirements2;
     int dedicated_rt_alloc;
+    uint64_t dedicated_rt_min_bytes;
     int rp_dep_narrow;
     struct nvn_vk_bcdec *bc;   // READY 后只读，随会话销毁
     enum bcdec_state bc_state;
@@ -4007,6 +4008,12 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
         g.bufsub_requirements2 = (PFN_vkGetBufferMemoryRequirements2)s2a_vk_dev_entry(dev->device, s2a_vk_effective_api(dev->properties.apiVersion),
             VK_API_VERSION_1_1, "vkGetBufferMemoryRequirements2", 0, NULL);
     g.dedicated_rt_alloc = g.image_requirements2 && nvn_plat_flag("nvk_dedicated_rt_alloc", 1) == 1;
+    {
+        // 小于门槛的附件图（默认 64 KiB，nvk_dedicated_rt_min_kb=0 退回旧行为）不按 prefersDedicatedAllocation 走独占分配，
+        // 避免 Mali 驱动对 4x4/68x68/120x67 小 RT 全部发独立 vkAllocateMemory 又被 teximg_pre 判 ineligible；requiresDedicatedAllocation 不受影响。
+        const int ded_min_kb = nvn_plat_flag("nvk_dedicated_rt_min_kb", 64);
+        g.dedicated_rt_min_bytes = ded_min_kb > 0 ? (uint64_t)ded_min_kb * 1024ull : 0;
+    }
     // 管线模板和实际通道的依赖必须兼容。属性变更从下一次打开后端起生效。
     g.rp_dep_narrow = nvn_plat_flag("nvk_rp_dep_narrow", 1) != 0;
     pipe_creation_open(dev);
@@ -11180,6 +11187,7 @@ static nvn_gpu_rc tex_create_live(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, n
     t->mem_size = req.size; t->mem_type = type;
     const int required = dedicated_req.requiresDedicatedAllocation;
     const int preferred = g.dedicated_rt_alloc && dedicated_req.prefersDedicatedAllocation &&
+        req.size >= g.dedicated_rt_min_bytes &&
         (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT));
     if (type != UINT32_MAX && (required || preferred)) {
         const VkMemoryDedicatedAllocateInfo dedicated = {
