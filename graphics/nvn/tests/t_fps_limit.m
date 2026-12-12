@@ -74,6 +74,23 @@ static void window_state(int phase, int frame) {
         for (NSWindow *w in NSApp.windows) printf("窗口状态 phase%d frame%d：render=%d active=%d visible=%d occluded=%d minimized=%d key=%d title=%s\n",
             phase, frame, (__bridge void *)w.contentView.layer == s2a_mac_front_layer(), NSApp.isActive, w.isVisible,
             !(w.occlusionState & NSWindowOcclusionStateVisible), w.isMiniaturized, w.isKeyWindow, w.title.UTF8String ?: "");
+        // 被测窗口被遮 / 本进程失焦时：谁在最前台、压在被测窗口上面的屏上窗口（所属 App / 进程号 / 层级 / 位置；同 t_present_settings stallReport，不取标题、不要录屏授权）。
+        //   12-12 门禁机 present_residency 一天 9 次红都是 occluded=1，要定「谁开的窗口」（另一门禁槽的测试窗口 / 系统弹框 / 桌面上的交互 App），不放宽判据
+        for (NSWindow *w in NSApp.windows) {
+            if ((__bridge void *)w.contentView.layer != s2a_mac_front_layer()) continue;
+            if ((w.occlusionState & NSWindowOcclusionStateVisible) && NSApp.isActive) break;
+            NSRunningApplication *fa = NSWorkspace.sharedWorkspace.frontmostApplication;
+            NSMutableString *above = [NSMutableString string]; int system = 0;
+            CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenAboveWindow | kCGWindowListExcludeDesktopElements, (CGWindowID)w.windowNumber);
+            for (NSDictionary *x in (__bridge NSArray *)list) {
+                if ([x[(id)kCGWindowLayer] intValue] >= 20) { system++; continue; }   // 菜单栏 / 程序坞 / 通知中心一直在上面，只计数
+                CGRect r = CGRectZero; CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)x[(id)kCGWindowBounds], &r);
+                [above appendFormat:@" [%@ pid%@ 层%@ %.0fx%.0f@%.0f,%.0f]", x[(id)kCGWindowOwnerName], x[(id)kCGWindowOwnerPID], x[(id)kCGWindowLayer], r.size.width, r.size.height, r.origin.x, r.origin.y];
+            }
+            if (list) CFRelease(list);
+            printf("窗口遮挡 phase%d frame%d：最前台 %s pid%d；压在被测窗口上面的屏上窗口%s（另有系统层 %d 个）；主屏睡眠=%d\n", phase, frame,
+                fa.localizedName.UTF8String ?: "无", fa ? fa.processIdentifier : 0, above.length ? above.UTF8String : " 无", system, CGDisplayIsAsleep(CGMainDisplayID()));
+        }
         fflush(stdout);
     });
 }
