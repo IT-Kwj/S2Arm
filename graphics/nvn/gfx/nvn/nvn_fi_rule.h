@@ -28,18 +28,24 @@ static inline int dm_fi_budget_ok(int was_ok, double declared_period, double gam
 #define FI_RETRY_FIRST 2.0
 #define FI_RETRY_MAX 16.0
 #define FI_TRIAL_FRAMES 6
-typedef struct { int over, trial_left; double retry_at, backoff; unsigned trials; } dm_fi_gate;
+typedef struct { int over, trial_left; double retry_at, backoff, resumed_at; unsigned trials; } dm_fi_gate;
 static inline int dm_fi_gate_step(dm_fi_gate *g, double now, double declared_period, double game_s, double fi_s, int *trial_start) {
     *trial_start = 0;
     if (g->backoff <= 0) g->backoff = FI_RETRY_FIRST;
     if (g->trial_left > 0) {
         if (--g->trial_left > 0) return 1;
-        if (dm_fi_budget_ok(0, declared_period, game_s, fi_s)) { g->over = 0; g->backoff = FI_RETRY_FIRST; return 1; }
+        if (dm_fi_budget_ok(0, declared_period, game_s, fi_s)) { g->over = 0; g->resumed_at = now; return 1; }   // 恢复：退避先不归位，稳住 FI_RETRY_MAX 秒才算真恢复（见下）
         g->backoff = g->backoff * 2 > FI_RETRY_MAX ? FI_RETRY_MAX : g->backoff * 2; g->retry_at = now + g->backoff; return 0;
     }
     int ok = dm_fi_budget_ok(!g->over, declared_period, game_s, fi_s);
-    if (!g->over) { if (ok) return 1; g->over = 1; g->retry_at = now + g->backoff; return 0; }
-    if (ok) { g->over = 0; g->backoff = FI_RETRY_FIRST; return 1; }
+    if (!g->over) {
+        if (ok) return 1;
+        // 恢复后不到 FI_RETRY_MAX 秒又超：那次恢复不算数（负载贴着预算线，试恢复用的轻负载样本过了、负载一上来又超），退避接着加倍，不来回抖；
+        //   稳住过 FI_RETRY_MAX 秒（或从没恢复过）才从 FI_RETRY_FIRST 重新起（12-12 真机：恢复即归位 2 s，230 秒切 63 次）
+        g->backoff = g->resumed_at > 0 && now - g->resumed_at < FI_RETRY_MAX ? (g->backoff * 2 > FI_RETRY_MAX ? FI_RETRY_MAX : g->backoff * 2) : FI_RETRY_FIRST;
+        g->over = 1; g->retry_at = now + g->backoff; return 0;
+    }
+    if (ok) { g->over = 0; g->resumed_at = now; return 1; }
     if (now >= g->retry_at) { g->trial_left = FI_TRIAL_FRAMES; g->trials++; *trial_start = 1; return 1; }
     return 0;
 }

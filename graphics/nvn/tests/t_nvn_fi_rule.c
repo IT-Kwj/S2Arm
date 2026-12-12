@@ -72,6 +72,23 @@ int main(void) {
         int okB = g.trials == 5 && resumes == 0 && interp_frames <= 1 + 5 * FI_TRIAL_FRAMES;
         printf("%s 停补退避② 稳态超预算（26.9 + 20）：60 秒试恢复 %u 次（期望 5）、恢复 %d 次（期望 0）、补帧 %d 帧（期望 ≤ %d）\n", okB ? "PASS" : "FAIL", g.trials, resumes, interp_frames, 1 + 5 * FI_TRIAL_FRAMES); bad += !okB; n++;
     }
+    {   // ③ 负载贴着预算线（12-12 真机来回抖）：试恢复的头几帧轻（游戏 18 + 插值 5 = 23 ≤ 28.33 → 恢复），恢复 3 秒后负载回到 22 + 11 = 33 > 31.67 → 又停。
+        //   期望：恢复后 16 秒内又停算失败、退避加倍（2→4→8→16），60 秒内进出切换 ≤ 12 次（每次失败一进一出两次，2+4+8+16+16 ≈ 46 s 内约 5 轮 + 余量）；
+        //   负对照：恢复即把退避归位 2 s（旧补刀前）→ 约每 5 秒一轮，60 秒切换远多于 12 次
+        for (int variant = 0; variant < 2; variant++) {
+            dm_fi_gate g = {0}; double P = 1.0 / 30, ema = 0.011, since = -1; int switches = 0;
+            for (int fr = 0; fr < 30 * 60; fr++) {
+                double t = fr * P; int light = since >= 0 && t - since < 3.0;   // 刚恢复 / 正在试恢复的 3 秒内负载轻
+                double game = light ? 0.018 : 0.022, fi = light ? 0.005 : 0.011;
+                int ts = 0, was = g.over, ok = dm_fi_gate_step(&g, t, P, game, ema, &ts);
+                if (ts) { ema = 0; since = t; }
+                if (ok) ema = ema > 0 ? ema * 0.5 + fi * 0.5 : fi;
+                if (was != g.over) { switches++; if (!g.over) since = t; if (variant == 1 && !g.over) g.backoff = FI_RETRY_FIRST; }   // variant 1 = 负对照：恢复即归位
+            }
+            int okC = variant == 0 ? switches <= 12 : switches > 12;
+            printf("%s 停补退避③%s 负载贴线：60 秒切换 %d 次（期望 %s 12）\n", okC ? "PASS" : "FAIL", variant ? "负对照（恢复即归位）" : "", switches, variant ? ">" : "≤"); bad += !okC; n++;
+        }
+    }
     if (bad) { printf("✗ t_nvn_fi_rule：%d 项里 %d 项不符\n", n, bad); return 1; }
     printf("✓ t_nvn_fi_rule：%d 项全过\n", n); return 0;
 }
