@@ -824,6 +824,8 @@ void nvn_vk_lane_counts(struct nvk_lane_counts *out) {
 struct pipe_creation_counters {
     _Atomic uint64_t no_feedback, app_hit, driver_ns, wall_ns;
     _Atomic uint64_t duration[PIPE_DURATION_BUCKETS];
+    // 墙钟分布（不依赖 VK_EXT_pipeline_creation_feedback：Maleoon 没有它，duration 一直空）：绘制路径的读数行用它出 p50 / p95 / 最长
+    _Atomic uint64_t wall_hist[PIPE_DURATION_BUCKETS], wall_max, wall_n;
 };
 
 struct report_probe {
@@ -6947,10 +6949,35 @@ static void demand_build_note(uint64_t ns, const VkPipelineCreationFeedback *fee
     atomic_fetch_add_explicit(&g_demand_build_ns, ns, memory_order_relaxed);
 }
 
+// 诊断开关 nvk_pipe_noopt（缺省 0，只量、不出货）：图形管线一律加 VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT 建，
+//   量「不优化的驱动编译快多少」——首遇时拿同一份 SPIR-V / 状态 / 特化常量的不优化版先顶上值不值得做。
+static int pipe_noopt(void) { static int v = -1; if (v < 0) v = nvn_plat_flag("nvk_pipe_noopt", 0) != 0; return v; }
+// 绘制路径（非预热）建管线的墙钟读数行：第 1、2、4… 条和之后每 64 条打一行（累计条数、p50 / p95 / 最长、合计）。
+static void pipe_wall_report(const struct pipe_creation_counters *c, int compute, uint64_t n) {
+    uint64_t hist[PIPE_DURATION_BUCKETS], total = 0;
+    for (unsigned b = 0; b < PIPE_DURATION_BUCKETS; b++) { hist[b] = atomic_load_explicit(&c->wall_hist[b], memory_order_relaxed); total += hist[b]; }
+    uint64_t q[2] = {0, 0}; const uint64_t want[2] = {total - total / 2, total - total / 20};   // 中位、p95 的名次（桶上界）
+    for (int k = 0; k < 2 && total; k++) {
+        uint64_t rank = want[k];
+        for (unsigned b = 0; b < PIPE_DURATION_BUCKETS; b++) { if (rank <= hist[b]) { q[k] = pipe_duration_bucket_end(b); break; } rank -= hist[b]; }
+    }
+    char line[240];
+    snprintf(line, sizeof line, "%s管线现建（绘制路径，非预热）累计 %llu 条：墙钟 p50 ≤%.1f / p95 ≤%.1f / 最长 %.1f 毫秒、合计 %.0f 毫秒；不优化建（nvk_pipe_noopt）%s",
+             compute ? "计算" : "图形", (unsigned long long)n, (double)q[0] / 1e6, (double)q[1] / 1e6,
+             (double)atomic_load_explicit(&c->wall_max, memory_order_relaxed) / 1e6,
+             (double)atomic_load_explicit(&c->wall_ns, memory_order_relaxed) / 1e6, !compute && pipe_noopt() ? "开" : "关");
+    nvn_plat_log(NVN_PLAT_LOG_INFO, "pipe", line);
+}
+
 static void pipe_creation_note(int compute, uint64_t wall_ns, const VkPipelineCreationFeedback *feedback) {
     const unsigned bucket = (t_warm_scope ? NVK_PIPE_GFX_WARM : NVK_PIPE_GFX_DRAW) + compute;
     struct pipe_creation_counters *c = &g_pipe_creation[bucket];
     atomic_fetch_add_explicit(&c->wall_ns, wall_ns, memory_order_relaxed);
+    atomic_fetch_add_explicit(&c->wall_hist[pipe_duration_bucket(wall_ns)], 1, memory_order_relaxed);
+    for (uint64_t m = atomic_load_explicit(&c->wall_max, memory_order_relaxed);
+         wall_ns > m && !atomic_compare_exchange_weak_explicit(&c->wall_max, &m, wall_ns, memory_order_relaxed, memory_order_relaxed);) {}
+    const uint64_t n = atomic_fetch_add_explicit(&c->wall_n, 1, memory_order_relaxed) + 1;
+    if (!t_warm_scope && (!(n & (n - 1)) || !(n & 63))) pipe_wall_report(c, compute, n);
     if (!feedback || !(feedback->flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT)) {
         atomic_fetch_add_explicit(&c->no_feedback, 1, memory_order_relaxed);
         return;
@@ -7780,6 +7807,7 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
     gp.layout = p->layout;
     gp.renderPass = p->pass;
     gp.subpass = 0;
+    if (pipe_noopt()) gp.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
     VkPipelineCreationFeedback feedback = {0};
     VkPipelineCreationFeedbackCreateInfo feedback_info = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
