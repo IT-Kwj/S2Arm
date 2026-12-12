@@ -1135,12 +1135,17 @@ void main() {{
             # 探查键（12-12）：键里不放查过位置上的事实 / 解析时丢掉分离表（cbuf 2）的查询记录 → 查过的位置换贴图也被复用，必红
             ('probe-key-drops-fact', 'header', 'tex[selected.texture_count++] = *t; break;', 'break;',
              'fact probe: a probed separate-table word stays in the key'),
-            ('probe-record-dropped', 'header', 'if (npb < FACT_PROBE_HARD && fact_grow((void **)&t_fp_pb, &t_fp_pb_cap, npb + 1, sizeof *t_fp_pb)) t_fp_pb[npb++] =', 'if (cb == 2 && handle == 90) {} else if (npb < FACT_PROBE_HARD && fact_grow((void **)&t_fp_pb, &t_fp_pb_cap, npb + 1, sizeof *t_fp_pb)) t_fp_pb[npb++] =',
+            ('probe-record-dropped', 'header', 'if (npb < g_fact_probe_hard && fact_grow((void **)&t_fp_pb, &t_fp_pb_cap, npb + 1, sizeof *t_fp_pb)) t_fp_pb[npb++] =', 'if (cb == 2 && handle == 90) {} else if (npb < g_fact_probe_hard && fact_grow((void **)&t_fp_pb, &t_fp_pb_cap, npb + 1, sizeof *t_fp_pb)) t_fp_pb[npb++] =',
              'fact probe: a probed separate-table word stays in the key'),
             ('bypass-source-accepted', 'header', 'strcmp(text, "first-version-four-sets") && strcmp(text, "first-version-no-transform-feedback")) {',
              'strcmp(text, "first-version-four-sets") && strcmp(text, "first-version-no-transform-feedback") && strncmp(text, "texture-buffer-lengths:", 23)) {',
              'fact probe: a non-probe fact source keeps the exact identity path'),
-            ('probe-miss-dropped', 'header', 'if (npb < FACT_PROBE_HARD && fact_grow((void **)&t_fp_pb, &t_fp_pb_cap, npb + 1, sizeof *t_fp_pb)) t_fp_pb[npb++] =', 'if (cb == 2 && handle == 94) {} else if (npb < FACT_PROBE_HARD && fact_grow((void **)&t_fp_pb, &t_fp_pb_cap, npb + 1, sizeof *t_fp_pb)) t_fp_pb[npb++] =',
+            # 超硬顶：不计数 → 读数断言必红；硬顶不生效（用编译期常量）→ 超顶程序被复用，必红
+            ('probe-hard-uncounted', 'header', 'const unsigned long long k = atomic_fetch_add_explicit(&g_n_probe_hard, 1, memory_order_relaxed);',
+             'const unsigned long long k = 99;', 'fact probe hard cap: the tally counts the over-cap program'),
+            ('probe-hard-ignored', 'header', 'if (npb < g_fact_probe_hard && fact_grow(', 'if (npb < FACT_PROBE_HARD && fact_grow(',
+             'fact probe hard cap: an over-cap program is not reused'),
+            ('probe-miss-dropped', 'header', 'if (npb < g_fact_probe_hard && fact_grow((void **)&t_fp_pb, &t_fp_pb_cap, npb + 1, sizeof *t_fp_pb)) t_fp_pb[npb++] =', 'if (cb == 2 && handle == 94) {} else if (npb < g_fact_probe_hard && fact_grow((void **)&t_fp_pb, &t_fp_pb_cap, npb + 1, sizeof *t_fp_pb)) t_fp_pb[npb++] =',
              'fact probe: a probed-absent word that appears forces a recompile'),
             # 计数与读数
             ('fact-counter-not-counted', 'source', 'atomic_fetch_add_explicit(&g_n_fact, 1, memory_order_relaxed);', '(void)0;',

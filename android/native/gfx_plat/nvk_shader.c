@@ -2593,6 +2593,8 @@ void nvk_shader_test_gate_probe_line(char *out, size_t n) { if (out && n && !lp_
 void nvk_shader_test_ssbo_line(char *out, size_t n) { if (out && n && !lp_ssbo_text(out, n)) out[0] = 0; }
 // 单测：事实复用两张表（依赖索引 g_fact_variants / 别名 g_fact_aliases）现存项数。会话重置后必须都是 0；
 //   夹具直接读它判「重置清空」，不靠下一次取程序去碰可能已悬空的旧别名（那样撤掉重置时是未定义行为：Linux 上段错误、macOS 上照常读到）
+// 用例钩子：把探查记录硬顶调小（0 = 恢复生产值 FACT_PROBE_HARD），验「超顶打红计数、整程序不进复用」；返回此前的值。
+unsigned nvk_shader_test_fact_probe_hard(unsigned v) { const unsigned o = g_fact_probe_hard; g_fact_probe_hard = v && v < FACT_PROBE_HARD ? v : FACT_PROBE_HARD; return o; }
 void nvk_shader_test_fact_cache_size(uint32_t out[2]) { out[0] = g_fact_variants.n; out[1] = g_fact_aliases.n; }
 void nvk_shader_test_alias_probe(uint64_t out[3]) {
     out[0] = atomic_load(&g_n_alias_probe); out[1] = atomic_load(&g_n_alias_nofile); out[2] = atomic_load(&g_n_alias_badfile);

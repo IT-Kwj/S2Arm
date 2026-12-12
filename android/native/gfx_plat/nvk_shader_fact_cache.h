@@ -59,6 +59,7 @@ static int fact_grow(void **buf, unsigned *cap, unsigned need, size_t elem) {
 /* 每程序探查条数分布（实测最大值与 P99 进「程序累计」行）：下标 = 条数（> FACT_PROBE_HARD 记在最后一格）。 */
 static _Atomic unsigned g_fp_hist[FACT_PROBE_HARD + 2];
 static _Atomic unsigned long long g_n_probe_hard;   /* 超硬顶的程序数（打红） */
+static unsigned g_fact_probe_hard = FACT_PROBE_HARD;   /* 硬顶的生效值：生产恒为 FACT_PROBE_HARD；单测经 nvk_shader_test_fact_probe_hard 调小来验超顶路径 */
 static void fact_probe_dist(unsigned *maxv, unsigned *p99) {
     unsigned long long tot = 0; *maxv = *p99 = 0;
     for (unsigned i = 0; i <= FACT_PROBE_HARD + 1; i++) { const unsigned c = atomic_load_explicit(&g_fp_hist[i], memory_order_relaxed); tot += c; if (c) *maxv = i; }
@@ -199,7 +200,7 @@ static int fact_cache_mask(const uint8_t *bytes, size_t len, const struct rp_pro
                 handle < 0 || handle > 0xffffffffLL || cb < -1) return 0;
             int st = !strcmp(stage, "vs") ? 0 : !strcmp(stage, "fs") ? 1 : !strcmp(stage, "gs") ? 2 : -1;
             if (st < 0) return 0;
-            if (npb < FACT_PROBE_HARD && fact_grow((void **)&t_fp_pb, &t_fp_pb_cap, npb + 1, sizeof *t_fp_pb)) t_fp_pb[npb++] = (struct fact_probe){(uint32_t)handle, (int32_t)cb, (uint8_t)st};
+            if (npb < g_fact_probe_hard && fact_grow((void **)&t_fp_pb, &t_fp_pb_cap, npb + 1, sizeof *t_fp_pb)) t_fp_pb[npb++] = (struct fact_probe){(uint32_t)handle, (int32_t)cb, (uint8_t)st};
             else pb_over = 1;
         } else if (!strncmp(text, "texture-fact:", 13)) {
             char stage[3]; long long handle; int cb, consumed = 0;
@@ -207,7 +208,7 @@ static int fact_cache_mask(const uint8_t *bytes, size_t len, const struct rp_pro
                 handle < 0 || handle > 0xffffffffLL) return 0;
             int st = !strcmp(stage, "vs") ? 0 : !strcmp(stage, "fs") ? 1 : !strcmp(stage, "gs") ? 2 : -1;
             if (st < 0) return 0;
-            if (ntf < FACT_PROBE_HARD && fact_grow((void **)&t_fp_tf, &t_fp_tf_cap, ntf + 1, sizeof *t_fp_tf)) t_fp_tf[ntf++] = (struct fact_probe){(uint32_t)handle, (int32_t)cb, (uint8_t)st};
+            if (ntf < g_fact_probe_hard && fact_grow((void **)&t_fp_tf, &t_fp_tf_cap, ntf + 1, sizeof *t_fp_tf)) t_fp_tf[ntf++] = (struct fact_probe){(uint32_t)handle, (int32_t)cb, (uint8_t)st};
             else pb_over = 1;
             if ((cb != -1 && cb != 2) || handle < 8 || handle > 70 || (handle & 1)) pos_ok = 0;
             else mask[st] |= 1u << ((handle - 8) / 2);
@@ -233,7 +234,7 @@ static int fact_cache_mask(const uint8_t *bytes, size_t len, const struct rp_pro
     if (probes && npb) atomic_fetch_add_explicit(&g_fp_hist[npb > FACT_PROBE_HARD ? FACT_PROBE_HARD + 1 : npb], 1, memory_order_relaxed);
     if (probes && npb && pb_over) {   /* 超硬顶（或内存不够）：打红计数，整程序不进复用（不悄悄退回位置掩码） */
         const unsigned long long k = atomic_fetch_add_explicit(&g_n_probe_hard, 1, memory_order_relaxed);
-        if (k < 4) { char m[160]; snprintf(m, sizeof m, "事实复用：一个程序的探查记录超过硬顶 %d 条（或内存不够），整程序不进复用（本局第 %llu 个）", FACT_PROBE_HARD, k + 1); nvn_plat_log(NVN_PLAT_LOG_RED, "shader", m); }
+        if (k < 4) { char m[160]; snprintf(m, sizeof m, "事实复用：一个程序的探查记录超过硬顶 %u 条（或内存不够），整程序不进复用（本局第 %llu 个）", g_fact_probe_hard, k + 1); nvn_plat_log(NVN_PLAT_LOG_RED, "shader", m); }
         return 0;
     }
     if (probes && npb && !pb_over) {

@@ -1442,6 +1442,31 @@ static void graphics_fact_probe_test(void) {
     bind_separate(1, 1, 1, 78);
     CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 1, "fact probe: many probes and a packed cbuf probe still reuse for an unprobed word (calls=%d)", compiler_calls);
     fact_wide_end();
+    // 2c) 硬顶：探查记录超过硬顶的程序打红计数、整程序不进复用（不悄悄退回位置掩码）。硬顶调到 4，夹具 dep_extra=5 有 5 条探查
+    {
+        extern unsigned nvk_shader_test_fact_probe_hard(unsigned v);
+        extern void nvk_shader_test_tally_line(char *out, size_t n);
+        const unsigned old = nvk_shader_test_fact_probe_hard(4);
+        char tl[640]; nvk_shader_test_tally_line(tl, sizeof tl);
+        const char *h = strstr(tl, "超硬顶 "); const unsigned long long over0 = h ? strtoull(h + strlen("超硬顶 "), NULL, 10) : ~0ull;
+        fact_wide_begin(1, 5, 974);
+        bind_separate(1, 0, 1, 77); bind_separate(1, 1, 1, 77);
+        CHECK(!rp_shader_resolve(&q, &p) && p && compiler_calls == 1, "fact probe hard cap: program over the cap compiles (calls=%d)", compiler_calls);
+        bind_separate(1, 1, 1, 78);   // 没查过的分离表字 92：超顶的程序不进复用，必须重编
+        CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 2, "fact probe hard cap: an over-cap program is not reused (calls=%d)", compiler_calls);
+        nvk_shader_test_tally_line(tl, sizeof tl); h = strstr(tl, "超硬顶 ");
+        const unsigned long long over1 = h ? strtoull(h + strlen("超硬顶 "), NULL, 10) : 0;
+        CHECK(over0 != ~0ull && over1 >= over0 + 1, "fact probe hard cap: the tally counts the over-cap program (%llu -> %llu)", over0, over1);
+        fact_wide_end();
+        (void)nvk_shader_test_fact_probe_hard(old);
+        // 恢复生产硬顶：同样的程序照常走探查键复用
+        fact_wide_begin(1, 5, 975);
+        bind_separate(1, 0, 1, 77); bind_separate(1, 1, 1, 77);
+        CHECK(!rp_shader_resolve(&q, &p) && p && compiler_calls == 1, "fact probe hard cap: restored cap compiles (calls=%d)", compiler_calls);
+        bind_separate(1, 1, 1, 78);
+        CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 1, "fact probe hard cap: restored cap reuses (calls=%d)", compiler_calls);
+        fact_wide_end();
+    }
     // 3) 旁路：依赖里有不经探查的事实读取（texture-buffer-lengths）——探查集合不再是全部依赖，整程序走完整身份
     fact_wide_begin(1, 6, 972);
     bind_separate(1, 0, 1, 77);
