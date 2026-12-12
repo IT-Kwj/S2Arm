@@ -3,6 +3,7 @@
 
 // fact_cache_mask 读事实复用放宽开关（nvk_fact_wide，生产缺省 NVK_FACT_WIDE_DEFAULT）；本用例只验解析 / 布局 / 掩码，开关取缺省。
 int nvn_plat_flag(const char *name, int def) { (void)name; return def; }
+void nvn_plat_log(int level, const char *cls, const char *text) { (void)level; (void)cls; (void)text; }   // 事实复用超硬顶红行（nvk_shader_fact_cache.h）的落点
 
 int main(int argc, char **argv) {
     if (argc != 2 && argc != 3) return 2;
