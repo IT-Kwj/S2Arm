@@ -7,7 +7,7 @@
 //      与 VK_EXT_memory_budget 双水位保护下按「预计节省的前台耗时与首用时间」异步预建并绑定（100% 保留 Mali AFBC /
 //      VkMemoryDedicatedAllocateInfo 语义），未认领项 60 秒 TTL 自动回收；未认领前严禁挂入 g_newimg 或 g.texs。
 //   2. 局内专用 RT 配对复用池：Vulkan 规范禁止将 dedicated VkDeviceMemory 重绑至其他 VkImage，因此原 texmem_give
-//      无法复用专用 RT 显存；在 destroy_tex_locked（refs==0 且 pc_drop_view 已拆帧缓冲）把已绑定的整对
+//      无法复用专用 RT 显存；在 destroy_tex_locked（refs==0；帧缓冲按附件规格 imageless 复用、不引用视图句柄，见 e4cabcb92）把已绑定的整对
 //      (VkImage, VkDeviceMemory, VkImageView) 留在有界 FIFO 池中，同描述符复用时重新入 g_newimg（UNDEFINED->GENERAL）
 //      合法丢弃旧像素并重置 AFBC 元数据。
 //   3. 开关与门控：nvk_teximg_pre（缺省 1；0 = 彻底关闭，零线程零盘零池），nvk_teximg_pre_mb（缺省 256 MiB，上限 512）；
@@ -539,28 +539,12 @@ static uint32_t tip_read_manifest(struct tip_row out[TIP_MAX_ROWS], unsigned *ve
     return n;
 }
 
-static int tip_cache_mkdir(void) {
-    if (!g_tip_dir[0]) return 0;
-    if (mkdir(g_tip_dir, 0700) == 0 || errno == EEXIST) return 1;
-    if (errno != ENOENT) return 0;
-    char parent[sizeof g_tip_dir];
-    memcpy(parent, g_tip_dir, sizeof parent);
-    char *slash = strrchr(parent, '/');
-    if (!slash || slash == parent) return 0;
-    *slash = 0;
-    if (mkdir(parent, 0700) != 0 && errno != EEXIST) return 0;
-    return mkdir(g_tip_dir, 0700) == 0 || errno == EEXIST;
-}
-
 static void tip_write_manifest(struct tip_row rows[TIP_MAX_ROWS], uint32_t nrow) {
-    if (!g_tip_path[0] || !nrow || !tip_cache_mkdir()) return;
+    if (!g_tip_path[0] || !nrow) return;
     if (nrow > 1) qsort(rows, nrow, sizeof rows[0], tip_row_cmp);
-    char tmp[sizeof g_tip_path + 16];
-    snprintf(tmp, sizeof tmp, "%s.tmp.XXXXXX", g_tip_path);
-    int fd = mkstemp(tmp);
-    if (fd < 0) return;
-    FILE *f = fdopen(fd, "w");
-    if (!f) { close(fd); unlink(tmp); return; }
+    char *buf = NULL; size_t len = 0;
+    FILE *f = open_memstream(&buf, &len);   // 先整份写进内存，落盘统一走 nvk_atomic_write（三份跨局清单同一语义）
+    if (!f) return;
     int ok = fprintf(f, "S2A_TEXIMG_PRE_V2\t%s\n", g_tip_scope) > 0;
     for (uint32_t i = 0; ok && i < nrow; i++) {
         const struct tip_row *r = &rows[i];
@@ -576,14 +560,9 @@ static void tip_write_manifest(struct tip_row rows[TIP_MAX_ROWS], uint32_t nrow)
             cnt, (unsigned long long)r->req_bytes, (unsigned long long)r->alloc_ns, (unsigned)r->is_ded,
             r->first_use_ms, r->demand) > 0;
     }
-    ok = ok && fflush(f) == 0 && fsync(fd) == 0;
     if (fclose(f) != 0) ok = 0;
-    if (!ok || rename(tmp, g_tip_path) != 0) {
-        unlink(tmp);
-        return;
-    }
-    int dir = open(g_tip_dir, O_RDONLY);
-    if (dir >= 0) { (void)fsync(dir); close(dir); }
+    if (ok && buf) (void)nvk_atomic_write(g_tip_path, buf, len);
+    free(buf);
 }
 
 static int tip_prewarm_one(const struct tip_row *r, int *out_stop, int *out_full) {
@@ -1125,7 +1104,7 @@ static void tip_note_destroy(const struct teximg_key *key) {
     pthread_mutex_unlock(&g_tip_mu);
 }
 
-// 局内专用 RT 配对复用池：在 destroy_tex_locked（refs==0、pc_drop_view 已调、非关闭）接收整对已绑定句柄。
+// 局内专用 RT 配对复用池：在 destroy_tex_locked（refs==0、非关闭；帧缓冲 imageless、不引用视图句柄）接收整对已绑定句柄。
 // 若超上限则 FIFO 逐出最老项并在锁外销毁。返回 1 = 已收进池（调用方清空 t->image/memory/view 不销毁）。
 static int tip_pool_put(VkDevice d, const struct teximg_key *key, VkImage img, VkDeviceMemory mem,
                         VkImageView view, VkDeviceSize mem_size, uint32_t mem_type) {

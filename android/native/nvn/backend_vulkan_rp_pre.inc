@@ -173,27 +173,11 @@ static uint32_t rpp_read_manifest(struct rpp_key out[RPP_MAX_ROWS]) {
     return n;
 }
 
-static int rpp_cache_mkdir(void) {
-    if (!g_rpp_dir[0]) return 0;
-    if (mkdir(g_rpp_dir, 0700) == 0 || errno == EEXIST) return 1;
-    if (errno != ENOENT) return 0;
-    char parent[sizeof g_rpp_dir];
-    memcpy(parent, g_rpp_dir, sizeof parent);
-    char *slash = strrchr(parent, '/');
-    if (!slash || slash == parent) return 0;
-    *slash = 0;
-    if (mkdir(parent, 0700) != 0 && errno != EEXIST) return 0;
-    return mkdir(g_rpp_dir, 0700) == 0 || errno == EEXIST;
-}
-
 static void rpp_write_manifest(const struct rpp_key rows[RPP_MAX_ROWS], uint32_t nrow) {
-    if (!g_rpp_path[0] || !nrow || !rpp_cache_mkdir()) return;
-    char tmp[sizeof g_rpp_path + 16];
-    snprintf(tmp, sizeof tmp, "%s.tmp.XXXXXX", g_rpp_path);
-    int fd = mkstemp(tmp);
-    if (fd < 0) return;
-    FILE *f = fdopen(fd, "w");
-    if (!f) { close(fd); unlink(tmp); return; }
+    if (!g_rpp_path[0] || !nrow) return;
+    char *buf = NULL; size_t len = 0;
+    FILE *f = open_memstream(&buf, &len);   // 先整份写进内存，落盘统一走 nvk_atomic_write（三份跨局清单同一语义）
+    if (!f) return;
     int ok = fprintf(f, "S2A_RP_PRE_V1\t%s\n", g_rpp_scope) > 0;
     for (uint32_t i = 0; ok && i < nrow; i++) {
         const struct rpp_key *r = &rows[i];
@@ -214,15 +198,10 @@ static void rpp_write_manifest(const struct rpp_key rows[RPP_MAX_ROWS], uint32_t
         }
         if (ok) ok = fputc('\n', f) != EOF;
     }
-    ok = ok && fflush(f) == 0 && fsync(fd) == 0;
     if (fclose(f) != 0) ok = 0;
-    if (!ok || rename(tmp, g_rpp_path) != 0) {
-        unlink(tmp);
-        return;
-    }
-    __atomic_store_n(&g_rpp_stat[RPP_STAT_SAVED_ROWS], nrow, __ATOMIC_RELAXED);
-    int dir = open(g_rpp_dir, O_RDONLY);
-    if (dir >= 0) { (void)fsync(dir); close(dir); }
+    if (ok && buf && nvk_atomic_write(g_rpp_path, buf, len) == 0)
+        __atomic_store_n(&g_rpp_stat[RPP_STAT_SAVED_ROWS], nrow, __ATOMIC_RELAXED);
+    free(buf);
 }
 
 static void rpp_prewarm_one(const struct rpp_key *rk) {
