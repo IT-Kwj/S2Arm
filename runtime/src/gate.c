@@ -411,13 +411,13 @@ uint64_t gate_dispatch(uint64_t ret_addr, uint64_t *regs) {
                 static void (*h)(uint64_t *); if (!h) h = (void (*)(uint64_t *))dlsym(RTLD_DEFAULT, "s2a_sainit_gate");   // svc_mem.c；按名取，单测只链 gate.c
                 if (h) h(regs);
                 return regs[0]; }
-            if (g->kind == G_AREGION) {   // SDK VammManager::AllocateAddressRegion 返回处（改写器 SDK 地址区安全阀）：失败当场报红，返回值原样还给游戏
+            if (g->kind == G_AREGION) {   // SDK VammManager::AllocateAddressRegion 返回处（改写器 SDK 地址区安全阀）：失败当场报红（svc_mem.c s2a_aregion_failed 记一行原因），结果码原样还给游戏（同真机，不停局）
                 if ((uint32_t)regs[0]) { static _Atomic uint64_t n; uint64_t k = atomic_fetch_add(&n, 1) + 1;
-                    { static void (*af)(uint32_t); if (!af) af = (void (*)(uint32_t))dlsym(RTLD_DEFAULT, "s2a_alias_alloc_failed"); if (af) af((uint32_t)regs[0]); }   // svc_mem.c：收小后失败记下本款
                     if (!(k & (k - 1))) { module_t *m = module_of((void *)g->orig);
-                        LOG("【红】地址区分配失败（第 %llu 次）：SDK AllocateAddressRegion 回 %#x（%s+%#llx）——别名区耗尽或碎片，游戏接下来会把 0 当地址用；别名区账见下一行",
+                        LOG("【红】地址区分配失败（第 %llu 次）：SDK AllocateAddressRegion 回 %#x（%s+%#llx）——别名区耗尽或碎片；别名区账见下一行",
                             (unsigned long long)k, (unsigned)regs[0], m ? m->name : "?", (unsigned long long)(m ? g->orig - (uint64_t)m->base : g->orig));
-                        void (*rep)(const char *) = (void (*)(const char *))dlsym(RTLD_DEFAULT, "s2a_guest_va_report"); if (rep) rep("地址区分配失败"); } }   // svc_mem.c；按名取，单测只链 gate.c
+                        void (*rep)(const char *) = (void (*)(const char *))dlsym(RTLD_DEFAULT, "s2a_guest_va_report"); if (rep) rep("地址区分配失败"); }   // svc_mem.c；按名取，单测只链 gate.c
+                    { static void (*af)(uint32_t); if (!af) af = (void (*)(uint32_t))dlsym(RTLD_DEFAULT, "s2a_aregion_failed"); if (af) af((uint32_t)regs[0]); } }   // svc_mem.c：只报红，回来后结果码原样返回值原样还给游戏
                 return regs[0]; }
             void s2a_gate_stop(uint64_t *, uint64_t);   // 门里的暂停停靠点（thread.c；#2253 D-J8E3：忙等的线程几乎不停在原代码上，SuspendThread 2 秒判死）
             if (g->kind == G_SPIN) { void s2a_spin_wait(uint64_t); s2a_spin_wait(g->orig); s2a_gate_stop(regs, g->orig); return regs[0]; }   // 自旋闸（改写器 S2A_REWRITE_SPIN=1；thread.c）
