@@ -34,7 +34,7 @@ static pthread_cond_t g_rpp_cv;
 static int g_rpp_cv_ready;
 static pthread_t g_rpp_thread;
 static int g_rpp_on;
-static int g_rpp_started, g_rpp_running, g_rpp_stopping;
+static int g_rpp_started, g_rpp_running, g_rpp_stopping, g_rpp_load_manifest;
 static int g_rpp_dirty;
 static uint64_t g_rpp_dirty_since;
 static char g_rpp_dir[512], g_rpp_path[544], g_rpp_scope[128];
@@ -293,7 +293,11 @@ static void rpp_prewarm_one(const struct rpp_key *rk) {
 
 static void *rpp_worker(void *unused) {
     (void)unused;
-    struct rpp_key *disk = calloc(RPP_MAX_ROWS, sizeof *disk);
+    pthread_mutex_lock(&g_rpp_mu);
+    const int load_manifest = g_rpp_load_manifest;
+    g_rpp_load_manifest = 0;
+    pthread_mutex_unlock(&g_rpp_mu);
+    struct rpp_key *disk = load_manifest ? calloc(RPP_MAX_ROWS, sizeof *disk) : NULL;
     uint32_t n_disk = 0;
     if (disk) {
         n_disk = rpp_read_manifest(disk);
@@ -350,6 +354,16 @@ static void *rpp_worker(void *unused) {
     return NULL;
 }
 
+static void rpp_ensure_worker_locked(void) {
+    if (g_rpp_started || g_rpp_stopping || !g_rpp_path[0]) return;
+    g_rpp_running = 1;
+    if (pthread_create(&g_rpp_thread, NULL, rpp_worker, NULL) == 0) {
+        g_rpp_started = 1;
+    } else {
+        g_rpp_running = 0;
+    }
+}
+
 static void rpp_note_new(const struct pc_rp *k) {
     if (!g_rpp_on || !g_rpp_path[0]) return;
     struct rpp_key rk;
@@ -366,6 +380,7 @@ static void rpp_note_new(const struct pc_rp *k) {
                 g_rpp_dirty = 1;
                 g_rpp_dirty_since = now_ns();
             }
+            rpp_ensure_worker_locked();
             pthread_cond_signal(&g_rpp_cv);
         }
     }
@@ -385,7 +400,7 @@ static void rpp_open(const char *cache_dir) {
     memset(g_rpp_rows, 0, sizeof g_rpp_rows);
     g_rpp_nrow = 0;
     memset(g_rpp_stat, 0, sizeof g_rpp_stat);
-    g_rpp_started = g_rpp_running = g_rpp_stopping = g_rpp_dirty = 0;
+    g_rpp_started = g_rpp_running = g_rpp_stopping = g_rpp_load_manifest = g_rpp_dirty = 0;
     g_rpp_dirty_since = 0;
     g_rpp_dir[0] = g_rpp_path[0] = 0;
 
@@ -399,11 +414,9 @@ static void rpp_open(const char *cache_dir) {
     if (g_rpp_on && cache_dir && cache_dir[0]) {
         snprintf(g_rpp_dir, sizeof g_rpp_dir, "%s", cache_dir);
         snprintf(g_rpp_path, sizeof g_rpp_path, "%s/rp_pre.tsv", cache_dir);
-        g_rpp_running = 1;
-        if (pthread_create(&g_rpp_thread, NULL, rpp_worker, NULL) == 0) {
-            g_rpp_started = 1;
-        } else {
-            g_rpp_running = 0;
+        if (access(g_rpp_path, R_OK) == 0) {
+            g_rpp_load_manifest = 1;
+            rpp_ensure_worker_locked();
         }
     }
     pthread_mutex_unlock(&g_rpp_mu);
@@ -413,7 +426,19 @@ static int rpp_stop_until(uint64_t deadline) {
     pthread_mutex_lock(&g_rpp_mu);
     if (!g_rpp_started) {
         g_rpp_stopping = 1;
+        struct rpp_key *snap = NULL;
+        uint32_t snap_n = 0;
+        if (g_rpp_dirty && g_rpp_path[0] && g_rpp_nrow) {
+            snap_n = g_rpp_nrow;
+            snap = malloc(snap_n * sizeof *snap);
+            if (snap) memcpy(snap, g_rpp_rows, snap_n * sizeof *snap);
+            g_rpp_dirty = 0;
+        }
         pthread_mutex_unlock(&g_rpp_mu);
+        if (snap) {
+            rpp_write_manifest(snap, snap_n);
+            free(snap);
+        }
         return 1;
     }
     g_rpp_stopping = 1;
