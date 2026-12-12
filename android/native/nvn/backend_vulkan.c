@@ -6786,6 +6786,7 @@ static void note_sync_pipeline(uint64_t t0) {
 }
 static uint64_t g_warm_hits, g_warm_created, g_pipe_dup;
 static uint64_t g_pipe_cache_probe_hit, g_pipe_cache_probe_miss, g_pipe_cache_probe_fail;
+static uint64_t g_pipe_cache_probe_hit_ns;
 static int pipe_cache_ctl_on(void) { return nvn_plat_flag("nvk_pipe_cache_ctl", 1) != 0; }
 void nvn_vk_pipe_cache_ctl_stats(uint64_t out[3]) {
     if (!out) return;
@@ -7720,7 +7721,11 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
     { // 原有长帧读数也含 plc_created 的局中补写；PSO feedback 的墙钟只量 vkCreate。
       static int slow = -1; if (slow < 0) slow = nvn_plat_flag("nvk_hitch_log", 0) != 0;
       const uint64_t dt = slow ? now_ns() - pl_t0 : 0;
-      if (dt > 3000000ull) { char b[160]; snprintf(b, sizeof b, "图形管线编译 %.1f 毫秒", (double)dt / 1e6); nvn_plat_log(NVN_PLAT_LOG_INFO, "pipe", b); } }
+      if (dt > 3000000ull) {
+          char b[160];
+          snprintf(b, sizeof b, "%s %.1f 毫秒", cache_probe ? "图形管线缓存命中建管线" : "图形管线编译", (double)dt / 1e6);
+          nvn_plat_log(NVN_PLAT_LOG_INFO, "pipe", b);
+      } }
     for (int st = 0; st < 5; st++) {
         struct nvn_gpu_shader_s *sh = d->st[st].sh;
         if (!sh) continue;
@@ -7945,6 +7950,7 @@ int nvn_vk_pipe_try_cached(const nvn_gpu_pipe_desc *d, const uint8_t identity[32
     }
     struct nvn_gpu_pipe_s *fresh = NULL;
     int compile_required = 0;
+    const uint64_t probe_t0 = now_ns();
     const VkPipelineCreateFlags probe = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT;
     const nvn_gpu_rc br = pipe_build_flagged(d, probe, &fresh, NULL, &compile_required, PIPE_RUNTIME);
     if (compile_required) {
@@ -7974,7 +7980,17 @@ int nvn_vk_pipe_try_cached(const nvn_gpu_pipe_desc *d, const uint8_t identity[32
         pipe_call_leave();
         return 0;
     }
-    __atomic_fetch_add(&g_pipe_cache_probe_hit, 1, __ATOMIC_RELAXED);
+    const uint64_t probe_dt = now_ns() - probe_t0;
+    const uint64_t hits = __atomic_add_fetch(&g_pipe_cache_probe_hit, 1, __ATOMIC_RELAXED);
+    const uint64_t tot_ns = __atomic_add_fetch(&g_pipe_cache_probe_hit_ns, probe_dt, __ATOMIC_RELAXED);
+    static int probe_hitch = -1;
+    if (probe_hitch < 0) probe_hitch = nvn_plat_flag("nvk_hitch_log", 0) != 0;
+    if (probe_hitch && (probe_dt > 3000000ull || (hits & 31u) == 0)) {
+        char b[160];
+        snprintf(b, sizeof b, "pipe_cache_probe 命中累计 %llu 次 / %.2f 毫秒（本次 %.2f 毫秒）",
+                 (unsigned long long)hits, (double)tot_ns / 1e6, (double)probe_dt / 1e6);
+        nvn_plat_log(NVN_PLAT_LOG_INFO, "pipe", b);
+    }
     *out = p;
     pipe_call_leave();
     return 1;
@@ -13748,6 +13764,7 @@ void nvn_gpu_stats(nvn_gpu_stat_fn fn, void *user, int take) {
     fn(user, "pipe_warm_created", __atomic_load_n(&g_warm_created, __ATOMIC_RELAXED));   // 预建出来的管线对象数
     fn(user, "pipe_warm_hits", __atomic_load_n(&g_warm_hits, __ATOMIC_RELAXED));         // 真实 draw 第一次拿到预建对象的次数
     fn(user, "pipe_cache_probe_hit", __atomic_load_n(&g_pipe_cache_probe_hit, __ATOMIC_RELAXED));
+    fn(user, "pipe_cache_probe_hit_ns", __atomic_load_n(&g_pipe_cache_probe_hit_ns, __ATOMIC_RELAXED));
     fn(user, "pipe_cache_probe_miss", __atomic_load_n(&g_pipe_cache_probe_miss, __ATOMIC_RELAXED));
     fn(user, "pipe_cache_probe_fail", __atomic_load_n(&g_pipe_cache_probe_fail, __ATOMIC_RELAXED));
     fn(user, "pipe_install_dup", __atomic_load_n(&g_pipe_dup, __ATOMIC_RELAXED));
