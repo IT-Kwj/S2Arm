@@ -331,7 +331,7 @@ namespace S2A.Services
         {
             string path = Path.Combine(programDir, ImgName);
             if (!File.Exists(path)) return null;
-            var h = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.None);
+            var h = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.RandomAccess);
             byte[] hdr = new byte[136];
             if (RandomAccess.Read(h, hdr, 0) != hdr.Length || !hdr.AsSpan(0, 8).SequenceEqual(ImgMagic)) { h.Dispose(); throw new InvalidDataException($"不是 S2Arm 资源包 IMG：{path}"); }
             uint fmt = BitConverter.ToUInt32(hdr, 8);
@@ -520,6 +520,10 @@ namespace S2A.Services
             return ResultFs.HostFileDataCorrupted.Value;
         }
 
+        // 镜像文件里一段（IMG 的 RomFS 段 / 整个 .std）。≤ 64 KB 且不跨 128 KB 块的读先把整块读进 64 个槽之一（按块号取模，最多 8 MB，用到才分配）再拷：
+        //   安卓 .std 在共享存储（FUSE）上，每次读一趟进程间往返，游戏成串的小读改成一块一趟（#3038）。跨块或更大的读照原样直读进目标。
+        //   拷进目标前按游戏地址报一次写（同 Application.ReadViaBounce：目标页可能被写跟踪保护，读盘直写会 EFAULT，这里改成用户态拷贝，先报写再拷）。
+        //   单测 --romfs-read-cache
         private sealed class HandleRange : IStorage
         {
             private const int BlkShift = 17;              // 128 KB aligned read-ahead blocks
