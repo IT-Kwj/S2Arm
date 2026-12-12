@@ -41,8 +41,8 @@ static char pre_fp[256];        // 设备 / 驱动指纹（nvn_gpu_open 时定�
 
 int nvn_gpu_memory_budget(uint64_t *usage, uint64_t *budget);
 const s2a_host_api_v1 *s2a_host_get(void) __attribute__((weak));
-#ifdef S2A_PRE_TEST
-// 单测替身：返回非 0 时用 *avail / *total 代替宿主读数，用 *use / *bud 代替显存预算读数（-1 = 读不到）
+#if defined(S2A_PRE_TEST) || defined(S2A_BUF_PRE_TEST)
+// 单测替身：返回 > 0 时用 *avail / *total 代替宿主读数、用 *use / *bud 代替显存预算读数；否则照常读
 int pre_test_meminfo(uint64_t *avail, uint64_t *total) __attribute__((weak));
 int pre_test_vk_budget(uint64_t *use, uint64_t *bud) __attribute__((weak));
 #endif
@@ -69,7 +69,7 @@ static int pre_budget_take(uint64_t bytes, const char **why) {
     const char *reason = NULL;
     uint64_t avail = 0, total = 0, use = 0, bud = 0;
     int mem_ok = 0, vk_ok = 0;
-#ifdef S2A_PRE_TEST
+#if defined(S2A_PRE_TEST) || defined(S2A_BUF_PRE_TEST)
     if (pre_test_meminfo && pre_test_meminfo(&avail, &total)) mem_ok = 1;
     else
 #endif
@@ -80,8 +80,8 @@ static int pre_budget_take(uint64_t bytes, const char **why) {
             avail = memory.available_bytes; total = memory.total_bytes; mem_ok = 1;
         }
     }
-#ifdef S2A_PRE_TEST
-    if (pre_test_vk_budget) vk_ok = pre_test_vk_budget(&use, &bud) > 0;
+#if defined(S2A_PRE_TEST) || defined(S2A_BUF_PRE_TEST)
+    if (pre_test_vk_budget && pre_test_vk_budget(&use, &bud) > 0) vk_ok = 1;
     else
 #endif
     vk_ok = nvn_gpu_memory_budget(&use, &bud) && bud;

@@ -58,7 +58,8 @@ static nvn_gpu_err err;
 static int dq, enabled = 1;
 static alignas(4096) unsigned char guest[LARGE];
 static const char *content_scope = "game-content";
-static _Atomic unsigned published, ready, rejected, waiting, claims, reservations_denied;
+static _Atomic unsigned published, ready, rejected, waiting, claims, reservations_denied, vk_denied;
+static _Atomic int vk_tight;   // 1 = 跨局预建共用层的显存预算读数报「已用 90%」（backend_vulkan_pre.inc 第二条水位）
 static _Atomic unsigned live, peak_live, manifest_reads, worker_10m;
 static _Atomic uint64_t hold_bytes = LARGE, delay_bytes;
 static _Atomic int hold_alloc, alloc_entered, fail_worker, reader_returned;
@@ -101,6 +102,13 @@ void nvn_plat_log(int level, const char *category, const char *line) {
     if (!strncmp(line, "foreground-wait ", 16)) atomic_fetch_add(&waiting, 1);
     if (!strncmp(line, "claim-", 6)) atomic_fetch_add(&claims, 1);
     if (!strncmp(line, "reserve-denied ", 15)) atomic_fetch_add(&reservations_denied, 1);
+    if (!strncmp(line, "reserve-denied ", 15) && strstr(line, " why=vk_budget ")) atomic_fetch_add(&vk_denied, 1);
+}
+// 共用层显存预算替身：不收紧时回 0 = 照常读驱动（lavapipe 有没有 VK_EXT_memory_budget 都行）
+int pre_test_vk_budget(uint64_t *use, uint64_t *bud) {
+    if (!atomic_load(&vk_tight)) return -1;
+    *bud = 1000 * MIB; *use = 900 * MIB;
+    return 1;
 }
 
 static int query_memory(void *host, s2a_host_meminfo *out) {
@@ -241,6 +249,7 @@ static void reset_counts(void) {
     atomic_store(&rejected, 0);
     atomic_store(&waiting, 0);
     atomic_store(&reservations_denied, 0);
+    atomic_store(&vk_denied, 0);
     atomic_store(&worker_10m, 0);
 }
 
@@ -547,7 +556,19 @@ int main(int argc, char **argv) {
     REQUIRE(atomic_load(&async_allocs) == 0 && atomic_load(&sync_allocs) == 1);
     nvn_gpu_buf_release(b, NULL, NULL);
     close_backend();
-    printf("buf_pre DQ=%d pressure, TTL, delete, alloc/bind/map rollback, flags and scope: PASS\n", dq);
+    // 共用层第二条水位：宿主内存够，显存预算已用 90%（> 85%）→ 不预建，前台照常现建
+    atomic_store(&available, 4 * 1024 * MIB);
+    atomic_store(&vk_tight, 1);
+    reset_counts();
+    open_backend(&dev, dir);
+    add_pool(pool, LARGE, 0x24);
+    REQUIRE(wait_for(&vk_denied, 1));
+    b = create_mirror(pool, LARGE, 0);
+    REQUIRE(atomic_load(&async_allocs) == 0 && atomic_load(&sync_allocs) == 1);
+    nvn_gpu_buf_release(b, NULL, NULL);
+    close_backend();
+    atomic_store(&vk_tight, 0);
+    printf("buf_pre DQ=%d pressure, VK budget, TTL, delete, alloc/bind/map rollback, flags and scope: PASS\n", dq);
     scout_shape(&dev);
     REQUIRE(!s2a_vk_device_destroy(&dev, 1));
     REQUIRE(!unlink(path));
