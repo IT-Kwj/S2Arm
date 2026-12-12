@@ -63,8 +63,8 @@ negative() {   # $1 = 名，$2 = 期望命中的红行（grep -E）
         echo "【负对照开始】"; tail -n 30 "$out/neg-$1.log"; echo "【负对照结束】"; failed=1
     else
         echo "【负对照开始】"
-        echo "feedback-snap-pool negative $1: PASS（用例红 $(grep -c '^  【红】' "$out/neg-$1.log") 行，含预期行）"
-        grep '^  【红】' "$out/neg-$1.log"
+        echo "负对照·预期：feedback-snap-pool negative $1 抓到（用例红 $(grep -c '^  【红】' "$out/neg-$1.log") 行，含预期行）"
+        grep '^  【红】' "$out/neg-$1.log" | sed 's/^  【红】/  负对照·预期：/'
         echo "【负对照结束】"
     fi
 }

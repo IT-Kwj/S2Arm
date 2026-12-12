@@ -162,7 +162,6 @@ tests/spvx_lib_test.py	11-23 存量，待加标记
 tests/test_app_bundle.py	11-23 存量，待加标记
 tests/test_display_name.py	11-23 存量，待加标记
 tests/test_win32_path_rule.py	11-23 存量，待加标记
-tests/test_wired_test.sh	11-23 存量，待加标记
 tests/triage_docs_test.sh	11-23 存量，待加标记
 tests/vision_env_test.sh	11-23 存量，待加标记
 tests/vp9_synth_parity_test.sh	11-23 存量，待加标记

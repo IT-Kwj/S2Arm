@@ -274,12 +274,12 @@ if [ "$mode" = --feedback-read-mask-repro ]; then   # 独立夹具 feedback-read
     exec bash "$repo/android/tests/vk/standalone/feedback-read.sh" --mask-repro
 fi
 # 负对照段（【负对照开始】…【负对照结束】）里打出来的是「故意打坏的变异被抓到」的预期输出，不是红：段内以 FAIL 开头或带【红】的行
-#   改写成「预期抓到（负对照）：…」，免得读日志的人把它当成本树的红（12-12 两条线被 BC 夹具负对照段的 FAIL 行误导过）。只改标准输出的段内行，
+#   改写成「负对照·预期：…」（12-12 全仓统一前缀，见 tools/test_wired_lint.py 负对照段注释），免得读日志的人把它当成本树的红（12-12 两条线被 BC 夹具负对照段的 FAIL 行误导过）。只改标准输出的段内行，
 #   段外原样；夹具自己的返回码不受影响（调用方取 PIPESTATUS[0]）。
 neg_relabel() {
     awk '/【负对照开始】/ { inneg = 1; print; fflush(); next }
          /【负对照结束】/ { inneg = 0; print; fflush(); next }
-         inneg && (/^FAIL/ || /【红】/) { line = $0; sub(/^FAIL:? ?/, "", line); gsub(/【红】/, "", line); print "预期抓到（负对照）：" line; fflush(); next }
+         inneg && (/^FAIL/ || /【红】/) { line = $0; sub(/^FAIL:? ?/, "", line); gsub(/【红】/, "", line); print "负对照·预期：" line; fflush(); next }
          { print; fflush() }'
 }
 if standalone_mode; then
