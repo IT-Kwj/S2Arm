@@ -9439,6 +9439,7 @@ static void shmap_load_once(void) {
     __weak id<MTLLibrary> plib;   // the library fn came from (#1001 two-level build probe, spec_probe: Metal 4 names a function by library + name)
     id<MTLFunction> fn, tf_fn, fn_u, geo_fn;   // fn_u: the integer-output entry point (dmsh_build.py fs_uint), for pipelines whose unsigned integer attachments are exactly u_mask (pso_desc)
     uint8_t s_rec, warm_claimed;   // submit-thread first-use / prewarm handoff counters
+    int holds;   // 正在拼描述 / 建管线的预热任务持有几次（g_hyd_mu）：>0 时 sh_release 不放（warm_hold_scope）
     // D-92BW 库按活跃集持有：warm_lib = 预热亲手建的、库来自库容器（pkg_lib）；skel = 预热建完管线后只剩骨架（库与函数放掉，映射随之释放），
     //   游戏首次用它（shader_used）或再次预热（warm_shader）时 sh_hydrate 补回。两者与 s_rec 都只在 g_hyd_mu 里改（sh_release / sh_hydrate_locked）
     uint8_t warm_lib, pkg_lib, skel;
@@ -13983,6 +13984,16 @@ static int fb_loadable(NSString *pc) {   // translated on this device before, by
     return [j isKindOfClass:[NSDictionary class]] && fb_json_current(j);
 }
 static int shader_loadable(NSString *pc) { return mtl_shlib_has(pc.UTF8String) || fb_loadable(pc); }
+// 预热任务的持有作用域（本线程）：作用域里 warm_shader 补回成功的着色器都加一次持有，作用域结束一并放；sh_release 跳过有持有的
+#define WARM_HOLD_MAX 8
+static __thread NvShader *__unsafe_unretained t_held[WARM_HOLD_MAX]; static __thread int t_nheld = -1;   // -1 = 不在作用域里
+static void warm_hold_begin(void) { t_nheld = 0; }
+static void warm_hold_end(void) {
+    if (t_nheld <= 0) { t_nheld = -1; return; }
+    pthread_mutex_lock(&g_hyd_mu); for (int i = 0; i < t_nheld; i++) t_held[i]->holds--; pthread_mutex_unlock(&g_hyd_mu);
+    for (int i = 0; i < t_nheld; i++) CFRelease((__bridge CFTypeRef)t_held[i]);
+    t_nheld = -1;
+}
 static NvShader *warm_shader(NSString *key, int stage) {   // stage：种子键的 vs_stage 原值（最高位 PSO_SKEY_LAYER = 按图层入口载，同 shader_get_layer）
     int layer = (stage & PSO_SKEY_LAYER) != 0; stage &= ~(int)PSO_SKEY_LAYER;
     // an older translator's translation (warm_stale kept it, fb_retranslatable): retranslated here, in the background, from its guest input (dsh_miss.inc dm_shader_refresh)
@@ -13995,6 +14006,7 @@ static NvShader *warm_shader(NSString *key, int stage) {   // stage：种子键�
     pthread_mutex_lock(&g_hyd_mu);
     if (built && o->pkg_lib && !o->s_rec) o->warm_lib = 1;
     int ok = sh_hydrate_locked(o);
+    if (ok && t_nheld >= 0 && t_nheld < WARM_HOLD_MAX) { o->holds++; CFRetain((__bridge CFTypeRef)o); t_held[t_nheld++] = o; }   // 补回与持有在同一把锁里：中间放不进去
     pthread_mutex_unlock(&g_hyd_mu);
     return ok ? o : nil;
 }
@@ -14386,7 +14398,7 @@ static void warm_task_(WarmTask *t);
 static uint64_t g_warm_mps;   // task / mesh pipelines the prewarm built (M lines)
 static id mtk_warm(const pso_skey *sk, NSString *mkey, NSString *fkey, NSString *tkey, uint32_t pad, NSData **key);   // nvn_geometry.inc
 static void mtk_warm_claim(NSData *key, id ps);
-static void warm_task(WarmTask *t) { atomic_fetch_add(&g_warm_busy, 1); par_write_in_place = 1; warm_task_(t); par_write_in_place = 0; atomic_fetch_sub(&g_warm_busy, 1); }   // the prewarm writes what it compiles into the archive (pso_archive.h)
+static void warm_task(WarmTask *t) { atomic_fetch_add(&g_warm_busy, 1); par_write_in_place = 1; warm_hold_begin(); warm_task_(t); warm_hold_end(); par_write_in_place = 0; atomic_fetch_sub(&g_warm_busy, 1); }   // the prewarm writes what it compiles into the archive (pso_archive.h)
 static void warm_task_(WarmTask *t) {
     @autoreleasepool {
         if (t->kind == 0) {
@@ -14444,7 +14456,9 @@ static void warm_task_(WarmTask *t) {
 }
 // 首装放行后的先建基础（见 warm_prepare 转后台处、nvn_hybrid.inc hybrid_prebuild）：一条绘制行里每种状态的拉取基础管线，键规整同 warm_task_ 的绘制行。
 //   合并遍、可读瓦片 / 采样模拟 / 输出类型变体不走混合管线（hybrid_prebuild 自己判），这里只按着色器能不能取到、配不配得上筛
-static void warm_task_base(WarmTask *t) {
+static void warm_task_base_(WarmTask *t);
+static void warm_task_base(WarmTask *t) { warm_hold_begin(); warm_task_base_(t); warm_hold_end(); }
+static void warm_task_base_(WarmTask *t) {
     @autoreleasepool {
         if (t->kind != 1) return;
         pso_skey sk; [t->rs[0] getBytes:&sk length:sizeof sk];
@@ -14459,7 +14473,9 @@ static void warm_task_base(WarmTask *t) {
     }
 }
 // 放行后补查首帧前跳过的随包拉取基础（g_warm_front）：同 warm_task_ 绘制行的键规整与筛选，只查、不建精确管线。查过的基底键 hybrid_prefetch 自己去重
-static void warm_task_prefetch(WarmTask *t) {
+static void warm_task_prefetch_(WarmTask *t);
+static void warm_task_prefetch(WarmTask *t) { warm_hold_begin(); warm_task_prefetch_(t); warm_hold_end(); }
+static void warm_task_prefetch_(WarmTask *t) {
     @autoreleasepool {
         if (t->kind != 1 || !hybrid_on()) return;
         pso_skey sk; [t->rs[0] getBytes:&sk length:sizeof sk];
@@ -14477,7 +14493,9 @@ static void warm_task_prefetch(WarmTask *t) {
 //   不放的成员：可读瓦片版（bf_lib 与它的函数）—— 它的函数指针是管线缓存键的一部分（pso_key.fsfn），缓存不拉住函数，放掉后同一地址可能被别的新对象占去、撞出错的管线；
 //   归约 / 顶点补齐变体（se_main / vp_main）—— 本机现编在堆上、不占库切片，且有后台在编的状态机。返回 1 = 放了
 static int sh_release(NvShader *o) {
-    if (o->s_rec || o->skel || !o->warm_lib || !o->pkg_lib || !o->fn) return 0;
+    // 有预热任务正拿着它拼描述 / 建管线（holds，同在 g_hyd_mu 下加减）就不放：原先放库不知道有人在用，补查工人刚确认拉取入口在、这边就清成 nil，
+    //   拿 nil 建管线中止「vertexFunction must not be nil」（12-12 手机出包首开局，丝之歌）。放过的骨架照旧在 warm_shader 里补回
+    if (o->holds > 0 || o->s_rec || o->skel || !o->warm_lib || !o->pkg_lib || !o->fn) return 0;
     o->fn = o->fn_u = o->tf_fn = o->geo_fn = nil; o->plib = nil; o->at_lib = nil; o->se_lib = nil;
     os_unfair_lock_lock(&g_atfn_lock); o->at_fns = nil; os_unfair_lock_unlock(&g_atfn_lock);
     os_unfair_lock_lock(&g_vin_lock); if (o->vfn_state == 1) { o->vfn = nil; o->vfn_state = 0; } os_unfair_lock_unlock(&g_vin_lock);
