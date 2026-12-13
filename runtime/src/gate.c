@@ -416,6 +416,12 @@ uint64_t gate_dispatch(uint64_t ret_addr, uint64_t *regs) {
                     if (!(k & (k - 1))) { module_t *m = module_of((void *)g->orig);
                         LOG("【红】地址区分配失败（第 %llu 次）：SDK AllocateAddressRegion 回 %#x（%s+%#llx）——别名区耗尽或碎片；别名区账见下一行",
                             (unsigned long long)k, (unsigned)regs[0], m ? m->name : "?", (unsigned long long)(m ? g->orig - (uint64_t)m->base : g->orig));
+                        // 请求现场（12-12，Switch 2 款不收小也回 0x1803 定因用）：返回门在函数收尾恢复寄存器之前，x19–x28 里还留着本次请求的尺寸 / 出参等局部量；
+                        //   x1–x7 是被调用者用过的临时值。原样打出来，配合别名区账判「请求超出布局」还是「撞上已占的段」
+                        LOG("地址区分配失败现场：x1 %#llx x2 %#llx x3 %#llx x4 %#llx x5 %#llx x6 %#llx x7 %#llx｜x19 %#llx x20 %#llx x21 %#llx x22 %#llx x23 %#llx x24 %#llx x25 %#llx x26 %#llx x27 %#llx x28 %#llx",
+                            (unsigned long long)regs[1], (unsigned long long)regs[2], (unsigned long long)regs[3], (unsigned long long)regs[4], (unsigned long long)regs[5], (unsigned long long)regs[6], (unsigned long long)regs[7],
+                            (unsigned long long)regs[19], (unsigned long long)regs[20], (unsigned long long)regs[21], (unsigned long long)regs[22], (unsigned long long)regs[23],
+                            (unsigned long long)regs[24], (unsigned long long)regs[25], (unsigned long long)regs[26], (unsigned long long)regs[27], (unsigned long long)regs[28]);
                         void (*rep)(const char *) = (void (*)(const char *))dlsym(RTLD_DEFAULT, "s2a_guest_va_report"); if (rep) rep("地址区分配失败"); }   // svc_mem.c；按名取，单测只链 gate.c
                     { static void (*af)(uint32_t); if (!af) af = (void (*)(uint32_t))dlsym(RTLD_DEFAULT, "s2a_aregion_failed"); if (af) af((uint32_t)regs[0]); } }   // svc_mem.c：只报红，回来后结果码原样返回值原样还给游戏
                 return regs[0]; }
