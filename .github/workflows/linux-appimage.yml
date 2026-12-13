@@ -452,8 +452,7 @@ jobs:
           cat build/linux/runtime/Runtime/versions.json
 
       - name: 组装 AppDir 并打 AppImage
-        # bundle_ios.py 还会核 ThirdParty/Impactor/plumesign 的 SHA-256（pack/jobs/impactor.py BUNDLED_LINUX）；
-        # build_portable 现编的 plumesign 哈希不符时是工具链/钉版变了，要更新 pin，不要绕过检查。
+        # 随包 plumesign 是 build_portable 在同一容器里从钉住的源码现编的，bundle_ios 只记它的 SHA-256、不按摘要拦。
         # --tools 带的是 ipsw / 7z（解开 Apple Metal Toolchain 用）；Apple 工具链本身不随包，设置里一键现下。
         run: |
           set -euxo pipefail
