@@ -361,9 +361,9 @@ static void test_x32_stencil_swizzle_and_override(void) {
     os_unfair_lock_unlock(&g_rmu);
     REQUIRE(mv_default && mv_explicit);
 
-    // 真 Metal 计算核经 texture2d<float>.read() + as_type<uint4> 读四通道，验证 .r/.g/.b/.a
+    // X32_Stencil8 视图按无符号整数读取。在 Metal 校验层开启时也应能核对四个通道。
     NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
-        "kernel void rd(texture2d<float> t [[texture(0)]], device uint4 *out [[buffer(0)]]) { out[0] = as_type<uint4>(t.read(uint2(0, 0))); }\n";
+        "kernel void rd(texture2d<uint, access::read> t [[texture(0)]], device uint4 *out [[buffer(0)]]) { out[0] = t.read(uint2(0, 0)); }\n";
     NSError *err = nil;
     id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:nil error:&err]; REQUIRE(lib);
     id<MTLComputePipelineState> cps = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"rd"] error:&err]; REQUIRE(cps);
@@ -489,6 +489,37 @@ static void test_overlap_gpu_content(void) {
     API(nvnTextureFinalize)(&tb); API(nvnTextureFinalize)(&ta);
 }
 
+// 在后台写回队列上固定交错点。测试结束前只改这一个目标，队列排空后恢复别名表。
+static int64_t late_off;
+static unsigned late_pass, late_writes;
+static alias_key late_alias;
+static id<MTLTexture> late_texture;
+static void *late_original;
+static void simulate_later_write(const alias_key *key, uint64_t offset) {
+    if (key->off != late_off || key->pool != (uint64_t)(uintptr_t)&pool || late_writes) return;
+    if (late_pass == 3 && offset != 65536) return;
+    pthread_mutex_lock(&g_smu);
+    uintptr_t wf = (uintptr_t)nvn_hm_get(&g_alias_wrote, key);
+    REQUIRE(wf != 0);
+    if (late_pass == 4) {
+        // 同一位置和写围栏，但登记的 Metal 对象已换。
+        late_original = nvn_hm_put(&g_alias, key, (void *)CFBridgingRetain(late_texture));
+        REQUIRE(late_original);
+    } else if (late_pass >= 5) {
+        // 16 KiB 的另一张贴图，分别放在第一段内部或紧挨整张贴图末尾。
+        late_alias = *key;
+        late_alias.d.width = late_alias.d.height = 64;
+        late_alias.off += late_pass == 5 ? 16384 : 131072;
+        REQUIRE(!nvn_hm_get(&g_alias, &late_alias));
+        alias_put_locked(&late_alias, late_texture);
+        nvn_hm_put(&g_alias_wrote, &late_alias, (void *)(wf + 1000));
+    } else {
+        nvn_hm_put(&g_alias_wrote, key, (void *)(wf + 1000));
+    }
+    pthread_mutex_unlock(&g_smu);
+    late_writes++;
+}
+
 static void test_eager_land(void) {
     // ⑪ 游戏 CPU 直接读 GPU 渲染过的贴图存储，中间没有任何新描述从这段内存上传（12-02 0100F2C0115B6000 草 D-8D8D 余下那批：gpu_land 只在上传前落回，
     //   游戏自己在 CPU 上从渲染过的存储拷图块，读到渲染前的 0）。A = 64×64 RGBA8（存储 16384 字节）整张清成 0x5A，提交做完；换一帧再起一次提交，
@@ -522,29 +553,74 @@ static void test_eager_land(void) {
     // ⑫ 读回之后、写回之前这张贴图又被 GPU 写过（异步落回的竞态）：这份读回是旧的，不落、不清过期标记，留给下一轮。
     //   做法：挂起后台落回队列，触发主动落回（读回照常排进 GPU）；在写回前把这张的最后写围栏改成更新的值（模拟又被写过），恢复、等落完。
     //   期望手写：游戏内存仍全是 0（一个 0x5A 都没落）、跳过计数 +1；负对照不改围栏：16384 个全是 0x5A
-    for (int pass = 0; pass < 2; pass++) {
-        const size_t off = (size_t)(7 + pass) << 20;
+    // 2 重排后又写，3 写完第一个 64 KiB 后又写，4 同键换对象，5/6 重叠与相邻别名。
+    for (int pass = 0; pass < 7; pass++) {
+        const size_t off = (7u << 20) + (size_t)pass * 0x40000;
+        const int w = pass < 3 ? 64 : 256, h = pass < 3 ? 64 : 128;
+        const size_t size = (size_t)w * h * 4;
         g_eager_off = 0;
         NVNtextureBuilder b; API(nvnTextureBuilderSetDefaults)(&b); API(nvnTextureBuilderSetDevice)(&b, &device);
-        API(nvnTextureBuilderSetTarget)(&b, NVN_TEXTURE_TARGET_2D); API(nvnTextureBuilderSetSize2D)(&b, 64, 64);
+        API(nvnTextureBuilderSetTarget)(&b, NVN_TEXTURE_TARGET_2D); API(nvnTextureBuilderSetSize2D)(&b, w, h);
         API(nvnTextureBuilderSetLevels)(&b, 1); API(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_RGBA8);
         API(nvnTextureBuilderSetStorage)(&b, &pool, (ptrdiff_t)off);
-        REQUIRE(API(nvnTextureBuilderGetStorageSize)(&b) == 16384); memset(memory + off, 0, 16384);
+        REQUIRE(API(nvnTextureBuilderGetStorageSize)(&b) == size); memset(memory + off, 0, size);
         NVNtexture ta = {0}; REQUIRE(API(nvnTextureInitialize)(&ta, &b));
-        NVNcopyRegion whole = {0, 0, 0, 64, 64, 1}; const float c5[4] = {90 / 255.0f, 90 / 255.0f, 90 / 255.0f, 90 / 255.0f};
+        NVNcopyRegion whole = {0, 0, 0, w, h, 1}; const float c5[4] = {90 / 255.0f, 90 / 255.0f, 90 / 255.0f, 90 / 255.0f};
         nvn_be_set_frame(2000 + 10 * (uint64_t)pass); begin_cmd(); API(nvnCommandBufferClearTexture)(&commands, &ta, NULL, &whole, c5, 15); submit_cmd();   // GPU 渲染，做完
         uint64_t sk0 = g_land_stale_skip;
         dispatch_suspend(land_queue());
         nvn_be_set_frame(2001 + 10 * (uint64_t)pass); begin_cmd(); submit_cmd();   // 主动落回：读回排进 GPU，写回卡在挂起的队列上
-        usleep(300000);   // 读回的命令缓冲做完、回调把写回排进（挂起的）队列
+        // 后台队列已挂起。更新围栏或设置注入点后再恢复，不依赖 GPU 的完成时间。
         if (pass == 1) { pthread_mutex_lock(&g_smu);   // 改这张（这块池偏移上）的最后写围栏：又被 GPU 写过
             for (uint32_t i = 0; i < g_alias_wrote.cap; i++) { if (!nvn_hm_val_at(&g_alias_wrote, i)) continue; const alias_key *k = (const alias_key *)(nvn_hm_key_at_c(&g_alias_wrote, i));
                 if (k->off == (int64_t)off) nvn_hm_val_set(&g_alias_wrote, i, (void *)(uintptr_t)((uint64_t)(uintptr_t)nvn_hm_val_at(&g_alias_wrote, i) + 1000)); }
             pthread_mutex_unlock(&g_smu); }
+        if (pass >= 2) {
+            late_off = (int64_t)off; late_pass = (unsigned)pass; late_writes = 0;
+            if (pass >= 4) {
+                NSUInteger tw = pass == 4 ? w : 64, th = pass == 4 ? h : 64;
+                late_texture = [g_dev newTextureWithDescriptor:[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                                                 width:tw height:th mipmapped:NO]];
+                REQUIRE(late_texture);
+            }
+            g_land_before_piece = simulate_later_write;
+        }
         dispatch_resume(land_queue()); nvn_be_land_drain();
-        size_t n5a = 0; for (size_t i = 0; i < 16384; i++) n5a += memory[off + i] == 0x5A;
+        g_land_before_piece = NULL;
+        if (pass >= 4) {
+            REQUIRE(late_writes == 1);
+            pthread_mutex_lock(&g_smu);
+            if (pass == 4) {
+                alias_key key; alias_key_of(&key, (const tex_t *)&ta);
+                CFRelease(nvn_hm_put(&g_alias, &key, late_original));
+                late_original = NULL;
+            } else CFRelease(alias_del_locked(&late_alias));
+            pthread_mutex_unlock(&g_smu);
+            late_texture = nil;
+        }
+        size_t n5a = 0; for (size_t i = 0; i < size; i++) n5a += memory[off + i] == 0x5A;
         if (pass == 0) CHECK(n5a == 16384 && g_land_stale_skip == sk0, "⑫ 负对照（读回后没再写）：落回 0x5A %zu 个（期望 16384）、跳过 +%llu（期望 0）", n5a, (unsigned long long)(g_land_stale_skip - sk0));
-        else CHECK(n5a == 0 && g_land_stale_skip == sk0 + 1, "⑫ 读回后又被 GPU 写过：落回 0x5A %zu 个（期望 0）、跳过 +%llu（期望 1）", n5a, (unsigned long long)(g_land_stale_skip - sk0));
+        else if (pass == 2) {
+            uint64_t *runs = NULL, stale = 0;
+            gpw_stale(memory + off, 16384, &runs, &stale);
+            free(runs);
+            CHECK(late_writes == 1 && n5a == 0 && g_land_stale_skip == sk0 + 1 && stale == 16384,
+                  "⑫ 重排时又有 GPU 写：交错 %u 次、旧值 %zu 个、跳过 +%llu、待回写 %llu 字节（期望 1/0/1/16384）",
+                  late_writes, n5a, (unsigned long long)(g_land_stale_skip - sk0), (unsigned long long)stale);
+        } else if (pass >= 3) {
+            // 未落的区间必须逐字节为零，且整段仍在待回写表内，其余均为 0x5A。
+            const size_t lo = pass == 3 ? 65536 : pass == 4 ? 0 : pass == 5 ? 16384 : size;
+            const size_t hi = pass == 5 ? 32768 : size;
+            size_t bad = 0;
+            for (size_t j = 0; j < size; j++) bad += memory[off + j] != ((lo <= j && j < hi) ? 0 : 0x5A);
+            uint64_t *runs = NULL, stale = 0;
+            int nr = gpw_stale(memory + off, size, &runs, &stale);
+            int exact = hi > lo ? nr == 1 && runs[0] == lo && runs[1] == hi : nr == 0;
+            free(runs);
+            CHECK(late_writes == 1 && !bad && exact && stale == hi - lo && g_land_stale_skip == sk0 + (hi > lo),
+                  "⑫ 交错 %d：写入 %u 次、字节不符 %zu、待回写 %llu（期望 %zu）、跳过 +%llu",
+                  pass, late_writes, bad, (unsigned long long)stale, hi - lo, (unsigned long long)(g_land_stale_skip - sk0));
+        } else CHECK(n5a == 0 && g_land_stale_skip == sk0 + 1, "⑫ 读回后又被 GPU 写过：落回 0x5A %zu 个（期望 0）、跳过 +%llu（期望 1）", n5a, (unsigned long long)(g_land_stale_skip - sk0));
         API(nvnTextureFinalize)(&ta);
     }
     g_eager_off = 0;

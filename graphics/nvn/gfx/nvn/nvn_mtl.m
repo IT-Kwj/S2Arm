@@ -4122,15 +4122,28 @@ static uint64_t g_alias_dead;   // live objects' textures dropped as overwritten
 static uint64_t *g_alias_dead_ser; static uint32_t g_alias_dead_n, g_alias_dead_cap;   // their serials, under g_smu, until alias_dead_views
 static uint64_t *g_held_dead_ser; static uint32_t g_held_dead_n, g_held_dead_cap;
 static uint64_t g_held_reclaim_n, g_held_reclaim_b;   // pool-held textures idle reclaim let go, and their bytes (pool tables stat line)   // pool-held serials idle reclaim let go this submission (alias_dead_views)
-static int alias_overwritten(const alias_key *a, int64_t lo, int64_t hi, uint64_t seen) {   // caller holds g_smu
+// 持 g_smu。传入 end 时，返回从 lo 起连续可写或应跳过的一段，避免一个新别名让两侧的旧内容也无法落回。
+// 异步回写按过期位的粒度（512 字节）保护交叠部分。其他调用只判有无交叠，沿用精确区间。
+static int alias_newer_write(const alias_key *a, int64_t lo, int64_t hi, uint64_t seen, int64_t *end) {
+    if (end) *end = hi;
     alias_pool_list *pl = nvn_hm_get(&g_alias_pool, &a->pool);
     if (!pl) return 0;
     for (uint32_t i = 0; i < pl->n; i++) {
         const alias_pool_ent *e = &pl->e[i];
         if (e->k.off >= hi || e->k.off + (int64_t)e->size <= lo || !memcmp(&e->k, a, sizeof *a)) continue;
-        if ((uint64_t)(uintptr_t)nvn_hm_get(&g_alias_wrote, &e->k) > seen) return 1;
+        if ((uint64_t)(uintptr_t)nvn_hm_get(&g_alias_wrote, &e->k) <= seen) continue;
+        if (!end) return 1;
+        int64_t start = e->k.off & ~511ll;
+        if (start <= lo) {
+            *end = MIN(hi, (e->k.off + (int64_t)e->size + 511) & ~511ll);
+            return 1;
+        }
+        *end = MIN(*end, start);
     }
     return 0;
+}
+static int alias_overwritten(const alias_key *a, int64_t lo, int64_t hi, uint64_t seen) {
+    return alias_newer_write(a, lo, hi, seen, NULL);
 }
 static void cpu_key_gpu_write(const alias_key *k, const tex_t *t);   // with tex_cpu_content
 void nvn_sparse_protect(const void *pool, uint64_t a, uint64_t n);
@@ -6779,26 +6792,38 @@ static int rs_read_down_enc(id<MTLCommandBuffer> cb, id<MTLTexture> mt, unsigned
 static const char *g_land_why = "before an upload";   // the log line's reason: before an upload (gpu_land's callers) / after its writes completed (gpu_land_eager)
 // 一次落回的读回结果 → 游戏内存（gpu_land 的写段）。同步：提交线程上 cb_run 之后直接调；异步（主动回写）：读回的命令缓冲做完后在后台串行队列上调。
 //   异步时多一道核对：读回之后这张贴图又被 GPU 写过（g_alias_wrote 的围栏变了）就不落、不清过期标记，留给下一轮——否则旧内容会盖进过期段并被当成已落回
-typedef struct { land_e *L; uint32_t n; void *buf; uint64_t gen0, t0, t1, serial; uint32_t w, h, fmt; uint8_t *mem; uint64_t size; const char *why; int async; } land_job;
+typedef struct { land_e *L; uint32_t n; void *buf; uint64_t gen0, t0, t1, serial; uint32_t w, h, fmt; uint8_t *mem; uint64_t size; const char *why; int async; uint64_t completed; } land_job;
 static uint64_t g_land_async_n, g_land_async_ns, g_land_stale_skip;
+#if __INCLUDE_LEVEL__ > 0
+// 单测固定交错点。生产库直接编译本文件，不包含这个回调。
+typedef void (*land_test_hook)(const alias_key *, uint64_t);
+static land_test_hook g_land_before_piece;
+#endif
 static dispatch_queue_t land_queue(void) { static dispatch_queue_t q; static dispatch_once_t o; dispatch_once(&o, ^{ q = dispatch_queue_create("s2a.gpu_land", DISPATCH_QUEUE_SERIAL); }); return q; }
 static dispatch_group_t land_group(void) { static dispatch_group_t g; static dispatch_once_t o; dispatch_once(&o, ^{ g = dispatch_group_create(); }); return g; }
 void nvn_be_land_drain(void) { dispatch_group_wait(land_group(), DISPATCH_TIME_FOREVER); }   // 等在途的异步落回都写完（单测、收局前用）
+// 持 g_smu。重排可能跨过后续提交，第一次核对只能提前放弃已过期的读回。
+// 最终核对、写游戏内存和清过期标记必须与 alias_note_write 登记新写互斥。
+// 只在发布一小段时持锁，不把整张图的读回和重排挡在提交线程上。
+enum { LAND_PIECE_BYTES = 64u << 10 };
+static int land_current_locked(const land_e *e) {
+    return (uint64_t)(uintptr_t)nvn_hm_get(&g_alias_wrote, &e->k) == e->wf && nvn_hm_get(&g_alias, &e->k) == e->o;
+}
 static void land_finish(land_job *j, int ok) {
     land_e *L = j->L; uint32_t n = j->n; id<MTLBuffer> buf = j->buf ? CFBridgingRelease(j->buf) : nil; uint64_t gen0 = j->gen0, t0 = j->t0, t1 = j->t1;
     uint64_t t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     size_t o2 = 0; uint64_t landed = 0, skipped = 0;
     uint64_t w_rd = 0, w_swz = 0, w_chk = 0, w_prep = 0, w_cpy = 0, w_clr = 0, w_runs = 0;   // 写段分步（#2583）：读游戏内存 / 重排 / 可读判定 / 写跟踪准备 / 拷贝 / 清过期标记，过期段数
     for (uint32_t i = 0; i < n; i++) {
-        alias_key k = L[i].k; id mt = CFBridgingRelease(L[i].o); (void)mt;
+        alias_key k = L[i].k; __attribute__((objc_precise_lifetime)) id mt = CFBridgingRelease(L[i].o); (void)mt;
         if (L[i].bad) { __atomic_fetch_add(&g_land_scaled_bad, 1, __ATOMIC_RELAXED);
             RED_ONCE(217, "GPU content to land: texture at internal resolution over ser=%llu (%ux%u format %#x) could not be drawn back to the game's size: its window stays as before", (unsigned long long)j->serial, k.d.width, k.d.height, k.d.format); }
         else if (L[i].scaled && ok && buf) __atomic_fetch_add(&g_land_scaled, 1, __ATOMIC_RELAXED);
         if (ok && buf && !L[i].bad) {
             nvn_texlayout TL; nvn_tex_layout(&k.d, &TL); unsigned nl = k.d.levels ? k.d.levels : 1, layers = TL.layers ? TL.layers : 1;
             pthread_mutex_lock(&g_wb_mu);
-            if (j->async) { pthread_mutex_lock(&g_smu); uint64_t cur = (uint64_t)(uintptr_t)nvn_hm_get(&g_alias_wrote, &k); pthread_mutex_unlock(&g_smu);
-                if (cur != L[i].wf) { skipped++; pthread_mutex_unlock(&g_wb_mu); o2 += L[i].sz; continue; } }   // 读回之后又被 GPU 写过：这份是旧的，不落
+            if (j->async) { pthread_mutex_lock(&g_smu); int current = land_current_locked(&L[i]); pthread_mutex_unlock(&g_smu);
+                if (!current) { skipped++; pthread_mutex_unlock(&g_wb_mu); o2 += L[i].sz; continue; } }   // 读回之后又被 GPU 写过：这份是旧的，不落
             const pool_t *p = (const pool_t *)(uintptr_t)k.pool;
             uint8_t *tmp = g_alias_pool_drop_gen == gen0 && p && p->mem && (uint64_t)k.off + TL.size <= p->size ? malloc(TL.size) : NULL;
             if (tmp) {
@@ -6812,13 +6837,50 @@ static void land_finish(land_job *j, int ok) {
                         if (nvn_swizzle(&k.d, lv, ly, (const uint8_t *)buf.contents + o3, rb, tmp)) swz = 0;
                         o3 += (size_t)rb * rows * slices; }
                     uint64_t q2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); w_swz += q2 - q1; w_runs += (uint64_t)nr;
+                    int conflicted = 0;
                     for (int r = 0; swz && r < nr; r++) { uint64_t a = runs[2 * r], e = runs[2 * r + 1];
                         uint64_t q3 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); int rd_ok = span_readable(dst + a, e - a); uint64_t q4 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); w_chk += q4 - q3;
                         if (!rd_ok) {   // 游戏已不让访问的那段：不落（落了也没人读），记数、首次报红
                             __atomic_fetch_add(&g_land_unreadable_b, e - a, __ATOMIC_RELAXED); static int once; if (!once++) MLOG("【红】 GPU content to land: guest bytes %p +%llu of ser=%llu are not accessible now (the game unmapped or protected them): not landed there", (void *)(dst + a), (unsigned long long)(e - a), (unsigned long long)j->serial);
                             continue; }
-                        dm_guest_write_prepare(dst + a, e - a); uint64_t q5 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); memcpy(dst + a, tmp + a, e - a); uint64_t q6 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-                        gpw_clear((uint64_t)(uintptr_t)dst + a, e - a); uint64_t q7 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); w_prep += q5 - q4; w_cpy += q6 - q5; w_clr += q7 - q6; landed += e - a; } }
+                        while (a < e) {
+                            uint64_t nbytes = e - a;
+                            if (j->async) {
+                                // g_wb_mu → g_smu。每次最多 64 KiB，分段处不切开一个过期位对应的 GOB。
+                                int64_t lo = k.off + (int64_t)a;
+                                if (nbytes > LAND_PIECE_BYTES) nbytes = LAND_PIECE_BYTES - (lo & 511);
+#if __INCLUDE_LEVEL__ > 0
+                                if (g_land_before_piece) g_land_before_piece(&k, a);
+#endif
+                                pthread_mutex_lock(&g_smu);
+                                if (!land_current_locked(&L[i])) {
+                                    pthread_mutex_unlock(&g_smu);
+                                    conflicted = 1;
+                                    swz = 0;
+                                    break;
+                                }
+                                int64_t end;
+                                if (alias_newer_write(&k, lo, lo + (int64_t)nbytes, j->completed, &end)) {
+                                    pthread_mutex_unlock(&g_smu);
+                                    conflicted = 1;
+                                    a += (uint64_t)(end - lo);
+                                    continue;
+                                }
+                                nbytes = (uint64_t)(end - lo);
+                            }
+                            dm_guest_write_prepare(dst + a, nbytes);
+                            uint64_t q5 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                            memcpy(dst + a, tmp + a, nbytes);
+                            uint64_t q6 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                            gpw_clear((uint64_t)(uintptr_t)dst + a, nbytes);
+                            if (j->async) pthread_mutex_unlock(&g_smu);
+                            uint64_t q7 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                            w_prep += q5 - q4; w_cpy += q6 - q5; w_clr += q7 - q6;
+                            landed += nbytes; a += nbytes; q4 = q7;
+                        }
+                    }
+                    skipped += conflicted;
+                }
                 free(runs); free(tmp);
             }
             pthread_mutex_unlock(&g_wb_mu);
@@ -6882,7 +6944,7 @@ static void gpu_land_x(const tex_t *t, int async) {
     uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     land_job *j = calloc(1, sizeof *j);
     if (!j) MDIE("GPU content landing job: out of memory");
-    *j = (land_job){L, n, NULL, gen0, t0, t1, t->serial, t->d.width, t->d.height, t->d.format, t->mem, t->L.size, g_land_why, async};
+    *j = (land_job){L, n, NULL, gen0, t0, t1, t->serial, t->d.width, t->d.height, t->d.format, t->mem, t->L.size, g_land_why, async, done};
     id<MTLBuffer> buf = ok ? [g_dev newBufferWithLength:tot options:MTLResourceStorageModeShared] : nil;
     if (buf) {
         j->buf = (void *)CFBridgingRetain(buf);
