@@ -236,6 +236,7 @@ STUBS = {
  static void copyToLaunch(android.content.Context c, android.content.Intent i, String t) {}
  static String caps(android.content.Context c, String t) {return null;}
  static Boolean fullscreenChosen(android.content.Context c, String t) {return null;}
+ static String saved(android.content.Context c, String t) {return null;}
  static void setFullscreen(android.content.Context c, String t, CommunityPatches.Table x, boolean on) {throw new AssertionError("fullscreen unexpectedly toggled");} }''',
 # 手柄钮的列表读系统输入设备表（只在真机上有）；导入用例里不该被点开
 'org/s2arm/android/ControllerList.java': '''package org.s2arm.android; final class ControllerList { static void show(android.app.Activity a) {throw new AssertionError("controller list unexpectedly opened");} }''',

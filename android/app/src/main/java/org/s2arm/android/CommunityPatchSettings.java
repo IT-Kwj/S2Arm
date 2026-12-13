@@ -67,30 +67,30 @@ final class CommunityPatchSettings {
         return v == null ? null : v.equals("1");
     }
 
-    /** 拨了「满屏」：存明确选择；这款有自适应满屏补丁就把族编号一并带上 / 拿掉（同 iOS s2a_ios_set_fullscreen）。 */
+    /** 拨了「满屏」：存明确选择；这款有铺满画面的补丁就一并带上 / 拿掉。 */
     static void setFullscreen(Context context, String titleId, CommunityPatches.Table table, boolean on) {
         context.getSharedPreferences(FULLSCREEN, Context.MODE_PRIVATE).edit().putString(titleId, on ? "1" : "0").apply();
-        if (table != null && !table.families.isEmpty()) save(context, titleId, CommunityPatches.setFullscreen(table, saved(context, titleId), on));
+        if (CommunityPatches.hasFill(table)) save(context, titleId, CommunityPatches.setFullscreen(table, saved(context, titleId), on));
         Log.i("S2Arm", "Full screen for " + titleId + ": " + (on ? "on" : "off"));
     }
 
     static void copyToLaunch(Context context, Intent intent, String titleId) {
         if (titleId == null) return;
         String value = saved(context, titleId);
-        if (value != null) intent.putExtra(EXTRA, value);
         Boolean chosen = fullscreenChosen(context, titleId);
-        if (chosen == null) return;
-        String widescreen = "0";
-        if (chosen) {   // 明确开：改不动的款不放、有补丁的由补丁铺满，都不设；表 / 清单读不到不设（照运行时缺省）
+        String widescreen = null;
+        if (chosen != null) {   // 明确开：改不动的款不放、有补丁的由补丁铺满，都不设；表 / 清单读不到：开不设（照运行时缺省）、关照给 0
+            if (!chosen) widescreen = "0";
             try {
                 String text = table(context, titleId);
-                widescreen = CommunityPatches.fullscreenLaunch(true, CommunityPatches.fullscreenBlocked(caps(context, titleId)),
-                    text == null ? null : CommunityPatches.parse(text));
+                CommunityPatches.Table table = text == null ? null : CommunityPatches.parse(text);
+                value = CommunityPatches.launchPatches(table, value, chosen);
+                if (chosen) widescreen = CommunityPatches.fullscreenLaunch(true, CommunityPatches.fullscreenBlocked(caps(context, titleId)), table);
             } catch (IOException | BootContract.BadGame | RuntimeException error) {
                 Log.w("S2Arm", "Full screen state unreadable at launch for " + titleId, error);
-                widescreen = null;
             }
         }
+        if (value != null) intent.putExtra(EXTRA, value);
         if (widescreen != null) intent.putExtra(EXTRA_WIDESCREEN, widescreen);
     }
 

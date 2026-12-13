@@ -305,7 +305,7 @@ public final class LibraryActivity extends Activity {
             CommunityPatches.Table table = patchesTable; String titleId = patchesTitle;
             if (titleId == null || !fullscreenReady) return;
             if (fullscreenBlocked) return;
-            if (CommunityPatches.fullscreenOn(CommunityPatchSettings.fullscreenChosen(this, titleId), false, table) == checked) return;   // 按读到的状态摆开关不算玩家点
+            if (CommunityPatches.fullscreenOn(CommunityPatchSettings.fullscreenChosen(this, titleId), false, table, CommunityPatchSettings.saved(this, titleId)) == checked) return;   // 按读到的状态摆开关不算玩家点
             CommunityPatchSettings.setFullscreen(this, titleId, table, checked);
         });
         gameSection.addView(fullscreenBox);
@@ -614,7 +614,7 @@ public final class LibraryActivity extends Activity {
                 patchesButton.setVisibility(loaded != null && !loaded.isEmpty() ? android.view.View.VISIBLE : android.view.View.GONE);
                 boolean adaptive = loaded != null && !loaded.families.isEmpty();
                 fullscreenBlocked = broken;
-                fullscreenBox.setChecked(CommunityPatches.fullscreenOn(CommunityPatchSettings.fullscreenChosen(this, titleId), broken, loaded));
+                fullscreenBox.setChecked(CommunityPatches.fullscreenOn(CommunityPatchSettings.fullscreenChosen(this, titleId), broken, loaded, CommunityPatchSettings.saved(this, titleId)));
                 fullscreenBox.setEnabled(!broken);
                 fullscreenReady = true;
                 fullscreenBox.setVisibility(android.view.View.VISIBLE);
