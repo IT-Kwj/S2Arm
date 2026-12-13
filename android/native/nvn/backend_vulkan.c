@@ -910,7 +910,7 @@ struct nvn_gpu_vk {
     int float_blend_nan_guard;
     int late_depth_diag;
     _Atomic unsigned late_depth_writers, late_depth_draws, late_depth_pipes;
-    _Atomic unsigned late_depth_skip_fs, late_depth_skip_state, late_depth_skip_facts;
+    _Atomic unsigned late_depth_skip_fs, late_depth_skip_state, late_depth_skip_facts, late_depth_skip_state_mask;
     _Atomic uint64_t late_depth_frame;
     int pd_occl_defer;
     int half_store_rewrite;   // 三维半浮点存储要改写（设备把有限上溢写成无穷）；-1 = 这个会话还没自测（half_store_rewrite_needed）

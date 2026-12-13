@@ -3799,7 +3799,10 @@ afbc_draw_rebind:;
     const uint64_t seg_serial = rp_seg_serial();
     const int late_depth = rp_S.ds.dt && !rp_S.ds.dw && nvn_vk_depth_latez_needed &&
         nvn_vk_depth_latez_needed(c, g_prog->sh[NVN_GPU_SH_FS], &rp_S.ds, &rp_S.poly,
-                                cold_active || rp_S.rast_discard || rp_S.depth_clamp || rp_S.ms.a2c);
+                                  (cold_active ? NVN_GPU_LATEZ_SKIP_COLD : 0u) |
+                                  (rp_S.rast_discard ? NVN_GPU_LATEZ_SKIP_RAST_DISCARD : 0u) |
+                                  (rp_S.depth_clamp ? NVN_GPU_LATEZ_SKIP_DEPTH_CLAMP : 0u) |
+                                  (rp_S.ms.a2c ? NVN_GPU_LATEZ_SKIP_A2C : 0u));
     const int depth_recipe_changed = R->pipe_late_depth != late_depth;
     if (rp_pso_dirty || !g_pipe || g_pipe_cmd != c || g_pipe_seg != seg_serial || depth_recipe_changed) {
         // 配方有没有可能变：只有状态真的变了（或本 cmd 还没取过管线）才值得记预热清单。换 cmd 时
