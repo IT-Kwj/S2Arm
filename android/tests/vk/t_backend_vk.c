@@ -12512,9 +12512,12 @@ static void test_land_readback(int fail_invalidate) {
         extern uint64_t nvn_vk_dbg_dq_opcnt(const char *name);
         const uint64_t nb = nvn_vk_dbg_dq_opcnt("begin_command_buffer"), ne = nvn_vk_dbg_dq_opcnt("end_command_buffer"),
                        nr = nvn_vk_dbg_dq_opcnt("reset_command_pool");
+        // 整池 reset 在 nvk_seg_cmd_prereset（缺省 1）下由完成线程归还前预重置，不再排进录制线程：两条路有一条在做就算没留给回放线程
+        extern uint64_t nvn_vk_dbg_seg_cmd_preresets(void);
+        const uint64_t np = nvn_vk_dbg_seg_cmd_preresets();
         if (getenv("S2A_TEST_NVK_DQ"))
-            CHECK(nb > 0 && ne > 0 && nr > 0, "land: DQ 未接管 begin/end/reset（记录 %llu/%llu/%llu）",
-                  (unsigned long long)nb, (unsigned long long)ne, (unsigned long long)nr);
+            CHECK(nb > 0 && ne > 0 && (nr > 0 || np > 0), "land: DQ 未接管 begin/end/reset（记录 %llu/%llu/%llu，完成线程预重置 %llu）",
+                  (unsigned long long)nb, (unsigned long long)ne, (unsigned long long)nr, (unsigned long long)np);
         else
             CHECK(nb == 0 && ne == 0 && nr == 0, "land: DQ 关着仍记录了 begin/end/reset（%llu/%llu/%llu）",
                   (unsigned long long)nb, (unsigned long long)ne, (unsigned long long)nr);
