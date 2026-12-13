@@ -681,6 +681,12 @@ def parallel(jobs, gb, avail_mb=None):
     return max(1, env('S2A_CPU_BAKE', bake)), max(1, env('S2A_DIRECT_J', direct_j))
 
 
+def linux_metal_env(env):
+    """Linux 没有 xcrun：把 tools/darling-metal/xcrun 放到 PATH 最前，要调 Metal 工具的子进程（抽取 + 直连库、随包管线）都用这份环境"""
+    env['S2A_METAL_BACKEND'] = 'darling'
+    env['PATH'] = (os.environ.get('S2A_METAL_SHIM') or str(R / 'tools/darling-metal')) + os.pathsep + env['PATH']
+
+
 def direct(run, cur, target, jobs, tid=None, name='direct'):
     """直连库。缓存：S2A_DIRECT_CACHE（整条路径）> S2A_DIRECT_CACHE_ROOT/<程序号>（常驻，按款共用，11-06 出包速度线：Windows 出包机原先每单私有、成功即删，同款再出从零翻译 + 编 Metal）
     > <工作目录>/dcache（本单私有）。常驻时同款两单按文件锁串行（日志 logs/、跑局知识快照同目录），出完把本次 logs/ 拷回 <工作目录>/dcache/logs
@@ -711,10 +717,7 @@ def direct(run, cur, target, jobs, tid=None, name='direct'):
     # Python / C# 编译器包装都读这个目录，metal 与 metallib 必须来自同一安装。
     if WIN and target != 'android': env['S2A_METAL_BIN'] = mixed(metal_bin())
     if LINUX and not WIN and target != 'android':
-        # Linux 没有 xcrun：把 tools/darling-metal/xcrun 放到 PATH 最前，Build.cs / dmsh_chain.py 不用改。
-        env['S2A_METAL_BACKEND'] = 'darling'
-        shim = os.environ.get('S2A_METAL_SHIM') or str(R / 'tools/darling-metal')
-        env['PATH'] = shim + os.pathsep + env['PATH']
+        linux_metal_env(env)
     if dsx: env['DSX_LIB'] = mixed(dsx)
     gv = ((prebuilt('glslang/glslangValidator') or shutil.which('glslangValidator')) if LINUX and not WIN
           else prebuilt('glslang/glslangValidator.exe'))   # OpenGL 款离线翻译（gl_shaders.py 认 GLSLANG）：预编的在、调用方没另给就用它
@@ -826,6 +829,7 @@ def cpso(run, dlib, jobs, tid, plat='ios'):
     rows = [l.split('\t') for l in p.stdout.splitlines() if l.count('\t') >= 2]
     croot = os.environ.get('S2A_DIRECT_CACHE_ROOT'); cache = (Path(croot) / tid.upper() if croot and tid else run.out / 'dcache') / 'store' / 'cpso'
     env = dict(os.environ, PYTHONUTF8='1', S2A_METAL_BIN=mixed(metal_bin()))
+    if LINUX and not WIN: linux_metal_env(env)
     for d in Path(dlib).glob('pipelines*'): rmtree_loud(d)
     # 按系统大版本分目录（同 Mac pack/stage_direct_cpso.sh：iOS 27 设备不认 26 目标的归档）；Metal 工具出不了的大版本（12-02 Windows 出包机上的
     #   32023.850 不认 iOS 27、不认 g19p）这一份就没有，记事件，作业层完成页按缺的大版本明说（pack/jobs/ipa.py base_pipelines_note）

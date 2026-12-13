@@ -4,6 +4,7 @@
 ① 件齐、四件都是钉死资产 27A266a 的版本串 metalfe-32023.921.6 → True，S2A_METAL_TOOLCHAIN 写回这份目录（子进程与 xcrun 垫片只用它）
 ② 负对照：前端是 17B54 的 metalfe-32023.830.2、翻译器是 27（手拼混装）→ 抛 Fail，消息写出哪件什么版本；不当「没装」静默出无着色器包
 ③ 工具链目录不存在 → False（没装照旧黄字跳过）
+④ 随包管线（cpso）起的两个工具拿到的环境：PATH 第一项是垫片目录、S2A_METAL_BACKEND=darling（缺了就报找不到 xcrun，包里一份管线都没有）
 """
 import os
 import tempfile
@@ -62,6 +63,26 @@ class LinuxMetalReady(unittest.TestCase):
             env["S2A_METAL_TOOLCHAIN"] = str(Path(temporary) / "none")
             with mock.patch.dict(os.environ, env, clear=False):
                 self.assertFalse(oneclick_win._linux_metal_ready())
+
+    def test_bundled_pipeline_tools_get_the_xcrun_shim(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary)
+            dlib = out / "direct"
+            dlib.mkdir()
+            calls = []
+            run = mock.Mock(out=out)
+            run.step.side_effect = lambda _name, fn: fn()
+            run.sh.side_effect = lambda args, _log, env=None, ok=(0,): calls.append((Path(args[3]).name, env))
+            pairs = mock.Mock(returncode=0, stdout="applegpu_g18p\t27\tx\n", stderr="")
+            with mock.patch.dict(os.environ, {"S2A_METAL_SHIM": str(out / "shim"), "S2A_PSO_SOURCES": "x"}, clear=False), \
+                    mock.patch.object(oneclick_win, "LINUX", True), mock.patch.object(oneclick_win, "WIN", False), \
+                    mock.patch.object(oneclick_win, "metal_exe", return_value=out / "tc/bin/metal"), \
+                    mock.patch.object(oneclick_win.subprocess, "run", return_value=pairs):
+                oneclick_win.cpso(run, dlib, 1, None)
+        self.assertEqual([name for name, _ in calls], ["cs_pipelines.py", "base_pipelines.py"])
+        for _, env in calls:
+            self.assertEqual(env["PATH"].split(os.pathsep)[0], str(out / "shim"))
+            self.assertEqual(env["S2A_METAL_BACKEND"], "darling")
 
 
 if __name__ == "__main__":
