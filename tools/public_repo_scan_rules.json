@@ -188,6 +188,8 @@
       "paths": [
         "launchers/macos/Branding/AppIcon-1024.png",
         "launchers/macos/Branding/AppIcon-iOS.png",
+        "launchers/macos/Branding/AppIcon-macOS-1024.png",
+        "launchers/macos/Branding/AppIcon-source.jpg",
         "launchers/macos/Branding/wordmark-transparent.png",
         "launchers/macos/Branding/s-gold.png",
         "shell/Sources/ShellUI/Resources/s-gold.png",
