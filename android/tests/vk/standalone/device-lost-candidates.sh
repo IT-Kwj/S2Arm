@@ -95,7 +95,7 @@ PYM
     if [ "$rc" != 1 ] || grep -qE "$validation_error" "$log" ||
        [ "$(grep -c '^FAIL: ' "$log")" != 1 ] || ! grep -Fxq "$assertion" "$log"; then
         echo '【负对照开始】' >&2; cat "$log" >&2; echo '【负对照结束】' >&2   # 变异后端原始输出（按设计带 FAIL）包进标记
-        echo "【红】device-lost negative $mutant rc=$rc（没红在预期断言上）" >&2
+        echo "【红】device-lost negative $mutant rc=${rc}（没红在预期断言上）" >&2
         exit 1
     fi
     echo '【负对照开始】'; printf '负对照·预期：device-lost %s 红在「%s」\n' "$mutant" "${assertion#FAIL: }"; echo '【负对照结束】'
