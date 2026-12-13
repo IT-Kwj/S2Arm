@@ -2789,14 +2789,13 @@ NVN(nvnCommandBufferClearDepthStencil, void, NVNcommandBuffer *c, float depth, u
 }
 NVN(nvnCommandBufferSetViewports, void, NVNcommandBuffer *c, int first, int n, const float *v) {
     if (n < 0 || first + n > 16) { LOG("【红】 SetViewports first=%d n=%d", first, n); return; }
-    {   // 宽画布：整幅 1920 宽的视口放宽；视频帧不动
-        const int ww = wide_w(), vf = atomic_load(&g_wide_video_frame);
-        float buf[64];   // 栈上：多条命令缓冲可能并发录
-        if (ww && !vf && n > 0) {
-            memcpy(buf, v, (size_t)n * 16);
-            for (int i = 0; i < n; i++) buf[4 * i + 2] = nvn_wide_width_f(ww, vf, buf[4 * i + 2]);
-            v = buf;
-        }
+    // 宽画布在 RECN 可能触发补充命令内存的回调前取好输入。临时副本要保留到下方写完记录。
+    const int ww = wide_w(), vf = atomic_load(&g_wide_video_frame);
+    float buf[16 * 4];
+    if (ww && !vf && n > 0) {
+        memcpy(buf, v, (size_t)n * 4 * sizeof *buf);
+        for (int i = 0; i < n; i++) buf[4 * i + 2] = nvn_wide_width_f(ww, vf, buf[4 * i + 2]);
+        v = buf;
     }
     // 按实际个数录（同 RECN 上方说明）：定长 400 字节时 Mario Tennis Aces 每画一次设一次视口，1 MB 命令内存用满后回调游戏，而那块缓冲没注册溢出处理 → 跳空指针（11-01）
     p_viewports *r = RECN(c, OP_VIEWPORTS, p_viewports, v, n); r->first = first; r->n = n;

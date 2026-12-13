@@ -163,6 +163,28 @@ static int wide_sample_x(int x,int base_l,int base_p) {
     int64_t phase=(int64_t)(2*x+1)*base_l%(2*base_p);
     return (int)((input*p*(2*base_l)+phase*l)/(l*(2*base_l)));
 }
+// Inspect both public entry points before replay. An offscreen viewport keeps its
+// size, and only an exact canvas width changes in the three highest slots.
+static void recorded_viewports(int wide) {
+    const float input[]={1,-2,1920,1080,3.5f,7,1920.5f,10,-5,6,32,18};
+    const float single[]={0,0,32,18,0,0};
+    const float expected[][6]={{1,-2,wide?2346.0f:1920.0f,1080,0,0},{3.5f,7,1920.5f,10,0,0},{-5,6,32,18,0,0}};
+    begin();
+    API(nvnCommandBufferSetViewport)(&commands,0,0,32,18);
+    API(nvnCommandBufferSetViewports)(&commands,13,3,input);
+    NVNcommandHandle h=API(nvnCommandBufferEndRecording)(&commands); REQUIRE(h);
+    const op_hdr *op=(const op_hdr *)(uintptr_t)h;
+    const size_t prefix=sizeof *op+offsetof(p_viewports,v);
+    REQUIRE(op->op==OP_VIEWPORTS&&op->size==prefix+sizeof single);
+    const p_viewports *v=(const p_viewports *)(op+1);
+    REQUIRE(v->first==0&&v->n==1&&!memcmp(v->v[0],single,sizeof single));
+    op=(const op_hdr *)((const uint8_t *)op+op->size);
+    REQUIRE(op->op==OP_VIEWPORTS&&op->size==prefix+sizeof expected);
+    v=(const p_viewports *)(op+1);
+    REQUIRE(v->first==13&&v->n==3&&!memcmp(v->v,expected,sizeof expected));
+    op=(const op_hdr *)((const uint8_t *)op+op->size);
+    REQUIRE(op->op==OP_END);
+}
 static void wide_gpu(int base_l) {
     int base_p=base_l==128?156:161,l=base_l>>2,p=base_p>>2;
     image source,target_image; make_image(&source,base_l,72,NVN_FORMAT_RGBA32F); make_image(&target_image,base_l,72,NVN_FORMAT_RGBA32F);
@@ -277,6 +299,7 @@ int main(int argc,char **argv) { @autoreleasepool {
     NSData *json=[NSData dataWithContentsOfFile:[@(argv[1]) stringByAppendingPathComponent:@"manifest.json"]]; REQUIRE(json);
     NSDictionary *manifest=[NSJSONSerialization JSONObjectWithData:json options:0 error:nil]; REQUIRE([manifest[@"chain"] isEqual:@DMSH_CHAIN]);
     assets=manifest[@"assets"]; REQUIRE(assets); setup(); shmap_load();
+    recorded_viewports(wide);
     if(wide) { wide_gpu(wide); return 0; }
     image source_a,source_b,out_a,out_b; make_image(&source_a,13,9,NVN_FORMAT_RGBA8); make_image(&source_b,21,13,NVN_FORMAT_RGBA8);
     make_image(&out_a,13,9,NVN_FORMAT_RGBA32F); make_image(&out_b,17,11,NVN_FORMAT_RGBA32F);
