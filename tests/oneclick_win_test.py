@@ -915,6 +915,99 @@ class InstallWin(unittest.TestCase):
 
 
 
+class ExfatAndroid(unittest.TestCase):
+    def setUp(self):
+        from pack.orch import roots
+        import shutil
+        self.roots = roots
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.out = Path(tmp.name)
+        self.x = self.out / 'extract'
+        (self.x / 'exefs').mkdir(parents=True)
+        self.data = RomfsOneCopy.tiny_std('data.bin', b'payload')
+        (self.x / 'romfs.std').write_bytes(self.data)
+        self.enterContext(patch.dict(os.environ, S2A_PACK_PLAT='android', S2A_DUAL='0',
+                                     S2A_EXFAT_HANDOFF='1', S2A_ROOTS_PLAIN='1'))
+        self.enterContext(patch.object(roots, 'exfat', return_value=True, create=True))
+        self.enterContext(patch.object(oneclick_win, 'WIN', True))
+        self.enterContext(patch.object(roots, '_hardlink', return_value=False))
+        self.enterContext(patch.object(oneclick_win, 'junction', lambda dst, src: shutil.copytree(src, dst)))
+
+    def test_private_chain(self):
+        from pack.orch import refresh
+        run = oneclick_win.Run(self.out)
+        self.addCleanup(run.timing.close)
+        with oneclick_win.android_workspace(run, self.x):
+            store = self.roots.Roots(run.scratch, scratch=run.scratch)
+            cur = refresh.seed(store, 'test', self.x)
+            # 两个只读阶段、一次中止重试、组工作根。输入外始终只有一份。
+            for tag in ('light', 'retry', 'profile'):
+                tx = store.begin('test', tag)
+                self.assertEqual((tx.path / 'romfs.std').read_bytes(), self.data)
+                self.assertEqual(len(list(run.scratch.rglob('romfs.std'))), 1, tag)
+                if tag == 'retry':
+                    tx.abort()
+                    self.assertEqual((cur / 'romfs.std').read_bytes(), self.data)
+                else:
+                    cur = tx.commit()
+            tx = store.begin('test', 'writer', own_romfs=True)
+            (tx.path / 'romfs.std').write_bytes(b'private')
+            self.assertEqual((cur / 'romfs.std').read_bytes(), self.data)
+            tx.abort()
+            w = oneclick_win.product(run, cur, None)
+            self.assertEqual((w / 'romfs.std').read_bytes(), self.data)
+            self.assertEqual(len(list(self.out.rglob('romfs.std'))), 2)
+        self.assertEqual(list(self.out.rglob('romfs.std')), [self.x / 'romfs.std'])
+        self.assertEqual((self.x / 'romfs.std').read_bytes(), self.data)
+
+    def test_other_roots_and_pins(self):
+        from pack.orch import refresh
+        store = self.roots.Roots(self.out / '.android-roots-test')
+        cur = refresh.seed(store, 'test', self.x)
+        for name, private, pinned in [('normal', False, False), ('reader', True, True)]:
+            store = self.roots.Roots(store.path, scratch=store.path if private else None)
+            with patch.object(store, '_pinned', return_value=pinned):
+                tx = store.begin('test', name)
+                self.assertEqual((cur / 'romfs.std').read_bytes(), self.data)
+                self.assertEqual((tx.path / 'romfs.std').read_bytes(), self.data)
+                tx.abort()
+
+    def test_failure_and_parallel_jobs(self):
+        from pack.orch import refresh
+        import errno
+        a, b = oneclick_win.Run(self.out), oneclick_win.Run(self.out)
+        self.addCleanup(a.timing.close)
+        self.addCleanup(b.timing.close)
+        with oneclick_win.android_workspace(a, self.x):
+            first = a.scratch
+            with self.assertRaises(KeyboardInterrupt), oneclick_win.android_workspace(b, self.x):
+                second = b.scratch
+                self.assertNotEqual(first, second)
+                for job in (first, second):
+                    store = self.roots.Roots(job, scratch=job)
+                    cur = refresh.seed(store, 'test', self.x)
+                with patch.object(store, '_shards', side_effect=OSError(errno.ENOSPC, 'full')):
+                    with self.assertRaises(OSError) as error:
+                        store.begin('test', 'fail')
+                    self.assertEqual(error.exception.errno, errno.ENOSPC)
+                self.assertEqual((cur / 'romfs.std').read_bytes(), self.data)
+                self.assertEqual((store.begin('test', 'retry').commit() / 'romfs.std').read_bytes(), self.data)
+                raise KeyboardInterrupt
+            self.assertFalse(second.exists())
+            self.assertEqual(next(first.rglob('romfs.std')).read_bytes(), self.data)
+        self.assertFalse(first.exists())
+        self.assertEqual((self.x / 'romfs.std').read_bytes(), self.data)
+
+    def test_opt_out(self):
+        run = oneclick_win.Run(self.out)
+        self.addCleanup(run.timing.close)
+        for fs, flag in [(False, '1'), (True, '0')]:
+            with patch.object(self.roots, 'exfat', return_value=fs), patch.dict(os.environ, S2A_EXFAT_HANDOFF=flag):
+                with oneclick_win.android_workspace(run, self.x):
+                    self.assertIsNone(run.scratch)
+
+
 class RomfsOneCopy(unittest.TestCase):
     """12-11 出包占盘按读码定：RomFS 镜像从解包到资源包只留一份数据。一个小游戏走 iPhone 出包里碰 RomFS 的每一步——
     播种（pack/orch/refresh.py seed）→ 轻阶段换版本（pack/orch/roots.py 事务）→ 组工作根（oneclick_win.product）→ 资源包（pack/pack.py）

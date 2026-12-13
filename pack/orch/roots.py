@@ -226,16 +226,27 @@ def links_supported(path):
         return True
     if is_network_path(str(Path(path).absolute())):
         return False
+    return _volume_fs(path) in (None, 'NTFS', 'REFS')
+
+
+def exfat(path):
+    if os.name != 'nt':
+        return False
+    path = os.path.realpath(path)
+    return not is_network_path(path) and _volume_fs(path) == 'EXFAT'
+
+
+def _volume_fs(path):
     getpath = _api('kernel32', 'GetVolumePathNameW', W.BOOL, W.LPCWSTR, W.LPWSTR, W.DWORD)
     root = C.create_unicode_buffer(1024)
     if not getpath(long_path(str(Path(path).absolute())), root, len(root)):
-        return True
+        return None
     fs = C.create_unicode_buffer(64)
     getinfo = _api('kernel32', 'GetVolumeInformationW', W.BOOL, W.LPCWSTR,
                    W.LPWSTR, W.DWORD, C.c_void_p, C.c_void_p, C.c_void_p, W.LPWSTR, W.DWORD)
     if not getinfo(root.value, None, 0, None, None, None, fs, len(fs)):
-        return True
-    return fs.value.upper() in ('NTFS', 'REFS')
+        return None
+    return fs.value.upper()
 
 
 _DRIVE_TYPES = {0: '未知', 1: '根路径无效', 2: '可移动盘', 3: '本地硬盘', 4: '网络盘', 5: '光驱', 6: '内存盘'}
@@ -563,7 +574,7 @@ def shared_print(root):
 
 
 class Roots:
-    def __init__(self, path=None, *, shared=None, repo=REPO):
+    def __init__(self, path=None, *, shared=None, repo=REPO, scratch=None):
         run = Path(os.environ.get('S2A_RUN_ROOT', Path.home() / '.s2arm/run')) / 's2arm'
         self.shared_path = Path(os.environ.get('S2A_ROOTS_SHARED', run / 'roots')).resolve()
         self.private_path = Path(os.environ.get('S2A_ROOTS_PRIV', run / 'roots_priv')).resolve()
@@ -577,6 +588,10 @@ class Roots:
         # 实目录模式（游戏库在 exFAT / FAT32 上，v0.3.1 玩家确认后照用）：卷上建不了目录链接——RomFS 留在各版本里、不进 .romfs_store，
         #   每个版本各占一份 RomFS，空间预算按多一份算（space_rule）。现行与别的卷一样是指针文件（pack/orch/current.py），不再改名换目录
         self.plain = not links_supported(self.path)
+        # #3138：只有安卓一键出包向串行 refresh 传本单临时根。仅凭 plain 或卷格式不接管已有版本。
+        self.disposable = (scratch is not None and self.path == Path(scratch) and self.path.name.startswith('.android-roots-')
+                           and os.environ.get('S2A_PACK_PLAT') == 'android' and not self.shared
+                           and self.plain and exfat(self.path) and not os.environ.get('S2A_ROOT_CUR'))
         self._held = set()   # 本对象正持着提交锁的款（锁是按打开的文件算的 flock：同一进程再开一次会等自己）
 
     def _guard(self, game):
@@ -717,7 +732,23 @@ class Roots:
                 self._held.discard(game)
                 filelock.unlock(stream)
 
-    def _clone(self, source, dest, game, *, own_romfs=False, env=None):
+    def handoff(self, source, dest):
+        if not self.disposable or source.parent != self.path or dest.parent != self.path:
+            return False
+        image = source / ROMFS_IMAGE
+        try:
+            if is_link(source) or is_link(dest) or self._pinned(source):
+                return False
+            st = image.lstat()
+            if (not stat.S_ISREG(st.st_mode) or is_link(image) or st.st_nlink != 1
+                    or st.st_dev != dest.stat().st_dev or os.path.lexists(dest / ROMFS_IMAGE)):
+                return False
+            image.rename(dest / ROMFS_IMAGE)   # 同卷改名；不能用跨卷时会复制再删源的 move
+            return True
+        except OSError:
+            return False
+
+    def _clone(self, source, dest, game, *, own_romfs=False, env=None, tx=None):
         self._validate(source, game)
         target = self._romfs(source, game)
         dest.mkdir()
@@ -728,6 +759,8 @@ class Roots:
                     self._copy_tree(target, dest / 'romfs')
                 else:
                     directory_link(target, dest / 'romfs', relative=f'../.romfs_store/{game}/{target.name}')
+            elif p.name == ROMFS_IMAGE and tx and not own_romfs and self.handoff(source, dest):
+                tx.borrowed = p
             elif p.is_dir():
                 self._copy_tree(p, dest / p.name, hardlink=p.name in SHARED_TREES)
             else:
@@ -791,9 +824,10 @@ class Roots:
         if os.path.lexists(dest) or os.path.lexists(self.path / f'{game}@{tag}'):
             raise Conflict('版本名已存在，不覆写其它事务')
         current = None if _no_boot else self.cur(game)
+        tx = Transaction(self, game, tag, dest, env=env)
         try:
             if current:
-                self._clone(current, dest, game, own_romfs=own_romfs, env=env)
+                self._clone(current, dest, game, own_romfs=own_romfs, env=env, tx=tx)
             else:
                 dest.mkdir()
             text(dest / '.root_base', (current.name if current else '无') + '\n')
@@ -801,11 +835,10 @@ class Roots:
             text(dest / '.root_pid', f'{os.getpid()} {process_start(os.getpid())}\n')
             stages = sorted(current.glob('.stage_*')) if current else ()
             text(dest / '.root_base_stages', ''.join(f'{p.name}\t{read(p)}\n' for p in stages if p.is_file()))
-            tx = Transaction(self, game, tag, dest, env=env)
             tx.shared = shared_print(dest)
             return tx
         except BaseException as e:
-            cleanup_after(e, remove_owned, dest)
+            cleanup_after(e, tx.abort)
             raise
 
     def _intern(self, version, game):
@@ -930,11 +963,14 @@ class Transaction:
     def __init__(self, roots, game, tag, path, *, env=None):
         self.roots, self.game, self.tag, self.path = roots, game, tag, path
         self.closed = False
+        self.borrowed = None
         self.env = env
         self.shared = {}   # begin 记的 SHARED_TREES 指纹（shared_print）；提交时核
 
     def abort(self):
         if not self.closed:
+            if self.borrowed and self.path.is_dir():
+                (self.path / ROMFS_IMAGE).rename(self.borrowed)
             remove_owned(self.path)
             self.closed = True
 
