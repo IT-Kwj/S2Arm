@@ -502,7 +502,8 @@ static void bc_shsub_open(void);
 static void bc_shsub_free(VkDeviceSize off, VkDeviceSize len, void *blk);
 static void bc_shsub_drain(void);
 static inline VkDeviceSize bc_shadow_fill_len(const struct nvn_gpu_tex_s *t) {
-    const uint64_t raw = t->bc_shadow_total ? t->bc_shadow_total : 4ull;
+    if (!t->bc_sblk) return VK_WHOLE_SIZE;   // 独占缓冲（bc_soff = 0）：整块清，与子分配前一致
+    const uint64_t raw = t->bc_shadow_total ? t->bc_shadow_total : 4ull;   // 切自共享 slab：只清本张区间，不碰邻居
     return (VkDeviceSize)((raw + 3ull) & ~3ull);
 }
 enum { TS_PASS_MAX = 250, TS_DISP_MAX = 128, TS_DISP_BASE = 2 + 2 * TS_PASS_MAX, TS_TOTAL_SLOTS = TS_DISP_BASE + 2 * TS_DISP_MAX };   // 调试读数：一段里逐个计时的通道数 / 计算派发数上限
