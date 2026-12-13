@@ -6,7 +6,7 @@ set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
 out="$repo/build/vk-bc1-astc-scratch"
 mkdir -p "$out"
-build=$(mktemp -d)
+build="$out/src"; rm -rf "$build"; mkdir -p "$build"   # 固定目录：生成的源在这里编，随机目录名会进编译缓存的键，每档都重编
 trap 'rm -rf "$build"' EXIT
 : "${S2A_LAVAPIPE_ICD:?lavapipe required}" "${S2A_VK_LAYER_DIR:?validation required}"
 inc=()

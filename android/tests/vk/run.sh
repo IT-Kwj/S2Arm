@@ -15,9 +15,12 @@
 #   bash android/tests/vk/run.sh --pipe-call-lifetime  # 在途管线调用阻止 close 拆资源，并允许超时后重试
 #   bash android/tests/vk/run.sh --feedback-core    # 附件反馈快照、VVL 与同包负控（独立夹具，见 standalone/）
 #   bash android/tests/vk/run.sh --<名>            # android/tests/vk/standalone/<名>.sh 里的任一独立夹具
+#   bash android/tests/vk/run.sh --list            # 只列默认档要跑的部分（独立夹具名，主套件记 main），不跑
 # 环境：
 #   S2A_LAVAPIPE_ICD   指定 lavapipe ICD json（默认找 ~/.local / /usr/share/vulkan/icd.d）
 #   S2A_VK_LAYER_DIR   指定 validation 层目录（默认找 ~/.local / /usr/share/vulkan/explicit_layer.d）
+#   S2A_VK_PART        默认档只跑一部分（模拟机型档分片用，见 sim_tiers.sh）：main = 除独立夹具外的全部；
+#                      fixtures:<k>/<n> = 独立夹具里序号 % n == k 的那些。main 与 n 份 fixtures 合起来恰好是整个默认档。不设 = 全跑
 # 没装 lavapipe / validation 时不静默跳过（#784）：macOS 一律、Linux 宿主缺原生工具时进共享离线容器（tests/vulkan/），
 # 容器也没准备好才退出码 2（红）。
 # 默认档先在宿主跑真编译器链（android/tests/gs_compiler_chain_test.py → build/696-real-compiler）再跑后端用例。链要 dotnet
@@ -30,6 +33,25 @@ repo=$(cd "$(dirname "$0")/../../.." && pwd)
 mode=${1:-}
 # 独立夹具：android/tests/vk/standalone/<模式名>.sh（模式名不带前导 --），单独 `--<模式名>` 只跑它，默认档逐个跑。
 #   新夹具只加一个文件，不改本脚本：原先每支 PR 都往下面的模式名单和分派段里加一行，同一天十几支在这几行上互相冲突。
+vk_part=${S2A_VK_PART:-}
+if [ -n "$vk_part" ] && [ "$vk_part" != main ] && ! { [[ "$vk_part" =~ ^fixtures:([0-9]+)/([1-9][0-9]*)$ ]] && [ "${BASH_REMATCH[1]}" -lt "${BASH_REMATCH[2]}" ]; }; then
+    echo "S2A_VK_PART 要写成 main 或 fixtures:<k>/<n>（0 <= k < n）：${vk_part}" >&2; exit 64
+fi
+vk_fixtures=()   # 本次默认档要跑的独立夹具（文件路径）
+if [ "$vk_part" != main ]; then
+    i=0
+    for f in "$repo"/android/tests/vk/standalone/*.sh; do
+        if [ -z "$vk_part" ] || [ $((i % ${vk_part#*/})) -eq "$(p=${vk_part#*:}; echo "${p%/*}")" ]; then vk_fixtures+=("$f"); fi
+        i=$((i + 1))
+    done
+fi
+part_main() { case "$vk_part" in fixtures:*) return 1 ;; esac; }   # 本次默认档含主套件
+part_has() { case " ${vk_fixtures[*]-} " in *"/standalone/$1.sh "*) return 0 ;; esac; return 1; }   # 本次默认档含这个独立夹具
+if [ "$mode" = --list ]; then
+    if part_main; then echo main; fi
+    for f in ${vk_fixtures[@]+"${vk_fixtures[@]}"}; do basename "$f" .sh; done
+    exit 0
+fi
 standalone_mode() { [ -n "$mode" ] && [ -f "$repo/android/tests/vk/standalone/${mode#--}.sh" ]; }
 # 窄 shim 的 wrap 直通用例（#1091 复审）：不设驱动时 5 个入口必须逐条落 __real_*。
 # 只依赖编译器与仓内 Vulkan 头，不需要 lavapipe / validation，放在容器分流之前无条件跑。
@@ -59,7 +81,7 @@ fi
 #   且三样产物（两份 json + 编译器 CLI）都在才复用，缺一样照样重出。
 # 链本身的断言在 android/test.sh 的门禁里照跑，这里只要它的产物。
 tbuf_cli=$repo/graphics/tools/direct/compiler/cli/bin/Release/net10.0/S2A.DirectCompiler.Cli.dll
-if { [ "$mode" = "--tbuf-compiler-core" ] || [ -z "$mode" ]; } && [ -z "${S2A_VULKAN_IMAGE_ID:-}" ] &&
+if { [ "$mode" = "--tbuf-compiler-core" ] || { [ -z "$mode" ] && part_main; }; } && [ -z "${S2A_VULKAN_IMAGE_ID:-}" ] &&
    { [ "${S2A_TBUF_REUSE:-0}" != 1 ] || [ ! -f "$repo/build/tbuf-real-red/production.json" ] ||
      [ ! -f "$repo/build/tbuf-real-red/profile.json" ] || [ ! -f "$tbuf_cli" ]; }; then
     python3 "$repo/android/tests/tbuf_compiler_chain_test.py"
@@ -124,6 +146,7 @@ fi
 prep_ssbo_window_stages() {
     if [ -n "${S2A_VULKAN_IMAGE_ID:-}" ]; then return 0; fi
     if [ -n "$mode" ] && [ "$mode" != "--libpack-ssbo-window" ]; then return 0; fi
+    if [ -z "$mode" ] && ! part_has libpack-ssbo-window; then return 0; fi
     rm -rf "$repo/build/libpack-ssbo-window/stages"
     S2A_DSH_VK_EMIT_DIR="$repo/build/libpack-ssbo-window/stages" bash "$repo/graphics/tools/direct/tests/t_dsh_vk.sh"
 }
@@ -131,6 +154,7 @@ prep_ssbo_window_stages() {
 prep_adv_blend() {
     if [ -n "${S2A_VULKAN_IMAGE_ID:-}" ]; then return 0; fi
     if [ -n "$mode" ] && [ "$mode" != "--adv-blend" ]; then return 0; fi
+    if [ -z "$mode" ] && ! part_has adv-blend; then return 0; fi
     rm -rf "$repo/build/adv-blend"
     (cd "$repo/graphics/tools/direct/tests/compiler" && dotnet run -c Release -- --emit-adv "$repo/build/adv-blend")
     python3 "$repo/android/tests/vk/adv_blend_want.py" "$repo/build/adv-blend"
@@ -140,6 +164,7 @@ prep_adv_blend() {
 prep_hmma() {
     if [ -n "${S2A_VULKAN_IMAGE_ID:-}" ]; then return 0; fi
     if [ -n "$mode" ] && [ "$mode" != "--hmma-gather" ]; then return 0; fi
+    if [ -z "$mode" ] && ! part_has hmma-gather; then return 0; fi
     rm -rf "$repo/build/hmma"
     (cd "$repo/graphics/tools/direct/tests/compiler" && dotnet run -c Release -- --emit-hmma "$repo/build/hmma")
 }
@@ -167,7 +192,7 @@ if [ "${S2A_VK_CC_REUSE:-1}" = 1 ] && [ -z "${S2A_VK_REAL_CC:-}" ] && [ -n "$vk_
     S2A_VK_REAL_CC=$vk_cc; S2A_VK_OBJDIR="$vk_obj_root/$$"
     export S2A_VK_REAL_CC S2A_VK_OBJDIR PATH="$repo/android/tests/vk/ccshim:$PATH"
 fi
-if [ -z "$mode" ] && [ ! -f "$repo/build/696-real-compiler/compiled/program.json" ]; then
+if [ -z "$mode" ] && part_main && [ ! -f "$repo/build/696-real-compiler/compiled/program.json" ]; then
     if [ -n "$in_container" ]; then
         echo "【红】缺 build/696-real-compiler/compiled/program.json：真编译器链要 dotnet、NDK 29、首次联网还原 NuGet，离线容器里跑不了。" >&2
         echo "     先在宿主上出链：python3 android/tests/gs_compiler_chain_test.py；或直接运行 bash android/tests/vk/run.sh（宿主出链、再进容器）。" >&2
@@ -238,7 +263,7 @@ if [ -z "$glslc" ] && [ "$need_glslc" = 1 ]; then
 fi
 
 
-if [ "$mode" = "--compute-workgroup" ] || [ -z "$mode" ]; then
+if [ "$mode" = "--compute-workgroup" ] || { [ -z "$mode" ] && part_main; }; then
     S2A_LAVAPIPE_ICD="$icd" S2A_VK_LAYER_DIR="$layer" GLSLC="$glslc" bash "$repo/android/tests/vk/workgroup.sh"
     [ -z "$mode" ] || exit 0
 fi
@@ -294,10 +319,17 @@ fi
 if [ -z "$mode" ]; then
     # 独立夹具彼此无关：一个红了记下、接着跑后面的，最后按红集合判（原先 set -e 下第一个红就整步退出，后面的夹具不跑，
     #   一处已有的红会把同一棵树上别的红藏住；绿的结论不受影响——中途退出必定是非 0）
-    for f in "$repo"/android/tests/vk/standalone/*.sh; do
+    for f in ${vk_fixtures[@]+"${vk_fixtures[@]}"}; do
+        t0=$SECONDS
         set +e; bash "$f" | neg_relabel; r=${PIPESTATUS[0]}; set -e
+        echo "夹具用时 $((SECONDS - t0))s：${f##*/}"
         [ "$r" = 0 ] || { vk_fixture_reds+=("${f##*/} rc=$r"); echo "【红】独立夹具 ${f##*/} rc=${r}（接着跑后面的夹具，最后汇总）" >&2; }
     done
+fi
+if [ -z "$mode" ] && ! part_main; then   # 只跑独立夹具的那几份到此为止，主套件由 S2A_VK_PART=main 那份跑
+    echo "独立夹具 ${vk_part#*:}：跑了 ${#vk_fixtures[@]} 个，红 ${#vk_fixture_reds[@]} 个"
+    if [ ${#vk_fixture_reds[@]} -gt 0 ]; then echo "【红】独立夹具红 ${#vk_fixture_reds[@]} 个：${vk_fixture_reds[*]}" >&2; exit 1; fi
+    exit 0
 fi
 if [[ "$mode" == --pool-table* ]]; then
     exec bash "$repo/android/tests/vk/pool_table.sh" "${mode#--pool-table}"

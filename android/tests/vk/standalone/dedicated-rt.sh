@@ -39,7 +39,7 @@ for preference in default off missing-entry min-kb-0 suballoc; do
 done
 
 # 负对照：去掉 req.size >= g.dedicated_rt_min_bytes 门槛，suballoc 模式必须精确拦截。
-mut_dir=$(mktemp -d)
+mut_dir="$out/mut"; rm -rf "$mut_dir"; mkdir -p "$mut_dir"   # 固定目录：生成的源在这里编，随机目录名会进编译缓存的键，每档都重编
 trap 'rm -rf "$mut_dir"' EXIT
 python3 - "$repo/android/native/nvn/backend_vulkan.c" "$mut_dir/backend_vulkan.c" <<'PY'
 import pathlib, sys

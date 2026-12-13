@@ -5,7 +5,7 @@ set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
 cd "$repo"
 mkdir -p build
-out=$(mktemp -d build/vk-bind-single-pass.XXXXXX)
+out=build/vk-bind-single-pass; rm -rf "$out"; mkdir -p "$out"   # 固定目录：生成的源在这里编，随机目录名会进编译缓存的键，每档都重编
 trap 'rm -rf "$out"' EXIT
 tier=${1:-candidate}
 python3 - "$out" "$tier" <<'PY'
