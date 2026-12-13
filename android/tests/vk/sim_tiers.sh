@@ -186,8 +186,15 @@ check_tier() {
     run_tier "$tier" "$log" ${ex:+VK_KHRONOS_PROFILES_EXCLUDE_DEVICE_EXTENSIONS="$ex"} || rc=$?
     case "$part/$tier" in
         fixtures:*/no_depth_clamp)
-            [ "$rc" -ne 0 ] || red no_depth_clamp "负对照竟然绿了：缺硬门槛 depthClamp 应建设备失败"
-            has "$log" "required feature missing: depthClamp" || red no_depth_clamp "没看到拒绝原因 required feature missing: depthClamp" ;;
+            # 独立夹具里只有 xfb 挂模拟层（run_replay_xfb.sh），其余自己把 VK_INSTANCE_LAYERS 设成只有校验层，档对它们不起作用、照基线跑：
+            #   本片有 xfb → 恰好只红 xfb 且有拒绝原因；没有 → 全绿
+            local want_red= got_red
+            if grep -qx xfb <<< "$(cd "$repo" && S2A_VK_PART=$part bash android/tests/vk/run.sh --list)"; then want_red=xfb.sh
+                has "$log" "required feature missing: depthClamp" || red no_depth_clamp "没看到拒绝原因 required feature missing: depthClamp"
+            fi
+            got_red=$(sed -n 's/^【红】独立夹具 \([^ ]*\) rc=.*/\1/p' "$log" | tr '\n' ' '); got_red=${got_red% }
+            [ "$got_red" = "$want_red" ] || red no_depth_clamp "红的独立夹具是「${got_red}」，期望「${want_red}」"
+            [ "$([ "$rc" -eq 0 ] || echo 1)" = "${want_red:+1}" ] || red no_depth_clamp "run.sh 独立夹具 rc=${rc}，与红的夹具「${want_red}」对不上" ;;
         fixtures:*) [ "$rc" -eq 0 ] || red "$tier" "run.sh 独立夹具 rc=${rc}" ;;
         *) check_main "$tier" "$log" "$rc" ;;
     esac
@@ -272,10 +279,10 @@ report() {
         [ "$tier" = no_depth_clamp ] || [ "$n" -gt 0 ] || red "$tier" "一项检查都没判（日志里没有「共 N 项检查」）"
     fi
     if [ "$fails" -ne "$before" ]; then show_fail "$log"
+    elif [ -n "$fx" ]; then echo "【绿】${tier}（${t}s，独立夹具 ${fx} 个$([ "$tier" != no_depth_clamp ] || echo '，其中挂模拟层的按预期被拒')）"
     elif [ "$tier" = no_depth_clamp ]; then   # 负对照：各档输出只进各自日志（run_tier），屏幕上只有这一行按设计「失败」的总结，包进标记
         echo '【负对照开始】'; echo "负对照·预期：${tier} 建设备失败、拒绝原因 required feature missing: depthClamp"; echo '【负对照结束】'
-        echo "【绿】${tier}（${t}s，负对照 2 项：建设备失败 + 拒绝原因 depthClamp${fx:+；独立夹具 ${fx} 个}；设备没建成，没有整套检查）"
-    elif [ -n "$fx" ]; then echo "【绿】${tier}（${t}s，独立夹具 ${fx} 个）"
+        echo "【绿】${tier}（${t}s，负对照 2 项：建设备失败 + 拒绝原因 depthClamp；设备没建成，没有整套检查）"
     else echo "【绿】${tier}（${t}s，检查 ${n} 项 / 整套 ${p} 遍）"; fi
 }
 

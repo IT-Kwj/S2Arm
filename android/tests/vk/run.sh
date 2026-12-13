@@ -141,23 +141,29 @@ fi
 if [ "$mode" = "--compute-read-core" ] && [ "$(uname -s)" = Linux ]; then
     exec bash "$repo/android/tests/vk/run_compute_read.sh"
 fi
+# 下面三份夹具料与 TBUF 料同一规则：只有模拟机型档（S2A_TBUF_REUSE=1，同一检出连跑 16 遍，料与档无关）复用本检出里完整出过的那份，其余每次重出
+prep_reuse() { [ "${S2A_TBUF_REUSE:-0}" = 1 ] && [ -f "$1.done" ]; }
 # 存储缓冲窗口读回夹具（standalone/libpack-ssbo-window.sh）的料：翻译器出库的合成顶点段，要 dotnet，只能在宿主出（容器里没有）。
 #   默认档与 --libpack-ssbo-window 都先出；已在容器里（S2A_VULKAN_IMAGE_ID）就用宿主出好的那份。
 prep_ssbo_window_stages() {
     if [ -n "${S2A_VULKAN_IMAGE_ID:-}" ]; then return 0; fi
     if [ -n "$mode" ] && [ "$mode" != "--libpack-ssbo-window" ]; then return 0; fi
     if [ -z "$mode" ] && ! part_has libpack-ssbo-window; then return 0; fi
-    rm -rf "$repo/build/libpack-ssbo-window/stages"
+    if prep_reuse "$repo/build/libpack-ssbo-window/stages"; then return 0; fi
+    rm -rf "$repo/build/libpack-ssbo-window/stages" "$repo/build/libpack-ssbo-window/stages.done"
     S2A_DSH_VK_EMIT_DIR="$repo/build/libpack-ssbo-window/stages" bash "$repo/graphics/tools/direct/tests/t_dsh_vk.sh"
+    : > "$repo/build/libpack-ssbo-window/stages.done"
 }
 # 高级混合夹具（standalone/adv-blend.sh）的料：真编译器出的片元 SPIR-V（DirectCompiler.Tests --emit-adv）+ 独立参照算的期望，要 dotnet，只能在宿主出
 prep_adv_blend() {
     if [ -n "${S2A_VULKAN_IMAGE_ID:-}" ]; then return 0; fi
     if [ -n "$mode" ] && [ "$mode" != "--adv-blend" ]; then return 0; fi
     if [ -z "$mode" ] && ! part_has adv-blend; then return 0; fi
-    rm -rf "$repo/build/adv-blend"
+    if prep_reuse "$repo/build/adv-blend"; then return 0; fi
+    rm -rf "$repo/build/adv-blend" "$repo/build/adv-blend.done"
     (cd "$repo/graphics/tools/direct/tests/compiler" && dotnet run -c Release -- --emit-adv "$repo/build/adv-blend")
     python3 "$repo/android/tests/vk/adv_blend_want.py" "$repo/build/adv-blend"
+    : > "$repo/build/adv-blend.done"
 }
 # HMMA 读取合并夹具（standalone/hmma-gather.sh）的料：真编译器出的计算 SPIR-V（DirectCompiler.Tests --emit-hmma），里面是翻译器自己生成的
 #   dmsh_hmma16816_f16；改写只认这个辅助函数的规范化指纹，不能拿手写 GLSL 仿造。要 dotnet，只能在宿主出
@@ -165,8 +171,10 @@ prep_hmma() {
     if [ -n "${S2A_VULKAN_IMAGE_ID:-}" ]; then return 0; fi
     if [ -n "$mode" ] && [ "$mode" != "--hmma-gather" ]; then return 0; fi
     if [ -z "$mode" ] && ! part_has hmma-gather; then return 0; fi
-    rm -rf "$repo/build/hmma"
+    if prep_reuse "$repo/build/hmma"; then return 0; fi
+    rm -rf "$repo/build/hmma" "$repo/build/hmma.done"
     (cd "$repo/graphics/tools/direct/tests/compiler" && dotnet run -c Release -- --emit-hmma "$repo/build/hmma")
+    : > "$repo/build/hmma.done"
 }
 if [ "$(uname -s)" = Darwin ]; then
     export S2A_VULKAN_CACHE="$repo/build/vulkan-cache"
