@@ -74,8 +74,8 @@ static int canon_blend_factor_valid(uint32_t factor) {
 
 // pso_layout.json and nvn_pso_skey.h define the on-disk 64-bit LE ABI.
 // Rejection after both keys are proven preserves the pair for Canon fallback.
-static enum canon_row canon_recipe_row(const char *row, size_t length, uint8_t key[2][8],
-                                        struct canon_recipe_hint *hint) {
+static enum canon_row canon_decode_row(const char *row, size_t length, uint8_t key[2][8],
+                                       struct canon_recipe_hint *hint, int portable) {
     enum {
         NAME_BYTES = 24, STAGE = 48, MERGED = 50, FZ = 51, VS_PTR = 88, FS_PTR = 96,
         CFMT = 104, DFMT = 136, SFMT = 140, SAMPLES = 144, BLEND_EN = 148, CHMASK = 152,
@@ -93,6 +93,14 @@ static enum canon_row canon_recipe_row(const char *row, size_t length, uint8_t k
         return CANON_ROW_MALFORMED;
     if (b[MERGED] || b[FZ] || canon_le32(b + PASS_FLAGS) || canon_le32(b + SAMPLES) > 1)
         return CANON_ROW_PASS_FLAGS;
+    // The optional late table has no Metal-only state or opaque extension fields.
+    if (portable) {
+        static const uint8_t zeros[36] = {0};
+        if (!canon_le64(key[0]) || !canon_le64(key[1]) || memcmp(b + 19, zeros, 5) ||
+            memcmp(b + NAME_BYTES + 19, zeros, 5) || memcmp(b + 52, zeros, 36) ||
+            canon_le64(b + 416) || canon_le32(b + BLEND_EN) > 255)
+            return CANON_ROW_MALFORMED;
+    }
     pso_key k = {.dfmt = canon_le32(b + DFMT), .sfmt = canon_le32(b + SFMT)};
     for (unsigned i = 0; i < 8; ++i) k.cfmt[i] = canon_le32(b + CFMT + i * 4);
     if (pso_key_fmt_bad(&k)) return CANON_ROW_FORMAT_CLASS;
@@ -106,6 +114,8 @@ static enum canon_row canon_recipe_row(const char *row, size_t length, uint8_t k
         hint->cfmt[i] = canon_mtl_format(k.cfmt[i]);
         if (k.cfmt[i] && !hint->cfmt[i]) return CANON_ROW_UNMAPPED;
         const uint64_t bits = canon_le64(b + BLEND + i * 8);
+        if (portable && ((blend_en >> i) & 1u ? !hint->cfmt[i] || (bits & 7u) != i || bits >> 37 : bits != 0))
+            return CANON_ROW_MALFORMED;
         const blend_st blend = {
             .target = i, .src_rgb = (bits >> 3) & 127, .dst_rgb = (bits >> 10) & 127,
             .src_a = (bits >> 17) & 127, .dst_a = (bits >> 24) & 127,
@@ -123,13 +133,28 @@ static enum canon_row canon_recipe_row(const char *row, size_t length, uint8_t k
         hint->blend_en |= 1u << i;
         hint->blend[i] = blend;
     }
+    unsigned streams = 0;
     for (unsigned i = 0; i < 16; ++i) {
         const uint32_t attr = canon_le32(b + ATTR + i * 4);
         const unsigned stream = attr >> 27;
+        if (portable && attr) {
+            if (!(attr & 255) || (attr & 255) > NVN_FORMAT_BGRA8_SRGB || stream >= 16)
+                return CANON_ROW_MALFORMED;
+            streams |= 1u << stream;
+        }
         if ((attr & 255) && stream < 16 && canon_le32(b + STREAM + stream * 8 + 4))
             hint->inst_locs |= 1u << i;
     }
+    if (portable) {
+        for (unsigned i = 0; i < 16; ++i)
+            if (!(streams & (1u << i)) && canon_le64(b + STREAM + i * 8)) return CANON_ROW_MALFORMED;
+    }
     return CANON_ROW_RECIPE;
+}
+
+static enum canon_row canon_recipe_row(const char *row, size_t length, uint8_t key[2][8],
+                                       struct canon_recipe_hint *hint) {
+    return canon_decode_row(row, length, key, hint, 0);
 }
 
 static unsigned canon_active_slots(const struct canon_recipe_hint *hint) {
