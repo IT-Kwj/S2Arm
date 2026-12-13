@@ -949,6 +949,11 @@ class LinuxRealTools(unittest.TestCase):
         info = subprocess.run([os.environ["S2A_RCODESIGN"], "print-signature-info", app / "S2Arm"], capture_output=True, text=True).stdout
         self.assertIn(f"team_name: {TEAM}", info)
         self.assertIn(f"{TEAM}.io.s2arm.games.abcde12345", info)
+        def verify(f):   # 验签：改一个代码字节必须验不过，证明真在验（rcodesign 的 verify 只核摘要和签名，不等于苹果认）
+            return subprocess.run([os.environ["S2A_RCODESIGN"], "verify", f], capture_output=True, text=True).returncode
+        raw = bytearray((app / "S2Arm").read_bytes()); raw[0x3000] ^= 1
+        (t / "tampered").write_bytes(raw)
+        self.assertEqual((verify(app / "S2Arm"), verify(t / "tampered") != 0), (0, True))
         import zipfile
         self.assertIn("Payload/S2Arm.app/_CodeSignature/CodeResources", zipfile.ZipFile(devcert.export_ipa(ctx(), t / "Payload")).namelist())
         self.assertNotIn(pw, "".join(logs))
