@@ -935,6 +935,7 @@ class ReuseTests(unittest.TestCase):
                 mock.patch.object(android_export, "push_to_phone") as push, \
                 mock.patch.object(android_export, "engine_dir", return_value=None), \
                 mock.patch("core.packed_by", return_value=dict(packed_by_version=packed[0], packed_by_build=packed[1])), \
+                mock.patch("library.banner_for_export", lambda c, gid: None), \
                 mock.patch.object(android_export.layout, "path", return_value=Path("/nonexistent/banner.jpg")):
             result = android_export.build_job(c)
         return result, push
