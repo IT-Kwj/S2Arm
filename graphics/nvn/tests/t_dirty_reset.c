@@ -9,9 +9,6 @@
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <unistd.h>
-// nvn_dirty.c 的缺页路径问「这个 pc 是不是游戏代码」：宿主单测没有原生层，这里一律当宿主代码（这些用例不走回写读时等）
-struct module; struct module *module_of(const void *p) { (void)p; return 0; }
-
 
 void nvn_dirty_reset_session(void);
 void s2a_direct_host_session_reset(void);
