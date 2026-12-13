@@ -145,7 +145,7 @@ def seed(x, w):
         shutil.rmtree(w)
     w.mkdir(parents=True)
     sys.path.insert(0, str(R / "graphics/nvn/tools")); import romfs_list   # noqa: E402
-    for d in ("exefs", "romfs", "systemdata", "upd", "rt_shaders", "aoc"):
+    for d in ("exefs", "romfs", "systemdata", "upd", "rt_shaders", "html", "aoc"):   # 同 pack/seed_root.sh SEED_DIRS + aoc；html = 离线网页
         s = x / d
         if s.is_dir():
             if any(e.symlink for e in romfs_list.scan(s, stat_entries=False).entries):   # 目录遍历一律经 romfs_list（romfs_walk_lint）
