@@ -638,8 +638,10 @@ static void fake_log_write(size_t page, uint8_t v) {   // 游戏写一页：内�
 static int g_pass_open, g_bind_outside, g_draw_outside;   // 通道开着没有；图形阶段的绑定在通道外到达的次数（真后端会置粘滞、整段作废）
 static int g_tbuf_created, g_tbuf_in_pass, g_tbuf_binds[6];
 static struct { nvn_gpu_buf buf; uint64_t off, bytes; uint32_t format; } g_tbuf_bound[6], g_itbuf_bound;   // g_itbuf_bound：最后一次绑的存储纹素缓冲（IMAGE_TBUF；视图编码后就释放，绑定时记下）
+static int g_tbuf_no_snorm;   // 1 = 替身设备建不出 SNORM 纹素缓冲视图
 nvn_gpu_rc nvn_gpu_view_create_buf(nvn_gpu_buf b, uint64_t off, uint64_t bytes, uint32_t fmt, nvn_gpu_view *out, nvn_gpu_err *err) {
     (void)err; *out = NULL;
+    if (g_tbuf_no_snorm && (fmt == NVN_FORMAT_RGBA8SN || fmt == NVN_FORMAT_RG16SN)) return (nvn_gpu_rc){NVN_GPU_E_UNSUPPORTED};
     // 本单测用到的四字节格式（SNORM 两种也收：负对照时看得到「绑的格式不对」，而不是建视图失败）
     if (!b || (fmt != NVN_FORMAT_R32UI && fmt != NVN_FORMAT_RGBA8UI && fmt != NVN_FORMAT_RGBA8I && fmt != NVN_FORMAT_RG16I &&
                fmt != NVN_FORMAT_RGBA8SN && fmt != NVN_FORMAT_RG16SN) || !bytes || (off & 3) || (bytes & 3) || off > b->bytes || bytes > b->bytes - off)
@@ -7403,6 +7405,17 @@ static void t_tbuf_replay(void) {
           g_cprog.dcls[0][0] = 0; v.format = sn[k][0]; nvn_be_reg_tex(3, &t, &v); rp_dispatch(&g_fake_cmd, &dp, NULL);
           CHECK(g_ndisp == nd + 1 && nvn_unimpl_count("draw", "tbuf_format_mismatch") == mm && g_tbuf_bound[NVN_GPU_SH_CS].format == sn[k][1]);
       }
+      // 出库版没有那段规范化（出包时不知道格式）：按原 SNORM 格式绑；设备建不出就换现编版（SINT）；数值类不符也换现编版，同一笔派发出去
+      const struct rp_prog keep = g_cprog, keep2 = g_cprog2;
+      v.format = NVN_FORMAT_RGBA8SN; nvn_be_reg_tex(3, &t, &v);
+      for (int k = 0; k < 3; k++) {
+          g_cprog = keep; g_cprog.dcls[0][0] = 0; g_cprog2 = g_cprog; g_cprog.lib_sourced = 1; g_cresolve_next = NULL; g_lib_reject_calls = 0; g_tbuf_no_snorm = k == 1;
+          if (k == 2) { v.format = NVN_FORMAT_RGBA8UI; nvn_be_reg_tex(3, &t, &v); g_cprog2.dcls[0][0] = 1; }
+          const int nd = g_ndisp; const unsigned long long mm = nvn_unimpl_count("draw", "tbuf_format_mismatch"); rp_dispatch(&g_fake_cmd, &dp, NULL);
+          CHECK(g_ndisp == nd + 1 && g_lib_reject_calls == (k != 0) && nvn_unimpl_count("draw", "tbuf_format_mismatch") == mm);
+          CHECK(g_tbuf_bound[NVN_GPU_SH_CS].format == (k == 0 ? NVN_FORMAT_RGBA8SN : k == 1 ? NVN_FORMAT_RGBA8I : NVN_FORMAT_RGBA8UI));
+      }
+      g_cprog = keep; g_cprog2 = keep2; g_cresolve_next = NULL; g_lib_reject_calls = 0; g_tbuf_no_snorm = 0;
       g_cprog.dcls[0][0] = 1; n = g_ndisp - 3; }
     v.format = NVN_FORMAT_RGBA8UI; nvn_be_reg_tex(3, &t, &v); g_cprog.dtt[0][0] = 0;
     rp_dispatch(&g_fake_cmd, &dp, NULL);
