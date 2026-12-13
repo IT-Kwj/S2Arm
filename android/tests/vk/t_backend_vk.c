@@ -8765,10 +8765,10 @@ static void c85_descriptor_reuse(const char *dir) {
         nvn_gpu_clear_rect(c,&cl); nvn_gpu_set_pipe(c,pipe); nvn_gpu_set_dyn(c,&dyn); nvn_gpu_set_vbuf(c,0,vb,0); nvn_gpu_bind(c,NVN_GPU_SH_FS,binds,2);
         unsigned before=desc_demand(); nvn_gpu_draw(c,&da); CHECK(g_memo_on || desc_demand()-before==2,"C85 clear后重建两组");
         nvn_gpu_set_pipe(c,pipe2); nvn_gpu_bind(c,NVN_GPU_SH_FS,binds,2); da.prim=5; before=desc_demand(); nvn_gpu_draw(c,&da);
-        // 换管线（管线自己的 VkPipelineLayout 换了）后两组都要重新取：备忘关着，每组一次取组，共 2；
-        // 备忘开着：pipe 与 pipe2 的描述符布局结构相同、按结构共用同一个 VkDescriptorSetLayout（#1096），备忘的键（布局句柄 + 每条描述符的
-        // binding / 类型 / 资源）相同 → 两组都命中、0 次取组；组仍照常重绑（下面的 48 像素核对）。
-        CHECK(desc_demand()-before==(g_memo_on ? 0u : 2u),"C85 layout换后：备忘%s，期望取组 %u 次，实为 %u 次",g_memo_on?"开":"关",g_memo_on?0u:2u,desc_demand()-before);
+        // 管线布局去重（nvk_playout_dedup，缺省 1）下，pipe 与 pipe2 描述符布局结构相同、共用同一个 VkPipelineLayout，
+        // 切换后直接沿用已绑描述符组、无论备忘开关均 0 次取组；关闭去重（0）时才因 VkPipelineLayout 变化在备忘关着时重取 2 组。
+        const unsigned expect_switch = (g_memo_on || nvn_plat_flag("nvk_playout_dedup", 1)) ? 0u : 2u;
+        CHECK(desc_demand()-before==expect_switch,"C85 layout换后：备忘%s，期望取组 %u 次，实为 %u 次",g_memo_on?"开":"关",expect_switch,desc_demand()-before);
         // 旧 stage 绑定仍保留：无组管线必须忽略它们，回来后重建全部组。
         nvn_gpu_set_pipe(c,no_sets); before=desc_demand(); nvn_gpu_draw(c,&da);
         CHECK(desc_demand()==before,"C85 无组管线不分配");

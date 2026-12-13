@@ -118,6 +118,137 @@ static inline void dq_cb_kill(VkCommandBuffer cb) {
 #define DQ_ON() atomic_load_explicit(&g_dq_on, memory_order_relaxed)
 static uint64_t g_dq_drains, g_dq_direct;   // 两个诊断计数，各线程可能同时读写：一律 relaxed 原子访问
 static _Atomic uint64_t g_dq_drain_calls;   // 累计进入 vk_dq_drain() 次数（供用例验证退休段零误 drain）
+static _Atomic int g_dq_drain_diag = 0;     // nvk_dq_drain_diag=1 诊断开关（默认关零开销）
+enum dq_bds_cls {
+    DQ_BDS_NONLIB_GFX = 0,
+    DQ_BDS_LP_MIXED,
+    DQ_BDS_LP_SPLIT,
+    DQ_BDS_LP_DYN,
+    DQ_BDS_LP_STATIC,
+    DQ_BDS_COMPUTE,
+    DQ_BDS_INTERNAL,
+    DQ_BDS_N
+};
+static uint64_t g_dq_dd_bds_cnt[DQ_BDS_N];
+static uint64_t g_dq_dd_bds_rng[3]; // 动静拆分双组绑定区间（cls==DQ_BDS_LP_SPLIT && nset==2）：[0]=s01(cnt==2), [1]=s1(first==1,cnt==1), [2]=s0(first==0,cnt==1)
+static uint64_t g_dq_dd_bds_ndyn;
+static uint64_t g_dq_dd_bds_co_stc;
+static uint64_t g_dq_dd_memo_hit;
+static uint64_t g_dq_dd_memo_miss;
+static uint64_t g_dq_dd_bds_skip;
+static uint64_t g_dq_dd_bds_pfx;
+static uint64_t g_dq_dd_pl_hit;
+static uint64_t g_dq_dd_pl_miss;
+static uint64_t g_dq_dd_rec_op_cnt[OP_N];
+static uint64_t g_dq_dd_rec_op_ns[OP_N];
+static _Thread_local uint8_t g_dq_tls_bds_user;
+static DQ_U inline int dq_drain_diag_on(void) {
+    return atomic_load_explicit(&g_dq_drain_diag, memory_order_relaxed) != 0;
+}
+static DQ_U void dq_dd_note_bindds(uint8_t cls, uint32_t ndyn, uint32_t co_stc,
+                                   uint32_t nset, uint32_t first, uint32_t cnt) {
+    g_dq_tls_bds_user = 1;
+    if (cls < DQ_BDS_INTERNAL) __atomic_fetch_add(&g_dq_dd_bds_cnt[cls], 1, __ATOMIC_RELAXED);
+    if (cls == DQ_BDS_LP_SPLIT && nset == 2) {
+        const unsigned ri = cnt >= 2 ? 0u : (first >= 1 ? 1u : 2u);
+        __atomic_fetch_add(&g_dq_dd_bds_rng[ri], 1, __ATOMIC_RELAXED);
+    }
+    if (ndyn) __atomic_fetch_add(&g_dq_dd_bds_ndyn, ndyn, __ATOMIC_RELAXED);
+    if (co_stc) __atomic_fetch_add(&g_dq_dd_bds_co_stc, co_stc, __ATOMIC_RELAXED);
+}
+static DQ_U void dq_dd_note_desc_memo(uint32_t hit, uint32_t miss) {
+    if (hit) __atomic_fetch_add(&g_dq_dd_memo_hit, hit, __ATOMIC_RELAXED);
+    if (miss) __atomic_fetch_add(&g_dq_dd_memo_miss, miss, __ATOMIC_RELAXED);
+}
+static DQ_U void dq_dd_note_bindds_skip(void) {
+    __atomic_fetch_add(&g_dq_dd_bds_skip, 1, __ATOMIC_RELAXED);
+}
+static DQ_U void dq_dd_note_bindds_pfx(void) {
+    __atomic_fetch_add(&g_dq_dd_bds_pfx, 1, __ATOMIC_RELAXED);
+}
+static DQ_U void dq_dd_note_playout(int hit) {
+    if (hit) __atomic_fetch_add(&g_dq_dd_pl_hit, 1, __ATOMIC_RELAXED);
+    else __atomic_fetch_add(&g_dq_dd_pl_miss, 1, __ATOMIC_RELAXED);
+}
+static void dq_drain_diag_reset_baseline(void) {
+    for (int i = 0; i < DQ_BDS_N; i++)
+        (void)__atomic_exchange_n(&g_dq_dd_bds_cnt[i], 0, __ATOMIC_RELAXED);
+    for (int i = 0; i < 3; i++)
+        (void)__atomic_exchange_n(&g_dq_dd_bds_rng[i], 0, __ATOMIC_RELAXED);
+    (void)__atomic_exchange_n(&g_dq_dd_bds_ndyn, 0, __ATOMIC_RELAXED);
+    (void)__atomic_exchange_n(&g_dq_dd_bds_co_stc, 0, __ATOMIC_RELAXED);
+    (void)__atomic_exchange_n(&g_dq_dd_memo_hit, 0, __ATOMIC_RELAXED);
+    (void)__atomic_exchange_n(&g_dq_dd_memo_miss, 0, __ATOMIC_RELAXED);
+    (void)__atomic_exchange_n(&g_dq_dd_bds_skip, 0, __ATOMIC_RELAXED);
+    (void)__atomic_exchange_n(&g_dq_dd_bds_pfx, 0, __ATOMIC_RELAXED);
+    (void)__atomic_exchange_n(&g_dq_dd_pl_hit, 0, __ATOMIC_RELAXED);
+    (void)__atomic_exchange_n(&g_dq_dd_pl_miss, 0, __ATOMIC_RELAXED);
+    for (int i = 0; i < OP_N; i++) {
+        (void)__atomic_exchange_n(&g_dq_dd_rec_op_cnt[i], 0, __ATOMIC_RELAXED);
+        (void)__atomic_exchange_n(&g_dq_dd_rec_op_ns[i], 0, __ATOMIC_RELAXED);
+    }
+}
+static DQ_U void dq_drain_diag_flush(int force) {
+    (void)force;
+    if (!dq_drain_diag_on()) return;
+    uint64_t bds_cnt[DQ_BDS_N], bds_rng[3], tot_bds = 0, tot_rec = 0, tot_rec_ns = 0;
+    for (int i = 0; i < DQ_BDS_N; i++) {
+        bds_cnt[i] = __atomic_exchange_n(&g_dq_dd_bds_cnt[i], 0, __ATOMIC_RELAXED);
+        tot_bds += bds_cnt[i];
+    }
+    for (int i = 0; i < 3; i++)
+        bds_rng[i] = __atomic_exchange_n(&g_dq_dd_bds_rng[i], 0, __ATOMIC_RELAXED);
+    const uint64_t bds_ndyn = __atomic_exchange_n(&g_dq_dd_bds_ndyn, 0, __ATOMIC_RELAXED);
+    const uint64_t bds_co_stc = __atomic_exchange_n(&g_dq_dd_bds_co_stc, 0, __ATOMIC_RELAXED);
+    const uint64_t memo_hit = __atomic_exchange_n(&g_dq_dd_memo_hit, 0, __ATOMIC_RELAXED);
+    const uint64_t memo_miss = __atomic_exchange_n(&g_dq_dd_memo_miss, 0, __ATOMIC_RELAXED);
+    uint64_t dedup[4];
+    dedup[0] = __atomic_exchange_n(&g_dq_dd_bds_skip, 0, __ATOMIC_RELAXED);
+    dedup[1] = __atomic_exchange_n(&g_dq_dd_bds_pfx, 0, __ATOMIC_RELAXED);
+    dedup[2] = __atomic_exchange_n(&g_dq_dd_pl_hit, 0, __ATOMIC_RELAXED);
+    dedup[3] = dedup[2] + __atomic_exchange_n(&g_dq_dd_pl_miss, 0, __ATOMIC_RELAXED);
+    const uint64_t dedup_tot = dedup[0] + dedup[1] + dedup[3];
+    uint64_t rec_bind_cnt = 0, rec_bind_ns = 0;
+    for (int i = 0; i < OP_N; i++) {
+        const uint64_t c = __atomic_exchange_n(&g_dq_dd_rec_op_cnt[i], 0, __ATOMIC_RELAXED);
+        const uint64_t ns = __atomic_exchange_n(&g_dq_dd_rec_op_ns[i], 0, __ATOMIC_RELAXED);
+        tot_rec += c;
+        tot_rec_ns += ns;
+        if (i == OP_vkCmdBindDescriptorSets) { rec_bind_cnt = c; rec_bind_ns = ns; }
+    }
+    if (tot_rec) {
+        char rline[192];
+        snprintf(rline, sizeof rline, "nvk dq-drain-sites: recorder=total(n=%llu,%.2fms)",
+                 (unsigned long long)tot_rec, (double)tot_rec_ns / 1e6);
+        nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", rline);
+    }
+    if (tot_bds || memo_hit || memo_miss || rec_bind_cnt || dedup_tot) {
+        char line[640];
+        snprintf(line, sizeof line,
+            "nvk dq-drain-sites: bindds=[lp_split=%llu,lp_mixed=%llu,lp_dyn=%llu,lp_stc=%llu,nonlib=%llu,cs=%llu,int=%llu] rng=[s01=%llu,s1=%llu,s0=%llu] ndyn=%llu co_stc=%llu memo=[hit=%llu,miss=%llu] rec_bind_ns=%llu rec_bind_cnt=%llu dedup=[skip=%llu,pfx=%llu,pl_hit=%llu,pl_ask=%llu]",
+            (unsigned long long)bds_cnt[DQ_BDS_LP_SPLIT],
+            (unsigned long long)bds_cnt[DQ_BDS_LP_MIXED],
+            (unsigned long long)bds_cnt[DQ_BDS_LP_DYN],
+            (unsigned long long)bds_cnt[DQ_BDS_LP_STATIC],
+            (unsigned long long)bds_cnt[DQ_BDS_NONLIB_GFX],
+            (unsigned long long)bds_cnt[DQ_BDS_COMPUTE],
+            (unsigned long long)bds_cnt[DQ_BDS_INTERNAL],
+            (unsigned long long)bds_rng[0],
+            (unsigned long long)bds_rng[1],
+            (unsigned long long)bds_rng[2],
+            (unsigned long long)bds_ndyn,
+            (unsigned long long)bds_co_stc,
+            (unsigned long long)memo_hit,
+            (unsigned long long)memo_miss,
+            (unsigned long long)rec_bind_ns,
+            (unsigned long long)rec_bind_cnt,
+            (unsigned long long)dedup[0],
+            (unsigned long long)dedup[1],
+            (unsigned long long)dedup[2],
+            (unsigned long long)dedup[3]);
+        nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);
+    }
+}
 #include "nvn_vk_stage_watchdog.inc"
 static pthread_t g_dq_rec_th;                          // 录制线程（读它的 CPU 时间用，见 nvn_vk_dbg_dq_thread_cpu_ns）
 
@@ -538,6 +669,10 @@ static void dq_run_timed(const dq_rec_hdr *h) {
     if (h->op < OP_N) {
         atomic_fetch_add_explicit(&g_dq_fr_op_ns[h->op], dt, memory_order_relaxed);
         atomic_fetch_add_explicit(&g_dq_fr_op_cnt[h->op], 1, memory_order_relaxed);
+        if (dq_drain_diag_on()) {
+            __atomic_fetch_add(&g_dq_dd_rec_op_ns[h->op], dt, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_dq_dd_rec_op_cnt[h->op], 1, __ATOMIC_RELAXED);
+        }
     }
 }
 static void *dq_recorder_main(void *arg) {
@@ -580,7 +715,8 @@ static void *dq_recorder_main(void *arg) {
             }
         }
         g_dq_rec_stage = stage_enter(WD_RECORD);
-        if (__builtin_expect(atomic_load_explicit(&g_dq_hitch_log, memory_order_relaxed), 0)) {
+        if (__builtin_expect(atomic_load_explicit(&g_dq_hitch_log, memory_order_relaxed) ||
+                             atomic_load_explicit(&g_dq_drain_diag, memory_order_relaxed), 0)) {
             unsigned nrec_ = 0;
             const int opt_ = atomic_load_explicit(&g_dq_opt, memory_order_relaxed);
             while (r != pub) {
@@ -815,6 +951,10 @@ static DQ_U VKAPI_ATTR void VKAPI_CALL w_vkUpdateDescriptorSets(VkDevice dev, ui
 direct: DQ_DIRECT(vkUpdateDescriptorSets, dev, nwrite, wr, ncopy, cp);
 }
 static DQ_U VKAPI_ATTR void VKAPI_CALL w_vkCmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout l, uint32_t first, uint32_t n, const VkDescriptorSet *s, uint32_t nd, const uint32_t *d) {
+    if (__builtin_expect(atomic_load_explicit(&g_dq_drain_diag, memory_order_relaxed), 0)) {
+        if (g_dq_tls_bds_user) g_dq_tls_bds_user = 0;
+        else __atomic_fetch_add(&g_dq_dd_bds_cnt[DQ_BDS_INTERNAL], 1, __ATOMIC_RELAXED);
+    }
     { DQ_BEGIN(OP_vkCmdBindDescriptorSets, a_sets, DQ_ARR(VkDescriptorSet, s, n) + DQ_ARR(uint32_t, d, nd)); *a = (a_sets){bp, l, first, n, d ? nd : 0};
       dq_put(&at_, s, DQ_ARR(VkDescriptorSet, s, n)); dq_put(&at_, d, DQ_ARR(uint32_t, d, nd)); dq_rec_end(base_); return; }
     direct: DQ_DIRECT(vkCmdBindDescriptorSets, cb, bp, l, first, n, s, nd, d); }
@@ -925,6 +1065,15 @@ static void dq_tune(void) {
     if (atomic_exchange_explicit(&g_dq_poll_us, poll_us, memory_order_relaxed) != poll_us) dq_wake();   // 睡法变了：叫醒睡着的录制线程，它每圈重读睡法，醒来就按新的睡
     const int kb = nvn_plat_flag("nvk_dq_wake_kb", 0);
     atomic_store_explicit(&g_dq_wake_bytes, kb > 0 ? (uint64_t)kb << 10 : 0, memory_order_relaxed);
+    const int ddiag = nvn_plat_flag("nvk_dq_drain_diag", 0) != 0;
+    const int prev_ddiag = atomic_load_explicit(&g_dq_drain_diag, memory_order_relaxed);
+    if (ddiag && !prev_ddiag) {
+        dq_drain_diag_reset_baseline();
+        atomic_store_explicit(&g_dq_drain_diag, 1, memory_order_relaxed);
+    } else if (!ddiag && prev_ddiag) {
+        dq_drain_diag_flush(1);
+        atomic_store_explicit(&g_dq_drain_diag, 0, memory_order_relaxed);
+    }
     static int logged = 0;
     if (!logged || prev_opt != opt) {
         logged = 1;
@@ -945,6 +1094,7 @@ static void vk_dq_init(VkDevice dev) {
     DQ_CMDS(DQ_GET)
     // IndirectCount 的真入口由后端在 vk_dq_init 之后按设备层选好的覆盖（backend_vulkan.c；s2a_vk_pick_entry：申请 1.1 → 已启用的 KHR 名）
     dq_tune();   // 每次开会话都读
+    if (dq_drain_diag_on()) dq_drain_diag_reset_baseline();
     atomic_store_explicit(&g_dq_stat, diag_on(NVN_DIAG_GPUTIME), memory_order_relaxed);
     if (g_dq_ring) vk_dq_drain();   // 会话重开前清空队列，确保改 g_fill_mask / g_dq_hitch_log 时无在途记录
     g_fill_mask = nvn_plat_flag("nvk_bind_dq_headroom", 1) ? (FILL_TAB - 1) : (FILL_TAB_BASE - 1);
@@ -970,6 +1120,7 @@ static void vk_dq_init(VkDevice dev) {
 static DQ_U void vk_dq_shutdown(void) {
     // 录制线程跨会话沿用。先等本会话最后的记录做完，再清除尚未被提交取走的错误。
     vk_dq_drain();
+    dq_drain_diag_flush(1);
     (void)dq_take_failure();
     g_dq_ndead = 0;
 }
