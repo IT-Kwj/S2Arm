@@ -720,9 +720,8 @@ class Lib:
             xrc = self.extract(X, W + '/extract.log')
             # 退 3 = 只有直连用的那几份抽不出（运行时现编的 GLSL 没抓到输出、认不出着色器容器……）：出运行时现编空直连库、照常换进输出目录、退 0
             #   （11-06 Windows 出包机疯狂兔子 / 马力欧高尔夫）。一个 Python 进程做完清目录、出空库、换进位、拷日志
-            # 退 4 = 直连用的工具自己出错（extract.py 头注释）：安卓目标报红（12-10：Linux 出包 shader_split 崩了也走退 3 出空库、只打黄，包里没有直连库）；
-            #   Apple 目标同退 3（11-05 维护者定：直连库编不出照出包、运行时现编兜底）
-            if xrc == 4 and VK: red(f'直连抽取工具出错（{X}）', [self.PY, self.R + '/graphics/tools/direct/extract.py'], xrc, log_text(W + '/extract.log'), W + '/extract.log')
+            # 退 4 = 直连用的工具自己出错（extract.py 头注释）：各目标都同退 3 出空库、运行时现编兜底（11-05 维护者定：直连库编不出照出包；安卓运行时也有现场编译），
+            #   另打一行 🔴 写明工具出错（和合法缺口分得开），但不拦出包。12-10 起安卓目标在这里整单报红，Unreal + Oodle 存档这类款安卓出包全部失败（#2584），撤掉
             if xrc in (3, 4):
                 cmd = [PY, R + '/graphics/tools/direct/runtime_only_lib.py', OS, V, TID, 'auto', W + '/direct_gap.txt', PROF + '/game.tsv', '--gap-from', W + '/extract.log',
                        '--swap-to', OUT, '--logs-from', W, '--logs-to', C]
@@ -730,7 +729,9 @@ class Lib:
                 if o: print(o, flush=True)
                 if rc != 0: red('出运行时现编空直连库失败', cmd, rc, run.err + '\n' + o)
                 g = (lines_of(W + '/direct_gap.txt') or [''])[0].strip()
-                done[0] = True; say(f'🟡 {TID} 离线 0 支、运行时首遇现编（{g[:200]}）'); raise Exit(0)
+                why = '直连抽取工具出错（不是合法缺口，见 extract.log），' if xrc == 4 else ''
+                if xrc == 4: say(f'🔴 {TID} 直连抽取工具出错（{g[:200]}）；照出运行时现编空直连库，不拦出包')   # 红行留着看得见，退出码照旧 0
+                done[0] = True; say(f'🟡 {TID} {why}离线 0 支、运行时首遇现编（{g[:200]}）'); raise Exit(0)
             if xrc != 0: red(f'抽取失败（{X}）', [self.PY, self.R + '/graphics/tools/direct/extract.py'], xrc, log_text(W + '/extract.log'), W + '/extract.log')
         # 翻译编译开工前复核盘（pack/jobs/space_rule.py，#265）：预估不够只打黄、照常开编（space_rule.py 恒退 0，不许堵门）；真写满时写盘报 ENOSPC，那才是物理停（disk_full）
         src = run([PY, R + '/pack/jobs/space_rule.py', 'direct-check', ROOT, C, OUT])
