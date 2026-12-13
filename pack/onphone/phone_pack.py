@@ -278,12 +278,14 @@ class Stages:
         D.py, self.nat.rewrite = py, rewrite_mod
         try:
             sys.path.append(str(R / "tools")); from pool_workers import cores   # 核数唯一取法（tools/pool_workers.py，随包清单里有；S2A_NCPU 可覆盖）
-            D.rewrite(self.nat, c["g"], w, cores())
+            log = D.rewrite(self.nat, c["g"], w, cores())
         finally:
             D.py, self.nat.rewrite = real_py, real_rw
         self.sub("能力清单", 0.97, 1.0)
         D.caps(w)
-        return {"verdict": _v([("改写模块", state["done"], state["mods"])], "exefs 里没有 main / sdk / subsdk 模块、也没有 NRO，改写一个模块也没跑")}
+        return {"verdict": _v([("改写模块", state["done"], state["mods"])], "exefs 里没有 main / sdk / subsdk 模块、也没有 NRO，改写一个模块也没跑",
+                              [f"【红】随 App 的出包工具缺按款数据表 {d}" for d in D.per_game_missing()]   # 进出包日志的结论行（py.log 里那行玩家诊断不一定看）
+                              + [f"{k} {v if type(v) is int else '有' if v else '无'}" for k, v in log["tables"].items()])}
 
     def kit(self, req):
         D = self.D

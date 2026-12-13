@@ -174,12 +174,20 @@ def seed(x, w):
 
 
 # ---------- 5 改写（同 pack/stage_rewrite.sh 产物部分；只算键 / 同键跳过、社区补丁、补丁包 [code] 段不在本实验） ----------
+def per_game_missing():
+    """随 App 的仓库子集漏带了哪几类按款数据表（subset_manifest.py PER_GAME）。漏带时取表处只看到「文件不在」，与「这款没有表」分不开，所以单独核"""
+    from pack.onphone import subset_manifest
+    return subset_manifest.per_game_missing(R)
+
+
 def rewrite(nat, g, w, jobs):
     log = {}
     bid = build_id(w / "exefs/main")
     pid = npdm_pid(w / "exefs/main.npdm")
     tb = os.environ.get("S2A_WIDEN_DIR") or str(R / "graphics/widen/tables")
     sys.path.insert(0, str(R / "pack"))
+    for d in per_game_missing():
+        say(f"【红】随 App 的出包工具里没有按款数据表（{d}）：这一类的修复 / 配置进不了任何一款的包，照常继续出包")
     import pkg_srcs   # 选表规则一处（auto_pkg.sh list 调的就是它）
     en = pkg_srcs.widen_list(g, bid)
     vr = ""
@@ -211,6 +219,8 @@ def rewrite(nat, g, w, jobs):
                 b |= f[0] not in ("speed", "build")
         if not (s and not b):
             ft = None
+    log["tables"] = {"缺陷修补表": bool(xt), "帧率表": bool(ft), "宽屏启用表": len(en)}
+    say("  按款表：" + "、".join(f"{k} {v if type(v) is int else '有' if v else '无'}" for k, v in log["tables"].items()))
     an = ad / "addr_need.tsv"
     rc, ak = py("tools/addr_need.py", bid, an, "--npdm", w / "exefs/main.npdm", "--key", "--main", w / "exefs/main", stderr=ad / "log")
     if rc:

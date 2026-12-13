@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 S2Arm contributors
-# 门禁覆盖：pack/onphone/subset_manifest.py tests/onphone_subset_manifest_test.py
+# 门禁覆盖：pack/onphone/subset_manifest.py tests/onphone_subset_manifest_test.py runtime/fix/ runtime/fps/ graphics/widen/tables/ graphics/nvn/games/
 """子集清单的静态闭包：python3 tests/onphone_subset_manifest_test.py（几秒，不跑游戏、不要原生库）
   ① 临时仓库：driver 风格 py("x/y.py")，x/y.py 里再 import x.z → 清单含 x/y.py 与 x/z.py（脚本 + 一层 import 闭包）
   ② 负对照：同一次生成加 --no-static（不算闭包、只并量出来的记录）→ 两个都不在（说明 ① 测得出漏脚本）
   ③ 真仓：driver.py 里每个 py("…") 字面量都在清单里；graphics/tools/direct/runtime_only_lib.py 点名必须在
   ④ 真仓：清单一条命令再生（与 pack/onphone/subset_manifest.tsv 逐字节相同），且闭包里每个 .py 在仓库内的 import 都在清单里
+  ⑥ 仓库里每张按款数据表（路径带程序号 / 构建号）都在清单里；随包漏带一类认得出
 期望手写（临时仓库按构造写死；真仓按 driver.py 里读出的字面量算）。"""
 import ast
 from pathlib import Path
 import subprocess
 import os
+import re
 import sys
 import tempfile
 
@@ -102,6 +104,27 @@ for rel in sorted(x for x in have if x.endswith(".py")):
                     if (H / cand).is_file() and cand not in have:
                         leak.append(f"{rel} → {cand}")
 ck("④ 清单里每个 .py 的仓库内 import 都在清单里", not leak, str(leak[:6]))
+# ⑥ 按款数据表：仓库里电脑出包会读的每张按款表，手机包里逐文件都在。分母扫仓库实际文件得出，不用清单工具的目录表（PER_GAME），也不手写款：
+#   路径里带程序号 / 构建号的 .tsv 都算按款表；docs/（给人看的名单，出包只拿它打提示）、android/（安卓工程）、测试目录不算。新加一类按款目录没进清单 → 这里红
+#   （0.8.1：缺陷修补表、帧率表、宽屏启用表、按款配置档都没进 App，有表的款在手机上照「没有表」出包，不出声）
+tracked = subprocess.run(["git", "-C", str(H), "-c", "core.quotepath=off", "ls-files", "-z", "--", "*.tsv"], capture_output=True, text=True)
+pg = [f for f in tracked.stdout.split("\0") if re.search(r"(?<![0-9A-Za-z])(0[0-9A-Fa-f]{15}|[0-9a-f]{16}|[0-9a-f]{32})(?![0-9A-Za-z])", f)
+      and not f.startswith(("docs/", "android/")) and not any(p in ("tests", "test") or p.endswith(".Tests") for p in f.split("/"))]
+kinds = sorted({"/".join(f.split("/")[:3 if f.startswith("graphics/") else 2]) for f in pg})
+files6 = {r for r, k in rows_kind(MANIFEST) if k == "文件"}
+miss6 = [f for f in pg if f not in files6]
+print(f"  按款表 {len(pg)} 张，分布 {kinds}")
+ck("⑥ 仓库里找得到按款表（分母不为 0）", len(pg) > 50 and len(kinds) >= 4, f"{len(pg)} {kinds}")
+ck(f"⑥ {len(pg)} 张按款表都在手机清单里", not miss6, f"缺 {len(miss6)}：{miss6[:4]}")
+sys.path.insert(0, str(TOOL.parent))
+import subset_manifest  # noqa: E402
+with tempfile.TemporaryDirectory() as d:   # 随包缺目录要认得出（取表时只看到「文件不在」，同「这款没有表」）：0.8.1 的样子 = 宽屏只剩汇总、修补表整个不在
+    t = Path(d)
+    for f in ("graphics/nvn/games/0100000000000001/game.tsv", "graphics/widen/tables/verified.tsv", "runtime/fps/00112233445566aa.tsv"):
+        (t / f).parent.mkdir(parents=True, exist_ok=True)
+        (t / f).write_text("x\n", encoding="utf-8")
+    ck("⑥ 缺目录 / 只剩汇总都认作漏带，有表的不误报", subset_manifest.per_game_missing(t) == ["graphics/widen/tables", "runtime/fix"], str(subset_manifest.per_game_missing(t)))
+ck("⑥ 本仓库一类都不缺", subset_manifest.per_game_missing(H) == [], str(subset_manifest.per_game_missing(H)))
 # ⑤ App 内按源码摘要认预编件（dsh_batch.src_digest / spvc_inproc.identity）：摘要真读到的每个文件都在提交的清单里（期望按「拦下 open 记读了什么」另算，不经 src_files）
 #   12-09：main 新加一个 Ryujinx 着色器 .cs，清单没收，暂存核摘要报「子集不全」、出不了壳
 import builtins  # noqa: E402
