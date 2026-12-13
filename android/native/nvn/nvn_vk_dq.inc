@@ -548,7 +548,9 @@ struct dq_failure { int result; unsigned op; };
 // g_submit_mu、不许 vk_dq_drain——回放线程可能正持着它们等队列清空）。回 1 = 已入队；0 = 两级回放没开，调用方自己同步做。
 typedef struct { void (*fn)(void *ctx, VkCommandBuffer cb); void *ctx; } a_dq_call;
 static _Thread_local stage_mark g_dq_rec_stage;   // 录制线程当前的 WD_RECORD 标记：OP_DQ_CALL 回调期间暂离，回调自己报它在做的阶段
+static void dq_poll(void);
 static DQ_U int vk_dq_call(VkCommandBuffer cb, void (*fn)(void *ctx, VkCommandBuffer cb), void *ctx) {
+    dq_poll();   // 异步提交不经 dq_queue_submit，开关在这里跟（每 64 次读一次）；切到关时本次就回 0，调用方走同步提交
     if (!DQ_ON() || !g_dq_ring) return 0;
     uint8_t *base = dq_rec_begin(OP_DQ_CALL, cb, sizeof(a_dq_call));
     if (!base) return 0;
@@ -1010,7 +1012,6 @@ static DQ_U VKAPI_ATTR void VKAPI_CALL w_vkCmdEndQuery(VkCommandBuffer cb, VkQue
     { DQ_BEGIN(OP_vkCmdEndQuery, a_query, 0); *a = (a_query){p, q, 0}; (void)at_; dq_rec_end(base_); return; } direct: DQ_DIRECT(vkCmdEndQuery, cb, p, q); }
 
 // 占着命令池或队列的调用：先等队列里的调用全做完
-static void dq_poll(void);
 static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkBeginCommandBuffer(VkCommandBuffer cb, const VkCommandBufferBeginInfo *bi) {
     if (!DQ_ON() || !g_dq_ring || (bi && (bi->pNext || bi->pInheritanceInfo))) { vk_dq_drain(); dq_cb_revive(cb); return vkBeginCommandBuffer(cb, bi); }
     { DQ_BEGIN(OP_DQ_BEGIN_CMD, a_dq_begin, 0); *a = (a_dq_begin){cb, bi ? bi->flags : 0}; (void)at_; dq_rec_end(base_); return VK_SUCCESS; }
@@ -1085,7 +1086,7 @@ static void dq_poll(void) {
     static _Atomic uint32_t n; if (!g_dq_ring || (atomic_fetch_add_explicit(&n, 1, memory_order_relaxed) & 63)) return;
     dq_tune();
     int on = nvn_plat_flag("nvk_dq", 1) != 0;
-    if (on != DQ_ON()) { atomic_store_explicit(&g_dq_on, on, memory_order_relaxed); VKLOG("两级回放%s（debug.s2a.nvk_dq）", on ? "开：vkCmd* 调用交给录制线程" : "关：回放线程自己录"); }
+    if (on != DQ_ON()) { vk_dq_drain(); atomic_store_explicit(&g_dq_on, on, memory_order_relaxed); VKLOG("两级回放%s（debug.s2a.nvk_dq）", on ? "开：vkCmd* 调用交给录制线程" : "关：回放线程自己录"); }
 }
 // 设备建好之后、第一处 Vulkan 命令之前调一次。取不到环内存就一直按「关」走。
 static void vk_dq_init(VkDevice dev) {

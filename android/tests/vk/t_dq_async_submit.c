@@ -92,9 +92,9 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!name) return dflt;
     if (!strcmp(name, "nvk_dq")) return g_dq_on;
     if (!strcmp(name, "nvk_dq_async_submit")) return g_async_flag;
-    // 本夹具数主线程上的整池 reset（异步提交下应全挪到录制线程、关着时全在主线程）；完成线程预重置（nvk_seg_prereset，
+    // 本夹具数主线程上的整池 reset（异步提交下应全挪到录制线程、关着时全在主线程）；完成线程预重置（nvk_seg_cmd_prereset，
     // 缺省 1）把 reset 挪到第三个线程，两种情形都会记成「不在主线程」，关掉。预重置路径由 seg-cmd-prereset 夹具测
-    if (!strcmp(name, "nvk_seg_prereset")) return 0;
+    if (!strcmp(name, "nvk_seg_cmd_prereset")) return 0;
     return dflt;
 }
 
@@ -291,8 +291,9 @@ static int run_multi_seg(const char *mode, int expect_async) {
         REQUIRE(async_delta == 0u);
         REQUIRE(sub_off == 0u);
         REQUIRE(sub_on >= N_SEGS);
-        REQUIRE(beg_off == 0u);
-        REQUIRE(rst_off == 0u);
+        // 开段 begin / 整池 reset 与异步提交无关：两级回放开着就走录制线程，关着全在主线程
+        REQUIRE(g_dq_on ? beg_off >= 32u : beg_off == 0u);
+        REQUIRE(g_dq_on ? rst_off >= 8u : rst_off == 0u);
     }
 
     for (uint32_t i = 0; i < n_extra; i++) nvn_gpu_tex_release(extra_tex[i]);

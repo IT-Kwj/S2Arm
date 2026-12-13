@@ -209,7 +209,6 @@ int rp_buf_gpu_pending(uint64_t a, uint64_t n) {
     if (g_ubo_b && a >= g_ubo_b_addr && a < g_ubo_b_addr + 4096) return 1;
     return 0;
 }
-uint64_t rp_buf_alias_seq(void) { return 0; }
 int rp_buf_resolve_multi(int n, const uint64_t *a, const uint64_t *l, nvn_gpu_buf *b, uint64_t *o, unsigned char *ok) {
     for (int i = 0; i < n; i++) ok[i] = l[i] && rp_buf_resolve(NULL, a[i], l[i], &b[i], &o[i]);
     return 1;
