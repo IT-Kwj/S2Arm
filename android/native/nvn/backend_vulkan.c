@@ -4162,7 +4162,7 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
         g.subgroup_stages = sg.supportedStages;
         g.subgroup_size = sg.subgroupSize;
         g.subgroup_ops = sg.supportedOperations;
-        g.subgroup64 = sg.subgroupSize == 64 && nvn_plat_flag("nvk_subgroup_64_emul", 1);
+        g.subgroup64 = sg.subgroupSize == 64 && nvn_plat_flag("nvk_subgroup64_emul", 1);
         // 定因用（只在调试包生效，玩家包恒 0）：从本机能力里再去掉这些阶段位，在本来支持的设备上也走一遍单 lane 改写、交真驱动编，
         //   证改写出的模块驱动收、管线建得起来（例：16 = 片元）
         g.subgroup_stages &= ~(uint32_t)nvn_plat_flag("nvk_subgroup_stage_strip", 0);
