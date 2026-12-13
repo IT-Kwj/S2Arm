@@ -42,7 +42,7 @@ void s2a_mem_test_map_perm(int index, uint32_t perm);
 void s2a_mem_test_tlr(uint64_t base, uint64_t next);
 void s2a_mem_test_reset_probes(void);
 uint64_t s2a_mem_test_probes(void);
-void s2a_mem_test_sysres(uint64_t v, uint64_t heap_region); void s2a_mem_test_alias_report(uint64_t v); uint64_t s2a_mem_test_phys(void); int svc_mem(int num, uint64_t *regs, uint64_t orig);
+void s2a_mem_test_sysres(uint64_t v, uint64_t heap_region); uint64_t s2a_mem_test_phys(void); int svc_mem(int num, uint64_t *regs, uint64_t orig);
 // svc_mem.c 的其余外部依赖（本单测不走到）
 void s2a_backtrace(uint64_t fp) { (void)fp; } int s2a_det_shmem_map(uint64_t ga, const void *h, uint64_t n, uint64_t sp, int pr) { (void)ga; (void)h; (void)n; (void)sp; (void)pr; return 0; } uint64_t s2a_det_tick(uint64_t t) { return t; } uint64_t s2a_entropy64(void) { return 0; }
 void s2a_host_shutdown(const char *w) { (void)w; }
@@ -312,39 +312,12 @@ int main(void) {
         CHECK(r[1] == POOL - 32 * MB, "总内存不含系统资源（GetInfo 21）应 = 池 − 32 MB：实 %llu MB", (unsigned long long)(r[1] >> 20));
         memset(r, 0, sizeof r); r[1] = 6; r[2] = 0xFFFF8001; svc_mem(0x29, r, 0);
         CHECK(r[1] == POOL, "总内存（GetInfo 6）应 = 池：实 %llu MB", (unsigned long long)(r[1] >> 20));
-        // #1441 报给游戏的别名区收小：GetInfo 3 回收小的值；映射仍按内部别名区检查——越过收小处的照常成功（同收小前），并记下本款下次恢复
-        {
-            char flag[256]; snprintf(flag, sizeof flag, "/tmp/t_svc_mem_alias_full_%d", (int)getpid()); unlink(flag); setenv("S2A_ALIAS_FULL", flag, 1);
-            memset(r, 0, sizeof r); r[1] = 3; r[2] = 0xFFFF8001; svc_mem(0x29, r, 0);
-            CHECK(r[1] == PAS, "没收小：别名区大小（GetInfo 3）= 内部别名区 %llu MB：实 %llu MB", (unsigned long long)(PAS >> 20), (unsigned long long)(r[1] >> 20));
-            s2a_mem_test_alias_report(16 * MB);
-            memset(r, 0, sizeof r); r[1] = 3; r[2] = 0xFFFF8001; svc_mem(0x29, r, 0);
-            CHECK(r[1] == 16 * MB, "收小到 16 MB：GetInfo 3 应回 16 MB：实 %llu MB", (unsigned long long)(r[1] >> 20));
-            CHECK(PHYS(0x2C, b + 12 * MB, 4 * MB) == 0 && access(flag, F_OK) != 0, "收小处以内映射：成功、不记越界");
-            CHECK(PHYS(0x2D, b + 12 * MB, 4 * MB) == 0 && PHYS(0x2C, b + 18 * MB, 1 * MB) == 0, "越过收小处映射 1 MB：照常成功（内部别名区以内）");
-            CHECK(access(flag, F_OK) == 0, "越过收小处：记下本款（%s）", flag);
-            unlink(flag);
-            // 收小后 SDK 申请地址区失败（gate.c 返回门调 s2a_alias_alloc_failed）：收小着 → 记下本款；没收小 → 不记（同一个记录文件，下局恢复原值）
-            { void s2a_alias_alloc_failed(uint32_t); s2a_mem_test_alias_report(0); s2a_alias_alloc_failed(0x1803);
-              CHECK(access(flag, F_OK) != 0, "没收小时申请地址区失败：不记");
-              s2a_mem_test_alias_report(16 * MB); s2a_alias_alloc_failed(0x1803);
-              CHECK(access(flag, F_OK) == 0, "收小着申请地址区失败：记下本款（%s）", flag); unlink(flag); }
-            // #1441 第四条：游戏模块导入 nn::os::GetRemoteMemoryUsage（带远端内存的新一代 sdk）→ 报给游戏的别名区改回原值（期望按 PAS 手算）；
-            //   ① 收小着、main 导入它 → GetInfo 3 = PAS ② 收小着、导入的是别的名字 / sdk 自己 → 仍 16 MB ③ 没收小 → 不改、回 0
-            { int s2a_alias_import_note(const char *, const char *);
-              s2a_mem_test_alias_report(16 * MB);
-              int o2 = s2a_alias_import_note("main", "_ZN2nn2os16SetThreadNameEPNS0_10ThreadTypeEPKc") + s2a_alias_import_note("sdk", "_ZN2nn2os20GetRemoteMemoryUsageEv");
-              memset(r, 0, sizeof r); r[1] = 3; r[2] = 0xFFFF8001; svc_mem(0x29, r, 0);
-              CHECK(o2 == 0 && r[1] == 16 * MB, "② 导入别的名字 / sdk 自己：不改，GetInfo 3 仍 16 MB：回 %d、实 %llu MB", o2, (unsigned long long)(r[1] >> 20));
-              int o1 = s2a_alias_import_note("main", "_ZN2nn2os20GetRemoteMemoryUsageEv");
-              memset(r, 0, sizeof r); r[1] = 3; r[2] = 0xFFFF8001; svc_mem(0x29, r, 0);
-              CHECK(o1 == 1 && r[1] == PAS, "① 收小着、main 导入 GetRemoteMemoryUsage：改回原值，GetInfo 3 = %llu MB：回 %d、实 %llu MB", (unsigned long long)(PAS >> 20), o1, (unsigned long long)(r[1] >> 20));
-              s2a_mem_test_alias_report(0);
-              int o3 = s2a_alias_import_note("main", "_ZN2nn2os20GetRemoteMemoryUsageEv");
-              CHECK(o3 == 0, "③ 没收小：不改，回 %d", o3); }
-            unsetenv("S2A_ALIAS_FULL"); s2a_mem_test_alias_report(0);
-            CHECK(PHYS(0x2D, b + 18 * MB, 1 * MB) == 0 && PHYS(0x2C, b + 12 * MB, 4 * MB) == 0 && s2a_mem_test_phys() == 9 * MB, "还原：池子回到占满 9 MB（后面的用例要）");
-        }
+        // 报给游戏的别名区 = 内部别名区（12-12 起不另收，layout.c）：GetInfo 3 回 PAS
+        memset(r, 0, sizeof r); r[1] = 3; r[2] = 0xFFFF8001; svc_mem(0x29, r, 0);
+        CHECK(r[0] == 0 && r[1] == PAS, "别名区大小（GetInfo 3）= 内部别名区 %llu MB：实 %llu MB", (unsigned long long)(PAS >> 20), (unsigned long long)(r[1] >> 20));
+        // SDK 申请地址区失败（gate.c 返回门调 s2a_aregion_failed）：只报红、不停局（结果码由 gate.c 原样还给游戏），不再记「下一局恢复原值」
+        { void s2a_aregion_failed(uint32_t); g_if_code = 0; s2a_aregion_failed(0x1803);
+          CHECK(g_if_code == 0, "申请地址区失败 0x1803：只报红、不停局（停局码 %d，期望 0）", g_if_code); }
         // Switch 2 新类型（switchbrew SVC [S2]）：29–32 远端区地址 / 大小 / 用量 / 峰值 = 0（宿主不给远端区），33 页大小 = Horizon 4 KB；子号非 0 回 InvalidCombination
         { uint64_t ok = 1; for (int t = 29; t <= 33; t++) { memset(r, 0, sizeof r); r[1] = t; r[2] = 0xFFFF8001; r[1] = (uint64_t)t; svc_mem(0x29, r, 0); ok &= r[0] == 0 && r[1] == (t == 33 ? 0x1000u : 0); }
           memset(r, 0, sizeof r); r[1] = 29; r[2] = 0xFFFF8001; r[3] = 1; svc_mem(0x29, r, 0);

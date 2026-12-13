@@ -159,6 +159,14 @@ def main():
             ("    t->hot_prog = NULL;", "", "session_clears_hot"),
             ("    memset(t->e, 0, sizeof t->e);", "", "session_clears_buckets"),
             (f"        if (bad) {put_return}", "        (void)bad;", "retired_program_cannot_be_reinserted"),
+            ("                if (p == gone[i]) { t->e[b][w].prog = NULL; dropped++; break; }",
+             "                if (p == gone[i]) { dropped++; break; }", "retirement_drops_bucket_entry"),
+            ("        if (t->hot_prog == gone[i]) t->hot_prog = NULL;", "", "retirement_clears_hot_program"),
+            ("        if (atomic_load_explicit(&g_lib_bad_gen, memory_order_relaxed) - g0 <= LAST_RETIRED) {",
+             "        if (1) {", "retirement_beyond_ring_drops_first"),
+            ("    if (t->lib_bad_gen != bad_gen) last_tab_retired(t, bad_gen);",
+             "    if (t->lib_bad_gen != bad_gen) last_tab_reset(t, session, generation, bad_gen);",
+             "retirement_keeps_other_entries"),
         ]:
             result = run(build(replace(source, old, new)))
             expect_red(result, want)

@@ -109,13 +109,11 @@ static id get_held(NvProg *p) {
 }
 
 static int run(int hybrid) {
-    setenv("DM_NVN_FIRST_SKIP", "0", 1);   // 测的是不能跳的首遇（跳过那条路另有单测）
     if (!hybrid) setenv("DM_PSO_HYBRID", "0", 1);
     char user[] = "/tmp/t_nvn_hybrid_XXXXXX"; int fd = mkstemp(user); REQUIRE(fd >= 0); close(fd); setenv("DM_PSO_USER", user, 1);
     // 映射表放进自己的临时目录：随包归档目录 = 它同级的 pipelines/（pso_archive.h par_open_dir），⑥ 往里放随包基础管线
     char mdir[] = "/tmp/t_nvn_hybrid_map_XXXXXX"; REQUIRE(mkdtemp(mdir)); g_pkg_dir = [@(mdir) stringByAppendingPathComponent:@"pipelines"];
     NSString *map = [@(mdir) stringByAppendingPathComponent:@"shader_map.tsv"]; REQUIRE([@"" writeToFile:map atomically:YES encoding:NSUTF8StringEncoding error:nil]); setenv("DM_NVN_SHMAP", map.UTF8String, 1);
-    setenv("DM_NVN_PSO_FRAME_MS", "0", 1);
     const char *libdir = getenv("T_HYBRID_LIB"); REQUIRE(libdir);   // mk 编好的 aaaaaaaaaaaaaaaa_bp.metallib 所在目录
     mtl_init(); shmap_load();   // 映射表先载（同生产：首个管线之前），随包归档目录跟着它定；它会把库目录设成缺省的，下面再指回 mk 的
     g_msl_dir = @(libdir);   // 没有容器（lib.idx）：lib_from_pack 读 <库目录>/<名>.metallib

@@ -16,7 +16,6 @@ int s2a_patch_widen_rows(const char *m,int d,const s2a_patch_wrow_t **r) { (void
 int s2a_patch_widen_full(int d) { (void)d;return -1; }
 const char *s2a_patch_build(void) { return ""; }
 int s2a_patch_data_overlap(const char *m,uint64_t o,uint64_t n) { (void)m;(void)o;(void)n;return 0; }
-int s2a_alias_import_note(const char *m,const char *n) { (void)m;(void)n;return 0; }   // svc_mem.c 的替身（loader.c 重定位时调，#1441 第四条）：别名区收小与否本测不涉及
 void s2a_patch_count(int k) { (void)k; }
 void s2a_patch_note(const char *f,...) { (void)f; }
 void s2a_host_write_hook(uint64_t a,uint64_t n) { (void)a;(void)n; }

@@ -86,6 +86,7 @@ static int g_pool_rec_flag = -1;    // 整池组回收 nvk_pool_rec：-1 = 后�
 static int g_pool_memo_flag = -1;   // 整池数组组备忘 nvk_pool_memo：-1 = 后端缺省（开），>= 0 = 读成这个值（t_pool_table.c 的备忘用例用；后端每 256 次绑定重读，改完调 nvn_gpu_vk_test_pool_memo_refresh 立即作废缓存）
 #ifdef S2A_RP_DEP_MODE_TEST
 static int rp_dep_requested = -1;
+static int rp_dep_overlap_off;   // rp_dep_mode_test 期间把片元级重叠读成关（见那里的说明）
 #endif
 #ifdef S2A_PASS_OVERLAP_TEST
 static int pass_overlap_requested = -1;
@@ -94,6 +95,10 @@ static int pass_overlap_dflt_seen = -1;
 int nvn_plat_flag(const char *name, int dflt) {
 #ifdef S2A_RP_DEP_MODE_TEST
     if (!strcmp(name, "nvk_rp_dep_narrow") && rp_dep_requested >= 0) return rp_dep_requested;
+    if (!strcmp(name, "nvk_pass_overlap") && rp_dep_overlap_off) return 0;
+#endif
+#ifdef S2A_GPU_DESWIZZLE_TEST
+    if (!strcmp(name, "nvk_desw_min_kb")) return 0;
 #endif
 #ifdef S2A_PASS_OVERLAP_TEST
     if (!strcmp(name, "nvk_pass_overlap")) {
@@ -7567,10 +7572,15 @@ close:
     free(fs_blob);
     CHECK(OK(nvn_gpu_close(5000000000ull, &error)), "rp dep 关闭会话：%s", error.why);
 }
+// 片元级重叠开（缺省，#3065）时通道模板与实际通道一律 dependencyCount = 0（依赖改在通道外按需发显式屏障，屏障的阶段 / 访问仍取自
+//   pass_deps，随会话开时锁定的 rp_dep_narrow），这里按 dependencyCount == 2 数通道就一条都数不到。本用例验的是「会话中途改窄 / 宽
+//   请求不改变通道依赖，模板与实际通道保持兼容」，只在通道自带依赖的形态（重叠关）上有东西可验，所以两个臂都在重叠关下跑。
 static void rp_dep_mode_test(const char *dir) {
+    rp_dep_overlap_off = 1;
     rp_dep_mode_arm(dir, 1);
     rp_dep_mode_arm(dir, 0);
     rp_dep_requested = -1;
+    rp_dep_overlap_off = 0;
 }
 #endif
 
