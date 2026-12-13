@@ -103,6 +103,9 @@ static void bp_cancel_locked(struct bp_pool *p) {
     p->valid = 0;
     if (p->state == BP_COLD || p->state == BP_QUEUED) p->state = BP_SPENT;
     pthread_cond_broadcast(&bp_cv);
+    // 已建好的份要由共用层工作线程（bp_expire）拆：它等的是 pre_cv，不叫醒就要睡到票据过期（60 秒），
+    //   同地址的前台新建在这期间一直等拆完
+    if (p->state == BP_READY) pre_kick();
 }
 
 static void bp_schedule_locked(struct bp_pool *p) {
