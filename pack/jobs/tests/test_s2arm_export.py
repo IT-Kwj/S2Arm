@@ -59,6 +59,18 @@ class S2armExport(unittest.TestCase):
             assert not any(m.pax_headers for m in ms), "不用 pax 头"
             return [m.name for m in ms], {m.name: t.extractfile(m).read() for m in ms}, t
 
+    def test_notes_tell_missing_pipelines(self):
+        """成品里有 Metal 直连库：没有随包管线 → 完成页两句（没带上、影响与办法）；有一份归档 → 不提。没有直连库的款也不提"""
+        self.fixture()
+        self.assertEqual(self.export()["notes"], [], "没有直连库")
+        d = self.pack / "shaders/direct"
+        (d / "b-x").mkdir(parents=True); (d / "b-x/lib.idx").write_bytes(b"i")
+        notes = self.export()["notes"]
+        self.assertEqual(notes[0], "这款没带上随包管线：出包时没编成")
+        self.assertEqual(len(notes), 2); self.assertIn("手机现编", notes[1])
+        (d / "pipelines.ios27").mkdir(); (d / "pipelines.ios27/p1.mtl4archive").write_bytes(b"a")
+        self.assertEqual(self.export()["notes"], [], "带了随包管线")
+
     def test_s2arm_contents(self):
         self.fixture()
         r = self.export()
