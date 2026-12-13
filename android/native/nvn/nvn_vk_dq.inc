@@ -37,10 +37,10 @@
 #define DQ_REAL(f) static PFN_##f r_##f;
 DQ_CMDS(DQ_REAL)   // 命令缓冲之外的那几个入口（提交、呈现、池）直接调符号：它们没有版本 / 扩展的问题，宿主用例对其中几个打了桩
 #define DQ_OP(f) OP_##f,
-enum { OP_WRAP, DQ_CMDS(DQ_OP) OP_FILL, OP_DQ_BEGIN_CMD, OP_DQ_END_CMD, OP_DQ_RESET_POOL, OP_N };   // OP_FILL：暂存填充；后三个：命令缓冲 begin/end 与整池 reset 也交给录制线程
+enum { OP_WRAP, DQ_CMDS(DQ_OP) OP_FILL, OP_DQ_BEGIN_CMD, OP_DQ_END_CMD, OP_DQ_RESET_POOL, OP_DQ_CALL, OP_N };   // OP_FILL：暂存填充；后三个：命令缓冲 begin/end 与整池 reset 也交给录制线程
 // 诊断读数：每类调用经过包装多少次（不管开关开没开）。backend_vulkan_wsi.inc 随「对象读数」每 300 帧打一行。
 #define DQ_NAME(f) #f,
-static const char *const g_dq_names[OP_N] = { "wrap", DQ_CMDS(DQ_NAME) "fill", "begin_command_buffer", "end_command_buffer", "reset_command_pool" };
+static const char *const g_dq_names[OP_N] = { "wrap", DQ_CMDS(DQ_NAME) "fill", "begin_command_buffer", "end_command_buffer", "reset_command_pool", "call" };
 static uint64_t g_dq_cnt[OP_N];
 #define DQ_COUNT(op) do { \
     if (__builtin_expect(atomic_load_explicit(&g_dq_stat, memory_order_relaxed), 0)) \
@@ -413,6 +413,18 @@ static void dq_note_failure(unsigned op, VkResult rr) {
 }
 
 struct dq_failure { int result; unsigned op; };
+// 在录制线程上按队列次序回调 fn(ctx, cb)：排在它前面的录制都已做完。回调里只许用 dq_raw_* 出口和叶子锁（不许取 g_mu /
+// g_submit_mu、不许 vk_dq_drain——回放线程可能正持着它们等队列清空）。回 1 = 已入队；0 = 两级回放没开，调用方自己同步做。
+typedef struct { void (*fn)(void *ctx, VkCommandBuffer cb); void *ctx; } a_dq_call;
+static _Thread_local stage_mark g_dq_rec_stage;   // 录制线程当前的 WD_RECORD 标记：OP_DQ_CALL 回调期间暂离，回调自己报它在做的阶段
+static int vk_dq_call(VkCommandBuffer cb, void (*fn)(void *ctx, VkCommandBuffer cb), void *ctx) {
+    if (!DQ_ON() || !g_dq_ring) return 0;
+    uint8_t *base = dq_rec_begin(OP_DQ_CALL, cb, sizeof(a_dq_call));
+    if (!base) return 0;
+    *(a_dq_call *)base = (a_dq_call){fn, ctx};
+    dq_rec_end(base);
+    return 1;
+}
 static struct dq_failure dq_take_failure(void) {
     pthread_mutex_lock(&g_dq_failure_mu);
     struct dq_failure failure = {__atomic_exchange_n(&g_dq_fatal, VK_SUCCESS, __ATOMIC_RELAXED), g_dq_fatal_op};
@@ -423,7 +435,8 @@ static struct dq_failure dq_take_failure(void) {
 
 static void dq_run(const dq_rec_hdr *h) {
     const uint8_t *p = (const uint8_t *)(h + 1); VkCommandBuffer cb = h->cb;
-    if (g_dq_ndead && cb && h->op != OP_DQ_BEGIN_CMD && dq_cb_dead(cb)) { __atomic_fetch_add(&g_dq_dead_skip, 1, __ATOMIC_RELAXED); return; }
+    // OP_DQ_CALL 不跳：回调自己看 cb 死没死（异步提交要把「开段 / 结束失败」变成段失败，跳过它工作线程就永远等不到结果）
+    if (g_dq_ndead && cb && h->op != OP_DQ_BEGIN_CMD && h->op != OP_DQ_CALL && dq_cb_dead(cb)) { __atomic_fetch_add(&g_dq_dead_skip, 1, __ATOMIC_RELAXED); return; }
     switch (h->op) {
     case OP_vkCmdPipelineBarrier: { const a_barrier *a = (const void *)p; const uint8_t *q = p + sizeof *a;
         const VkMemoryBarrier *m = (const void *)q; q += a->nm * sizeof *m; const VkBufferMemoryBarrier *b = (const void *)q; q += a->nb * sizeof *b; const VkImageMemoryBarrier *im = (const void *)q;
@@ -462,6 +475,13 @@ static void dq_run(const dq_rec_hdr *h) {
         break; }
     case OP_DQ_BEGIN_CMD: { const a_dq_begin *a = (const void *)p; VkCommandBufferBeginInfo bi; memset(&bi, 0, sizeof bi); bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO; bi.flags = a->flags;
         VkResult rr = vkBeginCommandBuffer(a->cb, &bi); if (rr != VK_SUCCESS) { dq_note_failure(h->op, rr); dq_cb_kill(a->cb); } else dq_cb_revive(a->cb); break; }
+    case OP_DQ_CALL: {   // 回调里卡住要按它自己报的阶段算（异步提交报 submit），不能记在外层 record 上
+        const a_dq_call *a = (const void *)p;
+        const stage_mark rec = g_dq_rec_stage;
+        if (rec) { stage_leave(rec); g_dq_rec_stage = 0; }
+        a->fn(a->ctx, cb);
+        if (rec) g_dq_rec_stage = stage_enter(WD_RECORD);
+        break; }
     case OP_DQ_END_CMD: { VkCommandBuffer cb_end; memcpy(&cb_end, p, sizeof cb_end); VkResult rr = vkEndCommandBuffer(cb_end); if (rr != VK_SUCCESS) dq_note_failure(h->op, rr); break; }
     case OP_DQ_RESET_POOL: { const a_dq_pool *a = (const void *)p; VkResult rr = vkResetCommandPool(a->dev, a->pool, a->flags); if (rr != VK_SUCCESS) dq_note_failure(h->op, rr); break; }
     case OP_vkCmdBindDescriptorSets: { const a_sets *a = (const void *)p; const VkDescriptorSet *s = (const void *)(p + sizeof *a);
@@ -559,7 +579,7 @@ static void *dq_recorder_main(void *arg) {
                 if (atomic_load_explicit(&g_dq_stat, memory_order_relaxed)) { const uint64_t t0 = atomic_exchange_explicit(&g_dq_t0, 0, memory_order_relaxed); if (t0) dq_hist_add(g_dq_hw, &g_dq_hw_max, dq_now_ns() - t0); }   // 读数：睡着后第一条记录等了多久
             }
         }
-        stage_mark recording = stage_enter(WD_RECORD);
+        g_dq_rec_stage = stage_enter(WD_RECORD);
         if (__builtin_expect(atomic_load_explicit(&g_dq_hitch_log, memory_order_relaxed), 0)) {
             unsigned nrec_ = 0;
             const int opt_ = atomic_load_explicit(&g_dq_opt, memory_order_relaxed);
@@ -585,7 +605,8 @@ static void *dq_recorder_main(void *arg) {
         } else {
             while (r != pub) { const dq_rec_hdr *h = (const dq_rec_hdr *)(g_dq_ring + r % dq_RING); atomic_store_explicit(&g_dq_cur_op, h->op, memory_order_relaxed); dq_run(h); r += h->size; atomic_store(&g_dq_rd, r); }
         }   // seq_cst (a plain stlr on arm64): the read position is stored, then g_dq_draining is read, against the drainer's "count it, then read the position"
-        stage_leave(recording);
+        stage_leave(g_dq_rec_stage);
+        g_dq_rec_stage = 0;
         if (atomic_load(&g_dq_draining)) { pthread_mutex_lock(&g_dq_mu); pthread_cond_broadcast(&g_dq_dcv); pthread_mutex_unlock(&g_dq_mu); }
     }
 #ifdef __ANDROID__
@@ -990,6 +1011,7 @@ uint64_t nvn_vk_dbg_dq_opcnt(const char *name) {   // 用例读：某一类调�
     return 0;
 }
 // 原始直调出口（零 vk_dq_drain）：供完成线程回收已过 GPU 围栏、绝不在 DQ 环里的段私有资源使用
+static DQ_U VkResult dq_raw_queue_submit(VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence f) { return vkQueueSubmit(q, n, si, f); }
 static DQ_U VkResult dq_raw_reset_cmd_pool(VkDevice d, VkCommandPool p, VkCommandPoolResetFlags f) { return vkResetCommandPool(d, p, f); }
 static DQ_U void dq_raw_destroy_cmd_pool(VkDevice d, VkCommandPool p, const VkAllocationCallbacks *a) { vkDestroyCommandPool(d, p, a); }
 static DQ_U void dq_raw_destroy_desc_pool(VkDevice d, VkDescriptorPool p, const VkAllocationCallbacks *a) { vkDestroyDescriptorPool(d, p, a); }

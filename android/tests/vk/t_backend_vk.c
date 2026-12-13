@@ -12466,6 +12466,9 @@ static void test_land_readback(int fail_invalidate) {
         nvn_gpu_cmd b = begin_cmd();
         nvn_gpu_fill_buf(b, mirror, 0, 128, 0x22222222u);
         CHECK(OK(nvn_gpu_cmd_commit(b, 3, land_done, &b_result, &err)), "land: B submit %s", err.why);
+        // 异步提交（nvk_dq_async_submit 缺省 1）下 B 的 vkQueueSubmit 在录制线程上做；绕过后端直接往队列上提交前先排空，
+        // 既保证原生提交落在 B 之后，也不与录制线程同时操作队列（队列要外部同步）。
+        { extern void nvn_vk_dbg_dq_drain(void); nvn_vk_dbg_dq_drain(); }
         // A 的 CPU 完成线程仍堵在 gate。直接排队一个 Vulkan 栅栏，证明 B 的真实 GPU 工作已经结束。
         VkFence fence = VK_NULL_HANDLE;
         const VkFenceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};

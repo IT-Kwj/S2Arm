@@ -511,6 +511,12 @@ struct vk_segment {
     int embedded;   // cmd owns this record; finish_cmd frees it with cmd
     int internal;   // 后端自己的段（呈现）：不占时间线上的值，完成后只回收
     uint8_t diag_trace;
+    _Atomic int asub;   // 异步提交：ASUB_NONE / PENDING（已排进录制线程）/ OK / FAIL，见 asub_exec
+    int asub_code;      // FAIL 时段的错误码（NVN_GPU_E_*）、驱动结果与原因；录制线程写、工作线程在 asub_wait 之后读
+    int asub_vr;
+    const char *asub_why;
+    uint32_t asub_ncb;  // 异步提交要带的命令缓冲（新图转布局的 init_cb 在前，回放线程已直录完）
+    VkCommandBuffer asub_cbs[2];
     uint64_t wsi_seq;   // 呈现段的序号（>0）：worker 等到它的栅栏后记进 g.wsi_done，取图复用信号量前按它等（见 backend_vulkan_wsi.inc）
     nvn_gpu_rc rc;
     char why[192];
@@ -3391,7 +3397,53 @@ static void fence_pool_drain_locked(struct nvn_gpu_vk *vk) {
     vk->fence_pool_n = 0;
 }
 
+// ---------------------------------------------------------------- 异步提交（debug.s2a.nvk_dq_async_submit，缺省 1）
+// 回放线程切段时不再原地等录制线程把整段录完（vk_dq_drain）再调 vkQueueSubmit：段末 vkEndCommandBuffer 本来就排在录制
+// 队列里，提交也作为一条 OP_DQ_CALL 排在它后面，由录制线程按队列次序调 vkQueueSubmit。段照旧在 g_submit_mu 里按时间线
+// 次序入工作线程队列，只是带着「待提交」标记；工作线程处理到它时先在叶子锁上等录制线程给出结果，再等栅栏。
+// 队列外部同步：异步提交只在持 g_submit_mu 时排入；其他一切队列操作（同步提交、呈现、WaitIdle、探测）都持 g_submit_mu
+// 且经 w_ 包装先 vk_dq_drain，排空后队列里没有待做的提交，所以与录制线程上的 vkQueueSubmit 不会同时发生。
+// 带新图转布局 / 时间戳前置 reset 的段，init_cb 由 submit_cbs 在回放线程上先排空再直录完，提交照样交给录制线程；
+// 只有开着 SYNC 诊断（要在提交处打栅栏追踪）时仍同步提交。
+enum { ASUB_NONE, ASUB_PENDING, ASUB_OK, ASUB_FAIL };
+static pthread_mutex_t g_asub_mu = PTHREAD_MUTEX_INITIALIZER;   // 叶子锁：只护 asub 状态的等待 / 唤醒
+static pthread_cond_t g_asub_cv = PTHREAD_COND_INITIALIZER;
+static int g_asub_on = 1;          // 会话打开时读开关（录制队列已空）
+static uint64_t g_asub_fail;       // 录制线程独占：本会话最早一次异步提交失败的值，此后的段不再提交（同步路径下提交失败后 commit 就拒了）
+static _Atomic uint64_t g_asub_n, g_asub_fail_n;   // 读数：异步提交成功 / 失败段数
+
+uint64_t nvn_vk_dbg_dq_async_submits(void);
+uint64_t nvn_vk_dbg_dq_async_submits(void) { return atomic_load_explicit(&g_asub_n, memory_order_relaxed); }   // 用例读：本会话异步提交成功的段数
+
+static int asub_wait(struct vk_segment *s) {
+    int st = atomic_load_explicit(&s->asub, memory_order_acquire);
+    if (st != ASUB_PENDING) return st;
+    pthread_mutex_lock(&g_asub_mu);
+    while ((st = atomic_load_explicit(&s->asub, memory_order_acquire)) == ASUB_PENDING) pthread_cond_wait(&g_asub_cv, &g_asub_mu);
+    pthread_mutex_unlock(&g_asub_mu);
+    return st;
+}
+
+// 异步提交失败：补做同步路径里提交失败的那套（释放栅栏、段记失败、时间线记最早失败值、镜像上传关门），段随后走失败终止路径。
+static void asub_failed(struct nvn_gpu_vk *vk, struct vk_segment *s) {
+    if (s->asub_vr == VK_ERROR_DEVICE_LOST) device_loss_report(vk, s, LOSS_SUBMIT_UNCERTAIN);
+    fence_release(vk, s->fence, 0);
+    s->fence = VK_NULL_HANDLE;
+    s->submitted = 0;
+    s->executed = 0;
+    s->failed = 1;
+    s->rc = rc(s->asub_code);
+    snprintf(s->why, sizeof s->why, "%s", s->asub_why ? s->asub_why : "异步提交失败");
+    pthread_mutex_lock(&g_mu);
+    if (vk->active_segment == s) vk->active_segment = NULL;
+    mirror_upload_close_locked();
+    if (!vk->failed || s->signal < vk->failed) vk->failed = s->signal;
+    pthread_cond_broadcast(&g_cv);
+    pthread_mutex_unlock(&g_mu);
+}
+
 static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
+    if (atomic_load_explicit(&s->asub, memory_order_acquire) != ASUB_NONE && asub_wait(s) == ASUB_FAIL) asub_failed(vk, s);
     const uint64_t adpf_epoch = s->cmd ? s->cmd->adpf_session : 0;
     const uint64_t adpf_seq = s->cmd ? s->cmd->adpf_seq : 0;
     const int adpf = adpf_epoch && adpf_epoch == s2a_adpf_gpu_session();
@@ -4220,6 +4272,13 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     }
     g.d = dev->device;
     vk_dq_init(g.d);
+    g_asub_on = nvn_plat_flag("nvk_dq_async_submit", 1) != 0;   // 录制队列此刻是空的：没有在途的异步提交
+    g_asub_fail = 0;
+    {
+        char line[96];
+        snprintf(line, sizeof line, "异步提交=%d（debug.s2a.nvk_dq_async_submit）", g_asub_on);
+        nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);
+    }
     // IndirectCount：用设备层按申请版本选好的入口（申请 1.1 → 已启用的 KHR 名；没启用 = NULL，能力关），不按 core 名另取
     r_vkCmdDrawIndirectCount = (PFN_vkCmdDrawIndirectCount)g.dev->draw_indirect_count;
     r_vkCmdDrawIndexedIndirectCount = (PFN_vkCmdDrawIndexedIndirectCount)g.dev->draw_indexed_indirect_count;
@@ -4406,6 +4465,12 @@ static void noatt_dummy_release_all(void);   // 零附件哑附件（定义在 m
 nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     if (!g_open) return rc(NVN_GPU_OK);
     if (g_in_callback) return fail(err, NVN_GPU_E_ORDER, "回调里不许 close");
+    {   // 读数：本会话异步提交的段数（关闭前已由录制线程提交完的；不开诊断也打，收局局读得到）
+        char line[128];
+        snprintf(line, sizeof line, "异步提交：成功 %llu 段、失败 %llu 段（开关=%d）",
+                 (unsigned long long)atomic_exchange(&g_asub_n, 0), (unsigned long long)atomic_exchange(&g_asub_fail_n, 0), g_asub_on);
+        nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);
+    }
     noatt_dummy_release_all();   // 零附件哑附件：放引用，在途的由退休机制等完成再销毁
     pthread_mutex_lock(&g_mu);
     if (g.close_active) {
@@ -14084,6 +14149,52 @@ static uint32_t submit_cbs(struct nvn_gpu_cmd_s *c, VkCommandBuffer cbs[2]) {
 
 // 提交串行化：signal 校验、vkEndCommandBuffer、vkQueueSubmit、入队必须在同一临界区，
 // 否则两个提交线程可能让更大的 signal 先入队，或同时通过 last_signal 检查。
+// 录制线程上（OP_DQ_CALL）：排在它前面的本段录制与 vkEndCommandBuffer 都已做完。只用叶子锁和 dq_raw_* 出口，
+// 不碰 g_mu / g_submit_mu、不 vk_dq_drain（回放线程可能正持着它们等队列清空）。写完状态唤醒工作线程后不再碰 s：
+// 工作线程随即可能把段连同 cmd 一起回收。
+static void asub_exec(void *ctx, VkCommandBuffer cb) {
+    (void)cb;
+    struct vk_segment *s = ctx;
+    VkResult r = VK_SUCCESS;
+    int code = NVN_GPU_E_DEVICE;
+    const char *why = NULL;
+    if (g_asub_fail && s->signal >= g_asub_fail) {
+        r = VK_ERROR_UNKNOWN;
+        code = NVN_GPU_E_FAILED;
+        why = "时间线已失败，本段不提交";
+    } else if (__atomic_load_n(&g_dq_fatal, __ATOMIC_ACQUIRE) != VK_SUCCESS) {
+        const struct dq_failure failure = dq_take_failure();   // 开段 / 结束等在录制线程上失败了（同步路径在 dq_queue_submit 里取）
+        if (failure.result != VK_SUCCESS) {
+            VKLOG("【红】DQ 录制线程执行 %s 失败（VkResult %d），异步提交记段失败", g_dq_names[failure.op], failure.result);
+            r = (VkResult)failure.result;
+            why = "录制线程上开段 / 结束命令缓冲失败";
+        }
+    }
+    if (r == VK_SUCCESS) {
+        VkSubmitInfo si;
+        memset(&si, 0, sizeof si);
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = s->asub_ncb;
+        si.pCommandBuffers = s->asub_cbs;
+        atomic_store(&g.submitting, s);
+        const stage_mark sub = stage_enter(WD_SUBMIT);
+        r = dq_raw_queue_submit(g.queue, 1, &si, s->fence);
+        stage_leave(sub);
+        struct vk_segment *expect = s;
+        atomic_compare_exchange_strong(&g.submitting, &expect, NULL);
+        if (r != VK_SUCCESS) why = "vkQueueSubmit 失败";
+    }
+    if (r != VK_SUCCESS && !g_asub_fail) g_asub_fail = s->signal;   // 录制队列按时间线次序，第一次失败就是最小值
+    atomic_fetch_add_explicit(r == VK_SUCCESS ? &g_asub_n : &g_asub_fail_n, 1, memory_order_relaxed);
+    s->asub_code = code;
+    s->asub_vr = r;
+    s->asub_why = why;
+    pthread_mutex_lock(&g_asub_mu);
+    atomic_store_explicit(&s->asub, r == VK_SUCCESS ? ASUB_OK : ASUB_FAIL, memory_order_release);
+    pthread_cond_broadcast(&g_asub_cv);
+    pthread_mutex_unlock(&g_asub_mu);
+}
+
 static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn done, void *user, nvn_gpu_err *err) {
     struct nvn_gpu_cmd_s *c = ch;
 
@@ -14095,6 +14206,7 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
     s->done = done;
     s->user = user;
     s->cb = c->cb;
+    atomic_store_explicit(&s->asub, ASUB_NONE, memory_order_relaxed);
 
     static int slow_commit = -1;
     if (slow_commit < 0) slow_commit = nvn_plat_flag("nvk_hitch_log", 0) != 0;
@@ -14180,6 +14292,27 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
             si.pCommandBuffers = cbs;
             r = VK_ERROR_OUT_OF_HOST_MEMORY;
             uint64_t t_sub0 = 0, t_sub1 = 0;
+            if (si.commandBufferCount && g_asub_on && !diagnose) {
+                c->gt_commit_ns = now_ns();   // 逐帧 GPU 时间的上限：异步提交更晚，此刻仍是 GPU 开始的下界
+                s->fence = fence;
+                s->submitted = 1;
+                s->executed = 1;
+                s->asub_ncb = si.commandBufferCount;
+                memcpy(s->asub_cbs, cbs, si.commandBufferCount * sizeof cbs[0]);
+                atomic_store_explicit(&s->asub, ASUB_PENDING, memory_order_relaxed);
+                if (vk_dq_call(c->cb, asub_exec, s)) {   // 入队带 release：录制线程看得到上面写的 fence 与状态
+                    publish_signal(signal, 0);
+                    late_depth_publish(c);
+                    if (g.cold_enabled) cold_commit_writes(c);
+                    enqueue_segment(&g, s);   // 此后 cmd 归 worker；worker 先 asub_wait 再等栅栏
+                    pthread_mutex_unlock(&g_submit_mu);
+                    return rc(NVN_GPU_OK);
+                }
+                atomic_store_explicit(&s->asub, ASUB_NONE, memory_order_relaxed);   // 两级回放没开：照旧同步提交
+                s->fence = VK_NULL_HANDLE;
+                s->submitted = 0;
+                s->executed = 0;
+            }
             if (si.commandBufferCount) {
                 atomic_store(&g.submitting, s);
                 c->gt_commit_ns = now_ns();   // 逐帧 GPU 时间：本段在 GPU 上不可能早于此刻开始（gpu_time_take 的上限）
