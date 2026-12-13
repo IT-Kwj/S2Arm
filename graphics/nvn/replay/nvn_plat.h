@@ -71,9 +71,8 @@ int nvn_plat_flag(const char *name, int dflt);
 #define NVK_DRAW_SAME_DEFAULT 0
 #endif
 
-// 首用跳过时正在计遮挡的笔不跳（nvk_fu_occl，rp_draw.c rp_fu_skip_why；同苹果端 fd29da0ed2）的缺省值：鸿蒙、安卓开（12-12 随 #3038）。
-//   开 = 只挡「复位前有报告读」的计数段（rp_exec.c rp_occl_live，共用回放层）；关 = 计数段里一律不跳（rp_occl_want）。开比关多跳的只有没人读的计数段。
-#if defined(__OHOS__) || defined(__ANDROID__)
+// 首用跳过时正在计遮挡的笔不跳（nvk_fu_occl，rp_draw.c rp_fu_skip_why；同苹果端 fd29da0ed2）的缺省值：鸿蒙开，安卓缺省关（没有读数）。
+#if defined(__OHOS__)
 #define NVK_FU_OCCL_DEFAULT 1
 #else
 #define NVK_FU_OCCL_DEFAULT 0
