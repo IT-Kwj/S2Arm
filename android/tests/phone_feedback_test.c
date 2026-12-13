@@ -4,6 +4,7 @@
 #include "phone_axes.h"
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 static int failures;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, #c); failures++; } } while (0)
@@ -197,6 +198,40 @@ static void rumble_levels(void) {
     }
 }
 
+// 眼下谁来震（s2a_pad_rumble_session 与四指菜单那一行共用）：逐个手写期望。参数顺序：接着手柄、手柄震动能震（有马达且开着）、手柄有马达、手机震动开、手机有马达
+static void rumble_outlet(void) {
+    CHECK(s2a_android_rumble_outlet(0, 0, 0, 1, 1) == S2A_ANDROID_RUMBLE_OUT_PHONE);   // 没接手柄：手机马达
+    CHECK(s2a_android_rumble_outlet(0, 0, 0, 0, 1) == S2A_ANDROID_RUMBLE_OUT_NONE);    // 手机震动关
+    CHECK(s2a_android_rumble_outlet(0, 0, 0, 1, 0) == S2A_ANDROID_RUMBLE_OUT_NONE);    // 手机没马达
+    CHECK(s2a_android_rumble_outlet(1, 1, 1, 1, 1) == S2A_ANDROID_RUMBLE_OUT_PAD);     // 能震的手柄：手柄马达
+    CHECK(s2a_android_rumble_outlet(1, 1, 1, 0, 0) == S2A_ANDROID_RUMBLE_OUT_PAD);     // 手机那边关着也不影响手柄
+    CHECK(s2a_android_rumble_outlet(1, 0, 1, 1, 1) == S2A_ANDROID_RUMBLE_OUT_NONE);    // 手柄有马达但手柄震动关：手机不接手、都不震（菜单那一行要灰）
+    CHECK(s2a_android_rumble_outlet(1, 0, 0, 1, 1) == S2A_ANDROID_RUMBLE_OUT_PHONE);   // 手柄没马达：手机马达接手
+    CHECK(s2a_android_rumble_outlet(1, 0, 0, 0, 1) == S2A_ANDROID_RUMBLE_OUT_NONE);    // 手柄没马达、手机震动关
+}
+
+// 换档试震不过 20 ms 节流；游戏自己的震动节流照旧
+static void rumble_preview_step(void) {
+    const uint64_t ms = 1000000;
+    s2a_android_rumble_state s = {0};
+    CHECK(s2a_android_rumble_step(&s, 100, 1000 * ms) == 100);              // 游戏刚发过一次
+    CHECK(s2a_android_rumble_step(&s, 128, 1005 * ms) == -1);               // 游戏 5 ms 后换振幅：节流吞掉（原规矩）
+    CHECK(s2a_android_rumble_step_preview(&s, 128, 1005 * ms) == 128);      // 试震同一时刻：照发
+    CHECK(s.level == 128 && s.issued_ns == 1005 * ms);                      // 租约从试震这次起算
+    CHECK(s2a_android_rumble_step(&s, 90, 1010 * ms) == -1);                // 之后游戏的提交照旧节流
+    CHECK(s2a_android_rumble_step_preview(&s, 128, 1012 * ms) == 128);      // 同一档也照发（玩家点一下就要摸到）
+    CHECK(s2a_android_rumble_step_preview(&s, 0, 1300 * ms) == 0 && s.level == 0);   // 停与原规矩相同
+    CHECK(s2a_android_rumble_step_preview(&s, 0, 1301 * ms) == -1);
+    // 认试震那一对：逐字段相同才算；游戏那一对（哪怕只差一个频率）不算
+    s2a_pad_vibration p[2], g[2];
+    s2a_android_rumble_preview_pair(p);
+    CHECK(p[0].low_amp == 0.5f && p[0].low_hz == 160 && p[1].high_amp == 0.5f && p[1].high_hz == 320);
+    CHECK(s2a_android_rumble_is_preview(p));
+    memcpy(g, p, sizeof g); g[1].high_hz = 321; CHECK(!s2a_android_rumble_is_preview(g));
+    memcpy(g, p, sizeof g); g[0].low_amp = 0.4f; CHECK(!s2a_android_rumble_is_preview(g));
+    memset(g, 0, sizeof g); CHECK(!s2a_android_rumble_is_preview(g));
+}
+
 int main(void) {
     axes();
     level();
@@ -204,6 +239,8 @@ int main(void) {
     pad_axes();
     pad_rumble();
     rumble_levels();
+    rumble_outlet();
+    rumble_preview_step();
     route();
     if (failures) { fprintf(stderr, "phone_feedback_test: %d failed\n", failures); return 1; }
     puts("phone_feedback_test: ok");

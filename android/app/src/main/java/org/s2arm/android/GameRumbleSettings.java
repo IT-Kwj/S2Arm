@@ -18,7 +18,7 @@ import java.io.IOException;
  * <ul>
  * <li>:game 进程起宿主前调 {@link #apply} 一次：把这款存的档位交给原生（NativeBridge.setRumbleLevel）。</li>
  * <li>四指菜单「震动强度：标准」：六档单选（同 iOS 震动菜单，六档全列），选了存下来、当场生效，并按新档试震 0.3 秒（同 iOS s2a_rumble_preview）。
- *     手机马达和手柄马达都震不了（两个震动开关都关、或没马达）时这一行变灰，同 iOS 关了游戏震动时档位变灰。</li>
+ *     眼下没有马达会震（原生 NativeBridge.rumbleOutlet，与游戏震动选出口同一份规则）时这一行变灰，同 iOS 关了游戏震动时档位变灰。</li>
  * </ul>
  */
 final class GameRumbleSettings {

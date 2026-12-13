@@ -1601,11 +1601,11 @@ public class MainActivity extends Activity
             labels.add(getString(on ? R.string.pad_rumble_on : R.string.pad_rumble_off));
             actions.add(() -> feedback.setRumble(!on));
         }
-        if (gameMode) {   // 震动强度（同 iOS 震动菜单的档位，按款存、当场生效、换档试震）：手机马达和手柄马达都震不了时变灰
+        if (gameMode) {   // 震动强度（同 iOS 震动菜单的档位，按款存、当场生效、换档试震）：眼下没有马达会震时变灰
             String titleId = getIntent() != null ? getIntent().getStringExtra(GameActivity.TITLE_EXTRA) : null;
             if (GameRumble.file(getFilesDir(), titleId) != null) {
-                boolean canRumble = (phoneFeedback != null && phoneFeedback.hasVibrator() && phoneFeedback.rumble())
-                    || (padFeedback != null && padFeedback.hasMotor() && padFeedback.rumble());
+                // 谁来震由原生判（与游戏震动选出口同一份规则，含「手柄有马达但手柄震动关着 → 手机马达不接手」），这里不另写一份
+                boolean canRumble = NativeBridge.rumbleOutlet() != 0;
                 labels.add(GameRumbleSettings.item(this, titleId));
                 actions.add(canRumble ? () -> GameRumbleSettings.showInGame(this, titleId) : null);
             }

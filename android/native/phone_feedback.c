@@ -40,6 +40,8 @@ static _Atomic int g_pad_rumble, g_pad_motor, g_pad_frame;
 // 震动强度档位（同 iOS S2ARumbleLevel，0..5，缺省 2「标准」= 倍率 1）：Java 经 NativeBridge.setRumbleLevel 设，反馈线程每次下发前读，
 //   手机马达和手柄马达同一档（同 iOS g_rumble_gain 管全部出口）。存在哪、谁来设由 Java 那一层定
 static _Atomic int g_rumble_level = S2A_ANDROID_RUMBLE_LEVEL_DEFAULT;
+// 试震投进信箱、反馈线程还没取走：取到的这一对就是试震那一对时跳过 20 ms 节流（s2a_android_rumble_step_preview），只此一次
+static _Atomic int g_preview_pending;
 static _Atomic uint64_t g_pad_session = S2A_PAD_SESSION_BASE + 1;   // 手柄马达这一代：换手柄、改设置、退后台换号
 
 // ---------- 六轴 ----------
@@ -260,6 +262,7 @@ static void rumble_apply(const s2a_pad_vibration v[2], int kind) {
     if (kind == S2A_PHONE_RUMBLE_WARM) return;
     uint64_t now = now_ns();
     if (kind == S2A_PHONE_RUMBLE_STOP || !v) {   // 停：两路都停（没在震的那路 step 回 -1，不下发）
+        atomic_store(&g_preview_pending, 0);
         if (s2a_android_rumble_step(&g_rumble, 0, now) == 0) java_vibrate(0);
         if (s2a_android_rumble_step(&g_pad_rumble_state, 0, now) == 0) java_pad_vibrate(0);
         return;
@@ -271,14 +274,17 @@ static void rumble_apply(const s2a_pad_vibration v[2], int kind) {
         g_applied_target = target;
     }
     float gain = s2a_android_rumble_gain(atomic_load(&g_rumble_level));
+    // 试震不过节流；被游戏那一对盖掉了（不是试震那一对）就照游戏的规矩走
+    int preview = atomic_exchange(&g_preview_pending, 0) && s2a_android_rumble_is_preview(v);
+    int (*step)(s2a_android_rumble_state *, int, uint64_t) = preview ? s2a_android_rumble_step_preview : s2a_android_rumble_step;
     if (target) {
-        int send = s2a_android_rumble_step(&g_pad_rumble_state, s2a_android_pad_rumble_key(v, gain), now);
+        int send = step(&g_pad_rumble_state, s2a_android_pad_rumble_key(v, gain), now);
         if (send < 0) return;
         java_pad_vibrate(send);
         static int said; if (send > 0 && !said++) LOGI("手柄震动：首次 左 %d/255、右 %d/255", send >> 8, send & 255);
         return;
     }
-    int send = s2a_android_rumble_step(&g_rumble, s2a_android_rumble_level(v, gain), now);
+    int send = step(&g_rumble, s2a_android_rumble_level(v, gain), now);
     if (send < 0) return;
     java_vibrate(send);
     static int said; if (send > 0 && !said++) LOGI("手机震动：首次 振幅 %d/255", send);
@@ -286,12 +292,19 @@ static void rumble_apply(const s2a_pad_vibration v[2], int kind) {
 
 // 接着能震的手柄（有马达且「手柄震动」开着）就震手柄；没接手柄、或手柄根本没有马达时走手机马达
 // （没马达的手柄给不了反馈，手机这时多半还在手上）；手柄有马达但「手柄震动」关着保持原意不震。
+//   谁来震的规则在 phone_feedback_policy.h s2a_android_rumble_outlet，四指菜单那一行亮不亮（JNI rumbleOutlet）用同一份
+static int rumble_outlet(void) {
+    return s2a_android_rumble_outlet(atomic_load(&g_gamepad), atomic_load(&g_pad_rumble), atomic_load(&g_pad_motor),
+                                     atomic_load(&g_rumble_pref), atomic_load(&g_has_vibrator));
+}
+
 EXPORT uint64_t s2a_pad_rumble_session(void) {
     if (!atomic_load(&g_foreground)) return 0;
-    if (atomic_load(&g_gamepad) && atomic_load(&g_pad_rumble)) return atomic_load(&g_pad_session);
-    if (!atomic_load(&g_rumble_pref) || !atomic_load(&g_has_vibrator)) return S2A_MOTION_ONLY_SESSION;
-    if (!atomic_load(&g_gamepad) || !atomic_load(&g_pad_motor)) return atomic_load(&g_session);
-    return S2A_MOTION_ONLY_SESSION;
+    switch (rumble_outlet()) {
+    case S2A_ANDROID_RUMBLE_OUT_PAD: return atomic_load(&g_pad_session);
+    case S2A_ANDROID_RUMBLE_OUT_PHONE: return atomic_load(&g_session);
+    default: return S2A_MOTION_ONLY_SESSION;
+    }
 }
 
 static int owns(uint64_t session) {
@@ -420,10 +433,19 @@ Java_org_s2arm_android_NativeBridge_previewRumble(JNIEnv *env, jclass bridge) {
     (void)env; (void)bridge;
     uint64_t session = s2a_pad_rumble_session();
     if (!session || session == S2A_MOTION_ONLY_SESSION) return JNI_FALSE;
-    const float a = S2A_ANDROID_RUMBLE_PREVIEW_AMP;
-    const s2a_pad_vibration v[2] = {{a, 160, a, 320}, {a, 160, a, 320}};
+    s2a_pad_vibration v[2];
+    s2a_android_rumble_preview_pair(v);
+    atomic_store(&g_preview_pending, 1);   // 先置标记再投：反馈线程取到这一对时一定看得到标记
     rumble_submit(session, v);
     return JNI_TRUE;
+}
+
+// 四指菜单「震动强度」那一行亮不亮：眼下谁来震（S2A_ANDROID_RUMBLE_OUT_*：0 都不震 / 1 手机马达 / 2 手柄马达），
+//   与 s2a_pad_rumble_session 同一份规则（s2a_android_rumble_outlet），Java 不另写一份
+JNIEXPORT jint JNICALL
+Java_org_s2arm_android_NativeBridge_rumbleOutlet(JNIEnv *env, jclass bridge) {
+    (void)env; (void)bridge;
+    return (jint)rumble_outlet();
 }
 
 JNIEXPORT void JNICALL

@@ -7,9 +7,11 @@
 - 四指菜单六档：勾上现在那一档；选了别的当场交给原生、存下来、试震；选同一档不交不存、照样试震；选「标准」删文件；
   试震：原生说能震才在 0.3 秒后停，说不能震就不排停；
 - 接线：MainActivity 在起局 try 里交档位（紧跟游戏音量那一处，起宿主之前）；四指菜单只在游戏局有「震动强度」这一行，
-  手机马达和手柄马达都震不了时这一行变灰（动作为 null）；NativeBridge 声明的三个 JNI 都在 phone_feedback.c 实现；
+  这一行亮不亮只看原生 NativeBridge.rumbleOutlet()（与游戏震动选出口同一份规则），没有马达会震时变灰（动作为 null），
+  Java 不另写一份规则；NativeBridge 声明的四个 JNI 都在 phone_feedback.c 实现；
   试震走 rumble_submit，不改游戏自己记的左右两路（g_pair）。
-负对照（各自红在点名那一项）：起局不交原生；选同一档也存；菜单行不变灰；试震改走 s2a_pad_set_rumble_pair。
+负对照（各自红在点名那一项）：起局不交原生；选同一档也存；菜单行不变灰；试震改走 s2a_pad_set_rumble_pair；
+  菜单行改回 Java 自己按两个开关判亮暗。
 没跑真机：试震手感、各档差别由维护方在真机上验。倍率与振幅换算见 rumble_level_reference_test.py / phone_feedback_test.c。
 """
 from pathlib import Path
@@ -133,15 +135,17 @@ def wiring(sources):
     body = row.group(1) if row else ''
     if 'GameRumbleSettings.item(this, titleId)' not in body or 'GameRumbleSettings.showInGame(this, titleId)' not in body:
         bad.append('four-finger menu has the rumble strength row, game mode only')
-    if not re.search(r'boolean canRumble = \(phoneFeedback != null && phoneFeedback\.hasVibrator\(\) && phoneFeedback\.rumble\(\)\)\s*\|\| \(padFeedback != null && padFeedback\.hasMotor\(\) && padFeedback\.rumble\(\)\);', body) \
-            or 'actions.add(canRumble ? () -> GameRumbleSettings.showInGame(this, titleId) : null);' not in body:
+    if 'actions.add(canRumble ? () -> GameRumbleSettings.showInGame(this, titleId) : null);' not in body:
         bad.append('row greyed out when no motor can rumble')
+    if 'boolean canRumble = NativeBridge.rumbleOutlet() != 0;' not in body or re.search(r'hasVibrator\(\)|hasMotor\(\)|\.rumble\(\)', body):
+        bad.append('row lit by the native outlet, no second rule in Java')
     bridge = sources[BRIDGE]
-    for decl in ('static native void setRumbleLevel(int level);', 'static native boolean previewRumble();', 'static native void stopRumblePreview();'):
+    for decl in ('static native void setRumbleLevel(int level);', 'static native boolean previewRumble();', 'static native void stopRumblePreview();',
+                 'static native int rumbleOutlet();'):
         if decl not in bridge:
             bad.append('NativeBridge declares ' + decl.split('(')[0].split()[-1])
     fb = sources[FEEDBACK]
-    for name in ('setRumbleLevel', 'previewRumble', 'stopRumblePreview'):
+    for name in ('setRumbleLevel', 'previewRumble', 'stopRumblePreview', 'rumbleOutlet'):
         if 'Java_org_s2arm_android_NativeBridge_' + name + '(' not in fb:
             bad.append('phone_feedback.c implements ' + name)
     pv = fb[fb.find('Java_org_s2arm_android_NativeBridge_previewRumble('):]
@@ -169,27 +173,35 @@ class GameRumbleSettingsTest(unittest.TestCase):
         rc, out = compile_and_run({'GameRumbleSettings.java': broken})
         self.assertNotEqual(rc, 0)
         self.assertIn('never set: native gets standard', out)
-        print('负对照一（起局不交原生）：红在「never set: native gets standard」')
+        print('负对照·预期：负对照一（起局不交原生）：红在「never set: native gets standard」')
         # 二：选同一档也交原生、也存
         broken = settings.replace('                if (which != current) {', '                if (true) {')
         self.assertNotEqual(broken, settings)
         rc, out = compile_and_run({'GameRumbleSettings.java': broken})
         self.assertNotEqual(rc, 0)
         self.assertIn('same level: native untouched', out)
-        print('负对照二（选同一档也交）：红在「same level: native untouched」')
+        print('负对照·预期：负对照二（选同一档也交）：红在「same level: native untouched」')
         sources = {k: read(k) for k in WIRED}
         # 三：菜单行不变灰
         s = dict(sources)
         s[MAIN] = s[MAIN].replace('actions.add(canRumble ? () -> GameRumbleSettings.showInGame(this, titleId) : null);',
                                   'actions.add(() -> GameRumbleSettings.showInGame(this, titleId));')
         self.assertEqual(wiring(s), ['row greyed out when no motor can rumble'])
-        print('负对照三（菜单行不变灰）：红在「row greyed out when no motor can rumble」')
+        print('负对照·预期：负对照三（菜单行不变灰）：红在「row greyed out when no motor can rumble」')
         # 四：试震改走游戏那条提交（会改掉游戏自己记的左右两路）
         s = dict(sources)
         s[FEEDBACK] = s[FEEDBACK].replace('    rumble_submit(session, v);\n    return JNI_TRUE;', '    s2a_pad_set_rumble_pair(session, v);\n    return JNI_TRUE;')
         self.assertNotEqual(s[FEEDBACK], sources[FEEDBACK])
         self.assertEqual(wiring(s), ["preview leaves the game's own pair alone"])
-        print('负对照四（试震改走 s2a_pad_set_rumble_pair）：红在「preview leaves the game\'s own pair alone」')
+        print('负对照·预期：负对照四（试震改走 s2a_pad_set_rumble_pair）：红在「preview leaves the game\'s own pair alone」')
+        # 五：菜单行改回 Java 自己按两个开关判亮暗（手柄有马达但关着时会亮着却不震）
+        s = dict(sources)
+        s[MAIN] = s[MAIN].replace('boolean canRumble = NativeBridge.rumbleOutlet() != 0;',
+                                  'boolean canRumble = (phoneFeedback != null && phoneFeedback.hasVibrator() && phoneFeedback.rumble())\n'
+                                  '                    || (padFeedback != null && padFeedback.hasMotor() && padFeedback.rumble());')
+        self.assertNotEqual(s[MAIN], sources[MAIN])
+        self.assertEqual(wiring(s), ['row lit by the native outlet, no second rule in Java'])
+        print('负对照·预期：负对照五（菜单行 Java 自判亮暗）：红在「row lit by the native outlet, no second rule in Java」')
         print('【负对照结束】')
 
 

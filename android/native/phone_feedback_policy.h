@@ -80,6 +80,40 @@ static inline int s2a_android_rumble_step(s2a_android_rumble_state *s, int level
     s->level = level; s->issued_ns = now_ns;
     return level;
 }
+// 换档试震那一次下发：不过 20 ms 节流（玩家点一下就要摸到，不能因为游戏刚发过一次就被吞），振幅照常下发一段租约；
+//   停（level ≤ 0）与 s2a_android_rumble_step 同一规矩。只给试震用，游戏自己的震动照旧走 s2a_android_rumble_step
+static inline int s2a_android_rumble_step_preview(s2a_android_rumble_state *s, int level, uint64_t now_ns) {
+    if (level <= 0) return s2a_android_rumble_step(s, level, now_ns);
+    s->level = level; s->issued_ns = now_ns;
+    return level;
+}
+
+// 试震那一对（基准 S2A_ANDROID_RUMBLE_PREVIEW_AMP，左右两侧低频 160 Hz / 高频 320 Hz）：previewRumble 投它，反馈线程按它认出试震
+static inline void s2a_android_rumble_preview_pair(s2a_pad_vibration p[2]) {
+    for (int i = 0; i < 2; i++) {
+        p[i].low_amp = S2A_ANDROID_RUMBLE_PREVIEW_AMP; p[i].low_hz = 160;
+        p[i].high_amp = S2A_ANDROID_RUMBLE_PREVIEW_AMP; p[i].high_hz = 320;
+    }
+}
+// 信箱只留最新一对：试震投进去后、反馈线程取走前，游戏又提交了就被游戏那一对盖掉。反馈线程取到的这一对逐字段等于试震那一对才算试震
+static inline int s2a_android_rumble_is_preview(const s2a_pad_vibration v[2]) {
+    s2a_pad_vibration p[2];
+    s2a_android_rumble_preview_pair(p);
+    for (int i = 0; i < 2; i++)
+        if (v[i].low_amp != p[i].low_amp || v[i].low_hz != p[i].low_hz || v[i].high_amp != p[i].high_amp || v[i].high_hz != p[i].high_hz) return 0;
+    return 1;
+}
+
+// 眼下谁来震（s2a_pad_rumble_session 与四指菜单「震动强度」那一行亮不亮共用这一份规则）：
+//   接着能震的手柄（有马达且「手柄震动」开着）→ 手柄马达；没接手柄、或手柄根本没有马达 → 手机马达（要「手机震动」开着且手机有马达）；
+//   手柄有马达但「手柄震动」关着 → 都不震（保持玩家原意，手机马达不接手）
+enum { S2A_ANDROID_RUMBLE_OUT_NONE = 0, S2A_ANDROID_RUMBLE_OUT_PHONE = 1, S2A_ANDROID_RUMBLE_OUT_PAD = 2 };
+static inline int s2a_android_rumble_outlet(int gamepad, int pad_rumble, int pad_motor, int phone_pref, int has_vibrator) {
+    if (gamepad && pad_rumble) return S2A_ANDROID_RUMBLE_OUT_PAD;
+    if (!phone_pref || !has_vibrator) return S2A_ANDROID_RUMBLE_OUT_NONE;
+    if (!gamepad || !pad_motor) return S2A_ANDROID_RUMBLE_OUT_PHONE;
+    return S2A_ANDROID_RUMBLE_OUT_NONE;
+}
 
 // ---------- 外接手柄自己的马达 / 六轴（#528 第 10 项第二块）----------
 // 手柄两路马达（安卓 InputDevice 的 VibratorManager：id 0 = 左 / 强马达、id 1 = 右 / 弱马达，EventHub 的 FF_RUMBLE strong / weak）：

@@ -230,6 +230,8 @@ final class NativeBridge {
     /** 换档试震（同 iOS s2a_rumble_preview）：走游戏震动同一条出口、按当前档位乘；没有能震的出口回 false。0.3 秒后调 {@link #stopRumblePreview}。 */
     static native boolean previewRumble();
     static native void stopRumblePreview();
+    /** 眼下谁来震：0 都不震 / 1 手机马达 / 2 手柄马达（phone_feedback_policy.h S2A_ANDROID_RUMBLE_OUT_*，与游戏震动选出口同一份规则）。四指菜单「震动强度」那一行据此亮暗。 */
+    static native int rumbleOutlet();
     /**
      * Player 1's physical controller (native/phone_feedback.c, PadFeedback): whether its motor rumbles (it has one
      * and controller rumble is on), whether it has a motor at all (the phone motor takes over when it has none),
