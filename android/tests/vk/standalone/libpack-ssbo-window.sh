@@ -6,6 +6,7 @@
 # 料：build/libpack-ssbo-window/stages（宿主出料：S2A_DSH_VK_EMIT_DIR=<仓库>/build/libpack-ssbo-window/stages bash graphics/tools/direct/tests/t_dsh_vk.sh，
 #   要 dotnet，容器里没有，由 android/tests/vk/run.sh 在宿主先出；缺料不静默跳过，红）。单独跑用 run.sh --libpack-ssbo-window
 # 门禁间接：android/tests/vk/run.sh 默认档按 standalone/*.sh 通配逐个跑
+# 模拟档不适用 no_vertex_stores：本夹具测的就是顶点 / 几何段写存储缓冲，设备没有 vertexPipelineStoresAndAtomics 时引擎按设计不画这些笔
 # 撤改负控（各自必须红在「guest bytes」断言，且没有校验层错）：
 #   --negative-mask-double 固化的掩码按 2A 取（错档）；--negative-mask-half 按 A/2 取；--negative-window 回放把窗口起点挪出一个 A（基址跨窗）；
 #   --negative-cs-gate 计算取库把「非对齐」仍当闸（修前口径）：计算档的非对齐基址不再命中库，红在「library hit」。

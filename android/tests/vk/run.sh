@@ -27,6 +27,7 @@
 # （.NET 10 SDK，在 PATH 上）、固定的 NDK 29.0.14206865（设 ANDROID_NDK_HOME，或放在 $ANDROID_HOME/ndk/、~/Android/Sdk/ndk/ 下）、
 # 首次联网还原 NuGet，所以只能在宿主上出（macOS 每次重出，Linux 缺 program.json 才出）；离线容器里跑不了。
 set -euo pipefail
+vk_fixture_na=0      # 本模拟档不适用而没跑的独立夹具数（夹具头写明原因）
 vk_fixture_reds=()   # 默认档独立夹具里红了的（见下面的夹具循环）
 
 repo=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -329,13 +330,17 @@ if [ -z "$mode" ]; then
     #   一处已有的红会把同一棵树上别的红藏住；绿的结论不受影响——中途退出必定是非 0）
     for f in ${vk_fixtures[@]+"${vk_fixtures[@]}"}; do
         t0=$SECONDS
+        # 夹具头上写了「# 模拟档不适用 <档>：<原因>」的，那一档不跑、报出来并单独计数；只认 sim_tiers.sh 传进来的档名，平时全跑
+        if [ -n "${S2A_SIM_TIER:-}" ] && why=$(grep -m1 "^# 模拟档不适用 ${S2A_SIM_TIER}：" "$f"); then
+            echo "夹具不适用：${f##*/}｜${why#\# 模拟档不适用 }"; vk_fixture_na=$((vk_fixture_na + 1)); continue
+        fi
         set +e; bash "$f" | neg_relabel; r=${PIPESTATUS[0]}; set -e
         echo "夹具用时 $((SECONDS - t0))s：${f##*/}"
         [ "$r" = 0 ] || { vk_fixture_reds+=("${f##*/} rc=$r"); echo "【红】独立夹具 ${f##*/} rc=${r}（接着跑后面的夹具，最后汇总）" >&2; }
     done
 fi
 if [ -z "$mode" ] && ! part_main; then   # 只跑独立夹具的那几份到此为止，主套件由 S2A_VK_PART=main 那份跑
-    echo "独立夹具 ${vk_part#*:}：跑了 ${#vk_fixtures[@]} 个，红 ${#vk_fixture_reds[@]} 个"
+    echo "独立夹具 ${vk_part#*:}：跑了 $((${#vk_fixtures[@]} - vk_fixture_na)) 个，红 ${#vk_fixture_reds[@]} 个$([ "$vk_fixture_na" = 0 ] || echo "，不适用 ${vk_fixture_na} 个")"
     if [ ${#vk_fixture_reds[@]} -gt 0 ]; then echo "【红】独立夹具红 ${#vk_fixture_reds[@]} 个：${vk_fixture_reds[*]}" >&2; exit 1; fi
     exit 0
 fi

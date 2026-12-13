@@ -5,6 +5,7 @@
 # 逐帧 GPU 时间（#48 P8）：真后端每段首尾时间戳 → 回放层按帧累计（rp_gpu_time.h）。lavapipe + VVL + SyncVal，DQ=0/1：
 #   on / duration：每段 DEVICE / DURATION > 0、每帧读数 > 0；no-ts（假设备能力：队列 timestampValidBits = 0）/ off（开关 nvk_gpu_time=0）：每段 NONE、每帧 -1；
 #   withdraw（负对照）：开关关着却按 on 验收，必须报红。
+# 模拟档不适用 no_calibrated_timestamps：测的就是校准时间戳；没有校准的路径由本夹具的 uncal 两档自己造
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
 out="${S2A_GPU_TIME_OUT:-$repo/build/vk-gpu-time}"

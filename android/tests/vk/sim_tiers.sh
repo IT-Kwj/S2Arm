@@ -45,7 +45,11 @@ if [ -n "${S2A_SIM_SHARD:-}" ]; then
         for i in "${!want[@]}"; do [ $(((i + 1) % shard_n)) -ne "$shard_k" ] || picked+=("${want[$i]}"); done
         want=(${picked[@]+"${picked[@]}"})
         [ "$shard_k" -eq 0 ] || run_baseline=0
-    else part=fixtures:$shard_k/$shard_n; fi
+    else   # no_depth_clamp 只证「缺必需特性就建不了设备」，main 那片证过；夹具全接上模拟层后在这档只会各自建设备失败，不重复跑
+        part=fixtures:$shard_k/$shard_n; picked=()
+        for t in "${want[@]}"; do [ "$t" = no_depth_clamp ] || picked+=("$t"); done
+        want=(${picked[@]+"${picked[@]}"})
+    fi
     [ -n "$list" ] || echo "分片 ${S2A_SIM_SHARD}：基线$([ "$run_baseline" -eq 1 ] && echo 跑 || echo 不跑)，档 ${want[*]:-（无）}"
 fi
 if [ -n "$list" ]; then
@@ -156,7 +160,7 @@ run_tier() {
     if [ -z "$tier" ]; then
         (cd "$repo" && env "$@" bash android/tests/vk/run.sh) >"$log" 2>&1
     else
-        (cd "$repo" && env S2A_VK_PROFILE_LAYER_DIR="$layer_dir" \
+        (cd "$repo" && env S2A_SIM_TIER="$tier" S2A_VK_PROFILE_LAYER_DIR="$layer_dir" \
             VK_KHRONOS_PROFILES_PROFILE_DIRS="$prof_dir" \
             VK_KHRONOS_PROFILES_PROFILE_NAME="VP_S2A_SIM_$tier" \
             VK_KHRONOS_PROFILES_SIMULATE_CAPABILITIES="$capabilities" \
@@ -185,16 +189,6 @@ check_tier() {
     esac
     run_tier "$tier" "$log" ${ex:+VK_KHRONOS_PROFILES_EXCLUDE_DEVICE_EXTENSIONS="$ex"} || rc=$?
     case "$part/$tier" in
-        fixtures:*/no_depth_clamp)
-            # 独立夹具里只有 xfb 挂模拟层（run_replay_xfb.sh），其余自己把 VK_INSTANCE_LAYERS 设成只有校验层，档对它们不起作用、照基线跑：
-            #   本片有 xfb → 恰好只红 xfb 且有拒绝原因；没有 → 全绿
-            local want_red= got_red
-            if grep -qx xfb <<< "$(cd "$repo" && S2A_VK_PART=$part bash android/tests/vk/run.sh --list)"; then want_red=xfb.sh
-                has "$log" "required feature missing: depthClamp" || red no_depth_clamp "没看到拒绝原因 required feature missing: depthClamp"
-            fi
-            got_red=$(sed -n 's/^【红】独立夹具 \([^ ]*\) rc=.*/\1/p' "$log" | tr '\n' ' '); got_red=${got_red% }
-            [ "$got_red" = "$want_red" ] || red no_depth_clamp "红的独立夹具是「${got_red}」，期望「${want_red}」"
-            [ "$([ "$rc" -eq 0 ] || echo 1)" = "${want_red:+1}" ] || red no_depth_clamp "run.sh 独立夹具 rc=${rc}，与红的夹具「${want_red}」对不上" ;;
         fixtures:*) [ "$rc" -eq 0 ] || red "$tier" "run.sh 独立夹具 rc=${rc}" ;;
         *) check_main "$tier" "$log" "$rc" ;;
     esac
@@ -272,14 +266,14 @@ report() {
     local tier=$1 log=$2 t=$((SECONDS - start)) n p fx=
     read -r n p < <(checks "$log")
     if [[ "$part" == fixtures:* ]]; then
-        fx=$(sed -n 's/^独立夹具 .*：跑了 \([0-9][0-9]*\) 个，红 [0-9][0-9]* 个$/\1/p' "$log")
+        fx=$(sed -n 's/^独立夹具 .*：跑了 \([0-9][0-9]*\) 个，红 [0-9][0-9]* 个.*$/\1/p' "$log")
         [ "${fx:-0}" -gt 0 ] || red "$tier" "一个独立夹具都没跑（日志里没有「跑了 N 个」）"
     else
         # no_depth_clamp 是负对照（设备就建不出来），按规矩 0 项
         [ "$tier" = no_depth_clamp ] || [ "$n" -gt 0 ] || red "$tier" "一项检查都没判（日志里没有「共 N 项检查」）"
     fi
     if [ "$fails" -ne "$before" ]; then show_fail "$log"
-    elif [ -n "$fx" ]; then echo "【绿】${tier}（${t}s，独立夹具 ${fx} 个$([ "$tier" != no_depth_clamp ] || echo '，其中挂模拟层的按预期被拒')）"
+    elif [ -n "$fx" ]; then echo "【绿】${tier}（${t}s，独立夹具 ${fx} 个$(sed -n 's/^独立夹具 .*\(，不适用 [0-9][0-9]* 个\)$/\1/p' "$log")）"
     elif [ "$tier" = no_depth_clamp ]; then   # 负对照：各档输出只进各自日志（run_tier），屏幕上只有这一行按设计「失败」的总结，包进标记
         echo '【负对照开始】'; echo "负对照·预期：${tier} 建设备失败、拒绝原因 required feature missing: depthClamp"; echo '【负对照结束】'
         echo "【绿】${tier}（${t}s，负对照 2 项：建设备失败 + 拒绝原因 depthClamp；设备没建成，没有整套检查）"
