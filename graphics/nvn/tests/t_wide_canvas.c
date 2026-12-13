@@ -5,6 +5,7 @@
 //   ② 宽屏开（2608）：1920 → 2608（视口 / 剪裁 / 裁剪 / 构建器宽 / 两侧都放大的拷贝矩形）；1280 等其他宽不动
 //   ③ 宽屏开且本帧写过视频面：视口 / 剪裁 / 拷贝不放大，上屏裁剪 0,0 1920x1080；视频面存储宽 2608 → 1920，普通面 2608 不还原
 //   ④ 视频面判定读描述自己的 flags / format（RGBA8 普通面不算；VIDEO_DECODE 标志或 R8 / RG8 算）
+//   ⑤ R8 / RG8 小图更新不算视频帧，16:9 整幅才算；⑥ 游戏给定行距、放不下放大宽的线性面还原 1920
 // 反证：上屏裁剪 / 视频帧标记改回只看视频面、不看宽屏开没开（原 PR 写法）→ ① 红
 #include <stdio.h>
 #include "nvn_wide.h"
@@ -61,6 +62,22 @@ int main(void) {
     }
     CHECK(nvn_wide_store_width(ww, &big) == 2608, "③ 普通放大面被还原成 1920");
     CHECK(nvn_wide_mark_video(ww, 1, &rgba) == 1, "③ 本帧已是视频帧，再写普通面被清掉");
+    {   // ⑤ R8 / RG8 小图（字库、遮罩）更新不是视频帧；整幅视频面（含 1088 行补齐、半尺寸色度、720p）仍是
+        static const struct { int fmt, w, h, want; } c[] = {
+            {NVN_FORMAT_R8, 512, 256, 0}, {NVN_FORMAT_R8, 512, 32, 0}, {NVN_FORMAT_R8, 1024, 1024, 0}, {NVN_FORMAT_RG8, 256, 144, 0}, {NVN_FORMAT_R8, 1920, 64, 0},
+            {NVN_FORMAT_R8, 1920, 1088, 1}, {NVN_FORMAT_R8, 1920, 1080, 1}, {NVN_FORMAT_RG8, 960, 544, 1}, {NVN_FORMAT_R8, 1280, 720, 1}};
+        for (unsigned i = 0; i < sizeof c / sizeof *c; i++) {
+            nvn_texdesc t = desc(c[i].fmt, 0, c[i].w); t.height = (uint32_t)c[i].h;
+            CHECK(nvn_wide_mark_video(ww, 0, &t) == c[i].want, "⑤ 格式 %#x %dx%d 视频帧判定不是 %d", c[i].fmt, c[i].w, c[i].h, c[i].want);
+        }
+    }
+    {   // ⑥ 线性面：游戏给的行距 7680 = 1920 x 4 放不下 2608 x 4 = 10432 → 还原；10432 放得下、没给行距、块线性 → 不还原
+        nvn_texdesc t = desc(NVN_FORMAT_RGBA8, NVN_TEXTURE_FLAGS_LINEAR, 2608);
+        CHECK(nvn_wide_store_width(ww, &t) == 2608, "⑥ 没给行距的线性面被还原");
+        t.stride = 7680; CHECK(nvn_wide_store_width(ww, &t) == 1920, "⑥ 行距 7680 的线性面没还原 1920");
+        t.stride = 10432; CHECK(nvn_wide_store_width(ww, &t) == 2608, "⑥ 行距放得下的线性面被还原");
+        t.stride = 7680; t.flags = 0; CHECK(nvn_wide_store_width(ww, &t) == 2608, "⑥ 块线性面按行距被还原");
+    }
     printf("%s t_wide_canvas：%d 项，%d 项没过\n", bad ? "✗" : "✓", n, bad);
     return bad != 0;
 }

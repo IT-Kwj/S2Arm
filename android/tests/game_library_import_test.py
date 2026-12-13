@@ -164,7 +164,7 @@ STUBS = {
  public ScrollView(Context c){} public void addView(View v){} }''',
 'android/app/Activity.java': '''package android.app; import android.content.*; import android.os.Bundle; import android.content.res.Resources; import android.view.View; import java.io.File;
  public class Activity extends Context { public static File testRoot; public static final int RESULT_OK=-1; private Intent intent=new Intent();
- public Activity(){super(testRoot);} public void onCreate(Bundle b){} protected void onResume(){} protected void onPause(){} protected void onNewIntent(Intent i){}
+ public Activity(){super(testRoot);} protected void attachBaseContext(Context base){} public void onCreate(Bundle b){} protected void onResume(){} protected void onPause(){} protected void onNewIntent(Intent i){}
  protected void onActivityResult(int a,int b,Intent i){} protected void onSaveInstanceState(Bundle b){} protected void onDestroy(){} public Intent getIntent(){return intent;} public void setIntent(Intent i){intent=i;}
  public void onBackPressed(){} public Resources getResources(){return new Resources();} public void setContentView(View v){} public void startActivityForResult(Intent i,int n){}
  public final java.util.List<Intent> started=new java.util.ArrayList<>();
@@ -197,7 +197,7 @@ STUBS = {
  save_diagnostics=116, save_diagnostics_done=117, save_diagnostics_failed=118,
  player_err_all_files=130, player_err_all_files_next=131, player_err_in_place=132, player_err_in_place_next=133,
  in_place_game=134, in_place_access_title=135, in_place_access_text=136, in_place_access_open=137, in_place_not_local=138,
- last_session_dismiss=119, quality_high=139, quality_saver=140, quality_note=141,
+ last_session_dismiss=119, quality_high=139, quality_saver=140, quality_note=141, ui_language_restart=9601,
  mods_title=142, mods_for_game=143, mods_no_game=144, mods_import_zip=145, mods_import_folder=146, mods_none=147, mods_item=148, mods_remove=149,
  mods_working=150, mods_imported=151, mods_failed=152, mods_err_not_archive=153, mods_err_too_many=154, mods_err_too_large=155, mods_err_no_romfs=156,
  mods_err_missing=157, mods_err_name_taken=158, mods_note_other_game=159, mods_note_exefs=160, mods_note_empty=161, mods_note=162,
@@ -225,6 +225,11 @@ STUBS = {
  static java.util.List<String> supported(android.content.Context c, String t) throws java.io.IOException, BootContract.BadGame {return java.util.List.of();}
  static String note(android.content.Context c, String t, java.util.List<String> s) {return null;}
  static void show(android.app.Activity a, String t, java.util.List<String> s, Runnable r) {throw new AssertionError("game language unexpectedly opened");} }''',
+# App 界面语言另有 UiLanguageTest / ui_language_settings_test；这里只套原 context、按钮上写一句，点开选择框不该走到
+'org/s2arm/android/UiLanguageSettings.java': '''package org.s2arm.android; final class UiLanguageSettings {
+ static android.content.Context wrap(android.content.Context base) {return base;}
+ static String item(android.content.Context c) {return "language";}
+ static void show(android.app.Activity a, Runnable r) {throw new AssertionError("interface language unexpectedly opened");} }''',
 # 游戏音量另有 GameVolumeTest / game_volume_settings_test；这里面板只读按钮上的字，点开滑条不该走到
 'org/s2arm/android/GameVolumeSettings.java': '''package org.s2arm.android; final class GameVolumeSettings {
  static String item(android.content.Context c, String t) {return "sound";}
@@ -236,6 +241,7 @@ STUBS = {
  static void copyToLaunch(android.content.Context c, android.content.Intent i, String t) {}
  static String caps(android.content.Context c, String t) {return null;}
  static Boolean fullscreenChosen(android.content.Context c, String t) {return null;}
+ static String saved(android.content.Context c, String t) {return null;}
  static void setFullscreen(android.content.Context c, String t, CommunityPatches.Table x, boolean on) {throw new AssertionError("fullscreen unexpectedly toggled");} }''',
 # 手柄钮的列表读系统输入设备表（只在真机上有）；导入用例里不该被点开
 'org/s2arm/android/ControllerList.java': '''package org.s2arm.android; final class ControllerList { static void show(android.app.Activity a) {throw new AssertionError("controller list unexpectedly opened");} }''',

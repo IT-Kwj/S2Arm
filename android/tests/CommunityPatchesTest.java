@@ -241,14 +241,14 @@ public final class CommunityPatchesTest {
         //   关：族编号拿掉 → 运行时这族不加载，起局 S2A_WIDESCREEN=0（原比例加黑边）；别的补丁项不动；满屏关着时拨别的项不把族带回来；
         //   没补丁的款明确开 → 起局 "1"（我方通用满屏）；能力清单强信号判坏 → 显示关、起局不设
         String[] wsW = "wsauto:fam1:w\tmain\t0\tultrawide\tAdaptive\t\tw.pchtxt\t\t1".split("\t", -1), wsN = "wsauto:fam1:n\tmain\t1\tultrawide\tAdaptive\t\tn.pchtxt\t\t1".split("\t", -1);
-        CommunityPatches.Table plain = CommunityPatches.parse(HEAD + "widescreen:a\tmain\t2\tultrawide\tUltrawide\t\ta.pchtxt\t\t0\n");
-        demand(CommunityPatches.fullscreenOn(null, false, t), "⑩b 缺省开：带补丁的款没选过 = 开");
+        CommunityPatches.Table plain = CommunityPatches.parse(HEAD + "gfx:a\tmain\t2\tgraphics\tBloom off\t\ta.pchtxt\t\t0\n");
+        demand(CommunityPatches.fullscreenOn(null, false, t, null), "⑩b 缺省开：带补丁的款没选过 = 开");
         demand(CommunityPatches.familiesOn(t, null) && runtimeOn(null, wsW) && runtimeOn(null, wsN), "⑩b 缺省开：没选过运行时两档都加载");
         eq(CommunityPatches.fullscreenLaunch(null, false, t), null, "⑩b 没选过：起局不设 S2A_WIDESCREEN");
-        demand(!CommunityPatches.fullscreenOn(null, false, plain) && !CommunityPatches.fullscreenOn(null, false, null), "⑩b 没补丁的款没选过 = 关（同 iOS）");
+        demand(!CommunityPatches.fullscreenOn(null, false, plain, null) && !CommunityPatches.fullscreenOn(null, false, null, null), "⑩b 没补丁的款没选过 = 关（同 iOS）");
         String fsOff = CommunityPatches.setFullscreen(t, null, false);
-        eq(fsOff, "widescreen:a", "⑩b 关满屏：只拿掉族编号，别的项照旧（没选过时 widescreen:a 缺省开）");
-        demand(!CommunityPatches.familiesOn(t, fsOff) && !CommunityPatches.fullscreenOn(false, false, t), "⑩b 关了读回关");
+        eq(fsOff, "none", "⑩b 关满屏：族编号和宽屏补丁一起拿掉");
+        demand(!CommunityPatches.familiesOn(t, fsOff) && !CommunityPatches.fullscreenOn(false, false, t, fsOff), "⑩b 关了读回关");
         demand(!runtimeOn(fsOff, wsW) && !runtimeOn(fsOff, wsN), "⑩b 关满屏：运行时这族补丁不加载");
         eq(CommunityPatches.fullscreenLaunch(false, false, t), "0", "⑩b 关满屏：起局 S2A_WIDESCREEN=0");
         eq(CommunityPatches.fullscreenLaunch(false, false, plain), "0", "⑩b 没补丁的款关：起局 S2A_WIDESCREEN=0");
@@ -264,8 +264,26 @@ public final class CommunityPatchesTest {
         eq(CommunityPatches.fullscreenLaunch(true, false, null), "1", "⑩b 没有补丁表的款明确开：走我方通用满屏");
         String strong = "plat\tandroid\nwiden\t0\t# 强信号：宽屏画面坏\n", weak = "plat\tandroid\nwiden\t0\t# 发布缺省关\n";
         demand(CommunityPatches.fullscreenBlocked(strong) && !CommunityPatches.fullscreenBlocked(weak) && !CommunityPatches.fullscreenBlocked(null), "⑩b 改不动只认强信号");
-        demand(!CommunityPatches.fullscreenOn(true, true, plain), "⑩b 改不动：明确开也显示关");
+        demand(!CommunityPatches.fullscreenOn(true, true, plain, null), "⑩b 改不动：明确开也显示关");
         eq(CommunityPatches.fullscreenLaunch(true, true, plain), null, "⑩b 改不动：明确开也不设（不拿 S2A_WIDEN_VERIFIED 盖过清单）");
+
+        // ⑩c 只有普通宽屏补丁、没有自适应族的款（#3151：旧包没选过时补丁缺省开、画面铺满，开关却显示关，拨关也关不掉）。手算：
+        //   没选过 = 开关显示开；关 → 宽屏补丁不加载、画面补丁照旧，读回关；再开 → 宽屏补丁带回、起局不叠我方满屏；
+        //   旧版留下的「关过、补丁没选过」→ 起局按关算；关了满屏又在补丁页单独打开宽屏补丁 → 开关如实显示开
+        CommunityPatches.Table w = CommunityPatches.parse(HEAD + "widescreen:a\tmain\t2\tultrawide\tUltrawide\t\ta.pchtxt\t\t0\ngfx:b\tmain\t3\tgraphics\tBloom off\t\tb.pchtxt\t\t0\n");
+        String[] wA = "widescreen:a\tmain\t2\tultrawide\tUltrawide\t\ta.pchtxt\t\t0".split("\t", -1), wB = "gfx:b\tmain\t3\tgraphics\tBloom off\t\tb.pchtxt\t\t0".split("\t", -1);
+        demand(runtimeOn(null, wA) && CommunityPatches.fullscreenOn(null, false, w, null), "⑩c 没选过：补丁开着，开关显示开");
+        String wOff = CommunityPatches.setFullscreen(w, null, false);
+        eq(wOff, "gfx:b", "⑩c 关满屏：只剩画面补丁");
+        demand(!runtimeOn(wOff, wA) && runtimeOn(wOff, wB) && !CommunityPatches.fullscreenOn(false, false, w, wOff), "⑩c 关满屏：运行时宽屏补丁不加载，读回关");
+        String wOn = CommunityPatches.setFullscreen(w, wOff, true);
+        eq(wOn, "widescreen:a,gfx:b", "⑩c 再开：宽屏补丁带回");
+        eq(CommunityPatches.fullscreenLaunch(true, false, w), null, "⑩c 明确开：补丁铺满，不叠我方满屏");
+        eq(CommunityPatches.launchPatches(w, null, false), "gfx:b", "⑩c 旧版关过、补丁没选过：起局按关满屏算");
+        demand(!CommunityPatches.fullscreenOn(false, false, w, null), "⑩c 旧版关过、补丁没选过：显示关");
+        eq(CommunityPatches.launchPatches(w, null, null), null, "⑩c 什么都没选过：不带，照运行时缺省");
+        eq(CommunityPatches.launchPatches(w, "widescreen:a", false), "widescreen:a", "⑩c 补丁页单独开过：照玩家选的");
+        demand(CommunityPatches.fullscreenOn(false, false, w, "widescreen:a"), "⑩c 补丁页单独开着宽屏补丁：开关如实显示开");
 
         // ⑪ 行尾 \r（Windows 换行的表）照样读：最后一列「缺省开」不带上 \r
         CommunityPatches.Table crlf = CommunityPatches.parse(mk8d.replace("\n", "\r\n"));
