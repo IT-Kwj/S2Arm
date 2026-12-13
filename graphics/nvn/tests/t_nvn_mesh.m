@@ -23,6 +23,31 @@ static unsigned failures, checks;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FAIL setup %s:%d: %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)
 #define VERIFY(c, ...) do { checks++; int ok_ = !!(c); if (!ok_) failures++; printf("%s ", ok_ ? "PASS" : "FAIL"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)
 
+// #3135：使用真实可变集合记录登记与查询。提交线程能当场拿到这把锁即证明调用方未持锁。
+// 只统计本线程的访问，后台升级做几次不影响判据。另用④⑥的实绘列数和首画日志核对行为。
+static pthread_t draw_thread;
+static unsigned draw_checks, draw_unlocked;
+static void check_drawn_lock(void) {
+    if (!pthread_equal(pthread_self(), draw_thread)) return;
+    draw_checks++;
+    if (os_unfair_lock_trylock(&g_pso_mtk_lock)) {
+        os_unfair_lock_unlock(&g_pso_mtk_lock);
+        draw_unlocked++;
+    }
+}
+@interface DrawnAudit : NSMutableSet
+@end
+@implementation DrawnAudit {
+    NSMutableSet *_items;
+}
+- (instancetype)init { if ((self = [super init])) _items = [NSMutableSet set]; return self; }
+- (NSUInteger)count { return _items.count; }
+- (id)member:(id)key { check_drawn_lock(); return [_items member:key]; }
+- (NSEnumerator *)objectEnumerator { return [_items objectEnumerator]; }
+- (void)addObject:(id)key { check_drawn_lock(); [_items addObject:key]; }
+- (void)removeObject:(id)key { [_items removeObject:key]; }
+@end
+
 static NSString *capture(void (^f)(void)) {   // 这一段打到 stderr 的全部行
     char path[] = "/tmp/t_nvn_mesh_XXXXXX"; int fd = mkstemp(path); REQUIRE(fd >= 0);
     fflush(stderr); int saved = dup(2); REQUIRE(saved >= 0); dup2(fd, 2); close(fd);
@@ -123,10 +148,30 @@ int main(void) {
         VERIFY(bound == &gp[1], "③ 任务 + 网格 + 片元（位 0x1a）、没有顶点阶段的程序：bind_stages 回它本身（实得 %p，期望 %p）", (const void *)bound, (const void *)&gp[1]);
 
         // ④
+        draw_thread = pthread_self();
+        os_unfair_lock_lock(&g_pso_mtk_lock);
+        REQUIRE(!g_mtk_drawn.count);
+        // 独立核对两种顺序，集合用对象身份区分管线。下方④⑥仍经真实 Metal 绘制。
+        id base = [NSObject new], opt = [NSObject new];
+        mtk_inherit_drawn_locked(base, opt);
+        int upgrade_first = mtk_mark_drawn_locked(opt);
+        int again = mtk_mark_drawn_locked(opt);
+        g_mtk_drawn = nil;
+        int draw_first = mtk_mark_drawn_locked(base);
+        mtk_inherit_drawn_locked(base, opt);
+        int repeated = mtk_mark_drawn_locked(opt);
+        g_mtk_drawn = [DrawnAudit new];
+        os_unfair_lock_unlock(&g_pso_mtk_lock);
+        VERIFY(upgrade_first && !again && draw_first && !repeated,
+               "③ 先升级再画 / 先画再升级：首画标记 %d,%d / %d,%d（期望 1,0 / 1,0）",
+               upgrade_first, again, draw_first, repeated);
         S.prog = &gp[0]; uint64_t n0 = g_mtk_n; __block int waited = 0;
         p_draw d4 = {.prim = DM_PRIM_MESH_TASKS, .first = 2, .count = 3, .instances = 1};
         o = capture(^{ mesh_draw(&d4, &waited); });
         int cols = frame_columns();
+        VERIFY(draw_checks && !draw_unlocked && [o containsString:@"first drawn"],
+               "④ 等后台完成后登记首画：集合访问 %u 次、未持锁 %u 次，首画日志 %d（期望有访问、0、1）",
+               draw_checks, draw_unlocked, [o containsString:@"first drawn"]);
         // 11-13 0400486024DEC000 开局发白：网格管线没编好时一律跳过，不按 skip_safe 的规则。期望（按规则手写）：这是目标第一次被画（近两帧没画过），这笔不能跳过 →
         //   等后台那条编好（卡死阀封顶）、本笔照画，日志写明原因与「ready」；反证：修前同一处先跳过（waited = 1）、不打这一行
         VERIFY(!waited && [o containsString:@"waited for its background pipeline"] && [o containsString:@"(ready)"] && [o containsString:@"a target not drawn in the last two frames"] && red_lines(o, nil) == 0,
@@ -145,11 +190,17 @@ int main(void) {
         nvn_be_pool_add(pool, sizeof pool);
         pool[0] = 3; pool[1] = 4; pool[4] = 0; pool[5] = 1;   // 种子（GPU 拷贝的源）
         pool[64] = 7; pool[65] = 0; pool[68] = 7; pool[69] = 0;   // 参数位置：CPU 看到的旧值
+        REQUIRE(!dispatch_group_wait(g_mtk_group, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)));
+        draw_checks = draw_unlocked = 0;
+        uint64_t waits_before_hit = g_mtk_waits;
         frame_begin(); S.prog = &gp[0]; uint64_t i0 = g_mtk_ind_n;
         mtl_sub_copy((uint64_t)(uintptr_t)&pool[0], (uint64_t)(uintptr_t)&pool[64], 8);
         p_draw d6 = {.prim = DM_PRIM_MESH_TASKS, .instances = 1, .ind = (uint64_t)(uintptr_t)&pool[64]};
         o = capture(^{ int w; mesh_draw(&d6, &w); });
         cols = frame_columns();
+        VERIFY(draw_checks && !draw_unlocked && g_mtk_waits == waits_before_hit && ![o containsString:@"first drawn"],
+               "⑥ 直接命中不重复登记首画：集合访问 %u 次、未持锁 %u 次，新增等待 %llu 次、首画日志 %d（期望有访问、0、0、0）",
+               draw_checks, draw_unlocked, (unsigned long long)(g_mtk_waits - waits_before_hit), [o containsString:@"first drawn"]);
         VERIFY(cols == 0x70 && g_mtk_ind_n == i0 + 1 && red_lines(o, nil) == 0, "⑥ 间接：GPU 写 {3, 4}（CPU 先见 {7, 0}）→ 列 4、5、6 白（列掩码 %#x，期望 0x70；间接 +%llu；stderr：%s）",
                cols, (unsigned long long)(g_mtk_ind_n - i0), o.UTF8String);
         VERIFY(pool[64] == 3 && pool[65] == 4, "⑥ 参数确实是 GPU 写的：交完后 CPU 读到 {%u, %u}，期望 {3, 4}", pool[64], pool[65]);
