@@ -66,7 +66,7 @@ elif mode.startswith('--negative-canon-'):
         '--negative-canon-clip': ('desc.clip_neg1 = (uint8_t)dcc;', 'desc.clip_neg1 = 0;'),
         '--negative-canon-remap': ('.zremap = !dcc,', '.zremap = 0,'),
         '--negative-canon-nan': ('desc.color.blend_en = 1;', 'desc.color.blend_en = 0;'),
-        '--negative-canon-source': ('if (pairs_fd < 0 && manifest_fd < 0)', 'if (pairs_fd < 0)'),
+        '--negative-canon-source': ('if (pairs_fd < 0 && manifest_fd < 0 && !late_data)', 'if (pairs_fd < 0)'),
         '--negative-canon-recipe-failed': ('!atomic_load(&p->recipe_failed)', '1'),
         '--negative-canon-drop': ('if (!p->dcc && canon_drop_unwritten(&hint))', 'if (p->dcc && canon_drop_unwritten(&hint))'),
     }[mode]

@@ -23,7 +23,7 @@ struct canon_io_node {
 struct canon_io_slot { uint8_t scalar, components, flat; };
 struct canon_io {
     struct canon_io_slot in[CANON_IO_LOCATIONS], out[CANON_IO_LOCATIONS];
-    int position;
+    int position, oom;
 };
 
 static void canon_builtin(struct canon_io_node *n, uint32_t builtin) {
@@ -55,7 +55,7 @@ static int canon_spirv_io(const struct fd_stage *stage, uint32_t model, struct c
     const size_t words = stage->spirv_bytes / 4;
     if (w[0] != 0x07230203u || !bound || bound > (1u << 20)) return 0;
     struct canon_io_node *nodes = calloc(bound, sizeof *nodes);
-    if (!nodes) return 0;
+    if (!nodes) { out->oom = 1; return 0; }
     int entry = 0, ok = 0;
     for (size_t at = 5; at < words;) {
         const uint32_t *q = w + at;
@@ -170,10 +170,13 @@ static int canon_apply_hint(nvn_gpu_pipe_desc *d, const struct canon_recipe_hint
 }
 
 static int canon_make_desc(const struct fd_program *fp, nvn_gpu_pipe_desc *d,
-                           const struct canon_recipe_hint *hint) {
+                           const struct canon_recipe_hint *hint, int *oom) {
     struct canon_io vs = {0}, fs = {0};
-    if (!canon_spirv_io(&fp->stage[0], 0, &vs) || !canon_spirv_io(&fp->stage[1], 4, &fs) || !vs.position)
+    *oom = 0;
+    if (!canon_spirv_io(&fp->stage[0], 0, &vs) || !canon_spirv_io(&fp->stage[1], 4, &fs) || !vs.position) {
+        *oom = vs.oom || fs.oom;
         return 0;
+    }
     static const uint8_t vertex_formats[3][4] = {
         {NVN_FORMAT_R32F, NVN_FORMAT_RG32F, NVN_FORMAT_RGB32F, NVN_FORMAT_RGBA32F},
         {NVN_FORMAT_R32UI, NVN_FORMAT_RG32UI, NVN_FORMAT_RGB32UI, NVN_FORMAT_RGBA32UI},

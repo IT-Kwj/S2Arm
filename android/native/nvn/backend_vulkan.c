@@ -7872,7 +7872,8 @@ static nvn_gpu_rc float_blend_nan_module(const struct nvn_gpu_shader_s *sh, uint
     return rc(NVN_GPU_OK);
 }
 
-static nvn_gpu_rc late_depth_module(struct nvn_gpu_shader_s *sh, int blend, VkShaderModule *out, nvn_gpu_err *err) {
+static nvn_gpu_rc late_depth_module(struct nvn_gpu_shader_s *sh, int blend, int canon,
+                                     VkShaderModule *out, nvn_gpu_err *err) {
     if (!sh || !sh->late_depth_safe || !sh->blend_guard)
         return fail(err, NVN_GPU_E_UNSUPPORTED, "深度替换：片元入口不能保真改写");
     struct nvn_vk_blend_shader *guard = sh->blend_guard;
@@ -7882,14 +7883,20 @@ static nvn_gpu_rc late_depth_module(struct nvn_gpu_shader_s *sh, int blend, VkSh
         struct nvk_nan_spv nan = {0};
         const uint32_t *source = guard->source;
         size_t count = guard->words;
+        int result = 0;
         if (blend) {
-            if (nvk_nan_rewrite(source, count, sh->entry, &nan) > 0 && nan.spec_id == guard->spec_id) {
+            const int rewritten = nvk_nan_rewrite(source, count, sh->entry, &nan);
+            if (rewritten > 0 && nan.spec_id == guard->spec_id) {
                 source = nan.words;
                 count = nan.count;
-            } else source = NULL;
+            } else {
+                // Canon must retry transient failures. Keep the runtime draw fallback unchanged.
+                if (canon && rewritten < 0) result = -1;
+                source = NULL;
+            }
         }
         uint32_t *words = NULL;
-        const int result = source ? nvk_late_depth_rewrite(source, count, sh->entry, &words, &count) : 0;
+        if (source) result = nvk_late_depth_rewrite(source, count, sh->entry, &words, &count);
         if (result <= 0) {
             r = fail(err, result < 0 ? NVN_GPU_E_OOM : NVN_GPU_E_UNSUPPORTED, "深度替换：片元出口改写失败");
         } else {
@@ -8000,7 +8007,7 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
         if (d->samples > 1 || !d->dfmt || !d->ds.dt || d->ds.dw || d->ds.st || d->rast_discard || d->ms.a2c ||
             d->depth_clamp || (d->poly.offset_en & (1u << d->poly.mode)))
             return fail(err, NVN_GPU_E_UNSUPPORTED, "深度替换：管线状态不满足只读单采样");
-        nvn_gpu_rc ready = late_depth_module(fs, guard_slots != 0, &late_fs, err);
+        nvn_gpu_rc ready = late_depth_module(fs, guard_slots != 0, canon != PIPE_RUNTIME, &late_fs, err);
         if (!nvn_gpu_ok(ready)) return ready;
     }
     const VkSpecializationInfo blend_spec = {.mapEntryCount = 1, .pMapEntries = &blend_map,

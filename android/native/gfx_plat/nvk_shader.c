@@ -1552,7 +1552,7 @@ static int lp_fixed_binding(const nvn_gpu_layout_ent *ent, const struct fd_stage
 struct lp_build_options {
     int fixed, c0_bound, fu_reflection, v2;
     nvn_gpu_pipe_desc *canon;
-    int canon_unproven;
+    int canon_unproven, canon_oom;
 };
 
 enum lp_build_route { LP_BUILD_LOCAL, LP_BUILD_FG, LP_BUILD_WARM };
@@ -1587,7 +1587,9 @@ static struct entry *build_graphics(const uint8_t *bytes, size_t len,
         const struct fd_stage *pre = nst >= 3 && fp.stage[2].present ? &fp.stage[2] : &fp.stage[0];
         const struct fd_stage *fs = &fp.stage[1];
         link_ok = nvn_vk_spirv_link_ok(pre->spirv, pre->spirv_bytes, fs->spirv, fs->spirv_bytes, &miss);
+        if (opt && link_ok == NVK_LINK_NOMEM) opt->canon_oom = 1;
         if (!link_ok && stages == 3u) {
+            int pad_oom;
             const uint32_t limit = nvn_vk_max_vertex_output_components ? nvn_vk_max_vertex_output_components() : 0;
             uint32_t *patched;
             size_t patched_bytes;
@@ -1595,8 +1597,11 @@ static struct entry *build_graphics(const uint8_t *bytes, size_t len,
             // stage owns its decoded bytes. The pack mmap and synthesis memo stay immutable.
             if (s2a_spirv_vs_link_pad((const uint32_t *)pre->spirv, pre->spirv_bytes,
                                     (const uint32_t *)fs->spirv, fs->spirv_bytes, miss, limit ? limit : 64u,
-                                    &patched, &patched_bytes)) {
-                if (nvn_vk_spirv_link_ok((const uint8_t *)patched, patched_bytes, fs->spirv, fs->spirv_bytes, NULL)) {
+                                    &patched, &patched_bytes, &pad_oom)) {
+                const int checked = nvn_vk_spirv_link_ok((const uint8_t *)patched, patched_bytes,
+                                                         fs->spirv, fs->spirv_bytes, NULL);
+                if (opt && checked == NVK_LINK_NOMEM) opt->canon_oom = 1;
+                if (checked) {
                     free(fp.stage[0].spirv);
                     fp.stage[0].spirv = (uint8_t *)patched;
                     fp.stage[0].spirv_bytes = patched_bytes;
@@ -1605,9 +1610,12 @@ static struct entry *build_graphics(const uint8_t *bytes, size_t len,
                     free(patched);
                 }
             }
+            if (opt && pad_oom) opt->canon_oom = 1;
         }
     }
-    if (opt && opt->canon && !canon_make_desc(&fp, opt->canon, NULL)) {
+    int canon_oom = 0;
+    if (opt && opt->canon && !canon_make_desc(&fp, opt->canon, NULL, &canon_oom)) {
+        opt->canon_oom |= canon_oom;
         opt->canon_unproven = 1;
         nvn_vk_program_free(&fp);
         e->failed = 1;
