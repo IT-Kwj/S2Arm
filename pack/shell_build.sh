@@ -24,6 +24,8 @@ IN=$(LC_ALL=C awk -F'\t' '$1 == "入" { print $2 }' "$R/pack/stage_inputs/shell.
 source "$R/tools/toolchain.sh" || exit 2
 # Apple TV（11-15）：S2A_APPLE_OS=tvos 出 tvOS 壳（同一套配方：顶层 Makefile 换 SDK / 三元组 / 下限，壳编号带 tvos，pack/shell/manifest.py）
 OS=${S2A_APPLE_OS:-ios}; export S2A_APPLE_OS=$OS
+# 手机出包暂存只进 iOS 壳（12-13 0.8.1：发版出壳起缺省带暂存，暂存是 iphoneos 的 framework，Apple TV 壳不收；壳编号同理不并，pack/shell/manifest.py）
+[ "$OS" = tvos ] && unset S2A_ONPHONE_STAGE
 case $OS in ios) SDKN=iphoneos; SDKK=IPHONEOS_SDK_MAJOR; GX=; ENT=$R/pack/app.entitlements ;; tvos) SDKN=appletvos; SDKK=TVOS_SDK_MAJOR; GX=-tvos; ENT=$R/pack/app_tvos.entitlements ;;
   *) echo "【红】S2A_APPLE_OS 只认 ios / tvos，给的是 $OS"; exit 1 ;; esac
 # 壳编号里记了 SDK 主版本（tools/toolchain.env，审计 P1-124）：实际 SDK 对不上就不出，免得同一个编号对应两种链接 SDK
