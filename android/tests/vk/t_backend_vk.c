@@ -1103,8 +1103,11 @@ static void c1581_cmdpool(void) {
     if (t && c) {
         atomic_store(&g_cmdpool_failed_begin, 0); atomic_store(&g_cmdpool_fail_begin, 1);
         nvn_gpu_rc r = nvn_gpu_cmd_commit(c, 1, on_done, NULL, &e);
+        // 异步提交（nvk_dq_async_submit，缺省 1）下录制线程上的 begin 失败在提交返回之后才知道：commit 照常返回，
+        // 失败从围栏报（段标失败、回调收失败）；同步提交仍在 commit 当场报。两条路都必须报出来、注入只命中一次
+        const int via_fence = OK(r) && !OK(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &e));
         atomic_store(&g_cmdpool_fail_begin, 0);
-        CHECK(!OK(r) && atomic_load(&g_cmdpool_failed_begin) == 1, "C1581 前置 begin 注入应失败：rc=%d 命中=%d", r.code, atomic_load(&g_cmdpool_failed_begin));
+        CHECK((!OK(r) || via_fence) && atomic_load(&g_cmdpool_failed_begin) == 1, "C1581 前置 begin 注入应失败：rc=%d 围栏报=%d 命中=%d", r.code, via_fence, atomic_load(&g_cmdpool_failed_begin));
         nvn_gpu_tex_release(t);
     } else { CHECK(0, "C1581 failure create"); if (c) nvn_gpu_cmd_abort(c); if (t) nvn_gpu_tex_release(t); }
     CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "C1581 failure close: %s", e.why);
