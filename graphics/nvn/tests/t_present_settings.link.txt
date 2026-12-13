@@ -105,6 +105,7 @@ hdr graphics/nvn/gfx/nvn/dmsh_chain.h
 hdr graphics/nvn/gfx/nvn/nvn_mtl.h
 hdr graphics/nvn/gfx/nvn/nvn_present_fit.h
 hdr graphics/nvn/gfx/nvn/par_ident.h
+hdr graphics/nvn/tests/test_window_top.h
 hdr graphics/track/s2a_track.h
 hdr ios/cheats_parse.h
 hdr ios/haptic_retry.h

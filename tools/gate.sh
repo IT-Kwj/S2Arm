@@ -27,6 +27,9 @@
 # 单测结果缓存（只缓存「单测 <名>」步，钩子不缓存）：跑前 tools/test_cache.py key 算键（输入 = 路由覆盖面 ∪ 单测头「# 门禁输入：」+ 工具链指纹），
 #   命中 → 不跑、记绿「（缓存命中）」；没命中照跑，绿了 put、红了不记。缓存目录 ${S2A_RUN_ROOT:-$HOME/.s2arm/run}/s2arm/cache/testres；
 #   本机那份与 gate-host 那份（GATE_PLAN）各用各机器上的缓存。GATE_TEST_CACHE=0 关；算键失败 / 读不到一律当没命中照跑（宁可多跑）
+# 按字符截前 N 个（12-12）：原先 cut -c1-N 在 macOS 的 C 区域设置和 GNU cut（任何区域设置）下都按字节截，汉字多的结论 / 红因行被切在半个字上，
+#   拼上「；全文 …」后坏字节一路进了门禁回执、收件箱、台账；严格按 UTF-8 读的一方整行读坏。perl -CS 显式按 UTF-8 处理，不看区域设置
+cutc() { perl -CS -ne "chomp; print substr(\$_, 0, $1), qq(\n)" 2> /dev/null; }
 set -u
 R=$(git rev-parse --show-toplevel) || exit 1; cd "$R"
 # 环境下限（bash 5 / Python = PYTHON_MINIMUM，tools/env_floor.sh）：错环境跑出的红是假红，不够就不跑
@@ -367,7 +370,7 @@ tok_putall() { local t; for t in ${TKS[@]+"${TKS[@]}"}; do tok_put "$t"; done; T
 term_dump() { local f id n=0 w=0; for id in "$@"; do n=$((n + 1)); done; [ $n -gt 0 ] || return 0
   while [ $w -lt $(( ${GATE_TERM_DUMP_S:-2} * 10 )) ]; do n=0; for id in "$@"; do [ -f "$id.rc" ] || n=$((n + 1)); done; [ $n = 0 ] && break; sleep 0.1; w=$((w + 1)); done
   for id in "$@"; do echo "✗ 门禁被停时仍在跑：$(head -c 200 "$id.started" 2> /dev/null | head -1)"
-    grep -av '^[[:space:]]*$' "$id.log" 2> /dev/null | tail -"${GATE_TERM_DUMP_N:-30}" | cut -c1-240 | sed 's/^/    ┆ /'; done; }
+    grep -av '^[[:space:]]*$' "$id.log" 2> /dev/null | tail -"${GATE_TERM_DUMP_N:-30}" | cutc 240 | sed 's/^/    ┆ /'; done; }
 trap 'RUNI=(); for f in "$L"/*.tp; do [ -f "$f" ] && { RUNI+=("${f%.tp}"); kill -TERM "$(cat "$f")" 2> /dev/null; }; done; [ -n "${TW:-}" ] && kill -TERM "$TW" 2> /dev/null; tok_putall; term_dump ${RUNI[@]+"${RUNI[@]}"}; exit 143' TERM
 HOST=${GATE_HOST:-local}; [ -n "$PLANM" ] && HOST=local; WHY=
 # GATE_HOST=spare-host（10-25 列车提速：远端门禁只有 gate-host 一台，列车门禁 + 各线自检挤一个队）：与 gate-host 同一套远端流程，只是 维护方工具 带 --host spare-host、Spare-host 8 核只开 1 个槽；
@@ -477,13 +480,13 @@ tailwait() { local t0=$SECONDS k p
   # 本机侧跑远端那份的子 shell（RJ）不算拖尾（11-11：73d022d6b 首版把它也收掉，远端被 TERM、每批环境未就绪；tests/gate_remote_partial_test.sh ⑤）
   while k=$(jobs -pr | grep -vx "${RJ:-0}"); [ -n "$k" ]; do
     if [ $((SECONDS - t0)) -ge "${GATE_TAIL_WAIT_S:-120}" ]; then
-      echo "【黄】门禁收尾：步都出结论了，还有 $(grep -c . <<< "$k") 个子进程 ${GATE_TAIL_WAIT_S:-120} 秒不退，收掉：$(for p in $k; do ps -ww -o pid=,command= -p "$p" 2> /dev/null | cut -c1-200; pgrep -P "$p" 2> /dev/null | while read -r c; do ps -ww -o pid=,command= -p "$c" 2> /dev/null | sed 's/^/  └ /' | cut -c1-200; done; done | tr '\n' '；')"
+      echo "【黄】门禁收尾：步都出结论了，还有 $(grep -c . <<< "$k") 个子进程 ${GATE_TAIL_WAIT_S:-120} 秒不退，收掉：$(for p in $k; do ps -ww -o pid=,command= -p "$p" 2> /dev/null | cutc 200; pgrep -P "$p" 2> /dev/null | while read -r c; do ps -ww -o pid=,command= -p "$c" 2> /dev/null | sed 's/^/  └ /' | cutc 200; done; done | tr '\n' '；')"
       for p in $k; do pkill -TERM -P "$p" 2> /dev/null; kill -TERM "$p" 2> /dev/null; done; sleep 2; for p in $k; do pkill -KILL -P "$p" 2> /dev/null; kill -KILL "$p" 2> /dev/null; done; break; fi
     sleep 1; done
   wait 2> /dev/null; }
 tailwait; hbstop
 QWHY=; if [ -n "$NONCE" ] && [ "$(cat "$L/r/done" 2> /dev/null)" != "$NONCE" ]; then
-  QWHY=$(grep -m1 '【红】' "$L/remote.log" 2> /dev/null | sed 's/^.*【红】\(remote：\)\{0,1\}//' | cut -c1-400); QWHY="$RHN 不可用（remote.sh rc=$(cat "$L/remote.rc" 2> /dev/null || echo ?)：${QWHY:-没有远端结果}）"
+  QWHY=$(grep -m1 '【红】' "$L/remote.log" 2> /dev/null | sed 's/^.*【红】\(remote：\)\{0,1\}//' | cutc 400); QWHY="$RHN 不可用（remote.sh rc=$(cat "$L/remote.rc" 2> /dev/null || echo ?)：${QWHY:-没有远端结果}）"
   # 按步认（11-11 维护者：门禁要的是每一步的结论，不是远端主进程正常退出）：远端没写 done，但拉回的结果目录里已有结论的步照用，
   #   只把没结论的步当不可用（退回 / 环境未就绪）；全都有结论 → 整份照用
   PM=(); m=0; for i in ${PI[@]+"${PI[@]}"}; do m=$((m + 1)); [ -f "$L/r/$m.rc" ] || PM+=("$i"); done
@@ -541,7 +544,7 @@ red_pick() {   # red_pick <红取材>：红步一句话结论。判据行优先�
   #   真因「【红】链接清单…」「【红】_s2a_android_guest_host_wait_begin 链接后成了运行期查找」带「┊」前缀没被第二档认出，被误当库检查误判追了一轮）
   local re l
   for re in "$RED_CASE" "$RED_HEAD" '【红】'; do
-    l=$(grep -a -E "$re" "$1" 2> /dev/null | grep -av -E "$RED_ECHO" | head -1 | cut -c1-200); [ -n "$l" ] && { printf '%s\n' "$l"; return 0; }; done; return 0; }
+    l=$(grep -a -E "$re" "$1" 2> /dev/null | grep -av -E "$RED_ECHO" | head -1 | cutc 200); [ -n "$l" ] && { printf '%s\n' "$l"; return 0; }; done; return 0; }
 red_lines() {   # red_lines <红取材>：明细里的判红行，判据行与行首【红】在前、日志里夹带的【红】在后，同一行只列一次
   { grep -a -E "$RED_CASE"'|^  File "[^"]+", line [0-9]+|'"$RED_HEAD" "$1"; grep -a '【红】' "$1" | grep -av -E "$RED_HEAD"; } 2> /dev/null | grep -av -E "$RED_ECHO" | awk '!s[$0]++'; }
 red_full() {   # red_full <步日志>：门禁守护（gate2）设 GATE_RED_FULL=1 → 红步整份日志原样跟在摘要后（每行「    ‖ 」开头），结果库整份留存，
@@ -556,7 +559,8 @@ red_full() {   # red_full <步日志>：门禁守护（gate2）设 GATE_RED_FULL
 show() {   # show <行首> <结果文件（$L 下，不带后缀）> <显示名> <上限>：打一行（红时带细节）；返回 0 绿 / 1 红 / 2 没跑完 / 3 这一步自报环境未就绪（退出 75） / 4 被早停
   local f=$L/$2 rc sec last
   [ -f "$f.rc" ] || { gl_put "$2" "$3" 无 0; if [ -f "$f.started" ]; then echo "${1}🔴 ${3}：没跑完（无退出码：步已起、被强杀（KILL）或门禁先于它退出）"; else echo "${1}🔴 ${3}：没跑完（无退出码：步没起来）"; fi; return 2; }
-  read -r rc sec < "$f.rc"; gl_put "$2" "$3" "$rc" "$sec"; last=$(grep -v '^[[:space:]]*$' "$f.log" | grep -av '^\(待宿主证\|已证宿主项\)	' | tail -1 | cut -c1-200)
+  read -r rc sec < "$f.rc"; gl_put "$2" "$3" "$rc" "$sec"; last=$(grep -v '^[[:space:]]*$' "$f.log" | grep -av '^\(待宿主证\|已证宿主项\)	' | tail -1)
+  # 12-12：结论行原先 cutc 200（按字节），汉字多的「期望 → 真结果」行过半就断，graphics present_residency 的真结果与焦点专项负对照结论全丢、门禁记录里读不到；整行留存
   # 红步的一句话结论优先取第一条失败行（11-15 gate2：python 单测全文末尾是「OK」——那是别的子单测的，红因在中间，回执只写个 OK，属主看不出）
   [ "$rc" != 0 ] && { red_view "$f.log" > "$f.red"; fl=$(red_pick "$f.red"); [ -n "$fl" ] && last=$fl; }
   # 宿主项（10-30 维护者：与「待 Mac 证」对称）：步 / 子项在本宿主做不了的项打「待宿主证<TAB>类别<TAB>项」、在具备的宿主上做过且绿打「已证宿主项<TAB>类别<TAB>项」，
@@ -572,7 +576,7 @@ show() {   # show <行首> <结果文件（$L 下，不带后缀）> <显示名>
   # 75 只摘最后一行时，它前面那句才是原因（11-22：android_vk_test「容器启动失败 rc=125」两次，docker 自己那句报错没进结论、步日志随后清掉，查不到根因）：
   #   连同前面至多 3 行非空输出一起缩进列出
   if [ "$rc" = 75 ]; then echo "${1}🟡 $3 $sec 秒（rc=75，这一步自报环境未就绪）：$last"
-    grep -av '^[[:space:]]*$' "$f.log" 2> /dev/null | tail -4 | sed '$d' | cut -c1-200 | sed "s/^/${1}    /"; return 3; fi
+    grep -av '^[[:space:]]*$' "$f.log" 2> /dev/null | tail -4 | sed '$d' | cutc 200 | sed "s/^/${1}    /"; return 3; fi
   # 跑满本步墙钟上限被杀（rc=124 且用满上限）= 超时未判（11-04 维护者）：多半是机器负载，不当本支红、不进红步清单；
   #   同 75 走「环境未就绪」（没有真红时整份退 75）。列车遇 75 先核干净 main，main 能过而本支超时才算本支的（真卡死照样拦下）。步自己内部 timeout 退 124 仍是红
   # 无进展看门狗判的挂死（步跑在 tools/nostall.py 下，见 job）：与负载无关，记红；墙钟保底 = 本步上限 × GATE_HARD_X，撞保底才是超时未判
@@ -611,11 +615,11 @@ done
 [ $ran = "$N" ] || red=1
 where=; if [ "$HOST" = gate-host ]; then
   if [ -n "$WHY" ]; then where="（GATE_HOST=${RHN}，整份本机跑：${WHY}）"; else where="（${RHN} $nm 步，其中 $ns 步的子项本机另跑；本机 $nl 步$([ $FBN -gt 0 ] && echo "，其中 $FBN 步是 ${RHN} 不可用退回本机补跑")）"; fi
-  [ -f "$L/remote.log" ] && grep -m1 '^remote：rc=' "$L/remote.log" | cut -c1-300 | sed "s/^/${RHN} 执行：/"
+  [ -f "$L/remote.log" ] && grep -m1 '^remote：rc=' "$L/remote.log" | cutc 300 | sed "s/^/${RHN} 执行：/"
 fi
 # 远端同步阶段的黄字（11-09：remote.sh 同步门禁数据时本机缺了离线包等，原先静默跳过，门禁机那份一旧就没人发现）：原样抄进门禁日志，
 #   总结行在「应跑 N 步」后面点一句（列车回执、守望都只读末行，守望还截前 120 字，所以点在前面、写短）
-RWARN=; if [ -f "$L/remote.log" ]; then RW=$(grep '^【黄】remote：' "$L/remote.log" | sort -u | cut -c1-300); [ -n "$RW" ] && { printf '%s\n' "$RW"; RWARN="；⚠ ${RHN} 同步缺 $(grep -c . <<< "$RW") 项（见黄字行）"; }; fi
+RWARN=; if [ -f "$L/remote.log" ]; then RW=$(grep '^【黄】remote：' "$L/remote.log" | sort -u | cutc 300); [ -n "$RW" ] && { printf '%s\n' "$RW"; RWARN="；⚠ ${RHN} 同步缺 $(grep -c . <<< "$RW") 项（见黄字行）"; }; fi
 CCS=; [ -s "$L/ccache.log" ] && CCS="本机 $(s2a_ccache_sum "$L/ccache.log")"; [ -s "$L/r/ccache.log" ] && CCS="${CCS:+${CCS}；}${RHN:-gate-host} $(s2a_ccache_sum "$L/r/ccache.log")"
 [ -n "$CCS" ] && echo "编译缓存（ccache）：$CCS"
 # 红步清单（机读，tab 分隔）：列车据此判假红、只重跑这几步（GATE_RERUN）；末行仍是总结

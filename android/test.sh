@@ -40,6 +40,13 @@ if s2a_javac=$(bash "$android_dir/tools/jdk17.sh" 2> /dev/null) && [ -n "$s2a_ja
 fi
 # The platform gate installs this helper; direct test.sh keeps original streams.
 source "$android_dir/tools/gate_step.sh"
+# 直接运行（不经 android/gate.sh）也一样跑完全部再汇总（12-12：直接跑 test.sh 时一步红就停、后面整套都没跑到，判据一直是空的——
+#   鸿蒙那份第一步诊断包写入器一条红挡住了其后全部单测）。门禁里 gate.sh 已经开过摘要目录，这里不重复开。
+#   收尾顺序：先等并行子步、删输出目录，再由 s2a_gate_finish 列出所有红步并按第一个红的退出码返回。S2A_GATE_STOP_FIRST=1 照旧遇红即停。
+if [ -z "${S2A_GATE_SUMMARY_FILE:-}" ]; then
+    s2a_gate_init
+    trap 'rc=$?; ! type s2a_gate_par_wait > /dev/null 2>&1 || s2a_gate_par_wait; rm -rf "$out"; s2a_gate_finish "$rc"' EXIT
+fi
 # 子项键（GATE_ONLY=<键…> 只跑这些键的步；门禁里每步都要在表里登记，见 android/tools/gate_keys.tsv）
 s2a_gate_keys_init "$android_dir/tools/gate_keys.tsv" || exit 1
 # 子步并行（12-12，gate_step.sh s2a_gate_par_*）：replay 键的子步互不依赖（变异测试各写 build/<名>-mutations 或临时目录，同一脚本两遍排同道），
@@ -412,6 +419,10 @@ s2a_gate_step "$PY" "$android_dir/tests/host_link_test.py"   # 宿主单测链�
 s2a_gate_step "$PY" "$android_dir/tests/shader_key_fields_test.py"   # 着色器合并键用到装载参数的每个字段
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --fill-facts
+s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --graphics-epoch
+s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --graphics-epoch-mutants
+s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --graphics-canon
+s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --graphics-canon-mutants
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --binding-index
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --withdraw
 # 事实复用放宽（#2166）：高槽直连事实不拆程序 / 请求开关依赖来源可复用；尾部事实判据、掩码越界、请求来源白名单、高槽句柄拦截、
@@ -820,6 +831,7 @@ s2a_gate_step "$PY" "$android_dir/tests/direct_library_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/shader_pack_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/direct_qa_compare_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/mutex_timedlock_test.py"   # macOS 无 pthread_mutex_timedlock：可移植实现的超时 / 获锁 / 不空转
+s2a_gate_step bash "$android_dir/tests/mono_wait_test.sh"   # 等待按单调钟：墙钟前跳不提前醒（带负对照）+ 生产代码不按墙钟算截止时刻
 s2a_gate_step "$PY" "$android_dir/tests/vulkan_modules_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/filecopy_test.py"
 

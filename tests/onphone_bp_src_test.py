@@ -97,6 +97,7 @@ static partial class Metal {
     static byte[] LibOf(Dictionary<string, byte[]> e) => e != null && e.TryGetValue("lib", out var l) ? l : null;
     static Dictionary<string, byte[]> GetLib(string key) => Store.Get(key);   // 引用键（Build.cs RefKey）本测不出现
     internal static readonly ConcurrentDictionary<string, string> IosKeys = new();
+    internal static readonly System.Runtime.CompilerServices.ConditionalWeakTable<byte[], string> LibKeyOf = new();   // iOS 库字节 → 仓键（Build.cs Metal.LibKeyOf，修复 2 只存仓用）：本测只记不读
     static volatile bool DFailed; static string DFailWhy;
     static long CcTicks, StTicks;   // 编译 / 入仓计时（Build.cs Metal.CcTicks / StTicks，分段读数用）：本测不读
     static bool FixedLanes;   // 手机编译路数控制器（MetalBackend.cs）：本测是 Mac 出库路径，恒关

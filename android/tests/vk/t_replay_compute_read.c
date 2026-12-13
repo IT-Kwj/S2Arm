@@ -30,6 +30,13 @@ static int disable_compute_access;
 static int dq_mode;
 int nvn_plat_flag(const char *n,int d){
  if(!strcmp(n,"nvk_cgr"))return !disable_compute_access;
+ // 关跟踪负控走通道自带依赖（片元级重叠关）：重叠开时后端在每次派发后的首个通道补一道与 dep[0] 等价的显式屏障
+ //   （backend_vulkan_pass_overlap.inc open_att_emit_in_dep，源含计算着色器写、目标片元各阶段），片元阶段的读本就被它罩住，
+ //   校验层看到的是显式屏障、认得出覆盖，关掉回放核心的发布也报不出 RAW，负控就成了空跑。通道自带依赖（a1d3ab798 之前唯一的形态）
+ //   校验层不按它给非附件访问记覆盖，才验得出回放核心那道按范围的发布是不是真在起作用。正控（enabled）照用缺省（重叠开）。
+//   代价（写明）：生产路径是重叠开，那条路上回放核心的发布不再被负控覆盖，生产的片元读靠的是 #3065 补的那道显式屏障。
+ //   以后谁把那道屏障收窄成不罩回放计算写（open_att_emit_in_dep），就必须把这里的负控搬回重叠开（删掉下面这行）。
+ if(!strcmp(n,"nvk_pass_overlap")&&disable_compute_access)return 0;
  if(!strcmp(n,"nvk_dq")){const char *e=getenv("S2A_COMPUTE_READ_DQ");REQUIRE(!e||!strcmp(e,"0")||!strcmp(e,"1"));dq_mode=e?atoi(e):d;return dq_mode;}
  return d;
 }

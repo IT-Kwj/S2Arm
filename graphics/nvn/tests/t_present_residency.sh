@@ -5,6 +5,8 @@
 # 缺生产 Widen 或本树默认库已过期时退出 2（未完成 / 红），不跳过测试。准备命令见 README_present_residency.md。
 # PRESENT_SHADER_VALIDATION=1 可另跑着色器验证；缺省关闭，避免掩盖驻留缺页反例。
 set -euo pipefail
+# 上屏类测试不抢前台（12-12）：生产前端不激活本 App，焦点事件在测试进程内投递（graphics/nvn/tests/test_window_top.h）；手调时可设 0 退回旧行为
+export S2A_FRONT_NO_ACTIVATE=${S2A_FRONT_NO_ACTIVATE:-1}
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 cd "$root"
 source "$root/tools/toolchain.sh"

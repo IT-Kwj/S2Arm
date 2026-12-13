@@ -12,6 +12,7 @@
 // 录进同一个命令缓冲。命令缓冲的开始 / 结束 / 分配、队列提交、呈现先等录制线程把队列里的调用全做完（vk_dq_drain）：命令池要外部同步，
 // 一次提交必须带着它之前录的全部内容。参数拷不了的调用（带不认识的 pNext 链）等队列清空后直接调。
 // 生产者不止一条线程（回放线程、呈现线程），每条记录在自旋锁里写。
+#include "../../../runtime/include/s2a_mono_wait.h"
 #include <errno.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -240,8 +241,8 @@ static void vk_dq_drain(void) {
     if (atomic_load_explicit(&g_dq_rd, memory_order_acquire) >= w) goto done;
     pthread_mutex_lock(&g_dq_mu); atomic_fetch_add(&g_dq_draining, 1);
     while (atomic_load_explicit(&g_dq_rd, memory_order_acquire) < w) { pthread_cond_signal(&g_dq_cv);
-        struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += 1;
-        if (pthread_cond_timedwait(&g_dq_dcv, &g_dq_mu, &dl)) { uint64_t rd = atomic_load(&g_dq_rd); static _Atomic int n; unsigned cur = atomic_load_explicit(&g_dq_cur_op, memory_order_relaxed);
+        struct timespec dl; clock_gettime(CLOCK_MONOTONIC, &dl); dl.tv_sec += 1;
+        if (s2a_cond_wait_mono(&g_dq_dcv, &g_dq_mu, &dl)) { uint64_t rd = atomic_load(&g_dq_rd); static _Atomic int n; unsigned cur = atomic_load_explicit(&g_dq_cur_op, memory_order_relaxed);
             if (atomic_fetch_add_explicit(&n, 1, memory_order_relaxed) < 20) VKLOG("[RED] two-stage replay: a drain waits over 1 s: written %llu, published %llu, read %llu; the recorder is at op %u (%s)",
                 (unsigned long long)w, (unsigned long long)atomic_load(&g_dq_pub), (unsigned long long)rd, cur, cur < OP_N ? g_dq_names[cur] : "?"); } }
     atomic_fetch_sub(&g_dq_draining, 1); pthread_mutex_unlock(&g_dq_mu);

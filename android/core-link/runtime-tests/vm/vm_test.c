@@ -16,6 +16,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <stdarg.h>
 #include <time.h>
@@ -153,6 +154,17 @@ int __real_fallocate(int, int, off_t, off_t);
 static int fallocate_calls;
 static int backing_test_fd = -1;
 static int fail_backing_stat;
+static const char *disk_dir;
+static int disk_low, disk_fail;
+const char *s2a_android_gpu_driver_files_dir(void) { return disk_dir; }
+int __real_fstatvfs(int, struct statvfs *);
+int __wrap_fstatvfs(int fd, struct statvfs *fs) {
+    if (!disk_dir) return __real_fstatvfs(fd, fs);
+    memset(fs, 0, sizeof *fs);
+    fs->f_frsize = 4096;
+    fs->f_bavail = (24ull << 18) - disk_low;
+    return 0;
+}
 int __real_fstat(int, struct stat *);
 int __wrap_fstat(int fd, struct stat *st) {
     if (fail_backing_stat) { errno = EIO; return -1; }
@@ -164,6 +176,7 @@ int __wrap_fallocate(int fd, int mode, off_t offset, off_t len) {
     assert(plat_backing_sequence() & 1);
     backing_test_fd = fd;
     fallocate_calls++;
+    if (disk_fail && fallocate_calls == 1) { errno = EOPNOTSUPP; return -1; }
     return __real_fallocate(fd, mode, offset, len);
 }
 // 合成安全点不能冒充真实thread owner安装，prepared/ready必须仍拒绝。
@@ -883,8 +896,55 @@ static void stack_touch(uint64_t address,uint64_t size,int write) {
     touch_count++;
 }
 static void incompatible_write(uint64_t a,uint64_t n) { (void)a; (void)n; }
+// 每个模式独立进程：只模拟可用空间与首次打洞失败，映射、别名和页回收走真内核。
+static int disk_case(const char *mode) {
+    char dir[] = "/tmp/s2a-vm-XXXXXX";
+    disk_dir = mkdtemp(dir);
+    assert(disk_dir);
+    int root = open(dir, O_RDONLY | O_DIRECTORY);
+    assert(root >= 0);
+    int enabled = strcmp(mode, "disk-off") != 0;
+    disk_low = !strcmp(mode, "disk-low");
+    disk_fail = !strcmp(mode, "disk-fail");
+    const char *marker = "guest-disk.enabled";
+    if (enabled) {
+        int fd = openat(root, marker, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        assert(fd >= 0);
+        close(fd);
+    }
+    size_t pg = plat_page_size();
+    assert(plat_backing_open(4*pg) == 0);
+    char path[80], target[512];
+    snprintf(path, sizeof path, "/proc/self/fd/%d", backing_test_fd);
+    ssize_t n = readlink(path, target, sizeof target - 1);
+    assert(n > 0);
+    target[n] = 0;
+    if (enabled) assert(unlinkat(root, marker, 0) == 0);
+    close(root);
+    assert(rmdir(dir) == 0);  // 仍映射时也不能有命名临时文件
+    if (!strcmp(mode, "disk-on")) {
+        BACKING_CHECK(strstr(target, dir) == target, "expected private unnamed backing, got %s", target);
+        struct stat st;
+        assert(!fstat(backing_test_fd, &st) && !st.st_nlink && !(st.st_mode & 077));
+    } else {
+        assert(strstr(target, "memfd:s2a-guest"));
+    }
+    assert(fallocate_calls == 1 + disk_fail);
+    unsigned char *a = mmap(NULL, pg*2, PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    assert(a != MAP_FAILED);
+    for (int i = 0; i < 2; ++i)
+        assert(!plat_backing_map(a+i*pg, pg, PLAT_PROT_READ|PLAT_PROT_WRITE, pg));
+    a[7] = 123;
+    assert(a[pg+7] == 123);
+    int deferred = -1;
+    assert(!plat_backing_punch(pg, pg, &deferred) && !deferred);
+    assert(!a[7] && !a[pg+7]);
+    assert(!munmap(a, 2*pg));
+    return 0;
+}
 int main(int argc,char **argv) {
     assert(argc==2); const char *mode=argv[1];
+    if (!strncmp(mode,"disk-",5)) return disk_case(mode);
     if (!strcmp(mode,"backing-api")) return backing_api();
     if (!strcmp(mode,"backing-api-16k")) { fake_page16=1; return backing_api(); }
     if (!strcmp(mode,"npdm-ounce")) return case_npdm_ounce();   // 只读 NPDM，不碰 VM / 跟踪，排在它们的准备之前

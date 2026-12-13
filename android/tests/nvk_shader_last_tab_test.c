@@ -77,9 +77,36 @@ static void retire_table(void) {
     test_last_retire(&invalid);
     CHECK(test_last_bad_gen() == before + 1, "retire_advances_generation");
     CHECK(!find_at(41, 1, 1) && !find_at(41, 1, 1), "retirement_clears_hot_program");
-    CHECK(!find_at(42, 1, 1), "retirement_clears_bucket_entries");
+    CHECK(find_at(42, 1, 1) == &other, "retirement_keeps_other_entries");
     put_at(41, 1, 1, &invalid);
     CHECK(!find_at(41, 1, 1), "retired_program_cannot_be_reinserted");
+    nvk_shader_last_test_drop();
+}
+
+// 定点清：退役的程序不在表头（热前哨指着别的）时，也要从桶里摘掉；同桶其他路留着
+static void retire_bucket_entry(void) {
+    static struct rp_prog gone, same_bucket, hot;
+    put_at(5u << 12, 1, 1, &gone);
+    put_at(6u << 12, 1, 1, &same_bucket);   // 同一桶（键低 12 位相同）
+    put_at(77, 1, 1, &hot);                 // 热前哨指向 hot
+    test_last_retire(&gone);
+    CHECK(!find_at(5u << 12, 1, 1), "retirement_drops_bucket_entry");
+    CHECK(find_at(6u << 12, 1, 1) == &same_bucket, "retirement_keeps_same_bucket_way");
+    CHECK(find_at(77, 1, 1) == &hot, "retirement_keeps_hot_of_other_program");
+    nvk_shader_last_test_drop();
+}
+
+// 落后超过一环（65 次退役，第 1 个的格子已被第 65 个覆盖）：认不全是谁，整表清
+static void retire_beyond_ring(void) {
+    static struct rp_prog first, keep, more[64];
+    put_at(90, 1, 1, &first);
+    put_at(91, 1, 1, &keep);
+    test_last_retire(&first);
+    for (unsigned i = 0; i < 64; i++) test_last_retire(&more[i]);
+    CHECK(!find_at(90, 1, 1), "retirement_beyond_ring_drops_first");
+    CHECK(!find_at(91, 1, 1), "retirement_beyond_ring_clears_table");
+    put_at(91, 1, 1, &keep);
+    CHECK(find_at(91, 1, 1) == &keep, "table_usable_after_full_clear");
     nvk_shader_last_test_drop();
 }
 
@@ -167,6 +194,8 @@ int main(int argc, char **argv) {
     if (argc != 2 || strcmp(argv[1], "--baseline")) {
         bucket_and_tags();
         retire_table();
+        retire_bucket_entry();
+        retire_beyond_ring();
         concurrent_put();
         actual_resolve(0);
         actual_resolve(1);
