@@ -4709,6 +4709,8 @@
   "这次没带上 {0} 的随包管线：出包时没编成": "Esta vez no se incluyeron los pipelines precompilados para {0}: no se pudieron compilar durante esta exportación",
   "这款没带上随包管线：电脑上的 Xcode 认不出要装的设备的 GPU，请把 Xcode 更新到最新版": "No se incluyeron los pipelines precompilados: el Xcode de este ordenador no reconoce la GPU del dispositivo de destino. Actualiza Xcode a la última versión",
   "这款没带上随包管线：导出时没选要装的设备，这台电脑也没连过 iPhone / iPad": "No se incluyeron los pipelines precompilados: no se eligió ningún dispositivo de destino para esta exportación y este ordenador nunca se ha conectado a un iPhone o iPad",
+  "这款的着色器没能在出包时预编：游戏自己运行起来才生成": "Los shaders de este juego no se pudieron precompilar al exportar: el juego los genera en ejecución",
+  "不用做什么，游戏照常能玩。第一次进游戏、第一次到新场景时会边玩边编，会卡一下；编过的会记住，之后就顺了。": "No hay que hacer nada; el juego funciona con normalidad. En el primer inicio y al llegar por primera vez a una escena nueva se compilan mientras juegas, con un breve tirón; lo compilado se guarda y después va fluido.",
   "这款没带上随包管线：出包时没编成": "No se incluyeron los pipelines precompilados: no se pudieron compilar durante esta exportación",
   "随包管线按常见机型出了：{0}；你的设备不在其中的话，首次遇到的画面会现编": "Los pipelines precompilados se generaron para los dispositivos más comunes: {0}. Si tu dispositivo no está entre ellos, las escenas vistas por primera vez se compilan en el dispositivo",
   "随包管线按常见机型出": "Pipelines precompilados para dispositivos comunes",
