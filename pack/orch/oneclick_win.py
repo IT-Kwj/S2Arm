@@ -25,6 +25,7 @@
 """
 import os as _pw_os, sys as _pw_sys; _pw_sys.path.append(_pw_os.path.join(_pw_os.path.dirname(_pw_os.path.abspath(__file__)), '..', '..', 'tools')); from pool_workers import cores  # noqa: E402  核数 / 进程池路数唯一来源（tools/pool_workers.py，#1332）
 import argparse, glob, importlib.util, json, ntpath, os, re, shutil, stat, subprocess, sys, tempfile, time
+from contextlib import contextmanager
 from pathlib import Path
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 from pack.orch import shortroot   # noqa: E402
@@ -309,6 +310,7 @@ def env_items(target, shell):
 
 class Run:
     def __init__(self, out, events=None):
+        self.scratch = None
         self.out = Path(out); self.out.mkdir(parents=True, exist_ok=True)
         self.timing = open(self.out / 'timing.tsv', 'a', encoding='utf-8', newline='\n')
         self.evf = open(events, 'w', encoding='utf-8', newline='\n') if events else None; self.k = 0
@@ -546,14 +548,51 @@ def glslc_gate(run, x):
     os.environ['DM_GLSLC_HOST'] = str(gamedec_must(run, '用游戏自带的着色器编译器（GLSLC）离线编着色器'))
 
 
+ANDROID_WORK, ANDROID_OWNER = '.android-roots-', '.owner'   # 本单临时根的名字前缀；里面记「进程号 起始时刻」
+
+
+def sweep_android_work(out):
+    """清掉强杀 / 断电留下的本单临时根（一份就是一整个游戏的镜像加产物根，占着盘下一单可能写不下）。
+    只按记录判死：记着的进程不在了（同号的新进程起始时刻不同）才删；没有记录的不碰，启动器开局按一天没动过清（pack/jobs/library.py sweep_private_tmp）。
+    还有残留子进程开着里面的文件时删不掉，说一句、下次再清，不挡这一单"""
+    from pack.orch import roots
+    for old in Path(out).glob(ANDROID_WORK + '*'):
+        if roots.is_link(old) or not old.is_dir(): continue
+        pid, _, start = roots.read(old / ANDROID_OWNER).partition(' ')
+        if not pid.isdecimal() or not start or roots.process_start(int(pid)) == start: continue
+        try: roots.remove_owned(old)
+        except OSError as e: print(f'【黄】上次出包中断留下的临时目录没删干净（下次再清）{old}：{e}', file=sys.stderr)
+
+
+@contextmanager
+def android_workspace(run, x):
+    # #3138：有些读取方按版本路径直接打开 romfs.std。只在本单临时根间交接播种副本，
+    # 解包缓存不动；取消、失败、重试均不复用临时根。目录形态、其他卷与平台照旧。
+    if WIN: sweep_android_work(run.out)
+    if WIN and os.environ.get('S2A_EXFAT_HANDOFF') != '0' and (x / 'romfs.std').is_file() and not (x / 'romfs').is_dir():
+        from pack.orch import roots
+        if roots.exfat(run.out) and not os.environ.get('S2A_ROOT_CUR'):
+            # 收尾删不掉（杀毒软件 / 索引程序开着刚写完的文件）不算这一单失败，也不盖住真正的错误：留下的下次按记录清
+            with tempfile.TemporaryDirectory(dir=run.out, prefix=ANDROID_WORK, ignore_cleanup_errors=True) as tmp:
+                roots.text(Path(tmp) / ANDROID_OWNER, f'{os.getpid()} {roots.process_start(os.getpid())}\n')
+                run.scratch = Path(tmp).resolve()
+                try:
+                    yield
+                finally:
+                    run.scratch = None
+            return
+    yield
+
+
 def stages(run, game, x, src_dir, own=False):
-    roots = run.out / 'roots'
+    roots = run.scratch or run.out / 'roots'
     # S2A_SEED_AOC=1：同 Mac 一键出包（pack/oneclick/oneclick.sh 私有产物根）——解包目录里的追加内容播进产物根。Switch 2 导出（ns2_dump）的 DLC 只在解包目录里、
     #   没有原件 NSP 给 aoc 阶段解，不播就整份丢（11-05 Windows 出包机金刚：导出 DLC 1 个 7270 文件 958 MB，产物根 / 资源包里都没有，直连库并集 15150 对 Mac 包 21036）
     # 轻阶段里的追加内容解包（pack/orch/stages.py _nxu）用本单选定的同一份 nx_unpack：原先它自己去 <S2A_RUN_ROOT>/s2arm/bin 找、找不到又只肯 --no-restore 现编，
     #   而本单解包步编在 run.out/bin（11-09 Windows 出包机 GRID 两单：nx_unpack 源码改了、身份变了，解包步现编成功、轻阶段退 75「离线还原资产未就绪」）。
     #   选一次（预编件 → 已编的 → 现编），显式交下去，两处不再各认各的目录
     env = dict(os.environ, PYTHONUTF8='1', S2A_GAME_SRC=str(src_dir), S2A_SEED_AOC='1', S2A_NX_UNPACK=str(nx_unpack(run)))
+    if run.scratch: env.update(S2A_ANDROID_SCRATCH=str(roots), S2A_ROOTS_NO_BOOT='1')
     span = step_span(run, 1)
     run.step('播种', lambda: run.sh([PY, '-X', 'utf8', '-m', 'pack.orch.refresh', game, '--roots', str(roots), '--from-extract', str(x), *(['--move-romfs'] if own else []), '--stages', '', *span], 'seed.log', env=env))
     # RomFS 索引阶段按合同 --no-restore 编（不在阶段里悄悄下载）：新检出的代码树（Windows 出包机道按提交新建，11-05 海贼无双4 联调退 75）先在这里还原一次；
@@ -908,7 +947,7 @@ def junction(dst, src):
 
 def product(run, cur, dlib, w=None):
     """工作根 = 现行版本各项联接（不拷、不改不可变版本）+ shaders/direct → 直连库输出；dlib=None 不联直连库（出包重叠的早期包）。w 缺省 <输出>/pkg/product（多程序合集的序号 n 组在 product/programs/<n>）"""
-    w = w or run.out / 'pkg' / 'product'
+    w = w or (run.scratch or run.out / 'pkg') / 'product'
     if w.exists(): subprocess.run(['cmd', '/c', 'rmdir', '/s', '/q', str(w)], check=True) if WIN else shutil.rmtree(w)
     w.mkdir(parents=True)
     for e in os.listdir(cur):
@@ -919,8 +958,13 @@ def product(run, cur, dlib, w=None):
             # RomFS 镜像（几到几十 GB、不可变）：克隆 / 硬链接，不实拷（12-10 Linux 一款写满盘）。用到才导入 pack.orch.roots：它要 graphics/ 下的 romfs_list，
             #   本模块还被 pack/jobs/winenv.py 拿来取 Metal 工具路径（metal_exe 等），Windows 原生单测的源只同步 pack / tools 等几个目录（12-11 合入后步红）
             from pack.orch import roots as orch_roots
+            if run.scratch:
+                store = orch_roots.Roots(run.scratch, scratch=run.scratch)
+                if store.handoff(cur, w): continue
             orch_roots.copy_file(os.path.realpath(s), w / e, link_ok=True)   # RomFS 镜像（几到几十 GB、不可变）：克隆 / 硬链接，不实拷（12-10 Linux 一款写满盘）
         else: shutil.copy2(s, w / e)
+    if run.scratch and not (w / 'romfs.std').is_file():   # 前面某个阶段中止时镜像没能放回现行版本（roots.Transaction.abort）：报出来，不出缺 RomFS 的包
+        raise Fail('本单临时根里没有 RomFS 镜像（前面的阶段中止时没放回来），重新出包即可')
     (w / 'shaders').mkdir()
     if dlib: junction(w / 'shaders' / 'direct', dlib)
     return w
@@ -1038,9 +1082,10 @@ def step_span(run, units):
 
 def refresh_stage(run, game, name):
     """单跑一个产物根阶段（pack.orch.refresh --stages <名>）→ 跑完的现行根"""
-    roots = run.out / 'roots'
+    roots = run.scratch or run.out / 'roots'
     span = step_span(run, 1)
-    run.step(f'安卓 {name}', lambda: run.sh([PY, '-X', 'utf8', '-m', 'pack.orch.refresh', game, '--roots', str(roots), '--stages', name, *span], f'{name}.log'))
+    env = dict(os.environ, S2A_ANDROID_SCRATCH=str(roots), S2A_ROOTS_NO_BOOT='1') if run.scratch else None
+    run.step(f'安卓 {name}', lambda: run.sh([PY, '-X', 'utf8', '-m', 'pack.orch.refresh', game, '--roots', str(roots), '--stages', name, *span], f'{name}.log', env=env))
     from pack.orch import current
     return Path(os.path.realpath(current.read(roots, game)))
 
@@ -1076,7 +1121,8 @@ def android_chain(run, game, cur, jobs, tid):
 def android(run, cur):
     """--target android：同 Mac 一键出包的安卓段（pack/oneclick/oneclick.sh）——package.py 出改写模块 + IMG 形态资源包（S2A_ANDROID_ENGINE：
     启动器随发版带的 Binaries/Android/engine，取其 identity.json；Windows 上不跑 Gradle），启动器作业层再打成 .s2arm + .img。→ (程序目录, 资源包)"""
-    run.step('安卓出包', lambda: run.sh([PY, '-X', 'utf8', str(R / 'pack/targets/android/package.py'), '--root', str(cur), '--out', str(run.out)], 'android.log'))
+    env = dict(os.environ, S2A_ANDROID_SCRATCH=str(run.scratch)) if run.scratch else None
+    run.step('安卓出包', lambda: run.sh([PY, '-X', 'utf8', str(R / 'pack/targets/android/package.py'), '--root', str(cur), '--out', str(run.out)], 'android.log', env=env))
     try:
         delivery = json.loads((run.out / 'android.log').read_text(encoding='utf-8').strip().splitlines()[-1])
         program, res = Path(delivery['program']), Path(delivery['pack'])
@@ -1236,14 +1282,16 @@ def main(argv=None):
         if a.patches: community_patches(run, x, tid, a.target)
         game = 't' + tid.lower()
         run.span = [0, refresh_units(a.target)]
-        cur = stages(run, game, x, src_dir, own=not a.from_extract)   # 本单自己解的包（下次解包整目录重建）：播种整目录搬 RomFS；--from-extract 是别人的目录，照旧克隆
         if a.target == 'android':   # 同 Mac 一键出包：抽取 + 直连库 → 工作根（shaders/direct → 库）→ package.py
-            cur, dlib = android_chain(run, game, cur, a.jobs, tid)
-            w = run.step('组工作根', lambda: product(run, cur, dlib))
-            program, res = android(run, w)
-            run.say(f'🟢 {tid} 安卓程序 → {program} + 资源包 {res}；合计 {time.time() - t0:.0f} 秒')
-            run.ev('result', ok=True, program=str(program), pack=str(res), aoc_missing=aoc_missing(cur), elapsed=int(time.time() - t0))
-            return 0
+            with android_workspace(run, x):
+                cur = stages(run, game, x, src_dir, own=not a.from_extract)
+                cur, dlib = android_chain(run, game, cur, a.jobs, tid)
+                w = run.step('组工作根', lambda: product(run, cur, dlib))
+                program, res = android(run, w)
+                run.say(f'🟢 {tid} 安卓程序 → {program} + 资源包 {res}；合计 {time.time() - t0:.0f} 秒')
+                run.ev('result', ok=True, program=str(program), pack=str(res), aoc_missing=aoc_missing(cur), elapsed=int(time.time() - t0))
+                return 0
+        cur = stages(run, game, x, src_dir, own=not a.from_extract)   # 本单自己解的包（下次解包整目录重建）：播种整目录搬 RomFS；--from-extract 是别人的目录，照旧克隆
         early = Early(run, a, cur, game).start() if a.install and a.target == 'ios' else None
         dlib = direct(run, cur, a.target, a.jobs, tid)
         if (WIN or LINUX) and a.target in ('ios', 'mac'): cpso(run, dlib, a.jobs, tid, 'ios' if a.target == 'ios' else 'macos')
