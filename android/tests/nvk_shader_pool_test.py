@@ -1025,12 +1025,12 @@ void main() {{
              'different result is not merged'),
             ('alias-c1-ignored', 's2a_sha256_update(&h, len4, 4); s2a_sha256_update(&h, k->c1[st], k->c1_len[st]);',
              '(void)len4;', 1, 'different c1 is not merged'),
-            ('alias-fact-registration-omitted', 'if (reusable && ae->fact_ok) fact_cache_keep_mask(&id, fact_base, ae->fact_mask, &ae->prog);',
+            ('alias-fact-registration-omitted', 'if (reusable && ae->fact_ok) fact_cache_keep_mask(&id, fact_base, ae->fact_mask, &ae->fact_probes, shape_ok, &ae->prog);',
              '(void)ae->fact_mask;', 1, 'reuses the program (no live compile'),
             # 预热线程建的那份也要算事实掩码：撤掉后，合并命中它的前台身份登记不上事实复用（真机现编 3 → 198 次的另一半）
             # 事实复用（#1187）：身份不同、编译器读到的事实相同 → 复用同一程序，不再编
-            ('fact-reuse-disabled', 'if (reusable && (*out = fact_cache_find(&id, fact_base))',
-             'if (0 && reusable && (*out = fact_cache_find(&id, fact_base))', 1, 'unqueried combined texture reuses compiled program'),
+            ('fact-reuse-disabled', 'if (reusable && (*out = fact_cache_find(&id, fact_base, shape_ok))',
+             'if (0 && reusable && (*out = fact_cache_find(&id, fact_base, shape_ok))', 1, 'unqueried combined texture reuses compiled program'),
             # 高槽（c2 字 72–86）事实、签名与图像优先：撤掉任一处，对应断言必须变红
             ('high-facts-withdraw', 'for (int slot = 0; slot < 8; slot++) {\n            long id = handles[slot]',
              'for (int slot = 0; slot < 0; slot++) {\n            long id = handles[slot]', 1, 'high-slot texture fact'),
@@ -1044,7 +1044,7 @@ void main() {{
             ('inactive-ubo-withdraw', 'for (int st = 0; st < nst; st++) if (stages & (1u << st)) { uint32_t m = 0;',
              'for (int st = 0; st < 6; st++) { uint32_t m = 0;', 1,
              'inactive stage UBO keeps graphics identity'),
-            ('alias-bg-fact-mask-omitted', 'if (!compute && e && !e->failed && !(rec->stage_mask & 0x18u) && alias_on()) e->fact_ok = (uint8_t)fact_cache_mask(bytes, len, &e->prog, e->fact_mask);',
+            ('alias-bg-fact-mask-omitted', 'if (!compute && e && !e->failed && !(rec->stage_mask & 0x18u)) e->fact_ok = (uint8_t)fact_cache_mask(bytes, len, &e->prog, e->fact_mask, &e->fact_probes);',
              '(void)0;', 1, 'alias fact-bg[on] s2: identity differing only in an unread texture fact reuses the program'),
             # 开关关闭态（--alias-off 另起进程）：开关读了不用，关闭态下 B 就会被合并，「B 读自己的文件」必须变红
             ('alias-flag-ignored', 'if (v < 0) v = nvn_plat_flag("nvk_alias", 1) ? 1 : 0; return v;',
@@ -1130,13 +1130,33 @@ void main() {{
              '} else if (fact_wide() && !strncmp(text, "request:", 8)) {',
              wide + 'another request:* source keeps the exact identity path'),
             # 问过高槽句柄（没有这条事实）的程序不进复用
-            ('high-handle-guard-removed', 'header', 'fact_args_high_handle(text)) return 0;', 'fact_args_high_handle(text) && 0) return 0;',
+            ('high-handle-guard-removed', 'header', 'fact_args_high_handle(text)) pos_ok = 0;', 'fact_args_high_handle(text) && 0) pos_ok = 0;',
              wide + 'a handle-72 query is never answered from another identity (unbound'),
+            # 探查键（12-12）：键里不放查过位置上的事实 / 解析时丢掉分离表（cbuf 2）的查询记录 → 查过的位置换贴图也被复用，必红
+            ('probe-key-drops-fact', 'header', 'tex[selected.texture_count++] = *t; break;', 'break;',
+             'fact probe: a probed separate-table word stays in the key'),
+            ('probe-record-dropped', 'header', 'if (npb < g_fact_probe_hard && fact_grow((void **)&t_fp_pb, &t_fp_pb_cap, npb + 1, sizeof *t_fp_pb)) t_fp_pb[npb++] =', 'if (cb == 2 && handle == 90) {} else if (npb < g_fact_probe_hard && fact_grow((void **)&t_fp_pb, &t_fp_pb_cap, npb + 1, sizeof *t_fp_pb)) t_fp_pb[npb++] =',
+             'fact probe: a probed separate-table word stays in the key'),
+            ('bypass-source-accepted', 'header', 'strcmp(text, "first-version-four-sets") && strcmp(text, "first-version-no-transform-feedback")) {',
+             'strcmp(text, "first-version-four-sets") && strcmp(text, "first-version-no-transform-feedback") && strncmp(text, "texture-buffer-lengths:", 23)) {',
+             'fact probe: a non-probe fact source keeps the exact identity path'),
+            # 超硬顶：不计数 → 读数断言必红；硬顶不生效（用编译期常量）→ 超顶程序被复用，必红
+            ('probe-hard-uncounted', 'header', 'const unsigned long long k = atomic_fetch_add_explicit(&g_n_probe_hard, 1, memory_order_relaxed);',
+             'const unsigned long long k = 99;', 'fact probe hard cap: the tally counts the over-cap program'),
+            ('probe-hard-ignored', 'header', 'if (npb < g_fact_probe_hard && fact_grow(', 'if (npb < FACT_PROBE_HARD && fact_grow(',
+             'fact probe hard cap: an over-cap program is not reused'),
+            # v2 内容契约被整份拒收（12-12 前的行为）→ 带探查记录的 v2 程序不复用，必红；位置掩码收 v2 → 无探查的 v2 被复用，必红
+            ('probe-v2-rejected', 'header', '(strcmp(text, "s2a-direct-program-content-v1") && strcmp(text, "s2a-direct-program-content-v2"))',
+             'strcmp(text, "s2a-direct-program-content-v1")', 'fact probe v2: a v2 program with probes reuses for an unprobed word'),
+            ('pos-accepts-v2', 'header', '    if (contract_v2) {', '    if (0 && contract_v2) {',
+             'fact probe v2: a v2 program without probes keeps the exact identity path'),
+            ('probe-miss-dropped', 'header', 'if (npb < g_fact_probe_hard && fact_grow((void **)&t_fp_pb, &t_fp_pb_cap, npb + 1, sizeof *t_fp_pb)) t_fp_pb[npb++] =', 'if (cb == 2 && handle == 94) {} else if (npb < g_fact_probe_hard && fact_grow((void **)&t_fp_pb, &t_fp_pb_cap, npb + 1, sizeof *t_fp_pb)) t_fp_pb[npb++] =',
+             'fact probe: a probed-absent word that appears forces a recompile'),
             # 计数与读数
             ('fact-counter-not-counted', 'source', 'atomic_fetch_add_explicit(&g_n_fact, 1, memory_order_relaxed);', '(void)0;',
              wide + 'tally counts the 4 new identities served by reuse'),
-            ('fact-tally-not-printed', 'source', 'if (used + 1 < bn) snprintf(b + used, bn - used, "、事实复用 命中 %llu、',
-             'if (0) snprintf(b + used, bn - used, "、事实复用 命中 %llu、', wide + 'tally counts the 4 new identities served by reuse'),
+            ('fact-tally-not-printed', 'source', 'if (used + 1 < bn) snprintf(b + used, bn - used, "、事实复用 命中 %llu（预热登记 %llu；探查键 收 %llu / 超硬顶 %llu / 没覆盖 %llu，每程序探查 最大 %u / P99 %u）、',
+             'if (0) snprintf(b + used, bn - used, "、事实复用 命中 %llu（预热登记 %llu；探查键 收 %llu / 超硬顶 %llu / 没覆盖 %llu，每程序探查 最大 %u / P99 %u）、', wide + 'tally counts the 4 new identities served by reuse'),
             # 开关：读了不用（开关关闭态另起进程跑），以及头文件里每处放宽各自不看开关
             ('flag-ignored', 'source', 'if (v < 0) v = nvn_plat_flag("nvk_fact_wide", NVK_FACT_WIDE_DEFAULT) ? 1 : 0; return v;',
              'if (v < 0) { (void)nvn_plat_flag("nvk_fact_wide", NVK_FACT_WIDE_DEFAULT); v = 1; } return v;', 'fact wide off: the request-flag source still blocks reuse', ('--fact-wide-off',)),

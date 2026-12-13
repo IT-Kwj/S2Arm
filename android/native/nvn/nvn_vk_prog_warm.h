@@ -158,6 +158,8 @@ void nvk_prog_warm_stats(struct nvk_prog_warm_stats *out);
 // 真实 draw 用它区分「清单里有、本局却没被预热发布」（draw_miss）与「清单里本来没有的新程序」
 // ——后者是新程序，不是预热失败，不能算 miss。线程：[任意]。
 int nvk_prog_warm_contains(const uint8_t identity[32]);
+// 本局身份 → 本局规范输入原文（S2AI1 编码，SHA-256 = identity）。1 = 有；0 = 没有 / 对不上 / 本局事实未就绪。cap 至少 S2A_INPUT_IDENTITY_MAX。
+int nvk_prog_warm_input(const uint8_t identity[32], uint8_t *out, size_t cap, size_t *out_len);
 
 // 预热带一条的结果记账（nvk_prog_warm_build 自己调，调度器不用调）：
 // rc = 0 → built++，1 → retried++，-1 → failed++。

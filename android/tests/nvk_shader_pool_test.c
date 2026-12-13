@@ -70,6 +70,19 @@ static int fake_gs_fact_deps;
 // 与 fake_gs_fact_deps 一起用：结果的依赖清单末尾再多一条（真编译器的形状）：1 = 请求开关 requiresLinkedVaryingInterface；
 //   2 = 句柄 72 的查询、来源 unbound（没有这条事实）；3 = 句柄 72 的查询、来源 texture-fact:fs:72:-1（找到了）；4 = 不认得的 request:* 来源
 static int fake_gs_dep_extra;
+static int fake_gs_v2;   // 1 = 结果写成 v2 内容契约（见 GS 结果夹具）
+static const char *probe_many_deps(void) {   // dep_extra=7 的依赖尾巴（见结果夹具）
+    static char b[16384]; size_t n = 0;
+    n += (size_t)snprintf(b + n, sizeof b - n, "%s", ",{\"source\":\"request:requiresLinkedVaryingInterface\",\"method\":\"QueryHostRequiresLinkedVaryingInterface\",\"value\":\"true\"}"
+        ",{\"source\":\"texture-probe:vs:8:-1\",\"method\":\"ProbeTexture\",\"value\":\"hit\"}"
+        ",{\"source\":\"texture-probe:fs:10:2\",\"method\":\"ProbeTexture\",\"value\":\"miss\"}"
+        ",{\"source\":\"texture-probe:fs:10:-1\",\"method\":\"ProbeTexture\",\"value\":\"hit\"}"
+        ",{\"source\":\"texture-probe:fs:90:2\",\"method\":\"ProbeTexture\",\"value\":\"hit\"}"
+        ",{\"source\":\"texture-probe:fs:4:1114127\",\"method\":\"ProbeTexture\",\"value\":\"miss\"}");
+    for (int i = 0; i < 70 && n < sizeof b - 200; i++)
+        n += (size_t)snprintf(b + n, sizeof b - n, ",{\"source\":\"texture-probe:fs:%d:2\",\"method\":\"ProbeTexture\",\"value\":\"miss\"}", 200 + 2 * i);
+    return b;
+}
 static int fixture_fact_wide = -1;    // 事实复用放宽开关（debug.s2a.nvk_fact_wide）：-1 = 取生产缺省（NVK_FACT_WIDE_DEFAULT），1 = 开，0 = 关
 static int fixture_libpack_prepare, fixture_libpack_prepare_off;
 static unsigned fixture_compile_session = 4, fixture_compile_generation = 6;
@@ -294,12 +307,12 @@ static int32_t fake_compile(uint64_t session, uint64_t gen, s2a_direct_bytes req
         return emit(sink, payload);
     }
     if (fake_gs_success) {
-        char result[2048];
+        static char result[32768];   // 探查记录多的夹具（dep_extra=7）要几 KB
         const char *extra = (fake_gs_result_mode == 1 || fake_gs_result_mode == 4) ? "" :
             fake_gs_result_mode == 2 ? ",{\"stage\":\"gs\",\"spirv\":\"AwIjBwABAwAAAAAAAQAAAAAAAAA=\"},{\"stage\":\"gs\",\"spirv\":\"AwIjBwABAwAAAAAAAQAAAAAAAAA=\"}" :
             fake_gs_result_mode == 3 ? ",{\"stage\":\"gs\",\"spirv\":\"AwIjBwABAwAAAAAAAQAAAAAAAAA=\"},{\"stage\":\"tcs\",\"spirv\":\"AwIjBwABAwAAAAAAAQAAAAAAAAA=\"}" :
             ",{\"stage\":\"gs\",\"spirv\":\"AwIjBwABAwAAAAAAAQAAAAAAAAA=\"}";
-        char depbuf[1024] = "";
+        char depbuf[20480] = "";
         const char *source = fake_gs_fact_deps == 2 ? "texture-fact:zz:8:-1" :
             fake_gs_fact_deps == 3 ? "texture-fact:vs:71:-1" :
             fake_gs_fact_deps == 4 ? "texture-fact:vs:8:99" :
@@ -307,7 +320,24 @@ static int32_t fake_compile(uint64_t session, uint64_t gen, s2a_direct_bytes req
         const char *extra_dep = fake_gs_dep_extra == 1 ? ",{\"source\":\"request:requiresLinkedVaryingInterface\",\"method\":\"QueryHostRequiresLinkedVaryingInterface\",\"value\":\"true\"}" :
             fake_gs_dep_extra == 2 ? ",{\"source\":\"unbound\",\"method\":\"QueryS2ASampledTextureFormat\",\"arguments\":\"handle=72,cbufSlot=-1\"}" :
             fake_gs_dep_extra == 3 ? ",{\"source\":\"texture-fact:fs:72:-1\",\"method\":\"QueryS2ASampledTextureFormat\",\"arguments\":\"handle=72,cbufSlot=-1\"}" :
-            fake_gs_dep_extra == 4 ? ",{\"source\":\"request:futureFlag\",\"method\":\"QueryHostFutureFlag\"}" : "";
+            fake_gs_dep_extra == 4 ? ",{\"source\":\"request:futureFlag\",\"method\":\"QueryHostFutureFlag\"}" :
+            // 5 = 新编译器（12-12 探查记录）：每次查贴图事实都记 ProbeTexture。查过 vs 槽 0（有）、fs 句柄 10 的 c2（没有）→ 回退 c2 −1（有）、
+            //   分离表 fs 字 90（cbuf 2，有）与字 94（cbuf 2，没有）；字 92、高槽都没查过。带请求开关（vs+fs 配对的真形状）。
+            fake_gs_dep_extra == 5 ? ",{\"source\":\"request:requiresLinkedVaryingInterface\",\"method\":\"QueryHostRequiresLinkedVaryingInterface\",\"value\":\"true\"}"
+                ",{\"source\":\"texture-probe:vs:8:-1\",\"method\":\"ProbeTexture\",\"value\":\"hit\"}"
+                ",{\"source\":\"texture-probe:fs:10:2\",\"method\":\"ProbeTexture\",\"value\":\"miss\"}"
+                ",{\"source\":\"texture-probe:fs:10:-1\",\"method\":\"ProbeTexture\",\"value\":\"hit\"}"
+                ",{\"source\":\"texture-probe:fs:90:2\",\"method\":\"ProbeTexture\",\"value\":\"hit\"}"
+                ",{\"source\":\"texture-probe:fs:94:2\",\"method\":\"ProbeTexture\",\"value\":\"miss\"}" :
+            // 7 = 同 5，另加 70 条查过却没有的探查（真机分离表一张贴图要走多次回退，超过旧容量 64）和一条打包 cbuf 的探查（用户常量缓冲里的分离句柄，
+            //   cbufSlot 0x11000F）：都不该把程序挡在探查键外
+            fake_gs_dep_extra == 7 ? probe_many_deps() :
+            // 6 = 同 5，再多一次不经 FindTexture 的事实读取（QueryTextureArrayLengthFromBuffer，来源 texture-buffer-lengths:*）：旁路 → 整程序拒收
+            fake_gs_dep_extra == 6 ? ",{\"source\":\"request:requiresLinkedVaryingInterface\",\"method\":\"QueryHostRequiresLinkedVaryingInterface\",\"value\":\"true\"}"
+                ",{\"source\":\"texture-probe:vs:8:-1\",\"method\":\"ProbeTexture\",\"value\":\"hit\"}"
+                ",{\"source\":\"texture-probe:fs:10:2\",\"method\":\"ProbeTexture\",\"value\":\"miss\"}"
+                ",{\"source\":\"texture-probe:fs:10:-1\",\"method\":\"ProbeTexture\",\"value\":\"hit\"}"
+                ",{\"source\":\"texture-buffer-lengths:3\",\"method\":\"QueryTextureArrayLengthFromBuffer\",\"arguments\":\"slot=3\"}" : "";
         if (fake_gs_fact_deps) snprintf(depbuf, sizeof depbuf,
             ",\"contract\":\"s2a-direct-program-content-v1\",\"dependencies\":[{\"source\":\"code:sha256:synthetic\",\"method\":\"GetCode\"},{\"source\":\"%s\",\"method\":\"QuerySamplerType\"},{\"source\":\"texture-fact:fs:10:2\",\"method\":\"QueryTextureCoordNormalized\"},{\"source\":\"code:sha256:synthetic#cbUse\",\"method\":\"QueryConstantBufferUse\",\"arguments\":\"stage=vs\"}%s]", source, extra_dep);
         if (fake_gs_result_tag) { size_t dn = strlen(depbuf); snprintf(depbuf + dn, sizeof depbuf - dn, ",\"fixtureTag\":%d", fake_gs_result_tag); }
@@ -322,6 +352,10 @@ static int32_t fake_compile(uint64_t session, uint64_t gen, s2a_direct_bytes req
         const char *fs = fake_gs_result_mode == 4 ? "" : ",{\"stage\":\"fs\",\"spirv\":\"AwIjBwABAwAAAAAAAQAAAAAAAAA=\"}";
         int n = snprintf(result, sizeof result, "{\"schema\":\"s2a-direct-program-v1\",\"content\":{\"stages\":[{\"stage\":\"vs\",\"spirv\":\"AwIjBwABAwAAAAAAAQAAAAAAAAA=\"}%s%s],\"bindings\":[]%s}%s}", fs, extra, deps, link_map);
         CHECK(n > 0 && (size_t)n < sizeof result, "GS result fixture fits");
+        if (fake_gs_v2) {   // v2 内容契约（分离采样器 / 整池绑定的程序真编译器按 v2 写）：schema 与 contract 原地改成 v2（同长度）
+            for (char *q = result; (q = strstr(q, "s2a-direct-program-v1")) != NULL; q++) q[20] = '2';
+            for (char *q = result; (q = strstr(q, "s2a-direct-program-content-v1")) != NULL; q++) q[28] = '2';
+        }
         s2a_direct_bytes payload = {(const uint8_t *)result, (uint64_t)n};
         return emit(sink, payload);
     }
@@ -1371,6 +1405,91 @@ static void graphics_fact_wide_test(void) {
     CHECK(!rp_shader_resolve(&q, &p) && p && compiler_calls == 2, "fact wide: UBO handle fact is learned and compiled in one draw (calls=%d)", compiler_calls);
     rp_S.tex[0][2] = 77;
     CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 3, "fact wide: a UBO-learned fact keeps the exact identity path (calls=%d)", compiler_calls);
+    fact_wide_end();
+}
+
+// ---------- 探查键（12-12）：编译器记了「查过哪些贴图事实位置」，键只取这些位置——分离表 / 高位槽没查过的位置不拆程序 ----------
+// 夹具 dep_extra=5：查过 vs:8:-1、fs:10:2（没有）、fs:10:-1、fs:90:2（分离表，有）、fs:94:2（分离表，没有）。
+static void graphics_fact_probe_test(void) {
+    struct rp_shader_req q = {0}; q.prim = 4; const struct rp_prog *p = NULL, *first = NULL;
+    // 1) 分离表事实在场（原先整表走完整身份）：没查过的分离表字 92、高槽换贴图都复用
+    fact_wide_begin(1, 5, 970);
+    bind_separate(1, 0, 1, 77); bind_separate(1, 1, 1, 77);   // fs 分离表字 90（查过）、92（没查过）
+    const unsigned long long hits0 = fact_hits_now();
+    CHECK(!rp_shader_resolve(&q, &p) && p && compiler_calls == 1, "fact probe: pair with separate-table facts compiles (calls=%d)", compiler_calls);
+    first = p;
+    bind_separate(1, 1, 1, 78);   // 没查过的分离表字 92 换一张事实不同的贴图
+    CHECK(!rp_shader_resolve(&q, &p) && p == first && compiler_calls == 1, "fact probe: an unprobed separate-table word reuses (calls=%d)", compiler_calls);
+    rp_S.tex[1][32] = 78;   // 没查过的 fs 高槽
+    CHECK(!rp_shader_resolve(&q, &p) && p == first && compiler_calls == 1, "fact probe: an unprobed high slot reuses (calls=%d)", compiler_calls);
+    rp_S.tex[0][2] = 77;    // 没查过的组合槽
+    CHECK(!rp_shader_resolve(&q, &p) && p == first && compiler_calls == 1, "fact probe: an unprobed combined slot reuses (calls=%d)", compiler_calls);
+    CHECK(fact_hits_now() - hits0 == 3, "fact probe: tally counts the 3 identities served by reuse (got %llu)", fact_hits_now() - hits0);
+    // 负对照：查过的位置整条事实在键里
+    int before = compiler_calls;
+    bind_separate(1, 0, 1, 78);   // 查过的分离表字 90 换格式
+    CHECK(!rp_shader_resolve(&q, &p) && p && p != first && compiler_calls == before + 1, "fact probe: a probed separate-table word stays in the key (calls=%d)", compiler_calls - before);
+    before = compiler_calls;
+    rp_S.tex[0][0] = 77;          // 查过的 vs 槽 0
+    CHECK(!rp_shader_resolve(&q, &p) && p && compiler_calls == before + 1, "fact probe: a probed combined slot stays in the key (calls=%d)", compiler_calls - before);
+    fact_wide_end();
+    // 2) 查过却没有的位置（fs:94:2）冒出事实：必须重编（有了就可能走另一条分支）
+    fact_wide_begin(1, 5, 971);
+    bind_separate(1, 0, 1, 77);
+    CHECK(!rp_shader_resolve(&q, &p) && p && compiler_calls == 1, "fact probe: compiled with word 94 absent (calls=%d)", compiler_calls);
+    bind_separate(1, 2, 1, 77);   // 字 94 现在有事实了
+    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 2, "fact probe: a probed-absent word that appears forces a recompile (calls=%d)", compiler_calls);
+    fact_wide_end();
+    // 2a) v2 内容契约（真机分离表程序都是 v2）：带探查记录就走探查键复用；没有探查记录（老结果）不复用
+    fact_wide_begin(1, 5, 976); fake_gs_v2 = 1;
+    bind_separate(1, 0, 1, 77); bind_separate(1, 1, 1, 77);
+    CHECK(!rp_shader_resolve(&q, &p) && p && compiler_calls == 1, "fact probe v2: v2 program with probes compiles (calls=%d)", compiler_calls);
+    bind_separate(1, 1, 1, 78);
+    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 1, "fact probe v2: a v2 program with probes reuses for an unprobed word (calls=%d)", compiler_calls);
+    fake_gs_v2 = 0; fact_wide_end();
+    fact_wide_begin(1, 1, 977); fake_gs_v2 = 1;   // 无探查记录的 v2：位置掩码不认 v2
+    CHECK(!rp_shader_resolve(&q, &p) && p && compiler_calls == 1, "fact probe v2: v2 program without probes compiles (calls=%d)", compiler_calls);
+    rp_S.tex[0][2] = 77;
+    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 2, "fact probe v2: a v2 program without probes keeps the exact identity path (calls=%d)", compiler_calls);
+    fake_gs_v2 = 0; fact_wide_end();
+    // 2b) 探查记录多（超过旧容量 64）且带打包 cbuf 的探查：照样走探查键，没查过的分离表字换贴图复用
+    fact_wide_begin(1, 7, 973);
+    bind_separate(1, 0, 1, 77); bind_separate(1, 1, 1, 77);
+    CHECK(!rp_shader_resolve(&q, &p) && p && compiler_calls == 1, "fact probe: program with many probes compiles (calls=%d)", compiler_calls);
+    bind_separate(1, 1, 1, 78);
+    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 1, "fact probe: many probes and a packed cbuf probe still reuse for an unprobed word (calls=%d)", compiler_calls);
+    fact_wide_end();
+    // 2c) 硬顶：探查记录超过硬顶的程序打红计数、整程序不进复用（不悄悄退回位置掩码）。硬顶调到 4，夹具 dep_extra=5 有 5 条探查
+    {
+        extern unsigned nvk_shader_test_fact_probe_hard(unsigned v);
+        extern void nvk_shader_test_tally_line(char *out, size_t n);
+        const unsigned old = nvk_shader_test_fact_probe_hard(4);
+        char tl[640]; nvk_shader_test_tally_line(tl, sizeof tl);
+        const char *h = strstr(tl, "超硬顶 "); const unsigned long long over0 = h ? strtoull(h + strlen("超硬顶 "), NULL, 10) : ~0ull;
+        fact_wide_begin(1, 5, 974);
+        bind_separate(1, 0, 1, 77); bind_separate(1, 1, 1, 77);
+        CHECK(!rp_shader_resolve(&q, &p) && p && compiler_calls == 1, "fact probe hard cap: program over the cap compiles (calls=%d)", compiler_calls);
+        bind_separate(1, 1, 1, 78);   // 没查过的分离表字 92：超顶的程序不进复用，必须重编
+        CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 2, "fact probe hard cap: an over-cap program is not reused (calls=%d)", compiler_calls);
+        nvk_shader_test_tally_line(tl, sizeof tl); h = strstr(tl, "超硬顶 ");
+        const unsigned long long over1 = h ? strtoull(h + strlen("超硬顶 "), NULL, 10) : 0;
+        CHECK(over0 != ~0ull && over1 >= over0 + 1, "fact probe hard cap: the tally counts the over-cap program (%llu -> %llu)", over0, over1);
+        fact_wide_end();
+        (void)nvk_shader_test_fact_probe_hard(old);
+        // 恢复生产硬顶：同样的程序照常走探查键复用
+        fact_wide_begin(1, 5, 975);
+        bind_separate(1, 0, 1, 77); bind_separate(1, 1, 1, 77);
+        CHECK(!rp_shader_resolve(&q, &p) && p && compiler_calls == 1, "fact probe hard cap: restored cap compiles (calls=%d)", compiler_calls);
+        bind_separate(1, 1, 1, 78);
+        CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 1, "fact probe hard cap: restored cap reuses (calls=%d)", compiler_calls);
+        fact_wide_end();
+    }
+    // 3) 旁路：依赖里有不经探查的事实读取（texture-buffer-lengths）——探查集合不再是全部依赖，整程序走完整身份
+    fact_wide_begin(1, 6, 972);
+    bind_separate(1, 0, 1, 77);
+    CHECK(!rp_shader_resolve(&q, &p) && p && compiler_calls == 1, "fact probe: program with a texture-buffer-lengths read compiles (calls=%d)", compiler_calls);
+    bind_separate(1, 1, 1, 77);   // 没探查过的分离表字 92
+    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 2, "fact probe: a non-probe fact source keeps the exact identity path (calls=%d)", compiler_calls);
     fact_wide_end();
 }
 
@@ -3643,6 +3762,7 @@ int main(int argc, char **argv) {
         CHECK(eff == dflt, "fact wide default: production default flows into fact_wide() (got %d, want %d)", eff, dflt);
         CHECK(eff == 1, "fact wide default: an unset property enables proved reuse (got %d)", eff);
         graphics_fact_wide_test();
+        graphics_fact_probe_test();
         printf("nvk shader pool (fact wide default=%d): %d checks, %d failures\n", dflt, checks, failures);
         return failures ? 1 : 0;
     }
@@ -3651,6 +3771,7 @@ int main(int argc, char **argv) {
     graphics_fact_reuse_test();
     graphics_fact_array_length_test();
     graphics_fact_wide_test();
+    graphics_fact_probe_test();
     graphics_high_slot_test();
     graphics_active_ubo_test();
     graphics_c1_full_test();
