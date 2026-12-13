@@ -288,6 +288,8 @@ uint64_t rp_pool_fast_hits(void) { return pool_tls_cur()->fast_hits; }
 void nvn_be_pool_addressed(const void *mem, uint64_t size) { (void)mem; (void)size; }   // 原始全局内存表：翻译器的裸地址访问接上时用
 
 // ---------- 贴图：初始化只登记序号，建图在首次使用（nvn_mtl.m:2597 / :4113）----------
+// 弱链接[replay]：rp_tex_pre_reg
+void rp_tex_pre_reg(const tex_t *t) __attribute__((weak));
 static nvn_hmap g_tex_live; static int g_tex_live_inited;
 static _Atomic uint64_t g_tex_init_n, g_tex_rel_n;
 void nvn_be_tex_init(const tex_t *t) {
@@ -297,6 +299,7 @@ void nvn_be_tex_init(const tex_t *t) {
     if (!g_tex_live_inited) { nvn_hm_init(&g_tex_live, 8); g_tex_live_inited = 1; }
     nvn_hm_put(&g_tex_live, &t->serial, (void *)1);
     pthread_mutex_unlock(&g_mu);
+    if (rp_tex_pre_reg) rp_tex_pre_reg(t);
 }
 void nvn_be_tex_release(tex_t *t) {
     if (!t || !t->serial) return;
@@ -305,6 +308,21 @@ void nvn_be_tex_release(tex_t *t) {
     if (g_tex_live_inited) nvn_hm_del(&g_tex_live, &t->serial);
     pthread_mutex_unlock(&g_mu);
     rp_res_tex_gone(t->serial);
+}
+int rp_tex_is_live(uint64_t serial) {
+    if (!serial) return 0;
+    pthread_mutex_lock(&g_mu);
+    const int live = g_tex_live_inited && nvn_hm_get(&g_tex_live, &serial) != NULL;
+    pthread_mutex_unlock(&g_mu);
+    return live;
+}
+int rp_tex_pre_live_and_pool(uint64_t serial, uint64_t addr, uint64_t len) {
+    if (!serial || !len) return 0;
+    pthread_mutex_lock(&g_mu);
+    const int ok = g_tex_live_inited && nvn_hm_get(&g_tex_live, &serial) != NULL &&
+                   pool_find_locked(addr, len, NULL, NULL);
+    pthread_mutex_unlock(&g_mu);
+    return ok;
 }
 int rp_tex_live_n(void) { pthread_mutex_lock(&g_mu); int n = g_tex_live_inited ? (int)g_tex_live.n : 0; pthread_mutex_unlock(&g_mu); return n; }
 void nvn_be_tex_counters(uint64_t *init, uint64_t *rel) { if (init) *init = atomic_load(&g_tex_init_n); if (rel) *rel = atomic_load(&g_tex_rel_n); }

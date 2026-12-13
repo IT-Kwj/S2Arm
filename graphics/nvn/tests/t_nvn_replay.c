@@ -89,6 +89,7 @@ void s2a_direct_diag_frame(void) { g_diag_frames++; }
 #ifdef S2A_TEST_TREG_SCRUB
 static int g_ubo_split_flag = -1, g_count_scalar, g_scalar_lookup[2];
 static void (*g_prebind_observe_draw)(void);
+static void (*g_cbuf_observe_pass_begin)(void);
 void rp_test_scalar_lookup(int sampler) { if (g_count_scalar) g_scalar_lookup[sampler]++; }
 #endif
 static int g_flag_ds_none = -1;   // --ds-none 档设 1：开关 nvk_ds_none（鸿蒙产品缺省开；其余档取代码缺省 0，ds_none_on 进程内只读一次）
@@ -109,6 +110,7 @@ void rp_test_perf_write(void) { atomic_fetch_add_explicit(&g_perf_writes, 1, mem
 static int g_vw_dflt = -1, g_vr_dflt = -1;
 static int vw_eff(void) { const char *e = getenv("T_VIEW_WAYS"); return e ? atoi(e) : g_vw_dflt == 2 ? 2 : 1; }
 static int vr_eff(void) { const char *e = getenv("T_VIEW_REUSE"); return e ? atoi(e) : g_vr_dflt > 0 ? g_vr_dflt : 0; }
+static int g_cbuf_gwp_flag;
 int nvn_plat_flag(const char *name, int dflt) {
     if (g_test_split_override >= 0 && !strcmp(name, "nvk_split")) return g_test_split_override;
     if (g_test_idle_split && !strcmp(name, "nvk_split_idle")) return 1;
@@ -131,7 +133,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_gland_skip_same")) return g_flag_gland_skip_same < 0 ? dflt : g_flag_gland_skip_same;
     if (!strcmp(name, "nvk_linear_wb")) { g_lwb_dflt = dflt; return g_flag_linear_wb < 0 ? dflt : g_flag_linear_wb; }
     if (!strcmp(name, "nvk_linear_upload")) { g_lup_dflt = dflt; return g_flag_linear_upload < 0 ? dflt : g_flag_linear_upload; }
-    if (!strcmp(name, "nvk_gwp_seq")) { const char *e = getenv("T_GWP"); return e ? atoi(e) : dflt; }
+    if (!strcmp(name, "nvk_gwp_seq")) { const char *e = getenv("T_GWP"); return g_cbuf_gwp_flag ? 1 : e ? atoi(e) : dflt; }
     if (!strcmp(name, "nvk_ts_true")) return g_flag_ts_true < 0 ? dflt : g_flag_ts_true;
     if (!strcmp(name, "nvk_report_ts_no_flush")) return g_flag_report_ts_no_flush < 0 ? dflt : g_flag_report_ts_no_flush;
     if (!strcmp(name, "nvk_clear_skip_zero")) return g_flag_clear_skip_zero < 0 ? dflt : g_flag_clear_skip_zero;
@@ -669,6 +671,9 @@ static void area_note(int32_t x, int32_t y, uint32_t w, uint32_t h) {
 }
 void nvn_gpu_pass_begin(nvn_gpu_cmd c, const nvn_gpu_pass_desc *d) {
     (void)c; if (g_npd < 8) g_pd[g_npd] = *d; g_npd++; g_pass_open = 1;
+#ifdef S2A_TEST_TREG_SCRUB
+    if (g_cbuf_observe_pass_begin) g_cbuf_observe_pass_begin();
+#endif
     g_area_set = d->area_w && d->area_h; g_area_x = d->area_x; g_area_y = d->area_y; g_area_w = d->area_w; g_area_h = d->area_h; g_area_fw = d->w; g_area_fh = d->h;
     if (!g_color_sample_test) return;
     g_color_target = d->color[0].view;
@@ -1060,8 +1065,7 @@ static void t_deferred_bind(void) {   // 延后绑定：回放到这条时才读
     CHECK(rp_S.samp_bound[1][11] && rp_S.samp[1][11] == ((uint64_t)10 << 20)); // 句柄 0 属于录制时的池
 }
 
-// OP_BIND_TEX1 快路：非 defer / 无 AT / 单槽直接写 S->tex + 脏位；同值不脏；tbase/sbase 照加；
-// 128 起的分离槽要升 rp_tex_sep_gen；带 AT 的仍走通用解包（读游戏内存里的句柄）。
+// OP_BIND_TEX1：同值不脏，128 起的槽升分离槽代号，AT 每次读游戏内存。
 static void t_tex1_fast(void) {
     rp_state_reset();
     p_bind_tex1 b = { .stage = 1, .slot = 5, .h = 7u | 3u << 20, .tbase = 0, .sbase = 0 };
@@ -1082,6 +1086,119 @@ static void t_tex1_fast(void) {
     at.b.stage = 1; at.b.slot = 6 | BIND_TEX1_AT; at.guest = (uint64_t)(uintptr_t)&guest_h;
     CHECK(rp_state_op(OP_BIND_TEX1, &at, sizeof at) == 1 && rp_S.tex[1][6] == guest_h);
     if (rp_S.tex[1][6] != guest_h) printf("RED S5-at：AT 槽 6 = %#llx，期望 %#llx\n", (unsigned long long)rp_S.tex[1][6], (unsigned long long)guest_h);
+    const int slots[] = {0, 127, 128, 255, 256, -1};
+    for (int is_at = 0; is_at < 2; is_at++) for (unsigned i = 0; i < sizeof slots / sizeof *slots; i++) {
+        const int slot = slots[i];
+        const int valid = (unsigned)slot < RP_NTEX;
+        rp_state_reset();
+        rp_args_dirty[1] = 0;
+        const uint64_t sep = rp_tex_sep_gen[1], ver = rp_V.tex[1];
+        uint64_t patched = 0xabcdef0100100000ull;   // id 0、sampler 1；高 32 位不参与换算
+        at.b = (p_bind_tex1){1, slot | (is_at ? BIND_TEX1_AT : 0), is_at ? 0 : patched, 9, -2};
+        at.guest = (uint64_t)(uintptr_t)&patched;
+        CHECK(rp_state_op(OP_BIND_TEX1, &at, sizeof at) == 1);
+        CHECK(rp_args_dirty[1] == valid && (rp_V.tex[1] != ver) == valid);
+        CHECK(rp_tex_sep_gen[1] == sep + (valid && slot >= NVN_SEPTEX_SLOT0));
+        if (valid) {
+            CHECK(rp_S.tex[1][slot] == ((UINT64_MAX << 20) | 9));
+            if (is_at) {
+                patched = 3;   // sampler 0 不加池起点，必须重读原位补丁
+                CHECK(rp_state_op(OP_BIND_TEX1, &at, sizeof at) == 1 && rp_S.tex[1][slot] == 12);
+            }
+        }
+    }
+    at.b.stage = 6;
+    at.b.slot = BIND_TEX1_AT;
+    at.guest = (uint64_t)(uintptr_t)&guest_h;
+    const struct rp_ver bad_ver = rp_V;
+    CHECK(rp_state_op(OP_BIND_TEX1, &at, sizeof at) == 1 && !memcmp(&rp_V, &bad_ver, sizeof rp_V));
+}
+
+
+static void t_state_apply_bindings(void) {
+    rp_state_reset();
+    memset(rp_args_dirty, 0, sizeof rp_args_dirty);
+    memset(rp_bind_dirty, 0, sizeof rp_bind_dirty);
+    rp_pso_dirty = rp_dss_dirty = 0;
+    const struct rp_state original = rp_S;
+    const struct rp_target original_target = rp_R;
+    const struct rp_ver original_ver = rp_V;
+    const uint64_t sep = rp_tex_sep_gen[1];
+    struct rp_state predicted = rp_S;
+    struct rp_target target = rp_R;
+    uint8_t chg = RP_CHG_DSS;
+    const uint64_t tex1_patch = 5u | 7u << 20;
+    const struct { p_bind_tex1 b; uint64_t guest; } tex1 = {
+        {1, 255 | BIND_TEX1_AT, 0, 0, 0}, (uint64_t)(uintptr_t)&tex1_patch
+    };
+    CHECK(rp_state_apply(&predicted, &target, OP_BIND_TEX1, &tex1, sizeof tex1 + 8, &chg) == 1);
+    CHECK(predicted.tex[1][255] == tex1_patch && chg == (RP_CHG_DSS | RP_CHG_PIPE));
+    p_bind_handles plain = {.stage = 1, .first = 127, .n = 2, .h = {11, 12}};
+    CHECK(rp_state_apply(&predicted, &target, OP_BIND_TEX, &plain, sizeof plain + 8, &chg) == 1);
+    CHECK(predicted.tex[1][127] == 11 && predicted.tex[1][128] == 12);
+
+    uint64_t guest[] = {3u | 4u << 20, 2};
+    p_bind_handles later = {.stage = 1, .first = 128, .n = 2, .defer = 1, .src = (uint64_t)(uintptr_t)guest};
+    const p_bind_pool_bases bases = {10, 20};
+    memcpy(later.h + 2, &bases, sizeof bases);
+    p_bind_handles saved = later;
+    CHECK(rp_state_apply(&predicted, &target, OP_BIND_TEX, &later, sizeof later + 8, &chg) == 1);
+    CHECK(predicted.tex[1][128] == (13u | 24u << 20) && predicted.tex[1][129] == 12);
+    CHECK(!memcmp(&later, &saved, sizeof later));   // 推演不能改录制里的句柄数组
+    if (memcmp(&later, &saved, sizeof later)) puts("RED S6-defer-record");
+
+    const p_bind_vbuf_single single = {.first = 15, .size = UINT32_MAX, .addr = 0x123400005678ull};
+    const p_bind_vbuf multi = {.first = 0, .n = 2, .r = {{200, 24}, {300, 0x100000050ull}}};
+    CHECK(rp_state_apply(&predicted, &target, OP_BIND_VBUF, &single, sizeof single + 8, &chg) == 1);
+    CHECK(rp_state_apply(&predicted, &target, OP_BIND_VBUF, &multi, sizeof multi + 8, &chg) == 1);
+    CHECK(predicted.vbuf[15].address == single.addr && predicted.vbuf[15].size == UINT32_MAX);
+    CHECK(predicted.vbuf[0].address == 200 && predicted.vbuf[1].address == 300 && predicted.vbuf[1].size == 0x100000050ull);
+
+    for (int i = 0; i < 2; i++) {
+        const uint32_t op = i ? OP_BIND_SSBO : OP_BIND_UBO;
+        const p_bind_buf ordinary = {1, 15, 0x8900, 0x200000004ull};
+        const NVNbufferRange range = {0x8800, 96};
+        const p_bind_buf deferred = {1 | BIND_BUF_DEFER, 14, (uint64_t)(uintptr_t)&range, 17};
+        p_bind_buf (*dst)[16] = i ? predicted.ssbo : predicted.ubo;
+        CHECK(rp_state_apply(&predicted, &target, op, &ordinary, sizeof ordinary + 8, &chg) == 1);
+        CHECK(rp_state_apply(&predicted, &target, op, &deferred, sizeof deferred + 8, &chg) == 1);
+        CHECK(dst[1][15].addr == 0x8900 && dst[1][15].size == ordinary.size);
+        CHECK(dst[1][14].stage == 1 && dst[1][14].index == 14 && dst[1][14].addr == 0x9800 && dst[1][14].size == 96);
+    }
+    CHECK(!memcmp(&rp_S, &original, sizeof rp_S) && !memcmp(&rp_R, &original_target, sizeof rp_R));
+    CHECK(!memcmp(&rp_V, &original_ver, sizeof rp_V) && rp_tex_sep_gen[1] == sep);
+    CHECK(!rp_pso_dirty && !rp_dss_dirty && !rp_args_dirty[1] && !rp_bind_dirty[1] && !rp_args_ubo[1]);
+
+    guest[0] = 22u | 6u << 20;
+    CHECK(rp_state_op(OP_BIND_TEX, &later, sizeof later + 8) == 1);
+    CHECK(rp_S.tex[1][128] == (32u | 26u << 20) && rp_S.tex[1][129] == 12);
+    CHECK(later.h[0] == rp_S.tex[1][128] && rp_tex_sep_gen[1] == sep + 1);
+    CHECK(rp_state_op(OP_BIND_VBUF, &single, sizeof single + 8) == 1);
+    const uint64_t vbuf_ver = rp_V.vbuf;
+    CHECK(rp_state_op(OP_BIND_VBUF, &single, sizeof single + 8) == 1 && rp_V.vbuf == vbuf_ver);
+    p_bind_vbuf_single longer = single;
+    longer.size--;
+    CHECK(rp_state_op(OP_BIND_VBUF, &longer, sizeof longer + 8) == 1);
+    CHECK(rp_S.vbuf[15].size == longer.size && rp_V.vbuf != vbuf_ver);
+    if (rp_S.vbuf[15].size != longer.size || rp_V.vbuf == vbuf_ver) puts("RED S7-vbuf-size");
+
+#ifdef S2A_TEST_TREG_SCRUB
+    // 推演查开关时不许替真实回放缓存它。两次读取之间模拟诊断配置变化。
+    rp_state_reset();
+    predicted = rp_S;
+    chg = RP_CHG_DSS;
+    const int split = g_ubo_split_flag;
+    g_ubo_split_flag = 0;
+    const p_bind_buf ubo = {1, 0, 0x1000, 4};
+    CHECK(rp_state_apply(&predicted, &target, OP_BIND_UBO, &ubo, sizeof ubo + 8, &chg) == 1);
+    CHECK(chg == (RP_CHG_DSS | RP_CHG_PIPE));
+    g_ubo_split_flag = 1;
+    rp_args_dirty[1] = 0;
+    CHECK(rp_state_op(OP_BIND_UBO, &ubo, sizeof ubo + 8) == 1 && rp_args_ubo[1] && !rp_args_dirty[1]);
+    if (!rp_args_ubo[1] || rp_args_dirty[1]) puts("RED S8-live-ubo-policy");
+    g_ubo_split_flag = split;
+    rp_state_reset();
+#endif
 }
 
 static void t_program_stages(void) {
@@ -13449,6 +13566,222 @@ static void t_graphics_cbuf_prep_before_pass(void) {
 
 
 #ifdef S2A_TEST_TREG_SCRUB
+extern uint64_t rp_gwp_seq_hits;
+extern void rp_gwp_seq_test_reset(void);
+extern int rp_draw_same_force;
+extern void rp_draw_same_stats(uint64_t took[5], uint64_t same[5], uint64_t *draws);
+extern void rp_buf_pool_gone(const void *mem);
+extern uint64_t rp_pool_mirror_epoch(const uint8_t *mem, uint64_t size);
+static uint64_t cbuf_probe_addr, cbuf_probe_key, cbuf_probe_id, cbuf_probe_hits;
+static int cbuf_probe_draw, cbuf_probe_case;
+static const uint8_t *cbuf_probe_overlay;
+static uint64_t cbuf_probe_queries[3];
+static int cbuf_probe_stage[3];
+enum { CBUF_PROBE_CLEAR, CBUF_PROBE_LAND, CBUF_PROBE_WRITE, CBUF_PROBE_POOL, CBUF_PROBE_SAME,
+       CBUF_PROBE_UNPREPARED, CBUF_PROBE_ALIAS, CBUF_PROBE_ALIAS_PUB, CBUF_PROBE_ALIAS_SAME };
+
+#ifdef S2A_TEST_CBUF_PQ
+extern int rp_test_cbuf_is_staged(nvn_gpu_cmd, int, unsigned, int, const p_bind_buf *);
+extern int rp_test_cbuf_prepared_clear(void);
+static int cbuf_probe_pub_seen;
+static void cbuf_probe_alias_published(void) {
+    cbuf_probe_pub_seen++;
+    CHECK(rp_buf_alias_seq() & 1);
+    CHECK(rp_alias_test_resolve(cbuf_probe_addr, 64) == cbuf_probe_addr);
+    const int stale = rp_test_cbuf_prepared_clear();
+    CHECK(!stale);
+    if (stale) puts("RED CBUF-alias-publishing");
+}
+#endif
+
+static void cbuf_probe_drop_alias(void) {
+    const uint64_t ep = rp_buf_epoch();
+    const uint64_t pool = rp_pool_mirror_epoch(NULL, 0);
+    const uint64_t seq = rp_buf_alias_seq();
+    // 只撤映射。物理池未建镜像，池登记也没改，两种旧代号都不动。
+    rp_buf_pool_gone(g_pmem + 3 * PG);
+    CHECK(rp_buf_epoch() == ep && rp_pool_mirror_epoch(NULL, 0) == pool);
+    CHECK(rp_buf_alias_seq() == seq + 2);
+}
+
+static void cbuf_probe_pass(void) {
+    g_cbuf_observe_pass_begin = NULL;
+    if (cbuf_probe_case == CBUF_PROBE_LAND) {
+        const uint8_t data[64] = {0x6a};
+        rp_buf_gpu_write_land_from(cbuf_probe_key, cbuf_probe_id, 1, data);
+        cbuf_probe_id = 0;
+    } else if (cbuf_probe_case == CBUF_PROBE_WRITE) {
+        cbuf_probe_id = rp_buf_gpu_write_note(cbuf_probe_addr, 64, &cbuf_probe_key);
+        CHECK(cbuf_probe_id != 0);
+    } else if (cbuf_probe_case == CBUF_PROBE_POOL) {
+        const uint64_t epoch = rp_buf_epoch();
+        const uint64_t alias_seq = rp_buf_alias_seq();
+        nvn_be_pool_del(cbuf_probe_overlay);
+        CHECK(rp_buf_epoch() == epoch);   // 只有池表代号变，仍必须拒绝旧的否定结果。
+        CHECK(rp_buf_alias_seq() == alias_seq);
+    } else if (cbuf_probe_case == CBUF_PROBE_ALIAS_PUB) {
+#ifdef S2A_TEST_CBUF_PQ
+        cbuf_probe_pub_seen = 0;
+        rp_alias_pub_hook = cbuf_probe_alias_published;
+#endif
+        cbuf_probe_drop_alias();
+#ifdef S2A_TEST_CBUF_PQ
+        rp_alias_pub_hook = NULL;
+        CHECK(cbuf_probe_pub_seen == 1);
+#endif
+    }
+#ifdef S2A_TEST_CBUF_PQ
+    else if (cbuf_probe_case == CBUF_PROBE_UNPREPARED) {
+        const p_bind_buf ub = {.addr = cbuf_probe_addr, .size = 64};
+        const uint64_t initial = rp_gwp_seq_hits;
+        uint64_t before = initial;
+        CHECK(rp_test_cbuf_is_staged(&g_fake_cmd, 1, 1, 1, &ub));   // 这一格是 SUPPORT，准备表为 0
+        CHECK(rp_gwp_seq_hits == before + 1);
+        if (rp_gwp_seq_hits != before + 1) puts("RED CBUF-unknown");
+        before = rp_gwp_seq_hits;
+        CHECK(rp_test_cbuf_is_staged(&g_fake_cmd, 5, 0, 0, &ub));
+        CHECK(rp_gwp_seq_hits == before + 1);
+        before = rp_gwp_seq_hits;
+        CHECK(rp_test_cbuf_is_staged(&g_fake_cmd, 1, 0, 0, &ub));   // 旧图形结论存在，非图形调用仍现查
+        CHECK(rp_gwp_seq_hits == before + 1);
+        if (rp_gwp_seq_hits != before + 1) puts("RED CBUF-without-graphics-prepare");
+        cbuf_probe_hits += rp_gwp_seq_hits - initial;
+    }
+#endif
+}
+
+static void cbuf_probe_after_draw(void) {
+    const int i = cbuf_probe_draw++;
+    CHECK(i < 3 && g_nfb[1] != 0);
+    if (i >= 3 || !g_nfb[1]) return;
+    cbuf_probe_queries[i] = rp_gwp_seq_hits - cbuf_probe_hits;
+    cbuf_probe_hits = rp_gwp_seq_hits;
+    cbuf_probe_stage[i] = g_fb[1][0].u.b.buf == &g_arena_buf;
+    if (cbuf_probe_case == CBUF_PROBE_SAME && i == 1) {
+        cbuf_probe_id = rp_buf_gpu_write_note(cbuf_probe_addr, 64, &cbuf_probe_key);
+        CHECK(cbuf_probe_id != 0);
+    } else if (cbuf_probe_case == CBUF_PROBE_ALIAS_SAME && i == 0) {
+        cbuf_probe_drop_alias();
+    }
+}
+
+static void t_cbuf_pending_reuse(void) {
+    const int saved_same = rp_draw_same_force;
+    const int saved_split = g_ubo_split_flag, saved_tracked = g_pg_tracked;
+    g_ubo_split_flag = 0;
+    for (int arm = CBUF_PROBE_CLEAR; arm <= CBUF_PROBE_ALIAS_SAME; arm++) {
+        pass_fresh();
+        memset(g_pmem, 0, sizeof g_pmem);
+        g_pg_tracked = 1;
+        nvn_be_pool_add(g_pmem, sizeof g_pmem);
+        const uint64_t base = (uint64_t)(uintptr_t)g_pmem;
+        cbuf_probe_addr = base + PG;
+        g_cbuf_gwp_flag = 1; rp_gwp_seq_test_reset();
+        // 有一段无关的 GPU 写，保证 rp_buf_gpu_pending 的入口每次都进实际查询并记次。
+        uint64_t dummy_key = 0;
+        const uint64_t dummy = rp_buf_gpu_write_note(base, 64, &dummy_key);
+        CHECK(dummy != 0);
+        cbuf_probe_case = arm; cbuf_probe_draw = 0; cbuf_probe_id = 0;
+        if (arm == CBUF_PROBE_LAND) {
+            cbuf_probe_id = rp_buf_gpu_write_note(cbuf_probe_addr, 64, &cbuf_probe_key);
+            CHECK(cbuf_probe_id != 0);
+        } else if (arm == CBUF_PROBE_POOL) {
+            nvn_be_pool_add(g_pmem + PG, PG);
+            cbuf_probe_addr += 256;
+            cbuf_probe_id = rp_buf_gpu_write_note(cbuf_probe_addr, 64, &cbuf_probe_key);
+            CHECK(cbuf_probe_id != 0);
+            cbuf_probe_overlay = g_pmem + PG + 128;
+            nvn_be_pool_add(cbuf_probe_overlay, 512);
+            CHECK(!rp_buf_gpu_pending(cbuf_probe_addr, 64));
+        }
+        if (arm == CBUF_PROBE_SAME)
+            for (int i = 0; i < 100; i++) CHECK(rp_buf_alias_set(base + 4 * PG + 128 * (uint64_t)i, 64, base + 2 * PG));
+        if (arm >= CBUF_PROBE_ALIAS) {
+            nvn_be_pool_add(g_pmem + 3 * PG, PG);
+            if (arm != CBUF_PROBE_ALIAS) {
+                cbuf_probe_id = rp_buf_gpu_write_note(cbuf_probe_addr, 64, &cbuf_probe_key);
+                CHECK(cbuf_probe_id != 0);   // 登记在未换算的地址。撤别名才看得到。
+            }
+            CHECK(rp_buf_alias_set(cbuf_probe_addr, 64, base + 3 * PG));
+            // 发布钩子检查被撤映射时，仍有另一段对应的快照可查。
+            CHECK(rp_buf_alias_set(base + 4 * PG, 64, base + 2 * PG));
+        }
+        stream s = {0}; q_env(&s);
+        g_fprog.nent[1] = 1;
+        g_fprog.ent[1][0] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_UBO, .count = 1,
+            .src_kind = NVN_RB_CBUF, .access = NVN_GPU_ACC_R};
+        put_bind(&s, OP_BIND_UBO, 1, 0, cbuf_probe_addr, 64);
+        const int n = arm == CBUF_PROBE_SAME ? 3 : arm == CBUF_PROBE_ALIAS_SAME ? 2 : 1;
+#ifdef S2A_TEST_CBUF_PQ
+        if (arm == CBUF_PROBE_UNPREPARED) {
+            g_fprog.nent[1] = 2;   // SUPPORT 留下真正未查询的项。
+            g_fprog.ent[1][1] = (nvn_gpu_layout_ent){.binding = 1, .cls = NVN_GPU_RES_UBO,
+                .count = 1, .src_kind = NVN_RB_SUPPORT, .access = NVN_GPU_ACC_R};
+        }
+#endif
+        for (int i = 0; i < n; i++) {
+            // 切换布局未消费的槽，迫使 CBUF 真走发绑定，SM_UB 输入仍完全相同。
+            if (i > 0) put_bind(&s, OP_BIND_UBO, 1, 15, i == 1 ? base + PG + 128 : 0, i == 1 ? 64 : 0);
+            q_draw(&s);
+        }
+        end(&s);
+        rp_draw_same_force = arm == CBUF_PROBE_SAME || arm == CBUF_PROBE_ALIAS_SAME;
+        uint64_t same_before[5], same_after[5];
+        rp_draw_same_stats(same_before, (uint64_t[5]){0}, &(uint64_t){0});
+        cbuf_probe_hits = rp_gwp_seq_hits;
+        g_cbuf_observe_pass_begin = cbuf_probe_pass;
+        g_prebind_observe_draw = cbuf_probe_after_draw;
+        submit1(&s);
+        g_prebind_observe_draw = NULL;
+        g_cbuf_observe_pass_begin = NULL;
+        rp_draw_same_stats(same_after, (uint64_t[5]){0}, &(uint64_t){0});
+        CHECK(cbuf_probe_draw == n);
+        const int expect_missed = arm == CBUF_PROBE_WRITE || arm == CBUF_PROBE_POOL || arm == CBUF_PROBE_ALIAS_PUB;
+        const uint64_t first = arm == CBUF_PROBE_LAND || expect_missed ? 2 : 1;
+        printf("CBUF arm=%d first queries=%llu expected=%llu staged=%d\n", arm,
+               (unsigned long long)cbuf_probe_queries[0], (unsigned long long)first, cbuf_probe_stage[0]);
+        CHECK(cbuf_probe_queries[0] == first && cbuf_probe_stage[0] == 1);
+        if (arm == CBUF_PROBE_CLEAR && cbuf_probe_queries[0] != 1) puts("RED CBUF-clear-repeat");
+        if (arm == CBUF_PROBE_ALIAS && cbuf_probe_queries[0] != 1) puts("RED CBUF-alias-steady");
+        if (arm == CBUF_PROBE_LAND) {
+            if (cbuf_probe_queries[0] != 2 || cbuf_probe_stage[0] != 1) puts("RED CBUF-land");
+            const nvn_gpu_binding *b = &g_fb[1][0];
+            CHECK(b->u.b.buf == &g_arena_buf && b->u.b.off < sizeof g_arena && g_arena[b->u.b.off] == 0x6a);
+        }
+        const int missed = nvn_unimpl_count("draw", "uniform_gpu_pending_unprepared");
+        CHECK(missed == expect_missed);
+        if (arm == CBUF_PROBE_POOL && (missed != 1 || cbuf_probe_queries[0] != 2)) puts("RED CBUF-pool-after-prepare");
+        if (arm == CBUF_PROBE_WRITE && (missed != 1 || cbuf_probe_queries[0] != 2)) puts("RED CBUF-write-after-prepare");
+        if (arm == CBUF_PROBE_ALIAS_PUB && (missed != 1 || cbuf_probe_queries[0] != 2)) puts("RED CBUF-alias-after-prepare");
+        if (arm == CBUF_PROBE_SAME) {
+            printf("CBUF same: reused=%llu queries=%llu/%llu/%llu staged=%d/%d/%d\n",
+                   (unsigned long long)(same_after[2] - same_before[2]),
+                   (unsigned long long)cbuf_probe_queries[0], (unsigned long long)cbuf_probe_queries[1],
+                   (unsigned long long)cbuf_probe_queries[2], cbuf_probe_stage[0], cbuf_probe_stage[1], cbuf_probe_stage[2]);
+            CHECK(same_after[2] - same_before[2] == 1);
+            CHECK(cbuf_probe_queries[1] == 0 && cbuf_probe_stage[1]);
+            CHECK(cbuf_probe_queries[2] == 2 && !cbuf_probe_stage[2]);
+            if (cbuf_probe_queries[2] != 2 || cbuf_probe_stage[2]) puts("RED CBUF-same-write");
+        } else if (arm == CBUF_PROBE_ALIAS_SAME) {
+            printf("CBUF alias changed between draws: reused=%llu queries=%llu/%llu staged=%d/%d\n",
+                   (unsigned long long)(same_after[2] - same_before[2]), (unsigned long long)cbuf_probe_queries[0],
+                   (unsigned long long)cbuf_probe_queries[1], cbuf_probe_stage[0], cbuf_probe_stage[1]);
+            const int stale = same_after[2] != same_before[2] || cbuf_probe_queries[1] != 2 || cbuf_probe_stage[1];
+            CHECK(!stale);
+            if (stale) puts("RED CBUF-alias-same-list");
+        }
+        if (cbuf_probe_id) rp_buf_gpu_write_land(cbuf_probe_key, cbuf_probe_id, 0);
+        rp_buf_gpu_write_land(dummy_key, dummy, 0);
+        fake_complete(NVN_GPU_DONE_OK);
+        g_cbuf_gwp_flag = 0; rp_gwp_seq_test_reset();
+    }
+    rp_draw_same_force = saved_same;
+    g_ubo_split_flag = saved_split; g_pg_tracked = saved_tracked;
+    pass_fresh();
+}
+#endif
+
+#ifdef S2A_TEST_TREG_SCRUB
 static void prebind_bind(stream *s, uint64_t handle) {
     p_bind_handles *bh = put(s, OP_BIND_TEX, sizeof *bh);
     bh->stage = 1; bh->first = 5; bh->n = 1; bh->h[0] = handle;
@@ -14361,6 +14694,11 @@ int main(int argc, char **argv) {
         printf("采样器窄作废：%d 项检查，%d 项红\n", g_checks, g_fail);
         return !g_checks ? 2 : g_fail != 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "--cbuf-pending-reuse")) {
+        t_cbuf_pending_reuse();
+        printf("CBUF pending reuse: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail != 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "--hist-gate")) { t_hist_gate(); printf("hist gate: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
 #endif
     if (argc > 1 && !strcmp(argv[1], "--cbuf-device-range")) { t_cbuf_device_range(); printf("CBUF range: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
@@ -14389,6 +14727,7 @@ int main(int argc, char **argv) {
     t_bad_record();
     t_dirty_bits();
     t_tex1_fast();
+    t_state_apply_bindings();
     t_deferred_bind();
     t_program_stages();
     t_program_bind_stages();
