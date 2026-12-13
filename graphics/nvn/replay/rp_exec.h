@@ -32,6 +32,7 @@ nvn_gpu_buf rp_buf_for_null_storage(void);
 // 取 [addr, addr+len) 在后端的缓冲与偏移；自上次同步后写过的页在 c 这一段的 GPU 顺序里重传。0 = 地址不在任何池里（已记账）。线程：[提交]。
 int rp_buf_resolve(nvn_gpu_cmd c, uint64_t addr, uint64_t len, nvn_gpu_buf *buf, uint64_t *off);
 uint64_t rp_buf_epoch(void);       // 同一段地址解析出的结果可能变了就加一（rp_buf.c）
+uint64_t rp_buf_alias_seq(void);   // 虚拟池别名发布序号，奇数表示发布中（rp_buf.c）
 int rp_buf_reuse_ok(void);
 int rp_buf_has_aliases(void);      // 当前是否存在活跃的虚拟池连续物理别名（rp_buf.c）
 int rp_buf_resolve_multi(int n, const uint64_t *addr, const uint64_t *len, nvn_gpu_buf *buf, uint64_t *off, unsigned char *ok);   // 一次抢锁解析多段
@@ -230,6 +231,7 @@ enum { RP_PERF_SUBMIT_NS, RP_PERF_COMMIT_NS, RP_PERF_SUBS, RP_PERF_WAIT_NS, RP_P
        //   补的槽数、锁外逐槽解析纳秒、后端换表纳秒、等 g_rmu 与锁内合计纳秒、锁外期间补进来的唤醒条数   // 整表重建的原因：没有同键旧表、换底纪元变了（含建表期间被判作废）、登记事件超日志或全局清空、增量补丁做不成
        RP_PERF_BUF_CP_SUB, RP_PERF_BUF_CP_FENCE, RP_PERF_BUF_CP_BOTH, RP_PERF_BUF_CP_LAND, RP_PERF_BUF_CP_CLR, RP_PERF_BUF_CP_KB, RP_PERF_BUF_DX_OK, RP_PERF_BUF_DX_GAP, RP_PERF_BUF_DX_LOST, RP_PERF_BUF_DX_CUR, RP_PERF_BUF_DX_FLIGHT,
          // 直写证明（nvk_mirror_direct_exact）：成立 / 区间记不全 / 历史挤出 / 与本提交相交 / 与还没做完的提交相交   // 池镜像同步没能直写、录成 GPU 拷贝的段数，按原因（rp_buf.c sync_cpu_run）：本次提交已用过这几页（上一次用它的提交已完成）/ 上一次用它的提交没完成 / 两者都是 / 正在落地 / 待折清图重叠；KB：录拷贝的总量
+       RP_PERF_UBO_PREP_HIT,   // 常量缓冲发绑定直接用本笔准备时的「无待写回」结论、不再现查的次数（rp_draw.c cbuf_mirror；#2975 快路生效读数）
        RP_PERF_N };   // P_CONT：同目标续接命中的 SET_RT 次数；P_CLEARONLY：一笔绘制都没有的通道数；P_PARK：记进挂起表的待折清除条数；BIND_FAST：整组绑定直接沿用没重建；TEX_EPOCH：贴图内容检查按纪元跳过的次数；PC_HIT/MISS：后端开通道缓存命中 / 新建   /* FX_*：做完时要写回游戏内存的提交数，和各类回写的个数（事件 / 计数器报告 / 遮挡事件 / 显卡写缓冲） */   // TEX_UP_*：贴图整张上传的次数与千字节；BUF_SYNC_KB：池镜像同步的千字节   // P_*：通道的构成（见 rp_pass.c rp_pass_end）   // D_*：一笔绘制里各步（见 rp_draw.c）
 void rp_perf_add(int i, uint64_t v);
 // 分时读数抽样（#1103）：一笔绘制取 10 次时钟 + 9 次原子加、一次贴图解析取 3 次、一个通道取 5 次，世界稳态每帧合计约 2.2 万次取时钟，占回放线程约 3%。

@@ -28,7 +28,7 @@ mutations = [
     ('登记后不发布', RES, 'g_act[g_nact++] = s; s->act = g_nact;\n    actr_pub();', 'g_act[g_nact++] = s; s->act = g_nact;'),
     ('表满时截断而不标一律相交', RES, 'g_nact > ACTR_N ? -1 : g_nact', 'g_nact > ACTR_N ? ACTR_N : g_nact'),
     ('开关开着也不走快照', RES, 'if (!enabled) return -1;', 'return -1;'),
-    ('改映射后不发布别名副本', ALIAS, '    alias_pub();\n', ''),
+    ('改映射后不发布别名副本', ALIAS, '    alias_pub();\n    alias_seq_step();\n    pthread_mutex_unlock(&g_bmu);\n    return 1;', '    alias_seq_step();\n    pthread_mutex_unlock(&g_bmu);\n    return 1;'),   # #2975 起发布前后各推一次别名序号
 ]
 envelope_mutations = [
     ('丢包络拒绝', 'if (addr <= max_last && (addr >= min_lo || min_lo - addr < len)) {',

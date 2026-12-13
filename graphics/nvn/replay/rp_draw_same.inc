@@ -49,9 +49,22 @@ static void same_red(int s, const char *why) {
     nvn_plat_log(NVN_PLAT_LOG_RED, "draw", b);
 }
 static struct sm_env g_sm_open[3];
+static uint64_t g_ub_alias_seq;
+// 常量缓冲预解析（rp_draw.c cbuf_prepared_clear）用的代号：每笔准备时都取，不随 nvk_draw_same 档位。
+//   原先借 g_sm_open[SM_UB]，那份只在 nvk_draw_same 开着时才更新：安卓 / iOS / Mac 缺省关，比的是开局的全零快照，
+//   结论恒为「准备后变了」，快路从不生效，部分沿用的写入区间核对也走不到（bind_part_mutation_test「不核写入区间」测不出）。
+static uint64_t g_ub_prep_ep, g_ub_prep_pool;
+static inline int cbuf_alias_unchanged(void) {
+    return !(g_ub_alias_seq & 1) && g_ub_alias_seq == rp_buf_alias_seq();
+}
 static uint64_t g_sm_runs, g_sm_lev, g_sm_lrb, g_sm_ls_prev, g_sm_ls_now; void rp_buf_thread_log(uint64_t *ev, uint64_t *rebuild); void rp_buf_thread_log_mark(void); void rp_buf_thread_log3(uint64_t *, uint64_t *); void rp_buf_thread_log2(uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *); uint64_t rp_buf_thread_syncs(uint64_t *last_addr); uint64_t rp_res_thread_uploads(void);
 static uint64_t sm_runs(void) { return rp_buf_thread_syncs(NULL); }
 static void same_open(int s) {
+    if (s == SM_UB) {
+        g_ub_alias_seq = rp_buf_alias_seq();
+        g_ub_prep_ep = rp_buf_epoch();
+        g_ub_prep_pool = rp_pool_mirror_epoch ? rp_pool_mirror_epoch(NULL, 0) : 0;
+    }
     g_sm_l[s].ok = 0;
     if (!g_sm_mode) return;
     g_sm_open[s] = sm_env_now(NULL); if (g_sm_mode == 2) { g_sm_runs = sm_runs(); rp_buf_thread_log(&g_sm_lev, &g_sm_lrb); rp_buf_thread_log_mark(); }
@@ -76,6 +89,7 @@ static int same_list(int s, nvn_gpu_cmd c, uint32_t key, int n, const uint64_t *
     const struct sm_env now = sm_env_now(c);
     int w = pg->vac || g_layer_iter ? SMW_ENV : !p->ok ? SMW_FIRST : p->pg != pg ? SMW_PROG : p->key != key || p->n != n || memcmp(p->a, a, sizeof *a * (size_t)n) || memcmp(p->l, l, sizeof *l * (size_t)n) ? SMW_INPUT
           : p->e.sub != now.sub ? SMW_SUB : p->e.ep != now.ep ? SMW_EPOCH : p->e.dirty != now.dirty || p->e.lser != now.lser ? SMW_DIRTY : p->e.map != now.map || p->e.pool != now.pool ? SMW_MAP
+          : s == SM_UB && !cbuf_alias_unchanged() ? SMW_MAP
           : nvn_dirty_tracking_unreliable() || !rp_buf_reuse_ok() || __atomic_load_n(&g_cap_on, __ATOMIC_ACQUIRE) ? SMW_ENV : SMW_SAME;
     sm_note(s, w); if (n > SM_NB) w = SMW_ENV;
     if (w == SMW_SAME) { g_sm_ls_prev = p->e.lser; g_sm_ls_now = now.lser; }   // 读数：比对档红行带出判定时比的日志序号
