@@ -9,6 +9,9 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
 
 #if defined(__OHOS__)
 #define S2A_MODULE_TARGET "ohos"
@@ -28,6 +31,120 @@ int s2a_key_page_writable(module_t *m) {
 #include "../../ohos/native/tsd_ohos.h"
 #include "../../ohos/native/signed_module.h"
 #include <dlfcn.h>
+#endif
+
+#if !defined(__OHOS__)
+// Diablo III: Eternal Collection (Switch 2.7.7.92380, build 2607a74f5df7754cc0357b5df7e49693):
+// Fix ARM64 weak memory-ordering bugs in Blizzard's lock-free JobQueue and atomic helpers.
+//
+// Root cause of random SIGSEGV at main+0x1383a8 (addr=0x70, x17==NULL) on aggressive out-of-order
+// ARM64 cores (e.g. Snapdragon Oryon):
+//   1) JobQueue::Worker (0x515be8..0x515c18) and JobQueue::WaitAll (0x516140..0x516170) place
+//      `dmb ish` BEFORE `ldr w9, [x19, #4]` (writeIdx) instead of AFTER it, leaving NO acquire
+//      barrier between loading writeIdx and loading ring[readIdx] ({fn, arg} at 0x515c18 / 0x516170).
+//      Because ring[readIdx] has no address dependency on writeIdx, OoO ARM64 cores can speculatively
+//      load a stale {fn, arg} from 1024 slots earlier before observing the producer's writeIdx update
+//      and then execute a zombie job pointing at a dead/released stack frame (e.g. 0x133030 after
+//      SNOGroup::Release zeroed jobCtx[i].snoDef).
+//      Replace the 6-instruction signed `(w11 + 1) % 1024` at 0x515bfc & 0x516154 with `dmb ish` +
+//      `add w12, w11, #1; and w12, w12, #0x3ff` (readIdx is always in 0..1023), pairing cleanly with
+//      JobQueue::Enqueue's release barrier at 0x515fc0 (`dmb ish; str writeIdx`).
+//   2) JobQueue::WaitAll (0x516100) writes a redundant `state = 1` immediately overwritten by
+//      `state = 3` at 0x51610c with no release barrier; replace with `dmb ish; nop` so prior
+//      Enqueue writes happen-before `state = 3`.
+//   3) Blizzard's ARM64 atomic helpers at 0x45d050..0x45d088 invert the barrier direction
+//      (AtomicStore int/float do str-then-dmb; AtomicLoad int/float do dmb-then-ldr). Fix all four
+//      to proper release/acquire semantics.
+static void d3_apply_jobqueue_barrier_fix(const char *what, uint8_t *base, uint64_t image_len) {
+    if (!base || image_len <= 0x516200ull) return;
+    const char *jq_env = getenv("S2A_D3_JOBQUEUE_BARRIER_FIX");
+    if (jq_env && jq_env[0] == '0' && !jq_env[1]) return;
+
+    // Verify exact Diablo III 2.7.7.92380 JobQueue fingerprint before patching anything.
+    static const uint32_t orig_worker_hdr[5] = {
+        0xb98002cbu, // 0x515be8: ldrsw x11, [x22]       (readIdx)
+        0xd5033bbfu, // 0x515bec: dmb ish
+        0xb9400669u, // 0x515bf0: ldr w9, [x19, #0x4]    (writeIdx)
+        0x6b0b013fu, // 0x515bf4: cmp w9, w11
+        0x54000240u, // 0x515bf8: b.eq 0x515c40
+    };
+    static const uint32_t orig_enq_rel[2] = {
+        0xd5033bbfu, // 0x515fc0: dmb ish
+        0xb9000669u, // 0x515fc4: str w9, [x19, #0x4]    (writeIdx)
+    };
+    static const uint32_t orig_mod[6] = {
+        0x11000569u, // add w9, w11, #1
+        0x1110016au, // add w10, w11, #0x400
+        0x7100013fu, // cmp w9, #0
+        0x1a8bb54au, // csinc w10, w10, w11, lt
+        0x1216554au, // and w10, w10, #0xfffffc00
+        0x4b0a012cu, // sub w12, w9, w10
+    };
+    static const uint32_t fixed_mod[6] = {
+        0xd5033bbfu, // dmb ish (acquire barrier: order ldr writeIdx BEFORE ldp ring[readIdx])
+        0x1100056cu, // add w12, w11, #1
+        0x1200258cu, // and w12, w12, #0x3ff
+        0xd503201fu, // nop
+        0xd503201fu, // nop
+        0xd503201fu, // nop
+    };
+
+    if (memcmp(base + 0x515be8ull, orig_worker_hdr, sizeof(orig_worker_hdr)) != 0 ||
+        memcmp(base + 0x515fc0ull, orig_enq_rel, sizeof(orig_enq_rel)) != 0) {
+        return;
+    }
+
+    int jq_fixes = 0;
+    uint32_t *w_mod = (uint32_t *)(base + 0x515bfcull);
+    uint32_t *m_mod = (uint32_t *)(base + 0x516154ull);
+    if (memcmp(w_mod, orig_mod, sizeof(orig_mod)) == 0) {
+        memcpy(w_mod, fixed_mod, sizeof(fixed_mod));
+        jq_fixes |= 1;
+    }
+    if (memcmp(m_mod, orig_mod, sizeof(orig_mod)) == 0) {
+        memcpy(m_mod, fixed_mod, sizeof(fixed_mod));
+        jq_fixes |= 2;
+    }
+    uint32_t *w_st3 = (uint32_t *)(base + 0x516100ull);
+    if (w_st3[0] == 0x320003e8u && w_st3[1] == 0xb9000268u &&
+        w_st3[2] == 0x320007e8u && w_st3[3] == 0xb9000268u) {
+        w_st3[0] = 0xd5033bbfu; // dmb ish (order prior Enqueue writes BEFORE state = 3)
+        w_st3[1] = 0xd503201fu; // nop
+        jq_fixes |= 4;
+    }
+    uint32_t *at_si = (uint32_t *)(base + 0x45d050ull);
+    if (at_si[0] == 0xb9000001u && at_si[1] == 0xd5033bbfu && at_si[2] == 0xd65f03c0u) {
+        at_si[0] = 0x889ffc01u; // stlr w1, [x0] (release + trailing dmb ish = seq_cst)
+        jq_fixes |= 8;
+    }
+    uint32_t *at_li = (uint32_t *)(base + 0x45d060ull);
+    if (at_li[0] == 0xd5033bbfu && at_li[1] == 0xb9400000u && at_li[2] == 0xd65f03c0u) {
+        at_li[0] = 0x88dffc00u; // ldar w0, [x0] (acquire)
+        at_li[1] = 0xd5033bbfu; // dmb ish
+        jq_fixes |= 16;
+    }
+    uint32_t *at_sf = (uint32_t *)(base + 0x45d070ull);
+    if (at_sf[0] == 0xbd000000u && at_sf[1] == 0xd5033bbfu && at_sf[2] == 0xd65f03c0u) {
+        at_sf[0] = 0xd5033bbfu; // dmb ish (release before float store)
+        at_sf[1] = 0xbd000000u; // str s0, [x0]
+        jq_fixes |= 32;
+    }
+    uint32_t *at_lf = (uint32_t *)(base + 0x45d080ull);
+    if (at_lf[0] == 0xd5033bbfu && at_lf[1] == 0xbd400000u && at_lf[2] == 0xd65f03c0u) {
+        at_lf[0] = 0xbd400000u; // ldr s0, [x0]
+        at_lf[1] = 0xd5033bbfu; // dmb ish (acquire after float load)
+        jq_fixes |= 64;
+    }
+    if (jq_fixes) {
+        fprintf(stderr, "[s2a] D3 ARM64 JobQueue & atomic barrier fix (%s): mask=0x%x\n",
+                what ? what : "main", jq_fixes);
+#if defined(__ANDROID__)
+        __android_log_print(ANDROID_LOG_INFO, "S2Arm",
+                            "D3 ARM64 JobQueue & atomic barrier fix (%s): mask=0x%x",
+                            what ? what : "main", jq_fixes);
+#endif
+    }
+}
 #endif
 
 #define PAGE16 0x4000ull
@@ -298,6 +415,7 @@ int s2a_module_map_mem(const char *what, const char *fixups, size_t fixups_len, 
     if (far) { memcpy(m->base, raw, l->file_image_len); memcpy(a, raw + l->file_image_len, sz - l->file_image_len); }
     else memcpy(m->base, raw, sz);
     if (l2) memcpy(m->base + l->patch2_off, raw + sz, sz_all - sz);
+    d3_apply_jobqueue_barrier_fix(what, m->base, far ? l->file_image_len : sz);
     uint64_t *page = (uint64_t *)(m->base + l->key_page_off);
     memset(page, 0, PAGE16);
     for (unsigned k = 0; k < S2A_KEY_N; k++) page[l->key_idx[k]] = slot_off[k];
