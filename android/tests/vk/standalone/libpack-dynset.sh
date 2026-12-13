@@ -32,7 +32,8 @@ src=("$repo/android/tests/vk/t_replay_libpack_dynset.c" "$repo/graphics/nvn/repl
 
 binary="$out/test"
 cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -ffunction-sections -fdata-sections \
-    -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 "${inc[@]}" "${src[@]}" -Wl,--gc-sections -lvulkan -lpthread -lm -o "$binary"
+    -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 -DS2A_WRAP_BINDDS_TEST=1 "${inc[@]}" "${src[@]}" \
+    -Wl,--wrap=vkGetDeviceProcAddr -Wl,--gc-sections -lvulkan -lpthread -lm -o "$binary"
 
 export VK_ICD_FILENAMES="$S2A_LAVAPIPE_ICD" VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD"
 export VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
@@ -78,6 +79,13 @@ for ds in 0 1; do
     grep 'diag-flip ds=' "$out/diag-flip-$ds.log" | head -n 1
 done
 echo "  PASS diag-flip (ds=0 + ds=1: pre-built LibPack PSOs retain exact classification after 0->1 flip)"
+
+echo "=== 1d. Runtime isolation switch nvk_desc_range_bind=0 (DQ=1 & DQ=0 restore full [0, nset) + all dynamic offsets) ==="
+timeout 120 "$binary" "$out/shaders" --full-bind-off > "$out/full-bind-off.log" 2>&1 || { cat "$out/full-bind-off.log"; exit 1; }
+check_log "$out/full-bind-off.log" "full-bind-off"
+grep -q 'libpack dynset full-bind-off: failures=0' "$out/full-bind-off.log"
+grep -E 'diag:' "$out/full-bind-off.log"
+echo "  PASS full-bind-off (DQ=1 & DQ=0: nvk_desc_range_bind=0 restores full [0, nset) & ndyn=31, 0 VVL/SyncVal)"
 
 echo "=== 2. Cross-process driver cache + warm-marker domain isolation ==="
 cdir="$out/shared-cache/direct-cache/nvn-vk"
@@ -153,4 +161,59 @@ ovf480_bins=$(find "$ovf480_dir" -name '*.bin' | wc -l)
 [ "$ovf480_bins" -eq 0 ] || { echo "FAIL: 480B overflow wrote a blob ($ovf480_bins matches)"; exit 1; }
 echo "  PASS step-7c-on-ovf480 (480B overflows 480B buffer, persistent=0, zero writes)"
 
-echo "【绿】libpack-dynset 全套矩阵 + 跨进程双域缓存隔离通过（0 VVL/SyncVal 错误）"
+echo "=== 3. Partial-bind negative controls (exact rc=1 + exact spy assertion) ==="
+run_neg_mutant() {
+    local name="$1" target_rel="$2" anchor="$3" repl="$4" want_re="$5"
+    local target_abs="$repo/$target_rel"
+    local mut="$out/mut_${name}_$(basename "$target_rel")"
+    python3 - "$target_abs" "$mut" "$anchor" "$repl" <<'PYMUT'
+import pathlib, sys
+src, dst, a, b = sys.argv[1:]
+text = pathlib.Path(src).read_text(encoding="utf-8")
+if text.count(a) != 1:
+    raise SystemExit(f"mutation anchor count={text.count(a)} for: {a}")
+pathlib.Path(dst).write_text(text.replace(a, b, 1), encoding="utf-8")
+PYMUT
+    local mut_src=()
+    for f in "${src[@]}"; do
+        if [ "$f" = "$target_abs" ]; then mut_src+=("$mut"); else mut_src+=("$f"); fi
+    done
+    local mut_bin="$out/test_mut_${name}"
+    cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -ffunction-sections -fdata-sections \
+        -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 -DS2A_WRAP_BINDDS_TEST=1 -iquote "$(dirname "$target_abs")" "${inc[@]}" "${mut_src[@]}" \
+        -Wl,--wrap=vkGetDeviceProcAddr -Wl,--gc-sections -lvulkan -lpthread -lm -o "$mut_bin"
+    set +e
+    timeout 120 "$mut_bin" "$out/shaders" --matrix 1 1 > "$out/mut-${name}.log" 2>&1
+    local mrc=$?
+    set -e
+    if [ "$mrc" -ne 1 ]; then
+        echo "【红】负控 $name 退出码必须为 1（拒绝通过/超时/崩溃），实际 rc=$mrc" >&2
+        cat "$out/mut-${name}.log" >&2
+        exit 1
+    fi
+    if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/mut-${name}.log"; then
+        echo "【红】负控 $name 触发了无关的 VVL/SyncVal 错误" >&2
+        cat "$out/mut-${name}.log" >&2
+        exit 1
+    fi
+    local first_fail
+    first_fail=$(grep -m1 '^FAIL ' "$out/mut-${name}.log" || true)
+    if [ -z "$first_fail" ] || ! printf '%s\n' "$first_fail" | grep -qE "$want_re"; then
+        echo "【红】负控 $name 首条失败未命中预期断言 /$want_re/，实际首条：[$first_fail]" >&2
+        cat "$out/mut-${name}.log" >&2
+        exit 1
+    fi
+    echo "  PASS neg-$name (rc=$mrc, first_fail: $first_fail)"
+}
+run_neg_mutant "force-full" \
+    "android/native/nvn/backend_vulkan.c" \
+    "if (ok) { first = lo; cnt = hi - lo + 1u; }" \
+    "if (ok && 0) { first = lo; cnt = hi - lo + 1u; }" \
+    'spy\[1 D3-pure-dyn\]: got bp=0 \(0,2\) ndyn=4 want bp=0 \(1,1\) ndyn=4'
+run_neg_mutant "d7-layout-switch" \
+    "android/tests/vk/t_replay_libpack_dynset.c" \
+    "uint32_t rec_first = first, rec_cnt = cnt;" \
+    "uint32_t rec_first = first, rec_cnt = cnt; if (g_flag_dynset && bp == VK_PIPELINE_BIND_POINT_GRAPHICS && g_bds_spy_n > 0 && layout != g_bds_spy[0].layout && first == 0 && cnt == 2 && ndyn == 3) { rec_first = 1; rec_cnt = 1; }" \
+    'spy\[5 D7-layout-switch\]: got bp=0 \(1,1\) ndyn=3 want bp=0 \(0,2\) ndyn=3'
+
+echo "【绿】libpack-dynset 全套矩阵 + 局部绑定正测/负控 + 跨进程双域缓存隔离通过（0 VVL/SyncVal 错误）"

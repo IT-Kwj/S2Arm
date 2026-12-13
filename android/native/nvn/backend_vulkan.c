@@ -943,6 +943,7 @@ struct nvn_gpu_vk {
     int xfer_general, clear_batch;
     int xfer_batch;                 // 会话内固定；debug.s2a.nvk_xfer_batch 缺省 1
     int tex_upload_pool;            // 会话内固定；debug.s2a.nvk_tex_upload_pool 缺省 1
+    int desc_range_bind;            // 会话级冻结：多组管线按变化区间裁剪 vkCmdBindDescriptorSets（缺省 1；nvk_desc_range_bind=0 还原整段 [0, nset) 与全量动态偏移）
     struct desw_scratch *desw_scratch_spare;   // g_mu：跨段复用的非 BC 解排设备本地暂存块
     int fault_inject;
     uint64_t test_fail_signal;    // 测试钩子：让指定 signal 的段表现为 fence 失败
@@ -4153,6 +4154,7 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
             g.lp_dynset_limit = 0u;
         }
     }
+    g.desc_range_bind = nvn_plat_flag("nvk_desc_range_bind", 1) != 0;
     g.vbuf_batch = nvn_plat_flag("nvk_replay_cpu_cuts", 1) != 0;
     g.xfer_general = nvn_plat_flag("nvk_xfer_general", 1) != 0;
     g.clear_batch = nvn_plat_flag("nvk_clear_batch", 1) != 0;
@@ -10232,13 +10234,39 @@ static int prs_plan(struct nvn_gpu_cmd_s *, const struct nvn_gpu_pipe_s *, int, 
 static int prs_take(struct nvn_gpu_cmd_s *, const struct nvn_gpu_pipe_s *, uint32_t, uint64_t, const struct pool_set_info *, VkDescriptorSet *, int *, uint32_t *);
 static void prs_mark(struct nvn_gpu_cmd_s *, uint32_t, const struct pool_set_info *);
 static int prs_apply(struct nvn_gpu_cmd_s *, const struct prs_plan *, uint32_t, const uint32_t *);
-static void bind_current_descriptor_sets(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, int compute) {
-    uint32_t offs[32], no = 0;   // 动态偏移按（组号、组内动态序号）拼接，重绑时所有组一起给出。
-    if (p->dyn_all) for (uint32_t s = 0; s < p->nset && s < 4; s++) for (uint32_t k = 0; k < p->ndyn[s]; k++) offs[no++] = c->dyn_off[s][k];
+static inline uint32_t desc_bind_mask(const struct nvn_gpu_pipe_s *p, uint32_t dirty, uint8_t dynd) {
+    uint32_t mask = dirty;
+    if (dynd && p->dyn_all)
+        for (uint32_t s = 0; s < p->nset && s < 4; s++)
+            if (p->ndyn[s]) mask |= 1u << s;
+    return mask;
+}
+
+static void bind_current_descriptor_sets(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p,
+                                         int compute, uint32_t bind_mask) {
+    uint32_t first = 0, cnt = p->nset;
+    if (g.desc_range_bind && p->nset > 1 && bind_mask) {
+        uint32_t lo = p->nset, hi = 0;
+        for (uint32_t s = 0; s < p->nset && s < 4; s++) {
+            if (!(bind_mask & (1u << s))) continue;
+            if (s < lo) lo = s;
+            hi = s;
+        }
+        if (lo <= hi) {
+            int ok = 1;
+            for (uint32_t s = 0; s < p->nset && s < 4; s++)
+                if (!c->desc_sets[s]) { ok = 0; break; }
+            if (ok) { first = lo; cnt = hi - lo + 1u; }
+        }
+    }
+    uint32_t offs[32], no = 0;   // 动态偏移按（组号、组内动态序号）拼接，只收集本次绑定区间 [first, first+cnt) 内的组。
+    if (p->dyn_all)
+        for (uint32_t s = first; s < first + cnt && s < 4; s++)
+            for (uint32_t k = 0; k < p->ndyn[s]; k++) offs[no++] = c->dyn_off[s][k];
     if (__builtin_expect(dq_drain_diag_on(), 0))
-        dq_dd_note_bindds(p->diag_bind_cls, no, p->diag_dyn_co_static);
+        dq_dd_note_bindds(p->diag_bind_cls, no, p->diag_dyn_co_static, p->nset, first, cnt);
     vkCmdBindDescriptorSets(c->cb, compute ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS,
-                            p->layout, 0, p->nset, c->desc_sets, no, no ? offs : NULL);
+                            p->layout, first, cnt, c->desc_sets + first, no, no ? offs : NULL);
 }
 
 static int update_dynamic_offsets(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, int compute) {
@@ -10413,7 +10441,7 @@ static __attribute__((noinline)) int bind_descriptor_groups_write(
     const uint64_t t3 = tm ? now_ns() : 0;
     c->desc_dirty = 0; c->dyn_dirty = 0;
     if (dirty || dynd) {
-        bind_current_descriptor_sets(c, p, compute);
+        bind_current_descriptor_sets(c, p, compute, desc_bind_mask(p, dirty, dynd));
         if (tm && !dirty) __atomic_fetch_add(&g_dyn_rebind, 1, __ATOMIC_RELAXED);
     }
     if (tm) { const uint64_t t4 = now_ns();
@@ -10456,7 +10484,7 @@ static int bind_descriptor_groups(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_
     if (!update_dynamic_offsets(c, p, compute)) return 0;
     const uint64_t t3 = tm ? now_ns() : 0;
     c->desc_dirty = 0; c->dyn_dirty = 0;
-    bind_current_descriptor_sets(c, p, compute);
+    bind_current_descriptor_sets(c, p, compute, desc_bind_mask(p, 0, 1));
     if (tm) {
         const uint64_t t4 = now_ns();
         __atomic_fetch_add(&g_dyn_rebind, 1, __ATOMIC_RELAXED);

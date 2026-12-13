@@ -43,8 +43,43 @@ static int g_flag_memo = 1;
 static int g_flag_dq = 1;
 static int g_flag_cold = 0;
 static int g_flag_ddiag = 0;
+
+#ifdef S2A_WRAP_BINDDS_TEST
+extern PFN_vkVoidFunction __real_vkGetDeviceProcAddr(VkDevice dev, const char *name);
+static PFN_vkCmdBindDescriptorSets g_real_bds;
+typedef struct { uint32_t bp, first, cnt, ndyn; VkPipelineLayout layout; } bds_spy_rec_t;
+static pthread_mutex_t g_bds_spy_mu = PTHREAD_MUTEX_INITIALIZER;
+static bds_spy_rec_t g_bds_spy[64];
+static uint32_t g_bds_spy_n;
+static void bds_spy_reset(void) {
+    pthread_mutex_lock(&g_bds_spy_mu);
+    g_bds_spy_n = 0;
+    pthread_mutex_unlock(&g_bds_spy_mu);
+}
+static VKAPI_ATTR void VKAPI_CALL spy_vkCmdBindDescriptorSets(
+        VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout layout,
+        uint32_t first, uint32_t cnt, const VkDescriptorSet *sets,
+        uint32_t ndyn, const uint32_t *offs) {
+    pthread_mutex_lock(&g_bds_spy_mu);
+    if (g_bds_spy_n < 64) {
+        uint32_t rec_first = first, rec_cnt = cnt;
+        g_bds_spy[g_bds_spy_n++] = (bds_spy_rec_t){(uint32_t)bp, rec_first, rec_cnt, ndyn, layout};
+    }
+    pthread_mutex_unlock(&g_bds_spy_mu);
+    g_real_bds(cb, bp, layout, first, cnt, sets, ndyn, offs);
+}
+PFN_vkVoidFunction __wrap_vkGetDeviceProcAddr(VkDevice dev, const char *name) {
+    PFN_vkVoidFunction fn = __real_vkGetDeviceProcAddr(dev, name);
+    if (fn && name && strcmp(name, "vkCmdBindDescriptorSets") == 0) {
+        g_real_bds = (PFN_vkCmdBindDescriptorSets)fn;
+        return (PFN_vkVoidFunction)spy_vkCmdBindDescriptorSets;
+    }
+    return fn;
+}
+#endif
 static int g_flag_pipe_cache = 0;
 static int g_flag_no_gpl = 0;
+static int g_flag_desc_range_bind = -1;
 
 static char g_bds_log[1024];
 static char g_rec_log[1024];
@@ -70,6 +105,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_cold_guard")) return g_flag_cold;
     if (!strcmp(name, "nvk_dq_drain_diag")) return g_flag_ddiag;
     if (!strcmp(name, "nvk_pipe_cache")) return g_flag_pipe_cache;
+    if (!strcmp(name, "nvk_desc_range_bind") && g_flag_desc_range_bind >= 0) return g_flag_desc_range_bind;
     if (!strcmp(name, "nvk_gpl") && g_flag_no_gpl) return 0;
     return backend_fixture_flag(name, dflt);
 }
@@ -388,6 +424,9 @@ static void run_draw_sequence(const char *tag, const uint8_t *cs_spv, size_t cs_
     p_draw dr = {0}; dr.prim = 4; dr.count = 3; dr.instances = 1;
 
     /* === SINGLE COMMAND BUFFER covering D1..D8c with independent tile pixels === */
+#ifdef S2A_WRAP_BINDDS_TEST
+    bds_spy_reset();
+#endif
     {
         nvn_gpu_cmd cmd = next_cmd();
         pass_began = 0; g_pass_load_keep = 0;
@@ -509,6 +548,62 @@ static void run_draw_sequence(const char *tag, const uint8_t *cs_spv, size_t cs_
         nvn_gpu_buf_release(rb2, NULL, NULL);
         check_tile_approx(img2, 7, 200, 50, 50, 255, "freshCB-D9-recovery");
     }
+
+#ifdef S2A_WRAP_BINDDS_TEST
+    {
+        pthread_mutex_lock(&g_bds_spy_mu);
+        uint32_t nrec = g_bds_spy_n;
+        bds_spy_rec_t recs[64];
+        if (nrec > 64) nrec = 64;
+        memcpy(recs, g_bds_spy, nrec * sizeof recs[0]);
+        pthread_mutex_unlock(&g_bds_spy_mu);
+        CHECK(nrec == 9, "%s spy: expected 9 BindDS calls, got %u", tag, nrec);
+        if (nrec == 9) {
+            if (g_flag_dynset && g_flag_memo) {
+                /* Exact partial-bind sequence verification on real driver vkCmdBindDescriptorSets
+                 * (when nvk_desc_range_bind=0, all graphics binds restore full [0, nset) + full dynamic offsets):
+                 * [0] D1 fresh CB:           (0, 2, 4)
+                 * (D2 clean-skip: no call)
+                 * [1] D3 pure dyn offset:    (1, 1, 4) [full: (0, 2, 4)] same layout
+                 * [2] D4 pure tex swap:      (0, 1, 0) [full: (0, 2, 4)] same layout
+                 * [3] D5 set1 buf/hi-offset: (1, 1, 4) [full: (0, 2, 4)] same layout
+                 * [4] D6 both sets dirty:    (0, 2, 4) same layout (single call, not split!)
+                 * [5] D7 layout switch (B):  (0, 2, 3) different layout
+                 * [6] D8a CS dispatch:       COMPUTE (0, 1, 0)
+                 * [7] D8c post-CS+clear:     (0, 2, 4) same layout as D1
+                 * [8] D9 fresh CB:           (0, 2, 4) same layout as D1 */
+                const int full_bind = (g_flag_desc_range_bind == 0);
+                const struct { uint32_t bp, first, cnt, ndyn; int same_pl0; const char *name; } want[9] = {
+                    { VK_PIPELINE_BIND_POINT_GRAPHICS, 0, 2, 4,  1, "D1-init" },
+                    { VK_PIPELINE_BIND_POINT_GRAPHICS, full_bind ? 0u : 1u, full_bind ? 2u : 1u, 4,  1, "D3-pure-dyn" },
+                    { VK_PIPELINE_BIND_POINT_GRAPHICS, 0, full_bind ? 2u : 1u, full_bind ? 4u : 0u,  1, "D4-pure-tex" },
+                    { VK_PIPELINE_BIND_POINT_GRAPHICS, full_bind ? 0u : 1u, full_bind ? 2u : 1u, 4,  1, "D5-set1-hi-off" },
+                    { VK_PIPELINE_BIND_POINT_GRAPHICS, 0, 2, 4,  1, "D6-both-dirty" },
+                    { VK_PIPELINE_BIND_POINT_GRAPHICS, 0, 2, 3, -1, "D7-layout-switch" },
+                    { VK_PIPELINE_BIND_POINT_COMPUTE,  0, 1, 0,  0, "D8a-compute" },
+                    { VK_PIPELINE_BIND_POINT_GRAPHICS, 0, 2, 4,  1, "D8c-post-cs-clear" },
+                    { VK_PIPELINE_BIND_POINT_GRAPHICS, 0, 2, 4,  1, "D9-fresh-cb" },
+                };
+                for (int i = 0; i < 9; i++) {
+                    CHECK(recs[i].bp == want[i].bp && recs[i].first == want[i].first &&
+                          recs[i].cnt == want[i].cnt && recs[i].ndyn == want[i].ndyn,
+                          "%s spy[%d %s]: got bp=%u (%u,%u) ndyn=%u want bp=%u (%u,%u) ndyn=%u",
+                          tag, i, want[i].name, recs[i].bp, recs[i].first, recs[i].cnt, recs[i].ndyn,
+                          want[i].bp, want[i].first, want[i].cnt, want[i].ndyn);
+                    if (want[i].same_pl0 > 0)
+                        CHECK(recs[i].layout == recs[0].layout, "%s spy[%d %s]: expected same layout", tag, i, want[i].name);
+                    else if (want[i].same_pl0 < 0)
+                        CHECK(recs[i].layout != recs[0].layout, "%s spy[%d %s]: expected different layout", tag, i, want[i].name);
+                }
+            } else {
+                for (int i = 0; i < 9; i++) {
+                    CHECK(recs[i].first == 0 && recs[i].cnt == 1,
+                          "%s spy[%d] OFF: got (%u,%u) want (0,1)", tag, i, recs[i].first, recs[i].cnt);
+                }
+            }
+        }
+    }
+#endif
 
     rp_draw_reset(); rp_shader_reset();
     nvn_gpu_buf_release(c_ub, NULL, NULL); nvn_gpu_buf_release(c_sb, NULL, NULL);
@@ -735,22 +830,66 @@ int main(int argc, char **argv) {
         nvn_gpu_err ce = {0};
         CHECK(OK(nvn_gpu_close(5000000000ull, &ce)), "diag-flip close");
         unsigned long long lp_split = 0, lp_mixed = 0, lp_dyn = 0, lp_stc = 0, nonlib = 0, cs = 0, in = 0;
+        unsigned long long rng_s01 = 0, rng_s1 = 0, rng_s0 = 0;
         unsigned long long ndyn = 0, co_stc = 0, mh = 0, mm = 0, rec_ns = 0, rec_cnt = 0;
         int parsed = sscanf(g_bds_log,
-            "nvk dq-drain-sites: bindds=[lp_split=%llu,lp_mixed=%llu,lp_dyn=%llu,lp_stc=%llu,nonlib=%llu,cs=%llu,int=%llu] ndyn=%llu co_stc=%llu memo=[hit=%llu,miss=%llu] rec_bind_ns=%llu rec_bind_cnt=%llu",
-            &lp_split, &lp_mixed, &lp_dyn, &lp_stc, &nonlib, &cs, &in, &ndyn, &co_stc, &mh, &mm, &rec_ns, &rec_cnt);
-        CHECK(parsed == 13, "diag-flip ds=%d unparsed: '%s'", ds, g_bds_log);
+            "nvk dq-drain-sites: bindds=[lp_split=%llu,lp_mixed=%llu,lp_dyn=%llu,lp_stc=%llu,nonlib=%llu,cs=%llu,int=%llu] rng=[s01=%llu,s1=%llu,s0=%llu] ndyn=%llu co_stc=%llu memo=[hit=%llu,miss=%llu] rec_bind_ns=%llu rec_bind_cnt=%llu",
+            &lp_split, &lp_mixed, &lp_dyn, &lp_stc, &nonlib, &cs, &in,
+            &rng_s01, &rng_s1, &rng_s0, &ndyn, &co_stc, &mh, &mm, &rec_ns, &rec_cnt);
+        CHECK(parsed == 16, "diag-flip ds=%d unparsed: '%s'", ds, g_bds_log);
         if (ds == 1) {
-            CHECK(lp_split > 0 && lp_mixed == 0 && nonlib == 0 && co_stc == 0 && rec_cnt > 0,
+            CHECK(lp_split > 0 && lp_mixed == 0 && nonlib == 0 && co_stc == 0 && rec_cnt > 0 &&
+                  rng_s01 == lp_split && rng_s1 == 0 && rng_s0 == 0,
                   "diag-flip ds=1 misclassified: %s", g_bds_log);
         } else {
-            CHECK(lp_mixed > 0 && lp_split == 0 && nonlib == 0 && co_stc > 0 && rec_cnt > 0,
+            CHECK(lp_mixed > 0 && lp_split == 0 && nonlib == 0 && co_stc > 0 && rec_cnt > 0 &&
+                  rng_s01 == 0 && rng_s1 == 0 && rng_s0 == 0,
                   "diag-flip ds=0 misclassified: %s", g_bds_log);
         }
         printf("  diag-flip ds=%d: %s\n", ds, g_bds_log);
         s2a_vk_device_destroy(&g_dev, 1);
         free(vs_spv); free(fa_spv); free(fb_spv); free(cs_spv);
         printf("libpack dynset diag-flip ds=%d: failures=%d\n", ds, g_fail);
+        return g_fail ? 1 : 0;
+    }
+
+    /* Mode 4: Runtime isolation switch nvk_desc_range_bind=0 (restores full [0, nset) + all dynamic offsets) */
+    if (argc == 3 && !strcmp(argv[2], "--full-bind-off")) {
+        for (int dq = 1; dq >= 0; dq--) {
+            char tag[64];
+            snprintf(tag, sizeof tag, "full-bind-off-dq%d", dq);
+            g_flag_dq = dq; g_flag_memo = 1; g_flag_dynset = 1; g_flag_cold = 0;
+            g_flag_desc_range_bind = 0;
+            g_flag_ddiag = (dq == 1) ? 1 : 0;
+            g_flag_pipe_cache = 0;
+            g_bds_log[0] = 0;
+            g_rec_log[0] = 0;
+            memset(&g_desc, 0, sizeof g_desc); g_desc.host_device = &g_dev; g_desc.app_label = tag;
+            CHECK(open_backend(), "%s open", tag);
+            run_draw_sequence(tag, cs_spv, cs_n);
+            nvn_gpu_err ce = {0};
+            CHECK(OK(nvn_gpu_close(5000000000ull, &ce)), "%s close", tag);
+            if (g_flag_ddiag) {
+                unsigned long long lp_split = 0, lp_mixed = 0, lp_dyn = 0, lp_stc = 0, nonlib = 0, cs = 0, in = 0;
+                unsigned long long rng_s01 = 0, rng_s1 = 0, rng_s0 = 0;
+                unsigned long long ndyn = 0, co_stc = 0, mh = 0, mm = 0, rec_ns = 0, rec_cnt = 0;
+                int parsed = sscanf(g_bds_log,
+                    "nvk dq-drain-sites: bindds=[lp_split=%llu,lp_mixed=%llu,lp_dyn=%llu,lp_stc=%llu,nonlib=%llu,cs=%llu,int=%llu] rng=[s01=%llu,s1=%llu,s0=%llu] ndyn=%llu co_stc=%llu memo=[hit=%llu,miss=%llu] rec_bind_ns=%llu rec_bind_cnt=%llu",
+                    &lp_split, &lp_mixed, &lp_dyn, &lp_stc, &nonlib, &cs, &in,
+                    &rng_s01, &rng_s1, &rng_s0, &ndyn, &co_stc, &mh, &mm, &rec_ns, &rec_cnt);
+                CHECK(parsed == 16, "%s bindds diag line missing/unparsed: '%s'", tag, g_bds_log);
+                CHECK(lp_split == 8 && lp_mixed == 0 && co_stc == 0 &&
+                      rng_s01 == 8 && rng_s1 == 0 && rng_s0 == 0 &&
+                      ndyn == 31 && cs == 1 && mh > 0 && mm > 0 &&
+                      rec_cnt == lp_split + cs,
+                      "%s full-bind-off diag: split=%llu rng=%llu/%llu/%llu ndyn=%llu cs=%llu rec=%llu",
+                      tag, lp_split, rng_s01, rng_s1, rng_s0, ndyn, cs, rec_cnt);
+                printf("  %s diag: %s\n", tag, g_bds_log);
+            }
+        }
+        s2a_vk_device_destroy(&g_dev, 1);
+        free(vs_spv); free(fa_spv); free(fb_spv); free(cs_spv);
+        printf("libpack dynset full-bind-off: failures=%d\n", g_fail);
         return g_fail ? 1 : 0;
     }
 
@@ -805,25 +944,31 @@ int main(int argc, char **argv) {
                 CHECK(OK(nvn_gpu_close(5000000000ull, &ce)), "%s close", tag);
                 if (g_flag_ddiag) {
                     unsigned long long lp_split = 0, lp_mixed = 0, lp_dyn = 0, lp_stc = 0, nonlib = 0, cs = 0, in = 0;
+                    unsigned long long rng_s01 = 0, rng_s1 = 0, rng_s0 = 0;
                     unsigned long long ndyn = 0, co_stc = 0, mh = 0, mm = 0, rec_ns = 0, rec_cnt = 0;
                     int parsed = sscanf(g_bds_log,
-                        "nvk dq-drain-sites: bindds=[lp_split=%llu,lp_mixed=%llu,lp_dyn=%llu,lp_stc=%llu,nonlib=%llu,cs=%llu,int=%llu] ndyn=%llu co_stc=%llu memo=[hit=%llu,miss=%llu] rec_bind_ns=%llu rec_bind_cnt=%llu",
-                        &lp_split, &lp_mixed, &lp_dyn, &lp_stc, &nonlib, &cs, &in, &ndyn, &co_stc, &mh, &mm, &rec_ns, &rec_cnt);
-                    CHECK(parsed == 13, "%s bindds diag line missing/unparsed: '%s'", tag, g_bds_log);
+                        "nvk dq-drain-sites: bindds=[lp_split=%llu,lp_mixed=%llu,lp_dyn=%llu,lp_stc=%llu,nonlib=%llu,cs=%llu,int=%llu] rng=[s01=%llu,s1=%llu,s0=%llu] ndyn=%llu co_stc=%llu memo=[hit=%llu,miss=%llu] rec_bind_ns=%llu rec_bind_cnt=%llu",
+                        &lp_split, &lp_mixed, &lp_dyn, &lp_stc, &nonlib, &cs, &in,
+                        &rng_s01, &rng_s1, &rng_s0, &ndyn, &co_stc, &mh, &mm, &rec_ns, &rec_cnt);
+                    CHECK(parsed == 16, "%s bindds diag line missing/unparsed: '%s'", tag, g_bds_log);
                     /* Negative control: rec_bind_ns/cnt reported on bindds line even when BindDescriptorSets falls outside top_ops (Top3)! */
                     CHECK(g_rec_log[0] != 0 && rec_cnt > 0 && rec_ns > 0,
                           "%s bindds rec_bind missing: cnt=%llu ns=%llu rec_line='%s'", tag, rec_cnt, rec_ns, g_rec_log);
                     /* D2 clean-skip check: 9 graphics draws (D1, D2-same, D3, D4, D5, D6, D7, D8c, D9) emit exactly 8 graphics binds (D2 skipped)! */
                     if (ds == 1) {
-                        CHECK(lp_split == 8 && lp_mixed == 0 && co_stc == 0 && ndyn > 0 && cs == 1 && mh > 0 && mm > 0 &&
+                        CHECK(lp_split == 8 && lp_mixed == 0 && co_stc == 0 &&
+                              rng_s01 == 5 && rng_s1 == 2 && rng_s0 == 1 &&
+                              ndyn == 27 && cs == 1 && mh > 0 && mm > 0 &&
                               rec_cnt == lp_split + cs,
-                              "%s ON diag: split=%llu mixed=%llu co_stc=%llu ndyn=%llu cs=%llu memo=%llu/%llu rec=%llu/%lluns",
-                              tag, lp_split, lp_mixed, co_stc, ndyn, cs, mh, mm, rec_cnt, rec_ns);
+                              "%s ON diag: split=%llu mixed=%llu rng=%llu/%llu/%llu co_stc=%llu ndyn=%llu cs=%llu memo=%llu/%llu rec=%llu/%lluns",
+                              tag, lp_split, lp_mixed, rng_s01, rng_s1, rng_s0, co_stc, ndyn, cs, mh, mm, rec_cnt, rec_ns);
                     } else {
-                        CHECK(lp_mixed == 8 && lp_split == 0 && co_stc > 0 && ndyn > 0 && cs == 1 && mh > 0 && mm > 0 &&
+                        CHECK(lp_mixed == 8 && lp_split == 0 && co_stc > 0 &&
+                              rng_s01 == 0 && rng_s1 == 0 && rng_s0 == 0 &&
+                              ndyn == 31 && cs == 1 && mh > 0 && mm > 0 &&
                               rec_cnt == lp_mixed + cs,
-                              "%s OFF diag: split=%llu mixed=%llu co_stc=%llu ndyn=%llu cs=%llu memo=%llu/%llu rec=%llu/%lluns",
-                              tag, lp_split, lp_mixed, co_stc, ndyn, cs, mh, mm, rec_cnt, rec_ns);
+                              "%s OFF diag: split=%llu mixed=%llu rng=%llu/%llu/%llu co_stc=%llu ndyn=%llu cs=%llu memo=%llu/%llu rec=%llu/%lluns",
+                              tag, lp_split, lp_mixed, rng_s01, rng_s1, rng_s0, co_stc, ndyn, cs, mh, mm, rec_cnt, rec_ns);
                     }
                     printf("  %s diag: %s\n", tag, g_bds_log);
                     printf("  %s rec : %s\n", tag, g_rec_log);

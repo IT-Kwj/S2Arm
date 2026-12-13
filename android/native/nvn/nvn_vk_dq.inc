@@ -129,6 +129,7 @@ enum dq_bds_cls {
     DQ_BDS_N
 };
 static uint64_t g_dq_dd_bds_cnt[DQ_BDS_N];
+static uint64_t g_dq_dd_bds_rng[3]; // 动静拆分双组绑定区间（cls==DQ_BDS_LP_SPLIT && nset==2）：[0]=s01(cnt==2), [1]=s1(first==1,cnt==1), [2]=s0(first==0,cnt==1)
 static uint64_t g_dq_dd_bds_ndyn;
 static uint64_t g_dq_dd_bds_co_stc;
 static uint64_t g_dq_dd_memo_hit;
@@ -139,9 +140,14 @@ static _Thread_local uint8_t g_dq_tls_bds_user;
 static DQ_U inline int dq_drain_diag_on(void) {
     return atomic_load_explicit(&g_dq_drain_diag, memory_order_relaxed) != 0;
 }
-static DQ_U void dq_dd_note_bindds(uint8_t cls, uint32_t ndyn, uint32_t co_stc) {
+static DQ_U void dq_dd_note_bindds(uint8_t cls, uint32_t ndyn, uint32_t co_stc,
+                                   uint32_t nset, uint32_t first, uint32_t cnt) {
     g_dq_tls_bds_user = 1;
     if (cls < DQ_BDS_INTERNAL) __atomic_fetch_add(&g_dq_dd_bds_cnt[cls], 1, __ATOMIC_RELAXED);
+    if (cls == DQ_BDS_LP_SPLIT && nset == 2) {
+        const unsigned ri = cnt >= 2 ? 0u : (first >= 1 ? 1u : 2u);
+        __atomic_fetch_add(&g_dq_dd_bds_rng[ri], 1, __ATOMIC_RELAXED);
+    }
     if (ndyn) __atomic_fetch_add(&g_dq_dd_bds_ndyn, ndyn, __ATOMIC_RELAXED);
     if (co_stc) __atomic_fetch_add(&g_dq_dd_bds_co_stc, co_stc, __ATOMIC_RELAXED);
 }
@@ -152,6 +158,8 @@ static DQ_U void dq_dd_note_desc_memo(uint32_t hit, uint32_t miss) {
 static void dq_drain_diag_reset_baseline(void) {
     for (int i = 0; i < DQ_BDS_N; i++)
         (void)__atomic_exchange_n(&g_dq_dd_bds_cnt[i], 0, __ATOMIC_RELAXED);
+    for (int i = 0; i < 3; i++)
+        (void)__atomic_exchange_n(&g_dq_dd_bds_rng[i], 0, __ATOMIC_RELAXED);
     (void)__atomic_exchange_n(&g_dq_dd_bds_ndyn, 0, __ATOMIC_RELAXED);
     (void)__atomic_exchange_n(&g_dq_dd_bds_co_stc, 0, __ATOMIC_RELAXED);
     (void)__atomic_exchange_n(&g_dq_dd_memo_hit, 0, __ATOMIC_RELAXED);
@@ -164,11 +172,13 @@ static void dq_drain_diag_reset_baseline(void) {
 static DQ_U void dq_drain_diag_flush(int force) {
     (void)force;
     if (!dq_drain_diag_on()) return;
-    uint64_t bds_cnt[DQ_BDS_N], tot_bds = 0, tot_rec = 0, tot_rec_ns = 0;
+    uint64_t bds_cnt[DQ_BDS_N], bds_rng[3], tot_bds = 0, tot_rec = 0, tot_rec_ns = 0;
     for (int i = 0; i < DQ_BDS_N; i++) {
         bds_cnt[i] = __atomic_exchange_n(&g_dq_dd_bds_cnt[i], 0, __ATOMIC_RELAXED);
         tot_bds += bds_cnt[i];
     }
+    for (int i = 0; i < 3; i++)
+        bds_rng[i] = __atomic_exchange_n(&g_dq_dd_bds_rng[i], 0, __ATOMIC_RELAXED);
     const uint64_t bds_ndyn = __atomic_exchange_n(&g_dq_dd_bds_ndyn, 0, __ATOMIC_RELAXED);
     const uint64_t bds_co_stc = __atomic_exchange_n(&g_dq_dd_bds_co_stc, 0, __ATOMIC_RELAXED);
     const uint64_t memo_hit = __atomic_exchange_n(&g_dq_dd_memo_hit, 0, __ATOMIC_RELAXED);
@@ -188,9 +198,9 @@ static DQ_U void dq_drain_diag_flush(int force) {
         nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", rline);
     }
     if (tot_bds || memo_hit || memo_miss || rec_bind_cnt) {
-        char line[448];
+        char line[512];
         snprintf(line, sizeof line,
-            "nvk dq-drain-sites: bindds=[lp_split=%llu,lp_mixed=%llu,lp_dyn=%llu,lp_stc=%llu,nonlib=%llu,cs=%llu,int=%llu] ndyn=%llu co_stc=%llu memo=[hit=%llu,miss=%llu] rec_bind_ns=%llu rec_bind_cnt=%llu",
+            "nvk dq-drain-sites: bindds=[lp_split=%llu,lp_mixed=%llu,lp_dyn=%llu,lp_stc=%llu,nonlib=%llu,cs=%llu,int=%llu] rng=[s01=%llu,s1=%llu,s0=%llu] ndyn=%llu co_stc=%llu memo=[hit=%llu,miss=%llu] rec_bind_ns=%llu rec_bind_cnt=%llu",
             (unsigned long long)bds_cnt[DQ_BDS_LP_SPLIT],
             (unsigned long long)bds_cnt[DQ_BDS_LP_MIXED],
             (unsigned long long)bds_cnt[DQ_BDS_LP_DYN],
@@ -198,6 +208,9 @@ static DQ_U void dq_drain_diag_flush(int force) {
             (unsigned long long)bds_cnt[DQ_BDS_NONLIB_GFX],
             (unsigned long long)bds_cnt[DQ_BDS_COMPUTE],
             (unsigned long long)bds_cnt[DQ_BDS_INTERNAL],
+            (unsigned long long)bds_rng[0],
+            (unsigned long long)bds_rng[1],
+            (unsigned long long)bds_rng[2],
             (unsigned long long)bds_ndyn,
             (unsigned long long)bds_co_stc,
             (unsigned long long)memo_hit,
