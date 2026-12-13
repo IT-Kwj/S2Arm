@@ -130,10 +130,10 @@ public class PatchProbe {
   ck(CommunityPatchSettings.table(act,T)==null,"content dir without a table: null");
   Files.writeString(rev.resolve("cpatch.tsv"),mk8d); ck(mk8d.equals(CommunityPatchSettings.table(act,T)),"content dir: file read");
   // 真机导入后内容目录里的文件是指向 objects/ 的链接（GameInstall）：照样读得到
-  Path obj=Files.createDirectories(tmp.resolve("games/"+T+"/objects/5e")); Files.writeString(obj.resolve("5e42"),mk8d); Files.delete(rev.resolve("cpatch.tsv")); Files.createSymbolicLink(rev.resolve("cpatch.tsv"),rev.relativize(obj.resolve("5e42")));
-  ck(mk8d.equals(CommunityPatchSettings.table(act,T)),"content dir: symlink into objects read");
+  String body=Files.readString(rev.resolve("cpatch.tsv")); Path obj=Files.createDirectories(tmp.resolve("games/"+T+"/objects/5e")); Files.writeString(obj.resolve("5e42"),body); Files.delete(rev.resolve("cpatch.tsv")); Files.createSymbolicLink(rev.resolve("cpatch.tsv"),rev.relativize(obj.resolve("5e42")));
+  ck(body.equals(CommunityPatchSettings.table(act,T)),"content dir: symlink into objects read");
   Files.delete(rev.resolve("cpatch.tsv")); Files.createSymbolicLink(rev.resolve("cpatch.tsv"),Path.of("gone")); ck(CommunityPatchSettings.table(act,T)==null,"content dir: dangling link = no table");
-  Files.delete(rev.resolve("cpatch.tsv")); Files.writeString(rev.resolve("cpatch.tsv"),mk8d);
+  Files.delete(rev.resolve("cpatch.tsv")); Files.writeString(rev.resolve("cpatch.tsv"),body);
   Path inPlace=Files.createDirectories(tmp.resolve("shared/exefs")); Files.writeString(inPlace.resolve("cpatch.tsv"),"x");
   BootContract.next=new BootContract.Game(T,"exefs/main.patched.bin",null,false,tmp.resolve("shared").toString(),"revisions/r1");
   ck("x".equals(CommunityPatchSettings.table(act,T)),"in-place root: read there");
