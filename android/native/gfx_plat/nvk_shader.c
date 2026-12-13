@@ -2754,9 +2754,14 @@ static int warm_outputs_ok(const struct entry *e, const struct nvk_warm_draw *dr
 }
 
 // Compare ordinary textures and texel buffers to the request, separately from descriptor arrays.
-static int lib_sampled_numeric_ok(struct entry *e, const struct facts *f) {
+// 1 = 相符（记 numeric_checked）；0 = 证出不符；-1 = 证不出（缺声明 / 缺事实 / 坐标不认）。一项证不出不挡后面的项：后面证出不符照样是 0。
+// 计算阶段的存储图像也核：出包时没有图像格式事实，没写具体格式的一律按浮点声明；实绑整数图时，小整数按位当浮点写是非规格化数，
+//   写出来的值靠不住（光照剔除 / 间接参数这类整数缓冲全靠它）。声明了具体格式的（原子操作的 R32ui 一类）由派发处按声明建视图，不在这里判。
+//   图形阶段的请求不带图像槽事实，照旧不看。
+static int lib_sampled_numeric(struct entry *e, const struct s2a_compile_texture_src *tex, int ntex) {
     if (!e->prog.lib_sourced || e->numeric_checked) return 1;
     const struct rp_prog *p = &e->prog;
+    int unproven = 0;
     for (int st = 0; st < RP_PROG_STAGES; st++) {
         for (uint32_t i = 0; i < p->nent[st]; i++) {
             const nvn_gpu_layout_ent *b = &rp_prog_ent(p, st)[i];
@@ -2773,12 +2778,16 @@ static int lib_sampled_numeric_ok(struct entry *e, const struct facts *f) {
                 const struct rp_uword *u = &p->usrc[b->src_reg2].tex;
                 if (u->pair || u->sid || u->off % 4) goto unproven;
                 bank = u->reg + 3; word = u->off / 4;
+            } else if (b->src_kind == NVN_RB_IMG && p->is_compute) {
+                if (rp_prog_difmt(p, st)[i]) continue;
+                if (b->src_reg >= 8) goto unproven;
+                word = 72 + 2 * b->src_reg;
             } else continue;
             if (!rp_prog_dtt(p, st)[i]) goto unproven;
             const char *format = NULL;
-            for (int j = 0; j < f->ntex; j++) {
-                const struct s2a_compile_texture_src *t = &f->tex[j];
-                if (t->handle == word && t->cbuf_slot == bank && !strcmp(t->stage, ubo_st_name(st))) {
+            for (int j = 0; j < ntex; j++) {
+                const struct s2a_compile_texture_src *t = &tex[j];
+                if (t->handle == word && t->cbuf_slot == bank && !strcmp(t->stage, p->is_compute ? "cs" : ubo_st_name(st))) {
                     if (format && strcmp(format, t->format)) goto unproven;
                     format = t->format;
                 }
@@ -2790,13 +2799,20 @@ static int lib_sampled_numeric_ok(struct entry *e, const struct facts *f) {
                 nvn_unimpl("shader", "lib_sampled_numeric_mismatch", NULL);
                 return 0;
             }
+            continue;
+unproven:
+            unproven = 1;
         }
     }
+    if (unproven) return -1;
     e->numeric_checked = 1;
     return 1;
-unproven:
-    nvn_unimpl("shader", "lib_sampled_numeric_unproven", NULL);
-    return 0;
+}
+
+static int lib_sampled_numeric_ok(struct entry *e, const struct facts *f) {
+    const int rc = lib_sampled_numeric(e, f->tex, f->ntex);
+    if (rc < 0) nvn_unimpl("shader", "lib_sampled_numeric_unproven", NULL);
+    return rc == 1;
 }
 
 // [提交] 只吃快照：离线库 → 跨局缓存 → 现场编译 → parse + 建后端着色器。
@@ -4373,6 +4389,10 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
     struct entry *e = progs_get_locked(rq.identity);
     if (e && e->prog.lib_bad) e = NULL;   // 绑定核对拒收的出库版：不落命中，下去取现编
     pthread_mutex_unlock(&g_progs_mu);
+    // 出库版的采样数值类要与本次贴图事实相符（图形同款，见 resolve_slow）：库按出包期的事实编，纹素缓冲实绑整数、库里声明浮点时，
+    //   派发处（rp_draw.c tbuf_prepare）只能整笔跳过——靠计算写出的光照 / 剔除结果全空、场景全黑。证出不符就退役，下去取缓存或现编；
+    //   证不出的照用（计算阶段没登记的槽本来就不出事实）。预热建成的在这里核，本次从库里取的在下面核
+    if (e && !lib_sampled_numeric(e, tex, ntex)) { rp_shader_lib_reject(&e->prog); e = NULL; }
     if (!e && t_cs_refl && (e = (struct entry *)nvn_hm_get(&g_refl, rq.identity))) { nvk_compute_request_release(&rq); *out = &e->prog; return 0; }   // 只要反射：取过的
     if (!e) {
         if (g_texpool_diag) g_pool_programs++;
@@ -4389,7 +4409,8 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
         if (!bytes && libpack_fetch(rq.identity, NULL, 0, rp_S.skey[5], unaligned ? LIBPACK_SSBO_WINDOW : LIBPACK_ALIGNED, NULL, 0, &pc, &bytes, &len, NULL)) {
             lpe = build_compute(bytes, len, &rq.source, rq.identity, rp_S.skey[5], 1);
             free(bytes); bytes = NULL; len = 0;
-            if (lpe && !lpe->failed) { lpe->prog.lib_sourced = 1; libpack_note_hit(rq.identity, "cs", unaligned ? LIBPACK_SSBO_WINDOW : LIBPACK_ALIGNED); }
+            if (lpe) lpe->prog.lib_sourced = 1;
+            if (lpe && !lpe->failed && lib_sampled_numeric(lpe, tex, ntex)) { libpack_note_hit(rq.identity, "cs", unaligned ? LIBPACK_SSBO_WINDOW : LIBPACK_ALIGNED); }
             else { entry_free(lpe); lpe = NULL; libpack_mark_bad(rq.identity, rp_S.skey[5]); }
         }
         if (!bytes && !lpe && t_cs_refl) { nvk_compute_request_release(&rq); return -1; }   // 只要反射：在手的来源里没有，不现编
