@@ -56,7 +56,7 @@ def _launcher_icon(target: Path) -> None:
     """桌面 / 任务栏图标：AppImage 规范认根目录 .DirIcon，桌面菜单认 hicolor 里的 s2arm.png；.desktop 的 Icon=s2arm 与
     StartupWMClass=S2Arm 对上窗口的 WM_CLASS（Avalonia 用程序集名）。原先只有根目录一张 S2Arm.png，AppImageLauncher 报
     「No icons found at usr/share/icons」、装进菜单后是通用图标（12-07 玩家反馈）。"""
-    source = ROOT / "launchers/macos/Branding/AppIcon-1024.png"
+    source = ROOT / "launchers/macos/Branding/AppIcon-macOS-1024.png"   # 透明圆角版：Linux 桌面不给图标套形状
     if not source.is_file():
         return
     data = source.read_bytes()
