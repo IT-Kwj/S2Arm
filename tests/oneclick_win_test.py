@@ -1034,6 +1034,77 @@ class ExfatAndroid(unittest.TestCase):
         self.assertFalse(first.exists())
         self.assertEqual((self.x / 'romfs.std').read_bytes(), self.data)
 
+    def test_abort_rename_back_fails(self):
+        """中止时镜像改名放不回去：镜像不丢、不盖住起因、工作根不出缺 RomFS 的包"""
+        from pack.orch import refresh
+        run = oneclick_win.Run(self.out)
+        self.addCleanup(run.timing.close)
+        with oneclick_win.android_workspace(run, self.x):
+            store = self.roots.Roots(run.scratch, scratch=run.scratch)
+            cur = refresh.seed(store, 'test', self.x)
+            tx = store.begin('test', 'stage')
+            err = io.StringIO()
+            with patch.object(self.roots, 'rename_dir', side_effect=PermissionError(13, 'busy')), contextlib.redirect_stderr(err):
+                with self.assertRaisesRegex(RuntimeError, '起因'):   # 同 stages.py 各阶段的写法：except 里 abort，再抛起因
+                    try:
+                        raise RuntimeError('起因')
+                    except BaseException:
+                        tx.abort()
+                        raise
+            self.assertIn('没能放回', err.getvalue())
+            self.assertEqual((tx.path / 'romfs.std').read_bytes(), self.data)
+            with self.assertRaisesRegex(oneclick_win.Fail, 'RomFS 镜像'):
+                oneclick_win.product(run, cur, None)
+        self.assertEqual((self.x / 'romfs.std').read_bytes(), self.data)
+
+    def test_interrupt_right_after_handoff(self):
+        """改名刚做完、还没返回就被打断：abort 照样放回现行版本，不随半成品一起删"""
+        from pack.orch import refresh
+        run = oneclick_win.Run(self.out)
+        self.addCleanup(run.timing.close)
+        with oneclick_win.android_workspace(run, self.x):
+            store = self.roots.Roots(run.scratch, scratch=run.scratch)
+            cur = refresh.seed(store, 'test', self.x)
+            real = store.handoff
+            def broken(source, dest):
+                self.assertTrue(real(source, dest))
+                raise KeyboardInterrupt
+            with patch.object(store, 'handoff', broken), self.assertRaises(KeyboardInterrupt):
+                store.begin('test', 'stage')
+            self.assertEqual((cur / 'romfs.std').read_bytes(), self.data)
+
+    def test_dead_work_swept(self):
+        """强杀留下的临时根下一单开头清；还活着的、没有记录的、链接不碰；收尾删不掉不算失败"""
+        gone = subprocess.Popen([sys.executable, '-c', ''])
+        gone.wait()
+        def make(name, owner):
+            d = self.out / ('.android-roots-' + name)
+            (d / 'test@v1').mkdir(parents=True)
+            (d / 'test@v1/romfs.std').write_bytes(b'x')
+            if owner is not None: (d / '.owner').write_text(owner, encoding='utf-8')
+            return d
+        me = self.roots.process_start(os.getpid())
+        self.assertTrue(me)
+        dead = make('dead', f'{gone.pid} Mon Jan  1 00:00:00 2024\n')
+        reused = make('reused', f'{os.getpid()} Mon Jan  1 00:00:00 2024\n')   # 同号、起始时刻不同 = 另一个进程
+        alive = make('alive', f'{os.getpid()} {me}\n')
+        blank = make('blank', None)
+        run = oneclick_win.Run(self.out)
+        self.addCleanup(run.timing.close)
+        with oneclick_win.android_workspace(run, self.x):
+            self.assertEqual([d.exists() for d in (dead, reused, alive, blank)], [False, False, True, True])
+            self.assertEqual((run.scratch / '.owner').read_text(encoding='utf-8'), f'{os.getpid()} {me}\n')
+            mine = run.scratch
+            oneclick_win.sweep_android_work(self.out)   # 另一单同时起：不清正在用的
+            self.assertTrue(mine.is_dir())
+        self.assertFalse(mine.exists())
+        stuck = make('stuck', f'{gone.pid} Mon Jan  1 00:00:00 2024\n')
+        err = io.StringIO()
+        with patch.object(self.roots, 'remove_owned', side_effect=PermissionError(13, 'busy')), contextlib.redirect_stderr(err):
+            oneclick_win.sweep_android_work(self.out)
+        self.assertTrue(stuck.is_dir())
+        self.assertIn('没删干净', err.getvalue())
+
     def test_opt_out(self):
         run = oneclick_win.Run(self.out)
         self.addCleanup(run.timing.close)

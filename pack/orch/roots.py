@@ -759,8 +759,8 @@ class Roots:
                     self._copy_tree(target, dest / 'romfs')
                 else:
                     directory_link(target, dest / 'romfs', relative=f'../.romfs_store/{game}/{target.name}')
-            elif p.name == ROMFS_IMAGE and tx and not own_romfs and self.handoff(source, dest):
-                tx.borrowed = p
+            elif p.name == ROMFS_IMAGE and tx and not own_romfs and tx.borrow(p, dest):
+                pass
             elif p.is_dir():
                 self._copy_tree(p, dest / p.name, hardlink=p.name in SHARED_TREES)
             else:
@@ -967,12 +967,28 @@ class Transaction:
         self.env = env
         self.shared = {}   # begin 记的 SHARED_TREES 指纹（shared_print）；提交时核
 
+    def borrow(self, image, dest):
+        """现行版本的镜像改名挪进本事务（Roots.handoff）→ 挪了没有。先记原位再挪：两步之间被打断，abort 也知道要放回去"""
+        self.borrowed = image
+        if self.roots.handoff(image.parent, dest):
+            return True
+        self.borrowed = None
+        return False
+
     def abort(self):
-        if not self.closed:
-            if self.borrowed and self.path.is_dir():
-                (self.path / ROMFS_IMAGE).rename(self.borrowed)
-            remove_owned(self.path)
-            self.closed = True
+        if self.closed:
+            return
+        image = self.path / ROMFS_IMAGE
+        if self.borrowed and image.is_file() and not os.path.lexists(self.borrowed):
+            try:
+                rename_dir(image, self.borrowed)   # 带 Windows 占用退避的改名，单个文件同样适用
+            except OSError as e:
+                # 放不回去：镜像只有这一份，连同本事务目录留着不删；不往外抛，各阶段 except 里 abort 之后才 raise 起因，抛了就把起因盖住
+                print(f'【黄】阶段中止时 RomFS 镜像没能放回 {self.borrowed.parent.name}（{e}），留在 {self.path.name}', file=sys.stderr)
+                self.closed = True
+                return
+        remove_owned(self.path)
+        self.closed = True
 
     def _replay(self, current, patterns):
         r = self.path.with_name(self.path.name + '.rb')

@@ -548,14 +548,33 @@ def glslc_gate(run, x):
     os.environ['DM_GLSLC_HOST'] = str(gamedec_must(run, '用游戏自带的着色器编译器（GLSLC）离线编着色器'))
 
 
+ANDROID_WORK, ANDROID_OWNER = '.android-roots-', '.owner'   # 本单临时根的名字前缀；里面记「进程号 起始时刻」
+
+
+def sweep_android_work(out):
+    """清掉强杀 / 断电留下的本单临时根（一份就是一整个游戏的镜像加产物根，占着盘下一单可能写不下）。
+    只按记录判死：记着的进程不在了（同号的新进程起始时刻不同）才删；没有记录的不碰，启动器开局按一天没动过清（pack/jobs/library.py sweep_private_tmp）。
+    还有残留子进程开着里面的文件时删不掉，说一句、下次再清，不挡这一单"""
+    from pack.orch import roots
+    for old in Path(out).glob(ANDROID_WORK + '*'):
+        if roots.is_link(old) or not old.is_dir(): continue
+        pid, _, start = roots.read(old / ANDROID_OWNER).partition(' ')
+        if not pid.isdecimal() or not start or roots.process_start(int(pid)) == start: continue
+        try: roots.remove_owned(old)
+        except OSError as e: print(f'【黄】上次出包中断留下的临时目录没删干净（下次再清）{old}：{e}', file=sys.stderr)
+
+
 @contextmanager
 def android_workspace(run, x):
     # #3138：有些读取方按版本路径直接打开 romfs.std。只在本单临时根间交接播种副本，
     # 解包缓存不动；取消、失败、重试均不复用临时根。目录形态、其他卷与平台照旧。
+    if WIN: sweep_android_work(run.out)
     if WIN and os.environ.get('S2A_EXFAT_HANDOFF') != '0' and (x / 'romfs.std').is_file() and not (x / 'romfs').is_dir():
         from pack.orch import roots
         if roots.exfat(run.out) and not os.environ.get('S2A_ROOT_CUR'):
-            with tempfile.TemporaryDirectory(dir=run.out, prefix='.android-roots-') as tmp:
+            # 收尾删不掉（杀毒软件 / 索引程序开着刚写完的文件）不算这一单失败，也不盖住真正的错误：留下的下次按记录清
+            with tempfile.TemporaryDirectory(dir=run.out, prefix=ANDROID_WORK, ignore_cleanup_errors=True) as tmp:
+                roots.text(Path(tmp) / ANDROID_OWNER, f'{os.getpid()} {roots.process_start(os.getpid())}\n')
                 run.scratch = Path(tmp).resolve()
                 try:
                     yield
@@ -944,6 +963,8 @@ def product(run, cur, dlib, w=None):
                 if store.handoff(cur, w): continue
             orch_roots.copy_file(os.path.realpath(s), w / e, link_ok=True)   # RomFS 镜像（几到几十 GB、不可变）：克隆 / 硬链接，不实拷（12-10 Linux 一款写满盘）
         else: shutil.copy2(s, w / e)
+    if run.scratch and not (w / 'romfs.std').is_file():   # 前面某个阶段中止时镜像没能放回现行版本（roots.Transaction.abort）：报出来，不出缺 RomFS 的包
+        raise Fail('本单临时根里没有 RomFS 镜像（前面的阶段中止时没放回来），重新出包即可')
     (w / 'shaders').mkdir()
     if dlib: junction(w / 'shaders' / 'direct', dlib)
     return w
