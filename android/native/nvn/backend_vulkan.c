@@ -422,6 +422,8 @@ struct nvn_gpu_pipe_s {
     struct half_store_variant *half_store_variants;
     nvn_gpu_shader cshader;
     uint8_t lib_stages;  // 出包预编阶段掩码
+    uint8_t diag_bind_cls; // 诊断用 BindDS 归类（仅 nvk_dq_drain_diag=1 时消费）
+    uint32_t diag_dyn_co_static; // 含动态 UBO 的组里同组静态描述符总数（仅 nvk_dq_drain_diag=1 时消费）
     uint8_t pd_prefrag;  // 顶点前各阶段（非片元）采样 / 读写图像或写存储：开着的通道里要先看「此前附件写」是否对顶点阶段可见（nvn_vk_pass_dep.h）
     uint8_t pd_store;    // 任一阶段写存储缓冲 / 存储图像（含变换反馈另记）：画完记一笔「图形存储写」
     struct nvn_gpu_pipe_s *cnext;
@@ -868,6 +870,7 @@ struct nvn_gpu_vk {
     VkPipelineLayout cold_layout;
     VkDescriptorSetLayout cold_dsl;
     int cold_enabled, cold_failed, cold_writes_lost;
+    uint32_t lp_dynset_limit; // 会话级冻结 LibPack Dyn-UBO 独立 set 有效上限（0=关；plc_open 前按本机 limits 一次冻结）
     uint64_t cold_epoch;
     _Atomic uint64_t cold_attempts, cold_armed, cold_pairs;
     _Atomic uint32_t cold_present_count;
@@ -3550,15 +3553,18 @@ static double plc_ms(uint64_t from, uint64_t to) { return (double)(to - from) / 
 
 // 缓存目录还不存在就补上（最多再补一层父目录，和程序缓存 direct/program_cache.c 的 ensure_dir 同口径：目录通常是
 // <状态目录>/direct-cache/nvn-vk，第一局可能谁都还没建过）。已存在 / 建不出都不在这里报错：写盘那一步会如实记下原因。
-static void plc_ensure_dir(const char *dir) {
-    if (mkdir(dir, 0700) == 0 || errno != ENOENT) return;
+static void plc_ensure_dir_depth(const char *dir, int depth) {
+    if (mkdir(dir, 0700) == 0 || errno != ENOENT || depth >= 4) return;
     char parent[sizeof g_plc_dir];
     snprintf(parent, sizeof parent, "%s", dir);
     char *slash = strrchr(parent, '/');
     if (!slash || slash == parent) return;
     *slash = 0;
-    if (mkdir(parent, 0700) != 0 && errno != EEXIST) return;
+    plc_ensure_dir_depth(parent, depth + 1);
     (void)mkdir(dir, 0700);
+}
+static void plc_ensure_dir(const char *dir) {
+    plc_ensure_dir_depth(dir, 0);
 }
 
 // 开会话时：读旧文件（有就喂给驱动）→ 建缓存。线程：与 open 同。任何失败都落到「没有缓存」，不让 open 失败。
@@ -3581,6 +3587,18 @@ static void plc_open(const char *dir) {
     g_plc_miss_log = nvn_plat_flag("nvk_pipe_miss_log", 0);
     __atomic_store_n(&g_plc_miss_logged, 0, __ATOMIC_RELAXED);
     memcpy(g_plc_uuid, g.dev->properties.pipelineCacheUUID, sizeof g_plc_uuid);
+    if (g.lp_dynset_limit > 0) {
+        // LibPack 动态 UBO 拆组改变了预编管线的布局结构：按域派生独立 16B 缓存标识，
+        // 既保持单目录平面文件契约（<32位十六进制>-v1.bin，无子目录），又与关闭档完全隔离。
+        static const char tag[] = "s2a:plc:dynset-v1";
+        s2a_sha256 sha;
+        uint8_t digest[32];
+        s2a_sha256_init(&sha);
+        s2a_sha256_update(&sha, tag, sizeof tag);
+        s2a_sha256_update(&sha, g_plc_uuid, sizeof g_plc_uuid);
+        s2a_sha256_final(&sha, digest);
+        memcpy(g_plc_uuid, digest, sizeof g_plc_uuid);
+    }
     if (!nvn_plat_flag("nvk_pipe_cache", 1)) {
         plc_logf(NVN_PLAT_LOG_INFO, "管线缓存：开关 nvk_pipe_cache=0，管线不带缓存建");
         return;
@@ -3597,23 +3615,34 @@ static void plc_open(const char *dir) {
     int partial = 0;
     if (!dir || !dir[0]) {
         plc_logf(NVN_PLAT_LOG_INFO, "管线缓存：平台没给缓存目录，只在本局内复用，不落盘");
-    } else if (strlen(dir) >= sizeof g_plc_dir) {
-        plc_logf(NVN_PLAT_LOG_WARN, "管线缓存：缓存目录路径太长，只在本局内复用，不落盘");
     } else {
-        snprintf(g_plc_dir, sizeof g_plc_dir, "%s", dir);
-        char why[96] = "";
-        uint64_t t0 = now_ns();
-        int r = nvk_driver_cache_read(g_plc_dir, g_plc_uuid, &blob, &bytes, &partial, why, sizeof why);
-        if (r < 0) {   // 损坏 / 版本不符 / 超限：当没有，本局收尾会换成新的
-            g_plc_rejected++;
-            blob = NULL;
-            bytes = 0;
-            plc_logf(NVN_PLAT_LOG_WARN, "管线缓存：旧文件不能用（%s），当作没有，本局收尾换成新的", why);
-        } else if (r > 0) {
-            plc_logf(NVN_PLAT_LOG_INFO, "管线缓存：目录里还没有旧文件（头一局，或被清过）");
+        int dir_ok = 1;
+        int dir_n = snprintf(g_plc_dir, sizeof g_plc_dir, "%s", dir);
+        char cname[NVK_DRIVER_CACHE_NAME];
+        if (dir_n < 0 || (size_t)dir_n >= sizeof g_plc_dir || nvk_driver_cache_name(g_plc_uuid, cname) != 0) {
+            dir_ok = 0;
         } else {
-            plc_logf(NVN_PLAT_LOG_INFO, "管线缓存：读到旧文件 %zu 字节（%.1f ms） partial=%d",
-                     bytes, plc_ms(t0, now_ns()), partial);
+            int full_n = snprintf(NULL, 0, "%s/%s", g_plc_dir, cname);
+            if (full_n <= 0 || (size_t)full_n >= 512u) dir_ok = 0;
+        }
+        if (!dir_ok) {
+            g_plc_dir[0] = 0;
+            plc_logf(NVN_PLAT_LOG_WARN, "管线缓存：缓存目录路径太长，只在本局内复用，不落盘");
+        } else {
+            char why[96] = "";
+            uint64_t t0 = now_ns();
+            int r = nvk_driver_cache_read(g_plc_dir, g_plc_uuid, &blob, &bytes, &partial, why, sizeof why);
+            if (r < 0) {   // 损坏 / 版本不符 / 超限：当没有，本局收尾会换成新的
+                g_plc_rejected++;
+                blob = NULL;
+                bytes = 0;
+                plc_logf(NVN_PLAT_LOG_WARN, "管线缓存：旧文件不能用（%s），当作没有，本局收尾换成新的", why);
+            } else if (r > 0) {
+                plc_logf(NVN_PLAT_LOG_INFO, "管线缓存：目录里还没有旧文件（头一局，或被清过）");
+            } else {
+                plc_logf(NVN_PLAT_LOG_INFO, "管线缓存：读到旧文件 %zu 字节（%.1f ms） partial=%d",
+                         bytes, plc_ms(t0, now_ns()), partial);
+            }
         }
     }
     VkPipelineCacheCreateInfo ci;
@@ -4109,6 +4138,21 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     // 0 = direct A, 1 = guarded A/B, 2 = guarded A/A overhead control.
     const int cold_mode = nvn_plat_flag("nvk_cold_guard", 0);
     g.cold_enabled = cold_mode == 1 || cold_mode == 2 ? cold_mode : 0;
+    {
+        // 在 plc_open / fill_caps 之前按本机 limits 一次冻结 LibPack Dyn-UBO 独立 set 有效上限（严禁读上局 g_max_dyn_ubo）
+        const VkPhysicalDeviceLimits *lim = &dev->properties.limits;
+        if (nvn_plat_flag("nvk_lp_dynset", 1) != 0 &&
+            lim->maxBoundDescriptorSets >= 2u &&
+            desc_memo_flag() &&
+            g.cold_enabled == 0 &&
+            lim->maxDescriptorSetUniformBuffersDynamic > 0u) {
+            uint32_t cap = lim->maxDescriptorSetUniformBuffersDynamic;
+            if (cap > 32u) cap = 32u;
+            g.lp_dynset_limit = cap;
+        } else {
+            g.lp_dynset_limit = 0u;
+        }
+    }
     g.vbuf_batch = nvn_plat_flag("nvk_replay_cpu_cuts", 1) != 0;
     g.xfer_general = nvn_plat_flag("nvk_xfer_general", 1) != 0;
     g.clear_batch = nvn_plat_flag("nvk_clear_batch", 1) != 0;
@@ -4231,6 +4275,13 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
 uint32_t nvn_vk_max_vertex_output_components(void) {
     pthread_mutex_lock(&g_mu);
     const uint32_t limit = g_open && g.dev ? g.dev->properties.limits.maxVertexOutputComponents : 0;
+    pthread_mutex_unlock(&g_mu);
+    return limit;
+}
+
+uint32_t nvn_vk_lp_dynset_limit(void) {
+    pthread_mutex_lock(&g_mu);
+    const uint32_t limit = g_open && g.dev ? g.lp_dynset_limit : 0u;
     pthread_mutex_unlock(&g_mu);
     return limit;
 }
@@ -7453,6 +7504,7 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
     const int ubo_dyn = dyn_n && dyn_n <= g_max_dyn_ubo && dyn_n <= 32 && desc_memo_flag();
     if (dyn_n) __atomic_fetch_add(&g_dyn_pipes[1], 1, __ATOMIC_RELAXED);
     if (ubo_dyn) __atomic_fetch_add(&g_dyn_pipes[0], 1, __ATOMIC_RELAXED);
+    uint32_t tot_non_dyn = 0, co_static = 0;
     for (uint32_t set = 0; set < p->nset; set++) {
         VkDescriptorSetLayoutBinding b[DSET_MAX_BINDINGS];
         uint32_t nb = 0;
@@ -7476,6 +7528,10 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
             b[nb].stageFlags = 0;
             for (int st = 0; st < 5; st++)
                 if (m[i].stages & (1u << st)) b[nb].stageFlags |= vk_shader_stage((nvn_gpu_stage)st);
+            if (m[i].dbase < 0) {
+                tot_non_dyn += m[i].count;
+                if (p->ndyn[set] > 0) co_static += m[i].count;
+            }
             nb++;
         }
         int oom = 0;
@@ -7910,6 +7966,15 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
         }
     }
     p->actual_samples = d->samples > 1 && !pipe_noatt(d) ? d->samples : 1;
+    p->diag_dyn_co_static = co_static;
+    if (p->lib_stages) {
+        if (p->dyn_all && co_static) p->diag_bind_cls = DQ_BDS_LP_MIXED;
+        else if (p->dyn_all && tot_non_dyn) p->diag_bind_cls = DQ_BDS_LP_SPLIT;
+        else if (p->dyn_all) p->diag_bind_cls = DQ_BDS_LP_DYN;
+        else p->diag_bind_cls = DQ_BDS_LP_STATIC;
+    } else {
+        p->diag_bind_cls = DQ_BDS_NONLIB_GFX;
+    }
     // 通道外部依赖只挡片元后（pass_deps）：顶点前各阶段（非片元）采样 / 读图像——可能是上一个通道刚写的附件——或者有任何写（和此前的读写排先后），
     //   开着的通道里画这条管线前要先确认此前的附件写对顶点阶段可见（nvn_gpu_draw → pd_draw_check）。任一阶段写存储：画完记「图形存储写」。
     for (int st = 0; st < 5; st++)
@@ -8371,6 +8436,8 @@ static nvn_gpu_rc cpipe_build(const nvn_gpu_stage_desc *cs, int mode, nvn_gpu_pi
           nvn_plat_log(NVN_PLAT_LOG_INFO, "pipe", b); } }
     p->cshader = sh;   // 两条安装路径都保留实际计算阶段的身份
     if (sh->precompiled) p->lib_stages = 1u << NVN_GPU_SH_CS;
+    p->diag_bind_cls = DQ_BDS_COMPUTE;
+    p->diag_dyn_co_static = 0;
     p->stage_nent[NVN_GPU_SH_CS] = sh->nent;
     p->stage_push_off[NVN_GPU_SH_CS] = sh->push_off;
     p->stage_push_bytes[NVN_GPU_SH_CS] = sh->push_bytes;
@@ -10168,6 +10235,8 @@ static int prs_apply(struct nvn_gpu_cmd_s *, const struct prs_plan *, uint32_t, 
 static void bind_current_descriptor_sets(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, int compute) {
     uint32_t offs[32], no = 0;   // 动态偏移按（组号、组内动态序号）拼接，重绑时所有组一起给出。
     if (p->dyn_all) for (uint32_t s = 0; s < p->nset && s < 4; s++) for (uint32_t k = 0; k < p->ndyn[s]; k++) offs[no++] = c->dyn_off[s][k];
+    if (__builtin_expect(dq_drain_diag_on(), 0))
+        dq_dd_note_bindds(p->diag_bind_cls, no, p->diag_dyn_co_static);
     vkCmdBindDescriptorSets(c->cb, compute ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS,
                             p->layout, 0, p->nset, c->desc_sets, no, no ? offs : NULL);
 }
@@ -10299,6 +10368,8 @@ static __attribute__((noinline)) int bind_descriptor_groups_write(
         }
         nw = keep;
         if (tm) __atomic_fetch_add(&g_desc_hit, (uint64_t)__builtin_popcount(hit), __ATOMIC_RELAXED);
+        if (__builtin_expect(dq_drain_diag_on(), 0))
+            dq_dd_note_desc_memo((uint32_t)__builtin_popcount(hit), (uint32_t)__builtin_popcount(dirty & ~hit));
         if (hit & pool_dirty) __atomic_fetch_add(&g_pool_n[PN_HIT], (uint64_t)__builtin_popcount(hit & pool_dirty), __ATOMIC_RELAXED);
     }
     // 只重写变过的条目（切换 nvk_desc_skip 时整份写）。影子按「组对象 + binding 槽」记：换了组对象就整组作废。

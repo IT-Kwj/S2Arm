@@ -41,6 +41,7 @@
 #include "nvn/nvn_vk_driver_cache.h"
 #include "direct/installed_seed.h"
 #include "nvk_gfx_canon_io.h"
+#include "nvk_lp_dynset.h"
 #include "nvn/nvn_vk_cold_asset.h"
 #include "nvn/nvn_vk_cold_guard.h"
 #include "nvn/nvn_vk_prog_warm.h"   // 跨会话程序清单（note / stats；build 与 quiesce 在本文件实现）
@@ -156,7 +157,7 @@ static int shader_compile_admit(void) {
 
 struct warm_rep_key { void *sh[RP_PROG_STAGES]; struct nvk_warm_draw draw; };
 struct lp_prepared;
-struct entry { struct rp_prog prog; struct nvk_prog_note_proof note_proof; struct nvk_warm_draw draw; struct lp_prepared *prepared; int failed; int warm; int warm_hit; uint8_t nowindow_seed; uint8_t nowindow_reused; uint8_t numeric_checked; struct s2a_frag_outputs outputs; uint8_t outputs_unknown; uint8_t fact_ok; uint32_t fact_mask[4]; uint8_t res_ok; uint8_t res_key[32]; uint8_t seen; };   // res_key：这份程序的结果合并比对键（结果摘要 / 负载长度 / 阶段数 / c1 的 SHA-256，见 alias_key_hash；结果合并 #1355）；seen：rp_shader_reset 按「同一 entry 只释放一次」去重时的临时标记   // fact_*：结果字节里读出的「编译器实际读了哪些绑定事实」（nvk_shader_fact_cache.h），work_run 里算好，发布后由提交线程入表   // warm：预热带发布；warm_hit：已被真实 draw 采用过一次（验收计数口径）
+struct entry { struct rp_prog prog; struct nvk_prog_note_proof note_proof; struct nvk_warm_draw draw; struct lp_prepared *prepared; int failed; uint8_t transient_fail; int warm; int warm_hit; uint8_t nowindow_seed; uint8_t nowindow_reused; uint8_t numeric_checked; struct s2a_frag_outputs outputs; uint8_t outputs_unknown; uint8_t fact_ok; uint32_t fact_mask[4]; uint8_t res_ok; uint8_t res_key[32]; uint8_t seen; };   // res_key：这份程序的结果合并比对键（结果摘要 / 负载长度 / 阶段数 / c1 的 SHA-256，见 alias_key_hash；结果合并 #1355）；seen：rp_shader_reset 按「同一 entry 只释放一次」去重时的临时标记   // fact_*：结果字节里读出的「编译器实际读了哪些绑定事实」（nvk_shader_fact_cache.h），work_run 里算好，发布后由提交线程入表   // warm：预热带发布；warm_hit：已被真实 draw 采用过一次（验收计数口径）
 // 只要绑定反射（rp_shader_reflect_compute，张量核超分网络顶替）：置位期间 build_compute 只解析绑定、不装着色器，resolve_compute_slow 只取在手的结果字节（离线库 / 跨局缓存 / 出包预编库）、
 //   不现编、不发布进 g_progs（同 iOS nvn_mtl.m t_refl_only）。出包预编库按 reflect_only 取（libpack_fetch）：只要绑定表，不核存储窗口变体 / 能力 / 共享内存这些执行闸。只在提交线程上置位
 static _Thread_local int t_cs_refl;
@@ -1404,6 +1405,10 @@ static void load_cold_fragment(struct rp_prog *p, const nvn_gpu_shader_src *sour
 // lib = 这份结果字节来自出包预编库（shader_src.precompiled=1）：装载闸对表外声明按拒收，
 //   调用方照旧 mark_bad 退回现编。离线库 / 跨局缓存 / 现编结果传 0。
 uint32_t nvn_vk_max_vertex_output_components(void) __attribute__((weak));
+uint32_t nvn_vk_lp_dynset_limit(void) __attribute__((weak));
+static inline uint32_t nvk_lp_dynset_limit(void) {
+    return nvn_vk_lp_dynset_limit ? nvn_vk_lp_dynset_limit() : 0u;
+}
 static _Atomic uint64_t g_lp_link_padded;
 static _Atomic uint64_t g_lp_link_refused;   // 出包预编程序因两段接口对不上退回现编的份数（本局）
 // v26 的 64 位程序对象为 12560 字节。新增的普通程序固定开销只包括指针和阶段元数据。
@@ -1526,6 +1531,26 @@ static struct entry *build_graphics(const uint8_t *bytes, size_t len,
         }
     }
     { static _Atomic int said; if (nst >= 2 && nvn_plat_flag("nvk_drawlog", 0) && atomic_fetch_add(&said, 1) < 40) { char m[96]; snprintf(m, sizeof m, "片元输出映射 %#x（片元代码 %zu 字节）", (unsigned)e->prog.color_out_mask, fp.stage[1].spirv_bytes); nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", m); } }
+    if (lib) {
+        const uint32_t dynset_limit = nvk_lp_dynset_limit();
+        if (dynset_limit > 0) {
+            enum nvk_lp_dynset_reason dynset_reason = NVK_LP_DYNSET_OK;
+            const int dynset_rc = nvk_lp_dynset_split(&fp, dynset_limit, NULL, &dynset_reason);
+            if (dynset_rc < 0) {
+                if (dynset_reason == NVK_LP_DYNSET_ERR_OOM) {
+                    red1("lp_dynset_oom", "动态 UBO 拆分临时表分配失败");
+                    e->transient_fail = 1;
+                } else {
+                    char why_ds[64];
+                    snprintf(why_ds, sizeof why_ds, "reason=%d", (int)dynset_reason);
+                    red1("lp_dynset_corrupt", why_ds);
+                }
+                nvn_vk_program_free(&fp);
+                e->failed = 1;
+                return e;
+            }
+        }
+    }
     for (int st = 0; st < nst && !e->failed; st++) {
         if (!fp.stage[st].present) continue;
         if (opt && opt->fixed) {
@@ -2801,8 +2826,9 @@ static struct entry *work_run(const struct work_snap *s, enum nvn_lf_event lf_re
             libpack_note_hit(s->identity, "gfx", lib_state);
             return le;
         }
+        const int transient_fail = (le && le->transient_fail);
         if (le) entry_free(le);
-        libpack_mark_bad(s->identity, NULL);
+        if (!transient_fail) libpack_mark_bad(s->identity, NULL);
     }
     if (!bytes) {
         lp_gate_probe(s);   // 只读读数：被状态闸挡下的程序，库里其实有没有（nvk_gate_probe=1 才探）
@@ -3003,7 +3029,9 @@ static struct entry *warm_work_run(const struct nvk_prog_rec *rec, int nst) {
             if (draw) le->draw = *draw;
         }
         free(bytes); bytes = NULL; len = 0;
-        if (le && !le->failed) {
+        if (le && le->transient_fail) {
+            /* 临时分配失败不把健康预编库件永久记坏 */
+        } else if (le && !le->failed) {
             if (!draw || warm_outputs_ok(le, draw, writes)) {
                 libpack_note_hit(rec->identity, compute ? "warm-cs" : "warm-gfx", lib_state);
                 return le;
@@ -4737,6 +4765,8 @@ static void lp_warm_marker(char dir[512], uint8_t mark[32], const char *root,
     s2a_sha256 sha;
     s2a_sha256_init(&sha);
     s2a_sha256_update(&sha, domain, strlen(domain) + 1);
+    if (nvk_lp_dynset_limit() > 0)
+        s2a_sha256_update(&sha, "dynset-v1", sizeof "dynset-v1");
     s2a_sha256_update(&sha, name + 8, 64);
     s2a_sha256_update(&sha, cache->uuid, sizeof cache->uuid);
     s2a_sha256_update(&sha, pc->profile_hash, strlen(pc->profile_hash) + 1);
