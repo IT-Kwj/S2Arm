@@ -407,6 +407,7 @@
     <string name="odpack_pick_folder">ゲームフォルダーを選ぶ</string>
     <string name="odpack_change_folder">フォルダーを変更</string>
     <string name="odpack_pick_keys_note">このフォルダーに prod.keys がありません。prod.keys ファイルを選んでください。</string>
+    <string name="odpack_wrong_keys_note">選んだファイルは prod.keys ではありません。prod.keys ファイルを選び直してください。</string>
     <string name="odpack_scanning">ゲームフォルダーを読み込み中…</string>
     <string name="odpack_no_games">%1$s に .nsp / .xci / .nsz / .xcz ファイルがありません</string>
     <string name="odpack_space">元ファイルは合計 %1$s です。パッケージ作成中はさらに約 %2$s の空き容量が必要です（現在の空き：%3$s）。足りなくなると途中でエラーになり停止します。</string>

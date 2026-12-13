@@ -427,6 +427,7 @@
     <string name="odpack_pick_folder">选择游戏目录</string>
     <string name="odpack_change_folder">换目录</string>
     <string name="odpack_pick_keys_note">这个目录里没有 prod.keys，请选一下你的 prod.keys 文件。</string>
+    <string name="odpack_wrong_keys_note">你选的不是 prod.keys，请重新选你的 prod.keys 文件。</string>
     <string name="odpack_scanning">正在读游戏目录…</string>
     <string name="odpack_no_games">%1$s 里没有 .nsp / .xci / .nsz / .xcz / .nup 文件</string>
     <string name="odpack_space">原件共 %1$s。出包过程中还要约 %2$s 空闲空间（手机现在剩 %3$s）；空间不够会在中途报错停下。</string>
