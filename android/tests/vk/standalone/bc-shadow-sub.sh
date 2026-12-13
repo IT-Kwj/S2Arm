@@ -100,23 +100,30 @@ for dq in 0 1; do
 done
 
 echo '【负对照开始】'
-for mutation in default-off restore-whole-size drop-readback-soff skip-free-return; do
+for mutation in default-off restore-whole-size drop-batch-copy-soff drop-readback-soff skip-free-return; do
     mdir="$build/mut-$mutation"
     mkdir -p "$mdir"
     cp "$repo/android/native/nvn/backend_vulkan.c" "$mdir/backend_vulkan.c"
+    # 批上传路径在包含文件里：放一份进变体目录，#include "…" 先找 backend_vulkan.c 所在目录（只改目标那份）
+    cp "$repo/android/native/nvn/backend_vulkan_bc_batch.inc" "$mdir/backend_vulkan_bc_batch.inc"
     python3 - "$mdir" "$mutation" <<'PYM'
 from pathlib import Path
 import sys
 mdir = Path(sys.argv[1])
 mut = sys.argv[2]
 p = mdir / "backend_vulkan.c"
+if mut in ("restore-whole-size", "drop-batch-copy-soff"):
+    p = mdir / "backend_vulkan_bc_batch.inc"   # 部分上传走批路径的 Wave 0 清零 / 1b 合并拷贝（nvk_bc_batch 缺省开）
 s = p.read_text()
 if mut == "default-off":
     old = 'g.bc_shadow_sub_on = nvn_plat_flag("nvk_bc_shadow_sub", 1) != 0;'
     new = 'g.bc_shadow_sub_on = nvn_plat_flag("nvk_bc_shadow_sub", 0) != 0;'
 elif mut == "restore-whole-size":
-    old = 'vkCmdFillBuffer(c->cb, buf, soff, flen, 0);'
-    new = '(void)flen; vkCmdFillBuffer(c->cb, buf, 0, VK_WHOLE_SIZE, 0);'
+    old = 'vkCmdFillBuffer(c->cb, utex[u]->bc_sbuf, utex[u]->bc_soff, bc_shadow_fill_len(utex[u]), 0);'
+    new = 'vkCmdFillBuffer(c->cb, utex[u]->bc_sbuf, 0, VK_WHOLE_SIZE, 0);'
+elif mut == "drop-batch-copy-soff":
+    old = 'tight_rg[cnt++] = (VkBufferCopy){b->items[i].soff, b->items[i].t->bc_soff + b->items[i].shadow_dst,'
+    new = 'tight_rg[cnt++] = (VkBufferCopy){b->items[i].soff, b->items[i].shadow_dst,'
 elif mut == "drop-readback-soff":
     old = 'uint64_t src = t->bc_soff + loff + (uint64_t)slice * sp + (uint64_t)(o.y / 4) * rp + (uint64_t)(o.x / 4) * (uint32_t)bb;'
     new = 'uint64_t src = loff + (uint64_t)slice * sp + (uint64_t)(o.y / 4) * rp + (uint64_t)(o.x / 4) * (uint32_t)bb;'
