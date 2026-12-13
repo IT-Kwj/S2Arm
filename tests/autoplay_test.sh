@@ -1,5 +1,5 @@
 #!/bin/bash
-# 自动玩家「AI 看屏驾驶」单测（假宿主 t_autoplay.c + 假驾驶员 fake_vision.sh，判据时钟 4 倍速）：bash tests/autoplay_test.sh
+# 自动玩家「AI 看屏驾驶」单测（假宿主 t_autoplay.c + 假驾驶员 fake_vision.sh，判据时钟 8 倍速：12-13 由 4 倍速提上来，门禁机实测 3 遍全绿、94 → 65 秒；16 倍速多红 5 条，余量一倍）：bash tests/autoplay_test.sh
 # 期望全部按规格手推（体验线_AI驾驶重构规格.md 单测清单），不跑被测实现也算得出：
 #   ① 菜单按 A 变页  ② 没变化的键进 tried 并传给驾驶员  ③ 可玩但读数没到不打 MARK  ④ 双证打 MARK（字面、ap_mark.png、小结字段）
 #   ⑤ 低帧（一帧 100 ms）放行仍对  ⑥ 步数上限 → 导航卡住 + ap_stuck.png  ⑦ 学路线第二局回放导航不问模型、到学过的进局页只问一次确认可操控  ⑧ 回放对不上交回 AI
@@ -11,7 +11,7 @@ clang -O1 -Wall -Werror -o $T/t_autoplay $H/autoplay/autoplay.c $H/autoplay/t_au
   "${WEAK[@]}" 2> $T/cc.log || { cat $T/cc.log; echo "不通 编译"; exit 1; }
 xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -fsyntax-only -Wall -Werror $H/autoplay/autoplay.c 2> $T/ios.log
 ck "编译（-Wall -Werror）+ iOS SDK 语法编译$( [ -s $T/ios.log ] && head -2 $T/ios.log | tr '\n' ' ')" '[ ! -s $T/ios.log ]'
-export S2A_AP_TIMESCALE=4 S2A_VISION_SH=$H/autoplay/fake_vision.sh S2A_AP_LOOP_S=4 S2A_AP_LEARN_DIR=$T/learn_none
+export S2A_AP_TIMESCALE=8 S2A_VISION_SH=$H/autoplay/fake_vision.sh S2A_AP_LOOP_S=4 S2A_AP_LEARN_DIR=$T/learn_none
 run() { local d=$T/$1; shift; mkdir -p $d; env "$@" timeout 150 $T/t_autoplay $d "${SCN}" > /dev/null 2>&1; echo $? > $d/rc; }
 MAP_OK='TITLE=A;MENU=A;GAME=LS_RIGHT:play'
 SCN=ok      run ok      FAKE_MAP=$MAP_OK &
