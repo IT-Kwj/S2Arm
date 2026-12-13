@@ -13,16 +13,20 @@
 #include "vk_die.h"
 #include "nvn_plat_vk.h"
 #include "vk_device.h"
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 extern uint64_t nvn_vk_dbg_dq_recs(void);
 extern void nvn_vk_dbg_tex_pool_stat(uint64_t out[8], int reset) __attribute__((weak));
 extern void nvn_vk_dbg_stg_cap(uint64_t high, uint64_t idle) __attribute__((weak));
 extern void nvn_vk_dbg_stg_trim(void) __attribute__((weak));
+extern void nvn_vk_dbg_set_stg_evict_hook(void (*fn)(void *), void *user) __attribute__((weak));
 extern uint64_t nvn_vk_dbg_stg_bytes(void) __attribute__((weak));
 extern void nvn_vk_dbg_stg_spec(uint64_t out[3]) __attribute__((weak));
 
@@ -75,8 +79,13 @@ static void fill_u32(uint32_t *p, size_t n, uint32_t v) {
 
 // Emulate a device that cannot allocate a rounded bucket. All smaller requests use Vulkan.
 extern __typeof__(vkCreateBuffer) __real_vkCreateBuffer, __wrap_vkCreateBuffer;
+extern __typeof__(vkDestroyBuffer) __real_vkDestroyBuffer, __wrap_vkDestroyBuffer;
 static VkDeviceSize allocation_limit;
 static unsigned rejected_buffers;
+static pthread_mutex_t track_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_track_watch;
+static VkBuffer g_track_buf[2];
+static atomic_uint g_track_destroys[2];
 VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateBuffer(VkDevice device, const VkBufferCreateInfo *info,
         const VkAllocationCallbacks *allocator, VkBuffer *buffer) {
     if (allocation_limit && info->size > allocation_limit) {
@@ -84,7 +93,29 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateBuffer(VkDevice device, const VkBu
         *buffer = VK_NULL_HANDLE;
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
-    return __real_vkCreateBuffer(device, info, allocator, buffer);
+    VkResult rc = __real_vkCreateBuffer(device, info, allocator, buffer);
+    if (rc == VK_SUCCESS) {
+        pthread_mutex_lock(&track_mu);
+        if (g_track_watch && info->size == (16ull << 20)) {
+            if (g_track_buf[0] == VK_NULL_HANDLE) g_track_buf[0] = *buffer;
+            else if (g_track_buf[1] == VK_NULL_HANDLE) g_track_buf[1] = *buffer;
+        }
+        pthread_mutex_unlock(&track_mu);
+    }
+    return rc;
+}
+
+VKAPI_ATTR void VKAPI_CALL __wrap_vkDestroyBuffer(VkDevice device, VkBuffer buffer,
+        const VkAllocationCallbacks *allocator) {
+    if (buffer != VK_NULL_HANDLE) {
+        pthread_mutex_lock(&track_mu);
+        if (g_track_watch) {
+            if (buffer == g_track_buf[0]) atomic_fetch_add_explicit(&g_track_destroys[0], 1, memory_order_acq_rel);
+            if (buffer == g_track_buf[1]) atomic_fetch_add_explicit(&g_track_destroys[1], 1, memory_order_acq_rel);
+        }
+        pthread_mutex_unlock(&track_mu);
+    }
+    __real_vkDestroyBuffer(device, buffer, allocator);
 }
 
 static void check_bucket_pressure(void) {
@@ -109,6 +140,110 @@ static void check_bucket_pressure(void) {
     allocation_limit = 0;
     nvn_gpu_cmd_abort(cmd);
     printf("bucket pressure rejects=%u failures=%u\n", rejected_buffers, g_failures);
+}
+
+struct abort_close_barrier {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int entered;
+    int release;
+    nvn_gpu_cmd cmd;
+};
+
+static void abort_close_evict_hook(void *user) {
+    struct abort_close_barrier *b = (struct abort_close_barrier *)user;
+    pthread_mutex_lock(&b->mu);
+    b->entered = 1;
+    pthread_cond_broadcast(&b->cv);
+    while (!b->release) pthread_cond_wait(&b->cv, &b->mu);
+    pthread_mutex_unlock(&b->mu);
+}
+
+static void *abort_thread_main(void *arg) {
+    struct abort_close_barrier *b = (struct abort_close_barrier *)arg;
+    nvn_gpu_cmd_abort(b->cmd);
+    return NULL;
+}
+
+static void check_abort_close_evict(void) {
+    REQUIRE(nvn_vk_dbg_stg_cap && nvn_vk_dbg_stg_bytes && nvn_vk_dbg_set_stg_evict_hook);
+    pthread_mutex_lock(&track_mu);
+    g_track_watch = 1;
+    g_track_buf[0] = VK_NULL_HANDLE;
+    g_track_buf[1] = VK_NULL_HANDLE;
+    atomic_store_explicit(&g_track_destroys[0], 0, memory_order_release);
+    atomic_store_explicit(&g_track_destroys[1], 0, memory_order_release);
+    pthread_mutex_unlock(&track_mu);
+
+    nvn_vk_dbg_stg_cap(16ull << 20, 16ull << 20);
+    // 1) Allocate two live 16 MiB staging blocks in concurrent cmds so aborting cmd0 parks slot 0,
+    //    and aborting cmd1 overflows high=16 MiB and deterministically evicts slot 0.
+    nvn_gpu_cmd cmd0 = NULL, cmd1 = NULL;
+    nvn_gpu_slice s0 = {0}, s1 = {0};
+    GPU(nvn_gpu_cmd_begin(NULL, &cmd0, &err));
+    GPU(nvn_gpu_arena_alloc(cmd0, 1u << 20, 4096, &s0, &err));
+    GPU(nvn_gpu_cmd_begin(NULL, &cmd1, &err));
+    GPU(nvn_gpu_arena_alloc(cmd1, 1u << 20, 4096, &s1, &err));
+    nvn_gpu_cmd_abort(cmd0);
+    CHECK(g_track_buf[0] != VK_NULL_HANDLE && g_track_buf[1] != VK_NULL_HANDLE &&
+          nvn_vk_dbg_stg_bytes() == (16ull << 20) &&
+          atomic_load_explicit(&g_track_destroys[0], memory_order_acquire) == 0 &&
+          atomic_load_explicit(&g_track_destroys[1], memory_order_acquire) == 0,
+          "abort-close setup must park first 16 MiB block while second stays live");
+
+    // 2) Pause abort thread right after g_seg_mu unlock and before evicted buffer destroy.
+    struct abort_close_barrier b = {
+        .mu = PTHREAD_MUTEX_INITIALIZER,
+        .cv = PTHREAD_COND_INITIALIZER,
+        .entered = 0,
+        .release = 0,
+        .cmd = cmd1,
+    };
+    nvn_vk_dbg_set_stg_evict_hook(abort_close_evict_hook, &b);
+    pthread_t th;
+    REQUIRE(pthread_create(&th, NULL, abort_thread_main, &b) == 0);
+    pthread_mutex_lock(&b.mu);
+    while (!b.entered) pthread_cond_wait(&b.cv, &b.mu);
+    pthread_mutex_unlock(&b.mu);
+
+    // 3) Short close MUST timeout because abort_active > 0 and MUST preserve both buffers.
+    nvn_gpu_err close_err = {0};
+    const nvn_gpu_rc short_rc = nvn_gpu_close(50000000ull, &close_err);
+    const unsigned d0_mid = atomic_load_explicit(&g_track_destroys[0], memory_order_acquire);
+    const unsigned d1_mid = atomic_load_explicit(&g_track_destroys[1], memory_order_acquire);
+    CHECK(short_rc.code == NVN_GPU_E_TIMEOUT && d0_mid == 0 && d1_mid == 0,
+          "short close during concurrent abort eviction must timeout and preserve objects (rc=%d d0=%u d1=%u)",
+          short_rc.code, d0_mid, d1_mid);
+    if (short_rc.code != NVN_GPU_E_TIMEOUT || d0_mid != 0 || d1_mid != 0) {
+        // 负对照场景：close 已在 abort 线程仍持淘汰块时拆掉会话，此处以专用退出码 86 立即退出，避免放行屏障触发二次销毁。
+        fflush(stderr);
+        fflush(stdout);
+        _exit(86);
+    }
+
+    // 4) Release barrier, join abort thread (old block destroyed once), then retry close (new block destroyed once).
+    pthread_mutex_lock(&b.mu);
+    b.release = 1;
+    pthread_cond_broadcast(&b.cv);
+    pthread_mutex_unlock(&b.mu);
+    REQUIRE(pthread_join(th, NULL) == 0);
+    nvn_vk_dbg_set_stg_evict_hook(NULL, NULL);
+
+    const unsigned d0_after_abort = atomic_load_explicit(&g_track_destroys[0], memory_order_acquire);
+    const unsigned d1_after_abort = atomic_load_explicit(&g_track_destroys[1], memory_order_acquire);
+    CHECK(d0_after_abort == 1 && d1_after_abort == 0,
+          "abort eviction must destroy old block once before close retry (d0=%u d1=%u)",
+          d0_after_abort, d1_after_abort);
+
+    GPU(nvn_gpu_close(5000000000ull, &err));
+    const unsigned d0_end = atomic_load_explicit(&g_track_destroys[0], memory_order_acquire);
+    const unsigned d1_end = atomic_load_explicit(&g_track_destroys[1], memory_order_acquire);
+    CHECK(d0_end == 1 && d1_end == 1,
+          "retry close must destroy each staging block exactly once (d0=%u d1=%u)", d0_end, d1_end);
+    pthread_mutex_lock(&track_mu);
+    g_track_watch = 0;
+    pthread_mutex_unlock(&track_mu);
+    printf("staging-abort-close old_destroys=%u new_destroys=%u failures=%u\n", d0_end, d1_end, g_failures);
 }
 
 static void check_heap_tiers(struct s2a_vk_device *dev) {
@@ -155,7 +290,8 @@ int main(int argc, char **argv) {
     REQUIRE(!strcmp(argv[1], "default") || !strcmp(argv[1], "0") || !strcmp(argv[1], "1") || !strcmp(argv[1], "pretouch"));
     g_tp_flag = !strcmp(argv[1], "default") ? -1 : !strcmp(argv[1], "pretouch") ? 1 : atoi(argv[1]);
     const int pressure = argc == 3 && !strcmp(argv[2], "pressure");
-    g_pretouch = pressure ? 0 : !strcmp(argv[1], "default") ? -1 : !strcmp(argv[1], "pretouch");
+    const int abort_close = argc == 3 && !strcmp(argv[2], "abort-close");
+    g_pretouch = (pressure || abort_close) ? 0 : !strcmp(argv[1], "default") ? -1 : !strcmp(argv[1], "pretouch");
     g_dq_mode = 1;
 
     struct s2a_vk_device dev = {0};
@@ -185,6 +321,11 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (abort_close) {
+        check_abort_close_evict();
+        s2a_vk_device_destroy(&dev, 1);
+        return g_failures ? 1 : 0;
+    }
     if (pressure) {
         check_bucket_pressure();
         GPU(nvn_gpu_close(5000000000ull, &err));

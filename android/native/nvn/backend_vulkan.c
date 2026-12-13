@@ -875,12 +875,13 @@ struct nvn_gpu_vk {
     uint64_t gt_bad;             // [worker] 时间戳不可用或时长不可能、没报时长的段数
     pthread_t worker;
     int worker_started;
-    int closing;
+    _Atomic int closing;
     int closed;
     _Atomic int stop;
     int busy;
     int buf_creates_active;   // 已准入的共享 slab 缓冲创建，close 须等发布或回滚结束
     int commit_active;   // 正在 commit 的线程数：close 要等它归零才拆资源
+    int abort_active;    // 正在 abort（finish_cmd 异步清理）的线程数：close 要等它归零防双销毁/UAF
     int pipe_calls_active;   // 已准入的图形 / 计算管线调用；close 锁住入口后等它们完整退出
     int tex_calls_active;    // 贴图建图和后台备块都借用仍活着的 VkDevice
     int close_active;    // 已有一个线程在跑 close，防止重复 join
@@ -1897,7 +1898,16 @@ enum { TEXMEM_N = 48 };
 static struct { VkDeviceMemory m; VkDeviceSize size; uint32_t type; } g_texmem[TEXMEM_N];
 static uint32_t g_texmem_n; static VkDeviceSize g_texmem_bytes; static uint64_t g_texmem_hit, g_texmem_miss;
 static pthread_mutex_t g_texmem_mu = PTHREAD_MUTEX_INITIALIZER;
-static int texmem_on(void) { static int cur = -1; static uint32_t k; if (cur < 0 || !(++k & 63)) cur = nvn_plat_flag("nvk_texmem", 1) != 0; return cur; }
+static int texmem_on(void) {
+    static _Atomic int cur = -1;
+    static _Atomic uint32_t k;
+    int v = atomic_load_explicit(&cur, memory_order_relaxed);
+    if (v < 0 || !(atomic_fetch_add_explicit(&k, 1u, memory_order_relaxed) & 63u)) {
+        v = nvn_plat_flag("nvk_texmem", 1) != 0;
+        atomic_store_explicit(&cur, v, memory_order_relaxed);
+    }
+    return v;
+}
 static VkDeviceMemory texmem_take(VkDeviceSize need, uint32_t type, VkDeviceSize *size) {
     VkDeviceMemory m = VK_NULL_HANDLE; int best = -1;
     pthread_mutex_lock(&g_texmem_mu);
@@ -2214,7 +2224,9 @@ static void destroy_tex_locked(struct nvn_gpu_vk *vk, struct nvn_gpu_tex_s *t) {
     LIFE_T0;
     if (t->view) vkDestroyImageView(vk->d, t->view, NULL);
     if (t->image) vkDestroyImage(vk->d, t->image, NULL);
-    tex_release_memory(vk->d, t, 1, vk->closing || vk->device_lost);
+    tex_release_memory(vk->d, t, 1,
+        atomic_load_explicit(&vk->closing, memory_order_acquire) ||
+        atomic_load_explicit(&vk->device_lost, memory_order_acquire));
     LIFE_ADD(7);
     if (t->bc_sbuf) vkDestroyBuffer(vk->d, t->bc_sbuf, NULL);
     if (t->bc_smem) vkFreeMemory(vk->d, t->bc_smem, NULL);
@@ -3262,7 +3274,7 @@ static VkResult fence_acquire(struct nvn_gpu_vk *vk, VkFence *out) {
 
 static void fence_release(struct nvn_gpu_vk *vk, VkFence f, int recycle) {
     if (!f) return;
-    if (recycle && !vk->closing && !atomic_load(&vk->device_lost) &&
+    if (recycle && !atomic_load_explicit(&vk->closing, memory_order_acquire) && !atomic_load(&vk->device_lost) &&
         vkResetFences(vk->d, 1, &f) == VK_SUCCESS) {
         pthread_mutex_lock(&g_mu);
         if (!vk->closing && vk->fence_pool_n < 16u) {
@@ -4303,7 +4315,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     }
     g.close_active = 1;
     mirror_upload_close_locked();
-    g.closing = 1;
+    atomic_store_explicit(&g.closing, 1, memory_order_release);
     atomic_store_explicit(&g_texsub_accepting, 0, memory_order_release);
     pthread_mutex_unlock(&g_mu);
     uint64_t deadline = add_sat(now_ns(), timeout_ns);
@@ -4343,8 +4355,8 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     // ②③④ 等在途段 / 退休队列 / 并发 commit / 管线调用全部结束。
     pthread_mutex_lock(&g_mu);
     for (;;) {
-        if (!g.qhead && !g.busy && !g.rhead && g.commit_active == 0 && g.pipe_calls_active == 0 && !g.buf_creates_active &&
-            g.tex_calls_active == 0) {
+        if (!g.qhead && !g.busy && !g.rhead && g.commit_active == 0 && g.abort_active == 0 &&
+            g.pipe_calls_active == 0 && !g.buf_creates_active && g.tex_calls_active == 0) {
             wsi_close_locked();   // 在途段都完成了：还接着的面连同交换链一起收掉
             // 先销毁视图、放下其持有的底层缓冲引用，再由 worker 完成退休回调。
             while (g.pools) pool_destroy_locked(g.pools);
@@ -11431,7 +11443,7 @@ static nvn_gpu_rc tex_create_live(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, n
     }
     LIFE_ADD(2);
     pthread_mutex_lock(&g_mu);
-    const int closing = g.closing;
+    const int closing = atomic_load_explicit(&g.closing, memory_order_acquire);
     if (closing || !newimg_add_locked(t)) {
         pthread_mutex_unlock(&g_mu);
         vkDestroyImageView(g.d, t->view, NULL);
@@ -13624,10 +13636,17 @@ void nvn_gpu_cmd_abort(nvn_gpu_cmd ch) {
     if (*pp) {
         *pp = c->live_next;
         c->live_next = NULL;
-        owned = 1;   // 摘链与销毁所有权原子完成；并发 abort / close 不会重复释放
+        g.abort_active++;
+        owned = 1;   // 摘链与销毁所有权原子完成；并发 abort / close 等 abort_active 归零后才拆对象
     }
     pthread_mutex_unlock(&g_mu);
-    if (owned) finish_cmd(c, 0);   // 不执行、不回调、不推进时间线；引用随即解除
+    if (owned) {
+        finish_cmd(c, 0);   // 不执行、不回调、不推进时间线；引用随即解除（绝不持 g_mu 清理）
+        pthread_mutex_lock(&g_mu);
+        g.abort_active--;
+        pthread_cond_broadcast(&g_cv);
+        pthread_mutex_unlock(&g_mu);
+    }
 }
 
 static void enqueue_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
@@ -13914,7 +13933,7 @@ nvn_gpu_rc nvn_gpu_cmd_commit(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
     if (g_in_callback) return fail(err, NVN_GPU_E_ORDER, "回调里不许提交");
     struct nvn_gpu_cmd_s *c = ch;
     pthread_mutex_lock(&g_mu);
-    if (g.closing) {   // 交给 close 的第①步统一丢弃，避免和它在同一 cmd 上重复销毁
+    if (atomic_load_explicit(&g.closing, memory_order_acquire)) {   // 交给 close 的第①步统一丢弃，避免和它在同一 cmd 上重复销毁
         pthread_mutex_unlock(&g_mu);
         return fail(err, NVN_GPU_E_STOPPED, "会话正在关闭");
     }
