@@ -121,7 +121,10 @@ jobs:
         run: |
           set -euxo pipefail
           case "${S2A_SHELL_RELEASE:-}" in
-            v[0-9]*) git rev-parse -q --verify "refs/tags/$S2A_SHELL_RELEASE" >/dev/null || git tag "$S2A_SHELL_RELEASE" HEAD ;;
+            v[0-9]*)
+              # 给了发版提交：本地标签直接指到它。发布后在发布分支的补丁上重编附件时，正式标签已在旧提交上，不这样会被标成开发版；只改本机检出，不推送
+              if [ -n "${S2A_RELEASE_COMMIT:-}" ]; then git tag -f "$S2A_SHELL_RELEASE" HEAD
+              else git rev-parse -q --verify "refs/tags/$S2A_SHELL_RELEASE" >/dev/null || git tag "$S2A_SHELL_RELEASE" HEAD; fi ;;
           esac
           git tag --list 'v*' --sort=-v:refname | head -1
 
@@ -578,7 +581,10 @@ jobs:
         run: |
           set -euxo pipefail
           case "${S2A_SHELL_RELEASE:-}" in
-            v[0-9]*) git rev-parse -q --verify "refs/tags/$S2A_SHELL_RELEASE" >/dev/null || git tag "$S2A_SHELL_RELEASE" HEAD ;;
+            v[0-9]*)
+              # 给了发版提交：本地标签直接指到它。发布后在发布分支的补丁上重编附件时，正式标签已在旧提交上，不这样会被标成开发版；只改本机检出，不推送
+              if [ -n "${S2A_RELEASE_COMMIT:-}" ]; then git tag -f "$S2A_SHELL_RELEASE" HEAD
+              else git rev-parse -q --verify "refs/tags/$S2A_SHELL_RELEASE" >/dev/null || git tag "$S2A_SHELL_RELEASE" HEAD; fi ;;
           esac
           git tag --list 'v*' --sort=-v:refname | head -1
 
