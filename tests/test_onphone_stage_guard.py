@@ -99,6 +99,20 @@ class StageGuard(unittest.TestCase):
         self.assertEqual(ids["a"], want_a)
         self.assertEqual(len({ids["无"], ids["a"], ids["b"]}), 3, ids)
 
+    def test_tvos_shell_id_ignores_stage(self):
+        # 0.8.1：发版出壳起缺省带暂存，Apple TV 壳不收暂存（pack/shell_build.sh tvos 时 unset）：tvOS 壳号带不带暂存必须相同，iOS 壳号必须不同
+        a = make_stage(self.t / "a")
+        env = {k: v for k, v in os.environ.items() if k not in ("S2A_ONPHONE_STAGE", "S2A_APPLE_OS")}
+        code = "import sys; sys.path.insert(0, sys.argv[1]); from pack.shell import manifest as m; print(m.current_id(sys.argv[2]))"
+        ids = {}
+        for plat in ("ios", "tvos"):
+            for name, st in (("无", None), ("a", a)):
+                e = dict(env, **({"S2A_ONPHONE_STAGE": str(st)} if st else {}))
+                r = subprocess.run([sys.executable, "-c", code, str(ROOT), plat], capture_output=True, text=True, env=e, cwd=ROOT)
+                self.assertEqual(r.returncode, 0, r.stderr); ids[plat, name] = r.stdout.strip()
+        self.assertEqual(ids["tvos", "无"], ids["tvos", "a"], ids)
+        self.assertNotEqual(ids["ios", "无"], ids["ios", "a"], ids)
+
 
 if __name__ == "__main__":
     os.environ.pop("S2A_ONPHONE_STAGE", None)

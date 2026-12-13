@@ -245,7 +245,7 @@ def _defaults(platform=None):   # 本仓库当前提交、壳输入指纹、直�
     pre = "tvos" if tv else ""
     ik = inputs_key()
     st = os.environ.get("S2A_ONPHONE_STAGE")   # 手机出包暂存也是壳的构建输入（stage_key）：并进输入指纹
-    if st: ik = hashlib.sha256(f"{ik}\0onphone\0{stage_key(st)}".encode()).hexdigest()[:16]
+    if st and not tv: ik = hashlib.sha256(f"{ik}\0onphone\0{stage_key(st)}".encode()).hexdigest()[:16]   # 只进 iOS 壳（Apple TV 壳不收暂存，pack/shell_build.sh）
     return commit, ik, dmsh_chain.version(), pre + m.group(1) if m else "", pre + sdk.group(1) if sdk else ""
 
 
