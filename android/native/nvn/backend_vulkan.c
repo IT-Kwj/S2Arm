@@ -540,8 +540,10 @@ struct vk_segment {
     VkCommandBuffer asub_cbs[2];
     uint64_t wsi_seq;   // 呈现段的序号（>0）：worker 等到它的栅栏后记进 g.wsi_done，取图复用信号量前按它等（见 backend_vulkan_wsi.inc）
     nvn_gpu_rc rc;
+    uint8_t hud_slot;   // 上屏画面小块回读的环槽号（1-based；0 = 这一帧没回读，没声明 behavior.hud 的游戏恒为 0）
     char why[192];
 };
+static void hud_capture_complete(uint8_t slot_1based, int failed);   // backend_vulkan_hud_capture.inc
 
 struct feedback_copy {
     struct feedback_copy *next;
@@ -3682,6 +3684,7 @@ static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
             s2a_adpf_gpu_frame_end(adpf_epoch, adpf_seq, failed ? 0 : adpf_complete_ns);
     }
     if (s->internal) {   // 呈现段：没有回调、不动时间线
+        if (s->hud_slot) hud_capture_complete(s->hud_slot, failed);
         if (nvn_vk_frame_log_gpu_frame_end) nvn_vk_frame_log_gpu_frame_end();   // 本帧各段都排在上屏段之前完成：在这里结一帧
         if (s2a_adpf_legacy_gpu_frame_end) s2a_adpf_legacy_gpu_frame_end();
         pthread_mutex_lock(&g_mu);
@@ -4632,6 +4635,7 @@ static void dtx_close(void);          // backend_vulkan_draw_tex.inc
 static void depth_blit_close(void);   // backend_vulkan_depth_blit.inc
 static void cold_guard_close(void);
 static void easu_close(void);   // backend_vulkan_easu.inc
+static void hud_capture_close(void);   // backend_vulkan_hud_capture.inc
 static void xfb_scratch_release_locked(void);   // 变换反馈计数占位缓冲（xfb_* 一节）
 static void noatt_dummy_release_all(void);   // 零附件哑附件（定义在 make_pass 前）
 nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
@@ -4775,6 +4779,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     dset_close();   // 在途段都完成了：增长池整池销毁（组随池一起没了；布局只在会话收尾销毁，下面销毁完管线之后才轮到它，所以回收表不用跟着布局摘表）
     prs_close();    // 整池组回收的空闲组：连池销毁
     easu_close();
+    hud_capture_close();
     pthread_mutex_lock(&g_mu); fence_pool_drain_locked(&g); pthread_mutex_unlock(&g_mu);
     cold_guard_close();
     struct nvn_gpu_pipe_s *p = g.pipes;
@@ -15690,7 +15695,12 @@ void nvn_gpu_vk_test_device_lost(int on) {
 }
 
 #include "backend_vulkan_idle_sig.inc"
+static uint8_t hud_capture_record(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surface_s *s,
+                                  struct nvn_gpu_tex_s *st, const nvn_gpu_present_desc *d,
+                                  const VkFormatProperties *fp, int keep_src_transfer_src);
+static void hud_capture_abort(uint8_t slot_1based);
 #include "backend_vulkan_wsi.inc"
+#include "backend_vulkan_hud_capture.inc"
 
 #ifdef S2A_NVK_BACKEND_HOST_TEST
 // ---- 宿主单测入口（只有宿主测试的 cc 命令行定义 S2A_NVK_BACKEND_HOST_TEST；正式构建里这段不存在）----

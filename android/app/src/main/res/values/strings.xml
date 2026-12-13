@@ -286,6 +286,8 @@
     <string name="mods_note_empty">The romfs of “%1$s” is empty; skipped</string>
     <string name="mods_note">Mods apply from the next launch, stacked by folder name (later ones win). Uncheck to turn one off. Change mods while the game is not running.</string>
     <string name="touch_appearance_opacity">Control opacity</string>
+    <string name="touch_menu_page_auto">Touch page: auto (now %1$s)</string>
+    <string name="touch_menu_page_locked">Touch page: %1$s (tap for next)</string>
     <string name="touch_appearance_smaller">Smaller</string>
     <string name="touch_appearance_larger">Larger</string>
     <string name="touch_appearance_opacity_value">%1$d%%</string>
@@ -350,6 +352,16 @@
     <string name="game_volume_item">Sound: %1$s</string>
     <string name="game_volume_mute">Mute</string>
     <string name="game_volume_save_failed">Could not save the sound setting for this game.</string>
+    <!-- 震动强度档位（GameRumbleSettings，文案同 iOS vpad.rumble.strength / vpad.rumble.level.0–5） -->
+    <string name="rumble_strength">Rumble strength</string>
+    <string name="rumble_strength_item">Rumble strength: %1$s</string>
+    <string name="rumble_level_0">Weakest</string>
+    <string name="rumble_level_1">Weak</string>
+    <string name="rumble_level_2">Standard</string>
+    <string name="rumble_level_3">Strong</string>
+    <string name="rumble_level_4">Strongest</string>
+    <string name="rumble_level_5">Max blast</string>
+    <string name="rumble_strength_save_failed">Could not save the rumble strength for this game.</string>
     <!-- 金手指面板（CheatsPanel，同 iOS ios/vpad_cheats.m）：逐字同 iOS ios/l10n 的 cheats.*（%@ 写成 %1$s、%2$s），cheats_delete 同 common.delete -->
     <string name="cheats_title">Cheats</string>
     <string name="cheats_import">Import .txt</string>

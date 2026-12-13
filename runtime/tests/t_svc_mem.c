@@ -905,6 +905,13 @@ int main(void) {
         uint64_t r[8];
         #define GI(t, h, s_) (memset(r, 0, sizeof r), r[1] = (t), r[2] = (h), r[3] = (uint64_t)(s_), svc_mem(0x29, r, 0), r[0])
         g_process_handle = 0x10001;
+        {   // IdleTick 的安卓估算（#3148）。手算：系统计数 1000、进程用掉 400、4 核 → 1000 − 100 = 900；进程跑满 8 个宿主核、又过 10 → 1010 − 480/4 = 890 < 900，不许倒退仍回 900；
+            //   再到 2000、用掉 800 → 1800；刚开机计数还小于均摊 → 0 而不是绕回
+            uint64_t s2a_idle_tick_est(uint64_t, uint64_t, unsigned, _Atomic uint64_t *); _Atomic uint64_t last = 0, boot = 0;
+            uint64_t v1 = s2a_idle_tick_est(1000, 400, 4, &last), v2 = s2a_idle_tick_est(1010, 480, 4, &last), v3 = s2a_idle_tick_est(2000, 800, 4, &last), v4 = s2a_idle_tick_est(50, 400, 4, &boot);
+            CHECK(v1 == 900 && v2 == 900 && v3 == 1800 && v4 == 0, "IdleTick 估算：900 / 不倒退 900 / 1800 / 0：实 %llu / %llu / %llu / %llu",
+                  (unsigned long long)v1, (unsigned long long)v2, (unsigned long long)v3, (unsigned long long)v4);
+        }
         CHECK(GI(65001, 0, 0) == 0 && r[1] == g_process_handle, "Mesosphere GetInfo 65001 返回当前客体进程句柄");
         CHECK(GI(65001, S2A_H_CUR_PROCESS, 1) == 0xE401 && r[1] == 0, "GetInfo 65001 的输入句柄须为 0，先于子号校验");
         CHECK(GI(65001, 0, 1) == 0xE801 && r[1] == 0, "GetInfo 65001 的子号须为 0");

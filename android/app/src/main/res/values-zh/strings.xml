@@ -283,6 +283,8 @@
     <string name="mods_note_empty">「%1$s」的 romfs 是空的，没收</string>
     <string name="mods_note">mod 下次起局生效，按文件夹名顺序叠，后面的覆盖前面的；取消勾选即关闭。改 mod 前先结束游戏。</string>
     <string name="touch_appearance_opacity">按键不透明度</string>
+    <string name="touch_menu_page_auto">触屏键位页：自动（当前 %1$s）</string>
+    <string name="touch_menu_page_locked">触屏键位页：%1$s（点一下换下一页）</string>
     <string name="touch_appearance_smaller">缩小</string>
     <string name="touch_appearance_larger">放大</string>
     <string name="touch_appearance_opacity_value">%1$d%%</string>
@@ -347,6 +349,16 @@
     <string name="game_volume_item">声音：%1$s</string>
     <string name="game_volume_mute">静音</string>
     <string name="game_volume_save_failed">这款的声音设置没存下来。</string>
+    <!-- 震动强度档位（GameRumbleSettings，文案同 iOS vpad.rumble.strength / vpad.rumble.level.0–5） -->
+    <string name="rumble_strength">震动强度</string>
+    <string name="rumble_strength_item">震动强度：%1$s</string>
+    <string name="rumble_level_0">弱</string>
+    <string name="rumble_level_1">较弱</string>
+    <string name="rumble_level_2">标准</string>
+    <string name="rumble_level_3">较强</string>
+    <string name="rumble_level_4">强</string>
+    <string name="rumble_level_5">震爆我</string>
+    <string name="rumble_strength_save_failed">这款的震动强度没存下来。</string>
     <!-- 金手指面板（CheatsPanel，同 iOS ios/vpad_cheats.m）：逐字同 iOS ios/l10n 的 cheats.*（%@ 写成 %1$s、%2$s），cheats_delete 同 common.delete -->
     <string name="cheats_title">金手指</string>
     <string name="cheats_import">导入 txt</string>
