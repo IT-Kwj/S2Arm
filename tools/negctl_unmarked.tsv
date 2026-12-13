@@ -26,7 +26,6 @@ android/tests/nvk_flag_cache_test.sh	11-23 存量，待加标记
 android/tests/nvk_shader_alias_test.py	11-23 存量，待加标记
 android/tests/nvk_shown_timing_test.sh	11-23 存量，待加标记
 android/tests/nvk_shutdown_test.py	11-23 存量，待加标记
-android/tests/run_dq_queue.sh	11-23 存量，待加标记
 android/tests/run_game_test.py	11-23 存量，待加标记
 android/tests/runtime_library_activity_test.py	11-23 存量，待加标记
 android/tests/save_transfer/run.sh	11-23 存量，待加标记
@@ -37,15 +36,7 @@ android/tests/tbuf_replay_core_test.py	11-23 存量，待加标记
 android/tests/touch_appearance_model_test.py	11-23 存量，待加标记
 android/tests/touch_layout_model_test.py	11-23 存量，待加标记
 android/tests/vk/pool_table.sh	11-23 存量，待加标记
-android/tests/vk/run.sh	11-23 存量，待加标记
-android/tests/vk/run_replay_draw_tex.sh	11-23 存量，待加标记
-android/tests/vk/sim_tiers.sh	11-23 存量，待加标记
-android/tests/vk/standalone/device-lost-candidates.sh	11-23 存量，待加标记
-android/tests/vk/standalone/feedback-core.sh	11-23 存量，待加标记
-android/tests/vk/standalone/image-tbuf-core.sh	11-23 存量，待加标记
-android/tests/vk/standalone/libpack-c0.sh	11-23 存量，待加标记
 android/tests/vk/standalone/wsi-extent.sh	11-23 存量，待加标记
-android/tests/vk/workgroup.sh	11-23 存量，待加标记
 android/tests/vk_api_floor_test.sh	11-23 存量，待加标记
 android/tests/vk_dev_ext_test.sh	11-23 存量，待加标记
 android/tests/w2_compute_request_test.py	11-23 存量，待加标记

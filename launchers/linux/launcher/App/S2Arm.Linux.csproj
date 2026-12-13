@@ -60,7 +60,7 @@
     <!-- Noto Sans SC 只在低门槛构建里下载（build_portable.sh）；本地直接 publish 没有这份也能编，只是中文回退到系统字体 -->
     <AvaloniaResource Include="Assets/Fonts/*.otf" />
     <AvaloniaResource Include="Assets/S2Arm.ico" />
-    <AvaloniaResource Include="../../../macos/Branding/AppIcon-1024.png" Link="Assets/AppIcon.png" />
+    <AvaloniaResource Include="../../../macos/Branding/AppIcon-macOS-1024.png" Link="Assets/AppIcon.png" />
     <AvaloniaResource Include="../../../macos/Branding/wordmark-transparent.png" Link="Assets/Wordmark.png" />
     <AvaloniaResource Include="../../../macos/Branding/s-gold.png" Link="Assets/SGold.png" />
     <None Update="Assets/Fonts/OFL.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" TargetPath="licenses/Manrope-OFL.txt" />
