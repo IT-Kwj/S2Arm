@@ -4317,6 +4317,28 @@ static uint64_t alias_orph_evict(void *ctx, uint64_t want) {   // the low-region
     if (freed) MLOG("unreferenced shared textures: %llu MB of GPU-written ones let go for the low-region ledger (asked for %llu MB; %llu in total)", (unsigned long long)(freed >> 20), (unsigned long long)(want >> 20), (unsigned long long)g_alias_orph_valve);
     return freed;
 }
+// A texture buffer must be aligned even when it is only the source of a later
+// GPU copy. Its initial Metal view starts at the preceding aligned offset. Keep
+// the guest byte offset for the copy and lead-table paths, also across upgrades.
+// The carrier keeps the guest width: a leading element must never look like a
+// wider canvas or change the number of texels to copy.
+static char g_tbuf_origin_key;
+static _Atomic int g_tbuf_shifted;
+static NSUInteger tbuf_origin(__unsafe_unretained id<MTLTexture> t) {
+    if (__builtin_expect(atomic_load_explicit(&g_tbuf_shifted, memory_order_relaxed), 0)) {
+        for (__unsafe_unretained id<MTLTexture> p = t; p; p = p.parentTexture) {
+            NSNumber *o = objc_getAssociatedObject(p, &g_tbuf_origin_key);
+            if (o) return o.unsignedIntegerValue;
+        }
+    }
+    return t.bufferOffset;
+}
+static void tbuf_set_origin(id<MTLTexture> t, NSUInteger offset) {
+    if (t && offset != t.bufferOffset) {
+        objc_setAssociatedObject(t, &g_tbuf_origin_key, @(offset), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        atomic_store_explicit(&g_tbuf_shifted, 1, memory_order_relaxed);
+    }
+}
 static uint64_t g_tbuf_view_hits, g_tbuf_view_misses;
 typedef struct { uint64_t mem; uint32_t width, pf, pad; uint64_t want_usage; } tbuf_view_key;
 typedef struct {
@@ -4360,7 +4382,7 @@ static id<MTLTexture> tbuf_view_lookup(const tbuf_view_key *k, id<MTLBuffer> buf
     id<MTLTexture> mt = nil;
     if (e) {
         mt = e->strong ?: e->weak;
-        if (!mt || e->buf != buf || e->off != off || mt.buffer != buf || mt.bufferOffset != off) {
+        if (!mt || e->buf != buf || e->off != off || mt.buffer != buf || tbuf_origin(mt) != off) {
             nvn_hm_del(&g_tbuf_views, k); tbuf_view_free_entry(e, 1); mt = nil;
         } else {
             e->last_fence = g_fence + 1;
@@ -5012,7 +5034,7 @@ static id<MTLTexture> tex_upgrade(const tex_t *t, id<MTLTexture> asked, MTLTextu
     if (!upgraded) { RED_ONCE(45, "texture upgrade failed ser=%llu format %lu → %lu usage %#lx", t->serial, (unsigned long)base.pixelFormat, (unsigned long)view_pf, (unsigned long)d.usage); return asked; }
     if (!root && (d.usage & MTLTextureUsageShaderAtomic)) tex_note_atomic(upgraded);
     if (!root) res_add(upgraded);
-    if (base.buffer) tbuf_view_upgrade(base, upgraded);
+    if (base.buffer) { tbuf_set_origin(upgraded, tbuf_origin(base)); tbuf_view_upgrade(base, upgraded); }
     { NvRsInfo *ri = rs_info(base); if (ri) rs_set_info(upgraded, ri->state, ri->cw, ri->ch, ri->s); }   // S2Arm internal resolution: same size, same record (nvn_rscale.inc)
     id<MTL4ComputeCommandEncoder> b = base.buffer ? nil : blit();
     NSUInteger slices = base.textureType == MTLTextureType3D ? 1 : base.arrayLength * (base.textureType == MTLTextureTypeCube || base.textureType == MTLTextureTypeCubeArray ? 6 : 1);
@@ -7134,6 +7156,16 @@ static NSUInteger linear_align(uint32_t pf) {   // asked per texture buffer bind
     if (pf < 1024 && al && al < UINT32_MAX) atomic_store_explicit(&cache[pf], (uint32_t)al, memory_order_relaxed);
     return al;
 }
+// A texture buffer may also be sampled as a 2D row view. Honor both alignments.
+static NSUInteger tbuf_alignment(uint32_t pf) {
+    static _Atomic uint32_t cache[1024];
+    if (pf < 1024) { uint32_t c = atomic_load_explicit(&cache[pf], memory_order_relaxed); if (c) return c; }
+    NSUInteger a = [g_dev minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)pf];
+    NSUInteger al = linear_align(pf);
+    if (a > al) al = a;
+    if (pf < 1024 && al && al < UINT32_MAX) atomic_store_explicit(&cache[pf], (uint32_t)al, memory_order_relaxed);
+    return al;
+}
 static int tex_linear_needs_upload(const tex_t *t) {
     static int off = -1; if (off < 0) { const char *e = getenv("DM_NVN_LINEAR_UPLOAD"); off = e && !strcmp(e, "0"); }   // 诊断：=0 退回旧行为（私有贴图、只填一次），只用于 A/B
     if (off) return 0;
@@ -7923,12 +7955,13 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct) {
         if (!nvn_fmt_to_mtl(t->d.format, &pf, swz) || !pf || !bpb) { RED_ONCE(36, "buffer texture format %#x not mapped", t->d.format); return nil; }
         if (!t->mem || !nvn_be_addr((uint64_t)t->mem, (uint64_t)t->d.width * bpb, &mb, &mo)) { RED_ONCE(37, "buffer texture storage is not in a memory pool"); return nil; }
         id<MTLBuffer> b = (__bridge id<MTLBuffer>)mb;
-        NSUInteger al = [g_dev minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)pf];
+        NSUInteger al = tbuf_alignment(pf);
         // Below Metal's linear-texture alignment (16 bytes on a Mac, 64 on an iPhone) a view reads from its offset rounded down: an R32Float view at offset 4 / 8 / 12 reads every element
         //   1 / 2 / 3 places late (#798, measured on an M5 Max in the compute and vertex stages, 64 to 300 000 elements). Unreal puts buffer textures at 8-byte offsets in its pools
-        //   (one game's at 0x168; another's per-frame particle data, so only the frames whose allocation was misaligned drew stretched sprites). The view is still made here:
-        //   it names the bytes, and the binding reads them through an aligned copy made on the GPU before the draw (tba_copy / tbuf_bind_aligned). Below the element size it stays a dummy
-        if (mo % al && mo % (uint64_t)bpb) { RED_ONCE(38, "buffer texture offset %#llx not aligned to its %d-byte elements", (unsigned long long)mo, bpb); return nil; }
+        //   (one game's at 0x168; another's per-frame particle data, so only the frames whose allocation was misaligned drew stretched sprites). Create only a legal aligned view here:
+        //   tbuf_origin retains the source offset for the aligned GPU copy or lead view. Below the element size it stays a dummy
+        NSUInteger lead = al ? mo % al : 0, start = mo - lead;
+        if (!al || mo % (NSUInteger)bpb || lead % (NSUInteger)bpb) { RED_ONCE(38, "buffer texture offset %#llx not aligned to its %d-byte elements", (unsigned long long)mo, bpb); return nil; }
         // Texture buffers are linear buffer views with no lossless compression: grant ShaderWrite by default for writable formats (Switch hardware does not check NVN_TEXTURE_FLAGS_IMAGE)
         int can_write = !mtl_fmt_depth((MTLPixelFormat)pf) && !fmt_compressed(t->d.format);
         MTLTextureUsage want_usage = MTLTextureUsageShaderRead | (can_write ? MTLTextureUsageShaderWrite : 0);
@@ -7951,15 +7984,16 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct) {
         //   与卡顿、坏指针崩溃同现）。建不出就逐级退：去格式视图 → 去原子 → 只读
         int r32i = pf == MTLPixelFormatR32Uint || pf == MTLPixelFormatR32Sint;
         if (can_write && r32i) d.usage |= MTLTextureUsageShaderAtomic | MTLTextureUsagePixelFormatView;
-        id<MTLTexture> mt = [b newTextureWithDescriptor:d offset:mo bytesPerRow:row];
-        if (!mt && (d.usage & MTLTextureUsagePixelFormatView)) { d.usage &= ~MTLTextureUsagePixelFormatView; mt = [b newTextureWithDescriptor:d offset:mo bytesPerRow:row]; }
-        if (!mt && (d.usage & MTLTextureUsageShaderAtomic)) { d.usage &= ~MTLTextureUsageShaderAtomic; mt = [b newTextureWithDescriptor:d offset:mo bytesPerRow:row]; }
+        id<MTLTexture> mt = [b newTextureWithDescriptor:d offset:start bytesPerRow:row];
+        if (!mt && (d.usage & MTLTextureUsagePixelFormatView)) { d.usage &= ~MTLTextureUsagePixelFormatView; mt = [b newTextureWithDescriptor:d offset:start bytesPerRow:row]; }
+        if (!mt && (d.usage & MTLTextureUsageShaderAtomic)) { d.usage &= ~MTLTextureUsageShaderAtomic; mt = [b newTextureWithDescriptor:d offset:start bytesPerRow:row]; }
         if (!mt && can_write) {
             d.usage = MTLTextureUsageShaderRead;
-            mt = [b newTextureWithDescriptor:d offset:mo bytesPerRow:row];
+            mt = [b newTextureWithDescriptor:d offset:start bytesPerRow:row];
         }
         if (mt && (d.usage & MTLTextureUsageShaderAtomic)) tex_note_atomic(mt);   // 用途读回可能不带原子位（tex_atomic_usage 认登记）
         if (!mt) { RED_ONCE(39, "cannot create buffer texture ser=%llu: %u elements format %#x", (unsigned long long)t->serial, t->d.width, t->d.format); return nil; }
+        if (start != mo) tbuf_set_origin(mt, mo);
         pool_tview_note(b);   // pool_age leaves this pool resident
         res_add(mt);
         tbuf_view_store(&tk, b, mo, mt, !dead);
@@ -11080,9 +11114,9 @@ static void tba_valid(void) {
     for (int i = 0; i < g_tba_n; i++) { g_tba[i].buf = nil; if (g_tba[i].v1) { defer_obj_release(g_tba[i].v1); g_tba[i].v1 = nil; } }
     g_tba_n = 0; g_tba_epoch = g_wr_epoch; g_tba_sub = g_arena_gen;
 }
-static const tba_ent *tba_find(uint64_t ser, id<MTLTexture> t) {
+static const tba_ent *tba_find(uint64_t ser, id<MTLTexture> t, NSUInteger sourceOff) {
     tba_valid();
-    for (int i = 0; i < g_tba_n; i++) if (g_tba[i].ser == ser && g_tba[i].src == t.buffer && g_tba[i].off == t.bufferOffset && g_tba[i].pf == t.pixelFormat) return &g_tba[i];
+    for (int i = 0; i < g_tba_n; i++) if (g_tba[i].ser == ser && g_tba[i].src == t.buffer && g_tba[i].off == sourceOff && g_tba[i].pf == t.pixelFormat) return &g_tba[i];
     return NULL;
 }
 // The 2D-row geometry tbuf_as_2d uses (shared with tba_prepare so the copy covers exactly what the view reads); 0 = no 2D-row form
@@ -11092,8 +11126,8 @@ static int tbuf_geom(const tex_t *tt, id<MTLTexture> t, int exact, uint32_t *w, 
     if (exact && nvn_tbuf_rows_exact(t.width, bpb, (uint32_t)al, w, h, row)) return 1;
     return nvn_tbuf_rows(t.width, bpb, (uint32_t)al, w, h, row);
 }
-static id<MTLTexture> tbuf_rows_shadow(int tid, id<MTLTexture> t, const tex_t *tt, uint32_t w, uint32_t h, uint32_t row, uint64_t *rid) {
-    const tba_ent *ge = tba_find(tt->serial, t);
+static id<MTLTexture> tbuf_rows_shadow(int tid, id<MTLTexture> t, const tex_t *tt, NSUInteger sourceOff, uint32_t w, uint32_t h, uint32_t row, uint64_t *rid) {
+    const tba_ent *ge = tba_find(tt->serial, t, sourceOff);
     if (ge) {   // copied on the GPU before this draw / dispatch (tba_prepare)
         while (h > 1 && (uint64_t)row * h > ge->len) h--;
         MTLTextureDescriptor *gd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:t.pixelFormat width:w height:h mipmapped:NO];
@@ -11103,11 +11137,11 @@ static id<MTLTexture> tbuf_rows_shadow(int tid, id<MTLTexture> t, const tex_t *t
         if (!g_tb2_shadow_fail++) MLOG("【红】 cannot create the 2D-row view of a GPU-copied texture buffer: %ux%u format %lu row %u at arena offset %lu", w, h, (unsigned long)t.pixelFormat, row, (unsigned long)ge->boff);
         return nil;
     }
-    id<MTLBuffer> buf = t.buffer; uint64_t avail = buf.length > t.bufferOffset ? buf.length - t.bufferOffset : 0, want = (uint64_t)row * h;
+    id<MTLBuffer> buf = t.buffer; uint64_t avail = buf.length > sourceOff ? buf.length - sourceOff : 0, want = (uint64_t)row * h;
     uint64_t len = want < avail ? want : avail;   // 末行越过池缓冲的部分本来就是未定义读，副本只取池里有的
     uint64_t lo = (uint64_t)(uintptr_t)tt->mem, g = 0; const uint8_t *c = NULL;
     if (!len || !tt->mem || !ubp_get(lo, lo + len, &g, &c)) {
-        if (!g_tb2_shadow_fail++) MLOG("【红】 texture buffer (texture ID %d, %lu elements at pool offset %lu) is not aligned for a 2D-row view and its bytes cannot be read at this point (GPU writes in this submission / too large): the slot reads 0", tid, (unsigned long)t.width, (unsigned long)t.bufferOffset);
+        if (!g_tb2_shadow_fail++) MLOG("【红】 texture buffer (texture ID %d, %lu elements at pool offset %lu) is not aligned for a 2D-row view and its bytes cannot be read at this point (GPU writes in this submission / too large): the slot reads 0", tid, (unsigned long)t.width, (unsigned long)sourceOff);
         return nil;
     }
     ubq_gpu(g_ubp_q);   // 副本的拷贝在 GPU 读之前做完
@@ -11119,7 +11153,7 @@ static id<MTLTexture> tbuf_rows_shadow(int tid, id<MTLTexture> t, const tex_t *t
     d.resourceOptions = ab.resourceOptions; d.usage = MTLTextureUsageShaderRead;
     id<MTLTexture> v = [ab newTextureWithDescriptor:d offset:off bytesPerRow:row];
     if (!v) { if (!g_tb2_shadow_fail++) MLOG("【红】 cannot create the 2D-row view of a texture buffer shadow: %ux%u format %lu row %u at scratch offset %lu", w, h, (unsigned long)t.pixelFormat, row, (unsigned long)off); return nil; }
-    if (!g_tb2_shadow++) MLOG("texture buffer at an unaligned pool offset (%lu, alignment %lu) read by wrapped 1D fetches: bound as %ux%u rows of an aligned copy (texture ID %d; first case)", (unsigned long)t.bufferOffset, (unsigned long)linear_align(t.pixelFormat), w, h, tid);
+    if (!g_tb2_shadow++) MLOG("texture buffer at an unaligned pool offset (%lu, alignment %lu) read by wrapped 1D fetches: bound as %ux%u rows of an aligned copy (texture ID %d; first case)", (unsigned long)sourceOff, (unsigned long)linear_align(t.pixelFormat), w, h, tid);
     defer_obj_release(v);   // 视图随本次提交释放（副本本身在帧暂存里）
     *rid = v.gpuResourceID._impl; g_tb2_binds++;
     return v;
@@ -11129,16 +11163,18 @@ static id<MTLTexture> tbuf_rows_shadow(int tid, id<MTLTexture> t, const tex_t *t
 //   Caller holds g_rmu
 static uint64_t g_tb1_aligned, g_tb1_miss;
 static id<MTLTexture> tbuf_bind_aligned(int tid, id<MTLTexture> t, uint64_t *rid) {
-    if (!t || t.textureType != MTLTextureTypeTextureBuffer || !(t.bufferOffset % linear_align(t.pixelFormat)) || tid < 0 || tid >= g_ntreg || !g_treg[tid].ok) return t;
-    const tex_t *tt = &g_treg[tid].t; tba_ent *ge = (tba_ent *)tba_find(tt->serial, t); int bw, bh, bpb = nvn_fmt_bpb(tt->d.format, &bw, &bh);
+    if (!t || t.textureType != MTLTextureTypeTextureBuffer || tid < 0 || tid >= g_ntreg || !g_treg[tid].ok) return t;
+    NSUInteger sourceOff = tbuf_origin(t);
+    if (!(sourceOff % tbuf_alignment(t.pixelFormat))) return t;
+    const tex_t *tt = &g_treg[tid].t; tba_ent *ge = (tba_ent *)tba_find(tt->serial, t, sourceOff); int bw, bh, bpb = nvn_fmt_bpb(tt->d.format, &bw, &bh);
     if (ge && ge->v1) { *rid = ge->v1rid; return ge->v1; }
     if (ge && bpb) {
-        NSUInteger n = MIN(t.width, ge->len / (NSUInteger)bpb), al = linear_align(t.pixelFormat), row = (n * (NSUInteger)bpb + al - 1) / al * al;
+        NSUInteger n = MIN(t.width, ge->len / (NSUInteger)bpb), al = tbuf_alignment(t.pixelFormat), row = (n * (NSUInteger)bpb + al - 1) / al * al;
         MTLTextureDescriptor *d = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:t.pixelFormat width:n resourceOptions:ge->buf.resourceOptions usage:MTLTextureUsageShaderRead];
         id<MTLTexture> v = n ? [ge->buf newTextureWithDescriptor:d offset:ge->boff bytesPerRow:row] : nil;
-        if (v) { ge->v1 = v; ge->v1rid = *rid = v.gpuResourceID._impl; if (!g_tb1_aligned++) MLOG("texture buffer at an unaligned pool offset (%lu, alignment %lu): bound over its aligned GPU copy (texture ID %d, %lu elements; first case)", (unsigned long)t.bufferOffset, (unsigned long)al, tid, (unsigned long)n); return v; }
+        if (v) { ge->v1 = v; ge->v1rid = *rid = v.gpuResourceID._impl; if (!g_tb1_aligned++) MLOG("texture buffer at an unaligned pool offset (%lu, alignment %lu): bound over its aligned GPU copy (texture ID %d, %lu elements; first case)", (unsigned long)sourceOff, (unsigned long)al, tid, (unsigned long)n); return v; }
     }
-    if (!g_tb1_miss++) MLOG("【红】 texture buffer at an unaligned pool offset (%lu, alignment %lu, texture ID %d) has no aligned copy: bound in place, it reads from the offset rounded down", (unsigned long)t.bufferOffset, (unsigned long)linear_align(t.pixelFormat), tid);
+    if (!g_tb1_miss++) MLOG("【红】 texture buffer at an unaligned pool offset (%lu, alignment %lu, texture ID %d) has no aligned copy: bound in place, it reads from the offset rounded down", (unsigned long)sourceOff, (unsigned long)tbuf_alignment(t.pixelFormat), tid);
     return t;
 }
 // #798 偏移表（gal_spvx.c spv_tbias，nvn_refl.h TBLEAD）：着色器给这个纹素缓冲配了前导项时，视图从向下取整到线性贴图对齐的边界开、多出 lead 个元素（lead = 低于对齐的那段字节 ÷ 元素字节数），
@@ -11148,18 +11184,19 @@ static struct { __unsafe_unretained id<MTLBuffer> buf; NSUInteger off, n; MTLPix
 static id<MTLTexture> tbl_view(int tid, id<MTLTexture> t, uint32_t *lead, uint64_t *rid) {
     *lead = 0;
     if (!t || t.textureType != MTLTextureTypeTextureBuffer || !t.buffer || tid < 0 || tid >= g_ntreg || !g_treg[tid].ok) return t;
-    NSUInteger al = linear_align(t.pixelFormat), r = t.bufferOffset % al; int bw, bh, bpb = nvn_fmt_bpb(g_treg[tid].t.d.format, &bw, &bh);
+    NSUInteger sourceOff = tbuf_origin(t);
+    NSUInteger al = tbuf_alignment(t.pixelFormat), r = sourceOff % al; int bw, bh, bpb = nvn_fmt_bpb(g_treg[tid].t.d.format, &bw, &bh);
     if (!r || bpb <= 0 || r % (NSUInteger)bpb) return t;
-    for (int i = 0; i < 64; i++) if (g_tbl_v[i].v && g_tbl_v[i].buf == t.buffer && g_tbl_v[i].off == t.bufferOffset && g_tbl_v[i].pf == t.pixelFormat && g_tbl_v[i].n == t.width) {
+    for (int i = 0; i < 64; i++) if (g_tbl_v[i].v && g_tbl_v[i].buf == t.buffer && g_tbl_v[i].off == sourceOff && g_tbl_v[i].pf == t.pixelFormat && g_tbl_v[i].n == t.width) {
         *lead = (uint32_t)(r / (NSUInteger)bpb); *rid = g_tbl_v[i].rid; return g_tbl_v[i].v; }
     NSUInteger n = t.width + r / (NSUInteger)bpb, row = (n * (NSUInteger)bpb + al - 1) / al * al;
     MTLTextureDescriptor *d = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:t.pixelFormat width:n resourceOptions:t.buffer.resourceOptions usage:t.usage];
-    id<MTLTexture> v = [t.buffer newTextureWithDescriptor:d offset:t.bufferOffset - r bytesPerRow:row];
-    if (!v) { RED_ONCE(194, "cannot create the aligned lead view of texel buffer ser=%llu (%lu + %lu elements at pool offset %lu)", (unsigned long long)g_treg[tid].t.serial, (unsigned long)t.width, (unsigned long)(r / (NSUInteger)bpb), (unsigned long)(t.bufferOffset - r)); return t; }
+    id<MTLTexture> v = [t.buffer newTextureWithDescriptor:d offset:sourceOff - r bytesPerRow:row];
+    if (!v) { RED_ONCE(194, "cannot create the aligned lead view of texel buffer ser=%llu (%lu + %lu elements at pool offset %lu)", (unsigned long long)g_treg[tid].t.serial, (unsigned long)t.width, (unsigned long)(r / (NSUInteger)bpb), (unsigned long)(sourceOff - r)); return t; }
     int k = g_tbl_next++ % 64; if (g_tbl_v[k].v) defer_obj_release(g_tbl_v[k].v);
-    g_tbl_v[k].buf = t.buffer; g_tbl_v[k].off = t.bufferOffset; g_tbl_v[k].pf = t.pixelFormat; g_tbl_v[k].n = t.width; g_tbl_v[k].v = v; g_tbl_v[k].rid = v.gpuResourceID._impl;
+    g_tbl_v[k].buf = t.buffer; g_tbl_v[k].off = sourceOff; g_tbl_v[k].pf = t.pixelFormat; g_tbl_v[k].n = t.width; g_tbl_v[k].v = v; g_tbl_v[k].rid = v.gpuResourceID._impl;
     if (!g_tbl_made++) MLOG("texel buffer at an unaligned pool offset (%lu, alignment %lu): viewed from %lu with %lu lead elements, the shader moves its reads by them (texture ID %d; first case)",
-        (unsigned long)t.bufferOffset, (unsigned long)al, (unsigned long)(t.bufferOffset - r), (unsigned long)(r / (NSUInteger)bpb), tid);
+        (unsigned long)sourceOff, (unsigned long)al, (unsigned long)(sourceOff - r), (unsigned long)(r / (NSUInteger)bpb), tid);
     *lead = (uint32_t)(r / (NSUInteger)bpb); *rid = g_tbl_v[k].rid; return v;
 }
 static uint32_t tbl_lead_of(NvShader *sh, int stage, const nvn_rbind *b);   // 前导项所属纹素缓冲此刻的前导数（定义在 tba_prepare 前）
@@ -11174,9 +11211,10 @@ static id<MTLTexture> tbuf_as_2d(int tid, id<MTLTexture> t, int exact, uint64_t 
     if (tid < 0 || tid >= g_ntreg || !g_treg[tid].ok) return nil;
     const tex_t *tt = &g_treg[tid].t; uint64_t ser = tt->serial;
     vc_set *s = nvn_hm_get(&g_vc, &ser);
+    NSUInteger sourceOff = tbuf_origin(t);
     if (s && s->rows && s->rows_of == (__bridge void *)t) {   // rows_of is not retained: a texture made since at the same address must also match the buffer the rows hold, their offset, format and element count
         id<MTLTexture> rv = (__bridge id<MTLTexture>)s->rows;
-        if (rv.buffer == t.buffer && rv.bufferOffset == t.bufferOffset && rv.pixelFormat == t.pixelFormat && s->rows_n == t.width && s->rows_exact == exact) { g_tb2_binds++; *rid = s->rows_rid; return rv; }
+        if (rv.buffer == t.buffer && rv.bufferOffset == sourceOff && rv.pixelFormat == t.pixelFormat && s->rows_n == t.width && s->rows_exact == exact) { g_tb2_binds++; *rid = s->rows_rid; return rv; }
     }
     id<MTLBuffer> buf = t.buffer; int bw, bh; uint32_t bpb = (uint32_t)nvn_fmt_bpb(tt->d.format, &bw, &bh), w, h, row;
     NSUInteger al = linear_align(t.pixelFormat);   // DM_NVN_LINEAR_ALIGN 可抬高（Mac 上按 iPhone 的 64 字节复现）
@@ -11184,18 +11222,18 @@ static id<MTLTexture> tbuf_as_2d(int tid, id<MTLTexture> t, int exact, uint64_t 
     if (exact && !ex && bw == 1 && bh == 1 && !g_tb2_inexact++)
         MLOG("【红】 texture buffer of %lu elements (texture ID %d) has no exact 2D-row form for a wrapped 1D fetch (too few factors of two): bound as fixed rows, the tail past the buffer reads what follows it", (unsigned long)t.width, tid);
     if (!buf || bw != 1 || bh != 1 || (!ex && !nvn_tbuf_rows(t.width, bpb, (uint32_t)al, &w, &h, &row))) {
-        if (!g_tb2_fail++) MLOG("【红】 texture buffer (texture ID %d, %lu elements of format %#x at pool offset %lu) has no 2D-row form for a wrapped 1D fetch: the slot reads 0", tid, (unsigned long)t.width, tt->d.format, (unsigned long)t.bufferOffset);
+        if (!g_tb2_fail++) MLOG("【红】 texture buffer (texture ID %d, %lu elements of format %#x at pool offset %lu) has no 2D-row form for a wrapped 1D fetch: the slot reads 0", tid, (unsigned long)t.width, tt->d.format, (unsigned long)sourceOff);
         return nil;
     }
     // 池内偏移不满足线性贴图对齐（iPhone 64 字节、Mac 16）：不能在池缓冲上原地建 2D 视图。11-09 #309 火焰纹章 风花雪月：光照列表两份副本相距 32 字节，
     //   一份落在不对齐的偏移上，原先回 nil、这一槽读 0，iPhone 上光照逐帧亮暗交替（Mac 对齐只要 16，没事）。改为取「提交的这个位置上 GPU 会读到的字节」
     //   （ubp_get：内存 + 本遍推迟的统一缓冲更新，GPU 自己的拷贝 / 填充认不出就拒绝）的对齐副本（帧暂存，256 字节对齐），在副本上建视图；副本随本次提交释放
-    if (t.bufferOffset % al) return tbuf_rows_shadow(tid, t, tt, w, h, row, rid);
-    while (h > 1 && t.bufferOffset + (uint64_t)row * h > buf.length) h--;   // a last row running past the pool buffer: reads beyond it are undefined anyway
+    if (sourceOff % al) return tbuf_rows_shadow(tid, t, tt, sourceOff, w, h, row, rid);
+    while (h > 1 && sourceOff + (uint64_t)row * h > buf.length) h--;   // a last row running past the pool buffer: reads beyond it are undefined anyway
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:t.pixelFormat width:w height:h mipmapped:NO];
     d.resourceOptions = buf.resourceOptions; d.usage = MTLTextureUsageShaderRead;
-    id<MTLTexture> v = [buf newTextureWithDescriptor:d offset:t.bufferOffset bytesPerRow:row];
-    if (!v) { if (!g_tb2_fail++) MLOG("【红】 cannot create the 2D-row form of a texture buffer: %ux%u format %lu row %u bytes at pool offset %lu", w, h, (unsigned long)t.pixelFormat, row, (unsigned long)t.bufferOffset); return nil; }
+    id<MTLTexture> v = [buf newTextureWithDescriptor:d offset:sourceOff bytesPerRow:row];
+    if (!v) { if (!g_tb2_fail++) MLOG("【红】 cannot create the 2D-row form of a texture buffer: %ux%u format %lu row %u bytes at pool offset %lu", w, h, (unsigned long)t.pixelFormat, row, (unsigned long)sourceOff); return nil; }
     if (!g_tb2_made++) MLOG("texture buffer read by wrapped 1D fetches: bound as %ux%u rows of %u bytes (texture ID %d, %lu elements; first case)", w, h, row, tid, (unsigned long)t.width);
     // A last row only partly the buffer's (more than one row, element count not a multiple of NVN_TBUF_ROW): a fetch at an index from the element count up to the row's end reads the
     //   memory after the buffer, where the hardware's buffer fetch reads 0 (a texture buffer read past its width on Metal gives 0 too: tests/ampere_isa tbuf_oob). Counted and the first cases named
@@ -11625,7 +11663,7 @@ static void *tex_by_id_ptr(int tid) {   // Caller holds g_rmu
         }
     }
     rp->view = (void *)CFBridgingRetain(v); rp->view_rid = v.gpuResourceID._impl; rp->view_pf = (uint32_t)v.pixelFormat; rp->view_tt = (uint8_t)v.textureType; rp->view_ser = sg;
-    rp->view_tbu = v.textureType == MTLTextureTypeTextureBuffer && v.buffer && (v.bufferOffset % linear_align((uint32_t)v.pixelFormat)) != 0; rp->view_dirty = dg; rp->view_ep = g_pkg_epoch;
+    rp->view_tbu = v.textureType == MTLTextureTypeTextureBuffer && v.buffer && (tbuf_origin(v) % tbuf_alignment((uint32_t)v.pixelFormat)) != 0; rp->view_dirty = dg; rp->view_ep = g_pkg_epoch;
     return (__bridge void *)v;
 }
 // Hot-path object fetch: if the table entry is valid, return the table-held pointer directly (without ARC retain / autorelease), otherwise take the slow path to build / validate. Caller holds g_rmu.
@@ -11710,8 +11748,11 @@ static void tex_mis_note(NvShader *sh, int stage, int slot, int tid, id<MTLTextu
     if (g_tex_mis_shown++ >= 64) return;
     const tex_t *tt = tid >= 0 && tid < g_ntreg && g_treg[tid].ok ? &g_treg[tid].t : NULL;
     char bt[96] = "";
-    if (t.textureType == MTLTextureTypeTextureBuffer) snprintf(bt, sizeof bt, ", %lu elements at pool offset %lu, %lu past the linear-texture alignment", (unsigned long)t.width, (unsigned long)t.bufferOffset,
-                                                                (unsigned long)(t.bufferOffset % [g_dev minimumLinearTextureAlignmentForPixelFormat:t.pixelFormat]));
+    if (t.textureType == MTLTextureTypeTextureBuffer) {
+        NSUInteger off = tbuf_origin(t);
+        snprintf(bt, sizeof bt, ", %lu elements at pool offset %lu, %lu past the buffer alignment",
+                 (unsigned long)t.width, (unsigned long)off, (unsigned long)(off % tbuf_alignment((uint32_t)t.pixelFormat)));
+    }
     int ph = tt && tex_mis_placeholder(tt->serial, (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.depth, (unsigned long)t.arrayLength, (unsigned long)t.mipmapLevelCount);
     int d3 = tt && !ph && tex_mis_3d_in_2d((unsigned long)want, (unsigned long)t.textureType);
     // 尺寸与创建序号一并打出（11-19 定性：红行里约 56% 是开局占位小贴图；有一款游戏的 ID 263 不算占位、原因读不出——序号 ≥ 64 还是比 4x4 大，下一批诊断看这里）
@@ -11829,6 +11870,7 @@ static id<MTLTexture> img_fit(int tid, id<MTLTexture> t, int dpf, uint64_t *rid)
         MTLTextureUsage u_ = (t.usage & ~MTLTextureUsageShaderAtomic) | (pf_r32i(pf) && tex_atomic_usage(t) ? MTLTextureUsageShaderAtomic : 0);
         MTLTextureDescriptor *d = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:pf width:t.width resourceOptions:t.buffer.resourceOptions usage:u_];
         v = [t.buffer newTextureWithDescriptor:d offset:t.bufferOffset bytesPerRow:t.bufferBytesPerRow];
+        tbuf_set_origin(v, tbuf_origin(t));
         if (v && (u_ & MTLTextureUsageShaderAtomic)) tex_note_atomic(v);
         if (v) res_add(v);
     } else {
@@ -11859,6 +11901,7 @@ static id<MTLTexture> tex_float_fit(int tid, id<MTLTexture> t, uint64_t *rid) {
     if (is_tbuf) {
         MTLTextureDescriptor *d = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:pf width:t.width resourceOptions:t.buffer.resourceOptions usage:MTLTextureUsageShaderRead];
         v = [t.buffer newTextureWithDescriptor:d offset:t.bufferOffset bytesPerRow:t.bufferBytesPerRow];
+        tbuf_set_origin(v, tbuf_origin(t));
         if (v) res_add(v);
     } else {
         NSUInteger l0 = t.parentTexture ? t.parentRelativeLevel : 0, s0 = t.parentTexture ? t.parentRelativeSlice : 0;
@@ -15809,19 +15852,19 @@ static int ptba_alloc_copy(uint32_t n, uint32_t row, MTLPixelFormat pf, id<MTLBu
     *out_b = ab; *out_t = av;
     return 1;
 }
-static id<MTLTexture> ptba_get_or_make(int id_, id<MTLTexture> x) {   // caller holds g_rmu
+static id<MTLTexture> ptba_get_or_make(int id_, id<MTLTexture> x, NSUInteger sourceOff) {   // caller holds g_rmu
     const tex_t *tt = (id_ > 0 && id_ < g_ntreg && g_treg[id_].ok) ? &g_treg[id_].t : NULL;
     if (!tt || !x.buffer) return nil;
     int bw = 0, bh = 0, bpb = nvn_fmt_bpb(tt->d.format, &bw, &bh);
-    NSUInteger al = linear_align((uint32_t)x.pixelFormat);
-    uint64_t avail = x.buffer.length > x.bufferOffset ? x.buffer.length - x.bufferOffset : 0;
+    NSUInteger al = tbuf_alignment((uint32_t)x.pixelFormat);
+    uint64_t avail = x.buffer.length > sourceOff ? x.buffer.length - sourceOff : 0;
     uint64_t want = (uint64_t)x.width * (uint64_t)bpb;
     size_t len = (size_t)(want < avail ? want : avail);
     uint32_t n = bpb > 0 ? (uint32_t)(len / (size_t)bpb) : 0;
     if (!n || !bpb || len > (64u << 20)) return nil;
     for (int i = 0; i < g_nptba; i++) {
         ptba_e *e = &g_ptba[i];
-        if (e->tid == id_ && e->ser == tt->serial && e->src == x.buffer && e->src_off == x.bufferOffset && e->pf == x.pixelFormat && e->width == (uint32_t)x.width && e->len == len)
+        if (e->tid == id_ && e->ser == tt->serial && e->src == x.buffer && e->src_off == sourceOff && e->pf == x.pixelFormat && e->width == (uint32_t)x.width && e->len == len)
             return e->tex;
     }
     ptba_drop_tid(id_);
@@ -15832,10 +15875,10 @@ static id<MTLTexture> ptba_get_or_make(int id_, id<MTLTexture> x) {   // caller 
     int gpend = addr && (pend_hits(addr, len) || gw_live(addr, addr + len) || sbw_hits(addr, addr + len));
     const void *span = addr ? nvn_dirty_span((const void *)(uintptr_t)addr, len) : NULL; uint64_t stamp = 0;
     if (span) { nvn_dirty_protect((const void *)(uintptr_t)addr, len); stamp = nvn_dirty_now(); }   // protect, stamp, then read (as pkg_upload_): a write after the stamp shows at the next check
-    if (x.buffer.contents) memcpy(ab.contents, (const uint8_t *)x.buffer.contents + x.bufferOffset, len);
+    if (x.buffer.contents) memcpy(ab.contents, (const uint8_t *)x.buffer.contents + sourceOff, len);
     int gpu_done_now = 0;
     if (gpend && g_cb && !g_enc && on_sub_thread()) {
-        enc_b_copy_buffer(blit(), x.buffer, x.bufferOffset, ab, 0, len);
+        enc_b_copy_buffer(blit(), x.buffer, sourceOff, ab, 0, len);
         enc_b_end(g_blit); g_blit = nil;
         gpu_done_now = 1;
         g_pool_tb_syncs++;
@@ -15854,15 +15897,15 @@ static id<MTLTexture> ptba_get_or_make(int id_, id<MTLTexture> x) {   // caller 
     }
     ptba_e *ne = &g_ptba[g_nptba++];
     memset(ne, 0, sizeof *ne);
-    ne->tid = id_; ne->ser = tt->serial; ne->addr = addr; ne->src_off = x.bufferOffset; ne->len = len;
+    ne->tid = id_; ne->ser = tt->serial; ne->addr = addr; ne->src_off = sourceOff; ne->len = len;
     ne->wr_epoch = g_wr_epoch; ne->pend_gen = g_pend_gen; ne->sub_serial = g_sub_serial; ne->fence = g_fence + 1;
     ne->src = x.buffer; ne->pool = tt->pool; ne->pf = x.pixelFormat; ne->width = (uint32_t)x.width; ne->n = n; ne->row = row;
     ne->buf = ab; ne->tex = av; ne->span = span; ne->stamp = stamp;
     ne->needs_gpu = (uint8_t)(gpend && !gpu_done_now);
     ne->hash_ok = (uint8_t)(!gpend && x.buffer.contents != NULL);
-    ne->hash = ne->hash_ok ? span_hash((const uint8_t *)x.buffer.contents + x.bufferOffset, len) : 0;
+    ne->hash = ne->hash_ok ? span_hash((const uint8_t *)x.buffer.contents + sourceOff, len) : 0;
     if (!g_pool_tb_aligned++) MLOG("texture buffer at an unaligned pool offset (%lu, alignment %lu, texture ID %d): bound through an aligned copy in a pool table (%zu bytes; first case)",
-                                     (unsigned long)x.bufferOffset, (unsigned long)al, id_, len);
+                                     (unsigned long)sourceOff, (unsigned long)al, id_, len);
     return av;
 }
 static int pool_tex_update(int id_, uint64_t limit);
@@ -15940,9 +15983,10 @@ static void *pool_fit(const pool_tab *t, int id_, void *o, uint64_t *rid) {
     if (!o) return NULL;
     __unsafe_unretained id<MTLTexture> x = (__bridge id<MTLTexture>)o;
     if ((int)x.textureType != t->dtt) return NULL;
-    if (x.textureType == MTLTextureTypeTextureBuffer && x.bufferOffset % linear_align((uint32_t)x.pixelFormat)) {
+    NSUInteger sourceOff = x.textureType == MTLTextureTypeTextureBuffer ? tbuf_origin(x) : 0;
+    if (sourceOff && sourceOff % tbuf_alignment((uint32_t)x.pixelFormat)) {
         if (!t->rw) {
-            id<MTLTexture> av = ptba_get_or_make(id_, x);
+            id<MTLTexture> av = ptba_get_or_make(id_, x, sourceOff);
             if (av) {
                 if (t->dpf == NVN_DPF_FLOAT && pf_int32_to_float(av.pixelFormat) != MTLPixelFormatInvalid) {
                     uint64_t r2 = 0; id<MTLTexture> fv = tex_float_fit(id_, av, &r2);
@@ -15953,7 +15997,7 @@ static void *pool_fit(const pool_tab *t, int id_, void *o, uint64_t *rid) {
             }
         }
         if (!g_pool_tb_unaligned++) MLOG("【红】 texture buffer at an unaligned pool offset (%lu, alignment %lu, texture ID %d) named in a pool table: the dummy (first case)",
-                                         (unsigned long)x.bufferOffset, (unsigned long)linear_align((uint32_t)x.pixelFormat), id_);
+                                         (unsigned long)sourceOff, (unsigned long)tbuf_alignment((uint32_t)x.pixelFormat), id_);
         return NULL; }
     if (!t->rw) {
         if (t->dpf == NVN_DPF_FLOAT && pf_int32_to_float(x.pixelFormat) != MTLPixelFormatInvalid) { uint64_t r2 = 0; id<MTLTexture> v = tex_float_fit(id_, x, &r2); if (v) { *rid = r2; return (__bridge void *)v; } }
@@ -17835,19 +17879,21 @@ static int tba_copy(int tid, int exact) {   // exact < 0: read as a texture buff
     if (tid < 0 || tid >= g_ntreg || !g_treg[tid].ok || g_tba_n >= TBA_MAX) return 0;
     void *tv = NULL; (void)tex_fast_rid(tid, &tv); __unsafe_unretained id<MTLTexture> t = (__bridge id<MTLTexture>)tv;
     if (tv && tv == g_treg[tid].view && !g_treg[tid].view_tbu) return 0;   // the cached view, aligned or not a texture buffer (read when it was set): no message sends
-    if (!t || t.textureType != MTLTextureTypeTextureBuffer || !t.buffer || !(t.bufferOffset % linear_align(t.pixelFormat))) return 0;
+    if (!t || t.textureType != MTLTextureTypeTextureBuffer || !t.buffer) return 0;
+    NSUInteger sourceOff = tbuf_origin(t);
+    if (!(sourceOff % tbuf_alignment(t.pixelFormat))) return 0;
     const tex_t *tt = &g_treg[tid].t; uint32_t w, h, row; int bw, bh, bpb = nvn_fmt_bpb(tt->d.format, &bw, &bh);
-    if ((exact < 0 ? !bpb : !tbuf_geom(tt, t, exact, &w, &h, &row)) || tba_find(tt->serial, t)) return 0;
-    uint64_t avail = t.buffer.length > t.bufferOffset ? t.buffer.length - t.bufferOffset : 0, want = exact < 0 ? (uint64_t)t.width * (uint64_t)bpb : (uint64_t)row * h;
+    if ((exact < 0 ? !bpb : !tbuf_geom(tt, t, exact, &w, &h, &row)) || tba_find(tt->serial, t, sourceOff)) return 0;
+    uint64_t avail = t.buffer.length > sourceOff ? t.buffer.length - sourceOff : 0, want = exact < 0 ? (uint64_t)t.width * (uint64_t)bpb : (uint64_t)row * h;
     size_t len = (size_t)(want < avail ? want : avail);
     if (!len) return 0;
     if (g_enc) { g_tba_splits++; PD("M %llu texture buffer aligned copy on the GPU: render pass split here", g_stat_pass); rp_end(); }
     id<MTLBuffer> ab = nil; size_t off = arena_alloc(len, &ab); if (!ab) return 0;
-    enc_b_copy_buffer(blit(), t.buffer, t.bufferOffset, ab, off, len);
-    g_tba[g_tba_n++] = (tba_ent){tt->serial, t.bufferOffset, t.pixelFormat, t.buffer, ab, off, len, nil, 0};
+    enc_b_copy_buffer(blit(), t.buffer, sourceOff, ab, off, len);
+    g_tba[g_tba_n++] = (tba_ent){tt->serial, sourceOff, t.pixelFormat, t.buffer, ab, off, len, nil, 0};
     g_tba_copies++; g_tba_bytes += len;
     if (g_tba_copies == 1 || g_tba_copies == 100 || g_tba_copies % 100000 == 0) MLOG("texture buffer at an unaligned pool offset (%lu, texture ID %d): copied on the GPU into the frame arena before use (%lu bytes; %llu copies so far)",
-        (unsigned long)t.bufferOffset, tid, (unsigned long)len, (unsigned long long)g_tba_copies);
+        (unsigned long)sourceOff, tid, (unsigned long)len, (unsigned long long)g_tba_copies);
     return 1;
 }
 // 前导项 b 所属纹素缓冲此刻的前导数：照绑定那一支同样取纹理、同样经 tbl_view（缓存同一个视图），两边算出的必定一致。超出常量表（≥ 256 个元素的前导，对齐不会这么大）按 0
