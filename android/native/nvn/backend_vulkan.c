@@ -5011,10 +5011,7 @@ static void seg_prewarm(void) {
             int kept = 0;
             pthread_mutex_lock(&g_seg_mu);
             if (!g_seg_closed && g_seg_ncmd < SEGPOOL_CMD_N) {
-                g_seg_cmd[g_seg_ncmd].pool = pool;
-                g_seg_cmd[g_seg_ncmd].cb = cb;
-                g_seg_cmd[g_seg_ncmd].init_cb = VK_NULL_HANDLE;
-                g_seg_ncmd++;
+                g_seg_cmd[g_seg_ncmd++] = (struct seg_cmd_entry){ .pool = pool, .cb = cb };   // uses / large 清零：槽位可能留着上个会话的值
                 kept = 1;
             }
             pthread_mutex_unlock(&g_seg_mu);

@@ -250,8 +250,9 @@ static void run_gate_cases(struct s2a_vk_device *dev) {
     g_seg_prewarm_flag = 1; g_stg_pretouch_flag = 1; g_seg_reuse_flag = 0; g_dset_rec_flag = 1;
     GPU(nvn_gpu_open(&od, &err));
     if (nvn_vk_dbg_seg_prewarm_state) nvn_vk_dbg_seg_prewarm_state(st);
-    CHECK(st[0] == 0 && st[1] == 0 && st[2] == 0,
-          "seg_reuse=0 must leave seg pools empty got=%u/%u/%u", st[0], st[1], st[2]);
+    // 暂存块归 stg_headroom_prewarm（它读的 nvk_seg_reuse 按进程缓存，本夹具同进程里来回切测不准），这里只核本预热的两类
+    CHECK(st[1] == 0 && st[2] == 0,
+          "seg_reuse=0 must leave cmd / query pools empty got=%u/%u/%u", st[0], st[1], st[2]);
     GPU(nvn_gpu_close(5000000000ull, &err));
 
     // 3) nvk_dset_rec=0 must not prewarm descriptor pool, while seg pools still prewarm.
