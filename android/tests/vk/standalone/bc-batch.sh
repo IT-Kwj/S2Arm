@@ -61,7 +61,7 @@ int bc_batch_fixture_shadow_unwrap(nvn_gpu_cmd ch, nvn_gpu_tex src_tex, nvn_gpu_
         if (!bc_shadow_ensure_ex(c, target, total, g.bc_batch_on)) return 0;
         for (uint32_t layer = 0; layer < layers && rc_is(c->sticky, NVN_GPU_OK); layer++) {
             const uint64_t at = offset + (uint64_t)layer * plane;
-            if (!bc_record_slice_ex(c, target, t->bc_sbuf, at, ((uint64_t)h + 3) / 4, row, at, row,
+            if (!bc_record_slice_ex(c, target, t->bc_sbuf, t->bc_soff + at, ((uint64_t)h + 3) / 4, row, at, row,
                                     l, layer, (VkOffset3D){0}, (VkExtent3D){w, h, 1}, 0, BC_SRC_GPU_BUF))
                 return 0;
         }

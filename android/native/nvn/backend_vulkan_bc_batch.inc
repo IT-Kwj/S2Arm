@@ -195,7 +195,8 @@ static void bc_batch_flush(struct nvn_gpu_cmd_s *c) {
     // ---- Wave 0（仅按需）：局部影子清零 + GPU 源同步 + 同段影子 WAW/WAR 同步 ----
     for (uint32_t u = 0; u < nu; u++) {
         if (!ufill[u]) continue;
-        vkCmdFillBuffer(c->cb, utex[u]->bc_sbuf, 0, VK_WHOLE_SIZE, 0);
+        // 影子可能切自共享 slab（bc_soff ≠ 0）：只清本张的区间，整块清会抹掉同块里别的贴图
+        vkCmdFillBuffer(c->cb, utex[u]->bc_sbuf, utex[u]->bc_soff, bc_shadow_fill_len(utex[u]), 0);
         c->xfer_dirty = 1;
     }
     if (has_gpu_src || nfill || shadow_waw) {
@@ -243,7 +244,7 @@ static void bc_batch_flush(struct nvn_gpu_cmd_s *c) {
                 uint32_t cnt = 0;
                 while (i < n && b->items[i].whole_mip && b->items[i].packed_row == b->items[i].sh_rp &&
                        b->items[i].sb == sb && b->items[i].t->bc_sbuf == db) {
-                    tight_rg[cnt++] = (VkBufferCopy){b->items[i].soff, b->items[i].shadow_dst,
+                    tight_rg[cnt++] = (VkBufferCopy){b->items[i].soff, b->items[i].t->bc_soff + b->items[i].shadow_dst,
                                                      b->items[i].packed_row * b->items[i].bh};
                     i++;
                 }
@@ -254,7 +255,7 @@ static void bc_batch_flush(struct nvn_gpu_cmd_s *c) {
                 VkBufferCopy *rg = calloc(count, sizeof *rg);
                 if (!rg) { set_sticky(c, NVN_GPU_E_OOM, "BC 批上传：压缩影子拷贝表分配失败"); return; }
                 for (uint64_t y = 0; y < it->bh; y++)
-                    rg[y] = (VkBufferCopy){it->soff + y * it->packed_row, it->shadow_dst + y * it->sh_rp, it->packed_row};
+                    rg[y] = (VkBufferCopy){it->soff + y * it->packed_row, it->t->bc_soff + it->shadow_dst + y * it->sh_rp, it->packed_row};
                 vkCmdCopyBuffer(c->cb, it->sb, it->t->bc_sbuf, count, rg);
                 c->xfer_dirty = 1;
                 free(rg);
