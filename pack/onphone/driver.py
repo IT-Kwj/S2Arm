@@ -10,14 +10,14 @@ S2AImages-<游戏号>.dylib + Games/<游戏号>/ + meta.json，外加未签名�
   2 存档身份 pack/save_identity.py --inspect（进程内）
   3 解包     nx_unpack 完整解包（库）→ <输出>/extract
   4 播种     同 pack/seed_root.sh：exefs / romfs(.std) / aoc / ctl/control.nacp / icon.jpg / unpack.tsv 进产物根（tools/clonedir.py 进程内）；systemdata/ 克隆随 App 的模板
-  5 改写     同 pack/stage_rewrite.sh 的产物部分：逐款表 / 地址需求 / NRO 转换 / 宽屏候选扫描 / 各模块改写（改写器库，多线程）/ 降级汇总 / 导出表 / 驱动模块 / 通用帧率表
+  5 改写     同 pack/stage_rewrite.sh 的产物部分：逐款表 / 地址需求 / NRO 转换 / 宽屏候选扫描 / 各模块改写（改写器库，多线程）/ 降级汇总 / 导出表 / 驱动模块 / 通用帧率表 / 界面布局覆盖层
   6 能力清单 同 pack/stage_caps.sh → pack/gen_caps.sh：tools/caps_policy.py decide（进程内）写 s2a_caps.tsv / s2a_caps.all.tsv
   6b 推导临时档 同 pack/orch/stages.py _direct_profile：pack/direct_profile_stage.py（进程内）→ <产物根>/direct-profile/<键> + direct_profile.json（仓内有档的款不写）
   7a 着色器抽取 同 pack/stage_extract.sh：s2a_nx_extract_main（nx_unpack 库，ctypes）→ <产物根>/extract；DM_GAMES_DIR 取选中档的上一级
   7b 着色器出库 同 pack/stage_direct.sh：pack/onphone/shader_build.py（进程内；dsh 出库入口在 nx_unpack 库）→ <产物根>/shaders/direct
   7 程序件   存档身份核进产物根（同 pack/ipa_tail.py）+ library.kit_files 取件（同 save_container_kit）
   8 程序包   pack/ship_ext.py program（进程内；镜像包 ios/embed.py 纯 Python 写 Mach-O）+ meta.json / catalogue.json（同 program_pack.build / catalogue）
-不做（与程序包无关或手机上另有兜底，见实验报告）：界面布局 / 追加内容阶段 / RomFS 索引 / 资源包、宽屏自动出表、社区补丁、多程序合集、签名。
+不做（与程序包无关或手机上另有兜底，逐项判定见 pack/onphone/parity.tsv）：追加内容阶段 / RomFS 索引 / 资源包、宽屏自动出表、社区补丁、多程序合集、签名。
 6b / 7a / 7b 与手机 phone_pack.py 的 profile / shaderextract / shaderbuild 三段调同一批函数（selected_profile / direct_profile / shader_extract / shader_build）。
 
 用法：driver.py <源包文件夹> --out <输出目录> --shell <壳目录> (--libs <放两个原生库的目录> | --nxu-lib <库> --rw-lib <库>) [--keys <prod.keys>] [--engine-json <引擎清单>] [--jobs N]
@@ -298,8 +298,26 @@ def rewrite(nat, g, w, jobs):
             say(f"【黄】{g} 通用帧率表输入读不出，按原生帧率出包")
     shutil.rmtree(w / "nroexe", ignore_errors=True)
     shutil.rmtree(ad, ignore_errors=True)
+    uilayout(w, nat.rw._name)
     say(f"  改写 {len(res)} 个模块：" + "，".join(f"{m} rc={rc} {dt:.1f}s" for m, rc, dt in res))
     return log
+
+
+# ---------- 5b 界面布局（同 pack/stage_uilayout.sh / pack/orch/stages.py _uilayout：覆盖层 ui_overlay/romfs + 清单 ui_overlay.tsv，屏宽同缺省 2346） ----------
+def uilayout(w, lib):
+    """加宽后不拉伸的整画布界面底加宽到屏幕宽。生成器在本进程里跑（S2A_UILYT_LIB）；个别包读不出只打黄、用成功的那些，宽屏不挡出包。→ 覆盖的文件数"""
+    sys.path.insert(0, str(R / "graphics/nvn/tools")); import romfs_list   # noqa: E402
+    layer = w / "ui_overlay"
+    shutil.rmtree(layer, ignore_errors=True)
+    if not any(romfs_list.is_dir(w / "romfs" / d) for d in ("Layout", "UI", "Pack")):
+        return 0
+    rc, _ = py("graphics/widen/scan/ui_lyt.py", w / "romfs", layer / "romfs", "2346", stdout=w / "ui_lyt.log", stderr="stdout", env={"S2A_UILYT_LIB": str(lib), "NXFMT_YAZ0LIB": str(lib)})
+    names = sorted(p.relative_to(layer / "romfs").as_posix() for p in layer.rglob("*") if p.is_file()) if layer.is_dir() else []
+    if rc:
+        say(f"【黄】界面布局有包没处理成，用成功的 {len(names)} 个（{tail(w / 'ui_lyt.log')}）")
+    (w / "ui_overlay.tsv").write_text("".join(n + "\n" for n in names), encoding="utf-8")
+    say(f"  界面布局：覆盖 {len(names)} 个文件；{tail(w / 'ui_lyt.log')}")
+    return len(names)
 
 
 # ---------- 6 能力清单（同 pack/gen_caps.sh --both） ----------
