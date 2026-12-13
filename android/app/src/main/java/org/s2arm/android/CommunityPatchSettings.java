@@ -22,7 +22,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.nio.file.LinkOption;
 import java.util.Set;
 
 /**
@@ -118,7 +117,7 @@ final class CommunityPatchSettings {
         BootContract.Game game = BootContract.open(gameRoot);
         if (!titleId.equals(game.titleId)) throw new IOException("the selected game identity changed");
         File file = new File(game.contentDir(gameRoot), "s2a_caps.tsv");
-        if (!Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) return null;
+        if (!Files.isRegularFile(file.toPath())) return null;   // 导入后内容目录里的文件是指向 objects/ 的链接（GameInstall）：要跟随，不跟随就当成包里没有
         return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
     }
 
@@ -137,7 +136,7 @@ final class CommunityPatchSettings {
             }
         }
         File file = new File(game.contentDir(gameRoot), dir + TABLE);
-        if (!Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) return null;
+        if (!Files.isRegularFile(file.toPath())) return null;   // 同上：跟随链接
         return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
     }
 
