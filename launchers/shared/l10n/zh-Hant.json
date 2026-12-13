@@ -358,6 +358,7 @@
   "export.fail.android.reason.offline": "手機斷開了或沒找到。檢查傳輸線、重新接上，再點「重新推到手機」。",
   "export.fail.android.reason.storage": "手機空間不夠。遊戲有幾 GB，先在手機上騰出空間，再點「重新推到手機」。",
   "export.fail.android.reason.app_missing": "手機上還沒裝通用 S2Arm App。點「打開下載頁」，在手機上裝一次 S2Arm-Android 安裝檔（.apk），裝好後再點「重新推到手機」。",
+  "export.fail.android.reason.stalled": "很久沒有進展，已經停下。看看手機上是不是在等你點「繼續安裝」，再檢查傳輸線、重新接上，然後點「重新推到手機」。",
   "export.fail.android.reason.other": "沒認出具體原因。也可以按下面三步手動把兩個檔案拷進手機，或點「故障報修」發給我們。",
   "export.note.ios": "一個包，iPhone 和 iPad 都能裝",
   "export.note.mac_only": "僅 Mac 可出",

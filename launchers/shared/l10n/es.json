@@ -1433,6 +1433,7 @@
   "export.fail.android.reason.offline": "El teléfono se desconectó o no se encuentra. Revisa el cable, vuelve a conectarlo y haz clic en Volver a enviar al teléfono.",
   "export.fail.android.reason.storage": "El teléfono no tiene espacio. Un juego ocupa varios GB: libera espacio en el teléfono y haz clic en Volver a enviar al teléfono.",
   "export.fail.android.reason.app_missing": "La app S2Arm aún no está instalada en el teléfono. Haz clic en Abrir la página de descarga, instala una vez el .apk de S2Arm-Android en el teléfono y luego haz clic en Volver a enviar al teléfono.",
+  "export.fail.android.reason.stalled": "Pasó mucho tiempo sin avanzar y se detuvo. Mira si el teléfono espera que confirmes la instalación, revisa el cable, vuelve a conectarlo y haz clic en Volver a enviar al teléfono.",
   "export.fail.android.reason.other": "No pudimos saber la causa exacta. También puedes copiar tú mismo los dos archivos al teléfono con los tres pasos de abajo, o pulsar «Informar de un problema» para enviárnoslo.",
   "phone.done.export.unwritten": "Esta vez solo se escribió el .img del juego que elegiste. No se escribió el .img de {0}: si ya están en tu teléfono siguen funcionando; si no, elige ese juego en la biblioteca y vuelve a exportar.",
   "export.sign.change": "Cambiar el certificado de este dispositivo…",

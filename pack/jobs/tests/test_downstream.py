@@ -3,11 +3,13 @@
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import plistlib
 import shlex
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
 import zipfile
@@ -956,6 +958,7 @@ class AndroidInstallTest(unittest.TestCase):
         import android_export
         with unittest.mock.patch.object(android_export, "fetch_adb", lambda c=None: Path("/usr/bin/adb")), \
              unittest.mock.patch.object(android_export, "_adb", adb), \
+             unittest.mock.patch.object(android_export, "adb_watch", lambda a, s, *args, **kw: adb(a, s, *args)), \
              unittest.mock.patch.object(ds, "out_dir", lambda c, gid, s: Path(self.d.name) / "out"):
             return ds.install_android(self.c, "SERIAL1", self.rec)
 
@@ -1039,6 +1042,70 @@ class AndroidInstallTest(unittest.TestCase):
         with self.assertRaises(Failure) as e:
             self.go(adb)
         self.assertEqual(e.exception.code, "package_failed")
+
+
+@unittest.skipIf(os.name == "nt", "替身是 sh 脚本")
+class AndroidStallTest(unittest.TestCase):
+    """装机 / 推送卡住不许无限等（真起子进程，adb 是 sh 脚本替身，手机目录 = 临时目录）。期望手写：
+    install 一直不返回 / 推资源、推导入包写到一半不动 → 停下、reason=stalled、原文写清是哪一步；一直在涨的慢推送远超静默时限也照样推完"""
+    STUB = '''#!/bin/sh
+shift 2; verb=$1; shift
+case $verb in
+  shell) eval "set -- $*"
+    case $1 in du) [ -e "$PHONE/$(basename "$3")" ] && echo "$(wc -c < "$PHONE/$(basename "$3")" | tr -d ' ') $3";; stat) exit 1;; esac;;
+  install) [ "$HANG" = install ] && exec sleep 60; echo Success;;
+  push) n=$(basename "$1"); echo x > "$PHONE/$n"
+    [ "$HANG" = "$n" ] && exec sleep 60
+    [ "$SLOW" = "$n" ] && for i in 1 2 3 4 5 6 7 8 9 10 11 12; do sleep 0.25; echo x >> "$PHONE/$n"; done
+    echo "$n" >> "$PHONE/.pushed";;
+esac
+exit 0
+'''
+
+    def go(self, **env):
+        import android_export as ax
+        t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup); d = Path(t.name)
+        (d / "phone").mkdir(); (d / "data").mkdir(); (d / "android").mkdir()
+        (d / "data/a.data").write_bytes(b"x"); (d / "android/pack_info.txt").write_text("x"); (d / "app.apk").write_bytes(b"A")
+        stub = d / "adb"; stub.write_text(self.STUB); stub.chmod(0o755)
+        rec = dict(scheme="demo", name="Demo", gameId=TITLE, package="p", apk=str(d / "app.apk"), androidDir=str(d / "android"), dataDir=str(d / "data"))
+        P = unittest.mock.patch.object
+        with P(ax, "fetch_adb", lambda c=None: stub), P(ax, "QUIET", 1.5, create=True), P(ax, "QUIET_POLL", 0.1, create=True), \
+                P(ax, "install_limit", lambda apk: 1.5, create=True), P(ds, "out_dir", lambda c, gid, s: d / "out"), \
+                unittest.mock.patch.dict(os.environ, dict(PHONE=str(d / "phone"), HANG="", SLOW=""), clear=False), \
+                unittest.mock.patch.dict(os.environ, env):
+            t0 = time.monotonic()
+            try:
+                ds.install_android(AndroidContext(d), "SER", rec)
+                return None, time.monotonic() - t0, (d / "phone/.pushed").read_text().split()
+            except Failure as e:
+                return e, time.monotonic() - t0, []
+
+    def stalled(self, hang, word):
+        e, took, _ = self.go(HANG=hang)
+        self.assertIsNotNone(e, f"{hang} 卡住却报成功")
+        self.assertLess(took, 30, f"{hang} 卡住没停")
+        self.assertEqual((e.code, e.facts["reason"]), ("android_install_failed", "stalled"))
+        self.assertIn(word, e.internal)
+
+    def test_install_that_never_returns_stops(self): self.stalled("install", "install 跑了")
+    def test_data_push_that_stops_growing_stops(self): self.stalled("a.data", "push 连续")
+    def test_package_push_that_stops_growing_stops(self): self.stalled("android", "push 连续")
+
+    def test_slow_push_that_keeps_growing_is_never_cut(self):
+        e, took, pushed = self.go(SLOW="a.data")
+        self.assertIsNone(e, e and e.internal)
+        self.assertGreater(took, 2.5, "替身没真慢下来，这条等于没测")
+        self.assertEqual(pushed, ["a.data", "android"])
+
+    def test_install_limit_grows_with_package_size(self):
+        import android_export as ax
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "x.apk"
+            with open(f, "wb") as h: h.truncate(3000 << 20)   # 稀疏文件，不占盘
+            self.assertEqual(ax.install_limit(f), 3600)
+
+
 class InstallIosBgTaskIds(unittest.TestCase):
     """install_ios 改包名时后台任务标识前缀跟着换（直接赋 CFBundleIdentifier 留旧前缀：真机「继续处理任务注册不了」、后台只剩约 30 秒）。
     期望手写（包名按 bundle_id 规则 io.s2arm.ds.<方案>.<团队号小写>）；ditto 真解，写完 Info.plist 后 install_entitlements 处截停读盘"""

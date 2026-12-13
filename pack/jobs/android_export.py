@@ -241,13 +241,16 @@ def phone_games(adb, serial, library):
 
 APP_PACKAGE = "org.s2arm.android"   # 通用 S2Arm 安卓 App 的包名
 IMPORT_DIR = f"/sdcard/Android/media/{APP_PACKAGE}/放这里导入"   # App 扫的导入文件夹（getExternalMediaDirs()[0]/放这里导入/，App 读写免权限）  # 非玩家句
-INSTALL_REASONS = ("unauthorized", "offline", "storage", "app_missing", "adb_missing", "other")   # android_install_failed 的 facts.reason
+INSTALL_REASONS = ("unauthorized", "offline", "storage", "app_missing", "stalled", "adb_missing", "other")   # android_install_failed 的 facts.reason
 #   adb_missing：推送那一步拿不到 adb（下载失败、锁等超时），不经 install_reason 按原文判，build_job 直接给；前端认不出时按 other
 
 
 def install_reason(text, app_found=True):
     """推到手机失败的原因（纯函数，按 adb 原文判）→ INSTALL_REASONS 之一：
-    unauthorized（没允许 USB 调试）/ offline（断开、找不到设备）/ storage（手机空间不足）/ app_missing（pm path 查不到通用 App）/ other"""
+    unauthorized（没允许 USB 调试）/ offline（断开、找不到设备）/ storage（手机空间不足）/ app_missing（pm path 查不到通用 App）/
+    stalled（adb_watch 判的：很久没有进展，或装机超过按包大小算的时限）/ other"""
+    if (text or "").startswith(STALLED):
+        return "stalled"
     low = (text or "").lower()
     if "unauthorized" in low:
         return "unauthorized"
@@ -277,6 +280,62 @@ def _adb(adb, serial, *args, timeout=600):
     except OSError as e:
         return 1, f"adb 起不来：{e}"  # 非玩家句
     return out.returncode, (out.stdout or "") + (out.stderr or "")
+
+
+STALLED = "adb 没有进展："   # adb_watch 主动停下时原文的开头（install_reason 认它）  # 非玩家句
+QUIET = 300                 # 推送：手机上的大小连续这么多秒没变才算卡死。只要还在涨，推多久都不停（大包慢线要几十分钟）
+QUIET_POLL = 10             # 隔多少秒看一次手机上的大小
+
+
+def phone_bytes(adb, serial, path):
+    """手机上这个文件 / 目录现在占多少（du，KiB）；问不到回 None（断开、adb 没反应都算没进展）"""
+    rc, text = _adb(adb, serial, "shell", _sh("du", "-sk", path) + " 2>/dev/null", timeout=60)
+    head = text.split()[:1]
+    return int(head[0]) if rc == 0 and head and head[0].isdigit() else None
+
+
+def adb_watch(adb, serial, *args, grows=None, limit=None):
+    """跑一条会很久的 adb（install / push），卡死就停 → (退出码, 合并后的原文)。
+    grows：手机上会变大的那个路径，QUIET 秒没变化就停；limit：总时限（秒），给看不到进度的 install 用。两样至少给一样。
+    停下时原文以 STALLED 开头，写清停在哪、等了多久"""
+    assert grows or limit
+    kw = dict(stdin=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    if os.name == "nt":
+        kw["creationflags"] = 0x08000000   # CREATE_NO_WINDOW
+    with tempfile.TemporaryFile() as log:   # 输出进文件：不读管道，写满了也不会把 adb 堵住
+        try:
+            proc = subprocess.Popen([str(adb), "-s", serial, *map(str, args)], stdout=log, **kw)
+        except OSError as e:
+            return 1, f"adb 起不来：{e}"  # 非玩家句
+        start = moved = time.monotonic()
+        size, why = None, None
+        try:
+            while why is None:
+                try:
+                    proc.wait(timeout=QUIET_POLL)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                if limit and time.monotonic() - start >= limit:
+                    why = f"{args[0]} 跑了 {int(time.monotonic() - start)} 秒还没完（时限 {int(limit)} 秒）"  # 非玩家句
+                elif grows:
+                    now = phone_bytes(adb, serial, grows)
+                    if now is not None and now != size:
+                        size, moved = now, time.monotonic()
+                    elif time.monotonic() - moved >= QUIET:
+                        why = f"{args[0]} 连续 {int(time.monotonic() - moved)} 秒没写进去，手机上停在 {'问不到' if now is None else f'{now} KiB'}（{grows}）"  # 非玩家句
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        log.seek(0)
+        out = log.read().decode("utf-8", "replace")
+    return (1, f"{STALLED}{why}\n{out}") if why else (proc.returncode, out)
+
+
+def install_limit(apk):
+    """adb install 的时限：看不到进度，按包大小算——10 分钟给手机上点确认和安装，外加每 MiB 1 秒传输"""
+    return 600 + (Path(apk).stat().st_size >> 20)
 
 
 def push_to_phone(adb, serial, s2arm, img, folder, progress=None):

@@ -530,6 +530,7 @@ REASON_CASES = [   # (adb 原文, pm path 查到通用 App 没有, 期望原因)
     ("adb: error: failed to copy 'a.img' to '/sdcard/…': remote couldn't create file: No space left on device", True, "storage"),
     ("write failed: ENOSPC", True, "storage"),
     ("手机空间不足", True, "storage"),
+    ("adb 没有进展：push 连续 300 秒没写进去，手机上停在 2048 KiB（/sdcard/x）\nerror: device offline", True, "stalled"),   # 主动停下的原因在前
     ("", False, "app_missing"),
     ("package:/data/app/x/base.apk", False, "app_missing"),
     ("adb: error: failed to copy: Permission denied", True, "other"),

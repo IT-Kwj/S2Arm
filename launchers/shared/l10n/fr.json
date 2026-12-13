@@ -1433,6 +1433,7 @@
   "export.fail.android.reason.offline": "Le téléphone s’est déconnecté ou est introuvable. Vérifiez le câble, rebranchez le téléphone, puis cliquez sur Renvoyer sur le téléphone.",
   "export.fail.android.reason.storage": "Le téléphone manque d’espace. Un jeu fait plusieurs Go : libérez de la place sur le téléphone, puis cliquez sur Renvoyer sur le téléphone.",
   "export.fail.android.reason.app_missing": "L’app S2Arm n’est pas encore installée sur le téléphone. Cliquez sur Ouvrir la page de téléchargement, installez une fois le .apk S2Arm-Android sur le téléphone, puis cliquez sur Renvoyer sur le téléphone.",
+  "export.fail.android.reason.stalled": "Rien n’a avancé pendant longtemps, l’envoi a donc été arrêté. Vérifiez si le téléphone attend que vous confirmiez l’installation, vérifiez le câble, rebranchez-le, puis cliquez sur Renvoyer sur le téléphone.",
   "export.fail.android.reason.other": "Nous n’avons pas pu déterminer la cause exacte. Vous pouvez aussi copier vous-même les deux fichiers sur le téléphone avec les trois étapes ci-dessous, ou cliquer sur « Signaler un problème » pour nous l’envoyer.",
   "phone.done.export.unwritten": "Cette fois, seul le .img du jeu choisi a été écrit. Aucun .img pour {0} : s'ils sont déjà sur votre téléphone, ils fonctionnent toujours ; sinon, choisissez ce jeu dans la bibliothèque et exportez à nouveau.",
   "export.sign.change": "Changer le certificat de cet appareil…",
