@@ -430,6 +430,7 @@
     <string name="odpack_pick_folder">Choose game folder</string>
     <string name="odpack_change_folder">Change folder</string>
     <string name="odpack_pick_keys_note">No prod.keys in this folder. Choose your prod.keys file.</string>
+    <string name="odpack_wrong_keys_note">That file is not prod.keys. Choose your prod.keys file.</string>
     <string name="odpack_scanning">Reading the game folder…</string>
     <string name="odpack_no_games">No .nsp / .xci / .nsz / .xcz / .nup files in %1$s</string>
     <string name="odpack_space">Your game files: %1$s. Packing needs about %2$s more free space while it runs (free now: %3$s). If space runs out, packing stops with an error.</string>

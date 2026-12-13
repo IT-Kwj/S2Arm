@@ -52,6 +52,18 @@ final class OnDevicePack {
     /** 原件 / prod.keys 在玩家目录的子目录里最多认几层（同 oneclick.sh「子目录深 4 层内都算」）。 */
     static final int KEYS_DEPTH = 4;
     static final String KEYS = "prod.keys";
+    /** 认密钥文件最多读这么多：真文件几 KB，选成几 GB 的游戏原件时不整份读。 */
+    private static final int KEYS_PROBE = 1 << 20;
+    private static final java.util.regex.Pattern KEY_LINE =
+        java.util.regex.Pattern.compile("(?im)^\\s*\\w*key\\w*\\s*=\\s*[0-9a-f]{32,}\\s*$");
+
+    /** 内容是不是 prod.keys：至少有一行「某某key某某 = 十六进制」。只看内容，不看文件名（title.keys 的行名是权利号，不算）。 */
+    static boolean isKeys(InputStream in) throws IOException {
+        java.io.ByteArrayOutputStream head = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        for (int n; head.size() < KEYS_PROBE && (n = in.read(buf)) > 0; ) head.write(buf, 0, n);
+        return KEY_LINE.matcher(new String(head.toByteArray(), StandardCharsets.ISO_8859_1)).find();
+    }
 
     /** 出包失败：message 是给玩家看的真实原因。 */
     static final class Failure extends IOException {

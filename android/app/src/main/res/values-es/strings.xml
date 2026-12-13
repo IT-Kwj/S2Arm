@@ -407,6 +407,7 @@
     <string name="odpack_pick_folder">Elegir carpeta de juegos</string>
     <string name="odpack_change_folder">Cambiar carpeta</string>
     <string name="odpack_pick_keys_note">Esta carpeta no tiene prod.keys. Elige tu archivo prod.keys.</string>
+    <string name="odpack_wrong_keys_note">Ese archivo no es prod.keys. Elige tu archivo prod.keys.</string>
     <string name="odpack_scanning">Leyendo la carpeta de juegos…</string>
     <string name="odpack_no_games">No hay archivos .nsp / .xci / .nsz / .xcz en %1$s</string>
     <string name="odpack_space">Archivos del juego: %1$s. El empaquetado necesita unos %2$s de espacio libre adicional mientras se ejecuta (libre ahora: %3$s). Si se acaba el espacio, se detiene con un error.</string>

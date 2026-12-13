@@ -407,6 +407,7 @@
     <string name="odpack_pick_folder">選擇遊戲資料夾</string>
     <string name="odpack_change_folder">換資料夾</string>
     <string name="odpack_pick_keys_note">這個資料夾裡沒有 prod.keys，請選一下你的 prod.keys 檔案。</string>
+    <string name="odpack_wrong_keys_note">你選的不是 prod.keys，請重新選你的 prod.keys 檔案。</string>
     <string name="odpack_scanning">正在讀取遊戲資料夾…</string>
     <string name="odpack_no_games">%1$s 裡沒有 .nsp / .xci / .nsz / .xcz 檔案</string>
     <string name="odpack_space">原檔共 %1$s。出包過程中還需要約 %2$s 可用空間（手機目前剩 %3$s）；空間不足會在中途報錯停止。</string>
