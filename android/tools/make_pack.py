@@ -194,6 +194,8 @@ def community_patches(exefs, builtin=BUILTIN_CPATCH):
         from pack.orch import stages
         dirs, selection, on = stages.community_selection(env, pid, raw[0x40:0x50].hex())
     except (OSError, ValueError, struct.error) as error:
+        if not os.environ.get('S2A_CPATCH_DIRS'):
+            return None   # 作业没给索引，只是看仓内索引有没有本款：认不出身份就是没有，同原先不打、不拦出包
         sys.exit('【红】社区补丁选择读不出：' + str(error))
     return ([str(d) for d in dirs], selection) if on else None
 
