@@ -171,6 +171,7 @@ static void desw_scratch_retire(struct nvn_gpu_cmd_s *c);
 static struct { VkDescriptorSetLayout dsl; VkPipelineLayout layout; VkPipeline pipe; } g_d24_readback;
 static int d24_readback_open(void);
 static void d24_readback_close(void);
+static void idle_sig_close(void);   // backend_vulkan_idle_sig.inc：闲时省电的上屏画面签名
 static struct { VkDescriptorSetLayout dsl; VkPipelineLayout layout; VkPipeline pipe; } g_bc1_astc;
 static void bc1_astc_close(void);
 static void bc1_astc_scratch_retire(struct nvn_gpu_cmd_s *c);
@@ -4728,6 +4729,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     if (g.bc) nvn_vk_bcdec_destroy(g.dev, g.bc);
     deswizzle_close();
     d24_readback_close();
+    idle_sig_close();
     bc1_astc_close();
     if (g.dirty_copy_pipe) vkDestroyPipeline(g.d, g.dirty_copy_pipe, NULL);
     if (g.dirty_copy_layout) vkDestroyPipelineLayout(g.d, g.dirty_copy_layout, NULL);
@@ -15104,6 +15106,7 @@ void nvn_gpu_vk_test_device_lost(int on) {
     pthread_mutex_unlock(&g_mu);
 }
 
+#include "backend_vulkan_idle_sig.inc"
 #include "backend_vulkan_wsi.inc"
 
 #ifdef S2A_NVK_BACKEND_HOST_TEST

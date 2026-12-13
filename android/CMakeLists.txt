@@ -594,6 +594,13 @@ else()
     target_compile_options(adpf_hint_test PRIVATE -Wall -Wextra -Werror)
     target_link_libraries(adpf_hint_test PRIVATE Threads::Threads)
     add_test(NAME android_adpf_hint COMMAND adpf_hint_test)
+    # 闲时省电状态机（#3035）：只替换单调钟
+    add_executable(idle_pace_test tests/idle_pace_test.c native/idle_pace.c)
+    target_include_directories(idle_pace_test PRIVATE native)
+    target_compile_definitions(idle_pace_test PRIVATE S2A_IDLE_TEST)
+    target_compile_options(idle_pace_test PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(idle_pace_test PRIVATE Threads::Threads)
+    add_test(NAME android_idle_pace COMMAND idle_pace_test)
     # Adreno GPU 提频。用模拟时间线和 KGSL 观测独立判定。
     add_executable(gpu_turbo_policy_test tests/gpu_turbo_policy_test.c)
     target_include_directories(gpu_turbo_policy_test PRIVATE native)
