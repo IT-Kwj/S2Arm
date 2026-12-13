@@ -1497,9 +1497,10 @@ static void seg_give_cmd(struct nvn_gpu_cmd_s *c, int executed) {
     if (reuse_cmd && pool_ok) {
         pthread_mutex_lock(&g_seg_mu);
         if (!g_seg_closed && g_seg_ncmd < SEGPOOL_CMD_N) {
+            const int release = !prereset && seg_keep_over(mine);   // 先算：它数的是入表前的各项
             g_seg_cmd[g_seg_ncmd++] = (struct seg_cmd_entry){
                 .pool = c->pool, .cb = c->cb, .init_cb = c->init_cb, .uses = next_uses,
-                .kept_draws = mine, .release = !prereset && seg_keep_over(mine),
+                .kept_draws = mine, .release = release,
                 .prereset = prereset,
             };
             kept = 1;
