@@ -21,9 +21,11 @@ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_ready;
 static _Atomic uint64_t g_stop_started;
 static uint64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
+void nvn_vk_buf_pre_stop(void) __attribute__((weak));
 void nvk_session_request_stop(void) {
     uint64_t expected = 0, now = mono_ns();
     atomic_compare_exchange_strong_explicit(&g_stop_started, &expected, now, memory_order_acq_rel, memory_order_acquire);
+    if (nvn_vk_buf_pre_stop) nvn_vk_buf_pre_stop();
     // 首用管线后台构建先收（有界 join：丢弃未开工队列、只等当前一条建完），且必须在 nvk_shader_stop 之前：
     // 该线程要借用程序、调 nvn_gpu_pipe_get，着色器准入还开着才借得到。
     nvn_vk_pipe_demand_stop();
