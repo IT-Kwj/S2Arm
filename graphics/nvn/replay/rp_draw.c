@@ -1684,8 +1684,10 @@ static int texel_tmp(const nvn_gpu_layout_ent *e) { return e->src_kind == NVN_RB
 
 // Resolve the exact backing bytes before the pass. The view is temporary: the
 // backend retains it at bind, and the caller releases it after encoding.
-static int tbuf_prepare(nvn_gpu_cmd c, const nvn_gpu_layout_ent *e, int st,
+// lib：程序是出库版且本笔还没回退过。返回 1 = 取到；0 = 已具名跳过；-1 = 只有 lib 时才有：库版和实绑对不上，调用方换现编版重绑
+static int tbuf_prepare(nvn_gpu_cmd c, const nvn_gpu_layout_ent *e, int st, int lib_sourced, int lib_retry,
                         uint8_t dtt, uint8_t dcls, nvn_gpu_view *out, const void *rec) {
+    const int lib = lib_sourced && !lib_retry;
     *out = NULL;
     if (e->cls != NVN_GPU_RES_TBUF || e->count != 1 || e->src_reg >= RP_NTEX ||
         e->src_reg2 != UINT16_MAX || e->access != NVN_GPU_ACC_R)
@@ -1709,11 +1711,14 @@ static int tbuf_prepare(nvn_gpu_cmd c, const nvn_gpu_layout_ent *e, int st,
         view.bw != 1 || view.bh != 1 || view.bytes != base.bytes || view.depth || view.stencil)
         return skip("tbuf_format_unsupported", rec);
     unsigned cls = view.kind == NVN_FMT_UINT ? 1u : view.kind == NVN_FMT_SINT ? 2u : 0u;
-    if (dtt != NVN_TEXTURE_TARGET_BUFFER + 1 || dcls != cls) return skip("tbuf_format_mismatch", rec);
+    if (dtt != NVN_TEXTURE_TARGET_BUFFER + 1 || dcls != cls) return lib ? -1 : skip("tbuf_format_mismatch", rec);
     // SNORM 纹素缓冲按对应 SINT 建视图：翻译器按「宿主不支持 SNORM 纹素缓冲」翻（DirectProfileCompose supportsSnormBufferTextureFormat=false），
     //   着色器把读到的位当有符号整数、自己乘 1/127（16 位 1/32767）规范化（Ryujinx TexturePass.InsertSnormNormalization，六种格式）；
     //   Ryujinx 宿主同一处把视图换成 SINT（TextureCache.GetCreateInfo）。按 SNORM 建，读回 -1..1 的浮点再按整数位解释成十亿量级，
     //   0100A3501946E000 海湾切线缓冲（R8G8B8A8Snorm）因此法线爆掉、风摆把顶点甩飞（几何爆炸）。数值类核对仍按原格式（着色器声明是浮点）
+    //   出库版没有这段规范化：出包时不知道贴图格式（dmsh_xlate QueryTextureFormat 查不到就回 R8G8B8A8Unorm），直接拿读到的浮点用。
+    //   所以出库版按原格式建视图，读到的就是 -1..1；给它 SINT 视图，法线 / 切线全错、受光面全黑（0100B8A026F14000 战场）
+    const uint32_t native = fmt;
     switch (fmt) {
     case NVN_FORMAT_R8SN: fmt = NVN_FORMAT_R8I; break;
     case NVN_FORMAT_RG8SN: fmt = NVN_FORMAT_RG8I; break;
@@ -1723,10 +1728,13 @@ static int tbuf_prepare(nvn_gpu_cmd c, const nvn_gpu_layout_ent *e, int st,
     case NVN_FORMAT_RGBA16SN: fmt = NVN_FORMAT_RGBA16I; break;
     default: break;
     }
+    const int snorm_lib = lib_sourced && fmt != native;
+    if (snorm_lib) fmt = native;
     uint64_t bytes = (uint64_t)t.d.width * base.bytes;
     nvn_gpu_buf buf = NULL; uint64_t off = 0;
     if (!rp_buf_resolve(c, (uint64_t)(uintptr_t)t.mem, bytes, &buf, &off)) return skip("tbuf_buffer_unresolved", rec);
     const char *why = texel_bind(c, buf, off, bytes, base.bytes, fmt, 0, 0, out);
+    if (why && snorm_lib && lib) return -1;   // 设备建不出 SNORM 纹素缓冲视图：换自带规范化的现编版
     return why ? skip(why, rec) : 1;
 }
 
@@ -3514,7 +3522,15 @@ afbc_draw_rebind:;
         const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
         if (same_tex_kind(e)) tex_simple = 0;   // 缓冲贴图 / 目标快照 / 用户常量里的句柄 / 池数组 / 存储图像 / 贴图数组：每笔都有别的输入
         if (e->src_kind == NVN_RB_TBUF) {
-            if (!tbuf_prepare(c, e, st, rp_prog_dtt(g_prog, st)[i], rp_prog_dcls(g_prog, st)[i], &tv[st][i], rec)) goto draw_done;
+            const int got = tbuf_prepare(c, e, st, g_prog->lib_sourced, lib_retry, rp_prog_dtt(g_prog, st)[i], rp_prog_dcls(g_prog, st)[i], &tv[st][i], rec);
+            if (got < 0) {
+                const struct rp_prog *was = g_prog, *np = lib_fallback_graphics(g_prog, &lib_retry, prim, rt, prebind);
+                if (!np) { skip("tbuf_lib_fallback_failed", rec); goto draw_done; }
+                for (int s2 = 0; s2 < RP_PROG_STAGES; s2++) for (uint32_t j = 0; j < was->nent[s2]; j++)
+                    if (texel_tmp(&rp_prog_ent(was, s2)[j]) && tv[s2][j]) { nvn_gpu_view_release(tv[s2][j]); tv[s2][j] = NULL; }   // 按旧布局建的临时视图
+                g_prog = np; rp_pso_dirty = 1; goto draw_rebind;
+            }
+            if (!got) goto draw_done;
             continue;
         }
         if (e->src_kind == NVN_RB_FBC) {   // 高级混合的目标快照：颜色目标 0 当前的视图（同挂附件的视图描述），采样器任意（片元只取纹素）
@@ -4425,7 +4441,14 @@ static const char *compute_views(nvn_gpu_cmd c, const struct rp_prog **pgp, int 
     for (uint32_t i = 0; i < pg->nent[0]; i++) { const nvn_gpu_layout_ent *e = &pg->ent[0][i];
         if (e->src_kind == NVN_RB_TBUF) {
             rp_pass_flush(c);
-            if (!tbuf_prepare(c, e, st, pg->dtt[0][i], pg->dcls[0][i], &tv[i], rec)) return k_cs_skipped;
+            const int got = tbuf_prepare(c, e, st, pg->lib_sourced, *lib_retry, pg->dtt[0][i], pg->dcls[0][i], &tv[i], rec);
+            if (got < 0) {
+                const struct rp_prog *np = lib_fallback_compute(pg, lib_retry);
+                if (!np) return "tbuf_lib_fallback_failed";
+                for (uint32_t j = 0; j < i; j++) if (texel_tmp(&pg->ent[0][j]) && tv[j]) { nvn_gpu_view_release(tv[j]); tv[j] = NULL; }
+                *pgp = np; return k_cs_rebind;
+            }
+            if (!got) return k_cs_skipped;
             continue;
         }
         if (e->src_kind == NVN_RB_IMG && e->cls == NVN_GPU_RES_IMAGE_TBUF) {   // 计算 imageBuffer：缓冲视图（见 image_tbuf_resolve）；写过的对齐副本派发后拷回
