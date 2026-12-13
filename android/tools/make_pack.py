@@ -907,8 +907,13 @@ def attach_graphics(out, descriptor_path, packed=None):
     return len(rows), sum(size for _, size, _ in rows)
 
 
+# 改写器按兜底点 / 远跳逐条写的「# 键<TAB>列…」表行（runtime/rewriter/rewriter.c trap_rows / FAR）：键本来就重复、值是多列，
+# 由 runtime/src/loader.c 按 TRAP_SITES / FAR_JUMPS 计数读。同 android/native/module.c 与 BootContract.REPEATED_ROWS，不进表头查重。
+REPEATED_ROWS = frozenset(('TRAP', 'FAR'))
+
+
 def fixups_header(path):
-    """The '# KEY<TAB>value' lines a fixups.tsv starts with."""
+    """The single-valued '# KEY<TAB>value' lines a fixups.tsv starts with (REPEATED_ROWS are table rows, skipped)."""
     out = {}
     with open(path, encoding='utf-8') as f:
         for line in f:
@@ -917,6 +922,8 @@ def fixups_header(path):
             key, _, value = line[2:].rstrip('\n').partition('\t')
             if not _ or key in out:
                 sys.exit(f'【红】invalid/duplicate fixups header {key}')
+            if key in REPEATED_ROWS:
+                continue
             out[key] = value
     return out
 
