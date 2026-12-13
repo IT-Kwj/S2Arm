@@ -39,6 +39,8 @@
       <S2ArmVersion Condition="'$(S2ArmVersion)' == ''">0.1.0</S2ArmVersion>
       <S2ArmDisplayVersion>$(S2ArmVersion)-dev+$(S2ArmCommit)</S2ArmDisplayVersion>
       <S2ArmDisplayVersion Condition="'$(S2ArmDirty)' == '' and '$(S2ArmExactVersion)' == '$(S2ArmVersion)'">$(S2ArmVersion)</S2ArmDisplayVersion>
+      <!-- 源码不在 git 仓库里构建（build_portable.sh 的容器）：是不是正式版由宿主判好传进来 -->
+      <S2ArmDisplayVersion Condition="'$(S2ArmRelease)' == 'true'">$(S2ArmVersion)</S2ArmDisplayVersion>
       <S2ArmDisplayVersion Condition="'$(S2ArmCommit)' == ''">$(S2ArmVersion)</S2ArmDisplayVersion>
       <Version>$(S2ArmVersion)</Version>
       <FileVersion>$(S2ArmVersion)</FileVersion>
