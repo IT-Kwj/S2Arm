@@ -312,7 +312,7 @@ def uilayout(w, lib):
     if not any(romfs_list.is_dir(w / "romfs" / d) for d in ("Layout", "UI", "Pack")):
         return 0
     rc, _ = py("graphics/widen/scan/ui_lyt.py", w / "romfs", layer / "romfs", "2346", stdout=w / "ui_lyt.log", stderr="stdout", env={"S2A_UILYT_LIB": str(lib), "NXFMT_YAZ0LIB": str(lib)})
-    names = sorted(p.relative_to(layer / "romfs").as_posix() for p in layer.rglob("*") if p.is_file()) if layer.is_dir() else []
+    names = sorted((Path(d) / n).relative_to(layer / "romfs").as_posix() for d, _, fs in romfs_list.walk(layer / "romfs") for n in fs) if layer.is_dir() else []
     if rc:
         say(f"【黄】界面布局有包没处理成，用成功的 {len(names)} 个（{tail(w / 'ui_lyt.log')}）")
     (w / "ui_overlay.tsv").write_text("".join(n + "\n" for n in names), encoding="utf-8")
