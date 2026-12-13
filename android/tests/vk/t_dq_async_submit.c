@@ -92,6 +92,9 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!name) return dflt;
     if (!strcmp(name, "nvk_dq")) return g_dq_on;
     if (!strcmp(name, "nvk_dq_async_submit")) return g_async_flag;
+    // 本夹具数主线程上的整池 reset（异步提交下应全挪到录制线程、关着时全在主线程）；完成线程预重置（nvk_seg_prereset，
+    // 缺省 1）把 reset 挪到第三个线程，两种情形都会记成「不在主线程」，关掉。预重置路径由 seg-cmd-prereset 夹具测
+    if (!strcmp(name, "nvk_seg_prereset")) return 0;
     return dflt;
 }
 

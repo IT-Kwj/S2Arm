@@ -417,7 +417,7 @@ struct dq_failure { int result; unsigned op; };
 // g_submit_mu、不许 vk_dq_drain——回放线程可能正持着它们等队列清空）。回 1 = 已入队；0 = 两级回放没开，调用方自己同步做。
 typedef struct { void (*fn)(void *ctx, VkCommandBuffer cb); void *ctx; } a_dq_call;
 static _Thread_local stage_mark g_dq_rec_stage;   // 录制线程当前的 WD_RECORD 标记：OP_DQ_CALL 回调期间暂离，回调自己报它在做的阶段
-static int vk_dq_call(VkCommandBuffer cb, void (*fn)(void *ctx, VkCommandBuffer cb), void *ctx) {
+static DQ_U int vk_dq_call(VkCommandBuffer cb, void (*fn)(void *ctx, VkCommandBuffer cb), void *ctx) {
     if (!DQ_ON() || !g_dq_ring) return 0;
     uint8_t *base = dq_rec_begin(OP_DQ_CALL, cb, sizeof(a_dq_call));
     if (!base) return 0;
