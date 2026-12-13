@@ -33,6 +33,25 @@ final class TouchPadView extends View {
     private boolean trace;
     private boolean editing;
     private int opacityPercent = 100;
+    // The game's touch behaviour (preset "behavior", TouchBehavior); null = none, and none of the code below runs.
+    private TouchBehavior behavior;
+    private TouchBehavior.PageState pages;
+    private boolean running, attached;
+    // HUD read-back (behavior.hud): native capture is configured only while it is declared and the pad is on screen.
+    private boolean hudOn;
+    private int hudSet = -1, hudCount;
+    private long hudSeq;
+    private boolean hudLogged;
+    private java.nio.ByteBuffer hudStrip;
+    private android.graphics.Bitmap hudBitmap;
+    private final java.util.Map<String, Boolean> iconShown = new java.util.HashMap<>();
+    private final Paint iconPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+    private final android.graphics.Path iconClip = new android.graphics.Path();
+    private final android.graphics.Rect iconSrc = new android.graphics.Rect();
+    private final android.graphics.RectF iconDst = new android.graphics.RectF();
+    static final long HUD_POLL_MS = 140;
+    private final Runnable hudPoll = this::pollHud;
+    private final Runnable padTick = this::padTick;
 
     int opacityPercent() { return opacityPercent; }
     void setOpacityPercent(int percent) {
@@ -71,7 +90,126 @@ final class TouchPadView extends View {
         if (controlsVisible == visible) return;
         release();
         controlsVisible = visible;
+        updateHud();
         invalidate();
+    }
+
+    /**
+     * The game's touch behaviour (null = none). Call before setLayout: it picks the starting page and starts or
+     * stops the HUD read-back. Logs one line so a run shows which behaviour was in force.
+     */
+    void setBehavior(TouchBehavior next) {
+        stopHud();
+        behavior = next;
+        pages = next != null && !next.pages.isEmpty() ? new TouchBehavior.PageState(next) : null;
+        pad.setBehavior(next);
+        pad.setPage(pages != null ? pages.page() : null);
+        iconShown.clear();
+        if (next != null) android.util.Log.i("S2Arm", "touch behavior: " + next
+            + (pages != null ? " page=" + pages.page() + (pages.auto() ? " (auto)" : "") : ""));
+        updateHud();
+    }
+
+    TouchBehavior behavior() { return behavior; }
+    TouchBehavior.PageState pages() { return pages; }
+
+    /** Touch menu: auto -> each page -> auto. */
+    void cyclePage() {
+        if (pages == null) return;
+        pages.cycle();
+        showPage("menu");
+    }
+
+    private void showPage(String why) {
+        boolean now = pad.setPage(pages.page());
+        android.util.Log.i("S2Arm", "touch page: " + pages.page() + (pages.auto() ? " (auto, " : " (locked, ") + why
+            + (now ? ")" : ", after lift)"));
+        if (now) { listener.onTouchPad(false); invalidate(); }
+    }
+
+    /** Activity resumed / paused: the HUD read-back only runs while the game is in front (focus loss alone keeps it). */
+    void setRunning(boolean resumed) {
+        running = resumed;
+        updateHud();
+    }
+
+    @Override protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        attached = true;
+        updateHud();
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        attached = false;
+        stopHud();
+        removeCallbacks(padTick);
+        super.onDetachedFromWindow();
+    }
+
+    private void updateHud() {
+        TouchBehavior.Hud hud = behavior != null ? behavior.hud : null;
+        boolean want = hud != null && running && attached && controlsVisible && !editing && getWidth() > 0 && getHeight() > 0;
+        int set = want ? hud.set((double) getWidth() / getHeight()) : -1;
+        if (hudOn && (!want || set != hudSet)) stopHud();
+        if (!want || hudOn) return;
+        hudOn = true; hudSet = set; hudSeq = 0; hudLogged = false;
+        hudCount = hud.regionNames.size();
+        hudStrip = java.nio.ByteBuffer.allocateDirect(hudCount * hud.tile * hud.tile * 4);
+        hudBitmap = android.graphics.Bitmap.createBitmap(hudCount * hud.tile, hud.tile, android.graphics.Bitmap.Config.ARGB_8888);
+        NativeBridge.configureHudCapture(true, hud.sets[set], hudCount, hud.tile, hud.strideFrames);
+        android.util.Log.i("S2Arm", "touch hud: capture on regions=" + hudCount + " tile=" + hud.tile
+            + " stride=" + hud.strideFrames + " set=" + set + " view=" + getWidth() + "x" + getHeight());
+        postDelayed(hudPoll, HUD_POLL_MS);
+    }
+
+    private void stopHud() {
+        removeCallbacks(hudPoll);
+        if (!hudOn) return;
+        hudOn = false; hudSet = -1;
+        NativeBridge.configureHudCapture(false, null, 0, 0, 0);
+        iconShown.clear();
+        if (hudBitmap != null) { hudBitmap.recycle(); hudBitmap = null; }
+        hudStrip = null;
+        android.util.Log.i("S2Arm", "touch hud: capture off");
+        invalidate();
+    }
+
+    private void pollHud() {
+        if (!hudOn) return;
+        long seq = NativeBridge.pollHudIcons(hudSeq, hudStrip);
+        if (seq != hudSeq) {
+            hudSeq = seq;
+            TouchBehavior.Hud hud = behavior.hud;
+            HudRule.Frame frame = new HudRule.Frame(hudStrip, hudCount, hud.tile);
+            if (!hudLogged) { hudLogged = true; android.util.Log.i("S2Arm", "touch hud: first snapshot seq=" + seq); }
+            if (pages != null && behavior.autoPage != null) {
+                boolean present = behavior.autoPage.when.test(frame);
+                if (pages.sample(present) && pages.auto()) showPage("hud");
+            }
+            for (java.util.Map.Entry<String, TouchBehavior.Icon> e : hud.icons.entrySet())
+                iconShown.put(e.getKey(), e.getValue().when == null || e.getValue().when.test(frame));
+            hudStrip.rewind();
+            hudBitmap.copyPixelsFromBuffer(hudStrip);
+            hudStrip.rewind();
+            invalidate();
+        }
+        postDelayed(hudPoll, HUD_POLL_MS);
+    }
+
+    /** Minimum press holds and stick pulses end on a timer, not on a touch event: republish when they do. */
+    private void schedulePadTick() {
+        removeCallbacks(padTick);
+        long deadline = pad.deadline();
+        if (deadline == 0) return;
+        long ms = Math.max(1, (deadline - System.nanoTime() + 999_999) / 1_000_000);
+        postDelayed(padTick, ms);
+    }
+
+    private void padTick() {
+        pad.tick();
+        listener.onTouchPad(false);
+        invalidate();
+        schedulePadTick();
     }
 
     void setGameTouchEnabled(boolean enabled) {
@@ -158,6 +296,8 @@ final class TouchPadView extends View {
     void beginEditing() {
         release();
         editing = true;
+        if (pages != null) pad.setPage(null);   // the editor moves the player's own layout, every control shown
+        updateHud();
         invalidate();
     }
 
@@ -166,7 +306,9 @@ final class TouchPadView extends View {
         editing = false;
         dragging = null;
         dragPointer = -1;
+        if (pages != null) pad.setPage(pages.page());
         relayout();
+        updateHud();
     }
 
     /** System bars / cutouts: keep the controls out from under them. */
@@ -175,7 +317,7 @@ final class TouchPadView extends View {
         relayout();
     }
 
-    @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) { relayout(); }
+    @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) { relayout(); updateHud(); }
 
     private void relayout() {
         dragging = null;   // layout() rebuilds the controls; an editor drag restarts from the new places
@@ -242,6 +384,7 @@ final class TouchPadView extends View {
         if (pressed != 0) performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
         lastButtons = pad.buttons();
         listener.onTouchPad(true);
+        if (behavior != null) schedulePadTick();
         invalidate();
         return true;
     }
@@ -295,11 +438,31 @@ final class TouchPadView extends View {
     /** Lifted fingers we never saw (focus loss, pause): release everything. */
     void release() {
         removeCallbacks(menuHold);
+        removeCallbacks(padTick);
         pad.cancel();
         gameTouch.cancel();
         lastButtons = 0;
         listener.onTouchPad(false);
         invalidate();
+    }
+
+    /** The key's HUD tile (behavior.hud.icons) inside its frame, at the controls' opacity; false = none to draw. */
+    private boolean drawIcon(Canvas canvas, TouchPad.Control c) {
+        if (hudBitmap == null || editing || !Boolean.TRUE.equals(iconShown.get(c.id))) return false;
+        TouchBehavior.Icon icon = behavior.hud.icons.get(c.id);
+        int tile = behavior.hud.tile;
+        iconSrc.set(icon.region * tile, 0, (icon.region + 1) * tile, tile);
+        float inset = 0.12f * Math.min(c.halfWidth, c.halfHeight);
+        iconDst.set(c.x - c.halfWidth + inset, c.y - c.halfHeight + inset, c.x + c.halfWidth - inset, c.y + c.halfHeight - inset);
+        float corner = Math.max(0, c.corner - inset);
+        iconClip.reset();
+        iconClip.addRoundRect(iconDst, corner, corner, android.graphics.Path.Direction.CW);
+        iconPaint.setAlpha((255 * opacityPercent + 50) / 100);
+        canvas.save();
+        canvas.clipPath(iconClip);
+        canvas.drawBitmap(hudBitmap, iconSrc, iconDst, iconPaint);
+        canvas.restore();
+        return true;
     }
 
     @Override protected void onDraw(Canvas canvas) {
@@ -329,7 +492,7 @@ final class TouchPadView extends View {
                 canvas.drawText("▼", c.x, c.y + a + text.getTextSize() / 3, text);
                 canvas.drawText("◀", c.x - a, c.y + text.getTextSize() / 3, text);
                 canvas.drawText("▶", c.x + a, c.y + text.getTextSize() / 3, text);
-            } else {
+            } else if (!drawIcon(canvas, c)) {
                 text.setTextSize(Math.min(c.halfWidth, c.halfHeight) * 0.8f);
                 canvas.drawText(c.label, c.x, c.y + text.getTextSize() / 3, text);
             }

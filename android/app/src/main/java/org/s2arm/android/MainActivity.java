@@ -916,6 +916,7 @@ public class MainActivity extends Activity
         legacyTextInput.resume();
         dguardNotice.resume();
         frameRate.setResumed(!gameStopping);
+        if (touchPad != null) touchPad.setRunning(true);
         current = this;
         applyGameWindow();
         library.scanImports();   // report the library; imports require an explicit staging target
@@ -955,6 +956,7 @@ public class MainActivity extends Activity
         lifecycleProbe.removeCallbacks(playtimeTick);
         if (runtimeLoaded) {
             clearInput();
+            if (touchPad != null) touchPad.setRunning(false);
             hostKeyboard.pause();
             frameRate.setResumed(false);
             // Rendering stops; the surface stays with the render thread until surfaceDestroyed.
@@ -1485,8 +1487,18 @@ public class MainActivity extends Activity
         if (padFeedback != null) padFeedback.noteInput(device);
     }
     private void loadTouchLayout() {
+        // The game's touch behaviour comes from its preset whether or not the player saved their own positions;
+        // a broken declaration costs only the behaviour, never the pad.
+        TouchBehavior behavior = null;
+        try {
+            behavior = touchLayouts.loadBehavior();
+        } catch (java.io.IOException | IllegalArgumentException error) {
+            Log.e("S2Arm", "Touch behavior ignored: " + error.getMessage());
+        }
+        touchPad.setBehavior(behavior);
+        int opacity = behavior != null && behavior.opacityPercent != null ? behavior.opacityPercent : 100;
         touchPad.setOpacityPercent(getSharedPreferences(PREFS, MODE_PRIVATE)
-            .getInt("touch_opacity_percent", 100));
+            .getInt("touch_opacity_percent", opacity));
         try {
             TouchLayout saved = touchLayouts.load();
             touchPad.setLayout(saved);
@@ -1555,6 +1567,13 @@ public class MainActivity extends Activity
         String warm = warmLine();   // 第一行、置灰；菜单开着时每秒刷新，编完且首遇为 0 就删掉这一行（见下面 tick）
         if (warm != null) { labels.add(warm); actions.add(null); }
         labels.add(getString(R.string.touch_menu_edit_positions)); actions.add(this::beginTouchEdit);
+        TouchBehavior.PageState touchPages = touchPad.pages();
+        if (touchPages != null) {   // the game's preset declares pages: auto / each page, one tap each
+            String tag = java.util.Locale.getDefault().toLanguageTag();
+            String name = touchPad.behavior().page(touchPages.page()).name(tag);
+            labels.add(getString(touchPages.auto() ? R.string.touch_menu_page_auto : R.string.touch_menu_page_locked, name));
+            actions.add(touchPad::cyclePage);
+        }
         labels.add(getString(R.string.touch_appearance_opacity)); actions.add(this::showTouchOpacity);
         // 接了手柄时虚拟手柄自动收起；玩家随时能叫回来或收起（不替玩家决定，本局有效）
         boolean padShown = touchPad.controlsVisible();

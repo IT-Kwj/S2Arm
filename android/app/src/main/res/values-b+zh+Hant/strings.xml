@@ -260,6 +260,8 @@
     <string name="mods_note_empty">「%1$s」的 romfs 是空的，沒收</string>
     <string name="mods_note">mod 下次啟動生效，按資料夾名稱順序疊加，後面的覆蓋前面的；取消勾選即關閉。改 mod 前先結束遊戲。</string>
     <string name="touch_appearance_opacity">按鍵不透明度</string>
+    <string name="touch_menu_page_auto">觸控按鍵頁：自動（目前 %1$s）</string>
+    <string name="touch_menu_page_locked">觸控按鍵頁：%1$s（點一下換下一頁）</string>
     <string name="touch_appearance_smaller">縮小</string>
     <string name="touch_appearance_larger">放大</string>
     <string name="touch_appearance_opacity_value">%1$d%%</string>

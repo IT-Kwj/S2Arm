@@ -572,7 +572,7 @@ static int wsi_compose_rotate(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surface_s 
 // 先按窗口方向合成；非恒等链把结果留给旋转通道，恒等链直接呈现。
 static int wsi_compose_blit(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surface_s *s, uint32_t idx,
                             struct nvn_gpu_tex_s *st, const nvn_gpu_present_desc *d,
-                            const VkFormatProperties *fp, int encode) {
+                            const VkFormatProperties *fp, int encode, uint8_t *hud_slot_out) {
     const int rotate = s->pretransform != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     VkImage dst = rotate ? s->upright : s->images[idx];
     VkImage target = encode ? s->encoded : dst;
@@ -597,6 +597,7 @@ static int wsi_compose_blit(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surface_s *s
         bl.dstOffsets[0] = (VkOffset3D){dx, dy, 0}; bl.dstOffsets[1] = (VkOffset3D){dx + dw, dy + dh, 1};
         VkFilter filt = wsi_blit_filter(d, fp);
         vkCmdBlitImage(c->cb, st->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, filt);
+        if (hud_slot_out) *hud_slot_out = hud_capture_record(c, s, st, d, fp, 1);
     }
     if (encode) {
         wsi_swap_barrier(c->cb, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -658,7 +659,7 @@ static VkImageView wsi_single_source_view(struct nvn_gpu_view_s *src) {
 
 // 整图 LOAD_OP_CLEAR 只在遍开头做一次，缩放绘制按 scissor 写有效区，旋转合入采样坐标。
 static int wsi_compose_single_pass(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surface_s *s, uint32_t idx,
-                                   const nvn_gpu_present_desc *d, const VkFormatProperties *fp, int encode) {
+                                   const nvn_gpu_present_desc *d, const VkFormatProperties *fp, int encode, uint8_t *hud_slot_out) {
     struct nvn_gpu_view_s *src = d->src;
     struct nvn_gpu_tex_s *st = src->tex;
     if (!easu_is_8bit_rgba(st->format) || !easu_is_8bit_rgba(s->format))
@@ -725,6 +726,7 @@ static int wsi_compose_single_pass(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surfa
     vkCmdEndRenderPass(c->cb);
     wsi_compose_end(c->cb, dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0);
+    if (hud_slot_out) *hud_slot_out = hud_capture_record(c, s, st, d, fp, 0);
     image_barrier(c, st, VK_IMAGE_LAYOUT_GENERAL);
     return 1;
 }
@@ -939,12 +941,13 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
           nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", b); } }
     }
     int single = 0;
+    uint8_t hud_slot = 0;
     // 旋转或 sRGB 编码会多写一张中间图，表面支持颜色附件时默认合为一遍。
     const int single_default = (rotate || encode) && s->color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     const int single_allowed = s->color_attachment && nvn_plat_flag("nvk_wsi_single_pass", single_default);
     if (single_allowed) {
         if (elig) wsi_single_fallback(WSI_SINGLE_EASU, NULL);
-        else single = wsi_compose_single_pass(c, s, idx, d, &fp, encode);
+        else single = wsi_compose_single_pass(c, s, idx, d, &fp, encode, &hud_slot);
     }
     int ok = single;
     if (!single && elig) {
@@ -954,7 +957,7 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
         upscaled = er > 0;
         ok = upscaled;
         if (!ok && er < 0 && single_allowed) {
-            single = wsi_compose_single_pass(c, s, idx, d, &fp, encode);
+            single = wsi_compose_single_pass(c, s, idx, d, &fp, encode, &hud_slot);
             ok = single;
         }
     }
@@ -966,9 +969,12 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
             s->held = idx; s->held_sem = sem;
             goto done;
         }
-        ok = wsi_compose_blit(c, s, idx, st, d, &fp, encode);
+        ok = wsi_compose_blit(c, s, idx, st, d, &fp, encode, &hud_slot);
     }
     const int rotation_ok = !ok || single || upscaled || !rotate || wsi_compose_rotate(c, s, idx);
+    if (ok && rotation_ok && upscaled && !hud_slot) {
+        hud_slot = hud_capture_record(c, s, st, d, &fp, 0);
+    }
     if (ok && rotation_ok && upscaled) {
         image_barrier(c, st, VK_IMAGE_LAYOUT_GENERAL);
     }
@@ -1000,6 +1006,7 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
     }
     if (r != VK_SUCCESS) {
         pthread_mutex_unlock(&g_submit_mu);
+        if (hud_slot) hud_capture_abort(hud_slot);
         if (fence) vkDestroyFence(g.d, fence, NULL);
         free(seg);
         finish_cmd(c, 0);   // 回滚这一段记下的布局变化
@@ -1008,7 +1015,7 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
         goto done;
     }
     s->acquire_pending[sem] = 0;   // 这把信号量已交给呈现段去等
-    seg->cmd = c; seg->cb = c->cb; seg->fence = fence; seg->submitted = 1; seg->executed = 1; seg->internal = 1;
+    seg->cmd = c; seg->cb = c->cb; seg->fence = fence; seg->submitted = 1; seg->executed = 1; seg->internal = 1; seg->hud_slot = hud_slot;
     seg->wsi_seq = s->acquire_waiter[sem] = ++g.wsi_seq;   // 持 g_submit_mu：序号与入队同序
     enqueue_segment(&g, seg);
     VkPresentInfoKHR pi; memset(&pi, 0, sizeof pi);

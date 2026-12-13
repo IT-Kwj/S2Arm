@@ -159,6 +159,11 @@ final class TouchLayout {
     }
 
     static TouchLayout read(byte[] data) {
+        return fromDocument(document(data));
+    }
+
+    /** The parsed JSON object of an F01 file (size and UTF-8 checked); fields are not checked yet. */
+    static Map<String, Object> document(byte[] data) {
         require(data != null && data.length <= MAX_BYTES, "layout must be at most 64 KiB");
         String text;
         try {
@@ -167,7 +172,12 @@ final class TouchLayout {
         } catch (CharacterCodingException error) {
             throw new IllegalArgumentException("F01: invalid UTF-8", error);
         }
-        Map<String, Object> doc = fields(Json.parseStrict(text), "schemaVersion", "id", "name", "buttons", "sticks");
+        return Json.object(Json.parseStrict(text), "F01 document");
+    }
+
+    /** Exactly the F01 fields, nothing else (iOS reads the same files and rejects unknown fields). */
+    static TouchLayout fromDocument(Map<String, Object> document) {
+        Map<String, Object> doc = fields(document, "schemaVersion", "id", "name", "buttons", "sticks");
         range(number(doc, "schemaVersion"), 1, 1);
         List<Button> buttons = new ArrayList<>();
         for (Object item : Json.array(doc.get("buttons"), "buttons")) {
@@ -184,6 +194,14 @@ final class TouchLayout {
         }
         return new TouchLayout(string(doc, "id"), string(doc, "name"), buttons, sticks);
     }
+
+    /** Validates one F01 key frame (same rules as a layout's buttons); used by preset behaviour pages. */
+    static void checkButton(String id, double x, double y, double width, double height, double cornerRadius) {
+        new Button(id, x, y, width, height, cornerRadius);
+    }
+
+    /** Whether id names an F01 key (the 14 required ones, LS or RS). */
+    static boolean buttonId(String id) { return REQUIRED.contains(id) || "LS".equals(id) || "RS".equals(id); }
 
     Button button(String id) {
         for (Button b : buttons) if (b.id.equals(id)) return b;

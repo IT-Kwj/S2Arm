@@ -192,6 +192,8 @@ s2a_gate_step "$PY" "$android_dir/tests/ldn_settings_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/ldn_dialog_test.py"
 # 游戏库「社区补丁…」安卓这一层（#528 第 13 项）：起局快照、:game 进程设 S2A_CPATCH_ON（只设一次、没选过不动）、开关写回、读表路径、接线；负对照 5 处
 s2a_gate_step "$PY" "$android_dir/tests/community_patch_settings_test.py"
+# 仓内随码的社区补丁索引（android/cpatch/gfx）：有本款的行才加进索引目录、S2A_CPATCH=none 不打、走同一个 cpatch scan；负对照 2 处
+s2a_gate_step "$PY" "$android_dir/tests/builtin_cpatch_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/debug_environment_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/debug_gate_test.py"
 # 通用层零专用配置（#1357）：native / gfx 源码不得出现具体游戏包名
@@ -325,14 +327,20 @@ s2a_gate_step javac -encoding UTF-8 -d "$out/java" -cp "$out/java" \
     "$android_dir/app/src/main/java/org/s2arm/android/TouchLayout.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/TouchPad.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/TouchLayoutStore.java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/TouchBehavior.java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/HudRule.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/TouchRouting.java" \
     "$android_dir/tests/TouchPadTest.java" \
     "$android_dir/tests/TouchPadDpadEdgeTest.java" \
-    "$android_dir/tests/TouchRoutingTest.java"
+    "$android_dir/tests/TouchRoutingTest.java" \
+    "$android_dir/tests/TouchBehaviorTest.java"
 s2a_gate_step java -cp "$out/java" org.s2arm.android.TouchPadTest "$repo_dir/ios/layouts/classic-reference.json" \
     "$android_dir/app/src/main/assets"
 s2a_gate_step java -cp "$out/java" org.s2arm.android.TouchPadDpadEdgeTest
 s2a_gate_step java -cp "$out/java" org.s2arm.android.TouchRoutingTest
+# 预设触屏行为（预设 JSON 的 behavior：浮动 / 满推 / 脉冲摇杆、最短按住、分页、画面小块判据）：按声明算的期望值，不按款
+s2a_gate_step java -cp "$out/java" org.s2arm.android.TouchBehaviorTest "$android_dir/app/src/main/assets" \
+    "$repo_dir/ios/layouts/classic-reference.json"
 # 触屏菜单文案：英文默认和 values-zh 必须成对，MainActivity 不再硬编码（#528 第 11 项）
 s2a_gate_step "$PY" "$android_dir/tests/touch_strings_test.py"
 s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
@@ -791,6 +799,8 @@ s2a_gate_step javac -encoding UTF-8 -d "$out/java" -cp "$out/java" \
     "$android_dir/tests/stubs/android/util/Log.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/TouchPad.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/TouchLayoutStore.java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/TouchBehavior.java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/HudRule.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/GameMetadata.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/GameSession.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/RuntimeLibrary.java" \
