@@ -68,12 +68,13 @@ PASSWORD_ENV = "S2A_DEVCERT_PASSWORD"
 LINUX = sys.platform.startswith("linux")
 
 # rcodesign 官方发布件（github.com/indygreg/apple-platform-rs，标签 apple-codesign/0.29.0）：SHA-256 与发布页 .sha256 一致（11-09 核）。
-#   发版打包（launchers/macos/bundle_engine.py、launchers/windows/bundle_prepare_win.py）按这里下载、核哈希、不符拒打，放进引擎 Binaries/Prepare/rcodesign/
+#   发版打包（launchers/macos/bundle_engine.py、launchers/windows/bundle_prepare_win.py、launchers/linux/bundle_ios.py）按这里下载、核哈希、不符拒打，放进引擎 Binaries/Prepare/rcodesign/
 RCODESIGN_VERSION = "0.29.0"
 RCODESIGN_DOWNLOAD = f"https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign/{RCODESIGN_VERSION}/"
 RCODESIGN_RELEASE = {
     "mac": (f"apple-codesign-{RCODESIGN_VERSION}-macos-universal.tar.gz", "d98372d5524226ccf9dc0eda03d4e4f5826182dabb2fc3f2bd303ed9113a748d", "rcodesign"),
     "win": (f"apple-codesign-{RCODESIGN_VERSION}-x86_64-pc-windows-msvc.zip", "54bb500e2da7a8de02fcae0f331d1cac6e6d7173b4281042ff9c528ba3159aaa", "rcodesign.exe"),
+    "linux": (f"apple-codesign-{RCODESIGN_VERSION}-x86_64-unknown-linux-musl.tar.gz", "dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002", "rcodesign"),
 }
 RCODESIGN_SOURCE = f"https://github.com/indygreg/apple-platform-rs/tree/apple-codesign/{RCODESIGN_VERSION}/apple-codesign"
 
@@ -83,7 +84,7 @@ def rcodesign_cache():
 
 
 def fetch_rcodesign(dest, side, cache=None):
-    """发版打包用：取 side（mac / win）的官方发布包（cache 里有就用，没有下载），核 SHA-256，解出 rcodesign 与许可原文 COPYING 到 dest"""
+    """发版打包用：取 side（mac / win / linux）的官方发布包（cache 里有就用，没有下载），核 SHA-256，解出 rcodesign 与许可原文 COPYING 到 dest"""
     import hashlib as _h, tarfile
     name, want, member = RCODESIGN_RELEASE[side]
     cache, dest = Path(cache or rcodesign_cache()), Path(dest)

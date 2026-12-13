@@ -184,6 +184,10 @@ def main(argv=None) -> int:
     copy_tree(args.prepare.resolve(), engine / "Binaries/Prepare")
     if args.tzdata:
         copy_tree(args.tzdata.resolve(), engine / "Binaries/Prepare/Tzdata/output")
+    # 开发者证书签名工具（同 Mac / Windows：官方发布件，版本 / SHA-256 钉在 pack/jobs/devcert.py，不符拒打；#3161）
+    sys.path.insert(0, str(ROOT / "pack/jobs"))
+    import devcert
+    say(f"[bundle] rcodesign ← {devcert.fetch_rcodesign(engine / 'Binaries/Prepare/rcodesign', 'linux')}")
 
     say("[bundle] Runtime / Shell / Fonts")
     copy_tree(args.runtime.resolve(), target / "Runtime")
