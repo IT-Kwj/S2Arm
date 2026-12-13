@@ -383,6 +383,15 @@ def store_meta(c, ids=None, budget=STORE_BUDGET):
     return len(got)
 
 
+def _dir_title(source):
+    """解包目录没有 NACP 时拿目录名当游戏名。Switch 2 导出常见「<游戏名>/<版本号>/{exefs,romfs}」，版本号目录（全是数字，如 131072）
+    当名字玩家认不出（12-12 火纹导入后库里只显示「131072」）：这种取上一层目录名"""
+    source = Path(source)
+    if source.name.isdigit() and source.parent.name and source.parent != source:
+        return source.parent.name
+    return source.name
+
+
 def extract_inspect(c, source, icon_dir):
     """解包目录 → 与 inspect / nup_inspect 同形的包元数据。三种 format（已在 import_games 按判据分开）：
     a. dump（Switch 2 导出）: 有 base/exefs/main.npdm
@@ -463,7 +472,7 @@ def extract_inspect(c, source, icon_dir):
             english = name
             name = name_zh or name or source.name
         except (OSError, UnicodeDecodeError):
-            name, display = source.name, ""
+            name, display = _dir_title(source), ""
     else:
         # dump 取 ctl/control.nacp，loose 取 exefs/control.nacp
         nacp_path = source / "ctl" / "control.nacp" if fmt == "dump" else source / "exefs" / "control.nacp"
@@ -472,14 +481,14 @@ def extract_inspect(c, source, icon_dir):
                 nacp = nacp_path.read_bytes()
                 if len(nacp) == 0x4000:
                     english = dump.nacp_title(nacp, 0) or dump.nacp_title(nacp, 1) or ""
-                    name = dump.nacp_title(nacp, 0) or dump.nacp_title(nacp, 14) or dump.nacp_title(nacp, 13) or source.name
+                    name = dump.nacp_title(nacp, 0) or dump.nacp_title(nacp, 14) or dump.nacp_title(nacp, 13) or _dir_title(source)
                     display = nacp[0x3060:0x3070].split(b"\0")[0].decode("ascii", "replace")
                 else:
-                    name, display = source.name, ""
+                    name, display = _dir_title(source), ""
             except (OSError, UnicodeDecodeError):
-                name, display = source.name, ""
+                name, display = _dir_title(source), ""
         else:
-            name, display = source.name, ""
+            name, display = _dir_title(source), ""
 
     # 封面：dump 取 ctl/icon.jpg，loose 取 exefs/icon.jpg
     icon_path = source / "ctl" / "icon.jpg" if fmt == "dump" else source / "exefs" / "icon.jpg"

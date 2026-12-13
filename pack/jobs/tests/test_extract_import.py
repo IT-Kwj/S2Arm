@@ -113,6 +113,18 @@ class ExtractImportTests(JobCase):
                          (f"{tid:016X}", "Splatoon", "base", "loose"))
         self.assertEqual((self.c.library / "games" / "Splatoon" / "cover.jpg").read_bytes(), b"LOOSE_ICON")
 
+    def test_loose_version_dir_without_nacp_takes_parent_name(self):
+        # 12-12：Switch 2 导出「<游戏名>/<版本号>/{exefs,romfs}」、exefs 里没有 control.nacp 时，库里原先显示版本号目录名（131072），
+        #   改取上一层目录名；目录名不是纯数字的照旧用目录名本身（对照）
+        for tid, rel, want in ((0x04007EF01F8AE000, "Fire-Emblem-Test/131072", "Fire-Emblem-Test"),
+                               (0x04007EF01F8AF000, "Plain-Loose-Dir", "Plain-Loose-Dir")):
+            loose = self.make_loose(self.root / rel, tid)
+            (loose / "exefs" / "control.nacp").unlink()
+            result, done = self.worker("import", paths=[str(loose)])
+            self.assertEqual(done["state"], "succeeded", result.stderr)
+            names = {g["id"]: g["name"] for g in self.c.catalog()["games"]}
+            self.assertEqual(names[f"{tid:016X}"], want)
+
     def test_program_hash_mismatch_imports_with_warning(self):
         # #1522：导出目录 / 散文件导入时先试解程序文件（NSO）、核段哈希。解不开（LZ4）的分支要 lz4，在 tests/ns2_dump_test.sh（钉版解释器）测；夹具：第一段不压缩（标志 0x38 = 三段都核哈希，同真件的核验位），期望句手写
         import hashlib
