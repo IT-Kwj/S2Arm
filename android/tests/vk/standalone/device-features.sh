@@ -37,6 +37,7 @@ cc -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -ffunction-sectio
     "${wrap[@]}" -Wl,--gc-sections -lvulkan -lpthread -lm -o "$binary"
 export VK_ICD_FILENAMES="$S2A_LAVAPIPE_ICD" VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD"
 export VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+. "$repo/android/tests/vk/profile_env.sh"
 log="$out/${mode#--}.log"; [ -n "$mode" ] || log="$out/run.log"
 set +e
 timeout 120 "$binary" > "$log" 2>&1

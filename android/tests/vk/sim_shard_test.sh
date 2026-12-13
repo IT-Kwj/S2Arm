@@ -5,6 +5,7 @@
 # ① 各片合起来 =（基线 + profiles 里定义的每一档）×（主套件 + standalone/ 下每个独立夹具），一格不少、一格不重
 # ② 负对照：名单里去掉一片、重复一片，① 的比对都要红
 # ③ 写错的片名（旧写法 7/8、k 不小于 n）退 64，不当成「全跑」或「不跑」
+# ④ 独立夹具凡自己设了校验层的，最后一次设完之后都引了 profile_env.sh，否则模拟层被盖掉、15 档等于把基线重跑 15 遍（12-13：79 个全漏）；负对照：删掉引用、引在前面都要点名
 set -u
 here=$(cd "$(dirname "$0")" && pwd); repo=$(cd "$here/../../.." && pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; bad=0
@@ -27,4 +28,11 @@ for s in 7/8 main-3of3 fixtures-5of5; do
     o=$(S2A_SIM_SHARD=$s bash "$here/sim_tiers.sh" --list 2>/dev/null); r=$?
     ck "③ 片名 ${s}：退 ${r}、不列东西" '[ $r = 64 ] && [ -z "$o" ]'
 done
+# 列出自设校验层的夹具里没在其后引 profile_env.sh 的；第一行是自设校验层的个数
+unsim() { awk 'FNR==1{ if (f && s && !ok) print f; f=FILENAME; s=ok=0 } /VK_(INSTANCE_LAYERS|LAYER_PATH)=/{ if (!s) n++; s=1; ok=0 } /^ *\. .*\/profile_env\.sh"$/{ ok=1 } END{ if (s && !ok) print f; print "n=" n+0 }' "$@"; }
+got=$(unsim "$here"/standalone/*.sh); cnt=${got##*n=}; miss=$(grep -v '^n=' <<< "$got")
+ck "④ 自设校验层的独立夹具 ${cnt} 个，模拟层全接上；漏的：${miss:-无}" '[ "$cnt" -gt 0 ] && [ -z "$miss" ]'
+one=$(grep -l 'profile_env.sh' "$here"/standalone/*.sh | head -1)
+grep -v 'profile_env.sh' "$one" > "$T/gone.sh"; { grep 'profile_env.sh' "$one"; cat "$T/gone.sh"; } > "$T/early.sh"
+ck "④ 负对照：删掉引用、引在设层之前都被点名" '[ "$(unsim "$T/gone.sh" "$T/early.sh" | grep -c "^$T")" = 2 ]'
 [ $bad = 0 ] && echo "✓ sim_shard_test" || { echo "✗ sim_shard_test"; exit 1; }

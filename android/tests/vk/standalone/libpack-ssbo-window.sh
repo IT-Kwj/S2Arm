@@ -102,6 +102,7 @@ cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-p
     -Wl,--wrap=vkGetPipelineCacheData -Wl,--wrap=vkCreateRenderPass -lvulkan -lpthread -lm -o "$binary"
 export VK_ICD_FILENAMES="$S2A_LAVAPIPE_ICD" VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD"
 export VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+. "$repo/android/tests/vk/profile_env.sh"
 unset VK_LAYER_ENABLES
 export VK_LAYER_VALIDATE_SYNC=1
 validation_diagnostic='Validation (Error|Warning)|VUID-|SYNC-HAZARD-|UNASSIGNED-'

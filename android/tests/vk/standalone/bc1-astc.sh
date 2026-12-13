@@ -57,6 +57,7 @@ C
 compile_fixture "$out"
 "${GLSLC:-glslc}" --target-env=vulkan1.1 "$repo/android/tests/vk/shaders/samp_at.comp" -o "$out/samp_at.comp.spv"
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+. "$repo/android/tests/vk/profile_env.sh"
 unset VK_LAYER_ENABLES
 export VK_LAYER_VALIDATE_SYNC=1
 validation_diagnostic='Validation (Error|Warning)|VUID-|SYNC-HAZARD-'

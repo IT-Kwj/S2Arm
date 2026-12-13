@@ -53,6 +53,7 @@ build() {
 }
 build test "$repo/android/native/nvn"
 export VK_ICD_FILENAMES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+. "$repo/android/tests/vk/profile_env.sh"
 export VK_LAYER_VALIDATE_SYNC=1
 failed=0
 for dq in 0 1; do
