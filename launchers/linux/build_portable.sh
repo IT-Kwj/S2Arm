@@ -54,7 +54,10 @@ pin() { s2a_source_fetch "$1" "$2" "$3" >/dev/null || exit 1; printf '/cache/sou
 VER=$(git -C "$ROOT" tag --list 'v*' --sort=-v:refname 2>/dev/null | head -1 | sed 's/^v//')
 [ -n "$VER" ] || VER=0.1.0
 SHA=$(git -C "$ROOT" rev-parse --short=7 HEAD 2>/dev/null || echo unknown)
-say "构建镜像 ${IMAGE}（glibc 2.34），版本 ${VER}+${SHA}，产物写 ${OUT}"
+# 正式版判定同 csproj（HEAD 正好在发版 tag 上且没改动）。也要在宿主判：容器里 git 查不到 tag，顶栏会把正式包写成「<版本>-dev+<提交号>」
+RELEASE=false
+if git -C "$ROOT" tag --points-at HEAD --list "v$VER" 2>/dev/null | grep -q . && [ -z "$(git -C "$ROOT" status --porcelain --untracked-files=no 2>&1)" ]; then RELEASE=true; fi
+say "构建镜像 ${IMAGE}（glibc 2.34），版本 ${VER}+${SHA}（正式版：${RELEASE}），产物写 ${OUT}"
 # 上一次容器以 root 写过 ${OUT}（Prepare、源码副本里的 build/ 目录）：先交还权限，否则宿主 rsync / cp 会被拒
 docker run --rm -v "$OUT:/out" alpine:3 sh -c "chown -R ${UID_}:${GID_} /out" >/dev/null 2>&1 || true
 
@@ -106,7 +109,7 @@ docker run --rm -v "$OUT:$OUT" -w "$OUT/src" \
     -e CAPSTONE_SRC="$CAPSTONE_SRC" -e LZ4_SRC="$LZ4_SRC" \
     -e OUT="$OUT" -e RUSTC_WANT="$RUSTC_WANT" -e HOST_UID="$UID_" -e HOST_GID="$GID_" \
     -e S2A_DNF_MIRROR -e RUSTUP_DIST_SERVER -e RUSTUP_UPDATE_ROOT \
-    -e S2A_VER="$VER" -e S2A_SHA="$SHA" "$IMAGE" bash -lc '
+    -e S2A_VER="$VER" -e S2A_SHA="$SHA" -e S2A_RELEASE="$RELEASE" "$IMAGE" bash -lc '
 set -euo pipefail
 say() { echo "[portable] $*"; }
 trap "echo \"[portable] 【红】失败：行 \$LINENO\"" ERR
@@ -179,7 +182,7 @@ install -m 644 "$OFL_SRC" launchers/linux/launcher/App/licenses/NotoSansSC-OFL.t
 say "发布启动器（AOT）"
 rm -rf "$OUT/launcher"
 dotnet publish launchers/linux/launcher/App/S2Arm.Linux.csproj -c Release -r linux-x64 -o "$OUT/launcher" -v q \
-    -p:S2ArmVersion="$S2A_VER" -p:S2ArmCommit="$S2A_SHA"
+    -p:S2ArmVersion="$S2A_VER" -p:S2ArmCommit="$S2A_SHA" -p:S2ArmRelease="$S2A_RELEASE"
 mkdir -p "$OUT/launcher/licenses"
 cp -f launchers/linux/launcher/App/licenses/NotoSansSC-OFL.txt "$OUT/launcher/licenses/"
 

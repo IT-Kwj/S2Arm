@@ -375,6 +375,8 @@ public sealed partial class EnvironmentWindow
         // 只列还差的（标题写「只差下面几样」；走查：原先把「Windows 64位 就绪」「Impactor 2.7.3 + plumesign」也列进来）
         foreach (var item in report.Checks.Where(c => c.Blocking && c.Status != "ok").OrderBy(c => c.Id == "metal" ? 1 : 0))
         {
+            // Linux 装不了苹果给 Windows 的安装程序：用设置页同一张卡片，一键下载工具链
+            if (item.Id == "metal" && OperatingSystem.IsLinux()) { panel.Children.Add(LinuxMetalCard()); continue; }
             var row = new StackPanel { Spacing = 4, Margin = new Thickness(0, 8, 0, 0) };
             row.Children.Add(new TextBlock { Text = item.Name, FontSize = 14.5, FontWeight = FontWeight.SemiBold,
                 Foreground = Ink, TextWrapping = TextWrapping.Wrap });
