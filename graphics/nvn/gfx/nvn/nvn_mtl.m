@@ -9769,6 +9769,44 @@ static NSString *pso_user_path(void) {
 }
 static FILE *g_pso_user; static int g_pso_user_checked;
 static NSMutableSet<NSString *> *g_pso_user_seen;
+#define FFREC_FRAMES 1800   // 开局标记记录窗口（帧）；放行用的 N 在读清单时按 DM_PSO_MARK_FRAMES 取（warm_parse）
+// 清单按整行判重。开局标记的长键反复出现，只有末尾的帧号不同。
+// 完整键按原样查表，窗口内不同的帧号分别占一位。与 g_pso_user_seen 同寿命，
+// dispatch_once 装入已有清单后，仅提交线程登记新行。
+enum { PSO_MARK_HEX = 2 * sizeof(pso_skey) };
+typedef struct { uint64_t bits[1 + FFREC_FRAMES / 64]; } pso_frame_bits;
+static nvn_hmap g_pso_marks = {.klen = PSO_MARK_HEX};
+static NSMutableData *g_pso_frame_bits;
+static int pso_note_frame(const char *hex, unsigned frame) {
+    uintptr_t slot = (uintptr_t)nvn_hm_get(&g_pso_marks, hex);
+    if (!slot) {
+        slot = g_pso_marks.n + 1;
+        if (!g_pso_frame_bits) g_pso_frame_bits = [NSMutableData data];
+        [g_pso_frame_bits increaseLengthBy:sizeof(pso_frame_bits)];
+        nvn_hm_put(&g_pso_marks, hex, (void *)slot);
+    }
+    pso_frame_bits *marks = g_pso_frame_bits.mutableBytes;
+    uint64_t *word = &marks[slot - 1].bits[frame >> 6];
+    uint64_t bit = UINT64_C(1) << (frame & 63);
+    int fresh = !(*word & bit);
+    *word |= bit;
+    return fresh;
+}
+// 只给本机能写出的标准十进制帧号建位图。前导零、扩展字段和窗口外的帧号仍按整行比较。
+static int pso_remember_line(NSMutableSet<NSString *> *seen, const char *line, size_t n) {
+    if (n >= PSO_MARK_HEX + 4 && n <= PSO_MARK_HEX + 7 && line[0] == 'F' && line[1] == '\t' && line[PSO_MARK_HEX + 2] == '\t') {
+        const char *p = line + PSO_MARK_HEX + 3;
+        if (*p != '0' || p + 1 == line + n) {
+            unsigned frame = 0;
+            while (p < line + n && *p >= '0' && *p <= '9') frame = frame * 10 + (*p++ - '0');
+            if (p == line + n && frame <= FFREC_FRAMES) return pso_note_frame(line + 2, frame);
+        }
+    }
+    NSString *s = [[NSString alloc] initWithBytes:line length:n encoding:NSUTF8StringEncoding];
+    if (!s || [seen containsObject:s]) return 0;
+    [seen addObject:s];
+    return 1;
+}
 static FILE *pso_user_file(void) {
     if (g_pso_user_checked) return g_pso_user;
     g_pso_user_checked = 1;
@@ -9785,8 +9823,19 @@ static void pso_user_seen_load(void) {
         NSMutableSet<NSString *> *seen = [NSMutableSet set];
         NSString *seed = g_shmap_path ? [g_shmap_path.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_manifest.tsv"] : nil;
         NSMutableArray<NSString *> *paths = [NSMutableArray array]; if (seed) [paths addObject:seed]; NSString *user = pso_user_path(); if (user) [paths addObject:user];
-        for (NSString *path in paths) { NSString *txt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
-            for (NSString *old in [txt componentsSeparatedByString:@"\n"]) if (old.length && ![old hasPrefix:@"#"]) [seen addObject:old]; }
+        for (NSString *path in paths) {
+            __attribute__((objc_precise_lifetime)) NSString *txt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+            // 逐行借用原文，避免为清单中的每条 F 行各造一个长字符串。
+            const char *cursor = txt.UTF8String;
+            size_t left = [txt lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+            while (cursor && left) {
+                const char *end = memchr(cursor, '\n', left);
+                size_t n = end ? (size_t)(end - cursor) : left;
+                if (n && *cursor != '#') pso_remember_line(seen, cursor, n);
+                size_t step = n + (end != NULL);
+                cursor += step; left -= step;
+            }
+        }
         g_pso_user_seen = seen; } });
 }
 static void pso_user_record(const char *fmt, ...) {
@@ -9794,9 +9843,10 @@ static void pso_user_record(const char *fmt, ...) {
     if (!f) return;
     char line[8192]; va_list ap; va_start(ap, fmt); vsnprintf(line, sizeof line, fmt, ap); va_end(ap);
     pso_user_seen_load();
-    size_t ll = strlen(line); NSString *s = [[NSString alloc] initWithBytes:line length:ll && line[ll - 1] == '\n' ? ll - 1 : ll encoding:NSUTF8StringEncoding];   // Compared with the manifest file line by line (without the newline)
-    if (!s || [g_pso_user_seen containsObject:s]) return;
-    [g_pso_user_seen addObject:s]; fputs(line, f); fflush(f);
+    size_t ll = strlen(line);
+    if (!pso_remember_line(g_pso_user_seen, line, ll && line[ll - 1] == '\n' ? ll - 1 : ll)) return;
+    fputs(line, f);
+    fflush(f);
 }
 #include "pso_archive.h"   // S2Arm: per-pipeline binary archive (after MacNativeGames, MIT)
 // Archive keys: a render pipeline by its pso_skey, as pso_user.tsv records it; nil (not archived) for a specialized fragment (readable-tile merge) or a diagnostic override
@@ -14346,15 +14396,28 @@ static int fu_list_class(const pso_key *k, NvShader *vs, NvShader *fs) {
 //   跟 R 行走同一条路进种子：真机局 / Mac 局 / 手机出包收 pso_user.tsv → run_knowledge.py → pso_seed.py 写进随包 pso_manifest.tsv，
 //   所以玩家出完包的第一次开局就有标记。开局读清单时 warm_parse 收 F 行（同 R 行的规整），带标记的行排到最前，首帧前只等它们全部领走
 //   （WARM_WHY_MARK），其余照旧转后台；在编的那几条同 TAIL：游戏真用到时首遇按同键等那一条（不重编）。没有 F 行 / 一条都对不上：同原先
-#define FFREC_FRAMES 1800   // 开局标记记录窗口（帧）；放行用的 N 在读清单时按 DM_PSO_MARK_FRAMES 取（warm_parse）
 static NSMutableDictionary<NSData *, NSNumber *> *g_ffrec;   // 记录窗口里用到的键 → 第一次用到的帧号（只在提交线程读写）
 static long g_warm_mk;   // 本局清单最前面带首帧标记的行数（0 = 没有标记）
 static void ffrec_commit(void) { @autoreleasepool {   // 提交线程：F 行写进 pso_user.tsv（按帧号先后），打一行「头 X 帧要几条」曲线
     NSDictionary<NSData *, NSNumber *> *keys = g_ffrec; g_ffrec = nil;
     if (!keys.count) return;
     long listed = 0; os_unfair_lock_lock(&g_wu_lock); NSDictionary *rows = g_wu_rows; os_unfair_lock_unlock(&g_wu_lock); for (NSData *d in keys) listed += rows[d] != nil;
-    for (NSData *d in [keys keysSortedByValueUsingSelector:@selector(compare:)]) {
-        char hx[sizeof(pso_skey) * 2 + 1]; pso_skey_hex(d.bytes, hx); pso_user_record("F\t%s\t%llu\n", hx, keys[d].unsignedLongLongValue); }
+    FILE *file = pso_user_file();
+    if (file) {
+        pso_user_seen_load();
+        int wrote = 0;
+        for (NSData *d in [keys keysSortedByValueUsingSelector:@selector(compare:)]) {
+            enum { prefix = 2 + PSO_MARK_HEX };
+            char line[prefix + sizeof("\t18446744073709551615\n")] = "F\t";
+            pso_skey_hex(d.bytes, line + 2);
+            int n = snprintf(line + prefix, sizeof line - prefix, "\t%llu\n", keys[d].unsignedLongLongValue);
+            if (n < 2 || (size_t)n >= sizeof line - prefix) MDIE("invalid pipeline first-use frame length: %d", n);
+            if (!pso_remember_line(g_pso_user_seen, line, prefix + (size_t)n - 1)) continue;
+            fputs(line, file);
+            wrote = 1;
+        }
+        if (wrote) fflush(file);
+    }
     static const unsigned long long at[] = {30, 60, 120, 300, 600, 900, 1200, FFREC_FRAMES}; char cv[256]; int o = 0;
     for (size_t i = 0; i < sizeof at / sizeof *at; i++) { long n = 0; for (NSNumber *f in keys.allValues) n += f.unsignedLongLongValue <= at[i];
         o += snprintf(cv + o, sizeof cv - o, "%s<=%llu: %ld", i ? ", " : "", at[i], n); }
