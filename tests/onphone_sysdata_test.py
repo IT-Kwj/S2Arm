@@ -10,6 +10,7 @@
   ② 解包结果自己有 systemdata/ → 用它的，不用模板
   ③ 没有模板 → 产物根没有 systemdata/，打一行【黄】，播种照常（不拦出包）
   ④ 模板脚本：不覆盖已有目录（退出非 0、原目录不动）
+  ⑤ 电脑播种（pack/seed_root.sh SEED_DIRS）带的每个目录，手机播种也带（原先漏 html/：开机先弹网页选单的款菜单出不来）
   反证：改前 driver.seed 不碰 systemdata，① 产物根没有 systemdata/。"""
 import contextlib
 import io
@@ -59,6 +60,15 @@ class Seed(unittest.TestCase):
         self.assertEqual(files(w / "systemdata"), {"fonts/nintendo_udsg-r_std_003.bfttf": b"font-std", "fonts/nintendo_ext_003.bfttf": b"font-ext",
                                                    "010000000000080E/zoneinfo/UTC": b"TZif", "0100000000000823.synth": b"synth\n"})
         self.assertEqual((w / "exefs/main").read_bytes(), b"\x01main")
+
+    def test_dirs_same_as_seed_root(self):   # ⑤ 电脑播种（pack/seed_root.sh SEED_DIRS）带的每个目录手机也带
+        line = next(l for l in (H / "pack/seed_root.sh").read_text(encoding="utf-8").splitlines() if l.startswith("SEED_DIRS=("))
+        dirs = line[len("SEED_DIRS=("):line.index(")")].split()
+        self.assertIn("exefs", dirs); self.assertGreaterEqual(len(dirs), 6)
+        for d in dirs: mk(self.x, f"{d}/probe/p.bin", d.encode())
+        w, _ = self.seed()
+        lost = [d for d in dirs if not (w / d / "probe/p.bin").is_file() or (w / d / "probe/p.bin").read_bytes() != d.encode()]
+        self.assertEqual(lost, [], f"电脑播种 {len(dirs)} 个目录，手机漏了 {lost}")
 
     def test_extract_own_wins(self):   # ②
         os.environ["S2A_ONPHONE_SYSDATA"] = str(self.tpl)
