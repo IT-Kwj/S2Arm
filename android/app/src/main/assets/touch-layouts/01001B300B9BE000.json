@@ -148,7 +148,8 @@
       },
       "right": {
         "pulseMs": 140,
-        "tapPulse": true
+        "tapPulse": true,
+        "swipeArea": [0.46, 0.0, 1.0, 1.0]
       }
     },
     "pages": [

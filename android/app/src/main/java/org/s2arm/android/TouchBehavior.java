@@ -29,12 +29,14 @@ import java.util.Set;
  *   "autoPage": {"page": id, "otherwise": id, "when": RULE, "enter": n, "leave": n},
  *   "hud": {"tile": 64, "strideFrames": 4, "regionSets": [SET, ...], "icons": {KEY: ICON}}
  * }
- * STICK = {"floating": bool, "fullTilt": bool, "pulseMs": n, "tapPulse": bool}
+ * STICK = {"floating": bool, "fullTilt": bool, "pulseMs": n, "tapPulse": bool, "swipeArea": [x0, y0, x1, y1]}
  *   floating  any touch in the activation region that misses every key grabs the stick, centred on the finger
  *   fullTilt  past the dead zone the stick reads full deflection (run, not walk)
  *   pulseMs   the stick does not hold a deflection: the first move past the dead zone sends one pulse of
  *             pulseMs in that direction (a dodge), then nothing until the finger lifts
  *   tapPulse  with pulseMs: lifting without moving sends the pulse in the other stick's last direction
+ *   swipeArea with pulseMs: a touch in this part of the pad (fractions of its width / height) that misses every
+ *             control sends the pulse once it has travelled a stick radius; a tap or a smaller slip there does nothing
  * PAGE = {"id", "name": {"en": .., "zh": ..}, "hide": [key ids, "left", "right"],
  *         "buttons": [F01 button objects replacing those keys' frames], "sticks": {"left": STICK}}
  *   The four direction keys are one D-pad: hide all four or none.
@@ -51,11 +53,13 @@ final class TouchBehavior {
     static final int MAX_REGIONS = 10;
 
     static final class Stick {
-        static final Stick PLAIN = new Stick(false, false, 0, false);
+        static final Stick PLAIN = new Stick(false, false, 0, false, null);
         final boolean floating, fullTilt, tapPulse;
         final int pulseMs;
-        Stick(boolean floating, boolean fullTilt, int pulseMs, boolean tapPulse) {
+        final double[] swipeArea;   // {x0, y0, x1, y1}; null: none
+        Stick(boolean floating, boolean fullTilt, int pulseMs, boolean tapPulse, double[] swipeArea) {
             this.floating = floating; this.fullTilt = fullTilt; this.pulseMs = pulseMs; this.tapPulse = tapPulse;
+            this.swipeArea = swipeArea;
         }
     }
 
@@ -193,13 +197,22 @@ final class TouchBehavior {
     }
 
     private static Stick stick(Object json) {
-        Map<String, Object> s = fields(json, "stick", "floating", "fullTilt", "pulseMs", "tapPulse");
+        Map<String, Object> s = fields(json, "stick", "floating", "fullTilt", "pulseMs", "tapPulse", "swipeArea");
         int pulse = s.containsKey("pulseMs") ? integer(s.get("pulseMs"), 16, 1000) : 0;
         boolean tap = bool(s, "tapPulse");
         require(!tap || pulse > 0, "tapPulse needs pulseMs");
         boolean fullTilt = bool(s, "fullTilt");
         require(!(fullTilt && pulse > 0), "fullTilt and pulseMs exclude each other");
-        return new Stick(bool(s, "floating"), fullTilt, pulse, tap);
+        double[] swipe = null;
+        if (s.containsKey("swipeArea")) {
+            require(pulse > 0, "swipeArea needs pulseMs");
+            List<Object> r = Json.array(s.get("swipeArea"), "swipeArea");
+            require(r.size() == 4, "swipeArea needs [x0, y0, x1, y1]");
+            swipe = new double[4];
+            for (int i = 0; i < 4; i++) { swipe[i] = number(r.get(i)); require(swipe[i] >= 0 && swipe[i] <= 1, "swipeArea outside [0, 1]"); }
+            require(swipe[2] > swipe[0] && swipe[3] > swipe[1], "swipeArea is empty");
+        }
+        return new Stick(bool(s, "floating"), fullTilt, pulse, tap, swipe);
     }
 
     private static Page page(Object json) {

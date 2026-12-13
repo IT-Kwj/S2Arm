@@ -170,6 +170,25 @@ public final class TouchBehaviorTest {
         TouchPad.Control r2 = stick(noTap, 1);
         noTap.down(5, r2.x, r2.y); noTap.up(5);
         check(noTap.rightX() == 0 && noTap.deadline() == 0, "without tapPulse a tap sends nothing");
+        // swipeArea: empty space right of 46% dodges after one stick radius of travel, never on a tap.
+        TouchPad sw = pad(reference, "{\"sticks\":{\"right\":{\"pulseMs\":140,\"tapPulse\":true,\"swipeArea\":[0.46,0,1,1]}}}");
+        TouchPad.Control r3 = stick(sw, 1);
+        float sx = 620, sy = 60, home = r3.x;
+        check(sw.hit(sx, sy), "fixture: an empty spot inside the area is the pad's");
+        check(!noTap.hit(sx, sy), "without swipeArea the same spot stays the game's touch");
+        now = 3000 * MS;
+        sw.down(7, sx, sy); sw.move(7, sx + r3.radius * 0.9f, sy);
+        check(sw.rightX() == 0, "a slip shorter than the stick radius sends nothing");
+        sw.up(7);
+        check(sw.rightX() == 0 && sw.deadline() == 0 && r3.x == home, "lifting without a swipe sends nothing, the stick is back home");
+        sw.down(7, sx, sy); sw.move(7, sx + r3.radius * 1.1f, sy);
+        check(sw.rightX() == 32767 && sw.rightY() == 0, "swipe right: one full pulse right");
+        sw.up(7); now = 3140 * MS; sw.tick();
+        check(sw.rightX() == 0 && r3.x == home, "swipe pulse ends at 140 ms");
+        TouchPad.Control a3 = key(sw, "A");
+        sw.down(8, a3.x, a3.y); sw.move(8, a3.x + r3.radius * 2, a3.y);
+        check(sw.rightX() == 0, "a drag that starts on a key is not a swipe");
+        sw.up(8);
     }
 
     private static void minPress(String reference) {
@@ -286,6 +305,8 @@ public final class TouchBehaviorTest {
         rejects("{\"opacity\":80}", "unknown field");
         rejects("{\"opacityPercent\":101}", "opacity above 100");
         rejects("{\"sticks\":{\"left\":{\"tapPulse\":true}}}", "tapPulse without pulseMs");
+        rejects("{\"sticks\":{\"right\":{\"swipeArea\":[0,0,1,1]}}}", "swipeArea without pulseMs");
+        rejects("{\"sticks\":{\"right\":{\"pulseMs\":140,\"swipeArea\":[0.5,0,0.5,1]}}}", "empty swipeArea");
         rejects("{\"sticks\":{\"left\":{\"pulseMs\":140,\"fullTilt\":true}}}", "pulse and full tilt together");
         rejects("{\"sticks\":{\"middle\":{}}}", "unknown stick");
         rejects("{\"pages\":[{\"id\":\"a\",\"hide\":[\"UP\",\"DOWN\"]}]}", "half a D-pad hidden");

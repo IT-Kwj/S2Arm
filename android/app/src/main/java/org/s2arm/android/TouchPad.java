@@ -31,6 +31,8 @@ final class TouchPad {
         TouchBehavior.Stick feel = TouchBehavior.Stick.PLAIN;   // STICK: behaviour on the current page
         float areaLeft, areaTop, areaRight, areaBottom;   // STICK: activation region (floating capture)
         boolean fired;         // STICK with pulseMs: this touch already sent its pulse
+        boolean swiping;       // STICK with swipeArea: grabbed from the empty area, not from the stick itself
+        float swipeLeft, swipeTop, swipeRight, swipeBottom;   // STICK: swipe area (empty when not declared)
         Control(int kind, int bit, String id, String label) {
             this.kind = kind; this.bit = bit; this.id = id; this.label = label;
         }
@@ -81,13 +83,18 @@ final class TouchPad {
     List<Control> controls() { return controls; }
 
     boolean hit(float x, float y) {
-        for (Control c : controls) if (c.hit(x, y) || inFloatingArea(c, x, y)) return true;
+        for (Control c : controls) if (c.hit(x, y) || inFloatingArea(c, x, y) || inSwipeArea(c, x, y)) return true;
         return false;
     }
 
     private static boolean inFloatingArea(Control c, float x, float y) {
         return c.kind == STICK && c.feel.floating
                 && x >= c.areaLeft && x <= c.areaRight && y >= c.areaTop && y <= c.areaBottom;
+    }
+
+    private static boolean inSwipeArea(Control c, float x, float y) {
+        return c.kind == STICK && c.feel.swipeArea != null
+                && x >= c.swipeLeft && x <= c.swipeRight && y >= c.swipeTop && y <= c.swipeBottom;
     }
 
     /** The game's behaviour (null = none). Takes effect at the next layout(); the page is reset to none. */
@@ -207,6 +214,11 @@ final class TouchPad {
             TouchLayout.Rect a = s.activation;
             c.areaLeft = (float) (left + a.x * bw); c.areaRight = (float) (left + (a.x + a.width) * bw);
             c.areaTop = (float) (by + a.y * bh); c.areaBottom = (float) (by + (a.y + a.height) * bh);
+            if (c.feel.swipeArea != null) {
+                double[] w = c.feel.swipeArea;
+                c.swipeLeft = (float) (left + w[0] * bw); c.swipeRight = (float) (left + w[2] * bw);
+                c.swipeTop = (float) (by + w[1] * bh); c.swipeBottom = (float) (by + w[3] * bh);
+            }
             add(c);
         }
         boolean dpad = false;
@@ -311,7 +323,11 @@ final class TouchPad {
         if (grabbed == null && !overKey(x, y))
             for (Control c : controls)
                 if (inFloatingArea(c, x, y) && !sticks.containsValue(c)) { grabbed = c; c.x = x; c.y = y; break; }
-        if (grabbed != null) { grabbed.fired = false; sticks.put(id, grabbed); }
+        boolean swiping = false;
+        if (grabbed == null && !overKey(x, y))
+            for (Control c : controls)
+                if (inSwipeArea(c, x, y) && !sticks.containsValue(c)) { grabbed = c; swiping = true; c.x = x; c.y = y; break; }
+        if (grabbed != null) { grabbed.fired = false; grabbed.swiping = swiping; sticks.put(id, grabbed); }
         update();
     }
 
@@ -332,11 +348,11 @@ final class TouchPad {
         Control stick = sticks.remove(id);
         if (stick != null) {
             // A tap on a pulse stick dodges the way the other stick last pointed.
-            if (stick.feel.pulseMs > 0 && stick.feel.tapPulse && !stick.fired) {
+            if (stick.feel.pulseMs > 0 && stick.feel.tapPulse && !stick.fired && !stick.swiping) {
                 int other = 1 - stick.bit;
                 firePulse(stick, facing[2 * other], facing[2 * other + 1], clock.getAsLong());
             }
-            if (stick.feel.floating) { stick.x = stick.homeX; stick.y = stick.homeY; }
+            if (stick.feel.floating || stick.swiping) { stick.x = stick.homeX; stick.y = stick.homeY; }
         }
         update();
         applyPendingPage();
@@ -344,7 +360,7 @@ final class TouchPad {
 
     void cancel() {
         pointers.clear();
-        for (Control c : sticks.values()) if (c.feel.floating) { c.x = c.homeX; c.y = c.homeY; }
+        for (Control c : sticks.values()) if (c.feel.floating || c.swiping) { c.x = c.homeX; c.y = c.homeY; }
         sticks.clear();
         java.util.Arrays.fill(holdUntil, 0); java.util.Arrays.fill(pulseUntil, 0);
         rawButtons = 0;
@@ -403,7 +419,7 @@ final class TouchPad {
                 if (len > 1) { dx /= len; dy /= len; len = 1; }
                 stick.pressed = true; stick.knobX = dx; stick.knobY = dy;
                 if (stick.feel.pulseMs > 0) {   // no held deflection: one pulse the first time it leaves the dead zone
-                    if (!stick.fired && len > STICK_DEADZONE) firePulse(stick, dx, -dy, now);
+                    if (!stick.fired && len > (stick.swiping ? 1f - 1e-3f : STICK_DEADZONE)) firePulse(stick, dx, -dy, now);
                     continue;
                 }
                 if (len > STICK_DEADZONE) {

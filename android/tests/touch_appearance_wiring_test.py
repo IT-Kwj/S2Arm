@@ -17,7 +17,7 @@ assert 'appearanceColor(c.pressed ? 0xAAFFFFFF : 0x55FFFFFF)' in view
 assert 'ring.setColor(appearanceColor(0x99FFFFFF))' in view
 assert 'text.setColor(appearanceColor(0xCCFFFFFF))' in view
 assert 'putInt("touch_opacity_percent", slider.getProgress())' in activity
-assert 'getInt("touch_opacity_percent", 100)' in activity
+assert 'getInt("touch_opacity_percent", opacity)' in activity and 'opacityPercent : 100' in activity   # 缺省 100，预设 behavior 写了 opacityPercent 才用它的
 assert '.setOnCancelListener(dialog -> touchPad.setOpacityPercent(original))' in activity
 assert 'opacity' not in model.lower(), 'opacity must remain outside F01'
 for locale in ('values', 'values-zh'):
