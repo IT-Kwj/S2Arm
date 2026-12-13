@@ -1469,7 +1469,8 @@ static void seg_give_cmd(struct nvn_gpu_cmd_s *c, int executed) {
             }
             if (dq_raw_reset_cmd_pool(g.d, c->pool, flags) == VK_SUCCESS) {
                 prereset = 1;
-                atomic_fetch_add_explicit(&g_seg_cmd_prereset_n, 1, memory_order_relaxed);
+                if (!atomic_fetch_add_explicit(&g_seg_cmd_prereset_n, 1, memory_order_relaxed))
+                    nvn_plat_log(NVN_PLAT_LOG_INFO, "seg", "命令池预重置已生效：完成线程重置了第一个池（nvk_seg_cmd_prereset）");
             } else {
                 pool_ok = 0;   // 重置失败绝不把脏池放回空闲表
             }
@@ -13646,7 +13647,8 @@ static int bc_shsub_alloc(VkDeviceSize raw_len, VkBuffer *buf_out, VkDeviceSize 
         b->next = g_bcshsub;
         g_bcshsub = b;
         g_bcshsub_nblk++;
-        g_bcshsub_reals++;
+        if (!g_bcshsub_reals++)
+            nvn_plat_log(NVN_PLAT_LOG_INFO, "bc", "BC 影子子分配已生效：建了第一块 16 MiB 共享缓冲（nvk_bc_shadow_sub）");
         bcshsub_cut(b, len, off_out);
     }
     g_bcshsub_hits++;

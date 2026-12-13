@@ -379,6 +379,8 @@ static void backing_reserve_heap_locked(void) {
     nboundaries = 2;
     split_page = (size_t)page;
     atomic_store_explicit(&split_active, 1, memory_order_release);
+    fprintf(stderr, "s2a: guest heap head in memfd, offset=0x%llx size=%llu MiB\n",
+            (unsigned long long)g_ram_lo, (unsigned long long)(cap >> 20));
 }
 
 int plat_backing_open(uint64_t limit) {
