@@ -245,7 +245,9 @@ check_tier() {
     # no_depth_clamp 是负对照（设备就建不出来），按规矩 0 项
     [ "$tier" = no_depth_clamp ] || [ "$n" -gt 0 ] || red "$tier" "一项检查都没判（日志里没有「共 N 项检查」）"
     if [ "$fails" -ne "$before" ]; then show_fail "$log"
-    elif [ "$tier" = no_depth_clamp ]; then echo "【绿】${tier}（${t}s，负对照 2 项：建设备失败 + 拒绝原因 depthClamp；设备没建成，没有整套检查）"
+    elif [ "$tier" = no_depth_clamp ]; then   # 负对照：各档输出只进各自日志（run_tier），屏幕上只有这一行按设计「失败」的总结，包进标记
+        echo '【负对照开始】'; echo "负对照·预期：${tier} 建设备失败、拒绝原因 required feature missing: depthClamp"; echo '【负对照结束】'
+        echo "【绿】${tier}（${t}s，负对照 2 项：建设备失败 + 拒绝原因 depthClamp；设备没建成，没有整套检查）"
     else echo "【绿】${tier}（${t}s，检查 ${n} 项 / 整套 ${p} 遍）"; fi
 }
 

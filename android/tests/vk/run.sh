@@ -367,6 +367,10 @@ inc=(-I "$repo/android/tests/vkhost"
 #   --dispatch-barrier-neg  检测器负控：测试钩子关掉后端派发前那道屏障、也不发游戏屏障，同步校验必须报写后读冒险；
 #   --xfer-dispatch         不发游戏屏障的四臂（none / resync / xseg / dd）：同步校验 0 条、读回 i*6，派发前后端自己补了屏障、连续派发之间 0 道。
 # 原始日志不回显、只报条数（容器会把日志里的校验报错当成失败），留在 build/978-tests/。
+# 负对照档（模式名带 -neg）的原始输出按设计带 FAIL / 【红】：包进标记（门禁取红因跳过段内，neg_relabel 改写成预期行）；
+#   判定没击中的那句【红】在 neg_end 之后打，留在段外
+neg_begin() { case "$mode" in *-neg*) echo '【负对照开始】' ;; esac; }
+neg_end() { case "$mode" in *-neg*) echo '【负对照结束】' ;; esac; }
 if [ "$mode" = "--dispatch-barrier" ] || [ "$mode" = "--dispatch-barrier-neg" ] || [ "$mode" = "--xfer-dispatch" ]; then
     "$glslc" --target-env=vulkan1.1 "$repo/android/tests/vk/shaders/bar_double.comp" -o "$out/shaders/bar_double.comp.spv"
     src=("$repo/android/tests/vk/t_replay_dispatch_barrier.c")
@@ -680,8 +684,10 @@ fi
 if [[ "$mode" == --pipe-creation-feedback* ]]; then
     log="$out/${mode#--}.log"
     set +e
+    neg_begin
     S2A_TEST_LOGICOP_ONLY=1 timeout 60 "$out/t_backend_vk" "$out/shaders" --pipe-creation-feedback 2>&1 | tee "$log"
     rc=${PIPESTATUS[0]}
+    neg_end
     set -e
     if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then exit 1; fi
     if [ "$mode" = "--pipe-creation-feedback-neg-valid" ]; then
@@ -744,8 +750,10 @@ if [ "$mode" = "--cmdpool-only" ] || [ "$mode" = "--cmdpool-neg" ]; then
     for dq in 0 1; do
         if [ "$dq" = 1 ]; then export S2A_TEST_NVK_DQ=1; else unset S2A_TEST_NVK_DQ; fi
         set +e
+        neg_begin
         timeout 120 "$out/t_backend_vk" "$out/shaders" --cmdpool-only 2>&1 | tee "$out/cmdpool-$dq.log"
         rc=${PIPESTATUS[0]}
+        neg_end
         set -e
         if ! grep -q '^device: llvmpipe' "$out/cmdpool-$dq.log" || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/cmdpool-$dq.log"; then
             echo "【红】C1581 DQ=$dq 非 lavapipe 或校验错误" >&2; bad=1
@@ -814,8 +822,10 @@ if [[ "$mode" == --msaa-* ]]; then
         rc=$?
         cp "$repo/build/msaa-tests/negative-attachment.log" "$out/msaa-log"
     else
+        neg_begin
         timeout 60 "$out/t_backend_vk" "$out/shaders" --msaa-only 2>&1 | tee "$out/msaa-log"
         rc=${PIPESTATUS[0]}
+        neg_end
     fi
     set -e
     if [ "$mode" = "--msaa-only" ]; then
@@ -837,11 +847,11 @@ if [[ "$mode" == --msaa-* ]]; then
         if [ "$count" -ne 1 ] || ! grep -q 'VUID-VkSubpassDescription-pColorAttachments-09430' "$out/msaa-log"; then
             echo "【红】混合附件负控的校验报错不是预期一条（count=${count}）；原文在 build/msaa-tests/negative-attachment.log" >&2; exit 1
         fi
-        echo 'PASS: 混合附件触发预期校验错误 1 条，原文在 build/msaa-tests/negative-attachment.log'
+        echo '【负对照开始】'; echo '负对照·预期：混合附件触发预期校验错误 1 条，原文在 build/msaa-tests/negative-attachment.log'; echo '【负对照结束】'
     elif grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/msaa-log"; then
         echo "【红】$mode 有非预期 Vulkan 校验报错" >&2; exit 1
     fi
-    echo "PASS: $mode 命中预期断言（validation 输出见上）"
+    echo '【负对照开始】'; echo "负对照·预期：$mode 命中预期断言「${expected}」"; echo '【负对照结束】'
     exit 0
 fi
 
@@ -862,8 +872,10 @@ if [[ "$mode" == --clear-capacity* ]]; then
     for dq in 0 1; do
         if [ "$dq" = 1 ]; then export S2A_TEST_NVK_DQ=1; else unset S2A_TEST_NVK_DQ; fi
         set +e
+        neg_begin
         timeout 120 "$out/t_backend_vk" "$out/shaders" --clear-capacity 2>&1 | tee "$out/clear-capacity-dq${dq}.log"
         rc=${PIPESTATUS[0]}
+        neg_end
         set -e
         log="$out/clear-capacity-dq${dq}.log"
         expected_rc=0; expected_failures=0
@@ -1027,13 +1039,15 @@ fi
 
 if [ "$mode" = "--separate-neg-sampler" ]; then
     set +e
+    neg_begin
     timeout 60 "$out/t_backend_vk" "$out/shaders" 2>&1 | tee "$out/separate-neg-log"
     rc=${PIPESTATUS[0]}
+    neg_end
     set -e
     if [ "$rc" -eq 0 ] || ! grep -q 'round 0 pixel 0: 0,255,0,255' "$out/separate-neg-log" || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-|commit round|wait round' "$out/separate-neg-log"; then
         echo '【红】分离采样器来源负控未击中像素断言，或 validation 有报错' >&2; exit 1
     fi
-    echo 'PASS: 改错采样器来源命中像素负控，validation 0 条'; exit 0
+    echo '【负对照开始】'; echo '负对照·预期：改错采样器来源命中像素断言，validation 0 条'; echo '【负对照结束】'; exit 0
 fi
 if [ "$mode" = "--separate-core" ]; then
     set +e
@@ -1061,8 +1075,10 @@ if [ "$mode" = "--tbuf-compiler-core" ]; then
 fi
 if [[ "$mode" == --tbuf-* ]]; then
     set +e
+    neg_begin
     timeout 60 "$out/t_backend_vk" "$out/shaders" 2>&1 | tee "$out/tbuf-log"
     rc=${PIPESTATUS[0]}
+    neg_end
     set -e
     if ! grep -q llvmpipe "$out/tbuf-log" || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/tbuf-log"; then
         echo '【红】TBUF 回放设备非 lavapipe 或 validation 有报错' >&2; exit 1
@@ -1097,8 +1113,10 @@ if [ "$mode" = "--gs-core" ]; then
 fi
 if [ "$mode" = "--gs-no-cap" ] || [ "$mode" = "--gs-neg-cap" ]; then
     set +e
+    neg_begin
     env -u S2A_CAPPROBE_RESULT S2A_VK_TEST_HIDE_GS=1 timeout 60 "$out/t_backend_vk" "$out/shaders" --gs-no-cap 2>&1 | tee "$out/gs-log"
     rc=${PIPESTATUS[0]}
+    neg_end
     set -e
     if [ "$mode" = "--gs-neg-cap" ]; then
         if [ "$rc" -eq 0 ] || ! grep -q 'no capability refuses GS shader before Vulkan' "$out/gs-log"; then echo '【红】无能力负控未击中' >&2; exit 1; fi
@@ -1114,7 +1132,7 @@ if [ "$mode" = "--gs-occ" ] || [ "$mode" = "--gs-occ-neg" ]; then
     if [ "$mode" = "--gs-occ-neg" ]; then
         env -u S2A_CAPPROBE_RESULT timeout 60 "$out/t_backend_vk" "$out/shaders" --gs-occ-neg > "$out/gs-occ-neg.log" 2>&1; rc=$?
         set -e
-        if [ "$rc" -eq 0 ] || ! grep -q 'GS+occ 读回' "$out/gs-occ-neg.log"; then cat "$out/gs-occ-neg.log"; echo '【红】gs-occ 负对照没红在读回' >&2; exit 1; fi
+        if [ "$rc" -eq 0 ] || ! grep -q 'GS+occ 读回' "$out/gs-occ-neg.log"; then echo '【负对照开始】'; cat "$out/gs-occ-neg.log"; echo '【负对照结束】'; echo '【红】gs-occ 负对照没红在读回' >&2; exit 1; fi
         echo 'PASS: 去掉强制可见时不安全臂红在「GS+occ 读回」'; exit 0
     fi
     env -u S2A_CAPPROBE_RESULT timeout 60 "$out/t_backend_vk" "$out/shaders" --gs-occ-unsafe > "$out/gs-occ-unsafe.log" 2>&1; r1=$?
@@ -1136,7 +1154,7 @@ if [ "$mode" = "--gs-neg-stage" ] || [ "$mode" = "--gs-neg-flags" ]; then
     if ! grep -q "$expected" "$out/gs-log" || { [ "$rc" -eq 0 ] && ! grep -qE 'Validation Error|VUID-' "$out/gs-log"; }; then
         echo "【红】$mode 负控未击中预期" >&2; exit 1
     fi
-    echo "PASS: $mode 命中预期红"; exit 0
+    echo '【负对照开始】'; echo "负对照·预期：$mode 命中预期「${expected}」"; echo '【负对照结束】'; exit 0
 fi
 if [ "$mode" = "--gs-only" ] || [ "$mode" = "--gs-compiler" ]; then
     shader_dir="$out/shaders"
