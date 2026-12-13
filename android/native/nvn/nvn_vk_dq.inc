@@ -134,6 +134,10 @@ static uint64_t g_dq_dd_bds_ndyn;
 static uint64_t g_dq_dd_bds_co_stc;
 static uint64_t g_dq_dd_memo_hit;
 static uint64_t g_dq_dd_memo_miss;
+static uint64_t g_dq_dd_bds_skip;
+static uint64_t g_dq_dd_bds_pfx;
+static uint64_t g_dq_dd_pl_hit;
+static uint64_t g_dq_dd_pl_miss;
 static uint64_t g_dq_dd_rec_op_cnt[OP_N];
 static uint64_t g_dq_dd_rec_op_ns[OP_N];
 static _Thread_local uint8_t g_dq_tls_bds_user;
@@ -155,6 +159,16 @@ static DQ_U void dq_dd_note_desc_memo(uint32_t hit, uint32_t miss) {
     if (hit) __atomic_fetch_add(&g_dq_dd_memo_hit, hit, __ATOMIC_RELAXED);
     if (miss) __atomic_fetch_add(&g_dq_dd_memo_miss, miss, __ATOMIC_RELAXED);
 }
+static DQ_U void dq_dd_note_bindds_skip(void) {
+    __atomic_fetch_add(&g_dq_dd_bds_skip, 1, __ATOMIC_RELAXED);
+}
+static DQ_U void dq_dd_note_bindds_pfx(void) {
+    __atomic_fetch_add(&g_dq_dd_bds_pfx, 1, __ATOMIC_RELAXED);
+}
+static DQ_U void dq_dd_note_playout(int hit) {
+    if (hit) __atomic_fetch_add(&g_dq_dd_pl_hit, 1, __ATOMIC_RELAXED);
+    else __atomic_fetch_add(&g_dq_dd_pl_miss, 1, __ATOMIC_RELAXED);
+}
 static void dq_drain_diag_reset_baseline(void) {
     for (int i = 0; i < DQ_BDS_N; i++)
         (void)__atomic_exchange_n(&g_dq_dd_bds_cnt[i], 0, __ATOMIC_RELAXED);
@@ -164,6 +178,10 @@ static void dq_drain_diag_reset_baseline(void) {
     (void)__atomic_exchange_n(&g_dq_dd_bds_co_stc, 0, __ATOMIC_RELAXED);
     (void)__atomic_exchange_n(&g_dq_dd_memo_hit, 0, __ATOMIC_RELAXED);
     (void)__atomic_exchange_n(&g_dq_dd_memo_miss, 0, __ATOMIC_RELAXED);
+    (void)__atomic_exchange_n(&g_dq_dd_bds_skip, 0, __ATOMIC_RELAXED);
+    (void)__atomic_exchange_n(&g_dq_dd_bds_pfx, 0, __ATOMIC_RELAXED);
+    (void)__atomic_exchange_n(&g_dq_dd_pl_hit, 0, __ATOMIC_RELAXED);
+    (void)__atomic_exchange_n(&g_dq_dd_pl_miss, 0, __ATOMIC_RELAXED);
     for (int i = 0; i < OP_N; i++) {
         (void)__atomic_exchange_n(&g_dq_dd_rec_op_cnt[i], 0, __ATOMIC_RELAXED);
         (void)__atomic_exchange_n(&g_dq_dd_rec_op_ns[i], 0, __ATOMIC_RELAXED);
@@ -183,6 +201,12 @@ static DQ_U void dq_drain_diag_flush(int force) {
     const uint64_t bds_co_stc = __atomic_exchange_n(&g_dq_dd_bds_co_stc, 0, __ATOMIC_RELAXED);
     const uint64_t memo_hit = __atomic_exchange_n(&g_dq_dd_memo_hit, 0, __ATOMIC_RELAXED);
     const uint64_t memo_miss = __atomic_exchange_n(&g_dq_dd_memo_miss, 0, __ATOMIC_RELAXED);
+    uint64_t dedup[4];
+    dedup[0] = __atomic_exchange_n(&g_dq_dd_bds_skip, 0, __ATOMIC_RELAXED);
+    dedup[1] = __atomic_exchange_n(&g_dq_dd_bds_pfx, 0, __ATOMIC_RELAXED);
+    dedup[2] = __atomic_exchange_n(&g_dq_dd_pl_hit, 0, __ATOMIC_RELAXED);
+    dedup[3] = dedup[2] + __atomic_exchange_n(&g_dq_dd_pl_miss, 0, __ATOMIC_RELAXED);
+    const uint64_t dedup_tot = dedup[0] + dedup[1] + dedup[3];
     uint64_t rec_bind_cnt = 0, rec_bind_ns = 0;
     for (int i = 0; i < OP_N; i++) {
         const uint64_t c = __atomic_exchange_n(&g_dq_dd_rec_op_cnt[i], 0, __ATOMIC_RELAXED);
@@ -197,10 +221,10 @@ static DQ_U void dq_drain_diag_flush(int force) {
                  (unsigned long long)tot_rec, (double)tot_rec_ns / 1e6);
         nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", rline);
     }
-    if (tot_bds || memo_hit || memo_miss || rec_bind_cnt) {
-        char line[512];
+    if (tot_bds || memo_hit || memo_miss || rec_bind_cnt || dedup_tot) {
+        char line[640];
         snprintf(line, sizeof line,
-            "nvk dq-drain-sites: bindds=[lp_split=%llu,lp_mixed=%llu,lp_dyn=%llu,lp_stc=%llu,nonlib=%llu,cs=%llu,int=%llu] rng=[s01=%llu,s1=%llu,s0=%llu] ndyn=%llu co_stc=%llu memo=[hit=%llu,miss=%llu] rec_bind_ns=%llu rec_bind_cnt=%llu",
+            "nvk dq-drain-sites: bindds=[lp_split=%llu,lp_mixed=%llu,lp_dyn=%llu,lp_stc=%llu,nonlib=%llu,cs=%llu,int=%llu] rng=[s01=%llu,s1=%llu,s0=%llu] ndyn=%llu co_stc=%llu memo=[hit=%llu,miss=%llu] rec_bind_ns=%llu rec_bind_cnt=%llu dedup=[skip=%llu,pfx=%llu,pl_hit=%llu,pl_ask=%llu]",
             (unsigned long long)bds_cnt[DQ_BDS_LP_SPLIT],
             (unsigned long long)bds_cnt[DQ_BDS_LP_MIXED],
             (unsigned long long)bds_cnt[DQ_BDS_LP_DYN],
@@ -216,7 +240,11 @@ static DQ_U void dq_drain_diag_flush(int force) {
             (unsigned long long)memo_hit,
             (unsigned long long)memo_miss,
             (unsigned long long)rec_bind_ns,
-            (unsigned long long)rec_bind_cnt);
+            (unsigned long long)rec_bind_cnt,
+            (unsigned long long)dedup[0],
+            (unsigned long long)dedup[1],
+            (unsigned long long)dedup[2],
+            (unsigned long long)dedup[3]);
         nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);
     }
 }

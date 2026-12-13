@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 S2Arm contributors
+# 门禁间接：android/tests/vk/run.sh 默认档按 standalone/*.sh 通配逐个跑，单跑用 --libpack-dynset。
 # LibPack Dyn-UBO independent DescriptorSet split end-to-end Lavapipe + VVL + SyncVal test
 # + cross-process driver cache domain isolation (OFF hot -> ON first -> ON hot -> ON hot2 -> OFF return + overflow).
 set -euo pipefail
@@ -33,7 +34,7 @@ src=("$repo/android/tests/vk/t_replay_libpack_dynset.c" "$repo/graphics/nvn/repl
 binary="$out/test"
 cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -ffunction-sections -fdata-sections \
     -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 -DS2A_WRAP_BINDDS_TEST=1 "${inc[@]}" "${src[@]}" \
-    -Wl,--wrap=vkGetDeviceProcAddr -Wl,--gc-sections -lvulkan -lpthread -lm -o "$binary"
+    -Wl,--wrap=vkGetDeviceProcAddr -Wl,--wrap=calloc -Wl,--gc-sections -lvulkan -lpthread -lm -o "$binary"
 
 export VK_ICD_FILENAMES="$S2A_LAVAPIPE_ICD" VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD"
 export VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
@@ -51,6 +52,17 @@ check_log() {
         exit 1
     fi
 }
+
+echo "=== 0. nvk_lp_dynset_test (Plain + ASan/UBSan + spirv-val) ==="
+unit_inc=(-I "$repo/android/native" -I "$repo/android/native/gfx_plat" -I "$repo/android/native/nvn" \
+          -I "$repo/graphics/nvn" -I "$repo/graphics/nvn/gfx/nvn" -I "$repo/runtime/include")
+cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+    "${unit_inc[@]}" "$repo/android/tests/nvk_lp_dynset_test.c" -o "$out/nvk-lp-dynset-plain"
+"$out/nvk-lp-dynset-plain"
+cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+    -Wall -Wextra -Werror -Wno-unused-parameter \
+    "${unit_inc[@]}" "$repo/android/tests/nvk_lp_dynset_test.c" -o "$out/nvk-lp-dynset-asan"
+ASAN_OPTIONS=detect_leaks=0 "$out/nvk-lp-dynset-asan"
 
 echo "=== 1a. Policy freeze matrix ==="
 timeout 120 "$binary" "$out/shaders" --freeze > "$out/freeze.log" 2>&1 || { cat "$out/freeze.log"; exit 1; }
@@ -86,6 +98,12 @@ check_log "$out/full-bind-off.log" "full-bind-off"
 grep -q 'libpack dynset full-bind-off: failures=0' "$out/full-bind-off.log"
 grep -E 'diag:' "$out/full-bind-off.log"
 echo "  PASS full-bind-off (DQ=1 & DQ=0: nvk_desc_range_bind=0 restores full [0, nset) & ndyn=31, 0 VVL/SyncVal)"
+
+echo "=== 1e. Caller-level nvk_shader.c transient OOM must not poison libpack (no libpack_mark_bad) ==="
+timeout 120 "$binary" "$out/shaders" --oom-no-mark-bad > "$out/oom-no-mark-bad.log" 2>&1 || { cat "$out/oom-no-mark-bad.log"; exit 1; }
+check_log "$out/oom-no-mark-bad.log" "oom-no-mark-bad"
+grep -q 'libpack dynset oom-no-mark-bad: failures=0' "$out/oom-no-mark-bad.log"
+echo "  PASS oom-no-mark-bad (red1 lp_dynset_oom logged, healthy libpack reused after OOM, 0 VVL/SyncVal)"
 
 echo "=== 2. Cross-process driver cache + warm-marker domain isolation ==="
 cdir="$out/shared-cache/direct-cache/nvn-vk"
@@ -161,9 +179,10 @@ ovf480_bins=$(find "$ovf480_dir" -name '*.bin' | wc -l)
 [ "$ovf480_bins" -eq 0 ] || { echo "FAIL: 480B overflow wrote a blob ($ovf480_bins matches)"; exit 1; }
 echo "  PASS step-7c-on-ovf480 (480B overflows 480B buffer, persistent=0, zero writes)"
 
-echo "=== 3. Partial-bind negative controls (exact rc=1 + exact spy assertion) ==="
+echo "=== 3. Production-mutation negative controls (exact rc=1 + exact first_fail + target VUID) ==="
+echo '【负对照开始】'
 run_neg_mutant() {
-    local name="$1" target_rel="$2" anchor="$3" repl="$4" want_re="$5"
+    local name="$1" target_rel="$2" anchor="$3" repl="$4" mode_args="$5" want_first_re="$6" want_extra_re="$7" want_vuid="$8"
     local target_abs="$repo/$target_rel"
     local mut="$out/mut_${name}_$(basename "$target_rel")"
     python3 - "$target_abs" "$mut" "$anchor" "$repl" <<'PYMUT'
@@ -181,9 +200,11 @@ PYMUT
     local mut_bin="$out/test_mut_${name}"
     cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -ffunction-sections -fdata-sections \
         -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 -DS2A_WRAP_BINDDS_TEST=1 -iquote "$(dirname "$target_abs")" "${inc[@]}" "${mut_src[@]}" \
-        -Wl,--wrap=vkGetDeviceProcAddr -Wl,--gc-sections -lvulkan -lpthread -lm -o "$mut_bin"
+        -Wl,--wrap=vkGetDeviceProcAddr -Wl,--wrap=calloc -Wl,--gc-sections -lvulkan -lpthread -lm -o "$mut_bin"
+    local -a run_args
+    read -r -a run_args <<< "$mode_args"
     set +e
-    timeout 120 "$mut_bin" "$out/shaders" --matrix 1 1 > "$out/mut-${name}.log" 2>&1
+    timeout 120 "$mut_bin" "$out/shaders" "${run_args[@]}" > "$out/mut-${name}.log" 2>&1
     local mrc=$?
     set -e
     if [ "$mrc" -ne 1 ]; then
@@ -191,29 +212,75 @@ PYMUT
         cat "$out/mut-${name}.log" >&2
         exit 1
     fi
-    if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/mut-${name}.log"; then
-        echo "【红】负控 $name 触发了无关的 VVL/SyncVal 错误" >&2
-        cat "$out/mut-${name}.log" >&2
-        exit 1
+    if [ -n "$want_vuid" ]; then
+        if ! grep -Fq "$want_vuid" "$out/mut-${name}.log"; then
+            echo "【红】负控 $name 未命中目标 VUID [$want_vuid]" >&2
+            cat "$out/mut-${name}.log" >&2
+            exit 1
+        fi
+        if grep -qE 'SYNC-HAZARD-' "$out/mut-${name}.log"; then
+            echo "【红】负控 $name 触发了无关 SyncVal 错误" >&2
+            cat "$out/mut-${name}.log" >&2
+            exit 1
+        fi
+        local bad_vuid
+        bad_vuid=$(grep -oE 'VUID-[A-Za-z0-9_-]+' "$out/mut-${name}.log" | grep -Fv "$want_vuid" | head -n 1 || true)
+        if [ -n "$bad_vuid" ]; then
+            echo "【红】负控 $name 触发了非目标 VUID [$bad_vuid]（预期仅 ${want_vuid}）" >&2
+            cat "$out/mut-${name}.log" >&2
+            exit 1
+        fi
+    else
+        if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/mut-${name}.log"; then
+            echo "【红】负控 $name 触发了无关的 VVL/SyncVal 错误" >&2
+            cat "$out/mut-${name}.log" >&2
+            exit 1
+        fi
     fi
     local first_fail
     first_fail=$(grep -m1 '^FAIL ' "$out/mut-${name}.log" || true)
-    if [ -z "$first_fail" ] || ! printf '%s\n' "$first_fail" | grep -qE "$want_re"; then
-        echo "【红】负控 $name 首条失败未命中预期断言 /$want_re/，实际首条：[$first_fail]" >&2
+    if [ -z "$first_fail" ] || ! printf '%s\n' "$first_fail" | grep -qE "$want_first_re"; then
+        echo "【红】负控 $name 首条失败未命中预期断言 /$want_first_re/，实际首条：[$first_fail]" >&2
         cat "$out/mut-${name}.log" >&2
         exit 1
     fi
-    echo "  PASS neg-$name (rc=$mrc, first_fail: $first_fail)"
+    if [ -n "$want_extra_re" ]; then
+        local extra_fail
+        extra_fail=$(grep -m1 -E "^FAIL .*${want_extra_re}" "$out/mut-${name}.log" || true)
+        if [ -z "$extra_fail" ]; then
+            echo "【红】负控 $name 未命中附加断言 /$want_extra_re/" >&2
+            cat "$out/mut-${name}.log" >&2
+            exit 1
+        fi
+        echo "  PASS neg-$name (rc=$mrc, VUID=${want_vuid:-0}, first_fail: $first_fail | extra: $extra_fail)"
+    else
+        echo "  PASS neg-$name (rc=$mrc, VUID=${want_vuid:-0}, first_fail: $first_fail)"
+    fi
 }
 run_neg_mutant "force-full" \
     "android/native/nvn/backend_vulkan.c" \
-    "if (ok) { first = lo; cnt = hi - lo + 1u; }" \
-    "if (ok && 0) { first = lo; cnt = hi - lo + 1u; }" \
-    'spy\[1 D3-pure-dyn\]: got bp=0 \(0,2\) ndyn=4 want bp=0 \(1,1\) ndyn=4'
+    "cnt = hi - first + 1u;" \
+    "(void)hi; first = 0; cnt = p->nset;" \
+    "--matrix 1 1" \
+    'spy\[1 D3-pure-dyn\]: got bp=0 \(0,2\) ndyn=4 want bp=0 \(1,1\) ndyn=4' \
+    "" \
+    ""
 run_neg_mutant "d7-layout-switch" \
-    "android/tests/vk/t_replay_libpack_dynset.c" \
-    "uint32_t rec_first = first, rec_cnt = cnt;" \
-    "uint32_t rec_first = first, rec_cnt = cnt; if (g_flag_dynset && bp == VK_PIPELINE_BIND_POINT_GRAPHICS && g_bds_spy_n > 0 && layout != g_bds_spy[0].layout && first == 0 && cnt == 2 && ndyn == 3) { rec_first = 1; rec_cnt = 1; }" \
-    'spy\[5 D7-layout-switch\]: got bp=0 \(1,1\) ndyn=3 want bp=0 \(0,2\) ndyn=3'
+    "android/native/nvn/backend_vulkan.c" \
+    "if (out_compat) *out_compat = layout_compat;" \
+    "if (out_compat) { *out_compat = layout_compat; } if (bd->layout != VK_NULL_HANDLE && bd->layout != p->layout && !compute && p->nset > 1) return 1u;" \
+    "--matrix 1 1" \
+    'sameCB-D7-progB-ssbo: got 00000000 00000000 00000000 00000000' \
+    'spy\[5 D7-layout-switch\]: got bp=0 \(1,1\) ndyn=3 want bp=0 \(0,2\) ndyn=3' \
+    "VUID-vkCmdDraw-None-08600"
+run_neg_mutant "oom-marks-bad" \
+    "android/native/gfx_plat/nvk_shader.c" \
+    "if (!transient_fail) libpack_mark_bad(s->identity, NULL);" \
+    "(void)transient_fail; libpack_mark_bad(s->identity, NULL);" \
+    "--oom-no-mark-bad" \
+    'oom-no-mark-bad: transient OOM must not mark libpack bad' \
+    "" \
+    ""
+echo '【负对照结束】'
 
-echo "【绿】libpack-dynset 全套矩阵 + 局部绑定正测/负控 + 跨进程双域缓存隔离通过（0 VVL/SyncVal 错误）"
+echo "【绿】libpack-dynset 全套矩阵 + 局部绑定正测 + OOM 不记坏 + 跨进程双域缓存隔离通过（正测 0 VVL/SyncVal；负对照按设计命中目标断言与目标 VUID）"

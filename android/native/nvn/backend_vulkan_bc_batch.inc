@@ -458,8 +458,7 @@ static void bc_batch_flush(struct nvn_gpu_cmd_s *c) {
                              0, 0, NULL, 0, NULL, nu, to_gen);
     }
     es_reset(c);
-    c->desc_layout = VK_NULL_HANDLE;
-    c->desc_dirty = 0xfu;
+    cmd_desc_invalidate(c, 2);
 }
 
 static void bc_batch_discard(struct nvn_gpu_cmd_s *c, int executed) {

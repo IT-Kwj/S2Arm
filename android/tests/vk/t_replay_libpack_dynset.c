@@ -28,6 +28,8 @@
 #include "dmsh_chain.h"
 #include "direct/libpack_vk.h"
 #include "nvn/nvn_vk_driver_cache.h"
+#include "nvk_lp_dynset.h"
+#include <stdatomic.h>
 #include <sys/stat.h>
 
 extern uint32_t nvn_vk_lp_dynset_limit(void);
@@ -62,8 +64,7 @@ static VKAPI_ATTR void VKAPI_CALL spy_vkCmdBindDescriptorSets(
         uint32_t ndyn, const uint32_t *offs) {
     pthread_mutex_lock(&g_bds_spy_mu);
     if (g_bds_spy_n < 64) {
-        uint32_t rec_first = first, rec_cnt = cnt;
-        g_bds_spy[g_bds_spy_n++] = (bds_spy_rec_t){(uint32_t)bp, rec_first, rec_cnt, ndyn, layout};
+        g_bds_spy[g_bds_spy_n++] = (bds_spy_rec_t){(uint32_t)bp, first, cnt, ndyn, layout};
     }
     pthread_mutex_unlock(&g_bds_spy_mu);
     g_real_bds(cb, bp, layout, first, cnt, sets, ndyn, offs);
@@ -76,13 +77,24 @@ PFN_vkVoidFunction __wrap_vkGetDeviceProcAddr(VkDevice dev, const char *name) {
     }
     return fn;
 }
+static _Atomic int g_fail_dynset_calloc;
+void *__real_calloc(size_t nmemb, size_t size);
+void *__wrap_calloc(size_t nmemb, size_t size) {
+    if (size == sizeof(struct nvk_lp_dynset_id) &&
+        atomic_exchange_explicit(&g_fail_dynset_calloc, 0, memory_order_acq_rel) > 0)
+        return NULL;
+    return __real_calloc(nmemb, size);
+}
 #endif
 static int g_flag_pipe_cache = 0;
 static int g_flag_no_gpl = 0;
 static int g_flag_desc_range_bind = -1;
+static int g_flag_playout_dedup = -1;
 
 static char g_bds_log[1024];
 static char g_rec_log[1024];
+static int g_oom_log_seen;
+static int g_lp_bad_log_seen;
 static pthread_mutex_t g_bds_log_mu = PTHREAD_MUTEX_INITIALIZER;
 
 void nvn_plat_log(int level, const char *tag, const char *msg) {
@@ -93,6 +105,14 @@ void nvn_plat_log(int level, const char *tag, const char *msg) {
     } else if (msg && strstr(msg, "nvk dq-drain-sites: recorder=")) {
         pthread_mutex_lock(&g_bds_log_mu);
         snprintf(g_rec_log, sizeof g_rec_log, "%s", msg);
+        pthread_mutex_unlock(&g_bds_log_mu);
+    } else if (msg && level == NVN_PLAT_LOG_RED && strstr(msg, "动态 UBO 拆分临时表分配失败")) {
+        pthread_mutex_lock(&g_bds_log_mu);
+        g_oom_log_seen++;
+        pthread_mutex_unlock(&g_bds_log_mu);
+    } else if (msg && strstr(msg, "出包预编程序不可用")) {
+        pthread_mutex_lock(&g_bds_log_mu);
+        g_lp_bad_log_seen++;
         pthread_mutex_unlock(&g_bds_log_mu);
     }
     backend_fixture_log(level, tag, msg);
@@ -106,6 +126,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_dq_drain_diag")) return g_flag_ddiag;
     if (!strcmp(name, "nvk_pipe_cache")) return g_flag_pipe_cache;
     if (!strcmp(name, "nvk_desc_range_bind") && g_flag_desc_range_bind >= 0) return g_flag_desc_range_bind;
+    if (!strcmp(name, "nvk_playout_dedup") && g_flag_playout_dedup >= 0) return g_flag_playout_dedup;
     if (!strcmp(name, "nvk_gpl") && g_flag_no_gpl) return 0;
     return backend_fixture_flag(name, dflt);
 }
@@ -853,38 +874,41 @@ int main(int argc, char **argv) {
         return g_fail ? 1 : 0;
     }
 
-    /* Mode 4: Runtime isolation switch nvk_desc_range_bind=0 (restores full [0, nset) + all dynamic offsets) */
+    /* Mode 4: Runtime isolation switch nvk_desc_range_bind=0 under both nvk_playout_dedup=1 and =0 */
     if (argc == 3 && !strcmp(argv[2], "--full-bind-off")) {
-        for (int dq = 1; dq >= 0; dq--) {
-            char tag[64];
-            snprintf(tag, sizeof tag, "full-bind-off-dq%d", dq);
-            g_flag_dq = dq; g_flag_memo = 1; g_flag_dynset = 1; g_flag_cold = 0;
-            g_flag_desc_range_bind = 0;
-            g_flag_ddiag = (dq == 1) ? 1 : 0;
-            g_flag_pipe_cache = 0;
-            g_bds_log[0] = 0;
-            g_rec_log[0] = 0;
-            memset(&g_desc, 0, sizeof g_desc); g_desc.host_device = &g_dev; g_desc.app_label = tag;
-            CHECK(open_backend(), "%s open", tag);
-            run_draw_sequence(tag, cs_spv, cs_n);
-            nvn_gpu_err ce = {0};
-            CHECK(OK(nvn_gpu_close(5000000000ull, &ce)), "%s close", tag);
-            if (g_flag_ddiag) {
-                unsigned long long lp_split = 0, lp_mixed = 0, lp_dyn = 0, lp_stc = 0, nonlib = 0, cs = 0, in = 0;
-                unsigned long long rng_s01 = 0, rng_s1 = 0, rng_s0 = 0;
-                unsigned long long ndyn = 0, co_stc = 0, mh = 0, mm = 0, rec_ns = 0, rec_cnt = 0;
-                int parsed = sscanf(g_bds_log,
-                    "nvk dq-drain-sites: bindds=[lp_split=%llu,lp_mixed=%llu,lp_dyn=%llu,lp_stc=%llu,nonlib=%llu,cs=%llu,int=%llu] rng=[s01=%llu,s1=%llu,s0=%llu] ndyn=%llu co_stc=%llu memo=[hit=%llu,miss=%llu] rec_bind_ns=%llu rec_bind_cnt=%llu",
-                    &lp_split, &lp_mixed, &lp_dyn, &lp_stc, &nonlib, &cs, &in,
-                    &rng_s01, &rng_s1, &rng_s0, &ndyn, &co_stc, &mh, &mm, &rec_ns, &rec_cnt);
-                CHECK(parsed == 16, "%s bindds diag line missing/unparsed: '%s'", tag, g_bds_log);
-                CHECK(lp_split == 8 && lp_mixed == 0 && co_stc == 0 &&
-                      rng_s01 == 8 && rng_s1 == 0 && rng_s0 == 0 &&
-                      ndyn == 31 && cs == 1 && mh > 0 && mm > 0 &&
-                      rec_cnt == lp_split + cs,
-                      "%s full-bind-off diag: split=%llu rng=%llu/%llu/%llu ndyn=%llu cs=%llu rec=%llu",
-                      tag, lp_split, rng_s01, rng_s1, rng_s0, ndyn, cs, rec_cnt);
-                printf("  %s diag: %s\n", tag, g_bds_log);
+        for (int pd = 1; pd >= 0; pd--) {
+            for (int dq = 1; dq >= 0; dq--) {
+                char tag[64];
+                snprintf(tag, sizeof tag, "full-bind-off-pd%d-dq%d", pd, dq);
+                g_flag_dq = dq; g_flag_memo = 1; g_flag_dynset = 1; g_flag_cold = 0;
+                g_flag_desc_range_bind = 0;
+                g_flag_playout_dedup = pd;
+                g_flag_ddiag = (dq == 1) ? 1 : 0;
+                g_flag_pipe_cache = 0;
+                g_bds_log[0] = 0;
+                g_rec_log[0] = 0;
+                memset(&g_desc, 0, sizeof g_desc); g_desc.host_device = &g_dev; g_desc.app_label = tag;
+                CHECK(open_backend(), "%s open", tag);
+                run_draw_sequence(tag, cs_spv, cs_n);
+                nvn_gpu_err ce = {0};
+                CHECK(OK(nvn_gpu_close(5000000000ull, &ce)), "%s close", tag);
+                if (g_flag_ddiag) {
+                    unsigned long long lp_split = 0, lp_mixed = 0, lp_dyn = 0, lp_stc = 0, nonlib = 0, cs = 0, in = 0;
+                    unsigned long long rng_s01 = 0, rng_s1 = 0, rng_s0 = 0;
+                    unsigned long long ndyn = 0, co_stc = 0, mh = 0, mm = 0, rec_ns = 0, rec_cnt = 0;
+                    int parsed = sscanf(g_bds_log,
+                        "nvk dq-drain-sites: bindds=[lp_split=%llu,lp_mixed=%llu,lp_dyn=%llu,lp_stc=%llu,nonlib=%llu,cs=%llu,int=%llu] rng=[s01=%llu,s1=%llu,s0=%llu] ndyn=%llu co_stc=%llu memo=[hit=%llu,miss=%llu] rec_bind_ns=%llu rec_bind_cnt=%llu",
+                        &lp_split, &lp_mixed, &lp_dyn, &lp_stc, &nonlib, &cs, &in,
+                        &rng_s01, &rng_s1, &rng_s0, &ndyn, &co_stc, &mh, &mm, &rec_ns, &rec_cnt);
+                    CHECK(parsed == 16, "%s bindds diag line missing/unparsed: '%s'", tag, g_bds_log);
+                    CHECK(lp_split == 8 && lp_mixed == 0 && co_stc == 0 &&
+                          rng_s01 == 8 && rng_s1 == 0 && rng_s0 == 0 &&
+                          ndyn == 31 && cs == 1 && mh > 0 && mm > 0 &&
+                          rec_cnt == lp_split + cs,
+                          "%s full-bind-off diag: split=%llu rng=%llu/%llu/%llu ndyn=%llu cs=%llu rec=%llu",
+                          tag, lp_split, rng_s01, rng_s1, rng_s0, ndyn, cs, rec_cnt);
+                    printf("  %s diag: %s\n", tag, g_bds_log);
+                }
             }
         }
         s2a_vk_device_destroy(&g_dev, 1);
@@ -892,6 +916,104 @@ int main(int argc, char **argv) {
         printf("libpack dynset full-bind-off: failures=%d\n", g_fail);
         return g_fail ? 1 : 0;
     }
+
+#ifdef S2A_WRAP_BINDDS_TEST
+    /* Mode 5: Caller-level nvk_shader.c transient OOM must log red1("lp_dynset_oom") and NOT call libpack_mark_bad */
+    if (argc == 3 && !strcmp(argv[2], "--oom-no-mark-bad")) {
+        g_flag_dq = 1; g_flag_memo = 1; g_flag_dynset = 1; g_flag_cold = 0;
+        g_flag_ddiag = 0; g_flag_pipe_cache = 0;
+        g_oom_log_seen = 0; g_lp_bad_log_seen = 0; compile_calls = 0;
+        memset(&g_desc, 0, sizeof g_desc); g_desc.host_device = &g_dev; g_desc.app_label = "oom-no-mark-bad";
+        CHECK(open_backend(), "oom-no-mark-bad open");
+
+        nvn_gpu_tex rt = make_tex(32, 4, NVN_FORMAT_RGBA8, NVN_GPU_TEX_RENDER);
+        nvn_gpu_tex t0 = make_tex(4, 4, NVN_FORMAT_RGBA8, NVN_GPU_TEX_SAMPLED);
+        target_view = make_view(rt); target_tex_backend = rt;
+        g_tex_views[0] = make_view(t0); g_tex_views[1] = g_tex_views[0];
+        samp_par sd; memset(&sd, 0, sizeof sd);
+        nvn_gpu_err e = {0};
+        CHECK(OK(nvn_gpu_samp_create(&sd, &g_samp, &e)), "oom-no-mark-bad samp");
+        upload_solid_tex(t0, 200, 100, 50, 255);
+        memset(&target_tex, 0, sizeof target_tex);
+        target_tex.d.target = NVN_TEXTURE_TARGET_2D; target_tex.d.format = NVN_FORMAT_RGBA8;
+        target_tex.d.width = 32; target_tex.d.height = 4; target_tex.d.depth = 1; target_tex.d.levels = 1; target_tex.serial = 7;
+        memset(&target, 0, sizeof target); target.n = 1; target.color[0] = &target_tex;
+        float ubo_a_data[1024] = {0};
+        ubo_a_data[0] = 0.5f; ubo_a_data[1] = 1.0f; ubo_a_data[2] = 1.0f; ubo_a_data[3] = 1.0f;
+        g_ubo_a = make_buf(sizeof ubo_a_data, NVN_GPU_MEM_SHARED, ubo_a_data);
+        g_ubo_a_addr = (uint64_t)(uintptr_t)buf_cpu(g_ubo_a);
+        float ubo_vs_data[1024] = {0};
+        g_ubo_vs = make_buf(sizeof ubo_vs_data, NVN_GPU_MEM_SHARED, ubo_vs_data);
+        g_ubo_vs_addr = (uint64_t)(uintptr_t)buf_cpu(g_ubo_vs);
+        dpool_t tp = {0}, sp = {0}; tp.n = 7; sp.n = 9;
+        p_set_pool pt = {&tp}, ps = {&sp};
+        p_bind_program_id ba = {&guest_prog_a, guest_prog_a.serial, 0x1f, 0};
+        p_bind_buf vs_cb = {0, 0, g_ubo_vs_addr, 256};
+        p_bind_buf fs_cb0 = {1, 0, g_ubo_a_addr, 256};
+        p_bind_tex1 fs_t0 = {1, 0, 1u | (0u << 20), 0, 0};
+        p_draw dr = {0}; dr.prim = 4; dr.count = 3; dr.instances = 1;
+
+        /* Pass 1: inject calloc OOM in nvk_lp_dynset_split -> red1("lp_dynset_oom") fires, libpack_mark_bad MUST NOT run */
+        rp_draw_reset(); rp_shader_reset(); rp_state_reset();
+        rp_state_op(OP_SET_TEX_POOL, &pt, sizeof pt);
+        rp_state_op(OP_SET_SAMP_POOL, &ps, sizeof ps);
+        CHECK(rp_state_op(OP_BIND_PROGRAM, &ba, sizeof ba + 8), "oom pass1 bind prog A");
+        rp_state_op(OP_BIND_UBO, &vs_cb, sizeof vs_cb);
+        rp_state_op(OP_BIND_UBO, &fs_cb0, sizeof fs_cb0);
+        rp_state_op(OP_BIND_TEX1, &fs_t0, sizeof fs_t0);
+        set_tile(0);
+        atomic_store_explicit(&g_fail_dynset_calloc, 1, memory_order_release);
+        {
+            nvn_gpu_cmd cmd = next_cmd(); pass_began = 0; g_pass_load_keep = 0;
+            rp_draw(cmd, &dr, NULL, &dr); rp_pass_flush(cmd);
+            CHECK(OK(nvn_gpu_cmd_commit(cmd, ++g_fence_no, on_done, NULL, &e)), "oom pass1 commit");
+            CHECK(OK(nvn_gpu_fence_wait(g_fence_no, S2A_TEST_FENCE_NS, &e)), "oom pass1 wait");
+        }
+        atomic_store_explicit(&g_fail_dynset_calloc, 0, memory_order_release);
+        CHECK(g_oom_log_seen == 1, "oom-no-mark-bad: expected red1 lp_dynset_oom log (seen=%d)", g_oom_log_seen);
+        CHECK(g_lp_bad_log_seen == 0, "oom-no-mark-bad: transient OOM must not mark libpack bad (bad_seen=%d)", g_lp_bad_log_seen);
+        const int cc_after_oom = compile_calls;
+
+        /* Pass 2: reset in-session g_progs (g_lp_bad persists!) and redraw -> MUST hit healthy libpack with zero new compiles */
+        rp_draw_reset(); rp_shader_reset(); rp_state_reset();
+        rp_state_op(OP_SET_TEX_POOL, &pt, sizeof pt);
+        rp_state_op(OP_SET_SAMP_POOL, &ps, sizeof ps);
+        CHECK(rp_state_op(OP_BIND_PROGRAM, &ba, sizeof ba + 8), "oom pass2 bind prog A");
+        rp_state_op(OP_BIND_UBO, &vs_cb, sizeof vs_cb);
+        rp_state_op(OP_BIND_UBO, &fs_cb0, sizeof fs_cb0);
+        rp_state_op(OP_BIND_TEX1, &fs_t0, sizeof fs_t0);
+        set_tile(0);
+        {
+            nvn_gpu_cmd cmd = next_cmd(); pass_began = 0; g_pass_load_keep = 0;
+            rp_draw(cmd, &dr, NULL, &dr); rp_pass_flush(cmd);
+            nvn_gpu_buf rb = make_buf(32 * 4 * 4, NVN_GPU_MEM_SHARED, NULL);
+            memset(buf_cpu(rb), 0xEE, 32 * 4 * 4);
+            nvn_gpu_copy_tex_buf(cmd, target_tex_backend, 0, 0, NULL, rb, 0, 32 * 4, 32 * 4 * 4);
+            CHECK(OK(nvn_gpu_cmd_commit(cmd, ++g_fence_no, on_done, NULL, &e)), "oom pass2 commit");
+            CHECK(OK(nvn_gpu_fence_wait(g_fence_no, S2A_TEST_FENCE_NS, &e)), "oom pass2 wait");
+            uint8_t img[32 * 4 * 4];
+            memcpy(img, buf_cpu(rb), sizeof img);
+            nvn_gpu_buf_release(rb, NULL, NULL);
+            check_tile_approx(img, 0, 100, 100, 50, 255, "oom-pass2-libpack-recovery");
+        }
+        CHECK(compile_calls == cc_after_oom && g_lp_bad_log_seen == 0,
+              "oom-no-mark-bad: pass2 reused healthy libpack (compile_calls %d -> %d, bad_seen=%d)",
+              cc_after_oom, compile_calls, g_lp_bad_log_seen);
+
+        rp_draw_reset(); rp_shader_reset();
+        nvn_gpu_buf_release(g_ubo_a, NULL, NULL); g_ubo_a = NULL;
+        nvn_gpu_buf_release(g_ubo_vs, NULL, NULL); g_ubo_vs = NULL;
+        nvn_gpu_samp_release(g_samp); g_samp = NULL;
+        nvn_gpu_view_release(g_tex_views[0]); nvn_gpu_view_release(target_view);
+        nvn_gpu_tex_release(t0); nvn_gpu_tex_release(rt);
+        nvn_gpu_err ce = {0};
+        CHECK(OK(nvn_gpu_close(5000000000ull, &ce)), "oom-no-mark-bad close");
+        s2a_vk_device_destroy(&g_dev, 1);
+        free(vs_spv); free(fa_spv); free(fb_spv); free(cs_spv);
+        printf("libpack dynset oom-no-mark-bad: failures=%d\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
+#endif
 
     /* Mode 1: Policy freeze matrix (only when --freeze or no mode arg) */
     if (argc == 2 || (argc == 3 && !strcmp(argv[2], "--freeze"))) {
