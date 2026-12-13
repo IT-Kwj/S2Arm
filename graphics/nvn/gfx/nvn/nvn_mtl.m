@@ -22335,6 +22335,10 @@ static void dispatch(const p_dispatch *dp) {
     zskip_clear();
     g_wr_epoch++; g_mdx_epoch++; g_binst_epoch++;
     if (!S.cprog) { RED_ONCE(27, "no program bound before the dispatch"); return; }
+    // An empty direct grid has no invocations. Metal validation rejects it. Preserve the pass
+    // boundary assumed by attachment lookahead, including deferred clears. Indirect commands
+    // store zero placeholders here and obtain their real counts from the GPU.
+    if (!dp->ind && (!dp->x || !dp->y || !dp->z)) { rp_flush(); return; }
     // DispatchComputeIndirect: the group counts {x, y, z} at ind (MTLDispatchThreadgroupsIndirectArguments) are usually written by the GPU earlier in the frame; Metal reads them when the dispatch runs
     void *ib = NULL; uint64_t io = 0, ig = 0;
     if (dp->ind && !mtl_gpu_addr(dp->ind, 12, &ib, &io, &ig)) { RED_ONCE(94, "indirect dispatch skipped: argument address %#llx is in no memory pool", (unsigned long long)dp->ind); return; }
