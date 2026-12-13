@@ -6642,11 +6642,18 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
             uint32_t *code = NULL, words = 0;
             int r = ci.codeSize / 4 > UINT32_MAX ? -1 :
                 nvn_vk_subgroup64(ci.pCode, (uint32_t)(ci.codeSize / 4), g.subgroup_ops, &code, &words);
-            if (r < 0) {
+            if (r == -2) {
                 free(array_code);
                 destroy_shader_objects(g.d, sh);
-                return fail(err, r == -2 ? NVN_GPU_E_OOM : NVN_GPU_E_UNSUPPORTED,
-                            "32-lane subgroup lowering failed (stage %d, operations %#x)", s->stage, g.subgroup_ops);
+                return fail(err, NVN_GPU_E_OOM, "32-lane subgroup lowering: out of memory (stage %d)", s->stage);
+            }
+            if (r < 0) {   // 认不得的形状：原样交驱动（同没有这段改写时），只报红；不因为改不了就把这支着色器的绘制整个跳过
+                static unsigned unsupported;
+                if (__atomic_fetch_add(&unsupported, 1, __ATOMIC_RELAXED) < 12) {
+                    char line[160];
+                    snprintf(line, sizeof line, "【红】subgroup64 stage=%u 改不了（子组能力 %#x），原样交驱动：高半组的投票 / 选主可能漏", (unsigned)s->stage, g.subgroup_ops);
+                    nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", line);
+                }
             }
             if (r > 0) {
                 free(array_code);
