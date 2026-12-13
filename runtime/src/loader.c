@@ -1392,6 +1392,7 @@ void load_modules_from_source(const struct s2a_loader_source *source, const char
     }
     if (cpatch_rc != ENOENT) source->release(source->context, &cpatch);
     free(fixups);
+    g_nboot = g_nmod;   // 金手指「main」区换算（s2a_main_region_va）按起局模块走；安卓包的程序模块全装、不剔 GPU 驱动，g_boot_cut 保持缺省（#3163：漏了这行，金手指读写全落空）
     finish_modules();
 }
 #endif
