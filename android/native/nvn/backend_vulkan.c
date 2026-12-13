@@ -694,7 +694,7 @@ struct nvn_gpu_cmd_s {
     uint64_t deswizzle_scratch_bytes;
     struct bc1_astc_scratch *bc1_astc_scratch;  // 最新一块在表头，扩容后的旧块留到段退休
     VkCommandPool pool;
-    uint32_t cmd_pool_uses, recorded_draws;
+    uint32_t cmd_pool_uses, cmd_pool_kept_draws, recorded_draws;
     VkDescriptorPool dpool;                  // 当前在分配的描述符池
     VkDescriptorPool *dpools_full;           // 已经分满的池：里面的组还被已录制的命令引用，段完成时一并销毁
     uint32_t ndpools_full, dpools_full_cap;
@@ -1390,12 +1390,17 @@ static struct nvn_gpu_tex_s *bind_tex_of(const nvn_gpu_binding *b) {
 // 表有上限（多出来的照旧销毁），会话收尾全部销毁。诊断开关 nvk_seg_reuse=0 关掉（同一局里对照用），缺省开。
 // 段内描述符组备忘表（desc_memo，DESC_MEMO_N 项）也进同一套回收：段完成时整块留下，下一段取出清零再用，省掉每段一次大块 calloc / free。
 enum { SEGPOOL_CMD_N = 32, SEGPOOL_DESC_N = 64, SEGPOOL_MEMO_N = 8 };
-enum { CMD_POOL_RELEASE_USES = 32, CMD_POOL_RELEASE_DRAWS = 512 };
+// 普通重置让驱动留住池里录制过的内存块，下一段直接用；带 RELEASE_RESOURCES 的重置全部还给内核，下一段再一块块要回来（ioctl + mmap）。
+//   一直留着：32 个池各留各的历史最大段，映射数几分钟涨到内核上限（ENOMEM）。段一大就放：每段都大的场景每帧放一遍再要一遍，
+//   真机取样一款 3D 游戏站着不动，录制线程 39% 的时间在重置里放、40% 在录绑定时要。
+//   所以按总量管：空闲表里各池留着的录制量（上次释放以来最大一段的绘制笔数）加起来不超过 CMD_POOL_KEEP_DRAWS 就留，超了这个池才放；
+//   绘制以外的命令没计入，另由每 32 次一放兜底。
+enum { CMD_POOL_RELEASE_USES = 32, CMD_POOL_KEEP_DRAWS = 16384 };
 struct seg_cmd_entry {
     VkCommandPool pool;
     VkCommandBuffer cb, init_cb;
-    uint32_t uses;
-    int large;
+    uint32_t uses, kept_draws;   // kept_draws：上次释放以来最大一段的绘制笔数
+    int release;                 // 下次取用时放掉录制内存
     int prereset;   // 1 = 已在归还前处于初始态，取出即可直接 vkBeginCommandBuffer
 };
 static struct seg_cmd_entry g_seg_cmd[SEGPOOL_CMD_N];
@@ -1430,21 +1435,21 @@ static int seg_take_cmd(struct nvn_gpu_cmd_s *c) {
     if (g_seg_ncmd) { entry = g_seg_cmd[--g_seg_ncmd]; g_seg_hit_cmd++; }
     pthread_mutex_unlock(&g_seg_mu);
     // 已预重置的池（prereset=1）直接复用，零主线程/DQ 录制线程 vkResetCommandPool。
-    // 未预重置的池（nvk_seg_cmd_prereset=0）仍走原取用路径：按 32 次周期或上一段是大段（large）时带 RELEASE_RESOURCES 标志，
+    // 未预重置的池（nvk_seg_cmd_prereset=0）仍走原取用路径：按 32 次周期或空闲表总量超限（release）时带 RELEASE_RESOURCES 标志，
     //   让驱动放掉历史录制内存。
     if (entry.pool) {
         if (entry.prereset) {
             c->pool = entry.pool; c->cb = entry.cb; c->init_cb = entry.init_cb;
-            c->cmd_pool_uses = entry.uses;
+            c->cmd_pool_uses = entry.uses; c->cmd_pool_kept_draws = entry.kept_draws;
         } else {
             VkCommandPoolResetFlags flags = 0;
-            if (++entry.uses >= CMD_POOL_RELEASE_USES || entry.large) {
+            if (++entry.uses >= CMD_POOL_RELEASE_USES || entry.release) {
                 flags = VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT;
-                entry.uses = 0;
+                entry.uses = entry.kept_draws = 0;
             }
             if (vkResetCommandPool(g.d, entry.pool, flags) == VK_SUCCESS) {
                 c->pool = entry.pool; c->cb = entry.cb; c->init_cb = entry.init_cb;
-                c->cmd_pool_uses = entry.uses;
+                c->cmd_pool_uses = entry.uses; c->cmd_pool_kept_draws = entry.kept_draws;
             } else {
                 vkDestroyCommandPool(g.d, entry.pool, NULL);
             }
@@ -1453,25 +1458,31 @@ static int seg_take_cmd(struct nvn_gpu_cmd_s *c) {
     __atomic_fetch_add(&g_segc[SEGC_RESET_NS], now_ns() - t0, __ATOMIC_RELAXED);
     return c->pool != VK_NULL_HANDLE;
 }
+static int seg_keep_over(uint32_t mine) {   // 调用方持 g_seg_mu：这个池也留着的话，空闲表保留总量超不超
+    uint64_t kept_sum = mine;
+    for (uint32_t i = 0; i < g_seg_ncmd; i++) if (!g_seg_cmd[i].release) kept_sum += g_seg_cmd[i].kept_draws;
+    return kept_sum > CMD_POOL_KEEP_DRAWS;
+}
 // executed=1（GPU 围栏已过、100% 由完成线程独占、不在 DQ 环）或 executed=0（finish_cmd 入口已排空 DQ）时，
 // 若开启 nvk_seg_cmd_prereset，在归还进空闲表之前于锁外先做 dq_raw_reset_cmd_pool，避免主线程/DQ 录制线程承担重置开销。
 static void seg_give_cmd(struct nvn_gpu_cmd_s *c, int executed) {
     if (!c->pool) return;
     const int reuse_cmd = c->cb && seg_reuse_on();
     uint32_t next_uses = c->cmd_pool_uses;
-    const int large = c->recorded_draws >= CMD_POOL_RELEASE_DRAWS;   // 大段：下次重置带 RELEASE_RESOURCES
+    uint32_t mine = c->recorded_draws > c->cmd_pool_kept_draws ? c->recorded_draws : c->cmd_pool_kept_draws;
     int prereset = 0;
     int pool_ok = 1;
     if (reuse_cmd && g_seg_cmd_prereset) {
-        int want_reset = 0;
+        int want_reset = 0, over = 0;
         pthread_mutex_lock(&g_seg_mu);
         want_reset = !g_seg_closed && g_seg_ncmd < SEGPOOL_CMD_N;
+        over = seg_keep_over(mine);
         pthread_mutex_unlock(&g_seg_mu);
         if (want_reset) {
             VkCommandPoolResetFlags flags = 0;
-            if (++next_uses >= CMD_POOL_RELEASE_USES || large) {
+            if (++next_uses >= CMD_POOL_RELEASE_USES || over) {
                 flags = VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT;
-                next_uses = 0;
+                next_uses = mine = 0;
             }
             if (dq_raw_reset_cmd_pool(g.d, c->pool, flags) == VK_SUCCESS) {
                 prereset = 1;
@@ -1488,7 +1499,7 @@ static void seg_give_cmd(struct nvn_gpu_cmd_s *c, int executed) {
         if (!g_seg_closed && g_seg_ncmd < SEGPOOL_CMD_N) {
             g_seg_cmd[g_seg_ncmd++] = (struct seg_cmd_entry){
                 .pool = c->pool, .cb = c->cb, .init_cb = c->init_cb, .uses = next_uses,
-                .large = large && !prereset,   // 已带 RELEASE 预重置过的不用再放
+                .kept_draws = mine, .release = !prereset && seg_keep_over(mine),
                 .prereset = prereset,
             };
             kept = 1;

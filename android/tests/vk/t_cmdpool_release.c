@@ -10,7 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { REUSES = 64, OCC_SLOTS = 37 };
+enum { REUSES = 64, OCC_SLOTS = 37, KEEP_DRAWS = 16384, BURST_RESETS = 8 };   // KEEP_DRAWS：空闲表保留的绘制笔数上限（backend_vulkan.c CMD_POOL_KEEP_DRAWS）
 static nvn_gpu_err err;
 static unsigned failures;
 static int dq_mode;
@@ -18,7 +18,7 @@ static int dq_mode;
 //   __wrap 在录制线程里记账。active 跨线程读用原子；其余各项只由执行复位的那一个线程写，主线程在 nvn_vk_dbg_dq_drain() 之后读。
 static struct {
     VkCommandPool pool;
-    VkCommandPoolResetFlags flags[REUSES + 4];
+    VkCommandPoolResetFlags flags[REUSES + BURST_RESETS];
     unsigned count, other_pool;
     _Atomic int active;
 } resets;
@@ -123,6 +123,18 @@ static nvn_gpu_shader shader(const char *dir, const char *name, nvn_gpu_stage st
     return out;
 }
 
+static void record_draws(nvn_gpu_cmd cmd, const nvn_gpu_pass_desc *pass, nvn_gpu_pipe pipe, unsigned n) {
+    nvn_gpu_dyn dyn = {.nvp=1};
+    dyn.vp[0][2] = dyn.vp[0][3] = 4;
+    dyn.vp[0][5] = 1;
+    const nvn_gpu_draw_args draw = {.prim=4, .count=3, .instances=1};
+    nvn_gpu_pass_begin(cmd, pass);
+    nvn_gpu_set_pipe(cmd, pipe);
+    nvn_gpu_set_dyn(cmd, &dyn);
+    for (unsigned i = 0; i < n; i++) nvn_gpu_draw(cmd, &draw);
+    nvn_gpu_pass_end(cmd);
+}
+
 static void draw_bursts(const char *dir) {
     nvn_gpu_shader vs = shader(dir, "fullscreen.vert", NVN_GPU_SH_VS);
     nvn_gpu_shader fs = shader(dir, "solid_green.frag", NVN_GPU_SH_FS);
@@ -140,22 +152,23 @@ static void draw_bursts(const char *dir) {
     GPU(nvn_gpu_view_create(tex, NULL, &view, &err));
     nvn_gpu_pass_desc pass = {.ncolor=1, .w=4, .h=4, .layers=1};
     pass.color[0] = (nvn_gpu_att){.view=view, .load=NVN_GPU_LOAD_CLEAR, .store=NVN_GPU_STORE_STORE};
-    nvn_gpu_dyn dyn = {.nvp=1};
-    dyn.vp[0][2] = dyn.vp[0][3] = 4;
-    dyn.vp[0][5] = 1;
-    const nvn_gpu_draw_args draw = {.prim=4, .count=3, .instances=1};
-    for (unsigned n = 511; n <= 512; n++) {
+    const unsigned bursts[] = {512, KEEP_DRAWS, KEEP_DRAWS + 1};
+    for (unsigned k = 0; k < 3; k++) {
         nvn_gpu_cmd cmd = begin();
-        nvn_gpu_pass_begin(cmd, &pass);
-        nvn_gpu_set_pipe(cmd, pipe);
-        nvn_gpu_set_dyn(cmd, &dyn);
-        for (unsigned i = 0; i < n; i++) nvn_gpu_draw(cmd, &draw);
-        nvn_gpu_pass_end(cmd);
+        record_draws(cmd, &pass, pipe, bursts[k]);
         // abort 排空录制队列并同步归还池，确保下一笔仍取到同一个池。
         nvn_gpu_cmd_abort(cmd);
     }
-    nvn_gpu_cmd_abort(begin());   // 512 之后首次取池释放，第二次恢复零 flag。
-    nvn_gpu_cmd_abort(begin());
+    nvn_gpu_cmd_abort(begin());   // 超限之后首次取池释放，第二次恢复零 flag。
+    // 两个池各自不超、合起来超：先还的留着，后还的释放。
+    nvn_gpu_cmd a = begin(), b = begin();
+    record_draws(a, &pass, pipe, KEEP_DRAWS / 2 + 1);
+    record_draws(b, &pass, pipe, KEEP_DRAWS / 2 + 1);
+    nvn_gpu_cmd_abort(a);
+    nvn_gpu_cmd_abort(b);
+    a = begin(); b = begin();   // 后进先出：a 取到刚才的 b 池
+    nvn_gpu_cmd_abort(b);
+    nvn_gpu_cmd_abort(a);
     nvn_gpu_view_release(view);
     nvn_gpu_tex_release(tex);
     nvn_gpu_shader_release(vs);
@@ -199,7 +212,7 @@ int main(int argc, char **argv) {
     resets.active = 0;
     const uint64_t records = nvn_vk_dbg_dq_recs() - before;
     CHECK("recording mode matches requested DQ", dq_mode ? records > 0 : records == 0);
-    CHECK("same pool reused for all reset observations", resets.pool && resets.count == REUSES + 4 && !resets.other_pool);
+    CHECK("same pool reused for all reset observations", resets.pool && resets.count == REUSES + 7 && resets.other_pool == 1);
     unsigned periodic_bad = 0, releases = 0;
     for (unsigned i = 0; i < REUSES; i++) {
         const VkCommandPoolResetFlags expected = (i + 1) % 32 ? 0 : VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT;
@@ -207,12 +220,13 @@ int main(int argc, char **argv) {
         releases += !!resets.flags[i];
     }
     CHECK("driver receives RELEASE_RESOURCES on reuse 32 and 64 only", !periodic_bad);
-    CHECK("511 draws keep blocks; 512 draws release once on next reuse",
-          !resets.flags[64] && !resets.flags[65] && resets.flags[66] == VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT &&
-          !resets.flags[67]);
-    printf("cmdpool-release dq=%d queued=%llu resets=%u other-pool=%u periodic-releases=%u periodic-bad=%u burst-flags=%u/%u/%u/%u\n",
+    const VkCommandPoolResetFlags *const f = resets.flags + REUSES;   // f[i]：第 i 段绘制之前那次重置
+    CHECK("segments within the keep budget reuse driver blocks; over budget releases once",
+          !f[0] && !f[1] && !f[2] && f[3] == VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT && !f[4]);
+    CHECK("keep budget is the sum over idle pools", f[5] == VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT && !f[6]);
+    printf("cmdpool-release dq=%d queued=%llu resets=%u other-pool=%u periodic-releases=%u periodic-bad=%u burst-flags=%u/%u/%u/%u/%u/%u/%u\n",
            dq_mode, (unsigned long long)records, resets.count, resets.other_pool, releases, periodic_bad,
-           resets.flags[64], resets.flags[65], resets.flags[66], resets.flags[67]);
+           f[0], f[1], f[2], f[3], f[4], f[5], f[6]);
     probe_failed_begin(&device, 1);
     probe_failed_begin(&device, 0);
     GPU(nvn_gpu_close(5000000000ull, &err));
