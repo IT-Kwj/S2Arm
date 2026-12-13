@@ -632,6 +632,7 @@ struct nvn_gpu_cmd_s {
     // 上一道全屏障之后录过「缓冲作目标」的传输：传输只在开头带屏障，绘制有渲染通道开头的外部依赖兜着，
     // 计算派发没有，所以派发前按它补一道（开段置 1：前置段 / 上一段的传输写，段末那道屏障只对主机可见）
     int xfer_dirty;
+    uint8_t gstore_cs_dirty;     // 上一道全屏障 / 计算定向屏障之后录过图形存储或变换反馈写：派发前补定向屏障
     uint32_t pd_begin;           // 开这个通道时还没对顶点阶段可见的写（只剩附件写 / 只写图像的传输时才留着，见 pd_pass_begin）：通道里遇到 pd_prefrag 的笔要先补屏障重开
     uint8_t pd_reopen_bar;       // pass_reopen 收通道之后、重开之前补一道到顶点阶段的屏障
     struct open_att_ent open_att[OPEN_ATT_MAX];
@@ -4991,6 +4992,7 @@ static void xfb_pause(struct nvn_gpu_cmd_s *c) {
         co[i] = bound ? c->xfb.ctr_off + 8u * (unsigned)i : XFB_SCRATCH_SINK + 8u * (unsigned)i;
     }
     vkCmdEndTransformFeedbackEXT(c->cb, 0, 4, ctr, co);
+    c->gstore_cs_dirty = 1;
     c->xfb_active = 0;
 }
 static void xfb_resume(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p) {
@@ -5059,6 +5061,7 @@ static void full_barrier(struct nvn_gpu_cmd_s *c) {
     pd_clear(c->cb);   // 此前的写对之后一切阶段（含顶点前各阶段）都可见了
     pd_frag_clear(c->cb);
     c->xfer_dirty = 0;
+    c->gstore_cs_dirty = 0;
     open_rd_clear(c);
     if (c->open_att_n) {
         c->open_att_n = 0;
@@ -10666,7 +10669,7 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
         DIAG_DRAW(vkCmdDraw(c->cb, a->count, inst, a->first, a->base_instance));
     }
     // 普通绘制的存储写也要发布给后续通道的顶点与间接读取。
-    if (dm != 1 && p->pd_store) { pd_note_cb(c->cb, NVK_PD_W_GSTORE); c->open_att_frag_dirty = 1; }
+    if (dm != 1 && p->pd_store) { pd_note_cb(c->cb, NVK_PD_W_GSTORE); c->gstore_cs_dirty = 1; c->open_att_frag_dirty = 1; }
     if (dm != 1 && (a->ind ? !a->cnt || a->max_draws : a->count)) {
         late_depth_draw(c, p);
         if (diag_on(NVN_DIAG_LONGFRAME))
@@ -10833,7 +10836,22 @@ void nvn_gpu_dispatch(nvn_gpu_cmd ch, nvn_gpu_pipe ph, uint32_t x, uint32_t y, u
     // 之前录过缓冲作目标的传输（核心的池镜像同步、缓冲写 / 填 / 拷贝、贴图→缓冲）：契约说之后的读看到新值（nvn_backend.h buf_write），
     // 传输自己只在开头带屏障，这里补一道再派发；连续派发之间不加（NVN 不保证无屏障的派发之间的顺序，游戏屏障另走 nvn_gpu_barrier）
     const uint8_t had_xfer_bar = (c->xfer_dirty && !g_test_no_xfer_bar) ? 1 : 0;
-    if (had_xfer_bar) full_barrier(c);
+    if (had_xfer_bar) {
+        full_barrier(c);
+    } else if (c->gstore_cs_dirty) {
+        // 通道外部依赖只覆盖附件写，不发布图形存储 / 变换反馈写；此前若有此类写，派发前补一道定向屏障。
+        VkPipelineStageFlags src_st = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+        VkAccessFlags src_acc = VK_ACCESS_SHADER_WRITE_BIT;
+        if (g.dev && g.dev->transform_feedback_enabled) {
+            src_st |= VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT;
+            src_acc |= VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT |
+                       VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT;
+        }
+        mem_barrier_raw(c, src_st, src_acc,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                        VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        c->gstore_cs_dirty = 0;
+    }
     if (c->open_att_n) open_att_flush(c, PO_STAT_FLUSH_OTHER);
     c->open_att_frag_dirty = 1;
     const int rec_ts = (c->tsq && c->ntsd < TS_DISP_MAX);
@@ -13532,6 +13550,7 @@ nvn_gpu_rc nvn_gpu_cmd_begin(const nvn_gpu_cmd_desc *d, nvn_gpu_cmd *out, nvn_gp
     c->open_att_n = 0; c->open_att_bloom = 0; c->open_att_frag_dirty = 1;   // frag_dirty：本段首个通道必补 dep[0]
     open_rd_clear(c);
     c->xfer_dirty = 1;   // 前置段 / 上一段的传输写：段末屏障只对主机可见，本段第一次派发前补一道
+    c->gstore_cs_dirty = 1;   // 前置段 / 上一段的图形存储与变换反馈写：保守置位，首派发或全屏障清零
     c->sticky = rc(NVN_GPU_OK);
     c->q_active = -1;
     c->feedback_on = nvn_plat_flag("nvk_fb_copy", 1) != 0; // 0 仅供回退诊断，不保证反馈采样正确
