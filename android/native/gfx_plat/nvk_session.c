@@ -139,10 +139,12 @@ int nvk_session_open(struct s2a_vk_device *dev, const char *cache_dir, char *why
     return 0;
 }
 
-// 会话保留到进程退出时，在 Stop 的剩余时限内等驱动缓存最终代际。
+// 会话保留到进程退出时，在 Stop 的剩余时限内等驱动缓存最终代际，并兜底落盘/汇总跨局贴图预上传清单。
+void rp_tex_pre_stop_flush(void) __attribute__((weak));
 void nvk_session_flush_pipe_cache(void) {
     extern void nvn_gpu_vk_pipe_cache_flush(uint64_t deadline);
     extern void nvn_gpu_vk_texsub_report_retained(void);
+    if (rp_tex_pre_stop_flush) rp_tex_pre_stop_flush();
     if (!nvk_session_ready()) return;
     nvn_gpu_vk_texsub_report_retained();
     nvn_gpu_vk_pipe_cache_flush(nvk_session_stop_deadline());
@@ -173,6 +175,7 @@ int nvk_session_close(void) {
         return 1;
     }
     dump_unimpl();
+    if (rp_tex_pre_stop_flush) rp_tex_pre_stop_flush();
     rp_present_set_surface(NULL, 0); g_surface = NULL;   // 还接着的面由 nvn_gpu_close 在在途段清空后收掉
     { uint64_t sh = 0, dp = 0; rp_present_stats(&sh, &dp); __android_log_print(ANDROID_LOG_INFO, TAG, "nvk session: presents shown=%llu dropped=%llu", (unsigned long long)sh, (unsigned long long)dp); }
     nvn_gpu_err err = {0};

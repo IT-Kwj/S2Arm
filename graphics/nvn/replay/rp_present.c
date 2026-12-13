@@ -386,10 +386,13 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
 static uint64_t present_impl(const tex_t *t, double period_s, const int crop[4], int *accepted) {
     static long n; RP_TC("s2a.frame", ++n); RP_TB("s2a:present"); uint64_t r = present_impl_(t, period_s, crop, accepted); RP_TE(); return r;
 }
+// 弱链接[replay]：rp_tex_pre_frame_end
+void rp_tex_pre_frame_end(void) __attribute__((weak));
 static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4], int *accepted) {   // period_s：交给回写暂存自动选择（nvn_gpu_land_auto_present）
     const int perf_diag = rp_perf_refresh();
     rp_pool_stats_frame();   // 池统计（开关 pool_stats；关着每帧只读一次开关，回放与池查找路径不动）
     rp_tm_frame_end();   // 一帧结束：刚结束的是采样帧就记一帧，再定下一帧要不要逐步计时（分时抽样，#1103）
+    if (rp_tex_pre_frame_end) rp_tex_pre_frame_end();
     pthread_mutex_lock(&g_pmu);
     uint64_t ticket = ++g_ticket; double zero = 0;
     __atomic_store(&g_shown[ticket % PT_RING], &zero, __ATOMIC_RELEASE);
