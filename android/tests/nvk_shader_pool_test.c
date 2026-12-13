@@ -84,7 +84,9 @@ static const char *probe_many_deps(void) {   // dep_extra=7 的依赖尾巴（�
     return b;
 }
 static int fixture_fact_wide = -1;    // 事实复用放宽开关（debug.s2a.nvk_fact_wide）：-1 = 取生产缺省（NVK_FACT_WIDE_DEFAULT），1 = 开，0 = 关
-static int fixture_libpack_prepare, fixture_libpack_prepare_off;
+static int fixture_libpack_prepare, fixture_libpack_prepare_off, fixture_prep_v2_off, fixture_prep_diag;
+static unsigned prep_diag_lines;
+static char prep_diag_line[2048];
 static unsigned fixture_compile_session = 4, fixture_compile_generation = 6;
 static int fixture_epoch_off, fixture_epoch_check;
 static int fixture_canon_off, fixture_canon_hitch, fixture_note_off, fixture_c1_repair;
@@ -125,6 +127,8 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_prog_epoch_reval") && fixture_epoch_off) return 0;
     if (!strcmp(name, "nvk_resolve_check") && fixture_epoch_check) return 1;
     if (!strcmp(name, "nvk_hitch_log") && fixture_epoch_check) return 1;
+    if (!strcmp(name, "nvk_lp_prep_v2") && fixture_prep_v2_off) return 0;
+    if (!strcmp(name, "nvk_lp_prep_diag")) return fixture_prep_diag;
     if (!strcmp(name, "nvk_libpack_prepared_reuse") && fixture_libpack_prepare_off) return 0;
     if (!strcmp(name, "nvk_libpack_ssbo_window") && fixture_ssbo_window >= 0) return fixture_ssbo_window;
     if (!strcmp(name, "no_libpack") && fixture_no_libpack) return 1;
@@ -146,6 +150,10 @@ static int link_map_lines; static char last_link_map[700];   // 配对接口表�
 static int lp_missing_lines, lp_open_lines, lp_unref_lines, lp_stale_lines;   // 出包预编库「不在」（黄）/「已打开」/计算对齐闸拒查 /「旧版」（黄）四种行各打了几次
 static char last_unref[256], last_unref_sum[256]; static int lp_unref_sums;   // 计算对齐闸拒查的「累计」汇总行（每 64 次一行）
 void nvn_plat_log(int level, const char *cls, const char *text) {
+    if (level == NVN_PLAT_LOG_INFO && !strcmp(cls, "shader") && !strncmp(text, "nvk_lp_prep ", 12)) {
+        prep_diag_lines++;
+        snprintf(prep_diag_line, sizeof prep_diag_line, "%s", text);
+    }
     if (level == NVN_PLAT_LOG_INFO && !strcmp(cls, "shader") && strstr(text, "配对接口表 ")) { link_map_lines++; snprintf(last_link_map, sizeof last_link_map, "%s", text); }
     if (!strcmp(cls, "shader") && strstr(text, "出包预编库不在：")) lp_missing_lines += level == NVN_PLAT_LOG_WARN ? 1 : 1000;   // 不是黄就记成大数（必红）
     if (level == NVN_PLAT_LOG_INFO && !strcmp(cls, "shader") && strstr(text, "出包预编库已打开：")) lp_open_lines++;
@@ -188,7 +196,7 @@ const prog_t *nvn_prog_snap_get(uint64_t serial, uint8_t keys[6][8], uint8_t *ok
 }
 static uint32_t fixture_ssbo_align;   // 设备 minStorageBufferOffsetAlignment（非窗口补件夹具要非对齐的存储缓冲基址，请求才带 hasUnalignedStorageBuffer）
 void nvn_gpu_caps_get(nvn_gpu_caps *out) { memset(out, 0, sizeof *out); out->min_ssbo_align = fixture_ssbo_align; out->caps = (fake_geometry_enabled ? NVN_GPU_CAP_GEOMETRY : 0) | (fake_depth_clip ? NVN_GPU_CAP_DEPTH_CLIP_CTL : 0) | (fake_tess_enabled ? NVN_GPU_CAP_TESSELLATION : 0); }
-static uint32_t sampled_fixture_format;
+static uint32_t sampled_fixture_format, sampled_fixture_target;
 static unsigned fixture_tex_reads;
 int rp_tex_snap_by_id(int id, tex_t *t, view_t *v, int *h) {
     fixture_tex_reads++;
@@ -196,6 +204,10 @@ int rp_tex_snap_by_id(int id, tex_t *t, view_t *v, int *h) {
     if (!separate_fixture || (id != 77 && id != 78 && id != 79 && !(separate_fixture == 2 && id == 0))) return 0;
     memset(t, 0, sizeof *t); memset(v, 0, sizeof *v); t->d.format = NVN_FORMAT_RGBA8; t->d.target = NVN_TEXTURE_TARGET_2D; t->d.depth = 1;
     if (sampled_fixture_format && id == 78) t->d.format = sampled_fixture_format;
+    if (sampled_fixture_target && id != 77) {
+        t->d.target = sampled_fixture_target;
+        t->d.depth = id == 78 ? 12 : 48;
+    }
     if (separate_fixture == 3) t->d.target = NVN_TEXTURE_TARGET_BUFFER;
     if (separate_fixture == 4) t->d.format = NVN_FORMAT_RGBA8_UI2F;   // 登记了，但 UI2F 不出编译事实
     if (separate_fixture == 5 && id != 77) { t->d.target = NVN_TEXTURE_TARGET_2D_ARRAY; t->d.depth = id == 78 ? 2 : 8; }   // 78 / 79：二维数组贴图，层数 2 / 8（事实里的 array_length）
@@ -2673,6 +2685,94 @@ static const char *prepare_shape;
 int lp_prepared_facts_test(void);
 int lp_prepared_test_equal(const struct rp_prog *seed, const struct rp_prog *clone);
 #endif
+#ifdef S2A_TEST_PREP
+static unsigned prep_source_acquires;
+static int prep_change_c1;
+
+int prep_test_source_acquire(const uint8_t key[8], struct s2a_source_entry_view *view) {
+    static uint8_t changed_c1[256];
+    prep_source_acquires++;
+    int found = s2a_source_acquire(key, view);
+    if (found && prep_change_c1 && !memcmp(key, gs_keys[0], 8) && view->c1_bytes == sizeof changed_c1 && view->c1) {
+        memcpy(changed_c1, view->c1, sizeof changed_c1);
+        changed_c1[255] ^= 0x03;
+        view->c1 = changed_c1;
+    }
+    return found;
+}
+#endif
+
+static unsigned prep_stat(const char *name) {
+    char key[64];
+    snprintf(key, sizeof key, " %s=", name);
+    const char *p = strstr(prep_diag_line, key);
+    return p ? (unsigned)strtoul(p + strlen(key), NULL, 10) : UINT32_MAX;
+}
+
+static void test_prepared_600(void) {
+    rp_shader_reset();
+    fixture_prep_diag = 1;
+    prep_diag_lines = 0;
+    CHECK(!nvk_shader_open(), "open session with prepared diagnostics");
+    rp_S.bser[2] = 0;
+    bind_pools(100);
+    separate_fixture = 1;
+    rp_S.tex[1][0] = 78;
+    fixture_ssbo_align = 16;
+    rp_S.ssbo[1][0].addr = 0x10000;
+    rp_S.ssbo[1][0].size = 64;
+    struct rp_shader_req q = {.prim=4, .rt_count=1, .rt_format={NVN_FORMAT_RGBA8}};
+    const struct rp_prog *first = NULL;
+    uint8_t identities[600][32];
+    int unique = 1;
+#ifdef S2A_TEST_PREP
+    prep_source_acquires = 0;
+#endif
+    shader_load_count = shader_release_count = compiler_calls = 0;
+    for (unsigned i = 0; i < 600; i++) {
+        const struct rp_prog *p = NULL;
+        rp_S.tex_pool_n = 100 + (int)i;   // Full identity differs, while the fixed layout and used texture facts stay the same.
+        rp_S.chmask.mask = i & 1 ? 7 : 15;
+        if (rp_shader_resolve(&q, &p) || !p || !p->lib_sourced) {
+            CHECK(0, "600 Float identities: resolve library identity %u", i);
+            break;
+        }
+        if (!i) first = p;
+        memcpy(identities[i], p->identity, sizeof identities[i]);
+        for (unsigned j = 0; j < i; j++)
+            unique &= memcmp(identities[j], p->identity, sizeof identities[j]) != 0;
+        CHECK(p->c1[0] && p->c1[0][0] == 0x31 &&
+              (fixture_prep_v2_off || p->c1[0] == first->c1[0]), "600 Float identities: keep effective C1 [%u]", i);
+    }
+    CHECK(unique, "all 600 requests have distinct full identities");
+    const unsigned loads = fixture_prep_v2_off ? 602 : 2;
+#ifdef S2A_TEST_PREP
+    // Each build snapshot needs VS/FS. The old alias path borrows both again before checking the empty table.
+    const unsigned acquires = fixture_prep_v2_off ? 2400 : 1200;
+    CHECK(prep_source_acquires == acquires,
+          "empty resident table source acquires: expected %u, got %u", acquires, prep_source_acquires);
+#endif
+    CHECK(shader_load_count == (int)loads, "600 Float identities: backend loads expected %u, got %d", loads, shader_load_count);
+    struct nvk_prog_rec warm = {.stage_mask=3, .lp_ok=2};
+    memset(warm.identity, 0xa7, sizeof warm.identity);
+    memcpy(warm.keys[0], gs_keys[0], 8); memcpy(warm.keys[1], gs_keys[1], 8);
+    CHECK(!nvk_prog_warm_build(&warm), "warm-gfx builds the same library through its original path");
+    nvk_shader_stop();
+    rp_shader_reset();
+    CHECK(prep_diag_lines == 1 && prep_stat("fg_admitted") == 600 &&
+          prep_stat("warm_gfx_admitted") == 1 && prep_stat("warm_gfx_parse") == 1 && prep_stat("warm_gfx_load") == 2 &&
+          prep_stat("fg_parse") == loads / 2 && prep_stat("fg_load") == loads &&
+          prep_stat("clone_hit") == 600 - loads / 2 && prep_stat("pub_ok") == 1 &&
+          shader_load_count == (int)loads + 2 && shader_release_count == shader_load_count && compiler_calls == 0,
+          "600 Float identities: one stop report, expected %u parses/%u loads, got %s (loads=%d releases=%d compile=%d)",
+          loads / 2, loads, prep_diag_line, shader_load_count, shader_release_count, compiler_calls);
+    printf("600 Float identities: parse=%u load=%u clone=%u warm_parse=%u warm_load=%u released=%d summaries=%u\n",
+           prep_stat("fg_parse"), prep_stat("fg_load"), prep_stat("clone_hit"),
+           prep_stat("warm_gfx_parse"), prep_stat("warm_gfx_load"), shader_release_count, prep_diag_lines);
+    fixture_prep_diag = 0;
+    CHECK(!nvk_shader_open(), "open a session with default diagnostic off");
+}
+
 static void test_prepared_fragment(const uint8_t alternate_vs[8]) {
     rp_shader_reset();
     rp_S.bser[2] = 0;
@@ -2680,7 +2780,24 @@ static void test_prepared_fragment(const uint8_t alternate_vs[8]) {
     separate_fixture = 1;
     fixture_ssbo_align = 16;
     fake_gs_result_mode = 1;
-    rp_S.tex[1][0] = 78;
+    const int scalar = !strcmp(prepare_shape, "scalar");
+    const int high = !strcmp(prepare_shape, "high");
+    const int separate = !strcmp(prepare_shape, "separate");
+    const int ubo = !strcmp(prepare_shape, "ubo");
+    const int ubo_pair = !strcmp(prepare_shape, "ubo-pair");
+    const int rejected_shape = !strcmp(prepare_shape, "array") || !strcmp(prepare_shape, "alias") || ubo_pair;
+    if (!strcmp(prepare_shape, "1d-array")) sampled_fixture_target = NVN_TEXTURE_TARGET_1D_ARRAY;
+    if (!strcmp(prepare_shape, "2d-array")) sampled_fixture_target = NVN_TEXTURE_TARGET_2D_ARRAY;
+    if (!strcmp(prepare_shape, "cube-array")) sampled_fixture_target = NVN_TEXTURE_TARGET_CUBEMAP_ARRAY;
+    rp_S.tex[1][0] = high || separate || ubo || ubo_pair ? 0 : 78;
+    if (high) rp_S.tex[1][39] = 78;
+    if (separate) bind_separate(1, 127, 1, 78);
+    if (ubo || ubo_pair) {
+        ubo_mem[92] = 78;
+        ubo_mem[1] = 0;
+        rp_S.ubo[1][0].addr = (uint64_t)(uintptr_t)ubo_mem;
+        rp_S.ubo[1][0].size = sizeof ubo_mem;
+    }
     rp_S.tex[1][7] = 77;
     rp_S.chmask.mask = 15;
     rp_S.ssbo[1][0].addr = 0x10000;
@@ -2688,22 +2805,30 @@ static void test_prepared_fragment(const uint8_t alternate_vs[8]) {
     struct rp_shader_req q = {.prim=4, .rt_count=1, .rt_format={NVN_FORMAT_RGBA8}};
     const struct rp_prog *first = NULL, *second = NULL, *p = NULL;
     shader_load_count = shader_release_count = compiler_calls = 0;
+    if (ubo_pair) {
+        CHECK(!rp_shader_resolve(&q, &first) && first && !first->lib_sourced && compiler_calls == 1 &&
+              nvn_unimpl_count("shader", "lib_sampled_numeric_unproven") == 1,
+              "unproven paired UBO handle follows the original live compile path");
+        goto done;
+    }
     CHECK(!rp_shader_resolve(&q, &first) && first && first->lib_sourced && shader_load_count == 2,
           "%s starts with a two-stage library program", prepare_shape);
     if (!first) goto done;
     rp_S.tex[1][7] = 79;
+    rp_S.chmask.mask = 7;   // Same Float output program, different write mask.
     CHECK(!rp_shader_resolve(&q, &second) && second && second->lib_sourced &&
           second != first && memcmp(second->identity, first->identity, 32),
           "%s unused slot changes only the full identity", prepare_shape);
     if (!second) goto done;
-    if (strcmp(prepare_shape, "scalar")) {
+    if (rejected_shape || fixture_prep_v2_off) {
         CHECK(shader_load_count == 4 && compiler_calls == 0,
               "%s uses the original build for every identity, loads=%d", prepare_shape, shader_load_count);
         goto done;
     }
     CHECK(shader_load_count == 2 && compiler_calls == 0 && first->c1[0] &&
           first->c1[0] == second->c1[0] && first->c1[0][0] == 0x31,
-          "scalar unused slot reuses stage load and the same immutable C1, loads=%d", shader_load_count);
+          "%s reuses stage load across Float masks and identities, loads=%d", prepare_shape, shader_load_count);
+    if (!scalar) goto done;
 #ifdef S2A_TEST_LP_PREPARED
     const uint32_t float_formats[] = {
         NVN_FORMAT_R8, NVN_FORMAT_RGBA8SN, NVN_FORMAT_RGBA16F, NVN_FORMAT_RGBA_DXT1,
@@ -2726,11 +2851,14 @@ static void test_prepared_fragment(const uint8_t alternate_vs[8]) {
     sampled_fixture_format = 0;
     bind_pools(100);
 #endif
+    rp_S.chmask.mask = 15;
     CHECK(rp_shader_lib_reject(first) && first->lib_bad && !second->lib_bad,
           "backend rejection affects only its exact identity");
+    rp_S.chmask.mask = 7;
     CHECK(!rp_shader_resolve(&q, &p) && p == second && p->lib_sourced && compiler_calls == 0,
           "other identity continues using its library program");
     rp_S.tex[1][7] = 77;
+    rp_S.chmask.mask = 15;
     CHECK(!rp_shader_resolve(&q, &p) && p && !p->lib_sourced && compiler_calls == 1,
           "the rejected identity returns through live compilation");
     rp_S.tex[1][7] = 79;
@@ -2753,9 +2881,18 @@ static void test_prepared_fragment(const uint8_t alternate_vs[8]) {
     // with the same used texture facts so we exercise the LibPack memo itself.
     bind_pools(104);
     rp_S.chmask.mask = 3;
-    CHECK(!rp_shader_resolve(&q, &p) && p && p->lib_sourced && shader_load_count == loads + 2,
-          "different actual output component writes build their own stages");
+    CHECK(!rp_shader_resolve(&q, &p) && p && p->lib_sourced && shader_load_count == loads,
+          "different Float output component writes reuse the same stages");
     rp_S.chmask.mask = 15;
+#ifdef S2A_TEST_PREP
+    loads = shader_load_count;
+    prep_change_c1 = 1;
+    bind_pools(105);
+    CHECK(!rp_shader_resolve(&q, &p) && p && p->lib_sourced && shader_load_count == loads + 2 &&
+          p->c1[0] && p->c1[0][255] == 0x32 && first->c1[0][255] == 0x31,
+          "same source SHA with different effective C1 tail builds its own stages");
+    prep_change_c1 = 0;
+#endif
     bind_pools(100);
     q.rt_format[0] = NVN_FORMAT_RGBA8UI;
     int calls = compiler_calls;
@@ -2794,6 +2931,8 @@ done:
           "%s releases each owned shader exactly once (%d/%d)", prepare_shape, shader_release_count, shader_load_count);
     fake_gs_result_mode = 0;
     separate_fixture = 0;
+    sampled_fixture_target = 0;
+    if (scalar) CHECK(prep_diag_lines == 1, "default diagnostic off emits no second summary");
 }
 
 static int gs_libpack_test(int diagnose_refusals, int numeric) {
@@ -2837,10 +2976,26 @@ static int gs_libpack_test(int diagnose_refusals, int numeric) {
     if (prepare_shape) {
         const char *extra = !strcmp(prepare_shape, "alias") ?
             ",{\"msl_name\":\"fp_alias\",\"kind\":\"tex\",\"reg\":0,\"arg_id\":1}" : "";
+        const char *tex = "{\"msl_name\":\"fp_t0\",\"kind\":\"tex\",\"reg\":0,\"arg_id\":0}";
+        char separate_tex[224];
+        if (!strcmp(prepare_shape, "high"))
+            tex = "{\"msl_name\":\"fp_t0\",\"kind\":\"tex\",\"reg\":39,\"arg_id\":0}";
+        if (!strcmp(prepare_shape, "separate")) {
+            const unsigned handle = 0x10000000u | ((0x568 / 4 + 2 * 3) << 14) | (90 + 2 * 127);
+            snprintf(separate_tex, sizeof separate_tex,
+               "{\"msl_name\":\"fp_t_tcb_%X\",\"kind\":\"tex\",\"reg\":255,\"arg_id\":0},"
+               "{\"msl_name\":\"fp_t_tcb_%XSmplr\",\"kind\":\"samp\",\"reg\":3,\"arg_id\":1}", handle, handle);
+            tex = separate_tex;
+        }
+        if (!strcmp(prepare_shape, "ubo"))
+            tex = "{\"msl_name\":\"fp_t_cb3_5C\",\"kind\":\"tex_ubo\",\"reg\":0,\"off\":368,\"arg_id\":0},"
+                  "{\"msl_name\":\"fp_t_cb3_5CSmplr\",\"kind\":\"samp_id\",\"reg\":3,\"arg_id\":1}";
+        if (!strcmp(prepare_shape, "ubo-pair"))
+            tex = "{\"msl_name\":\"fp_t_cb3_2000405C\",\"kind\":\"tex_ubo\",\"reg\":0,\"off\":368,\"arg_id\":0}";
+
         snprintf(jfs, sizeof jfs,
-            "{\"stage\":\"ps\",\"dm_ctl\":\"%s\",\"bindings\":["
-            "{\"msl_name\":\"fp_t0\",\"kind\":\"tex\",\"reg\":0,\"arg_id\":0}"
-            ",{\"msl_name\":\"fp_s0\",\"kind\":\"sbuf\",\"reg\":0,\"arg_id\":2,\"rw\":false}%s]}", hx[1], extra);
+            "{\"stage\":\"ps\",\"dm_ctl\":\"%s\",\"bindings\":[%s"
+            ",{\"msl_name\":\"fp_s0\",\"kind\":\"sbuf\",\"reg\":0,\"arg_id\":2,\"rw\":false}%s]}", hx[1], tex, extra);
     }
     if (numeric) snprintf(jfs, sizeof jfs,
         "{\"stage\":\"ps\",\"dm_ctl\":\"%s\",\"bindings\":["
@@ -2921,6 +3076,7 @@ static int gs_libpack_test(int diagnose_refusals, int numeric) {
     snprintf(external_profile, sizeof external_profile, "%s", prof_on);
     fake_gs_success = 1;
     if (prepare_shape) {
+        if (!strcmp(prepare_shape, "scalar")) test_prepared_600();
         test_prepared_fragment(alternate_vs);
         goto cleanup_gs;
     }
@@ -3677,6 +3833,7 @@ int main(int argc, char **argv) {
         fixture_libpack_prepare = 1;
         output_fixture_path = argv[2];
         prepare_shape = argv[3];
+        fixture_prep_v2_off = getenv("S2A_TEST_PREP_V2") && !strcmp(getenv("S2A_TEST_PREP_V2"), "0");
         return gs_libpack_test(0, 0);
     }
     if (argc == 2 && (!strcmp(argv[1], "--lp-prepared") || !strcmp(argv[1], "--lp-prepared-off"))) {

@@ -151,8 +151,8 @@ int main(void) {
 
     for (unsigned storage = 0; storage < 2; storage++) {
         init();
-        // 暖路径首次看见该管线时也必须检查其纹素视图。
-        graphics_pipe.texel_binds = 0;
+        // 含纹素缓冲的管线在构建期标记 texel_binds=1，暖路径不得跳过纹素视图检查。
+        graphics_pipe.texel_binds = 1;
         fs[1].cls = storage ? NVN_GPU_RES_IMAGE_TBUF : NVN_GPU_RES_TBUF;
         graphics_pipe.stage_reflection[NVN_GPU_SH_FS] = texel_ref;
         texel_ref[1].texel_format = VK_FORMAT_R32_SINT;

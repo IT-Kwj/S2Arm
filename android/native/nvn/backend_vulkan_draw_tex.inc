@@ -22,11 +22,16 @@ static struct {
 } g_dtx;
 static pthread_mutex_t g_dtx_mu = PTHREAD_MUTEX_INITIALIZER;
 
-static void dtx_cmd_free(struct nvn_gpu_cmd_s *c) {
+static void dtx_cmd_free(struct nvn_gpu_cmd_s *c, int raw_retire) {
     while (c->dtx_pipes) {
         struct dtx_pipe_temp *p = c->dtx_pipes; c->dtx_pipes = p->next;
-        vkDestroyPipeline(g.d, p->pipe, NULL);
-        vkDestroyRenderPass(g.d, p->pass, NULL);
+        if (raw_retire) {
+            dq_raw_destroy_pipeline(g.d, p->pipe, NULL);
+            dq_raw_destroy_render_pass(g.d, p->pass, NULL);
+        } else {
+            vkDestroyPipeline(g.d, p->pipe, NULL);
+            vkDestroyRenderPass(g.d, p->pass, NULL);
+        }
         free(p);
     }
 }
@@ -213,7 +218,7 @@ void nvn_gpu_draw_tex(nvn_gpu_cmd ch, const nvn_gpu_draw_tex_desc *d) {
     vkCmdSetBlendConstants(c->cb, d->blend_color);
     vkCmdPushConstants(c->cb, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 16, d->uv);
     vkCmdDraw(c->cb, 4, 1, 0, 0);
-    c->desc_layout = VK_NULL_HANDLE; c->desc_dirty = 0xfu;   // 改绑了描述符组：下一笔全部重建（同 clear_rect）
+    cmd_desc_invalidate(c, 3);   // 改绑了描述符组：下一笔全部重建（同 clear_rect）
 }
 
 static nvn_gpu_rc dtx_blit_sampler(int linear, nvn_gpu_samp *out, nvn_gpu_err *err) {

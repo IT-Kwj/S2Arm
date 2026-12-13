@@ -9769,6 +9769,44 @@ static NSString *pso_user_path(void) {
 }
 static FILE *g_pso_user; static int g_pso_user_checked;
 static NSMutableSet<NSString *> *g_pso_user_seen;
+#define FFREC_FRAMES 1800   // 开局标记记录窗口（帧）；放行用的 N 在读清单时按 DM_PSO_MARK_FRAMES 取（warm_parse）
+// 清单按整行判重。开局标记的长键反复出现，只有末尾的帧号不同。
+// 完整键按原样查表，窗口内不同的帧号分别占一位。与 g_pso_user_seen 同寿命，
+// dispatch_once 装入已有清单后，仅提交线程登记新行。
+enum { PSO_MARK_HEX = 2 * sizeof(pso_skey) };
+typedef struct { uint64_t bits[1 + FFREC_FRAMES / 64]; } pso_frame_bits;
+static nvn_hmap g_pso_marks = {.klen = PSO_MARK_HEX};
+static NSMutableData *g_pso_frame_bits;
+static int pso_note_frame(const char *hex, unsigned frame) {
+    uintptr_t slot = (uintptr_t)nvn_hm_get(&g_pso_marks, hex);
+    if (!slot) {
+        slot = g_pso_marks.n + 1;
+        if (!g_pso_frame_bits) g_pso_frame_bits = [NSMutableData data];
+        [g_pso_frame_bits increaseLengthBy:sizeof(pso_frame_bits)];
+        nvn_hm_put(&g_pso_marks, hex, (void *)slot);
+    }
+    pso_frame_bits *marks = g_pso_frame_bits.mutableBytes;
+    uint64_t *word = &marks[slot - 1].bits[frame >> 6];
+    uint64_t bit = UINT64_C(1) << (frame & 63);
+    int fresh = !(*word & bit);
+    *word |= bit;
+    return fresh;
+}
+// 只给本机能写出的标准十进制帧号建位图。前导零、扩展字段和窗口外的帧号仍按整行比较。
+static int pso_remember_line(NSMutableSet<NSString *> *seen, const char *line, size_t n) {
+    if (n >= PSO_MARK_HEX + 4 && n <= PSO_MARK_HEX + 7 && line[0] == 'F' && line[1] == '\t' && line[PSO_MARK_HEX + 2] == '\t') {
+        const char *p = line + PSO_MARK_HEX + 3;
+        if (*p != '0' || p + 1 == line + n) {
+            unsigned frame = 0;
+            while (p < line + n && *p >= '0' && *p <= '9') frame = frame * 10 + (*p++ - '0');
+            if (p == line + n && frame <= FFREC_FRAMES) return pso_note_frame(line + 2, frame);
+        }
+    }
+    NSString *s = [[NSString alloc] initWithBytes:line length:n encoding:NSUTF8StringEncoding];
+    if (!s || [seen containsObject:s]) return 0;
+    [seen addObject:s];
+    return 1;
+}
 static FILE *pso_user_file(void) {
     if (g_pso_user_checked) return g_pso_user;
     g_pso_user_checked = 1;
@@ -9785,8 +9823,19 @@ static void pso_user_seen_load(void) {
         NSMutableSet<NSString *> *seen = [NSMutableSet set];
         NSString *seed = g_shmap_path ? [g_shmap_path.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_manifest.tsv"] : nil;
         NSMutableArray<NSString *> *paths = [NSMutableArray array]; if (seed) [paths addObject:seed]; NSString *user = pso_user_path(); if (user) [paths addObject:user];
-        for (NSString *path in paths) { NSString *txt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
-            for (NSString *old in [txt componentsSeparatedByString:@"\n"]) if (old.length && ![old hasPrefix:@"#"]) [seen addObject:old]; }
+        for (NSString *path in paths) {
+            __attribute__((objc_precise_lifetime)) NSString *txt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+            // 逐行借用原文，避免为清单中的每条 F 行各造一个长字符串。
+            const char *cursor = txt.UTF8String;
+            size_t left = [txt lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+            while (cursor && left) {
+                const char *end = memchr(cursor, '\n', left);
+                size_t n = end ? (size_t)(end - cursor) : left;
+                if (n && *cursor != '#') pso_remember_line(seen, cursor, n);
+                size_t step = n + (end != NULL);
+                cursor += step; left -= step;
+            }
+        }
         g_pso_user_seen = seen; } });
 }
 static void pso_user_record(const char *fmt, ...) {
@@ -9794,9 +9843,10 @@ static void pso_user_record(const char *fmt, ...) {
     if (!f) return;
     char line[8192]; va_list ap; va_start(ap, fmt); vsnprintf(line, sizeof line, fmt, ap); va_end(ap);
     pso_user_seen_load();
-    size_t ll = strlen(line); NSString *s = [[NSString alloc] initWithBytes:line length:ll && line[ll - 1] == '\n' ? ll - 1 : ll encoding:NSUTF8StringEncoding];   // Compared with the manifest file line by line (without the newline)
-    if (!s || [g_pso_user_seen containsObject:s]) return;
-    [g_pso_user_seen addObject:s]; fputs(line, f); fflush(f);
+    size_t ll = strlen(line);
+    if (!pso_remember_line(g_pso_user_seen, line, ll && line[ll - 1] == '\n' ? ll - 1 : ll)) return;
+    fputs(line, f);
+    fflush(f);
 }
 #include "pso_archive.h"   // S2Arm: per-pipeline binary archive (after MacNativeGames, MIT)
 // Archive keys: a render pipeline by its pso_skey, as pso_user.tsv records it; nil (not archived) for a specialized fragment (readable-tile merge) or a diagnostic override
@@ -10750,6 +10800,7 @@ void nvn_be_prog_release(prog_t *p) { if (p->serial) serial_del(p->serial); }
 // At registration the whole texture object is snapshotted (NVN semantics: the descriptor has been written into the pool); view: the MTLTexture for that ID (a view or the base texture, held via CFBridgingRetain) and the serial-table / guest-write generations at the time it was obtained
 typedef struct { tex_t t; int ok; view_t v; int has_v; void *view; uint64_t view_id, view_rid, view_ser, view_dirty, view_ep; int view_pkg;   // view_pkg: CPU-written (packaged); only those depend on guest writes (view_dirty)
                  uint32_t view_pf; uint8_t view_tt;                         // view's pixel format / texture type, read once when it is set (the P1-20 probe compares them per binding without a message send)
+                 uint8_t was_seen;                                         // recently read before re-registration (keeps priority on immediate reload)
                  uint8_t view_tbu;                                          // view is a texture buffer at a pool offset off the linear-texture alignment (the only kind tba_copy copies), read once when it is set
                  void *alt, *alt_of; uint64_t alt_rid; uint8_t alt_type;   // alt: compatible view used when the shader's declared type differs from view (tex_fit), alt_of = the view it was built from
                  void *t3, *t3_of; uint64_t t3_rid, t3_made;                 // t3: a 3D texture of its own holding a copy, for 3D slots holding this 2D texture (tex3d_prepare, #674); t3_of = the view copied, t3_made = frame of the copy + 1.
@@ -10757,27 +10808,75 @@ typedef struct { tex_t t; int ok; view_t v; int has_v; void *view; uint64_t view
                  //   with a copy that ended the render pass, about 1,800 times a frame on a map page (a 4x4 placeholder; 6,000 render passes a frame, 1–5 s a frame)
                  void *ar, *ar_of; uint64_t ar_rid;                         // ar: the alpha-from-red view for the profile's alpha_from_red shaders (tex_alpha_red), ar_of = the view it was built from
                  void *im, *im_of; uint64_t im_rid; uint8_t im_buf;                         // im: the view an image slot reads in the shader's pixel class (img_fit), im_of = the view it was built from; im_buf: im is a texture-buffer view (made over the pool buffer, res_add'ed), set where im is made
-                 uint8_t tt1, gone, was_seen;   // tt1: Metal texture type + 1 a pool walk found here (0 = not looked; pool_gpu skips the ID in tables of another type); gone: its memory pool was finalized (treg_drop_pool_views), until registered again; was_seen: recently read by a shader before re-registration (keeps priority on immediate reload)
-                 int ser_next, ser_prev;
-                 uint64_t used; } treg_t;   // used: g_fence + 1 when a binding last resolved this ID (tex_fast / tex_fast_rid / tex_by_id_ptr); tex_idle_reclaim lets go of the textures idle longest   // the other IDs registered with the same texture serial (g_treg_ser), as ID + 1, 0 = none
+                 uint8_t tt1, gone, cached;   // tt1: Metal texture type + 1 a pool walk found here (0 = not looked; pool_gpu skips the ID in tables of another type); gone: its memory pool was finalized (treg_drop_pool_views), until registered again; cached: may hold a view (the suffix of the serial chain)
+                 int ser_next, ser_prev;   // ID + 1 links. The head stores the negated tail link in ser_prev.
+                 uint64_t used; } treg_t;   // used: g_fence + 1 when a binding last resolved this ID (tex_fast / tex_fast_rid / tex_by_id_ptr); tex_idle_reclaim lets go of the textures idle longest
 static treg_t *g_treg; static int g_ntreg;
 // Texture serial → the IDs registered with it (ok): the first ID + 1 here, the rest chained through ser_next / ser_prev. Exactly the IDs with ok set (linked where ok and t change:
 //   nvn_be_reg_tex, nvn_be_unreg_tex_range). A finalized texture's IDs are found by its serial (treg_sweep_gone, alias_dead_views): those passes walked the whole registry, about
 //   33,000 IDs in Ocarina of Time, at every submission where a texture had been finalized (11-07 E1 on device: 11% of its submit CPU, 39% of Donkey Kong's). Under g_rmu
 static nvn_hmap g_treg_ser = {.klen = 8};
 static uint64_t g_treg_ser_walk;   // IDs looked at by serial (treg_sweep_gone, alias_dead_views): the work grows with the finalized textures' IDs, not with the registry (t_nvn_treg_sweep)
+// Under g_rmu keep the IDs that may own cached views at the end of each serial chain.
+// The head stores -(tail ID + 1) in its unused prev link. Forward walks still see every
+// registration in the chain. A sweep starts at the tail and stops at the first untouched ID.
+// Dropping a view in other walks can leave an empty candidate until the next sweep or
+// re-registration. Clearing its flag in the middle would hide earlier owners from the sweep.
 static void treg_ser_link(int id_) {
-    treg_t *r = &g_treg[id_]; uint64_t s = r->t.serial; int h = (int)(uintptr_t)nvn_hm_get(&g_treg_ser, &s);
-    r->ser_prev = 0; r->ser_next = h; if (h) g_treg[h - 1].ser_prev = id_ + 1;
-    nvn_hm_put(&g_treg_ser, &s, (void *)(uintptr_t)(id_ + 1));
+    treg_t *r = &g_treg[id_];
+    int link = id_ + 1;
+    int h = (int)(uintptr_t)nvn_hm_put(&g_treg_ser, &r->t.serial, (void *)(uintptr_t)link);
+    r->ser_prev = h ? g_treg[h - 1].ser_prev : -link;
+    r->ser_next = h;
+    if (h) g_treg[h - 1].ser_prev = link;
 }
 static void treg_ser_unlink(int id_) {
-    treg_t *r = &g_treg[id_]; uint64_t s = r->t.serial;
-    if (r->ser_next) g_treg[r->ser_next - 1].ser_prev = r->ser_prev;
-    if (r->ser_prev) g_treg[r->ser_prev - 1].ser_next = r->ser_next;
-    else if (r->ser_next) nvn_hm_put(&g_treg_ser, &s, (void *)(uintptr_t)r->ser_next);
-    else nvn_hm_del(&g_treg_ser, &s);
+    treg_t *r = &g_treg[id_];
+    int prev = r->ser_prev, next = r->ser_next;
+    if (next) g_treg[next - 1].ser_prev = prev;
+    if (prev < 0) {
+        if (next) nvn_hm_put(&g_treg_ser, &r->t.serial, (void *)(uintptr_t)next);
+        else nvn_hm_del(&g_treg_ser, &r->t.serial);
+    } else {
+        g_treg[prev - 1].ser_next = next;
+        if (!next) {
+            int h = (int)(uintptr_t)nvn_hm_get(&g_treg_ser, &r->t.serial);
+            g_treg[h - 1].ser_prev = -prev;
+        }
+    }
     r->ser_next = r->ser_prev = 0;
+    r->cached = 0;
+}
+// Read once under g_rmu. DM_NVN_TREG_CACHED_IDS=0 keeps the full walk for same-build comparisons.
+static int treg_cache_on(void) {
+    static int enabled = -1;
+    if (enabled < 0) { const char *v = getenv("DM_NVN_TREG_CACHED_IDS"); enabled = !(v && !strcmp(v, "0")); }
+    return enabled;
+}
+static void treg_note_cached(treg_t *r) {
+    if (!r->ok || r->cached || !treg_cache_on()) return;
+    r->cached = 1;
+    int next = r->ser_next;
+    if (!next || g_treg[next - 1].cached) return;   // already at the suffix boundary
+    int link = (int)(r - g_treg) + 1, prev = r->ser_prev, tail;
+    if (prev < 0) {
+        tail = -prev;
+        nvn_hm_put(&g_treg_ser, &r->t.serial, (void *)(uintptr_t)next);
+        g_treg[next - 1].ser_prev = -link;
+    } else {
+        int h = (int)(uintptr_t)nvn_hm_get(&g_treg_ser, &r->t.serial);
+        tail = -g_treg[h - 1].ser_prev;
+        g_treg[h - 1].ser_prev = -link;
+        g_treg[prev - 1].ser_next = next;
+        g_treg[next - 1].ser_prev = prev;
+    }
+    g_treg[tail - 1].ser_next = link;
+    r->ser_prev = tail;
+    r->ser_next = 0;
+}
+static void *treg_retain_view(treg_t *r, id view) {
+    if (view) treg_note_cached(r);
+    return (void *)CFBridgingRetain(view);
 }
 static int serial_pool_named(uint64_t ser) {   // g_rmu held: a live registration (storage not finalized, gone = 0) names this serial
     for (int h = (int)(uintptr_t)nvn_hm_get(&g_treg_ser, &ser); h; h = g_treg[h - 1].ser_next) if (!g_treg[h - 1].gone) return 1;
@@ -10872,15 +10971,29 @@ void mtl_vc_drop(uint64_t ser) {
     if (g_gone_n < g_gone_cap) g_gone[g_gone_n++] = ser;
     rmu_unlock();
 }
-// At the start of a submission: drop the views of IDs whose texture was finalized since the last sweep (the IDs registered with each finalized serial, g_treg_ser). An ID still
-// used afterwards rebuilds its view on the slow path, as after its pool is finalized
+// At the start of a submission drop cached views of finalized textures. An ID used again
+// rebuilds its views on the slow path, as after its pool is finalized.
 void treg_sweep_gone(void) {
     rmu_lock();
-    for (uint32_t k = 0; k < g_gone_n; k++)
-        for (int h = (int)(uintptr_t)nvn_hm_get(&g_treg_ser, &g_gone[k]); h; h = g_treg[h - 1].ser_next) {
-            treg_t *r = &g_treg[h - 1]; g_treg_ser_walk++;
-            if (r->view || r->alt || r->t3 || r->ar || r->im) treg_drop_views(r);
+    int indexed = treg_cache_on();
+    for (uint32_t k = 0; k < g_gone_n; k++) {
+        int h = (int)(uintptr_t)nvn_hm_get(&g_treg_ser, &g_gone[k]);
+        if (!h) continue;
+        if (!indexed || g_treg[h - 1].cached) {
+            // A marked head means the whole list has been touched. Use the forward walk.
+            for (; h; h = g_treg[h - 1].ser_next) {
+                treg_t *r = &g_treg[h - 1]; g_treg_ser_walk++;
+                if (indexed) r->cached = 0;
+                if (r->view || r->alt || r->t3 || r->ar || r->im) treg_drop_views(r);
+            }
+        } else {
+            for (h = -g_treg[h - 1].ser_prev; h > 0 && g_treg[h - 1].cached; h = g_treg[h - 1].ser_prev) {
+                treg_t *r = &g_treg[h - 1]; g_treg_ser_walk++;
+                r->cached = 0;
+                treg_drop_views(r);
+            }
         }
+    }
     g_gone_n = 0;
     rmu_unlock();
 }
@@ -11263,9 +11376,11 @@ void nvn_be_reg_tex(int tid, const tex_t *t, const view_t *v) {
     uint64_t olds = 0;   // the serial this ID named before, if it changes: maybe its last registration (pool_held_check, below)
     if (same_tbuf) {
         olds = rr->t.serial;   // same buffer view under a new serial: the old serial may have lost its last registration as well
+        int cached = rr->cached;
         treg_ser_unlink(id_);
         rr->t = *t;
         treg_ser_link(id_);
+        if (cached) treg_note_cached(rr);   // the view follows the buffer to its new serial
         rr->used = g_fence + 1;
         if (id_ < (1 << 20)) atomic_store_explicit(&g_tser[id_], t->serial, memory_order_release);
         ptba_rebind_serial(id_, t->serial);
@@ -11476,7 +11591,7 @@ static void *tex_by_id_ptr(int tid) {   // Caller holds g_rmu
             else vc_put(rp->t.serial, rp->t.pool, &k, v);
         }
     }
-    rp->view = (void *)CFBridgingRetain(v); rp->view_rid = v.gpuResourceID._impl; rp->view_pf = (uint32_t)v.pixelFormat; rp->view_tt = (uint8_t)v.textureType; rp->view_ser = sg;
+    rp->view = treg_retain_view(rp, v); rp->view_rid = v.gpuResourceID._impl; rp->view_pf = (uint32_t)v.pixelFormat; rp->view_tt = (uint8_t)v.textureType; rp->view_ser = sg;
     rp->view_tbu = v.textureType == MTLTextureTypeTextureBuffer && v.buffer && (v.bufferOffset % linear_align((uint32_t)v.pixelFormat)) != 0; rp->view_dirty = dg; rp->view_ep = g_pkg_epoch;
     return (__bridge void *)v;
 }
@@ -11526,7 +11641,7 @@ static id<MTLTexture> tex_fit(int tid, id<MTLTexture> t, MTLTextureType want, in
     NSUInteger l0 = t.parentTexture ? t.parentRelativeLevel : 0, s0 = t.parentTexture ? t.parentRelativeSlice : 0;
     id<MTLTexture> v = mtl_view_sw(base, t.pixelFormat, want, NSMakeRange(l0, t.mipmapLevelCount), NSMakeRange(s0, ns), t.swizzle);
     if (!v) { RED_ONCE(77, "cannot create a type-compatible texture view: %lu → %lu (texture ID %d)", (unsigned long)have, (unsigned long)want, tid); return nil; }
-    r->alt = (void *)CFBridgingRetain(v); r->alt_of = (__bridge void *)t; r->alt_type = (uint8_t)want; r->alt_rid = v.gpuResourceID._impl;
+    r->alt = treg_retain_view(r, v); r->alt_of = (__bridge void *)t; r->alt_type = (uint8_t)want; r->alt_rid = v.gpuResourceID._impl;
     *rid = r->alt_rid; return v;
 }
 // tex_fit for an element of a handle array (TEXD, TEXU arrays): every element is declared as the type of the one the shader picks, and the others hold whatever the slots or handles do.
@@ -11601,7 +11716,7 @@ static id<MTLTexture> tex_alpha_red(int tid, id<MTLTexture> t, uint64_t *rid) {
                                    MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleZero, MTLTextureSwizzleZero, MTLTextureSwizzleRed));
     if (!v) { RED_ONCE(82, "cannot create the alpha-from-red view (texture ID %d format %lu)", tid, (unsigned long)pf); return nil; }
     { static int once; if (!once++) MLOG("single-channel texture alpha from red: first case texture ID %d %lux%lu", tid, (unsigned long)t.width, (unsigned long)t.height); }
-    r->ar = (void *)CFBridgingRetain(v); r->ar_of = (__bridge void *)t; r->ar_rid = v.gpuResourceID._impl;
+    r->ar = treg_retain_view(r, v); r->ar_of = (__bridge void *)t; r->ar_rid = v.gpuResourceID._impl;
     *rid = r->ar_rid; return v;
 }
 // Pixel class of a Metal format as a shader's texture type sees it (NVN_DPF_*): the Uint / Sint formats, everything else reads as float
@@ -11690,7 +11805,7 @@ static id<MTLTexture> img_fit(int tid, id<MTLTexture> t, int dpf, uint64_t *rid)
     }
     if (!v) { RED_ONCE(107, "cannot create the image view of class %s (texture ID %d, Metal format %lu)", dpf == NVN_DPF_FLOAT ? "float" : u ? "uint" : "int", tid, (unsigned long)t.pixelFormat); return nil; }
     { static int once; if (cls && !once++) MLOG("image read in another class than its texture: first case texture ID %d Metal format %lu → %lu", tid, (unsigned long)t.pixelFormat, (unsigned long)pf); }
-    r->im = (void *)CFBridgingRetain(v); r->im_of = (__bridge void *)t; r->im_rid = v.gpuResourceID._impl; r->im_buf = (uint8_t)is_tbuf;
+    r->im = treg_retain_view(r, v); r->im_of = (__bridge void *)t; r->im_rid = v.gpuResourceID._impl; r->im_buf = (uint8_t)is_tbuf;
     *rid = r->im_rid; return v;
 }
 // A 32-bit integer texture in a texture slot the shader declares float (upstream (MIT) f08387336): a shader with no type answer declares float, as only the host knows the texture's format, and
@@ -11719,7 +11834,7 @@ static id<MTLTexture> tex_float_fit(int tid, id<MTLTexture> t, uint64_t *rid) {
     }
     if (!v) { RED_ONCE(103, "cannot create the float view of an integer texture (texture ID %d, Metal format %lu)", tid, (unsigned long)t.pixelFormat); return nil; }
     { static int once; if (!once++) MLOG("integer texture sampled as float: first case texture ID %d Metal format %lu read through format %lu", tid, (unsigned long)t.pixelFormat, (unsigned long)pf); }
-    r->im = (void *)CFBridgingRetain(v); r->im_of = (__bridge void *)t; r->im_rid = v.gpuResourceID._impl; r->im_buf = (uint8_t)is_tbuf;
+    r->im = treg_retain_view(r, v); r->im_of = (__bridge void *)t; r->im_rid = v.gpuResourceID._impl; r->im_buf = (uint8_t)is_tbuf;
     *rid = r->im_rid; return v;
 }
 // Only bindings with actual native atomic calls lose texture compression. Do
@@ -14346,15 +14461,28 @@ static int fu_list_class(const pso_key *k, NvShader *vs, NvShader *fs) {
 //   跟 R 行走同一条路进种子：真机局 / Mac 局 / 手机出包收 pso_user.tsv → run_knowledge.py → pso_seed.py 写进随包 pso_manifest.tsv，
 //   所以玩家出完包的第一次开局就有标记。开局读清单时 warm_parse 收 F 行（同 R 行的规整），带标记的行排到最前，首帧前只等它们全部领走
 //   （WARM_WHY_MARK），其余照旧转后台；在编的那几条同 TAIL：游戏真用到时首遇按同键等那一条（不重编）。没有 F 行 / 一条都对不上：同原先
-#define FFREC_FRAMES 1800   // 开局标记记录窗口（帧）；放行用的 N 在读清单时按 DM_PSO_MARK_FRAMES 取（warm_parse）
 static NSMutableDictionary<NSData *, NSNumber *> *g_ffrec;   // 记录窗口里用到的键 → 第一次用到的帧号（只在提交线程读写）
 static long g_warm_mk;   // 本局清单最前面带首帧标记的行数（0 = 没有标记）
 static void ffrec_commit(void) { @autoreleasepool {   // 提交线程：F 行写进 pso_user.tsv（按帧号先后），打一行「头 X 帧要几条」曲线
     NSDictionary<NSData *, NSNumber *> *keys = g_ffrec; g_ffrec = nil;
     if (!keys.count) return;
     long listed = 0; os_unfair_lock_lock(&g_wu_lock); NSDictionary *rows = g_wu_rows; os_unfair_lock_unlock(&g_wu_lock); for (NSData *d in keys) listed += rows[d] != nil;
-    for (NSData *d in [keys keysSortedByValueUsingSelector:@selector(compare:)]) {
-        char hx[sizeof(pso_skey) * 2 + 1]; pso_skey_hex(d.bytes, hx); pso_user_record("F\t%s\t%llu\n", hx, keys[d].unsignedLongLongValue); }
+    FILE *file = pso_user_file();
+    if (file) {
+        pso_user_seen_load();
+        int wrote = 0;
+        for (NSData *d in [keys keysSortedByValueUsingSelector:@selector(compare:)]) {
+            enum { prefix = 2 + PSO_MARK_HEX };
+            char line[prefix + sizeof("\t18446744073709551615\n")] = "F\t";
+            pso_skey_hex(d.bytes, line + 2);
+            int n = snprintf(line + prefix, sizeof line - prefix, "\t%llu\n", keys[d].unsignedLongLongValue);
+            if (n < 2 || (size_t)n >= sizeof line - prefix) MDIE("invalid pipeline first-use frame length: %d", n);
+            if (!pso_remember_line(g_pso_user_seen, line, prefix + (size_t)n - 1)) continue;
+            fputs(line, file);
+            wrote = 1;
+        }
+        if (wrote) fflush(file);
+    }
     static const unsigned long long at[] = {30, 60, 120, 300, 600, 900, 1200, FFREC_FRAMES}; char cv[256]; int o = 0;
     for (size_t i = 0; i < sizeof at / sizeof *at; i++) { long n = 0; for (NSNumber *f in keys.allValues) n += f.unsignedLongLongValue <= at[i];
         o += snprintf(cv + o, sizeof cv - o, "%s<=%llu: %ld", i ? ", " : "", at[i], n); }
@@ -19852,7 +19980,7 @@ static void tex3d_prepare(NvProg *pr) {
                                       (unsigned long)t.width, (unsigned long)t.height, depth, depth == 1 ? "" : "s", (unsigned long)t.pixelFormat, fs->key, b->reg, (unsigned long long)g_t3b_made); }
         rmu_lock();
         int keep = 0; if (tid < g_ntreg && g_treg[tid].ok) { void *tv = NULL; tex_fast_rid(tid, &tv); treg_t *r = &g_treg[tid];
-            if (tv == (__bridge void *)t) { if (r->t3 != (__bridge void *)have) { treg_drop_t3(r); r->t3 = (void *)CFBridgingRetain(have); r->t3_of = (__bridge void *)t; r->t3_rid = have.gpuResourceID._impl; }
+            if (tv == (__bridge void *)t) { if (r->t3 != (__bridge void *)have) { treg_drop_t3(r); r->t3 = treg_retain_view(r, have); r->t3_of = (__bridge void *)t; r->t3_rid = have.gpuResourceID._impl; }
                 r->t3_made = frame + 1; keep = 1; } }
         rmu_unlock();
         if (!keep) { defer_obj_release(have); continue; }   // the ID was registered again meanwhile: the next draw looks again

@@ -207,7 +207,7 @@ static void desw_batch_flush(struct nvn_gpu_cmd_s *c) {
         .buffer = out_buf->buffer, .offset = out_base, .size = total_out,
     };
     vkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &c2x, 0, NULL);
-    es_reset(c); c->desc_layout = VK_NULL_HANDLE; c->desc_dirty = 0xfu;
+    es_reset(c); cmd_desc_invalidate(c, 3);
     if (used_scratch) c->desw_scratch_used = 1;
     __atomic_add_fetch(&g_desw_stat[2], 1, __ATOMIC_RELAXED);
 
@@ -428,7 +428,7 @@ nvn_gpu_rc nvn_gpu_tex_upload_blocklinear(nvn_gpu_cmd ch, nvn_gpu_tex th, uint32
     barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
     barrier.buffer = output.buf->buffer; barrier.offset = output.off; barrier.size = padded;
     vkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &barrier, 0, NULL);
-    es_reset(c); c->desc_layout = VK_NULL_HANDLE; c->desc_dirty = 0xfu;
+    es_reset(c); cmd_desc_invalidate(c, 3);
     if (t->bc_decoded) {
         // 两处传输直接读本段 GPU 写出的紧排块，共用已有的压缩回读与解码路径。
         bc_record_slice(c, t, output.buf->buffer, output.off, rows, row,

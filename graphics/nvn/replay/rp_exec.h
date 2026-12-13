@@ -248,6 +248,12 @@ void rp_tm_reset(void);        // 会话重开：重读开关（rp_draw_reset �
 void rp_exec_dump_ops(char *b, size_t n);   // 逐命令类型耗时前几名（开关 nvk_exec_tm；窗口末尾取一次即清零）
 void rp_lrw_note(uint64_t addr, uint64_t len);   // 回写读时等（开关 nvk_lwb_readwait，缺省关）：线性回写已编进这次提交时调（提交线程，rp_res.c）
 void rp_lrw_present(void);   // 回写读时等：上屏之后调，每 600 帧一行读数（开关关时直接返回）
+#ifdef S2A_TEST_LRW
+uint64_t rp_test_lrw_wait_n(void);   // 放行前因线性回写落地等的次数（不保护的那几类）
+uint64_t rp_test_fx_wait_n(void);    // 放行前因事件 / 计数器 / 遮挡 / 显卡写缓冲等的次数
+uint64_t rp_test_fx_ring_ovf_n(void);// 环溢出保守等的次数
+int rp_test_efx_ring(void);          // 副作用环容量（用例据此造溢出）
+#endif
 void rp_sync_lag_present(void);   // 上屏之后调：给「每帧只放行一次同步等待」补一次额度（开关 nvk_sync_lag=3）
 void rp_bind_tm_take(uint64_t *tot, uint64_t *backend, uint64_t *n);   // 绑定重建：总时间 / 其中交后端 / 次数（纳秒，取即清零）
 void rp_bind_tm_take2(uint64_t *drv, uint64_t *buf, uint64_t *rest);

@@ -415,7 +415,9 @@ int plat_vm_alias(void *dst, const void *src, size_t size, uint32_t prot) {
 #if defined(MREMAP_FIXED)
     // Linux/Bionic: old_size == 0 duplicates the mapping.  FIXED requires a
     // shared-backed src and a reserved dst; both are part of the contract.
-    void *r = mremap((void *)src, 0, size, MREMAP_MAYMOVE | MREMAP_FIXED, dst);
+    extern void *s2a_backing_alias_remap(void *, const void *, size_t) __attribute__((weak));
+    void *r = s2a_backing_alias_remap ? s2a_backing_alias_remap(dst, src, size) :
+        mremap((void *)src, 0, size, MREMAP_MAYMOVE | MREMAP_FIXED, dst);
     if (r == MAP_FAILED) { e = errno; int re = plat_restore_reserved(dst, size); return re ? EIO : e; }
 #ifdef S2A_UNIT_TEST
     if (g_plat_test_protect_fail) e = EACCES; else

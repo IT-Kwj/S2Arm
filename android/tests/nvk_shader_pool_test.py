@@ -227,11 +227,16 @@ def main():
         assert identity.read_bytes() == bytes.fromhex((ROOT/'android/tests/golden/fill_facts_identity.hex').read_text(encoding='ascii'))
         return 0
 
-    if sys.argv[1:] in (['--lp-prepared'], ['--lp-prepared-plain']):
+    if sys.argv[1:] in (['--lp-prepared'], ['--lp-prepared-plain'], ['--lp-prepared-mutants']):
         cases = [('scalar', 'sampler2D tex', '', 'texture(tex, uv)'),
                  ('array', 'sampler2D tex[2]', '', 'texture(tex[int(gl_FragCoord.x) & 1], uv)'),
                  ('alias', 'sampler2D tex', 'layout(set=0,binding=10) uniform sampler2D aliasTex;',
-                  'texture(tex, uv) + texture(aliasTex, uv)')]
+                  'texture(tex, uv) + texture(aliasTex, uv)'),
+                 ('1d-array', 'sampler1DArray tex', '', 'texture(tex, vec2(uv.x, 0))'),
+                 ('2d-array', 'sampler2DArray tex', '', 'texture(tex, vec3(uv, 0))'),
+                 ('cube-array', 'samplerCubeArray tex', '', 'texture(tex, vec4(uv, 1, 0))'),
+                 *((shape, 'sampler2D tex', '', 'texture(tex, uv)')
+                   for shape in ('high', 'separate', 'ubo', 'ubo-pair'))]
         fixtures = []
         for shape, sampler, extra, sample in cases:
             glsl = out / f'prepared-{shape}.frag'
@@ -250,19 +255,64 @@ void main() {{
                 'glslangValidator', '-V', '--target-env', 'vulkan1.1']
             subprocess.run([*command, str(glsl), '-o', str(spv)], check=True)
             fixtures.append((str(spv), shape))
-        sanitized = sys.argv[1:] == ['--lp-prepared']
-        flags = ['-DS2A_TEST_LP_PREPARED']
+        sanitized = sys.argv[1:] != ['--lp-prepared-plain']
+        flags = ['-DS2A_TEST_LP_PREPARED', '-DS2A_TEST_PREP']
         if sanitized:
             flags += ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
         unit = ROOT / 'android/tests/lp_prepared_facts_test.c'
+        shader_text = original.read_text(encoding='utf-8')
+        # 源快照借用计数：被测着色器里的 s2a_source_acquire 换成夹具的计数版（nvk_shader_pool_test.c，S2A_TEST_PREP）。
+        shim = '#define s2a_source_acquire prep_test_source_acquire\n'
+
+        def build(name, text, args):
+            source = out / f'{name}-nvk-shader.c'
+            source.write_text(shim + text, encoding='utf-8')
+            return run(name, unit, args=args, extra_flags=(*flags, f'-DLP_PREPARED_SHADER_SOURCE="{source}"'))
+
+        if sys.argv[1:] == ['--lp-prepared-mutants']:
+            variants = [
+                ('empty-source', 'if (atomic_load_explicit(&g_lp_prep_v2, memory_order_relaxed) &&',
+                 'if (0 && atomic_load_explicit(&g_lp_prep_v2, memory_order_relaxed) &&',
+                 'scalar', 'empty resident table source acquires'),
+                ('float-split', 'prepare->options.v2 ? g.color_outputs : &color', '&color',
+                 'scalar', '600 Float identities: one stop report'),
+                ('no-c1', 'if (!lp_prepared_c1_ok(&p->prog, q))', 'if (0 && !lp_prepared_c1_ok(&p->prog, q))',
+                 'scalar', 'same source SHA with different effective C1 tail'),
+                ('no-normalization', '|| t->is_buffer || !t->normalized ||', '|| t->is_buffer ||',
+                 'scalar', 'a changed effective target does not reuse the prepared stages'),
+                ('no-ubo-prep', 'case NVN_RB_TEX: case NVN_RB_TEXU:',
+                 'case NVN_RB_TEX:', 'ubo', 'ubo reuses stage load across Float masks and identities'),
+                ('no-separate-coordinate', '*bank = 2; *word = 90 + 2 * (b->src_reg - 128);',
+                 '*bank = 2; *word = 88 + 2 * (b->src_reg - 128);',
+                 'separate', 'separate starts with a two-stage library program'),
+            ]
+            by_shape = {shape: (spv, shape) for spv, shape in fixtures}
+            print('【负对照开始】', flush=True)
+            for name, before, after, shape, expected in variants:
+                assert shader_text.count(before) == 1, name
+                result = build(f'prepared-mutant-{name}', shader_text.replace(before, after),
+                               ('--lp-prepared', *by_shape[shape]))
+                if result.returncode != 1 or f'FAIL: {expected}' not in result.stderr:
+                    print(result.stdout, result.stderr, file=sys.stderr)
+                    raise AssertionError(f'{name}: expected assertion {expected!r}, rc={result.returncode}')
+                print(f'PASS: prepared mutant {name}: {expected}')
+            print('【负对照结束】', flush=True)
+            print(f'PASS: {len(variants)} prepared reuse mutants')
+            return 0
+
         name = 'libpack-prepared' if sanitized else 'libpack-prepared-plain'
-        first = run(name, unit, args=('--lp-prepared',), extra_flags=flags)
+        first = build(name, shader_text, ('--lp-prepared',))
         results = [first]
         arms = [('--lp-prepared-off',), ('--lp-prepared-facts',),
                 *(('--lp-prepared', *fixture) for fixture in fixtures)]
         for args in arms:
             results.append(subprocess.run([str(out / name), *args],
                                           capture_output=True, text=True, timeout=30))
+        for fixture in fixtures:
+            if fixture[1] in ('scalar', '2d-array', 'high', 'separate', 'ubo'):
+                results.append(subprocess.run([str(out / name), '--lp-prepared', *fixture],
+                                              capture_output=True, text=True, timeout=30,
+                                              env=dict(os.environ, S2A_TEST_PREP_V2='0')))
         for result in results:
             print(result.stdout, end='')
             print(result.stderr, end='', file=sys.stderr)
@@ -271,23 +321,22 @@ void main() {{
         if not sanitized:
             return 0
 
-        source = original.read_text()
         variants = [
             ('one-class', '    return fi.kind == NVN_FMT_UINT ? 2 : fi.kind == NVN_FMT_SINT ? 3 : 1;',
              '    return 1;', 'prepared rejects cross-class R8Unorm -> R8Uint'),
-            ('skip-class-comparison', ' || memcmp(p->num_class, num_class, sizeof num_class)',
+            ('skip-class-comparison',
+             '    if (memcmp(p->num_class, num_class, sizeof num_class)) { lp_diag_add(LP_CLONE_CLASS); return NULL; }\n',
              '', 'prepared rejects cross-class R8Uint -> R16Sint'),
         ]
+        print('【负对照开始】', flush=True)
         for variant, before, after, assertion in variants:
-            assert source.count(before) == 1, (variant, 'mutation anchor')
-            mutated = out / f'prepared-{variant}.c'
-            mutated.write_text(source.replace(before, after))
-            result = run(f'prepared-{variant}', unit, args=('--lp-prepared-facts',),
-                         extra_flags=(*flags, f'-DLP_PREPARED_SHADER_SOURCE="{mutated}"'))
+            assert shader_text.count(before) == 1, (variant, 'mutation anchor')
+            result = build(f'prepared-{variant}', shader_text.replace(before, after), ('--lp-prepared-facts',))
             assert result.returncode == 1 and f'FAIL: {assertion}' in result.stderr, (
                 variant, result.returncode, result.stdout, result.stderr)
             assert 'AddressSanitizer' not in result.stderr and 'runtime error:' not in result.stderr, result.stderr
             print(f'{variant}: expected assertion failure: {assertion}')
+        print('【负对照结束】', flush=True)
         print(f'PASS: {len(variants)} prepared numeric negative controls')
         return 0
 

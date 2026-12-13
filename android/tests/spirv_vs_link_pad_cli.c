@@ -30,7 +30,9 @@ int main(int argc, char **argv) {
     if (!vs || !fs) goto done;
     const uint64_t miss = strtoull(argv[3], NULL, 0);
     const uint32_t limit = (uint32_t)strtoul(argv[4], NULL, 0);
-    const int accept = s2a_spirv_vs_link_pad(vs, vs_bytes, fs, fs_bytes, miss, limit, &out, &out_bytes);
+    int oom;
+    const int accept = s2a_spirv_vs_link_pad(vs, vs_bytes, fs, fs_bytes, miss, limit, &out, &out_bytes, &oom);
+    if (oom) goto done;
     if (!strcmp(argv[5], "-")) {
         status = accept || out || out_bytes;
     } else if (!accept) {

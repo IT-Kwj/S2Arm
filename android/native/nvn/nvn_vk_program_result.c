@@ -480,7 +480,7 @@ static int parse_graphics(const uint8_t *bytes, size_t length, struct fd_program
     return 0;
 }
 
-// SPIR-V 里某种存储类（1 Input / 3 Output）的用户接口变量占的 Location 位（位 i = Location i）。0 = 认得全；-1 = 认不全。
+// SPIR-V 里某种存储类（1 Input / 3 Output）的用户接口变量占的 Location 位（位 i = Location i）。0 = 认得全；-1 = 认不全；NVK_LINK_NOMEM = 内存不足。
 //   内建（变量自己带 BuiltIn，或指向的结构体成员带 BuiltIn，如 gl_PerVertex）不算用户接口。
 static int spv_io_locations(const uint8_t *spv, size_t bytes, uint32_t storage, uint64_t *mask) {
     enum { OP_TYPE_MATRIX = 24, OP_TYPE_ARRAY = 28, OP_TYPE_RTARRAY = 29, OP_TYPE_STRUCT = 30, OP_TYPE_POINTER = 32,
@@ -494,7 +494,7 @@ static int spv_io_locations(const uint8_t *spv, size_t bytes, uint32_t storage, 
     if (!bound || bound > (1u << 22)) return -1;
     // 每个 id 一个字节的性质：位 0 BuiltIn，位 1 带内建成员的结构体，位 2 数组 / 矩阵 / 结构体（复合接口），位 3 有 Location；loc 存位置号
     uint8_t *f = calloc(bound, 1); uint32_t *loc = calloc(bound, sizeof *loc); uint32_t *pointee = calloc(bound, sizeof *pointee);
-    if (!f || !loc || !pointee) { free(f); free(loc); free(pointee); return -1; }
+    if (!f || !loc || !pointee) { free(f); free(loc); free(pointee); return NVK_LINK_NOMEM; }
     int rc = 0;
     for (size_t i = 5; i < n;) {
         uint32_t ins; memcpy(&ins, spv + 4 * i, 4);
@@ -526,7 +526,9 @@ static int spv_io_locations(const uint8_t *spv, size_t bytes, uint32_t storage, 
 int nvn_vk_spirv_link_ok(const uint8_t *producer, size_t producer_bytes, const uint8_t *fragment, size_t fragment_bytes, uint64_t *missing) {
     uint64_t out = 0, in = 0;
     if (missing) *missing = 0;
-    if (spv_io_locations(producer, producer_bytes, 3, &out) || spv_io_locations(fragment, fragment_bytes, 1, &in)) return 1;
+    int rc = spv_io_locations(producer, producer_bytes, 3, &out);
+    if (!rc) rc = spv_io_locations(fragment, fragment_bytes, 1, &in);
+    if (rc) return rc == NVK_LINK_NOMEM ? NVK_LINK_NOMEM : 1;
     if (!(in & ~out)) return 1;
     if (missing) *missing = in & ~out;
     return 0;

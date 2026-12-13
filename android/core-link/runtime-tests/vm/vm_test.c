@@ -155,7 +155,7 @@ static int fallocate_calls;
 static int backing_test_fd = -1;
 static int fail_backing_stat;
 static const char *disk_dir;
-static int disk_low, disk_fail;
+static int disk_low, disk_fail, disk_file = -1;
 const char *s2a_android_gpu_driver_files_dir(void) { return disk_dir; }
 int __real_fstatvfs(int, struct statvfs *);
 int __wrap_fstatvfs(int fd, struct statvfs *fs) {
@@ -176,6 +176,7 @@ int __wrap_fallocate(int fd, int mode, off_t offset, off_t len) {
     assert(plat_backing_sequence() & 1);
     backing_test_fd = fd;
     fallocate_calls++;
+    if (disk_dir && fallocate_calls == 1) disk_file = fd;
     if (disk_fail && fallocate_calls == 1) { errno = EOPNOTSUPP; return -1; }
     return __real_fallocate(fd, mode, offset, len);
 }
@@ -896,6 +897,69 @@ static void stack_touch(uint64_t address,uint64_t size,int write) {
     touch_count++;
 }
 static void incompatible_write(uint64_t a,uint64_t n) { (void)a; (void)n; }
+// 在真实的两个文件上核对跨界映射。边界两侧写不同的值，防止别名静默沿用首段 fd。
+static int disk_budget(void) {
+    size_t pg = plat_page_size(), ram = 256ull << 20;
+    size_t span = ram + 2*pg;
+    void *base = NULL;
+    assert(!plat_vm_reserve(span, pg, 1ull << 31, &base));
+    s2a_layout *layout = (s2a_layout *)(uintptr_t)s2a_layout_get();
+    layout->heap_base = (uintptr_t)base;
+    layout->heap_size = span;
+    char dir[] = "/tmp/s2a-vm-XXXXXX";
+    disk_dir = mkdtemp(dir);
+    assert(disk_dir);
+    int root = open(dir, O_RDONLY | O_DIRECTORY);
+    assert(root >= 0);
+    int marker = openat(root, "guest-disk.enabled", O_CREAT | O_EXCL | O_WRONLY, 0600);
+    assert(marker >= 0);
+    close(marker);
+    assert(!plat_backing_open(1ull << 31));
+    assert(!unlinkat(root, "guest-disk.enabled", 0));
+    close(root);
+    assert(!rmdir(dir));
+    int disk = disk_file;  // 无名文件自检时捕获
+    struct stat before, after;
+    assert(!fstat(disk, &before));
+    uint32_t rw = PLAT_PROT_READ | PLAT_PROT_WRITE;
+    uint8_t *a = (uint8_t *)base + ram - 2*pg;
+    assert(!plat_backing_map(a, 4*pg, rw, (uintptr_t)a));
+    for (size_t i=0; i<4; ++i) a[i*pg] = 31+i;
+    assert(!msync(a, 4*pg, MS_SYNC));
+    assert(!fstat(disk, &after));
+    off_t bytes = (after.st_blocks - before.st_blocks)*512;
+    BACKING_CHECK(bytes == (off_t)(2*pg), "disk: expected %zu bytes, got %lld", 2*pg, (long long)bytes);
+    assert(plat_backing_allocated_bytes() >= (int64_t)(4*pg));
+    uint8_t *b = mmap(NULL, 8*pg, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(b != MAP_FAILED);
+    assert(!plat_vm_alias(b, a, 4*pg, rw));
+    assert(!plat_vm_alias(b+4*pg, b, 4*pg, rw));
+    for (size_t i=0; i<4; ++i) {
+        assert(b[i*pg] == 31+i && b[(i+4)*pg] == 31+i);
+        b[(i+4)*pg] = 71+i;
+        assert(a[i*pg] == 71+i);
+    }
+    int deferred = 0;
+    assert(!plat_backing_ref((uintptr_t)a, pg));
+    assert(!plat_backing_punch((uintptr_t)a, 4*pg, &deferred) && deferred);
+    assert(a[0] == 71 && a[3*pg] == 74);
+    assert(!plat_backing_unref((uintptr_t)a, pg));
+    assert(!plat_backing_punch((uintptr_t)a+pg, 2*pg, &deferred) && !deferred);
+    assert(b[0] == 71 && !b[pg] && !b[2*pg] && b[3*pg] == 74);
+    assert(!plat_backing_reset());
+    for (size_t i=0; i<8; ++i) assert(!b[i*pg]);
+    // 上一段的两个别名先拆掉，分两次重新映射并跨界再取别名。
+    assert(!munmap(b, 8*pg));
+    b = mmap(NULL, 8*pg, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(b != MAP_FAILED);
+    assert(!plat_vm_alias(b, a+pg, pg, rw));
+    assert(!plat_vm_alias(b+pg, a+2*pg, pg, rw));
+    assert(!plat_vm_alias(b+4*pg, b, 2*pg, rw));
+    b[4*pg] = 81; b[5*pg] = 82;
+    assert(a[pg] == 81 && a[2*pg] == 82);
+    assert(!munmap(b, 8*pg) && !munmap(base, span));
+    return 0;
+}
 // 每个模式独立进程：只模拟可用空间与首次打洞失败，映射、别名和页回收走真内核。
 static int disk_case(const char *mode) {
     char dir[] = "/tmp/s2a-vm-XXXXXX";
@@ -944,6 +1008,7 @@ static int disk_case(const char *mode) {
 }
 int main(int argc,char **argv) {
     assert(argc==2); const char *mode=argv[1];
+    if (!strcmp(mode,"disk-budget")) return disk_budget();
     if (!strncmp(mode,"disk-",5)) return disk_case(mode);
     if (!strcmp(mode,"backing-api")) return backing_api();
     if (!strcmp(mode,"backing-api-16k")) { fake_page16=1; return backing_api(); }

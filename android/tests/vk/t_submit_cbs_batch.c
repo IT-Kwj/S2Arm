@@ -46,6 +46,11 @@ void nvn_plat_safepoint(void) {}
 int nvn_plat_flag(const char *n, int d) {
     if (!strcmp(n, "nvk_dq")) return g_dq_mode;
     if (!strcmp(n, "nvk_host_query_reset")) return g_hqr_flag;
+    // 本夹具数的是「主命令缓冲 end 之后提交路径不再往录制线程塞记录」（同步提交顺序）；异步提交按设计在 end 之后排一条
+    // 提交调用（OP_DQ_CALL），关掉。异步提交路径由 dq-async-submit 夹具测
+    if (!strcmp(n, "nvk_dq_async_submit")) return 0;
+    // 本夹具的池竞态计数不分池：完成线程预重置别的池（合法）也会被记成竞态；预重置路径由 seg-cmd-prereset 夹具（含校验层线程检查）测
+    if (!strcmp(n, "nvk_seg_cmd_prereset")) return 0;
     if (!strcmp(n, "nvk_hitch_log")) return g_hitch_flag;
     if (!strcmp(n, "nvk_tex_upload_pool")) return 0;
     if (!strcmp(n, "nvk_stg_pretouch")) return 0;
