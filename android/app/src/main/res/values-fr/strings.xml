@@ -305,6 +305,18 @@
     <string name="game_language_restart">Prend effet la prochaine fois que vous ouvrez ce jeu.</string>
     <string name="game_language_fallback">Ce jeu n\'a pas %1$s ; il démarre en %2$s.</string>
     <string name="game_language_got_it">Compris</string>
+    <!-- App 界面语言（UiLanguageSettings，文案同 iOS settings.language.*） -->
+    <string name="ui_language">Langue de l\'interface</string>
+    <string name="ui_language_item">Langue de l\'interface : %1$s</string>
+    <string name="ui_language_system">Identique au système</string>
+    <string name="ui_language_zh_hans">简体中文</string>
+    <string name="ui_language_zh_hant">繁體中文</string>
+    <string name="ui_language_en">English</string>
+    <string name="ui_language_ja">日本語</string>
+    <string name="ui_language_es">Español</string>
+    <string name="ui_language_fr">Français</string>
+    <string name="ui_language_restart">Fermez et rouvrez S2Arm pour utiliser la nouvelle langue.</string>
+    <string name="ui_language_save_failed">Impossible d’enregistrer la langue de l’interface.</string>
     <!-- 游戏音量（GameVolumeSettings，文案同 iOS vpad.menu.volume / vpad.volume.mute） -->
     <string name="game_volume">Son</string>
     <string name="game_volume_item">Son : %1$s</string>

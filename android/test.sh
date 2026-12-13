@@ -714,6 +714,13 @@ s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
     "$android_dir/tests/GameVolumeTest.java"
 s2a_gate_step java -cp "$out/java" org.s2arm.android.GameVolumeTest "$android_dir/.." "$android_dir/app/src/main/res"
 s2a_gate_step "$PY" "$android_dir/tests/game_volume_settings_test.py"
+# App 界面语言（UiLanguage / UiLanguageSettings，同 iOS「界面语言」，重开 App 生效）：七项和顺序对 iOS、六种语言落到 App 带的字符串、文案对 iOS、读写；
+# 只含语言的覆盖配置、进程缺省语言跟着变（游戏「跟随系统」）、进程内只取一次、选择框、每个 activity / service 都套、不接系统应用语言页（含负对照）
+s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/UiLanguage.java" \
+    "$android_dir/tests/UiLanguageTest.java"
+s2a_gate_step java -cp "$out/java" org.s2arm.android.UiLanguageTest "$android_dir/.." "$android_dir/app/src/main/res"
+s2a_gate_step "$PY" "$android_dir/tests/ui_language_settings_test.py"
 # 游戏内金手指面板（Cheats / CheatsPanel，同 iOS，四指菜单进入）：切段、列哪些、版本口径（Mac #2489：公开库来源且不符不列，全等）、开关 / 状态文件、导入、文案对 iOS；
 # 切段逐个对服务层 Cheats.Parse 原文、列表逐个对启动器 listing()（C# / Python 当参照，含负对照）；接线（JNI 登记、起局顺序、四指菜单、目录、状态表、范围）
 s2a_gate_step javac -encoding UTF-8 -d "$out/java" \

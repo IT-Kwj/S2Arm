@@ -330,6 +330,18 @@
     <string name="game_language_restart">下次打开这款游戏时生效。</string>
     <string name="game_language_fallback">这款不支持%1$s，起局用%2$s。</string>
     <string name="game_language_got_it">知道了</string>
+    <!-- App 界面语言（UiLanguageSettings，文案同 iOS settings.language.*） -->
+    <string name="ui_language">界面语言</string>
+    <string name="ui_language_item">界面语言：%1$s</string>
+    <string name="ui_language_system">跟随系统</string>
+    <string name="ui_language_zh_hans">简体中文</string>
+    <string name="ui_language_zh_hant">繁體中文</string>
+    <string name="ui_language_en">English</string>
+    <string name="ui_language_ja">日本語</string>
+    <string name="ui_language_es">Español</string>
+    <string name="ui_language_fr">Français</string>
+    <string name="ui_language_restart">关掉 S2Arm 再重新打开后生效。</string>
+    <string name="ui_language_save_failed">界面语言没存下来。</string>
     <!-- 游戏音量（GameVolumeSettings，文案同 iOS vpad.menu.volume / vpad.volume.mute） -->
     <string name="game_volume">声音</string>
     <string name="game_volume_item">声音：%1$s</string>

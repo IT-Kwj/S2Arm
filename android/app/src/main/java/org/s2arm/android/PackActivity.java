@@ -20,6 +20,13 @@ import android.widget.TextView;
  * TwoFileImport 接手装库并转到这款。出包本身在 {@link PackService}（前台服务），离开本页照常跑，回来接着看。
  */
 public final class PackActivity extends Activity {
+    // App 界面语言（UiLanguageSettings，同 iOS「界面语言」）：进程起来时选过的语言套到这个 context，重开 App 才生效
+    @Override
+    protected void attachBaseContext(android.content.Context base) {
+        super.attachBaseContext(UiLanguageSettings.wrap(base));
+    }
+
+
     private static final int SAVE_DIAGNOSTICS = 41, ASK_NOTIFICATIONS = 42, PICK_FOLDER = 43, PICK_KEYS = 44;
     private TextView folderText, stepText, lineText, resultText;
     private ProgressBar bar;

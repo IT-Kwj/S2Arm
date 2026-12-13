@@ -14,6 +14,13 @@ import java.util.Set;
 
 /** The library never loads the native runtime. Each explicit launch is admitted again in :game. */
 public final class LibraryActivity extends Activity {
+    // App 界面语言（UiLanguageSettings，同 iOS「界面语言」）：进程起来时选过的语言套到这个 context，重开 App 才生效
+    @Override
+    protected void attachBaseContext(android.content.Context base) {
+        super.attachBaseContext(UiLanguageSettings.wrap(base));
+    }
+
+
     private GameLibrary library;
     private Intent openedHandled;   // 已收过的「用 S2Arm 打开」intent（onResume 每次都会再看到它）
     // 两件套导入（「放这里导入」）在界面上：这一轮每个文件的玩家句（文件名 → 句子，回到页面 / 刷新时清空）、正在导入的那一对、
@@ -229,6 +236,14 @@ public final class LibraryActivity extends Activity {
         android.widget.TextView qualityNote = new android.widget.TextView(this);
         qualityNote.setText(R.string.quality_note); qualityNote.setTextColor(0xFFB0B0B0); qualityNote.setTextSize(12);
         appSection.addView(qualityNote);
+        // App 界面语言（UiLanguageSettings，同 iOS「界面语言」）：七项，重开 App 后生效（下面那句常驻提示，选了再弹一次）
+        Button uiLanguage = new Button(this);
+        uiLanguage.setText(UiLanguageSettings.item(this));
+        uiLanguage.setOnClickListener(v -> UiLanguageSettings.show(this, () -> uiLanguage.setText(UiLanguageSettings.item(this))));
+        appSection.addView(uiLanguage);
+        android.widget.TextView uiLanguageNote = new android.widget.TextView(this);
+        uiLanguageNote.setText(R.string.ui_language_restart); uiLanguageNote.setTextColor(0xFFB0B0B0); uiLanguageNote.setTextSize(12);
+        appSection.addView(uiLanguageNote);
         Button ldnButton = new Button(this); ldnButton.setText(R.string.ldn_settings);
         ldnButton.setOnClickListener(v -> AndroidLdnSettings.show(this));
         appSection.addView(ldnButton);
