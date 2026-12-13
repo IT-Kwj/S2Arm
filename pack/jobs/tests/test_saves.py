@@ -329,10 +329,36 @@ class SaveTests(unittest.TestCase):
         self.assertFalse(self.archive.exists())
         self.assertFalse(self.root.exists())
 
+    def test_same_original_two_hash_kinds_syncs(self):
+        """#3126：同一份原件，库里记录的 sha256 按 content ID + 大小算（启动器，三个桌面平台同一段），手机出包 / 命令行的 save_identity --inspect 读整份文件算。
+        期望手写：两条路的 contents 相同、same_contents 认作同一套；没带 contents 的旧身份按版本认；DLC 组合真的不同照旧不认"""
+        sys.path.insert(0, str(JOBS.parent))
+        import save_identity
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (tmp / "a.nsp").write_bytes(b"synthetic original")
+        package = dict(titleId=GID, baseId=GID, type="base", version=1, name="t", contentIds=["ab" * 16])
+        (tmp / "idx").write_text(f"0\t{tmp / 'a.nsp'}\n")
+        (tmp / "i0.json").write_text(json.dumps(dict(packages=[package])))
+        phone = save_identity.validate(save_identity.inspect_identity(tmp, GID))
+        sha = library.source_identity([package], 18)
+        desktop = save_identity.validate(saves.identity(dict(id=GID, name="t", packages=[package | dict(sha256=sha)])))
+        self.assertNotEqual(phone["contentIdentity"], desktop["contentIdentity"])
+        self.assertEqual(phone["contents"], [[GID, "base", 1]])
+        self.assertEqual(desktop["contents"], phone["contents"])
+        self.assertTrue(saves.same_contents(phone, desktop))
+        old = {k: v for k, v in phone.items() if k != "contents"}
+        self.assertTrue(saves.same_contents(save_identity.validate(old), desktop))
+        self.assertFalse(saves.same_contents(old | dict(version=2), desktop))
+        self.assertFalse(saves.same_contents(phone | dict(contents=phone["contents"] + [[GID[:-3] + "001", "dlc", 0]]), desktop))
+        self.backup()
+        self.rewrite_archive(lambda m: m["game"].update(contentIdentity="b" * 64))
+        got = saves.inspect(self.context(operation="saveInspect", path=str(self.archive), sync=True))
+        self.assertNotIn(saves.VERSION_NOTICE, got.get("notice") or "")
+
     def test_wrong_game_rejected_version_and_user_warn(self):
         """维护者 11-17：版本 / DLC 组合、用户归属对不上不再拒绝恢复。期望手写：
         另一款游戏 → 照旧拒绝；版本 / contentIdentity 不符、用户不符 → 检查照常通过、提示里有对应那句、发 warning，恢复照常完成、恢复前副本在；
-        请求带 sync（云存档自动同步）→ 照旧拒绝；任何拒绝都不动当前存档"""
+        请求带 sync（云存档自动同步）→ 照旧拒绝；任何拒绝都不动当前存档。内容不符 = contentIdentity 与 contents 都不同（只有前者不同见下一条）"""
         self.backup()
         original = self.archive.read_bytes()
         def sync_preview():
@@ -341,10 +367,11 @@ class SaveTests(unittest.TestCase):
         self.rewrite_archive(lambda m: m["game"].update({"id": "0100000000000001"}))
         with self.assertRaises(Failure):
             self.preview()
-        for field, value in (("version", 2), ("contentIdentity", "b" * 64)):
+        for field, change in (("version", dict(version=2)),
+                              ("contents", dict(contentIdentity="b" * 64, contents=[[GID, "base", 1], [GID[:-3] + "001", "dlc", 0]]))):
             with self.subTest(field=field):
                 self.archive.write_bytes(original)
-                self.rewrite_archive(lambda m, field=field, value=value: m["game"].update({field: value}))
+                self.rewrite_archive(lambda m, change=change: m["game"].update(change))
                 with self.assertRaises(Failure):
                     sync_preview()
                 c = self.context(operation="saveInspect", path=str(self.archive))
