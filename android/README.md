@@ -97,6 +97,20 @@ game whose language is "Same as system" follows the interface language too
 not used: it switches live and would recreate the running game's activities,
 whose `configChanges` do not include `locale`. Not verified on a device.
 
+"Rumble strength" sets how strongly the game's rumble drives the motors, per
+game, as on iOS (`S2ARumbleLevel`): six levels from Weakest to Max blast, with
+the gains of the shared settings table (`launchers/shared/game_settings.v1.json`
+`rumbleLevel.scale`: 0.35 / 0.7 / 1 / 1.4 / 1.8 / 5), default Standard (×1, so
+nothing changes until a player picks another level). The in-game four-finger
+menu is the only entry; picking a level applies at once and gives a 0.3 s test
+buzz. The row is greyed out when neither the phone motor nor a controller motor
+can rumble. The level lives in `game_rumble/<title id>` (no file = Standard), is
+handed to the native side with `NativeBridge.setRumbleLevel` at launch and on
+change, and `android/native/phone_feedback_policy.h` multiplies each amplitude by
+it before the "≤ 0.01 means stop" check and the 255 cap, for the phone motor and
+both controller motors alike. The iOS feel curve (`s2a_hp_feel`) is not applied
+on Android. Not verified on a device.
+
 Cheats work as on iOS, from the in-game four-finger menu ("Cheats"); the library
 has no cheats entry (the maintainers keep the game page to Update and Export).
 Before the host starts, the `:game` process registers as a cheats host
