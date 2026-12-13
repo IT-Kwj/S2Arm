@@ -372,6 +372,7 @@ uint64_t nvn_be_present(const tex_t *t, double period_s, const int crop[4]) {
     const uint64_t seq = atomic_load_explicit(&g_adpf_seq, memory_order_relaxed);
     if (!surf) { if (s2a_adpf_invisible) s2a_adpf_invisible(); }
     else if (seq && s2a_adpf_frame_end) {
+        // 弱链接[replay]：s2a_idle_is_active（android/native/idle_pace.c；单测与其它平台不链它）
         extern int s2a_idle_is_active(void) __attribute__((weak));
         const double eff_period = (s2a_idle_is_active && s2a_idle_is_active() && period_s < 0.030) ? (1.0 / 30.0) : period_s;
         const double ns = eff_period * 1e9;
@@ -380,6 +381,7 @@ uint64_t nvn_be_present(const tex_t *t, double period_s, const int crop[4]) {
     int accepted = 0;
     const uint64_t ticket = present_impl(t, period_s, crop, &accepted);
     if (surf && seq && s2a_adpf_present_result) s2a_adpf_present_result(seq, accepted);
+    // 弱链接[replay]：s2a_idle_pace_after_present（同上）
     { extern void s2a_idle_pace_after_present(double) __attribute__((weak)); if (surf && s2a_idle_pace_after_present) s2a_idle_pace_after_present(period_s); }
     const uint64_t next = atomic_fetch_add_explicit(&g_adpf_seq, 1, memory_order_relaxed) + 1;
     if (surf && s2a_adpf_work_begin) s2a_adpf_work_begin(next);
