@@ -632,11 +632,15 @@ def mem_gb():
 
 
 def mem_avail_mb():
-    """此刻可用的物理内存（MB，空闲 + 可回收的备用页）：Windows 才读（Mac 走 tools/cores.sh 与 mem_admit.sh）；读不到 / 别的平台 None。
+    """此刻可用的物理内存（MB，空闲 + 可回收的备用页）：Windows、Linux 读（Linux 取 /proc/meminfo 的 MemAvailable，同 tools/pool_workers.py；
+    Mac 走 tools/cores.sh 与 mem_admit.sh）；读不到 / 别的平台 None。
     S2A_MEM_AVAIL_MB 可手动指定"""
     v = os.environ.get('S2A_MEM_AVAIL_MB')
     if v and v.isdigit() and int(v) > 0:
         return int(v)
+    if sys.platform == 'linux':
+        from pool_workers import available_mb
+        return available_mb() or None
     if sys.platform != 'win32':
         return None
     m = _win_mem()
