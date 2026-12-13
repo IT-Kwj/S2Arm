@@ -118,7 +118,7 @@ def find_sources(cache, wanted):
 
 
 def closed():
-    processes = subprocess.run(["ps", "-axo", "comm="], check=True, text=True, capture_output=True).stdout
+    processes = subprocess.run(["ps", "-axo", "comm="], check=True, encoding="utf-8", errors="replace", capture_output=True).stdout
     # A loaded host may retain the old index mapping, and the launcher can concurrently publish a package.
     if any(Path(line.strip()).name == "s2arm-host" or re.search(r"/S2Arm\.app/Contents/MacOS/", line) for line in processes.splitlines()):
         raise ValueError("Quit S2Arm and all running games before switching the library index")
