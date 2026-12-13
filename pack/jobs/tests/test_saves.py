@@ -2,6 +2,7 @@
 
 import contextlib
 import copy
+import hashlib
 import io
 import json
 import os
@@ -354,6 +355,43 @@ class SaveTests(unittest.TestCase):
         self.rewrite_archive(lambda m: m["game"].update(contentIdentity="b" * 64))
         got = saves.inspect(self.context(operation="saveInspect", path=str(self.archive), sync=True))
         self.assertNotIn(saves.VERSION_NOTICE, got.get("notice") or "")
+
+    def test_sources_and_versions_mix(self):
+        """#3126：出包来源三种（Windows 老记录 = 整份文件 sha256；Mac 启动器 = content ID + 大小；手机出包 = save_identity --inspect 读整份文件），
+        各分带 / 不带 contents（新 / 旧版本出的包）。期望手写：同一份原件，6 × 6 种存档方 / 恢复方组合自动同步全认；版本不同的 36 种全不认"""
+        sys.path.insert(0, str(JOBS.parent))
+        import save_identity
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (tmp / "a.nsp").write_bytes(b"synthetic original")
+        package = dict(titleId=GID, baseId=GID, type="base", version=1, name="t", contentIds=["ab" * 16])
+        (tmp / "idx").write_text(f"0\t{tmp / 'a.nsp'}\n")
+        (tmp / "i0.json").write_text(json.dumps(dict(packages=[package])))
+        whole = hashlib.sha256(b"synthetic original").hexdigest()
+        launcher = lambda sha: saves.identity(dict(id=GID, name="t", packages=[package | dict(sha256=sha)]))
+        new = dict(windows=launcher(whole), mac=launcher(library.source_identity([package], 18)), phone=save_identity.inspect_identity(tmp, GID))
+        ends = {(k, age): v if age == "new" else {x: y for x, y in v.items() if x != "contents"} for k, v in new.items() for age in ("new", "old")}
+        self.assertEqual(len(ends), 6)
+        self.assertNotEqual(new["mac"]["contentIdentity"], new["phone"]["contentIdentity"])
+        for a, saved in ends.items():
+            for b, mine in ends.items():
+                with self.subTest(saved=a, restoring=b):
+                    self.assertTrue(saves.same_contents(save_identity.validate(saved), save_identity.validate(mine)))
+                    self.assertFalse(saves.same_contents(saved | dict(version=2), mine))
+
+    def test_chosen_old_archive_restores_and_backs_up(self):
+        """#3126：旧版本出的存档（没带 contents）版本对不上，自动同步不动本机存档；玩家在冲突里亲手选了它（不带 sync）→ 恢复成它的内容，
+        且恢复前那份本机存档留了备份、备份里是被换掉的内容"""
+        self.backup()
+        self.rewrite_archive(lambda m: (m["game"].pop("contents"), m["game"].update(version=2, contentIdentity="b" * 64)))
+        self.put(PROGRESS, b"local-newer")
+        with self.assertRaises(Failure):
+            saves.inspect(self.context(operation="saveInspect", path=str(self.archive), sync=True))
+        self.assertEqual((self.root / PROGRESS).read_bytes(), b"local-newer")
+        got = self.preview()
+        result = saves.restore(self.context(operation="saveRestore", path=str(self.archive), **got))
+        self.assertEqual((self.root / PROGRESS).read_bytes(), b"checkpoint-one")
+        with zipfile.ZipFile(result["previousBackup"]) as z:
+            self.assertIn(b"local-newer", [z.read(n) for n in z.namelist()])
 
     def test_wrong_game_rejected_version_and_user_warn(self):
         """维护者 11-17：版本 / DLC 组合、用户归属对不上不再拒绝恢复。期望手写：
