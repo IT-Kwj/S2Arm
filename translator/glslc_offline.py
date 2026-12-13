@@ -60,7 +60,7 @@ def plain_at(d, a, back=0x1000):
     e = d.find(b'\0', a)
     if e < 0: return None
     if TEXT.match(d, s, e).end() != e: return None
-    return d[s:e] if MAIN.search(d, a, e) else None
+    return bytes(d[s:e]) if MAIN.search(d, a, e) else None   # 映像是 bytearray（nso_syms.load），切片也是；源码要进集合去重，出口统一成 bytes
 
 def sources(img, back=0x40000, lab='main', seen=None):
     """模块映像里的 GLSL 源码 → [(来源, 源码)]，同一源码只留第一次（来源 = <模块>@偏移 或 <模块>#DXA@包头偏移+包内偏移）；seen 跨模块共用时去重跨模块"""

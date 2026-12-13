@@ -139,6 +139,10 @@ ck([s for _, s in got] == [cs], f'⑨ 注释开头的源码整段认出（实 {[
 # ⑩ 只有版本头的格式串（GRID："#version %u es\n" 等，运行时拼源码用）、#version 前是代码而不是注释：都不算源码
 got = G.sources(b'\x01' * 8 + b'\0#version %u es\n\0#version %u core\n\0int x;\n' + vs + b'\0')
 ck(got == [], f'⑩ 版本头片段 / #version 前有代码 → 0 支（实 {[s[:30] for _, s in got]}）')
+# ⑩b 真实映像是 bytearray（nso_syms.load 的返回类型）：照样认得出、跨模块去重，源码是 bytes
+try: got = G.all_sources(bytearray(b'\x01' * 8 + b'\0' + vs + b'\0' + cs + b'\0'), [('m.nro', b'\x02\0' + vs + b'\0')])
+except TypeError as e: got = [('抛', repr(e))]
+ck([s for _, s in got] == [vs, cs] and all(type(s) is bytes for _, s in got), f'⑩b bytearray 映像 → 2 支、去重、bytes（实 {[(l, s[:30]) for l, s in got]}）')
 # ⑪ 要编（导入 glslcCompile、有模块带编译器）但认不出整段源码：打黄行、退出 0（交运行时现编），不报红停
 sv = (G.need, G.all_sources, G.romfs_nros, G.nso_syms.load, sys.argv)
 G.need = lambda *a: ('subsdk1', ''); G.all_sources = lambda *a: []; G.romfs_nros = lambda r: []; G.nso_syms.load = lambda p: b''
