@@ -106,8 +106,8 @@ public class ExitOrderFixture extends ParentActivity {
     static class BuildConfig { static final boolean DEBUG=true; }
     static class DebugEnvironment { static final String EXTRA="s2arm.debug_env"; }
     // 调试入口两道门（DebugGate.java）：生产 onCreate / onNewIntent 第一步剥调试参数。本夹具测方法边界，按「门开着」桩成不剥
-    static class DebugGate { static int scrub(android.content.Intent intent) { return 0; }
-        static boolean forwardStop(Object context, android.content.Intent intent) { return false; } }   // 调试收局转发：本夹具不测它，按「没转」桩
+    static class DebugGate { static int scrub(android.content.Intent intent) { return 0; } }
+    static class DebugStopForward { static boolean forwardStop(Object context, android.content.Intent intent) { return false; } }   // 调试收局转发：本夹具不测它，按「没转」桩
     Object gameBackCallback;
     BackExitGuard backExitGuard = new BackExitGuard();
     android.widget.Toast backExitToast;
