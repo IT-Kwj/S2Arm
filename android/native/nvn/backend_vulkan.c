@@ -59,6 +59,7 @@
 #include "nvn_vk_format.h"
 #include "nvn_vk_float_blend_nan.h"
 #include "nvn_vk_late_depth_spv.h"
+#include "nvn_vk_subgroup64.h"
 #include "nvn_vk_dref_arr.h"       // 显式 LOD 2D 阵列深度比较 → Gather + 双线性（Mali 缺省开）
 #include "nvn_pipe_flight.h"   // 配方级在途表（纯逻辑）：同配方合并成一份创建，不同配方不互相排队
 #include "nvn_vk_texview.h"
@@ -937,6 +938,8 @@ struct nvn_gpu_vk {
     VkPipelineLayout dirty_copy_layout;
     VkPipeline dirty_copy_pipe;
     int dirty_on, dirty_subgroup, dirty_copy_attempted;
+    uint32_t subgroup_size, subgroup_ops;
+    int subgroup64;
     uint32_t subgroup_stages;   // VkPhysicalDeviceSubgroupProperties.supportedStages（1.0 设备为 0）：不含的阶段，模块里的子组运算按单 lane 改写（nvn_vk_subgroup_stage.h）
     int land_readback;
     int vbuf_batch;                 // 会话内固定；debug.s2a.nvk_replay_cpu_cuts 缺省开启
@@ -1141,6 +1144,7 @@ static struct nvn_gpu_pipe_s *g_cpipe_ht[CPIPE_BUCKETS];
 // 局中补写（#868，「收尾时写」之外的第二个时机）：被系统杀掉 / 崩掉的局走不到收尾，驱动编出来的结果就白丢了——所以建管线累计够多、隔得够久时，
 // 在局中取一份驱动缓存交给后台线程落盘，每次落盘仍是整份原子替换（见下面 plc_save_midrun）。不是逐帧写盘：缺省最多 30 秒一次，数据没变不写。
 static VkPipelineCache g_plc;                // VK_NULL_HANDLE = 没有（开关关了 / 驱动建不出）：建管线时照传，空句柄就是不带缓存
+#define NVK_SG64_CACHE_VERSION "sg32-v1"
 static char g_plc_dir[480];                  // 落盘目录副本；空 = 不落盘（只在本局内复用，收尾不写）
 static uint8_t g_plc_uuid[VK_UUID_SIZE];     // 设备 + 驱动的管线缓存标识（文件名里带它，换驱动不互读）
 static size_t g_plc_loaded;                  // 开会话时读到并交给驱动的字节数（0 = 没读到）
@@ -4159,12 +4163,16 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     r_vkCmdDrawIndexedIndirectCount = (PFN_vkCmdDrawIndexedIndirectCount)g.dev->draw_indexed_indirect_count;
     g.phys = dev->physical;
     g.dirty_on = nvn_plat_flag("nvk_land_bitmap", 1) != 0;
-    g.subgroup_stages = 0;
+    g.subgroup_stages = g.subgroup_size = g.subgroup_ops = 0;
+    g.subgroup64 = 0;
     if (dev->properties.apiVersion >= VK_API_VERSION_1_1) {
         VkPhysicalDeviceSubgroupProperties sg = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
         VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sg};
         vkGetPhysicalDeviceProperties2(g.phys, &props);
         g.subgroup_stages = sg.supportedStages;
+        g.subgroup_size = sg.subgroupSize;
+        g.subgroup_ops = sg.supportedOperations;
+        g.subgroup64 = sg.subgroupSize == 64 && nvn_plat_flag("nvk_subgroup_64_emul", 1);
         // 定因用（只在调试包生效，玩家包恒 0）：从本机能力里再去掉这些阶段位，在本来支持的设备上也走一遍单 lane 改写、交真驱动编，
         //   证改写出的模块驱动收、管线建得起来（例：16 = 片元）
         g.subgroup_stages &= ~(uint32_t)nvn_plat_flag("nvk_subgroup_stage_strip", 0);
@@ -4210,7 +4218,21 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
         return fail(err, NVN_GPU_E_DEVICE, "worker 线程创建失败");
     g.worker_started = 1;
     pthread_mutex_lock(&g_plc_mu);
-    plc_open(d->cache_dir);
+    // Keep the Vulkan UUID intact. Separate the rewritten modules from both
+    // old driver blobs and diagnostic runs with the translation disabled.
+    const char *cache = d->cache_dir;
+    char subgroup_cache[sizeof g_plc_dir];
+    if (g.subgroup64 && cache && cache[0]) {
+        int n = snprintf(subgroup_cache, sizeof subgroup_cache, "%s/" NVK_SG64_CACHE_VERSION, cache);
+        if (n < 0 || (size_t)n >= sizeof subgroup_cache) {
+            plc_logf(NVN_PLAT_LOG_WARN, "subgroup cache path too long");
+            cache = NULL;
+        } else {
+            plc_ensure_dir(cache);
+            cache = subgroup_cache;
+        }
+    }
+    plc_open(cache);
     pthread_mutex_unlock(&g_plc_mu);   // 缓存是加速不是前提：里面任何一步失败都落到「不带缓存」，不让 open 失败
     if (nvn_plat_flag("nvk_gpu_deswizzle", 1) && !deswizzle_open())
         nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", "【红】GPU 解排不可用，本局采用 CPU 解排");
@@ -6119,10 +6141,15 @@ static void sh_ht_del_locked(struct nvn_gpu_shader_s *sh) {
     for (struct nvn_gpu_shader_s **pp = &g_sh_ht[sh_ht_at(sh->content)]; *pp; pp = &(*pp)->hnext)
         if (*pp == sh) { *pp = sh->hnext; return; }
 }
+static int shader_uses_subgroup64(const nvn_gpu_shader_src *s) {
+    return g.subgroup64 && nvk_sg64_enabled(g.subgroup_size, g.subgroup64, s->precompiled,
+                                            g.subgroup_stages, vk_shader_stage(s->stage));
+}
+
 // 决定这份着色器对象的全部输入 = 装载参数的每个字段：逐字段取值进摘要（不拿整块字节，结构填充里的残留不会让同内容认不出），指针取所指的内容。
 //   nvn_gpu_shader_src / nvn_gpu_layout / nvn_gpu_layout_ent 加了字段而这里没跟着加，android/tests/shader_key_fields_test.py 会红；
 //   C209b 核「每个字段的每个字节都算数、填充不算数」。
-// 特化常量不在装载参数里，在管线描述 nvn_gpu_stage_desc.spec，管线判等（same_spec）与散列按值比。会话内不变的开关与设备能力不进键（表随会话清）。
+// 特化常量不在装载参数里，在管线描述 nvn_gpu_stage_desc.spec，管线判等（same_spec）与散列按值比。表随会话清，子组改写的版本标记与落盘缓存目录保持一致。
 static void key_str(s2a_sha256 *h, const char *t) { s2a_sha256_update(h, t, strlen(t) + 1); }
 static void shader_content_key(const nvn_gpu_shader_src *s, const uint8_t blob_sha[32], uint8_t out[32]) {
     s2a_sha256 h;
@@ -6130,6 +6157,8 @@ static void shader_content_key(const nvn_gpu_shader_src *s, const uint8_t blob_s
     s2a_sha256_update(&h, blob_sha, 32);   // s->blob 的 s->bytes 字节
     const uint64_t head[5] = {(uint64_t)s->stage, (uint64_t)s->kind, (uint64_t)s->bytes, s->precompiled, s->layout != NULL};
     s2a_sha256_update(&h, head, sizeof head);
+    if (shader_uses_subgroup64(s))
+        key_str(&h, NVK_SG64_CACHE_VERSION);
     s2a_sha256_update(&h, s->key, sizeof s->key);
     key_str(&h, s->entry && s->entry[0] ? s->entry : "main");
     const nvn_gpu_layout *l = s->layout;
@@ -6377,7 +6406,6 @@ static nvn_gpu_rc spv_compliance_check(const nvn_gpu_shader_src *s, nvn_gpu_err 
 
 #include "nvn_vk_array_query.h"
 #include "nvn_vk_cs_exit_barrier.h"   // 计算着色器：barrier 前的提前 return 改成「标记退出、只走 barrier」（非一致控制流里的 barrier，有的驱动整卡重置）
-#include "nvn_vk_subgroup_stage.h"
 #include "nvn_vk_hmma_gather.h"
 #include "nvn_vk_sg_inline.h"
 // 数组采样层坐标改写（nvn_vk_array_query.h）的缺省值按设备定：规范要求驱动自己把层号夹到视图的层范围，合规驱动上这段改写结果不变、
@@ -6615,6 +6643,31 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
                     char line[200]; snprintf(line, sizeof line, "【红】阶段 %u 的模块用了本机不支持的子组运算、改写不了（supported=0x%x）：原样交驱动",
                                              (unsigned)s->stage, (unsigned)g.subgroup_stages);
                     nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", line);
+                }
+            }
+        }
+        // Only the portable library assumes a 32-lane host. Device-profile
+        // shaders (including disk hits) already translate for the physical size.
+        if (shader_uses_subgroup64(s)) {
+            uint32_t *code = NULL, words = 0;
+            int r = ci.codeSize / 4 > UINT32_MAX ? -1 :
+                nvn_vk_subgroup64(ci.pCode, (uint32_t)(ci.codeSize / 4), g.subgroup_ops, &code, &words);
+            if (r < 0) {
+                free(array_code);
+                destroy_shader_objects(g.d, sh);
+                return fail(err, r == -2 ? NVN_GPU_E_OOM : NVN_GPU_E_UNSUPPORTED,
+                            "32-lane subgroup lowering failed (stage %d, operations %#x)", s->stage, g.subgroup_ops);
+            }
+            if (r > 0) {
+                free(array_code);
+                array_code = code;
+                ci.pCode = code;
+                ci.codeSize = (size_t)words * 4;
+                static unsigned logged;
+                if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 12) {
+                    char line[128];
+                    snprintf(line, sizeof line, "subgroup64 stage=%u words=%u", (unsigned)s->stage, words);
+                    nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);
                 }
             }
         }
