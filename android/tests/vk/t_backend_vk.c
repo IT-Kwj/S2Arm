@@ -1068,7 +1068,10 @@ static void c1581_report_probe_timeout(void) {
 static void c1581_cmdpool(void) {
     c1581_report_probe_timeout();
     nvn_gpu_err e = {0};
-    if (!open_backend()) { CHECK(0, "C1581 open"); return; }
+    g_stg_pretouch_off = 1;
+    const int opened_1 = open_backend();
+    g_stg_pretouch_off = 0;
+    if (!opened_1) { CHECK(0, "C1581 open"); return; }
     pthread_mutex_lock(&g_cmdpool_mu);
     memset(g_cmdpool, 0, sizeof g_cmdpool); g_cmdpool_peak = g_cmdpool_resets = g_cmdpool_overflow = 0; g_cmdpool_track = 1;
     pthread_mutex_unlock(&g_cmdpool_mu);
@@ -1094,7 +1097,10 @@ static void c1581_cmdpool(void) {
     CHECK(overflow == 0, "C1581 跟踪异常期望 0 → %u", overflow);
 
     // 前置缓冲已分配但 begin 失败：真实失败回调与 close 仍须销毁整池。
-    if (!open_backend()) { CHECK(0, "C1581 failure open"); return; }
+    g_stg_pretouch_off = 1;
+    const int opened_2 = open_backend();
+    g_stg_pretouch_off = 0;
+    if (!opened_2) { CHECK(0, "C1581 failure open"); return; }
     pthread_mutex_lock(&g_cmdpool_mu);
     memset(g_cmdpool, 0, sizeof g_cmdpool); g_cmdpool_peak = g_cmdpool_resets = g_cmdpool_overflow = 0; g_cmdpool_track = 1;
     pthread_mutex_unlock(&g_cmdpool_mu);
