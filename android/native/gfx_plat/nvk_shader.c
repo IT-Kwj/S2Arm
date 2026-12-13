@@ -157,7 +157,7 @@ static int shader_compile_admit(void) {
 struct warm_rep_key { void *sh[RP_PROG_STAGES]; struct nvk_warm_draw draw; };
 struct lp_prepared;
 // 事实复用的探查键（nvk_shader_fact_cache.h 头注释）：编译器探查过的贴图事实位置。p 指向会话级只增区，条目按值拷也安全。
-#define FACT_PROBE_HARD 4096   // 探查记录按程序真实需要动态长度存；这是防异常的硬顶（远超实测，超了打红计数、整程序不进复用），不是容量（12-12 总指挥）
+#define FACT_PROBE_HARD 4096   // 探查记录按程序真实需要动态长度存；这是防异常的硬顶（远超实测，超了打红计数、整程序不进复用），不是容量（12-12）
 struct fact_probe { uint32_t handle; int32_t cb; uint8_t st; };   // cb 可为打包值（用户常量缓冲里的分离句柄，如 0x11000F）
 struct fact_probes { uint16_t n; uint8_t on; const struct fact_probe *p; };
 struct entry { struct rp_prog prog; struct nvk_prog_note_proof note_proof; struct nvk_warm_draw draw; struct lp_prepared *prepared; int failed; int warm; int warm_hit; uint8_t nowindow_seed; uint8_t nowindow_reused; uint8_t numeric_checked; struct s2a_frag_outputs outputs; uint8_t outputs_unknown; uint8_t fact_ok; uint32_t fact_mask[4]; struct fact_probes fact_probes; uint8_t res_ok; uint8_t res_key[32]; uint8_t seen; };   // res_key：这份程序的结果合并比对键（结果摘要 / 负载长度 / 阶段数 / c1 的 SHA-256，见 alias_key_hash；结果合并 #1355）；seen：rp_shader_reset 按「同一 entry 只释放一次」去重时的临时标记   // fact_*：结果字节里读出的「编译器实际读了哪些绑定事实」（nvk_shader_fact_cache.h），work_run 里算好，发布后由提交线程入表   // warm：预热带发布；warm_hit：已被真实 draw 采用过一次（验收计数口径）
