@@ -44,6 +44,10 @@ on:
         description: '检出这个提交构建（发版填草稿记的发版提交；留空用触发的 ref）'
         required: false
         type: string
+      onphone_stage_key:
+        description: 'iOS 壳带的手机出包暂存指纹（16 位十六进制；发版时由 Mac 候选给，没有暂存的壳留空）'
+        required: false
+        type: string
       upload_release:
         description: '把 AppImage 附到 shell_release 指的 Release（可以是草稿）'
         required: false
@@ -102,6 +106,8 @@ jobs:
       S2A_SHELL_RELEASE: ${{ inputs.shell_release || (github.ref_type == 'tag' && github.ref_name) || vars.S2A_SHELL_RELEASE || 'latest' }}
       # 发版构建（给了发版提交或在 tag 上）：缺时区数据直接红；版本号取 shell_release
       S2A_RELEASE_COMMIT: ${{ inputs.release_commit }}
+      # 壳带手机出包暂存时，暂存是 Mac 编的二进制、这里算不出：用 Mac 算好的指纹算出同一个 iOS 壳号（pack/shell/manifest.py）
+      S2A_ONPHONE_STAGE_KEY: ${{ inputs.onphone_stage_key }}
     steps:
       - name: 检出（tag 构建要完整历史，manifest 里记提交号）
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -558,6 +564,8 @@ jobs:
       S2A_FONTS_URL: ${{ vars.S2A_FONTS_URL }}
       S2A_SHELL_RELEASE: ${{ inputs.shell_release || (github.ref_type == 'tag' && github.ref_name) || vars.S2A_SHELL_RELEASE || 'latest' }}
       S2A_RELEASE_COMMIT: ${{ inputs.release_commit }}
+      # 壳带手机出包暂存时，暂存是 Mac 编的二进制、这里算不出：用 Mac 算好的指纹算出同一个 iOS 壳号（pack/shell/manifest.py）
+      S2A_ONPHONE_STAGE_KEY: ${{ inputs.onphone_stage_key }}
     steps:
       - name: 检出
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
