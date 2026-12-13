@@ -26,7 +26,6 @@
 void nvn_hle_queue_enter(void *q);   // hle_nvn.c
 void nvn_hle_piece_begun(void);
 int s2a_guest_tick_from_host_ns(uint64_t host_ns, uint64_t *out);
-#include "rp_frame_gap.h"
 uint64_t s2a_guest_tick_hz(void);
 uint64_t s2a_guest_tick(void);       // 运行时：游戏的系统计数器（与游戏自己读到的同一个钟）
 
@@ -50,8 +49,8 @@ const char *rp_op_name(uint32_t op) { return op < OP_NVN2_END_ && k_op_name[op] 
 
 // ---------- 提交 ----------
 // 固定地址的段属结果：mid 回调不能碰仍会 realloc 的 post 表。最后一段回调后统一回收。
-struct ts_segment { struct ts_segment *next; uint32_t count; nvn_gpu_timestamp_result values[NVN_GPU_TIMESTAMP_SLOTS]; };
-struct post { volatile uint32_t *val; uint32_t mode, v; uint64_t report; uint32_t type; struct ts_segment *ts; uint32_t slot; uint8_t dev, tracked; };   // dev：ts 里是设备钟（报告时刻真先后）。完成后写事件值（mode 0 写 / 1 加）；report 非 0 = 计数器报告的写回地址
+struct ts_segment { struct ts_segment *next; uint64_t frame, gap_ns; uint32_t count; nvn_gpu_timestamp_result values[NVN_GPU_TIMESTAMP_SLOTS]; };
+struct post { volatile uint32_t *val; uint32_t mode, v; uint64_t report; uint32_t type; struct ts_segment *ts; uint32_t slot; uint8_t dev, tracked, calibrated; };   // dev：ts 里是设备钟（报告时刻真先后）。完成后写事件值（mode 0 写 / 1 加）；report 非 0 = 计数器报告的写回地址
 struct occ_ev { uint32_t pos; uint32_t report; uint64_t addr; };   // 遮挡计数的事件：发生时本段已经开过 pos 个槽；report 0 = 复位、1 = 报告（写回 addr）
 struct gw_ev { uint64_t pool_key, id, readback_plus_one; };   // 本段里 GPU 写进池的一段（rp_buf_gpu_write_note 的登记）
 struct sub { struct ts_segment *ts_head, *ts_current; uint32_t refs; /* 录制者/末段回调持一引用，每个 mid 回调另持一引用。 */
@@ -207,10 +206,8 @@ static void busy_done(uint64_t commit, uint64_t done, int pre) {   // pre：前�
 // 从进程开始累计、不随 5 秒窗口清零（帧回放逐遍读差值）：*pre = 前置段（池镜像 / 贴图上传等传输），返回值 = 本次提交自己的段（主段 + 中途段）
 uint64_t rp_gpu_busy_total_ns(uint64_t *pre) { if (pre) *pre = __atomic_load_n(&g_busy_pre_total, __ATOMIC_ACQUIRE); return __atomic_load_n(&g_busy_total, __ATOMIC_ACQUIRE); }
 // 前置段的提交时刻：提交前分配，由完成回调 pre_done 带上、在回调里释放（失败段也恰好回调一次，见 nvn_backend.h 的提交契约）。
-struct pre_note { uint64_t t_commit, frame; };
-static struct rp_gap g_gap;   // 完成回调独占（完成线程按提交次序逐个调，同线程写、同线程读）
-static struct pre_note *pre_note_make(void) { struct pre_note *p = malloc(sizeof *p); if (p) { p->t_commit = now_ns(); p->frame = rp_frame(); } return p; }
-static void gap_done(uint64_t frame, const nvn_gpu_done *d) { if (d->time_kind == NVN_GPU_TIME_DEVICE) rp_gap_add(&g_gap, frame, d->gpu_t0, d->gpu_t1); }
+struct pre_note { uint64_t t_commit; };
+static struct pre_note *pre_note_make(void) { struct pre_note *p = malloc(sizeof *p); if (p) p->t_commit = now_ns(); return p; }
 static uint64_t g_bad_readback_fence;   // 后端违背借用契约时，不发布这段或之后的副作用。
 static uint64_t g_done_fence;  // 已完成的最大围栏值（完成回调写，提交线程读）
 static uint64_t g_occ_acc;     // 遮挡计数：自上次复位以来已完成的各槽之和（只在完成回调里动）
@@ -281,7 +278,6 @@ static void idle_account(int was_idle, uint64_t t_call) {
 static void pre_done(void *user, const nvn_gpu_done *d) {
     seg_done_note(d);
     struct pre_note *p = user;
-    if (p) gap_done(p->frame, d);
     if (d->status == NVN_GPU_DONE_FAILED) {
         if (rp_res_byte_upload_failed) rp_res_byte_upload_failed();
         red("前置段失败：%s", d->why ? d->why : "?");
@@ -336,8 +332,24 @@ static uint64_t g_ts_fallbacks;
 static uint64_t g_ts_true_n[2];   // 往前推了的 / 取不到照旧的
 void rp_ts_true_stats(uint64_t w[2]) { for (int i = 0; i < 2; i++) w[i] = __atomic_load_n(&g_ts_true_n[i], __ATOMIC_RELAXED); }
 uint64_t rp_timestamp_fallback_take(void) { return __atomic_exchange_n(&g_ts_fallbacks, 0, __ATOMIC_RELAXED); }
-static void ts_capture(struct ts_segment *t, const nvn_gpu_done *d) {
-    if (!t || d->status == NVN_GPU_DONE_FAILED || !d->timestamps) return;
+// 校准报告的写回顺序独立于段计时。缺段时长、查询无效、槽满时仍会写回，下一条也要看见它。
+static struct ts_published { uint64_t frame, raw, tick; } g_ts_published[RP_GAP_RING];
+static uint64_t ts_publish_tick(uint64_t frame, uint64_t raw, uint64_t idle) {
+    struct ts_published *prev = &g_ts_published[frame % RP_GAP_RING];
+    uint64_t tick = idle && rp_gt_gap_ok(frame) ? rp_gap_report_tick(raw, idle, s2a_guest_tick_hz()) : raw;
+    // 只阻止扣缝新引入的逆序，原始报告本就逆序时不抬高后条。
+    if (prev->frame == frame && raw >= prev->raw && tick < prev->tick) tick = prev->tick;
+    *prev = (struct ts_published){frame, raw, tick};
+    return tick;
+}
+
+static void ts_capture(struct ts_segment *t, const nvn_gpu_done *d, uint64_t frame) {
+    if (!t) return;
+    t->frame = frame;
+    if (d->status == NVN_GPU_DONE_FAILED || !d->timestamps) return;
+    // 末段才统一落报告。校准时刻只扣报告所在段之前的空等，不能倒扣之后才发生的空等。
+    if (d->time_kind == NVN_GPU_TIME_DEVICE && d->status == NVN_GPU_DONE_OK)
+        t->gap_ns = rp_gt_gap_idle(frame);
     for (uint32_t i = 0; i < t->count && i < d->ntimestamps; i++) t->values[i] = d->timestamps[i];
 }
 static void ts_free(struct sub *s) { struct ts_segment *t = s->ts_head;
@@ -429,8 +441,7 @@ static void sub_done(void *user, const nvn_gpu_done *d) {
         failure = (nvn_gpu_done){.status = NVN_GPU_DONE_FAILED, .why = "回写暂存缺少完整的 CPU 可见数据"};
         d = &failure;
     }
-    gap_done(s->frame, d);
-    ts_capture(s->ts_current, d);
+    ts_capture(s->ts_current, d, s->frame);
     uint64_t t_done = now_ns();
     if (s->t_commit) { pf_add(RP_PERF_DONE_NS, t_done - s->t_commit); pf_add(RP_PERF_DONE_N, 1); }
     if (d->status != NVN_GPU_DONE_FAILED) busy_done(s->t_commit, t_done, 0);   // 失败段没执行：不算显卡忙
@@ -446,10 +457,10 @@ static void sub_done(void *user, const nvn_gpu_done *d) {
             rp_buf_gpu_write_land_masked(w->pool_key, w->id, 1, staged, &d->readback_masks[i]);
         else rp_buf_gpu_write_land_ex2(w->pool_key, w->id, executed, staged, late);
     }
-    const uint64_t gap_ns = d->time_kind == NVN_GPU_TIME_DEVICE ? rp_gap_idle(&g_gap, s->frame) : 0;   // 这一帧到此为止各段之间显卡空等了多久
+    const uint64_t gap_ns = d->time_kind == NVN_GPU_TIME_DEVICE ? rp_gt_gap_idle(s->frame) : 0;   // 这一帧到此为止各段之间显卡空等了多久
     // 报告时刻真先后：这次提交最后一条时间戳报告的设备钟，前面各条按到它为止的真活往前推（最后一条的时刻不变）。没有 = 整次提交照旧
     uint64_t ts_last = 0; int ts_last_i = -1;
-    if (d->status == NVN_GPU_DONE_OK && d->time_kind == NVN_GPU_TIME_DEVICE)
+    if (d->status == NVN_GPU_DONE_OK && d->time_kind == NVN_GPU_TIME_DEVICE && rp_gt_gap_ok(s->frame))
         for (int i = s->n - 1; i >= 0 && ts_last_i < 0; i--)
             if (s->p[i].report && (s->p[i].type == NVN_COUNTER_TYPE_TIMESTAMP || s->p[i].type == NVN_COUNTER_TYPE_TIMESTAMP_TOP)) {
                 if (!s->p[i].dev || !s->p[i].ts || !s->p[i].ts->values[s->p[i].slot].dev_valid) break;
@@ -461,6 +472,7 @@ static void sub_done(void *user, const nvn_gpu_done *d) {
                 // 其余管线统计类计数值写 0（同 nvn_mtl.m 提交完成回调里的写法）。无时间戳能力或槽满时明确回落既有 guest tick。
                 // 条件渲染开着时时间戳类的计数值也写 0，同真机（游戏拿两条报告的计数值做条件，见 rc_value）
                 uint64_t t;
+                uint64_t idle = 0;
                 const int timestamp = s->p[i].type == NVN_COUNTER_TYPE_TIMESTAMP || s->p[i].type == NVN_COUNTER_TYPE_TIMESTAMP_TOP;
                 if (timestamp && d->status == NVN_GPU_DONE_FAULT) {
                     nvn_unimpl("timestamp", "fault", NULL); t = s2a_guest_tick();
@@ -470,9 +482,12 @@ static void sub_done(void *user, const nvn_gpu_done *d) {
                     const nvn_gpu_timestamp_result *v = &s->p[i].ts->values[s->p[i].slot];
                     if (!v->valid || !s2a_guest_tick_from_host_ns(v->host_ns, &t)) {
                         nvn_unimpl("timestamp", "result_unavailable", NULL); t = s2a_guest_tick();
-                    }
+                    } else if (d->status == NVN_GPU_DONE_OK) idle = s->p[i].ts->gap_ns;
                 } else t = s2a_guest_tick(); // 无能力 / 超额：明确计数的既有回落
-                if (gap_ns && timestamp) t = rp_gap_report_tick(t, gap_ns, s2a_guest_tick_hz());   // 帧内段间空不算进游戏量的显卡时间；开头（TIMESTAMP_TOP）与结束两条同减：本来就是同一时刻，差不变（不给游戏负的差）
+                if (timestamp && s->p[i].calibrated) {
+                    const uint64_t frame = s->p[i].ts ? s->p[i].ts->frame : s->frame;
+                    t = ts_publish_tick(frame, t, idle);
+                } else if (timestamp && gap_ns) t = rp_gap_report_tick(t, gap_ns, s2a_guest_tick_hz());
                 if (timestamp && ts_last_i >= 0 && i < ts_last_i) {
                     const nvn_gpu_timestamp_result *v = s->p[i].dev ? &s->p[i].ts->values[s->p[i].slot] : NULL; uint64_t act = 0;
                     const int ok = v && v->dev_valid && rp_gap_active(&g_gap, s->frame, v->dev_ns, ts_last, &act);
@@ -657,6 +672,9 @@ int rp_cold_submit_scope(nvn_gpu_cmd cmd, nvn_gpu_cmd *pre) {
 }
 
 void rp_exec_reset(void) {   // 会话收尾：遮挡计数与条件渲染的账清掉
+    memset(&g_gap, 0, sizeof g_gap);
+    for (int i = 0; i < RP_GT_FRAMES; ++i) atomic_store(&g_rp_gt_frames[i].untagged, 0);
+    memset(g_ts_published, 0, sizeof g_ts_published);
     __atomic_store_n(&g_bad_readback_fence, 0, __ATOMIC_RELEASE);
     g_occ_used = g_occ_counting = g_occ_seg = g_occ_pass = 0; g_occ_cur = -1; g_occ_next = 0; g_occ_acc = 0;
     g_rc_skip = g_rc_active = 0; g_rc_npend = g_rc_nsub = 0; if (g_rc_occ) memset(g_rc_occ, 0, (size_t)g_rc_ocap * 8); g_rc_on = 0;
@@ -687,8 +705,7 @@ struct mid { struct ts_segment *ts; struct sub *s; uint32_t base; uint8_t counte
 static void mid_done(void *user, const nvn_gpu_done *d) {   // 中途交的段完成：遮挡槽的结果先攒进所属提交（它的最后一段还没完成：段按提交顺序完成）
     seg_done_note(d);
     struct mid *m = user;
-    if (m) gap_done(m->frame, d);
-    if (m) ts_capture(m->ts, d);
+    if (m) ts_capture(m->ts, d, m->frame);
     if (d->status == NVN_GPU_DONE_FAILED) {
         if (rp_res_byte_upload_failed) rp_res_byte_upload_failed();
         red("中途交的段失败：%s", d->why ? d->why : "?");
@@ -812,7 +829,7 @@ static void seg_cut(int next_occ) {
     if (g_occ_seg && !g_sub->oc) g_sub->oc = calloc(2048, sizeof *g_sub->oc);
     __atomic_add_fetch(&g_sub->refs, 1, __ATOMIC_ACQ_REL); m->counted = 1;
     g_sub->ts_current = NULL;
-    seg_commit_note(g_fence + g_mid + 1); if (!nvn_gpu_ok(rp_gt_commit(c, g_fence + ++g_mid, mid_done, m, rp_frame(), &err))) red("中途交段失败：%s", err.why);
+    seg_commit_note(g_fence + g_mid + 1); if (!nvn_gpu_ok(rp_gt_commit(c, g_fence + ++g_mid, mid_done, m, m->frame, &err))) red("中途交段失败：%s", err.why);
     idle_account(was_idle, t_call);
     pf_add(RP_PERF_SUBS, 1);
     g_occ_base = g_occ_next; g_occ_cur = -1; g_seg_serial++;
@@ -894,7 +911,7 @@ static uint64_t sub_commit_body(int *committed_ok) {
     if (s && (s->n || s->noe || s->ngw)) { pf_add(RP_PERF_FX_SUBS, 1); pf_add(RP_PERF_FX_OCC, (uint64_t)s->noe); pf_add(RP_PERF_FX_GW, (uint64_t)s->ngw); }   // 这次提交做完时有东西要写回游戏内存（事件、计数器报告、遮挡结果、GPU 写的缓冲）
     rc_commit(f);
     sub_record_readback(s, c);
-    seg_commit_note(f); RP_TC("s2a.inflight", __atomic_add_fetch(&g_tr_inflight, 1, __ATOMIC_RELAXED)); if (!nvn_gpu_ok(rp_gt_commit(c, f, sub_done, s, rp_frame(), &err))) red("提交失败：%s", err.why);
+    seg_commit_note(f); RP_TC("s2a.inflight", __atomic_add_fetch(&g_tr_inflight, 1, __ATOMIC_RELAXED)); if (!nvn_gpu_ok(rp_gt_commit(c, f, sub_done, s, s ? s->frame : rp_frame(), &err))) red("提交失败：%s", err.why);
     pf_add(RP_PERF_SEG_MAIN, 1);
     idle_account(was_idle, t_call);
     pf_add(RP_PERF_COMMIT_NS, now_ns() - t0); pf_add(RP_PERF_SUBS, 1);
@@ -1325,6 +1342,7 @@ static void post_report(uint64_t addr, uint32_t type) {
     if (type == NVN_COUNTER_TYPE_TIMESTAMP || type == NVN_COUNTER_TYPE_TIMESTAMP_TOP) {
         nvn_gpu_caps caps; nvn_gpu_caps_get(&caps);
         p.tracked = (uint8_t)rpend_add(addr);
+        p.calibrated = !!(caps.caps & NVN_GPU_CAP_REPORT_TIMESTAMP);
         const int dev = !(caps.caps & NVN_GPU_CAP_REPORT_TIMESTAMP) && (caps.caps & NVN_GPU_CAP_REPORT_TS_DEVICE)
                         && nvn_plat_flag("nvk_ts_true", 1);   // 关：不录设备钟，走无能力回落（完成回调同一刻写），见 g_ts_true_n 上的注释
         if (g_cmd && ((caps.caps & NVN_GPU_CAP_REPORT_TIMESTAMP) || dev)) {

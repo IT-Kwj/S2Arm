@@ -42,6 +42,7 @@
 #include "backend_vulkan_dirty_copy_spv.h"
 #include "nvn_vk_fp16_store.h"
 #include "nvn_backend.h"
+#include "nvn_vk_gpu_time.h"
 #include "../../../runtime/include/s2a_hostapi.h"
 #include "nvn_vk_cold_guard.h"
 #include "nvn_refl.h"
@@ -699,9 +700,10 @@ struct nvn_gpu_cmd_s {
     struct { uint64_t digest, src_key; uint32_t x, y, z; uint8_t ind, dirty, half, xfer_bar, pre; } tsd[TS_DISP_MAX];
     uint32_t ntsd;
     VkQueryPool gtq;                         // 逐帧 GPU 时间（#48 P8）：段首尾各一个时间戳（设备支持时间戳时每段都有；开着 nvk_diag 的 GPUTIME 位 时改用 tsq 的 0 / 1 两槽，不另建）
-    uint64_t gt_commit_ns, gt_ns;            // 交给队列前的主机时刻；完成后算出的本段 GPU 独占时长（纳秒，gpu_time_take）
+    uint64_t gt_commit_ns;   // 交给队列前的主机时刻
+    struct nvk_gt_sample gt;
     uint64_t adpf_session, adpf_seq;        // 开段时记录，完成时用原会话和帧号
-    uint8_t gt_ok;                           // 1 = gt_ns 可信：完成回调按 NVN_GPU_TIME_DURATION 报给回放层
+    uint8_t gt_ok;                           // 1 = gt 可信，见 gpu_time_take
     VkCommandBuffer init_cb;                 // 本池复用的前置命令缓冲；本段需要时录入图像转布局 / 时间戳重置
     struct nvn_gpu_tex_s **newimg;           // 上面那个命令缓冲转的图像（各持一份引用，段完成时归还；段没执行则放回待转表）
     uint32_t n_newimg;
@@ -883,8 +885,8 @@ struct nvn_gpu_vk {
     uint64_t report_corr_dev;    // 自校修正附带的不确定度（探针窗口半宽）
     uint32_t gt_bits;            // 逐帧 GPU 时间（gpu_time_open）：图形队列时间戳有效位；0 = 不打时间戳，完成回调报 NVN_GPU_TIME_NONE
     float gt_period;             // 每个计数多少纳秒（limits.timestampPeriod）
-    uint64_t gt_prev_end;        // [worker] 上一段的 GPU 结束计数（gt_have_prev = 1 时有效）：本段与它重叠的部分不算，见 gpu_time_take
-    int gt_have_prev;
+    struct nvk_gt_clock gt_clock;   // [worker] 游戏段独占账与连续设备钟
+    int gt_device;
     uint64_t adpf_prev_epoch, adpf_prev_end;  // [worker] ADPF 另计呈现段，按会话扣除重叠
     int adpf_have_prev;
     uint64_t gt_bad;             // [worker] 时间戳不可用或时长不可能、没报时长的段数
@@ -2752,13 +2754,14 @@ static void report_timestamp_open(void) {
 }
 
 // 逐帧 GPU 时间（#48 P8，维护者 issuecomment-7236819314 定）：每段首尾各写一个时间戳，段完成时把它在 GPU 上的时长报给回放层
-//   （nvn_gpu_done.time_kind = DURATION，gpu_dur_ns），回放层按帧累计成 nvn_be_gpu_ms，前端的档位梯子 / 帧步 / 长帧行用它。
-//   只报时长、不报主机时刻，所以不要校准扩展：图形队列的 timestampValidBits 非 0、timestampPeriod 有效就开。
+//   图形队列的 timestampValidBits 非 0、timestampPeriod 有效就能报独占时长，档位梯子 / 帧步 / 长帧行均按 gpu_dur_ns 累计。
+//   校准报告可用且 nvk_gpu_time_device 打开时另报 DEVICE 段边界供回放扣缝，否则只给 DURATION，保留无校准时的 CPU 回落。
 //   不支持时间戳时一段也不打，完成回调恒报 NONE，回放层每帧都是「没有读数」（-1），梯子按没有读数不降不升。
 //   开关 nvk_gpu_time（缺省 1；0 = 不打时间戳，同不支持，只给对照和驱动出问题时退回）
 static void gpu_time_open(void) {
     const struct s2a_vk_device *d = g.dev;
-    g.gt_bits = 0; g.gt_period = 0; g.gt_prev_end = 0; g.gt_have_prev = 0; g.gt_bad = 0;
+    g.gt_bits = 0; g.gt_period = 0; g.gt_clock = (struct nvk_gt_clock){0}; g.gt_bad = 0;
+    g.gt_device = nvk_gt_device_enabled(g.report_calibrate != NULL, nvn_plat_flag("nvk_gpu_time_device", 1));
     g.adpf_prev_epoch = g.adpf_prev_end = 0; g.adpf_have_prev = 0;
     const float period = d->properties.limits.timestampPeriod;
     uint32_t n = 0, bits = 0;
@@ -2780,7 +2783,7 @@ static void gpu_time_open(void) {
     }
     g.gt_bits = bits;
     g.gt_period = period;
-    snprintf(line, sizeof line, "GPU 时间：每段首尾各一个时间戳（有效位 %u、每计数 %.3f 纳秒）", bits, (double)period);
+    snprintf(line, sizeof line, "GPU 时间：每段首尾各一个时间戳（有效位 %u、每计数 %.3f 纳秒）device=%d", bits, (double)period, g.gt_device);
     nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);
 }
 
@@ -2923,8 +2926,7 @@ static void segment_done(struct vk_segment *s, int status, int code, const char 
     d.why = why;
     d.time_kind = NVN_GPU_TIME_NONE;
     if (status != NVN_GPU_DONE_FAILED && s->cmd && s->cmd->gt_ok) {   // 逐帧 GPU 时间：本段在 GPU 上的独占时长（gpu_time_take）
-        d.time_kind = NVN_GPU_TIME_DURATION;
-        d.gpu_dur_ns = s->cmd->gt_ns;
+        nvk_gt_publish(&d, s->cmd->gt);
     }
     d.occlusion = NULL;
     d.nocclusion = 0;
@@ -3236,23 +3238,10 @@ static void dirty_land_resolve(struct nvn_gpu_cmd_s *c);
 //   （同 Metal nvn_mtl.m gpu_tag_done 的独占时间：一帧切成多段时各段首尾相加会重复计）。段按提交顺序在 worker 上完成，上一段就是刚处理完的那段。
 //   拿不到就不报（这一段所在的帧没有读数）：结果不可用、开始晚于结束、或首尾跨度比提交到现在的墙钟还长（不可能，计数器或驱动出错）
 //   上屏段只供 ADPF 计时。档位梯子的游戏工作量排除上屏段，沿用自己的重叠边界（#2348 复审）。
-static uint64_t gpu_time_without_overlap(uint64_t t0, uint64_t t1, int64_t span,
-                                         uint64_t *prev_end, int *have_prev) {
-    int64_t ticks = span;
-    if (*have_prev) {
-        const int64_t overlap = s2a_ts_wrap_diff(*prev_end, t0, g.gt_bits);
-        if (overlap > 0) ticks = overlap >= span ? 0 : span - overlap;
-    }
-    if (!*have_prev || s2a_ts_wrap_diff(t1, *prev_end, g.gt_bits) > 0) {
-        *prev_end = t1;
-        *have_prev = 1;
-    }
-    return (uint64_t)((double)ticks * g.gt_period);
-}
-
 static int gpu_time_take(struct vk_segment *s, int adpf, uint64_t *adpf_ns) {
     struct nvn_gpu_cmd_s *c = s->cmd;
     VkQueryPool q = c ? (c->tsq ? c->tsq : c->gtq) : VK_NULL_HANDLE;
+    if (!q || s->internal) g.gt_clock.connected = 0;
     if (!q || !g.gt_bits || (s->internal && !adpf)) return 0;
     uint64_t r[2][2] = {{0, 0}, {0, 0}};   // [槽][值, 可用]
     const VkResult qr = vkGetQueryPoolResults(g.d, q, 0, 2, sizeof r, r, sizeof r[0], VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
@@ -3260,6 +3249,7 @@ static int gpu_time_take(struct vk_segment *s, int adpf, uint64_t *adpf_ns) {
     const int64_t span = s2a_ts_wrap_diff(t1, t0, g.gt_bits);
     const double span_ns = (double)span * g.gt_period;
     if (qr != VK_SUCCESS || !r[0][1] || !r[1][1] || span < 0 || span_ns > (double)wall + 1e6) {
+        g.gt_clock.connected = 0;
         const uint64_t n = ++g.gt_bad;
         if (!(n & (n - 1))) {   // 第 1、2、4、8… 次各打一行，带全部输入
             char line[240];
@@ -3271,7 +3261,7 @@ static int gpu_time_take(struct vk_segment *s, int adpf, uint64_t *adpf_ns) {
         return 0;
     }
     if (!s->internal) {
-        c->gt_ns = gpu_time_without_overlap(t0, t1, span, &g.gt_prev_end, &g.gt_have_prev);
+        c->gt = nvk_gt_take(&g.gt_clock, t0, t1, span, g.gt_bits, g.gt_period, g.gt_device);
         c->gt_ok = 1;
     }
     if (adpf) {
@@ -3279,7 +3269,7 @@ static int gpu_time_take(struct vk_segment *s, int adpf, uint64_t *adpf_ns) {
             g.adpf_prev_epoch = c->adpf_session;
             g.adpf_have_prev = 0;
         }
-        *adpf_ns = gpu_time_without_overlap(t0, t1, span, &g.adpf_prev_end, &g.adpf_have_prev);
+        *adpf_ns = nvk_gt_exclusive(t0, t1, span, g.gt_bits, g.gt_period, &g.adpf_prev_end, &g.adpf_have_prev);
     }
     return adpf;
 }
