@@ -12,7 +12,12 @@ vk_headers="$repo/build/c883-ndk"
 if [ ! -f "$vk_headers/vulkan/vulkan_core.h" ]; then
     . "$repo/android/tools/ndk_toolchain.sh"
     ndk=$(s2a_ndk_resolve)
-    vk_headers="$ndk/toolchains/llvm/prebuilt/$(s2a_ndk_prebuilt_tag "$ndk")/sysroot/usr/include"
+    sysinc="$ndk/toolchains/llvm/prebuilt/$(s2a_ndk_prebuilt_tag "$ndk")/sysroot/usr/include"
+    # 只摆 Vulkan 两个头目录（同 run.sh 的 build/c883-ndk）：整个 sysroot 放进 -I 会让宿主 cc 读到 bionic 的
+    # stdio.h / string.h（clang 专用语法），单跑本夹具或变异用例先于 run.sh 跑时整批编不过
+    vk_headers="$out/ndk-vk"
+    mkdir -p "$vk_headers"
+    cp -R "$sysinc/vulkan" "$sysinc/vk_video" "$vk_headers/"
 fi
 inc=(-I "$vk_headers")
 for d in android/tests/vkhost android/tests/vk graphics/nvn graphics/nvn/replay graphics/nvn/gfx/nvn graphics/nvn/gfx/nvn/include graphics/nvn/gfx/tex android/native android/native/nvn android/native/direct runtime/include; do
