@@ -1061,7 +1061,13 @@ static void *thread_main(void *p) {
     s2a_thread_stop_point();
 #if (defined(__ANDROID__) || defined(__OHOS__))
     int s2a_android_runtime_enter_guest_thread(void);
-    if (s2a_android_runtime_enter_guest_thread()) die("Android guest线程准入失败");
+    int admit = s2a_android_runtime_enter_guest_thread();
+    if (admit == S2A_GUEST_ADMIT_STOPPING) {   // 玩家正在退出：宿主已请求停局，服务层不收新线程。等停局标志立起来，照常收掉本线程，不当故障停
+        void s2a_thread_terminal_stop_point(void);
+        while (!atomic_load(&g_session_stop)) usleep(1000);
+        s2a_thread_terminal_stop_point();   // 不返回
+    }
+    if (admit) die("Android guest线程准入失败 %d", admit);
 #endif
     // S2A_CORES：进游戏代码前先取核（同 Horizon：线程被调度上核才开始跑）；原先到第一次系统调用才取，期间不持核在跑、同核可 ≥2（调度计数 / t_thread ⑯ 抓到）。
     // 走系统调用出口同一条路：等核期间算在系统调用里（暂停方不去 Mach 挂起它），出来前认暂停

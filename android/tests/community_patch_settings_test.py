@@ -111,7 +111,10 @@ public class PatchProbe {
   CommunityPatchSettings.setFullscreen(act,T,wst,true);
   ck("1".equals(fs.data.get(T))&&"wsauto:f".equals(prefs.data.get(T)),"on: family back in the patch list");
   i=new Intent(); CommunityPatchSettings.copyToLaunch(act,i,T); ck(!i.hasExtra(CommunityPatchSettings.EXTRA_WIDESCREEN),"on with an adaptive patch: the patch fills the screen, no widescreen extra");
-  act.assets.files.put("game/modules/exefs/cpatch.tsv","id\tmodule\tbit\tcat\tname\tlicense\tsrc\twrites\ton\nwidescreen:p\tmain\t0\tw\tA\t\tp.pchtxt\t\t1\n"); prefs.data.remove(T);   // 只有普通宽屏补丁、没有 wsauto: 族
+  act.assets.files.put("game/modules/exefs/cpatch.tsv","id\tmodule\tbit\tcat\tname\tlicense\tsrc\twrites\ton\nwidescreen:p\tmain\t0\tw\tA\t\tp.pchtxt\t\t1\n"); prefs.data.remove(T);   // 只有普通宽屏补丁、没有 wsauto: 族（#3151）
+  i=new Intent(); CommunityPatchSettings.copyToLaunch(act,i,T); ck(!i.hasExtra(CommunityPatchSettings.EXTRA_WIDESCREEN)&&!i.hasExtra(CommunityPatchSettings.EXTRA),"on with a plain widescreen patch: the patch fills the screen");
+  fs.data.put(T,"0"); i=new Intent(); CommunityPatchSettings.copyToLaunch(act,i,T); ck("none".equals(i.getStringExtra(CommunityPatchSettings.EXTRA))&&"0".equals(i.getStringExtra(CommunityPatchSettings.EXTRA_WIDESCREEN)),"off stored by an older version: the widescreen patch is dropped at launch");
+  fs.data.put(T,"1"); act.assets.files.put("game/modules/exefs/cpatch.tsv","id\tmodule\tbit\tcat\tname\tlicense\tsrc\twrites\ton\ngfx:p\tmain\t0\tg\tA\t\tp.pchtxt\t\t1\n");   // 没有铺满画面的补丁
   i=new Intent(); CommunityPatchSettings.copyToLaunch(act,i,T); ck("1".equals(i.getStringExtra(CommunityPatchSettings.EXTRA_WIDESCREEN)),"on without an adaptive patch: our full screen (1)");
   reset(); CommunityPatchSettings.apply(i); ck("1".equals(android.system.Os.env.get("S2A_WIDESCREEN"))&&"1".equals(android.system.Os.env.get("S2A_WIDEN_VERIFIED"))&&!android.system.Os.env.containsKey("S2A_CPATCH_ON"),"on without a patch: S2A_WIDESCREEN=1 + S2A_WIDEN_VERIFIED=1, patches untouched");
   Path content=tmp.resolve("games/"+T+"/revisions/r1"); Files.createDirectories(content); Files.writeString(content.resolve("s2a_caps.tsv"),"plat\tandroid\nwiden\t0\t# 强信号：宽屏画面坏\n");
@@ -126,6 +129,11 @@ public class PatchProbe {
   BootContract.next=new BootContract.Game(T,"exefs/main.patched.bin",null,false,null,"revisions/r1");
   ck(CommunityPatchSettings.table(act,T)==null,"content dir without a table: null");
   Files.writeString(rev.resolve("cpatch.tsv"),mk8d); ck(mk8d.equals(CommunityPatchSettings.table(act,T)),"content dir: file read");
+  // 真机导入后内容目录里的文件是指向 objects/ 的链接（GameInstall）：照样读得到
+  Path obj=Files.createDirectories(tmp.resolve("games/"+T+"/objects/5e")); Files.writeString(obj.resolve("5e42"),mk8d); Files.delete(rev.resolve("cpatch.tsv")); Files.createSymbolicLink(rev.resolve("cpatch.tsv"),rev.relativize(obj.resolve("5e42")));
+  ck(mk8d.equals(CommunityPatchSettings.table(act,T)),"content dir: symlink into objects read");
+  Files.delete(rev.resolve("cpatch.tsv")); Files.createSymbolicLink(rev.resolve("cpatch.tsv"),Path.of("gone")); ck(CommunityPatchSettings.table(act,T)==null,"content dir: dangling link = no table");
+  Files.delete(rev.resolve("cpatch.tsv")); Files.writeString(rev.resolve("cpatch.tsv"),mk8d);
   Path inPlace=Files.createDirectories(tmp.resolve("shared/exefs")); Files.writeString(inPlace.resolve("cpatch.tsv"),"x");
   BootContract.next=new BootContract.Game(T,"exefs/main.patched.bin",null,false,tmp.resolve("shared").toString(),"revisions/r1");
   ck("x".equals(CommunityPatchSettings.table(act,T)),"in-place root: read there");

@@ -84,6 +84,19 @@ session (`android/cs/audio/AAudioHardwareDeviceSession.cs`) multiplies by it
 before every write to the ring. 100 is a factor of exactly 1, so output is
 unchanged when it was never set. Not verified on a device.
 
+"Interface language" in the library panel's App section sets the app's own
+language, as on iOS (`S2AUILanguageKey`): Same as system, 简体中文, 繁體中文,
+English, 日本語, Español, Français, in the iOS order. **It takes effect after the
+app is closed and reopened**; the row says so, and so does a prompt after a
+change. The choice lives in `ui_language` in the app's private files (no file =
+same as system). Each process applies it once at start-up: `S2ArmApplication`
+and every activity and service wrap their base context with a configuration
+that only sets the locale, and the process default locale is set to it, so a
+game whose language is "Same as system" follows the interface language too
+(same as iOS). The system per-app language (`LocaleManager`, `localeConfig`) is
+not used: it switches live and would recreate the running game's activities,
+whose `configChanges` do not include `locale`. Not verified on a device.
+
 Cheats work as on iOS, from the in-game four-finger menu ("Cheats"); the library
 has no cheats entry (the maintainers keep the game page to Update and Export).
 Before the host starts, the `:game` process registers as a cheats host
