@@ -973,6 +973,41 @@ class ExfatAndroid(unittest.TestCase):
                 self.assertEqual((tx.path / 'romfs.std').read_bytes(), self.data)
                 tx.abort()
 
+    def test_pack_handoff(self):
+        # 两次打包用同一份字节。只读阶段的最后一份交给 pack，外部输入永远不能交。
+        import importlib.util
+        from pack.targets.android import package
+        spec = importlib.util.spec_from_file_location('android_make_pack', R / 'android/tools/make_pack.py')
+        packer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(packer)
+        nacp = self.x / 'control.nacp'
+        nacp.write_bytes(bytes(0x3038) + (1).to_bytes(8, 'little'))
+        scratch = (self.out / '.android-roots-test').resolve()
+        product = scratch / 'product'
+        product.mkdir(parents=True)
+        for directory in (product, self.x):
+            (directory / 'unpack.tsv').write_bytes(b'title_id\t0000000000000001\n')
+        expected = None
+        for mode in ('external', 'bake', 'busy', 'private'):
+            with self.subTest(mode=mode), patch.dict(os.environ, S2A_ANDROID_SCRATCH=str(scratch),
+                                                     S2A_VULKAN_PROFILE='profile' if mode == 'bake' else ''):
+                source = (self.x if mode == 'external' else product) / 'romfs.std'
+                if mode != 'external': source.write_bytes(self.data)
+                target = scratch / 'pack'
+                with contextlib.ExitStack() as stack:
+                    if mode == 'busy': stack.enter_context(patch.object(Path, 'rename', side_effect=PermissionError))
+                    packer.write_pack(str(target), [('romfs.std', str(source)), ('ctl/control.nacp', str(nacp))])
+                self.assertEqual((target / 'romfs.std').read_bytes(), self.data)
+                self.assertEqual(source.exists(), mode != 'private', mode)
+                if source.exists(): self.assertEqual(source.read_bytes(), self.data)
+                raw = (target / 'index.tsv').read_bytes()
+                package.image_pack(package.load_img(), source.parent, target, [])
+                actual = (raw, (target / 'game.img').read_bytes(), (target / 'index.tsv').read_bytes())
+                if expected is None: expected = actual
+                self.assertEqual(actual, expected)
+                target.rename(scratch / mode)
+        self.assertEqual((self.x / 'romfs.std').read_bytes(), self.data)
+
     def test_failure_and_parallel_jobs(self):
         from pack.orch import refresh
         import errno

@@ -786,6 +786,21 @@ def flatten_entries(entries):
     return [f for f in files if f is not None]
 
 
+def take_romfs(src, out):
+    # 一键出包专用：只接同一临时根下 product → pack，复用版本交接的同卷、独占与链接检查。
+    # 后续 describe 仍逐项核包内真文件；img.write 可直接从 pack/romfs.std 取原版。
+    scratch = os.environ.get('S2A_ANDROID_SCRATCH')
+    if not scratch or os.environ.get('S2A_VULKAN_PROFILE') or os.environ.get('S2A_CONSUME'):
+        return False
+    scratch = Path(scratch)
+    if Path(src) != scratch / 'product/romfs.std' or Path(out) != scratch / 'pack':
+        return False
+    if REPO not in sys.path:
+        sys.path.insert(0, REPO)
+    from pack.orch.roots import Roots
+    return Roots(scratch, scratch=scratch).handoff(scratch / 'product', Path(out))
+
+
 def write_pack(out, entries, force=False, graphics=None, static_cache=None, packed=None):
     # main 的替换前准入：旧包只有在所有模块都通过硬件/ABI 校验后才删除。
     for name, source in entries:
@@ -827,7 +842,10 @@ def write_pack(out, entries, force=False, graphics=None, static_cache=None, pack
         # link：out 刚整个新建、源是已提交的产物根 / 本次暂存，两边此后都不原地改写——--consume 下软链过去，不再把原始资源整份多拷一遍（filecopy）；
         #   只链要写进 game.img、写完即腾的大块原始输入（RAW_LINK）；派生件照拷：modules/ 要整个挪成 program/（split_program 只认真文件），
         #   shaders/ 直连库由 direct_library.py 逐个核「必须是普通文件」（防软链指到包外的库、哈希照样对得上）
-        copy_file(src, dst, progress=tk.step, link=rel.startswith(RAW_LINK))
+        if rel == 'romfs.std' and layer is None and not force and take_romfs(src, out):
+            tk.step(os.path.getsize(dst))
+        else:
+            copy_file(src, dst, progress=tk.step, link=rel.startswith(RAW_LINK))
         size = os.path.getsize(dst)
         tracked = layer is not None and layer.tracked(rel, src)
         if hit:
