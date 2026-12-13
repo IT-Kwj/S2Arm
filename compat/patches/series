@@ -750,3 +750,4 @@
 20261213-0402-guarded-bindless-handle.patch
 20261213-1855-cmif-domain-target-gone.patch
 20261214-1416-narrow-warp32.patch
+20261213-2019-spirv-txq-2d-depth.patch
