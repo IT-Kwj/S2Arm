@@ -168,8 +168,10 @@ static void run_burst_case(struct s2a_vk_device *dev, int flag_val, const char *
     GPU(nvn_gpu_buf_create((uint64_t)BURST_N * SLICE_BYTES, NVN_GPU_MEM_SHARED, NULL, &dst, &err));
     memset(nvn_gpu_buf_cpu(dst), 0xCC, (size_t)BURST_N * SLICE_BYTES);
 
-    uint8_t *src_pat = malloc(SLICE_BYTES);
-    REQUIRE(src_pat != NULL);
+    // nvn_gpu_arena_fill 在 DQ=1 时只排队、由录制线程稍后读来源：票号没等完之前来源不许改。每段各用一块来源，围栏过后才释放。
+    // （早先 16 段共用一块：关预热时每段冷建池的 vkAllocateCommandBuffers 会先清空录制队列，碰巧掩盖；预热后没有这次清空，读回就不符。）
+    uint8_t *src_all = malloc((size_t)BURST_N * SLICE_BYTES);
+    REQUIRE(src_all != NULL);
 
     if (nvn_gpu_seg_cost_take) {
         uint64_t z[8];
@@ -185,6 +187,7 @@ static void run_burst_case(struct s2a_vk_device *dev, int flag_val, const char *
         GPU(nvn_gpu_cmd_begin(NULL, &cmds[i], &err));
         nvn_gpu_slice sl = {0};
         GPU(nvn_gpu_arena_alloc(cmds[i], SLICE_BYTES, 256, &sl, &err));
+        uint8_t *src_pat = src_all + (size_t)i * SLICE_BYTES;
         for (size_t k = 0; k < SLICE_BYTES; k++)
             src_pat[k] = (uint8_t)((i * 37u + k * 13u + (k >> 8)) & 0xFFu);
         (void)nvn_gpu_arena_fill(cmds[i], &sl, src_pat, SLICE_BYTES);
@@ -229,7 +232,7 @@ static void run_burst_case(struct s2a_vk_device *dev, int flag_val, const char *
            tag, st[0], st[1], st[2], st[3],
            (unsigned long long)s1.hit, (unsigned long long)s1.miss, burst_b256, burst_cpool, bad_bytes);
 
-    free(src_pat);
+    free(src_all);
     nvn_gpu_buf_release(dst, NULL, NULL);
     GPU(nvn_gpu_close(5000000000ull, &err));
 }
