@@ -37,6 +37,26 @@ int test_drv0_prefix(void) {
     drv0_store(&a, &in);
     return drv0_lookup(&b, &out) && out.off == in.off;
 }
+// 在同一命令、同一段内选出落在相邻两组的输入。散列只用于选样，命中判据看实际绑定的切片。
+int test_drv_keys(nvn_gpu_cmd c, int st, int handles, uint32_t keys[2][4]) {
+    memset(g_drv0c, 0, sizeof g_drv0c);
+    memset(g_drv2c, 0, sizeof g_drv2c);
+    memset(&g_drv0c_next, 0, sizeof g_drv0c_next);
+    memset(&g_drv2c_next, 0, sizeof g_drv2c_next);
+    const int cs = st == NVN_GPU_SH_CS;
+    drv0_key a = {.c = (uintptr_t)c, .seg = rp_seg_serial(), .st = st, .has_ub = cs};
+    drv2_key b = {.c = c, .seg = rp_seg_serial(), .st = st};
+    int n[2] = {0};
+    for (uint32_t i = 1; i < 4096; i++) {
+        if (cs) { a.dim[0] = i; a.dim[1] = a.dim[2] = 1; }
+        else a.base_instance = i;
+        b.h[0] = i;
+        unsigned group = (handles ? drv2_hash(&b) : drv0_hash(&a)) % (DRV_CACHE_N / DRV_CACHE_WAYS);
+        if (group < 2 && n[group] < 4) keys[group][n[group]++] = i;
+        if (n[0] == 4 && n[1] == 4) return 1;
+    }
+    return 0;
+}
 """
 
 
@@ -111,6 +131,8 @@ def main():
              "2", "partial_skip_flushed"),
             ("图形键误读计算尾", "    if (k->has_ub) {", "    if (1) {", "0", "gfx_prefix_matches"),
             ("计算键漏掉计算尾", "    if (k->has_ub) {", "    if (0) {", "0", "dims_miss"),
+            ("驱动表写到别组", "uint32_t slot = base + *way;", "uint32_t slot = *way;", "0", "neighbor_kept"),
+            ("驱动表共用轮换位置", "&next[base / DRV_CACHE_WAYS]", "&next[0]", "0", "rotated"),
             ("DRV2 图像被组合槽覆盖", "if (r >= 32 && (!k.h[r] || (r - 32 < 8 && k.img[r - 32]))) continue;",
              "if (r >= 32 && !k.h[r]) continue;", "0", "drv2_image_overlap"),
         ]:

@@ -17,6 +17,7 @@ int test_bind_stage(nvn_gpu_cmd c, const struct rp_prog *pg, int st, uint32_t ba
                     int keep, int part, const nvn_gpu_view *tv, const nvn_gpu_samp *ts);
 void test_bind_dims(uint32_t x, uint32_t y, uint32_t z);
 int test_drv0_prefix(void);
+int test_drv_keys(nvn_gpu_cmd c, int st, int handles, uint32_t keys[2][4]);
 
 static uint32_t arena_u32(uint64_t off, uint32_t field) {
     uint32_t v;
@@ -88,6 +89,59 @@ static void t_drv2(void) {
     CHECK(g_fb[0][0].u.b.off != off && arena_u32(g_fb[0][0].u.b.off, 0x120) == 0x0c);
 }
 
+// 不走整组快退，直接核对驱动段内容、暂存偏移和是否重新分配。
+static uint64_t drv_slice(int st, int handles, uint32_t value) {
+    const int cs = st == NVN_GPU_SH_CS;
+    if (handles) rp_S.tex[st][0] = value;
+    else if (cs) test_bind_dims(value, 1, 1);
+    const uint32_t base = cs || handles ? 0 : value;
+    const int ok = test_bind_stage(&g_fake_cmd, &g_fprog, st, base, 0, 0, NULL, NULL);
+    CHECK(ok);
+    if (!ok) return UINT64_MAX;
+    const uint64_t off = cs ? g_cb[0].u.b.off : g_fb[0][0].u.b.off;
+    CHECK(arena_u32(off, handles ? 0x20 : cs ? 0x200 : 0x644) == value);
+    return off;
+}
+
+static void t_drv_sets(int st, int handles) {
+    memset(&rp_S, 0, sizeof rp_S);
+    g_fprog.nent[0] = 1;
+    g_fprog.ent[0][0] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_UBO,
+        .src_kind = handles ? NVN_RB_DRV2 : NVN_RB_DRV0, .count = 1};
+    uint32_t key[2][4];
+    const int found = test_drv_keys(&g_fake_cmd, st, handles, key);
+    CHECK(found);
+    if (!found) return;
+    uint64_t off[2][4];
+    for (int i = 0; i < 2; i++)
+        for (int j = 0; j < 2; j++) off[i][j] = drv_slice(st, handles, key[i][j]);
+    const uint64_t filled = g_arena_used;
+    for (int i = 0; i < 2; i++)
+        for (int j = 0; j < 2; j++) CHECK(drv_slice(st, handles, key[i][j]) == off[i][j]);
+    CHECK(g_arena_used == filled);
+
+    // 组 1 满后插入第三项，组 0 的两项都必须保留，新项应立即命中。
+    off[1][2] = drv_slice(st, handles, key[1][2]);
+    const int neighbor_kept = drv_slice(st, handles, key[0][0]) == off[0][0];
+    CHECK(neighbor_kept);
+    CHECK(drv_slice(st, handles, key[0][1]) == off[0][1]);
+    CHECK(drv_slice(st, handles, key[1][2]) == off[1][2]);
+    CHECK(drv_slice(st, handles, key[1][1]) == off[1][1]);
+
+    // 交错替换。组 0 的一次插入不能推进组 1 的轮换位置。
+    off[0][2] = drv_slice(st, handles, key[0][2]);
+    off[1][3] = drv_slice(st, handles, key[1][3]);
+    const int rotated = drv_slice(st, handles, key[1][2]) == off[1][2];
+    CHECK(rotated);
+    CHECK(drv_slice(st, handles, key[1][3]) == off[1][3]);
+    CHECK(drv_slice(st, handles, key[0][1]) == off[0][1]);
+    CHECK(drv_slice(st, handles, key[0][2]) == off[0][2]);
+    off[0][3] = drv_slice(st, handles, key[0][3]);
+    CHECK(drv_slice(st, handles, key[0][2]) == off[0][2]);
+    CHECK(drv_slice(st, handles, key[0][3]) == off[0][3]);
+    CHECK(drv_slice(st, handles, key[1][0]) != off[1][0]);
+}
+
 static void t_part(int mode) {
     static struct rp_prog pg;
     pg.nent[0] = 2;
@@ -125,6 +179,10 @@ int main(int argc, char **argv) {
         t_drv0();
         t_drv2();
         t_part(part ? atoi(part) : 0);
+        for (int handles = 0; handles <= 1; handles++) {
+            t_drv_sets(0, handles);
+            t_drv_sets(NVN_GPU_SH_CS, handles);
+        }
     }
     printf("bind_stage_fast: %d checks, %d failures\n", g_checks, g_fail);
     return S2A_T_RESULT("t_bind_stage_fast", g_fail);
