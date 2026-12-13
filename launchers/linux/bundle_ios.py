@@ -206,7 +206,8 @@ def main(argv=None) -> int:
     if args.impactor:
         # Linux 不随包 Impactor 的 AppImage：登录、签名都走 plumesign 命令行（pack/jobs/apple_login.py 的 appleLogin 作业、
         #   pack/orch/install_win.py 的 sign --apple-id），启动器不再单开一个 GUI 窗口。只收 plumesign + 许可，
-        #   哈希按 pack/jobs/impactor.py BUNDLED_LINUX 核对，不符拒打（同 Windows）
+        #   plumesign 由 build_portable.sh 在同一个低 glibc 容器里从钉住的源码（Impactor 树 + 补丁）现编、编出来就用：
+        #   来源靠钉源码保证，不钉二进制摘要（自编不可重复，钉摘要只会拦下能用的工具）；摘要照记进日志
         import hashlib
         sys.path.insert(0, str(ROOT / "pack/jobs"))
         import impactor
@@ -215,10 +216,7 @@ def main(argv=None) -> int:
         src = args.impactor.resolve() / impactor.PLUMESIGN_LINUX
         if not src.is_file():
             raise SystemExit(f"error: {args.impactor} has no {impactor.PLUMESIGN_LINUX}")
-        want = impactor.BUNDLED_LINUX.get(impactor.PLUMESIGN_LINUX)
-        got = hashlib.sha256(src.read_bytes()).hexdigest()
-        if want and got != want:
-            raise SystemExit(f"error: {impactor.PLUMESIGN_LINUX} SHA-256 is {got}, pinned {want}: refusing to package")
+        say(f"[bundle] plumesign ← {src}（SHA-256 {hashlib.sha256(src.read_bytes()).hexdigest()}）")
         shutil.copy2(src, d / impactor.PLUMESIGN_LINUX)
         (d / impactor.PLUMESIGN_LINUX).chmod(0o755)
         for lic in ("LICENSE-Impactor-MIT.txt", "LICENSE-apple-codesign-MPL-2.0.txt"):

@@ -316,7 +316,7 @@ PY
 say "🟢 完成。接下去打包："
 echo "  launchers/linux/bundle_ios.py <目标> --launcher \"$OUT/launcher\" --prepare \"$OUT/Prepare/Binaries/Prepare\" --impactor \"$OUT/impactor\" --usbmuxd \"$OUT/usbmuxd\" --ca \"$OUT/ca/cacert.pem\" --tools \"$OUT/tools\" ..."
 echo "  并把 \"$OUT/zstd\" 换进 Runtime/zstd/zstd"
-echo "  打包前把 impactor.BUNDLED_LINUX 的 SHA-256 改成："
+echo "  随包 plumesign 的 SHA-256（只记录，不钉）："
 python3 - "$OUT" <<'PY'
 import hashlib, sys
 from pathlib import Path
