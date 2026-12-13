@@ -69,6 +69,10 @@ public final class UiLanguageTest {
         eq(UiLanguage.normalize(" ja \n"), "ja", "trimmed");
         eq(UiLanguage.normalize("de"), "system", "unknown = system");
         eq(UiLanguage.normalize("zh-hans"), "system", "case matters (same as iOS keys)");
+        // 地区：六种界面语言都不带地区 → 手机的地区照旧交给游戏；跟随系统时进程语言就是手机的，原样
+        for (String v : UiLanguage.VALUES.subList(1, UiLanguage.VALUES.size())) eq(UiLanguage.country(UiLanguage.locale(v), Locale.GERMANY), "DE", v + " keeps the phone's region");
+        eq(UiLanguage.country(Locale.JAPAN, Locale.GERMANY), "JP", "a locale with a region keeps its own");
+        eq(UiLanguage.country(Locale.JAPANESE, Locale.JAPANESE), "", "no region anywhere = none");
         eq(UiLanguage.locale("system"), null, "system: no override");
         for (String v : UiLanguage.VALUES.subList(1, UiLanguage.VALUES.size())) {
             Locale l = UiLanguage.locale(v);

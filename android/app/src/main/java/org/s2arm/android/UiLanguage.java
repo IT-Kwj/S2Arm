@@ -42,6 +42,11 @@ final class UiLanguage {
         return SYSTEM.equals(v) ? null : Locale.forLanguageTag(v);
     }
 
+    /** 交给游戏的地区：进程语言自带地区就用它；界面语言选的六种都不带地区（zh-Hans、ja…），用手机自己的——换界面语言不能把地区一起换掉。 */
+    static String country(Locale process, Locale phone) {
+        return process.getCountry().isEmpty() ? phone.getCountry() : process.getCountry();
+    }
+
     static File file(File privateRoot) {
         return privateRoot == null ? null : new File(privateRoot, FILE);
     }

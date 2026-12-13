@@ -147,6 +147,8 @@ def wiring(sources, manifest):
         bad.append('row carries the reopen-the-app hint')
     if 'UiLanguageSettings' in code(sources.get('MainActivity', '')).replace(WRAP, ''):
         bad.append('not in the four-finger menu')
+    if 'UiLanguage.country(locale, android.content.res.Resources.getSystem()' not in sources.get('BootSpecSource', ''):
+        bad.append('game region stays the phone\'s, not the interface language\'s')
     if 'LocaleList.getDefault().get(0)' not in sources.get('BootSpecSource', ''):
         bad.append('game follow-system language reads LocaleList.getDefault()')
     return bad
