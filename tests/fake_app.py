@@ -7,10 +7,18 @@
 #   gpuhang 第 41 帧写一行 GPU 卡死原文（FAKE_HANG_LINE 可换），之后照常出帧
 #   restart MARK 后 FAKE_RESTART_AFTER（缺省 3）帧做一次进程内重启：同真 App，帧号从 1 重数、frames.tsv 重写（只剩重启后这一段）、心跳帧号归零
 # FAKE_SHOT=<名>：MARK 时写 Documents/ap_<名>.png（自动玩家自存截图）
-import atexit, glob, json, os, signal, sys, tarfile, time
+import atexit, glob, json, os, signal, sys, tarfile, threading, time
 # 虚拟时钟（12-11 去墙钟，同 tools/dev_run.sh 的 S2A_DR_CLOCK）：设了时钟时，vsleep 不真睡——先把「下一件事在虚拟第几秒」写进回执 <时钟>.ack.<本进程 pid>
 #   （按 pid 分文件：一局先后起解包 App 和跑局 App，解包 App 退出写的 inf 不许盖掉跑局 App 的回执——全套并行时 pso 组因此红过），
 #   再等执行器把时钟拨到那一刻；假 devicectl 拉文件前等回执晚于当前时钟，执行器读到的就是「虚拟第 t 秒」时的确定状态。退出写 inf
+# 起它的单测没了就自己退：单测被 SIGKILL（门禁超时 / 换批）时走不到收尾，假 App 是独立会话、没人收，会一直按 2 毫秒轮询时钟空转（12-13 见过活了 13 小时的）
+def _owner_watch(pid):
+    while True:
+        time.sleep(1)
+        try: os.kill(pid, 0)
+        except ProcessLookupError: os._exit(0)
+        except OSError: pass
+if os.environ.get('FAKE_OWNER'): threading.Thread(target=_owner_watch, args=(int(os.environ['FAKE_OWNER']),), daemon=True).start()
 CLK = os.environ.get('S2A_DR_CLOCK'); _vt = None
 def vread():
     try: return float(open(CLK).read().strip() or 0)
