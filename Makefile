@@ -44,13 +44,6 @@ endif
 BUILD   ?= build
 CC      ?= clang
 CFLAGS  ?= -O2 -g -Wall -Wextra -Wno-unused-parameter
-# Mac 上编出的程序 UUID 不随检出位置与重编变（12-08 门禁机 uuidtext 一周涨 40.8 GB）：参数与缘由见 tools/pathfix.mk，各子 Makefile 共用这一处
-include tools/pathfix.mk
-ifeq ($(S2A_UNAME),Darwin)
-override CFLAGS += $(call s2a_pathfix,$(CURDIR))
-# 单测程序（全在 $(BUILD)/tests/ 下）再加 S2A_TESTLINK；产品链接不带（见 tools/pathfix.mk）
-$(BUILD)/tests/%: CFLAGS += $(S2A_TESTLINK)
-endif
 HOST_SRCS :=
 HOST_LIBS :=
 TEST_TARGETS :=
@@ -73,6 +66,15 @@ S2A_VPX ?= 1   # 同上：缺省链，auto 只给本机自用的构建显式设
 S2A_VPX_EFF := $(if $(S2A_MAKE_DRY),1,$(shell DEVELOPER_DIR=$(DEVELOPER_DIR) S2A_VPX=$(S2A_VPX) bash tools/vp9hw.sh --want 2>/dev/null || echo 1))
 .DEFAULT_GOAL := host
 -include $(sort $(wildcard */build.mk))
+# Mac 上编出的程序 UUID 不随检出位置与重编变（12-08 门禁机 uuidtext 一周涨 40.8 GB）：参数与缘由见 tools/pathfix.mk，各子 Makefile 共用这一处
+include tools/pathfix.mk
+# 放在 */build.mk 之后（12-12）：CFLAGS 一旦 override 赋过值，之后普通的 CFLAGS += 一律被 make 忽略；原先写在 include 之前，
+#   launchers/macos/build.mk 的 -fobjc-arc / -DS2A_MAC_FRONTEND=1 / -Iruntime/ns2pro/include 全被吃掉，发版组包编 Mac 连接助手（MRC 下 __weak）报错
+ifeq ($(S2A_UNAME),Darwin)
+override CFLAGS += $(call s2a_pathfix,$(CURDIR))
+# 单测程序（全在 $(BUILD)/tests/ 下）再加 S2A_TESTLINK；产品链接不带（见 tools/pathfix.mk）
+$(BUILD)/tests/%: CFLAGS += $(S2A_TESTLINK)
+endif
 
 # 宿主依赖在全部 build.mk 读完之后才写：规则的依赖在读入那一刻展开，写在 runtime/build.mk 里时按字母序排在后面的 services/、tests/ 追加的源文件
 # （自动玩家等）不在依赖里，改了 make host 不重编（10-20 服务接入线实测作废两局暗黑2、原生层一局八方2）。

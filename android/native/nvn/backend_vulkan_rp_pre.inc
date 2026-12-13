@@ -237,8 +237,12 @@ static void rpp_prewarm_one(const struct rpp_key *rk) {
     sp.colorAttachmentCount = k.ncol;
     sp.pColorAttachments = k.ncol ? k.col : NULL;
     sp.pDepthStencilAttachment = k.has_depth ? &k.dref : NULL;
+    // 依赖条数与现建通道 / 建管线模板同口径（backend_vulkan.c：nvk_pass_overlap 开时 0 条外部依赖，屏障放在通道外）。
+    //   缓存键（附件 / 引用）不含依赖：预暖若照旧按 2 条建，现建同键命中后与 0 条依赖的管线模板不兼容（VUID-vkCmdDraw-renderPass-02684，
+    //   12-12 main 910937020 合入后 pipe-cache-ctl 夹具红）。重叠开关整局不变，所以按本局取值建即可。
     VkSubpassDependency dep[2];
-    pass_deps(dep);
+    const uint32_t ndep = g.pass_overlap ? 0u : 2u;
+    if (ndep) pass_deps(dep);
     VkRenderPassCreateInfo ci;
     memset(&ci, 0, sizeof ci);
     ci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
@@ -246,8 +250,8 @@ static void rpp_prewarm_one(const struct rpp_key *rk) {
     ci.pAttachments = k.att;
     ci.subpassCount = 1;
     ci.pSubpasses = &sp;
-    ci.dependencyCount = 2;
-    ci.pDependencies = dep;
+    ci.dependencyCount = ndep;
+    ci.pDependencies = ndep ? dep : NULL;
 
     VkRenderPass pass = VK_NULL_HANDLE;
     if (vkCreateRenderPass(g.d, &ci, NULL, &pass) != VK_SUCCESS) return;
