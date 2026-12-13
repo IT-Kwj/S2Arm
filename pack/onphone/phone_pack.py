@@ -149,13 +149,21 @@ REWRITE_STEPS = {
     "tools/nro_exports.py": ("导出表", 0.88, 0.90),
     "graphics/nvn/games/profile_guess.py": ("驱动模块", 0.90, 0.92),
     "tools/fps_warehouse.py": ("帧率表", 0.92, 0.95),
-    "tools/fps_generic.py": ("通用帧率表", 0.95, 0.97),
+    "tools/fps_generic.py": ("通用帧率表", 0.95, 0.96),
+    "graphics/widen/scan/ui_lyt.py": ("界面布局", 0.96, 0.98),
 }
 
 
 def _nfiles(p):
     p = Path(p)
     return sum(1 for f in p.rglob("*") if f.is_file()) if p.is_dir() else (1 if p.is_file() else 0)
+
+
+def multi_program_flags(x):
+    """多程序合集（解包写的 unpack.tsv 有 programs 行）手机上只出序号 0 那支：进结论行说清楚，不让玩家以为菜单里另几支也在包里"""
+    f = x / "unpack.tsv"
+    m = re.search(r"^programs\t(\d+)$", f.read_text(encoding="utf-8"), re.M) if f.is_file() else None
+    return [f"【黄】这款是 {m[1]} 支程序的合集，手机上只出第 1 支，另外几支进不去：要全部请用电脑出包"] if m and int(m[1]) > 1 else []
 
 
 def _v(items, zero_why="", flags=()):
@@ -241,7 +249,7 @@ class Stages:
         shutil.rmtree(x, ignore_errors=True)
         os.replace(x.with_suffix(".tmp"), x)
         D.say("  " + D.tail(out / "logs/unpack.log"))
-        return {"verdict": _v([("解出文件", _nfiles(x))], f"nx_unpack 退 0 但 extract 是空的（{D.tail(out / 'logs/unpack.log')}）")}
+        return {"verdict": _v([("解出文件", _nfiles(x))], f"nx_unpack 退 0 但 extract 是空的（{D.tail(out / 'logs/unpack.log')}）", multi_program_flags(x))}
 
     def rewrite(self, req):
         D, inproc = self.D, self.inproc
@@ -281,7 +289,7 @@ class Stages:
             log = D.rewrite(self.nat, c["g"], w, cores())
         finally:
             D.py, self.nat.rewrite = real_py, real_rw
-        self.sub("能力清单", 0.97, 1.0)
+        self.sub("能力清单", 0.98, 1.0)
         D.caps(w)
         return {"verdict": _v([("改写模块", state["done"], state["mods"])], "exefs 里没有 main / sdk / subsdk 模块、也没有 NRO，改写一个模块也没跑",
                               [f"【红】随 App 的出包工具缺按款数据表 {d}" for d in D.per_game_missing()]   # 进出包日志的结论行（py.log 里那行玩家诊断不一定看）
