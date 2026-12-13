@@ -888,6 +888,11 @@
 "onphonePack.keys.title" = "Elige tu prod.keys";
 "onphonePack.keys.body" = "El empaquetado necesita las claves extraídas de tu propia consola. Elige tu archivo prod.keys; S2Arm guarda una copia en este iPhone.";
 "onphonePack.keys.pick" = "Elegir prod.keys…";
+"onphonePack.keys.bad.title" = "Ese no es un archivo de claves";
+"onphonePack.keys.bad.body" = "El archivo elegido no contiene las claves necesarias para empaquetar, así que no se ha guardado. Elige el prod.keys extraído de tu propia consola (un archivo de texto, normalmente de unas decenas de KB).";
+"onphonePack.keys.saved" = "Claves importadas";
+"onphonePack.src.next" = "Ahora elige el archivo del juego.";
+"onphonePack.src.pick" = "Elegir archivo del juego…";
 "onphonePack.fail.stage" = "«%s» no terminó: %s";
 "onphonePack.fail.detail" = "no se pudo leer ni escribir %s";
 "onphonePack.fail.python" = "las herramientas de empaquetado de esta app no pudieron iniciarse (los detalles están en el informe de diagnóstico)";

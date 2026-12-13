@@ -888,6 +888,11 @@
 "onphonePack.keys.title" = "prod.keys を選択";
 "onphonePack.keys.body" = "パッケージ化には、自分の本体から取り出したキーが必要です。prod.keys を選ぶと、S2Arm がこの iPhone にコピーを保存します。";
 "onphonePack.keys.pick" = "prod.keys を選択…";
+"onphonePack.keys.bad.title" = "キーファイルではありません";
+"onphonePack.keys.bad.body" = "選んだファイルにはパッケージ作成に必要なキーが入っていないため、保存しませんでした。自分の本体から書き出した prod.keys（テキストファイル、通常は数十 KB）を選んでください。";
+"onphonePack.keys.saved" = "キーを読み込みました";
+"onphonePack.src.next" = "次にゲームファイルを選んでください。";
+"onphonePack.src.pick" = "ゲームファイルを選択…";
 "onphonePack.fail.stage" = "「%s」が完了しませんでした：%s";
 "onphonePack.fail.detail" = "%s を読み書きできませんでした";
 "onphonePack.fail.python" = "このアプリのパッケージ化ツールを起動できませんでした（詳細は診断レポートにあります）";

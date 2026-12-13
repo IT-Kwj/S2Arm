@@ -894,6 +894,11 @@
 "onphonePack.keys.title" = "Choose your prod.keys";
 "onphonePack.keys.body" = "Packing needs the keys dumped from your own console. Pick your prod.keys file; S2Arm keeps a copy on this iPhone.";
 "onphonePack.keys.pick" = "Choose prod.keys…";
+"onphonePack.keys.bad.title" = "That isn’t a keys file";
+"onphonePack.keys.bad.body" = "The file you picked doesn’t contain the keys packing needs, so it wasn’t saved. Pick the prod.keys file dumped from your own console (a text file, usually a few dozen KB).";
+"onphonePack.keys.saved" = "Keys imported";
+"onphonePack.src.next" = "Next, choose your game file.";
+"onphonePack.src.pick" = "Choose game file…";
 "onphonePack.fail.stage" = "“%s” didn’t finish: %s";
 "onphonePack.fail.detail" = "couldn’t read or write %s";
 "onphonePack.fail.python" = "the packing tools in this app couldn’t start (details are in the diagnostic report)";

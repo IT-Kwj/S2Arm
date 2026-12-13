@@ -894,6 +894,11 @@
 "onphonePack.keys.title" = "選擇 prod.keys 金鑰檔案";
 "onphonePack.keys.body" = "出包要用從你自己主機匯出的金鑰。選好 prod.keys 檔案後，S2Arm 會在這台 iPhone 上留一份。";
 "onphonePack.keys.pick" = "選擇 prod.keys…";
+"onphonePack.keys.bad.title" = "這不是金鑰檔案";
+"onphonePack.keys.bad.body" = "選取的檔案裡沒有打包要用的金鑰，沒有存下。請選從你自己主機匯出的 prod.keys（文字檔，通常幾十 KB）。";
+"onphonePack.keys.saved" = "金鑰已匯入";
+"onphonePack.src.next" = "接下來選遊戲檔案。";
+"onphonePack.src.pick" = "選擇遊戲檔案…";
 "onphonePack.fail.stage" = "「%s」沒做完：%s";
 "onphonePack.fail.detail" = "讀寫 %s 失敗";
 "onphonePack.fail.python" = "這份 App 裡的出包元件起不來（詳情在診斷包裡）";
