@@ -4488,6 +4488,7 @@ int rp_tex_storage_aliases(const tex_t *a, const tex_t *b) {
 // 弱链接[replay]：rp_post_sub_abort
 // 弱链接[replay]：rp_tex_pre_mem_avail
 // 弱链接[replay]：rp_tex_pre_now_ns
+// 弱链接[replay]：nvn_plat_dir（清单目录由平台件给；只链回放核心的宿主夹具没有它 = 不读写清单、预上传不开）
 #include "rp_tex_pre.inc"
 #undef g_attach_intent
 

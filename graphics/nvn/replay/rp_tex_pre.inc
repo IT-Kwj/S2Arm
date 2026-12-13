@@ -262,8 +262,9 @@ static void tp_make_key(const tex_t *t, uint64_t bytes, uint64_t fp, tp_kf *k) {
     k->fp = fp;
 }
 
+#pragma weak nvn_plat_dir   // 登记见 rp_res.c include 本文件处：宿主夹具不链平台件（plat_nvn.c 依赖 android/log.h）
 static int tp_build_path(char *out, size_t cap, int tmp) {
-    const char *dir = nvn_plat_dir(NVN_PLAT_DIR_CACHE);
+    const char *dir = nvn_plat_dir ? nvn_plat_dir(NVN_PLAT_DIR_CACHE) : NULL;
     if (!dir || !dir[0]) return 0;
     int n = snprintf(out, cap, "%s/%s", dir, tmp ? "tex_pre.tsv.tmp" : "tex_pre.tsv");
     return n > 0 && (size_t)n < cap;
