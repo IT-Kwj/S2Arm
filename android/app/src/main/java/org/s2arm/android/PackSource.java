@@ -70,9 +70,38 @@ final class PackSource implements OnDevicePack.Source, AutoCloseable {
         return s == null ? null : Uri.parse(s);
     }
 
+    /**
+     * 玩家单独选过、现在还能用的 prod.keys；没选过返回 null。文件没了、读不了或内容不是密钥的，忘掉这条记录再返回 null，
+     * 开始出包就会让玩家重选（#3137：选成了游戏原件，删掉原件后每次出包都停在「找不到那个文件」，没有重选的入口）。
+     * 要读文件，只在后台线程调。
+     */
     static Uri keysDoc(Context c) {
         String s = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEYS_DOC, null);
-        return s == null ? null : Uri.parse(s);
+        if (s == null) return null;
+        Uri uri = Uri.parse(s);
+        if (isKeys(c, uri)) return uri;
+        Log.w("S2Arm", "Remembered prod.keys is gone or not a key file, asking again: " + uri);
+        c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(KEYS_DOC).apply();
+        release(c.getContentResolver(), s);
+        return null;
+    }
+
+    /** 这个文档读得出、内容是 prod.keys。 */
+    static boolean isKeys(Context c, Uri uri) {
+        try (InputStream in = c.getContentResolver().openInputStream(uri)) {
+            return in != null && OnDevicePack.isKeys(in);
+        } catch (IOException | RuntimeException unreadable) {   // 文件没了 / 权限没了 / 提供方拒绝：都按不能用算
+            Log.w("S2Arm", "Cannot read key file " + uri, unreadable);
+            return false;
+        }
+    }
+
+    private static void release(ContentResolver r, String uri) {
+        try {
+            r.releasePersistableUriPermission(Uri.parse(uri), Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (SecurityException alreadyGone) {
+            Log.i("S2Arm", "Old pack folder permission already gone: " + uri);
+        }
     }
 
     /** 记住玩家选的目录（或单独选的 prod.keys）：拿长期读权限，换了就放掉旧的。 */
@@ -81,13 +110,7 @@ final class PackSource implements OnDevicePack.Source, AutoCloseable {
         r.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
         String old = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(key, null);
         c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(key, uri.toString()).apply();
-        if (old != null && !old.equals(uri.toString())) {
-            try {
-                r.releasePersistableUriPermission(Uri.parse(old), Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            } catch (SecurityException alreadyGone) {
-                Log.i("S2Arm", "Old pack folder permission already gone: " + old);
-            }
-        }
+        if (old != null && !old.equals(uri.toString())) release(r, old);
     }
 
     /** 给玩家看的目录名：主存储下写相对路径（Download/Switch），别的卷写「卷名：路径」。 */

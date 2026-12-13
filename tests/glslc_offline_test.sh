@@ -175,6 +175,19 @@ try:
 except SystemExit as ex: code = ex.code; r12 = None
 ck(code in (0, None) and r12 is not None and r12[0] is None and '定义它' in r12[1], f'⑫ 只剩非 NSO 的旁路文件 → 跳过、答没有模块定义它（实 {r12!r}）')
 G.nso_syms.dynsyms = sv12
+# ⑬ 产物根还没改写（没有 main.fixups.tsv，Windows / Linux 首次出包抽取排在改写前面）：gamedec 执行原样 exefs/main → 照编；Mac 宿主要装改写后的模块 → [RED]
+r13 = os.path.join(T, 'r13'); os.makedirs(r13); sv13 = (G.need, G.all_sources, G.romfs_nros, G.nso_syms.load, sys.argv, os.environ.get('DM_GLSLC_HOST'))
+G.need = lambda *a: ('subsdk1', ''); G.all_sources = lambda *a: [('main@0', vs)]; G.romfs_nros = lambda r: []; G.nso_syms.load = lambda p: b''
+for nm, rc13, mark in (('gamedec.exe', 0, '编成 1 支'), ('s2arm-host', 1, '先跑改写阶段')):
+    h13 = os.path.join(r13, nm); shutil.copy(host, h13); os.environ['DM_GLSLC_HOST'] = h13
+    sys.argv = ['glslc_offline.py', r13, os.path.join(r13, 'o_' + nm)]; out = io.StringIO(); code = 0
+    try:
+        with contextlib.redirect_stdout(out): G.main()
+    except SystemExit as ex: code = ex.code or 0
+    ck(code == rc13 and mark in out.getvalue(), f'⑬ 没改写的根、宿主 {nm} → 退 {rc13}、「{mark}」（实 退出 {code}：{out.getvalue()[:110]!r}）')
+G.need, G.all_sources, G.romfs_nros, G.nso_syms.load, sys.argv = sv13[:5]
+if sv13[5] is None: del os.environ['DM_GLSLC_HOST']
+else: os.environ['DM_GLSLC_HOST'] = sv13[5]
 shutil.rmtree(T)
 print('GLSLC 离线编单测：' + ('全通' if not bad else f'{bad} 项不通'))
 sys.exit(1 if bad else 0)

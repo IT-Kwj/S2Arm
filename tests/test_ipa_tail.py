@@ -114,6 +114,17 @@ class Tail(unittest.TestCase):
         h = b"S2ALIB\0\0" + (1).to_bytes(4, "little") + n.to_bytes(4, "little") + shards.to_bytes(4, "little") + bytes(4) + chain.encode().ljust(12, b"\0") + bytes(12)
         return h + bytes(16 * shards) + bytes(24 * n) + bytes(pad)
 
+    def test_check_pack_inputs_accepts_header_only_vk_and_gl(self):
+        # D-82RV：Vulkan 款着色器运行时生成，离线 0 支、只出表头 → 照常出包；表文件是空的（连表头都没有）→ 照旧判红
+        base = {"exefs/main.npdm": b"npdm", "ctl/control.nacp": b"nacp", "systemdata/fonts/a.ttf": b"f"}
+        for api in ("vk", "gl"):
+            w = self.mk(api + "_head", {**base, f"shaders/direct/{api}/{api}_shaders.tsv": b"# s2arm-%s-lib 2\n" % api.encode()})
+            with contextlib.redirect_stdout(io.StringIO()) as out: ipa_tail.check_pack_inputs(str(w), "0100000000000000")
+            self.assertNotIn("没带直连库", out.getvalue())
+            w = self.mk(api + "_none", {**base, f"shaders/direct/{api}/{api}_shaders.tsv": b""})
+            with self.assertRaises(ipa_tail.Red) as got, contextlib.redirect_stdout(io.StringIO()): ipa_tail.check_pack_inputs(str(w), "0100000000000000")
+            self.assertIn("没带直连库", str(got.exception))
+
     def test_empty_lib_keeps_valid_previous(self):
         import pkg_srcs
         cv = "0be3f28548fd"

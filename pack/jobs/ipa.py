@@ -1081,10 +1081,25 @@ def pso_env(tgts):
 NO_PIPELINES = "这款没带上随包管线：出包时没编成"
 
 
+NO_OFFLINE_SHADERS = ["这款的着色器没能在出包时预编：游戏自己运行起来才生成",
+                      "不用做什么，游戏照常能玩。第一次进游戏、第一次到新场景时会边玩边编，会卡一下；编过的会记住，之后就顺了。"]
+
+
+def offline_shaders_empty(d):
+    """Vulkan / OpenGL 款的离线着色器表只有表头（0 支）：游戏运行时才生成着色器，全部要到设备上首遇现编（D-82RV）"""
+    d = Path(d)
+    if (d / "keys.tsv").is_file() and (d / "keys.tsv").stat().st_size:
+        return False
+    tabs = [p for p in (d / "vk/vk_shaders.tsv", d / "gl/gl_shaders.tsv") if p.is_file()]
+    return bool(tabs) and not any(x.strip() and not x.startswith("#") for p in tabs for x in p.read_text(encoding="utf-8", errors="replace").splitlines())
+
+
 def no_pipelines_notes(d):
     """直连库目录里有 Metal 直连库、却一份随包管线都没有 → 完成页主区逐条显示的玩家提示（没出什么、有什么影响和怎么办）；别的情形 []。
     看成品本身：出包完成页与之后每次「导出到文件夹」的完成页同一口径"""
     d = Path(d)
+    if offline_shaders_empty(d):
+        return list(NO_OFFLINE_SHADERS)
     if (d / "runtime_only.txt").is_file() or not any(p.is_file() for p in d.glob("b-*/lib.idx") if not p.parent.name.endswith("-vk")):
         return []
     if any(any(p.glob("p*.mtl4archive*")) for p in d.glob("pipelines*")):

@@ -30,12 +30,47 @@ static void rejected(struct lp_memo *memo, struct lp_prepare *q, const char *wha
     entry_free(clone);
 }
 
+// 计算程序的出库版：分离表第 0 槽（字 90、cbuf 2）的纹素缓冲，声明类 × 事实类逐格核；图形阶段名的同坐标事实不算数。
+static void compute_library_numeric(void) {
+    static const char *const formats[] = {"R32Float", "R32Uint", "R32Sint"};
+    for (unsigned declared = 0; declared < 3; declared++) for (unsigned fact = 0; fact < 3; fact++) {
+        struct entry *e = calloc(1, sizeof *e);
+        if (!e) { failures++; return; }
+        e->prog.is_compute = 1; e->prog.lib_sourced = 1; e->prog.nent[0] = 1;
+        e->prog.ent[0][0] = (nvn_gpu_layout_ent){.cls=NVN_GPU_RES_TBUF, .src_kind=NVN_RB_TBUF, .src_reg=128, .src_reg2=UINT16_MAX, .count=1};
+        e->prog.dtt[0][0] = NVN_TEXTURE_TARGET_BUFFER + 1;
+        e->prog.dcls[0][0] = (uint8_t)declared;
+        struct s2a_compile_texture_src t = {.stage="vs", .handle=90, .cbuf_slot=2, .sampler_type="buffer", .format=formats[fact], .is_buffer=1, .separate=1, .array_length=1};
+        EXPECT(lib_sampled_numeric(e, &t, 1) == -1 && !e->numeric_checked, "compute ignores a same-slot fact of another stage");
+        t.stage = "cs";
+        const int rc = lib_sampled_numeric(e, &t, 1);
+        EXPECT(rc == (declared == fact) && e->numeric_checked == (declared == fact), "compute declared %u fact %s -> %d", declared, formats[fact], rc);
+        // 存储图像（c2 图像槽 1 = 字 74）同样核；声明了具体格式的、图形阶段的不看
+        e->numeric_checked = 0;
+        e->prog.ent[0][0] = (nvn_gpu_layout_ent){.cls=NVN_GPU_RES_IMAGE_TBUF, .src_kind=NVN_RB_IMG, .src_reg=1, .count=1};
+        EXPECT(lib_sampled_numeric(e, &t, 1) == -1, "compute storage image without a fact is unproven");
+        t.handle = 74; t.cbuf_slot = -1;
+        EXPECT(lib_sampled_numeric(e, &t, 1) == (declared == fact), "compute storage image declared %u fact %s", declared, formats[fact]);
+        e->numeric_checked = 0; e->prog.difmt[0][0] = 33;
+        EXPECT(lib_sampled_numeric(e, &t, 1) == 1, "explicit storage format is left to the dispatch view");
+        e->numeric_checked = 0; e->prog.difmt[0][0] = 0; e->prog.is_compute = 0;
+        EXPECT(lib_sampled_numeric(e, &t, 1) == 1, "graphics storage image is not checked");
+        // 前一项证不出，后一项证出不符照样拒
+        e->numeric_checked = 0; e->prog.is_compute = 1; e->prog.nent[0] = 2;
+        e->prog.ent[0][1] = e->prog.ent[0][0]; e->prog.dtt[0][1] = e->prog.dtt[0][0]; e->prog.dcls[0][1] = e->prog.dcls[0][0];
+        e->prog.ent[0][0].src_reg = 2;
+        EXPECT(lib_sampled_numeric(e, &t, 1) == (declared == fact ? -1 : 0), "an unproven entry does not hide a later mismatch");
+        free(e);
+    }
+}
+
 int lp_prepared_facts_test(void) {
     static const char *const formats[] = {"R8Unorm", "R8Uint", "R16Sint"};
     static const char *const same_class[] = {"Unknown", "R16Uint", "R8Sint"};
     static const uint8_t c1[256] = {0x12, 0x34}, other_c1[256] = {0x12, 0x56};
     struct work_snap *s = calloc(1, sizeof *s);
     if (!s) return 2;
+    compute_library_numeric();
     s->nst = 2;
     s->epoch = g_progs_epoch;
     s->views[0].c1 = c1;

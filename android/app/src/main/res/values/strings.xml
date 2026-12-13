@@ -333,6 +333,18 @@
     <string name="game_language_restart">Takes effect the next time you open this game.</string>
     <string name="game_language_fallback">This game doesn\'t have %1$s; it starts in %2$s.</string>
     <string name="game_language_got_it">Got it</string>
+    <!-- App 界面语言（UiLanguageSettings，文案同 iOS settings.language.*） -->
+    <string name="ui_language">Interface language</string>
+    <string name="ui_language_item">Interface language: %1$s</string>
+    <string name="ui_language_system">Same as system</string>
+    <string name="ui_language_zh_hans">简体中文</string>
+    <string name="ui_language_zh_hant">繁體中文</string>
+    <string name="ui_language_en">English</string>
+    <string name="ui_language_ja">日本語</string>
+    <string name="ui_language_es">Español</string>
+    <string name="ui_language_fr">Français</string>
+    <string name="ui_language_restart">Close and reopen S2Arm to use the new language.</string>
+    <string name="ui_language_save_failed">Could not save the interface language.</string>
     <!-- 游戏音量（GameVolumeSettings，文案同 iOS vpad.menu.volume / vpad.volume.mute） -->
     <string name="game_volume">Sound</string>
     <string name="game_volume_item">Sound: %1$s</string>
@@ -430,6 +442,7 @@
     <string name="odpack_pick_folder">Choose game folder</string>
     <string name="odpack_change_folder">Change folder</string>
     <string name="odpack_pick_keys_note">No prod.keys in this folder. Choose your prod.keys file.</string>
+    <string name="odpack_wrong_keys_note">That file is not prod.keys. Choose your prod.keys file.</string>
     <string name="odpack_scanning">Reading the game folder…</string>
     <string name="odpack_no_games">No .nsp / .xci / .nsz / .xcz / .nup files in %1$s</string>
     <string name="odpack_space">Your game files: %1$s. Packing needs about %2$s more free space while it runs (free now: %3$s). If space runs out, packing stops with an error.</string>

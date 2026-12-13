@@ -155,6 +155,14 @@ public static partial class SaveTransfer
         if (damaged.Count > 0) node["damaged"] = damaged;
         return (JsonObject)node;
     }
+    // 两份存档身份是不是同一套游戏内容（同 pack/jobs/saves.py same_contents）：contentIdentity 由各包 sha256 算，而同一份原件的 sha256 有两种算法
+    //   （整份文件 / content ID + 大小），不等说明不了内容不同（#3126）；两边都带 contents（游戏号、类型、版本）就比它，有一边是没带的旧身份，只比游戏版本
+    private static bool SameContents(JsonNode a, JsonNode b)
+    {
+        if (a["version"].GetValue<long>() != b["version"].GetValue<long>()) return false;
+        if (Str(a, "contentIdentity") == Str(b, "contentIdentity")) return true;
+        return a["contents"] is not JsonArray x || b["contents"] is not JsonArray y || JsonNode.DeepEquals(x, y);
+    }
     // → 对不上但照常可恢复的几句提示（检查结果 warnings，确认框里给玩家看）。维护者 11-17：版本 / DLC 组合、账号归属对不上不再拒绝——
     //   玩家手动恢复（检查 → 看提示 → 确认）照常恢复，恢复前副本照留；请求带 sync（iCloud 自动同步：没人看提示、不经玩家确认）照旧拒绝，免得悄悄换掉进度。
     //   另一款游戏的备份照旧拒绝
@@ -164,8 +172,7 @@ public static partial class SaveTransfer
         bool unattended = sync || c.Request["unattendedRestore"]?.GetValue<bool>() == true;
         var warnings = new JsonArray();
         Require(string.Equals(Str(manifest["game"], "id"), Str(c.Game, "id"), StringComparison.OrdinalIgnoreCase), T("备份属于另一款游戏。", "The backup belongs to a different game."), "save_wrong_game");
-        if (manifest["game"]["version"].GetValue<long>() != c.Game["version"].GetValue<long>() ||
-            Str(manifest["game"], "contentIdentity") != Str(c.Game, "contentIdentity"))
+        if (!SameContents(manifest["game"], c.Game))
         {
             Require(!sync, T("备份的游戏版本或 DLC 组合不符。", "The backup’s game version or DLC combination doesn’t match."), "save_version");
             warnings.Add((JsonNode)JsonValue.Create(c.Request["androidRevisionIdentity"]?.GetValue<bool>() == true

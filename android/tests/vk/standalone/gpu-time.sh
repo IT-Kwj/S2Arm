@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 S2Arm contributors
 # 逐帧 GPU 时间（#48 P8）：真后端每段首尾时间戳 → 回放层按帧累计（rp_gpu_time.h）。lavapipe + VVL + SyncVal，DQ=0/1：
-#   on：每段 DURATION > 0、每帧读数 > 0；no-ts（假设备能力：队列 timestampValidBits = 0）/ off（开关 nvk_gpu_time=0）：每段 NONE、每帧 -1；
+#   on / duration：每段 DEVICE / DURATION > 0、每帧读数 > 0；no-ts（假设备能力：队列 timestampValidBits = 0）/ off（开关 nvk_gpu_time=0）：每段 NONE、每帧 -1；
 #   withdraw（负对照）：开关关着却按 on 验收，必须报红。
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
@@ -50,7 +50,7 @@ SETTINGS
 export VK_LAYER_SETTINGS_PATH="$out/vk_layer_settings.txt"
 
 for dq in 0 1; do
-    for mode in on no-ts off debug-ts no-session legacy-debug legacy-land sync-diag; do
+    for mode in on duration uncal uncal-off no-ts off debug-ts no-session legacy-debug legacy-land sync-diag; do
         log="$out/${mode}-dq${dq}.log"
         timeout 60 "$out/test" "$out/shaders" "$mode" "$dq" > "$log" 2>&1 || { cat "$log"; exit 1; }
         if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then cat "$log"; exit 1; fi
@@ -64,7 +64,7 @@ rc=$?
 set -e
 if [ "$rc" -ne 1 ] || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/withdraw.log" ||
    ! grep -q 'ADPF 回调 2 次、有效 0 段' "$out/withdraw.log" ||
-   ! grep -q '期望 DURATION 且 > 0' "$out/withdraw.log" || ! grep -q '期望 > 0 且不超过墙钟' "$out/withdraw.log"; then
+   ! grep -q '期望 DEVICE 且 > 0' "$out/withdraw.log" || ! grep -q '期望 > 0 且不超过墙钟' "$out/withdraw.log"; then
     cat "$out/withdraw.log"
     echo 'FAIL: gpu-time negative control did not go red as expected' >&2
     exit 1
@@ -73,4 +73,4 @@ echo '【负对照开始】'
 grep -E '^gpu-time |【红】' "$out/withdraw.log" || true
 echo "PASS: gpu-time negative withdraw rejected as expected (rc=$rc)"
 echo '【负对照结束】'
-echo '【绿】逐帧 GPU 时间：lavapipe 每段 DURATION > 0、每帧读数 > 0；假设备能力 / 开关关时每帧 -1；双 DQ，VVL + SyncVal 零错误；ADPF 实测录制帧与上屏完成、撤回负对照报红'
+echo '【绿】逐帧 GPU 时间：lavapipe 每段 DEVICE / DURATION > 0、每帧读数 > 0；假设备能力 / 开关关时每帧 -1；双 DQ，VVL + SyncVal 零错误；ADPF 实测录制帧与上屏完成、撤回负对照报红'

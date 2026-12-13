@@ -354,7 +354,10 @@ def push_to_phone(adb, serial, s2arm, img, folder, progress=None):
     sizes = [Path(x).stat().st_size for x in (img, s2arm)] if progress else [0, 0]
     for k, path in enumerate((img, s2arm)):   # .img 先、.s2arm 后：App 认 .s2arm 时同批的 .img 已在
         on = (lambda done, b=sum(sizes[:k]): progress(b + done, sum(sizes))) if progress else None
-        text = push_resumable(adb, serial, Path(path), f"{IMPORT_DIR}/{Path(path).name}", on)
+        try:
+            text = push_resumable(adb, serial, Path(path), f"{IMPORT_DIR}/{Path(path).name}", on)
+        except OSError as error:
+            text = f"读不了电脑上的 {path}：{type(error).__name__}: {error}"  # 非玩家句
         if text is not None:
             fail(text)
     rc, text = _adb(adb, serial, "shell", "monkey", "-p", APP_PACKAGE, "-c", "android.intent.category.LAUNCHER", "1", timeout=60)
@@ -377,7 +380,8 @@ def _remote_size(adb, serial, path):
 
 
 def _feed(adb, serial, local, part, off, n):
-    """本地 [off, off+n) 字节经 adb exec-in 追加到手机上的 part → (退出码, adb 原文)。断开 / 写失败 rc≠0，写进去多少由调用方回读手机上的大小定。"""
+    """本地 [off, off+n) 字节经 adb exec-in 追加到手机上的 part → (退出码, adb 原文)。断开 / 写失败 rc≠0，写进去多少由调用方回读手机上的大小定。
+    本地文件打不开 / 读出错照抛 OSError（#3147：原先和 adb 断开一起吞掉，玩家只看到「没有进展」）"""
     kw = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if os.name == "nt":
         kw["creationflags"] = 0x08000000   # CREATE_NO_WINDOW
@@ -394,10 +398,15 @@ def _feed(adb, serial, local, part, off, n):
                 b = f.read(min(left, 1 << 20))
                 if not b:
                     break
-                proc.stdin.write(b)
+                try:
+                    proc.stdin.write(b)
+                except OSError:
+                    break   # adb 先断：原因在它的输出里
                 left -= len(b)
-    except (BrokenPipeError, OSError):
-        pass   # adb 先断：原因在它的输出里
+    except OSError:
+        proc.kill()
+        proc.communicate()
+        raise
     # stdin 不自己关、交给 communicate 冲刷再关（它吞 BrokenPipeError）。先关了的话，Python 3.12 及以前（应用内置 3.12.16）的
     # communicate 照样冲刷这个已关的管道，抛 ValueError「flush of closed file」，每块都崩
     try:

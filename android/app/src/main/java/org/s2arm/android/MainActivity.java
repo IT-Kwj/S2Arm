@@ -20,6 +20,12 @@ import android.widget.TextView;
 /** Android 外壳：诊断应用与已验证的单游戏 APK 共用输入和 surface 生命周期。 */
 public class MainActivity extends Activity
         implements SurfaceHolder.Callback, InputManager.InputDeviceListener, NativeBridge.SessionStopListener {
+    // App 界面语言（UiLanguageSettings，同 iOS「界面语言」）：进程起来时选过的语言套到这个 context，重开 App 才生效
+    @Override
+    protected void attachBaseContext(android.content.Context base) {
+        super.attachBaseContext(UiLanguageSettings.wrap(base));
+    }
+
     private final GamepadState gamepad = new GamepadState();
     private SurfaceView surface;
     private FrameLayout root;

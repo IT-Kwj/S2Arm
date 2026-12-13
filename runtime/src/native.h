@@ -287,6 +287,7 @@ extern int g_nmod, g_mod_cap;
 int s2a_key_page_writable(module_t *m);
 int s2a_module_rebind(module_t *m, const char *name, uint64_t v);   // loader.c：改指模块 m 对 name 的导入（出包期 GLSLC 工具模式）
 // 四个线程槽：K18 = 游戏的 x18、KTLS = tpidr_el0、KTLR = tpidrro_el0（ThreadLocalRegion）、KGATE = 门入口；实际键号由装载器写进键页
+#define S2A_GUEST_ADMIT_STOPPING (-108)   // 安卓逐线程准入返回：宿主已请求停局（= android/native/runtime/runtime.h 的 S2A_RUNTIME_STOP，runtime.c 里静态核对）
 extern pthread_key_t g_key18, g_keytls, g_keytlr, g_keygate;
 void load_modules(const char *dir, const char **names, int n);
 int s2a_module_order_ok(const char *const *names, int n);   // Horizon 装载序（loader.c）：main → subsdk0..N 数字序 → sdk，名单外的名排中间按名定序

@@ -330,6 +330,18 @@
     <string name="game_language_restart">下次打开这款游戏时生效。</string>
     <string name="game_language_fallback">这款不支持%1$s，起局用%2$s。</string>
     <string name="game_language_got_it">知道了</string>
+    <!-- App 界面语言（UiLanguageSettings，文案同 iOS settings.language.*） -->
+    <string name="ui_language">界面语言</string>
+    <string name="ui_language_item">界面语言：%1$s</string>
+    <string name="ui_language_system">跟随系统</string>
+    <string name="ui_language_zh_hans">简体中文</string>
+    <string name="ui_language_zh_hant">繁體中文</string>
+    <string name="ui_language_en">English</string>
+    <string name="ui_language_ja">日本語</string>
+    <string name="ui_language_es">Español</string>
+    <string name="ui_language_fr">Français</string>
+    <string name="ui_language_restart">关掉 S2Arm 再重新打开后生效。</string>
+    <string name="ui_language_save_failed">界面语言没存下来。</string>
     <!-- 游戏音量（GameVolumeSettings，文案同 iOS vpad.menu.volume / vpad.volume.mute） -->
     <string name="game_volume">声音</string>
     <string name="game_volume_item">声音：%1$s</string>
@@ -427,6 +439,7 @@
     <string name="odpack_pick_folder">选择游戏目录</string>
     <string name="odpack_change_folder">换目录</string>
     <string name="odpack_pick_keys_note">这个目录里没有 prod.keys，请选一下你的 prod.keys 文件。</string>
+    <string name="odpack_wrong_keys_note">你选的不是 prod.keys，请重新选你的 prod.keys 文件。</string>
     <string name="odpack_scanning">正在读游戏目录…</string>
     <string name="odpack_no_games">%1$s 里没有 .nsp / .xci / .nsz / .xcz / .nup 文件</string>
     <string name="odpack_space">原件共 %1$s。出包过程中还要约 %2$s 空闲空间（手机现在剩 %3$s）；空间不够会在中途报错停下。</string>

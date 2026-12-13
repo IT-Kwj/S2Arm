@@ -84,7 +84,8 @@ def tree(root):   # → {pid: (CPU 秒, 命令名)}，root 和它的全部子孙
         return out
     if os.path.isfile('/proc/self/stat'):   # Linux：ps 的 TIME 列只到整秒（procps），0.2 秒 CPU 读成 0；直接读 /proc/<pid>/stat 的 utime + stime（时钟滴答）
         return proc_tree(root)
-    r = subprocess.run(['ps', '-A', '-o', 'pid=,ppid=,time=,comm='], capture_output=True, text=True)
+    # errors='replace'：这里列的是全机进程，别的程序的中文名会被截在一个字的中间，严格解码会让看门狗自己崩、连带正在跑的命令判失败（12-13）
+    r = subprocess.run(['ps', '-A', '-o', 'pid=,ppid=,time=,comm='], capture_output=True, encoding='utf-8', errors='replace')
     kids, info = {}, {}
     for ln in r.stdout.splitlines():
         f = ln.split(None, 3)
@@ -104,7 +105,7 @@ def proc_tree(root):   # Linux 版 tree()：/proc/<pid>/stat 第 4 列 ppid、�
     for d in os.listdir('/proc'):
         if not d.isdigit(): continue
         try:
-            with open(f'/proc/{d}/stat') as f: st = f.read()
+            with open(f'/proc/{d}/stat', encoding='utf-8', errors='replace') as f: st = f.read()   # 进程名内核只留 15 字节，中文名会被截断，同 tree()
         except OSError: continue
         a, b = st.find('('), st.rfind(')')
         rest = st[b + 2:].split()

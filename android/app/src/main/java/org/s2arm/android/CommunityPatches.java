@@ -227,9 +227,38 @@ final class CommunityPatches {
         return false;
     }
 
-    /** 自适应满屏族跟「满屏」开关（#2921）：补丁页各项保持现在的开关，只把族编号带上（开）或拿掉（关，起局时这族补丁不加载）。 */
+    /** 会让画面铺满的补丁：自适应满屏族（不列在补丁页）和列在补丁页的社区宽屏补丁（编号 widescreen:，含定画幅变体合成的一项）。 */
+    static boolean fills(Item it) { return it.ident.startsWith("widescreen:"); }
+
+    static boolean hasFill(Table table) {
+        if (table == null) return false;
+        if (!table.families.isEmpty()) return true;
+        for (Item it : table.items()) if (fills(it)) return true;
+        return false;
+    }
+
+    /** 照存值起局，有没有会铺满画面的补丁开着。 */
+    static boolean fillOn(Table table, String saved) {
+        if (table == null) return false;
+        if (familiesOn(table, saved)) return true;
+        Set<String> now = enabled(table, saved);
+        for (Item it : table.items()) if (fills(it) && now.contains(it.ident)) return true;
+        return false;
+    }
+
+    /** 铺满画面的补丁跟「满屏」开关（#2921、#3151）：关 = 族编号和 widescreen: 各项一起拿掉，回 16:9；开 = 带回族编号，
+     *  表里没有族、宽屏补丁也都关着时按缺省带回宽屏补丁。别的补丁项保持现在的开关。 */
     static String setFullscreen(Table table, String saved, boolean on) {
-        return write(table, enabled(table, saved), on);
+        Set<String> now = enabled(table, saved);
+        boolean any = false;
+        for (Item it : table.items()) if (fills(it)) { if (!on) now.remove(it.ident); else any |= now.contains(it.ident); }
+        if (on && !any && table.families.isEmpty()) for (Item it : table.items()) if (fills(it) && it.defaultOn()) now.add(it.ident);
+        return write(table, now, on);
+    }
+
+    /** 起局要给的补丁选择。明确关过满屏、补丁却从没选过（旧版只记了开关，宽屏补丁按缺省全开，关了照样铺满）：按关满屏算。 */
+    static String launchPatches(Table table, String saved, Boolean chosen) {
+        return saved == null && Boolean.FALSE.equals(chosen) && hasFill(table) ? setFullscreen(table, null, false) : saved;
     }
 
     // ---- 游戏库「满屏」开关（#2921），口径同 iOS ios/settings.m s2a_ios_fullscreen_state / 起局那段 ----
@@ -241,19 +270,19 @@ final class CommunityPatches {
         return false;
     }
 
-    /** 开关显示的生效值：改不动 = 关；明确选过 = 选的；没选过 = 带自适应满屏补丁的款开、其余关（我方通用满屏缺省不开，手动打开才走）。 */
-    static boolean fullscreenOn(Boolean chosen, boolean blocked, Table table) {
+    /** 开关显示的生效值：改不动 = 关；带铺满补丁的款 = 照存值起局补丁开没开；别的款 = 选的，没选过 = 关（我方通用满屏缺省不开，手动打开才走）。 */
+    static boolean fullscreenOn(Boolean chosen, boolean blocked, Table table, String saved) {
         if (blocked) return false;
-        if (chosen != null) return chosen;
-        return table != null && !table.families.isEmpty();
+        if (hasFill(table)) return fillOn(table, launchPatches(table, saved, chosen));
+        return chosen != null && chosen;
     }
 
     /** 起局要给的 S2A_WIDESCREEN：null = 不设（没选过 / 改不动 / 由补丁铺满）；"0" = 明确关（原比例加黑边，我方通用满屏也不顶上来）；
-     *  "1" = 明确开、又没有自适应满屏补丁 → 走我方通用满屏（同时设 S2A_WIDEN_VERIFIED=1，不看已验证名单，满屏自检兜底）。 */
+     *  "1" = 明确开、又没有铺满画面的补丁 → 走我方通用满屏（同时设 S2A_WIDEN_VERIFIED=1，不看已验证名单，满屏自检兜底）。 */
     static String fullscreenLaunch(Boolean chosen, boolean blocked, Table table) {
         if (chosen == null || blocked) return null;
         if (!chosen) return "0";
-        return table != null && !table.families.isEmpty() ? null : "1";
+        return hasFill(table) ? null : "1";
     }
 
     private static String write(Table table, Set<String> now, boolean fullscreen) {

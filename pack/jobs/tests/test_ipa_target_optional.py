@@ -131,5 +131,27 @@ class DirectTargetOptional(JobCase):
         with patch.object(self.c, "diagnostic") as diag:   # 出全的、读不出的：不说
             ipa.base_pipelines_note(self.c, root, tg, 0, "paired", win=False); diag.assert_not_called()
 
+class OfflineShadersEmpty(unittest.TestCase):
+    """D-82RV：Vulkan / OpenGL 款离线表只有表头 → 完成页两句（没预编、会边玩边编）；有一支、或有 keys.tsv → 不提"""
+
+    def notes(self, **files):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as t:
+            for n, body in files.items():
+                p = Path(t) / n.replace("__", "/").replace("_tsv", ".tsv"); p.parent.mkdir(parents=True, exist_ok=True); p.write_text(body, encoding="utf-8")
+            return ipa.no_pipelines_notes(t)
+
+    def test_header_only(self):
+        for n in ("vk__vk_shaders_tsv", "gl__gl_shaders_tsv"):
+            got = self.notes(**{n: "# s2arm-lib 2\n"})
+            self.assertEqual(len(got), 2, n); self.assertIn("没能在出包时预编", got[0]); self.assertIn("边玩边编", got[1])
+
+    def test_has_shaders(self):
+        self.assertEqual(self.notes(vk__vk_shaders_tsv="# s2arm-lib 2\n0011223344556677\tvertex\n"), [])
+        self.assertEqual(self.notes(vk__vk_shaders_tsv="# s2arm-lib 2\n", keys_tsv="0011223344556677\n"), [])
+        self.assertEqual(self.notes(), [])
+
+
 if __name__ == "__main__":
     unittest.main()
