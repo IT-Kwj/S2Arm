@@ -747,3 +747,4 @@
 20261208-1241-offline-web-page.patch
 20261209-1522-hmma-ordered-inner-loop.patch
 20261209-1714-hmma-vector-row-loads.patch
+20261213-0402-guarded-bindless-handle.patch
