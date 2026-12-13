@@ -48,7 +48,7 @@ mkdir -p /out/zstd-bin && install -m 755 "/tmp/zstd-$ZSTD_WANT/programs/zstd" /o
 [ -d "$ROOT/build/rewriter-deps" ] || python3 "$ROOT/runtime/rewriter/prepare_deps.py" "$ROOT/build/rewriter-deps"
 say "构建镜像 ${IMAGE}；仓库 $(git -C "$ROOT" rev-parse --short=9 HEAD)，版本 $(git -C "$ROOT" tag --list 'v*' --sort=-v:refname | head -1)"
 docker run --rm -v "$ROOT:$ROOT" -w "$ROOT" -v "$CACHE/sources:/cache/sources" -v "$CACHE/dnf:/var/cache/dnf" -e S2A_BUILD_CACHE=/cache \
-    -e W="$W" -e S2A_ANDROID_ENGINE_DIR="$W/in/engine" -e S2A_DNF_MIRROR "$IMAGE" bash -lc '
+    -e W="$W" -e S2A_ANDROID_ENGINE_DIR="$W/in/engine" -e S2A_ONPHONE_STAGE_KEY -e S2A_DNF_MIRROR "$IMAGE" bash -lc '
 set -euo pipefail
 trap "echo \"[android-dir] 【红】失败：行 \$LINENO\"" ERR
 grep -q "^keepcache=" /etc/dnf/dnf.conf || echo "keepcache=1" >> /etc/dnf/dnf.conf
