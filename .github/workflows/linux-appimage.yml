@@ -412,7 +412,8 @@ jobs:
             install -m 755 "$(s2a_source_fetch proot "$PROOT_URL" "$PROOT_SHA256")" "$PREFIX/proot"
           fi
           # 源码 + ninja 对象只在这次构建里有意义；安装前缀已经缓存，删掉腾磁盘。
-          rm -rf build/linux/darling-src
+          #   源码目录是容器里 root 编的（上面只把 darling-stage 改回本用户），普通用户删不掉：v0.8.0 发布这一步 Permission denied、整条失败，Release 没有 AppImage
+          sudo rm -rf build/linux/darling-src
           echo "DARLING_PREFIX=$PREFIX" >> "$GITHUB_ENV"
 
       - name: 生成 Runtime/（python + 静态 zstd + s2arm_env.sh）
