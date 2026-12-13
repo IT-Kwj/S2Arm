@@ -6413,10 +6413,11 @@ static int array_query_default(void) {
     return g.dev->properties.vendorID == 0x19E5u && !strncmp(g.dev->driver_name, "Maleoon", 7);
 }
 // 计算着色器 SPIR-V 留副本作崩溃附件（Mali 族：天玑 9300 / Mali-G720、驱动 r44p1 在 vkCreateComputePipelines 里读空指针，
-//   每次是不同的计算着色器、我们手上没有 Mali 机）：致命时随会话日志进玩家诊断包，离机 spirv-val / 对照可疑写法。
-//   副本占内存，缺省只在 ARM Mali（vendorID 0x13B5）上留；调试开关 nvk_fatal_spv=1 / 0 强开 / 强关。
+//   每次是不同的计算着色器、我们手上没有 Mali 机；Adreno 750 驱动 fbaa41a131 在 libllvm-qgl.so+0xde2850 读空指针，
+//   D-7AHC / D-BYF9 每局都是同一个计算着色器，手上也没有这代机）：致命时随会话日志进玩家诊断包，离机 spirv-val / 对照可疑写法。
+//   副本占内存（每个计算着色器几 KB 到几十 KB），缺省只在 ARM Mali（vendorID 0x13B5）和高通 Adreno（0x5143）上留；调试开关 nvk_fatal_spv=1 / 0 强开 / 强关。
 static int fatal_spv_keep(void) {
-    return nvn_plat_flag("nvk_fatal_spv", g.dev->properties.vendorID == 0x13B5u);
+    return nvn_plat_flag("nvk_fatal_spv", g.dev->properties.vendorID == 0x13B5u || g.dev->properties.vendorID == 0x5143u);
 }
 static void shader_write_bounds(struct nvn_gpu_shader_s *sh, const VkShaderModuleCreateInfo *ci) {
     if (!sh->nent) return;
