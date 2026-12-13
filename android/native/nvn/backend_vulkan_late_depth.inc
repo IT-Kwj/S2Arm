@@ -81,7 +81,14 @@ int nvn_vk_depth_latez_needed(nvn_gpu_cmd ch, nvn_gpu_shader fs, const ds_st *ds
         ds->df < NVN_DEPTH_FUNC_NEVER || ds->df >= NVN_DEPTH_FUNC_ALWAYS ||
         !late_depth_replaced(c, c->pass_desc.depth.view, c->pass_layers)) return 0;
     if (unsupported || c->pass_samples != 1 || ds->st || (poly->offset_en & (1u << poly->mode))) {
-        if (g.late_depth_diag) atomic_fetch_add_explicit(&g.late_depth_skip_state, 1, memory_order_relaxed);
+        if (g.late_depth_diag) {
+            unsigned mask = unsupported;
+            if (c->pass_samples != 1) mask |= NVN_GPU_LATEZ_SKIP_SAMPLES;
+            if (ds->st) mask |= NVN_GPU_LATEZ_SKIP_STENCIL;
+            if (poly->offset_en & (1u << poly->mode)) mask |= NVN_GPU_LATEZ_SKIP_POLY_OFFSET;
+            atomic_fetch_add_explicit(&g.late_depth_skip_state, 1, memory_order_relaxed);
+            atomic_fetch_or_explicit(&g.late_depth_skip_state_mask, mask, memory_order_relaxed);
+        }
         return 0;
     }
     if (!fs || !fs->late_depth_safe) {
@@ -119,11 +126,13 @@ static void late_depth_present(void) {
     const unsigned shader = atomic_exchange_explicit(&g.late_depth_skip_fs, 0, memory_order_relaxed);
     const unsigned state = atomic_exchange_explicit(&g.late_depth_skip_state, 0, memory_order_relaxed);
     const unsigned facts = atomic_exchange_explicit(&g.late_depth_skip_facts, 0, memory_order_relaxed);
+    const unsigned state_mask = atomic_exchange_explicit(&g.late_depth_skip_state_mask, 0, memory_order_relaxed);
     atomic_fetch_add_explicit(&g.late_depth_frame, 1, memory_order_relaxed);
     if (writers || draws || shader || state) {
         char line[192];
-        snprintf(line, sizeof line, "writes_depth=%u draws=%u psos=%u skip_shader=%u shader_facts=0x%x skip_state=%u",
-                 writers, draws, pipes, shader, facts, state);
+        snprintf(line, sizeof line,
+                 "writes_depth=%u draws=%u psos=%u skip_shader=%u shader_facts=0x%x skip_state=%u skip_state_mask=0x%x",
+                 writers, draws, pipes, shader, facts, state, state_mask);
         nvn_plat_log(NVN_PLAT_LOG_INFO, "depth-replaced", line);
     }
 }

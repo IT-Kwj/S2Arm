@@ -156,6 +156,7 @@ public class MainActivity extends Activity
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         DebugGate.scrub(getIntent());   // 调试参数两道门（DebugGate）：门没开，后面一律读不到
+        if (!(this instanceof GameActivity) && DebugStopForward.forwardStop(this, getIntent())) { finish(); return; }
         if (state != null) touchExport = state.getByteArray("touchLayoutExport");
         if (state != null) pendingDiagnosticSave = state.getString("pendingDiagnosticSave");
         gameMode = this instanceof GameActivity;
@@ -1101,6 +1102,7 @@ public class MainActivity extends Activity
     @Override protected void onNewIntent(android.content.Intent intent) {
         DebugGate.scrub(intent);
         super.onNewIntent(intent);
+        if (!gameMode && DebugStopForward.forwardStop(this, intent)) return;
         if (gameMode && intent != null && intent.hasExtra(GameResume.EXTRA)
                 && (gameStopping || gameSession == null || !gameSession.spec.sessionId.equals(intent.getStringExtra(GameResume.EXTRA)))) {
             android.widget.Toast.makeText(this, "Game resume refused: session is retiring or changed", android.widget.Toast.LENGTH_LONG).show();

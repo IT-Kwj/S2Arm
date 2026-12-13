@@ -364,6 +364,17 @@ typedef struct {
     uint8_t depth_clamp;             // v6：深度夹取（NVN SetDepthClamp）：1 = 超出近远面的片元夹到范围内而不是裁掉。必须与 nvn_gpu_dyn.depth_clamp 相同
     uint8_t late_depth;              // Vulkan: replace the interpolated fragment depth, preserving the test.
 } nvn_gpu_pipe_desc;
+// nvn_vk_depth_latez_needed 的状态跳过掩码位（nvk_depth_replaced_diag=1 汇总到 skip_state_mask）：
+// 低位由调用方经 unsupported 传入，高位由后端按通道/管线状态补充。
+enum {
+    NVN_GPU_LATEZ_SKIP_COLD         = 1u << 0,
+    NVN_GPU_LATEZ_SKIP_RAST_DISCARD = 1u << 1,
+    NVN_GPU_LATEZ_SKIP_DEPTH_CLAMP  = 1u << 2,
+    NVN_GPU_LATEZ_SKIP_A2C          = 1u << 3,
+    NVN_GPU_LATEZ_SKIP_SAMPLES      = 1u << 4,
+    NVN_GPU_LATEZ_SKIP_STENCIL      = 1u << 5,
+    NVN_GPU_LATEZ_SKIP_POLY_OFFSET  = 1u << 6,
+};
 enum {
     NVN_GPU_PIPE_SYNC = 0,         // 现在就建，阻塞到出结果
     NVN_GPU_PIPE_ASYNC = 1,        // 丢后台编（已缓存则立即返回）；没好返回 NVN_GPU_E_PENDING
