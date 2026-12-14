@@ -348,7 +348,7 @@ class RechainIos(unittest.TestCase):
         import contextlib
         with patch("host_update.engine_compat", lambda c: dict(hostAbi=1, dmshChain=chain)), \
                 patch("host_update.shader_misses", lambda c, g: dict(ios=ios_miss, mac=0)), patch("host_update.built_by", lambda c: self.BUILT), \
-                patch("core.release_version", lambda engine: cur), patch.object(self.c, "engine", None, create=True), \
+                patch("core.release_version", lambda engine: cur), patch("sgrade_bf.packed_by", lambda engine: dict(packed_by_version="v9.9.9", packed_by_build="abc123456")), patch.object(self.c, "engine", None, create=True), \
                 patch.object(sgrade_bf.layout, "game_info", lambda c, g: self.info), patch.object(sgrade_bf.layout, "ios_pack", lambda c, g: self.pack), \
                 patch.object(sgrade_bf.layout, "update_info", lambda c, g, ios: self.info.update(ios=ios)), \
                 patch.object(sgrade_bf, "rebuild_background", lambda c, g: self.spawned.append(g) or True), \
@@ -360,7 +360,7 @@ class RechainIos(unittest.TestCase):
     def reasons(self, chain, ios_miss=0, cur="9.9.9"):
         """「建议更新」判据（host_update._game_hint + shader_hint，真实现）对这份记录给出的原因"""
         import host_update
-        with patch.object(host_update.layout, "program_info", lambda c, g: self.info["ios"]), patch("core.release_version", lambda engine: cur), \
+        with patch.object(host_update.layout, "program_info", lambda c, g: self.info["ios"]), patch("core.release_version", lambda engine: cur), patch("sgrade_bf.packed_by", lambda engine: dict(packed_by_version="v9.9.9", packed_by_build="abc123456")), \
                 patch.object(host_update.layout, "ios_pack", lambda c, g: self.pack), \
                 patch("host_update.shader_misses", lambda c, g: dict(ios=ios_miss, mac=0)), patch.object(self.c, "engine", None, create=True):
             why = host_update._game_hint(self.c, "0100AAAA00000000", None, dict(hostAbi=1, dmshChain=chain))
@@ -481,12 +481,16 @@ class RechainIos(unittest.TestCase):
         r, calls = self.run_rechain()
         self.assertEqual((r, calls), ("updated", ["ios"]))
         d = self.pack / "shaders/direct"
-        self.assertEqual(sorted(p.name for p in d.iterdir()), ["b-new", "direct_lib.json", "keys.tsv"], "旧库目录整份换掉")
+        self.assertEqual(sorted(p.name for p in d.iterdir()), ["b-new", "direct_lib.json", "keys.tsv", "updated_by.json"], "旧库目录整份换掉")
+        by = (d / "updated_by.json").read_bytes()
+        self.assertEqual(json.loads(by), {"title_id": "0100AAAA00000000", "packed_by_version": "v9.9.9", "packed_by_build": "abc123456"},
+                         "记下是哪一版启动器换上的，手机起局日志按它多打一行")
         self.assertEqual((d / "b-new/lib.idx").read_bytes(), b"NEWLIB")
         self.assertEqual((self.pack / "romfs/a").read_bytes(), b"12345", "资源本体不动")
         want_rows = ["romfs/a\t5\th1", f"shaders/direct/b-new/lib.idx\t6\t{hashlib.sha256(b'NEWLIB').hexdigest()}",
                      f"shaders/direct/direct_lib.json\t{len(FULL_JSON)}\t{hashlib.sha256(FULL_JSON.encode()).hexdigest()}",
-                     f"shaders/direct/keys.tsv\t3\t{hashlib.sha256(b'k2' + bytes([10])).hexdigest()}"]
+                     f"shaders/direct/keys.tsv\t3\t{hashlib.sha256(b'k2' + bytes([10])).hexdigest()}",
+                     f"shaders/direct/updated_by.json\t{len(by)}\t{hashlib.sha256(by).hexdigest()}"]
         ix = (self.pack / "index.tsv").read_text(encoding="utf-8")
         self.assertEqual(ix, "".join(r + "\n" for r in want_rows))
         pid = hashlib.sha256(ix.encode()).hexdigest()
@@ -551,7 +555,7 @@ class RechainIos(unittest.TestCase):
             with self.subTest(mode):
                 self.reimport(snap); self.spawned = []
                 self.assertEqual(self.run_rechain(chain="old", ios_miss=3, mode=mode), ("cached", []))
-                self.assertEqual(sorted(p.name for p in (self.pack / "shaders/direct").iterdir()), ["b-new", "direct_lib.json", "keys.tsv"])
+                self.assertEqual(sorted(p.name for p in (self.pack / "shaders/direct").iterdir()), ["b-new", "direct_lib.json", "keys.tsv", "updated_by.json"])
                 self.assertEqual((self.pack / "shaders/direct/b-new/lib.idx").read_bytes(), b"NEWLIB")
                 self.assertEqual(((self.pack / "index.tsv").read_text(encoding="utf-8"), self.info["ios"], self.spawned), (*first, []))
         self.reimport(snap)
@@ -809,7 +813,7 @@ class WindowsRebuildTests(unittest.TestCase):
         self.seen = {}; self.metal = True
         def run(args, log, env, cwd=None, **k):
             root, work, tid = Path(args[-3]), Path(args[-2]), args[-1]
-            self.seen.update(code=args[4], root=root, tid=tid, env=env, cwd=cwd, stale=[p for p in ("shaders/direct", "extract") if (root / p).exists()])
+            self.seen.update(code=args[args.index("-c") + 1], root=root, tid=tid, env=env, cwd=cwd, stale=[p for p in ("shaders/direct", "extract") if (root / p).exists()])
             out = work / "direct"
             if self.metal:
                 (out / "b-new").mkdir(parents=True); (out / "b-new/lib.idx").write_bytes(b"L"); (out / "keys.tsv").write_text("k\n")
@@ -850,6 +854,51 @@ class WindowsRebuildTests(unittest.TestCase):
         self.assertIsNotNone(self.rebuild())
         kept = Path(self.c.logs) / "t" / "win-direct" / "direct_lib.log"
         self.assertIn("Unreal 着色器存档抽不出", kept.read_text(encoding="utf-8"))
+
+    def test_stalled_step_is_retried_once(self):
+        """#3170：重编卡住（看门狗停掉、日志里有它那句）→ 自动再试一次就成；两次都卡 → 上抛；不是卡住的失败 → 不重试。
+        第二次开跑前上一次的半截（工作目录、旧抽取）要清掉，第一次的日志另留一份"""
+        run0, red = self.c.run, "【红】无进展看门狗：direct_lib.py 600 秒没有任何进展\n"
+        for stalls, line, want in ((1, red, 2), (2, red, 2), (1, "🔴 出库失败 rc=1\n", 1)):
+            with self.subTest(stalls=stalls, line=line):
+                calls, said = [], []
+                def run(args, log, env, cwd=None, **k):
+                    root, work = Path(args[-3]), Path(args[-2])
+                    calls.append((str(args[3]).endswith("nostall.py"), (work / "half").exists(), (root / "extract").exists()))
+                    if len(calls) <= stalls:
+                        (work / "half").write_text("x"); (root / "extract").mkdir()
+                        (work / "direct_lib.log").write_text(line, encoding="utf-8")
+                        raise sgrade_bf.Failure("更新失败（退出码 1）")
+                    run0(args, log, env, cwd=cwd, **k)
+                self.c.run, self.c.emit = run, lambda *a, **k: said.append(a)
+                if stalls == 1 and want == 2:
+                    self.assertEqual(sgrade_bf.lib_dir(self.rebuild()).name, "b-new")
+                    self.assertIn("无进展看门狗", (Path(self.c.logs) / "t/sgbf_stalled_direct_lib.log").read_text(encoding="utf-8"))
+                else:
+                    with self.assertRaises(sgrade_bf.Failure):
+                        self.rebuild()
+                self.assertEqual(calls, [(True, False, False)] * want, "每次都套看门狗、都从干净目录开始")
+                self.assertEqual(len(said), want - 1)
+
+    def test_stalled_profile_step_is_retried_and_named(self):
+        """重编前读配置档那几步原先没有任何时限：卡住 → 停掉再试一次，还卡就报是哪个脚本。用真的看门狗跑真进程"""
+        eng = Path(self.tmp.name) / "eng"; (eng / "tools").mkdir(parents=True); (eng / "graphics/nvn/tools").mkdir(parents=True)
+        (eng / "tools/nostall.py").write_bytes((Path(sgrade_bf.__file__).resolve().parents[2] / "tools/nostall.py").read_bytes())
+        mark = Path(self.tmp.name) / "ran"
+        for hang, ok in ((1, True), (9, False)):
+            with self.subTest(hang=hang):
+                mark.write_text("")
+                (eng / "graphics/nvn/tools/gfx_api.py").write_text(
+                    f"import time, pathlib\np = pathlib.Path({str(mark)!r})\np.write_text(p.read_text() + 'x')\n"
+                    f"if len(p.read_text()) <= {hang}: time.sleep(600)\nprint('gl\\tx')\n", encoding="utf-8")
+                said = []; self.c.emit = lambda *a, **k: said.append(a); self.c.env = lambda: dict(os.environ, S2A_NOSTALL_POLL="0.5")
+                with patch.object(sgrade_bf, "STALL_S", 3):
+                    if ok:
+                        sgrade_bf._win_profile(self.c, self.root)
+                    else:
+                        with self.assertRaisesRegex(sgrade_bf.Failure, "gfx_api.py 退出 124"):
+                            sgrade_bf._win_profile(self.c, self.root)
+                self.assertEqual((len(mark.read_text()), len(said)), (2, 1), "一共跑两次、说一次")
 
     def test_failure_keeps_direct_lib_log(self):
         # D-Z2VA：直连库那一步失败时，它的日志 direct_lib.log 写在临时工作目录里（oneclick_win.Run.sh），随临时目录删掉、诊断包里没有，定不了崩因。
