@@ -101,7 +101,9 @@ class OpenDelete(unittest.TestCase):
             from unittest import mock
             with mock.patch.object(srcpack, 'open', op, create=True), mock.patch.object(os, 'remove', rm), mock.patch.object(os, 'replace', mv):
                 w = srcpack.writer(d); w.put('K6', b'BB', b'\x01'); w.flush()
+                print('【负对照开始】', flush=True)
                 with self.assertRaises(PermissionError): rm(w.f.name)   # 负对照：桩真的会拦
+                print('【负对照结束】', flush=True)
                 srcpack.consolidate(d)
                 srcpack.consolidate(d)   # 再合一遍：p0.pk 自己就是来源，换名前也得关
             self.assertEqual(read(os.path.join(d, 'src', 'p0.pk')), {'K5': (b'\x00', b'AA'), 'K6': (b'\x01', b'BB')})
