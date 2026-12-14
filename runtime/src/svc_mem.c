@@ -631,7 +631,7 @@ static void layout_prepare(const char *npdm) {
     g_lay_need = s2a_layout_need(t, sr, mod);
     // 多款容器选定游戏后按这一款自己学到的跨度收窗口（#55248c）：构造期还没选游戏，窗口按包内各款学到跨度的最大值给（vawin.c），
     //   一款跨度大的（或没记录、按标准布局算的）会把别款的窗口撑大、宿主被饿——11-16 马车世界三台：本款只碰到 13.6 GB，窗口却按别款 40 GB 给，
-    //   宿主只剩 11 GB，虚拟池预留减半到 16 MB 也占不到、Metal 拿到空数据崩。布局按收窄后的大小算，多出的尾部由下面 s2a_window_trim 还给宿主；
+    //   宿主只剩 11 GB，虚拟池预留减半到 16 MB 也占不到、Metal 拿到空数据崩。布局按收窄后的大小算，多出的还给宿主：没有远端段的由下面 s2a_window_trim 还尾部，有远端段的上移窗口底（s2a_window_slide_top）；
     //   只在窗口本来就放不下标准布局（按需档）时收：放得下的款照旧给满标准布局，不因学到的跨度小而改成按需。
     //   收窄后放不下走原有自愈（-2 → 删记录、放宽重算）。单款包构造期已按本款跨度给，这里至多再收 1 GiB 取整的零头
     uint64_t cap = 0, cap_span = 0;
@@ -649,7 +649,10 @@ static void layout_prepare(const char *npdm) {
       if (ws < g_lay_need && cap && cap < ws) {
           s2a_layout tl; uint64_t tmb = 0, tsb = 0, want = g_lay_heap_floor ? g_lay_heap_floor : APP_POOL;
           if (s2a_layout_cap_fits(s2a_layout_compute(t, sr, mod, alias_gb, wb, cap, &tl, &tmb, &tsb), tl.heap_base, wb + cap, want)) {
-              LOG("地址窗口：按本款（%016llx）学到的跨度收到 %llu MB（原 %llu MB），其余还给宿主", (unsigned long long)pid, (unsigned long long)(cap >> 20), (unsigned long long)(ws >> 20)); ws = cap;
+              LOG("地址窗口：按本款（%016llx）学到的跨度收到 %llu MB（原 %llu MB）", (unsigned long long)pid, (unsigned long long)(cap >> 20), (unsigned long long)(ws >> 20));
+              // 收窄后有远端段（试算的 tsb 非 0）：窗口末之后不能给宿主，改为窗口顶不动、底上移（vawin.c）；没有远端段照旧从尾部还
+              int (*slide)(uint64_t) = (int (*)(uint64_t))dlsym(RTLD_DEFAULT, "s2a_window_slide_top");
+              if (tsb && slide && slide(cap)) s2a_window_get(&wb, &ws); else ws = cap;
               void (*cap_try)(const char *, uint64_t, uint64_t) = (void (*)(const char *, uint64_t, uint64_t))dlsym(RTLD_DEFAULT, "s2a_window_cap_try");
               if (cap_try) cap_try(NULL, pid, cap_span); }   // 首帧上屏删；没到首帧下一局就不按这个跨度收（vawin.c s2a_window_span_trust）
           else LOG("地址窗口：本款（%016llx）学到的跨度只够 %llu MB 窗口，堆区装不下要的 %llu MB 堆，不收窄（保持 %llu MB）",

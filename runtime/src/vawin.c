@@ -1426,19 +1426,24 @@ uint64_t s2a_window_widen_lo(uint64_t keep_lo, uint64_t base, uint64_t used_end,
     if (u > lo) lo = u;
     return lo < base ? lo : 0;
 }
+// 窗口换基址的前提（放宽、上移共用）：文件后备没接长、没有定过后备的块、整段还是占位时的不可访问。what = 日志里说的动作
+static int window_untouched(const char *what) {
+    if (g_gextra) { LOG("【红】地址窗口：想%s，但文件后备已往窗口外接长（%llu MB），不动窗口", what, (unsigned long long)(g_gextra >> 20)); return 0; }
+    if (g_gfd >= 0 && !g_gwhole && g_gchunk) for (uint64_t i = 0; i < g_gchunk_n; i++) if (gc_get(i) != GC_UNDEC) {   // 块偏移按窗口基址算，放宽 / 上移都要换基址：有定过的块就不放宽
+        LOG("【红】地址窗口：想%s，但文件后备已有定过后备的块（%#llx），不动窗口", what, (unsigned long long)(g_base + i * GCHUNK)); return 0; }
+    for (vm_address_t a = (vm_address_t)g_base, end = (vm_address_t)(g_base + g_size); a < end; ) {   // 窗口还原封不动（布局前，整段 PROT_NONE）才动：要整段重映射
+        vm_address_t ra = a; vm_size_t sz = 0; vm_region_basic_info_data_64_t bi; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj = MACH_PORT_NULL;
+        if (vm_region_64(mach_task_self(), &ra, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&bi, &cnt, &obj) != KERN_SUCCESS || ra >= end) break;
+        if (bi.protection != VM_PROT_NONE) { LOG("【红】地址窗口：想%s，但窗口里已有放开过的映射（%#llx +%llu MB），不动窗口", what, (unsigned long long)ra, (unsigned long long)(sz >> 20)); return 0; }
+        a = ra + sz;
+    }
+    return 1;
+}
 int s2a_window_span_widen(void) {
     if (!g_ok || !g_span_learned || !g_keep_lo) return 0;   // 没按学到的跨度收窄：不是这条路径的问题
     s2a_window_span_forget();
     uint64_t learned = g_span_learned; g_span_learned = 0;
-    if (g_gextra) { LOG("【红】地址窗口：想当场放宽，但文件后备已往窗口外接长（%llu MB），不放宽", (unsigned long long)(g_gextra >> 20)); return 0; }
-    if (g_gfd >= 0 && !g_gwhole && g_gchunk) for (uint64_t i = 0; i < g_gchunk_n; i++) if (gc_get(i) != GC_UNDEC) {   // 块偏移按窗口基址算，放宽要换基址：有定过的块就不放宽
-        LOG("【红】地址窗口：想当场放宽，但文件后备已有定过后备的块（%#llx），不放宽", (unsigned long long)(g_base + i * GCHUNK)); return 0; }
-    for (vm_address_t a = (vm_address_t)g_base, end = (vm_address_t)(g_base + g_size); a < end; ) {   // 窗口还原封不动（布局前，整段 PROT_NONE）才放宽：要整段重映射
-        vm_address_t ra = a; vm_size_t sz = 0; vm_region_basic_info_data_64_t bi; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj = MACH_PORT_NULL;
-        if (vm_region_64(mach_task_self(), &ra, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&bi, &cnt, &obj) != KERN_SUCCESS || ra >= end) break;
-        if (bi.protection != VM_PROT_NONE) { LOG("【红】地址窗口：想当场放宽，但窗口里已有放开过的映射（%#llx +%llu MB），不放宽", (unsigned long long)ra, (unsigned long long)(sz >> 20)); return 0; }
-        a = ra + sz;
-    }
+    if (!window_untouched("当场放宽")) return 0;
     uint64_t used = g_keep_lo;
     for (vm_address_t a = (vm_address_t)g_keep_lo;; ) {   // [留宿主底, 窗口底) 里已占映射的最高末端
         vm_size_t sz = 0; vm_region_basic_info_data_64_t bi; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj = MACH_PORT_NULL;
@@ -1463,6 +1468,29 @@ int s2a_window_span_widen(void) {
     if (g_gfd >= 0 && !gchunk_alloc(g_gwhole ? GC_FILE : GC_UNDEC)) die("客体内存文件后备：放宽后块状态表分配失败");
     if (g_gfd < 0) { free(g_gchunk); g_gchunk = NULL; free(g_gtouch); g_gtouch = NULL; g_gchunk_n = 0; }
     { void (*gc)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "s2a_gc_limit_reapply"); if (gc) gc(); }   // GC 上限是按放宽前的低区选的（gclimit.c），按现在的重选
+    return 1;
+}
+// 选定游戏后按本款跨度收窗口、而这一款有远端段时：窗口顶不动、底往上移到只剩 size，放出来的下半段还给宿主（svc_mem.c layout_prepare 在布局前调）。
+//   多款容器构造期还没选游戏，窗口按最大的一款占、底压在宿主下限上；选定后原先从窗口末往回收，而窗口末之后是这一款的远端地址、不能给宿主（s2a_window_trim），
+//   收出来的就一直空占着：宿主只有低区 + 9 GB，12-14 D-2DTA 三局、D-KX2A 一局用光后分配对象失败退出，同时有 26 GB / 13 GB 占着没人用。
+//   上移后的摆法同单款包（构造期就知道跨度：窗口顶在空洞末尾、其余都在下方给宿主）。底取 1 GiB 对齐（窗口可能比 size 大不到 1 GiB）。回 1 = 移了
+int s2a_window_slide_top(uint64_t size) {
+    const uint64_t G = 1ull << 30;
+    if (!g_ok || !size || size >= g_size || g_res != g_size) return 0;
+    uint64_t end = g_base + g_size, lo = (end - size) & ~(G - 1);
+    if (lo <= g_base || !window_untouched("上移窗口")) return 0;
+    uint64_t was = g_base, n = end - lo;
+    if (munmap((void *)was, lo - was)) { LOG("【红】地址窗口：上移时放不掉 %#llx +%llu MB（errno=%d），不动窗口", (unsigned long long)was, (unsigned long long)((lo - was) >> 20), errno); return 0; }
+    if (g_gfd >= 0 && g_gwhole) {   // 文件后备整段进文件：偏移按窗口基址算，从 0 重映射（窗口还没有内容）
+        void *q = mmap((void *)lo, n, PROT_NONE, MAP_FIXED | MAP_SHARED, g_gfd, 0);
+        if (q != (void *)lo) { int er = errno; if (mmap((void *)lo, n, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0) != (void *)lo) die("地址窗口：上移后占不回 %#llx +%llu MB", (unsigned long long)lo, (unsigned long long)(n >> 20));
+            close(g_gfd); g_gfd = -1; LOG("【红】客体内存文件后备：窗口上移后重映射成文件失败（errno=%d），照旧用匿名内存", er); } }
+    LOG("地址窗口：%#llx +%llu MB 上移到 %#llx +%llu MB，下方 %llu MB 还给宿主（这一款有远端段，窗口末之后不能给宿主）",
+        (unsigned long long)was, (unsigned long long)(g_size >> 20), (unsigned long long)lo, (unsigned long long)(n >> 20), (unsigned long long)((lo - was) >> 20));
+    g_base = lo; g_size = g_res = n;
+    if (g_gfd >= 0 && !gchunk_alloc(g_gwhole ? GC_FILE : GC_UNDEC)) die("客体内存文件后备：上移后块状态表分配失败");
+    if (g_gfd < 0) { free(g_gchunk); g_gchunk = NULL; free(g_gtouch); g_gtouch = NULL; g_gchunk_n = 0; }
+    { void (*gc)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "s2a_gc_limit_reapply"); if (gc) gc(); }   // GC 上限按上移前的低区选的，按现在的重选
     return 1;
 }
 // Mac：别名区伸出窗口的那段直接并进窗口（svc_mem.c layout_prepare 在开远端前调）。窗口顶在 2^39，其上在 Mac 上是空的（内核保护区在窗口下方），
