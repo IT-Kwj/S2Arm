@@ -5,6 +5,7 @@
 //   服务层（ControllerFeedback → Ryujinx MotionInput / UpdateSixAxis）不变。
 // 设置：游戏内四指菜单「手机陀螺仪」「手机震动」（PhoneFeedback.java）、「手柄震动」（PadFeedback.java），SharedPreferences，缺省开，同 iOS 缺省。
 #include "phone_feedback.h"
+#include "input.h"
 #include "phone_feedback_policy.h"
 #include "phone_axes.h"
 #include "phone_rumble_mailbox.h"
@@ -362,6 +363,12 @@ void s2a_android_phone_feedback_foreground(int foreground) {
 
 // 服务层登记（android/core-runtime/AndroidGameRuntime.cs → InputPump.Feedback，字段次序同 InputPump.HostFeedback）：
 //   本库以 RTLD_LOCAL 载入，服务层按名查主程序导出查不到上面这几个函数，改由平台装配把地址交过去
+// 本地多手柄的读取口（input.c）：服务层 InputPump.HostPads 同布局，起服务前由 AndroidGameRuntime 登记一次。
+typedef struct { void *read_pad, *pad_count, *player_mask, *set_cap; } s2a_android_pads_hooks;
+EXPORT void s2a_android_pads(s2a_android_pads_hooks *out) {
+    *out = (s2a_android_pads_hooks){ (void *)s2a_android_input_read_pad, (void *)s2a_android_input_pad_count,
+                                     (void *)s2a_android_input_player_mask, (void *)s2a_android_input_set_cap };
+}
 typedef struct { void *rumble_session, *set_rumble_pair, *stop_rumble, *set_motion_enabled, *read_motion; } s2a_android_pad_feedback_hooks;
 EXPORT void s2a_android_pad_feedback(s2a_android_pad_feedback_hooks *out) {
     if (!out) return;

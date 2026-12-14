@@ -26,7 +26,6 @@ public sealed partial class EnvironmentWindow
     private static string BundledImpactor => Path.Combine(AppContext.BaseDirectory, "ThirdParty", "Impactor", "Impactor-windows-x86_64-portable.exe");
 
     // First Apple ID sign-in happens in Impactor itself (the password never passes through S2Arm); the checklist re-asks every 5 s and ticks when done.
-    private void OpenBundledImpactor() => TryOpenBundledImpactor();
 
     /// <summary>Impactor 窗口日志：&lt;私有目录&gt;/logs/impactor-gui.log；超过 1 MB 挪成 impactor-gui.old.log 再开新的（只留两份，有界）</summary>
     private string ImpactorLog()
@@ -141,6 +140,7 @@ public sealed partial class EnvironmentWindow
         {
             case "openExport": if (game is null) return false; selectedGame = game.Id; OpenBuild(); break;   // 这款的出包页（同游戏库「出包」）
             case "openImpactor": if (!TryOpenBundledImpactor()) return false; break;   // 随包 Impactor：Apple ID 在它里面登录
+            case "appleLogin": OpenAppleLoginOrImpactor(); break;   // Linux 清单的登录项（与 Mac 同名）
             case "devCertSettings": Navigate("settings"); break;   // 设置页「装到 iPhone 的方式」：开发者证书在那里导入 / 切换
             default: return false;
         }
@@ -154,7 +154,8 @@ public sealed partial class EnvironmentWindow
 
     private const string PlatformIos = "ios";
     private const string PlatformTv = "tvos";
-    private bool exportIos = !OperatingSystem.IsLinux();   // Linux 不出 iPhone / Apple TV 包（Apple 编译工具只许在 Apple 电脑上用，Windows 走的预编路线 Linux 上没有）：缺省只勾安卓
+    private bool exportIos = true;
+    private bool shadersAcknowledged;   // Linux 缺离线着色器时玩家选了「仍然出包」：这一轮不再重复弹确认
     /// <summary>出包页勾了 Apple TV（11-16 维护者：Windows 出 Apple TV 包后导出安装包 .ipa，玩家自己签名装到电视）</summary>
     private bool exportTv;
     // 安卓（开关后，缺省关：作业层 androidDevices 回报 enabled 才开卡，pack/jobs/android_export.py）：出 APK，选了手机就接着装（adb 序列号）
@@ -511,6 +512,49 @@ public sealed partial class EnvironmentWindow
 
     // ---- export page ----
 
+    /// <summary>平台卡一排（出包页与导出确认页最上面共用）：iPhone / iPad、Apple TV、Mac、安卓、鸿蒙；没开放的上锁。
+    /// single = 只能选一个（导出确认页：选哪个平台就看哪个平台的那套选项），否则可多选（出包页一次出几种）</summary>
+    private Control PlatformTiles(Func<string, bool> chosen, Action<string> pick, bool enabled, bool single = false)
+    {
+        if (!androidProbed) { androidProbed = true; _ = LoadAndroidPhonesAsync(); }   // 安卓卡开不开由作业层回报（开关缺省开，S2A_ANDROID_EXPORT=0 关：关着照旧「即将推出」）
+        var tiles = new UniformGrid { Columns = 5 };
+        foreach (var platform in new[] { PlatformIos, PlatformTv, "mac", "android", "ohos" })
+        {
+            var apple = platform == PlatformIos || platform == PlatformTv;
+            var open = apple || (platform == "android" && androidEnabled);   // Apple TV 不藏不锁（维护者 11-16）：安装包没带 tvOS 预编壳时出包作业照实报
+            var on = open && chosen(platform);
+            var tile = new StackPanel { Spacing = 10 };
+            var top = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+            var name = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+            name.Children.Add(Label(T("export.platform." + platform), 16));
+            if (platform == "android" && open)   // 安卓开放后标 Beta（12-04 维护者：还在完善、建议开发者测试用；同 Mac ExportView.tile）；各语言都写「Beta」
+                name.Children.Add(new Border { Child = new TextBlock { Text = "Beta", FontSize = 10, FontWeight = FontWeight.Bold, Foreground = Accent },
+                    BorderBrush = Accent, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(999), Padding = new Thickness(7, 1),
+                    VerticalAlignment = VerticalAlignment.Center });
+            top.Children.Add(name);
+            var mark = Label(!open ? "🔒" : single ? (on ? "◉" : "○") : on ? "☑" : "☐", 16);
+            Grid.SetColumn(mark, 1); top.Children.Add(mark);
+            tile.Children.Add(top);
+            tile.Children.Add(Muted(T(platform switch
+            {
+                PlatformIos => "export.note.ios", PlatformTv => "export.note.tvos_win",
+                "mac" => "export.note.mac_only", "android" when androidEnabled => "export.note.android", _ => "export.soon"
+            })));
+            var card = new Button
+            {
+                Content = tile, IsEnabled = open && enabled, Margin = new Thickness(0, 0, 12, 0), Padding = new Thickness(18),
+                HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                VerticalAlignment = VerticalAlignment.Stretch, MinHeight = 120, CornerRadius = new CornerRadius(14),
+                Background = on ? Brush.Parse("#2A2722") : Surface, Foreground = Ink, Opacity = open ? 1 : 0.5,
+                BorderBrush = on ? Accent : Brush.Parse("#2A2A2E"), BorderThickness = new Thickness(on ? 1.5 : 1)
+            };
+            AutomationId(card, "export.platform." + platform);
+            card.Click += (_, _) => pick(platform);
+            tiles.Children.Add(card);
+        }
+        return tiles;
+    }
+
     private void RenderExport(StackPanel body)
     {
         var game = SelectedGame;
@@ -521,50 +565,13 @@ public sealed partial class EnvironmentWindow
             return;
         }
         body.Children.Add(GameHeader(game));
-        body.Children.Add(SGradeCard(game));   // S 级优化（Beta，11-13，同 Mac SGradeCard.swift）：这款这个版本命中了哪些社区补丁，命中的出包时自动打入
-        if (DownstreamRow(game) is { } downstream) body.Children.Add(downstream);   // 移植方案（#1272，同 Mac ExportView downstream）：选过才出，能「更改」
-
-        // platforms
+        // 出到哪个平台放最上面（12-14）：先选平台，下面才是这款的补丁、存放位置和开始
         // iPhone 的去向不在出包页（0.6.4「更新 / 导出」改版）：原先右上「已有 iPhone 包？推到 iPhone」、下方「出完之后」两张卡都拆掉，推 / 导出只走游戏库「导出…」
         body.Children.Add(Label(T("export.platforms"), 16));
-        if (!androidProbed) { androidProbed = true; _ = LoadAndroidPhonesAsync(); }   // 安卓卡开不开由作业层回报（开关缺省开，S2A_ANDROID_EXPORT=0 关：关着照旧「即将推出」）
-        var tiles = new UniformGrid { Columns = 5 };
-        foreach (var platform in new[] { PlatformIos, PlatformTv, "mac", "android", "ohos" })
-        {
-            var apple = platform == PlatformIos || platform == PlatformTv;
-            var open = (apple && !OperatingSystem.IsLinux()) || (platform == "android" && androidEnabled);   // Apple TV 不藏不锁（维护者 11-16）：安装包没带 tvOS 预编壳时出包作业照实报
-            var on = open && (platform == PlatformTv ? exportTv : platform == "android" ? exportAndroid : exportIos);
-            var tile = new StackPanel { Spacing = 10 };
-            var top = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
-            var name = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
-            name.Children.Add(Label(T("export.platform." + platform), 16));
-            if (platform == "android" && open)   // 安卓开放后标 Beta（12-04 维护者：还在完善、建议开发者测试用；同 Mac ExportView.tile）；各语言都写「Beta」
-                name.Children.Add(new Border { Child = new TextBlock { Text = "Beta", FontSize = 10, FontWeight = FontWeight.Bold, Foreground = Accent },
-                    BorderBrush = Accent, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(999), Padding = new Thickness(7, 1),
-                    VerticalAlignment = VerticalAlignment.Center });
-            top.Children.Add(name);
-            var mark = Label(open ? (on ? "☑" : "☐") : "🔒", 16);
-            Grid.SetColumn(mark, 1); top.Children.Add(mark);
-            tile.Children.Add(top);
-            tile.Children.Add(Muted(T(platform switch
-            {
-                PlatformIos or PlatformTv when OperatingSystem.IsLinux() => "export.note.apple_not_linux",
-                PlatformIos => "export.note.ios", PlatformTv => "export.note.tvos_win",
-                "mac" => "export.note.mac_only", "android" when androidEnabled => "export.note.android", _ => "export.soon"
-            })));
-            var card = new Button
-            {
-                Content = tile, IsEnabled = open && !BusyFor(game), Margin = new Thickness(0, 0, 12, 0), Padding = new Thickness(18),
-                HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
-                VerticalAlignment = VerticalAlignment.Stretch, MinHeight = 120, CornerRadius = new CornerRadius(14),
-                Background = on ? Brush.Parse("#2A2722") : Surface, Foreground = Ink, Opacity = open ? 1 : 0.5,
-                BorderBrush = on ? Accent : Brush.Parse("#2A2A2E"), BorderThickness = new Thickness(on ? 1.5 : 1)
-            };
-            AutomationId(card, "export.platform." + platform);
-            card.Click += (_, _) => { if (platform == PlatformTv) exportTv = !exportTv; else if (platform == "android") exportAndroid = !exportAndroid; else exportIos = !exportIos; Render(); };
-            tiles.Children.Add(card);
-        }
-        body.Children.Add(tiles);
+        body.Children.Add(PlatformTiles(p => p == PlatformTv ? exportTv : p == "android" ? exportAndroid : exportIos,
+            p => { if (p == PlatformTv) exportTv = !exportTv; else if (p == "android") exportAndroid = !exportAndroid; else exportIos = !exportIos; Render(); }, !BusyFor(game)));
+        body.Children.Add(SGradeCard(game));   // S 级优化（Beta，11-13，同 Mac SGradeCard.swift）：这款这个版本命中了哪些社区补丁，命中的出包时自动打入
+        if (DownstreamRow(game) is { } downstream) body.Children.Add(downstream);   // 移植方案（#1272，同 Mac ExportView downstream）：选过才出，能「更改」
         body.Children.Add(LocationRow(game));
         if (exportAndroid && androidEnabled) body.Children.Add(AndroidPhoneRow(game));   // 出好推到哪台安卓手机（可选）；不选 / 没连 = 只出两个文件
 
@@ -1085,9 +1092,45 @@ public sealed partial class EnvironmentWindow
         StartPack(game, watch: watch);
     }
 
+    /// <summary>Linux 的离线着色器靠 Darling + Apple Metal 工具链；没装好时包照样能出、能玩，只是首次遇到的画面在设备上现编、前几分钟会卡。
+    /// 讲清后果让玩家选，不替玩家拒绝。只看这两项检查，不看整份环境是否就绪；只有 iPhone / iPad / Apple TV 包用得到，只出安卓不问。
+    /// 检查还没回来时不问（不拿「没装」吓人）：真缺的由出包作业开头报</summary>
+    private bool offlineShadersLocal = OperatingSystem.IsLinux();   // 着色器库要在这台电脑上编（Windows / Mac 另有路线）；单独成字段，探针在别的系统上也能摆出 Linux 的情形
+    private bool NeedsShaderConfirm => offlineShadersLocal && !shadersAcknowledged && ShadersMissing(report);
+
+    public static bool ShadersMissing(EnvironmentReport? report) =>
+        report?.Checks.Any(c => c.Id is "metal" or "darling" && c.Status != "ok") == true;
+
+    /// <summary>这一单会不会出 iPhone / iPad / Apple TV 包：「只出安卓」的不会，导出确认页起的会，其余看出包页勾的平台</summary>
+    private bool PacksApple(LibraryGame game) => !androidOnly.ContainsKey(game.Id) && (exportIos || exportTv || ExportRunPacking(game.Id));
+
+    /// <summary>确认页本体：subtitle = 这款名字 / 批量的款数；选「仍然出包」记下确认（之后的出包请求带 withoutShaders）再接着出</summary>
+    private async Task AskWithoutShadersAsync(string subtitle, Action proceed)
+    {
+        var dialog = NewDialog(L("没有离线着色器", "No offline shaders"), 520);
+        var body = new StackPanel { Spacing = 14, Margin = new Thickness(28) };
+        body.Children.Add(Label(L("没有离线着色器", "No offline shaders"), 20));
+        body.Children.Add(Muted(subtitle, 13));
+        body.Children.Add(new TextBlock
+        {
+            Text = L("这台电脑还没装好 Darling 或 Apple Metal Toolchain。包能照常出、也能玩，但首局遇到的画面要在设备上当场编着色器，前几分钟会卡。现在装上，之后出的包就不卡。",
+                     "Darling or Apple's Metal Toolchain is not set up on this computer. The package still builds and plays, but shaders for newly seen scenes compile on the device during play, so the first few minutes stutter. Installing it now makes later packages smooth."),
+            FontSize = 14, TextWrapping = TextWrapping.Wrap
+        });
+        var buttons = new WrapPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+        buttons.Children.Add(DialogButton(L("先去安装", "Install first"), true, () => { dialog.Close(); Navigate("settings"); _ = CheckAsync(); Render(); }));
+        var anyway = DialogButton(L("仍然出包", "Pack anyway"), false, () => { shadersAcknowledged = true; dialog.Close(); proceed(); });
+        AutomationId(anyway, "export.pack_anyway");
+        buttons.Children.Add(anyway);
+        body.Children.Add(buttons);
+        dialog.Content = body;
+        await dialog.ShowDialog(this);
+    }
+
     private void StartPack(LibraryGame game, bool spaceOverride = false, bool watch = true)
     {
         if (ExportStops(game)) return;
+        if (PacksApple(game) && NeedsShaderConfirm) { _ = AskWithoutShadersAsync(game.Name, () => StartPack(game, spaceOverride, watch)); return; }
         // 「仍然出包」重试沿用这一款上次选的位置；出包页没读到这款时不传，后端按这款现在的位置
         var location = !spaceOverride || packGame?.Id != game.Id ? (locationsFor == game.Id && exportLocation.Length > 0 ? exportLocation : null) : packLocation;
         if (packRunning || batchRunning)
@@ -1156,11 +1199,10 @@ public sealed partial class EnvironmentWindow
         var platforms = new List<string>();
         var only = androidOnly.Remove(game.Id, out var onlySerial);   // 导出确认页 / 总控台起的「只出安卓」
         var forExport = !only && ExportRunPacking(game.Id) ? exportRuns[game.Id] : null;   // 导出确认页起的：只出 iPhone（出包页勾的平台不带进来）
-        var apple = !OperatingSystem.IsLinux();
-        if (apple && !only && (exportIos || forExport is not null)) platforms.Add("iphone");
-        if (apple && !only && exportTv && forExport is null) platforms.Add("appletv");
+        if (!only && (exportIos || forExport is not null)) platforms.Add("iphone");
+        if (!only && exportTv && forExport is null) platforms.Add("appletv");
         if (only || (exportAndroid && androidEnabled && forExport is null)) platforms.Add("android");
-        var plan = ExportStream.InlinePlan(game.Id, game.Name, platforms, packLocation, spaceOverride);
+        var plan = ExportStream.InlinePlan(game.Id, game.Name, platforms, packLocation, spaceOverride, shadersAcknowledged);
         if (platforms.Contains("android") && (only ? onlySerial : AndroidPhone) is { Length: > 0 } serial) plan["androidSerial"] = serial;   // 出好接着装到这台安卓手机（export_plan → installSerial）
         if (SGradeOff().Contains(game.Id)) plan["sgrade"] = false;   // 出包页取消「S 级优化（Beta）」：这次不带社区补丁与金手指（pack/jobs/patches.py prepare）
         return plan;
@@ -1984,7 +2026,7 @@ public sealed partial class EnvironmentWindow
                 official.Click += async (_, _) => await OpenOfficialAsync(url);
                 Grid.SetColumn(official, 2); row.Children.Add(official);
             }
-            else if (!item.Ok && item.Action is { } act && InstallActionLabel(act) is { } label)
+            else if (!item.Ok && item.Action is { } act && (InstallActionLabel(act) ?? (act == "appleLogin" ? "install.login.open" : null)) is { } label)
             {
                 // 按钮落点只看项上的 action（11-19 契约）：openImpactor 直接打开随包 Impactor（原先写「去设置」跳设置页，和说明「点『打开 Impactor』」对不上），
                 //   openExport 去这款的出包页（原先 package 没好没有按钮），devCertSettings 去设置页；控制口 /install-action 走同一个 RunInstallAction
@@ -2087,7 +2129,7 @@ public sealed partial class EnvironmentWindow
         if (installState is "failed" && installCode is "apple_session_expired" or "apple_not_signed_in" or "apple_team_not_chosen")
         {
             // Apple ID 登录过期（Apple 1100）/ 还没登录：打开 Impactor 让玩家自己重新登录（密码不经手），登录好再点一次「推到 iPhone」
-            var relogin = Action("install.relogin", OpenBundledImpactor, File.Exists(BundledImpactor) && !installBusy);
+            var relogin = Action("install.relogin", () => OpenAppleLoginOrImpactor(expired: true), AppleLoginAvailable && !installBusy);
             AutomationId(relogin, "install.relogin");
             state.Children.Add(relogin);
         }

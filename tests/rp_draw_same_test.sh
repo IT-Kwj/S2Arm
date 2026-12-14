@@ -140,7 +140,8 @@ MUT = (lambda I,S,B,R:[
 ('落回唤醒：gland_wake 不清 uploaded 仍走局部脏页路径',R,"                y->check_dirty = 1;\n                y->uploaded = 0;\n                y->rd_clean_ok = 0;","                y->check_dirty = 1;\n                y->rd_clean_ok = 0;"),
 ('分裂发布：mark_cpu 先推全局戳后逐项失效',R,[("#ifdef S2A_TEST_TREG_SCRUB\n    if (g_rp_test_content_pub_mid) g_rp_test_content_pub_mid();\n#endif\n    rev_ser(t->serial);","    sample_content_bump();\n    __atomic_fetch_add(&g_memo_gen, 1, __ATOMIC_SEQ_CST);\n#ifdef S2A_TEST_TREG_SCRUB\n    if (g_rp_test_content_pub_mid) g_rp_test_content_pub_mid();\n#endif\n    rev_ser(t->serial);"),("    // 全部逐项状态变更与 rev_ser/rev_uid 完成后再以 SEQ_CST 发布收尾全局戳，消除无锁跟踪窗口的分裂发布空窗。\n    sample_content_bump();\n    __atomic_fetch_add(&g_memo_gen, 1, __ATOMIC_SEQ_CST);\n    pthread_mutex_unlock(&g_rmu);","    pthread_mutex_unlock(&g_rmu);")],''),
 ('分裂发布：gland_wake 先推全局戳后逐项失效',R,[("static void gland_wake(const struct gland_st *s) {\n#ifdef S2A_TEST_TREG_SCRUB\n    if (g_rp_test_content_pub_mid) g_rp_test_content_pub_mid();\n#endif","static void gland_wake(const struct gland_st *s) {\n    sample_content_bump();\n    __atomic_fetch_add(&g_memo_gen, 1, __ATOMIC_SEQ_CST);\n#ifdef S2A_TEST_TREG_SCRUB\n    if (g_rp_test_content_pub_mid) g_rp_test_content_pub_mid();\n#endif"),("            if (g_pool_delta_on == 1 && y->g) pool_image_wake_locked(y->g);\n        }\n    }\n    sample_content_bump();\n    __atomic_fetch_add(&g_memo_gen, 1, __ATOMIC_SEQ_CST);\n}","            if (g_pool_delta_on == 1 && y->g) pool_image_wake_locked(y->g);\n        }\n    }\n}")],''),
-('比对：SM_TEX 晚到命中不核 settled 与 st_hit',R,"                if (settled && st_hit) {\n                    g_rtls.cur_dirty_from_log = 1;\n                    g_rtls.cur_dirty_ev_ser = ev_ser;","                if (1) {\n                    g_rtls.cur_dirty_from_log = 1;\n                    g_rtls.cur_dirty_ev_ser = ev_ser;"),
+('比对：SM_TEX 晚到命中又要求读日志那一刻已写完',R,"g_rtls.cur_dirty_from_log = 1;","g_rtls.cur_dirty_from_log = settled;"),
+('比对：SM_TEX 晚到的写不取证明之后的序号',R,"g_rtls.cur_dirty_ev_ser = x->log_proven_ser + 1;","g_rtls.cur_dirty_ev_ser = x->log_proven_ser;"),
 ('解析：CPU 贴图纪元快路不看日志序号',R,"x->check_lser_ok && lset0 && x->check_lser == lser0 && ",""),
 ('解析：bc1_cold_init 不核日志发布态',R,"        x->check_lser = lser0;\n        x->check_lser_ok = (uint8_t)(lset0 && lset1 && lser1 == lser0);","        x->check_lser = lser0;\n        x->check_lser_ok = 1;"),
 ('块线性脏页：upload_bl_dirty 不核 unarmed',R,"if (x->unarmed || !x->uploaded || !x->span || x->sparse || x->rs || !t->mem || !bl_static_ok(t)) return -1;","if (!x->uploaded || !x->span || x->sparse || x->rs || !t->mem || !bl_static_ok(t)) return -1;"),
@@ -151,12 +152,14 @@ MUT = (lambda I,S,B,R:[
 ('存储：不看地址','graphics/nvn/replay/rp_draw.c',"same_list(SM_SB, c, (uint32_t)nb, nb, ba, bl, g_prog)","same_list(SM_SB, c, (uint32_t)nb, 0, ba, bl, g_prog)"),
 ('比对：SM_TEX 晚到不核全量已证明','graphics/nvn/replay/rp_draw.c',"if (g_sm.track.cpu && g_sm_tex_ls_settled && all_proven &&","if (g_sm.track.cpu &&"),
 ('比对：SM_TEX 晚到连重传后没锁住也算红',R,"tl->cur_dirty_from_log && x->log_ok &&","tl->cur_dirty_from_log && x->log_ok && !x->unarmed &&"),
+('比对：SM_TEX 刚重传完不算证明过',R,"if (!x->sparse && armed && x->log_ok && x->log_span == x->span && larm_s0","if (0 && !x->sparse && armed && x->log_ok && x->log_span == x->span && larm_s0"),
 ('预绑定：核对戳不看日志序号',R,".dirty = nvn_dirty_now(), .lser = lser,",".dirty = nvn_dirty_now(), .lser = 0,"),
 ('预绑定：核对戳不看日志写到一半',R," || nvn_dirty_tracking_unreliable() || !settled"," || nvn_dirty_tracking_unreliable()"),
 ('预绑定：认证不核贴图日志序号',R,"x->check_dirty || x->unarmed || !x->check_lser_ok || x->check_lser != now.lser ||","x->check_dirty ||"),
 ])('graphics/nvn/replay/rp_draw_same.inc','graphics/nvn/replay/rp_state.c','graphics/nvn/replay/rp_buf.c','graphics/nvn/replay/rp_res.c')
 print('【负对照开始】', flush=True)
-for idx, (name, f, a, b) in enumerate(MUT, 1):
+def mutant(job):   # 各用各的目录，可并行
+    idx, (name, f, a, b) = job; W = D + '/m%d' % idx; os.makedirs(W)
     s = open(f).read(); pairs = a if isinstance(a, list) else [(a, b)]
     for x, _ in pairs:
         if s.count(x) != 1: die('负对照锚点失效：%s（%d 处）' % (name, s.count(x)))
@@ -164,17 +167,18 @@ for idx, (name, f, a, b) in enumerate(MUT, 1):
     objs = {g: obj(g) for g in srcs}
     if f.endswith('.inc'):
         host = 'graphics/nvn/replay/rp_draw.c' if 'draw_same' in f else 'graphics/nvn/replay/rp_buf.c'
-        os.makedirs(D + '/inc', exist_ok=True)
-        for q in os.listdir(D + '/inc'): os.remove(D + '/inc/' + q)
-        open(D + '/inc/' + os.path.basename(f), 'w').write(s); src = D + '/inc/' + os.path.basename(host); open(src, 'w').write(open(host).read())
-        ex = ['-I' + D + '/inc', '-Igraphics/nvn/replay']
-    else: host = f; src = D + '/mut_' + os.path.basename(f); open(src, 'w').write(s); ex = ['-Igraphics/nvn/replay']
-    comp(src, D + '/m.o', ex); objs[host] = D + '/m.o'; link([objs[g] for g in srcs], D + '/mut')
-    why = test(D + '/mut')
+        open(W + '/' + os.path.basename(f), 'w').write(s); src = W + '/' + os.path.basename(host); open(src, 'w').write(open(host).read())
+        ex = ['-I' + W, '-Igraphics/nvn/replay']
+    else: host = f; src = W + '/mut_' + os.path.basename(f); open(src, 'w').write(s); ex = ['-Igraphics/nvn/replay']
+    comp(src, W + '/m.o', ex); objs[host] = W + '/m.o'; link([objs[g] for g in srcs], W + '/mut')
+    why = test(W + '/mut')
     if not why: die('负对照没变红：' + name)
     kind, rc, detail = why
     if kind != 'FAIL': die('负对照发生非预期崩溃而非目标断言：%s -> %s rc=%d %s' % (name, kind, rc, detail))
-    print('  负对照 [%02d/%02d] %s -> rc=%d %s' % (idx, len(MUT), name, rc, detail), flush=True)
+    return '  负对照 [%02d/%02d] %s -> rc=%d %s' % (idx, len(MUT), name, rc, detail)
+from concurrent.futures import ThreadPoolExecutor
+with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as ex:
+    for line in ex.map(mutant, enumerate(MUT, 1)): print(line, flush=True)
 print('负对照 %d 个都红（全部命中目标断言，0 崩溃）' % len(MUT)); print('【负对照结束】')
 PY
 echo 'rp_draw_same_test 全过'

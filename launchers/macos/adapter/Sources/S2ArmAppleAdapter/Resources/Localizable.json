@@ -6392,10 +6392,6 @@
   "en": "Direct library · translate and finish {0}"
  },
  {
-  "source": "直连库·直连抽取 {0}",
-  "en": "Direct library · direct extract {0}"
- },
- {
   "source": "抽取 {0}",
   "en": "Extract {0}"
  },
@@ -10788,8 +10784,20 @@
   "en": "Open Windows Security → App & browser control → Exploit protection settings → System settings, set \"Force randomization for images (Mandatory ASLR)\" back to \"Use default (Off)\", then package again."
  },
  {
-  "source": "游戏输入键 {0}",
-  "en": "Game input key {0}"
+  "source": "先核对一遍游戏文件",
+  "en": "Pass 1 of 2: checking the game files"
+ },
+ {
+  "source": "先核对一遍游戏文件 {0}",
+  "en": "Pass 1 of 2: checking the game files {0}"
+ },
+ {
+  "source": "再读一遍游戏文件，抽出着色器",
+  "en": "Pass 2 of 2: reading the game files again to extract shaders"
+ },
+ {
+  "source": "再读一遍游戏文件，抽出着色器 {0}",
+  "en": "Pass 2 of 2: reading the game files again to extract shaders {0}"
  },
  {
   "source": "这是分发（发布）证书的描述文件，缺下面的权限：可以照常用它装「独立 App」（一个 App 一款游戏），通用 S2Arm 里的游戏用它签了打不开。",
@@ -11336,10 +11344,6 @@
   "en": "zstd command-line tool"
  },
  {
-  "source": "没找到 darling-run（bin/darling-run + libexec/darling）；离线着色器需要 Darling standalone",
-  "en": "darling-run not found (bin/darling-run + libexec/darling); offline shaders need Darling standalone."
- },
- {
   "source": "没有 manifest.json / root/；需要随应用带的 Shell/",
   "en": "manifest.json / root/ missing; the Shell/ bundled with the app is required."
  },
@@ -11646,5 +11650,13 @@
  {
   "source": "手机断开了，请拔下数据线重新插上",
   "en": "The phone is disconnected. Unplug the cable and plug it back in"
+ },
+ {
+  "source": "打不开游戏文件：另一个程序正占着它，或系统没让 S2Arm 读取。",
+  "en": "Can’t open the game file: another program is using it, or the system has not let S2Arm read it."
+ },
+ {
+  "source": "没找到 darling-run（bin/darling-run + libexec/darling）；缺它出的 iPhone 包不带离线着色器",
+  "en": "darling-run not found (bin/darling-run + libexec/darling); iPhone packages built without it won't include offline shaders"
  }
 ]

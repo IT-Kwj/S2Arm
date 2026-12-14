@@ -110,6 +110,34 @@ def seed_rows(seeds):
     return rows
 
 
+INPUTS = 'inputs.json'   # 上一轮每包的输入指纹与成品（只在整理机的输出目录里，不进快照、不发布）
+
+
+def group_key(rows):
+    """一包的输入指纹：各条目的元数据 + 内容 sha256 + 本脚本自身。不含上游提交号——上游动了别的文件，这一包内容没变就沿用旧包，
+    包里记的提交仍是当时取到这份内容的那个（原先上游每提交一次，内容没变的一千多款也整包重压、重传，玩家跟着重下）"""
+    metas = sorted(json.dumps({k: v for k, v in r.items() if not k.startswith('_') and k != 'commit'}, ensure_ascii=False, sort_keys=True) for r in rows)
+    with open(os.path.abspath(__file__), 'rb') as f:
+        h = hashlib.sha256(f.read())
+    for m in metas:
+        h.update(b'\0' + m.encode())
+    return h.hexdigest()
+
+
+def kept(out, old, key):
+    """上一轮同一份输入出的包还在、字节没坏 → 它在清单里的几条；否则 None（照常重出）"""
+    if not old or old.get('in') != key:
+        return None
+    try:
+        for k, v in old['out'].items():
+            with open(os.path.join(out, bundle_file(k, v)), 'rb') as f:
+                if hashlib.sha256(f.read()).hexdigest() != v['sha256']:
+                    return None
+    except (OSError, KeyError):
+        return None
+    return old['out']
+
+
 def build(mirror, out, seeds=None):
     rows, _alt = patch_index.nxn_alternates(patch_index.dedupe(patch_index.scan(mirror, keep_local=True, cheat_libs=True)))   # nxnative 备选不发布
     rows += seed_rows(seeds)
@@ -124,8 +152,17 @@ def build(mirror, out, seeds=None):
         for k in keys:
             groups.setdefault(k, []).append(i)
     os.makedirs(os.path.join(out, 'g'), exist_ok=True); os.makedirs(os.path.join(out, 'b'), exist_ok=True)
-    bundles = {}
+    try:
+        with open(os.path.join(out, INPUTS), encoding='utf-8') as f:
+            last = json.load(f)
+    except (OSError, ValueError):
+        last = {}
+    bundles, inputs, reused = {}, {}, 0
     for k, idx in sorted(groups.items()):
+        key = group_key([rows[i] for i in idx]); same = kept(out, last.get(k), key)
+        if same is not None:
+            bundles.update(same); inputs[k] = last[k]; reused += 1
+            continue
         items = []
         for i in idx:
             if i in bad_rows:
@@ -158,6 +195,8 @@ def build(mirror, out, seeds=None):
                     f.write(pblob)
                 os.replace(pp + '.tmp', pp)
             bundles[pk] = dict(pv, sha256=hashlib.sha256(pblob).hexdigest(), size=len(pblob))
+        if not bad_rows.intersection(idx):   # 有条目这轮没取到的不记：下一轮照常重出
+            inputs[k] = {'in': key, 'out': {n: bundles[n] for n in (k, k + '.pso') if n in bundles}}
         del items, blob, txt
     bad = len(bad_rows)
     for sub in ('g', 'b'):   # 上游删掉的款：本地也删（发布脚本按 index.json 只认在册的）
@@ -174,8 +213,11 @@ def build(mirror, out, seeds=None):
     with open(os.path.join(out, 'index.json.tmp'), 'w', encoding='utf-8') as f:
         json.dump(index, f, ensure_ascii=False, sort_keys=True, indent=0)
     os.replace(os.path.join(out, 'index.json.tmp'), os.path.join(out, 'index.json'))
+    with open(os.path.join(out, INPUTS + '.tmp'), 'w', encoding='utf-8') as f:
+        json.dump(inputs, f, ensure_ascii=False, sort_keys=True)
+    os.replace(os.path.join(out, INPUTS + '.tmp'), os.path.join(out, INPUTS))
     print(f'补丁统一包：{len(bundles)} 个包（按游戏 {sum(k.startswith("g/") for k in bundles)}、按构建号 {sum(k.startswith("b/") for k in bundles)}）、'
-          f'{sum(b["items"] for b in bundles.values())} 条、{sum(b["size"] for b in bundles.values()) / 1e6:.1f} MB、{len(upstreams)} 个上游；取不出 / 内容不符 {bad} 条 → {out}', file=sys.stderr)
+          f'{sum(b["items"] for b in bundles.values())} 条、{sum(b["size"] for b in bundles.values()) / 1e6:.1f} MB、{len(upstreams)} 个上游；内容没变沿用 {reused} / {len(groups)} 组；取不出 / 内容不符 {bad} 条 → {out}', file=sys.stderr)
     return index
 
 

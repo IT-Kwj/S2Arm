@@ -77,7 +77,7 @@ public sealed partial class EnvironmentWindow
         {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
             WorkingDirectory = paths.Engine, StandardOutputEncoding = System.Text.Encoding.UTF8, StandardErrorEncoding = System.Text.Encoding.UTF8,
-            Arguments = EnvironmentProbe.Arguments(paths, "", "python3 -X utf8 pack/metal/toolchain.py install --progress")
+            Arguments = EnvironmentProbe.Arguments("", "python3 -X utf8 pack/metal/toolchain.py install --progress")
         };
         info.Environment["S2A_UI_RUNTIME"] = Path.GetFullPath(paths.Runtime);
         info.Environment["S2A_UI_ENGINE"] = Path.GetFullPath(paths.Engine);

@@ -301,6 +301,12 @@ ck "写自己的工作目录被拒：分类 access_denied、点名是 S2Arm 的�
 S2A_NXUNPACK_TEST_THROW=denied-src run "$T/d2" "$K" "$T/od2" "$T/junk.bin"
 ck "源文件读被拒：分类 access_denied、点名是源文件" '[ "$(cat "$T/d2.rc")" = 1 ] && grep -q "【原因 access_denied】" "$T/d2" && grep -q "被拒的是源文件" "$T/d2"'
 
+# ---- 用例：别的程序占着原件（诊断#f5eae9：原先落进 io「文件被截断、换一份完整的」）----
+S2A_NXUNPACK_TEST_THROW=in-use run "$T/u1" "$K" "$T/ou" "$T/junk.bin"
+ck "原件被独占：分类 source_in_use、说另一个程序占着、不说截断、rc=1" '[ "$(cat "$T/u1.rc")" = 1 ] && grep -q "【原因 source_in_use】" "$T/u1" && grep -q "另一个程序正占着它" "$T/u1" && ! grep -q "截断" "$T/u1"'
+# 「别人带写权限开着也照读」只有 Windows 有强制共享规则，Mac / Linux 上 .NET 一律抢共享锁、证不了：这里核读原件的四处都走同一个打开法
+ck "读原件只有一种打开法（许别人同时写 / 删）" '[ "$(cat "$ROOT"/pack/nx_unpack/{Hfs0,Ncz,Program,RomfsImageList}.cs | grep -cE "File\.OpenRead\(|FileAccess\.Read, FileShare\.Read[,)]")" = 1 ] && grep -q "FileShare Share = FileShare.ReadWrite | FileShare.Delete" "$ROOT/pack/nx_unpack/Hfs0.cs"'   # 1 = Program.cs 里上一条用例的注入
+
 # ---- 用例：原件路径不在（诊断#24fb13：原先落进 io「文件被截断、换一份完整的」，原件其实是挪走了 / 外置盘没连上）----
 run "$T/m1" "$K" "$T/om" "$T/no-such-drive/game.nsp"
 ck "原件路径不在：分类 source_missing、说原件挪走或盘没连上、不说截断、rc=1" '[ "$(cat "$T/m1.rc")" = 1 ] && grep -q "【原因 source_missing】" "$T/m1" && grep -q "所在的磁盘没连上" "$T/m1" && ! grep -q "截断" "$T/m1"'

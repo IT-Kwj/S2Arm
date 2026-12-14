@@ -163,6 +163,14 @@ pairs = [(os.path.join(src, 'vs.bin'), os.path.join(dst, 'vs.bin')), (os.path.jo
 check(all(os.stat(x).st_ino == os.stat(y).st_ino for x, y in pairs), 'direct_lib.link_tree 在非 Apple 平台逐文件硬链接（含子目录，2 个文件都同 inode）')
 open(os.path.join(dst, 'vs_s2a.bin'), 'wb').write(b'new')
 check(sorted(os.listdir(src)) == ['sub', 'vs.bin'], f'目标目录新增文件不进源目录（源目录实得 {sorted(os.listdir(src))}）')
+# 随包 direct_lib.json 的 extract_lost：两路降级表处数合计，同键不同内容不算漏；没有表 / 空表 = 0（作业层按它判这份库抽全没有）。期望手算
+for what, s2t, spt, want in (('两张表都没有', None, None, 0), ('两张空表', '', '', 0), ('S2Arm 整步作废、扫到 112 支', 'extract\ts2x_failed\t112\t\tx\n', '', 112),
+                             ('读不了 2 + 丢块 3，另有同键 9', 'extract\ts2x:文件读不了\t2\t\tx\n', 'extract\tsplit:block_skipped\t3\t\tx\nextract\tsplit:same_key\t9\t\tx\n', 5)):
+    w = tempfile.mkdtemp(dir=lt)
+    for sub, t in (('s2x', s2t), ('split', spt)):
+        os.makedirs(os.path.join(w, sub))
+        if t is not None: open(os.path.join(w, sub, 'degrade.tsv'), 'w', encoding='utf-8').write(t)
+    check(dl.extract_lost(w) == want, f'extract_lost：{what} → {want}（实得 {dl.extract_lost(w)}）')
 n_checks = sum(1 for l in open(__file__, encoding='utf-8') if l.lstrip().startswith('check('))
 print(f'{"失败" if fails else "通过"}：{n_checks - len(fails)} / {n_checks} 项')
 sys.exit(1 if fails else 0)

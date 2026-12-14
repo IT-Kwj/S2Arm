@@ -61,8 +61,6 @@ ALLOW = {
         "运行期（宿主服务）：设备上读游戏数据目录，不是出包步骤",
     ("pack/jobs/mods.py", "_find:rglob"):
         "误判：导入 / 列出的是玩家给的 mod 压缩包或文件夹（只有 mod 自己的几个文件），不是游戏 RomFS；不进出包流程",
-    ("launchers/linux/bundle_prepare_ios.py", "bundle:rglob"):
-        "误判：rglob 的是刚编好的 Prepare 工具目录（给 prepare.json 记大小 / SHA-256），不是游戏 RomFS；包里只是有个叫 romfs_index 的工具",
     ("services/S2A.Services/RomFsMods.cs", "*"):
         "运行期（起局）：列的是玩家放进 <文档根>/mods/ 的 mod 文件夹（只有 mod 自己的几个文件），不是游戏 RomFS；游戏 RomFS 经 LibHac 文件表读，不遍历目录",
 }
