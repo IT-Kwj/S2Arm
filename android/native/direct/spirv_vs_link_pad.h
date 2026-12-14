@@ -233,12 +233,12 @@ static uint32_t link_pad_builtin_block(const struct link_pad_id *ids, uint32_t b
 
 static int link_pad_interface(const uint32_t *w, size_t bytes, uint32_t miss, int vertex,
                               uint32_t limit, struct link_pad_module *m,
-                              struct link_pad_slot slots[LINK_PAD_LOCATIONS], uint32_t *total) {
+                              struct link_pad_slot slots[LINK_PAD_LOCATIONS], uint32_t *total, int *oom) {
     if (!w || bytes < 20 || bytes > LINK_PAD_MAX_BYTES || bytes % 4 || w[0] != 0x07230203u ||
         w[1] < 0x00010000u || w[1] > 0x00010300u || (w[1] & 0xffu) ||
         w[3] < 2 || w[3] > bytes / 4 || w[4]) return 0;
     struct link_pad_id *ids = calloc(w[3], sizeof *ids);
-    if (!ids) return 0;
+    if (!ids) { *oom = 1; return 0; }
     int ok = 0;
     const uint32_t bound = w[3], storage = vertex ? SpvStorageClassOutput : SpvStorageClassInput;
     if (!link_pad_read(w, bytes / 4, vertex, ids, m)) goto done;
@@ -325,7 +325,8 @@ done:
 // Built-in gl_PerVertex is counted, including its fixed clip/cull distance arrays.
 // On success the caller owns a new VS, and neither input module has been changed.
 static int s2a_spirv_vs_link_pad(const uint32_t *vs, size_t vs_bytes, const uint32_t *fs, size_t fs_bytes,
-                               uint64_t missing, uint32_t limit, uint32_t **out, size_t *out_bytes) {
+                               uint64_t missing, uint32_t limit, uint32_t **out, size_t *out_bytes, int *oom) {
+    *oom = 0;
     *out = NULL;
     *out_bytes = 0;
     if (!missing || missing > UINT32_MAX || !limit) return 0;
@@ -334,8 +335,8 @@ static int s2a_spirv_vs_link_pad(const uint32_t *vs, size_t vs_bytes, const uint
     struct link_pad_module vm = {0}, fm = {0};
     uint32_t vs_components = 0, add_components = 0, count = 0;
     const uint32_t miss = (uint32_t)missing;
-    if (!link_pad_interface(fs, fs_bytes, miss, 0, limit, &fm, slots, &add_components) ||
-        !link_pad_interface(vs, vs_bytes, miss, 1, limit, &vm, slots, &vs_components) ||
+    if (!link_pad_interface(fs, fs_bytes, miss, 0, limit, &fm, slots, &add_components, oom) ||
+        !link_pad_interface(vs, vs_bytes, miss, 1, limit, &vm, slots, &vs_components, oom) ||
         vs_components + add_components > limit) return 0;
 
     for (unsigned i = 0; i < LINK_PAD_LOCATIONS; ++i) {
@@ -348,7 +349,7 @@ static int s2a_spirv_vs_link_pad(const uint32_t *vs, size_t vs_bytes, const uint
     const size_t words = vs_bytes / 4, entry_end = vm.entry_at + entry_wc;
     // Per slot: interface ID, 3 decorations, vector/pointer/value/global/store.
     uint32_t *patched = malloc((words + 11u + 34u * count) * sizeof *patched);
-    if (!patched) return 0;
+    if (!patched) { *oom = 1; return 0; }
 
     uint32_t bound = vs[3], var[LINK_PAD_LOCATIONS] = {0}, values[5] = {0};
     uint32_t *dst = patched;

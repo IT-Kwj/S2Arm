@@ -140,8 +140,7 @@ static void d24_readback_copy(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, 
     free(copies);
     c->xfer_dirty = 1;
     es_reset(c);
-    c->desc_layout = VK_NULL_HANDLE;
-    c->desc_dirty = 0xfu;
+    cmd_desc_invalidate(c, 3);
     image_barrier(c, t, VK_IMAGE_LAYOUT_GENERAL);
     cmd_ref(c, t, REF_TEX);
     cmd_ref(c, dst, REF_BUF);

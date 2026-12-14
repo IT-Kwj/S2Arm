@@ -161,6 +161,6 @@ static int dirty_stage_copy(struct nvn_gpu_cmd_s *c, const nvn_gpu_readback_span
     vkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.dirty_copy_layout, 0, 1, &set, 0, NULL);
     vkCmdPushConstants(c->cb, g.dirty_copy_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, push);
     vkCmdDispatch(c->cb, groups, 1, 1);
-    c->desc_layout = VK_NULL_HANDLE;
+    cmd_desc_invalidate(c, 3);
     return 1;
 }

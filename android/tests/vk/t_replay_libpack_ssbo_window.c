@@ -17,6 +17,8 @@
 #undef __wrap_vkCreateGraphicsPipelines
 #undef main
 #include "rp_shader.h"
+#include "rp_rec.h"
+#include "nvk_session.h"
 #include "rp_state.h"
 #include "rp_res.h"
 #include "rp_exec.h"
@@ -357,7 +359,9 @@ static void make_library_ps(const char *tag, const struct vsrc *fsv) {
     free(jfs);
     setenv("S2A_SHADER_REVISION_ROOT", root, 1); unsetenv("S2A_DIRECT_CACHE_DIR");
 }
-static struct result run_ps_case(const char *tag, uint32_t dev_align, uint32_t rem0, uint32_t rem1) {
+static char prep_summary[2048];
+static unsigned prep_summaries;
+static struct result run_ps_case(const char *tag, uint32_t dev_align, uint32_t rem0, uint32_t rem1, int prep_mode) {
     struct result res = {0};
     if (!open_session(tag, dev_align, dev_align)) return res;
     make_library_ps(tag, &psrc);
@@ -371,6 +375,7 @@ static struct result run_ps_case(const char *tag, uint32_t dev_align, uint32_t r
     memcpy(expect + B1_off + 0x20, &src1, 4);
 
     bind_program(tag, 0);
+    if (prep_mode >= 0) CHECK(!nvk_shader_open(), "%s: shader session open", tag);
     p_bind_buf ubo = {1, 0, gbase + UBO_OFF, 16}, s0 = {1, 0, gbase + B0_off, SB_BOUND}, s1 = {1, 1, gbase + B1_off, SB_BOUND};   // 片元阶段（NVN 阶段 1）
     CHECK(rp_state_op(OP_BIND_UBO, &ubo, sizeof ubo) && rp_state_op(OP_BIND_SSBO, &s0, sizeof s0) && rp_state_op(OP_BIND_SSBO, &s1, sizeof s1), "%s: FS UBO 0 / SSBO 0, 1 bound", tag);
     rp_S.color.logic_op = 3; rp_S.chmask.mask = 15; rp_S.poly.mode = NVN_POLYGON_MODE_FILL;
@@ -384,6 +389,23 @@ static struct result run_ps_case(const char *tag, uint32_t dev_align, uint32_t r
                 pixels[i + 2] == 0 && pixels[i + 3] == 255;
         CHECK(good, "%s FS produces the expected RGBA pixels", tag);
     }
+    if (prep_mode >= 0 && res.drew) {
+        uint8_t next_pixels[64] = {0};
+        nw = 0;
+        rp_rec_init(rp_rec_current());
+        rp_S.tex_pool_n++;   // New identity with the same statically bound program and sources.
+        rp_S.chmask.mask = 7;
+        const int drew = draw_and_land(tag, next_pixels, NVN_DRAW_PRIMITIVE_TRIANGLES, 3);
+        int pixels_ok = 1;
+        for (unsigned i = 0; i < sizeof pixels; i += 4)
+            pixels_ok &= !memcmp(next_pixels + i, pixels + i, 3) && next_pixels[i + 3] == 0;
+        CHECK(drew && pixels_ok, "%s: second draw preserves RGB and leaves masked alpha at clear value", tag);
+        res.drew &= drew;
+        nvk_shader_stop();
+        const char *wanted = prep_mode ? "fg_parse=1 fg_load=2 fg_admitted=2" : "fg_parse=2 fg_load=4 fg_admitted=2";
+        CHECK(prep_summaries == 1 && strstr(prep_summary, wanted), "%s: %s in final shader readout (%s)", tag, wanted, prep_summary);
+    }
+    // The JSON/prepare memo does not increment the container hit counter again.
     res.hit = (int)(s2a_libpack_hits() - h0); res.rej = (int)(s2a_libpack_rejects() - j0);
     if (res.drew) {
         for (unsigned i = 0; i < GUEST_BYTES; i++) if (guest[i] != expect[i]) {
@@ -471,6 +493,9 @@ void __wrap_nvn_gpu_vk_pipe_cache_flush(uint64_t deadline) {
 
 static int g_canon_warm = -1;
 int nvn_plat_flag(const char *name, int def) {
+    const char *prep = getenv("S2A_TEST_LP_PREP");
+    if (prep && !strcmp(name, "nvk_lp_prep_v2")) return atoi(prep);
+    if (prep && !strcmp(name, "nvk_lp_prep_diag")) return 1;
     if (g_canon_warm >= 0 && !strcmp(name, "nvk_libpack_gfx_warm")) return g_canon_warm;
     return fixture_plat_flag(name, def);
 }
@@ -521,6 +546,10 @@ void nvn_plat_log(int level, const char *cls, const char *message) {
     if (roll_cache_dir && !strcmp(cls, "warm")) {
         if (!strcmp(message, "libpack_gfx_canon complete=1 source=committed_driver_cache")) roll_committed++;
         if (!strcmp(message, "libpack_gfx_canon complete=1 source=driver_cache built=0")) roll_reused++;
+    }
+    if (!strcmp(cls, "shader") && !strncmp(message, "nvk_lp_prep ", 12)) {
+        prep_summaries++;
+        snprintf(prep_summary, sizeof prep_summary, "%s", message);
     }
     if (!strcmp(message, "libpack_gfx_canon skipped=no_shader_pairs_or_manifest candidates=0")) canon_skipped_old++;
     if (canon_capture && !strncmp(message, "libpack_gfx_canon warm ", 22)) {
@@ -1220,6 +1249,16 @@ int main(int argc, char **argv) {
         printf("driver marker fixture: failures=%d\n", g_fail);
         return !!g_fail;
     }
+    const char *prep = getenv("S2A_TEST_LP_PREP");
+    if (prep) {
+        struct result r = run_ps_case("prepared-float", 16, 4, 8, atoi(prep));
+        CHECK(r.hit == 1 && !r.rej && !compile_calls && r.drew && !r.mismatches,
+              "prepared-float: same library and guest bytes, hits=%d rejects=%d compiles=%d draw=%d bad=%d",
+              r.hit, r.rej, compile_calls, r.drew, r.mismatches);
+        s2a_vk_device_destroy(&g_dev, 1);
+        printf("libpack prepared replay: failures=%d\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
 
     // 正：三档对齐 × 四种余数：库命中、不现编、画一笔、客体字节与手算期望逐字节相同
     static const uint32_t tiers[3] = {16, 64, 256};
@@ -1252,7 +1291,7 @@ int main(int argc, char **argv) {
         for (int k = 0; k < 4; k++) {
             char tag[48]; snprintf(tag, sizeof tag, "ps-A%u-rem%u", A, rems[k]);
             compile_calls = 0;
-            struct result r = run_ps_case(tag, A, rems[k], rems[(k + 1) % 4]);
+            struct result r = run_ps_case(tag, A, rems[k], rems[(k + 1) % 4], -1);
             CHECK(r.hit == 1 && r.rej == 0 && compile_calls == 0, "%s library hit (hits+%d rejects+%d, live compiles %d)", tag, r.hit, r.rej, compile_calls);
             CHECK(r.drew, "%s one replay draw, none skipped", tag);
             CHECK(r.mismatches == 0, "%s guest bytes (FS: 32-bit, 128-bit, second SSBO) mismatches=%d", tag, r.mismatches);

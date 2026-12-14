@@ -42,6 +42,10 @@ void nvn_plat_safepoint(void) {}
 int nvn_plat_flag(const char *name, int fallback) {
     if (!strcmp(name, "nvk_dq")) return dq_mode;
     if (!strcmp(name, "nvk_diag")) return NVN_DIAG_GPUTIME;
+    // 本夹具测开段时取池那条 reset 路径的释放策略；完成线程预重置（缺省开）的路径与 RELEASE 位由 seg-cmd-prereset 夹具测
+    if (!strcmp(name, "nvk_seg_cmd_prereset")) return 0;
+    // 本夹具盯一个池的释放策略：会话预热往空闲表塞的 8 个池会让取用换池，关掉；预热由 seg-prewarm 夹具测
+    if (!strcmp(name, "nvk_seg_prewarm")) return 0;
     return fallback;
 }
 void nvn_plat_log(int level, const char *component, const char *line) {
