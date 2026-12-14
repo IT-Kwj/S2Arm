@@ -3655,7 +3655,18 @@ def diagnostics(c):
         with os.fdopen(fd, "w+b") as output:
             created = os.fstat(output.fileno())
             with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+                def late(member):
+                    # 「上传给开发者」给打包留的时间用完了（diag_upload.PACK_S）：剩下的一份份跳过、记下来，已收的照常上传——原先打包超时整包作废，一份都收不到
+                    if getattr(c, "diag_deadline", None) is None or time.monotonic() < c.diag_deadline:
+                        return False
+                    if not time_skipped:
+                        time_step.append(step)
+                    time_skipped.append(member)
+                    return True
+
                 def fits(member, estimate):
+                    if late(member):
+                        return False
                     # 整包预算：已写进 zip 的字节（顺序写，output.tell() 即压缩后已用）+ 这份的压缩后估算放得下才放；放不下记一笔
                     if output.tell() + estimate + 512 > DIAGNOSTIC_ZIP_BUDGET or len(archive.filelist) >= DIAGNOSTIC_ZIP_MEMBERS:
                         budget_skipped.append(member)
@@ -3742,6 +3753,9 @@ def diagnostics(c):
                                 carry, piece = (piece[cut:], piece[:cut]) if cut else (piece, b"")
                                 if piece:
                                     out.write(redact(piece.decode(errors="replace")).encode())
+                                if late(public_member):   # 单份大日志也可能跑很久：收到哪算哪
+                                    omitted, kept, carry = 0, 0, b""
+                                    break
                             if carry:
                                 out.write(redact(carry.decode(errors="replace")).encode())
                         if omitted:
@@ -3751,6 +3765,8 @@ def diagnostics(c):
                 truncated = []
                 changed = []   # 导出期间一直在换、跳过的（#917）
                 budget_skipped = []   # 整包预算放不下、跳过的成员（DIAGNOSTIC_ZIP_BUDGET）
+                time_skipped = []   # 打包时间用完、跳过或只收了前一段的成员
+                time_step = []   # 时间用完时正收到哪一步
                 # 只带最近 DIAG_JOBS 个任务（按记录改动时间）+ 还没结束的：任务记录 / 各任务日志原先整目录收，用久了上万个文件，
                 #   超过上传服务 1000 个文件上限（「文件数超过 1000 个」）、打包也慢（11-13 维护者机器 703 个任务 + 12296 个任务日志）
                 picked, job_total, included, pack_games = set(), 0, 0, set()   # pack_games：收了出包任务的游戏号（下面按任务记录填；补采 build.log 末尾用）
@@ -3797,9 +3813,11 @@ def diagnostics(c):
                 skipped_logs = [0]
 
                 def logs(directory_fd, relative=""):
+                    found = []   # 新的在前：时间 / 整包预算不够时丢的是旧的
                     for name in sorted(winproc.listdir(directory_fd) if os.name == "nt" else os.listdir(directory_fd)):
+                        found.append((name, winproc.stat_at(name, directory_fd) if os.name == "nt" else os.stat(name, dir_fd=directory_fd, follow_symlinks=False)))
+                    for name, info in sorted(found, key=lambda x: -x[1].st_mtime):
                         c.check()
-                        info = winproc.stat_at(name, directory_fd) if os.name == "nt" else os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
                         member = relative + name
                         if not relative and name == "jobs":
                             continue   # 任务记录上面已按 jobs/ 收过
@@ -3862,6 +3880,8 @@ def diagnostics(c):
                                 return
                             for entry in entries:
                                 c.check()
+                                if late(member + "!" + redact_member_component(entry.filename)):
+                                    continue
                                 if entry.is_dir():
                                     continue
                                 parts = [x for x in entry.filename.replace("\\", "/").split("/") if x not in ("", ".", "..")]
@@ -4075,6 +4095,8 @@ def diagnostics(c):
                 manifest["files"] = sorted(archive.namelist() + ["manifest.json"])
                 if budget_skipped:   # 整包预算放不下跳过的成员（有才写，免得改动现有 manifest 形状）
                     manifest["budget"] = dict(limit=DIAGNOSTIC_ZIP_BUDGET, members=DIAGNOSTIC_ZIP_MEMBERS, skipped=budget_skipped)
+                if time_skipped:   # 打包时间用完没收的成员（有才写）
+                    manifest["timeSkipped"] = dict(step=time_step[0], members=len(time_skipped), skipped=time_skipped[:200])
                 manifest["truncated"] = truncated   # 超过单份上限被截的日志 / 任务记录：原长、留下、截掉的字节（空 = 全部整份）
                 manifest["changed"] = changed   # 导出期间一直在被替换、没收进来的（#917；空 = 全收到）
                 # 每局属于哪款、哪一局（新的在前）：log = 包里这局的日志（没有 = 这局没留下日志）；选了游戏时只有这款的局，一局没有就写明，不拿别款顶
