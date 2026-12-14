@@ -611,6 +611,7 @@
 文件	graphics/tools/shbake/unreal_pak.py
 文件	graphics/tools/shbake/volition_vpp.py
 文件	graphics/tools/shbake/zstd_lib.py
+文件	graphics/tools/spirv_msl.py
 文件	graphics/widen/SpirvCbufUseText.cs
 目录	graphics/widen/scan
 文件	graphics/widen/scan/ui_lyt.py
