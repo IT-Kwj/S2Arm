@@ -273,7 +273,7 @@ public sealed partial class EnvironmentWindow
             left.Children.Add(Muted(T("progress.running") + " · " + (packGame?.Name ?? ""), 13));
             left.Children.Add(new ProgressBar { Minimum = 0, Maximum = 1, Value = fraction, Height = 4, Foreground = Accent });
             capsuleBar.Children.Add(left);
-            var back = Primary(T("export.pill.running"), () => { sessionHidden = false; Navigate("progress"); });
+            var back = Primary(T("export.pill.running").Replace("{0}", packGame?.Name ?? ""), () => { sessionHidden = false; Navigate("progress"); });
             back.Padding = new Thickness(14, 8); back.CornerRadius = new CornerRadius(16);
             Grid.SetColumn(back, 1); capsuleBar.Children.Add(back);
             body.Children.Add(new Border { Background = Brush.Parse("#1D1D20"), CornerRadius = new CornerRadius(12),
