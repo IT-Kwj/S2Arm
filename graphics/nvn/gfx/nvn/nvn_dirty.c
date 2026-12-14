@@ -655,7 +655,7 @@ void nvn_dirty_rw_land(uint64_t fence) {   // 这次提交的回写落地前调�
 }
 // 缺页现场的 pc：判断是游戏代码（要等）还是宿主代码（只解除）。读不到 pc 按游戏代码保守处理。
 // module_of 在宿主单测里没有实现：按弱引用声明，缺实现时指针为空，一律当游戏代码（保守等，不读旧值）。
-// 弱链接[replay]：module_of
+// 弱链接[replay,androiddraw]：module_of
 extern module_t *module_of(const void *p) __attribute__((weak));
 static uintptr_t rw_pc(void *uc) {
 #if defined(__APPLE__)
