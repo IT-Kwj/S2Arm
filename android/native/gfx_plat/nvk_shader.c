@@ -3338,6 +3338,7 @@ static struct entry *warm_work_run(const struct nvk_prog_rec *rec, int nst) {
     // 结果合并命中时前台要把事实复用（#1187）登记到这份程序上，登记要用「编译器实际读了哪些绑定事实」的掩码：
     // 前台自己建的（work_run）本来就算好了，预热带建的也要算（纯函数，后台线程能算）。关着开关时保持原样不算。
     // 事实复用掩码 / 探查（纯函数，后台能算）：前台结果合并命中时要它，预热发布的程序登记进复用表也要它（fact_warm_note）。
+    if (e && !e->failed && !e->prog.lib_sourced && compute) e->fact_ok = (uint8_t)fact_cache_mask(bytes, len, &e->prog, e->fact_mask, &e->fact_probes);
     if (!compute && e && !e->failed && !(rec->stage_mask & 0x18u)) e->fact_ok = (uint8_t)fact_cache_mask(bytes, len, &e->prog, e->fact_mask, &e->fact_probes);
     free(bytes);
     return e;
@@ -4522,7 +4523,7 @@ static int shader_resolve_compute(const struct rp_prog **out) {   // 快路在�
     int rc = resolve_compute_slow(out, &pc);
     if (!rc && fast) last_put(key, pc.session, pc.generation, bad_gen, *out);
     else if (rc && fast && g_failed_perm) last_put(key, pc.session, pc.generation, bad_gen, &g_prog_failed_mark);
-    if (!rc && *out) compute_warm_note(*out, &pc, g_cs_input, g_cs_input_len);
+    if (!rc && *out) compute_warm_note(*out, &pc, g_cs_input_len ? g_cs_input : NULL, g_cs_input_len);
     g_cs_misses++;
     if (logging) { g_cs_miss_ns += now_ns() - t0; if (!((g_cs_hits + g_cs_misses) & 255)) cs_cache_log(); }
     return rc;
@@ -4601,6 +4602,29 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
     //   证不出的照用（计算阶段没登记的槽本来就不出事实）。预热建成的在这里核，本次从库里取的在下面核
     if (e && !lib_sampled_numeric(e, tex, ntex)) { rp_shader_lib_reject(&e->prog); e = NULL; }
     if (!e && t_cs_refl && (e = (struct entry *)nvn_hm_get(&g_refl, rq.identity))) { nvk_compute_request_release(&rq); *out = &e->prog; return 0; }   // 只要反射：取过的
+    // 事实复用（图形同款，见 1b）：身份里有一百多个贴图槽，编译器只查其中几个；别的槽换了贴图，身份变、程序不变。
+    //   不复用的话，同一份着色器每换一次无关贴图就当场重编一次（真机 01002B00111A2000：每几秒一帧 1.5 秒）。
+    static struct s2a_input_identity_decoded fid; uint8_t fact_base[32]; int reusable = 0;   // 只有提交线程进这里
+    if (!e) {
+        const struct rp_prog *fa = nvn_hm_get(&g_fact_aliases, rq.identity);
+        if (!fa) {
+            reusable = !s2a_input_identity_decode(rq.canonical, rq.canonical_bytes, &fid, NULL, 0) && fact_cache_hash(&fid.id, NULL, fact_base);
+            if (reusable) {
+                fact_warm_drain();
+                fa = fact_cache_find(&fid.id, fact_base, 0);
+                if (fa && !fa->lib_bad) {
+                    nvn_hm_put(&g_fact_aliases, rq.identity, (void *)fa);
+                    atomic_fetch_add_explicit(&g_n_fact, 1, memory_order_relaxed);
+                }
+            }
+        }
+        if (fa && !fa->lib_bad) {
+            g_cs_input_len = 0;   // 清单记的是 fa 自己的身份，本次请求的原文不是它的
+            nvk_compute_request_release(&rq);
+            *out = fa;
+            return 0;
+        }
+    }
     if (!e) {
         if (g_texpool_diag) g_pool_programs++;
         uint8_t *bytes = NULL; size_t len = 0;
@@ -4662,7 +4686,11 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
             if (cdir && !nvn_plat_flag("no_disk_cache", 0)) s2a_program_cache_store_async(cdir, rq.identity, bytes, len);
         }
         if (lpe) e = lpe;
-        else { e = build_compute(bytes, len, &rq.source, rq.identity, rp_S.skey[5], 0); free(bytes); }
+        else {
+            e = build_compute(bytes, len, &rq.source, rq.identity, rp_S.skey[5], 0);
+            if (reusable && e && !e->failed) e->fact_ok = (uint8_t)fact_cache_mask(bytes, len, &e->prog, e->fact_mask, &e->fact_probes);
+            free(bytes);
+        }
         if (t_cs_refl) {   // 只要反射：只有绑定、没有着色器，不发布进 g_progs，自己一张表（rp_shader_reset 放）
             if (e && !e->failed) (void)nvn_hm_put(&g_refl, rq.identity, e);
             else { entry_free(e); e = NULL; }
@@ -4677,6 +4705,7 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
         if (!have && e) (void)nvn_hm_put(&g_progs, rq.identity, e);
         pthread_mutex_unlock(&g_progs_mu);
         if (have) { entry_free(e); e = have; }
+        if (reusable && e && !e->failed && e->fact_ok) fact_cache_keep_mask(&fid.id, fact_base, e->fact_mask, &e->fact_probes, 0, &e->prog);
     }
     if (!e) { nvk_compute_request_release(&rq); return -1; }
     memcpy(g_cs_input, rq.canonical, rq.canonical_bytes); g_cs_input_len = rq.canonical_bytes;   // 释放前留一份原文给清单（compute_warm_note）
@@ -4982,7 +5011,7 @@ int nvk_prog_warm_build(const struct nvk_prog_rec *rec) {
     }
     struct entry *used = NULL;
     int failed = 1;
-    struct fact_warm_pend *fwp = rec->stage_mask != 32u ? fact_warm_prepare(rec->identity, e) : NULL;   // 发布前备好（见 fact_warm_prepare）
+    struct fact_warm_pend *fwp = fact_warm_prepare(rec->identity, e);   // 发布前备好（见 fact_warm_prepare）
     int pr = progs_publish(rec->identity, e, rec, epoch, &used, &failed);
     if (pr == 1 && !failed) fact_warm_push(fwp, epoch); else free(fwp);   // 只登记本线程发布成功的那份
     if (pr < 0) { warm_diag("程序预热：发布被拒（停局 / 换代 / 预热已静默）"); entry_free(e); nvk_prog_warm_stat_build(-1); return -1; }   // 停局 / 换代 / 已静默：丢弃
