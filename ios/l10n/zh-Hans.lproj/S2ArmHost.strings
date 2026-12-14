@@ -252,6 +252,13 @@
 "vpad.menu.volume" = "声音";
 "vpad.volume.mute" = "静音";
 "vpad.menu.rumble.note" = "手机马达和手柄共用；选档位时会按那一档震一下";
+"vpad.padMotor.title" = "手柄震了吗？";
+"vpad.padMotor.message" = "刚才试着让手柄震了一下。有些手柄里没有马达，可以改成手机来震。";
+"vpad.padMotor.yes" = "震了";
+"vpad.padMotor.no" = "没震，改用手机震";
+"vpad.padMotor.again" = "再震一次";
+"vpad.padMotor.back" = "改回手柄震动";
+"vpad.padMotor.back.note" = "这只手柄的震动现在由手机代劳";
 "vpad.menu.saves" = "存档管理";
 "vpad.menu.stickFixed.note" = "关掉 = 手指落点当中心";
 "vpad.menu.stickTuning" = "手感细调…";

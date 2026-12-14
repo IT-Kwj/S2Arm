@@ -252,6 +252,13 @@
 "vpad.menu.volume" = "Sound";
 "vpad.volume.mute" = "Mute";
 "vpad.menu.rumble.note" = "Shared by the phone motor and controllers; picking a level plays a sample";
+"vpad.padMotor.title" = "Did the controller vibrate?";
+"vpad.padMotor.message" = "S2Arm just sent a short rumble to your controller. Some controllers have no motor; the phone can vibrate instead.";
+"vpad.padMotor.yes" = "Yes, it did";
+"vpad.padMotor.no" = "No, use the phone";
+"vpad.padMotor.again" = "Try again";
+"vpad.padMotor.back" = "Use controller rumble";
+"vpad.padMotor.back.note" = "The phone is vibrating for this controller";
 "vpad.menu.saves" = "Manage saves";
 "vpad.menu.stickFixed.note" = "Off = the stick centers where your finger lands";
 "vpad.menu.stickTuning" = "Fine-tune sticks…";
