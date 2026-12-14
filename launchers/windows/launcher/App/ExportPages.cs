@@ -512,6 +512,49 @@ public sealed partial class EnvironmentWindow
 
     // ---- export page ----
 
+    /// <summary>平台卡一排（出包页与导出确认页最上面共用）：iPhone / iPad、Apple TV、Mac、安卓、鸿蒙；没开放的上锁。
+    /// single = 只能选一个（导出确认页：选哪个平台就看哪个平台的那套选项），否则可多选（出包页一次出几种）</summary>
+    private Control PlatformTiles(Func<string, bool> chosen, Action<string> pick, bool enabled, bool single = false)
+    {
+        if (!androidProbed) { androidProbed = true; _ = LoadAndroidPhonesAsync(); }   // 安卓卡开不开由作业层回报（开关缺省开，S2A_ANDROID_EXPORT=0 关：关着照旧「即将推出」）
+        var tiles = new UniformGrid { Columns = 5 };
+        foreach (var platform in new[] { PlatformIos, PlatformTv, "mac", "android", "ohos" })
+        {
+            var apple = platform == PlatformIos || platform == PlatformTv;
+            var open = apple || (platform == "android" && androidEnabled);   // Apple TV 不藏不锁（维护者 11-16）：安装包没带 tvOS 预编壳时出包作业照实报
+            var on = open && chosen(platform);
+            var tile = new StackPanel { Spacing = 10 };
+            var top = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+            var name = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+            name.Children.Add(Label(T("export.platform." + platform), 16));
+            if (platform == "android" && open)   // 安卓开放后标 Beta（12-04 维护者：还在完善、建议开发者测试用；同 Mac ExportView.tile）；各语言都写「Beta」
+                name.Children.Add(new Border { Child = new TextBlock { Text = "Beta", FontSize = 10, FontWeight = FontWeight.Bold, Foreground = Accent },
+                    BorderBrush = Accent, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(999), Padding = new Thickness(7, 1),
+                    VerticalAlignment = VerticalAlignment.Center });
+            top.Children.Add(name);
+            var mark = Label(!open ? "🔒" : single ? (on ? "◉" : "○") : on ? "☑" : "☐", 16);
+            Grid.SetColumn(mark, 1); top.Children.Add(mark);
+            tile.Children.Add(top);
+            tile.Children.Add(Muted(T(platform switch
+            {
+                PlatformIos => "export.note.ios", PlatformTv => "export.note.tvos_win",
+                "mac" => "export.note.mac_only", "android" when androidEnabled => "export.note.android", _ => "export.soon"
+            })));
+            var card = new Button
+            {
+                Content = tile, IsEnabled = open && enabled, Margin = new Thickness(0, 0, 12, 0), Padding = new Thickness(18),
+                HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                VerticalAlignment = VerticalAlignment.Stretch, MinHeight = 120, CornerRadius = new CornerRadius(14),
+                Background = on ? Brush.Parse("#2A2722") : Surface, Foreground = Ink, Opacity = open ? 1 : 0.5,
+                BorderBrush = on ? Accent : Brush.Parse("#2A2A2E"), BorderThickness = new Thickness(on ? 1.5 : 1)
+            };
+            AutomationId(card, "export.platform." + platform);
+            card.Click += (_, _) => pick(platform);
+            tiles.Children.Add(card);
+        }
+        return tiles;
+    }
+
     private void RenderExport(StackPanel body)
     {
         var game = SelectedGame;
@@ -522,49 +565,13 @@ public sealed partial class EnvironmentWindow
             return;
         }
         body.Children.Add(GameHeader(game));
-        body.Children.Add(SGradeCard(game));   // S 级优化（Beta，11-13，同 Mac SGradeCard.swift）：这款这个版本命中了哪些社区补丁，命中的出包时自动打入
-        if (DownstreamRow(game) is { } downstream) body.Children.Add(downstream);   // 移植方案（#1272，同 Mac ExportView downstream）：选过才出，能「更改」
-
-        // platforms
+        // 出到哪个平台放最上面（12-14）：先选平台，下面才是这款的补丁、存放位置和开始
         // iPhone 的去向不在出包页（0.6.4「更新 / 导出」改版）：原先右上「已有 iPhone 包？推到 iPhone」、下方「出完之后」两张卡都拆掉，推 / 导出只走游戏库「导出…」
         body.Children.Add(Label(T("export.platforms"), 16));
-        if (!androidProbed) { androidProbed = true; _ = LoadAndroidPhonesAsync(); }   // 安卓卡开不开由作业层回报（开关缺省开，S2A_ANDROID_EXPORT=0 关：关着照旧「即将推出」）
-        var tiles = new UniformGrid { Columns = 5 };
-        foreach (var platform in new[] { PlatformIos, PlatformTv, "mac", "android", "ohos" })
-        {
-            var apple = platform == PlatformIos || platform == PlatformTv;
-            var open = apple || (platform == "android" && androidEnabled);   // Apple TV 不藏不锁（维护者 11-16）：安装包没带 tvOS 预编壳时出包作业照实报
-            var on = open && (platform == PlatformTv ? exportTv : platform == "android" ? exportAndroid : exportIos);
-            var tile = new StackPanel { Spacing = 10 };
-            var top = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
-            var name = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
-            name.Children.Add(Label(T("export.platform." + platform), 16));
-            if (platform == "android" && open)   // 安卓开放后标 Beta（12-04 维护者：还在完善、建议开发者测试用；同 Mac ExportView.tile）；各语言都写「Beta」
-                name.Children.Add(new Border { Child = new TextBlock { Text = "Beta", FontSize = 10, FontWeight = FontWeight.Bold, Foreground = Accent },
-                    BorderBrush = Accent, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(999), Padding = new Thickness(7, 1),
-                    VerticalAlignment = VerticalAlignment.Center });
-            top.Children.Add(name);
-            var mark = Label(open ? (on ? "☑" : "☐") : "🔒", 16);
-            Grid.SetColumn(mark, 1); top.Children.Add(mark);
-            tile.Children.Add(top);
-            tile.Children.Add(Muted(T(platform switch
-            {
-                PlatformIos => "export.note.ios", PlatformTv => "export.note.tvos_win",
-                "mac" => "export.note.mac_only", "android" when androidEnabled => "export.note.android", _ => "export.soon"
-            })));
-            var card = new Button
-            {
-                Content = tile, IsEnabled = open && !BusyFor(game), Margin = new Thickness(0, 0, 12, 0), Padding = new Thickness(18),
-                HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
-                VerticalAlignment = VerticalAlignment.Stretch, MinHeight = 120, CornerRadius = new CornerRadius(14),
-                Background = on ? Brush.Parse("#2A2722") : Surface, Foreground = Ink, Opacity = open ? 1 : 0.5,
-                BorderBrush = on ? Accent : Brush.Parse("#2A2A2E"), BorderThickness = new Thickness(on ? 1.5 : 1)
-            };
-            AutomationId(card, "export.platform." + platform);
-            card.Click += (_, _) => { if (platform == PlatformTv) exportTv = !exportTv; else if (platform == "android") exportAndroid = !exportAndroid; else exportIos = !exportIos; Render(); };
-            tiles.Children.Add(card);
-        }
-        body.Children.Add(tiles);
+        body.Children.Add(PlatformTiles(p => p == PlatformTv ? exportTv : p == "android" ? exportAndroid : exportIos,
+            p => { if (p == PlatformTv) exportTv = !exportTv; else if (p == "android") exportAndroid = !exportAndroid; else exportIos = !exportIos; Render(); }, !BusyFor(game)));
+        body.Children.Add(SGradeCard(game));   // S 级优化（Beta，11-13，同 Mac SGradeCard.swift）：这款这个版本命中了哪些社区补丁，命中的出包时自动打入
+        if (DownstreamRow(game) is { } downstream) body.Children.Add(downstream);   // 移植方案（#1272，同 Mac ExportView downstream）：选过才出，能「更改」
         body.Children.Add(LocationRow(game));
         if (exportAndroid && androidEnabled) body.Children.Add(AndroidPhoneRow(game));   // 出好推到哪台安卓手机（可选）；不选 / 没连 = 只出两个文件
 

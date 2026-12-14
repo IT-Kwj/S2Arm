@@ -225,9 +225,8 @@ public sealed partial class EnvironmentWindow
         OpenBuild();
     }
 
-    /// <summary>顶部选中游戏的主操作（有横图的大图叠加、无横图的封面卡片两分支共用）：更新（做过 iPhone 版才有，ExportFlow.cs）、
-    /// 「导出…」（iPhone 签名 / 装机）与「出包…」（iPhone / 安卓 / Mac 多平台出包，同右键菜单）。
-    /// 0.6.4 改版时出包只留在右键菜单，普通玩家找不到；12-14 把出包入口直接露出来（导出确认页仍只走 iPhone）。</summary>
+    /// <summary>顶部选中游戏的主操作（有横图的大图叠加、无横图的封面卡片两分支共用）：只有两件事——更新（做过 iPhone 版才有，ExportFlow.cs）+「导出…」。
+    /// 出到哪个平台在「导出…」点开那页的最上面选（PlatformTiles，12-14；原先安卓等平台的出包页只藏在右键菜单里，玩家找不到）。</summary>
     private StackPanel HeroActions(LibraryGame hero)
     {
         var heroActions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Margin = new Thickness(0, 6, 0, 0) };
@@ -247,15 +246,6 @@ public sealed partial class EnvironmentWindow
         export.VerticalAlignment = VerticalAlignment.Center;
         AutomationId(export, "library.hero.export");
         heroActions.Children.Add(export);
-        // 出包入口直接露出来：右键菜单太深，普通玩家找不到「出包」这一页（12-14）
-        var build = Action("library.hero.build", () =>
-        {
-            libraryFolder = libraryFolderBox?.Text ?? libraryFolder;
-            selectedGame = hero.Id;
-            OpenBuildPage(showLastResult: false);
-        }, !upgrading && hero.LocationState is not ("missing" or "offline"));
-        build.VerticalAlignment = VerticalAlignment.Center;
-        heroActions.Children.Add(build);
         return heroActions;
     }
 
@@ -396,13 +386,6 @@ public sealed partial class EnvironmentWindow
             select.VerticalAlignment = VerticalAlignment.Center;
             var actionCol = new StackPanel { Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
             actionCol.Children.Add(select);
-            var build = Action("library.hero.build", () =>
-            {
-                libraryFolder = libraryFolderBox?.Text ?? libraryFolder;
-                selectedGame = game.Id;
-                OpenBuildPage(showLastResult: false);
-            }, !SGradeUpgrading(game) && game.LocationState is not ("missing" or "offline"));
-            actionCol.Children.Add(build);
             // secondary: show past result if one exists and game is not currently running
             if (finishedPacks.TryGetValue(game.Id, out _) && !(packRunning && packGame?.Id == game.Id))
             {
