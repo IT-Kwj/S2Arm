@@ -2059,7 +2059,7 @@ typedef struct {
     cmd_t c;
     uint64_t seg_size;
     // 只在 NVN1 分给了控制区时启用。原有 ctl_size 字低 32 位存容量，高 32 位存已结束的表所占字节。
-    uint64_t ctl_base : 47, ctl_parts : 16, ctl_pending : 1;
+    uint64_t ctl_base : 48, ctl_parts : 16;
 } cmd_seg_t;
 _Static_assert(sizeof(cmd_seg_t) <= sizeof(NVNcommandBuffer), "cmd_seg_t exceeds the reserved size of NVNcommandBuffer");
 #define CB_SEG(c) (&((cmd_seg_t *)(c))->seg_size)
@@ -2153,7 +2153,9 @@ typedef struct srec {
     uint32_t niv, civ, nnodes, open;
     snode *nodes;               // index nodes, set at EndRecording
     uintptr_t glo;              // start of the piece in the command buffer's current window
-    uint64_t bytes, rbytes, frame;   // host bytes of the blocks / of the records; frame of release
+    uint64_t bytes, rbytes;   // host bytes of the blocks / of the records
+    // 录制与隔离期不重叠。存档的 q[7] 仍是这个字，录制中保存本段上次 CALL 后的位置。
+    union { uint64_t frame; uintptr_t ctl_next; };
     uint8_t *begin;             // its handle (first record), registered in g_shh once ended
     uintptr_t dev0;             // 首记录在游戏命令内存里的设备地址（真机上的句柄值）；借宿主窗口录的为 0（没有可靠地址）
 } srec;
@@ -2294,12 +2296,16 @@ static size_t ctl_used(const cmd_seg_t *b) {
     size_t cap = ctl_capacity(b);
     return n < cap ? n : cap;
 }
-static void ctl_split(cmd_t *o, unsigned extra) {
+// 只在 CALL、换命令内存和结束处按设备游标结算。普通命令不读写控制计数。
+// CALL 的设备占位已经推进游标，不能再算一个普通段。换窗口后从新窗口的 glo 开始。
+static void ctl_split(cmd_t *o, unsigned calls) {
     cmd_seg_t *b = (cmd_seg_t *)o;
-    if (!b->ctl_base) return;
-    unsigned n = b->ctl_parts + b->ctl_pending + extra;
+    srec *r = o->rec;
+    if (!b->ctl_base || !r) return;
+    uintptr_t start = r->ctl_next ? r->ctl_next : r->glo;
+    unsigned n = b->ctl_parts + calls + (o->gcur > start + (calls ? g_dev_bytes[OP_CALL] : 0));
     b->ctl_parts = n <= UINT16_MAX ? n : UINT16_MAX;
-    b->ctl_pending = 0;
+    r->ctl_next = calls ? o->gcur : 0;
 }
 static uintptr_t sh_publish_locked(cmd_t *o, uintptr_t dev) {
     cmd_seg_t *b = (cmd_seg_t *)o;
@@ -2325,14 +2331,15 @@ static void sh_control_forget(NVNcommandHandle h) {
 }
 // 新录的父表取此刻控制描述所指的段。父表里仍存两字的原始目标和设备起点，回放不再读控制描述。
 static uintptr_t sh_control_target_locked(uintptr_t h, uintptr_t *dev) {
-    uintptr_t k = (uintptr_t)nvn_hm_get(&g_shh, &h);
     *dev = (uintptr_t)nvn_hm_get(&g_shd, &h);
-    if (!k) return 0;
     if (*dev) {
-        uintptr_t live = (uintptr_t)nvn_hm_get(&g_shl, dev);
+        uintptr_t live = shl_cache_get(*dev);
+        if (!live) live = (uintptr_t)nvn_hm_get(&g_shl, dev);
         if (live) return live;
     }
-    return nvn_hm_get(&g_shh, &k) && (uintptr_t)nvn_hm_get(&g_shd, &k) == *dev ? k : 0;
+    // 活段沿用回放的设备地址缓存。只有借用段或已被覆盖的段才需要查录完时的宿主块。
+    uintptr_t k = (uintptr_t)nvn_hm_get(&g_shh, &h);
+    return k && nvn_hm_get(&g_shh, &k) && (uintptr_t)nvn_hm_get(&g_shd, &k) == *dev ? k : 0;
 }
 static uintptr_t sh_public_target(uintptr_t h) {
     if (!(h & 1)) return h;
@@ -2581,7 +2588,8 @@ NVN(nvnCommandBufferAddControlMemory, void, NVNcommandBuffer *c, void *m, size_t
     // NVN1：重新给同一控制区时，从原来的描述位置重新开始。只借用位置作身份，不向客体写宿主指针。
     uintptr_t a = (uintptr_t)m;
     cb->ctl_base = a && !(a & 1) && a < (1ull << 47) && n <= UINT32_MAX && !nvn2_on() ? a : 0;
-    cb->ctl_parts = cb->ctl_pending = 0;
+    cb->ctl_parts = 0;
+    if (cb->c.rec) cb->c.rec->ctl_next = cb->c.gcur;
 }
 // The recording goes on in a new host block (its first, or the last one is full): linked from the old one by a JUMP in the room kept for it
 static void sh_grow(cmd_t *o, uint32_t need) {
@@ -2629,8 +2637,6 @@ static uint8_t *cmd_alloc_cb(cmd_t *o, uint32_t op, uint32_t size, int cb_ok) {
           if (cblog && (++ncb <= 40 || ncb % 1000 == 0)) LOG("[nvn] command memory callback #%llu cmd=%p need %u device bytes (free %lld)", (unsigned long long)ncb, (void *)o, dv, (long long)(o->gend - o->gcur)); }
         o->cb((NVNcommandBuffer *)o, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, dv, o->cb_data);
     }
-    if (op == OP_CALL) ctl_split(o, 1);
-    else if (dv && ((cmd_seg_t *)o)->ctl_base) ((cmd_seg_t *)o)->ctl_pending = 1;
     if (dv && !o->gvirt) sh_overwrite(o->gcur, o->gcur + dv);   // 不占命令内存的记录（DEV_CTL）不盖任何设备区间
     o->gcur += dv; if (!o->gvirt) used_set(o, o->used + dv);   // a host-lent window takes none of the game's memory (cmd_lend)
     if (!o->cur || o->cur + size + OP_RESERVE > o->end) sh_grow(o, size + OP_RESERVE);
@@ -2711,7 +2717,7 @@ NVN(nvnCommandBufferBeginRecording, void, NVNcommandBuffer *c) {
     srec *r = calloc(1, sizeof *r); if (!r) die("NVN command recording: no memory for a recording");
     r->iv = r->ivs; r->civ = 2; r->open = 1; r->glo = o->gcur;
     pthread_mutex_lock(&g_sh_mu); r->prev = g_sh_all.prev; r->next = &g_sh_all; g_sh_all.prev->next = r; g_sh_all.prev = r; g_sh_nlive++; pthread_mutex_unlock(&g_sh_mu);
-    ((cmd_seg_t *)o)->ctl_parts = ((cmd_seg_t *)o)->ctl_pending = 0;
+    ((cmd_seg_t *)o)->ctl_parts = 0;
     o->rec = r; o->cur = o->end = NULL; o->begin = NULL;
     if (hle_snap_saving()) { pthread_mutex_lock(&g_snap_rec_mu); nvn_hm_put(&g_snap_rec_owner, &r, o); pthread_mutex_unlock(&g_snap_rec_mu); }
     o->recording = 2;   // 2: recording, no command yet (cmd_alloc sets begin)
@@ -2752,7 +2758,11 @@ NVN(nvnCommandBufferCopyCommands, void, NVNcommandBuffer *c, int n, const NVNcom
                 p_bind_tex1 b; memcpy(&b, q + sizeof r, sizeof b); uint64_t hh = b.h;
                 if (b.slot & BIND_TEX1_AT) { uint64_t g; memcpy(&g, q + sizeof r + sizeof b, 8); memcpy(&hh, (const void *)(uintptr_t)g, 8); }
                 rec_bind_tex1(CB(c), b.stage, b.slot & ~BIND_TEX1_AT, hh, b.tbase, b.sbase, 0);
-            } else { uint8_t *p = cmd_alloc_cb(CB(c), r.op, r.size, 0); memcpy(p + sizeof r, q + sizeof r, r.size - sizeof r); }
+            } else {
+                uint8_t *p = cmd_alloc_cb(CB(c), r.op, r.size, 0);
+                if (r.op == OP_CALL) ctl_split(CB(c), 1);
+                memcpy(p + sizeof r, q + sizeof r, r.size - sizeof r);
+            }
             q += r.size;
         }
     }
@@ -6317,7 +6327,7 @@ NVN(nvnCommandBufferCallCommands, void, NVNcommandBuffer *c, int n, const NVNcom
         pthread_mutex_unlock(&g_sh_mu);
         uint8_t *p = cmd_alloc(CB(c), OP_CALL, 24);
         unsigned parts = (unsigned)(h[i] >> 48);
-        if ((h[i] & 1) && parts > 1) ctl_split(CB(c), parts - 1);
+        ctl_split(CB(c), (h[i] & 1) && parts ? parts : 1);
         memcpy(p + 8, &k, 8); memcpy(p + 16, &d, 8);
     }
 }

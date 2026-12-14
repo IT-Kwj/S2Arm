@@ -363,6 +363,22 @@ static void control_accounting(void) {
     CHECK(API(nvnCommandBufferEndRecording)(&cb) != 0);
     CHECK(API(nvnCommandBufferGetControlMemoryUsed)(&cb) == 56 + 80 + 128 + 24);
     CHECK(API(nvnCommandBufferGetControlMemorySize)(&cb) == sizeof area - step);
+    // 复制两个相邻 CALL，随后再录普通命令。两个 CALL 的设备占位不构成第三、第四个普通段。
+    size_t prior = API(nvnCommandBufferGetControlMemoryUsed)(&cb);
+    API(nvnCommandBufferBeginRecording)(&cb);
+    API(nvnCommandBufferCopyCommands)(&cb, 1, &both);
+    ub(&cb, 40, 1100);
+    NVNcommandHandle copy = API(nvnCommandBufferEndRecording)(&cb);
+    CHECK(API(nvnCommandBufferGetControlMemoryUsed)(&cb) == prior + 104);
+    expect_source(copy, 1100);
+    // CALL 之后中途换到另一块命令内存，新段以新窗口的首字节起算，不把两块设备地址间的空隙算进去。
+    API(nvnCommandBufferBeginRecording)(&cb);
+    API(nvnCommandBufferCallCommands)(&cb, 1, &a);
+    API(nvnCommandBufferAddCommandMemory)(&cb, &cmdpool, 0x96000, 4096);
+    ub(&cb, 40, 1200);
+    NVNcommandHandle switched = API(nvnCommandBufferEndRecording)(&cb);
+    CHECK(API(nvnCommandBufferGetControlMemoryUsed)(&cb) == prior + 104 + 80);
+    expect_source(switched, 1200);
     API(nvnCommandBufferFinalize)(&cb);
     printf("%s：通过\n", phase);
 }
