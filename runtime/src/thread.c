@@ -99,8 +99,7 @@ typedef struct thr {
     int pins;                          // 持 G 改：系统调用查到对象后、放开 G 用完前钉住，thr_free 见钉不放（暂停 / 取上下文）
     pthread_t pt; pthread_cond_t cv;
     // 发信号攒到返回游戏前才叫醒（wake_flush）：wl_on = 这次系统调用可以攒，wl = 攒着的；sigs = 还有几次唤醒没发到本线程（最高位 = 已经有人想释放）；
-    //   wl_from = 最近一次叫醒本线程的那一方的 Mach 线程口（持 G 写；wl_settle 让核给它）
-    struct { struct thr *t; int kq; } wl[WL_MAX]; int wl_n, wl_on; _Atomic uint32_t sigs; unsigned wl_from;
+    struct { struct thr *t; int kq; } wl[WL_MAX]; int wl_n, wl_on; _Atomic uint32_t sigs;
 #if defined(__APPLE__)
     mach_port_t mport;
     int kqw, kqfd; // Apple timed waits use this thread-owned kqueue.
@@ -682,22 +681,26 @@ static void wake_flush(thr_t *me) {
         glock(); for (thr_t *o = g_all; o; o = o->all) if (o == t) { if (t->exited && t->closed) thr_free(t); break; } pthread_mutex_unlock(&G);
     }
 }
-// 被叫醒的一方回游戏前：叫醒它的那一方还没从「发唤醒」的宿主调用里出来，就等它出来。宿主上这个调用墙钟 10–18 µs、CPU 只 2–6 µs（真机读数）：
-//   对方档位高，常常正好占了叫醒方的核，叫醒方停在调用里出不来；真机上发信号的一方总是先回到游戏。
-//   等法 = 指名把核让给叫醒方、自己临时降到最低档（thread_switch）：自旋或普通让核会把档位低的叫醒方继续压着（真机 20 局等满 2 ms 34 次）；
-//   用锁等也不行，叫醒方放锁时又要发一次宿主唤醒，同一个毛病再来一遍。叫醒方清计数是一条原子写，不进内核。
+// 被叫醒的一方回游戏前：叫醒它的那一方还没从「发唤醒」的宿主调用里出来，就等它出来。真机读数（69 次等过 0.3 ms 的全是同一种）：叫醒方停在发唤醒的调用里、
+//   可跑但排不上核（CPU 只用 1–18 µs），因为被叫醒的游戏主线程档位更高、占着核。真机上发信号的一方总是先回到游戏。
+//   所以等的时候必须真的睡下去、把核让出来，而且叫醒方出来时不能再做宿主调用：它清计数只是一条原子写，不进内核；这边先看 3 µs，没好就每次睡 20 µs 再看。
+//   试过都不行：自旋加普通让核、指名让核加临时降档（核都没让出去，最长等 15–20 ms）；用锁等（放锁又是一次宿主唤醒，叫醒方再被换下一次，连起 5 局仍卡 1 局）。
 //   不会互等：能攒唤醒的三种系统调用自己都不阻塞，被叫醒的线程手里不会有没发完的唤醒；叫醒方从攒到发完之间也不等别人（要停住就先发）。
-//   上限只防万一，到了打日志
-static uint64_t g_wl_cap_ns = 2000000; static _Atomic uint64_t g_wl_capped;
-static void wl_settle(thr_t *t) {
-    uint64_t t0 = now_ns();
-    while (atomic_load_explicit(&t->sigs, memory_order_acquire) & ~WL_DEAD) {
-        if (now_ns() - t0 > g_wl_cap_ns) { uint64_t k = atomic_fetch_add(&g_wl_capped, 1) + 1; if (k <= 4 || !(k & (k - 1))) LOG("线程 id %llu 回游戏前等叫醒方发完唤醒超过 %llu µs，不再等（累计 %llu 次）", (unsigned long long)t->id, (unsigned long long)(g_wl_cap_ns / 1000), (unsigned long long)k); return; }
+//   上限 1 秒只防万一，到了报红并计数，期望恒 0
+static uint64_t g_wl_cap_ns = 1000000000; static _Atomic uint64_t g_wl_capped;
+static void wl_nap(void) {
 #if defined(__APPLE__)
-        thread_switch(t->wl_from, SWITCH_OPTION_DEPRESS, 1);
+    static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
+    mach_wait_until(mach_absolute_time() + 20000ull * tb.denom / tb.numer);
 #else
-        sched_yield();
+    struct timespec ts = {0, 20000}; nanosleep(&ts, NULL);
 #endif
+}
+static void wl_settle(thr_t *t) {
+    uint64_t t0 = now_ns(), d;
+    while (atomic_load_explicit(&t->sigs, memory_order_acquire) & ~WL_DEAD) {
+        if ((d = now_ns() - t0) > g_wl_cap_ns) { uint64_t k = atomic_fetch_add(&g_wl_capped, 1) + 1; if (k <= 4 || !(k & (k - 1))) LOG("【红】线程 id %llu 回游戏前等叫醒方发完唤醒超过 %llu µs，不再等（累计 %llu 次）", (unsigned long long)t->id, (unsigned long long)(g_wl_cap_ns / 1000), (unsigned long long)k); break; }
+        if (d < 3000) __asm__ volatile("isb"); else wl_nap();
     }
 }
 static void wake(thr_t *t, int64_t res) {
@@ -713,9 +716,6 @@ static void wake(thr_t *t, int64_t res) {
     //   只挪到最后还不够：发唤醒的宿主调用本身就够对方跑完那一小段（修后头 3 局卡 2 局），所以对方回游戏前还要等本方发完（wl_settle）
     thr_t *self = thread_current_or_null();
     if (self && self != t && self->wl_on && self->wl_n < WL_MAX) {
-#if defined(__APPLE__)
-        t->wl_from = self->mport;
-#endif
         atomic_fetch_add(&t->sigs, 1); self->wl[self->wl_n].t = t; self->wl[self->wl_n++].kq = kq; }
     else wake_host(t, kq);
     // 同核高优先级唤醒让先（Horizon：被唤醒的线程掩码只含本核、优先级更高 → 立即抢占唤醒方，直到它再阻塞；Metroid Dread 播放器靠它保序，
