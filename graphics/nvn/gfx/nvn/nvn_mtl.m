@@ -18808,6 +18808,12 @@ static void sdx_walk(const uint8_t *p, int depth) {
         p += h.size;
     }
 }
+// 通过公开句柄单独做前瞻或回放时，也在第一次访问命令记录前取宿主目标。队列入口已经解析过。
+static inline const uint8_t *command_start(uint64_t h) {
+    if (!(h & 1)) return (const uint8_t *)(uintptr_t)h;
+    uint64_t target;
+    return nvn_cmd_call_resolve_rec(&h, 16, &target) < 0 ? NULL : (const uint8_t *)(uintptr_t)target;
+}
 void nvn_be_sub_index(const uint64_t *h, int n) {   // Start of submit (hle_nvn.c QueueSubmitCommands): build this submit's store lookahead index
     g_xv_ntouch = 0; g_sdx_n = g_sdx_nop = 0; g_rtx_n = g_drx_n = 0; g_exec_seq = 0; g_sdx_ok = tbdr_on();
     if (!g_sdx_ok) { g_xv_n = 0; g_xv_block = 1; return; }   // Index unavailable: clear the ledger and add nothing in this submit (the next touch cannot be verified)
@@ -18818,7 +18824,10 @@ void nvn_be_sub_index(const uint64_t *h, int n) {   // Start of submit (hle_nvn.
     g_pp_prog = S.prog; g_pp_cprog = S.cprog; g_pp_rt = NULL; g_pp_rtseq = SDX_NONE;
     for (int st = 0; st < 6; st++) { for (int k = 0; k < NTEX; k++) g_pp_slot[st][k] = S.tex[st][k] ? h_ser(S.tex[st][k]) : 0;
                                      for (int k = 0; k < 32; k++) g_pp_slot[st][NTEX + k] = S.img[st][k] ? h_ser(S.img[st][k]) : 0; }
-    for (int i = 0; i < n && g_sdx_ok; i++) sdx_walk((const uint8_t *)h[i], 0);
+    for (int i = 0; i < n && g_sdx_ok; i++) {
+        const uint8_t *start = command_start(h[i]);
+        if (start) sdx_walk(start, 0); else g_sdx_ok = 0;
+    }
     if (!g_sdx_ok) return;
     // Counting sort into buckets: events are appended in sequence-number order, and within the same sequence number READ precedes ATT (the same draw is judged for reads first, then attachments), so after a stable scatter each bucket is ordered
     memset(g_sdx_bcnt, 0, (g_sdx_nb + 1) * sizeof *g_sdx_bcnt);
@@ -23778,11 +23787,8 @@ static int call_push(const uint8_t *ret, const uint8_t *list) {
     g_cstk_ret[g_ret_n] = ret; g_cstk_list[g_ret_n] = list; if (g_ret_n < 16) g_ret[g_ret_n] = ret; g_ret_n++; return 1;
 }
 void nvn_be_exec(const uint8_t *p) {
-    if ((uintptr_t)p & 1) {   // 单独回放公开句柄时也先按控制描述取当前命令表，队列已经在提交时解析。
-        uint64_t h = (uintptr_t)p, target;
-        if (nvn_cmd_call_resolve_rec(&h, 16, &target) < 0) return;
-        p = (const uint8_t *)(uintptr_t)target;
-    }
+    p = command_start((uintptr_t)p);
+    if (!p) return;
     static int inited; if (!inited) { inited = 1; state_reset(); }
     const int base = g_ret_n;   // 本次调用之下的返回栈归调用方（xq 续跑等外层再进来时不动它们）
     static int dump_all = -1; if (dump_all < 0) dump_all = getenv("DM_NVN_PASSDUMP_ALL") != NULL;
