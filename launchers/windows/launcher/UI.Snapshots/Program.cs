@@ -377,7 +377,7 @@ if (File.Exists(bannerSrc))
     var copy = new Dictionary<string, DownstreamOffer.Copy> {
         ["zh"] = new("选择运行方案", "示例说明", ["示例要点"], "使用推荐方案", "使用原版方案"),
         ["en"] = new("Choose a configuration", "Example", ["Example point"], "Use recommended", "Use original") };
-    var dsGame = MockGame(false) with { Downstream = new DownstreamOffer("demo", "Demo Port", true, new Dictionary<string, string>(), copy, "") };
+    var dsGame = MockGame(false) with { Downstream = new DownstreamOffer("demo", "Demo Port", true, new Dictionary<string, string>(), copy, "", ["ios"]) };
     SetW(pack, "catalog", new LibraryCatalog([dsGame], false, ""));
     SaveP("win_01f_export_downstream_change", () => Navigate(pack, "build"));
     InjectMockGame(pack, ready: false);

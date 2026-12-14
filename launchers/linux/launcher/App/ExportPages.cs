@@ -897,15 +897,15 @@ public sealed partial class EnvironmentWindow
     /// <summary>出包在跑时点「开始出包」的款：按点的顺序排着，前一个出完（单款或一批）接着出（同 Mac exportQueue）</summary>
     private readonly List<(LibraryGame Game, bool SpaceOverride, string? Location)> exportQueue = new();
 
-    // ---- 下游深度方案（#1272，同 Mac DownstreamConfirmSheet）：这款有下游项目做的专门移植时，导出 iPhone 前问玩家一次用哪套；
+    // ---- 下游深度方案（#1272，同 Mac DownstreamConfirmSheet）：这款有下游项目做的专门移植时，导出它管的平台（iPhone / 安卓）前问玩家一次用哪套；
     //   选完记下（downstreamChoice 作业，"" = 仍用原版）再接着出，之后的出包 / 装机作业按记下的选择分流。出包页「移植方案」一行能改 ----
     private string downstreamError = "";
 
-    /// <summary>界面上点「开始出包 / 导出自签包」：这款有下游方案、还没选过、这次出 iPhone → 先弹确认页，选完接着出；关掉确认页 = 这次不出。
+    /// <summary>界面上点「开始出包 / 导出自签包」：这款有下游方案、还没选过、这次出的平台里有它能出的 → 先弹确认页，选完接着出；关掉确认页 = 这次不出。
     /// 控制口（AI 操作）直接走 StartPack，不弹页</summary>
     private async Task StartPackAskedAsync(LibraryGame game)
     {
-        if (game.Downstream is { Choice: null } && (exportIos || ExportRunPacking(game.Id)))
+        if (game.Downstream is { Choice: null } offer && offer.Covers(exportIos || ExportRunPacking(game.Id), exportAndroid && androidEnabled))
         {
             if (!await ChooseDownstreamAsync(game)) { exportRuns.Remove(game.Id); Render(); return; }   // 关掉方案确认页 = 这次不出，也不导出
             game = catalog?.Games.FirstOrDefault(g => g.Id == game.Id) ?? game;
