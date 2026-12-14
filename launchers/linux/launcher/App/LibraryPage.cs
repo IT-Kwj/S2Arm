@@ -200,8 +200,9 @@ public sealed partial class EnvironmentWindow
         return wordmarkBitmap = Bitmap.DecodeToWidth(stream, 480);
     }
 
-    /// <summary>顶部选中游戏的主操作（有横图的大图叠加、无横图的封面卡片两分支共用）：只有两件事——更新（做过 iPhone 版才有，ExportFlow.cs）+「导出…」
-    /// （0.6.4 改版，维护者 11-21：原先的「推到 iPhone」「导出自签包」「更新这款 = 推」并进导出确认页；出包页只从右键菜单「出包」进，给其它平台用）。</summary>
+    /// <summary>顶部选中游戏的主操作（有横图的大图叠加、无横图的封面卡片两分支共用）：更新（做过 iPhone 版才有，ExportFlow.cs）、
+    /// 「导出…」（iPhone 签名 / 装机）与「出包…」（iPhone / 安卓 / Mac 多平台出包，同右键菜单）。
+    /// 0.6.4 改版时出包只留在右键菜单，普通玩家找不到；12-14 把出包入口直接露出来（导出确认页仍只走 iPhone）。</summary>
     private StackPanel HeroActions(LibraryGame hero)
     {
         var heroActions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Margin = new Thickness(0, 6, 0, 0) };
@@ -217,6 +218,15 @@ public sealed partial class EnvironmentWindow
         export.VerticalAlignment = VerticalAlignment.Center;
         AutomationId(export, "library.hero.export");
         heroActions.Children.Add(export);
+        // 出包入口直接露出来：右键菜单太深，普通玩家找不到「出包」这一页（12-14）
+        var build = Action("library.hero.build", () =>
+        {
+            libraryFolder = libraryFolderBox?.Text ?? libraryFolder;
+            selectedGame = hero.Id;
+            OpenBuild();
+        }, !upgrading && hero.LocationState is not ("missing" or "offline"));
+        build.VerticalAlignment = VerticalAlignment.Center;
+        heroActions.Children.Add(build);
         return heroActions;
     }
 
@@ -346,27 +356,30 @@ public sealed partial class EnvironmentWindow
             if (game.Location is { State: "ok", IsDefault: false } where)
                 detail.Children.Add(Muted(T("library.location.at").Replace("{0}", where.Folder.Length > 0 ? where.Folder : where.Path), 12));
             Grid.SetColumn(detail, 1); line.Children.Add(detail);
-            // 卡片上的按钮只有「导出…」（同大卡；0.6.4 改版拆掉「推到 iPhone」，原先没出过包的款这里写「选择这款游戏」却打开出包页）；游戏文件找不到 → 重新指定 / 移除
+            // 卡片上的按钮：「导出…」+「出包…」（出包页同右键菜单；游戏文件找不到 → 重新指定 / 移除）
             var missing = game.LocationState == "missing";
             var select = missing
                 ? Action("library.select", () => _ = MissingAsync(game), !BusyFor(game))
                 : Action("library.hero.export", () => OpenExport(game), !PhoneBlockedFor(game) && game.LocationState != "offline" && !SGradeUpgrading(game));   // 出包 / 手机作业在跑也能去（排队）；升 S 级优化中不可点
             if (SGradeUpgrading(game)) select.Content = SGradeUpgradingTitle(game);
             select.VerticalAlignment = VerticalAlignment.Center;
+            var actionCol = new StackPanel { Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+            actionCol.Children.Add(select);
+            var build = Action("library.hero.build", () =>
+            {
+                libraryFolder = libraryFolderBox?.Text ?? libraryFolder;
+                selectedGame = game.Id;
+                OpenBuild();
+            }, !SGradeUpgrading(game) && game.LocationState is not ("missing" or "offline"));
+            actionCol.Children.Add(build);
             // secondary: show past result if one exists and game is not currently running
             if (finishedPacks.TryGetValue(game.Id, out _) && !(packRunning && packGame?.Id == game.Id))
             {
-                var actionCol = new StackPanel { Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
-                actionCol.Children.Add(select);
                 var results = Action("library.hero.results", () =>
                 { libraryFolder = libraryFolderBox.Text ?? ""; selectedGame = game.Id; Navigate("progress"); }, !BusyFor(game));
                 actionCol.Children.Add(results);
-                Grid.SetColumn(actionCol, 2); line.Children.Add(actionCol);
             }
-            else
-            {
-                Grid.SetColumn(select, 2); line.Children.Add(select);
-            }
+            Grid.SetColumn(actionCol, 2); line.Children.Add(actionCol);
             var card = Card(line, 12);
             card.ContextMenu = CardMenu(game);
             // 点卡片（按钮以外）= 选中这款，顶部大卡换成它（更新按钮在那里；0.6.4 前列表卡只能点按钮进出包页）；找不到游戏文件时弹「重新指定文件夹 / 从游戏库移除」

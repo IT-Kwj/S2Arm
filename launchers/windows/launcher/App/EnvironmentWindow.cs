@@ -297,16 +297,31 @@ public sealed partial class EnvironmentWindow : Window
         addGameBtn.Click += (_, _) => OpenWelcomeGames();
         rightBar.Children.Add(addGameBtn);
 
-        // 设置（原「环境检查」：出包环境检查是设置页里的一组卡；圆点照旧表示环境检查结果）
-        var envDot = report?.Ready == true ? "● " : report is not null ? "○ " : "";
+        // 设置（原「环境检查」：出包环境检查是设置页里的一组卡）：对齐 Mac——就绪 / 检查中不挂点；
+        // 检查完成但有缺项时，在文字左边显示一个小红点（不用 ●/○ 字符）
+        var settingsNeedsAction = report is not null && report.Ready != true;
+        var settingsText = new TextBlock
+        {
+            Text = T("nav.settings"), VerticalAlignment = VerticalAlignment.Center,
+            Foreground = page == "settings" ? Canvas : Ink
+        };
+        var settingsContent = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+        if (settingsNeedsAction)
+            settingsContent.Children.Add(new Border
+            {
+                Width = 6, Height = 6, CornerRadius = new CornerRadius(3),
+                Background = Brush.Parse("#FF453A"), VerticalAlignment = VerticalAlignment.Center
+            });
+        settingsContent.Children.Add(settingsText);
         var envCheckBtn = new Button
         {
-            Content = envDot + T("nav.settings"), IsEnabled = !busy && !libraryBusy,
+            Content = settingsContent, IsEnabled = !busy && !libraryBusy,
             Padding = new Thickness(14, 8),
             Background = page == "settings" ? Accent : Brush.Parse("#29292D"),
             Foreground = page == "settings" ? Canvas : Ink,
             CornerRadius = new CornerRadius(8)
         };
+        ToolTip.SetTip(envCheckBtn, settingsNeedsAction ? T("settings.env_missing") : T("nav.settings"));
         Avalonia.Automation.AutomationProperties.SetAutomationId(envCheckBtn, "top.settings");
         envCheckBtn.Click += (_, _) => { if (!libraryBusy) importDialog = null; Navigate(page == "settings" ? "library" : "settings"); };
         rightBar.Children.Add(envCheckBtn);
