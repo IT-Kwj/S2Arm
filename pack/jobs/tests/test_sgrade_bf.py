@@ -599,6 +599,51 @@ class RechainIos(unittest.TestCase):
         self.assertEqual((self.pack / "index.tsv").read_text(encoding="utf-8"), before)
         self.assertEqual(self.info["ios"]["dmshChain"], "old", "没重编就不记新链号（「建议更新」照旧提示）")
 
+    def lost_pipelines(self, version="0.8.3"):
+        """链号、代数都对、带配对表、一份随包基础管线都没有的包"""
+        d = self.pack / "shaders/direct"
+        (d / "shader_pairs.tsv").write_text("v\tf\n", encoding="utf-8")
+        self.info["ios"].update(dmshChain="new", builtBy={"version": version, "display": version})
+        return d
+
+    def test_only_pipelines_lost_fills_without_rebuild(self):
+        """期望手写：原因只有 basePipelines → 不重编库（rebuild 不被调）、库文件与别的清单行不变，只多出 pipelines.ios26 的两份；点完不再列。
+        反例：0.8.4 起出的包、已带管线的包、没有配对表的包都不列"""
+        d = self.lost_pipelines(); lib = (d / "b-old/lib.idx").read_bytes(); before = (self.pack / "index.tsv").read_text(encoding="utf-8")
+        self.assertEqual(self.reasons("new"), ["basePipelines"])
+        def fake(c, gid, direct, work):
+            self.assertEqual((Path(direct) / "b-old/lib.idx").read_bytes(), lib)
+            out = Path(direct) / "pipelines.ios26"; out.mkdir()
+            (out / "p01.mtl4archive.lzfse").write_bytes(b"AAAA"); (out / "0a.metalarchive").write_bytes(b"BB")
+            return ["pipelines.ios26"]
+        with patch.object(sgrade_bf, "pipelines", fake), patch.object(sgrade_bf, "_metal_here", lambda c: True), patch.object(sgrade_bf, "_scratch", lambda c, g: self.tmp.name):
+            self.assertEqual(self.run_rechain(), ("updated", []))
+        self.assertEqual((d / "b-old/lib.idx").read_bytes(), lib)
+        after = (self.pack / "index.tsv").read_text(encoding="utf-8")
+        self.assertTrue(after.startswith(before))
+        self.assertEqual([l.split("\t")[:2] for l in after[len(before):].splitlines()],
+                         [["shaders/direct/pipelines.ios26/0a.metalarchive", "2"], ["shaders/direct/pipelines.ios26/p01.mtl4archive.lzfse", "4"]])
+        self.assertEqual(self.info["ios"]["pack"], json.loads((self.pack / "manifest.json").read_text(encoding="utf-8"))["index_sha256"])
+        self.assertEqual(self.reasons("new"), [])
+        del self.info["ios"]["pipesTried"]
+        self.assertEqual(self.reasons("new"), [], "已带管线的包不列")
+        shutil.rmtree(d / "pipelines.ios26"); self.assertEqual(self.reasons("new"), ["basePipelines"])
+        self.lost_pipelines("0.8.4"); self.assertEqual(self.reasons("new"), [], "0.8.4 起出的包不列")
+        self.lost_pipelines(); (d / "shader_pairs.tsv").unlink(); self.assertEqual(self.reasons("new"), [], "没有配对表")
+
+    def test_pipelines_unavailable(self):
+        """工具没装 → no_tools、什么都不记（装好再补）；工具出不了 → kept、资源包不动、记过一次不再列；推送时先推现有的、后台补"""
+        self.lost_pipelines(); before = (self.pack / "index.tsv").read_text(encoding="utf-8")
+        with patch.object(sgrade_bf, "pipelines", lambda *a: []), patch.object(sgrade_bf, "_scratch", lambda c, g: self.tmp.name):
+            self.assertEqual(self.run_rechain(mode="push"), ("background", []))
+            with patch.object(sgrade_bf, "_metal_here", lambda c: False):
+                self.assertEqual(self.run_rechain(), ("no_tools", []))
+            self.assertEqual(self.reasons("new"), ["basePipelines"])
+            with patch.object(sgrade_bf, "_metal_here", lambda c: True):
+                self.assertEqual(self.run_rechain(), ("kept", []))
+        self.assertEqual(self.reasons("new"), [])
+        self.assertEqual((self.pack / "index.tsv").read_text(encoding="utf-8"), before)
+
     def test_windows_without_metal_unavailable_and_untouched(self):
         # 期望手写：Windows 没装 Metal 开发工具时重出给 None（同 Windows 出包不带着色器库）→ 'unavailable'、资源包与链号都不动，推送照常（调用方记一行）
         before = (self.pack / "index.tsv").read_text(encoding="utf-8")
@@ -728,7 +773,8 @@ class WindowsRebuildTests(unittest.TestCase):
 
     def rebuild(self):
         with patch.object(sgrade_bf, "WIN", True), patch.object(sgrade_bf, "_win_profile", lambda c, root: self.seen.setdefault("profile", Path(root))), \
-                patch("library.direct_cache_dir", lambda c, g: Path(self.tmp.name) / "dcache" / g):
+                patch("library.direct_cache_dir", lambda c, g: Path(self.tmp.name) / "dcache" / g), \
+                patch.object(sgrade_bf, "pipelines", lambda c, g, direct, work: self.seen.update(pipelines=Path(direct))):
             return sgrade_bf.rebuild(self.c, "0100aaaa00000000", self.root, "ios", Path(self.tmp.name) / "w")
 
     def test_runs_windows_direct_step_in_job_env(self):
@@ -737,6 +783,7 @@ class WindowsRebuildTests(unittest.TestCase):
         self.assertIn("ow.direct(", self.seen["code"])
         self.assertEqual((self.seen["root"], self.seen["tid"], self.seen["cwd"]), (self.root, "0100AAAA00000000", self.c.engine))
         self.assertEqual(self.seen["profile"], self.root, "先补配置档")
+        self.assertEqual(self.seen["pipelines"], out, "新库要接着出随包管线（原先这条路没有，换上的库一份都没有）")
         self.assertEqual(self.seen["stale"], [], "旧库 / 旧抽取不带进重出")
         env = self.seen["env"]
         self.assertEqual((env["S2A_PREBUILT_TOOLS"], env["S2A_PACK_PLAT"], env["S2A_DIRECT_CACHE"]),

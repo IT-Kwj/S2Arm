@@ -1123,7 +1123,8 @@ def base_pipelines_note(c, root, tgts, unknown, src="", win=None):
         rows = (Path(root) / ".stage_direct_cpso.count").read_text(encoding="utf-8").splitlines()
     except OSError:
         rows = []
-    none = {r.split("\t")[0] for r in rows if r.split("\t")[1:3] == ["0", "0"]}   # 没有可提前编的
+    none = {r.split("\t")[0] for r in rows if r.split("\t")[1:] == ["0", "0"]}   # 没有可提前编的
+    tool = {r.split("\t")[0] for r in rows if r.split("\t")[3:4] == ["tool"]}   # 这台的 Metal 工具不认这个系统版本（oneclick_win.cpso 记的）
     if tgts and none:
         tgts = [t for t in tgts if not {f"pipelines.ios{int(t.get('os') or 0)}", "pipelines"} & none]
         if not tgts and not have:
@@ -1131,9 +1132,11 @@ def base_pipelines_note(c, root, tgts, unknown, src="", win=None):
     if tgts and (win or have):   # 要的系统大版本里有没出的（全没出走下面那几句）
         miss = sorted({int(t.get("os") or 0) for t in tgts} - {int(n[len("pipelines.ios"):]) for n in have if n[len("pipelines.ios"):].isdigit()} - {0}, reverse=True)
         if miss and (win or any(n.startswith("pipelines.ios") for n in have)):
-            vs = ", ".join(f"iOS {v}" for v in miss)
-            why = f"这次没带上 {vs} 的随包管线：这台电脑的 Metal 开发工具版本不支持" if win else f"这次没带上 {vs} 的随包管线：出包时没编成"
-            c.diagnostic(why, code="base_pipelines_missing", severity="warning"); out.append(why)
+            by_tool, failed = (", ".join(f"iOS {v}" for v in miss if (f"pipelines.ios{v}" in tool) == t) for t in (True, False))
+            whys = [f"这次没带上 {by_tool} 的随包管线：这台电脑的 Metal 开发工具版本不支持"] if by_tool else []
+            whys += [f"这次没带上 {failed} 的随包管线：出包时没编成"] if failed else []
+            for why in whys:   # 原因只认出包阶段记下的：12-13 Windows 上路径带空格、支支没编成，原先一律说成工具版本不支持
+                c.diagnostic(why, code="base_pipelines_missing", severity="warning"); out.append(why)
     if have and src == "default":
         by = {}
         for t in tgts:

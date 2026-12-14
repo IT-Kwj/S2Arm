@@ -56,7 +56,10 @@ def rebuild(c, gid, src_root, plat, work):
     """src_root（产物根形态的目录）克隆进临时产物根，按出包同一套阶段重出直连库 → 新的 shaders/direct 目录（在 work 里）。
     plat：macos / ios（S2A_PACK_PLAT：Mac 版只出 Mac 库、iPhone 只出 iOS 库）。Windows：_rebuild_win（这台电脑没装 Metal 开发工具 → None）"""
     if WIN:
-        return _rebuild_win(c, gid, src_root, work)
+        new = _rebuild_win(c, gid, src_root, work)
+        if new is not None and plat == "ios":
+            pipelines(c, gid, new, Path(work) / "pipe")
+        return new
     work = Path(work); roots = work / "roots"; make_dirs(roots, exist_ok=False)
     tag = f"{gid}@sgbf"
     _clone(c, src_root, roots / tag)
@@ -117,6 +120,33 @@ def _win_profile(c, root):
         d["DM_GAMES_DIR"] = Path(d["profile"]).parent.as_posix()
         (root / "direct_profile.json").write_text(json.dumps(d, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
     py(eng / "pack/direct_profile_stage.py", root, "--selected")
+
+
+# 随包管线（计算 + 基础）：同一键出包那一步（oneclick_win.cpso），写进直连库目录的 pipelines.ios<大版本>/
+PIPELINES = """import sys
+from pathlib import Path
+from pack.orch import oneclick_win as ow
+work = Path(sys.argv[1])
+ow.work_temp(work)
+ow.cpso(ow.Run(work), Path(sys.argv[2]), ow.cores(), sys.argv[3])
+"""
+
+
+def pipelines(c, gid, direct, work):
+    """给直连库目录 direct 出 iPhone 的随包管线，目标设备同出包（ipa.pso_targets）→ 出了哪几份（pipelines.ios<大版本> 目录名）。出不了不抛错（首次遇到的画面现编，同出包）。
+    12-13：Windows 上「更新这款」重编着色器库那条路原先没有这一步，换上的新库不带随包管线，原来那份也一起没了"""
+    import ipa, library
+    direct, work = Path(direct), Path(work); make_dirs(work)
+    env = c.env()
+    env.update(S2A_PACK_PLAT="ios", S2A_TARGET="ios", S2A_PY=sys.executable, S2A_DIRECT_CACHE=str(library.direct_cache_dir(c, gid)))
+    for k, v in ipa.pso_env(ipa.pso_targets(c, None)[0]).items():
+        env.setdefault(k, v)
+    logs = Path(c.logs) / c.task; make_dirs(logs)
+    try:
+        c.run([sys.executable, "-X", "utf8", "-c", PIPELINES, str(work), str(direct), gid.upper()], logs / "sgbf_pipelines.log", env, cwd=c.engine)
+    except Failure as e:
+        c.emit("message", f"{gid}：随包管线这次没出：{e}")  # 非玩家句
+    return sorted(p.name for p in direct.glob("pipelines*") if any(p.glob("p*.mtl4archive*")))
 
 
 # WIN_DIRECT 先调 ow.work_temp(work)：编库临时文件（dsh_batch 的 spill / side，大款几十 GB）跟工作目录走、不落系统盘 %TEMP%（#2590：只有一键出包的 main 设过，「更新这款」这条入口漏了）
@@ -445,7 +475,7 @@ def upgrade_ios(c, gid):
 # 只有这几条原因时，资源包里现有的库照样能开局：手机按库目录 b-<链> 找库（graphics/nvn/gfx/nvn/nvn_mtl.m g_msl_dir），包内库的翻译器指纹和本版不同照常加载
 #   （指纹只挡设备上的兜底目录 fb_json_current；旧翻译器出的计算核另由 cps_retrans 后台重译）。链号变了（shader）库目录对不上、
 #   库代数旧了（libGen）缺设备要用的内容：这两条推旧库开不了局或画面错，照旧推前重编
-BG_REASONS = frozenset(("xlateFix", "shaderMiss", "shaderGap"))
+BG_REASONS = frozenset(("xlateFix", "shaderMiss", "shaderGap", "basePipelines"))
 CACHE = "direct-lib-cache"   # 私有目录下：<游戏号>/key + <游戏号>/direct/（重编出的 shaders/direct），每款只留最近一份
 
 
@@ -476,7 +506,7 @@ def cache_key(c, gid, direct, want):
     eid = engine_lib_id(c, gid)
     if eid is None:
         return None
-    h = hashlib.sha256(json.dumps([gid.upper(), eid, (want or {}).get("dmshChain"), host_update.LIB_GEN, BF_GEN]).encode())
+    h = hashlib.sha256(json.dumps([gid.upper(), eid, (want or {}).get("dmshChain"), host_update.LIB_GEN, BF_GEN, *(["pipelines"] if WIN else [])]).encode())   # Windows：12-13 之前重编的不带随包管线，不再用
     lib = lib_dir(direct)
     for p in ((lib / "inputs.tsv") if lib else None, Path(direct) / "keys.tsv"):
         h.update(b"\0" + (p.read_bytes() if p is not None and p.is_file() else b""))
@@ -504,6 +534,48 @@ def _cache_put(c, gid, key, new):
     os.replace(tmp, d)
     shutil.rmtree(old, ignore_errors=True)
     return d / "direct"
+
+
+def _metal_here(c):
+    """这台电脑能不能离线编随包管线：Windows 看 Metal 开发工具在不在、Linux 看 Darling 与 Metal 工具链备没备好（都按作业环境，同出包子进程）；Mac 由出包阶段自己报"""
+    from ipa import LINUX
+    if not (WIN or LINUX):
+        return True
+    code = "from pack.orch import oneclick_win as ow; import sys; sys.exit(0 if (ow.metal_exe().is_file() if ow.WIN else ow._linux_metal_ready()) else 3)"
+    return subprocess.run([sys.executable, "-X", "utf8", "-c", code], cwd=c.engine, env=c.env(), capture_output=True).returncode == 0
+
+
+def fill_pipelines(c, gid, mode="now"):
+    """只缺随包基础管线的包（host_update.pipelines_lost）：库不动、App 不动，只补 shaders/direct/pipelines.ios*/ 并改资源包清单，推送时只多推这几份。
+    → 'updated' | 'kept'（这台电脑的工具出不了，没有可补的）| 'no_tools'（没装 Metal 开发工具，装好再试）| 'skip'（补的时候资源包换过了）。
+    补过一次就记 pipesTried，不再提示：出不了的原因（工具不认要装的系统版本）再点一次也一样"""
+    import host_update
+    import tempfile
+    if not _metal_here(c):
+        return "no_tools"
+    pack = Path(layout.ios_pack(c, gid)); direct = pack / "shaders/direct"
+    was = (layout.game_info(c, gid).get("ios") or {}).get("pack")
+    c.emit("message", f"{gid}：包里没有随包基础管线，正在补（着色器库和 App 不重做）")  # 非玩家句
+    with tempfile.TemporaryDirectory(dir=_scratch(c, gid)) as tmp:
+        view = Path(tmp) / "direct"; view.mkdir()   # 库目录只读联接过来、表拷过来：出管线要往库旁边写
+        _link_dir(lib_dir(direct), view / lib_dir(direct).name)
+        for p in direct.iterdir():
+            if p.is_file():
+                shutil.copyfile(p, view / p.name)
+        got = pipelines(c, gid, view, Path(tmp) / "w")
+        with _install_lock(c, gid, mode):
+            side = layout.game_info(c, gid).get("ios") or {}
+            if side.get("pack") != was:
+                return "skip"
+            rec = {**side, "pipesTried": host_update.built_by(c)}
+            if got:
+                for name in got:
+                    shutil.rmtree(direct / name, ignore_errors=True)
+                    shutil.copytree(view / name, direct / name)
+                rels = [p.relative_to(pack).as_posix() for n in got for p in sorted((direct / n).rglob("*")) if p.is_file()]
+                rec["pack"] = add_to_pack(pack, "shaders/direct/pipelines", rels)
+            layout.update_info(c, gid, ios=rec)
+    return "updated" if got else "kept"
 
 
 def _install_lib(c, gid, side, want, new):
@@ -564,6 +636,8 @@ def rechain_ios(c, gid, mode="now"):
         rebuild_background(c, gid)
         c.emit("message", f"{gid}：先推包里现有的着色器库开局（{'、'.join(why)}），新库在后台重编，编好再推一次变了的文件")  # 非玩家句
         return "background"
+    if why == ["basePipelines"]:
+        return fill_pipelines(c, gid, mode)
     if hit is None:
         with tempfile.TemporaryDirectory(dir=_scratch(c, gid)) as tmp:
             src, where = ios_inputs(c, gid, Path(tmp))

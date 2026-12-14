@@ -228,7 +228,25 @@ def ios_lib_reasons(c, gid, ios=None, want=None):
     # 翻译器修复（链号不变、已出的包不会因链号被提示）：维护者清单 translator/xlate_affected.tsv 里这款包之后的修复步有它的键（xlate_affected.affected）
     if not kept and xlate_affected.affected(getattr(c, "engine", None), ios, Path(layout.ios_pack(c, gid)) / "shaders/direct") > 0:
         why.append("xlateFix")
+    if pipelines_lost(c, gid, ios):
+        why.append("basePipelines")
     return why
+
+
+PIPES_LOST_LAST = (0, 8, 3)   # 到这一版为止，Windows 上用户名 / 产物目录带空格或中文时随包基础管线一对没编成
+
+
+def pipelines_lost(c, gid, ios):
+    """包里有直连库和配对表、却一份随包基础管线都没有（12-13）：「更新这款」只补这几份，库和 App 不重做（sgrade_bf.fill_pipelines）。
+    补过一次（pipesTried）就不再提；PIPES_LOST_LAST 之后出的包不看（判更新要秒判）"""
+    got = _vtuple((ios.get("builtBy") or {}).get("version"))
+    if not got or got > PIPES_LOST_LAST or ios.get("pipesTried"):
+        return False
+    try:
+        d = Path(layout.ios_pack(c, gid)) / "shaders/direct"
+        return (d / "shader_pairs.tsv").stat().st_size > 0 and not (d / "runtime_only.txt").is_file() and not any(True for _ in d.glob("pipelines*/p*.mtl4archive*"))
+    except (Failure, OSError):
+        return False
 
 
 def ios_runtime_only(c, gid):

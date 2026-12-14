@@ -93,12 +93,18 @@ class DirectTargetOptional(JobCase):
             self.assertEqual([x.args[0] for x in diag.call_args_list],   # 要了 26、只出了 27：先明说 26 没编成，再列出了的
                              ["这次没带上 iOS 26 的随包管线：出包时没编成", "随包管线按常见机型出了：iOS 27: A20, A19；你的设备不在其中的话，首次遇到的画面会现编"])
         # Windows 出包机：要 iOS 27、26 两份，工具只出得了 26（Windows 出包机 32023.850，12-02）→ 明说缺 iOS 27；默认表那句只列出了的 26
+        #   （出包阶段在计数行末尾记 tool）；同样缺 27、没记 tool（12-13 路径带空格、支支没编成）→ 说没编成，不赖工具版本
         (d / "pipelines.ios27/pabc.mtl4archive.lzfse").unlink(); (d / "pipelines.ios26").mkdir(); (d / "pipelines.ios26/pabc.mtl4archive").write_bytes(b"x")
+        with patch.object(self.c, "diagnostic") as diag:
+            ipa.base_pipelines_note(self.c, root, [dict(gpuArch="applegpu_g18p", os=27), dict(gpuArch="applegpu_g18p", os=26)], 0, "paired", win=True)
+            diag.assert_called_once_with("这次没带上 iOS 27 的随包管线：出包时没编成", code="base_pipelines_missing", severity="warning")
+        (root / ".stage_direct_cpso.count").write_text("pipelines.ios27\t0\t0\ttool\n")
         with patch.object(self.c, "diagnostic") as diag:
             ipa.base_pipelines_note(self.c, root, [dict(gpuArch="applegpu_g19p", os=27, model="A20"), dict(gpuArch="applegpu_g18p", os=26, model="A19")], 0, "default", win=True)
             self.assertEqual([x.args[0] for x in diag.call_args_list],
                              ["这次没带上 iOS 27 的随包管线：这台电脑的 Metal 开发工具版本不支持",
                               "随包管线按常见机型出了：iOS 26: A19；你的设备不在其中的话，首次遇到的画面会现编"])
+        (root / ".stage_direct_cpso.count").unlink()
         with patch.object(self.c, "diagnostic") as diag:   # Mac 上要的都出了：不说
             ipa.base_pipelines_note(self.c, root, [dict(gpuArch="applegpu_g18p", os=26, model="A19")], 0, "paired", win=False); diag.assert_not_called()
         with patch.object(self.c, "diagnostic") as diag:   # Mac 上要 27、26，只出了 26：明说 27 没编成
@@ -136,7 +142,12 @@ class DirectTargetOptional(JobCase):
         cnt.write_text("pipelines.ios27\t0\t7\npipelines.ios26\t0\t0\n")
         with patch.object(self.c, "diagnostic") as diag:
             ipa.base_pipelines_note(self.c, root, tg, 0, "paired", win=True)
-            diag.assert_called_once_with("这次没带上 iOS 27 的随包管线：这台电脑的 Metal 开发工具版本不支持", code="base_pipelines_missing", severity="warning")
+            diag.assert_called_once_with("这次没带上 iOS 27 的随包管线：出包时没编成", code="base_pipelines_missing", severity="warning")
+        cnt.write_text("pipelines.ios27\t0\t0\ttool\npipelines.ios26\t0\t7\n")   # 一个工具不认、一个没编成：各说各的
+        with patch.object(self.c, "diagnostic") as diag:
+            ipa.base_pipelines_note(self.c, root, tg, 0, "paired", win=True)
+            self.assertEqual([x.args[0] for x in diag.call_args_list],
+                             ["这次没带上 iOS 27 的随包管线：这台电脑的 Metal 开发工具版本不支持", "这次没带上 iOS 26 的随包管线：出包时没编成"])
         for v in ("ios27", "ios26"): (d / f"pipelines.{v}/pabc.mtl4archive").write_bytes(b"x")
         cnt.write_text("pipelines.ios27\t23\t23\npipelines.ios26\t坏\n")
         with patch.object(self.c, "diagnostic") as diag:   # 出全的、读不出的：不说
