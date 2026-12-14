@@ -1068,6 +1068,70 @@ static __attribute__((noinline)) void sd_spin(uint64_t arg) {
     uint64_t e[31] = {0}; svc_thread(0x0A, e);
 }
 int s2a_sched_diag_decide(const char *env, int dev); extern int g_sched_diag; void s2a_test_hostcore(uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *);
+static uint32_t g_pp_mu, g_pp_k[2]; static _Atomic int g_pp_turn, g_pp_n[2];
+static void pp_lock(uint32_t tag) { for (;;) { uint32_t v = 0; if (__atomic_compare_exchange_n(&g_pp_mu, &v, tag, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return; if (!(v & 0x40000000u) && !__atomic_compare_exchange_n(&g_pp_mu, &v, v | 0x40000000u, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) continue;
+    uint64_t l[31] = {v & ~0x40000000u, (uint64_t)&g_pp_mu, tag}; svc_thread(0x1A, l); if ((__atomic_load_n(&g_pp_mu, __ATOMIC_SEQ_CST) & ~0x40000000u) == tag) return; } }
+static void pp_unlock(uint32_t tag) { uint32_t v = tag; if (!__atomic_compare_exchange_n(&g_pp_mu, &v, 0, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) { uint64_t u[31] = {(uint64_t)&g_pp_mu}; svc_thread(0x1B, u); } }
+static void pp_side(uint64_t me) { uint32_t tag = s2a_thread_current();
+    for (int i = 0; i < 10000; i++) { pp_lock(tag); while (atomic_load(&g_pp_turn) != (int)me) { uint64_t r[31] = {(uint64_t)&g_pp_mu, (uint64_t)&g_pp_k[me], tag, (uint64_t)-1}; svc_thread(0x1C, r); }
+        atomic_store(&g_pp_turn, !me); pp_unlock(tag); uint64_t q[31] = {(uint64_t)&g_pp_k[!me], 1}; svc_thread(0x1D, q); atomic_fetch_add(&g_pp_n[me], 1); }
+    uint64_t e[31] = {0}; svc_thread(0x0A, e); }
+static uint32_t wl_spawn(void (*f)(uint64_t), uint64_t arg, int core);
+void wp_pingpong(int *a, int *b); void wp_pingpong(int *a, int *b) { wl_spawn(pp_side, 0, 0); wl_spawn(pp_side, 1, 1); for (int i = 0; i < 20000 && (atomic_load(&g_pp_n[0]) < 10000 || atomic_load(&g_pp_n[1]) < 10000); i++) usleep(1000); *a = atomic_load(&g_pp_n[0]); *b = atomic_load(&g_pp_n[1]); }
+// 「状态改完、宿主唤醒还没发」这一小段里的插队：钩子把发信号方停在那里，主线程插进来做事，再放行。判据都是最后没有人该醒没醒
+static _Atomic int g_wp_in, g_wp_go, g_wp_ret; static uint32_t g_wp_addr, g_wp_mu, g_wp_key, g_wp_key2;
+int s2a_test_host_wakes(void); int s2a_test_exited(uint32_t h); void s2a_test_stop_flag(void);
+static int wp_yes(void) { return 1; } int (*s2a_test_boundary(void))(void) { return wp_yes; }
+static void wp_hook(void) { atomic_store(&g_wp_in, 1); while (!atomic_load(&g_wp_go)) usleep(100); }
+static void wp_cv_waiter(uint64_t second) {   // 照 SDK 的写法：拿锁 → 等条件 → 醒来持锁 → 放锁（有等待者走 0x1B，把锁交给下一个）
+    uint64_t me[104] = {0}; me[102] = 1; svc_thread(0x25, me); uint32_t tag = s2a_thread_current(); uint32_t z = 0;
+    if (!__atomic_compare_exchange_n(&g_wp_mu, &z, tag, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) { uint64_t l[104] = {z & ~0x40000000u, (uint64_t)&g_wp_mu, tag}; l[102] = 1; do { __atomic_fetch_or(&g_wp_mu, 0x40000000u, __ATOMIC_SEQ_CST); l[0] = __atomic_load_n(&g_wp_mu, __ATOMIC_SEQ_CST) & ~0x40000000u; l[1] = (uint64_t)&g_wp_mu; l[2] = tag; svc_thread(0x1A, l); } while ((__atomic_load_n(&g_wp_mu, __ATOMIC_SEQ_CST) & ~0x40000000u) != tag); }
+    uint64_t r[104] = {(uint64_t)&g_wp_mu, (uint64_t)(second ? &g_wp_key2 : &g_wp_key), tag, (uint64_t)-1}; r[102] = 1; svc_thread(0x1C, r);
+    uint32_t own = tag; if (!__atomic_compare_exchange_n(&g_wp_mu, &own, 0, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) { uint64_t u[104] = {(uint64_t)&g_wp_mu}; u[102] = 1; svc_thread(0x1B, u); }
+    atomic_fetch_add(&g_wp_ret, 1); uint64_t e[104] = {0}; e[102] = 1; svc_thread(0x0A, e);
+}
+static void wp_addr_waiter(uint64_t a) { (void)a; uint64_t r[104] = {(uint64_t)&g_wp_addr, 2, 0, (uint64_t)-1}; r[102] = 1; svc_thread(0x34, r); atomic_fetch_add(&g_wp_ret, 1); uint64_t e[104] = {0}; e[102] = 1; svc_thread(0x0A, e); }
+static void wp_sig(uint64_t how) {   // 1 一次叫醒一个；2 同一线程连发两个键；3 一次叫醒全部（条件键）；4 一次叫醒全部（地址）
+    if (how == 4) { uint64_t r[104] = {(uint64_t)&g_wp_addr, 0, 0, 0}; r[102] = 1; svc_thread(0x35, r); }
+    else { uint64_t r[104] = {(uint64_t)&g_wp_key, how == 3 ? 0 : 1}; r[102] = 1; svc_thread(0x1D, r); if (how == 2) { uint64_t q[104] = {(uint64_t)&g_wp_key2, 1}; q[102] = 1; svc_thread(0x1D, q); } }
+    uint64_t e[104] = {0}; e[102] = 1; svc_thread(0x0A, e);
+}
+static int wp_until(int (*f)(void), int want, int ms) { for (int i = 0; i < ms && f() != want; i++) usleep(1000); return f(); }
+static int wp_ret(void) { return atomic_load(&g_wp_ret); }
+static uint32_t wp_start(int how, int n, uint32_t *ws, int hooked) {
+    extern void (*s2a_test_wake_pending)(void); g_wp_addr = g_wp_mu = g_wp_key = g_wp_key2 = 0; atomic_store(&g_wp_in, 0); atomic_store(&g_wp_go, 0); atomic_store(&g_wp_ret, 0);
+    for (int i = 0; i < n; i++) { ws[i] = wl_spawn(how == 4 ? wp_addr_waiter : wp_cv_waiter, how == 2 ? (uint64_t)i : 0, i % 3); for (int k = 0; k < 50000 && !s2a_test_blocked(ws[i]); k++) usleep(100); CHECK(s2a_test_blocked(ws[i]), "插队：第 %d 个等待方没进等待", i); }
+    s2a_test_wake_pending = hooked ? wp_hook : NULL; uint32_t h = wl_spawn(wp_sig, (uint64_t)how, 0);
+    if (hooked) CHECK(wait_flag(&g_wp_in, WAIT_LONG), "插队：发信号方没停在那一小段里");
+    return h;
+}
+static void wp_cases(void) {
+    extern void (*s2a_test_wake_pending)(void); uint32_t w[8], h; int b;
+    g_case = "插队 暂停"; h = wp_start(1, 1, w, 1); b = s2a_test_host_wakes();
+    { uint64_t pr[31] = {h, 1}; svc_thread(0x32, pr); } atomic_store(&g_wp_go, 1); int ok = wp_until(wp_ret, 1, 10000), pk = 0; for (int i = 0; i < 5000 && !(pk = s2a_test_parked(h)); i++) usleep(1000);
+    CHECK(ok == 1 && pk && s2a_test_host_wakes() == b + 1, "插队 暂停：发信号方停着（1）时对方照样醒 期望 1 → 停住 %d、醒 %d、宿主唤醒 %d 次", pk, ok, s2a_test_host_wakes() - b);
+    { uint64_t ur[31] = {h, 0}; svc_thread(0x32, ur); }
+    g_case = "插队 冻结"; h = wp_start(1, 1, w, 1); b = s2a_test_host_wakes(); s2a_guest_freeze(1); atomic_store(&g_wp_go, 1);
+    for (int i = 0; i < 5000 && s2a_test_host_wakes() == b; i++) usleep(1000);
+    int fw = s2a_test_host_wakes() - b, fr = wp_ret(), fe = s2a_test_exited(h); s2a_guest_freeze(0); ok = wp_until(wp_ret, 1, 10000);
+    CHECK(fw == 1 && !fr && !fe && ok == 1, "插队 冻结：冻着时唤醒已发出 期望 1 → %d（两边都还没回到游戏 期望 0 0 → %d %d）；放开后对方回到游戏 期望 1 → %d", fw, fr, fe, ok);
+#ifdef T_FZ
+    g_case = "插队 存快照"; h = wp_start(1, 1, w, 1); b = s2a_test_host_wakes(); atomic_store(&g_fz_rc, 99); pthread_t fz; pthread_create(&fz, NULL, fz_freezer, NULL);
+    usleep(50000); int early = atomic_load(&g_fz_rc); atomic_store(&g_wp_go, 1);   // 唤醒还没发：不许判齐
+    for (int i = 0; i < 40000 && atomic_load(&g_fz_rc) == 99; i++) { uint64_t m[104] = {0}; m[102] = 1; svc_thread(0x25, m); usleep(1000); }   // 主线程也是游戏线程：进门好停在安全点
+    pthread_join(fz, NULL); ok = wp_until(wp_ret, 1, 10000); int src = atomic_load(&g_fz_rc);
+    CHECK(early == 99 && src >= 0 && ok == 1 && s2a_test_host_wakes() == b + 1, "插队 存快照：唤醒没发时不判齐 期望 99 → %d；冻结成功 期望 ≥0 → %d；解冻后对方醒 期望 1 → %d；宿主唤醒 期望 1 → %d", early, src, ok, s2a_test_host_wakes() - b);
+#endif
+    g_case = "插队 连发两次"; h = wp_start(2, 2, w, 0); ok = wp_until(wp_ret, 2, 10000); CHECK(ok == 2, "插队 连发两次：醒来 期望 2 → %d", ok);
+    g_case = "插队 一次叫醒多个"; h = wp_start(3, 7, w, 0); ok = wp_until(wp_ret, 7, 10000); CHECK(ok == 7 && !g_wp_mu, "插队 条件键一次叫醒 7 个：醒来 期望 7 → %d，锁字 期望 0 → %#x", ok, g_wp_mu);
+    h = wp_start(4, 7, w, 1); b = s2a_test_host_wakes(); atomic_store(&g_wp_go, 1); ok = wp_until(wp_ret, 7, 10000); CHECK(ok == 7 && s2a_test_host_wakes() - b == 4, "插队 地址一次叫醒 7 个：醒来 期望 7 → %d，其中攒着发的 期望 %d → %d", ok, 4, s2a_test_host_wakes() - b);
+    s2a_test_wake_pending = NULL;
+    g_case = "插队 来回一万次"; { extern void wp_pingpong(int *, int *); int x = 0, y = 0; wp_pingpong(&x, &y); CHECK(x == 10000 && y == 10000, "插队 两条线程用条件键来回一万次：期望 10000 10000 → %d %d", x, y); }
+    // 收局放最后：标志置上以后这个进程里的游戏线程都会退出
+    g_case = "插队 收局"; h = wp_start(1, 1, w, 1); b = s2a_test_host_wakes(); s2a_test_stop_flag(); atomic_store(&g_wp_go, 1);
+    for (int i = 0; i < 10000 && !(s2a_test_exited(h) && s2a_test_exited(w[0])); i++) usleep(1000);
+    CHECK(s2a_test_exited(h) && s2a_test_exited(w[0]) && s2a_test_host_wakes() == b + 1, "插队 收局：两边都退出 期望 1 1 → %d %d；唤醒发出 期望 1 → %d", s2a_test_exited(h), s2a_test_exited(w[0]), s2a_test_host_wakes() - b);
+}
 static int wl_case(void) {   // 子进程里跑，按产品缺省（S2A_CORES 关）：虚拟核开着时出口等核会按设计先发，量不出先后；返回失败数
     bad = 0; s2a_thread_main_init(); setenv("S2A_CORES", "0", 1);
     {   // 唤醒放最后 ①：先回到游戏、再叫醒；负对照 = 旧做法
@@ -1092,6 +1156,7 @@ static int wl_case(void) {   // 子进程里跑，按产品缺省（S2A_CORES �
         CHECK(pr[0] == 0 && ok && s2a_test_parked(sh), "唤醒放最后 ③：暂停 rc 0、对方醒来 1、发信号方停住 1 → 实 %#llx、%d、%d", (unsigned long long)pr[0], ok, s2a_test_parked(sh));
         s2a_test_svc_leave = NULL; uint64_t ur[31] = {sh, 0}; svc_thread(0x32, ur); s2a_core_leave();
     }
+    wp_cases();
     return bad; }
 int main(void) {
     setenv("S2A_SCHED_DIAG", "1", 1);   // 调度计数 / 宿主侧持核长跑的用例（⑮ 等）要它：玩家局缺省关（#1842），本单测显式开；缺省关的行为由 ㉜ 单独测

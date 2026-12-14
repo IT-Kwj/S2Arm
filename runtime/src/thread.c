@@ -647,7 +647,16 @@ static uint64_t wt_cpu_ns(void) { struct timespec ts; return clock_gettime(CLOCK
 static _Atomic uint64_t g_wt_b[2][7], g_wt_n[2], g_wt_st[4], g_wt_st_ms[4];   // [0] 被唤醒方 [1] 唤醒方；停顿 [0] 被停住 [1] 在算 [2] 宿主阻塞段（DM_BLOCK，直连等待）[3] 回客体等虚拟核（次数、累计 ms）
 static __thread uint64_t t_wt_blk_ns, t_wt_blk_t0, t_wt_core_ns, t_wt_blk_snap, t_wt_core_snap;   // 本线程 DM_BLOCK 段与惰性取核等待的累计墙钟；snap = 上次回游戏时的值
 static void wt_bucket(int k, uint64_t ns) { int b = ns < 1000 ? 0 : ns < 10000 ? 1 : ns < 100000 ? 2 : ns < 1000000 ? 3 : ns < 10000000 ? 4 : ns < 100000000 ? 5 : 6; atomic_fetch_add(&g_wt_b[k][b], 1); atomic_fetch_add(&g_wt_n[k], 1); }
+#ifdef S2A_UNIT_TEST
+static _Atomic int g_t_hostwakes; int s2a_test_host_wakes(void) { return atomic_load(&g_t_hostwakes); }
+void (*s2a_test_wake_pending)(void);   // 状态改完、宿主唤醒还没发的那一小段
+void s2a_test_stop_flag(void) { extern int (*s2a_test_boundary(void))(void); g_stop_boundary = s2a_test_boundary(); atomic_store(&g_session_stop, 1); }
+int s2a_test_exited(uint32_t h);
+#endif
 static void wake_host(thr_t *t, int kq) {
+#ifdef S2A_UNIT_TEST
+    atomic_fetch_add(&g_t_hostwakes, 1);
+#endif
     pthread_cond_signal(&t->cv);
 #if defined(__APPLE__)
     if (kq >= 0) { struct kevent64_s ev; EV_SET64(&ev, 2, EVFILT_USER, 0, NOTE_TRIGGER, 0, 0, 0, 0); kevent64(kq, &ev, 1, NULL, 0, 0, NULL); }
@@ -1175,6 +1184,7 @@ static void wg_leave_self(void);   // 帧间隔工作组：线程退出前离开
 extern void s2a_capacity_leave(int) __attribute__((weak));
 #endif
 static void thread_exit(thr_t *t) {
+    wake_flush(t);   // 收局：在系统调用出口直接退出，攒着的唤醒先发掉
 #if (defined(__ANDROID__) || defined(__OHOS__))
     if (t->is_main && s2a_capacity_leave) s2a_capacity_leave(0);
 #endif
@@ -2227,11 +2237,10 @@ static void svc_enter(thr_t *t, uint64_t *regs, int num) {
 //   atomic_exchange 取走请求再显式放核：core_acquire 只看「已持有核且掩码含它」就直接返回、不会重新排队，
 //   所以必须先放，这一次 acquire 才会按优先级重新竞争——更高优先级的等核者在这之间上核（thread.c 116 行注释描述的就是这里）。
 static void svc_exit(thr_t *t) {
-    if (t->wl_n && atomic_load(&g_session_stop)) wake_flush(t);
     s2a_thread_stop_point();
     if (atomic_load(&t->pause) || atomic_load(&g_frz)) { wake_flush(t); t->park_at = 2; pause_park(t); }
     if (atomic_load(&g_t_preempt_consume) && atomic_exchange(&t->preempt_req, 0)) { wake_flush(t); core_release(t); }
-    if (t->wl_n && core_part(t) && !core_fast(t)) wake_flush(t);   // 取核可能要等
+    if (t->wl_n && core_part(t)) wake_flush(t);   // 虚拟核开着：取核可能要等（判完「不用等」之后核也可能被收走）
     core_acquire(t);
     s2a_thread_stop_point();
 #ifdef S2A_UNIT_TEST
@@ -3463,6 +3472,9 @@ int svc_thread(int num, uint64_t *regs) {
     me->wl_on = wl_enabled() && (num == 0x1B || num == 0x1D || num == 0x35);   // 只发信号、自己不等的三种
     int r = svc_thread_impl(me, num, regs);
     me->wl_on = 0;
+#ifdef S2A_UNIT_TEST
+    if (me->wl_n && s2a_test_wake_pending) s2a_test_wake_pending();
+#endif
     if (sv_addr || num == 0x1D || num == 0x17) { me->sv_ring[sv_k].ret = (uint32_t)regs[0]; me->sv_ring[sv_k].post = sv_addr ? __atomic_load_n(sv_addr, __ATOMIC_RELAXED) : 0; me->sv_n++; }
     if (diag) g_wd_source_svc = source_svc;
     if (wait_trace) {
@@ -4131,6 +4143,7 @@ void *s2a_thread_tlr(void) { thr_t *t = thread_current_or_null(); return t ? t->
 #ifdef S2A_UNIT_TEST
 // t_thread ⑨：线程此刻持有的虚拟核（-1 = 未持有；句柄无效 -2）
 int s2a_test_blocked(uint32_t h) { glock(); thr_t *t = h_obj(h, S2A_OBJ_THREAD); int b = t && t->wkind; pthread_mutex_unlock(&G); return b; }   // 该线程此刻在等待队列里（已阻塞）
+int s2a_test_exited(uint32_t h) { glock(); thr_t *t = h_obj(h, S2A_OBJ_THREAD); int b = !t || t->exited; pthread_mutex_unlock(&G); return b; }
 int s2a_test_held_core(uint32_t h) { glock(); thr_t *t = h_obj(h, S2A_OBJ_THREAD); int c = t ? t->held_core - 1 : -2; pthread_mutex_unlock(&G); return c; }
 int s2a_test_parked(uint32_t h) { glock(); thr_t *t = h_obj(h, S2A_OBJ_THREAD); int v = t && atomic_load(&t->pause) && atomic_load(&t->paused_ack) && !t->pwait; pthread_mutex_unlock(&G); return v; }   // 目标自己停进了 pause_park（ack 不是暂停方代发的）
 // t_thread ㉗：把本线程置成「正在系统调用里」并取核 —— 模拟 svc 处理中卡住、回不到 svc_exit 的现场（宿主区合法持核形态之一）
