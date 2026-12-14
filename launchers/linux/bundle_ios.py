@@ -184,6 +184,10 @@ def main(argv=None) -> int:
     copy_tree(args.prepare.resolve(), engine / "Binaries/Prepare")
     if args.tzdata:
         copy_tree(args.tzdata.resolve(), engine / "Binaries/Prepare/Tzdata/output")
+    # 开发者证书签名工具（同 Mac / Windows：官方发布件，版本 / SHA-256 钉在 pack/jobs/devcert.py，不符拒打；#3161）
+    sys.path.insert(0, str(ROOT / "pack/jobs"))
+    import devcert
+    say(f"[bundle] rcodesign ← {devcert.fetch_rcodesign(engine / 'Binaries/Prepare/rcodesign', 'linux')}")
 
     say("[bundle] Runtime / Shell / Fonts")
     copy_tree(args.runtime.resolve(), target / "Runtime")
@@ -285,10 +289,19 @@ def main(argv=None) -> int:
                       'export PATH="$HERE/Runtime/tools:$PATH"\nexec "$HERE/S2Arm" "$@"\n', encoding="utf-8")
     apprun.chmod(0o755)
 
+    check_rcodesign(target)
     if args.appimage:
         _appimage(target, args.appimage, args.appimage_runtime)
     say(f"[bundle] 🟢 {target}")
     return 0
+
+
+def check_rcodesign(target: Path) -> None:
+    """封包前核签名工具在不在包里：缺了玩家导不了开发者证书，0.8.0 / 0.8.1 就这样漏了两版没人发现（#3161）"""
+    d = target / "Engine/Binaries/Prepare/rcodesign"
+    exe, lic = d / "rcodesign", d / "LICENSE-apple-codesign-MPL-2.0.txt"
+    if not exe.is_file() or not os.access(exe, os.X_OK) or not lic.is_file():
+        raise SystemExit(f"【红】包里缺签名工具 rcodesign 或它的许可（{d}）：玩家导入不了开发者证书，拒打")
 
 
 def _appimage(target: Path, output: Path, runtime: Path | None = None) -> None:
