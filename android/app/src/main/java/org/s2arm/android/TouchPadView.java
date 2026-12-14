@@ -27,6 +27,7 @@ final class TouchPadView extends View {
     private final Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
     private int lastButtons;
+    private int lastRawButtons;
     private final long[] viewport = new long[8];
     private final GameTouch gameTouch = new GameTouch(this::publishGameTouch);
     private boolean controlsVisible = true;
@@ -50,6 +51,9 @@ final class TouchPadView extends View {
     private final android.graphics.Rect iconSrc = new android.graphics.Rect();
     private final android.graphics.RectF iconDst = new android.graphics.RectF();
     static final long HUD_POLL_MS = 140;
+    static final long HUD_BURST_POLL_MS = 25;
+    private static final long HUD_BURST_WINDOW_NS = 600_000_000L;
+    private long hudBurstUntilNs;
     private final Runnable hudPoll = this::pollHud;
     private final Runnable padTick = this::padTick;
 
@@ -100,6 +104,7 @@ final class TouchPadView extends View {
      */
     void setBehavior(TouchBehavior next) {
         stopHud();
+        lastRawButtons = 0;
         behavior = next;
         pages = next != null && !next.pages.isEmpty() ? new TouchBehavior.PageState(next) : null;
         pad.setBehavior(next);
@@ -164,6 +169,7 @@ final class TouchPadView extends View {
 
     private void stopHud() {
         removeCallbacks(hudPoll);
+        hudBurstUntilNs = 0;
         if (!hudOn) return;
         hudOn = false; hudSet = -1;
         NativeBridge.configureHudCapture(false, null, 0, 0, 0);
@@ -193,7 +199,22 @@ final class TouchPadView extends View {
             hudStrip.rewind();
             invalidate();
         }
-        postDelayed(hudPoll, HUD_POLL_MS);
+        long delay = HUD_POLL_MS;
+        if (hudBurstUntilNs != 0) {
+            if (System.nanoTime() - hudBurstUntilNs < 0) delay = HUD_BURST_POLL_MS;
+            else hudBurstUntilNs = 0;
+        }
+        postDelayed(hudPoll, delay);
+    }
+
+    /** Short burst of faster HUD read-backs after a page-trigger key release so menu exit snaps back quickly. */
+    private void armHudBurst() {
+        long until = System.nanoTime() + HUD_BURST_WINDOW_NS;
+        hudBurstUntilNs = until == 0 ? 1 : until;
+        if (hudOn) {
+            removeCallbacks(hudPoll);
+            postDelayed(hudPoll, HUD_BURST_POLL_MS);
+        }
     }
 
     /** Minimum press holds and stick pulses end on a timer, not on a touch event: republish when they do. */
@@ -380,6 +401,13 @@ final class TouchPadView extends View {
                 return true;
         }
         gameTouch.publish(e.getEventTime() * 1_000_000L);
+        int rawNow = pad.rawButtons();
+        int rawReleased = lastRawButtons & ~rawNow;
+        lastRawButtons = rawNow;
+        if (rawReleased != 0 && pages != null && behavior != null && behavior.autoPage != null && pages.auto()) {
+            if (pages.onKeysReleased(rawReleased)) showPage("key");
+            if ((rawReleased & (behavior.autoPage.leaveKeyMask | behavior.autoPage.enterKeyMask)) != 0) armHudBurst();
+        }
         int pressed = pad.buttons() & ~lastButtons;
         if (pressed != 0) performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
         lastButtons = pad.buttons();
@@ -442,6 +470,7 @@ final class TouchPadView extends View {
         pad.cancel();
         gameTouch.cancel();
         lastButtons = 0;
+        lastRawButtons = 0;
         listener.onTouchPad(false);
         invalidate();
     }
