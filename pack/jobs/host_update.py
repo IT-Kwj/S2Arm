@@ -26,6 +26,8 @@ import layout
 import xlate_affected   # 翻译器修复的受影响键清单（原因 xlateFix）
 from core import Failure, contained, digest, read, make_dirs
 
+WINDOWS = os.name == "nt"
+
 def _host_abi():
     """宿主读产物的约定号：从 runtime/include/s2a_host_abi.h 机械读（与宿主编进去的是同一个数，不两处各写一份）"""
     # 作业层在引擎树 pack/jobs 里（源码树、两端发版的引擎快照同一布局）：头文件在往上两级的 runtime/include
@@ -247,6 +249,8 @@ def ios_extract_lost(c, gid, built):
     """这款的着色器库是不是缺了一路抽取：直连抽取有、S2Arm 抽取 0 支（随包 shaders/direct/direct_lib.json 的 merge 计数）。正常时 S2Arm 抽取覆盖面更大，
     是 0 就是那一路整步作废。12-13：0.8.0–0.8.2 在 Windows 上出的包都这样（抽取收尾删不掉还开着的文件），一款 115 支只剩 3 支，链号、代数都没变。
     built = 出包时的启动器版本（builtBy）：别的版本出的不读资源包里的文件（判更新要秒判）"""
+    if not WINDOWS:   # 只有 Windows 出的包会这样丢，包就留在出它的那台电脑上；别的系统上 S2Arm 抽取本来就是 0 支的款是正常包，不叫玩家白白重出
+        return False
     got = _vtuple((built or {}).get("version"))
     if not got or not EXTRACT_LOST[0] <= got <= EXTRACT_LOST[1]:
         return False
