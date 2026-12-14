@@ -86,6 +86,7 @@ void s2a_thread_stop_point(void);
 typedef struct { uint32_t handle; uint64_t id, nsvc; } peer_wait_t;
 
 struct snap_mach_ctx { uint64_t regs[34]; uint8_t neon[32 * 16]; uint32_t fpsr, fpcr; };   // 即时存档：Mach 挂住的线程现场（x0–x28、fp、lr、sp、pc、cpsr；向量寄存器；浮点状态）
+enum { WL_MAX = 4 }; enum { WL_DEAD = 1u << 31 };
 typedef struct thr {
     uint32_t handle; uint64_t id;
     uint64_t entry, arg, stack_top; int prio, core; uint64_t mask;
@@ -100,6 +101,8 @@ typedef struct thr {
 #if defined(__APPLE__)
     mach_port_t mport;
     int kqw, kqfd; // Apple timed waits use this thread-owned kqueue.
+    // 发信号攒到返回游戏前才叫醒（wake_flush）：wl_on = 这次系统调用可以攒，wl = 攒着的；sigs = 还有几次唤醒没发到本线程（最高位 = 已经有人想释放）
+    struct { struct thr *t; int kq; } wl[WL_MAX]; int wl_n, wl_on; _Atomic uint32_t sigs;
     // 即时存档：冻结时停在游戏原代码里（忙等，不进门）的线程被 Mach 挂住，记下完整寄存器现场（恢复时装回、从原指令接着跑）
     int snap_run; struct snap_mach_ctx *snap_mc;   // 即时存档：Mach 挂住时的现场（用时才分配；开关关着恒空）
     // 停稳 ack（同安卓同名字段，审计 P1-49）：持 G 写。目标自己进 pause_park 时置；pwait = 暂停方代置（目标在系统调用里 / Mach 挂在游戏代码里），恢复方收回
@@ -644,13 +647,38 @@ static uint64_t wt_cpu_ns(void) { struct timespec ts; return clock_gettime(CLOCK
 static _Atomic uint64_t g_wt_b[2][7], g_wt_n[2], g_wt_st[4], g_wt_st_ms[4];   // [0] 被唤醒方 [1] 唤醒方；停顿 [0] 被停住 [1] 在算 [2] 宿主阻塞段（DM_BLOCK，直连等待）[3] 回客体等虚拟核（次数、累计 ms）
 static __thread uint64_t t_wt_blk_ns, t_wt_blk_t0, t_wt_core_ns, t_wt_blk_snap, t_wt_core_snap;   // 本线程 DM_BLOCK 段与惰性取核等待的累计墙钟；snap = 上次回游戏时的值
 static void wt_bucket(int k, uint64_t ns) { int b = ns < 1000 ? 0 : ns < 10000 ? 1 : ns < 100000 ? 2 : ns < 1000000 ? 3 : ns < 10000000 ? 4 : ns < 100000000 ? 5 : 6; atomic_fetch_add(&g_wt_b[k][b], 1); atomic_fetch_add(&g_wt_n[k], 1); }
+static void wake_host(thr_t *t, int kq) {
+    pthread_cond_signal(&t->cv);
+#if defined(__APPLE__)
+    if (kq >= 0) { struct kevent64_s ev; EV_SET64(&ev, 2, EVFILT_USER, 0, NOTE_TRIGGER, 0, 0, 0, 0); kevent64(kq, &ev, 1, NULL, 0, 0, NULL); }
+#else
+    (void)kq;
+#endif
+}
+static void thr_free(thr_t *t);
+// 发掉攒着的宿主唤醒。不持 G 调。返回游戏前最后一步；本线程接下来要停住（暂停 / 冻结 / 让核 / 等核 / 收局）就在停之前发。
+//   对方可能已经按超时自己走掉并退出：sigs 不归零 thr_free 不放，由这里放
+static void wake_flush(thr_t *me) {
+    int n = me->wl_n; me->wl_n = 0;
+    for (int i = 0; i < n; i++) {
+        thr_t *t = me->wl[i].t; wake_host(t, me->wl[i].kq);
+        if (atomic_fetch_sub(&t->sigs, 1) != (WL_DEAD | 1u)) continue;
+        glock(); for (thr_t *o = g_all; o; o = o->all) if (o == t) { if (t->exited && t->closed) thr_free(t); break; } pthread_mutex_unlock(&G);
+    }
+}
 static void wake(thr_t *t, int64_t res) {
     wait_diag_wake_locked(t, res);
     if (wt_on()) { thr_t *w = thread_current_or_null(); uint64_t n = thread_clock(); t->tr_wake_t = n; t->tr_waker = w ? w->id : 0; if (w && w != t) w->tr_lastwake_t = n; }
-    wait_unlink(t); t->wkind = 0; t->woke = 1; t->wres = res; t->wake_t = thread_clock(); pthread_cond_signal(&t->cv);
+    wait_unlink(t); t->wkind = 0; t->woke = 1; t->wres = res; t->wake_t = thread_clock();
+    int kq = -1;
 #if defined(__APPLE__)
-    if (t->kqw) { struct kevent64_s ev; EV_SET64(&ev, 2, EVFILT_USER, 0, NOTE_TRIGGER, 0, 0, 0, 0); kevent64(t->kqfd, &ev, 1, NULL, 0, 0, NULL); }   // 带超时的等待挂在 kqueue 上（按时醒）
+    if (t->kqw) kq = t->kqfd;   // 带超时的等待挂在 kqueue 上（按时醒）
 #endif
+    // 状态当场改完，宿主唤醒攒到返回游戏前才发：持 G 就发的话，对方醒来跑完一小段、把回信发出来时，本线程还没从这次系统调用出来，
+    //   随后才去等，回信已经过去（01006BB00C6F0000 加载卡死：任务线程不带条件地等主线程回信）。真机上发信号的一方几微秒就回到游戏
+    thr_t *self = thread_current_or_null();
+    if (self && self != t && self->wl_on && self->wl_n < WL_MAX) { atomic_fetch_add(&t->sigs, 1); self->wl[self->wl_n].t = t; self->wl[self->wl_n++].kq = kq; }
+    else wake_host(t, kq);
     // 同核高优先级唤醒让先（Horizon：被唤醒的线程掩码只含本核、优先级更高 → 立即抢占唤醒方，直到它再阻塞；Metroid Dread 播放器靠它保序，
     //   见 docs/研究/虚拟核与轻量调度语义.md §1）。只记下来，唤醒方在系统调用返回游戏前等（peer_yield），持 G 时不等
     thr_t *me = thread_current_or_null();
@@ -1128,6 +1156,7 @@ void (*s2a_test_pause_suspended)(void *t);   // 苹果暂停方 Mach 挂住目�
 #endif
 static void thr_free(thr_t *t) {   // 持 G。被系统调用钉着（pins）就不放：最后一个减钉的放（审计 #859 F-apple-pause-nopin：苹果原先不看钉）
     if (t->pins) return;
+    if (atomic_fetch_or(&t->sigs, WL_DEAD) & ~WL_DEAD) return;   // 还有唤醒攒着没发到它：发完的那一方来放（wake_flush）
 #ifdef S2A_UNIT_TEST
     if (s2a_test_thr_freed) s2a_test_thr_freed(t);
 #endif
@@ -2198,14 +2227,17 @@ static void svc_enter(thr_t *t, uint64_t *regs, int num) {
 //   atomic_exchange 取走请求再显式放核：core_acquire 只看「已持有核且掩码含它」就直接返回、不会重新排队，
 //   所以必须先放，这一次 acquire 才会按优先级重新竞争——更高优先级的等核者在这之间上核（thread.c 116 行注释描述的就是这里）。
 static void svc_exit(thr_t *t) {
+    if (t->wl_n && atomic_load(&g_session_stop)) wake_flush(t);
     s2a_thread_stop_point();
-    if (atomic_load(&t->pause) || atomic_load(&g_frz)) { t->park_at = 2; pause_park(t); }
-    if (atomic_load(&g_t_preempt_consume) && atomic_exchange(&t->preempt_req, 0)) core_release(t);
+    if (atomic_load(&t->pause) || atomic_load(&g_frz)) { wake_flush(t); t->park_at = 2; pause_park(t); }
+    if (atomic_load(&g_t_preempt_consume) && atomic_exchange(&t->preempt_req, 0)) { wake_flush(t); core_release(t); }
+    if (t->wl_n && core_part(t) && !core_fast(t)) wake_flush(t);   // 取核可能要等
     core_acquire(t);
     s2a_thread_stop_point();
 #ifdef S2A_UNIT_TEST
     if (s2a_test_svc_leave) s2a_test_svc_leave(t);
 #endif
+    if (t->wl_n) wake_flush(t);
     atomic_store(&t->in_svc, 0);
 #if defined(__APPLE__)
     svc_leave_check(t);
@@ -3391,6 +3423,12 @@ static void peer_yield(thr_t *me) {
         struct timespec ts = {0, 50000}; nanosleep(&ts, NULL);
     }
 }
+#ifdef S2A_UNIT_TEST
+static _Atomic int g_t_wl = 1; void s2a_test_wake_last(int on) { atomic_store(&g_t_wl, on != 0); }   // 0 = 改之前的做法（持 G 当场发），负对照用
+static int wl_enabled(void) { return atomic_load(&g_t_wl); }
+#else
+static int wl_enabled(void) { return !s2a_det_mode(); }   // 确定性档由调度器定先后
+#endif
 int svc_thread(int num, uint64_t *regs) {
 #if defined(__APPLE__)
     if (__builtin_expect(g_wg_state > 0 && g_wg_mode == 3 && !t_wg_joined, 0)) { thr_t *w = thread_current_or_null(); if (w) { char nm[48]; snprintf(nm, sizeof nm, "游戏线程 %llu（优先级 %d）", (unsigned long long)w->id, w->prio); wg_join_self(nm); } }
@@ -3422,14 +3460,16 @@ int svc_thread(int num, uint64_t *regs) {
         for (int i = 0; i < 4; i++) me->sv_ring[sv_k].a[i] = regs[i];
         me->sv_ring[sv_k].pre = sv_addr ? __atomic_load_n(sv_addr, __ATOMIC_RELAXED) : 0;
     }
+    me->wl_on = wl_enabled() && (num == 0x1B || num == 0x1D || num == 0x35);   // 只发信号、自己不等的三种
     int r = svc_thread_impl(me, num, regs);
+    me->wl_on = 0;
     if (sv_addr || num == 0x1D || num == 0x17) { me->sv_ring[sv_k].ret = (uint32_t)regs[0]; me->sv_ring[sv_k].post = sv_addr ? __atomic_load_n(sv_addr, __ATOMIC_RELAXED) : 0; me->sv_n++; }
     if (diag) g_wd_source_svc = source_svc;
     if (wait_trace) {
         glock(); wait_diag_end_locked(me, regs); pthread_mutex_unlock(&G);
         wait_diag_flush(1);
     }
-    if (me->peer.handle) peer_yield(me);
+    if (me->peer.handle) { wake_flush(me); peer_yield(me); }
     svc_exit(me);
     if (me->wake_t && (num == 0x1A || num == 0x1C)) lockwake_note(num == 0x1C, thread_clock() - me->wake_t);   // 诊断：唤醒 → 回到游戏的交接延迟
     return r;

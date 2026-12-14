@@ -366,6 +366,47 @@ static void pz_leave_hook(void *t) {   // ②：只对目标线程、只一次�
     if (s2a_thread_current() != atomic_load(&g_pz_h) || atomic_load(&g_pz_in)) return;
     atomic_store(&g_pz_in, 1); while (!atomic_load(&g_pz_go)) usleep(100);
 }
+// ---- 发信号：宿主唤醒放在返回游戏前最后一步（01006BB00C6F0000 加载卡死）----
+//   出口钩子在「快回到游戏、还没发唤醒」那一刻停住发信号的一方：期望对方此时还没从等待里出来；旧做法（持 G 当场发）对方早就出来了
+static uint32_t g_wl_mu, g_wl_key; static _Atomic int g_wl_w_ret, g_wl_seen, g_wl_in, g_wl_go, g_wl_closed, g_wl_freed; static _Atomic uint32_t g_wl_h, g_wl_wh; static int g_wl_mode;
+void s2a_test_wake_last(int on);
+static void wl_freed_cb(void *t) { (void)t; atomic_fetch_add(&g_wl_freed, 1); }
+static void wl_waiter(uint64_t tmo) {   // 拿着锁进等待；回来即置标志、退出
+    uint64_t me[31] = {0}; svc_thread(0x25, me); uint32_t tag = atomic_load(&g_wl_wh); while (!tag) { usleep(100); tag = atomic_load(&g_wl_wh); }
+    __atomic_store_n(&g_wl_mu, tag, __ATOMIC_SEQ_CST);
+    uint64_t r[31] = {(uint64_t)&g_wl_mu, (uint64_t)&g_wl_key, tag, tmo}; svc_thread(0x1C, r);
+    atomic_store(&g_wl_w_ret, r[0] == 0 ? 1 : 2); uint64_t e[31] = {0}; svc_thread(0x0A, e);
+}
+static void wl_closer(uint64_t arg) {   // 等对方按定时器自己醒来、退出，再关它的句柄（最后一处引用）
+    (void)arg; while (!atomic_load(&g_wl_in)) usleep(100);
+    while (!atomic_load(&g_wl_w_ret)) usleep(100);
+    uint32_t h = atomic_load(&g_wl_wh); uint64_t j[31] = {0, (uint64_t)&h, 1, (uint64_t)-1}; svc_thread(0x18, j);
+    uint64_t c[31] = {h}; svc_thread(0x16, c); atomic_store(&g_wl_closed, 1); uint64_t e[31] = {0}; svc_thread(0x0A, e);
+}
+static void wl_leave_hook(void *t) {
+    (void)t; if (s2a_thread_current() != atomic_load(&g_wl_h) || atomic_exchange(&g_wl_in, 1)) return;
+    if (g_wl_mode == 0) usleep(50000);
+    else if (g_wl_mode == 1) { for (int i = 0; i < 100000 && !atomic_load(&g_wl_closed); i++) usleep(100); }
+    else while (!atomic_load(&g_wl_go)) usleep(100);
+    atomic_store(&g_wl_seen, g_wl_mode == 1 ? atomic_load(&g_wl_freed) : atomic_load(&g_wl_w_ret));
+}
+static void wl_signaler(uint64_t arg) {
+    (void)arg; while (!atomic_load(&g_wl_h)) usleep(100);
+    uint64_t r[31] = {(uint64_t)&g_wl_key, 1}; svc_thread(0x1D, r); uint64_t e[31] = {0}; svc_thread(0x0A, e);
+}
+static uint32_t wl_spawn(void (*f)(uint64_t), uint64_t arg, int core) {
+    uint64_t r[31] = {0, (uint64_t)f, arg, 0, 44, (uint64_t)core}; svc_thread(0x08, r); uint32_t h = (uint32_t)r[1]; uint64_t s[31] = {h}; svc_thread(0x09, s); return h;
+}
+static void wl_run(int mode, int64_t tmo, uint32_t *sig_h) {
+    extern void (*s2a_test_svc_leave)(void *); void s2a_core_leave(void);
+    g_wl_mode = mode; g_wl_mu = g_wl_key = 0; atomic_store(&g_wl_w_ret, 0); atomic_store(&g_wl_seen, -1); atomic_store(&g_wl_in, 0); atomic_store(&g_wl_go, 0); atomic_store(&g_wl_closed, 0); atomic_store(&g_wl_freed, 0); atomic_store(&g_wl_h, 0); atomic_store(&g_wl_wh, 0);
+    uint32_t w = wl_spawn(wl_waiter, (uint64_t)tmo, 1); atomic_store(&g_wl_wh, w); s2a_core_leave();
+    for (int i = 0; i < 50000 && !s2a_test_blocked(w); i++) usleep(100);
+    CHECK(s2a_test_blocked(w), "唤醒放最后：等待方 5 秒内没进等待，这一轮不成立");
+    if (mode == 1) wl_spawn(wl_closer, 0, 2);
+    s2a_test_svc_leave = wl_leave_hook;
+    uint32_t h = wl_spawn(wl_signaler, 0, 0); s2a_core_leave(); atomic_store(&g_wl_h, h); if (sig_h) *sig_h = h;
+}
 static void pz_svc_target(uint64_t arg) {
     (void)arg; while (!atomic_load(&g_pz_h)) usleep(100);
     uint64_t r[31] = {0}; svc_thread(0x25, r); atomic_store(&g_pz_after, 1);
@@ -1027,6 +1068,31 @@ static __attribute__((noinline)) void sd_spin(uint64_t arg) {
     uint64_t e[31] = {0}; svc_thread(0x0A, e);
 }
 int s2a_sched_diag_decide(const char *env, int dev); extern int g_sched_diag; void s2a_test_hostcore(uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *);
+static int wl_case(void) {   // 子进程里跑，按产品缺省（S2A_CORES 关）：虚拟核开着时出口等核会按设计先发，量不出先后；返回失败数
+    bad = 0; s2a_thread_main_init(); setenv("S2A_CORES", "0", 1);
+    {   // 唤醒放最后 ①：先回到游戏、再叫醒；负对照 = 旧做法
+        g_case = "唤醒放最后 ①"; extern void (*s2a_test_svc_leave)(void *);
+        for (int on = 1; on >= 0; on--) {
+            s2a_test_wake_last(on); wl_run(0, -1, NULL);
+            for (int i = 0; i < 100000 && atomic_load(&g_wl_seen) < 0; i++) usleep(100);
+            int seen = atomic_load(&g_wl_seen), ok = wait_flag(&g_wl_w_ret, WAIT_LONG);
+            CHECK(seen == !on && ok && atomic_load(&g_wl_w_ret) == 1, "唤醒放最后 ①（%s）：发信号方快出系统调用时，对方已醒来 期望 %d → 实 %d；随后对方醒来且返回 0 期望 1 → 实 %d", on ? "新" : "旧做法，负对照", !on, seen, atomic_load(&g_wl_w_ret));
+        }
+        s2a_test_wake_last(1);
+        // ② 对方按 30 ms 定时器自己先醒、退出、句柄也关了，唤醒还攒着：那一刻释放 0 次，发完后释放 1 次
+        g_case = "唤醒放最后 ②"; extern void (*s2a_test_thr_freed)(void *); s2a_test_thr_freed = wl_freed_cb; wl_run(1, 30000000, NULL);
+        for (int i = 0; i < 200000 && atomic_load(&g_wl_seen) < 0; i++) usleep(100);
+        int closed = atomic_load(&g_wl_closed), during = atomic_load(&g_wl_seen); for (int i = 0; i < 20000 && !atomic_load(&g_wl_freed); i++) usleep(100);
+        CHECK(closed && during == 0 && atomic_load(&g_wl_freed) >= 1, "唤醒放最后 ②：对方已退出且句柄已关 期望 1 → %d；唤醒没发完时释放 期望 0 → %d；发完后释放 期望 ≥1 → %d", closed, during, atomic_load(&g_wl_freed));
+        s2a_test_thr_freed = NULL;
+        // ③ 发信号方在出口被暂停：先把唤醒发掉再停，对方照样醒
+        g_case = "唤醒放最后 ③"; uint32_t sh; wl_run(2, -1, &sh); CHECK(wait_flag(&g_wl_in, WAIT_LONG), "唤醒放最后 ③ 没走到出口");
+        uint64_t pr[31] = {sh, 1}; svc_thread(0x32, pr); void s2a_core_leave(void); s2a_core_leave(); atomic_store(&g_wl_go, 1);
+        int ok = wait_flag(&g_wl_w_ret, WAIT_LONG); for (int i = 0; i < 2000 && !s2a_test_parked(sh); i++) usleep(1000);
+        CHECK(pr[0] == 0 && ok && s2a_test_parked(sh), "唤醒放最后 ③：暂停 rc 0、对方醒来 1、发信号方停住 1 → 实 %#llx、%d、%d", (unsigned long long)pr[0], ok, s2a_test_parked(sh));
+        s2a_test_svc_leave = NULL; uint64_t ur[31] = {sh, 0}; svc_thread(0x32, ur); s2a_core_leave();
+    }
+    return bad; }
 int main(void) {
     setenv("S2A_SCHED_DIAG", "1", 1);   // 调度计数 / 宿主侧持核长跑的用例（⑮ 等）要它：玩家局缺省关（#1842），本单测显式开；缺省关的行为由 ㉜ 单独测
     if (getenv("S2A_TEST_FOREIGN_TSD")) return foreign_tsd_before_init();
@@ -1042,6 +1108,8 @@ int main(void) {
         if (!pid) { g_case = "㉓㉔㉕㉖"; int rc_ = lite_case(mode); fflush(stdout); _exit(rc_ ? 1 : 0); }
         int st = 0; waitpid(pid, &st, 0); CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "㉓㉔㉕ 子进程（模式 %d：4 不设（缺省）/ 3 关+不让先 / 2 全部参与 / 1 按需 / 0 关）失败或异常退出（状态 %#x）", mode, st);
     }
+    { fflush(stdout); pid_t pid = fork(); if (!pid) { signal(SIGALRM, timeout_kill); alarm(TIMEOUT_S); g_case = "唤醒放最后"; int rc_ = wl_case(); fflush(stdout); _exit(rc_ ? 1 : 0); }
+      int st = 0; waitpid(pid, &st, 0); CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "唤醒放最后 子进程失败或异常退出（状态 %#x）", st); }
     // 虚拟核开着跑全部用例（⑦⑧⑨ 只在开时有核锁可测；缺省关时它们空过、判据绿着失效）：S2A_CORES 缺省开前后都要在核锁下成立
     setenv("S2A_CORES", "1", 1);
     setenv("S2A_SAMECORE_DIAG", "1", 1);   // ⑮ 同核并发诊断：开虚拟核时按构造为 0，收走核后必须计到
