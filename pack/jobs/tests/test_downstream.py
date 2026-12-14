@@ -506,7 +506,7 @@ class ExportTest(unittest.TestCase):
         import install as inst
         with tempfile.TemporaryDirectory() as d:
             c = self.ctx(d)
-            with unittest.mock.patch.object(ds, "requested", lambda c, g: scheme()), \
+            with unittest.mock.patch.object(ds, "requested", lambda c, g, plat=None: scheme()), \
                  unittest.mock.patch.object(ds, "export_ios", lambda c, g, s: ("exported", g["id"], s["id"])), \
                  unittest.mock.patch.object(ds, "install_ios", lambda *a: self.fail("导出不该去装机")):
                 self.assertEqual(inst.install(c), ("exported", TITLE, "demo"))
@@ -698,6 +698,24 @@ class HostTest(unittest.TestCase):
         s = scheme(targets=dict(ios=dict(tool="t.py", hosts=["mac", "windows"])))
         self.assertEqual(ds.eligibility(s, game(), host="windows"), (True, ""))
 
+    def test_linux_is_its_own_host(self):
+        # 期望手写：方案 iPhone 只登记 mac / windows、安卓登记了 linux。Linux 上能出的只有安卓；确认页按安卓判；记下的选择只管得了安卓，出 iPhone 照原版并说一句
+        s = scheme(targets=dict(ios=dict(tool="t.py", hosts=["mac", "windows"]), android=dict(tool="a.py", hosts=["mac", "linux"])))
+        c = unittest.mock.Mock(r=dict(scheme=s["id"]))
+        with unittest.mock.patch.object(ds, "match", lambda g, schemes=None, c=None: s):
+            for host, here, ios in (("linux", ["android"], False), ("windows", ["ios"], True), ("mac", ["android", "ios"], True)):
+                with self.subTest(host), unittest.mock.patch.object(ds, "HOST", host):
+                    c.emit.reset_mock()
+                    self.assertEqual(ds.here(s), here)
+                    self.assertEqual(ds.requested(c, game(), "ios") is s, ios)
+                    self.assertEqual(c.emit.call_count, 0 if ios else 1)
+                    self.assertEqual(ds.requested(c, game(), "android") is s, "android" in here)
+                    self.assertIs(ds.requested(c, game()), s)
+        self.assertEqual(ds.eligibility(s, game(), host="linux"), (False, "Demo 目前只能在 Mac / Windows 上出包：用 Mac / Windows 版 S2Arm 才能选它"))
+
+    def test_this_computer_is_recognised(self):
+        self.assertEqual(ds.HOST, {"win32": "windows", "darwin": "mac"}.get(sys.platform, "linux"))
+
     def test_real_registry_opens_windows(self):
         # 下游 v2.3.3 起做包不再要 C 编译器 / .NET / spirv-cross（壳里自带预编件，#1272），Windows 也能出：登记表放开
         real = ds.load()
@@ -754,7 +772,7 @@ class AndroidRegistryTest(unittest.TestCase):
             (dict(tool="t.py", package="p", apk=dict(urls=["https://x/y.apk"], sha256="abc", tag="v1")), "64 位"),
             (dict(tool="t.py", package="", apk=dict(urls=["https://x/y.apk"], sha256="a" * 64, tag="v1")), "package 不能为空"),
             (dict(tool="", hosts=["mac"]), "要写 tool"),
-            (dict(tool="t.py", hosts=["linux"]), "mac / windows"),
+            (dict(tool="t.py", hosts=["bsd"]), "mac / windows / linux"),
             (dict(tool="t.py", package="p", apk=dict(urls=[], sha256="a" * 64, tag="v1")), "urls 不能为空"),
             (dict(tool="t.py", package="p", apk=dict(urls=["https://x/y.apk"], sha256="a" * 64, tag="2.3.8")), "形如 v2.3.8"),
             (dict(tool="t.py", apk=dict(urls=["https://x/y.apk"], sha256="a" * 64, tag="v1")), "要写 package"),

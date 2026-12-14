@@ -498,7 +498,7 @@ def build_job(c):
     sys.path.insert(0, str(c.engine))
     import downstream
     # 玩家选了下游深度方案、方案登记了安卓：这一单不走一键出包，改用下游做包工具出导入包 + 登记的那份 APK（pack/jobs/downstream.py）
-    scheme = downstream.requested(c, dict(id=c.r.get("gameId") or ""))
+    scheme = downstream.requested(c, dict(id=c.r.get("gameId") or ""), "android")
     if scheme and downstream.target(scheme, "android"):
         return _build_downstream(c, scheme)
     from pack.targets.android import adapter
@@ -554,8 +554,6 @@ def _build_downstream(c, scheme):
     if not game:
         raise Failure("游戏库里没有这款游戏。")
     serial = c.r.get("installSerial") or None
-    if downstream.HOST not in downstream.hosts(scheme, "android"):
-        raise Failure(f"{scheme['name']} 的安卓包只能在 Mac 上出：用 Mac 版 S2Arm 才能选它。", code="downstream_ineligible")
     size_gb = _size_gb(c, gid)
     result = downstream.build_android(c, game, scheme, keep_input=bool(serial))
     try:

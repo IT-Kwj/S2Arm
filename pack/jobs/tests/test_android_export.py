@@ -1243,7 +1243,7 @@ class DownstreamRouteTests(unittest.TestCase):
         import milestones as ms
         calls = {}
         with mock.patch.dict(os.environ, {"S2A_ANDROID_EXPORT": "1"}), \
-             mock.patch.object(downstream, "requested", lambda c, g: self.scheme()), \
+             mock.patch.object(downstream, "requested", lambda c, g, plat=None: self.scheme()), \
              mock.patch.object(downstream, "hosts", lambda s, plat="ios": ["mac", "windows"]), \
              mock.patch.object(downstream, "build_android", lambda c, g, s, **k: calls.update(build=True, keep=k.get("keep_input")) or dict(outputPath="/o", downstream={})), \
              mock.patch.object(downstream, "install_android", lambda c, serial, rec: calls.update(install=serial) or dict(installedSerial=serial)), \
@@ -1260,7 +1260,7 @@ class DownstreamRouteTests(unittest.TestCase):
         calls = {}
         c = self.ctx(); c.r["installSerial"] = "SERIAL9"
         with mock.patch.dict(os.environ, {"S2A_ANDROID_EXPORT": "1"}), \
-             mock.patch.object(downstream, "requested", lambda c, g: self.scheme()), \
+             mock.patch.object(downstream, "requested", lambda c, g, plat=None: self.scheme()), \
              mock.patch.object(downstream, "hosts", lambda s, plat="ios": ["mac", "windows"]), \
              mock.patch.object(downstream, "build_android", lambda c, g, s, **k: calls.update(keep=k.get("keep_input")) or dict(outputPath="/o", downstream={"x": 1})), \
              mock.patch.object(downstream, "install_android", lambda c, serial, rec: calls.update(install=serial) or dict(installedSerial=serial)), \
@@ -1280,7 +1280,7 @@ class DownstreamRouteTests(unittest.TestCase):
         built = []
         c = self.ctx()
         with mock.patch.dict(os.environ, {"S2A_ANDROID_EXPORT": "1"}), \
-             mock.patch.object(downstream, "requested", lambda c, g: None), \
+             mock.patch.object(downstream, "requested", lambda c, g, plat=None: None), \
              mock.patch.object(downstream, "build_android", side_effect=AssertionError("没选方案不该走下游")), \
              mock.patch.object(android_export, "export_inputs", lambda c, extra: None), \
              mock.patch("library.banner_for_export", lambda c, gid: None), \
@@ -1296,7 +1296,7 @@ class DownstreamRouteTests(unittest.TestCase):
         built = []
         c = self.ctx()
         with mock.patch.dict(os.environ, {"S2A_ANDROID_EXPORT": "1"}), \
-             mock.patch.object(downstream, "requested", lambda c, g: dict(self.scheme(), targets=dict(ios=dict(tool="t.py")))), \
+             mock.patch.object(downstream, "requested", lambda c, g, plat=None: dict(self.scheme(), targets=dict(ios=dict(tool="t.py")))), \
              mock.patch.object(downstream, "build_android", side_effect=AssertionError("方案没登记安卓不该走下游")), \
              mock.patch.object(android_export, "export_inputs", lambda c, extra: None), \
              mock.patch("library.banner_for_export", lambda c, gid: None), \
@@ -1306,15 +1306,22 @@ class DownstreamRouteTests(unittest.TestCase):
             android_export.build_job(c)
         self.assertEqual(built, [1])
 
-    def test_windows_host_refuses_before_building(self):
+    def test_host_that_cannot_build_it_keeps_the_original_route(self):
+        """玩家选了下游方案、这台电脑出不了它的安卓版：照原版出（原先开工前就报错停下）"""
         import downstream
+        import milestones as ms
+        built = []
         c = self.ctx()
+        c.r["scheme"] = "d2r-mobile"
+        s = dict(self.scheme(), id="d2r-mobile")
         with mock.patch.dict(os.environ, {"S2A_ANDROID_EXPORT": "1"}), \
-             mock.patch.object(downstream, "requested", lambda c, g: self.scheme()), \
+             mock.patch.object(downstream, "HOST", "windows"), mock.patch.object(downstream, "match", lambda g, schemes=None, c=None: s), \
              mock.patch.object(downstream, "hosts", lambda s, plat="ios": ["mac"]), \
-             mock.patch.object(downstream, "build_android", side_effect=AssertionError("这台电脑出不了")):
-            old = android_export.downstream if hasattr(android_export, "downstream") else None
-            with mock.patch.object(downstream, "HOST", "windows"):
-                with self.assertRaises(android_export.Failure) as e:
-                    android_export.build_job(c)
-        self.assertEqual(e.exception.code, "downstream_ineligible")
+             mock.patch.object(downstream, "build_android", side_effect=AssertionError("这台电脑出不了")), \
+             mock.patch.object(android_export, "export_inputs", lambda c, extra: None), \
+             mock.patch("library.banner_for_export", lambda c, gid: None), \
+             mock.patch.object(android_export, "_size_gb", lambda c, gid: 0.0), \
+             mock.patch.object(ms, "plan", lambda *a, **k: None), mock.patch.object(ms, "enter", lambda *a, **k: None), mock.patch.object(ms, "record", lambda *a, **k: None), \
+             mock.patch("pack.targets.android.adapter.build", lambda c, **k: built.append(1) or dict(target="android", s2arm="/s.s2arm", img="/s.img", folder="/f", outputBytes=1)):
+            android_export.build_job(c)
+        self.assertEqual(built, [1])
