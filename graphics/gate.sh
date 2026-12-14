@@ -368,6 +368,7 @@ lane_metal() {
   has "$RUNG" m3pack && job pipelines_clone timeout 120 python3 graphics/tools/direct/tests/t_pipelines_clone.py   # 管线缓存 clone 多线程同写一个目标不报错（临时件名带线程号）
   has "$RUNG" m3pack && job single_fn_lib timeout 60 python3 graphics/tools/direct/tests/t_single_fn_lib.py   # 随包 / 计算管线的单函数库逐字节切出：HASH、模块、元数据片原样（不经 metallib 重包，12-09 Xcode 27.1 改写 producer 串）
   has "$RUNG" m3pack && job pipelines_winpath timeout 120 python3 graphics/tools/direct/tests/t_pipelines_winpath.py   # Windows 出包：产物目录名带空格 / 中文 / 全角，随包管线照样编得出（假外壳工具）
+  has "$RUNG" m3pack && job pipelines_direct timeout 120 python3 graphics/tools/direct/tests/t_pipelines_direct.py   # Windows 出包：随包管线绕开 metal-tt 的查询锁，头一份内容相同才直调（假工具包）
   has "$RUNG" m3pack && job pipelines_spawn timeout 120 python3 graphics/tools/direct/tests/t_pipelines_spawn.py   # 管线出包子进程不走 fork（posix_spawn / clonefile；fork 在线程池里排队，每次约 300 ms）
   # NVN 直连层 / GL / Vulkan 前端（graphics/nvn 与根 Makefile 的 make，链 libnvn.a、build/dsx/mac/libspvc.a）：同一道先后
   need_nvn && job nvn_m3 timeout 300 make -s -C graphics/nvn test
