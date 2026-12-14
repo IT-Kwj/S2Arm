@@ -33,9 +33,9 @@ for j in 1 4; do
     vk_fixture_pool $j "$T"/f/*.sh > "$T/o" 2> "$T/e"; rc=$?; peak=$(sort -n "$T/peak" | tail -1 | tr -d ' ')
     reds=$(printf '%s\n' "${vk_fixture_reds[@]}" | sort | tr '\n' ';')
     seen=$(grep -c '^夹具用时' "$T/o"); pair=$(awk '/ 头$/ { h = $1 } / 尾$/ { if ($1 == h) n++ } END { print n + 0 }' "$T/o")
-    ck "③ 同时跑 $j 个：8 个都跑到（$seen）、输出成对不交错（$pair）、红 = 3 和 6（$reds）、实际重叠 $peak" '[ $rc = 0 ] && [ $seen = 8 ] && [ $pair = 8 ] && [ "$reds" = "3.sh rc=3;6.sh rc=6;" ] && [ "$peak" -le $j ] && [ "$peak" -ge $((j / 2)) ]'
+    ck "③ 同时跑 $j 个：8 个都跑到（${seen}）、输出成对不交错（${pair}）、红 = 3 和 6（${reds}）、实际重叠 $peak" '[ $rc = 0 ] && [ $seen = 8 ] && [ $pair = 8 ] && [ "$reds" = "3.sh rc=3;6.sh rc=6;" ] && [ "$peak" -le $j ] && [ "$peak" -ge $((j / 2)) ]'
 done
 printf 'kill -9 $PPID; sleep 0.2\n' > "$T/f/9.sh"; vk_fixture_reds=(); vk_fixture_na=0
 vk_fixture_pool 4 "$T"/f/*.sh > "$T/o" 2> "$T/e"; rc=$?
-ck "③ 一个夹具连同外壳被杀、没留下返回码 → 红（rc=$rc，$(grep -o '应有.*' "$T/e")）" '[ $rc != 0 ] && grep -q "应有 9 个，只收到 8 个" "$T/e"'
+ck "③ 一个夹具连同外壳被杀、没留下返回码 → 红（rc=${rc}，$(grep -o '应有.*' "$T/e")）" '[ $rc != 0 ] && grep -q "应有 9 个，只收到 8 个" "$T/e"'
 [ $bad = 0 ] && echo "vk_fixture_pool 单测全过"; exit $bad
