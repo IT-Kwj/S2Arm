@@ -1161,7 +1161,7 @@ static int wl_case(void) {   // 子进程里跑，按产品缺省（S2A_CORES �
         }
         s2a_test_wake_last(1);
         // ② 对方按 30 ms 定时器自己先醒、退出、句柄也关了，唤醒还攒着：那一刻释放 0 次，发完后释放 1 次
-        g_case = "唤醒放最后 ②"; extern void (*s2a_test_thr_freed)(void *); s2a_test_thr_freed = wl_freed_cb; wl_run(1, 30000000, NULL);
+        g_case = "唤醒放最后 ②"; extern void (*s2a_test_thr_freed)(void *); s2a_test_thr_freed = wl_freed_cb; wl_run(1, 2000000000, NULL);   // 2 秒：要长过主线程看到它「已进等待」的时间，30 ms 在满载机器上会先超时退出、这一轮不成立
         for (int i = 0; i < 200000 && atomic_load(&g_wl_seen) < 0; i++) usleep(100);
         int closed = atomic_load(&g_wl_closed), during = atomic_load(&g_wl_seen); for (int i = 0; i < 20000 && !atomic_load(&g_wl_freed); i++) usleep(100);
         CHECK(closed && during == 0 && atomic_load(&g_wl_freed) >= 1, "唤醒放最后 ②：对方已退出且句柄已关 期望 1 → %d；唤醒没发完时释放 期望 0 → %d；发完后释放 期望 ≥1 → %d", closed, during, atomic_load(&g_wl_freed));
