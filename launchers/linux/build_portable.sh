@@ -54,6 +54,8 @@ pin() { s2a_source_fetch "$1" "$2" "$3" >/dev/null || exit 1; printf '/cache/sou
 VER=$(git -C "$ROOT" tag --list 'v*' --sort=-v:refname 2>/dev/null | head -1 | sed 's/^v//')
 [ -n "$VER" ] || VER=0.1.0
 SHA=$(git -C "$ROOT" rev-parse --short=7 HEAD 2>/dev/null || echo unknown)
+# 预编件清单 prepare.json 的 source（bundle_prepare_win.source_id 同一写法），同样在宿主算
+SOURCE_ID=$(git -C "$ROOT" rev-parse HEAD); [ -z "$(git -C "$ROOT" status --porcelain --untracked-files=no)" ] || SOURCE_ID="$SOURCE_ID+dirty"
 # 正式版判定同 csproj（HEAD 正好在发版 tag 上且没改动）。也要在宿主判：容器里 git 查不到 tag，顶栏会把正式包写成「<版本>-dev+<提交号>」
 RELEASE=false
 if git -C "$ROOT" tag --points-at HEAD --list "v$VER" 2>/dev/null | grep -q . && [ -z "$(git -C "$ROOT" status --porcelain --untracked-files=no 2>&1)" ]; then RELEASE=true; fi
@@ -109,7 +111,7 @@ docker run --rm -v "$OUT:$OUT" -w "$OUT/src" \
     -e CAPSTONE_SRC="$CAPSTONE_SRC" -e LZ4_SRC="$LZ4_SRC" \
     -e OUT="$OUT" -e RUSTC_WANT="$RUSTC_WANT" -e HOST_UID="$UID_" -e HOST_GID="$GID_" \
     -e S2A_DNF_MIRROR -e RUSTUP_DIST_SERVER -e RUSTUP_UPDATE_ROOT \
-    -e S2A_VER="$VER" -e S2A_SHA="$SHA" -e S2A_RELEASE="$RELEASE" "$IMAGE" bash -lc '
+    -e S2A_VER="$VER" -e S2A_SHA="$SHA" -e S2A_SOURCE_ID="$SOURCE_ID" -e S2A_RELEASE="$RELEASE" "$IMAGE" bash -lc '
 set -euo pipefail
 say() { echo "[portable] $*"; }
 trap "echo \"[portable] 【红】失败：行 \$LINENO\"" ERR

@@ -11336,8 +11336,8 @@
   "en": "zstd command-line tool"
  },
  {
-  "source": "没找到 darling-run（bin/darling-run + libexec/darling）；离线着色器需要 Darling standalone",
-  "en": "darling-run not found (bin/darling-run + libexec/darling); offline shaders need Darling standalone."
+  "source": "没找到 darling-run（bin/darling-run + libexec/darling）；缺它出的 iPhone 包不带离线着色器",
+  "en": "darling-run not found (bin/darling-run + libexec/darling); iPhone packages built without it won't include offline shaders"
  },
  {
   "source": "没有 manifest.json / root/；需要随应用带的 Shell/",

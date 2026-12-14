@@ -215,12 +215,19 @@ def bundle(target):
     return tools, files
 
 
-def write_manifest(tools):
-    """prepare.json：逐文件大小 + sha256（同 Mac bundle_engine.write_manifest 的格式），source = 本提交号（工作树有改动加 +dirty）"""
+def source_id():
+    """本提交号（工作树有改动加 +dirty）。在不带 .git 的源码副本里编（launchers/linux/build_portable.sh）由外面算好、经 S2A_SOURCE_ID 给"""
+    if os.environ.get("S2A_SOURCE_ID"):
+        return os.environ["S2A_SOURCE_ID"]
     head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
     dirty = subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True, check=True).stdout.strip()
+    return head + ("+dirty" if dirty else "")
+
+
+def write_manifest(tools):
+    """prepare.json：逐文件大小 + sha256（同 Mac bundle_engine.write_manifest 的格式），source = source_id()"""
     files = {p.relative_to(tools).as_posix(): [p.stat().st_size, digest(p)] for p in sorted(tools.rglob("*")) if p.is_file() and p.name != "prepare.json"}
-    atomic(tools / "prepare.json", dict(schema=1, source=head + ("+dirty" if dirty else ""), files=files))
+    atomic(tools / "prepare.json", dict(schema=1, source=source_id(), files=files))
     return files
 
 
