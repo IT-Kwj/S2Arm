@@ -236,6 +236,19 @@ public final class CommunityPatchesTest {
         demand(!runtimeOn("widescreen:a", "wsauto:fam1:w\tmain\t0\tultrawide\tAdaptive\t\tw.pchtxt\t\t1".split("\t", -1)),
             "⑩ 负对照：列表里不带族编号，运行时就把自适应满屏关了（所以要带）");
 
+        // ⑩d 游戏库「帧率」开关（#3176）。手算：有 fps: 行才出；目标取最高；没选过照清单，清单口径同 caps.c s2a_caps_fps60_verified
+        String fh = "id\tmodule\tbit\tcat\tname\tlicense\tsrc\twrites\ton\tfps\n", f60 = "fps:a\tmain\t0\tf\tA\t\ta\t\t1\t60\n";
+        CommunityPatches.Table ft = CommunityPatches.parse(fh + f60 + "fps:b\tmain\t1\tf\tB\t\tb\t\t1\t120\n");
+        demand(CommunityPatches.hasFps(ft) && ft.fpsTarget == 120 && ft.isEmpty(), "⑩d 两档取最高 120，补丁页不列");
+        CommunityPatches.Table fn = CommunityPatches.parse(fh + "fps:a\tmain\t0\tf\tA\t\ta\t\t1\n");
+        demand(CommunityPatches.hasFps(fn) && fn.fpsTarget == 0, "⑩d 没写目标：照样出，目标 0");
+        demand(!CommunityPatches.hasFps(CommunityPatches.parse(fh + "gfx:a\tmain\t0\tg\tA\t\ta\t\t1\t60\n")) && !CommunityPatches.hasFps(null), "⑩d 没有帧率补丁：不出");
+        String ok = "fps60\t1\t# 社区帧率补丁；逻辑速度同局 A/B 绿\n", only = "fps60\t1\t# 社区帧率补丁\n", nat = "plat\tandroid\nfps60\t1\t# 游戏原生 60 帧\n", zero = "fps60\t0\t# 社区帧率补丁；逻辑速度同局 A/B 绿\n";
+        demand(CommunityPatches.fpsVerified(ok) && CommunityPatches.fpsVerified(nat), "⑩d 速度已验证 / 原生 60 = 已验证");
+        demand(!CommunityPatches.fpsVerified(only) && !CommunityPatches.fpsVerified(zero) && !CommunityPatches.fpsVerified("fps60_display\t1\t# 游戏原生 60 帧\n") && !CommunityPatches.fpsVerified(null), "⑩d 只写补丁 / 写 0 / 别的键 / 没清单 = 没验证");
+        demand(CommunityPatches.fpsOn(null, false, ok) && !CommunityPatches.fpsOn(null, false, only), "⑩d 没选过照清单");
+        demand(CommunityPatches.fpsOn(true, false, null) && !CommunityPatches.fpsOn(false, false, ok), "⑩d 明确选过照选的");
+        demand(!CommunityPatches.fpsOn(true, true, ok) && !CommunityPatches.fpsOn(null, true, ok), "⑩d 被停帧救场关着 = 关");
         // ⑩b 游戏库「满屏」开关（#2921，同 iOS settings.m s2a_ios_fullscreen_state / s2a_ios_set_fullscreen）。手算：
         //   缺省开：带自适应满屏补丁的款没选过 = 开、运行时两档都加载；没补丁的款没选过 = 关（我方通用满屏缺省不开），起局都不设 S2A_WIDESCREEN；
         //   关：族编号拿掉 → 运行时这族不加载，起局 S2A_WIDESCREEN=0（原比例加黑边）；别的补丁项不动；满屏关着时拨别的项不把族带回来；
@@ -315,6 +328,9 @@ public final class CommunityPatchesTest {
         for (String[] l : langs) {
             eq(xml(res, l[0], "settings_toggle_fullscreen"), ios(l10n, l[1] + ".lproj", "settings.toggle.fullscreen"), "满屏 " + l[1] + " = iOS");
             eq(xml(res, l[0], "settings_fullscreen_patch_note"), ios(l10n, l[1] + ".lproj", "settings.fullscreen.patchNote"), "满屏说明 " + l[1] + " = iOS");
+            eq(xml(res, l[0], "settings_fps_title"), ios(l10n, l[1] + ".lproj", "settings.fps.patchTitle"), "帧率 " + l[1] + " = iOS");
+            eq(xml(res, l[0], "settings_fps_patch_note"), ios(l10n, l[1] + ".lproj", "settings.fps.patchNote").replace("%ld", "%1$d"), "帧率说明 " + l[1] + " = iOS");
+            eq(xml(res, l[0], "settings_patch_note"), ios(l10n, l[1] + ".lproj", "settings.patchNote"), "补丁说明 " + l[1] + " = iOS");
         }
         System.out.println("PASS CommunityPatchesTest: " + checks + " checks");
     }

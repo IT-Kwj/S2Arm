@@ -42,6 +42,7 @@ STUBS = {
 'android/util/Log.java': '''package android.util; public class Log {public static int i(String a,String b){return 0;} public static int w(String a,String b,Throwable t){return 0;} }''',
 'android/R.java': '''package android; public class R {public static class string {public static final int ok=1;}}''',
 # BootContract：只留 CommunityPatchSettings.table 用到的形状；open 记下打开的目录、回测试放好的 Game
+'org/s2arm/android/GameSession.java': '''package org.s2arm.android; final class GameSession { static String statePath(java.io.File r, String t){return new java.io.File(r,"state/"+t).getPath();} }''',
 'org/s2arm/android/BootContract.java': '''package org.s2arm.android; final class BootContract {
  static final class BadGame extends Exception { BadGame(String m){super(m);} }
  static final class Module { final String image; Module(String i){image=i;} }
@@ -98,6 +99,18 @@ public class PatchProbe {
   BootContract.next=new BootContract.Game(T,"exefs/main.patched.bin",new BootContract.Apk("game/modules"),true,null,"revisions/r1");
   act.assets.files.put("game/modules/exefs/cpatch.tsv",mk8d);
   ck(mk8d.equals(CommunityPatchSettings.table(act,T)),"apk modules: asset read");
+  // #3176 帧率：没选过不带；选了带 1 / 0 并设 S2A_FPS60；选了开又被停帧救场关掉的不带（原生层认标记），删了标记又带
+  SharedPreferences fr=act.getSharedPreferences("fps60",0);
+  i=new Intent(); CommunityPatchSettings.copyToLaunch(act,i,T); ck(CommunityPatchSettings.fpsChosen(act,T)==null&&!i.hasExtra(CommunityPatchSettings.EXTRA_FPS60),"fps never chosen: no extra");
+  reset(); CommunityPatchSettings.apply(i); ck(!android.system.Os.env.containsKey("S2A_FPS60"),"fps never chosen: S2A_FPS60 untouched");
+  CommunityPatchSettings.setFps(act,T,true); ck("1".equals(fr.data.get(T))&&!fr.data.containsKey(U),"fps on: stored for this game only");
+  i=new Intent(); CommunityPatchSettings.copyToLaunch(act,i,T); ck("1".equals(i.getStringExtra(CommunityPatchSettings.EXTRA_FPS60)),"fps on: carried");
+  reset(); CommunityPatchSettings.apply(i); ck("1".equals(android.system.Os.env.get("S2A_FPS60")),"fps on: S2A_FPS60=1");
+  java.io.File stall=StallOff.mark(act.getFilesDir(),T); Files.createDirectories(stall.getParentFile().toPath()); Files.writeString(stall.toPath(),"x");
+  i=new Intent(); CommunityPatchSettings.copyToLaunch(act,i,T); ck(!i.hasExtra(CommunityPatchSettings.EXTRA_FPS60),"fps on but stall-off marked: not carried");
+  Files.delete(stall.toPath()); i=new Intent(); CommunityPatchSettings.copyToLaunch(act,i,T); ck("1".equals(i.getStringExtra(CommunityPatchSettings.EXTRA_FPS60)),"mark removed: carried again");
+  CommunityPatchSettings.setFps(act,T,false); i=new Intent(); CommunityPatchSettings.copyToLaunch(act,i,T); reset(); CommunityPatchSettings.apply(i); ck("0".equals(android.system.Os.env.get("S2A_FPS60")),"fps off: S2A_FPS60=0");
+  fr.data.remove(T);
   // #2921 满屏：没选过不带；关 → S2A_WIDESCREEN=0；带补丁的款开 → 补丁铺满不带、族编号写进补丁选择；没补丁的款开 → 1 + S2A_WIDEN_VERIFIED=1；清单强信号判坏 → 不带
   SharedPreferences fs=act.getSharedPreferences("fullscreen",0);
   String wsTab="id\tmodule\tbit\tcat\tname\tlicense\tsrc\twrites\ton\nwsauto:f:w\tmain\t0\tw\tA\t\tw.pchtxt\t\t1\nwsauto:f:n\tmain\t1\tw\tA\t\tn.pchtxt\t\t1\n";
@@ -161,7 +174,7 @@ class CommunityPatchSettingsTest(unittest.TestCase):
         stubs = dict(STUBS)
         stubs['org/s2arm/android/R.java'] = r_stub()
         stubs['org/s2arm/android/CommunityPatchSettings.java'] = source
-        for name in ('CommunityPatches.java', 'CommunityPatchStrings.java', 'Streams.java'):
+        for name in ('CommunityPatches.java', 'CommunityPatchStrings.java', 'Streams.java', 'StallOff.java'):
             stubs['org/s2arm/android/' + name] = (JAVA / name).read_text(encoding='utf-8')
         stubs['android/os/Build.java'] = (ANDROID / 'tests/stubs/android/os/Build.java').read_text(encoding='utf-8')
         stubs['org/s2arm/android/PatchProbe.java'] = PROBE
@@ -189,6 +202,8 @@ class CommunityPatchSettingsTest(unittest.TestCase):
             ('if (applied) return;', ''),                                                                                       # 不止设一次
             ('CommunityPatches.set(table, saved(activity, titleId), item.ident, checked)',
              'CommunityPatches.set(table, null, item.ident, checked)'),                                                         # 拨开关时不看已存的
+            ('if (fps != null && !(fps && StallOff.marked(context.getFilesDir(), titleId)))', 'if (fps != null)'),                  # 选了开就压过停帧救场
+            ('if (fps != null) Os.setenv("S2A_FPS60", fps, true);', ''),                                                        # 选了帧率没设环境
             ('game.apk.assetRoot + "/" + dir + TABLE', 'dir + TABLE'),                                                          # 资源路径少了 assetRoot
         ]:
             with self.subTest(mutation=mutation[1]):
