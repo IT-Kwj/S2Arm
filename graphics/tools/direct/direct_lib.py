@@ -944,7 +944,7 @@ class Lib:
         nu, nk, miss = self.counts()
         m = json.load(open(W + '/merged/merge.json', encoding='utf-8'))
         put_json(OS + '/direct_lib.json', {'title': TID, 'chain': V, 'union': nu, 'built': nk, 'missing': miss, 'profile_only': st['PROF_ONLY'], 'aoc_dirs': st['AOCS'], 'merge': m,
-                                           'pso_seed': 'gen' if self.PSO_GEN else 'profile', 'jobs': int(self.J),
+                                           'extract_lost': extract_lost(self.W), 'pso_seed': 'gen' if self.PSO_GEN else 'profile', 'jobs': int(self.J),
                                            'wall_s': {'split': st['ts'], 's2a_extract': st['tx'], 'merge': st['tm'], 'build': tb, 'total': secs() - st['T0']}})
         GLMSG, GLX = self.gl_also()
         VKMSG, VKX = self.vk_also()
@@ -1002,6 +1002,13 @@ def nonempty(p):
 
 def put(p, text):
     with open(p, 'w', encoding='utf-8', newline='\n') as f: f.write(text)
+
+
+def extract_lost(w):
+    """这次抽取漏了几处（0 = 抽全了）：两路抽取的降级表处数合计（一路整步作废、读不了的文件、丢了的程序块）；「同键不同内容」不是漏。
+    随包记在 direct_lib.json：作业层按它判这份库抽全没有，没抽全的不进重编缓存（pack/jobs/sgrade_bf.py extract_complete）"""
+    rows = [l.split('\t') for t in ('s2x', 'split') for l in lines_of(f'{w}/{t}/degrade.tsv') or []]
+    return sum(int(r[2]) for r in rows if len(r) > 2 and r[2].isdigit() and r[1] != 'split:same_key')
 
 
 def put_json(p, obj):
