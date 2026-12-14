@@ -130,19 +130,19 @@ native-test-split_default:
 	  echo '【负对照结束】期望写反编不过（应有的红）'; echo '✓ t_split_default：交段笔数缺省 非安卓 300 / 安卓 64'
 TEST_TARGETS += native-test-split_default
 
-# nvk_sync_lag 缺省（nvk_sync_lag.h NVK_SYNC_LAG_DEFAULT）：编译期断言非安卓 1 / 安卓 6，
-# 运行时各起进程核缺省与 debug.s2a.nvk_sync_lag=1 回退；期望写反必须编不过。
+# nvk_sync_lag 缺省（nvk_sync_lag.h NVK_SYNC_LAG_DEFAULT）：编译期断言非安卓 1 / 安卓 1，
+# 运行时各起进程核缺省与显式设值（安卓设 6 仍能打开）；期望写反必须编不过。
 .PHONY: native-test-sync_lag_default
 native-test-sync_lag_default:
 	@mkdir -p $(BUILD)/tests
 	@sl='-std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -I$(NVN_REPLAY_DIR)'; \
 	  $(CC) $$sl -DT_EXPECT_LAG=1 -o $(BUILD)/tests/t_sync_lag_default_1 graphics/nvn/tests/t_sync_lag_default.c && \
 	  $(BUILD)/tests/t_sync_lag_default_1 && $(BUILD)/tests/t_sync_lag_default_1 1 && \
-	  $(CC) $$sl -DS2A_TEST_ANDROID_SPLIT -DT_EXPECT_LAG=6 -o $(BUILD)/tests/t_sync_lag_default_6 graphics/nvn/tests/t_sync_lag_default.c && \
-	  $(BUILD)/tests/t_sync_lag_default_6 && $(BUILD)/tests/t_sync_lag_default_6 1 || { echo '【红】sync lag 缺省：非安卓应为 1、安卓应为 6，且都能被 nvk_sync_lag=1 回退'; exit 1; }; \
+	  $(CC) $$sl -DS2A_TEST_ANDROID_SPLIT -DT_EXPECT_LAG=1 -o $(BUILD)/tests/t_sync_lag_default_a graphics/nvn/tests/t_sync_lag_default.c && \
+	  $(BUILD)/tests/t_sync_lag_default_a && $(BUILD)/tests/t_sync_lag_default_a 6 || { echo '【红】sync lag 缺省：非安卓、安卓都应为 1，显式设值要生效'; exit 1; }; \
 	  echo '【负对照开始】sync lag 缺省期望写反'; \
-	  if $(CC) $$sl -DT_EXPECT_LAG=6 -fsyntax-only graphics/nvn/tests/t_sync_lag_default.c 2>/dev/null; then echo '【红】负对照没红：非安卓期望写成 6 也编过了'; exit 1; fi; \
-	  echo '【负对照结束】期望写反编不过（应有的红）'; echo '✓ t_sync_lag_default：缺省 非安卓 1 / 安卓 6，nvk_sync_lag=1 两档都回退'
+	  if $(CC) $$sl -DS2A_TEST_ANDROID_SPLIT -DT_EXPECT_LAG=6 -fsyntax-only graphics/nvn/tests/t_sync_lag_default.c 2>/dev/null; then echo '【红】负对照没红：安卓期望写成 6 也编过了'; exit 1; fi; \
+	  echo '【负对照结束】期望写反编不过（应有的红）'; echo '✓ t_sync_lag_default：缺省 非安卓 1 / 安卓 1，显式设值生效'
 TEST_TARGETS += native-test-sync_lag_default
 
 # nvk_lwb_readwait 缺省（nvk_sync_lag.h NVK_LWB_READWAIT_DEFAULT）：编译期断言非安卓 0 / 安卓 128，期望写反必须编不过。
