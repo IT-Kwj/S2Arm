@@ -705,10 +705,15 @@ def to_img(c, gid, root, pack_dir, consume=None, virtual=False):
     #   前一款写 IMG 的输出（别的游戏的路径、它当时的盘满）串进这一款的失败里。<作业号>-img.log 归这次作业：诊断包、错误摘要都按作业号收
     log = c.logs / (c.task + "-img.log")
     # 边写边删解包出来的 RomFS（#746）：出包收尾本来就清掉整个出包工作目录（prune_unless_follow_up），提前到写 IMG 时，峰值少一整份游戏大小。
-    #   同一款接着还要出别的平台（followUp）要留着解包，不删
-    consume = c.r.get("followUp") is not True if consume is None else consume
+    #   同一款接着还要出别的平台（followUp）要留着解包，不删；盘够放得下（library.kept_room）也不删，留给下一次出包
+    if consume is None:
+        from library import kept_room
+        game = next((g for g in c.catalog()["games"] if g["id"] == gid), None)
+        consume = c.r.get("followUp") is not True and not (game and kept_room(c, game))
     mark = layout.ios_work(c, gid) / CONSUME_MARK
     if consume:
+        from library import drop_kept_mark
+        drop_kept_mark(c, gid)   # 上次留下的解包这次要删掉一部分：不再算留着的
         mark.write_text(c.task, encoding="utf-8")   # 进程被杀、来不及走下面的清理时，下次出包靠它认出产物根已残缺（drop_half_consumed）
     # --work 给整个出包缓存 build/（不是 build/ios）：共用解包 build/extract 也在里面，它的 romfs.std 和产物根那份是硬链接（NTFS）/ 克隆（APFS），
     #   不删它边写边腾腾不出空间——#2164：Windows 上镜像硬链接数 2，img.py 退回从头整份拷，峰值多一整份 RomFS（25 GB），空间预检按「不另占」放行后写满盘。

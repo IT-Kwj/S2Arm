@@ -20,6 +20,10 @@ import sgrade_bf
 from core import Failure
 
 
+FULL_JSON = json.dumps(dict(built=115, merge=dict(direct=3, s2arm=115)))                        # 0.8.3 及以前的完整库（没有 extract_lost）
+LOST_JSON = json.dumps(dict(built=3, merge=dict(direct=3, s2arm=0)))                            # 同一款丢了一路抽取（12-14 实测的计数）
+
+
 def setUpModule():
     # 临时目录放哪（library.scratch_root，跟着游戏走）另在 test_space_measured 测；这里的合成作业没有游戏库，临时活放私有目录
     p = patch.object(sgrade_bf, "_scratch", lambda c, g: c.private); p.start(); unittest.addModuleCleanup(p.stop)
@@ -326,7 +330,7 @@ class RechainIos(unittest.TestCase):
         (self.pack / "index.tsv").write_text("".join(r + "\n" for r in rows), encoding="utf-8")
         (self.pack / "manifest.json").write_text(json.dumps({"version": 2, "files": 3, "total": 10, "index_sha256": "pid0"}), encoding="utf-8")
         self.new = t / "built/shaders/direct"
-        (self.new / "b-new").mkdir(parents=True); (self.new / "b-new/lib.idx").write_bytes(b"NEWLIB"); (self.new / "keys.tsv").write_text("k2\n")
+        (self.new / "b-new").mkdir(parents=True); (self.new / "b-new/lib.idx").write_bytes(b"NEWLIB"); (self.new / "keys.tsv").write_text("k2\n"); (self.new / "direct_lib.json").write_text(FULL_JSON)
         import host_update
         self.info = {"ios": {"dmshChain": "old", "pack": "pid0", "bfGen": 0, "shellId": "S", "libGen": host_update.LIB_GEN}}
         self.c = types.SimpleNamespace(emit=lambda *a, **k: None, private=str(t), logs=str(t), task="t")
@@ -477,10 +481,11 @@ class RechainIos(unittest.TestCase):
         r, calls = self.run_rechain()
         self.assertEqual((r, calls), ("updated", ["ios"]))
         d = self.pack / "shaders/direct"
-        self.assertEqual(sorted(p.name for p in d.iterdir()), ["b-new", "keys.tsv"], "旧库目录整份换掉")
+        self.assertEqual(sorted(p.name for p in d.iterdir()), ["b-new", "direct_lib.json", "keys.tsv"], "旧库目录整份换掉")
         self.assertEqual((d / "b-new/lib.idx").read_bytes(), b"NEWLIB")
         self.assertEqual((self.pack / "romfs/a").read_bytes(), b"12345", "资源本体不动")
         want_rows = ["romfs/a\t5\th1", f"shaders/direct/b-new/lib.idx\t6\t{hashlib.sha256(b'NEWLIB').hexdigest()}",
+                     f"shaders/direct/direct_lib.json\t{len(FULL_JSON)}\t{hashlib.sha256(FULL_JSON.encode()).hexdigest()}",
                      f"shaders/direct/keys.tsv\t3\t{hashlib.sha256(b'k2' + bytes([10])).hexdigest()}"]
         ix = (self.pack / "index.tsv").read_text(encoding="utf-8")
         self.assertEqual(ix, "".join(r + "\n" for r in want_rows))
@@ -546,18 +551,58 @@ class RechainIos(unittest.TestCase):
             with self.subTest(mode):
                 self.reimport(snap); self.spawned = []
                 self.assertEqual(self.run_rechain(chain="old", ios_miss=3, mode=mode), ("cached", []))
-                self.assertEqual(sorted(p.name for p in (self.pack / "shaders/direct").iterdir()), ["b-new", "keys.tsv"])
+                self.assertEqual(sorted(p.name for p in (self.pack / "shaders/direct").iterdir()), ["b-new", "direct_lib.json", "keys.tsv"])
                 self.assertEqual((self.pack / "shaders/direct/b-new/lib.idx").read_bytes(), b"NEWLIB")
                 self.assertEqual(((self.pack / "index.tsv").read_text(encoding="utf-8"), self.info["ios"], self.spawned), (*first, []))
         self.reimport(snap)
         with patch.object(self, "BUILT", {"version": "9.9.9", "display": "9.9.9-dev+abc"}):
             self.assertEqual(self.run_rechain(chain="old", ios_miss=3, mode="push"), ("cached", []), "换树、出库三项没变：照用缓存")
         self.reimport(snap); self.new = Path(self.tmp.name) / "built2/shaders/direct"
-        (self.new / "b-new").mkdir(parents=True); (self.new / "b-new/lib.idx").write_bytes(b"NEWLIB2"); (self.new / "keys.tsv").write_text("k2\n")
+        (self.new / "b-new").mkdir(parents=True); (self.new / "b-new/lib.idx").write_bytes(b"NEWLIB2"); (self.new / "keys.tsv").write_text("k2\n"); (self.new / "direct_lib.json").write_text(FULL_JSON)
         with patch.object(self, "ENGINE_ID", "xfp2 lock1 in1"):
             self.assertEqual(self.run_rechain(chain="old", ios_miss=3, mode="push")[0], "background", "翻译器指纹变了：缓存不认，推送转后台重编")
             self.assertEqual(self.run_rechain(chain="old", ios_miss=3), ("updated", ["ios"]))
         self.assertEqual((self.pack / "shaders/direct/b-new/lib.idx").read_bytes(), b"NEWLIB2")
+
+    def next_release(self, meta, only=None):
+        """旧版重编出一份计数为 meta 的库、留在缓存里（旧版不核就存）→ 重导同一份原包、换下一版启动器点「更新这款」，重编会得到 FULL2 → (结果, 换上的库)"""
+        self.setUp(); snap = Path(self.tmp.name) / "snap"; shutil.copytree(self.pack, snap / "pack")
+        self.stale_miss(); (snap / "ios.json").write_text(json.dumps(self.info["ios"]), encoding="utf-8")
+        (self.new / "direct_lib.json").write_text(meta)
+        if only:
+            (self.new / "runtime_only.txt").write_text("离线 0 支\n")
+        with patch.object(sgrade_bf, "extract_complete", lambda d: True):
+            self.assertEqual(self.run_rechain(chain="old", ios_miss=3, cur="0.8.2")[0], "updated")
+        self.assertTrue((Path(self.tmp.name) / sgrade_bf.CACHE / "0100AAAA00000000/key").is_file())
+        self.reimport(snap); self.new = Path(self.tmp.name) / "built2/shaders/direct"
+        (self.new / "b-new").mkdir(parents=True); (self.new / "b-new/lib.idx").write_bytes(b"FULL2"); (self.new / "keys.tsv").write_text("k2\n"); (self.new / "direct_lib.json").write_text(FULL_JSON)
+        r, calls = self.run_rechain(chain="old", ios_miss=3, cur="0.8.4")
+        return r, calls, (self.pack / "shaders/direct/b-new/lib.idx").read_bytes()
+
+    def test_incomplete_cache_is_rebuilt_complete_one_kept(self):
+        """12-14 实测：0.8.2 重编出的残缺库（应有 115 支、只有 3 支）留在缓存里，0.8.3 点「更新这款」10 秒就报完成、换上的还是 3 支，再也不提示。
+        残缺的（丢一路、漏了几处、0 支、读不到计数）→ 不认、重编；完整的换一版启动器照样直接换上，不重编。期望手写"""
+        miss = ("updated", ["ios"], b"FULL2")
+        for what, meta in (("丢一路抽取", LOST_JSON), ("写明漏了 2 处", json.dumps(dict(built=113, extract_lost=2, merge=dict(direct=3, s2arm=113)))),
+                           ("0 支", json.dumps(dict(built=0, merge=dict(direct=0, s2arm=0)))), ("写明没漏但 0 支", json.dumps(dict(built=0, extract_lost=0, merge=dict(direct=0, s2arm=0)))), ("读不到计数", "")):
+            with self.subTest(what):
+                self.assertEqual(self.next_release(meta), miss)
+        hit = ("cached", [], b"NEWLIB")
+        for what, meta in (("旧版出的完整库", FULL_JSON), ("写明没漏、那一路本来就 0 支", json.dumps(dict(built=3, extract_lost=0, merge=dict(direct=3, s2arm=0))))):
+            with self.subTest(what):
+                self.assertEqual(self.next_release(meta), hit)
+        with patch("core.pkg_srcs", lambda: types.SimpleNamespace(keep_previous=lambda new, prev: False)):   # 运行时现编空库
+            self.assertEqual(self.next_release(FULL_JSON, only=True), miss)
+
+    def test_incomplete_rebuild_is_installed_not_cached(self):
+        """这次重编没抽全：照常换上（'updated'），不写缓存；抽全的那次写。期望手写"""
+        for meta, cached in ((LOST_JSON, False), (json.dumps(dict(built=113, extract_lost=2)), False), (FULL_JSON, True), (json.dumps(dict(built=115, extract_lost=0)), True)):
+            for mode in ("now", "bg"):
+                with self.subTest(meta, mode=mode):
+                    self.setUp(); self.stale_miss(); (self.new / "direct_lib.json").write_text(meta)
+                    self.assertEqual(self.run_rechain(chain="old", ios_miss=3, mode=mode), ("updated", ["ios"]))
+                    self.assertEqual((self.pack / "shaders/direct/b-new/lib.idx").read_bytes(), b"NEWLIB")
+                    self.assertEqual((Path(self.tmp.name) / sgrade_bf.CACHE / "0100AAAA00000000/key").is_file(), cached)
 
     def test_no_engine_id_rebuilds_without_cache(self):
         """引擎出库三项算不出（engine_lib_id → None）：照常重编换上（'updated'），不写缓存。期望手写"""

@@ -2024,6 +2024,22 @@ enum { LP_ST_UNSEEN, LP_ST_OPEN, LP_ST_MISSING, LP_ST_BAD, LP_ST_STALE };
 static _Atomic int g_lp_state;
 static const char *const k_lp_state[] = {"没查过", "已打开", "不在", "坏", "旧版"};
 static void lp_memo_clear_locked(void);
+// 「包里带了几支着色器」一行，直接写进宿主日志：nvn_plat_log 的普通行只进系统日志，玩家诊断里收不到，
+//   数残缺包时安卓一台都算不进来。开头与 iOS（nvn_mtl.m lp_pack_get）逐字相同，收取端一起数。
+//   开库时写一次；之后随「程序累计」的 5 秒窗口，新程序比上次写时多了四分之一（至少 20 支）再写，一局几十行封顶。
+//   应有条数：现在的安卓包里没有记，如实写不知道。
+static struct { uint32_t records, shards, shaders; char dir[1200]; } g_lp_count;   // g_lp_mu 下写，开库后不变（换根重开时重写）
+static size_t lp_count_text(char *b, size_t bn) {
+    const int n = snprintf(b, bn, "[s2a] direct library container: %u records in %u shards (%s/lib.idx) 库%s，着色器 %u 支、应有不知道；累计 命中 %llu / 没有 %llu / 拒收 %llu / 跨局缓存 %llu / 现编 %llu / 失败 %llu\n",
+        g_lp_count.records, g_lp_count.shards, g_lp_count.dir, k_lp_state[atomic_load(&g_lp_state)], g_lp_count.shaders,
+        (unsigned long long)atomic_load(&g_n_libpack), (unsigned long long)s2a_libpack_misses(), (unsigned long long)(s2a_libpack_rejects() + atomic_load(&g_n_libpack_bad)),
+        (unsigned long long)atomic_load(&g_n_cache), (unsigned long long)atomic_load(&g_n_compiled), (unsigned long long)atomic_load(&g_n_failed));
+    return n < 0 ? 0 : (size_t)n < bn ? (size_t)n : bn - 1;
+}
+static void lp_count_log_locked(void) {
+    char b[1600]; const size_t n = lp_count_text(b, sizeof b);
+    (void)!write(STDERR_FILENO, b, n);   // 一行一次写出：托管层也往同一个文件写
+}
 static struct s2a_libpack *libpack_for_locked(const char *root) {
     static struct s2a_libpack *lp; static char lp_root[1024], said_root[1024]; static int lp_red;
     if (!lp || strcmp(lp_root, root)) {
@@ -2034,13 +2050,17 @@ static struct s2a_libpack *libpack_for_locked(const char *root) {
         lp = NULL;
         int orc = s2a_libpack_open_root(&lp, root, dir, sizeof dir, stale, sizeof stale);   // 与 App 扫库同一判据（libpack_vk.h）
         if (orc == S2A_LIBPACK_ROOT_OPEN) { snprintf(lp_root, sizeof lp_root, "%s", root); atomic_store(&g_lp_state, LP_ST_OPEN);
-            char b[1300]; snprintf(b, sizeof b, "出包预编库已打开：%s", dir); nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", b); }
+            char b[1300]; snprintf(b, sizeof b, "出包预编库已打开：%s", dir); nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", b);
+            s2a_libpack_counts(lp, &g_lp_count.records, &g_lp_count.shards, &g_lp_count.shaders);
+            snprintf(g_lp_count.dir, sizeof g_lp_count.dir, "%s", dir); lp_count_log_locked(); }
         else {
             lp_root[0] = 0;
             atomic_store(&g_lp_state, orc == S2A_LIBPACK_ROOT_BAD ? LP_ST_BAD : orc == S2A_LIBPACK_ROOT_STALE ? LP_ST_STALE : LP_ST_MISSING);
             if (orc == S2A_LIBPACK_ROOT_BAD) { if (!lp_red++) red1("libpack_container_rejected", dir); }
             else if (strcmp(said_root, root)) {   // 不在 / 旧版：每个资源根只说一次（之后每次取程序都还会再试开，不重复打）
                 snprintf(said_root, sizeof said_root, "%s", root);
+                g_lp_count.records = g_lp_count.shards = g_lp_count.shaders = 0;
+                snprintf(g_lp_count.dir, sizeof g_lp_count.dir, "%s", dir); lp_count_log_locked();   // 不在 / 旧版也写：0 条
                 char b[2048];   // 旧版那句要放下 stale（≤255）+ dir（≤1199）+ 说明
                 if (orc == S2A_LIBPACK_ROOT_STALE)
                     snprintf(b, sizeof b, "【黄】出包预编库是旧版：包里是 %s，本版要 %s（App 更新换了着色器链号，这个包要重新出；本局首遇的程序只能靠跨局缓存或现场编）", stale, dir);
@@ -2742,6 +2762,11 @@ void rp_shader_tally_window(void) {
     uint64_t pn = 0; for (unsigned i = 0; i < NVK_PIPE_CREATION_BUCKETS; i++) pn += ps[i].created;
     static uint64_t last_p = UINT64_MAX;
     if (n != last) { last = n; char b[640]; prog_tally_text(b, sizeof b); nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", b); }
+    static uint64_t next_host = 20;   // 宿主日志那行的下一个节拍（见 lp_count_text）
+    if (n >= next_host) {
+        next_host = n + (n / 4 > 20 ? n / 4 : 20);
+        pthread_mutex_lock(&g_lp_mu); if (g_lp_count.dir[0]) lp_count_log_locked(); pthread_mutex_unlock(&g_lp_mu);
+    }
     if (pn != last_p) {   // 管线建（累计，只数真调 vkCreate 的）：预热带 / 绘制时首遇，图形与计算分开，次数与墙钟毫秒
         last_p = pn; char b[320];
         snprintf(b, sizeof b, "管线建累计：图形 预热 %llu 条 %.1f 毫秒、绘制时首遇 %llu 条 %.1f 毫秒；计算 预热 %llu 条 %.1f 毫秒、绘制时首遇 %llu 条 %.1f 毫秒",
@@ -2754,6 +2779,7 @@ void rp_shader_tally_window(void) {
 void nvk_shader_test_tally_line(char *out, size_t n) { if (out && n) prog_tally_text(out, n); }
 // 测试读数：事实复用放宽开关当下的取值（进程内首次读取），*dflt 回生产缺省——缺省值不在测试里写死，--fact-wide-default 进程只比对两者是否一致
 int nvk_shader_test_fact_wide(int *dflt) { if (dflt) *dflt = NVK_FACT_WIDE_DEFAULT ? 1 : 0; return fact_wide(); }
+void nvk_shader_test_count_line(char *out, size_t n) { if (out && n) { pthread_mutex_lock(&g_lp_mu); lp_count_text(out, n); pthread_mutex_unlock(&g_lp_mu); } }
 void nvk_shader_test_gate_line(char *out, size_t n) { if (out && n) lp_gate_text(out, n); }
 void nvk_shader_test_gate_probe_line(char *out, size_t n) { if (out && n && !lp_gate_probe_text(out, n)) out[0] = 0; }
 void nvk_shader_test_ssbo_line(char *out, size_t n) { if (out && n && !lp_ssbo_text(out, n)) out[0] = 0; }

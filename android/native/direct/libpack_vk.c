@@ -126,6 +126,14 @@ int s2a_libpack_root_state(const char *root) {
     char dir[1200], stale[256];
     return s2a_libpack_open_root(NULL, root, dir, sizeof dir, stale, sizeof stale);
 }
+void s2a_libpack_counts(const struct s2a_libpack *lp, uint32_t *records, uint32_t *shards, uint32_t *shaders) {
+    *records = lp->p.n; *shards = lp->p.nshard; *shaders = 0;
+    for (uint32_t i = 0; i < lp->p.n; i++) {
+        const unsigned k = lp->p.rec[i].kind;
+        *shaders += k == LP_K_BSPV || (k >= LP_K_VGSPV && k < LP_K_VGSPV + 8);
+    }
+}
+
 int s2a_libpack_open_root(struct s2a_libpack **out, const char *root, char *dir, size_t dir_size,
                           char *stale, size_t stale_size) {
     if (out) *out = NULL;

@@ -51,8 +51,9 @@ jobs:
       matrix:
         # 按「跑哪一部分」切，不按档切（12-13）：同一份夹具的 16 遍（基线 + 15 档）都在同一片里，目标文件只编一次。
         #   原先每片 2 档、各把全部六百来个目标从头编一遍，第一档 1500–2300 秒、第二档只要 500–680 秒。
+        #   夹具 5 片 → 8 片（12-13）：夹具三天从 70 个加到 98 个，5 片时第 4 片连着三轮跑满 40 分钟只跑完 10–11 档
         #   各片合起来恰好是全部由 android/tests/vk/sim_shard_test.sh 核（android/test.sh 里跑）
-        shard: [main-0of3, main-1of3, main-2of3, fixtures-0of5, fixtures-1of5, fixtures-2of5, fixtures-3of5, fixtures-4of5]
+        shard: [main-0of3, main-1of3, main-2of3, fixtures-0of8, fixtures-1of8, fixtures-2of8, fixtures-3of8, fixtures-4of8, fixtures-5of8, fixtures-6of8, fixtures-7of8]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:

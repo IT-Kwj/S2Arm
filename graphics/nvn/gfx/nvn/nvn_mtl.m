@@ -3792,11 +3792,20 @@ static int mtl_view_range_ok(id<MTLTexture> b, NSRange lv, NSRange sl, const cha
              (unsigned long)b.textureType, (unsigned long)b.width, (unsigned long)b.height, (unsigned long)b.pixelFormat);
     return 0;
 }
+// The same for the formats: a view in a format Metal cannot lay over the source (an RG8 texture through a BC1_sRGB view, 01007EF00011E000 on an iPad) also ends the process
+static int mtl_view_fmt_ok(id<MTLTexture> b, MTLPixelFormat pf, const char *fn) {
+    if (!b || !mtl_pfv_aborts(b.pixelFormat, pf)) return 1;
+    static _Atomic int reds;
+    if (atomic_fetch_add(&reds, 1) < 16)
+        MLOG("【红】 texture view format %lu over a source of format %lu (%s, %lux%lu): not made (Metal would abort the process)",
+             (unsigned long)pf, (unsigned long)b.pixelFormat, fn, (unsigned long)b.width, (unsigned long)b.height);
+    return 0;
+}
 static id<MTLTexture> mtl_view_(id<MTLTexture> b, MTLPixelFormat pf, MTLTextureType tt, NSRange lv, NSRange sl, const char *fn) {
-    return mtl_view_range_ok(b, lv, sl, fn) ? [b newTextureViewWithPixelFormat:pf textureType:tt levels:lv slices:sl] : nil;
+    return mtl_view_range_ok(b, lv, sl, fn) && mtl_view_fmt_ok(b, pf, fn) ? [b newTextureViewWithPixelFormat:pf textureType:tt levels:lv slices:sl] : nil;
 }
 static id<MTLTexture> mtl_view_sw_(id<MTLTexture> b, MTLPixelFormat pf, MTLTextureType tt, NSRange lv, NSRange sl, MTLTextureSwizzleChannels sw, const char *fn) {
-    return mtl_view_range_ok(b, lv, sl, fn) ? [b newTextureViewWithPixelFormat:pf textureType:tt levels:lv slices:sl swizzle:sw] : nil;
+    return mtl_view_range_ok(b, lv, sl, fn) && mtl_view_fmt_ok(b, pf, fn) ? [b newTextureViewWithPixelFormat:pf textureType:tt levels:lv slices:sl swizzle:sw] : nil;
 }
 #define mtl_view(b, pf, tt, lv, sl) mtl_view_((b), (pf), (tt), (lv), (sl), __func__)
 #define mtl_view_sw(b, pf, tt, lv, sl, sw) mtl_view_sw_((b), (pf), (tt), (lv), (sl), (sw), __func__)
@@ -7462,9 +7471,7 @@ static const uint8_t *srgb_twins(uint32_t f) {
     });
     return f < 256 ? tw[f] : tw[0];
 }
-// 审计 #1565 P1-101：并行预编前瞻（pso_predict_rest_）解析后面换画布的贴图时置 1。前瞻只要画布的像素格式与采样数，此时手头这笔绘制的渲染遍还开着；
-//   图像对象落在没写权限的共享贴图上时不在这里升级（tex_upgrade 经 blit() 结束渲染遍，并把升级拷贝提前到这一遍剩下的绘制写完之前），留给真正换画布时再升级
-static int g_tex_peek;
+static id<MTLTexture> tex_peek(const tex_t *t);   // below: what a render target's format and sample count will be, nothing made
 static uint64_t g_tex_mtl_n;   // calls (tests)
 // ② 解析出的 BC 贴图 r：同存储上 GPU 写过、比它已同步的新的层，按层拷过来（见 g_bcal）。只在提交线程的提交里（拷贝排进命令顺序），前瞻不做
 static id<MTLTexture> bcal_src(const tex_t *w) {   // 写它的那张未压缩贴图现在的 Metal 贴图：按序号，对象没了按共享表（同存储同描述）
@@ -7521,7 +7528,7 @@ static void bcal_copy(const tex_t *t, id<MTLTexture> dst, NvPkg *pk, const tex_t
                                                    (unsigned long long)t->serial, t->d.format, t->d.width, t->d.height, done, (unsigned long long)ew->serial, ew->d.format, (unsigned long long)c);
 }
 static void bcal_sync(const tex_t *t, id<MTLTexture> r) {
-    if (!r || g_bcal_off || !t->mem || !t->pool || g_tex_peek || !g_cb || !on_sub_thread()) return;
+    if (!r || g_bcal_off || !t->mem || !t->pool || !g_cb || !on_sub_thread()) return;
     uint64_t k = (uint64_t)(uintptr_t)t->mem;
     bcal_seen_mark(k, t->pool);
     if (!atomic_load_explicit(&g_bcal_n, memory_order_relaxed)) return;
@@ -7926,8 +7933,6 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct) {
     int dead = t->serial < (1ull << 62) && !nvn_hm_get(&g_tex_live, &t->serial); pthread_mutex_unlock(&g_smu);
     if (shared && dead && !((t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) && !(((id<MTLTexture>)shared).usage & MTLTextureUsageShaderWrite))) { g_ghost_shared++; return shared; }
     if (shared) {
-        if (g_tex_peek && (t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) && !(((id<MTLTexture>)shared).usage & MTLTextureUsageShaderWrite) && !mtl_fmt_depth(((id<MTLTexture>)shared).pixelFormat))
-            return shared;   // 前瞻（g_tex_peek）：升级不改格式与采样数，不登记、不升级
         tex_put(t->serial, shared);
         id<MTLTexture> st = shared;   // an image object over a shared texture made without shader writes: add the use in place (not on depth / stencil formats, which take no image stores)
         if ((t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) && !(st.usage & MTLTextureUsageShaderWrite) && !mtl_fmt_depth(st.pixelFormat)) return tex_upgrade(t, st, MTLTextureUsageShaderWrite, st.pixelFormat);
@@ -8567,7 +8572,7 @@ static void rp_end(void) { if (!g_rlane) geo_run_flush(); if (g_enc) { AP_B;
 // through an RGBA16UI view: one pixel = one 8-byte block, i.e. BC4 encoded on the GPU). Metal can neither attach a compressed format as a colour attachment nor create compressed <-> uncompressed views
 // (the pipeline descriptor validation aborts the process). A BC texture with an uncompressed view whose pixel size equals the block size is drawn through a shadow (bcrt_attach); any other compressed target
 // is left out (a pass with no attachment at all skips its draws), with a red line
-static int mtl_fmt_block(MTLPixelFormat f) { return (f >= MTLPixelFormatBC1_RGBA && f <= MTLPixelFormatBC7_RGBAUnorm_sRGB) || (f >= MTLPixelFormatPVRTC_RGB_2BPP && f < MTLPixelFormatGBGR422); }
+static int mtl_fmt_block(MTLPixelFormat f) { return mtl_pf_block(f); }
 static int nvn_fmt_bc(uint32_t f) { return f >= 0x41 && f <= 0x50; }   // NVN BC1–7 / BC6H formats (0x41 RGB_DXT1 … 0x50 BC6H unsigned)
 static int bc_block_bytes(MTLPixelFormat f) {   // bytes per 4x4 block of a BC format, 0 for other formats
     if (f < MTLPixelFormatBC1_RGBA || f > MTLPixelFormatBC7_RGBAUnorm_sRGB) return 0;
@@ -11532,6 +11537,7 @@ static void *tex_by_id_ptr(int tid) {   // Caller holds g_rmu
             RED_ONCE(86, "Metal cannot create the raw-block view of a compressed texture (NVN format %#x → view %#x): treated as an empty slot", rp->t.d.format, r.v.format);
             return NULL;
         }
+        if (r.v.set_format && !mtl_view_fmt_ok(base, (MTLPixelFormat)pf, __func__)) return NULL;   // before the upgrade below, which would copy the whole texture for a view that cannot exist: an empty slot, as above
         if (r.v.set_format && tex_need_pfv(base.pixelFormat, (MTLPixelFormat)pf) && !(base.usage & MTLTextureUsagePixelFormatView)) {
             base = tex_upgrade_pfv(&rp->t, base, (MTLPixelFormat)pf);
             sg = g_ser_gen;
@@ -15065,7 +15071,9 @@ int nvn_pso_prebuild(long *lines, uint64_t *compiled, uint64_t *written) {
 //   （par_compute_wait，诊断里一停 5–60 秒），之后才进本机归档。这里不等首遇：首帧过后在后台按出包同一份清单（映射表里阶段为 compute 的键 = cs_pipelines.py compute_keys）
 //   逐支编、写进本机归档（同预热的写法：par_write_in_place → par_note → 写手），下一次首遇从本机归档取。只等开局一段：开局那一段照旧由预热（种子里的 C 行）在首帧前建，
 //   这里一条都不挡首帧。描述同 par_compute_（只设 computeFunction），键同 par_ckey(cs, 0)：与随包那份同键，出包机日后出得了这个目标、随包有了，这里就不再做。
-//   一次一支、后台 QoS，游戏自己在编管线（g_par_inflight > 0）时先让；收局（g_par_closing）就停，已写进的留着，下一局按本机归档已有的跳过、接着补。
+//   一次一支、后台 QoS，游戏自己在编管线（g_par_inflight > 0）时先让；收局（g_par_ending）就停，已写进的留着，下一局按本机归档已有的跳过、接着补。
+//   让路与限速（bf_pace）：设备已发热（严重及以上）或这一秒的出帧掉到本局最好那一秒的九成以下，就先不编；至多连让 BF_HOLD_MS，之后放一支过去（一直掉帧的游戏也补得完）。
+//   不掉帧时编一支歇两支的时间（占一颗核至多三分之一）
 //   采样模拟变体（fc ≠ 0）与张量网络程序不补（出包同样不出：前者首遇按需建，后者从不派发）。DM_BUNDLE_FILL=0 关
 static _Atomic int g_bf_state;   // 0 没起 / 1 在跑 / 2 做完 / 3 不用做
 static _Atomic uint64_t g_bf_todo, g_bf_compiled, g_bf_hit, g_bf_skip, g_bf_fail, g_bf_yield;
@@ -15086,6 +15094,27 @@ static NSArray<NSString *> *bf_todo_of(NSDictionary<NSString *, NSString *> *shm
     [o sortUsingSelector:@selector(compare:)];
     return o;
 }
+enum { BF_HOLD_MS = 10000, BF_REST = 2, BF_REST_MAX_MS = 1000 };
+static _Atomic uint64_t g_bf_held, g_bf_held_ns, g_bf_rest_ns;
+typedef struct { uint64_t t, f; double best, cur; } bf_rate;   // 出帧速率：每满一秒算一次
+// 纯函数（单测直接判）：记一次（时刻 ns、帧号），返回这一刻算不算吃紧。thermal：0 正常 1 偏热 2 严重 3 危急，-1 不知道
+static int bf_tight(bf_rate *r, uint64_t now, uint64_t frame, int thermal) {
+    if (!r->t) { r->t = now; r->f = frame; }
+    else if (now - r->t >= 1000000000ull) {
+        r->cur = (double)(frame - r->f) * 1e9 / (double)(now - r->t); r->t = now; r->f = frame;
+        if (r->cur > r->best) r->best = r->cur;
+    }
+    return thermal >= 2 || (r->best >= 10 && r->cur < r->best * 0.9);   // 还没出过像样的帧率时不判
+}
+static void bf_pace(bf_rate *r, uint64_t spent) {
+    uint64_t t0 = bp_now(), rest = spent * BF_REST; if (rest > BF_REST_MAX_MS * 1000000ull) rest = BF_REST_MAX_MS * 1000000ull;
+    while (!atomic_load(&g_par_ending) && !atomic_load(&g_par_closing) && bp_now() - t0 < rest) usleep(5000);
+    atomic_fetch_add(&g_bf_rest_ns, bp_now() - t0);
+    uint64_t t1 = bp_now(); int held = 0;
+    while (!atomic_load(&g_par_ending) && !atomic_load(&g_par_closing) && bp_now() - t1 < BF_HOLD_MS * 1000000ull
+           && bf_tight(r, bp_now(), atomic_load(&g_cur_frame), (int)NSProcessInfo.processInfo.thermalState)) { held = 1; usleep(50000); }
+    if (held) { atomic_fetch_add(&g_bf_held, 1); atomic_fetch_add(&g_bf_held_ns, bp_now() - t1); }
+}
 static void bf_run(void) { @autoreleasepool {
     const char *ev = getenv("DM_BUNDLE_FILL");
     pthread_mutex_lock(&g_par_mu); unsigned long bh = (unsigned long)g_par_bhave.count; NSSet<NSString *> *have = [g_par_have copy] ?: [NSSet set]; pthread_mutex_unlock(&g_par_mu);
@@ -15095,27 +15124,30 @@ static void bf_run(void) { @autoreleasepool {
     if (!todo.count) { atomic_store(&g_bf_state, 2); MLOG("pipeline bundle fill: the package has no compute pipeline archive for this OS (%s), and every compute pipeline is already in this device's archive", g_par_bdir.UTF8String ?: "?"); return; }
     MLOG("pipeline bundle fill: the package has no compute pipeline archive for this OS (%s): %lu compute pipelines to build into this device's archive in the background, one at a time (%lu already there)",
          g_par_bdir.UTF8String ?: "?", (unsigned long)todo.count, (unsigned long)have.count);
-    uint64_t t0 = bp_now(); unsigned long i = 0;
+    uint64_t t0 = bp_now(); unsigned long i = 0; bf_rate rate = {0};
     for (NSString *pc in todo) {
-        if (atomic_load(&g_par_closing)) break;
-        while (atomic_load(&g_par_inflight) > 0 && !atomic_load(&g_par_closing)) { atomic_fetch_add(&g_bf_yield, 1); usleep(20000); }   // 游戏自己在编：先让
+        if (atomic_load(&g_par_ending) || atomic_load(&g_par_closing)) break;
+        while (atomic_load(&g_par_inflight) > 0 && !atomic_load(&g_par_ending) && !atomic_load(&g_par_closing)) { atomic_fetch_add(&g_bf_yield, 1); usleep(20000); }   // 游戏自己在编：先让
+        uint64_t tc = bp_now();
         @autoreleasepool {
             NvShader *cs = warm_shader(pc, 5); NSError *e = nil;
             if (!cs || cs->tensor == 1 || !cs->fn) { atomic_fetch_add(&g_bf_skip, 1); }
             else {
                 uint64_t c0 = atomic_load(&g_par_compiled);
-                par_write_in_place = 1; id ps = par_compute(cs->fn, par_ckey(cs, 0), &e); par_write_in_place = 0;
+                par_write_in_place = 2; id ps = par_compute(cs->fn, par_ckey(cs, 0), &e); par_write_in_place = 0;   // 2 = 补编的，排在预热记下的前面写（par_note）
                 if (!ps) { if (atomic_fetch_add(&g_bf_fail, 1) < 4) MLOG("【黄】 pipeline bundle fill: compute pipeline %s failed: %s", pc.UTF8String, e.localizedDescription.UTF8String ?: "?"); }
                 else atomic_fetch_add(atomic_load(&g_par_compiled) > c0 ? &g_bf_compiled : &g_bf_hit, 1);
             }
         }
+        bf_pace(&rate, bp_now() - tc);
         if (!(++i % 64)) { sh_release_unused(); MLOG("pipeline bundle fill: %lu of %lu done (%llu compiled), %.1f s", i, (unsigned long)todo.count, (unsigned long long)atomic_load(&g_bf_compiled), (bp_now() - t0) / 1e9); }
     }
     sh_release_unused();
     par_drain();   // 写手写完才算补完（之后 App 被杀，下一局照样命中）
-    MLOG("pipeline bundle fill %s: %lu of %lu compute pipelines, %llu compiled, %llu were already compiled in this run, %llu skipped (not loadable / tensor network), %llu failed, gave way to the game's own compiles %llu times, %.1f s",
-         atomic_load(&g_par_closing) ? "stopped at the run's end" : "done", i, (unsigned long)todo.count, (unsigned long long)atomic_load(&g_bf_compiled), (unsigned long long)atomic_load(&g_bf_hit),
-         (unsigned long long)atomic_load(&g_bf_skip), (unsigned long long)atomic_load(&g_bf_fail), (unsigned long long)atomic_load(&g_bf_yield), (bp_now() - t0) / 1e9);
+    MLOG("pipeline bundle fill %s: %lu of %lu compute pipelines, %llu compiled, %llu were already compiled in this run, %llu skipped (not loadable / tensor network), %llu failed, gave way to the game's own compiles %llu times, held back %llu times for heat or a low frame rate (%.1f s), rested %.1f s, %.1f s in all",
+         atomic_load(&g_par_ending) || atomic_load(&g_par_closing) ? "stopped at the run's end" : "done", i, (unsigned long)todo.count, (unsigned long long)atomic_load(&g_bf_compiled), (unsigned long long)atomic_load(&g_bf_hit),
+         (unsigned long long)atomic_load(&g_bf_skip), (unsigned long long)atomic_load(&g_bf_fail), (unsigned long long)atomic_load(&g_bf_yield),
+         (unsigned long long)atomic_load(&g_bf_held), atomic_load(&g_bf_held_ns) / 1e9, atomic_load(&g_bf_rest_ns) / 1e9, (bp_now() - t0) / 1e9);
     atomic_store(&g_bf_state, 2);
 } }
 // 开局预热做完（warm_finish）或没有预热清单（warm_start）时调：首帧之后才开工
@@ -18174,14 +18206,29 @@ static void *prog_peek_ptr(const prog_t *p) {
 //   attach modes and loaded the shaders kicked 362 pipelines of which its draws took 97, and they all queued at the one compiler service with the pipeline the frame waited for.
 //   12-12 起每个预测到的都踢（原先后台在编满 8 条就不再踢）：首遇一律等之后，一次提交里几十条首遇若只并行 8 条，剩下的要等到画到才踢、一条接一条等，
 //   最坏是各条相加；全踢出去并行编，整次提交只等最慢的那条（手头这条先于它们踢，排在前面）
-// 前瞻自己的账（审计 P1-91：首遇密集时它在提交线程上多花多少、其中 tex_mtl 几次）：次数 / 纳秒 / tex_mtl 调用，跟「parallel precompile」那行一起打
+// 前瞻自己的账（审计 P1-91：首遇密集时它在提交线程上多花多少、其中多少张目标还没有宿主贴图、按描述给格式）：次数 / 纳秒 / 张数，跟「parallel precompile」那行一起打
 static uint64_t g_ppr_n, g_ppr_ns, g_ppr_tex;
+// 前瞻解析后面换画布的贴图：只要像素格式、采样数、类型。有宿主贴图的照用；没有的按描述给一张同格式、同采样数、同类型的小替身（按这三样缓存，从不画、不绑）。
+//   不建真贴图、不填初始内容、不登记、不升级：手头这笔绘制的渲染遍（或几何分道）还开着，而且后面那一遍要的是画到它时的存储内容，不是现在的。
+//   原先调 tex_mtl：目标的存储被 GPU 画过、还没落回游戏内存时，填初始内容要先落回 → 提交 → 几何分道里提交，自检中止整局（010074F013262000，v0.8.3 第 8263 帧）
+static id<MTLTexture> tex_peek(const tex_t *t) {
+    if (!t || !t->serial || t->magic != MAGIC('T', 'E', 'X', 0) || t->d.target == NVN_TEXTURE_TARGET_BUFFER) return nil;
+    id o = tex_get(t->serial); if ([o isKindOfClass:[NvPkg class]]) o = ((NvPkg *)o)->tex;
+    if (!o) { alias_key ak; alias_key_of(&ak, t); pthread_mutex_lock(&g_smu); o = hm_get_id(&g_alias, &ak); pthread_mutex_unlock(&g_smu); }
+    if ([o conformsToProtocol:@protocol(MTLTexture)]) return o;
+    MTLTextureDescriptor *d = tex_desc_fit(t, 0, rs_fit_tex(t)); if (!d) return nil;
+    g_ppr_tex++;
+    static NSMutableDictionary<NSNumber *, id<MTLTexture>> *st; if (!st) st = [NSMutableDictionary new];
+    NSNumber *k = @((uint64_t)d.pixelFormat << 16 | (uint64_t)d.sampleCount << 8 | (uint64_t)d.textureType); id<MTLTexture> m = st[k];
+    if (!m) { int bk = mtl_fmt_block(d.pixelFormat); d.width = d.height = bk ? 12 : 1; d.depth = d.arrayLength = d.mipmapLevelCount = 1; if ((m = [g_dev newTextureWithDescriptor:d])) st[k] = m; }
+    return m;
+}
 static void pso_predict_rest_(void);
 static void pso_predict_rest(void) {
     if (!g_exec_next) return;
-    uint64_t t0 = bp_now(), x0 = g_tex_mtl_n;
+    uint64_t t0 = bp_now();
     pso_predict_rest_();
-    g_ppr_n++; g_ppr_ns += bp_now() - t0; g_ppr_tex += g_tex_mtl_n - x0;
+    g_ppr_n++; g_ppr_ns += bp_now() - t0;
 }
 static void pso_predict_rest_(void) {
     // state_op also writes the pass state R (OP_SCISSOR: R.sc / R.has_sc), not only S: restored with S below, as fz_probe_cov2 does. Before firstuse-pso the lookahead almost never ran
@@ -18197,10 +18244,8 @@ static void pso_predict_rest_(void) {
         if (!fz_next(&cur, &q, &hq, &aq)) break;
         if (hq.op == OP_SET_RT) {
             p_set_rt rb; const p_set_rt *r = set_rt_rec(aq, hq.size, &rb); memset(cf, 0, sizeof cf); dfull = sfull = 0; samples = 1;
-            g_tex_peek = 1;   // 只取格式 / 采样数（见 g_tex_peek）
-            for (int i = 0; i < r->n && i < 8; i++) { id<MTLTexture> t = r->color[i] ? tex_mtl(r->color[i]) : nil; if (t && rt_dup_slot(r, i)) { MTLPixelFormat spf; if (!rtdup_no(r, i, t, &spf)) { cf[i] = (uint32_t)spf; samples = (uint32_t)t.sampleCount; } continue; }   /* a slot attached twice: its shadow's format, or not attached (rtdup_attach) */ if (t && nvn_fmt_bc(r->color[i]->d.format) && mtl_fmt_block(t.pixelFormat)) t = nil; if (t) { MTLPixelFormat dpf; cf[i] = bcdec_view(r->color[i], t, &r->cview[i], r->has_cview[i], &dpf) ? (uint32_t)dpf : (uint32_t)rt_view_fmt(t, &r->cview[i], r->has_cview[i]); samples = (uint32_t)t.sampleCount; } }   // 无 BC 的块影子按视图格式（bcdec_attach）   // compressed BC targets are never attached (see attach); on a GPU without BC the storage is decoded and IS attached, so predict its real format
-            id<MTLTexture> dt = r->depth ? tex_mtl(r->depth) : nil;
-            g_tex_peek = 0;
+            for (int i = 0; i < r->n && i < 8; i++) { id<MTLTexture> t = r->color[i] ? tex_peek(r->color[i]) : nil; if (t && rt_dup_slot(r, i)) { MTLPixelFormat spf; if (!rtdup_no(r, i, t, &spf)) { cf[i] = (uint32_t)spf; samples = (uint32_t)t.sampleCount; } continue; }   /* a slot attached twice: its shadow's format, or not attached (rtdup_attach) */ if (t && nvn_fmt_bc(r->color[i]->d.format) && mtl_fmt_block(t.pixelFormat)) t = nil; if (t) { MTLPixelFormat dpf; cf[i] = bcdec_view(r->color[i], t, &r->cview[i], r->has_cview[i], &dpf) ? (uint32_t)dpf : (uint32_t)rt_view_fmt(t, &r->cview[i], r->has_cview[i]); samples = (uint32_t)t.sampleCount; } }   // 无 BC 的块影子按视图格式（bcdec_attach）   // compressed BC targets are never attached (see attach); on a GPU without BC the storage is decoded and IS attached, so predict its real format
+            id<MTLTexture> dt = r->depth ? tex_peek(r->depth) : nil;
             if (dt) { MTLPixelFormat f = dt.pixelFormat; samples = (uint32_t)dt.sampleCount;
                 dfull = f != MTLPixelFormatStencil8 ? (uint32_t)f : 0; sfull = (f == MTLPixelFormatStencil8 || f == MTLPixelFormatDepth32Float_Stencil8) ? (uint32_t)f : 0; }
             df = dfull; sf = sfull; continue;
@@ -18231,7 +18276,7 @@ static void pso_predict_rest_(void) {
     memcpy(&S, &Ssave, sizeof S); R = Rsave; args_dirty_all(); g_pso_dirty = pso_dirty; g_dss_dirty = dss_dirty; prog_resolve();
     static uint64_t logged; if (g_pp_kicked > (uint64_t)kicked0 && (++logged <= 20 || !(logged & (logged - 1))))   // the first 20, then every power of two
         MLOG("parallel precompile #%llu: %d draws left in this submission, %d pipelines handed to the background (so far kicked %llu, taken by their draw %llu, dropped untaken %llu); "
-             "before this one %llu lookaheads, %.1f ms on the submit thread, %llu tex_mtl calls", (unsigned long long)logged,
+             "before this one %llu lookaheads, %.1f ms on the submit thread, %llu targets not made yet (format from the description)", (unsigned long long)logged,
              draws, (int)g_pp_kicked - kicked0, (unsigned long long)g_pp_kicked, (unsigned long long)g_pp_taken, (unsigned long long)g_pp_dropped,
              (unsigned long long)g_ppr_n, g_ppr_ns / 1e6, (unsigned long long)g_ppr_tex);
 }

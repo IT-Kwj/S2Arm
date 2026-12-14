@@ -471,6 +471,7 @@ def engine_lib_id(c, gid):
 
 def cache_key(c, gid, direct, want):
     """重编结果的键：同链同代数、引擎出库的印章三项相同（engine_lib_id）、同一份原库（印章 inputs.tsv + 键表 keys.tsv，认游戏内容）重编出的库相同。
+    印章三项只管「怎么翻」，管不到「抽全了没有」：抽没抽全由 extract_complete 在存、取两头各核一遍，不进键（完整的库换一版启动器照用，不重编）。
     不认提交号：换一棵引擎树、翻译器与配置没动，缓存照用（测试链每局一棵树）。引擎三项算不出 → None"""
     import host_update
     eid = engine_lib_id(c, gid)
@@ -483,10 +484,25 @@ def cache_key(c, gid, direct, want):
     return h.hexdigest()[:32]
 
 
+def extract_complete(direct):
+    """这份重编结果是不是抽全了着色器的（随库 direct_lib.json）。没抽全的不进缓存、缓存里已有的不认，照常重编：
+    12-14 实测，0.8.2 在 Windows 上丢一路抽取、重编出的残缺库进了缓存，0.8.3 算出同一个键直接换上，应有 115 支仍是 3 支，记成本版后再也不提示。
+    离线 0 支（运行时现编空库）、读不到计数 = 没抽全。0.8.4 起出库时写明漏了几处（extract_lost）；更早的没有这一项，按 S2Arm 抽取 0 支认那一路整步作废
+      （真的本来就 0 支的款会多重编一次，重编出的带 extract_lost，之后照用）"""
+    direct = Path(direct)
+    if (direct / "runtime_only.txt").is_file():
+        return False
+    try:
+        j = json.loads((direct / "direct_lib.json").read_text(encoding="utf-8"))
+        return j["built"] > 0 and (j["extract_lost"] == 0 if "extract_lost" in j else j["merge"]["s2arm"] > 0)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def _cache_get(c, gid, key):
     d = _cache_dir(c, gid)
     try:
-        return d / "direct" if (d / "key").read_text(encoding="utf-8").strip() == key and lib_dir(d / "direct") else None
+        return d / "direct" if (d / "key").read_text(encoding="utf-8").strip() == key and lib_dir(d / "direct") and extract_complete(d / "direct") else None
     except OSError:
         return None
 
@@ -590,8 +606,10 @@ def rechain_ios(c, gid, mode="now"):
                     layout.update_info(c, gid, ios={**(layout.game_info(c, gid).get("ios") or {}), "dmshChain": want["dmshChain"], "builtBy": bb, "libKept": bb})
                 return "kept"
             key = key or cache_key(c, gid, direct, want)
-            if key is None:   # 引擎三项算不出：不进缓存，直接换上这次重编的
+            if key is None or not extract_complete(new):   # 引擎三项算不出、这次没抽全：不进缓存，直接换上这次重编的
                 with _install_lock(c, gid, mode):
+                    if mode == "bg" and key is not None and cache_key(c, gid, direct, want) != key:   # 同下：重编期间资源包换了，不换
+                        return "skip"
                     _install_lib(c, gid, layout.game_info(c, gid).get("ios") or {}, want, new)
                 return "updated"
             hit = _cache_put(c, gid, key, new)
