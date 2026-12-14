@@ -62,11 +62,14 @@ inline std::vector<unsigned> capacity_cpus(const std::vector<CpuCapacity>& cpus,
     return {};
 }
 
-// 闲时降帧（idle_pace.c）主动把上屏拉长到 30 帧节拍；此时不把帧间隔判成加载卡顿，避免误唤醒大核。
+// 上屏停了多久算加载卡顿。闲时降帧（idle_pace.c）主动把上屏拉长到 33 毫秒一次，抖一下就过 50 毫秒，会误唤醒大核，
+// 所以闲时门槛放到 100 毫秒。不能闲时一律不判：闲时标志只在下一次上屏或有输入时才清，画面静止时游戏自己转进加载，
+// 上屏停住、标志一直是 1，整段加载就都用不上大核。
+inline constexpr uint64_t PRESENT_STALL_NS = 50000000ULL, PRESENT_STALL_IDLE_NS = 100000000ULL;
 inline bool present_stalled(uint64_t present_cnt, uint64_t last_present_ns,
-                            uint64_t now_ns, bool idle_active,
-                            uint64_t threshold_ns = 50000000ULL) {
-    return !idle_active && present_cnt > 0ULL && last_present_ns > 0ULL &&
+                            uint64_t now_ns, bool idle_active) {
+    const uint64_t threshold_ns = idle_active ? PRESENT_STALL_IDLE_NS : PRESENT_STALL_NS;
+    return present_cnt > 0ULL && last_present_ns > 0ULL &&
            now_ns > last_present_ns && (now_ns - last_present_ns) > threshold_ns;
 }
 }
