@@ -1076,8 +1076,14 @@ static void pp_side(uint64_t me) { uint32_t tag = s2a_thread_current();
     for (int i = 0; i < 10000; i++) { pp_lock(tag); while (atomic_load(&g_pp_turn) != (int)me) { uint64_t r[31] = {(uint64_t)&g_pp_mu, (uint64_t)&g_pp_k[me], tag, (uint64_t)-1}; svc_thread(0x1C, r); }
         atomic_store(&g_pp_turn, !me); pp_unlock(tag); uint64_t q[31] = {(uint64_t)&g_pp_k[!me], 1}; svc_thread(0x1D, q); atomic_fetch_add(&g_pp_n[me], 1); }
     uint64_t e[31] = {0}; svc_thread(0x0A, e); }
+static uint32_t g_mw_mu[2], g_mw_k[2]; static _Atomic int g_mw_n[2];   // 互相叫醒：两边同时叫对方，再各自限时等（叫空了靠超时走，不算错）
+static void mw_side(uint64_t me) { uint32_t tag = s2a_thread_current();
+    for (int i = 0; i < 5000; i++) { uint64_t q[31] = {(uint64_t)&g_mw_k[!me], 0}; svc_thread(0x1D, q); __atomic_store_n(&g_mw_mu[me], tag, __ATOMIC_SEQ_CST);
+        uint64_t r[31] = {(uint64_t)&g_mw_mu[me], (uint64_t)&g_mw_k[me], tag, 200000}; svc_thread(0x1C, r); atomic_fetch_add(&g_mw_n[me], 1); }
+    uint64_t e[31] = {0}; svc_thread(0x0A, e); }
 static uint32_t wl_spawn(void (*f)(uint64_t), uint64_t arg, int core);
 void wp_pingpong(int *a, int *b); void wp_pingpong(int *a, int *b) { wl_spawn(pp_side, 0, 0); wl_spawn(pp_side, 1, 1); for (int i = 0; i < 20000 && (atomic_load(&g_pp_n[0]) < 10000 || atomic_load(&g_pp_n[1]) < 10000); i++) usleep(1000); *a = atomic_load(&g_pp_n[0]); *b = atomic_load(&g_pp_n[1]); }
+void wp_mutual(int *a, int *b); void wp_mutual(int *a, int *b) { wl_spawn(mw_side, 0, 0); wl_spawn(mw_side, 1, 1); for (int i = 0; i < 20000 && (atomic_load(&g_mw_n[0]) < 5000 || atomic_load(&g_mw_n[1]) < 5000); i++) usleep(1000); *a = atomic_load(&g_mw_n[0]); *b = atomic_load(&g_mw_n[1]); }
 // 「状态改完、宿主唤醒还没发」这一小段里的插队：钩子把发信号方停在那里，主线程插进来做事，再放行。判据都是最后没有人该醒没醒
 static _Atomic int g_wp_in, g_wp_go, g_wp_ret; static uint32_t g_wp_addr, g_wp_mu, g_wp_key, g_wp_key2;
 int s2a_test_host_wakes(void); int s2a_test_exited(uint32_t h); void s2a_test_stop_flag(void);
@@ -1134,7 +1140,10 @@ static void wp_cases(void) {
     g_case = "插队 一次叫醒多个"; h = wp_start(3, 7, w, 0); ok = wp_until(wp_ret, 7, 10000); CHECK(ok == 7 && !g_wp_mu, "插队 条件键一次叫醒 7 个：醒来 期望 7 → %d，锁字 期望 0 → %#x", ok, g_wp_mu);
     h = wp_start(4, 7, w, 1); b = s2a_test_host_wakes(); atomic_store(&g_wp_go, 1); ok = wp_until(wp_ret, 7, 10000); CHECK(ok == 7 && s2a_test_host_wakes() - b == 4, "插队 地址一次叫醒 7 个：醒来 期望 7 → %d，其中攒着发的 期望 %d → %d", ok, 4, s2a_test_host_wakes() - b);
     s2a_test_wake_pending = NULL;
-    g_case = "插队 来回一万次"; { extern void wp_pingpong(int *, int *); int x = 0, y = 0; wp_pingpong(&x, &y); CHECK(x == 10000 && y == 10000, "插队 两条线程用条件键来回一万次：期望 10000 10000 → %d %d", x, y); }
+    g_case = "插队 来回一万次"; { extern void wp_pingpong(int *, int *); uint64_t s2a_test_wl_capped(void); uint64_t c0 = s2a_test_wl_capped(); int x = 0, y = 0; wp_pingpong(&x, &y); int c = (int)(s2a_test_wl_capped() - c0);
+        CHECK(x == 10000 && y == 10000 && !c, "插队 两条线程用条件键来回一万次：期望 10000 10000 → %d %d；等满上限 期望 0 → %d", x, y, c);
+        g_case = "插队 互相叫醒"; extern void wp_mutual(int *, int *); c0 = s2a_test_wl_capped(); wp_mutual(&x, &y); c = (int)(s2a_test_wl_capped() - c0);
+        CHECK(x == 5000 && y == 5000 && !c, "插队 两条线程同时互相叫醒五千次：期望 5000 5000 → %d %d；等满上限 期望 0 → %d", x, y, c); }
     // 收局放最后：标志置上以后这个进程里的游戏线程都会退出
     g_case = "插队 收局"; h = wp_start(1, 1, w, 1); b = s2a_test_host_wakes(); s2a_test_stop_flag(); atomic_store(&g_wp_go, 1);
     for (int i = 0; i < 10000 && !(s2a_test_exited(h) && s2a_test_exited(w[0])); i++) usleep(1000);

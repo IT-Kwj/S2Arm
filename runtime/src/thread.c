@@ -98,11 +98,12 @@ typedef struct thr {
     int started, exited, cancel, closed;
     int pins;                          // 持 G 改：系统调用查到对象后、放开 G 用完前钉住，thr_free 见钉不放（暂停 / 取上下文）
     pthread_t pt; pthread_cond_t cv;
+    // 发信号攒到返回游戏前才叫醒（wake_flush）：wl_on = 这次系统调用可以攒，wl = 攒着的；sigs = 还有几次唤醒没发到本线程（最高位 = 已经有人想释放）；
+    //   wl_from = 最近一次叫醒本线程的那一方的 Mach 线程口（持 G 写；wl_settle 让核给它）
+    struct { struct thr *t; int kq; } wl[WL_MAX]; int wl_n, wl_on; _Atomic uint32_t sigs; unsigned wl_from;
 #if defined(__APPLE__)
     mach_port_t mport;
     int kqw, kqfd; // Apple timed waits use this thread-owned kqueue.
-    // 发信号攒到返回游戏前才叫醒（wake_flush）：wl_on = 这次系统调用可以攒，wl = 攒着的；sigs = 还有几次唤醒没发到本线程（最高位 = 已经有人想释放）
-    struct { struct thr *t; int kq; } wl[WL_MAX]; int wl_n, wl_on; _Atomic uint32_t sigs;
     // 即时存档：冻结时停在游戏原代码里（忙等，不进门）的线程被 Mach 挂住，记下完整寄存器现场（恢复时装回、从原指令接着跑）
     int snap_run; struct snap_mach_ctx *snap_mc;   // 即时存档：Mach 挂住时的现场（用时才分配；开关关着恒空）
     // 停稳 ack（同安卓同名字段，审计 P1-49）：持 G 写。目标自己进 pause_park 时置；pwait = 暂停方代置（目标在系统调用里 / Mach 挂在游戏代码里），恢复方收回
@@ -681,15 +682,22 @@ static void wake_flush(thr_t *me) {
         glock(); for (thr_t *o = g_all; o; o = o->all) if (o == t) { if (t->exited && t->closed) thr_free(t); break; } pthread_mutex_unlock(&G);
     }
 }
-// 被叫醒的一方回游戏前：叫醒它的那一方还没从「发唤醒」的宿主调用里出来，就等它出来。宿主上这个调用自己要 10–18 µs（CPU 2–6 µs，真机读数），
-//   对方早已在别的核上跑起来；真机上发信号的一方总是先回到游戏。只认计数、不拿锁；对方发完必清计数（停住之前也先发完），到上限只防万一
+// 被叫醒的一方回游戏前：叫醒它的那一方还没从「发唤醒」的宿主调用里出来，就等它出来。宿主上这个调用墙钟 10–18 µs、CPU 只 2–6 µs（真机读数）：
+//   对方档位高，常常正好占了叫醒方的核，叫醒方停在调用里出不来；真机上发信号的一方总是先回到游戏。
+//   等法 = 指名把核让给叫醒方、自己临时降到最低档（thread_switch）：自旋或普通让核会把档位低的叫醒方继续压着（真机 20 局等满 2 ms 34 次）；
+//   用锁等也不行，叫醒方放锁时又要发一次宿主唤醒，同一个毛病再来一遍。叫醒方清计数是一条原子写，不进内核。
+//   不会互等：能攒唤醒的三种系统调用自己都不阻塞，被叫醒的线程手里不会有没发完的唤醒；叫醒方从攒到发完之间也不等别人（要停住就先发）。
+//   上限只防万一，到了打日志
 static uint64_t g_wl_cap_ns = 2000000; static _Atomic uint64_t g_wl_capped;
 static void wl_settle(thr_t *t) {
     uint64_t t0 = now_ns();
     while (atomic_load_explicit(&t->sigs, memory_order_acquire) & ~WL_DEAD) {
-        uint64_t d = now_ns() - t0;
-        if (d > g_wl_cap_ns) { uint64_t k = atomic_fetch_add(&g_wl_capped, 1) + 1; if (k <= 4 || !(k & (k - 1))) LOG("线程 id %llu 回游戏前等叫醒方发完唤醒超过 %llu µs，不再等（累计 %llu 次）", (unsigned long long)t->id, (unsigned long long)(g_wl_cap_ns / 1000), (unsigned long long)k); return; }
-        if (d < 30000) __asm__ volatile("isb"); else sched_yield();
+        if (now_ns() - t0 > g_wl_cap_ns) { uint64_t k = atomic_fetch_add(&g_wl_capped, 1) + 1; if (k <= 4 || !(k & (k - 1))) LOG("线程 id %llu 回游戏前等叫醒方发完唤醒超过 %llu µs，不再等（累计 %llu 次）", (unsigned long long)t->id, (unsigned long long)(g_wl_cap_ns / 1000), (unsigned long long)k); return; }
+#if defined(__APPLE__)
+        thread_switch(t->wl_from, SWITCH_OPTION_DEPRESS, 1);
+#else
+        sched_yield();
+#endif
     }
 }
 static void wake(thr_t *t, int64_t res) {
@@ -704,7 +712,11 @@ static void wake(thr_t *t, int64_t res) {
     //   随后才去等，回信已经过去（01006BB00C6F0000 加载卡死：任务线程不带条件地等主线程回信）。真机上发信号的一方几微秒就回到游戏。
     //   只挪到最后还不够：发唤醒的宿主调用本身就够对方跑完那一小段（修后头 3 局卡 2 局），所以对方回游戏前还要等本方发完（wl_settle）
     thr_t *self = thread_current_or_null();
-    if (self && self != t && self->wl_on && self->wl_n < WL_MAX) { atomic_fetch_add(&t->sigs, 1); self->wl[self->wl_n].t = t; self->wl[self->wl_n++].kq = kq; }
+    if (self && self != t && self->wl_on && self->wl_n < WL_MAX) {
+#if defined(__APPLE__)
+        t->wl_from = self->mport;
+#endif
+        atomic_fetch_add(&t->sigs, 1); self->wl[self->wl_n].t = t; self->wl[self->wl_n++].kq = kq; }
     else wake_host(t, kq);
     // 同核高优先级唤醒让先（Horizon：被唤醒的线程掩码只含本核、优先级更高 → 立即抢占唤醒方，直到它再阻塞；Metroid Dread 播放器靠它保序，
     //   见 docs/研究/虚拟核与轻量调度语义.md §1）。只记下来，唤醒方在系统调用返回游戏前等（peer_yield），持 G 时不等
@@ -4163,6 +4175,7 @@ void *s2a_thread_tlr(void) { thr_t *t = thread_current_or_null(); return t ? t->
 // t_thread ⑨：线程此刻持有的虚拟核（-1 = 未持有；句柄无效 -2）
 int s2a_test_blocked(uint32_t h) { glock(); thr_t *t = h_obj(h, S2A_OBJ_THREAD); int b = t && t->wkind; pthread_mutex_unlock(&G); return b; }   // 该线程此刻在等待队列里（已阻塞）
 void s2a_test_wl_cap(uint64_t ns) { g_wl_cap_ns = ns; }
+uint64_t s2a_test_wl_capped(void) { return atomic_load(&g_wl_capped); }
 int s2a_test_exited(uint32_t h) { glock(); thr_t *t = h_obj(h, S2A_OBJ_THREAD); int b = !t || t->exited; pthread_mutex_unlock(&G); return b; }
 int s2a_test_held_core(uint32_t h) { glock(); thr_t *t = h_obj(h, S2A_OBJ_THREAD); int c = t ? t->held_core - 1 : -2; pthread_mutex_unlock(&G); return c; }
 int s2a_test_parked(uint32_t h) { glock(); thr_t *t = h_obj(h, S2A_OBJ_THREAD); int v = t && atomic_load(&t->pause) && atomic_load(&t->paused_ack) && !t->pwait; pthread_mutex_unlock(&G); return v; }   // 目标自己停进了 pause_park（ack 不是暂停方代发的）
