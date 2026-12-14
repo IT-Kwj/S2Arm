@@ -46,6 +46,8 @@ struct s2a_libpack;   // 不透明句柄（lp_pack 本体在 .c 里，句柄由 
 // 成功时 *out 为 malloc 的句柄，调用方 s2a_libpack_close 释放。
 int s2a_libpack_open(struct s2a_libpack **out, const char *dir);
 void s2a_libpack_close(struct s2a_libpack *lp);
+// 这份库里有多少：记录条数、分片数（与 iOS「direct library container」行同口径）、着色器支数（SPIR-V 段数，含几何的各输入图元版）
+void s2a_libpack_counts(const struct s2a_libpack *lp, uint32_t *records, uint32_t *shards, uint32_t *shaders);
 
 // 资源根（<revision>）下的出包预编库和本版合不合：引擎开库（nvk_shader.c libpack_for_locked）与 App 扫库
 //   （NativeBridge.libraryState → GameLibrary 标「需更新」）共用这一处判据，不各写一份。

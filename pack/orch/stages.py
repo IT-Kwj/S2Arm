@@ -26,7 +26,7 @@ import tempfile
 import time
 
 from .bash import find_bash
-from .roots import REPO, Roots, copy_file, git, is_link, plain_entries, read, remove_owned, snapshot, text
+from .roots import REPO, Roots, SWEEP_WAIT, copy_file, git, is_link, plain_entries, read, remove_owned, snapshot, text
 
 
 # 按身份缓存的工具目录（<运行根>/s2arm/bin/<前缀><身份>）只留在用的：每次取用给当前身份的目录记一次「最近用过」（改 mtime），
@@ -50,7 +50,7 @@ def evict_tool_cache(dest, prefix, now=None):
         try:
             if is_link(old) or now - old.stat().st_mtime < TOOL_CACHE_GRACE_S:
                 continue
-            remove_owned(old)
+            remove_owned(old, SWEEP_WAIT)
             removed.append(old.name)
         except OSError:
             continue
