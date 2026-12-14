@@ -1111,6 +1111,7 @@ def no_pipelines_notes(d):
 def base_pipelines_note(c, root, tgts, unknown, src="", win=None):
     """出包收尾：这款有 Metal 直连库、包里却一份随包基础管线都没有 → 完成页明说没带上、为什么（不拦出包）；
     Windows 出包机的 Metal 工具出不了某个系统大版本（12-02：Windows 出包机的 32023.850 出不了 iOS 27）→ 明说缺了哪个大版本；
+    计划就是 0 对的大版本（计数文件「0 / 0」：没有可提前编的，什么都没失败、玩家也没有可做的）不提，出包日志里有一行；
     按常见机型表出的 → 明说出了哪几款、别的设备会现编。原先这一段出不了只在出包日志里打一行黄字（12-02 维护者：失败不许悄悄用旧的）"""
     d = Path(root) / "shaders/direct"
     if (d / "runtime_only.txt").is_file() or not any(p.is_file() for p in d.glob("b-*/lib.idx") if not p.parent.name.endswith("-vk")):
@@ -1118,6 +1119,15 @@ def base_pipelines_note(c, root, tgts, unknown, src="", win=None):
     have = {p.name for p in d.glob("pipelines*") if any(p.glob("p*.mtl4archive*"))}
     out = []
     win = os.name == "nt" if win is None else win
+    try:
+        rows = (Path(root) / ".stage_direct_cpso.count").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        rows = []
+    none = {r.split("\t")[0] for r in rows if r.split("\t")[1:3] == ["0", "0"]}   # 没有可提前编的
+    if tgts and none:
+        tgts = [t for t in tgts if not {f"pipelines.ios{int(t.get('os') or 0)}", "pipelines"} & none]
+        if not tgts and not have:
+            return None
     if tgts and (win or have):   # 要的系统大版本里有没出的（全没出走下面那几句）
         miss = sorted({int(t.get("os") or 0) for t in tgts} - {int(n[len("pipelines.ios"):]) for n in have if n[len("pipelines.ios"):].isdigit()} - {0}, reverse=True)
         if miss and (win or any(n.startswith("pipelines.ios") for n in have)):
@@ -1132,10 +1142,6 @@ def base_pipelines_note(c, root, tgts, unknown, src="", win=None):
         why = f"随包管线按常见机型出了：{names}；你的设备不在其中的话，首次遇到的画面会现编"
         c.diagnostic(why, code="base_pipelines_default", severity="warning"); out.append(why)
     part = []   # 出了但没出全的（出包阶段在产物根写 .stage_direct_cpso.count：目录名 \t 出 \t 共，base_pipelines.py --count）：12-09 一款 23 对只出 2 对，原先包里有就不提
-    try:
-        rows = (Path(root) / ".stage_direct_cpso.count").read_text(encoding="utf-8").splitlines()
-    except OSError:
-        rows = []
     for row in sorted(rows):
         try:
             v, got, total = row.split("\t")[:3]; got, total = int(got), int(total)

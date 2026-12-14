@@ -57,6 +57,10 @@ for OSV in $VS; do
   if [ "$rc" != 0 ] && [ "$rc" != 3 ]; then root_abort "$G" "$TAG"; soft "cs_pipelines.py（${PLAT} ${OSV}）退出 ${rc}：$(tail -1 <<< "$o" | cut -c1-200)"; fi
   ob=$("$PY" "$R/graphics/tools/direct/base_pipelines.py" "$W/shaders/direct" "$P" --count "$CNT" --plat "$PLAT" --os "$OSV" $(printf -- '--arch %s ' $ARCHS) --cache "$C/store/cpso" -j "${S2A_JOBS:-${J:-$(getconf _NPROCESSORS_ONLN)}}" 2>&1); rb=$?
   if [ "$rb" != 0 ] && [ "$rb" != 3 ]; then root_abort "$G" "$TAG"; soft "base_pipelines.py（${PLAT} ${OSV}）退出 ${rb}：$(tail -1 <<< "$ob" | cut -c1-200)"; fi
+  if [ "$rc" = 3 ] && [ -f "$CNT" ]; then
+    awk -F'\t' -v d="$PD" '!($1 == d && $3 == 0)' "$CNT" > "$CNT.t" || { root_abort "$G" "$TAG"; exit 1; }
+    mv "$CNT.t" "$CNT" || { root_abort "$G" "$TAG"; exit 1; }
+  fi   # 计算管线有没编成的：抹掉基础管线「0 / 0」那行，完成页不当成没有可编的
   [ "$rc" = 3 ] && NOTE="${NOTE}；🟡 ${PLAT} ${OSV} 有支计算管线没编成，照旧首遇现编（$(grep -c '^【黄】计算管线' <<< "$o") 条示例见日志）"
   [ "$rb" = 3 ] && NOTE="${NOTE}；🟡 ${PLAT} ${OSV} 有对的拉取基础管线没编成，照旧设备后台建（$(grep -c '^【黄】拉取基础管线' <<< "$ob") 条示例见日志）"
   grep '^【黄】' <<< "$o" | head -8; grep '^【黄】' <<< "$ob" | head -8
