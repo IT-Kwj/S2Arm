@@ -54,13 +54,17 @@ final class TouchBehavior {
     static final int MAX_REGIONS = 10;
 
     static final class Stick {
-        static final Stick PLAIN = new Stick(false, false, 0, false, null);
+        static final Stick PLAIN = new Stick(false, false, 0, false, null, 0, 0.0);
         final boolean floating, fullTilt, tapPulse;
         final int pulseMs;
         final double[] swipeArea;   // {x0, y0, x1, y1}; null: none
-        Stick(boolean floating, boolean fullTilt, int pulseMs, boolean tapPulse, double[] swipeArea) {
+        final int radialSectors;    // 0: normal analog; 2..28: fixed sector radial wheel
+        final double radialStartDeg; // polar angle (deg, 0=right, 90=up, 180=left) of sector 0
+        Stick(boolean floating, boolean fullTilt, int pulseMs, boolean tapPulse, double[] swipeArea,
+              int radialSectors, double radialStartDeg) {
             this.floating = floating; this.fullTilt = fullTilt; this.pulseMs = pulseMs; this.tapPulse = tapPulse;
             this.swipeArea = swipeArea;
+            this.radialSectors = radialSectors; this.radialStartDeg = radialStartDeg;
         }
     }
 
@@ -213,12 +217,22 @@ final class TouchBehavior {
     }
 
     private static Stick stick(Object json) {
-        Map<String, Object> s = fields(json, "stick", "floating", "fullTilt", "pulseMs", "tapPulse", "swipeArea");
+        Map<String, Object> s = fields(json, "stick",
+                "floating", "fullTilt", "pulseMs", "tapPulse", "swipeArea", "radialSectors", "radialStartDeg");
+        boolean floating = bool(s, "floating");
         int pulse = s.containsKey("pulseMs") ? integer(s.get("pulseMs"), 16, 1000) : 0;
         boolean tap = bool(s, "tapPulse");
         require(!tap || pulse > 0, "tapPulse needs pulseMs");
         boolean fullTilt = bool(s, "fullTilt");
         require(!(fullTilt && pulse > 0), "fullTilt and pulseMs exclude each other");
+        int radialSectors = s.containsKey("radialSectors") ? integer(s.get("radialSectors"), 2, 28) : 0;
+        double radialStartDeg = s.containsKey("radialStartDeg") ? number(s.get("radialStartDeg")) : 0.0;
+        if (s.containsKey("radialStartDeg")) {
+            require(radialSectors >= 2, "radialStartDeg needs radialSectors");
+            require(radialStartDeg >= -360.0 && radialStartDeg <= 360.0, "radialStartDeg outside [-360, 360]");
+        }
+        require(!(radialSectors > 0 && floating), "radialSectors and floating exclude each other");
+        require(!(radialSectors > 0 && pulse > 0), "radialSectors and pulseMs exclude each other");
         double[] swipe = null;
         if (s.containsKey("swipeArea")) {
             require(pulse > 0, "swipeArea needs pulseMs");
@@ -228,7 +242,7 @@ final class TouchBehavior {
             for (int i = 0; i < 4; i++) { swipe[i] = number(r.get(i)); require(swipe[i] >= 0 && swipe[i] <= 1, "swipeArea outside [0, 1]"); }
             require(swipe[2] > swipe[0] && swipe[3] > swipe[1], "swipeArea is empty");
         }
-        return new Stick(bool(s, "floating"), fullTilt, pulse, tap, swipe);
+        return new Stick(floating, fullTilt, pulse, tap, swipe, radialSectors, radialStartDeg);
     }
 
     private static Page page(Object json) {
