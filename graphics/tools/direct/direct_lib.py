@@ -306,6 +306,23 @@ def fail_why(log):
     return l.replace('\r', '')[:160]
 
 
+def keep_failed_logs(ms, w, tid):
+    """出库失败、删临时目录之前：看门狗停之前抓的调用栈写在第一个被盯目录里（Metal 编批是 ms，马上要删；安卓是 w/vk），挪进 w；
+    再把 w/build.log 和各份调用栈拷进产物根旁的 .failed/（诊断包收它，pack/jobs/library.py _keep_stage_logs）。没设 S2A_ROOTS（开发机单独跑）只挪不拷。→ 拷成的路径"""
+    for d in (ms, w + '/vk'):
+        for p in glob.glob(glob.escape(d) + '/nostall_stacks.*.log'):
+            try: shutil.move(p, w + '/' + os.path.basename(p))
+            except OSError as e: say(f'🟡 挂死时的调用栈没留住：{e}')
+    roots = os.environ.get('S2A_ROOTS'); out = []
+    if not roots: return out
+    for p in [w + '/build.log', *sorted(glob.glob(glob.escape(w) + '/nostall_stacks.*.log'))]:
+        if not os.path.isfile(p): continue
+        q = f'{roots}/.failed/{tid}_direct_{os.path.basename(p)}'
+        try: os.makedirs(os.path.dirname(q), exist_ok=True); shutil.copyfile(p, q); out.append(q)
+        except OSError as e: say(f'🟡 出库日志没留住：{e}')
+    return out
+
+
 # ---- 换进位（原 swap_out 里那段 Python；单测直接调 swap）----
 class SwapError(Exception): pass
 
@@ -664,6 +681,7 @@ class Lib:
         done = [False]; self.done = done; btx = []
         # 成功：临时目录换进来的是旧版本，删；失败：只删库，work 留着看日志（下次起跑时清）
         def fin():
+            if not done[0]: keep_failed_logs(MS, W, TID)
             rmtree(MS); rmtree(OS)
             for b in btx: rmtree(b)
             if done[0]: rmtree(W)
