@@ -34,6 +34,8 @@ done
 run_baseline=1
 # 一轮十几次 run.sh 共用一份 TBUF 编译链产物（第一次缺了就出，之后复用；run.sh 只在这个变量下复用）
 export S2A_TBUF_REUSE=1
+# 独立夹具按核数同时跑（fixture_pool.sh）：run.sh 不在门禁里缺省逐个跑，12-14 CI 的 fixtures-3of8 每档约 165 秒、15 遍撞 40 分钟被掐
+export S2A_VK_JOBS=${S2A_VK_JOBS:-$(nproc 2>/dev/null || echo 1)}
 part=   # 交给 run.sh 的 S2A_VK_PART：空 = 整个默认档
 if [ -n "${S2A_SIM_SHARD:-}" ]; then
     if ! [[ "$S2A_SIM_SHARD" =~ ^(main|fixtures)-([0-9]+)of([1-9][0-9]*)$ ]] || [ "${BASH_REMATCH[2]}" -ge "${BASH_REMATCH[3]}" ]; then
