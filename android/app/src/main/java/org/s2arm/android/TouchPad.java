@@ -33,6 +33,13 @@ final class TouchPad {
         boolean fired;         // STICK with pulseMs: this touch already sent its pulse
         boolean swiping;       // STICK with swipeArea: grabbed from the empty area, not from the stick itself
         float swipeLeft, swipeTop, swipeRight, swipeBottom;   // STICK: swipe area (empty when not declared)
+        float[] radialAngles;     // STICK radial wheel: polar angles (rad, +X right, +Y up); null if analog
+        int radialSelected = -1;  // active hovered or synced sector index (-1 = none)
+        int radialGameSelected = -1;
+        long radialDownNs;        // touch-down timestamp for short-tap latch
+        int radialCount() { return radialAngles != null ? radialAngles.length : 0; }
+        float radialAngleRad(int i) { return (radialAngles != null && i >= 0 && i < radialAngles.length) ? radialAngles[i] : 0f; }
+        int radialActiveSector() { return (pressed && radialSelected >= 0) ? radialSelected : radialGameSelected; }
         Control(int kind, int bit, String id, String label) {
             this.kind = kind; this.bit = bit; this.id = id; this.label = label;
         }
@@ -89,6 +96,12 @@ final class TouchPad {
     private final long[] pulseUntil = new long[2];
     private final int[] pulseAxes = new int[4];
     private final float[] facing = {1f, 0f, 1f, 0f};   // per stick: last direction (x, y up) it was held in
+    static final float RADIAL_DEADZONE = 0.14f;
+    static final long RADIAL_TAP_HOLD_NS = 70_000_000L;
+    static final long RADIAL_QUICK_TAP_NS = 120_000_000L;
+    private final float[][] dynamicRadialAngles = new float[2][];
+    private final int[] dynamicRadialSelected = {-1, -1};
+    private boolean radialHapticPending;
 
     List<Control> controls() { return controls; }
 
@@ -112,6 +125,93 @@ final class TouchPad {
         this.behavior = behavior;
         page = null; pendingPage = null; pagePending = false;
         java.util.Arrays.fill(holdUntil, 0); java.util.Arrays.fill(pulseUntil, 0);
+    }
+
+    /** Supply live game-driven sector angles (radians, +X right, +Y up) for a stick ("left"/"right"). */
+    void setRadialWheelAngles(String stickId, float[] anglesRad, int gameSelected) {
+        int idx = "left".equals(stickId) ? 0 : ("right".equals(stickId) ? 1 : -1);
+        if (idx < 0) return;
+        if (anglesRad == null || anglesRad.length < 2 || anglesRad.length > 28) {
+            clearRadialWheelAngles(stickId);
+            return;
+        }
+        float[] copy = java.util.Arrays.copyOf(anglesRad, anglesRad.length);
+        dynamicRadialAngles[idx] = copy;
+        dynamicRadialSelected[idx] = (gameSelected >= 0 && gameSelected < copy.length) ? gameSelected : -1;
+        for (Control c : controls) {
+            if (c.kind == STICK && c.bit == idx) {
+                boolean switched = (c.radialAngles == null || c.radialAngles.length != copy.length);
+                c.radialAngles = copy;
+                c.radialGameSelected = dynamicRadialSelected[idx];
+                if (switched) c.radialSelected = -1;
+                // Re-anchor stick to fixed center if a finger remained held across a focus/ring switch
+                if (sticks.containsValue(c)) {
+                    c.x = c.homeX; c.y = c.homeY;
+                }
+            }
+        }
+    }
+
+    /** Revert stick to its declared TouchBehavior radialSectors (or normal analog stick). */
+    void clearRadialWheelAngles(String stickId) {
+        int idx = "left".equals(stickId) ? 0 : ("right".equals(stickId) ? 1 : -1);
+        if (idx < 0) return;
+        dynamicRadialAngles[idx] = null;
+        dynamicRadialSelected[idx] = -1;
+        for (Control c : controls) {
+            if (c.kind == STICK && c.bit == idx) {
+                c.radialAngles = buildDefaultRadialAngles(c.feel);
+                c.radialGameSelected = -1;
+                c.radialSelected = -1;
+            }
+        }
+    }
+
+    boolean consumeRadialHapticTick() {
+        boolean v = radialHapticPending;
+        radialHapticPending = false;
+        return v;
+    }
+
+    private static float[] buildDefaultRadialAngles(TouchBehavior.Stick feel) {
+        if (feel == null || feel.radialSectors < 2) return null;
+        int n = feel.radialSectors;
+        float[] out = new float[n];
+        double step = 360.0 / n;
+        for (int i = 0; i < n; i++) {
+            double deg = feel.radialStartDeg + i * step;
+            while (deg > 180.0) deg -= 360.0;
+            while (deg <= -180.0) deg += 360.0;
+            out[i] = (float) Math.toRadians(deg);
+        }
+        java.util.Arrays.sort(out);
+        return out;
+    }
+
+    private static float wrapPi(float a) {
+        float twoPi = (float) (Math.PI * 2.0);
+        while (a > Math.PI) a -= twoPi;
+        while (a <= -Math.PI) a += twoPi;
+        return a;
+    }
+
+    private static int pickRadialSector(float[] angles, float touchRad, int prevSector) {
+        int n = angles.length;
+        int best = 0;
+        float bestDist = Float.POSITIVE_INFINITY;
+        for (int i = 0; i < n; i++) {
+            float d = Math.abs(wrapPi(touchRad - angles[i]));
+            if (d < bestDist) { bestDist = d; best = i; }
+        }
+        if (prevSector >= 0 && prevSector < n && best != prevSector) {
+            float prevDist = Math.abs(wrapPi(touchRad - angles[prevSector]));
+            float localStep = Math.abs(wrapPi(angles[best] - angles[prevSector]));
+            float avgStep = (float) (Math.PI * 2.0 / n);
+            if (localStep < avgStep * 0.25f || localStep > avgStep * 2.2f) localStep = avgStep;
+            float hyst = Math.min((float) Math.toRadians(3.0), localStep * 0.16f);
+            if ((prevDist - bestDist) <= hyst) return prevSector;
+        }
+        return best;
     }
 
     /** Host tests drive time; production reads System.nanoTime. */
@@ -277,6 +377,10 @@ final class TouchPad {
                 c.swipeLeft = (float) (left + w[0] * bw); c.swipeRight = (float) (left + w[2] * bw);
                 c.swipeTop = (float) (by + w[1] * bh); c.swipeBottom = (float) (by + w[3] * bh);
             }
+            c.radialAngles = dynamicRadialAngles[c.bit] != null
+                    ? dynamicRadialAngles[c.bit]
+                    : buildDefaultRadialAngles(c.feel);
+            c.radialGameSelected = dynamicRadialSelected[c.bit];
             add(c);
         }
         boolean dpad = false;
@@ -389,6 +493,12 @@ final class TouchPad {
         Control grabbed = null;
         for (Control c : controls)
             if (c.kind == STICK && !c.feel.floating && c.hit(x, y) && !sticks.containsValue(c)) { grabbed = c; break; }
+        if (grabbed == null && !overKey(x, y))
+            for (Control c : controls)
+                if (c.kind == STICK && c.radialAngles != null && !sticks.containsValue(c)
+                        && x >= c.areaLeft && x <= c.areaRight && y >= c.areaTop && y <= c.areaBottom) {
+                    grabbed = c; break;
+                }
         // Floating sticks (iOS order): keys and the D-pad first, then the activation region, centred on the finger.
         if (grabbed == null && !overKey(x, y))
             for (Control c : controls)
@@ -397,7 +507,17 @@ final class TouchPad {
         if (grabbed == null && !overKey(x, y))
             for (Control c : controls)
                 if (inSwipeArea(c, x, y) && !sticks.containsValue(c)) { grabbed = c; swiping = true; c.x = x; c.y = y; break; }
-        if (grabbed != null) { grabbed.fired = false; grabbed.swiping = swiping; sticks.put(id, grabbed); }
+        if (grabbed != null) {
+            grabbed.fired = false;
+            grabbed.swiping = swiping;
+            if (grabbed.radialAngles != null) {
+                grabbed.x = grabbed.homeX; grabbed.y = grabbed.homeY;
+                grabbed.radialSelected = -1;
+                grabbed.radialDownNs = clock.getAsLong();
+                pulseUntil[grabbed.bit] = 0;
+            }
+            sticks.put(id, grabbed);
+        }
         update();
     }
 
@@ -417,10 +537,21 @@ final class TouchPad {
         pointers.remove(id);
         Control stick = sticks.remove(id);
         if (stick != null) {
+            long now = clock.getAsLong();
+            if (stick.radialAngles != null && stick.radialSelected >= 0 && stick.radialSelected < stick.radialAngles.length) {
+                if ((now - stick.radialDownNs) < RADIAL_QUICK_TAP_NS) {
+                    float a = stick.radialAngles[stick.radialSelected];
+                    pulseAxes[2 * stick.bit] = axis((float) Math.cos(a));
+                    pulseAxes[2 * stick.bit + 1] = axis((float) Math.sin(a));
+                    long until = now + RADIAL_TAP_HOLD_NS;
+                    pulseUntil[stick.bit] = until == 0 ? 1 : until;
+                }
+                stick.radialSelected = -1;
+            }
             // A tap on a pulse stick dodges the way the other stick last pointed.
             if (stick.feel.pulseMs > 0 && stick.feel.tapPulse && !stick.fired && !stick.swiping) {
                 int other = 1 - stick.bit;
-                firePulse(stick, facing[2 * other], facing[2 * other + 1], clock.getAsLong());
+                firePulse(stick, facing[2 * other], facing[2 * other + 1], now);
             }
             if (stick.feel.floating || stick.swiping) { stick.x = stick.homeX; stick.y = stick.homeY; }
         }
@@ -492,6 +623,30 @@ final class TouchPad {
                 stick.pressed = true; stick.knobX = dx; stick.knobY = dy;
                 if (stick.feel.pulseMs > 0) {   // no held deflection: one pulse the first time it leaves the dead zone
                     if (!stick.fired && len > (stick.swiping ? 1f - 1e-3f : STICK_DEADZONE)) firePulse(stick, dx, -dy, now);
+                    continue;
+                }
+                if (stick.radialAngles != null && stick.radialAngles.length >= 2) {
+                    // Fixed symmetric sector radial wheel: center deadzone + angular hysteresis + exact unit vector
+                    stick.x = stick.homeX; stick.y = stick.homeY;
+                    float rdx = (x - stick.homeX) / stick.radius, rdy = (y - stick.homeY) / stick.radius;
+                    float rlen = (float) Math.sqrt(rdx * rdx + rdy * rdy);
+                    if (rlen >= RADIAL_DEADZONE) {
+                        float ang = (float) Math.atan2(-rdy, rdx);
+                        int prev = stick.radialSelected;
+                        int next = pickRadialSector(stick.radialAngles, ang, prev);
+                        if (next != prev) {
+                            if (prev >= 0 || next != stick.radialGameSelected) {
+                                radialHapticPending = true;
+                            }
+                            stick.radialSelected = next;
+                        }
+                        float sa = stick.radialAngles[next];
+                        float ux = (float) Math.cos(sa), uy = (float) Math.sin(sa);
+                        axes[2 * stick.bit] = axis(ux);
+                        axes[2 * stick.bit + 1] = axis(uy);
+                        facing[2 * stick.bit] = ux; facing[2 * stick.bit + 1] = uy;
+                        stick.knobX = ux * 0.72f; stick.knobY = -uy * 0.72f;
+                    }
                     continue;
                 }
                 if (len > STICK_DEADZONE) {
