@@ -605,6 +605,9 @@ class ResumablePushTests(unittest.TestCase):
         self.final_seen_early = []
         self.cut_text = "adb: error: 65544-byte write failed: Undefined error: 0"
         self.calls = []
+        self.dead = None         # exec-in 累计收满这么多字节后再也写不进去、也不报错（#3175 玩家的样子）
+        self.sync_ok = True      # adb push 这条路通不通（送的字节也计进 sent）
+        self.append_error = ""   # 手机上往 .part 接的那条 cat 报的错
         self.chunk = mock.patch.object(android_export, "PUSH_CHUNK", 1 << 20)
         self.chunk.start(); self.addCleanup(self.chunk.stop)
         self.nap = mock.patch.object(android_export.time, "sleep")
@@ -621,8 +624,19 @@ class ResumablePushTests(unittest.TestCase):
         self.calls.append(verb if verb != "shell" else "shell:" + cmd[4].split()[0])
         if verb == "wait-for-device":
             return mock.Mock(returncode=0, stdout="", stderr="")
+        if verb == "push":
+            if not self.sync_ok:
+                return mock.Mock(returncode=1, stdout="", stderr=self.cut_text)
+            self.fs[cmd[5]] = bytearray(Path(cmd[4]).read_bytes()); self.sent += len(self.fs[cmd[5]])
+            return mock.Mock(returncode=0, stdout="1 file pushed\n", stderr="")
         assert verb == "shell", cmd
         line = " ".join(cmd[4:])
+        if cmd[4].startswith("cat "):   # cat 片段 >> .part
+            src, to = cmd[4][4:].split(" >> ")
+            if self.append_error:
+                return mock.Mock(returncode=1, stdout="", stderr=self.append_error)
+            self.fs.setdefault(shlex.split(to)[0], bytearray()).extend(self.fs[shlex.split(src)[0]])
+            return mock.Mock(returncode=0, stdout="", stderr="")
         argv = [w for w in shlex.split(line) if not w.startswith("2>")]   # 照手机 sh：重定向不是参数
         out, rc = "", 0
         if argv[0] == "pm":
@@ -674,6 +688,8 @@ class ResumablePushTests(unittest.TestCase):
             def write(self, b):
                 if self.cut:
                     raise BrokenPipeError()
+                if test.dead is not None and test.sent >= test.dead:
+                    return len(b)   # 照收、什么也没落进手机、也不报错
                 if limit is not None and self.got + len(b) > limit:
                     b = b[:limit - self.got]; self.cut = True
                 if flip is not None and self.got <= flip < self.got + len(b):
@@ -813,15 +829,36 @@ class ResumablePushTests(unittest.TestCase):
         self.assertEqual(bytes(self.fs[f"{self.INBOX}/名字.img"]), self.img.read_bytes())
 
     def test_no_space_reason_and_facts(self):
-        self.drops = [0] * 50
+        self.drops, self.sync_ok = [0] * 50, False
         self.cut_text = "cat: xwrite: No space left on device"
         with self.assertRaises(android_export.Failure) as raised:
             self.push()
         self.assertEqual((raised.exception.code, raised.exception.facts["reason"]), ("android_install_failed", "storage"))
         self.assertEqual(set(raised.exception.facts), {"reason", "serial", "s2arm", "img", "folder"})
 
+    def test_silent_dead_exec_in_switches_to_push(self):
+        # #3175：推到一半 exec-in 再也写不进去、又不报错。期望：换 adb push 传余下的，两个文件逐字节落地，
+        #   手机和电脑上都不留片段；累计送出 = 两个文件总长（不重送）
+        import tempfile
+        self.dead = 1 << 20
+        with mock.patch.object(tempfile, "tempdir", str(self.tmp)):
+            self.push()
+        self.assert_landed()
+        self.assertEqual(self.sent, 3_700_000)
+        self.assertEqual(sorted(self.fs), sorted([f"{self.INBOX}/名字.img", f"{self.INBOX}/名字.s2arm"]))
+        self.assertEqual(list(self.tmp.glob("s2a-push-*")), [])
+
+    def test_dead_append_reports_phone_text(self):
+        # 两条路都接不上：报手机那头的原话，不再是「没有进展」
+        self.dead, self.append_error = 1 << 20, "sh: can't create .part: Permission denied"
+        with self.assertRaises(android_export.Failure) as raised:
+            self.push()
+        self.assertIn("Permission denied", raised.exception.internal)
+        self.assertNotIn("没有进展", raised.exception.internal)
+        self.assertNotIn("shell:monkey", self.calls)
+
     def test_no_progress_gives_up_with_adb_text(self):
-        self.drops = [0] * 50
+        self.drops, self.sync_ok = [0] * 50, False
         with self.assertRaises(android_export.Failure) as raised:
             self.push()
         self.assertEqual(raised.exception.code, "android_install_failed")

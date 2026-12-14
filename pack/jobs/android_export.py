@@ -418,6 +418,32 @@ def _feed(adb, serial, local, part, off, n):
     return proc.returncode, out
 
 
+PIECE = "/data/local/tmp/s2a_push_piece"   # 换 adb push 传时，这一段在手机上的落脚点（拼进 .part 后即删）
+
+
+def _feed_sync(adb, serial, local, part, off, n):
+    """#3175：exec-in 写不进去时的另一条路——这一段先 adb push 到 PIECE，再在手机上接到 part 末尾 → (退出码, 原文)。
+    exec-in 不回传手机那头的报错（玩家推到一半停住，诊断里只有「没有进展」）；push 和 shell 都带原文，接不上时知道为什么"""
+    fd, tmp = tempfile.mkstemp(prefix="s2a-push-")
+    try:
+        with os.fdopen(fd, "wb") as out, open(local, "rb") as f:
+            f.seek(off)
+            left = n
+            while left:
+                b = f.read(min(left, 1 << 20))
+                if not b:
+                    break
+                out.write(b)
+                left -= len(b)
+        rc, text = _adb(adb, serial, "push", tmp, PIECE, timeout=max(300, n >> 20))
+        if rc:
+            return rc, text
+        return _adb(adb, serial, "shell", _sh("cat", PIECE) + " >> " + shlex.quote(part), timeout=max(120, n >> 20))
+    finally:
+        os.unlink(tmp)
+        _adb(adb, serial, "shell", _sh("rm", "-f", PIECE), timeout=60)
+
+
 def _chunk_matches(adb, serial, local, part, off, n):
     """手机上 part 的 [off, off+n) 与本地同位置字节的 sha256 一致？off 是 1 MiB 的整数倍（块起点）"""
     with open(local, "rb") as f:
@@ -442,7 +468,7 @@ def push_resumable(adb, serial, local, remote, on_progress=None):
     每块推满就比手机上这一块和本地同位置的 sha256：对得上再推下一块，对不上把 .part 截回块起点只重推这一块（玩家实测：
     大文件偶发写坏，分块推完比对 sha256 能兜住）。所有块都对上 = 整个文件逐字节核过，才同目录改名成正式名。
     上次没推完留下的同源 .part 走同一套：已写满的块逐块核，坏的从那块起重推；换了源文件留下的 .part 删掉。
-    连续 PUSH_STALLS 轮没有任何进展、或同一块连续 PUSH_BAD 次校验不一致才放弃。"""
+    一轮一个字节都没写进去，下一轮换另一条路（_feed / _feed_sync 交替）。连续 PUSH_STALLS 轮没有任何进展、或同一块连续 PUSH_BAD 次校验不一致才放弃。"""
     st = local.stat()
     size = st.st_size
     folder, name = remote.rsplit("/", 1)
@@ -459,13 +485,14 @@ def push_resumable(adb, serial, local, remote, on_progress=None):
     while ok < size:
         end = min(ok + PUSH_CHUNK, size)
         while have < end:
-            rc, last = _feed(adb, serial, local, part, have, end - have)
+            rc, text = (_feed_sync if stalls % 2 else _feed)(adb, serial, local, part, have, end - have)   # 没写进去就换另一条路，两条路交替试
+            last = text.strip() or last   # 这一轮没原文不盖掉上一轮的
             now = _remote_size(adb, serial, part)
             if now is not None and now > end:   # 不该发生（同一份只有本进程在写）：截回已核对的前缀重来
                 _adb(adb, serial, "shell", _sh("truncate", "-s", ok, part), timeout=60)
                 now = ok
             if now is not None and now > have:
-                have, stalls = now, 0
+                have, stalls, last = now, 0, ""
                 continue
             stalls += 1
             if stalls > PUSH_STALLS:
