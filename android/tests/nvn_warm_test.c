@@ -133,10 +133,12 @@ static struct nvk_gfx_warm_plan {
 static int g_gfx_test, g_gfx_stop;
 static atomic_int g_gfx_begun, g_gfx_built, g_gfx_finished, g_gfx_persisted, g_gfx_ended, g_prog_loaded;
 
+static void warm_list_done_check(void);
 int nvk_gfx_warm_begin(struct nvk_gfx_warm_plan **out, int (*stopping)(void *), void *user) {
     *out = NULL;
     if (!g_gfx_test) return 0;
     assert(atomic_load(&g_prog_loaded) > 0);   // 配方预热排在清单载入之后（之前不能定期落盘，先写会盖掉上一局清单）
+    warm_list_done_check();   // 上一局清单（程序、管线）全部取完才轮到整包配方
     g_gfx_plan = (struct nvk_gfx_warm_plan){stopping, user};
     *out = &g_gfx_plan;
     return 2;
@@ -256,6 +258,7 @@ int nvk_pipe_warm_take(struct nvk_pipe_rec *out) {
     out->prog_identity[0] = (uint8_t)idx;
     return 1;
 }
+static void warm_list_done_check(void) { assert(g_prog_taken == g_prog_total && g_pipe_taken == g_pipe_total && "recipes run after last session's list"); }
 int nvk_pipe_warm_build(const struct nvk_pipe_rec *rec) {
     take_token();
     if (getenv("NVK_TEST_ALIAS_FIRST")) {
