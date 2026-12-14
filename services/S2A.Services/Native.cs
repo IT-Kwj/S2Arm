@@ -83,6 +83,7 @@ namespace S2A.Services
         public static delegate*<ulong, MemInfo*, int> MemQuery;
         // [va, va + size) 全已映射（不并段；IsRangeMapped 每次托管写都调，别名区逐段 MemQuery 会把整段并出来）
         public static delegate*<ulong, ulong, int> MemMapped;
+        public static delegate*<ulong, ulong> IpcAddr39;   // IPC 描述符里丢掉的地址高位补回来（svc_mem.c s2a_ipc_addr39）；单测不填 = 原样
         public static delegate*<ulong> ProcessId;
         public static delegate*<ulong> ProgramId;
         public static delegate*<CsApi*, int> RegisterCs;
@@ -346,6 +347,7 @@ namespace S2A.Services
                 TmemGet = &Imports.s2a_tmem_get;
                 MemQuery = &Imports.s2a_mem_query;
                 MemMapped = &Imports.s2a_mem_mapped;
+                IpcAddr39 = &Imports.s2a_ipc_addr39;
                 ProcessId = &Imports.s2a_process_id;
                 ProgramId = &Imports.s2a_program_id;
                 RegisterCs = &Imports.s2a_register_cs;
@@ -436,6 +438,7 @@ namespace S2A.Services
             [DllImport(Lib)] public static extern int s2a_tmem_get(uint h, ulong* addr, ulong* size, uint* perm);
             [DllImport(Lib)] public static extern int s2a_mem_query(ulong addr, MemInfo* info);
             [DllImport(Lib)] public static extern int s2a_mem_mapped(ulong addr, ulong size);
+            [DllImport(Lib)] public static extern ulong s2a_ipc_addr39(ulong addr);
             [DllImport(Lib)] public static extern ulong s2a_process_id();
             [DllImport(Lib)] public static extern ulong s2a_program_id();
             [DllImport(Lib)] public static extern int s2a_register_cs(CsApi* api);

@@ -1084,7 +1084,16 @@ static int in_as(uint64_t a, uint64_t n);
 __attribute__((visibility("default"), used)) uint64_t s2a_ipc_addr39(uint64_t a) {
     const uint64_t B36 = 1ull << 36, B39 = 1ull << 39;
     if (!a || in_as(a, 1)) return a;
-    if (L.as_type == 1 && L.win_base >= B36 && a < B36) { uint64_t hi = L.win_base & ~(B36 - 1); return s2a_mem_mapped(a | hi, 1) ? a | hi : a; }
+    if (L.as_type == 1 && L.win_base >= B36 && a < B36) {
+        uint64_t hi = L.win_base & ~(B36 - 1);
+        if (s2a_mem_mapped(a | hi, 1)) return a | hi;
+        // 安卓的模块在 APK 映射里、不在窗口这一块（苹果的模块在窗口里，上一行已认）：游戏静态数据的地址按各模块所在的块补（一个模块可能跨两块）
+        for (int i = 0; i < g_nmod; i++) {
+            const uint64_t b = (uint64_t)g_mod[i].base, e = b + g_mod[i].size;
+            for (uint64_t k = b & ~(B36 - 1); k < e; k += B36) if ((a | k) >= b && (a | k) < e && s2a_mem_mapped(a | k, 1)) return a | k;
+        }
+        return a;
+    }
     if (a >= B39) return a;
     return s2a_mem_mapped(a | B39, 1) ? a | B39 : a;
 }

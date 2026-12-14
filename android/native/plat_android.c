@@ -462,7 +462,11 @@ int plat_layout_override(const char *npdm, uint32_t as_type, uint64_t sysres,
     }
     *need = s2a_android_layout_need(as_type, sysres, &req);
     int rc = s2a_android_layout_compute(as_type, sysres, &req, window_base, window_size, out);
-    if (rc) { snprintf(detail, detail_size, "Android 地址布局失败：%d", rc); return EINVAL; }
+    if (rc) {
+        snprintf(detail, detail_size, "Android 地址布局失败：%d（NPDM 地址空间类型 %u = %s，窗口 %llu MiB，要 %llu MiB）", rc, as_type, s2a_as_type_bits(as_type),
+                 (unsigned long long)(window_size >> 20), (unsigned long long)(*need >> 20));
+        return EINVAL;
+    }
     return 0;
 }
 

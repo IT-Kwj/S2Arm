@@ -1078,6 +1078,15 @@ int main(void) {
           CHECK(s2a_ipc_addr39(HP + 0x10) == HP + 0x10, "36 位高位块：本来就是游戏地址 → 原样");
           CHECK(s2a_ipc_addr39((HP + HL + 0x1000) & (T36 - 1)) == ((HP + HL + 0x1000) & (T36 - 1)), "36 位高位块：补上也不是已映射的游戏地址 → 原样");
           CHECK(s2a_ipc_addr39(0) == 0, "36 位高位块：0 → 0");
+          // 安卓：模块在窗口外的另一块（APK 映射）。期望手写：模块里的地址补回模块那一块；窗口那一块已映射的优先；模块跨 2^36 边界时后半补后一块；模块外原样
+          { const module_t keep = g_mod[0]; const int nkeep = g_nmod; const uint64_t MB0 = (6ull << 36) + (7ull << 33) + 0x6c06000, MX = (6ull << 36) - 0x4000;
+            memset(&g_mod[0], 0, sizeof g_mod[0]); g_mod[0].base = (uint8_t *)MB0; g_mod[0].size = 0x100000; g_mod[0].patch_off = 0x100000; g_mod[0].ro_off = 0x2000; g_mod[0].data_off = 0x80000; g_nmod = 1;
+            CHECK(s2a_ipc_addr39((MB0 + 0x2010) & (T36 - 1)) == MB0 + 0x2010, "36 位款模块在窗口外：静态数据地址补回模块所在块（实 %#llx）", (unsigned long long)s2a_ipc_addr39((MB0 + 0x2010) & (T36 - 1)));
+            CHECK(s2a_ipc_addr39((HP + 0x10) & (T36 - 1)) == HP + 0x10, "36 位款模块在窗口外：堆地址照旧补窗口块");
+            CHECK(s2a_ipc_addr39((MB0 + 0x100000) & (T36 - 1)) == ((MB0 + 0x100000) & (T36 - 1)), "36 位款模块在窗口外：模块末之后 → 原样");
+            g_mod[0].base = (uint8_t *)MX;
+            CHECK(s2a_ipc_addr39((MX + 0x10) & (T36 - 1)) == MX + 0x10 && s2a_ipc_addr39((MX + 0x5000) & (T36 - 1)) == MX + 0x5000, "36 位款模块跨 2^36 边界：前后两半各补各的块");
+            g_mod[0] = keep; g_nmod = nkeep; }
           s2a_mem_test_astype(3);
           CHECK(s2a_ipc_addr39((HP + 0x10) & (T36 - 1)) == ((HP + 0x10) & (T36 - 1)), "39 位对照：不按 2^36 块补（只试第 39 位，补上不是游戏地址 → 原样）");
           s2a_mem_test_setup(W36 + 8 * G, 6 * G, W36, 32 * G, (void *)(W36 + 2 * G), HL); s2a_mem_test_astype(1);
