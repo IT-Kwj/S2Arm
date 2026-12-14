@@ -750,9 +750,23 @@ def direct(run, cur, target, jobs, tid=None, name='direct'):
     return built_lib(run, out)
 
 
+SHADERS_PARTIAL = '有一部分着色器没能提前编好：'   # 作业层按这一行上完成页（pack/jobs/milestones.py ShaderNotes）
+
+
+def extract_lost(log):
+    """直连库日志里「S2Arm 抽取没跑成（原因；…/s2x.log）」→ 原因（去掉文件路径）；没有 → ''。
+    12-13：Windows 上这一路作废、一款 115 支只剩 3 支，出包照样一路绿，玩家和我们都看不出来"""
+    try: text = Path(log).read_text(encoding='utf-8', errors='replace')
+    except OSError: return ''
+    m = re.search(r'S2Arm 抽取没跑成（(.*)；[^；\n]*s2x\.log），只用直连抽取的结果', text)
+    return re.split(r""":\s*['"]""", m[1], maxsplit=1)[0].strip()[:160] if m else ''
+
+
 def built_lib(run, out):
     """直连库工具跑完 → 输出目录；没出（这款没有可抽的着色器，工具正常退出却不建目录）→ None，调用方按「不带直连库」照常出包。
     12-05 D-SGRF：原先不管建没建都返回路径，组工作根拿它建联接报「联接目标不存在」，非 NVN 图形的款安卓包每次都出不了"""
+    why = extract_lost(run.out / 'direct_lib.log')
+    if why: run.say(f'【黄】{SHADERS_PARTIAL}{why}')
     if Path(out).is_dir():
         return out
     run.say('这款没有可出的直连库（没有可抽的着色器），不带直连库照常出包')

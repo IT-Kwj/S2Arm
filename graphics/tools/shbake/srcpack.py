@@ -43,6 +43,9 @@ class Writer:
     def flush(self):
         if self.f is not None: self.f.flush()
 
+    def close(self):
+        if self.f is not None: self.f.close(); self.f = None
+
 
 _W = {}
 def writer(outdir):
@@ -71,7 +74,11 @@ def _records(path):
 
 def consolidate(outdir):
     """把 <抽取目录>/src/p*.pk 合成一份 p0.pk：同键取 (控制段, 机器码) 字节序最小的一份，记录按键的字节序排序。
-    与并行度、进程号、写盘先后无关（原先读端按文件名 + 偏移先到者取，J 不同选中的内容就不同）。没有包时什么都不做。"""
+    与并行度、进程号、写盘先后无关（原先读端按文件名 + 偏移先到者取，J 不同选中的内容就不同）。没有包时什么都不做。
+    删各进程的包之前先关掉本进程对它们的全部打开（读句柄、写端）：Windows 上文件开着就删不掉（WinError 32），整步抽取作废，
+    包里只剩直连抽取认得的着色器（12-13 实测一款 115 支只剩 3 支）。工作进程的写端随进程池退出已关。"""
+    w = _W.pop((os.getpid(), os.path.abspath(outdir)), None)
+    if w is not None: w.close()
     d = os.path.join(outdir, 'src')
     files = [p for p in sorted(glob.glob(os.path.join(glob.escape(d), '*.pk'))) if os.path.basename(p) != 'p0.tmp']
     if not files:
@@ -94,11 +101,11 @@ def consolidate(outdir):
                 i, body, cl, dl = best[k]
                 h = hs[i]; h.seek(body)
                 w.write(HEAD.pack(len(k))); w.write(k); w.write(LENS.pack(cl, dl)); w.write(h.read(cl + dl))
-        for p in files:
-            if os.path.basename(p) != 'p0.pk' and os.path.exists(p): os.remove(p)
-        os.replace(tmp, os.path.join(d, 'p0.pk'))
     finally:
         for h in hs: h.close()
+    for p in files:
+        if os.path.basename(p) != 'p0.pk' and os.path.exists(p): os.remove(p)
+    os.replace(tmp, os.path.join(d, 'p0.pk'))
 
 
 class Src:
