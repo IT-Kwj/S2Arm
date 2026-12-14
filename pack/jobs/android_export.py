@@ -373,6 +373,7 @@ PUSH_STALLS = 5          # 等也没用的原因（空间不足、没允许调�
 PUSH_RETRY = 5           # 停住后隔多少秒重读一次手机上的大小、再接着推。等多久才放弃同 QUIET（300 秒没变大）：
 #                          #3175 玩家停住后 39 秒再点就从原处推完了，旧代码约 30 秒就放弃；300 秒留约 7 倍余量，也和另一条推送路一个口径
 FEED_QUIET = 60          # 手机上连续这么多秒没变大（或 adb 不收数据）就停掉这条写入，回读大小后从断点续；比上面那次 39 秒长，慢一下不至于被砍
+UNPLUGGED = 15   # 一直找不到这台手机这么多秒，界面改说要重新插线（#3175 真机：断开后电脑上的 adb 没自己认回来，干等没用）。一轮最多十几秒，玩家约 20 秒看到
 PHONE_PID = "/data/local/tmp/s2arm_push.pid"   # 手机上正在往 .part 写的那个 sh（写完自己删）：见 _stop_writer
 PHONE_LOG = "/data/local/tmp/s2arm_push.txt"   # 手机上那条 cat 的报错和退出码写在这：exec-in 不带回来。不放在导入文件夹：那里写不进时它也写不进
 PUSH_BAD = 3             # 同一块连续这么多次推满后校验对不上才放弃（线 / 接口在坏数据，重推也没用）
@@ -542,18 +543,19 @@ def push_resumable(adb, serial, local, remote, on_progress=None, say=None):
         have = 0
     if stale:
         _adb(adb, serial, "shell", _sh("rm", "-f", *stale), timeout=60)
-    waiting = False   # 界面上现在是不是写着「正在等」
+    waiting, gone = "", None   # waiting：界面上现在写着的停住原因；gone：从哪一刻起 adb 一直找不到这台手机
 
     def pause(seconds=PUSH_RETRY):   # 等一轮。先报一次原进度：作业的取消检查在那里，不报的话点了「取消」要等满 QUIET 才停
         if on_progress:
             on_progress(ok)
         time.sleep(seconds)
 
-    def tell(stuck):   # 停住、恢复各说一次
+    def tell(stuck):   # 停住（原因变了再说）、恢复各说一次
         nonlocal waiting
-        if say and stuck != waiting:
-            say("手机暂时没响应，正在等，恢复后自动接着传" if stuck else "手机恢复了，正在接着传")
-        waiting = stuck
+        text = "" if not stuck else "手机断开了，请拔下数据线重新插上" if gone is not None and time.monotonic() - gone >= UNPLUGGED else "手机暂时没响应，正在等，恢复后自动接着传"
+        if say and text != waiting:
+            say(text or "手机恢复了，正在接着传")
+        waiting = text
 
     def settle(end, rc):
         """这条写入交出去以后，等它在手机上落完 → (大小, 原文)。_feed 返回只说明电脑上的 adb 收下了数据：还在变大、或手机上那条还没写完就等；
@@ -619,7 +621,8 @@ def push_resumable(adb, serial, local, remote, on_progress=None, say=None):
                 if why != told:
                     print(f"[s2a] 推送停住：{why}", file=sys.stderr, flush=True)  # 非玩家句
                 told = why
-                if rounds == 2:   # 断一下马上接上的不打扰
+                gone = (time.monotonic() if gone is None else gone) if have is None and install_reason(seen) == "offline" else None
+                if rounds >= 2:   # 断一下马上接上的不打扰
                     tell(True)
                 _adb(adb, serial, "wait-for-device", timeout=10)
                 pause()
@@ -628,7 +631,7 @@ def push_resumable(adb, serial, local, remote, on_progress=None, say=None):
                 continue
             if told:
                 print(f"[s2a] 推送恢复：停了 {int(time.monotonic() - moved)} 秒，接下来走 {'adb push' if sync else 'exec-in'}，手机上现在 {have} 字节", file=sys.stderr, flush=True)  # 非玩家句
-            moved, rounds, told, said = time.monotonic(), 0, None, {}
+            moved, rounds, told, said, gone = time.monotonic(), 0, None, {}, None
         if have < end:
             continue
         tell(False)

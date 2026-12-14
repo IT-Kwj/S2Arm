@@ -617,6 +617,7 @@ class ResumablePushTests(unittest.TestCase):
         self.freeze = None       # (推到手机上这么多字节时停住, 停多少秒)：停住期间写入一个字节都进不去，adb 不报错、退 0（#3175 的样子）
         self.thaw = None         # 停到假钟的这一刻
         self.blind = 0           # 假钟走到这一刻之前，手机上的大小读不出来
+        self.blind_text = "stat: Transport endpoint is not connected"   # 读不出来时的原文
         self.phone_says = "rc=0"   # 手机上那条写入留下的原文
         self.said = []
         self.slow = None         # (写到手机上这么多字节时停住, 停到假钟的哪一刻)：真机的样子——电脑上的 adb 全收下就退出，手机那头还没写完、进程也还在
@@ -678,7 +679,7 @@ class ResumablePushTests(unittest.TestCase):
             assert argv[1] == android_export.PHONE_LOG, line
             out = self.phone_says + "\n"
         elif argv[0] == "stat" and self.clock < self.blind:
-            out, rc = f"stat: '{argv[-1]}': Transport endpoint is not connected\n", 1
+            out, rc = self.blind_text + "\n", 1
         elif argv[0] == "stat":
             f = self.fs.get(argv[-1]); out, rc = (f"{len(f)}\n", 0) if f is not None else ("stat: No such file or directory\n", 1)
         elif argv[0] == "dd":     # dd if=路径 bs=1048576 skip=K | head -c N | sha256sum
@@ -992,6 +993,33 @@ class ResumablePushTests(unittest.TestCase):
         self.push()
         self.assert_landed()
         self.assertGreaterEqual(self.stopped, 1)
+
+    def unplug(self, seconds, text="adb: device 'SER1' not found"):
+        """推到 200 万字节时停住，同时手机上的大小读不出来，seconds 秒后一起恢复 → [(从停住算起第几秒, 界面那句)]"""
+        self.freeze = (2_000_000, seconds); self.blind_text = text; t0 = self.clock; shown = []
+        real = self.fake_run
+        def run(cmd, **kw):
+            if self.thaw is not None and not self.blind:
+                self.blind = self.thaw
+            return real(cmd, **kw)
+        with mock.patch.object(self, "fake_run", run), mock.patch.object(self, "said", mock.Mock(append=lambda x: shown.append((self.clock - t0, x)))):
+            self.assertIsNone(self.push())
+        self.assertEqual(bytes(self.fs[f"{self.INBOX}/{self.img.name}"]), self.img.read_bytes())
+        return shown
+
+    def test_unplugged_phone_asks_to_replug(self):
+        """adb 一直找不到手机：约 20 秒起改说要重新插线（只说一次），插回来接着推完"""
+        shown = self.unplug(90)
+        asks = [t for t, x in shown if x == "手机断开了，请拔下数据线重新插上"]
+        self.assertEqual(len(asks), 1, shown); self.assertTrue(15 <= asks[0] <= 25, shown)
+        self.assertEqual(shown[-1][1], "手机恢复了，正在接着传")
+
+    def test_replug_hint_only_when_phone_is_missing(self):
+        """十来秒就认回来的、手机还连着只是读不出来的，都不叫人拔线"""
+        for seconds, text in ((10, "adb: device 'SER1' not found"), (90, "stat: Transport endpoint is not connected")):
+            with self.subTest(seconds=seconds, text=text):
+                self.fs, self.thaw, self.blind = {}, None, 0
+                self.assertFalse([x for _, x in self.unplug(seconds, text) if "拔下" in x])
 
     def test_phone_that_never_recovers_reports_what_the_phone_said(self):
         self.freeze = (1_500_000, 10 ** 9)
