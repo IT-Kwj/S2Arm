@@ -5,6 +5,7 @@
 // 路数：J 路（J / S2A_CPU_BAKE / S2A_JOBS，都没给 = 本机核数；给了 S2A_CPU_BAKE 就不超过它）；S2Arm 抽取分 JX = ⌈J/2⌉，其余分 JR = max(1, J − JX)，经各抽取器的 env["J"] 传。
 // 进度：出包进度协议（tools/progress.py Ticker，阶段「抽取」第几步 / 4 步，写 S2A_PROGRESS）+ Run 的 progress 回调（0..1）。
 // 退出码：0 = 都出成；3 = 只给直连用的几份出不来（打「🔴 直连库失败：<原因>」，调用方只出通用包）；1 = 其余。
+//   机器上跑不下去（内存不足、读写文件失败）不是游戏内容缺口：退 1、这次出包当场失败。退 3 会照样出一个着色器一支都没有的包，还报出好了（D-FC72）。
 using System.Text;
 
 using S2A.OnPhone.Common;
@@ -127,8 +128,17 @@ public sealed class ExtractOrch : IExtractor
         using var w = new StreamWriter(new FileStream(logPath, FileMode.Create, FileAccess.Write, FileShare.Read), Utf8) { NewLine = "\n" };
         try { return x.Run(args, env, w, progress); }
         catch (Exception e)   // 调用栈先写（定位用，OutOfMemory 等要知道是哪一处分配），类型 + 消息那行留在末行：Why 取末行当界面原因
-        { w.WriteLine(e.ToString()); w.WriteLine($"{x.GetType().Name}: {e.GetType().Name}: {e.Message}"); return 1; }
+        { w.WriteLine(e.ToString()); w.WriteLine($"{x.GetType().Name}: {e.GetType().Name}: {e.Message}"); return IsMachine(e) ? Machine : 1; }
     }
+
+    const int Machine = 75;   // RunTo 的返回值：机器上跑不下去（同 sysexits 的 EX_TEMPFAIL，各抽取器自己不用这个码）
+    static bool IsMachine(Exception e) => e switch
+    {
+        AggregateException a => a.Flatten().InnerExceptions.Any(IsMachine),
+        FileNotFoundException or DirectoryNotFoundException => false,   // 游戏里缺文件：内容问题
+        OutOfMemoryException or IOException or UnauthorizedAccessException => true,   // 映射失败（ENOMEM）在 .NET 里是 IOException
+        _ => e.InnerException is { } i && IsMachine(i),
+    };
 
     void Main(string root0, string x0, Dictionary<string, string> env, TextWriter log, Action<double> progress)
     {
@@ -167,7 +177,8 @@ public sealed class ExtractOrch : IExtractor
         var sxEnv = new Dictionary<string, string>(env) { ["J"] = JX.ToString() };
         var sxp = Task.Factory.StartNew(() => RunTo(nx, new[] { X + "/s2x", "@" + X + "/roms.lst", "--nso", ROOT + "/exefs/main" }, sxEnv, X + "/s2x.log", _ => { }),
             CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
-        int tu, tg, ts, sxrc; bool waited = false;
+        int tu, tg, ts, sxrc, rc = 0; bool waited = false;
+        void Broken(string step, string lg) { if (rc == Machine) { Say($"【红】着色器抽取中途失败，这次没有出包（{step}：{Why($"{X}/{lg}.log")}）"); throw new ExitCode(1); } }
         try
         {
             env["J"] = JR.ToString();
@@ -175,8 +186,8 @@ public sealed class ExtractOrch : IExtractor
             Prog("Unreal 着色器存档");
             if (RomfsFs.HasExt(ROOT + "/romfs", ".pak", ".utoc"))
             {
-                if (RunTo(UePak, new[] { ROOT + "/romfs", X + "/ue_shaders" }, env, X + "/ue_pak.log", progress) != 0)
-                { Say($"🔴 直连库失败：Unreal 着色器存档抽不出（{Why(X + "/ue_pak.log")}；{X}/ue_pak.log）"); throw new ExitCode(3); }
+                if ((rc = RunTo(UePak, new[] { ROOT + "/romfs", X + "/ue_shaders" }, env, X + "/ue_pak.log", progress)) != 0)
+                { Broken("Unreal 着色器存档", "ue_pak"); Say($"🔴 直连库失败：Unreal 着色器存档抽不出（{Why(X + "/ue_pak.log")}；{X}/ue_pak.log）"); throw new ExitCode(3); }
                 Say(LastLine(X + "/ue_pak.log"));
             }
             tu = Secs() - s; s = Secs();
@@ -188,8 +199,8 @@ public sealed class ExtractOrch : IExtractor
             {
                 Prog($"GLSLC 离线编（{JR} 路）");
                 var g = Glslc ?? throw new InvalidOperationException("没有接 GLSLC 离线编钩子（Glslc）；本平台不编就设 S2A_GLSLC_RUNTIME_ONLY=1");
-                if (RunTo(g, new[] { ROOT, X + "/glslc_capture" }, env, X + "/glslc.log", _ => { }) != 0)
-                { Say($"🔴 直连库失败：GLSLC 离线编失败（{Why(X + "/glslc.log")}；{X}/glslc.log）"); throw new ExitCode(3); }
+                if ((rc = RunTo(g, new[] { ROOT, X + "/glslc_capture" }, env, X + "/glslc.log", _ => { })) != 0)
+                { Broken("GLSLC 离线编", "glslc"); Say($"🔴 直连库失败：GLSLC 离线编失败（{Why(X + "/glslc.log")}；{X}/glslc.log）"); throw new ExitCode(3); }
                 Say(LastLine(X + "/glslc.log"));
             }
             var senv = new Dictionary<string, string>(env) { ["DM_UE_SHADERS"] = X + "/ue_shaders", ["DM_OODLE_LOG_DIR"] = X };
@@ -198,9 +209,10 @@ public sealed class ExtractOrch : IExtractor
             tg = Secs() - s; s = Secs();
             Prog($"抽取着色器（直连抽取，{JR} 路）");
             var sp = ShaderSplit ?? throw new InvalidOperationException("没有接直连抽取（ShaderSplit）");
-            if (RunTo(sp, new[] { "@" + X + "/roms.lst", "@" + X + "/mains.lst", X + "/pkg", X + "/split/shader_map.tsv", X + "/split/shader_facts.tsv", X + "/split/shader_pairs.tsv" },
-                      senv, X + "/split.log", _ => { }) != 0)
+            if ((rc = RunTo(sp, new[] { "@" + X + "/roms.lst", "@" + X + "/mains.lst", X + "/pkg", X + "/split/shader_map.tsv", X + "/split/shader_facts.tsv", X + "/split/shader_pairs.tsv" },
+                      senv, X + "/split.log", _ => { })) != 0)
             {
+                Broken("直连抽取", "split");
                 Say($"🔴 直连库失败：直连抽取失败（{Why(X + "/split.log")}；{X}/split.log）"); Tail(X + "/split.log", 3); throw new ExitCode(3);
             }
             ts = Secs() - s;
