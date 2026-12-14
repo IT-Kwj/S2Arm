@@ -30,3 +30,22 @@ static inline int nvn_vk_program_warp_lanes(const uint8_t *bytes, size_t length)
     }
     return 0;
 }
+
+// SPIR-V 里有没有原生子组的东西：跨车道运算（OpGroupNonUniform* 333–366），或车道号 / 车道掩码输入（BuiltIn 41、4416–4420）。
+//   窄子组上计算着色器按 32 道模拟过的两样都没有；有 = 没模拟（交换落在发散控制流里，或是按 32 道编的便携库件）。
+//   按字序逐条走，残缺模块当作有
+static inline int nvn_vk_spirv_native_lanes(const uint8_t *spirv, size_t length) {
+    if (!spirv || length < 20 || length % 4) return 1;
+    for (size_t i = 20; i < length;) {
+        uint32_t w; memcpy(&w, spirv + i, 4);
+        const uint32_t op = w & 0xffffu; const size_t step = (size_t)(w >> 16) * 4;
+        if (!step || step > length - i) return 1;
+        if (op >= 333 && op <= 366) return 1;
+        if (op == 71 && step >= 16) {   // OpDecorate 目标 BuiltIn 值
+            uint32_t deco[2]; memcpy(deco, spirv + i + 8, 8);
+            if (deco[0] == 11 && (deco[1] == 41 || (deco[1] >= 4416 && deco[1] <= 4420))) return 1;
+        }
+        i += step;
+    }
+    return 0;
+}

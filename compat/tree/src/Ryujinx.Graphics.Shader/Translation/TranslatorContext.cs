@@ -799,6 +799,9 @@ namespace Ryujinx.Graphics.Shader.Translation
                 funcs[i] = new Function(cfg.Blocks, $"fun{i}", false, inArgumentsCount, outArgumentsCount);
             }
 
+            // S2A（#2918）：宿主子组窄于 32 道时计算着色器按 32 道 warp 模拟；放在所有函数（含 hfm 生成的辅助函数）都建好之后
+            S2ANarrowWarp.Run(funcs, Definitions, resourceManager, GpuAccessor);
+
             S2AReportStorageOffsetFindings(storageRange);
             S2AReportUnrecordedStorageAccesses(storageRange);
 
