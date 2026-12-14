@@ -48,11 +48,17 @@ static void check_drawn_lock(void) {
 - (void)removeObject:(id)key { [_items removeObject:key]; }
 @end
 
+static NSString *g_own_lib;   // 本测自己的着色器库目录，退出时连上一级一起删
+static int g_cap_fd = -1, g_cap_err = -1;
+static void cap_crash(int sig) {   // 截获期间崩了：先把截到的打回真正的 stderr（否则 Metal 断言、UBSan 的原因跟着临时文件一起丢）
+    char b[4096]; ssize_t n; off_t o = 0; while (g_cap_fd >= 0 && (n = pread(g_cap_fd, b, sizeof b, o)) > 0) { o += n; if (write(g_cap_err, b, (size_t)n) < 0) break; }
+    signal(sig, SIG_DFL); raise(sig);
+}
 static NSString *capture(void (^f)(void)) {   // 这一段打到 stderr 的全部行
     char path[] = "/tmp/t_nvn_mesh_XXXXXX"; int fd = mkstemp(path); REQUIRE(fd >= 0);
-    fflush(stderr); int saved = dup(2); REQUIRE(saved >= 0); dup2(fd, 2); close(fd);
+    fflush(stderr); int saved = dup(2); REQUIRE(saved >= 0); dup2(fd, 2); g_cap_fd = fd; g_cap_err = saved;
     f();
-    fflush(stderr); dup2(saved, 2); close(saved);
+    fflush(stderr); dup2(saved, 2); g_cap_fd = -1; close(fd); close(saved);
     NSString *out = [NSString stringWithContentsOfFile:@(path) encoding:NSUTF8StringEncoding error:nil] ?: @"";
     unlink(path); return out;
 }
@@ -105,6 +111,9 @@ int main(void) {
         // 本测自己的目录：pso_user.tsv 旁边还有 GPU 挂死隔离表 gpu_quarantine.tsv（⑫ 写它；放共用 /tmp 会被下一局 / 别的单测读到）
         char pdir[] = "/tmp/t_nvn_mesh_XXXXXX"; REQUIRE(mkdtemp(pdir)); char pso_user[sizeof pdir + 16]; snprintf(pso_user, sizeof pso_user, "%s/pso_user.tsv", pdir);
         { int pfd = open(pso_user, O_CREAT | O_WRONLY, 0644); REQUIRE(pfd >= 0); close(pfd); } setenv("DM_PSO_USER", pso_user, 1);   // ④c：本测记下的网格管线行
+        // 着色器库拷一份进自己的目录：本测往里写 json、删了再拷库，nvn_mesh / nvn_mesh_emu / nvn_mtl_keepopt 三组并行时共用一个目录会互相踩
+        NSString *own = [@(pdir) stringByAppendingPathComponent:@"lib"]; g_own_lib = own; atexit_b(^{ [NSFileManager.defaultManager removeItemAtPath:g_own_lib.stringByDeletingLastPathComponent error:nil]; }); REQUIRE([NSFileManager.defaultManager copyItemAtPath:@(libdir) toPath:own error:nil]); libdir = strdup(own.fileSystemRepresentation);
+        { int sg[] = {SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP}; for (int i = 0; i < 5; i++) signal(sg[i], cap_crash); }
         mtl_init(); g_msl_dir = @(libdir);
         printf("后端 Metal %d，录制 %s\n", g_m3 ? 3 : 4, rec_on() ? "开" : "关");
         NSString *dir = @(libdir);
@@ -247,7 +256,7 @@ int main(void) {
           REQUIRE(t4);
           // ④f D-75KF：同一对（④ 那行的 pso_skey、无任务）既有补齐行（掩码 20）又有不补齐行（掩码 0）→ 预热丢掉不补齐那行（它被拒过）；⑤ 那行（有任务键）没有补齐行、照留。
           //   期望（按规则手写）：kind 4 里 3333…/ffff… 无任务的只剩掩码 0x20 一条；⑤ 那条在
-          { NSString *rest = [[row4 componentsSeparatedByString:@"\t"][1] copy], *pp = [NSTemporaryDirectory() stringByAppendingPathComponent:@"t_nvn_mesh_pad_rows.tsv"];
+          { NSString *rest = [[row4 componentsSeparatedByString:@"\t"][1] copy], *pp = [@(pdir) stringByAppendingPathComponent:@"t_nvn_mesh_pad_rows.tsv"];
             NSString *txt = [NSString stringWithFormat:@"%@\nM\t%@\t-\t20\n%@\n", row4, rest, row5];
             [txt writeToFile:pp atomically:YES encoding:NSUTF8StringEncoding error:nil];
             long ln = 0; NSArray<WarmTask *> *tp = warm_parse(@[pp], &ln); int unpadded = 0, padded = 0, with_task = 0;
@@ -261,7 +270,7 @@ int main(void) {
           { NSMutableString *big = [NSMutableString string], *small = [NSMutableString string];
             for (int i = 0; i < 1001; i++) { NSString *k = [NSString stringWithFormat:@"%016x", 0x10000000u + i]; g_shmap[k] = @"x"; [big appendFormat:@"C\t%@_b\n", k]; if (i < 10) [small appendFormat:@"C\t%@_b\n", k]; }
             [big appendFormat:@"%@\n", row4]; [small appendFormat:@"%@\n", row4];
-            NSString *pb = [NSTemporaryDirectory() stringByAppendingPathComponent:@"t_nvn_mesh_mafter_big.tsv"], *ps = [NSTemporaryDirectory() stringByAppendingPathComponent:@"t_nvn_mesh_mafter_small.tsv"];
+            NSString *pb = [@(pdir) stringByAppendingPathComponent:@"t_nvn_mesh_mafter_big.tsv"], *ps = [@(pdir) stringByAppendingPathComponent:@"t_nvn_mesh_mafter_small.tsv"];
             [big writeToFile:pb atomically:YES encoding:NSUTF8StringEncoding error:nil]; [small writeToFile:ps atomically:YES encoding:NSUTF8StringEncoding error:nil];
             long l1 = 0, l2 = 0; NSArray<WarmTask *> *tb = warm_parse(@[pb], &l1), *ts = warm_parse(@[ps], &l2);
             NSUInteger ib = [tb indexOfObjectPassingTest:^BOOL(WarmTask *t, NSUInteger i, BOOL *st) { (void)i; (void)st; return t->kind == 4; }];
