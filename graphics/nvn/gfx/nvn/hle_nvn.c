@@ -4106,7 +4106,9 @@ void nvn_be_res_stats(char *out, size_t n);
 void nvn_be_barrier_stats(uint64_t *skip, uint64_t *full);
 extern uint32_t nvn_be_present_qos(void);
 static uint64_t g_frame;
-static uint64_t g_acq_wait_ns, g_pq_wait_ns;   // Accumulated display-link wait / wait for the present queue to return inside acquire, recorded per frame at present (there can be several acquires within one frame)
+static uint64_t g_acq_wait_ns, g_pq_wait_ns;   // Accumulated scheduled slot wait / wait for the present queue to return inside acquire, recorded per frame at present (there can be several acquires within one frame)
+static _Atomic uint64_t g_acq_pace_ns;   // actual pacing time across all acquires since the last present
+static _Atomic int g_acq_link_follow;     // at least one acquire waited for a display tick
 static uint64_t g_fs_start, g_fs_wait;   // frame step (fstep_tick): when the first acquire after a present returned (the frame's start, 0 = none yet), and its pacing wait
 uint64_t dm_nvn_frame_count(void) { return g_frame; }
 // 把真实帧数登记给 nvn2.c（nvn2.c 内的弱定义会遮蔽本强定义，vi::GetLatestFrameNumber / ListFrameHistory 必须走这里，见 nvn2_vi_frames_register）
@@ -4313,6 +4315,12 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
         else if (wait) sleep_until_ns(at);
         pace_follow_set(o, follow);
         pace_ns = now_ns() - p0;
+        // @wait_ms is the scheduled wait until this slot is available. With a
+        // display link, the actual wait for a tick can differ even when it is zero.
+        if (frame_rec()) {
+            atomic_fetch_add_explicit(&g_acq_pace_ns, pace_ns, memory_order_relaxed);
+            if (follow) atomic_store_explicit(&g_acq_link_follow, 1, memory_order_relaxed);
+        }
     } else {   // DM_DETCLOCK_PACE=1 (used by the screenshot gate): while the guest clock advances per frame, each frame's wall clock is no shorter than one step -- frame count and in-game time are deterministic, and the background loading thread has at least one step of wall clock available per frame;
                // When the machine is fully loaded frames only get slower and the background only gets more wall clock, so the picture captured at "the Nth frame after the message" is independent of load
         static int pace = -1; static uint64_t step, last;
@@ -5021,6 +5029,14 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         }
         trow(g_frame, "@rec_ms", rec * tb.numer / tb.denom / 1e6); trow(g_frame, "@submit_ms", sub * tb.numer / tb.denom / 1e6);
         tpush(4, rec * tb.numer / tb.denom / 1e6); tpush(5, sub * tb.numer / tb.denom / 1e6);
+    }
+    if (frame_rec()) {
+        uint64_t elapsed = atomic_exchange_explicit(&g_acq_pace_ns, 0, memory_order_relaxed);
+        int followed = atomic_exchange_explicit(&g_acq_link_follow, 0, memory_order_relaxed);
+        if (prev_in) {
+            trow(f, "@acquire_pace_ms", elapsed / 1e6);
+            trow(f, "@link_follow", followed);
+        }
     }
     if (prev_in) {
         double fr = (t0 - prev_in) / 1e6, wk = (t0 - prev_out) / 1e6, nv = atomic_exchange(&g_nvn_ns, 0) / 1e6;
