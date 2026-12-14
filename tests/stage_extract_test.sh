@@ -37,6 +37,7 @@ a = sys.argv[2:sys.argv.index('--nso')] if '--nso' in sys.argv else sys.argv[2:]
 roots = [r for x in a for r in (open(x[1:], encoding='utf-8').read().splitlines() if x.startswith('@') else [x]) if r]
 open(os.environ['FAKE_CALLS'], 'a').write(f"s2x {os.environ.get('J')} {len(roots)} {' '.join(os.path.basename(r) for r in roots)}\n")
 if os.environ.get('FAKE_FAIL') == 's2x': sys.exit('fake s2x fail')
+if os.environ.get('FAKE_FAIL') == 's2xlate': print('【红】着色器已抽到 112 支，收尾没做成', file=sys.stderr); sys.exit('PermissionError: fake late fail')
 os.makedirs(os.path.join(sys.argv[1], 'src'), exist_ok=True); open(os.path.join(sys.argv[1], 'rows.tsv'), 'w').write('# 键\t阶段\t来源\t变体号\n' + ('' if os.environ.get('FAKE_FAIL') == 'zero' else 'r\n'))
 EOF
 # 解码器要不要 C#（stage_extract.sh 编宿主前判）：用真工具；占位 main 不是 NSO → 答 no（不带 C#，同改前）
@@ -94,6 +95,8 @@ rin 'echo r3b > romfs/h2'; b=$(cur); o=$(FAKE_FAIL=s2x S 2>&1); r=$?   # 上一�
 c=$(cur)
 ck "S2Arm 抽取失败 → 降级继续（v0.3.1）：退出 0（rc=${r}）、现行换新、extract/s2x/rows.tsv 只有表头、extract.log 有🟡" '[ $r = 0 ] && [ "$c" != "$b" ] && [ "$(grep -cv "^#" $c/extract/s2x/rows.tsv)" = 0 ] && grep -q "🟡 S2Arm 抽取没跑成" $c/extract.log'
 ck "S2Arm 抽取失败：degrade.extract.tsv 记 partial 1 + s2x_failed 1，原因带 s2x.log 原文（实得 $(grep -v '^#' $c/degrade.extract.tsv 2> /dev/null | cut -f1-3 | tr '\n\t' '; ')）" '[ "$(grep -v "^#" $c/degrade.extract.tsv | cut -f1-3 | tr "\n\t" "; ")" = "extract partial 1;extract s2x_failed 1;" ] && grep -q "fake s2x fail" $c/degrade.extract.tsv'
+rin 'echo r3c > romfs/h3'; o=$(FAKE_FAIL=s2xlate S 2>&1); c=$(cur)   # 12-14：扫完才倒在收尾 → 说得出缺几支
+ck "S2Arm 抽取收尾出错：🟡 行与降级表写「缺 112 支」和原因（实得 $(grep s2x_failed $c/degrade.extract.tsv | cut -f3,5)）" 'grep -q "🟡 S2Arm 抽取没跑成（缺 112 支：PermissionError: fake late fail；" $c/extract.log && [ "$(grep s2x_failed $c/degrade.extract.tsv | cut -f3)" = 112 ]'
 # 10-29 神之天平 外传：运行时 GLSLC 款两边都抽到 0 支 → 与直连抽取失败同一口径（退 3、红行写缺口类别、通用照出），不再一路出库到「一个键都没出」整包停住
 rin 'rm -f romfs/x.pak'; b=$(cur); h0=$(grep -c ^host $T/calls); o=$(FAKE_FAIL=zero S 2>&1); r=$?
 ck "两边抽取 0 支 → 照常提交：退出 0（rc=${r}）、现行换新、direct_gap.txt 写「直连抽取 0 支着色器」带切分器红行（$(cat "$(cur)/extract/direct_gap.txt" 2> /dev/null | cut -c1-120)）" '[ $r = 0 ] && [ "$(cur)" != "$b" ] && grep -q "直连库失败：直连抽取 0 支着色器（缺口：" "$(cur)/extract/direct_gap.txt" && [[ "$o" == *"【黄】acnh 抽取缺口：直连库失败：直连抽取 0 支着色器"* ]]'

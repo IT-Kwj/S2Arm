@@ -20,10 +20,12 @@
 #   store/cpso/ 下时由直连缓存回收认得、按最近使用淘汰）。命中刷新修改时间。
 # 输出：标准输出最后一行一句读数；有支编不出 → 照出其余、退出 3（调用方打黄）；参数 / 库读不了 → 退出 1。
 import argparse
+import atexit
 import hashlib
 import json
 import os
 import random
+import re
 import shutil
 import signal
 import struct
@@ -40,6 +42,8 @@ from repair_compute import Library   # 直连库容器（lib.idx + lib.NNN.pak�
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'tools'))
 from pool_workers import cores   # 核数 / 进程池路数唯一来源（tools/pool_workers.py，#1332）
+sys.path.insert(0, str(ROOT / 'graphics/tools'))
+from spirv_msl import win_args   # Windows 版 Metal 工具的参数改相对路径，全仓一份
 from progress import Ticker   # 出包进度（S2A_PROGRESS）：这段原先没有计数，界面停在「刷新各阶段 n/11 · 剩 0 秒」
 
 FORMAT = 'cs-pipelines 1'   # 改了产物形状（描述、文件名、脚本格式）就加一，旧缓存全部不中
@@ -163,6 +167,23 @@ def tt_suffix(path):
     return p.stdout.strip()
 
 
+def tt_env(ttpath, ttver):
+    """metal-tt 子进程的环境。Windows：它起的 applegpu-nt.exe 打不开带非 ASCII 字符的临时目录（12-13 Windows 出包机实测：工作目录是中文照过，TEMP 是中文就报
+    「cannot execute air-nt.exe」、一份不出；带空格没事）。出包时 TEMP 跟产物目录或用户名走，带中文 / 全角的换成一个纯英文的临时目录，进程退出时删"""
+    if ttver == 'fake':
+        return dict(os.environ)
+    env = dict(os.environ, DIRHELPER_USER_DIR_SUFFIX=tt_suffix(ttpath))
+    if WIN and not tempfile.gettempdir().isascii():
+        for base in (os.environ.get('ProgramData'), os.path.join(os.environ.get('SystemRoot') or r'C:\Windows', 'Temp'), os.environ.get('PUBLIC')):
+            try: d = tempfile.mkdtemp(prefix='s2a-metal-', dir=base) if base and base.isascii() else None
+            except OSError: continue
+            if d:
+                atexit.register(shutil.rmtree, d, True); env.update(TEMP=d, TMP=d)
+                return env
+        print('【黄】临时目录带非英文字符，又建不出纯英文的临时目录：随包管线多半编不成', file=sys.stderr)
+    return env
+
+
 # 子进程一律不走 fork（11-20 本机实测：18 路线程池里每对起 3 个子进程——metallib 包库、metal-tt、cp 克隆——fork 要复制整个大进程且持全局锁，
 #   同一时刻只能起一个，平均每次 300 ms；一款大作冷编 1200 对 100 秒里 metal-tt 只占线程时间的 36%，同时在跑的 metal-tt 中位 5 个）。
 #   posix_spawn 不复制父进程（单独起 12 ms 量级，不互相排队）：工具按绝对路径直接起（不经 xcrun 再转一手），克隆用 clonefile 进程内做。
@@ -207,17 +228,87 @@ def run_tt(argv, env, log):
     return rc, text
 
 
+# Windows 绕开 metal-tt 的查询锁（12-14 Windows 出包机实测，32 核）：metal-tt 每跑一次都先查「装了哪些翻译器、各支持什么」，拿一把每用户一份的锁、
+#   把 %LOCALAPPDATA%\air-config\default-queries.cache 整份重写（内容不变也写）。单跑 0.9 秒里它占 0.6 秒；并行的全排在这把锁后面，16–32 路每份均摊 0.6–1.0 秒，
+#   一款五千多对的大作基础管线要一个多小时，机器却闲着。真正编的是它随后起的 applegpu-nt（每个架构一次）、air-lipo（多架构时）、air-pack（metal-tt -verbose 打印的就是这几条）：
+#   直接照样起就互不排队：同一份计算脚本 32 路每份均摊 0.017 秒；真库 150 对 × 4 个架构 4 路 72 秒、16 路 29 秒，剩下的是翻译器真在编。
+#   每个目标（脚本种类、平台版本、架构）头一份两种都出、内容相同（tt_core）才对其余的直调；工具包布局不认得、内容对不上就照旧走 metal-tt。直调没成的那一份也交回 metal-tt，报错是它的原话
+_DIRECT, _DMU = {}, threading.Lock()   # 目标 → 翻译器所在目录，None = 不直调
+
+
+def nt_dir(tt):
+    """<工具包>/bin/metal-tt.exe 是外壳 → 真工具所在的 <工具包>/metal/<版本>/bin；认不出来 → None"""
+    ds = [p.parent for p in Path(tt).parent.parent.glob('metal/*/bin/applegpu-nt.exe')]
+    return ds[0] if len(ds) == 1 and all((ds[0] / f'{n}.exe').is_file() for n in ('air-lipo', 'air-pack')) else None
+
+
+def tt_target(argv):
+    """metal-tt 命令行 → (架构表, 平台, 版本, 脚本, 输出)"""
+    archs = tuple(argv[i + 1] for i, x in enumerate(argv) if x == '-arch')
+    i = next(i for i, x in enumerate(argv) if x.endswith('-version-min'))
+    return archs, argv[i][1:-len('-version-min')], argv[i + 1], argv[i + 2], argv[argv.index('-o') + 1]
+
+
+def nt_direct(d, argv, env, log, out):
+    """照 metal-tt 的步骤直接起翻译器与打包器，结果写 out（log 同目录下的文件名）→ 成没成"""
+    archs, plat, ver, script, _ = tt_target(win_args(argv, log.parent))
+    work, parts = log.parent, [f'{log.stem}.nt{i}' for i in range(len(archs))]
+    cmds = [['applegpu-nt', '-arch', x, '-platform_version', plat, ver, ver, '-sysroot', '\\', '-N', script, '-o', p] for x, p in zip(archs, parts)]
+    if len(parts) > 1:
+        cmds.append(['air-lipo', '-create', *parts, '-output', f'{log.stem}.fat'])
+    whole = f'{log.stem}.fat' if len(parts) > 1 else parts[0]
+    cmds.append(['air-pack', whole] + [x for k in ('metallibs', 'descriptors', 'reflections', 'sources') for x in (f'-pack-{k}', 'internal')] + ['-o', out])
+    try:
+        for c in cmds:
+            if subprocess.run([str(d / f'{c[0]}.exe'), *c[1:]], env=env, cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=TT_TIMEOUT).returncode:
+                return False
+        return (work / out).is_file() and (work / out).stat().st_size > 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    finally:
+        for p in {*parts, whole}: (work / p).unlink(missing_ok=True)
+
+
+def tt_core(b):
+    """归档去掉每跑一次都变的部分再比：带特化函数时翻译器写进随机临时名 specialize-xxxxxx.metallib 和由它算出的 UUID，目录表又按 UUID 排序、条目先后跟着变；
+    metal-tt 自己连出两遍也这样不同（12-14 实测 9 份里 8 份）。抹掉名字和 UUID，再按 8 字节字不计次序地比：代码差一个字节仍是不同"""
+    for u in set(re.findall(rb'(?:UUID\x10\0|\x1b\0\0\0\x18\0\0\0)(.{16})', b, re.S)): b = b.replace(u, bytes(16))
+    b = re.sub(rb'specialize-[0-9a-f]{6}\.metallib', b'specialize-xxxxxx.metallib', b)
+    return sorted(b[i:i + 8] for i in range(0, len(b), 8))
+
+
+def win_tt(argv, env, log):
+    """Windows 上出一份：先直调，没成 / 不能直调就 metal-tt。→ (退出码, 输出)"""
+    out = Path(tt_target(argv)[4]); key = (*tt_target(argv)[:3], Path(tt_target(argv)[3]).suffix)
+    with _DMU:
+        if key not in _DIRECT:
+            rc, text = win_run(argv, env, log)
+            if rc == 0:
+                d, probe = nt_dir(argv[0]), log.with_suffix('.probe')
+                same = bool(d) and nt_direct(d, argv, env, log, probe.name) and tt_core(probe.read_bytes()) == tt_core(out.read_bytes())
+                probe.unlink(missing_ok=True); _DIRECT[key] = d if same else None
+            return rc, text
+    if _DIRECT[key] and nt_direct(_DIRECT[key], argv, env, log, out.name):
+        return 0, ''
+    return win_run(argv, env, log)
+
+
+def win_run(argv, env, log):
+    """起一次 metal-tt.exe：普通子进程，超时杀它（它自己起的 applegpu-nt / air-nt 随它退出）；脚本、输出、日志都在同一个临时目录，按相对路径给（win_args；12-13 游戏名带空格时一对都没编成）"""
+    with open(log, 'wb') as f:
+        try:
+            rc = subprocess.run(win_args(argv, log.parent), env=env, cwd=log.parent, stdout=f, stderr=subprocess.STDOUT, timeout=TT_TIMEOUT).returncode
+        except subprocess.TimeoutExpired:
+            rc = 124
+    text = log.read_bytes().decode('utf-8', 'replace')
+    if rc == 124:
+        text += f'\ncs_pipelines: metal-tt ran past {TT_TIMEOUT} s, killed'; log.write_text(text)
+    return rc, text
+
+
 def _run_tt(argv, env, log):
-    if WIN:   # Windows：普通子进程，超时杀它（metal-tt.exe 自己起的 applegpu-nt / air-nt 随它退出）
-        with open(log, 'wb') as f:
-            try:
-                rc = subprocess.run(argv, env=env, stdout=f, stderr=subprocess.STDOUT, timeout=TT_TIMEOUT).returncode
-            except subprocess.TimeoutExpired:
-                rc = 124
-        text = log.read_bytes().decode('utf-8', 'replace')
-        if rc == 124:
-            text += f'\ncs_pipelines: metal-tt ran past {TT_TIMEOUT} s, killed'; log.write_text(text)
-        return rc, text
+    if WIN:
+        return win_tt(argv, env, log)
     fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
     proc = None
     try:
@@ -294,7 +385,7 @@ def main():
     lib = container(a.direct)
     keys, nolib = compute_keys(a.direct, lib)
     argv0, ttpath, ttver = tt_command(a.plat)
-    env = dict(os.environ, DIRHELPER_USER_DIR_SUFFIX=tt_suffix(ttpath)) if ttver != 'fake' else dict(os.environ)
+    env = tt_env(ttpath, ttver)
     a.out.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix='cs_pipelines.', dir=a.out.parent))
     try:
@@ -351,7 +442,7 @@ def main():
                 cf = a.cache / ck[:2] / f'{ck}.e' if a.cache else None
             script = work / f'{k}.mtlp-json'
             script.write_text(json.dumps({'generator': 'MetalFramework', 'version': [0, 1, 0],
-                                          'libraries': {'paths': [{'label': 'L', 'path': str(libf)}]},
+                                          'libraries': {'paths': [{'label': 'L', 'path': libf.name if WIN else str(libf)}]},
                                           'pipelines': {'render_pipelines': [], 'compute_pipelines': [{'compute_function': f'alias:L#{fn}'}]}}))
             tmp = work / f'{k}.bin'
             for n in range(6):
