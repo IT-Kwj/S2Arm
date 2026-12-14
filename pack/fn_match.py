@@ -168,6 +168,17 @@ class Image:
             self._imports = {}
         return self._imports
 
+    def import_stub(self, name):
+        """导入函数 name（C++ 改编名）在本模块里的 PLT 跳板偏移；没导入 → None"""
+        names = set(self._import_slots().values())
+        if name not in names: return None
+        for at in range(0, self.text_end - 15, 4):
+            if self.img[at + 12:at + 16] != b'\x20\x02\x1f\xd6': continue   # br x17
+            try: got = self._callee(at)
+            except MatchError: continue
+            if got == ('imp', name): return at
+        return None
+
     def _callee(self, target):
         if target in self.functions:
             return ('f', self.functions[target], self.body(target)[0])

@@ -217,11 +217,16 @@ def scan(index_dirs, exefs, log=None):
             elif kind == 'fpsl' or path.lower().endswith('.yaml'):   # FPSLocker 配置（pack/fpslocker.py）：只认主程序，文件名是主程序构建号
                 bid = os.path.splitext(os.path.basename(path))[0]
                 if 'main' not in mods or not (re.fullmatch(r'[0-9A-Fa-f]{16,64}', bid) and bid_match(mods['main'], bid)): continue
-                import fpslocker, miniyaml
+                import fn_match, fpslocker, miniyaml
                 text_end, ro, ln, key = module_layout(os.path.join(exefs, 'main'))
                 M = ((ln + 15) & ~15) + MIRROR_FPSL
+                def stub(name):   # 配置调了游戏自带的导入函数才读映像
+                    _, segs = nso_image(os.path.join(exefs, 'main')); im = bytearray(ln)
+                    for mo, d in segs: im[mo:mo + len(d)] = d
+                    try: return fn_match.Image(bytes(im), text_end).import_stub(name)
+                    except fn_match.MatchError: return None
                 try:
-                    w, rt = fpslocker.convert(miniyaml.load(open(full, encoding='utf-8', errors='replace').read()), (text_end, ro), (M, key - FIX_LOCK_TAIL))
+                    w, rt = fpslocker.convert(miniyaml.load(open(full, encoding='utf-8', errors='replace').read()), (text_end, ro), (M, key - FIX_LOCK_TAIL), stub)
                 except (fpslocker.Unsupported, ValueError) as e:
                     skipped['FPSLocker：' + str(e)[:40]] = skipped.get('FPSLocker：' + str(e)[:40], 0) + 1
                     # 进补丁打入记录（11-15 #934：原先只打一行「跳过」，完成页、S 级页都看不出这款的帧率补丁没打进去、开关显示成开着）
