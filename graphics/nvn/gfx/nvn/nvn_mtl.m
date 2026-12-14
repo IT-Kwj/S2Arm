@@ -23778,6 +23778,11 @@ static int call_push(const uint8_t *ret, const uint8_t *list) {
     g_cstk_ret[g_ret_n] = ret; g_cstk_list[g_ret_n] = list; if (g_ret_n < 16) g_ret[g_ret_n] = ret; g_ret_n++; return 1;
 }
 void nvn_be_exec(const uint8_t *p) {
+    if ((uintptr_t)p & 1) {   // 单独回放公开句柄时也先按控制描述取当前命令表，队列已经在提交时解析。
+        uint64_t h = (uintptr_t)p, target;
+        if (nvn_cmd_call_resolve_rec(&h, 16, &target) < 0) return;
+        p = (const uint8_t *)(uintptr_t)target;
+    }
     static int inited; if (!inited) { inited = 1; state_reset(); }
     const int base = g_ret_n;   // 本次调用之下的返回栈归调用方（xq 续跑等外层再进来时不动它们）
     static int dump_all = -1; if (dump_all < 0) dump_all = getenv("DM_NVN_PASSDUMP_ALL") != NULL;

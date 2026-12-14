@@ -303,7 +303,8 @@ NVN(nvnDeviceSetWindowOriginMode, void, NVNdevice *d, NVNwindowOriginMode m) { (
 NVN(nvnDeviceSetDepthMode, void, NVNdevice *d, NVNdepthMode m) { ((dev_t_ *)d)->depth_mode = m; NVNdevice *c = atomic_load(&g_cur_dev); if (!dev_ok(c) || c == d) { atomic_store(&g_cur_dev, d); dev_apply((const dev_t_ *)d); } LOG("[nvn] depth mode %s (device %p)", m ? "near=0 (as D3D / Metal)" : "near=-w (GL)", (void *)d); }
 NVN(nvnDeviceGetWindowOriginMode, NVNwindowOriginMode, const NVNdevice *d) { return ((const dev_t_ *)d)->origin; }
 NVN(nvnDeviceGetDepthMode, NVNdepthMode, const NVNdevice *d) { return ((const dev_t_ *)d)->depth_mode; }
-NVN(nvnDeviceFinalizeCommandHandle, void, NVNdevice *d, NVNcommandHandle h) { (void)d; (void)h; }
+static void sh_control_forget(NVNcommandHandle h);
+NVN(nvnDeviceFinalizeCommandHandle, void, NVNdevice *d, NVNcommandHandle h) { (void)d; sh_control_forget(h); }
 
 // ---------- Memory pools ----------
 NVN(nvnMemoryPoolBuilderSetDefaults, void, NVNmemoryPoolBuilder *b) {
@@ -2042,8 +2043,8 @@ NVN(nvnQueueFinish, void, NVNqueue *q) { xq_lock(); nvn_be_xq_flush(q, "QueueFin
 // model's prerecorded lists slots of the measured size and our records overran into the next slot; Fire Emblem: Three Houses takes chunk start + Used as the GPU's ring position;
 // Breath of the Wild sums the prerecorded sizes into each model's resource table). Reporting a smaller count while still writing the game's memory is no fix: the game packs the
 // next recording right behind that count and our bytes would land on it. So:
-//   - every recording (BeginRecording .. EndRecording) writes its records into host blocks of its own (sblk, chained by OP_JUMP); the handle is its first record's host address,
-//     which replay, CallCommands and CopyCommands follow as before. The game's memory is not written, except the one word a real BindTexture command has there (rec_bind_tex1);
+//   - every recording (BeginRecording .. EndRecording) writes its records into host blocks of its own (sblk, chained by OP_JUMP); the backend follows its first record,
+//     resolved from the control handle before copying, calling or submitting. The game's memory is not written, except the one word a real BindTexture command has there (rec_bind_tex1);
 //   - a device cursor walks the game's memory as the real driver would: each record advances it by dev_bytes(op, size), an estimate of the NVN device command. Used / Free / Size
 //     and the out-of-memory callback (its size included) all count device bytes, so the callback comes when the real driver's would;
 //   - a recording remembers the device intervals it took in the game's memory. When the device cursor later runs over one of them, the game is re-recording that memory, and
@@ -2054,7 +2055,12 @@ NVN(nvnQueueFinish, void, NVNqueue *q) { xq_lock(); nvn_be_xq_flush(q, "QueueFin
 //   cmd_t 在 nvn_obj.h（direct 阶段键的输入，改了全部款冷出库），这一项只有本文件读写。原先 Size = Used + Free 现算，录制中会变：写记录时 cur 先进、used 后进，
 //   换段时跳转先计入 used 再清零，借宿主段后 used 不清零而 Free 换成宿主段剩余。大乱斗（01006A800016E000）在 libc++ introsort（main+0x3850850）里按 Size 给命令缓冲排序，
 //   比较前后不一致 → 不查边界的扫描越过数组头，main+0x38509ec 读 0x50 崩
-typedef struct { cmd_t c; uint64_t seg_size; } cmd_seg_t;
+typedef struct {
+    cmd_t c;
+    uint64_t seg_size;
+    // 只在 NVN1 分给了控制区时启用。原有 ctl_size 字低 32 位存容量，高 32 位存已结束的表所占字节。
+    uint64_t ctl_base : 47, ctl_parts : 16, ctl_pending : 1;
+} cmd_seg_t;
 _Static_assert(sizeof(cmd_seg_t) <= sizeof(NVNcommandBuffer), "cmd_seg_t exceeds the reserved size of NVNcommandBuffer");
 #define CB_SEG(c) (&((cmd_seg_t *)(c))->seg_size)
 // used 由录制线程写、可被别的线程读（GetCommandMemoryUsed / Free）：一次原子写，读侧一次原子读拿快照，不出撕裂值
@@ -2260,8 +2266,9 @@ static void shl_cache_clear_locked(void) {
 static uint64_t g_shl_test_slow;
 #endif
 static void shd_end(const srec *r) {   // g_sh_mu held
-    if (!r->dev0 || !r->begin) return;
+    if (!r->begin) return;
     uintptr_t k = (uintptr_t)r->begin, d = r->dev0;
+    if (!d) { nvn_hm_del(&g_shd, &k); return; }
     nvn_hm_put(&g_shd, &k, (void *)d); nvn_hm_put(&g_shl, &d, (void *)k);
     shl_cache_put_locked(d, k);
 }
@@ -2272,6 +2279,68 @@ static void shd_kill(const srec *r) {   // g_sh_mu held：只删仍指向这条�
         nvn_hm_del(&g_shl, &d);
         shl_cache_del_locked(d);
     }
+}
+// #1783：偶数键是对齐的宿主首记录。奇数键只给 NVN1 控制描述用，在同一把锁下随现有两张表存取：
+// g_shh[描述] = 录完时的首记录，g_shd[描述] = 该次录制的设备起点。宿主块复用不能改写控制描述。
+// NVN1 的控制区用量决定下一张表的排槽位置。Begin 16 B，非空时段表头 8 B，每段 24 B，End 8 B。
+// 相邻设备命令合成一段；CALL 复制被调列表的段描述，切换设备内存时也会关闭当前段。
+static size_t ctl_capacity(const cmd_seg_t *b) {
+    return b->ctl_base ? (uint32_t)b->c.ctl_size : b->c.ctl_size;
+}
+static size_t ctl_bytes(uint32_t parts) { return 16 + (parts ? 8 + 24ull * parts : 0); }
+static size_t ctl_used(const cmd_seg_t *b) {
+    if (!b->ctl_base) return 0;
+    size_t n = (b->c.ctl_size >> 32) + (b->c.recording ? ctl_bytes(b->ctl_parts) : 0);
+    size_t cap = ctl_capacity(b);
+    return n < cap ? n : cap;
+}
+static void ctl_split(cmd_t *o, unsigned extra) {
+    cmd_seg_t *b = (cmd_seg_t *)o;
+    if (!b->ctl_base) return;
+    unsigned n = b->ctl_parts + b->ctl_pending + extra;
+    b->ctl_parts = n <= UINT16_MAX ? n : UINT16_MAX;
+    b->ctl_pending = 0;
+}
+static uintptr_t sh_publish_locked(cmd_t *o, uintptr_t dev) {
+    cmd_seg_t *b = (cmd_seg_t *)o;
+    uintptr_t raw = (uintptr_t)o->begin;
+    if (!raw || !b->ctl_base) return raw;
+    uint64_t n = b->ctl_parts, used = o->ctl_size >> 32, cap = ctl_capacity(b);
+    uint64_t end = used + ctl_bytes((uint32_t)n) + 8;
+    // 没给够空间时保留宿主句柄，不让两张表借用同一控制位置。NVN2、无控制区沿用原路径。
+    o->ctl_size = cap | ((end < cap ? end : cap) << 32);
+    if (end > cap || !n) return raw;
+    // 高 16 位是段数，低位标记控制描述。这里只存身份，不改写客体内存。
+    uint64_t h = (n << 48) | (b->ctl_base + used + 24) | 1;
+    nvn_hm_put(&g_shh, &h, (void *)raw);
+    if (dev) nvn_hm_put(&g_shd, &h, (void *)dev);
+    else nvn_hm_del(&g_shd, &h);
+    return h;
+}
+static void sh_control_forget(NVNcommandHandle h) {
+    if (!(h & 1)) return;
+    pthread_mutex_lock(&g_sh_mu);
+    nvn_hm_del(&g_shh, &h); nvn_hm_del(&g_shd, &h);
+    pthread_mutex_unlock(&g_sh_mu);
+}
+// 新录的父表取此刻控制描述所指的段。父表里仍存两字的原始目标和设备起点，回放不再读控制描述。
+static uintptr_t sh_control_target_locked(uintptr_t h, uintptr_t *dev) {
+    uintptr_t k = (uintptr_t)nvn_hm_get(&g_shh, &h);
+    *dev = (uintptr_t)nvn_hm_get(&g_shd, &h);
+    if (!k) return 0;
+    if (*dev) {
+        uintptr_t live = (uintptr_t)nvn_hm_get(&g_shl, dev);
+        if (live) return live;
+    }
+    return nvn_hm_get(&g_shh, &k) && (uintptr_t)nvn_hm_get(&g_shd, &k) == *dev ? k : 0;
+}
+static uintptr_t sh_public_target(uintptr_t h) {
+    if (!(h & 1)) return h;
+    uintptr_t dev;
+    pthread_mutex_lock(&g_sh_mu);
+    uintptr_t raw = sh_control_target_locked(h, &dev);
+    pthread_mutex_unlock(&g_sh_mu);
+    return raw;
 }
 static srec *g_sh_qhead, *g_sh_qtail; static uint64_t g_sh_qbytes;
 static uint64_t g_sh_nlive, g_sh_live_bytes, g_sh_unanchored;
@@ -2383,6 +2452,7 @@ static void sh_overwrite(uintptr_t lo, uintptr_t hi) {
 // 解析 CALL 目标（回放与前瞻扫描共用）：0 = 照 h 执行（活录制，或不在命令记录区：单测手拼的列表等不判）；2 = h 已死，同一设备地址上有新录制 *to（跳到它，同真机）；
 //   1 = 已被覆盖、还在隔离区、同地址没有新录制（块完好，照常执行，探针记一行）；-1 = 落在命令记录区却不是任何录制的句柄、也查不到同地址的活录制（跳过，记红）
 int nvn_cmd_call_resolve(uint64_t h, uint64_t *to) {
+    if (h & 1) { *to = sh_public_target(h); return *to ? 2 : -1; }
     uintptr_t k = (uintptr_t)h; int r = 0; *to = h;
     pthread_mutex_lock(&g_sh_mu);
     uintptr_t st = (uintptr_t)nvn_hm_get(&g_shh, &k);
@@ -2460,7 +2530,10 @@ void s2a_hle_test_shl_shutdown(void) { sh_shutdown(); }
 // The open recording leaves the command buffer's current window: note the device bytes it took there. In a host-lent window it took none of the game's memory; it hangs off
 // the byte where the game's memory ran out (vanc) and dies with whatever overwrites that byte
 static void sh_piece(cmd_t *o) {
-    srec *r = o->rec; if (!r || o->gcur <= r->glo) return;
+    srec *r = o->rec;
+    if (!r) return;
+    ctl_split(o, 0);
+    if (o->gcur <= r->glo) return;
     siv v = o->gvirt ? (siv){o->vanc, o->vanc + 1} : (siv){r->glo, o->gcur};
     if (!v.lo) return;
     if (r->niv && r->iv[r->niv - 1].hi >= v.lo && r->iv[r->niv - 1].lo <= v.lo) { if (v.hi > r->iv[r->niv - 1].hi) r->iv[r->niv - 1].hi = v.hi; return; }   // contiguous / the same anchor
@@ -2502,7 +2575,14 @@ NVN(nvnCommandBufferAddCommandMemory, void, NVNcommandBuffer *c, const NVNmemory
     if (o->rec) o->rec->glo = o->gcur;
     pthread_mutex_lock(&g_sh_mu); sh_pump(); pthread_mutex_unlock(&g_sh_mu);
 }
-NVN(nvnCommandBufferAddControlMemory, void, NVNcommandBuffer *c, void *m, size_t n) { (void)m; CB(c)->ctl_size = n; }   // 主机不用控制内存，只记大小给 GetControlMemorySize / Free
+NVN(nvnCommandBufferAddControlMemory, void, NVNcommandBuffer *c, void *m, size_t n) {
+    cmd_seg_t *cb = (cmd_seg_t *)c;
+    cb->c.ctl_size = n;
+    // NVN1：重新给同一控制区时，从原来的描述位置重新开始。只借用位置作身份，不向客体写宿主指针。
+    uintptr_t a = (uintptr_t)m;
+    cb->ctl_base = a && !(a & 1) && a < (1ull << 47) && n <= UINT32_MAX && !nvn2_on() ? a : 0;
+    cb->ctl_parts = cb->ctl_pending = 0;
+}
 // The recording goes on in a new host block (its first, or the last one is full): linked from the old one by a JUMP in the room kept for it
 static void sh_grow(cmd_t *o, uint32_t need) {
     srec *r = o->rec; size_t want = r->last ? (size_t)2 << (SH_CLS0 + r->last->cls) : (o->hint ? o->hint : 1024);
@@ -2549,6 +2629,8 @@ static uint8_t *cmd_alloc_cb(cmd_t *o, uint32_t op, uint32_t size, int cb_ok) {
           if (cblog && (++ncb <= 40 || ncb % 1000 == 0)) LOG("[nvn] command memory callback #%llu cmd=%p need %u device bytes (free %lld)", (unsigned long long)ncb, (void *)o, dv, (long long)(o->gend - o->gcur)); }
         o->cb((NVNcommandBuffer *)o, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, dv, o->cb_data);
     }
+    if (op == OP_CALL) ctl_split(o, 1);
+    else if (dv && ((cmd_seg_t *)o)->ctl_base) ((cmd_seg_t *)o)->ctl_pending = 1;
     if (dv && !o->gvirt) sh_overwrite(o->gcur, o->gcur + dv);   // 不占命令内存的记录（DEV_CTL）不盖任何设备区间
     o->gcur += dv; if (!o->gvirt) used_set(o, o->used + dv);   // a host-lent window takes none of the game's memory (cmd_lend)
     if (!o->cur || o->cur + size + OP_RESERVE > o->end) sh_grow(o, size + OP_RESERVE);
@@ -2595,6 +2677,7 @@ static int sh_intern(cmd_t *o, srec *r) {   // g_sh_mu held: 1 = r dropped, hand
         copy = sh_blk_get(sizeof(sblk) + len, sizeof(sblk) + len); copy->next = NULL; memcpy(copy + 1, o->begin, len);
         for (i = hv & (g_sh_itcap - 1); g_sh_it[i].b; i = (i + 1) & (g_sh_itcap - 1)) {}
         g_sh_it[i] = (sintern){hv, (uint32_t)len, copy}; g_sh_itn++; shh_set((const uint8_t *)(copy + 1), 1);
+        uintptr_t raw = (uintptr_t)(copy + 1); nvn_hm_del(&g_shd, &raw);
     }
     r->prev->next = r->next; r->next->prev = r->prev; g_sh_nlive--; g_sh_live_bytes -= r->bytes;
     b->next = g_sh_free[b->cls]; g_sh_free[b->cls] = b;   // nothing points into it yet: the handle is handed out below
@@ -2603,17 +2686,22 @@ static int sh_intern(cmd_t *o, srec *r) {   // g_sh_mu held: 1 = r dropped, hand
     o->begin = (uint8_t *)(copy + 1); o->cur = o->end = NULL; g_sh_shared_n++;
     return 1;
 }
-static void sh_end(cmd_t *o) {
+static NVNcommandHandle sh_end(cmd_t *o) {
     srec *r = o->rec; sh_piece(o);
     uint64_t h = r->rbytes + OP_RESERVE + sizeof(sblk); o->hint = (uint32_t)(h < 256 ? 256 : h > (1u << 20) ? (1u << 20) : h);
     pthread_mutex_lock(&g_sh_mu);
-    if (sh_intern(o, r)) { pthread_mutex_unlock(&g_sh_mu); o->rec = NULL; return; }
+    if (sh_intern(o, r)) {
+        uintptr_t interned = sh_publish_locked(o, 0);
+        pthread_mutex_unlock(&g_sh_mu); o->rec = NULL; return interned;
+    }
     if (hle_snap_saving()) { pthread_mutex_lock(&g_snap_rec_mu); nvn_hm_del(&g_snap_rec_owner, &r); pthread_mutex_unlock(&g_snap_rec_mu); }
     sh_anchor_empty(o, r); r->open = 0; r->begin = o->begin; shh_set(r->begin, 1); shd_end(r);
     uint64_t un = 0; if (r->niv) sh_index(r); else un = ++g_sh_unanchored;
+    uintptr_t handle = sh_publish_locked(o, r->dev0);
     pthread_mutex_unlock(&g_sh_mu);
     if (un && (un == 1 || un % 1024 == 0)) LOG("【黄】[nvn] command recording without any of the game's memory: its host blocks stay until the session ends (%llu so far)", (unsigned long long)un);
     o->rec = NULL;
+    return handle;
 }
 // A recording starts with its first command, as in NVN: no BEGIN record, so an empty recording takes only its END. Games size command memory by GetCommandMemoryUsed
 // (nvn_obj.h draw_rec): Breath of the Wild sums one scratch recording per mesh and per shape and render pass into each model's prerecorded commands
@@ -2623,6 +2711,7 @@ NVN(nvnCommandBufferBeginRecording, void, NVNcommandBuffer *c) {
     srec *r = calloc(1, sizeof *r); if (!r) die("NVN command recording: no memory for a recording");
     r->iv = r->ivs; r->civ = 2; r->open = 1; r->glo = o->gcur;
     pthread_mutex_lock(&g_sh_mu); r->prev = g_sh_all.prev; r->next = &g_sh_all; g_sh_all.prev->next = r; g_sh_all.prev = r; g_sh_nlive++; pthread_mutex_unlock(&g_sh_mu);
+    ((cmd_seg_t *)o)->ctl_parts = ((cmd_seg_t *)o)->ctl_pending = 0;
     o->rec = r; o->cur = o->end = NULL; o->begin = NULL;
     if (hle_snap_saving()) { pthread_mutex_lock(&g_snap_rec_mu); nvn_hm_put(&g_snap_rec_owner, &r, o); pthread_mutex_unlock(&g_snap_rec_mu); }
     o->recording = 2;   // 2: recording, no command yet (cmd_alloc sets begin)
@@ -2631,9 +2720,9 @@ NVN(nvnCommandBufferEndRecording, NVNcommandHandle, NVNcommandBuffer *c) {
     cmd_t *o = CB(c);
     if (!o->recording) { uint64_t k = atomic_fetch_add(&g_rec_end_idle_n, 1) + 1; if (k <= 8) LOG("【红】 EndRecording on command buffer %p that is not recording (frame %llu, case %llu of the first 8)", (void *)o, (unsigned long long)g_frame, (unsigned long long)k); }
     cmd_alloc(o, OP_END, 8);
-    if (o->rec) sh_end(o);
+    NVNcommandHandle handle = o->rec ? sh_end(o) : (NVNcommandHandle)o->begin;
     o->recording = 0;
-    return (NVNcommandHandle)o->begin;
+    return handle;
 }
 NVN(nvnCommandBufferIsRecording, NVNboolean, const NVNcommandBuffer *c) { return ((const cmd_t *)c)->recording != 0; }
 // One combined texture handle, laid out as the hardware's command: its device command sits at the device cursor, and the handle 0x10 into it, where an engine that patches its
@@ -2652,7 +2741,8 @@ static void rec_bind_tex1(cmd_t *o, int32_t st, int32_t slot, uint64_t h, int32_
 //   memory had the new contents replayed, or a stale record walked. A texture bind takes the handle the source's device word holds now and gets a word of its own
 NVN(nvnCommandBufferCopyCommands, void, NVNcommandBuffer *c, int n, const NVNcommandHandle *h) {
     for (int i = 0; i < n; i++) {
-        const uint8_t *q = (const uint8_t *)(uintptr_t)h[i];
+        const uint8_t *q = (const uint8_t *)sh_public_target(h[i]);
+        if (!q && h[i]) LOG("【红】 CopyCommands: expired control descriptor");
         for (unsigned k = 0; q && k < (1u << 22); k++) {
             op_hdr r; memcpy(&r, q, sizeof r);
             if (r.op == OP_END) break;
@@ -3597,9 +3687,25 @@ NVN(nvnQueueSubmitCommands, void, NVNqueue *q, int n, const NVNcommandHandle *h)
     thsc_lv lv0[2]; thr_counts_lv(lv0);
     uint64_t t0 = now_ns(), c0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID), i0, y0, s0 = thr_sys_ns(); thr_counts(&i0, &y0);
     ((queue_t *)q)->submits++; g_err_queue = q;
+    // 帧录和异步队列都必须拿到此次提交的宿主列表，不让随后覆盖的控制描述改变已提交的工作。
+    NVNcommandHandle local[16], *handles = NULL;
+    for (int i = 0; i < n; i++) if (h[i] & 1) {
+        handles = n <= 16 ? local : malloc((size_t)n * sizeof *handles);
+        if (!handles) die("NVN: no memory for submitted handles");
+        int count = 0;
+        pthread_mutex_lock(&g_sh_mu);
+        for (int j = 0; j < n; j++) {
+            uintptr_t dev, raw = h[j] & 1 ? sh_control_target_locked(h[j], &dev) : h[j];
+            if (raw) handles[count++] = raw;
+        }
+        pthread_mutex_unlock(&g_sh_mu);
+        if (count != n) LOG("【红】 QueueSubmitCommands: %d expired command handles", n - count);
+        h = handles; n = count; break;
+    }
     nvn_frec_submit((const uint64_t *)h, n);
     // 按 NVN 跨队列事件顺序回放（nvn_mtl.m nvn_xqueue.inc）：等别的队列还没回放的信号时，这条队列余下的命令停住，信号回放后再接着回放；每段回放前走 nvn_hle_queue_enter / nvn_hle_piece_begun
     nvn_be_submit(q, (const uint64_t *)h, n);
+    if (handles && handles != local) free(handles);
     pthread_mutex_unlock(&g_sub_mu);
     uint64_t dw = now_ns() - t0;
     atomic_fetch_add(&g_nvn_ns, dw); atomic_fetch_add(&g_sub_wall_ns, dw);
@@ -5882,9 +5988,12 @@ NVN_NOPROTO(nvnWindowGetNumActiveTextures, int, const NVNwindow *w) { return ((c
 // command buffer and records every frame into it; its memory callback (main+0x9ca960) takes chunk start + used as the position the GPU has reached and frees the ring up to there when the frame's fence
 // signals. Counted per recording, the position stayed at one frame's size (about 18 KB), the ring never freed past it, and after the first 16 MB (about 15 s) the callback waited for ring space forever
 NVN(nvnCommandBufferGetCommandMemoryUsed, size_t, const NVNcommandBuffer *c) { return (size_t)__atomic_load_n(&((const cmd_t *)c)->used, __ATOMIC_RELAXED); }
-NVN(nvnCommandBufferGetControlMemoryUsed, size_t, const NVNcommandBuffer *c) { (void)c; return 0; }
-NVN(nvnCommandBufferGetControlMemorySize, size_t, const NVNcommandBuffer *c) { return (size_t)((const cmd_t *)c)->ctl_size; }
-NVN(nvnCommandBufferGetControlMemoryFree, size_t, const NVNcommandBuffer *c) { return (size_t)((const cmd_t *)c)->ctl_size; }   // 已用恒 0
+NVN(nvnCommandBufferGetControlMemoryUsed, size_t, const NVNcommandBuffer *c) { return ctl_used((const cmd_seg_t *)c); }
+NVN(nvnCommandBufferGetControlMemorySize, size_t, const NVNcommandBuffer *c) { return ctl_capacity((const cmd_seg_t *)c); }
+NVN(nvnCommandBufferGetControlMemoryFree, size_t, const NVNcommandBuffer *c) {
+    const cmd_seg_t *b = (const cmd_seg_t *)c;
+    return ctl_capacity(b) - ctl_used(b);
+}
 // Size and free bytes of the command memory the game last added (DRAGON QUEST XI S, Unreal Engine 4.18): as in NVN, size = used + free. Size is the length the game last passed to
 //   AddCommandMemory (cmd_seg_t, stable through recording); free = size - used from one snapshot of used (device bytes, = the device cursor's room in the game's memory),
 //   0 in a host-lent window past the game's memory (used = size there, cmd_lend)
@@ -6199,9 +6308,17 @@ static const char *nvn2_red_why(const char *name) {
 
 NVN(nvnCommandBufferCallCommands, void, NVNcommandBuffer *c, int n, const NVNcommandHandle *h) {   // the source runs as it is at submit time (Copy above takes its records now)
     for (int i = 0; i < n; i++) {   // #1783：句柄后带上它此刻属于的设备地址（nvn_cmd_call_resolve_rec 按它判，句柄的宿主块之后被别的录制复用也认得出）
-        uintptr_t k = (uintptr_t)h[i]; uint64_t d = 0;
-        pthread_mutex_lock(&g_sh_mu); if ((uintptr_t)nvn_hm_get(&g_shh, &k) == 1) d = (uintptr_t)nvn_hm_get(&g_shd, &k); pthread_mutex_unlock(&g_sh_mu);
-        uint8_t *p = cmd_alloc(CB(c), OP_CALL, 24); memcpy(p + 8, &h[i], 8); memcpy(p + 16, &d, 8);
+        uintptr_t k = h[i], d = 0;
+        pthread_mutex_lock(&g_sh_mu);
+        if (k & 1) {
+            uintptr_t target = sh_control_target_locked(k, &d);
+            if (target) k = target;
+        } else if ((uintptr_t)nvn_hm_get(&g_shh, &k) == 1) d = (uintptr_t)nvn_hm_get(&g_shd, &k);
+        pthread_mutex_unlock(&g_sh_mu);
+        uint8_t *p = cmd_alloc(CB(c), OP_CALL, 24);
+        unsigned parts = (unsigned)(h[i] >> 48);
+        if ((h[i] & 1) && parts > 1) ctl_split(CB(c), parts - 1);
+        memcpy(p + 8, &k, 8); memcpy(p + 16, &d, 8);
     }
 }
 // Combined texture handle (texture id | sampler id << 20) is recorded into the texture slot as is: the replay layer takes the texture from the low 20 bits and the sampler from the high bits (nvn_mtl.m NVN_RB_SAMPT)
@@ -6646,6 +6763,8 @@ static int hs_hm_save(FILE *f, nvn_hmap *m) {
 }
 static int hs_hm_load(FILE *f, nvn_hmap *m) {
     uint32_t n; if (hs_r(f, &n, 4)) return -1;
+    // 快照是完整表。保留快照之后才出现的段会让旧控制描述跳进后来登记的列表。
+    if (m->n) nvn_hm_clear(m, NULL);
     for (uint32_t i = 0; i < n; i++) { uint64_t k, v; if (hs_r(f, &k, 8) || hs_r(f, &v, 8)) return -1; nvn_hm_put(m, &k, (void *)(uintptr_t)v); }
     return (int)n;
 }
