@@ -305,6 +305,12 @@ int main(int argc,char **argv) { @autoreleasepool {
       pixels(&out_a,0,10,6,0,0);
       begin(); states(); target(&out_a); API(nvnCommandBufferBindColorState)(&commands,&gt); API(nvnCommandBufferSetAlphaRef)(&commands,0.5f); draw_record(render,a); submit();
       pixels(&out_a,0,6,4,0,0); }
+    // 缺口族 34 的旧产物：片元库里没有 S2A_AT 常量（0.8.3 及以前翻的）。同一支源码去掉这两个常量重编成库、走正式装载（has_atms 由库里有没有 S2A_AT 判）：
+    //   开 GREATER 必须响一次红行 134（日志里数它 = 数旧产物真碰到 Alpha 测试的局），ALWAYS（没开）不响
+    { NvShader *old=load(@"size_lod0_old_ps"); REQUIRE(old&&!old->has_atms); const uint32_t cf[8]={MTLPixelFormatRGBA32Float}; pso_key k; const int before=g_red_once[134];
+      state_reset(); pso_key_fill(&k,vs,old,cf,0,0,1,0); REQUIRE(g_red_once[134]==before&&k.at==0);
+      S.color.alpha_func=NVN_ALPHA_FUNC_GREATER; pso_key_fill(&k,vs,old,cf,0,0,1,0); REQUIRE(g_red_once[134]==before+1&&k.at==0);
+      pso_key_fill(&k,vs,fs,cf,0,0,1,0); REQUIRE(g_red_once[134]==before+1&&k.at==NVN_ALPHA_FUNC_GREATER); state_reset(); }
     // 缺口族 37（多重采样关，白盒）：关多重采样、4 样本目标 → 管线键 msoff = 1；NVN 缺省（开）→ 0；带 S2A_MSOFF 的特化函数建得出
     { const uint32_t cf[8]={MTLPixelFormatRGBA32Float}; pso_key k; state_reset(); S.ms.enable=0; pso_key_fill(&k,vs,fs,cf,0,0,4,0); REQUIRE(fs->has_atms&&k.msoff==1&&k.at==0);   // 上一组的 GREATER 还在 S 里：先复位
       state_reset(); pso_key_fill(&k,vs,fs,cf,0,0,4,0); REQUIRE(k.msoff==0); REQUIRE(fs_atms_fn(fs,0,0,1,0,0)&&fs_atms_fn(fs,0,5,1,0,0)); }
