@@ -165,10 +165,11 @@ static void pk_draw(struct pk_walk *k, const uint8_t *rec, op_hdr hd) {
     const uint64_t ind = di ? di->ind : dr->ind, mcnt = di ? di->mdi_cnt : dr->mdi_cnt;
     const uint32_t count = ind ? 0 : (uint32_t)(di ? di->count : dr->count);
     if (mcnt || (dr && dr->tfc) || S->tf_on || prim > 13 || (!count && !ind)) return;
-    if (ind && (prim == 2 || prim == 7 || prim == 8 || prim == 9 || (di && di->itype == 0))) return;
+    if (ind && (prim == 2 || (di && di->itype == 0))) return;
     if (prim >= 10) { nvn_gpu_caps caps; nvn_gpu_caps_get(&caps); if (!(caps.caps & NVN_GPU_CAP_GEOMETRY)) return; }
     const int restart = di && S->restart.on;
-    if (prim == 8 && !restart && (count & ~1u) < 4) return;
+    if (ind && (prim == 7 || prim == 8) && !iq_kind(prim, di != NULL, (rp_shader_graphics_stages_of(S) & 4u) != 0, restart)) return;
+    if (prim == 8 && !restart && !ind && (count & ~1u) < 4) return;
     int quads;
     const uint32_t p2 = prim_shape(prim, (rp_shader_graphics_stages_of(S) & 4u) != 0, ind != 0, restart, &quads);
     if (restart && !quads && ind && (p2 == 3 || p2 == 5 || p2 == 6) && di->itype >= 0 && di->itype <= 2) {
