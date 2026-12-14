@@ -1072,6 +1072,14 @@ class Context:
                 self.stage_activity()
         return pos + end + 1
 
+    # 「分析画面」里同一批文件要过两遍，两个计数各走一次 0–100%（#3185：18 万个文件放机械硬盘，第一遍走满又从头开始，玩家以为重来）。
+    #   只换给玩家看的名字：计数器自己的名字写在抽取工具里，改那边会让所有人的抽取缓存作废
+    COUNTER_SHOWN = {
+        "游戏输入键":  # 非玩家句（工具里的计数名）
+            "先核对一遍游戏文件",
+        "直连库·直连抽取":  # 非玩家句（工具里的计数名）
+            "再读一遍游戏文件，抽出着色器"}
+
     def emit_stage_counter(self, main, pulse=False, updates=None):
         activity = getattr(self, "_batch_activity", None)
         data = activity.snapshot() if activity else None
@@ -1083,8 +1091,8 @@ class Context:
             # Only elapsed time advances during a long batch, never its MB numerator.
             t = time.time() if pulse and c["name"] == main["name"] else c["t"]
             rate = (c["done"] - c["d0"]) / (t - c["t0"]) if t > c["t0"] and c["done"] > c["d0"] else None
-            counters.append(dict(name=c["name"], done=c["done"], total=c["total"], rate=round(rate, 3) if rate else None))
-        message = f"{main['name']} {main['done']}/{main['total']}"
+            counters.append(dict(name=self.COUNTER_SHOWN.get(c["name"], c["name"]), done=c["done"], total=c["total"], rate=round(rate, 3) if rate else None))
+        message = f"{self.COUNTER_SHOWN.get(main['name'], main['name'])} {main['done']}/{main['total']}"
         if active:
             message += "（" + activity.describe(data) + "）"
             activity.sent()
