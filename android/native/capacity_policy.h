@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <vector>
 namespace s2a {
@@ -59,5 +60,13 @@ inline std::vector<unsigned> capacity_cpus(const std::vector<CpuCapacity>& cpus,
         return out;
     }
     return {};
+}
+
+// 闲时降帧（idle_pace.c）主动把上屏拉长到 30 帧节拍；此时不把帧间隔判成加载卡顿，避免误唤醒大核。
+inline bool present_stalled(uint64_t present_cnt, uint64_t last_present_ns,
+                            uint64_t now_ns, bool idle_active,
+                            uint64_t threshold_ns = 50000000ULL) {
+    return !idle_active && present_cnt > 0ULL && last_present_ns > 0ULL &&
+           now_ns > last_present_ns && (now_ns - last_present_ns) > threshold_ns;
 }
 }

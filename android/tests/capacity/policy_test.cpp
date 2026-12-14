@@ -34,4 +34,11 @@ int main() {
     assert(capacity_cpus({{0,512}},"split",0).empty());
     assert(capacity_cpus({{0,0},{1,512}},"split",0).empty());
     assert(capacity_cpus(three,"bad",0).empty());
+    using s2a::present_stalled;
+    assert(!present_stalled(0, 100000000ULL, 200000000ULL, false));
+    assert(!present_stalled(200, 0, 200000000ULL, false));
+    assert(!present_stalled(200, 200000000ULL, 200000000ULL, false));
+    assert(!present_stalled(200, 100000000ULL, 150000000ULL, false));
+    assert(present_stalled(200, 100000000ULL, 150000001ULL, false));
+    assert(!present_stalled(200, 100000000ULL, 200000000ULL, true));
 }
