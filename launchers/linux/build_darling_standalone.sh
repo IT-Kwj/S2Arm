@@ -6,7 +6,7 @@
 #
 # --prefix is the install prefix compiled into darling-run/darlingserver.  For an AppImage build
 # with `--prefix /opt/s2arm-darling --destdir <stage>` the binaries look for /opt/s2arm-darling at
-# run time; bundle_linux.py then binds <stage>/opt/s2arm-darling to /opt/s2arm-darling with proot.
+# run time; bundle_ios.py then binds <stage>/opt/s2arm-darling to /opt/s2arm-darling with proot.
 #
 # The standalone branch adds `darling-run`: no setuid, no namespaces, no mounts, no launchd and
 # no prefix. S2Arm uses it to run Apple's Metal compiler without Wine:

@@ -177,7 +177,7 @@ def metal_bin():
 ROMFS_EXE = 'romfs/' + ('romfs_index.exe' if WIN else 'romfs_index')   # 预编 RomFS 索引：NativeAOT 单文件（launchers/windows/bundle_prepare_win.py），玩家机不要 .NET
 
 
-def dsx_rel():   # 预编直连翻译库（Windows bundle_prepare_win.py / Linux launchers/linux/bundle_prepare_linux.py）在预编目录里的相对路径；Mac 不走本文件的编排，非 Linux 照旧 dsx.dll
+def dsx_rel():   # 预编直连翻译库（Windows bundle_prepare_win.py / Linux launchers/linux/bundle_prepare_ios.py）在预编目录里的相对路径；Mac 不走本文件的编排，非 Linux 照旧 dsx.dll
     return 'dsx/libdsx.so' if LINUX else 'dsx/dsx.dll'
 
 

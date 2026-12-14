@@ -141,7 +141,7 @@ def default_app():
     # 在 App 里运行（Contents/Resources/s2armctl.py）就用这个 App；否则 /Applications，再退到 ~/Applications
     here = os.path.abspath(__file__)
     if WINDOWS: return os.path.join(os.path.dirname(here), 'S2Arm.exe')
-    if LINUX: return os.path.join(os.path.dirname(here), 'AppRun')   # Linux 发版目录：s2armctl.py 与 AppRun 同在目录根（launchers/linux/bundle_linux.py）
+    if LINUX: return os.path.join(os.path.dirname(here), 'AppRun')   # Linux 发版目录：s2armctl.py 与 AppRun 同在目录根（launchers/linux/bundle_ios.py）
     if '/Contents/Resources/' in here: return here.split('/Contents/Resources/')[0]
     for a in ('/Applications/S2Arm.app', os.path.expanduser('~/Applications/S2Arm.app')):
         if os.path.isdir(a): return a

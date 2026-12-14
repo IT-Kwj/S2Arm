@@ -1,8 +1,6 @@
 # Linux 作业文本客户端原型（#705）
 
-> 图形启动器有两套，互不覆盖：
-> - **iPhone / AppImage 版（本 PR）**：Avalonia 在 [`launcher/`](launcher/README.md)，用 Darling + Apple Metal Toolchain 出 iPhone 包；AppImage 组装在 `bundle_ios.py`，预编件在 `bundle_prepare_ios.py`，环境检查在 `pack/jobs/linuxenv_ios.py`。
-> - **与 Windows 共用的安卓版**：图形工程在 [`launchers/windows/launcher`](../windows/launcher/README.md)，Linux 发版目录（只出安卓包）由 `bundle_linux.py` / `bundle_prepare_linux.py` 组装。
+> 图形启动器只有一套（AppImage）：Avalonia 在 [`launcher/`](launcher/README.md)，用 Darling + Apple Metal Toolchain 出 iPhone / iPad / Mac 包，也能出安卓包；AppImage 组装在 `bundle_ios.py`，预编件在 `bundle_prepare_ios.py`，环境检查在 `pack/jobs/linuxenv_ios.py`。
 > 本文件余下描述的是更早的文本只读原型。
 
 只消费已有 `pack/jobs/main.py` 的 `get/events/cancel`。不创建 worker、调度器或持久库，不接游戏导入、出包、安装、自动恢复或 Android 设备接口；不替代 Mac 启动器。需要 Python 3.12+；源码树运行，不安装额外依赖。
