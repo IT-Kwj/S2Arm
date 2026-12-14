@@ -838,21 +838,32 @@ def cpso(run, dlib, jobs, tid, plat='ios'):
     # 按系统大版本分目录（同 Mac pack/stage_direct_cpso.sh：iOS 27 设备不认 26 目标的归档）；Metal 工具出不了的大版本（12-02 Windows 出包机上的
     #   32023.850 不认 iOS 27、不认 g19p）这一份就没有，记事件，作业层完成页按缺的大版本明说（pack/jobs/ipa.py base_pipelines_note）
     name = 'iOS' if plat == 'ios' else 'macOS'
-    got, miss = [], []
+    got, miss, broke, none = [], [], [], []   # 出了 / 工具出不了这个大版本 / 别的原因没编成 / 没有可提前编的
     for osv in sorted({int(r[1]) for r in rows}, reverse=True):
         archs = sorted({r[0] for r in rows if int(r[1]) == osv}); out = Path(dlib) / f'pipelines.{plat}{osv}'
         arg = ['--plat', plat, '--os', str(osv)] + [x for a in archs for x in ('--arch', a)] + ['--cache', mixed(cache), '-j', str(jobs)]
+        rcs, why = [], ''
         try:
             for tool in ('cs_pipelines', 'base_pipelines'):
-                run.step(f'随包管线 {name} {osv}（{tool}）', lambda: run.sh([PY, '-X', 'utf8', mixed(R / f'graphics/tools/direct/{tool}.py'), mixed(dlib), mixed(out)] + arg
+                log = f'{tool}_{plat}{osv}.log'
+                rc = run.step(f'随包管线 {name} {osv}（{tool}）', lambda: run.sh([PY, '-X', 'utf8', mixed(R / f'graphics/tools/direct/{tool}.py'), mixed(dlib), mixed(out)] + arg
                                                                    + (['--count', mixed(cnt)] if tool == 'base_pipelines' else []),
-                                                                   f'{tool}_{plat}{osv}.log', env=env, ok=(0, 3)))
+                                                                   log, env=env, ok=(0, 3)))
+                rcs.append(rc)
+                if rc: why += (run.out / log).read_text(encoding='utf-8', errors='replace')
         except Fail as e:
+            rcs.append(1)
             run.say(f'【黄】随包管线 {name} {osv} 这次没出：{e}')
         n = sum(1 for f in out.glob('p*.mtl4archive*')) if out.is_dir() else 0
         if n: got.append(f'{name} {osv} × {" ".join(archs)}：{n} 对' + ''.join(f'（基础管线 {r[1]} / {r[2]} 对）' for r in rows_of(cnt) if r[0] == out.name))
-        else: rmtree_loud(out, strict=False); miss.append(osv)
+        else:
+            rmtree_loud(out, strict=False)
+            if any(rcs) and cnt.is_file():   # 计算管线没编成、基础管线 0 对：抹掉「0 / 0」那行，完成页按没编成报，不当成没有可编的
+                cnt.write_text(''.join('\t'.join(r) + '\n' for r in rows_of(cnt) if r[0] != out.name or r[2] != '0'), encoding='utf-8')
+            (none if not any(rcs) else miss if 'Metal 工具出不了' in why else broke).append(osv)
     if miss: run.ev('cpso_skipped', reason='tool', os=miss); run.say(f'【黄】随包管线 {name} {"、".join(map(str, miss))} 没出（这台的 Metal 开发工具出不了），这些系统版本的设备首次遇到的画面现编')
+    if broke: run.ev('cpso_skipped', reason='failed', os=broke); run.say(f'【黄】随包管线 {name} {"、".join(map(str, broke))} 没编成（原因见 cs_pipelines / base_pipelines 日志），这些系统版本的设备首次遇到的画面现编')
+    if none: run.say(f'随包管线 {name} {"、".join(map(str, none))}：这款没有可提前编的（计算着色器 0 支、认得出的顶点 + 片元对 0 对），首次遇到的画面现编')
     if got: run.say('🟢 随包管线：' + '；'.join(got))
 
 

@@ -64,6 +64,37 @@ class LinuxMetalReady(unittest.TestCase):
             with mock.patch.dict(os.environ, env, clear=False):
                 self.assertFalse(oneclick_win._linux_metal_ready())
 
+    def _cpso(self, cs, base, count):
+        """桩两个管线工具（退出码, 日志），一对没出 → (说的话, 跳过事件的原因, 剩下的计数行)"""
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary); dlib = out / "direct"; dlib.mkdir()
+            run = mock.Mock(out=out); run.step.side_effect = lambda _name, fn: fn()
+
+            def sh(args, log, env=None, ok=(0,)):
+                rc, text = cs if log.startswith("cs_") else base
+                (out / log).write_text(text, encoding="utf-8")
+                if log.startswith("base_"): (out / "cpso.count").write_text(count, encoding="utf-8")
+                return rc
+            run.sh.side_effect = sh
+            pairs = mock.Mock(returncode=0, stdout="applegpu_g18p\t26\tx\n", stderr="")
+            with mock.patch.object(oneclick_win, "LINUX", False), mock.patch.object(oneclick_win, "WIN", True), \
+                    mock.patch.object(oneclick_win, "metal_bin", return_value=out / "tc/bin"), \
+                    mock.patch.object(oneclick_win.subprocess, "run", return_value=pairs):
+                oneclick_win.cpso(run, dlib, 1, None)
+            return " ".join(c.args[0] for c in run.say.call_args_list), [c.kwargs.get("reason") for c in run.ev.call_args_list], (out / "cpso.count").read_text(encoding="utf-8")
+
+    def test_nothing_built_says_the_real_reason(self):
+        """一对没出的三种原因各说各的（12-13：计划就是 0 对，原先说成「Metal 开发工具出不了」）。期望手写"""
+        zero, seven = "pipelines.ios26\t0\t0\n", "pipelines.ios26\t0\t7\n"
+        said, why, left = self._cpso((0, ""), (0, ""), zero)
+        self.assertIn("没有可提前编的", said); self.assertNotIn("出不了", said); self.assertEqual((why, left), ([], zero))
+        said, why, _ = self._cpso((0, ""), (3, "【黄】拉取基础管线这一步停了：这台的 Metal 工具出不了这个目标（x）"), seven)
+        self.assertIn("Metal 开发工具出不了", said); self.assertEqual(why, ["tool"])
+        said, why, _ = self._cpso((0, ""), (3, "【黄】拉取基础管线 a × b 没编成（metal-tt，退出 1）：x"), seven)
+        self.assertIn("没编成", said); self.assertNotIn("出不了", said); self.assertEqual(why, ["failed"])
+        said, why, left = self._cpso((3, "【黄】计算管线 a 没编成（metal-tt 退出 1）：x"), (0, ""), zero)   # 计算管线没编成、基础管线 0 对：不当成没有可编的
+        self.assertIn("没编成", said); self.assertEqual((why, left), (["failed"], ""))
+
     def test_bundled_pipeline_tools_get_the_xcrun_shim(self):
         with tempfile.TemporaryDirectory() as temporary:
             out = Path(temporary)
