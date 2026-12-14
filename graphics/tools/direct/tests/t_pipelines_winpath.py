@@ -64,11 +64,15 @@ with tempfile.TemporaryDirectory() as t:
         for fix in (True, False):
             cs.win_args = bp.win_args = real if fix else (lambda a, w: [str(x) for x in a]); out = t / name / f'out{fix}'
             tmp = t / name / 'tmp'; tmp.mkdir(exist_ok=True); os.environ.update(TEMP=str(tmp), TMP=str(tmp), TMPDIR=str(tmp), ProgramData=str(tools)); tempfile.tempdir = None   # 出包时临时目录跟产物目录走
+            if not fix: print('【负对照开始】', flush=True)   # 故意走坏路径的输出不进门禁红步摘要（tools/test_wired_lint.py）
             b, c = run(bp, d, out / 'b'), run(cs, d, out / 'c'); works = fix or i == 0
             ck(f'{"①" if fix else "② 负对照（参数不改）"} 目录「{name}」：基础管线 rc={b[0]} {b[1]} / 2 对、预热对 {b[3]}，计算管线 rc={c[0]} {c[2]} / 1 支',
                (b, c) == (((0, 2, 0, True), (0, 0, 1, False)) if works else ((3, 0, 0, False), (3, 0, 0, False))))
+            if not fix: print('【负对照结束】', flush=True)
     tmp = t / '中文名' / 'tmp'; os.environ.update(TEMP=str(tmp), TMP=str(tmp), TMPDIR=str(tmp)); tempfile.tempdir = None; cs.win_args = bp.win_args = real
     for m in (cs, bp): m.tt_env = lambda *a: dict(os.environ)
+    print('【负对照开始】', flush=True)
     b, c = run(bp, t / '中文名/direct', t / '中文名/o3'), run(cs, t / '中文名/direct', t / '中文名/o4')
     ck(f'③ 负对照（临时目录不换成英文的）：目录「中文名」基础管线 {b[1]} / 2 对、计算管线 {c[2]} / 1 支（期望都是 0）', (b[0], b[1], c[0], c[2]) == (3, 0, 3, 0))
+    print('【负对照结束】', flush=True)
 print(f't_pipelines_winpath：{bad} 项失败'); sys.exit(1 if bad else 0)
