@@ -890,6 +890,76 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     fprintf(stderr, "[s2a] vk graphics pipeline library: vendor=0x%04x driver=0x%08x source=%s want=%d probe=%d enabled=%d\n",
             out->properties.vendorID, out->properties.driverVersion, gpl_prop_set ? "property" : "default",
             want_gpl, probe_gpl, out->graphics_pipeline_library_enabled);
+    {   // 只读能力全景探测（绝不改动已启用扩展/特性与 Stock 渲染路径）：记录物理设备 GPL / EDS / 动态渲染扩展与特性能力
+        const int has_gpl_ext = has_device_extension(out->physical, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+                                has_device_extension(out->physical, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+        const int has_eds1_ext = has_device_extension(out->physical, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+        const int has_eds2_ext = has_device_extension(out->physical, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
+        const int has_eds3_ext = has_device_extension(out->physical, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
+        const int has_vids_ext = has_device_extension(out->physical, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
+        const int has_dynr_ext = has_device_extension(out->physical, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) ||
+                                 s2a_vk_effective_api(out->properties.apiVersion) >= VK_API_VERSION_1_3;
+        VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT ro_gpl = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT };
+        VkPhysicalDeviceExtendedDynamicStateFeaturesEXT ro_eds1 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT };
+        VkPhysicalDeviceExtendedDynamicState2FeaturesEXT ro_eds2 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT };
+        VkPhysicalDeviceExtendedDynamicState3FeaturesEXT ro_eds3 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT };
+        VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT ro_vids = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT };
+        VkPhysicalDeviceDynamicRenderingFeatures ro_dynr = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES };
+        VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT ro_gpl_props = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT };
+        if (out->properties.apiVersion >= VK_API_VERSION_1_1) {
+            void *fchain = NULL;
+            if (has_gpl_ext) { ro_gpl.pNext = fchain; fchain = &ro_gpl; }
+            if (has_eds1_ext) { ro_eds1.pNext = fchain; fchain = &ro_eds1; }
+            if (has_eds2_ext) { ro_eds2.pNext = fchain; fchain = &ro_eds2; }
+            if (has_eds3_ext) { ro_eds3.pNext = fchain; fchain = &ro_eds3; }
+            if (has_vids_ext) { ro_vids.pNext = fchain; fchain = &ro_vids; }
+            if (has_dynr_ext) { ro_dynr.pNext = fchain; fchain = &ro_dynr; }
+            if (fchain) {
+                VkPhysicalDeviceFeatures2 fq = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = fchain };
+                vkGetPhysicalDeviceFeatures2(out->physical, &fq);
+            }
+            if (has_gpl_ext) {
+                VkPhysicalDeviceProperties2 pq = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &ro_gpl_props };
+                vkGetPhysicalDeviceProperties2(out->physical, &pq);
+            }
+        }
+        fprintf(stderr,
+                "[s2a] vk gpl caps (readonly): gpl_ext=%d gpl_feat=%d fast_link=%d indep_interp=%d "
+                "eds1=%d/%d eds2=%d/%d(logic=%d,patch=%d) "
+                "eds3=%d(poly=%d,smp=%d,smask=%d,a2c=%d,a2o=%d,lop=%d,cb_en=%d,cb_eq=%d,cb_wm=%d,dclamp=%d,dclip=%d,dneg1=%d) "
+                "vids=%d/%d dyn_rend=%d/%d max_sets=%u max_dyn_ubo=%u\n",
+                has_gpl_ext, ro_gpl.graphicsPipelineLibrary == VK_TRUE,
+                ro_gpl_props.graphicsPipelineLibraryFastLinking == VK_TRUE,
+                ro_gpl_props.graphicsPipelineLibraryIndependentInterpolationDecoration == VK_TRUE,
+                has_eds1_ext, ro_eds1.extendedDynamicState == VK_TRUE,
+                has_eds2_ext, ro_eds2.extendedDynamicState2 == VK_TRUE,
+                ro_eds2.extendedDynamicState2LogicOp == VK_TRUE,
+                ro_eds2.extendedDynamicState2PatchControlPoints == VK_TRUE,
+                has_eds3_ext,
+                ro_eds3.extendedDynamicState3PolygonMode == VK_TRUE,
+                ro_eds3.extendedDynamicState3RasterizationSamples == VK_TRUE,
+                ro_eds3.extendedDynamicState3SampleMask == VK_TRUE,
+                ro_eds3.extendedDynamicState3AlphaToCoverageEnable == VK_TRUE,
+                ro_eds3.extendedDynamicState3AlphaToOneEnable == VK_TRUE,
+                ro_eds3.extendedDynamicState3LogicOpEnable == VK_TRUE,
+                ro_eds3.extendedDynamicState3ColorBlendEnable == VK_TRUE,
+                ro_eds3.extendedDynamicState3ColorBlendEquation == VK_TRUE,
+                ro_eds3.extendedDynamicState3ColorWriteMask == VK_TRUE,
+                ro_eds3.extendedDynamicState3DepthClampEnable == VK_TRUE,
+                ro_eds3.extendedDynamicState3DepthClipEnable == VK_TRUE,
+                ro_eds3.extendedDynamicState3DepthClipNegativeOneToOne == VK_TRUE,
+                has_vids_ext, ro_vids.vertexInputDynamicState == VK_TRUE,
+                has_dynr_ext, ro_dynr.dynamicRendering == VK_TRUE,
+                out->properties.limits.maxBoundDescriptorSets,
+                out->properties.limits.maxDescriptorSetUniformBuffersDynamic);
+    }
     out->pipeline_creation_cache_control_enabled = cache_ctl_enable;
     S2A_DLOG("[s2a] vk pipeline cache control: ext=%d feature=%d want=%d enabled=%d\n",
              has_cache_ctl, cache_ctl_supported.pipelineCreationCacheControl == VK_TRUE,
