@@ -2407,6 +2407,27 @@ class JobsTests(unittest.TestCase):
         self.assertEqual(sorted(str(q.relative_to(build)) for q in build.rglob("*")), ["ios", "ios/logs", "ios/logs/a.log"])
         self.assertTrue(kit.is_file()); self.assertTrue(keep[0].is_file())
 
+    def test_prune_build_keeps_shared_extract_when_disk_allows(self):
+        # 跨出包会话复用：盘余量够时自动收尾保留 build/extract + checkpoint，下一单同款不再重解；余量不够照旧删。
+        game = self.game(packages=[self.package()]); self.catalogue([game])
+        self._build_leftovers(game["id"])
+        import programs
+        kit = programs.cache(self.c, game["id"]) / "kit" / "main.npdm"; kit.parent.mkdir(parents=True); kit.write_bytes(b"META")
+        (kit.parent / "main.fixups.tsv").write_text("")
+        build = layout.build_dir(self.c, game["id"], create=False)
+        extract, checkpoint = build / "extract", build / "extract-checkpoint.json"
+        (extract / "romfs").mkdir(parents=True); (extract / "romfs" / "f").write_bytes(b"x" * 16)
+        checkpoint.write_text(json.dumps({"inputIdentity": "x", "files": {}}))
+        library.prune_build(self.c, game["id"], free_bytes=100 << 30)   # 盘够：留
+        self.assertTrue((extract / "romfs" / "f").is_file())
+        self.assertTrue(checkpoint.is_file())
+        self.assertTrue(json.loads(checkpoint.read_text())[library.KEEP_EXTRACT_MARK])
+        self.assertNotIn(game["id"], [gid for gid, _, _ in library._residue(self.c)], "留着的解包不算启动清扫残留")
+        library.prune_build(self.c, game["id"], free_bytes=100 << 30)   # 再收一次也不删
+        self.assertTrue((extract / "romfs" / "f").is_file())
+        library.prune_build(self.c, game["id"], free_bytes=1 << 30)    # 盘不够：删
+        self.assertFalse(extract.exists()); self.assertFalse(checkpoint.exists())
+
     def test_prune_build_keeps_windows_work_root(self):
         # #32：Windows 产物根在 work/ 下。手算期望：现行指针及指向、.romfs_store、direct*、pkg/product/main.npdm 留下；旧版本、其他中间产物、product/pkg（交付件已拷走）删掉；链接只删自身
         game = self.game(packages=[self.package()]); self.catalogue([game])
