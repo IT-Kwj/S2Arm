@@ -2,6 +2,7 @@
 # 门禁间接：android/tests/vk/run.sh 默认档按 standalone/*.sh 通配逐个跑，可单跑 --report-ts-no-flush。
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 S2Arm contributors
+# 模拟档不适用 no_calibrated_timestamps：测的就是时间戳能力开着时报告时间戳不切段；没有校准时间戳，引擎不报这项能力
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
 out="${S2A_REPORT_TS_NO_FLUSH_OUT:-$repo/build/vk-report-ts-no-flush}"

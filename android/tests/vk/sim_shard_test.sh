@@ -38,6 +38,6 @@ grep -v 'profile_env.sh' "$one" > "$T/gone.sh"; { grep 'profile_env.sh' "$one"; 
 ck "④ 负对照：删掉引用、引在设层之前都被点名" '[ "$(unsim "$T/gone.sh" "$T/early.sh" | grep -c "^$T")" = 2 ]'
 # 夹具头的「不适用」声明：档名要真有、原因不能空（写错档名就等于没声明，那档会红）
 na=$(grep -hE '^# 模拟档不适用' "$here"/standalone/*.sh); badna=$(while IFS= read -r l; do
-    [[ "$l" =~ ^\#\ 模拟档不适用\ ([a-z0-9_]+)：.+ ]] && case " $tiers " in *" ${BASH_REMATCH[1]} "*) continue ;; esac; echo "$l"; done <<< "$na")
+    [[ "$l" =~ ^\#\ 模拟档不适用\ ([a-z0-9_]+)：.+ ]] && case " $tiers " in (*" ${BASH_REMATCH[1]} "*) continue ;; esac; echo "$l"; done <<< "$na")
 ck "⑤ 不适用声明 $(grep -c . <<< "$na") 条，档名和原因都写对；坏的：${badna:-无}" '[ -z "$badna" ]'
 [ $bad = 0 ] && echo "✓ sim_shard_test" || { echo "✗ sim_shard_test"; exit 1; }
