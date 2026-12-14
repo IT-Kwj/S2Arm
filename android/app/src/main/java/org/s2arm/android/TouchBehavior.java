@@ -303,10 +303,6 @@ final class TouchBehavior {
         return new Hud(tile, stride, Collections.unmodifiableList(names), maxAspects, sets, Collections.emptyMap());
     }
 
-    /**
-     * Which page shows: "auto" follows autoPage (starting on its otherwise page), or the player locks one.
-     * Without autoPage the first page shows and the menu only cycles locked pages.
-     */
     private static Set<String> keySet(Object json, String what) {
         Set<String> out = new LinkedHashSet<>();
         for (Object item : Json.array(json, "behavior " + what)) {
@@ -323,6 +319,10 @@ final class TouchBehavior {
         return mask;
     }
 
+    /**
+     * Which page shows: "auto" follows autoPage (starting on its otherwise page), or the player locks one.
+     * Without autoPage the first page shows and the menu only cycles locked pages.
+     */
     static final class PageState {
         private final TouchBehavior behavior;
         private java.util.function.LongSupplier clock = System::nanoTime;
