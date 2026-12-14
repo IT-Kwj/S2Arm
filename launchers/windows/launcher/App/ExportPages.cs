@@ -1088,7 +1088,8 @@ public sealed partial class EnvironmentWindow
     /// <summary>Linux 的离线着色器靠 Darling + Apple Metal 工具链；没装好时包照样能出、能玩，只是首次遇到的画面在设备上现编、前几分钟会卡。
     /// 讲清后果让玩家选，不替玩家拒绝。只看这两项检查，不看整份环境是否就绪；只有 iPhone / iPad / Apple TV 包用得到，只出安卓不问。
     /// 检查还没回来时不问（不拿「没装」吓人）：真缺的由出包作业开头报</summary>
-    private bool NeedsShaderConfirm => OperatingSystem.IsLinux() && !shadersAcknowledged && ShadersMissing(report);
+    private bool offlineShadersLocal = OperatingSystem.IsLinux();   // 着色器库要在这台电脑上编（Windows / Mac 另有路线）；单独成字段，探针在别的系统上也能摆出 Linux 的情形
+    private bool NeedsShaderConfirm => offlineShadersLocal && !shadersAcknowledged && ShadersMissing(report);
 
     public static bool ShadersMissing(EnvironmentReport? report) =>
         report?.Checks.Any(c => c.Id is "metal" or "darling" && c.Status != "ok") == true;

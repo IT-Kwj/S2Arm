@@ -3,6 +3,9 @@
 // 控制口 /build 与自动更新退避（#3081：s2armctl build 回 {"ok":true} 却没建作业；phoneKeptPull 连败照每 2 分钟发，一夜 182 次）。期望手写：
 //   ① 游戏库连着、这款能出，但出包作业起不来（探针环境没有引擎，编排作业一条事件都发不出就结束）→ /build 回 409、ok=false、error 非空，作业登记清空；
 //   ② 连败第 1–6 次后的间隔：2、4、8、16、30、30 分钟（按每 2 分钟一轮、跳过轮数 + 1 算）。
+//   ③ 这台电脑缺离线着色器（Linux）：target=android → 不问着色器、出包作业照起（这里没引擎，回 409 的原因是作业没起来，不是着色器）；
+//      target=ios → 409、原因写缺着色器和 withoutShaders，作业没起；带 withoutShaders 再发 → 不再拦；三条都不许回 pending、不许弹确认窗。
+//      先 android 后 ios：第二条的计划是 iPhone 包，不沿用上一条的安卓；
 // 负对照：把 ControlExport 换回「StartPack 后直接 Ok()」，① 回 200 不通。调用方核退出码 0 和末行「✓」。
 using System.Collections;
 using System.Reflection;
@@ -49,6 +52,30 @@ static class ControlBuildProbe
             }
             var jobs = (IList)Get(w, "jobs")!;
             Check(fails, $"收尾后作业登记清空（剩 {jobs.Count} 条）", jobs.Count == 0);
+            Set(w, "offlineShadersLocal", true); Set(w, "androidProbed", true); Set(w, "androidEnabled", true);
+            Set(w, "report", new EnvironmentReport(false, new([new EnvironmentCheck("metal", "Metal", "missing", "", null, null, null)]), null));
+            string Send(string json, int code)
+            {
+                var sent = (Task<ControlReply>)w.GetType().GetMethod("HandleControl", F)!.Invoke(w, [new ControlRequest("POST", "/build", new Dictionary<string, string>(), JsonDocument.Parse(json).RootElement.Clone())])!;
+                var limit = DateTime.UtcNow.AddSeconds(25);   // 短于 ControlExport 的 30 秒「pending」：作业没起就会在这里露出来
+                while (!sent.IsCompleted && DateTime.UtcNow < limit) { Dispatcher.UIThread.RunJobs(); Thread.Sleep(20); }
+                Settle(w);
+                var got = sent.IsCompletedSuccessfully ? Encoding.UTF8.GetString(sent.Result.Body) : "没回";
+                Check(fails, $"缺着色器 {json} → {code}、不回 pending、不弹窗（{got}）",
+                    sent.IsCompletedSuccessfully && sent.Result.Code == code && !got.Contains("pending") && w.OwnedWindows.Count == 0);
+                return sent.IsCompletedSuccessfully ? JsonDocument.Parse(got).RootElement.GetProperty("error").GetString()! : "";
+            }
+            bool PlanHas(string platform) => JsonSerializer.Serialize(w.GetType().GetMethod("PackPlan", F)!.Invoke(w, [game, false])).Contains(platform);
+            var android = Send("{\"gameId\":\"0100F00D00000000\",\"target\":\"android\"}", 409);
+            Check(fails, $"只出安卓：原因不是着色器（{android}）", android.Length > 0 && !android.Contains("着色器"));
+            Check(fails, "只出安卓：计划是安卓、没有 iPhone", PlanHas("android") && !PlanHas("iphone"));
+            var ios = Send("{\"gameId\":\"0100F00D00000000\",\"target\":\"ios\"}", 409);
+            Check(fails, "出 iPhone 包：原因写缺着色器、怎么继续", ios.Contains("着色器") && ios.Contains("withoutShaders"));
+            Check(fails, "先安卓后 iPhone：计划是 iPhone、没有安卓", PlanHas("iphone") && !PlanHas("android"));
+            var anyway = Send("{\"gameId\":\"0100F00D00000000\",\"target\":\"ios\",\"withoutShaders\":true}", 409);
+            Check(fails, $"带 withoutShaders：不再拦着色器（{anyway}）", anyway.Length > 0 && !anyway.Contains("着色器"));
+            Check(fails, "带 withoutShaders：计划带这一项", PlanHas("withoutShaders"));
+            Check(fails, "收尾后作业登记还是空的", ((IList)Get(w, "jobs")!).Count == 0);
             w.Close(); Settle(w);
 
             var ticks = typeof(EnvironmentWindow).GetMethod("PhoneAutoBackoffTicks", BindingFlags.NonPublic | BindingFlags.Static)!;

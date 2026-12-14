@@ -267,7 +267,9 @@ public sealed partial class EnvironmentWindow
                 if (!await ControlConnected()) return ControlReply.Bad(LibraryNotReady(), 409);   // 同 /keys：先把游戏库连上，catalog 空时不报「没有这个 gameId」（#3081）
                 switch (r.Text("target") ?? "ios")
                 {
-                    case "ios" or "iphone" or "ipad": return ControlGame(r) is { } buildGame ? await ControlExport(buildGame, r.Flag("spaceOverride"), r.Flag("withoutShaders")) : NoGame;
+                    case "ios" or "iphone" or "ipad":
+                        exportIos = true; exportTv = false; exportAndroid = false;   // 明说了目标：不沿用上一条命令（android）或界面上勾的平台
+                        return ControlGame(r) is { } buildGame ? await ControlExport(buildGame, r.Flag("spaceOverride"), r.Flag("withoutShaders")) : NoGame;
                     case "mac" or "macos": return MacOnly("Mac 版导出");
                     case "android":   // 开关缺省开；只有作业层 androidDevices 明说关（S2A_ANDROID_EXPORT=0）才 409，探测失败不算关：serial = 出好装到哪台（s2armctl build <gid> android --serial）
                         if (!androidEnabled) await LoadAndroidPhonesAsync();
