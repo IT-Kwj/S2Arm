@@ -420,6 +420,9 @@ static void m3_commit(id<MTLCommandBuffer> cb, NSArray *fb, id<MTLSharedEvent> e
 static void res_commit(void);
 static int cb_run(id<MTLCommandBuffer> cb) { if (!gpu_go()) return 0; res_commit(); [cb commit]; [cb waitUntilCompleted]; return 1; }
 static int cb_put(id<MTLCommandBuffer> cb) { if (!gpu_go()) return 0; res_commit(); [cb commit]; return 1; }
+// 交了再由完成回调收尾的几处：过了安全停的门才挂回调，返回 0 = 没交、回调不会来，由调用方收尾（两条路只走一条）。
+//   先挂后交不行：没交的命令缓冲释放时 Metal 照样调一次完成回调（状态 0、没有错误），收尾跑两遍，第二遍读已释放的内存（D-BZQY / D-H6WA / D-9NNQ：安全停后 land_finish 读野指针）
+static int cb_put_then(id<MTLCommandBuffer> cb, void (^done)(id<MTLCommandBuffer>)) { if (!gpu_go()) return 0; [cb addCompletedHandler:done]; res_commit(); [cb commit]; return 1; }
 // Metal 3 encoders (#278 D3-2): the main command buffer's draw passes, compute and copy encoders are the old ones (MTLRenderCommandEncoder / MTLComputeCommandEncoder /
 // MTLBlitCommandEncoder, whose state setters have the Metal 4 selectors), ordered by g_fence3 (m3_wait, m4_end). Argument binding is D3-3 (#279):
 // enc_r_table / enc_c_table note each stage's DmTable3 and every draw and dispatch hands its slots to the encoder first (m3_bind_draw / m3_bind_dispatch)
@@ -6863,9 +6866,8 @@ static void gpu_land_x(const tex_t *t, int async) {
         }
         if (async) {   // #2583：读回之后的重排与写回不在提交线程上做（01007EF00011E000 iPad 每 30 帧一张 1024×1024，提交线程上 20–28 ms，每秒顿一下）
             dispatch_group_enter(land_group());
-            [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { int done_ok = c.status == MTLCommandBufferStatusCompleted;
-                dispatch_async(land_queue(), ^{ land_finish(j, done_ok); dispatch_group_leave(land_group()); }); }];
-            if (!cb_put(cb)) { dispatch_async(land_queue(), ^{ land_finish(j, 0); dispatch_group_leave(land_group()); }); }
+            if (!cb_put_then(cb, ^(id<MTLCommandBuffer> c) { int done_ok = c.status == MTLCommandBufferStatusCompleted;
+                dispatch_async(land_queue(), ^{ land_finish(j, done_ok); dispatch_group_leave(land_group()); }); })) { dispatch_async(land_queue(), ^{ land_finish(j, 0); dispatch_group_leave(land_group()); }); }
             return;
         }
         DM_BLOCK_BEGIN(); ok = cb_run(cb); DM_BLOCK_END();
@@ -24062,7 +24064,7 @@ static void grab_present(id<MTLTexture> src, const int crop[4], CGSize sz, uint6
     id<MTLBuffer> bb = buf;
     atomic_store(&g_grab_busy, 1);
     pthread_mutex_lock(&g_pq_mu); g_grab_tk = ticket ? ticket : 1; pthread_mutex_unlock(&g_pq_mu);
-    [cb2 addCompletedHandler:^(id<MTLCommandBuffer> c) {
+    int put = cb_put_then(cb2, ^(id<MTLCommandBuffer> c) {
         pthread_mutex_lock(&g_pq_mu); g_grab_tk = 0; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);   // the copy is done: src may be handed back (nvn_be_present_wait)
         // S2Arm: the bytes as they are (BGRA8, sRGB), valid during the call; the caller copies them once. buf stays ours until the callback returns
         NSError *ce = grab_test_err(c.error);
@@ -24072,8 +24074,8 @@ static void grab_present(id<MTLTexture> src, const int crop[4], CGSize sz, uint6
         else if (ce) { if (!mtl_gpu_cb_error(ce, "screenshot", 0)) MLOG("【红】 full-window screenshot: copy failed: %s", ce.description.UTF8String); cb(NULL, 0, 0, 0); }
         else { g_fj_tok_now = tok; cb((const uint8_t *)bb.contents, w, h, row); g_fj_tok_now = 0; }
         atomic_store(&g_grab_busy, 0);
-    }];
-    if (!cb_put(cb2)) { pthread_mutex_lock(&g_pq_mu); g_grab_tk = 0; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu); atomic_store(&g_grab_busy, 0); cb(NULL, 0, 0, 0); }   // GPU 安全停：没交，回调不会来
+    });
+    if (!put) { pthread_mutex_lock(&g_pq_mu); g_grab_tk = 0; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu); atomic_store(&g_grab_busy, 0); cb(NULL, 0, 0, 0); }   // GPU 安全停：没交，回调不会来
 }
 void dm_gfx_shot_at(long k, const char *path) {
     pthread_mutex_lock(&g_shotq_mu);
