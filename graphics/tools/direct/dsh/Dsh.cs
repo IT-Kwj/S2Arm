@@ -401,6 +401,8 @@ namespace S2A.Dsh
                 a0 = AllocProbe.Add("MSL 改写·MulExtended", a0);
                 s = WideLoads(s);   // 同一只读存储缓冲的相邻字一次读（见 WideLoads）
                 a0 = AllocProbe.Add("MSL 改写·WideLoads", a0);
+                s = ShareFmaInputs(s);
+                a0 = AllocProbe.Add("MSL 改写·ShareFmaInputs", a0);
                 string resPath = Path.Combine(Path.GetDirectoryName(spvPath) ?? "", (resKey ?? Path.GetFileNameWithoutExtension(spvPath)) + ".res.json");
                 var r = XIo.Exists(resPath) ? PoolNoInline(s, JsonNode.Parse(XIo.ReadAllText(resPath)) as JsonObject) : s;
                 AllocProbe.Add("MSL 改写·PoolNoInline", a0);
@@ -507,10 +509,10 @@ namespace S2A.Dsh
                 ap = AllocProbe.Add("收尾·FsFout/FsAlphaMs/FsUint", ap);
                 var res = JsonNode.Parse(XIo.ReadAllText(Path.Combine(W, Key + ".res.json"))).AsObject();
                 full = DshFlat.GiantFix(full).Item1;   // 巨型着色器的尾部阶梯压平（同 dmsh_build.py giant_fix）
-                if (stage == "ps" || stage == "cs") full = FsSe(full);   // 采样模拟由常量开关并进主入口（FsSe）：出包不再另编 _se 变体库，宿主特化 main0 即得
+                if (stage == "ps" || stage == "cs") full = NativeLod(FsSe(full));   // 采样模拟由常量开关并进主入口（FsSe）：出包不再另编 _se 变体库，宿主特化 main0 即得
                 ap = AllocProbe.Add("收尾·res 读 + GiantFix", ap);
                 Save(Key + "_b.metal", full);
-                if (PackOut && (lay != null || fu != null)) Save(Key + "_b.plain.metal", stage == "ps" || stage == "cs" ? FsSe(DshFlat.GiantFix(plain).Item1) : DshFlat.GiantFix(plain).Item1);   // 出包（dsh_batch）才写
+                if (PackOut && (lay != null || fu != null)) Save(Key + "_b.plain.metal", stage == "ps" || stage == "cs" ? NativeLod(FsSe(DshFlat.GiantFix(plain).Item1)) : DshFlat.GiantFix(plain).Item1);   // 出包（dsh_batch）才写
                 ap = AllocProbe.Add("收尾·Save _b / plain", ap);
                 var entry = Search(@"(vertex|fragment|kernel)\s+\S+\s+(\w+)\s*\(", src);
                 var dr = DrvReads(src);
@@ -530,6 +532,8 @@ namespace S2A.Dsh
                 refl["c1"] = Convert.ToHexStringLower(c1); refl["notes"] = notes; refl["drv_reads"] = dr; refl["drv_unfillable"] = Unfillable(dr);
                 var binds = Reflect(stage, src, res);
                 refl["bindings"] = binds;
+                if (full.Contains(LBN_MARK, StringComparison.Ordinal) && !src.Contains(".sample_compare(", StringComparison.Ordinal))
+                    refl["lb_bias_only"] = true;   // FsLb 只给 sample_compare 生成表后半段的读取；原生偏置时整张表都可用零
                 ap = AllocProbe.Add("收尾·Reflect", ap);
                 if (stage == "ps") refl["tex_color_only"] = DshTaint.ColorOnlyTex(colorAnalysis, JsonNode.Parse(Dumps(binds)).AsArray()).Cast<object>().ToList();   // 采样结果只进颜色 RGB 的贴图槽（Taint.cs；宿主只画深度的遍里读本遍深度不拷）
                 ap = AllocProbe.Add("收尾·ColorOnlyTex", ap);
@@ -664,7 +668,7 @@ namespace S2A.Dsh
                         }
                     }
                     var (src, flags, ocp) = NxgalSpvCross.TessMsl(NxgalSpvCross.Harden(XIo.ReadAllBytes(spv)), 0, TESS_BASE);
-                    src = Precise(WideLoads(MulExtended(PoolArrays(GatherOffsets(src))))); Save(lk + ".metal", src);
+                    src = Precise(ShareFmaInputs(WideLoads(MulExtended(PoolArrays(GatherOffsets(src)))))); Save(lk + ".metal", src);
                     variants[TESS_DOM.GetValueOrDefault(d, d.ToString())] = new PyDict { ["library"] = lk, ["flags"] = (long)flags, ["output_control_points"] = (long)ocp };
                     first ??= src;
                 }
@@ -1053,6 +1057,52 @@ namespace S2A.Dsh
 
         internal static string Precise(string msl) => s_fast.Replace(msl, m => "precise::" + m.Groups[1].Value + "(");
 
+        // 仓内 SPIRV-Cross 用 fma 和一个 volatile 读来的 0 / 1 实现 NoContraction。写回字面量会让编译器重新融合相邻运算。
+        // 同一次入口调用中反复用的防折叠操作数各读一次，仍将读到的值传给原来的 fma（减法仍先取负），保留每一步舍入。
+        // 只认这一版模板，矩阵辅助函数和入口外的调用仍走原定义。在生成入口变体前改，参数、反射及绑定不变。
+        static readonly Regex s_ncEntry = R(@"^(?:\[\[[^\]\n]*\]\]\s*)*(?:vertex|fragment|kernel) \w+ main0\([^\n]*\)\n\{\n", RegexOptions.Multiline);
+        static readonly Regex s_ncCall = R(@"(?<![\w.:])spvF(Mul|Add|Sub)\(");
+        internal static string ShareFmaInputs(string msl)
+        {
+            if (!msl.Contains("thread volatile float ", StringComparison.Ordinal) || msl.Contains("s2a_nc", StringComparison.Ordinal)) return msl;
+            var m = s_ncEntry.Match(msl);
+            if (!m.Success) return msl;
+            int open = m.Index + m.Length, close = open, depth = 1;
+            for (; close < msl.Length; close++)   // SPIRV-Cross 函数体，与 FsAlphaMs 同样按花括号配对
+                if (msl[close] == '{') depth++; else if (msl[close] == '}' && --depth == 0) break;
+            if (close == msl.Length) return msl;
+            var body = msl.AsSpan(open, close - open);
+            if (body.Contains("//", StringComparison.Ordinal) || body.Contains("/*", StringComparison.Ordinal) || body.Contains('#')) return msl;
+            bool Has(string op, string v, string expr)
+            {
+                string t = $"template<typename T>\ninline T spvF{op}(T l, T r)\n{{\n    thread volatile float {v};\n    return fma({expr});\n}}\n";
+                int i = msl.IndexOf(t, StringComparison.Ordinal);
+                return i >= 0 && i < m.Index && msl.IndexOf(t, i + t.Length, StringComparison.Ordinal) < 0;
+            }
+            int mul = body.Count("spvFMul("), add = body.Count("spvFAdd("), sub = body.Count("spvFSub(");
+            bool z = mul > 1 && Has("Mul", "z = 0.0f", "l, r, T(z)");
+            if (add > 0 && !Has("Add", "o = 1.0f", "T(o), l, r")) add = 0;
+            if (sub > 0 && !Has("Sub", "o = 1.0f", "T(-o), r, l")) sub = 0;
+            bool o = add + sub > 1;
+            if (!z && !o) return msl;
+            var b = new StringBuilder(msl.Length + 512).Append(msl, 0, m.Index);
+            if (z) b.Append("template<typename T> inline T s2a_ncMul(float z, T l, T r) { return fma(l, r, T(z)); }\n");
+            if (o && add > 0) b.Append("template<typename T> inline T s2a_ncAdd(float o, T l, T r) { return fma(T(o), l, r); }\n");
+            if (o && sub > 0) b.Append("template<typename T> inline T s2a_ncSub(float o, T l, T r) { return fma(T(-o), r, l); }\n");
+            b.Append(msl, m.Index, m.Length);
+            if (z) b.Append("    thread volatile float s2a_ncvz = 0.0f;\n    const float s2a_ncz = s2a_ncvz;\n");
+            if (o) b.Append("    thread volatile float s2a_ncvo = 1.0f;\n    const float s2a_nco = s2a_ncvo;\n");
+            int start = 0;
+            foreach (var call in s_ncCall.EnumerateMatches(body))
+            {
+                char op = body[call.Index + 4];
+                if (op == 'M' ? !z : !o || (op == 'A' ? add : sub) == 0) continue;
+                b.Append(body[start..call.Index]).Append("s2a_nc").Append(body.Slice(call.Index + 4, 4)).Append(op == 'M' ? "s2a_ncz, " : "s2a_nco, ");
+                start = call.Index + call.Length;
+            }
+            return start == 0 ? msl : b.Append(msl, open + start, msl.Length - open - start).ToString();
+        }
+
         // 宽乘法（OpUMulExtended / OpSMulExtended）：SPIRV-Cross 写成一个 [[clang::optnone]] 模板 spvMulExtended（它的注释：Metal 编译器内联 mulhi 可能出内部错误），
         // 每个乘积都是一次不优化的函数调用，常数除法（Switch 2 着色器用乘积高字做 / 16 之类）折不掉。在模板后面补标量 uint / int 两个重载：总内联、取 64 位乘积的高低半，
         // 不用 mulhi；重载决议优先选它们，标量调用全部离开 optnone、常数折掉（2 的幂变移位），向量调用仍走原模板。模板原文不是 SPIRV-Cross 那样就原样返回。
@@ -1201,6 +1251,22 @@ namespace S2A.Dsh
         // #529 定点深度比较：同一张 s2a_lb 表的后半段 [LB_DC + 成员 id] = 1 → 该采样器成员这次配的贴图客体是定点深度（D16 / D24 / D24S8，宿主 nvn_mtl.m lb_fill 按客体格式写），
         //   sample_compare 的参考值先 saturate 到 [0,1] 再比（NVN 定点深度格式的比较语义；Metal 用 Depth32Float 承载它们、不会自己限制）；浮点深度（D32F 系）写 0、参考值原样
         internal const long LB_DC = LB_MAXID + 1;
+
+        // 偏置由采样器原生施加的设备（nvn_mtl.m g_lb_emu == 0）上，lb_fill 的前半张表恒为 0。
+        // 用函数常量消掉这些读表，仍走原来的 level / bias / gradient 表达式。后半张表标记逐笔变化的定点深度比较，不能特化。
+        // 旧宿主未设常量、设备仍需模拟时照原样读表。放在 FsSe 之后，避免改变它对显式 level 的识别。
+        internal const string LBN_MARK = "constant bool S2A_LBN [[function_constant(106)]];";
+        const string LBN_DECL = LBN_MARK + " constant bool S2A_LBN_ON = is_function_constant_defined(S2A_LBN) && S2A_LBN;\n";
+        static readonly Regex s_lodRead = R(@"\bspvDescriptorSet0\.s2a_lb\[([0-9]{1,3})\]");
+        internal static string NativeLod(string src)
+        {
+            if (!src.Contains("spvDescriptorSet0.s2a_lb[", StringComparison.Ordinal) || src.Contains("S2A_LBN", StringComparison.Ordinal)) return src;
+            const string ns = "using namespace metal;\n";
+            int p = src.IndexOf(ns, StringComparison.Ordinal);
+            if (p < 0) return src;
+            string t = s_lodRead.Replace(src, m => Int(m.Groups[1].Value) < LB_DC ? "(S2A_LBN_ON ? 0.0f : " + m.Value + ")" : m.Value);
+            return t == src ? src : t.Insert(p + ns.Length, "\n" + LBN_DECL);
+        }
         internal const string RED_BEGIN = "// s2a:samp-emu 4 (S2A.Dsh FsRd)\n";   // 变体格式版本 4（11-03 加折行贴图 s2a_fx：超 Metal 2D 上限的高线性贴图）；3（11-01 表项改 S2ASe、加任意边界色 / 全过滤组合归约），宿主 nvn_mtl.m SE_VERSION 认它：旧版 2 的兜底文件重出
         static readonly Regex s_redCall = R(@"spvDescriptorSet0\.(\w+)\.sample\(");
         // FsLb：比较采样同样加偏置（缺口族 31）。#529 营地阴影：深度贴图按 texture2d 声明时 SPIRV-Cross 写成 spvDepthCast(spvDescriptorSet0.X).sample_compare(...)，
