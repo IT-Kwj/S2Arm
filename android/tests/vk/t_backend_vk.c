@@ -439,6 +439,7 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkEnumerateDeviceExtensionProperties(VkPhy
 static int g_inspect_creation_feedback;
 static unsigned g_creation_feedback_chained[2];
 static unsigned g_creation_feedback_real_valid[2];
+static unsigned g_creation_feedback_no_stage[2];
 static VkPipelineCreationFeedback *find_creation_feedback(const void *next) {
     for (const VkBaseInStructure *p = next; p; p = p->pNext) {
         if (p->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO)
@@ -448,9 +449,15 @@ static VkPipelineCreationFeedback *find_creation_feedback(const void *next) {
 }
 // Keep the real Vulkan result and object. Replace only returned feedback for deterministic
 // accounting assertions; an invalid sample's other flag bits and duration are undefined.
-static void inspect_creation_feedback(unsigned compute, const void *next, VkPipelineCache cache) {
+static void inspect_creation_feedback(unsigned compute, const void *next, uint32_t stages, VkPipelineCache cache) {
     VkPipelineCreationFeedback *feedback = find_creation_feedback(next);
     if (!feedback) return;
+    for (const VkBaseInStructure *p = next; p; p = p->pNext) {
+        if (p->sType != VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO) continue;
+        // 有驱动不看个数、直接往分阶段存储里写：指针不许为空；个数按规范等于这次创建的 stageCount
+        const VkPipelineCreationFeedbackCreateInfo *fi = (const void *)p;
+        g_creation_feedback_no_stage[compute] += !fi->pPipelineStageCreationFeedbacks || fi->pipelineStageCreationFeedbackCount != stages;
+    }
     g_creation_feedback_real_valid[compute] += !!(feedback->flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT);
     const VkPipelineCreationFeedbackFlags valid = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
     const VkPipelineCreationFeedbackFlags hit = cache ? VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT : 0;
@@ -474,7 +481,7 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateGraphicsPipelines(VkDevice device,
     const VkResult r = __real_vkCreateGraphicsPipelines(device, cache, n, ci, a, out);
 #ifdef S2A_PIPE_CREATION_FEEDBACK_TEST
     if (g_inspect_creation_feedback && r == VK_SUCCESS)
-        for (uint32_t i = 0; i < n; i++) inspect_creation_feedback(0, ci[i].pNext, cache);
+        for (uint32_t i = 0; i < n; i++) inspect_creation_feedback(0, ci[i].pNext, ci[i].stageCount, cache);
 #endif
     return r;
 }
@@ -494,7 +501,7 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateComputePipelines(VkDevice device, 
     const VkResult r = __real_vkCreateComputePipelines(device, cache, n, ci, a, out);
 #ifdef S2A_PIPE_CREATION_FEEDBACK_TEST
     if (g_inspect_creation_feedback && r == VK_SUCCESS)
-        for (uint32_t i = 0; i < n; i++) inspect_creation_feedback(1, ci[i].pNext, cache);
+        for (uint32_t i = 0; i < n; i++) inspect_creation_feedback(1, ci[i].pNext, 1, cache);
 #endif
     return r;
 }
@@ -9871,6 +9878,7 @@ static void *create_demand_pipelines(void *sdir) {
 
 static void creation_feedback_arm(const char *sdir, struct s2a_vk_device *dev, enum nvk_pipe_feedback_mode mode) {
     const int expected = mode == NVK_PIPE_FEEDBACK_ON;
+    const int expected_cs = expected && dev->properties.vendorID != 0x13B5;   // ARM Mali：计算管线不带反馈（r44p1 在这里访问地址 0）
     g_desc.host_device = dev;
     g_creation_feedback_off = mode == NVK_PIPE_FEEDBACK_OFF;
     if (!open_backend()) {
@@ -9878,6 +9886,7 @@ static void creation_feedback_arm(const char *sdir, struct s2a_vk_device *dev, e
     } else {
         memset(g_creation_feedback_chained, 0, sizeof g_creation_feedback_chained);
         memset(g_creation_feedback_real_valid, 0, sizeof g_creation_feedback_real_valid);
+        memset(g_creation_feedback_no_stage, 0, sizeof g_creation_feedback_no_stage);
         g_inspect_creation_feedback = 1;
         const uint64_t before = rp_sync_pipelines_created();
         nvn_gpu_pipe_warm_scope(1);
@@ -9888,12 +9897,14 @@ static void creation_feedback_arm(const char *sdir, struct s2a_vk_device *dev, e
         c88_make_pipes(sdir);
         CHECK(rp_sync_pipelines_created() - before == 3, "long frame counts two foreground graphics pipelines and one compute");
         g_inspect_creation_feedback = 0;
-        const char *arm = expected ? "supported" : g_creation_feedback_off ? "switch-off" : "unavailable";
+        const char *arm = expected ? expected_cs ? "supported" : "mali" : g_creation_feedback_off ? "switch-off" : "unavailable";
         printf("PSO feedback arm=%s chained gfx=%u compute=%u (expected %u/%u), real valid=%u/%u\n",
                arm, g_creation_feedback_chained[0], g_creation_feedback_chained[1],
-               expected ? 4u : 0u, expected ? 2u : 0u, g_creation_feedback_real_valid[0], g_creation_feedback_real_valid[1]);
+               expected ? 4u : 0u, expected_cs ? 2u : 0u, g_creation_feedback_real_valid[0], g_creation_feedback_real_valid[1]);
         CHECK(g_creation_feedback_chained[0] == (expected ? 4u : 0u) &&
-              g_creation_feedback_chained[1] == (expected ? 2u : 0u), "PSO feedback pNext count");
+              g_creation_feedback_chained[1] == (expected_cs ? 2u : 0u), "PSO feedback pNext count");
+        CHECK(!g_creation_feedback_no_stage[0] && !g_creation_feedback_no_stage[1],
+              "PSO feedback stage storage missing: gfx=%u compute=%u", g_creation_feedback_no_stage[0], g_creation_feedback_no_stage[1]);
         struct nvk_pipe_creation_stats stats[NVK_PIPE_CREATION_BUCKETS];
         CHECK(nvn_vk_pipe_creation_stats(stats) == mode, "PSO feedback latched mode (%s)", arm);
         static const struct nvk_pipe_creation_stats wanted[NVK_PIPE_CREATION_BUCKETS] = {
@@ -9904,11 +9915,12 @@ static void creation_feedback_arm(const char *sdir, struct s2a_vk_device *dev, e
         };
         for (unsigned i = 0; i < NVK_PIPE_CREATION_BUCKETS; i++) {
             const struct nvk_pipe_creation_stats got = stats[i], want = wanted[i];
-            const uint64_t valid = expected ? want.valid : 0;
+            const int on = i == NVK_PIPE_COMPUTE_WARM || i == NVK_PIPE_COMPUTE_DRAW ? expected_cs : expected;
+            const uint64_t valid = on ? want.valid : 0;
             CHECK(got.created == want.created && got.no_feedback == want.created - valid &&
-                  got.valid == valid && got.app_hit == (expected ? want.app_hit : 0) &&
-                  got.driver_ns == (expected ? want.driver_ns : 0) &&
-                  got.driver_p95_le_ns == (expected ? want.driver_p95_le_ns : 0) && got.wall_ns > 0,
+                  got.valid == valid && got.app_hit == (on ? want.app_hit : 0) &&
+                  got.driver_ns == (on ? want.driver_ns : 0) &&
+                  got.driver_p95_le_ns == (on ? want.driver_p95_le_ns : 0) && got.wall_ns > 0,
                   "PSO feedback bucket %u (%s): created=%llu valid=%llu no_feedback=%llu app_hit=%llu driver_ns=%llu p95_le_ns=%llu wall_ns=%llu",
                   i, arm, (unsigned long long)got.created, (unsigned long long)got.valid, (unsigned long long)got.no_feedback,
                   (unsigned long long)got.app_hit, (unsigned long long)got.driver_ns,
@@ -9931,6 +9943,10 @@ static void creation_feedback_arm(const char *sdir, struct s2a_vk_device *dev, e
 static void creation_feedback_test(const char *sdir) {
     creation_feedback_arm(sdir, &g_dev, NVK_PIPE_FEEDBACK_ON);
     creation_feedback_arm(sdir, &g_dev, NVK_PIPE_FEEDBACK_OFF);
+    const uint32_t vendor = g_dev.properties.vendorID;
+    g_dev.properties.vendorID = 0x13B5;
+    creation_feedback_arm(sdir, &g_dev, NVK_PIPE_FEEDBACK_ON);
+    g_dev.properties.vendorID = vendor;
     struct s2a_vk_device without = {0};
     char why[256] = {0};
     g_hide_creation_feedback = 1;
