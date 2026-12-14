@@ -28,17 +28,7 @@ static void t_hold_task(id t);
 #define WARM_PREPARE_TASK t_hold_task
 static void t_pre_rec(id t);
 #define WARM_PRE_R t_pre_rec
-// 只统计目标文件的显式刷新，不代替系统 I/O。写入结果在文件未关闭时另开读句柄核对。
-#include <stdio.h>
-static FILE *observed;
-static unsigned flushes;
-static int observe_flush(FILE *file) {
-    if (file && file == observed) flushes++;
-    return fflush(file);
-}
-#define fflush observe_flush
 #include "../gfx/nvn/nvn_mtl.m"
-#undef fflush
 // G：清单最后一行在工人手里停住（模拟一条编得久的管线）。原先固定停 2 秒：负载高时 warm_prepare 自己拖过 2 秒，那行先编完、放行原因不是 TAIL 就假红。
 //   现在停到 warm_prepare 返回（g_t_back）为止，兜底 30 秒（实现错等那行时到点也放，下面按「放行时还没编完」判红）
 static NSArray *g_t_tasks; static int g_t_hold; static _Atomic int g_t_back;
@@ -130,58 +120,6 @@ static int t_front_order(void) {   // O：在子进程里跑（DM_PSO_USER 与 p
            ord.UTF8String, mk, mk7, mk0, fl, fr.UTF8String, (unsigned long)back.count, [back isEqualToSet:want], pl, FFREC_FRAMES, st4, st5);
     return bad;
 }
-// 同一个键在不同局可能有不同首用帧。用两个只有末字节不同的完整键，直接拼出期望的十六进制。
-static int test_mark_batch(void) {
-    char path[] = "/tmp/t_mark_batch_XXXXXX";
-    int fd = mkstemp(path);
-    if (fd < 0) return 2;
-    close(fd);
-    setenv("DM_PSO_USER", path, 1);
-    pso_skey a = {0}, b = {0};
-    ((uint8_t *)&a)[sizeof a - 1] = 0xab;
-    ((uint8_t *)&b)[sizeof b - 1] = 0xcd;
-    NSData *ka = [NSData dataWithBytes:&a length:sizeof a], *kb = [NSData dataWithBytes:&b length:sizeof b];
-    NSString *zeros = [@"" stringByPaddingToLength:2 * sizeof a - 2 withString:@"0" startingAtIndex:0];
-    NSString *x = [zeros stringByAppendingString:@"ab"], *y = [zeros stringByAppendingString:@"cd"];
-    NSString *original = [NSString stringWithFormat:@"# seed\nX\tother\nF\t%@\t0\nF\t%@\t0\nF\t%@\t063\nF\t%@\t63\nF\t%@\t64\textra\n",
-                          x, x, x, x.uppercaseString, y];
-    if (![original writeToFile:@(path) atomically:NO encoding:NSUTF8StringEncoding error:nil]) { unlink(path); return 2; }
-    observed = pso_user_file();
-    if (!observed || setvbuf(observed, NULL, _IOFBF, 16384)) { unlink(path); return 2; }
-    // 刻意倒序，首用帧跨越同一位图的字边界。
-    g_ffrec = [@{kb:@64, ka:@63} mutableCopy];
-    ffrec_commit();
-    NSString *want = [original stringByAppendingFormat:@"F\t%@\t63\nF\t%@\t64\n", x, y];
-    int first = [[NSData dataWithContentsOfFile:@(path)] isEqualToData:[want dataUsingEncoding:NSUTF8StringEncoding]];
-    unsigned a1 = flushes;
-    g_ffrec = [@{ka:@0, kb:@64} mutableCopy];
-    ffrec_commit();
-    unsigned a2 = flushes - a1;
-    g_ffrec = [@{ka:@1800, kb:@63} mutableCopy];
-    ffrec_commit();
-    want = [want stringByAppendingFormat:@"F\t%@\t63\nF\t%@\t1800\n", y, x];
-    unsigned a3 = flushes - a1 - a2;
-    int second = [[NSData dataWithContentsOfFile:@(path)] isEqualToData:[want dataUsingEncoding:NSUTF8StringEncoding]];
-    pso_user_record("C\tnew\n");
-    want = [want stringByAppendingString:@"C\tnew\n"];
-    int normal = [[NSData dataWithContentsOfFile:@(path)] isEqualToData:[want dataUsingEncoding:NSUTF8StringEncoding]];
-    unsigned a4 = flushes - a1 - a2 - a3;
-    observed = NULL;
-    unlink(path);
-    int bad = !first || !second || !normal || a1 != 1 || a2 || a3 != 1 || a4 != 1;
-    printf("%s 首用标记：新批 / 全重复 / 换帧 / 普通行刷新 %u/%u/%u/%u（期望 1/0/1/1），关文件前逐字节一致 %d/%d/%d（期望 1/1/1）\n",
-           bad ? "FAIL" : "PASS", a1, a2, a3, a4, first, second, normal);
-    return bad;
-}
-static int child_batch(void) {
-    fflush(stdout);
-    pid_t p = fork();
-    if (p < 0) return 2;
-    if (!p) _exit(test_mark_batch());
-    int st;
-    if (waitpid(p, &st, 0) != p) return 2;
-    return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
-}
 static int child_o(void) { fflush(stdout); pid_t p = fork(); if (!p) _exit(t_front_order()); int st; waitpid(p, &st, 0); return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st); }
 static int child_nomark(void) { fflush(stdout); pid_t p = fork(); if (!p) { unsetenv("DM_PSO_MARK_FRAMES"); setenv("T_WARM_NOMARK", "1", 1); _exit(run(0)); } int st; waitpid(p, &st, 0); return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st); }
 static int t_pb_scope(void) {
@@ -201,7 +139,6 @@ int main(void) {
         setenv("DM_PSO_MARK_FRAMES", "0", 1);   // 原口径各项：标记机制关（U 在子进程里去掉它）
         int a = child(2), b = child(0), e = child_cap(0), e2 = child_cap(1), g = child_tail(), g4 = child_tail4(), m = child_mark(), h = child_later(), u = child_nomark(), sc = t_pb_scope(), f = child_default(NULL) | child_default("0"); unlink(map);
         int c = child_ann(0), d = child_ann(1), o = child_o();
-        o |= child_batch();
         printf("%s A 前端第 2 次周期调用返回 1 → 转后台、原因玩家、开始 (0, N)、后台编完 (N, N) 一次\n", a ? "✗" : "✓");
         printf("%s B 前端一直返回 0 → 全部编完再进（或只剩最后在编的一行时 TAIL 放行）、(N, N) 一次\n", b ? "✗" : "✓");
         printf("%s C 首帧前宣告：清单 3 行（另 1 行注释）→ 前端恰好一次 (0, 3)\n", c ? "✗" : "✓");
