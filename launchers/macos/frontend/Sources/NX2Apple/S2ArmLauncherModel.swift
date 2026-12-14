@@ -127,6 +127,7 @@ struct PhoneOutcome: Equatable {
     var exportReused = 0
     /// 只新写点的那款时，这次没写 .img 的别的款（游戏名）：完成页点名、说怎么办
     var exportUnwritten: [String] = []
+    var exportNotes: [String] = []   // 导出成品的玩家提示（没带上随包管线等）
     /// 完成页「推到手机」（11-13）：推进手机上自签 S2Arm 的 .img 文件名（空 = 还没推）；推不成时作业给的一句「缺什么、怎么做」
     /// 这次补进 S 级优化的各款：打上 / 没打上（作业层结果 sgrade，pack/jobs/install.py；升级 / 装机 / 导出完成页列，11-14）
     var sgrade: [SGradeGameResult] = []
@@ -1470,7 +1471,7 @@ public final class S2ArmLauncherModel: ObservableObject {
                         if !app.exported { self?.installedTo = Self.deviceLabel(kind: r.deviceKind, name: r.deviceName) }
                     } else if let r, !r.exportFolder.isEmpty {   // 导出模式：没装手机，打开放好的文件夹
                         self?.phoneOutcome = PhoneOutcome(skipped: r.skipped, exportFolder: r.exportFolder, exportGames: r.exportGames, exportBytes: r.exportBytes,
-                                                         exportFresh: r.exportFresh, exportReused: r.exportReused, exportUnwritten: r.exportUnwritten)
+                                                         exportFresh: r.exportFresh, exportReused: r.exportReused, exportUnwritten: r.exportUnwritten, exportNotes: r.exportNotes)
                         NSWorkspace.shared.open(URL(fileURLWithPath: r.exportFolder))
                     } else if let r {
                         self?.installedTo = Self.deviceLabel(kind: r.deviceKind, name: r.deviceName)

@@ -696,13 +696,13 @@ def install_android(c, serial, record):
     android, data = Path(record["androidDir"]), Path(record.get("dataDir") or "")
     adb = ax.fetch_adb(c)
     def fail(text, code="android_install_failed", reason=None):
-        raise Failure("安卓 App 已出好，装到手机没成功。", code=code, internal=str(text)[-600:],
+        raise Failure("安卓 App 已出好，装到手机没成功。", code=code, internal=str(text)[:200] + str(text)[200:][-600:],
                       facts=dict(reason=reason or ax.install_reason(str(text)), serial=serial, package=pkg))
     def sh(*argv, timeout=60):   # adb shell 把后面的参数用空格拼成一条命令交给手机上的 sh 再拆：整条先按 shell 规则引好，
         #   「D2R Mobile」这类带空格的路径才是一个参数（12-09 vivo：不引时 ls / stat 落空、旧 .holes 清不掉、rm -rf 落到 S2X/D2R 上）
         return ax._adb(adb, serial, "shell", shlex.join(argv), timeout=timeout)
     c.begin("装安卓 App", 1, 4)
-    rc, text = ax._adb(adb, serial, "install", "-r", str(apk), timeout=None)
+    rc, text = ax.adb_watch(adb, serial, "install", "-r", str(apk), limit=ax.install_limit(apk))
     if rc:
         if "INSTALL_FAILED_UPDATE_INCOMPATIBLE" in text or "signatures do not match" in text:
             raise Failure(f"手机上装着同一个包名、别的签名的 {record.get('name') or 'App'}，装不上。"
@@ -732,14 +732,14 @@ def install_android(c, serial, record):
         rc, text = sh("stat", "-c", "%s", f"{ANDROID_REMOTE}/data/{f.name}", timeout=60)
         if rc == 0 and text.strip().isdigit() and int(text.strip()) == size:   # 手机上这份大小一样：跳过
             continue
-        rc, text = ax._adb(adb, serial, "push", str(f), f"{ANDROID_REMOTE}/data/{f.name}", timeout=None)
+        rc, text = ax.adb_watch(adb, serial, "push", str(f), f"{ANDROID_REMOTE}/data/{f.name}", grows=f"{ANDROID_REMOTE}/data/{f.name}")
         if rc:
             fail(text)
     c.begin("推导入包（先删掉手机上的旧导入包）", 3, 4)
     rc, text = sh("rm", "-rf", f"{ANDROID_REMOTE}/android", timeout=120)
     if rc:
         fail(text)
-    rc, text = ax._adb(adb, serial, "push", str(android), f"{ANDROID_REMOTE}/", timeout=None)
+    rc, text = ax.adb_watch(adb, serial, "push", str(android), f"{ANDROID_REMOTE}/", grows=f"{ANDROID_REMOTE}/android")
     if rc:
         fail(text)
     c.begin("拉起 App", 4, 4)

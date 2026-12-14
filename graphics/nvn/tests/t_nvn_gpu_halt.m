@@ -196,6 +196,19 @@ int main(void) {
         t0 = now_ns(); nvn_be_drain(); ms = (now_ns() - t0) / 1e6;
         VERIFY(ms < 50, "进后台排空 nvn_be_drain 立即返回（%.2f ms），不交不等", ms);
         VERIFY(atomic_load(&g_gpu_commits) == c1 && atomic_load(&g_gpu_refused) > r1, "安全停后放行计数不涨（%llu），拒交 %llu 次", (unsigned long long)atomic_load(&g_gpu_commits), (unsigned long long)(atomic_load(&g_gpu_refused) - r1));
+        // ⑧ 收尾只走一次（D-BZQY / D-H6WA / D-9NNQ）：没交的命令缓冲释放时 Metal 照样调完成回调，先挂后交会收尾两遍
+        {   __block int n8 = 0; int put8 = -1;
+            @autoreleasepool { id<MTLCommandBuffer> x = [g_q3 ?: g_q commandBuffer]; put8 = cb_put_then(x, ^(id<MTLCommandBuffer> d) { (void)d; n8++; }); }
+            usleep(200000); VERIFY(put8 == 0 && n8 == 0, "⑧ 安全停后 cb_put_then 不交：回 %d、完成回调 %d 次（期望 0、0，由调用方收尾）", put8, n8);
+            MTLTextureDescriptor *d8 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64 height:64 mipmapped:NO];
+            d8.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget; d8.storageMode = MTLStorageModePrivate;
+            id<MTLTexture> s8 = [g_dev newTextureWithDescriptor:d8]; __block int g8 = 0, px8 = 0; int crop[4] = {0, 0, 64, 64};
+            @autoreleasepool { mtl_grab_next_present(^(const uint8_t *px, size_t w, size_t h, size_t row) { (void)w; (void)h; (void)row; g8++; if (px) px8++; }); grab_present(s8, crop, CGSizeMake(64, 64), 1); }
+            usleep(200000); VERIFY(g8 == 1 && px8 == 0, "⑧ 安全停后截图：请求方收到 %d 次、其中带画面 %d 次（期望 1、0）", g8, px8);
+            atomic_store(&g_gpu_halt, 0); n8 = 0;
+            @autoreleasepool { id<MTLCommandBuffer> x = [g_q3 ?: g_q commandBuffer]; put8 = cb_put_then(x, ^(id<MTLCommandBuffer> d) { (void)d; n8++; }); [x waitUntilCompleted]; }
+            usleep(200000); VERIFY(put8 == 1 && n8 == 1, "⑧ 负对照：没停时 cb_put_then 回 %d、完成回调 %d 次（期望 1、1）", put8, n8);
+            atomic_store(&g_gpu_halt, 1); }
         unlink(map);
 
         // ④ 内存用满安全停：驻留集当场清空（iOS 上是全机共用的 wired 内存，不等进程退出）。先放一个缓冲进去，期望手写：停之前 ≥1 个，停之后 0 个

@@ -80,6 +80,42 @@ class ContentMin(unittest.TestCase):
             self.assertEqual(read(os.path.join(d, 'src', 'p0.pk'))['K4'], (b'\x00\x01', b'AAAA'))
 
 
+class OpenDelete(unittest.TestCase):
+    """Windows 的规则：文件还开着就删 / 换名，报 PermissionError（WinError 32）。任何系统上都按它卡：记下 srcpack 打开的每个句柄，
+    删 / 换名时目标（或源）还有没关的就抛。抽取主进程自己也写包（程序镜像、补扫），所以写端也要在合并前关"""
+
+    def test_consolidate_closes_before_delete(self):
+        real = dict(open=open, remove=os.remove, replace=os.replace); hs = []
+
+        def op(path, *a, **k):
+            h = real['open'](path, *a, **k); hs.append((os.path.abspath(path), h)); return h
+
+        def guard(*paths):
+            for p in map(os.path.abspath, paths):
+                if any(q == p and not h.closed for q, h in hs): raise PermissionError(32, '另一个程序正在使用此文件', p)
+
+        def rm(p): guard(p); real['remove'](p)
+        def mv(a, b): guard(a, b); real['replace'](a, b)
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, 'src')); pack(os.path.join(d, 'src', 'p1.pk'), [('K5', b'\x00', b'AA')])
+            from unittest import mock
+            with mock.patch.object(srcpack, 'open', op, create=True), mock.patch.object(os, 'remove', rm), mock.patch.object(os, 'replace', mv):
+                w = srcpack.writer(d); w.put('K6', b'BB', b'\x01'); w.flush()
+                print('【负对照开始】', flush=True)
+                with self.assertRaises(PermissionError): rm(w.f.name)   # 负对照：桩真的会拦
+                print('【负对照结束】', flush=True)
+                srcpack.consolidate(d)
+                srcpack.consolidate(d)   # 再合一遍：p0.pk 自己就是来源，换名前也得关
+            self.assertEqual(read(os.path.join(d, 'src', 'p0.pk')), {'K5': (b'\x00', b'AA'), 'K6': (b'\x01', b'BB')})
+            self.assertEqual(os.listdir(os.path.join(d, 'src')), ['p0.pk'])
+
+    def test_put_after_consolidate(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = srcpack.writer(d); w.put('K7', b'AA', b'\x00'); w.flush(); srcpack.consolidate(d)
+            w = srcpack.writer(d); w.put('K8', b'BB', b'\x00'); w.flush(); srcpack.consolidate(d)
+            self.assertEqual(sorted(read(os.path.join(d, 'src', 'p0.pk'))), ['K7', 'K8'])
+
+
 class ExtractBlobMin(unittest.TestCase):
     """抽取端任务内的同键取舍（nxsh_extract.put_blob）：同一键两份内容、两种到达顺序，留下字节序最小的那份"""
 

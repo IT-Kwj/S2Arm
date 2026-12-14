@@ -32,3 +32,10 @@ __attribute__((visibility("default"))) const char* s2a_rewrite_version(void) {
   snprintf(v, sizeof v, "s2a-rewrite capstone %d.%d", maj, min);
   return v;
 }
+
+/* 界面布局（graphics/widen/scan/ui_lyt.py）在手机上进程内用的 Yaz0 编解码：电脑上是现编的 yaz0enc 程序与 libyaz0dec，同一份源码。 */
+#pragma GCC visibility push(default)
+#define YAZ0ENC_NO_MAIN
+#include "../../graphics/widen/scan/yaz0enc.c"
+#include "../../graphics/tools/yaz0dec.c"
+#pragma GCC visibility pop

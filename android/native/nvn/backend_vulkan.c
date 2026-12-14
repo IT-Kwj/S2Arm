@@ -42,6 +42,7 @@
 #include "backend_vulkan_dirty_copy_spv.h"
 #include "nvn_vk_fp16_store.h"
 #include "nvn_backend.h"
+#include "nvn_vk_gpu_time.h"
 #include "../../../runtime/include/s2a_hostapi.h"
 #include "nvn_vk_cold_guard.h"
 #include "nvn_refl.h"
@@ -59,6 +60,7 @@
 #include "nvn_vk_format.h"
 #include "nvn_vk_float_blend_nan.h"
 #include "nvn_vk_late_depth_spv.h"
+#include "nvn_vk_subgroup64.h"
 #include "nvn_vk_dref_arr.h"       // 显式 LOD 2D 阵列深度比较 → Gather + 双线性（Mali 缺省开）
 #include "nvn_pipe_flight.h"   // 配方级在途表（纯逻辑）：同配方合并成一份创建，不同配方不互相排队
 #include "nvn_vk_texview.h"
@@ -518,8 +520,10 @@ struct vk_segment {
     uint8_t diag_trace;
     uint64_t wsi_seq;   // 呈现段的序号（>0）：worker 等到它的栅栏后记进 g.wsi_done，取图复用信号量前按它等（见 backend_vulkan_wsi.inc）
     nvn_gpu_rc rc;
+    uint8_t hud_slot;   // 上屏画面小块回读的环槽号（1-based；0 = 这一帧没回读，没声明 behavior.hud 的游戏恒为 0）
     char why[192];
 };
+static void hud_capture_complete(uint8_t slot_1based, int failed);   // backend_vulkan_hud_capture.inc
 
 struct feedback_copy {
     struct feedback_copy *next;
@@ -672,7 +676,7 @@ struct nvn_gpu_cmd_s {
     uint64_t deswizzle_scratch_bytes;
     struct bc1_astc_scratch *bc1_astc_scratch;  // 最新一块在表头，扩容后的旧块留到段退休
     VkCommandPool pool;
-    uint32_t cmd_pool_uses, recorded_draws;
+    uint32_t cmd_pool_uses, cmd_pool_kept_draws, recorded_draws;
     VkDescriptorPool dpool;                  // 当前在分配的描述符池
     VkDescriptorPool *dpools_full;           // 已经分满的池：里面的组还被已录制的命令引用，段完成时一并销毁
     uint32_t ndpools_full, dpools_full_cap;
@@ -698,9 +702,10 @@ struct nvn_gpu_cmd_s {
     struct { uint64_t digest, src_key; uint32_t x, y, z; uint8_t ind, dirty, half, xfer_bar, pre; } tsd[TS_DISP_MAX];
     uint32_t ntsd;
     VkQueryPool gtq;                         // 逐帧 GPU 时间（#48 P8）：段首尾各一个时间戳（设备支持时间戳时每段都有；开着 nvk_diag 的 GPUTIME 位 时改用 tsq 的 0 / 1 两槽，不另建）
-    uint64_t gt_commit_ns, gt_ns;            // 交给队列前的主机时刻；完成后算出的本段 GPU 独占时长（纳秒，gpu_time_take）
+    uint64_t gt_commit_ns;   // 交给队列前的主机时刻
+    struct nvk_gt_sample gt;
     uint64_t adpf_session, adpf_seq;        // 开段时记录，完成时用原会话和帧号
-    uint8_t gt_ok;                           // 1 = gt_ns 可信：完成回调按 NVN_GPU_TIME_DURATION 报给回放层
+    uint8_t gt_ok;                           // 1 = gt 可信，见 gpu_time_take
     VkCommandBuffer init_cb;                 // 本池复用的前置命令缓冲；本段需要时录入图像转布局 / 时间戳重置
     struct nvn_gpu_tex_s **newimg;           // 上面那个命令缓冲转的图像（各持一份引用，段完成时归还；段没执行则放回待转表）
     uint32_t n_newimg;
@@ -882,8 +887,8 @@ struct nvn_gpu_vk {
     uint64_t report_corr_dev;    // 自校修正附带的不确定度（探针窗口半宽）
     uint32_t gt_bits;            // 逐帧 GPU 时间（gpu_time_open）：图形队列时间戳有效位；0 = 不打时间戳，完成回调报 NVN_GPU_TIME_NONE
     float gt_period;             // 每个计数多少纳秒（limits.timestampPeriod）
-    uint64_t gt_prev_end;        // [worker] 上一段的 GPU 结束计数（gt_have_prev = 1 时有效）：本段与它重叠的部分不算，见 gpu_time_take
-    int gt_have_prev;
+    struct nvk_gt_clock gt_clock;   // [worker] 游戏段独占账与连续设备钟
+    int gt_device;
     uint64_t adpf_prev_epoch, adpf_prev_end;  // [worker] ADPF 另计呈现段，按会话扣除重叠
     int adpf_have_prev;
     uint64_t gt_bad;             // [worker] 时间戳不可用或时长不可能、没报时长的段数
@@ -937,6 +942,8 @@ struct nvn_gpu_vk {
     VkPipelineLayout dirty_copy_layout;
     VkPipeline dirty_copy_pipe;
     int dirty_on, dirty_subgroup, dirty_copy_attempted;
+    uint32_t subgroup_size, subgroup_ops;
+    int subgroup64;
     uint32_t subgroup_stages;   // VkPhysicalDeviceSubgroupProperties.supportedStages（1.0 设备为 0）：不含的阶段，模块里的子组运算按单 lane 改写（nvn_vk_subgroup_stage.h）
     int land_readback;
     int vbuf_batch;                 // 会话内固定；debug.s2a.nvk_replay_cpu_cuts 缺省开启
@@ -1141,6 +1148,7 @@ static struct nvn_gpu_pipe_s *g_cpipe_ht[CPIPE_BUCKETS];
 // 局中补写（#868，「收尾时写」之外的第二个时机）：被系统杀掉 / 崩掉的局走不到收尾，驱动编出来的结果就白丢了——所以建管线累计够多、隔得够久时，
 // 在局中取一份驱动缓存交给后台线程落盘，每次落盘仍是整份原子替换（见下面 plc_save_midrun）。不是逐帧写盘：缺省最多 30 秒一次，数据没变不写。
 static VkPipelineCache g_plc;                // VK_NULL_HANDLE = 没有（开关关了 / 驱动建不出）：建管线时照传，空句柄就是不带缓存
+#define NVK_SG64_CACHE_VERSION "sg32-v1"
 static char g_plc_dir[480];                  // 落盘目录副本；空 = 不落盘（只在本局内复用，收尾不写）
 static uint8_t g_plc_uuid[VK_UUID_SIZE];     // 设备 + 驱动的管线缓存标识（文件名里带它，换驱动不互读）
 static size_t g_plc_loaded;                  // 开会话时读到并交给驱动的字节数（0 = 没读到）
@@ -1334,12 +1342,17 @@ static struct nvn_gpu_tex_s *bind_tex_of(const nvn_gpu_binding *b) {
 // 表有上限（多出来的照旧销毁），会话收尾全部销毁。诊断开关 nvk_seg_reuse=0 关掉（同一局里对照用），缺省开。
 // 段内描述符组备忘表（desc_memo，DESC_MEMO_N 项）也进同一套回收：段完成时整块留下，下一段取出清零再用，省掉每段一次大块 calloc / free。
 enum { SEGPOOL_CMD_N = 32, SEGPOOL_DESC_N = 64, SEGPOOL_MEMO_N = 8 };
-enum { CMD_POOL_RELEASE_USES = 32, CMD_POOL_RELEASE_DRAWS = 512 };
+// 普通重置让驱动留住池里录制过的内存块，下一段直接用；带 RELEASE_RESOURCES 的重置全部还给内核，下一段再一块块要回来（ioctl + mmap）。
+//   一直留着：32 个池各留各的历史最大段，映射数几分钟涨到内核上限（ENOMEM）。段一大就放：每段都大的场景每帧放一遍再要一遍，
+//   真机取样一款 3D 游戏站着不动，录制线程 39% 的时间在重置里放、40% 在录绑定时要。
+//   所以按总量管：空闲表里各池留着的录制量（上次释放以来最大一段的绘制笔数）加起来不超过 CMD_POOL_KEEP_DRAWS 就留，超了这个池才放；
+//   绘制以外的命令没计入，另由每 32 次一放兜底。
+enum { CMD_POOL_RELEASE_USES = 32, CMD_POOL_KEEP_DRAWS = 16384 };
 struct seg_cmd_entry {
     VkCommandPool pool;
     VkCommandBuffer cb, init_cb;
-    uint32_t uses;
-    int large;
+    uint32_t uses, kept_draws;   // kept_draws：上次释放以来最大一段的绘制笔数
+    int release;                 // 下次取用时放掉录制内存
 };
 static struct seg_cmd_entry g_seg_cmd[SEGPOOL_CMD_N];
 static VkDescriptorPool g_seg_desc[SEGPOOL_DESC_N];
@@ -1369,16 +1382,16 @@ static int seg_take_cmd(struct nvn_gpu_cmd_s *c) {
     pthread_mutex_lock(&g_seg_mu);
     if (g_seg_ncmd) { entry = g_seg_cmd[--g_seg_ncmd]; g_seg_hit_cmd++; }
     pthread_mutex_unlock(&g_seg_mu);
-    // 仍在取用线程上重置。普通 reset 可让驱动留住历史录制内存，定期及大段后释放这些块。
+    // 仍在取用线程上重置。普通 reset 让驱动留住历史录制内存，定期及空闲表总量超限时释放。
     if (entry.pool) {
         VkCommandPoolResetFlags flags = 0;
-        if (++entry.uses >= CMD_POOL_RELEASE_USES || entry.large) {
+        if (++entry.uses >= CMD_POOL_RELEASE_USES || entry.release) {
             flags = VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT;
-            entry.uses = 0;
+            entry.uses = entry.kept_draws = 0;
         }
         if (vkResetCommandPool(g.d, entry.pool, flags) == VK_SUCCESS) {
             c->pool = entry.pool; c->cb = entry.cb; c->init_cb = entry.init_cb;
-            c->cmd_pool_uses = entry.uses;
+            c->cmd_pool_uses = entry.uses; c->cmd_pool_kept_draws = entry.kept_draws;
         } else vkDestroyCommandPool(g.d, entry.pool, NULL);
     }
     __atomic_fetch_add(&g_segc[SEGC_RESET_NS], now_ns() - t0, __ATOMIC_RELAXED);
@@ -1390,9 +1403,12 @@ static void seg_give_cmd(const struct nvn_gpu_cmd_s *c) {   // 已完成或放�
     if (c->cb && seg_reuse_on()) {
         pthread_mutex_lock(&g_seg_mu);
         if (!g_seg_closed && g_seg_ncmd < SEGPOOL_CMD_N) {
+            const uint32_t mine = c->recorded_draws > c->cmd_pool_kept_draws ? c->recorded_draws : c->cmd_pool_kept_draws;
+            uint64_t kept_sum = mine;
+            for (uint32_t i = 0; i < g_seg_ncmd; i++) if (!g_seg_cmd[i].release) kept_sum += g_seg_cmd[i].kept_draws;
             g_seg_cmd[g_seg_ncmd++] = (struct seg_cmd_entry){
                 .pool = c->pool, .cb = c->cb, .init_cb = c->init_cb, .uses = c->cmd_pool_uses,
-                .large = c->recorded_draws >= CMD_POOL_RELEASE_DRAWS,
+                .kept_draws = mine, .release = kept_sum > CMD_POOL_KEEP_DRAWS,
             };
             kept = 1;
         }
@@ -2748,13 +2764,14 @@ static void report_timestamp_open(void) {
 }
 
 // 逐帧 GPU 时间（#48 P8，维护者 issuecomment-7236819314 定）：每段首尾各写一个时间戳，段完成时把它在 GPU 上的时长报给回放层
-//   （nvn_gpu_done.time_kind = DURATION，gpu_dur_ns），回放层按帧累计成 nvn_be_gpu_ms，前端的档位梯子 / 帧步 / 长帧行用它。
-//   只报时长、不报主机时刻，所以不要校准扩展：图形队列的 timestampValidBits 非 0、timestampPeriod 有效就开。
+//   图形队列的 timestampValidBits 非 0、timestampPeriod 有效就能报独占时长，档位梯子 / 帧步 / 长帧行均按 gpu_dur_ns 累计。
+//   校准报告可用且 nvk_gpu_time_device 打开时另报 DEVICE 段边界供回放扣缝，否则只给 DURATION，保留无校准时的 CPU 回落。
 //   不支持时间戳时一段也不打，完成回调恒报 NONE，回放层每帧都是「没有读数」（-1），梯子按没有读数不降不升。
 //   开关 nvk_gpu_time（缺省 1；0 = 不打时间戳，同不支持，只给对照和驱动出问题时退回）
 static void gpu_time_open(void) {
     const struct s2a_vk_device *d = g.dev;
-    g.gt_bits = 0; g.gt_period = 0; g.gt_prev_end = 0; g.gt_have_prev = 0; g.gt_bad = 0;
+    g.gt_bits = 0; g.gt_period = 0; g.gt_clock = (struct nvk_gt_clock){0}; g.gt_bad = 0;
+    g.gt_device = nvk_gt_device_enabled(g.report_calibrate != NULL, nvn_plat_flag("nvk_gpu_time_device", 1));
     g.adpf_prev_epoch = g.adpf_prev_end = 0; g.adpf_have_prev = 0;
     const float period = d->properties.limits.timestampPeriod;
     uint32_t n = 0, bits = 0;
@@ -2776,7 +2793,7 @@ static void gpu_time_open(void) {
     }
     g.gt_bits = bits;
     g.gt_period = period;
-    snprintf(line, sizeof line, "GPU 时间：每段首尾各一个时间戳（有效位 %u、每计数 %.3f 纳秒）", bits, (double)period);
+    snprintf(line, sizeof line, "GPU 时间：每段首尾各一个时间戳（有效位 %u、每计数 %.3f 纳秒）device=%d", bits, (double)period, g.gt_device);
     nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);
 }
 
@@ -2919,8 +2936,7 @@ static void segment_done(struct vk_segment *s, int status, int code, const char 
     d.why = why;
     d.time_kind = NVN_GPU_TIME_NONE;
     if (status != NVN_GPU_DONE_FAILED && s->cmd && s->cmd->gt_ok) {   // 逐帧 GPU 时间：本段在 GPU 上的独占时长（gpu_time_take）
-        d.time_kind = NVN_GPU_TIME_DURATION;
-        d.gpu_dur_ns = s->cmd->gt_ns;
+        nvk_gt_publish(&d, s->cmd->gt);
     }
     d.occlusion = NULL;
     d.nocclusion = 0;
@@ -3232,23 +3248,10 @@ static void dirty_land_resolve(struct nvn_gpu_cmd_s *c);
 //   （同 Metal nvn_mtl.m gpu_tag_done 的独占时间：一帧切成多段时各段首尾相加会重复计）。段按提交顺序在 worker 上完成，上一段就是刚处理完的那段。
 //   拿不到就不报（这一段所在的帧没有读数）：结果不可用、开始晚于结束、或首尾跨度比提交到现在的墙钟还长（不可能，计数器或驱动出错）
 //   上屏段只供 ADPF 计时。档位梯子的游戏工作量排除上屏段，沿用自己的重叠边界（#2348 复审）。
-static uint64_t gpu_time_without_overlap(uint64_t t0, uint64_t t1, int64_t span,
-                                         uint64_t *prev_end, int *have_prev) {
-    int64_t ticks = span;
-    if (*have_prev) {
-        const int64_t overlap = s2a_ts_wrap_diff(*prev_end, t0, g.gt_bits);
-        if (overlap > 0) ticks = overlap >= span ? 0 : span - overlap;
-    }
-    if (!*have_prev || s2a_ts_wrap_diff(t1, *prev_end, g.gt_bits) > 0) {
-        *prev_end = t1;
-        *have_prev = 1;
-    }
-    return (uint64_t)((double)ticks * g.gt_period);
-}
-
 static int gpu_time_take(struct vk_segment *s, int adpf, uint64_t *adpf_ns) {
     struct nvn_gpu_cmd_s *c = s->cmd;
     VkQueryPool q = c ? (c->tsq ? c->tsq : c->gtq) : VK_NULL_HANDLE;
+    if (!q || s->internal) g.gt_clock.connected = 0;
     if (!q || !g.gt_bits || (s->internal && !adpf)) return 0;
     uint64_t r[2][2] = {{0, 0}, {0, 0}};   // [槽][值, 可用]
     const VkResult qr = vkGetQueryPoolResults(g.d, q, 0, 2, sizeof r, r, sizeof r[0], VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
@@ -3256,6 +3259,7 @@ static int gpu_time_take(struct vk_segment *s, int adpf, uint64_t *adpf_ns) {
     const int64_t span = s2a_ts_wrap_diff(t1, t0, g.gt_bits);
     const double span_ns = (double)span * g.gt_period;
     if (qr != VK_SUCCESS || !r[0][1] || !r[1][1] || span < 0 || span_ns > (double)wall + 1e6) {
+        g.gt_clock.connected = 0;
         const uint64_t n = ++g.gt_bad;
         if (!(n & (n - 1))) {   // 第 1、2、4、8… 次各打一行，带全部输入
             char line[240];
@@ -3267,7 +3271,7 @@ static int gpu_time_take(struct vk_segment *s, int adpf, uint64_t *adpf_ns) {
         return 0;
     }
     if (!s->internal) {
-        c->gt_ns = gpu_time_without_overlap(t0, t1, span, &g.gt_prev_end, &g.gt_have_prev);
+        c->gt = nvk_gt_take(&g.gt_clock, t0, t1, span, g.gt_bits, g.gt_period, g.gt_device);
         c->gt_ok = 1;
     }
     if (adpf) {
@@ -3275,7 +3279,7 @@ static int gpu_time_take(struct vk_segment *s, int adpf, uint64_t *adpf_ns) {
             g.adpf_prev_epoch = c->adpf_session;
             g.adpf_have_prev = 0;
         }
-        *adpf_ns = gpu_time_without_overlap(t0, t1, span, &g.adpf_prev_end, &g.adpf_have_prev);
+        *adpf_ns = nvk_gt_exclusive(t0, t1, span, g.gt_bits, g.gt_period, &g.adpf_prev_end, &g.adpf_have_prev);
     }
     return adpf;
 }
@@ -3470,6 +3474,7 @@ static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
             s2a_adpf_gpu_frame_end(adpf_epoch, adpf_seq, failed ? 0 : adpf_complete_ns);
     }
     if (s->internal) {   // 呈现段：没有回调、不动时间线
+        if (s->hud_slot) hud_capture_complete(s->hud_slot, failed);
         if (nvn_vk_frame_log_gpu_frame_end) nvn_vk_frame_log_gpu_frame_end();   // 本帧各段都排在上屏段之前完成：在这里结一帧
         if (s2a_adpf_legacy_gpu_frame_end) s2a_adpf_legacy_gpu_frame_end();
         pthread_mutex_lock(&g_mu);
@@ -4159,12 +4164,16 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     r_vkCmdDrawIndexedIndirectCount = (PFN_vkCmdDrawIndexedIndirectCount)g.dev->draw_indexed_indirect_count;
     g.phys = dev->physical;
     g.dirty_on = nvn_plat_flag("nvk_land_bitmap", 1) != 0;
-    g.subgroup_stages = 0;
+    g.subgroup_stages = g.subgroup_size = g.subgroup_ops = 0;
+    g.subgroup64 = 0;
     if (dev->properties.apiVersion >= VK_API_VERSION_1_1) {
         VkPhysicalDeviceSubgroupProperties sg = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
         VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sg};
         vkGetPhysicalDeviceProperties2(g.phys, &props);
         g.subgroup_stages = sg.supportedStages;
+        g.subgroup_size = sg.subgroupSize;
+        g.subgroup_ops = sg.supportedOperations;
+        g.subgroup64 = sg.subgroupSize == 64 && nvn_plat_flag("nvk_subgroup64_emul", 1);
         // 定因用（只在调试包生效，玩家包恒 0）：从本机能力里再去掉这些阶段位，在本来支持的设备上也走一遍单 lane 改写、交真驱动编，
         //   证改写出的模块驱动收、管线建得起来（例：16 = 片元）
         g.subgroup_stages &= ~(uint32_t)nvn_plat_flag("nvk_subgroup_stage_strip", 0);
@@ -4210,7 +4219,21 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
         return fail(err, NVN_GPU_E_DEVICE, "worker 线程创建失败");
     g.worker_started = 1;
     pthread_mutex_lock(&g_plc_mu);
-    plc_open(d->cache_dir);
+    // Keep the Vulkan UUID intact. Separate the rewritten modules from both
+    // old driver blobs and diagnostic runs with the translation disabled.
+    const char *cache = d->cache_dir;
+    char subgroup_cache[sizeof g_plc_dir];
+    if (g.subgroup64 && cache && cache[0]) {
+        int n = snprintf(subgroup_cache, sizeof subgroup_cache, "%s/" NVK_SG64_CACHE_VERSION, cache);
+        if (n < 0 || (size_t)n >= sizeof subgroup_cache) {
+            plc_logf(NVN_PLAT_LOG_WARN, "subgroup cache path too long");
+            cache = NULL;
+        } else {
+            plc_ensure_dir(cache);
+            cache = subgroup_cache;
+        }
+    }
+    plc_open(cache);
     pthread_mutex_unlock(&g_plc_mu);   // 缓存是加速不是前提：里面任何一步失败都落到「不带缓存」，不让 open 失败
     if (nvn_plat_flag("nvk_gpu_deswizzle", 1) && !deswizzle_open())
         nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", "【红】GPU 解排不可用，本局采用 CPU 解排");
@@ -4336,6 +4359,7 @@ static void dtx_close(void);          // backend_vulkan_draw_tex.inc
 static void depth_blit_close(void);   // backend_vulkan_depth_blit.inc
 static void cold_guard_close(void);
 static void easu_close(void);   // backend_vulkan_easu.inc
+static void hud_capture_close(void);   // backend_vulkan_hud_capture.inc
 static void xfb_scratch_release_locked(void);   // 变换反馈计数占位缓冲（xfb_* 一节）
 static void noatt_dummy_release_all(void);   // 零附件哑附件（定义在 make_pass 前）
 nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
@@ -4473,6 +4497,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     dset_close();   // 在途段都完成了：增长池整池销毁（组随池一起没了；布局只在会话收尾销毁，下面销毁完管线之后才轮到它，所以回收表不用跟着布局摘表）
     prs_close();    // 整池组回收的空闲组：连池销毁
     easu_close();
+    hud_capture_close();
     pthread_mutex_lock(&g_mu); fence_pool_drain_locked(&g); pthread_mutex_unlock(&g_mu);
     cold_guard_close();
     struct nvn_gpu_pipe_s *p = g.pipes;
@@ -6119,10 +6144,15 @@ static void sh_ht_del_locked(struct nvn_gpu_shader_s *sh) {
     for (struct nvn_gpu_shader_s **pp = &g_sh_ht[sh_ht_at(sh->content)]; *pp; pp = &(*pp)->hnext)
         if (*pp == sh) { *pp = sh->hnext; return; }
 }
+static int shader_uses_subgroup64(const nvn_gpu_shader_src *s) {
+    return g.subgroup64 && nvk_sg64_enabled(g.subgroup_size, g.subgroup64, s->precompiled,
+                                            g.subgroup_stages, vk_shader_stage(s->stage));
+}
+
 // 决定这份着色器对象的全部输入 = 装载参数的每个字段：逐字段取值进摘要（不拿整块字节，结构填充里的残留不会让同内容认不出），指针取所指的内容。
 //   nvn_gpu_shader_src / nvn_gpu_layout / nvn_gpu_layout_ent 加了字段而这里没跟着加，android/tests/shader_key_fields_test.py 会红；
 //   C209b 核「每个字段的每个字节都算数、填充不算数」。
-// 特化常量不在装载参数里，在管线描述 nvn_gpu_stage_desc.spec，管线判等（same_spec）与散列按值比。会话内不变的开关与设备能力不进键（表随会话清）。
+// 特化常量不在装载参数里，在管线描述 nvn_gpu_stage_desc.spec，管线判等（same_spec）与散列按值比。表随会话清，子组改写的版本标记与落盘缓存目录保持一致。
 static void key_str(s2a_sha256 *h, const char *t) { s2a_sha256_update(h, t, strlen(t) + 1); }
 static void shader_content_key(const nvn_gpu_shader_src *s, const uint8_t blob_sha[32], uint8_t out[32]) {
     s2a_sha256 h;
@@ -6130,6 +6160,8 @@ static void shader_content_key(const nvn_gpu_shader_src *s, const uint8_t blob_s
     s2a_sha256_update(&h, blob_sha, 32);   // s->blob 的 s->bytes 字节
     const uint64_t head[5] = {(uint64_t)s->stage, (uint64_t)s->kind, (uint64_t)s->bytes, s->precompiled, s->layout != NULL};
     s2a_sha256_update(&h, head, sizeof head);
+    if (shader_uses_subgroup64(s))
+        key_str(&h, NVK_SG64_CACHE_VERSION);
     s2a_sha256_update(&h, s->key, sizeof s->key);
     key_str(&h, s->entry && s->entry[0] ? s->entry : "main");
     const nvn_gpu_layout *l = s->layout;
@@ -6377,7 +6409,6 @@ static nvn_gpu_rc spv_compliance_check(const nvn_gpu_shader_src *s, nvn_gpu_err 
 
 #include "nvn_vk_array_query.h"
 #include "nvn_vk_cs_exit_barrier.h"   // 计算着色器：barrier 前的提前 return 改成「标记退出、只走 barrier」（非一致控制流里的 barrier，有的驱动整卡重置）
-#include "nvn_vk_subgroup_stage.h"
 #include "nvn_vk_hmma_gather.h"
 #include "nvn_vk_sg_inline.h"
 // 数组采样层坐标改写（nvn_vk_array_query.h）的缺省值按设备定：规范要求驱动自己把层号夹到视图的层范围，合规驱动上这段改写结果不变、
@@ -6387,10 +6418,11 @@ static int array_query_default(void) {
     return g.dev->properties.vendorID == 0x19E5u && !strncmp(g.dev->driver_name, "Maleoon", 7);
 }
 // 计算着色器 SPIR-V 留副本作崩溃附件（Mali 族：天玑 9300 / Mali-G720、驱动 r44p1 在 vkCreateComputePipelines 里读空指针，
-//   每次是不同的计算着色器、我们手上没有 Mali 机）：致命时随会话日志进玩家诊断包，离机 spirv-val / 对照可疑写法。
-//   副本占内存，缺省只在 ARM Mali（vendorID 0x13B5）上留；调试开关 nvk_fatal_spv=1 / 0 强开 / 强关。
+//   每次是不同的计算着色器、我们手上没有 Mali 机；Adreno 750 驱动 fbaa41a131 在 libllvm-qgl.so+0xde2850 读空指针，
+//   D-7AHC / D-BYF9 每局都是同一个计算着色器，手上也没有这代机）：致命时随会话日志进玩家诊断包，离机 spirv-val / 对照可疑写法。
+//   副本占内存（每个计算着色器几 KB 到几十 KB），缺省只在 ARM Mali（vendorID 0x13B5）和高通 Adreno（0x5143）上留；调试开关 nvk_fatal_spv=1 / 0 强开 / 强关。
 static int fatal_spv_keep(void) {
-    return nvn_plat_flag("nvk_fatal_spv", g.dev->properties.vendorID == 0x13B5u);
+    return nvn_plat_flag("nvk_fatal_spv", g.dev->properties.vendorID == 0x13B5u || g.dev->properties.vendorID == 0x5143u);
 }
 static void shader_write_bounds(struct nvn_gpu_shader_s *sh, const VkShaderModuleCreateInfo *ci) {
     if (!sh->nent) return;
@@ -6615,6 +6647,38 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
                     char line[200]; snprintf(line, sizeof line, "【红】阶段 %u 的模块用了本机不支持的子组运算、改写不了（supported=0x%x）：原样交驱动",
                                              (unsigned)s->stage, (unsigned)g.subgroup_stages);
                     nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", line);
+                }
+            }
+        }
+        // Only the portable library assumes a 32-lane host. Device-profile
+        // shaders (including disk hits) already translate for the physical size.
+        if (shader_uses_subgroup64(s)) {
+            uint32_t *code = NULL, words = 0;
+            int r = ci.codeSize / 4 > UINT32_MAX ? -1 :
+                nvn_vk_subgroup64(ci.pCode, (uint32_t)(ci.codeSize / 4), g.subgroup_ops, &code, &words);
+            if (r == -2) {
+                free(array_code);
+                destroy_shader_objects(g.d, sh);
+                return fail(err, NVN_GPU_E_OOM, "32-lane subgroup lowering: out of memory (stage %d)", s->stage);
+            }
+            if (r < 0) {   // 认不得的形状：原样交驱动（同没有这段改写时），只报红；不因为改不了就把这支着色器的绘制整个跳过
+                static unsigned unsupported;
+                if (__atomic_fetch_add(&unsupported, 1, __ATOMIC_RELAXED) < 12) {
+                    char line[160];
+                    snprintf(line, sizeof line, "【红】subgroup64 stage=%u 改不了（子组能力 %#x），原样交驱动：高半组的投票 / 选主可能漏", (unsigned)s->stage, g.subgroup_ops);
+                    nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", line);
+                }
+            }
+            if (r > 0) {
+                free(array_code);
+                array_code = code;
+                ci.pCode = code;
+                ci.codeSize = (size_t)words * 4;
+                static unsigned logged;
+                if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 12) {
+                    char line[128];
+                    snprintf(line, sizeof line, "subgroup64 stage=%u words=%u", (unsigned)s->stage, words);
+                    nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);
                 }
             }
         }
@@ -14552,7 +14616,12 @@ void nvn_gpu_vk_test_device_lost(int on) {
     pthread_mutex_unlock(&g_mu);
 }
 
+static uint8_t hud_capture_record(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surface_s *s,
+                                  struct nvn_gpu_tex_s *st, const nvn_gpu_present_desc *d,
+                                  const VkFormatProperties *fp, int keep_src_transfer_src);
+static void hud_capture_abort(uint8_t slot_1based);
 #include "backend_vulkan_wsi.inc"
+#include "backend_vulkan_hud_capture.inc"
 
 #ifdef S2A_NVK_BACKEND_HOST_TEST
 // ---- 宿主单测入口（只有宿主测试的 cc 命令行定义 S2A_NVK_BACKEND_HOST_TEST；正式构建里这段不存在）----

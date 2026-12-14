@@ -27,6 +27,7 @@ build() {   # build <输出> <源文件…>（改坏项那两份把 backend_vulk
 }
 build "$out/test" "${src[@]}"
 export VK_ICD_FILENAMES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+. "$repo/android/tests/vk/profile_env.sh"
 # 同 feedback-core：同步校验 + 着色器访问启发式一起开，只加载 validation 层不够
 unset VK_LAYER_ENABLES
 export VK_LAYER_VALIDATE_SYNC=1

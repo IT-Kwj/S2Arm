@@ -127,9 +127,42 @@ class DirectTargetOptional(JobCase):
         with patch.object(self.c, "diagnostic") as diag:   # 两个大版本都缺：按目录名排序列出
             ipa.base_pipelines_note(self.c, root, tg, 0, "paired", win=False)
             diag.assert_called_once_with("这次随包管线只出了一部分（iOS 26: 5 / 9 · iOS 27: 2 / 23），没编成的画面第一次遇到要手机现编", code="base_pipelines_partial", severity="warning")
+        # 计划就是 0 对（12-13 一款 Windows / Linux 都 0 对，原先说成「Metal 开发工具版本不支持」）：什么都没失败，不说；真没编成的大版本照说
+        for v in ("ios27", "ios26"): (d / f"pipelines.{v}/pabc.mtl4archive").unlink()
+        cnt.write_text("pipelines.ios27\t0\t0\npipelines.ios26\t0\t0\n")
+        for win in (True, False):
+            with patch.object(self.c, "diagnostic") as diag:
+                self.assertIsNone(ipa.base_pipelines_note(self.c, root, tg, 0, "paired", win=win)); diag.assert_not_called()
+        cnt.write_text("pipelines.ios27\t0\t7\npipelines.ios26\t0\t0\n")
+        with patch.object(self.c, "diagnostic") as diag:
+            ipa.base_pipelines_note(self.c, root, tg, 0, "paired", win=True)
+            diag.assert_called_once_with("这次没带上 iOS 27 的随包管线：这台电脑的 Metal 开发工具版本不支持", code="base_pipelines_missing", severity="warning")
+        for v in ("ios27", "ios26"): (d / f"pipelines.{v}/pabc.mtl4archive").write_bytes(b"x")
         cnt.write_text("pipelines.ios27\t23\t23\npipelines.ios26\t坏\n")
         with patch.object(self.c, "diagnostic") as diag:   # 出全的、读不出的：不说
             ipa.base_pipelines_note(self.c, root, tg, 0, "paired", win=False); diag.assert_not_called()
+
+class OfflineShadersEmpty(unittest.TestCase):
+    """D-82RV：Vulkan / OpenGL 款离线表只有表头 → 完成页两句（没预编、会边玩边编）；有一支、或有 keys.tsv → 不提"""
+
+    def notes(self, **files):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as t:
+            for n, body in files.items():
+                p = Path(t) / n.replace("__", "/").replace("_tsv", ".tsv"); p.parent.mkdir(parents=True, exist_ok=True); p.write_text(body, encoding="utf-8")
+            return ipa.no_pipelines_notes(t)
+
+    def test_header_only(self):
+        for n in ("vk__vk_shaders_tsv", "gl__gl_shaders_tsv"):
+            got = self.notes(**{n: "# s2arm-lib 2\n"})
+            self.assertEqual(len(got), 2, n); self.assertIn("没能在出包时预编", got[0]); self.assertIn("边玩边编", got[1])
+
+    def test_has_shaders(self):
+        self.assertEqual(self.notes(vk__vk_shaders_tsv="# s2arm-lib 2\n0011223344556677\tvertex\n"), [])
+        self.assertEqual(self.notes(vk__vk_shaders_tsv="# s2arm-lib 2\n", keys_tsv="0011223344556677\n"), [])
+        self.assertEqual(self.notes(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,6 +24,12 @@ ck "① 卡住 → rc=${r1}、打【红】、子进程不留" '[ $r1 = 124 ] && 
 python3 "$H/tools/nostall.py" 2 -- sh -c 'exit 7'; r3=$?; ck "③ 退出码透传 rc=${r3}" '[ $r3 = 7 ]'
 python3 "$H/tools/nostall.py" 2 -- sh -c 'kill -TERM $$'; r4=$?; ck "④ 被 TERM 杀 rc=${r4}（143）" '[ $r4 = 143 ]'
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; mkdir "$T/out"; : > "$T/log"
+# ⑬ 12-13 stage_direct_test 在 main 上时红时绿：全机进程里有一个名字截在中文字中间（不是合法 UTF-8），看门狗读进程表时自己崩（退 1），命令本来是好的。
+#   期望：命令跑完、退出码原样是 7、没有 Traceback。Linux 用真进程（内核把名字截到 15 字节：a + 5 个中文字共 16 字节，正好断在字里）；Mac 用假 ps 在真输出后面补一行半个字
+if [ -f /proc/self/stat ]; then cp "$(command -v sleep)" "$T/a看门狗读进"; "$T/a看门狗读进" 20 & z=$!; P13=$PATH; n13=$(LC_ALL=C grep -c $'^.*(a看门狗读.*)' /proc/$z/stat)
+else mkdir "$T/ps"; printf '#!/bin/sh\n/bin/ps "$@"; printf "99999999 1 0:00.00 (a\\346\\n"\n' > "$T/ps/ps"; chmod +x "$T/ps/ps"; P13=$T/ps:$PATH; z=; n13=$(PATH=$P13 ps -A -o pid= | LC_ALL=C grep -c '(a'); fi
+o=$(PATH=$P13 python3 "$H/tools/nostall.py" 20 -- sh -c 'sleep 2; exit 7' 2>&1); r13=$?; [ -z "$z" ] || kill "$z"
+ck "⑬ 别的进程名不是合法 UTF-8（造出 ${n13} 个）→ 命令照常跑完 rc=${r13}（7）、看门狗不崩" '[ $r13 = 7 ] && [ "$n13" = 1 ] && ! grep -q Traceback <<< "$o"'
 # ⑧ 真进程：命令睡 120 秒，看门狗不停它就睡满退 0 → 红；不核停了几秒（停树 + 抓栈的耗时随负载变，与要证的「没人写就判挂死」无关）
 o=$(python3 "$H/tools/nostall.py" --watch "$T/out" 2 -- sh -c "sleep 120" 2>&1 >> "$T/log"); r8=$?
 ck "⑧ 反证（真进程）：盯着目录和日志但没人写、无编译器 → rc=${r8}（124）、打【红】" '[ $r8 = 124 ] && grep -q "【红】无进展看门狗" <<< "$o"'

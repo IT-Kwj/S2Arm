@@ -67,7 +67,7 @@ namespace S2A.Services
             if (!restoring && child.Obj != 0 && _objs.TryGetValue(child, out Obj old) && !old.Closed && old.Creator >= 0 && old.Creator != seq)
             {
                 int late = old.LateCloses + 1; old.Closed = true; if (Collecting) Collect(child);
-                if (!_objs.ContainsKey(child)) O(child).LateCloses = late;
+                O(child).LateCloses = late;   // 旧对象建过还活着的句柄、这次收不掉时也要记：不记的话迟到的那条关闭会算到新对象头上，把还开着的新对象的建立收走，恢复重放时找不到它（D-YFE6）
             }
             // 旧快照里同一个号有两条建立：先建的那个在存档前早关了（号是唯一的），是旧版漏收的，不再带
             if (restoring && child.Obj != 0 && _objs.TryGetValue(child, out Obj dup) && dup.Creator >= 0 && dup.Creator != seq && _ents.TryGetValue(dup.Creator, out Ent de))

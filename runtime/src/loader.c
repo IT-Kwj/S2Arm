@@ -429,7 +429,8 @@ static void register_gates_text(module_t *m, struct loader_text *text) {
         char tail; int used = 0;
         if (sscanf(line, "%lx %15s %d %lx %n%c", &ret, kind, &arg, &orig, &used, &tail) != 4)
             die("%s: 门表行格式错误", text->what);
-        if (!s2a_in_patch(m, (uint64_t)m->base + ret) || orig >= m->text_end || (ret & 3) || (orig & 3))   // 返回点在任一补丁岛里
+        // 返回点在任一补丁岛里；原址在只读段之前：代码段尾到只读段之间的填充也算代码，社区补丁往这里写新函数，里面的读计时器 / svc 改写器照常走门（rewriter.c 的 w 行尾巴）
+        if (!s2a_in_patch(m, (uint64_t)m->base + ret) || orig >= (m->ro_off > m->text_end ? m->ro_off : m->text_end) || (ret & 3) || (orig & 3))
             die("%s: 门返回点或原址越界", text->what);
 #endif
         if (count == 4) {
@@ -1392,6 +1393,7 @@ void load_modules_from_source(const struct s2a_loader_source *source, const char
     }
     if (cpatch_rc != ENOENT) source->release(source->context, &cpatch);
     free(fixups);
+    g_nboot = g_nmod;   // 金手指「main」区换算（s2a_main_region_va）按起局模块走；安卓包的程序模块全装、不剔 GPU 驱动，g_boot_cut 保持缺省（#3163：漏了这行，金手指读写全落空）
     finish_modules();
 }
 #endif

@@ -493,6 +493,7 @@ static const char *sigframe_record_name(unsigned magic) {
     default: return "未知";
     }
 }
+_Static_assert(S2A_RUNTIME_STOP == -108, "同步 runtime/src/native.h 的 S2A_GUEST_ADMIT_STOPPING");
 int s2a_android_runtime_enter_guest_thread(void) {
     if (s2a_capacity_child) s2a_capacity_child();   // 先把继承来的窄亲和掩码放宽，再做下面的准入
     uint64_t session = s2a_android_runtime_session();

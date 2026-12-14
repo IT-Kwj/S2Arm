@@ -15,21 +15,44 @@
 #   bash android/tests/vk/run.sh --pipe-call-lifetime  # 在途管线调用阻止 close 拆资源，并允许超时后重试
 #   bash android/tests/vk/run.sh --feedback-core    # 附件反馈快照、VVL 与同包负控（独立夹具，见 standalone/）
 #   bash android/tests/vk/run.sh --<名>            # android/tests/vk/standalone/<名>.sh 里的任一独立夹具
+#   bash android/tests/vk/run.sh --list            # 只列默认档要跑的部分（独立夹具名，主套件记 main），不跑
 # 环境：
 #   S2A_LAVAPIPE_ICD   指定 lavapipe ICD json（默认找 ~/.local / /usr/share/vulkan/icd.d）
 #   S2A_VK_LAYER_DIR   指定 validation 层目录（默认找 ~/.local / /usr/share/vulkan/explicit_layer.d）
+#   S2A_VK_PART        默认档只跑一部分（模拟机型档分片用，见 sim_tiers.sh）：main = 除独立夹具外的全部；
+#                      fixtures:<k>/<n> = 独立夹具里序号 % n == k 的那些。main 与 n 份 fixtures 合起来恰好是整个默认档。不设 = 全跑
 # 没装 lavapipe / validation 时不静默跳过（#784）：macOS 一律、Linux 宿主缺原生工具时进共享离线容器（tests/vulkan/），
 # 容器也没准备好才退出码 2（红）。
 # 默认档先在宿主跑真编译器链（android/tests/gs_compiler_chain_test.py → build/696-real-compiler）再跑后端用例。链要 dotnet
 # （.NET 10 SDK，在 PATH 上）、固定的 NDK 29.0.14206865（设 ANDROID_NDK_HOME，或放在 $ANDROID_HOME/ndk/、~/Android/Sdk/ndk/ 下）、
 # 首次联网还原 NuGet，所以只能在宿主上出（macOS 每次重出，Linux 缺 program.json 才出）；离线容器里跑不了。
 set -euo pipefail
+vk_fixture_na=0      # 本模拟档不适用而没跑的独立夹具数（夹具头写明原因）
 vk_fixture_reds=()   # 默认档独立夹具里红了的（见下面的夹具循环）
 
 repo=$(cd "$(dirname "$0")/../../.." && pwd)
 mode=${1:-}
 # 独立夹具：android/tests/vk/standalone/<模式名>.sh（模式名不带前导 --），单独 `--<模式名>` 只跑它，默认档逐个跑。
 #   新夹具只加一个文件，不改本脚本：原先每支 PR 都往下面的模式名单和分派段里加一行，同一天十几支在这几行上互相冲突。
+vk_part=${S2A_VK_PART:-}
+if [ -n "$vk_part" ] && [ "$vk_part" != main ] && ! { [[ "$vk_part" =~ ^fixtures:([0-9]+)/([1-9][0-9]*)$ ]] && [ "${BASH_REMATCH[1]}" -lt "${BASH_REMATCH[2]}" ]; }; then
+    echo "S2A_VK_PART 要写成 main 或 fixtures:<k>/<n>（0 <= k < n）：${vk_part}" >&2; exit 64
+fi
+vk_fixtures=()   # 本次默认档要跑的独立夹具（文件路径）
+if [ "$vk_part" != main ]; then
+    i=0
+    for f in "$repo"/android/tests/vk/standalone/*.sh; do
+        if [ -z "$vk_part" ] || [ $((i % ${vk_part#*/})) -eq "$(p=${vk_part#*:}; echo "${p%/*}")" ]; then vk_fixtures+=("$f"); fi
+        i=$((i + 1))
+    done
+fi
+part_main() { case "$vk_part" in fixtures:*) return 1 ;; esac; }   # 本次默认档含主套件
+part_has() { case " ${vk_fixtures[*]-} " in *"/standalone/$1.sh "*) return 0 ;; esac; return 1; }   # 本次默认档含这个独立夹具
+if [ "$mode" = --list ]; then
+    if part_main; then echo main; fi
+    for f in ${vk_fixtures[@]+"${vk_fixtures[@]}"}; do basename "$f" .sh; done
+    exit 0
+fi
 standalone_mode() { [ -n "$mode" ] && [ -f "$repo/android/tests/vk/standalone/${mode#--}.sh" ]; }
 # 窄 shim 的 wrap 直通用例（#1091 复审）：不设驱动时 5 个入口必须逐条落 __real_*。
 # 只依赖编译器与仓内 Vulkan 头，不需要 lavapipe / validation，放在容器分流之前无条件跑。
@@ -59,7 +82,7 @@ fi
 #   且三样产物（两份 json + 编译器 CLI）都在才复用，缺一样照样重出。
 # 链本身的断言在 android/test.sh 的门禁里照跑，这里只要它的产物。
 tbuf_cli=$repo/graphics/tools/direct/compiler/cli/bin/Release/net10.0/S2A.DirectCompiler.Cli.dll
-if { [ "$mode" = "--tbuf-compiler-core" ] || [ -z "$mode" ]; } && [ -z "${S2A_VULKAN_IMAGE_ID:-}" ] &&
+if { [ "$mode" = "--tbuf-compiler-core" ] || { [ -z "$mode" ] && part_main; }; } && [ -z "${S2A_VULKAN_IMAGE_ID:-}" ] &&
    { [ "${S2A_TBUF_REUSE:-0}" != 1 ] || [ ! -f "$repo/build/tbuf-real-red/production.json" ] ||
      [ ! -f "$repo/build/tbuf-real-red/profile.json" ] || [ ! -f "$tbuf_cli" ]; }; then
     python3 "$repo/android/tests/tbuf_compiler_chain_test.py"
@@ -119,29 +142,40 @@ fi
 if [ "$mode" = "--compute-read-core" ] && [ "$(uname -s)" = Linux ]; then
     exec bash "$repo/android/tests/vk/run_compute_read.sh"
 fi
+# 下面三份夹具料与 TBUF 料同一规则：只有模拟机型档（S2A_TBUF_REUSE=1，同一检出连跑 16 遍，料与档无关）复用本检出里完整出过的那份，其余每次重出
+prep_reuse() { [ "${S2A_TBUF_REUSE:-0}" = 1 ] && [ -f "$1.done" ]; }
 # 存储缓冲窗口读回夹具（standalone/libpack-ssbo-window.sh）的料：翻译器出库的合成顶点段，要 dotnet，只能在宿主出（容器里没有）。
 #   默认档与 --libpack-ssbo-window 都先出；已在容器里（S2A_VULKAN_IMAGE_ID）就用宿主出好的那份。
 prep_ssbo_window_stages() {
     if [ -n "${S2A_VULKAN_IMAGE_ID:-}" ]; then return 0; fi
     if [ -n "$mode" ] && [ "$mode" != "--libpack-ssbo-window" ]; then return 0; fi
-    rm -rf "$repo/build/libpack-ssbo-window/stages"
+    if [ -z "$mode" ] && ! part_has libpack-ssbo-window; then return 0; fi
+    if prep_reuse "$repo/build/libpack-ssbo-window/stages"; then return 0; fi
+    rm -rf "$repo/build/libpack-ssbo-window/stages" "$repo/build/libpack-ssbo-window/stages.done"
     S2A_DSH_VK_EMIT_DIR="$repo/build/libpack-ssbo-window/stages" bash "$repo/graphics/tools/direct/tests/t_dsh_vk.sh"
+    : > "$repo/build/libpack-ssbo-window/stages.done"
 }
 # 高级混合夹具（standalone/adv-blend.sh）的料：真编译器出的片元 SPIR-V（DirectCompiler.Tests --emit-adv）+ 独立参照算的期望，要 dotnet，只能在宿主出
 prep_adv_blend() {
     if [ -n "${S2A_VULKAN_IMAGE_ID:-}" ]; then return 0; fi
     if [ -n "$mode" ] && [ "$mode" != "--adv-blend" ]; then return 0; fi
-    rm -rf "$repo/build/adv-blend"
+    if [ -z "$mode" ] && ! part_has adv-blend; then return 0; fi
+    if prep_reuse "$repo/build/adv-blend"; then return 0; fi
+    rm -rf "$repo/build/adv-blend" "$repo/build/adv-blend.done"
     (cd "$repo/graphics/tools/direct/tests/compiler" && dotnet run -c Release -- --emit-adv "$repo/build/adv-blend")
     python3 "$repo/android/tests/vk/adv_blend_want.py" "$repo/build/adv-blend"
+    : > "$repo/build/adv-blend.done"
 }
 # HMMA 读取合并夹具（standalone/hmma-gather.sh）的料：真编译器出的计算 SPIR-V（DirectCompiler.Tests --emit-hmma），里面是翻译器自己生成的
 #   dmsh_hmma16816_f16；改写只认这个辅助函数的规范化指纹，不能拿手写 GLSL 仿造。要 dotnet，只能在宿主出
 prep_hmma() {
     if [ -n "${S2A_VULKAN_IMAGE_ID:-}" ]; then return 0; fi
     if [ -n "$mode" ] && [ "$mode" != "--hmma-gather" ]; then return 0; fi
-    rm -rf "$repo/build/hmma"
+    if [ -z "$mode" ] && ! part_has hmma-gather; then return 0; fi
+    if prep_reuse "$repo/build/hmma"; then return 0; fi
+    rm -rf "$repo/build/hmma" "$repo/build/hmma.done"
     (cd "$repo/graphics/tools/direct/tests/compiler" && dotnet run -c Release -- --emit-hmma "$repo/build/hmma")
+    : > "$repo/build/hmma.done"
 }
 if [ "$(uname -s)" = Darwin ]; then
     export S2A_VULKAN_CACHE="$repo/build/vulkan-cache"
@@ -167,7 +201,7 @@ if [ "${S2A_VK_CC_REUSE:-1}" = 1 ] && [ -z "${S2A_VK_REAL_CC:-}" ] && [ -n "$vk_
     S2A_VK_REAL_CC=$vk_cc; S2A_VK_OBJDIR="$vk_obj_root/$$"
     export S2A_VK_REAL_CC S2A_VK_OBJDIR PATH="$repo/android/tests/vk/ccshim:$PATH"
 fi
-if [ -z "$mode" ] && [ ! -f "$repo/build/696-real-compiler/compiled/program.json" ]; then
+if [ -z "$mode" ] && part_main && [ ! -f "$repo/build/696-real-compiler/compiled/program.json" ]; then
     if [ -n "$in_container" ]; then
         echo "【红】缺 build/696-real-compiler/compiled/program.json：真编译器链要 dotnet、NDK 29、首次联网还原 NuGet，离线容器里跑不了。" >&2
         echo "     先在宿主上出链：python3 android/tests/gs_compiler_chain_test.py；或直接运行 bash android/tests/vk/run.sh（宿主出链、再进容器）。" >&2
@@ -238,7 +272,7 @@ if [ -z "$glslc" ] && [ "$need_glslc" = 1 ]; then
 fi
 
 
-if [ "$mode" = "--compute-workgroup" ] || [ -z "$mode" ]; then
+if [ "$mode" = "--compute-workgroup" ] || { [ -z "$mode" ] && part_main; }; then
     S2A_LAVAPIPE_ICD="$icd" S2A_VK_LAYER_DIR="$layer" GLSLC="$glslc" bash "$repo/android/tests/vk/workgroup.sh"
     [ -z "$mode" ] || exit 0
 fi
@@ -294,10 +328,21 @@ fi
 if [ -z "$mode" ]; then
     # 独立夹具彼此无关：一个红了记下、接着跑后面的，最后按红集合判（原先 set -e 下第一个红就整步退出，后面的夹具不跑，
     #   一处已有的红会把同一棵树上别的红藏住；绿的结论不受影响——中途退出必定是非 0）
-    for f in "$repo"/android/tests/vk/standalone/*.sh; do
+    for f in ${vk_fixtures[@]+"${vk_fixtures[@]}"}; do
+        t0=$SECONDS
+        # 夹具头上写了「# 模拟档不适用 <档>：<原因>」的，那一档不跑、报出来并单独计数；只认 sim_tiers.sh 传进来的档名，平时全跑
+        if [ -n "${S2A_SIM_TIER:-}" ] && why=$(grep -m1 "^# 模拟档不适用 ${S2A_SIM_TIER}：" "$f"); then
+            echo "夹具不适用：${f##*/}｜${why#\# 模拟档不适用 }"; vk_fixture_na=$((vk_fixture_na + 1)); continue
+        fi
         set +e; bash "$f" | neg_relabel; r=${PIPESTATUS[0]}; set -e
+        echo "夹具用时 $((SECONDS - t0))s：${f##*/}"
         [ "$r" = 0 ] || { vk_fixture_reds+=("${f##*/} rc=$r"); echo "【红】独立夹具 ${f##*/} rc=${r}（接着跑后面的夹具，最后汇总）" >&2; }
     done
+fi
+if [ -z "$mode" ] && ! part_main; then   # 只跑独立夹具的那几份到此为止，主套件由 S2A_VK_PART=main 那份跑
+    echo "独立夹具 ${vk_part#*:}：跑了 $((${#vk_fixtures[@]} - vk_fixture_na)) 个，红 ${#vk_fixture_reds[@]} 个$([ "$vk_fixture_na" = 0 ] || echo "，不适用 ${vk_fixture_na} 个")"
+    if [ ${#vk_fixture_reds[@]} -gt 0 ]; then echo "【红】独立夹具红 ${#vk_fixture_reds[@]} 个：${vk_fixture_reds[*]}" >&2; exit 1; fi
+    exit 0
 fi
 if [[ "$mode" == --pool-table* ]]; then
     exec bash "$repo/android/tests/vk/pool_table.sh" "${mode#--pool-table}"
@@ -789,11 +834,7 @@ fi
 # 机型能力模拟（可选）：S2A_VK_PROFILE_LAYER_DIR 指 VK_LAYER_KHRONOS_profiles 所在目录时，把它排在 validation
 # 之下（离驱动更近），让 lavapipe 按 VK_KHRONOS_PROFILES_* 指定的机型能力档上报；validation 看到的是模拟后的能力。
 # 成套的模拟机型档（无 BC / 无 D24 / 无顶点存储 / 无裁剪距离 / 无双源混合 / 无校准时间戳 / 负对照）见 sim_tiers.sh（#429）。
-# 设了 VK_LAYER_PATH 时加载器不认 VK_ADD_LAYER_PATH / VK_LOADER_LAYERS_ENABLE，只能在这里拼。
-if [ -n "${S2A_VK_PROFILE_LAYER_DIR:-}" ]; then
-    export VK_LAYER_PATH=${VK_LAYER_PATH:+$VK_LAYER_PATH:}$S2A_VK_PROFILE_LAYER_DIR
-    export VK_INSTANCE_LAYERS=${VK_INSTANCE_LAYERS:+$VK_INSTANCE_LAYERS:}VK_LAYER_KHRONOS_profiles
-fi
+. "$repo/android/tests/vk/profile_env.sh"
 
 # 真实探测：独立进程执行控制、GS 单独和两个 GS+遮挡臂；只有四臂全 ok
 # 才生成供生产 gs_path 读取的结果。此判定是生产 verdict 的严格子集。

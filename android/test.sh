@@ -86,6 +86,8 @@ s2a_gate_step "$out/capacity-policy-test"
 s2a_gate_step bash "$android_dir/tests/cf_dictionary_test.sh"
 # 模拟机型档（tests/vk/sim_tiers.sh）每次运行的独立检出：两份并行互不覆盖产物（不要 Vulkan）
 s2a_gate_step bash "$android_dir/tests/vk/sim_tree_test.sh"
+# 模拟机型档各片合起来恰好是「基线 + 全部档」×「主套件 + 全部独立夹具」（不要 Vulkan）
+s2a_gate_step bash "$android_dir/tests/vk/sim_shard_test.sh"
 # Linux 专项验证真实亲和、继承及音频路径；macOS 由 Linux 门禁执行。
 if [ "$(uname -s)" = Linux ]; then
     s2a_gate_step bash "$android_dir/tests/capacity/run_linux.sh" "$out/capacity"
@@ -192,6 +194,8 @@ s2a_gate_step "$PY" "$android_dir/tests/ldn_settings_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/ldn_dialog_test.py"
 # 游戏库「社区补丁…」安卓这一层（#528 第 13 项）：起局快照、:game 进程设 S2A_CPATCH_ON（只设一次、没选过不动）、开关写回、读表路径、接线；负对照 5 处
 s2a_gate_step "$PY" "$android_dir/tests/community_patch_settings_test.py"
+# 仓内随码的社区补丁索引（android/cpatch/gfx）：有本款的行才加进索引目录、S2A_CPATCH=none 不打、走同一个 cpatch scan；负对照 2 处
+s2a_gate_step "$PY" "$android_dir/tests/builtin_cpatch_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/debug_environment_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/debug_gate_test.py"
 # 通用层零专用配置（#1357）：native / gfx 源码不得出现具体游戏包名
@@ -325,14 +329,20 @@ s2a_gate_step javac -encoding UTF-8 -d "$out/java" -cp "$out/java" \
     "$android_dir/app/src/main/java/org/s2arm/android/TouchLayout.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/TouchPad.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/TouchLayoutStore.java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/TouchBehavior.java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/HudRule.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/TouchRouting.java" \
     "$android_dir/tests/TouchPadTest.java" \
     "$android_dir/tests/TouchPadDpadEdgeTest.java" \
-    "$android_dir/tests/TouchRoutingTest.java"
+    "$android_dir/tests/TouchRoutingTest.java" \
+    "$android_dir/tests/TouchBehaviorTest.java"
 s2a_gate_step java -cp "$out/java" org.s2arm.android.TouchPadTest "$repo_dir/ios/layouts/classic-reference.json" \
     "$android_dir/app/src/main/assets"
 s2a_gate_step java -cp "$out/java" org.s2arm.android.TouchPadDpadEdgeTest
 s2a_gate_step java -cp "$out/java" org.s2arm.android.TouchRoutingTest
+# 预设触屏行为（预设 JSON 的 behavior：浮动 / 满推 / 脉冲摇杆、最短按住、分页、画面小块判据）：按声明算的期望值，不按款
+s2a_gate_step java -cp "$out/java" org.s2arm.android.TouchBehaviorTest "$android_dir/app/src/main/assets" \
+    "$repo_dir/ios/layouts/classic-reference.json"
 # 触屏菜单文案：英文默认和 values-zh 必须成对，MainActivity 不再硬编码（#528 第 11 项）
 s2a_gate_step "$PY" "$android_dir/tests/touch_strings_test.py"
 s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
@@ -714,6 +724,23 @@ s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
     "$android_dir/tests/GameVolumeTest.java"
 s2a_gate_step java -cp "$out/java" org.s2arm.android.GameVolumeTest "$android_dir/.." "$android_dir/app/src/main/res"
 s2a_gate_step "$PY" "$android_dir/tests/game_volume_settings_test.py"
+# App 界面语言（UiLanguage / UiLanguageSettings，同 iOS「界面语言」，重开 App 生效）：七项和顺序对 iOS、六种语言落到 App 带的字符串、文案对 iOS、读写；
+# 只含语言的覆盖配置、进程缺省语言跟着变（游戏「跟随系统」）、进程内只取一次、选择框、每个 activity / service 都套、不接系统应用语言页（含负对照）
+s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/UiLanguage.java" \
+    "$android_dir/tests/UiLanguageTest.java"
+s2a_gate_step java -cp "$out/java" org.s2arm.android.UiLanguageTest "$android_dir/.." "$android_dir/app/src/main/res"
+s2a_gate_step "$PY" "$android_dir/tests/ui_language_settings_test.py"
+# 震动强度档位（同 iOS S2ARumbleLevel）原生那一层：倍率表逐档对共用定义表与 ios/controller.m，手机 / 手柄两路都乘、JNI setRumbleLevel 接线，
+# 真编真跑 phone_feedback_test.c（各档振幅、先乘后判停、乘后封顶、「标准」档与改动前逐个相同），含负对照
+s2a_gate_step "$PY" "$android_dir/tests/rumble_level_reference_test.py"
+# 震动强度档位的安卓这一层（GameRumble / GameRumbleSettings，按款、四指菜单六档）：档数缺省对共用表、文案六种语言对 iOS、按款文件读写；
+# 起局交原生、选档当场生效并试震、变灰、接线（含负对照）
+s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/GameRumble.java" \
+    "$android_dir/tests/GameRumbleTest.java"
+s2a_gate_step java -cp "$out/java" org.s2arm.android.GameRumbleTest "$android_dir/.." "$android_dir/app/src/main/res"
+s2a_gate_step "$PY" "$android_dir/tests/game_rumble_settings_test.py"
 # 游戏内金手指面板（Cheats / CheatsPanel，同 iOS，四指菜单进入）：切段、列哪些、版本口径（Mac #2489：公开库来源且不符不列，全等）、开关 / 状态文件、导入、文案对 iOS；
 # 切段逐个对服务层 Cheats.Parse 原文、列表逐个对启动器 listing()（C# / Python 当参照，含负对照）；接线（JNI 登记、起局顺序、四指菜单、目录、状态表、范围）
 s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
@@ -784,6 +811,8 @@ s2a_gate_step javac -encoding UTF-8 -d "$out/java" -cp "$out/java" \
     "$android_dir/tests/stubs/android/util/Log.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/TouchPad.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/TouchLayoutStore.java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/TouchBehavior.java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/HudRule.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/GameMetadata.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/GameSession.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/RuntimeLibrary.java" \

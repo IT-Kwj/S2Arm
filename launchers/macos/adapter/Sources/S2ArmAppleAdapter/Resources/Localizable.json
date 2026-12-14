@@ -11160,6 +11160,14 @@
   "en": "To keep using the original: do not continue; sign in with the Apple ID that installed it and install again. To move to the new one: while the original still opens, export the saves from its save manager, click \"Continue anyway\", then import them in the new one after installing."
  },
  {
+  "source": "有一部分着色器没能提前编好，原因：{0}",
+  "en": "Some shaders could not be prebuilt. Reason: {0}"
+ },
+ {
+  "source": "游戏照常能玩，只是没提前编好的着色器第一次遇到要在游戏里现编，会卡一下、更费电（编过的会记住）。请导出诊断反馈给我们，修好后重新出包就能带全。",
+  "en": "The game still works; only the shaders that were not prebuilt are compiled in the game the first time they appear, which stutters a little and uses more power (compiled ones are remembered). Please export diagnostics and send them to us; once fixed, exporting again will include them all."
+ },
+ {
   "source": "这次没能更新着色器库，沿用手机上已有的",
   "en": "The shader library could not be updated this time, so the one already on your device is kept"
  },
@@ -11202,6 +11210,14 @@
  {
   "source": "这款没带上随包管线：导出时没选要装的设备，这台电脑也没连过 iPhone / iPad",
   "en": "Prebuilt pipelines were not included: no target device was selected for this export, and this computer has never been connected to an iPhone or iPad"
+ },
+ {
+  "source": "这款的着色器没能在出包时预编：游戏自己运行起来才生成",
+  "en": "This game's shaders could not be precompiled during export: the game only generates them while it runs"
+ },
+ {
+  "source": "不用做什么，游戏照常能玩。第一次进游戏、第一次到新场景时会边玩边编，会卡一下；编过的会记住，之后就顺了。",
+  "en": "There is nothing to do; the game still plays. On first launch and the first time you reach a new scene, shaders are compiled as you play, with a brief stutter. What has been compiled is remembered, so it is smooth afterwards."
  },
  {
   "source": "这款没带上随包管线：出包时没编成",

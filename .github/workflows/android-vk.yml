@@ -37,10 +37,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   contract-sim:
-    # 每档都要整套 run.sh，十几档串行在一个 job 里会超时限：按片并行，片数随档数调（sim_tiers.sh 的 S2A_SIM_SHARD）。
+    # 每档都要整套 run.sh，十几档串行在一个 job 里会超时限：按片并行（sim_tiers.sh 的 S2A_SIM_SHARD）。
     # 11-30：契约用例一周里从一档 5–12 分钟涨到 18–30 分钟，4 片每片 3–4 档必超 45 分钟，近 200 次没有一次跑完。
     # 实测一档约七成时间在编译（同一组源在几十个模式里各从头编），下面把 tools/cc_cache.sh 接上（Linux 档）、片数 4 → 8；时限不动。
-    name: contract-sim (${{ matrix.shard }}/8)
+    name: contract-sim (${{ matrix.shard }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -49,7 +49,10 @@ jobs:
       #   排队中被下一次推送顶掉（同组只留最新排队者），一连十几轮 cancelled 且一个作业都没开跑；PR 限片后 main 总能排上
       max-parallel: ${{ github.event_name == 'pull_request' && 3 || 8 }}
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+        # 按「跑哪一部分」切，不按档切（12-13）：同一份夹具的 16 遍（基线 + 15 档）都在同一片里，目标文件只编一次。
+        #   原先每片 2 档、各把全部六百来个目标从头编一遍，第一档 1500–2300 秒、第二档只要 500–680 秒。
+        #   各片合起来恰好是全部由 android/tests/vk/sim_shard_test.sh 核（android/test.sh 里跑）
+        shard: [main-0of3, main-1of3, main-2of3, fixtures-0of5, fixtures-1of5, fixtures-2of5, fixtures-3of5, fixtures-4of5]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -80,12 +83,11 @@ jobs:
         timeout-minutes: 40
         run: |
           set +e
-          # 编译走 ccache（tools/ccshim/shim 的 Linux 档：一步编链拆成逐源编 + 一次链接，按核并行）；统计打在最后
+          # 编译走 ccache（tools/ccshim/shim 的 Linux 档：一步编链拆成逐源编 + 一次链接，按核并行）；统计由下一步打
           export S2A_CCACHE_LINUX=1 S2A_CCACHE_DIR="$HOME/.cache/s2a-ccache" S2A_CCACHE_MAX=400M S2A_CCACHE_LOG="$RUNNER_TEMP/ccache.log"
           . tools/cc_cache.sh; s2a_ccache_on "$PWD"
-          S2A_SIM_SHARD=${{ matrix.shard }}/8 TMPDIR="$RUNNER_TEMP" bash android/tests/vk/sim_tiers.sh
+          S2A_SIM_SHARD=${{ matrix.shard }} TMPDIR="$RUNNER_TEMP" bash android/tests/vk/sim_tiers.sh
           rc=$?
-          s2a_ccache_sum "$S2A_CCACHE_LOG"
           set -e
           if [ "$rc" -eq 75 ]; then
             # 维护方约定：环境不齐退出码 75，不记成测试失败；结论写进摘要和告警，不静默。
@@ -94,6 +96,9 @@ jobs:
             exit 0
           fi
           exit "$rc"
+      - name: 编译缓存命中（超时也打：缓存取回来却不命中，只有这一行看得出）
+        if: always()
+        run: . tools/cc_cache.sh; s2a_ccache_sum "$RUNNER_TEMP/ccache.log"
       - name: 存编译缓存（成功失败都存）
         if: always() && steps.ccache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0

@@ -128,7 +128,7 @@ def main(argv=None):
     if names != sorted(names, key=LIGHT_ORDER.index):
         parser.error('阶段顺序必须为 ' + ' → '.join(LIGHT_ORDER))
     try:
-        roots = Roots(args.roots)
+        roots = Roots(args.roots, scratch=os.environ.get('S2A_ANDROID_SCRATCH'))
         tick = step_ticker(args.step_progress)
         if args.from_extract:
             current = seed(roots, args.game, args.from_extract, move_romfs=args.move_romfs)

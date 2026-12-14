@@ -208,7 +208,8 @@ static void check_abort_close_evict(void) {
 
     // 3) Short close MUST timeout because abort_active > 0 and MUST preserve both buffers.
     nvn_gpu_err close_err = {0};
-    const nvn_gpu_rc short_rc = nvn_gpu_close(50000000ull, &close_err);
+    //   限时给 500 毫秒：负对照（去掉 abort_active 等待）要在限时内关完才抓得到，50 毫秒在忙机器上会因别的等待先超时、漏抓（12-13）
+    const nvn_gpu_rc short_rc = nvn_gpu_close(500000000ull, &close_err);
     const unsigned d0_mid = atomic_load_explicit(&g_track_destroys[0], memory_order_acquire);
     const unsigned d1_mid = atomic_load_explicit(&g_track_destroys[1], memory_order_acquire);
     CHECK(short_rc.code == NVN_GPU_E_TIMEOUT && d0_mid == 0 && d1_mid == 0,

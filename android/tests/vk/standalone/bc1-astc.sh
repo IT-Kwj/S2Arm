@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 S2Arm contributors
 # 门禁间接：android/tests/vk/run.sh 默认按 standalone/*.sh 通配执行。
+# 模拟档不适用 no_bc：拿硬件 BC1 采样当参照，设备没有 BC 就没有参照
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
 out="$repo/build/vk-bc1-astc"
@@ -57,6 +58,7 @@ C
 compile_fixture "$out"
 "${GLSLC:-glslc}" --target-env=vulkan1.1 "$repo/android/tests/vk/shaders/samp_at.comp" -o "$out/samp_at.comp.spv"
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+. "$repo/android/tests/vk/profile_env.sh"
 unset VK_LAYER_ENABLES
 export VK_LAYER_VALIDATE_SYNC=1
 validation_diagnostic='Validation (Error|Warning)|VUID-|SYNC-HAZARD-'

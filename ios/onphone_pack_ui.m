@@ -37,7 +37,8 @@ static __weak S2AOnPhonePackVC *g_page;
 static s2a_opp_snapshot g_last;
 static void act_resume(void);                        // 出包页「继续 / 重试」
 static void act_discard(S2AOnPhonePackVC *vc);      // 出包页「放弃 / 取消」确认之后；vc 可空（测试开关、出包页没开）
-static void pick_game(void);
+static void pick_game(int keys_saved);   // keys_saved：刚存好密钥，先说一句再选游戏
+static void present_picker(int keys);
 
 // ---- 后台：beginBackgroundTask + BGContinuedProcessingTask ----
 static UIBackgroundTaskIdentifier g_bgt;   // lifecycle_init 里置 UIBackgroundTaskInvalid（它不是编译期常量）
@@ -304,13 +305,30 @@ static void show_page(void) {
     [top presentViewController:vc animated:YES completion:nil];
 }
 // 选择器选好之后的处理（按钮与测试开关 S2A_ONPHONE_ACTION 共用这两处，验收走的就是玩家那条路）
+// 是不是出得了包的密钥文件：至少要有 header_key（64 位十六进制），每个游戏都靠它解头；没有它任何一款都出不了包（同电脑端 pack/jobs/library.py validate_keys 的最低要求）
+static int keys_usable(NSURL *u) {
+    NSNumber *sz = nil; [u getResourceValue:&sz forKey:NSURLFileSizeKey error:nil]; if (sz.unsignedLongLongValue > 1 << 20) return 0;   // 选成了游戏文件：不读进内存
+    NSString *t = [NSString stringWithContentsOfURL:u encoding:NSUTF8StringEncoding error:nil]; if (!t) return 0;
+    return [t rangeOfString:@"(?m)^\\s*\\x{FEFF}?header_key\\s*=\\s*(0x)?[0-9A-Fa-f]{64}\\s*(#.*)?$" options:NSRegularExpressionSearch].location != NSNotFound;
+}
+static void ask_then(NSString *title, NSString *body, NSString *go, void (^then)(void)) {
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:title message:body preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:S2AL(@"onphonePack.btn.later") style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction actionWithTitle:go style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x; then(); }]];
+    [top_vc() presentViewController:a animated:YES completion:nil];
+}
 static void keys_from_url(NSURL *u) {   // prod.keys：拷一份进 App（选择器 asCopy 给的是临时副本）
+    if (!keys_usable(u)) {   // 选错了文件：不存、不动已有的那份，说清楚再让玩家选（原先照存，出包才失败，而且把好的那份盖掉了）
+        LOG("【黄】手机出包：选的不是能用的密钥文件（没有 header_key），没有存，原来的%s", [NSFileManager.defaultManager fileExistsAtPath:keys_path()] ? "还在" : "也没有");
+        dispatch_async(dispatch_get_main_queue(), ^{ ask_then(S2AL(@"onphonePack.keys.bad.title"), S2AL(@"onphonePack.keys.bad.body"), S2AL(@"onphonePack.keys.pick"), ^{ present_picker(1); }); });
+        return;
+    }
     NSFileManager *fm = NSFileManager.defaultManager; NSString *k = keys_path();
     [fm createDirectoryAtPath:k.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
-    [fm removeItemAtPath:k error:nil]; NSError *e = nil;
-    BOOL ok = [fm copyItemAtPath:u.path toPath:k error:&e];
+    NSString *t = [k stringByAppendingString:@".new"]; [fm removeItemAtPath:t error:nil]; NSError *e = nil;   // 先拷全再换上：拷到一半失败（盘满）时原来那份还在
+    BOOL ok = [fm copyItemAtPath:u.path toPath:t error:&e] && rename(t.fileSystemRepresentation, k.fileSystemRepresentation) == 0;
     LOG("手机出包：密钥 %s → %s %s", u.lastPathComponent.UTF8String, k.UTF8String, ok ? "已存" : e.description.UTF8String);
-    if (ok) dispatch_async(dispatch_get_main_queue(), ^{ pick_game(); });
+    if (ok) dispatch_async(dispatch_get_main_queue(), ^{ pick_game(1); });
 }
 static void pack_from_url(NSURL *u) {
     BOOL scoped = [u startAccessingSecurityScopedResource];
@@ -348,7 +366,11 @@ static void present_picker(int keys) {
     p.delegate = g_pick; p.allowsMultipleSelection = NO;
     s2a_present_picker(top_vc(), p, keys ? "onphone-keys" : "onphone-src");
 }
-static void pick_game(void) { present_picker(0); }
+// 选原件。刚存好密钥时先说一句（原先接着弹出一模一样的选文件界面，玩家以为密钥没导进去，#3153）
+static void pick_game(int keys_saved) {
+    if (!keys_saved) { present_picker(0); return; }
+    ask_then(S2AL(@"onphonePack.keys.saved"), S2AL(@"onphonePack.src.next"), S2AL(@"onphonePack.src.pick"), ^{ present_picker(0); });
+}
 // 游戏库设置「在这台 iPhone 上出包」（S2ArmShellBridge s2a_shell.h；主线程）
 void s2a_shell_onphone_pack(void) {
     s2a_opp_snapshot s;
@@ -360,7 +382,7 @@ void s2a_shell_onphone_pack(void) {
         [top_vc() presentViewController:a animated:YES completion:nil];
         return;
     }
-    pick_game();
+    pick_game(0);
 }
 // App 被杀后再进来：游戏库第一次出现时（app.m s2a_shell_library_appeared 调）有没跑完 / 失败的活就弹出出包页，停着等玩家点继续 / 放弃。主线程
 int s2a_shell_onphone_pack_ok(void);

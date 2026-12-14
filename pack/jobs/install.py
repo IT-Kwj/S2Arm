@@ -1630,6 +1630,7 @@ def export_s2arm(c, gid, *, folder=None, sign=True, step=0, total=3):
             digest.update(blk)
     return dict(gameId=gid, s2armPath=str(out), s2armBytes=out.stat().st_size, sha256=digest.hexdigest(),
                 resourcePath=str(linked or game_img) if game_img.is_file() else "", resourceLinked=bool(linked), exported=True,
+                notes=packer.no_pipelines_notes(Path(pack) / "shaders/direct"),   # 完成页主区：这份成品没带随包管线
                 signedWith=signed_with or dict(mode="none", name="", team=None))   # 完成页：「已用 Apple ID {name} 签好」/「未签名，导入后由手机签」
 
 

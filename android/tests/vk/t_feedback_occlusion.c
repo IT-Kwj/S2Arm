@@ -339,7 +339,8 @@ int main(int argc, char **argv) {
     const struct occ_case masked = {"全 LOAD，空查询结束后首笔为遮罩清屏", 1, 0, 1, {0}, 0, 0, -1, 0, 0, 0};
     run_case(&device, argv[1], &masked, LAZY_MASKED_CLEAR);
     const struct occ_case timestamp = {"全 LOAD，零绘制查询内发客体戳", 1, 0, 1, {0}, 0, 0, -1, 0, 0, 0};
-    run_case(&device, argv[1], &timestamp, LAZY_TIMESTAMP);
+    if (device.calibrated_timestamps) run_case(&device, argv[1], &timestamp, LAZY_TIMESTAMP);
+    else puts("feedback-occlusion：设备没有校准时间戳，客体戳那一例不适用");
     EXPECT(clear_passes && !non_general, "clear passes=%u non-GENERAL=%u", clear_passes, non_general);
     EXPECT(atomic_load(&queries) && !atomic_load(&wrong_flags), "query begins=%u expected flags=%u wrong=%u",
            atomic_load(&queries), expected_flags, atomic_load(&wrong_flags));

@@ -227,7 +227,7 @@ void nvn_hle_submit_lock(void) { g_rt_locks++; CHECK(g_rt_locks == g_rt_unlocks 
 void nvn_hle_submit_unlock(void) { g_rt_unlocks++; CHECK(g_rt_unlocks == g_rt_locks); }
 static uint8_t gpu_byte(uint32_t layer, uint32_t level, int yo, int xo, uint64_t y, uint64_t i) { return (uint8_t)(0x40 + layer * 17 + level * 5 + ((uint64_t)yo + y) * 3 + ((uint64_t)xo + i)); }
 static void fake_complete(uint32_t status);   // 定义在本文件后面
-static struct { nvn_gpu_done_fn fn; void *user; uint64_t signal; uint32_t nts; nvn_gpu_timestamp_result ts[64]; } g_pend[72]; static int g_npend, g_main_commits; static uint64_t g_seg_t[8][2]; static int g_nseg_t, g_seg_i;   // g_seg_t：假设备钟段首尾，按完成次序给（0 段 = 不给时间）
+static struct { nvn_gpu_done_fn fn; void *user; uint64_t signal; uint32_t nts; nvn_gpu_timestamp_result ts[64]; } g_pend[72]; static int g_npend, g_main_commits; static uint64_t g_seg_t[8][2]; static int g_nseg_t, g_seg_i, g_duration_only;   // g_seg_t：假设备钟段首尾，按完成次序给（0 段 = 不给时间）
 static int g_gdraws, g_ncd, g_cd[16];   // g_cd：每个主段提交时累计画了几笔（超长通道中途先交的用例看每段的笔数）   // g_pend：一次提交最多 64 个中间值 + 主段；g_main_commits：不算前置段
 static uint64_t g_fdone;
 static uint32_t g_occ_slots_decl; static int g_occ_log[32], g_nocc_log; static int g_rcond;
@@ -638,8 +638,10 @@ static void fake_log_write(size_t page, uint8_t v) {   // 游戏写一页：内�
 static int g_pass_open, g_bind_outside, g_draw_outside;   // 通道开着没有；图形阶段的绑定在通道外到达的次数（真后端会置粘滞、整段作废）
 static int g_tbuf_created, g_tbuf_in_pass, g_tbuf_binds[6];
 static struct { nvn_gpu_buf buf; uint64_t off, bytes; uint32_t format; } g_tbuf_bound[6], g_itbuf_bound;   // g_itbuf_bound：最后一次绑的存储纹素缓冲（IMAGE_TBUF；视图编码后就释放，绑定时记下）
+static int g_tbuf_no_snorm;   // 1 = 替身设备建不出 SNORM 纹素缓冲视图
 nvn_gpu_rc nvn_gpu_view_create_buf(nvn_gpu_buf b, uint64_t off, uint64_t bytes, uint32_t fmt, nvn_gpu_view *out, nvn_gpu_err *err) {
     (void)err; *out = NULL;
+    if (g_tbuf_no_snorm && (fmt == NVN_FORMAT_RGBA8SN || fmt == NVN_FORMAT_RG16SN)) return (nvn_gpu_rc){NVN_GPU_E_UNSUPPORTED};
     // 本单测用到的四字节格式（SNORM 两种也收：负对照时看得到「绑的格式不对」，而不是建视图失败）
     if (!b || (fmt != NVN_FORMAT_R32UI && fmt != NVN_FORMAT_RGBA8UI && fmt != NVN_FORMAT_RGBA8I && fmt != NVN_FORMAT_RG16I &&
                fmt != NVN_FORMAT_RGBA8SN && fmt != NVN_FORMAT_RG16SN) || !bytes || (off & 3) || (bytes & 3) || off > b->bytes || bytes > b->bytes - off)
@@ -896,6 +898,10 @@ uint64_t nvn_gpu_readback_record(nvn_gpu_cmd c, nvn_gpu_readback_span *spans, ui
 static void fake_complete(uint32_t status) {
     for (int i = 0; i < g_npend; i++) { nvn_gpu_done d = {0}; d.signal = g_pend[i].signal; d.status = status; d.why = "替身失败";
         if (status != NVN_GPU_DONE_FAILED) { d.occlusion = g_fake_occ; d.nocclusion = g_fake_nocc; d.timestamps = g_pend[i].ts; d.ntimestamps = g_pend[i].nts; if (g_seg_i < g_nseg_t) { d.time_kind = NVN_GPU_TIME_DEVICE; d.gpu_t0 = g_seg_t[g_seg_i][0]; d.gpu_t1 = g_seg_t[g_seg_i][1]; d.gpu_dur_ns = d.gpu_t1 - d.gpu_t0; g_seg_i++; } }
+        if (g_duration_only && d.time_kind == NVN_GPU_TIME_DEVICE) {
+            d.time_kind = NVN_GPU_TIME_DURATION;
+            d.gpu_t0 = d.gpu_t1 = 0;
+        }
 #ifdef S2A_GPU_LAND_TEST
         if (g_fake_bitmap && i == g_npend - 1) {
             d.readback_masks = g_fake_masks;
@@ -5725,6 +5731,45 @@ static void ts_report(stream *s, uint64_t *rec) {
     uint64_t type = NVN_COUNTER_TYPE_TIMESTAMP, addr = (uint64_t)(uintptr_t)rec;
     uint8_t *p = put(s, OP_REPORT_COUNTER, 16); memcpy(p, &type, 8); memcpy(p + 8, &addr, 8);
 }
+// 同帧跨提交：首条写回 30 ms，后条原值 31 ms。后段之前有 10 ms 空等，不能把后条扣到 21 ms。
+static void t_calibrated_order(void) {
+    const uint64_t saved = g_tick;
+    uint64_t first[2], second[2];
+    stream a = {0}, b = {0};
+    ts_report(&a, first); end(&a); ts_report(&b, second); end(&b);
+    g_caps_extra = NVN_GPU_CAP_REPORT_TIMESTAMP;
+    for (int k = 0; k < 5; k++) {
+        nvn_be_shutdown_session(); nvn_be_set_frame(4700 + k);
+        g_tick = 576000; // 30 ms @ 19.2 MHz
+        g_seg_t[0][0] = 1; g_seg_t[0][1] = 1000000;
+        g_seg_t[1][0] = 11000000; g_seg_t[1][1] = 12000000;
+        g_seg_i = 0; g_nseg_t = 1;
+        if (k == 1) {
+            // 先有计时段，后一个报告所在段的时长缺样，独立校准结果仍可用。
+            stream plain = {0}; end(&plain); submit1(&plain); fake_complete(NVN_GPU_DONE_OK);
+            CHECK(g_seg_i == 1);
+        }
+        submit1(&a); CHECK(g_npend == 1 && g_pend[0].nts == 1);
+        g_pend[0].ts[0].host_ns = 5760000; // 替身按 ns / 10 换算
+        if (k != 1) g_pend[0].ts[0].valid = 0;
+        fake_complete(NVN_GPU_DONE_OK);
+        CHECK(first[0] == 576000 && first[1] == first[0]);
+        if (k == 3) nvn_be_set_frame(4800);
+        g_nseg_t = 2;
+        submit1(&b); CHECK(g_npend == 1 && g_pend[0].nts == 1);
+        g_pend[0].ts[0].host_ns = k == 2 ? 5568000 : k == 4 ? 8064000 : 5952000;
+        fake_complete(NVN_GPU_DONE_OK);
+        CHECK(second[0] == second[1]);
+        if (k == 0) CHECK(second[0] == first[0]);  // 首条回落
+        if (k == 1) CHECK(second[0] == 576000);    // 首条段时长缺样
+        if (k == 2) CHECK(second[0] == 364800);    // 原始 29 < 30，仍可乱序
+        if (k == 3) CHECK(second[0] == 595200);    // 跨帧没有空等
+        if (k == 4) CHECK(second[0] == 614400);    // 原始 42 ms，照扣到 32 ms
+    }
+    g_tick = saved; g_nseg_t = g_seg_i = 0; g_caps_extra = 0;
+    nvn_be_set_frame(0); nvn_be_shutdown_session(); nvn_unimpl_reset();
+}
+
 static void t_report_position(void) {
     nvn_be_shutdown_session(); g_caps_extra = NVN_GPU_CAP_REPORT_TIMESTAMP; g_ts_calls = 0;
     uint64_t rec[2][2] = {{99, 99}, {88, 88}}; stream a = {0};
@@ -5783,6 +5828,23 @@ static void t_report_position(void) {
     ts_report(&split, rec[1]); end(&split); g_ts_calls = 0; submit1(&split);
     CHECK(g_npend == 2 && g_pend[0].nts == 1 && g_pend[1].nts == 1);
     fake_complete(NVN_GPU_DONE_OK); CHECK(rec[0][0] == 110 && rec[1][0] == 120);
+    // 校准时刻各取自己所在段之前的空等。1 ms = 19200 tick；第二段贴近前一条时不能扣成倒序。
+    for (int i = 0; i < 3; ++i) {
+        nvn_be_shutdown_session(); nvn_be_set_frame(4000 + i); submit1(&split);
+        CHECK(g_npend == 2 && g_pend[0].nts == 1 && g_pend[1].nts == 1);
+        g_pend[0].ts[0].host_ns = 10000000;
+        g_pend[1].ts[0].host_ns = i ? 10100000 : 11000000;
+        if (i == 2) g_pend[1].ts[0].valid = 0;
+        g_seg_t[0][0] = 1; g_seg_t[0][1] = 2000000;
+        g_seg_t[1][0] = 3000000; g_seg_t[1][1] = 4000000;
+        g_seg_i = 0; g_nseg_t = 2; fake_complete(NVN_GPU_DONE_OK);
+        CHECK(rec[0][0] == 1000000 && rec[0][1] == 1000000);
+        CHECK(rec[1][0] == rec[1][1]);
+        if (i == 0) CHECK(rec[1][0] == 1080800);   // 校准时刻 1100000，扣本段之前的 1 ms
+        if (i == 1) CHECK(rec[1][0] == 1000000);   // 两段独立校准的误差不能引入倒序
+        if (i == 2) CHECK(rec[1][0] == g_tick);    // 校准结果无效，回落时不扣
+    }
+    g_nseg_t = g_seg_i = 0; nvn_be_set_frame(0);
     g_caps_extra = 0; nvn_be_shutdown_session(); nvn_unimpl_reset();
 }
 
@@ -7403,6 +7465,17 @@ static void t_tbuf_replay(void) {
           g_cprog.dcls[0][0] = 0; v.format = sn[k][0]; nvn_be_reg_tex(3, &t, &v); rp_dispatch(&g_fake_cmd, &dp, NULL);
           CHECK(g_ndisp == nd + 1 && nvn_unimpl_count("draw", "tbuf_format_mismatch") == mm && g_tbuf_bound[NVN_GPU_SH_CS].format == sn[k][1]);
       }
+      // 出库版没有那段规范化（出包时不知道格式）：按原 SNORM 格式绑；设备建不出就换现编版（SINT）；数值类不符也换现编版，同一笔派发出去
+      const struct rp_prog keep = g_cprog, keep2 = g_cprog2;
+      v.format = NVN_FORMAT_RGBA8SN; nvn_be_reg_tex(3, &t, &v);
+      for (int k = 0; k < 3; k++) {
+          g_cprog = keep; g_cprog.dcls[0][0] = 0; g_cprog2 = g_cprog; g_cprog.lib_sourced = 1; g_cresolve_next = NULL; g_lib_reject_calls = 0; g_tbuf_no_snorm = k == 1;
+          if (k == 2) { v.format = NVN_FORMAT_RGBA8UI; nvn_be_reg_tex(3, &t, &v); g_cprog2.dcls[0][0] = 1; }
+          const int nd = g_ndisp; const unsigned long long mm = nvn_unimpl_count("draw", "tbuf_format_mismatch"); rp_dispatch(&g_fake_cmd, &dp, NULL);
+          CHECK(g_ndisp == nd + 1 && g_lib_reject_calls == (k != 0) && nvn_unimpl_count("draw", "tbuf_format_mismatch") == mm);
+          CHECK(g_tbuf_bound[NVN_GPU_SH_CS].format == (k == 0 ? NVN_FORMAT_RGBA8SN : k == 1 ? NVN_FORMAT_RGBA8I : NVN_FORMAT_RGBA8UI));
+      }
+      g_cprog = keep; g_cprog2 = keep2; g_cresolve_next = NULL; g_lib_reject_calls = 0; g_tbuf_no_snorm = 0;
       g_cprog.dcls[0][0] = 1; n = g_ndisp - 3; }
     v.format = NVN_FORMAT_RGBA8UI; nvn_be_reg_tex(3, &t, &v); g_cprog.dtt[0][0] = 0;
     rp_dispatch(&g_fake_cmd, &dp, NULL);
@@ -9596,6 +9669,14 @@ static void t_frame_gap_report(void) {
       stream b = {0}; q_counter(&b, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_TIMESTAMP_TOP, b0); q_counter(&b, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_TIMESTAMP, b1); end(&b); submit1(&b);
       g_seg_t[0][0] = 500 * ms; g_seg_t[0][1] = 510 * ms; g_seg_t[1][0] = 513 * ms; g_seg_t[1][1] = 525 * ms; g_nseg_t = 2; g_seg_i = 0; fake_complete(NVN_GPU_DONE_OK); }
     CHECK(a0[1] == 2457600); CHECK(b0[1] == 2400000 && b1[1] == 2400000);
+    // 同样两段和 3 ms 间隔，只报 DURATION 的无校准后端保留两条 CPU 回落。
+    nvn_be_set_frame(4999); g_seg_i = 0; g_duration_only = 1;
+    { stream a = {0}, b = {0};
+      q_counter(&a, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_TIMESTAMP_TOP, a0); end(&a); submit1(&a);
+      q_counter(&b, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_TIMESTAMP, b0); end(&b); submit1(&b);
+      fake_complete(NVN_GPU_DONE_OK); }
+    CHECK(g_seg_i == 2 && a0[1] == 2457600 && b0[1] == 2457600);
+    g_duration_only = 0;
     g_nseg_t = 0; nvn_be_set_frame(5001);
     { stream c = {0}; q_counter(&c, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_TIMESTAMP, c0); end(&c); submit1(&c); stream c2 = {0}; q_counter(&c2, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_TIMESTAMP, d0); end(&c2); submit1(&c2); fake_complete(NVN_GPU_DONE_OK); }
     CHECK(c0[1] == 2457600 && d0[1] == 2457600);   // 设备没给段时刻：不减
@@ -14853,7 +14934,7 @@ int main(int argc, char **argv) {
     t_clear_rect();
     t_pipeline_ds_dirty_inpass();
     t_report_counter();
-    t_report_position();
+    t_report_position(); t_calibrated_order();
     t_report_ts_no_flush();
     t_depth_ro_to_write();
     t_occlusion();

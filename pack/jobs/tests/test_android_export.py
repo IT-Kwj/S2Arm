@@ -530,6 +530,7 @@ REASON_CASES = [   # (adb 原文, pm path 查到通用 App 没有, 期望原因)
     ("adb: error: failed to copy 'a.img' to '/sdcard/…': remote couldn't create file: No space left on device", True, "storage"),
     ("write failed: ENOSPC", True, "storage"),
     ("手机空间不足", True, "storage"),
+    ("adb 没有进展：push 连续 300 秒没写进去，手机上停在 2048 KiB（/sdcard/x）\nerror: device offline", True, "stalled"),   # 主动停下的原因在前
     ("", False, "app_missing"),
     ("package:/data/app/x/base.apk", False, "app_missing"),
     ("adb: error: failed to copy: Permission denied", True, "other"),
@@ -747,6 +748,22 @@ class ResumablePushTests(unittest.TestCase):
         self.assertEqual(self.sent, 3_700_000)
         self.assertEqual(self.calls.count("wait-for-device"), 1)
 
+    def test_unreadable_local_file_is_named_and_not_retried(self):
+        # #3147：.img 没有读权限时原先重试 5 轮后报「adb 推送没有进展」。期望：一次就停，原因里有文件名和 PermissionError，不等设备重连
+        real = open
+
+        def deny(path, *a, **k):
+            if str(path) == str(self.img):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path, *a, **k)
+        with mock.patch.object(android_export, "open", deny, create=True), self.assertRaises(android_export.Failure) as got:
+            self.push()
+        self.assertEqual(got.exception.code, "android_install_failed")
+        self.assertIn("PermissionError", got.exception.internal)
+        self.assertIn("名字.img", got.exception.internal)
+        self.assertEqual(self.calls.count("exec-in"), 1)
+        self.assertEqual(self.calls.count("wait-for-device"), 0)
+
     def test_part_from_earlier_run_is_resumed(self):
         have = self.img.read_bytes()[:1_234_567]
         self.fs[self.part_name(self.img)] = bytearray(have)
@@ -918,6 +935,7 @@ class ReuseTests(unittest.TestCase):
                 mock.patch.object(android_export, "push_to_phone") as push, \
                 mock.patch.object(android_export, "engine_dir", return_value=None), \
                 mock.patch("core.packed_by", return_value=dict(packed_by_version=packed[0], packed_by_build=packed[1])), \
+                mock.patch("library.banner_for_export", lambda c, gid: None), \
                 mock.patch.object(android_export.layout, "path", return_value=Path("/nonexistent/banner.jpg")):
             result = android_export.build_job(c)
         return result, push

@@ -257,13 +257,20 @@ internal static class RealTests
             Pass("restore actual G05 archive into empty target");
             var wrong = Request(root, work, "inspect", archive); wrong["game"]["id"] = "0000000000000000"; Reject(wrong, "save_wrong_game");
             // 版本 / DLC 组合、账号归属对不上：手动检查照常通过并带一句提示；sync（iCloud 自动同步）照旧拒绝
-            foreach (var change in new Action<JsonObject>[] { r => r["game"]["version"] = game["version"].GetValue<long>() + 1, r => r["game"]["contentIdentity"] = new string('0', 64) })
+            foreach (var change in new Action<JsonObject>[] { r => r["game"]["version"] = game["version"].GetValue<long>() + 1, r => { r["game"]["contentIdentity"] = new string('0', 64); r["game"]["contents"] = new JsonArray(new JsonArray("0000000000000000", "dlc", 0)); } })
             {
                 wrong = Request(root, work, "inspect", archive); change(wrong);
                 var warned = Call(wrong); Assert(warned["warnings"].AsArray().Count == 1, "version mismatch warns once");
                 wrong = Request(root, work, "inspect", archive); change(wrong); wrong["sync"] = true; Reject(wrong, "save_version");
             }
             Assert(Call(Request(root, work, "inspect", archive))["warnings"].AsArray().Count == 0, "matching backup has no warnings");
+            // #3126：同一份原件的 contentIdentity 有两种算法。只有它不同（contents 相同，或本机身份是没带 contents 的旧包）→ sync 也认
+            foreach (bool legacy in new[] { false, true })
+            {
+                var same = Request(root, work, "inspect", archive); same["sync"] = true; same["game"]["contentIdentity"] = new string('0', 64);
+                if (legacy) same["game"].AsObject().Remove("contents");
+                Assert(Call(same)["warnings"].AsArray().Count == 0, "same contents, other hash kind");
+            }
             Pass("reject other game; version/contentIdentity mismatch warns (sync still rejects)");
             string other = Path.Combine(scratch, "other-owner"); Copy(source, other); OwnershipVariant.Change(other);
             Assert(Call(Request(other, work + "-other", "inspect", archive))["warnings"].AsArray().Count == 1, "owner mismatch warns once");

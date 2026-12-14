@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 S2Arm contributors
 # 门禁间接：android/tests/vk/run.sh 默认档按 standalone/*.sh 通配逐个跑（run.sh 末段 for 循环），单独跑用 run.sh --<名>
+# 模拟档不适用 no_vertex_stores：设备能力表由夹具自己逐例造，缺顶点存储的设备走不到它要测的分支
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
 mode=${1:-}
@@ -37,6 +38,7 @@ cc -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -ffunction-sectio
     "${wrap[@]}" -Wl,--gc-sections -lvulkan -lpthread -lm -o "$binary"
 export VK_ICD_FILENAMES="$S2A_LAVAPIPE_ICD" VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD"
 export VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+. "$repo/android/tests/vk/profile_env.sh"
 log="$out/${mode#--}.log"; [ -n "$mode" ] || log="$out/run.log"
 set +e
 timeout 120 "$binary" > "$log" 2>&1

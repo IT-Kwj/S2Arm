@@ -260,6 +260,8 @@
     <string name="mods_note_empty">「%1$s」の romfs が空のため読み込みませんでした</string>
     <string name="mods_note">Mod は次回起動から反映され、フォルダ名の順に重ねられます（後のものが優先）。チェックを外すとオフになります。Mod の変更はゲームを終了してから行ってください。</string>
     <string name="touch_appearance_opacity">ボタンの不透明度</string>
+    <string name="touch_menu_page_auto">タッチページ：自動（現在 %1$s）</string>
+    <string name="touch_menu_page_locked">タッチページ：%1$s（タップで次へ）</string>
     <string name="touch_appearance_smaller">小さく</string>
     <string name="touch_appearance_larger">大きく</string>
     <string name="touch_appearance_opacity_value">%1$d%%</string>
@@ -305,11 +307,33 @@
     <string name="game_language_restart">次回このゲームを開いたときに有効になります。</string>
     <string name="game_language_fallback">このゲームには%1$sがありません。%2$sで起動します。</string>
     <string name="game_language_got_it">了解</string>
+    <!-- App 界面语言（UiLanguageSettings，文案同 iOS settings.language.*） -->
+    <string name="ui_language">インターフェース言語</string>
+    <string name="ui_language_item">インターフェース言語：%1$s</string>
+    <string name="ui_language_system">システムと同じ</string>
+    <string name="ui_language_zh_hans">简体中文</string>
+    <string name="ui_language_zh_hant">繁體中文</string>
+    <string name="ui_language_en">English</string>
+    <string name="ui_language_ja">日本語</string>
+    <string name="ui_language_es">Español</string>
+    <string name="ui_language_fr">Français</string>
+    <string name="ui_language_restart">S2Arm を閉じて再度開くと、新しい言語が使用されます。</string>
+    <string name="ui_language_save_failed">インターフェース言語を保存できませんでした。</string>
     <!-- 游戏音量（GameVolumeSettings，文案同 iOS vpad.menu.volume / vpad.volume.mute） -->
     <string name="game_volume">サウンド</string>
     <string name="game_volume_item">サウンド：%1$s</string>
     <string name="game_volume_mute">ミュート</string>
     <string name="game_volume_save_failed">このゲームのサウンド設定を保存できませんでした。</string>
+    <!-- 震动强度档位（GameRumbleSettings，文案同 iOS vpad.rumble.strength / vpad.rumble.level.0–5） -->
+    <string name="rumble_strength">振動の強さ</string>
+    <string name="rumble_strength_item">振動の強さ：%1$s</string>
+    <string name="rumble_level_0">最弱</string>
+    <string name="rumble_level_1">弱</string>
+    <string name="rumble_level_2">標準</string>
+    <string name="rumble_level_3">強</string>
+    <string name="rumble_level_4">最強</string>
+    <string name="rumble_level_5">最大振動</string>
+    <string name="rumble_strength_save_failed">このゲームの振動の強さを保存できませんでした。</string>
     <string name="cheats_title">チート</string>
     <string name="cheats_import">txt をインポート</string>
     <string name="cheats_footer">項目を一つずつ有効化します。約1秒で反映され、再起動は不要です。チートはセーブデータに影響する可能性があるため、事前にバックアップしてください。</string>
@@ -407,6 +431,7 @@
     <string name="odpack_pick_folder">ゲームフォルダーを選ぶ</string>
     <string name="odpack_change_folder">フォルダーを変更</string>
     <string name="odpack_pick_keys_note">このフォルダーに prod.keys がありません。prod.keys ファイルを選んでください。</string>
+    <string name="odpack_wrong_keys_note">選んだファイルは prod.keys ではありません。prod.keys ファイルを選び直してください。</string>
     <string name="odpack_scanning">ゲームフォルダーを読み込み中…</string>
     <string name="odpack_no_games">%1$s に .nsp / .xci / .nsz / .xcz ファイルがありません</string>
     <string name="odpack_space">元ファイルは合計 %1$s です。パッケージ作成中はさらに約 %2$s の空き容量が必要です（現在の空き：%3$s）。足りなくなると途中でエラーになり停止します。</string>

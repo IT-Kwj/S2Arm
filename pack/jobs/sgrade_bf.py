@@ -150,7 +150,8 @@ def _rebuild_win(c, gid, src_root, work):
     env.update(S2A_PACK_PLAT="ios", S2A_TARGET="ios", S2A_PY=sys.executable, S2A_DIRECT_CACHE=str(library.direct_cache_dir(c, gid)))
     logs = Path(c.logs) / c.task; make_dirs(logs)
     try:
-        c.run([sys.executable, "-X", "utf8", "-c", WIN_DIRECT, str(root), str(work), gid.upper()], logs / "sgbf_win_direct.log", env, cwd=c.engine)
+        c.run([sys.executable, "-X", "utf8", "-c", WIN_DIRECT, str(root), str(work), gid.upper()], logs / "sgbf_win_direct.log", env, cwd=c.engine,
+              on_line=__import__("milestones").ShaderNotes(c))
     finally:
         # D-Z2VA：直连库那一步的日志（direct_lib.log 等，oneclick_win.Run.sh 写在工作目录下）随临时目录删掉、诊断包里没有，定不了崩因：拷进本任务日志目录。
         #   #502 D-5TDG：成功路径也拷——重编出空库、沿用旧库时，空库原因（抽取日志末行「直连库失败：…」）只在这些日志里，原先诊断包看不到

@@ -20,6 +20,12 @@ import android.widget.TextView;
 /** Android 外壳：诊断应用与已验证的单游戏 APK 共用输入和 surface 生命周期。 */
 public class MainActivity extends Activity
         implements SurfaceHolder.Callback, InputManager.InputDeviceListener, NativeBridge.SessionStopListener {
+    // App 界面语言（UiLanguageSettings，同 iOS「界面语言」）：进程起来时选过的语言套到这个 context，重开 App 才生效
+    @Override
+    protected void attachBaseContext(android.content.Context base) {
+        super.attachBaseContext(UiLanguageSettings.wrap(base));
+    }
+
     private final GamepadState gamepad = new GamepadState();
     private SurfaceView surface;
     private FrameLayout root;
@@ -472,6 +478,8 @@ public class MainActivity extends Activity
                 GameLanguageSettings.apply(getIntent());
                 // 这款的游戏音量（同 iOS 按款 0–100）：不是 100 才设 S2A_AUDIO_VOLUME（共用 runtime/src/game_volume.c），一个进程只设一次
                 GameVolumeSettings.apply(this, getIntent());
+                // 这款的震动强度档位（同 iOS 按款 0..5，缺省「标准」）：交给原生，手机马达和手柄马达同一档，一个进程只设一次
+                GameRumbleSettings.apply(this, getIntent());
                 // 金手指（同 iOS 面板，四指菜单进入）：起宿主前登记金手指宿主、设这款的金手指目录；服务层 Cheats.cs 的线程只在登记过的宿主上起
                 cheatsDir = CheatsPanel.configure(getFilesDir(), getIntent().getStringExtra(GameActivity.TITLE_EXTRA));
             }
@@ -910,6 +918,7 @@ public class MainActivity extends Activity
         legacyTextInput.resume();
         dguardNotice.resume();
         frameRate.setResumed(!gameStopping);
+        if (touchPad != null) touchPad.setRunning(true);
         current = this;
         applyGameWindow();
         library.scanImports();   // report the library; imports require an explicit staging target
@@ -949,6 +958,7 @@ public class MainActivity extends Activity
         lifecycleProbe.removeCallbacks(playtimeTick);
         if (runtimeLoaded) {
             clearInput();
+            if (touchPad != null) touchPad.setRunning(false);
             hostKeyboard.pause();
             frameRate.setResumed(false);
             // Rendering stops; the surface stays with the render thread until surfaceDestroyed.
@@ -1479,8 +1489,18 @@ public class MainActivity extends Activity
         if (padFeedback != null) padFeedback.noteInput(device);
     }
     private void loadTouchLayout() {
+        // The game's touch behaviour comes from its preset whether or not the player saved their own positions;
+        // a broken declaration costs only the behaviour, never the pad.
+        TouchBehavior behavior = null;
+        try {
+            behavior = touchLayouts.loadBehavior();
+        } catch (java.io.IOException | IllegalArgumentException error) {
+            Log.e("S2Arm", "Touch behavior ignored: " + error.getMessage());
+        }
+        touchPad.setBehavior(behavior);
+        int opacity = behavior != null && behavior.opacityPercent != null ? behavior.opacityPercent : 100;
         touchPad.setOpacityPercent(getSharedPreferences(PREFS, MODE_PRIVATE)
-            .getInt("touch_opacity_percent", 100));
+            .getInt("touch_opacity_percent", opacity));
         try {
             TouchLayout saved = touchLayouts.load();
             touchPad.setLayout(saved);
@@ -1549,6 +1569,13 @@ public class MainActivity extends Activity
         String warm = warmLine();   // 第一行、置灰；菜单开着时每秒刷新，编完且首遇为 0 就删掉这一行（见下面 tick）
         if (warm != null) { labels.add(warm); actions.add(null); }
         labels.add(getString(R.string.touch_menu_edit_positions)); actions.add(this::beginTouchEdit);
+        TouchBehavior.PageState touchPages = touchPad.pages();
+        if (touchPages != null) {   // the game's preset declares pages: auto / each page, one tap each
+            String tag = java.util.Locale.getDefault().toLanguageTag();
+            String name = touchPad.behavior().page(touchPages.page()).name(tag);
+            labels.add(getString(touchPages.auto() ? R.string.touch_menu_page_auto : R.string.touch_menu_page_locked, name));
+            actions.add(touchPad::cyclePage);
+        }
         labels.add(getString(R.string.touch_appearance_opacity)); actions.add(this::showTouchOpacity);
         // 接了手柄时虚拟手柄自动收起；玩家随时能叫回来或收起（不替玩家决定，本局有效）
         boolean padShown = touchPad.controlsVisible();
@@ -1598,6 +1625,15 @@ public class MainActivity extends Activity
             boolean on = feedback.rumble();
             labels.add(getString(on ? R.string.pad_rumble_on : R.string.pad_rumble_off));
             actions.add(() -> feedback.setRumble(!on));
+        }
+        if (gameMode) {   // 震动强度（同 iOS 震动菜单的档位，按款存、当场生效、换档试震）：眼下没有马达会震时变灰
+            String titleId = getIntent() != null ? getIntent().getStringExtra(GameActivity.TITLE_EXTRA) : null;
+            if (GameRumble.file(getFilesDir(), titleId) != null) {
+                // 谁来震由原生判（与游戏震动选出口同一份规则，含「手柄有马达但手柄震动关着 → 手机马达不接手」），这里不另写一份
+                boolean canRumble = NativeBridge.rumbleOutlet() != 0;
+                labels.add(GameRumbleSettings.item(this, titleId));
+                actions.add(canRumble ? () -> GameRumbleSettings.showInGame(this, titleId) : null);
+            }
         }
         if (gamepadConnected()) {   // 手柄按键布局（同 iOS / Mac 设置 padFace，所有游戏共用；#528 第 10 项起按组、可自定义，同 Mac）
             int[] faceNames = {R.string.pad_face_auto, R.string.pad_face_switch, R.string.pad_face_xbox, R.string.pad_face_custom};

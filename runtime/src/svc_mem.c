@@ -1291,6 +1291,13 @@ void s2a_guest_va_report(const char *when) {
 #endif
 }
 
+// GetInfo IdleTick 的安卓估算：now = 系统计数，busy = 本进程累计处理器时间（同单位）。多核宿主上 busy 会跑得比墙钟快，回过的值不许倒退
+uint64_t s2a_idle_tick_est(uint64_t now, uint64_t busy, unsigned cores, _Atomic uint64_t *last) {
+    busy /= cores ? cores : 1;
+    uint64_t v = now > busy ? now - busy : 0, was = atomic_load(last);
+    while (v > was && !atomic_compare_exchange_weak(last, &was, v)) {}
+    return v > was ? v : was;
+}
 // ---------- 报红 / 外部 ----------
 // 已接上的号、按语义回了失败码（堆区不够、句柄不是伪句柄、信息类型不认识）：打普通日志（每号首次与第 2^k 次），不进报红通道——
 //   gate.c s2a_svc_red 只留给分派里真没接的号（退出汇总「未实现系统调用」按它计；10-26 五款的「未实现 0x1」其实是堆区不够）
@@ -2687,8 +2694,11 @@ static int svc_mem_impl(int num, uint64_t *regs, uint64_t orig) {
             if ((uint32_t)regs[2]) { regs[0] = 0xE401; regs[1] = 0; return 1; }
             if (sub != -1 && sub != core) { regs[0] = 0xE801; regs[1] = 0; return 1; }
 #if (defined(__ANDROID__) || defined(__OHOS__))
-            svc_fail_log(num, 0xF001, "GetInfo IdleTick 的 Android 逐核计时未接通");
-            regs[0] = 0xF001; regs[1] = 0; return 1;
+            // 应用读不到逐核计时（/proc/stat 被 SELinux 拒）：累计空闲 = 系统计数 − 本进程用掉的处理器时间按客体核数均摊，只增不减。
+            //   原先回 0xF001，0100E67012924000 拿它当随机种子、拿到错误就自行中止（#3148）
+            static _Atomic uint64_t last; struct timespec cpu;
+            clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu);
+            v = s2a_idle_tick_est(guest_tick(), s2a_ns_to_tick((uint64_t)cpu.tv_sec * 1000000000ull + (uint64_t)cpu.tv_nsec), (unsigned)s2a_thread_hw_cores(), &last); break;
 #else
             natural_t nc = 0; processor_info_array_t info; mach_msg_type_number_t cnt; uint64_t idle = 0;
             if (host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &nc, &info, &cnt) == KERN_SUCCESS) {
