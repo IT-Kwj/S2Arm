@@ -8440,7 +8440,7 @@ static void rr_reset(void);
 static id<MTL4RenderCommandEncoder> g_enc;
 static int enc_open(void) { return g_enc != nil; }
 // Target info of the current render pass: determined once from the attachments at rp_begin and shared by all draws in the pass (pipeline key, depth-stencil, viewport / scissor all depend only on it)
-static struct { uint32_t cfmt[8], dfmt, sfmt, samples; int hd, hs; NSUInteger tw, th; uint64_t serial, reg_gen, ser_gen, range_dirty; int range_external, range_depth_nonro, layered; __unsafe_unretained id<MTLTexture> range_color, range_depth; double rs; NSUInteger cw, ch; } g_pass;   // rs: canvas → storage scale of this pass's attachments, cw / ch: tw / th in canvas units (internal resolution, nvn_rscale.inc; 1 / tw / th when not scaled)
+static struct { uint32_t cfmt[8], dfmt, sfmt, samples; int hd, hs; NSUInteger tw, th; uint64_t serial, draw0, reg_gen, ser_gen, range_dirty; int range_external, range_depth_nonro, layered; __unsafe_unretained id<MTLTexture> range_color, range_depth; double rs; NSUInteger cw, ch; } g_pass;   // rs: canvas → storage scale of this pass's attachments, cw / ch: tw / th in canvas units (internal resolution, nvn_rscale.inc; 1 / tw / th when not scaled)
 static void vis_skip_floor(void) {   // the skipped draw's whole target, pixels x samples (g_vis_floor)
     if (!g_vis_counting) return;
     uint64_t px = (uint64_t)g_pass.tw * g_pass.th * (g_pass.samples > 1 ? g_pass.samples : 1);
@@ -9403,7 +9403,7 @@ static id<MTL4RenderCommandEncoder> rp_begin_ex_(int clear_only) {
     }
     memset(R.clear_c, 0, sizeof R.clear_c); R.clear_d = R.clear_s = 0;
     {   // Pass info (same convention as the former per-draw fetch: colors take each attachment's base texture format; sample count takes the last color attachment, or depth if there is depth)
-        uint64_t ser = g_pass.serial + 1; memset(&g_pass, 0, sizeof g_pass); g_pass.serial = ser;
+        uint64_t ser = g_pass.serial + 1; memset(&g_pass, 0, sizeof g_pass); g_pass.serial = ser; g_pass.draw0 = g_stat_draw;
         for (int i = 0; i < R.rt.n && i < 8; i++) { id<MTLTexture> t = R.rt.color[i] ? pd.colorAttachments[i].texture : nil;
             if (t) { g_pass.cfmt[i] = (uint32_t)t.pixelFormat; g_pass.samples = (uint32_t)t.sampleCount; } }
         id<MTLTexture> dt = R.rt.depth ? pd.depthAttachment.texture : nil, stt = R.rt.depth ? pd.stencilAttachment.texture : nil;   // Depth / stencil attachments are fetched separately (possibly only one of them is attached)
@@ -21072,7 +21072,7 @@ static binst_ent *binst_take(const p_draw *dw, const p_draw_idx *di, uint8_t nee
     }
     return NULL;
 }
-static void sub_cut_pass(void);
+static void sub_cut_pass(int can_continue);
 static void binst_hoist(const p_draw *dw, const p_draw_idx *di, uint8_t need, int prepass) {
     static id<MTLComputePipelineState> ps; static id at; static int failed;
     if (failed) return;
@@ -21086,7 +21086,7 @@ static void binst_hoist(const p_draw *dw, const p_draw_idx *di, uint8_t need, in
         if (!at) { failed = 1; MLOG("【红】 indirect draw baseInstance copy: cannot create compute pipeline %s", e.localizedDescription.UTF8String); return; }
     }
     if (!prepass && g_enc) {
-        sub_cut_pass();
+        sub_cut_pass(0);
         if (g_enc) { g_binst_splits++; PD("M %llu indirect baseInstance copy: render pass split here", g_stat_pass); rp_end(); }
     }
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
@@ -23359,7 +23359,8 @@ int nvn_be_fps_target(void) { int env = fps_override(); return env > 0 ? env : n
 // submit returns, and a game may reuse the copy's source right after. Catherine: Full Body's resource thread writes the next texture into the staging block 64 ms after the main thread
 // recorded a copy from it (main+0x305e64, frame start) and before that frame's submit had even returned: the host was building pipelines inside the submit for 300 ms, and committed the
 // copy only at its end, so the subtitle band's gradient (BC3, 32x512) came out as the next texture's blocks. Committed at the first pass boundary, the copies run while the host encodes the rest
-static int cut_draws(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_CUT"); v = e ? atoi(e) : 64; MLOG("segmented submission: a segment is submitted between passes every %d draws (DM_NVN_CUT, 0 = off)", v); } return v; }
+static int g_cut_auto;   // 显式给了 DM_NVN_CUT，遍内也遵守指定笔数
+static int cut_draws(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_CUT"); g_cut_auto = !e; v = e ? atoi(e) : 64; MLOG("segmented submission: a segment is submitted between passes every %d draws (DM_NVN_CUT, 0 = off)", v); } return v; }
 static uint64_t g_cut_draw0, g_cuts, g_copy_cuts, g_cut_busy;   // g_cut_busy: boundaries kept without a commit (GPU still busy)
 // The count starts with the submission (nvn_be_sub_begin; upstream reference implementation, MIT). It used to start at the submission's first sub_cut, which only a render target change reaches (OP_SET_RT):
 // the draws a submission makes into the target it inherited, before its first target change, were never counted, and the first segment came that many draws late
@@ -23547,11 +23548,14 @@ static void xq2_report(uint64_t frame) {   // once a summary window (hle_nvn.c p
 //   下一笔绘制照常重开本遍（附件 Load，和遍中因拷贝 / 统一缓冲落地拆遍是同一条路）。GPU 还忙就不拆：拆遍要多一次附件写回 + 读入，忙时拆了得不到什么。
 //   不拆：合并 / 提前 / 推迟中的遍（g_fz、g_hoist_n、g_defer_*：它们的跳过表跨编码器边界就错），与 sub_cut 自己的守卫一致。DM_NVN_CUT=0 时同样关闭
 static uint64_t g_pass_cuts;   // 遍内切段次数（hle_nvn.c 的 split submits 行）
-static void sub_cut_pass(void) {   // 一笔绘制之前（nvn_be_exec 的 OP_DRAW / OP_DRAW_IDX）
+// 主动拆遍要写回再读入附件。默认给当前编码器 256 笔，之前几遍的绘制不抵数。
+// 换目标仍按原来的 64 笔。承接拷贝、暂存压力和本就要结束的 baseInstance 路径也照旧。
+static void sub_cut_pass(int can_continue) {
     int n = cut_draws();
     if (!g_enc || !g_cb || n <= 0 || g_stat_draw - g_cut_draw0 < (uint64_t)n) return;
     if (atomic_load_explicit(&g_seg_inflight, memory_order_relaxed) > 0) return;
     if (g_hoist_n || g_defer_nact || g_defer_pend || g_fz.active) return;
+    if (can_continue && g_cut_auto && !g_cut_copy && g_arena_seg < ARENA_CUT && g_stat_draw - g_pass.draw0 < 256) return;
     uint64_t c0 = g_cuts; rp_end(); sub_cut();
     if (g_cuts != c0 && !g_pass_cuts++) MLOG("segmented submission: first segment submitted inside a draw pass at frame %llu pass %llu (the GPU had run out of work)", (unsigned long long)atomic_load(&g_cur_frame), (unsigned long long)g_stat_pass);
 }
@@ -23970,9 +23974,9 @@ void nvn_be_exec(const uint8_t *p) {
                 PD("c %llu depth-stencil clear recorded ser=%llu depth=%g depth_mask=%d stencil=%d stencil_mask=%#x", g_stat_pass, R.rt.depth ? (unsigned long long)R.rt.depth->serial : 0ull, c->depth, c->depth_mask, c->stencil, c->stencil_mask);
                 break;
             }
-            case OP_DRAW: { if (g_rc_skip) break; sub_cut_pass(); p_draw t; g_exec_cur = p; g_exec_next = p + h.size; const p_draw *d = draw_rec(a, h.size, &t);
+            case OP_DRAW: { if (g_rc_skip) break; sub_cut_pass(1); p_draw t; g_exec_cur = p; g_exec_next = p + h.size; const p_draw *d = draw_rec(a, h.size, &t);
                 if (d->tfc) { g_tfd_args = tfd_args(d); if (g_tfd_args) draw(d, NULL); g_tfd_args = 0; } else draw_top(d, NULL); g_exec_next = NULL; break; }   // Lookahead start point
-            case OP_DRAW_IDX: { if (g_rc_skip) break; sub_cut_pass(); p_draw_idx t; g_exec_cur = p; g_exec_next = p + h.size; draw_top(NULL, draw_idx_rec(a, h.size, &t)); g_exec_next = NULL; break; }
+            case OP_DRAW_IDX: { if (g_rc_skip) break; sub_cut_pass(1); p_draw_idx t; g_exec_cur = p; g_exec_next = p + h.size; draw_top(NULL, draw_idx_rec(a, h.size, &t)); g_exec_next = NULL; break; }
             case OP_MULTI_DRAW: {   // a lookahead from outside the range stops at it (fz_next), including scans for inline writes to its arguments: masked copies made before it are not used past it
                 int pre = 0;
                 if (g_mdx_pre_ep == g_mdx_epoch && g_mdx_pre_sub == g_arena_gen) {
