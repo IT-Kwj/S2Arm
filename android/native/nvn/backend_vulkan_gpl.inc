@@ -32,7 +32,12 @@ static void gpl_key_masked(unsigned part, const nvn_gpu_pipe_desc *d, const VkGr
 #define GPL_ARRAY(ptr, n) do { GPL_FIELD(n); if (n) s2a_sha256_update(&hash, ptr, (n) * sizeof *(ptr)); } while (0)
     GPL_FIELD(part);
     if (part != GPL_VI && !shader_only && !(drop_mask & GPL_DROP_RP)) {
-        GPL_FIELD(d->cfmt); GPL_FIELD(d->dfmt); GPL_FIELD(d->sfmt); GPL_FIELD(d->samples);
+        // VK_KHR_dynamic_rendering: PRE/FS libraries do not depend on attachment formats
+        // (only OUT carries VkPipelineRenderingCreateInfo). Keep samples until GPL EDS G3.
+        if (!(g.dynrender && (part == GPL_PRE || part == GPL_FS))) {
+            GPL_FIELD(d->cfmt); GPL_FIELD(d->dfmt); GPL_FIELD(d->sfmt);
+        }
+        GPL_FIELD(d->samples);
     }
     if (part == GPL_PRE || part == GPL_FS) {
         // dlay_get interns identically defined sets for the whole device session.
@@ -143,6 +148,7 @@ static _Atomic uint64_t gpl_link_calls, gpl_link_ns_sum, gpl_link_ns_max;
 static _Atomic uint64_t gpl_ubo_dyn_ok, gpl_ubo_dyn_fallback, gpl_shared_ubo_dup;
 #ifdef S2A_NVK_BACKEND_HOST_TEST
 static uint8_t gpl_last_keys[GPL_PARTS][32];   // protected by gpl_mu; snapshot of last gpl_link keys for host tests
+static uint32_t g_test_gpl_pre_view_mask;      // negative-control hook: force mismatched viewMask on PRE library
 #endif
 static uint64_t gpl_age;
 static _Atomic int gpl_retry_logged;
@@ -549,14 +555,45 @@ static VkResult gpl_link(const nvn_gpu_pipe_desc *d, const VkGraphicsPipelineCre
                          const VkPipelineLayoutCreateInfo *layout,
                          const VkPipelineLayoutCreateInfo *pre_pli, VkPipelineLayout pre_layout,
                          const VkPipelineLayoutCreateInfo *fs_pli, VkPipelineLayout fs_layout,
+                         const VkPipelineRenderingCreateInfo *dyn_ri,
                          uint32_t guard_slots, VkPipeline *result) {
     struct gpl_ref refs[GPL_PARTS] = {0};
     VkPipeline handles[GPL_PARTS];
     VkResult r = VK_SUCCESS;
     unsigned n = 0;
     for (; n < GPL_PARTS; ++n) {
-        const VkGraphicsPipelineLibraryCreateInfoEXT subset = {
+        VkGraphicsPipelineLibraryCreateInfoEXT subset = {
             .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT, .flags = gpl_flags[n]};
+        VkPipelineRenderingCreateInfo part_ri;
+        if (dyn_ri && n == GPL_OUT) {
+            part_ri = *dyn_ri;
+            part_ri.pNext = NULL;
+            subset.pNext = &part_ri;
+        } else if (dyn_ri && n == GPL_FS && gp->pDepthStencilState &&
+                   (gp->pDepthStencilState->depthTestEnable || gp->pDepthStencilState->stencilTestEnable)) {
+            // Vulkan 规范 + Mesa vk_graphics_pipeline_state_fill（Turnip/Lavapipe 共用）：
+            // renderPass==NULL 且 GPL_FS 未挂 VkPipelineRenderingCreateInfo 时等同深度/模板格式全 UNDEFINED，
+            // pDepthStencilState 会被忽略。挂接会话级固定的合法格式（open 时按本机支持选定，保证同键 FS 库内容 100% 确定可复现）：
+            // 纯深度用 VK_FORMAT_D16_UNORM（Vulkan 1.0+ 强制支持），含模板用本机支持的首个 D24_UNORM_S8_UINT / D32_SFLOAT_S8_UINT。
+            memset(&part_ri, 0, sizeof part_ri);
+            part_ri.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+            if (gp->pDepthStencilState->stencilTestEnable) {
+                const VkFormat sf = g.gpl_fs_ds_fmt ? g.gpl_fs_ds_fmt : VK_FORMAT_D32_SFLOAT_S8_UINT;
+                part_ri.stencilAttachmentFormat = sf;
+                if (gp->pDepthStencilState->depthTestEnable) part_ri.depthAttachmentFormat = sf;
+            } else {
+                part_ri.depthAttachmentFormat = g.gpl_fs_depth_fmt ? g.gpl_fs_depth_fmt : VK_FORMAT_D16_UNORM;
+            }
+            subset.pNext = &part_ri;
+        }
+#ifdef S2A_NVK_BACKEND_HOST_TEST
+        else if (dyn_ri && n == GPL_PRE && g_test_gpl_pre_view_mask) {
+            memset(&part_ri, 0, sizeof part_ri);
+            part_ri.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+            part_ri.viewMask = g_test_gpl_pre_view_mask;
+            subset.pNext = &part_ri;
+        }
+#endif
         VkGraphicsPipelineCreateInfo ci = {.sType = gp->sType, .pNext = &subset,
             .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR, .basePipelineIndex = -1};
         const VkPipelineDynamicStateCreateInfo *all_dynamic = gp->pDynamicState;
@@ -567,8 +604,8 @@ static VkResult gpl_link(const nvn_gpu_pipe_desc *d, const VkGraphicsPipelineCre
             ci.pVertexInputState = gp->pVertexInputState;
             ci.pInputAssemblyState = gp->pInputAssemblyState;
         } else {
-            ci.renderPass = gp->renderPass;
-            ci.subpass = gp->subpass;
+            ci.renderPass = dyn_ri ? VK_NULL_HANDLE : gp->renderPass;
+            ci.subpass = dyn_ri ? 0 : gp->subpass;
             for (uint32_t j = 0; j < all_dynamic->dynamicStateCount; ++j) {
                 VkDynamicState state = all_dynamic->pDynamicStates[j];
                 unsigned owner;
@@ -627,7 +664,7 @@ static VkResult gpl_link(const nvn_gpu_pipe_desc *d, const VkGraphicsPipelineCre
         const VkPipelineLibraryCreateInfoKHR libs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR,
             .pNext = gp->pNext, .libraryCount = GPL_PARTS, .pLibraries = handles};
         const VkGraphicsPipelineCreateInfo link = {.sType = gp->sType, .pNext = &libs, .layout = gp->layout,
-            .renderPass = gp->renderPass, .subpass = gp->subpass, .basePipelineIndex = -1};
+            .renderPass = dyn_ri ? VK_NULL_HANDLE : gp->renderPass, .subpass = dyn_ri ? 0 : gp->subpass, .basePipelineIndex = -1};
         const uint64_t lt0 = now_ns();
         r = vkCreateGraphicsPipelines(g.d, g_plc, 1, &link, NULL, result);
         const uint64_t ldt = now_ns() - lt0;

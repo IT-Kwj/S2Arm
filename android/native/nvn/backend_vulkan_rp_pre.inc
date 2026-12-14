@@ -367,7 +367,7 @@ static void rpp_open(const char *cache_dir) {
     g_rpp_ndisk = g_rpp_next = 0;
     memset(g_rpp_stat, 0, sizeof g_rpp_stat);
     g_rpp_stopping = 0;
-    g_rpp_on = (nvn_plat_flag("nvk_rp_pre", 1) != 0) && (nvn_plat_flag("nvk_pass_cache", 1) != 0);
+    g_rpp_on = !g.dynrender && (nvn_plat_flag("nvk_rp_pre", 1) != 0) && (nvn_plat_flag("nvk_pass_cache", 1) != 0);
     pthread_mutex_unlock(&g_rpp_mu);
     char extra[32];
     snprintf(extra, sizeof extra, "dep%u", (unsigned)g.rp_dep_narrow);

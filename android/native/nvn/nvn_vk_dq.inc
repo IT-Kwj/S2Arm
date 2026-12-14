@@ -1257,6 +1257,7 @@ static DQ_U void dq_direct_barrier(VkCommandBuffer cb, VkPipelineStageFlags src,
 #define vkCmdResolveImage w_vkCmdResolveImage
 #define vkCmdFillBuffer w_vkCmdFillBuffer
 #define vkCmdEndRenderPass w_vkCmdEndRenderPass
+#define vkCmdEndRendering w_vkCmdEndRendering
 #define vkCmdDrawIndexed w_vkCmdDrawIndexed
 #define vkCmdDraw w_vkCmdDraw
 #define vkCmdDispatchIndirect w_vkCmdDispatchIndirect
@@ -1265,6 +1266,7 @@ static DQ_U void dq_direct_barrier(VkCommandBuffer cb, VkPipelineStageFlags src,
 #define vkCmdBindVertexBuffers w_vkCmdBindVertexBuffers
 #define vkCmdBindIndexBuffer w_vkCmdBindIndexBuffer
 #define vkCmdBeginRenderPass w_vkCmdBeginRenderPass
+#define vkCmdBeginRendering w_vkCmdBeginRendering
 #define vkCmdBeginQuery w_vkCmdBeginQuery
 #define vkDestroyBuffer w_vkDestroyBuffer
 #define vkDestroyImage w_vkDestroyImage

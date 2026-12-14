@@ -43,7 +43,9 @@ static int cache_status(struct nvk_driver_cache_status *out, int measure) {
 }
 #define nvn_gpu_vk_pipe_cache_status cache_status
 static uint32_t nvk_lp_dynset_limit(void) { return 8; }   // 动态 UBO 拆组缺省开（#3149）：收据域带上它
-static int nvk_gpl_stage_sets_on(void) { return 0; }
+static int stage_sets, dynrender;
+static int nvk_gpl_stage_sets_on(void) { return stage_sets; }
+static int nvk_gpl_dynrender_on(void) { return dynrender; }
 #include "marker.inc"
 
 int s2a_direct_provider_compile_context(struct s2a_direct_compile_context *out) {
@@ -305,6 +307,17 @@ int main(int argc, char **argv) {
     lp_warm_marker(dir, expected, root, "libpack-gfx-canon", "nvk-libpack-gfx-canon-v5", &receipt, &p->pc);
     memcpy(base, p->mark, 32);
     assert(!memcmp(base, expected, 32));
+    // 同一份种子在传统 / 动态渲染与单集 / 阶段独立集四种组合间不能共用预热收据。
+    uint8_t marks[4][32];
+    for (int mode = 0; mode < 4; ++mode) {
+        stage_sets = mode & 1;
+        dynrender = mode >> 1;
+        lp_warm_marker(dir, marks[mode], root, "libpack-gfx-canon", "nvk-libpack-gfx-canon-v5", &receipt, &p->pc);
+        for (int j = 0; j < mode; ++j) assert(memcmp(marks[j], marks[mode], 32));
+    }
+    stage_sets = dynrender = 0;
+    assert(!memcmp(base, marks[0], 32));
+    puts("PASS separate warm receipts for dynamic rendering and stage sets");
     nvk_gfx_warm_build(p, 0);
     nvk_gfx_warm_finished(p);
     assert(p->complete && calls == 1 && !strstr(summary, "late_"));

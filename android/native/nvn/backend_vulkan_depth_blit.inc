@@ -69,7 +69,12 @@ static int depth_blit_pipelines(uint32_t format, unsigned slot) {
         ci.addressModeU = ci.addressModeV = ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         if (vkCreateSampler(g.d, &ci, NULL, &g_dsb.sampler) != VK_SUCCESS) return 0;
     }
-    if (!g_dsb.p[slot].pass) {
+    VkPipelineRenderingCreateInfo dyn_ri;
+    VkFormat dyn_cfmt[8];
+    if (g.dynrender) {
+        nvn_gpu_pipe_desc pd = {0}; pd.dfmt = format; pd.samples = 1;
+        if (!make_pipeline_rendering(&pd, &dyn_ri, dyn_cfmt)) return 0;
+    } else if (!g_dsb.p[slot].pass) {
         nvn_gpu_pipe_desc pd = {0}; pd.dfmt = format; pd.samples = 1;
         g_dsb.p[slot].pass = make_pipeline_pass(&pd);
         if (!g_dsb.p[slot].pass) return 0;
@@ -95,7 +100,8 @@ static int depth_blit_pipelines(uint32_t format, unsigned slot) {
         VkGraphicsPipelineCreateInfo ci = {0}; ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
         ci.stageCount = 2; ci.pStages = stages; ci.pVertexInputState = &vi; ci.pInputAssemblyState = &ia; ci.pViewportState = &vp; ci.pRasterizationState = &rs;
         ci.pMultisampleState = &ms; ci.pDepthStencilState = &ds; ci.pColorBlendState = &cb; ci.pDynamicState = &dyn;
-        ci.layout = g_dsb.layout; ci.renderPass = g_dsb.p[slot].pass;
+        ci.layout = g_dsb.layout; ci.renderPass = g.dynrender ? VK_NULL_HANDLE : g_dsb.p[slot].pass;
+        if (g.dynrender) ci.pNext = &dyn_ri;
         if (vkCreateGraphicsPipelines(g.d, g_plc, 1, &ci, NULL, out) != VK_SUCCESS) return 0;
         plc_created();
     }
@@ -201,7 +207,12 @@ static int depth_resolve_pipeline(uint32_t format, unsigned slot) {
         ci.addressModeU = ci.addressModeV = ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         if (vkCreateSampler(g.d, &ci, NULL, &g_dsb.sampler) != VK_SUCCESS) return 0;
     }
-    if (!g_dsb.ms[slot].pass) {
+    VkPipelineRenderingCreateInfo dyn_ri;
+    VkFormat dyn_cfmt[8];
+    if (g.dynrender) {
+        nvn_gpu_pipe_desc pd = {0}; pd.dfmt = format; pd.samples = 1;
+        if (!make_pipeline_rendering(&pd, &dyn_ri, dyn_cfmt)) return 0;
+    } else if (!g_dsb.ms[slot].pass) {
         nvn_gpu_pipe_desc pd = {0}; pd.dfmt = format; pd.samples = 1;
         g_dsb.ms[slot].pass = make_pipeline_pass(&pd);
         if (!g_dsb.ms[slot].pass) return 0;
@@ -223,7 +234,8 @@ static int depth_resolve_pipeline(uint32_t format, unsigned slot) {
     VkGraphicsPipelineCreateInfo ci = {0}; ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
     ci.stageCount = 2; ci.pStages = stages; ci.pVertexInputState = &vi; ci.pInputAssemblyState = &ia; ci.pViewportState = &vp; ci.pRasterizationState = &rs;
     ci.pMultisampleState = &ms; ci.pDepthStencilState = &ds; ci.pColorBlendState = &cb; ci.pDynamicState = &dyn;
-    ci.layout = g_dsb.ms_layout; ci.renderPass = g_dsb.ms[slot].pass;
+    ci.layout = g_dsb.ms_layout; ci.renderPass = g.dynrender ? VK_NULL_HANDLE : g_dsb.ms[slot].pass;
+    if (g.dynrender) ci.pNext = &dyn_ri;
     if (vkCreateGraphicsPipelines(g.d, g_plc, 1, &ci, NULL, &g_dsb.ms[slot].pipe) != VK_SUCCESS) return 0;
     plc_created();
     return 1;
