@@ -12,7 +12,9 @@
 //   → ① 两项红（B 状态 0、踢出 1 条），② ③ 照过；③ 的反证按代码：改前表满一律拒，新管线不进表
 //   ⑤（审计 #1565 P1-101）往前看解析后面换画布的贴图只取格式 / 采样数：图像对象（IMAGE）落在没写权限的共享贴图上时，前瞻不升级（升级经 blit() 结束手头开着的渲染遍，
 //   并把升级拷贝提前到这一遍剩下的绘制之前），后面那条管线照样按 RGBA8 踢出；真正解析这个对象时才升级一次。
-//   反证（11-05 手工）：去掉 tex_mtl_ 里 g_tex_peek 那一行早返 → ⑤ 前两项红（前瞻里升级 +1、对象已登记）
+//   反证：前瞻换回 tex_mtl → ⑤ 前两项红（前瞻里升级 +1、对象已登记）
+//   ⑨ 后面换画布的目标还没有宿主贴图，存储上又有 GPU 画过、没落回的内容（010074F013262000，v0.8.3 几何分道里中止）：前瞻不建、不登记、不落回、不开上传批，后面那条照样按
+//   目标的格式 / 采样数踢出；几何分道开着时（分道 2）同样走完。对照：真正解析这个目标时落回一次（场景确实会触发落回）。反证：前瞻换回 tex_mtl → ⑨ 的不落回、不登记和对照判红（第一轮已把内容落回，分道那一轮不再中止）
 //   ⑥（12-08）往前看重放绑程序只用已加载的程序：没加载的不解析（不在提交线程上加载、现编）、不为它新建合成槽；已加载的照样往前踢。
 //   反证：bind_stages 去掉 g_la_bind 分支（前瞻也走 prog_get）→ ⑥ 前两项红
 #include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
@@ -127,6 +129,42 @@ int main(void) {
             pthread_mutex_lock(&g_pp_mu); for (int i = 0; i < PSO_PEND_MAX; i++) g_pp[i].used = 0; pthread_mutex_unlock(&g_pp_mu);
         }
 
+        {   // ⑨ 前瞻遇到还没有宿主贴图的目标：只看格式，不建、不填、不落回
+            static uint8_t *mem; REQUIRE(!posix_memalign((void **)&mem, 65536, 1 << 20)); memset(mem, 0, 1 << 20);
+            static pool_t pool; pool = (pool_t){.magic = MAGIC('P', 'O', 'O', 'L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED, .mem = mem, .size = 1 << 20};
+            nvn_be_pool_add(mem, 1 << 20);
+            static tex_t A, B[2], Z;   // A：先被 GPU 画过；B：同一存储、另一种格式，两轮各一个；Z：深度目标
+            #define MK9(T, F, W, H, OFF) do { memset(&(T), 0, sizeof(T)); (T).magic = MAGIC('T', 'E', 'X', 0); (T).serial = nvn_new_serial(); \
+                (T).d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = (F), .width = (W), .height = (H), .depth = 1, .levels = 1}; (T).pool = &pool; (T).off = (OFF); (T).mem = mem + (OFF); \
+                nvn_tex_layout(&(T).d, &(T).L); nvn_be_tex_init(&(T)); } while (0)
+            MK9(A, NVN_FORMAT_RGBA8, 64, 64, 0); MK9(Z, NVN_FORMAT_DEPTH32F, 64, 64, 512 << 10);
+            nvn_be_sub_begin(); REQUIRE(tex_mtl(&A)); gpw_mark(&A, 0, 0, 1, 0, 0, 0, 0); { uint64_t f = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f, 10000000000ull)); }
+            nvn_be_sub_begin();
+            for (int lane = 0; lane < 2; lane++) {
+                tex_t *T = &B[lane]; MK9(*T, lane ? NVN_FORMAT_RG16F : NVN_FORMAT_R32F, 64, 64, 0); MTLPixelFormat want = lane ? MTLPixelFormatRG16Float : MTLPixelFormatR32Float;
+                static p_set_rt rt; memset(&rt, 0, sizeof rt); rt.n = 1; rt.color[0] = T; rt.depth = &Z;
+                static uint8_t c9[1024]; size_t pl = set_rt_size(&rt); op_hdr hs = {OP_SET_RT, (uint32_t)(sizeof hs + pl)}; REQUIRE(hs.size + h.size + sizeof end <= sizeof c9);
+                memcpy(c9, &hs, sizeof hs); set_rt_put(c9 + sizeof hs, &rt); memcpy(c9 + hs.size, &h, sizeof h); memcpy(c9 + hs.size + h.size, &end, sizeof end);
+                NvShader *fw = shader(lib, @"fa", lane ? "9999999999999991_b" : "9999999999999990_b", 1), *fz = shader(lib, @"fb", lane ? "9999999999999993_b" : "9999999999999992_b", 1);
+                NvProg *pw = [NvProg new]; pw->sh[0] = vs; pw->sh[1] = fw; NvProg *pz = [NvProg new]; pz->sh[0] = vs; pz->sh[1] = fz;
+                static prog_t gp_9[2]; gp_9[lane].serial = 0x7700f009ull + (uint64_t)lane; serial_put(gp_9[lane].serial, pz); S.prog = &gp_9[lane]; g_exec_next = c9; R.has_rt = 0;
+                uint32_t cf9[8] = {(uint32_t)want}; pso_key kz; pso_key_fill(&kz, vs, fz, cf9, (uint32_t)MTLPixelFormatDepth32Float, 0, 1, 0);
+                uint64_t land0 = g_land_calls; uint32_t na0 = g_alias.n; int up0 = g_up_cb != nil; g_sub_serial++;
+                int rl = g_rlane, ga = g_gr.active; if (lane) { g_gr.active = 1; g_rlane = 2; }
+                ps = pso_get_(pw, nil);
+                g_rlane = rl; g_gr.active = ga;
+                VERIFY(ps && g_land_calls == land0 && (g_up_cb != nil) == up0, "⑨ %s前瞻：不落回（+%llu，期望 0）、不开上传批（%d，期望 %d）", lane ? "几何分道里" : "", (unsigned long long)(g_land_calls - land0), g_up_cb != nil, up0);
+                VERIFY(tex_get(T->serial) == nil && tex_get(Z.serial) == nil && g_alias.n == na0, "⑨ 不建、不登记目标贴图（共享表 %u，期望 %u）", g_alias.n, na0);
+                VERIFY(pso_pend_state(&kz) != 0, "⑨ 后面那笔的管线照样按目标格式 %lu + 深度踢到后台（状态 %d，期望非 0）", (unsigned long)want, pso_pend_state(&kz));
+                S.prog = NULL; g_exec_next = NULL;
+            }
+            uint64_t land0 = g_land_calls; id<MTLTexture> bm = tex_mtl(&B[0]);
+            VERIFY(bm && bm.pixelFormat == MTLPixelFormatR32Float && g_land_calls == land0 + 1, "⑨ 对照：真正解析时才落回（+%llu，期望 1）", (unsigned long long)(g_land_calls - land0));
+            uint64_t f = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f, 10000000000ull)); REQUIRE(!mtl_last_commit_error());
+            pthread_mutex_lock(&g_pp_mu); for (int i = 0; i < PSO_PEND_MAX; i++) g_pp[i].used = 0; pthread_mutex_unlock(&g_pp_mu);
+            #undef MK9
+        }
+
         {   // ⑥ 前瞻重放绑程序：没加载的程序不解析（不在提交线程上加载 / 现编）、不为它新建合成槽；已加载的照样往前踢
             static uint8_t zc[0x880]; static prog_t gu; memset(&gu, 0, sizeof gu); gu.magic = MAGIC('P', 'R', 'O', 'G'); gu.nstage = 1; gu.sd[0].control = zc; gu.serial = 0x7700dead01ull;
             NvProg *pv = [NvProg new]; pv->sh[0] = vs; pv->smask = 1; static prog_t gv; memset(&gv, 0, sizeof gv); gv.magic = MAGIC('P', 'R', 'O', 'G'); gv.serial = 0x7700dead02ull; serial_put(gv.serial, pv);
@@ -212,5 +250,5 @@ int main(void) {
         unlink(user); unlink(map);
     }
     if (failures) { printf("✗ t_nvn_pso_lookahead：%u 项里 %u 项不符\n", checks, failures); return 1; }   // 原生门禁按「✓ t_ / ✗ t_」逐组判
-    printf("✓ t_nvn_pso_lookahead：%u 项全过（第一次缺管线先往前看、后面的从后台取；在编 8 条照样往前踢；表满回收编完没人取的；前瞻不升级共享贴图；N 条首遇并行、总等待 < 2T）\n", checks); return 0;
+    printf("✓ t_nvn_pso_lookahead：%u 项全过（第一次缺管线先往前看、后面的从后台取；在编 8 条照样往前踢；表满回收编完没人取的；前瞻不升级共享贴图、不建还没有的目标；N 条首遇并行、总等待 < 2T）\n", checks); return 0;
 }
