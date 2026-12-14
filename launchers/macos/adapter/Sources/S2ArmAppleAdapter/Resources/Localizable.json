@@ -5084,6 +5084,10 @@
   "en": "Packaging incomplete."
  },
  {
+  "source": "打不开游戏文件：另一个程序正占着它，或系统没让 S2Arm 读取。",
+  "en": "Can’t open the game file: another program is using it, or the system has not let S2Arm read it."
+ },
+ {
   "source": "找不到游戏文件：选中的游戏文件已不在原处。",
   "en": "Game file missing: the selected game file is no longer where it was."
  },
