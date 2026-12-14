@@ -6392,10 +6392,6 @@
   "en": "Direct library · translate and finish {0}"
  },
  {
-  "source": "直连库·直连抽取 {0}",
-  "en": "Direct library · direct extract {0}"
- },
- {
   "source": "抽取 {0}",
   "en": "Extract {0}"
  },
@@ -10788,8 +10784,20 @@
   "en": "Open Windows Security → App & browser control → Exploit protection settings → System settings, set \"Force randomization for images (Mandatory ASLR)\" back to \"Use default (Off)\", then package again."
  },
  {
-  "source": "游戏输入键 {0}",
-  "en": "Game input key {0}"
+  "source": "先核对一遍游戏文件",
+  "en": "Pass 1 of 2: checking the game files"
+ },
+ {
+  "source": "先核对一遍游戏文件 {0}",
+  "en": "Pass 1 of 2: checking the game files {0}"
+ },
+ {
+  "source": "再读一遍游戏文件，抽出着色器",
+  "en": "Pass 2 of 2: reading the game files again to extract shaders"
+ },
+ {
+  "source": "再读一遍游戏文件，抽出着色器 {0}",
+  "en": "Pass 2 of 2: reading the game files again to extract shaders {0}"
  },
  {
   "source": "这是分发（发布）证书的描述文件，缺下面的权限：可以照常用它装「独立 App」（一个 App 一款游戏），通用 S2Arm 里的游戏用它签了打不开。",
