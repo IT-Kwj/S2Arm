@@ -1902,11 +1902,8 @@ public class MainActivity extends Activity
         TouchPad.Control picked = touchPad.pad().control(id);
         if (picked == null) return;
         TouchLayout.KeyStyle now = TouchPad.styleOf(touchPad.pad().layoutModel(), TouchPad.keyIds(picked));
-        android.widget.TextView title = new android.widget.TextView(this);
-        title.setText(getString(R.string.touch_key_title, picked.kind == TouchPad.DPAD ? "▲▼◀▶" : picked.label));
-        title.setTextColor(0xFFFFFFFF);
-        title.setGravity(android.view.Gravity.CENTER_HORIZONTAL);
-        panel.addView(title);
+        // 选中的键已经高亮，名字只给读屏用；省下一行，默认布局里面板才放得进中间空当、不压住按键
+        panel.setContentDescription(getString(R.string.touch_key_title, picked.kind == TouchPad.DPAD ? "▲▼◀▶" : picked.label));
         int smallest = (int) Math.round(TouchLayout.KeyStyle.MIN_SCALE * 100), largest = (int) Math.round(TouchLayout.KeyStyle.MAX_SCALE * 100);
         int faintest = (int) Math.round(TouchLayout.KeyStyle.MIN_OPACITY * 100);
         android.widget.SeekBar size = touchKeySlider(panel, R.string.touch_key_size, smallest, largest, now.scale);
@@ -1933,6 +1930,9 @@ public class MainActivity extends Activity
     private android.widget.SeekBar touchKeySlider(LinearLayout panel, int label, int low, int high, double value) {
         LinearLayout row = new LinearLayout(this);
         row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        float dp = getResources().getDisplayMetrics().density;
+        row.setMinimumHeight(Math.round(36 * dp));   // 滑杆本身只有十几 dp 高，行高撑到手指能点准
+        row.setPadding(Math.round(12 * dp), 0, Math.round(4 * dp), 0);
         android.widget.TextView text = new android.widget.TextView(this);
         text.setTextColor(0xFFFFFFFF);
         row.addView(text, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 2));
@@ -1949,7 +1949,7 @@ public class MainActivity extends Activity
             public void onStartTrackingTouch(android.widget.SeekBar bar) { }
             public void onStopTrackingTouch(android.widget.SeekBar bar) { }
         });
-        row.addView(slider, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 3));
+        row.addView(slider, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 3));
         panel.addView(row);
         return slider;
     }
@@ -1991,7 +1991,7 @@ public class MainActivity extends Activity
         if (w == 0 || h == 0 || high < low) return;
         float left = (rw - w) / 2f, centre = (rh - h) / 2f;
         Integer best = null;
-        for (int top = low; top <= high; top += Math.max(1, h / 4)) {
+        for (int top = low; top <= high; top += Math.max(1, Math.round(2 * getResources().getDisplayMetrics().density))) {
             boolean covers = false;
             for (TouchPad.Control c : touchPad.pad().controls())
                 covers |= c.x + c.radius > left && c.x - c.radius < left + w && c.y + c.radius > top && c.y - c.radius < top + h;
