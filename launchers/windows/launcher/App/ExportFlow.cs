@@ -514,7 +514,7 @@ public sealed partial class EnvironmentWindow
             var hint = new WrapPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(28, -4, 0, 0) };
             hint.Children.Add(new TextBlock { Text = T("export.sign.option.appleId.note"), FontSize = 12, Foreground = Brush.Parse("#A8A6A1"), TextWrapping = TextWrapping.Wrap,
                 VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) });
-            hint.Children.Add(InlineButton("action.open_impactor", OpenBundledImpactor, "exportgame.open_impactor", File.Exists(BundledImpactor)));
+            hint.Children.Add(InlineButton(AppleLoginActionKey, () => OpenAppleLoginOrImpactor(), "exportgame.open_impactor", AppleLoginAvailable));
             signs.Children.Add(hint);
         }
         signs.Children.Add(ExportOption("exportSign", "export.sign.option.devCert", sign == ExportChoice.DevCert, CertImported, () => exportSignPick = ExportChoice.DevCert, "exportgame.sign.devCert"));
@@ -692,7 +692,7 @@ public sealed partial class EnvironmentWindow
             {
                 var acts = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
                 if (code is "shell_install_required" or "shell_update_required") acts.Children.Add(Action("export.device.openConsole", () => OpenConsoleFor(device)));
-                if (code is "apple_not_signed_in" or "apple_session_expired" or "apple_team_not_chosen") acts.Children.Add(Action("action.open_impactor", OpenBundledImpactor, File.Exists(BundledImpactor)));   // 登录好点「重试」
+                if (code is "apple_not_signed_in" or "apple_session_expired" or "apple_team_not_chosen") acts.Children.Add(Action(AppleLoginActionKey, () => OpenAppleLoginOrImpactor(expired: true), AppleLoginAvailable));   // 登录好点「重试」
                 var retry = Action("phone.retry", () => { RunExportRow(run, game, device, chain: false); Render(); }, !PhonePushing(game.Id) || installDevice != device);
                 AutomationId(retry, "exportgame.retry." + device);
                 acts.Children.Add(retry);

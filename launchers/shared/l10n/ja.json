@@ -323,7 +323,6 @@
   "export.platform.ohos": "HarmonyOS",
   "export.note.ios": "iPhone と iPad の両方で使える 1 つのアプリ",
   "export.note.mac_only": "Mac のみ",
-  "export.note.apple_not_linux": "Linux では書き出せません。Mac か Windows PC を使ってください",
   "export.note.tvos_win": "Apple TV 用インストーラ（.ipa、ゲームのリソース入り）を書き出します。自分の署名ツールで署名してテレビにインストールしてください",
   "export.done.tvos_win": "Apple TV 用インストーラ（.ipa）をライブラリの「S2Arm Apple TV Export」フォルダに書き出しました。ゲームのリソースも入っています。自分の署名ツールで署名して Apple TV にインストールすれば遊べます。Switch 2 のゲームの署名には有料の開発者アカウントが必要です。",
   "export.soon": "計画中",

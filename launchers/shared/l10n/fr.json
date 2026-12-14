@@ -323,7 +323,6 @@
   "export.platform.ohos": "HarmonyOS",
   "export.note.ios": "Une app pour iPhone et iPad",
   "export.note.mac_only": "Uniquement sur Mac",
-  "export.note.apple_not_linux": "Indisponible sous Linux : utilisez un Mac ou un PC Windows",
   "export.note.tvos_win": "Exporte un programme d'installation Apple TV (.ipa, ressources du jeu incluses) : signez-le avec votre propre outil et installez-le sur le téléviseur",
   "export.done.tvos_win": "Le programme d'installation Apple TV (.ipa) est prêt dans le dossier « S2Arm Apple TV Export » de la bibliothèque, avec les ressources du jeu : signez-le avec votre propre outil et installez-le sur l'Apple TV pour jouer. Signer des jeux Switch 2 nécessite un compte développeur payant.",
   "export.soon": "Prévu",

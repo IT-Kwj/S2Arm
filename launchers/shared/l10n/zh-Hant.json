@@ -363,7 +363,6 @@
   "export.fail.android.reason.other": "沒認出具體原因。也可以按下面三步手動把兩個檔案拷進手機，或點「故障報修」發給我們。",
   "export.note.ios": "一個包，iPhone 和 iPad 都能裝",
   "export.note.mac_only": "僅 Mac 可出",
-  "export.note.apple_not_linux": "Linux 上不能出：請用 Mac 或 Windows",
   "export.soon": "計畫中",
   "export.hint": "大遊戲第一次出包要幾十分鐘，請插上電源、別讓電腦睡眠。可以一次放進多款遊戲，連續出包。",
   "export.block.no_platform": "先勾選要出包的平臺。",

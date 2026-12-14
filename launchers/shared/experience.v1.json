@@ -1291,7 +1291,6 @@
       {"id": "export.fail.android.reason.other", "zh-Hans": "没认出具体原因。也可以按下面三步手动把两个文件拷进手机，或点「故障报修」发给我们。", "en": "We couldn't tell exactly why. You can also copy the two files to the phone yourself with the three steps below, or click \"Report a problem\" to send it to us."},
       {"id": "export.note.ios", "zh-Hans": "一个包，iPhone 和 iPad 都能装", "en": "One app for both iPhone and iPad"},
       {"id": "export.note.mac_only", "zh-Hans": "仅 Mac 可出", "en": "Only on a Mac"},
-      {"id": "export.note.apple_not_linux", "zh-Hans": "Linux 上不能出：请用 Mac 或 Windows", "en": "Not available on Linux: use a Mac or a Windows PC"},
       {"id": "export.soon", "zh-Hans": "计划中", "en": "Planned"},
       {"id": "export.hint", "zh-Hans": "大游戏首次出包可能需要几十分钟，请接通电源并保持电脑唤醒；可放入多款游戏连续出包", "en": "A large game's first export takes tens of minutes; keep the PC plugged in and awake. Add several games to export in a row"},
       {"id": "export.block.no_platform", "zh-Hans": "先勾选要出包的平台", "en": "Choose a platform first"},

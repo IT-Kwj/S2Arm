@@ -39,6 +39,8 @@ public sealed partial class EnvironmentWindow : Window
 
     public EnvironmentWindow()
     {
+        // 窗口 / 任务栏图标：Windows 用 S2Arm.exe 自带的；Linux 不设就是通用齿轮图标（_NET_WM_ICON，12-07 玩家反馈）
+        if (OperatingSystem.IsLinux()) Icon = new WindowIcon(Avalonia.Platform.AssetLoader.Open(new Uri("avares://S2Arm/Assets/AppIcon.png")));
         using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("S2Arm.experience.v1.json")
             ?? throw new FileNotFoundException("Shared experience resource is missing.");
         using var reader = new StreamReader(stream);
@@ -479,6 +481,7 @@ public sealed partial class EnvironmentWindow : Window
         locations.Children.Add(SettingRow(T("settings.locations.space"), libraryId is null ? T("settings.locations.not_set") : null,
             libraryId is null ? null : Action("storage.open", OpenStorage, !libraryBusy)));   // 没库时存储总览只有空页，先写「还没设置」，建好库再给按钮
         body.Children.Add(Card(locations));
+        if (OperatingSystem.IsLinux()) body.Children.Add(LinuxMetalCard());
 
         // 密钥（原在游戏库页状态卡）：状态 + 导入
         if (catalog is not null)
