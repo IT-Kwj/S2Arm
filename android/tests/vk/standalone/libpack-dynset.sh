@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 S2Arm contributors
 # 门禁间接：android/tests/vk/run.sh 默认档按 standalone/*.sh 通配逐个跑，单跑用 --libpack-dynset。
+# 模拟档不适用 ssbo_align_256：本夹具的着色器按存储缓冲 16 字节对齐编，设备要 256 时引擎按设计不画偏移没对齐的那笔
 # LibPack Dyn-UBO independent DescriptorSet split end-to-end Lavapipe + VVL + SyncVal test
 # + cross-process driver cache domain isolation (OFF hot -> ON first -> ON hot -> ON hot2 -> OFF return + overflow).
 set -euo pipefail
