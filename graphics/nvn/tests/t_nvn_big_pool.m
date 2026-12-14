@@ -157,6 +157,12 @@ static int child(int chunks) {
           for (int q=0;q<g_nbig;q++) if (g_big[q].mem==m5) { full5 = g_big[q].full; for (id<MTLBuffer> o in g_big[q].old) o5 += o.length; } pthread_mutex_unlock(&g_mu);
           CHECK(n5 == 5 && s5 + o5 == 480*MB && !full5,"㉗ 逼近门槛、块合计远小于池长（#2628）：896 MB 池查 5 个步长 %d 个 %llu MB + 旧 %llu MB、整池缓冲 %s（期望 5 个 480 MB、无；照旧条件第 1 次查找就改整池是 1 个 896 MB、有）",
                 n5,(unsigned long long)(s5/MB),(unsigned long long)(o5/MB),full5?"有":"无"); g_big_budget_test = 0; }
+        {   // ㉚ 门槛留的余量 = 上限的 10% 与池长一半里大的（手算，MB）。反证：只留 10% → 第 1、3、5 行红（4915、7373、540）
+          static const struct { uint64_t lim, pool, want; } t[] = {{5461, 1450, 4736}, {8192, 1450, 7373}, {8192, 3500, 6442}, {5461, 896, 4915}, {600, 1450, 0}};
+          g_big_budget_test = 0;
+          for (unsigned i = 0; i < sizeof t / sizeof *t; i++) { g_big_limit_test = t[i].lim*MB; uint64_t got = (big_budget(t[i].pool*MB) + MB/2) / MB;
+            CHECK(got == t[i].want, "㉚ 上限 %llu、池 %llu MB：门槛 %llu MB（期望 %llu）", (unsigned long long)t[i].lim, (unsigned long long)t[i].pool, (unsigned long long)got, (unsigned long long)t[i].want); }
+          g_big_limit_test = 0; }
         printf("%s t_nvn_big_pool 子进程（缓冲合计上限）：%u 项，%u 项失败\n",failures?"✗":"✓",checks,failures); return failures!=0;
     }
     if (chunks == 2) {   // ⑱ 状态表（快照 gfx_state.bin / 帧录 state.bin）存取大池：存整池一条、不存块

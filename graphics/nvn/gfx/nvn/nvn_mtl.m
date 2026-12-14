@@ -1487,11 +1487,12 @@ static int big_new(big_pool *b, uintptr_t lo, uintptr_t hi, uintptr_t end) {   /
     [g_keep addObject:buf]; g_big_chunks++; b->made += end - lo;
     (void)hi; return g_npool - 1;
 }
-// 大池改整池的门槛（big_lookup）：设备 GPU 已分配不越过建议上限的 90%。g_big_budget_test 非 0 时用它（单测按手算的切换点设，t_nvn_big_pool ㉒ ㉓ ㉖）
+// 大池改整池的门槛（big_lookup）：离建议上限留「上限的 10%」与「池长一半」里大的那个。记下要改之后，同一次提交里剩下的查找还会建块：
+//   01004D300C5AE000（池 1450 MB）记下后又建 510 MB，上限 8192 的机器已分配顶到 8104；上限 5461 的机器只留 10%（546 MB）就不够稳。g_big_budget_test 非 0 时用它（单测按手算的切换点设，t_nvn_big_pool ㉒ ㉓ ㉖）
 static uint64_t g_big_budget_test;
-static uint64_t big_budget(void) { return g_big_budget_test ? g_big_budget_test : (uint64_t)g_dev.recommendedMaxWorkingSetSize / 10 * 9; }
 static uint64_t g_big_limit_test;   // 同上：建议上限（切换后还放不放得下整池）
 static uint64_t big_limit(void) { return g_big_limit_test ? g_big_limit_test : (uint64_t)g_dev.recommendedMaxWorkingSetSize; }
+static uint64_t big_budget(uint64_t pool) { uint64_t l = big_limit(), room = MAX(l / 10, pool / 2); return g_big_budget_test ? g_big_budget_test : l > room ? l - room : 0; }
 // 大池里 [addr, addr + len) 的条目：所在步长的块，没有就建、不够长就加长（加长：旧块已经编进去的命令照用，旧缓冲随池走）；超出池尾 -1。调用方持 g_mu
 // 提交开头改整池（want，big_lookup 记的）：等已交的命令执行完，放掉这个池的块和加长替下的旧块，再建整池一个缓冲。
 //   内容不动：都是游戏内存上的零拷贝缓冲。每个池至多一次。整池建不出来：记一条红，之后照旧按需建块、没有上限
@@ -1556,9 +1557,9 @@ static int big_lookup(big_pool *b, uint64_t addr, uint64_t len) {
     //   已分配 3822 MB（门槛 7372）时改整池，已分配跳到 7284 MB、整池锁页，系统换页，下一帧首遇建管线一帧 44 秒。改整池只在它更省时才划算，两条同时成立才改：
     //   ① 接着建块会越过门槛（已分配 + 这一块 > big_budget）；② 这个池的缓冲合计（块 + 替下的旧块，b->made）再加这一块超过池长（到期后整池一个缓冲比块省）。
     //   ① 不成立：离上限远，块只锁用到的（#2194）；② 不成立：块比整池省，改了只会更快顶到上限，照建块
-    if (!b->want && !b->nofull && !b->dead && (uint64_t)g_dev.currentAllocatedSize + (end - lo) > big_budget() && b->made + (end - lo) > (uint64_t)(b->b - b->a)
+    if (!b->want && !b->nofull && !b->dead && (uint64_t)g_dev.currentAllocatedSize + (end - lo) > big_budget((uint64_t)(b->b - b->a)) && b->made + (end - lo) > (uint64_t)(b->b - b->a)
         && (uint64_t)(b->b - b->a) <= ((uint64_t)g_dev.maxBufferLength & ~(uint64_t)(getpagesize() - 1))) {
-        b->want = 1; b->mark = b->made; MLOG("memory pool %p+%llu MB: its chunks would come to %llu MB with this one (they overlap and each counts in full), more than the pool itself, and GPU allocated is nearing the device limit (%llu MB before this, switch point %llu MB = 90%% of the recommended working set): one buffer over the whole pool from the next submission on", b->mem, (unsigned long long)((b->hi - b->lo) >> 20), (unsigned long long)((b->made + (end - lo)) >> 20), (unsigned long long)((uint64_t)g_dev.currentAllocatedSize >> 20), (unsigned long long)(big_budget() >> 20));
+        b->want = 1; b->mark = b->made; MLOG("memory pool %p+%llu MB: its chunks would come to %llu MB with this one (they overlap and each counts in full), more than the pool itself, and GPU allocated is nearing the device limit (%llu MB before this, switch point %llu MB, device limit %llu MB): one buffer over the whole pool from the next submission on", b->mem, (unsigned long long)((b->hi - b->lo) >> 20), (unsigned long long)((b->made + (end - lo)) >> 20), (unsigned long long)((uint64_t)g_dev.currentAllocatedSize >> 20), (unsigned long long)(big_budget((uint64_t)(b->b - b->a)) >> 20), (unsigned long long)(big_limit() >> 20));
     }
     int n = big_new(b, lo, lo + BIG_S, end); if (n < 0) return i >= 0 && addr + len <= g_pools[i].hi ? i : -1;
     if (i >= 0) {   // 加长：新条目挪进旧位（地址起点不变，下标索引仍有序），旧缓冲留到池走
