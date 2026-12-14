@@ -674,9 +674,14 @@ NVN(nvnSamplerPoolGetSize, int, const NVNsamplerPool *sp) { return ((const dpool
 
 // ---------- Textures ----------
 #define TB(b) ((tex_builder_t *)(b))
-// 宽画布（安卓直连）：规则见 nvn_wide.h。s2a_screen_w 只有安卓原生层有（弱符号，iOS / Mac 为空 → 宽屏不开，全部原样）。
+// 宽画布（安卓 / 鸿蒙直连）：规则见 nvn_wide.h。苹果不走：那边由回放层放宽（widen_glue.inc 建放宽存储、按贴图换算视口和上屏裁剪），
+//   这里再放一次就叠成两层——裁剪框 1920 → 2346 → 2867，上屏取到没画的列、画面横向压窄。
+#if defined(__APPLE__)
+static int wide_w(void) { return 0; }
+#else
 extern int s2a_screen_w(void) __attribute__((weak));
 static int wide_w(void) { return nvn_wide_w(s2a_screen_w ? s2a_screen_w() : 0); }
+#endif
 static _Atomic int g_wide_video_frame;   // 本帧有视频面写入（解码/清零/拷贝）；只在宽屏开时记
 static void wide_note_write(const tex_t *t) { if (t && nvn_wide_mark_video(wide_w(), 0, &t->d)) atomic_store(&g_wide_video_frame, 1); }
 
