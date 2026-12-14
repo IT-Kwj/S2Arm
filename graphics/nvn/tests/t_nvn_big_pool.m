@@ -21,15 +21,16 @@
 //      大池记录 1（整池）、池表 0 条；存之前没查到过的 500 MB 处按长度 1 查：查到、往后可读 ≥ 64 MB、不走地址兜底。反证：nvn_frame_rec.inc 照块写 → 两项红
 //   ㉒ ㉓ 一个大池的零拷贝缓冲合计有上限（子进程）：块互相重叠、加长替下的旧缓冲也活着，设备的 GPU 已分配对每个按整块长度记。两条同时成立才改包整池一个缓冲（12-06 #2628）：
 //      再建这一块会让设备 GPU 已分配越过门槛（big_budget，平时 = 建议上限的 90%；这里 g_big_budget_test 按手算的切换点设），且这个池的缓冲合计再加这一块超过池长。
-//      ㉒ 896 MB 池 56 个步长跳着各查一次（长度 1）：9 块 864 + 整池 896 = 1760 MB；㉓ 640 MB 池同一步长读 16、32 … 480 MB：块 160 + 整池 640 + 旧缓冲 320 = 1120 MB。
+//      ㉒ 896 MB 池 56 个步长跳着各查一次（长度 1）：10 块 960 MB 时记下要改，下次提交开头只剩整池 896 MB；㉓ 640 MB 池同一步长读 16、32 … 480 MB：同样只剩 640 MB。
+//      切换时两份不许并存（0.7.3～0.8.2 当场建整池、块再活两次提交，8 GB 机一切换就越过上限停局）：㉒ 判切换后的设备总量。反证：切换处不先放块 → ㉒ 红（多 1856 MB）
 //   ㉗ 逼近门槛但块合计远小于池长时不改整池（#2628 iPhone Duo：块 1440 MB、池 3500 MB 时改整池，已分配 3822 → 7284 MB、换页、一帧 44 秒）：门槛已越过（查找前设备总量 + 48 MB），
 //      896 MB 池查 5 个步长 → 5 块 480 MB、没有整池缓冲。反证：条件去掉「合计超过池长」→ 第 1 次查找就改整池，㉗ 红（1 个 896 MB、有）
 //   ㉖ 离门槛远时不改整池（#2194 Mac 8 GB：改整池后锁页更多、60 → 44 帧）：门槛 = 查找前的设备总量 + 8 GB，896 MB 池同样 56 次查找 → 56 块 5136 MB、没有整池缓冲；
 //      反证：门槛改回「池长一半」→ ㉖ 红（5 个 1280 MB、有整池）
 //      反证：去掉 big_lookup 里改整池那段 → ㉒ 56 个 5136 MB、㉓ 480 + 3360 MB，两项红
-//   ㉔ 改整池后块与旧块按两次提交到期（D-3N8R）：过两次提交（g_sub_serial += 2、pool_reap）后 ㉒ ㉓ 两个池各只剩整池一个缓冲（896 / 640 MB）、旧缓冲 0，
-//      被放掉的 9 块 + 1 块 + 4 个旧缓冲 = 14 个进延后释放队列；查找照常落到整池缓冲。到期前（刚改整池）照旧 10 个 / 2 个 + 旧缓冲（㉒ ㉓ 本身）。
-//      反证：去掉 big_lookup 里改整池时标块到期、旧块 old_dead 那两行 → ㉔ 红（10 个 1760 MB、2 个 800 MB + 320 MB，延后释放 0）
+//   ㉔ 改整池后再过两次提交（g_sub_serial += 2、pool_reap）：㉒ ㉓ 两个池各还是整池一个缓冲（896 / 640 MB）、旧缓冲 0，
+//      没有新对象进延后释放队列；查找照常落到整池缓冲。
+//      反证：去掉 big_swap 里放块那几行 → ㉒ 红（11 个 1856 MB、设备总量多 1856）
 //   ㉕ 旧行为对照与上界：同样 56 次查找「不切换」（nofull，= 0.6.9）合计 5136 MB、没有上界；切换路 ≤ 它，再查一遍仍封顶在池长
 //   反证：s2a_gpu_alloc_bytes 改回只读 currentAllocatedSize → ⑬ ⑮ 红（涨 96 / 48 MB）；nocopy_buf 的 deallocator 不减 → ⑭ ⑮ 红；hle_vk.m 改回直接建 → ⑯ 红
 //   反证：去掉 nvn_be_pool_add_body 里登记大池那段 → ① ② ③ ④ 红（整池一个缓冲）；去掉注销时把旧块缓冲算进被放掉的那两行 → ⑨ 注销后 1 条红；去掉 big_new 建块前的 dm_guest_write_prepare → ⑫ 红
@@ -54,32 +55,36 @@ static int child(int chunks) {
         const uint64_t P = 896 * MB; uint8_t *m = NULL; REQUIRE(!posix_memalign((void **)&m, 16*MB, P)); memset(m, 0, 16384); nvn_be_pool_add(m, P);
         uint64_t dev0 = (uint64_t)g_dev.currentAllocatedSize; int wrong = 0, miss = 0; void *bp; uint64_t off, gpu;
         g_big_budget_test = dev0 + 864*MB + 48*MB;   // 第 9 块建前 768 + 96 = 864 ≤ 912 照建；第 10 块 864 + 96 = 960 > 912，合计 864 + 96 = 960 > 池长 896 → 改整池
-        for (int j = 0; j < 56; j++) { int k = j * 23 % 56;   // 56 个步长各查一次步长中间、不知道读多远；每次跳开 368 MB（23 与 56 互质：每个步长正好一次），不落在上一次查到的那块里
+        for (int j = 0; j < 56; j++) { int k = j * 23 % 56; @autoreleasepool {   // 释放池：生产里每次提交各有一个（nvn_be_sub_begin 之前已排空）。56 个步长各查一次步长中间、不知道读多远；每次跳开 368 MB（23 与 56 互质：每个步长正好一次），不落在上一次查到的那块里
             uint64_t a = (uint64_t)(uintptr_t)m + (uint64_t)k * 16*MB + 8*MB;
             if (!mtl_gpu_addr(a, 1, &bp, &off, &gpu)) { miss++; continue; }
-            id<MTLBuffer> bb = (__bridge id<MTLBuffer>)bp; wrong += (uintptr_t)bb.contents + off != (uintptr_t)a || gpu != bb.gpuAddress + off || bb.length - off < (P - ((uint64_t)k * 16*MB + 8*MB) < 64*MB ? P - ((uint64_t)k * 16*MB + 8*MB) : 64*MB);
+            id<MTLBuffer> bb = (__bridge id<MTLBuffer>)bp; wrong += (uintptr_t)bb.contents + off != (uintptr_t)a || gpu != bb.gpuAddress + off || bb.length - off < (P - ((uint64_t)k * 16*MB + 8*MB) < 64*MB ? P - ((uint64_t)k * 16*MB + 8*MB) : 64*MB); }
+            if (j == 9) { uint64_t sb = 0; int nb = 0, fb = 0; pthread_mutex_lock(&g_mu); for (int i=0;i<g_npool;i++) if (g_pools[i].key==m) { nb++; sb += g_pools[i].buf.length; } for (int q=0;q<g_nbig;q++) if (g_big[q].mem==m) fb = g_big[q].full; pthread_mutex_unlock(&g_mu);
+                CHECK(nb == 10 && sb == 960*MB && !fb,"㉒ 第 10 次查找（两条成立，提交没完）：%d 个 %llu MB、整池缓冲 %s（期望 10 个 960 MB、无：块还在用，不许两份并存）",nb,(unsigned long long)(sb/MB),fb?"有":"无");
+                nvn_be_sub_begin(); nvn_be_sub_commit(); uint64_t da = (uint64_t)g_dev.currentAllocatedSize - dev0;
+                CHECK(da >= P && da < P + 64*MB,"㉒ 下次提交开头改整池：设备总量比建块前多 %llu MB（期望 896～960：块先放掉再建整池；并存是 960 + 896 = 1856）",(unsigned long long)(da/MB)); }
         }
         uint64_t sum = 0, olds = 0; int n = 0; pthread_mutex_lock(&g_mu); for (int i=0;i<g_npool;i++) if (g_pools[i].key==m) { n++; sum += g_pools[i].buf.length; }
         int full = 0; for (int q=0;q<g_nbig;q++) if (g_big[q].mem==m) { full = g_big[q].full; for (id<MTLBuffer> o in g_big[q].old) olds += o.length; } pthread_mutex_unlock(&g_mu);
         uint64_t dd = (uint64_t)g_dev.currentAllocatedSize - dev0;
         CHECK(!miss && !wrong,"㉒ 896 MB 池 56 个步长各查一次（长度 1）：查不到 %d、地址不对或往后读不到 64 MB 的 %d（期望 0、0）",miss,wrong);
         // 手算：前 9 次各建一块 96 MB（步长 0、23、46、13、36、3、26、49、16，都不到池尾截断处，合计 864 MB），第 10 块时两条都成立（见上）→ 改整池：
-        //   9 块 + 整池 1 个 = 10 个、864 + 896 = 1760 MB。设备总量涨幅只报不判
-        CHECK(sum + olds == 1760*MB && n == 10 && full,"㉒ 查完：这个池的零拷贝缓冲 %d 个合计 %llu MB + 旧缓冲 %llu MB、整池缓冲 %s（期望 10 个 1760 MB、有；不设上限是 56 个 5136 MB）；设备总量涨 %llu MB",n,(unsigned long long)(sum/MB),(unsigned long long)(olds/MB),full?"有":"无",(unsigned long long)(dd/MB));
+        //   这次照建（10 块 960 MB），下次提交开头块全放掉、只剩整池 896 MB，后 46 次查找都落到它。设备总量涨幅在切换那一刻判（见上）
+        CHECK(sum + olds == 896*MB && n == 1 && full,"㉒ 查完：这个池的零拷贝缓冲 %d 个合计 %llu MB + 旧缓冲 %llu MB、整池缓冲 %s（期望 1 个 896 MB、有；不设上限是 56 个 5136 MB）；设备总量涨 %llu MB",n,(unsigned long long)(sum/MB),(unsigned long long)(olds/MB),full?"有":"无",(unsigned long long)(dd/MB));
         const uint64_t P2 = 640 * MB; uint8_t *m2 = NULL; REQUIRE(!posix_memalign((void **)&m2, 16*MB, P2)); nvn_be_pool_add(m2, P2);   // ㉓ 同一步长越读越远：每次加长都替下一个旧缓冲
         dev0 = (uint64_t)g_dev.currentAllocatedSize; miss = wrong = 0;
         g_big_budget_test = dev0 + 576*MB;   // 读 144 MB 建 160 时 320 + 160 = 480 ≤ 576 照建；读 176 MB 要 192 时 480 + 192 = 672 > 576，合计 672 > 池长 640 → 改整池
-        for (int j = 1; j <= 30; j++) { uint64_t a = (uint64_t)(uintptr_t)m2, len = (uint64_t)j * 16*MB;
+        for (int j = 1; j <= 30; j++) { @autoreleasepool { uint64_t a = (uint64_t)(uintptr_t)m2, len = (uint64_t)j * 16*MB;
             if (!mtl_gpu_addr(a, len, &bp, &off, &gpu)) { miss++; continue; }
-            id<MTLBuffer> bb = (__bridge id<MTLBuffer>)bp; wrong += (uintptr_t)bb.contents + off != (uintptr_t)a || bb.length - off < len; }
+            id<MTLBuffer> bb = (__bridge id<MTLBuffer>)bp; wrong += (uintptr_t)bb.contents + off != (uintptr_t)a || bb.length - off < len; } if (j == 11) { nvn_be_sub_begin(); nvn_be_sub_commit(); } }
         sum = olds = 0; n = 0; pthread_mutex_lock(&g_mu); for (int i=0;i<g_npool;i++) if (g_pools[i].key==m2) { n++; sum += g_pools[i].buf.length; }
         full = 0; for (int q=0;q<g_nbig;q++) if (g_big[q].mem==m2) { full = g_big[q].full; for (id<MTLBuffer> o in g_big[q].old) olds += o.length; } pthread_mutex_unlock(&g_mu);
         dd = (uint64_t)g_dev.currentAllocatedSize - dev0;
         // 手算（块长 = 要读的长度向上取步长再多一个步长；已有的块够长就用它）：读 16 MB 建 32 MB，读 32 MB 用它；读 48 MB 建 64 MB（32 被替下），读 64 MB 用它；读 80 MB 建 96 MB；
-        //   读 112 MB 建 128 MB、读 144 MB 建 160 MB（合计 32 + 64 + 96 + 128 + 160 = 480，没越过门槛也没超过池长，照建）；读 176 MB 要 192 MB、两条都成立 → 改整池。
-        //   留在表里：160 MB 的块 + 整池 640 = 800 MB；旧缓冲 32 + 64 + 96 + 128 = 320 MB；合计 1120 MB（块的取整规则一动这里就变）
-        CHECK(!miss && !wrong && sum == 800*MB && olds == 320*MB && n == 2 && full,"㉓ 640 MB 池同一步长读 16、32 … 480 MB：查不到 %d、不对 %d；缓冲 %d 个合计 %llu MB + 旧缓冲 %llu MB、整池缓冲 %s（期望 2 个 800 MB + 320 MB、有；不设上限是 480 + 3360 MB）；设备总量涨 %llu MB",miss,wrong,n,(unsigned long long)(sum/MB),(unsigned long long)(olds/MB),full?"有":"无",(unsigned long long)(dd/MB));
-        // ㉔ 过两次提交：改整池时到期的块与旧块走了，只剩整池缓冲
+        //   读 112 MB 建 128 MB、读 144 MB 建 160 MB（合计 32 + 64 + 96 + 128 + 160 = 480，没越过门槛也没超过池长，照建）；读 176 MB 要 192 MB、两条都成立 → 这次照建，
+        //   下次提交开头块与 5 个旧缓冲（32 + 64 + 96 + 128 + 160）全放掉，只剩整池 640 MB
+        CHECK(!miss && !wrong && sum == 640*MB && olds == 0 && n == 1 && full,"㉓ 640 MB 池同一步长读 16、32 … 480 MB：查不到 %d、不对 %d；缓冲 %d 个合计 %llu MB + 旧缓冲 %llu MB、整池缓冲 %s（期望 1 个 640 MB + 0、有；不设上限是 480 + 3360 MB）；设备总量涨 %llu MB",miss,wrong,n,(unsigned long long)(sum/MB),(unsigned long long)(olds/MB),full?"有":"无",(unsigned long long)(dd/MB));
+        // ㉔ 改整池后再过两次提交：还是整池一个缓冲，没有新的进延后释放
         pthread_mutex_lock(&g_deferred_mu); unsigned long d0 = (unsigned long)g_deferred.count; pthread_mutex_unlock(&g_deferred_mu);
         pthread_mutex_lock(&g_mu); g_sub_serial += 2; pool_reap(0, 0); pthread_mutex_unlock(&g_mu);
         pthread_mutex_lock(&g_deferred_mu); unsigned long d1 = (unsigned long)g_deferred.count; pthread_mutex_unlock(&g_deferred_mu);
@@ -88,8 +93,8 @@ static int child(int chunks) {
         for (int q=0;q<g_nbig;q++) { for (id<MTLBuffer> o in g_big[q].old) { if (g_big[q].mem==m) o1 += o.length; if (g_big[q].mem==m2) o2 += o.length; } } pthread_mutex_unlock(&g_mu);
         int hit1 = mtl_gpu_addr((uint64_t)(uintptr_t)m + 700*MB, 64, &bp, &off, &gpu) && ((__bridge id<MTLBuffer>)bp).length == P && off == 700*MB;
         int hit2 = mtl_gpu_addr((uint64_t)(uintptr_t)m2 + 16, 64, &bp, &off, &gpu) && ((__bridge id<MTLBuffer>)bp).length == P2 && off == 16;
-        CHECK(n1 == 1 && s1 == P && o1 == 0 && n2 == 1 && s2 == P2 && o2 == 0 && d1 - d0 == 14 && hit1 && hit2,
-              "㉔ 过两次提交：896 MB 池 %d 个 %llu MB + 旧 %llu MB、640 MB 池 %d 个 %llu MB + 旧 %llu MB、进延后释放 %lu 个、查找落到整池 %d %d（期望 1 个 896 + 0、1 个 640 + 0、14、1 1；不放是 10 个 1760、2 个 800 + 320、0）",
+        CHECK(n1 == 1 && s1 == P && o1 == 0 && n2 == 1 && s2 == P2 && o2 == 0 && d1 - d0 == 0 && hit1 && hit2,
+              "㉔ 过两次提交：896 MB 池 %d 个 %llu MB + 旧 %llu MB、640 MB 池 %d 个 %llu MB + 旧 %llu MB、进延后释放 %lu 个、查找落到整池 %d %d（期望 1 个 896 + 0、1 个 640 + 0、0、1 1）",
               n1,(unsigned long long)(s1/MB),(unsigned long long)(o1/MB),n2,(unsigned long long)(s2/MB),(unsigned long long)(o2/MB),d1 - d0,hit1,hit2);
         // ㉕ 拿旧行为作对照（11-24 坑记录：只验新机制自洽会漏「改了反而更糟」）：同样 896 MB、同样 56 次查找，「不切换、只建块」（该池 nofull，等于 0.6.9 的行为）
         //   每块盖到要读的末尾再多一个步长、不知道读多远的给 64 MB，跳开 368 MB 的 56 次查找各建一块（32～96 MB，
