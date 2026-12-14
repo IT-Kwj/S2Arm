@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "pack/jobs"))
 from launchers.linux import bundle_linux  # noqa: E402
+import check_bundle  # noqa: E402
 import devcert  # noqa: E402
 
 
@@ -89,6 +90,42 @@ class CheckInputs(unittest.TestCase):
     def test_no_android_engine_refused(self):
         with self.assertRaisesRegex(SystemExit, "S2A_ANDROID_ENGINE_DIR"):
             self.check(engine=None)
+
+
+class CheckBundle(unittest.TestCase):
+    """成品核对：期望手写——0.8.3 两个附件各缺的那一套要点名报出来"""
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        for rel, _, runs in check_bundle.COMMON + check_bundle.IPHONE + check_bundle.ANDROID:
+            path = self.root / rel
+            if runs is None:
+                path.mkdir(parents=True); path = path / "x"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"x"); path.chmod(0o755 if runs else 0o644)
+
+    def test_complete(self):
+        self.assertEqual(check_bundle.missing(self.root), [])
+        self.assertEqual(check_bundle.main([str(self.root)]), 0)
+
+    def test_android_set_missing_like_083_appimage(self):
+        for rel in ("Engine/android/tools/make_pack.py", "Engine/Binaries/Prepare/dsh_vklib/dsh_vklib", "Engine/Binaries/Android/engine/identity.json"):
+            (self.root / rel).unlink()
+        lost = check_bundle.missing(self.root)
+        self.assertEqual(len(lost), 3)
+        self.assertTrue(all(line.startswith("安卓包：") for line in lost), lost)
+        self.assertEqual(check_bundle.main([str(self.root)]), 1)
+
+    def test_iphone_shell_and_version_missing_like_083_tar(self):
+        (self.root / "Shell/manifest.json").unlink(); (self.root / "version.txt").unlink()
+        self.assertEqual([line.split("：")[0] for line in check_bundle.missing(self.root)], ["两种包都要", "iPhone 包"])
+
+    def test_empty_file_and_no_exec_bit(self):
+        (self.root / "Engine/android/tools/make_pack.py").write_bytes(b"")
+        (self.root / "darling/proot").chmod(0o644)
+        lost = "\n".join(check_bundle.missing(self.root))
+        self.assertIn("make_pack.py）没有或是空的", lost); self.assertIn("proot）没有执行权限", lost)
 
 
 class AppRun(unittest.TestCase):

@@ -121,7 +121,7 @@ def bundle(target):
     import dmsh_chain
     dotnet_publish(dn, "graphics/tools/direct/vklib/S2A.DshVkLib.csproj", stage / "dsh_vklib", "dsh_vklib.log")
     win.copy_exe(stage / "dsh_vklib", tools / "dsh_vklib", "dsh_vklib")
-    win.vklib_stamp(tools / "dsh_vklib", tools / "dsh_vklib/dsh_vklib", dmsh_chain.xlate_fp(), dotnet_exe=dotnet())
+    win.vklib_stamp(tools / "dsh_vklib", tools / "dsh_vklib/dsh_vklib", dmsh_chain.xlate_fp(), dotnet_exe=dn)
 
     dotnet_publish(dn, "pack/nx_unpack/nx_unpack.csproj", stage / "nx_unpack", "nx_unpack.log")
     win.copy_exe(stage / "nx_unpack", tools / "nx_unpack", "nx_unpack")

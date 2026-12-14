@@ -35,6 +35,8 @@ sys.path.insert(0, str(ROOT / "launchers/windows"))
 sys.path.insert(0, str(ROOT / "launchers/macos"))
 import bundle_engine   # noqa: E402  文件挑选 / 源码指纹 / engine.json 写法只此一份
 import bundle_win   # noqa: E402  引擎快照（单提交 Git 库算 git 值）、壳号核对与 Windows 同一个函数
+sys.path.insert(0, str(ROOT / "launchers/linux"))
+import check_bundle   # noqa: E402
 sys.path.insert(0, str(ROOT / "pack/jobs"))
 import devcert   # noqa: E402
 import impactor   # noqa: E402
@@ -223,6 +225,9 @@ def bundle(target, portable, runtime, shell, tzdata, fonts, darling):
     (target / "skill/s2arm-operator").mkdir(parents=True)
     shutil.copy2(ROOT / "launchers/macos/skill/s2arm-operator/SKILL.md", target / "skill/s2arm-operator/SKILL.md")
     check_rcodesign(target)
+    lost = check_bundle.missing(target)
+    if lost:
+        raise SystemExit("【红】组装出来缺件，拒打：\n  " + "\n  ".join(lost))
     size = sum(p.stat().st_size for p in target.rglob("*") if p.is_file() and not p.is_symlink())
     say(f"🟢 Linux 启动器目录 → {target}（{size / 2**30:.2f} GB，版本 {ver}）")
     return target

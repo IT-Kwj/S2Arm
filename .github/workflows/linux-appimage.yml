@@ -141,6 +141,7 @@ jobs:
             launchers/linux/bundle_prepare_linux.py \
             launchers/linux/bundle_runtime_linux.py \
             launchers/linux/bundle_linux.py \
+            launchers/linux/check_bundle.py \
             pack/fonts/make_open_fonts.py \
             services/systemdata/make_tzdata.sh; do
             [ -f "$f" ] || { echo "::error::缺少 $f（build_portable.sh 要先合入）"; exit 1; }
@@ -504,6 +505,10 @@ jobs:
           set -euxo pipefail
           file "$S2A_APPIMAGE"
           ls -lh "$S2A_APPIMAGE"
+          # 解开封好的这一个再核：iPhone 包、安卓包两套件缺一件就红，不上传、不附到 Release
+          (cd "$RUNNER_TEMP" && rm -rf squashfs-root && "$GITHUB_WORKSPACE/$S2A_APPIMAGE" --appimage-extract > /dev/null)
+          python3 launchers/linux/check_bundle.py "$RUNNER_TEMP/squashfs-root"
+          rm -rf "$RUNNER_TEMP/squashfs-root"
           python3 - <<'PY'
           import hashlib, json, os, subprocess
           from datetime import datetime, timezone
