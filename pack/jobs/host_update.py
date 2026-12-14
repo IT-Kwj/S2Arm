@@ -221,7 +221,7 @@ def ios_lib_reasons(c, gid, ios=None, want=None):
         why.append("libGen")
     if shader_misses(c, gid)["ios"] > 0 and built_older(c, ios.get("builtBy")):
         why.append("shaderMiss")
-    if ios_runtime_only(c, gid) and built_older(c, ios.get("builtBy")):
+    if (ios_runtime_only(c, gid) or ios_extract_lost(c, gid, ios.get("builtBy"))) and built_older(c, ios.get("builtBy")):
         why.append("shaderGap")
     # 翻译器修复（链号不变、已出的包不会因链号被提示）：维护者清单 translator/xlate_affected.tsv 里这款包之后的修复步有它的键（xlate_affected.affected）
     if not kept and xlate_affected.affected(getattr(c, "engine", None), ios, Path(layout.ios_pack(c, gid)) / "shaders/direct") > 0:
@@ -237,6 +237,23 @@ def ios_runtime_only(c, gid):
     try:
         return (Path(layout.ios_pack(c, gid)) / "shaders/direct/runtime_only.txt").is_file()
     except (Failure, OSError):
+        return False
+
+
+EXTRACT_LOST = ((0, 8, 0), (0, 8, 2))   # 在 Windows 上出包会丢掉一路抽取的发布版（首、尾）；只有这几版出的包才去读随包计数
+
+
+def ios_extract_lost(c, gid, built):
+    """这款的着色器库是不是缺了一路抽取：直连抽取有、S2Arm 抽取 0 支（随包 shaders/direct/direct_lib.json 的 merge 计数）。正常时 S2Arm 抽取覆盖面更大，
+    是 0 就是那一路整步作废。12-13：0.8.0–0.8.2 在 Windows 上出的包都这样（抽取收尾删不掉还开着的文件），一款 115 支只剩 3 支，链号、代数都没变。
+    built = 出包时的启动器版本（builtBy）：别的版本出的不读资源包里的文件（判更新要秒判）"""
+    got = _vtuple((built or {}).get("version"))
+    if not got or not EXTRACT_LOST[0] <= got <= EXTRACT_LOST[1]:
+        return False
+    try:
+        m = json.loads((Path(layout.ios_pack(c, gid)) / "shaders/direct/direct_lib.json").read_text(encoding="utf-8"))["merge"]
+        return m["direct"] > 0 and m["s2arm"] == 0
+    except (Failure, OSError, ValueError, KeyError, TypeError):
         return False
 
 
