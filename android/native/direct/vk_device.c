@@ -295,7 +295,8 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     enabled_features.textureCompressionASTC_LDR = features.textureCompressionASTC_LDR;
     enabled_features.textureCompressionBC = features.textureCompressionBC;
     enabled_features.occlusionQueryPrecise = features.occlusionQueryPrecise;
-    enabled_features.vertexPipelineStoresAndAtomics = features.vertexPipelineStoresAndAtomics;
+    // debug.s2a.nvk_vstores=0：装成没有顶点写存储的设备（天玑 / 小米 O3 的 Mali 一档），在有这项特性的手机上验顶点存储拆分
+    enabled_features.vertexPipelineStoresAndAtomics = features.vertexPipelineStoresAndAtomics && prop_int("debug.s2a.nvk_vstores", 1) != 0;
     enabled_features.fragmentStoresAndAtomics = features.fragmentStoresAndAtomics;
     enabled_features.shaderTessellationAndGeometryPointSize = features.shaderTessellationAndGeometryPointSize;
     enabled_features.shaderStorageImageMultisample = features.shaderStorageImageMultisample;

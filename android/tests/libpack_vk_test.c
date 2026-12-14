@@ -578,6 +578,23 @@ int main(void) {
         int rc = s2a_libpack_program_v1(lp, keys, 0x3 /* vs|fs */, NULL, 1, "sha256-aaa", "closure-x", &j, &jl, w, sizeof w);
         CHECK(rc == 0 && j && jl == strlen((const char *)j), "vs+fs program → HIT, NUL-terminated v1 bytes");
         CHECK(s2a_libpack_hits() == h0 + 1, "hit counter +1");
+        {   // 顶点段写存储（这份 _b.spv 带可写 sbuf reg7）× 本机档案 supportsVertexStoreAndAtomics：
+            //   假 → 拒收、来由 vertex_stores_unsupported、计数 +1（12-08 MateBook 库件交给驱动必建不成、绘制被跳过）；真 → 照常命中
+            static const char P_OFF[] = "{\"schema\":\"x\",\"capabilities\":{\"supportsVertexStoreAndAtomics\":false}}";
+            static const char P_ON[] = "{\"schema\":\"x\",\"capabilities\":{\"supportsVertexStoreAndAtomics\":true}}";
+            const struct s2a_libpack_gfx g_off = { .topology = "Triangles", .profile_json = P_OFF, .profile_bytes = sizeof P_OFF - 1 }, g_on = { .topology = "Triangles", .profile_json = P_ON, .profile_bytes = sizeof P_ON - 1 };
+            uint8_t *vj = NULL; size_t vjl = 0; char vw[192] = ""; const uint64_t r0 = s2a_libpack_vertex_stores_refused();
+            CHECK(s2a_libpack_program_v1(lp, keys, 0x3, &g_off, 1, "sha256-aaa", "closure-x", &vj, &vjl, vw, sizeof vw) == -1 && !vj
+                  && strstr(vw, "vertex_stores_unsupported") && s2a_libpack_vertex_stores_refused() == r0 + 1,
+                  "顶点写存储、设备不支持 → REJECT（来由 vertex_stores_unsupported、计数 +1）");
+            if (!strstr(vw, "vertex_stores_unsupported")) printf("  来由：%s\n", vw);
+            CHECK(s2a_libpack_program_v1(lp, keys, 0x3, &g_on, 1, "sha256-aaa", "closure-x", &vj, &vjl, vw, sizeof vw) == 0 && vj,
+                  "顶点写存储、设备支持 → HIT");
+            free(vj);
+            CHECK(s2a_libpack_profile_vertex_stores(P_OFF, sizeof P_OFF - 1) == 0 && s2a_libpack_profile_vertex_stores(P_ON, sizeof P_ON - 1) == 1
+                  && s2a_libpack_profile_vertex_stores("{\"supportsVertexStoreAndAtomics\":false}", 37) == 1 && s2a_libpack_profile_vertex_stores(NULL, 0) == 1,
+                  "档案判据只认 capabilities.supportsVertexStoreAndAtomics；没有 = 不按它拒");
+        }
         CHECK(has(j, "\"schema\":\"s2a-direct-program-v1\""), "v1 schema tag");
         CHECK(has(j, "\"contract\":\"s2a-direct-program-content-v1\""), "content contract tag");
         CHECK(has(j, "\"kind\":\"graphics\""), "graphics kind");

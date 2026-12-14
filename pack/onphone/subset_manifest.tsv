@@ -375,6 +375,7 @@
 文件	compat/tree/src/Ryujinx.Graphics.Shader/Translation/RegisterUsage.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/Translation/ResourceManager.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/Translation/ResourceReservations.cs
+文件	compat/tree/src/Ryujinx.Graphics.Shader/Translation/S2AVertexStoreSplitException.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/Translation/ShaderDefinitions.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/Translation/ShaderHeader.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/Translation/Ssa.cs
