@@ -1880,10 +1880,12 @@ static nvn_gpu_tex create_dense(const tex_t *t, nvn_gpu_tex_desc d);
 static int init_from_storage(const tex_t *t);
 enum { COLD_NO_CONTENT = 1 };
 
-// 仅当本张贴图上传前已在同一 log_span 上于完整发布序号处证明干净且加保护落地、本次确由日志命中重叠事件触发且上传后仍加保护落地，
+// 仅当本张贴图上传前已在同一 log_span 上于完整发布序号处证明干净且加保护落地、本次确由日志命中重叠事件触发，
 // 才保留为「可证的判定后晚到写」；任一上传不满足即清 up_all_late_proven，避免把非日志/未落地/预判定漏判归入 g_sm_late。
+// 「加保护落地」只看上传前（cur_up_proven_ok 在动手之前冻结）：这次重传时游戏还在写、没能重新锁住，只说明下一笔不能信缓存（check_dirty 已置），
+//   不否定这一笔判定时是干净的（#3177 n06ody：vivo 一局 10 次全是这一种，日志序号都恰好前进了）。
 static void note_upload_late(struct rp_res_tls *tl, const struct rp_tex *x) {
-    if (tl->cur_up_proven_ok && tl->cur_dirty_from_log && x->log_ok && !x->unarmed &&
+    if (tl->cur_up_proven_ok && tl->cur_dirty_from_log && x->log_ok &&
         tl->cur_dirty_ev_ser > tl->cur_up_proven_ser) {
         if (tl->cur_up_proven_ser < tl->up_min_prev_clean_ser) tl->up_min_prev_clean_ser = tl->cur_up_proven_ser;
         if (tl->cur_dirty_ev_ser < tl->up_min_ev_ser) tl->up_min_ev_ser = tl->cur_dirty_ev_ser;

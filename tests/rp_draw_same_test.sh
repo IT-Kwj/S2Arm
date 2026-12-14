@@ -150,7 +150,7 @@ MUT = (lambda I,S,B,R:[
 ('顶点流：已发不比偏移','graphics/nvn/replay/rp_draw.c',"g_sm.sent_vb[i] == vb_buf[i] && g_sm.sent_vo[i] == vb_off[i]","g_sm.sent_vb[i] == vb_buf[i]"),
 ('存储：不看地址','graphics/nvn/replay/rp_draw.c',"same_list(SM_SB, c, (uint32_t)nb, nb, ba, bl, g_prog)","same_list(SM_SB, c, (uint32_t)nb, 0, ba, bl, g_prog)"),
 ('比对：SM_TEX 晚到不核全量已证明','graphics/nvn/replay/rp_draw.c',"if (g_sm.track.cpu && g_sm_tex_ls_settled && all_proven &&","if (g_sm.track.cpu &&"),
-('比对：SM_TEX 晚到不核加保护落地',R,"tl->cur_dirty_from_log && x->log_ok && !x->unarmed &&","tl->cur_dirty_from_log && x->log_ok &&"),
+('比对：SM_TEX 晚到连重传后没锁住也算红',R,"tl->cur_dirty_from_log && x->log_ok &&","tl->cur_dirty_from_log && x->log_ok && !x->unarmed &&"),
 ('预绑定：核对戳不看日志序号',R,".dirty = nvn_dirty_now(), .lser = lser,",".dirty = nvn_dirty_now(), .lser = 0,"),
 ('预绑定：核对戳不看日志写到一半',R," || nvn_dirty_tracking_unreliable() || !settled"," || nvn_dirty_tracking_unreliable()"),
 ('预绑定：认证不核贴图日志序号',R,"x->check_dirty || x->unarmed || !x->check_lser_ok || x->check_lser != now.lser ||","x->check_dirty ||"),

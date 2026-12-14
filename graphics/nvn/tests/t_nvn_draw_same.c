@@ -551,7 +551,8 @@ static void t_sm_tex_uaf_and_dirty_gates(void) {
         CHECK(rd1[3] == rd0[3] && !g_same_red1[0]);
         rp_draw_same_force = -1;
     }
-    // S7c/S7d/S7e/S7f: 只要包含「加保护未落地 / 日志回退 / 混合晚到+回退 / 未发布(unsettled)命中」，即便全局序号推进也不得归入 late，必须报红。
+    // S7c：判定时干净且锁住、之后才来的写触发重传，重传后没能重新锁住：归入 late，不报红。
+    // S7d/S7e/S7f: 只要包含「日志回退 / 混合晚到+回退 / 未发布(unsettled)命中」，即便全局序号推进也不得归入 late，必须报红。
     for (int kind = 0; kind < 4; kind++) {
         pass_fresh(); memset(g_pg_gen, 0, sizeof g_pg_gen); memset(g_pm_unarmed, 0, sizeof g_pm_unarmed);
         g_pg_tracked = 1; g_buf_cpu_auto = 1; g_dirty_now = 100; g_lser = g_lpub = 12213; g_dirty_map++; g_block_unreliable = 0;
@@ -585,8 +586,14 @@ static void t_sm_tex_uaf_and_dirty_gates(void) {
         CHECK(g_mid_lser_hook == NULL);
         CHECK(sm1[3] == sm0[3] + 1);
         CHECK(kind == 2 ? rp_res_thread_uploads() == up0 + 2 : rp_res_thread_uploads() > up0);
-        CHECK(lt1[3] == lt0[3]);
-        CHECK(rd1[3] == rd0[3] + 1);
+        CHECK(lt1[3] == lt0[3] + (kind == 0));
+        CHECK(rd1[3] == rd0[3] + (kind != 0));
+        if (kind == 0) {   // 没锁住之后不再走短路：那时的写可能进不了日志，拿不出「判定时干净」的证据
+            uint64_t sm2[5], rd2[5], lt2[5];
+            nvn_be_sub_begin(); stream s2 = {0}; q_draw(&s2); end(&s2); nvn_be_exec(s2.b); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+            rp_same_stats(sm2, rd2); rp_same_late(lt2);
+            CHECK(sm2[3] == sm1[3] && lt2[3] == lt1[3] && rd2[3] == rd1[3]);
+        }
         g_lpub = g_lser;
         g_log_fake_on = 0; g_log_fake_bad = 0; g_block_mem = NULL; memset(g_pm_unarmed, 0, sizeof g_pm_unarmed);
         rp_draw_same_force = -1;
