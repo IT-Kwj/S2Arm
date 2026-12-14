@@ -32,6 +32,7 @@ cc -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -We
     -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 \
     "${inc[@]}" "${src[@]/#/$repo/}" -Wl,--gc-sections -lvulkan -lpthread -lm -o "$out/test"
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+. "$repo/android/tests/vk/profile_env.sh"
 printf '%s\n' 'khronos_validation.validate_sync = true' > "$out/vk_layer_settings.txt"
 export VK_LAYER_SETTINGS_PATH="$out/vk_layer_settings.txt"
 failed=0

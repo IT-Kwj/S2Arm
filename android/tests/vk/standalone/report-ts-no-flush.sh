@@ -2,6 +2,7 @@
 # 门禁间接：android/tests/vk/run.sh 默认档按 standalone/*.sh 通配逐个跑，可单跑 --report-ts-no-flush。
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 S2Arm contributors
+# 模拟档不适用 no_calibrated_timestamps：测的就是时间戳能力开着时报告时间戳不切段；没有校准时间戳，引擎不报这项能力
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
 out="${S2A_REPORT_TS_NO_FLUSH_OUT:-$repo/build/vk-report-ts-no-flush}"
@@ -47,6 +48,7 @@ cc -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -We
     -Wl,--gc-sections -lvulkan -lpthread -lm -o "$out/test"
 
 export VK_ICD_FILENAMES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+. "$repo/android/tests/vk/profile_env.sh"
 export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
 cat > "$out/vk_layer_settings.txt" <<'SETTINGS'
 khronos_validation.validate_sync = true
