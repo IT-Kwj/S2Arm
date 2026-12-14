@@ -1755,7 +1755,7 @@ def readiness(c):
         items.append(dict(id=key, ok=bool(ok), waiting=wait, blocking=key == "package" and not ok, title=title, detail=note if ok else "" if wait else detail, who=who,
                           action=None if ok or wait else action, url=None if ok or wait else url))
     import downstream
-    scheme = downstream.requested(c, next((g for g in c.catalog()["games"] if g["id"].upper() == gid.upper()), dict(id=gid)))
+    scheme = downstream.requested(c, next((g for g in c.catalog()["games"] if g["id"].upper() == gid.upper()), dict(id=gid)), "ios")
     if scheme:   # 下游深度方案出的是独立 App（install → downstream.install_ios）：iPhone 版看它自己的出包记录，不看容器件（原先一律报没做好，实际装得上）
         rec = downstream.last_record(c, gid.upper(), scheme)
         ipa_path = (rec or {}).get("ipa") or ""
@@ -4884,7 +4884,7 @@ def install(c):
 def _install(c):
     gid = c.r.get("gameId") or ""
     import downstream
-    scheme = downstream.requested(c, dict(id=gid))   # 下游深度方案出的是独立 App：自己的包名，不进容器（pack/jobs/downstream.py）
+    scheme = downstream.requested(c, dict(id=gid), "ios")   # 下游深度方案出的是独立 App：自己的包名，不进容器（pack/jobs/downstream.py）
     if scheme:
         if wants_export(c):   # 导出自签包（#2329）：下游 ipa 签进权限 + 资源档案文件夹 + 说明，玩家用 AltStore / SideStore 装、经「文件」App 放资源（downstream.export_ios）
             return downstream.export_ios(c, next((g for g in c.catalog()["games"] if g["id"].upper() == gid.upper()), dict(id=gid)), scheme)

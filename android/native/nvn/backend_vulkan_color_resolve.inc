@@ -97,6 +97,7 @@ static void color_resolve_blit(struct nvn_gpu_cmd_s *c, nvn_gpu_view sv, nvn_gpu
         full_barrier(c);
         es_reset(c);
         memset(c->dsh_ok, 0, sizeof c->dsh_ok);
+        cmd_desc_invalidate(c, 3);
         c->desc_point = 0;
     }
 release:

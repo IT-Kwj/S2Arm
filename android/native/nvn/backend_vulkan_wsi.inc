@@ -564,6 +564,7 @@ static int wsi_compose_rotate(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surface_s 
     vkCmdPushConstants(c->cb, g_easu.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof transform, &transform);
     vkCmdDraw(c->cb, 3, 1, 0, 0);
     vkCmdEndRenderPass(c->cb);
+    cmd_desc_invalidate(c, 1);
     wsi_compose_end(c->cb, dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0);
     return 1;
@@ -724,6 +725,7 @@ static int wsi_compose_single_pass(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surfa
     vkCmdPushConstants(c->cb, g_easu.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
     vkCmdDraw(c->cb, 3, 1, 0, 0);
     vkCmdEndRenderPass(c->cb);
+    cmd_desc_invalidate(c, 1);
     wsi_compose_end(c->cb, dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0);
     if (hud_slot_out) *hud_slot_out = hud_capture_record(c, s, st, d, fp, 0);
@@ -908,6 +910,7 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
           snprintf(b, sizeof b, "现存对象：贴图 %llu 张 %llu MB（其中悬着 %llu 张 %llu MB）；缓冲 %llu 个 %llu MB（悬着 %llu 个）；视图 %llu 个；在途段 %llu 个",
               (unsigned long long)nt, (unsigned long long)(tb >> 20), (unsigned long long)ntd, (unsigned long long)(tdb >> 20), (unsigned long long)nb, (unsigned long long)(bb >> 20), (unsigned long long)nbd, (unsigned long long)nvw, (unsigned long long)nq);
           nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", b); } } }
+    idle_sig_collect();   // 闲时省电：已完成的上屏画面签名按序交出（backend_vulkan_idle_sig.inc）
     if (!s || !dr || !d || (!d->repeat_last && (!d->src || !d->src->tex))) { out = fail(err, NVN_GPU_E_ARG, "present 参数为空"); goto done; }
     if (!s->gen) { out = fail(err, NVN_GPU_E_REVOKED, "面已撤销"); goto done; }
     if (dr->gen != s->gen || !(dr->token >> 32)) { out = fail(err, NVN_GPU_E_OUTDATED, "drawable 不属于当前交换链"); goto done; }
@@ -929,6 +932,7 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
     out = nvn_gpu_cmd_begin(NULL, &ch, err);
     if (!nvn_gpu_ok(out)) { s->held = idx; s->held_sem = sem; goto done; }
     struct nvn_gpu_cmd_s *c = ch;
+    struct isig_slot *isig = idle_sig_record(c, d, &fp);   // 只在已无输入 5 秒时录；录了要在下面填呈现段序号或退槽
     // 上屏 EASU 放大：玩家选「高画质」时开（S2A_HIGH_QUALITY=1，宿主创建前由外壳设，缺省更省电 = 关）；
     //   调试构建里 debug.s2a.nvk_upscale 设了就以它为准（A/B 用），发布包 nvn_plat_flag 恒取缺省 -1 → 按玩家选项
     int upscaled = 0, elig = 0;
@@ -966,6 +970,7 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
         if (nvn_gpu_ok(out) && rotate) out = wsi_prepare_rotation(s, idx, err);
         if (!nvn_gpu_ok(out)) {
             nvn_gpu_cmd_abort(ch);
+            if (isig) isig->pending = 0;
             s->held = idx; s->held_sem = sem;
             goto done;
         }
@@ -1010,6 +1015,7 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
         if (fence) vkDestroyFence(g.d, fence, NULL);
         free(seg);
         finish_cmd(c, 0);   // 回滚这一段记下的布局变化
+        if (isig) isig->pending = 0;
         s->held = idx; s->held_sem = sem;
         out = fail(err, !ok ? NVN_GPU_E_ARG : r == VK_ERROR_DEVICE_LOST ? NVN_GPU_E_DEVICE : NVN_GPU_E_OOM, !ok ? "上屏矩形越界" : "呈现段提交失败（%d）", (int)r);
         goto done;
@@ -1017,6 +1023,7 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
     s->acquire_pending[sem] = 0;   // 这把信号量已交给呈现段去等
     seg->cmd = c; seg->cb = c->cb; seg->fence = fence; seg->submitted = 1; seg->executed = 1; seg->internal = 1; seg->hud_slot = hud_slot;
     seg->wsi_seq = s->acquire_waiter[sem] = ++g.wsi_seq;   // 持 g_submit_mu：序号与入队同序
+    if (isig) isig->seq = seg->wsi_seq;   // 完成线程等到这一段的栅栏（g.wsi_done ≥ 它）后签名可读
     enqueue_segment(&g, seg);
     VkPresentInfoKHR pi; memset(&pi, 0, sizeof pi);
     pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR; pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &s->rendered[idx];

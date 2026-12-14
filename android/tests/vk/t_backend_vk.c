@@ -1075,7 +1075,10 @@ static void c1581_report_probe_timeout(void) {
 static void c1581_cmdpool(void) {
     c1581_report_probe_timeout();
     nvn_gpu_err e = {0};
-    if (!open_backend()) { CHECK(0, "C1581 open"); return; }
+    g_stg_pretouch_off = 1;
+    const int opened_1 = open_backend();
+    g_stg_pretouch_off = 0;
+    if (!opened_1) { CHECK(0, "C1581 open"); return; }
     pthread_mutex_lock(&g_cmdpool_mu);
     memset(g_cmdpool, 0, sizeof g_cmdpool); g_cmdpool_peak = g_cmdpool_resets = g_cmdpool_overflow = 0; g_cmdpool_track = 1;
     pthread_mutex_unlock(&g_cmdpool_mu);
@@ -1101,7 +1104,10 @@ static void c1581_cmdpool(void) {
     CHECK(overflow == 0, "C1581 跟踪异常期望 0 → %u", overflow);
 
     // 前置缓冲已分配但 begin 失败：真实失败回调与 close 仍须销毁整池。
-    if (!open_backend()) { CHECK(0, "C1581 failure open"); return; }
+    g_stg_pretouch_off = 1;
+    const int opened_2 = open_backend();
+    g_stg_pretouch_off = 0;
+    if (!opened_2) { CHECK(0, "C1581 failure open"); return; }
     pthread_mutex_lock(&g_cmdpool_mu);
     memset(g_cmdpool, 0, sizeof g_cmdpool); g_cmdpool_peak = g_cmdpool_resets = g_cmdpool_overflow = 0; g_cmdpool_track = 1;
     pthread_mutex_unlock(&g_cmdpool_mu);
@@ -1110,8 +1116,11 @@ static void c1581_cmdpool(void) {
     if (t && c) {
         atomic_store(&g_cmdpool_failed_begin, 0); atomic_store(&g_cmdpool_fail_begin, 1);
         nvn_gpu_rc r = nvn_gpu_cmd_commit(c, 1, on_done, NULL, &e);
+        // 异步提交（nvk_dq_async_submit，缺省 1）下录制线程上的 begin 失败在提交返回之后才知道：commit 照常返回，
+        // 失败从围栏报（段标失败、回调收失败）；同步提交仍在 commit 当场报。两条路都必须报出来、注入只命中一次
+        const int via_fence = OK(r) && !OK(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &e));
         atomic_store(&g_cmdpool_fail_begin, 0);
-        CHECK(!OK(r) && atomic_load(&g_cmdpool_failed_begin) == 1, "C1581 前置 begin 注入应失败：rc=%d 命中=%d", r.code, atomic_load(&g_cmdpool_failed_begin));
+        CHECK((!OK(r) || via_fence) && atomic_load(&g_cmdpool_failed_begin) == 1, "C1581 前置 begin 注入应失败：rc=%d 围栏报=%d 命中=%d", r.code, via_fence, atomic_load(&g_cmdpool_failed_begin));
         nvn_gpu_tex_release(t);
     } else { CHECK(0, "C1581 failure create"); if (c) nvn_gpu_cmd_abort(c); if (t) nvn_gpu_tex_release(t); }
     CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "C1581 failure close: %s", e.why);
@@ -8763,10 +8772,10 @@ static void c85_descriptor_reuse(const char *dir) {
         nvn_gpu_clear_rect(c,&cl); nvn_gpu_set_pipe(c,pipe); nvn_gpu_set_dyn(c,&dyn); nvn_gpu_set_vbuf(c,0,vb,0); nvn_gpu_bind(c,NVN_GPU_SH_FS,binds,2);
         unsigned before=desc_demand(); nvn_gpu_draw(c,&da); CHECK(g_memo_on || desc_demand()-before==2,"C85 clear后重建两组");
         nvn_gpu_set_pipe(c,pipe2); nvn_gpu_bind(c,NVN_GPU_SH_FS,binds,2); da.prim=5; before=desc_demand(); nvn_gpu_draw(c,&da);
-        // 换管线（管线自己的 VkPipelineLayout 换了）后两组都要重新取：备忘关着，每组一次取组，共 2；
-        // 备忘开着：pipe 与 pipe2 的描述符布局结构相同、按结构共用同一个 VkDescriptorSetLayout（#1096），备忘的键（布局句柄 + 每条描述符的
-        // binding / 类型 / 资源）相同 → 两组都命中、0 次取组；组仍照常重绑（下面的 48 像素核对）。
-        CHECK(desc_demand()-before==(g_memo_on ? 0u : 2u),"C85 layout换后：备忘%s，期望取组 %u 次，实为 %u 次",g_memo_on?"开":"关",g_memo_on?0u:2u,desc_demand()-before);
+        // 管线布局去重（nvk_playout_dedup，缺省 1）下，pipe 与 pipe2 描述符布局结构相同、共用同一个 VkPipelineLayout，
+        // 切换后直接沿用已绑描述符组、无论备忘开关均 0 次取组；关闭去重（0）时才因 VkPipelineLayout 变化在备忘关着时重取 2 组。
+        const unsigned expect_switch = (g_memo_on || nvn_plat_flag("nvk_playout_dedup", 1)) ? 0u : 2u;
+        CHECK(desc_demand()-before==expect_switch,"C85 layout换后：备忘%s，期望取组 %u 次，实为 %u 次",g_memo_on?"开":"关",expect_switch,desc_demand()-before);
         // 旧 stage 绑定仍保留：无组管线必须忽略它们，回来后重建全部组。
         nvn_gpu_set_pipe(c,no_sets); before=desc_demand(); nvn_gpu_draw(c,&da);
         CHECK(desc_demand()==before,"C85 无组管线不分配");
@@ -12482,6 +12491,9 @@ static void test_land_readback(int fail_invalidate) {
         nvn_gpu_cmd b = begin_cmd();
         nvn_gpu_fill_buf(b, mirror, 0, 128, 0x22222222u);
         CHECK(OK(nvn_gpu_cmd_commit(b, 3, land_done, &b_result, &err)), "land: B submit %s", err.why);
+        // 异步提交（nvk_dq_async_submit 缺省 1）下 B 的 vkQueueSubmit 在录制线程上做；绕过后端直接往队列上提交前先排空，
+        // 既保证原生提交落在 B 之后，也不与录制线程同时操作队列（队列要外部同步）。
+        { extern void nvn_vk_dbg_dq_drain(void); nvn_vk_dbg_dq_drain(); }
         // A 的 CPU 完成线程仍堵在 gate。直接排队一个 Vulkan 栅栏，证明 B 的真实 GPU 工作已经结束。
         VkFence fence = VK_NULL_HANDLE;
         const VkFenceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
@@ -12525,9 +12537,12 @@ static void test_land_readback(int fail_invalidate) {
         extern uint64_t nvn_vk_dbg_dq_opcnt(const char *name);
         const uint64_t nb = nvn_vk_dbg_dq_opcnt("begin_command_buffer"), ne = nvn_vk_dbg_dq_opcnt("end_command_buffer"),
                        nr = nvn_vk_dbg_dq_opcnt("reset_command_pool");
+        // 整池 reset 在 nvk_seg_cmd_prereset（缺省 1）下由完成线程归还前预重置，不再排进录制线程：两条路有一条在做就算没留给回放线程
+        extern uint64_t nvn_vk_dbg_seg_cmd_preresets(void);
+        const uint64_t np = nvn_vk_dbg_seg_cmd_preresets();
         if (getenv("S2A_TEST_NVK_DQ"))
-            CHECK(nb > 0 && ne > 0 && nr > 0, "land: DQ 未接管 begin/end/reset（记录 %llu/%llu/%llu）",
-                  (unsigned long long)nb, (unsigned long long)ne, (unsigned long long)nr);
+            CHECK(nb > 0 && ne > 0 && (nr > 0 || np > 0), "land: DQ 未接管 begin/end/reset（记录 %llu/%llu/%llu，完成线程预重置 %llu）",
+                  (unsigned long long)nb, (unsigned long long)ne, (unsigned long long)nr, (unsigned long long)np);
         else
             CHECK(nb == 0 && ne == 0 && nr == 0, "land: DQ 关着仍记录了 begin/end/reset（%llu/%llu/%llu）",
                   (unsigned long long)nb, (unsigned long long)ne, (unsigned long long)nr);

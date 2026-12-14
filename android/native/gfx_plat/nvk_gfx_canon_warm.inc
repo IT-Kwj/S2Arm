@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 S2Arm contributors
 
-// Scope is a published revision's two explicit 2-stage pair sources.
+// Recipes from all installed tables share the same VS/FS identity.
 struct canon_pair {
     uint8_t key[2][8];
+    uint32_t late_first, late_last;
     uint32_t first, last;   // Recipes are linked by one-based indices.
 };
 struct canon_recipe {
@@ -21,7 +22,17 @@ enum canon_result {
     CANON_COMPILED, CANON_MISSING, CANON_REFLECTION, CANON_INTERFACE, CANON_UNSUPPORTED,
     CANON_STOPPED, CANON_FAILED, CANON_RESULTS,
 };
+struct canon_late {
+    struct canon_recipe *recipes;
+    size_t count, no_depth;
+    _Atomic size_t compiled, unsupported, failed, stopped, pair_unavailable;
+    size_t budget_time, cache_full, active;   // Protected by canon_late_mu until workers join.
+    uint64_t start, wall_ns;
+    int timed_out;
+    enum { LATE_ABSENT, LATE_VALID, LATE_INVALID } status;
+};
 struct nvk_gfx_warm_plan {
+    struct canon_late late;
     struct s2a_libpack *lp;
     struct s2a_direct_compile_context pc;
     struct nvk_driver_cache_status before;
@@ -55,11 +66,11 @@ static int canon_pair_row(const char *row, size_t length, uint8_t key[2][8]) {
            canon_unhex(row + next, key[1], 8) ? 1 : -1;
 }
 
-static int canon_pairs_open(const char *root, const char *file) {
+static int canon_pairs_open(const char *root, const char *file, int optional) {
     char path[PATH_MAX];
     const int n = snprintf(path, sizeof path, "%s/shaders/direct/%s", root, file);
     if (n < 0 || (size_t)n >= sizeof path) { errno = ENAMETOOLONG; return -1; }
-    return s2a_installed_seed_open(path);
+    return optional ? s2a_installed_seed_open_optional(path) : s2a_installed_seed_open(path);
 }
 
 static uint32_t canon_pair_add(struct nvk_gfx_warm_plan *p, nvn_hmap *map, uint8_t key[2][8]) {
@@ -100,6 +111,20 @@ static uint16_t canon_vertex_mask(struct s2a_libpack *lp, nvn_hmap *map, const u
     return mask;
 }
 
+static void canon_blend_key(struct canon_recipe_key *key, const struct canon_recipe_hint *hint) {
+    const unsigned active = canon_active_slots(hint);
+    key->active = active;
+    for (unsigned i = 0; i < 8; ++i) {
+        if (!(hint->blend_en & active & (1u << i))) continue;
+        const blend_st *b = &hint->blend[i];
+        key->blend_fmt[i] = hint->cfmt[i];
+        key->blend[i] = b->src_rgb | (uint64_t)b->dst_rgb << 7 | (uint64_t)b->src_a << 14 |
+                       (uint64_t)b->dst_a << 21 | (uint64_t)b->eq_rgb << 28 | (uint64_t)b->eq_a << 31;
+    }
+}
+
+#include "nvk_gfx_canon_late.inc"
+
 static int canon_recipe_add(struct nvk_gfx_warm_plan *p, nvn_hmap *map, uint32_t pair,
                             const struct canon_recipe_hint *hint) {
     struct canon_recipe_key key;
@@ -110,14 +135,7 @@ static int canon_recipe_add(struct nvk_gfx_warm_plan *p, nvn_hmap *map, uint32_t
         key.inst_locs = hint->inst_locs;
         key.nan_guard = canon_nan_guard_slots(hint);
     } else {
-        key.active = active;
-        for (unsigned i = 0; i < 8; ++i) {
-            if (!(hint->blend_en & active & (1u << i))) continue;
-            const blend_st *b = &hint->blend[i];
-            key.blend_fmt[i] = hint->cfmt[i];
-            key.blend[i] = b->src_rgb | (uint64_t)b->dst_rgb << 7 | (uint64_t)b->src_a << 14 |
-                           (uint64_t)b->dst_a << 21 | (uint64_t)b->eq_rgb << 28 | (uint64_t)b->eq_a << 31;
-        }
+        canon_blend_key(&key, hint);
     }
     if (nvn_hm_get(map, &key)) return 0;
     if (p->recipe_count == p->recipe_capacity) {
@@ -218,7 +236,7 @@ static void canon_stats(const struct nvk_gfx_warm_plan *p, size_t after, int mea
     size_t fallback = 0;
     for (unsigned i = CANON_ROW_PASS_FLAGS; i < CANON_ROW_COUNT; ++i) fallback += p->rows[i];
     const size_t seen = fallback + p->rows[CANON_ROW_RECIPE] + p->rows[CANON_ROW_MALFORMED] + p->rows[CANON_ROW_VS_ONLY];
-    char log[1100];
+    char log[1536];
     snprintf(log, sizeof log,
              "libpack_gfx_canon warm candidates=%zu validated=%zu compiled=%zu skipped_keys=%zu skipped_missing=%zu "
              "skipped_stage_or_reflection=%zu skipped_interface=%zu skipped_unsupported=%zu skipped_stop=%zu pending=%zu "
@@ -237,12 +255,26 @@ static void canon_stats(const struct nvk_gfx_warm_plan *p, size_t after, int mea
              p->rows[CANON_ROW_VS_ONLY], p->rows[CANON_ROW_PASS_FLAGS], p->rows[CANON_ROW_ADV_BLEND],
              p->rows[CANON_ROW_SRC1], p->rows[CANON_ROW_BAD_BLEND], p->rows[CANON_ROW_FORMAT_CLASS],
              p->rows[CANON_ROW_UNMAPPED], p->source_errors);
+    if (p->late.count || p->late.no_depth) {
+        const struct canon_late *l = &p->late;
+        size_t used = strlen(log);
+        snprintf(log + used, sizeof log - used, " late_candidates=%zu late_compiled=%zu late_unsupported=%zu "
+                 "late_failed=%zu late_stopped=%zu late_budget_time=%zu late_cache_full=%zu "
+                 "late_pair_unavailable=%zu late_wall_ms=%.1f late_no_depth=%zu",
+                 l->count, atomic_load(&l->compiled), atomic_load(&l->unsupported), atomic_load(&l->failed),
+                 atomic_load(&l->stopped), l->budget_time, l->cache_full, atomic_load(&l->pair_unavailable),
+                 (double)l->wall_ns / 1e6, l->no_depth);
+    }
     nvn_plat_log(NVN_PLAT_LOG_INFO, "warm", log);
 }
 
 void nvk_gfx_warm_end(struct nvk_gfx_warm_plan *plan) {
     if (!plan) return;
-    if (plan->count && !plan->finished) canon_stats(plan, 0, 0);
+    if (plan->count && !plan->finished) {
+        if (plan->late.count && canon_stopping(plan)) plan->late.stopped += canon_late_remaining(&plan->late);
+        canon_stats(plan, 0, 0);
+    }
+    free(plan->late.recipes);
     s2a_libpack_close(plan->lp);
     free(plan->recipes);
     free(plan->pairs);
@@ -259,13 +291,22 @@ int nvk_gfx_warm_begin(struct nvk_gfx_warm_plan **out, int (*stopping)(void *), 
     p->stopping = stopping;
     p->user = user;
     int pairs_fd = -1, manifest_fd = -1;
+    char *late_data = NULL;
+    size_t late_bytes = 0;
     if (!root || canon_stopping(p)) goto skip;
-    pairs_fd = canon_pairs_open(root, "shader_pairs.tsv");
+    const int late_fd = canon_pairs_open(root, "pso_late.tsv", 1);
+    if (late_fd >= 0) {
+        late_data = canon_late_read(late_fd, &late_bytes);
+        close(late_fd);
+        if (!late_data) canon_late_invalid(p);
+    } else if (errno != ENOENT) canon_late_invalid(p);
+    // A combined receipt must not hide a lost primary object. Preserve legacy reads without a companion.
+    pairs_fd = canon_pairs_open(root, "shader_pairs.tsv", late_data != NULL);
     const int pairs_missing = pairs_fd < 0 && errno == ENOENT;
-    manifest_fd = canon_pairs_open(root, "pso_manifest.tsv");
+    manifest_fd = canon_pairs_open(root, "pso_manifest.tsv", late_data != NULL);
     const int manifest_missing = manifest_fd < 0 && errno == ENOENT;
     p->source_errors = (pairs_fd < 0 && !pairs_missing) + (manifest_fd < 0 && !manifest_missing);
-    if (pairs_fd < 0 && manifest_fd < 0) {
+    if (pairs_fd < 0 && manifest_fd < 0 && !late_data) {
         nvn_plat_log(NVN_PLAT_LOG_INFO, "warm", p->source_errors
             ? "libpack_gfx_canon skipped=unreadable_inputs candidates=0"
             : "libpack_gfx_canon skipped=no_shader_pairs_or_manifest candidates=0");
@@ -280,6 +321,8 @@ int nvk_gfx_warm_begin(struct nvk_gfx_warm_plan **out, int (*stopping)(void *), 
         goto skip;
     // v4 receipts could mark a blob complete while skipping the now-padded pairs.
     lp_warm_marker(p->mark_dir, p->mark, root, "libpack-gfx-canon", "nvk-libpack-gfx-canon-v5", &p->before, &p->pc);
+    if (late_data) canon_late_mark(p->mark, late_data, late_bytes);
+    if (p->late.status == LATE_INVALID || (late_data && p->source_errors)) p->mark_dir[0] = 0;
     if (lp_warm_mark_hit(p->mark_dir, p->mark, &p->before)) {
         nvn_plat_log(NVN_PLAT_LOG_INFO, "warm", "libpack_gfx_canon complete=1 source=driver_cache built=0");
         goto skip;
@@ -293,6 +336,12 @@ int nvk_gfx_warm_begin(struct nvk_gfx_warm_plan **out, int (*stopping)(void *), 
     pairs_fd = -1;
     if (manifest_fd >= 0) p->source_errors += !canon_pairs_read(p, manifest_fd, 1, &pairs);
     manifest_fd = -1;
+    if (late_data) {
+        if (canon_late_parse(p, &pairs, late_data, late_bytes)) p->late.status = LATE_VALID;
+        else if (!canon_stopping(p)) canon_late_invalid(p);
+    }
+    free(late_data);
+    late_data = NULL;
     free(pairs.slots);
     struct nvk_driver_cache_status measured;
     if (canon_stopping(p) || !p->count || !nvn_gpu_vk_pipe_cache_status(&measured, 1) ||
@@ -304,6 +353,7 @@ int nvk_gfx_warm_begin(struct nvk_gfx_warm_plan **out, int (*stopping)(void *), 
     shader_leave();
     return (int)p->count;
 skip:
+    free(late_data);
     if (pairs_fd >= 0) close(pairs_fd);
     if (manifest_fd >= 0) close(manifest_fd);
     nvk_gfx_warm_end(p);
@@ -326,7 +376,8 @@ static enum canon_result canon_compile(struct nvk_gfx_warm_plan *p, const struct
     char why[192] = "";
     int got = s2a_libpack_program_v1(p->lp, key, 3, &gfx, p->pc.direct_abi, p->pc.profile_hash,
                                      p->pc.translator_closure, &bytes, &size, why, sizeof why);
-    if (got == S2A_LIBPACK_REJECT && gfx.zremap && strstr(why, "vsdepth_") && !canon_stopping(p)) {
+    if (got == S2A_LIBPACK_REJECT && gfx.zremap && strstr(why, "vsdepth_") &&
+        !(p->late.status == LATE_VALID && strstr(why, "vsdepth_nomem")) && !canon_stopping(p)) {
         // Some modules cannot be remapped. Their original variant can still warm zero-to-one draws.
         gfx.zremap = 0;
         why[0] = 0;
@@ -335,7 +386,8 @@ static enum canon_result canon_compile(struct nvk_gfx_warm_plan *p, const struct
     }
     if (got != S2A_LIBPACK_HIT) {
         free(bytes);
-        const enum canon_result result = got == S2A_LIBPACK_MISS ? CANON_MISSING : CANON_REFLECTION;
+        const enum canon_result result = got == S2A_LIBPACK_MISS ? CANON_MISSING :
+                                         p->late.status == LATE_VALID ? CANON_FAILED : CANON_REFLECTION;
         return result;
     }
     if (canon_stopping(p)) { free(bytes); return CANON_STOPPED; }
@@ -350,8 +402,10 @@ static enum canon_result canon_compile(struct nvk_gfx_warm_plan *p, const struct
     free(bytes);
     enum canon_result result;
     if (canon_stopping(p)) result = CANON_STOPPED;
+    else if (p->late.status == LATE_VALID && opt.canon_oom) result = CANON_FAILED;
     else if (opt.canon_unproven) result = CANON_INTERFACE;
-    else if (!e || e->failed || e->outputs_unknown || e->prog.layer_out || e->prog.adv_blend)
+    else if (!e || e->failed || e->outputs_unknown) result = p->late.status == LATE_VALID ? CANON_FAILED : CANON_REFLECTION;
+    else if (e->prog.layer_out || e->prog.adv_blend)
         result = CANON_REFLECTION;
     else {
         desc.st[0].sh = e->prog.sh[0];
@@ -397,6 +451,8 @@ static enum canon_result canon_compile(struct nvk_gfx_warm_plan *p, const struct
                 ? CANON_UNSUPPORTED : r.code == NVN_GPU_E_STOPPED ? CANON_STOPPED : CANON_FAILED;
         }
         if (canon_stopping(p)) result = CANON_STOPPED;
+        if (result == CANON_COMPILED && pair->late_first)
+            canon_late_build(p, pair, &desc, e->prog.color_out_mask);
         if (result == CANON_COMPILED && gfx.zremap) atomic_fetch_add(&p->zremap, 1);
         nvn_gpu_pipe_warm_scope(0);
     }
@@ -408,6 +464,13 @@ void nvk_gfx_warm_build(struct nvk_gfx_warm_plan *p, size_t index) {
     if (!p || index >= p->count) return;
     if (shader_enter()) { atomic_fetch_add(&p->results[CANON_STOPPED], 1); return; }
     const enum canon_result result = canon_compile(p, &p->pairs[index]);
+    // A deterministic miss cannot produce a variant. A transient failure must retry.
+    if (result != CANON_COMPILED && result != CANON_STOPPED && p->pairs[index].late_first) {
+        size_t skipped = 0;
+        for (uint32_t i = p->pairs[index].late_first; i; i = p->late.recipes[i-1].next) ++skipped;
+        if (result == CANON_FAILED) p->late.failed += skipped;
+        else p->late.pair_unavailable += skipped;
+    }
     atomic_fetch_add(&p->results[result], 1);
     shader_leave();
 }
@@ -424,6 +487,19 @@ void nvk_gfx_warm_finished(struct nvk_gfx_warm_plan *p) {
         atomic_load(&p->results[CANON_COMPILED]) && !atomic_load(&p->results[CANON_FAILED]) &&
         !atomic_load(&p->nan_failed) && !atomic_load(&p->recipe_failed) &&
         !atomic_load(&p->results[CANON_STOPPED]) && after.live_bytes <= NVK_DRIVER_CACHE_MAX;
+    if (p->late.status == LATE_INVALID) p->complete = 0;
+    if (p->late.status == LATE_VALID) {
+        struct canon_late *l = &p->late;
+        const size_t remaining = canon_late_remaining(l);
+        if (canon_stopping(p) || p->results[CANON_STOPPED]) l->stopped += remaining;
+        else l->failed += remaining;
+        p->complete = p->complete && !p->source_errors && !p->bad_rows && !canon_stopping(p) &&
+                      l->compiled + l->unsupported + l->pair_unavailable == l->count &&
+                      !l->failed && !l->stopped && !l->budget_time && !l->cache_full &&
+                      !l->timed_out && !after.partial;
+    }
+    free(p->late.recipes);
+    p->late.recipes = NULL;
     canon_stats(p, after.live_bytes, measured);
     s2a_libpack_close(p->lp);
     p->lp = NULL;

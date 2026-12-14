@@ -442,6 +442,8 @@ s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --fact-wide-mut
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --gs-libpack-mutants
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --lp-output
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --lp-prepared
+# 准备产物复用（#3036）：空常驻表短路 / 浮点写掩码拆分 / C1 核对 / 归一化 / UBO 句柄准入 / 独立贴图坐标各撤一处，对应断言必红
+s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --lp-prepared-mutants
 # 计算程序出包预编库的非对齐闸负对照（#496085）：撤掉 state_ok 对 ckey 的生效，--cs-libpack 必红
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --cs-libpack-mutants
 # 图形程序出包预编库的六条状态闸与读数（正例 --lp-gate 在上面无参那一步里单独起进程跑）：六条闸各撤一位、直方图两处累加 / 快照落位 / 并列顺序各改一处，--lp-gate 必红；

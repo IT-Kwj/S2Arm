@@ -117,11 +117,16 @@ static struct {
 static pthread_mutex_t g_clr_mu = PTHREAD_MUTEX_INITIALIZER;
 
 // 与段的其它临时资源共用完成证明；不能驱逐或当场销毁仍被已录制 / 在途命令引用的管线。
-static void clr_cmd_free(struct nvn_gpu_cmd_s *c) {
+static void clr_cmd_free(struct nvn_gpu_cmd_s *c, int raw_retire) {
     while (c->clear_pipes) {
         struct clr_pipe_temp *p = c->clear_pipes; c->clear_pipes = p->next;
-        vkDestroyPipeline(g.d, p->pipe, NULL);
-        vkDestroyRenderPass(g.d, p->pass, NULL);
+        if (raw_retire) {
+            dq_raw_destroy_pipeline(g.d, p->pipe, NULL);
+            dq_raw_destroy_render_pass(g.d, p->pass, NULL);
+        } else {
+            vkDestroyPipeline(g.d, p->pipe, NULL);
+            vkDestroyRenderPass(g.d, p->pass, NULL);
+        }
         free(p);
     }
 }

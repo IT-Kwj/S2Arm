@@ -298,7 +298,12 @@ int main(int argc, char **argv) {
             nvn_gpu_pool_release(sampler_table); sampler_table = NULL;
             pool_test_hold = 1;
             r = nvn_gpu_cmd_commit(c, 1, on_done, NULL, &err);
-            CHECK(pool_test_held, "pool dispatch submit was not held");
+            // 异步提交下 vkQueueSubmit 在录制线程上做：等扣住标志出现（同步路径首轮即在）
+            for (int w = 0; w < 2000 && !__atomic_load_n(&pool_test_held, __ATOMIC_ACQUIRE); w++) {
+                struct timespec ts_w = {0, 1000000L};
+                nanosleep(&ts_w, NULL);
+            }
+            CHECK(__atomic_load_n(&pool_test_held, __ATOMIC_ACQUIRE), "pool dispatch submit was not held");
             CHECK(pool_test_fence && vkGetFenceStatus(g_dev.device, pool_test_fence) == VK_NOT_READY,
                   "real GPU fence must be unsignaled while the submit is held");
             CHECK(nvn_gpu_fence_done() < 1 && nvn_gpu_vk_test_pool_live(old), "released old table must survive before real fence completes");
