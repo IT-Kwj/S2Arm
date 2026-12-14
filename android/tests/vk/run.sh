@@ -328,16 +328,41 @@ fi
 if [ -z "$mode" ]; then
     # 独立夹具彼此无关：一个红了记下、接着跑后面的，最后按红集合判（原先 set -e 下第一个红就整步退出，后面的夹具不跑，
     #   一处已有的红会把同一棵树上别的红藏住；绿的结论不受影响——中途退出必定是非 0）
+    # 同时跑 vk_jobs 个（12-13：夹具三天从 70 个加到 98 个，逐个跑要 1700–2300 秒、撞门禁 2400 秒上限被杀，main 上这一步没有结论）。
+    #   夹具各用各的产出目录、彼此无关；每个的输出先收在自己的文件里，跑完整段打出来，不交错。红集合、计数和逐个跑时一样
+    #   并行度 = 门禁给这一步的核（GATE2_PAR）；不在门禁里缺省 1，自己要快就设 S2A_VK_JOBS
+    vk_jobs=${S2A_VK_JOBS:-${GATE2_PAR:-1}}; [[ "$vk_jobs" =~ ^[1-9][0-9]*$ ]] || vk_jobs=1
+    vk_logs=$(mktemp -d "${TMPDIR:-/tmp}/s2a-vk-fixtures.XXXXXX")
+    vk_run_one() {   # <序号> <夹具>：跑一个，输出进 <序号>.log，用时和返回码进 <序号>.rc（先写临时名再改名，收的人不会读到半截）
+        local t0=$SECONDS r; set +e
+        bash "$2" 2>&1 | neg_relabel > "$vk_logs/$1.log"; r=${PIPESTATUS[0]}
+        echo "$r $((SECONDS - t0))" > "$vk_logs/$1.tmp"; mv "$vk_logs/$1.tmp" "$vk_logs/$1.rc"
+    }
+    vk_collect() {   # 把跑完还没打的打出来、记红
+        local k f r t
+        for k in "$vk_logs"/*.rc; do
+            [ -f "$k" ] || continue
+            read -r r t < "$k"; k=${k##*/}; k=${k%.rc}; f=${vk_fixtures[$k]}
+            cat "$vk_logs/$k.log"; echo "夹具用时 ${t}s：${f##*/}"; rm -f "$vk_logs/$k.rc" "$vk_logs/$k.log"
+            vk_fixture_ran=$((vk_fixture_ran + 1))
+            [ "$r" = 0 ] || { vk_fixture_reds+=("${f##*/} rc=$r"); echo "【红】独立夹具 ${f##*/} rc=${r}（接着跑后面的夹具，最后汇总）" >&2; }
+        done
+    }
+    vk_fixture_ran=0; k=0; vk_t0=$SECONDS
     for f in ${vk_fixtures[@]+"${vk_fixtures[@]}"}; do
-        t0=$SECONDS
+        k=$((k + 1))
         # 夹具头上写了「# 模拟档不适用 <档>：<原因>」的，那一档不跑、报出来并单独计数；只认 sim_tiers.sh 传进来的档名，平时全跑
         if [ -n "${S2A_SIM_TIER:-}" ] && why=$(grep -m1 "^# 模拟档不适用 ${S2A_SIM_TIER}：" "$f"); then
             echo "夹具不适用：${f##*/}｜${why#\# 模拟档不适用 }"; vk_fixture_na=$((vk_fixture_na + 1)); continue
         fi
-        set +e; bash "$f" | neg_relabel; r=${PIPESTATUS[0]}; set -e
-        echo "夹具用时 $((SECONDS - t0))s：${f##*/}"
-        [ "$r" = 0 ] || { vk_fixture_reds+=("${f##*/} rc=$r"); echo "【红】独立夹具 ${f##*/} rc=${r}（接着跑后面的夹具，最后汇总）" >&2; }
+        while [ "$(jobs -rp | wc -l)" -ge "$vk_jobs" ]; do sleep 0.2; vk_collect; done
+        vk_run_one $((k - 1)) "$f" &
     done
+    wait; vk_collect; rm -rf "$vk_logs"
+    echo "独立夹具共 $((SECONDS - vk_t0))s：同时跑 ${vk_jobs} 个，跑完 ${vk_fixture_ran} 个，不适用 ${vk_fixture_na} 个"
+    if [ $((vk_fixture_ran + vk_fixture_na)) -ne ${#vk_fixtures[@]} ]; then   # 有夹具没留下返回码（被杀 / 盘满）：不许当没事
+        echo "【红】独立夹具应有 ${#vk_fixtures[@]} 个，只收到 $((vk_fixture_ran + vk_fixture_na)) 个的结论" >&2; exit 1
+    fi
 fi
 if [ -z "$mode" ] && ! part_main; then   # 只跑独立夹具的那几份到此为止，主套件由 S2A_VK_PART=main 那份跑
     echo "独立夹具 ${vk_part#*:}：跑了 $((${#vk_fixtures[@]} - vk_fixture_na)) 个，红 ${#vk_fixture_reds[@]} 个$([ "$vk_fixture_na" = 0 ] || echo "，不适用 ${vk_fixture_na} 个")"
