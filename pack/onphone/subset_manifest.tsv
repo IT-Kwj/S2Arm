@@ -367,6 +367,7 @@
 文件	compat/tree/src/Ryujinx.Graphics.Shader/Translation/Optimizations/ConstantFolding.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/Translation/Optimizations/DoubleToFloat.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/Translation/Optimizations/GlobalToStorage.cs
+文件	compat/tree/src/Ryujinx.Graphics.Shader/Translation/Optimizations/GuardedValue.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/Translation/Optimizations/Optimizer.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/Translation/Optimizations/Simplification.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/Translation/Optimizations/Utils.cs
