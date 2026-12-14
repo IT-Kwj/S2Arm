@@ -488,6 +488,15 @@ class PushProgramTests(JobCase):
             cl = FakeClient(have={f"Documents/Import Here/{GID}.s2arm": b"x" * 10})
             self.install.push_programs(self.c, cl, [GID], dict(games={GID: dict(program=same)}), "T", "io.b", None)
             self.assertEqual([c for c in cl.calls if c[0] == "put"], [], "还在导入文件夹里等导入：不重推")
+            # #2560：记录没变，但手机上自己出过包，机上清单已是另一份程序 → 补推；手机换证书重签过的（原摘要在 source_sha256）还是同一份 → 不推
+            puts = lambda have: (cl := FakeClient(have=have), self.install.push_programs(self.c, cl, [GID], dict(games={GID: dict(program=same)}), "T", "io.b", None))[0].puts
+            self.assertEqual(list(puts({cat: json.dumps(dict(dir="v-1-onphone", image_sha256="a" * 64)).encode()})), [f"Documents/Import Here/{GID}.s2arm"], "机上换成了别的程序：补推")
+            self.assertEqual(list(puts({cat: json.dumps(dict(dir="v-2", image_sha256="b" * 64, source_sha256=same["sha"])).encode()})), [], "手机重签过的同一份：不推")
+            self.assertEqual(list(puts({cat: json.dumps(dict(dir="v-3", image_sha256=same["sha"])).encode()})), [], "就是推过的那份：不推")
+            self.assertEqual(list(puts({cat: json.dumps(dict(image_sha256="a" * 64)).encode(), f"Documents/Import Here/{GID}.s2arm": b"x" * 10})), [], "别的程序、但补推的还在等导入：不重推")
+            cl = FakeClient(); full = cl.head; cl.head = lambda rel, n: full(rel, 0) if n == 0 else None   # 读不了内容、只答得出在不在的通道
+            self.install.push_programs(self.c, cl, [GID], dict(games={GID: dict(program=same)}), "T", "io.b", None)
+            self.assertEqual(list(cl.puts), [f"Documents/Import Here/{GID}.s2arm"], "读不了内容的通道：机上没有照样补推")
             cl = FakeClient(dirs=["放这里导入"])
             got = self.install.push_programs(self.c, cl, [GID], dict(games={}), "T", "io.b", None)
             self.assertEqual([c for c in cl.calls if c[0] == "put"], [("put", f"Documents/放这里导入/{GID}.s2arm")])
