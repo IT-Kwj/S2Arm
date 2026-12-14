@@ -5808,6 +5808,15 @@ static void pkg_gpu_wrote(const tex_t *t, unsigned level, unsigned layer0, unsig
 static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture> reuse, uint64_t **ph, uint32_t *nph, int bg_hash, const uint8_t *src_override);
 const uint8_t *nvn_host_ptr(uint64_t a, uint64_t n);   // hle_nvn.c: the host bytes behind a buffer address (a virtual pool's: the physical memory behind it or a copy), NULL where unmapped
 int nvn_sparse_pool(const void *pool); uint64_t nvn_sparse_gen(void); uint64_t nvn_sparse_copy(const void *pool, void *dst, uint64_t a, uint64_t n);
+int nvn_sparse_zero(const void *pool, uint64_t a, uint64_t n);
+static id<MTLBuffer> sparse_zero_buf(size_t need);
+static uint64_t g_sparse_zero_uploads;   // submission thread, as for nvn_be_upload_bytes
+uint64_t nvn_be_sparse_zero_uploads(void) { return g_sparse_zero_uploads; }
+static int sparse_zero_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DM_NVN_SPARSE_ZERO"); on = !(e && !strcmp(e, "0")); }
+    return on;
+}
 int nvn_sparse_since(const void *pool, uint64_t a, uint64_t n, uint64_t gen, uint64_t stamp); void nvn_sparse_protect(const void *pool, uint64_t a, uint64_t n); int nvn_sparse_mapped(const void *pool, uint64_t a, uint64_t n);
 static id<MTLTexture> pkg_upload_src(const tex_t *t, uint64_t *stamp, id<MTLTexture> reuse, uint64_t **ph, uint32_t *nph, int bg_hash, const uint8_t *src_override) {
     struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
@@ -6123,20 +6132,33 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
     // A sparse pool's texture is read through a copy gathered from its page table, unmapped pages as 0 (a mip tail at a 4 KB offset has no host alias; reading the alias stopped the host with SIGBUS)
     const uint8_t *src = src_override ? src_override : t->mem; uint8_t *part = NULL;
     stl0 = stl_now(); atomic_fetch_add_explicit(&g_stl_cpu_tex, 1, memory_order_relaxed);
-    if (src_override) {}
-    else if (sparse) {
-        if (!(part = malloc(t->L.size ? t->L.size : 1))) MDIE("sparse texture copy of %llu bytes failed", (unsigned long long)t->L.size);
-        nvn_sparse_copy(t->pool, part, (uint64_t)(uintptr_t)t->mem, t->L.size); src = part;
+    // Permuting only zero bytes leaves zeros. Recheck after the write-tracking stamp, never cache a proof.
+    // Bound the scan and staging by the usual minimum for a shared fill buffer. A conversion can turn a
+    // zero block into nonzero texels. Keep it and explicit sources on the ordinary path.
+    id<MTLBuffer> blank = nil;
+    if (!src_override && sparse) {
+        if (!lin && !unp && total && total <= (4u << 20) && t->L.size <= (4u << 20) &&
+            t->d.target == NVN_TEXTURE_TARGET_2D && t->d.samples <= 1 && on_sub_thread() &&
+            sparse_zero_on() && nvn_sparse_zero(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size))
+            blank = sparse_zero_buf(total);
+        if (!blank) {
+            if (!(part = malloc(t->L.size ? t->L.size : 1))) MDIE("sparse texture copy of %llu bytes failed", (unsigned long long)t->L.size);
+            nvn_sparse_copy(t->pool, part, (uint64_t)(uintptr_t)t->mem, t->L.size); src = part;
+        }
     }
     // #b5a081 / #8328e7（v0.4.0，3 台 3 款，Mac + iPhone）：存储不在任何内存池里的贴图（「not in a memory pool」那条红）没有池尾可截，按声明的全长读；
     //   游戏只映射了它真用到的那段，尾巴落进没映射的 2 MB 区（当前权限 ---），这里的整段拷贝读到就 SIGBUS（真机 GPU 只读用到的字节）。
     //   可读的不到全长：可读部分进副本、其余按 0（同稀疏池的未映射页），记一次红
     //   诊断#a4a895（0.4.1 仍崩）：贴图挂着池指针、存储却不在池登记的缓冲里（同样打「not in a memory pool」），起点落在没映射的块里——
     //   原先只在没有池指针时截短，这种跳过了、块线性拷贝直接从起点读，提交线程 SIGBUS。CPU 拷贝前一律先问可读长度（不看有没有池指针）
-    else src = tex_src(t, t->L.size, &part);
+    else if (!src_override) src = tex_src(t, t->L.size, &part);
     up_begin();
-    id<MTLBuffer> stg = up_cpu_stage(total ? total : 16, t);
-    res_add(stg); up_keep_add(stg);
+    id<MTLBuffer> stg = blank ?: up_cpu_stage(total ? total : 16, t);
+    if (blank) {
+        // The shared buffer owns the source. Keep the target in this batch and issue every blit even on reuse.
+        [g_up_texs addObject:mt];
+        if (!g_sparse_zero_uploads++) MLOG("sparse upload: shared zero staging after full comparison (DM_NVN_SPARSE_ZERO=0 turns it off)");
+    } else { res_add(stg); up_keep_add(stg); }
     size_t off = 0;
     int zb = zblock_on() && t->d.format >= 0x79 && t->d.format <= 0x94; if (zb) { g_zb_ser = t->serial; g_zb_n = (int)MIN(d.mipmapLevelCount, 16u); memset(g_zb, 0, sizeof g_zb); memset(g_zb_tot, 0, sizeof g_zb_tot); }
     for (unsigned l = 0; l < d.mipmapLevelCount; l++) {
@@ -6154,7 +6176,7 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
             free(cb); continue;
         }
         for (unsigned y = 0; y < layers; y++) {
-            if (nvn_deswizzle(&t->d, l, y, src, (uint8_t *)stg.contents + off, pitch)) { RED_ONCE(9, "deswizzle failed format %#x target %d", t->d.format, t->d.target); break; }
+            if (!blank && nvn_deswizzle(&t->d, l, y, src, (uint8_t *)stg.contents + off, pitch)) { RED_ONCE(9, "deswizzle failed format %#x target %d", t->d.format, t->d.target); break; }
             if (zb && l < 16) { const uint64_t *q = (const uint64_t *)((const uint8_t *)stg.contents + off); size_t nb = pitch * rows * z / 16;
                 for (size_t i = 0; i < nb; i++) g_zb[l] += !(q[2 * i] | q[2 * i + 1]);
                 g_zb_tot[l] += (uint32_t)nb; }
@@ -6175,10 +6197,10 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
 // Copied level by level / slice by slice from one shared all-zero buffer, executed with the upload batch (ordered before this replay). Multisample, depth / stencil and block-compressed formats are not cleared (games always clear them before use, and they cannot be copied into anyway).
 // mtl_pf_bytes 与 mtl_pfv_compatible 在 nvn_pfview.h（本文件开头 include），单测单独编这个头文件。
 // Shared all-zero buffer (for zeroing new textures and scissored zero clears): replaced by a bigger one when too small; the old one is released after in-flight submissions finish
-static id<MTLBuffer> fill_buf(size_t need, int poison) {   // bytes of 0, or of 0x3c (S2A_WIDEN_POISON)
+static id<MTLBuffer> fill_buf_min(size_t need, int poison, size_t minimum) {   // bytes of 0, or of 0x3c (S2A_WIDEN_POISON)
     static id<MTLBuffer> zb[2]; static size_t zn[2];
     if (need > zn[poison]) {
-        size_t n = MAX(need, (size_t)4 << 20);
+        size_t n = MAX(need, minimum);
         id<MTLBuffer> b = [g_dev newBufferWithLength:n options:MTLResourceStorageModeShared];
         if (!b) return nil;
         memset(b.contents, poison ? 0x3c : 0, n); res_add(b);
@@ -6186,6 +6208,14 @@ static id<MTLBuffer> fill_buf(size_t need, int poison) {   // bytes of 0, or of 
         zb[poison] = b; zn[poison] = n;
     }
     return zb[poison];
+}
+static id<MTLBuffer> fill_buf(size_t need, int poison) { return fill_buf_min(need, poison, (size_t)4 << 20); }
+// A first small upload should not initialize 4 MiB. Reuse the same backing store and grow geometrically
+// in the sparse path, which is capped at 4 MiB. Other clears keep their existing allocation policy.
+static id<MTLBuffer> sparse_zero_buf(size_t need) {
+    size_t capacity = 1u << 16;
+    while (capacity < need) capacity <<= 1;
+    return fill_buf_min(need, 0, capacity);
 }
 static id<MTLBuffer> zero_buf(size_t need) { return fill_buf(need, 0); }
 static uint64_t g_tex_zeroed;

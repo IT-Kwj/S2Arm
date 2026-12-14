@@ -8,6 +8,9 @@
 // sync object = submit fence value, and waits are released only after the GPU completes.
 // Every implementation gets a compile-time signature check against the prototypes in nvn_protos.h (NVNboolean parameters are received as uint32_t, only the low 8 bits are looked at).
 // Environment switches: DM_NVN_FRAMES=N prints the call table per frame for the first N frames (default 3); DM_NVN_TSV=path writes the per-frame call table and timing to a TSV (DM_NVN_TSV_CALLS=0 writes timing only); DM_SLOWFRAME=1 writes only the per-frame breakdown of dropped frames to the log; DM_NVN_LOG=1 logs object creation.
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include "../../host/hle.h"
 #include "nvn_protos.h"
 #include "nvn_count.h"
@@ -6367,10 +6370,12 @@ uint64_t nvn_sparse_copy(const void *pool, void *dst, uint64_t a, uint64_t n) {
     vp_unlock(); return miss;
 }
 // Runs of consecutive physical pages behind [a, a+n): fn on each (nonzero stops the walk and is returned), or 1 at the first page mapped after gen (gen ~0 = do not look)
-static int vpt_walk(const void *pool, uint64_t a, uint64_t n, uint64_t gen, int (*fn)(const uint8_t *, uint64_t, uint64_t), uint64_t arg) {
+static int vpt_walk(const void *pool, uint64_t a, uint64_t n, uint64_t gen, int (*fn)(const uint8_t *, uint64_t, uint64_t), uint64_t arg, int require_fit) {
     vp_lock(); struct vpool *v = vpool_at(pool, a); int r = 0;
     if (!v) { vp_unlock(); return 1; }
     const uint8_t *rs = NULL, *re = NULL; uint64_t o = a - (uint64_t)(uintptr_t)v->base;
+    // Tracking can stop at the pool end. A zero result must cover the whole requested range.
+    if (require_fit && n > v->size - o) { vp_unlock(); return 1; }
     for (uint64_t at = o & ~0xFFFull; at < o + n && at < v->size && !r; at += 0x1000) {
         const vpte *e = vpt_get(v, at);
         if (!e) { at |= (2u << 20) - 1; at -= 0xFFF; continue; }   // a leaf never mapped: skip its 2 MB
@@ -6383,9 +6388,40 @@ static int vpt_walk(const void *pool, uint64_t a, uint64_t n, uint64_t gen, int 
     if (!r && rs) r = fn(rs, (uint64_t)(re - rs), arg);
     vp_unlock(); return r;
 }
+// A zero sparse upload needs a proof for this read, never a remembered result.
+// vpt_walk holds the same mapping lock as nvn_sparse_copy. Missing pages read as
+// zero. Compare every byte of mapped pages, including the end of each run.
+static int run_nonzero(const uint8_t *p, uint64_t n, uint64_t unused) {
+    (void)unused;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    // Each run contains whole 4 KiB pages. Consume 128 bytes at each end so either a
+    // populated prefix or a populated tail can reject reuse early. The halves never overlap.
+    for (uint64_t lo = 0, hi = n; lo < hi; lo += 128) {
+        hi -= 128;
+        uint8x16_t a = vdupq_n_u8(0), b = a, c = a, d = a;
+        for (unsigned j = 0; j < 128; j += 64) {
+            const uint8_t *l = p + lo + j, *r = p + hi + j;
+            a = vorrq_u8(a, vorrq_u8(vld1q_u8(l), vld1q_u8(r)));
+            b = vorrq_u8(b, vorrq_u8(vld1q_u8(l + 16), vld1q_u8(r + 16)));
+            c = vorrq_u8(c, vorrq_u8(vld1q_u8(l + 32), vld1q_u8(r + 32)));
+            d = vorrq_u8(d, vorrq_u8(vld1q_u8(l + 48), vld1q_u8(r + 48)));
+        }
+        if (vmaxvq_u8(vorrq_u8(vorrq_u8(a, b), vorrq_u8(c, d)))) return 1;
+    }
+#else
+    static const uint8_t zeros[4096];
+    for (uint64_t i = 0; i < n; i += sizeof zeros)
+        if (memcmp(p + i, zeros, sizeof zeros)) return 1;
+#endif
+    return 0;
+}
+int nvn_sparse_zero(const void *pool, uint64_t a, uint64_t n) {
+    if (!n || ((a | n) & 0xfff) || n > UINT64_MAX - a) return 0;
+    return !vpt_walk(pool, a, n, ~0ull, run_nonzero, 0, 1);
+}
 static int run_written(const uint8_t *p, uint64_t n, uint64_t stamp) { return nvn_dirty_since(p, n, stamp); }
 static int run_protect(const uint8_t *p, uint64_t n, uint64_t unused) { (void)unused; nvn_dirty_protect(p, n); return 0; }
-int nvn_sparse_since(const void *pool, uint64_t a, uint64_t n, uint64_t gen, uint64_t stamp) { return vpt_walk(pool, a, n, gen, run_written, stamp); }
+int nvn_sparse_since(const void *pool, uint64_t a, uint64_t n, uint64_t gen, uint64_t stamp) { return vpt_walk(pool, a, n, gen, run_written, stamp, 0); }
 // 映射变更日志（马车世界缺口 ①）：稀疏贴图每次提交原先逐页走整段页表（nvn_sparse_since），上游读数这一项占提交线程一半。现在贴图记下日志序号和背后的物理段，
 //   之后只问「序号以来有没有和我重叠的映射请求」：没有就只查物理段写没写过（nvn_mtl.m pkg 检查）。
 // 本池日志的当前序号（第一次问时建日志：之前的请求不在日志里，调用方此时整段走一遍再记序号）；不是虚拟池 → 0
@@ -6426,7 +6462,7 @@ int nvn_sparse_mapped(const void *pool, uint64_t a, uint64_t n) {   // every pag
     for (uint64_t o = v ? (a - (uint64_t)(uintptr_t)v->base) & ~0xFFFull : 0, end = v ? a - (uint64_t)(uintptr_t)v->base + n : 0; ok && o < end; o += 0x1000) { const vpte *e = o < v->size ? vpt_get(v, o) : NULL; ok = e && e->phys; }
     vp_unlock(); return ok;
 }
-void nvn_sparse_protect(const void *pool, uint64_t a, uint64_t n) { vpt_walk(pool, a, n, ~0ull, run_protect, 0); }
+void nvn_sparse_protect(const void *pool, uint64_t a, uint64_t n) { vpt_walk(pool, a, n, ~0ull, run_protect, 0, 0); }
 // Metal 稀疏贴图（nvn_mtl.m sp_upload）：[a, a+n) 按 64 KB 页出位图（bits 第 k 位 = 第 k 页 16 个 4 KB 小页全有物理页），一次加锁走完；
 //   没映射过的 2 MB 叶整块跳过。返回有映射的页数。a 须 64 KB 对齐（稀疏贴图存储按页对齐）
 uint64_t nvn_sparse_map_bits(const void *pool, uint64_t a, uint64_t n, uint8_t *bits) {
