@@ -1392,8 +1392,9 @@ static void with_program_key(char *out, size_t cap, const char *why, const uint8
         snprintf(out + n, cap - (size_t)n, "（程序键 %02x%02x%02x%02x%02x%02x%02x%02x）",
                  key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7]);
 }
-// #2918：程序用了 warp（32 道）指令、本机子组却不到 32 道（Mali 为 16）。翻译器在这种设备上按「≤ 32」直接出原生子组运算，
-//   vote / ballot / shuffle 只看得到半个 warp，结果不对但不报错——这里把它变成具名读数：首次进未接清单，前 8 条和之后每 50 条打程序身份。
+// #2918：程序用了 warp（32 道）指令、本机子组却不到 32 道（Mali 为 16）。计算着色器由翻译器按 32 道 warp 模拟（S2ANarrowWarp，
+//   共享内存 + 工作组屏障），里面不再有原生子组运算，不进这里；图形阶段没有共享内存、交换落在发散控制流里的计算着色器也模拟不了，仍出原生子组运算，vote / ballot / shuffle 只看得到半个 warp，
+//   结果不对但不报错——这里把它变成具名读数：首次进未接清单，前 8 条和之后每 50 条打程序身份。
 static atomic_uint g_warp_narrow;
 static void warp_narrow_note(const uint8_t *bytes, size_t len, const uint8_t identity[32], const char *stage) {
     const int lanes = nvn_vk_program_warp_lanes(bytes, len);
@@ -1523,6 +1524,7 @@ static void load_cold_fragment(struct rp_prog *p, const nvn_gpu_shader_src *sour
 // lib = 这份结果字节来自出包预编库（shader_src.precompiled=1）：装载闸对表外声明按拒收，
 //   调用方照旧 mark_bad 退回现编。离线库 / 跨局缓存 / 现编结果传 0。
 uint32_t nvn_vk_max_vertex_output_components(void) __attribute__((weak));
+uint32_t nvn_vk_subgroup_size(void) __attribute__((weak));
 uint32_t nvn_vk_lp_dynset_limit(void) __attribute__((weak));
 static inline uint32_t nvk_lp_dynset_limit(void) {
     return nvn_vk_lp_dynset_limit ? nvn_vk_lp_dynset_limit() : 0u;
@@ -4387,7 +4389,11 @@ static struct entry *build_compute(const uint8_t *bytes, size_t len, const struc
         e->failed = 1; return e;
     }
     e->prog.support_bytes = cp.support_bytes; e->prog.spill_bytes = cp.spill_bytes;
-    warp_narrow_note(bytes, len, identity, "计算");
+    const uint32_t host_lanes = nvn_vk_subgroup_size ? nvn_vk_subgroup_size() : 0;
+    if (host_lanes && host_lanes < 32 && nvn_vk_spirv_native_lanes(cp.stage.spirv, cp.stage.spirv_bytes)) {
+        if (lib) e->failed = 1;   // 便携库件按 32 道编、在窄子组上算错：不用，改由本机翻译器按本机宽度编（那边会模拟 32 道）
+        else warp_narrow_note(bytes, len, identity, "计算");
+    }
     for (int i = 0; i < cp.binding_count && !e->failed; i++) {
         const struct fd_binding *b = &cp.bindings[i];
         if (e->prog.nent[0] == RP_PROG_ENT_MAX) { red1("too_many_bindings", "cs"); e->failed = 1; break; }

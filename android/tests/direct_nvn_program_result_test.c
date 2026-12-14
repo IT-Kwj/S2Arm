@@ -520,6 +520,24 @@ int main(void) {
         CHECK(nvn_vk_program_warp_lanes((const uint8_t *)nodeps, strlen(nodeps)) == -1, "warp_lanes 缺 dependencies 要报坏（-1）");
     }
 
+    {   // 跨车道原生子组运算的认法（字码按 SPIR-V 规范手写）：声明能力 OpCapability 61–66 不算，只认真用到的 OpGroupNonUniform*
+        #define W(n, op) ((uint32_t)(n) << 16 | (op))
+        static const uint32_t none[] = {0x07230203, 0x10300, 0, 9, 0, W(2, 17), 1, W(2, 17), 64, W(2, 17), 65};
+        static const uint32_t ballot[] = {0x07230203, 0x10300, 0, 9, 0, W(2, 17), 64, W(5, 339), 1, 2, 3, 4};
+        static const uint32_t shuffle[] = {0x07230203, 0x10300, 0, 9, 0, W(6, 345), 1, 2, 3, 4, 5};
+        static const uint32_t lane[] = {0x07230203, 0x10300, 0, 9, 0, W(4, 71), 3, 11, 41};
+        static const uint32_t mask[] = {0x07230203, 0x10300, 0, 9, 0, W(4, 71), 3, 11, 4416};
+        static const uint32_t gid[] = {0x07230203, 0x10300, 0, 9, 0, W(4, 71), 3, 11, 28};
+        static const uint32_t cut[] = {0x07230203, 0x10300, 0, 9, 0, W(6, 1), 1};
+        #undef W
+        CHECK(!nvn_vk_spirv_native_lanes((const uint8_t *)none, sizeof none), "只声明能力 → 没有跨车道运算");
+        CHECK(nvn_vk_spirv_native_lanes((const uint8_t *)ballot, sizeof ballot), "ballot → 有");
+        CHECK(nvn_vk_spirv_native_lanes((const uint8_t *)shuffle, sizeof shuffle), "shuffle → 有");
+        CHECK(nvn_vk_spirv_native_lanes((const uint8_t *)lane, sizeof lane) && nvn_vk_spirv_native_lanes((const uint8_t *)mask, sizeof mask), "车道号 / 车道掩码输入 → 有");
+        CHECK(!nvn_vk_spirv_native_lanes((const uint8_t *)gid, sizeof gid), "线程号输入 → 没有");
+        CHECK(nvn_vk_spirv_native_lanes((const uint8_t *)cut, sizeof cut) && nvn_vk_spirv_native_lanes(NULL, 0), "残缺 / 空模块 → 当作有");
+    }
+
     {   // jv 顺序遍历（s2a_jv_arr_begin / next）：逐个取出的元素与按下标取的完全一致；空数组、带空白与嵌套、语法错、出错后再调
         static const char *arrs[] = {"[]", "[ 1 ]", "[1,\"a,b\",{\"k\":[2,3]}, [ ] ,null]", "[1,,2]", "[1 2]"};
         for (size_t a = 0; a < sizeof arrs / sizeof arrs[0]; a++) {

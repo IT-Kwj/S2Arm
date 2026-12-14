@@ -388,6 +388,7 @@
 文件	compat/tree/src/Ryujinx.Graphics.Shader/Translation/Transforms/GeometryToCompute.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/Translation/Transforms/ITransformPass.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/Translation/Transforms/S2AAttrIntUse.cs
+文件	compat/tree/src/Ryujinx.Graphics.Shader/Translation/Transforms/S2ANarrowWarp.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/Translation/Transforms/S2APositionPrecise.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/Translation/Transforms/SharedAtomicSignedCas.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/Translation/Transforms/SharedStoreSmallIntCas.cs
