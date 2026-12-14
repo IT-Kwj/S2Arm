@@ -1742,12 +1742,17 @@ __attribute__((visibility("default"), used)) int s2a_vpad_touch_only(void) { ret
 __attribute__((visibility("default"), used)) int s2a_vpad_touch_user_chose(void) { return atomic_load(&g_user_chose); }
 
 void s2a_vpad_attach(UIView *root) {
-    S2AVPadView *v = [[S2AVPadView alloc] initWithFrame:root.bounds];
+    // 真机手柄回放可单独关掉这一局的触摸输入及虚拟按键。仅隐藏按键会让触点直通游戏；
+    // 不建触屏层时 read_touch 和 pointer_touch 都没有输入源，仍保留控制器与补帧的正常初始化。
+    const char *ap = getenv("S2A_AUTOPLAY"), *off = getenv("S2A_AP_NO_TOUCH");
+    BOOL replayOnly = ap && !strcmp(ap, "1") && off && !strcmp(off, "1");
+    S2AVPadView *v = replayOnly ? nil : [[S2AVPadView alloc] initWithFrame:root.bounds];
     g_vpad = v;
-    v.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight; [root addSubview:v];
+    if (v) { v.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight; [root addSubview:v]; }
     if (s2a_fi_set_live) s2a_fi_set_live(s2a_ios_fi_on());   // 补帧开关按游戏记住（起局即按设置，局中由齿轮菜单切）
     if (s2a_hud_brief_show && [NSUserDefaults.standardUserDefaults boolForKey:@"S2APerfHUD"]) s2a_hud_brief_show(root, YES);   // 简版性能浮层（齿轮菜单「性能浮层」）跨局记住
     s2a_controller_attach(root, ^(BOOL enabled) { [v setInputEnabled:enabled]; });
+    if (replayOnly) { LOG("自动玩家：本局不接收屏幕触摸，不显示虚拟按键（S2A_AP_NO_TOUCH）"); return; }
     { int cw0 = 1280, ch0 = 720; if (s2a_game_canvas) s2a_game_canvas(&cw0, &ch0);
     LOG("虚拟手柄：已挂到根视图（布局方案：完整 Switch 按键 + 左右浮动摇杆；触点空间取渲染层出图尺寸，未出图时按游戏画布 %d×%d）", cw0, ch0); }
 }
