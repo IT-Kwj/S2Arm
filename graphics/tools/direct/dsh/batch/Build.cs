@@ -862,6 +862,9 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
     static string C1CbKey(string name, string sig) => "c1cb/" + C1CbFp() + "/" + name + "/" + sig;   // 键名也进键：SigOf 不含它，行里带它、算法按名字后缀分支
     static byte[] Bytes(string s) => s == null ? null : Encoding.UTF8.GetBytes(s);
     const string C1CbTick = "直连库·两张表";
+    // 收尾遍也按支计进度（12-14 0400A3A01EE4C000，9.9 万支：收尾一小时没完，被无进展看门狗停掉；这一步原先一行进度不写，分不清是在算还是卡死）。
+    //   只在一支有了结论时计，不起定时器：真卡死时进度照样不动，看门狗仍停得下来
+    const string C1CbEndTick = "直连库·两张表收尾";
     static void C1CbFill()
     {
         double t0 = Clock.Elapsed.TotalSeconds;
@@ -895,9 +898,10 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
     static void C1CbFinal()
     {
         var names = C1CbNames(); var res = new (string C1, string Row)[names.Count]; var redo = new List<string>();
+        using (var tk = new Ticker(C1CbEndTick, names.Count, 0, activity: false))
         for (int i = 0; i < names.Count; i++)
-            if (C1CbSnap != null && C1CbSnap.TryGetValue(names[i], out var c) && c.Sig == C1Cb.SigOf(names[i], MAC.Get(names[i]), MAC.Get(C1CbJson(names[i])))) res[i] = c.R; else redo.Add(names[i]);
-        var rr = C1CbChild(redo, "final", null);
+            if (C1CbSnap != null && C1CbSnap.TryGetValue(names[i], out var c) && c.Sig == C1Cb.SigOf(names[i], MAC.Get(names[i]), MAC.Get(C1CbJson(names[i])))) { res[i] = c.R; tk.Step(); } else redo.Add(names[i]);
+        var rr = C1CbChild(redo, "final", null, C1CbEndTick, tickBase: names.Count - redo.Count, tickTotal: names.Count);
         for (int i = 0; i < names.Count; i++) if (rr.TryGetValue(names[i], out var x)) res[i] = x;
         var lines = C1Cb.WriteTables(res, TableHead(Out), Table("c1_full.tsv"), Table("cb_extent.tsv"));
         Say($"c1_full.tsv: {lines[0]}"); Say($"cb_extent.tsv: {lines[1]}"); Count("c1cb recomputed", redo.Count);

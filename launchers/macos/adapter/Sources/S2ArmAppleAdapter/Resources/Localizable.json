@@ -11404,6 +11404,10 @@
   "en": "Direct library · preparing batch libraries · checking cache {0}"
  },
  {
+  "source": "直连库·两张表收尾 {0}",
+  "en": "Direct library · finishing the two tables {0}"
+ },
+ {
   "source": "iPhone 的系统安装服务拒绝了「{0}」，校验项：{1}。你的描述文件是显式 App ID，一次出多款时启动器给每款保留了原包名（{2}）好让它们同时装，签名里的 App ID 因此和描述文件写的对不上，这台设备按规则验签、不认这种签法。",
   "en": "The iPhone's install service rejected “{0}”. Check that failed: {1}. Your profile uses an explicit App ID; when several games are pushed together, S2Arm keeps each app's own bundle ID ({2}) so they can be installed side by side. The App ID in the signature then differs from the one in the profile, and this device enforces that check, so it won't accept this kind of signing."
  },
