@@ -742,7 +742,7 @@ def extract_valid(c, game):
             raise Failure("所选包变了")
         stamp = folder_stamp(c, game)
         if stamp and checkpoint.get("folderStamp") != stamp:
-            raise Failure("游戏文件夹里的文件变了")
+            raise Failure("游戏文件夹里的文件变了")   # 非玩家句：下面当场接住，只用来判快照作废
         validate_files(c, base / "extract", checkpoint.get("files"))
         return True
     except (Failure, OSError, ValueError, AttributeError, KeyError):
