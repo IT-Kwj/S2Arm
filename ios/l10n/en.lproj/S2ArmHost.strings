@@ -718,6 +718,10 @@
 "kbd.mouse.recenter" = "Recenter when the mouse stops";
 "kbd.mouse.use" = "Use Mouse / Trackpad";
 "kbd.mouse.offNote" = "Off: clicking the trackpad works like touching the screen and brings up the on-screen buttons and the gear menu. Mouse buttons and movement are not sent to the game.";
+"kbd.advanced" = "Advanced";
+"kbd.raw" = "Pass Keyboard Directly to Game";
+"kbd.raw.note" = "Turn on only for games that must be played with a keyboard, such as typing or programming games.";
+"kbd.raw.onNote" = "On: keys are passed to the game as they are. The keyboard settings under Controller buttons and Sticks above are not used. The mouse works as usual.";
 "kbd.mouseButton.0" = "Left button";
 "kbd.mouseButton.1" = "Right button";
 "kbd.mouseButton.2" = "Middle button";

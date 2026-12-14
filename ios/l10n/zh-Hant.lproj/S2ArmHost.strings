@@ -718,6 +718,10 @@
 "kbd.mouse.recenter" = "停手後視角回正";
 "kbd.mouse.use" = "使用滑鼠 / 觸控式軌跡板";
 "kbd.mouse.offNote" = "已關閉：按一下觸控式軌跡板就像手指碰螢幕，可以叫出虛擬按鍵和設定齒輪；滑鼠按鍵和移動都不會傳給遊戲。";
+"kbd.advanced" = "進階";
+"kbd.raw" = "把鍵盤原樣交給遊戲";
+"kbd.raw.note" = "只給打字、程式設計這類必須用鍵盤玩的遊戲開啟。";
+"kbd.raw.onNote" = "已開啟：鍵盤按鍵原樣交給遊戲，上面「手把按鍵」「搖桿」裡的鍵盤設定這時不生效；滑鼠照常。";
 "kbd.mouseButton.0" = "左鍵";
 "kbd.mouseButton.1" = "右鍵";
 "kbd.mouseButton.2" = "中鍵";

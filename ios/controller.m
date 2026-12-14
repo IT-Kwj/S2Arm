@@ -836,6 +836,7 @@ static void pad_face_sync(void) {
 - (BOOL)screenTouched {
     if (atomic_load(&g_kb_state) == KB_IDLE || s2a_vpad_touch_only() == 1) return NO;
     dispatch_sync(_inputQueue, ^{ [self keyboardEnd]; });
+    s2a_ios_keyboard_screen_touched();   // 按着的键马上放开（原样交给游戏时键盘区也清，#3168）
     [self updateVisibility];
     return YES;
 }

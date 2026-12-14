@@ -712,6 +712,10 @@
 "kbd.mouse.recenter" = "Recentrar al detener el ratón";
 "kbd.mouse.use" = "Usar ratón o trackpad";
 "kbd.mouse.offNote" = "Desactivado: hacer clic en el trackpad equivale a tocar la pantalla y muestra los botones en pantalla y el menú del engranaje. Los botones y el movimiento del ratón no se envían al juego.";
+"kbd.advanced" = "Avanzado";
+"kbd.raw" = "Pasar el teclado directamente al juego";
+"kbd.raw.note" = "Actívalo solo en juegos que requieren teclado, como los de mecanografía o programación.";
+"kbd.raw.onNote" = "Activado: las teclas se pasan al juego tal cual. Los ajustes de teclado de «Botones del mando» y «Sticks» (arriba) no se usan. El ratón funciona como siempre.";
 "kbd.mouseButton.0" = "Botón izquierdo";
 "kbd.mouseButton.1" = "Botón derecho";
 "kbd.mouseButton.2" = "Botón central";

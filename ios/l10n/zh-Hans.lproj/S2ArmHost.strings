@@ -718,6 +718,10 @@
 "kbd.mouse.recenter" = "停手后视角回正";
 "kbd.mouse.use" = "使用鼠标 / 触控板";
 "kbd.mouse.offNote" = "已关闭：点按触控板就像手指碰屏幕，可以叫出虚拟按键和设置齿轮；鼠标按键和移动都不传给游戏。";
+"kbd.advanced" = "高级";
+"kbd.raw" = "把键盘原样交给游戏";
+"kbd.raw.note" = "只给打字、编程这类必须用键盘玩的游戏打开。";
+"kbd.raw.onNote" = "已打开：键盘按键原样交给游戏，上面「手柄按键」「摇杆」里的键盘设置这时不生效；鼠标照常。";
 "kbd.mouseButton.0" = "左键";
 "kbd.mouseButton.1" = "右键";
 "kbd.mouseButton.2" = "中键";
