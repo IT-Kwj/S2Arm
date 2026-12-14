@@ -59,6 +59,7 @@ public static unsafe class Lz4
     /// <summary>同 Block，解到调用方给的 n 字节目的地（NsoImage 按段直接解进镜像，不另开中间缓冲）。</summary>
     public static void BlockInto(Mem src, byte* dst, long n)
     {
+        src = src.Solid();
         long r = DecompressSafe(src.P, src.N, dst, n);
         GC.KeepAlive(src.Own);
         if (r != n) throw new PyExc("LZ4BlockError", $"LZ4 块解压失败：返回 {r}，应为 {n}");
@@ -211,7 +212,7 @@ public sealed unsafe class Inflater
 
     public Mem Run(Mem input, long maxLength)
     {
-        src = input.P; sn = input.N; ip = 0; bitbuf = 0; bitcnt = 0; max = maxLength;
+        input = input.Solid(); src = input.P; sn = input.N; ip = 0; bitbuf = 0; bitcnt = 0; max = maxLength;
         outBuf = Mem.Alloc(Math.Min(Math.Min(Math.Max(input.N * 4, 1024), 1 << 22), maxLength > 0 ? maxLength + 258 : int.MaxValue / 2)); outLen = 0;
         Eof = false; Err = null;
         try { Go(); } catch (StopOut) { }
@@ -370,6 +371,7 @@ public static unsafe class Zstd
                 nuint r0 = Methods.ZSTD_DCtx_refDDict(dc, (ZSTD_DDict_s*)dd);
                 if (Methods.ZSTD_isError(r0)) throw new PyExc("ZstdError", Name(r0));
             }
+            data = data.Solid();
             var inb = new ZSTD_inBuffer_s { src = data.P, size = (nuint)data.N, pos = 0 };
             nuint step = Methods.ZSTD_DStreamOutSize();
             // 输出：帧头记了原长就一次分配到位，否则按块增长

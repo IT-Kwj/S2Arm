@@ -21,7 +21,7 @@ public sealed class RedExit : Exception { public RedExit(string m) : base(m) { }
 public sealed unsafe class MappedView : IDisposable
 {
     readonly Mapped m;
-    public readonly byte* Ptr; public readonly long Len;
+    public readonly byte* Ptr; public readonly long Len; public FileWindows Win => m.Win;   // Win 有值 = 地址空间放不下整份映射，按窗口读（Ptr 为空）
     public MappedView(Mapped m) { this.m = m; Ptr = m.Ptr; Len = m.Len; }
     public void Dispose() => m.Dispose();
 }
@@ -115,7 +115,16 @@ public sealed unsafe class NativeMem
 public unsafe readonly struct Mem
 {
     public readonly byte* P; public readonly long N; public readonly object Own;
+    readonly long O;   // 窗口形态（P 空、Own 是 FileWindows）在文件里的起点
     public Mem(byte* p, long n, object own) { P = p; N = n; Own = own; }
+    Mem(FileWindows w, long o, long n) { P = null; N = n; Own = w; O = o; }
+    ReadOnlySpan<byte> R(long off, int n) => P == null && Own is FileWindows w ? w.Span(O + off, n) : new ReadOnlySpan<byte>(P + off, n);
+    /// <summary>原生解码器要裸指针时用：窗口形态读进原生块，其余原样。</summary>
+    public Mem Solid()
+    {
+        if (P != null || Own is not FileWindows w) return this;
+        var a = Alloc(N); R(0, (int)N).CopyTo(a.All); return a.M;
+    }
     public static readonly Mem Empty = new(null, 0, null);
     /// <summary>读完再放持有者：返回值算出之后才读 Own，持有者活过这次指针读。</summary>
     T K<T>(T v) { GC.KeepAlive(Own); return v; }
@@ -124,7 +133,7 @@ public unsafe readonly struct Mem
     public static NativeMem Alloc(long n, bool zero = false) => new(n, zero);
     /// <summary>任意字节 → 原生拷贝。</summary>
     public static Mem Copy(ReadOnlySpan<byte> s) { var a = Alloc(s.Length); s.CopyTo(a.All); return a.M; }
-    public static Mem FromView(MappedView v) => new(v.Ptr, v.Len, v);
+    public static Mem FromView(MappedView v) => v.Win != null ? new(v.Win, 0, v.Len) : new(v.Ptr, v.Len, v);
 
     public long Length => N;
     public byte this[long i]
@@ -133,11 +142,11 @@ public unsafe readonly struct Mem
         {
             if (i < 0) i += N;
             if ((ulong)i >= (ulong)N) throw PyExc.Index();
-            return K(P[i]);
+            return K(R(i, 1)[0]);
         }
     }
     /// <summary>不检查的读（调用方已核界）。</summary>
-    public byte At(long i) => K(P[i]);
+    public byte At(long i) => K(R(i, 1)[0]);
 
     /// <summary>Python 切片 d[a:b]（负数从尾算、越界截断）：共享底层、不拷贝。</summary>
     public Mem Sl(long a, long b)
@@ -145,15 +154,15 @@ public unsafe readonly struct Mem
         if (a < 0) { a += N; if (a < 0) a = 0; } else if (a > N) a = N;
         if (b < 0) { b += N; if (b < 0) b = 0; } else if (b > N) b = N;
         if (b < a) b = a;
-        return new Mem(P + a, b - a, Own);
+        return P == null && Own is FileWindows w ? new Mem(w, O + a, b - a) : new Mem(P + a, b - a, Own);
     }
     public Mem Sl(long a) => Sl(a, N);
 
     public ReadOnlySpan<byte> Span
     {
-        get { if (N > int.MaxValue) throw new PyExc("OverflowError", "view too large"); return new ReadOnlySpan<byte>(P, (int)N); }
+        get { if (N > int.MaxValue) throw new PyExc("OverflowError", "view too large"); return R(0, (int)N); }
     }
-    public ReadOnlySpan<byte> SpanAt(long off, int n) => new(P + off, n);
+    public ReadOnlySpan<byte> SpanAt(long off, int n) => R(off, n);
     public byte[] ToArray() => K(Span.ToArray());
 
     // ---- struct.unpack_from ----
@@ -170,33 +179,33 @@ public unsafe readonly struct Mem
         if (off + size > N) throw PyExc.Struct($"unpack_from requires a buffer of at least {off + size} bytes for unpacking {size} bytes at offset {off} (actual buffer size is {N})");
         return off;
     }
-    public uint U32(long off) { off = Chk(off, 4); return K(BinaryPrimitives.ReadUInt32LittleEndian(new ReadOnlySpan<byte>(P + off, 4))); }
-    public int I32(long off) { off = Chk(off, 4); return K(BinaryPrimitives.ReadInt32LittleEndian(new ReadOnlySpan<byte>(P + off, 4))); }
-    public ushort U16(long off) { off = Chk(off, 2); return K(BinaryPrimitives.ReadUInt16LittleEndian(new ReadOnlySpan<byte>(P + off, 2))); }
-    public ulong U64(long off) { off = Chk(off, 8); return K(BinaryPrimitives.ReadUInt64LittleEndian(new ReadOnlySpan<byte>(P + off, 8))); }
-    public long I64(long off) { off = Chk(off, 8); return K(BinaryPrimitives.ReadInt64LittleEndian(new ReadOnlySpan<byte>(P + off, 8))); }
+    public uint U32(long off) { off = Chk(off, 4); return K(BinaryPrimitives.ReadUInt32LittleEndian(R(off, 4))); }
+    public int I32(long off) { off = Chk(off, 4); return K(BinaryPrimitives.ReadInt32LittleEndian(R(off, 4))); }
+    public ushort U16(long off) { off = Chk(off, 2); return K(BinaryPrimitives.ReadUInt16LittleEndian(R(off, 2))); }
+    public ulong U64(long off) { off = Chk(off, 8); return K(BinaryPrimitives.ReadUInt64LittleEndian(R(off, 8))); }
+    public long I64(long off) { off = Chk(off, 8); return K(BinaryPrimitives.ReadInt64LittleEndian(R(off, 8))); }
     // 不检查的读（同一次 unpack_from 里 Chk 过整个格式之后取各字段）
-    public uint RU32(long off) => K(BinaryPrimitives.ReadUInt32LittleEndian(new ReadOnlySpan<byte>(P + off, 4)));
-    public int RI32(long off) => K(BinaryPrimitives.ReadInt32LittleEndian(new ReadOnlySpan<byte>(P + off, 4)));
-    public ushort RU16(long off) => K(BinaryPrimitives.ReadUInt16LittleEndian(new ReadOnlySpan<byte>(P + off, 2)));
-    public short RI16(long off) => K(BinaryPrimitives.ReadInt16LittleEndian(new ReadOnlySpan<byte>(P + off, 2)));
-    public ulong RU64(long off) => K(BinaryPrimitives.ReadUInt64LittleEndian(new ReadOnlySpan<byte>(P + off, 8)));
-    public long RI64(long off) => K(BinaryPrimitives.ReadInt64LittleEndian(new ReadOnlySpan<byte>(P + off, 8)));
-    public uint RU32BE(long off) => K(BinaryPrimitives.ReadUInt32BigEndian(new ReadOnlySpan<byte>(P + off, 4)));
-    public int RI32BE(long off) => K(BinaryPrimitives.ReadInt32BigEndian(new ReadOnlySpan<byte>(P + off, 4)));
-    public ushort RU16BE(long off) => K(BinaryPrimitives.ReadUInt16BigEndian(new ReadOnlySpan<byte>(P + off, 2)));
-    public long RI64BE(long off) => K(BinaryPrimitives.ReadInt64BigEndian(new ReadOnlySpan<byte>(P + off, 8)));
+    public uint RU32(long off) => K(BinaryPrimitives.ReadUInt32LittleEndian(R(off, 4)));
+    public int RI32(long off) => K(BinaryPrimitives.ReadInt32LittleEndian(R(off, 4)));
+    public ushort RU16(long off) => K(BinaryPrimitives.ReadUInt16LittleEndian(R(off, 2)));
+    public short RI16(long off) => K(BinaryPrimitives.ReadInt16LittleEndian(R(off, 2)));
+    public ulong RU64(long off) => K(BinaryPrimitives.ReadUInt64LittleEndian(R(off, 8)));
+    public long RI64(long off) => K(BinaryPrimitives.ReadInt64LittleEndian(R(off, 8)));
+    public uint RU32BE(long off) => K(BinaryPrimitives.ReadUInt32BigEndian(R(off, 4)));
+    public int RI32BE(long off) => K(BinaryPrimitives.ReadInt32BigEndian(R(off, 4)));
+    public ushort RU16BE(long off) => K(BinaryPrimitives.ReadUInt16BigEndian(R(off, 2)));
+    public long RI64BE(long off) => K(BinaryPrimitives.ReadInt64BigEndian(R(off, 8)));
 
     // ---- 比较 / 查找 ----
     /// <summary>d[a:a+len(pat)] == pat（Python 切片语义：越界即不等）。</summary>
     public bool Eq(long a, ReadOnlySpan<byte> pat)
     {
-        if (a >= 0 && a + pat.Length <= N) return K(new ReadOnlySpan<byte>(P + a, pat.Length).SequenceEqual(pat));
+        if (a >= 0 && a + pat.Length <= N) return K(R(a, pat.Length).SequenceEqual(pat));
         var s = Sl(a, a + pat.Length);
         return s.N == pat.Length && s.Span.SequenceEqual(pat);
     }
     public bool StartsWith(ReadOnlySpan<byte> pat) => Eq(0, pat);
-    public bool SeqEq(Mem o) { bool r = N == o.N && (N == 0 || new ReadOnlySpan<byte>(P, (int)N).SequenceEqual(new ReadOnlySpan<byte>(o.P, (int)o.N))); GC.KeepAlive(o.Own); return K(r); }
+    public bool SeqEq(Mem o) { bool r = N == o.N && (N == 0 || R(0, (int)N).SequenceEqual(o.R(0, (int)o.N))); GC.KeepAlive(o.Own); return K(r); }
 
     /// <summary>bytes.find(pat, start, end)（start / end 按 Python 切片规整）。</summary>
     public long Find(ReadOnlySpan<byte> pat, long start = 0, long end = long.MaxValue)
@@ -205,13 +214,13 @@ public unsafe readonly struct Mem
         if (end == long.MaxValue || end > N) end = N; else if (end < 0) { end += N; if (end < 0) end = 0; }
         if (end - start < pat.Length) return pat.Length == 0 && start <= end ? start : -1;
         if (pat.Length == 0) return start;
-        const long Chunk = 1L << 30;
+        long Chunk = P == null && Own is FileWindows ? FileWindows.Size / 2 : 1L << 30;
         long pos = start;
         while (pos < end)
         {
             long lim = Math.Min(end, pos + Chunk + pat.Length - 1);
             if (lim - pos < pat.Length) break;
-            int r = new ReadOnlySpan<byte>(P + pos, (int)(lim - pos)).IndexOf(pat);
+            int r = R(pos, (int)(lim - pos)).IndexOf(pat);
             if (r >= 0) return K(pos + r);
             pos += Chunk;
         }
@@ -247,6 +256,6 @@ public unsafe readonly struct Mem
 
     /// <summary>d.split(b'\0')[0]（从头到第一个 0）。</summary>
     public Mem UntilNul() { long e = Find(0); return e < 0 ? this : Sl(0, e); }
-    public string Latin1() { var sb = new StringBuilder((int)N); for (long i = 0; i < N; i++) sb.Append((char)P[i]); GC.KeepAlive(Own); return sb.ToString(); }
+    public string Latin1() { var sb = new StringBuilder((int)N); for (long i = 0; i < N; i++) sb.Append((char)At(i)); GC.KeepAlive(Own); return sb.ToString(); }
     public string Utf8Replace() => K(Py.DecodeUtf8Replace(Span));
 }
