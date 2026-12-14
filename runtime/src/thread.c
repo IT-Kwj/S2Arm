@@ -650,6 +650,8 @@ static void wt_bucket(int k, uint64_t ns) { int b = ns < 1000 ? 0 : ns < 10000 ?
 #ifdef S2A_UNIT_TEST
 static _Atomic int g_t_hostwakes; int s2a_test_host_wakes(void) { return atomic_load(&g_t_hostwakes); }
 void (*s2a_test_wake_pending)(void);   // 状态改完、宿主唤醒还没发的那一小段
+void (*s2a_test_wake_sent)(void);      // 宿主唤醒已发、发的一方还没从调用里出来的那一小段
+void s2a_test_wl_cap(uint64_t ns);
 void s2a_test_stop_flag(void) { extern int (*s2a_test_boundary(void))(void); g_stop_boundary = s2a_test_boundary(); atomic_store(&g_session_stop, 1); }
 int s2a_test_exited(uint32_t h);
 #endif
@@ -668,11 +670,26 @@ static void thr_free(thr_t *t);
 // 发掉攒着的宿主唤醒。不持 G 调。返回游戏前最后一步；本线程接下来要停住（暂停 / 冻结 / 让核 / 等核 / 收局）就在停之前发。
 //   对方可能已经按超时自己走掉并退出：sigs 不归零 thr_free 不放，由这里放
 static void wake_flush(thr_t *me) {
-    int n = me->wl_n; me->wl_n = 0;
-    for (int i = 0; i < n; i++) {
-        thr_t *t = me->wl[i].t; wake_host(t, me->wl[i].kq);
+    int n = me->wl_n; me->wl_n = 0; if (!n) return;
+    for (int i = 0; i < n; i++) wake_host(me->wl[i].t, me->wl[i].kq);
+#ifdef S2A_UNIT_TEST
+    if (s2a_test_wake_sent) s2a_test_wake_sent();
+#endif
+    for (int i = 0; i < n; i++) {   // 全部发完才清计数：对方看到清了才回游戏（wl_settle）
+        thr_t *t = me->wl[i].t;
         if (atomic_fetch_sub(&t->sigs, 1) != (WL_DEAD | 1u)) continue;
         glock(); for (thr_t *o = g_all; o; o = o->all) if (o == t) { if (t->exited && t->closed) thr_free(t); break; } pthread_mutex_unlock(&G);
+    }
+}
+// 被叫醒的一方回游戏前：叫醒它的那一方还没从「发唤醒」的宿主调用里出来，就等它出来。宿主上这个调用自己要 10–18 µs（CPU 2–6 µs，真机读数），
+//   对方早已在别的核上跑起来；真机上发信号的一方总是先回到游戏。只认计数、不拿锁；对方发完必清计数（停住之前也先发完），到上限只防万一
+static uint64_t g_wl_cap_ns = 2000000; static _Atomic uint64_t g_wl_capped;
+static void wl_settle(thr_t *t) {
+    uint64_t t0 = now_ns();
+    while (atomic_load_explicit(&t->sigs, memory_order_acquire) & ~WL_DEAD) {
+        uint64_t d = now_ns() - t0;
+        if (d > g_wl_cap_ns) { uint64_t k = atomic_fetch_add(&g_wl_capped, 1) + 1; if (k <= 4 || !(k & (k - 1))) LOG("线程 id %llu 回游戏前等叫醒方发完唤醒超过 %llu µs，不再等（累计 %llu 次）", (unsigned long long)t->id, (unsigned long long)(g_wl_cap_ns / 1000), (unsigned long long)k); return; }
+        if (d < 30000) __asm__ volatile("isb"); else sched_yield();
     }
 }
 static void wake(thr_t *t, int64_t res) {
@@ -684,7 +701,8 @@ static void wake(thr_t *t, int64_t res) {
     if (t->kqw) kq = t->kqfd;   // 带超时的等待挂在 kqueue 上（按时醒）
 #endif
     // 状态当场改完，宿主唤醒攒到返回游戏前才发：持 G 就发的话，对方醒来跑完一小段、把回信发出来时，本线程还没从这次系统调用出来，
-    //   随后才去等，回信已经过去（01006BB00C6F0000 加载卡死：任务线程不带条件地等主线程回信）。真机上发信号的一方几微秒就回到游戏
+    //   随后才去等，回信已经过去（01006BB00C6F0000 加载卡死：任务线程不带条件地等主线程回信）。真机上发信号的一方几微秒就回到游戏。
+    //   只挪到最后还不够：发唤醒的宿主调用本身就够对方跑完那一小段（修后头 3 局卡 2 局），所以对方回游戏前还要等本方发完（wl_settle）
     thr_t *self = thread_current_or_null();
     if (self && self != t && self->wl_on && self->wl_n < WL_MAX) { atomic_fetch_add(&t->sigs, 1); self->wl[self->wl_n].t = t; self->wl[self->wl_n++].kq = kq; }
     else wake_host(t, kq);
@@ -2247,6 +2265,7 @@ static void svc_exit(thr_t *t) {
     if (s2a_test_svc_leave) s2a_test_svc_leave(t);
 #endif
     if (t->wl_n) wake_flush(t);
+    if (atomic_load_explicit(&t->sigs, memory_order_acquire) & ~WL_DEAD) wl_settle(t);
     atomic_store(&t->in_svc, 0);
 #if defined(__APPLE__)
     svc_leave_check(t);
@@ -4143,6 +4162,7 @@ void *s2a_thread_tlr(void) { thr_t *t = thread_current_or_null(); return t ? t->
 #ifdef S2A_UNIT_TEST
 // t_thread ⑨：线程此刻持有的虚拟核（-1 = 未持有；句柄无效 -2）
 int s2a_test_blocked(uint32_t h) { glock(); thr_t *t = h_obj(h, S2A_OBJ_THREAD); int b = t && t->wkind; pthread_mutex_unlock(&G); return b; }   // 该线程此刻在等待队列里（已阻塞）
+void s2a_test_wl_cap(uint64_t ns) { g_wl_cap_ns = ns; }
 int s2a_test_exited(uint32_t h) { glock(); thr_t *t = h_obj(h, S2A_OBJ_THREAD); int b = !t || t->exited; pthread_mutex_unlock(&G); return b; }
 int s2a_test_held_core(uint32_t h) { glock(); thr_t *t = h_obj(h, S2A_OBJ_THREAD); int c = t ? t->held_core - 1 : -2; pthread_mutex_unlock(&G); return c; }
 int s2a_test_parked(uint32_t h) { glock(); thr_t *t = h_obj(h, S2A_OBJ_THREAD); int v = t && atomic_load(&t->pause) && atomic_load(&t->paused_ack) && !t->pwait; pthread_mutex_unlock(&G); return v; }   // 目标自己停进了 pause_park（ack 不是暂停方代发的）
