@@ -7497,6 +7497,11 @@ static void demand_build_note(uint64_t ns, const VkPipelineCreationFeedback *fee
     atomic_fetch_add_explicit(&g_demand_build_ns, ns, memory_order_relaxed);
 }
 
+// 反馈结构总要带分阶段存储：规范允许个数为 0、指针为空，但有驱动照样往里写（ANGLE vk_cache_utils.cpp 同样的处理和注释）。
+//   个数不为 0 时必须等于创建信息的 stageCount，所以 GPL 链接（stageCount = 0）只给指针、个数留 0。
+// ARM Mali 的计算管线连反馈都不带：r44p1（天玑 9300 / 8300）收到的崩溃都在建游戏计算管线时访问地址 0，每款固定是同一个着色器，
+//   同一批着色器离机用 ARM 自己的编译器都编得过；手上没有这代真机，所以这一路退回最少参数的形式。反馈只进统计行，少了它只是计算那几桶记成 no_feedback。
+static int compute_feedback_safe(void) { return g.dev->properties.vendorID != 0x13B5u; }
 static void pipe_creation_note(int compute, uint64_t wall_ns, const VkPipelineCreationFeedback *feedback) {
     const unsigned bucket = (t_warm_scope ? NVK_PIPE_GFX_WARM : NVK_PIPE_GFX_DRAW) + compute;
     struct pipe_creation_counters *c = &g_pipe_creation[bucket];
@@ -8001,7 +8006,7 @@ static void pipe_fatal_note(const char *kind, const nvn_gpu_stage_desc *st, unsi
     // 每次建管线都传的两样（Mali 族不同着色器都崩在建管线里，要分清是不是它们）：plc = 有没有缓存、起局读进来多少旧数据（-1 = 没缓存）；fb = 挂没挂建管线反馈结构
     if (o > 0 && (size_t)o < sizeof b)
         snprintf(b + o, sizeof b - (size_t)o, " plc=%lld fb=%d", g_plc ? (long long)g_plc_loaded : -1ll,
-                 atomic_load_explicit(&g_pipe_feedback, memory_order_relaxed) == NVK_PIPE_FEEDBACK_ON);
+                 atomic_load_explicit(&g_pipe_feedback, memory_order_relaxed) == NVK_PIPE_FEEDBACK_ON && (n > 1 || compute_feedback_safe()));
     if (s2a_fatal_note) s2a_fatal_note(b);
 }
 // 程序键 8 字节按日志里的写法（逐字节十六进制，同 pipe_fatal_note）拼成一个 64 位数
@@ -8498,11 +8503,13 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
     gp.layout = p->layout;
     gp.renderPass = p->pass;
     gp.subpass = 0;
-    VkPipelineCreationFeedback feedback = {0};
+    VkPipelineCreationFeedback feedback = {0}, stage_feedback[5] = {{0}};
     VkPipelineCreationFeedbackCreateInfo feedback_info = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
         .pNext = gp.pNext,
         .pPipelineCreationFeedback = &feedback,
+        .pipelineStageCreationFeedbackCount = use_gpl ? 0 : gp.stageCount,
+        .pPipelineStageCreationFeedbacks = stage_feedback,
     };
     const int cache_probe = (extra_flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT) != 0;
     const int want_feedback = atomic_load_explicit(&g_pipe_feedback, memory_order_relaxed) == NVK_PIPE_FEEDBACK_ON;
@@ -8538,6 +8545,7 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
                 p->playout = new_playout;
                 p->layout = gp.layout = layout;
                 feedback = (VkPipelineCreationFeedback){0};
+                feedback_info.pipelineStageCreationFeedbackCount = gp.stageCount;
                 use_gpl = 0;
             } else {
                 create_op = "GPL 回退 vkCreatePipelineLayout";
@@ -8967,13 +8975,15 @@ static VkResult cpipe_create_handle(VkShaderModule module, const char *entry,
     cp.stage.module = module;
     cp.stage.pName = entry;
     cp.layout = layout;
-    VkPipelineCreationFeedback feedback = {0};
+    VkPipelineCreationFeedback feedback = {0}, stage_feedback = {0};
     VkPipelineCreationFeedbackCreateInfo feedback_info = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
         .pNext = cp.pNext,
         .pPipelineCreationFeedback = &feedback,
+        .pipelineStageCreationFeedbackCount = 1,
+        .pPipelineStageCreationFeedbacks = &stage_feedback,
     };
-    const int want_feedback = atomic_load_explicit(&g_pipe_feedback, memory_order_relaxed) == NVK_PIPE_FEEDBACK_ON;
+    const int want_feedback = compute_feedback_safe() && atomic_load_explicit(&g_pipe_feedback, memory_order_relaxed) == NVK_PIPE_FEEDBACK_ON;
     if (want_feedback) cp.pNext = &feedback_info;
     const uint64_t pc_t0 = now_ns();   // 同图形管线：超过 3 毫秒打一行，用来对长帧
     VkResult cpvr = vkCreateComputePipelines(g.d, g_plc, 1, &cp, NULL, out);

@@ -27,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import hashlib
 import urllib.request
@@ -294,11 +295,12 @@ def phone_bytes(adb, serial, path):
     return int(head[0]) if rc == 0 and head and head[0].isdigit() else None
 
 
-def adb_watch(adb, serial, *args, grows=None, limit=None):
+def adb_watch(adb, serial, *args, grows=None, limit=None, quiet=None):
     """跑一条会很久的 adb（install / push），卡死就停 → (退出码, 合并后的原文)。
-    grows：手机上会变大的那个路径，QUIET 秒没变化就停；limit：总时限（秒），给看不到进度的 install 用。两样至少给一样。
+    grows：手机上会变大的那个路径，quiet（缺省 QUIET）秒没变化就停；limit：总时限（秒），给看不到进度的 install 用。两样至少给一样。
     停下时原文以 STALLED 开头，写清停在哪、等了多久"""
     assert grows or limit
+    quiet = quiet or QUIET
     kw = dict(stdin=subprocess.DEVNULL, stderr=subprocess.STDOUT)
     if os.name == "nt":
         kw["creationflags"] = 0x08000000   # CREATE_NO_WINDOW
@@ -322,7 +324,7 @@ def adb_watch(adb, serial, *args, grows=None, limit=None):
                     now = phone_bytes(adb, serial, grows)
                     if now is not None and now != size:
                         size, moved = now, time.monotonic()
-                    elif time.monotonic() - moved >= QUIET:
+                    elif time.monotonic() - moved >= quiet:
                         why = f"{args[0]} 连续 {int(time.monotonic() - moved)} 秒没写进去，手机上停在 {'问不到' if now is None else f'{now} KiB'}（{grows}）"  # 非玩家句
         finally:
             if proc.poll() is None:
@@ -338,9 +340,10 @@ def install_limit(apk):
     return 600 + (Path(apk).stat().st_size >> 20)
 
 
-def push_to_phone(adb, serial, s2arm, img, folder, progress=None):
+def push_to_phone(adb, serial, s2arm, img, folder, progress=None, say=None):
     """两件套推进手机上通用 App 的「放这里导入」文件夹，再拉起 App（App 启动 / 回前台时扫这个文件夹导入）。
-    先 pm path 查通用 App 在不在：不在就不推也不拉起（app_missing）。失败 → Failure android_install_failed，facts = {reason, serial, s2arm, img, folder}"""
+    先 pm path 查通用 App 在不在：不在就不推也不拉起（app_missing）。失败 → Failure android_install_failed，facts = {reason, serial, s2arm, img, folder}。
+    say(一句话)：停住在等、恢复了各说一次，给界面看"""
     def fail(text, app_found=True):
         raise Failure("安卓包已出好，装到手机没成功。", code="android_install_failed", internal=text[-600:],
                       facts=dict(reason=install_reason(text, app_found), serial=serial, s2arm=str(s2arm), img=str(img), folder=str(folder)))
@@ -355,7 +358,7 @@ def push_to_phone(adb, serial, s2arm, img, folder, progress=None):
     for k, path in enumerate((img, s2arm)):   # .img 先、.s2arm 后：App 认 .s2arm 时同批的 .img 已在
         on = (lambda done, b=sum(sizes[:k]): progress(b + done, sum(sizes))) if progress else None
         try:
-            text = push_resumable(adb, serial, Path(path), f"{IMPORT_DIR}/{Path(path).name}", on)
+            text = push_resumable(adb, serial, Path(path), f"{IMPORT_DIR}/{Path(path).name}", on, say)
         except OSError as error:
             text = f"读不了电脑上的 {path}：{type(error).__name__}: {error}"  # 非玩家句
         if text is not None:
@@ -366,7 +369,13 @@ def push_to_phone(adb, serial, s2arm, img, folder, progress=None):
 
 
 PUSH_CHUNK = 256 << 20   # 分块：每块推满就核这一块的 sha256，对不上只重推这一块。必须是 1 MiB 的整数倍（手机上按 dd bs=1M 取块）
-PUSH_STALLS = 5          # 连续这么多轮一个字节都没写进去才放弃（有进展就清零）
+PUSH_STALLS = 5          # 等也没用的原因（空间不足、没允许调试）连续这么多轮就停；别的原因按时间等，见 QUIET
+PUSH_RETRY = 5           # 停住后隔多少秒重读一次手机上的大小、再接着推。等多久才放弃同 QUIET（300 秒没变大）：
+#                          #3175 玩家停住后 39 秒再点就从原处推完了，旧代码约 30 秒就放弃；300 秒留约 7 倍余量，也和另一条推送路一个口径
+FEED_QUIET = 60          # 手机上连续这么多秒没变大（或 adb 不收数据）就停掉这条写入，回读大小后从断点续；比上面那次 39 秒长，慢一下不至于被砍
+UNPLUGGED = 15   # 一直找不到这台手机这么多秒，界面改说要重新插线（#3175 真机：断开后电脑上的 adb 没自己认回来，干等没用）。一轮最多十几秒，玩家约 20 秒看到
+PHONE_PID = "/data/local/tmp/s2arm_push.pid"   # 手机上正在往 .part 写的那个 sh（写完自己删）：见 _stop_writer
+PHONE_LOG = "/data/local/tmp/s2arm_push.txt"   # 手机上那条 cat 的报错和退出码写在这：exec-in 不带回来。不放在导入文件夹：那里写不进时它也写不进
 PUSH_BAD = 3             # 同一块连续这么多次推满后校验对不上才放弃（线 / 接口在坏数据，重推也没用）
 
 
@@ -375,21 +384,40 @@ def _sh(*words):
 
 
 def _remote_size(adb, serial, path):
-    rc, text = _adb(adb, serial, "shell", _sh("stat", "-c", "%s", path) + " 2>/dev/null", timeout=60)
-    return int(text.strip()) if rc == 0 and text.strip().isdigit() else None
+    """手机上这个文件的大小 → (字节数, 手机的原文)。没有这个文件 → (0, 原文)；读不到 → (None, 原文)。
+    两样要分开：读不到时当成 0 会从头往已有的文件后面追加，把传好的弄坏"""
+    rc, text = _adb(adb, serial, "shell", _sh("stat", "-c", "%s", path) + " 2>&1", timeout=60)
+    text = text.strip()
+    if rc == 0 and text.isdigit():
+        return int(text), text
+    # 文件没有、文件夹还在 = 真没有；文件夹也看不到 = 手机存储暂时不可用，不能当成没有
+    if "No such file" in text and _adb(adb, serial, "shell", _sh("ls", "-d", path.rsplit("/", 1)[0]), timeout=60)[0] == 0:
+        return 0, text
+    return None, text or f"rc={rc}"
 
 
 def _feed(adb, serial, local, part, off, n):
     """本地 [off, off+n) 字节经 adb exec-in 追加到手机上的 part → (退出码, adb 原文)。断开 / 写失败 rc≠0，写进去多少由调用方回读手机上的大小定。
+    手机上的报错和退出码写进 PHONE_LOG，由 _phone_says 取。adb 连续 FEED_QUIET 秒不收数据就停掉它（#3175：写管道本身没有时限，会一直卡住）。
     本地文件打不开 / 读出错照抛 OSError（#3147：原先和 adb 断开一起吞掉，玩家只看到「没有进展」）"""
     kw = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if os.name == "nt":
         kw["creationflags"] = 0x08000000   # CREATE_NO_WINDOW
     try:
         # 重定向符不能过 shlex.quote（会成 '>>'，手机上变成 cat 读名叫 >> 的文件）；exec-in 不回传远端退出码，写进去多少只认回读的大小
-        proc = subprocess.Popen([str(adb), "-s", serial, "exec-in", "cat >> " + shlex.quote(part)], **kw)
+        proc = subprocess.Popen([str(adb), "-s", serial, "exec-in", f"echo $$ > {PHONE_PID}; {{ cat >> {shlex.quote(part)}"
+                                 f'; echo "rc=$?" >&2; }} 2>{PHONE_LOG}; rm -f {PHONE_PID}'], **kw)
     except OSError as e:
         return 1, f"adb 起不来：{e}"  # 非玩家句
+    beat, over, cut = [time.monotonic()], threading.Event(), []
+
+    def guard():
+        while not over.wait(min(1, FEED_QUIET / 4)):
+            if time.monotonic() - beat[0] >= FEED_QUIET:
+                cut.append(1)
+                proc.kill()   # 卡在 write 里的那一头随之收到管道断开
+                return
+    threading.Thread(target=guard, daemon=True).start()
     try:
         with open(local, "rb") as f:
             f.seek(off)
@@ -402,24 +430,78 @@ def _feed(adb, serial, local, part, off, n):
                     proc.stdin.write(b)
                 except OSError:
                     break   # adb 先断：原因在它的输出里
+                beat[0] = time.monotonic()
                 left -= len(b)
     except OSError:
         proc.kill()
         proc.communicate()
         raise
+    finally:
+        over.set()
     # stdin 不自己关、交给 communicate 冲刷再关（它吞 BrokenPipeError）。先关了的话，Python 3.12 及以前（应用内置 3.12.16）的
     # communicate 照样冲刷这个已关的管道，抛 ValueError「flush of closed file」，每块都崩
     try:
-        out, _ = proc.communicate(timeout=max(300, n >> 20))   # 至少按 1 MiB/s 给时限
+        out, _ = proc.communicate(timeout=FEED_QUIET)   # 数据都交出去了，只等 adb 冲完退出
     except subprocess.TimeoutExpired:
         proc.kill()
-        return 1, "adb 推送超时"  # 非玩家句
+        proc.communicate()
+        cut.append(1)
+    if cut:
+        return 1, f"adb {FEED_QUIET} 秒没收走数据，已停掉"  # 非玩家句
     out = out.decode("utf-8", "replace") if isinstance(out, bytes) else (out or "")
     return proc.returncode, out
 
 
+PIECE = "/data/local/tmp/s2a_push_piece"   # 换 adb push 传时，这一段在手机上的落脚点（拼进 .part 后即删）
+
+
+def _feed_sync(adb, serial, local, part, off, n):
+    """#3175：exec-in 写不进去时的另一条路——这一段先 adb push 到 PIECE，再在手机上接到 part 末尾 → (退出码, 原文)。
+    exec-in 不回传手机那头的报错（玩家推到一半停住，诊断里只有「没有进展」）；push 和 shell 都带原文，接不上时知道为什么"""
+    try:
+        fd, tmp = tempfile.mkstemp(prefix="s2a-push-")
+    except OSError as e:
+        return 1, f"电脑上放不下要传的这一段（errno {e.errno}）"  # 非玩家句；不带系统原文：No space left 会被认成手机空间不足
+    try:
+        with os.fdopen(fd, "wb") as out, open(local, "rb") as f:
+            f.seek(off)
+            left = n
+            while left:
+                b = f.read(min(left, 1 << 20))
+                if not b:
+                    break
+                try:   # 电脑盘满只算这条路没走通；读本地包出错照抛（同 _feed）
+                    out.write(b)
+                    out.flush()
+                except OSError as e:
+                    out.detach().close()   # 缓冲里写不下的不再冲一遍
+                    return 1, f"电脑上放不下要传的这一段（errno {e.errno}）"  # 非玩家句
+                left -= len(b)
+        rc, text = adb_watch(adb, serial, "push", tmp, PIECE, grows=PIECE, quiet=FEED_QUIET)
+        if rc:
+            return rc, text
+        return _adb(adb, serial, "shell", f"echo $$ > {PHONE_PID}; {_sh('cat', PIECE)} >> {shlex.quote(part)}; r=$?; rm -f {PHONE_PID}; exit $r",
+                    timeout=max(120, n >> 20))
+    finally:
+        os.unlink(tmp)
+        _adb(adb, serial, "shell", _sh("rm", "-f", PIECE), timeout=60)
+
+
+def _stop_writer(adb, serial):
+    """停掉手机上还在往 .part 写的那一条（PHONE_PID 那个 sh 和它起的 cat）。电脑上的 adb 把一整块收进自己的内存就退出了，手机那头还在慢慢写：
+    手机停住时它没死，不停掉就再起一条的话，它一恢复就把重复的数据插进后面的块（#3175 查的时候 vivo 冻住写入实测）。认命令行再停，不误停别的"""
+    _adb(adb, serial, "shell", f"p=$(cat {PHONE_PID} 2>/dev/null) && grep -q {PHONE_PID} /proc/$p/cmdline 2>/dev/null && kill -9 $(pgrep -P $p) $p; rm -f {PHONE_PID}",
+         timeout=60)
+
+
+def _phone_says(adb, serial):
+    """刚才那条写入在手机上留下的报错和退出码（PHONE_LOG），取完删掉；没留下也照实说"""
+    rc, text = _adb(adb, serial, "shell", _sh("cat", PHONE_LOG) + " 2>&1; " + _sh("rm", "-f", PHONE_LOG), timeout=60)
+    return " ".join(text.split()) or f"没留下退出码（rc={rc}）"  # 非玩家句
+
+
 def _chunk_matches(adb, serial, local, part, off, n):
-    """手机上 part 的 [off, off+n) 与本地同位置字节的 sha256 一致？off 是 1 MiB 的整数倍（块起点）"""
+    """手机上 part 的 [off, off+n) 与本地同位置字节的 sha256 一致？off 是 1 MiB 的整数倍（块起点）。手机上读不出来（adb 失败 / 一个字节都没读到）→ None"""
     with open(local, "rb") as f:
         f.seek(off)
         h = hashlib.sha256()
@@ -432,49 +514,134 @@ def _chunk_matches(adb, serial, local, part, off, n):
             left -= len(b)
     rc, text = _adb(adb, serial, "shell", _sh("dd", "if=" + part, "bs=1048576", f"skip={off >> 20}") + " 2>/dev/null | "
                     + _sh("head", "-c", n) + " | sha256sum", timeout=max(120, n >> 20))
-    return rc == 0 and text.split()[:1] == [h.hexdigest()]
+    got = text.split()[:1]
+    if rc or not got or got == [hashlib.sha256().hexdigest()]:
+        return None
+    return got == [h.hexdigest()]
 
 
-def push_resumable(adb, serial, local, remote, on_progress=None):
+def push_resumable(adb, serial, local, remote, on_progress=None, say=None):
     """#2909：把 local 推成手机上的 remote，分块推、每块核 sha256、断了续传不整份重来 → 成功 None，失败返回 adb 原文。
     先写导入文件夹里的隐藏文件 .<名字>.<字节数>-<修改时间>.part（App 只认 .s2arm / .img、跳过点开头的，半截永远不会被当成包），
     按 PUSH_CHUNK 分块经 exec-in 追加；断在块中间时回读手机上的实际大小，从那里接（已写进去的不重送）。
     每块推满就比手机上这一块和本地同位置的 sha256：对得上再推下一块，对不上把 .part 截回块起点只重推这一块（玩家实测：
     大文件偶发写坏，分块推完比对 sha256 能兜住）。所有块都对上 = 整个文件逐字节核过，才同目录改名成正式名。
     上次没推完留下的同源 .part 走同一套：已写满的块逐块核，坏的从那块起重推；换了源文件留下的 .part 删掉。
-    连续 PUSH_STALLS 轮没有任何进展、或同一块连续 PUSH_BAD 次校验不一致才放弃。"""
+    两条路：_feed（缺省）和 _feed_sync；一轮一个字节都没写进去，下一轮换另一条，通了就一直用它。
+    停住了（手机上没变大）就每 PUSH_RETRY 秒重读大小、再接着推，QUIET 秒都没变大才放弃，原文带手机端的报错；
+    空间不足、没允许调试连续 PUSH_STALLS 轮就停；同一块连续 PUSH_BAD 次校验不一致、或传到一半的文件被删 PUSH_BAD 次也放弃。"""
     st = local.stat()
     size = st.st_size
     folder, name = remote.rsplit("/", 1)
     part = f"{folder}/.{name}.{size}-{int(st.st_mtime)}.part"
     rc, text = _adb(adb, serial, "shell", _sh("ls", "-a", folder), timeout=60)
     stale = [f"{folder}/{x}" for x in text.split() if x.startswith(f".{name}.") and x.endswith(".part") and f"{folder}/{x}" != part] if rc == 0 else []
-    have = _remote_size(adb, serial, part) or 0
-    if have > size:
+    _stop_writer(adb, serial)   # 上次推到一半被取消的，手机上那条可能还在写
+    have, seen = _remote_size(adb, serial, part)
+    if have is not None and have > size:
         stale.append(part)
         have = 0
     if stale:
         _adb(adb, serial, "shell", _sh("rm", "-f", *stale), timeout=60)
-    ok, bad, stalls, last = 0, 0, 0, ""   # ok：已核对上的前缀（块边界）
+    waiting, gone = "", None   # waiting：界面上现在写着的停住原因；gone：从哪一刻起 adb 一直找不到这台手机
+
+    def pause(seconds=PUSH_RETRY):   # 等一轮。先报一次原进度：作业的取消检查在那里，不报的话点了「取消」要等满 QUIET 才停
+        if on_progress:
+            on_progress(ok)
+        time.sleep(seconds)
+
+    def tell(stuck):   # 停住（原因变了再说）、恢复各说一次
+        nonlocal waiting
+        text = "" if not stuck else "手机断开了，请拔下数据线重新插上" if gone is not None and time.monotonic() - gone >= UNPLUGGED else "手机暂时没响应，正在等，恢复后自动接着传"
+        if say and text != waiting:
+            say(text or "手机恢复了，正在接着传")
+        waiting = text
+
+    def settle(end, rc):
+        """这条写入交出去以后，等它在手机上落完 → (大小, 原文)。_feed 返回只说明电脑上的 adb 收下了数据：还在变大、或手机上那条还没写完就等；
+        FEED_QUIET 秒没变大就停掉它。回来时要么到了 end，要么手机上已经没有写入在跑"""
+        size, moved = None, time.monotonic()
+        while True:
+            now, seen = _remote_size(adb, serial, part)
+            if now is not None and now >= end:
+                return now, seen
+            if now is not None and now != size:
+                if size is not None:
+                    tell(False)
+                size, moved = now, time.monotonic()
+            quiet = time.monotonic() - moved
+            # 已断开 / 那条已经写完退出（留下了退出码）就不等了
+            if rc or now is None or quiet >= FEED_QUIET or "rc=" in _adb(adb, serial, "shell", _sh("cat", PHONE_LOG) + " 2>/dev/null", timeout=60)[1]:
+                if quiet >= FEED_QUIET:
+                    print(f"[s2a] 手机上停在 {now} 字节已 {int(quiet)} 秒，停掉这条写入，从那里接着推", file=sys.stderr, flush=True)  # 非玩家句
+                _stop_writer(adb, serial)
+                return _remote_size(adb, serial, part)
+            if quiet >= 2 * PUSH_RETRY:
+                tell(True)
+            pause(min(1, PUSH_RETRY))
+
+    ok, bad, lost = 0, 0, 0   # ok：已核对上的前缀（块边界）；lost：传到一半的文件变短 / 不见了几次
+    sync = False   # 现在走哪条路
     while ok < size:
         end = min(ok + PUSH_CHUNK, size)
-        while have < end:
-            rc, last = _feed(adb, serial, local, part, have, end - have)
-            now = _remote_size(adb, serial, part)
-            if now is not None and now > end:   # 不该发生（同一份只有本进程在写）：截回已核对的前缀重来
-                _adb(adb, serial, "shell", _sh("truncate", "-s", ok, part), timeout=60)
-                now = ok
-            if now is not None and now > have:
-                have, stalls = now, 0
+        moved, rounds, told, said = time.monotonic(), 0, None, {}   # moved：上次变大的时刻；told：停住时记过的原因；said：两条路各自最后的原话
+        while have is None or have < end:
+            was = have
+            last = ""
+            if have is None:   # 不知道写到哪就先不写，读得到了再说
+                _stop_writer(adb, serial)
+                have, seen = _remote_size(adb, serial, part)
+            else:
+                rc, last = (_feed_sync if sync else _feed)(adb, serial, local, part, have, end - have)
+                have, seen = settle(end, rc or sync)
+            if have is not None and have > (end if was is not None else size):   # 停掉的那条写入在手机上还没收尾、又多写了一段：截回已核对的前缀重来
+                rc, seen = _adb(adb, serial, "shell", _sh("truncate", "-s", ok, part), timeout=60)
+                have = was = ok if rc == 0 else None
+            if have is not None and have < (ok if was is None else was):   # 传好的部分不见了：从剩下的整块处重来、重核
+                lost += 1
+                if lost >= PUSH_BAD:
+                    return f"传到一半的文件在手机上被删掉或变短了 {lost} 次（{part}）"  # 非玩家句
+                ok = min(ok, have // PUSH_CHUNK * PUSH_CHUNK)
+                print(f"[s2a] 手机上传到一半的文件变短了（{was} → {have} 字节），从第 {ok} 字节重新传：{part}", file=sys.stderr, flush=True)  # 非玩家句
+                if say:   # 进度会退回去，说清为什么
+                    say("手机上已传的部分不见了，正在重新传")
+                break
+            if have is None or was is None or have == was:
+                rounds += 1
+                if was is not None:
+                    text = " ".join(last.replace(STALLED, "").split())[-150:] or "没有报错"  # 非玩家句
+                    said["adb push" if sync else "exec-in"] = text if sync else f"{text}，手机写入：{_phone_says(adb, serial)[-150:]}"  # 非玩家句
+                    sync = not sync
+                why = "；".join(f"{k}：{v}" for k, v in said.items()) + f"；手机上的大小：{' '.join(seen.split())[-100:]}"  # 非玩家句
+                quiet = int(time.monotonic() - moved)
+                reason = install_reason(why)
+                if quiet >= QUIET or (rounds > PUSH_STALLS and reason in ("storage", "unauthorized")):
+                    why = f"连续 {quiet} 秒没写进去。{why}"  # 非玩家句
+                    return why if reason != "other" else STALLED + why
+                if why != told:
+                    print(f"[s2a] 推送停住：{why}", file=sys.stderr, flush=True)  # 非玩家句
+                told = why
+                gone = (time.monotonic() if gone is None else gone) if have is None and install_reason(seen) == "offline" else None
+                if rounds >= 2:   # 断一下马上接上的不打扰
+                    tell(True)
+                _adb(adb, serial, "wait-for-device", timeout=10)
+                pause()
+                if was is not None and rounds <= 2:   # 停着的时候两条路轮着试，头两次记下就够
+                    print(f"[s2a] 推送换路：改走 {'adb push' if sync else 'exec-in'}，从第 {was} 字节接着传（上一条一个字节都没写进去）", file=sys.stderr, flush=True)  # 非玩家句
                 continue
-            stalls += 1
-            if stalls > PUSH_STALLS:
-                return last or "adb 推送没有进展"  # 非玩家句
-            _adb(adb, serial, "wait-for-device", timeout=60)
-            time.sleep(min(2 * stalls, 10))
-            if now is None:
-                have = _remote_size(adb, serial, part) or 0
-        if _chunk_matches(adb, serial, local, part, ok, end - ok):
+            if told:
+                print(f"[s2a] 推送恢复：停了 {int(time.monotonic() - moved)} 秒，接下来走 {'adb push' if sync else 'exec-in'}，手机上现在 {have} 字节", file=sys.stderr, flush=True)  # 非玩家句
+            moved, rounds, told, said, gone = time.monotonic(), 0, None, {}, None
+        if have < end:
+            continue
+        tell(False)
+        same = _chunk_matches(adb, serial, local, part, ok, end - ok)
+        while same is None and time.monotonic() - moved < QUIET:   # 手机这会儿读不出来：等，不当成数据坏了重推
+            pause()
+            same = _chunk_matches(adb, serial, local, part, ok, end - ok)
+        if same is None:
+            return f"{STALLED}手机上第 {ok >> 20} MiB 起这一块读不出来，没法核对"  # 非玩家句
+        if same:
             ok, bad = end, 0
             if on_progress:
                 on_progress(ok)   # 只报核对上的前缀：推了没核对的不算进度
@@ -680,4 +847,5 @@ def _push(c, serial, result):
         raise Failure("安卓包已出好，装到手机没成功。", code="android_install_failed", internal=f"{info['code']}: {info['message']}"[-600:],
                       facts=dict(reason="adb_missing", serial=serial, s2arm=str(result["s2arm"]), img=str(result["img"]),
                                  folder=str(result["folder"]))) from None
-    push_to_phone(adb, serial, result["s2arm"], result["img"], result["folder"], progress=getattr(c, "progress", None))
+    push_to_phone(adb, serial, result["s2arm"], result["img"], result["folder"], progress=getattr(c, "progress", None),
+                  say=lambda text: c.emit("progress", text, done=c.job.get("done"), total=c.job.get("total"), unit="B"))

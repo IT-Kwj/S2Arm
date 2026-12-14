@@ -236,8 +236,8 @@ static int g_handle_read_failed;
 static _Atomic uint64_t g_commit_error_n;   // 命令缓冲执行出错的累计次数（nvnDeviceWaitForError 按它判有没有新错误）
 void s2a_direct_gpu_error(const char *desc);   // S2Arm（graphics/nvn/host_adapt.m）：命令缓冲报错 → §11.3 直连异常（打红行，不切换）
 void s2a_gpu_safe_stop(const char *why);   // graphics/nvn/host_adapt.m：安全停之后宿主那一侧（冻游戏线程、iOS 上出错误页 / Mac 收局）
-static NSArray<NSString *> *quar_take(void); static void quar_fault(NSArray<NSString *> *sus, NSError *err);   // GPU error quarantine (defined with the pipeline user list)
-typedef struct qf_set qf_set; static qf_set *qf_take(void); static void qf_report(const qf_set *q, const char *where, uint64_t seq);   // GPU error attribution: a commit's in-flight programs (defined after the quarantine)
+static NSArray<NSString *> *quar_take(void);   // GPU error quarantine (defined with the pipeline user list)
+typedef struct qf_set qf_set; static qf_set *qf_take(void); static void quar_fault(const qf_set *q, NSArray<NSString *> *sus, NSError *err); static void qf_report(const qf_set *q, const char *where, uint64_t seq);   // GPU error attribution: a commit's in-flight programs (defined after the quarantine)
 // ---------- GPU 挂死安全停（11-07 Switch2 线 84，维护者「这种严重 bug 要避免，太吓人了」）----------
 // 测试设备2 金刚第 2228 帧主命令缓冲报 kIOGPUCommandBufferCallbackErrorHang，宿主照常提交，之后全是 InnocentVictim / SubmissionsIgnored、连续挂死，整机卡死只能强制重启。
 //   旧判法（host_adapt.m s2a_gpu_timeout_check）只在 localizedDescription 里找 Hang / Timeout：Metal 4 的错误把真实原因包在 NSMultipleUnderlyingErrorsKey 里，顶层
@@ -3601,7 +3601,7 @@ uint64_t nvn_be_sub_commit(void) {
     fb_add(o, ^(id<MTL4CommitFeedback> cb) {
         gpu_tag_done(gpu_f, 0, gpu_sub, cb.GPUStartTime, cb.GPUEndTime);
         uint64_t c0 = 0, c1 = 0; if (seg_ts()) { c0 = gpu_s_guest_ns(cb.GPUStartTime); c1 = gpu_s_guest_ns(cb.GPUEndTime); }
-        if (cb.error) { atomic_store(&g_last_commit_error, 1); atomic_fetch_add(&g_commit_error_n, 1); if (mtl_gpu_halted()) mtl_gpu_cb_error(cb.error, "main replay", fence); else { static int n, nv; int victim = [cb.error.description containsString:@"InnocentVictim"]; if (!victim) { quar_fault(qsus, cb.error); qf_report(qf, "main replay", fence); } if (victim ? nv++ < 1 : n++ < 8) MLOG("【红】 command buffer error details fence=%llu: %s | GPU %.3f→%.3f", (unsigned long long)fence, cb.error.description.UTF8String, cb.GPUStartTime, cb.GPUEndTime); if (!victim) MLOG("【红】 state of the failed submission fence=%llu: %s", (unsigned long long)fence, cctx.UTF8String); MLOG("【红】 command buffer execution error: %s", cb.error.localizedDescription.UTF8String); mtl_gpu_cb_error(cb.error, "main replay", fence); s2a_direct_gpu_error(cb.error.localizedDescription.UTF8String); } }
+        if (cb.error) { atomic_store(&g_last_commit_error, 1); atomic_fetch_add(&g_commit_error_n, 1); if (mtl_gpu_halted()) mtl_gpu_cb_error(cb.error, "main replay", fence); else { static int n, nv; int victim = [cb.error.description containsString:@"InnocentVictim"]; if (!victim) { quar_fault(qf, qsus, cb.error); qf_report(qf, "main replay", fence); } if (victim ? nv++ < 1 : n++ < 8) MLOG("【红】 command buffer error details fence=%llu: %s | GPU %.3f→%.3f", (unsigned long long)fence, cb.error.description.UTF8String, cb.GPUStartTime, cb.GPUEndTime); if (!victim) MLOG("【红】 state of the failed submission fence=%llu: %s", (unsigned long long)fence, cctx.UTF8String); MLOG("【红】 command buffer execution error: %s", cb.error.localizedDescription.UTF8String); mtl_gpu_cb_error(cb.error, "main replay", fence); s2a_direct_gpu_error(cb.error.localizedDescription.UTF8String); } }
         free(qf);   // the in-flight set is only read above
         for (int i = 0; i < n; i++) {
             if (ops[i].kind == 1) { if (ops[i].mode == 1) *ops[i].val += ops[i].v; else *ops[i].val = ops[i].v; evs_landed(ops[i].val); }
@@ -9607,8 +9607,16 @@ static NSString *pso_user_path(void);
 //   for that commit (quar_built): a pipeline and its shaders the GPU had already run were not what changed. They are skipped from then on (pso_get_ returns nil, counted as an error
 //   drop) and written to gpu_quarantine.tsv beside pso_user.tsv, read at the next start, so later runs skip them too. More than QUAR_MAX new pairs in the commit: nothing pinned,
 //   the error is only reported. DM_NVN_QUARANTINE=0 turns it off (a run that wants every draw, to find the faulting shader)
+// GPU 挂死只凭一次不定罪（12-13，D-9NNQ）：挂死不说是谁，那次提交新建的往往整批无辜——D-9NNQ 一次挂死把 5 对都记进文件，以后每局都不画。现在：
+//   · 第一次挂死：嫌疑只在本局跳过，文件里记「挂过一次」（hang 开头的行），下一局照画；
+//   · 以后某局又挂死：只有「挂过一次」、且这次挂死的提交里又画到的那几对才记成每局跳过；这次别的嫌疑照样只记一次；
+//   · 一局只算一次挂死：挂死后本局安全停，随后报错的是同一批已排队的提交，不是另一次证据。
+//   缺页等别的报错照旧一次就记
 enum { QUAR_MAX = 16 };
-static NSMutableSet<NSString *> *g_quar; static NSMutableArray<NSString *> *g_quar_new; static pthread_mutex_t g_quar_mu = PTHREAD_MUTEX_INITIALIZER; static int g_quar_n;
+typedef struct { uint64_t a, b; uint8_t kind; } qf_ent;
+struct qf_set { uint32_t n; qf_ent e[]; };
+static NSMutableSet<NSString *> *g_quar, *g_quar_pin, *g_quar_hung; static int g_quar_struck;   // 本局跳过的 / 其中每局都跳过的（写文件）/ 挂过一次的（写文件，不跳过）；本局已经记过一次挂死
+static NSMutableArray<NSString *> *g_quar_new; static pthread_mutex_t g_quar_mu = PTHREAD_MUTEX_INITIALIZER; static int g_quar_n;
 static int quar_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_QUARANTINE"); v = !(e && !strcmp(e, "0")); } return v; }
 static NSString *quar_path(void) { NSString *u = pso_user_path(); return u ? [u.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"gpu_quarantine.tsv"] : nil; }
 // File version (11-21, #327): a file written before it blamed the program pairs of every faulted commit, GPU memory exhaustion too — the first out-of-memory commit of
@@ -9619,16 +9627,18 @@ static NSString *quar_path(void) { NSString *u = pso_user_path(); return u ? [u.
 //   v2 把这种挂死时那次提交新建的程序对记进文件，一局 3 GB / 10 s 写回下挂死 5 次、5 对无辜绘制以后每局开局就跳过。v2 文件分不清哪些是这样记进去的，同样整份作废重学
 // v4（12-01，D-B2XY）：App 在后台时系统拒绝的提交也不怪程序对——v3 把那次提交新建的程序对记进文件（D-B2XY 一局 15 对），
 //   以后每局开局就跳过。v3 文件分不清哪些是这样记进去的，同样整份作废重学
-#define QUAR_HEAD "# gpu_quarantine v4: program pairs whose first commit faulted (not GPU memory exhaustion, not a hang under heavy write-back / paging, not refused in the background)"
+// v5（12-13，D-9NNQ）：一次挂死不再记成每局跳过（上面「只凭一次不定罪」）。v4 文件分不清哪些只挂过一次，同样整份作废重学
+#define QUAR_HEAD "# gpu_quarantine v5: program pairs skipped in every run (a commit that first built them faulted; a GPU hang only counts the second time); lines starting with hang: hung once, still drawn"
+#define QUAR_HUNG "hang\t"
 static void quar_load(void) {   // caller holds g_quar_mu
     if (g_quar) return;
-    g_quar = [NSMutableSet set]; g_quar_new = [NSMutableArray array];
+    g_quar = [NSMutableSet set]; g_quar_pin = [NSMutableSet set]; g_quar_hung = [NSMutableSet set]; g_quar_struck = 0; g_quar_new = [NSMutableArray array];
     NSString *p = quar_path(), *t = p ? [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil] : nil;
     if (t.length && ![t hasPrefix:@QUAR_HEAD]) {
         NSUInteger old = 0; for (NSString *l in [t componentsSeparatedByString:@"\n"]) old += l.length && ![l hasPrefix:@"#"];
         [NSFileManager.defaultManager removeItemAtPath:p error:nil]; t = nil;
-        MLOG("GPU error quarantine: %s was written before out-of-memory faults were told apart (%lu program pairs, possibly pinned by memory exhaustion only): dropped, relearned from now on", p.UTF8String, (unsigned long)old); }
-    for (NSString *l in [t componentsSeparatedByString:@"\n"]) if (l.length && ![l hasPrefix:@"#"]) [g_quar addObject:l];
+        MLOG("GPU error quarantine: %s was written by an older version that also pinned pairs no fault was proven against (%lu program pairs): dropped, relearned from now on", p.UTF8String, (unsigned long)old); }
+    for (NSString *l in [t componentsSeparatedByString:@"\n"]) if (l.length && ![l hasPrefix:@"#"]) { if ([l hasPrefix:@QUAR_HUNG]) [g_quar_hung addObject:[l substringFromIndex:sizeof QUAR_HUNG - 1]]; else { [g_quar addObject:l]; [g_quar_pin addObject:l]; } }
     g_quar_n = (int)g_quar.count;
     if (g_quar_n) MLOG("GPU error quarantine: %d program pairs skipped from the start (%s)", g_quar_n, p.UTF8String);
 }
@@ -9688,22 +9698,39 @@ static int quar_io_heavy(uint64_t now, uint64_t w, uint64_t p, uint64_t *dw, uin
     double k = dt > QUAR_IO_WIN_NS ? (double)QUAR_IO_WIN_NS / dt : 1;   // 窗口比 10 秒长时按 10 秒折算（不会因为样本旧而夸大）
     return *dw * k >= QUAR_IO_WRITE || *dp * k >= QUAR_IO_PAGEINS;
 }
-static void quar_fault(NSArray<NSString *> *sus, NSError *err) {   // completion: a commit faulted
+static int quar_save(void) {   // caller holds g_quar_mu；整份重写、换名落盘（写到一半被杀不留半份）。返回写没写成
+    NSString *p = quar_path(); if (!p) return 0;
+    NSMutableString *t = [NSMutableString stringWithFormat:@"%s\n", QUAR_HEAD];
+    for (NSString *q in [g_quar_pin.allObjects sortedArrayUsingSelector:@selector(compare:)]) [t appendFormat:@"%@\n", q];
+    for (NSString *q in [g_quar_hung.allObjects sortedArrayUsingSelector:@selector(compare:)]) [t appendFormat:@"%s%@\n", QUAR_HUNG, q];
+    return [t writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+static NSArray<NSString *> *quar_hung_again(const qf_set *q, NSArray<NSString *> *sus) {   // caller holds g_quar_mu：以前某局挂过一次、这次挂死的提交里又有的。新建的和画到的都算：下一局管线可能早就预热好，不再是这次提交新建的
+    NSMutableSet *now = [NSMutableSet setWithArray:sus ?: @[]];
+    for (uint32_t i = 0; q && i < q->n; i++) if (!q->e[i].kind) [now addObject:[NSString stringWithFormat:@"%@\t%@", q->e[i].a ? [NSString stringWithFormat:@"%016llx", (unsigned long long)q->e[i].a] : @"-", q->e[i].b ? [NSString stringWithFormat:@"%016llx", (unsigned long long)q->e[i].b] : @"-"]];
+    [now intersectSet:g_quar_hung]; return now.allObjects;
+}
+static void quar_fault(const qf_set *q, NSArray<NSString *> *sus, NSError *err) {   // completion: a commit faulted; q = what it drew
     if (!quar_on()) return;
     if (quar_blameless(err)) { static int n; if (n++ < 4) MLOG("GPU error quarantine: %s, no program pair blamed (%lu new in it)", gpu_err_background(err) ? "the system refused the commit in the background" : "the commit ran out of GPU memory", (unsigned long)sus.count); return; }
     { uint64_t r, w, p, dw = 0, dp = 0; double secs = 0; int heavy = 0;
       if (quar_hang(err) && !quar_disk_io(&r, &w, &p)) { pthread_mutex_lock(&g_quar_mu); heavy = quar_io_heavy(now_ns(), w, p, &dw, &dp, &secs); pthread_mutex_unlock(&g_quar_mu); }
       if (heavy) { static int n; if (n++ < 8) MLOG("GPU error quarantine: GPU hang while this process wrote %llu MB and paged in %llu times in the last %.1f s (memory write-back / paging): no program pair blamed (%lu new in it)",
                                                      (unsigned long long)(dw >> 20), (unsigned long long)dp, secs, (unsigned long)sus.count); return; } }
-    if (!sus.count || sus.count > QUAR_MAX) { static int n; if (n++ < 8) MLOG("【红】 GPU error quarantine: the faulted commit first built %lu pipelines, %s (%s)", (unsigned long)sus.count, sus.count ? "too many to pin, nothing skipped" : "none new, nothing skipped", err.localizedDescription.UTF8String); return; }
-    pthread_mutex_lock(&g_quar_mu);
-    NSMutableArray *add = [NSMutableArray array]; for (NSString *q in sus) if (![g_quar containsObject:q]) { [g_quar addObject:q]; [add addObject:q]; }
+    int hang = quar_hang(err); NSArray<NSString *> *again = nil;
+    pthread_mutex_lock(&g_quar_mu); quar_load();
+    if (hang && !g_quar_struck) { again = quar_hung_again(q, sus); for (NSString *x in again) { [g_quar addObject:x]; [g_quar_pin addObject:x]; [g_quar_hung removeObject:x]; } }
+    int few = sus.count && sus.count <= QUAR_MAX;   // 太多分不清：一对也不跳、不记
+    NSMutableArray *add = [NSMutableArray array];
+    for (NSString *x in few ? sus : @[]) if (![g_quar containsObject:x]) { [g_quar addObject:x]; [add addObject:x]; if (!hang) { [g_quar_pin addObject:x]; [g_quar_hung removeObject:x]; } else if (!g_quar_struck) [g_quar_hung addObject:x]; }
+    if (hang) g_quar_struck = 1;
     g_quar_n = (int)g_quar.count;
-    NSString *p = quar_path();
-    if (add.count && p) { int fresh = ![NSFileManager.defaultManager fileExistsAtPath:p];
-        FILE *f = fopen(p.fileSystemRepresentation, "a"); if (f) { if (fresh) fprintf(f, "%s\n", QUAR_HEAD); for (NSString *q in add) fprintf(f, "%s\n", q.UTF8String); fclose(f); } }
+    int saved = add.count || again.count ? quar_save() : 0;
     pthread_mutex_unlock(&g_quar_mu);
-    for (NSString *q in add) MLOG("【红】 GPU error quarantine: program pair %s skipped from now on (the faulted commit first built its pipeline; %s)", q.UTF8String, p ? "remembered for later runs" : "this run only");
+    for (NSString *x in again) MLOG("【红】 GPU error quarantine: program pair %s skipped from now on (in the hung commit of two separate runs; %s)", x.UTF8String, saved ? "remembered for later runs" : "this run only");
+    for (NSString *x in add) MLOG("【红】 GPU error quarantine: program pair %s skipped %s", x.UTF8String, hang ? "for the rest of this run only (first hang: later runs draw it again, a second hang with it pins it)"
+                                                                                                : saved ? "from now on (the faulted commit first built its pipeline; remembered for later runs)" : "from now on (the faulted commit first built its pipeline; this run only)");
+    if (!few && !again.count) { static int n; if (n++ < 8) MLOG("【红】 GPU error quarantine: the faulted commit first built %lu pipelines, %s (%s)", (unsigned long)sus.count, sus.count ? "too many to pin, nothing skipped" : "none new, nothing skipped", err.localizedDescription.UTF8String); }
 }
 // In-flight programs of a commit (GPU error attribution, step 1: diagnosis only, no behavior change). The quarantine above names only the pipelines first built for the faulted
 //   commit, and gives up past QUAR_MAX: a commit that built none (#770, a hang in a pass of indirect task / mesh draws) or many left the report empty. An error that is not an
@@ -9711,8 +9738,6 @@ static void quar_fault(NSArray<NSString *> *sus, NSError *err) {   // completion
 //   It is reported, never quarantined. Per draw: one compare with the previous draw's programs; a program set not yet seen in this commit is parsed once into a small table
 //   (open addressing, cleared by a generation, no allocation); at commit the table is copied for the completion, which prints it only when the commit faulted and frees it.
 //   Entry kinds: 0 vertex / fragment pair, 2 geometry, 3 tess control, 4 tess evaluation (the extra stages of a draw's program, b = 0), 5 compute
-typedef struct { uint64_t a, b; uint8_t kind; } qf_ent;
-struct qf_set { uint32_t n; qf_ent e[]; };
 static uint32_t *g_qf_slot, *g_qf_sgen; static qf_ent *g_qf_ent; static const void *(*g_qf_ptr)[2]; static uint32_t g_qf_cap, g_qf_n, g_qf_gen = 1; static const void *g_qf_last;   // slot → entry index (valid when its generation is current); g_qf_last: the previous draw's program / dispatch's shader
 static uint64_t qf_hex(__unsafe_unretained NvShader *s) { uint64_t v = 0; if (!s) return 0; for (int i = 0; i < 16 && s->key[i]; i++) { char c = s->key[i]; v = v << 4 | (uint64_t)(c >= 'a' ? c - 'a' + 10 : c >= 'A' ? c - 'A' + 10 : c - '0'); } return v; }
 static inline uint32_t qf_hash(const void *a, const void *b) { uint64_t h = ((uintptr_t)a * 0x9E3779B97F4A7C15ull) ^ ((uintptr_t)b * 0xC2B2AE3D27D4EB4Full); return (uint32_t)(h >> 32); }
@@ -23093,7 +23118,7 @@ static void sub_cut_ex(int force) {   // force: XQ2's cut at an NVN signal / wai
         gpu_tag_done(f, 0, gpu_sub, cb.GPUStartTime, cb.GPUEndTime);
         arena_seg_done(sf);
         if (sc) { if (k < SEG_CLK_N) { atomic_store(&sc->t[k][0], gpu_s_guest_ns(cb.GPUStartTime)); atomic_store(&sc->t[k][1], gpu_s_guest_ns(cb.GPUEndTime)); } seg_clk_put(sc); }
-        if (cb.error) { atomic_store(&g_last_commit_error, 1); atomic_fetch_add(&g_commit_error_n, 1); if (mtl_gpu_halted()) mtl_gpu_cb_error(cb.error, "segment", f); else { static int k; if (![cb.error.description containsString:@"InnocentVictim"]) { quar_fault(qsus, cb.error); qf_report(qf, "segment", f); } if (k++ < 8) MLOG("【红】 segment command buffer execution error: %s", cb.error.description.UTF8String); mtl_gpu_cb_error(cb.error, "segment", f); s2a_direct_gpu_error(cb.error.localizedDescription.UTF8String); } }
+        if (cb.error) { atomic_store(&g_last_commit_error, 1); atomic_fetch_add(&g_commit_error_n, 1); if (mtl_gpu_halted()) mtl_gpu_cb_error(cb.error, "segment", f); else { static int k; if (![cb.error.description containsString:@"InnocentVictim"]) { quar_fault(qf, qsus, cb.error); qf_report(qf, "segment", f); } if (k++ < 8) MLOG("【红】 segment command buffer execution error: %s", cb.error.description.UTF8String); mtl_gpu_cb_error(cb.error, "segment", f); s2a_direct_gpu_error(cb.error.localizedDescription.UTF8String); } }
         free(qf);   // the in-flight set is only read above
     });
     res_commit();

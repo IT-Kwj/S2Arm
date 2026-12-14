@@ -4739,6 +4739,10 @@
   "，需要 {0} 字节": ", se necesitan {0} bytes",
   "手机上装着别的签名的同一个 App": "Tu teléfono tiene la misma app firmada por otra persona",
   "这个包名的 App 已经装在手机上，签名和这个安装包不一样，安卓不允许覆盖安装。卸载会把这个 App 里的存档一起删掉。": "Ya hay una app con este nombre de paquete en el teléfono, firmada de otra forma, así que Android no permite sobrescribirla. Desinstalarla borra también las partidas guardadas dentro de esa app.",
-  "先备份存档再卸载：打开手机上那个 App，把存档备份出来（它的文档里写了怎么备份），再从手机设置里卸载它，然后点「重新推到手机」。同一个包名、不同签名不能覆盖安装，卸载会把 App 里的存档一起删掉，所以这一步不替你点。": "Haz una copia de tus partidas antes de desinstalar: abre esa app en el teléfono y haz una copia de sus partidas (su documentación explica cómo), desinstálala desde los Ajustes del teléfono y luego haz clic en Volver a enviar al teléfono. Una app con el mismo nombre de paquete pero distinta firma no se puede instalar encima, y al desinstalarla se borran las partidas guardadas dentro de ella, por eso este paso no se hace por ti."
+  "先备份存档再卸载：打开手机上那个 App，把存档备份出来（它的文档里写了怎么备份），再从手机设置里卸载它，然后点「重新推到手机」。同一个包名、不同签名不能覆盖安装，卸载会把 App 里的存档一起删掉，所以这一步不替你点。": "Haz una copia de tus partidas antes de desinstalar: abre esa app en el teléfono y haz una copia de sus partidas (su documentación explica cómo), desinstálala desde los Ajustes del teléfono y luego haz clic en Volver a enviar al teléfono. Una app con el mismo nombre de paquete pero distinta firma no se puede instalar encima, y al desinstalarla se borran las partidas guardadas dentro de ella, por eso este paso no se hace por ti.",
+  "手机暂时没响应，正在等，恢复后自动接着传": "El teléfono no responde por ahora. Esperando; la transferencia seguirá sola cuando vuelva a responder",
+  "手机恢复了，正在接着传": "El teléfono vuelve a responder. Continuando la transferencia",
+  "手机上已传的部分不见了，正在重新传": "La parte que ya estaba en el teléfono ha desaparecido. Enviándola de nuevo",
+  "手机断开了，请拔下数据线重新插上": "El teléfono se ha desconectado. Desenchufa el cable y vuelve a conectarlo"
  }
 }
