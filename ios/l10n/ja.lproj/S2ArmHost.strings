@@ -251,6 +251,13 @@
 "vpad.menu.volume" = "サウンド";
 "vpad.volume.mute" = "ミュート";
 "vpad.menu.rumble.note" = "スマホのモーターとコントローラーで共有します。レベルを選ぶとサンプル振動が再生されます。";
+"vpad.padMotor.title" = "コントローラーは振動しましたか？";
+"vpad.padMotor.message" = "コントローラーに短い振動を送りました。モーターのないコントローラーもあり、その場合は代わりにスマホを振動させられます。";
+"vpad.padMotor.yes" = "振動した";
+"vpad.padMotor.no" = "振動しない（スマホで振動）";
+"vpad.padMotor.again" = "もう一度試す";
+"vpad.padMotor.back" = "コントローラーの振動に戻す";
+"vpad.padMotor.back.note" = "このコントローラーの代わりにスマホが振動しています";
 "vpad.menu.saves" = "セーブデータ管理";
 "vpad.menu.stickFixed.note" = "オフにすると指を置いた位置がスティックの中心になります";
 "vpad.menu.stickTuning" = "スティックを細かく調整…";

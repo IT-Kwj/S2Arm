@@ -321,6 +321,7 @@ void s2a_dprompt_ask(NSString *title, NSString *body, NSString *accept, NSString
     NSDictionary *_scales;                      // 取键用的每键倍率
     UITouch *_ringDrag[2];                      // 固定摇杆：编辑时拖位置
     UILabel *_selected; UIView *_keyPanel; UILabel *_keyTitle; UISlider *_sizeSlider, *_alphaSlider; UISwitch *_hideSwitch;
+    BOOL _askingMotor;   // 试震后「手柄震了吗」已经排上，别连点几档弹几次
     NSMutableDictionary<NSString *, NSArray *> *_menuLive;   // 齿轮菜单改值条目：标识 → @[该不该打勾, 该不该变灰]（查询块不持有条目，不成环）
     UIView *_card; BOOL _panelHidden; UISlider *_gSize, *_gAlpha, *_gIdle; UILabel *_gSizeValue, *_gAlphaValue, *_gIdleValue, *_sizeValue, *_alphaValue; NSArray<UIButton *> *_swatches;   // B 方案编辑卡片
 }
@@ -435,6 +436,8 @@ static UIMenu *vp_sub(NSString *title, NSString *icon, NSArray<UIMenuElement *> 
 static UIMenu *vp_inline(NSArray<UIMenuElement *> *children) { return [UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:children]; }
 void s2a_rumble_apply_settings(void);   // controller.m：游戏震动开关 / 强度改完立即生效
 void s2a_rumble_preview(void);          // controller.m：按当前档位试震 0.3 秒
+int s2a_pad_motor_state(void);          // controller.m：1 = 试震后要问手柄震没震；2 = 这只手柄的震动由手机代劳
+void s2a_pad_motor_set(int shakes);
 - (UIMenu *)gearMenu {
     __weak S2AVPadView *ws = self;
     UIDeferredMenuElement *body = [UIDeferredMenuElement elementWithUncachedProvider:^(void (^done)(NSArray<UIMenuElement *> *)) {
@@ -448,6 +451,26 @@ void s2a_rumble_preview(void);          // controller.m：按当前档位试震 
     NSError *error;
     if (![_layoutStore selectIdentifier:identifier error:&error]) { [self menuError:S2AL(@"vpad.error.layoutNotSwitched") error:error]; return NO; }
     [_layoutStore markManual:nil]; _autoTouch = 0; [self reloadLayout]; return YES;
+}
+// 试震后问一句手柄震没震（#1974）：有的夹持手柄没有马达，系统却说它能震，只有手里拿着的人知道。每只手柄答一次就记住
+- (void)rumblePreviewAsk {
+    s2a_rumble_preview();
+    if (s2a_pad_motor_state() != 1 || _askingMotor) return;
+    _askingMotor = YES; __weak S2AVPadView *ws = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        S2AVPadView *v = ws; if (!v) return;
+        [v->_gear.contextMenuInteraction dismissMenu];   // 菜单开着时提示框弹不出来
+        [v afterMenu:^{ [ws askPadMotor]; }]; });
+}
+- (void)askPadMotor {
+    _askingMotor = NO;
+    UIViewController *c = self.window.rootViewController; if (!c || s2a_pad_motor_state() != 1) return;
+    c = s2a_top_presenter(c); __weak S2AVPadView *ws = self;
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:S2AL(@"vpad.padMotor.title") message:S2AL(@"vpad.padMotor.message") preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:S2AL(@"vpad.padMotor.yes") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *x) { s2a_pad_motor_set(1); }]];
+    [a addAction:[UIAlertAction actionWithTitle:S2AL(@"vpad.padMotor.no") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *x) { s2a_pad_motor_set(0); s2a_rumble_preview(); }]];
+    [a addAction:[UIAlertAction actionWithTitle:S2AL(@"vpad.padMotor.again") style:UIAlertActionStyleCancel handler:^(__unused UIAlertAction *x) { [ws rumblePreviewAsk]; }]];
+    [c presentViewController:a animated:YES completion:nil];
 }
 - (void)menuError:(NSString *)title error:(NSError *)error {
     LOG("【红】齿轮菜单：%s：%s", title.UTF8String, error.localizedDescription.UTF8String);
@@ -655,18 +678,23 @@ static NSString *vp_running_gid(void) { const char *g = getenv("S2A_LAUNCH_GAME_
     VPFlag rumbleOn = ^BOOL{ id o = [d objectForKey:@"S2ARumbleOn"]; return o ? [o boolValue] : YES; };
     NSInteger (^level)(void) = ^NSInteger{ id o = [d objectForKey:@"S2ARumbleLevel"]; return o ? MAX(0, MIN(5, [o integerValue])) : 2; };
     UIAction *game = [self live:@"vp.rumble.on" title:S2AL(@"vpad.rumble") note:S2AL(@"vpad.menu.rumble.note") on:rumbleOn disabled:nil run:^{
-        [d setBool:!rumbleOn() forKey:@"S2ARumbleOn"]; s2a_rumble_apply_settings(); s2a_rumble_preview(); }];
+        [d setBool:!rumbleOn() forKey:@"S2ARumbleOn"]; s2a_rumble_apply_settings(); if (rumbleOn()) [ws rumblePreviewAsk]; }];
     NSMutableArray<UIMenuElement *> *levels = [NSMutableArray array]; NSArray *names = @[S2AL(@"vpad.rumble.level.0"), S2AL(@"vpad.rumble.level.1"), S2AL(@"vpad.rumble.level.2"), S2AL(@"vpad.rumble.level.3"), S2AL(@"vpad.rumble.level.4"), S2AL(@"vpad.rumble.level.5")];
     for (NSInteger i = 0; i < 5; i++)
         [levels addObject:[self live:[NSString stringWithFormat:@"vp.rumble.level.%ld", (long)i] title:names[i] note:nil on:^BOOL{ return rumbleOn() && level() == i; }
-                            disabled:^BOOL{ return !rumbleOn(); } run:^{ [d setInteger:i forKey:@"S2ARumbleLevel"]; s2a_rumble_apply_settings(); s2a_rumble_preview(); }]];
+                            disabled:^BOOL{ return !rumbleOn(); } run:^{ [d setInteger:i forKey:@"S2ARumbleLevel"]; s2a_rumble_apply_settings(); [ws rumblePreviewAsk]; }]];
     UIAction *tap = [self live:@"vp.haptic.keys" title:S2AL(@"vpad.haptic.keys") note:S2AL(@"vpad.menu.haptic.note") on:^BOOL{ return st.hapticFeedbackEnabled; } disabled:nil run:^{ NSError *e;
         if (![st setHapticFeedbackEnabled:!st.hapticFeedbackEnabled error:&e]) [ws menuError:S2AL(@"vpad.error.hapticNotSaved") error:e]; }];
     // 手机马达（phone_motion.m S2APhoneHaptics，缺省开）：关掉后只在手柄上震；11-14 从整页设置挪来，震动相关都在这一处
     VPFlag phoneMotor = ^BOOL{ id o = [d objectForKey:@"S2APhoneHaptics"]; return o ? [o boolValue] : YES; };
     UIAction *motor = [self live:@"vp.rumble.phone" title:S2AL(@"settings.toggle.phoneHaptics") note:nil on:phoneMotor disabled:^BOOL{ return !rumbleOn(); }
                              run:^{ [d setBool:!phoneMotor() forKey:@"S2APhoneHaptics"]; }];
-    [items addObject:vp_sub(S2AL(@"vpad.menu.rumble"), @"iphone.radiowaves.left.and.right", @[game, vp_inline(levels), motor, tap])];
+    NSMutableArray<UIMenuElement *> *rumble = [NSMutableArray arrayWithArray:@[game, vp_inline(levels), motor, tap]];
+    if (s2a_pad_motor_state() == 2) {   // 这只手柄的震动由手机代劳：答错了 / 型号认错了从这里改回去
+        UIAction *back = vp_act(S2AL(@"vpad.padMotor.back"), @"gamecontroller", NO, ^{ s2a_pad_motor_set(1); s2a_rumble_preview(); });
+        back.subtitle = S2AL(@"vpad.padMotor.back.note"); [rumble addObject:back];
+    }
+    [items addObject:vp_sub(S2AL(@"vpad.menu.rumble"), @"iphone.radiowaves.left.and.right", rumble)];
     // 游戏音量（#1186：边听歌边玩时单独压低游戏声，不动系统音量、不影响别的 App）：一行五档、按游戏记、当场生效；静音就是 0 那一档，不另设开关。
     //   系统菜单放不了滑条，照震动强度一行几档。存 S2AGameVolume（0–100，没设过 = 100；s2a_ios_per_game_keys 按游戏分层）
     {

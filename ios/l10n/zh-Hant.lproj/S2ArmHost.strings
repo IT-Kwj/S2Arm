@@ -221,6 +221,13 @@
 "vpad.menu.volume" = "聲音";
 "vpad.volume.mute" = "靜音";
 "vpad.menu.rumble.note" = "手機馬達和手把共用；選擇強度時會以該強度震一下";
+"vpad.padMotor.title" = "手把震了嗎？";
+"vpad.padMotor.message" = "剛才試著讓手把震了一下。有些手把裡沒有馬達，可以改成由手機來震。";
+"vpad.padMotor.yes" = "震了";
+"vpad.padMotor.no" = "沒震，改用手機震";
+"vpad.padMotor.again" = "再震一次";
+"vpad.padMotor.back" = "改回手把震動";
+"vpad.padMotor.back.note" = "這支手把的震動現在由手機代勞";
 "vpad.menu.saves" = "存檔管理";
 "vpad.menu.stickFixed.note" = "關閉 = 以手指按下的位置為中心";
 "vpad.menu.stickTuning" = "手感微調…";

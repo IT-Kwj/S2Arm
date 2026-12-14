@@ -251,6 +251,13 @@
 "vpad.menu.volume" = "Sonido";
 "vpad.volume.mute" = "Silenciar";
 "vpad.menu.rumble.note" = "Compartida por el motor del teléfono y los mandos; elegir un nivel reproduce un ejemplo";
+"vpad.padMotor.title" = "¿Vibró el mando?";
+"vpad.padMotor.message" = "Se acaba de enviar una vibración corta al mando. Algunos mandos no tienen motor; el teléfono puede vibrar en su lugar.";
+"vpad.padMotor.yes" = "Sí, vibró";
+"vpad.padMotor.no" = "No, usar el teléfono";
+"vpad.padMotor.again" = "Probar otra vez";
+"vpad.padMotor.back" = "Volver a la vibración del mando";
+"vpad.padMotor.back.note" = "El teléfono vibra en lugar de este mando";
 "vpad.menu.saves" = "Gestionar partidas guardadas";
 "vpad.menu.stickFixed.note" = "Desactivado = el stick se centra donde tocas";
 "vpad.menu.stickTuning" = "Ajuste fino de sticks…";
