@@ -6489,7 +6489,10 @@ NVN(nvnCommandBufferSetViewportSwizzles, void, NVNcommandBuffer *c, int first, i
     for (int i = 0; i < n; i++) for (int k = 0; k < 4; k++) r->sw[i][k] = (uint8_t)((s[4 * i + k] ^ 2 * k) & 7);
 }
 NVN(nvnCommandBufferSetAlphaRef, void, NVNcommandBuffer *c, float r) { *REC(c, OP_ALPHA_REF, p_alpha_ref) = (p_alpha_ref){r, 0}; }   // the replay keeps it for the alpha-tested fragment variants (nvn_mtl.m alpha_ref_bind)
-NVN(nvnCommandBufferSetLineWidth, void, NVNcommandBuffer *c, float w) { (void)c; if (w != 1.0f) ONCE_LOG("SetLineWidth %.2f: Metal has only 1-pixel lines", w); }
+NVN(nvnCommandBufferSetLineWidth, void, NVNcommandBuffer *c, float w) {
+    // #2433：状态随命令顺序生效，NVN1 每次占 12 个设备字节。沿用状态记录，旧操作码不变。
+    DEV_EXACT(OP_BIND_STATE, 12, bind_state(c, 6, &w, sizeof w));
+}
 NVN(nvnCommandBufferSetPointSize, void, NVNcommandBuffer *c, float s) { (void)c; (void)s; ONCE_LOG("SetPointSize: the point size comes from the shader"); }
 NVN(nvnCommandBufferSetPrimitiveRestart, void, NVNcommandBuffer *c, uint32_t en, int idx) { *REC(c, OP_PRIM_RESTART, p_prim_restart) = (p_prim_restart){(en & 0xff) != 0, (uint32_t)idx}; }
 NVN(nvnCommandBufferSetPatchSize, void, NVNcommandBuffer *c, int sz) {

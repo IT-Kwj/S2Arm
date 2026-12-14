@@ -12186,7 +12186,7 @@ static struct {
     p_poly_offset po; float vp[16][4]; float dr[2]; int has_vp; int depth_clamp; uint8_t vp_sw[16][4];   // vp_sw: viewport swizzles XOR the identity (p_vp_swizzle)
     float blend_color[4];
     p_tf_bind tf[4]; uint64_t tf_off[4]; int tf_on, rast_discard;   // transform feedback buffers, bytes written into each since Begin, capture active; rasterizer discard (tf_draw)
-    int tf_gpu; uint64_t tf_ctl;   // S2Arm: since Begin a geometry shader captured, so the offsets are the GPU counter (nvn_geometry.inc geo_tf), not tf_off; the control buffer Begin named
+    int tf_gpu; float line_width; uint64_t tf_ctl;   // S2Arm: since Begin a geometry shader captured, so the offsets are the GPU counter (nvn_geometry.inc geo_tf), not tf_off; the control buffer Begin named
     int tex_base, samp_base;   // host-table bases of the texture / sampler pool bound (OP_SET_TEX_POOL / OP_SET_SAMP_POOL), for handles read at replay from uniform buffers (encode_args)
     float alpha_ref;   // SetAlphaRef (OP_ALPHA_REF): fragment slot 30 of alpha-tested draws (alpha_ref_bind)
     int patch_size;   // S2Arm tessellation: control points per patch (SetPatchSize), default 3
@@ -12476,7 +12476,7 @@ static void prog_resolve(void) {
     static unsigned n; if (!n++ || !(n & (n - 1))) MLOG("combined program taken again after a state restore: its ring slot had been reused (%u times so far)", n);
 }
 static void state_reset(void) {
-    memset(&S, 0, sizeof S);
+    memset(&S, 0, sizeof S); S.line_width = 1.0f;
     g_dsp_game_bar = 0; g_game_barrier = 0; main_barrier_reset();
     g_pso_dirty = g_dss_dirty = 1;
     for (int i = 0; i < 8; i++) S.blend[i] = (blend_st){i, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ZERO, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ZERO, NVN_BLEND_EQUATION_ADD, NVN_BLEND_EQUATION_ADD};
@@ -18148,6 +18148,7 @@ static int state_op(uint32_t op, const void *a, uint32_t size) {
                 case 3: dst = &S.ms; n = sizeof S.ms; break;
                 case 4: dst = &S.poly; n = sizeof S.poly; break;
                 case 5: dst = &S.ds; n = sizeof S.ds; break;
+                case 6: { float w; memcpy(&w, b->bytes, sizeof w); if (w > 0 && isfinite(w)) S.line_width = w; break; }
             }
             if (dst && memcmp(dst, b->bytes, n)) { memcpy(dst, b->bytes, n); if (b->kind == 5) g_dss_dirty = 1; else g_pso_dirty = 1; }
             break;
@@ -21702,6 +21703,88 @@ static int gmem_uses(NvShader *s) {
 }
 static void gmem_count_draw(NvProg *pr) { g_gmem_draws_all++; for (int i = 0; i < 5; i++) if (gmem_uses(pr->sh[i])) { g_gmem_draws++; break; } }
 
+// #2433：用拉取库中的第二个入口展开线段。折线每点两个顶点，独立线段每段两个三角形。只传绘制参数，顶点、索引都在 GPU 上按原绑定读取。
+typedef struct {
+    pull_layout layout;
+    uint64_t indices;
+    uint32_t bytes, first;
+    int32_t base;
+    uint32_t count, strip, restart, cut;
+    float width, scale[2];
+    uint32_t limit[16];
+} wide_layout;
+_Static_assert(sizeof(wide_layout) == 504 && offsetof(wide_layout, scale) == 432 && offsetof(wide_layout, limit) == 440,
+               "wide_layout must match WideLine.cs");
+
+static id<MTLRenderPipelineState> wide_pipeline(NvShader *vs, NvShader *fs) {
+    if (!vs || !fs || !vs->has_pull || vs->layer_out || pso_pair_miss(vs, fs)) return nil;
+    pso_key k;
+    pso_key_fill(&k, vs, fs, g_pass.cfmt, g_pass.dfmt, g_pass.sfmt, g_pass.samples, 0);
+    // 与普通拉取管线共用生命期，标记只给缓存辨认，宽度、索引和视口不进管线键。
+    static char mark;
+    k.fsfn = &mark;
+    id cached = hm_get_id(&g_pso_hy, &k);
+    if (cached) return cached == NSNull.null ? nil : cached;
+    if (!pull_fn(vs)) return nil;
+    id<MTLLibrary> lib = vs->pull_lib;
+    NSString *entry = [NSString stringWithFormat:@"s%.16s_main0_wl", vs->key];
+    if (![lib.functionNames containsObject:entry]) entry = @"main0_wl";
+    id<MTLFunction> fn = [lib.functionNames containsObject:entry] ? lib_entry(lib, entry) : nil;
+    id<MTLRenderPipelineState> ps = nil;
+    if (fn) {
+        pso_key base = k; base.fsfn = NULL;
+        MTLRenderPipelineDescriptor *desc = pso_desc(&base, vs, fs, nil, 0);
+        desc.vertexDescriptor = nil; desc.vertexFunction = fn;
+        // 部分顶点程序还输出点大小。沿用普通管线的未指定拓扑，明确的三角形类会被 Metal 拒绝。
+        // 光栅化图元由本笔 drawPrimitives 指定。
+        NSError *err = nil;
+        ps = [g_dev newRenderPipelineStateWithDescriptor:desc error:&err];
+        if (!ps) MLOG("【红】 wide line pipeline for %s: %s", vs->key, err.localizedDescription.UTF8String);
+    }
+    hm_put_id(&g_pso_hy, &k, ps ? (id)ps : NSNull.null);
+    return ps;
+}
+static int wide_draw(id en, NvProg *pr, int prim, const p_draw *dw, const p_draw_idx *di) {
+    int count = dw ? dw->count : di->count;
+    int strip = prim == NVN_DRAW_PRIMITIVE_LINE_STRIP;
+    if ((dw && (dw->ind || dw->tfc || dw->first < 0)) || (di && (di->ind || di->itype < 0 || di->itype > 2))) return 0;
+    if (count < 2) return 1;
+    __unsafe_unretained NvShader *vs = pr->sh[0], *fs = pr->sh[1];
+    if (!vs || !fs || S.tf_on || S.rast_discard || g_udc_lmap || g_udc_fsfn || shader_writes(vs)) return 0;
+    id<MTLRenderPipelineState> ps = wide_pipeline(vs, fs);
+    if (!ps) return 0;
+    wide_layout w = {0};
+    w.scale[0] = (float)fabs(g_ed.vp.width) * 0.5f;
+    w.scale[1] = (float)fabs(g_ed.vp.height) * 0.5f;
+    if (!(w.scale[0] > 0 && w.scale[1] > 0)) return 0;
+    w.width = S.line_width * (float)g_pass.rs; w.count = (uint32_t)count; w.strip = strip;
+    if (di) {
+        w.bytes = 1u << di->itype;
+        uint64_t len = (uint64_t)w.bytes * w.count, off, available;
+        void *buf;
+        if (!gpu_addr_avail(di->ibuf, len, &buf, &off, &w.indices, &available) || available < len) return 0;
+        w.base = di->base_vertex;
+        w.restart = S.restart.on;
+        w.cut = (uint32_t)rst_val(w.bytes);
+    } else w.first = (uint32_t)dw->first;
+    pull_layout_span(&w.layout, vs, w.limit);
+    __unsafe_unretained id<MTLBuffer> ab;
+    size_t offset = arena_alloc_u(sizeof w, &ab);
+    memcpy((uint8_t *)ab.contents + offset, &w, sizeof w);
+    enc_r_vbuf(en, PULL_SLOT, ab.gpuAddress + offset);
+    enc_r_pso(en, ps); g_enc_pso = ps;
+    // 面剔除和线框填充都不能套在展开的矩形上。下一笔由 draw_pass_state 恢复原设定。
+    if (g_ed.cull != MTLCullModeNone) { enc_r_cull(en, MTLCullModeNone); g_ed.ok &= ~ED_CULL; }
+    if (g_ed.fill != MTLTriangleFillModeFill) { enc_r_fill(en, MTLTriangleFillModeFill); g_ed.ok &= ~ED_FILL; }
+    NSUInteger segments = strip ? w.count - 1 : w.count / 2;
+    int instances = dw ? dw->instances : di->instances;
+    NSUInteger vertices = strip ? (NSUInteger)w.count * 2 : segments * 6;
+    enc_r_draw_instanced(en, strip ? MTLPrimitiveTypeTriangleStrip : MTLPrimitiveTypeTriangle, 0, vertices, instances > 0 ? instances : 1,
+                         dw ? dw->base_instance : di->base_instance);
+    PD("W %llu prim=%d segments=%lu width=%g vertices=%lu", g_stat_pass, prim, (unsigned long)segments, w.width, (unsigned long)vertices);
+    return 1;
+}
+
 static void draw(const p_draw *dw, const p_draw_idx *di) {
     memset(g_ind_drv0, 0, sizeof g_ind_drv0); g_ind_binst_ent = NULL;
     // 多边形（9）与四边形条带（8）：Metal 没有这两种图元，按顶点顺序换成等价的三角扇（6）/ 三角条带（5）再画（同 OpenGL 的定义：凸多边形 = 以首顶点为轴的扇，
@@ -22008,6 +22091,10 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
     if (dw && dw->tfc) { if (g_tfd_args) enc_r_draw_indirect(en, mp, g_tfd_args); return; }   // DrawTransformFeedback: the arguments tfd_args made (nvn_geometry.inc)
     // A draw with 0 primitives (the game does send count=0) draws no pixels, so skip encoding; Metal requires the count to be non-zero, otherwise the validation layer aborts on the spot (measured on the camp / wilderness / combat pages)
     if (g_ind_binst_ent) { g_ind_binst_ent->used = 1; g_ind_binst_ent = NULL; }
+    if ((prim == NVN_DRAW_PRIMITIVE_LINES || prim == NVN_DRAW_PRIMITIVE_LINE_STRIP) && S.line_width > 1.0f && !mdx && !fc) {
+        if (wide_draw(en, pr, prim, dw, di)) return;
+        static int once; if (!once++) MLOG("wide line: no compatible vertex entry for this draw, keeping native one-pixel lines");
+    }
     draw_emit(en, mp, prim, dw, di, mdx);
 }
 // The draw itself, once the pass, pipeline and bindings are in place: picks the Metal draw call for the NVN draw (indirect, quads / fans, 8-bit indices, plain)
