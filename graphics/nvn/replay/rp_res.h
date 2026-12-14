@@ -161,7 +161,7 @@ void rp_view_track_note(int cpu);
 void rp_view_pin_end(void);
 // 标量采样的可选预绑定。开始时同时钉住视图并取代际，结束时只认证仍在登记表里的原视图。
 struct rp_sample_stamp {
-    uint64_t registry, storage, content, dirty, mapping, segment, failed_upload, blocked;
+    uint64_t registry, storage, content, dirty, lser, mapping, segment, failed_upload, blocked;
 };
 struct rp_sample_slot {
     nvn_gpu_view view;
