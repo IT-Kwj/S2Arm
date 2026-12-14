@@ -1641,6 +1641,15 @@ Java_org_s2arm_android_NativeBridge_input(JNIEnv *, jclass, jint buttons, jint l
     const int32_t sticks[] = {lx, ly, rx, ry}; s2a_android_input_set(static_cast<uint32_t>(buttons), sticks);
 }
 extern "C" JNIEXPORT void JNICALL
+Java_org_s2arm_android_NativeBridge_inputPad(JNIEnv *, jclass, jint slot, jint buttons, jint lx, jint ly, jint rx, jint ry) {
+    if (s2a_idle_note_input) s2a_idle_note_input(static_cast<uint32_t>(buttons), lx, ly, rx, ry);
+    const int32_t sticks[] = {lx, ly, rx, ry}; s2a_android_input_set_pad(slot, static_cast<uint32_t>(buttons), sticks);
+}
+extern "C" JNIEXPORT void JNICALL
+Java_org_s2arm_android_NativeBridge_inputPads(JNIEnv *, jclass, jint connected) {
+    s2a_android_input_connected(static_cast<uint32_t>(connected));
+}
+extern "C" JNIEXPORT void JNICALL
 Java_org_s2arm_android_NativeBridge_configureHudCapture(JNIEnv *env, jclass, jboolean enabled, jfloatArray uvRects4,
                                                         jint count, jint tilePx, jint strideFrames) {
     if (!s2a_nvk_hud_configure) return;

@@ -414,6 +414,7 @@ public sealed partial class EnvironmentWindow
     /// <summary>第一步下面的一项检查：名字、玩家句（原文放悬停）、官方页面 / 手动指定文件夹按钮</summary>
     private Control CheckRow(EnvironmentCheck item)
     {
+        if (item.Id == "metal" && OperatingSystem.IsLinux()) return LinuxMetalCard();   // Linux 装不了苹果给 Windows 的安装程序：用设置页同一张卡片，一键下载工具链
         var row = new StackPanel { Spacing = 4, Margin = new Thickness(0, 8, 0, 0) };
         row.Children.Add(new TextBlock { Text = B(item.Name), FontSize = 14.5, FontWeight = FontWeight.SemiBold,
             Foreground = Ink, TextWrapping = TextWrapping.Wrap });

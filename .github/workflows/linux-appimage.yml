@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 S2Arm contributors
 #
-# Linux 启动器 AppImage（x86_64）发版构建。
+# Linux 启动器 AppImage（linux-x64）发版构建：一个附件，iPhone / iPad / Mac 包和安卓包都能出。
 #
 # 为什么宿主只跑 docker：AppImage 要在 Debian 12 / RHEL 9（glibc 2.36 / 2.34）上跑，
 # 而 ubuntu-24.04 上编出来的是 glibc 2.39。真正的编译全部在 almalinux:9（glibc 2.34）容器里，
@@ -17,18 +17,21 @@
 #   7 份字体     pack/fonts/make_open_fonts.py 在 Ubuntu 现生成（纯 Python，ci.yml 已在托管机跑过；
 #                来源钉版 + sha256，下载缓存可复用）。若以后生成器改成 Mac 独占，把仓库变量
 #                S2A_FONTS_URL 指向 Release 资产即可，本 workflow 会优先用它；两者都取不到时
-#                「开源替代共享字体」步会报红（bundle_ios.py 自己不核 7 份，不能指望它兜底）。
+#                「开源替代共享字体」步会报红。
 #   Darling      launchers/linux/build_darling_standalone.sh 在 almalinux:9 容器里从源码编，安装前缀按
 #                脚本哈希 + epoch 缓存。也可把预编前缀打成 tar.zst 放 Release，用仓库变量
 #                S2A_DARLING_URL 覆盖（同样含 bin/darling-run + libexec/darling）；否则第一次要跑完整 ninja。
-#   proot        从 proot-me/proot v5.5.0 下载静态 x86_64（sha256 钉死）。没有它 bundle_linux 只警告，
-#                但 AppImage 每次挂载点不同，Darling 固定前缀会失效。
+#   proot        从 proot-me/proot v5.5.0 下载静态 x86_64（sha256 钉死）。AppImage 每次挂载点不同，
+#                没有它 Darling 固定前缀会失效，bundle_linux 拒打。
 #   Python       python-build-standalone 3.12.16（glibc 2.17）+ launchers/macos/requirements-runtime.txt
 #                的钉版包；下载地址与 sha256 钉在本文件 env 里。
-#   tzdata       services/systemdata/make_tzdata.sh 用 IANA 钉版源码离线生成（Linux 也能跑）。tag 构建取不到 / 生成失败直接红；
-#                手动触发只告警、组装时省掉 --tzdata（产物缺 Tzdata/output，出包阶段会报缺，只供验证启动器本体）。
+#   tzdata       services/systemdata/make_tzdata.sh 用 IANA 钉版源码离线生成（Linux 也能跑）。取不到 / 生成失败直接红。
 #   appimagetool AppImage/appimagetool continuous；用 APPIMAGE_EXTRACT_AND_RUN 解包运行，避免 runner 没有 libfuse2。
 #   type2-runtime AppImage/type2-runtime continuous（sha256 钉死）：静态 FUSE，Ubuntu 24.04 起不用另装 libfuse2。
+#   payload.pkg  Release 资产 payload.pkg（安卓出包环境包）里的 tool/s2a/Binaries/Android/engine/identity.json：
+#                安卓包的直连描述符要绑「通用安卓 App」的编译器身份，这份身份就来自同版安卓 App 的那次构建
+#                （payload.pkg 由 build_payload.sh 用同一份 engine_template 输出组装），直接读出即可，不需要另建任何东西。
+#                取不到就红：缺它勾安卓一款也出不了，bundle_linux 也拒打。手动运行没给 shell_release 时取最新 Release 的。
 #
 # 触发：只有手动（workflow_dispatch）。不挂 main 每次 push（整套要跑 AlmaLinux 容器和 Darling，分钟数贵）。
 #   发版：发布前由发版流程在 main 上触发，release_commit = 草稿记的发版提交、shell_release = 草稿的版本号、upload_release = true：
@@ -135,9 +138,10 @@ jobs:
           for f in \
             launchers/linux/build_portable.sh \
             launchers/linux/build_darling_standalone.sh \
-            launchers/linux/bundle_prepare_ios.py \
-            launchers/linux/bundle_runtime_ios.py \
-            launchers/linux/bundle_ios.py \
+            launchers/linux/bundle_prepare_linux.py \
+            launchers/linux/bundle_runtime_linux.py \
+            launchers/linux/bundle_linux.py \
+            launchers/linux/check_bundle.py \
             pack/fonts/make_open_fonts.py \
             services/systemdata/make_tzdata.sh; do
             [ -f "$f" ] || { echo "::error::缺少 $f（build_portable.sh 要先合入）"; exit 1; }
@@ -148,12 +152,37 @@ jobs:
           set -euxo pipefail
           sudo apt-get update -q
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
-            ca-certificates curl file rsync zstd tar xz-utils git \
+            ca-certificates curl file rsync zstd tar xz-utils git unzip \
             build-essential binutils make python3 python3-venv libdigest-sha-perl
           command -v docker
           docker version --format '{{.Server.Version}}'
           # 钉版下载与工具链缓存根（build_portable.sh / appimagetool / proot 共用；「恢复构建下载缓存」步存取）
           echo "S2A_BUILD_CACHE=$RUNNER_TEMP/s2a-build-cache" >> "$GITHUB_ENV"
+
+      - name: 取同版通用安卓 App 编译器身份（AppImage 出安卓包用）
+        # 安卓包的直连描述符要绑「通用安卓 App」的编译器身份（<引擎>/Binaries/Android/engine/identity.json）。
+        # 同版发版附件 payload.pkg（安卓出包环境包）里就带着它（tool/s2a/Binaries/Android/engine/identity.json），
+        #   它由同一次安卓 App 构建产出，直接解出这个 JSON 即可，不需要 Windows 包、也不需要现编编译器。
+        # 没取到就红：AppImage 只有一个，少了它安卓包一款也出不了。发版构建（tag / 给了 release_commit）还必须给本版 shell_release；
+        #   手动验证没给时取最新 Release 的（编译器与本提交不同时，出的安卓包到手机上会重编着色器）。
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euxo pipefail
+          ENGINE=build/linux/android-engine
+          rm -rf "$ENGINE"; mkdir -p "$ENGINE"
+          REL=()
+          if [ "${S2A_SHELL_RELEASE:-latest}" != latest ]; then REL=("$S2A_SHELL_RELEASE")
+          elif [ "$GITHUB_REF_TYPE" = tag ] || [ -n "${S2A_RELEASE_COMMIT:-}" ]; then
+            echo "::error::发版构建要给 shell_release（本版 Release / 草稿）：AppImage 的安卓出包要同版 payload.pkg 里的编译器身份"; exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/payload"
+          gh release download "${REL[@]}" --repo "$GITHUB_REPOSITORY" --pattern payload.pkg --dir "$RUNNER_TEMP/payload"
+          tar -xzOf "$RUNNER_TEMP/payload/payload.pkg" tool/s2a/Binaries/Android/engine/identity.json > "$ENGINE/identity.json"
+          python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$ENGINE/identity.json"
+          rm -rf "$RUNNER_TEMP/payload"
+          echo "S2A_ANDROID_ENGINE_DIR=$PWD/$ENGINE" >> "$GITHUB_ENV"
+          echo "安卓编译器身份：$(sha256sum "$ENGINE/identity.json")"
 
       - name: 取 iOS 预编壳（CI 无法现出；缺就停在这里并说明怎么补）
         # 来源优先级：仓库变量 S2A_SHELL_URL（直链 tar.zst/tar.gz）→ Release 资产（手动输入 → tag 运行用本 tag → 仓库变量 S2A_SHELL_RELEASE → latest）。
@@ -163,7 +192,7 @@ jobs:
         run: |
           set -euxo pipefail
           WORK="$RUNNER_TEMP/shell"
-          # bundle_ios.py 只收壳号等于本引擎现算壳号的壳（check_shells）：按这个编号取
+          # bundle_linux.py 只收壳号等于本引擎现算壳号的壳（check_shells）：按这个编号取
           WANT=$(python3 -c 'import sys; sys.path.insert(0, "."); from pack.shell import manifest; print(manifest.current_id())')
           if [ -n "${S2A_SHELL_ASSET:-}" ]; then PATTERNS=(--pattern "$S2A_SHELL_ASSET")
           else S2A_SHELL_ASSET="S2Arm-shell-ios.tar.zst 或 S2Arm-shell-ios-$WANT.tar.*"; PATTERNS=(--pattern "S2Arm-shell-ios.tar.zst" --pattern "S2Arm-shell-ios-$WANT.tar.*"); fi
@@ -244,8 +273,7 @@ jobs:
 
       - name: 开源替代共享字体（7 份 .bfttf；或从 S2A_FONTS_URL 取资产）
         # 字体不是 Mac 独占：make_open_fonts.py 只用 fontTools + skia-pathops，ci.yml 一直这么生成。
-        # 没有字体时 bundle_ios.py 只会在复制阶段收下空目录，最后游戏内缺字形；Windows 的 bundle_win.py 才会硬拦 7 份，
-        # 所以这里自己核数量，别等到出包后才发现。
+        # bundle_linux.py 组装时也核 7 份；这里先核，缺了不必等到编完才红。
         env:
           S2A_OPENFONTS_CACHE: ${{ runner.temp }}/openfonts-cache
         run: |
@@ -294,7 +322,7 @@ jobs:
           fi
           "$PY/bin/python3" --version
           # capstone/lz4/numpy/Pillow/zstandard 全部只用 manylinux wheel；装完整个根目录交给
-          # bundle_runtime_ios.py 原样复制。--no-cache-dir 避免把 pip 缓存写进随包运行时。
+          # bundle_runtime_linux.py 复制。--no-cache-dir 避免把 pip 缓存写进随包运行时。
           "$PY/bin/python3" -m pip install --disable-pip-version-check --no-cache-dir \
             --only-binary=:all: -r launchers/macos/requirements-runtime.txt
           "$PY/bin/python3" - <<'PY'
@@ -309,28 +337,22 @@ jobs:
           key: tzdata-${{ hashFiles('services/systemdata/tzdata-pins.sh', 'services/systemdata/make_tzdata.sh') }}
 
       - name: 生成 Tzdata/output（Switch 010000000000080E 版式）
-        # make_tzdata.sh 是离线生成，Linux 也能跑。tag 构建（发版产物）生成失败直接红：缺 Binaries/Prepare/Tzdata/output 的
-        # AppImage 玩家要到出包「准备资源」才报缺。手动触发（先验证启动器本体）仍只告警、组装时省掉 --tzdata。
+        # make_tzdata.sh 是离线生成，Linux 也能跑。生成失败直接红：缺 Binaries/Prepare/Tzdata/output 的 AppImage 玩家要到出包「准备资源」才报缺。
         env:
           S2A_TZDATA_CACHE: ${{ runner.temp }}/tzdata-src
         run: |
           set -euxo pipefail
           rm -rf build/linux/tzdata
-          if bash services/systemdata/make_tzdata.sh --prepare-sources \
-             && bash services/systemdata/make_tzdata.sh --bundle-to build/linux/tzdata; then
-            cat build/linux/tzdata/output/version.txt
-          else
-            rm -rf build/linux/tzdata
-            if [ "$GITHUB_REF_TYPE" = tag ] || [ -n "${S2A_RELEASE_COMMIT:-}" ]; then echo "::error::发版 tag 构建没生成 Tzdata/output（IANA 钉版源码取不到或生成失败，详见上面日志）：不出缺时区数据的发版包"; exit 1; fi
-            echo "::warning::没生成 Tzdata/output（IANA 钉版源码取不到或生成失败，详见上面日志）；本次 AppImage 会缺时区数据，不建议发版"
-          fi
+          bash services/systemdata/make_tzdata.sh --prepare-sources
+          bash services/systemdata/make_tzdata.sh --bundle-to build/linux/tzdata
+          cat build/linux/tzdata/output/version.txt
 
       - name: 恢复构建下载缓存（钉版源码包 / .NET SDK / rustup / cargo / NuGet / dnf）
         # build_portable.sh 的下载都走 S2A_BUILD_CACHE：钉了 sha256 的按哈希命中，工具链目录挂进容器复用
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ runner.temp }}/s2a-build-cache
-          key: build-${{ hashFiles('launchers/linux/build_portable.sh', 'launchers/linux/bundle_prepare_ios.py', 'graphics/third_party/glslang/build.sh', 'pack/devpush/Cargo.lock', 'tools/plumesign_build.py', 'launchers/windows/third_party/impactor/patches/*.patch', '**/*.csproj', 'nuget.config', 'compat/tree/global.json') }}
+          key: build-${{ hashFiles('launchers/linux/build_portable.sh', 'launchers/linux/bundle_prepare_linux.py', 'android/cs/build.sh', 'graphics/third_party/glslang/build.sh', 'pack/devpush/Cargo.lock', 'tools/plumesign_build.py', 'launchers/windows/third_party/impactor/patches/*.patch', '**/*.csproj', 'nuget.config', 'compat/tree/global.json') }}
           restore-keys: build-
 
       - name: 安装 appimagetool（解包运行，不依赖 libfuse2）
@@ -351,7 +373,7 @@ jobs:
 
       - name: 预编 C 改写器的钉版源码（build_portable 的 rsync 会保留它）
         # rewriter 依赖不自动下载：build_portable.sh 把仓库同步到 $OUT/src 时 --exclude build，
-        # 所以先在 $OUT/src/build/rewriter-deps 放好，容器里的 bundle_prepare_ios.py 就能按
+        # 所以先在 $OUT/src/build/rewriter-deps 放好，容器里的 bundle_prepare_linux.py 就能按
         # pack/rewriter.py dependency_dir() 找到。
         run: |
           set -euxo pipefail
@@ -367,7 +389,7 @@ jobs:
           sudo chown -R "$USER":"$USER" "$S2A_BUILD_CACHE" || true
 
       - name: 清掉 1.2GB 源码快照（build_portable 的产物已就位）
-        # 后面 bundle_linux 只用 $OUT/{launcher,Prepare,impactor,zstd,usbmuxd,ca,manifest.json}；
+        # 后面只用 $OUT/{launcher,Prepare,impactor,zstd-bin,usbmuxd,ca,tools,manifest.json}；
         # 留 $OUT/src 会挤占 runner 磁盘（Darling 源码 + 构建对象很占地方）。
         run: rm -rf "$OUT/src"
 
@@ -435,7 +457,7 @@ jobs:
           fi
           [ -x "$PREFIX/bin/darling-run" ] || { echo "::error::Darling 前缀里没有 bin/darling-run"; exit 1; }
           [ -d "$PREFIX/libexec/darling" ] || { echo "::error::Darling 前缀里没有 libexec/darling"; exit 1; }
-          # proot 不在 build_darling_standalone.sh 里，单独取静态版；缺了 bundle_linux 只警告，但 AppImage 会坏。
+          # proot 不在 build_darling_standalone.sh 里，单独取静态版；缺了 bundle_linux 拒打。
           if [ ! -x "$PREFIX/proot" ]; then
             . android/tools/fetch_source.sh
             install -m 755 "$(s2a_source_fetch proot "$PROOT_URL" "$PROOT_SHA256")" "$PREFIX/proot"
@@ -449,44 +471,32 @@ jobs:
         run: |
           set -euxo pipefail
           rm -rf build/linux/runtime
-          python3 launchers/linux/bundle_runtime_ios.py build/linux/runtime \
+          python3 launchers/linux/bundle_runtime_linux.py build/linux/runtime \
             --python build/linux/python \
-            --zstd "$OUT/zstd"
+            --zstd "$OUT/zstd-bin/zstd"
           cat build/linux/runtime/Runtime/versions.json
 
       - name: 组装 AppDir 并打 AppImage
-        # 随包 plumesign 是 build_portable 在同一容器里从钉住的源码现编的，bundle_ios 只记它的 SHA-256、不按摘要拦。
-        # --tools 带的是 ipsw / 7z（解开 Apple Metal Toolchain 用）；Apple 工具链本身不随包，设置里一键现下。
+        # 随包 plumesign 是 build_portable 在同一容器里从钉住的源码现编的，bundle_linux 只记它的 SHA-256、不按摘要拦。
+        # 随包 ipsw / 7z（解开 Apple Metal Toolchain 用）；Apple 工具链本身不随包，设置里一键现下。
         run: |
           set -euxo pipefail
           VERSION=$(git tag --list 'v*' --sort=-v:refname | head -1 | sed 's/^v//')
           [ -n "$VERSION" ] || VERSION=0.1.0
-          APPIMAGE="build/linux/S2Arm-${VERSION}-x86_64.AppImage"
+          APPIMAGE="build/linux/S2Arm-${VERSION}-linux-x64.AppImage"
           echo "S2A_APPIMAGE=$APPIMAGE" >> "$GITHUB_ENV"
           rm -rf build/linux/S2ArmAppDir "$APPIMAGE"
-          TZ_ARGS=()
-          if [ -f build/linux/tzdata/output/version.txt ]; then
-            TZ_ARGS=(--tzdata build/linux/tzdata/output)
-          else
-            echo "::warning::没有 Tzdata/output，本次不传 --tzdata：AppImage 可用但出包阶段会报缺时区数据"
-          fi
-          python3 launchers/linux/bundle_ios.py build/linux/S2ArmAppDir \
-            --launcher "$OUT/launcher" \
+          python3 launchers/linux/bundle_linux.py build/linux/S2ArmAppDir \
+            --portable "$OUT" \
             --runtime build/linux/runtime/Runtime \
             --shell build/linux/Shell \
             --fonts build/linux/fonts \
-            --prepare "$OUT/Prepare/Binaries/Prepare" \
-            "${TZ_ARGS[@]}" \
+            --tzdata build/linux/tzdata \
             --darling "$DARLING_PREFIX" \
-            --impactor "$OUT/impactor" \
-            --zstd "$OUT/zstd" \
-            --usbmuxd "$OUT/usbmuxd" \
-            --ca "$OUT/ca/cacert.pem" \
-            --tools "$OUT/tools" \
             --appimage-runtime "$RUNNER_TEMP/tools/runtime-x86_64" \
             --appimage "$APPIMAGE"
           [ -f "$APPIMAGE" ] || {
-            echo "::error::没有生成 AppImage（检查 appimagetool 是否在 PATH、bundle_linux 是否只出了目录）"; exit 1; }
+            echo "::error::没有生成 AppImage"; exit 1; }
           # AppDir 约 800MB，AppImage 已经出来就不用再留着占 runner 磁盘。
           rm -rf build/linux/S2ArmAppDir
 
@@ -495,6 +505,10 @@ jobs:
           set -euxo pipefail
           file "$S2A_APPIMAGE"
           ls -lh "$S2A_APPIMAGE"
+          # 解开封好的这一个再核：iPhone 包、安卓包两套件缺一件就红，不上传、不附到 Release
+          (cd "$RUNNER_TEMP" && rm -rf squashfs-root && "$GITHUB_WORKSPACE/$S2A_APPIMAGE" --appimage-extract > /dev/null)
+          python3 launchers/linux/check_bundle.py "$RUNNER_TEMP/squashfs-root"
+          rm -rf "$RUNNER_TEMP/squashfs-root"
           python3 - <<'PY'
           import hashlib, json, os, subprocess
           from datetime import datetime, timezone
@@ -507,9 +521,10 @@ jobs:
           shell = json.loads(Path("build/linux/Shell/manifest.json").read_text(encoding="utf-8"))
           runtime = json.loads(Path("build/linux/runtime/Runtime/versions.json").read_text(encoding="utf-8"))
           tz = Path("build/linux/tzdata/output/version.txt")
+          android = Path("build/linux/android-engine/identity.json")
           doc = {
               "schema": 1,
-              "product": "S2Arm Linux x86_64 AppImage",
+              "product": "S2Arm Linux x64 AppImage",
               "commit": subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip(),
               "ref": os.environ.get("GITHUB_REF_NAME", ""),
               "builtAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -517,6 +532,7 @@ jobs:
               "glibcFloor": portable.get("glibcFloor"),
               "shellId": shell.get("details", {}).get("shellId"),
               "tzdata": tz.read_text(encoding="utf-8").strip() if tz.is_file() else None,
+              "androidEngine": hashlib.sha256(android.read_bytes()).hexdigest(),
               "runtime": runtime,
           }
           Path("build/linux/linux-appimage-manifest.json").write_text(
@@ -529,7 +545,7 @@ jobs:
       - name: 上传 AppImage + 构建清单
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: S2Arm-linux-x86_64-AppImage
+          name: S2Arm-linux-x64-AppImage
           path: |
             ${{ env.S2A_APPIMAGE }}
             ${{ env.S2A_APPIMAGE }}.sha256
@@ -546,6 +562,7 @@ jobs:
             echo "- commit: \`$(git rev-parse HEAD)\`"
             echo "- shell: \`$(python3 -c 'import json;print(json.load(open("build/linux/Shell/manifest.json"))["details"]["shellId"])' 2>/dev/null || echo 未取到)\`"
             echo "- glibc 门槛: \`$(python3 -c 'import json;print(json.load(open("build/linux/portable/manifest.json")).get("glibcFloor"))' 2>/dev/null || echo 未知)\`"
+            echo "- 安卓出包: identity \`$(sha256sum build/linux/android-engine/identity.json | cut -d' ' -f1)\`"
             if [ -f "$S2A_APPIMAGE" ]; then
               echo "- AppImage: \`$(du -h "$S2A_APPIMAGE" | cut -f1)\`"
               echo "- sha256: \`$(cut -d' ' -f1 "$S2A_APPIMAGE.sha256")\`"
@@ -555,181 +572,11 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
 
-  android-dir:
-    name: 安卓版 Linux 发版目录（almalinux:9 / glibc 2.34）
-    # 与 Windows 共用的启动器、只出安卓包（launchers/linux/bundle_linux.py）；与 AppImage 并行，不等 Darling
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    permissions:
-      contents: write
-    env:
-      S2A_FONTS_URL: ${{ vars.S2A_FONTS_URL }}
-      S2A_SHELL_RELEASE: ${{ inputs.shell_release || (github.ref_type == 'tag' && github.ref_name) || vars.S2A_SHELL_RELEASE || 'latest' }}
-      S2A_RELEASE_COMMIT: ${{ inputs.release_commit }}
-      # 壳带手机出包暂存时，暂存是 Mac 编的二进制、这里算不出：用 Mac 算好的指纹算出同一个 iOS 壳号（pack/shell/manifest.py）
-      S2A_ONPHONE_STAGE_KEY: ${{ inputs.onphone_stage_key }}
-    steps:
-      - name: 检出
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          ref: ${{ inputs.release_commit || github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: 发版版本号打成本地 tag（发布前新 tag 还不存在；不推送）
-        # 启动器 csproj、build_portable、bundle_linux 都按「最大的 v* tag / HEAD 上的 tag」取版本号：不打的话 0.8.1 草稿构建会标成 0.8.0
-        run: |
-          set -euxo pipefail
-          case "${S2A_SHELL_RELEASE:-}" in
-            v[0-9]*)
-              # 给了发版提交：本地标签直接指到它。发布后在发布分支的补丁上重编附件时，正式标签已在旧提交上，不这样会被标成开发版；只改本机检出，不推送
-              if [ -n "${S2A_RELEASE_COMMIT:-}" ]; then git tag -f "$S2A_SHELL_RELEASE" HEAD
-              else git rev-parse -q --verify "refs/tags/$S2A_SHELL_RELEASE" >/dev/null || git tag "$S2A_SHELL_RELEASE" HEAD; fi ;;
-          esac
-          git tag --list 'v*' --sort=-v:refname | head -1
-
-      - name: 宿主依赖（只跑 docker / 打包）
-        run: |
-          set -euxo pipefail
-          sudo apt-get update -q
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends ca-certificates curl zstd tar xz-utils git unzip python3 python3-venv
-          docker version --format '{{.Server.Version}}'
-          echo "S2A_BUILD_CACHE=$RUNNER_TEMP/s2a-build-cache" >> "$GITHUB_ENV"
-
-      - name: 通用安卓 App 编译器身份（取自同版 Windows 包，与本版 S2Arm-Android.apk 同一次构建）
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euxo pipefail
-          [ "$S2A_SHELL_RELEASE" != latest ] || { echo "::error::要给 shell_release（本版 Release / 草稿）：身份必须与本版安卓 App 同一次构建"; exit 1; }
-          gh release download "$S2A_SHELL_RELEASE" --repo "$GITHUB_REPOSITORY" --pattern S2Arm-windows-x64.zip --dir "$RUNNER_TEMP/win"
-          mkdir -p "$RUNNER_TEMP/android-engine"
-          unzip -p "$RUNNER_TEMP/win/S2Arm-windows-x64.zip" S2Arm/Engine/Binaries/Android/engine/identity.json > "$RUNNER_TEMP/android-engine/identity.json"
-          python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$RUNNER_TEMP/android-engine/identity.json"
-          rm -rf "$RUNNER_TEMP/win"
-
-      - name: 恢复字体下载缓存（按生成器与钉版依赖哈希）
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: ${{ runner.temp }}/openfonts-cache
-          key: openfonts-${{ hashFiles('pack/fonts/make_open_fonts.py', 'pack/fonts/requirements.txt') }}
-
-      - name: 恢复 7 份 .bfttf 产物（生成器没变就复用）
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: build/linux/fonts
-          key: bfttf-${{ hashFiles('pack/fonts/make_open_fonts.py', 'pack/fonts/requirements.txt') }}
-
-      - name: 开源替代共享字体（7 份 .bfttf；或从 S2A_FONTS_URL 取资产）
-        # 字体不是 Mac 独占：make_open_fonts.py 只用 fontTools + skia-pathops，ci.yml 一直这么生成。
-        # 没有字体时 bundle_ios.py 只会在复制阶段收下空目录，最后游戏内缺字形；Windows 的 bundle_win.py 才会硬拦 7 份，
-        # 所以这里自己核数量，别等到出包后才发现。
-        env:
-          S2A_OPENFONTS_CACHE: ${{ runner.temp }}/openfonts-cache
-        run: |
-          set -euxo pipefail
-          FONTS=build/linux/fonts
-          if [ -n "${S2A_FONTS_URL:-}" ]; then
-            echo "字体来源：S2A_FONTS_URL"
-            curl -fL --retry 3 --connect-timeout 20 -o "$RUNNER_TEMP/fonts.tar" "$S2A_FONTS_URL"
-            rm -rf "$FONTS"; mkdir -p "$FONTS"
-            case "$S2A_FONTS_URL" in
-              *.tar.zst) zstd -dc "$RUNNER_TEMP/fonts.tar" | tar -x -C "$FONTS" --strip-components=0 ;;
-              *)         tar -xf "$RUNNER_TEMP/fonts.tar" -C "$FONTS" ;;
-            esac
-            if [ "$(find "$FONTS" -name '*.bfttf' | wc -l)" != 7 ]; then
-              D=$(find "$FONTS" -name '*.bfttf' -printf '%h\n' -quit)
-              if [ -n "$D" ] && [ "$D" != "$FONTS" ]; then
-                cp -a "$D"/. "$FONTS"/
-              fi
-            fi
-          elif [ "$(find "$FONTS" -name '*.bfttf' 2>/dev/null | wc -l)" = 7 ]; then
-            echo "字体产物命中缓存"
-          else
-            python3 -m venv "$RUNNER_TEMP/fontenv"
-            "$RUNNER_TEMP/fontenv/bin/python" -m pip install --disable-pip-version-check -q --only-binary=:all: -r pack/fonts/requirements.txt
-            rm -rf "$FONTS"
-            "$RUNNER_TEMP/fontenv/bin/python" pack/fonts/make_open_fonts.py "$FONTS"
-          fi
-          N=$(find "$FONTS" -name '*.bfttf' | wc -l)
-          [ "$N" = 7 ] || { echo "::error::字体目录只有 $N 份 .bfttf，要 7 份"; exit 1; }
-
-      - name: 恢复可搬 Python（含钉版运行时包）
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: build/linux/python
-          key: py312-${{ hashFiles('launchers/macos/requirements-runtime.txt') }}-20261026
-
-      - name: 取 python-build-standalone 3.12 + 安装随包依赖
-        run: |
-          set -euxo pipefail
-          PY=build/linux/python
-          if [ ! -x "$PY/bin/python3" ]; then
-            curl -fL --retry 3 --connect-timeout 20 -o "$RUNNER_TEMP/python.tar.gz" "$PYTHON_PBS_URL"
-            echo "$PYTHON_PBS_SHA256  $RUNNER_TEMP/python.tar.gz" | sha256sum -c -
-            rm -rf "$PY"; mkdir -p "$PY"
-            tar -xzf "$RUNNER_TEMP/python.tar.gz" -C "$PY" --strip-components=1
-          fi
-          "$PY/bin/python3" --version
-          # capstone/lz4/numpy/Pillow/zstandard 全部只用 manylinux wheel；装完整个根目录交给
-          # bundle_runtime_ios.py 原样复制。--no-cache-dir 避免把 pip 缓存写进随包运行时。
-          "$PY/bin/python3" -m pip install --disable-pip-version-check --no-cache-dir \
-            --only-binary=:all: -r launchers/macos/requirements-runtime.txt
-          "$PY/bin/python3" - <<'PY'
-          import capstone, lz4, numpy, PIL, zstandard
-          print("运行时包：", capstone.__version__, lz4.__version__, numpy.__version__, PIL.__version__, zstandard.__version__)
-          PY
-
-      - name: 恢复 tzdata 源码（IANA 钉版；生成过程离线）
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: ${{ runner.temp }}/tzdata-src
-          key: tzdata-${{ hashFiles('services/systemdata/tzdata-pins.sh', 'services/systemdata/make_tzdata.sh') }}
-
-      - name: 生成 Tzdata/output（Switch 010000000000080E 版式）
-        # make_tzdata.sh 是离线生成，Linux 也能跑。tag 构建（发版产物）生成失败直接红：缺 Binaries/Prepare/Tzdata/output 的
-        # AppImage 玩家要到出包「准备资源」才报缺。手动触发（先验证启动器本体）仍只告警、组装时省掉 --tzdata。
-        env:
-          S2A_TZDATA_CACHE: ${{ runner.temp }}/tzdata-src
-        run: |
-          set -euxo pipefail
-          rm -rf build/linux/tzdata
-          if bash services/systemdata/make_tzdata.sh --prepare-sources \
-             && bash services/systemdata/make_tzdata.sh --bundle-to build/linux/tzdata; then
-            cat build/linux/tzdata/output/version.txt
-          else
-            rm -rf build/linux/tzdata
-            if [ "$GITHUB_REF_TYPE" = tag ] || [ -n "${S2A_RELEASE_COMMIT:-}" ]; then echo "::error::发版 tag 构建没生成 Tzdata/output（IANA 钉版源码取不到或生成失败，详见上面日志）：不出缺时区数据的发版包"; exit 1; fi
-            echo "::warning::没生成 Tzdata/output（IANA 钉版源码取不到或生成失败，详见上面日志）；本次 AppImage 会缺时区数据，不建议发版"
-          fi
-
-      - name: 组装并打包（build_android_dir.sh，almalinux:9 容器）
-        run: |
-          set -euxo pipefail
-          VERSION=$(git tag --list 'v*' --sort=-v:refname | head -1 | sed 's/^v//')
-          TAR="build/linux/S2Arm-${VERSION}-linux-x64-android.tar.zst"
-          # 脚本取自 workflow 所在提交（检出的发版提交可能还没有它），组装的是检出的树
-          git show "$GITHUB_SHA:launchers/linux/build_android_dir.sh" > "$RUNNER_TEMP/build_android_dir.sh"
-          S2A_ROOT="$PWD" bash "$RUNNER_TEMP/build_android_dir.sh" "$TAR" --engine "$RUNNER_TEMP/android-engine" \
-            --tzdata build/linux/tzdata --fonts build/linux/fonts --python build/linux/python
-          (cd build/linux && sha256sum "$(basename "$TAR")" > "$(basename "$TAR").sha256")
-          echo "S2A_ANDROID_TAR=$TAR" >> "$GITHUB_ENV"
-
-      - name: 上传安卓版目录
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        with:
-          name: S2Arm-linux-x64-android
-          path: |
-            ${{ env.S2A_ANDROID_TAR }}
-            ${{ env.S2A_ANDROID_TAR }}.sha256
-          if-no-files-found: error
-          retention-days: 14
   release:
     name: 附加到 Release
-    needs: [build, android-dir]
-    # AppImage 出了就附；安卓版目录有就一起附，没出不拦（发版关口另核）
+    needs: build
     # 只在显式要求时附（发版流程传 upload_release=true；手动验证不传，避免覆盖已发版附件）
-    if: always() && inputs.upload_release && inputs.shell_release != '' && needs.build.result == 'success'
+    if: inputs.upload_release && inputs.shell_release != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -738,14 +585,7 @@ jobs:
       - name: 取构建产物
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
         with:
-          name: S2Arm-linux-x86_64-AppImage
-          path: dist
-
-      - name: 取安卓版目录
-        if: needs.android-dir.result == 'success'
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
-        with:
-          name: S2Arm-linux-x64-android
+          name: S2Arm-linux-x64-AppImage
           path: dist
 
       - name: 上传到同名 Release
@@ -757,7 +597,6 @@ jobs:
           # 草稿由发版流程先建好（壳也从它取）：找不到就是传错版本号，红，不另建
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null
           shopt -s nullglob
-          files=(dist/S2Arm-*-x86_64.AppImage dist/S2Arm-*-x86_64.AppImage.sha256 dist/linux-appimage-manifest.json \
-                 dist/S2Arm-*-linux-x64-android.tar.zst dist/S2Arm-*-linux-x64-android.tar.zst.sha256)
+          files=(dist/S2Arm-*-linux-x64.AppImage dist/S2Arm-*-linux-x64.AppImage.sha256 dist/linux-appimage-manifest.json)
           ls -l "${files[@]}"
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${files[@]}"

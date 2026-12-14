@@ -680,12 +680,11 @@ void main() {{
 
     if sys.argv[1:] == ['--lp-gate-mutants']:
         # 负对照：出包预编库状态闸（libpack_gate_mask）与读数各撤一处，--lp-gate 必红。
-        #   六条闸各撤一位：被撤的那一条不再挡下，库里明明有的程序被取走，「库没被查」的断言红；
+        #   五条闸各撤一位：被撤的那一条不再挡下，库里明明有的程序被取走，「库没被查」的断言红；
         #   直方图的两处累加、闸位集合落到快照上、并列时取位集合小的在前，各撤 / 改一处：读数那一行红。
         code = original.read_text()
         gate_lines = (
             ('depth', '    if (g->depth_mode && !depth_clip_cap()) m |= LPG_DEPTH;\n', "gate case 'depth mode' #0: library not used"),
-            ('origin', '    if (g->y_negate) m |= LPG_ORIGIN;\n', "gate case 'origin lower-left' #0: library not used"),
             ('alpha', '    if (g->alpha_test_compare && strcmp(g->alpha_test_compare, "Always")) m |= LPG_ALPHA;\n', "gate case 'alpha test' #0: library not used"),
             ('a2c', '    if (g->alpha_to_coverage_enable) m |= LPG_A2C;\n', "gate case 'alpha to coverage' #0: library not used"),
             ('dual', '    if (g->dual_source_blend) m |= LPG_DUAL;\n', "gate case 'dual source blend' #0: library not used"),

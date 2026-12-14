@@ -1121,7 +1121,9 @@ static void fill_facts(const struct rp_shader_req *q, const struct s2a_direct_co
     //   出包预编库的程序不改写 z，两条路必须同一种算法，否则同一几何的深度不逐位相等，先画深度、再按「深度相等」画的引擎
     //   在预编 / 现编程序混用时整块画不上（11-15 王国之泪用预编库整屏发暗，二分下去「两段同时开才坏」）
     g->has_depth_mode = 1; g->depth_mode = !rp_depth_zero() && depth_clip_cap() != 1;
-    g->has_y_negate = 1; g->y_negate = rp_origin_lower_left();
+    // 片元坐标一律不翻，同 iOS 与出包预编库：左下原点时后端用正高视口，存储第 0 行就是画面底行，Vulkan 的 gl_FragCoord.y 已经从底往上数。
+    //   再让翻译器翻一次会读支持缓冲里没人填的视口高（0），片元行号变成负数：按屏幕分块查光源表的游戏只有底下 64 行有光（#3178）。
+    g->has_y_negate = 1; g->y_negate = 0;
     g->has_origin = 1; g->origin_upper_left = 1;
     g->has_halve_primitive_id = 1; g->halve_primitive_id = g->topology && q->prim == 0x7u;
     g->has_cb_draw_params = 1; g->cb_draw_params = pc->shader_draw_parameters;
@@ -1776,11 +1778,10 @@ static int depth_clip_cap(void) {   // 1 = 有；能力还没取到时按没有�
     return c;
 }
 // 状态闸：每条闸一位。非对齐若是唯一条件，可以尝试带 SSBO 窗口合同的库件。
-enum { LPG_DEPTH = 1, LPG_ORIGIN = 2, LPG_ALPHA = 4, LPG_A2C = 8, LPG_DUAL = 16, LPG_UNALIGNED = 32, LPG_ADV = 64, LPG_N = 7 };
+enum { LPG_DEPTH = 1, LPG_ALPHA = 2, LPG_A2C = 4, LPG_DUAL = 8, LPG_UNALIGNED = 16, LPG_ADV = 32, LPG_N = 6 };
 static unsigned libpack_gate_mask(const struct s2a_compile_graphics_src *g) {
     unsigned m = 0;
     if (g->depth_mode && !depth_clip_cap()) m |= LPG_DEPTH;
-    if (g->y_negate) m |= LPG_ORIGIN;
     if (g->alpha_test_compare && strcmp(g->alpha_test_compare, "Always")) m |= LPG_ALPHA;
     if (g->alpha_to_coverage_enable) m |= LPG_A2C;
     if (g->dual_source_blend) m |= LPG_DUAL;
@@ -2672,7 +2673,7 @@ static void prog_tally_text(char *b, size_t bn) {
 // 状态闸读数一行（与「程序累计」同一节拍）：哪几条闸把程序挡在出包预编库之外。
 //   闸位集合 → 「透明测试+存储缓冲不对齐」这样的名字；直方图按「被挡下」的份数取前 5 名（并列按位集合小的在前），0 号格是放行。
 static void lp_gate_name(unsigned mask, char *b, size_t bn) {
-    static const char *const k_name[LPG_N] = {"深度模式", "窗口原点左下", "透明测试", "透明转覆盖", "双源混合", "存储缓冲不对齐", "高级混合"};
+    static const char *const k_name[LPG_N] = {"深度模式", "透明测试", "透明转覆盖", "双源混合", "存储缓冲不对齐", "高级混合"};
     size_t o = 0; b[0] = 0;
     for (int i = 0; i < LPG_N && o < bn; i++) if (mask >> i & 1) o += (size_t)snprintf(b + o, bn - o, "%s%s", o ? "+" : "", k_name[i]);
 }
@@ -3658,7 +3659,7 @@ static uint64_t input_sig(const struct rp_shader_req *q, const struct s2a_direct
     MIX(canon && (alpha == 0 || alpha >= 8) ? 8 : alpha); { uint32_t ar; float r = rp_S.color.alpha_func >= 1 && rp_S.color.alpha_func <= 7 ? rp_S.alpha_ref : 0.0f; memcpy(&ar, &r, 4); MIX(ar); }
     MIX(rp_S.ms.a2c ? 1 : 0); MIX(rp_S.ms.a2c_dither ? 1 : 0);
     MIX(graphics_dual_source_blend());
-    MIX(rp_depth_zero()); MIX(rp_origin_lower_left()); MIX(pc->shader_draw_parameters);
+    MIX(rp_depth_zero()); MIX(pc->shader_draw_parameters);
     { int any = 0, un = 0;
       const int unused = gfx_ssbo_align(q, pc, stage_nst(stages), 0, &any, &un);
       MIX(any); MIX(un | (unused << 1)); MIX(pc->storage_buffer_offset_alignment); }   // 真对齐与未用槽放行可能选用不同程序

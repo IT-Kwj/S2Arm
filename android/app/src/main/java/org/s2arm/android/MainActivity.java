@@ -26,7 +26,10 @@ public class MainActivity extends Activity
         super.attachBaseContext(UiLanguageSettings.wrap(base));
     }
 
-    private final GamepadState gamepad = new GamepadState();
+    private final GamepadState gamepad = new GamepadState();   // player 1
+    private final GamepadState padMotion = new GamepadState();   // scratch: one stick / trigger event, before its player is known
+    private final PadSlots padSlots = new PadSlots();
+    private final GamepadState[] morePads = new GamepadState[PadSlots.MAX];   // players 2.., by slot; [0] unused
     private SurfaceView surface;
     private FrameLayout root;
     private TextView status;
@@ -1371,6 +1374,7 @@ public class MainActivity extends Activity
     /** 游戏内菜单改了当前这组手柄的四键布局：只改这一组（同 Mac），两组都存下；启动 intent 里调试用的 gamemap 去掉，重建时按存的来。 */
     private void setFaceMap(boolean nintendo, int map) {
         gamepad.setFaceMap(nintendo, map);
+        for (GamepadState pad : morePads) if (pad != null) pad.setFaceMap(nintendo, map);
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
             .putInt(PREF_FACE_MAP, gamepad.faceMap(false)).putInt(PREF_FACE_MAP_NINTENDO, gamepad.faceMap(true)).apply();
         android.content.Intent launchIntent = getIntent();
@@ -1401,6 +1405,7 @@ public class MainActivity extends Activity
         int[] maps = storedFaceMaps(prefs);
         gamepad.setFaceMap(false, maps[0]);
         gamepad.setFaceMap(true, maps[1]);
+        for (GamepadState pad : morePads) if (pad != null) { pad.setFaceMap(false, maps[0]); pad.setFaceMap(true, maps[1]); }
         publishInput();
     }
     @Override protected void onDestroy() {
@@ -1468,7 +1473,12 @@ public class MainActivity extends Activity
     }
     @Override public void onInputDeviceAdded(int id) { updateTouchPad(); publishPhoneFeedback(); }
     @Override public void onInputDeviceChanged(int id) { clearInput(); updateTouchPad(); publishPhoneFeedback(); }
-    @Override public void onInputDeviceRemoved(int id) { clearInput(); updateTouchPad(); publishPhoneFeedback(); }
+    @Override public void onInputDeviceRemoved(int id) {
+        int slot = padSlots.find(id);
+        padSlots.remove(id);
+        if (slot > 0) { morePads[slot] = null; publishPadSlots(); }
+        clearInput(); updateTouchPad(); publishPhoneFeedback();
+    }
     private void publishPhoneFeedback() {
         if (phoneFeedback != null && resumed) phoneFeedback.publish();
         if (padFeedback != null && resumed) padFeedback.publish();
@@ -1478,6 +1488,44 @@ public class MainActivity extends Activity
         // （压感 / 肩键一类，只有 X / Y 轴、没有手柄按键），算成「接了手柄」会把虚拟手柄永远藏掉。
         for (int id : InputDevice.getDeviceIds()) if (PadFeedback.isGamepad(InputDevice.getDevice(id))) return true;
         return false;
+    }
+    /** Nobody but the touch pad can drive player 1: no controller is connected, or only other players' are. */
+    private boolean playerOneHasPad() {
+        for (int id : InputDevice.getDeviceIds())
+            if (padSlots.find(id) <= 0 && PadFeedback.isGamepad(InputDevice.getDevice(id))) return true;
+        return false;
+    }
+    private void publishPadSlots() { if (host != 0) NativeBridge.inputPads(padSlots.occupied() & ~1); }
+    /**
+     * The state a controller event goes to. Devices that are not a whole gamepad (shoulder triggers, a left Joy-Con,
+     * injected events) belong to player 1, as before; so does a controller beyond the last slot. A controller without
+     * a slot takes one only on a deliberate input (a button, a stick pushed past half): null otherwise, nothing to do.
+     */
+    private GamepadState padFor(InputDevice device, boolean deliberate) {
+        int slot = PadFeedback.isGamepad(device) ? padSlots.find(device.getId()) : 0;
+        if (slot == PadSlots.NONE) {
+            if (!deliberate) return null;
+            slot = Math.max(0, padSlots.take(device.getId()));
+            Log.i("S2Arm", "Controller for player " + (slot + 1) + ": " + device.getName());
+            if (slot > 0) {
+                GamepadState pad = new GamepadState();
+                pad.setFaceMap(false, gamepad.faceMap(false));
+                pad.setFaceMap(true, gamepad.faceMap(true));
+                pad.setNintendo(GamepadState.nintendo(device.getVendorId(), device.getName()));
+                morePads[slot] = pad;
+                publishPadSlots();
+                updateTouchPad();
+            }
+        }
+        if (slot > 0) return morePads[slot];
+        noteController(device);
+        return gamepad;
+    }
+    private void publishPad(GamepadState pad) {
+        if (pad == gamepad) { publishInput(true); return; }
+        for (int slot = 1; slot < morePads.length; slot++)
+            if (morePads[slot] == pad && host != 0)
+                NativeBridge.inputPad(slot, pad.buttons(), pad.leftX(), pad.leftY(), pad.rightX(), pad.rightY());
     }
     /** A controller event: its kind decides what the auto face layout means; it becomes player 1's rumble / six-axis pad. */
     private void noteController(InputDevice device) {
@@ -1901,7 +1949,7 @@ public class MainActivity extends Activity
 
     private void updateTouchPad() {
         if (touchPad == null) return;
-        boolean show = "on".equals(touchMode) || ("auto".equals(touchMode) && !gamepadConnected())
+        boolean show = "on".equals(touchMode) || ("auto".equals(touchMode) && !playerOneHasPad())
             || touchPad.editing();
         touchPad.setControlsVisible(show);
         // 触屏层始终在：按键收起时它只把触摸转给游戏或丢掉、不按键，但四指长按菜单要靠它收手势——
@@ -1955,6 +2003,7 @@ public class MainActivity extends Activity
     }
     private void clearInput() {
         gamepad.reset();
+        for (GamepadState pad : morePads) if (pad != null) { pad.reset(); publishPad(pad); }
         if (root != null) root.removeCallbacks(startHold);   // 「+」的抬起可能送不到这里（失焦 / 进后台）：长按不再算数
         if (touchPad != null) touchPad.release();   // publishes
         else publishInput();
@@ -2018,8 +2067,9 @@ public class MainActivity extends Activity
         }
         if (event.getKeyCode() == KeyEvent.KEYCODE_BUTTON_START) watchStartHold(event);
         if (event.getAction() != KeyEvent.ACTION_MULTIPLE) {
-            noteController(event.getDevice());
-            gamepad.button(bit, event.getAction() == KeyEvent.ACTION_DOWN); publishInput(true);
+            boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
+            GamepadState pad = padFor(event.getDevice(), down);
+            if (pad != null) { pad.button(bit, down); publishPad(pad); }
         }
         return true;
     }
@@ -2035,12 +2085,13 @@ public class MainActivity extends Activity
     @Override public boolean onGenericMotionEvent(MotionEvent event) {
         if (!controller(event.getSource()) || !resumed || event.getAction() != MotionEvent.ACTION_MOVE)
             return super.onGenericMotionEvent(event);
-        noteController(event.getDevice());
-        gamepad.motion(event.getAxisValue(MotionEvent.AXIS_X), event.getAxisValue(MotionEvent.AXIS_Y),
+        padMotion.motion(event.getAxisValue(MotionEvent.AXIS_X), event.getAxisValue(MotionEvent.AXIS_Y),
             event.getAxisValue(MotionEvent.AXIS_Z), event.getAxisValue(MotionEvent.AXIS_RZ),
             event.getAxisValue(MotionEvent.AXIS_HAT_X), event.getAxisValue(MotionEvent.AXIS_HAT_Y),
             event.getAxisValue(MotionEvent.AXIS_LTRIGGER), event.getAxisValue(MotionEvent.AXIS_RTRIGGER), 0.15f);
-        publishInput(true); return true;
+        GamepadState pad = padFor(event.getDevice(), padMotion.deliberate());
+        if (pad != null) { pad.copyMotion(padMotion); publishPad(pad); }
+        return true;
     }
 
     /**

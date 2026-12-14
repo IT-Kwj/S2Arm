@@ -216,6 +216,9 @@ final class NativeBridge {
     /** Debug: the render thread waits this long before its teardown (destroy). */
     static native void setStopStall(long host, int ms);
     static native void input(int buttons, int lx, int ly, int rx, int ry);
+    /** Player 2 and up (slot 1..): one further controller's state, and which of those slots have a controller. */
+    static native void inputPad(int slot, int buttons, int lx, int ly, int rx, int ry);
+    static native void inputPads(int connectedSlots);
     /**
      * Phone six-axis / rumble settings (native/phone_feedback.c, PhoneFeedback): package for the sensor
      * manager, the two in-game menu switches, whether the device has a vibrator, and whether a physical

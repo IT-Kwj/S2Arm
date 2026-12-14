@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 S2Arm contributors
 // nvk_sync_lag 缺省按平台（nvk_sync_lag.h NVK_SYNC_LAG_DEFAULT）：
-//   不带 S2A_TEST_ANDROID_SPLIT（非安卓）为 1；带上（安卓）为 6；
-//   debug.s2a.nvk_sync_lag=1 时两档都必须回退到 1（nvn_plat_flag 返回显式值）。
+//   不带 S2A_TEST_ANDROID_SPLIT（非安卓）为 1；带上（安卓）也为 1；
+//   显式设 debug.s2a.nvk_sync_lag 时返回设的值（nvn_plat_flag 返回显式值）。
 // 编译期核缺省，运行时各起一个进程核缺省 / 回退；期望写反必须编不过（负对照）。
 #include "nvk_sync_lag.h"
 #include <stdio.h>

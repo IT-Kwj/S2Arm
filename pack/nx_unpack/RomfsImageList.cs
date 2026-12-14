@@ -113,7 +113,7 @@ static class RomfsImageList {
     }
 
     static Stream Open(Src s) {
-        var fs = new FileStream(s.From, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16);
+        var fs = SourceSlice.OpenStream(s.From, 1 << 16);
         try {
             if (s.Codec == "file") return fs;
             if (s.Off + s.Len > fs.Length) throw new InvalidDataException($"RomFS 文件 {s.Rel} 的来源一段越出 {s.From} 末尾");

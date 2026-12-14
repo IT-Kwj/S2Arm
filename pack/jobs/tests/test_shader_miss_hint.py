@@ -64,7 +64,10 @@ class ShaderMissHint(unittest.TestCase):
         for g, n in ((A, 0), (B, 0), (C, 115)):
             d = Path(layout.ios_pack(self.c, g)) / "shaders/direct"; d.mkdir(parents=True, exist_ok=True)
             (d / "direct_lib.json").write_text(json.dumps(dict(built=3, merge=dict(direct=3, s2arm=n))))
-        self.assertEqual(self.run_hints("0.8.3"), {A: ["shaderGap"]})
+        with patch.object(host_update, "WINDOWS", True):
+            self.assertEqual(self.run_hints("0.8.3"), {A: ["shaderGap"]})
+        with patch.object(host_update, "WINDOWS", False):
+            self.assertEqual(self.run_hints("0.8.3"), {}, "同样的计数，不是 Windows → 不标：那里 S2Arm 抽取本来就是 0 支的款是正常包")
 
     def test_no_built_by_counts_as_old(self):
         ios_fixture(self.c, A, compat=OK)   # 这条判据之前出的包：没有 builtBy

@@ -118,7 +118,7 @@ static uint64_t input_sig_reference(const struct rp_shader_req *q,
         unsigned factors[] = {rp_S.blend[i].src_rgb, rp_S.blend[i].dst_rgb, rp_S.blend[i].src_a, rp_S.blend[i].dst_a};
         for (int j = 0; j < 4; j++) dual |= factors[j] >= 0x10 && factors[j] <= 0x13;
     }
-    ADD(dual); ADD(rp_depth_zero()); ADD(rp_origin_lower_left()); ADD(pc->shader_draw_parameters);
+    ADD(dual); ADD(rp_depth_zero()); ADD(pc->shader_draw_parameters);
     int any = 0, un = 0;
     for (int st = 0; st < 5; st++) for (int slot = 0; slot < 16; slot++) {
         const uint64_t addr = rp_S.ssbo[st][slot].addr;

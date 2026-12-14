@@ -57,6 +57,16 @@ final class TouchPad {
         {"A", "A", "0"}, {"B", "B", "1"}, {"X", "X", "2"}, {"Y", "Y", "3"}, {"LS", "LS", "4"}, {"RS", "RS", "5"},
         {"L", "L", "6"}, {"R", "R", "7"}, {"ZL", "ZL", "8"}, {"ZR", "ZR", "9"}, {"PLUS", "+", "10"}, {"MINUS", "−", "11"}};
 
+    /** Npad button bit (0..15) for an F01 key id, or -1 if unknown. */
+    static int buttonBit(String id) {
+        if ("LEFT".equals(id)) return 12;
+        if ("UP".equals(id)) return 13;
+        if ("RIGHT".equals(id)) return 14;
+        if ("DOWN".equals(id)) return 15;
+        for (String[] k : KEYS) if (k[0].equals(id)) return Integer.parseInt(k[2]);
+        return -1;
+    }
+
     private final List<Control> controls = new ArrayList<>();
     private final Map<Integer, float[]> pointers = new HashMap<>();   // id -> {x, y}
     private final Map<Integer, Control> sticks = new HashMap<>();     // id -> captured stick
@@ -110,24 +120,44 @@ final class TouchPad {
     String page() { return pagePending ? pendingPage : page; }
 
     /**
-     * Show a behaviour page (null = the layout as declared). Never under a finger: while any pointer is down the
-     * change waits until the last one lifts. Returns true when the controls were rebuilt now.
+     * A page change waits while any button/D-pad, pulse/swipe stick, or a stick hidden on the target page
+     * is held. Continuous sticks that remain present on the target page (e.g. a floating movement stick)
+     * survive the transition uninterrupted so walking does not stall page switches.
+     */
+    private boolean pageSwitchBlocked(String targetPage) {
+        if (pointers.isEmpty()) return false;
+        TouchBehavior.Page next = behavior != null && targetPage != null ? behavior.page(targetPage) : null;
+        for (Integer pointerId : pointers.keySet()) {
+            Control stick = sticks.get(pointerId);
+            if (stick == null) return true;
+            if (stick.swiping || stick.feel.pulseMs > 0) return true;
+            if (next != null && next.hidden.contains(stick.id)) return true;
+            TouchBehavior.Stick nextFeel = behavior != null ? behavior.stick(stick.id, targetPage) : TouchBehavior.Stick.PLAIN;
+            if (nextFeel.pulseMs > 0) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Show a behaviour page (null = the layout as declared). Waits while a button/D-pad, pulse/swipe stick,
+     * or a stick hidden on the target page is held; continuous sticks that stay visible on the target page
+     * are preserved across the rebuild. Returns true when the controls were rebuilt now.
      */
     boolean setPage(String id) {
         if (id != null && (behavior == null || behavior.page(id) == null)) throw new IllegalArgumentException("unknown page " + id);
         if (!pagePending && java.util.Objects.equals(id, page)) return false;
-        if (active()) { pendingPage = id; pagePending = !java.util.Objects.equals(id, page); return false; }
+        if (pageSwitchBlocked(id)) { pendingPage = id; pagePending = !java.util.Objects.equals(id, page); return false; }
         pagePending = false; pendingPage = null;
         page = id;
-        if (laidOut) layout(area[0], area[1], area[2], area[3]);
+        if (laidOut) rebuildControls(true);
         return true;
     }
 
     private void applyPendingPage() {
-        if (!pagePending || active()) return;
+        if (!pagePending || pageSwitchBlocked(pendingPage)) return;
         pagePending = false;
         page = pendingPage; pendingPage = null;
-        if (laidOut) layout(area[0], area[1], area[2], area[3]);
+        if (laidOut) rebuildControls(true);
     }
 
     /** Next time (System.nanoTime scale) a hold or pulse ends and tick() must run; 0 = none pending. */
@@ -184,8 +214,24 @@ final class TouchPad {
      * the bottom. Geometry is the F01 layout projected into that box; the four direction keys
      * become one D-pad disc and sticks sit fixed at their activation centres.
      */
+    private static final class SavedStick {
+        final int pointerId;
+        final float px, py, anchorX, anchorY;
+        final String stickId;
+        final boolean wasFloating;
+        SavedStick(int pointerId, float px, float py, String stickId, boolean wasFloating, float anchorX, float anchorY) {
+            this.pointerId = pointerId; this.px = px; this.py = py; this.stickId = stickId;
+            this.wasFloating = wasFloating; this.anchorX = anchorX; this.anchorY = anchorY;
+        }
+    }
+
     void layout(float left, float top, float width, float height) {
         area[0] = left; area[1] = top; area[2] = width; area[3] = height; laidOut = true;
+        rebuildControls(false);
+    }
+
+    private void rebuildControls(boolean preserveSticks) {
+        float left = area[0], top = area[1], width = area[2], height = area[3];
         float bw = width, bh = height, by = top;
         if (height > width) { bh = width * 0.56f; by = top + height - bh; }
         box[0] = left; box[1] = by; box[2] = bw; box[3] = bh;
@@ -199,10 +245,22 @@ final class TouchPad {
                 effective = effective.withButton(e.getKey(), f[0], f[1], f[2], f[3], f[4]);
             }
         double unit = Math.min(bw, bh);
+        List<SavedStick> saved = null;
+        if (preserveSticks && !sticks.isEmpty()) {
+            saved = new ArrayList<>(sticks.size());
+            for (Map.Entry<Integer, Control> e : sticks.entrySet()) {
+                float[] p = pointers.get(e.getKey());
+                if (p == null) continue;
+                Control c = e.getValue();
+                saved.add(new SavedStick(e.getKey(), p[0], p[1], c.id, c.feel.floating, c.x, c.y));
+            }
+        }
         pointers.clear();
         sticks.clear();
         controls.clear();
-        java.util.Arrays.fill(holdUntil, 0); java.util.Arrays.fill(pulseUntil, 0);
+        if (!preserveSticks) {
+            java.util.Arrays.fill(holdUntil, 0); java.util.Arrays.fill(pulseUntil, 0);
+        }
         rawButtons = 0;
         for (TouchLayout.Stick s : effective.sticks) {
             if (shown != null && shown.hidden.contains(s.id)) continue;
@@ -242,6 +300,18 @@ final class TouchPad {
             c.corner = (float) Math.min(b.cornerRadius * unit, Math.min(f.width, f.height) / 2);
             c.radius = Math.max(c.halfWidth, c.halfHeight);
             add(c);
+        }
+        if (saved != null) {
+            for (SavedStick s : saved) {
+                for (Control c : controls) {
+                    if (c.kind == STICK && c.id.equals(s.stickId)) {
+                        if (s.wasFloating && c.feel.floating) { c.x = s.anchorX; c.y = s.anchorY; }
+                        pointers.put(s.pointerId, new float[] {s.px, s.py});
+                        sticks.put(s.pointerId, c);
+                        break;
+                    }
+                }
+            }
         }
         update();
         layoutGeneration++;
@@ -380,6 +450,8 @@ final class TouchPad {
 
     boolean active() { return !pointers.isEmpty(); }
     int buttons() { return buttons; }
+    /** Physically held buttons before minPressMs holds are OR'd in. */
+    int rawButtons() { return rawButtons; }
     int leftX() { return axes[0]; }
     int leftY() { return axes[1]; }
     int rightX() { return axes[2]; }
@@ -440,15 +512,16 @@ final class TouchPad {
                 }
             }
         }
-        if (behavior == null) return;
+        int raw = buttons;
+        if (behavior == null) { rawButtons = raw; return; }
         for (int s = 0; s < 2; s++) {   // a running pulse owns its stick's axes
             if (pulseUntil[s] == 0) continue;
             if (now - pulseUntil[s] < 0) { axes[2 * s] = pulseAxes[2 * s]; axes[2 * s + 1] = pulseAxes[2 * s + 1]; }
             else pulseUntil[s] = 0;
         }
+        int rising = raw & ~rawButtons;
+        rawButtons = raw;
         if (behavior.minPressMs > 0) {   // a key pressed now stays down at least minPressMs, even if lifted sooner
-            int raw = buttons, rising = raw & ~rawButtons;
-            rawButtons = raw;
             for (int bit = 0; bit < 16; bit++) {
                 if ((rising & (1 << bit)) != 0) {
                     long until = now + behavior.minPressMs * 1_000_000L;

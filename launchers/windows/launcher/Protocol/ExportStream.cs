@@ -67,7 +67,7 @@ public static class ExportStream
             ? new(reason, Number(report.Result, "stoppedAt") ?? 0) : null;
 
     /// <summary>就地出（出包页单款）的计划：不写批次文件</summary>
-    public static Dictionary<string, object?> InlinePlan(string gameId, string name, IReadOnlyList<string> platforms, string? location, bool spaceOverride)
+    public static Dictionary<string, object?> InlinePlan(string gameId, string name, IReadOnlyList<string> platforms, string? location, bool spaceOverride, bool withoutShaders = false)
     {
         var plan = new Dictionary<string, object?>
         {
@@ -76,11 +76,13 @@ public static class ExportStream
         };
         if (!string.IsNullOrEmpty(location)) plan["location"] = location;
         if (spaceOverride) plan["spaceOverride"] = true;
+        if (withoutShaders) plan["withoutShaders"] = true;   // 玩家明说不带着色器库也出（缺离线着色器时作业层没有它就开头报错，pack/orch/oneclick_win.py no_shader_gate）
         return plan;
     }
 
     /// <summary>按批次文件出（批量出包、继续 / 重试之后）</summary>
-    public static Dictionary<string, object?> BatchPlan() => new() { ["source"] = "batch" };
+    public static Dictionary<string, object?> BatchPlan(bool withoutShaders = false) =>
+        withoutShaders ? new() { ["source"] = "batch", ["withoutShaders"] = true } : new() { ["source"] = "batch" };
 
     private static string? Text(JsonElement e, string key) =>
         e.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String && v.GetString() is { Length: > 0 } t ? t : null;
