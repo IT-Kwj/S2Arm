@@ -5,6 +5,7 @@
 // 每 250 ms 判定一次，其余时间在条件变量上睡眠。
 #include "gpu_turbo.h"
 #include "gpu_turbo_policy.h"
+#include "idle_pace.h"
 #include "system_tuning.h"
 #include <errno.h>
 #include <pthread.h>
@@ -256,8 +257,7 @@ static void *gpu_turbo_main(void *arg) {
         if (k != kick) { kick = k; next_tick = 0; }
         if (now >= next_tick) {
             gq_poll(&gq, now);
-            extern int s2a_idle_is_active(void) __attribute__((weak));
-            const int idle_now = (s2a_idle_is_active && s2a_idle_is_active());
+            const int idle_now = s2a_idle_is_active();
             const struct s2a_turbo_in in = {
                 .now_ns = now,
                 .frames = atomic_load_explicit(&g_frames, memory_order_relaxed),
