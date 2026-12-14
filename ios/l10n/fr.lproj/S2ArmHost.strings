@@ -891,7 +891,14 @@
 "onphonePack.keys.bad.title" = "Ce n’est pas un fichier de clés";
 "onphonePack.keys.bad.body" = "Le fichier choisi ne contient pas les clés nécessaires, il n’a donc pas été enregistré. Choisissez le prod.keys extrait de votre propre console (un fichier texte, en général quelques dizaines de Ko).";
 "onphonePack.keys.saved" = "Clés importées";
-"onphonePack.src.next" = "Choisissez maintenant le fichier du jeu.";
+"onphonePack.src.next" = "Choisissez maintenant le fichier du jeu. Si le jeu, la mise à jour et les DLC sont séparés, sélectionnez-les tous à la fois.";
+"onphonePack.src.many" = "%@ et autres (%d fichiers)";
+"onphonePack.note.unused" = "Ces fichiers appartiennent à un autre jeu et n’ont pas été utilisés :\n%@";
+"onphonePack.note.older" = "Votre bibliothèque contient déjà une version plus récente (%@). Elle sera remplacée par la %@. Pour la garder, touchez Annuler et sélectionnez aussi le fichier de mise à jour.";
+"onphonePack.note.noShadersHere" = "Les shaders de ce jeu ne peuvent pas être préparés sur iPhone : il saccadera davantage. Pour plus de fluidité, créez le paquet sur un ordinateur.";
+"onphonePack.note.saveBackup" = "Votre sauvegarde a été copiée avant l’installation : Fichiers → S2Arm → %@";
+"onphonePack.note.saveBackupFailed" = "Impossible de copier votre sauvegarde : %@. La sauvegarde n’a pas été modifiée.";
+"onphonePack.stage.noShaders" = "Terminé, shaders non précompilés";
 "onphonePack.src.pick" = "Choisir le fichier du jeu…";
 "onphonePack.fail.stage" = "« %s » n’a pas abouti : %s";
 "onphonePack.fail.detail" = "impossible de lire ou d’écrire %s";

@@ -219,7 +219,7 @@ class _FakeNat:
 def _identify(td2):
     st = object.__new__(pp.Stages)
     st.D, st.nat, st.sub = _FakeD, _FakeNat(), (lambda *a: None)
-    req = {"job": str(Path(td2) / "job"), "src": str(Path(td2) / "src.xci"), "keys": str(Path(td2) / "prod.keys")}
+    req = {"job": str(Path(td2) / "job"), "srcs": [str(Path(td2) / "src.xci")], "keys": str(Path(td2) / "prod.keys")}
     Path(req["job"]).mkdir()
     try:
         st.identify(req)

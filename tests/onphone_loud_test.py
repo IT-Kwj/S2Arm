@@ -213,12 +213,12 @@ class TestAction(unittest.TestCase):
 
     def test_same_handler_as_buttons(self):
         src = (H / 'ios/onphone_pack_ui.m').read_text(encoding='utf-8')
-        self.assertIn('if (self.keys) keys_from_url(u); else pack_from_url(u);', src)          # 选择器回调
+        self.assertIn('if (self.keys) keys_from_url(urls[0]); else pack_from_urls(urls);', src)          # 选择器回调
         self.assertIn('id:@"onphonePack.resume" tap:^{ act_resume(); }', src)                    # 「继续 / 重试」
         self.assertIn('handler:^(UIAlertAction *x) { (void)x; act_discard(self); }', src)       # 「放弃 / 取消」确认
         sw = src[src.index('void s2a_onphone_pack_test_action(void) {'):]
         sw = sw[:sw.index('\n}\n')]
-        for call in ('case S2A_OPA_OPEN: s2a_shell_onphone_pack();', 'case S2A_OPA_PACK: pack_from_url(', 'case S2A_OPA_KEYS: keys_from_url(',
+        for call in ('case S2A_OPA_OPEN: s2a_shell_onphone_pack();', 'case S2A_OPA_PACK: {', 'pack_from_urls(in.count ? in : @[u])', 'case S2A_OPA_KEYS: keys_from_url(',
                      'case S2A_OPA_RESUME: act_resume();', 'case S2A_OPA_DISCARD: act_discard('):
             self.assertIn(call, sw)
         app = (H / 'ios/app.m').read_text(encoding='utf-8')

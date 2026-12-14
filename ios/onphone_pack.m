@@ -85,10 +85,12 @@ static struct {
     double elapsed_acc, run_t0, stage_acc, stage_t0;   // 只算在跑的时间：run_t0 / stage_t0 = 这一段连续在跑的起点，0 = 没在计
     uint64_t fp, av, peak;
     char gid[20], name[256], version[64], src_name[256], why[1024], note[512];
+    char more[2048];                // 附加提示（见 onphone_pack.h）；续跑标记里存着
+    int no_shaders;
     char degrade[512];                // 段 7 走空库的具名原因（phone_pack.py shaderbuild 交回的 degrade，取自报错原文首行）；续跑标记里存着
-    char work[1024], job[1100], src[2048], keys[1024];
+    char work[1024], job[1100], keys[1024];
     char run_id[40];                  // 本单号：开始出包时新给、续跑沿用（存进 job.json），写进终态文件 pack.state
-    NSData *bookmark;
+    NSArray<NSDictionary *> *srcs;    // 玩家选的原件（本体 / 升级档 / DLC 可以分几个文件）：每个 {src 路径, bookmark 书签 base64}
     s2a_opp_cb cb; void *ctx;
     double last_notify;
     long s7_keys;                     // 段 7 着色器数（进度文件「直连库·翻译与收尾」的总数）：段 7 先验 = 数 × S7_PER_KEY_S
@@ -147,7 +149,7 @@ static void snap_locked(s2a_opp_snapshot *o) {
     o->pause_why = G.pause_why; o->background = G.background; o->mem_warned = G.mem_warned;
     o->footprint = G.fp; o->avail = G.av; o->peak = G.peak;
     snprintf(o->gid, sizeof o->gid, "%s", G.gid); snprintf(o->name, sizeof o->name, "%s", G.name); snprintf(o->version, sizeof o->version, "%s", G.version);
-    snprintf(o->src_name, sizeof o->src_name, "%s", G.src_name); snprintf(o->why, sizeof o->why, "%s", G.why); snprintf(o->note, sizeof o->note, "%s", G.note);
+    snprintf(o->src_name, sizeof o->src_name, "%s", G.src_name); snprintf(o->why, sizeof o->why, "%s", G.why); snprintf(o->note, sizeof o->note, "%s", G.note); snprintf(o->more, sizeof o->more, "%s", G.more); o->no_shaders = G.no_shaders;
     s2a_opp_degrade_note(S2AL(@"onphonePack.note.noPrecompile").UTF8String, G.degrade, o->degrade, sizeof o->degrade);
 }
 void s2a_onphone_pack_snapshot(s2a_opp_snapshot *o) { pthread_mutex_lock(&g_mu); snap_locked(o); pthread_mutex_unlock(&g_mu); }
@@ -174,9 +176,9 @@ static void save_job_locked(void) {
     NSMutableArray *st = [NSMutableArray array];
     for (int i = 0; i < S2A_OPP_COUNT; i++) st[i] = @(G.status[i] == S2A_OPP_ST_RUNNING ? S2A_OPP_ST_TODO : G.status[i]);
     double el = G.elapsed_acc + (G.run_t0 ? now_s() - G.run_t0 : 0);
-    NSDictionary *d = @{@"v": @1, @"src": @(G.src), @"bookmark": [G.bookmark base64EncodedStringWithOptions:0] ?: @"", @"status": st,
+    NSDictionary *d = @{@"v": @1, @"srcs": G.srcs ?: @[], @"status": st,
                         @"gid": @(G.gid), @"name": @(G.name), @"version": @(G.version), @"src_name": @(G.src_name), @"elapsed": @(el),
-                        @"failed": @(G.state == S2A_OPP_FAILED), @"why": @(G.why), @"note": @(G.note), @"degrade": @(G.degrade), @"stage": @(G.stage), @"run_id": @(G.run_id)};
+                        @"failed": @(G.state == S2A_OPP_FAILED), @"why": @(G.why), @"note": @(G.note), @"more": @(G.more), @"no_shaders": @(G.no_shaders), @"degrade": @(G.degrade), @"stage": @(G.stage), @"run_id": @(G.run_id)};
     NSData *j = [NSJSONSerialization dataWithJSONObject:d options:NSJSONWritingPrettyPrinted error:nil];
     if (![j writeToFile:job_path() atomically:YES]) plog("【黄】续跑标记写不进 %s（App 被杀后要从头来）", job_path().UTF8String);
 }
@@ -187,12 +189,11 @@ static NSDictionary *load_job(NSString *job) {
 }
 static NSString *str_of(id v) { return [v isKindOfClass:NSString.class] ? v : @""; }
 static void apply_job_locked(NSDictionary *d) {
-    snprintf(G.src, sizeof G.src, "%s", str_of(d[@"src"]).UTF8String);
-    G.bookmark = [[NSData alloc] initWithBase64EncodedString:str_of(d[@"bookmark"]) options:0];
+    G.srcs = [d[@"srcs"] isKindOfClass:NSArray.class] ? d[@"srcs"] : @[@{@"src": str_of(d[@"src"]), @"bookmark": str_of(d[@"bookmark"])}];   // 后一种 = 更新 App 前没跑完的活（那时只能选一个文件）
     snprintf(G.gid, sizeof G.gid, "%s", str_of(d[@"gid"]).UTF8String); snprintf(G.name, sizeof G.name, "%s", str_of(d[@"name"]).UTF8String);
     snprintf(G.version, sizeof G.version, "%s", str_of(d[@"version"]).UTF8String); snprintf(G.src_name, sizeof G.src_name, "%s", str_of(d[@"src_name"]).UTF8String);
     snprintf(G.why, sizeof G.why, "%s", str_of(d[@"why"]).UTF8String); snprintf(G.note, sizeof G.note, "%s", str_of(d[@"note"]).UTF8String);
-    snprintf(G.degrade, sizeof G.degrade, "%s", str_of(d[@"degrade"]).UTF8String);
+    snprintf(G.degrade, sizeof G.degrade, "%s", str_of(d[@"degrade"]).UTF8String); snprintf(G.more, sizeof G.more, "%s", str_of(d[@"more"]).UTF8String); G.no_shaders = [d[@"no_shaders"] boolValue];
     snprintf(G.run_id, sizeof G.run_id, "%s", str_of(d[@"run_id"]).UTF8String);
     NSArray *st = [d[@"status"] isKindOfClass:NSArray.class] ? d[@"status"] : @[];
     for (int i = 0; i < S2A_OPP_COUNT; i++) { int v = (int)st.count == S2A_OPP_COUNT ? [st[i] intValue] : 0; G.status[i] = v == S2A_OPP_ST_DONE || v == S2A_OPP_ST_SKIPPED ? v : S2A_OPP_ST_TODO; }   // 段数与存档不同（段表改过）：存的段号对不上，全部从头跑
@@ -400,7 +401,7 @@ static int ensure_python(char *why, size_t wn) {   // 编排线程调，g_mu 外
 static int run_py_stage(int s, NSDictionary **res, char *why, size_t wn) {
     if (ensure_python(why, wn)) return 1;
     NSString *job = @(G.job), *bundle = NSBundle.mainBundle.bundlePath;
-    NSDictionary *req = @{@"stage": @(ST[s].py), @"job": job, @"src": @(G.src), @"keys": @(G.keys), @"progress": @(g_progress_path),
+    NSDictionary *req = @{@"stage": @(ST[s].py), @"job": job, @"srcs": [G.srcs valueForKey:@"src"], @"keys": @(G.keys), @"progress": @(g_progress_path),
                           @"shell": [job stringByAppendingPathComponent:@"shell"], @"engine": [job stringByAppendingPathComponent:@"engine.json"],
                           @"bundle": bundle};
     NSData *j = [NSJSONSerialization dataWithJSONObject:req options:0 error:nil];
@@ -533,6 +534,48 @@ void s2a_pipelines_bg_kick(const char *first_gid) {
 #endif
 }
 
+static void more_locked(NSString *t) {   // 加一条附加提示
+    size_t n = strlen(G.more); snprintf(G.more + n, sizeof G.more - n, "%s%s", n ? "\n\n" : "", t.UTF8String); plog("【黄】提示：%s", t.UTF8String);
+}
+static NSString *installed_version(void) {   // 游戏库里这一款现在的版本；没装过为空
+    char groot[1500]; if (s2a_program_games_root(groot, sizeof groot, getenv("HOME"))) return @"";
+    return str_of(read_json([NSString stringWithFormat:@"%s/%s/program/catalogue.json", groot, G.gid])[@"display_version"]);
+}
+extern char *s2a_shell_save_request(const char *json) __attribute__((weak_import));   // ios/save_transfer.m：存档服务
+static NSDictionary *save_request(NSDictionary *base, NSDictionary *op) {
+    NSMutableDictionary *q = [base mutableCopy]; [q addEntriesFromDictionary:op];
+    NSData *j = [NSJSONSerialization dataWithJSONObject:q options:0 error:nil]; NSString *js = [[NSString alloc] initWithData:j encoding:NSUTF8StringEncoding];
+    char *raw = s2a_shell_save_request ? s2a_shell_save_request(js.UTF8String) : NULL; if (!raw) return nil;
+    id r = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytesNoCopy:raw length:strlen(raw) freeWhenDone:YES] options:0 error:nil];
+    return [r isKindOfClass:NSDictionary.class] ? r : nil;
+}
+// 覆盖安装前把这一款现在的存档备份成 .s2asave（存档管理「选择备份并检查…」能直接导回）。装库本身不碰存档，这份防的是新包读写坏旧存档。
+//   放 games/<号>/SaveBackup，不放 SaveData：那里的备份包会被当成玩家拷进来的、主动问要不要导入（#2216）。只留最近 3 份。备不成照常装，提示里说明
+static void save_backup(const char *game_docs) {
+    NSString *t = nil; char *real = realpath(game_docs, NULL); if (!real) return;   // 服务层拒收含链接的路径（/var 是链接）
+    NSString *gd = @(real); free(real);
+    NSString *data = [gd stringByAppendingPathComponent:@"S2A/ryujinx"], *dir = [gd stringByAppendingPathComponent:@"SaveBackup"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm fileExistsAtPath:[data stringByAppendingPathComponent:@"bis/user/save"]]) return;
+    NSDictionary *game = read_json([@(G.job) stringByAppendingPathComponent:@"out/save-identity.json"]);
+    NSDictionary *base = @{@"game": game ?: @{}, @"dataRoot": data, @"workRoot": [gd stringByAppendingPathComponent:@"S2A/save-transfer"], @"language": s2a_l10n_zh() ? @"zh-Hans" : @"en"};
+    NSDictionary *st = save_request(base, @{@"operation": @"status"});
+    if ([st[@"ok"] boolValue] && ![st[@"result"][@"hasSave"] boolValue]) { plog("存档备份：这一款还没有存档"); return; }
+    NSDateFormatter *f = [NSDateFormatter new]; f.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"]; f.dateFormat = @"yyyyMMdd-HHmmss";
+    NSString *name = [NSString stringWithFormat:@"%@.s2asave", [f stringFromDate:NSDate.date]];
+    [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSDictionary *r = [st[@"ok"] boolValue] ? save_request(base, @{@"operation": @"export", @"path": [dir stringByAppendingPathComponent:name]}) : st;
+    if ([r[@"ok"] boolValue]) {
+        NSArray *old = [[[fm contentsOfDirectoryAtPath:dir error:nil] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"SELF ENDSWITH '.s2asave'"]] sortedArrayUsingSelector:@selector(compare:)];
+        for (NSUInteger i = 0; i + 3 < old.count; i++) [fm removeItemAtPath:[dir stringByAppendingPathComponent:old[i]] error:nil];
+        plog("存档备份：%s/%s（%d 个文件）", dir.UTF8String, name.UTF8String, [r[@"result"][@"fileCount"] intValue]);
+        t = [NSString stringWithFormat:S2AL(@"onphonePack.note.saveBackup"), [NSString stringWithFormat:@"games/%s/SaveBackup/%@", G.gid, name]];
+    } else {
+        NSString *m = str_of(r[@"error"][@"message"]); plog("【红】存档备份没做成（%s：%s），照常装", str_of(r[@"error"][@"code"]).UTF8String, m.UTF8String);
+        t = [NSString stringWithFormat:S2AL(@"onphonePack.note.saveBackupFailed"), m.length ? m : @"?"];
+    }
+    pthread_mutex_lock(&g_mu); more_locked(t); pthread_mutex_unlock(&g_mu);
+}
 static int stage_install(char *why, size_t wn) {
     long parts = 0;   // 装进游戏库的包（资源包 / 程序包）
     NSFileManager *fm = NSFileManager.defaultManager; const char *home = getenv("HOME");
@@ -543,6 +586,7 @@ static int stage_install(char *why, size_t wn) {
     NSString *srcRoot = [@(G.job) stringByAppendingPathComponent:@"out/root"], *srcProg = [lib_dir() stringByAppendingPathComponent:@"program"];
     NSString *staged = [lib_dir() stringByAppendingPathComponent:@"资源包"], *trash = [@(G.job) stringByAppendingPathComponent:@"trash"];
     [fm createDirectoryAtPath:trash withIntermediateDirectories:YES attributes:nil error:nil];
+    if (installed_version().length) save_backup(gd);
     NSError *e = nil;
     // ① 资源包：产物根 → lib/<号>/资源包（写清单与 .applied）→ 换下游戏库里的旧资源包（旧的进 trash，最后删）
     if ([fm fileExistsAtPath:srcRoot]) { [fm removeItemAtPath:staged error:nil]; if (![fm moveItemAtPath:srcRoot toPath:staged error:&e]) goto fail; }
@@ -649,14 +693,19 @@ static void *runner(void *a) {
     (void)a;
     s2a_nx_pack_gc_init();   // 出包库的 .NET 运行时按出包余量选 GC 档：放在任何一段之前（解包段的 Python 经 ctypes 先用到同一个库，放到抽取段就晚了；只第一次生效）
     @autoreleasepool {
-        NSURL *scoped = nil;
+        NSMutableArray<NSURL *> *scoped = [NSMutableArray array]; NSMutableArray *srcs = [NSMutableArray array];
         pthread_mutex_lock(&g_mu);
-        if (G.bookmark.length) {
-            BOOL stale = NO; NSError *e = nil;
-            NSURL *u = [NSURL URLByResolvingBookmarkData:G.bookmark options:0 relativeToURL:nil bookmarkDataIsStale:&stale error:&e];
-            if (u && [u startAccessingSecurityScopedResource]) { scoped = u; snprintf(G.src, sizeof G.src, "%s", u.fileSystemRepresentation); }
-            plog("原件书签：%s%s", u ? u.path.UTF8String : e.localizedDescription.UTF8String, stale ? "（书签已旧，照常用）" : "");
+        for (NSDictionary *f in G.srcs) {   // 逐个按书签取回访问权（路径可能变了：App 重装后容器换了位置）
+            NSString *path = str_of(f[@"src"]); NSData *bm = [[NSData alloc] initWithBase64EncodedString:str_of(f[@"bookmark"]) options:0];
+            if (bm.length) {
+                BOOL stale = NO; NSError *e = nil;
+                NSURL *u = [NSURL URLByResolvingBookmarkData:bm options:0 relativeToURL:nil bookmarkDataIsStale:&stale error:&e];
+                if (u && [u startAccessingSecurityScopedResource]) { [scoped addObject:u]; path = u.path; }
+                plog("原件书签：%s%s", u ? u.path.UTF8String : e.localizedDescription.UTF8String, stale ? "（书签已旧，照常用）" : "");
+            }
+            [srcs addObject:@{@"src": path, @"bookmark": str_of(f[@"bookmark"])}];
         }
+        G.srcs = srcs;
         for (int s = 0; s < S2A_OPP_COUNT; s++) {
             if (G.status[s] == S2A_OPP_ST_DONE || G.status[s] == S2A_OPP_ST_SKIPPED) continue;
             G.stage = s;
@@ -676,6 +725,11 @@ static void *runner(void *a) {
             if (s == S2A_OPP_IDENTIFY && !rc) {
                 snprintf(G.gid, sizeof G.gid, "%s", str_of(res[@"gid"]).UTF8String); snprintf(G.name, sizeof G.name, "%s", str_of(res[@"name"]).UTF8String);
                 snprintf(G.version, sizeof G.version, "%s", str_of(res[@"version"]).UTF8String);
+                NSArray *un = [res[@"unused"] isKindOfClass:NSArray.class] ? res[@"unused"] : @[];   // 一起选进来、但不是这款游戏的文件：照常出，点名说清
+                if (un.count) more_locked([NSString stringWithFormat:S2AL(@"onphonePack.note.unused"), [un componentsJoinedByString:@"\n"]]);
+                NSString *have = installed_version();   // 只提示不拦：常见于只选了本体、忘了更新文件
+                if (have.length && G.version[0] && [have compare:@(G.version) options:NSNumericSearch] == NSOrderedDescending)
+                    more_locked([NSString stringWithFormat:S2AL(@"onphonePack.note.older"), have, @(G.version)]);
                 if (strlen(G.gid) != 16) { rc = 1; snprintf(why, sizeof why, S2AL(@"onphonePack.fail.detail").UTF8String, "title id"); }
             }
             plog("■ 段 %d「%s」%s：%.2f 秒，段前 %.1f MB、此刻 %.1f MB，峰值（全单）%.1f MB%s%s", s + 1, ST[s].key, rc ? "失败" : "完成",
@@ -687,7 +741,7 @@ static void *runner(void *a) {
                 // 失败单的子步日志也留一份到 logs.last（12-12：原先只有出好 / 取消才留，失败单的作业目录被「放弃」或下一单开新单删掉后，
                 //   出库报错原文跟着没了，诊断包里只有「退出码 1」）。作业目录照旧不删（续跑要用）
                 { NSString *j = @(G.job); pthread_mutex_unlock(&g_mu); keep_job_logs(j); }
-                if (scoped) [scoped stopAccessingSecurityScopedResource];
+                for (NSURL *u in scoped) [u stopAccessingSecurityScopedResource];
                 bg_after_pack(NULL);
                 return NULL;
             } else G.status[s] = S2A_OPP_ST_DONE;
@@ -696,6 +750,7 @@ static void *runner(void *a) {
                 NSString *vs = ST[s].kind == K_PY ? (vj ? [[NSString alloc] initWithData:vj encoding:NSUTF8StringEncoding] : @"") : @(g_cverdict);
                 char line[1536]; s2a_opp_verdict(ST[s].key, vs.UTF8String, line, sizeof line); plog("%s", line);
             }
+            if ([res[@"no_shaders"] boolValue] && !G.no_shaders) { G.no_shaders = 1; plog("【黄】这款的着色器在手机上没法提前准备（段「%s」得出），已提示建议用电脑出", ST[s].key); }
             if (s == S2A_OPP_SHADER_BUILD) {   // 降级要响：段 7 走了空库 / 运行时现编库，具名原因进快照（完成页黄条）与日志
                 snprintf(G.degrade, sizeof G.degrade, "%s", str_of(res[@"degrade"]).UTF8String);
                 if (G.degrade[0]) plog("【黄】本次没有预编，首次游玩会卡顿，原因：%s", G.degrade);
@@ -708,7 +763,7 @@ static void *runner(void *a) {
         char done_gid[sizeof G.gid]; snprintf(done_gid, sizeof done_gid, "%s", G.gid);
         write_state_locked("ok");
         notify_locked(1); G.active = 0; G.cb = NULL; pthread_mutex_unlock(&g_mu);
-        if (scoped) [scoped stopAccessingSecurityScopedResource];
+        for (NSURL *u in scoped) [u stopAccessingSecurityScopedResource];
         bg_after_pack(done_gid);
         return NULL;
     cancelled:
@@ -717,7 +772,7 @@ static void *runner(void *a) {
         G.state = S2A_OPP_CANCELLED; clock_run_locked(0); plog("已取消：工作目录已删（段「%s」）", ST[G.stage].key); write_state_locked("cancelled");
         for (int i = 0; i < S2A_OPP_COUNT; i++) if (G.status[i] == S2A_OPP_ST_RUNNING) G.status[i] = S2A_OPP_ST_TODO;   // 没做完的段不再显示进行中
         notify_locked(1); G.active = 0; G.cb = NULL; pthread_mutex_unlock(&g_mu);
-        if (scoped) [scoped stopAccessingSecurityScopedResource];
+        for (NSURL *u in scoped) [u stopAccessingSecurityScopedResource];
         bg_after_pack(NULL);
         return NULL;
     }
@@ -749,7 +804,8 @@ static int launch_locked(const char *work, const char *keys, s2a_opp_cb cb, void
     prepare_job_files(); save_job_locked(); clock_run_locked(1);
     char model[64] = "?"; size_t ml = sizeof model; sysctlbyname("hw.machine", model, &ml, NULL, 0);
     if (!G.run_id[0]) snprintf(G.run_id, sizeof G.run_id, "%08x%08x", (unsigned)time(NULL), arc4random());   // 老续跑标记里没有单号：这次补一个
-    plog("==== 开始（单号 %s）：原件 %s，机型 %s，物理内存 %.0f MB，phys_footprint %.1f MB，可用 %.1f MB；Python 段见 py.log", G.run_id, G.src, model,
+    plog("==== 开始（单号 %s）：原件 %s，机型 %s，物理内存 %.0f MB，phys_footprint %.1f MB，可用 %.1f MB；Python 段见 py.log", G.run_id,
+         [[G.srcs valueForKey:@"src"] componentsJoinedByString:@" ｜ "].UTF8String, model,
          NSProcessInfo.processInfo.physicalMemory / 1048576.0, footprint() / 1048576.0, os_proc_available_memory() / 1048576.0);
     write_state_locked("running");
     pthread_t th;
@@ -759,17 +815,17 @@ static int launch_locked(const char *work, const char *keys, s2a_opp_cb cb, void
     notify_locked(1);
     return 0;
 }
-int s2a_onphone_pack_start(const char *src, const void *bm, size_t bmn, const char *work, const char *keys, s2a_opp_cb cb, void *ctx) {
-    if (!src || !*src || !work || !*work) return -2;
+int s2a_onphone_pack_start(NSArray<NSDictionary *> *srcs, const char *work, const char *keys, s2a_opp_cb cb, void *ctx) {
+    if (!srcs.count || !work || !*work) return -2;
     @autoreleasepool {
         pthread_mutex_lock(&g_mu);
         NSString *job = [@(work) stringByAppendingPathComponent:@"job"];
         if (G.active || load_job(job)) { pthread_mutex_unlock(&g_mu); return -1; }
         [NSFileManager.defaultManager removeItemAtPath:job error:nil];   // 没有续跑标记的残留（上一单写了一半）
-        memset(G.status, 0, sizeof G.status); G.stage = 0; G.elapsed_acc = 0; G.s7_keys = 0; G.total_shown = 0; G.gid[0] = G.name[0] = G.version[0] = G.note[0] = G.degrade[0] = 0;
+        memset(G.status, 0, sizeof G.status); G.stage = 0; G.elapsed_acc = 0; G.s7_keys = 0; G.total_shown = 0; G.gid[0] = G.name[0] = G.version[0] = G.note[0] = G.more[0] = G.degrade[0] = 0; G.no_shaders = 0;
         snprintf(G.run_id, sizeof G.run_id, "%08x%08x", (unsigned)time(NULL), arc4random());   // 新单新号（续跑沿用 job.json 里的）
-        snprintf(G.src, sizeof G.src, "%s", src); snprintf(G.src_name, sizeof G.src_name, "%s", @(src).lastPathComponent.UTF8String);
-        G.bookmark = bm && bmn ? [NSData dataWithBytes:bm length:bmn] : nil;
+        G.srcs = srcs; NSString *first = str_of(srcs[0][@"src"]).lastPathComponent;   // 认出游戏名之前界面上先显示文件名
+        snprintf(G.src_name, sizeof G.src_name, "%s", (srcs.count > 1 ? [NSString stringWithFormat:S2AL(@"onphonePack.src.many"), first, (int)srcs.count] : first).UTF8String);
         [NSFileManager.defaultManager createDirectoryAtPath:@(work) withIntermediateDirectories:YES attributes:nil error:nil];
         open_log(work, 1);
         int r = launch_locked(work, keys, cb, ctx);

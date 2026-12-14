@@ -493,7 +493,7 @@ def shader_build_summary(w, out):
         st = None
     if st is None:
         why = "没出直连库（本款没有 NVN 配置档：Vulkan / OpenGL 款或配置推导不支持）" if not nfiles else "出库统计 stats.json 读不出"
-        return {"verdict": {"items": [["基础管线进装完后台编清单", 0, 0], ["输出文件", nfiles]], "flags": ["没到 dsx"], "zero_why": why}}
+        return {"degrade": why, "verdict": {"items": [["基础管线进装完后台编清单", 0, 0], ["输出文件", nfiles]], "flags": ["没到 dsx"], "zero_why": why}}
     base = ["基础管线进装完后台编清单", int(st.get("base_ok", 0)), int(st.get("base_n", 0))]
     dsx = "到达 dsx" if st.get("dsx") else "没到 dsx"
     if not base[2] and st.get("cover") and not st.get("seed"):   # 单阶段程序的款：配对表全是覆盖对（不出，base_pipelines.table_pairs）、种子表没有对——清单是 0 合法，结论以出库文件为准

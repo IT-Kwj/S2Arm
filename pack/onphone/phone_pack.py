@@ -3,10 +3,10 @@
 """手机出包正式流水的 Python 段（ios/onphone_pack.m 编排；探针入口 phone_main.py 的正式版）。
   phone_pack.py --log <日志> --nxu-lib <库> --rw-lib <库>
 宿主用嵌入的 CPython 以 Py_BytesMain 在一个 16 MB 栈的线程里跑它：自检（同 phone_main）→ 禁起子进程 → 加载两个原生库 → 循环：
-  s2a_onphone_pack_py_wait() 取一个段请求（JSON：stage / job / src / keys / progress / shell / engine）→ 跑这一段 → s2a_onphone_pack_py_done(退出码, 结果 JSON)。
+  s2a_onphone_pack_py_wait() 取一个段请求（JSON：stage / job / srcs / keys / progress / shell / engine）→ 跑这一段 → s2a_onphone_pack_py_done(退出码, 结果 JSON)。
   退出码 0 成功 / 1 失败（结果里 why = 真实原因）/ 2 取消。解释器一个进程只起一次，所以常驻不退。
 段（各段都从段开头重做、可重入：App 被杀后从没完成的段重跑）：
-  identify 认游戏   nx_unpack --inspect（原件只有玩家选的那一个）→ pack/source_pick.py；结果 gid / name / version 交回宿主，并写 <job>/ctx.json 给后面的段
+  identify 认游戏   nx_unpack --inspect（玩家选的每个文件各一次）→ pack/source_pick.py；结果 gid / name / version 交回宿主，并写 <job>/ctx.json 给后面的段
   saveid   存档身份 pack/save_identity.py --inspect
   unpack   解包     nx_unpack 完整解包 → out/extract（库按 S2A_PROGRESS 报「解包·资源镜像（MB）」，宿主读进度文件推进度条）
   rewrite  改写     播种（重新克隆产物根，所以可重入）→ driver.rewrite（逐款表 / 宽屏扫描 / 各模块改写…）→ driver.caps（能力清单）
@@ -166,6 +166,19 @@ def multi_program_flags(x):
     return [f"【黄】这款是 {m[1]} 支程序的合集，手机上只出第 1 支，另外几支进不去：要全部请用电脑出包"] if m and int(m[1]) > 1 else []
 
 
+def pick_why(files):
+    """source_pick.py 判不出时给玩家的话（它的原话说的是电脑端的文件夹与命令行参数，原文留在本单日志）：点名哪个文件是什么"""
+    kind = {"base": "本体", "update": "更新", "dlc": "DLC"}
+    each = "；".join(f"{n}：" + ("、".join(sorted({f"{x.get('name') or x['baseId']} 的{kind.get(x['type'], x['type'])}" for x in pk})) or "里面没有游戏") for n, pk in files)
+    bases = {x["baseId"]: x for _, pk in files for x in pk if x["type"] == "base"}
+    if not bases:
+        return f"选的文件里没有游戏本体，要把本体一起选上。{each}"
+    if len(bases) > 1:
+        return f"一次只能出一款，选的文件里有 {len(bases)} 款游戏的本体，重新只选要出的那款。{each}"
+    b = next(iter(bases.values()))
+    return f"{b.get('name') or b['baseId']} 是 32 位程序，S2Arm 只支持 64 位的" if b.get("guestIsa") not in (None, "aarch64") else f"认不出这款游戏，原因见出包日志。{each}"
+
+
 def _v(items, zero_why="", flags=()):
     """段结论（宿主 s2a_opp_verdict 出结论行，格式见 ios/onphone_verdict.h）：items[0] 是主要产物 [名, 数(, 总数)]"""
     return {"items": [list(i) for i in items], "flags": list(flags), "zero_why": zero_why}
@@ -207,24 +220,26 @@ class Stages:
         (out / "logs").mkdir(parents=True, exist_ok=True)
         shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir()
-        src = req["src"]
-        self.sub("读内容清单", 0.0, 0.8)
-        rc = nat.nx_unpack([req["keys"], "--inspect", src], tmp / "i1.json", tmp / "i1.err")
-        if rc:
-            raise D.Red(f"读不出原件的内容清单：{D.tail(tmp / 'i1.err')}")
-        (tmp / "idx").write_text(f"1\t{src}\n", encoding="utf-8")
+        srcs = req["srcs"]
+        for i, src in enumerate(srcs, 1):
+            self.sub("读内容清单", 0.8 * (i - 1) / len(srcs), 0.8 * i / len(srcs))
+            rc = nat.nx_unpack([req["keys"], "--inspect", src], tmp / f"i{i}.json", tmp / f"i{i}.err")
+            if rc:
+                raise D.Red(f"读不出 {Path(src).name} 的内容清单：{D.tail(tmp / f'i{i}.err')}")
+        (tmp / "idx").write_text("".join(f"{i}\t{src}\n" for i, src in enumerate(srcs, 1)), encoding="utf-8")
         self.sub("选包", 0.8, 1.0)
         rc, o = D.py("pack/source_pick.py", tmp, env={"S2A_WANT_TID": ""})
         if rc:
-            raise D.Red("认游戏失败（pack/source_pick.py）")
+            raise D.Red(pick_why([(Path(src).name, json.loads((tmp / f"i{i}.json").read_text(encoding="utf-8"))["packages"]) for i, src in enumerate(srcs, 1)]))
         lines = o.splitlines()
         tid, gname, gver, note, sel = lines[0], lines[1], lines[2], lines[3], lines[4:]
         g = next((l.split("\t")[1] for l in (R / "pack/oneclick/titles.tsv").read_text(encoding="utf-8").splitlines()
                   if "\t" in l and l.split("\t")[0] == tid), "t" + tid.lower())
-        D.say(f"  认出：{gname}（{gver}，{tid}，款 {g}）；{note}；用 {len(sel)} 个包")
-        ctx = dict(tid=tid, name=gname, version=gver, g=g, sel=sel)
+        unused = [Path(s).name for s in srcs if s not in sel]
+        D.say(f"  认出：{gname}（{gver}，{tid}，款 {g}）；{note}；选了 {len(srcs)} 个文件、用 {len(sel)} 个" + (f"；不是这款的：{'、'.join(unused)}" if unused else ""))
+        ctx = dict(tid=tid, name=gname, version=gver, g=g, sel=[srcs.index(s) for s in sel])   # 存第几个、不存路径：续跑时同一个文件的路径可能变了
         (j / "ctx.json").write_text(json.dumps(ctx, ensure_ascii=False), encoding="utf-8")
-        return dict(gid=tid.upper(), name=gname, version=gver, verdict=_v([("选中的包", len(sel))], "pack/source_pick.py 没选出包"))
+        return dict(gid=tid.upper(), name=gname, version=gver, unused=unused, verdict=_v([("选中的包", len(sel))], "pack/source_pick.py 没选出包"))
 
     def saveid(self, req):
         j, out, tmp = self._paths(req)
@@ -242,7 +257,7 @@ class Stages:
         x = out / "extract"
         shutil.rmtree(x.with_suffix(".tmp"), ignore_errors=True)
         self.sub("解包", 0.0, 1.0)   # 段内进度由 nx_unpack 写进度文件（解包·资源镜像（MB））
-        rc = self.nat.nx_unpack([req["keys"], x.with_suffix(".tmp"), "--aoc-index", f"--title-id={c['tid']}", *c["sel"]], out / "logs/unpack.log")
+        rc = self.nat.nx_unpack([req["keys"], x.with_suffix(".tmp"), "--aoc-index", f"--title-id={c['tid']}", *(req["srcs"][i] for i in c["sel"])], out / "logs/unpack.log")
         if rc:
             raise D.Red(f"解包失败：{D.tail(out / 'logs/unpack.log')}")
         self.chk()
@@ -319,7 +334,7 @@ class Stages:
         j, out, _ = self._paths(req)
         self.sub("推导临时档", 0.0, 1.0)
         sel = self.D.direct_profile(out / "root")
-        return {"verdict": _v([("配置档", 1 if sel else 0)], "没有可用的 NVN 直连配置档（Vulkan / OpenGL 款或配置推导不支持本款，原因见上面一行）：着色器抽取 / 出库跳过")}
+        return {"no_shaders": not sel, "verdict": _v([("配置档", 1 if sel else 0)], "没有可用的 NVN 直连配置档（Vulkan / OpenGL 款或配置推导不支持本款，原因见上面一行）：着色器抽取 / 出库跳过")}
 
     def shaderextract(self, req):
         """着色器抽取（driver.shader_extract）：<产物根>/extract；段内进度与检查点经原生库回调"""
@@ -332,7 +347,7 @@ class Stages:
         gap = out / "root" / "extract" / "direct_gap.txt"
         gw = gap.read_text(encoding="utf-8", errors="replace").strip().splitlines()[0] if gap.is_file() and gap.stat().st_size else ""
         why = gw or ("本款没有 NVN 配置档可用，不抽" if rc is None else "抽取退 0 但 extract 是空的")
-        return {"verdict": _v([("抽取文件", _nfiles(out / "root" / "extract") - (1 if gw else 0))], why, ["抽取缺口"] if gw else [])}
+        return {"no_shaders": bool(gw), "verdict": _v([("抽取文件", _nfiles(out / "root" / "extract") - (1 if gw else 0))], why, ["抽取缺口"] if gw else [])}
 
     def shaderbuild(self, req):
         """着色器出库与预编（driver.shader_build → pack/onphone/shader_build.py）：库容器 + 各表 + 基础管线归档 + 首查预热对，写进产物根 shaders/direct。"""
