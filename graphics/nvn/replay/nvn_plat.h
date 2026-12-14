@@ -61,11 +61,12 @@ int nvn_plat_flag(const char *name, int dflt);
 #define NVK_DYN_UBO_PART_DEFAULT 0
 #endif
 
-// 一笔绘制「和上一笔一样」的段短路（nvk_draw_same，rp_draw_same.inc）的缺省值：鸿蒙、安卓开，其余关。
-//   12-12 安卓随 #3038 跟开：判定在共用回放层、与后端无关，三档逐笔相同 + 回放核整套比对档由 tests/rp_draw_same_test.sh 守；安卓真机见 integ17 的 vivo 局。
+// 一笔绘制「和上一笔一样」的段短路（nvk_draw_same，rp_draw_same.inc）的缺省值：鸿蒙开，其余（含安卓）关。
+//   安卓 12-13 先关（= 0.8.3 的取值）：#3177 报贴图类沿用了旧句柄，修法合入、比对档剩下的不符定因之前不开；debug.s2a.nvk_draw_same=1 仍可打开。
+//   12-12 安卓随 #3038 跟开时的依据：判定在共用回放层、与后端无关，三档逐笔相同 + 回放核整套比对档由 tests/rp_draw_same_test.sh 守；安卓真机见 integ17 的 vivo 局。
 //   12-03：鸿蒙按 1 档编回放核整套（-D__OHOS__）有 14 项红，#293 已修（回放核心四档 0 红）。
 //   真机帧回放 f2c-archA-same1 / same2（f6600 走动重场景 2886 笔）：比对档没有新增红、开与比对出图逐遍相同；主回放循环开 28.05 / 28.04 对关 28.10 / 28.53 ms（约 1%）。
-#if defined(__OHOS__) || defined(__ANDROID__)
+#if defined(__OHOS__)
 #define NVK_DRAW_SAME_DEFAULT 1
 #else
 #define NVK_DRAW_SAME_DEFAULT 0
