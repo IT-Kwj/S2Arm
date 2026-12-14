@@ -764,7 +764,7 @@ class WindowsRebuildTests(unittest.TestCase):
         self.seen = {}; self.metal = True
         def run(args, log, env, cwd=None, **k):
             root, work, tid = Path(args[-3]), Path(args[-2]), args[-1]
-            self.seen.update(code=args[4], root=root, tid=tid, env=env, cwd=cwd, stale=[p for p in ("shaders/direct", "extract") if (root / p).exists()])
+            self.seen.update(code=args[args.index("-c") + 1], root=root, tid=tid, env=env, cwd=cwd, stale=[p for p in ("shaders/direct", "extract") if (root / p).exists()])
             out = work / "direct"
             if self.metal:
                 (out / "b-new").mkdir(parents=True); (out / "b-new/lib.idx").write_bytes(b"L"); (out / "keys.tsv").write_text("k\n")
@@ -805,6 +805,51 @@ class WindowsRebuildTests(unittest.TestCase):
         self.assertIsNotNone(self.rebuild())
         kept = Path(self.c.logs) / "t" / "win-direct" / "direct_lib.log"
         self.assertIn("Unreal 着色器存档抽不出", kept.read_text(encoding="utf-8"))
+
+    def test_stalled_step_is_retried_once(self):
+        """#3170：重编卡住（看门狗停掉、日志里有它那句）→ 自动再试一次就成；两次都卡 → 上抛；不是卡住的失败 → 不重试。
+        第二次开跑前上一次的半截（工作目录、旧抽取）要清掉，第一次的日志另留一份"""
+        run0, red = self.c.run, "【红】无进展看门狗：direct_lib.py 600 秒没有任何进展\n"
+        for stalls, line, want in ((1, red, 2), (2, red, 2), (1, "🔴 出库失败 rc=1\n", 1)):
+            with self.subTest(stalls=stalls, line=line):
+                calls, said = [], []
+                def run(args, log, env, cwd=None, **k):
+                    root, work = Path(args[-3]), Path(args[-2])
+                    calls.append((str(args[3]).endswith("nostall.py"), (work / "half").exists(), (root / "extract").exists()))
+                    if len(calls) <= stalls:
+                        (work / "half").write_text("x"); (root / "extract").mkdir()
+                        (work / "direct_lib.log").write_text(line, encoding="utf-8")
+                        raise sgrade_bf.Failure("更新失败（退出码 1）")
+                    run0(args, log, env, cwd=cwd, **k)
+                self.c.run, self.c.emit = run, lambda *a, **k: said.append(a)
+                if stalls == 1 and want == 2:
+                    self.assertEqual(sgrade_bf.lib_dir(self.rebuild()).name, "b-new")
+                    self.assertIn("无进展看门狗", (Path(self.c.logs) / "t/sgbf_stalled_direct_lib.log").read_text(encoding="utf-8"))
+                else:
+                    with self.assertRaises(sgrade_bf.Failure):
+                        self.rebuild()
+                self.assertEqual(calls, [(True, False, False)] * want, "每次都套看门狗、都从干净目录开始")
+                self.assertEqual(len(said), want - 1)
+
+    def test_stalled_profile_step_is_retried_and_named(self):
+        """重编前读配置档那几步原先没有任何时限：卡住 → 停掉再试一次，还卡就报是哪个脚本。用真的看门狗跑真进程"""
+        eng = Path(self.tmp.name) / "eng"; (eng / "tools").mkdir(parents=True); (eng / "graphics/nvn/tools").mkdir(parents=True)
+        (eng / "tools/nostall.py").write_bytes((Path(sgrade_bf.__file__).resolve().parents[2] / "tools/nostall.py").read_bytes())
+        mark = Path(self.tmp.name) / "ran"
+        for hang, ok in ((1, True), (9, False)):
+            with self.subTest(hang=hang):
+                mark.write_text("")
+                (eng / "graphics/nvn/tools/gfx_api.py").write_text(
+                    f"import time, pathlib\np = pathlib.Path({str(mark)!r})\np.write_text(p.read_text() + 'x')\n"
+                    f"if len(p.read_text()) <= {hang}: time.sleep(600)\nprint('gl\\tx')\n", encoding="utf-8")
+                said = []; self.c.emit = lambda *a, **k: said.append(a); self.c.env = lambda: dict(os.environ, S2A_NOSTALL_POLL="0.5")
+                with patch.object(sgrade_bf, "STALL_S", 3):
+                    if ok:
+                        sgrade_bf._win_profile(self.c, self.root)
+                    else:
+                        with self.assertRaisesRegex(sgrade_bf.Failure, "gfx_api.py 退出 124"):
+                            sgrade_bf._win_profile(self.c, self.root)
+                self.assertEqual((len(mark.read_text()), len(said)), (2, 1), "一共跑两次、说一次")
 
     def test_failure_keeps_direct_lib_log(self):
         # D-Z2VA：直连库那一步失败时，它的日志 direct_lib.log 写在临时工作目录里（oneclick_win.Run.sh），随临时目录删掉、诊断包里没有，定不了崩因。

@@ -101,12 +101,36 @@ def rebuild(c, gid, src_root, plat, work):
     return new
 
 
+STALL_S = 900   # 「更新这款」重编这条路的无进展上限（秒）：比里面各步自己的 600 秒长，里面的先判、说得更细
+
+
+def _watched(c, limit, watch, cmd):
+    """命令外面套无进展看门狗（tools/nostall.py）：CPU、磁盘读写、输出都不动满 limit 秒就停掉整棵进程树、退 124，日志里写明停的时候还有哪些进程"""
+    return [sys.executable, "-X", "utf8", str(Path(c.engine) / "tools/nostall.py"), *(x for w in watch for x in ("--watch", str(w))), str(limit), "--", *map(str, cmd)]
+
+
+def _stalled(paths):
+    """这几份日志里看门狗写的那句（【红】无进展看门狗：…）；没有 → None"""
+    for p in paths:
+        try:
+            got = [ln.strip() for ln in Path(p).read_text(encoding="utf-8", errors="replace").splitlines() if "【红】无进展看门狗：" in ln]
+        except OSError:
+            continue
+        if got:
+            return got[-1]
+    return None
+
+
 def _win_profile(c, root):
     """Windows 重出前的配置档，同 pack/stage_direct_profile.sh（Mac 每次重出也重跑这一段）：Vulkan / OpenGL 款不用 NVN 配置档；
     零配置推导的款写进产物根 direct-profile/<键>/ 与 direct_profile.json（direct() 按它取 DM_GAMES_DIR），手写档的款不写；最后 --selected 核一遍"""
     eng, root = Path(c.engine), Path(root)
     def py(*args):
-        r = subprocess.run([sys.executable, "-X", "utf8", *map(str, args)], cwd=eng, env=c.env(), capture_output=True, text=True, encoding="utf-8", errors="replace")
+        for left in (1, 0):   # 卡住（退 124）：停掉、再试一次，第二次还卡就报是哪一步
+            r = subprocess.run(_watched(c, STALL_S, (), [sys.executable, "-X", "utf8", *map(str, args)]), cwd=eng, env=c.env(), capture_output=True, text=True, encoding="utf-8", errors="replace")
+            if r.returncode != 124 or not left:
+                break
+            c.emit("message", f"读着色器配置档（{Path(str(args[0])).name}）卡住了，已停掉，自动再试一次")  # 非玩家句
         if r.returncode:
             raise Failure(f"着色器配置档没准备好（{Path(str(args[0])).name} 退出 {r.returncode}）：" + ((r.stderr or r.stdout).strip().splitlines() or ["无输出"])[-1][:200])  # 非玩家句
         return r.stdout
@@ -171,17 +195,31 @@ def _rebuild_win(c, gid, src_root, work):
     没变的着色器多数命中）。→ 新的 shaders/direct 目录；这台电脑没装 Metal 开发工具 → None（同 Windows 出包：不带着色器库）"""
     import library
     root, work = Path(src_root), Path(work) / "win"
-    for stale_out in ("shaders/direct", "extract"):   # 旧库 / 旧抽取不带进来：按本引擎重抽重翻
-        p = root / stale_out
-        layout.remove_tree(p) if p.is_dir() else p.unlink(missing_ok=True)
+    def clean():
+        for p in (root / "shaders/direct", root / "extract", work):   # 旧库 / 旧抽取不带进来：按本引擎重抽重翻；work：上一次卡住留下的半截
+            layout.remove_tree(p) if p.is_dir() else p.unlink(missing_ok=True)
+        make_dirs(work)
+    clean()
     _win_profile(c, root)
-    make_dirs(work)
     env = c.env()
     env.update(S2A_PACK_PLAT="ios", S2A_TARGET="ios", S2A_PY=sys.executable, S2A_DIRECT_CACHE=str(library.direct_cache_dir(c, gid)))
     logs = Path(c.logs) / c.task; make_dirs(logs)
+    cmd = _watched(c, STALL_S, (work, work / "direct_lib.log", root), [sys.executable, "-X", "utf8", "-c", WIN_DIRECT, root, work, gid.upper()])
+    def go(log):
+        c.run(cmd, logs / log, env, cwd=c.engine, on_line=__import__("milestones").ShaderNotes(c))
     try:
-        c.run([sys.executable, "-X", "utf8", "-c", WIN_DIRECT, str(root), str(work), gid.upper()], logs / "sgbf_win_direct.log", env, cwd=c.engine,
-              on_line=__import__("milestones").ShaderNotes(c))
+        try:
+            go("sgbf_win_direct.log")
+        except Failure:
+            # 12-14 #3170：一位玩家「更新这款」卡了近 2 小时，自己重启几次才好。卡住的停掉后自动再来一次（编好的在直连缓存里，不从头编）；别的失败照旧上抛
+            why = _stalled((work / "direct_lib.log", logs / "sgbf_win_direct.log"))
+            if not why:
+                raise
+            for p in sorted(work.glob("*.log")):   # 第一次停在哪的日志另留一份，不被第二次盖掉
+                shutil.copyfile(p, logs / f"sgbf_stalled_{p.name}")
+            c.emit("message", f"{gid}：重编着色器卡住了，已停掉，自动再试一次。{why}")  # 非玩家句
+            clean()
+            go("sgbf_win_direct_retry.log")
     finally:
         # D-Z2VA：直连库那一步的日志（direct_lib.log 等，oneclick_win.Run.sh 写在工作目录下）随临时目录删掉、诊断包里没有，定不了崩因：拷进本任务日志目录。
         #   #502 D-5TDG：成功路径也拷——重编出空库、沿用旧库时，空库原因（抽取日志末行「直连库失败：…」）只在这些日志里，原先诊断包看不到
