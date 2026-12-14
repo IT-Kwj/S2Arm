@@ -29,6 +29,11 @@
 #                手动触发只告警、组装时省掉 --tzdata（产物缺 Tzdata/output，出包阶段会报缺，只供验证启动器本体）。
 #   appimagetool AppImage/appimagetool continuous；用 APPIMAGE_EXTRACT_AND_RUN 解包运行，避免 runner 没有 libfuse2。
 #   type2-runtime AppImage/type2-runtime continuous（sha256 钉死）：静态 FUSE，Ubuntu 24.04 起不用另装 libfuse2。
+#   payload.pkg  Release 资产 payload.pkg（安卓出包环境包）里的 tool/s2a/Binaries/Android/engine/identity.json：
+#                安卓包的直连描述符要绑「通用安卓 App」的编译器身份，这份身份就来自同版安卓 App 的那次构建
+#                （payload.pkg 由 build_payload.sh 用同一份 engine_template 输出组装），直接读出即可，不需要另建任何东西。
+#                取到才把 android/ 收进引擎、AppImage 才能出安卓包；手动运行没给 shell_release 只告警（本次不带安卓出包），
+#                发版构建（tag / 给了 release_commit）取不到直接红，不悄悄少能力。
 #
 # 触发：只有手动（workflow_dispatch）。不挂 main 每次 push（整套要跑 AlmaLinux 容器和 Darling，分钟数贵）。
 #   发版：发布前由发版流程在 main 上触发，release_commit = 草稿记的发版提交、shell_release = 草稿的版本号、upload_release = true：
@@ -154,6 +159,35 @@ jobs:
           docker version --format '{{.Server.Version}}'
           # 钉版下载与工具链缓存根（build_portable.sh / appimagetool / proot 共用；「恢复构建下载缓存」步存取）
           echo "S2A_BUILD_CACHE=$RUNNER_TEMP/s2a-build-cache" >> "$GITHUB_ENV"
+
+      - name: 取同版通用安卓 App 编译器身份（AppImage 出安卓包用）
+        # 安卓包的直连描述符要绑「通用安卓 App」的编译器身份（<引擎>/Binaries/Android/engine/identity.json）。
+        # 同版发版附件 payload.pkg（安卓出包环境包）里就带着它（tool/s2a/Binaries/Android/engine/identity.json），
+        #   它由同一次安卓 App 构建产出，直接解出这个 JSON 即可，不需要 Windows 包、也不需要现编编译器。
+        # 取到才设 S2A_ANDROID_ENGINE_DIR：bundle_engine.inputs() 据此把 android/ 收进引擎快照，
+        #   bundle_ios.py 再把 identity.json 放进引擎。
+        # 没取到：手动验证（没给 shell_release，取到的是别的版本、身份对不上）只告警，本次 AppImage 照旧出苹果包、不带安卓；
+        #   发版构建（tag / 给了 release_commit）直接红——发版页承诺的能力不能悄悄少。
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euxo pipefail
+          ENGINE=build/linux/android-engine
+          rm -rf "$ENGINE"; mkdir -p "$ENGINE"
+          if [ "${S2A_SHELL_RELEASE:-latest}" = latest ]; then
+            if [ "$GITHUB_REF_TYPE" = tag ] || [ -n "${S2A_RELEASE_COMMIT:-}" ]; then
+              echo "::error::发版构建要给 shell_release（本版 Release / 草稿）：AppImage 的安卓出包要同版 payload.pkg 里的编译器身份"; exit 1
+            fi
+            echo "::warning::没给 shell_release（手动验证）：取不到同版 payload.pkg，本次 AppImage 不带安卓出包"
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/payload"
+          gh release download "$S2A_SHELL_RELEASE" --repo "$GITHUB_REPOSITORY" --pattern payload.pkg --dir "$RUNNER_TEMP/payload"
+          tar -xzOf "$RUNNER_TEMP/payload/payload.pkg" tool/s2a/Binaries/Android/engine/identity.json > "$ENGINE/identity.json"
+          python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$ENGINE/identity.json"
+          rm -rf "$RUNNER_TEMP/payload"
+          echo "S2A_ANDROID_ENGINE_DIR=$PWD/$ENGINE" >> "$GITHUB_ENV"
+          echo "安卓编译器身份：$(sha256sum "$ENGINE/identity.json")"
 
       - name: 取 iOS 预编壳（CI 无法现出；缺就停在这里并说明怎么补）
         # 来源优先级：仓库变量 S2A_SHELL_URL（直链 tar.zst/tar.gz）→ Release 资产（手动输入 → tag 运行用本 tag → 仓库变量 S2A_SHELL_RELEASE → latest）。
@@ -457,6 +491,7 @@ jobs:
       - name: 组装 AppDir 并打 AppImage
         # 随包 plumesign 是 build_portable 在同一容器里从钉住的源码现编的，bundle_ios 只记它的 SHA-256、不按摘要拦。
         # --tools 带的是 ipsw / 7z（解开 Apple Metal Toolchain 用）；Apple 工具链本身不随包，设置里一键现下。
+        # 上面取到安卓编译器身份时 S2A_ANDROID_ENGINE_DIR 已在环境里：本步把 android/ 收进引擎，出的 AppImage 也出安卓包。
         run: |
           set -euxo pipefail
           VERSION=$(git tag --list 'v*' --sort=-v:refname | head -1 | sed 's/^v//')
@@ -507,6 +542,7 @@ jobs:
           shell = json.loads(Path("build/linux/Shell/manifest.json").read_text(encoding="utf-8"))
           runtime = json.loads(Path("build/linux/runtime/Runtime/versions.json").read_text(encoding="utf-8"))
           tz = Path("build/linux/tzdata/output/version.txt")
+          android = Path("build/linux/android-engine/identity.json")
           doc = {
               "schema": 1,
               "product": "S2Arm Linux x86_64 AppImage",
@@ -517,6 +553,7 @@ jobs:
               "glibcFloor": portable.get("glibcFloor"),
               "shellId": shell.get("details", {}).get("shellId"),
               "tzdata": tz.read_text(encoding="utf-8").strip() if tz.is_file() else None,
+              "androidEngine": hashlib.sha256(android.read_bytes()).hexdigest() if android.is_file() else None,
               "runtime": runtime,
           }
           Path("build/linux/linux-appimage-manifest.json").write_text(
@@ -546,6 +583,11 @@ jobs:
             echo "- commit: \`$(git rev-parse HEAD)\`"
             echo "- shell: \`$(python3 -c 'import json;print(json.load(open("build/linux/Shell/manifest.json"))["details"]["shellId"])' 2>/dev/null || echo 未取到)\`"
             echo "- glibc 门槛: \`$(python3 -c 'import json;print(json.load(open("build/linux/portable/manifest.json")).get("glibcFloor"))' 2>/dev/null || echo 未知)\`"
+            if [ -f build/linux/android-engine/identity.json ]; then
+              echo "- 安卓出包: 带（identity \`$(sha256sum build/linux/android-engine/identity.json | cut -d' ' -f1)\`）"
+            else
+              echo "- 安卓出包: 不带（没取到同版 Windows 包里的编译器身份）"
+            fi
             if [ -f "$S2A_APPIMAGE" ]; then
               echo "- AppImage: \`$(du -h "$S2A_APPIMAGE" | cut -f1)\`"
               echo "- sha256: \`$(cut -d' ' -f1 "$S2A_APPIMAGE.sha256")\`"
@@ -592,21 +634,21 @@ jobs:
         run: |
           set -euxo pipefail
           sudo apt-get update -q
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends ca-certificates curl zstd tar xz-utils git unzip python3 python3-venv
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends ca-certificates curl zstd tar xz-utils git python3 python3-venv
           docker version --format '{{.Server.Version}}'
           echo "S2A_BUILD_CACHE=$RUNNER_TEMP/s2a-build-cache" >> "$GITHUB_ENV"
 
-      - name: 通用安卓 App 编译器身份（取自同版 Windows 包，与本版 S2Arm-Android.apk 同一次构建）
+      - name: 通用安卓 App 编译器身份（取自同版 payload.pkg，与本版 S2Arm-Android.apk 同一次构建）
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euxo pipefail
           [ "$S2A_SHELL_RELEASE" != latest ] || { echo "::error::要给 shell_release（本版 Release / 草稿）：身份必须与本版安卓 App 同一次构建"; exit 1; }
-          gh release download "$S2A_SHELL_RELEASE" --repo "$GITHUB_REPOSITORY" --pattern S2Arm-windows-x64.zip --dir "$RUNNER_TEMP/win"
+          gh release download "$S2A_SHELL_RELEASE" --repo "$GITHUB_REPOSITORY" --pattern payload.pkg --dir "$RUNNER_TEMP/payload"
           mkdir -p "$RUNNER_TEMP/android-engine"
-          unzip -p "$RUNNER_TEMP/win/S2Arm-windows-x64.zip" S2Arm/Engine/Binaries/Android/engine/identity.json > "$RUNNER_TEMP/android-engine/identity.json"
+          tar -xzOf "$RUNNER_TEMP/payload/payload.pkg" tool/s2a/Binaries/Android/engine/identity.json > "$RUNNER_TEMP/android-engine/identity.json"
           python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$RUNNER_TEMP/android-engine/identity.json"
-          rm -rf "$RUNNER_TEMP/win"
+          rm -rf "$RUNNER_TEMP/payload"
 
       - name: 恢复字体下载缓存（按生成器与钉版依赖哈希）
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0

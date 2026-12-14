@@ -8,7 +8,7 @@ Creates ``<目标>/Binaries/Prepare/`` with the same relative names that
 ``pack/orch/oneclick_win.py`` looks up for Windows (without ``.exe``):
 
   nx_unpack/nx_unpack, gamedec/gamedec, romfs/romfs_index,
-  dsh_batch/dsh_batch, dsx/libdsx.so, spvc/..., rewriter/s2a-rewrite
+  dsh_batch/dsh_batch, dsh_vklib/dsh_vklib, dsx/libdsx.so, spvc/..., rewriter/s2a-rewrite
 
 The build needs .NET 10 SDK, clang/clang++, cmake/ninja (rewriter), and make.
 It is a packaging-machine step; players only receive the result.
@@ -29,7 +29,9 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "translator"))
 sys.path.insert(0, str(ROOT / "pack/orch"))
 sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(ROOT / "launchers/windows"))
 import pool_workers
+import bundle_prepare_win as win   # noqa: E402  dsh_vklib 的 .src_digest / .vkfpv 与 Windows 同一份写法
 
 
 def say(message: str) -> None:
@@ -154,6 +156,13 @@ def bundle(target: Path) -> None:
     built = ROOT / "build/dsx/linux/libdsx.so"
     run(["make", "-s", "-j", str(pool_workers.env_jobs("J", "S2A_JOBS")), "-C", str(ROOT / "graphics/dsx"), f"ROOT={ROOT}", str(built)], logs / "dsx.log")
     shutil.copy2(built, dsx)
+
+    say("[Prepare] dsh_vklib")
+    # 安卓包同一份 AppImage 也要出（0.8.3 前是单独的 Linux 安卓目录包）：安卓直连库由 Vulkan 库工具出，缺它在出包阶段直接红。
+    # 指纹用本容器里编预编件的同一份 SDK 求值（dotnet msbuild -t:VkFpPrint，不产生产物），不另引导安卓构建的钉版 SDK。
+    publish("graphics/tools/direct/vklib/S2A.DshVkLib.csproj", stage / "dsh_vklib", logs / "dsh_vklib.log")
+    copy_exe(stage / "dsh_vklib", tools / "dsh_vklib", "dsh_vklib")
+    win.vklib_stamp(tools / "dsh_vklib", tools / "dsh_vklib/dsh_vklib", dmsh_chain.xlate_fp(), dotnet_exe=dotnet())
 
     say("[Prepare] spvc")
     import spvc_inproc
