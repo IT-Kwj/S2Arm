@@ -465,7 +465,7 @@ raise SystemExit(main.main())
 
     def test_pack_space_shortfall_warns_and_preserves_old_runtime(self):
         # 11-14 不许堵门：预估不够只记一条 disk_full 警告、不拦；现有运行版本不动
-        game = dict(packages=[])
+        game = dict(id="0100000000010000", packages=[])
         old = self.c.library / "games/working/keep"; old.parent.mkdir(parents=True); old.write_text("working")
         with patch("shutil.disk_usage") as usage:
             usage.return_value.free = 1

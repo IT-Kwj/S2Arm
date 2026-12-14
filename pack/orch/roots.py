@@ -407,7 +407,47 @@ def seal(path, readonly=True):
                 p.chmod(after)
 
 
-def remove_owned(path):
+SWEEP_WAIT = (0.2, 0.4, 0.6, 0.8)   # 打扫旧东西：删不掉下次再清，不多等
+REMOVE_WAIT = SWEEP_WAIT + ((1.0, 2.0, 3.0, 4.0, 5.0) if os.name == 'nt' else ())   # 删不掉时逐次等几秒再试；Windows 上杀毒 / 索引占着刚写的文件，2 秒常不够（D-DPHP）
+
+
+def _holders(files):
+    """Windows：哪些进程开着这些文件 → ['名（进程号）']；查不了 → []（只是附注，不许盖住原错误）。用系统的重启管理器，同 launchers/windows/installer/dir_holders.ps1"""
+    class Info(C.Structure):
+        _fields_ = [('pid', W.DWORD), ('start', W.FILETIME), ('app', W.WCHAR * 256), ('service', W.WCHAR * 64),
+                    ('kind', C.c_int), ('status', W.ULONG), ('session', W.DWORD), ('restartable', W.BOOL)]
+    if os.name != 'nt' or not files:
+        return []
+    try:
+        rm, h = C.WinDLL('rstrtmgr.dll'), W.DWORD()
+        if rm.RmStartSession(C.byref(h), 0, C.create_unicode_buffer(33)):
+            return []
+        try:
+            if rm.RmRegisterResources(h, len(files), (W.LPCWSTR * len(files))(*map(str, files)), 0, None, 0, None):
+                return []
+            need, n, why = W.UINT(), W.UINT(16), W.DWORD()
+            got = (Info * 16)()
+            if rm.RmGetList(h, C.byref(need), C.byref(n), got, C.byref(why)):
+                return []
+            return [f'{got[i].app}（{got[i].pid}）' for i in range(n.value)]
+        finally:
+            rm.RmEndSession(h)
+    except (OSError, AttributeError, ValueError):
+        return []
+
+
+def _blocked_note(error, path, waits):
+    """删不掉的错误上记下还剩什么、谁占着：只有「目录不是空的」一句时，分不清是有程序在写，还是删掉的文件还被占着没落地"""
+    try:
+        left = [Path(path)] if not Path(path).is_dir() else list(Path(path).iterdir())
+    except OSError:
+        left = []
+    who = _holders([p for p in left if p.is_file()][:20])
+    error.add_note(f'（删不掉 {Path(path).name}：等了 {sum(waits):.0f} 秒；还剩 {"、".join(p.name for p in left[:5]) or "列不出东西（已删的文件还被别的程序开着）"}；'
+                   f'占用者 {"、".join(who) or "没查到"}）')
+
+
+def remove_owned(path, waits=REMOVE_WAIT):
     """Caller passes an exact owned path; unlink reparse objects without walking."""
     path = Path(path)
     try:
@@ -421,24 +461,34 @@ def remove_owned(path):
             _win_acl(path, False)
         else:
             path.chmod(stat.S_IMODE(path.stat().st_mode) | 0o700)
-        for attempt in range(5):   # 删的同时目录里又被写进文件（外置盘访达 .DS_Store / ._ 等，#369）：重列再删
+        for wait in (*waits, None):   # 删的同时目录里又被写进文件（外置盘访达 .DS_Store / ._ 等，#369）：重列再删
             for p in path.iterdir():
-                remove_owned(p)
+                remove_owned(p, waits)
             try:
                 path.rmdir()
                 break
             except OSError as e:
-                if e.errno != errno.ENOTEMPTY or attempt == 4:
+                if e.errno != errno.ENOTEMPTY and getattr(e, 'winerror', None) != 32:
                     raise
-                time.sleep(0.2 * (attempt + 1))
+                if wait is None:
+                    _blocked_note(e, path, waits)
+                    raise
+                time.sleep(wait)
     elif path.exists():
         if os.name == 'nt':
             # 封存（拒写项，seal）不拒删：先直接删。共用数据树的文件是各版本共用的硬链接，解封会连带解掉别的版本（访问控制项挂在文件本身上）
-            try:
-                path.unlink()
-                return
-            except PermissionError:
-                pass
+            #   别的程序开着、不许删（32）：等它放手；先改名挪开不行，里面有文件开着时 Windows 连目录改名也拒（实测 WinError 5）
+            for wait in (*waits, None):
+                try:
+                    path.unlink()
+                    return
+                except PermissionError as e:
+                    if e.winerror != 32:
+                        break
+                    if wait is None:
+                        _blocked_note(e, path, waits)
+                        raise
+                    time.sleep(wait)
             _win_acl(path, False)
         path.chmod(stat.S_IMODE(path.stat().st_mode) | stat.S_IWUSR)
         path.unlink()
@@ -954,7 +1004,7 @@ def _prune_one(p):
     删不掉（诊断#8735d6 D-GGG5：Windows 杀毒 / 索引开着句柄，删除挂起，remove_owned 重试 2 秒后仍 WinError 145「目录不是空的」）
     只说一句黄、接着删下一份，不把已成功的提交报成出包失败；残留下次 prune 再删（同 stages.Dependencies.close，D-CFH5）"""
     try:
-        remove_owned(p)
+        remove_owned(p, SWEEP_WAIT)
     except OSError as e:
         print(f'【黄】旧版本没删干净（下次出包再清）{p}：{e}', file=sys.stderr)
 

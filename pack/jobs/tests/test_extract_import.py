@@ -92,13 +92,16 @@ class ExtractImportTests(JobCase):
         import build
         with tf.TemporaryDirectory() as d:
             root = Path(d); src = root / "src"; src.mkdir(); (root / "priv").mkdir(); calls = []
-            def run(args, log, env):
+            def run(args, log, env, on_line=None):
                 stage = Path(args[4])
+                on_line("跳过不属于游戏的文件：128796\n")
                 calls.append((Path(args[3]).name, os.path.lexists(stage / "base"), args[args.index("--base") + 1] if "--base" in args else None))
-            c = SimpleNamespace(private=root / "priv", engine=root, run=run)
+            said = []
+            c = SimpleNamespace(private=root / "priv", engine=root, run=run, diagnostic=lambda text, **kw: said.append((text, kw["code"], kw["severity"])))
             with mock.patch.object(build, "source_path", return_value=src), mock.patch.object(build, "reader_program", return_value="r"):
                 build.extract_folder(c, dict(name="G"), [dict(format="loose")], root / "x", {}, root)
             self.assertEqual(calls, [("ns2_dump.py", False, str(src))])
+            self.assertEqual(said, [("跳过了 128796 个不属于游戏的文件", "foreign_files", "warning")])   # #3186：出包结果说一句，不拦
 
     def test_edited_romfs_is_repacked(self):
         # #3186：文件夹形式的游戏改了 romfs 再出包，登记的身份只哈希程序文件、不变，原先判「已验证并复用解包产物」，包里还是旧内容。期望手写
