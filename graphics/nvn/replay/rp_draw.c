@@ -3667,11 +3667,22 @@ afbc_draw_rebind:;
         }
     }
     { struct rp_view_track t; const int tr = rp_view_track_end(&t);
-      if (stx == 1 && g_sm_mode == 2 && rp_res_thread_uploads() != up0) { uint64_t rp_res_thread_upload_last(int *how); int how = 0; const uint64_t ser = rp_res_thread_upload_last(&how);
-          int st = 1; const uint64_t ls = nvn_dirty_log_serial ? nvn_dirty_log_serial(&st) : 0;
-          uint64_t rp_res_thread_upload_prevser(void);
-          char why[400]; snprintf(why, sizeof why, "完整路径上传了 %llu 次贴图，最近一张序号 %llu、方式 %d（1 整张 / 2 脏行，+4 走日志，+8 加保护没落地）；记下时日志序号 %llu（CPU 内容 %d）/ 现在 %llu（写完 %d）；这张贴图上一次读日志时序号 %llu",
-                   (unsigned long long)(rp_res_thread_uploads() - up0), (unsigned long long)ser, how, (unsigned long long)g_sm.track.lser, g_sm.track.cpu, (unsigned long long)ls, st, (unsigned long long)rp_res_thread_upload_prevser()); same_red(SM_TEX, why); }
+      if (stx == 1 && g_sm_mode == 2 && rp_res_thread_uploads() != up0) {
+          uint64_t rp_res_thread_upload_last(int *how); uint64_t rp_res_thread_upload_prevser(void); void rp_res_thread_upload_late(int *all_proven, uint64_t *min_prev_clean, uint64_t *min_ev);
+          int how = 0, all_proven = 0; const uint64_t ser = rp_res_thread_upload_last(&how);
+          uint64_t min_prev = UINT64_MAX, min_ev = UINT64_MAX;
+          rp_res_thread_upload_late(&all_proven, &min_prev, &min_ev);
+          // 与缓冲段（rp_draw_same.inc same_synced）同口径：全部上传贴图在本次核对前均已在各自 log_span 上于完整发布序号 >= max(track.lser, tex_ls_now) 处证明干净且加保护落地，
+          // 且均由重叠日志命中触发、事件序号严格晚于判定点，才归入 g_sm_late；其余（未证明 / 回退 / 加保护未落地 / 混合）一律报红。
+          if (g_sm.track.cpu && g_sm_tex_ls_settled && all_proven &&
+              min_prev >= g_sm.track.lser && min_prev >= g_sm_tex_ls_now &&
+              min_ev > g_sm.track.lser && min_ev > g_sm_tex_ls_now && min_ev != UINT64_MAX) {
+              g_sm_late[SM_TEX]++;
+          } else {
+              int st = 1; const uint64_t ls = nvn_dirty_log_serial ? nvn_dirty_log_serial(&st) : 0;
+              char why[400]; snprintf(why, sizeof why, "完整路径上传了 %llu 次贴图，最近一张序号 %llu、方式 %d（1 整张 / 2 脏行，+4 走日志，+8 加保护没落地）；记下时日志序号 %llu（CPU 内容 %d）/ 现在 %llu（写完 %d）；这张贴图上一次读日志时序号 %llu",
+                       (unsigned long long)(rp_res_thread_uploads() - up0), (unsigned long long)ser, how, (unsigned long long)g_sm.track.lser, g_sm.track.cpu, (unsigned long long)ls, st, (unsigned long long)rp_res_thread_upload_prevser()); same_red(SM_TEX, why);
+          } }
       if (stx == 1 && g_sm_mode == 2) for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st] && i < RP_PROG_ENT_MAX; i++)
           if (tv_was[st][i] != tv[st][i] || ts_was[st][i] != ts[st][i]) {
               char why[200]; snprintf(why, sizeof why, "阶段 %d 项 %u（来源 %d 寄存器 %d）：视图 %p→%p 采样器 %p→%p", st, i, rp_prog_ent(g_prog, st)[i].src_kind, rp_prog_ent(g_prog, st)[i].src_reg, (void *)tv_was[st][i], (void *)tv[st][i], (void *)ts_was[st][i], (void *)ts[st][i]);
@@ -4069,6 +4080,7 @@ draw_done:
     return;
 
 afbc_draw_retry:
+    g_sm.tex_ok = 0;
     // 先取的采样视图可能还在旧图上。再次解析前交回借用和临时缓冲视图。
     for (int st = 0; st < RP_PROG_STAGES; st++)
         for (uint32_t i = 0; i < g_prog->nent[st]; i++)

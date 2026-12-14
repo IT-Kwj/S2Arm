@@ -101,11 +101,17 @@ static int same_tex_kind(const nvn_gpu_layout_ent *e) {
     switch (e->src_kind) { case NVN_RB_TBUF: case NVN_RB_FBC: case NVN_RB_TEXU: case NVN_RB_TEXP: case NVN_RB_SAMPP: case NVN_RB_IMG: return 1; case NVN_RB_TEX: return e->count > 1; default: return 0; }
 }
 static void sm_tex_ver(uint64_t v[RP_PROG_STAGES][3]) { for (int st = 0; st < RP_PROG_STAGES; st++) { v[st][0] = rp_V.tex[st]; v[st][1] = rp_V.samp[st]; v[st][2] = rp_V.img[st]; } }
+static uint64_t g_sm_tex_ls_now;
+static int g_sm_tex_ls_settled;
 static int same_tex(const struct rp_prog *pg, int logging, int lib_retry) {
     uint64_t v[RP_PROG_STAGES][3] = {{0}}; sm_tex_ver(v);
+    int st_now = 1;
+    uint64_t ls_now = 0;
+    if (g_sm_mode == 2 && g_sm.tex_ok && g_sm.track.cpu && nvn_dirty_log_serial) ls_now = nvn_dirty_log_serial(&st_now);
     const int w = !g_sm_mode || logging || lib_retry || pg->vac || g_layer_iter || __atomic_load_n(&g_cap_on, __ATOMIC_ACQUIRE) ? SMW_ENV : !g_sm.tex_ok ? SMW_FIRST : g_sm.tex_pg != pg ? SMW_PROG : g_sm.tex_all != rp_V.all ? SMW_CMD : memcmp(g_sm.tv, v, sizeof v) ? SMW_INPUT
           : g_sm.tex_base != rp_S.tex_base || g_sm.samp_base != rp_S.samp_base || g_sm.samp_pool_n != rp_S.samp_pool_n ? SMW_INPUT
           : !rp_view_track_reuse(&g_sm.track) ? SMW_STAMP : SMW_SAME;
+    if (w == SMW_SAME) { g_sm_tex_ls_now = ls_now; g_sm_tex_ls_settled = st_now; }
     return sm_note(SM_TEX, w);
 }
 static void same_tex_store(const struct rp_prog *pg, int ok, const struct rp_view_track *t) {
@@ -126,7 +132,7 @@ static void same_report(void) {   // 每 20000 笔一行
     static const char *const nm[SM_N] = {"顶点流", "存储", "常量待写回", "贴图", "动态"}; static const char *const wn[SMW_N] = {"相同", "首次", "换程序", "输入变", "换段", "换提交", "解析代号", "写代号", "映射", "环境", "视图代号", "不可记"};
     char b[900]; size_t o = (size_t)snprintf(b, sizeof b, "短路判定（每类自开局，档 %d，真短路的类 %#x，红 ", g_sm_mode, g_sm_mask);
     for (int s = 0; s < SM_N; s++) o += (size_t)snprintf(b + o, sizeof b - o, "%s%llu", s ? "/" : "", (unsigned long long)g_sm_reds[s]);
-    o += (size_t)snprintf(b + o, sizeof b - o, "，判定后才到的写 %llu/%llu/%llu）：", (unsigned long long)g_sm_late[SM_VB], (unsigned long long)g_sm_late[SM_SB], (unsigned long long)g_sm_late[SM_UB]);
+    o += (size_t)snprintf(b + o, sizeof b - o, "，判定后才到的写 %llu/%llu/%llu/%llu）：", (unsigned long long)g_sm_late[SM_VB], (unsigned long long)g_sm_late[SM_SB], (unsigned long long)g_sm_late[SM_UB], (unsigned long long)g_sm_late[SM_TEX]);
     for (int s = 0; s < SM_N && o < sizeof b - 140; s++) { uint64_t t = 0; for (int w = 0; w < SMW_N; w++) if (w != SMW_NOTTRACKED) t += g_sm_n[s][w];
         o += (size_t)snprintf(b + o, sizeof b - o, "%s%s 相同 %.0f%%", s ? "；" : "", nm[s], t ? 100.0 * (double)g_sm_n[s][SMW_SAME] / (double)t : 0.0);
         for (int w = 1; w < SMW_N && o < sizeof b - 40; w++) if (g_sm_n[s][w] && w != SMW_SAME) o += (size_t)snprintf(b + o, sizeof b - o, " %s%llu", wn[w], (unsigned long long)g_sm_n[s][w]); }
@@ -134,4 +140,5 @@ static void same_report(void) {   // 每 20000 笔一行
 }
 void rp_same_stats(uint64_t *same, uint64_t *reds) { for (int s = 0; s < SM_N; s++) { same[s] = g_sm_n[s][SMW_SAME]; reds[s] = g_sm_reds[s]; } }
 void rp_same_took(uint64_t *took) { for (int s = 0; s < SM_N; s++) took[s] = g_sm_took[s]; }   // 用例读：每类真沿用的笔数   // 用例读
-void rp_same_reset(void) { memset(&g_sm, 0, sizeof g_sm); memset(g_sm_l, 0, sizeof g_sm_l); memset(g_sm_n, 0, sizeof g_sm_n); memset(g_sm_reds, 0, sizeof g_sm_reds); g_sm_mode = -1; g_sm_mask = 31; memset(g_sm_took, 0, sizeof g_sm_took); memset(g_sm_late, 0, sizeof g_sm_late); g_sm_draws = 0; }
+void rp_same_late(uint64_t *late) { for (int s = 0; s < SM_N; s++) late[s] = g_sm_late[s]; }   // 用例读：比对档判定后晚到写计数
+void rp_same_reset(void) { memset(&g_sm, 0, sizeof g_sm); memset(g_sm_l, 0, sizeof g_sm_l); memset(g_sm_n, 0, sizeof g_sm_n); memset(g_sm_reds, 0, sizeof g_sm_reds); g_sm_mode = -1; g_sm_mask = 31; memset(g_sm_took, 0, sizeof g_sm_took); memset(g_sm_late, 0, sizeof g_sm_late); g_sm_draws = 0; g_sm_tex_ls_now = 0; g_sm_tex_ls_settled = 0; }
