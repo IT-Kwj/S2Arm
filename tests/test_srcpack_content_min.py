@@ -75,7 +75,7 @@ class ContentMin(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             os.makedirs(os.path.join(d, 'src'))
             w = srcpack.Writer(d)
-            w.put('K4', b'ZZZZ', b'\x00\x05'); w.put('K4', b'AAAA', b'\x00\x01'); w.flush()
+            w.put('K4', b'ZZZZ', b'\x00\x05'); w.put('K4', b'AAAA', b'\x00\x01'); w.close()
             srcpack.consolidate(d)
             self.assertEqual(read(os.path.join(d, 'src', 'p0.pk'))['K4'], (b'\x00\x01', b'AAAA'))
 
