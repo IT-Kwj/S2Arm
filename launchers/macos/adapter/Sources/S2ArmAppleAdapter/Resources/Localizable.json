@@ -11630,5 +11630,17 @@
  {
   "source": "DLC %s 不带程序，代码补丁没收",
   "en": "DLC %s has no program of its own, so its code patches weren't imported"
+ },
+ {
+  "source": "手机暂时没响应，正在等，恢复后自动接着传",
+  "en": "The phone isn't responding right now. Waiting; the transfer continues by itself when it comes back"
+ },
+ {
+  "source": "手机恢复了，正在接着传",
+  "en": "The phone is responding again. Continuing the transfer"
+ },
+ {
+  "source": "手机上已传的部分不见了，正在重新传",
+  "en": "The part already on the phone is gone. Sending it again"
  }
 ]
