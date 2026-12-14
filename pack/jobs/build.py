@@ -847,11 +847,15 @@ def extract_folder(c, game, packages, extraction, env, logs):
     if fmt == "extract":
         c.run([sys.executable, c.engine / "tools/clonedir.py", source, extraction], logs / "extract.log", env)
         return
+    skipped = []   # 下载站往每个目录塞的快捷方式 / 说明文件：ns2_dump 读取时跳过，这里在出包结果里说一句（#3186）
     with tempfile.TemporaryDirectory(prefix="loose-", dir=c.private) as stage:
         # loose：本体目录直接交 ns2_dump --base，不再链接成 <stage>/base（玩家诊断 #0fd185：安全软件拦重解析点时链接建不了；不拷，零额外空间）
         c.run([sys.executable, "-X", "utf8", c.engine / "pack/ns2_dump.py", stage if fmt == "loose" else source, extraction, "--name", game["name"],
                *(["--base", str(source)] if fmt == "loose" else [])],
-              logs / "ns2_dump.log", dict(env, S2A_NX_UNPACK=str(reader_program(c))))
+              logs / "ns2_dump.log", dict(env, S2A_NX_UNPACK=str(reader_program(c))),
+              on_line=lambda line: skipped.append(line.strip()) if line.strip().startswith("跳过不属于游戏的文件：") else None)  # 非玩家句
+    if skipped:
+        c.diagnostic("跳过了 %s 个不属于游戏的文件" % skipped[-1].rpartition("：")[2], code="foreign_files", severity="warning")
 
 
 def npdm_isa(c, npdm, log, env):
