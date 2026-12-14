@@ -648,6 +648,31 @@ static void test_alias_usage_remember(void) {
           reborn_has_pfv, (unsigned long long)u2, (unsigned long long)u1, n_before, n_after);
 }
 
+// ⑮ 扩池（nvn_be_pool_cover）解除池后那张贴图的写保护之后：内容没变，贴图一个字节都不重传；查过一次后页重新设回只读
+static void test_pool_cover_neighbor_texture(void) {
+    enum { SIDE = 256, OFF = 9 << 20, HEAD = 0x24000 };   // 贴图存储紧跟在一段 0x24000 的「池」后面
+    NVNtextureBuilder b; API(nvnTextureBuilderSetDefaults)(&b); API(nvnTextureBuilderSetDevice)(&b, &device);
+    API(nvnTextureBuilderSetTarget)(&b, NVN_TEXTURE_TARGET_2D); API(nvnTextureBuilderSetSize2D)(&b, SIDE, SIDE);
+    API(nvnTextureBuilderSetLevels)(&b, 1); API(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_RGBA8);
+    size_t sz = API(nvnTextureBuilderGetStorageSize)(&b); memset(memory + OFF, 0x3C, sz); API(nvnTextureBuilderSetStorage)(&b, &pool, OFF);
+    NVNtexture tx = {0}; REQUIRE(API(nvnTextureInitialize)(&tx, &b));
+    API(nvnMemoryPoolFlushMappedRange)(&pool, OFF, (ptrdiff_t)sz);
+    nvn_be_sub_begin(); id<MTLTexture> m0 = tex_mtl((const tex_t *)&tx); uint64_t f = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f, 10000000000ull) && m0);
+    REQUIRE([tex_get(((const tex_t *)&tx)->serial) isKindOfClass:[NvPkg class]]); NvPkg *pk = tex_get(((const tex_t *)&tx)->serial);
+    for (int i = 0; i < 2000 && pk->ph && !ph_usable(pk->ph, pk->nph); i++) usleep(1000);
+    REQUIRE(pk->ph && ph_usable(pk->ph, pk->nph));
+    int armed0 = nvn_dirty_protect_armed(memory + OFF, sz), prot0 = mem_first_prot((uint64_t)(uintptr_t)memory + OFF, sz);
+    void *head = memory + OFF - HEAD; uint64_t same = g_pkg_same, up = nvn_be_upload_bytes();
+    extern void dm_guest_write_prepare(void *, size_t);
+    for (int i = 0; i < 4 && !mem_rw_mapped((uint64_t)(uintptr_t)head, HEAD + sz); i++) dm_guest_write_prepare(head, HEAD + sz);   // nvn_be_pool_cover 的那一步（这段已在大池里，直接调它会先判「已盖到」）
+    int open = mem_rw_mapped((uint64_t)(uintptr_t)head, HEAD + sz);
+    nvn_be_sub_begin(); id<MTLTexture> m1 = tex_mtl((const tex_t *)&tx); f = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f, 10000000000ull));
+    CHECK(armed0 && prot0 == 1 && open, "⑮ 上传后页是只读（权限 %d，期望 1），解除后整段可读写（%d，期望 1）", prot0, open);
+    CHECK(m1 == m0 && nvn_be_upload_bytes() == up && g_pkg_same == same + 1, "⑮ 内容没变：重传 %llu 字节（期望 0），按内容判「没变」%llu 次（期望 1）", (unsigned long long)(nvn_be_upload_bytes() - up), (unsigned long long)(g_pkg_same - same));
+    CHECK(nvn_dirty_protect_armed(memory + OFF, sz), "⑮ 查过之后页重新设回只读");
+    API(nvnTextureFinalize)(&tx);
+}
+
 int main(void) { @autoreleasepool {
     setvbuf(stdout, NULL, _IOLBF, 0);
     struct sigaction sa = {0}; sa.sa_sigaction = fault; sa.sa_flags = SA_SIGINFO;
@@ -677,6 +702,7 @@ int main(void) { @autoreleasepool {
     test_eager_land();
     test_eager_land_no_stale_cooldown();
     test_alias_usage_remember();
+    test_pool_cover_neighbor_texture();
 
     API(nvnCommandBufferFinalize)(&commands); API(nvnQueueFinalize)(&queue);
     API(nvnMemoryPoolFinalize)(&pool); API(nvnDeviceFinalize)(&device); free(memory);

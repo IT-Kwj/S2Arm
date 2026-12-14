@@ -1666,6 +1666,17 @@ static int mem_rw_mapped(uint64_t a, uint64_t n) {   // [a, a + n) 每一页都�
     }
     return 1;
 }
+static int mem_first_prot(uint64_t a, uint64_t n) {   // [a, a + n) 里第一处不可读写的页的权限（VM_PROT_*）；都可读写 = 3，没映射 = -1（只给日志用）
+    for (uint64_t p = a, end = a + n; p < end; ) {
+        vm_address_t ra = (vm_address_t)p; vm_size_t rs = 0; vm_region_basic_info_data_64_t vi; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj = MACH_PORT_NULL;
+        if (vm_region_64(mach_task_self(), &ra, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&vi, &cnt, &obj) != KERN_SUCCESS) return -1;
+        if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+        if (ra > p) return -1;
+        if ((vi.protection & 3) != 3) return vi.protection & 3;
+        p = (uint64_t)ra + rs;
+    }
+    return 3;
+}
 void nvn_be_pool_cover(const void *mem, uint64_t size, uint64_t need) {
     if (!mem || need <= size) return;
     mtl_init();
@@ -1675,9 +1686,14 @@ void nvn_be_pool_cover(const void *mem, uint64_t size, uint64_t need) {
     pthread_mutex_unlock(&g_mu);
     if (known) return;   // 已盖到（同一个池上再建同样的缓冲对象）
     static _Atomic int said;
-    if (!mem_rw_mapped(lo + size, need - size)) {
-        if (atomic_fetch_add(&said, 1) < 8) MLOG("【红】 memory pool %p+%#llx: a buffer object reaches %#llx past its start, but the memory after the pool is not mapped read-write: not covered, accesses past the pool end stay outside any Metal buffer",
-                                                 mem, (unsigned long long)size, (unsigned long long)need);
+    // 池后那段常是别的池：脏页跟踪把上传过的贴图存储页设成只读（或不可访问），照原样问权限会把自己设的保护当成「没映射」而不扩（按 + 开系统菜单时 GPU 越过池尾 → 缺页停局，D-8Y54）。
+    //   先走宿主写前入口解除，同 big_new（连池自己那段：零拷贝缓冲建立时范围里有只读页，GPU 的写会无声丢失）；解除后、问之前别的线程又设上保护的，再来一遍
+    int prot = mem_first_prot(lo + size, need - size), mapped = 0;
+    for (int i = 0; i < 4 && !(mapped = mem_rw_mapped(lo, need)); i++) dm_guest_write_prepare((void *)lo, need);
+    mapped = mapped || mem_rw_mapped(lo + size, need - size);
+    if (!mapped) {
+        if (atomic_fetch_add(&said, 1) < 8) MLOG("【红】 memory pool %p+%#llx: a buffer object reaches %#llx past its start, but the memory after the pool is not mapped read-write (page access %d: 0 none, 1 read, 3 read-write, -1 not mapped): not covered, accesses past the pool end stay outside any Metal buffer",
+                                                 mem, (unsigned long long)size, (unsigned long long)need, prot);
         return;
     }
     if (big >= 0) {
@@ -1691,13 +1707,13 @@ void nvn_be_pool_cover(const void *mem, uint64_t size, uint64_t need) {
             if (ch) { if (nk > ok) memset(ch + ok, 0, (nk - ok) * sizeof *ch); b->chunk = ch; if (nb > b->b) b->b = nb; if (lo + need > b->hi) b->hi = lo + need; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1); done = 1; }
         }
         pthread_mutex_unlock(&g_mu);
-        if (atomic_fetch_add(&said, 1) < 8) MLOG("%s memory pool %p+%#llx (in chunks): a buffer object reaches %#llx past its start: %s", done ? "" : "【红】", mem, (unsigned long long)size, (unsigned long long)need,
+        if (atomic_fetch_add(&said, 1) < 8) MLOG("%s memory pool %p+%#llx (in chunks): a buffer object reaches %#llx past its start (page access there was %d): %s", done ? "" : "【红】", mem, (unsigned long long)size, (unsigned long long)need, prot,
                                                  done ? "the pool's address range now covers it" : "the pool is already one whole-pool buffer, not covered");
         return;
     }
     nvn_be_pool_add(mem, need);
-    if (atomic_fetch_add(&said, 1) < 8) MLOG("memory pool %p+%#llx: a buffer object reaches %#llx past its start; the pool's Metal buffer now covers it (the memory after the pool, as the hardware addresses it)",
-                                             mem, (unsigned long long)size, (unsigned long long)need);
+    if (atomic_fetch_add(&said, 1) < 8) MLOG("memory pool %p+%#llx: a buffer object reaches %#llx past its start; the pool's Metal buffer now covers it (the memory after the pool, as the hardware addresses it; page access there was %d: 0 none, 1 read, 3 read-write)",
+                                             mem, (unsigned long long)size, (unsigned long long)need, prot);
 }
 int nvn_be_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off) {
     addr = nvn_ga2ca(addr);   // 兜底：录制入口已换成 CPU 地址，这里只接住从游戏内存里读出、没在读出处换的 GPU 地址（hle_nvn.c GPU 地址空间）
