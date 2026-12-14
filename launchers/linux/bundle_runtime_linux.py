@@ -11,7 +11,7 @@
   s2arm_env.sh   出包作业的环境（launchers/linux/s2arm_env.sh）：启动器起作业前 source 它
   licenses/      Python / zstd / 改写器固定依赖的许可原文
   versions.json  各件版本
-不带 .NET（C# 件是 NativeAOT 单文件，见 bundle_prepare_ios.py）、不带 bash（Linux 自带 /bin/bash）。
+不带 .NET（C# 件是 NativeAOT 单文件，见 bundle_prepare_linux.py）、不带 bash（Linux 自带 /bin/bash）。
 """
 import argparse
 import json

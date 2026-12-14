@@ -35,7 +35,7 @@ from pack.metal import toolchain as metal_toolchain   # noqa: E402  Metal 工具
 R = Path(__file__).resolve().parents[2]
 PY = sys.executable
 WIN = os.name == 'nt'
-LINUX = sys.platform.startswith('linux')   # Linux 与 Windows 同走本文件的 Python 编排；安卓只出安卓包，iPhone 走本 PR 的 Darling 分支
+LINUX = sys.platform.startswith('linux')   # Linux 与 Windows 同走本文件的 Python 编排；iPhone 包的 Metal 出库走 Darling
 SRC_EXT = ('.nsp', '.xci', '.nsz', '.xcz')
 
 
@@ -177,7 +177,7 @@ def metal_bin():
 ROMFS_EXE = 'romfs/' + ('romfs_index.exe' if WIN else 'romfs_index')   # 预编 RomFS 索引：NativeAOT 单文件（launchers/windows/bundle_prepare_win.py），玩家机不要 .NET
 
 
-def dsx_rel():   # 预编直连翻译库（Windows bundle_prepare_win.py / Linux launchers/linux/bundle_prepare_ios.py）在预编目录里的相对路径；Mac 不走本文件的编排，非 Linux 照旧 dsx.dll
+def dsx_rel():   # 预编直连翻译库（Windows bundle_prepare_win.py / Linux launchers/linux/bundle_prepare_linux.py）在预编目录里的相对路径；Mac 不走本文件的编排，非 Linux 照旧 dsx.dll
     return 'dsx/libdsx.so' if LINUX else 'dsx/dsx.dll'
 
 
@@ -281,7 +281,7 @@ def env_items(target, shell):
     else:
         add('rewriter-deps', os.environ.get('S2A_REWRITER_DEPS') and os.path.isdir(os.environ['S2A_REWRITER_DEPS']), '改写器固定依赖（Capstone / LZ4，S2A_REWRITER_DEPS）')
         add('cmake', shutil.which('cmake') and shutil.which('ninja'), '改写器现编（cmake + ninja）')
-    # OpenGL 款 glslang / spirv-cross 只给苹果离线库用：安卓 GL 款运行时由系统驱动编（graphics/tools/direct/direct_lib.py 安卓分流不出库），Linux 只出安卓、不核
+    # OpenGL 款 glslang / spirv-cross 只给苹果离线库用：安卓 GL 款运行时由系统驱动编（graphics/tools/direct/direct_lib.py 安卓分流不出库），Linux 的 glslangValidator 随包带（Binaries/Prepare/glslang），不核
     if not LINUX:
         # 按接口才用的工具也在起单前核（11-05 维护者：缺就报红停单，不到直连库那步才发现）：OpenGL 款要 glslangValidator，版本与 Mac（Homebrew）同、钉在 glslang/build.sh；
         #   spirv-cross 由直连库按仓库源码现编（translator/spvc_inproc.py cli，要 clang++），不另装

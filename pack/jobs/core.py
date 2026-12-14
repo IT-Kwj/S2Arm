@@ -1727,13 +1727,13 @@ def win_runtime_env(runtime, engine, system_root):
                 S2A_ENGINE=str(engine))
 
 
-LINUX_RUNTIME_PATH = ["python/bin", "zstd"]   # 同随包 launchers/linux/s2arm_env.sh 的 PATH（tests 核两处一致）
+LINUX_RUNTIME_PATH = ["python/bin", "tools", "zstd"]   # 同随包 launchers/linux/s2arm_env.sh 的 PATH（tests 核两处一致）
 
 
 def linux_runtime_env(runtime, engine):
     """Linux 出包作业的环境（同随包 s2arm_env.sh）：随包 Python / zstd + 系统目录（bash 用系统 /bin/bash；不带 .NET：C# 件是 NativeAOT 单文件），预编件在引擎 Binaries/Prepare"""
     paths = [str(Path(runtime) / d) for d in LINUX_RUNTIME_PATH] + ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
-    # 出 iPhone 包的随包 spirv-cross 命令行（同 launchers/linux/launcher/Runtime/s2arm_env.sh：预编件里有就放 PATH 最前）：
+    # 出 iPhone 包的随包 spirv-cross 命令行（同 launchers/linux/s2arm_env.sh：预编件里有就放 PATH 最前）：
     #   translator/dmsh_chain.py 按 PATH 上的 spirv-cross 核链号，这里重建 PATH 时漏了它，Linux 编着色器库报「spirv-cross: actual missing」
     spvc = Path(engine) / "Binaries/Prepare/spvc/cli/bin"
     if spvc.is_dir():

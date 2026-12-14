@@ -71,7 +71,7 @@ def stamp(directory, ident):
 def vklib_stamp(directory, exe, xfp, dotnet_exe=None):
     """内置 dsh_vklib 的 .src_digest 与 .vkfpv（VkFp.V，pack/stage_direct.sh 安卓键用；玩家机没有 SDK 算不出），按本仓库源码写（dsh_vklib.py 同一函数）；
     预编件自报的全指纹（dsh_vklib --fp）= SHA-256("vkfp 1\0" + VkFp.V + "\0" + Xfp) 前 16 位（VkLib.cs VkLib.Fp），对不上 = 没按这份源码编，当场停。Mac bundle_engine 同一个。
-    dotnet_exe：发版打包已有在用 SDK 时传进来（launchers/linux/bundle_prepare_ios.py 在容器里用装好的那份），不另引导钉版 SDK。"""
+    dotnet_exe：发版打包已有在用 SDK 时传进来（launchers/linux/bundle_prepare_linux.py 在容器里用装好的那份），不另引导钉版 SDK。"""
     import hashlib
     sys.path.insert(0, str(ROOT / "graphics/tools/direct/vklib"))
     import dsh_vklib

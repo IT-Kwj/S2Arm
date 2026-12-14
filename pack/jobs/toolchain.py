@@ -181,7 +181,7 @@ def reader_key(c):
 def reader(c):
     linux = sys.platform.startswith("linux")
     exe = c.engine / "Binaries/Prepare/nx_unpack" / ("nx_unpack.exe" if os.name == "nt" else "nx_unpack")
-    # Windows / Linux 发版只带预编件（launchers/windows/bundle_prepare_win.py、launchers/linux/bundle_prepare_ios.py）：引擎 Binaries/Prepare/nx_unpack，源码身份同 oneclick_win 才用。
+    # Windows / Linux 发版只带预编件（launchers/windows/bundle_prepare_win.py、launchers/linux/bundle_prepare_linux.py）：引擎 Binaries/Prepare/nx_unpack，源码身份同 oneclick_win 才用。
     #   Linux 引擎里没有它（源码树开发）就照 Mac 源码树往下现编
     if os.name == "nt" or (linux and exe.is_file()):
         sys.path.insert(0, str(c.engine))

@@ -73,5 +73,5 @@ console.keys
 *.nsz
 *.xcz
 *.nca
-# 构建机产物（bundle_prepare_ios.py 的 cargo build）
+# 构建机产物（bundle_prepare_linux.py 的 cargo build）
 pack/devpush/target/
