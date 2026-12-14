@@ -217,6 +217,24 @@ chk('⑩ 缺省是镜像形态：出 romfs.std、没有 romfs/，与 =1 逐字�
 chk('⑩ 负对照 S2A_ROMFS_IMAGE=0：出 romfs/、没有 romfs.std', os.path.isdir(f'{T}/x10a全量/romfs') and not os.path.exists(f'{T}/x10a全量/romfs.std'))
 rc, out = run_env(f'{T}/Img全量', f'{T}/x10c', S2A_ROMFS_IMAGE='1')
 chk('⑩ 镜像形态没给 nx_unpack：报红、不留产物', rc != 0 and 'S2A_NX_UNPACK' in out and not os.path.exists(f'{T}/x10c'), out)
+# ⑫ #3186：下载站往 romfs 每个目录塞的快捷方式与说明文件，读取时跳过、说出个数，玩家的原文件不动。期望个数手数：
+#   目录 = 根、S、S/0 … S/9 共 12 个；外来 = 12 份 a.url + 12 份「说明.txt」= 24。留下的：10 个 v.bin
+#   负对照：同名同内容但只在 10/12 个目录里的 same.bin（不到九成）、每个目录都有但内容各不相同的 idx.bin、每个目录都有但超过 64 KB 的 big.bin 都留下
+dj = f'{T}/Junk'; mk(dj)
+import shutil
+shutil.rmtree(f'{dj}/updates'); shutil.rmtree(f'{dj}/dlc'); shutil.rmtree(f'{dj}/base/romfs')
+dirs = ['', 'S/'] + [f'S/{i}/' for i in range(10)]
+for i, q in enumerate(dirs):
+    r = f'{dj}/base/romfs/{q}'
+    w(r + 'a.url', b'[InternetShortcut]%d' % i); w(r + '说明.txt', b'visit us'); w(r + 'idx.bin', b'%04d' % i); w(r + 'big.bin', bytes(65537))
+    if i >= 2: w(r + 'v.bin', b'v%d' % i); w(r + 'same.bin', b'same')
+before = sorted(os.path.relpath(os.path.join(dp, f), dj) for dp, _, fs in os.walk(dj) for f in fs)
+rc, out = run(dj, f'{T}/xj'); kept = sorted(os.path.relpath(os.path.join(dp, f), f'{T}/xj/romfs').replace(os.sep, '/') for dp, _, fs in os.walk(f'{T}/xj/romfs') for f in fs)
+want = sorted([q + n for q in dirs for n in ('idx.bin', 'big.bin')] + [q + n for q in dirs[2:] for n in ('v.bin', 'same.bin')])
+chk('⑫ 只跳过快捷方式与每个目录都有的同一份小文件', rc == 0 and kept == want, (out, set(kept) ^ set(want)))
+chk('⑫ 说出个数', '跳过不属于游戏的文件：24\n' in out, out)
+chk('⑫ 原文件一个没动', before == sorted(os.path.relpath(os.path.join(dp, f), dj) for dp, _, fs in os.walk(dj) for f in fs))
+chk('⑫ 干净的导出目录不出这一行', '跳过不属于游戏的文件' not in run(f'{T}/Img全量', f'{T}/xj2')[1])
 # ⑪ #1522：程序文件坏了（LZ4 段解不开 / 段哈希对不上）→ 退出 1，红字点名哪个文件、哪一段，给「重新导出」的下一步，不出 Python 栈、不留产物
 plain = b'pad' * 64 + b'\0_ZN2nn2fs17MountCacheStorageEPKc\0'
 def lz4nso(build, payload, plain_for_hash):   # 第一段 LZ4 压缩、三段都核哈希（标志 0x3F 同真件）

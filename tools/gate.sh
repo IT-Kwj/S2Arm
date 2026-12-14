@@ -569,7 +569,10 @@ show() {   # show <行首> <结果文件（$L 下，不带后缀）> <显示名>
   # 空跑（11-24）：退 0 却一行输出都没有 = 没跑任何子项（一台门禁机的 Mac 局槽旧副本不认 share、命令没跑就退 0，门禁显卡步 3 天 210 次记成绿）→ 判红并点名
   if [ "$rc" = 0 ] && ! grep -aq '[^[:space:]]' "$f.log" 2> /dev/null; then
     echo "${1}🔴 $3 $sec 秒（空跑：退出 0 却一行输出都没有，没跑任何子项；查包这一步的外层（锁 / 仲裁脚本）有没有吞掉命令）："; return 1; fi
-  if [ "$rc" = 0 ]; then echo "${1}🟢 $3$([ -f "$f.hit" ] && printf （缓存命中） || printf ' ')$sec 秒：$last"; return 0; fi
+  if [ "$rc" = 0 ]; then echo "${1}🟢 $3$([ -f "$f.hit" ] && printf （缓存命中） || printf ' ')$sec 秒：$last"
+    # 跑绿但用时离本步上限不到两成（12-13）：提前报黄。android_vk_test 三天从约 1000 秒涨到 2300 秒没人报，直到撞上限被杀、连着没结论
+    local nh=$4; [ -f "$f.ns" ] && read -r _ nh < "$f.ns"
+    [ $((sec * 10)) -gt $((nh * 8)) ] && echo "${1}🟡 临近上限：$3 跑了 $sec 秒，上限 $nh 秒"; return 0; fi
   # 被早停 TERM 掉的步（确定性步骤已红）：记没跑完，不进红步清单
   if [ "$rc" = 143 ] && [ -f "$(dirname "$f")/stop" ]; then echo "${1}⏹ ${3}：没跑完（确定性步骤「$(cat "$(dirname "$f")/stop")」已红，早停）"; return 4; fi
   # 步自己退 75（EX_TEMPFAIL）= 它的环境没备好（10-29 #793 安卓 APK 子项缺镜像 / 缓存卷按设计退 75）：同远端没就绪，记没跑、不进红步清单，不当分支红

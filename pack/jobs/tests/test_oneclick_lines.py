@@ -137,9 +137,9 @@ class MacAndroidTests(unittest.TestCase):
 
 class ShadersPartialTests(unittest.TestCase):
     """一路着色器抽取作废时完成页要说（12-13：Windows 一款 115 支只剩 3 支，出包一路绿）"""
-    LOG = ("  [抽取] 🟡 S2Arm 抽取没跑成（PermissionError: [WinError 32] 另一个程序正在使用此文件，进程无法访问。: "
+    LOG = ("  [抽取] 🟡 S2Arm 抽取没跑成（缺 112 支：PermissionError: [WinError 32] 另一个程序正在使用此文件，进程无法访问。: "
            "'C:\\\\Users\\\\某人\\\\x\\\\s2x\\\\src\\\\p13688.pk'；C:/x/s2x.log），只用直连抽取的结果\n")
-    WHY = "PermissionError: [WinError 32] 另一个程序正在使用此文件，进程无法访问。"
+    WHY = "缺 112 支：PermissionError: [WinError 32] 另一个程序正在使用此文件，进程无法访问。"
 
     def test_log_to_completion_page(self):
         import sys

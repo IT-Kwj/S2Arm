@@ -3216,6 +3216,11 @@ static int gs_libpack_test(int diagnose_refusals, int numeric) {
         extern void nvk_shader_test_tally_line(char *out, size_t n);
         char tl[640]; nvk_shader_test_tally_line(tl, sizeof tl);
         CHECK(lp_open_lines >= 1 && strstr(tl, "出包预编（库已打开）") != NULL, "libpack tally says opened after the container appears (%d open lines): %s", lp_open_lines, tl);
+        // 宿主日志那行：开头与 iOS「direct library container: N records in M shards (…/lib.idx)」逐字同形，收取端一条正则两端都认
+        extern void nvk_shader_test_count_line(char *out, size_t n);
+        char hl[1600]; unsigned hr = 0, hs = 0; nvk_shader_test_count_line(hl, sizeof hl);
+        CHECK(sscanf(hl, "[s2a] direct library container: %u records in %u shards (", &hr, &hs) == 2 && hr > 0 && hs == 1 && strstr(hl, "/lib.idx) 库已打开，着色器 ") && strstr(hl, "支、应有不知道；累计 命中 "),
+              "host log count line has the iOS prefix plus shaders / tallies: %s", hl);
         // 另一个资源根里的库是坏的（lib.idx 不是容器）：照旧报红 libpack_container_rejected，库状态 = 坏，不打「不在」
         char root2[300], d2[700], f2[760];
         snprintf(root2, sizeof root2, "%s-bad", root); mkdir(root2, 0700);
