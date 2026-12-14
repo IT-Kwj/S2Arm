@@ -291,6 +291,13 @@
     <string name="touch_appearance_smaller">Smaller</string>
     <string name="touch_appearance_larger">Larger</string>
     <string name="touch_appearance_opacity_value">%1$d%%</string>
+    <string name="touch_key_title">%1$s button</string>
+    <string name="touch_key_size">Size</string>
+    <string name="touch_key_opacity">Opacity</string>
+    <string name="touch_key_hide">Hide this button</string>
+    <string name="touch_key_reset">Reset this button</string>
+    <string name="touch_key_hint">Drag to move. Tap a button to adjust its own size / opacity (this game only).</string>
+    <string name="touch_key_value">%1$s %2$d%%</string>
     <!-- #528 第 13 项：游戏库「社区补丁…」（CommunityPatches / CommunityPatchSettings）。cpatch_* 逐字同 iOS ios/l10n 的 cpatch.*（%@ 写成 %1$s …）；cpatch_open / cpatch_load_failed 安卓自己的 -->
     <string name="cpatch_title">Community patches</string>
     <string name="cpatch_notice">Full screen and higher frame rates add load and use more power in exchange for a better experience; turn them on as you like on lower-end devices.</string>

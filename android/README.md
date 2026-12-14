@@ -728,7 +728,9 @@ shuffle as a cross-check), the per-side motor levels and the source routing.
   the four direction keys form one D-pad disc. Unlike iOS, Android sticks are
   fixed at the centre of their activation region.
 - **Touch menu (no adb):** hold four fingers for 1.5 s. *Edit button positions*
-  dims the game and lets every key, the D-pad and both sticks be dragged; *Save*
+  dims the game and lets every key, the D-pad and both sticks be dragged; a key
+  touched there also gets its own size, opacity and hidden switch (F01 `keyStyles`,
+  the same object iOS exports and imports). *Save*
   writes the player's layout for this game to `files/touch-layouts/<title id>.json`
   (the diagnostic app uses `app.json`), *Default* deletes it. *Touch passthrough*
   sends touches that miss the controls to the game, and is remembered per game;
