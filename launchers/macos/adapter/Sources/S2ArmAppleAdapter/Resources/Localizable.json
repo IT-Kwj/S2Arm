@@ -11642,5 +11642,9 @@
  {
   "source": "手机上已传的部分不见了，正在重新传",
   "en": "The part already on the phone is gone. Sending it again"
+ },
+ {
+  "source": "手机断开了，请拔下数据线重新插上",
+  "en": "The phone is disconnected. Unplug the cable and plug it back in"
  }
 ]
