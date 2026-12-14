@@ -260,6 +260,8 @@
     <string name="mods_note_empty">La carpeta romfs de \"%1$s\" está vacía; se omitió</string>
     <string name="mods_note">Los mods se aplican desde el siguiente inicio y se apilan por nombre de carpeta (los posteriores prevalecen). Desmarca uno para desactivarlo. Cambia los mods cuando el juego no esté en marcha.</string>
     <string name="touch_appearance_opacity">Opacidad de los controles</string>
+    <string name="touch_menu_page_auto">Página táctil: automática (ahora %1$s)</string>
+    <string name="touch_menu_page_locked">Página táctil: %1$s (toca para la siguiente)</string>
     <string name="touch_appearance_smaller">Más pequeño</string>
     <string name="touch_appearance_larger">Más grande</string>
     <string name="touch_appearance_opacity_value">%1$d%%</string>
@@ -322,6 +324,16 @@
     <string name="game_volume_item">Sonido: %1$s</string>
     <string name="game_volume_mute">Silenciar</string>
     <string name="game_volume_save_failed">No se pudo guardar el ajuste de sonido de este juego.</string>
+    <!-- 震动强度档位（GameRumbleSettings，文案同 iOS vpad.rumble.strength / vpad.rumble.level.0–5） -->
+    <string name="rumble_strength">Intensidad de vibración</string>
+    <string name="rumble_strength_item">Intensidad de vibración: %1$s</string>
+    <string name="rumble_level_0">Débil</string>
+    <string name="rumble_level_1">Algo débil</string>
+    <string name="rumble_level_2">Estándar</string>
+    <string name="rumble_level_3">Algo fuerte</string>
+    <string name="rumble_level_4">Fuerte</string>
+    <string name="rumble_level_5">Al máximo</string>
+    <string name="rumble_strength_save_failed">No se pudo guardar la intensidad de vibración de este juego.</string>
     <string name="cheats_title">Trucos</string>
     <string name="cheats_import">Importar .txt</string>
     <string name="cheats_footer">Activa las entradas una por una; cada una tarda aproximadamente un segundo en aplicarse, sin necesidad de reiniciar. Los trucos pueden afectar las partidas guardadas, así que haz una copia de seguridad primero.</string>

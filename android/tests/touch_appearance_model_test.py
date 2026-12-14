@@ -18,7 +18,8 @@ with tempfile.TemporaryDirectory(prefix='touch-appearance-') as tmp:
     def run(model, name):
         out = temp / name
         out.mkdir()
-        sources = [package / 'Json.java', package / 'TouchPad.java', model, root / 'android/tests/TouchAppearanceModelTest.java']
+        sources = [package / 'Json.java', package / 'TouchPad.java', package / 'TouchBehavior.java', package / 'HudRule.java',
+                   model, root / 'android/tests/TouchAppearanceModelTest.java']
         subprocess.run([javac, '--release', '11', '-encoding', 'UTF-8', '-Xlint:all', '-Werror',
                         '-d', str(out), *map(str, sources)], check=True, timeout=60)
         return subprocess.run([java, '-cp', str(out), 'org.s2arm.android.TouchAppearanceModelTest'],

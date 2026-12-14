@@ -520,8 +520,10 @@ struct vk_segment {
     uint8_t diag_trace;
     uint64_t wsi_seq;   // 呈现段的序号（>0）：worker 等到它的栅栏后记进 g.wsi_done，取图复用信号量前按它等（见 backend_vulkan_wsi.inc）
     nvn_gpu_rc rc;
+    uint8_t hud_slot;   // 上屏画面小块回读的环槽号（1-based；0 = 这一帧没回读，没声明 behavior.hud 的游戏恒为 0）
     char why[192];
 };
+static void hud_capture_complete(uint8_t slot_1based, int failed);   // backend_vulkan_hud_capture.inc
 
 struct feedback_copy {
     struct feedback_copy *next;
@@ -674,7 +676,7 @@ struct nvn_gpu_cmd_s {
     uint64_t deswizzle_scratch_bytes;
     struct bc1_astc_scratch *bc1_astc_scratch;  // 最新一块在表头，扩容后的旧块留到段退休
     VkCommandPool pool;
-    uint32_t cmd_pool_uses, recorded_draws;
+    uint32_t cmd_pool_uses, cmd_pool_kept_draws, recorded_draws;
     VkDescriptorPool dpool;                  // 当前在分配的描述符池
     VkDescriptorPool *dpools_full;           // 已经分满的池：里面的组还被已录制的命令引用，段完成时一并销毁
     uint32_t ndpools_full, dpools_full_cap;
@@ -1340,12 +1342,17 @@ static struct nvn_gpu_tex_s *bind_tex_of(const nvn_gpu_binding *b) {
 // 表有上限（多出来的照旧销毁），会话收尾全部销毁。诊断开关 nvk_seg_reuse=0 关掉（同一局里对照用），缺省开。
 // 段内描述符组备忘表（desc_memo，DESC_MEMO_N 项）也进同一套回收：段完成时整块留下，下一段取出清零再用，省掉每段一次大块 calloc / free。
 enum { SEGPOOL_CMD_N = 32, SEGPOOL_DESC_N = 64, SEGPOOL_MEMO_N = 8 };
-enum { CMD_POOL_RELEASE_USES = 32, CMD_POOL_RELEASE_DRAWS = 512 };
+// 普通重置让驱动留住池里录制过的内存块，下一段直接用；带 RELEASE_RESOURCES 的重置全部还给内核，下一段再一块块要回来（ioctl + mmap）。
+//   一直留着：32 个池各留各的历史最大段，映射数几分钟涨到内核上限（ENOMEM）。段一大就放：每段都大的场景每帧放一遍再要一遍，
+//   真机取样一款 3D 游戏站着不动，录制线程 39% 的时间在重置里放、40% 在录绑定时要。
+//   所以按总量管：空闲表里各池留着的录制量（上次释放以来最大一段的绘制笔数）加起来不超过 CMD_POOL_KEEP_DRAWS 就留，超了这个池才放；
+//   绘制以外的命令没计入，另由每 32 次一放兜底。
+enum { CMD_POOL_RELEASE_USES = 32, CMD_POOL_KEEP_DRAWS = 16384 };
 struct seg_cmd_entry {
     VkCommandPool pool;
     VkCommandBuffer cb, init_cb;
-    uint32_t uses;
-    int large;
+    uint32_t uses, kept_draws;   // kept_draws：上次释放以来最大一段的绘制笔数
+    int release;                 // 下次取用时放掉录制内存
 };
 static struct seg_cmd_entry g_seg_cmd[SEGPOOL_CMD_N];
 static VkDescriptorPool g_seg_desc[SEGPOOL_DESC_N];
@@ -1375,16 +1382,16 @@ static int seg_take_cmd(struct nvn_gpu_cmd_s *c) {
     pthread_mutex_lock(&g_seg_mu);
     if (g_seg_ncmd) { entry = g_seg_cmd[--g_seg_ncmd]; g_seg_hit_cmd++; }
     pthread_mutex_unlock(&g_seg_mu);
-    // 仍在取用线程上重置。普通 reset 可让驱动留住历史录制内存，定期及大段后释放这些块。
+    // 仍在取用线程上重置。普通 reset 让驱动留住历史录制内存，定期及空闲表总量超限时释放。
     if (entry.pool) {
         VkCommandPoolResetFlags flags = 0;
-        if (++entry.uses >= CMD_POOL_RELEASE_USES || entry.large) {
+        if (++entry.uses >= CMD_POOL_RELEASE_USES || entry.release) {
             flags = VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT;
-            entry.uses = 0;
+            entry.uses = entry.kept_draws = 0;
         }
         if (vkResetCommandPool(g.d, entry.pool, flags) == VK_SUCCESS) {
             c->pool = entry.pool; c->cb = entry.cb; c->init_cb = entry.init_cb;
-            c->cmd_pool_uses = entry.uses;
+            c->cmd_pool_uses = entry.uses; c->cmd_pool_kept_draws = entry.kept_draws;
         } else vkDestroyCommandPool(g.d, entry.pool, NULL);
     }
     __atomic_fetch_add(&g_segc[SEGC_RESET_NS], now_ns() - t0, __ATOMIC_RELAXED);
@@ -1396,9 +1403,12 @@ static void seg_give_cmd(const struct nvn_gpu_cmd_s *c) {   // 已完成或放�
     if (c->cb && seg_reuse_on()) {
         pthread_mutex_lock(&g_seg_mu);
         if (!g_seg_closed && g_seg_ncmd < SEGPOOL_CMD_N) {
+            const uint32_t mine = c->recorded_draws > c->cmd_pool_kept_draws ? c->recorded_draws : c->cmd_pool_kept_draws;
+            uint64_t kept_sum = mine;
+            for (uint32_t i = 0; i < g_seg_ncmd; i++) if (!g_seg_cmd[i].release) kept_sum += g_seg_cmd[i].kept_draws;
             g_seg_cmd[g_seg_ncmd++] = (struct seg_cmd_entry){
                 .pool = c->pool, .cb = c->cb, .init_cb = c->init_cb, .uses = c->cmd_pool_uses,
-                .large = c->recorded_draws >= CMD_POOL_RELEASE_DRAWS,
+                .kept_draws = mine, .release = kept_sum > CMD_POOL_KEEP_DRAWS,
             };
             kept = 1;
         }
@@ -3464,6 +3474,7 @@ static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
             s2a_adpf_gpu_frame_end(adpf_epoch, adpf_seq, failed ? 0 : adpf_complete_ns);
     }
     if (s->internal) {   // 呈现段：没有回调、不动时间线
+        if (s->hud_slot) hud_capture_complete(s->hud_slot, failed);
         if (nvn_vk_frame_log_gpu_frame_end) nvn_vk_frame_log_gpu_frame_end();   // 本帧各段都排在上屏段之前完成：在这里结一帧
         if (s2a_adpf_legacy_gpu_frame_end) s2a_adpf_legacy_gpu_frame_end();
         pthread_mutex_lock(&g_mu);
@@ -4348,6 +4359,7 @@ static void dtx_close(void);          // backend_vulkan_draw_tex.inc
 static void depth_blit_close(void);   // backend_vulkan_depth_blit.inc
 static void cold_guard_close(void);
 static void easu_close(void);   // backend_vulkan_easu.inc
+static void hud_capture_close(void);   // backend_vulkan_hud_capture.inc
 static void xfb_scratch_release_locked(void);   // 变换反馈计数占位缓冲（xfb_* 一节）
 static void noatt_dummy_release_all(void);   // 零附件哑附件（定义在 make_pass 前）
 nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
@@ -4485,6 +4497,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     dset_close();   // 在途段都完成了：增长池整池销毁（组随池一起没了；布局只在会话收尾销毁，下面销毁完管线之后才轮到它，所以回收表不用跟着布局摘表）
     prs_close();    // 整池组回收的空闲组：连池销毁
     easu_close();
+    hud_capture_close();
     pthread_mutex_lock(&g_mu); fence_pool_drain_locked(&g); pthread_mutex_unlock(&g_mu);
     cold_guard_close();
     struct nvn_gpu_pipe_s *p = g.pipes;
@@ -6405,10 +6418,11 @@ static int array_query_default(void) {
     return g.dev->properties.vendorID == 0x19E5u && !strncmp(g.dev->driver_name, "Maleoon", 7);
 }
 // 计算着色器 SPIR-V 留副本作崩溃附件（Mali 族：天玑 9300 / Mali-G720、驱动 r44p1 在 vkCreateComputePipelines 里读空指针，
-//   每次是不同的计算着色器、我们手上没有 Mali 机）：致命时随会话日志进玩家诊断包，离机 spirv-val / 对照可疑写法。
-//   副本占内存，缺省只在 ARM Mali（vendorID 0x13B5）上留；调试开关 nvk_fatal_spv=1 / 0 强开 / 强关。
+//   每次是不同的计算着色器、我们手上没有 Mali 机；Adreno 750 驱动 fbaa41a131 在 libllvm-qgl.so+0xde2850 读空指针，
+//   D-7AHC / D-BYF9 每局都是同一个计算着色器，手上也没有这代机）：致命时随会话日志进玩家诊断包，离机 spirv-val / 对照可疑写法。
+//   副本占内存（每个计算着色器几 KB 到几十 KB），缺省只在 ARM Mali（vendorID 0x13B5）和高通 Adreno（0x5143）上留；调试开关 nvk_fatal_spv=1 / 0 强开 / 强关。
 static int fatal_spv_keep(void) {
-    return nvn_plat_flag("nvk_fatal_spv", g.dev->properties.vendorID == 0x13B5u);
+    return nvn_plat_flag("nvk_fatal_spv", g.dev->properties.vendorID == 0x13B5u || g.dev->properties.vendorID == 0x5143u);
 }
 static void shader_write_bounds(struct nvn_gpu_shader_s *sh, const VkShaderModuleCreateInfo *ci) {
     if (!sh->nent) return;
@@ -14602,7 +14616,12 @@ void nvn_gpu_vk_test_device_lost(int on) {
     pthread_mutex_unlock(&g_mu);
 }
 
+static uint8_t hud_capture_record(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surface_s *s,
+                                  struct nvn_gpu_tex_s *st, const nvn_gpu_present_desc *d,
+                                  const VkFormatProperties *fp, int keep_src_transfer_src);
+static void hud_capture_abort(uint8_t slot_1based);
 #include "backend_vulkan_wsi.inc"
+#include "backend_vulkan_hud_capture.inc"
 
 #ifdef S2A_NVK_BACKEND_HOST_TEST
 // ---- 宿主单测入口（只有宿主测试的 cc 命令行定义 S2A_NVK_BACKEND_HOST_TEST；正式构建里这段不存在）----

@@ -3036,37 +3036,43 @@ def _to_trash(c, root, item, gid):
 # 私有目录里作业建的临时目录：TemporaryDirectory(dir=c.private) 的缺省名 tmp + 8 位，装机 / 下游装机的 mkdtemp 前缀。只认这几种名字（我们自己建的）
 PRIVATE_TMP = re.compile(r"(tmp|s2a-install-|s2a-ds-install-)[a-z0-9_]{8}")
 PRIVATE_TMP_AGE_S = 24 * 3600
+ANDROID_TMP = re.compile(r"\.android-(roots|delivery)-[a-z0-9_]{8}")   # 安卓出包在交付文件夹 <库>/Android/<程序号>/ 里建的临时根与临时交付目录
 
 
 def sweep_private_tmp(c, now=None):
     """作业被打断后留在私有目录的临时目录（#1471：S 级优化给 Mac 补着色器的临时产物根 tmp*/roots 被打断就留下，玩家看到几十 GB）。
     启动器开局时清：只清我们自己建的名字（PRIVATE_TMP）、真目录（不跟软链）、本库没有任务在跑（执行锁与自动重活锁都拿得到）、
-    且它和第一层内容超过一天没动过（防另一份游戏库 / 另一个启动器实例的任务还在用）。删不掉的下次再试；→ 删了几个"""
+    且它和第一层内容超过一天没动过（防另一份游戏库 / 另一个启动器实例的任务还在用）。删不掉的下次再试；→ 删了几个。
+    安卓出包的临时目录建在 <库>/Android/<程序号>/ 里（ANDROID_TMP；强杀 / 断电后留着一整份游戏镜像，#3141），同一条规矩一起清"""
     now = time.time() if now is None else now
-    try:
-        cands = [p for p in c.private.iterdir() if PRIVATE_TMP.fullmatch(p.name) and p.is_dir() and not _is_link(p)]
-    except OSError:
-        return 0
+    def named(folder, pattern):
+        try:
+            return [p for p in folder.iterdir() if pattern.fullmatch(p.name) and p.is_dir() and not _is_link(p)]
+        except OSError:
+            return []
+    cands = [(c.private, p) for p in named(c.private, PRIVATE_TMP)]
+    for game in named(c.library / "Android", re.compile(r"[0-9A-Fa-f]{16}")):
+        cands += [(c.library, p) for p in named(game, ANDROID_TMP)]
     if not cands:
         return 0
     n, old = 0, []
     with c.idle("execution") as free, c.idle("auto-heavy") as auto_free:   # 锁内只判没人在用；新任务各建新名字，不会再用到这些
         if not (free and auto_free):
             return 0
-        for p in cands:
+        for root, p in cands:
             try:
                 newest = max([p.lstat().st_mtime] + [e.stat(follow_symlinks=False).st_mtime for e in os.scandir(p)])
                 if now - newest >= PRIVATE_TMP_AGE_S:
-                    old.append(p)
+                    old.append((root, p))
             except OSError:
                 continue
-    for p in old:   # 真删放锁外（同 sweep_residue）
+    for root, p in old:   # 真删放锁外（同 sweep_residue）
         try:
-            _rm(c, c.private, p); n += 1
+            _rm(c, root, p); n += 1
         except (Failure, OSError):
             continue
     if n:
-        print(f"清掉私有目录里作业被打断留下的临时目录 {n} 个", file=sys.stderr)  # 非玩家句
+        print(f"清掉作业被打断留下的临时目录 {n} 个", file=sys.stderr)  # 非玩家句
     return n
 
 
