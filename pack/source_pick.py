@@ -16,6 +16,8 @@ def why(i):
         except OSError: continue
         if ls: return next((l.split('】', 1)[1] for l in ls if l.startswith('【原因 ') and l.partition('】')[2]), ls[-1])[:300]
     return ''
+bad = [(os.path.basename(f), why(i)) for i, f in files.items() if not os.path.exists(os.path.join(d, f'i{i}.json'))]
+said = '；'.join(f'{n}：{w}' if w else n for n, w in bad[:3]) + (f' 等 {len(bad)} 个' if len(bad) > 3 else '')
 bases = {x['baseId'] for _, x in pk if x['type'] == 'base'}
 # 不止一个本体（10-26 #456：01006F8002326000文件夹里还带同系列独立小程序「小岛转移工具」，另一个本体程序号，原先整个拒掉）：
 #   --title-id 指定就用它；没指定时主游戏的内容远大于同系列小工具——最大的本体内容至少是第二大的 4 倍才自动挑它、打一行黄字点名跳过的；
@@ -26,7 +28,7 @@ names = {b: next((x['name'] for _, x in pk if x['baseId'] == b and x['type'] == 
 cand = '、'.join(f'{names[b] or "?"}（{b}，{size[b] / 1e9:.2f} GB）' for b in sorted(bases, key=lambda b: -size[b]))
 if want:
     if want not in bases:
-        print(f'🔴 指定的程序号 {want} 不在这些包里的本体中（有：{cand or "无"}）', file=sys.stderr); sys.exit(1)
+        print(f'🔴 指定的程序号 {want} 不在这些包里的本体中（有：{cand or "无"}）' + (f'；读不出来的：{said}' if bad else ''), file=sys.stderr); sys.exit(1)   # 启动器总会给程序号，走的是这一句（#3191）
     tid = want
 elif len(bases) == 1:
     tid = next(iter(bases))
@@ -38,8 +40,6 @@ elif len(bases) > 1:
     else:
         print(f'🔴 本体应恰好 1 款，实际 {len(bases)} 款，判不出哪个是主游戏（{cand}）：用 --title-id <程序号> 指定要出哪一款，或一个文件夹只放一个游戏的本体 + 更新 + DLC', file=sys.stderr); sys.exit(1)
 else:
-    bad = [(os.path.basename(f), why(i)) for i, f in files.items() if not os.path.exists(os.path.join(d, f'i{i}.json'))]
-    said = '；'.join(f'{n}：{w}' if w else n for n, w in bad[:3]) + (f' 等 {len(bad)} 个' if len(bad) > 3 else '')
     if bad and not pk:   # 一个都没读出来：报读取器说的原因，不报「0 款」（D-DPDZ：容器格式不对被「一个文件夹只放一个游戏」盖住）
         print(f'🔴 安装包读不出来：{said}', file=sys.stderr); sys.exit(1)
     print('🔴 本体应恰好 1 款，实际 0 款（无）：一个文件夹只放一个游戏的本体 + 更新 + DLC' + (f'；另有读不出来的：{said}' if bad else ''), file=sys.stderr); sys.exit(1)

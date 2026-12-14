@@ -455,7 +455,7 @@ def unpack(run, sources, title_id, program_index=0):
                         else: Path(t, f'i{i}.err').write_bytes(p.stderr)
                         idx.write(f'{i}\t{f}\n')
                 p = subprocess.run([PY, '-X', 'utf8', str(R / 'pack/source_pick.py'), t], capture_output=True, text=True, encoding='utf-8', env=dict(env, S2A_WANT_TID=title_id or ''))
-            if p.returncode: raise Fail('认游戏：' + p.stderr.strip()[-300:])
+            if p.returncode: raise Fail('认游戏：' + p.stderr.strip()[-900:])   # 点名的文件最多 3 个、每个原因最多 300 字，留 300 字会把文件名截掉
             for l in p.stderr.splitlines(): print('   ' + l)
             lines = p.stdout.splitlines(); return lines[0], lines[4:]
         tid, sel = run.step('认游戏', pick)
