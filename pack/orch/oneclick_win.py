@@ -452,6 +452,7 @@ def unpack(run, sources, title_id, program_index=0):
                     for i, f in enumerate(files, 1):
                         p = subprocess.run([str(exe), keys, '--inspect', f], capture_output=True)
                         if p.returncode == 0: Path(t, f'i{i}.json').write_bytes(p.stdout)
+                        else: Path(t, f'i{i}.err').write_bytes(p.stderr)
                         idx.write(f'{i}\t{f}\n')
                 p = subprocess.run([PY, '-X', 'utf8', str(R / 'pack/source_pick.py'), t], capture_output=True, text=True, encoding='utf-8', env=dict(env, S2A_WANT_TID=title_id or ''))
             if p.returncode: raise Fail('认游戏：' + p.stderr.strip()[-300:])

@@ -395,7 +395,7 @@ class RechainIos(unittest.TestCase):
         """重编出空库（runtime_only_lib 的形态）：runtime_only.txt + 空表 + b-<链>/lib.idx 0 条"""
         d = Path(self.tmp.name) / "empty/shaders/direct"
         (d / f"b-{cv}").mkdir(parents=True); (d / f"b-{cv}/lib.idx").write_bytes(self.libidx(cv, 0))
-        (d / "keys.tsv").write_text(""); (d / "shader_map.tsv").write_text(""); (d / "runtime_only.txt").write_text("直连库失败：离线翻译 0 支成功\n")
+        (d / "keys.tsv").write_text(""); (d / "shader_map.tsv").write_text(""); (d / "runtime_only.txt").write_text("本款离线直连库为空（离线 0 支），运行时首遇现编\n直连库失败：离线翻译 0 支成功\n")
         return d
 
     def test_empty_rebuild_keeps_valid_old_lib(self):
@@ -415,7 +415,7 @@ class RechainIos(unittest.TestCase):
         self.assertEqual((self.pack / f"shaders/direct/b-{cv}/lib.idx").read_bytes(), before_idx)
         self.assertFalse((self.pack / "shaders/direct/runtime_only.txt").exists())
         self.assertEqual((self.pack / "index.tsv").read_text(encoding="utf-8"), before_index)
-        self.assertEqual([d[0] for d in diags], ["direct_kept_previous"]); self.assertIn("沿用手机上已有的", diags[0][1])
+        self.assertEqual([d[0] for d in diags], ["direct_kept_previous"]); self.assertIn("沿用手机上已有的", diags[0][1]); self.assertIn("离线翻译 0 支成功", diags[0][1])
         self.assertEqual((self.info["ios"]["builtBy"], self.info["ios"]["dmshChain"], self.info["ios"]["pack"]), (self.BUILT, cv, "pid0"))
         self.assertNotIn("shaderMiss", self.reasons(cv, ios_miss=3))
         # 反例：旧库头里链号不是本引擎的 → 照换

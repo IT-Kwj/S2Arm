@@ -1242,17 +1242,17 @@ class JobsTests(unittest.TestCase):
                 self.assertIn("直连着色器上限", library.space_budget(self.c, game)["volumes"][0]["note"])
 
     def test_offline_empty_warns(self):
-        # #470：直连库只能运行时现编（shaders/direct/runtime_only.txt，首行原因）→ 完成页一条黄字 direct_offline_empty、文案带原因；没有这个文件 → 不出诊断
+        # #470：直连库只能运行时现编（shaders/direct/runtime_only.txt，首行固定话、次行原因）→ 完成页一条黄字 direct_offline_empty、文案带原因；没有这个文件 → 不出诊断
         import build
         root = self.root / "r470"; (root / "shaders/direct").mkdir(parents=True)
         build.warn_offline_empty(self.c, root)
         self.assertEqual(self.c.job["diagnostics"], [])
-        (root / "shaders/direct/runtime_only.txt").write_text("直连库失败：直连抽取失败（没有改写模块目录）\n第二行不要\n", encoding="utf-8")
+        (root / "shaders/direct/runtime_only.txt").write_text("本款离线直连库为空（离线 0 支），运行时首遇现编\n直连库失败：直连抽取失败（没有改写模块目录）\n后面的行不要\n", encoding="utf-8")
         build.warn_offline_empty(self.c, root)
         d = self.c.job["diagnostics"]
         self.assertEqual([x["code"] for x in d], ["direct_offline_empty"])
         self.assertIn("只能游戏内现编", d[0]["summary"] + d[0].get("detail", "") + str(d[0]))
-        self.assertIn("没有改写模块目录", str(d[0])); self.assertNotIn("第二行不要", str(d[0]))
+        self.assertIn("没有改写模块目录", str(d[0])); self.assertNotIn("后面的行不要", str(d[0])); self.assertNotIn("本款离线直连库为空", str(d[0]))
         # D-P744：给了上一份资源包的库目录、它对这次的链有效（pack/pkg_srcs.direct_src，判法单测在 tests/test_ipa_tail.py ⑩）→ 报「沿用」direct_kept_previous，不报现编；
         #   上一份无效（这里：没有 lib.idx）→ 照报 direct_offline_empty
         cv = "0be3f28548fd"; (root / f"shaders/direct/b-{cv}").mkdir()
