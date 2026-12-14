@@ -3687,7 +3687,6 @@ afbc_draw_rebind:;
           if (tv_was[st][i] != tv[st][i] || ts_was[st][i] != ts[st][i]) {
               char why[200]; snprintf(why, sizeof why, "阶段 %d 项 %u（来源 %d 寄存器 %d）：视图 %p→%p 采样器 %p→%p", st, i, rp_prog_ent(g_prog, st)[i].src_kind, rp_prog_ent(g_prog, st)[i].src_reg, (void *)tv_was[st][i], (void *)tv[st][i], (void *)ts_was[st][i], (void *)ts[st][i]);
               same_red(SM_TEX, why); st = RP_PROG_STAGES; break; }
-      if (afbc_before != afbc_generation()) goto afbc_draw_retry;
       same_tex_store(g_prog, tr && tex_simple && !lib_retry, &t); }
     }
     if (afbc_before != afbc_generation()) goto afbc_draw_retry;
