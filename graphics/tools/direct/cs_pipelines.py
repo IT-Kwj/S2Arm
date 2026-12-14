@@ -264,13 +264,23 @@ def _clonefile(src, dst):
     return bool(_LIBC[0]) and _LIBC[0](os.fsencode(src), os.fsencode(dst), 0) == 0
 
 
-def clone(src, dst):
+def put_same(tmp, dst):
+    """临时件改名到 dst；只给「目标名定死了内容」的地方用（名字是内容哈希 / 缓存键）。Windows 上目标正被别的线程或 metal-tt 读着就不许覆盖（WinError 5 / 32）：
+    目标已在 = 同一份内容先到了，删掉自己的临时件、用现成的（12-13：两条线程同切一个函数，整步基础管线作废、包里一份都没有）。目标不在照抛"""
+    try:
+        os.replace(tmp, dst)
+    except PermissionError:
+        if not dst.is_file(): raise
+        tmp.unlink(missing_ok=True)
+
+
+def clone(src, dst, put=os.replace):
     # 临时件名带进程号 + 线程号：base_pipelines / 本工具用线程池并发出管线，两路碰上同一缓存键时同写一个目标；只带进程号时同进程两条线程共用一个临时件，
     #   先改名的一条把它挪走，后一条 os.replace 报 FileNotFoundError，整阶段软失败、包里一份管线都没有（Ori 2 出包实例）。各写各的临时件，改名原子，后到的覆盖先到的、内容相同
     tmp = dst.with_name(dst.name + f'.{os.getpid()}.{threading.get_ident()}.tmp')
     if not _clonefile(src, tmp):   # APFS 克隆（进程内 clonefile，不起 cp 子进程）；别的文件系统 / 没有这个调用退回普通拷贝
         shutil.copyfile(src, tmp)
-    os.replace(tmp, dst)
+    put(tmp, dst)
 
 
 def main():
@@ -322,7 +332,7 @@ def main():
                 if lib_functions(b).get(fn, ('',))[0] != h: return None
             except (ValueError, struct.error):
                 return None
-            tmp = work / f'{h}.{threading.get_ident()}.metallib'; tmp.write_bytes(b); os.replace(tmp, ml); return ml
+            tmp = work / f'{h}.{threading.get_ident()}.metallib'; tmp.write_bytes(b); put_same(tmp, ml); return ml
 
         def one(job):
             k, ident, fn, mod = job
@@ -351,7 +361,7 @@ def main():
             if rc or not tmp.is_file() or not tmp.stat().st_size:
                 note('fail', (k, rc, text.strip().splitlines()[-1][:160] if text.strip() else '无输出')); return
             if cf:
-                cf.parent.mkdir(parents=True, exist_ok=True); clone(tmp, cf)
+                cf.parent.mkdir(parents=True, exist_ok=True); clone(tmp, cf, put_same)
             os.replace(tmp, dst); note('built', 1)
 
         tk = Ticker('直连库·计算管线', len(jobs))

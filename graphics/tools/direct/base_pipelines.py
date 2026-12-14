@@ -49,7 +49,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from cs_pipelines import container, lib_functions, single_fn_lib, tt_command, tt_suffix, run_tt, clone, sdk_tool, WIN, win_tool, TOOL_STOP, TOOL_WHY   # 同一套库读法与 metal-tt 调法
+from cs_pipelines import container, lib_functions, single_fn_lib, tt_command, tt_suffix, run_tt, clone, put_same, sdk_tool, WIN, win_tool, TOOL_STOP, TOOL_WHY   # 同一套库读法与 metal-tt 调法
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'tools'))
 from pool_workers import cores   # 核数 / 进程池路数唯一来源（tools/pool_workers.py，#1332）
@@ -272,7 +272,7 @@ def main():
                     try:
                         one_lib = single_fn_lib(data, fn); ok = lib_functions(one_lib).get(fn, ('',))[0] == h
                     except (ValueError, struct.error): ok = False
-                    if ok: tmp = work / f'm{h}.{threading.get_ident()}.metallib'; tmp.write_bytes(one_lib); os.replace(tmp, ml)
+                    if ok: tmp = work / f'm{h}.{threading.get_ident()}.metallib'; tmp.write_bytes(one_lib); put_same(tmp, ml)
                 if ml.is_file(): return ml, 'm' + h, consts[fn], False
             sp = work / f's{sh}.metallib'
             with smu:
@@ -317,7 +317,7 @@ def main():
                 try: tmp.write_bytes(lzfse(tmp.read_bytes()))
                 except (OSError, ValueError) as e: return ('-', 'lzfse', str(e)[:160])
             if cf:
-                cf.parent.mkdir(parents=True, exist_ok=True); clone(tmp, cf)
+                cf.parent.mkdir(parents=True, exist_ok=True); clone(tmp, cf, put_same)
             os.replace(tmp, dst); return 'built'
 
         def one(job):
