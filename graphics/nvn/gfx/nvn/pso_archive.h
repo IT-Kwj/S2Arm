@@ -35,6 +35,7 @@ static int g_par_on;
 //   （0xdead10cc）也都死在写里、也留下它（11-23 诊断库 2194 份里 338 份报「the last run died while writing it」），这些设备从此每次起局重编全部管线。
 //   它分不清真崩和被杀，真崩已由崩溃处理器记全机标记，这条去掉：不再留标记；老版本留下的标记起局时删掉、照常写（par_check_dead_write）
 static int g_par_nowrite;
+static _Atomic int g_par_ending;    // 收局写盘中：补编停手、不再记新的，已记下的限时写完（s2a_pso_archive_exit），之后才置 g_par_closing
 static _Atomic int g_par_closing;   // 进程在收局：不再起新的一批写（s2a_pso_archive_exit）
 static pthread_mutex_t g_par_mkmu = PTHREAD_MUTEX_INITIALIZER;   // 起一批写与收局互斥：收局置位之后不再起新的一批
 #define PAR_WRITING @".writing"   // 老版本（11-23 之前）写归档时留的标记文件名：只认来删
@@ -460,31 +461,77 @@ static void par_write_batch(NSArray<NSArray *> *items) {
     atomic_fetch_add(&g_par_written, keys.count);
 }
 static int g_par_writer;                                                 // the writer is running (g_par_mu)
+static NSUInteger g_par_fill_n;                                          // 待写队列最前面有几条是补编的（g_par_mu）：补编排在预热记下的前面写，见 par_note
+static _Atomic uint64_t g_par_item_ns;                                   // 最近一批平均每条写多久：限时写盘按它定一批取几条
+// 取下一批：closing 后不取。deadline = 0 不限时；限时的按每条耗时取「剩下的时间写得完」的条数，一条都写不完就不取
+static NSArray<NSArray *> *par_take(uint64_t deadline) {
+    NSUInteger cap = PAR_BATCH;
+    if (deadline) {
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), per = atomic_load(&g_par_item_ns); if (now >= deadline) return nil;
+        if (per) { uint64_t fit = (deadline - now) / per; if (!fit) return nil; cap = MIN(cap, (NSUInteger)fit); } else cap = 4;   // 还没量过：先写一小批
+    }
+    pthread_mutex_lock(&g_par_mu);
+    NSUInteger n = atomic_load(&g_par_closing) ? 0 : MIN(g_par_todo.count, cap); NSArray *b = n ? [g_par_todo subarrayWithRange:NSMakeRange(0, n)] : nil;
+    if (n) { [g_par_todo removeObjectsInRange:NSMakeRange(0, n)]; g_par_fill_n -= MIN(g_par_fill_n, n); }
+    pthread_mutex_unlock(&g_par_mu);
+    return b;
+}
+static void par_write_timed(NSArray<NSArray *> *b) {
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); par_write_batch(b);
+    atomic_store(&g_par_item_ns, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / b.count);
+}
 static uint64_t g_par_w_t0, g_par_w_n0;
 static void par_writer(void) { @autoreleasepool {
     for (;;) @autoreleasepool {
-        pthread_mutex_lock(&g_par_mu);
-        NSUInteger n = MIN(g_par_todo.count, (NSUInteger)PAR_BATCH); NSArray *batch = n ? [g_par_todo subarrayWithRange:NSMakeRange(0, n)] : nil;
-        if (n && !atomic_load(&g_par_closing)) [g_par_todo removeObjectsInRange:NSMakeRange(0, n)]; else { batch = nil; g_par_writer = 0; }
-        pthread_mutex_unlock(&g_par_mu);
-        if (!batch) break;
-        par_write_batch(batch);   // whatever is noted when the writer comes round, up to PAR_BATCH a file
+        NSArray *batch = par_take(0);
+        if (!batch) {   // 再核一次才下班：取空与置 0 之间可能又记下了新的
+            pthread_mutex_lock(&g_par_mu); int more = g_par_todo.count && !atomic_load(&g_par_closing); if (!more) g_par_writer = 0; pthread_mutex_unlock(&g_par_mu);
+            if (more) continue;
+            break;
+        }
+        par_write_timed(batch);   // whatever is noted when the writer comes round, up to PAR_BATCH a file
     }
 } }
 static void par_note(NSString *key, id desc) {
-    if (g_par_nowrite || atomic_load(&g_par_closing)) return;   // #756：上次死在写归档里，这个系统版本不再写；#618：在收局
+    if (g_par_nowrite || atomic_load(&g_par_ending) || atomic_load(&g_par_closing)) return;   // #756：上次死在写归档里，这个系统版本不再写；#618：在收局
     pthread_mutex_lock(&g_par_mu);
     if (!g_par_todo) g_par_todo = [NSMutableArray array];
-    [g_par_todo addObject:@[key, desc]];
+    // 补编的（par_write_in_place == 2）排在预热记下的前面：预热那几千条写完之前玩家就退出，补编的一条都落不下，下一局又从头补（诊断：34 台 94 局）
+    if (par_write_in_place == 2) [g_par_todo insertObject:@[key, desc] atIndex:g_par_fill_n++]; else [g_par_todo addObject:@[key, desc]];
     int start = !g_par_writer; g_par_writer = 1;
     if (start && !g_par_w_t0) { g_par_w_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); g_par_w_n0 = atomic_load(&g_par_written); }
     pthread_mutex_unlock(&g_par_mu);
     if (start) dispatch_async(s2a_qos_global(S2A_QOS_IO_BG), ^{ par_writer(); });
 }
 // #618：进程正常收局（runtime/src/lifecycle.c s2a_host_shutdown 一开头经 dlsym 调，两个 _exit(0) 出口之前）：不再起新的一批写。
-//   正在写的那一批不等（收局有 1.5 s 兜底，丢一批下次再写），它随 _exit 结束；不留任何标记，下一局照常写
+//   已记下还没写的先限时写完（PAR_EXIT_MS；收局兜底 1.5 s、其余收尾实测 0.1 s 上下），到点就走，剩下的下一局再来；不留任何标记，下一局照常写
+enum { PAR_EXIT_MS = 800, PAR_BG_MS = 3000 };
+static int g_par_exit_ms = PAR_EXIT_MS;   // 单测改短
+static long par_left(void) { pthread_mutex_lock(&g_par_mu); long n = (long)g_par_todo.count; pthread_mutex_unlock(&g_par_mu); return n; }
+// 至多 ms 毫秒把待写的写进归档，返回还剩几条。写在前台优先级的另一个线程上做（后台写手那档在收局时可能排不上），到点不等它：
+//   写到一半的那批随进程结束，索引在批文件写好之后才追加，下一局读不到半份
+static long par_flush_for(int ms, const char *why) {
+    long n0 = g_par_on ? par_left() : 0; uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), dl = t0 + (uint64_t)ms * 1000000;
+    pthread_mutex_lock(&g_par_mu); int busy = g_par_writer; pthread_mutex_unlock(&g_par_mu);
+    if (!n0 && !busy) return 0;
+    uint64_t w0 = atomic_load(&g_par_written); dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        for (;;) @autoreleasepool { NSArray *b = par_take(dl); if (!b) break; par_write_timed(b); }
+        pthread_mutex_lock(&g_par_wmu); pthread_mutex_unlock(&g_par_wmu);   // 后台写手手上那一批也等它写完
+        dispatch_semaphore_signal(sem);
+    });
+    long late = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms * 1000000)), left = par_left();
+    MLOG("pipeline archive: writing what was noted, at the %s: %ld waiting, %llu written, %ld left for the next run, %.0f ms (limit %d ms%s)", why, n0,
+         (unsigned long long)(atomic_load(&g_par_written) - w0), left, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6, ms, late ? ", reached" : "");
+    return left;
+}
+// 进后台（ios/app.m，图形停好之后、系统给的后台时间之内）：系统随时可能收走进程，先把记下的写了；不停写、回前台照常
+void s2a_pso_archive_background(void);
+__attribute__((visibility("default"), used)) void s2a_pso_archive_background(void) { par_flush_for(PAR_BG_MS, "switch to the background"); }
 void s2a_pso_archive_exit(void);
 void s2a_pso_archive_exit(void) {
+    atomic_store(&g_par_ending, 1);
+    par_flush_for(g_par_exit_ms, "run end");
     par_footprint_mark("run end");   // 收局常驻（同首帧那行一起判预建没往上加）
     pthread_mutex_lock(&g_par_mkmu);
     atomic_store(&g_par_closing, 1);

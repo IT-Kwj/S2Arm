@@ -15065,7 +15065,9 @@ int nvn_pso_prebuild(long *lines, uint64_t *compiled, uint64_t *written) {
 //   （par_compute_wait，诊断里一停 5–60 秒），之后才进本机归档。这里不等首遇：首帧过后在后台按出包同一份清单（映射表里阶段为 compute 的键 = cs_pipelines.py compute_keys）
 //   逐支编、写进本机归档（同预热的写法：par_write_in_place → par_note → 写手），下一次首遇从本机归档取。只等开局一段：开局那一段照旧由预热（种子里的 C 行）在首帧前建，
 //   这里一条都不挡首帧。描述同 par_compute_（只设 computeFunction），键同 par_ckey(cs, 0)：与随包那份同键，出包机日后出得了这个目标、随包有了，这里就不再做。
-//   一次一支、后台 QoS，游戏自己在编管线（g_par_inflight > 0）时先让；收局（g_par_closing）就停，已写进的留着，下一局按本机归档已有的跳过、接着补。
+//   一次一支、后台 QoS，游戏自己在编管线（g_par_inflight > 0）时先让；收局（g_par_ending）就停，已写进的留着，下一局按本机归档已有的跳过、接着补。
+//   让路与限速（bf_pace）：设备已发热（严重及以上）或这一秒的出帧掉到本局最好那一秒的九成以下，就先不编；至多连让 BF_HOLD_MS，之后放一支过去（一直掉帧的游戏也补得完）。
+//   不掉帧时编一支歇两支的时间（占一颗核至多三分之一）
 //   采样模拟变体（fc ≠ 0）与张量网络程序不补（出包同样不出：前者首遇按需建，后者从不派发）。DM_BUNDLE_FILL=0 关
 static _Atomic int g_bf_state;   // 0 没起 / 1 在跑 / 2 做完 / 3 不用做
 static _Atomic uint64_t g_bf_todo, g_bf_compiled, g_bf_hit, g_bf_skip, g_bf_fail, g_bf_yield;
@@ -15086,6 +15088,27 @@ static NSArray<NSString *> *bf_todo_of(NSDictionary<NSString *, NSString *> *shm
     [o sortUsingSelector:@selector(compare:)];
     return o;
 }
+enum { BF_HOLD_MS = 10000, BF_REST = 2, BF_REST_MAX_MS = 1000 };
+static _Atomic uint64_t g_bf_held, g_bf_held_ns, g_bf_rest_ns;
+typedef struct { uint64_t t, f; double best, cur; } bf_rate;   // 出帧速率：每满一秒算一次
+// 纯函数（单测直接判）：记一次（时刻 ns、帧号），返回这一刻算不算吃紧。thermal：0 正常 1 偏热 2 严重 3 危急，-1 不知道
+static int bf_tight(bf_rate *r, uint64_t now, uint64_t frame, int thermal) {
+    if (!r->t) { r->t = now; r->f = frame; }
+    else if (now - r->t >= 1000000000ull) {
+        r->cur = (double)(frame - r->f) * 1e9 / (double)(now - r->t); r->t = now; r->f = frame;
+        if (r->cur > r->best) r->best = r->cur;
+    }
+    return thermal >= 2 || (r->best >= 10 && r->cur < r->best * 0.9);   // 还没出过像样的帧率时不判
+}
+static void bf_pace(bf_rate *r, uint64_t spent) {
+    uint64_t t0 = bp_now(), rest = spent * BF_REST; if (rest > BF_REST_MAX_MS * 1000000ull) rest = BF_REST_MAX_MS * 1000000ull;
+    while (!atomic_load(&g_par_ending) && !atomic_load(&g_par_closing) && bp_now() - t0 < rest) usleep(5000);
+    atomic_fetch_add(&g_bf_rest_ns, bp_now() - t0);
+    uint64_t t1 = bp_now(); int held = 0;
+    while (!atomic_load(&g_par_ending) && !atomic_load(&g_par_closing) && bp_now() - t1 < BF_HOLD_MS * 1000000ull
+           && bf_tight(r, bp_now(), atomic_load(&g_cur_frame), (int)NSProcessInfo.processInfo.thermalState)) { held = 1; usleep(50000); }
+    if (held) { atomic_fetch_add(&g_bf_held, 1); atomic_fetch_add(&g_bf_held_ns, bp_now() - t1); }
+}
 static void bf_run(void) { @autoreleasepool {
     const char *ev = getenv("DM_BUNDLE_FILL");
     pthread_mutex_lock(&g_par_mu); unsigned long bh = (unsigned long)g_par_bhave.count; NSSet<NSString *> *have = [g_par_have copy] ?: [NSSet set]; pthread_mutex_unlock(&g_par_mu);
@@ -15095,27 +15118,30 @@ static void bf_run(void) { @autoreleasepool {
     if (!todo.count) { atomic_store(&g_bf_state, 2); MLOG("pipeline bundle fill: the package has no compute pipeline archive for this OS (%s), and every compute pipeline is already in this device's archive", g_par_bdir.UTF8String ?: "?"); return; }
     MLOG("pipeline bundle fill: the package has no compute pipeline archive for this OS (%s): %lu compute pipelines to build into this device's archive in the background, one at a time (%lu already there)",
          g_par_bdir.UTF8String ?: "?", (unsigned long)todo.count, (unsigned long)have.count);
-    uint64_t t0 = bp_now(); unsigned long i = 0;
+    uint64_t t0 = bp_now(); unsigned long i = 0; bf_rate rate = {0};
     for (NSString *pc in todo) {
-        if (atomic_load(&g_par_closing)) break;
-        while (atomic_load(&g_par_inflight) > 0 && !atomic_load(&g_par_closing)) { atomic_fetch_add(&g_bf_yield, 1); usleep(20000); }   // 游戏自己在编：先让
+        if (atomic_load(&g_par_ending) || atomic_load(&g_par_closing)) break;
+        while (atomic_load(&g_par_inflight) > 0 && !atomic_load(&g_par_ending) && !atomic_load(&g_par_closing)) { atomic_fetch_add(&g_bf_yield, 1); usleep(20000); }   // 游戏自己在编：先让
+        uint64_t tc = bp_now();
         @autoreleasepool {
             NvShader *cs = warm_shader(pc, 5); NSError *e = nil;
             if (!cs || cs->tensor == 1 || !cs->fn) { atomic_fetch_add(&g_bf_skip, 1); }
             else {
                 uint64_t c0 = atomic_load(&g_par_compiled);
-                par_write_in_place = 1; id ps = par_compute(cs->fn, par_ckey(cs, 0), &e); par_write_in_place = 0;
+                par_write_in_place = 2; id ps = par_compute(cs->fn, par_ckey(cs, 0), &e); par_write_in_place = 0;   // 2 = 补编的，排在预热记下的前面写（par_note）
                 if (!ps) { if (atomic_fetch_add(&g_bf_fail, 1) < 4) MLOG("【黄】 pipeline bundle fill: compute pipeline %s failed: %s", pc.UTF8String, e.localizedDescription.UTF8String ?: "?"); }
                 else atomic_fetch_add(atomic_load(&g_par_compiled) > c0 ? &g_bf_compiled : &g_bf_hit, 1);
             }
         }
+        bf_pace(&rate, bp_now() - tc);
         if (!(++i % 64)) { sh_release_unused(); MLOG("pipeline bundle fill: %lu of %lu done (%llu compiled), %.1f s", i, (unsigned long)todo.count, (unsigned long long)atomic_load(&g_bf_compiled), (bp_now() - t0) / 1e9); }
     }
     sh_release_unused();
     par_drain();   // 写手写完才算补完（之后 App 被杀，下一局照样命中）
-    MLOG("pipeline bundle fill %s: %lu of %lu compute pipelines, %llu compiled, %llu were already compiled in this run, %llu skipped (not loadable / tensor network), %llu failed, gave way to the game's own compiles %llu times, %.1f s",
-         atomic_load(&g_par_closing) ? "stopped at the run's end" : "done", i, (unsigned long)todo.count, (unsigned long long)atomic_load(&g_bf_compiled), (unsigned long long)atomic_load(&g_bf_hit),
-         (unsigned long long)atomic_load(&g_bf_skip), (unsigned long long)atomic_load(&g_bf_fail), (unsigned long long)atomic_load(&g_bf_yield), (bp_now() - t0) / 1e9);
+    MLOG("pipeline bundle fill %s: %lu of %lu compute pipelines, %llu compiled, %llu were already compiled in this run, %llu skipped (not loadable / tensor network), %llu failed, gave way to the game's own compiles %llu times, held back %llu times for heat or a low frame rate (%.1f s), rested %.1f s, %.1f s in all",
+         atomic_load(&g_par_ending) || atomic_load(&g_par_closing) ? "stopped at the run's end" : "done", i, (unsigned long)todo.count, (unsigned long long)atomic_load(&g_bf_compiled), (unsigned long long)atomic_load(&g_bf_hit),
+         (unsigned long long)atomic_load(&g_bf_skip), (unsigned long long)atomic_load(&g_bf_fail), (unsigned long long)atomic_load(&g_bf_yield),
+         (unsigned long long)atomic_load(&g_bf_held), atomic_load(&g_bf_held_ns) / 1e9, atomic_load(&g_bf_rest_ns) / 1e9, (bp_now() - t0) / 1e9);
     atomic_store(&g_bf_state, 2);
 } }
 // 开局预热做完（warm_finish）或没有预热清单（warm_start）时调：首帧之后才开工
