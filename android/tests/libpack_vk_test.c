@@ -470,6 +470,10 @@ int main(void) {
 
     struct s2a_libpack *lp = NULL;
     CHECK(s2a_libpack_open(&lp, g_dir) == 1 && lp, "open fixture pack → 1");
+    {   // 夹具手数：5 条记录、1 个分片、其中 2 条是 SPIR-V（第三键只有反射，不算一支）
+        uint32_t nr = 0, ns = 0, np = 0; s2a_libpack_counts(lp, &nr, &ns, &np);
+        CHECK(nr == 5 && ns == 1 && np == 2, "counts: 5 records, 1 shard, 2 shaders");
+    }
 
     // ---- s2a_libpack_open_root：引擎开库与 App 扫库共用的判据（资源根 → 本版 / 旧版 / 没有 / 坏）----
     {

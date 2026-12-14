@@ -1684,16 +1684,11 @@ static __attribute__((noinline)) int tex_check_dirty(struct rp_tex *x, const tex
                 if (settled && !x->unarmed) { x->log_proven_ok = 1; x->log_proven_ser = rser; }
             } else {
                 x->log_proven_ok = 0;
-                int st_hit = 1;
-                const uint64_t ev_ser = vt_lser(&st_hit);
-                if (settled && st_hit) {
-                    g_rtls.cur_dirty_from_log = 1;
-                    g_rtls.cur_dirty_ev_ser = ev_ser;
-                } else {
-                    g_rtls.cur_dirty_from_log = 0;
-                    g_rtls.cur_dirty_ev_ser = 0;
-                    g_rtls.up_all_late_proven = 0;
-                }
+                // 这条写的序号取下界「证明序号 + 1」：证明干净时 ≤ 证明序号的写都已发布、也都被这个游标读过，之后读到的命中必然更晚。
+                //   与此刻有没有别的写正写到一半无关——要求读的那一刻已写完，会把判定后才到的写误报成漏判（vivo 一局 72 次里 1 次）。
+                //   没有证明（log_proven_ok = 0）时 note_upload_late 先看 cur_up_proven_ok，不会用到这个值。
+                g_rtls.cur_dirty_from_log = 1;
+                g_rtls.cur_dirty_ev_ser = x->log_proven_ser + 1;
             }
             rp_perf_add(RP_PERF_TEX_LOG_N, 1); rp_perf_add(RP_PERF_TEX_LOG_EV, q.ev);
             return q.hit && (!q.runs || !tex_bytes_unchanged(x, t, &runs));

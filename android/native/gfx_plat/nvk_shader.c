@@ -1121,7 +1121,9 @@ static void fill_facts(const struct rp_shader_req *q, const struct s2a_direct_co
     //   出包预编库的程序不改写 z，两条路必须同一种算法，否则同一几何的深度不逐位相等，先画深度、再按「深度相等」画的引擎
     //   在预编 / 现编程序混用时整块画不上（11-15 王国之泪用预编库整屏发暗，二分下去「两段同时开才坏」）
     g->has_depth_mode = 1; g->depth_mode = !rp_depth_zero() && depth_clip_cap() != 1;
-    g->has_y_negate = 1; g->y_negate = rp_origin_lower_left();
+    // 片元坐标一律不翻，同 iOS 与出包预编库：左下原点时后端用正高视口，存储第 0 行就是画面底行，Vulkan 的 gl_FragCoord.y 已经从底往上数。
+    //   再让翻译器翻一次会读支持缓冲里没人填的视口高（0），片元行号变成负数：按屏幕分块查光源表的游戏只有底下 64 行有光（#3178）。
+    g->has_y_negate = 1; g->y_negate = 0;
     g->has_origin = 1; g->origin_upper_left = 1;
     g->has_halve_primitive_id = 1; g->halve_primitive_id = g->topology && q->prim == 0x7u;
     g->has_cb_draw_params = 1; g->cb_draw_params = pc->shader_draw_parameters;
@@ -1776,11 +1778,10 @@ static int depth_clip_cap(void) {   // 1 = 有；能力还没取到时按没有�
     return c;
 }
 // 状态闸：每条闸一位。非对齐若是唯一条件，可以尝试带 SSBO 窗口合同的库件。
-enum { LPG_DEPTH = 1, LPG_ORIGIN = 2, LPG_ALPHA = 4, LPG_A2C = 8, LPG_DUAL = 16, LPG_UNALIGNED = 32, LPG_ADV = 64, LPG_N = 7 };
+enum { LPG_DEPTH = 1, LPG_ALPHA = 2, LPG_A2C = 4, LPG_DUAL = 8, LPG_UNALIGNED = 16, LPG_ADV = 32, LPG_N = 6 };
 static unsigned libpack_gate_mask(const struct s2a_compile_graphics_src *g) {
     unsigned m = 0;
     if (g->depth_mode && !depth_clip_cap()) m |= LPG_DEPTH;
-    if (g->y_negate) m |= LPG_ORIGIN;
     if (g->alpha_test_compare && strcmp(g->alpha_test_compare, "Always")) m |= LPG_ALPHA;
     if (g->alpha_to_coverage_enable) m |= LPG_A2C;
     if (g->dual_source_blend) m |= LPG_DUAL;
@@ -2023,6 +2024,22 @@ enum { LP_ST_UNSEEN, LP_ST_OPEN, LP_ST_MISSING, LP_ST_BAD, LP_ST_STALE };
 static _Atomic int g_lp_state;
 static const char *const k_lp_state[] = {"没查过", "已打开", "不在", "坏", "旧版"};
 static void lp_memo_clear_locked(void);
+// 「包里带了几支着色器」一行，直接写进宿主日志：nvn_plat_log 的普通行只进系统日志，玩家诊断里收不到，
+//   数残缺包时安卓一台都算不进来。开头与 iOS（nvn_mtl.m lp_pack_get）逐字相同，收取端一起数。
+//   开库时写一次；之后随「程序累计」的 5 秒窗口，新程序比上次写时多了四分之一（至少 20 支）再写，一局几十行封顶。
+//   应有条数：现在的安卓包里没有记，如实写不知道。
+static struct { uint32_t records, shards, shaders; char dir[1200]; } g_lp_count;   // g_lp_mu 下写，开库后不变（换根重开时重写）
+static size_t lp_count_text(char *b, size_t bn) {
+    const int n = snprintf(b, bn, "[s2a] direct library container: %u records in %u shards (%s/lib.idx) 库%s，着色器 %u 支、应有不知道；累计 命中 %llu / 没有 %llu / 拒收 %llu / 跨局缓存 %llu / 现编 %llu / 失败 %llu\n",
+        g_lp_count.records, g_lp_count.shards, g_lp_count.dir, k_lp_state[atomic_load(&g_lp_state)], g_lp_count.shaders,
+        (unsigned long long)atomic_load(&g_n_libpack), (unsigned long long)s2a_libpack_misses(), (unsigned long long)(s2a_libpack_rejects() + atomic_load(&g_n_libpack_bad)),
+        (unsigned long long)atomic_load(&g_n_cache), (unsigned long long)atomic_load(&g_n_compiled), (unsigned long long)atomic_load(&g_n_failed));
+    return n < 0 ? 0 : (size_t)n < bn ? (size_t)n : bn - 1;
+}
+static void lp_count_log_locked(void) {
+    char b[1600]; const size_t n = lp_count_text(b, sizeof b);
+    (void)!write(STDERR_FILENO, b, n);   // 一行一次写出：托管层也往同一个文件写
+}
 static struct s2a_libpack *libpack_for_locked(const char *root) {
     static struct s2a_libpack *lp; static char lp_root[1024], said_root[1024]; static int lp_red;
     if (!lp || strcmp(lp_root, root)) {
@@ -2033,13 +2050,17 @@ static struct s2a_libpack *libpack_for_locked(const char *root) {
         lp = NULL;
         int orc = s2a_libpack_open_root(&lp, root, dir, sizeof dir, stale, sizeof stale);   // 与 App 扫库同一判据（libpack_vk.h）
         if (orc == S2A_LIBPACK_ROOT_OPEN) { snprintf(lp_root, sizeof lp_root, "%s", root); atomic_store(&g_lp_state, LP_ST_OPEN);
-            char b[1300]; snprintf(b, sizeof b, "出包预编库已打开：%s", dir); nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", b); }
+            char b[1300]; snprintf(b, sizeof b, "出包预编库已打开：%s", dir); nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", b);
+            s2a_libpack_counts(lp, &g_lp_count.records, &g_lp_count.shards, &g_lp_count.shaders);
+            snprintf(g_lp_count.dir, sizeof g_lp_count.dir, "%s", dir); lp_count_log_locked(); }
         else {
             lp_root[0] = 0;
             atomic_store(&g_lp_state, orc == S2A_LIBPACK_ROOT_BAD ? LP_ST_BAD : orc == S2A_LIBPACK_ROOT_STALE ? LP_ST_STALE : LP_ST_MISSING);
             if (orc == S2A_LIBPACK_ROOT_BAD) { if (!lp_red++) red1("libpack_container_rejected", dir); }
             else if (strcmp(said_root, root)) {   // 不在 / 旧版：每个资源根只说一次（之后每次取程序都还会再试开，不重复打）
                 snprintf(said_root, sizeof said_root, "%s", root);
+                g_lp_count.records = g_lp_count.shards = g_lp_count.shaders = 0;
+                snprintf(g_lp_count.dir, sizeof g_lp_count.dir, "%s", dir); lp_count_log_locked();   // 不在 / 旧版也写：0 条
                 char b[2048];   // 旧版那句要放下 stale（≤255）+ dir（≤1199）+ 说明
                 if (orc == S2A_LIBPACK_ROOT_STALE)
                     snprintf(b, sizeof b, "【黄】出包预编库是旧版：包里是 %s，本版要 %s（App 更新换了着色器链号，这个包要重新出；本局首遇的程序只能靠跨局缓存或现场编）", stale, dir);
@@ -2672,7 +2693,7 @@ static void prog_tally_text(char *b, size_t bn) {
 // 状态闸读数一行（与「程序累计」同一节拍）：哪几条闸把程序挡在出包预编库之外。
 //   闸位集合 → 「透明测试+存储缓冲不对齐」这样的名字；直方图按「被挡下」的份数取前 5 名（并列按位集合小的在前），0 号格是放行。
 static void lp_gate_name(unsigned mask, char *b, size_t bn) {
-    static const char *const k_name[LPG_N] = {"深度模式", "窗口原点左下", "透明测试", "透明转覆盖", "双源混合", "存储缓冲不对齐", "高级混合"};
+    static const char *const k_name[LPG_N] = {"深度模式", "透明测试", "透明转覆盖", "双源混合", "存储缓冲不对齐", "高级混合"};
     size_t o = 0; b[0] = 0;
     for (int i = 0; i < LPG_N && o < bn; i++) if (mask >> i & 1) o += (size_t)snprintf(b + o, bn - o, "%s%s", o ? "+" : "", k_name[i]);
 }
@@ -2741,6 +2762,11 @@ void rp_shader_tally_window(void) {
     uint64_t pn = 0; for (unsigned i = 0; i < NVK_PIPE_CREATION_BUCKETS; i++) pn += ps[i].created;
     static uint64_t last_p = UINT64_MAX;
     if (n != last) { last = n; char b[640]; prog_tally_text(b, sizeof b); nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", b); }
+    static uint64_t next_host = 20;   // 宿主日志那行的下一个节拍（见 lp_count_text）
+    if (n >= next_host) {
+        next_host = n + (n / 4 > 20 ? n / 4 : 20);
+        pthread_mutex_lock(&g_lp_mu); if (g_lp_count.dir[0]) lp_count_log_locked(); pthread_mutex_unlock(&g_lp_mu);
+    }
     if (pn != last_p) {   // 管线建（累计，只数真调 vkCreate 的）：预热带 / 绘制时首遇，图形与计算分开，次数与墙钟毫秒
         last_p = pn; char b[320];
         snprintf(b, sizeof b, "管线建累计：图形 预热 %llu 条 %.1f 毫秒、绘制时首遇 %llu 条 %.1f 毫秒；计算 预热 %llu 条 %.1f 毫秒、绘制时首遇 %llu 条 %.1f 毫秒",
@@ -2753,6 +2779,7 @@ void rp_shader_tally_window(void) {
 void nvk_shader_test_tally_line(char *out, size_t n) { if (out && n) prog_tally_text(out, n); }
 // 测试读数：事实复用放宽开关当下的取值（进程内首次读取），*dflt 回生产缺省——缺省值不在测试里写死，--fact-wide-default 进程只比对两者是否一致
 int nvk_shader_test_fact_wide(int *dflt) { if (dflt) *dflt = NVK_FACT_WIDE_DEFAULT ? 1 : 0; return fact_wide(); }
+void nvk_shader_test_count_line(char *out, size_t n) { if (out && n) { pthread_mutex_lock(&g_lp_mu); lp_count_text(out, n); pthread_mutex_unlock(&g_lp_mu); } }
 void nvk_shader_test_gate_line(char *out, size_t n) { if (out && n) lp_gate_text(out, n); }
 void nvk_shader_test_gate_probe_line(char *out, size_t n) { if (out && n && !lp_gate_probe_text(out, n)) out[0] = 0; }
 void nvk_shader_test_ssbo_line(char *out, size_t n) { if (out && n && !lp_ssbo_text(out, n)) out[0] = 0; }
@@ -3658,7 +3685,7 @@ static uint64_t input_sig(const struct rp_shader_req *q, const struct s2a_direct
     MIX(canon && (alpha == 0 || alpha >= 8) ? 8 : alpha); { uint32_t ar; float r = rp_S.color.alpha_func >= 1 && rp_S.color.alpha_func <= 7 ? rp_S.alpha_ref : 0.0f; memcpy(&ar, &r, 4); MIX(ar); }
     MIX(rp_S.ms.a2c ? 1 : 0); MIX(rp_S.ms.a2c_dither ? 1 : 0);
     MIX(graphics_dual_source_blend());
-    MIX(rp_depth_zero()); MIX(rp_origin_lower_left()); MIX(pc->shader_draw_parameters);
+    MIX(rp_depth_zero()); MIX(pc->shader_draw_parameters);
     { int any = 0, un = 0;
       const int unused = gfx_ssbo_align(q, pc, stage_nst(stages), 0, &any, &un);
       MIX(any); MIX(un | (unused << 1)); MIX(pc->storage_buffer_offset_alignment); }   // 真对齐与未用槽放行可能选用不同程序

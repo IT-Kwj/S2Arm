@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'graphics/tools/direct'))
 import pso_layout   # noqa: E402  fmt_bad：与宿主 pso_key_fmt_bad 同判据
 KEY = re.compile(r'[0-9a-f]{16}(_b)?$')
+COMMIT = re.compile(r'(?<= )commit=\S* ')   # 种子首行里的提交号
 TID = re.compile(r'0[0-9A-F]{15}$')
 FROZEN = {}   # 冻结来源（来源表「冻结」行）：名字 → 上游提交；镜像是本地原样建的库，种子首行记上游提交
 MASS_MIN = 10   # 一个来源原有份数不少于它、这一轮要撤超过一半时，按「一次撤掉绝大多数」处理（不删、报红）
@@ -185,7 +186,8 @@ def main():
             text = f'# source: repo={s["repo"]} commit={commit} license={s["license"]} author={s["name"]} path={rel}\n' \
                    f'# 外部公开清单（只有标识与管线描述）：tools/ext_pso_collect.py 生成，勿手改；出包时按本包直连库的键滤\n' + '\n'.join(keep) + '\n'
             out = a.seeds / tid / f'ext_{s["name"]}.tsv'
-            if out.is_file() and out.read_text(encoding='utf-8') == text: continue
+            # 只有首行的提交号变了不算变：旧文件记的提交里就是这份内容，照留。原先上游每提交一次，一千多款全部改写，整包跟着重压、重传
+            if out.is_file() and COMMIT.sub('', out.read_text(encoding='utf-8'), count=1) == COMMIT.sub('', text, count=1): continue
             out.parent.mkdir(parents=True, exist_ok=True); tmp = out.with_name(out.name + f'.{os.getpid()}.tmp')
             tmp.write_text(text, encoding='utf-8'); os.replace(tmp, out); changed += 1
         had = [d for d in (a.seeds.iterdir() if a.seeds.is_dir() else []) if (d / f'ext_{s["name"]}.tsv').is_file()]

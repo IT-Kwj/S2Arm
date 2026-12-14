@@ -260,7 +260,9 @@ def ios_runtime_only(c, gid):
         return False
 
 
-EXTRACT_LOST = ((0, 8, 0), (0, 8, 2))   # 在 Windows 上出包会丢掉一路抽取的发布版（首、尾）；只有这几版出的包才去读随包计数
+# 残缺库可能记着的启动器版本（首、尾）；只有记着这几版的包才去读随包计数。0.8.0–0.8.2 在 Windows 上出包会丢掉一路抽取；
+#   0.8.3 自己不丢，但「更新这款」会把旧版留在缓存里的残缺库直接换上、记成 0.8.3（sgrade_bf.extract_complete：0.8.4 起取缓存时核抽全没有）
+EXTRACT_LOST = ((0, 8, 0), (0, 8, 3))
 
 
 def ios_extract_lost(c, gid, built):

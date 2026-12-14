@@ -1237,7 +1237,11 @@ static void graphics_fact_reuse_test(void) {
     CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 1, "reset strict-state fixture");
 #define STRICT_GFX(label, change) do { int before=compiler_calls; change; CHECK(!rp_shader_resolve(&q,&p) && compiler_calls==before+1, "strict graphics state: " label); } while (0)
     STRICT_GFX("depth mode", fixture_depth_zero=1);
-    STRICT_GFX("Y negate", fixture_origin_lower_left=1);
+    {   // 窗口原点不进程序：后端按原点摆视口，片元坐标不用再翻，换原点沿用同一份（#3178）
+        const struct rp_prog *same = p; int calls = compiler_calls; fixture_origin_lower_left = 1;
+        CHECK(!rp_shader_resolve(&q, &p) && p == same && compiler_calls == calls, "window origin does not fork the program");
+        CHECK(strstr(captured, "\"yNegateEnabled\":false") != NULL, "fragment coordinates are never flipped by the translator");
+    }
     STRICT_GFX("alpha comparison", rp_S.color.alpha_func=2);
     STRICT_GFX("alpha reference", rp_S.alpha_ref=0.5f);
     STRICT_GFX("alpha coverage", rp_S.ms.a2c=1);
@@ -1260,7 +1264,7 @@ static void graphics_fact_reuse_test(void) {
       if (!fc[0] && !fc[1]) CHECK(!rp_shader_resolve(&q,&p) && compiler_calls==before+1,"reset clears aliases and dependency index before next resolve"); }
     rp_shader_reset();
     CHECK(shader_release_count==shader_load_count,"second session releases each shader once");
-    fixture_depth_zero=fixture_origin_lower_left=0;
+    fixture_depth_zero=fixture_origin_lower_left=rp_S.ms.a2c_dither=0;
     fake_gs_success = fake_gs_fact_deps = 0; separate_fixture = 0; fake_reg_changes = 1;
     rp_shader_reset(); rp_state_reset();
 }
@@ -1753,7 +1757,7 @@ static int graphics_canon_alias_test(void) {
     struct rp_shader_req q = {.prim = 4};
     const struct rp_prog *a = NULL, *b = NULL;
     CHECK(!rp_shader_resolve(&q, &a) && a, "variant fixture creates representative cache file");
-    fixture_origin_lower_left = 1;
+    rp_S.ms.a2c_dither = 1;
     CHECK(!rp_shader_resolve(&q, &b) && b && b != a, "variant fixture creates distinct identity with equal result bytes");
     if (!a || !b || a == b) return 1;
     uint8_t variant[32]; memcpy(variant, b->identity, sizeof variant);
@@ -1761,21 +1765,21 @@ static int graphics_canon_alias_test(void) {
     nvk_prog_warm_save();
 
     // 先真实采用一次结果合并，让磁盘里的变体在下一局成为已知 alias。
-    rp_shader_reset(); fixture_origin_lower_left = 0;
+    rp_shader_reset(); rp_S.ms.a2c_dither = 0;
     CHECK(nvk_prog_warm_load() == 2, "variant fixture reloads both inputs");
     CHECK(!rp_shader_resolve(&q, &a) && a, "variant representative resolves");
-    fixture_origin_lower_left = 1;
+    rp_S.ms.a2c_dither = 1;
     CHECK(!rp_shader_resolve(&q, &b) && b == a, "variant shares the original result on disk");
     nvk_prog_warm_save();
 
-    rp_shader_reset(); fixture_origin_lower_left = 0;
+    rp_shader_reset(); rp_S.ms.a2c_dither = 0;
     struct nvk_prog_rec rec = {0};
     CHECK(nvk_prog_warm_load() == 2, "known alias loads alongside its representative");
     CHECK(nvk_prog_warm_take(&rec) && !rec.alias && !nvk_prog_warm_build(&rec), "representative publishes first");
     CHECK(nvk_prog_warm_take_alias(&rec) && rec.alias && !memcmp(rec.identity, variant, sizeof variant) &&
           !nvk_prog_warm_build(&rec), "alias publishes under its own exact identity");
     CHECK(!rp_shader_resolve(&q, &a) && a, "representative adopts its prepublished result");
-    fixture_origin_lower_left = 1;
+    rp_S.ms.a2c_dither = 1;
     CHECK(!rp_shader_resolve(&q, &b) && b == a, "different exact identity shares result without sharing its note proof");
     struct nvk_prog_warm_stats stats;
     nvk_prog_warm_stats(&stats);
@@ -1800,7 +1804,7 @@ static void graphics_c1_full_test(void) {
     gs_c1_len = 0x200; for (unsigned st = 0; st < 3; st++) gs_source_ex(st, 8, 0x44, kl[st]);
     gs_c1_len = 0x100;
     fake_gs_success = 1; fake_gs_fact_deps = 0; fake_gs_result_tag = 0; separate_fixture = 0; fake_reg_changes = 0;
-    fixture_depth_zero = fixture_origin_lower_left = 0;
+    fixture_depth_zero = rp_S.ms.a2c_dither = 0;
     struct nvk_prog_warm_stats w0, w1, w2; nvk_prog_warm_stats(&w0);
     struct rp_shader_req q = {0}; q.prim = 4; const struct rp_prog *p = NULL;
     alias_bind(ks); bind_pools(100);
@@ -1828,7 +1832,7 @@ static void graphics_alias_test(int flag_on) {
     rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset();
     for (unsigned st = 0; st < 3; st++) { gs_source_ex(st, 0, 0x11, k1[st]); gs_source_ex(st, 0, 0x22, k2[st]); }
     fake_gs_success = 1; fake_gs_fact_deps = 0; fake_gs_result_tag = 1; separate_fixture = 0; fake_reg_changes = 0;   // 结果带 1 位数字的标记字段：换标记 = 摘要变、长度不变
-    fixture_depth_zero = fixture_origin_lower_left = 0;
+    fixture_depth_zero = rp_S.ms.a2c_dither = 0;
     alias_bind(k1); bind_pools(100);
     struct rp_shader_req q = {0}; q.prim = 4;
     const struct rp_prog *a = NULL, *b = NULL, *c = NULL, *d = NULL;
@@ -1837,9 +1841,9 @@ static void graphics_alias_test(int flag_on) {
     CHECK(!rp_shader_resolve(&q, &a) && a && compiler_calls == 1, "alias[%s] s1: A compiles live", tag);
     fixture_depth_zero = 1;                                                    // B：只差深度模式 → 身份不同，结果与 A 逐位相同
     CHECK(!rp_shader_resolve(&q, &b) && b && b != a && compiler_calls == 2, "alias[%s] s1: B (other identity, same result) compiles live", tag);
-    fixture_depth_zero = 0; fixture_origin_lower_left = 1; fake_gs_result_tag = 2;   // C：身份不同，结果也不同（同长度、摘要不同）
+    fixture_depth_zero = 0; rp_S.ms.a2c_dither = 1; fake_gs_result_tag = 2;   // C：身份不同，结果也不同（同长度、摘要不同）
     CHECK(!rp_shader_resolve(&q, &c) && c && compiler_calls == 3, "alias[%s] s1: C (other identity, other result) compiles live", tag);
-    fixture_origin_lower_left = 0; fake_gs_result_tag = 1; alias_bind(k2);     // D：同一份结果，来源的 c1 内容不同
+    rp_S.ms.a2c_dither = 0; fake_gs_result_tag = 1; alias_bind(k2);     // D：同一份结果，来源的 c1 内容不同
     CHECK(!rp_shader_resolve(&q, &d) && d && compiler_calls == 4, "alias[%s] s1: D (same result, other c1) compiles live", tag);
     CHECK(s2a_program_cache_drain(5000) == 0, "alias[%s] s1: cache writes drained", tag);
     rp_shader_reset();
@@ -1862,11 +1866,11 @@ static void graphics_alias_test(int flag_on) {
               "alias[off] s2: B reads its own file and builds its own shaders (reads %d, shaders %d)", (int)(s2a_program_cache_hits() - hits0), shader_load_count);
     }
     uint64_t hits1 = s2a_program_cache_hits(); int loads1 = shader_load_count;
-    fixture_depth_zero = 0; fixture_origin_lower_left = 1;                      // C：结果不同 → 不合并
+    fixture_depth_zero = 0; rp_S.ms.a2c_dither = 1;                      // C：结果不同 → 不合并
     CHECK(!rp_shader_resolve(&q, &c2) && c2 && c2 != a2 && c2 != b2 && compiler_calls == 0 && s2a_program_cache_hits() == hits1 + 1 && shader_load_count == loads1 + 3,
           "alias[%s] s2: different result is not merged (reads its own file, builds its own shaders)", tag);
     hits1 = s2a_program_cache_hits(); loads1 = shader_load_count;
-    fixture_origin_lower_left = 0; alias_bind(k2);                              // D：结果相同、c1 不同 → 不合并
+    rp_S.ms.a2c_dither = 0; alias_bind(k2);                              // D：结果相同、c1 不同 → 不合并
     CHECK(!rp_shader_resolve(&q, &d2) && d2 && d2 != a2 && compiler_calls == 0 && s2a_program_cache_hits() == hits1 + 1 && shader_load_count == loads1 + 3,
           "alias[%s] s2: different c1 is not merged (reads its own file, builds its own shaders)", tag);
     // —— 本局收尾后再来（常驻的程序没了）：合并的只是「谁先来谁常驻」，不是永久指向 ——
@@ -1885,7 +1889,7 @@ static void graphics_alias_test(int flag_on) {
     rp_shader_reset();
     CHECK(shader_release_count == shader_load_count, "alias[%s] s3 end: each backend shader released once (%d/%d)", tag, shader_release_count, shader_load_count);
     unsetenv("S2A_DIRECT_CACHE_DIR"); alias_rmdir(dir);
-    fixture_depth_zero = fixture_origin_lower_left = 0; fake_gs_success = 0; fake_gs_result_tag = 0; fake_reg_changes = 1;
+    fixture_depth_zero = rp_S.ms.a2c_dither = 0; fake_gs_success = 0; fake_gs_result_tag = 0; fake_reg_changes = 1;
     rp_shader_reset(); rp_state_reset();
 }
 // 事实复用（#1187）与结果合并同时在时：合并命中的身份也要进事实复用表，否则「只差编译器没读的贴图事实」的新身份（盘上没有它的文件）
@@ -1899,7 +1903,7 @@ static void graphics_alias_fact_test(int flag_on) {
     rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset();
     for (unsigned st = 0; st < 3; st++) gs_source_ex(st, 0, 0x11, k1[st]);
     fake_gs_success = 1; fake_gs_fact_deps = 1; fake_gs_result_tag = 0; separate_fixture = 1; fake_reg_changes = 0;
-    fixture_depth_zero = fixture_origin_lower_left = 0;
+    fixture_depth_zero = rp_S.ms.a2c_dither = 0;
     alias_bind(k1); bind_pools(100);
     struct rp_shader_req q = {0}; q.prim = 4;
     const struct rp_prog *f = NULL, *g = NULL, *h = NULL;
@@ -1916,7 +1920,7 @@ static void graphics_alias_fact_test(int flag_on) {
     CHECK(!rp_shader_resolve(&q, &h) && h && compiler_calls == 0 && h == g,
           "alias fact[%s] s2: identity differing only in an unread texture fact reuses the program (no live compile, calls=%d)", tag, compiler_calls);
     unsetenv("S2A_DIRECT_CACHE_DIR"); alias_rmdir(dir);
-    fixture_depth_zero = fixture_origin_lower_left = 0; fake_gs_success = fake_gs_fact_deps = 0; separate_fixture = 0; fake_reg_changes = 1;
+    fixture_depth_zero = rp_S.ms.a2c_dither = 0; fake_gs_success = fake_gs_fact_deps = 0; separate_fixture = 0; fake_reg_changes = 1;
     rp_shader_reset(); rp_state_reset();
 }
 // 同上，但常驻的那份是预热线程（nvk_prog_warm_build）从缓存文件建出来的：真机上被合并的程序绝大多数是预热线程建的，
@@ -1930,7 +1934,7 @@ static void graphics_alias_fact_bg_test(int flag_on) {
     rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset();
     for (unsigned st = 0; st < 3; st++) gs_source_ex(st, 0, 0x11, k1[st]);
     fake_gs_success = 1; fake_gs_fact_deps = 1; fake_gs_result_tag = 0; separate_fixture = 1; fake_reg_changes = 0;
-    fixture_depth_zero = fixture_origin_lower_left = 0;
+    fixture_depth_zero = rp_S.ms.a2c_dither = 0;
     alias_bind(k1); bind_pools(100);
     struct rp_shader_req q = {0}; q.prim = 4;
     const struct rp_prog *f = NULL, *g = NULL, *h = NULL;
@@ -1960,7 +1964,7 @@ static void graphics_alias_fact_bg_test(int flag_on) {
           "alias fact-bg[%s] s2: identity differing only in an unread texture fact reuses the program (no live compile, calls=%d)", tag, compiler_calls);
 done:
     unsetenv("S2A_DIRECT_CACHE_DIR"); alias_rmdir(dir);
-    fixture_depth_zero = fixture_origin_lower_left = 0; fake_gs_success = fake_gs_fact_deps = 0; separate_fixture = 0; fake_reg_changes = 1;
+    fixture_depth_zero = rp_S.ms.a2c_dither = 0; fake_gs_success = fake_gs_fact_deps = 0; separate_fixture = 0; fake_reg_changes = 1;
     rp_shader_reset(); rp_state_reset();
 }
 
@@ -3212,6 +3216,11 @@ static int gs_libpack_test(int diagnose_refusals, int numeric) {
         extern void nvk_shader_test_tally_line(char *out, size_t n);
         char tl[640]; nvk_shader_test_tally_line(tl, sizeof tl);
         CHECK(lp_open_lines >= 1 && strstr(tl, "出包预编（库已打开）") != NULL, "libpack tally says opened after the container appears (%d open lines): %s", lp_open_lines, tl);
+        // 宿主日志那行：开头与 iOS「direct library container: N records in M shards (…/lib.idx)」逐字同形，收取端一条正则两端都认
+        extern void nvk_shader_test_count_line(char *out, size_t n);
+        char hl[1600]; unsigned hr = 0, hs = 0; nvk_shader_test_count_line(hl, sizeof hl);
+        CHECK(sscanf(hl, "[s2a] direct library container: %u records in %u shards (", &hr, &hs) == 2 && hr > 0 && hs == 1 && strstr(hl, "/lib.idx) 库已打开，着色器 ") && strstr(hl, "支、应有不知道；累计 命中 "),
+              "host log count line has the iOS prefix plus shaders / tallies: %s", hl);
         // 另一个资源根里的库是坏的（lib.idx 不是容器）：照旧报红 libpack_container_rejected，库状态 = 坏，不打「不在」
         char root2[300], d2[700], f2[760];
         snprintf(root2, sizeof root2, "%s-bad", root); mkdir(root2, 0700);
@@ -3567,7 +3576,7 @@ static int lp_gate_test(void) {
     extern void nvk_shader_test_gate_line(char *out, size_t n);
     extern void nvk_shader_test_gate_probe_line(char *out, size_t n);
     extern void nvk_shader_test_ssbo_line(char *out, size_t n);
-    fake_depth_clip = 0; fixture_depth_zero = 1; fixture_origin_lower_left = 0; fake_geometry_enabled = 1;
+    fake_depth_clip = 0; fixture_depth_zero = 1; rp_S.ms.a2c_dither = 0; fake_geometry_enabled = 1;
     fixture_used_slots = 1;   // 表内显式开，另有属性未设和显式关两行
     rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset();
     gate_alpha0 = rp_S.color.alpha_func; gate_src0 = rp_S.blend[0].src_rgb;
@@ -3627,7 +3636,7 @@ static int lp_gate_test(void) {
         {"allowed, not in library", gc_miss_on,    gc_miss_off,      2, 0, 1, 0},
         {"alpha test, probe off", gc_alpha_on,     gc_alpha_off,     1, 0, 0, 0},   // 探测缺省关：被挡下、照样现编，但不探
         {"depth mode",            gc_depth_on,     gc_depth_off,     2, 0, 1, 0},
-        {"origin lower-left",     gc_origin_on,    gc_origin_off,    1, 0, 1, 0},
+        {"origin lower-left",     gc_origin_on,    gc_origin_off,    1, 1, 1, -1},   // 片元坐标两条路都不翻：照常取库
         {"alpha test",            gc_alpha_on,     gc_alpha_off,     2, 0, 1, 0},
         {"alpha test, not in library", gc_alpha_miss_on, gc_alpha_miss_off, 1, 0, 1, 0},   // 被挡下、库里本来也没有
         {"alpha test, library has only the json", gc_alpha_fsjson_on, gc_alpha_fsjson_off, 1, 0, 1, 0},   // 被挡下、片元键在库里只有 _b.json
@@ -3663,14 +3672,14 @@ static int lp_gate_test(void) {
             CHECK(strstr(captured, cases[c].un ? "\"hasUnalignedStorageBuffer\":true" : "\"hasUnalignedStorageBuffer\":false") != NULL,
                   "gate case '%s' #%d: live compile request carries hasUnalignedStorageBuffer=%s", cases[c].name, i, cases[c].un ? "true" : "false");
     }
-    // 手算：30 份新程序中 12 放行（含缺省档命中），18 挡下。现场编 21 份，放行 3、挡下 18。
-    static const char want[] = "出包预编库状态闸：新程序 放行 12、挡下 18（最多的：透明测试 6、存储缓冲不对齐 6、深度模式 2、窗口原点左下 1、透明转覆盖 1）"
-                               "；现场编 放行 3、挡下 18（最多的：透明测试 6、存储缓冲不对齐 6、深度模式 2、窗口原点左下 1、透明转覆盖 1）";
+    // 手算：30 份新程序中 13 放行（含缺省档命中），17 挡下。现场编 20 份，放行 3、挡下 17。
+    static const char want[] = "出包预编库状态闸：新程序 放行 13、挡下 17（最多的：透明测试 6、存储缓冲不对齐 6、深度模式 2、透明转覆盖 1、透明测试+透明转覆盖 1）"
+                               "；现场编 放行 3、挡下 17（最多的：透明测试 6、存储缓冲不对齐 6、深度模式 2、透明转覆盖 1、透明测试+透明转覆盖 1）";
     char got[640]; nvk_shader_test_gate_line(got, sizeof got);
     CHECK(!strcmp(got, want), "gate readout line\n  got : %s\n  want: %s", got, want);
-    // 18 份挡下，扣去探测关闭的 1 份和无完整库件的 3 份，探 17 份、有 14 份。
-    static const char wantp[] = "出包预编库放开状态闸会怎样（只读探测）：被挡下又现场编的 17 份里，库里有这几段记录的 14 份"
-                                "（按闸 有/共：存储缓冲不对齐 5/6、透明测试 3/5、深度模式 2/2、窗口原点左下 1/1、透明转覆盖 1/1）";
+    // 17 份挡下，扣去探测关闭的 1 份，探 16 份；其中 3 份没有完整库件，有 13 份。
+    static const char wantp[] = "出包预编库放开状态闸会怎样（只读探测）：被挡下又现场编的 16 份里，库里有这几段记录的 13 份"
+                                "（按闸 有/共：存储缓冲不对齐 5/6、透明测试 3/5、深度模式 2/2、透明转覆盖 1/1、透明测试+透明转覆盖 1/1）";
     char gotp[640]; nvk_shader_test_gate_probe_line(gotp, sizeof gotp);
     CHECK(!strcmp(gotp, wantp), "gate probe line\n  got : %s\n  want: %s", gotp, wantp);
     // 只有开关开着且绑定含非对齐才记：8 份不用该槽、3 份用到、2 份无法证明。
@@ -3687,14 +3696,14 @@ static int lp_gate_test(void) {
         CHECK(hits >= 13, "ssbo readout line: cache hits cover every new program (hits=%llu)", hits);
         CHECK(ms * 1000 + us > 0, "ssbo readout line: library read time is recorded (%llu.%03llu ms)", ms, us);
     }
-    // 9 次命中（含备忘）和 9 次 miss 来自真实取库。两个深度请求身份相同，
+    // 10 次命中（含备忘）和 9 次 miss 来自真实取库。两个深度请求身份相同，
     // 合成只拒一次（夹具 profile 缺精度字段），记坏后直接现编。只读探测不改计数。
     {
         extern void nvk_shader_test_tally_line(char *out, size_t n);
         char tl[640]; nvk_shader_test_tally_line(tl, sizeof tl);
         const char *mh = strstr(tl, "库件备忘 命中 ");
         const unsigned long long memo = mh ? strtoull(mh + strlen("库件备忘 命中 "), NULL, 10) : 0;
-        CHECK(mh && s2a_libpack_hits() + memo == 9 && s2a_libpack_misses() == 9 && s2a_libpack_rejects() == 1,
+        CHECK(mh && s2a_libpack_hits() + memo == 10 && s2a_libpack_misses() == 9 && s2a_libpack_rejects() == 1,
               "gate probe leaves the library counters alone (hits=%llu + memo=%llu, misses=%llu rejects=%llu)",
               (unsigned long long)s2a_libpack_hits(), memo, (unsigned long long)s2a_libpack_misses(), (unsigned long long)s2a_libpack_rejects());
     }
@@ -3704,7 +3713,7 @@ static int lp_gate_test(void) {
         rp_shader_reset(); compiler_calls = 0;
         CHECK(rp_shader_resolve(&q, &p) == 0 && p && compiler_calls == 0, "gate: one more baseline program comes from the library (calls=%d)", compiler_calls);
         char once[640]; nvk_shader_test_gate_line(once, sizeof once);
-        CHECK(strstr(once, "新程序 放行 13、挡下 18（") && strstr(once, "；现场编 放行 3、挡下 18（"),
+        CHECK(strstr(once, "新程序 放行 14、挡下 17（") && strstr(once, "；现场编 放行 3、挡下 17（"),
               "gate readout: one more allowed snapshot, no more live compiles\n  %s", once);
         CHECK(rp_shader_resolve(&q, &p) == 0 && p, "gate: a published program resolves again");
         char again[640]; nvk_shader_test_gate_line(again, sizeof again);

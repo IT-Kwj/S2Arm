@@ -77,6 +77,7 @@ enum { NVN_PLAT_LOG_INFO, NVN_PLAT_LOG_WARN, NVN_PLAT_LOG_RED };
 static uint64_t clock_ns = 1;
 #define now_ns() clock_ns
 #define S2A_LIBPACK_ROOT_OPEN 1
+#define s2a_libpack_counts(lp, r, s, n) ((void)(lp), *(r) = *(s) = *(n) = 0)
 #define s2a_libpack_open_root(lp, root, dir, cap, why, whycap) ((void)(dir), 1)
 static int calls, reply;
 static uint64_t build_ns;

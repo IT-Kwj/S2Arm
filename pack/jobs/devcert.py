@@ -68,7 +68,7 @@ PASSWORD_ENV = "S2A_DEVCERT_PASSWORD"
 LINUX = sys.platform.startswith("linux")
 
 # rcodesign 官方发布件（github.com/indygreg/apple-platform-rs，标签 apple-codesign/0.29.0）：SHA-256 与发布页 .sha256 一致（11-09 核）。
-#   发版打包（launchers/macos/bundle_engine.py、launchers/windows/bundle_prepare_win.py、launchers/linux/bundle_ios.py）按这里下载、核哈希、不符拒打，放进引擎 Binaries/Prepare/rcodesign/
+#   发版打包（launchers/macos/bundle_engine.py、launchers/windows/bundle_prepare_win.py、launchers/linux/bundle_linux.py）按这里下载、核哈希、不符拒打，放进引擎 Binaries/Prepare/rcodesign/
 RCODESIGN_VERSION = "0.29.0"
 RCODESIGN_DOWNLOAD = f"https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign/{RCODESIGN_VERSION}/"
 RCODESIGN_RELEASE = {
