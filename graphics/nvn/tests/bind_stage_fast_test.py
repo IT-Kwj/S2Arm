@@ -26,6 +26,8 @@ void test_bind_dims(uint32_t x, uint32_t y, uint32_t z) {
     g_disp_dim[0] = x; g_disp_dim[1] = y; g_disp_dim[2] = z;
 }
 int test_drv0_prefix(void) {
+    // 摘要含替身命令的地址，随进程换；前面存的两条与本键同组时两路全占，就查不到。清空后本用例至多占一路
+    memset(g_drv0c, 0, sizeof g_drv0c);
     drv0_key a, b;
     memset(&a, 0xac, sizeof a);
     memset(&b, 0x93, sizeof b);
