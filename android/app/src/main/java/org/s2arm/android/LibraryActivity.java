@@ -94,6 +94,10 @@ public final class LibraryActivity extends Activity {
     private CheckBox fullscreenBox;   // 满屏（#2921）：每款都列，状态见 loadPatches
     private boolean fullscreenBlocked, fullscreenReady;
     private TextView fullscreenNote;
+    private CheckBox fpsBox;   // 帧率（#3176）：有社区帧率补丁的款才列，状态见 loadPatches
+    private TextView fpsNote;
+    private boolean fpsReady;
+    private String fpsCaps;
     private String patchesTitle;
     private CommunityPatches.Table patchesTable;
     // 游戏语言（GameLanguageSettings，同 iOS 按款选）：面板打开时读正中那款支持哪些语言；想要的这款不支持时多一行说明
@@ -330,6 +334,24 @@ public final class LibraryActivity extends Activity {
         fullscreenNote.setTextSize(12);
         fullscreenNote.setVisibility(android.view.View.GONE);
         gameSection.addView(fullscreenNote);
+        // 帧率（#3176，同 iOS 游戏选项「帧率」）：有社区帧率补丁的款才出；拨了马上存、下次起局生效。被停帧救场关着的，拨开 = 重新打开
+        fpsBox = new CheckBox(this);
+        fpsBox.setText(R.string.settings_fps_title);
+        fpsBox.setTextColor(0xFFFFFFFF);
+        fpsBox.setVisibility(android.view.View.GONE);
+        fpsBox.setOnCheckedChangeListener((button, checked) -> {
+            String titleId = patchesTitle;
+            if (titleId == null || !fpsReady) return;
+            if (fpsOn(titleId) == checked) return;   // 按读到的状态摆开关不算玩家拨
+            if (checked && StallOff.marked(getFilesDir(), titleId) && !reopenStall(titleId)) { fpsBox.setChecked(false); return; }
+            CommunityPatchSettings.setFps(this, titleId, checked);
+        });
+        gameSection.addView(fpsBox);
+        fpsNote = new TextView(this);
+        fpsNote.setTextColor(0xFFB0B0B0);
+        fpsNote.setTextSize(12);
+        fpsNote.setVisibility(android.view.View.GONE);
+        gameSection.addView(fpsNote);
         patchesButton = new Button(this);
         patchesButton.setText(R.string.cpatch_open);
         patchesButton.setVisibility(android.view.View.GONE);
@@ -583,6 +605,8 @@ public final class LibraryActivity extends Activity {
             patchesButton.setVisibility(android.view.View.GONE);
             fullscreenBox.setVisibility(android.view.View.GONE);
             fullscreenNote.setVisibility(android.view.View.GONE);
+            fpsBox.setVisibility(android.view.View.GONE);
+            fpsNote.setVisibility(android.view.View.GONE);
             languageTitle = null;
             languageButton.setVisibility(android.view.View.GONE);
             languageNote.setVisibility(android.view.View.GONE);
@@ -605,22 +629,28 @@ public final class LibraryActivity extends Activity {
         patchesTitle = titleId;
         patchesTable = null;
         fullscreenReady = false;
+        fpsReady = false;
+        fpsBox.setVisibility(android.view.View.GONE);
+        fpsNote.setVisibility(android.view.View.GONE);
         patchesButton.setVisibility(android.view.View.GONE);
         fullscreenBox.setVisibility(android.view.View.GONE);
         fullscreenNote.setVisibility(android.view.View.GONE);
         android.content.Context app = getApplicationContext();
         new Thread(() -> {
             CommunityPatches.Table table = null;
+            String caps = null;
             boolean failed = false, blocked = false;
             try {
                 String text = CommunityPatchSettings.table(app, titleId);
                 if (text != null) table = CommunityPatches.parse(text);
-                blocked = CommunityPatches.fullscreenBlocked(CommunityPatchSettings.caps(app, titleId));
+                caps = CommunityPatchSettings.caps(app, titleId);
+                blocked = CommunityPatches.fullscreenBlocked(caps);
             } catch (java.io.IOException | BootContract.BadGame | RuntimeException error) {
                 android.util.Log.w("S2Arm", "Community patch table unreadable for " + titleId, error);   // 原因只进日志
                 failed = true;
             }
             CommunityPatches.Table loaded = table;
+            String capsText = caps;
             boolean unreadable = failed, broken = blocked;
             runOnUiThread(() -> {
                 if (isDestroyed() || !titleId.equals(patchesTitle)) return;
@@ -634,6 +664,13 @@ public final class LibraryActivity extends Activity {
                 fullscreenReady = true;
                 fullscreenBox.setVisibility(android.view.View.VISIBLE);
                 fullscreenNote.setVisibility(adaptive && !broken ? android.view.View.VISIBLE : android.view.View.GONE);
+                if (!CommunityPatches.hasFps(loaded)) return;
+                fpsCaps = capsText;
+                fpsBox.setChecked(fpsOn(titleId));
+                fpsReady = true;
+                fpsNote.setText(loaded.fpsTarget > 0 ? getString(R.string.settings_fps_patch_note, loaded.fpsTarget) : getString(R.string.settings_patch_note));
+                fpsBox.setVisibility(android.view.View.VISIBLE);
+                fpsNote.setVisibility(android.view.View.VISIBLE);
             });
         }, "s2a-cpatch-table").start();
     }
@@ -677,14 +714,24 @@ public final class LibraryActivity extends Activity {
         languageNote.setVisibility(note == null ? android.view.View.GONE : android.view.View.VISIBLE);
     }
 
-    /** 重新打开停帧救场关掉的帧率补丁：删这款的标记，删不掉在状态行说真原因、这一行留着。 */
+    /** 「帧率」开关此刻的生效值（fpsCaps = loadPatches 读到的这款能力清单）。 */
+    private boolean fpsOn(String titleId) {
+        return CommunityPatches.fpsOn(CommunityPatchSettings.fpsChosen(this, titleId), StallOff.marked(getFilesDir(), titleId), fpsCaps);
+    }
+
     private void reopenStall() {
         String titleId = modsTitle;
-        if (titleId == null) return;
+        if (titleId == null || !reopenStall(titleId)) return;
+        if (fpsReady && titleId.equals(patchesTitle)) fpsBox.setChecked(fpsOn(titleId));
+    }
+
+    /** 重新打开停帧救场关掉的帧率补丁：删这款的标记，删不掉在状态行说真原因、这一行留着（返回 false）。 */
+    private boolean reopenStall(String titleId) {
         String why = StallOff.reopen(getFilesDir(), titleId);
-        if (why != null) { show(getString(R.string.stall_reopen_failed, why)); return; }
+        if (why != null) { show(getString(R.string.stall_reopen_failed, why)); return false; }
         android.util.Log.i("S2Arm", "帧率补丁重新打开：删了 " + titleId + " 的停帧救场标记，下次起局照常开");
         stallRow.setVisibility(StallOff.marked(getFilesDir(), titleId) ? android.view.View.VISIBLE : android.view.View.GONE);
+        return true;
     }
 
     private void setModsEnabled(boolean on) { modsZip.setEnabled(on); modsFolder.setEnabled(on); }
