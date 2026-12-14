@@ -415,6 +415,12 @@ int plat_vm_alias(void *dst, const void *src, size_t size, uint32_t prot) {
 #if defined(MREMAP_FIXED)
     // Linux/Bionic: old_size == 0 duplicates the mapping.  FIXED requires a
     // shared-backed src and a reserved dst; both are part of the contract.
+    // 只在 Linux 上编的宿主单测（plat / guest_page / fps_write_integration …）缺的弱引用，登记在这一处：
+    //   弱链接[androiddraw]：s2a_backing_alias_remap
+    //   弱链接[androiddraw]：s2a_alias_note
+    //   弱链接[androiddraw]：s2a_alias_drop（runtime/src/svc_mem.c 引用）
+    //   弱链接[androiddraw]：s2a_android_mem_owner_window（同上）
+    //   弱链接[androiddraw]：s2a_android_gpu_driver_files_dir（App 的 bridge.cpp 提供）
     extern void *s2a_backing_alias_remap(void *, const void *, size_t) __attribute__((weak));
     void *r = s2a_backing_alias_remap ? s2a_backing_alias_remap(dst, src, size) :
         mremap((void *)src, 0, size, MREMAP_MAYMOVE | MREMAP_FIXED, dst);
