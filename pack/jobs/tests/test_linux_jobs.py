@@ -148,7 +148,7 @@ class ContextEnv(unittest.TestCase):
 
 
 class Reader(unittest.TestCase):
-    """Linux 发版同 Windows 只带预编 nx_unpack（launchers/linux/bundle_prepare_linux.py）：在就用；不在（源码树）照 Mac 往下走内置件 / 现编，不报 Windows 杀毒那句"""
+    """Linux 发版同 Windows 只带预编 nx_unpack（launchers/linux/bundle_prepare_ios.py）：在就用；不在（源码树）照 Mac 往下走内置件 / 现编，不报 Windows 杀毒那句"""
     def setUp(self):
         self.t = Path(tempfile.mkdtemp()); self.addCleanup(lambda: __import__("shutil").rmtree(self.t, ignore_errors=True))
         self.diags = []

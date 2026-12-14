@@ -40,7 +40,7 @@ public sealed partial class EnvironmentWindow : Window
     public EnvironmentWindow()
     {
         // 窗口/任务栏图标（Linux 的 _NET_WM_ICON）：原先没设，Dock / 任务栏显示通用齿轮图标（12-07 玩家反馈「应该是 S2Arm 图标」）。
-        //   AppImage 的桌面菜单图标另见 launchers/linux/bundle_linux.py 的 .DirIcon / usr/share/icons
+        //   AppImage 的桌面菜单图标另见 launchers/linux/bundle_ios.py 的 .DirIcon / usr/share/icons
         Icon = new WindowIcon(Avalonia.Platform.AssetLoader.Open(new Uri("avares://S2Arm/Assets/AppIcon.png")));
         using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("S2Arm.experience.v1.json")
             ?? throw new FileNotFoundException("Shared experience resource is missing.");

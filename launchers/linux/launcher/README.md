@@ -39,7 +39,7 @@ S2Arm.Linux.csproj
 dotnet publish launchers/linux/launcher/App/S2Arm.Linux.csproj -c Release -r linux-x64 --self-contained true -p:PublishAot=true -o build/linux/S2Arm
 ```
 
-发布目录需要 `Engine/`、`Runtime/`（含 `s2arm_env.sh`）、`Shell/`、`Fonts/`、`darling/`（见 `launchers/linux/bundle_linux.py`）。
+发布目录需要 `Engine/`、`Runtime/`（含 `s2arm_env.sh`）、`Shell/`、`Fonts/`、`darling/`（见 `launchers/linux/bundle_ios.py`）。
 
 ## Darling standalone（离线着色器运行环境）
 
@@ -66,35 +66,35 @@ bash launchers/linux/build_darling_standalone.sh
 
 ```bash
 bash launchers/linux/build_darling_standalone.sh   --prefix /opt/s2arm-darling --destdir "$PWD/build/linux/darling-stage"
-# bundle_linux.py --darling build/linux/darling-stage/opt/s2arm-darling
+# bundle_ios.py --darling build/linux/darling-stage/opt/s2arm-darling
 ```
 
 脚本会处理 fork 的 submodule 地址：`.gitmodules` 里的相对地址 `../darling-*` 在 mozilla 下大多不存在，要改成 `darlinghq/*`（只有 `libcxx`、`darlingserver` 是真 fork，保留 mozilla）。配置用 `-DTARGET_i386=OFF -DCOMPONENTS=system`，`system` 已经够：`metal` 只链 CoreFoundation + libSystem + libbz2 + libc++。
 
 装好后 `s2arm_env.sh` 会自动认 `~/.local/share/S2Arm/darling`、`/usr` 或随包目录；也可以显式设 `S2A_DARLING_INSTALL` / `S2A_DARLING_ROOT`。
 
-## 打包（x86_64 Linux）
+## 打包（linux-x64）
 
 ```sh
-# 1. 预编工具（要 .NET 10 SDK / clang / cmake / ninja / make；第一次改写器还要 build/rewriter-deps）
-python3 runtime/rewriter/prepare_deps.py build/rewriter-deps
-python3 launchers/linux/bundle_prepare_linux.py build/linux/Prepare
+# 1. 可移植宿主 + 预编件（Docker，almalinux:9；含 dsh_vklib / nx_unpack / 改写器等；产物在 build/linux/portable）
+bash launchers/linux/build_portable.sh build/linux/portable
 
-# 2. 可搬 Python 运行时（python-build-standalone 一类解压后的根目录，要 bin/python3）+ 钉版 zstd 1.5.7
-python3 launchers/linux/bundle_runtime_linux.py build/linux/RuntimeRoot --python /path/to/python --zstd /path/to/zstd-1.5.7
+# 2. 可搬 Python 运行时（python-build-standalone 一类解压后的根目录，要 bin/python3）
+python3 launchers/linux/bundle_runtime_ios.py build/linux/runtime \
+  --python /path/to/python --zstd build/linux/portable/zstd
 
 # 3. 装目录（AppDir 形态）或直接出 AppImage（要 appimagetool）
-python3 launchers/linux/bundle_linux.py build/linux/S2ArmAppDir \
-  --launcher build/linux/S2Arm \
-  --runtime build/linux/RuntimeRoot/Runtime \
+python3 launchers/linux/bundle_ios.py build/linux/S2ArmAppDir \
+  --launcher build/linux/portable/launcher \
+  --runtime build/linux/runtime/Runtime \
   --shell build/linux/Shell \
   --fonts build/linux/Fonts \
-  --prepare build/linux/Prepare/Binaries/Prepare \
+  --prepare build/linux/portable/Prepare/Binaries/Prepare \
   --darling build/linux/darling \
   --usbmuxd build/linux/portable/usbmuxd \
   --ca build/linux/portable/ca/cacert.pem \
   --tools build/linux/portable/tools \
-  --appimage build/linux/S2Arm-x86_64.AppImage
+  --appimage build/linux/S2Arm-<版本>-linux-x64.AppImage
 ```
 
 `--darling` 指向 Darling **standalone** 安装前缀（含 `bin/darling-run`、`bin/darlingserver`、`libexec/darling`，可选 `proot`；来自 [`mozilla/darling` 的 `standalone` 分支](https://github.com/mozilla/darling/tree/standalone)）。AppImage 里用 proot 把整个前缀绑到固定 `/opt/s2arm-darling`，因为 `darling-run` / `darlingserver` 的安装前缀编死在二进制里；系统安装（`/usr`）不需要 proot。

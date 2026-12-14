@@ -153,7 +153,7 @@ rustup toolchain install "$RUSTC_WANT" --profile minimal >/dev/null 2>&1   # 缓
 rustup default "$RUSTC_WANT" >/dev/null
 say "rustc $(rustc --version)"
 
-# 2) 预编工具（Prepare）：nx_unpack、gamedec、romfs_index、dsh_batch、dsx、spvc、rewriter、codecs、astc、devpush
+# 2) 预编工具（Prepare）：nx_unpack、gamedec、romfs_index、dsh_batch、dsh_vklib、dsx、spvc、rewriter、codecs、astc、devpush
 # 改写器固定依赖：按 prepare_deps.py 的内容指纹判（钉版写在它的 SOURCES 里，它也算进改写器 .source 指纹）；
 #   指纹对上才沿用解好的目录，对不上（钉版换了、上次解到一半）就删了重解。源码包取自缓存（已按 sha256 校验）
 DEPS="$OUT/src/build/rewriter-deps"; DEPS_FP=$(sha256sum runtime/rewriter/prepare_deps.py | cut -d" " -f1)
@@ -271,6 +271,7 @@ targets = {
     "launcher/S2Arm": "启动器（AOT）",
     "Prepare/Binaries/Prepare/nx_unpack/nx_unpack": "nx_unpack",
     "Prepare/Binaries/Prepare/dsh_batch/dsh_batch": "dsh_batch",
+    "Prepare/Binaries/Prepare/dsh_vklib/dsh_vklib": "dsh_vklib",
     "Prepare/Binaries/Prepare/rewriter/s2a-rewrite": "改写器",
     "Prepare/Binaries/Prepare/devpush/s2a-devpush": "s2a-devpush",
     "impactor/plumesign-linux-x86_64": "plumesign",

@@ -188,6 +188,10 @@ def main(argv=None) -> int:
     sys.path.insert(0, str(ROOT / "pack/jobs"))
     import devcert
     say(f"[bundle] rcodesign ← {devcert.fetch_rcodesign(engine / 'Binaries/Prepare/rcodesign', 'linux')}")
+    # 同一份 AppImage 也出安卓包（0.8.3 前安卓出包是单独的 Linux 目录包）：给了 S2A_ANDROID_ENGINE_DIR 时，
+    #   引擎快照按 bundle_engine.inputs() 收 android/，这里再把同版通用安卓 App 的编译器身份放进 Binaries/Android/engine/。
+    if bundle_engine.bundle_android_engine(engine):
+        say("[bundle] 安卓通用 App 编译器身份 → Engine/Binaries/Android/engine/identity.json")
 
     say("[bundle] Runtime / Shell / Fonts")
     copy_tree(args.runtime.resolve(), target / "Runtime")
