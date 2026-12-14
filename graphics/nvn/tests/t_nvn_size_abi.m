@@ -173,7 +173,8 @@ static void recorded_viewports(int wide) {
     API(nvnCommandBufferSetViewport)(&commands,0,0,32,18);
     API(nvnCommandBufferSetViewports)(&commands,13,3,input);
     NVNcommandHandle h=API(nvnCommandBufferEndRecording)(&commands); REQUIRE(h);
-    const op_hdr *op=(const op_hdr *)(uintptr_t)h;
+    uint64_t control=h,target=h; if(h&1) REQUIRE(nvn_cmd_call_resolve_rec(&control,16,&target)>=0);   // an NVN1 handle names its control descriptor, not the first record
+    const op_hdr *op=(const op_hdr *)(uintptr_t)target;
     const size_t prefix=sizeof *op+offsetof(p_viewports,v);
     REQUIRE(op->op==OP_VIEWPORTS&&op->size==prefix+sizeof single);
     const p_viewports *v=(const p_viewports *)(op+1);
