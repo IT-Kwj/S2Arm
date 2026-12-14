@@ -100,6 +100,40 @@ class ExtractImportTests(JobCase):
                 build.extract_folder(c, dict(name="G"), [dict(format="loose")], root / "x", {}, root)
             self.assertEqual(calls, [("ns2_dump.py", False, str(src))])
 
+    def test_edited_romfs_is_repacked(self):
+        # #3186：文件夹形式的游戏改了 romfs 再出包，登记的身份只哈希程序文件、不变，原先判「已验证并复用解包产物」，包里还是旧内容。期望手写
+        import os
+        from unittest import mock
+        import android_export, build, library
+        tid = 0x0100EEEEEEEEE000
+        src = self.make_extract(self.root / "edited", tid)
+        (src / "ctl").mkdir(); (src / "ctl/control.nacp").write_bytes(synthetic_nacp("G", "2.1.0"))
+        _, done = self.worker("import", paths=[str(src)]); self.assertEqual(done["state"], "succeeded")
+        [game] = self.c.catalog()["games"]
+        c = self.c; c.last_rc = 0; logs = self.root / "lg"; logs.mkdir(); c.r["gameId"] = game["id"]
+        romfs = library.source_path(c, game["packages"][0]) / "romfs/data.bin"
+
+        def pack():
+            with mock.patch.object(build, "npdm_isa", lambda *a, **k: "aarch64"):
+                x = build.ensure_extract(c, game, library.selected_packages(game), c.env(), logs)
+            return (x / "romfs/data.bin").read_bytes()
+
+        self.assertEqual(pack(), b"EXTRACT_DATA" * 80)
+        self.assertTrue(build.extract_valid(c, game), "没改：照旧复用")
+        before, ident = android_export.export_inputs(c, {}), library.input_identity(game)
+        self.assertIn("folderStamp", before)
+        romfs.write_bytes(b"MODDED_DATA!" * 80)   # 大小不变，只有修改时间变（玩家按原大小改文件）
+        os.utime(romfs, ns=(romfs.stat().st_atime_ns, romfs.stat().st_mtime_ns + 2_000_000_000))
+        self.assertFalse(build.extract_valid(c, game)); self.assertNotEqual(android_export.export_inputs(c, {}), before)
+        self.assertEqual(pack(), b"MODDED_DATA!" * 80)
+        self.assertTrue(build.extract_valid(c, game)); self.assertEqual(library.input_identity(game), ident, "存档认的身份不变")
+        (src / "romfs/ad.url").write_bytes(b"x"); self.assertFalse(build.extract_valid(c, game), "多一个文件也算变了")
+        (src / "romfs/ad.url").unlink(); self.assertTrue(build.extract_valid(c, game))
+        away = src.rename(self.root / "away"); self.assertTrue(build.extract_valid(c, game), "盘没接上：已有解包照用"); away.rename(src)
+        self.assertFalse(build.seed_from_sibling(c, game, self.root / "r", "k"))
+        game["packages"][0]["format"] = "xci"   # 文件形式的游戏没有指纹，产物键不变
+        self.assertIsNone(build.folder_stamp(c, game))
+
     def test_loose_import_without_keys(self):
         # 通用解包目录（有 exefs/main、exefs/main.npdm 和 romfs/ 目录，没有 unpack.tsv）：不要密钥能导入，format=loose，
         # 程序号从 main.npdm 读，名称取 exefs/control.nacp 或目录名
