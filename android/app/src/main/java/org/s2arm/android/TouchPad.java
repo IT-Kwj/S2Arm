@@ -27,6 +27,8 @@ final class TouchPad {
         float homeX, homeY;    // centre from the layout (an editor drag moves x, y only)
         float halfWidth, halfHeight, corner;   // BUTTON: F01 frame (a round key has corner == half side)
         boolean pressed;       // drawing only
+        float opacity = 1;     // drawing only: the key's own opacity times the layout's overall one
+        boolean hidden;        // the player hid this key: present (and drawn faint) only while editing
         float knobX, knobY;    // STICK: deflection in [-1, 1], y down (drawing only)
         TouchBehavior.Stick feel = TouchBehavior.Stick.PLAIN;   // STICK: behaviour on the current page
         float areaLeft, areaTop, areaRight, areaBottom;   // STICK: activation region (floating capture)
@@ -80,6 +82,7 @@ final class TouchPad {
     private final float[] box = new float[4];
     private final float[] area = new float[4];   // the last layout() arguments (page changes re-run it)
     private boolean laidOut;
+    private boolean editing;                     // hidden keys are laid out too, so they can be picked and shown again
     private TouchBehavior behavior;
     private String page, pendingPage;
     private boolean pagePending;
@@ -170,6 +173,43 @@ final class TouchPad {
 
     /** Re-evaluate time-based state (minimum press holds, stick pulses). */
     void tick() { update(); }
+
+    /** Editor on / off. Takes effect at the next layout(). */
+    void setEditing(boolean editing) { this.editing = editing; }
+
+    /** The F01 keys an editor control stands for: the D-pad disc is its four direction keys; a stick has none. */
+    static String[] keyIds(Control c) {
+        return c.kind == DPAD ? DIRECTIONS.clone() : c.kind == BUTTON ? new String[] {c.id} : new String[0];
+    }
+
+    /**
+     * The look of one control. The D-pad is one disc here and four keys on iOS, so a file that styles them apart shows the
+     * largest size and opacity of the directions still visible, and hides the disc only when all four are hidden.
+     */
+    static TouchLayout.KeyStyle styleOf(TouchLayout layout, String... ids) {
+        double scale = 0, opacity = 0;
+        boolean hidden = true;
+        for (String id : ids) hidden &= layout.styles.key(id).hidden;
+        for (String id : ids) {
+            TouchLayout.KeyStyle s = layout.styles.key(id);
+            if (s.hidden && !hidden) continue;
+            scale = Math.max(scale, s.scale); opacity = Math.max(opacity, s.opacity);
+        }
+        return new TouchLayout.KeyStyle(scale, opacity, hidden);
+    }
+
+    /** Applies the control's look; false = a hidden key outside the editor, which is neither drawn nor pressed. */
+    private boolean applyStyle(Control c) {
+        TouchLayout.KeyStyles all = current.styles;
+        TouchLayout.KeyStyle own = c.kind == STICK ? TouchLayout.KeyStyle.PLAIN : styleOf(current, keyIds(c));
+        if (own.hidden && !editing) return false;
+        // About the centre, after the frame was kept inside the pad box (as iOS does).
+        float scale = (float) (own.scale * all.globalScale);
+        c.radius *= scale; c.halfWidth *= scale; c.halfHeight *= scale; c.corner *= scale;
+        c.opacity = (float) (own.opacity * all.globalOpacity);
+        c.hidden = own.hidden;
+        return true;
+    }
 
     /** Use an F01 layout (null = built-in). Takes effect at the next layout(), which drops held contacts. */
     void setLayout(TouchLayout layout) { custom = layout; }
@@ -277,6 +317,7 @@ final class TouchPad {
                 c.swipeLeft = (float) (left + w[0] * bw); c.swipeRight = (float) (left + w[2] * bw);
                 c.swipeTop = (float) (by + w[1] * bh); c.swipeBottom = (float) (by + w[3] * bh);
             }
+            applyStyle(c);
             add(c);
         }
         boolean dpad = false;
@@ -288,7 +329,7 @@ final class TouchPad {
                 double[] d = effective.dpad(left, by, bw, bh);
                 Control c = new Control(DPAD, 0, "DPAD", "");
                 c.x = (float) d[0]; c.y = (float) d[1]; c.radius = (float) d[2];
-                add(c);
+                if (applyStyle(c)) add(c);
                 continue;
             }
             String[] key = null;
@@ -299,7 +340,7 @@ final class TouchPad {
             c.x = (float) (f.x + f.width / 2); c.y = (float) (f.y + f.height / 2);
             c.corner = (float) Math.min(b.cornerRadius * unit, Math.min(f.width, f.height) / 2);
             c.radius = Math.max(c.halfWidth, c.halfHeight);
-            add(c);
+            if (applyStyle(c)) add(c);
         }
         if (saved != null) {
             for (SavedStick s : saved) {
@@ -321,6 +362,12 @@ final class TouchPad {
     private void add(Control c) {
         c.homeX = c.x; c.homeY = c.y;
         controls.add(c);
+    }
+
+    /** The control with this id, or null (hidden, or not in this layout). */
+    Control control(String id) {
+        for (Control c : controls) if (c.id.equals(id)) return c;
+        return null;
     }
 
     /** Editor pick: keys and the D-pad first (they are small and may sit inside a stick's reach), then sticks. */

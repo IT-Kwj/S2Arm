@@ -265,6 +265,13 @@
     <string name="touch_appearance_smaller">縮小</string>
     <string name="touch_appearance_larger">放大</string>
     <string name="touch_appearance_opacity_value">%1$d%%</string>
+    <string name="touch_key_title">%1$s 鍵</string>
+    <string name="touch_key_size">大小</string>
+    <string name="touch_key_opacity">不透明度</string>
+    <string name="touch_key_hide">隱藏這個按鍵</string>
+    <string name="touch_key_reset">重設這個按鍵</string>
+    <string name="touch_key_hint">拖動以調整位置；點一個按鍵可單獨調整大小 / 不透明度（只對這款遊戲生效）</string>
+    <string name="touch_key_value">%1$s %2$d%%</string>
     <string name="cpatch_title">社群修補檔</string>
     <string name="cpatch_notice">滿屏和高幀率會增加負載和耗電量，換取更好的遊玩體驗；低階裝置請依需要開關。</string>
     <string name="cpatch_footer">變更會在下次啟動遊戲時生效</string>
