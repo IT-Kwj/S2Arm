@@ -15,6 +15,7 @@
 //   反证：前瞻换回 tex_mtl → ⑤ 前两项红（前瞻里升级 +1、对象已登记）
 //   ⑨ 后面换画布的目标还没有宿主贴图，存储上又有 GPU 画过、没落回的内容（010074F013262000，v0.8.3 几何分道里中止）：前瞻不建、不登记、不落回、不开上传批，后面那条照样按
 //   目标的格式 / 采样数踢出；几何分道开着时（分道 2）同样走完。对照：真正解析这个目标时落回一次（场景确实会触发落回）。反证：前瞻换回 tex_mtl → ⑨ 的不落回、不登记和对照判红（第一轮已把内容落回，分道那一轮不再中止）
+//   ⑩ 逐种格式：前瞻按描述给的格式 / 采样数 / 类型 = 真正解析时建出的那张。反证：tex_peek 丢掉采样数 → ⑩ 红（写死格式的话 ⑨ 先红）
 //   ⑥（12-08）往前看重放绑程序只用已加载的程序：没加载的不解析（不在提交线程上加载、现编）、不为它新建合成槽；已加载的照样往前踢。
 //   反证：bind_stages 去掉 g_la_bind 分支（前瞻也走 prog_get）→ ⑥ 前两项红
 #include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
@@ -163,6 +164,25 @@ int main(void) {
             uint64_t f = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f, 10000000000ull)); REQUIRE(!mtl_last_commit_error());
             pthread_mutex_lock(&g_pp_mu); for (int i = 0; i < PSO_PEND_MAX; i++) g_pp[i].used = 0; pthread_mutex_unlock(&g_pp_mu);
             #undef MK9
+        }
+
+        {   // ⑩ 前瞻按描述给的格式 / 采样数 / 类型，逐种格式与真正解析时建出的贴图一致（不一致 = 预编的管线键对不上，白编、画到时照样等）。
+            //   期望值取自真正解析（tex_mtl）建出的那张，不取自 tex_peek 走的描述路。覆盖全部格式编号 × 普通 / 4 采样；两边都建不出的不算
+            int same = 0, diff = 0, none = 0, ms = 0, depth = 0, srgb = 0; char bad[400] = "";
+            static uint8_t *mem; REQUIRE(!posix_memalign((void **)&mem, 65536, 4 << 20)); memset(mem, 0, 4 << 20);
+            static pool_t pool; pool = (pool_t){.magic = MAGIC('P', 'O', 'O', 'L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED, .mem = mem, .size = 4 << 20}; nvn_be_pool_add(mem, 4 << 20);
+            nvn_be_sub_begin(); static tex_t TT[2][NVN_FORMAT_BGRA8_SRGB + 1];
+            for (int m = 0; m < 2; m++) for (int f = 1; f <= NVN_FORMAT_BGRA8_SRGB; f++) @autoreleasepool { tex_t *T = &TT[m][f]; T->magic = MAGIC('T', 'E', 'X', 0); T->serial = nvn_new_serial();
+                T->d = (nvn_texdesc){.target = m ? NVN_TEXTURE_TARGET_2D_MULTISAMPLE : NVN_TEXTURE_TARGET_2D, .format = f, .width = 64, .height = 64, .depth = 1, .levels = 1, .samples = m ? 4 : 0}; T->pool = &pool; T->mem = mem;
+                nvn_tex_layout(&T->d, &T->L); if (!T->L.size || T->L.size > 4 << 20) { none++; continue; } nvn_be_tex_init(T);
+                { MTLTextureDescriptor *d = tex_desc_fit(T, 0, rs_fit_tex(T)); if (!d || (m && mtl_fmt_block(d.pixelFormat))) { none++; continue; } }   // 块压缩格式没有多采样目标
+                id<MTLTexture> pk = tex_peek(T); int reg = tex_get(T->serial) != nil; uint32_t pf = (uint32_t)pk.pixelFormat, sc = (uint32_t)pk.sampleCount, ty = (uint32_t)pk.textureType; int had = pk != nil;
+                id<MTLTexture> real = tex_mtl(T); if (!real && !had) { none++; continue; }
+                int ok = real && had && !reg && pf == real.pixelFormat && sc == real.sampleCount && ty == real.textureType;
+                if (ok) { same++; ms += sc > 1; depth += real.pixelFormat >= MTLPixelFormatDepth16Unorm && real.pixelFormat <= MTLPixelFormatX24_Stencil8; srgb += (f == NVN_FORMAT_BGRA8_SRGB || f == NVN_FORMAT_BGRX8_SRGB || f == NVN_FORMAT_BPTC_UNORM_SRGB || f == NVN_FORMAT_RGBA8_SRGB || f == NVN_FORMAT_RGBA_DXT1_SRGB || f == NVN_FORMAT_RGBA_DXT3_SRGB || f == NVN_FORMAT_RGBA_DXT5_SRGB || f == NVN_FORMAT_RGBX8_SRGB || f == NVN_FORMAT_RGB_DXT1_SRGB); }
+                else { diff++; size_t n = strlen(bad); snprintf(bad + n, sizeof bad - n, " %d%s：%u/%u/%u 真 %lu/%lu/%lu", f, m ? "(4x)" : "", pf, sc, ty, (unsigned long)real.pixelFormat, (unsigned long)real.sampleCount, (unsigned long)real.textureType); } }
+            uint64_t f = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f, 10000000000ull));
+            VERIFY(!diff && same > 60 && ms > 10 && depth >= 4 && srgb > 4, "⑩ 前瞻给的格式 / 采样数 / 类型与真正建出的一致：一致 %d（其中多采样 %d、深度 %d、sRGB %d），不一致 %d（期望 0），两边都建不出 %d%s", same, ms, depth, srgb, diff, none, bad);
         }
 
         {   // ⑥ 前瞻重放绑程序：没加载的程序不解析（不在提交线程上加载 / 现编）、不为它新建合成槽；已加载的照样往前踢
