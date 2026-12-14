@@ -455,6 +455,9 @@
     <!-- #2921 游戏库这款的「满屏」开关：逐字同 iOS settings.toggle.fullscreen / settings.fullscreen.patchNote -->
     <string name="settings_toggle_fullscreen">全画面</string>
     <string name="settings_fullscreen_patch_note">コミュニティ全画面パッチ</string>
+    <string name="settings_fps_title">フレームレート</string>
+    <string name="settings_fps_patch_note">コミュニティパッチ · 最大 %1$d fps</string>
+    <string name="settings_patch_note">コミュニティパッチ</string>
     <string name="game_back_confirm">もう一度戻るを押すとゲームを終了します</string>
     <!-- #2926 第三方驱动导入 / GPU 就绪检查（ahearnlam） -->
     <string name="gpu_driver_import">サードパーティの GPU ドライバーを読み込む…</string>

@@ -475,6 +475,9 @@
     <!-- #2921 游戏库这款的「满屏」开关：逐字同 iOS settings.toggle.fullscreen / settings.fullscreen.patchNote -->
     <string name="settings_toggle_fullscreen">满屏</string>
     <string name="settings_fullscreen_patch_note">社区满屏补丁接管</string>
+    <string name="settings_fps_title">帧率</string>
+    <string name="settings_fps_patch_note">社区补丁接管 · 最高 %1$d 帧</string>
+    <string name="settings_patch_note">社区补丁接管</string>
     <string name="game_back_confirm">再按一次返回键退出游戏</string>
     <string name="gpu_driver_import">导入第三方驱动…</string>
     <string name="gpu_driver_zip">从 zip 包导入</string>

@@ -455,6 +455,9 @@
     <!-- #2921 游戏库这款的「满屏」开关：逐字同 iOS settings.toggle.fullscreen / settings.fullscreen.patchNote -->
     <string name="settings_toggle_fullscreen">Pantalla completa</string>
     <string name="settings_fullscreen_patch_note">Parche de pantalla completa de la comunidad</string>
+    <string name="settings_fps_title">Velocidad de fotogramas</string>
+    <string name="settings_fps_patch_note">Parche de la comunidad · hasta %1$d fps</string>
+    <string name="settings_patch_note">Parche de la comunidad</string>
     <string name="game_back_confirm">Pulsa Atrás de nuevo para salir del juego</string>
     <!-- #2926 第三方驱动导入 / GPU 就绪检查（ahearnlam） -->
     <string name="gpu_driver_import">Importar un controlador de GPU de terceros…</string>
