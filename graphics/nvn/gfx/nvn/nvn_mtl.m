@@ -3792,11 +3792,20 @@ static int mtl_view_range_ok(id<MTLTexture> b, NSRange lv, NSRange sl, const cha
              (unsigned long)b.textureType, (unsigned long)b.width, (unsigned long)b.height, (unsigned long)b.pixelFormat);
     return 0;
 }
+// The same for the formats: a view in a format Metal cannot lay over the source (an RG8 texture through a BC1_sRGB view, 01007EF00011E000 on an iPad) also ends the process
+static int mtl_view_fmt_ok(id<MTLTexture> b, MTLPixelFormat pf, const char *fn) {
+    if (!b || !mtl_pfv_aborts(b.pixelFormat, pf)) return 1;
+    static _Atomic int reds;
+    if (atomic_fetch_add(&reds, 1) < 16)
+        MLOG("【红】 texture view format %lu over a source of format %lu (%s, %lux%lu): not made (Metal would abort the process)",
+             (unsigned long)pf, (unsigned long)b.pixelFormat, fn, (unsigned long)b.width, (unsigned long)b.height);
+    return 0;
+}
 static id<MTLTexture> mtl_view_(id<MTLTexture> b, MTLPixelFormat pf, MTLTextureType tt, NSRange lv, NSRange sl, const char *fn) {
-    return mtl_view_range_ok(b, lv, sl, fn) ? [b newTextureViewWithPixelFormat:pf textureType:tt levels:lv slices:sl] : nil;
+    return mtl_view_range_ok(b, lv, sl, fn) && mtl_view_fmt_ok(b, pf, fn) ? [b newTextureViewWithPixelFormat:pf textureType:tt levels:lv slices:sl] : nil;
 }
 static id<MTLTexture> mtl_view_sw_(id<MTLTexture> b, MTLPixelFormat pf, MTLTextureType tt, NSRange lv, NSRange sl, MTLTextureSwizzleChannels sw, const char *fn) {
-    return mtl_view_range_ok(b, lv, sl, fn) ? [b newTextureViewWithPixelFormat:pf textureType:tt levels:lv slices:sl swizzle:sw] : nil;
+    return mtl_view_range_ok(b, lv, sl, fn) && mtl_view_fmt_ok(b, pf, fn) ? [b newTextureViewWithPixelFormat:pf textureType:tt levels:lv slices:sl swizzle:sw] : nil;
 }
 #define mtl_view(b, pf, tt, lv, sl) mtl_view_((b), (pf), (tt), (lv), (sl), __func__)
 #define mtl_view_sw(b, pf, tt, lv, sl, sw) mtl_view_sw_((b), (pf), (tt), (lv), (sl), (sw), __func__)
@@ -8567,7 +8576,7 @@ static void rp_end(void) { if (!g_rlane) geo_run_flush(); if (g_enc) { AP_B;
 // through an RGBA16UI view: one pixel = one 8-byte block, i.e. BC4 encoded on the GPU). Metal can neither attach a compressed format as a colour attachment nor create compressed <-> uncompressed views
 // (the pipeline descriptor validation aborts the process). A BC texture with an uncompressed view whose pixel size equals the block size is drawn through a shadow (bcrt_attach); any other compressed target
 // is left out (a pass with no attachment at all skips its draws), with a red line
-static int mtl_fmt_block(MTLPixelFormat f) { return (f >= MTLPixelFormatBC1_RGBA && f <= MTLPixelFormatBC7_RGBAUnorm_sRGB) || (f >= MTLPixelFormatPVRTC_RGB_2BPP && f < MTLPixelFormatGBGR422); }
+static int mtl_fmt_block(MTLPixelFormat f) { return mtl_pf_block(f); }
 static int nvn_fmt_bc(uint32_t f) { return f >= 0x41 && f <= 0x50; }   // NVN BC1–7 / BC6H formats (0x41 RGB_DXT1 … 0x50 BC6H unsigned)
 static int bc_block_bytes(MTLPixelFormat f) {   // bytes per 4x4 block of a BC format, 0 for other formats
     if (f < MTLPixelFormatBC1_RGBA || f > MTLPixelFormatBC7_RGBAUnorm_sRGB) return 0;
@@ -11532,6 +11541,7 @@ static void *tex_by_id_ptr(int tid) {   // Caller holds g_rmu
             RED_ONCE(86, "Metal cannot create the raw-block view of a compressed texture (NVN format %#x → view %#x): treated as an empty slot", rp->t.d.format, r.v.format);
             return NULL;
         }
+        if (r.v.set_format && !mtl_view_fmt_ok(base, (MTLPixelFormat)pf, __func__)) return NULL;   // before the upgrade below, which would copy the whole texture for a view that cannot exist: an empty slot, as above
         if (r.v.set_format && tex_need_pfv(base.pixelFormat, (MTLPixelFormat)pf) && !(base.usage & MTLTextureUsagePixelFormatView)) {
             base = tex_upgrade_pfv(&rp->t, base, (MTLPixelFormat)pf);
             sg = g_ser_gen;
