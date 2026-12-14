@@ -8,6 +8,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -85,11 +86,19 @@ final class TouchBehavior {
     }
 
     static final class AutoPage {
+        static final int DEFAULT_LEAVE_GUARD_MS = 420;
         final String page, otherwise;
         final int enter, leave;
         final HudRule.Node when;
-        AutoPage(String page, String otherwise, int enter, int leave, HudRule.Node when) {
+        final Set<String> leaveKeys, enterKeys;
+        final int leaveKeyMask, enterKeyMask;
+        final int leaveGuardMs;
+        AutoPage(String page, String otherwise, int enter, int leave, HudRule.Node when,
+                 Set<String> leaveKeys, int leaveKeyMask, Set<String> enterKeys, int enterKeyMask, int leaveGuardMs) {
             this.page = page; this.otherwise = otherwise; this.enter = enter; this.leave = leave; this.when = when;
+            this.leaveKeys = leaveKeys; this.leaveKeyMask = leaveKeyMask;
+            this.enterKeys = enterKeys; this.enterKeyMask = enterKeyMask;
+            this.leaveGuardMs = leaveGuardMs;
         }
     }
 
@@ -163,12 +172,19 @@ final class TouchBehavior {
         AutoPage auto = null;
         if (o.containsKey("autoPage")) {
             require(hud != null, "autoPage needs hud");
-            Map<String, Object> a = fields(o.get("autoPage"), "autoPage", "page", "otherwise", "when", "enter", "leave");
+            Map<String, Object> a = fields(o.get("autoPage"), "autoPage",
+                    "page", "otherwise", "when", "enter", "leave", "leaveKeys", "enterKeys", "leaveGuardMs");
             String page = string(a.get("page")), otherwise = string(a.get("otherwise"));
             require(pageIds.contains(page) && pageIds.contains(otherwise) && !page.equals(otherwise), "autoPage pages must be two declared pages");
             require(a.containsKey("when"), "autoPage needs when");
+            Set<String> leaveKeys = a.containsKey("leaveKeys") ? keySet(a.get("leaveKeys"), "leaveKeys") : Collections.emptySet();
+            Set<String> enterKeys = a.containsKey("enterKeys") ? keySet(a.get("enterKeys"), "enterKeys") : Collections.emptySet();
+            require(!a.containsKey("leaveGuardMs") || !leaveKeys.isEmpty(), "leaveGuardMs needs leaveKeys");
+            int leaveGuardMs = a.containsKey("leaveGuardMs") ? integer(a.get("leaveGuardMs"), 0, 2000)
+                    : (leaveKeys.isEmpty() ? 0 : AutoPage.DEFAULT_LEAVE_GUARD_MS);
             auto = new AutoPage(page, otherwise, a.containsKey("enter") ? integer(a.get("enter"), 1, 30) : 2,
-                    a.containsKey("leave") ? integer(a.get("leave"), 1, 60) : 2, HudRule.parse(a.get("when"), regions));
+                    a.containsKey("leave") ? integer(a.get("leave"), 1, 60) : 2, HudRule.parse(a.get("when"), regions),
+                    leaveKeys, keyMask(leaveKeys), enterKeys, keyMask(enterKeys), leaveGuardMs);
         }
         if (hud != null && o.get("hud") instanceof Map) {
             Map<String, Object> h = Json.object(o.get("hud"), "hud");
@@ -291,11 +307,29 @@ final class TouchBehavior {
      * Which page shows: "auto" follows autoPage (starting on its otherwise page), or the player locks one.
      * Without autoPage the first page shows and the menu only cycles locked pages.
      */
+    private static Set<String> keySet(Object json, String what) {
+        Set<String> out = new LinkedHashSet<>();
+        for (Object item : Json.array(json, "behavior " + what)) {
+            String key = string(item);
+            require(TouchLayout.buttonId(key) && TouchPad.buttonBit(key) >= 0, what + " names an unknown key");
+            out.add(key);
+        }
+        return Collections.unmodifiableSet(out);
+    }
+
+    private static int keyMask(Set<String> keys) {
+        int mask = 0;
+        for (String key : keys) mask |= 1 << TouchPad.buttonBit(key);
+        return mask;
+    }
+
     static final class PageState {
         private final TouchBehavior behavior;
+        private java.util.function.LongSupplier clock = System::nanoTime;
         private String locked;        // null = auto
         private String autoCurrent;
         private int positive, negative;
+        private long leaveGuardUntil;   // 0 = inactive; ignores stale positive samples after a leaveKey switch
 
         PageState(TouchBehavior behavior) {
             if (behavior.pages.isEmpty()) throw new IllegalArgumentException("behavior: no pages");
@@ -304,14 +338,57 @@ final class TouchBehavior {
             else autoCurrent = behavior.autoPage.otherwise;
         }
 
+        /** Host tests drive time; production reads System.nanoTime. */
+        void setClock(java.util.function.LongSupplier clock) { this.clock = clock; }
+
         boolean auto() { return locked == null; }
         String page() { return locked != null ? locked : autoCurrent; }
+
+        /**
+         * Physical key release (Npad bit mask): if auto mode is on autoPage.page and a declared leaveKey was
+         * released, switch immediately to otherwise and guard briefly against stale pre-transition HUD frames.
+         * If on otherwise and an enterKey was released, drop any remaining guard so HUD confirmation is immediate.
+         * Returns true when the active page changed.
+         */
+        boolean onKeysReleased(int releasedMask) {
+            AutoPage a = behavior.autoPage;
+            if (a == null || !auto() || releasedMask == 0) return false;
+            if (autoCurrent.equals(a.page) && (releasedMask & a.leaveKeyMask) != 0) {
+                autoCurrent = a.otherwise;
+                positive = 0;
+                negative = 0;
+                if (a.leaveGuardMs > 0) {
+                    long until = clock.getAsLong() + a.leaveGuardMs * 1_000_000L;
+                    leaveGuardUntil = until == 0 ? 1 : until;
+                } else {
+                    leaveGuardUntil = 0;
+                }
+                return true;
+            }
+            if (autoCurrent.equals(a.otherwise) && (releasedMask & a.enterKeyMask) != 0) {
+                leaveGuardUntil = 0;
+                negative = 0;
+            }
+            return false;
+        }
 
         /** One HUD sample while auto: true when the auto page changed. Locked pages ignore samples but keep counting. */
         boolean sample(boolean present) {
             AutoPage a = behavior.autoPage;
             if (a == null) return false;
             String before = page();
+            if (leaveGuardUntil != 0) {
+                if (clock.getAsLong() - leaveGuardUntil < 0) {
+                    if (!present) {
+                        // The expected non-HUD screen has arrived, flushing stale frames: guard fulfilled.
+                        leaveGuardUntil = 0;
+                        positive = 0;
+                        negative = a.leave;
+                    }
+                    return false;
+                }
+                leaveGuardUntil = 0;
+            }
             if (present) { negative = 0; if (++positive >= a.enter) autoCurrent = a.page; }
             else { positive = 0; if (++negative >= a.leave) autoCurrent = a.otherwise; }
             return !before.equals(page());
@@ -320,6 +397,7 @@ final class TouchBehavior {
         /** Menu: auto -> each page locked in order -> auto (no auto step without autoPage). Returns the new page. */
         String cycle() {
             List<Page> pages = behavior.pages;
+            leaveGuardUntil = 0;
             if (locked == null) locked = pages.get(0).id;
             else {
                 int i = 0;

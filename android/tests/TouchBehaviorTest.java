@@ -63,8 +63,10 @@ public final class TouchBehaviorTest {
         pulse(reference);
         minPress(reference);
         pages(reference);
+        continuousStickSurvivesPageSwitch(reference);
         hudRules();
         pageState();
+        optimisticAutoPage();
         rejections();
         System.out.println(failures == 0 ? "TouchBehavior: " + checks + " checks, ok" : "TouchBehavior: " + failures + " of " + checks + " failed");
         System.exit(failures == 0 ? 0 : 1);
@@ -79,10 +81,15 @@ public final class TouchBehaviorTest {
         check(layout != null && layout.identifier.equals("preset-01001b300b9be000"), "preset geometry loads past behavior");
         check(Math.abs(layout.button("A").x - 758.0 / 844) < 1e-12, "preset A centre unchanged");
         TouchBehavior b = store.loadBehavior();
-        check(b != null && b.opacityPercent == 80 && b.minPressMs == 55, "opacity 80, min press 55 ms");
+        check(b != null && b.opacityPercent == 80 && b.minPressMs == 36, "opacity 80, min press 36 ms");
         check(b.pages.size() == 2 && b.autoPage != null && b.autoPage.page.equals("combat") && b.autoPage.otherwise.equals("menu"),
                 "combat / menu pages with auto switch");
-        check(b.hud.regionNames.size() == 10 && b.hud.tile == 64 && b.hud.strideFrames == 4, "10 regions, 64 px tiles, every 4th present");
+        check(b.autoPage.leaveKeys.contains("PLUS") && b.autoPage.leaveKeys.contains("MINUS") && b.autoPage.leaveKeys.contains("DOWN")
+                && b.autoPage.enterKeys.contains("B") && b.autoPage.leaveGuardMs == 420,
+                "autoPage declares instant leaveKeys, enterKeys, and 420 ms leaveGuardMs");
+        check(layout.button("MINUS").x >= 0.45 && layout.button("MINUS").y >= 0.80,
+                "MINUS sits on bottom utility row, clear of top-left HUD");
+        check(b.hud.regionNames.size() == 10 && b.hud.tile == 64 && b.hud.strideFrames == 2, "10 regions, 64 px tiles, every 2nd present");
         check(b.hud.set(2560.0 / 1600) == 0 && b.hud.set(2400.0 / 1080) == 1, "16:10 view -> first set, 20:9 view -> second");
         check(b.hud.icons.size() == 7 && b.hud.icons.get("R").region == 6, "seven key icons, R on the potion tile");
         check(b.stick("right", "combat").pulseMs == 140 && b.stick("right", "combat").tapPulse, "right stick dodges");
@@ -237,6 +244,70 @@ public final class TouchBehaviorTest {
         check(pad.setPage(null) && key(pad, "ZR") != null && key(pad, "L") != null, "no page: everything as declared");
     }
 
+    private static void continuousStickSurvivesPageSwitch(String reference) {
+        String b = "{\"minPressMs\":36,\"sticks\":{\"left\":{\"floating\":true,\"fullTilt\":true},"
+                + "\"right\":{\"pulseMs\":140,\"swipeArea\":[0.5,0,1,1]}},"
+                + "\"pages\":[{\"id\":\"combat\",\"hide\":[\"L\"]},"
+                + "{\"id\":\"menu\",\"hide\":[\"ZR\",\"right\",\"UP\",\"DOWN\",\"LEFT\",\"RIGHT\"],"
+                + "\"sticks\":{\"left\":{\"floating\":true}}}]}";
+        now = 1_000 * MS;
+        TouchPad pad = pad(reference, b);
+        check(pad.setPage("menu") && key(pad, "ZR") == null, "start on menu page");
+
+        // Continuous floating left stick held while autoPage switches menu -> combat: must switch immediately and keep walking.
+        pad.down(1, 150, 260);
+        TouchPad.Control leftBefore = stick(pad, 0);
+        float r = leftBefore.radius;
+        pad.move(1, 150 + r * 0.3f, 260);   // 30 % right on menu (proportional, no fullTilt)
+        int menuX = pad.leftX();
+        check(menuX > 5000 && menuX < 20000, "menu page left stick is proportional before switch");
+        check(pad.setPage("combat"), "held continuous left stick does not block menu -> combat switch");
+        check(key(pad, "ZR") != null && key(pad, "L") == null, "combat buttons appeared immediately while walking");
+        TouchPad.Control leftAfter = stick(pad, 0);
+        check(leftAfter != null && leftAfter.pressed && Math.abs(leftAfter.x - 150) < 1e-3 && Math.abs(leftAfter.y - 260) < 1e-3,
+                "floating stick anchor preserved across page switch");
+        check(pad.leftX() == 32767 && pad.leftY() == 0, "combat page fullTilt applies seamlessly to preserved stick");
+        pad.move(1, 150, 260 - r * 0.4f);   // continue moving up with same pointer
+        check(pad.leftX() == 0 && pad.leftY() == 32767, "subsequent move tracks preserved stick uninterrupted");
+
+        // Negative control 1: holding a button alongside the left stick still defers the page switch until button lift.
+        TouchPad.Control a = key(pad, "A");
+        pad.down(2, a.x, a.y);
+        check(!pad.setPage("menu") && key(pad, "ZR") != null && "menu".equals(pad.page()),
+                "button held alongside left stick defers page switch");
+        pad.up(2);   // lift button while left stick (pointer 1) stays down
+        check(key(pad, "ZR") == null && stick(pad, 0) != null && stick(pad, 0).pressed && pad.leftY() > 8000,
+                "lifting button applies pending page immediately without dropping held left stick");
+        pad.up(1);
+        TouchPad.Control leftReleased = stick(pad, 0);
+        check(leftReleased != null && !leftReleased.pressed && Math.abs(leftReleased.x - leftReleased.homeX) < 1e-3,
+                "releasing preserved floating stick returns it to home");
+
+        // Negative control 2: holding a stick hidden on the target page (right stick -> menu) still defers until lift.
+        check(pad.setPage("combat"), "back to combat");
+        TouchPad.Control right = stick(pad, 1);
+        pad.down(3, right.x, right.y);
+        check(!pad.setPage("menu") && stick(pad, 1) != null, "hidden pulse stick still defers page switch");
+        pad.up(3);
+        check(stick(pad, 1) == null && key(pad, "ZR") == null, "lifting hidden stick applies pending menu page");
+
+        // minPressMs preservation: tapping PLUS and switching pages immediately on release does not clip the 36 ms hold.
+        check(pad.setPage("combat"), "back to combat for minPressMs test");
+        now = 2_000 * MS;
+        TouchPad.Control plus = key(pad, "PLUS");
+        int plusBit = 1 << TouchPad.buttonBit("PLUS");
+        pad.down(4, plus.x, plus.y);
+        check((pad.rawButtons() & plusBit) != 0 && (pad.buttons() & plusBit) != 0, "PLUS pressed");
+        now += 10 * MS;
+        pad.up(4);
+        check((pad.rawButtons() & plusBit) == 0 && (pad.buttons() & plusBit) != 0, "PLUS released early: minPressMs holds it");
+        check(pad.setPage("menu"), "immediate combat -> menu switch on PLUS release");
+        check((pad.buttons() & plusBit) != 0, "page switch preserves active minPressMs hold");
+        now += 30 * MS;
+        pad.tick();
+        check((pad.buttons() & plusBit) == 0, "minPressMs hold expires on schedule after page switch");
+    }
+
     /** One strip of n tiles of size t, every pixel of tile i = rgb[i]. */
     private static ByteBuffer strip(int n, int t, int[][] rgb) {
         ByteBuffer b = ByteBuffer.allocate(n * t * t * 4);
@@ -301,6 +372,50 @@ public final class TouchBehaviorTest {
         check(!n.auto() && n.page().equals("a") && n.cycle().equals("b") && n.cycle().equals("a"), "without autoPage: pages only cycle");
     }
 
+    private static void optimisticAutoPage() {
+        TouchBehavior b = TouchBehavior.parse(Json.parseStrict("{\"pages\":[{\"id\":\"combat\"},{\"id\":\"menu\"}],"
+                + "\"hud\":{\"regionSets\":[{\"regions\":{\"h\":[0,0,1,1]}}]},"
+                + "\"autoPage\":{\"page\":\"combat\",\"otherwise\":\"menu\",\"enter\":2,\"leave\":2,"
+                + "\"leaveKeys\":[\"PLUS\",\"MINUS\",\"DOWN\"],\"enterKeys\":[\"B\",\"PLUS\"],\"leaveGuardMs\":420,"
+                + "\"when\":{\"region\":\"h\",\"metric\":\"lumaMean\",\"min\":1}}}"));
+        now = 10_000 * MS;
+        TouchBehavior.PageState s = new TouchBehavior.PageState(b);
+        s.setClock(() -> now);
+        check(s.sample(true) == false && s.sample(true) && s.page().equals("combat"), "enter combat via 2 positive samples");
+
+        int plusBit = 1 << TouchPad.buttonBit("PLUS");
+        int bBit = 1 << TouchPad.buttonBit("B");
+        int aBit = 1 << TouchPad.buttonBit("A");
+        // Unrelated key does not leave combat.
+        check(!s.onKeysReleased(aBit) && s.page().equals("combat"), "unrelated key release keeps combat");
+        // leaveKey switches combat -> menu in 0 ms and guards against stale combat HUD frames.
+        check(s.onKeysReleased(plusBit) && s.page().equals("menu"), "leaveKey switches combat -> menu immediately");
+        now += 50 * MS;
+        check(!s.sample(true) && !s.sample(true) && s.page().equals("menu"), "stale positive frames ignored during leaveGuard");
+        // Once a negative frame confirms the menu is drawn, the guard clears early.
+        now += 50 * MS;
+        check(!s.sample(false) && s.page().equals("menu"), "first non-HUD frame confirms menu and clears guard");
+        now += 50 * MS;
+        check(!s.sample(true) && s.sample(true) && s.page().equals("combat"), "return to combat succeeds immediately after confirmation");
+
+        // False-trigger recovery: if no menu opened, guard expires after 420 ms and combat recovers.
+        check(s.onKeysReleased(plusBit) && s.page().equals("menu"), "second leaveKey switch");
+        now += 419 * MS;
+        check(!s.sample(true) && s.page().equals("menu"), "still guarded at 419 ms");
+        now += 2 * MS;
+        check(!s.sample(true) && s.sample(true) && s.page().equals("combat"), "guard expires after 420 ms and combat recovers");
+
+        // enterKey cancels an active leaveGuard early so quick open-and-close snaps back immediately.
+        check(s.onKeysReleased(plusBit) && s.page().equals("menu"), "third leaveKey switch");
+        now += 50 * MS;
+        check(!s.onKeysReleased(bBit) && s.page().equals("menu"), "enterKey on menu clears guard without guessing page");
+        check(!s.sample(true) && s.sample(true) && s.page().equals("combat"), "combat confirmed immediately after enterKey");
+
+        // Negative control: locked page ignores onKeysReleased.
+        check(s.cycle().equals("combat") && !s.auto(), "locked to combat");
+        check(!s.onKeysReleased(plusBit) && s.page().equals("combat"), "locked page ignores leaveKeys");
+    }
+
     private static void rejections() {
         rejects("{\"opacity\":80}", "unknown field");
         rejects("{\"opacityPercent\":101}", "opacity above 100");
@@ -324,5 +439,14 @@ public final class TouchBehaviorTest {
         StringBuilder eleven = new StringBuilder("{\"hud\":{\"regionSets\":[{\"regions\":{");
         for (int i = 0; i < 11; i++) eleven.append(i == 0 ? "" : ",").append("\"r").append(i).append("\":[0,0,1,1]");
         rejects(eleven.append("}}]}}").toString(), "more than 10 regions (native maximum)");
+        String minHud = "\"pages\":[{\"id\":\"a\"},{\"id\":\"b\"}],\"hud\":{\"regionSets\":[{\"regions\":{\"x\":[0,0,1,1]}}]},";
+        rejects("{" + minHud + "\"autoPage\":{\"page\":\"a\",\"otherwise\":\"b\",\"when\":{\"region\":\"x\",\"metric\":\"lumaMean\",\"min\":1},"
+                + "\"leaveKeys\":[\"Q\"]}}", "unknown key in leaveKeys");
+        rejects("{" + minHud + "\"autoPage\":{\"page\":\"a\",\"otherwise\":\"b\",\"when\":{\"region\":\"x\",\"metric\":\"lumaMean\",\"min\":1},"
+                + "\"enterKeys\":[\"Q\"]}}", "unknown key in enterKeys");
+        rejects("{" + minHud + "\"autoPage\":{\"page\":\"a\",\"otherwise\":\"b\",\"when\":{\"region\":\"x\",\"metric\":\"lumaMean\",\"min\":1},"
+                + "\"leaveGuardMs\":200}}", "leaveGuardMs without leaveKeys");
+        rejects("{" + minHud + "\"autoPage\":{\"page\":\"a\",\"otherwise\":\"b\",\"when\":{\"region\":\"x\",\"metric\":\"lumaMean\",\"min\":1},"
+                + "\"leaveKeys\":[\"PLUS\"],\"leaveGuardMs\":2500}}", "leaveGuardMs above 2000 ms");
     }
 }
