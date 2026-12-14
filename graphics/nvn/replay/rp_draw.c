@@ -1383,7 +1383,7 @@ static int lb_gen_clean(struct rp_rec *const R, int pi) {
     return 1;
 }
 
-// B3：驱动段暂存的按内容缓存。DRV0（2.5 KB）/ DRV2（0.29 KB）的整段内容只由下面这些输入决定，
+// B3：驱动段暂存的按内容缓存。DRV0 / DRV2（各 0xA00 字节）的整段内容只由下面这些输入决定，
 // 同一段里内容相同就复用同一片 slice，省掉每笔每阶段的 memset + 拷贝。段号（rp_seg_serial）进键：段内暂存随段回收，跨段不能复用。
 // 键仍按内容整份存下来逐字节比（碰撞不会错内容）；上面那层 64 位摘要只是先筛一遍，省掉线性扫多格时的大块比较。
 typedef struct {
@@ -1398,7 +1398,7 @@ static size_t drv0_key_size(const drv0_key *k) { return k->has_ub ? sizeof *k : 
 typedef struct { nvn_gpu_cmd c; uint64_t seg; uint32_t st; uint64_t h[41], img[8], sep[128], samp[128]; } drv2_key;
 // 表按 64 格两路探测；键里再放一个按字段算的 64 位摘要，先比摘要再比整键。
 // 真机上每帧 2292 次 DRV0 查询，原先线性扫 8 格 × 552 字节整键比较 ≈ 4.4 KB/次（一帧 10 MB 比较）。
-enum { DRV_CACHE_N = 64, DRV_CACHE_WAYS = 2 };
+enum { DRV_CACHE_N = 64, DRV_CACHE_WAYS = 2, DRV_CACHE_SETS = DRV_CACHE_N / DRV_CACHE_WAYS };
 static uint64_t drv_mix(uint64_t h, uint64_t v) { h ^= v; h *= 0x100000001B3ull; return h ^ (h >> 29); }
 static uint64_t drv0_hash(const drv0_key *k) {
     uint64_t h = 0x9E3779B97F4A7C15ull ^ k->c;
@@ -1418,11 +1418,19 @@ static uint64_t drv2_hash(const drv2_key *k) {
     for (int r = 0; r < 128; r++) { h = drv_mix(h, k->sep[r]); h = drv_mix(h, k->samp[r]); }
     return h;
 }
-static struct { drv0_key k; uint64_t h; uint8_t ok; nvn_gpu_slice sl; } g_drv0c[DRV_CACHE_N]; static int g_drv0c_next;
-static struct { drv2_key k; uint64_t h; uint8_t ok; nvn_gpu_slice sl; } g_drv2c[DRV_CACHE_N]; static int g_drv2c_next;
+static struct { drv0_key k; uint64_t h; uint8_t ok; nvn_gpu_slice sl; } g_drv0c[DRV_CACHE_N];
+static struct { drv2_key k; uint64_t h; uint8_t ok; nvn_gpu_slice sl; } g_drv2c[DRV_CACHE_N];
+// 查找只探测本组。组满后也只能在本组轮换，否则刚存的片段查不到，还会挤掉无关组。
+static uint8_t g_drv0c_next[DRV_CACHE_SETS], g_drv2c_next[DRV_CACHE_SETS];
+static uint32_t drv_victim(uint32_t base, uint8_t next[DRV_CACHE_SETS]) {
+    uint8_t *way = &next[base / DRV_CACHE_WAYS];
+    uint32_t slot = base + *way;
+    *way = (uint8_t)((*way + 1) % DRV_CACHE_WAYS);
+    return slot;
+}
 static int drv0_lookup(const drv0_key *k, nvn_gpu_slice *sl) {
     const size_t size = drv0_key_size(k);
-    uint64_t h = drv0_hash(k); uint32_t base = (uint32_t)(h % (DRV_CACHE_N / DRV_CACHE_WAYS)) * DRV_CACHE_WAYS;
+    uint64_t h = drv0_hash(k); uint32_t base = (uint32_t)(h % DRV_CACHE_SETS) * DRV_CACHE_WAYS;
     for (int w = 0; w < DRV_CACHE_WAYS; w++) {
         const uint32_t i = base + (uint32_t)w;
         if (g_drv0c[i].ok && g_drv0c[i].h == h && !memcmp(&g_drv0c[i].k, k, size)) { *sl = g_drv0c[i].sl; return 1; }
@@ -1431,14 +1439,14 @@ static int drv0_lookup(const drv0_key *k, nvn_gpu_slice *sl) {
 }
 static void drv0_store(const drv0_key *k, const nvn_gpu_slice *sl) {
     const size_t size = drv0_key_size(k);
-    uint64_t h = drv0_hash(k); uint32_t base = (uint32_t)(h % (DRV_CACHE_N / DRV_CACHE_WAYS)) * DRV_CACHE_WAYS;
+    uint64_t h = drv0_hash(k); uint32_t base = (uint32_t)(h % DRV_CACHE_SETS) * DRV_CACHE_WAYS;
     for (int w = 0; w < DRV_CACHE_WAYS; w++) if (!g_drv0c[base + w].ok || !memcmp(&g_drv0c[base + w].k, k, size)) {
         memcpy(&g_drv0c[base + w].k, k, size); g_drv0c[base + w].h = h; g_drv0c[base + w].ok = 1; g_drv0c[base + w].sl = *sl; return; }
-    uint32_t i = (uint32_t)(g_drv0c_next++ % DRV_CACHE_N);   // 这一组都占了：轮转替换
+    uint32_t i = drv_victim(base, g_drv0c_next);
     memcpy(&g_drv0c[i].k, k, size); g_drv0c[i].h = h; g_drv0c[i].ok = 1; g_drv0c[i].sl = *sl;
 }
 static int drv2_lookup(const drv2_key *k, nvn_gpu_slice *sl) {
-    uint64_t h = drv2_hash(k); uint32_t base = (uint32_t)(h % (DRV_CACHE_N / DRV_CACHE_WAYS)) * DRV_CACHE_WAYS;
+    uint64_t h = drv2_hash(k); uint32_t base = (uint32_t)(h % DRV_CACHE_SETS) * DRV_CACHE_WAYS;
     for (int w = 0; w < DRV_CACHE_WAYS; w++) {
         const uint32_t i = base + (uint32_t)w;
         if (g_drv2c[i].ok && g_drv2c[i].h == h && !memcmp(&g_drv2c[i].k, k, sizeof *k)) { *sl = g_drv2c[i].sl; return 1; }
@@ -1446,10 +1454,10 @@ static int drv2_lookup(const drv2_key *k, nvn_gpu_slice *sl) {
     return 0;
 }
 static void drv2_store(const drv2_key *k, const nvn_gpu_slice *sl) {
-    uint64_t h = drv2_hash(k); uint32_t base = (uint32_t)(h % (DRV_CACHE_N / DRV_CACHE_WAYS)) * DRV_CACHE_WAYS;
+    uint64_t h = drv2_hash(k); uint32_t base = (uint32_t)(h % DRV_CACHE_SETS) * DRV_CACHE_WAYS;
     for (int w = 0; w < DRV_CACHE_WAYS; w++) if (!g_drv2c[base + w].ok || !memcmp(&g_drv2c[base + w].k, k, sizeof *k)) {
         g_drv2c[base + w].k = *k; g_drv2c[base + w].h = h; g_drv2c[base + w].ok = 1; g_drv2c[base + w].sl = *sl; return; }
-    uint32_t i = (uint32_t)(g_drv2c_next++ % DRV_CACHE_N);
+    uint32_t i = drv_victim(base, g_drv2c_next);
     g_drv2c[i].k = *k; g_drv2c[i].h = h; g_drv2c[i].ok = 1; g_drv2c[i].sl = *sl;
 }
 // 部分沿用（开关 nvk_bind_part，缺省 0；1 = 开，2 = 照 1 判但每项仍按原路构造一遍、与沿用的逐项比对，不等计数）。每 256 次重读，可局内切换。
@@ -2033,7 +2041,7 @@ static void ubop_past_end_note(const struct rp_prog *pg, int pi, uint32_t i, con
 
 // 两个省重开关（缺省开；正式包里 nvn_plat_flag 只返回缺省值）：
 //   nvk_bind_fast：同一段里同程序 / 同 base_instance / 参数没变时整组沿用上一笔的绑定，不重建；
-//   nvk_drv_memo：驱动段（DRV0 / DRV2）暂存按内容命中，不重复落 2.5 KB / 0.29 KB。
+//   nvk_drv_memo：驱动段（DRV0 / DRV2）暂存按内容命中，不重复落 0xA00 字节。
 // 每 256 次重读一次，照后端 nvk_desc_memo 的读法。
 enum draw_flag { DRAW_BIND_FAST, DRAW_DRV_MEMO, DRAW_FLAG_COUNT };
 static int flag_read(enum draw_flag flag) {
