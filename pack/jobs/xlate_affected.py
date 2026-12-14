@@ -10,7 +10,9 @@
 清单一行一条、按时间顺序（# 开头是注释）：
   release <发版号> <翻译器指纹>     这一版启动器出包用的翻译器
   step    <改前指纹> <改后指纹> <扫了几款> <说明>   一次翻译器改动
-  key     <改后指纹> <着色器键>      这一步改动让产物变了的键（16 位十六进制）；写 * = 这一步改了每个库里几乎所有片元（例：#1369 混合状态改函数常量，
+  key     <改后指纹> <着色器键> [apple|android]   这一步改动让产物变了的键（16 位十六进制）。第四列 = 只有这个平台的产物变了，别的平台不算受影响
+                                     （一端扫出来的键不能拿去叫另一端的玩家重编：大款重编一次要一小时）；不写 = 两端都变。
+                                     键写 写 * = 这一步改了每个库里几乎所有片元（例：#1369 混合状态改函数常量，
                                      两款实测 98% 的片元产物都变），在它之前出的直连库一律算受影响，不再逐键列（手上没有客体输入的款也能提示更新）
 包的位置：兼容记录里出库时的翻译器指纹（ios.xlateFp，本模块之后出的包才有）出现在哪一行，就在哪一行之后；
 没有指纹的旧包按出它的启动器发版号（ios.builtBy.version）对 release 行。认不出（清单开始之前的发版 0.6.7 及更早、开发版、两样都没记）→ 标：
@@ -23,8 +25,12 @@ LIST = "translator/xlate_affected.tsv"
 ALL = "*"   # key 行写 *：这一步之前出的库全算受影响
 
 
-def parse(text):
-    """清单文本 → (rows, keys)：rows = 按序的 (种类, a, b)（release：发版号、指纹；step：改前、改后），keys = 改后指纹 → 键集合"""
+PLATFORMS = ("apple", "android")
+
+
+def parse(text, platform=None):
+    """清单文本 → (rows, keys)：rows = 按序的 (种类, a, b)（release：发版号、指纹；step：改前、改后），keys = 改后指纹 → 键集合。
+    platform 给了就只留这个平台受影响的键（没标平台的两端都算）；不给 = 全部"""
     rows, keys = [], {}
     for line in text.splitlines():
         if not line.strip() or line.startswith("#"):
@@ -34,19 +40,21 @@ def parse(text):
             rows.append(("release", f[1], f[2]))
         elif f[0] == "step" and len(f) >= 3:
             rows.append(("step", f[1], f[2]))
-        elif f[0] == "key" and len(f) >= 3:
+        elif f[0] == "key" and len(f) >= 3 and (len(f) == 3 or f[3].strip() in PLATFORMS):
+            if platform and len(f) > 3 and f[3].strip() != platform:
+                continue
             keys.setdefault(f[1], set()).add(f[2].strip().lower())
         else:
             raise ValueError(f"xlate_affected: 认不出的行：{line[:80]}")  # 非玩家句
     return rows, keys
 
 
-def load(engine):
+def load(engine, platform=None):
     """本引擎带的清单；没有引擎目录（单测替身）/ 没有这份文件（之前的引擎）/ 读不了 → ([], {})：不标、不挡别的原因"""
     if not engine:
         return [], {}
     try:
-        return parse((Path(engine) / LIST).read_text(encoding="utf-8"))
+        return parse((Path(engine) / LIST).read_text(encoding="utf-8"), platform)
     except OSError:
         return [], {}
 
@@ -90,10 +98,10 @@ def lib_xfp(direct):
     return None
 
 
-def affected(engine, ios, direct):
+def affected(engine, ios, direct, platform="apple"):
     """这款 iPhone 包里被翻译器修复影响的键数（0 = 不受影响 / 判不了；有「全受影响」步时只回 0 / 1，不读包里的键）。
     先只看兼容记录（几 KB）定位置：位置认不出、或之后没有带键的修复步 → 0，不打开资源包；有才读这款的 keys.tsv（一行一个键的文本）"""
-    rows, keys = load(engine)
+    rows, keys = load(engine, platform)
     if not rows:
         return 0
     built = (ios or {}).get("builtBy") or {}
