@@ -23,6 +23,8 @@
 //      再建这一块会让设备 GPU 已分配越过门槛（big_budget，平时 = 建议上限的 90%；这里 g_big_budget_test 按手算的切换点设），且这个池的缓冲合计再加这一块超过池长。
 //      ㉒ 896 MB 池 56 个步长跳着各查一次（长度 1）：10 块 960 MB 时记下要改，下次提交开头只剩整池 896 MB；㉓ 640 MB 池同一步长读 16、32 … 480 MB：同样只剩 640 MB。
 //      切换时两份不许并存（0.7.3～0.8.2 当场建整池、块再活两次提交，8 GB 机一切换就越过上限停局）：㉒ 判切换后的设备总量。反证：切换处不先放块 → ㉒ 红（多 1856 MB）
+//   ㉘ ㉙ 两份停局诊断的数（iPhone17,2；iPhone18,2 的四分之一）：切换全程设备总量不过建议上限；块上先建一张缓冲贴图和一张线性贴图，切换后都落在整池缓冲上。
+//      反证：去掉 big_swap 里的 big_views_retire 或 tbuf_drop_range → 那一块放不掉，切换后多 96 MB，红
 //   ㉗ 逼近门槛但块合计远小于池长时不改整池（#2628 iPhone Duo：块 1440 MB、池 3500 MB 时改整池，已分配 3822 → 7284 MB、换页、一帧 44 秒）：门槛已越过（查找前设备总量 + 48 MB），
 //      896 MB 池查 5 个步长 → 5 块 480 MB、没有整池缓冲。反证：条件去掉「合计超过池长」→ 第 1 次查找就改整池，㉗ 红（1 个 896 MB、有）
 //   ㉖ 离门槛远时不改整池（#2194 Mac 8 GB：改整池后锁页更多、60 → 44 帧）：门槛 = 查找前的设备总量 + 8 GB，896 MB 池同样 56 次查找 → 56 块 5136 MB、没有整池缓冲；
@@ -45,10 +47,39 @@ static int aliases(void) { int n=0; pthread_mutex_lock(&g_mu); for (int i=0;i<g_
 static int entries_of(const void *mem) { int n=0; pthread_mutex_lock(&g_mu); for (int i=0;i<g_npool;i++) n+=g_pools[i].key==mem; pthread_mutex_unlock(&g_mu); return n; }
 
 static void t_win(uint64_t *b, uint64_t *s) { *b = 0; *s = ~0ull >> 1; }   // ⑱ 地址兜底的客体窗口：全放开（照块写的旧行为下兜底能成，读数才对得上真机）
+// ㉘ ㉙ 一份诊断的数：池长 P、切换前 GPU 已分配 B、建议上限 L（MB）。块各 96 MB（跳着查、不知道读多远），建到合计刚过池长；其余 B 用一个没碰过的私有缓冲占着
+static void diag_case(const char *tag, uint64_t P, uint64_t B, uint64_t L) {
+    uint8_t *m = NULL; REQUIRE(!posix_memalign((void **)&m, 16*MB, P*MB)); memset(m, 0, 16384); nvn_be_pool_add(m, P*MB);
+    uint64_t nb = P / 96 + 1, dev0 = (uint64_t)g_dev.currentAllocatedSize / MB, rest = B - dev0 - (nb - 1)*96, peak = 0; REQUIRE(B > dev0 + (nb - 1)*96);
+    @autoreleasepool { id<MTLBuffer> hold = [g_dev newBufferWithLength:rest*MB options:MTLResourceStorageModePrivate]; REQUIRE(hold);
+    g_big_limit_test = L*MB; g_big_budget_test = L*MB / 10 * 9;
+    pool_t pl = {.magic = MAGIC('P', 'O', 'O', 'L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED, .mem = m, .size = P*MB};
+    tex_t tb, tl; memset(&tb, 0, sizeof tb); memset(&tl, 0, sizeof tl); tb.magic = tl.magic = MAGIC('T', 'E', 'X', 0); tb.serial = nvn_new_serial(); tl.serial = nvn_new_serial();
+    tb.d = (nvn_texdesc){.target = 10, .format = NVN_FORMAT_R32UI, .width = 256, .height = 1, .depth = 1, .levels = 1}; tb.pool = &pl; tb.off = 8*MB; tb.mem = m + 8*MB; nvn_tex_layout(&tb.d, &tb.L);
+    tl.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 256, .height = 16, .depth = 1, .levels = 1, .flags = NVN_TEXTURE_FLAGS_LINEAR, .stride = 1024}; tl.pool = &pl; tl.off = 9*MB; tl.mem = m + 9*MB; nvn_tex_layout(&tl.d, &tl.L);
+    int onchunk = 0;
+    for (uint64_t j = 0; j < nb; j++) { @autoreleasepool { void *bp; uint64_t off, gpu, q = j < (nb + 1) / 2 ? 2*j : 2*(j - (nb + 1) / 2) + 1;   // 先偶后奇：不落在上一次查到的那块里
+        REQUIRE(mtl_gpu_addr((uint64_t)(uintptr_t)m + q * 80*MB + 8*MB, 1, &bp, &off, &gpu));
+        if (!j) { nvn_be_tex_init(&tb); nvn_be_tex_init(&tl); id<MTLTexture> a = tex_mtl(&tb), b = tex_mtl(&tl); REQUIRE(a && b); onchunk = a.buffer.length == 96*MB && b.buffer.length == 96*MB; }
+        peak = MAX(peak, (uint64_t)g_dev.currentAllocatedSize / MB); } }
+    uint64_t before = (uint64_t)g_dev.currentAllocatedSize / MB; nvn_be_sub_begin(); nvn_be_sub_commit(); uint64_t after = (uint64_t)g_dev.currentAllocatedSize / MB; peak = MAX(peak, after);
+    int full = 0; pthread_mutex_lock(&g_mu); for (int q=0;q<g_nbig;q++) if (g_big[q].mem==m) full = g_big[q].full; pthread_mutex_unlock(&g_mu);
+    CHECK(onchunk && full && before >= B && before <= B + 98 && peak <= L && after >= B - (nb - 1)*96 + P && after <= B - (nb - 1)*96 + P + 4,"%s 池 %llu MB、切换前 %llu MB、上限 %llu MB：切换后 %llu MB、最高 %llu MB、整池缓冲 %s（期望切换后 %llu～+4、最高不过上限、有；新旧并存是 %llu）",tag,
+          (unsigned long long)P,(unsigned long long)before,(unsigned long long)L,(unsigned long long)after,(unsigned long long)peak,full?"有":"无",(unsigned long long)(B - (nb - 1)*96 + P),(unsigned long long)(before + P));
+    @autoreleasepool { id<MTLTexture> a = tex_mtl(&tb), b = tex_mtl(&tl); REQUIRE(a && b);
+        CHECK(a.buffer.length == P*MB && b.buffer.length == P*MB && (uint8_t *)a.buffer.contents + a.bufferOffset == tb.mem && (uint8_t *)b.buffer.contents + b.bufferOffset == tl.mem,"%s 建在旧块上的缓冲贴图、线性贴图：切换后再解析落在整池缓冲（%llu、%llu MB）、指着原来的游戏内存",tag,(unsigned long long)(a.buffer.length/MB),(unsigned long long)(b.buffer.length/MB)); }
+    nvn_be_tex_release(&tb); nvn_be_tex_release(&tl); nvn_be_pool_del(m); }
+    for (int i = 0; i < 4; i++) @autoreleasepool { nvn_be_sub_begin(); nvn_be_wait(nvn_be_sub_commit(), 10000000000ull); }
+    g_big_limit_test = g_big_budget_test = 0; free(m);
+}
 static int child(int chunks) {
     alarm(60); unsetenv("NXGAL_BE");
     if (chunks) unsetenv("DM_NVN_POOL_CHUNKS"); else setenv("DM_NVN_POOL_CHUNKS","0",1);
     mtl_init();
+    if (chunks >= 4) {   // 各一个子进程：已释放的贴图还在回收环里攥着上一例的整池缓冲，设备总量起点不干净
+        if (chunks == 4) diag_case("㉘", 1450, 4895, 5461);   // iPhone17,2：原先 4896 + 1450 = 6346
+        else diag_case("㉙", 875, 1842, 2048);   // iPhone18,2 的四分之一（池 3500、切换前 7370、上限 8192）：原先 10870 / 4 = 2717
+        printf("%s t_nvn_big_pool 子进程（诊断的数）：%u 项，%u 项失败\n",failures?"✗":"✓",checks,failures); return failures!=0; }
     const uint64_t SZ = 640 * MB; uint8_t *mem = NULL; REQUIRE(!posix_memalign((void **)&mem, 16*MB, SZ));   // 16 MB 对齐：块按绝对地址取步长，期望好手算
     nvn_be_pool_add(mem, SZ);
     if (chunks == 3) {   // ㉒ ㉓ 一个大池的零拷贝缓冲合计有上限（块互相重叠、加长替下的旧缓冲也活着，各自整块记进设备的 GPU 已分配）
@@ -238,13 +269,13 @@ static int child(int chunks) {
 int main(int argc, char **argv) { @autoreleasepool {
     setvbuf(stdout,NULL,_IOLBF,0);
     if (argc==3 && !strcmp(argv[1],"--child")) return child(atoi(argv[2]));
-    unsigned bad=0; static const char *const modes[4]={"1","0","2","3"};   // "3" = ㉒ ㉓
-    for (int m=0; m<4; m++) {
+    unsigned bad=0; static const char *const modes[6]={"1","0","2","3","4","5"};   // "3" = ㉒ ㉓，"4" = ㉘，"5" = ㉙
+    for (int m=0; m<6; m++) {
         fflush(NULL); pid_t pid=fork(); REQUIRE(pid>=0);
         if (!pid) { execl(argv[0],argv[0],"--child",modes[m],(char *)NULL); _exit(127); }
         int st=0; pid_t w; do { w=waitpid(pid,&st,0); } while (w<0 && errno==EINTR); REQUIRE(w==pid);
         bad+=!(WIFEXITED(st) && WEXITSTATUS(st)==0);
     }
-    printf("%s t_nvn_big_pool：缺省 / DM_NVN_POOL_CHUNKS=0 / 状态表存取 / 缓冲合计上限四个子进程，%u 个不过（大内存池按块用到才包）\n",bad?"✗":"✓",bad);
+    printf("%s t_nvn_big_pool：缺省 / DM_NVN_POOL_CHUNKS=0 / 状态表存取 / 缓冲合计上限 / 诊断的数六个子进程，%u 个不过（大内存池按块用到才包）\n",bad?"✗":"✓",bad);
     return bad!=0;
 } }

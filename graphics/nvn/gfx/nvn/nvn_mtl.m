@@ -893,7 +893,7 @@ static void pidx_removing(int i) {   // before g_pools[i] = g_pools[--g_npool]: 
 //   块之间重叠，GPU 地址跨块不连续，所以查找要说读多远；不知道（长度 1：间接绘制的索引缓冲、原始存储地址）给 BIG_UNKNOWN。原始全局内存表（着色器自己查池表）要整池：big_full（gmem_map）。
 //   只为 CPU 读（addr_cpu）或只问在不在（pool_known）的查询不建块：块是 GPU 用的
 enum { BIG_MIN = 512u << 20, BIG_S = 16u << 20, BIG_UNKNOWN = 64u << 20, BIG_MAX = 32 };
-typedef struct { uintptr_t lo, hi, a, b; const void *mem; int *chunk, full; NSMutableArray *old; uint64_t dead; uint64_t made; int nofull, want; } big_pool;   // made：给这个池建过的零拷贝缓冲长度合计（块、加长替下的旧块都算：都活到池走）；nofull：整池缓冲建不出来过，不再试；want：该改包整池一个缓冲了，下次提交开头改（big_swap）   // dead：游戏已释放、到这次提交序号才回收（同池条目的 dead，pool_reap）   // chunk：步长 → g_pools 下标 + 1；full：整池那条 + 1；old：被加长替换下来的缓冲，随池走
+typedef struct { uintptr_t lo, hi, a, b; const void *mem; int *chunk, full; NSMutableArray *old; uint64_t dead; uint64_t made, mark; int nofull, want; } big_pool;   // made：给这个池建过的零拷贝缓冲长度合计（块、加长替下的旧块都算：都活到池走）；nofull：整池缓冲建不出来过，不再试；want：该改包整池一个缓冲了，下次提交开头改（big_swap）   // dead：游戏已释放、到这次提交序号才回收（同池条目的 dead，pool_reap）   // chunk：步长 → g_pools 下标 + 1；full：整池那条 + 1；old：被加长替换下来的缓冲，随池走
 static big_pool g_big[BIG_MAX]; static int g_nbig; static uint64_t g_big_chunks;   // g_big_chunks：建过的块（读数）
 // 池表删一条时（gone 走、末尾那条 from 改名为 gone）大池块表里的下标跟着改：块表记的是池表下标，别的池被删、挪进空位的若是某个大池的块，
 //   不改就指着别人的条目（GPU 地址落到别的缓冲上）；走的若正是块，块表那格清掉（下次查到再包）。调用方持 g_mu
@@ -1490,34 +1490,53 @@ static int big_new(big_pool *b, uintptr_t lo, uintptr_t hi, uintptr_t end) {   /
 // 大池改整池的门槛（big_lookup）：设备 GPU 已分配不越过建议上限的 90%。g_big_budget_test 非 0 时用它（单测按手算的切换点设，t_nvn_big_pool ㉒ ㉓ ㉖）
 static uint64_t g_big_budget_test;
 static uint64_t big_budget(void) { return g_big_budget_test ? g_big_budget_test : (uint64_t)g_dev.recommendedMaxWorkingSetSize / 10 * 9; }
+static uint64_t g_big_limit_test;   // 同上：建议上限（切换后还放不放得下整池）
+static uint64_t big_limit(void) { return g_big_limit_test ? g_big_limit_test : (uint64_t)g_dev.recommendedMaxWorkingSetSize; }
 // 大池里 [addr, addr + len) 的条目：所在步长的块，没有就建、不够长就加长（加长：旧块已经编进去的命令照用，旧缓冲随池走）；超出池尾 -1。调用方持 g_mu
 // 提交开头改整池（want，big_lookup 记的）：等已交的命令执行完，放掉这个池的块和加长替下的旧块，再建整池一个缓冲。
 //   内容不动：都是游戏内存上的零拷贝缓冲。每个池至多一次。整池建不出来：记一条红，之后照旧按需建块、没有上限
+//   建在块上的贴图（线性贴图、缓冲贴图）和参数表也攥着旧块，一并退掉（big_views_retire、tbuf_drop_range、ptba_drop_range），下次用到在整池缓冲上重建；漏退一张，那一块就放不掉。
+//   放完再算一次：已分配 + 整池仍越过建议上限就不建，接着按需建块（不为切换本身顶过上限）。
+//   中间放开 g_mu 的一段：别的线程来查，块表已清空，照常建一块自己用，随池走，不碰放掉的块
 static void mtl_finish_gpu(void);
+static void big_views_retire(NSHashTable *bufs);   // below
+static int on_sub_thread(void);   // below
+static _Atomic uint64_t g_big_off;   // 不在提交线程上的大池 GPU 查找次数（切换那行报）
 static void big_swap(void) {
     int any = 0; pthread_mutex_lock(&g_mu); for (int k = 0; k < g_nbig; k++) any |= g_big[k].want && !g_big[k].dead; pthread_mutex_unlock(&g_mu);
     if (!any || mtl_gpu_halted()) return;
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), had = (uint64_t)g_dev.currentAllocatedSize; mtl_finish_gpu();
-    @autoreleasepool { t_defer_idle = 1; pthread_mutex_lock(&g_mu);   // 自己的释放池：退下的缓冲不许留到外层的池排空才走（同 defer_drain）
+    uintptr_t rlo[BIG_MAX], rhi[BIG_MAX]; int nr = 0; uint64_t late = 0;
+    @autoreleasepool { NSHashTable *gone = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality]; t_defer_idle = 1; pthread_mutex_lock(&g_mu);   // 自己的释放池：退下的缓冲不许留到外层的池排空才走（同 defer_drain）
     for (int k = 0; k < g_nbig; k++) { big_pool *b = &g_big[k]; if (!b->want || b->dead) continue;
+        rlo[nr] = b->lo; rhi[nr++] = b->hi; late += b->made - b->mark;
+        for (int i = 0; i < g_npool; i++) if (g_pools[i].key == b->mem && !g_pools[i].alias && !g_pools[i].dead) [gone addObject:g_pools[i].buf];
+        for (id<MTLBuffer> ob in b->old) [gone addObject:ob];
         for (size_t q = 0; q < (size_t)((b->b - b->a) >> 24) + 1; q++) b->chunk[q] = 0;
         for (int i = 0; i < g_npool; i++) if (g_pools[i].key == b->mem && !g_pools[i].alias && !g_pools[i].dead) { pool_remove_at(i); i = -1; }
         for (id<MTLBuffer> ob in b->old) { for (int i = 0; i < g_npool; i++) if (g_pools[i].alias && g_pools[i].buf == ob) { pool_unlist(i); i--; }
             if (!xq_buf_hold_retire((__bridge void *)ob)) defer_obj_release(ob); }
         [b->old removeAllObjects]; b->made = 0;
     }
-    pthread_mutex_unlock(&g_mu); t_defer_idle = 0; }
+    pthread_mutex_unlock(&g_mu);
+    for (int k = 0; k < nr; k++) { tbuf_drop_range(rlo[k], rhi[k]); ptba_drop_range(rlo[k], rhi[k]); }
+    big_views_retire(gone); t_defer_idle = 0; }
     defer_drain(); res_commit();   // 出了驻留集、提交过，设备的 GPU 已分配才降
     uint64_t low = (uint64_t)g_dev.currentAllocatedSize; pthread_mutex_lock(&g_mu);
     for (int k = 0; k < g_nbig; k++) { big_pool *b = &g_big[k]; if (!b->want || b->dead) continue;
-        b->want = 0; int w = big_new(b, b->a, b->b, b->b); if (w >= 0) b->full = w + 1; else b->nofull = 1;
-        MLOG("%smemory pool %p+%llu MB: %s; GPU allocated %llu MB, %llu MB with its chunks gone, %llu MB now; %.1f ms", w >= 0 ? "" : "【红】 ", b->mem, (unsigned long long)((b->hi - b->lo) >> 20), w >= 0 ? "one buffer over the whole pool from here on" : "the one buffer over the whole pool could not be made, chunks go on without a cap",
-             (unsigned long long)(had >> 20), (unsigned long long)(low >> 20), (unsigned long long)((uint64_t)g_dev.currentAllocatedSize >> 20), (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6);
+        b->want = 0; uint64_t lim = big_limit();
+        if ((uint64_t)g_dev.currentAllocatedSize + (b->b - b->a) > lim) {
+            MLOG("memory pool %p+%llu MB: chunks let go (GPU allocated %llu → %llu MB), one buffer over the whole pool would still pass the device limit %llu MB: chunks again, as needed", b->mem, (unsigned long long)((b->hi - b->lo) >> 20), (unsigned long long)(had >> 20), (unsigned long long)(low >> 20), (unsigned long long)(lim >> 20));
+            continue; }
+        int w = big_new(b, b->a, b->b, b->b); if (w >= 0) b->full = w + 1; else b->nofull = 1;
+        MLOG("%smemory pool %p+%llu MB: %s; GPU allocated %llu MB, %llu MB with its chunks gone, %llu MB now; %llu MB of chunks were made after the mark, lookups off the submit thread so far %llu; %.1f ms", w >= 0 ? "" : "【红】 ", b->mem, (unsigned long long)((b->hi - b->lo) >> 20), w >= 0 ? "one buffer over the whole pool from here on" : "the one buffer over the whole pool could not be made, chunks go on without a cap",
+             (unsigned long long)(had >> 20), (unsigned long long)(low >> 20), (unsigned long long)((uint64_t)g_dev.currentAllocatedSize >> 20), (unsigned long long)(late >> 20), (unsigned long long)atomic_load(&g_big_off), (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6);
     }
     pthread_mutex_unlock(&g_mu);
 }
 static int big_lookup(big_pool *b, uint64_t addr, uint64_t len) {
     if (addr + len > b->hi) return -1;
+    if (!on_sub_thread()) atomic_fetch_add_explicit(&g_big_off, 1, memory_order_relaxed);
     if (b->full) return b->full - 1;
     uintptr_t k = (addr - b->a) >> 24, lo = b->a + (k << 24);
     uint64_t want = len > 1 ? len : BIG_UNKNOWN; uintptr_t end = (addr + want + BIG_S - 1) & ~(uintptr_t)(BIG_S - 1); end += BIG_S; if (end > b->b || end < lo) end = b->b;
@@ -1539,7 +1558,7 @@ static int big_lookup(big_pool *b, uint64_t addr, uint64_t len) {
     //   ① 不成立：离上限远，块只锁用到的（#2194）；② 不成立：块比整池省，改了只会更快顶到上限，照建块
     if (!b->want && !b->nofull && !b->dead && (uint64_t)g_dev.currentAllocatedSize + (end - lo) > big_budget() && b->made + (end - lo) > (uint64_t)(b->b - b->a)
         && (uint64_t)(b->b - b->a) <= ((uint64_t)g_dev.maxBufferLength & ~(uint64_t)(getpagesize() - 1))) {
-        b->want = 1; MLOG("memory pool %p+%llu MB: its chunks would come to %llu MB with this one (they overlap and each counts in full), more than the pool itself, and GPU allocated is nearing the device limit (%llu MB before this, switch point %llu MB = 90%% of the recommended working set): one buffer over the whole pool from the next submission on", b->mem, (unsigned long long)((b->hi - b->lo) >> 20), (unsigned long long)((b->made + (end - lo)) >> 20), (unsigned long long)((uint64_t)g_dev.currentAllocatedSize >> 20), (unsigned long long)(big_budget() >> 20));
+        b->want = 1; b->mark = b->made; MLOG("memory pool %p+%llu MB: its chunks would come to %llu MB with this one (they overlap and each counts in full), more than the pool itself, and GPU allocated is nearing the device limit (%llu MB before this, switch point %llu MB = 90%% of the recommended working set): one buffer over the whole pool from the next submission on", b->mem, (unsigned long long)((b->hi - b->lo) >> 20), (unsigned long long)((b->made + (end - lo)) >> 20), (unsigned long long)((uint64_t)g_dev.currentAllocatedSize >> 20), (unsigned long long)(big_budget() >> 20));
     }
     int n = big_new(b, lo, lo + BIG_S, end); if (n < 0) return i >= 0 && addr + len <= g_pools[i].hi ? i : -1;
     if (i >= 0) {   // 加长：新条目挪进旧位（地址起点不变，下标索引仍有序），旧缓冲留到池走
@@ -4516,6 +4535,31 @@ void nvn_be_tex_init(const tex_t *t) { if (!t->serial) return; atomic_fetch_add(
     if (snap_on()) { if (!g_snap_texaddr.klen) nvn_hm_init(&g_snap_texaddr, 8); nvn_hm_put(&g_snap_texaddr, &t->serial, (void *)t); }
     pthread_mutex_unlock(&g_smu); tp_reg(t); }
 static void obj_drop(id o) { if (alias_has(o) || tbuf_view_has(o)) defer_obj_unref(o); else defer_obj_release(o); }   // caller holds g_smu
+// 大池改整池（big_swap）：直接建在退下的块上的贴图退掉。内容就是游戏内存，下次解析在整池缓冲上重建；序号代动了，贴图编号缓存全部重新解析。提交开头调，没有在录的提交
+static int big_view_on(id o, NSHashTable *bufs) {
+    if (![o conformsToProtocol:@protocol(MTLTexture)]) return 0;   // 打包贴图（NvPkg）有自己的存储
+    id<MTLTexture> t = (id<MTLTexture>)o; id<MTLBuffer> b = t.buffer ? t.buffer : t.parentTexture.buffer;
+    return b && [bufs containsObject:b];
+}
+static void big_views_retire(NSHashTable *bufs) {
+    if (!bufs.count) return;
+    pthread_mutex_lock(&g_smu); uint32_t cap = MAX(g_alias.n, MAX(g_by_serial.n, g_ghost.n)) + 1; int n = 0;
+    uint64_t *sk = malloc(cap * sizeof *sk); alias_key *ak = malloc(cap * sizeof *ak);
+    if (sk && ak) {
+        uint32_t m = 0; for (uint32_t i = 0; i < g_alias.cap; i++) { void *v = nvn_hm_val_at(&g_alias, i); if (v && big_view_on((__bridge id)v, bufs)) memcpy(&ak[m++], nvn_hm_key_at_c(&g_alias, i), sizeof *ak); }
+        for (uint32_t j = 0; j < m; j++) alias_orph_drop(&ak[j], 0);
+        n += (int)m;
+        nvn_hmap *ms[2] = {&g_by_serial, &g_ghost};
+        for (int t = 0; t < 2; t++) {
+            m = 0; for (uint32_t i = 0; i < ms[t]->cap; i++) { void *v = nvn_hm_val_at(ms[t], i); if (v && big_view_on((__bridge id)v, bufs)) memcpy(&sk[m++], nvn_hm_key_at_c(ms[t], i), sizeof *sk); }
+            for (uint32_t j = 0; j < m; j++) { obj_drop(hm_get_id(ms[t], &sk[j])); ser_map_del_locked(rev_tbl(ms[t]), ms[t], sk[j]); }
+            n += (int)m;
+        }
+        if (n) g_ser_gen++;
+    }
+    free(sk); free(ak); pthread_mutex_unlock(&g_smu);
+    if (n) MLOG("memory pool: %d textures made on the chunks let go are made again on next use", n);
+}
 // A submission can resolve more finalized textures than the ring holds (S2Arm 11-05, after upstream PR #1299 commit 2 "A bindless pool churns finalized textures within a submission",
 //   MIT, seedds/upstream 9fb44679: about 12,000 finalized descriptors in Ocarina of Time's Kokiri Forest, 18.9 GB resident on the Mac). The ring then evicted a texture that draws already
 //   encoded in the same submission use, the next resolution made it again (a packaged one re-uploaded), and every copy stayed alive until the submission's fence. Finalized serials
