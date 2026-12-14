@@ -28,6 +28,7 @@ static _Atomic(const char *) prop_gpu, prop_cpu;
 static pthread_mutex_t log_mu = PTHREAD_MUTEX_INITIALIZER;
 static char log_buf[65536];
 
+int s2a_idle_is_active(void) { return 0; }   // 替身：产物里由 idle_pace.c 提供（core-link/LinkSources.cmake 同链）
 int s2a_gpu_turbo_test_gate(void) { return atomic_load(&gate_on); }
 int s2a_gpu_turbo_test_read(const char *path, char *buf, size_t n) {
     uint32_t k = 0;
