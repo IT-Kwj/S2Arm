@@ -459,6 +459,7 @@ PLAYER_REASON = {
     "device_install_failed": "设备安装失败。",
     "package_failed": "出包未完成。",
     "input_missing": "找不到游戏文件：选中的游戏文件已不在原处。",
+    "input_permission": "打不开游戏文件：另一个程序正占着它，或系统没让 S2Arm 读取。",
     "windows_mandatory_aslr": "Windows 的强制 ASLR 开着：出包工具起不了子进程。",
     "build_stalled": "出包卡住了：有一步很久没有任何进展，S2Arm 已把它停下。",
     "app_control_blocked": "被 Windows 拦下：Windows 的应用控制或杀毒软件没让 S2Arm 自带的工具运行。",
@@ -490,6 +491,8 @@ LOG_CAUSES = (
     (r"Metal 编译工具没能运行（[^）\n]{0,80}?退出码 (?:-1073741515|-1073741701|-1073741511|3221225781|3221225595|3221225785)）", "win_metal_missing"),  # 非玩家句
     # 解包读原件时路径不在（pack/nx_unpack 打的分类行；诊断#24fb13：原先按阶段落成 content_invalid「文件没下完整」，原件其实是挪走了 / 盘没连上）
     (r"【原因 source_missing】", "input_missing"),  # 非玩家句
+    # 解包读原件时另一个程序独占着它（诊断#f5eae9：原先落成「文件没下完整」，玩家去重下文件）
+    (r"【原因 source_in_use】", "input_permission"),  # 非玩家句
     # 随包 bash 起子进程刚建就退（#1762：MSYS 原文「dofork: child -1 - forked process … died unexpectedly, retry 0, exit code 0xC0000142」，连试 6 次）：
     #   Windows「强制映像随机化（强制性 ASLR）」开着，MSYS 的 fork 要在子进程同一地址装 DLL，被系统强制换址后起不来。玩家关回系统默认即可出包
     (r"dofork: child -1 - forked process \d+ died unexpectedly, retry \d+, exit code 0xC0000142", "windows_mandatory_aslr"),

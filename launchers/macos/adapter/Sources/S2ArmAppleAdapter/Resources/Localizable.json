@@ -11654,5 +11654,9 @@
  {
   "source": "手机断开了，请拔下数据线重新插上",
   "en": "The phone is disconnected. Unplug the cable and plug it back in"
+ },
+ {
+  "source": "打不开游戏文件：另一个程序正占着它，或系统没让 S2Arm 读取。",
+  "en": "Can’t open the game file: another program is using it, or the system has not let S2Arm read it."
  }
 ]
