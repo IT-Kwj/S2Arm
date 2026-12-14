@@ -113,7 +113,7 @@ def _stalled(paths):
     """这几份日志里看门狗写的那句（【红】无进展看门狗：…）；没有 → None"""
     for p in paths:
         try:
-            got = [ln.strip() for ln in Path(p).read_text(encoding="utf-8", errors="replace").splitlines() if "【红】无进展看门狗：" in ln]
+            got = [ln.strip() for ln in Path(p).read_text(encoding="utf-8", errors="replace").splitlines() if "【红】无进展看门狗：" in ln]   # 非玩家句：在日志里找看门狗那行用的标记
         except OSError:
             continue
         if got:
