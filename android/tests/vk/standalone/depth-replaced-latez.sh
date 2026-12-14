@@ -112,8 +112,8 @@ PYM
         '!(fs->late_depth_facts & NVK_FS_WRITES_DEPTH))' \
         'pending producer selects consumer variant'
     mutate publish backend_vulkan.c \
-        '                late_depth_publish(c);' \
-        '                (void)late_depth_publish;' \
+        $'\n                late_depth_publish(c);' \
+        $'\n                (void)late_depth_publish;' \
         'submitted producer selects consumer variant'
     mutate full-clear backend_vulkan_late_depth.inc \
         'if (area.extent.width == (mw ? mw : 1) && area.extent.height == (mh ? mh : 1))' \

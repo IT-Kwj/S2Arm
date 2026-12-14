@@ -37,10 +37,10 @@
 #define DQ_REAL(f) static PFN_##f r_##f;
 DQ_CMDS(DQ_REAL)   // 命令缓冲之外的那几个入口（提交、呈现、池）直接调符号：它们没有版本 / 扩展的问题，宿主用例对其中几个打了桩
 #define DQ_OP(f) OP_##f,
-enum { OP_WRAP, DQ_CMDS(DQ_OP) OP_FILL, OP_DQ_BEGIN_CMD, OP_DQ_END_CMD, OP_DQ_RESET_POOL, OP_N };   // OP_FILL：暂存填充；后三个：命令缓冲 begin/end 与整池 reset 也交给录制线程
+enum { OP_WRAP, DQ_CMDS(DQ_OP) OP_FILL, OP_DQ_BEGIN_CMD, OP_DQ_END_CMD, OP_DQ_RESET_POOL, OP_DQ_CALL, OP_N };   // OP_FILL：暂存填充；后三个：命令缓冲 begin/end 与整池 reset 也交给录制线程
 // 诊断读数：每类调用经过包装多少次（不管开关开没开）。backend_vulkan_wsi.inc 随「对象读数」每 300 帧打一行。
 #define DQ_NAME(f) #f,
-static const char *const g_dq_names[OP_N] = { "wrap", DQ_CMDS(DQ_NAME) "fill", "begin_command_buffer", "end_command_buffer", "reset_command_pool" };
+static const char *const g_dq_names[OP_N] = { "wrap", DQ_CMDS(DQ_NAME) "fill", "begin_command_buffer", "end_command_buffer", "reset_command_pool", "call" };
 static uint64_t g_dq_cnt[OP_N];
 #define DQ_COUNT(op) do { \
     if (__builtin_expect(atomic_load_explicit(&g_dq_stat, memory_order_relaxed), 0)) \
@@ -117,6 +117,138 @@ static inline void dq_cb_kill(VkCommandBuffer cb) {
 }
 #define DQ_ON() atomic_load_explicit(&g_dq_on, memory_order_relaxed)
 static uint64_t g_dq_drains, g_dq_direct;   // 两个诊断计数，各线程可能同时读写：一律 relaxed 原子访问
+static _Atomic uint64_t g_dq_drain_calls;   // 累计进入 vk_dq_drain() 次数（供用例验证退休段零误 drain）
+static _Atomic int g_dq_drain_diag = 0;     // nvk_dq_drain_diag=1 诊断开关（默认关零开销）
+enum dq_bds_cls {
+    DQ_BDS_NONLIB_GFX = 0,
+    DQ_BDS_LP_MIXED,
+    DQ_BDS_LP_SPLIT,
+    DQ_BDS_LP_DYN,
+    DQ_BDS_LP_STATIC,
+    DQ_BDS_COMPUTE,
+    DQ_BDS_INTERNAL,
+    DQ_BDS_N
+};
+static uint64_t g_dq_dd_bds_cnt[DQ_BDS_N];
+static uint64_t g_dq_dd_bds_rng[3]; // 动静拆分双组绑定区间（cls==DQ_BDS_LP_SPLIT && nset==2）：[0]=s01(cnt==2), [1]=s1(first==1,cnt==1), [2]=s0(first==0,cnt==1)
+static uint64_t g_dq_dd_bds_ndyn;
+static uint64_t g_dq_dd_bds_co_stc;
+static uint64_t g_dq_dd_memo_hit;
+static uint64_t g_dq_dd_memo_miss;
+static uint64_t g_dq_dd_bds_skip;
+static uint64_t g_dq_dd_bds_pfx;
+static uint64_t g_dq_dd_pl_hit;
+static uint64_t g_dq_dd_pl_miss;
+static uint64_t g_dq_dd_rec_op_cnt[OP_N];
+static uint64_t g_dq_dd_rec_op_ns[OP_N];
+static _Thread_local uint8_t g_dq_tls_bds_user;
+static DQ_U inline int dq_drain_diag_on(void) {
+    return atomic_load_explicit(&g_dq_drain_diag, memory_order_relaxed) != 0;
+}
+static DQ_U void dq_dd_note_bindds(uint8_t cls, uint32_t ndyn, uint32_t co_stc,
+                                   uint32_t nset, uint32_t first, uint32_t cnt) {
+    g_dq_tls_bds_user = 1;
+    if (cls < DQ_BDS_INTERNAL) __atomic_fetch_add(&g_dq_dd_bds_cnt[cls], 1, __ATOMIC_RELAXED);
+    if (cls == DQ_BDS_LP_SPLIT && nset == 2) {
+        const unsigned ri = cnt >= 2 ? 0u : (first >= 1 ? 1u : 2u);
+        __atomic_fetch_add(&g_dq_dd_bds_rng[ri], 1, __ATOMIC_RELAXED);
+    }
+    if (ndyn) __atomic_fetch_add(&g_dq_dd_bds_ndyn, ndyn, __ATOMIC_RELAXED);
+    if (co_stc) __atomic_fetch_add(&g_dq_dd_bds_co_stc, co_stc, __ATOMIC_RELAXED);
+}
+static DQ_U void dq_dd_note_desc_memo(uint32_t hit, uint32_t miss) {
+    if (hit) __atomic_fetch_add(&g_dq_dd_memo_hit, hit, __ATOMIC_RELAXED);
+    if (miss) __atomic_fetch_add(&g_dq_dd_memo_miss, miss, __ATOMIC_RELAXED);
+}
+static DQ_U void dq_dd_note_bindds_skip(void) {
+    __atomic_fetch_add(&g_dq_dd_bds_skip, 1, __ATOMIC_RELAXED);
+}
+static DQ_U void dq_dd_note_bindds_pfx(void) {
+    __atomic_fetch_add(&g_dq_dd_bds_pfx, 1, __ATOMIC_RELAXED);
+}
+static DQ_U void dq_dd_note_playout(int hit) {
+    if (hit) __atomic_fetch_add(&g_dq_dd_pl_hit, 1, __ATOMIC_RELAXED);
+    else __atomic_fetch_add(&g_dq_dd_pl_miss, 1, __ATOMIC_RELAXED);
+}
+static void dq_drain_diag_reset_baseline(void) {
+    for (int i = 0; i < DQ_BDS_N; i++)
+        (void)__atomic_exchange_n(&g_dq_dd_bds_cnt[i], 0, __ATOMIC_RELAXED);
+    for (int i = 0; i < 3; i++)
+        (void)__atomic_exchange_n(&g_dq_dd_bds_rng[i], 0, __ATOMIC_RELAXED);
+    (void)__atomic_exchange_n(&g_dq_dd_bds_ndyn, 0, __ATOMIC_RELAXED);
+    (void)__atomic_exchange_n(&g_dq_dd_bds_co_stc, 0, __ATOMIC_RELAXED);
+    (void)__atomic_exchange_n(&g_dq_dd_memo_hit, 0, __ATOMIC_RELAXED);
+    (void)__atomic_exchange_n(&g_dq_dd_memo_miss, 0, __ATOMIC_RELAXED);
+    (void)__atomic_exchange_n(&g_dq_dd_bds_skip, 0, __ATOMIC_RELAXED);
+    (void)__atomic_exchange_n(&g_dq_dd_bds_pfx, 0, __ATOMIC_RELAXED);
+    (void)__atomic_exchange_n(&g_dq_dd_pl_hit, 0, __ATOMIC_RELAXED);
+    (void)__atomic_exchange_n(&g_dq_dd_pl_miss, 0, __ATOMIC_RELAXED);
+    for (int i = 0; i < OP_N; i++) {
+        (void)__atomic_exchange_n(&g_dq_dd_rec_op_cnt[i], 0, __ATOMIC_RELAXED);
+        (void)__atomic_exchange_n(&g_dq_dd_rec_op_ns[i], 0, __ATOMIC_RELAXED);
+    }
+}
+static DQ_U void dq_drain_diag_flush(int force) {
+    (void)force;
+    if (!dq_drain_diag_on()) return;
+    uint64_t bds_cnt[DQ_BDS_N], bds_rng[3], tot_bds = 0, tot_rec = 0, tot_rec_ns = 0;
+    for (int i = 0; i < DQ_BDS_N; i++) {
+        bds_cnt[i] = __atomic_exchange_n(&g_dq_dd_bds_cnt[i], 0, __ATOMIC_RELAXED);
+        tot_bds += bds_cnt[i];
+    }
+    for (int i = 0; i < 3; i++)
+        bds_rng[i] = __atomic_exchange_n(&g_dq_dd_bds_rng[i], 0, __ATOMIC_RELAXED);
+    const uint64_t bds_ndyn = __atomic_exchange_n(&g_dq_dd_bds_ndyn, 0, __ATOMIC_RELAXED);
+    const uint64_t bds_co_stc = __atomic_exchange_n(&g_dq_dd_bds_co_stc, 0, __ATOMIC_RELAXED);
+    const uint64_t memo_hit = __atomic_exchange_n(&g_dq_dd_memo_hit, 0, __ATOMIC_RELAXED);
+    const uint64_t memo_miss = __atomic_exchange_n(&g_dq_dd_memo_miss, 0, __ATOMIC_RELAXED);
+    uint64_t dedup[4];
+    dedup[0] = __atomic_exchange_n(&g_dq_dd_bds_skip, 0, __ATOMIC_RELAXED);
+    dedup[1] = __atomic_exchange_n(&g_dq_dd_bds_pfx, 0, __ATOMIC_RELAXED);
+    dedup[2] = __atomic_exchange_n(&g_dq_dd_pl_hit, 0, __ATOMIC_RELAXED);
+    dedup[3] = dedup[2] + __atomic_exchange_n(&g_dq_dd_pl_miss, 0, __ATOMIC_RELAXED);
+    const uint64_t dedup_tot = dedup[0] + dedup[1] + dedup[3];
+    uint64_t rec_bind_cnt = 0, rec_bind_ns = 0;
+    for (int i = 0; i < OP_N; i++) {
+        const uint64_t c = __atomic_exchange_n(&g_dq_dd_rec_op_cnt[i], 0, __ATOMIC_RELAXED);
+        const uint64_t ns = __atomic_exchange_n(&g_dq_dd_rec_op_ns[i], 0, __ATOMIC_RELAXED);
+        tot_rec += c;
+        tot_rec_ns += ns;
+        if (i == OP_vkCmdBindDescriptorSets) { rec_bind_cnt = c; rec_bind_ns = ns; }
+    }
+    if (tot_rec) {
+        char rline[192];
+        snprintf(rline, sizeof rline, "nvk dq-drain-sites: recorder=total(n=%llu,%.2fms)",
+                 (unsigned long long)tot_rec, (double)tot_rec_ns / 1e6);
+        nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", rline);
+    }
+    if (tot_bds || memo_hit || memo_miss || rec_bind_cnt || dedup_tot) {
+        char line[640];
+        snprintf(line, sizeof line,
+            "nvk dq-drain-sites: bindds=[lp_split=%llu,lp_mixed=%llu,lp_dyn=%llu,lp_stc=%llu,nonlib=%llu,cs=%llu,int=%llu] rng=[s01=%llu,s1=%llu,s0=%llu] ndyn=%llu co_stc=%llu memo=[hit=%llu,miss=%llu] rec_bind_ns=%llu rec_bind_cnt=%llu dedup=[skip=%llu,pfx=%llu,pl_hit=%llu,pl_ask=%llu]",
+            (unsigned long long)bds_cnt[DQ_BDS_LP_SPLIT],
+            (unsigned long long)bds_cnt[DQ_BDS_LP_MIXED],
+            (unsigned long long)bds_cnt[DQ_BDS_LP_DYN],
+            (unsigned long long)bds_cnt[DQ_BDS_LP_STATIC],
+            (unsigned long long)bds_cnt[DQ_BDS_NONLIB_GFX],
+            (unsigned long long)bds_cnt[DQ_BDS_COMPUTE],
+            (unsigned long long)bds_cnt[DQ_BDS_INTERNAL],
+            (unsigned long long)bds_rng[0],
+            (unsigned long long)bds_rng[1],
+            (unsigned long long)bds_rng[2],
+            (unsigned long long)bds_ndyn,
+            (unsigned long long)bds_co_stc,
+            (unsigned long long)memo_hit,
+            (unsigned long long)memo_miss,
+            (unsigned long long)rec_bind_ns,
+            (unsigned long long)rec_bind_cnt,
+            (unsigned long long)dedup[0],
+            (unsigned long long)dedup[1],
+            (unsigned long long)dedup[2],
+            (unsigned long long)dedup[3]);
+        nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);
+    }
+}
 #include "nvn_vk_stage_watchdog.inc"
 static pthread_t g_dq_rec_th;                          // 录制线程（读它的 CPU 时间用，见 nvn_vk_dbg_dq_thread_cpu_ns）
 
@@ -225,6 +357,7 @@ static DQ_U void dq_lat_line(char *b, size_t n) {
 
 static void dq_wake(void) { if (atomic_load(&g_dq_sleeping)) { DQ_ST(DQS_WAKE, 1); pthread_mutex_lock(&g_dq_mu); pthread_cond_signal(&g_dq_cv); pthread_mutex_unlock(&g_dq_mu); } }
 static void vk_dq_drain(void) {
+    atomic_fetch_add_explicit(&g_dq_drain_calls, 1, memory_order_relaxed);
     if (!g_dq_ring) return;
     uint64_t w = atomic_load(&g_dq_pub);   // 到此刻已经写完的记录（原文在自旋锁里读写位置；这里读已发布的位置，免得开关关着时每个调用都过一次锁。别的线程正写到一半的那条不算，它那次调用还没返回）
     if (atomic_load_explicit(&g_dq_rd, memory_order_acquire) >= w) return;
@@ -411,6 +544,20 @@ static void dq_note_failure(unsigned op, VkResult rr) {
 }
 
 struct dq_failure { int result; unsigned op; };
+// 在录制线程上按队列次序回调 fn(ctx, cb)：排在它前面的录制都已做完。回调里只许用 dq_raw_* 出口和叶子锁（不许取 g_mu /
+// g_submit_mu、不许 vk_dq_drain——回放线程可能正持着它们等队列清空）。回 1 = 已入队；0 = 两级回放没开，调用方自己同步做。
+typedef struct { void (*fn)(void *ctx, VkCommandBuffer cb); void *ctx; } a_dq_call;
+static _Thread_local stage_mark g_dq_rec_stage;   // 录制线程当前的 WD_RECORD 标记：OP_DQ_CALL 回调期间暂离，回调自己报它在做的阶段
+static void dq_poll(void);
+static DQ_U int vk_dq_call(VkCommandBuffer cb, void (*fn)(void *ctx, VkCommandBuffer cb), void *ctx) {
+    dq_poll();   // 异步提交不经 dq_queue_submit，开关在这里跟（每 64 次读一次）；切到关时本次就回 0，调用方走同步提交
+    if (!DQ_ON() || !g_dq_ring) return 0;
+    uint8_t *base = dq_rec_begin(OP_DQ_CALL, cb, sizeof(a_dq_call));
+    if (!base) return 0;
+    *(a_dq_call *)base = (a_dq_call){fn, ctx};
+    dq_rec_end(base);
+    return 1;
+}
 static struct dq_failure dq_take_failure(void) {
     pthread_mutex_lock(&g_dq_failure_mu);
     struct dq_failure failure = {__atomic_exchange_n(&g_dq_fatal, VK_SUCCESS, __ATOMIC_RELAXED), g_dq_fatal_op};
@@ -421,7 +568,8 @@ static struct dq_failure dq_take_failure(void) {
 
 static void dq_run(const dq_rec_hdr *h) {
     const uint8_t *p = (const uint8_t *)(h + 1); VkCommandBuffer cb = h->cb;
-    if (g_dq_ndead && cb && h->op != OP_DQ_BEGIN_CMD && dq_cb_dead(cb)) { __atomic_fetch_add(&g_dq_dead_skip, 1, __ATOMIC_RELAXED); return; }
+    // OP_DQ_CALL 不跳：回调自己看 cb 死没死（异步提交要把「开段 / 结束失败」变成段失败，跳过它工作线程就永远等不到结果）
+    if (g_dq_ndead && cb && h->op != OP_DQ_BEGIN_CMD && h->op != OP_DQ_CALL && dq_cb_dead(cb)) { __atomic_fetch_add(&g_dq_dead_skip, 1, __ATOMIC_RELAXED); return; }
     switch (h->op) {
     case OP_vkCmdPipelineBarrier: { const a_barrier *a = (const void *)p; const uint8_t *q = p + sizeof *a;
         const VkMemoryBarrier *m = (const void *)q; q += a->nm * sizeof *m; const VkBufferMemoryBarrier *b = (const void *)q; q += a->nb * sizeof *b; const VkImageMemoryBarrier *im = (const void *)q;
@@ -460,6 +608,13 @@ static void dq_run(const dq_rec_hdr *h) {
         break; }
     case OP_DQ_BEGIN_CMD: { const a_dq_begin *a = (const void *)p; VkCommandBufferBeginInfo bi; memset(&bi, 0, sizeof bi); bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO; bi.flags = a->flags;
         VkResult rr = vkBeginCommandBuffer(a->cb, &bi); if (rr != VK_SUCCESS) { dq_note_failure(h->op, rr); dq_cb_kill(a->cb); } else dq_cb_revive(a->cb); break; }
+    case OP_DQ_CALL: {   // 回调里卡住要按它自己报的阶段算（异步提交报 submit），不能记在外层 record 上
+        const a_dq_call *a = (const void *)p;
+        const stage_mark rec = g_dq_rec_stage;
+        if (rec) { stage_leave(rec); g_dq_rec_stage = 0; }
+        a->fn(a->ctx, cb);
+        if (rec) g_dq_rec_stage = stage_enter(WD_RECORD);
+        break; }
     case OP_DQ_END_CMD: { VkCommandBuffer cb_end; memcpy(&cb_end, p, sizeof cb_end); VkResult rr = vkEndCommandBuffer(cb_end); if (rr != VK_SUCCESS) dq_note_failure(h->op, rr); break; }
     case OP_DQ_RESET_POOL: { const a_dq_pool *a = (const void *)p; VkResult rr = vkResetCommandPool(a->dev, a->pool, a->flags); if (rr != VK_SUCCESS) dq_note_failure(h->op, rr); break; }
     case OP_vkCmdBindDescriptorSets: { const a_sets *a = (const void *)p; const VkDescriptorSet *s = (const void *)(p + sizeof *a);
@@ -516,6 +671,10 @@ static void dq_run_timed(const dq_rec_hdr *h) {
     if (h->op < OP_N) {
         atomic_fetch_add_explicit(&g_dq_fr_op_ns[h->op], dt, memory_order_relaxed);
         atomic_fetch_add_explicit(&g_dq_fr_op_cnt[h->op], 1, memory_order_relaxed);
+        if (dq_drain_diag_on()) {
+            __atomic_fetch_add(&g_dq_dd_rec_op_ns[h->op], dt, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_dq_dd_rec_op_cnt[h->op], 1, __ATOMIC_RELAXED);
+        }
     }
 }
 static void *dq_recorder_main(void *arg) {
@@ -557,8 +716,9 @@ static void *dq_recorder_main(void *arg) {
                 if (atomic_load_explicit(&g_dq_stat, memory_order_relaxed)) { const uint64_t t0 = atomic_exchange_explicit(&g_dq_t0, 0, memory_order_relaxed); if (t0) dq_hist_add(g_dq_hw, &g_dq_hw_max, dq_now_ns() - t0); }   // 读数：睡着后第一条记录等了多久
             }
         }
-        stage_mark recording = stage_enter(WD_RECORD);
-        if (__builtin_expect(atomic_load_explicit(&g_dq_hitch_log, memory_order_relaxed), 0)) {
+        g_dq_rec_stage = stage_enter(WD_RECORD);
+        if (__builtin_expect(atomic_load_explicit(&g_dq_hitch_log, memory_order_relaxed) ||
+                             atomic_load_explicit(&g_dq_drain_diag, memory_order_relaxed), 0)) {
             unsigned nrec_ = 0;
             const int opt_ = atomic_load_explicit(&g_dq_opt, memory_order_relaxed);
             while (r != pub) {
@@ -583,7 +743,8 @@ static void *dq_recorder_main(void *arg) {
         } else {
             while (r != pub) { const dq_rec_hdr *h = (const dq_rec_hdr *)(g_dq_ring + r % dq_RING); atomic_store_explicit(&g_dq_cur_op, h->op, memory_order_relaxed); dq_run(h); r += h->size; atomic_store(&g_dq_rd, r); }
         }   // seq_cst (a plain stlr on arm64): the read position is stored, then g_dq_draining is read, against the drainer's "count it, then read the position"
-        stage_leave(recording);
+        stage_leave(g_dq_rec_stage);
+        g_dq_rec_stage = 0;
         if (atomic_load(&g_dq_draining)) { pthread_mutex_lock(&g_dq_mu); pthread_cond_broadcast(&g_dq_dcv); pthread_mutex_unlock(&g_dq_mu); }
     }
 #ifdef __ANDROID__
@@ -792,6 +953,10 @@ static DQ_U VKAPI_ATTR void VKAPI_CALL w_vkUpdateDescriptorSets(VkDevice dev, ui
 direct: DQ_DIRECT(vkUpdateDescriptorSets, dev, nwrite, wr, ncopy, cp);
 }
 static DQ_U VKAPI_ATTR void VKAPI_CALL w_vkCmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout l, uint32_t first, uint32_t n, const VkDescriptorSet *s, uint32_t nd, const uint32_t *d) {
+    if (__builtin_expect(atomic_load_explicit(&g_dq_drain_diag, memory_order_relaxed), 0)) {
+        if (g_dq_tls_bds_user) g_dq_tls_bds_user = 0;
+        else __atomic_fetch_add(&g_dq_dd_bds_cnt[DQ_BDS_INTERNAL], 1, __ATOMIC_RELAXED);
+    }
     { DQ_BEGIN(OP_vkCmdBindDescriptorSets, a_sets, DQ_ARR(VkDescriptorSet, s, n) + DQ_ARR(uint32_t, d, nd)); *a = (a_sets){bp, l, first, n, d ? nd : 0};
       dq_put(&at_, s, DQ_ARR(VkDescriptorSet, s, n)); dq_put(&at_, d, DQ_ARR(uint32_t, d, nd)); dq_rec_end(base_); return; }
     direct: DQ_DIRECT(vkCmdBindDescriptorSets, cb, bp, l, first, n, s, nd, d); }
@@ -847,7 +1012,6 @@ static DQ_U VKAPI_ATTR void VKAPI_CALL w_vkCmdEndQuery(VkCommandBuffer cb, VkQue
     { DQ_BEGIN(OP_vkCmdEndQuery, a_query, 0); *a = (a_query){p, q, 0}; (void)at_; dq_rec_end(base_); return; } direct: DQ_DIRECT(vkCmdEndQuery, cb, p, q); }
 
 // 占着命令池或队列的调用：先等队列里的调用全做完
-static void dq_poll(void);
 static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkBeginCommandBuffer(VkCommandBuffer cb, const VkCommandBufferBeginInfo *bi) {
     if (!DQ_ON() || !g_dq_ring || (bi && (bi->pNext || bi->pInheritanceInfo))) { vk_dq_drain(); dq_cb_revive(cb); return vkBeginCommandBuffer(cb, bi); }
     { DQ_BEGIN(OP_DQ_BEGIN_CMD, a_dq_begin, 0); *a = (a_dq_begin){cb, bi ? bi->flags : 0}; (void)at_; dq_rec_end(base_); return VK_SUCCESS; }
@@ -902,6 +1066,15 @@ static void dq_tune(void) {
     if (atomic_exchange_explicit(&g_dq_poll_us, poll_us, memory_order_relaxed) != poll_us) dq_wake();   // 睡法变了：叫醒睡着的录制线程，它每圈重读睡法，醒来就按新的睡
     const int kb = nvn_plat_flag("nvk_dq_wake_kb", 0);
     atomic_store_explicit(&g_dq_wake_bytes, kb > 0 ? (uint64_t)kb << 10 : 0, memory_order_relaxed);
+    const int ddiag = nvn_plat_flag("nvk_dq_drain_diag", 0) != 0;
+    const int prev_ddiag = atomic_load_explicit(&g_dq_drain_diag, memory_order_relaxed);
+    if (ddiag && !prev_ddiag) {
+        dq_drain_diag_reset_baseline();
+        atomic_store_explicit(&g_dq_drain_diag, 1, memory_order_relaxed);
+    } else if (!ddiag && prev_ddiag) {
+        dq_drain_diag_flush(1);
+        atomic_store_explicit(&g_dq_drain_diag, 0, memory_order_relaxed);
+    }
     static int logged = 0;
     if (!logged || prev_opt != opt) {
         logged = 1;
@@ -913,7 +1086,7 @@ static void dq_poll(void) {
     static _Atomic uint32_t n; if (!g_dq_ring || (atomic_fetch_add_explicit(&n, 1, memory_order_relaxed) & 63)) return;
     dq_tune();
     int on = nvn_plat_flag("nvk_dq", 1) != 0;
-    if (on != DQ_ON()) { atomic_store_explicit(&g_dq_on, on, memory_order_relaxed); VKLOG("两级回放%s（debug.s2a.nvk_dq）", on ? "开：vkCmd* 调用交给录制线程" : "关：回放线程自己录"); }
+    if (on != DQ_ON()) { vk_dq_drain(); atomic_store_explicit(&g_dq_on, on, memory_order_relaxed); VKLOG("两级回放%s（debug.s2a.nvk_dq）", on ? "开：vkCmd* 调用交给录制线程" : "关：回放线程自己录"); }
 }
 // 设备建好之后、第一处 Vulkan 命令之前调一次。取不到环内存就一直按「关」走。
 static void vk_dq_init(VkDevice dev) {
@@ -922,6 +1095,7 @@ static void vk_dq_init(VkDevice dev) {
     DQ_CMDS(DQ_GET)
     // IndirectCount 的真入口由后端在 vk_dq_init 之后按设备层选好的覆盖（backend_vulkan.c；s2a_vk_pick_entry：申请 1.1 → 已启用的 KHR 名）
     dq_tune();   // 每次开会话都读
+    if (dq_drain_diag_on()) dq_drain_diag_reset_baseline();
     atomic_store_explicit(&g_dq_stat, diag_on(NVN_DIAG_GPUTIME), memory_order_relaxed);
     if (g_dq_ring) vk_dq_drain();   // 会话重开前清空队列，确保改 g_fill_mask / g_dq_hitch_log 时无在途记录
     g_fill_mask = nvn_plat_flag("nvk_bind_dq_headroom", 1) ? (FILL_TAB - 1) : (FILL_TAB_BASE - 1);
@@ -947,6 +1121,7 @@ static void vk_dq_init(VkDevice dev) {
 static DQ_U void vk_dq_shutdown(void) {
     // 录制线程跨会话沿用。先等本会话最后的记录做完，再清除尚未被提交取走的错误。
     vk_dq_drain();
+    dq_drain_diag_flush(1);
     (void)dq_take_failure();
     g_dq_ndead = 0;
 }
@@ -987,6 +1162,20 @@ uint64_t nvn_vk_dbg_dq_opcnt(const char *name) {   // 用例读：某一类调�
     for (int i = 0; i < OP_N; i++) if (g_dq_names[i] && !strcmp(g_dq_names[i], name)) return __atomic_load_n(&g_dq_cnt[i], __ATOMIC_RELAXED);
     return 0;
 }
+// 原始直调出口（零 vk_dq_drain）：供完成线程回收已过 GPU 围栏、绝不在 DQ 环里的段私有资源使用
+static DQ_U VkResult dq_raw_queue_submit(VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence f) { return vkQueueSubmit(q, n, si, f); }
+static DQ_U VkResult dq_raw_reset_cmd_pool(VkDevice d, VkCommandPool p, VkCommandPoolResetFlags f) { return vkResetCommandPool(d, p, f); }
+static DQ_U void dq_raw_destroy_cmd_pool(VkDevice d, VkCommandPool p, const VkAllocationCallbacks *a) { vkDestroyCommandPool(d, p, a); }
+static DQ_U void dq_raw_destroy_desc_pool(VkDevice d, VkDescriptorPool p, const VkAllocationCallbacks *a) { vkDestroyDescriptorPool(d, p, a); }
+static DQ_U void dq_raw_destroy_query_pool(VkDevice d, VkQueryPool p, const VkAllocationCallbacks *a) { vkDestroyQueryPool(d, p, a); }
+static DQ_U void dq_raw_destroy_framebuffer(VkDevice d, VkFramebuffer f, const VkAllocationCallbacks *a) { vkDestroyFramebuffer(d, f, a); }
+static DQ_U void dq_raw_destroy_render_pass(VkDevice d, VkRenderPass r, const VkAllocationCallbacks *a) { vkDestroyRenderPass(d, r, a); }
+static DQ_U void dq_raw_destroy_image_view(VkDevice d, VkImageView v, const VkAllocationCallbacks *a) { vkDestroyImageView(d, v, a); }
+static DQ_U void dq_raw_destroy_pipeline(VkDevice d, VkPipeline p, const VkAllocationCallbacks *a) { vkDestroyPipeline(d, p, a); }
+static DQ_U void dq_raw_destroy_buffer(VkDevice d, VkBuffer b, const VkAllocationCallbacks *a) { vkDestroyBuffer(d, b, a); }
+static DQ_U void dq_raw_free_memory(VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a) { vkFreeMemory(d, m, a); }
+
+uint64_t nvn_vk_dbg_dq_drain_calls(void) { return atomic_load_explicit(&g_dq_drain_calls, memory_order_relaxed); }   // 用例读：累计进入 vk_dq_drain() 次数
 uint64_t nvn_vk_dbg_dq_stat(int i) { return i >= 0 && i < DQS_N ? __atomic_load_n(&g_dq_st[i], __ATOMIC_RELAXED) : 0; }   // 用例读：等活读数（见 DQS_*；nvk_diag 的 GPUTIME 位 开着才计）
 int nvn_vk_dbg_dq_thread_cpu_ns(uint64_t *ns) {   // 用例读：录制线程至今用掉的 CPU 纳秒（没起来返回 -1）
     clockid_t cid; struct timespec ts;

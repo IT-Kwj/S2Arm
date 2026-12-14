@@ -408,7 +408,7 @@ class PutApp(unittest.TestCase):
     def test_install_routes_by_layout(self):
         import downstream
         seen = []
-        with patch.object(downstream, "requested", lambda c, g: None), patch.object(install, "ios_pack", lambda c, g: self.pack), \
+        with patch.object(downstream, "requested", lambda c, g, plat=None: None), patch.object(install, "ios_pack", lambda c, g: self.pack), \
                 patch.object(install, "phone_for", lambda c: "PH"), patch.object(install, "push_phone", lambda c: "PUSH"), \
                 patch.object(install, "put_app", lambda c, g, ph: seen.append(("app", g, ph))), \
                 patch.object(install, "push_game", lambda c, g, ph: seen.append(("shell", g, ph)) or {}), \
