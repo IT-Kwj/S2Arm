@@ -340,7 +340,7 @@ int main(void) {
           cols = frame_columns();
           VERIFY(cols == 0x0f && [sus containsObject:pair] && [o containsString:@"first drawn"],
                  "⑫ 网格管线第一次画出：画出列 0..3、进本提交的 GPU 出错嫌疑、打 first drawn（列掩码 %#x，嫌疑 %s；stderr：%s）", cols, [sus componentsJoinedByString:@" | "].UTF8String, o.UTF8String);
-          quar_fault(sus, [NSError errorWithDomain:@"t" code:1 userInfo:nil]);
+          quar_fault(NULL, sus, [NSError errorWithDomain:@"t" code:1 userInfo:nil]);
           frame_begin(); uint64_t q0 = g_mtk_quar_skip; S.prog = &gp12;
           o = capture(^{ draw(&d12, NULL); draw(&d12, NULL); });
           cols = frame_columns();
