@@ -4428,9 +4428,9 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     {
         // 在 plc_open / fill_caps 之前按本机 limits 一次冻结 GPL stage-split GPL 阶段独立 set 与 LibPack Dyn-UBO 上限（严禁读上局 g_max_dyn_ubo）
         const VkPhysicalDeviceLimits *lim = &dev->properties.limits;
-        // 缺省只在跑过的驱动上开（Turnip 真机、llvmpipe 夹具）。较新的高通原生驱动（SM8850，0x8034a01b / 0x8034a035）也启用了 GPL，
+        // 缺省只在真机跑过的驱动（Turnip）上开。较新的高通原生驱动（SM8850，0x8034a01b / 0x8034a035）也启用了 GPL，
         // 但这套布局没在上面跑过：照旧走单一描述符集，nvk_gpl_stage_sets=1 可强制。
-        const int sets_proven = dev->driver_id == VK_DRIVER_ID_MESA_TURNIP || dev->driver_id == VK_DRIVER_ID_MESA_LLVMPIPE;
+        const int sets_proven = dev->driver_id == VK_DRIVER_ID_MESA_TURNIP;
         g.gpl_stage_sets = dev->graphics_pipeline_library_enabled &&
                            lim->maxBoundDescriptorSets >= 4u &&
                            nvn_plat_flag("nvk_gpl_stage_sets", sets_proven) != 0;
@@ -8353,7 +8353,8 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
     if (!p) return fail(err, NVN_GPU_E_OOM, "管线结构分配失败");
     p->gs_claim = (uint8_t)gs_claim;
     // 阶段独立描述符集模式（仅 g.gpl_stage_sets 开且全部在场阶段已完成 {0,1}/{2,3} 重映射）。
-    int use_gpl_sets = g.gpl_stage_sets ? 1 : 0;
+    // 没有任何描述符项的管线保持 nset = 0：给它四组会让上一条管线留下的绑定被当成「没有布局项却给了绑定」拒掉整笔。
+    int use_gpl_sets = g.gpl_stage_sets && nm > 0;
     if (use_gpl_sets) {
         for (int st = 0; st < 5; st++) {
             struct nvn_gpu_shader_s *sh = d->st[st].sh;

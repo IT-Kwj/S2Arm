@@ -3,11 +3,11 @@
 # Copyright 2026 S2Arm contributors
 # 门禁间接：android/tests/vk/run.sh 默认档按 standalone/*.sh 通配逐个跑，单跑用 --gpl-stage-sets。
 # CANON_UBO8 E2E Lavapipe + Khronos VVL + SyncVal 验证：
-#   1) --gpl-sets-on（生产默认 nvk_gpl_stage_sets=1）：PRE {0,1} / FS {2,3} + 稠密 UBO binding (0..n-1) + CANON_PRE_DYN/CANON_FS_DYN (N=8) +
+#   1) --gpl-sets-on（nvk_gpl_stage_sets=1，Turnip 缺省）：PRE {0,1} / FS {2,3} + 稠密 UBO binding (0..n-1) + CANON_PRE_DYN/CANON_FS_DYN (N=8) +
 #      FS 库前置 CANON_PRE_DYN 句柄+ 256B 哑 UBO 补写 + 3D 形状夹具（VS 2 稀疏 UBO + FS 3 异号异大小 UBO 读 binding 2 哨兵）+
 #      PRE > N、FS > N 与每阶段 UBO 上限超限静态回退，全部像素精准、0 VVL/SyncVal；
 #   2) --gpl-sets-off（显式设 0 负对照）：同 FS 搭 VS_A/VS_B 的 gpl_key(GPL_FS) 不等、miss=2；
-#   3) --no-gpl（默认 1 但 !use_gpl 零回归）：保持原 set 0 布局与原 push range、0 VVL/SyncVal、像素精准。
+#   3) --no-gpl（显式 1 但 !use_gpl 零回归）：保持原 set 0 布局与原 push range、0 VVL/SyncVal、像素精准。
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
 out="$repo/build/vk-gpl-stage-sets"

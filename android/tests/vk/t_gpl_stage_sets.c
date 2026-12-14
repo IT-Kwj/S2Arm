@@ -9,7 +9,7 @@
 #undef nvn_plat_flag
 #undef main
 
-static int g_flag_stage_sets = -1; /* -1 = use production default (must be 1 under GPL) */
+static int g_flag_stage_sets = -1; /* -1 = production default (1 only on drivers proven on device) */
 static int g_flag_no_gpl = 0;
 
 int nvn_plat_flag(const char *name, int dflt) {
@@ -533,11 +533,11 @@ int main(int argc, char **argv) {
     const char *shader_dir = argv[1];
     const char *mode = argv[2];
     if (!strcmp(mode, "--gpl-sets-on")) {
-        g_flag_stage_sets = -1; g_flag_no_gpl = 0; /* verify production default is 1 under GPL */
+        g_flag_stage_sets = 1; g_flag_no_gpl = 0; /* the layout under test; llvmpipe defaults to off */
     } else if (!strcmp(mode, "--gpl-sets-off")) {
         g_flag_stage_sets = 0; g_flag_no_gpl = 0;  /* explicit =0 troubleshooting & negative control */
     } else if (!strcmp(mode, "--no-gpl")) {
-        g_flag_stage_sets = -1; g_flag_no_gpl = 1; /* verify !use_gpl stays off even with default=1 */
+        g_flag_stage_sets = 1; g_flag_no_gpl = 1; /* forced on, but !use_gpl keeps it off */
         setenv("debug.s2a.nvk_pipe_gpl", "0", 1);
     } else {
         return 2;
