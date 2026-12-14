@@ -344,7 +344,7 @@ class RechainIos(unittest.TestCase):
         import contextlib
         with patch("host_update.engine_compat", lambda c: dict(hostAbi=1, dmshChain=chain)), \
                 patch("host_update.shader_misses", lambda c, g: dict(ios=ios_miss, mac=0)), patch("host_update.built_by", lambda c: self.BUILT), \
-                patch("core.release_version", lambda engine: cur), patch.object(self.c, "engine", None, create=True), \
+                patch("core.release_version", lambda engine: cur), patch("sgrade_bf.packed_by", lambda engine: dict(packed_by_version="v9.9.9", packed_by_build="abc123456")), patch.object(self.c, "engine", None, create=True), \
                 patch.object(sgrade_bf.layout, "game_info", lambda c, g: self.info), patch.object(sgrade_bf.layout, "ios_pack", lambda c, g: self.pack), \
                 patch.object(sgrade_bf.layout, "update_info", lambda c, g, ios: self.info.update(ios=ios)), \
                 patch.object(sgrade_bf, "rebuild_background", lambda c, g: self.spawned.append(g) or True), \
@@ -356,7 +356,7 @@ class RechainIos(unittest.TestCase):
     def reasons(self, chain, ios_miss=0, cur="9.9.9"):
         """「建议更新」判据（host_update._game_hint + shader_hint，真实现）对这份记录给出的原因"""
         import host_update
-        with patch.object(host_update.layout, "program_info", lambda c, g: self.info["ios"]), patch("core.release_version", lambda engine: cur), \
+        with patch.object(host_update.layout, "program_info", lambda c, g: self.info["ios"]), patch("core.release_version", lambda engine: cur), patch("sgrade_bf.packed_by", lambda engine: dict(packed_by_version="v9.9.9", packed_by_build="abc123456")), \
                 patch.object(host_update.layout, "ios_pack", lambda c, g: self.pack), \
                 patch("host_update.shader_misses", lambda c, g: dict(ios=ios_miss, mac=0)), patch.object(self.c, "engine", None, create=True):
             why = host_update._game_hint(self.c, "0100AAAA00000000", None, dict(hostAbi=1, dmshChain=chain))
@@ -477,11 +477,15 @@ class RechainIos(unittest.TestCase):
         r, calls = self.run_rechain()
         self.assertEqual((r, calls), ("updated", ["ios"]))
         d = self.pack / "shaders/direct"
-        self.assertEqual(sorted(p.name for p in d.iterdir()), ["b-new", "keys.tsv"], "旧库目录整份换掉")
+        self.assertEqual(sorted(p.name for p in d.iterdir()), ["b-new", "keys.tsv", "updated_by.json"], "旧库目录整份换掉")
+        by = (d / "updated_by.json").read_bytes()
+        self.assertEqual(json.loads(by), {"title_id": "0100AAAA00000000", "packed_by_version": "v9.9.9", "packed_by_build": "abc123456"},
+                         "记下是哪一版启动器换上的，手机起局日志按它多打一行")
         self.assertEqual((d / "b-new/lib.idx").read_bytes(), b"NEWLIB")
         self.assertEqual((self.pack / "romfs/a").read_bytes(), b"12345", "资源本体不动")
         want_rows = ["romfs/a\t5\th1", f"shaders/direct/b-new/lib.idx\t6\t{hashlib.sha256(b'NEWLIB').hexdigest()}",
-                     f"shaders/direct/keys.tsv\t3\t{hashlib.sha256(b'k2' + bytes([10])).hexdigest()}"]
+                     f"shaders/direct/keys.tsv\t3\t{hashlib.sha256(b'k2' + bytes([10])).hexdigest()}",
+                     f"shaders/direct/updated_by.json\t{len(by)}\t{hashlib.sha256(by).hexdigest()}"]
         ix = (self.pack / "index.tsv").read_text(encoding="utf-8")
         self.assertEqual(ix, "".join(r + "\n" for r in want_rows))
         pid = hashlib.sha256(ix.encode()).hexdigest()
@@ -546,7 +550,7 @@ class RechainIos(unittest.TestCase):
             with self.subTest(mode):
                 self.reimport(snap); self.spawned = []
                 self.assertEqual(self.run_rechain(chain="old", ios_miss=3, mode=mode), ("cached", []))
-                self.assertEqual(sorted(p.name for p in (self.pack / "shaders/direct").iterdir()), ["b-new", "keys.tsv"])
+                self.assertEqual(sorted(p.name for p in (self.pack / "shaders/direct").iterdir()), ["b-new", "keys.tsv", "updated_by.json"])
                 self.assertEqual((self.pack / "shaders/direct/b-new/lib.idx").read_bytes(), b"NEWLIB")
                 self.assertEqual(((self.pack / "index.tsv").read_text(encoding="utf-8"), self.info["ios"], self.spawned), (*first, []))
         self.reimport(snap)

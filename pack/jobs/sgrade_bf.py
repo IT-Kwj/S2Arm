@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 
 import layout
-from core import Failure, make_dirs
+from core import Failure, make_dirs, packed_by
 
 BF_GEN = 1   # 1：#1152（d34f14298）片元自算 NDC→uv、_bf 输出上限 8、容样本掩码成员、认单行块 return
 WIN = os.name == "nt"   # Windows 重出走 Windows 出包的直连库那一步（_rebuild_win），Mac 走 bash 阶段脚本链（STAGES）
@@ -616,6 +616,9 @@ def fill_pipelines(c, gid, mode="now"):
     return "updated" if got else "kept"
 
 
+LIB_UPDATED_BY = "updated_by.json"   # shaders/direct/ 下：换上这份库的启动器版本（core.packed_by 两项）
+
+
 def _install_lib(c, gid, side, want, new):
     """库目录 new 整份换掉资源包里的 shaders/direct（克隆，new 留着），改资源包清单，记新链号 / 代数 / builtBy / 翻译器指纹"""
     import host_update
@@ -625,6 +628,9 @@ def _install_lib(c, gid, side, want, new):
     for d in (staged, old):
         shutil.rmtree(d, ignore_errors=True)
     shutil.copytree(new, staged, copy_function=_clone_file)   # 同卷克隆、跨卷拷；缓存那份留着，下次重导同一份原包还要用
+    # 这份库是哪一版启动器换上的：程序没变就不重推程序包（一份 1 GB 级），手机日志的「出包版本」仍是出程序的旧版本，看不出库已更新；
+    #   记在库目录里跟着变了的着色器一起推，手机起局日志多打一行（launchctx.c s2a_lib_version_line）
+    (staged / LIB_UPDATED_BY).write_text(json.dumps(dict(title_id=gid.upper(), **packed_by(c.engine)), ensure_ascii=False), encoding="utf-8")
     os.replace(direct, old)
     os.replace(staged, direct)
     shutil.rmtree(old, ignore_errors=True)

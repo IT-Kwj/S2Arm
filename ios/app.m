@@ -1305,6 +1305,7 @@ static void library_play_go(const char *gid, S2ASceneDelegate *sd) {
         NSString *rv = info[@"S2ADisplayVersion"] ?: info[@"CFBundleShortVersionString"] ?: @"", *rb = info[@"S2ACommit"] ?: @"";
         s2a_version_lines(pc, gid, rv.UTF8String, rb.UTF8String, pk, sizeof pk, rn, sizeof rn);
         LOG("%s", pk); LOG("%s", rn);
+        if (lc && s2a_lib_version_line(lc->game_data, gid, pk, sizeof pk)) LOG("%s", pk);
     }
     [sd enterGame];
 }
