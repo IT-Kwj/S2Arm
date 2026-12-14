@@ -5,6 +5,9 @@
 # 11-01 接线：扫描分母按 tests 目录后查出原先没有门禁调它。环境没备好时 tests/vulkan/run.sh 退 75（环境未就绪），不在门禁里装环境。
 set -euo pipefail
 H=$(cd "$(dirname "$0")/.." && pwd)
+# 12-14 拆成两步：本单测跑主套件，98 个独立夹具归 tests/android_vk_fixtures_test.sh（run.sh 的 S2A_VK_PART，两份合起来恰好是整个默认档，
+#   由 android/tests/vk/sim_shard_test.sh 核）。合在一步时主套件和编译器链一路串行压在夹具前后，机器忙就撞 2400 秒上限
+export S2A_VK_PART=${S2A_VK_PART:-main}
 # 维护方：本机名单（tools/machine.local，不进仓库）配了 S2A_ANDROID_VK_REMOTE（如 air）→ 整步经私有 remote.sh 送那台跑，本机不起 colima 容器
 #   （11-13：本机风扇，安卓的 Vulkan 契约用例改在专门的安卓专用 Mac上跑）。远端环境（PATH / NDK / docker 配置目录）由 S2A_ANDROID_VK_ENV 给，
 #   配了 S2A_ANDROID_VK_LOCK 就和那台机上其他跑 run.sh 的人用同一把目录锁（mkdir 成功才跑、跑完删），没配不上锁。只在树是提交态时派（remote.sh 只收提交态），
@@ -25,7 +28,7 @@ if [ -n "${S2A_ANDROID_VK_REMOTE:-}" ] && [ -z "${S2A_REMOTE_NAME:-}" ] && [ -f 
           if { [ -n "$o" ] && ! kill -0 "$o" 2> /dev/null; } || { [ -z "$o" ] && [ "$age" -gt 2760 ]; }; then
             echo "收回陈旧的安卓 Vulkan 用例锁 ${L}（持有 pid ${o:-未记}，已 ${age} 秒）"; rm -f "$L/owner"; rmdir "$L" 2> /dev/null; continue; fi
           sleep 5; done; [ -n "$held" ] || { echo "等不到安卓 Vulkan 用例锁 ${L}（30 分钟）"; exit 75; }; fi
-      env "$@" bash tests/android_vk_test.sh' _ "${S2A_ANDROID_VK_LOCK:-}" ${S2A_ANDROID_VK_ENV:-} || rc=$?
+      env "$@" bash tests/android_vk_test.sh' _ "${S2A_ANDROID_VK_LOCK:-}" "S2A_VK_PART=$S2A_VK_PART" ${S2A_ANDROID_VK_ENV:-} || rc=$?
   # 远端自己没跑成（remote.sh 退 125：盘不足 / 连不上 / 排队超时）≠ 用例红：退 75 环境未就绪，列车等环境、不归责分支（11-14：远端机盘只剩 16G，contrib/pr1013 被当真红退回，同批 9 支逐支核、叠在上面的 10 支推测批作废，约 40 分钟）
   [ $rc = 125 ] && { echo "安卓 Vulkan 用例：环境未就绪（远端没跑成：remote 退出 125，原因见上面的【红】行）"; exit 75; }; exit $rc
 fi
