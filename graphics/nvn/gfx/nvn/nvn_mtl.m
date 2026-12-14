@@ -1487,12 +1487,13 @@ static int big_new(big_pool *b, uintptr_t lo, uintptr_t hi, uintptr_t end) {   /
     [g_keep addObject:buf]; g_big_chunks++; b->made += end - lo;
     (void)hi; return g_npool - 1;
 }
-// 大池改整池的门槛（big_lookup）：离建议上限留「上限的 10%」与「池长一半」里大的那个。记下要改之后，同一次提交里剩下的查找还会建块：
-//   01004D300C5AE000（池 1450 MB）记下后又建 510 MB，上限 8192 的机器已分配顶到 8104；上限 5461 的机器只留 10%（546 MB）就不够稳。g_big_budget_test 非 0 时用它（单测按手算的切换点设，t_nvn_big_pool ㉒ ㉓ ㉖）
+// 大池改整池的门槛（big_lookup）：离建议上限留「上限的 10%」与「池长的四分之三」里大的那个。记下要改之后，同一次提交里剩下的查找还会建块：
+//   01004D300C5AE000（池 1450 MB）记下时 7343 MB、切换前 8104 MB，多占 761 MB（其中块 510）；
+//   上限 5461 的机器只留 10%（546）或池长一半（725）都会越过，留 1087 时最多到 5135。早改不会更占：块合计已超过池长才改（条件 ②）。g_big_budget_test 非 0 时用它（单测按手算的切换点设，t_nvn_big_pool ㉒ ㉓ ㉖）
 static uint64_t g_big_budget_test;
 static uint64_t g_big_limit_test;   // 同上：建议上限（切换后还放不放得下整池）
 static uint64_t big_limit(void) { return g_big_limit_test ? g_big_limit_test : (uint64_t)g_dev.recommendedMaxWorkingSetSize; }
-static uint64_t big_budget(uint64_t pool) { uint64_t l = big_limit(), room = MAX(l / 10, pool / 2); return g_big_budget_test ? g_big_budget_test : l > room ? l - room : 0; }
+static uint64_t big_budget(uint64_t pool) { uint64_t l = big_limit(), room = MAX(l / 10, pool / 4 * 3); return g_big_budget_test ? g_big_budget_test : l > room ? l - room : 0; }
 // 大池里 [addr, addr + len) 的条目：所在步长的块，没有就建、不够长就加长（加长：旧块已经编进去的命令照用，旧缓冲随池走）；超出池尾 -1。调用方持 g_mu
 // 提交开头改整池（want，big_lookup 记的）：等已交的命令执行完，放掉这个池的块和加长替下的旧块，再建整池一个缓冲。
 //   内容不动：都是游戏内存上的零拷贝缓冲。每个池至多一次。整池建不出来：记一条红，之后照旧按需建块、没有上限
