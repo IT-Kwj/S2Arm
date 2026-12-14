@@ -88,8 +88,8 @@ class LinuxMetalReady(unittest.TestCase):
         zero, seven = "pipelines.ios26\t0\t0\n", "pipelines.ios26\t0\t7\n"
         said, why, left = self._cpso((0, ""), (0, ""), zero)
         self.assertIn("没有可提前编的", said); self.assertNotIn("出不了", said); self.assertEqual((why, left), ([], zero))
-        said, why, _ = self._cpso((0, ""), (3, "【黄】拉取基础管线这一步停了：这台的 Metal 工具出不了这个目标（x）"), seven)
-        self.assertIn("Metal 开发工具出不了", said); self.assertEqual(why, ["tool"])
+        said, why, left = self._cpso((0, ""), (3, "【黄】拉取基础管线这一步停了：这台的 Metal 工具出不了这个目标（x）"), seven)
+        self.assertIn("Metal 开发工具出不了", said); self.assertEqual((why, left), (["tool"], "pipelines.ios26\t0\t0\ttool\n"))
         said, why, _ = self._cpso((0, ""), (3, "【黄】拉取基础管线 a × b 没编成（metal-tt，退出 1）：x"), seven)
         self.assertIn("没编成", said); self.assertNotIn("出不了", said); self.assertEqual(why, ["failed"])
         said, why, left = self._cpso((3, "【黄】计算管线 a 没编成（metal-tt 退出 1）：x"), (0, ""), zero)   # 计算管线没编成、基础管线 0 对：不当成没有可编的

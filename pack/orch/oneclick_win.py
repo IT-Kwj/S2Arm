@@ -884,7 +884,10 @@ def cpso(run, dlib, jobs, tid, plat='ios'):
         why = (p.stderr.strip().splitlines() or ['推不出目标对'])[-1][:200]
         run.say(f'【黄】随包管线这次没出：{why}'); run.ev('cpso_skipped', reason='no_pairs'); return
     rows = [l.split('\t') for l in p.stdout.splitlines() if l.count('\t') >= 2]
-    croot = os.environ.get('S2A_DIRECT_CACHE_ROOT'); cache = (Path(croot) / tid.upper() if croot and tid else run.out / 'dcache') / 'store' / 'cpso'
+    # 缓存同直连库那一步：作业层给的 S2A_DIRECT_CACHE（这款的常驻缓存）> S2A_DIRECT_CACHE_ROOT/<程序号> > 工作目录。12-13：原先不认第一个，缓存落在工作目录、
+    #   出完就清，玩家每次重出都从头编（一款 5474 对的大作半小时以上）
+    croot, own = os.environ.get('S2A_DIRECT_CACHE_ROOT'), os.environ.get('S2A_DIRECT_CACHE')
+    cache = (Path(own) if own else Path(croot) / tid.upper() if croot and tid else run.out / 'dcache') / 'store' / 'cpso'
     env = dict(os.environ, PYTHONUTF8='1', S2A_METAL_BIN=mixed(metal_bin()))
     if LINUX and not WIN: linux_metal_env(env)
     for d in Path(dlib).glob('pipelines*'): rmtree_loud(d)
@@ -914,6 +917,8 @@ def cpso(run, dlib, jobs, tid, plat='ios'):
             if any(rcs) and cnt.is_file():   # 计算管线没编成、基础管线 0 对：抹掉「0 / 0」那行，完成页按没编成报，不当成没有可编的
                 cnt.write_text(''.join('\t'.join(r) + '\n' for r in rows_of(cnt) if r[0] != out.name or r[2] != '0'), encoding='utf-8')
             (none if not any(rcs) else miss if 'Metal 工具出不了' in why else broke).append(osv)
+            if osv in miss:   # 计数行末尾记「tool」：完成页只有这一种说「Metal 开发工具版本不支持」，别的原因说没编成（ipa.base_pipelines_note）
+                cnt.write_text(''.join('\t'.join(r) + '\n' for r in rows_of(cnt) if r[0] != out.name) + f'{out.name}\t0\t0\ttool\n', encoding='utf-8')
     if miss: run.ev('cpso_skipped', reason='tool', os=miss); run.say(f'【黄】随包管线 {name} {"、".join(map(str, miss))} 没出（这台的 Metal 开发工具出不了），这些系统版本的设备首次遇到的画面现编')
     if broke: run.ev('cpso_skipped', reason='failed', os=broke); run.say(f'【黄】随包管线 {name} {"、".join(map(str, broke))} 没编成（原因见 cs_pipelines / base_pipelines 日志），这些系统版本的设备首次遇到的画面现编')
     if none: run.say(f'随包管线 {name} {"、".join(map(str, none))}：这款没有可提前编的（计算着色器 0 支、认得出的顶点 + 片元对 0 对），首次遇到的画面现编')
