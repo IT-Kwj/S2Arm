@@ -648,6 +648,44 @@ static void test_alias_usage_remember(void) {
           reborn_has_pfv, (unsigned long long)u2, (unsigned long long)u1, n_before, n_after);
 }
 
+// ⑭ 3D 贴图（两级）每一页都被游戏改过：每一级只传一次；两次登记之间画过一笔的，各传各的（去重只在一次检查之内）。
+//   期望手算：R8 128×128×64 = 1048576 字节，下一级 64×64×32 = 131072 字节，合计 1179648，与变了多少页无关。
+//   第一笔读到第一次改的 0xA1，第二笔读到第二次改的 0xB2；第一笔交出去后不等它画完就改，所以登记时没把内容拷走的话第一笔会读到 0xB2
+static void test_volume_once_per_check(void) {
+    enum { W = 128, H = 128, D = 64, LV0 = W * H * D, LV1 = LV0 / 8, OFF = 8 << 20, SRC = 1 << 20, OUT1 = 10 << 20, OUT2 = 12 << 20, OUT3 = 14 << 20 };
+    NVNtextureBuilder b; API(nvnTextureBuilderSetDefaults)(&b); API(nvnTextureBuilderSetDevice)(&b, &device);
+    API(nvnTextureBuilderSetTarget)(&b, NVN_TEXTURE_TARGET_3D); API(nvnTextureBuilderSetSize3D)(&b, W, H, D);
+    API(nvnTextureBuilderSetLevels)(&b, 2); API(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_R8);
+    size_t sz = API(nvnTextureBuilderGetStorageSize)(&b); REQUIRE(OFF + sz <= OUT1);
+    memset(memory + OFF, 0x11, sz); API(nvnTextureBuilderSetStorage)(&b, &pool, OFF);
+    NVNtexture tv = {0}; REQUIRE(API(nvnTextureInitialize)(&tv, &b));
+    nvn_be_sub_begin(); id<MTLTexture> m0 = tex_mtl((const tex_t *)&tv); uint64_t f = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f, 10000000000ull));
+    REQUIRE(m0 != nil && [tex_get(((const tex_t *)&tv)->serial) isKindOfClass:[NvPkg class]]);
+    NvPkg *pk = tex_get(((const tex_t *)&tv)->serial);
+    for (int i = 0; i < 2000 && pk->ph && !ph_usable(pk->ph, pk->nph); i++) usleep(1000);
+    REQUIRE(pk->ph && ph_usable(pk->ph, pk->nph) && pk->nph > 1);
+    // GPU 写一小块：此后游戏改的页按矩形补传（不整张换），走的就是出过事的那条路
+    NVNbufferAddress base = API(nvnMemoryPoolGetBufferAddress)(&pool); memset(memory + SRC, 0x77, 4096); NVNcopyRegion bit = {0, 0, 0, 16, 16, 1};
+    begin_cmd(); API(nvnCommandBufferCopyBufferToTexture)(&commands, base + SRC, &tv, NULL, &bit, 0); submit_cmd();
+    memset(memory + OUT1, 0, LV0); memset(memory + OUT2, 0, LV0); memset(memory + OUT3, 0, LV1);
+    uint64_t up[2], partial = g_pkg_partial, fence[2]; const uint8_t val[2] = {0xA1, 0xB2};
+    for (int i = 0; i < 2; i++) {
+        memset(memory + OFF, val[i], sz);
+        p_copy_b2t c = {0}; c.src = base + (i ? OUT2 : OUT1); c.tex = (const tex_t *)&tv; c.r = (NVNcopyRegion){0, 0, 0, W, H, D};
+        uint64_t was = nvn_be_upload_bytes(); nvn_be_sub_begin(); copy_t2b(&c); fence[i] = nvn_be_sub_commit(); up[i] = nvn_be_upload_bytes() - was;
+    }
+    REQUIRE(nvn_be_wait(fence[0], 10000000000ull) && nvn_be_wait(fence[1], 10000000000ull));
+    CHECK(g_pkg_partial == partial + 2, "⑭ 两次都走按矩形补传那条路（%llu 次，期望 2）", (unsigned long long)(g_pkg_partial - partial));
+    CHECK(up[0] == LV0 + LV1 && up[1] == LV0 + LV1, "⑭ %zu 页全变：两次各传 %llu / %llu 字节（期望都是 %d：每级一次）", pk->nph, (unsigned long long)up[0], (unsigned long long)up[1], LV0 + LV1);
+    size_t bad1 = 0, bad2 = 0, bad3 = 0; for (size_t i = 0; i < LV0; i++) { bad1 += memory[OUT1 + i] != 0xA1; bad2 += memory[OUT2 + i] != 0xB2; }
+    CHECK(!bad1 && !bad2, "⑭ 登记 → 画 → 游戏再改 → 再登记：前一笔是旧内容、后一笔是新内容（不符 %zu / %zu 纹素，共 %d）", bad1, bad2, LV0);
+    NVNtextureView v; API(nvnTextureViewSetDefaults)(&v); API(nvnTextureViewSetLevels)(&v, 1, 1); NVNcopyRegion r1 = {0, 0, 0, W / 2, H / 2, D / 2};
+    begin_cmd(); API(nvnCommandBufferCopyTextureToBuffer)(&commands, &tv, &v, &r1, base + OUT3, 0); submit_cmd();
+    for (size_t i = 0; i < LV1; i++) bad3 += memory[OUT3 + i] != 0xB2;
+    CHECK(!bad3, "⑭ 第二级也是新内容、没漏（不符 %zu 纹素，共 %d）", bad3, LV1);
+    API(nvnTextureFinalize)(&tv);
+}
+
 int main(void) { @autoreleasepool {
     setvbuf(stdout, NULL, _IOLBF, 0);
     struct sigaction sa = {0}; sa.sa_sigaction = fault; sa.sa_flags = SA_SIGINFO;
@@ -677,6 +715,7 @@ int main(void) { @autoreleasepool {
     test_eager_land();
     test_eager_land_no_stale_cooldown();
     test_alias_usage_remember();
+    test_volume_once_per_check();
 
     API(nvnCommandBufferFinalize)(&commands); API(nvnQueueFinalize)(&queue);
     API(nvnMemoryPoolFinalize)(&pool); API(nvnDeviceFinalize)(&device); free(memory);
