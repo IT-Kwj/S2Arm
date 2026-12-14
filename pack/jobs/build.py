@@ -713,6 +713,25 @@ def shared_dir(c, game):
     return contained(layout.root_of(c, game["id"]), layout.build_dir(c, game["id"]))
 
 
+def folder_stamp(c, game):
+    """文件夹形式的游戏（dump / extract / loose）此刻的指纹：每个文件的相对路径、大小、修改时间。登记的身份只哈希程序文件，玩家改了 romfs
+    再出包原先照用旧解包、包里还是旧内容（#3186）。只列目录、不读内容。不是文件夹形式 → None；文件夹不在（盘没接上）→ None，已有解包照用"""
+    rows = []
+    for p in selected_packages(game) if game.get("packages") else []:
+        if p.get("format") not in EXTRACTED_FORMATS:
+            continue
+        source = source_path(c, p)
+        if not source.is_dir():
+            return None
+        for d, dirs, names in os.walk(source):
+            dirs.sort()
+            for n in sorted(names):
+                if not layout.os_junk(n):
+                    st = os.stat(os.path.join(d, n))
+                    rows.append([Path(d, n).relative_to(source).as_posix(), st.st_size, st.st_mtime_ns])
+    return hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest() if rows else None
+
+
 def extract_valid(c, game):
     """共用解包目录能不能直接复用：快照里的所选包身份与现在相同、文件逐个对得上（只看大小与类型，不读内容）"""
     base = shared_dir(c, game)
@@ -721,6 +740,9 @@ def extract_valid(c, game):
     try:
         if checkpoint.get("inputIdentity") != input_identity(game):
             raise Failure("所选包变了")
+        stamp = folder_stamp(c, game)
+        if stamp and checkpoint.get("folderStamp") != stamp:
+            raise Failure("游戏文件夹里的文件变了")   # 非玩家句：下面当场接住，只用来判快照作废
         validate_files(c, base / "extract", checkpoint.get("files"))
         return True
     except (Failure, OSError, ValueError, AttributeError, KeyError):
@@ -874,7 +896,7 @@ def ensure_extract(c, game, packages, env, logs, valid=None, prefetch=False):
     base = shared_dir(c, game)
     make_dirs(base)
     extraction = base / "extract"
-    identity = input_identity(game)
+    identity, stamp = input_identity(game), folder_stamp(c, game)   # 指纹取在解包前：解包期间又改了，下次照样认得出
     if valid is None:
         valid = extract_valid(c, game)
     ms.reuse(c, "unpack", valid)   # 打 iPhone 包在这一步开始后才判：当场改标、重发计划
@@ -934,7 +956,7 @@ def ensure_extract(c, game, packages, env, logs, valid=None, prefetch=False):
         lic = [row.split("\t")[1] for row in rows[1:] if row.strip() and int(row.split("\t")[3]) < 0]
         if lic:
             c.diagnostic("追加内容 %d 份只有授权或数据解不开，包里不含（%s）" % (len(lic), "、".join(lic[:5]) + (" 等" if len(lic) > 5 else "")), code="aoc_missing", severity="warning")
-        atomic(base / "extract-checkpoint.json", {"inputIdentity": identity, "files": snapshot(c, extraction)})
+        atomic(base / "extract-checkpoint.json", {"inputIdentity": identity, "files": snapshot(c, extraction), **({"folderStamp": stamp} if stamp else {})})
     else:
         c.emit("cache", "已验证并复用解包产物", cacheHit=True)
     return extraction
@@ -989,6 +1011,8 @@ def seed_from_sibling(c, game, roots, kuan):
     """本平台还没有现行根、别的平台有：克隆它的现行根起步（不从解包目录重新播种）。平台无关阶段的键按内容算，与本树一致就跳过、不一致照常重做
     （兄弟根是旧提交出的、键不同 → 重做）。克隆走 tools/clonedir.py：同一 APFS 卷 clonefile，跨卷 / exFAT 等退回普通拷贝（目标不存在才改名发布），--report 打出走了哪条路。
     → 用了兄弟根 True；没有可用的兄弟根 False（调用方照常从解包目录播种）"""
+    if folder_stamp(c, game):   # 文件夹形式：兄弟根的 romfs 可能是改之前的，一律从解包目录播种
+        return False
     mine = resolve_path(roots) if roots.exists() else roots
     for cur in sibling_roots(c, game):
         if cur.parent == mine:
@@ -1102,6 +1126,9 @@ def prepare(c):
         identity = dict(schema=1, target="macos-arm64", source=fingerprint, tools=versions,
                         inputIdentity=input_identity(game), fonts=tree_hash(fonts, ["."]),
                         engineBundleId=read(c.engine / "engine.json", {}).get("id"))
+        stamp = folder_stamp(c, game)
+        if stamp:   # 文件形式的游戏没有这一项，键照旧
+            identity["folderStamp"] = stamp
         key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:24]
         root = contained(layout.root_of(c, game["id"]), layout.build_dir(c, game["id"]) / key)
         make_dirs(root)
