@@ -541,9 +541,9 @@ static atomic_int g_nchk;   // 判过的检查数：汇总行打出来，绿要�
         atomic_fetch_add_explicit(&g_nchk, 1, memory_order_relaxed); \
         if (!(cond)) {                                       \
             g_fail++;                                        \
-            printf("FAIL %s:%d: ", __FILE__, __LINE__);      \
-            printf(__VA_ARGS__);                             \
-            printf("\n");                                    \
+            char check_msg_[4096];   /* 整行一次写出：分几次写时，后端线程的日志会插进行中间，按整行找 ^FAIL 的负对照就认不出 */ \
+            snprintf(check_msg_, sizeof check_msg_, __VA_ARGS__); \
+            printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, check_msg_); \
         }                                                    \
     } while (0)
 #define OK(r) ((r).code == NVN_GPU_OK)

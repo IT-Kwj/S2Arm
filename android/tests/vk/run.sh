@@ -328,16 +328,9 @@ fi
 if [ -z "$mode" ]; then
     # 独立夹具彼此无关：一个红了记下、接着跑后面的，最后按红集合判（原先 set -e 下第一个红就整步退出，后面的夹具不跑，
     #   一处已有的红会把同一棵树上别的红藏住；绿的结论不受影响——中途退出必定是非 0）
-    for f in ${vk_fixtures[@]+"${vk_fixtures[@]}"}; do
-        t0=$SECONDS
-        # 夹具头上写了「# 模拟档不适用 <档>：<原因>」的，那一档不跑、报出来并单独计数；只认 sim_tiers.sh 传进来的档名，平时全跑
-        if [ -n "${S2A_SIM_TIER:-}" ] && why=$(grep -m1 "^# 模拟档不适用 ${S2A_SIM_TIER}：" "$f"); then
-            echo "夹具不适用：${f##*/}｜${why#\# 模拟档不适用 }"; vk_fixture_na=$((vk_fixture_na + 1)); continue
-        fi
-        set +e; bash "$f" | neg_relabel; r=${PIPESTATUS[0]}; set -e
-        echo "夹具用时 $((SECONDS - t0))s：${f##*/}"
-        [ "$r" = 0 ] || { vk_fixture_reds+=("${f##*/} rc=$r"); echo "【红】独立夹具 ${f##*/} rc=${r}（接着跑后面的夹具，最后汇总）" >&2; }
-    done
+    # 同时跑几个 = 门禁给这一步的核（GATE2_PAR）；不在门禁里缺省 1，自己要快就设 S2A_VK_JOBS
+    . "$repo/android/tests/vk/fixture_pool.sh"
+    vk_fixture_pool "${S2A_VK_JOBS:-${GATE2_PAR:-1}}" ${vk_fixtures[@]+"${vk_fixtures[@]}"} || exit 1
 fi
 if [ -z "$mode" ] && ! part_main; then   # 只跑独立夹具的那几份到此为止，主套件由 S2A_VK_PART=main 那份跑
     echo "独立夹具 ${vk_part#*:}：跑了 $((${#vk_fixtures[@]} - vk_fixture_na)) 个，红 ${#vk_fixture_reds[@]} 个$([ "$vk_fixture_na" = 0 ] || echo "，不适用 ${vk_fixture_na} 个")"
