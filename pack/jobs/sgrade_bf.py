@@ -577,11 +577,11 @@ def rechain_ios(c, gid, mode="now"):
                 return "no_tools"
             if lib_dir(new) is None:
                 raise Failure("重编的直连着色器库不完整")  # 非玩家句
-            from core import pkg_srcs
+            from core import pkg_srcs, runtime_only_why
             if pkg_srcs().keep_previous(new, direct):
                 # D-P744（12-02）：重编出的是空库（离线 0 支），资源包里的旧库对当前链仍有效 → 不换（换了手机解包会把旧库当旧文件清掉、之后全部现编）。
                 #   记本版 builtBy：同一原因不再每次推送都重编一遍（下一版引擎 builtBy 变旧，会再试）；链号 / 代数照旧（库没换）
-                why = ((new / "runtime_only.txt").read_text(encoding="utf-8", errors="replace").strip().splitlines() or [""])[0][:300]
+                why = runtime_only_why(new)
                 c.diagnostic("这次没能更新着色器库，沿用手机上已有的" + (f"（{why}）" if why else ""), code="direct_kept_previous", severity="warning")  # 非玩家句
                 # #502 D-5TDG：只记 builtBy 时，判定里的 libGen / xlateFix / shader 这次做不掉、点完还在（违反 host_update.ios_lib_reasons「判定列出的，更新一定会做」）。
                 #   另记 libKept = 本版：本版已重编过、得空库而沿用（旧库对当前链有效，链号照实记当前链），判定这一版不再为库内容列原因，下一版引擎再试

@@ -64,6 +64,26 @@ class Pick(unittest.TestCase):
         self.assertEqual(pick([('/g/a.xci', [pkg('base', 'A' * 16, 'A', isa='aarch32')])])[0], 1)
         self.assertEqual(pick([('/g/a.xci', [pkg('base', 'A' * 16, 'A')])], want='C' * 16)[0], 1)
 
+    def read_fail(self, errname, rows=(), err='Container metadata could not be decrypted.\n【原因 container_invalid】容器格式不对：不是 xci / nsp\n'):
+        """rows 读得出，另有一个 /g/bad.nsp 读不出、stderr 存成 errname"""
+        with tempfile.TemporaryDirectory() as d:
+            n = len(rows) + 1
+            with open(os.path.join(d, 'idx'), 'w') as idx:
+                for i, (f, packages) in enumerate(rows, 1):
+                    idx.write(f'{i}\t{f}\n'); Path(d, f'i{i}.json').write_text(json.dumps({'packages': packages}))
+                idx.write(f'{n}\t/g/bad.nsp\n')
+            Path(d, errname.format(n)).write_text(err, encoding='utf-8')
+            p = subprocess.run([sys.executable, str(R / 'pack/source_pick.py'), d], capture_output=True, text=True, env=dict(os.environ, S2A_WANT_TID=''))
+        return p.returncode, p.stderr.strip()
+
+    def test_unreadable_says_why(self):   # D-DPDZ：唯一的安装包读不出，原先只报「本体应恰好 1 款，实际 0 款」。期望手写
+        for name in ('i{}.err', 'e{}'):   # 手机 / Windows 与 Mac 一键出包各自的存法
+            self.assertEqual(self.read_fail(name), (1, '🔴 安装包读不出来：bad.nsp：容器格式不对：不是 xci / nsp'))
+        self.assertEqual(self.read_fail('e{}', err='first\nlast line\n'), (1, '🔴 安装包读不出来：bad.nsp：last line'))
+        rc, err = self.read_fail('e{}', [('/g/u.nsp', [pkg('update', 'A' * 16, 'Game')])])   # 有更新、本体那份读不出：两样都说
+        self.assertEqual(rc, 1); self.assertIn('实际 0 款', err); self.assertIn('另有读不出来的：bad.nsp：容器格式不对', err)
+        self.assertEqual(self.read_fail('e{}', [('/g/b.xci', [pkg('base', 'A' * 16, 'Game')])])[0], 0)   # 本体读得出就照出
+
 
 class Check(unittest.TestCase):
     def test_missing_fonts_is_75(self):
