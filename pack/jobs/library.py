@@ -1650,6 +1650,9 @@ def check_pack_space(c, game, *, compiler_policy=None):
     真写满由出包中途的磁盘写满识别报错"""
     require_fat32_fits(c, game, _pack_paths(c, game)[0])
     budget = space_budget(c, game)
+    short = [v["needBytes"] for v in budget["volumes"] if v["role"] == "library" and not v["enough"]]
+    if short and evict_extracts(c, need=max(short), skip=game["id"]):   # 先让出别的款留着的解包（能重解），不够再动编库缓存
+        budget = space_budget(c, game)
     cache_result = None
     if compiler_policy is not None:
         from cache_retention import trim
@@ -2745,66 +2748,71 @@ def _build_entries(c, gid):
     return [q for q in build.iterdir() if q != out] + [q for q in out.iterdir() if q.name != "logs"]
 
 
-KEEP_EXTRACT_RESERVE = 20 << 30   # 自动收尾保留共用解包后，盘上至少还要留这么多给下一次出包（同款 / 别的款）
-KEEP_EXTRACT_MARK = "keepForNextPack"
+KEEP_EXTRACT_RESERVE = 20 << 30   # 留着解包的前提：存放位置所在的盘至少还剩这么多给下一次出包
+KEPT_MARK = "extract.kept"   # build/ 下：这份解包是出包成功后特意留给下一次用的。修改时刻 = 最近一次用它出完包，盘紧时从最旧的删起
+KEPT_NAMES = ("extract", "extract-checkpoint.json", KEPT_MARK)
 
 
-def _build_children(c, gid):
-    """build/ 下逐个可删项（不把整棵 build 打成一个条目）：prune_build 要保留其中的 extract 时逐项过滤"""
+def _kept_mark(c, gid):
+    return layout.build_dir(c, gid, create=False) / KEPT_MARK
+
+
+def drop_kept_mark(c, gid):
+    """解包要重做 / 要边写边删之前调：标记先没，中途断了这份残的就算残留，照常清"""
+    _kept_mark(c, gid).unlink(missing_ok=True)
+
+
+def _build_children(c, gid, kept=False):
+    """build/ 下逐个可删项（不把整棵 build 打成一个条目）；kept：留着的那份解包不算"""
     build, out = layout.build_dir(c, gid, create=False), layout.ios_work(c, gid, create=False)
     if not build.is_dir():
         return []
-    entries = [q for q in build.iterdir() if q != out]
+    entries = [q for q in build.iterdir() if q != out and not (kept and q.name in KEPT_NAMES)]
     if out.is_dir():
         entries += [q for q in out.iterdir() if q.name != "logs"]
     return entries
 
 
-def _tree_bytes(root):
-    total = 0
-    for p in root.rglob("*"):
-        try:
-            if p.is_file() and not p.is_symlink():
-                total += p.stat().st_size
-        except OSError:
-            pass
-    return total
+def _extract_intact(c, gid):
+    """这款的解包还能给下一次用：包没换、文件逐个对得上（打 iPhone 包写 IMG 时可能已边写边删掉一部分）"""
+    from build import extract_valid   # build 顶层 import 本模块，这里函数内取
+    game = next((g for g in read(c.library / "catalog.json", {}).get("games", []) if g.get("id") == gid), None)
+    return game is not None and extract_valid(c, game)
 
 
-def _keep_extract(c, gid, free_bytes=None):
-    """自动收尾时共用解包能不能留下：extract/ 与 checkpoint 都在，且留下后盘余量仍够 KEEP_EXTRACT_RESERVE。
-    能留 → 占用字节；不能留 → 0。free_bytes 可注入（单测）；读不到盘 / 目录异常按不能留。"""
-    build = layout.build_dir(c, gid, create=False)
-    extract, checkpoint = build / "extract", build / "extract-checkpoint.json"
-    if not extract.is_dir() or not checkpoint.is_file():
-        return 0
+def _disk_free(path):
+    return shutil.disk_usage(path).free
+
+
+def kept_room(c, game):
+    """写完这款的 IMG 之后，盘上还剩得下 KEEP_EXTRACT_RESERVE → 不用边写边删解包，留给下一次。量不出按不够"""
     try:
-        size = _tree_bytes(extract) + checkpoint.stat().st_size
-        free = free_bytes if free_bytes is not None else shutil.disk_usage(layout.root_of(c, gid)).free
-    except OSError:
-        return 0
-    return size if free - size >= KEEP_EXTRACT_RESERVE else 0
+        return _disk_free(layout.root_of(c, game["id"])) - pack_input_bytes(selected_packages(game)) >= KEEP_EXTRACT_RESERVE
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
 
 
-def _mark_extract(c, gid, keep):
-    """在 checkpoint 里记 kept：启动清扫（_residue）据此不把留下的解包当残留。解析 / 写不了就算了，不影响清理结果。"""
-    checkpoint = layout.build_dir(c, gid, create=False) / "extract-checkpoint.json"
-    try:
-        doc = read(checkpoint, {})
-        if not isinstance(doc, dict):
-            return
-        if keep:
-            doc[KEEP_EXTRACT_MARK] = True
-        else:
-            doc.pop(KEEP_EXTRACT_MARK, None)
-        atomic(checkpoint, doc)
-    except (OSError, ValueError, TypeError, Failure):
-        pass
-
-
-def _extract_marked(c, gid):
-    checkpoint = layout.build_dir(c, gid, create=False) / "extract-checkpoint.json"
-    return bool(read(checkpoint, {}).get(KEEP_EXTRACT_MARK))
+def evict_extracts(c, *, need=KEEP_EXTRACT_RESERVE, skip=None, rm=None):
+    """存放位置所在的盘剩得比 need 少 → 从最久没用的那份留着的解包删起，够了就停；skip 这款不动。→ 删了哪几款"""
+    kept = []
+    for game in c.catalog()["games"]:
+        mark = _kept_mark(c, game["id"])
+        with contextlib.suppress(OSError):
+            kept.append((mark.stat().st_mtime, game["id"]))
+    gone = []
+    for _, gid in sorted(kept):
+        root = layout.root_of(c, gid)
+        if gid == skip or _disk_free(root) >= need:
+            continue
+        build = layout.build_dir(c, gid, create=False)
+        drop_kept_mark(c, gid)
+        for name in KEPT_NAMES[:2]:
+            if os.path.lexists(build / name):
+                (rm or _rm)(c, root, build / name)
+        gone.append(gid)
+    if gone:
+        print(f"[s2a] 盘剩得少，删掉最久没用的解包：{' '.join(gone)}", file=sys.stderr, flush=True)  # 非玩家句
+    return gone
 
 
 def _residue_disposable(c, gid):
@@ -2841,6 +2849,7 @@ def clean_after_stop(c):
         with c.idle("execution") as idle:
             if idle and _residue_disposable(c, gid):
                 _keep_stage_logs(c, gid)
+                drop_kept_mark(c, gid)   # 这次失败可能就是解包坏了：不留，重试从头解
                 prune_build(c, gid, record=False)
     except NotManaged as error:   # 不是这次失败的原因：只记日志，不作为第二个错误码给玩家看
         print(f"[s2a] 清理中间产物跳过了不在存放位置里的路径：{c.redact(str(error))}", file=sys.stderr)  # 非玩家句
@@ -2853,11 +2862,7 @@ def _residue(c):
     found = []
     for game in c.catalog()["games"]:
         gid = game["id"]
-        entries = _build_children(c, gid)
-        if _extract_marked(c, gid):   # 上次成功收尾特意留的解包：不是残留，下次出包直接复用
-            build = layout.build_dir(c, gid, create=False)
-            entries = [p for p in entries if not (p.parent == build and p.name in ("extract", "extract-checkpoint.json"))]
-        stale = bool(entries)   # 解包、Mac 产物根、iPhone 出包工作目录 build/ios 都在这里（出包日志不算残留）
+        stale = bool(_build_children(c, gid, kept=_kept_mark(c, gid).is_file()))   # 解包、Mac 产物根、iPhone 出包工作目录 build/ios 都在这里（出包日志、特意留着的解包不算残留）
         stale = stale and _residue_disposable(c, gid)
         partials = list(layout.path(c, gid, "image", "mac.partial", create=False).parent.glob("mac.partial")) + list(layout.path(c, gid, "image", "mac.old", create=False).parent.glob("mac.old"))
         if stale or partials:
@@ -2926,7 +2931,8 @@ def sweep_residue(c):
         if moved:
             trashed.append((root, moved))
     try:
-        if not _residue(c):
+        low = any(_kept_mark(c, g["id"]).is_file() and _disk_free(layout.root_of(c, g["id"])) < KEEP_EXTRACT_RESERVE for g in c.catalog()["games"])
+        if not low and not _residue(c):
             return
         with c.idle("execution") as idle:
             if not idle:
@@ -2936,6 +2942,8 @@ def sweep_residue(c):
                     prune_build(c, gid, record=False, rm=aside)
                 for partial in partials:
                     aside(c, layout.root_of(c, gid), partial)
+            if low:
+                evict_extracts(c, rm=aside)
     except (Failure, OSError, ValueError):
         pass   # 清不掉不影响读游戏库，下次再扫
     for root, p in trashed:
@@ -2943,13 +2951,12 @@ def sweep_residue(c):
             _rm(c, root, p)
 
 
-def prune_build(c, gid, *, retain_compiler=True, record=True, rm=None, free_bytes=None):
+def prune_build(c, gid, *, retain_compiler=True, record=True, rm=None):
     """出包结束后清本款解包和中间产物，保留共享编库缓存；显式清缓存用 retain_compiler=False。
-    交付件（容器件、资源包）出包收尾已搬进 image/ios，build/ 里除出包日志与按余量保留的解包外都删；有资源包没容器件时留现行产物根，免得装机报 container_stale。
-    盘上还有余量时保留共用解包（extract/ + checkpoint）给下一次出包直接复用；余量不够才照旧删。
+    交付件（容器件、资源包）出包收尾已搬进 image/ios，build/ 里除出包日志与留给下一次的解包外都删；有资源包没容器件时留现行产物根，免得装机报 container_stale。
+    出包成功（record）且解包还完整：留着给下一次同款出包，再按盘余量从最久没用的那款删起（evict_extracts，这款最新、最后才轮到）。
     出包成功后的清理先记一行出包实测（record_pack_usage）：要量清之前的整套占用。
-    rm(c, 托管根, 路径)：整块目录怎么去掉，缺省当场删；启动清扫传「先挪进回收站」（sweep_residue）
-    free_bytes：注入盘余量（单测）；缺省读游戏库所在卷"""
+    rm(c, 托管根, 路径)：整块目录怎么去掉，缺省当场删；启动清扫传「先挪进回收站」（sweep_residue）"""
     rm = rm or _rm
     if retain_compiler and record:
         game = next((g for g in read(c.library / "catalog.json", {}).get("games", []) if g.get("id") == gid), None)
@@ -2959,16 +2966,16 @@ def prune_build(c, gid, *, retain_compiler=True, record=True, rm=None, free_byte
     n = 0
     kit_ready = _residue_disposable(c, gid)
     if retain_compiler and kit_ready:
-        build = layout.build_dir(c, gid, create=False)
-        kept = _keep_extract(c, gid, free_bytes)   # 盘够就留 extract/ + checkpoint，下一次同款直接复用
-        if kept:
-            _mark_extract(c, gid, True)
-        for p in _build_children(c, gid):   # 含 iPhone 出包工作目录 build/ios（交付件已搬进 image/ios），只留出包日志 build/ios/logs
-            if kept and p.parent == build and p.name in ("extract", "extract-checkpoint.json"):
-                continue
+        mark = _kept_mark(c, gid)
+        if record and _extract_intact(c, gid):
+            mark.touch()   # 已有标记的刷新时刻
+        elif record:
+            drop_kept_mark(c, gid)
+        kept = mark.is_file()
+        for p in _build_children(c, gid, kept=True) if kept else _build_entries(c, gid):   # 含 iPhone 出包工作目录 build/ios（交付件已搬进 image/ios），只留出包日志 build/ios/logs
             rm(c, layout.root_of(c, gid), p); n += 1
-        if kept:
-            print(f"[s2a] 保留解包以便下次出包（{_gb(kept)}）：{build / 'extract'}", file=sys.stderr, flush=True)  # 非玩家句
+        if kept and record:
+            n += len(evict_extracts(c, rm=rm))
     elif out.is_dir():
         # 有资源包没容器件（只会是出包收尾存容器件前被打断）：现行产物根是装机的唯一来源，留着，其余照清
         for p in out.iterdir():

@@ -876,7 +876,8 @@ def ensure_extract(c, game, packages, env, logs, valid=None, prefetch=False):
     ms.reuse(c, "unpack", valid)   # 打 iPhone 包在这一步开始后才判：当场改标、重发计划
     ms.enter(c, "unpack")
     if not valid and extraction.exists():
-        from library import _rmtree
+        from library import _rmtree, drop_kept_mark
+        drop_kept_mark(c, game["id"])
         _rmtree(extraction)   # 走统一删除：只读 / Windows 封存 / 删的同时有程序往里写系统文件（#369 外置盘 Errno 66）都在这一处处理
     if prefetch:   # 旧解包删掉之后才起：后台要从新解出的 exefs/main 读主程序构建号，不能读到上一次的
         import patches

@@ -2407,26 +2407,66 @@ class JobsTests(unittest.TestCase):
         self.assertEqual(sorted(str(q.relative_to(build)) for q in build.rglob("*")), ["ios", "ios/logs", "ios/logs/a.log"])
         self.assertTrue(kit.is_file()); self.assertTrue(keep[0].is_file())
 
-    def test_prune_build_keeps_shared_extract_when_disk_allows(self):
-        # 跨出包会话复用：盘余量够时自动收尾保留 build/extract + checkpoint，下一单同款不再重解；余量不够照旧删。
-        game = self.game(packages=[self.package()]); self.catalogue([game])
-        self._build_leftovers(game["id"])
+    def _kept_game(self, name, age=None):
+        """一款刚出完包、解包完整的游戏（解包 16 字节一个文件，快照与所选包对得上）；age = 上次出包在多少秒前"""
         import programs
-        kit = programs.cache(self.c, game["id"]) / "kit" / "main.npdm"; kit.parent.mkdir(parents=True); kit.write_bytes(b"META")
+        from build import input_identity
+        game = self.game(packages=[self.package()]); game = dict(game, id=name); self.games = [*getattr(self, "games", []), game]; self.catalogue(self.games)
+        self._build_leftovers(name)
+        kit = programs.cache(self.c, name) / "kit" / "main.npdm"; kit.parent.mkdir(parents=True, exist_ok=True); kit.write_bytes(b"META")
         (kit.parent / "main.fixups.tsv").write_text("")
-        build = layout.build_dir(self.c, game["id"], create=False)
-        extract, checkpoint = build / "extract", build / "extract-checkpoint.json"
-        (extract / "romfs").mkdir(parents=True); (extract / "romfs" / "f").write_bytes(b"x" * 16)
-        checkpoint.write_text(json.dumps({"inputIdentity": "x", "files": {}}))
-        library.prune_build(self.c, game["id"], free_bytes=100 << 30)   # 盘够：留
-        self.assertTrue((extract / "romfs" / "f").is_file())
-        self.assertTrue(checkpoint.is_file())
-        self.assertTrue(json.loads(checkpoint.read_text())[library.KEEP_EXTRACT_MARK])
-        self.assertNotIn(game["id"], [gid for gid, _, _ in library._residue(self.c)], "留着的解包不算启动清扫残留")
-        library.prune_build(self.c, game["id"], free_bytes=100 << 30)   # 再收一次也不删
-        self.assertTrue((extract / "romfs" / "f").is_file())
-        library.prune_build(self.c, game["id"], free_bytes=1 << 30)    # 盘不够：删
-        self.assertFalse(extract.exists()); self.assertFalse(checkpoint.exists())
+        build = layout.build_dir(self.c, name, create=False); f = build / "extract/romfs/f"
+        f.parent.mkdir(parents=True, exist_ok=True); f.write_bytes(b"x" * 16)
+        (build / "extract-checkpoint.json").write_text(json.dumps({"inputIdentity": input_identity(game), "files": {"romfs/f": [16, None]}}))
+        if age is not None:
+            mark = build / library.KEPT_MARK; mark.touch(); os.utime(mark, (time.time() - age,) * 2)
+        return build
+
+    def test_prune_build_keeps_shared_extract_when_disk_allows(self):
+        # 出包成功、解包完整、盘够：只留解包；启动清扫不当残留；再收一次还在；盘低于留量：删
+        build = self._kept_game("0100000000000101"); gid = "0100000000000101"
+        with patch.object(library, "_disk_free", lambda p: 100 << 30):
+            library.prune_build(self.c, gid); library.prune_build(self.c, gid)
+            self.assertEqual(sorted(q.name for q in build.iterdir() if q.name != "ios"), ["extract", "extract-checkpoint.json", "extract.kept"])
+            self.assertNotIn(gid, [g for g, _, _ in library._residue(self.c)])
+            library.sweep_residue(self.c); self.assertTrue((build / "extract/romfs/f").is_file())
+        with patch.object(library, "_disk_free", lambda p: 1 << 30):
+            library.prune_build(self.c, gid)
+        self.assertFalse((build / "extract").exists()); self.assertFalse((build / "extract.kept").exists())
+
+    def test_prune_build_drops_extract_that_is_not_whole(self):
+        # 打 iPhone 包写 IMG 时边写边删过（少文件）、出包失败：都不留
+        gid = "0100000000000102"; build = self._kept_game(gid, age=10); (build / "extract/romfs/f").unlink()
+        with patch.object(library, "_disk_free", lambda p: 100 << 30):
+            library.prune_build(self.c, gid); self.assertFalse((build / "extract").exists())
+            build = self._kept_game("0100000000000103", age=10); self.c.r["gameId"] = "0100000000000103"
+            library.clean_after_stop(self.c); self.assertFalse((build / "extract").exists())
+
+    def test_kept_extracts_evicted_oldest_first(self):
+        # 三款各留一份，每删一份腾 10 GB；起点剩 5 GB、留量 20 GB：删最旧的两款就够（25 GB），最新的留着。出包前 / 启动清扫同一规矩
+        ids = [f"01000000000002{i:02d}" for i in range(3)]
+        for how in ("sweep", "pack"):
+            builds = [self._kept_game(g, age=a) for g, a in zip(ids, (100, 300, 200))]; self.games = []
+            self.catalogue([dict(self.game(packages=[self.package()]), id=g) for g in ids])
+            free = lambda p: (5 + 10 * sum(not (b / "extract").exists() for b in builds)) << 30
+            with patch.object(library, "_disk_free", free):
+                library.sweep_residue(self.c) if how == "sweep" else library.evict_extracts(self.c, need=20 << 30, skip="0100000000000999")
+            self.assertEqual([(b / "extract").exists() for b in builds], [True, False, False], how)
+
+    def test_evict_extracts_skips_current_game(self):
+        ids = ["0100000000000301", "0100000000000302"]; old, new = self._kept_game(ids[0], age=300), self._kept_game(ids[1], age=100)
+        with patch.object(library, "_disk_free", lambda p: 0):
+            self.assertEqual(library.evict_extracts(self.c, skip=ids[0]), [ids[1]])
+        self.assertTrue((old / "extract").exists()); self.assertFalse((new / "extract").exists())
+
+    def test_kept_room_counts_the_image_still_to_be_written(self):
+        # 剩 30 GB、这款 9 GB：写完剩 21 ≥ 20 → 不边写边删；11 GB：写完剩 19 → 照旧边写边删；量不出 → 照旧
+        game = self.game(packages=[self.package()])
+        for size, want in ((9, True), (11, False)):
+            with patch.object(library, "_disk_free", lambda p: 30 << 30), patch.object(library, "pack_input_bytes", lambda ps: size << 30):
+                self.assertEqual(library.kept_room(self.c, game), want)
+        with patch.object(library, "_disk_free", side_effect=OSError):
+            self.assertFalse(library.kept_room(self.c, game))
 
     def test_prune_build_keeps_windows_work_root(self):
         # #32：Windows 产物根在 work/ 下。手算期望：现行指针及指向、.romfs_store、direct*、pkg/product/main.npdm 留下；旧版本、其他中间产物、product/pkg（交付件已拷走）删掉；链接只删自身
