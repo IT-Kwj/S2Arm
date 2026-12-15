@@ -705,10 +705,15 @@ def to_img(c, gid, root, pack_dir, consume=None, virtual=False):
     #   前一款写 IMG 的输出（别的游戏的路径、它当时的盘满）串进这一款的失败里。<作业号>-img.log 归这次作业：诊断包、错误摘要都按作业号收
     log = c.logs / (c.task + "-img.log")
     # 边写边删解包出来的 RomFS（#746）：出包收尾本来就清掉整个出包工作目录（prune_unless_follow_up），提前到写 IMG 时，峰值少一整份游戏大小。
-    #   同一款接着还要出别的平台（followUp）要留着解包，不删
-    consume = c.r.get("followUp") is not True if consume is None else consume
+    #   同一款接着还要出别的平台（followUp）要留着解包，不删；盘够放得下（library.kept_room）也不删，留给下一次出包
+    if consume is None:
+        from library import kept_room
+        game = next((g for g in c.catalog()["games"] if g["id"] == gid), None)
+        consume = c.r.get("followUp") is not True and not (game and kept_room(c, game))
     mark = layout.ios_work(c, gid) / CONSUME_MARK
     if consume:
+        from library import drop_kept_mark
+        drop_kept_mark(c, gid)   # 上次留下的解包这次要删掉一部分：不再算留着的
         mark.write_text(c.task, encoding="utf-8")   # 进程被杀、来不及走下面的清理时，下次出包靠它认出产物根已残缺（drop_half_consumed）
     # --work 给整个出包缓存 build/（不是 build/ios）：共用解包 build/extract 也在里面，它的 romfs.std 和产物根那份是硬链接（NTFS）/ 克隆（APFS），
     #   不删它边写边腾腾不出空间——#2164：Windows 上镜像硬链接数 2，img.py 退回从头整份拷，峰值多一整份 RomFS（25 GB），空间预检按「不另占」放行后写满盘。
@@ -1123,7 +1128,8 @@ def base_pipelines_note(c, root, tgts, unknown, src="", win=None):
         rows = (Path(root) / ".stage_direct_cpso.count").read_text(encoding="utf-8").splitlines()
     except OSError:
         rows = []
-    none = {r.split("\t")[0] for r in rows if r.split("\t")[1:3] == ["0", "0"]}   # 没有可提前编的
+    none = {r.split("\t")[0] for r in rows if r.split("\t")[1:] == ["0", "0"]}   # 没有可提前编的
+    tool = {r.split("\t")[0] for r in rows if r.split("\t")[3:4] == ["tool"]}   # 这台的 Metal 工具不认这个系统版本（oneclick_win.cpso 记的）
     if tgts and none:
         tgts = [t for t in tgts if not {f"pipelines.ios{int(t.get('os') or 0)}", "pipelines"} & none]
         if not tgts and not have:
@@ -1131,9 +1137,11 @@ def base_pipelines_note(c, root, tgts, unknown, src="", win=None):
     if tgts and (win or have):   # 要的系统大版本里有没出的（全没出走下面那几句）
         miss = sorted({int(t.get("os") or 0) for t in tgts} - {int(n[len("pipelines.ios"):]) for n in have if n[len("pipelines.ios"):].isdigit()} - {0}, reverse=True)
         if miss and (win or any(n.startswith("pipelines.ios") for n in have)):
-            vs = ", ".join(f"iOS {v}" for v in miss)
-            why = f"这次没带上 {vs} 的随包管线：这台电脑的 Metal 开发工具版本不支持" if win else f"这次没带上 {vs} 的随包管线：出包时没编成"
-            c.diagnostic(why, code="base_pipelines_missing", severity="warning"); out.append(why)
+            by_tool, failed = (", ".join(f"iOS {v}" for v in miss if (f"pipelines.ios{v}" in tool) == t) for t in (True, False))
+            whys = [f"这次没带上 {by_tool} 的随包管线：这台电脑的 Metal 开发工具版本不支持"] if by_tool else []
+            whys += [f"这次没带上 {failed} 的随包管线：出包时没编成"] if failed else []
+            for why in whys:   # 原因只认出包阶段记下的：12-13 Windows 上路径带空格、支支没编成，原先一律说成工具版本不支持
+                c.diagnostic(why, code="base_pipelines_missing", severity="warning"); out.append(why)
     if have and src == "default":
         by = {}
         for t in tgts:

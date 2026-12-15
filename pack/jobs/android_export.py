@@ -751,7 +751,9 @@ def export_inputs(c, extra):
         game = next(g for g in c.catalog()["games"] if g["id"].upper() == gid)
         banner = extra.get("S2A_ANDROID_BANNER")
         st = os.stat(banner) if banner else None
-        return dict(v=1, gameId=gid, packages=_packages(game), **shared_inputs(c),
+        from build import folder_stamp
+        stamp = folder_stamp(c, game)   # 文件夹形式的游戏：里面的文件改了就不复用上次的包
+        return dict(v=1, gameId=gid, packages=_packages(game), **shared_inputs(c), **({"folderStamp": stamp} if stamp else {}),
                     sgrade=c.r.get("sgrade") is not False, banner=[st.st_size, st.st_mtime_ns] if st else None)
     except Exception:
         return None

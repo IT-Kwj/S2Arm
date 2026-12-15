@@ -337,28 +337,11 @@ static void *warm_main(void *unused) {
         atomic_store(&g_why, WHY_NONE);
         warm_log("nvk warm：本局没有可用清单（%d），不预热，只做定期落盘", loaded);
     }
-    // 包内配方预热排在清单载入之后：定期落盘要等「上一局清单已载入」这一步之后才做（先写会拿本局记录盖掉上一局的），
-    //   配方冷编可达数十秒（Mali-G710 冷局 38 秒），这段里照常定期落盘，进程被强杀也不丢本局前面的记录。
+    // 先做上一局真用过的清单，最后才做包内配方：配方是整包的、冷编可达数分钟（真机 01002B00111A2000 有 1600 条以上，7 分钟没做完），
+    //   排在前面时清单整局轮不到，玩家走到的场景照样当场编。新装的第一局没有清单，直接从配方开始。
+    //   配方期间照常定期落盘，进程被强杀也不丢本局前面的记录。
     int64_t next_save = g_t0 + WARM_FIRST_SAVE_MS;
-    const int gfx_count = nvk_gfx_warm_begin(&gfx, warm_gfx_stopping, NULL);
-    if (gfx_count) {
-        atomic_store(&g_wp_total, gfx_count);
-        atomic_store(&g_wp_why, WARM_WHY_CONFIG);
-        atomic_store(&g_wp_phase, WARM_BG);
-        for (int i = 0; i < gfx_count; ++i) {
-            if (warm_stopping()) goto stopped;
-            nvk_gfx_warm_build(gfx, (size_t)i);
-            atomic_fetch_add(&g_gfx_done, 1);
-            const int64_t now = warm_now_ms();
-            if (now >= next_save) {
-                next_save = now + WARM_SAVE_MS;
-                warm_persist(0, "定期");
-            }
-        }
-        if (warm_stopping()) goto stopped;
-        nvk_gfx_warm_finished(gfx);
-        nvk_gfx_warm_persist(gfx);
-    }
+    int gfx_count = 0, gfx_at = -1;   // -1 = 包内配方还没打开（上一局清单做完才打开）
     struct nvk_prog_rec pr;
     struct nvk_pipe_rec qr;
     // 本局预热集在开局就冻结：只做「上一局落盘、这一局载入」的那批。本局新记录的身份会继续进清单
@@ -369,7 +352,7 @@ static void *warm_main(void *unused) {
     int alias_budget = loaded < 0 ? 0 : nvk_prog_warm_alias_pending();   // 同内容组的变体程序（清单 rec.alias，开局冻结）：代表与管线都取完才取
     int prog_done = loaded < 0 ? 1 : 0, idle_rounds = 0, drained = 0;
     if (loaded >= 0) {   // 进度：本局预热集（开局冻结的这批）就是宿主看到的 total
-        atomic_store(&g_wp_total, (long)gfx_count + prog_budget + pipe_budget);
+        atomic_store(&g_wp_total, (long)prog_budget + pipe_budget);
         atomic_store(&g_wp_why, WARM_WHY_CONFIG);
         atomic_store(&g_wp_phase, WARM_BG);
     }
@@ -457,11 +440,26 @@ static void *warm_main(void *unused) {
             int more = !prog_done || prog_budget > 0 || pipe_budget > 0 || alias_budget > 0;
             int retry_left = 0;
             for (int i = 0; i < WARM_RETRY; i++) retry_left += g_pretry[i].used + g_qretry[i].used;
-            if (!more && !retry_left) { drained = 1; atomic_store(&g_why, WHY_DONE); warm_progress("清单完成"); }
-            else if (!more && retry_left && ++idle_rounds > 400) { drained = 1; atomic_store(&g_why, WHY_DONE); warm_progress("清单完成（在途重试到期）"); }
+            const int list_done = !more && (!retry_left || ++idle_rounds > 400);
+            if (list_done && gfx_at < 0) {
+                if (loaded >= 0) warm_progress(retry_left ? "清单完成（在途重试到期）" : "清单完成");
+                gfx_at = 0;
+                gfx_count = nvk_gfx_warm_begin(&gfx, warm_gfx_stopping, NULL);
+                if (gfx_count) {
+                    atomic_fetch_add(&g_wp_total, gfx_count);
+                    atomic_store(&g_wp_why, WARM_WHY_CONFIG);
+                    atomic_store(&g_wp_phase, WARM_BG);
+                }
+            }
+            if (list_done && gfx_at < gfx_count) {
+                nvk_gfx_warm_build(gfx, (size_t)gfx_at++);
+                atomic_fetch_add(&g_gfx_done, 1);
+                did = 1;
+                if (gfx_at == gfx_count && !warm_stopping()) { nvk_gfx_warm_finished(gfx); nvk_gfx_warm_persist(gfx); }
+            } else if (list_done) { drained = 1; atomic_store(&g_why, WHY_DONE); warm_progress("全部完成"); }
             if (drained) atomic_store(&g_wp_phase, WARM_DONE);
             if (more) idle_rounds = 0;
-            if (!drained) (void)warm_sleep_or_stop(WARM_TICK_MS);
+            if (!drained && !did) (void)warm_sleep_or_stop(WARM_TICK_MS);
         } else {
             idle_rounds = 0;
         }

@@ -68,7 +68,7 @@ static const struct { const char *name; double lo, hi; } S7[] = {
     {"直连库·直连抽取", 0.00, 0.01}, {"直连库·翻译与收尾", 0.01, 0.18},
     {"直连库·编批库准备·摘要", 0.18, 0.185}, {"直连库·两张表", 0.18, 0.185}, {"直连库·编批库准备·查缓存", 0.185, 0.19},
     {"直连库·编批库（MB）", 0.19, 0.93}, {"直连库·顶点补齐变体改写", 0.93, 0.935}, {"直连库·顶点补齐变体", 0.935, 0.94},
-    {"直连库·拉取库", 0.94, 0.99},
+    {"直连库·拉取库", 0.94, 0.99}, {"直连库·两张表收尾", 0.99, 0.99},
 };
 double s2a_opp_s7_frac(const char *phase, long done, long total, long *keys) {
     if (!phase || total <= 0) return -1;
@@ -156,6 +156,7 @@ double s2a_opp_s7_rem(const char *phase, double frac, double rate, long keys, do
         return rem + (phase_elapsed + rem) * S7_PULL_OF_COMP;
     }
     if (!strcmp(phase, "直连库·顶点补齐变体改写") || !strcmp(phase, "直连库·顶点补齐变体")) return comp * S7_PULL_OF_COMP;
+    if (!strcmp(phase, "直连库·两张表收尾")) return 0;
     if (!strcmp(phase, "直连库·拉取库")) return rate > 0 ? (1 - frac) / rate : (1 - frac) * comp * S7_PULL_OF_COMP;
     return -1;
 }

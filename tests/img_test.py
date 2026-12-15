@@ -49,7 +49,7 @@ def romfs_index_cmd(t):
     if not dotnet: return None, '没有 dotnet'
     out = os.path.join(t, 'ri')
     r = subprocess.run([dotnet, 'build', str(R / 'services/romfs_index'), '-c', 'Release', '-o', out], capture_output=True, text=True)
-    if r.returncode: return None, '编 services/romfs_index 失败：' + r.stdout[-300:]
+    if r.returncode: sys.exit('【红】编 services/romfs_index 失败：' + r.stdout[-300:])   # 编不过 = 红，不是跳过（12-14：原先打「跳过」退 0，一条没跑也算绿）
     return f'{shlex.quote(dotnet)} {shlex.quote(os.path.join(out, "romfs_index.dll"))}', ''
 
 
@@ -61,6 +61,7 @@ with tempfile.TemporaryDirectory(prefix='img test ') as t:
     src = []
     for k, v in others.items(): p = T / 'o' / k.replace('/', '_'); p.write_bytes(v); src.append((k, str(p)))
     cmd, why = romfs_index_cmd(t)
+    if not cmd: print(f'跳过：{why}'); sys.exit(75)   # 75 = 环境没就绪，不当绿
     out = str(T / 'g.img')
     img.build(str(T / 'romfs') if cmd else None, src, out, '0100abcd00000000', 'abc123', cmd, say=lambda *_: None)
     h = img.header(out)

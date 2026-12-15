@@ -284,6 +284,16 @@ void s2a_version_lines(const char *program_catalogue, const char *gid, const cha
     snprintf(run, rn, "运行版本：%s（构建 %.9s）%s", rv, rb, differ ? "，与出包版本不同" : "");
 }
 
+int s2a_lib_version_line(const char *game_data, const char *gid, char *out, size_t n) {
+    char p[S2A_LCTX_PATH], pv[80] = "", pb[48] = "", why[300]; size_t len; const char *os, *oe; if (n) out[0] = 0;
+    if (!game_data || !*game_data || snprintf(p, sizeof p, "%s/shaders/direct/updated_by.json", game_data) >= (int)sizeof p || !is_file(p)) return 0;
+    char *buf = slurp(p, &len, why, sizeof why); if (!buf) return 0;
+    if (find_obj(buf, len, gid, &os, &oe)) { obj_str(os, oe, "packed_by_version", pv, sizeof pv); obj_str(os, oe, "packed_by_build", pb, sizeof pb); }
+    free(buf); if (!pv[0] && !pb[0]) return 0;
+    snprintf(out, n, "着色器库版本：%s（构建 %s，由「更新这款」换上）", pv[0] ? pv : "?", pb[0] ? pb : "?");
+    return 1;
+}
+
 // 本款程序包（game_data = 这款资源包根）：清单不在 → 0；在 → 写随行目录 <程序包>/Games/<gid> 与镜像包 <程序包>/<清单 image>、回 1；
 //   清单读不了 / 没这款 / image 不合规 / 缺件 → -1（why 写原因）。module_dir、images 各 S2A_LCTX_PATH 字节
 static int program_paths(const char *game_data, const char *gid, char *module_dir, char *images, char *why, size_t why_n) {

@@ -1170,6 +1170,17 @@ void main() {{
             # 掩码只管完整组合表：越过 96 条时第 4 个字（常量缓冲使用位）会把第 97 条选进键
             ('hash-unbounded', 'header', 'i < id->texture_count && i < combined', 'i < id->texture_count && i < combined + 64',
              wide + 'the 97th fact is outside the key although a constant-buffer bit is set'),
+            # 计算阶段的复用：撤掉查表 / 不登记 / 键里漏掉计算的探查 / 控制段来源不认，各自变红
+            ('cs-no-lookup', 'source', 'fa = fact_cache_find(&fid.id, fact_base, 0);', 'fa = NULL;',
+             'cs fact reuse: a fact the compiler never probed does not recompile'),
+            ('cs-no-register', 'source', 'if (reusable && e && !e->failed && e->fact_ok) fact_cache_keep_mask(&fid.id', 'if (0) fact_cache_keep_mask(&fid.id',
+             'cs fact reuse: a fact the compiler never probed does not recompile'),
+            ('cs-probe-not-in-key', 'header', 'if (t->stage && !strcmp(t->stage, sn) && t->handle', 'if (t->stage && strcmp(sn, "cs") && !strcmp(t->stage, sn) && t->handle',
+             'cs fact reuse: a probed fact that changed recompiles'),
+            ('cs-fact-repeats-fill-cap', 'header', 'while (dup < ntf && ', 'dup = ntf; while (dup < ntf && ',
+             'cs fact reuse: repeated reads of one fact do not exhaust the cap'),
+            ('cs-state-source-rejected', 'header', 'pg->is_compute && !strcmp(text, "computeState")', '0',
+             'cs fact reuse: a fact the compiler never probed does not recompile'),
             # 请求开关依赖来源：不认 / 认全部 request:*
             ('request-flag-not-accepted', 'header', '} else if (fact_wide() && !strcmp(text, "request:requiresLinkedVaryingInterface")) {',
              '} else if (0 && !strcmp(text, "request:requiresLinkedVaryingInterface")) {',
@@ -1201,7 +1212,7 @@ void main() {{
             ('probe-miss-dropped', 'header', 'if (npb < g_fact_probe_hard && fact_grow((void **)&t_fp_pb, &t_fp_pb_cap, npb + 1, sizeof *t_fp_pb)) t_fp_pb[npb++] =', 'if (cb == 2 && handle == 94) {} else if (npb < g_fact_probe_hard && fact_grow((void **)&t_fp_pb, &t_fp_pb_cap, npb + 1, sizeof *t_fp_pb)) t_fp_pb[npb++] =',
              'fact probe: a probed-absent word that appears forces a recompile'),
             # 计数与读数
-            ('fact-counter-not-counted', 'source', 'atomic_fetch_add_explicit(&g_n_fact, 1, memory_order_relaxed);', '(void)0;',
+            ('fact-counter-not-counted', 'source', 'nvn_hm_put(&g_fact_aliases, sha, (void *)*out);\n        atomic_fetch_add_explicit(&g_n_fact, 1, memory_order_relaxed);', 'nvn_hm_put(&g_fact_aliases, sha, (void *)*out);\n        (void)0;',
              wide + 'tally counts the 4 new identities served by reuse'),
             ('fact-tally-not-printed', 'source', 'if (used + 1 < bn) snprintf(b + used, bn - used, "、事实复用 命中 %llu（预热登记 %llu；探查键 收 %llu / 超硬顶 %llu / 没覆盖 %llu，每程序探查 最大 %u / P99 %u）、',
              'if (0) snprintf(b + used, bn - used, "、事实复用 命中 %llu（预热登记 %llu；探查键 收 %llu / 超硬顶 %llu / 没覆盖 %llu，每程序探查 最大 %u / P99 %u）、', wide + 'tally counts the 4 new identities served by reuse'),

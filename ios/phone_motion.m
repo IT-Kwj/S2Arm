@@ -140,6 +140,7 @@ uint64_t s2a_phone_rumble_session(void) {
     if (!pref_on(@"S2APhoneHaptics") || !hp_supported()) return 0;
     return atomic_load(&g_hp_session);
 }
+int s2a_phone_rumble_supported(void) { return hp_supported(); }   // 本机有没有马达（iPad 没有），不看开关
 int s2a_phone_rumble_owns(uint64_t session) { return session && session == atomic_load(&g_hp_session); }
 
 static void hp_mb_ensure(void) {

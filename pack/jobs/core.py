@@ -64,6 +64,16 @@ def pkg_srcs():
     return _PKG_SRCS
 
 
+def runtime_only_why(direct):
+    """空直连库（<direct>/runtime_only.txt）为什么空：graphics/tools/direct/runtime_only_lib.py 首行固定写「本款离线直连库为空…」、原因从第二行起。
+    原先两处都取首行，完成页的「原因」只剩那句固定话，0 支的诊断看不出真因。读不到 → 空串"""
+    try:
+        lines = (Path(direct) / "runtime_only.txt").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    return next((l.strip() for l in lines if l.strip() and not l.startswith("本款离线直连库为空")), "")[:300]  # 非玩家句
+
+
 def shared_redact():
     engine_tools()
     import redact

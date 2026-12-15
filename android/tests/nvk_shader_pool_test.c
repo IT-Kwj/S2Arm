@@ -96,6 +96,9 @@ static int fixture_depth_zero, fixture_origin_lower_left, shader_load_count, sha
 static int fixture_gate_probe;   // nvk_gate_probe：只读探测开关（缺省 0）
 static int fixture_used_slots = -1;   // -1 读生产缺省，0 走旧口径，1 只查用到的槽
 static int fake_cs_success, cs_loads;
+static const char *fake_cs_deps;   // 非空：计算结果带这份依赖清单（真编译器的形状）
+#define CS_DEPS "{\"source\":\"code:sha256:aa\",\"method\":\"GetCode\",\"value\":\"x\"},{\"source\":\"computeState\",\"method\":\"QueryComputeLocalSizeX\",\"value\":\"8\"}," \
+                "{\"source\":\"texture-probe:cs:14:-1\",\"method\":\"ProbeTexture\",\"value\":\"hit\"},{\"source\":\"texture-fact:cs:14:-1\",\"method\":\"QuerySamplerType\",\"arguments\":\"handle=14,cbufSlot=-1\",\"value\":\"Texture2D\"}"
 int g_s2a_logfd = 2;
 static const char *fake_compile_error;
 static const char *fake_compile_file;
@@ -378,6 +381,12 @@ static int32_t fake_compile(uint64_t session, uint64_t gen, s2a_direct_bytes req
             "\"stages\":[{\"stage\":\"cs\",\"spirv\":\"AwIjBwABAwAAAAAAAQAAAAAAAAA=\"}],\"bindings\":[],"
             "\"supportLayout\":{\"requiredSize\":2608},\"supportReads\":[]}}";
         s2a_direct_bytes payload = {(const uint8_t *)result, (uint64_t)(sizeof result - 1)};
+        if (fake_cs_deps) {
+            static char with[4096];
+            const int n = snprintf(with, sizeof with, "%.*s,\"dependencies\":[%s]}}", (int)(sizeof result - 3), result, fake_cs_deps);
+            CHECK(n > 0 && (size_t)n < sizeof with, "compute dependency fixture fits");
+            payload = (s2a_direct_bytes){(const uint8_t *)with, (uint64_t)n};
+        }
         return emit(sink, payload);
     }
     if (fake_compile_error) {
@@ -845,6 +854,45 @@ static void compute_default_fact_test(void) {
           "CS slot naming a registered 2D texture takes the registered fact, not the default (calls=%d)", compiler_calls);
     fake_cs_success = 0; separate_fixture = 0; fake_reg_changes = 1;
     memset(rp_S.ubo[5], 0, sizeof rp_S.ubo[5]); memset(rp_S.ssbo[5], 0, sizeof rp_S.ssbo[5]); memset(rp_S.tex[5], 0, sizeof rp_S.tex[5]);
+    rp_shader_reset();
+}
+// 计算阶段的事实复用：身份里有一百多个贴图槽，编译器只查过的才算数（同图形 #1187）。查过的是组合槽 3（字 14）。
+static void compute_fact_reuse_test(void) {
+    const struct rp_prog *a = NULL, *b = NULL, *c = NULL; uint8_t dig2[32];
+    rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset(); source(); cs_variant_source(1, dig2);
+    fake_cs_success = 1; separate_fixture = 1; fake_reg_changes = 1; compiler_calls = cs_loads = 0; captured[0] = last_red[0] = 0;
+    fake_cs_deps = CS_DEPS;
+    bind_pools(100);
+    rp_S.ubo[5][0].addr = 0x1000; rp_S.ubo[5][0].size = 64;
+    rp_S.tex[5][3] = 78; rp_S.tex[5][7] = 78;
+    CHECK(rp_shader_resolve_compute(&a) == 0 && a && compiler_calls == 1, "cs fact reuse: first dispatch compiles (calls=%d red=%s)", compiler_calls, last_red);
+    rp_S.tex[5][7] = 50;   // 没查过的槽换了事实：身份变，程序不变
+    CHECK(rp_shader_resolve_compute(&b) == 0 && b == a && compiler_calls == 1 && cs_loads == 1,
+          "cs fact reuse: a fact the compiler never probed does not recompile (calls=%d loads=%d)", compiler_calls, cs_loads);
+    rp_S.tex[5][3] = 50;   // 查过的槽换了事实：必须重编
+    CHECK(rp_shader_resolve_compute(&c) == 0 && c && c != a && compiler_calls == 2, "cs fact reuse: a probed fact that changed recompiles (calls=%d)", compiler_calls);
+    rp_S.tex[5][3] = 78; rp_S.tex[5][9] = 0xFFFFF;
+    CHECK(rp_shader_resolve_compute(&b) == 0 && b == a && compiler_calls == 2, "cs fact reuse: the probed fact is back, the first program is back (calls=%d)", compiler_calls);
+    // 同一条事实读了很多次（重复记录比硬顶多）：按不同位置算，照样复用
+    extern unsigned nvk_shader_test_fact_probe_hard(unsigned v);
+    rp_shader_reset(); compiler_calls = 0; (void)nvk_shader_test_fact_probe_hard(2);
+#define CS_FACT ",{\"source\":\"texture-fact:cs:14:-1\",\"method\":\"QueryTextureFormat\",\"arguments\":\"handle=14,cbufSlot=-1\",\"value\":\"x\"}"
+    fake_cs_deps = CS_DEPS CS_FACT CS_FACT CS_FACT;
+    CHECK(rp_shader_resolve_compute(&a) == 0 && a && compiler_calls == 1, "cs fact reuse: repeated fact reads compile once");
+    rp_S.tex[5][9] = 78;
+    CHECK(rp_shader_resolve_compute(&b) == 0 && b == a && compiler_calls == 1, "cs fact reuse: repeated reads of one fact do not exhaust the cap (calls=%d)", compiler_calls);
+    (void)nvk_shader_test_fact_probe_hard(0); rp_shader_reset(); compiler_calls = 2; fake_cs_deps = CS_DEPS;
+    CHECK(rp_shader_resolve_compute(&a) == 0 && a && compiler_calls == 3, "cs fact reuse: baseline for the mask case");
+    compiler_calls = 2;
+    rp_S.ubo[5][1].addr = 0x3000; rp_S.ubo[5][1].size = 64;   // 常量缓冲使用掩码在基键里：不复用
+    CHECK(rp_shader_resolve_compute(&b) == 0 && b && b != a && compiler_calls == 3, "cs fact reuse: another constant-buffer mask recompiles (calls=%d)", compiler_calls);
+    // 依赖清单里有不认识的来源：整份不进复用，照旧按完整身份重编
+    rp_shader_reset(); compiler_calls = 0; fake_cs_deps = CS_DEPS ",{\"source\":\"request:unknown\",\"method\":\"QueryX\",\"value\":\"1\"}";
+    CHECK(rp_shader_resolve_compute(&a) == 0 && a && compiler_calls == 1, "cs fact reuse: unknown dependency source compiles");
+    rp_S.tex[5][7] = 78;
+    CHECK(rp_shader_resolve_compute(&b) == 0 && b && compiler_calls == 2, "cs fact reuse: an unknown dependency source is never reused (calls=%d)", compiler_calls);
+    fake_cs_deps = NULL; fake_cs_success = 0; separate_fixture = 0; fake_reg_changes = 1;
+    memset(rp_S.ubo[5], 0, sizeof rp_S.ubo[5]); memset(rp_S.tex[5], 0, sizeof rp_S.tex[5]);
     rp_shader_reset();
 }
 // 句柄在计算阶段用户常量缓冲里的贴图（#1594 片 9，图形那条是片 4 的 graphics_ubo_handle_fact_test）：
@@ -2253,7 +2301,7 @@ static void graphics_active_ubo_test(void) {
 // 真实计算解析 → 跨局缓存 → 下一局后台预热发布；不让第二局依赖再次现场编译。
 static int compute_warm_test(void) {
     rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset();
-    source(); bind_pools(7); fake_cs_success = 1; compiler_calls = cs_loads = 0;
+    source(); bind_pools(7); fake_cs_success = 1; compiler_calls = cs_loads = 0; fake_cs_deps = CS_DEPS;
     const struct rp_prog *first = NULL, *pre = NULL, *again = NULL;
     CHECK(!rp_shader_resolve_compute(&first) && first && first->is_compute && compiler_calls == 1,
           "compute warm first session resolves and compiles");
@@ -2275,6 +2323,10 @@ static int compute_warm_test(void) {
     if (pre) rp_shader_prog_return(rec.identity);
     CHECK(!rp_shader_resolve_compute(&again) && again == pre && compiler_calls == 0 && cs_loads == 1,
           "compute resolve reuses prewarmed program without compiling or reloading");
+    rp_S.tex[5][7] = 3;   // 上一局没见过的身份，只差编译器没查过的槽：用预热好的那份
+    CHECK(!rp_shader_resolve_compute(&again) && again == pre && compiler_calls == 0 && cs_loads == 1,
+          "a prewarmed compute program serves a new identity that differs only in unprobed facts (calls=%d)", compiler_calls);
+    rp_S.tex[5][7] = 0; fake_cs_deps = NULL;
     rp_shader_reset();
     printf("compute warm: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
@@ -3216,6 +3268,11 @@ static int gs_libpack_test(int diagnose_refusals, int numeric) {
         extern void nvk_shader_test_tally_line(char *out, size_t n);
         char tl[640]; nvk_shader_test_tally_line(tl, sizeof tl);
         CHECK(lp_open_lines >= 1 && strstr(tl, "出包预编（库已打开）") != NULL, "libpack tally says opened after the container appears (%d open lines): %s", lp_open_lines, tl);
+        // 宿主日志那行：开头与 iOS「direct library container: N records in M shards (…/lib.idx)」逐字同形，收取端一条正则两端都认
+        extern void nvk_shader_test_count_line(char *out, size_t n);
+        char hl[1600]; unsigned hr = 0, hs = 0; nvk_shader_test_count_line(hl, sizeof hl);
+        CHECK(sscanf(hl, "[s2a] direct library container: %u records in %u shards (", &hr, &hs) == 2 && hr > 0 && hs == 1 && strstr(hl, "/lib.idx) 库已打开，着色器 ") && strstr(hl, "支、应有不知道；累计 命中 "),
+              "host log count line has the iOS prefix plus shaders / tallies: %s", hl);
         // 另一个资源根里的库是坏的（lib.idx 不是容器）：照旧报红 libpack_container_rejected，库状态 = 坏，不打「不在」
         char root2[300], d2[700], f2[760];
         snprintf(root2, sizeof root2, "%s-bad", root); mkdir(root2, 0700);
@@ -4135,6 +4192,7 @@ int main(int argc, char **argv) {
     compute_fast_path_test();
     failed_fast_path_test();
     compute_default_fact_test();
+    compute_fact_reuse_test();
     compute_ubo_handle_fact_test();
     compute_ubo_many_coords_test();
     last_table_test();

@@ -1319,7 +1319,9 @@ if __name__ == '__main__':
         flush(blobs, outdir)
     # 各进程的 p<进程号>.pk 合成一份 p0.pk：同键取 (控制段, 机器码) 字节序最小、记录按键排序——产物与 J / 进程号 / 写盘先后无关（见 srcpack.py 头注）
     import srcpack
-    srcpack.consolidate(outdir)
+    try: srcpack.consolidate(outdir)
+    except BaseException:   # 扫都扫完了、只差收尾：这一路整步作废，把作废了几支说出来（graphics/tools/direct/extract.py 据此报「缺 N 支」）
+        print(f'【红】着色器已抽到 {len({r[0] for r in rows})} 支，收尾没做成', file=sys.stderr, flush=True); raise
     # 同键多来源（多内容键的各份来自不同文件）取 (阶段, 来源, 变体号) 最小的一行：只依赖行内容，不依赖合并次序（次序随 J 变）
     uniq = {}
     for key, st, src, v in rows:

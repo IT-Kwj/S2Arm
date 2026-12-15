@@ -62,6 +62,7 @@ static _Atomic unsigned published, ready, rejected, waiting, claims, reservation
 static _Atomic int vk_tight;   // 1 = 跨局预建共用层的显存预算读数报「已用 90%」（backend_vulkan_pre.inc 第二条水位）
 static _Atomic unsigned live, peak_live, manifest_reads, worker_10m;
 static _Atomic uint64_t hold_bytes = LARGE, delay_bytes;
+static _Atomic uint64_t test_clock_ns;   // 非 0 = 前台线程读这个时钟，不读真实时间：清单按分配耗时决定记不记，机器一忙真实耗时就会多记
 static _Atomic int hold_alloc, alloc_entered, fail_worker, reader_returned;
 enum { FAIL_ALLOC = 1, FAIL_BIND, FAIL_MAP };
 static pthread_mutex_t alloc_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -126,13 +127,20 @@ VkResult __real_vkAllocateMemory(VkDevice, const VkMemoryAllocateInfo *, const V
 void __real_vkFreeMemory(VkDevice, VkDeviceMemory, const VkAllocationCallbacks *);
 VkResult __real_vkBindBufferMemory(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize);
 VkResult __real_vkMapMemory(VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkMemoryMapFlags, void **);
+int __real_clock_gettime(clockid_t, struct timespec *);
+
+int __wrap_clock_gettime(clockid_t id, struct timespec *ts) {
+    if (!is_foreground || !atomic_load(&test_clock_ns)) return __real_clock_gettime(id, ts);
+    const uint64_t t = atomic_fetch_add(&test_clock_ns, 1000);   // 每读一次走 1 微秒：首用提前量为 0 的行不合法
+    *ts = (struct timespec){(time_t)(t / 1000000000u), (long)(t % 1000000000u)};
+    return 0;
+}
 
 VkResult __wrap_vkAllocateMemory(VkDevice d, const VkMemoryAllocateInfo *alloc, const VkAllocationCallbacks *cb, VkDeviceMemory *out) {
     const int target = alloc->allocationSize == LARGE;
     const int worker = !is_foreground;
     if (!worker && alloc->allocationSize == atomic_load(&delay_bytes)) {
-        const struct timespec delay = {0, 6000000};
-        nanosleep(&delay, NULL);
+        atomic_fetch_add(&test_clock_ns, 6000000);   // 过记录门槛（3 毫秒）的那几个池
     }
     if (worker && alloc->allocationSize == atomic_load(&hold_bytes) && atomic_load(&hold_alloc)) {
         atomic_store(&alloc_entered, 1);
@@ -396,6 +404,9 @@ static void scout_shape(struct s2a_vk_device *dev) {
     atomic_store(&available, 4 * 1024 * MIB);
     reset_counts();
     open_backend(dev, dir);
+    struct timespec now;
+    REQUIRE(!clock_gettime(CLOCK_MONOTONIC, &now));
+    atomic_store(&test_clock_ns, (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec);
     for (size_t i = 0; i < sizeof scout / sizeof scout[0]; ++i) {
         const struct scout_pool *p = &scout[i];
         if (p->flags) add_pool(scout_address(i), p->bytes, p->flags);
@@ -411,6 +422,7 @@ static void scout_shape(struct s2a_vk_device *dev) {
     nvn_gpu_buf training = create_mirror(scout_address(19), extra, 1);
     nvn_gpu_buf_release(training, NULL, NULL);
     close_backend();
+    atomic_store(&test_clock_ns, 0);
 
     char manifest[4096] = {0};
     FILE *f = fopen(path, "rb");

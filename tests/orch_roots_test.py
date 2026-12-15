@@ -558,7 +558,7 @@ class RootsTest(unittest.TestCase):
             self.store.begin('原创', tag).commit()
         #   #3081 起旧版本先挪进 .s2a-trash/ 再在锁外删：删不掉的留在回收站（不再算版本），下次提交接着删
         real = roots.remove_owned
-        def stuck(p):
+        def stuck(p, *_):
             if Path(p).name.startswith('原创@v2.'):
                 raise OSError(errno.ENOTEMPTY, '目录不是空的。', str(p))
             return real(p)
@@ -584,7 +584,7 @@ class RootsTest(unittest.TestCase):
         real, free = roots.remove_owned, []
         script = ('from pack.orch.roots import Roots; import sys; r=Roots(sys.argv[1],shared=False); '
                   'exec("try:\\n with r.locked(\'原创\',timeout=.2): pass\\nexcept TimeoutError:\\n sys.exit(7)")')
-        def probe(p):   # 文件锁按进程算：另起进程拿锁才看得出锁放没放（同 test_kernel_lock_excludes_another_process）
+        def probe(p, *_):   # 文件锁按进程算：另起进程拿锁才看得出锁放没放（同 test_kernel_lock_excludes_another_process）
             if Path(p).parent.name == roots.TRASH:
                 r = subprocess.run([sys.executable, '-X', 'utf8', '-c', script, str(self.store.path)], cwd=roots.REPO, capture_output=True)
                 if r.returncode == 0:

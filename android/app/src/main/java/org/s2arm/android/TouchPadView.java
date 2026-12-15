@@ -3,6 +3,12 @@ package org.s2arm.android;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.os.Build;
+import android.os.SystemClock;
+import android.os.VibrationAttributes;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.os.VibratorManager;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
@@ -48,6 +54,11 @@ final class TouchPadView extends View {
     private final java.util.Map<String, Boolean> iconShown = new java.util.HashMap<>();
     private final Paint iconPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final android.graphics.Path iconClip = new android.graphics.Path();
+    private final android.graphics.Path radialPath = new android.graphics.Path();
+    private final android.graphics.RectF radialRect = new android.graphics.RectF();
+    private Vibrator hapticVibrator;
+    private boolean hapticVibratorInit;
+    private long lastHapticNs;
     private final android.graphics.Rect iconSrc = new android.graphics.Rect();
     private final android.graphics.RectF iconDst = new android.graphics.RectF();
     static final long HUD_POLL_MS = 140;
@@ -69,10 +80,21 @@ final class TouchPadView extends View {
         setLayout(pad.editedLayout(TouchLayoutStore.MINE, "My layout").withButtonScale(factor));
     }
 
-    private int appearanceColor(int color) {
-        if (editing) return color; // keep controls discoverable even at zero runtime opacity
-        int alpha = ((color >>> 24) * opacityPercent + 50) / 100;
-        return (color & 0x00FFFFFF) | (alpha << 24);
+    /** Give one key (or the D-pad) its own size / opacity / hidden state; Save / Cancel still own persistence. */
+    void styleEditingKey(String id, TouchLayout.KeyStyle style) {
+        TouchPad.Control c = editing ? pad.control(id) : null;
+        if (c == null) return;
+        setLayout(pad.editedLayout(TouchLayoutStore.MINE, "My layout").withKeyStyle(style, TouchPad.keyIds(c)));
+    }
+
+    /** Share of a control's colour that shows. The editor leaves the overall setting out and never drops below 20%. */
+    private float visibility(TouchPad.Control c) {
+        if (!editing) return c.opacity * opacityPercent / 100f;
+        return c.hidden ? 0.35f : Math.max(0.2f, c.opacity);
+    }
+
+    private static int appearanceColor(int color, float visibility) {
+        return (color & 0x00FFFFFF) | (Math.round((color >>> 24) * visibility) << 24);
     }
     private TouchPad.Control dragging;
     private int dragPointer = -1;
@@ -81,6 +103,17 @@ final class TouchPadView extends View {
     private EditDragListener editDrag = dragging -> { };
     /** The editor bar fades while a control is dragged, so a control can pass under it. */
     void setEditDragListener(EditDragListener listener) { editDrag = listener; }
+    private String selected;   // editor: control id of the key whose own look is being adjusted, null = none
+    private java.util.function.Consumer<String> editSelect = id -> { };
+    /** Told the id of the key (or "DPAD") the player touched in the editor, or null for a stick or empty space. */
+    void setEditSelectListener(java.util.function.Consumer<String> listener) { editSelect = listener; }
+
+    private void select(TouchPad.Control c) {
+        String id = c == null || c.kind == TouchPad.STICK ? null : c.id;
+        if (java.util.Objects.equals(id, selected)) return;
+        selected = id;
+        editSelect.accept(id);
+    }
     private final Runnable menuHold = this::openMenu;
     void setTrace(boolean enabled) {
         trace = enabled;
@@ -317,7 +350,9 @@ final class TouchPadView extends View {
     void beginEditing() {
         release();
         editing = true;
+        pad.setEditing(true);
         if (pages != null) pad.setPage(null);   // the editor moves the player's own layout, every control shown
+        relayout();   // hidden keys come back so they can be shown again
         updateHud();
         invalidate();
     }
@@ -325,6 +360,8 @@ final class TouchPadView extends View {
     /** Leave drag mode; the caller saves pad().editedLayout(...) first, or drops the drags with setLayout. */
     void endEditing() {
         editing = false;
+        pad.setEditing(false);
+        selected = null;
         dragging = null;
         dragPointer = -1;
         if (pages != null) pad.setPage(pages.page());
@@ -409,7 +446,11 @@ final class TouchPadView extends View {
             if ((rawReleased & (behavior.autoPage.leaveKeyMask | behavior.autoPage.enterKeyMask)) != 0) armHudBurst();
         }
         int pressed = pad.buttons() & ~lastButtons;
-        if (pressed != 0) performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+        if (pad.consumeRadialHapticTick()) {
+            triggerMicroHaptic(0.38f, 22_000_000L);
+        } else if (pressed != 0) {
+            performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+        }
         lastButtons = pad.buttons();
         listener.onTouchPad(true);
         if (behavior != null) schedulePadTick();
@@ -437,6 +478,7 @@ final class TouchPadView extends View {
             case MotionEvent.ACTION_POINTER_DOWN:
                 if (dragging != null) break;   // one control at a time
                 dragging = pad.controlAt(e.getX(index), e.getY(index));
+                select(dragging);
                 if (dragging == null) break;
                 dragPointer = e.getPointerId(index);
                 dragX = dragging.x - e.getX(index); dragY = dragging.y - e.getY(index);
@@ -486,7 +528,7 @@ final class TouchPadView extends View {
         float corner = Math.max(0, c.corner - inset);
         iconClip.reset();
         iconClip.addRoundRect(iconDst, corner, corner, android.graphics.Path.Direction.CW);
-        iconPaint.setAlpha((255 * opacityPercent + 50) / 100);
+        iconPaint.setAlpha(Math.round(255 * visibility(c)));
         canvas.save();
         canvas.clipPath(iconClip);
         canvas.drawBitmap(hudBitmap, iconSrc, iconDst, iconPaint);
@@ -494,13 +536,96 @@ final class TouchPadView extends View {
         return true;
     }
 
+    private void triggerMicroHaptic(float scale, long minIntervalNs) {
+        long nowNs = SystemClock.elapsedRealtimeNanos();
+        if (lastHapticNs != 0L && (nowNs - lastHapticNs) < minIntervalNs) return;
+        lastHapticNs = nowNs;
+        if (!hapticVibratorInit) {
+            hapticVibratorInit = true;
+            try {
+                Context ctx = getContext();
+                if (Build.VERSION.SDK_INT >= 31) {
+                    VibratorManager vm = (VibratorManager) ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+                    if (vm != null) hapticVibrator = vm.getDefaultVibrator();
+                } else {
+                    hapticVibrator = (Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
+                }
+                if (hapticVibrator != null && !hapticVibrator.hasVibrator()) hapticVibrator = null;
+            } catch (Throwable ignored) {
+                hapticVibrator = null;
+            }
+        }
+        if (hapticVibrator != null) {
+            try {
+                VibrationEffect effect;
+                if (Build.VERSION.SDK_INT >= 30
+                        && hapticVibrator.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_TICK)) {
+                    effect = VibrationEffect.startComposition()
+                            .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, scale)
+                            .compose();
+                } else {
+                    effect = VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK);
+                }
+                if (Build.VERSION.SDK_INT >= 33) {
+                    hapticVibrator.vibrate(effect, new VibrationAttributes.Builder()
+                            .setUsage(VibrationAttributes.USAGE_TOUCH).build());
+                } else {
+                    hapticVibrator.vibrate(effect);
+                }
+                return;
+            } catch (Throwable ignored) {
+                // Fall back to standard View haptic tick
+            }
+        }
+        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+    }
+
+    private static float positiveWrap2Pi(float a) {
+        float twoPi = (float) (Math.PI * 2.0);
+        while (a < 0f) a += twoPi;
+        while (a >= twoPi) a -= twoPi;
+        return a;
+    }
+
+    /** Ultra-transparent borderless pie slices cut from center: uniform faint unselected tint, slightly deeper active wedge. */
+    private void drawRadialWheel(Canvas canvas, TouchPad.Control c, float shown) {
+        int n = c.radialCount();
+        if (n < 2) return;
+        radialRect.set(c.x - c.radius, c.y - c.radius, c.x + c.radius, c.y + c.radius);
+        int active = c.radialActiveSector();
+        float gapDeg = n >= 14 ? 0.75f : 0.95f;
+        for (int i = 0; i < n; i++) {
+            float ang = c.radialAngleRad(i);
+            float prev = c.radialAngleRad((i + n - 1) % n);
+            float next = c.radialAngleRad((i + 1) % n);
+            float halfPrev = positiveWrap2Pi(ang - prev) * 0.5f;
+            float halfNext = positiveWrap2Pi(next - ang) * 0.5f;
+            float startDeg = -(float) Math.toDegrees(ang + halfNext) + gapDeg * 0.5f;
+            float sweepDeg = (float) Math.toDegrees(halfPrev + halfNext) - gapDeg;
+            if (sweepDeg <= 0.5f) continue;
+            radialPath.reset();
+            radialPath.moveTo(c.x, c.y);
+            radialPath.arcTo(radialRect, startDeg, sweepDeg, false);
+            radialPath.close();
+            int baseColor = (i == active) ? (c.pressed ? 0x52FACD5C : 0x3DFACD5C) : 0x13F2EBD9;
+            fill.setColor(appearanceColor(baseColor, shown));
+            canvas.drawPath(radialPath, fill);
+        }
+    }
+
     @Override protected void onDraw(Canvas canvas) {
         if (!controlsVisible && !editing) return;
         if (editing) canvas.drawColor(0x66000000);   // the game dims; every control can be dragged
-        ring.setColor(appearanceColor(0x99FFFFFF));
-        text.setColor(appearanceColor(0xCCFFFFFF));
         for (TouchPad.Control c : pad.controls()) {
-            fill.setColor(appearanceColor(editing ? (c == dragging ? 0x8800C8FF : 0x40FFFFFF) : c.pressed ? 0x66FFFFFF : 0x26FFFFFF));
+            float shown = visibility(c);
+            boolean picked = editing && (c == dragging || c.id.equals(selected));
+            ring.setColor(appearanceColor(0x99FFFFFF, shown));
+            text.setColor(appearanceColor(0xCCFFFFFF, shown));
+            fill.setColor(appearanceColor(editing ? (picked ? 0x8800C8FF : 0x40FFFFFF) : c.pressed ? 0x66FFFFFF : 0x26FFFFFF, shown));
+            if (c.kind == TouchPad.STICK && c.radialCount() >= 2 && !editing) {
+                drawRadialWheel(canvas, c, shown);
+                continue;
+            }
             if (c.kind == TouchPad.BUTTON) {
                 // F01 key frame; a round key (corner == half side) draws the same disc as before.
                 canvas.drawRoundRect(c.x - c.halfWidth, c.y - c.halfHeight, c.x + c.halfWidth, c.y + c.halfHeight,
@@ -512,7 +637,7 @@ final class TouchPadView extends View {
                 canvas.drawCircle(c.x, c.y, c.radius, ring);
             }
             if (c.kind == TouchPad.STICK) {
-                fill.setColor(appearanceColor(c.pressed ? 0xAAFFFFFF : 0x55FFFFFF));
+                fill.setColor(appearanceColor(c.pressed ? 0xAAFFFFFF : 0x55FFFFFF, shown));
                 canvas.drawCircle(c.x + c.knobX * c.radius, c.y + c.knobY * c.radius, c.radius * 0.45f, fill);
             } else if (c.kind == TouchPad.DPAD) {
                 float a = c.radius * 0.55f;

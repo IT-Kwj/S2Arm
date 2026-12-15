@@ -8460,6 +8460,14 @@
   "en": "no output"
  },
  {
+  "source": "照常玩就行，不用处理。这些多是下载网站放进去的快捷方式和说明文件。",
+  "en": "You can play as usual; nothing to do. These are mostly shortcuts and notes added by download sites."
+ },
+ {
+  "source": "跳过了 {0} 个不属于游戏的文件",
+  "en": "Skipped {0} files that do not belong to the game"
+ },
+ {
   "source": "追加内容 {0} 份只有授权或数据解不开，包里不含（{1}）",
   "en": "{0} add-on content items have only a license or data that can't be unpacked, and aren't in the package ({1})"
  },
@@ -11394,6 +11402,10 @@
  {
   "source": "直连库·编批库准备·查缓存 {0}",
   "en": "Direct library · preparing batch libraries · checking cache {0}"
+ },
+ {
+  "source": "直连库·两张表收尾 {0}",
+  "en": "Direct library · finishing the two tables {0}"
  },
  {
   "source": "iPhone 的系统安装服务拒绝了「{0}」，校验项：{1}。你的描述文件是显式 App ID，一次出多款时启动器给每款保留了原包名（{2}）好让它们同时装，签名里的 App ID 因此和描述文件写的对不上，这台设备按规则验签、不认这种签法。",

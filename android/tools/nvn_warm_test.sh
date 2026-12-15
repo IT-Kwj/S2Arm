@@ -99,7 +99,7 @@ grep -E 'Stop 耗时|Assertion' "$tmp/neg.out" | head -3 || true
 echo '【负对照结束】'
 
 # ---- 负对照：Step 2D10-A 撤掉变体先行调序 / 撤掉调度失败如实上报 ----
-echo '【负对照开始】变体先行与失败如实上报'
+echo '【负对照开始】变体先行、失败如实上报、整包配方排在上一局清单之后'
 python3 - "$android/native/nvn/nvn_warm.c" "$tmp" <<'PY'
 import pathlib, sys
 src, out = map(pathlib.Path, sys.argv[1:])
@@ -114,17 +114,23 @@ edits = {
         'const uint64_t pipe_failed = qs.failed; (void)pipe_sched_failed;',
     ),
 }
+edits['recipes-first'] = (
+    'int gfx_count = 0, gfx_at = -1;',
+    'int gfx_count = nvk_gfx_warm_begin(&gfx, warm_gfx_stopping, NULL), gfx_at = 0;',
+)
 for name, (before, after) in edits.items():
     assert s.count(before) == 1, name
     (out / f'{name}.c').write_text(s.replace(before, after, 1))
 PY
-for mutant in alias-after-pipe hide-sched-pipe-failed; do
+for mutant in alias-after-pipe hide-sched-pipe-failed recipes-first; do
     "$cc_bin" "${CFLAGS[@]}" -o "$tmp/$mutant" "$android/tests/nvn_warm_test.c" "$tmp/$mutant.c"
     case "$mutant" in
         alias-after-pipe) af_mode=bg; assert_name=g_alias_order_violation ;;
         hide-sched-pipe-failed) af_mode=legacy; assert_name='失败 12' ;;
+        recipes-first) af_mode=; assert_name='recipes run after last session' ;;
     esac
-    if NVK_TEST_ALIAS_FIRST="$af_mode" "$tmp/$mutant" >"$tmp/$mutant.out" 2>&1; then
+    mode=(NVK_TEST_ALIAS_FIRST="$af_mode"); [ -n "$af_mode" ] || mode=(NVK_TEST_LIBPACK_GFX=run)
+    if env "${mode[@]}" "$tmp/$mutant" >"$tmp/$mutant.out" 2>&1; then
         echo '【负对照结束】'; cat "$tmp/$mutant.out"; echo "【红】负对照没有变红：$mutant 后用例仍然通过"; exit 1
     fi
     grep -E "[Aa]ssertion.*$assert_name" "$tmp/$mutant.out" || { echo '【负对照结束】'; cat "$tmp/$mutant.out"; echo "【红】负对照红错了地方：$mutant 没命中 $assert_name 断言"; exit 1; }

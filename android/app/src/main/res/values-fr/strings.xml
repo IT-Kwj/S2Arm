@@ -265,6 +265,13 @@
     <string name="touch_appearance_smaller">Plus petit</string>
     <string name="touch_appearance_larger">Plus grand</string>
     <string name="touch_appearance_opacity_value">%1$d%%</string>
+    <string name="touch_key_title">Bouton %1$s</string>
+    <string name="touch_key_size">Taille</string>
+    <string name="touch_key_opacity">Opacité</string>
+    <string name="touch_key_hide">Masquer ce bouton</string>
+    <string name="touch_key_reset">Réinitialiser ce bouton</string>
+    <string name="touch_key_hint">Glisser pour déplacer. Toucher un bouton pour ajuster sa taille / opacité (pour ce jeu uniquement).</string>
+    <string name="touch_key_value">%1$s %2$d%%</string>
     <string name="cpatch_title">Correctifs de la communauté</string>
     <string name="cpatch_notice">Le plein écran et les fréquences d\'images plus élevées augmentent la charge et consomment plus d\'énergie en échange d\'une meilleure expérience ; activez-les selon vos besoins sur les appareils moins puissants.</string>
     <string name="cpatch_footer">Les modifications prendront effet au prochain démarrage du jeu.</string>

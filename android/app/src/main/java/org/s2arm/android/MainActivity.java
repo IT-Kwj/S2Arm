@@ -1865,6 +1865,26 @@ public class MainActivity extends Activity
             button.setOnClickListener(v -> action.run());
             row.addView(button);
         }
+        // Second row = every button at once; a picked key swaps it for that key's own controls (same as iOS's editor).
+        LinearLayout allKeys = row;
+        android.widget.TextView hint = new android.widget.TextView(this);
+        hint.setText(R.string.touch_key_hint);
+        hint.setTextColor(0xFFB0B8C0);
+        hint.setTextSize(12);
+        hint.setGravity(android.view.Gravity.CENTER_HORIZONTAL);
+        int width = Math.round(300 * getResources().getDisplayMetrics().density);
+        touchEditBar.addView(hint, new LinearLayout.LayoutParams(width, LinearLayout.LayoutParams.WRAP_CONTENT));
+        LinearLayout keyPanel = new LinearLayout(this);
+        keyPanel.setOrientation(LinearLayout.VERTICAL);
+        keyPanel.setVisibility(android.view.View.GONE);
+        touchEditBar.addView(keyPanel, new LinearLayout.LayoutParams(width, LinearLayout.LayoutParams.WRAP_CONTENT));
+        touchPad.setEditSelectListener(id -> {
+            allKeys.setVisibility(id == null ? android.view.View.VISIBLE : android.view.View.GONE);
+            hint.setVisibility(id == null ? android.view.View.VISIBLE : android.view.View.GONE);
+            keyPanel.setVisibility(id == null ? android.view.View.GONE : android.view.View.VISIBLE);
+            if (id != null) fillTouchKeyPanel(keyPanel, id);
+            if (touchEditBar != null) touchEditBar.post(this::placeTouchEditBar);
+        });
         touchPad.setEditDragListener(dragging -> {
             if (touchEditBar == null) return;
             touchEditBar.setAlpha(dragging ? 0.15f : 1f);
@@ -1876,15 +1896,85 @@ public class MainActivity extends Activity
         touchEditBar.post(this::placeTouchEditBar);
     }
 
+    /** The picked key's own size, opacity and hidden switch. Every change shows at once; Save writes them with the layout. */
+    private void fillTouchKeyPanel(LinearLayout panel, String id) {
+        panel.removeAllViews();
+        TouchPad.Control picked = touchPad.pad().control(id);
+        if (picked == null) return;
+        TouchLayout.KeyStyle now = TouchPad.styleOf(touchPad.pad().layoutModel(), TouchPad.keyIds(picked));
+        // 选中的键已经高亮，名字只给读屏用；省下一行，默认布局里面板才放得进中间空当、不压住按键
+        panel.setContentDescription(getString(R.string.touch_key_title, picked.kind == TouchPad.DPAD ? "▲▼◀▶" : picked.label));
+        int smallest = (int) Math.round(TouchLayout.KeyStyle.MIN_SCALE * 100), largest = (int) Math.round(TouchLayout.KeyStyle.MAX_SCALE * 100);
+        int faintest = (int) Math.round(TouchLayout.KeyStyle.MIN_OPACITY * 100);
+        android.widget.SeekBar size = touchKeySlider(panel, R.string.touch_key_size, smallest, largest, now.scale);
+        android.widget.SeekBar opacity = touchKeySlider(panel, R.string.touch_key_opacity, faintest, 100, now.opacity);
+        LinearLayout last = new LinearLayout(this);
+        android.widget.CheckBox hide = new android.widget.CheckBox(this);
+        hide.setText(R.string.touch_key_hide);
+        hide.setTextColor(0xFFFFFFFF);
+        hide.setChecked(now.hidden);
+        last.addView(hide, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        android.widget.Button reset = new android.widget.Button(this);
+        reset.setText(R.string.touch_key_reset);
+        last.addView(reset);
+        panel.addView(last);
+        Runnable apply = () -> styleTouchKey(id, new TouchLayout.KeyStyle((size.getProgress() + smallest) / 100.0,
+            (opacity.getProgress() + faintest) / 100.0, hide.isChecked()));
+        size.setTag(apply);
+        opacity.setTag(apply);
+        hide.setOnCheckedChangeListener((button, checked) -> apply.run());
+        reset.setOnClickListener(v -> { styleTouchKey(id, TouchLayout.KeyStyle.PLAIN); fillTouchKeyPanel(panel, id); });
+    }
+
+    /** One labelled slider over low..high percent; runs its tag (a Runnable) when the player moves it. */
+    private android.widget.SeekBar touchKeySlider(LinearLayout panel, int label, int low, int high, double value) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        float dp = getResources().getDisplayMetrics().density;
+        row.setMinimumHeight(Math.round(36 * dp));   // 滑杆本身只有十几 dp 高，行高撑到手指能点准
+        row.setPadding(Math.round(12 * dp), 0, Math.round(4 * dp), 0);
+        android.widget.TextView text = new android.widget.TextView(this);
+        text.setTextColor(0xFFFFFFFF);
+        row.addView(text, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 2));
+        android.widget.SeekBar slider = new android.widget.SeekBar(this);
+        slider.setMax(high - low);
+        slider.setProgress((int) Math.round(value * 100) - low);
+        slider.setContentDescription(getString(label));
+        text.setText(getString(R.string.touch_key_value, getString(label), slider.getProgress() + low));
+        slider.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(android.widget.SeekBar bar, int progress, boolean fromUser) {
+                text.setText(getString(R.string.touch_key_value, getString(label), progress + low));
+                if (fromUser && bar.getTag() instanceof Runnable) ((Runnable) bar.getTag()).run();
+            }
+            public void onStartTrackingTouch(android.widget.SeekBar bar) { }
+            public void onStopTrackingTouch(android.widget.SeekBar bar) { }
+        });
+        row.addView(slider, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 3));
+        panel.addView(row);
+        return slider;
+    }
+
+    private void styleTouchKey(String id, TouchLayout.KeyStyle style) {
+        try {
+            touchPad.styleEditingKey(id, style);
+        } catch (IllegalArgumentException error) {
+            touchEditFailed("Touch key not restyled: ", error);
+        }
+    }
+
     private void resizeTouchButtons(double factor) {
         try {
             touchPad.scaleEditingButtons(factor);
             if (touchEditBar != null) touchEditBar.post(this::placeTouchEditBar);
         } catch (IllegalArgumentException error) {
-            Log.e("S2Arm", "Touch buttons not resized: " + error.getMessage());
-            android.widget.Toast.makeText(this, getString(R.string.touch_layout_save_failed, getString(touchSaveReason(error))),
-                android.widget.Toast.LENGTH_LONG).show();
+            touchEditFailed("Touch buttons not resized: ", error);
         }
+    }
+
+    private void touchEditFailed(String what, IllegalArgumentException error) {
+        Log.e("S2Arm", what + error.getMessage());
+        android.widget.Toast.makeText(this, getString(R.string.touch_layout_save_failed, getString(touchSaveReason(error))),
+            android.widget.Toast.LENGTH_LONG).show();
     }
 
     /** 布局存不下的玩家句（原因 + 下一步）；TouchLayout 的「F01: …」原文是内部英文，只进日志。 */
@@ -1901,7 +1991,7 @@ public class MainActivity extends Activity
         if (w == 0 || h == 0 || high < low) return;
         float left = (rw - w) / 2f, centre = (rh - h) / 2f;
         Integer best = null;
-        for (int top = low; top <= high; top += Math.max(1, h / 4)) {
+        for (int top = low; top <= high; top += Math.max(1, Math.round(2 * getResources().getDisplayMetrics().density))) {
             boolean covers = false;
             for (TouchPad.Control c : touchPad.pad().controls())
                 covers |= c.x + c.radius > left && c.x - c.radius < left + w && c.y + c.radius > top && c.y - c.radius < top + h;

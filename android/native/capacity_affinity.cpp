@@ -11,6 +11,7 @@
 static bool s2a_debug_entries_open() { const char *v=std::getenv("S2A_TEST_DEBUG_GATE"); return v && v[0]=='1'; }
 #else
 #include "debug_gate.h"
+#include "idle_pace.h"
 #endif
 #include <sched.h>
 #include <sys/syscall.h>
@@ -481,8 +482,9 @@ extern "C" void s2a_sd8g3_rebalance_tick(void) {
     const uint64_t now_ns = cap_mono_ns();
     const uint64_t p_cnt = g_cap_present_cnt.load(std::memory_order_relaxed);
     const uint64_t p_last = g_cap_last_present_ns.load(std::memory_order_relaxed);
+    const bool idle_now = (s2a_idle_is_active() != 0);
     const bool in_boot = (p_cnt < 120ULL);
-    const bool present_stalled = (p_cnt > 0ULL && p_last > 0ULL && now_ns > p_last + 50000000ULL);
+    const bool present_stalled = s2a::present_stalled(p_cnt, p_last, now_ns, idle_now);
 
     call_cnt++;
     if (!in_boot && !present_stalled && !wide_active && call_cnt > 12 && (call_cnt & 1U) != 0U) return;
