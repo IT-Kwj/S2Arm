@@ -395,10 +395,46 @@ static void depth_case(NvProg *reader, prog_t *reader_p, tex_t *depth, tex_t *b,
     }
 }
 
+// Shader declarations can be longer than the cached prefix. Keep the tail
+// in order, including the first binding beyond bit 63. Image writes and storage
+// writes are different conditions for the load-action and store-action proofs.
+static void binding_selection_test(void) {
+    NvShader *s = [NvShader new];
+    s->rf.nb = 68;
+    s->rf.b = calloc(68, sizeof *s->rf.b); REQUIRE(s->rf.b);
+    for (int i = 0; i < 68; i++) s->rf.b[i].kind = NVN_RB_SAMP;
+    s->rf.b[0].kind = NVN_RB_CBUF;
+    s->rf.b[1].kind = NVN_RB_TEX;
+    s->rf.b[2] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=NTEX};
+    s->rf.b[3] = (nvn_rbind){.kind=NVN_RB_SBUFP, .reg=3, .rw=1};
+    s->rf.b[4] = (nvn_rbind){.kind=NVN_RB_SBUFU, .reg=7};
+    s->rf.b[5] = (nvn_rbind){.kind=NVN_RB_GMEM, .reg=99};
+    s->rf.b[62] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=NTEX-1};
+    s->rf.b[63].kind = NVN_RB_UBOP;
+    s->rf.b[64].kind = NVN_RB_TEXU;
+    s->rf.b[67].kind = NVN_RB_TEX;
+    s->rf.nv=5;
+    s->rf.v[0].nvn=15; s->rf.v[1].nvn=7; s->rf.v[2].nvn=15;
+    s->rf.v[3].nvn=16; s->rf.v[4].nvn=255;
+    shader_bind_index(s);
+    CHECK(s->vertex_inputs==((1u<<15)|(1u<<7)), "only declared, valid vertex attributes, ignoring duplicates");
+    CHECK(s->fb_tex==6 && s->fb_slots==((1ull<<1)|(1ull<<62)) &&
+          s->rt_slots==(s->fb_slots|(1ull<<2)), "slot textures and bindless textures have distinct consumers");
+    CHECK(s->storage_write && !s->image_write && s->ub_slots==((1ull<<63)|0x39u),
+          "storage write, global read and uniform handle kinds");
+    bind_walk walk = {s->ub_slots,64};
+    int good=1; const int want[]={0,3,4,5,63,64,65,66,67,68};
+    for (unsigned i=0; i<sizeof want/sizeof *want; i++) good &= bind_next(&walk)==want[i];
+    CHECK(good, "binding indices stay ordered across the 64-entry prefix");
+    s->rf.b[65] = (nvn_rbind){.kind=NVN_RB_IMGU, .rw=1};
+    s->fb_tex=0; shader_bind_index(s);
+    CHECK(s->storage_write && s->image_write, "a writable image after the prefix disallows eliding loads");
+}
 int main(int argc, char **argv) {
     int all=argc==2 && !strcmp(argv[1],"--snap-all");
     REQUIRE(argc==1 || all);
     @autoreleasepool {
+        binding_selection_test();
         char map[]="/tmp/t_feedback_map_XXXXXX"; int fd=mkstemp(map); REQUIRE(fd>=0); close(fd);
         char user[]="/tmp/t_feedback_user_XXXXXX"; fd=mkstemp(user); REQUIRE(fd>=0); close(fd);
         setenv("DM_NVN_SHMAP",map,1); setenv("DM_PSO_USER",user,1);
@@ -465,7 +501,7 @@ int main(int argc, char **argv) {
         NvProg *notex=[NvProg new]; notex->sh[0]=program->sh[0]; notex->sh[1]=[NvShader new];
         notex->sh[1]->rf.nb=0; notex->sh[1]->fb_tex=0;
         R.rt.n=1; R.rt.color[0]=&a; R.has_rt=1;
-        fb_prepare(notex);
+        fb_prepare(notex, draw_prep(notex));
         CHECK(program->sh[1]->fb_tex==2 && notex->sh[1]->fb_tex==1 && g_fb_n==0,
               "fb_prepare fb_tex cache: textured=%u (expect 2), untextured=%u (expect 1)",
               program->sh[1]->fb_tex, notex->sh[1]->fb_tex);
