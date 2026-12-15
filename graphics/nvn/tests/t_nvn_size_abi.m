@@ -163,12 +163,15 @@ static int wide_sample_x(int x,int base_l,int base_p) {
     int64_t phase=(int64_t)(2*x+1)*base_l%(2*base_p);
     return (int)((input*p*(2*base_l)+phase*l)/(l*(2*base_l)));
 }
-// Inspect both public entry points before replay. An offscreen viewport keeps its
-// size, and only an exact canvas width changes in the three highest slots.
+// Inspect both public entry points before replay. On Apple the recording layer keeps
+// what the game passed even with full-screen widening on: widening happens once, in
+// replay (widen_glue.inc). The wide canvas rule in nvn_wide.h is Android / HarmonyOS
+// only; applying it here too stacks two widenings (crop 1920 -> 2346 -> 2867).
 static void recorded_viewports(int wide) {
+    (void)wide;
     const float input[]={1,-2,1920,1080,3.5f,7,1920.5f,10,-5,6,32,18};
     const float single[]={0,0,32,18,0,0};
-    const float expected[][6]={{1,-2,wide?2346.0f:1920.0f,1080,0,0},{3.5f,7,1920.5f,10,0,0},{-5,6,32,18,0,0}};
+    const float expected[][6]={{1,-2,1920,1080,0,0},{3.5f,7,1920.5f,10,0,0},{-5,6,32,18,0,0}};
     begin();
     API(nvnCommandBufferSetViewport)(&commands,0,0,32,18);
     API(nvnCommandBufferSetViewports)(&commands,13,3,input);
