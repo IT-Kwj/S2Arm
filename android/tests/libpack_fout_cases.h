@@ -8,7 +8,7 @@
 enum fout_case { FOUT_NORMAL, FOUT_RELAXED, FOUT_READ, FOUT_CALL, FOUT_VALUE_CALL, FOUT_HALF, FOUT_VEC3, FOUT_DYNAMIC,
                  FOUT_LARGE, FOUT_TOO_LARGE, FOUT_TOO_MANY_IDS, FOUT_EARLY, FOUT_BAD_EARLY,
                  FOUT_UNKNOWN_MODE, FOUT_NAME, FOUT_BAD_NAME, FOUT_EXT, FOUT_EXT_POINTER, FOUT_UNKNOWN_OP,
-                 FOUT_FTZ, FOUT_FTZ16, FOUT_DENORM_PRESERVE, FOUT_OTHER_EXT, FOUT_EXT_NO_NUL,
+                 FOUT_VALUE_OPS, FOUT_VALUE_OPS_POINTER, FOUT_FTZ, FOUT_FTZ16, FOUT_DENORM_PRESERVE, FOUT_OTHER_EXT, FOUT_EXT_NO_NUL,
                  FOUT_EXT_PAD, FOUT_EXT_SHORT };
 
 static size_t fout_fragment(uint32_t *spv, enum fout_case mode) {
@@ -71,6 +71,8 @@ static size_t fout_fragment(uint32_t *spv, enum fout_case mode) {
     const int call = mode == FOUT_CALL || mode == FOUT_VALUE_CALL;
     if (call) INST(TypeFunction, 15, 1, mode == FOUT_CALL ? 9 : 4);
     if (mode == FOUT_DYNAMIC) { INST(TypeInt, 16, 32, 0); INST(Constant, 16, 18, 1); }
+    const int vops = mode == FOUT_VALUE_OPS || mode == FOUT_VALUE_OPS_POINTER;
+    if (vops) { INST(TypeInt, 50, 32, 1); INST(Constant, 50, 51, 1); INST(TypeBool, 52); }
     INST(Function, 1, 30, 0, 2);
     INST(Label, 31);
     INST(Store, 36, 10);
@@ -79,6 +81,14 @@ static size_t fout_fragment(uint32_t *spv, enum fout_case mode) {
         // ID in an argument is a real pointer use and must be refused.
         INST(ExtInst, 4, 40, 70, GLSLstd450NMin, 12, mode == FOUT_EXT_POINTER ? vec_out : 12);
         INST(Store, vec_out, 40);
+    } else if (vops) {
+        // 鸿蒙翻译器发出的比较 / 位段指令链，最后经 Select 选出存进输出的值；指针变体把输出指针当比较操作数，要拒。
+        INST(SLessThanEqual, 52, 53, 51, mode == FOUT_VALUE_OPS_POINTER ? vec_out : 51);
+        INST(BitFieldUExtract, 50, 54, 51, 51, 51);
+        INST(IEqual, 52, 55, 54, 51);
+        INST(LogicalAnd, 52, 56, 53, 55);
+        INST(Select, 4, 57, 56, 12, 12);
+        INST(Store, vec_out, 57);
     } else {
         INST(Store, vec_out, 12);
     }
@@ -144,6 +154,8 @@ static void fragment_adapt_test(const char *root) {
         {"OpExtInst instruction number matching output ID adapts", FOUT_EXT, {255,2,0,0}, 2,0},
         {"OpExtInst argument using output pointer declines adaptation", FOUT_EXT_POINTER, {255,2,0,0}, 0,0},
         {"unknown opcode declines adaptation", FOUT_UNKNOWN_OP, {255,2,0,0}, 0,0},
+        {"comparison / bit-field value ops adapt", FOUT_VALUE_OPS, {255,2,0,0}, 2,0},
+        {"value op using output pointer declines adaptation", FOUT_VALUE_OPS_POINTER, {255,2,0,0}, 0,0},
         {"DenormFlushToZero 32 + SPV_KHR_float_controls adapts", FOUT_FTZ, {255,2,0,0}, 2,0},
         {"DenormFlushToZero 16 declines adaptation", FOUT_FTZ16, {255,2,0,0}, 0,0},
         {"DenormPreserve 32 declines adaptation", FOUT_DENORM_PRESERVE, {255,2,0,0}, 0,0},

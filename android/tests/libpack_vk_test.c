@@ -1555,7 +1555,9 @@ int main(void) {
                     memcpy(fs + words, extra, sizeof extra); words += 11; fs[3] = 27;
                 }
                 if (mode == UNHANDLED && op == SpvOpLoad) {
-                    uint32_t other[] = {4u << 16 | SpvOpNot, 10, fs[3]++, 23};
+                    // 语法表不认的操作码（保留号 0xffff）：证明整份放弃、照常拷贝。原先用 OpNot 当例子，
+                    //   12-15 纯取值运算整类进了语法表（libpack_fout.h），OpNot 取值不影响读集，不再算不认得。
+                    uint32_t other[] = {4u << 16 | 0xffffu, 10, fs[3]++, 23};
                     memcpy(fs + words, other, sizeof other); words += 4;
                 }
             }

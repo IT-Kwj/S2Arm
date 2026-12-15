@@ -127,6 +127,23 @@ static int fout_id_operand(const uint32_t *p, unsigned op, unsigned wc, unsigned
     case SpvOpULessThan: case SpvOpULessThanEqual: case SpvOpFOrdEqual: case SpvOpFOrdNotEqual:
     case SpvOpFOrdGreaterThan: case SpvOpFOrdGreaterThanEqual: case SpvOpFOrdLessThan: case SpvOpFOrdLessThanEqual:
     case SpvOpImage: case SpvOpSampledImage: case SpvOpImageQueryLevels:
+    // 纯取值运算整类放行：结果类型 + 结果 + 只取值的 ID 操作数，没有字面量、不碰指针。别的翻译器（鸿蒙翻译器补丁）
+    //   会发出 S2Arm 翻译器这里没用到的比较 / 位段 / 导数指令（MateBook 一款 3D 游戏 108 份片元库件因 OpSLessThanEqual、
+    //   OpBitFieldUExtract 整份放弃适配）；按类列全，不逐条追。输出指针若被当操作数，下面的角色核对照样拒。
+    case SpvOpUDiv: case SpvOpSRem: case SpvOpSMod: case SpvOpUMod: case SpvOpFRem:
+    case SpvOpMatrixTimesScalar: case SpvOpVectorTimesMatrix: case SpvOpMatrixTimesVector: case SpvOpMatrixTimesMatrix:
+    case SpvOpOuterProduct: case SpvOpDot: case SpvOpTranspose: case SpvOpVectorExtractDynamic: case SpvOpVectorInsertDynamic:
+    case SpvOpIAddCarry: case SpvOpISubBorrow: case SpvOpUMulExtended: case SpvOpSMulExtended:
+    case SpvOpUConvert: case SpvOpSConvert: case SpvOpFConvert: case SpvOpQuantizeToF16:
+    case SpvOpAny: case SpvOpAll: case SpvOpIsInf: case SpvOpIsFinite: case SpvOpIsNormal: case SpvOpSignBitSet:
+    case SpvOpLessOrGreater: case SpvOpOrdered: case SpvOpUnordered: case SpvOpLogicalEqual: case SpvOpLogicalNotEqual:
+    case SpvOpUGreaterThan: case SpvOpSGreaterThanEqual: case SpvOpSLessThan: case SpvOpSLessThanEqual:
+    case SpvOpFUnordEqual: case SpvOpFUnordNotEqual: case SpvOpFUnordLessThan: case SpvOpFUnordGreaterThan:
+    case SpvOpFUnordLessThanEqual: case SpvOpFUnordGreaterThanEqual:
+    case SpvOpNot: case SpvOpBitFieldInsert: case SpvOpBitFieldSExtract: case SpvOpBitFieldUExtract:
+    case SpvOpBitReverse: case SpvOpBitCount:
+    case SpvOpDPdx: case SpvOpDPdy: case SpvOpFwidth: case SpvOpDPdxFine: case SpvOpDPdyFine: case SpvOpFwidthFine:
+    case SpvOpDPdxCoarse: case SpvOpDPdyCoarse: case SpvOpFwidthCoarse:
         return 1;
     default: return -1;
     }
