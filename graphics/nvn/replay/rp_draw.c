@@ -1520,6 +1520,8 @@ int rp_rec_trace(void); void rp_rec_note(const char *line);   // 逐帧记录（
 static void cap_draw(nvn_gpu_cmd c, const p_set_rt *rt, const uint64_t *in, int nin);   // 逐笔抓帧（调试开关 nvk_capture_frame，见文件后部）
 static int g_cap_on;   // 上屏线程置位 / 清零，提交线程读
 static int g_log_left;   // 逐笔日志还剩几行（调试开关 nvk_drawlog：上屏每 600 帧给下一帧开一次，见 rp_draw_log_arm）
+#include "rp_pipe_memo.h"   // 回放线程私有管线备忘（配方 → 后端句柄，命中不进后端）
+static struct rp_pm g_pm; static int g_pm_on = -1;   // rp_draw_reset 清空。开关 nvk_pipe_memo 缺省开、会话打开时读定
 #include "rp_draw_same.inc"
 // nvk_misc_fast（缺省 0，#324）：回放线程零碎开销根修（索引解析合批 / 同环境复用、超集自采样判定缓存）。
 static int g_misc_fast = -1; static unsigned g_misc_fast_k;
@@ -3941,6 +3943,12 @@ afbc_draw_rebind:;
         g_ms_off = pd.samples > 1 && !rp_S.ms.enable;   // 描述里 ms 只剩 a2c（replay_pipe_desc），游戏开没开多重采样读原状态
         nvn_gpu_pipe np = NULL; nvn_gpu_err err = {0};
         const uint64_t pg0_ = tm_ ? dt_now() : 0;
+        // 私有备忘先查：同一配方取成功过就直接用，不拿后端的锁、不查后端缓存（正确性前提见 rp_pipe_memo.h）
+        struct rp_pm_key pmk; uint64_t pmh = 0; struct rp_pm_ent *pme = NULL;
+        if (g_pm_on < 0) g_pm_on = nvn_plat_flag("nvk_pipe_memo", 1) != 0;
+        int pm_on = g_pm_on && rp_pm_key_of(&pd, &pmk, &pmh);
+        if (pm_on) np = rp_pm_get(&g_pm, &pmk, pmh, &pme);
+        if (!np) {
         // 失败表（见 rp_pfail_kind）：表空时不算摘要；在表里 / 还在退避期的不交后端，跳过这笔
         const int pf_have = rp_pfail_may_hit(&pd);
         rp_pfail_k pfk = {0, 0}; if (pf_have) pfk = rp_pfail_key(&pd);
@@ -3953,6 +3961,7 @@ afbc_draw_rebind:;
             nvn_unimpl("gpu", "polygon_mode_not_fill", rec);
             pd.poly.mode = NVN_POLYGON_MODE_FILL; memset(&err, 0, sizeof err);
             r = rp_pipe_get_sync(&pd, &np, &err);
+            pm_on = 0;   // 退回填充取到的管线不进备忘：每笔照旧记一次 polygon_mode_not_fill（记账，不只首笔）
         }
         if (fu_skip) {   // 首次缺管线、本笔可安全丢：跳过（后台建，下几笔/下帧再画）
             rp_fu_skip_note(fu_skip); g_skips++; g_pipe = NULL; goto draw_done;
@@ -3977,9 +3986,16 @@ afbc_draw_rebind:;
             g_skips++; g_pipe = NULL; goto draw_done;
         }
         if (pf_have) rp_pfail_ok(&pfk);
+        if (pm_on) rp_pm_put(pme, &pmk, pmh, np);
+        }
         g_pipe = np; g_pipe_cmd = c; g_pipe_seg = seg_serial;
         R->pipe_late_depth = (uint8_t)late_depth;
-        if (recipe_new && nvk_pipe_warm_note_prog) nvk_pipe_warm_note_prog(&pd, g_prog, np);   // 下一局按这份配方提前建（验收看后端 warm 命中）；np 带清单标签，已记过的管线只加计数
+        // 下一局按这份配方提前建（验收看后端 warm 命中）；np 带清单标签，已记过的管线只加计数。
+        //   备忘里的管线每帧只登记一次：清单要的是「这一帧用到过」（首用次序 / 本轮碰过 / 最近序号），同帧重复登记只多拿一次清单锁
+        if (recipe_new && nvk_pipe_warm_note_prog) {
+            const uint64_t fr = rp_frame();
+            if (!pme || pme->p != np || pme->warm_frame != fr) { nvk_pipe_warm_note_prog(&pd, g_prog, np); if (pme && pme->p == np) pme->warm_frame = fr; }
+        }
         nvn_gpu_set_pipe(c, g_pipe); g_pipe_set = 1;
         if (tm_) rp_perf_add(RP_PERF_D_PGET, dt_now() - pg0_);   // 后端取管线 + 设管线（含在取管线那一项里）
         // 换管线：只有绑定布局（set / binding / 类别 / 数量）变了的阶段才立脏重发；布局没变时后端按管线布局自己判描述符组归属。
@@ -5023,5 +5039,5 @@ void rp_draw_reset(void) { struct rp_rec *const R = rp_rec_cur; c1_reset(); iq_r
     rp_tm_reset();   // 分时抽样的开关也重新读（#1103）
     memset(g_ind_drv_ok, 0, sizeof g_ind_drv_ok); memset(g_ind_drv, 0, sizeof g_ind_drv); memset(g_lb, 0, sizeof g_lb);   // #941
     memset(g_hzt, 0, sizeof g_hzt); g_hzi = 0; g_hz_mask = 0; g_hz_on = hz_mode(nvn_plat_flag("nvk_binst_hoist", 2));   // 批量拷开关会话打开时读定
-    free(g_cpipes.slots); nvn_hm_init(&g_cpipes, 8); free(g_cpipe_bad.slots); nvn_hm_init(&g_cpipe_bad, 16); rp_pfail_reset(); g_prog = NULL; g_pipe = NULL; g_pipe_cmd = NULL; g_pipe_seg = 0; g_draws = g_skips = 0; g_prim = ~0u; g_quads = -1; g_raster = -1; g_ms_off = 0; };
+    free(g_cpipes.slots); nvn_hm_init(&g_cpipes, 8); free(g_cpipe_bad.slots); nvn_hm_init(&g_cpipe_bad, 16); rp_pfail_reset(); rp_pm_clear(&g_pm); g_pm_on = -1; g_prog = NULL; g_pipe = NULL; g_pipe_cmd = NULL; g_pipe_seg = 0; g_draws = g_skips = 0; g_prim = ~0u; g_quads = -1; g_raster = -1; g_ms_off = 0; };
 #include "rp_peek.inc"   // 首遇推演：用上面的配方推导（prim_shape / replay_pipe_desc …），所以收在末尾
