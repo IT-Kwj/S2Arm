@@ -80,6 +80,8 @@ struct s2a_vk_device {
     // VK_EXT_host_query_reset：主机侧重置查询池，省去命令缓冲内 vkCmdResetQueryPool 与 report_ts 的 init_cb 全管线屏障。
     // 入口仅由 vkGetDeviceProcAddr("vkResetQueryPoolEXT") 取，不引入静态 Vulkan 1.2 符号。
     int host_query_reset_enabled;
+    // 图像越界访问：0 未开，1 robustImageAccess（越界写丢弃），2 robustImageAccess2（另有越界读回 0，与 Switch GPU 一致）。
+    int robust_image_access;
     PFN_vkResetQueryPoolEXT reset_query_pool;
     int pipeline_creation_feedback_enabled; // 逻辑设备已启用 EXT，或有效 Vulkan 版本已达 1.3
     int graphics_pipeline_library_enabled;

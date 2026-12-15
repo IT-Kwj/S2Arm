@@ -421,6 +421,13 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     VkPhysicalDeviceHostQueryResetFeaturesEXT hqr = {0};
     hqr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES_EXT;
     const int has_hqr = has_device_extension(out->physical, VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME);
+    // 图像越界访问对齐 Switch GPU：越界写丢弃、越界读回 0。游戏会按组号直接写 3D 存储图像、不做边界判断，
+    //   这在 Adreno 上不开图像健壮性就会写坏显存、丢设备（vivo 一款游戏开局首个提交即丢）。
+    //   优先 robustImageAccess2（读回 0，与原机一致），没有退 robustImageAccess（写同样丢弃）。
+    VkPhysicalDeviceRobustness2FeaturesEXT rb2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+    const int has_rb2 = has_device_extension(out->physical, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
+    VkPhysicalDeviceImageRobustnessFeaturesEXT imr = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES_EXT};
+    const int has_imr = has_device_extension(out->physical, VK_EXT_IMAGE_ROBUSTNESS_EXTENSION_NAME);
     // 设备按 Vulkan 1.1 创建：扩展的 properties2 / maintenance3 依赖由 1.1 满足。
     // 扩展不可枚举时保持未知；仅在列出且物理设备版本满足依赖时查询。
     VkPhysicalDeviceFaultFeaturesEXT fault = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
@@ -508,6 +515,8 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
         if (has_4444) { *tail = &f4444; tail = &f4444.pNext; *tail = NULL; }
         if (has_dcc) { *tail = &dcc; tail = &dcc.pNext; *tail = NULL; }
         if (has_hqr) { *tail = &hqr; tail = &hqr.pNext; *tail = NULL; }
+        if (has_rb2) { *tail = &rb2; tail = &rb2.pNext; *tail = NULL; }
+        if (has_imr) { *tail = &imr; tail = &imr.pNext; *tail = NULL; }
         if (has_cache_ctl) { *tail = &cache_ctl_supported; tail = &cache_ctl_supported.pNext; *tail = NULL; }
         if (probe_gpl) { *tail = &gpl; tail = &gpl.pNext; *tail = NULL; }
         if (probe_dynr) { *tail = &dynr; tail = &dynr.pNext; *tail = NULL; }
@@ -579,8 +588,14 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     const int want_cache_ctl = s2a_debug_prop_int("debug.s2a.nvk_pipe_cache_ctl", 1) != 0;
     const int cache_ctl_enable = want_cache_ctl && has_cache_ctl &&
                                  cache_ctl_supported.pipelineCreationCacheControl == VK_TRUE;
-    const char *device_ext[44];
+    const int want_robust_image = s2a_debug_prop_int("debug.s2a.nvk_robust_image", 1) != 0;
+    const int robust_image2 = want_robust_image && has_rb2 && rb2.robustImageAccess2 == VK_TRUE;
+    const int robust_image1 = want_robust_image && !robust_image2 && has_imr && imr.robustImageAccess == VK_TRUE;
+    out->robust_image_access = robust_image2 ? 2 : robust_image1 ? 1 : 0;
+    const char *device_ext[46];
     uint32_t device_ext_count = 0;
+    if (robust_image2) device_ext[device_ext_count++] = VK_EXT_ROBUSTNESS_2_EXTENSION_NAME;
+    if (robust_image1) device_ext[device_ext_count++] = VK_EXT_IMAGE_ROBUSTNESS_EXTENSION_NAME;
     if (fault.deviceFault) device_ext[device_ext_count++] = VK_EXT_DEVICE_FAULT_EXTENSION_NAME;
     if (hqr_enable) device_ext[device_ext_count++] = VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME;
     if (out->transform_feedback_enabled) device_ext[device_ext_count++] = VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME;
@@ -896,6 +911,17 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
         fault.pNext = (void *)device_info.pNext;
         device_info.pNext = &fault;
     }
+    VkPhysicalDeviceRobustness2FeaturesEXT rb2_enabled = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+    VkPhysicalDeviceImageRobustnessFeaturesEXT imr_enabled = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES_EXT};
+    if (robust_image2) {   // 只开图像那一位：缓冲侧仍是核心 robustBufferAccess，nullDescriptor 不开
+        rb2_enabled.robustImageAccess2 = VK_TRUE;
+        rb2_enabled.pNext = (void *)device_info.pNext;
+        device_info.pNext = &rb2_enabled;
+    } else if (robust_image1) {
+        imr_enabled.robustImageAccess = VK_TRUE;
+        imr_enabled.pNext = (void *)device_info.pNext;
+        device_info.pNext = &imr_enabled;
+    }
     if (out->imageless_framebuffer_enabled) {
         imageless.pNext = (void *)device_info.pNext;
         device_info.pNext = &imageless;
@@ -945,6 +971,9 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
             VK_API_VERSION_1_2, "vkResetQueryPool", 1, "vkResetQueryPoolEXT");   // 走到这里 = 已启用 VK_EXT_host_query_reset
         out->host_query_reset_enabled = out->reset_query_pool != NULL;
     }
+    S2A_DLOG("[s2a] vk robust image: rb2=%d image2=%d imr=%d image=%d want=%d enabled=%d\n",
+             has_rb2, rb2.robustImageAccess2 == VK_TRUE, has_imr, imr.robustImageAccess == VK_TRUE, want_robust_image,
+             out->robust_image_access);
     S2A_DLOG("[s2a] vk host query reset: ext=%d feature=%d want=%d entry=%d enabled=%d\n",
              has_hqr, hqr.hostQueryReset == VK_TRUE, want_hqr, out->reset_query_pool != NULL, out->host_query_reset_enabled);
     out->pipeline_creation_feedback_enabled = pipe_feedback_core || pipe_feedback_ext;
