@@ -397,6 +397,24 @@ static class T
             byte[] read = new byte[data.Length];
             Check("分段筛查：复用未命中仍更新影子", true, f.Shadow.Get(2).ReadKnown(128, read) && data.AsSpan().SequenceEqual(read));
         }
+        // 变动向量和相对区间相同，邻居不同。用变动段选槽后仍要比较完整的候选字节。
+        {
+            var f = new WidenSession(2346, 1080, false, true, false).Frame;
+            byte[] data = new byte[576], dst = new byte[576], proj = B(Proj());
+            var changed = new List<(int Lo, int Hi)>();
+            for (ulong id = 1; id <= 2; id++)
+            {
+                Array.Clear(data);
+                if (id == 2) proj.AsSpan(16).CopyTo(data.AsSpan(304));
+                f.Shadow.Cover(id, 0, data.Length);
+                f.Shadow.Write(id, 0, data, changed, out _);
+                proj.AsSpan(0, 16).CopyTo(data.AsSpan(288));
+                f.OnGuestBound(id, 0, data);
+                int hits = f.Emit(id, 0, data, dst);
+                Check("增量按变化段选槽：相邻字节不同仍分开判 " + id, true,
+                    id == 1 ? hits == 0 : hits > 0 && BitConverter.ToSingle(dst, 288) == P00 / K);
+            }
+        }
         // 最终字节一样，但首次只需判后半段，另一个缓冲要判前面的投影。片段的未命中不能替整段作答。
         {
             var f = new WidenSession(2346, 1080, false, true, false).Frame;

@@ -703,7 +703,10 @@ namespace S2Arm.Gfx.Widen
             ulong runs = 0;
             if (!whole && cache)
             {
-                cache = src.Length >= 256 && _chg.Count is >= 1 and <= 4 && !b.OverlapsHit(offset, offset + src.Length);
+                // 长段只动首尾一个向量时，至多重判一个矩阵窗口。直接查，避免为它把整段拿来比对。
+                bool edge = src.Length > 512 && _chg.Count == 1 &&
+                    (_chg[0].Hi == offset + 16 || _chg[0].Lo == offset + src.Length - 16);
+                cache = !edge && src.Length >= 256 && _chg.Count is >= 1 and <= 4 && !b.OverlapsHit(offset, offset + src.Length);
                 if (cache) foreach (var (lo, hi) in _chg)
                 {
                     if (lo < offset || hi <= lo || hi > offset + src.Length || ((lo | hi) & 15) != 0) { cache = false; break; }
@@ -717,7 +720,14 @@ namespace S2Arm.Gfx.Widen
             {
                 _miss ??= new (long, int, ulong, long)[MissSlots];
                 _missBytes ??= new byte[MissSlots][];
-                k = MissSlot(src) ^ (int)((runs ^ (runs >> 16)) & (MissSlots - 1));
+                // 增量只有一段时只散列这段。命中仍须核对整份字节，不能只比变动处。
+                ReadOnlySpan<byte> probe = src;
+                if (!whole && _chg.Count == 1)
+                {
+                    var (lo, hi) = _chg[0];
+                    probe = src.Slice(lo - offset, hi - lo);
+                }
+                k = MissSlot(probe) ^ (int)((runs ^ (runs >> 16)) & (MissSlots - 1));
                 var key = _miss[k];
                 byte[] entry = _missBytes[k];
                 if (entry == null || entry.Length < src.Length)
