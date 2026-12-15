@@ -684,6 +684,12 @@ namespace S2Arm.Gfx.Widen
         byte[][] _missBytes;
         (long Tick, int Size, ulong Runs, long Shape)[] _miss;
 
+        // 连续不同的内容很少复用快照。整段和增量分开计，连续 64 次没省下扫描时，
+        // 改成每 8 次试查一次，重用成功就恢复。
+        // 跳过的是查表和保存，仍照常扫描本次内容。
+        int _wholeMisses, _partialMisses;
+        const int MissInterval = 64, ProbeEvery = 8;
+
         static int MissSlot(ReadOnlySpan<byte> src)
         {
             ReadOnlySpan<Vector128<uint>> v = MemoryMarshal.Cast<byte, Vector128<uint>>(src);
@@ -713,6 +719,12 @@ namespace S2Arm.Gfx.Widen
                     runs = (runs << 16) | ((uint)(lo - offset) << 4) | ((uint)(hi - offset) >> 4);
                 }
             }
+            ref int misses = ref (whole ? ref _wholeMisses : ref _partialMisses);
+            if (cache && misses >= MissInterval)
+            {
+                if (++misses < MissInterval + ProbeEvery) cache = false;
+                else misses = MissInterval;
+            }
             int k = 0, prior = b.Hits.Count;
             long tick = _rw.CameraTick, view = _rw.ViewTests;
             bool skipMatrix = false;
@@ -728,6 +740,8 @@ namespace S2Arm.Gfx.Widen
                     probe = src.Slice(lo - offset, hi - lo);
                 }
                 k = MissSlot(probe) ^ (int)((runs ^ (runs >> 16)) & (MissSlots - 1));
+                // 低频试查仍优先看原槽。不为新内容不断开辟整表的字节，只在前面一小段更新快照。
+                if (misses == MissInterval && _missBytes[k] == null) k &= MissInterval - 1;
                 var key = _miss[k];
                 byte[] entry = _missBytes[k];
                 if (entry == null || entry.Length < src.Length)
@@ -735,11 +749,13 @@ namespace S2Arm.Gfx.Widen
                 Span<byte> bytes = entry.AsSpan(0, src.Length);
                 if (key.Size == src.Length && key.Runs == runs && (key.Tick == tick || (whole && key.Shape == _rw.MatrixVersion)) && src.SequenceEqual(bytes))
                 {
+                    misses = 0;
                     if (key.Tick == tick) return;
                     // 只复用整段扫描、未读镜头逆矩阵时的矩阵判定。深度映射与正交签名须相同，
                     // 系数对和射线仍逐项按本次视野角检查；增量区间继续要求整个镜头状态相同。
                     skipMatrix = true; MatrixReuseBytes += src.Length;
                 }
+                else if (misses < MissInterval) misses++;
                 // 以这份快照做判断；发生异常或命中时，不能让覆盖前的标记继续有效。
                 _miss[k] = default;
                 // 复查时只读上面已经核对过的快照，不再从客体内存取第二份数据。

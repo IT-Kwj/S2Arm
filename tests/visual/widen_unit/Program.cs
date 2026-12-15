@@ -397,6 +397,40 @@ static class T
             byte[] read = new byte[data.Length];
             Check("分段筛查：复用未命中仍更新影子", true, f.Shadow.Get(2).ReadKnown(128, read) && data.AsSpan().SequenceEqual(read));
         }
+        // 内容每笔更换时少存快照。整段和增量各自限频；少查表不能漏掉实际的改写，也不能永远关掉复用。
+        foreach (bool whole in new[] { true, false })
+        {
+            var f = new WidenSession(2346, 1080, false, true, false).Frame;
+            var changed = new List<(int Lo, int Hi)>();
+            byte[] data = new byte[256], dst = new byte[256];
+            ulong id = 0;
+            string what = whole ? "整段" : "增量";
+            long Submit(bool all, int value, bool projection = false)
+            {
+                Array.Clear(data);
+                ++id;
+                if (!all)
+                {
+                    f.Shadow.Cover(id, 0, data.Length);
+                    f.Shadow.Write(id, 0, data, changed, out _);
+                }
+                if (projection) B(Proj()).CopyTo(data, 128);
+                else BitConverter.TryWriteBytes(data.AsSpan(128), value);
+                long before = f.ScanBytes;
+                f.OnGuestBound(id, 0, data);
+                return f.ScanBytes - before;
+            }
+            for (int i = 1; i <= 64; i++) Submit(whole, i);
+            Submit(whole, 65);
+            Check(what + "低复用：接下来的相同内容仍直接扫描", true, Submit(whole, 65) > 0);
+            Submit(!whole, 66);
+            Check(what + "低复用：另一种扫描照常命中", 0L, Submit(!whole, 66));
+            Submit(whole, 0, true);
+            Check(what + "低复用：仍识别完整投影", true, f.Emit(id, 0, data, dst) > 0 && BitConverter.ToSingle(dst, 128) == P00 / K);
+            for (int i = 0; i < 64; i++) Submit(whole, 67);
+            Submit(whole, 68);
+            Check(what + "低复用：重新命中后恢复逐笔查询", 0L, Submit(whole, 68));
+        }
         // 变动向量和相对区间相同，邻居不同。用变动段选槽后仍要比较完整的候选字节。
         {
             var f = new WidenSession(2346, 1080, false, true, false).Frame;
