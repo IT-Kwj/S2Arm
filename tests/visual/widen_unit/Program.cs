@@ -1984,8 +1984,11 @@ static class T
             Check("整屏副本：61×540 局部裁拷不算（16:9 应 960 宽、屏幕比应 1173 宽）", false, g.IsScreenCopy(5));
             g.OnTargetCleared(4);
             Check("整屏副本：游戏清掉目标后不再是", false, g.IsScreenCopy(4));
+            g.NoteComposited(3);
+            g.NoteComposited(4);
             g.OnReleaseTexture(3);
             Check("整屏副本：释放后不再是", false, g.IsScreenCopy(3));
+            Check("同帧复用目标编号：新图不能继承旧图的全屏合成标记，旁边的图仍有标记", "False True", $"{g.Composited(3)} {g.Composited(4)}");
             var off = new WidenFrame(new WidenRewriter(16f / 9f)) { GameWide = true };
             Check("16:9 屏幕（宽屏关）：没有整屏画面这回事", false, off.IsScreenAspect(1280, 720));
 

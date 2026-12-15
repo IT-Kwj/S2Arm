@@ -50,6 +50,9 @@ static int32_t g_wd_sh, g_wd_sh_push;   // 没读法表时所有着色器共用�
 static int g_wd_mode;          // 本笔绘制的画法（s2a_widen_draw）
 static int g_wd_uvx; static uint64_t g_wd_uvx_n;   // 本笔按 16:9 几何画（原样 / 界面原尺寸居中 / 16:9 页：采样放宽贴图要读中间区，见 uvx_fill）；换算过的笔数
 static float g_wd_uvext;   // 本笔带纹理半透明叠加层推满（S2A_WIDEN_OUT_UV_EXTEND）：目标画布放宽比 k，没放宽的贴图横向采样以 0.5 为中心放大 k 倍（见 uvx_fill）；0 = 不放
+static void wd_uvext_set(float k) {
+    if (k != g_wd_uvext) { g_wd_uvext = k; g_args_dirty[1] = 1; }
+}
 static void wd_uvx_set(int m) { int on = m == S2A_WIDEN_KEEP || m == S2A_WIDEN_CENTER || m == S2A_WIDEN_PAGE; if (on != g_wd_uvx) { g_wd_uvx = on; g_args_dirty[1] = 1; } }
 static int32_t g_wd_sides[4]; static int g_wd_side_on;   // 本笔起了 16:9 原比例页：两侧条带（s2a_widen_page_sides），draw() 画这笔前清黑
 static int32_t g_wd_rows[4]; static int g_wd_row_on;     // 同上，窄屏加高的目标：上下条带（s2a_widen_page_rows，行），draw() 画这笔前一并清黑（10-28 B06）
@@ -158,6 +161,7 @@ static void wd_flat_want(const tex_t *t) {   // 提交线程、持 g_wd_mu：核
     pthread_mutex_unlock(&g_wd_flat_mu);
     int pkg = [tex_get(t->serial) isKindOfClass:[NvPkg class]];
     pthread_mutex_lock(&g_wd_flat_mu);
+    if (nvn_hm_get(&g_wd_flat, &ser)) { pthread_mutex_unlock(&g_wd_flat_mu); return; }
     //   不随包、但不是渲染目标 / 不被着色器写的贴图（游戏运行时从缓冲区拷进去的静态图：马力欧惊奇标题主视觉与底纹，11-01）照样量，只是没有内容哈希、不进磁盘缓存；
     //   渲染目标 / 着色器写的由下面 ok 排除
     //   虚拟池（稀疏）贴图不算内容哈希：它只能按页表读（hle_nvn.c nvn_sparse_copy），池自己的地址段只有对齐主机页的映射才真挂上，直接读没挂的页 SIGBUS
@@ -175,7 +179,9 @@ static void wd_flat_want(const tex_t *t) {   // 提交线程、持 g_wd_mu：核
     //   这里只排除没有图像标志、也不是 BC 解码却带写用途的（img_wr_note 绑定时升级过 = 真被写过）
     int gw = mt && (mt.usage & MTLTextureUsageShaderWrite) && !bc_gpu_dec(t) && !(t->d.flags & NVN_TEXTURE_FLAGS_IMAGE);
     int ok = mt && mt.textureType == MTLTextureType2D && mt.sampleCount <= 1 && !gw && !wd_rt_seen(t->serial);
-    pthread_mutex_lock(&g_wd_flat_mu); nvn_hm_put(&g_wd_flat, &ser, (void *)(uintptr_t)(ok ? WD_FLAT_PEND : WD_FLAT_NO)); pthread_mutex_unlock(&g_wd_flat_mu);
+    pthread_mutex_lock(&g_wd_flat_mu);
+    if (nvn_hm_get(&g_wd_flat, &ser)) { pthread_mutex_unlock(&g_wd_flat_mu); return; }
+    nvn_hm_put(&g_wd_flat, &ser, (void *)(uintptr_t)(ok ? WD_FLAT_PEND : WD_FLAT_NO)); pthread_mutex_unlock(&g_wd_flat_mu);
     if (!ok) { static int n; if (n++ < 16) MLOG("宽屏·按内容判横向细节：贴图 ser=%llu %ux%u 不量、记有细节（%s；用途 %#lx、类型 %lu、采样数 %lu、当过渲染目标 %d、随包 %d）", (unsigned long long)ser, t->d.width, t->d.height,
         !mt ? "取不到贴图" : g_wd_flat_n >= 16 ? "本帧待量满 16" : gw ? "游戏着色器会写" : wd_rt_seen(ser) ? "当过渲染目标" : "非 2D / 多重采样", mt ? (unsigned long)mt.usage : 0ul, mt ? (unsigned long)mt.textureType : 0ul, mt ? (unsigned long)mt.sampleCount : 0ul, wd_rt_seen(ser), pkg); return; }
     g_wd_flat_q[g_wd_flat_n++] = (wd_flat_job){ser, h, (__bridge id<MTLTexture>)CFBridgingRetain(mt)};
@@ -214,6 +220,11 @@ static void wd_flat_flush(void) {   // 上屏（持 g_wd_mu）：本帧点名的
         const uint32_t *r = ob.contents; FILE *f = NULL;
         pthread_mutex_lock(&g_wd_flat_mu);
         for (int i = 0; i < n; i++) {
+            // 量测排队后可能已被作为可写图像绑定。旧样本既不能推翻 wd_flat_written，也不能拿去填内容缓存。
+            if ((uintptr_t)nvn_hm_get(&g_wd_flat, &jobs[i].ser) != WD_FLAT_PEND) {
+                CFBridgingRelease((__bridge CFTypeRef)jobs[i].tex);
+                continue;
+            }
             const uint32_t *ri = r + 7 * i;
             int flat = !c.error && ri[0] && (double)ri[1] / ri[0] <= WD_FLAT_RATIO, edge = !c.error && ri[2] && (double)ri[3] / ri[2] <= WD_FLAT_RATIO,
                 seam = !c.error && ri[5] && ri[4] / ri[5] <= WD_FLAT_SEAM, rowc = !c.error && ri[0] && ri[6] == 0;   // 全部行里一个行内变化点都没有
@@ -776,6 +787,8 @@ static void wd_draw_(NvProg *pr) {
     g_wd_draws++;
     if (g_wd == S2A_WIDEN_UI) wd_s3d_draw(pr, d0 && (S.ds.dt || S.ds.dw));   // 满屏判据：画进去的内容有没有 3D 场景（按内容来历，见 g_wd_s3d）
     if (!s2a_widen_viewport(in.vp_x, in.vp_w, in.vp_h, 1.0f)) {   // 没画在放宽 / 原生宽区域：核心只会原样，整笔跳过（各槽零拷贝绑游戏内存）
+        // 没进核心的目标不继承前一笔叠加层的纹理外扩、横向钳边或待清条带。
+        g_wd_side_on = g_wd_row_on = 0; wd_uvext_set(0);
         g_wd_mode = S2A_WIDEN_KEEP; wd_uvx_set(g_wd_mode); wd_rscale(1.0f, 0, NULL, NULL, 1.0f, NULL); wd_trace("target not widened", &in, 0, NULL); wd_skip_note(c0, d0, &in);
         // 铺满整张颜色目标 0 的笔：只交采样表登记整屏副本来历（核心 WidenSession.NoteFill），不改画法。11-02 塞尔达直连菜单：模糊缩图链 782×360 → 320×180 的 16:9 一环
         //   在 Ui 模式下不进核心，菜单底图采样 320×180 认不出是整屏副本，按界面层收进中间 16:9、右侧 213 列黑
@@ -816,7 +829,7 @@ static void wd_draw_(NvProg *pr) {
             wd_rscale(fc ? lo.frag_scale_x : 1.0f, sn, six, sv, fc ? s2a_widen_frag_scale_y() : 1.0f, svy);
             g_wd_side_on = g_wd_row_on = 0;
             if (pr->sh[0] && pr->sh[0]->push) memset(g_wd_push, 0, sizeof g_wd_push);
-            if (g_wd_uvext != 0) { g_wd_uvext = 0; g_args_dirty[1] = 1; }
+            wd_uvext_set(0);
             for (int st = 0; st < 5; st++) if (g_wd_had[st]) { for (int r = 0; r < 16; r++) g_wd_gpu[st][r] = 0; g_wd_had[st] = 0; g_args_dirty[st] = 1; }
             wd_trace("light", &in, ntx, tx);
             return;
@@ -842,7 +855,7 @@ static void wd_draw_(NvProg *pr) {
     int64_t gen = s2a_widen_state_gen();
     if (pr->sh[0] && pr->sh[0]->push) memcpy(g_wd_push, out.push, sizeof g_wd_push);
     { float ue = 0; if ((out.flags & S2A_WIDEN_OUT_UV_EXTEND) && c0 && c0->d.width) { if (!c0m_ok) { c0m = tex_mtl(c0); c0m_ok = 1; } id<MTLTexture> ct = c0m; if (ct && rs_cw(ct) > c0->d.width) ue = (float)rs_cw(ct) / (float)c0->d.width; }
-      if (ue != g_wd_uvext) { g_wd_uvext = ue; g_args_dirty[1] = 1; } }
+      wd_uvext_set(ue); }
     if (c0m_ok && c0) { c0_last = c0m; c0_ser = c0->serial; c0_gen = g_ser_gen; }
     if (out.want_flat) for (int i = 0; i < ntx; i++) if (tx[i].id == out.want_flat) { wd_flat_want(&txt[i]); break; }   // 核心点名：这张只因尺寸被判有细节、还没量过   // 顶点外推参数（S2A_WIDEN_PUSH_SLOT，回放层 bind_vbufs 绑；不外推的笔核心给 0）
     int any = 0, skipped = 0;

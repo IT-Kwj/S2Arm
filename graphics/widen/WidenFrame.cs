@@ -333,7 +333,7 @@ namespace S2Arm.Gfx.Widen
         public void OnFixedTexture(uint id) { OnReleaseTexture(id); _fixed.Add(id); }
         readonly HashSet<uint> _fixed = new();
         readonly HashSet<uint> _layered = new();   // 按需放宽过的贴图（LayerWiden），重登记时保留放宽
-        public void OnReleaseTexture(uint id) { _layered.Remove(id); _fixed.Remove(id); _undecided.Remove(id); _cornerW.Remove(id); _undecidedView.Remove(id); _promoted.Remove(id); _tall.Remove(id); _gwRegion.Remove(id); _gwLastMode.Remove(id); _wide.Remove(id); _native.Remove(id); _gwDrawn.Remove(id); _pages.Remove(id); _pageSources.Remove(id); _bands.Remove(id); _screenCopy.Remove(id); _sidesAt.Remove(id); _drawnAt.Remove(id); }
+        public void OnReleaseTexture(uint id) { _layered.Remove(id); _fixed.Remove(id); _undecided.Remove(id); _cornerW.Remove(id); _undecidedView.Remove(id); _promoted.Remove(id); _tall.Remove(id); _gwRegion.Remove(id); _gwLastMode.Remove(id); _wide.Remove(id); _native.Remove(id); _gwDrawn.Remove(id); _pages.Remove(id); _composited.Remove(id); _pageSources.Remove(id); _bands.Remove(id); _screenCopy.Remove(id); _sidesAt.Remove(id); _drawnAt.Remove(id); }
         public bool IsNative(uint id) => _native.ContainsKey(id);
         public bool IsWide(uint id) => _wide.ContainsKey(id);
         public bool TryWide(uint id, out int w0, out int w1)

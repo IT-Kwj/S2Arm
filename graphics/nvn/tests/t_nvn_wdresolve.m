@@ -104,14 +104,18 @@ static id<MTLTexture> tall_copy(void) {   // → the destination's storage after
 static const uint32_t GREEN = 255u << 8 | 255u << 24;
 
 static void fill_split(id<MTLTexture> t, float split, float rows) {   // the test's own pass: rows from y = rows down blue; above them left of x = split red, the rest green
+    // 这里既给 4 样本的解析源填色，也给单样本的拷贝源填色，二者不能共用一条渲染管线。
     static id<MTLRenderPipelineState> ps;
-    if (!ps) {
+    static MTLPixelFormat fmt;
+    static NSUInteger samples;
+    if (!ps || fmt != t.pixelFormat || samples != t.sampleCount) {
         NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nstruct V { float4 p [[position]]; };\n"
             "vertex V vs(uint id [[vertex_id]]) { float2 uv = float2((id << 1) & 2, id & 2); V o; o.p = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); return o; }\n"
             "fragment float4 fs(V in [[stage_in]], constant float2 &sp [[buffer(0)]]) { return in.p.y >= sp.y ? float4(0, 0, 1, 1) : in.p.x < sp.x ? float4(1, 0, 0, 1) : float4(0, 1, 0, 1); }\n" options:nil error:&e];
         REQUIRE(lib);
         MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new]; pd.vertexFunction = [lib newFunctionWithName:@"vs"]; pd.fragmentFunction = [lib newFunctionWithName:@"fs"];
-        pd.colorAttachments[0].pixelFormat = t.pixelFormat; pd.rasterSampleCount = t.sampleCount; ps = [g_dev newRenderPipelineStateWithDescriptor:pd error:&e]; REQUIRE(ps);
+        fmt = t.pixelFormat; samples = t.sampleCount;
+        pd.colorAttachments[0].pixelFormat = fmt; pd.rasterSampleCount = samples; ps = [g_dev newRenderPipelineStateWithDescriptor:pd error:&e]; REQUIRE(ps);
     }
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = t; rp.colorAttachments[0].loadAction = MTLLoadActionDontCare; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -329,6 +333,23 @@ int main(void) {
                    "⑱ 加高屏计算派发扩 Y 组写满存储图像后：首笔子视口交条带标志 %d（期望 0：已调 gpu_wrote 记两侧确定；改前只看横向 nx / width）",
                    (out.flags & S2A_WIDEN_OUT_PAGE_SIDES) != 0);
             S.img[5][0] = 0; nvn_be_reg_tex(2, NULL, NULL); memset(&S, 0, sizeof S);
+        }
+        {   // 原比例目标走早退，不能继续沿用上一张叠加层的外扩采样或清边请求。
+            NvProg *pr = [NvProg new];
+            memset(&S, 0, sizeof S); R.has_rt = 0; S.has_vp = 1; S.vp[0][2] = 320; S.vp[0][3] = 240;
+            g_wd_c0 = g_wd_d0 = ~0ull;
+            g_wd_uvx = 1; g_wd_uvext = 1.25f; g_wd_rs_gpu = 0;
+            g_wd_side_on = g_wd_row_on = 1;
+            memset(g_wd_had, 0, sizeof g_wd_had);
+            g_args_dirty[1] = 0;
+            uint64_t core = g_wd_core;
+            wd_draw(pr);
+            REQUIRE(g_wd_core == core && g_wd_mode == S2A_WIDEN_KEEP);
+            VERIFY(g_wd_uvext == 0 && g_args_dirty[1], "⑳ 原比例目标取消前一笔外扩，片元参数必须重建");
+            VERIFY(!g_wd_side_on && !g_wd_row_on, "⑳ 原比例目标不清前一笔的条带");
+            g_args_dirty[1] = 0;
+            wd_draw(pr);
+            VERIFY(!g_args_dirty[1], "⑳ 连续两笔原比例绘制不重复重建参数");
         }
         nvn_be_drain();
         printf("%s t_nvn_wdresolve：%u 项，%u 项失败（%s）\n", failures ? "✗" : "✓", checks, failures, g_m3 ? "Metal 3" : "Metal 4");
