@@ -25954,6 +25954,7 @@ __attribute__((weak)) uint64_t dm_focus_in_since(void) { return 0; }
     if ((!active || g_stall_t0 || (g_link20_last && since > g_link20_last)) && (g_link20_last || g_link20_n)) {
         MLOG("20 Hz callback sampling reset at %llu ns: active=%d since=%llu stall=%llu, discarded %u intervals", (unsigned long long)arrival, active, (unsigned long long)since, (unsigned long long)g_stall_t0, g_link20_n);
         g_link20_last = 0; g_link20_n = 0;
+        g_link20_reported = 0;   // 重开的这一批凑满再报一次「granted」：失焦 / 卡顿之后 20 Hz 是否重新确认有据可查（原先一局只报一次，开局慢时那一次落在失焦之前，之后无从核对，12-14 门禁焦点格时红时绿）
     }
     if (g_link20_sample && active && !g_stall_t0) {
         if (g_link20_last && arrival > g_link20_last) g_link20_ns[g_link20_n++] = arrival - g_link20_last;

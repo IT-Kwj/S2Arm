@@ -66,7 +66,10 @@ run_case() {
     if [[ "$stall" == 1 ]]; then name="$name-stall"; fi
     if [[ "$split" == 1 ]]; then name="$name-split"; fi
     if [[ "$flap" == 1 ]]; then name="$name-flap"; fi
+    # 负对照（FPS_FOCUS_BREAK_RUN=1）另起名：原先与真格同名，负对照跑完把真格的日志盖掉，门禁取证只剩负对照那份（12-14 a20c6397 焦点格红、原始时间戳丢失）
+    if [[ ${FPS_FOCUS_BREAK_RUN:-0} == 1 ]]; then name="$name-negctl"; fi
     if [[ -n ${FPS_TEST_SLOW_MS:-} ]]; then name="$name-slow${FPS_TEST_SLOW_MS}"; fi
+    if [[ -n ${FPS_TEST_PRESLOW_MS:-} ]]; then name="$name-preslow${FPS_TEST_PRESLOW_MS}"; fi
     # 浮层目标：本测游戏没被抬高，有原生节拍（交换间隔 ≥1、刷新率 >0）时上限不压，目标 = 游戏帧率 hz / 间隔；没有原生节拍时目标 = 上限（11-25 #502）
     local hud_target=$fps
     if [[ "$interval" -gt 0 && "$hz" -gt 0 ]]; then hud_target=$((hz / interval)); fi
@@ -111,13 +114,15 @@ run_case() {
     if [[ "$focus" == 1 && "$status" == 0 ]]; then
         # Independent lifecycle oracle: no batch may bridge the keyless
         # interval; a new 30-interval batch needs at least 30 * 45 ms.
+        # 按事件先后判，不按帧号对墙钟：失焦在第 10 帧投递、一批 30 个间隔按墙钟约 1.5 秒，开局慢（12-14 门禁机满载、上屏线程实时档被系统降了两次）
+        #   那一批会先于失焦凑满——失焦之前凑满的批不判；失焦期间凑满（跨过了失焦段）判坏；恢复之后要有一批新凑满、离恢复 ≥ 30 × 45 ms
         if awk '
             /FOCUS_LOST / { lost=1 }
             /sampling reset/ && lost && /active=0/ { reset=1 }
             /FOCUS_RESTORED / { restored=$3; lost=0 }
             /30 real callback intervals median/ {
-                if (!restored || lost || /unavailable/) bad=1;
-                if (/granted at/) { split($0,a,"granted at "); split(a[2],b," "); if (b[1]-restored >= 1350000000) fresh=1; else bad=1 }
+                if (lost || /unavailable/) bad=1;
+                else if (restored && /granted at/) { split($0,a,"granted at "); split(a[2],b," "); if (b[1]-restored >= 1350000000) fresh=1; else bad=1 }
             }
             /20 Hz unavailable|present pacing mode 4 → 1/ { bad=1 }
             END { exit !(reset && fresh && !bad) }
@@ -131,12 +136,12 @@ run_case() {
         if ! /usr/bin/grep -q 'display link recovered:' "$out/$name.log"; then
             printf 'UNTESTED 正式诊断暂停未触发真实stall/recovered\n' >> "$out/$name.log"; status=2
         elif awk '
-            /DM_TEST_LINK_STALL: pausing/ { paused=1 }
+            /DM_TEST_LINK_STALL: pausing/ { paused=1; inp=1 }
             /sampling reset/ && /stall=[1-9]/ { split($0,a,"reset at "); reset=a[2]+0 }
-            /display link recovered:/ { recovered=1 }
-            /30 real callback intervals median/ {
-                if (!reset || !recovered || /unavailable/) bad=1;
-                if (/granted at/) { split($0,a,"granted at "); split(a[2],b," "); if (b[1]-reset >= 1350000000) fresh=1; else bad=1 }
+            /display link recovered:/ { recovered=1; inp=0 }
+            /30 real callback intervals median/ {   # 同焦点格：暂停之前凑满的批不判，暂停期间凑满判坏，恢复后要一批新的
+                if (inp || /unavailable/) bad=1;
+                else if (reset && recovered && /granted at/) { split($0,a,"granted at "); split(a[2],b," "); if (b[1]-reset >= 1350000000) fresh=1; else bad=1 }
             }
             /20 Hz unavailable|present pacing mode 4 → 1/ { bad=1 }
             END { exit !(paused && reset && recovered && fresh && !bad) }
@@ -159,6 +164,8 @@ run_case() {
         #   行首用「✗」：graphics/gate.sh evidence 摘 ^(✗ |不通 |FAIL) 前 20 行（同 t_present_settings.sh）
         #   先打窗口状态（被测窗口可见 / 被遮挡 / 前台）：真实呈现回调 0 张时用它分「窗口没上屏（环境）」和「上屏路径在负载下饿死（缺陷）」
         { /usr/bin/grep -a -E '^(窗口状态|窗口遮挡)' "$out/$name.log" | head -n 6
+          # 焦点格：判据只看这几类行（见下方真实失焦段的 awk），红时随摘要打出来，日志被复用也能复核时序
+          [[ "$focus" != 1 ]] || /usr/bin/grep -a -E '^FOCUS_(LOST|RESTORED) |sampling reset|real callback intervals median|20 Hz unavailable|present pacing mode 4 → 1' "$out/$name.log" | head -n 12
           /usr/bin/grep -aE '^(FAIL |UNTESTED)|command buffer.*error|GPU Address Fault|Page ?Fault|FATAL|failed assertion|Metal Validation Error' "$out/$name.log" | head -n 6
           tail -n 4 "$out/$name.log"; } 2> /dev/null | cut -c1-200 | sed "s/^/✗ 尾 ${name}｜/" >&2
     fi
@@ -166,7 +173,9 @@ run_case() {
 }
 if [[ ${FPS_FOCUS_ONLY:-0} == 1 ]]; then
     for backend in mtl4 mtl3; do run_case "$backend" 1 nvn 30 3 60 50 1 0 0 0 0 1; done
-    printf 'fps limit focus probes: %d/2 passed, %d untested (logs: %s)\n' "$((cases - bad))" "$incomplete" "$out"
+    # 开局慢：失焦前每帧多 200 ms，20 Hz 那一批先于失焦凑满（按事件先后判，见上方焦点判据）
+    FPS_TEST_PRESLOW_MS=200 run_case mtl4 1 nvn 30 3 60 50 1 0 0 0 0 1
+    printf 'fps limit focus probes: %d/3 passed, %d untested (logs: %s)\n' "$((cases - bad))" "$incomplete" "$out"
     # 【负对照开始】焦点模拟开着时，把生产窗口委托的失 / 得 key 处理换成空实现（处理路径坏掉）：焦点格必须红
     if [[ "$S2A_FRONT_NO_ACTIVATE" == 1 ]]; then
         b0=$bad; FPS_FOCUS_BREAK_RUN=1 run_case mtl4 1 nvn 30 3 60 50 1 0 0 0 0 1 2> /dev/null || true
