@@ -517,6 +517,7 @@ int main(int argc, char **argv) {
     if (argc != 3) return 2;
     const char *shader_dir = argv[1];
     const char *mode = argv[2];
+    setenv("debug.s2a.nvk_gpl_eds", "0", 1);
     if (!strcmp(mode, "--dynrender-on")) {
         g_flag_dynrender = 1; g_flag_no_gpl = 0; g_flag_pass_overlap = -1;
         setenv("debug.s2a.nvk_gpl_dynrender", "1", 1);
