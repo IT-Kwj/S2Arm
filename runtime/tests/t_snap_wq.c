@@ -5,13 +5,13 @@
 //   ① 同一串记录（数据长度 0、1、16383、16384、16385、8 MB − 24、8 MB、8 MB + 5、20 MB + 123）经队列写、末尾 8 字节结束标记：
 //      期望文件 = 每条「地址 8 + 原长 8 + 存长 8 + 数据」按交来的顺序首尾相接再加 8 个零（测试里自己拼，不经被测代码）。直写、经缓存各写一份，都与期望逐字节相同；
 //      写盘线程每段前睡 1 ms（盘慢）时顺序、内容也一样；不起写盘线程（当场写）也一样
-//   ② 不等写盘：50 段各 1 MB、写盘每段睡 20 ms（全部写完至少 1 秒；造 50 段数据本身约 50 ms，这期间写得完 2～3 段）。50 段交完那一刻队列里还等着的 ≥ 30 MB（交的一方没被写盘拖住；留了余量，机器忙时也不误报）；
-//      wait_below(0) 回 0 后等着的 = 0、累计写完 = 50 MB；文件长度 = 50 × (24 + 1 MB) + 8
-//   ③ 上限：64 段各 1 MB、写盘每段睡 2 ms、cap = 8 MB，每交一段前 wait_below(cap)：峰值 ≤ 9 MB（上限 + 一段）且 ≥ 8 MB（确实堆到了上限）；
-//      同样的 64 段不等（不调 wait_below）、写盘每段睡 10 ms：峰值 ≥ 24 MB（上限的 3 倍；对照：上限是 wait_below 管住的。造 1 MB 数据本身约 1 ms，所以写盘睡得比它长得多）
+//   ② 写盘线程在首段写入前等信号。50 段各 1 MB 全交完还在队列中（含在写的段）。放行后 wait_below(0) 回 0，
+//      队列清空，累计写完 50 MB，文件长度 = 50 × (24 + 1 MB) + 8。
+//   ③ 64 段各 1 MB，cap = 8 MB。每次等到不超过上限再交一段，第 9 段交完放行，峰值正好 9 MB。
+//      对照组不等上限，交完全部 64 段再放行，峰值正好 64 MB。
 //   ④ 写失败（直写的描述符换成只读的）：3 段各 9 MB（过一块缓冲就真写盘）→ wait_below(0) 回 -1、之后 put 回 -1、finish 回 -1，不卡住
-//   ⑤ 作废：20 段各 1 MB、写盘每段睡 5 ms，交完马上 cancel → wait_below(0) 回 -1、finish 回 -1；写进去的不到 20 段（文件长度 < 20 × (24 + 1 MB)），用时 < 80 ms（剩的没再写）
-//   ⑥ 存档被放弃（stop 置 1）：同 ⑤ 的交法，交完置 stop → wait_below(0) 回 -1、之后 put 回 -1、finish 回 -1
+//   ⑤ 20 段各 1 MB，确认第一段已取出、尚未写，再 cancel 并放行。等写完、收尾回 -1，只有第一段写进文件。
+//   ⑥ 同 ⑤ 但改为置 stop，继续交一段也应回 -1。
 //   ⑦ 看门狗报进度：3 段各 1 KB，写盘第一段前睡 300 ms、之后不睡。wait_below(0, tick)：头 200 ms 里 tick 0 次（写盘没前进不报），写完后 tick 1～3 次
 //   ⑨ 空段与放弃：只交 1 段数据长 0 的（只有 24 字节记录头）、写盘先睡 100 ms：wait_below(0) 回来时这 24 字节已经交给写文件那一层（收尾后文件长度 24），等了 ≥ 90 ms；
 //      队列空着、stop 已置 1 时 wait_below(cap) 回 -1
@@ -20,7 +20,7 @@
 //      snap_read_done 里先问 s2a_snap_cs_moved 再 s2a_snap_thaw；snap_take_ 里清单前半（模块数那一行）在 dump_mem 之前写、「完整」在之后写，
 //      存档途中完成的阻塞请求那一问在放开过的这次用放开前的结果，存完退出进程的模式不提前放开
 //   负对照（改实现，各自应红；改坏的版本要先能编过才算数，跑的时候套 timeout、跑完删临时目录）：写盘线程从队尾取 → ①；不写记录头 → ①；wait_below 不等 → ③ 上限那条；
-//     put 不看 err → ④ ⑥ 的「之后 put」；丢弃时照写（drop 恒 0）→ ⑤ 文件长度 / 用时、⑥；tick 每次醒都调 → ⑦ 头 200 ms；snap_read_done 先放开再问 → ⑧
+//     put 不看 err → ④ ⑥ 的「之后 put」；丢弃时照写（drop 恒 0）→ ⑤ ⑥ 写入次数和文件长度；tick 每次醒都调 → ⑦ 头 200 ms；snap_read_done 先放开再问 → ⑧
 #include "../src/snap_wq.h"
 #include <signal.h>
 #include <sys/resource.h>
@@ -33,6 +33,42 @@ static void exp_put(const void *p, size_t n) { if (g_en + n > g_ecap) { g_ecap =
 static uint8_t *slurp(const char *p, size_t *n) { FILE *f = fopen(p, "rb"); if (!f) { *n = 0; return NULL; } fseeko(f, 0, SEEK_END); *n = (size_t)ftello(f); rewind(f); uint8_t *b = malloc(*n + 1); if (fread(b, 1, *n, f) != *n) *n = (size_t)-1; fclose(f); return b; }
 static long long fsize(const char *p) { struct stat st; return stat(p, &st) ? -1 : (long long)st.st_size; }
 static int g_delay_us; static void delay_fixed(size_t n) { (void)n; if (g_delay_us) usleep((useconds_t)g_delay_us); }
+// 让写盘线程在第一段已经出队、尚未写入时停住。入队方独立推进，慢机器也能观察相同的积压。
+// 只用已有的 delay 回调。g_attempts 由写盘线程独占，主线程在 finish（join）后读取。
+static pthread_mutex_t gate_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t gate_cv = PTHREAD_COND_INITIALIZER;
+static unsigned g_attempts;
+static int held, arrived;
+static void wait_first(size_t n) {
+    (void)n;
+    if (g_attempts++ != 0) return;
+    pthread_mutex_lock(&gate_mu);
+    arrived = 1;
+    pthread_cond_signal(&gate_cv);
+    while (held) pthread_cond_wait(&gate_cv, &gate_mu);
+    pthread_mutex_unlock(&gate_mu);
+}
+static void hold_writer(snap_wq *q) {
+    g_attempts = arrived = 0;
+    held = 1;
+    q->delay = wait_first;   // 首次 put 之前，写盘线程此时拿不到记录
+}
+static void release_writer(void) {
+    pthread_mutex_lock(&gate_mu);
+    held = 0;
+    pthread_cond_signal(&gate_cv);
+    pthread_mutex_unlock(&gate_mu);
+}
+static int writer_ready(void) {
+    pthread_mutex_lock(&gate_mu);
+    struct timespec limit;
+    clock_gettime(CLOCK_REALTIME, &limit);
+    limit.tv_sec += 5;   // 线程没起来或写盘路径没走到时，报错而不挂住测试
+    while (!arrived && !pthread_cond_timedwait(&gate_cv, &gate_mu, &limit)) {}
+    int ready = arrived;
+    pthread_mutex_unlock(&gate_mu);
+    return ready;
+}
 static _Atomic int g_ticks, g_early; static void tick(void) { atomic_fetch_add(&g_ticks, 1); }
 // 写盘线程上：第一段写之前先睡 200 ms、记下这时报过几次进度，再睡完剩下的（记在写盘线程自己身上，先于「等写完」返回，不靠定时器）
 static int g_first_ms, g_seen; static void delay_first(size_t n) { (void)n; if (!g_seen++) { usleep(200000); atomic_store(&g_early, atomic_load(&g_ticks)); usleep((useconds_t)(g_first_ms - 200) * 1000); } }
@@ -68,20 +104,29 @@ int main(void) {
       CK(run(p, 1, each, ne, 1000, 0, 0) == 0, "① 盘慢时写失败"); same(p, "① 盘慢（每段前睡 1 ms）");
       CK(run(p, 1, each, ne, 0, 1, 0) == 0, "① 不起写盘线程时写失败"); same(p, "① 不起写盘线程（当场写）"); }
     // ②
-    { FILE *f = fopen(p, "wb"); snap_dw w; snap_dw_begin(&w, f, 1); snap_wq q; snap_wq_start(&q, &w, 64 * MB, NULL); g_delay_us = 20000; q.delay = delay_fixed; uint64_t x = 1; int e = 0;
+    { FILE *f = fopen(p, "wb"); snap_dw w; snap_dw_begin(&w, f, 1); snap_wq q; snap_wq_start(&q, &w, 64 * MB, NULL); hold_writer(&q); uint64_t x = 1; int e = 0;
       for (int i = 0; i < 50; i++) e |= snap_wq_put(&q, (uint64_t)i, MB, MB, blob(MB, &x)) != 0;
-      size_t left = snap_wq_queued(&q); int r = snap_wq_wait_below(&q, 0, NULL); size_t left2 = snap_wq_queued(&q); uint64_t done = q.done_bytes;
+      size_t left = snap_wq_queued(&q); release_writer(); int r = snap_wq_wait_below(&q, 0, NULL); size_t left2 = snap_wq_queued(&q); uint64_t done = q.done_bytes;
       int fin = snap_wq_finish(&q); uint64_t z = 0; e |= snap_dw_put(&w, &z, 8) != 0; e |= snap_dw_end(&w) != 0; fclose(f);
-      CK(!e && left >= 30 * MB, "② 交完那一刻还等着的 期望 ≥ 30 MB → 实 %zu MB", left >> 20);
+      CK(!e && left == 50 * MB, "② 交完那一刻还等着的 期望 50 MB → 实 %zu MB", left >> 20);
       CK(r == 0 && fin == 0 && left2 == 0 && done == 50 * MB, "② 等写完 期望 回 0 / 0、等着 0、写完 50 MB → 实 %d / %d、%zu、%llu MB", r, fin, left2, (unsigned long long)(done >> 20));
       CK(fsize(p) == (long long)(50 * (24 + MB) + 8), "② 文件长度 期望 %zu → 实 %lld", 50 * (24 + MB) + 8, fsize(p)); }
     // ③
     for (int wait = 1; wait >= 0; wait--) {
-      FILE *f = fopen(p, "wb"); snap_dw w; snap_dw_begin(&w, f, 1); snap_wq q; snap_wq_start(&q, &w, 8 * MB, NULL); g_delay_us = wait ? 2000 : 10000; q.delay = delay_fixed; uint64_t x = 2; int e = 0;
-      for (int i = 0; i < 64; i++) { if (wait) e |= snap_wq_wait_below(&q, q.cap, NULL) != 0; e |= snap_wq_put(&q, (uint64_t)i, MB, MB, blob(MB, &x)) != 0; }
+      FILE *f = fopen(p, "wb"); snap_dw w; snap_dw_begin(&w, f, 1); snap_wq q; snap_wq_start(&q, &w, 8 * MB, NULL); hold_writer(&q); uint64_t x = 2; int e = 0;
+      int over = 0;
+      for (int i = 0; i < 64; i++) {
+          if (wait) {
+              e |= snap_wq_wait_below(&q, q.cap, NULL) != 0;
+              over += snap_wq_queued(&q) > q.cap;
+          }
+          e |= snap_wq_put(&q, (uint64_t)i, MB, MB, blob(MB, &x)) != 0;
+          if (i + 1 == (wait ? 9 : 64)) release_writer();
+      }
       e |= snap_wq_wait_below(&q, 0, NULL) != 0; size_t peak = q.peak; e |= snap_wq_finish(&q) != 0; e |= snap_dw_end(&w) != 0; fclose(f);
-      if (wait) CK(!e && peak <= 9 * MB && peak >= 8 * MB, "③ 每段前等到上限以下：峰值 期望 8～9 MB → 实 %.1f MB", peak / 1048576.0);
-      else CK(!e && peak >= 24 * MB, "③ 对照（不等）：峰值 期望 ≥ 24 MB → 实 %.1f MB", peak / 1048576.0); }
+      if (wait) CK(!over, "③ 等待返回后仍超过上限 %d 次", over);
+      size_t want = (wait ? 9 : 64) * MB;
+      CK(!e && peak == want, "③ %s峰值 期望 %zu MB → 实 %zu MB", wait ? "限流" : "不等", want / MB, peak / MB); }
     // ④
     { FILE *f = fopen(p, "wb"); snap_dw w; snap_dw_begin(&w, f, 1); int good = w.fd, ro = open(p, O_RDONLY); w.fd = ro;
       snap_wq q; snap_wq_start(&q, &w, 64 * MB, NULL); uint64_t x = 3; int r1 = 0;
@@ -89,18 +134,24 @@ int main(void) {
       int r2 = snap_wq_wait_below(&q, 0, NULL), r3 = snap_wq_put(&q, 9, MB, MB, blob(MB, &x)), r4 = snap_wq_finish(&q);
       w.fd = good; snap_dw_end(&w); fclose(f); close(ro);
       CK(r2 == -1 && r3 == -1 && r4 == -1, "④ 写失败后 等写完 / 再交 / 收尾 期望 -1 / -1 / -1 → 实 %d / %d / %d（头三段交时回 %d）", r2, r3, r4, r1); }
-    // ⑤
-    { FILE *f = fopen(p, "wb"); snap_dw w; snap_dw_begin(&w, f, 1); snap_wq q; snap_wq_start(&q, &w, 64 * MB, NULL); g_delay_us = 5000; q.delay = delay_fixed; uint64_t x = 4;
-      for (int i = 0; i < 20; i++) snap_wq_put(&q, (uint64_t)i, MB, MB, blob(MB, &x));
-      double t0 = now_s(); snap_wq_cancel(&q); int r1 = snap_wq_wait_below(&q, 0, NULL), r2 = snap_wq_finish(&q); double dt = now_s() - t0; snap_dw_end(&w); fclose(f);
-      CK(r1 == -1 && r2 == -1, "⑤ 作废后 等写完 / 收尾 期望 -1 / -1 → 实 %d / %d", r1, r2);
-      CK(fsize(p) < (long long)(20 * (24 + MB)) && dt < 0.08, "⑤ 作废后不再写：文件长度 期望 < %zu、用时 期望 < 80 ms → 实 %lld、%.0f ms", 20 * (24 + MB), fsize(p), dt * 1e3); }
-    // ⑥
-    { FILE *f = fopen(p, "wb"); snap_dw w; snap_dw_begin(&w, f, 1); _Atomic int stop = 0; snap_wq q; snap_wq_start(&q, &w, 64 * MB, &stop); g_delay_us = 5000; q.delay = delay_fixed; uint64_t x = 5;
-      for (int i = 0; i < 20; i++) snap_wq_put(&q, (uint64_t)i, MB, MB, blob(MB, &x));
-      atomic_store(&stop, 1); int r1 = snap_wq_wait_below(&q, 0, NULL), r2 = snap_wq_put(&q, 99, MB, MB, blob(MB, &x)), r3 = snap_wq_finish(&q); snap_dw_end(&w); fclose(f);
-      CK(r1 == -1 && r2 == -1 && r3 == -1, "⑥ 存档被放弃后 等写完 / 再交 / 收尾 期望 -1 / -1 / -1 → 实 %d / %d / %d", r1, r2, r3);
-      CK(fsize(p) < (long long)(20 * (24 + MB)), "⑥ 放弃后不再写：文件长度 期望 < %zu → 实 %lld", 20 * (24 + MB), fsize(p)); }
+    // ⑤ ⑥
+    for (int abandon = 0; abandon <= 1; abandon++) {
+      FILE *f = fopen(p, "wb"); snap_dw w; snap_dw_begin(&w, f, 1); _Atomic int stop = 0;
+      snap_wq q; snap_wq_start(&q, &w, 64 * MB, abandon ? &stop : NULL); hold_writer(&q);
+      const char *what = abandon ? "⑥ 放弃" : "⑤ 作废";
+      uint64_t x = 4 + abandon; int e = 0;
+      for (int i = 0; i < 20; i++) e |= snap_wq_put(&q, (uint64_t)i, MB, MB, blob(MB, &x)) != 0;
+      int ready = writer_ready();
+      CK(!e && ready, "%s：20 段已交，第一段到达写入点，入队错误 %d、到达 %d", what, e, ready);
+      if (abandon) atomic_store(&stop, 1); else snap_wq_cancel(&q);
+      release_writer();
+      int r1 = snap_wq_wait_below(&q, 0, NULL);
+      int r2 = snap_wq_put(&q, 99, MB, MB, blob(MB, &x));
+      int r3 = snap_wq_finish(&q);
+      int end = snap_dw_end(&w); fclose(f);
+      CK(r1 == -1 && r2 == -1 && r3 == -1, "%s：等写完 / 再交 / 收尾 期望 -1 / -1 / -1 → 实 %d / %d / %d", what, r1, r2, r3);
+      CK(g_attempts == 1 && !end && fsize(p) == (long long)(24 + MB),
+         "%s：期望只写已取出的 1 段共 %zu 字节 → 实 %u 段、%lld 字节", what, 24 + MB, g_attempts, fsize(p)); }
     // ⑦
     { FILE *f = fopen(p, "wb"); snap_dw w; snap_dw_begin(&w, f, 1); snap_wq q; snap_wq_start(&q, &w, 64 * MB, NULL); g_first_ms = 300; g_seen = 0; q.delay = delay_first; uint64_t x = 6;
       atomic_store(&g_ticks, 0); atomic_store(&g_early, -1); for (int i = 0; i < 3; i++) snap_wq_put(&q, (uint64_t)i, 1024, 1024, blob(1024, &x));
