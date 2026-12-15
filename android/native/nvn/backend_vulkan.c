@@ -2391,6 +2391,7 @@ static void tex_release_memory(VkDevice d, struct nvn_gpu_tex_s *t, int allow_po
     t->mem_offset = 0;
 }
 
+#include "backend_vulkan_pre.inc"         // 跨局预建共用层：贴图 / RT、大池镜像、渲染通道三类都登记在这里
 #include "backend_vulkan_teximg_pre.inc"
 
 // 调用方持 g_mu。贴图 / 视图没有 retired 回调，最后一次引用结束即可销毁。
@@ -4331,11 +4332,10 @@ static int bcdec_stop_until(uint64_t deadline) {
 }
 
 #include "backend_vulkan_fp16_probe.inc"
-#include "backend_vulkan_pre.inc"
 #include "backend_vulkan_buf_pre.inc"
 
 static void rpp_open(const char *cache_dir);
-static int rpp_stop_until(uint64_t deadline);
+static void rpp_close(void);
 
 // ---------------------------------------------------------------- 打开 / 关闭 / 能力
 
@@ -4703,18 +4703,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
         pthread_mutex_unlock(&g_mu);
         return fail(err, NVN_GPU_E_TIMEOUT, "close 时限内 BC 解码管线仍在编译（保留资源，可再调一次）");
     }
-    if (!rpp_stop_until(deadline)) {
-        pthread_mutex_lock(&g_mu);
-        g.close_active = 0;
-        pthread_mutex_unlock(&g_mu);
-        return fail(err, NVN_GPU_E_TIMEOUT, "close 时限内 RenderPass 预暖线程仍在收尾（保留资源，可再调一次）");
-    }
-    if (!tip_stop_until(deadline)) {
-        pthread_mutex_lock(&g_mu);
-        g.close_active = 0;
-        pthread_mutex_unlock(&g_mu);
-        return fail(err, NVN_GPU_E_TIMEOUT, "close 时限内空白贴图预建线程仍在收尾（保留资源，可再调一次）");
-    }
+    rpp_close();   // 渲染通道 / 空白贴图预建都挂在共用层，上面 pre_stop_until 已等它们的工作线程退出、清单已落盘
 
     if (g.pending_probe.fence) {
         const uint64_t now = now_ns();
