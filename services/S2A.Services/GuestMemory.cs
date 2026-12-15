@@ -46,8 +46,23 @@ namespace S2A.Services
         // Mac 没挂 GpuModifiedHook、或子页没标过时零代价直读，行为逐字节不变
         private static long _readFlush;
 
+        // 直连图形层（#2560）：GPU 画进去、还没落回的贴图窗口设着读陷阱。服务取视图前先让它落完——视图可能直接交给系统调用（写存档 / 发包），
+        // 内核读到不可访问的页只回 EFAULT、不进缺页。没挂（安卓、单测）或没有这种窗口时只多一次判断
+        public static delegate*<ulong, ulong, void> ReadPrepHook;
+
+        // 任何要把游戏内存视图交出去的地方都先过这里（读、写、带不带跟踪都一样）：等落回做完才返回。新加取视图的入口也要调
+        internal static void ReadPrep(ulong va, ulong size)
+        {
+            if (ReadPrepHook != null && size != 0)
+            {
+                ReadPrepHook(va, size);
+            }
+        }
+
         private void ReadFlushIfGpuModified(ulong va, ulong size)
         {
+            ReadPrep(va, size);
+
             if (GpuModifiedHook == null || size == 0 || !GpuModifiedHook(va, size))
             {
                 return;
@@ -147,6 +162,8 @@ namespace S2A.Services
 
         private static void BeforeWrite(ulong va, ulong size)
         {
+            ReadPrep(va, size);   // 写也一样：视图可能直接交给系统调用（读文件进游戏内存），只写一部分时其余还要是 GPU 的内容
+
             if (WriteHook != null)
             {
                 WriteHook(va, size);
@@ -425,6 +442,7 @@ namespace S2A.Services
         // 两域区域按同一地址范围建（非单字节跟踪），覆盖的句柄相同
         private void SignalManagedWrite(ulong va, ulong size)
         {
+            ReadPrep(va, size);   // 只写一部分时其余还要是 GPU 的内容
             Tracking.VirtualMemoryEvent(va, size, true, precise: false, exemptId: null, guest: true);
         }
 
@@ -771,6 +789,12 @@ namespace S2A.Services
             {
                 t_preciseVa = va;
                 t_preciseLen = (int)size;
+            }
+
+            // 带跟踪的取视图（截图服务、读文件进游戏内存）也可能直接交给系统调用：一样先等落回做完。GPU 自己写（precise）不等
+            if (!precise)
+            {
+                ReadPrep(va, size);
             }
 
             Tracking.VirtualMemoryEvent(va, size, write, precise, exemptId);

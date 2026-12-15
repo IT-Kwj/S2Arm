@@ -1161,7 +1161,14 @@ static int claim_page(leaf_t *l, uintptr_t pn) {
         if (atomic_compare_exchange_weak(&l->state[LI(pn)], &st, PG_BUSY)) return st;
     }
 }
+static _Atomic(void (*)(const void *, size_t)) g_prot_drop, g_land_prep;
+__attribute__((visibility("default"), used)) void s2a_guest_land_hooks_register(void (*prep)(const void *, size_t), void (*drop)(const void *, size_t)) {
+    atomic_store_explicit(&g_land_prep, prep, memory_order_release); atomic_store_explicit(&g_prot_drop, drop, memory_order_release); }
+__attribute__((visibility("default"), used)) void s2a_guest_read_prep(uint64_t a, uint64_t n) {
+    void (*f)(const void *, size_t) = atomic_load_explicit(&g_land_prep, memory_order_acquire); if (f && n) f((const void *)(uintptr_t)a, (size_t)n); }
+static void prot_drop(uint64_t a, uint64_t n) { void (*f)(const void *, size_t) = atomic_load_explicit(&g_prot_drop, memory_order_acquire); if (f && n) f((const void *)(uintptr_t)a, (size_t)n); }
 void s2a_track_prot_changed(uint64_t addr, uint64_t size) {
+    prot_drop(addr, size);
     if (!g_pg || !size) return;
     pthread_mutex_lock(&g_mu);
     for (uintptr_t pn = (uintptr_t)(addr >> g_shift), q = (uintptr_t)((addr + size - 1) >> g_shift); pn <= q; pn++) {
@@ -1178,6 +1185,7 @@ int s2a_track_set_guest_protection(uint64_t addr, uint64_t size, int prot) {
     if (!size) return 0;
     // 苹果也走这条（10-28 审计 #806 第 1 条：原先苹果先 mprotect 再 prot_changed，两步之间的写缺页看到旧 lastp 会被自愈改回可写）
     if (addr + size < addr) return EINVAL;
+    prot_drop(addr, size);
     int saved_errno = errno;
     pthread_mutex_lock(&g_mu); init_once();
     if (addr + size > UINTPTR_MAX - (g_pg - 1)) { pthread_mutex_unlock(&g_mu); errno = saved_errno; return EINVAL; }
