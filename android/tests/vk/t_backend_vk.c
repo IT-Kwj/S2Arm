@@ -10574,7 +10574,9 @@ static void cache_partial_midrun_skip(const char *sdir) {
     CHECK(c89_open(root, 1, 0, 0), "partial skip: backend open");
     struct c89_st base = c89_stats();
     c88_make_pipes(sdir);
-    struct c89_st saved = c89_wait_done(&base, 1, 4000);
+    // 64 MiB 部分快照的局中写盘：只等它完成，上限放到 120 秒（c89_wait_done 到了就返回）。原先 4 秒等于把磁盘速度当判据：
+    //   12-12 GitHub run 49012092958 那台跑机同样 64 MiB 写盘用了 7887.5 毫秒，用例判成「局中保存没触发」
+    struct c89_st saved = c89_wait_done(&base, 1, 120000);
     CHECK(saved.ok >= base.ok + 1, "partial skip: first midrun partial save (ok +%llu)", (unsigned long long)(saved.ok - base.ok));
     c89_sleep_ms(50);
     atomic_store(&g_plc_size_queries, 0);
@@ -10613,7 +10615,9 @@ static void cache_bounded_test(const char *sdir) {
         g_cache_final_complete = g_cache_final_partial = 0;
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
-        nvn_gpu_vk_pipe_cache_flush((uint64_t)ts.tv_sec * UINT64_C(1000000000) + ts.tv_nsec + UINT64_C(8000000000));
+        // 最终落盘的时限只是等写完的上限（写完即返回），这里测的是部分快照 / 标记的语义，不测写盘速度：给 120 秒。
+        //   原先 8 秒：12-12 GitHub run 49012092958 上 64 MiB 写盘 7887.5 毫秒、等候到期 8000.8 毫秒，arm 0 读到 0 字节判红
+        nvn_gpu_vk_pipe_cache_flush((uint64_t)ts.tv_sec * UINT64_C(1000000000) + ts.tv_nsec + UINT64_C(120000000000));
         const struct c89_dir after = c89_scan(root);
         CHECK(g_cache_final_complete == 0, "bounded cache: partial cannot claim a completed generation (arm %u)", arm);
         if (arm < 2) {
