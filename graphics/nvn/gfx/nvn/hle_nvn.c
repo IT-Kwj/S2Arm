@@ -2167,6 +2167,14 @@ static sblk *g_sh_free[SH_NCLS];
 typedef struct { uint8_t *mem; uint32_t cls, carved; } schunk;
 static schunk *g_sh_chunk; static int g_sh_nchunk, g_sh_cchunk, g_sh_carving[SH_NCLS];   // g_sh_carving: index + 1 of the chunk a class carves from
 static snode *g_sh_bkt[SH_NBKT];
+// One bit per 64-byte block of a 4 KiB device page. Colliding pages share a union. Only
+// g_sh_mu holders modify the masks. A reader may skip the lock only on a definite miss.
+static _Atomic uint64_t g_sh_blocks[SH_NBKT];
+static inline uint64_t sh_blocks(uintptr_t page, uintptr_t lo, uintptr_t hi) {
+    unsigned first = (lo >> SH_PAGE_SHIFT) == page ? (lo >> (SH_PAGE_SHIFT - 6)) & 63u : 0;
+    unsigned last = ((hi - 1) >> SH_PAGE_SHIFT) == page ? ((hi - 1) >> (SH_PAGE_SHIFT - 6)) & 63u : 63;
+    return (UINT64_MAX << first) & (UINT64_MAX >> (63 - last));
+}
 static srec g_sh_all = { .prev = &g_sh_all, .next = &g_sh_all };
 // 句柄登记（#768338 安全阀，g_sh_mu 下读写）：结束了的录制的句柄 → 1 活着 / 2 已被覆盖、还在隔离区（宿主块完好）；隔离期满块被复用时删掉。
 //   内容共用的常驻副本（sh_intern）一直是 1。回放的 CALL 按它核目标（nvn_cmd_call_target）
@@ -2407,8 +2415,11 @@ static void sh_index(srec *r) {   // g_sh_mu held
     r->nnodes = n; n = 0;
     for (uint32_t i = 0; i < r->niv; i++)
         for (uintptr_t pg = r->iv[i].lo >> SH_PAGE_SHIFT; pg <= (r->iv[i].hi - 1) >> SH_PAGE_SHIFT; pg++) {
-            snode *d = &r->nodes[n++], **h = &g_sh_bkt[sh_hash(pg)];
+            uint32_t bucket = sh_hash(pg);
+            snode *d = &r->nodes[n++], **h = &g_sh_bkt[bucket];
             *d = (snode){*h, h, r, r->iv[i].lo, r->iv[i].hi, pg}; if (*h) (*h)->pprev = &d->next;
+            uint64_t bits = atomic_load_explicit(&g_sh_blocks[bucket], memory_order_relaxed);
+            atomic_store_explicit(&g_sh_blocks[bucket], bits | sh_blocks(pg, d->lo, d->hi), memory_order_release);
             __atomic_store_n(h, d, __ATOMIC_RELEASE);
         }
 }
@@ -2444,19 +2455,34 @@ static void sh_kill_range(uintptr_t lo, uintptr_t hi) {
     if (hi <= lo) return;
     uintptr_t p0 = lo >> SH_PAGE_SHIFT, p1 = (hi - 1) >> SH_PAGE_SHIFT; int all = p1 - p0 >= SH_NBKT;
     for (uintptr_t i = all ? 0 : p0; all ? i < SH_NBKT : i <= p1; i++) {
-        snode **h = &g_sh_bkt[all ? (uint32_t)i : sh_hash(i)];
+        uint32_t bucket = all ? (uint32_t)i : sh_hash(i);
+        snode **h = &g_sh_bkt[bucket];
+        uint64_t keep = 0;
         for (snode *d = *h; d; ) {
-            if ((all || d->page == i) && d->lo < hi && d->hi > lo) { sh_kill(d->r); d = *h; continue; }   // the kill unlinks all its nodes: walk the bucket again
+            if ((all || d->page == i) && d->lo < hi && d->hi > lo) {
+                sh_kill(d->r); d = *h; keep = 0; continue;   // removing the recording unlinks all its nodes
+            }
+            keep |= sh_blocks(d->page, d->lo, d->hi);
             d = d->next;
         }
+        // Rebuild only the bucket we just walked. Other pages of a killed recording can leave
+        // extra bits until their next locked walk, never a false negative.
+        if (keep != atomic_load_explicit(&g_sh_blocks[bucket], memory_order_relaxed))
+            atomic_store_explicit(&g_sh_blocks[bucket], keep, memory_order_release);
     }
 }
-// The device cursor is about to cover [lo, hi) of the game's memory: recordings there are being overwritten. Lock-free look at the buckets first: most writes land on
-// pages no live recording touches (a game re-records memory only after the recording there is dead to it, so no other thread indexes these pages meanwhile)
+static inline int sh_overlaps_page(uintptr_t lo, uintptr_t hi) {
+    if (hi <= lo) return 0;
+    uintptr_t p0 = lo >> SH_PAGE_SHIFT, p1 = (hi - 1) >> SH_PAGE_SHIFT;
+    if (p1 - p0 >= SH_NBKT) return 1;
+    for (uintptr_t p = p0; p <= p1; p++) {
+        uint64_t bits = atomic_load_explicit(&g_sh_blocks[sh_hash(p)], memory_order_acquire);
+        if (bits && (bits & sh_blocks(p, lo, hi))) return 1;
+    }
+    return 0;
+}
 static void sh_overwrite(uintptr_t lo, uintptr_t hi) {
-    uintptr_t p0 = lo >> SH_PAGE_SHIFT, p1 = (hi - 1) >> SH_PAGE_SHIFT; int any = p1 - p0 >= SH_NBKT;
-    for (uintptr_t p = p0; !any && p <= p1; p++) any = __atomic_load_n(&g_sh_bkt[sh_hash(p)], __ATOMIC_ACQUIRE) != NULL;
-    if (!any) return;
+    if (!sh_overlaps_page(lo, hi)) return;
     pthread_mutex_lock(&g_sh_mu); sh_kill_range(lo, hi); pthread_mutex_unlock(&g_sh_mu);
 }
 // 解析 CALL 目标（回放与前瞻扫描共用）：0 = 照 h 执行（活录制，或不在命令记录区：单测手拼的列表等不判）；2 = h 已死，同一设备地址上有新录制 *to（跳到它，同真机）；
@@ -2511,11 +2537,25 @@ static void sh_shutdown(void) {   // session end: every recording and chunk goes
     free(g_sh_chunk); g_sh_chunk = NULL; g_sh_nchunk = g_sh_cchunk = 0;
     free(g_shh.slots); nvn_hm_init(&g_shh, 8);
     free(g_shd.slots); nvn_hm_init(&g_shd, 8); free(g_shl.slots); nvn_hm_init(&g_shl, 8);
+    memset(g_sh_blocks, 0, sizeof g_sh_blocks);
     memset(g_sh_carving, 0, sizeof g_sh_carving); memset(g_sh_free, 0, sizeof g_sh_free); memset(g_sh_bkt, 0, sizeof g_sh_bkt);
     g_sh_all.next = g_sh_all.prev = &g_sh_all; g_sh_qhead = g_sh_qtail = NULL; g_sh_qbytes = g_sh_nlive = g_sh_live_bytes = g_sh_unanchored = 0; free(g_sh_it); g_sh_it = NULL; g_sh_itcap = g_sh_itn = 0; g_sh_shared_n = 0;
     pthread_mutex_unlock(&g_sh_mu);
 }
 #ifdef S2A_SHL_CACHE_TEST
+// Synthetic device spans, no command storage. Exercise the real index, overwrite and quarantine paths.
+void s2a_hle_test_index_span(uintptr_t lo, uintptr_t hi) {
+    srec *r = calloc(1, sizeof *r);
+    if (!r) abort();
+    r->iv = r->ivs; r->niv = 1; r->iv[0] = (siv){lo, hi};
+    pthread_mutex_lock(&g_sh_mu);
+    r->next = g_sh_all.next; r->prev = &g_sh_all;
+    r->next->prev = g_sh_all.next = r;
+    g_sh_nlive++; sh_index(r);
+    pthread_mutex_unlock(&g_sh_mu);
+}
+int s2a_hle_test_span_probe(uintptr_t lo, uintptr_t hi) { return sh_overlaps_page(lo, hi); }
+void s2a_hle_test_span_write(uintptr_t lo, uintptr_t hi) { sh_overwrite(lo, hi); }
 unsigned s2a_hle_test_shl_index(uint64_t dev) { return shl_cache_index(dev); }
 unsigned s2a_hle_test_shl_matches(uint64_t dev) {
     const struct shl_cache_set *set = &g_shl_cache[shl_cache_index(dev)];
