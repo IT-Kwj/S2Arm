@@ -386,6 +386,15 @@ s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror \
     -I "$android_dir/tests/vkhost" -I "$repo_dir/graphics/nvn/third_party/vulkan-headers/include" \
     "$android_dir/tests/nvn_vk_format_test.c" "$android_dir/native/nvn/nvn_vk_format.c" -o "$out/nvn-vk-format-test"
 s2a_gate_step "$out/nvn-vk-format-test"
+# GPL 4 段局部缓存统计与回收：lookup / hit / miss / build_ns / evict / temp_fallback 与收工摘要/归零。
+s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror \
+    -I "$android_dir/native/nvn" -I "$repo_dir/graphics/nvn/gfx/nvn" \
+    -I "$repo_dir/graphics/nvn/gfx/nvn/include" \
+    -I "$repo_dir/graphics/nvn/replay" \
+    -I "$repo_dir/graphics/nvn/third_party/vulkan-headers/include" \
+    -I "$repo_dir/runtime/src" \
+    "$android_dir/tests/vk_gpl_stats_test.c" "$repo_dir/runtime/src/s2a_sha256.c" -lpthread -o "$out/vk-gpl-stats-test"
+s2a_gate_step "$out/vk-gpl-stats-test"
 # 时间戳待写队列的纯记账（不依赖 Vulkan）：帧序号 FIFO 退休 / 跨帧槽位环 / validBits 回绕。
 s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -I "$android_dir/native/nvn" \
     "$android_dir/tests/ts_queue_test.c" -o "$out/ts-queue-test"
