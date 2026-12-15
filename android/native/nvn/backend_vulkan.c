@@ -4283,7 +4283,7 @@ static void bcdec_prewarm_open(void) {
     if (!g.dev->bc_decode_mask || !nvn_plat_flag("nvk_bcdec_prewarm", 1)) return;
     pthread_mutex_lock(&g_bc_mu);
     g.bc_state = BCDEC_RUNNING;
-    if (pthread_create(&g.bc_worker, NULL, bcdec_prewarm_main, NULL) == 0)
+    if (nvk_driver_thread_create(&g.bc_worker, bcdec_prewarm_main, NULL, 0) == 0)   // 预建 BC 解码计算管线：会进驱动编译器
         g.bc_worker_started = 1;
     else
         g.bc_state = BCDEC_IDLE;   // 起线程失败仍可按首次使用构建
