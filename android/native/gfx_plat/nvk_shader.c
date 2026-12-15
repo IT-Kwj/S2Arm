@@ -236,6 +236,14 @@ static int alias_on(void) { static int v = -1; if (v < 0) v = nvn_plat_flag("nvk
 // debug.s2a.nvk_fact_wide=1 / 0 在调试包里强制开 / 关（出包版恒走缺省）；关 = 原来的两道闸。g_n_fact：事实复用命中的新身份数（「程序累计」读数）。
 #define NVK_FACT_WIDE_DEFAULT 1
 static _Atomic uint64_t g_n_fact;
+// 事实复用登记出包预编库程序（nvk_shader_fact_cache.h fact_cache_mask_lib）：缺省开；nvk_fact_lib=0 退回「每个身份各一份程序条目」。
+//   库件克隆（lp_prepared）共用着色器句柄与管线，但每个新身份仍各建一个程序条目：室外一局同一组库件裂成约 3 万个身份
+static int fact_lib_on(void) {
+    static _Atomic int on = -1;   // 只有提交线程问，原子只为与其它开关写法一致
+    int v = atomic_load_explicit(&on, memory_order_relaxed);
+    if (v < 0) { v = nvn_plat_flag("nvk_fact_lib", 1) != 0; atomic_store_explicit(&on, v, memory_order_relaxed); }
+    return v;
+}
 static int fact_wide(void) { static int v = -1; if (v < 0) v = nvn_plat_flag("nvk_fact_wide", NVK_FACT_WIDE_DEFAULT) ? 1 : 0; return v; }
 // g_progs 与「同身份在途」表共用一把锁：nvn_hm 不是线程安全的，而预热带（[后台]）与提交线程都会查找/发布。
 // 锁只覆盖表结构与 entry 标志；parse、建后端着色器、编译都在锁外（否则预热带持锁建对象会挡住回放线程）。
@@ -1185,6 +1193,7 @@ static void fill_facts(const struct rp_shader_req *q, const struct s2a_direct_co
 }
 
 #include "nvk_shader_fact_cache.h"
+#include "nvk_spv_override.h"
 // 预热带发布的程序进事实复用表（12-12）：变体表只有提交线程读写，预热线程把「基键 + 变体键 + 掩码 / 探查」算好放进这条待登记链，
 //   提交线程在查表前（rp 解析 1b）倒进表里。没有这一步，上一局的程序这一局按新身份（只差没读过的贴图事实）来查时永远查不到，
 //   每局都现编、现建管线（真机：同路线每局约 120 个程序换新身份，两局新记身份交集 0）。epoch：会话换代后旧链作废（条目已随 reset 释放）。
@@ -1594,6 +1603,23 @@ fail:
     return NULL;
 }
 
+// 调试开关 nvk_spv_override=1（缺省关）：缓存目录 spv-override/<程序键>_<阶段号>.spv 在就替换这一阶段（nvk_spv_override.h）。
+//   替换后按现编装载（precompiled=0）；后端着色器内容键含字节摘要，替换版与原版不会互认。只在调试时用，读到的字节常驻到局终。
+static void spv_override(const uint8_t key[8], int st, nvn_gpu_shader_src *src) {
+    static _Atomic int on = -1;   // 提交线程与预热线程都会问
+    int v = atomic_load_explicit(&on, memory_order_relaxed);
+    if (v < 0) { v = nvn_plat_flag("nvk_spv_override", 0) != 0; atomic_store_explicit(&on, v, memory_order_relaxed); }
+    if (!v) return;
+    const char *dir = nvn_plat_dir(NVN_PLAT_DIR_CACHE);
+    char path[400];
+    if (!dir || nvk_spv_override_path(dir, key, st, path, sizeof path)) return;
+    size_t bytes = 0; int status = 0;
+    uint32_t *b = nvk_spv_override_read(path, &bytes, &status);
+    if (!status) return;
+    if (b) { src->blob = b; src->bytes = bytes; src->precompiled = 0; }
+    char m[sizeof path + 96]; snprintf(m, sizeof m, "着色器替换：%s（%zu 字节）%s", path, bytes, b ? "已用" : "不是 SPIR-V 模块，照旧用原版");
+    nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", m);
+}
 // lib = 这份结果字节来自出包预编库（shader_src.precompiled=1）：装载闸对表外声明按拒收，
 //   调用方照旧 mark_bad 退回现编。离线库 / 跨局缓存 / 现编结果传 0。
 uint32_t nvn_vk_max_vertex_output_components(void) __attribute__((weak));
@@ -1828,6 +1854,7 @@ static struct entry *build_graphics(const uint8_t *bytes, size_t len,
         src.blob = fp.stage[st].spirv; src.bytes = fp.stage[st].spirv_bytes; src.entry = "main"; src.layout = &L;
         src.precompiled = (uint8_t)lib;
         if (views[st].key) memcpy(src.key, views[st].key, 8);
+        if (views[st].key) spv_override(views[st].key, st, &src);
         nvn_gpu_err err = {0};
         if (lib) lp_diag_add(route == LP_BUILD_FG ? LP_FG_LOAD : LP_WARM_LOAD);
         nvn_gpu_rc lr = nvn_gpu_shader_load(&src, &e->prog.sh[st], &err);
@@ -2764,6 +2791,9 @@ static uint64_t lp_ssbo_text(char *b, size_t bn) {
     return n;
 }
 // 程序累计一行：出包预编 / 离线库 / 跨局缓存 / 现场编 合计第 1 个和每 50 个打一次（每发布一份新程序合计正好加 1）
+// 「程序累计」一行的缓冲：各段都在、计数取到十几位时约 800 字节。原先 640 字节，真机一局（库件备忘之后）被截在汉字中间，
+//   排在末尾的「库件准备复用」读不到（logcat 与 App 文件日志是同一份截断文字）。单测按这个大小读整行（nvk_shader_test_tally_line）
+enum { NVK_TALLY_LINE = 1024 };
 static void prog_tally_text(char *b, size_t bn) {
     int bo = snprintf(b, bn, "程序累计：出包预编（库%s）命中 %llu / 没有 %llu / 坏 %llu / 不可用 %llu（删 64 位能力声明 %llu）、离线库 %llu、跨局缓存 %llu、现场编 %llu、失败 %llu，VS 深度重映射 %llu、VS 接口补齐 %llu",
         k_lp_state[atomic_load(&g_lp_state)], (unsigned long long)atomic_load(&g_n_libpack), (unsigned long long)s2a_libpack_misses(), (unsigned long long)s2a_libpack_rejects(),
@@ -2850,7 +2880,7 @@ static uint64_t lp_gate_probe_text(char *b, size_t bn) {
 static void prog_tally_log(void) {
     uint64_t n = atomic_load(&g_n_libpack) + atomic_load(&g_n_offline) + atomic_load(&g_n_cache) + atomic_load(&g_n_compiled) + atomic_load(&g_n_alias_fg);
     if (n != 1 && (!n || n % 50)) return;
-    char b[640]; prog_tally_text(b, sizeof b);
+    char b[NVK_TALLY_LINE]; prog_tally_text(b, sizeof b);
     nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", b);
     lp_gate_text(b, sizeof b);
     nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", b);
@@ -2866,7 +2896,7 @@ void rp_shader_tally_window(void) {
     struct nvk_pipe_creation_stats ps[NVK_PIPE_CREATION_BUCKETS]; (void)nvn_vk_pipe_creation_stats(ps);
     uint64_t pn = 0; for (unsigned i = 0; i < NVK_PIPE_CREATION_BUCKETS; i++) pn += ps[i].created;
     static uint64_t last_p = UINT64_MAX;
-    if (n != last) { last = n; char b[640]; prog_tally_text(b, sizeof b); nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", b); }
+    if (n != last) { last = n; char b[NVK_TALLY_LINE]; prog_tally_text(b, sizeof b); nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", b); }
     static uint64_t next_host = 20;   // 宿主日志那行的下一个节拍（见 lp_count_text）
     if (n >= next_host) {
         next_host = n + (n / 4 > 20 ? n / 4 : 20);
@@ -2881,7 +2911,7 @@ void rp_shader_tally_window(void) {
     }
 }
 // 测试读数：当下的「程序累计」行（不受每 50 个打一次的节拍限制）；结果合并读头的三个计数（读头 / 没有缓存文件 / 缓存文件坏）
-void nvk_shader_test_tally_line(char *out, size_t n) { if (out && n) prog_tally_text(out, n); }
+void nvk_shader_test_tally_line(char *out, size_t n) { if (out && n) { char b[NVK_TALLY_LINE]; prog_tally_text(b, sizeof b); snprintf(out, n, "%s", b); } }   // 按生产的行缓冲取，截断照生产
 // 测试读数：事实复用放宽开关当下的取值（进程内首次读取），*dflt 回生产缺省——缺省值不在测试里写死，--fact-wide-default 进程只比对两者是否一致
 int nvk_shader_test_fact_wide(int *dflt) { if (dflt) *dflt = NVK_FACT_WIDE_DEFAULT ? 1 : 0; return fact_wide(); }
 void nvk_shader_test_count_line(char *out, size_t n) { if (out && n) { pthread_mutex_lock(&g_lp_mu); lp_count_text(out, n); pthread_mutex_unlock(&g_lp_mu); } }
@@ -3172,6 +3202,8 @@ static struct entry *work_run(const struct work_snap *s, enum nvn_lf_event lf_re
                 atomic_fetch_add_explicit(&g_n_lp_prepared_hit, 1, memory_order_relaxed);
             } else lp_prepared_publish(&prep, le);
             libpack_note_hit(s->identity, "gfx", lib_state);
+            // 两道核对都过了才算掩码；发布后由提交线程入事实复用表（resolve_slow 的登记处）
+            if (fact_lib_on()) le->fact_ok = (uint8_t)fact_cache_mask_lib(&le->prog, le->fact_mask);
             return le;
         }
         lp_diag_add(!built ? LP_FG_BUILD_REJECT : !outputs_ok ? LP_FG_OUTPUT_REJECT : LP_FG_NUMERIC_REJECT);
@@ -4455,7 +4487,8 @@ static int resolve_slow(const struct rp_shader_req *q, const struct rp_prog **ou
     static struct facts f;   // 提交线程独占；结构大，不放栈上
     int rc = resolve_candidate(q, out, pc, stages, nst, group, &f, proof, diag, canon);
     if (rc || !(*out)->lib_sourced) return rc;
-    // entry 的首成员是其拥有的 rp_prog。库件不参与跨身份的事实或结果别名。
+    // entry 的首成员是其拥有的 rp_prog。库件不参与结果别名；事实复用只登记前台取库并核过的库件（fact_cache_mask_lib），
+    //   命中后照样在这里按本次事实重核输出（写掩码不在事实复用基键里）。
     struct entry *e = (struct entry *)*out;
     const int retry_warm = e->warm && atomic_load_explicit(&g_libpack_fout_adapt, memory_order_relaxed);
     const int outputs_ok = lib_outputs_ok(e, &f, !retry_warm);

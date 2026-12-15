@@ -450,6 +450,9 @@ s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --withdraw
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --fact-wide-mutants
 # 几何着色器走出包预编库的负对照（正例在上面无参那一步里单独起进程跑）：撤掉接线各一处，--gs-libpack 必红
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --gs-libpack-mutants
+s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --spv-override-mutants
+s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --tally-line-mutants
+s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --lib-fact-mutants
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --lp-output
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --lp-prepared
 # 准备产物复用（#3036）：空常驻表短路 / 浮点写掩码拆分 / C1 核对 / 归一化 / UBO 句柄准入 / 独立贴图坐标各撤一处，对应断言必红
