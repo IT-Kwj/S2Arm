@@ -11,6 +11,7 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 
@@ -65,6 +66,17 @@ namespace S2Arm.Gfx.Widen
                 int a = 0, b = hs.Length;
                 while (a < b) { int m = (a + b) >> 1; if (hs[m].Lo + hs[m].Len > lo) b = m; else a = m + 1; }
                 return a;
+            }
+            // 同一绑定在判画法、恢复原值、出数时反复查同一位置。只复用下标，逐次按当前表核对左右边界：
+            // 前一项末端 ≤ lo，本项末端 > lo。表被移动、增删甚至替换都不会拿旧命中当成新内容。
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal int FirstHitEndingAfter(int lo, int hint)
+            {
+                Span<Hit> hs = CollectionsMarshal.AsSpan(Hits);
+                if (hs.Length == 1) return hs[0].Lo + hs[0].Len > lo ? 0 : 1;
+                if ((uint)hint <= (uint)hs.Length && (hint == 0 || hs[hint - 1].Lo + hs[hint - 1].Len <= lo)
+                    && (hint == hs.Length || hs[hint].Lo + hs[hint].Len > lo)) return hint;
+                return FirstHitEndingAfter(lo);
             }
             // 最近几次上传的末尾 48 字节（环形 8 条，按缓冲建一次、零分配）：没绑过常量的区间没有影子页，矩阵被分两次传时靠它判跨界窗口（WidenFrame.ScanStraddle）
             internal const int TailN = 8, TailB = 48;
@@ -126,6 +138,13 @@ namespace S2Arm.Gfx.Widen
             {
                 int i = FirstHitEndingAfter(lo);
                 return i < Hits.Count && Hits[i].Lo < hi;
+            }
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal bool OverlapsHit(int lo, int hi, ref int hint)
+            {
+                if (Hits.Count == 0) return false;
+                hint = FirstHitEndingAfter(lo, hint);
+                return hint < Hits.Count && Hits[hint].Lo < hi;
             }
             /// <summary>同 OverlapsHit，给按 lo 单调不减连续查询的扫描循环用：k 是上次查到的「第一个末端 &gt; lo」下标，往前挪即可（摊下来 O(1)）；
             /// k &lt; 0 时二分定位。命中表改过（插入 / 删除）后调用方把 k 置 −1（10-26 八方2 真机：扫描循环里每个候选重新二分占游戏渲染线程 3.8%）。</summary>

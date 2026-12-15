@@ -28,7 +28,10 @@ namespace S2Arm.Gfx.Widen
     public readonly struct CbufRead
     {
         public readonly ulong Buffer; public readonly int Offset, Size; public readonly CbufUse Use;
-        public CbufRead(ulong buffer, int offset, int size, CbufUse use) { Buffer = buffer; Offset = offset; Size = size; Use = use; }
+        internal readonly int HitHint;   // 直连收集本笔读法时已找到的下标，使用前重核边界
+        public CbufRead(ulong buffer, int offset, int size, CbufUse use) : this(buffer, offset, size, use, -1) { }
+        internal CbufRead(ulong buffer, int offset, int size, CbufUse use, int first)
+        { Buffer = buffer; Offset = offset; Size = size; Use = use; HitHint = first; }
     }
 
     /// <summary>往缓冲写一段数据（写回原值 / 改写值）。必须与之后的绘制同序生效。</summary>
@@ -39,6 +42,42 @@ namespace S2Arm.Gfx.Widen
     public sealed class WidenFrame : IWidenHitSink
     {
         readonly WidenRewriter _rw;
+        // 每笔绘制要反复判断同一批采样图的来历。把判据合在一个字节里，宽高仍按需要取。
+        // 同一局里编号会递增，也可能任意稀疏。按低位索引时核对完整编号，碰撞再查表。
+        // 命中 0（无标记）也能复用。变更只经过 SetTag，同步更新或移除字典项。
+        const byte Wide = 1, Native = 2, ScreenCopy = 4, PageSource = 8, Bands = 16;
+        const byte ScreenSource = Wide | Native | ScreenCopy;
+        const int TagSlots = 4096;
+        readonly ulong[] _recent = new ulong[TagSlots];
+        readonly Dictionary<uint, byte> _tags = new();
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        byte Tags(uint id)
+        {
+            ulong value = _recent[id & (TagSlots - 1)];
+            return value >> 8 == id ? unchecked((byte)value) : ReadTags(id);
+        }
+        byte ReadTags(uint id)
+        {
+            byte bits = _tags.GetValueOrDefault(id);
+            _recent[id & (TagSlots - 1)] = ((ulong)id << 8) | bits;
+            return bits;
+        }
+        void SetTag(uint id, byte bits, bool on)
+        {
+            byte old = Tags(id);
+            byte next = (byte)(on ? old | bits : old & ~bits);
+            if (old == next) return;
+            if (next != 0) _tags[id] = next;
+            else _tags.Remove(id);
+            _recent[id & (TagSlots - 1)] = ((ulong)id << 8) | next;
+        }
+        internal bool IsScreenSource(uint id) => (Tags(id) & ScreenSource) != 0;
+        void SetWide(uint id, int w0, int w1) { _wide[id] = (w0, w1); SetTag(id, Wide, true); }
+        void DropWide(uint id) { if (_wide.Remove(id)) SetTag(id, Wide, false); }
+        void SetNative(uint id, int w0) { _native[id] = w0; SetTag(id, Native, true); }
+        void DropNative(uint id) { if (_native.Remove(id)) SetTag(id, Native, false); }
+
         readonly Dictionary<uint, (int W0, int W1)> _wide = new();
         readonly CbufShadow _sh = new();   // 常量缓冲影子 + 各缓冲当前有效的改写区间（见 CbufShadow）
         readonly List<(int Off, int Len, WidenKind Kind)> _pending = new();
@@ -127,32 +166,32 @@ namespace S2Arm.Gfx.Widen
             //   （11-07 小小梦魇3 真机逐目标导出：泛光链 24×23 / 48×45 / 12×12 存储已放宽，每笔追踪「target not widened」，放大回来的泛光只剩两侧带，中间黑）
             if (_layered.Contains(id) && _wide.TryGetValue(id, out var lw) && lw.W0 == width) return lw.W1;
             _layered.Remove(id);
-            if (GameWide) { _wide.Remove(id); _native.Remove(id); _tall.Remove(id); return width; }
+            if (GameWide) { DropWide(id); DropNative(id); _tall.Remove(id); return width; }
             _tall.Remove(id);
             if (_rw.Tall)   // 窄屏上下多画（10-26）：16:9 一族加高；放宽表也登记一份「宽不变」，判「画在放宽目标上 / 采样放宽图」的逻辑原样生效、x 换算都是 1
             {
                 int h1 = _rw.WidenHeight(width, height);
-                if (h1 != height) { _family.Add(((int)Math.Round(width / resolutionScale), (int)Math.Round(height / resolutionScale))); _wide[id] = (width, width); _tall[id] = (height, h1); _native.Remove(id); return width; }
+                if (h1 != height) { _family.Add(((int)Math.Round(width / resolutionScale), (int)Math.Round(height / resolutionScale))); SetWide(id, width, width); _tall[id] = (height, h1); DropNative(id); return width; }
                 // 按内容判画布的竖向（11-02 银河2 Duo 外屏：场景画在 Wii EFB 1920×1584 左上 1280×720，EFB 不属 16:9 一族，原先竖向会话里不进「未定」、
                 //   EFB 不加高，局内 3D 上下各差约 49 行）：同尺寸类判过画布的直接加高，否则能重建存储的进未定（同横向）
                 var tc = ((int)Math.Round(width / resolutionScale), (int)Math.Round(height / resolutionScale));
-                if (rebuildable && _canvas.Contains(tc) && (h1 = _rw.WidenAnyHeight(height)) != height) { _wide[id] = (width, width); _tall[id] = (height, h1); _native.Remove(id); if (_cornerOf.TryGetValue(tc, out int tcw)) _cornerW[id] = tcw; return width; }
+                if (rebuildable && _canvas.Contains(tc) && (h1 = _rw.WidenAnyHeight(height)) != height) { SetWide(id, width, width); _tall[id] = (height, h1); DropNative(id); if (_cornerOf.TryGetValue(tc, out int tcw)) _cornerW[id] = tcw; return width; }
                 if (rebuildable && height / resolutionScale >= 360) _undecided[id] = (width, height, resolutionScale);
-                _wide.Remove(id);
+                DropWide(id);
                 // 原生高（11-05，同下方横向「原生宽」）：宽高比 ≈ 屏比（Duo 1.422 / iPad 1.333）的贴图 = 游戏按第一层报的加长分辨率（掌机 1280×900）自己画的高图，
                 //   不再二次加高、不动视口（_tall 不登记，MapViewportY 原样）；读改写后 16:9 投影的界面层同横向按原尺寸居中
-                if (height / resolutionScale >= 8 && Math.Abs((double)width / height / _rw.Aspect - 1) < 0.01) _native[id] = width;
-                else _native.Remove(id);
+                if (height / resolutionScale >= 8 && Math.Abs((double)width / height / _rw.Aspect - 1) < 0.01) SetNative(id, width);
+                else DropNative(id);
                 return width;
             }
             int w1 = _rw.WidenWidth(width, height);
-            if (w1 != width) { _family.Add(((int)Math.Round(width / resolutionScale), (int)Math.Round(height / resolutionScale))); _wide[id] = (width, w1); _native.Remove(id); return w1; }
+            if (w1 != width) { _family.Add(((int)Math.Round(width / resolutionScale), (int)Math.Round(height / resolutionScale))); SetWide(id, width, w1); DropNative(id); return w1; }
             if (rebuildable && _canvas.Contains(((int)Math.Round(width / resolutionScale), (int)Math.Round(height / resolutionScale))) && (w1 = _rw.WidenAnyWidth(width)) != width)
-            { _wide[id] = (width, w1); _native.Remove(id); if (_cornerOf.TryGetValue(((int)Math.Round(width / resolutionScale), (int)Math.Round(height / resolutionScale)), out int ccw)) _cornerW[id] = ccw; return w1; }   // 同尺寸的画布之前判过（Promote）：直接按放宽建
+            { SetWide(id, width, w1); DropNative(id); if (_cornerOf.TryGetValue(((int)Math.Round(width / resolutionScale), (int)Math.Round(height / resolutionScale)), out int ccw)) _cornerW[id] = ccw; return w1; }   // 同尺寸的画布之前判过（Promote）：直接按放宽建
             if (rebuildable && _rw.On && height / resolutionScale >= 360) _undecided[id] = (width, height, resolutionScale);
-            _wide.Remove(id);
-            if (_rw.On && height / resolutionScale >= 8 && Math.Abs((double)width / height / _rw.Aspect - 1) < 0.01) _native[id] = (int)Math.Round(width / _rw.K);
-            else _native.Remove(id);
+            DropWide(id);
+            if (_rw.On && height / resolutionScale >= 8 && Math.Abs((double)width / height / _rw.Aspect - 1) < 0.01) SetNative(id, (int)Math.Round(width / _rw.K));
+            else DropNative(id);
             return w1;
         }
         readonly HashSet<(int W, int H)> _family = new();   // 放宽过的 16:9 客体画面尺寸（去掉逐纹理分辨率倍率）
@@ -228,8 +267,8 @@ namespace S2Arm.Gfx.Widen
             int cw = whole ? 0 : (int)Math.Round(vpW); if (cw != 0) _cornerOf[cls] = cw;
             foreach (var (id, u) in _undecided)
                 if (((int)Math.Round(u.W / u.Scale), (int)Math.Round(u.H / u.Scale)) != cls) continue;
-                else if (tall) { if (_rw.WidenAnyHeight(u.H) is int uh1 && uh1 != u.H) { _wide[id] = (u.W, u.W); _tall[id] = (u.H, uh1); _promoted.Add(id); if (cw != 0) _cornerW[id] = cw; n++; } }
-                else if (_rw.WidenAnyWidth(u.W) is int uw1 && uw1 != u.W) { _wide[id] = (u.W, uw1); _promoted.Add(id); if (cw != 0) _cornerW[id] = cw; n++; }
+                else if (tall) { if (_rw.WidenAnyHeight(u.H) is int uh1 && uh1 != u.H) { SetWide(id, u.W, u.W); _tall[id] = (u.H, uh1); _promoted.Add(id); if (cw != 0) _cornerW[id] = cw; n++; } }
+                else if (_rw.WidenAnyWidth(u.W) is int uw1 && uw1 != u.W) { SetWide(id, u.W, uw1); _promoted.Add(id); if (cw != 0) _cornerW[id] = cw; n++; }
             foreach (uint id in _promoted) _undecided.Remove(id);
             Promoted += n;
             Console.Error.WriteLine(tall ? $"[宽屏·核心] 按内容判画布：贴图 {root}（{w}×{h}，不属 16:9 一族）上的场景绘制读到 16:9 镜头矩阵 → 同尺寸 {n} 张加高 {h} → {h1}，下次提交起重建（累计 {Promoted} 张）"
@@ -246,7 +285,7 @@ namespace S2Arm.Gfx.Widen
                 CbufShadow.Buf b = _sh.TryGet(r.Buffer);
                 if (b == null || b.Hits.Count == 0) continue;
                 Span<CbufShadow.Hit> hs = CollectionsMarshal.AsSpan(b.Hits);
-                for (int i = b.FirstHitEndingAfter(r.Offset); i < hs.Length && hs[i].Lo < r.Offset + r.Size; i++)
+                for (int i = b.FirstHitEndingAfter(r.Offset, r.HitHint); i < hs.Length && hs[i].Lo < r.Offset + r.Size; i++)
                 {
                     ref readonly CbufShadow.Hit h = ref hs[i];
                     if (h.Kind <= WidenKind.InverseProjection && h.Lo >= r.Offset && h.Lo + h.Len <= r.Offset + r.Size && r.Use.Reads(r.Offset, r.Size, h.Lo, h.Lo + h.Len)) return true;
@@ -267,7 +306,7 @@ namespace S2Arm.Gfx.Widen
         /// 满足就登记进放宽一族、返回放宽宽；否则返回原宽。GameWide / 已放宽 / 关闭时不动。</summary>
         public int LayerWiden(uint id, int w, int h, float resolutionScale = 1f)
         {
-            if (GameWide || !_rw.On || _wide.ContainsKey(id)) return w;
+            if (GameWide || !_rw.On || IsWide(id)) return w;
             int guestW = (int)Math.Round(w / resolutionScale), guestH = (int)Math.Round(h / resolutionScale);
             foreach (var (fw, fh) in _family)
                 for (int n = 0; n <= 3; n++)
@@ -276,7 +315,7 @@ namespace S2Arm.Gfx.Widen
                     if (lw <= 0 || lh <= 0 || guestW != lw || guestH < 2 * lh || 2 * guestH > 5 * lh) continue;
                     int w1 = _rw.WidenWidth(w, (int)Math.Ceiling(lh * resolutionScale));
                     if (w1 == w) continue;
-                    _wide[id] = (w, w1); _native.Remove(id); _layered.Add(id); LayerWidened++; return w1;
+                    SetWide(id, w, w1); DropNative(id); _layered.Add(id); LayerWidened++; return w1;
                 }
             // 降采样链 / 可分离模糊的中间目标（11-07 满屏补丁线，维护者 手测小小梦魇3 中间暗两侧亮）：宽、高各是某个已放宽画面尺寸按 2 的幂缩出来的
             //   （⌊/2^a⌋ 或 ⌈/2^a⌉，两向级数差 ≤ 1：横向减半 20×23 ← 40×23、两向减半 20×12 ← 40×23），第一笔就读放宽内容 = 从放宽画面派生的同一画面，跟着放宽。
@@ -293,11 +332,11 @@ namespace S2Arm.Gfx.Widen
                         {   // 窄屏（11-07 小小梦魇3 Duo：泛光链只在中间 16:9 行有效，顶上扩展带一条亮光）：同 OnCreateTexture 窄屏分支，宽不变、按同一规则加高
                             int h1 = _rw.WidenAnyHeight(h);
                             if (h1 == h) continue;
-                            _wide[id] = (w, w); _tall[id] = (h, h1); _native.Remove(id); _layered.Add(id); ChainWidened++; return w;
+                            SetWide(id, w, w); _tall[id] = (h, h1); DropNative(id); _layered.Add(id); ChainWidened++; return w;
                         }
                         int w1 = _rw.WidenAnyWidth(w);
                         if (w1 == w) continue;
-                        _wide[id] = (w, w1); _native.Remove(id); _layered.Add(id); ChainWidened++; return w1;
+                        SetWide(id, w, w1); DropNative(id); _layered.Add(id); ChainWidened++; return w1;
                     }
                 }
             return w;
@@ -310,15 +349,15 @@ namespace S2Arm.Gfx.Widen
         /// <summary>视图：宽度由父贴图定（父放宽时 w1 = 父放宽宽度按级缩），只登记不重算。返回 w1。</summary>
         public int OnCreateView(uint id, int w0, int w1)
         {
-            _native.Remove(id); _tall.Remove(id);
-            if (w1 != w0) _wide[id] = (w0, w1); else _wide.Remove(id);
+            DropNative(id); _tall.Remove(id);
+            if (w1 != w0) SetWide(id, w0, w1); else DropWide(id);
             return w1;
         }
         /// <summary>窄屏：视图的高由父定（父加高时 h1 = 父放高高按级缩），同 OnCreateView 的宽；登记成放宽（宽不变）+ 加高。返回 h1。</summary>
         public int OnCreateViewTall(uint id, int w0, int h0, int h1)
         {
-            _native.Remove(id);
-            if (h1 != h0) { _wide[id] = (w0, w0); _tall[id] = (h0, h1); } else { _wide.Remove(id); _tall.Remove(id); }
+            DropNative(id);
+            if (h1 != h0) { SetWide(id, w0, w0); _tall[id] = (h0, h1); } else { DropWide(id); _tall.Remove(id); }
             return h1;
         }
         /// <summary>窄屏加高的贴图：原高、放高高（没加高返回 false）。</summary>
@@ -333,9 +372,9 @@ namespace S2Arm.Gfx.Widen
         public void OnFixedTexture(uint id) { OnReleaseTexture(id); _fixed.Add(id); }
         readonly HashSet<uint> _fixed = new();
         readonly HashSet<uint> _layered = new();   // 按需放宽过的贴图（LayerWiden），重登记时保留放宽
-        public void OnReleaseTexture(uint id) { _layered.Remove(id); _fixed.Remove(id); _undecided.Remove(id); _cornerW.Remove(id); _undecidedView.Remove(id); _promoted.Remove(id); _tall.Remove(id); _gwRegion.Remove(id); _gwLastMode.Remove(id); _wide.Remove(id); _native.Remove(id); _gwDrawn.Remove(id); _pages.Remove(id); _composited.Remove(id); _pageSources.Remove(id); _bands.Remove(id); _screenCopy.Remove(id); _sidesAt.Remove(id); _drawnAt.Remove(id); }
-        public bool IsNative(uint id) => _native.ContainsKey(id);
-        public bool IsWide(uint id) => _wide.ContainsKey(id);
+        public void OnReleaseTexture(uint id) { _layered.Remove(id); _fixed.Remove(id); _undecided.Remove(id); _cornerW.Remove(id); _undecidedView.Remove(id); _promoted.Remove(id); _tall.Remove(id); _gwRegion.Remove(id); _gwLastMode.Remove(id); DropWide(id); DropNative(id); _gwDrawn.Remove(id); _pages.Remove(id); _composited.Remove(id); SetTag(id, PageSource | Bands | ScreenCopy, false); _sidesAt.Remove(id); _drawnAt.Remove(id); }
+        public bool IsNative(uint id) => (Tags(id) & Native) != 0;
+        public bool IsWide(uint id) => (Tags(id) & Wide) != 0;
         public bool TryWide(uint id, out int w0, out int w1)
         {
             if (_wide.TryGetValue(id, out var b)) { w0 = b.W0; w1 = b.W1; return true; }
@@ -360,11 +399,10 @@ namespace S2Arm.Gfx.Widen
         // 整屏副本 = 存储 16:9、内容是整屏画面缩拷的贴图（菜单底图：宽出图 1564×720 → 1280×720 → 640×360 → 320×180 模糊）。界面库按 16:9 画布铺满（UV 0..1），
         // 包装层让界面原尺寸居中后它只占中间 [142, 1422)、内容横向被压 k 倍、两侧黑（菜单底图缺两条）；面板推到屏幕边（越界顶点外推放行）= 按原比例还原整屏画面，不是拉伸。
         // 来历：最近一次铺满整张目标（视口覆盖整张）的绘制采样的全是整屏画面（宽 = 高 × 屏幕比）或整屏副本；游戏清掉这张目标（ClearRenderTargetColor）或释放就不再是。
-        readonly HashSet<uint> _screenCopy = new();
         // 宽 = 高 × 屏幕比（差 ≤ 1 像素，取整误差）：1564×720、782×360、391×180、2346×1080、动态分辨率 1955×900 都是；界面图 483×224（差 3.6 像素，比例只差 0.75%）不是——按 1% 判会把塞尔达ポーチ页这张界面图当成整屏画面
         public bool IsScreenAspect(int width, int height, float resolutionScale = 1f) =>
             _rw.On && height / resolutionScale >= 8 && Math.Abs(width - height * (double)_rw.Aspect) / resolutionScale <= 1;
-        public bool IsScreenCopy(uint id) => _screenCopy.Contains(id);
+        public bool IsScreenCopy(uint id) => (Tags(id) & ScreenCopy) != 0;
 
         /// <summary>纹理与目标可有不同分辨率倍率，先各自回到客体像素，再按整画布图片判定；宽屏比例不参与这次比较。</summary>
         public static bool IsPagePicture(int textureWidth, int textureHeight, float textureScale, int canvasWidth, float targetScale) =>
@@ -383,14 +421,14 @@ namespace S2Arm.Gfx.Widen
         public void OnTargetFilled(uint target, int width, int height, bool fromScreen, float resolutionScale = 1f)
         {
             if (!fromScreen || target == 0 || height / resolutionScale < 8) return;
-            if (Math.Abs(width - height * 16.0 / 9.0) / resolutionScale <= 1 || IsScreenAspect(width, height, resolutionScale)) _screenCopy.Add(target);
+            if (Math.Abs(width - height * 16.0 / 9.0) / resolutionScale <= 1 || IsScreenAspect(width, height, resolutionScale)) SetTag(target, ScreenCopy, true);
         }
         /// <summary>本帧这张目标上已有一笔铺满画布、采放宽目标的 ScaleK 全屏合成（场景已合成进来，之后画在它上面的是叠加层：界面 / 遮罩 / 后处理，不是 3D 场景）。
         /// 与上屏轮换无关（规则 A 认出图目标只认单张 / 两张交替；10-31 丝之歌交换链三张 1 / 2 / 3 轮换，暂停遮罩那笔判不成界面层）。上屏或清屏后作废</summary>
         public void NoteComposited(uint target) { if (target != 0) _composited.Add(target); }
         public bool Composited(uint target) => _composited.Contains(target);
         readonly HashSet<uint> _composited = new();
-        public void OnTargetCleared(uint target) { _composited.Remove(target); _screenCopy.Remove(target); _pageSources.Remove(target); _bands.Remove(target); NoteSidesWritten(target); }   // 清屏：内容来历（整屏副本 / 页 / 两侧）作废；两侧本帧有了确定内容
+        public void OnTargetCleared(uint target) { _composited.Remove(target); SetTag(target, ScreenCopy | PageSource | Bands, false); NoteSidesWritten(target); }   // 清屏：内容来历（整屏副本 / 页 / 两侧）作废；两侧本帧有了确定内容
 
         // ---------- 两侧带本帧有没有确定内容（10-29 马车8 选轮胎页：游戏每帧不清屏、靠铺满画布的不透明底盖掉上一帧，放宽后底只盖中间，两侧一直留着旧帧） ----------
         // 放宽目标的两侧带不在游戏画布里，游戏「每帧盖一遍画布」的约定管不到它。本帧被清屏 / 起页清黑 / 整张拷贝 / 计算写过 = 有确定内容；
@@ -459,14 +497,27 @@ namespace S2Arm.Gfx.Widen
         /// <summary>直连模式出数：[offset, offset+src.Length) 这段 GPU 该看到的内容 = 游戏原值叠上没写回原值的命中的改写值。
         /// 有叠的返回叠了几处（dst[..src.Length] 已写好）；没有返回 0（照原样零拷贝绑定，dst 不碰）；要叠但 dst 装不下返回 −1（dst 不碰）。</summary>
         public int Emit(ulong key, int offset, ReadOnlySpan<byte> src, Span<byte> dst)
+            => Emit(key, offset, src, dst, -1);
+        internal int Emit(ulong key, int offset, ReadOnlySpan<byte> src, Span<byte> dst, int hint)
         {
             CbufShadow.Buf b = _sh.TryGet(key);
             if (b == null || b.Hits.Count == 0 || src.Length == 0) return 0;
             int end = offset + src.Length, n = 0;
             Span<CbufShadow.Hit> hs = CollectionsMarshal.AsSpan(b.Hits);
-            int i0 = b.FirstHitEndingAfter(offset);
-            for (int i = i0; i < hs.Length && hs[i].Lo < end; i++) if (!hs[i].Restored) n++;
-            if (n == 0) return 0;
+            int i0 = b.FirstHitEndingAfter(offset, hint);
+            // 投影命中还要参与画法、恢复和镜头判断，不能从表里删。仅在出数时判断 GPU
+            // 所见的字节是否真的改变。绑定可以从命中中间开始，也可能只读到它没改的前缀。
+            bool changed = false;
+            for (int i = i0; i < hs.Length && hs[i].Lo < end; i++)
+            {
+                ref readonly CbufShadow.Hit h = ref hs[i];
+                if (h.Restored) continue;
+                n++;
+                if (changed) continue;
+                int lo = Math.Max(h.Lo, offset), hi = Math.Min(h.Lo + h.Len, end);
+                changed = !src.Slice(lo - offset, hi - lo).SequenceEqual(((ReadOnlySpan<byte>)h.New).Slice(lo - h.Lo, hi - lo));
+            }
+            if (!changed) return 0;
             if (dst.Length < src.Length) return -1;
             src.CopyTo(dst);
             for (int i = i0; i < hs.Length && hs[i].Lo < end; i++)
@@ -766,11 +817,14 @@ namespace S2Arm.Gfx.Widen
 
         /// <summary>这块绑定里着色器会读到的部分是否含改写过的矩阵（投影 / 视图投影 / 逆投影）。</summary>
         public bool ReadsRewritten(ulong buffer, int offset, int size, CbufUse use)
+            => ReadsRewritten(new CbufRead(buffer, offset, size, use));
+        internal bool ReadsRewritten(in CbufRead r)
         {
-            CbufShadow.Buf b = _sh.TryGet(buffer);
+            CbufShadow.Buf b = _sh.TryGet(r.Buffer);
             if (b == null || b.Hits.Count == 0) return false;
+            int offset = r.Offset, size = r.Size; CbufUse use = r.Use;
             Span<CbufShadow.Hit> hs = CollectionsMarshal.AsSpan(b.Hits);
-            for (int i = b.FirstHitEndingAfter(offset); i < hs.Length && hs[i].Lo < offset + size; i++)
+            for (int i = b.FirstHitEndingAfter(r.Offset, r.HitHint); i < hs.Length && hs[i].Lo < offset + size; i++)
             {
                 ref readonly CbufShadow.Hit h = ref hs[i];
                 // 矩阵要整个落在这次绑定区间里才算这次绘制的（10-21 暗黑2：流式常量缓冲里场景的「正交 × 视图」紧挨在界面那块之前、尾 16 字节伸进界面绑定，
@@ -790,7 +844,7 @@ namespace S2Arm.Gfx.Widen
                 CbufShadow.Buf b = _sh.TryGet(r.Buffer);
                 if (b == null || b.Hits.Count == 0) continue;
                 Span<CbufShadow.Hit> hs = CollectionsMarshal.AsSpan(b.Hits);
-                for (int i = b.FirstHitEndingAfter(r.Offset); i < hs.Length && hs[i].Lo < r.Offset + r.Size; i++)
+                for (int i = b.FirstHitEndingAfter(r.Offset, r.HitHint); i < hs.Length && hs[i].Lo < r.Offset + r.Size; i++)
                 {
                     ref readonly CbufShadow.Hit h = ref hs[i];
                     if (!(h.Kind <= WidenKind.AspectPair || h.Kind == WidenKind.CameraPair) || h.Restored || h.Lo < r.Offset || h.Lo + h.Len > r.Offset + r.Size) continue;
@@ -810,7 +864,7 @@ namespace S2Arm.Gfx.Widen
                 CbufShadow.Buf b = _sh.TryGet(r.Buffer);
                 if (b == null || b.Hits.Count == 0) continue;
                 Span<CbufShadow.Hit> hs = CollectionsMarshal.AsSpan(b.Hits);
-                for (int i = b.FirstHitEndingAfter(r.Offset); i < hs.Length && hs[i].Lo < r.Offset + r.Size; i++)
+                for (int i = b.FirstHitEndingAfter(r.Offset, r.HitHint); i < hs.Length && hs[i].Lo < r.Offset + r.Size; i++)
                 {
                     ref readonly CbufShadow.Hit h = ref hs[i];
                     if (h.Kind == kind && h.Lo >= r.Offset && h.Lo + h.Len <= r.Offset + r.Size && r.Use.Reads(r.Offset, r.Size, h.Lo, h.Lo + h.Len)) return true;
@@ -856,7 +910,7 @@ namespace S2Arm.Gfx.Widen
             _rtCornerW = 0;
             if (TryWide(color0, out _wideRtW0, out _wideRtW1)) { _cornerW.TryGetValue(color0, out _rtCornerW); return; }
             if (TryWide(depth, out _wideRtW0, out _wideRtW1)) { _cornerW.TryGetValue(depth, out _rtCornerW); return; }
-            uint n = _native.ContainsKey(color0) ? color0 : _native.ContainsKey(depth) ? depth : 0;
+            uint n = IsNative(color0) ? color0 : IsNative(depth) ? depth : 0;
             if (n != 0) { _rtNative = true; _wideRtW0 = _native[n]; _wideRtW1 = (int)Math.Round(_wideRtW0 * (double)_rw.K); return; }
             _wideRtW0 = _wideRtW1 = 0;
         }
@@ -905,7 +959,7 @@ namespace S2Arm.Gfx.Widen
         /// <summary>这些绑定读到改写过的镜头矩阵（计算派发用，同 OnDraw 的判法）。</summary>
         public bool ReadsCam(ReadOnlySpan<CbufRead> reads)
         {
-            foreach (ref readonly CbufRead r in reads) if (r.Use != null && ReadsRewritten(r.Buffer, r.Offset, r.Size, r.Use)) return true;
+            foreach (ref readonly CbufRead r in reads) if (r.Use != null && ReadsRewritten(r)) return true;
             return false;
         }
 
@@ -918,7 +972,7 @@ namespace S2Arm.Gfx.Widen
             Draws++; DrawReadCam = false; DrawsWide++;
             _lastDrawRt = _rt0; _fragTex.AsSpan(0, _fragHi).CopyTo(_lastDrawTex);
             _gwDrawn.Add(_rt0); _gwLastMode[_rt0] = ViewportMode.ScaleK;
-            if (SamplesPageSource()) _pageSources.Add(_rt0); else _pageSources.Remove(_rt0);
+            SetTag(_rt0, PageSource, SamplesPageSource());
         }
 
         ViewportMode OnDrawCore(ReadOnlySpan<CbufRead> reads, IBufferPatcher patcher, out DrawClass cls, bool page)
@@ -928,8 +982,8 @@ namespace S2Arm.Gfx.Widen
             // 页来源传播（按内容记、不按帧号）：ScaleK（全屏合成）采样了页来源 → 标当前目标为页来源；Hor（新 3D 场景）→ 清标记；其余（Page / CenterNative / Keep）不变
             if (_rt0 != 0)
             {
-                if (m == ViewportMode.Hor) _pageSources.Remove(_rt0);
-                else if (m == ViewportMode.ScaleK) { if (SamplesPageSource()) _pageSources.Add(_rt0); else _pageSources.Remove(_rt0); }
+                if (m == ViewportMode.Hor) SetTag(_rt0, PageSource, false);
+                else if (m == ViewportMode.ScaleK) SetTag(_rt0, PageSource, SamplesPageSource());
             }
             return m;
         }
@@ -949,7 +1003,7 @@ namespace S2Arm.Gfx.Widen
             if (GameWide && _rt0 != 0) _gwDrawn.Add(_rt0);
             DrawsWide++;
             bool cov = false;
-            foreach (ref readonly CbufRead r in reads) if (r.Use != null && ReadsRewritten(r.Buffer, r.Offset, r.Size, r.Use)) { cov = true; break; }
+            foreach (ref readonly CbufRead r in reads) if (r.Use != null && ReadsRewritten(r)) { cov = true; break; }
             // GameWide 原生宽区域里的子视口（见 OnViewport）= 界面元素：读到的改写值全部写回原值（同原比例页：子视口里的小 3D 物件如暗黑3 怒气液体球
             // 按自己的透视画，不用宽镜头），视口 / 裁剪同界面层原尺寸居中。读改写矩阵也照此——否则按 Hor 留在游戏坐标，和居中的框错开 142
             // 跟同一目标上最近一次铺满区域的绘制（界面层的框 / 底）走：它原尺寸居中，子视口也居中；它没居中（按游戏坐标画），子视口也不动（同改前：写回原值、视口原样）
@@ -999,7 +1053,7 @@ namespace S2Arm.Gfx.Widen
         bool SamplesWide()
         {
             if (DrawSamplesWide is bool v) return v;
-            foreach (uint t in _fragTex.AsSpan(0, _fragHi)) if (t != 0 && (IsWide(t) || IsNative(t) || IsScreenCopy(t))) return true;
+            foreach (uint t in _fragTex.AsSpan(0, _fragHi)) if (t != 0 && IsScreenSource(t)) return true;
             return false;
         }
 
@@ -1010,24 +1064,24 @@ namespace S2Arm.Gfx.Widen
             foreach (uint t in _fragTex.AsSpan(0, _fragHi))
             {
                 if (t == 0) continue;
-                if (_pageSources.Contains(t)) any = true;
-                else if (IsWide(t) || IsNative(t) || IsScreenCopy(t)) return false;
+                byte tags = Tags(t);
+                if ((tags & PageSource) != 0) any = true;
+                else if ((tags & ScreenSource) != 0) return false;
             }
             return any;
         }
 
         /// <summary>贴图 tex 的内容是原比例页（页 → 合成链传播）：上屏时用，对应 s2a_widen_present 返回 1。</summary>
-        public bool IsPageSource(uint tex) => _pageSources.Contains(tex);
+        public bool IsPageSource(uint tex) => (Tags(tex) & PageSource) != 0;
         /// <summary>贴图拷贝 / 解析把源的内容整个搬到目的：目的的「页来源」随源（11-02 马里奥和索尼克东京2020：原比例页起在画布 3、每帧拷进交换链 1 / 2，
         /// 上屏的交换链认不出是页 → 判据报黑带红，自动分层分不了）。源是页来源就标目的，不是就清</summary>
-        public void OnCopyPageSource(uint dst, bool srcIsPage) { if (srcIsPage) _pageSources.Add(dst); else _pageSources.Remove(dst); }
+        public void OnCopyPageSource(uint dst, bool srcIsPage) { SetTag(dst, PageSource, srcIsPage); }
 
         // ---------- 上屏两侧来历（同包装层 WidenTexture.Bands，10-28 八方2 直连读档页） ----------
         // 按内容记、不按帧号：放宽目标被铺满画布的 Hor 绘制（含收缩后推满宽屏的纯色底）画过，或被采样了带标记贴图的铺满画布 ScaleK 画过 → 两侧是放宽内容画的；
         // 清屏 / 释放作废。上屏贴图带标记 → s2a_widen_present 返回 2（出图层只免纯黑带，贴边暗带照判）
-        readonly HashSet<uint> _bands = new();
-        public void MarkBands(uint target) { if (target != 0) _bands.Add(target); }
-        public bool IsBands(uint tex) => _bands.Contains(tex);
+        public void MarkBands(uint target) { if (target != 0) SetTag(target, Bands, true); }
+        public bool IsBands(uint tex) => (Tags(tex) & Bands) != 0;
 
         void RestoreOriginals(in CbufRead r, IBufferPatcher patcher) => RestoreOriginals(r, patcher, null);
         /// <summary>原画框外推的绘制（10-23 马车8：外推片元看到的是原画框坐标，中间区与 k=1 相同，读到的逆投影 / 屏幕尺寸等镜头常量却是放宽改写值，
@@ -1040,7 +1094,7 @@ namespace S2Arm.Gfx.Widen
             CbufShadow.Buf b = _sh.TryGet(r.Buffer);
             if (b == null || b.Hits.Count == 0) return;
             Span<CbufShadow.Hit> hs = CollectionsMarshal.AsSpan(b.Hits);
-            for (int i = b.FirstHitEndingAfter(r.Offset); i < hs.Length && hs[i].Lo < r.Offset + r.Size; i++)
+            for (int i = b.FirstHitEndingAfter(r.Offset, r.HitHint); i < hs.Length && hs[i].Lo < r.Offset + r.Size; i++)
             {
                 ref CbufShadow.Hit h = ref hs[i];
                 if (h.Restored || only is WidenKind k && h.Kind != k || !r.Use.Reads(r.Offset, r.Size, h.Lo, h.Lo + h.Len)) continue;
@@ -1119,7 +1173,7 @@ namespace S2Arm.Gfx.Widen
             CbufShadow.Buf b = _sh.TryGet(r.Buffer);
             if (b == null || b.Hits.Count == 0) return;
             Span<CbufShadow.Hit> hs = CollectionsMarshal.AsSpan(b.Hits);
-            for (int i = b.FirstHitEndingAfter(r.Offset); i < hs.Length && hs[i].Lo < r.Offset + r.Size; i++)
+            for (int i = b.FirstHitEndingAfter(r.Offset, r.HitHint); i < hs.Length && hs[i].Lo < r.Offset + r.Size; i++)
             {
                 ref CbufShadow.Hit h = ref hs[i];
                 if (h.Restored || !NeedsOriginal(h, r.Buffer, reads, guestX)) continue;
@@ -1289,7 +1343,6 @@ namespace S2Arm.Gfx.Widen
         readonly Dictionary<uint, PageRec> _pages = new();   // 目标 → 本帧登记的原比例页（帧号对不上 = 本帧不是页）
         // 内容是原比例页的目标（页目标本身 + 全屏合成传下去的）：按内容记、不按帧号——页内容不变时游戏不重画页（八方2 标题视频约隔一帧才重画一次），
         // 照样把同一张页目标合成上屏；被 Hor / 不采样页的 ScaleK 画过、清屏或释放才作废（上屏免判用）
-        readonly HashSet<uint> _pageSources = new();
 
         /// <summary>页面平移量 s（客体画布 [x0, x0+w) 在贴图 tex 里；贴图没放宽返回 0）。取整像素：多出奇数列的贴图（320 → 391 中心偏 35.5）按半像素平移会让页内容整体重采样、
         /// 被采样时取的原宽副本也对不齐（10-21 马车8 选 Mii 页背景模糊链 320×180：中间区差异 >8 的像素 18908 → 285197），页面差半像素不居中看不出，逐像素一致更要紧。</summary>
@@ -1302,7 +1355,7 @@ namespace S2Arm.Gfx.Widen
             if (!TryWide(tex, out _, out _) || w <= 0) return false;
             double s = PageShift(tex, x0, w);
             _pages[tex] = new PageRec { Frame = Frames, Shift = s, X0 = x0, W = w };
-            _pageSources.Add(tex);   // 页目标本身即页来源，传播链从此开始
+            SetTag(tex, PageSource, true);   // 页目标本身即页来源，传播链从此开始
             c0 = (int)Math.Round(x0 + s); c1 = c0 + w; m0 = MapX(tex, x0); m1 = MapX(tex, x0 + w);
             return true;
         }

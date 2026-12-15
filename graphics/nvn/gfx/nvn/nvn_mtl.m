@@ -9638,6 +9638,9 @@ static void shmap_load_once(void) {
     __weak id<MTLLibrary> plib;   // the library fn came from (#1001 two-level build probe, spec_probe: Metal 4 names a function by library + name)
     id<MTLFunction> fn, tf_fn, fn_u, geo_fn;   // fn_u: the integer-output entry point (dmsh_build.py fs_uint), for pipelines whose unsigned integer attachments are exactly u_mask (pso_desc)
     uint8_t s_rec, warm_claimed;   // submit-thread first-use / prewarm handoff counters
+    uint64_t wd_tex_slots;   // 画幅处理用的采样声明，序号 64 起仍逐项检查
+    uint16_t wd_cbuf;
+    uint8_t wd_indexed;
     int holds;   // 正在拼描述 / 建管线的预热任务持有几次（g_hyd_mu）：>0 时 sh_release 不放（warm_hold_scope）
     // D-92BW 库按活跃集持有：warm_lib = 预热亲手建的、库来自库容器（pkg_lib）；skel = 预热建完管线后只剩骨架（库与函数放掉，映射随之释放），
     //   游戏首次用它（shader_used）或再次预热（warm_shader）时 sh_hydrate 补回。两者与 s_rec 都只在 g_hyd_mu 里改（sh_release / sh_hydrate_locked）
@@ -12359,8 +12362,14 @@ static void seg_info_put(uint64_t sf, uint64_t frame, uint64_t pass, uint64_t dr
 // arena_alloc_u lends the block (upstream (MIT) e82aedb8d): its NvArena is in g_sub_arenas until the submission or segment is handed to the GPU, then in g_arenas, and an NvArena
 //   and its buffer are never let go before the session ends (arena_new hands a free one out again, nvn_session.inc drops them all), so a caller that only binds the block or writes
 //   through it within this submission needs no reference of its own: a retain and release less per argument block
+static inline size_t arena_aligned(size_t n) { return (n + 255) & ~(size_t)255; }
+// 提交线程可借用当前块未领取的尾部。直到下一次分配前有效，不改变已用量或切段预算。
+static inline uint8_t *arena_tail(size_t n) {
+    __unsafe_unretained NvArena *a = g_cur_arena;
+    return a && arena_aligned(n) <= a->len - a->used ? a->cpu + a->used : NULL;
+}
 static size_t arena_alloc_u(size_t n, __unsafe_unretained id<MTLBuffer> *buf) {
-    n = (n + 255) & ~(size_t)255; g_arena_seg += n;
+    n = arena_aligned(n); g_arena_seg += n;
     if (!g_cur_arena || g_cur_arena->used + n > g_cur_arena->len) {
         pthread_mutex_lock(&g_mu); g_cur_arena = arena_new(n); pthread_mutex_unlock(&g_mu);
         [g_sub_arenas addObject:g_cur_arena];

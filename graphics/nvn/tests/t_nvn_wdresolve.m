@@ -140,6 +140,88 @@ static id<MTLTexture> resolve_scaled(int widen) {   // → the destination's sto
     return tex_mtl(&dst[k]);
 }
 
+// 延后领取暂存区：同值跳过、无改写不前进，当前块放不下时换块仍交出正确值。
+static void widen_slots(void) {
+    NvShader *s = [NvShader new];
+    s->rf.nb = 68;
+    s->rf.b = calloc(68, sizeof *s->rf.b); REQUIRE(s->rf.b);
+    for (unsigned i = 0; i < 68; i++) s->rf.b[i].kind = NVN_RB_SAMP;
+    s->rf.b[0] = (nvn_rbind){.kind=NVN_RB_CBUF, .reg=0};
+    s->rf.b[1].kind = NVN_RB_TEX;
+    s->rf.b[63].kind = NVN_RB_TEXU;
+    s->rf.b[64].kind = NVN_RB_TEX;
+    s->rf.b[66] = (nvn_rbind){.kind=NVN_RB_CBUF, .reg=15};
+    wd_index_bindings(s);
+    VERIFY(s->wd_indexed && s->wd_tex_slots == ((1ull << 1) | (1ull << 63)) && s->wd_cbuf == 0x8001,
+           "画幅采样保留 64 项前缀内的声明，常量槽覆盖前缀之后");
+    int skipped = 0;
+    g_wd_gpu[4][15] = 123; g_wd_had[4] = 1; g_args_dirty[4] = 0;
+    VERIFY(!wd_emit_stage(4, 0, 1, &skipped) && !g_wd_gpu[4][15] && g_args_dirty[4], "阶段停用时撤销上次地址");
+    g_args_dirty[4] = 0;
+    VERIFY(!wd_emit_stage(4, 0, 1, &skipped) && !g_args_dirty[4] && !skipped, "连续停用不重复重编");
+}
+static void constant_output(void) {
+    g_wd = s2a_widen_init(2346, 1080, S2A_WIDEN_GAME);
+    REQUIRE(g_wd == S2A_WIDEN_UI);
+    s2a_widen_texture(2, 1568, 720, 1, S2A_WIDEN_USE_RT);
+    s2a_widen_targets(2, 0);
+    static _Alignas(256) float u[192];
+    const float proj[] = {1.3579951f,0,0,0, 0,2.4142136f,0,0, 0,0,-1.0002f,-0.20002f, 0,0,-1,0};
+    memcpy(u, proj, sizeof proj);
+    s2a_widen_tex tex = {7,1024,1024,1,0};
+    s2a_widen_draw_in in = {.vp_w = 1568, .vp_h = 720, .target_scale = 1, .flags = S2A_WIDEN_DRAW_COLOR, .tex = &tex, .ntex = 1};
+    in.shader[0] = s2a_widen_shader(0, "0:0,1,2,3", 0);
+    s2a_widen_draw_out out;
+    nvn_be_sub_begin();
+    g_wd_bound[0] = 1; g_wd_viewm[0] = 0;
+    g_wd_b[0][0].ptr = (uintptr_t)u; g_wd_b[0][0].len = sizeof u;
+    s2a_widen_cbuf_bind(0, 0, u, sizeof u);
+    s2a_widen_emit_info info;
+    memset(&info, 0xff, sizeof info);
+    REQUIRE(s2a_widen_draw_info(&in, &out, &info) == S2A_WIDEN_HOR);
+    VERIFY(!(info.no_hit[0] & 1) && info.gen == s2a_widen_state_gen() && info.frag_scale_y == s2a_widen_frag_scale_y(),
+           "⑲ 有投影的槽仍需出数，画法、片元倍率和状态版本来自同一笔");
+    __unsafe_unretained id<MTLBuffer> buf;
+    size_t pad = arena_alloc_u(256, &buf); memset(g_cur_arena->cpu + pad, 0x5a, 256);
+    size_t head = g_cur_arena->used; uint64_t first = g_cur_arena->gpu + head;
+    int skipped = 0;
+    memset(g_wd_scr, 0xa5, sizeof u);
+    REQUIRE(wd_emit_stage(0, 1, 0, &skipped));
+    float *p = (float *)(g_cur_arena->cpu + head);
+    VERIFY(g_wd_gpu[0][0] == first && fabsf(p[0] - proj[0] * 1920 / 2346) < 1e-5f && !memcmp(p + 1, u + 1, sizeof u - 4) &&
+           u[0] == proj[0] && g_cur_arena->used == head + sizeof u && g_cur_arena->cpu[pad + 255] == 0x5a,
+           "⑲ 改写的投影直接绑定至预期地址，原常量和前一笔保持不变");
+    VERIFY(g_wd_scr[0] == 0xa5 && g_wd_scr[sizeof u - 1] == 0xa5, "⑲ 块尾有空间时不经过二次拷贝");
+    head = g_cur_arena->used; uint64_t seg = g_arena_seg;
+    REQUIRE(wd_emit_stage(0, 2, 0, &skipped));   // 强制再算，但字节相同
+    VERIFY(g_wd_gpu[0][0] == first && g_cur_arena->used == head && g_arena_seg == seg,
+           "⑲ 同值复用原地址，不消耗暂存区或切段预算");
+    u[100] = 42;
+    s2a_widen_cbuf_bind(0, 0, u, sizeof u);
+    s2a_widen_draw(&in, &out);
+    NvArena *prev = g_cur_arena;
+    REQUIRE(prev->len >= head + 256);
+    prev->used = prev->len - 256;
+    memset(prev->cpu + prev->used, 0x67, 256);
+    REQUIRE(wd_emit_stage(0, 3, 0, &skipped));
+    float *next = (float *)g_wd_last[0][0].data;
+    VERIFY(prev != g_cur_arena && g_wd_gpu[0][0] == g_cur_arena->gpu && p[100] == 0 && next[100] == 42 &&
+           next[0] == p[0] && prev->cpu[prev->used] == 0x67 && !skipped, "⑲ 旧块放不下时换块，原块尾不写，前一笔可继续读");
+    memset(u, 0, sizeof u);
+    s2a_widen_cbuf_bind(0, 0, u, sizeof u);
+    s2a_widen_draw_info(&in, &out, &info);
+    VERIFY((info.no_hit[0] & 1) && !(info.no_hit[1] & 1) && info.gen == s2a_widen_state_gen(), "⑲ 只排除这一阶段已证明无命中的槽");
+    head = g_cur_arena->used; seg = g_arena_seg;
+    int64_t old_gen = g_wd_last[0][0].gen;
+    g_args_dirty[0] = 0;
+    VERIFY(!wd_emit_slots(0, info.gen, ~info.no_hit[0], &skipped) && g_args_dirty[0] && !g_wd_gpu[0][0] &&
+           !g_wd_had[0] && g_wd_last[0][0].gen == old_gen, "⑲ 只清掉上笔地址，不进出数入口，不覆盖上次实际出数的版本");
+    g_args_dirty[0] = 0;
+    VERIFY(!wd_emit_slots(0, info.gen, ~info.no_hit[0], &skipped) && !g_args_dirty[0], "⑲ 连续空地址不重编参数表");
+    VERIFY(!wd_emit_stage(0, 4, 0, &skipped) && !g_wd_gpu[0][0] && g_cur_arena->used == head && g_arena_seg == seg,
+           "⑲ 这笔不需改写时不消耗暂存区");
+    uint64_t fence = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(fence, 10000000000ull));
+}
 int main(void) {
     @autoreleasepool {
         setvbuf(stdout, NULL, _IOLBF, 0); alarm(60);
@@ -351,6 +433,7 @@ int main(void) {
             wd_draw(pr);
             VERIFY(!g_args_dirty[1], "⑳ 连续两笔原比例绘制不重复重建参数");
         }
+        widen_slots(); constant_output();
         nvn_be_drain();
         printf("%s t_nvn_wdresolve：%u 项，%u 项失败（%s）\n", failures ? "✗" : "✓", checks, failures, g_m3 ? "Metal 3" : "Metal 4");
         return failures != 0;

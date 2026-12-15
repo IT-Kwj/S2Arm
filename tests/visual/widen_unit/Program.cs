@@ -295,6 +295,86 @@ static class T
             Check("读法文本解析：槽 0 读 0、1，槽 1 不读，槽 2 动态，越界项跳过", "True True False True", $"{p[0].Contains(0) && p[0].Contains(1) && !p[0].Contains(2)} {p[1] == null} {p[0].Dynamic} {p[2].Dynamic}");
         }
 
+        // 不同的图共用低位。交错查询、追加和清除内容标记，再复用图号，尺寸和来历分别核对。
+        {
+            var f = new WidenFrame(new WidenRewriter(2346f / 1080));
+            const uint low = 4095, high = uint.MaxValue, empty = 8191;
+            f.OnCreateTexture(low, 1280, 720);
+            f.OnCreateTexture(high, 1564, 720);
+            f.MarkBands(low);
+            f.OnCopyPageSource(high, true);
+            f.OnTargetFilled(high, 320, 180, true);
+            string State(uint id) => $"{f.IsWide(id)} {f.IsNative(id)} {f.IsBands(id)} {f.IsPageSource(id)} {f.IsScreenCopy(id)}";
+            Check("采样图来历：高编号和低编号不串", "False True False True True | True False True False False", $"{State(high)} | {State(low)}");
+            Check("采样图来历：同槽的未登记编号", "False False False False False", State(empty));
+            f.OnTargetCleared(high);
+            Check("采样图来历：清屏去掉内容标记并保留原生尺寸", "False True False False False", State(high));
+            f.OnReleaseTexture(low);
+            f.OnCreateViewTall(high, 1280, 720, 880);
+            Check("采样图来历：同号竖向视图取代原生图", "False False False False False | True False False False False", $"{State(low)} | {State(high)}");
+            f.OnFixedTexture(high);
+            Check("采样图来历：改成定宽图不留加高标记", "False False False False False", State(high));
+        }
+
+        // 同一改写命中只覆盖当前绑定的一部分。按绑定与命中的交集逐字节比，不能凭整处投影命中就复制整个绑定。
+        {
+            var f = new WidenSession(2346, 1080, false, true, false).Frame;
+            var src = new byte[65536];
+            B(Proj()).CopyTo(src, 16);
+            B(Proj()).CopyTo(src, 256);
+            f.OnGuestBound(9, 0, src);
+            var expected = new byte[src.Length];
+            int hits = f.Emit(9, 0, src, expected);
+            Check("直连出数对照：两处投影都需要改写", true, hits == 2 && BitConverter.ToSingle(expected, 16) == P00 / K && BitConverter.ToSingle(expected, 256) == P00 / K);
+            var dst = new byte[src.Length];
+            Array.Fill(dst, (byte)0xD3);
+            Check("直连出数：绑定只覆盖投影未动的尾部，暂存不动", true, f.Emit(9, 40, src.AsSpan(40, 40), dst) == 0 && dst.AsSpan().IndexOfAnyExcept((byte)0xD3) < 0);
+            Check("直连出数：整段已是所需字节时不拷贝", true, f.Emit(9, 0, expected, dst) == 0 && dst.AsSpan().IndexOfAnyExcept((byte)0xD3) < 0);
+            Check("直连出数：同值不需要暂存", 0, f.Emit(9, 0, expected, Span<byte>.Empty));
+            var mixed = (byte[])expected.Clone();
+            mixed[257] ^= 1;
+            Check("直连出数：首处相同、后面一位不同，仍给完整副本", true, f.Emit(9, 0, mixed, dst) > 0 && dst.AsSpan().SequenceEqual(expected));
+            Check("直连出数：截取单个变化字节", true, f.Emit(9, 257, mixed.AsSpan(257, 1), dst) == 1 && dst[0] == expected[257]);
+            Check("直连出数：没有改变命中表，原输入仍需改写，短暂存仍报错", -1, f.Emit(9, 0, src, dst.AsSpan(1)));
+        }
+
+        // 同一槽下次绘制的投影还在原处，但旁边的绑定给命中表增删了条目。前一个投影的末端恰好是这里的起点。
+        {
+            var s = new WidenSession(2346, 1080, true, false, false);
+            s.Texture(1, 1568, 720, 1, WidenSession.UseRt);
+            s.Frame.OnRenderTargets(1, 0);
+            nint ptr = Pinned(4096, out byte[] data, out int start);
+            if (((long)ptr & 0xffffff) + 768 > 1 << 24) { ptr += 1024; start += 1024; }   // 三槽同一个影子键
+            var tex = new[] { new WidenSession.Tex { Id = 7, W = 1024, H = 1024, Scale = 1 } };
+            int[] shader = { s.Shader("17:0,1,2,3", false), 0, 0, 0, 0, 0 };
+            byte[] scratch = new byte[256];
+            void Set(int slot, int off, bool on)
+            {
+                int at = start + off + (off == 0 ? 192 : 0);
+                if (on) B(Proj()).CopyTo(data, at); else Array.Clear(data, at, 64);
+                s.CbufBind(0, slot, ptr + off, 256);
+            }
+            string Read()
+            {
+                Span<float> push = stackalloc float[4];
+                var m = s.Draw(0, 1568, 720, 1, shader, WidenSession.DrawColor, tex, push, out _);
+                int changed = s.CbufEmit(0, 17, scratch);
+                return $"{m} {changed} {BitConverter.ToSingle(scratch):F6}";
+            }
+            Set(1, 0, true); Set(17, 256, true); Set(2, 512, true);
+            string want = $"Hor 1 {P00 / K:F6}";
+            Check("直连命中定位：只读末槽，左邻恰好在起点结束", want, Read());
+            Set(1, 0, false);
+            Check("直连命中定位：删左邻后本项前移", want, Read());
+            Set(1, 0, true);
+            Check("直连命中定位：插左邻后本项后移", want, Read());
+            Set(17, 256, false); Read();
+            Check("直连命中定位：本项删掉后，右邻从绑定末端开始，不改写", 0, s.CbufEmit(0, 17, scratch));
+            Set(17, 256, true);
+            Check("直连命中定位：补回本项重新出数", want, Read());
+            GC.KeepAlive(data);
+        }
+
         // 动森形状（只管界面层）：界面投影（16:9 透视，手算 P00/K）在游戏内存里；画到 600×300 离屏界面贴图要原值，画到 1568×720 原生宽目标要改写值
         {
             var s = new WidenSession(2346, 1080, true, false, false);
@@ -2869,7 +2949,6 @@ static class T
             Check("页来源：采样从没当过目标的 1280×720 CPU 图片 → 起页", "True", $"{m2 == ViewportMode.Page}");
         }
         DirectSession();
-        Console.WriteLine($"\n共 {total} 项，失败 {fails} 项");
         // 只比更新段（CbufShadow.WriteRanges，11-02 怪猎直连宽屏胶水按影子续拼的更新段喂核心）：与整段比（Write）逐项相同；前提不满足退回 false
         {
             const ulong KA = 7; const int N = 4096;
@@ -2930,6 +3009,7 @@ static class T
             Check("按更新段绑：改深度项后仍改写 P00 = P00 / K（手算 1.3579951 / 1.221875）、[10] 是新值 −1.0004", $"{P00 / K:F5} -1.00040", $"{Fl(e2)[0]:F5} {Fl(e2)[10]:F5}");
             Check("按更新段绑：改前两会话出数相同且有改写", true, n1 == n2 && n1 > 0);
         }
+        Console.WriteLine($"\n共 {total} 项，失败 {fails} 项");
         return fails;
     }
 }

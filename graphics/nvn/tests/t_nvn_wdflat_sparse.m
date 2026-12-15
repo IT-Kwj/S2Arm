@@ -30,7 +30,7 @@ static void written_before_completion(void) {
         id<MTLTexture> t = [g_dev newTextureWithDescriptor:d]; REQUIRE(t && g_wd_flat_n < 16);
         [t replaceRegion:MTLRegionMake2D(0, 0, 32, 32) mipmapLevel:0 withBytes:px bytesPerRow:128];
         pthread_mutex_lock(&g_wd_flat_mu);
-        nvn_hm_put(&g_wd_flat, &ids[i], (void *)(uintptr_t)WD_FLAT_PEND);
+        wd_flat_set(ids[i], WD_FLAT_PEND);
         pthread_mutex_unlock(&g_wd_flat_mu);
         g_wd_flat_q[g_wd_flat_n++] = (wd_flat_job){ids[i], i ? 0 : stale, (__bridge id<MTLTexture>)CFBridgingRetain(t)};
         REQUIRE(wd_flat_flags(ids[i]) == 0);
@@ -45,6 +45,15 @@ static void written_before_completion(void) {
     pthread_mutex_lock(&g_wd_flat_mu);
     REQUIRE(!nvn_hm_get(&g_wd_flat_hash, &stale));
     pthread_mutex_unlock(&g_wd_flat_mu);
+    // Both slots collide with this full-width serial, which must not be truncated to the cached key.
+    uint64_t large = (UINT64_C(1) << 60) | ids[0];
+    REQUIRE(wd_flat_flags(large) == 0 && wd_flat_flags(ids[0]) == S2A_WIDEN_TEX_FLAT_KNOWN);
+    pthread_mutex_lock(&g_wd_flat_mu);
+    wd_flat_set(large, WD_FLAT_DONE | S2A_WIDEN_TEX_FLAT_KNOWN | S2A_WIDEN_TEX_EDGE_SMOOTH);
+    pthread_mutex_unlock(&g_wd_flat_mu);
+    REQUIRE(wd_flat_flags(large) & S2A_WIDEN_TEX_EDGE_SMOOTH);
+    REQUIRE(wd_flat_flags(ids[0]) == S2A_WIDEN_TEX_FLAT_KNOWN);
+    REQUIRE(wd_flat_flags(ids[1]) & S2A_WIDEN_TEX_FLAT_CONTENT);
     wd_flat_written(ids[1]);
     REQUIRE(wd_flat_flags(ids[1]) == S2A_WIDEN_TEX_FLAT_KNOWN);
 }
