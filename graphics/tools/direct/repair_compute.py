@@ -36,7 +36,9 @@ class Library:
             raise ValueError("Not a direct library container")
         version, self.count, self.shards = struct.unpack_from("<III", self.index, 8)
         self.base = 48 + self.shards * 16
-        if version != 1 or not 0 < self.shards <= SHARD_COUNT_MAX or len(self.index) != self.base + self.count * RECORD.size:
+        # 空库（0 分片 0 记录）合法：dsh LibPack.cs 离线一支都没出时就这么写，宿主 lib_pack_core.inc 也照收（只拒超上限）；
+        #   原先这里要求至少 1 分片，空库让 cs_pipelines 报「Unsupported library container version」退 1（#2823）
+        if version != 1 or self.shards > SHARD_COUNT_MAX or (self.count and not self.shards) or len(self.index) != self.base + self.count * RECORD.size:
             raise ValueError("Unsupported library container version, shard count or length")
         self.records = {}
         for i in range(self.count):
