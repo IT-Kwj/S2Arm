@@ -500,6 +500,80 @@ static int case_borrow_invariant(void) {
     #undef PRNG
     return 0;
 }
+// D-4WB4 / D-99AA 离机压测（安卓 0x04 / 0x05）：照 SDK MapAliasStack 连续建 TOTAL 条线程、穿插退出与源复用；同 runtime/tests/t_svc_mem.c 的线程压测。
+//   源按首次适配从池里分（4 KB 对齐，16 KB–512 KB，16 KB 对齐与否混着）；回 0xD401 时照 SDK 查目标首页，非空闲或源逐块都合格就换位，
+//   源有一块不是「状态 4/5/9、属性 0、权限 3」= SDK 会中止，判红。每条线程映射前在源首尾写记号，映射后目标须见记号、改写后解除源须见改写。
+//   S2A_CHURN_TOTAL / S2A_CHURN_SEED 覆盖条数与种子（缺省 1000 / 0x9A11）；S2A_CHURN_PAGE16=1 按 16 KB 宿主页跑（16 KB 不对齐的走拷贝路径）。
+//   走哪条路按数据判：映射后改栈首字节，源同时变 = 共享映射，不变 = 拷贝；两路各计数。
+static int case_thread_churn(void) {
+    enum { PG=0x1000, MAXT=128 };
+    const uint64_t POOL=48ull<<20, SR=256ull<<20;
+    const char *te=getenv("S2A_CHURN_TOTAL"), *se=getenv("S2A_CHURN_SEED");
+    const int TOTAL=te?atoi(te):1000; uint32_t x=se?(uint32_t)strtoul(se,NULL,0):0x9A11u, target_n=60;
+    if (getenv("S2A_CHURN_PAGE16")) fake_page16=1;
+    arena_prepare(POOL,2u<<20,SR);
+    const uint64_t pool=(uintptr_t)arena_alias, st=(uintptr_t)arena_map; const int NPG=(int)(POOL/PG); int n_alias=0, n_copy=0;
+    assert(!call(0x2C,pool,POOL,0,0,0));
+    s2a_layout *layout=(s2a_layout *)(uintptr_t)s2a_layout_get(); layout->stack_base=st; layout->stack_size=SR;
+    uint8_t *used=calloc((size_t)NPG,1); assert(used);
+    struct { uint64_t src,dst,n; uint8_t tag; } th[MAXT]; int live=0, created=0, exited=0, retries=0, maxret=0, peak=0;
+    #define PRNG() (x^=x<<13,x^=x>>17,x^=x<<5,x)
+    while (created<TOTAL) {
+        if (PRNG()%64==0) target_n=20+PRNG()%101;
+        int grow=live<(int)target_n ? PRNG()%4!=0 : PRNG()%4==0;
+        if (live==MAXT) grow=0;
+        if (!live) grow=1;
+        if (grow) {
+            static const uint64_t sizes[]={0x4000,0x5000,0x8000,0x9000,0x10000,0x20000,0x40000,0x80000};
+            uint64_t n=sizes[PRNG()%8], pg=n/PG; int at=-1;
+            for (int i=0;i+(int)pg<=NPG && at<0;i++) { int ok=1; for (uint64_t k=0;k<pg;k++) if (used[i+k]) { ok=0; i+=(int)k; break; } if (ok) at=i; }
+            if (at<0) FAIL_CASE("pool full with %d live",live);
+            uint64_t src=pool+(uint64_t)at*PG, dst=0, got=0; int tries=0; uint8_t tag=(uint8_t)(1+created%250);
+            ((volatile uint8_t *)src)[0]=tag; ((volatile uint8_t *)src)[n-1]=(uint8_t)~tag;
+            for (;;) {
+                dst=st+(PRNG()%((SR-n)/PG))*PG;
+                got=call(0x04,dst,src,n,0,0);
+                if (got!=0xD401) break;
+                s2a_meminfo d; s2a_mem_query(dst,&d);
+                if (d.state!=0) { if (++tries>1000) break; continue; }
+                uint64_t p=src; s2a_meminfo q;
+                while (p<src+n) { s2a_mem_query(p,&q); if (!(q.state==4||q.state==5||q.state==9)||q.attr||q.perm!=3||!q.size)
+                    FAIL_CASE("thread %d: SDK would abort: src pool+%#llx+%#llx block %#llx state %u attr %u perm %u (live %d exited %d)",created,
+                              (unsigned long long)(src-pool),(unsigned long long)n,(unsigned long long)(p-pool),q.state,q.attr,q.perm,live,exited);
+                    p=q.base+q.size; }
+                if (++tries>1000) break;
+            }
+            if (got) FAIL_CASE("thread %d: MapMemory got %#llx after %d retries",created,(unsigned long long)got,tries);
+            if (((volatile uint8_t *)dst)[0]!=tag || ((volatile uint8_t *)dst)[n-1]!=(uint8_t)~tag)
+                FAIL_CASE("thread %d: stack does not show source data %02x/%02x",created,((volatile uint8_t *)dst)[0],((volatile uint8_t *)dst)[n-1]);
+            ((volatile uint8_t *)dst)[n-1]=tag;
+            ((volatile uint8_t *)dst)[0]=(uint8_t)~tag; if (((volatile uint8_t *)src)[0]==(uint8_t)~tag) n_alias++; else n_copy++;
+            retries+=tries; if (tries>maxret) maxret=tries;
+            for (uint64_t k=0;k<pg;k++) used[at+k]=1;
+            th[live].src=src; th[live].dst=dst; th[live].n=n; th[live].tag=tag; live++; created++; if (live>peak) peak=live;
+        } else {
+            int i=(int)(PRNG()%(uint32_t)live);
+            uint64_t got=call(0x05,th[i].dst,th[i].src,th[i].n,0,0);
+            if (got) FAIL_CASE("thread exit: UnmapMemory got %#llx",(unsigned long long)got);
+            if (((volatile uint8_t *)th[i].src)[th[i].n-1]!=th[i].tag) FAIL_CASE("thread exit: source lost stack write %02x want %02x",((volatile uint8_t *)th[i].src)[th[i].n-1],th[i].tag);
+            for (uint64_t k=0;k<th[i].n/PG;k++) used[(th[i].src-pool)/PG+k]=0;
+            th[i]=th[--live]; exited++;
+        }
+        for (int i=0;i<live;i++) { s2a_meminfo q; s2a_mem_query(th[i].src,&q);
+            if (q.attr!=1 || q.base+q.size<th[i].src+th[i].n) FAIL_CASE("live source pool+%#llx want attr 1 whole range got attr %u block %#llx+%#llx",
+                (unsigned long long)(th[i].src-pool),q.attr,(unsigned long long)(q.base-pool),(unsigned long long)q.size); }
+    }
+    while (live) { live--; if (call(0x05,th[live].dst,th[live].src,th[live].n,0,0)) FAIL_CASE("final unmap failed"); exited++; }
+    int attr_pages=0, stack_busy=0;
+    for (uint64_t p=pool;p<pool+POOL;p+=PG) { s2a_meminfo q; s2a_mem_query(p,&q); attr_pages+=q.attr!=0; }
+    for (uint64_t p=st;p<st+SR;) { s2a_meminfo q; s2a_mem_query(p,&q); if (q.state!=0) stack_busy++; if (!q.size) break; p=q.base+q.size; }
+    if (attr_pages||stack_busy) FAIL_CASE("after all exits: %d pool pages still borrowed, %d stack blocks busy",attr_pages,stack_busy);
+    printf("PASS thread-churn: host page %zu KB, created %d (shared-map %d / copy %d), exited %d, peak live %d, retries %d (max %d), 0 SDK aborts, 0 borrowed pages / busy stack blocks after exit\n",
+           __wrap_plat_page_size()>>10,created,n_alias,n_copy,exited,peak,retries,maxret);
+    free(used);
+    #undef PRNG
+    return 0;
+}
 static int case_stray_alias_refill(void) {
     arena_prepare(4u<<20,2u<<20,1u<<20);
     uint64_t a=(uintptr_t)arena_alias+0x1000, tmp=(uintptr_t)arena_map+0x1000;
@@ -1075,6 +1149,7 @@ int main(int argc,char **argv) {
     if (!strcmp(mode,"nvn-remap-ref")) return case_nvn_remap_ref();
     if (!strcmp(mode,"tmem-close-mapped")) return case_tmem_close_mapped();
     if (!strcmp(mode,"borrow-invariant")) return case_borrow_invariant();
+    if (!strcmp(mode,"thread-churn")) return case_thread_churn();
     if (!strcmp(mode,"stray-alias-refill")) return case_stray_alias_refill();
     if (!strcmp(mode,"readonly-punch-race")) return case_readonly_punch_race();
     if (!strcmp(mode,"nvn-stopworld")) return case_nvn_stopworld();
