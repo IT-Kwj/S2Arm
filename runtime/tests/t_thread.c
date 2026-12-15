@@ -18,7 +18,7 @@ static char g_cap[65536]; static size_t g_capn; static _Atomic int g_cap_on;
 #ifndef S2A_LOG_OUT_WEAK   // 安卓暂停夹具（runtime/tests/support/run_pause_wait_host.py）把 thread.c 与本文件拼进同一单元、thread.c 先带进了弱定义：那里不跑 ㉙，不再定义
 void s2a_log_out(int fd, const char *p, size_t n) {
     ssize_t w = write(fd, p, n); (void)w;
-    if (atomic_load(&g_cap_on) && (strstr(p, "同步调用") || strstr(p, "寄存器 x") || strstr(p, "键周围内存") || strstr(p, "客体回溯")) && g_capn + n < sizeof g_cap) { memcpy(g_cap + g_capn, p, n); g_capn += n; g_cap[g_capn] = 0; }
+    if (atomic_load(&g_cap_on) && (strstr(p, "同步调用") || strstr(p, "寄存器 x") || strstr(p, "键周围内存") || strstr(p, "客体回溯") || strstr(p, "[退避增量]")) && g_capn + n < sizeof g_cap) { memcpy(g_cap + g_capn, p, n); g_capn += n; g_cap[g_capn] = 0; }
 }
 #endif
 #include <stdatomic.h>
@@ -1175,6 +1175,104 @@ static int wl_case(void) {   // 子进程里跑，按产品缺省（S2A_CORES �
     }
     wp_cases();
     return bad; }
+static void yield_beat(int64_t at, const char *want) {
+    void s2a_yield_stat_heartbeat(void);
+    s2a_test_mono_set(at);
+    g_capn = 0; g_cap[0] = 0; atomic_store(&g_cap_on, 1);
+    s2a_yield_stat_heartbeat();
+    atomic_store(&g_cap_on, 0);
+    CHECK(want ? strstr(g_cap, want) != NULL : !g_capn, "退避心跳 %lld ns：期望 %s，实 %s",
+          (long long)at, want ? want : "不报", g_capn ? g_cap : "不报");
+}
+
+static void yield_beats(void) {
+    void s2a_test_yield_window(int);
+    const int64_t w = 10000000000LL;
+    const char *zero = "让步=0 直返=0 退避睡=0 让步睡_ns=0 短于20us=0 短睡=0 拉长=0 多睡_ns=0 过闸=0 闸睡=0 闸睡_ns=0";
+    // 首窗包含第 0 ns 的首轮。500 µs / 8 = 62,500 ns；短睡多等 250,000 - 20,000 ns。
+    yield_beat(w - 1, NULL);
+    yield_beat(w, "窗口_ms=10000 让步=51 直返=1 退避睡=1 让步睡_ns=62500 短于20us=0 短睡=201 拉长=1 多睡_ns=230000 过闸=201 闸睡=1 闸睡_ns=250000");
+    yield_beat(w, NULL);
+    uint64_t r[31] = {19999}; r[19] = 1;
+    svc_thread(0x0B, r);   // 短于 20 µs 仍算让出
+    r[0] = 100000; svc_thread(0x0B, r);
+    yield_beat(w + 500000, NULL);
+    yield_beat(2 * w, "窗口_ms=10000 让步=1 直返=1 退避睡=0 让步睡_ns=0 短于20us=1 短睡=1 拉长=0 多睡_ns=0 过闸=0 闸睡=0 闸睡_ns=0");
+    yield_beat(4 * w, "窗口_ms=20000 让步=0");
+    yield_beat(4 * w + 1, NULL);
+    r[0] = 0; r[19] = 2; svc_thread(0x0B, r);   // 结束前另起一轮，直返计数不能带到新局
+    s2a_test_yield_window(0);
+    yield_beat(6 * w, NULL);
+    s2a_test_yield_window(1);
+    yield_beat(7 * w - 1, NULL);
+    yield_beat(7 * w, zero);
+}
+
+// 使用独立子进程验证首次读取的组合。短睡直接走 SleepThread，不借用让步的判轮。
+static int yield_config_case(const char *both, const char *start, int y_us, int s_us) {
+    uint64_t s2a_test_yield_sleeps(void), s2a_test_sleep_bo(void);
+    setenv("S2A_CORES", "0", 1);
+    if (both) setenv("S2A_YIELD_BACKOFF", both, 1); else unsetenv("S2A_YIELD_BACKOFF");
+    if (start) setenv("S2A_YIELD_START_US", start, 1); else unsetenv("S2A_YIELD_START_US");
+    unsetenv("S2A_SLEEP_BACKOFF");
+    s2a_test_mono_set(0);
+    s2a_thread_main_init();
+    uint64_t r[31] = {0};
+    svc_thread(0x0B, r);
+    s2a_test_mono_set(1000LL * y_us - 1); svc_thread(0x0B, r);
+    CHECK(!s2a_test_yield_sleeps(), "单独起点前 1 ns 不睡");
+    s2a_test_mono_set(1000LL * y_us); svc_thread(0x0B, r);
+    int on = !both || strcmp(both, "0");
+    CHECK(s2a_test_yield_sleeps() == (uint64_t)on, "让步起点 %d µs（%s / %s）", y_us, both ? both : "-", start ? start : "-");
+    if (both && !strcmp(both, "750")) {
+        s2a_test_mono_set(6000000); svc_thread(0x0B, r);
+        yield_beat(10000000000LL, "退避睡=2 让步睡_ns=1000000");   // 2 ms / 8 加 6 ms / 8
+    }
+    for (int i = 0; i <= s_us; i += 10) {
+        uint64_t req[31] = {20000};
+        s2a_test_mono_set(11000000000LL + 1000LL * i); svc_thread(0x0B, req);
+        if (i == s_us - 10) CHECK(!s2a_test_sleep_bo(), "短睡未到起点不拉长");
+    }
+    CHECK(s2a_test_sleep_bo() == (uint64_t)on, "短睡独立起点 %d µs", s_us);
+    return bad;
+}
+
+// 在首次使用前设环境，用同一个宿主单调钟检查三个入口。逻辑时间零是合法起点。
+static int yield_start_case(void) {
+    void s2a_test_mono_set(int64_t);
+    uint64_t s2a_test_yield_sleeps(void), s2a_test_sleep_bo(void), s2a_test_spin_sleeps(void);
+    void s2a_spin_wait(uint64_t site);
+    setenv("S2A_CORES", "0", 1);
+    unsetenv("S2A_YIELD_BACKOFF"); unsetenv("S2A_SLEEP_BACKOFF");
+    unsetenv("S2A_SPIN_POLL"); unsetenv("S2A_SPIN");
+    setenv("S2A_YIELD_START_US", "500", 1); setenv("S2A_YIELD_FAST", "1", 1);
+    s2a_test_mono_set(0);
+    s2a_thread_main_init();
+    uint64_t y0 = s2a_test_yield_sleeps(), s0 = s2a_test_sleep_bo(), p0 = s2a_test_spin_sleeps();
+    for (int i = 0; i <= 50; i++) {
+        uint64_t r[31] = {0}; r[30] = 0x100;   // 时刻 0 也显式换调用点，首笔须走有进展直返
+        s2a_test_mono_set(i * 10000); svc_thread(0x0B, r);
+        if (i == 49) CHECK(s2a_test_yield_sleeps() == y0, "让步起点前不退避");
+    }
+    for (int i = 0; i <= 200; i++) {
+        uint64_t r[31] = {20000};
+        s2a_test_mono_set(1000000 + i * 10000); svc_thread(0x0B, r);
+        if (i == 199) CHECK(s2a_test_sleep_bo() == s0, "短睡仍等满 2 ms");
+    }
+    for (int i = 0; i <= 200; i++) {
+        s2a_test_mono_set(4000000 + i * 10000); s2a_spin_wait(0x100);
+        if (i == 199) CHECK(s2a_test_spin_sleeps() == p0, "自旋闸仍等满 2 ms");
+    }
+    uint64_t y = s2a_test_yield_sleeps() - y0, s = s2a_test_sleep_bo() - s0, p = s2a_test_spin_sleeps() - p0;
+    printf("  让步 500 µs、短睡 2 ms、自旋闸 2 ms：退避 %llu / %llu / %llu 次（期望 1 / 1 / 1）\n",
+           (unsigned long long)y, (unsigned long long)s, (unsigned long long)p);
+    CHECK(y == 1 && s == 1 && p == 1, "仅提前连续让步起点");
+    yield_beats();
+    CHECK(s2a_test_yield_sleeps() == y0 + 1 && s2a_test_sleep_bo() == s0 + 1 && s2a_test_spin_sleeps() == p0 + 1,
+          "心跳读取不清零收局累计");
+    return bad;
+}
+
 int main(void) {
     setenv("S2A_SCHED_DIAG", "1", 1);   // 调度计数 / 宿主侧持核长跑的用例（⑮ 等）要它：玩家局缺省关（#1842），本单测显式开；缺省关的行为由 ㉜ 单独测
     if (getenv("S2A_TEST_FOREIGN_TSD")) return foreign_tsd_before_init();
@@ -1185,6 +1283,21 @@ int main(void) {
                         "uninitialized guest TSD treated an unrelated host key as a guest owner"); }
     pthread_key_create(&g_key18, NULL); pthread_key_create(&g_keytls, NULL); pthread_key_create(&g_keytlr, NULL); pthread_key_create(&g_keygate, NULL);
     signal(SIGALRM, timeout_kill); alarm(TIMEOUT_S);
+    const struct { const char *both, *start; int yield_us, sleep_us; } starts[] = {
+        {NULL, NULL, 2000, 2000}, {"750", NULL, 2000, 2000}, {"250:900", "500", 500, 900},
+        {"250:900", "0", 900, 900}, {"1", "500us", 2000, 2000}, {"1", "-5", 2000, 2000},
+        {"1", "9999999999999999999", 2000, 2000}, {"0", "500", 500, 2000},
+    };
+    for (int i = -1; i < (int)(sizeof starts / sizeof starts[0]); i++) {
+        fflush(stdout); pid_t pid = fork();
+        if (pid == 0) {
+            bad = 0; g_case = "让步起点"; signal(SIGALRM, timeout_kill); alarm(TIMEOUT_S);
+            int rc = i < 0 ? yield_start_case() : yield_config_case(starts[i].both, starts[i].start, starts[i].yield_us, starts[i].sleep_us);
+            fflush(stdout); _exit(rc ? 1 : 0);
+        }
+        int st = 0;
+        CHECK(pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0, "让步起点子进程 %d 失败", i);
+    }
     for (int mode = 4; mode >= 0; mode--) {   // 4：不设 S2A_CORES（缺省档，各平台应同关）   // ㉓㉔㉕㉖：关 + 不让先（反证）/ 全部参与（S2A_CORES=1）/ 按需（=ondemand）/ 缺省（关、让先开）各一个子进程（cores_mode 进程内只读一次，必须在下面设 S2A_CORES=1 之前分出去）
         fflush(stdout); pid_t pid = fork();
         if (!pid) { g_case = "㉓㉔㉕㉖"; int rc_ = lite_case(mode); fflush(stdout); _exit(rc_ ? 1 : 0); }
