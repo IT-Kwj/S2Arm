@@ -6,16 +6,17 @@ NVN_SIZE_TOOL := $(NVN_SIZE_OUT)/tool/dsh_cmp.dll
 NVN_SIZE_ASSETS := $(NVN_SIZE_OUT)/assets
 NVN_SIZE_BINARY ?= $(BUILD)/tests/t_nvn_size_abi
 # 工具源文件 = 这几个目录下跟踪的 + 未忽略的新文件（同 rg --files 的口径，但只用 git，不依赖 rg：
-#   机器没装 rg 时 $(shell rg …) 只报错、清单为空，工具改了也不重编，单测用旧工具照绿）
+#   机器没装 rg 时 $(shell rg …) 只报错、清单为空，工具改了也不重编，单测用旧工具照绿）。
+#   列不出来只在真要编工具时报错（放配方里）：别的 make 目标在 tar 拷出的非 git 树里照常（tests/space_path_test.sh）
 NVN_SIZE_TOOL_DIRS := graphics/tools/direct/dsh translator/dmsh_xlate graphics/widen/shader \
     compat/tree/src/Ryujinx.Graphics.Shader compat/tree/src/Spv.Generator compat/tree/src/Ryujinx.Common
 NVN_SIZE_TOOL_GIT_SOURCES := $(shell git ls-files --cached --others --exclude-standard -- \
     $(foreach d,$(NVN_SIZE_TOOL_DIRS),'$(d)/*.cs' '$(d)/*.csproj' '$(d)/*.glsl'))
-$(if $(NVN_SIZE_TOOL_GIT_SOURCES),,$(error nvn_size_abi：git ls-files 没列出工具源文件（不在 git 检出里？），无法判断工具要不要重编))
 NVN_SIZE_TOOL_SOURCES := $(NVN_SIZE_TOOL_GIT_SOURCES) graphics/widen/SpirvCbufUseText.cs \
     tests/direct_resolution_assets/Program.cs tests/direct_resolution_assets/DirectResolutionAssets.csproj \
     compat/tree/Directory.Build.props compat/tree/Directory.Packages.props
 $(NVN_SIZE_TOOL): $(NVN_SIZE_TOOL_SOURCES) graphics/nvn/gfx/nvn/dmsh_chain.h
+	$(if $(NVN_SIZE_TOOL_GIT_SOURCES),,$(error nvn_size_abi：git ls-files 没列出工具源文件（不在 git 检出里？），无法判断工具要不要重编))
 	@mkdir -p $(NVN_SIZE_OUT)
 	dotnet build tests/direct_resolution_assets/DirectResolutionAssets.csproj -c Release -nodeReuse:false -p:UseSharedCompilation=false \
 	  --artifacts-path $(NVN_SIZE_OUT)/dotnet -o $(NVN_SIZE_OUT)/tool \
