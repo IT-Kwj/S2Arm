@@ -151,13 +151,13 @@ int main(void) {
     CHECK(strstr(why, "524288") && strstr(why, "fs"), "large texture array reports exact count and stage");
     nvn_vk_program_free(&p);
     {
-        const unsigned lengths[] = {1, 64, 65, 65535, 65536, 1048576};
+        const unsigned lengths[] = {1, 256, 257, 65535, 65536, 1048576};
         for (unsigned i = 0; i < sizeof lengths / sizeof lengths[0]; ++i) {
             char binding[192], number[24];
             snprintf(binding, sizeof binding, "{\"stage\":\"vs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":0,\"count\":%u}", lengths[i]);
             snprintf(number, sizeof number, "%u", lengths[i]); why[0] = 0;
             int parsed = parse_json(binding, &p, why, sizeof why);
-            if (lengths[i] <= 64) CHECK(parsed == 0 && p.bindings[0].count == lengths[i], "array at or below limit retains count");
+            if (lengths[i] <= 256) CHECK(parsed == 0 && p.bindings[0].count == lengths[i], "array at or below limit retains count");
             else CHECK(parsed != 0 && strstr(why, number) && strstr(why, "vs"), "oversized array retains count and stage in rejection");
             nvn_vk_program_free(&p);
         }

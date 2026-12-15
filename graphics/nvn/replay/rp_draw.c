@@ -174,10 +174,10 @@ static uint32_t ubo_word(int st, unsigned reg, unsigned off) {
     return h;
 }
 // 打包句柄（Ryujinx ReadPackedId）：自己这个字（采样器号字左移 20）或上同一句柄另一半的字（pair_sid 时左移 20）
-static uint32_t ubo_packed(int st, const struct rp_uword *w) {
-    uint32_t h = ubo_word(st, w->reg, w->off);
+static uint32_t ubo_packed_at(int st, const struct rp_uword *w, unsigned add) {
+    uint32_t h = ubo_word(st, w->reg, (unsigned)w->off + add);
     if (w->sid) h <<= 20;
-    if (w->pair) { uint32_t o = ubo_word(st, w->pair_reg, w->pair_off); h |= w->pair_sid ? o << 20 : o; }
+    if (w->pair) { uint32_t o = ubo_word(st, w->pair_reg, (unsigned)w->pair_off + add); h |= w->pair_sid ? o << 20 : o; }
     return h;
 }
 // 这一项这一笔的纹理号 / 采样器号（宿主登记表里的号）。NULL = 取到；否则是跳过这笔的原因。
@@ -190,16 +190,18 @@ static uint32_t ubo_packed(int st, const struct rp_uword *w) {
 //   采样器号取 handle >> 20，即 贴图字高 12 位 | 立即数池下标。贴图字高 12 位为 0 时就是立即数；c2 分离贴图表的槽与游戏 UBO 里的字两种来源共用这一处。
 //   imm 不再掩：合同内 ≤ 4095（解析与库校验都拒更大的），越界的值落到没登记的号（片 6 起绑默认采样器），不折回低位去绑别的采样器。
 static inline int const_samp_id(uint32_t tex_word, unsigned imm) { return (int)(((tex_word >> 20) & NVN_GPU_SAMP2_ID_MASK) | imm); }
-static const char *usrc_ids(int st, const struct rp_usrc *u, int *tid, int *sid) {
-    *tid = (int)(ubo_packed(st, &u->tex) & 0xFFFFF) + rp_S.tex_base;
-    if (u->samp_kind == NVN_RB_SAMPU) *sid = (int)(ubo_packed(st, &u->samp) >> 20) + rp_S.samp_base;
-    else if (u->samp_kind == NVN_RB_SAMPI) *sid = u->samp_pool ? const_samp_id(ubo_packed(st, &u->tex), u->samp_reg) + rp_S.samp_base : u->samp_reg;
+// add = 数组元素在常量缓冲里的字节偏移（NVN_RB_TEXU 数组第 k 项在 UBO 基础偏移 + 8k，句柄 8 字节一项）；单值句柄传 0。
+static const char *usrc_ids_at(int st, const struct rp_usrc *u, unsigned add, int *tid, int *sid) {
+    *tid = (int)(ubo_packed_at(st, &u->tex, add) & 0xFFFFF) + rp_S.tex_base;
+    if (u->samp_kind == NVN_RB_SAMPU) *sid = (int)(ubo_packed_at(st, &u->samp, add) >> 20) + rp_S.samp_base;
+    else if (u->samp_kind == NVN_RB_SAMPI) *sid = u->samp_pool ? const_samp_id(ubo_packed_at(st, &u->tex, add), u->samp_reg) + rp_S.samp_base : u->samp_reg;
     else if (u->samp_kind == NVN_RB_SAMP) {
         if (u->samp_reg >= 128 || !rp_S.samp_bound[st][u->samp_reg]) return "separate_sampler_unbound";
         *sid = (int)(rp_S.samp[st][u->samp_reg] >> 20);
     } else *sid = rp_S.samp_base;
     return NULL;
 }
+static const char *usrc_ids(int st, const struct rp_usrc *u, int *tid, int *sid) { return usrc_ids_at(st, u, 0, tid, sid); }
 
 // 布局项分离采样器来源 src_reg2 的形状（nvn_backend.h）：UINT16_MAX = 无；0..127 = NVN 采样器槽；
 //   NVN_GPU_SAMP2_CONST | 12 位池下标 = 着色器里的立即数采样器池下标（#1594，标记位与下标位之外必须为 0）。别的值认不出，调用方具名跳过。
@@ -947,10 +949,13 @@ static uint32_t gs_tstrip_expand_ix(const uint8_t *src, uint32_t isz, uint32_t c
     return o;
 }
 
-// 贴图数组（着色器按运行时下标取句柄）的各项：每个阶段至多一个数组，至多 RP_TEXARR_MAX 项。
+// 贴图数组（着色器按运行时下标取句柄）的各项：每个阶段可有多组数组（BindlessToArray 对每个句柄来源各出一个描述符），
+//   每组至多 RP_TEXARR_MAX 项、每阶段合计至多 RP_TEXARR_TOTAL 项（展开后绑定条数受 RP_BIND_MAX 限制）。
 // 数组第 k 项 = 驱动句柄表的第 k 个 8 字节项；贴图槽 s 的句柄在第 4 + s 项，前 4 项与没绑的槽读作池里的第 0 项（同单个贴图槽没绑时的口径）
-enum { RP_TEXARR_MAX = 64, RP_HANDLE_TABLE_FIRST_SLOT = 4 };
-static nvn_gpu_view g_av[RP_PROG_STAGES][RP_TEXARR_MAX]; static nvn_gpu_samp g_as[RP_PROG_STAGES][RP_TEXARR_MAX];
+enum { RP_TEXARR_MAX = 256, RP_TEXARR_TOTAL = 512, RP_HANDLE_TABLE_FIRST_SLOT = 4 };
+static nvn_gpu_view g_av[RP_PROG_STAGES][RP_TEXARR_TOTAL]; static nvn_gpu_samp g_as[RP_PROG_STAGES][RP_TEXARR_TOTAL];
+// 每个布局项那组数组在本阶段平铺区里的起点（只有 count>1 的数组项会写；每笔解析数组时重写）
+static uint16_t g_aoff[RP_PROG_STAGES][RP_PROG_ENT_MAX];
 
 // 后端能力表在设备生命周期里是不变的，但取一次要拿后端全局锁并整份拷贝：真机上常量缓冲暂存一帧约 3700 次，
 // 每次取一遍能力表就是 3700 次加锁（和提交完成线程抢同一把锁）。这里取一次就记住，会话重开（rp_draw_reset）再取。
@@ -1073,6 +1078,22 @@ static int alloc_copy(nvn_gpu_cmd c, uint64_t n, const void *src, nvn_gpu_slice 
     if (!nvn_gpu_ok(rc) || !sl->cpu) { arena_fail_detail(rc, &err, n); return 0; }
     if (src) memcpy(sl->cpu, src, (size_t)n); else memset(sl->cpu, 0, (size_t)n);
     if (a0) { const uint64_t a2 = dt_now(); g_bt[6] += a1 - a0; g_bt[7] += a2 - a1; }
+    return 1;
+}
+
+// 未绑的用户常量缓冲：iOS / Ryujinx 让它读到全零（zero bank / dummy UBO），不跳整笔（真机火纹有阶段只绑部分 UBO，
+//   着色器静态引用但运行时分支不用的槽没绑；跳过会让整笔模型 / 场景绘制消失）。每段缓存一份全零 64 KiB 片（按设备 max_ubo_range 截短）。
+static int zero_ubo_get(nvn_gpu_cmd c, nvn_gpu_slice *sl, uint64_t *len_out) {
+    static nvn_gpu_cmd zc; static uint64_t zseg; static nvn_gpu_slice zsl; static uint64_t zlen;
+    const nvn_gpu_caps *cp = caps_cached();
+    uint64_t len = 0x10000u;
+    if (cp->max_ubo_range && len > cp->max_ubo_range) len = cp->max_ubo_range;
+    if (!len) return 0;
+    if (zc != c || zseg != rp_seg_serial() || zlen != len) {
+        if (!alloc_copy(c, len, NULL, &zsl)) return 0;
+        zc = c; zseg = rp_seg_serial(); zlen = len;
+    }
+    *sl = zsl; *len_out = len;
     return 1;
 }
 
@@ -2105,16 +2126,21 @@ static int fast_items_ok(const struct rp_rec *R, const struct rp_prog *pg, int p
             const uint32_t cnt = e->count > 1 ? e->count : 1;
             if (e->count > RP_TEXARR_MAX || i >= RP_PROG_ENT_MAX) return 0;
             const uint32_t at = g_lb[pi].bof[i];
-            if ((uint64_t)at + cnt > g_lb[pi].n || at >= RP_PROG_ENT_MAX) return 0;
+            if ((uint64_t)at + cnt > g_lb[pi].n || at >= RP_BIND_MAX) return 0;
             const nvn_gpu_binding *pb = &g_lb[pi].b[at];
-            if (e->count > 1) { for (uint32_t k = 0; k < cnt; k++) if (!g_av[pi][k] || !g_as[pi][k] || pb[k].u.ts.view != g_av[pi][k] || pb[k].u.ts.samp != g_as[pi][k]) return 0; }
+            if (e->count > 1) {
+                if (pi >= RP_PROG_STAGES) return 0;
+                const uint32_t ab = g_aoff[pi][i];
+                if ((uint64_t)ab + cnt > RP_TEXARR_TOTAL) return 0;
+                for (uint32_t k = 0; k < cnt; k++) if (!g_av[pi][ab + k] || !g_as[pi][ab + k] || pb[k].u.ts.view != g_av[pi][ab + k] || pb[k].u.ts.samp != g_as[pi][ab + k]) return 0;
+            }
             else if (!tv[i] || !ts[i] || pb->u.ts.view != tv[i] || pb->u.ts.samp != ts[i]) return 0;
             break; }
         case NVN_RB_IMG: {
             if (e->cls == NVN_GPU_RES_IMAGE_TBUF) return 0;   // 缓冲视图每笔重新建（且要登记写回），同 TBUF
             if (!tv[i] || i >= RP_PROG_ENT_MAX) return 0;
             const uint32_t at = g_lb[pi].bof[i];
-            if ((uint64_t)at + 1 > g_lb[pi].n || at >= RP_PROG_ENT_MAX || g_lb[pi].b[at].u.view != tv[i]) return 0;
+            if ((uint64_t)at + 1 > g_lb[pi].n || at >= RP_BIND_MAX || g_lb[pi].b[at].u.view != tv[i]) return 0;
             break; }
         default: break;
         }
@@ -2260,7 +2286,7 @@ static __attribute__((noinline)) int bind_drv2(nvn_gpu_cmd c, int st, nvn_gpu_bi
 
 static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st, uint32_t base_instance,
                          const nvn_gpu_view *tv, const nvn_gpu_samp *ts, const uint64_t *uboa, const void *rec) {
-    nvn_gpu_binding b[RP_PROG_ENT_MAX]; uint32_t n = 0;
+    nvn_gpu_binding b[RP_BIND_MAX]; uint32_t n = 0;
     // 图形阶段的这一组：顶点存储拆分的计算版（g_bind_vac）状态也取 st = 0 的槽，但绑在计算管线上，不进图形阶段的沿用 / 预解析缓存（那些按图形程序的布局项编号）
     const int gfx = st < RP_PROG_STAGES && !g_bind_vac;
     int has_tbuf = 0, npool = 0;
@@ -2324,6 +2350,7 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
             if (pr < 0 || i >= RP_PROG_ENT_MAX || !g_ptd[pr][i]) return skip("pool_table_unresolved", rec);
             npool++; continue;
         }
+        if (n >= RP_BIND_MAX) return skip("too_many_bindings", rec);
         nvn_gpu_binding *o = &b[n];
         nvn_gpu_slice sl;
         if (keep && !(patch_ubo && e->src_kind == NVN_RB_CBUF) && e->src_kind != NVN_RB_SBUFP && e->src_kind != NVN_RB_UBOA && e->src_kind != NVN_RB_SBUFQ &&
@@ -2474,7 +2501,12 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
                 const uint64_t cbuf_t0 = btm ? dt_now() : 0;
                 const p_bind_buf *ub = &rp_S.ubo[st][e->src_reg];
                 if (gfx && i < RP_PROG_ENT_MAX) g_lb[pi].ub_staged[i] = 0;
-                if (!ub->addr || !ub->size) return skip("uniform_buffer_unbound", rec);
+                if (!ub->addr || !ub->size) {
+                    uint64_t zlen = 0;
+                    if (!zero_ubo_get(c, &sl, &zlen)) return skip("arena_alloc_failed", rec);
+                    o->u.b.buf = sl.buf; o->u.b.off = sl.off; o->u.b.len = zlen;
+                    break;
+                }
                 // 用户常量缓冲声明为 64 KiB（MAX_UNIFORM_BUFFER_SIZE、Ryujinx ConstantBufferSize）。
                 const uint64_t len = cbuf_len(ub);   // 与准备阶段同一个有效长度
                 const nvn_gpu_caps *cp = caps_cached();
@@ -2515,13 +2547,16 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
                 if (e->cls != NVN_GPU_RES_TBUF || !tv[i]) return skip("tbuf_view_unresolved", rec);
                 has_tbuf = 1; o->u.view = tv[i]; break; }
             case NVN_RB_TEX: case NVN_RB_TEXU: {
-                if (e->count > 1) {   // 贴图数组：逐项绑（视图与采样器已在开通道前取好，放在 g_av / g_as）
-                    if (n + e->count > RP_PROG_ENT_MAX) return skip("too_many_bindings", rec);
+                if (e->count > 1) {   // 贴图数组：逐项绑（视图与采样器已在开通道前取好，放在 g_av / g_as 的本组平铺区）
+                    if (e->count > RP_TEXARR_MAX || n + e->count > RP_BIND_MAX || pi >= RP_PROG_STAGES || i >= RP_PROG_ENT_MAX)
+                        return skip("too_many_bindings", rec);
+                    const uint32_t ab = g_aoff[pi][i];
+                    if ((uint64_t)ab + e->count > RP_TEXARR_TOTAL) return skip("texture_array_unsupported_shape", rec);
                     for (uint32_t k = 0; k < e->count; k++) {
-                        if (!g_av[pi][k]) return skip("texture_slot_unresolved", rec);
-                        if (!g_as[pi][k]) return skip("sampler_slot_unresolved", rec);
+                        if (!g_av[pi][ab + k]) return skip("texture_slot_unresolved", rec);
+                        if (!g_as[pi][ab + k]) return skip("sampler_slot_unresolved", rec);
                         nvn_gpu_binding *ok = &b[n + k]; memset(ok, 0, sizeof *ok); ok->ent = (uint16_t)i; ok->cls = e->cls; ok->elem = k;
-                        ok->u.ts.view = g_av[pi][k]; ok->u.ts.samp = g_as[pi][k];
+                        ok->u.ts.view = g_av[pi][ab + k]; ok->u.ts.samp = g_as[pi][ab + k];
                     }
                     n += e->count - 1;   // 循环末尾再加 1
                     break;
@@ -2802,10 +2837,20 @@ static void rs_pre_draw(nvn_gpu_cmd c, const struct rp_prog *pg) {
     for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < pg->nent[st] && n < RSN; i++) {
         const nvn_gpu_layout_ent *e = &rp_prog_ent(pg, st)[i];
         if (e->src_kind == NVN_RB_TEXU) {
-            int tid = 0, sid = 0;
-            if (e->count != 1 || e->src_reg2 >= pg->nusrc || usrc_ids(st, &pg->usrc[e->src_reg2], &tid, &sid)) continue;
-            const char *why = rs_read_why(pg, st, i);
-            if (why) { ids[n] = tid; whys[n++] = why; }
+            if (e->src_reg2 >= pg->nusrc) continue;
+            const struct rp_usrc *u = &pg->usrc[e->src_reg2];
+            if (e->count > 1) {
+                for (uint32_t k = 0; k < e->count && n < RSN; k++) {
+                    int tid = 0, sid = 0;
+                    if (usrc_ids_at(st, u, 8u * k, &tid, &sid)) continue;
+                    ids[n] = tid; whys[n++] = "被句柄数组读";
+                }
+            } else if (e->count == 1) {
+                int tid = 0, sid = 0;
+                if (usrc_ids(st, u, &tid, &sid)) continue;
+                const char *why = rs_read_why(pg, st, i);
+                if (why) { ids[n] = tid; whys[n++] = why; }
+            }
         } else if (e->src_kind == NVN_RB_TEX && e->count > 1) {
             for (uint32_t k = 0; k < e->count && n < RSN; k++) {
                 int slot = (int)(e->src_reg + k) - RP_HANDLE_TABLE_FIRST_SLOT;
@@ -3513,7 +3558,7 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
 afbc_draw_rebind:;
     const uint64_t afbc_before = afbc_generation();
     char tl[520]; size_t tn = 0; tl[0] = 0;   // 逐笔日志用：这笔采样的贴图
-    int narr[RP_PROG_STAGES] = {0};
+    uint32_t arr_n[RP_PROG_STAGES] = {0};   // 本阶段已用的平铺数组槽位（多组数组顺序排）
     DT(RP_PERF_D_PREP);
     if (rp_rs_on() && rp_rs_live()) rs_pre_draw(c, g_prog);   // 内部分辨率：取视图之前把这笔不安全地读的缩放图换回原尺寸（关着时一句返回）
     const int prebind = split_ubo && !g_log_left && rp_sample_pin_begin && rp_sample_pin_end;
@@ -3565,8 +3610,31 @@ afbc_draw_rebind:;
             continue;
         }
         if (e->src_kind == NVN_RB_TEXU) {   // 句柄在用户常量缓冲里：读句柄，取视图 / 采样器走与 NVN_RB_TEX 同一组函数
-            if (e->count != 1 || e->src_reg2 >= g_prog->nusrc) { skip("uniform_handle_shape", rec); goto draw_done; }
-            int tid = 0, sid = 0; const char *bad = usrc_ids(st, &g_prog->usrc[e->src_reg2], &tid, &sid);
+            if (e->src_reg2 >= g_prog->nusrc) { skip("uniform_handle_shape", rec); goto draw_done; }
+            const struct rp_usrc *const u = &g_prog->usrc[e->src_reg2];
+            if (e->count > 1) {   // UBO 里的贴图句柄数组：第 k 项在 uboOffset + 8k（BindlessToArray 的 NVN_RB_TEXU 数组）
+                if (e->count > RP_TEXARR_MAX || arr_n[st] + e->count > RP_TEXARR_TOTAL) { skip("uniform_handle_array_unsupported_shape", rec); goto draw_done; }
+                const uint32_t ab = arr_n[st]; arr_n[st] += e->count; g_aoff[st][i] = (uint16_t)ab;
+                for (uint32_t k = 0; k < e->count; k++) {
+                    int tid = 0, sid = 0;
+                    const char *bad = usrc_ids_at(st, u, 8u * k, &tid, &sid);
+                    if (bad) { skip(bad, rec); goto draw_done; }
+                    int unb = 0;
+                    g_av[st][ab + k] = sampled_view(g_prog, lib_retry, &unb, 1, tid, rp_prog_dtt(g_prog, st)[i], rp_prog_dcls(g_prog, st)[i], 0, c, NULL);
+                    if (unb) {
+                        const struct rp_prog *np = lib_fallback_graphics(g_prog, &lib_retry, prim, rt, prebind);
+                        if (np) { g_prog = np; rp_pso_dirty = 1; goto draw_rebind; }
+                        if (unb == RP_DECL_NUMERIC_MISMATCH) { skip("sampled_numeric_fallback_failed", rec); goto draw_done; }
+                        g_av[st][ab + k] = rp_view_by_ubo_handle_decl(tid, rp_prog_dtt(g_prog, st)[i], rp_prog_dcls(g_prog, st)[i], c, NULL);
+                    }
+                    const int const_samp = u->samp_pool;
+                    g_as[st][ab + k] = const_samp ? rp_samp_for_const_handle(sid, tid, rp_S.samp_base, rp_S.samp_pool_n) : rp_samp_or_default(sid, tid);
+                    if (!g_as[st][ab + k] && const_samp) { skip("const_sampler_unresolved", rec); goto draw_done; }
+                }
+                continue;
+            }
+            if (e->count != 1) { skip("uniform_handle_shape", rec); goto draw_done; }
+            int tid = 0, sid = 0; const char *bad = usrc_ids(st, u, &tid, &sid);
             if (bad) { skip(bad, rec); goto draw_done; }
             int unb = 0;
             tv[st][i] = sampled_view(g_prog, lib_retry, &unb, 1, tid, rp_prog_dtt(g_prog, st)[i], rp_prog_dcls(g_prog, st)[i], 0, c, NULL);
@@ -3578,7 +3646,7 @@ afbc_draw_rebind:;
             }   // 没登记的号绑零贴图（Ryujinx null 贴图），不跳整笔
             // 立即数采样器池下标（#1594 片 3）：号没登记 = Ryujinx 的空采样器，绑默认采样器、整笔照画（片 6，不拿别的已登记采样器顶替）；
             //   登记了但后端建不出的仍具名跳过。samp_pool = 0（离线库登记号）口径不变
-            const int const_samp = g_prog->usrc[e->src_reg2].samp_pool;
+            const int const_samp = u->samp_pool;
             ts[st][i] = const_samp ? rp_samp_for_const_handle(sid, tid, rp_S.samp_base, rp_S.samp_pool_n) : rp_samp_or_default(sid, tid);
             if (!ts[st][i] && const_samp) { skip("const_sampler_unresolved", rec); goto draw_done; }
             if (g_log_left && tn < sizeof tl - 40) tn += (size_t)snprintf(tl + tn, sizeof tl - tn, " u%d.%u+%#x=#%d/s%d", st, (unsigned)e->src_reg, (unsigned)e->src_off, tid, sid);
@@ -3609,24 +3677,25 @@ afbc_draw_rebind:;
             skip("separate_texture_shape", rec); goto draw_done;
         }
         if (e->count > 1) {
-            if (e->count > RP_TEXARR_MAX || narr[st]++) { skip("texture_array_unsupported_shape", rec); goto draw_done; }
+            if (e->count > RP_TEXARR_MAX || arr_n[st] + e->count > RP_TEXARR_TOTAL) { skip("texture_array_unsupported_shape", rec); goto draw_done; }
+            const uint32_t ab = arr_n[st]; arr_n[st] += e->count; g_aoff[st][i] = (uint16_t)ab;
             for (uint32_t k = 0; k < e->count; k++) {
                 int slot = (int)(e->src_reg + k) - RP_HANDLE_TABLE_FIRST_SLOT;
                 uint64_t hk = slot >= 0 && slot < 32 ? rp_S.tex[st][slot] : 0;
                 int unb = 0;
-                g_av[st][k] = sampled_view(g_prog, lib_retry, &unb, 0, hk ? (int)(hk & 0xFFFFF) : rp_S.tex_base, rp_prog_dtt(g_prog, st)[i], rp_prog_dcls(g_prog, st)[i], 1, c, NULL);
+                g_av[st][ab + k] = sampled_view(g_prog, lib_retry, &unb, 0, hk ? (int)(hk & 0xFFFFF) : rp_S.tex_base, rp_prog_dtt(g_prog, st)[i], rp_prog_dcls(g_prog, st)[i], 1, c, NULL);
                 if (unb) {
                     const struct rp_prog *np = lib_fallback_graphics(g_prog, &lib_retry, prim, rt, prebind);
                     if (np) { g_prog = np; rp_pso_dirty = 1; goto draw_rebind; }
-                    g_av[st][k] = rp_view_by_id_decl(hk ? (int)(hk & 0xFFFFF) : rp_S.tex_base, rp_prog_dtt(g_prog, st)[i], rp_prog_dcls(g_prog, st)[i], 1, c, NULL);
+                    g_av[st][ab + k] = rp_view_by_id_decl(hk ? (int)(hk & 0xFFFFF) : rp_S.tex_base, rp_prog_dtt(g_prog, st)[i], rp_prog_dcls(g_prog, st)[i], 1, c, NULL);
                 }
-                g_as[st][k] = rp_samp_or_default(hk ? (int)(hk >> 20) : rp_S.samp_base, hk ? (int)(hk & 0xFFFFF) : rp_S.tex_base);
-                if (hk && !g_as[st][k]) { skip("sampler_slot_unresolved", rec); goto draw_done; }
+                g_as[st][ab + k] = rp_samp_or_default(hk ? (int)(hk >> 20) : rp_S.samp_base, hk ? (int)(hk & 0xFFFFF) : rp_S.tex_base);
+                if (hk && !g_as[st][ab + k]) { skip("sampler_slot_unresolved", rec); goto draw_done; }
             }
             // 已知声明的空元素直接取同类型零贴图；未知声明沿用首个有效视图。采样器仍共用首个有效项。
             { nvn_gpu_view fv = NULL; nvn_gpu_samp fs = NULL;
-              for (uint32_t k = 0; k < e->count && !(fv && fs); k++) { if (!fv) fv = g_av[st][k]; if (!fs) fs = g_as[st][k]; }
-              for (uint32_t k = 0; k < e->count; k++) { if (!g_av[st][k] && !rp_prog_dtt(g_prog, st)[i]) g_av[st][k] = fv; if (!g_as[st][k]) g_as[st][k] = fs; } }
+              for (uint32_t k = 0; k < e->count && !(fv && fs); k++) { if (!fv) fv = g_av[st][ab + k]; if (!fs) fs = g_as[st][ab + k]; }
+              for (uint32_t k = 0; k < e->count; k++) { if (!g_av[st][ab + k] && !rp_prog_dtt(g_prog, st)[i]) g_av[st][ab + k] = fv; if (!g_as[st][ab + k]) g_as[st][ab + k] = fs; } }
             continue;
         }
         struct rp_sample_slot *slot = prebind && e->count == 1 && e->cls == NVN_GPU_RES_TEX_SAMP && e->src_reg2 == UINT16_MAX
@@ -3712,8 +3781,8 @@ afbc_draw_rebind:;
     DT(RP_PERF_D_TEX);
     // 按这一笔真正取到的视图和池快照落清除，避免再按槽号推断采样来源。挂起表为空时不收集。
     if (rp_pass_parked()) {
-        // 每阶段至多有一组定长数组，每个其余布局项至多一个视图或池快照。
-        static rp_pass_read rd[RP_PROG_STAGES * (RP_PROG_ENT_MAX + RP_TEXARR_MAX)];
+        // 每阶段的数组平铺区（多组数组合计 RP_TEXARR_TOTAL）+ 其余布局项各至多一个视图或池快照。
+        static rp_pass_read rd[RP_PROG_STAGES * (RP_PROG_ENT_MAX + RP_TEXARR_TOTAL)];
         int nr = 0;
         for (int st = 0; st < RP_PROG_STAGES; st++)
             for (uint32_t i = 0; i < g_prog->nent[st]; i++) {
@@ -3722,10 +3791,11 @@ afbc_draw_rebind:;
                     rd[nr++] = (rp_pass_read){.pool = g_ptd[st][i]};
                     continue;
                 }
-                if (e->src_kind == NVN_RB_TEX && e->count > 1) {
+                if ((e->src_kind == NVN_RB_TEX || e->src_kind == NVN_RB_TEXU) && e->count > 1) {
+                    const uint32_t ab = g_aoff[st][i];
                     for (uint32_t k = 0; k < e->count; k++) {
-                        nvn_gpu_tex tex = nvn_gpu_view_texture(g_av[st][k]);
-                        if (tex) rd[nr++] = (rp_pass_read){.tex = tex, .view = g_av[st][k]};
+                        nvn_gpu_tex tex = nvn_gpu_view_texture(g_av[st][ab + k]);
+                        if (tex) rd[nr++] = (rp_pass_read){.tex = tex, .view = g_av[st][ab + k]};
                     }
                 } else if (tv[st][i]) {
                     nvn_gpu_tex tex = nvn_gpu_view_texture(tv[st][i]);
@@ -3772,7 +3842,7 @@ afbc_draw_rebind:;
                     } else if (e->src_kind == NVN_RB_IMG) {
                         ACCESS_READ(compute_read_view(tv[st][i]));
                     } else if (e->src_kind == NVN_RB_TEX || e->src_kind == NVN_RB_TEXU || texel_tmp(e)) {
-                        if (e->count > 1) { for (uint32_t k = 0; k < e->count && !need; k++) ACCESS_READ(compute_read_view(g_av[st][k])); }
+                        if (e->count > 1) { const uint32_t ab = g_aoff[st][i]; for (uint32_t k = 0; k < e->count && !need; k++) ACCESS_READ(compute_read_view(g_av[st][ab + k])); }
                         else ACCESS_READ(compute_read_view(tv[st][i]));
                     }
                 }
@@ -3827,9 +3897,16 @@ afbc_draw_rebind:;
                       int ids[2 * RP_TEXARR_MAX]; int nid = 0;
                       if (e->src_kind == NVN_RB_TEXU) {
                           cacheable = 0;
-                          int tid = 0, sid = 0;
-                          if (e->src_reg2 >= g_prog->nusrc || usrc_ids(st, &g_prog->usrc[e->src_reg2], &tid, &sid)) { ok = 0; break; }
-                          ids[nid++] = tid;
+                          if (e->src_reg2 >= g_prog->nusrc) { ok = 0; break; }
+                          const struct rp_usrc *u = &g_prog->usrc[e->src_reg2];
+                          const uint32_t cnt = e->count > 1 ? e->count : 1;
+                          if (nid + cnt > (int)(sizeof ids / sizeof ids[0])) { ok = 0; break; }
+                          for (uint32_t k = 0; k < cnt; k++) {
+                              int tid = 0, sid = 0;
+                              if (usrc_ids_at(st, u, e->count > 1 ? 8u * k : 0, &tid, &sid)) { ok = 0; break; }
+                              ids[nid++] = tid;
+                          }
+                          if (!ok) break;
                       } else if (e->src_kind == NVN_RB_TEX) {
                           uint32_t cnt = e->count > 1 ? e->count : 1;
                           if (cnt > sizeof ids / sizeof ids[0]) { ok = 0; break; }
@@ -4469,6 +4546,7 @@ static const char k_cs_skipped[] = "", k_cs_rebind[] = "";
 static const char *compute_views(nvn_gpu_cmd c, const struct rp_prog **pgp, int st, int *lib_retry, nvn_gpu_view *tv, nvn_gpu_samp *ts,
                                  tex_t *img_snap, const tex_t **images, const void *rec) {
     const struct rp_prog *pg = *pgp;
+    uint32_t arr_n = 0;   // 计算阶段数组的平铺起点（pi=0；g_aoff[0] 与 bind_stage_at 的 pi=0 对齐）
     for (uint32_t i = 0; i < pg->nent[0]; i++) { const nvn_gpu_layout_ent *e = &pg->ent[0][i];
         if (e->src_kind == NVN_RB_TBUF) {
             rp_pass_flush(c);
@@ -4503,18 +4581,61 @@ static const char *compute_views(nvn_gpu_cmd c, const struct rp_prog **pgp, int 
             continue;
         }
         if (e->src_kind == NVN_RB_TEXU) {   // 贴图字在游戏用户常量缓冲里的类型 3 句柄（#1594 片 10）：读法、采样器号、没登记 / 建不出的处理与图形阶段同一份
-            if (e->count != 1 || e->src_reg2 >= pg->nusrc) return "uniform_handle_shape";
-            int tid = 0, sid = 0; const char *bad = usrc_ids(st, &pg->usrc[e->src_reg2], &tid, &sid);   // 常量缓冲取这一阶段（派发 5 / 顶点转计算 0）绑的那一份
+            if (e->src_reg2 >= pg->nusrc) return "uniform_handle_shape";
+            const struct rp_usrc *u = &pg->usrc[e->src_reg2];
+            if (e->count > 1) {   // 用户常量缓冲里的贴图句柄数组（BindlessToArray 的 NVN_RB_TEXU 数组）：第 k 项在 uboOffset + 8k
+                if (e->count > RP_TEXARR_MAX || arr_n + e->count > RP_TEXARR_TOTAL) return "uniform_handle_array_unsupported_shape";
+                const uint32_t ab = arr_n; arr_n += e->count; g_aoff[0][i] = (uint16_t)ab;
+                for (uint32_t k = 0; k < e->count; k++) {
+                    int tid = 0, sid = 0;
+                    const char *bad = usrc_ids_at(st, u, 8u * k, &tid, &sid);
+                    if (bad) return bad;
+                    int unb = 0;
+                    g_av[0][ab + k] = sampled_view(pg, *lib_retry, &unb, 1, tid, pg->dtt[0][i], pg->dcls[0][i], 0, c, NULL);
+                    if (unb) {
+                        const struct rp_prog *np = lib_fallback_compute(pg, lib_retry);
+                        if (np) { *pgp = np; return k_cs_rebind; }
+                        if (unb == RP_DECL_NUMERIC_MISMATCH) return "sampled_numeric_fallback_failed";
+                        g_av[0][ab + k] = rp_view_by_ubo_handle_decl(tid, pg->dtt[0][i], pg->dcls[0][i], c, NULL);
+                    }
+                    const int const_samp = u->samp_pool;
+                    g_as[0][ab + k] = const_samp ? rp_samp_for_const_handle(sid, tid, rp_S.samp_base, rp_S.samp_pool_n) : rp_samp_or_default(sid, tid);
+                    if (!g_as[0][ab + k] && const_samp) return "const_sampler_unresolved";
+                }
+                continue;
+            }
+            if (e->count != 1) return "uniform_handle_shape";
+            int tid = 0, sid = 0; const char *bad = usrc_ids(st, u, &tid, &sid);   // 常量缓冲取这一阶段（派发 5 / 顶点转计算 0）绑的那一份
             if (bad) return bad;
             tv[i] = rp_view_by_ubo_handle_decl(tid, pg->dtt[0][i], pg->dcls[0][i], c, NULL);   // 没登记的号绑零贴图（Ryujinx null 贴图），不跳整次派发
-            const int const_samp = pg->usrc[e->src_reg2].samp_pool;
+            const int const_samp = u->samp_pool;
             ts[i] = const_samp ? rp_samp_for_const_handle(sid, tid, rp_S.samp_base, rp_S.samp_pool_n) : rp_samp_or_default(sid, tid);
             if (!ts[i] && const_samp) return "const_sampler_unresolved";   // 号没登记 = 默认采样器（片 6）；登记了但后端建不出才具名跳过
             continue;
         }
         if (e->src_kind != NVN_RB_TEX) continue;
-        // 类型 3 句柄（#1594 片 7）：布局项 src_reg2 带常量采样器标记 + 池下标，形状校验与图形阶段同一份（samp2_shape_ok）；数组 / 认不出的形状仍具名跳过
-        if (e->count > 1 || e->src_reg >= RP_NTEX || (e->src_reg2 != UINT16_MAX && (e->count != 1 || !samp2_shape_ok(e->src_reg2)))) return "compute_texture_array";
+        if (e->count > 1) {   // c2 句柄表贴图数组（BindlessToArray 的 NVN_RB_TEX 数组）
+            if (e->src_reg >= RP_NTEX || e->src_reg2 != UINT16_MAX || e->count > RP_TEXARR_MAX ||
+                arr_n + e->count > RP_TEXARR_TOTAL) return "compute_texture_array";
+            const uint32_t ab = arr_n; arr_n += e->count; g_aoff[0][i] = (uint16_t)ab;
+            for (uint32_t k = 0; k < e->count; k++) {
+                int slot = (int)(e->src_reg + k) - RP_HANDLE_TABLE_FIRST_SLOT;
+                uint64_t hk = slot >= 0 && slot < 32 ? rp_S.tex[st][slot] : 0;
+                int unb = 0;
+                g_av[0][ab + k] = sampled_view(pg, *lib_retry, &unb, 0, hk ? (int)(hk & 0xFFFFF) : rp_S.tex_base, pg->dtt[0][i], pg->dcls[0][i], 1, c, NULL);
+                if (unb) {
+                    const struct rp_prog *np = lib_fallback_compute(pg, lib_retry);
+                    if (np) { *pgp = np; return k_cs_rebind; }
+                    if (unb == RP_DECL_NUMERIC_MISMATCH) return "sampled_numeric_fallback_failed";
+                    g_av[0][ab + k] = rp_view_by_id_decl(hk ? (int)(hk & 0xFFFFF) : rp_S.tex_base, pg->dtt[0][i], pg->dcls[0][i], 1, c, NULL);
+                }
+                g_as[0][ab + k] = rp_samp_or_default(hk ? (int)(hk >> 20) : rp_S.samp_base, hk ? (int)(hk & 0xFFFFF) : rp_S.tex_base);
+                if (hk && !g_as[0][ab + k]) return "sampler_slot_unresolved";
+            }
+            continue;
+        }
+        // 类型 3 句柄（#1594 片 7）：布局项 src_reg2 带常量采样器标记 + 池下标，形状校验与图形阶段同一份（samp2_shape_ok）；认不出的形状仍具名跳过
+        if (e->src_reg >= RP_NTEX || (e->src_reg2 != UINT16_MAX && (e->count != 1 || !samp2_shape_ok(e->src_reg2)))) return "compute_texture_array";
         const int cs_const = e->src_reg2 != UINT16_MAX && (e->src_reg2 & NVN_GPU_SAMP2_CONST);
         // 贴图槽 32..39 = c2 图像句柄表第 0..7 项被当贴图采样：取图像槽绑着的句柄（同 iOS nvn_mtl.m tex_slot_h）；没绑同组合槽，读作池第 0 项
         uint64_t h = e->src_reg >= 32 && e->src_reg < 40 ? rp_S.img[st][e->src_reg - 32] : rp_S.tex[st][e->src_reg];

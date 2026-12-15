@@ -307,6 +307,7 @@ int nvk_compute_request_prepare(const struct s2a_record_dispatch_state *s,
     id.source_code_bytes[0] = out->source.code_bytes;
     id.source_control_bytes[0] = out->source.control_bytes;
     id.ubo_use[5] = s->ubo_use[5];
+    for (int i = 0; i < 16; i++) id.ubo_bytes[5][i] = s->ubo_bytes[i] > 0x10000u ? 0x10000u : s->ubo_bytes[i];
     id.texture_array_length = s->tex_pool_n;
     id.sampler_array_length = s->samp_pool_n;
     // The S2AI1 fixed graphics segment is neutral for compute, not inherited draw state.
@@ -355,6 +356,22 @@ int nvk_compute_request_prepare(const struct s2a_record_dispatch_state *s,
     }
     sb_puts(&b, "],"); sb_key_u32(&b, "textureArrayLength", s->tex_pool_n);
     sb_puts(&b, ","); sb_key_u32(&b, "samplerArrayLength", s->samp_pool_n);
+    {
+        // 用户常量缓冲里的句柄数组长度：每 8 字节一个 32 位组合句柄（Ryujinx QueryTextureArrayLengthFromBuffer = 绑定字节数 / 8）。
+        int any = 0; for (int i = 0; i < 16; i++) if (s->ubo_bytes[i] >= 8) any = 1;
+        if (any) {
+            sb_puts(&b, ",\"stageTextureBufferLengths\":{\"cs\":{");
+            int first = 1;
+            for (int i = 0; i < 16; i++) {
+                if (s->ubo_bytes[i] < 8) continue;
+                if (!first) sb_puts(&b, ",");
+                first = 0;
+                char sl[8]; snprintf(sl, sizeof sl, "%d", i + 3);
+                sb_key_u32(&b, sl, s->ubo_bytes[i] / 8);
+            }
+            sb_puts(&b, "}}");
+        }
+    }
     sb_puts(&b, ",\"transformFeedbackEnabled\":false}}");
     if (b.oom) { free(b.p); REJECT("compute REQUEST allocation limit"); }
     out->json = b.p;

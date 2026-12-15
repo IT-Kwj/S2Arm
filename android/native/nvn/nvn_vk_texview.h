@@ -34,7 +34,11 @@ static inline void nvn_vk_texview_plan_make(uint32_t target, uint32_t depth, uin
     p->type = VK_IMAGE_VIEW_TYPE_2D;
     uint32_t bl = 0, nl = levels ? levels : 1, by = 0, ny = layers ? layers : 1;
     if (v && v->set_levels) { bl = v->base_level; nl = v->nlevels ? v->nlevels : 1; }
-    if (v && v->set_layers) { by = v->min_layer; ny = v->nlayers ? v->nlayers : 1; }
+    if (v && v->set_layers) {
+        by = v->min_layer;
+        const uint32_t cap = layers ? layers : 1;
+        ny = v->nlayers ? v->nlayers : (by < cap ? cap - by : 0);   // NVN：numLayers = 0 表示从 minLayer 到底
+    }
     // 附件默认视图（未显式设置范围）在 NVN 里落到 mip 0 / layer 0（nvn_mtl.m 的 attach():
     // has_v && set_levels/set_layers 才写 level/slice，否则用描述符默认值）。
     if (attachment && !(v && v->set_levels)) { bl = 0; nl = 1; }

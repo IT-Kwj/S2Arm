@@ -258,6 +258,11 @@ int main(int argc, char **argv) {
     v.target = NVN_TEXTURE_TARGET_2D_ARRAY;
     v.nlayers = 5;
     nvn_be_reg_tex(7, &cube, &v);
+    // NVN 视图 nlayers = 0 表示从 min_layer 起全部剩余层（火纹的立方体视图是 set_layers=1 / min=0 / nlayers=0）
+    view_t all = {.set_target = 1, .target = NVN_TEXTURE_TARGET_CUBEMAP, .set_layers = 1, .min_layer = 0, .nlayers = 0};
+    nvn_be_reg_tex(9, &cube, &all);
+    all.target = NVN_TEXTURE_TARGET_CUBEMAP_ARRAY;
+    nvn_be_reg_tex(10, &array, &all);
 
     rp_decl_probe_begin();
     const nvn_gpu_view probed = rp_view_by_id_decl(8, NVN_TEXTURE_TARGET_CUBEMAP + 1, 0, 0, NULL, NULL);
@@ -271,6 +276,10 @@ int main(int argc, char **argv) {
     check_sample(argv[1], "partial cube array", 4, NVN_TEXTURE_TARGET_CUBEMAP_ARRAY, "cubearr.frag",
                  VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 0, 6, -1);
     check_sample(argv[1], "complete cube array", 5, NVN_TEXTURE_TARGET_CUBEMAP_ARRAY, "cubearr.frag",
+                 VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 0, 12, 0);
+    check_sample(argv[1], "zero-layer cube", 9, NVN_TEXTURE_TARGET_CUBEMAP, "cube.frag",
+                 VK_IMAGE_VIEW_TYPE_CUBE, 0, 6, 0);
+    check_sample(argv[1], "zero-layer cube array", 10, NVN_TEXTURE_TARGET_CUBEMAP_ARRAY, "cubearr.frag",
                  VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 0, 12, 0);
     check_sample(argv[1], "single cube array", 6, NVN_TEXTURE_TARGET_CUBEMAP_ARRAY, "cubearr.frag",
                  VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 0, 6, 0);

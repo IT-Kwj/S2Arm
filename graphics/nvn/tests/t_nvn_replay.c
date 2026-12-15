@@ -10611,7 +10611,7 @@ static void t_compute_image(void) {
     // 图像已解析但后续绑定失败：不能把没派发的写登记为 GPU 所有。
     g_cprog.nent[0] = 2; g_cprog.ent[0][1].src_kind = NVN_RB_CBUF; g_cprog.ent[0][1].src_reg = 15;
     tex_t fresh = mk_tex(661, 0x8000, NVN_FORMAT_RGBA8, 8, 8, 1, NVN_TEXTURE_FLAGS_IMAGE);
-    nvn_be_reg_tex(5, &fresh, NULL); rp_S.img[5][2] = 5; rp_S.ubo[5][15].addr = 0;
+    nvn_be_reg_tex(5, &fresh, NULL); rp_S.img[5][2] = 5; rp_S.ubo[5][15].addr = 1; rp_S.ubo[5][15].size = 16;   // 不在池里的绑定：发绑定失败（未绑定的槽现在绑 zero bank，不再用来造失败）
     rp_dispatch(&g_fake_cmd, &dp, NULL); CHECK(g_ndisp == n + 2 && !(rp_tex_debug_state(fresh.serial) & 4));
     g_cprog.nent[0] = 1; e->access = NVN_GPU_ACC_W;
     dp.x = 0; rp_dispatch(&g_fake_cmd, &dp, NULL); CHECK(g_ndisp == n + 2 && !(rp_tex_debug_state(fresh.serial) & 4));
@@ -12120,7 +12120,11 @@ static void t_draw(void) {   // 绘制：状态在绘制时才变成后端的管
     stream u = {0}; ub = put(&u, OP_BIND_UBO, sizeof *ub); ub->stage = 0; ub->index = 2;   // 解绑常量缓冲
     di = put(&u, OP_DRAW_IDX, sizeof *di); di->prim = 4; di->itype = 1; di->count = 3; di->ibuf = base + 3 * PG; end(&u);
     submit1(&u); fake_complete(NVN_GPU_DONE_OK);
-    CHECK(g_gdraws == d0 && nvn_unimpl_count("draw", "uniform_buffer_unbound") == 1);
+    // 未绑常量缓冲照 iOS / Ryujinx 绑全零的 zero bank（不跳整笔）：这一笔照画，UBO 项是一块零填充的暂存片
+    CHECK(g_gdraws == d0 + 1 && nvn_unimpl_count("draw", "uniform_buffer_unbound") == 0 && g_nfb[0] == 2 &&
+          g_fb[0][1].ent == 1 && g_fb[0][1].u.b.buf == &g_arena_buf && g_fb[0][1].u.b.len == 0x10000 &&
+          g_arena[g_fb[0][1].u.b.off] == 0 && g_arena[g_fb[0][1].u.b.off + 0xffff] == 0);
+    d0 = g_gdraws;
     stream w = {0}; ub = put(&w, OP_BIND_UBO, sizeof *ub); ub->stage = 0; ub->index = 2; ub->addr = base + PG + 100; ub->size = 64;   // 偏移 100 不合 64 对齐：拷进暂存区
     di = put(&w, OP_DRAW_IDX, sizeof *di); di->prim = 4; di->itype = 1; di->count = 3; di->ibuf = base + 3 * PG; di->base_instance = 9; end(&w);
     submit1(&w); fake_complete(NVN_GPU_DONE_OK);
@@ -12258,7 +12262,7 @@ static void t_draw(void) {   // 绘制：状态在绘制时才变成后端的管
     di = put(&x, OP_DRAW_IDX, sizeof *di); di->prim = 4; di->itype = 1; di->count = 3; di->ibuf = base + 3 * PG; end(&x);
     submit1(&x); fake_complete(NVN_GPU_DONE_OK);
     CHECK(g_gdraws == d0 + 19);   // 新拓扑6笔 + 点模式1笔成功 + #977 重启值改写 3 笔；不支持的线模式不绘制
-    uint64_t dr_n = 0, sk_n = 0; rp_draw_stats(&dr_n, &sk_n); CHECK(dr_n == 22 && sk_n == 5);   // #977 间接 + 非全 1 重启值跳过 1 笔
+    uint64_t dr_n = 0, sk_n = 0; rp_draw_stats(&dr_n, &sk_n); CHECK(dr_n == 23 && sk_n == 4);   // 未绑常量缓冲改为 zero bank 照画：比原来多 1 笔、少 1 次跳过；其余含 #977 间接 + 非全 1 重启值跳过 1 笔
     g_resolve_rc = 0; t_draw_mdi(); t_draw_ind_binst(); t_draw_mdi_binst();   // 间接计数多绘：放在 t_draw 末尾、池和贴图还没释放时，沿用同一套绑定（它多画的几笔不扰动上面按笔数的断言）
     {   // NVN2 一次绑 20 条属性（上限 32）：整条绑定不丢，着色器读的第 18 条进管线描述（NVN1 的 16 上限下整条被丢、管线里没有它）
       g_resolve_rc = 0; g_fprog.attr_mask = 1u | 1u << 18;
@@ -12964,13 +12968,13 @@ static void t_cs_ubo_const_sampler(void) {
     g_samp_fail_nearest = 0;
     stream recovered = {0}; put_dispatch1(&recovered); end(&recovered); submit1(&recovered); fake_complete(NVN_GPU_DONE_OK);
     CHECK(g_ndisp == d0 + 11 && g_cb[0].u.ts.samp && g_cb[0].u.ts.samp->x == 5 && g_cb[0].u.ts.samp != rp_sampler_for_query() && rp_const_samp_default_count() == fail_csd0);
-    // 形状不对：数组 / 句柄来源表下标越界 → 具名跳过（uniform_handle_shape），不派发
-    e->count = 2; rp_dirty_all();
+    // 形状不对：数组超过上限 / 句柄来源表下标越界 → 具名跳过，不派发
+    e->count = 257; rp_dirty_all();   // 超过 RP_TEXARR_MAX = 256
     stream arr = {0}; put_dispatch1(&arr); end(&arr); submit1(&arr); fake_complete(NVN_GPU_DONE_OK);
-    CHECK(g_ndisp == d0 + 11 && nvn_unimpl_count("draw", "uniform_handle_shape") == 1);
+    CHECK(g_ndisp == d0 + 11 && nvn_unimpl_count("draw", "uniform_handle_array_unsupported_shape") == 1);
     e->count = 1; e->src_reg2 = 5; rp_dirty_all();
     stream oob = {0}; put_dispatch1(&oob); end(&oob); submit1(&oob); fake_complete(NVN_GPU_DONE_OK);
-    CHECK(g_ndisp == d0 + 11 && nvn_unimpl_count("draw", "uniform_handle_shape") == 2);
+    CHECK(g_ndisp == d0 + 11 && nvn_unimpl_count("draw", "uniform_handle_shape") == 1);
     e->src_reg2 = 0;
     // 贴图字取计算阶段（5）绑的常量缓冲，不是图形阶段（1）绑的那一份：同一个槽号，图形阶段指向写着 7 的那块（4x4），计算阶段指向写着 8 的另一块（2x2）→ 取 2x2
     g_cprog.usrc[0].samp_reg = 3; tw = 7; memcpy(g_pmem + PG + 0x10, &tw, 4); tw = 8; memcpy(g_pmem + PG + 0x110, &tw, 4); rp_dirty_all();

@@ -520,10 +520,16 @@ namespace S2A.DirectCompiler
                     //   与 iOS NVN_RB_TEXU，结果给 uboSlot（NVN UBO 号 = cbuf − 3，同存储绑定的 uboSlot）和 uboOffset（句柄字的字节偏移
                     //   = HandleIndex × 4），不给 slot（slot 只指 c2 句柄表 / 组合槽）。回放在绑定时读当时的 UBO 字解出贴图号 / 采样器号。
                     //   编译期事实是这个 (stage, handle, cbufSlot) 的精确事实（NeedTexture 不借组合槽事实，缺就 MISSING_FACT）。
-                    //   只接单个、非分离的采样贴图；分离对（第 4 片）、句柄数组（第 5 片）、贴图缓冲、图像仍如实报未接。
+                    //   贴图数组（BindlessToArray 把 UBO 里按运行时下标取的句柄变成的数组，第 5 片，火纹角色 / 战斗着色器）：
+                    //   元素 k 的 32 位组合句柄在 uboOffset + 8k；同一份 uboSlot / uboOffset / count 结果，回放逐项读 UBO 绑数组。
+                    //   分离对（第 4 片）、贴图缓冲数组、图像仍如实报未接。
+                    bool uboArrayShape = binding.Kind == "texture" && !resolved.Separate && binding.Source == "texture" &&
+                                         resolved.ArrayLength > 1 && binding.Count == resolved.ArrayLength && resolved.HandleIndex >= 0;
+                    long uboArrayBytes = (long)resolved.HandleIndex * 4 + (uboArrayShape ? 8L * resolved.ArrayLength : 4);
                     string shape = binding.Kind != "texture" ? "image" : binding.Source == "buffer-texture" ? "buffer texture" :
-                        resolved.Separate ? "separate" : binding.Count != 1 || resolved.ArrayLength > 1 ? "array" :
-                        resolved.HandleIndex < 0 || (long)resolved.HandleIndex * 4 + 4 > UserUboMaxBytes ? "offset outside 64 KiB" : null;
+                        resolved.Separate ? "separate" :
+                        !uboArrayShape && (binding.Count != 1 || resolved.ArrayLength > 1) ? "array" :
+                        resolved.HandleIndex < 0 || uboArrayBytes > UserUboMaxBytes ? "offset outside 64 KiB" : null;
                     if (shape != null)
                         throw new DirectCompileException("UNSUPPORTED_PROGRAM",
                             WithHandleDetail(binding.Stage + ": texture handle from cbuf slot " + resolved.CbufSlot + " is not implemented (" + shape + ")",

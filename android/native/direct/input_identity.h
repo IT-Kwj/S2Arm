@@ -42,6 +42,9 @@ struct s2a_input_identity {
     uint32_t source_code_bytes[6];
     uint32_t source_control_bytes[6];
     uint32_t ubo_use[6];
+    // 用户常量缓冲的绑定字节数（cbuf 3..18 → 槽 0..15；0 = 没绑）；QueryTextureArrayLengthFromBuffer 的长度来源，
+    // 按阶段分开。只有存在非零项时编码器才在末尾追加 'U' + 6×16 个 u32，没绑 UBO 长度的旧身份逐字节不变。
+    uint32_t ubo_bytes[6][16];
     uint32_t texture_array_length;
     uint32_t sampler_array_length;
     int transform_feedback_enabled;

@@ -769,7 +769,7 @@ internal static unsafe class Program
         string textureFacts = null, bool transformFeedback = false, uint localSize = 1,
         byte[] overrideCode = null, int controlX = -1, uint fsCbUse = 0, string closure = null,
         string textureBufferLengths = null, uint csCbUse = 0, uint sharedBytes = 0, string[] attributeTypes = null,
-        bool linked = false, byte[] vsControl = null)
+        bool linked = false, byte[] vsControl = null, string stageTextureBufferLengths = null)
     {
         using var stream = new MemoryStream();
         using (var w = new Utf8JsonWriter(stream))
@@ -852,6 +852,11 @@ internal static unsafe class Program
             {
                 w.WritePropertyName("textureBufferLengths");
                 w.WriteRawValue(textureBufferLengths);
+            }
+            if (stageTextureBufferLengths != null)
+            {
+                w.WritePropertyName("stageTextureBufferLengths");
+                w.WriteRawValue(stageTextureBufferLengths);
             }
             w.WriteNumber("samplerArrayLength", 8);
             w.WriteNumber("textureArrayLength", 64);
@@ -3110,7 +3115,7 @@ internal static unsafe class Program
                 + "{\"stage\":\"fs\",\"handle\":72,\"cbufSlot\":-1,\"samplerType\":\"2d\",\"format\":\"R8G8B8A8Unorm\",\"isBuffer\":false,\"normalized\":false,\"separate\":false,\"arrayLength\":1}"
                 + "]";
             byte[] matrixRequest = RequestJson(profile, "graphics", 1, 1, "tex-matrix", vs, fs, textureFacts: facts,
-                textureBufferLengths: "{\"0\":8}");
+                textureBufferLengths: "{\"0\":8}", stageTextureBufferLengths: "{\"vs\":{\"4\":2},\"fs\":{\"4\":12}}");
             using JsonDocument doc = JsonDocument.Parse(matrixRequest);
             DirectProgram program = DirectProgram.Parse(doc.RootElement.GetProperty("program"), "program", matrixProfile);
             var matrixAccessor = new DirectGpuAccessor(matrixProfile, program, program.StageOf("fs"), 5,
@@ -3157,6 +3162,11 @@ internal static unsafe class Program
             Check(matrixAccessor.QueryTextureArrayLengthFromBuffer(0) == 8, "texture buffer length is a handle count");
             Throws("MISSING_FACT", () => matrixAccessor.QueryTextureArrayLengthFromBuffer(1),
                 "an unlisted texture buffer slot is a missing fact");
+            // 分阶段 UBO 绑定长度：VS / FS 同一 cbuf 槽可绑不同大小，按各自阶段取；没列的槽 / 别的阶段是缺事实
+            Check(matrixAccessor.QueryTextureArrayLengthFromBuffer(4) == 12, "fs UBO length uses the fs entry");
+            Check(vsMatrix.QueryTextureArrayLengthFromBuffer(4) == 2, "vs UBO length uses the vs entry for the same cbuf slot");
+            Throws("MISSING_FACT", () => matrixAccessor.QueryTextureArrayLengthFromBuffer(5),
+                "an unlisted stage UBO length is a missing fact");
 
             // 反射到的 cbuf 句柄只有在同句柄直接事实存在时才放行：native 按 handleIndex
             // 找回同一个 NVN 组合槽；没有直接事实的 cbuf 句柄仍是未实现路径。
@@ -3234,10 +3244,14 @@ internal static unsafe class Program
                 ("image", "image", "[kind=image handle=256 word=256 count=1 array=1 key=-]", UboShape("image", "image", 1, 4, 256, 1, false)),
                 ("buffer texture", "buffer texture", "[kind=texture handle=256 word=256 count=1 array=1 key=-]", UboShape("texture", "buffer-texture", 1, 4, 256, 1, false)),
                 ("separate", "separate", "[kind=texture handle=256 word=256 count=1 array=1 key=-]", UboShape("texture", "texture", 1, 4, 256, 1, true)),
-                ("array", "array", "[kind=texture handle=0 word=0 count=4 array=4 key=-]", UboShape("texture", "texture", 4, 4, 0, 4, false)),
-                ("offset past 64 KiB", "offset outside 64 KiB", "[kind=texture handle=16384 word=16384 count=1 array=1 key=-]", UboShape("texture", "texture", 1, 4, 0x4000, 1, false)) })
+                ("array count mismatch", "array", "[kind=texture handle=0 word=0 count=2 array=4 key=-]", UboShape("texture", "texture", 2, 4, 0, 4, false)),
+                ("offset past 64 KiB", "offset outside 64 KiB", "[kind=texture handle=16384 word=16384 count=1 array=1 key=-]", UboShape("texture", "texture", 1, 4, 0x4000, 1, false)),
+                ("array past 64 KiB", "offset outside 64 KiB", "[kind=texture handle=16382 word=16382 count=4 array=4 key=-]", UboShape("texture", "texture", 4, 4, 0x3FFE, 4, false)) })
                 Check(outcome == "UNSUPPORTED_PROGRAM fs: texture handle from cbuf slot 4 is not implemented (" + shape + ") " + tail,
                     "user-UBO " + what + " handle stays unsupported: " + outcome);
+            // BindlessToArray 的用户 UBO 句柄数组（火纹角色 / 战斗着色器）：count 与描述符数组长度一致时放行，回放按 uboOffset + 8k 逐项读
+            Check(UboShape("texture", "texture", 4, 4, 0, 4, false) == "bound 1/0/-1",
+                "a user-UBO handle array binds uboSlot 1 / uboOffset 0 / no slot: " + UboShape("texture", "texture", 4, 4, 0, 4, false));
             // 图像句柄从 c2 图像句柄表读（字 72 + 2k，空轨 2nd 9000 计算「cbuf slot 2」）：有同字直接事实（宿主按图像槽出）→ 绑同号图像槽；
             //   没有事实的槽、表外的字、数组照旧报未接
             string c2Img = UboShape("image", "image", 1, 2, 72, 1, false);

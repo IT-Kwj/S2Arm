@@ -633,6 +633,8 @@ static void open_att_emit_in_dep(struct nvn_gpu_cmd_s *c);
 static void open_att_emit_out_dep(struct nvn_gpu_cmd_s *c);
 static void open_rd_clear(struct nvn_gpu_cmd_s *c);
 
+enum { NVK_MAX_BINDS_PER_STAGE = 512 };
+
 struct nvn_gpu_cmd_s {
     struct late_depth_change *late_depth_changes;
     size_t late_depth_count, late_depth_cap;
@@ -754,7 +756,7 @@ struct nvn_gpu_cmd_s {
     struct nvn_gpu_buf_s *xfb_scratch;   // 计数占位缓冲（xfb_set 时取、已 cmd_ref）
     uint8_t xfb_want, xfb_active, xfb_bar;
     uint32_t xfb_fresh, xfb_mask;
-    struct { nvn_gpu_binding b; } binds[6][64];   // 每阶段一张表，bind 只替换该阶段
+    struct { nvn_gpu_binding b; } binds[6][NVK_MAX_BINDS_PER_STAGE];   // 每阶段一张表，bind 只替换该阶段（含描述符数组展开后的逐项绑定）
     uint32_t nbinds[6];
     nvn_gpu_pipe bind_pipe[6];
     uint64_t bind_rel_gen[6];   // 最近一次完整成功的普通绑定上下文，随段清零
@@ -10737,7 +10739,7 @@ void nvn_gpu_bind(nvn_gpu_cmd ch, nvn_gpu_stage st, const nvn_gpu_binding *b, ui
     if (!c->in_pass && (!c->pipe || c->pipe->pass)) { set_sticky(c, NVN_GPU_E_ORDER, "bind 在通道外（非计算管线）"); return; }
     if (!c->pipe) { set_sticky(c, NVN_GPU_E_ORDER, "bind 前没有 set_pipe"); return; }
     if (!b && n) { set_sticky(c, NVN_GPU_E_ARG, "bind 表为空"); return; }
-    if (n > 64) { set_sticky(c, NVN_GPU_E_ARG, "一个阶段一次绑定 %u 项，超过上限 64（原先多出来的被悄悄丢掉）", n); return; }
+    if (n > NVK_MAX_BINDS_PER_STAGE) { set_sticky(c, NVN_GPU_E_ARG, "一个阶段一次绑定 %u 项，超过上限 %u（原先多出来的被悄悄丢掉）", n, (unsigned)NVK_MAX_BINDS_PER_STAGE); return; }
     if ((uint32_t)st > NVN_GPU_SH_CS) { set_sticky(c, NVN_GPU_E_ARG, "bind 阶段越界"); return; }
     const struct nvn_gpu_pipe_s *p = c->pipe;
     const uint32_t old_n = c->nbinds[st];
@@ -11342,6 +11344,7 @@ static int update_dynamic_offsets(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_
 static __attribute__((noinline)) int bind_descriptor_groups_write(
         struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, int compute,
         uint32_t dirty, uint32_t pool_mask, const struct pool_set_info *pinfo) {
+    int ret_ = 1;
     struct nvn_gpu_pipe_s *pm = (struct nvn_gpu_pipe_s *)(uintptr_t)p;
     const uint8_t dynd = c->dyn_dirty;   // 只有动态 UBO 偏移变了：不重写组，下面只用新偏移重绑
     const int tm = g_draw_tm; const uint64_t t0 = tm ? now_ns() : 0;   // 诊断：这四步各用多久（nvk_diag 的 GPUTIME 位 开着才计）
@@ -11375,11 +11378,28 @@ static __attribute__((noinline)) int bind_descriptor_groups_write(
     for (uint32_t set = 0; set < 4; set++) mark[set] = (VkDescriptorSet)(uintptr_t)(0x5a0 + set);
     uint64_t sig[4] = {0, 0, 0, 0};
     const uint64_t t1 = tm ? now_ns() : 0;
-    VkWriteDescriptorSet wr[6 * 64]; VkDescriptorImageInfo ii[6 * 64]; VkDescriptorBufferInfo bi[6 * 64];
+    // 写入项总数 = 本笔各阶段绑定条数之和（含数组展开）；常规路径用栈上小缓冲，数组大的程序按需堆分配，结束统一释放。
+    enum { STACK_BIND_WRITES = 6 * 64 };
+    uint32_t bind_cap = 0;
+    for (int st = compute ? NVN_GPU_SH_CS : 0; st < (compute ? NVN_GPU_SH_CS + 1 : 5); st++) bind_cap += c->nbinds[st];
+    if (!bind_cap) bind_cap = 1;
+    VkWriteDescriptorSet wr_stack[STACK_BIND_WRITES]; VkDescriptorImageInfo ii_stack[STACK_BIND_WRITES]; VkDescriptorBufferInfo bi_stack[STACK_BIND_WRITES];
+    VkWriteDescriptorSet *wr = wr_stack; VkDescriptorImageInfo *ii = ii_stack; VkDescriptorBufferInfo *bi = bi_stack;
+    const int wr_heap = bind_cap > STACK_BIND_WRITES;
+    if (wr_heap) {
+        wr = malloc((size_t)bind_cap * sizeof *wr);
+        ii = malloc((size_t)bind_cap * sizeof *ii);
+        bi = malloc((size_t)bind_cap * sizeof *bi);
+        if (!wr || !ii || !bi) {
+            free(wr); free(ii); free(bi);
+            set_sticky(c, NVN_GPU_E_OOM, "描述符写入表分配失败（%u 项）", bind_cap);
+            { ret_ = 0; goto done_wr; }
+        }
+    }
     uint32_t nw = 0;
     for (int st = compute ? NVN_GPU_SH_CS : 0; st < (compute ? NVN_GPU_SH_CS + 1 : 5); st++) {
         int n = write_binds(c, p, st, dirty, mark, wr + nw, ii + nw, bi + nw, sig);
-        if (n < 0) return 0;
+        if (n < 0) { ret_ = 0; goto done_wr; }
         nw += (uint32_t)n;
     }
     uint64_t ta = 0;   // 诊断：取组用时（备忘开着时取组在下面的备忘块里，不单独计）
@@ -11394,9 +11414,9 @@ static __attribute__((noinline)) int bind_descriptor_groups_write(
                         if (v == POOL_SET_EXACT) valid_mask |= 1u << set;
                         if (v == POOL_SET_DELTA) delta_mask |= 1u << set;
                     }
-                    else if (!pool_alloc_set(c, p, set, c->desc_sets + set)) return 0;
+                    else if (!pool_alloc_set(c, p, set, c->desc_sets + set)) { ret_ = 0; goto done_wr; }
                 }
-                else if (!alloc_sets(c, p->dsl + set, 1, c->desc_sets + set, pm, set, sig[set])) return 0;
+                else if (!alloc_sets(c, p->dsl + set, 1, c->desc_sets + set, pm, set, sig[set])) { ret_ = 0; goto done_wr; }
             }
         for (uint32_t i = 0; i < nw; i++) {   // 记号换成真的组（write_binds 只写脏组，记号一定落在 0..3）
             const uint32_t set = (uint32_t)((uintptr_t)wr[i].dstSet - 0x5a0);
@@ -11436,8 +11456,8 @@ static __attribute__((noinline)) int bind_descriptor_groups_write(
                     if (v == POOL_SET_EXACT) valid_mask |= 1u << set;
                     if (v == POOL_SET_DELTA) delta_mask |= 1u << set;
                 }
-                else if (!pool_alloc_set(c, p, set, c->desc_sets + set)) return 0;   // 整池组：单组专用池（和不备忘时同一条路）
-            } else if (!alloc_sets(c, p->dsl + set, 1, c->desc_sets + set, pm, set, sig[set])) return 0;
+                else if (!pool_alloc_set(c, p, set, c->desc_sets + set)) { ret_ = 0; goto done_wr; }   // 整池组：单组专用池（和不备忘时同一条路）
+            } else if (!alloc_sets(c, p->dsl + set, 1, c->desc_sets + set, pm, set, sig[set])) { ret_ = 0; goto done_wr; }
             if (slot && c->memo_n < DESC_MEMO_N * 3 / 4) { slot->h1 = h1[set]; slot->h2 = h2[set]; slot->dsl = p->dsl[set]; slot->set = c->desc_sets[set]; c->memo_n++; }
         }
         uint32_t keep = 0;   // 命中的组不用写：把它们的写入项去掉，其余的换上真的组
@@ -11485,10 +11505,10 @@ static __attribute__((noinline)) int bind_descriptor_groups_write(
     if (nw) { OC(OC_DWRITE); s2a_dr_update(nw, wr); vkUpdateDescriptorSets(g.d, nw, wr, 0, NULL); }
     if (pool_dirty & ~hit) {   // 命中的整池组已经写好，只写这一笔新建的；回收的组里整池内容已就绪的（valid_mask）也不用写
         const uint32_t full = pool_dirty & ~hit & ~valid_mask & ~delta_mask;
-        if (full && !pool_write_sets(c, p, compute, full, rec_mask)) return 0;   // 回收的组整表写正典（反馈视图改走补丁），其余照旧
+        if (full && !pool_write_sets(c, p, compute, full, rec_mask)) { ret_ = 0; goto done_wr; }   // 回收的组整表写正典（反馈视图改走补丁），其余照旧
         if (delta_mask) pool_write_delta(c, p, compute, delta_mask, uidx);
         for (uint32_t set = 0; set < 4; set++) if ((rec_mask & ~valid_mask) >> set & 1) prs_mark(c, uidx[set], &pinfo[set]);   // 整表写完才记里面写着哪几张表
-        if (rec_mask && plan.n && !prs_apply(c, &plan, rec_mask, uidx)) return 0;   // 反馈快照的补丁
+        if (rec_mask && plan.n && !prs_apply(c, &plan, rec_mask, uidx)) { ret_ = 0; goto done_wr; }   // 反馈快照的补丁
     }
     const uint64_t t3 = tm ? now_ns() : 0;
     c->desc_dirty = 0; c->dyn_dirty = 0;
@@ -11500,7 +11520,10 @@ static __attribute__((noinline)) int bind_descriptor_groups_write(
         __atomic_fetch_add(&g_desc_ns[0], (t1 - t0) + ta, __ATOMIC_RELAXED); __atomic_fetch_add(&g_desc_ns[1], (t2 - t1) - ta, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_desc_ns[2], t3 - t2, __ATOMIC_RELAXED); __atomic_fetch_add(&g_desc_ns[3], t4 - t3, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_desc_nw, nw, __ATOMIC_RELAXED); __atomic_fetch_add(&g_desc_sets, (uint64_t)__builtin_popcount(dirty), __ATOMIC_RELAXED); }
-    return 1;
+    { ret_ = 1; goto done_wr; }
+done_wr:
+    if (wr_heap) { free(wr); free(ii); free(bi); }
+    return ret_;
 }
 
 // 脏组分配新对象，不能更新前一笔已经引用的组；跨阶段共用同一组时写全组。
@@ -12990,7 +13013,10 @@ static nvn_gpu_rc view_create(nvn_gpu_tex th, const view_t *v, int color_attachm
     VkImageViewType type = VK_IMAGE_VIEW_TYPE_2D;
     if (v) {
         if (v->set_levels) { base_level = v->base_level; levels = v->nlevels ? v->nlevels : 1; }
-        if (v->set_layers) { base_layer = v->min_layer; layers = v->nlayers ? v->nlayers : 1; }
+        if (v->set_layers) {
+            base_layer = v->min_layer;
+            layers = v->nlayers ? v->nlayers : (base_layer < t->layers ? t->layers - base_layer : 0);   // NVN：numLayers = 0 表示从 minLayer 到底
+        }
         if (v->set_format && (uint32_t)v->format != t->nvn_format) {
             if (t->bc_decoded) {
                 char why[192] = {0};
@@ -13018,7 +13044,7 @@ static nvn_gpu_rc view_create(nvn_gpu_tex th, const view_t *v, int color_attachm
     uint32_t plan_target = t->target;
     if (v && v->set_target && (v->target == NVN_TEXTURE_TARGET_CUBEMAP || v->target == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY) &&
         t->target == NVN_TEXTURE_TARGET_2D_ARRAY && t->cube_compatible) {
-        uint32_t nl = v->set_layers ? (v->nlayers ? v->nlayers : 1) : t->layers;
+        uint32_t nl = v->set_layers ? (v->nlayers ? v->nlayers : (v->min_layer < t->layers ? t->layers - v->min_layer : 0)) : t->layers;
         if (v->target == NVN_TEXTURE_TARGET_CUBEMAP ? nl != 6 : (nl % 6 != 0))
             return fail(err, NVN_GPU_E_ARG, "二维数组当立方体%s读：层数 %u 不是 %s", v->target == NVN_TEXTURE_TARGET_CUBEMAP ? "" : "数组", nl,
                         v->target == NVN_TEXTURE_TARGET_CUBEMAP ? "6" : "6 的倍数");

@@ -124,6 +124,8 @@ int main(int argc, char **argv) {
     in.textures[1] = (struct s2a_compile_texture_src){ "fs", 10, -1, "2d-array", "R16G16B16A16Float", 0, 1, 0, 4 };
     in.texture_count = 2;
     in.transform_feedback_enabled = 0;
+    in.ubo_bytes[1][3] = 1024;   // fs 的 cbuf 6（槽 3）：1024 B / 8 = 128 个句柄槽
+    in.ubo_bytes[1][4] = 4;      // 不足 8 B（装不下一个句柄）：不写进请求
     // 与 nvk_first_compile_request 相同的真实/模型事实（真机首绘那笔的形态）。
     in.gfx.has_alpha_to_coverage = 1;
     in.gfx.alpha_to_coverage_enable = 0;
@@ -177,6 +179,9 @@ int main(int argc, char **argv) {
         CHECK(contains(json, "\"textureArrayLength\":64"), "texture pool capacity");
         CHECK(contains(json, "\"samplerArrayLength\":16"), "sampler pool capacity");
         CHECK(contains(json, "\"transformFeedbackEnabled\":false"), "tf state");
+        CHECK(contains(json, "\"stageTextureBufferLengths\":{\"fs\":{\"6\":128}}"),
+              "stageTextureBufferLengths maps cbuf 3..18 to 8-byte handle counts per stage");
+        CHECK(!contains(json, "\"7\":0") && !contains(json, "\"7\":1"), "UBO shorter than 8 bytes is omitted");
         CHECK(contains(json, "\"textures\":[{\"stage\":\"fs\",\"handle\":8,\"cbufSlot\":-1,"
                               "\"samplerType\":\"2d\",\"format\":\"R8G8B8A8Unorm\","
                               "\"isBuffer\":false,\"normalized\":true,\"separate\":false,\"arrayLength\":1}"),
