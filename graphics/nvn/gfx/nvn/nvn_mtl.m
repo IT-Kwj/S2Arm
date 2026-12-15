@@ -8571,7 +8571,7 @@ static void rr_reset(void);
 static id<MTL4RenderCommandEncoder> g_enc;
 static int enc_open(void) { return g_enc != nil; }
 // Target info of the current render pass: determined once from the attachments at rp_begin and shared by all draws in the pass (pipeline key, depth-stencil, viewport / scissor all depend only on it)
-static struct { uint32_t cfmt[8], dfmt, sfmt, samples; int hd, hs; NSUInteger tw, th; uint64_t serial, draw0, reg_gen, ser_gen, range_dirty; int range_external, range_depth_nonro, layered; __unsafe_unretained id<MTLTexture> range_color, range_depth; double rs; NSUInteger cw, ch; } g_pass;   // rs: canvas → storage scale of this pass's attachments, cw / ch: tw / th in canvas units (internal resolution, nvn_rscale.inc; 1 / tw / th when not scaled)
+static struct { uint32_t cfmt[8], dfmt, sfmt, samples; int hd, hs; NSUInteger tw, th; uint64_t serial, draw0, reg_gen, ser_gen, range_dirty; int range_external, range_depth_nonro, layered; __unsafe_unretained id<MTLTexture> range_color, range_depth; rs_xy_t rs; NSUInteger cw, ch; } g_pass;   // rs: canvas → storage ratio of this pass's first attachment, per axis (rs_xy), cw / ch: tw / th in canvas units (internal resolution, nvn_rscale.inc; 1 / tw / th when not scaled)
 static void vis_skip_floor(void) {   // the skipped draw's whole target, pixels x samples (g_vis_floor)
     if (!g_vis_counting) return;
     uint64_t px = (uint64_t)g_pass.tw * g_pass.th * (g_pass.samples > 1 ? g_pass.samples : 1);
@@ -9264,7 +9264,7 @@ static NSUInteger g_rp_aw, g_rp_ah; static int g_rp_whole;   // g_rp_whole: the 
 // S2Arm: g_rp_aw / g_rp_ah are in storage pixels, so the area is the far corner of the scissor the draw actually sets: widen first, then the internal resolution
 //   (draw_state: s2a_widen_map_scissor*, rs_rect). The game's own scissor against a storage the internal resolution enlarged opened a quarter-size pass at S2A_RES_SCALE=2
 //   (04007EF01F8AE000, 3840x2160 target stored 7680x5288: pass 1920x1080, everything right / below it dropped, #1548). Defined after the widen glue
-static void rpa_far(double rs, long *x1, long *y1);
+static void rpa_far(rs_xy_t rs, long *x1, long *y1);
 static int rpa_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_RP_AREA"); v = !(e && !strcmp(e, "0")); if (!v) MLOG("DM_NVN_RP_AREA=0: passes on very large targets cover the whole target"); } return v; }
 static void rt_dims(NSUInteger *tw, NSUInteger *th);
 static id<MTL4RenderCommandEncoder> rp_begin(void) { if (g_enc && g_rp_aw) rp_end(); g_rp_whole = 1; id<MTL4RenderCommandEncoder> e = rp_begin_ex(0); g_rp_whole = 0; return e; }   // the callers draw anywhere in the target
@@ -9492,9 +9492,9 @@ static id<MTL4RenderCommandEncoder> rp_begin_ex_(int clear_only) {
         // lookup for depth-only passes, holes and attachment conversions.
         NSUInteger tw = first_color.width, th = first_color.height;
         if (!cl && !tw) rt_dims(&tw, &th);
-        double prs = 1.0;   // this pass's internal resolution scale (rs_rts gave every attachment the same one; g_pass.rs is only set below)
-        if (rs_on()) { id<MTLTexture> a = nil; for (int i = 0; !a && i < R.rt.n && i < 8; i++) if (R.rt.color[i]) a = pd.colorAttachments[i].texture;
-            if (!a && R.rt.depth) a = pd.depthAttachment.texture ? pd.depthAttachment.texture : pd.stencilAttachment.texture; prs = rs_of(a); }
+        rs_xy_t prs = RS_XY_ONE;   // this pass's internal resolution ratio (rs_xy of the first attachment, as g_pass.rs is set below)
+        if (rs_on()) { id<MTLTexture> a = nil; NSUInteger al = 0; for (int i = 0; !a && i < R.rt.n && i < 8; i++) if (R.rt.color[i]) { a = pd.colorAttachments[i].texture; al = pd.colorAttachments[i].level; }
+            if (!a && R.rt.depth) { a = pd.depthAttachment.texture ? pd.depthAttachment.texture : pd.stencilAttachment.texture; al = pd.depthAttachment.texture ? pd.depthAttachment.level : pd.stencilAttachment.level; } prs = rs_xy(a, al); }
         long fx = 0, fy = 0; rpa_far(prs, &fx, &fy);
         if (!cl && tw * th >= (1u << 24)) { NSUInteger w = MIN(tw, (NSUInteger)MAX(fx, 1L)), h = MIN(th, (NSUInteger)MAX(fy, 1L));
             if (w * h * 2 <= tw * th) { pd.renderTargetWidth = w; pd.renderTargetHeight = h; g_rp_aw = w; g_rp_ah = h;
@@ -9551,12 +9551,12 @@ static id<MTL4RenderCommandEncoder> rp_begin_ex_(int clear_only) {
         g_pass.dfmt = g_pass.hd ? (uint32_t)dt.pixelFormat : 0; g_pass.sfmt = stt ? (uint32_t)stt.pixelFormat : 0;
         if (dt || stt) g_pass.samples = (uint32_t)(dt ? dt : stt).sampleCount;
         pass_dims(pd, (NSUInteger)R.rt.n, &g_pass.tw, &g_pass.th);
-        g_pass.rs = 1.0; g_pass.cw = g_pass.tw; g_pass.ch = g_pass.th;   // S2Arm internal resolution: rs_rts made every attachment of this pass the same scale
+        g_pass.rs = RS_XY_ONE; g_pass.cw = g_pass.tw; g_pass.ch = g_pass.th;   // S2Arm internal resolution: rs_rts made every attachment of this pass the same scale
         if (rs_on()) { id<MTLTexture> a = nil; NSUInteger al = 0;
             for (int i = 0; !a && i < R.rt.n && i < 8; i++) if (R.rt.color[i] && pd.colorAttachments[i].texture) { a = pd.colorAttachments[i].texture; al = pd.colorAttachments[i].level; }
             if (!a && (dt || stt)) { a = dt ? dt : stt; al = dt ? pd.depthAttachment.level : pd.stencilAttachment.level; }
-            g_pass.rs = rs_of(a);
-            if (g_pass.rs != 1.0) { rs_canvas(a, al, &g_pass.cw, &g_pass.ch); if (g_pass.cw > (NSUInteger)ceil(g_pass.tw / g_pass.rs)) g_pass.cw = (NSUInteger)ceil(g_pass.tw / g_pass.rs); if (g_pass.ch > (NSUInteger)ceil(g_pass.th / g_pass.rs)) g_pass.ch = (NSUInteger)ceil(g_pass.th / g_pass.rs); } }
+            g_pass.rs = rs_xy(a, al);
+            if (!rs_xy_one(g_pass.rs)) { rs_canvas(a, al, &g_pass.cw, &g_pass.ch); if (g_pass.cw > (NSUInteger)ceil(g_pass.tw / g_pass.rs.x - 1e-9)) g_pass.cw = (NSUInteger)ceil(g_pass.tw / g_pass.rs.x - 1e-9); if (g_pass.ch > (NSUInteger)ceil(g_pass.th / g_pass.rs.y - 1e-9)) g_pass.ch = (NSUInteger)ceil(g_pass.th / g_pass.rs.y - 1e-9); } }
         size_abi_target(pd.colorAttachments, pd.depthAttachment, pd.stencilAttachment, &R.rt);
         if (rt_range_on()) { g_pass.reg_gen = reg0; g_pass.ser_gen = ser0; }
         if (rt_range_on()) { g_pass.range_dirty=dirty0; g_pass.range_color=pd.colorAttachments[0].texture; g_pass.range_depth=pd.depthAttachment.texture; }
@@ -9627,7 +9627,7 @@ static int clear_rect_zero(int i) {
     long lw = (long)MAX(mt.width >> lv, 1u), lh = (long)MAX(mt.height >> lv, 1u);
     long x0 = R.sc.x < 0 ? 0 : R.sc.x, y0 = R.sc.y < 0 ? 0 : R.sc.y, x1 = (long)R.sc.x + R.sc.w, y1 = (long)R.sc.y + R.sc.h;
     wd_clear_x(t, (unsigned)lv, &x0, &x1); wd_clear_y(t, &y0, &y1);   // S2Arm widen (see wd_clear_x / wd_clear_y), on this level
-    { double s = rs_of(mt); if (s != 1.0) { long w_ = x1 - x0, h_ = y1 - y0; rs_rect(s, &x0, &y0, &w_, &h_); x1 = x0 + w_; y1 = y0 + h_; } }   // S2Arm internal resolution: canvas → storage
+    { rs_xy_t s = rs_xy(mt, lv); if (!rs_xy_one(s)) { long w_ = x1 - x0, h_ = y1 - y0; rs_rect(s, &x0, &y0, &w_, &h_); x1 = x0 + w_; y1 = y0 + h_; } }   // S2Arm internal resolution: canvas → storage
     if (x1 > lw) x1 = lw; if (y1 > lh) y1 = lh;
     if (x1 <= x0 || y1 <= y0) return 1;
     size_t row = (size_t)(x1 - x0) * bpp, img = row * (size_t)(y1 - y0);
@@ -17282,7 +17282,7 @@ static uint64_t g_geo_bind[5], g_geo_size[5];   // 几何着色器模拟辅助�
 static int wd_geom_cb(void);   // S2Arm widen geometry (defined after attr_read)
 #include "../../widen_glue.inc"   // S2Arm widen core glue
 #include "nvn_rscale_ops.inc"   // S2Arm internal resolution: rescaling, pass scale, support buffer scales (S2A_RES_SCALE)
-static void rpa_far(double rs, long *x1, long *y1) {   // see g_rp_aw: the scissor's far corner in storage pixels, mapped as draw_state maps it
+static void rpa_far(rs_xy_t rs, long *x1, long *y1) {   // see g_rp_aw: the scissor's far corner in storage pixels, mapped as draw_state maps it
     p_scissor sc = R.sc; if (g_wd > 0) { s2a_widen_map_scissor(g_wd_mode, &sc.x, &sc.w); s2a_widen_map_scissor_y(g_wd_mode, &sc.y, &sc.h); }
     long x = sc.x, y = sc.y, w = sc.w, h = sc.h; rs_rect(rs, &x, &y, &w, &h); *x1 = x + w; *y1 = y + h;
 }
@@ -20060,7 +20060,7 @@ static int scr_proof(NvProg *pr, NvShader *vs, int locn, int ndc, int push_late,
     NSUInteger W = g_pass.cw, H = g_pass.ch;   // canvas units, as the viewport (internal resolution)
     if (!W || !H || !S.has_vp || S.vp[0][0] != 0 || S.vp[0][1] != 0) return 0;
     if (S.vp[0][2] == (float)W && S.vp[0][3] == (float)H) return 1;
-    if (att && g_wd > 0 && g_pass.rs == 1.0 && S.vp[0][2] == (float)MAX(att->d.width, 1u) && S.vp[0][3] == (float)MAX(att->d.height, 1u)
+    if (att && g_wd > 0 && rs_xy_one(g_pass.rs) && S.vp[0][2] == (float)MAX(att->d.width, 1u) && S.vp[0][3] == (float)MAX(att->d.height, 1u)
         && (att->d.width < W || att->d.height < H)) { g_fb_l5wd++; return 1; }
     return 0;
 }
@@ -21988,12 +21988,12 @@ static int draw_pass_state(id en, NvShader *fs) {   // en: the render encoder (t
         enc_r_stencil_ref(en, S.st_ref[0], S.st_ref[1]); g_ed.sref[0] = S.st_ref[0]; g_ed.sref[1] = S.st_ref[1]; g_ed.ok |= ED_SREF; }
     // Viewport / scissor (clamped within the target size)
     NSUInteger tw = g_pass.tw, th = g_pass.th;
-    { MTLViewport v = S.has_vp ? (MTLViewport){S.vp[0][0], S.vp[0][1], S.vp[0][2], S.vp[0][3], S.dr[0], S.dr[1]} : (MTLViewport){0, 0, tw / g_pass.rs, th / g_pass.rs, 0, 1};   // no viewport: the whole target, in canvas units (internal resolution)
+    { MTLViewport v = S.has_vp ? (MTLViewport){S.vp[0][0], S.vp[0][1], S.vp[0][2], S.vp[0][3], S.dr[0], S.dr[1]} : (MTLViewport){0, 0, tw / g_pass.rs.x, th / g_pass.rs.y, 0, 1};   // no viewport: the whole target, in canvas units (internal resolution)
       if (g_wd > 0) { float x = (float)v.originX, w = (float)v.width, r0 = x + w; s2a_widen_map_viewport(g_wd_mode, &x, &w); v.originX = x; v.width = w;
         { float y = (float)v.originY, h = (float)v.height; s2a_widen_map_viewport_y(g_wd_mode, &y, &h); v.originY = y; v.height = h; }   // narrower screen: more picture above and below (s2a_widen_ky > 1)
-        if (x + w > (float)(tw / g_pass.rs) + 1.0f && x + w > r0 + 0.5f) RED_ONCE(113, "widen: viewport %.0f+%.0f past the target's storage width %lu (ser=%llu, storage not widened): the right part is clipped (first case)", x, w, (unsigned long)tw,
+        if (x + w > (float)(tw / g_pass.rs.x) + 1.0f && x + w > r0 + 0.5f) RED_ONCE(113, "widen: viewport %.0f+%.0f past the target's storage width %lu (ser=%llu, storage not widened): the right part is clipped (first case)", x, w, (unsigned long)tw,
                                               (unsigned long long)(R.has_rt && R.rt.n > 0 && R.rt.color[0] ? R.rt.color[0]->serial : 0)); }   // S2Arm widen: the storage is narrower than the widened viewport (tex_widen could not widen it); up to a texel over is level rounding: 391 wide, level 2 is 97, 80 x k = 97.75; only past what the game's own viewport reached (Monster Hunter Rise draws a 156-wide viewport on a 78-wide target, widen off as well)
-      if (g_pass.rs != 1.0) { v.originX *= g_pass.rs; v.originY *= g_pass.rs; v.width *= g_pass.rs; v.height *= g_pass.rs; }   // S2Arm internal resolution: canvas → storage (nvn_rscale.inc)
+      if (!rs_xy_one(g_pass.rs)) { v.originX *= g_pass.rs.x; v.originY *= g_pass.rs.y; v.width *= g_pass.rs.x; v.height *= g_pass.rs.y; }   // S2Arm internal resolution: canvas → storage (nvn_rscale.inc)
       if (atomic_load_explicit(&g_origin_ll, memory_order_relaxed)) { v.originY += v.height; v.height = -v.height; }   // lower-left origin (see g_origin_ll)
       // Viewport swizzle: NEGATIVE_Y negates clip y, the same as the viewport flipped about its centre; facing is decided after it on the GPU as in Metal, so the winding stays.
       // Other swizzles (axis exchanges, negated x / z / w) are no viewport change and are drawn unswizzled
@@ -22439,7 +22439,7 @@ static int wide_draw(id en, NvProg *pr, int prim, const p_draw *dw, const p_draw
     w.scale[0] = (float)fabs(g_ed.vp.width) * 0.5f;
     w.scale[1] = (float)fabs(g_ed.vp.height) * 0.5f;
     if (!(w.scale[0] > 0 && w.scale[1] > 0)) return 0;
-    w.width = S.line_width * (float)g_pass.rs; w.count = (uint32_t)count; w.strip = strip;
+    w.width = S.line_width * (float)((g_pass.rs.x + g_pass.rs.y) * 0.5); w.count = (uint32_t)count; w.strip = strip;   // 线宽只有一个数：取两轴真实比例的平均（整倍时就是设定比例；非整倍两轴差 < 1/画布边长）
     if (di) {
         w.bytes = 1u << di->itype;
         uint64_t len = (uint64_t)w.bytes * w.count, off, available;
@@ -23384,9 +23384,9 @@ void nvn_be_read_texels(const tex_t *t, unsigned level, unsigned layer0, const N
           MLOG("ReadTexels of a GPU-written texture waited for the whole GPU queue: %llu reads so far, %.1f ms waited in all, longest %.2f ms (this one %.2f ms, %ux%u)",
                (unsigned long long)k, tot / 1e6, (d > m ? d : m) / 1e6, d / 1e6, (unsigned)r->width, (unsigned)r->height); }
     if (!is3d && bw == 1 && bh == 1 && rs_state(mt) == RS_SCALED) {   // S2Arm internal resolution: read the storage rectangle, then take each game texel's nearest storage texel on the CPU
-        double sc = rs_of(mt); long sx = r->xoffset, sy = r->yoffset, sw = r->width, sh = r->height; rs_rect(sc, &sx, &sy, &sw, &sh);   // (this runs on the caller's thread: no copy draw)
+        rs_xy_t sc = rs_xy(mt, level); long sx = r->xoffset, sy = r->yoffset, sw = r->width, sh = r->height; rs_rect(sc, &sx, &sy, &sw, &sh);   // (this runs on the caller's thread: no copy draw)
         long lw = (long)MAX(mt.width >> level, 1u), lh = (long)MAX(mt.height >> level, 1u);
-        if (sc > 1.0 && !mtl_fmt_depth(mt.pixelFormat)) {   // an enlarged storage is scaled back linearly (rs_read_down); depth keeps the nearest texel below, as the depth copies do
+        if ((sc.x > 1.0 || sc.y > 1.0) && !mtl_fmt_depth(mt.pixelFormat)) {   // an enlarged storage is scaled back linearly (rs_read_down); depth keeps the nearest texel below, as the depth copies do
             NSUInteger cw = 0, ch = 0; rs_canvas(mt, level, &cw, &ch);   // this level's own ratio (see rs_read_down)
             id<MTLBuffer> lb = cw && ch ? rs_read_down(mt, level, layer0, r, nz, (double)lw / (double)cw, (double)lh / (double)ch, (size_t)bpb) : nil;
             if (lb) { for (int z = 0; z < nz; z++) for (int y = 0; y < r->height; y++) memcpy(dst + z * img + (size_t)y * row, (uint8_t *)lb.contents + ((size_t)z * (size_t)r->height + (size_t)y) * (size_t)r->width * (size_t)bpb, (size_t)r->width * (size_t)bpb); return; }
@@ -23402,9 +23402,9 @@ void nvn_be_read_texels(const tex_t *t, unsigned level, unsigned layer0, const N
                       toBuffer:sb destinationOffset:z * swb * sh destinationBytesPerRow:swb destinationBytesPerImage:swb * sh];
         [b endEncoding]; DM_BLOCK_BEGIN(); cb_run(cb); DM_BLOCK_END();
         for (int z = 0; z < nz; z++) for (int y = 0; y < r->height; y++) {
-            long ty = (long)floor((r->yoffset + y + 0.5) * sc) - sy; if (ty < 0) ty = 0; if (ty >= sh) ty = sh - 1;
+            long ty = (long)floor((r->yoffset + y + 0.5) * sc.y) - sy; if (ty < 0) ty = 0; if (ty >= sh) ty = sh - 1;
             for (int x = 0; x < r->width; x++) {
-                long tx = (long)floor((r->xoffset + x + 0.5) * sc) - sx; if (tx < 0) tx = 0; if (tx >= sw) tx = sw - 1;
+                long tx = (long)floor((r->xoffset + x + 0.5) * sc.x) - sx; if (tx < 0) tx = 0; if (tx >= sw) tx = sw - 1;
                 memcpy(dst + z * img + (size_t)y * row + (size_t)x * bpb, (uint8_t *)sb.contents + (size_t)z * swb * sh + (size_t)ty * swb + (size_t)tx * bpb, (size_t)bpb); } }
         return;
     }
@@ -23876,7 +23876,7 @@ static void clear_tex(const p_clear_tex *c) {
         wd_clear_x(c->tex, lv, &x0, &x1); wd_clear_y(c->tex, &y0, &y1); if (x1 > cw) x1 = cw; if (y1 > ch) y1 = ch;
         rsc = *c; rsc.r.xoffset = (int)x0; rsc.r.yoffset = (int)y0; rsc.r.width = (int)(x1 - x0); rsc.r.height = (int)(y1 - y0); c = &rsc;
     }
-    { double rss = rs_of(t); if (rss != 1.0) {   // S2Arm internal resolution: the region in storage texels from here on (the guest-byte bookkeeping above stays in game texels)
+    { rs_xy_t rss = rs_xy(t, lv); if (!rs_xy_one(rss)) {   // S2Arm internal resolution: the region in storage texels from here on (the guest-byte bookkeeping above stays in game texels)
         long x = c->r.xoffset, y = c->r.yoffset, ww = c->r.width, hh = c->r.height; rs_rect(rss, &x, &y, &ww, &hh);
         rsc = *c; rsc.r.xoffset = (int)x; rsc.r.yoffset = (int)y; rsc.r.width = (int)ww; rsc.r.height = (int)hh; c = &rsc; } }
     NSUInteger w = MAX(t.width >> lv, 1u), h = MAX(t.height >> lv, 1u);
@@ -24223,7 +24223,7 @@ static int clr_scissor(MTLScissorRect *sc, const tex_t *t) {   // the clear's sc
     if (!R.has_sc) return tw && th;
     long x0 = R.sc.x < 0 ? 0 : R.sc.x, y0 = R.sc.y < 0 ? 0 : R.sc.y, x1 = (long)R.sc.x + R.sc.w, y1 = (long)R.sc.y + R.sc.h;
     wd_clear_x(t, rt_level(t), &x0, &x1); wd_clear_y(t, &y0, &y1);
-    if (g_pass.rs != 1.0) { long w_ = x1 - x0, h_ = y1 - y0; rs_rect(g_pass.rs, &x0, &y0, &w_, &h_); x1 = x0 + w_; y1 = y0 + h_; }   // S2Arm internal resolution: canvas → storage
+    if (!rs_xy_one(g_pass.rs)) { long w_ = x1 - x0, h_ = y1 - y0; rs_rect(g_pass.rs, &x0, &y0, &w_, &h_); x1 = x0 + w_; y1 = y0 + h_; }   // S2Arm internal resolution: canvas → storage
     if (x1 > (long)tw) x1 = (long)tw; if (y1 > (long)th) y1 = (long)th;
     if (x1 <= x0 || y1 <= y0) return 0;
     *sc = (MTLScissorRect){(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)}; return 1;
@@ -24325,13 +24325,13 @@ static void wd_page_clear(id<MTL4RenderCommandEncoder> en) {
     const uint32_t v[4] = {0};
     for (int i = 0; i < 4; i += 2) {
         long x0 = g_wd_sides[i] < 0 ? 0 : g_wd_sides[i], x1 = g_wd_sides[i + 1];
-        if (g_pass.rs != 1.0) { long y_ = 0, w_ = x1 - x0, h_ = 1; rs_rect(g_pass.rs, &x0, &y_, &w_, &h_); x1 = x0 + w_; }   // S2Arm internal resolution: the core's canvas columns → storage
+        if (!rs_xy_one(g_pass.rs)) { long y_ = 0, w_ = x1 - x0, h_ = 1; rs_rect(g_pass.rs, &x0, &y_, &w_, &h_); x1 = x0 + w_; }   // S2Arm internal resolution: the core's canvas columns → storage
         if (x1 > (long)g_pass.tw) x1 = (long)g_pass.tw;
         if (x1 > x0) clr_tri(en, ps, ds, (MTLScissorRect){(NSUInteger)x0, 0, (NSUInteger)(x1 - x0), g_pass.th}, g_pass.tw, g_pass.th, v, 0, 0);
     }
     for (int i = 0; rows && i < 4; i += 2) {
         long y0 = g_wd_rows[i] < 0 ? 0 : g_wd_rows[i], y1 = g_wd_rows[i + 1];
-        if (g_pass.rs != 1.0) { long x_ = 0, w_ = 1, h_ = y1 - y0; rs_rect(g_pass.rs, &x_, &y0, &w_, &h_); y1 = y0 + h_; }   // S2Arm internal resolution: canvas rows → storage
+        if (!rs_xy_one(g_pass.rs)) { long x_ = 0, w_ = 1, h_ = y1 - y0; rs_rect(g_pass.rs, &x_, &y0, &w_, &h_); y1 = y0 + h_; }   // S2Arm internal resolution: canvas rows → storage
         if (y1 > (long)g_pass.th) y1 = (long)g_pass.th;
         if (y1 > y0) clr_tri(en, ps, ds, (MTLScissorRect){0, (NSUInteger)y0, g_pass.tw, (NSUInteger)(y1 - y0)}, g_pass.tw, g_pass.th, v, 0, 0);
     }
@@ -25855,7 +25855,7 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
     CGSize nolayer_sz = crop && crop[2] > 0 && crop[3] > 0 ? CGSizeMake(round((double)crop[2] * cvh / crop[3]), cvh) : CGSizeMake(cvw, cvh);
     int rsc[4]; if (crop && rs_src) {   // S2Arm internal resolution: a scaled present source takes the crop in storage texels
         long x = crop[0], y = crop[1], w = crop[2], h = crop[3]; if (!w && !h) { w = (long)cvw; h = (long)cvh; }
-        rs_rect(rs_of(src), &x, &y, &w, &h); rsc[0] = (int)x; rsc[1] = (int)y; rsc[2] = (int)w; rsc[3] = (int)h; crop = rsc; }
+        rs_rect(rs_xy(src, 0), &x, &y, &w, &h); rsc[0] = (int)x; rsc[1] = (int)y; rsc[2] = (int)w; rsc[3] = (int)h; crop = rsc; }
     int out_w = (int)(crop && (crop[2] || crop[3]) ? (NSUInteger)crop[2] : src.width);
     int out_h = (int)(crop && (crop[2] || crop[3]) ? (NSUInteger)crop[3] : src.height);
     if (out_w > 0 && out_h > 0) {

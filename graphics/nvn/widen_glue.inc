@@ -741,7 +741,8 @@ static int wd_tex_scales_locked(const NvShader *fs, float tk, uint8_t *ix, float
         { void *tv = NULL; if (tid > 0 && tid < g_ntreg && g_treg[tid].ok) tex_fast_rid(tid, &tv);
           if (tv && ((__bridge id<MTLTexture>)tv).textureType == MTLTextureTypeTextureBuffer) { g_wd_ts_tbuf++;
               if ((r != 1.0f || ry != 1.0f) && g_wd_ts_tbuf_scaled++ < 8) MLOG("【红】 scaled fetch on a texture buffer: shader slot %u, texture ID %d, scale %g x %g", reg, tid, r, ry); } }
-        ix[n] = fs->ts[i].idx; vy[n] = ry == 1.0f ? 1.0f : ry == tky ? -ry : ry; v[n++] = r == 1.0f ? 1.0f : r == tk ? -r : r;
+        // 「与目标同比例」按相对 1e-6 认：内部分辨率下目标比例是 rs_xy 的双精度（存储 ÷ 画布）转单精度，这里是单精度相除，同一个比例可能差末位（#2560）
+        ix[n] = fs->ts[i].idx; vy[n] = ry == 1.0f ? 1.0f : fabsf(ry - tky) <= 1e-6f * tky ? -ry : ry; v[n++] = r == 1.0f ? 1.0f : fabsf(r - tk) <= 1e-6f * tk ? -r : r;
     }
     return n;
 }
