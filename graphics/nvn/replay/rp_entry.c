@@ -326,7 +326,15 @@ uint64_t rp_pool_mirror_epoch(const uint8_t *mem, uint64_t size) {
 }
 int rp_pool_count(void) { pthread_mutex_lock(&g_mu); int n = g_npool; pthread_mutex_unlock(&g_mu); return n; }
 uint64_t rp_pool_fast_hits(void) { return pool_tls_cur()->fast_hits; }
-int nvn_be_pool_addressed(const void *mem, uint64_t size) { (void)mem; (void)size; return 0; }   // 回放后端没有原始池表，不给前端登记覆盖范围
+// 前端先登记 CPU 范围再分配 GPU 窗口。取址刷新窗口代际，不改变帧录里 pool_ent 的二进制格式。
+// 冷条目只占表项；地址是否真正用过由着色器写的访问位判定，不能靠线程的上一次取址猜。
+// 返回非 0 = 这段已覆盖（rp_pool_ranges 每次按全部已登记的池现算），前端按线程记住、同池不再重复报，代际只在新池 / 池变大时动。
+static _Atomic uint64_t g_address_epoch = 1;
+int nvn_be_pool_addressed(const void *mem, uint64_t size) {
+    if (!mem || !size) return 0;
+    atomic_fetch_add_explicit(&g_address_epoch, 1, memory_order_release);
+    return 1;
+}
 
 // ---------- 贴图：初始化只登记序号，建图在首次使用（nvn_mtl.m:2597 / :4113）----------
 // 弱链接[replay]：rp_tex_pre_reg
@@ -552,3 +560,52 @@ int nvn_be_fps_target(void) { return dm_fps_setting && dm_fps_setting() == 30 ? 
 // 弱链接[replay]：nvn_gpu_ts_total_ns
 // 弱链接[replay]：s2a_maps_overlap
 #include "rp_frec.inc"   // 帧录：要读本文件的池表与全局开关
+
+// 窗口表与池表各有一把锁。先拍窗口，再在池锁内取交集；中间有重建则拒绝混用新旧窗口。
+// NVN2 的池地址就是后备地址；NVN1 的虚拟池可能横跨多个已登记的物理区间。
+int rp_pool_ranges(struct rp_pool_range *out, int cap, uint64_t *epoch) {
+    if (!out || cap < 1 || !epoch) return -1;
+    uint64_t seen = atomic_load_explicit(&g_address_epoch, memory_order_acquire);
+    uint64_t before = __atomic_load_n(&g_pool_epoch, __ATOMIC_ACQUIRE);
+    uint64_t *windows = calloc((size_t)cap + 1, 3 * sizeof *windows);
+    if (!windows) return -1;
+    int nw = nvn_gva_snapshot ? nvn_gva_snapshot(windows, cap + 1) : 0;
+    pthread_mutex_lock(&g_mu);
+    int count = 0;
+    unsigned char *mapped = calloc((size_t)g_npool + 1, 1);
+    if (!mapped || nw < 0 || nw > cap || before != __atomic_load_n(&g_pool_epoch, __ATOMIC_ACQUIRE) ||
+        seen != atomic_load_explicit(&g_address_epoch, memory_order_acquire)) goto bad;
+    for (int s = 0; s < nw; s++) {
+        uint64_t g = windows[s*3], a = windows[s*3+1], n = windows[s*3+2];
+        if (!a || !n) continue;
+        if (n > UINT64_MAX-a || n > UINT64_MAX-g) goto bad;
+        int lo = 0, hi = g_npool;
+        while (lo < hi) {
+            int mid = lo + (hi-lo)/2;
+            if (g_pool_maxend[mid] <= a) lo = mid+1; else hi = mid;
+        }
+        for (int i = lo; i < g_npool && (uintptr_t)g_pool[i].mem < a+n; i++) {
+            uint64_t base = (uintptr_t)g_pool[i].mem;
+            if (g_pool[i].size > UINT64_MAX-base) goto bad;
+            uint64_t x = base > a ? base : a, y = base + g_pool[i].size;
+            if (y > a+n) y = a+n;
+            if (x >= y) continue;
+            if (count == cap) goto bad;
+            mapped[i] = 1;
+            out[count++] = (struct rp_pool_range){g+(x-a), x, y-x};
+        }
+    }
+    for (int i = 0; i < g_npool; i++) if (!mapped[i]) {
+        uint64_t a = (uintptr_t)g_pool[i].mem;
+        if (count == cap || g_pool[i].size > UINT64_MAX-a) goto bad;
+        out[count++] = (struct rp_pool_range){a, a, g_pool[i].size};
+    }
+    *epoch = before;
+    goto done;
+bad:
+    count = -1;
+done:
+    pthread_mutex_unlock(&g_mu);
+    free(mapped); free(windows);
+    return count;
+}

@@ -112,6 +112,9 @@ struct s2a_libpack_gfx {
     int static_c0_reads;          // 从图形库模块提取静态驱动常量读集（会话开关）
     int reflect_only;             // 只要绑定表、模块不执行（张量核网络顶替，nvk_shader.c rp_shader_reflect_compute）：不核「能不能在本设备上跑」的三道闸——
                                   //   存储窗口变体（require_ssbo_window 也不看）、SPIR-V 能力核、计算共享内存上限；绑定表的合成与核对照旧
+    // 编译请求里已冻结的两种池长。预热时若没有来源，整池程序留给首次绘制解析。
+    uint32_t texture_array_length, sampler_array_length;
+    int *uses_pool_arrays;         // 可选输出，仅在图形库件命中时使用，供缓存核对池长
 };
 uint64_t s2a_libpack_vs_depth_patches(void);
 int s2a_libpack_profile_geometry_shader(const char *profile_json, size_t profile_bytes);

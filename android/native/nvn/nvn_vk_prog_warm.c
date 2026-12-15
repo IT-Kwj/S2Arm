@@ -671,6 +671,8 @@ int nvk_prog_warm_load(void) {
             remapped++;
         }
         if (s.rec.stage_mask != 32u) {
+            s.rec.texture_array_length = dec->id.texture_array_length;
+            s.rec.sampler_array_length = dec->id.sampler_array_length;
             s.rec.draw.topology = nvk_topology_from_name(dec->gfx.topology);
             for (unsigned j = 0; j < 8; j++)
                 nvk_warm_output_type(&s.rec.draw, j, dec->gfx.fragment_output_types[j]);
@@ -754,6 +756,9 @@ int nvk_prog_warm_load(void) {
         // 冻结集仅来自本次接纳的磁盘条目，不把本局新 note 送去额外编译。
         if (cs || merged[at].rec.stage_mask != 32u) {
             plan[plan_n] = merged[at].rec;
+            // 本局 note 可能先到；准备参数仍以本次解码、核对过身份的磁盘输入为准。
+            plan[plan_n].texture_array_length = disk[i].rec.texture_array_length;
+            plan[plan_n].sampler_array_length = disk[i].rec.sampler_array_length;
             plan[plan_n].draw = disk[i].rec.draw;
             plan[plan_n++].depth_neg1 = disk[i].rec.depth_neg1;
         }
