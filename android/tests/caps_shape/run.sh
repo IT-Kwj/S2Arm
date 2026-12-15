@@ -227,3 +227,25 @@ neg_profile '漏记时间线信号量特性' 'if ((f->have_timeline = listed(f, 
 neg_profile '漏查 BC7 格式' 'if (k_formats[i].f == VK_FORMAT_A4B4G4R4_UNORM_PACK16 && !f->have_4444_fmt) continue;' \
   'if ((k_formats[i].f == VK_FORMAT_A4B4G4R4_UNORM_PACK16 && !f->have_4444_fmt) || k_formats[i].f == VK_FORMAT_BC7_UNORM_BLOCK) continue;' mali-g710-r32p1 'VK_FORMAT_BC7_UNORM_BLOCK'
 echo "PASS: 设备事实负对照 2 种改法全部按预期变红"
+
+# 诊断开关读法（direct/debug_prop.h）：鸿蒙宏下读 DEBUG_S2A_*、宿主读同名环境变量；负对照：头里去掉 __OHOS__ → 鸿蒙例必须红
+dp_build() {   # $1 输出名 $2 debug_prop.h 所在目录 $3.. 额外编译参数
+  local o="$1" d="$2"; shift 2
+  "${CC:-cc}" -std=gnu11 -O1 -Wall -Wextra -Werror "$@" -I "$d" "$here/t_debug_prop.c" -o "$out/$o"
+}
+dp_build dp_host "$repo/android/native/direct"
+dp_build dp_ohos "$repo/android/native/direct" -D__OHOS__ -I "$repo/ohos/native/compat_android"
+"$out/dp_host" | tee "$out/dp_host.log"; grep -qx 'debug-prop host: ok (2 checks)' "$out/dp_host.log" || { echo '【红】诊断开关读法：宿主例'; exit 1; }
+"$out/dp_ohos" | tee "$out/dp_ohos.log"; grep -qx 'debug-prop ohos: ok (4 checks)' "$out/dp_ohos.log" || { echo '【红】诊断开关读法：鸿蒙例'; exit 1; }
+mkdir -p "$out/dp_mut.h"
+"${PY:-python3}" - "$repo/android/native/direct/debug_prop.h" "$out/dp_mut.h/debug_prop.h" <<'PY'
+import sys
+s = open(sys.argv[1], encoding='utf-8').read()
+a = '#if defined(__ANDROID__) || defined(__OHOS__)'
+assert s.count(a) == 2, s.count(a)
+open(sys.argv[2], 'w', encoding='utf-8').write(s.replace(a, '#if defined(__ANDROID__)'))
+PY
+dp_build dp_mut "$out/dp_mut.h" -D__OHOS__ -I "$repo/ohos/native/compat_android"
+if "$out/dp_mut" > "$out/dp_mut.log"; then echo '【红】诊断开关读法负对照漏抓：头里只认 __ANDROID__ 时鸿蒙例仍绿'; cat "$out/dp_mut.log"; exit 1; fi
+grep -q 'DEBUG_S2A_T_ZERO=0：期望 0，读到 7' "$out/dp_mut.log" || { echo '【红】诊断开关读法负对照红错了地方'; cat "$out/dp_mut.log"; exit 1; }
+echo "PASS: 诊断开关读法 宿主 2 项 + 鸿蒙 4 项；负对照（只认 __ANDROID__）鸿蒙例按预期变红"

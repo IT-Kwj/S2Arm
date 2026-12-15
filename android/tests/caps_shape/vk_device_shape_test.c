@@ -23,7 +23,7 @@ static struct { struct s2a_vk_device *dev; } g;
 // capprobe 判定固定为「支持」（收益闸放行）：几何着色器开不开只剩能力闸——设备不支持就必须关
 const char *s2a_capprobe_gs_occ_state(void) { return "caps-shape-test:supported"; }
 // bridge.cpp 的 App files 目录：dev_facts.c 的建设备挂点往 <它>/devprofile/ 写档案
-const char *s2a_android_gpu_driver_files_dir(void) { return getenv("S2A_TEST_FILES_DIR"); }
+const char *s2a_app_files_dir(void) { return getenv("S2A_TEST_FILES_DIR"); }
 static int in_fact_table(VkFormat f) {
     VkFormat g;
     for (size_t i = 0; s2a_dev_facts_format_name(i, &g); i++) if (g == f) return 1;
