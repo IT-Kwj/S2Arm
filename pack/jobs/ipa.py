@@ -236,6 +236,15 @@ def _build(c):
     oneclick = c.engine / ("pack/orch/oneclick_win.py" if (os.name == "nt" or LINUX) else "pack/oneclick/oneclick.sh")
     if not oneclick.is_file():
         raise Failure("应用内置引擎太旧，没有打 iPhone 包的工具，请安装最新版 S2Arm。")
+    if os.name == "nt" or LINUX:   # 出 iPhone / iPad 包要的 Metal 工具：开工前（解包之前）就核，缺了当场停、告诉玩家去装（12-15 维护者 #3235：只这一种方案）
+        chk_env = c.env()
+        if LINUX:
+            carry_darling(chk_env)   # Context.env() 清掉了 S2A_*：Darling / Metal 工具链配置要带回来，否则装好了也判成没装
+        chk = subprocess.run([os.sys.executable, "-X", "utf8", str(oneclick), "--metal-check", "--target", "ios"], cwd=c.engine, env=chk_env,
+                             capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if chk.returncode:
+            raise Failure((chk.stdout or "").strip() or "需要先安装 Metal 开发工具：出 iPhone / iPad 包要用它编着色器。", code="metal_unavailable",
+                          internal="开工前 Metal 核查没过（oneclick --metal-check rc=%s）：%s" % (chk.returncode, (chk.stderr or "")[-600:]))  # 非玩家句
     drop_half_consumed(c, gid)   # 上次写 IMG 边写边删到一半被打断：产物根 RomFS 残缺，先清掉整个出包工作目录再出
     out = contained(layout.root_of(c, gid), layout.ios_work(c, gid))
     make_dirs(out)

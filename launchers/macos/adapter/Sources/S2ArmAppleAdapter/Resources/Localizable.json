@@ -5088,6 +5088,14 @@
   "en": "Packaging incomplete."
  },
  {
+  "source": "原因：",
+  "en": " Reason: "
+ },
+ {
+  "source": "需要先安装 Metal 开发工具：出 iPhone / iPad 包要用它编着色器。",
+  "en": "Install the Metal developer tools first: exporting for iPhone / iPad needs them to build shaders."
+ },
+ {
   "source": "找不到游戏文件：选中的游戏文件已不在原处。",
   "en": "Game file missing: the selected game file is no longer where it was."
  },
@@ -11506,10 +11514,6 @@
  {
   "source": "资源传输中断（{0}）：{1} 太大，这次无法无线传输。请用数据线把 iPhone 连到 Mac，解锁后重新装到 iPhone。已传部分核对一致后会续传。",
   "en": "Resource transfer interrupted ({0}): {1} is too large for this wireless transfer. Connect the iPhone to the Mac with a data cable, unlock it, and retry the installation. The transfer will resume if the part already copied matches."
- },
- {
-  "source": "withoutShaders 仅支持 Mac 打包（build）与打 iPhone 包（ipa）任务的布尔值。",
-  "en": "withoutShaders only accepts a boolean for Mac build (build) and iPhone package (ipa) tasks."
  },
  {
   "source": "所选本体文件不完整（只有 {0} MB，缺游戏主程序）：出包读不到游戏程序，不是这款不支持。",

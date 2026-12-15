@@ -102,8 +102,8 @@ def _check(request: dict) -> list[dict]:
         "python", "Python", "ok" if good_python else "mismatch",
         f"{platform.python_version()}（要 ≥ 3.12）", source="sys.version", blocking=True))
 
-    # Darling / Metal 只管 iPhone、iPad、Apple TV 包的离线着色器：缺了照样能出包（启动器出 iPhone 包前会问一句），安卓包完全不用，
-    #   所以只提示、不挡（同 Windows winenv.py 的 IPA_ONLY）
+    # Darling / Metal 只管 iPhone、iPad、Apple TV 包的离线着色器，安卓包完全不用：环境检查只提示、不挡（同 Windows winenv.py 的 IPA_ONLY）；
+    #   点出这类包时启动器提示先装、装好接着出，作业层开工前再核（oneclick_win.metal_gate，12-15 #3235）
     darling = _darling()
     checks.append(_item(
         "darling", "Darling（运行 Apple Metal 工具）",
