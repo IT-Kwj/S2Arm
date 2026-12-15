@@ -59,6 +59,7 @@
 #include "nvn_plat.h"   // 调试开关与一行日志（上屏段的调试色、GPU 时间读数）
 #include "nvn_diag.h"
 #include "nvn_vk_format.h"
+#include "nvn_vk_vattr_probe.inc"
 #include "nvn_vk_float_blend_nan.h"
 #include "nvn_vk_late_depth_spv.h"
 #include "nvn_vk_subgroup64.h"
@@ -942,6 +943,7 @@ struct nvn_gpu_vk {
     PFN_vkGetCalibratedTimestampsKHR report_calibrate;
     PFN_vkResetQueryPoolEXT host_query_reset; // VK_EXT_host_query_reset 主机侧查询池重置入口（NULL = 退回 vkCmdResetQueryPool）
     struct report_probe pending_probe;  // 已提交但未确认完成的自校段，由 close 接手
+    nvn_vk_vattr_probe_pending pending_vattr_probe; // 超时未确认完成的顶点属性启动探针，由 close 等待并销毁
     uint32_t report_bits;
     float report_period;
     int64_t report_corr_ticks;   // 自校修正（计数）：驱动校准对的 DEVICE 值与查询计数器零点不一致时从校准 GPU 值里减掉（见 report_self_calibrate）
@@ -4531,8 +4533,48 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     g.bc1_astc_scratch_on = nvn_plat_flag("nvk_bc1_astc_scratch", 1) != 0;
     g.bc_batch_on = nvn_plat_flag("nvk_bc_batch", 1) != 0;
     stage_watch_open();
-    // 自校段可能需交给 close 等待；在 open 最后一个可失败的步骤之后才提交。
+    // 自校段与顶点属性启动探针均可能需交给 close 等待；在 open 最后一个可失败的步骤之后才提交。
     report_timestamp_open();
+    // 启动行为探针：实测 16 种 8/16 位 USCALED/SSCALED 顶点属性（在共享图形队列持 g_submit_mu 且打开期 DQ 必然为空时
+    // 同步执行，2 条密集管线约 5–16 ms；位于 report_timestamp_open 之后、在 pre_open / 预热 / g_open 之前定格全局通过掩码；
+    // 调试包可用 debug.s2a.nvk_vattr_scaled_probe=0 关作同包负对照，正式包由驱动指纹防崩哨兵兜底）。
+    assert(!g_dq_ring || atomic_load(&g_dq_rd) == atomic_load(&g_dq_pub));
+    if (nvn_plat_flag("nvk_vattr_scaled_probe", 1) != 0) {
+        uint32_t vp_feat = 0, vp_pass = 0; double vp_ms = 0.0;
+        int vp_rc = nvn_vk_vattr_probe_run_raw(g.phys, g.d, g.dev->queue, g.dev->queue_family,
+                                               &g_submit_mu, cache, &g.pending_vattr_probe,
+                                               &vp_feat, &vp_pass, &vp_ms, NULL);
+        if (vp_rc == NVK_VP_DEVICE_LOST) g.device_lost = 1;
+        const uint32_t vp_ok = (vp_rc == NVK_VP_OK) ? vp_pass : 0u;
+        const uint32_t vp_fail = (vp_rc == NVK_VP_OK) ? (vp_feat & ~vp_pass) : 0u;
+        nvn_vk_vattr_set_scaled_ok_mask(vp_ok);
+        const char *vp_tag = (vp_rc == NVK_VP_OK) ? "" :
+                             (vp_rc == NVK_VP_SKIPPED_CRASH) ? " [crash-sentinel -> skipped, fallback_cpu]" :
+                             (vp_rc == NVK_VP_TIMEOUT) ? " [VK_TIMEOUT: pending handoff to close -> fallback_cpu]" :
+                             (vp_rc == NVK_VP_DEVICE_LOST) ? " [VK_ERROR_DEVICE_LOST -> device_lost=1, fallback_cpu]" :
+                             " [probe_err -> fallback_cpu]";
+        char vp_bad[128] = "";
+        if (vp_fail) {
+            size_t o = (size_t)snprintf(vp_bad, sizeof vp_bad, " failed_fmts=");
+            for (int f = 0; f < NVN_VK_VATTR_SCALED_N && o + 8 < sizeof vp_bad; f++) {
+                if (!(vp_fail & (1u << (unsigned)f))) continue;
+                uint32_t nf = 0;
+                nvn_vk_vattr_scaled_entry(f, &nf, NULL, NULL, NULL, NULL);
+                o += (size_t)snprintf(vp_bad + o, sizeof vp_bad - o, "%s0x%02x",
+                                      (vp_fail & ((1u << (unsigned)f) - 1u)) ? "," : "", (unsigned)nf);
+            }
+        }
+        char vp_line[320];
+        snprintf(vp_line, sizeof vp_line,
+                 "vattr-scaled-probe: feat=0x%04x(%d/16) pass=0x%04x(%d/16) %.2f ms%s%s",
+                 vp_feat, __builtin_popcount(vp_feat),
+                 vp_ok, __builtin_popcount(vp_ok),
+                 vp_ms, vp_tag, vp_bad);
+        nvn_plat_log((vp_rc == NVK_VP_OK && !vp_fail) ? NVN_PLAT_LOG_INFO : NVN_PLAT_LOG_RED, "gpu", vp_line);
+    } else {
+        nvn_vk_vattr_set_scaled_ok_mask(0u);
+        nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", "vattr-scaled-probe: disabled (nvk_vattr_scaled_probe=0, mask=0x0000)");
+    }
     gpu_time_open();
     fill_caps(&g, d);
     if (nvn_vk_format_depth_subst() && !d24_readback_open())
@@ -4718,6 +4760,19 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
         if (waited == VK_ERROR_DEVICE_LOST) g.device_lost = 1;
         report_probe_destroy(&g.pending_probe);
     }
+    if (g.pending_vattr_probe.fence) {
+        const uint64_t now = now_ns();
+        VkResult waited = vkWaitForFences(g.d, 1, &g.pending_vattr_probe.fence, VK_TRUE, deadline > now ? deadline - now : 0);
+        if (waited != VK_SUCCESS && waited != VK_ERROR_DEVICE_LOST) {
+            pthread_mutex_lock(&g_mu);
+            g.close_active = 0;
+            pthread_mutex_unlock(&g_mu);
+            return fail(err, waited == VK_TIMEOUT ? NVN_GPU_E_TIMEOUT : NVN_GPU_E_FAILED,
+                        "close 未确认顶点属性探针完成（保留资源，可再调一次）");
+        }
+        if (waited == VK_ERROR_DEVICE_LOST) g.device_lost = 1;
+        nvn_vk_vattr_probe_pending_destroy(g.d, &g.pending_vattr_probe);
+    }
 
     // ① 丢弃未提交 cmd：原子摘链后由本线程独占销毁，避免与并发 abort 重复释放。
     pthread_mutex_lock(&g_mu);
@@ -4898,6 +4953,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     nvn_vk_diag_hooks = (struct nvn_gpu_diag_hooks){0};
     vk_dq_shutdown();
     stage_watch_close();
+    nvn_vk_vattr_set_scaled_ok_mask(0u);
     g_open = 0;
     return rc(NVN_GPU_OK);
 }
@@ -8347,8 +8403,8 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
             destroy_pipe_objects(p);
             return bad;
         }
-        // 必须 CPU 解码的格式（32 位 UI2F/I2F）：本后端没有解码合成 binding，按映射出的整数
-        // 格式绑定会把整数位模式当 float 静默读错值——明确报红，不返回成功兜底。
+        // 必须 CPU 解码的格式（32 位 UI2F/I2F 或启动行为探针未通过的 8/16 位 UI2F/I2F）：本后端没有解码合成
+        // binding，直接按未解码格式绑定会读错值——明确报红，不返回成功兜底。
         {   // #975：走退回格式的 16 位打包格式，分量位置只在采样视图里补回；顶点取数按格式原样解，分量会错位
             uint8_t map[4];
             if (nvn_vk_format_chanmap(nvn_vattr_fmt_canon(d->attr[i].fmt), map)) {
