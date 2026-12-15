@@ -1556,6 +1556,27 @@ internal static unsafe class Program
             Throws("UNSUPPORTED_PROGRAM", () => DirectShaderCompiler.Compile(Encoding.UTF8.GetBytes(bigPool)), "texture pool of 65535 entries is not taken as a pool binding");
         }
 
+        // 句柄数组在游戏自己的 UBO 里、按运行时下标取（LDC R4 = c[9][R5 + 0x40]，R5 来自属性、取值不可证）：#3109 一款 Switch 2 游戏片头的片元
+        //   读几百项的句柄表。上游 BindlessToArray 会把它改成「c9 起 N 个句柄」的数组（要游戏 UBO 长度事实，展开后每项一个绑定，
+        //   一个阶段几百项，撞后端每阶段 64 项绑定的上限）。安卓直连宿主有整池描述符数组（NVN_RB_TEXP / SAMPP），句柄留给着色器按池查：
+        //   结果必须是两条 pool 绑定（贴图池长 64、采样器池长 8），不是贴图数组，也不要 UBO 长度事实
+        {
+            byte[] fsUboArr = Guest(true, new[] { Ald(1, 0, 5), Ldc(4, 0x40, 9, 5), Fadd32i(2, 0.5f), Fadd32i(3, 0.5f), TexBindless2D(0, 2, 4) }, new[] { 1 });
+            const string arrFact = "[{\"stage\":\"fs\",\"handle\":0,\"cbufSlot\":-1,\"samplerType\":\"2d\",\"format\":\"R8G8B8A8Unorm\",\"isBuffer\":false,\"normalized\":true,\"separate\":false,\"arrayLength\":1}]";
+            try
+            {
+                using JsonDocument doc = ParseResult(DirectShaderCompiler.Compile(RequestJson(profile, "graphics", 1, 1, "ubo-handle-array", vs, fsUboArr, textureFacts: arrFact, fsCbUse: 1u << 9)));
+                JsonElement[] binds = doc.RootElement.GetProperty("content").GetProperty("bindings").EnumerateArray().ToArray();
+                JsonElement[] texPool = binds.Where(b => b.TryGetProperty("pool", out JsonElement p) && p.GetString() == "texture").ToArray();
+                JsonElement[] sampPool = binds.Where(b => b.TryGetProperty("pool", out JsonElement p) && p.GetString() == "sampler").ToArray();
+                JsonElement[] texArr = binds.Where(b => b.GetProperty("kind").GetString() == "texture" && !b.TryGetProperty("pool", out _)).ToArray();
+                Check(texPool.Length == 1 && texPool[0].GetProperty("count").GetInt32() == 64 && texPool[0].GetProperty("stage").GetString() == "fs" &&
+                      sampPool.Length == 1 && sampPool[0].GetProperty("count").GetInt32() == 8 && texArr.Length == 0,
+                      "UBO handle array at a runtime index: texture pool 64 + sampler pool 8, no per-element texture binding (" + string.Join(" ", binds.Select(b => b.GetRawText())) + ")");
+            }
+            catch (Exception error) { Check(false, "UBO handle array at a runtime index compiles to two pool bindings: " + error.Message); }
+        }
+
         // 句柄在游戏自己的 UBO 里（认领 #999）：LDC Rh, c[4][off]; TEX.B Rd, Rcoord, Rh。真实编译器、真实 BindlessElimination。
         //   A：字偏移 8（字节 0x20）正好等于组合槽 0 的句柄位置（8 + 2 × 槽）。请求只带运行时照常给的组合槽事实（handle 8 / cbufSlot −1）。
         //      这个句柄来自 c4、不是 c2 句柄表，不许当成组合槽 0 绑——修前「同 handle 事实回退」放行，绑到组合槽 0，读错图还不报。
