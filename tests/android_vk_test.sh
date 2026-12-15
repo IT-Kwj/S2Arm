@@ -5,7 +5,7 @@
 # 11-01 接线：扫描分母按 tests 目录后查出原先没有门禁调它。环境没备好时 tests/vulkan/run.sh 退 75（环境未就绪），不在门禁里装环境。
 set -euo pipefail
 H=$(cd "$(dirname "$0")/.." && pwd)
-# 12-14 拆成两步：本单测跑主套件，98 个独立夹具按序号取模分 4 份归 tests/android_vk_fixtures{0..3}_test.sh（run.sh 的 S2A_VK_PART，五份合起来恰好是整个默认档，
+# 12-14 拆成两步：本单测跑主套件，98 个独立夹具按序号取模分 8 份归 tests/android_vk_fixtures{0..7}_test.sh（run.sh 的 S2A_VK_PART，九份合起来恰好是整个默认档，
 #   由 android/tests/vk/sim_shard_test.sh 核）。合在一步时主套件和编译器链一路串行压在夹具前后，机器忙就撞 2400 秒上限
 export S2A_VK_PART=${S2A_VK_PART:-main}
 # 维护方：本机名单（tools/machine.local，不进仓库）配了 S2A_ANDROID_VK_REMOTE（如 air）→ 整步经私有 remote.sh 送那台跑，本机不起 colima 容器
