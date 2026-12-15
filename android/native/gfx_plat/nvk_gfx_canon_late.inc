@@ -165,7 +165,7 @@ static void canon_late_build(struct nvk_gfx_warm_plan *p, const struct canon_pai
         struct nvk_driver_cache_status cache = {0};
         // Leave 1/8 of the persistence cap for in-flight and runtime work.
         if (!nvn_gpu_vk_pipe_cache_status(&cache, 1) || cache.epoch != p->before.epoch || cache.partial ||
-            cache.live_bytes >= NVK_DRIVER_CACHE_MAX - NVK_DRIVER_CACHE_MAX / 8) {
+            cache.live_bytes >= NVK_DRIVER_CACHE_LIMIT() - NVK_DRIVER_CACHE_LIMIT() / 8) {
             canon_late_leave(l, 1);
             continue;
         }

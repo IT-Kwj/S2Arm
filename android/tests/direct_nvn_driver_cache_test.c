@@ -115,6 +115,14 @@ int main(void) {
     // 空/超限写拒绝。
     CHECK(nvk_driver_cache_write(dir, uuid_a, payload, 0, 0, why, sizeof why) < 0, "empty cache rejected");
     CHECK(nvk_driver_cache_write(dir, uuid_a, payload, NVK_DRIVER_CACHE_MAX + 1u, 0, why, sizeof why) < 0, "oversized cache rejected");
+    // 本机上限（#3213）：开关给值就用它（不超硬上限 512 MiB）；不给按物理内存 1/32，夹在 64～512 MiB
+    CHECK(nvk_driver_cache_limit_of(64) == (64u << 20), "limit flag 64 MiB");
+    CHECK(nvk_driver_cache_limit_of(4096) == (512u << 20), "limit flag clamps to the 512 MiB file cap");
+    {
+        const uint64_t ram = (uint64_t)sysconf(_SC_PHYS_PAGES) * (uint64_t)sysconf(_SC_PAGESIZE);
+        const uint64_t want = ram / 32 < (64u << 20) ? (64u << 20) : ram / 32 > (512u << 20) ? (512u << 20) : ram / 32;
+        CHECK(nvk_driver_cache_limit_of(0) == want, "limit by RAM = clamp(RAM / 32, 64 MiB, 512 MiB)");
+    }
 
     // 只改部分标志（不改 payload）：读端不得误认证完整快照。
     CHECK(nvk_driver_cache_write(dir, uuid_a, payload2, sizeof payload2, 1, why, sizeof why) == 0, "write partial");

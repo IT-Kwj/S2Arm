@@ -135,6 +135,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_pipe_creation_feedback") && g_creation_feedback_off) return 0;
 #endif
     if (!strcmp(name, "nvk_upscale") && g_upscale_flag >= 0) return g_upscale_flag;
+    if (!strcmp(name, "nvk_plc_max_mib")) return 64;   // 本机缓存上限钉在 64 MiB：有界 / 部分快照用例按它造数据，不随所在机器内存变（实机按内存定，见 nvn_vk_driver_cache.h）
     if (!strcmp(name, "nvk_plc_new") && g_plc_thr_new >= 0) return g_plc_thr_new;
     if (!strcmp(name, "nvk_plc_first_ms") && g_plc_thr_first_ms >= 0) return g_plc_thr_first_ms;
     if (!strcmp(name, "nvk_plc_every_ms") && g_plc_thr_every_ms >= 0) return g_plc_thr_every_ms;
@@ -10592,6 +10593,37 @@ static void cache_partial_midrun_skip(const char *sdir) {
     printf("partial skip: size queries %u, data gets %u\n", queries, gets);
 }
 
+// #3213：部分快照比已存的短几百字节（驱动在同一上限下按条目取整，Adreno 实测 67108569 对 67108843）也要落盘，不能「保留旧快照」永远停在第一份。
+//   期望（不跑被测实现即可定）：第一次局中存下 64 MiB 的部分快照；驱动报的完整大小变大、这次只给 64 MiB − 300 字节 →
+//   再存成功 1 次，盘上文件 = 文件头 + 64 MiB − 300。负对照：改回「比已存的短就不要」，第二次不落盘、文件仍是 64 MiB。
+static void cache_partial_shrink_saved(const char *sdir) {
+    const size_t max = 64u << 20, shrunk = max - 300;
+    char root[] = "/tmp/s2a-cache-partial-shrink.XXXXXX";
+    if (!mkdtemp(root)) { CHECK(0, "partial shrink: mkdtemp"); return; }
+    g_plc_extra = max + 64;
+    CHECK(c89_open(root, 1, 0, 0), "partial shrink: backend open");
+    struct c89_st base = c89_stats();
+    c88_make_pipes(sdir);
+    struct c89_st first = c89_wait_done(&base, 1, 120000);
+    const struct c89_dir d1 = c89_scan(root);
+    CHECK(first.ok == base.ok + 1 && d1.size == (long)(C89_HDR + max), "partial shrink: first partial save (ok +%llu, file %ld, want %ld)",
+          (unsigned long long)(first.ok - base.ok), d1.size, (long)(C89_HDR + max));
+    c89_sleep_ms(50);
+    g_plc_extra = max + 4096;   // 驱动报的完整大小变大：不走「大小没变」的捷径，真去取数
+    atomic_store(&g_plc_return_limit, shrunk);
+    c89_more_pipes(sdir, 4);
+    struct c89_st second = c89_wait_done(&first, 1, 120000);
+    const struct c89_dir d2 = c89_scan(root);
+    CHECK(second.ok == first.ok + 1 && d2.size == (long)(C89_HDR + shrunk), "partial shrink: slightly smaller partial must replace the old one (ok +%llu, file %ld, want %ld)",
+          (unsigned long long)(second.ok - first.ok), d2.size, (long)(C89_HDR + shrunk));
+    nvn_gpu_err e;
+    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "partial shrink: close: %s", e.why);
+    atomic_store(&g_plc_return_limit, 0);
+    g_plc_extra = 0;
+    c89_rm_tree(root);
+    printf("partial shrink: saved %ld bytes after %ld\n", d2.size, d1.size);
+}
+
 static void cache_bounded_test(const char *sdir) {
     const size_t max = 64u << 20;
     // The first query in the growth arm fits; the fill races a larger snapshot.
@@ -12716,6 +12748,7 @@ int main(int argc, char **argv) {
         }
         cache_bounded_test(argv[1]);
         cache_partial_midrun_skip(argv[1]);
+        cache_partial_shrink_saved(argv[1]);
         s2a_vk_device_destroy(&g_dev, 1);
         return g_fail ? 1 : 0;
     }
@@ -13460,6 +13493,7 @@ int main(int argc, char **argv) {
     c907_expired_deadline_dispatches(argv[1]);
     cache_bounded_test(argv[1]);
     cache_partial_midrun_skip(argv[1]);
+    cache_partial_shrink_saved(argv[1]);
 #endif
 #ifdef S2A_LAND_READBACK_TEST
     test_land_readback(0);

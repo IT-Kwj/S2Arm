@@ -487,7 +487,7 @@ int main(int argc, char **argv) {
         build_ns = mode == LAST_TIME ? 60000000000ull : 0;
         if (mode == TIME) p->late.wall_ns = 60000000000ull;
         if (mode == OLD_LIMIT) p->late.wall_ns = 15000000000ull;
-        if (mode == CACHE) receipt.live_bytes = 56u << 20;
+        if (mode == CACHE) receipt.live_bytes = NVK_DRIVER_CACHE_LIMIT() - NVK_DRIVER_CACHE_LIMIT() / 8;   // 正好到留 1/8 余量的线
         stop_on_cleanup = mode == STOP;
         if (mode != PENDING) nvk_gfx_warm_build(p, 0);
         receipt.partial = mode == PARTIAL;
