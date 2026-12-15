@@ -4,7 +4,10 @@
 //   ② 原样对账：0 段不可读（对照）
 //   ③ 模拟恢复漏开：第 2–3 页设回不可访问 → 1 段 [2, 4)、2 页、快照时 rw- 现在 ---；第 5 页照旧可读，不算
 //   ④ 查地址：第 3 页中间 → [2, 4) 那块；第 1 页、第 4 页 → 不在表里
-//   ⑤ 恢复漏开后读那一页会被信号杀（负对照：说明 ③ 报的就是 D-CC27 那种会崩的块）
+//   ⑤ 恢复漏开后读那一页会被信号杀（负对照：说明 ③ 报的就是 D-CC27 那种会崩的块；第 2–3 页打开后一直没写过 = 快照只存非零页、存不进去的那一类）
+//   ⑥ 按表重开（snap_regions_reopen）：第 2–3 页回到 rw-、读第 2 页不崩、值是 0；再对账 0 段
+//   ⑦ 反例（写跟踪管着的页单独一类）：第 5 页快照时 r--，恢复后 ---、跟踪说它在管 → 重开跳过 1 页，第 5 页仍 ---、读它照样被信号杀
+//   ⑧ 空洞：第 2 页整页解除映射再重开 → 补成零页、rw-、读到 0
 #include "../src/snapregions.h"
 #include <stdio.h>
 #include <string.h>
@@ -13,6 +16,8 @@
 #include <unistd.h>
 
 static int bad;
+static uint64_t g_tracked;   // ⑦：假装写跟踪管着的页
+static int tracked(uint64_t p) { return p == g_tracked; }
 static void ck(const char *what, int ok) { printf("%s %s\n", ok ? "通" : "不通", what); bad |= !ok; }
 
 int main(void) {
@@ -44,6 +49,28 @@ int main(void) {
     if (c == 0) { volatile uint8_t v = w[2 * pg]; (void)v; _exit(0); }
     int st = 0; waitpid(c, &st, 0);
     ck("⑤ 读漏开的那一页被信号杀（负对照）", WIFSIGNALED(st));
+
+    uint64_t sk = 0, fl = 0, n6 = snap_regions_reopen(t, n, pg, NULL, &sk, &fl);
+    snap_region *t6 = NULL; int n6s = snap_regions_scan(b, 8 * pg, &t6);
+    pid_t c6 = fork();
+    if (c6 == 0) { volatile uint8_t v = w[2 * pg]; _exit(v == 0 ? 0 : 3); }
+    int st6 = 0; waitpid(c6, &st6, 0);
+    k = snap_regions_diff(t, n, m, 4, &bytes);
+    ck("⑥ 按表重开 2 页：第 2–3 页回 rw-、读第 2 页不崩且为 0、再对账 0 段", n6 == 2 && sk == 0 && fl == 0 && n6s == 2 && t6[0].lo == b + 2 * pg && t6[0].hi == b + 4 * pg
+        && t6[0].prot == (VM_PROT_READ | VM_PROT_WRITE) && WIFEXITED(st6) && WEXITSTATUS(st6) == 0 && k == 0);
+    free(t6);
+
+    mprotect(w + 5 * pg, pg, PROT_NONE); g_tracked = b + 5 * pg;
+    uint64_t n7 = snap_regions_reopen(t, n, pg, tracked, &sk, &fl);
+    pid_t c7 = fork();
+    if (c7 == 0) { volatile uint8_t v = w[5 * pg]; (void)v; _exit(0); }
+    int st7 = 0; waitpid(c7, &st7, 0);
+    ck("⑦ 反例：写跟踪管着的第 5 页跳过 1 页、仍不可访问（读被信号杀）", n7 == 0 && sk == 1 && fl == 0 && WIFSIGNALED(st7));
+    mprotect(w + 5 * pg, pg, PROT_READ); g_tracked = 0;
+
+    munmap(w + 2 * pg, pg);
+    uint64_t n8 = snap_regions_reopen(t, n, pg, NULL, &sk, &fl);
+    ck("⑧ 空洞补零页：重开 1 页、第 2 页可读且为 0", n8 == 1 && fl == 0 && w[2 * pg] == 0);
 
     free(t); munmap(w, 8 * pg);
     printf(bad ? "🔴 t_snap_regions 有不通\n" : "✓ t_snap_regions 全通\n");

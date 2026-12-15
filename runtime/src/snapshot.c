@@ -347,7 +347,7 @@ __attribute__((constructor)) static void snap_extent_selftest_ctor(void) {
     char msg[512]; int rc = s2a_snap_extent_selftest(getenv("TMPDIR"), 0, msg, sizeof msg);
     LOG("%s即时存档自检（后备文件按块查）：%s；%s", rc ? "【红】" : "", rc ? "不通" : "通过", msg);
 }
-// 映射对账（snapregions.h，D-CC27）：regions.bin = "SRG1" + 块数 u32 + 块表（snap_region 原样）。只是诊断：写不成只报黄，不拦存档
+// 映射对账（snapregions.h，D-CC27）：regions.bin = "SRG1" + 块数 u32 + 块表（snap_region 原样）。写不成只报黄、不拦存档（恢复时这份快照就不对账、不重开）
 enum { SNAP_REGIONS_MAGIC = 0x31475253u };   // "SRG1"
 static int close_sync(FILE *f);   // 下文（写完刷盘再关）
 static snap_region *g_snap_rg; static int g_snap_nrg = -1;   // 恢复局读进来的快照时块表（崩溃现场查）；-1 = 没有（不是恢复局 / 旧快照没这个文件）
@@ -361,7 +361,11 @@ static void snap_regions_save(const char *dir) {
     else LOG("即时存档：窗口可访问块 %d 段（可读合计 %llu MB），记进 regions.bin 供恢复对账", n, (unsigned long long)(rd >> 20));
     free(rg);
 }
-// 恢复收尾：读快照时的块表（留着给崩溃现场查），逐块对账，报「快照时可读、现在不可读」的段。写跟踪设的不可访问页也会算进来（多半是零星小段）
+// 恢复收尾：读快照时的块表（留着给崩溃现场查），逐块对账，报「快照时可读、现在不可读」的段，并按表重开（D-CC27 根修：快照只存非零页，
+//   快照时可读、全零、又不在内存账（堆 / 物理映射 / 映射表 / TLR / 确定性 arena）里的块恢复后一直是保留的 ---，游戏一读就 SIGBUS）。
+//   写跟踪管着的页单独一类、照原样不动（graphics/track/track.c 状态非 0 的页；直连局本模块不保护任何页）
+uint64_t s2a_track_page_info(uint64_t addr) __attribute__((weak));   // graphics/track/track.c
+static int snap_tracked_page(uint64_t p) { uint64_t i = s2a_track_page_info ? s2a_track_page_info(p) : UINT64_MAX; return i != UINT64_MAX && (i & 0xff) != 0; }
 static void snap_regions_check(const char *dir) {
     char p[2048]; snprintf(p, sizeof p, "%s/regions.bin", dir); FILE *f = fopen(p, "rb"); uint32_t mg = 0, nn = 0;
     if (!f) { LOG("即时存档恢复：这份快照没有窗口可访问块表（旧版存的），不对账"); return; }
@@ -371,9 +375,11 @@ static void snap_regions_check(const char *dir) {
     fclose(f); free(g_snap_rg); g_snap_rg = rg; g_snap_nrg = (int)nn;
     snap_region m[8]; uint64_t bytes = 0; int k = snap_regions_diff(rg, (int)nn, m, 8, &bytes);
     if (!k) { LOG("即时存档恢复：映射对账 快照时可读的 %u 段现在都可读", nn); return; }
-    LOG("【黄】即时存档恢复：映射对账 快照时可读、现在不可读 %d 段 %llu KB（前 %d 段如下；GPU 写跟踪设的不可访问页也算在内）", k, (unsigned long long)(bytes >> 10), k < 8 ? k : 8);
+    LOG("即时存档恢复：映射对账 快照时可读、现在不可读 %d 段 %llu KB（前 %d 段如下），按快照时的权限重开", k, (unsigned long long)(bytes >> 10), k < 8 ? k : 8);
     for (int i = 0; i < k && i < 8; i++) { char a[4], c[4]; snap_prot_str(m[i].prot, a); snap_prot_str(m[i].max, c);
         LOG("  [%#llx, %#llx) %llu KB：快照时 %s，现在 %s", (unsigned long long)m[i].lo, (unsigned long long)m[i].hi, (unsigned long long)((m[i].hi - m[i].lo) >> 10), a, c); }
+    uint64_t sk = 0, fl = 0, n = snap_regions_reopen(rg, (int)nn, (uint64_t)getpagesize(), snap_tracked_page, &sk, &fl);
+    LOG("%s即时存档恢复：映射对账 重开 %llu 页（零页），写跟踪管着的 %llu 页照原样，打不开 %llu 页", fl ? "【红】" : "", (unsigned long long)n, (unsigned long long)sk, (unsigned long long)fl);
 }
 // 崩溃现场查（crash.c fault_region_note，弱引用）：-1 = 本局没有快照时块表；0 = 不在快照时可访问的块里；1 = 在，回块起止与快照时权限。不分配、不加锁
 int s2a_snap_region_at(uint64_t a, uint64_t *lo, uint64_t *hi, uint32_t *prot) {
@@ -1340,7 +1346,7 @@ static int restore_body(const char *dir) {
     s2a_snap_svcmem_perms();
     double t4b = now_s();
     if (!nvn_snap_restore || nvn_snap_restore(dir)) { LOG("【红】即时存档恢复：图形状态没恢复"); return -1; }
-    snap_regions_check(dir);   // 内存、权限、图形都恢复完：逐块对比快照时的可访问块（只报不改）
+    snap_regions_check(dir);   // 内存、权限、图形都恢复完：逐块对比快照时的可访问块，快照时可读、现在不可读的按表重开（D-CC27）
     double t4c = now_s();
     for (int i = 0; i < g_nconv; i++) if (!g_conv[i].magic || g_conv[i].nobj)   // 布局转换收账：每个要转的结构实际转了几个（0 = 这版恢复路径没碰到它）
         LOG("%s即时存档恢复：宿主结构「%s」按新布局转了 %llu 个（整数放不下 %llu 处、丢掉的旧字段有值 %llu 处）", g_conv[i].nobj ? (g_conv[i].nlossy || g_conv[i].ndrop ? "【黄】" : "") : "【黄】",
