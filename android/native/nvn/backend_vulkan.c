@@ -673,6 +673,7 @@ struct nvn_gpu_cmd_s {
     struct feedback_copy *feedback, *feedback_stop; // 本笔 [feedback, stop)，历史项活到 fence
     const struct feedback_copy *feedback_bound, *feedback_bound_stop; // 已绑定的组所用快照；跳过的绘制不改
     uint8_t feedback_sets;      // 本笔换入快照的组
+    uint8_t feedback_borrowed;  // 本笔是否借用了已有反馈快照（O(1) 供 nvn_gpu_cmd_pass_cut_why 热路径查询）
     int feedback_on;
     int feedback_read_on;
     uint32_t fb_epoch, fb_epoch_cs;   // 反馈快照代号：游戏的贴图可见性屏障 / 写存储图像的计算派发各加一；本段已拍的快照两个代号都没变才可借用（见 feedback_borrow）
@@ -10812,6 +10813,7 @@ void nvn_gpu_pass_end(nvn_gpu_cmd ch) {
         c->pass_need_in_dep = 0;
         c->pass_overlap_eligible = 0;
         c->feedback_read_mask = 0;
+        c->feedback_borrowed = 0;
         c->q_active = -1;
         return;
     }
@@ -10832,6 +10834,7 @@ void nvn_gpu_pass_end(nvn_gpu_cmd ch) {
     pass_read_sync(c);
     if (mmp_on()) mmp_after_pass(c, c->pass_tex, mmp_natt);
     c->feedback_read_mask = 0;
+    c->feedback_borrowed = 0;
     if (c->tsq && c->ntsp < TS_PASS_MAX) { vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->tsq, 3 + 2 * c->ntsp); c->ntsp++; }
     // render pass / framebuffer 被已录制的命令引用，等 cmd 真正完成后再销毁（finish_cmd）。
 }
@@ -15312,16 +15315,21 @@ void nvn_gpu_compute_to_graphics(nvn_gpu_cmd ch) {
 
 void nvn_gpu_note_texture_barrier(nvn_gpu_cmd ch) { struct nvn_gpu_cmd_s *c = ch; if (c) c->fb_epoch++; }   // 见 nvn_backend.h 与 feedback_borrow
 // 契约 v31：1 = 通道中间收通道交段不改变反馈采样语义。安卓后端的反馈快照按屏障分代（backend_vulkan_feedback.inc），
-//   交段只是结束这一遍并按 LOAD 重开、新段里的采样重新拍快照，所以判据是「本笔没有沿用上一份快照」：
-//   借用的快照由拍它的那一段保活到 fence，不能跨段续用。遮挡查询不跨通道（通道末尾结束），有活动的就不断。
+//   借用的快照由拍它的那一段保活到 fence，不能跨段续用；变换反馈活动期间（xfb_want/xfb_active）暂不切段。
+//   活动遮挡查询不再阻断：旧段 nvn_gpu_pass_end 自然收掉查询，核心在新段按 LOAD 重开并取新槽，与换目标交段同路。
 void nvn_gpu_barrier_note(nvn_gpu_cmd ch, uint32_t nvn_bits) { (void)ch; (void)nvn_bits; }
-int nvn_gpu_cmd_pass_cut_ok(nvn_gpu_cmd ch) {
+enum { NVK_CUT_NOT_IN_PASS = 1u, NVK_CUT_FB_BORROW = 4u, NVK_CUT_XFB = 8u };
+unsigned nvn_gpu_cmd_pass_cut_why(nvn_gpu_cmd ch);
+unsigned nvn_gpu_cmd_pass_cut_why(nvn_gpu_cmd ch) {
     struct nvn_gpu_cmd_s *c = ch;
-    if (!c || !c->in_pass) return 0;
-    if (c->q_active >= 0) return 0;
-    for (struct feedback_copy *f = c->feedback; f != c->feedback_stop; f = f->next)
-        if (f->borrowed) return 0;
-    return 1;
+    if (!c || !c->in_pass) return NVK_CUT_NOT_IN_PASS;
+    unsigned w = 0u;
+    if (c->feedback_borrowed) w |= NVK_CUT_FB_BORROW;   // 借用反馈快照阻断锚点
+    if (c->xfb_want || c->xfb_active) w |= NVK_CUT_XFB;
+    return w;
+}
+int nvn_gpu_cmd_pass_cut_ok(nvn_gpu_cmd ch) {
+    return nvn_gpu_cmd_pass_cut_why(ch) == 0u;
 }
 int nvn_gpu_present_keep_last;   // 核心在挂窗口时设（rp_present_set_surface）；安卓后端不留底，只为链接
 void nvn_gpu_barrier(nvn_gpu_cmd ch, uint32_t nvn_bits) {
