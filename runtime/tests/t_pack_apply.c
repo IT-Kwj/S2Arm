@@ -161,13 +161,18 @@ static void zst_cases(const char *T) {
 //   ⑤ 放进「放这里导入」：扫描导入、导好删掉原文件
 //   ⑥ 导入文件夹里的坏 .s2arm：扫描报失败（码 ios_install_manifest_bad、原因带文件名，库界面才弹得出来）、文件留着；没改再扫 → 跳过、不报；改了再扫 → 重试、再报
 int s2a_s2arm_import(const char *proc_docs, const char *src, char *gid_out, size_t gid_n); const char *s2a_s2arm_import_code(void);
+int s2a_import_pending_for(const char *proc_docs, const char *gid); int s2a_img_scan_game(const char *proc_docs, const char *gid);
+static const char *g_s2arm_tid = "0100abcde0000000";   // s2arm.json 的 title_id（⑧ 换成别的款）
+static size_t g_s2arm_big;   // 非 0：程序库换成这么多字节的不可压数据（⑧ 拷了一半：真包多个 zstd 块，开头的块拷到了就认得出游戏号）
 static void s2arm_pack(const char *T, const char *out, const char *first, const char *bad_name) {
     char tp[1024]; snprintf(tp, sizeof tp, "%s/s2arm.tar", T); FILE *f = fopen(tp, "wb"); CHECK(f != NULL, "造 .s2arm tar 失败"); if (!f) return;
-    const char *j = "{\n \"format\": \"s2arm\",\n \"schema\": 1,\n \"title_id\": \"0100abcde0000000\",\n \"image_sha256\": \"0123456789abcdefffff\"\n}";
+    char j[256]; snprintf(j, sizeof j, "{\n \"format\": \"s2arm\",\n \"schema\": 1,\n \"title_id\": \"%s\",\n \"image_sha256\": \"0123456789abcdefffff\"\n}", g_s2arm_tid);
     tar_entry(f, first, '0', j, strlen(j));
     const char *cat = "{\"schema\": 1, \"title_id\": \"0100ABCDE0000000\", \"team\": null}";
     tar_entry(f, "program/catalogue.json", '0', cat, strlen(cat));
-    tar_entry(f, "program/S2AImages-0100ABCDE0000000.dylib", '0', "DYLIB", 5);
+    if (g_s2arm_big) { char *b = malloc(g_s2arm_big); uint32_t x = 12345; for (size_t i = 0; b && i < g_s2arm_big; i++) { x = x * 1103515245u + 12345u; b[i] = (char)(x >> 24); }
+        if (b) tar_entry(f, "program/S2AImages-0100ABCDE0000000.dylib", '0', b, g_s2arm_big); free(b); }
+    else tar_entry(f, "program/S2AImages-0100ABCDE0000000.dylib", '0', "DYLIB", 5);
     tar_entry(f, "program/Games/0100ABCDE0000000/x.txt", '0', "x", 1);
     tar_entry(f, "pack/index.tsv", '0', "shaders/a\t1\t-\n", 14);
     tar_entry(f, bad_name ? bad_name : "pack/ctl/control.nacp", '0', "N", 1);
@@ -242,6 +247,34 @@ static void s2arm_cases(const char *T) {
       CHECK(g_ser_imp_rc == 0, "⑦ 导入成功（返回 %d）", g_ser_imp_rc);
       CHECK(atomic_load(&g_ser_apply_done) && g_ser_apply_after, "⑦ 解开在导入做完之后才返回");
       unlink(fifo); unlink(src); }
+    // ⑧ 按款判待导入（12-15：点开始只等这款的新文件）。新文档根，期望手写：
+    //   导入文件夹只有 B 款的 .s2arm → 问 A：0（负对照：别的款在等导入，点 A 不等）、问 B：1；再放一份 C 款的 IMG（头 16..32 = 游戏号）→ 问 C：1
+    //   再放 A 款的 .s2arm → 问 A：1；只导 A（s2a_img_scan_game）→ 导好 1 个、A 的文件删掉、B / C 的文件原样留着、问 A：0、问 B：1
+    //   A 款拷了一半 → 问 A：1（还在拷，要等）、只导 A 导好 0 个；A 款条目路径带 ..（导入失败、记住）→ 只导一遍后问 A：0（失败的不让玩家白等）
+    { char d8[1024], A[] = "0100ABCDE0000000", B[] = "0100BBBB00000000", C[] = "0100CCCC00000000";
+      snprintf(d8, sizeof d8, "%s/s8/Documents", T); snprintf(c, sizeof c, "mkdir -p '%s/放这里导入/sub'", d8); CHECK(sh(c) == 0, "⑧ 布置文档根");
+      g_s2arm_tid = "0100bbbb00000000"; snprintf(src, sizeof src, "%s/放这里导入/sub/b.s2arm", d8); s2arm_pack(T, src, "s2arm.json", NULL); g_s2arm_tid = "0100abcde0000000";
+      CHECK(s2a_import_pending_for(d8, A) == 0, "⑧ 只有 B 款待导入：问 A 应 0（别的款在导入不让 A 等）");
+      CHECK(s2a_import_pending_for(d8, B) == 1, "⑧ 问 B 应 1（子目录里的 .s2arm 也认）");
+      { char ip[1200]; snprintf(ip, sizeof ip, "%s/放这里导入/c.img", d8); uint8_t h[136] = {0}; memcpy(h, "S2AIMG01", 8); uint32_t one = 1; memcpy(h + 8, &one, 4); memcpy(h + 16, C, 16);
+        FILE *f = fopen(ip, "wb"); if (f) { fwrite(h, 1, sizeof h, f); fclose(f); } }
+      CHECK(s2a_import_pending_for(d8, C) == 1 && s2a_import_pending_for(d8, A) == 0, "⑧ C 款 IMG：问 C 应 1、问 A 仍 0");
+      char a8[1200], b8[1200], c8[1200]; snprintf(a8, sizeof a8, "%s/放这里导入/a.s2arm", d8); snprintf(b8, sizeof b8, "%s", src); snprintf(c8, sizeof c8, "%s/放这里导入/c.img", d8);
+      s2arm_pack(T, a8, "s2arm.json", NULL);
+      CHECK(s2a_import_pending_for(d8, A) == 1, "⑧ 放进 A 款：问 A 应 1");
+      int n8 = s2a_img_scan_game(d8, A); struct stat s8;
+      CHECK(n8 == 1 && stat(a8, &s8) != 0, "⑧ 只导 A：导好 %d 个（期望 1）、A 的文件删掉", n8);
+      CHECK(stat(b8, &s8) == 0 && stat(c8, &s8) == 0, "⑧ 只导 A：B 款 .s2arm、C 款 IMG 原样留着");
+      CHECK(s2a_import_pending_for(d8, A) == 0 && s2a_import_pending_for(d8, B) == 1, "⑧ 导完：问 A 应 0、问 B 仍 1");
+      { char full[1200]; snprintf(full, sizeof full, "%s/full.s2arm", T); g_s2arm_big = 1u << 20; s2arm_pack(T, full, "s2arm.json", NULL); g_s2arm_big = 0; stat(full, &s8);
+        snprintf(c, sizeof c, "head -c %lld '%s' > '%s'", (long long)s8.st_size / 2, full, a8); sh(c); unlink(full); }
+      CHECK(s2a_import_pending_for(d8, A) == 1, "⑧ A 款拷了一半：问 A 应 1（还在拷，要等）");
+      n8 = s2a_img_scan_game(d8, A); CHECK(n8 == 0 && stat(a8, &s8) == 0, "⑧ 拷了一半：只导 A 导好 %d 个（期望 0）、文件留着", n8);
+      unlink(a8); s2arm_pack(T, a8, "s2arm.json", "pack/../evil");
+      CHECK(s2a_import_pending_for(d8, A) == 1, "⑧ A 款坏包导之前：问 A 应 1");
+      n8 = s2a_img_scan_game(d8, A);
+      CHECK(n8 == 0 && stat(a8, &s8) == 0 && s2a_import_pending_for(d8, A) == 0, "⑧ A 款坏包：导好 %d 个（期望 0）、文件留着、导失败后问 A 应 0", n8);
+      unlink(a8); unlink(b8); unlink(c8); }
 }
 // 两路同时解同一款（11-19 Duo：游戏库与资源导入闸门各起一路，后一路打开已被前一路解完删掉的 tar 回 errno 2、按失败收场）。
 //   A 解完第 1 个包时（进度回调）起 B，A 再停 300 毫秒：串行时 B 等 A 做完、见待解包已空且 .applied = 清单号 → 直接成功；

@@ -919,3 +919,5 @@
 "onphonePack.note.noPrecompile" = "Esta vez no se precompilaron los sombreadores; la primera partida irá a tirones. Motivo: %s";
 "onphonePack.bg.title" = "Empaquetando «%@»";
 "onphonePack.bg.subtitle" = "%@ · %d%% en total";
+"library.importWait.title" = "Importando archivos nuevos";
+"library.importWait.body" = "Se están importando los archivos de juego que acabas de añadir. El juego empezará automáticamente con la nueva versión al terminar.";
