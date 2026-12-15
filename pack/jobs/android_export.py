@@ -364,7 +364,7 @@ def push_to_phone(adb, serial, s2arm, img, folder, progress=None, say=None):
     for k, path in enumerate((img, s2arm)):   # .img 先、.s2arm 后：App 认 .s2arm 时同批的 .img 已在
         on = (lambda done, b=sum(sizes[:k]): progress(b + done, sum(sizes))) if progress else None
         try:
-            text = push_resumable(adb, serial, Path(path), f"{IMPORT_DIR}/{Path(path).name}", on, say, method=method)
+            text = push_file(adb, serial, Path(path), f"{IMPORT_DIR}/{Path(path).name}", on, say, method=method)
         except OSError as error:
             text = f"读不了电脑上的 {path}：{type(error).__name__}: {error}"  # 非玩家句
         if text is not None:
@@ -374,7 +374,8 @@ def push_to_phone(adb, serial, s2arm, img, folder, progress=None, say=None):
         fail(text)
 
 
-PUSH_CHUNK = 256 << 20   # 分块：每块推满就核这一块的 sha256，对不上只重推这一块。必须是 1 MiB 的整数倍（手机上按 dd bs=1M 取块）
+PUSH_CHUNK = 256 << 20   # 恢复 / 修复路径的分块：每块推满就核这一块的 sha256，对不上只重推这一块。必须是 1 MiB 的整数倍（手机上按 dd bs=1M 取块）
+PUSH_DIRECT_POLL = 1.0   # 直接推整文件时隔多少秒读一次手机上的大小：进度、速度、取消检查都靠它
 PUSH_PROBE = 8 << 20     # 自动选最快通道的试探大小：同一台手机的每条 adb 传输（USB / 无线）× exec-in / adb push 各推这么多，选实测快的
 PUSH_PROBE_MIN = 1 << 20   # 比这小就不测了：包本来就小，多写一遍不划算
 PUSH_PROBE_TIMEOUT = 120   # 单次试探最多等这么久（慢线 / 旧设备也能测完；超时当这条不可用）
@@ -536,12 +537,9 @@ def _write_probe_file(size):
     path = Path(name)
     try:
         with os.fdopen(fd, "wb") as out:
-            block = bytes(range(256)) * 4096   # 1 MiB 非零字节：不依赖 USB / 无线对全零的压缩差异
-            left = size
-            while left > 0:
-                n = min(left, len(block))
-                out.write(block[:n])
-                left -= n
+            # 不可压缩随机字节：存在会压缩的 adb push 实现（实测 8 MiB 重复字节 0.25 s、随机字节 1.15 s），
+            #   用全零 / 重复串测速会虚假地把 adb push 测得很快，而游戏 .img / .s2arm 大多不可压缩。
+            out.write(os.urandom(size))
     except BaseException:
         try:
             path.unlink()
@@ -552,13 +550,14 @@ def _write_probe_file(size):
 
 
 def _probe_upload(adb, serial, local, part, sync):
-    """把本地 local 按 sync 选的推法写到手机上 part，等到手机上的大小到齐 → 耗时（秒）；失败 / 超时 / 不支持 → None"""
+    """把本地 local 按 sync 选的推法写到手机上 part，等到手机上的大小到齐 → 耗时（秒）；失败 / 超时 / 不支持 → None。
+    sync=True 测的是正常路径的原始 adb push（直接写 part，不经 PIECE / cat），sync=False 测原始 exec-in 流。"""
     size = local.stat().st_size
     try:
         _adb(adb, serial, "shell", _sh("rm", "-f", part), timeout=60)
         t0 = time.monotonic()
         if sync:
-            rc, _ = _feed_sync(adb, serial, local, part, 0, size)
+            rc, _ = _adb(adb, serial, "push", str(local), part, timeout=PUSH_PROBE_TIMEOUT)
         else:
             rc, _ = _feed(adb, serial, local, part, 0, size)
         if rc:
@@ -655,6 +654,121 @@ def _chunk_matches(adb, serial, local, part, off, n):
     if rc or not got or got == [hashlib.sha256().hexdigest()]:
         return None
     return got == [h.hexdigest()]
+
+
+_FALLBACK = object()
+
+
+def _file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def _phone_file_sha256(adb, serial, path, size):
+    """手机上这个文件的 sha256；读不出 / 没输出 → None"""
+    rc, text = _adb(adb, serial, "shell", _sh("sha256sum", path), timeout=max(120, size >> 20))
+    got = text.split()[:1] if rc == 0 else []
+    return got[0].lower() if got and len(got[0]) == 64 else None
+
+
+def push_direct(adb, serial, local, remote, on_progress=None, say=None):
+    """正常大文件的最快路径：整份直接 `adb push` 到同目录隐藏 .part（手机只写这一遍），轮询手机大小报进度，完成后
+    全文件 SHA-256 两端比对再改名。已有 .part / 同名残留时返回 _FALLBACK，由 push_resumable 走分块断点续传 / 修复；
+    推失败、大小不对、校验不过同样回落，不在这里重造一套错误分类和分块修复。成功 None。"""
+    st = local.stat()
+    size = st.st_size
+    if size <= 0:
+        return _FALLBACK
+    folder, name = remote.rsplit("/", 1)
+    part = f"{folder}/.{name}.{size}-{int(st.st_mtime)}.part"
+    rc, text = _adb(adb, serial, "shell", _sh("ls", "-a", folder), timeout=60)
+    if rc != 0:
+        return _FALLBACK
+    if any(x.startswith(f".{name}.") and x.endswith(".part") for x in text.split()):
+        return _FALLBACK
+    _stop_writer(adb, serial)
+    log = tempfile.TemporaryFile()
+    proc = None
+    try:
+        kw = dict(stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+        if os.name == "nt":
+            kw["creationflags"] = 0x08000000   # CREATE_NO_WINDOW
+        try:
+            proc = subprocess.Popen([str(adb), "-s", serial, "push", str(local), part], **kw)
+        except OSError:
+            return _FALLBACK
+        started = moved = time.monotonic()
+        last_size = -1
+        while True:
+            rc_now = proc.poll()
+            now = time.monotonic()
+            have, _seen = _remote_size(adb, serial, part)
+            if have is not None and have != last_size:
+                last_size = have
+                moved = now
+                if on_progress is not None:
+                    on_progress(min(have, size))
+            elif on_progress is not None:
+                on_progress(max(0, min(last_size, size)))   # 卡住时也报一次：作业取消检查在这里（同 _pause）
+            if rc_now is not None:
+                break
+            if now - moved >= FEED_QUIET:
+                proc.kill()
+                proc.wait()
+                return _FALLBACK
+            time.sleep(PUSH_DIRECT_POLL)
+        if proc.returncode:
+            return _FALLBACK
+        if last_size != size:
+            # adb push 进程退出后手机端可能晚一点落完大小：给一小段收尾时间，仍不到齐就走修复路径
+            deadline = time.monotonic() + FEED_QUIET
+            while time.monotonic() < deadline:
+                have, _ = _remote_size(adb, serial, part)
+                if have is not None and have >= size:
+                    last_size = have
+                    break
+                if on_progress is not None:
+                    on_progress(max(0, min(last_size, size)))
+                time.sleep(PUSH_DIRECT_POLL)
+            if last_size != size:
+                return _FALLBACK
+        if on_progress is not None:
+            on_progress(size)
+        local_sha = _file_sha256(local)
+        phone_sha = _phone_file_sha256(adb, serial, part, size)
+        if phone_sha != local_sha:
+            return _FALLBACK
+        rc, _ = _adb(adb, serial, "shell", _sh("mv", "-f", part, remote), timeout=60)
+        if rc:
+            return _FALLBACK
+        return None
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        log.close()
+
+
+def push_file(adb, serial, local, remote, on_progress=None, say=None, method=None):
+    """推一个文件：method="push"（自动测速选中的快路）先走整文件直接 adb push + 结束后整文件 SHA-256；
+    需要续传 / 修复 / 出错回落时交 push_resumable 分块路径（method="push" 作为恢复路径的首选，失败会自己换 exec-in）。
+    method="exec-in" / 缺省直接用原来的分块路径。进度按已报最大值转发，回落续传时界面不回退。"""
+    seen = 0
+    def forward(done):
+        nonlocal seen
+        seen = max(seen, done)
+        if on_progress is not None:
+            on_progress(seen)
+    on = forward if on_progress is not None else None
+    if method == "push":
+        text = push_direct(adb, serial, local, remote, on, say)
+        if text is not _FALLBACK:
+            return text
+        return push_resumable(adb, serial, local, remote, on, say, method="push")
+    return push_resumable(adb, serial, local, remote, on, say, method=method)
 
 
 def push_resumable(adb, serial, local, remote, on_progress=None, say=None, method=None):

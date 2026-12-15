@@ -648,6 +648,7 @@ class ResumablePushTests(unittest.TestCase):
         self.calls = []
         self.dead = None         # exec-in 累计收满这么多字节后再也写不进去、也不报错（#3175 玩家的样子）
         self.sync_ok = True      # adb push 这条路通不通（接到 .part 上的字节也计进 sent）
+        self.direct_corrupt = False   # 整文件直接 push 到 .part 时写坏首字节（验证失败要回落分块修复）
         self.append_error = ""   # 手机上往 .part 接的那条 cat 报的错
         self.chunk = mock.patch.object(android_export, "PUSH_CHUNK", 1 << 20)
         self.chunk.start(); self.addCleanup(self.chunk.stop)
@@ -687,7 +688,10 @@ class ResumablePushTests(unittest.TestCase):
         if verb == "push":
             if not self.sync_ok:
                 return mock.Mock(returncode=1, stdout="", stderr=self.cut_text)
-            self.fs[cmd[5]] = bytearray(Path(cmd[4]).read_bytes())
+            data = bytearray(Path(cmd[4]).read_bytes())
+            if self.direct_corrupt and cmd[5].endswith(".part") and data:
+                data[0] ^= 0xff
+            self.fs[cmd[5]] = data
             return mock.Mock(returncode=0, stdout="1 file pushed\n", stderr="")
         assert verb == "shell", cmd
         line = " ".join(cmd[4:])
@@ -730,6 +734,9 @@ class ResumablePushTests(unittest.TestCase):
             assert opt["bs"] == "1048576" and argv[4:7] == ["|", "head", "-c"] and argv[8:] == ["|", "sha256sum"], line
             off, n = int(opt["skip"]) << 20, int(argv[7])
             out = self.hashlib.sha256(bytes(self.fs.get(opt["if"], b"")[off:off + n])).hexdigest() + "  -\n"
+        elif argv[0] == "sha256sum":   # 整文件校验（直接推送路径）
+            data = bytes(self.fs.get(argv[1], b""))
+            out = self.hashlib.sha256(data).hexdigest() + "  " + argv[-1] + "\n"
         elif argv[0] == "truncate":   # truncate -s N 路径
             assert argv[1] == "-s", line
             del self.fs[argv[3]][int(argv[2]):]
@@ -852,11 +859,28 @@ class ResumablePushTests(unittest.TestCase):
         self.assertEqual(self.calls[-1], "shell:monkey")
 
     def test_auto_selected_push_method_is_used(self):
-        # 自动测速选了 adb push：不该再每块先走 exec-in，两个文件照样逐字节落地并拉起 App
+        # 自动测速选了 adb push：正常路径整文件直接推 .part + 推送后哈希校验，不再分块走 exec-in，落地后拉起 App
         self.channel.return_value = ("SER1", "push")
         self.push()
         self.assert_landed()
         self.assertEqual(self.calls.count("exec-in"), 0)
+        self.assertEqual(self.calls.count("shell:sha256sum"), 2)
+        self.assertEqual(self.calls.count("push"), 2)
+
+    def test_direct_push_with_existing_part_falls_back_to_resume(self):
+        have = self.img.read_bytes()[:500_000]
+        self.fs[self.part_name(self.img)] = bytearray(have)
+        self.channel.return_value = ("SER1", "push")
+        self.push()
+        self.assert_landed()
+        self.assertEqual(self.sent, 3_000_000 - 500_000)   # 只有 .img 走分块续传；.s2arm 仍走直接推送
+
+    def test_direct_push_hash_mismatch_falls_back_to_chunk_repair(self):
+        self.direct_corrupt = True
+        self.channel.return_value = ("SER1", "push")
+        self.push()
+        self.assert_landed()
+        self.assertGreater(self.sent, 0)
 
     def test_drop_mid_chunk_resumes_without_resending(self):
         # 第 1 块收 300 000 字节就断（有进展：直接接着送）；第 3 次一个字节没进（等设备重连再试）；第 4 次断在 10 字节
@@ -1165,6 +1189,17 @@ class PushChannelTests(unittest.TestCase):
             self.assertEqual(android_export._hardware_id("adb", "S"), "ABC123")
         with mock.patch.object(android_export, "_adb", return_value=(0, "0123456789abcdef\n")):
             self.assertIsNone(android_export._hardware_id("adb", "S"))
+
+    def test_probe_file_is_incompressible(self):
+        # adb push 可能压缩传输：试探文件若是重复字节会把 push 测得虚快（8 MiB 重复 0.25 s / 随机 1.15 s），必须用不可压缩数据
+        import zlib
+        path = android_export._write_probe_file(64 << 10)
+        try:
+            data = path.read_bytes()
+        finally:
+            path.unlink()
+        self.assertEqual(len(data), 64 << 10)
+        self.assertGreater(len(zlib.compress(data)), (64 << 10) * 0.9)
 
 
 @unittest.skipIf(os.name == "nt", "替身用 sh 执行手机上那条命令")
