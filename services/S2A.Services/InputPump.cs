@@ -175,8 +175,17 @@ namespace S2A.Services
         private static PlayerIndex _playerBefore;
         // 离开掌机格只因为切到主机档（游戏的声明仍收掌机，D-ZT6J）：切回掌机档就退回掌机格（真机上 Joy-Con 插回主机即回掌机格），不套 D-JQGC「现在的样式还收着就留下」
         private static bool _leftHandheldForDock;
+        // S2A：主机模式下改用掌机手柄态，出图仍按主机分辨率。只走这一条窄路：游戏收了掌机、却不收 Pro / 双 Joy-Con
+        //   （主机模式本来只有 Pro / 双 Joy-Con 可配；这类只收掌机 / 单只 Joy-Con 的游戏原先只能退成单只 Joy-Con，按键 / 摇杆全不对）。
+        //   真机在主机模式下没有掌机手柄，所以这里只在宿主自己改用掌机档时放开（NpadDevices.S2AAllowHandheldWhenDocked）；
+        //   S2A_HANDHELD_DOCKED=0 关掉（出包 A/B 用）
+        internal static bool HandheldDockedAllowed => Environment.GetEnvironmentVariable("S2A_HANDHELD_DOCKED") != "0";
+        private static bool TakesConsoleStyle(Switch device, ControllerType styles) =>
+            device.Hid.Npads.StyleSupported(ControllerType.ProController, styles) ||
+            device.Hid.Npads.StyleSupported(ControllerType.JoyconPair, styles);
         private static bool Accepts(Switch device, ControllerType styles, ControllerType type) =>
-            type == ControllerType.Handheld ? (styles & type) != 0 && !device.System.State.DockedMode
+            type == ControllerType.Handheld ? (styles & type) != 0
+                && (!device.System.State.DockedMode || (HandheldDockedAllowed && !TakesConsoleStyle(device, styles)))
             : device.Hid.Npads.StyleSupported(type, styles) || (type == ControllerType.ProController && (styles & ControllerType.JoyconPair) != 0)
                                    || (type == ControllerType.JoyconPair && (styles & ControllerType.ProController) != 0);   // 这一对 Remap 自己会换
         // 单只或成对的 Joy-Con，游戏收实体样式时按原样报告。断开或游戏改换允许的样式时恢复原配置。
@@ -305,7 +314,8 @@ namespace S2A.Services
             bool dockOnly = _type == ControllerType.Handheld && (styles & ControllerType.Handheld) != 0;   // 游戏收掌机，只是主机档用不了掌机格
             if (_styleBefore == ControllerType.None) { _styleBefore = _type; _playerBefore = _player; _leftHandheldForDock = dockOnly; }
             Console.Error.WriteLine(dockOnly ? $"S2A 虚拟手柄：主机档用不了掌机格（游戏收 {styles}），改成 {pick.player} 的 {pick.type}；切回掌机档再退回掌机格"
-                                             : $"S2A 虚拟手柄：游戏只收 {styles}，不收 {_type}，改成 {pick.player} 的 {pick.type}");
+                                             : $"S2A 虚拟手柄：游戏只收 {styles}，不收 {_type}，改成 {pick.player} 的 {pick.type}"
+                + (device.System.State.DockedMode && pick.type == ControllerType.Handheld ? "（主机模式：改用掌机手柄态，出图仍按主机分辨率）" : ""));
             SetPrimary(device, pick.player, pick.type);
         }
 
@@ -352,6 +362,13 @@ namespace S2A.Services
             }
             lock (device.Hid.Npads.RumbleSyncRoot)
             {
+                // S2A：配掌机档时让 Npad 的 Remap 别把它当「真机不可能」去掉（见 NpadDevices.S2AAllowHandheldWhenDocked）。
+                //   不能按「当前是主机模式」判断：运行中从掌机切到主机时，ChangeDockedModeState 当场就 Remap 一次，
+                //   那时这里还没被调过、开关仍是 false，掌机档被删掉后输入泵又认为当前样式已受支持、不再重配 → 整手失灵
+                //   （2026-12-11 真机）；只认配置本身，切模式那一刻就允许保留
+                //   S2A_HANDHELD_DOCKED=0 时恒 false：Remap 与 main 逐字同语义（出包 A/B 的对照臂才干净）
+                Ryujinx.HLE.HOS.Services.Hid.NpadDevices.S2AAllowHandheldWhenDocked =
+                    HandheldDockedAllowed && type == ControllerType.Handheld && player == PlayerIndex.Handheld && _pads == 1;
                 PlayerIndex second = _pads > 1 ? (player == PlayerIndex.Player8 ? PlayerIndex.Player1 : player + 1) : PlayerIndex.Unknown;
                 if (_pads > 1)
                 {
