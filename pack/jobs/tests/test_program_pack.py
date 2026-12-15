@@ -141,6 +141,7 @@ class ProgramPackTests(JobCase):
         cat = json.loads((out / "catalogue.json").read_text(encoding="utf-8"))
         want = dict(schema=1, title_id=GID, name="甲游戏", display_version="1.2.0", host_abi=7, chain="abcdef012345", rewriter_id="rw01",
                     image=f"S2AImages-{GID}.dylib", image_sha256=sha(out / f"S2AImages-{GID}.dylib"), team="TEAMA", icon=f"Games/{GID}/icon.jpg",
+                    names={"zh-Hans": "甲游戏"},   # 各语言标题（夹具 nacp 只有 14 槽简中「甲游戏」）：手机 App 游戏库按界面语言选名（#2560）
                     packed_by_version="v9.8.7-dev+abc1234", packed_by_build=git_short9(self.c.engine))   # 出包版本（12-03）：版本字见上面固定值；构建号测试里直接跑 git 算
         self.assertEqual(len(want["packed_by_build"]), 9)
         self.assertEqual(cat, want)
