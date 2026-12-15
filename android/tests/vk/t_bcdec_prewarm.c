@@ -25,8 +25,11 @@ int nvn_plat_flag(const char *name, int dflt) {
 
 extern __typeof__(pthread_create) __real_pthread_create;
 int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start)(void *), void *arg) {
-    // 录制队列与缓存写盘线程使用分离属性，只比对会话中可 join 的线程。
-    if (!attr) {
+    // 录制队列与缓存写盘线程使用分离属性，只比对会话中可 join 的线程。按分离状态判，不按「有没有属性」判：
+    // 会进驱动编译器的可 join 线程（BC 预热）带开大栈的属性（nvn_vk_thread.h），属性非空但仍可 join。
+    int detach = PTHREAD_CREATE_JOINABLE;
+    if (attr && pthread_attr_getdetachstate(attr, &detach)) detach = PTHREAD_CREATE_JOINABLE;
+    if (detach == PTHREAD_CREATE_JOINABLE) {
         pthread_mutex_lock(&bc_mu);
         thread_starts++;
         pthread_mutex_unlock(&bc_mu);
