@@ -56,4 +56,8 @@
       <NativeLibrary Include="$(_S2AAuditObj)" />
     </ItemGroup>
   </Target>
+  <!-- 链接调试映射里的 .o 路径去掉输出目录前缀（pack/onphone/build_native.sh 传 S2AOsoPrefix）：不去时链接 UUID 随输出目录变，同源码出两次字节不同 -->
+  <ItemGroup Condition="'$(S2AOsoPrefix)' != ''">
+    <LinkerArg Include="-Wl,-oso_prefix,$(S2AOsoPrefix)" />
+  </ItemGroup>
 </Project>

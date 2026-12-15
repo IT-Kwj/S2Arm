@@ -106,18 +106,19 @@ codesign -f -s - "$PB/spvc/libspvc_cli.dylib" > /dev/null 2>&1 || { echo "【红
 # dsx：直连翻译库 libdsx 的 iOS 真机切片（出库 --dsx；手机上 pack/onphone/shader_build.py phone_dsx 按 S2A_PREBUILT_TOOLS/dsx/libdsx.dylib 认，同 pack/stage_direct.sh 内置工具口径）。
 #   同一份 graphics/dsx 源码：graphics/dsx/Makefile 的 ios/libdsx.a（IOS_FLAGS）整份链成动态库，链接参数同它的 Mac libdsx.dylib（-dynamiclib、@rpath/libdsx.dylib、-force_load、-lc++）。
 #   身份由出库程序按库各节内容算（dsh/batch/Store.cs ToolLib.Fp），不另记 .src_digest
+#   链接带 -Wl,-S：不写调试映射（指向编完即删的临时 .o，记着随机临时目录名，同源码每出一次字节不同、暂存指纹跟着变）
 mkdir -p "$PB/dsx"
 make -s -j"$(getconf _NPROCESSORS_ONLN)" -C "$R/graphics/dsx" ROOT="$R" "$R/build/dsx/ios/libdsx.a" > "$ST/.dsx.log" 2>&1 \
   || { echo "【红】libdsx iOS 静态库编不出（graphics/dsx/Makefile ios/libdsx.a）："; tail -20 "$ST/.dsx.log"; exit 1; }
 DD=${S2A_DEVELOPER_DIR:-${DEVELOPER_DIR:-$(xcode-select -p)}}
 DEVELOPER_DIR=$DD xcrun -sdk iphoneos clang -arch arm64 -isysroot "$(DEVELOPER_DIR=$DD xcrun --sdk iphoneos --show-sdk-path)" -mios-version-min="$MIN" \
-  -dynamiclib -install_name @rpath/libdsx.dylib -o "$PB/dsx/libdsx.dylib" -Wl,-force_load,"$R/build/dsx/ios/libdsx.a" -lc++ >> "$ST/.dsx.log" 2>&1 \
+  -dynamiclib -install_name @rpath/libdsx.dylib -o "$PB/dsx/libdsx.dylib" -Wl,-S -Wl,-force_load,"$R/build/dsx/ios/libdsx.a" -lc++ >> "$ST/.dsx.log" 2>&1 \
   || { echo "【红】libdsx iOS 动态库链接失败："; tail -20 "$ST/.dsx.log"; exit 1; }
 vtool -show-build "$PB/dsx/libdsx.dylib" | grep -q 'platform IOS$' || { echo "【红】$PB/dsx/libdsx.dylib 不是 iOS 真机切片"; vtool -show-build "$PB/dsx/libdsx.dylib" | head -5; exit 1; }
 codesign -f -s - "$PB/dsx/libdsx.dylib" > /dev/null 2>&1 || { echo "【红】libdsx 库 ad-hoc 签名失败"; exit 1; }
 rm -f "$ST/.dsx.log"
 # 子集够不够按子集自己算一遍摘要：与全树不同 = 清单漏了 dsh_batch 会读的文件（手机上 prebuilt() 判不过，库段报红）
-DG=$(python3 "$PY/translator/dsh_batch.py" --src-digest)
+DG=$(python3 -B "$PY/translator/dsh_batch.py" --src-digest)   # -B：从暂存里跑，不许往暂存写 __pycache__（会进暂存指纹，内容含源码时刻）
 [ "$DG" = "$(cat "$PB/dsh_batch/.src_digest")" ] || { echo "【红】仓库子集算出的 dsh_batch 源码摘要与全树不同（$DG / $(cat "$PB/dsh_batch/.src_digest")）：子集不全"; exit 1; }
 : > "$ST/.stage_ok" && mv "$ST" "$DEST" || { echo "【红】暂存改名成 $DEST 失败"; exit 1; }
 trap - EXIT; ST=$DEST
