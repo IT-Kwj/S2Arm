@@ -36,4 +36,14 @@ class ColimaGone(unittest.TestCase):
         self.assertFalse(runner.colima_gone('colima not running\nS2A_EXIT=0\n'))
     def test_other_ssh_failure(self):   # 别的 ssh 失败（没标记、但不是虚拟机不在）照旧判红
         self.assertFalse(runner.colima_gone('ssh: connect to host 127.0.0.1 port 54321: Connection refused\n'))
+class SshDropped(unittest.TestCase):
+    """colima ssh 报 ssh 以 255 退出、没有 S2A_EXIT 标记：连接断了、没有结论（重跑一次）；有标记或别的错照常判。"""
+    def test_gate_1214_message(self):   # 12-14 门禁 runtime-host 那次的形状：程序首行已打出，随后 colima 报 255
+        self.assertTrue(runner.ssh_dropped('[s2a] 虚拟核：关\ntime="2026-12-14T14:54:02-08:00" level=fatal msg="exit status 255"\n'))
+    def test_marker_wins(self):   # 标记在 = 虚拟机里的 sh 跑完了，按真实退出码判
+        self.assertFalse(runner.ssh_dropped('level=fatal msg="exit status 255"\nS2A_EXIT=1\n'))
+    def test_other_exit_status(self):   # 不是 255（不是 ssh 自己的传输错误）照旧判红
+        self.assertFalse(runner.ssh_dropped('time="x" level=fatal msg="exit status 1"\n'))
+    def test_connection_refused(self):
+        self.assertFalse(runner.ssh_dropped('ssh: connect to host 127.0.0.1 port 54321: Connection refused\n'))
 if __name__=="__main__":unittest.main()
