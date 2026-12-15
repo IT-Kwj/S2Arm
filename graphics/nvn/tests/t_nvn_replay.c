@@ -717,7 +717,7 @@ unsigned nvn_gpu_cmd_pass_cut_why(nvn_gpu_cmd c) { (void)c; return g_fake_cut_wh
 int nvn_gpu_cmd_pass_cut_ok(nvn_gpu_cmd c) { (void)c; return g_fake_cut_ok; }
 void nvn_gpu_barrier(nvn_gpu_cmd c, uint32_t bits) { (void)c; g_barrier_bits |= bits; g_barrier_at = g_npd; if (g_nbar < 8) { g_bar[g_nbar].bits = bits; g_bar[g_nbar].ndisp = g_ndisp_now(); } g_nbar++; }
 static int g_compute_read_barriers;
-static int g_disp_npd = -1, g_cr_npd = -1;   // 最近一次派发 / 计算读屏障到达时已开过几个通道（t_park_byres）
+static int g_disp_npd = -1, g_cr_npd = -1, g_fill_npd = -1;   // 最近一次派发 / 计算读屏障到达时已开过几个通道（t_park_byres）
 void nvn_gpu_compute_to_graphics(nvn_gpu_cmd c) { (void)c; CHECK(!g_pass_open); g_compute_read_barriers++; g_cr_npd = g_npd; }
 // 帧日志替身（生产在 android/native/nvn/nvn_vk_frame_log.c，回放核心按弱引用调）：记次数与最后一次读数（#1501 D①）
 static int g_fl_presents, g_fl_fences; static uint64_t g_fl_acq_ns, g_fl_pres_ns;
@@ -828,7 +828,7 @@ static int g_ncopyv, g_ncopy1; static uint32_t g_copyv_stages;   // 多区域拷
 static int g_hz_bump_at = -1;   // 第几笔绘制发出时把 rp_gpu_wr_gen 加一（替身：主段里录了一次写镜像的传输）
 // 按 GPU 顺序做的缓冲拷贝 / 填充（#1022：改 / 拷游戏内存的命令碰到还没落地的 GPU 写时走它）：g_gx_rec 开着就记下来
 static int g_gx_rec, g_ngx; static struct { char op; nvn_gpu_buf s, d; uint64_t soff, doff, n; uint32_t v; } g_gx[8];
-void nvn_gpu_fill_buf(nvn_gpu_cmd c, nvn_gpu_buf dst, uint64_t off, uint64_t bytes, uint32_t value) { (void)c;
+void nvn_gpu_fill_buf(nvn_gpu_cmd c, nvn_gpu_buf dst, uint64_t off, uint64_t bytes, uint32_t value) { (void)c; g_fill_npd = g_npd;
     CHECK(g_gx_rec); if (g_ngx < 8) { g_gx[g_ngx].op = 'f'; g_gx[g_ngx].d = dst; g_gx[g_ngx].doff = off; g_gx[g_ngx].n = bytes; g_gx[g_ngx].v = value; g_ngx++; } }
 void nvn_gpu_copy_buf(nvn_gpu_cmd c, nvn_gpu_buf src, uint64_t soff, nvn_gpu_buf dst, uint64_t doff, uint64_t bytes) {
     if (bytes == 4) { (void)c; g_ncopy1++; if (g_nc4 < 64) { g_c4[g_nc4].s = src; g_c4[g_nc4].soff = soff; g_c4[g_nc4].d = dst; g_c4[g_nc4].doff = doff; g_c4[g_nc4].at_draw = g_ndd; g_nc4++; } g_ncopy4++; return; }
@@ -13914,6 +13914,8 @@ static void t_frame_draws_merge(void) {
 //   ④ 存储图像 = A → 落地；⑤ 存储图像 = X（第 5 页）→ 放过；⑥ 有一项指针取来的缓冲（UBOA，身份列不全）→ 落地；
 //   ⑦ 计算写存储缓冲第 1 页、这一笔画在 A 上并读那段缓冲 → 计算读屏障：屏障到达时已开 0 个通道、整段 1 个通道（A 的清除折进画的那个通道）；
 //   ⑧ 同 ⑦、开关关 → 屏障前先落地 A：屏障到达时已开 1 个、2 个通道。
+//   ⑨ 派发先写第 1 页（GPU 写未落地），再挂起 A，OP_CLEAR_BUF 填第 1 页 → 走 GPU 顺序填充、区间与 A 不相交 → 放过：填充时已开 0 个、1 个通道；
+//   ⑩ 同 ⑨ 但派发写、填充都在 A 所在的第 3 页 → 填充前先落地 A：填充时已开 1 个、2 个通道。
 static pool_t g_pk_pool;
 static void pk_setup(void) {
     ubop_fresh(); rp_draw_reset(); g_flag_clear_park = 1; g_flag_rt_cont = 1; g_resolve_rc = g_cresolve_rc = 0; g_gdraws = 0; g_disp_npd = g_cr_npd = -1;
@@ -13999,6 +14001,24 @@ static void t_park_byres(void) {
         else { const int byres_barrier_flag_off_lands = 1; CHECK(byres_barrier_flag_off_lands && bars == 1 && g_cr_npd == 1 && g_gdraws == 1 && pk_landed(p)); }
         g_fprog.nent[0] = 0; memset(&g_fprog.ent[0][0], 0, sizeof g_fprog.ent[0][0]);
         nvn_be_pool_del(g_pmem);
+    }
+    for (int k = 0; k < 2; k++) {   // ⑨ / ⑩ GPU 顺序的缓冲填充
+        pk_setup(); g_flag_park_byres = 1; g_gx_rec = 1; g_ngx = 0; g_fill_npd = -1;
+        const uint64_t base = (uint64_t)(uintptr_t)g_pmem, at = base + (k ? 3 : 1) * PG;
+        tex_t a = pk_tex(9604, 3, 0);
+        g_cprog.nent[0] = 1; ubop_ent(0, NVN_RB_SBUFP, 2, NVN_GPU_ACC_RW);
+        stream s = {0};
+        put_bind(&s, OP_BIND_SSBO, 5, 2, at, 256);
+        put_dispatch1(&s);
+        pk_head(&s, &a);
+        p_clear_buf *cb = put(&s, OP_CLEAR_BUF, sizeof *cb); cb->addr = at; cb->size = 64; cb->value = 0x5a5a5a5a;
+        q_draw(&s); end(&s);
+        uint64_t p[RP_PERF_N]; pk_run(&s, p);
+        printf("park byres 缓冲填充 %s：GPU 填充 %d、填充时已开 %d 个、通道 %d 个、笔 %d、通道外落地 %llu、放过 %llu\n", k ? "盖住 A" : "不相交", g_ngx, g_fill_npd, g_npd, g_gdraws,
+               (unsigned long long)p[RP_PERF_P_LAND_OUT], (unsigned long long)p[RP_PERF_P_LAND_SPARED]);
+        if (!k) CHECK(g_ngx == 1 && g_fill_npd == 0 && g_gdraws == 1 && pk_spared(p));
+        else { const int byres_buffer_op_touch_lands = 1; CHECK(byres_buffer_op_touch_lands && g_ngx == 1 && g_fill_npd == 1 && g_gdraws == 1 && pk_landed(p)); }
+        g_gx_rec = 0; nvn_be_pool_del(g_pmem);
     }
     g_flag_park_byres = 1; memset(&g_cprog, 0, sizeof g_cprog); pass_fresh();
 }

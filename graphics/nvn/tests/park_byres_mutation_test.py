@@ -23,10 +23,11 @@ def replace_once(source, old, new):
 CASES = (
     ("一律不落地（碰到也放过）", PASS,
      "        if (touch) groups |= group;\n", "        (void)touch;\n",
-     {"byres_buffer_touch_lands", "byres_image_touch_lands"}, {"byres_buffer_touch_lands", "byres_image_touch_lands"}),
+     {"byres_buffer_touch_lands", "byres_image_touch_lands", "byres_buffer_op_touch_lands"},
+     {"byres_buffer_touch_lands", "byres_image_touch_lands", "byres_buffer_op_touch_lands"}),
     ("缓冲一侧区间不比", PASS,
      "        if (!touch && nspan > 0) {", "        if (0) {",
-     {"byres_buffer_touch_lands"}, {"byres_buffer_touch_lands"}),
+     {"byres_buffer_touch_lands", "byres_buffer_op_touch_lands"}, {"byres_buffer_touch_lands", "byres_buffer_op_touch_lands"}),
     ("派发不列存储图像", DRAW,
      "            if (e->cls == NVN_GPU_RES_IMAGE_TBUF || e->count > 1) return -1;",
      "            if (e->cls != NVN_GPU_RES_IMAGE_TBUF) break;\n            if (e->count > 1) return -1;",
