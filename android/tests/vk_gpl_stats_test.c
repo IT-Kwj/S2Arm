@@ -15,6 +15,7 @@
 #include "s2a_sha256.h"
 #include "nvn_plat.h"
 #include "nvn_vk_gpl_sets.h"
+#include "nvn_vk_gfx_warm.h"
 
 // Minimal backend_vulkan.c context needed to include backend_vulkan_gpl.inc directly.
 struct mock_shader { uint8_t content[32]; };
@@ -103,6 +104,37 @@ static void make_key16(uint8_t out[32], uint16_t bucket16, uint8_t tag) {
     out[0] = (uint8_t)(bucket16 & 0xFFu);
     out[1] = (uint8_t)((bucket16 >> 8) & 0xFFu);
     out[2] = tag;
+}
+
+static void unpin(struct gpl_ref *r) {
+    if (r && r->entry) {
+        pthread_mutex_lock(&gpl_mu);
+        --r->entry->pins;
+        pthread_mutex_unlock(&gpl_mu);
+    }
+}
+
+struct g5_race_arg { int tid; int is_demand; int nkeys; };
+static void *g5_race_worker(void *raw) {
+    struct g5_race_arg *a = raw;
+    VkGraphicsPipelineCreateInfo dummy_ci = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    for (int step = 0; step < a->nkeys; ++step) {
+        const int idx = (a->tid & 1) ? (a->nkeys - 1 - step) : ((step * 7 + a->tid) % a->nkeys);
+        uint8_t k[32];
+        make_key16(k, (uint16_t)(idx + 1), (uint8_t)(idx + 1));
+        struct gpl_ref r = {0};
+        if (a->is_demand) {
+            assert(gpl_get(GPL_PRE, k, &dummy_ci, &r) == VK_SUCCESS);
+            unpin(&r);
+            assert(gpl_get(GPL_FS, k, &dummy_ci, &r) == VK_SUCCESS);
+            unpin(&r);
+        } else {
+            int m = 0;
+            assert(gpl_get_ex(GPL_PRE, k, &dummy_ci, &r, &m, /*is_warm=*/1) == VK_SUCCESS);
+            assert(gpl_get_ex(GPL_FS,  k, &dummy_ci, &r, &m, /*is_warm=*/1) == VK_SUCCESS);
+        }
+    }
+    return NULL;
 }
 
 int main(void) {
@@ -760,6 +792,141 @@ int main(void) {
         g.gpl_eds = 0; g.gpl_eds_clip_neg1 = 0; g.dynrender = 0;
     }
 
-    printf("✓ vk_gpl_stats_test: PASS (VI/PRE/FS/OUT 4-part split/RSS-budget/lookup/hit/miss/reseen/uniq/evict/temp_fallback/stage-split-key/remap/attr/dynrender/eds/close-reset verified)\n");
+    // 11. GPL warm entry lifecycle: warm_insert/warm_hit transition (no double count),
+    //     unused warm entries (age=1) evicted before hot on-demand entries (age>=2),
+    //     warm insert never evicts a bucket full of hot entries, and gpl_close resets warm counters & pre_seen.
+    {
+        gpl_close();
+        atomic_store(&g_destroyed_pipes, 0);
+        VkGraphicsPipelineCreateInfo dummy_ci = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        uint8_t kw[32], kh0[32], kh1[32], kh2[32], kh3[32], kw_extra[32];
+        make_key(kw, 7, 1);
+        make_key(kh0, 7, 2);
+        make_key(kh1, 7, 3);
+        make_key(kh2, 7, 4);
+        make_key(kh3, 7, 5);
+        make_key(kw_extra, 7, 6);
+
+        // Warm insert kw into bucket 7 -> warm_insert=1, warm_hit=0, on-demand lookup/miss still 0
+        int missed = 0;
+        struct gpl_ref r = {0};
+        assert(gpl_get_ex(GPL_PRE, kw, &dummy_ci, &r, &missed, /*is_warm=*/1) == VK_SUCCESS);
+        assert(missed == 1);
+        assert(atomic_load(&gpl_stats[GPL_PRE].warm_insert) == 1);
+        assert(atomic_load(&gpl_stats[GPL_PRE].warm_hit) == 0);
+        assert(atomic_load(&gpl_stats[GPL_PRE].lookup) == 0);
+        assert(gpl_live_libs[GPL_PRE] == 1);
+
+        // Second warm on same key -> fast hit (missed=0, warm_insert stays 1)
+        assert(gpl_get_ex(GPL_PRE, kw, &dummy_ci, &r, &missed, /*is_warm=*/1) == VK_SUCCESS);
+        assert(missed == 0);
+        assert(atomic_load(&gpl_stats[GPL_PRE].warm_insert) == 1);
+
+        // First on-demand hit promotes kw: warm_hit 0->1, e->warm cleared
+        assert(gpl_get(GPL_PRE, kw, &dummy_ci, &r) == VK_SUCCESS);
+        assert(r.entry != NULL && r.entry->warm == 0);
+        unpin(&r);
+        assert(atomic_load(&gpl_stats[GPL_PRE].warm_hit) == 1);
+        assert(atomic_load(&gpl_stats[GPL_PRE].hit) == 1);
+
+        // Second on-demand hit does NOT double-count warm_hit
+        assert(gpl_get(GPL_PRE, kw, &dummy_ci, &r) == VK_SUCCESS);
+        unpin(&r);
+        assert(atomic_load(&gpl_stats[GPL_PRE].warm_hit) == 1);
+        assert(atomic_load(&gpl_stats[GPL_PRE].hit) == 2);
+
+        // Fill remaining 3 ways of bucket 7 with hot entries -> all 4 ways are hot (warm=0)
+        assert(gpl_get(GPL_PRE, kh0, &dummy_ci, &r) == VK_SUCCESS); unpin(&r);
+        assert(gpl_get(GPL_PRE, kh1, &dummy_ci, &r) == VK_SUCCESS); unpin(&r);
+        assert(gpl_get(GPL_PRE, kh2, &dummy_ci, &r) == VK_SUCCESS); unpin(&r);
+        uint64_t dest_before = atomic_load(&g_destroyed_pipes);
+        // Warm insert into bucket full of hot entries MUST NOT evict any hot entry!
+        assert(gpl_get_ex(GPL_PRE, kw_extra, &dummy_ci, &r, &missed, /*is_warm=*/1) == VK_SUCCESS);
+        assert(missed == 0);
+        assert(atomic_load(&g_destroyed_pipes) == dest_before);
+        assert(atomic_load(&gpl_stats[GPL_PRE].warm_insert) == 1);
+
+        // Now test eviction priority: new bucket 8 with 3 hot entries + 1 unused warm entry ->
+        // 4th hot entry MUST evict the unused warm entry (age=1), NOT any hot entry (age>=2)!
+        uint8_t b8_w[32], b8_h0[32], b8_h1[32], b8_h2[32], b8_h3[32];
+        make_key(b8_w,  8, 1);
+        make_key(b8_h0, 8, 2);
+        make_key(b8_h1, 8, 3);
+        make_key(b8_h2, 8, 4);
+        make_key(b8_h3, 8, 5);
+        assert(gpl_get(GPL_FS, b8_h0, &dummy_ci, &r) == VK_SUCCESS); unpin(&r);
+        assert(gpl_get(GPL_FS, b8_h1, &dummy_ci, &r) == VK_SUCCESS); unpin(&r);
+        assert(gpl_get(GPL_FS, b8_h2, &dummy_ci, &r) == VK_SUCCESS); unpin(&r);
+        // Insert warm entry AFTER h0/h1/h2 — still gets age=1 (< h0's age>=2)
+        assert(gpl_get_ex(GPL_FS, b8_w, &dummy_ci, &r, &missed, /*is_warm=*/1) == VK_SUCCESS);
+        assert(missed == 1);
+        // Now insert b8_h3 on-demand -> MUST evict b8_w, keeping b8_h0/h1/h2 in cache!
+        assert(gpl_get(GPL_FS, b8_h3, &dummy_ci, &r) == VK_SUCCESS); unpin(&r);
+        uint64_t fs_hits_before = atomic_load(&gpl_stats[GPL_FS].hit);
+        assert(gpl_get(GPL_FS, b8_h0, &dummy_ci, &r) == VK_SUCCESS); unpin(&r);
+        assert(gpl_get(GPL_FS, b8_h1, &dummy_ci, &r) == VK_SUCCESS); unpin(&r);
+        assert(gpl_get(GPL_FS, b8_h2, &dummy_ci, &r) == VK_SUCCESS); unpin(&r);
+        assert(atomic_load(&gpl_stats[GPL_FS].hit) == fs_hits_before + 3);
+
+        gpl_close();
+        assert(atomic_load(&gpl_stats[GPL_PRE].warm_insert) == 0);
+        assert(atomic_load(&gpl_stats[GPL_PRE].warm_hit) == 0);
+        assert(atomic_load(&gpl_stats[GPL_PRE].warm_self_evict) == 0);
+        assert(atomic_load(&gpl_stats[GPL_FS].warm_insert) == 0);
+        assert(atomic_load(&gpl_pre_seen) == 0);
+
+        // 11b. warm_self_evict telemetry + warm-only close log:
+        //      5 warm inserts into the same bucket (4 ways) -> 5th evicts oldest unused warm (warm_self_evict==1, evict==0)
+        //      and gpl_close() still logs warm_pre=... warm_self_evict=1 even with 0 on-demand lookups!
+        for (uint8_t t = 1; t <= GPL_WAYS + 1; ++t) {
+            make_key(k, 15, t);
+            assert(gpl_get_ex(GPL_PRE, k, &dummy_ci, &r, &missed, /*is_warm=*/1) == VK_SUCCESS);
+            assert(missed == 1);
+        }
+        assert(atomic_load(&gpl_stats[GPL_PRE].warm_insert) == GPL_WAYS + 1);
+        assert(atomic_load(&gpl_stats[GPL_PRE].warm_self_evict) == 1);
+        assert(atomic_load(&gpl_stats[GPL_PRE].evict) == 0);
+        g_log_count = 0;
+        gpl_close();
+        assert(g_log_count == 1);
+        assert(strstr(g_last_log, "warm_pre=0/5 warm_fs=0/0 warm_self_evict=1") != NULL);
+        assert(atomic_load(&gpl_stats[GPL_PRE].warm_self_evict) == 0);
+    }
+
+    // 11c. GPL warm cluster core cap (nvk_gpl_warm_cap_from_freqs_impl):
+    //      Verify 3 synthetic frequency tables + typical 1+5+2 / edge cases:
+    {
+        const unsigned long f_8e[8]    = {4320000, 4320000, 3530000, 3530000, 3530000, 3530000, 3530000, 3530000};
+        const unsigned long f_eq8[8]   = {3000000, 3000000, 3000000, 3000000, 3000000, 3000000, 3000000, 3000000};
+        const unsigned long f_bl44[8]  = {2000000, 2000000, 2000000, 2000000, 1000000, 1000000, 1000000, 1000000};
+        const unsigned long f_152[8]   = {3300000, 3000000, 3000000, 3000000, 3000000, 3000000, 2200000, 2200000};
+        const unsigned long f_1core[1] = {2400000};
+        assert(nvk_gpl_warm_cap_from_freqs_impl(f_8e, 8) == 4);
+        assert(nvk_gpl_warm_cap_from_freqs_impl(f_eq8, 8) == 4);
+        assert(nvk_gpl_warm_cap_from_freqs_impl(f_bl44, 8) == 3);
+        assert(nvk_gpl_warm_cap_from_freqs_impl(f_152, 8) == 4);
+        assert(nvk_gpl_warm_cap_from_freqs_impl(f_1core, 1) == 1);
+        assert(nvk_gpl_warm_cap_from_freqs_impl(NULL, 0) == 1);
+    }
+
+    // 12. GPL warm 3-warm + 1-demand concurrent race stress (TSan clean, every key compiled exactly once!)
+    {
+        enum { NKEYS = 64 };
+        gpl_close();
+        pthread_t th[4];
+        struct g5_race_arg args[4];
+        for (int t = 0; t < 4; ++t) {
+            args[t] = (struct g5_race_arg){.tid = t, .is_demand = (t == 3), .nkeys = NKEYS};
+            assert(pthread_create(&th[t], NULL, g5_race_worker, &args[t]) == 0);
+        }
+        for (int t = 0; t < 4; ++t) pthread_join(th[t], NULL);
+        const uint64_t pre_tot = atomic_load(&gpl_stats[GPL_PRE].warm_insert) + atomic_load(&gpl_stats[GPL_PRE].miss);
+        const uint64_t fs_tot  = atomic_load(&gpl_stats[GPL_FS].warm_insert)  + atomic_load(&gpl_stats[GPL_FS].miss);
+        assert(pre_tot == NKEYS);
+        assert(fs_tot  == NKEYS);
+        gpl_close();
+    }
+
+    printf("✓ vk_gpl_stats_test: PASS (VI/PRE/FS/OUT 4-part split/RSS-budget/lookup/hit/miss/reseen/uniq/evict/temp_fallback/stage-split-key/remap/attr/dynrender/eds/warm+race/close-reset verified)\n");
     return 0;
 }

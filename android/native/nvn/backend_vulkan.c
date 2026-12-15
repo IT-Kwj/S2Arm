@@ -7530,6 +7530,24 @@ uint64_t nvn_gpu_shader_write_end(nvn_gpu_shader sh, unsigned index, unsigned se
     return (uint64_t)(groups_x - 1) * b.group_stride + b.end_first_group;
 }
 
+void nvn_gpu_vk_shader_retain(nvn_gpu_shader sh) {
+    struct nvn_gpu_shader_s *s = sh;
+    if (!s) return;
+    pthread_mutex_lock(&g_mu);
+    if (s->holds > 0) {
+        s->holds++;
+        s->refs++;
+    }
+    pthread_mutex_unlock(&g_mu);
+}
+
+int nvn_gpu_vk_shader_content(nvn_gpu_shader sh, uint8_t out[32]) {
+    struct nvn_gpu_shader_s *s = sh;
+    if (!s || !out) return 0;
+    memcpy(out, s->content, 32);
+    return 1;
+}
+
 void nvn_gpu_shader_release(nvn_gpu_shader sh) {
     struct nvn_gpu_shader_s *s = sh;
     if (!s) return;
@@ -8475,6 +8493,8 @@ static void pipe_ring_note(const nvn_gpu_stage_desc *st, int compute) {
 }
 enum pipe_canon_mode { PIPE_RUNTIME, PIPE_CANON_BASE, PIPE_CANON_NAN_GUARD };
 
+// GPL warm 零漂移共享准备上下文：pipe_build_flagged (按需) 与 nvn_gpu_vk_gpl_warm_parts (预热) 100% 共用，
+// 保证描述符集布局、规范 push 常量范围、管线状态与 GPL 子库键逐字节一致。
 struct pipe_gpl_merged_ent {
     // dbase：动态 UBO 在所属组里的动态序号起点，-1 = 静态
     uint8_t set; uint16_t binding; uint8_t cls; uint16_t count; uint32_t stages; int16_t dbase;
@@ -8507,7 +8527,7 @@ struct pipe_gpl_state_ctx {
     int has_tcs, has_tes;
 };
 
-static nvn_gpu_rc pipe_gpl_prepare_layouts(const nvn_gpu_pipe_desc *d,
+static nvn_gpu_rc pipe_gpl_prepare_layouts(const nvn_gpu_pipe_desc *d, int record_stats,
                                            struct pipe_gpl_lay_ctx *out, nvn_gpu_err *err) {
     memset(out, 0, sizeof *out);
     for (int st = 0; st < 5; st++) {
@@ -8588,26 +8608,30 @@ static nvn_gpu_rc pipe_gpl_prepare_layouts(const nvn_gpu_pipe_desc *d,
         set_ubo_dyn[1] = pre_dyn;
         set_ubo_dyn[3] = fs_dyn;
         out->any_ubo_dyn = pre_dyn || fs_dyn;
-        if (pre_ubo_n || fs_ubo_n) __atomic_fetch_add(&g_dyn_pipes[1], 1, __ATOMIC_RELAXED);
-        if ((pre_ubo_n && pre_dyn) || (fs_ubo_n && fs_dyn)) __atomic_fetch_add(&g_dyn_pipes[0], 1, __ATOMIC_RELAXED);
-        if (pre_ubo_n) atomic_fetch_add_explicit(pre_dyn ? &gpl_ubo_dyn_ok : &gpl_ubo_dyn_fallback, 1, memory_order_relaxed);
-        if (fs_ubo_n)  atomic_fetch_add_explicit(fs_dyn  ? &gpl_ubo_dyn_ok : &gpl_ubo_dyn_fallback, 1, memory_order_relaxed);
-        if (pre_ubo_n && fs_ubo_n) {
-            uint64_t dup = 0;
-            for (uint32_t i = 0; i < out->nm; i++) {
-                if (out->m[i].set != 1u || out->m[i].cls != NVN_GPU_RES_UBO) continue;
-                for (uint32_t j = 0; j < out->nm; j++) {
-                    if (out->m[j].set == 3u && out->m[j].cls == NVN_GPU_RES_UBO && out->m[j].binding == out->m[i].binding) { dup++; break; }
+        if (record_stats) {
+            if (pre_ubo_n || fs_ubo_n) __atomic_fetch_add(&g_dyn_pipes[1], 1, __ATOMIC_RELAXED);
+            if ((pre_ubo_n && pre_dyn) || (fs_ubo_n && fs_dyn)) __atomic_fetch_add(&g_dyn_pipes[0], 1, __ATOMIC_RELAXED);
+            if (pre_ubo_n) atomic_fetch_add_explicit(pre_dyn ? &gpl_ubo_dyn_ok : &gpl_ubo_dyn_fallback, 1, memory_order_relaxed);
+            if (fs_ubo_n)  atomic_fetch_add_explicit(fs_dyn  ? &gpl_ubo_dyn_ok : &gpl_ubo_dyn_fallback, 1, memory_order_relaxed);
+            if (pre_ubo_n && fs_ubo_n) {
+                uint64_t dup = 0;
+                for (uint32_t i = 0; i < out->nm; i++) {
+                    if (out->m[i].set != 1u || out->m[i].cls != NVN_GPU_RES_UBO) continue;
+                    for (uint32_t j = 0; j < out->nm; j++) {
+                        if (out->m[j].set == 3u && out->m[j].cls == NVN_GPU_RES_UBO && out->m[j].binding == out->m[i].binding) { dup++; break; }
+                    }
                 }
+                if (dup) atomic_fetch_add_explicit(&gpl_shared_ubo_dup, dup, memory_order_relaxed);
             }
-            if (dup) atomic_fetch_add_explicit(&gpl_shared_ubo_dup, dup, memory_order_relaxed);
         }
     } else {
         uint32_t dyn_n = 0;
         for (uint32_t i = 0; i < out->nm; i++) if (out->m[i].cls == NVN_GPU_RES_UBO) dyn_n += out->m[i].count;
         const int ubo_dyn = dyn_n && dyn_n <= g_max_dyn_ubo && dyn_n <= 32 && desc_memo_flag();
-        if (dyn_n) __atomic_fetch_add(&g_dyn_pipes[1], 1, __ATOMIC_RELAXED);
-        if (ubo_dyn) __atomic_fetch_add(&g_dyn_pipes[0], 1, __ATOMIC_RELAXED);
+        if (record_stats) {
+            if (dyn_n) __atomic_fetch_add(&g_dyn_pipes[1], 1, __ATOMIC_RELAXED);
+            if (ubo_dyn) __atomic_fetch_add(&g_dyn_pipes[0], 1, __ATOMIC_RELAXED);
+        }
         for (uint32_t s = 0; s < 4; s++) set_ubo_dyn[s] = ubo_dyn;
         out->any_ubo_dyn = ubo_dyn;
     }
@@ -8726,7 +8750,7 @@ static nvn_gpu_rc pipe_gpl_prepare_layouts(const nvn_gpu_pipe_desc *d,
 
 static nvn_gpu_rc pipe_gpl_prepare_states(const nvn_gpu_pipe_desc *d, uint32_t guard_slots,
                                           VkShaderModule guarded_fs, const VkSpecializationInfo *blend_spec,
-                                          VkShaderModule late_fs,
+                                          VkShaderModule late_fs, int allow_no_att_warn,
                                           struct pipe_gpl_state_ctx *s, nvn_gpu_err *err) {
     memset(s, 0, sizeof *s);
     s->has_tcs = d->st[NVN_GPU_SH_TCS].sh != NULL;
@@ -8781,7 +8805,7 @@ static nvn_gpu_rc pipe_gpl_prepare_states(const nvn_gpu_pipe_desc *d, uint32_t g
 
     s->ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
     const int noatt = pipe_noatt(d);
-    if (noatt && d->samples > 1 && atomic_fetch_add(&g_noatt_ms_forced, 1) == 0)
+    if (allow_no_att_warn && noatt && d->samples > 1 && atomic_fetch_add(&g_noatt_ms_forced, 1) == 0)
         fprintf(stderr, "[s2a] nvk pipe: 零附件管线要 %u 样本，按哑附件 1 样本建（遮挡按像素计）\n", (unsigned)d->samples);
     s->eff_samples = (VkSampleCountFlagBits)(d->samples > 1 && !noatt ? d->samples : 1);
     s->ms.rasterizationSamples = (g.gpl_eds && g.dynrender) ? VK_SAMPLE_COUNT_1_BIT : s->eff_samples;
@@ -8907,7 +8931,7 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
 
     struct pipe_gpl_lay_ctx lay;
     {
-        nvn_gpu_rc lr = pipe_gpl_prepare_layouts(d, &lay, err);
+        nvn_gpu_rc lr = pipe_gpl_prepare_layouts(d, /*record_stats=*/1, &lay, err);
         if (!nvn_gpu_ok(lr)) return lr;
     }
     struct nvn_gpu_pipe_s *p = calloc(1, sizeof *p);
@@ -8971,7 +8995,7 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
 
     struct pipe_gpl_state_ctx st_ctx;
     {
-        nvn_gpu_rc sr = pipe_gpl_prepare_states(d, guard_slots, guarded_fs, &blend_spec, late_fs, &st_ctx, err);
+        nvn_gpu_rc sr = pipe_gpl_prepare_states(d, guard_slots, guarded_fs, &blend_spec, late_fs, /*allow_no_att_warn=*/1, &st_ctx, err);
         if (!nvn_gpu_ok(sr)) {
             destroy_pipe_objects(p);
             return sr;
@@ -9369,6 +9393,177 @@ int nvn_gpu_vk_gfx_warm_supported(void) {
     const int ok = g_plc && !g.device_lost && !g.dev->graphics_pipeline_library_enabled;
     pipe_call_leave();
     return ok;
+}
+
+int nvn_gpu_vk_gpl_warm_supported(void) {
+    if (!pipe_call_enter(NULL)) return 0;
+    const int ok = !g.device_lost && g.dev && g.dev->graphics_pipeline_library_enabled &&
+                   g.gpl_stage_sets && g.dynrender && g.gpl_eds;
+    pipe_call_leave();
+    return ok;
+}
+
+int nvn_gpu_vk_gpl_pre_seen(int *out_clip_neg1) {
+    if (!atomic_load_explicit(&gpl_pre_seen, memory_order_acquire)) return 0;
+    if (out_clip_neg1) *out_clip_neg1 = atomic_load_explicit(&gpl_pre_clip_neg1, memory_order_relaxed);
+    return 1;
+}
+
+void nvn_gpu_vk_gpl_warm_stats(uint64_t out_insert[2], uint64_t out_hit[2]) {
+    if (out_insert) {
+        out_insert[0] = atomic_load_explicit(&gpl_stats[GPL_PRE].warm_insert, memory_order_relaxed);
+        out_insert[1] = atomic_load_explicit(&gpl_stats[GPL_FS].warm_insert, memory_order_relaxed);
+    }
+    if (out_hit) {
+        out_hit[0] = atomic_load_explicit(&gpl_stats[GPL_PRE].warm_hit, memory_order_relaxed);
+        out_hit[1] = atomic_load_explicit(&gpl_stats[GPL_FS].warm_hit, memory_order_relaxed);
+    }
+}
+
+uint64_t nvn_gpu_vk_gpl_warm_self_evict(void) {
+    return atomic_load_explicit(&gpl_stats[GPL_PRE].warm_self_evict, memory_order_relaxed) +
+           atomic_load_explicit(&gpl_stats[GPL_FS].warm_self_evict, memory_order_relaxed);
+}
+
+nvn_gpu_rc nvn_gpu_vk_gpl_warm_parts(const nvn_gpu_pipe_desc *d, unsigned part_mask,
+                                     uint8_t out_hit[2], nvn_gpu_err *err) {
+    if (out_hit) { out_hit[0] = 0; out_hit[1] = 0; }
+    if (!pipe_call_enter(err)) return rc(NVN_GPU_E_STOPPED);
+    nvn_gpu_rc result = rc(NVN_GPU_OK);
+    if (!d || g.device_lost || !g.dev || !g.dev->graphics_pipeline_library_enabled ||
+        !g.gpl_stage_sets || !g.dynrender || !g.gpl_eds) {
+        result = fail(err, NVN_GPU_E_UNSUPPORTED, "GPL warm requires GPL+stage_sets+dynrender+eds");
+        goto done;
+    }
+    if (d->rast_discard || d->st[NVN_GPU_SH_TCS].sh || d->st[NVN_GPU_SH_TES].sh || d->st[NVN_GPU_SH_GS].sh) {
+        result = fail(err, NVN_GPU_E_UNSUPPORTED, "GPL warm skips rast_discard/TCS/TES/GS");
+        goto done;
+    }
+    unsigned want = part_mask & (NVN_GPU_GPL_WARM_PRE | NVN_GPU_GPL_WARM_FS);
+    if (!d->st[NVN_GPU_SH_VS].sh) want &= ~NVN_GPU_GPL_WARM_PRE;
+    if (!d->st[NVN_GPU_SH_FS].sh) want &= ~NVN_GPU_GPL_WARM_FS;
+    if (!want) goto done;
+
+    for (int st = 0; st < 5; st++) {
+        if (!d->st[st].sh) continue;
+        if (d->st[st].sh->missing_storage_format_feature) {
+            result = fail(err, NVN_GPU_E_UNSUPPORTED, "GPL warm: missing storage format feature");
+            goto done;
+        }
+        if (d->st[st].sh->missing_vertex_feature) {
+            result = fail(err, NVN_GPU_E_UNSUPPORTED, "GPL warm: missing vertex feature");
+            goto done;
+        }
+    }
+    struct nvn_gpu_shader_s *fs = d->st[NVN_GPU_SH_FS].sh;
+    uint32_t guard_slots = g.float_blend_nan_guard && fs && fs->blend_guard ? float_blend_nan_slots(d) : 0;
+    VkShaderModule guarded_fs = VK_NULL_HANDLE;
+    VkSpecializationMapEntry blend_map = {0};
+    if (guard_slots) {
+        result = float_blend_nan_module(fs, &guard_slots, &guarded_fs, &blend_map, err);
+        if (!nvn_gpu_ok(result)) goto done;
+    }
+    VkShaderModule late_fs = VK_NULL_HANDLE;
+    if (d->late_depth && fs) {
+        result = late_depth_module(fs, guard_slots != 0, 1, &late_fs, err);
+        if (!nvn_gpu_ok(result)) goto done;
+    }
+    const VkSpecializationInfo blend_spec = {.mapEntryCount = 1, .pMapEntries = &blend_map,
+        .dataSize = sizeof guard_slots, .pData = &guard_slots};
+
+    struct pipe_gpl_lay_ctx lay;
+    result = pipe_gpl_prepare_layouts(d, /*record_stats=*/0, &lay, err);
+    if (!nvn_gpu_ok(result)) goto done;
+    // 空描述符集按需构建时使用零组布局，预热也保留零组和实际 push 范围。
+    // 有描述符却不能重映射的程序仍不预热。
+    if (!lay.use_gpl_sets && lay.nm) {
+        result = fail(err, NVN_GPU_E_UNSUPPORTED, "GPL warm requires remapped stage sets");
+        goto done;
+    }
+
+    lay.pre_pli.flags = lay.fs_pli.flags = VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT;
+    struct pipe_gpl_state_ctx st_ctx;
+    result = pipe_gpl_prepare_states(d, guard_slots, guarded_fs, &blend_spec, late_fs, /*allow_no_att_warn=*/0, &st_ctx, err);
+    if (!nvn_gpu_ok(result)) goto done;
+
+    VkPipelineLayout pre_layout = VK_NULL_HANDLE, fs_layout = VK_NULL_HANDLE;
+    int destroy_pre = 0, destroy_fs = 0;
+    VkResult sub_vr = VK_SUCCESS;
+    if (want & NVN_GPU_GPL_WARM_PRE) {
+        if (g.playout_dedup) {
+            struct pipe_lay *pl = playout_get(lay.pre_pli.flags, lay.pre_pli.setLayoutCount, lay.pre_dsl, lay.npr, lay.pr, &sub_vr);
+            if (pl) pre_layout = pl->layout;
+        } else {
+            sub_vr = vkCreatePipelineLayout(g.d, &lay.pre_pli, NULL, &pre_layout);
+            destroy_pre = (sub_vr == VK_SUCCESS && pre_layout != VK_NULL_HANDLE);
+        }
+        if (!pre_layout) {
+            result = fail(err, pipe_vk_res_code(sub_vr, NVN_GPU_E_UNSUPPORTED), "GPL warm pre layout failed (%d)", (int)sub_vr);
+            goto done;
+        }
+    }
+    if (want & NVN_GPU_GPL_WARM_FS) {
+        if (g.playout_dedup) {
+            struct pipe_lay *pl = playout_get(lay.fs_pli.flags, lay.fs_pli.setLayoutCount, lay.fs_dsl, lay.npr, lay.pr, &sub_vr);
+            if (pl) fs_layout = pl->layout;
+        } else {
+            sub_vr = vkCreatePipelineLayout(g.d, &lay.fs_pli, NULL, &fs_layout);
+            destroy_fs = (sub_vr == VK_SUCCESS && fs_layout != VK_NULL_HANDLE);
+        }
+        if (!fs_layout) {
+            if (destroy_pre && pre_layout) vkDestroyPipelineLayout(g.d, pre_layout, NULL);
+            result = fail(err, pipe_vk_res_code(sub_vr, NVN_GPU_E_UNSUPPORTED), "GPL warm fs layout failed (%d)", (int)sub_vr);
+            goto done;
+        }
+    }
+
+    VkGraphicsPipelineCreateInfo gp;
+    memset(&gp, 0, sizeof gp);
+    gp.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gp.stageCount = st_ctx.ns;
+    gp.pStages = st_ctx.stages;
+    gp.pTessellationState = (st_ctx.has_tcs && st_ctx.has_tes) ? &st_ctx.tess : NULL;
+    gp.pViewportState = &st_ctx.vp;
+    gp.pRasterizationState = &st_ctx.rs;
+    gp.pMultisampleState = &st_ctx.ms;
+    gp.pDepthStencilState = &st_ctx.ds;
+    gp.pDynamicState = &st_ctx.dyns;
+    VkPipelineRenderingCreateInfo dummy_ri;
+    memset(&dummy_ri, 0, sizeof dummy_ri);
+    dummy_ri.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+
+    int compiled_any = 0;
+    if (want & NVN_GPU_GPL_WARM_PRE) {
+        struct gpl_ref ref = {0};
+        int missed = 0;
+        VkResult vr = gpl_part_get(GPL_PRE, d, &gp, &lay.pli, &lay.pre_pli, pre_layout, &lay.fs_pli, fs_layout,
+                                   &dummy_ri, guard_slots, /*is_warm=*/1, &ref, &missed);
+        if (vr != VK_SUCCESS) {
+            result = fail(err, pipe_vk_res_code(vr, NVN_GPU_E_COMPILE), "GPL warm PRE failed (%s %d)", pipe_vk_res_name(vr), (int)vr);
+            goto cleanup;
+        }
+        if (out_hit) out_hit[0] = missed ? 0 : 1;
+        if (missed) compiled_any = 1;
+    }
+    if (want & NVN_GPU_GPL_WARM_FS) {
+        struct gpl_ref ref = {0};
+        int missed = 0;
+        VkResult vr = gpl_part_get(GPL_FS, d, &gp, &lay.pli, &lay.pre_pli, pre_layout, &lay.fs_pli, fs_layout,
+                                   &dummy_ri, guard_slots, /*is_warm=*/1, &ref, &missed);
+        if (vr != VK_SUCCESS) {
+            result = fail(err, pipe_vk_res_code(vr, NVN_GPU_E_COMPILE), "GPL warm FS failed (%s %d)", pipe_vk_res_name(vr), (int)vr);
+            goto cleanup;
+        }
+        if (out_hit) out_hit[1] = missed ? 0 : 1;
+        if (missed) compiled_any = 1;
+    }
+    if (compiled_any) plc_created();
+cleanup:
+    if (destroy_pre && pre_layout) vkDestroyPipelineLayout(g.d, pre_layout, NULL);
+    if (destroy_fs && fs_layout)   vkDestroyPipelineLayout(g.d, fs_layout, NULL);
+done:
+    pipe_call_leave();
+    return result;
 }
 
 static int canon_format(VkFormat f, VkFormatFeatureFlags features, int vertex) {

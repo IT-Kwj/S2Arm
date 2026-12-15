@@ -165,6 +165,29 @@ void nvk_gfx_warm_end(struct nvk_gfx_warm_plan *plan) {
     atomic_fetch_add(&g_gfx_ended, 1);
 }
 
+static int g_gpl_warm_test;
+static atomic_int g_gpl_warm_started, g_gpl_warm_sealed, g_gpl_warm_persisted, g_gpl_warm_stopped;
+static atomic_int g_gpl_warm_seal_order_err;
+
+int nvn_gpu_vk_gpl_warm_supported(void) { return g_gpl_warm_test ? 1 : 0; }
+int nvn_gpu_vk_gpl_pre_seen(int *out_clip_neg1) { if (out_clip_neg1) *out_clip_neg1 = 0; return 0; }
+int nvk_gpl_warm_start(int have_programs, int (*stopping)(void *), void *user) {
+    (void)stopping; (void)user;
+    if (!g_gpl_warm_test) return 0;
+    assert(have_programs && atomic_load(&g_prog_loaded) > 0);
+    atomic_fetch_add(&g_gpl_warm_started, 1);
+    return 1;
+}
+void nvk_gpl_warm_seal(void) {
+    if (g_prog_taken < g_prog_total || g_pipe_taken > 0) atomic_store(&g_gpl_warm_seal_order_err, 1);
+    atomic_fetch_add(&g_gpl_warm_sealed, 1);
+}
+void nvk_gpl_warm_persist(void) {
+    atomic_fetch_add(&g_gpl_warm_persisted, 1);
+}
+void nvk_gpl_warm_stop(void) {
+    atomic_fetch_add(&g_gpl_warm_stopped, 1);
+}
 int nvk_prog_warm_load(void) {
     if (g_gfx_test) assert(atomic_load(&g_gfx_begun) == 0);
     atomic_fetch_add(&g_prog_loaded, 1);
@@ -611,6 +634,23 @@ int main(void) {
     if (delay_us > 0) {
         t_stop_budget_slow();
         printf("nvk warm scheduler test: ok（慢落盘 3 秒）\n");
+        return 0;
+    }
+    if (getenv("NVK_TEST_GPL_WARM")) {
+        g_gpl_warm_test = 1;
+        g_prog_total = 4; g_pipe_total = 4; g_alias_total = 0;
+        g_prog_frozen = g_prog_total; g_pipe_frozen = g_pipe_total;
+        atomic_store(&g_retry_prog, 0);
+        nvk_warm_start();
+        s2a_warm_state w;
+        for (int i = 0; i < 5000; i++) { s2a_warm_progress(&w); if (w.phase == WARM_DONE) break; usleep(1000); }
+        assert(w.phase == WARM_DONE && w.done == 8);
+        assert(atomic_load(&g_gpl_warm_started) == 1);
+        assert(atomic_load(&g_gpl_warm_sealed) == 1);
+        assert(atomic_load(&g_gpl_warm_seal_order_err) == 0);
+        assert(nvk_warm_stop() == 0);
+        assert(atomic_load(&g_gpl_warm_stopped) == 1);
+        printf("nvk warm scheduler test: ok（GPL warm 并行非阻塞 + seal 时序 + stop 回收）\n");
         return 0;
     }
     t_order_and_counts();

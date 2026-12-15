@@ -121,7 +121,7 @@ enum {
     GPL_ATTR_SEEN_SLOTS = 4096,
     GPL_ATTR_FACTORS    = 6,
 };
-struct gpl_entry { uint8_t key[32]; unsigned pins; uint64_t age; VkPipeline handle; };
+struct gpl_entry { uint8_t key[32]; unsigned pins; uint64_t age; VkPipeline handle; uint8_t warm; };
 struct gpl_ref { struct gpl_entry *entry; VkPipeline handle; };
 struct gpl_part_stats {
     _Atomic uint64_t lookup;
@@ -132,6 +132,9 @@ struct gpl_part_stats {
     _Atomic uint64_t build_ns_max;
     _Atomic uint64_t evict;
     _Atomic uint64_t temp_fallback;
+    _Atomic uint64_t warm_insert;
+    _Atomic uint64_t warm_hit;
+    _Atomic uint64_t warm_self_evict;
 };
 static struct gpl_entry gpl_vi_tab[GPL_VI_BUCKETS][GPL_WAYS];
 static struct gpl_entry gpl_pre_tab[GPL_PRE_BUCKETS][GPL_WAYS];
@@ -171,8 +174,17 @@ static uint32_t g_test_gpl_fs_ri_fmt[2];       // snapshot of last GPL_FS part_r
 #endif
 static uint64_t gpl_age;
 static _Atomic int gpl_retry_logged;
+static _Atomic int gpl_pre_seen;
+static _Atomic int gpl_pre_clip_neg1;
+static _Atomic uint64_t gpl_periodic_log_ns;
 static pthread_mutex_t gpl_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t gpl_changed = PTHREAD_COND_INITIALIZER;
+
+static inline uint64_t gpl_next_age_locked(void) {
+    // 0 = 空槽；1 = GPL warm 预热未命中态（满桶/预算淘汰优先驱逐）；>=2 = 按需热条目
+    if (gpl_age < 1u) gpl_age = 1u;
+    return ++gpl_age;
+}
 
 static int gpl_budget_mb(void) {
     int v = atomic_load_explicit(&gpl_budget_mb_cache, memory_order_acquire);
@@ -305,7 +317,13 @@ static void gpl_log_stats(const char *tag) {
     const uint64_t ud_dup = atomic_load_explicit(&gpl_shared_ubo_dup, memory_order_relaxed);
     const uint64_t sf = atomic_load_explicit(&gpl_seen_full, memory_order_relaxed);
     const uint64_t bev = atomic_load_explicit(&gpl_budget_evict, memory_order_relaxed);
-    if (!any && !lc) return;
+    const uint64_t warm_ins_pre = atomic_load_explicit(&gpl_stats[GPL_PRE].warm_insert, memory_order_relaxed);
+    const uint64_t warm_hit_pre = atomic_load_explicit(&gpl_stats[GPL_PRE].warm_hit, memory_order_relaxed);
+    const uint64_t warm_ins_fs  = atomic_load_explicit(&gpl_stats[GPL_FS].warm_insert, memory_order_relaxed);
+    const uint64_t warm_hit_fs  = atomic_load_explicit(&gpl_stats[GPL_FS].warm_hit, memory_order_relaxed);
+    const uint64_t warm_se = atomic_load_explicit(&gpl_stats[GPL_PRE].warm_self_evict, memory_order_relaxed) +
+                             atomic_load_explicit(&gpl_stats[GPL_FS].warm_self_evict, memory_order_relaxed);
+    if (!any && !lc && !(warm_ins_pre + warm_ins_fs)) return;
     uint32_t live[GPL_PARTS];
     int d100_set = 0, d1000_set = 0;
     int64_t d100_kb = 0, d1000_kb = 0;
@@ -343,6 +361,14 @@ static void gpl_log_stats(const char *tag) {
             (unsigned long long)mi[p], (unsigned long long)uniq, (unsigned long long)rs[p],
             (unsigned long long)ev[p], (unsigned long long)tf[p],
             (double)bsum[p] / 1e6, (double)bmax[p] / 1e3);
+    }
+    if (warm_ins_pre || warm_ins_fs) {
+        if (o < sizeof b)
+            o += (size_t)snprintf(b + o, sizeof b - o,
+                                  " warm_pre=%llu/%llu warm_fs=%llu/%llu warm_self_evict=%llu",
+                                  (unsigned long long)warm_hit_pre, (unsigned long long)warm_ins_pre,
+                                  (unsigned long long)warm_hit_fs,  (unsigned long long)warm_ins_fs,
+                                  (unsigned long long)warm_se);
     }
     nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", b);
     fflush(stdout);
@@ -386,16 +412,17 @@ static void gpl_log_stats(const char *tag) {
 }
 
 static VkResult gpl_get_ex(unsigned part, const uint8_t key[32], const VkGraphicsPipelineCreateInfo *ci,
-                           struct gpl_ref *ref, int *out_missed) {
+                           struct gpl_ref *ref, int *out_missed, int is_warm) {
     if (out_missed) *out_missed = 0;
+    if (ref) *ref = (struct gpl_ref){NULL, VK_NULL_HANDLE};
     struct gpl_part_stats *st = &gpl_stats[part];
-    atomic_fetch_add_explicit(&st->lookup, 1, memory_order_relaxed);
+    if (!is_warm) atomic_fetch_add_explicit(&st->lookup, 1, memory_order_relaxed);
     const uint32_t nb = gpl_nbuckets[part];
     const uint32_t bidx = ((uint32_t)key[0] | ((uint32_t)key[1] << 8)) & (nb - 1u);
     struct gpl_entry *bucket = gpl_tab[part][bidx], *slot;
     pthread_mutex_lock(&gpl_mu);
 #ifdef S2A_NVK_BACKEND_HOST_TEST
-    memcpy(gpl_last_keys[part], key, 32);
+    if (!is_warm) memcpy(gpl_last_keys[part], key, 32);
 #endif
     for (;;) {
         slot = NULL;
@@ -404,26 +431,51 @@ static VkResult gpl_get_ex(unsigned part, const uint8_t key[32], const VkGraphic
             struct gpl_entry *e = &bucket[i];
             if ((e->pins || e->handle) && !memcmp(key, e->key, 32)) {
                 if (!e->handle) break; // another thread is compiling this key
+                if (is_warm) {
+                    pthread_mutex_unlock(&gpl_mu);
+                    return VK_SUCCESS;
+                }
                 ++e->pins;
-                e->age = ++gpl_age;
-                *ref = (struct gpl_ref){e, e->handle};
+                if (e->warm) {
+                    e->warm = 0;
+                    atomic_fetch_add_explicit(&st->warm_hit, 1, memory_order_relaxed);
+                }
+                e->age = gpl_next_age_locked();
+                if (ref) *ref = (struct gpl_ref){e, e->handle};
                 pthread_mutex_unlock(&gpl_mu);
                 atomic_fetch_add_explicit(&st->hit, 1, memory_order_relaxed);
                 return VK_SUCCESS;
             }
-            if (!e->pins && (!slot || e->age < slot->age)) slot = e;
+            if (!e->pins) {
+                if (!is_warm) {
+                    if (!slot || e->age < slot->age) slot = e;
+                } else if (!e->handle || e->warm) {
+                    // GPL warm 预热绝不驱逐按需热条目（warm==0），只占空槽或较早的未命中预热槽
+                    if (!slot || e->age < slot->age) slot = e;
+                }
+            }
         }
         if (i == GPL_WAYS) break;
         pthread_cond_wait(&gpl_changed, &gpl_mu);
     }
-    const int was_seen = gpl_seen_record_locked(part, key);
+    if (is_warm && !slot) {
+        pthread_mutex_unlock(&gpl_mu);
+        return VK_SUCCESS;
+    }
+    const int was_seen = is_warm ? 0 : gpl_seen_record_locked(part, key);
     VkPipeline evicted = VK_NULL_HANDLE;
     if (slot) {
         evicted = slot->handle;
         if (evicted && gpl_live_libs[part] > 0u) --gpl_live_libs[part];
         slot->handle = VK_NULL_HANDLE;
         slot->pins = 1;
-        slot->age = ++gpl_age;
+        slot->warm = is_warm ? 1u : 0u;
+        if (is_warm) {
+            slot->age = 1u;
+            if (!gpl_age) gpl_age = 1u;
+        } else {
+            slot->age = gpl_next_age_locked();
+        }
         memcpy(slot->key, key, 32);
     }
     const int need_base = !gpl_rss_base_set;
@@ -435,20 +487,25 @@ static VkResult gpl_get_ex(unsigned part, const uint8_t key[32], const VkGraphic
         pthread_mutex_unlock(&gpl_mu);
     }
     if (out_missed) *out_missed = 1;
-    atomic_fetch_add_explicit(&st->miss, 1, memory_order_relaxed);
-    if (was_seen) atomic_fetch_add_explicit(&st->reseen, 1, memory_order_relaxed);
+    if (!is_warm) {
+        atomic_fetch_add_explicit(&st->miss, 1, memory_order_relaxed);
+        if (was_seen) atomic_fetch_add_explicit(&st->reseen, 1, memory_order_relaxed);
+    }
     if (evicted) {
-        atomic_fetch_add_explicit(&st->evict, 1, memory_order_relaxed);
+        if (!is_warm) atomic_fetch_add_explicit(&st->evict, 1, memory_order_relaxed);
+        else atomic_fetch_add_explicit(&st->warm_self_evict, 1, memory_order_relaxed);
         vkDestroyPipeline(g.d, evicted, NULL);
-    } else if (!slot) {
+    } else if (!slot && !is_warm) {
         atomic_fetch_add_explicit(&st->temp_fallback, 1, memory_order_relaxed);
     }
     VkPipeline lib = VK_NULL_HANDLE;
     const uint64_t t0 = now_ns();
     VkResult r = vkCreateGraphicsPipelines(g.d, g_plc, 1, ci, NULL, &lib);
     const uint64_t dt = now_ns() - t0;
-    atomic_fetch_add_explicit(&st->build_ns_sum, dt, memory_order_relaxed);
-    gpl_atomic_max(&st->build_ns_max, dt);
+    if (!is_warm) {
+        atomic_fetch_add_explicit(&st->build_ns_sum, dt, memory_order_relaxed);
+        gpl_atomic_max(&st->build_ns_max, dt);
+    }
     VkPipeline budget_ev = VK_NULL_HANDLE;
     unsigned budget_ev_part = 0;
     int need_ms = 0;
@@ -460,6 +517,10 @@ static VkResult gpl_get_ex(unsigned part, const uint8_t key[32], const VkGraphic
         pthread_mutex_lock(&gpl_mu);
         if (r == VK_SUCCESS) {
             slot->handle = lib;
+            if (is_warm) {
+                slot->pins = 0;
+                atomic_fetch_add_explicit(&st->warm_insert, 1, memory_order_relaxed);
+            }
             ++gpl_live_libs[part];
             const uint32_t live_tot = gpl_live_libs[0] + gpl_live_libs[1] + gpl_live_libs[2] + gpl_live_libs[3];
             const int hit_100  = (!gpl_rss_d100_set && live_tot >= 100u);
@@ -485,6 +546,8 @@ static VkResult gpl_get_ex(unsigned part, const uint8_t key[32], const VkGraphic
                     if (victim) {
                         budget_ev = victim->handle;
                         victim->handle = VK_NULL_HANDLE;
+                        victim->warm = 0;
+                        victim->age = 0;
                         if (gpl_live_libs[vpart] > 0u) --gpl_live_libs[vpart];
                         budget_ev_part = vpart;
                     }
@@ -495,6 +558,8 @@ static VkResult gpl_get_ex(unsigned part, const uint8_t key[32], const VkGraphic
             }
         } else {
             slot->pins = 0;
+            slot->warm = 0;
+            slot->age = 0;
         }
         pthread_cond_broadcast(&gpl_changed);
         pthread_mutex_unlock(&gpl_mu);
@@ -512,12 +577,12 @@ static VkResult gpl_get_ex(unsigned part, const uint8_t key[32], const VkGraphic
         atomic_fetch_add_explicit(&gpl_stats[budget_ev_part].evict, 1, memory_order_relaxed);
         vkDestroyPipeline(g.d, budget_ev, NULL);
     }
-    if (r == VK_SUCCESS) *ref = (struct gpl_ref){slot, lib};
+    if (r == VK_SUCCESS && !is_warm && ref) *ref = (struct gpl_ref){slot, lib};
     return r;
 }
 
 static inline VkResult gpl_get(unsigned part, const uint8_t key[32], const VkGraphicsPipelineCreateInfo *ci, struct gpl_ref *ref) {
-    return gpl_get_ex(part, key, ci, ref, NULL);
+    return gpl_get_ex(part, key, ci, ref, NULL, 0);
 }
 
 static void gpl_close(void) {
@@ -532,7 +597,13 @@ static void gpl_close(void) {
         atomic_store_explicit(&gpl_stats[p].build_ns_max, 0, memory_order_relaxed);
         atomic_store_explicit(&gpl_stats[p].evict, 0, memory_order_relaxed);
         atomic_store_explicit(&gpl_stats[p].temp_fallback, 0, memory_order_relaxed);
+        atomic_store_explicit(&gpl_stats[p].warm_insert, 0, memory_order_relaxed);
+        atomic_store_explicit(&gpl_stats[p].warm_hit, 0, memory_order_relaxed);
+        atomic_store_explicit(&gpl_stats[p].warm_self_evict, 0, memory_order_relaxed);
     }
+    atomic_store_explicit(&gpl_pre_seen, 0, memory_order_relaxed);
+    atomic_store_explicit(&gpl_pre_clip_neg1, 0, memory_order_relaxed);
+    atomic_store_explicit(&gpl_periodic_log_ns, 0, memory_order_relaxed);
     atomic_store_explicit(&gpl_link_calls, 0, memory_order_relaxed);
     atomic_store_explicit(&gpl_link_ns_sum, 0, memory_order_relaxed);
     atomic_store_explicit(&gpl_link_ns_max, 0, memory_order_relaxed);
@@ -570,6 +641,158 @@ static void gpl_close(void) {
     gpl_age = 0;
 }
 
+// GPL warm 零漂移共享子库构建入口：gpl_link (is_warm=0) 与 nvn_gpu_vk_gpl_warm_parts (is_warm=1) 100% 共用。
+static VkResult gpl_part_get(unsigned n, const nvn_gpu_pipe_desc *d, const VkGraphicsPipelineCreateInfo *gp,
+                             const VkPipelineLayoutCreateInfo *layout,
+                             const VkPipelineLayoutCreateInfo *pre_pli, VkPipelineLayout pre_layout,
+                             const VkPipelineLayoutCreateInfo *fs_pli, VkPipelineLayout fs_layout,
+                             const VkPipelineRenderingCreateInfo *dyn_ri,
+                             uint32_t guard_slots, int is_warm, struct gpl_ref *out_ref, int *out_missed) {
+    if (!is_warm && n == GPL_PRE && !atomic_load_explicit(&gpl_pre_seen, memory_order_relaxed)) {
+        atomic_store_explicit(&gpl_pre_clip_neg1, d->clip_neg1 ? 1 : 0, memory_order_relaxed);
+        atomic_store_explicit(&gpl_pre_seen, 1, memory_order_release);
+    }
+    VkGraphicsPipelineLibraryCreateInfoEXT subset = {
+        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT, .flags = gpl_flags[n]};
+    VkPipelineRenderingCreateInfo part_ri;
+    if (dyn_ri && n == GPL_OUT) {
+        part_ri = *dyn_ri;
+        part_ri.pNext = NULL;
+        subset.pNext = &part_ri;
+    } else if (dyn_ri && n == GPL_FS &&
+#ifdef S2A_NVK_BACKEND_HOST_TEST
+               !g_test_gpl_fs_omit_ds_ri &&
+#endif
+               (g.gpl_eds || (gp->pDepthStencilState &&
+                              (gp->pDepthStencilState->depthTestEnable || gp->pDepthStencilState->stencilTestEnable)))) {
+        // Vulkan 规范 + Mesa vk_graphics_pipeline_state_fill（Turnip/Lavapipe 共用）：
+        // renderPass==NULL 且 GPL_FS 未挂 VkPipelineRenderingCreateInfo 时等同深度/模板格式全 UNDEFINED，
+        // 静态深度/模板态会被直接丢弃；动态 DS 下 Turnip 与 Vulkan 规范亦要求 FS 库携带非 UNDEFINED DS 格式。
+        // GPL EDS (g.gpl_eds)：深度/模板全走 EDS1 动态态，必须无条件挂接会话固定的深度+模板格式（g.gpl_fs_ds_fmt），
+        // 使同一 FS 键对应的库不依赖第一次绘制时的深度/模板开关。
+        memset(&part_ri, 0, sizeof part_ri);
+        part_ri.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+        if (g.gpl_eds || (gp->pDepthStencilState && gp->pDepthStencilState->stencilTestEnable)) {
+            const VkFormat sf = g.gpl_fs_ds_fmt ? g.gpl_fs_ds_fmt : VK_FORMAT_D32_SFLOAT_S8_UINT;
+            part_ri.stencilAttachmentFormat = sf;
+            if (g.gpl_eds || (gp->pDepthStencilState && gp->pDepthStencilState->depthTestEnable))
+                part_ri.depthAttachmentFormat = sf;
+        } else {
+            part_ri.depthAttachmentFormat = g.gpl_fs_depth_fmt ? g.gpl_fs_depth_fmt : VK_FORMAT_D16_UNORM;
+        }
+        subset.pNext = &part_ri;
+    }
+#ifdef S2A_NVK_BACKEND_HOST_TEST
+    else if (dyn_ri && n == GPL_PRE && g_test_gpl_pre_view_mask) {
+        memset(&part_ri, 0, sizeof part_ri);
+        part_ri.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+        part_ri.viewMask = g_test_gpl_pre_view_mask;
+        subset.pNext = &part_ri;
+    }
+    if (!is_warm && n == GPL_FS) {
+        if (subset.pNext == &part_ri) {
+            g_test_gpl_fs_ri_fmt[0] = (uint32_t)part_ri.depthAttachmentFormat;
+            g_test_gpl_fs_ri_fmt[1] = (uint32_t)part_ri.stencilAttachmentFormat;
+        } else {
+            g_test_gpl_fs_ri_fmt[0] = 0;
+            g_test_gpl_fs_ri_fmt[1] = 0;
+        }
+    }
+#endif
+    VkGraphicsPipelineCreateInfo ci = {.sType = gp->sType, .pNext = &subset,
+        .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR, .basePipelineIndex = -1};
+    const VkPipelineDynamicStateCreateInfo *all_dynamic = gp->pDynamicState;
+    VkDynamicState states[32];
+    VkPipelineDynamicStateCreateInfo dynamic = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    VkPipelineShaderStageCreateInfo stages[5];
+    if (n == GPL_VI) {
+        ci.pVertexInputState = gp->pVertexInputState;
+        ci.pInputAssemblyState = gp->pInputAssemblyState;
+    } else {
+        ci.renderPass = dyn_ri ? VK_NULL_HANDLE : gp->renderPass;
+        ci.subpass = dyn_ri ? 0 : gp->subpass;
+    }
+    if (all_dynamic) {
+        for (uint32_t j = 0; j < all_dynamic->dynamicStateCount; ++j) {
+            VkDynamicState state = all_dynamic->pDynamicStates[j];
+            unsigned owners;
+            switch (state) {
+            case VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE_EXT:
+                owners = 1u << GPL_VI;
+                break;
+            case VK_DYNAMIC_STATE_VIEWPORT:
+            case VK_DYNAMIC_STATE_SCISSOR:
+            case VK_DYNAMIC_STATE_DEPTH_BIAS:
+            case VK_DYNAMIC_STATE_CULL_MODE_EXT:
+            case VK_DYNAMIC_STATE_FRONT_FACE_EXT:
+            case VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE_EXT:
+            case VK_DYNAMIC_STATE_POLYGON_MODE_EXT:
+            case VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT:
+            case VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT:
+            case VK_DYNAMIC_STATE_PATCH_CONTROL_POINTS_EXT:
+                owners = 1u << GPL_PRE;
+                break;
+            case VK_DYNAMIC_STATE_BLEND_CONSTANTS:
+                owners = 1u << GPL_OUT;
+                break;
+            case VK_DYNAMIC_STATE_RASTERIZATION_SAMPLES_EXT:
+                owners = (1u << GPL_FS) | (1u << GPL_OUT);
+                break;
+            case VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE_EXT:
+            case VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT:
+            case VK_DYNAMIC_STATE_DEPTH_COMPARE_OP_EXT:
+            case VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE_EXT:
+            case VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE_EXT:
+            case VK_DYNAMIC_STATE_STENCIL_OP_EXT:
+            default:
+                owners = 1u << GPL_FS; // depth/stencil EDS1 + stencil compare/write/reference
+                break;
+            }
+            if ((owners & (1u << n)) != 0u) states[dynamic.dynamicStateCount++] = state;
+        }
+        dynamic.pDynamicStates = states;
+        if (dynamic.dynamicStateCount) ci.pDynamicState = &dynamic;
+    }
+    const VkPipelineLayoutCreateInfo *part_pli = layout;
+    if (n == GPL_PRE || n == GPL_FS) {
+        if (n == GPL_PRE && pre_pli && pre_layout) {
+            part_pli = pre_pli;
+            ci.layout = pre_layout;
+        } else if (n == GPL_FS && fs_pli && fs_layout) {
+            part_pli = fs_pli;
+            ci.layout = fs_layout;
+        } else {
+            ci.layout = gp->layout;
+        }
+        for (unsigned i = 0; i < gp->stageCount; ++i)
+            if ((gp->pStages[i].stage == VK_SHADER_STAGE_FRAGMENT_BIT) == (n == GPL_FS))
+                stages[ci.stageCount++] = gp->pStages[i];
+        ci.pStages = stages;
+    }
+    if (n == GPL_PRE) {
+        ci.pTessellationState = gp->pTessellationState;
+        ci.pViewportState = gp->pViewportState;
+        ci.pRasterizationState = gp->pRasterizationState;
+    } else if (n == GPL_FS) {
+        ci.pDepthStencilState = gp->pDepthStencilState;
+        ci.pMultisampleState = gp->pMultisampleState;
+    } else if (n == GPL_OUT) {
+        ci.pMultisampleState = gp->pMultisampleState;
+        ci.pColorBlendState = gp->pColorBlendState;
+    }
+    uint8_t key[32];
+    gpl_key(n, d, gp, part_pli, guard_slots, key);
+    int missed = 0;
+    VkResult r = gpl_get_ex(n, key, &ci, out_ref, &missed, is_warm);
+    if (out_missed) *out_missed = missed;
+    if (__builtin_expect(!is_warm && missed && gpl_attr_on() && (n == GPL_PRE || n == GPL_FS), 0)) {
+        const int pre_is_canon = (fs_pli && fs_pli->setLayoutCount >= 2u && fs_pli->pSetLayouts &&
+                                  fs_pli->pSetLayouts[1] != VK_NULL_HANDLE);
+        gpl_attr_note(n, d, gp, part_pli, guard_slots, pre_is_canon);
+    }
+    return r;
+}
+
 static VkResult gpl_link(const nvn_gpu_pipe_desc *d, const VkGraphicsPipelineCreateInfo *gp,
                          const VkPipelineLayoutCreateInfo *layout,
                          const VkPipelineLayoutCreateInfo *pre_pli, VkPipelineLayout pre_layout,
@@ -581,143 +804,7 @@ static VkResult gpl_link(const nvn_gpu_pipe_desc *d, const VkGraphicsPipelineCre
     VkResult r = VK_SUCCESS;
     unsigned n = 0;
     for (; n < GPL_PARTS; ++n) {
-        VkGraphicsPipelineLibraryCreateInfoEXT subset = {
-            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT, .flags = gpl_flags[n]};
-        VkPipelineRenderingCreateInfo part_ri;
-        if (dyn_ri && n == GPL_OUT) {
-            part_ri = *dyn_ri;
-            part_ri.pNext = NULL;
-            subset.pNext = &part_ri;
-        } else if (dyn_ri && n == GPL_FS &&
-#ifdef S2A_NVK_BACKEND_HOST_TEST
-                   !g_test_gpl_fs_omit_ds_ri &&
-#endif
-                   (g.gpl_eds || (gp->pDepthStencilState &&
-                                  (gp->pDepthStencilState->depthTestEnable || gp->pDepthStencilState->stencilTestEnable)))) {
-            // Vulkan 规范 + Mesa vk_graphics_pipeline_state_fill（Turnip/Lavapipe 共用）：
-            // renderPass==NULL 且 GPL_FS 未挂 VkPipelineRenderingCreateInfo 时等同深度/模板格式全 UNDEFINED，
-            // 静态深度/模板态会被直接丢弃；动态 DS 下 Turnip 与 Vulkan 规范亦要求 FS 库携带非 UNDEFINED DS 格式。
-            // GPL EDS (g.gpl_eds)：深度/模板全走 EDS1 动态态，必须无条件挂接会话固定的深度+模板格式（g.gpl_fs_ds_fmt），
-            // 使同一 FS 键对应的库不依赖第一次绘制时的深度/模板开关。
-            memset(&part_ri, 0, sizeof part_ri);
-            part_ri.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-            if (g.gpl_eds || (gp->pDepthStencilState && gp->pDepthStencilState->stencilTestEnable)) {
-                const VkFormat sf = g.gpl_fs_ds_fmt ? g.gpl_fs_ds_fmt : VK_FORMAT_D32_SFLOAT_S8_UINT;
-                part_ri.stencilAttachmentFormat = sf;
-                if (g.gpl_eds || (gp->pDepthStencilState && gp->pDepthStencilState->depthTestEnable))
-                    part_ri.depthAttachmentFormat = sf;
-            } else {
-                part_ri.depthAttachmentFormat = g.gpl_fs_depth_fmt ? g.gpl_fs_depth_fmt : VK_FORMAT_D16_UNORM;
-            }
-            subset.pNext = &part_ri;
-        }
-#ifdef S2A_NVK_BACKEND_HOST_TEST
-        else if (dyn_ri && n == GPL_PRE && g_test_gpl_pre_view_mask) {
-            memset(&part_ri, 0, sizeof part_ri);
-            part_ri.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-            part_ri.viewMask = g_test_gpl_pre_view_mask;
-            subset.pNext = &part_ri;
-        }
-        if (n == GPL_FS) {
-            if (subset.pNext == &part_ri) {
-                g_test_gpl_fs_ri_fmt[0] = (uint32_t)part_ri.depthAttachmentFormat;
-                g_test_gpl_fs_ri_fmt[1] = (uint32_t)part_ri.stencilAttachmentFormat;
-            } else {
-                g_test_gpl_fs_ri_fmt[0] = 0;
-                g_test_gpl_fs_ri_fmt[1] = 0;
-            }
-        }
-#endif
-        VkGraphicsPipelineCreateInfo ci = {.sType = gp->sType, .pNext = &subset,
-            .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR, .basePipelineIndex = -1};
-        const VkPipelineDynamicStateCreateInfo *all_dynamic = gp->pDynamicState;
-        VkDynamicState states[32];
-        VkPipelineDynamicStateCreateInfo dynamic = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-        VkPipelineShaderStageCreateInfo stages[5];
-        if (n == GPL_VI) {
-            ci.pVertexInputState = gp->pVertexInputState;
-            ci.pInputAssemblyState = gp->pInputAssemblyState;
-        } else {
-            ci.renderPass = dyn_ri ? VK_NULL_HANDLE : gp->renderPass;
-            ci.subpass = dyn_ri ? 0 : gp->subpass;
-        }
-        if (all_dynamic) {
-            for (uint32_t j = 0; j < all_dynamic->dynamicStateCount; ++j) {
-                VkDynamicState state = all_dynamic->pDynamicStates[j];
-                unsigned owners;
-                switch (state) {
-                case VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE_EXT:
-                    owners = 1u << GPL_VI;
-                    break;
-                case VK_DYNAMIC_STATE_VIEWPORT:
-                case VK_DYNAMIC_STATE_SCISSOR:
-                case VK_DYNAMIC_STATE_DEPTH_BIAS:
-                case VK_DYNAMIC_STATE_CULL_MODE_EXT:
-                case VK_DYNAMIC_STATE_FRONT_FACE_EXT:
-                case VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE_EXT:
-                case VK_DYNAMIC_STATE_POLYGON_MODE_EXT:
-                case VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT:
-                case VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT:
-                case VK_DYNAMIC_STATE_PATCH_CONTROL_POINTS_EXT:
-                    owners = 1u << GPL_PRE;
-                    break;
-                case VK_DYNAMIC_STATE_BLEND_CONSTANTS:
-                    owners = 1u << GPL_OUT;
-                    break;
-                case VK_DYNAMIC_STATE_RASTERIZATION_SAMPLES_EXT:
-                    owners = (1u << GPL_FS) | (1u << GPL_OUT);
-                    break;
-                case VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE_EXT:
-                case VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT:
-                case VK_DYNAMIC_STATE_DEPTH_COMPARE_OP_EXT:
-                case VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE_EXT:
-                case VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE_EXT:
-                case VK_DYNAMIC_STATE_STENCIL_OP_EXT:
-                default:
-                    owners = 1u << GPL_FS; // depth/stencil EDS1 + stencil compare/write/reference
-                    break;
-                }
-                if ((owners & (1u << n)) != 0u) states[dynamic.dynamicStateCount++] = state;
-            }
-            dynamic.pDynamicStates = states;
-            if (dynamic.dynamicStateCount) ci.pDynamicState = &dynamic;
-        }
-        const VkPipelineLayoutCreateInfo *part_pli = layout;
-        if (n == GPL_PRE || n == GPL_FS) {
-            if (n == GPL_PRE && pre_pli && pre_layout) {
-                part_pli = pre_pli;
-                ci.layout = pre_layout;
-            } else if (n == GPL_FS && fs_pli && fs_layout) {
-                part_pli = fs_pli;
-                ci.layout = fs_layout;
-            } else {
-                ci.layout = gp->layout;
-            }
-            for (unsigned i = 0; i < gp->stageCount; ++i)
-                if ((gp->pStages[i].stage == VK_SHADER_STAGE_FRAGMENT_BIT) == (n == GPL_FS))
-                    stages[ci.stageCount++] = gp->pStages[i];
-            ci.pStages = stages;
-        }
-        if (n == GPL_PRE) {
-            ci.pTessellationState = gp->pTessellationState;
-            ci.pViewportState = gp->pViewportState;
-            ci.pRasterizationState = gp->pRasterizationState;
-        } else if (n == GPL_FS) {
-            ci.pDepthStencilState = gp->pDepthStencilState;
-            ci.pMultisampleState = gp->pMultisampleState;
-        } else if (n == GPL_OUT) {
-            ci.pMultisampleState = gp->pMultisampleState;
-            ci.pColorBlendState = gp->pColorBlendState;
-        }
-        uint8_t key[32];
-        gpl_key(n, d, gp, part_pli, guard_slots, key);
-        int missed = 0;
-        r = gpl_get_ex(n, key, &ci, &refs[n], &missed);
-        if (__builtin_expect(missed && gpl_attr_on() && (n == GPL_PRE || n == GPL_FS), 0)) {
-            const int pre_is_canon = (fs_pli && fs_pli->setLayoutCount >= 2u && fs_pli->pSetLayouts &&
-                                      fs_pli->pSetLayouts[1] != VK_NULL_HANDLE);
-            gpl_attr_note(n, d, gp, part_pli, guard_slots, pre_is_canon);
-        }
+        r = gpl_part_get(n, d, gp, layout, pre_pli, pre_layout, fs_pli, fs_layout, dyn_ri, guard_slots, 0, &refs[n], NULL);
         if (r != VK_SUCCESS) break;
         handles[n] = refs[n].handle;
     }
@@ -737,5 +824,17 @@ static VkResult gpl_link(const nvn_gpu_pipe_desc *d, const VkGraphicsPipelineCre
     for (unsigned i = 0; i < n; ++i) if (refs[i].entry) --refs[i].entry->pins;
     pthread_mutex_unlock(&gpl_mu);
     for (unsigned i = 0; i < n; ++i) if (!refs[i].entry) vkDestroyPipeline(g.d, refs[i].handle, NULL);
+    if (g.gpl_eds && g.dynrender) {
+        const uint64_t now_t = now_ns();
+        uint64_t prev = atomic_load_explicit(&gpl_periodic_log_ns, memory_order_relaxed);
+        if (!prev) {
+            (void)atomic_compare_exchange_strong_explicit(&gpl_periodic_log_ns, &prev, now_t,
+                                                          memory_order_relaxed, memory_order_relaxed);
+        } else if (now_t > prev && now_t - prev >= 30000000000ull) {
+            if (atomic_compare_exchange_strong_explicit(&gpl_periodic_log_ns, &prev, now_t,
+                                                        memory_order_relaxed, memory_order_relaxed))
+                gpl_log_stats("periodic");
+        }
+    }
     return r;
 }
