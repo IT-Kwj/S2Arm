@@ -34,6 +34,7 @@ extern VkResult __real_vkResetCommandPool(VkDevice, VkCommandPool, VkCommandPool
 
 extern uint64_t nvn_vk_dbg_dq_drain_calls(void) __attribute__((weak));
 extern uint64_t nvn_vk_dbg_seg_cmd_preresets(void) __attribute__((weak));
+extern uint64_t nvn_vk_dbg_seg_cmd_retired(void);
 
 static pthread_t g_main_th;
 static pthread_t g_dq_rec_th;
@@ -130,6 +131,15 @@ static void sleep_ms(long ms) {
     nanosleep(&ts, NULL);
 }
 
+// 等完成线程把第 want 个段的命令池还回空闲表（seg_give_cmd 入表后计数）。原先睡 2 ms 猜它还完：
+//   CI 机慢时没还完，下一段只好新建池，40 段分到两个池、谁都到不了 32 次，释放位断言落空（run 49418206136）。
+static void wait_retired(uint64_t want) {
+    for (int ms = 0; nvn_vk_dbg_seg_cmd_retired() < want; ms++) {
+        if (ms >= 60000) { fprintf(stderr, "seg-cmd-prereset: 60 秒内命令池只还回 %llu 个，期望 %llu\n", (unsigned long long)nvn_vk_dbg_seg_cmd_retired(), (unsigned long long)want); exit(1); }
+        sleep_ms(1);
+    }
+}
+
 int main(int argc, char **argv) {
     REQUIRE(argc == 3);
     const char *mode = argv[1];
@@ -158,6 +168,8 @@ int main(int argc, char **argv) {
     nvn_gpu_buf rb = NULL;
     GPU(nvn_gpu_buf_create((uint64_t)N_SEGS * BYTES, NVN_GPU_MEM_SHARED, NULL, &rb, &err));
 
+    const uint64_t retired0 = nvn_vk_dbg_seg_cmd_retired();
+    uint64_t begun = 1;   // 已开的段数（含预热段、abort 段）
     // 先跑 1 段预热（触发 init_cb 建图转布局，并让 g_dq_rec_th / g_worker_th 就位）
     struct done_log warm_log = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
     {
@@ -165,7 +177,7 @@ int main(int argc, char **argv) {
         GPU(nvn_gpu_cmd_begin(NULL, &c, &err));
         GPU(nvn_gpu_cmd_commit(c, 1, on_done, &warm_log, &err));
         GPU(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &err));
-        sleep_ms(15);   // 等待 worker finish_cmd 把首个池归还进空闲表
+        wait_retired(retired0 + 1);   // 等完成线程把首个池归还进空闲表
     }
 
     const uint64_t drains_before = nvn_vk_dbg_dq_drain_calls ? nvn_vk_dbg_dq_drain_calls() : 0;
@@ -183,6 +195,7 @@ int main(int argc, char **argv) {
         if (is_abort && (i % 8u) == 3u) {
             nvn_gpu_cmd ab = NULL;
             GPU(nvn_gpu_cmd_begin(NULL, &ab, &err));
+            begun++;
             nvn_gpu_pass_desc ap = {
                 .ncolor = 1,
                 .color = {{.view = view, .load = NVN_GPU_LOAD_CLEAR, .store = NVN_GPU_STORE_STORE}},
@@ -197,6 +210,7 @@ int main(int argc, char **argv) {
         }
         nvn_gpu_cmd cmd = NULL;
         GPU(nvn_gpu_cmd_begin(NULL, &cmd, &err));
+        begun++;
         uint8_t c8[4];
         seg_color(i, c8);
         nvn_gpu_pass_desc pass = {
@@ -215,14 +229,14 @@ int main(int argc, char **argv) {
         const uint64_t sig = (uint64_t)i + 2u;
         GPU(nvn_gpu_cmd_commit(cmd, sig, on_done, &log, &err));
         const uint64_t rd0 = nvn_vk_dbg_dq_drain_calls ? nvn_vk_dbg_dq_drain_calls() : 0;
-        // 逐段等待完成并给完成线程 2ms 归还池，确保同一池稳定复用 40 次（跨过 CMD_POOL_RELEASE_USES=32）
+        // 逐段等待完成并等完成线程真把池还回空闲表，确保同一池稳定复用 40 次（跨过 CMD_POOL_RELEASE_USES=32）
         GPU(nvn_gpu_fence_wait(sig, S2A_TEST_FENCE_NS, &err));
-        sleep_ms(2);
+        wait_retired(retired0 + begun);
         const uint64_t rd1 = nvn_vk_dbg_dq_drain_calls ? nvn_vk_dbg_dq_drain_calls() : 0;
         retire_drains += rd1 - rd0;
     }
     const uint64_t tail0 = nvn_vk_dbg_dq_drain_calls ? nvn_vk_dbg_dq_drain_calls() : 0;
-    sleep_ms(20);   // 确保最后一段 finish_cmd 完成归还
+    wait_retired(retired0 + begun);   // 最后一段 finish_cmd 已归还（上面逐段已等，这里只是明示）
     const uint64_t tail1 = nvn_vk_dbg_dq_drain_calls ? nvn_vk_dbg_dq_drain_calls() : 0;
     retire_drains += tail1 - tail0;
     atomic_store_explicit(&g_observe, 0, memory_order_release);

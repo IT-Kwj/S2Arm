@@ -1412,6 +1412,8 @@ static uint32_t g_seg_ncmd, g_seg_ndesc, g_seg_nmemo; static uint64_t g_seg_hit_
 static int g_seg_cmd_prereset = 1;   // nvk_seg_cmd_prereset（缺省 1）：完成线程归还命令池前预重置，并消除 finish_cmd(executed=1) 误 drain
 static _Atomic uint64_t g_seg_cmd_prereset_n;
 uint64_t nvn_vk_dbg_seg_cmd_preresets(void) { return atomic_load_explicit(&g_seg_cmd_prereset_n, memory_order_relaxed); }
+static _Atomic uint64_t g_seg_cmd_retired_n;   // 段的命令池已归还（放回空闲表或销毁）的次数：夹具按它等归还完成，不靠睡眠猜
+uint64_t nvn_vk_dbg_seg_cmd_retired(void) { return atomic_load_explicit(&g_seg_cmd_retired_n, memory_order_acquire); }
 static int g_seg_closed;   // 会话收尾已经清过表：之后再还回来的一律直接销毁（持 g_seg_mu 读写）
 static pthread_mutex_t g_seg_mu = PTHREAD_MUTEX_INITIALIZER;
 static int seg_reuse_on(void) { static int cur = -1; static uint32_t k; int c = __atomic_load_n(&cur, __ATOMIC_RELAXED); if (c < 0 || !(__atomic_add_fetch(&k, 1, __ATOMIC_RELAXED) & 63)) { c = nvn_plat_flag("nvk_seg_reuse", 1) != 0; __atomic_store_n(&cur, c, __ATOMIC_RELAXED); } return c; }
@@ -1513,6 +1515,7 @@ static void seg_give_cmd(struct nvn_gpu_cmd_s *c, int executed) {
         if (executed && g_seg_cmd_prereset) dq_raw_destroy_cmd_pool(g.d, c->pool, NULL);
         else vkDestroyCommandPool(g.d, c->pool, NULL);   // 池同时回收它的命令缓冲
     }
+    atomic_fetch_add_explicit(&g_seg_cmd_retired_n, 1, memory_order_release);   // 入表之后才计数：读到它的线程再取用必能取到这个池
 }
 // #1504 诊断环：前置声明（钩子在环定义之前）
 static void s2a_dr_pool_create(VkDescriptorPool p);
