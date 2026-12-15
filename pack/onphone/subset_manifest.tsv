@@ -582,6 +582,7 @@
 目录	graphics/tools/direct/dsh/pull
 文件	graphics/tools/direct/dsh/pull/Pull.cs
 文件	graphics/tools/direct/dsh/pull/S2A.Dsh.Pull.csproj
+文件	graphics/tools/direct/dsh/pull/WideLine.cs
 文件	graphics/tools/direct/fout_want.py
 文件	graphics/tools/direct/merge_extract.py
 文件	graphics/tools/direct/pso_layout.json
