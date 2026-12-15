@@ -494,7 +494,10 @@ int main(void) {
             char out[2048]; ssize_t got;
             unsetenv("S2A_MAP_DIAG"); s2a_mem_test_map_diag_reset();
             uint64_t off = SV(0x04, b + 0x4000, b + 8, 0x4000, 0);
-            CHECK(off == 0xCC01 && lseek(g_s2a_logfd, 0, SEEK_END) == 0, "诊断缺省关闭且返回值不变");
+            lseek(g_s2a_logfd, 0, SEEK_SET); got = read(g_s2a_logfd, out, sizeof out - 1); if (got < 0) got = 0; out[got] = 0;
+            // 详细首失败诊断缺省关；D-4WB4 常开审计照打一行回码
+            CHECK(off == 0xCC01 && !strstr(out, "MapMemory首失败") && strstr(out, "【红】MapMemory 回 0xcc01："), "详细诊断缺省关闭、返回值不变、常开审计打一行 → 实「%s」", out);
+            ftruncate(g_s2a_logfd, 0); lseek(g_s2a_logfd, 0, SEEK_SET);
             setenv("S2A_MAP_DIAG", "1", 1);
             uint64_t one = SV(0x04, b + 0x4000, b + 8, 0x4000, 0);
             uint64_t two = SV(0x04, b + 0x4000, b, 0, 0);
@@ -832,6 +835,28 @@ int main(void) {
         if (srclog) { lseek(g_s2a_logfd, 0, SEEK_SET); ssize_t n = read(g_s2a_logfd, sl, sizeof sl - 1); sl[n > 0 ? n : 0] = 0; }
         { char want[256]; snprintf(want, sizeof want, "attr=0x1 perm=0x3 借出方=栈映射 %#llx+0x4000 的源", (unsigned long long)(st + 0x100000));
           CHECK(srclog && strstr(sl, want), "源不合格诊断（栈映射借出）期望含「%s」→ 实「%s」", want, sl); }
+        // D-4WB4 常开审计：0x04 / 0x05 每次回非 0 都打一行（地址、长度、回码、线程）；0x04 回 0 时核源区整段记了借出、0x05 回 0 时核已还清，对不上打红。正常成功不出行
+        #define SRCLOG_READ() do { if (srclog) { lseek(g_s2a_logfd, 0, SEEK_SET); ssize_t n_ = read(g_s2a_logfd, sl, sizeof sl - 1); sl[n_ > 0 ? n_ : 0] = 0; } } while (0)
+        #define SRCLOG_CLEAR() do { if (srclog) { ftruncate(g_s2a_logfd, 0); lseek(g_s2a_logfd, 0, SEEK_SET); } sl[0] = 0; } while (0)
+        SRCLOG_CLEAR();
+        { uint64_t e = SV(0x05, st + 0x100000, hz + 0x30000, 0x4000); SRCLOG_READ(); char want[160];
+          snprintf(want, sizeof want, "【红】UnmapMemory 回 %#llx：dst=%#llx src=%#llx size=0x4000 线程 ", (unsigned long long)e, (unsigned long long)(st + 0x100000), (unsigned long long)(hz + 0x30000));
+          CHECK(e && srclog && strstr(sl, want), "映射审计：UnmapMemory 源不符 期望非 0 且日志含「%s」→ 实 rc %#llx 日志「%s」", want, (unsigned long long)e, sl); }
+        SRCLOG_CLEAR();
+        { uint64_t e = SV(0x04, st + 0x100000, hz + 0x40000, 0x4000); SRCLOG_READ(); char want[160];
+          snprintf(want, sizeof want, "【红】MapMemory 回 0xd401：dst=%#llx src=%#llx size=0x4000 线程 ", (unsigned long long)(st + 0x100000), (unsigned long long)(hz + 0x40000));
+          CHECK(e == 0xD401 && srclog && strstr(sl, want), "映射审计：MapMemory 目标已占 期望 0xD401 且日志含「%s」→ 实 rc %#llx 日志「%s」", want, (unsigned long long)e, sl); }
+        SRCLOG_CLEAR();
+        { CHECK(SV(0x04, st + 0x180000, hz + 0x50000, 0x4000) == 0 && SV(0x05, st + 0x180000, hz + 0x50000, 0x4000) == 0, "映射审计：正常映射 / 解除应成功");
+          SRCLOG_READ(); CHECK(!strstr(sl, "【红】"), "映射审计：正常映射 / 解除不出红行 → 实「%s」", sl); }
+        SRCLOG_CLEAR();
+        { extern int s2a_mem_test_skip_borrow_mark; s2a_mem_test_skip_borrow_mark = 1;
+          uint64_t e = SV(0x04, st + 0x180000, hz + 0x50000, 0x4000); s2a_mem_test_skip_borrow_mark = 0; SRCLOG_READ(); char want[200];
+          snprintf(want, sizeof want, "【红】MapMemory 回 0 但源区借出账不对：dst=%#llx src=%#llx size=0x4000，%#llx 应已借出", (unsigned long long)(st + 0x180000), (unsigned long long)(hz + 0x50000), (unsigned long long)(hz + 0x50000));
+          CHECK(e == 0 && srclog && strstr(sl, want), "映射审计：成功但源区没记借出 期望日志含「%s」→ 实 rc %#llx 日志「%s」", want, (unsigned long long)e, sl);
+          if (!e) SV(0x05, st + 0x180000, hz + 0x50000, 0x4000); }
+        #undef SRCLOG_READ
+        #undef SRCLOG_CLEAR
         if (srclog) { g_s2a_logfd = saved_logfd; fclose(srclog); }
         CHECK(SV(0x05, st + 0x100000, hz + 0x10000, 0x4000) == 0, "借出属性：UnmapMemory 应成功");
         s2a_mem_query(hz + 0x10000, &q0);

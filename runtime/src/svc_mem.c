@@ -297,12 +297,18 @@ static uint32_t ov_clip(const struct perm_ov *g, int gn, uint64_t addr, uint64_t
 }
 static uint32_t perm_clip(uint64_t addr, uint64_t *b, uint64_t *s, uint32_t perm) { return ov_clip(g_perm, g_nperm, addr, b, s, perm); }
 // MapMemory 的栈（ST_STACK 带源）映射期间源是借出（Ryujinx KPageTableBase.Map 给源置 Borrowed、Unmap 清）；代码内存 / 传输内存的源在建立对象时借出，这里不管
+#ifdef S2A_UNIT_TEST
+int s2a_mem_test_skip_borrow_mark;   // 单测：栈映射不给源置借出位（造「0x04 回 0 但源区没记借出」，核常开审计能报出来）
+#define S2A_TEST_SKIP_BORROW_MARK s2a_mem_test_skip_borrow_mark
+#else
+#define S2A_TEST_SKIP_BORROW_MARK 0
+#endif
 static void map_add(uint64_t b, uint64_t n, uint64_t src, uint32_t st, uint32_t h) { vm_mutation_check("映射表新增"); perm_set(b, b + n, -1); if (g_nmap >= MAX_MAP) die("映射表满"); g_map[g_nmap] = (typeof(g_map[0])){b, n, src, st, h, 3};
 #if (defined(__ANDROID__) || defined(__OHOS__))
     g_map_flags[g_nmap] = 0;
 #endif
     g_nmap++; map_peak(st, b, n, 1);
-    if (st == ST_STACK && src) attr_set(src, src + n, ATTR_BORROWED); }
+    if (st == ST_STACK && src && !S2A_TEST_SKIP_BORROW_MARK) attr_set(src, src + n, ATTR_BORROWED); }
 static void map_del(int i) { vm_mutation_check("映射表删除"); perm_set(g_map[i].base, g_map[i].base + g_map[i].size, -1); map_peak(g_map[i].state, g_map[i].base, g_map[i].size, 0);
     if (g_map[i].state == ST_STACK && g_map[i].src) attr_set(g_map[i].src, g_map[i].src + g_map[i].size, -1);
     g_map[i] = g_map[--g_nmap];
@@ -2853,7 +2859,31 @@ void s2a_mem_session_reset(void) {
 }
 
 // 替页与栈搬移SVC进入安全点；普通查询与时钟不承担停全局线程的成本。
+// D-4WB4 常开审计（不看 S2A_MAP_DIAG）：栈映射漏还只有两种来路——某次 0x05 调到了但回了错误码，或某次 0x04 回 0 却没把借出记在源区上。
+//   0x04 / 0x05 每次回非 0 都打一行（地址、长度、回码、线程；每进程至多 64 行）；回 0 时核源区：0x04 后整段应已借出，0x05 后应已还清
+//   （借出互斥，还回后不可能有别人借着），对不上打红。正常成功不出行
+static _Atomic int g_stack_audit_lines;
+static void stack_map_audit(int num, uint64_t dst, uint64_t src, uint64_t size, uint64_t rc) {
+    const char *name = num == 0x04 ? "MapMemory" : "UnmapMemory";
+    if (rc) {
+        if (atomic_fetch_add(&g_stack_audit_lines, 1) < 64)
+            LOG("【红】%s 回 %#llx：dst=%#llx src=%#llx size=%#llx 线程 %#llx", name, (unsigned long long)rc, (unsigned long long)dst,
+                (unsigned long long)src, (unsigned long long)size, (unsigned long long)(uintptr_t)pthread_self());
+        return;
+    }
+    if (!src || !size || src + size <= src) return;
+    const int want = num == 0x04;
+    uint64_t bad = 0; int found = 0;
+    GMU_LOCK();
+    for (uint64_t p = src & ~0xfffull; p < src + size; p += 0x1000)
+        if (attr_any(p, p + 0x1000) != want) { bad = p; found = 1; break; }
+    GMU_UNLOCK();
+    if (found && atomic_fetch_add(&g_stack_audit_lines, 1) < 64)
+        LOG("【红】%s 回 0 但源区借出账不对：dst=%#llx src=%#llx size=%#llx，%#llx 应%s 线程 %#llx", name, (unsigned long long)dst,
+            (unsigned long long)src, (unsigned long long)size, (unsigned long long)bad, want ? "已借出" : "已还清", (unsigned long long)(uintptr_t)pthread_self());
+}
 int svc_mem(int num, uint64_t *regs, uint64_t orig) {
+    const uint64_t a0 = regs[0], a1 = regs[1], a2 = regs[2];
 #if (defined(__ANDROID__) || defined(__OHOS__))
     // 0x02 SetMemoryPermission 也改表（宿主保护 + 权限账，审计 P1-10）：要与换页串行，但不替页，只取串行 epoch、不停全体
     int backing = num == 0x01 || num == 0x02 || num == 0x2C || num == 0x2D || num == 0x04 || num == 0x05 || num == 0x13 || num == 0x14 || num == 0x4c || num == 0x51 || num == 0x52;
@@ -2915,12 +2945,14 @@ int svc_mem(int num, uint64_t *regs, uint64_t orig) {
     fast = 0;
     ++g_phys_retry;
     }
+    if (handled && (num == 0x04 || num == 0x05)) stack_map_audit(num, a0, a1, a2, regs[0]);
     return handled;
 #else
     int backing = num == 0x01 || num == 0x02 || num == 0x2C || num == 0x2D || num == 0x04 || num == 0x05 || num == 0x13 || num == 0x14 || num == 0x4c || num == 0x51 || num == 0x52;   // 同安卓那张表
     if (backing) pthread_mutex_lock(&g_vm_writer);
     int handled = svc_mem_impl(num, regs, orig);
     if (backing) pthread_mutex_unlock(&g_vm_writer);
+    if (handled && (num == 0x04 || num == 0x05)) stack_map_audit(num, a0, a1, a2, regs[0]);
     return handled;
 #endif
 }
