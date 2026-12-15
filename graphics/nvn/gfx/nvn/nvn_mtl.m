@@ -3963,11 +3963,16 @@ static void alias_usage_drop_pool_locked(const void *pool) {
 //   sampled through another descriptor of the same storage with no flags; the sampled one was read from the pages, which hold none of what the GPU drew, and the route came out empty).
 //   key → the mapping generation and dirty stamp at the shared texture's last GPU write (alias_note_write), under g_smu: a sampled texture over that storage reads the shared texture
 //   while no mapping in its range changed and the CPU wrote none of its physical pages since (vpkg_gpu_shared). g_vpw_n counts keys, read without the lock to skip the lookup
-typedef struct { uint64_t gen, stamp; const void *o; uint64_t ep; uint8_t declined; } vpw_rec;   // o: the shared texture that write went to (another one under the key since has not been written); declined: a reader took the pages since; ep: the check period gen / stamp were taken in
+typedef struct { uint64_t gen, stamp; const void *o; uint64_t ep; CFDataRef edges; uint8_t declined; } vpw_rec;   // o: the shared texture that write went to (another one under the key since has not been written); declined: a reader took the pages since; ep: the check period gen / stamp were taken in
 static uint64_t g_vpw_fresh;   // moves when a write starts a record or follows a declined one: a reader resolved from the pages earlier in the submission looks again (encode thread, under g_smu)
 static nvn_hmap g_vpw = {.klen = sizeof(alias_key)};
 static _Atomic uint64_t g_vpw_n;
-static void vpw_del_locked(const alias_key *k) { void *w = nvn_hm_del(&g_vpw, k); if (w) { free(w); atomic_fetch_sub(&g_vpw_n, 1); } }
+static void vpw_del_locked(const alias_key *k) {
+    vpw_rec *w = nvn_hm_del(&g_vpw, k);
+    if (!w) return;
+    if (w->edges) CFRelease(w->edges);
+    free(w); atomic_fetch_sub(&g_vpw_n, 1);
+}
 // Serials resolved that way → their range and the write they took: a later mapping change in the range drops the serial, so it is read from its pages again (vpsh_sweep). Under g_smu
 typedef struct { const void *pool; uint64_t a, n, gen, stamp; const void *o; uint64_t ep, fresh; } vpsh_rec;   // ep / fresh: g_pkg_epoch and g_vpw_fresh it was last checked in
 static nvn_hmap g_vpsh = {.klen = 8};
@@ -4187,16 +4192,64 @@ static int alias_overwritten(const alias_key *a, int64_t lo, int64_t hi, uint64_
 }
 static void cpu_key_gpu_write(const alias_key *k, const tex_t *t);   // with tex_cpu_content
 void nvn_sparse_protect(const void *pool, uint64_t a, uint64_t n);
+// #2433：共享判定的宿主页可能还放着相邻的分配。GPU 写的是 Metal 纹理，客体页仍为旧内容。
+// 只保留纹理在首尾非完整宿主页里占用的字节，完整页继续按写代数判断。不能证明映射连续就保留原判定。
+int nvn_sparse_runs(const void *pool, uint64_t a, uint64_t n, uint64_t (*out)[2], int max);
+uint64_t nvn_sparse_copy(const void *pool, void *dst, uint64_t a, uint64_t n);
+typedef struct { uint64_t a, n, head, tail; } vp_bounds;
+static NSData *vp_edges(const void *pool, uint64_t a, uint64_t n, uint64_t gen, uint64_t stamp) {
+    uint64_t pg = nvn_dirty_page_size(), run[1][2];
+    if (!n || !pg || n > UINT64_MAX - a || n > UINT64_MAX - 8192) return nil;
+    if (nvn_sparse_runs(pool, a, n, run, 1) != 1) return nil;
+    uint64_t off = a & 4095;
+    if (run[0][1] != ((off + n + 4095) & ~4095ull)) return nil;   // 有未映射的小页
+    uint64_t start = run[0][0] + off;
+    uint64_t head = MIN(n, (pg - start % pg) % pg);
+    uint64_t tail = MIN(n - head, (start + n) % pg);
+    if (!(head + tail)) return nil;
+    NSMutableData *data = [[NSMutableData alloc] initWithLength:sizeof(vp_bounds) + head + tail];
+    vp_bounds *b = data.mutableBytes;
+    if (!b) return nil;
+    *b = (vp_bounds){a, n, head, tail};
+    uint8_t *p = (uint8_t *)(b + 1);
+    if ((head && nvn_sparse_copy(pool, p, a, head)) ||
+        (tail && nvn_sparse_copy(pool, p + head, a + n - tail, tail)) ||
+        nvn_sparse_since(pool, a, n, gen, stamp)) return nil;
+    return data;
+}
+static int vp_edge_diff(const void *pool, uint64_t a, uint64_t n, const uint8_t *p) {
+    uint8_t buf[4096];
+    while (n) {
+        size_t k = MIN(n, sizeof buf);
+        if (nvn_sparse_copy(pool, buf, a, k) || memcmp(buf, p, k)) return 1;
+        a += k; n -= k; p += k;
+    }
+    return 0;
+}
+static int vp_contents_changed(const void *pool, uint64_t a, uint64_t n, uint64_t gen, uint64_t stamp, NSData *edges) {
+    if (!nvn_sparse_since(pool, a, n, gen, stamp)) return 0;
+    const vp_bounds *b = edges.bytes;
+    if (!b || b->a != a || b->n != n || nvn_sparse_since(pool, a, n, gen, UINT64_MAX)) return 1;
+    uint64_t middle = n - b->head - b->tail;
+    if (middle && nvn_sparse_since(pool, a + b->head, middle, gen, stamp)) return 1;
+    const uint8_t *p = (const uint8_t *)(b + 1);
+    // 不推进写代数。邻居先写、纹理再写时，第二次写可能落在同一个已经脏的宿主页。
+    return vp_edge_diff(pool, a, b->head, p) || vp_edge_diff(pool, a + n - b->tail, b->tail, p + b->head) ||
+           nvn_sparse_since(pool, a, n, gen, UINT64_MAX);
+}
 static void alias_note_write(const tex_t *t) {   // gpw_mark: the texture's storage was GPU-written now
     alias_key ak; alias_key_of(&ak, t);
-    int virt = t->pool && (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && t->mem; uint64_t vg = 0, vs = 0; int vnew = 0;
+    int virt = t->pool && (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && t->mem; uint64_t vg = 0, vs = 0; int vnew = 0, refresh = 0;
+    NSData *edges = nil;
     if (virt) {   // once per check period: the pages written since the last such write are protected again, then the stamp is taken (as at an upload), so a later CPU write shows. Page table calls outside the lock
         pthread_mutex_lock(&g_smu); const vpw_rec *w = hm_get_id(&g_alias, &ak) ? nvn_hm_get(&g_vpw, &ak) : NULL; vpw_rec wr = w ? *w : (vpw_rec){0}; int tab = hm_get_id(&g_alias, &ak) != nil; pthread_mutex_unlock(&g_smu);
         vnew = tab && (!w || !g_cb || !g_pkg_epoch || wr.ep != g_pkg_epoch);
         if (vnew) {
             uint64_t a = (uint64_t)(uintptr_t)t->mem;
-            if (!w || nvn_sparse_since(t->pool, a, t->L.size, wr.gen, wr.stamp)) nvn_sparse_protect(t->pool, a, t->L.size);
+            refresh = !w || nvn_sparse_since(t->pool, a, t->L.size, wr.gen, wr.stamp);
+            if (refresh) nvn_sparse_protect(t->pool, a, t->L.size);
             vg = nvn_sparse_gen(); vs = nvn_dirty_now();
+            if (refresh) edges = vp_edges(t->pool, a, t->L.size, vg, vs);
         }
     }
     pthread_mutex_lock(&g_smu); void *sho = nvn_hm_get(&g_alias, &ak); int shared = sho != NULL; if (shared) nvn_hm_put(&g_alias_wrote, &ak, (void *)(uintptr_t)(g_fence + 1));
@@ -4204,6 +4257,10 @@ static void alias_note_write(const tex_t *t) {   // gpw_mark: the texture's stor
         vpw_rec *w = nvn_hm_get(&g_vpw, &ak);
         if (!w) { if (!(w = calloc(1, sizeof *w))) MDIE("virtual-pool GPU write table allocation failed"); nvn_hm_put(&g_vpw, &ak, w); atomic_fetch_add(&g_vpw_n, 1); }
         if (w->o != sho || w->declined) { g_vpw_fresh++; g_ser_gen++; }
+        if (refresh) {
+            if (w->edges) CFRelease(w->edges);
+            w->edges = (CFDataRef)CFBridgingRetain(edges);
+        }
         if (vnew) { w->gen = vg; w->stamp = vs; w->ep = g_cb ? g_pkg_epoch : 0; }
         w->o = sho; w->declined = 0;
     }
@@ -7764,11 +7821,12 @@ static id vpkg_gpu_shared(const tex_t *t) {
     pthread_mutex_lock(&g_smu);
     __unsafe_unretained id cur = hm_get_id(&g_alias, &ak); const vpw_rec *w = cur ? nvn_hm_get(&g_vpw, &ak) : NULL;
     id sh = w && w->o == (__bridge const void *)cur ? cur : nil; vpw_rec wr = sh ? *w : (vpw_rec){0};
+    NSData *edges = (__bridge NSData *)wr.edges;   // 在锁内持有，页表查询在锁外
     pthread_mutex_unlock(&g_smu);
     if (!sh || ![sh conformsToProtocol:@protocol(MTLTexture)]) return nil;
     uint64_t a = (uint64_t)(uintptr_t)t->mem, n = t->L.size;
-    if (nvn_sparse_since(t->pool, a, n, wr.gen, wr.stamp)) {   // remapped, or the CPU wrote a page behind it, after the GPU write: the pages hold the newer content
-        pthread_mutex_lock(&g_smu); vpw_rec *d = nvn_hm_get(&g_vpw, &ak); if (d && d->o == wr.o) d->declined = 1; pthread_mutex_unlock(&g_smu);
+    if (wr.declined || vp_contents_changed(t->pool, a, n, wr.gen, wr.stamp, edges)) {   // remapped, or the CPU wrote a page behind it, after the GPU write: the pages hold the newer content
+        pthread_mutex_lock(&g_smu); vpw_rec *d = nvn_hm_get(&g_vpw, &ak); if (d && d->o == wr.o && d->gen == wr.gen && d->stamp == wr.stamp) d->declined = 1; pthread_mutex_unlock(&g_smu);
         return nil;
     }
     pthread_mutex_lock(&g_smu);
@@ -12509,7 +12567,7 @@ static struct {
     p_poly_offset po; float vp[16][4]; float dr[2]; int has_vp; int depth_clamp; uint8_t vp_sw[16][4];   // vp_sw: viewport swizzles XOR the identity (p_vp_swizzle)
     float blend_color[4];
     p_tf_bind tf[4]; uint64_t tf_off[4]; int tf_on, rast_discard;   // transform feedback buffers, bytes written into each since Begin, capture active; rasterizer discard (tf_draw)
-    int tf_gpu; uint64_t tf_ctl;   // S2Arm: since Begin a geometry shader captured, so the offsets are the GPU counter (nvn_geometry.inc geo_tf), not tf_off; the control buffer Begin named
+    int tf_gpu; float line_width; uint64_t tf_ctl;   // S2Arm: since Begin a geometry shader captured, so the offsets are the GPU counter (nvn_geometry.inc geo_tf), not tf_off; the control buffer Begin named
     int tex_base, samp_base;   // host-table bases of the texture / sampler pool bound (OP_SET_TEX_POOL / OP_SET_SAMP_POOL), for handles read at replay from uniform buffers (encode_args)
     float alpha_ref;   // SetAlphaRef (OP_ALPHA_REF): fragment slot 30 of alpha-tested draws (alpha_ref_bind)
     int patch_size;   // S2Arm tessellation: control points per patch (SetPatchSize), default 3
@@ -12826,7 +12884,7 @@ static void prog_resolve(void) {
     static unsigned n; if (!n++ || !(n & (n - 1))) MLOG("combined program taken again after a state restore: its ring slot had been reused (%u times so far)", n);
 }
 static void state_reset(void) {
-    memset(&S, 0, sizeof S);
+    memset(&S, 0, sizeof S); S.line_width = 1.0f;
     g_dsp_game_bar = 0; g_game_barrier = 0; main_barrier_reset();
     g_pso_dirty = g_dss_dirty = 1;
     for (int i = 0; i < 8; i++) S.blend[i] = (blend_st){i, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ZERO, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ZERO, NVN_BLEND_EQUATION_ADD, NVN_BLEND_EQUATION_ADD};
@@ -18653,6 +18711,7 @@ static inline __attribute__((always_inline)) int state_op(uint32_t op, const voi
                 case 5:
                     if (state_replace(&S.ds, b->bytes, sizeof S.ds)) g_dss_dirty = 1;
                     return 1;
+                case 6: { float w; memcpy(&w, b->bytes, sizeof w); if (w > 0 && isfinite(w)) S.line_width = w; return 1; }   // #3192 线宽：只进本笔状态，不进管线键
                 default: return 1;
             }
             if (changed) g_pso_dirty = 1;
@@ -22326,6 +22385,88 @@ static void draw_widen(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
     g_wdg_dw = dw; g_wdg_di = di; g_wdg_pr = pr;   // for wd_geom_cb (the widen core asks back on shrink candidates)
     if (wd_on() > 0) { g_wd_inst = dw && !dw->ind ? dw->instances : di && !di->ind ? di->instances : 0; g_wd_vc = dw && !dw->ind ? dw->count : di && !di->ind ? di->count : 0; wd_draw(pr); }   // this draw's mode and rewritten uniforms; g_wd_inst: its instance count when known on the CPU (indirect: 0 = unknown)
 }
+// #2433：用拉取库中的第二个入口展开线段。折线每点两个顶点，独立线段每段两个三角形。只传绘制参数，顶点、索引都在 GPU 上按原绑定读取。
+typedef struct {
+    pull_layout layout;
+    uint64_t indices;
+    uint32_t bytes, first;
+    int32_t base;
+    uint32_t count, strip, restart, cut;
+    float width, scale[2];
+    uint32_t limit[16];
+} wide_layout;
+_Static_assert(sizeof(wide_layout) == 504 && offsetof(wide_layout, scale) == 432 && offsetof(wide_layout, limit) == 440,
+               "wide_layout must match WideLine.cs");
+
+static id<MTLRenderPipelineState> wide_pipeline(NvShader *vs, NvShader *fs) {
+    if (!vs || !fs || !vs->has_pull || vs->layer_out || pso_pair_miss(vs, fs)) return nil;
+    pso_key k;
+    pso_key_fill(&k, vs, fs, g_pass.cfmt, g_pass.dfmt, g_pass.sfmt, g_pass.samples, 0);
+    // 与普通拉取管线共用生命期，标记只给缓存辨认，宽度、索引和视口不进管线键。
+    static char mark;
+    k.fsfn = &mark;
+    id cached = hm_get_id(&g_pso_hy, &k);
+    if (cached) return cached == NSNull.null ? nil : cached;
+    if (!pull_fn(vs)) return nil;
+    id<MTLLibrary> lib = vs->pull_lib;
+    NSString *entry = [NSString stringWithFormat:@"s%.16s_main0_wl", vs->key];
+    if (![lib.functionNames containsObject:entry]) entry = @"main0_wl";
+    id<MTLFunction> fn = [lib.functionNames containsObject:entry] ? lib_entry(lib, entry) : nil;
+    id<MTLRenderPipelineState> ps = nil;
+    if (fn) {
+        pso_key base = k; base.fsfn = NULL;
+        MTLRenderPipelineDescriptor *desc = pso_desc(&base, vs, fs, nil, 0);
+        desc.vertexDescriptor = nil; desc.vertexFunction = fn;
+        // 部分顶点程序还输出点大小。沿用普通管线的未指定拓扑，明确的三角形类会被 Metal 拒绝。
+        // 光栅化图元由本笔 drawPrimitives 指定。
+        NSError *err = nil;
+        ps = [g_dev newRenderPipelineStateWithDescriptor:desc error:&err];
+        if (!ps) MLOG("【红】 wide line pipeline for %s: %s", vs->key, err.localizedDescription.UTF8String);
+    }
+    hm_put_id(&g_pso_hy, &k, ps ? (id)ps : NSNull.null);
+    return ps;
+}
+static int wide_draw(id en, NvProg *pr, int prim, const p_draw *dw, const p_draw_idx *di) {
+    int count = dw ? dw->count : di->count;
+    int strip = prim == NVN_DRAW_PRIMITIVE_LINE_STRIP;
+    if ((dw && (dw->ind || dw->tfc || dw->first < 0)) || (di && (di->ind || di->itype < 0 || di->itype > 2))) return 0;
+    if (count < 2) return 1;
+    __unsafe_unretained NvShader *vs = pr->sh[0], *fs = pr->sh[1];
+    if (!vs || !fs || S.tf_on || S.rast_discard || g_udc_lmap || g_udc_fsfn || shader_writes(vs)) return 0;
+    id<MTLRenderPipelineState> ps = wide_pipeline(vs, fs);
+    if (!ps) return 0;
+    wide_layout w = {0};
+    w.scale[0] = (float)fabs(g_ed.vp.width) * 0.5f;
+    w.scale[1] = (float)fabs(g_ed.vp.height) * 0.5f;
+    if (!(w.scale[0] > 0 && w.scale[1] > 0)) return 0;
+    w.width = S.line_width * (float)g_pass.rs; w.count = (uint32_t)count; w.strip = strip;
+    if (di) {
+        w.bytes = 1u << di->itype;
+        uint64_t len = (uint64_t)w.bytes * w.count, off, available;
+        void *buf;
+        if (!gpu_addr_avail(di->ibuf, len, &buf, &off, &w.indices, &available) || available < len) return 0;
+        w.base = di->base_vertex;
+        w.restart = S.restart.on;
+        w.cut = (uint32_t)rst_val(w.bytes);
+    } else w.first = (uint32_t)dw->first;
+    pull_layout_span(&w.layout, vs, w.limit);
+    __unsafe_unretained id<MTLBuffer> ab;
+    size_t offset = arena_alloc_u(sizeof w, &ab);
+    memcpy((uint8_t *)ab.contents + offset, &w, sizeof w);
+    enc_r_vbuf(en, PULL_SLOT, ab.gpuAddress + offset);
+    enc_r_pso(en, ps); g_enc_pso = ps;
+    // 面剔除和线框填充都不能套在展开的矩形上。下一笔由 draw_pass_state 恢复原设定。
+    if (g_ed.cull != MTLCullModeNone) { enc_r_cull(en, MTLCullModeNone); g_ed.ok &= ~ED_CULL; }
+    if (g_ed.fill != MTLTriangleFillModeFill) { enc_r_fill(en, MTLTriangleFillModeFill); g_ed.ok &= ~ED_FILL; }
+    NSUInteger segments = strip ? w.count - 1 : w.count / 2;
+    int instances = dw ? dw->instances : di->instances;
+    NSUInteger vertices = strip ? (NSUInteger)w.count * 2 : segments * 6;
+    enc_r_draw_instanced(en, strip ? MTLPrimitiveTypeTriangleStrip : MTLPrimitiveTypeTriangle, 0, vertices, instances > 0 ? instances : 1,
+                         dw ? dw->base_instance : di->base_instance);
+    PD("W %llu prim=%d segments=%lu width=%g vertices=%lu", g_stat_pass, prim, (unsigned long)segments, w.width, (unsigned long)vertices);
+    return 1;
+}
+
 static void draw(const p_draw *dw, const p_draw_idx *di) {
     memset(g_ind_drv0, 0, sizeof g_ind_drv0); g_ind_binst_ent = NULL;
     // 多边形（9）与四边形条带（8）：Metal 没有这两种图元，按顶点顺序换成等价的三角扇（6）/ 三角条带（5）再画（同 OpenGL 的定义：凸多边形 = 以首顶点为轴的扇，
@@ -22643,6 +22784,10 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
     if (dw && dw->tfc) { if (g_tfd_args) enc_r_draw_indirect(en, mp, g_tfd_args); return; }   // DrawTransformFeedback: the arguments tfd_args made (nvn_geometry.inc)
     // A draw with 0 primitives (the game does send count=0) draws no pixels, so skip encoding; Metal requires the count to be non-zero, otherwise the validation layer aborts on the spot (measured on the camp / wilderness / combat pages)
     if (g_ind_binst_ent) { g_ind_binst_ent->used = 1; g_ind_binst_ent = NULL; }
+    if ((prim == NVN_DRAW_PRIMITIVE_LINES || prim == NVN_DRAW_PRIMITIVE_LINE_STRIP) && S.line_width > 1.0f && !mdx && !fc) {
+        if (wide_draw(en, pr, prim, dw, di)) return;
+        static int once; if (!once++) MLOG("wide line: no compatible vertex entry for this draw, keeping native one-pixel lines");
+    }
     draw_emit(en, mp, prim, dw, di, mdx);
 }
 // The draw itself, once the pass, pipeline and bindings are in place: picks the Metal draw call for the NVN draw (indirect, quads / fans, 8-bit indices, plain)
