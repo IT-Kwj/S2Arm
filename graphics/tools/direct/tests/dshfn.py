@@ -44,6 +44,18 @@ def dll():
     _dll = OUT; return _dll
 
 
+def run_ir(dll_path, env):
+    """跑严格 IR 单测程序（tests/ampere_isa/*_ir.cs）：退出 0 还要见到它自己的收尾行「emitted IR: N/N; failures=0」且 N > 0。
+    12-15 门禁洞：原先只回退出码，程序在 Main 之前就退出 0（0 例）也判绿。"""
+    import re
+    p = subprocess.run([dotnet(), str(dll_path)], env=env, timeout=60, capture_output=True, text=True)
+    sys.stdout.write(p.stdout); sys.stderr.write(p.stderr)
+    if p.returncode: return p.returncode
+    if re.search(r'emitted IR: ([1-9][0-9]*)/\1; failures=0;', p.stdout): return 0
+    print('【红】退出 0 但输出里没有收尾行「emitted IR: N/N; failures=0」——用例没跑到或提前退出')
+    return 1
+
+
 def batch(cases, dsx=None):
     with tempfile.TemporaryDirectory(prefix='dshfn_') as t:
         ci, co = os.path.join(t, 'cases.json'), os.path.join(t, 'res.json')
