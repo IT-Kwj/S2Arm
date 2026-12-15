@@ -350,7 +350,12 @@ int main(int argc,char **argv) { @autoreleasepool {
     uint64_t c1=pass_table(coord,6,4); REQUIRE(c1==g_size_pass[1].gpu);
     begin(); states(); target(&out_c); draw_record(coordp,a); target(&out_d); draw_record(coordp,a); submit();
     uint64_t c2=pass_table(coord,8,5); REQUIRE(c2!=c1&&c2==g_size_pass[1].gpu);
+    // The old session reached the last frame of the recording window but
+    // hasn't submitted another draw. Its first-use marks belong to this run.
+    REQUIRE(g_ffrec.n > 0);
+    ffrec_frame(FFREC_FRAMES); REQUIRE(atomic_load(&g_ffrec_st)==2);
     REQUIRE(!nvn_be_request_stop()); REQUIRE(!nvn_be_shutdown_session());
+    REQUIRE(atomic_load(&g_ffrec_st)==1 && !g_ffrec.n);
     for(int stage=0;stage<6;stage++) REQUIRE(!g_size_cache[stage].gpu&&!g_size_pass[stage].gpu);
     REQUIRE(!fs->ab_buf&&!cs->ab_buf&&!g_wd_rs_gpu&&!g_wd_rs_data); nvn_be_begin_session();
     printf("✓ t_nvn_size_abi %s: real selected-mip alias, GPU draw-dispatch-draw, same-pass binding change, bound ABI2 arena, next-submit freshness, table per pass for no-entry shaders, retirement reset; %u checks\n",g_m3?"Metal3":"Metal4",checks);

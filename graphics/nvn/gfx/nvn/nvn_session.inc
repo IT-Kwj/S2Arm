@@ -282,6 +282,8 @@ static int nvn_be_shutdown_session_body(void) {
     g_link20_last = 0; g_link20_n = 0; g_link20_sample = g_link20_reported = 0;
     memset(g_link20_ns, 0, sizeof g_link20_ns); atomic_store(&g_link20_unavailable, 0);
     g_link_tick_ns = g_link_tick_n = g_link_dropped = g_link_held = g_link_started_tick = 0;   // 拍号与「上一帧开工拍号」一起从 0 起，否则新局每帧等满超时锁 30 帧
+    // 未写出的首用记录不跨局。旧局已写完或正在等提交线程写出时，新局也要重新采集。
+    ffrec_clear(); g_warm_mk = 0; atomic_store(&g_ffrec_st, 1);
     g_xv_npresent = 0; g_cur_frame = 0; g_present_n = 0; g_stat_pass = g_stat_draw = 0;
     g_nshotq = 0; g_td_list = nil; g_td_frames = nil;
     free(g_td_owned_path); g_td_owned_path = NULL;
