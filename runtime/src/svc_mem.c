@@ -1041,8 +1041,37 @@ static map_failure map_failure_new(uint64_t dst, uint64_t src, uint64_t size, ui
     return (map_failure){.dst=dst, .src=src, .size=size, .result=result, .pc=pc,
                          .thread=(uintptr_t)pthread_self(), .host_errno=host_errno, .guest_result=(result != 0), .reason=reason};
 }
+// MapMemory 因源状态回 0xD401 时，新版 SDK（MapAliasStack(PKv, PKv, m)）先查目标、目标空闲就逐块 QueryMemory 源区，
+//   哪块不是「状态 CodeData 4 / Normal 5 / AliasCodeData 9、属性 0、权限读写」就断言中止（D-4WB4 等 10 张卡：Break 原因 0、结果码 0，
+//   反汇编同签名 SDK 核过），游戏这一次没有重试。这条路必死，所以不跟 S2A_MAP_DIAG：每进程常开一次，照 SDK 的判法报出第一块不合格的
+//   源区账本，并指出借出方（栈映射的源 → 哪个目标；否则是传输内存 / 代码内存）。持 g_mu 拼好、放锁后再打
+static atomic_flag g_src_state_seen = ATOMIC_FLAG_INIT;
+static int src_state_note_locked(uint64_t dst, uint64_t src, uint64_t size, char *out, size_t cap) {
+    if (atomic_flag_test_and_set(&g_src_state_seen)) return 0;
+    uint64_t p = src, end = src + size; s2a_meminfo mi; memset(&mi, 0, sizeof mi); int bad = 0;
+    while (p < end) {
+        query(p, &mi);
+        int ok_state = mi.state == ST_CODEDATA || mi.state == ST_HEAP || mi.state == 9;
+        if (!ok_state || mi.attr || mi.perm != 3 || !mi.size || mi.base + mi.size <= p) { bad = 1; break; }
+        p = mi.base + mi.size;
+    }
+    char who[96] = "";
+    if (bad && mi.attr) {
+        snprintf(who, sizeof who, "借出方=传输内存或代码内存");
+        for (int i = 0; i < g_nmap; i++)
+            if (g_map[i].state == ST_STACK && g_map[i].src && g_map[i].src < p + 0x1000 && p < g_map[i].src + g_map[i].size) {
+                snprintf(who, sizeof who, "借出方=栈映射 %#llx+%#llx 的源", (unsigned long long)g_map[i].base, (unsigned long long)g_map[i].size); break; }
+    }
+    if (bad) snprintf(out, cap, "MapMemory源不合格：dst=%#llx src=%#llx size=%#llx 第一块不合格 %#llx：账本 %#llx+%#llx state=%#x attr=%#x perm=%#x %s（SDK 判法：state 4/5/9、attr 0、perm 3）",
+                      (unsigned long long)dst, (unsigned long long)src, (unsigned long long)size, (unsigned long long)p,
+                      (unsigned long long)mi.base, (unsigned long long)mi.size, mi.state, mi.attr, mi.perm, who);
+    else snprintf(out, cap, "MapMemory源不合格：dst=%#llx src=%#llx size=%#llx 按 SDK 判法逐块都合格（readable / attr_any 与 QueryMemory 不一致）",
+                  (unsigned long long)dst, (unsigned long long)src, (unsigned long long)size);
+    return 1;
+}
 #ifdef S2A_UNIT_TEST
 void s2a_mem_test_map_diag_reset(void) { atomic_flag_clear(&g_map_failure_seen); }
+void s2a_mem_test_src_state_reset(void) { atomic_flag_clear(&g_src_state_seen); }
 void s2a_mem_test_stack(uint64_t base, uint64_t size) { L.stack_base = base; L.stack_size = size; }
 #endif
 
@@ -2009,8 +2038,10 @@ static int svc_mem_impl(int num, uint64_t *regs, uint64_t orig) {
             int report = map_failure_claim();
             map_failure f = map_failure_new(dst, src, size, 0xD401, orig, 0, "source-state");
             if (report) map_failure_snapshot(&f, "failure");
+            char note[320]; int noted = src_state_note_locked(dst, src, size, note, sizeof note);
             GMU_UNLOCK();
             if (report) map_failure_log(&f);
+            if (noted) LOG("【红】%s", note);
             regs[0] = 0xD401; return 1;
         }
         uint64_t page = memory_protection_page();
