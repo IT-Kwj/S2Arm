@@ -38,6 +38,9 @@ uint64_t rp_buf_epoch(void);       // 同一段地址解析出的结果可能变
 uint64_t rp_buf_alias_seq(void);   // 虚拟池别名发布序号，奇数表示发布中（rp_buf.c）
 int rp_buf_reuse_ok(void);
 int rp_buf_has_aliases(void);      // 当前是否存在活跃的虚拟池连续物理别名（rp_buf.c）
+// [addr, addr+len) 在虚拟池别名表里的落点：0 = 不碰任何别名段（地址就是它自己）；1 = 整段在一个别名段里，*phys = 背后物理页的地址；
+//   -1 = 跨段 / 只有一部分在别名段里（判不出）。取 g_bmu：调用方不持它（同 buf_address）
+int rp_buf_alias_span(uint64_t addr, uint64_t len, uint64_t *phys);
 int rp_buf_resolve_multi(int n, const uint64_t *addr, const uint64_t *len, nvn_gpu_buf *buf, uint64_t *off, unsigned char *ok);   // 一次抢锁解析多段
 // 回放窗口 = 一次提交的回放（nvn_be_sub_begin → nvn_be_sub_commit，开窗口的线程是回放线程）。窗口开着时别的线程销毁池（MapVirtual 改 run、MemoryPoolFinalize），
 // 镜像缓冲不当场放（回放线程手里可能已有 rp_buf_resolve 取到、后端还没 cmd_ref 的句柄），推迟到窗口收尾；窗口外或同线程销毁照旧当场放。

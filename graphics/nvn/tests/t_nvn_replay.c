@@ -13916,7 +13916,18 @@ static void t_frame_draws_merge(void) {
 //   ⑧ 同 ⑦、开关关 → 屏障前先落地 A：屏障到达时已开 1 个、2 个通道。
 //   ⑨ 派发先写第 1 页（GPU 写未落地），再挂起 A，OP_CLEAR_BUF 填第 1 页 → 走 GPU 顺序填充、区间与 A 不相交 → 放过：填充时已开 0 个、1 个通道；
 //   ⑩ 同 ⑨ 但派发写、填充都在 A 所在的第 3 页 → 填充前先落地 A：填充时已开 1 个、2 个通道。
+//   ⑪–⑭ 同 ⑨ 但 A 在虚拟池里（虚拟第 0 页映射到 g_pmem 第 3 页）：⑪ 填充第 1 页 → 放过；⑫ 填充第 3 页（A 背后的物理页）→ 落地；
+//   ⑬ 页表段太多（判不出）→ 落地；⑭ 池没登记成虚拟池（判不出）→ 落地。
+//   ⑮–⑰ 同 ① 但派发的存储缓冲地址在虚拟池缓冲别名里：⑮ 别名背后是 A 的物理页 → 落地；⑯ 缓冲跨出别名段（判不出）→ 落地；⑰ 别名背后是别的页 → 放过。
 static pool_t g_pk_pool;
+// 虚拟池替身（⑪–⑭）：g_pk_vpool 登记为虚拟池，[g_pk_vmem, +PG) 映射到 g_pmem 第 g_pk_vpage 页；g_pk_vruns_fail = 段太多（返回 -1）
+static pool_t g_pk_vpool; static uint8_t g_pk_vmem[2 * PG]; static int g_pk_vpage = 3, g_pk_vruns_fail, g_pk_vreg = 1;
+int nvn_sparse_pool(const void *pool) { return g_pk_vreg && pool == &g_pk_vpool; }
+int nvn_sparse_runs(const void *pool, uint64_t a, uint64_t n, uint64_t (*out)[2], int max) {
+    if (pool != &g_pk_vpool || g_pk_vruns_fail || max < 1) return -1;
+    if (a + n <= (uint64_t)(uintptr_t)g_pk_vmem || a >= (uint64_t)(uintptr_t)g_pk_vmem + PG) return 0;
+    out[0][0] = (uint64_t)(uintptr_t)(g_pmem + (size_t)g_pk_vpage * PG); out[0][1] = PG; return 1;
+}
 static void pk_setup(void) {
     ubop_fresh(); rp_draw_reset(); g_flag_clear_park = 1; g_flag_rt_cont = 1; g_resolve_rc = g_cresolve_rc = 0; g_gdraws = 0; g_disp_npd = g_cr_npd = -1;
     memset(&g_pk_pool, 0, sizeof g_pk_pool); g_pk_pool.mem = g_pmem; g_pk_pool.size = sizeof g_pmem;
@@ -14019,6 +14030,52 @@ static void t_park_byres(void) {
         if (!k) CHECK(g_ngx == 1 && g_fill_npd == 0 && g_gdraws == 1 && pk_spared(p));
         else { const int byres_buffer_op_touch_lands = 1; CHECK(byres_buffer_op_touch_lands && g_ngx == 1 && g_fill_npd == 1 && g_gdraws == 1 && pk_landed(p)); }
         g_gx_rec = 0; nvn_be_pool_del(g_pmem);
+    }
+    static const char *const vn[] = {"⑪ 虚拟池目标、填充不碰它的物理页", "⑫ 虚拟池目标、填充盖住它背后的物理页", "⑬ 虚拟池目标、页表段太多", "⑭ 虚拟池没登记"};
+    for (int k = 0; k < 4; k++) {   // ⑪–⑭ 目标在虚拟池里：按页表把背后的物理页段比；判不出一律落地
+        pk_setup(); g_flag_park_byres = 1; g_gx_rec = 1; g_ngx = 0; g_fill_npd = -1;
+        memset(&g_pk_vpool, 0, sizeof g_pk_vpool); g_pk_vpool.mem = g_pk_vmem; g_pk_vpool.size = sizeof g_pk_vmem; g_pk_vpool.flags = NVN_MEMORY_POOL_FLAGS_VIRTUAL;
+        g_pk_vpage = 3; g_pk_vruns_fail = k == 2; g_pk_vreg = k != 3;
+        const uint64_t base = (uint64_t)(uintptr_t)g_pmem, at = base + (k == 0 ? 1 : 3) * PG;
+        tex_t a = mk_tex(9605 + (uint64_t)k, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0); a.pool = &g_pk_vpool; a.off = 0; a.mem = g_pk_vmem;
+        CHECK(a.L.size > 0 && a.L.size <= PG);   // 构造前提：A 只占虚拟池第 0 页（背后是 g_pmem 第 3 页）
+        g_cprog.nent[0] = 1; ubop_ent(0, NVN_RB_SBUFP, 2, NVN_GPU_ACC_RW);
+        stream s = {0};
+        put_bind(&s, OP_BIND_SSBO, 5, 2, at, 256);
+        put_dispatch1(&s);
+        pk_head(&s, &a);
+        p_clear_buf *cb = put(&s, OP_CLEAR_BUF, sizeof *cb); cb->addr = at; cb->size = 64; cb->value = 0x5a5a5a5a;
+        q_draw(&s); end(&s);
+        uint64_t p[RP_PERF_N]; pk_run(&s, p);
+        printf("park byres %s：GPU 填充 %d、填充时已开 %d 个、通道 %d 个、笔 %d、通道外落地 %llu、放过 %llu\n", vn[k], g_ngx, g_fill_npd, g_npd, g_gdraws,
+               (unsigned long long)p[RP_PERF_P_LAND_OUT], (unsigned long long)p[RP_PERF_P_LAND_SPARED]);
+        if (k == 0) { const int byres_virtual_disjoint_spares = 1; CHECK(byres_virtual_disjoint_spares && g_ngx == 1 && g_fill_npd == 0 && g_gdraws == 1 && pk_spared(p)); }
+        else if (k == 1) { const int byres_virtual_phys_touch_lands = 1; CHECK(byres_virtual_phys_touch_lands && g_ngx == 1 && g_fill_npd == 1 && g_gdraws == 1 && pk_landed(p)); }
+        else { const int byres_virtual_unknown_lands = 1; CHECK(byres_virtual_unknown_lands && g_ngx == 1 && g_fill_npd == 1 && g_gdraws == 1 && pk_landed(p)); }
+        g_gx_rec = 0; g_pk_vruns_fail = 0; g_pk_vreg = 1; nvn_be_pool_del(g_pmem); nvn_be_pool_del(g_pk_vmem);
+    }
+    static const char *const an[] = {"⑮ 派发缓冲在别名里、背后是 A 的物理页", "⑯ 派发缓冲跨出别名段", "⑰ 派发缓冲在别名里、背后不是 A"};
+    for (int k = 0; k < 3; k++) {   // ⑮–⑰ 派发的存储缓冲地址落在虚拟池缓冲别名里：按别名表换成物理地址再比；跨段判不出一律落地
+        extern int rp_buf_alias_set(uint64_t, uint64_t, uint64_t);
+        pk_setup(); g_flag_park_byres = 1;
+        const uint64_t V = (uint64_t)(uintptr_t)g_pk_vmem, base = (uint64_t)(uintptr_t)g_pmem;
+        nvn_be_pool_add(g_pk_vmem, sizeof g_pk_vmem);
+        CHECK(rp_buf_alias_set(V, PG, base + (k == 2 ? 1 : 3) * PG) == 1);   // 虚拟第 0 页 → g_pmem 第 3 页（A）/ 第 1 页
+        tex_t a = pk_tex(9610 + (uint64_t)k, 3, NVN_TEXTURE_FLAGS_IMAGE);
+        stream s = {0}; pk_head(&s, &a);
+        g_cprog.nent[0] = 1; ubop_ent(0, NVN_RB_SBUFP, 2, NVN_GPU_ACC_RW);
+        put_bind(&s, OP_BIND_SSBO, 5, 2, k == 1 ? V + PG - 128 : V + 64, 256);
+        put_dispatch1(&s); q_draw(&s); end(&s);
+        const int d0 = g_ndisp;
+        uint64_t p[RP_PERF_N]; pk_run(&s, p);
+        const int disp = g_ndisp - d0;
+        printf("park byres %s：派发 %d、派发时已开 %d 个、通道 %d 个、笔 %d、通道外落地 %llu、放过 %llu\n", an[k], disp, g_disp_npd, g_npd, g_gdraws,
+               (unsigned long long)p[RP_PERF_P_LAND_OUT], (unsigned long long)p[RP_PERF_P_LAND_SPARED]);
+        if (k == 0) { const int byres_alias_phys_touch_lands = 1; CHECK(byres_alias_phys_touch_lands && disp == 1 && g_disp_npd == 1 && pk_landed(p)); }
+        else if (k == 1) { const int byres_alias_partial_lands = 1; CHECK(byres_alias_partial_lands && disp == 1 && g_disp_npd == 1 && pk_landed(p)); }
+        else CHECK(disp == 1 && g_disp_npd == 0 && pk_spared(p));
+        CHECK(rp_buf_alias_set(V, PG, 0) == 1);
+        nvn_be_pool_del(g_pmem); nvn_be_pool_del(g_pk_vmem);
     }
     g_flag_park_byres = 1; memset(&g_cprog, 0, sizeof g_cprog); pass_fresh();
 }

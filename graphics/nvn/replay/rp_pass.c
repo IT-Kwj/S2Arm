@@ -1673,11 +1673,38 @@ void rp_pass_flush_copy(nvn_gpu_cmd c) { pass_flush(c, 0); }
 //   · reads：后端贴图 / 整池快照，比法同绘制前的 rp_pass_land_reads（rp_tex_is_read）。
 //   ntex < 0 = 调用方列不全身份 → 全部落地（同 rp_pass_flush）。三样都空 = 操作不碰任何贴图存储（屏障一类），只收通道。
 // 已折进通道的贴图清除表（rp_tex_clear_active）照旧在这里整表落地，不改。
-static int park_mem_span(const tex_t *t, uint64_t *lo, uint64_t *hi) {
-    if (!t || !t->mem || !t->pool || !t->L.size) return 0;
-    if ((t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) || (t->d.flags & NVN_TEXTURE_FLAGS_SPARSE)) return 0;   // 虚拟池 / 稀疏：地址不代表物理页
-    *lo = (uint64_t)(uintptr_t)t->mem; *hi = *lo + t->L.size;
-    return 1;
+// 弱链接[replay]：nvn_sparse_pool
+// 弱链接[replay]：nvn_sparse_runs
+int nvn_sparse_pool(const void *pool) __attribute__((weak));
+int nvn_sparse_runs(const void *pool, uint64_t a, uint64_t n, uint64_t (*out)[2], int max) __attribute__((weak));
+#define PARK_RUNS_MAX 64
+// [lo, hi) 碰不碰目标：目标自己的地址区间，或（虚拟池目标）背后的物理页段
+static int park_hit(uint64_t lo, uint64_t hi, uint64_t tlo, uint64_t thi, const uint64_t (*runs)[2], int nrun) {
+    if (lo < thi && tlo < hi) return 1;
+    for (int r = 0; r < nrun; r++) if (lo < runs[r][0] + runs[r][1] && runs[r][0] < hi) return 1;
+    return 0;
+}
+// 挂起清除的目标碰不碰这些区间（spans 两两一对 [lo, hi)，游戏内存的宿主地址）：1 = 碰到或判不出（要落地），0 = 确定不碰（放过）。
+//   目标在虚拟池 / 稀疏贴图里时内容在映射过来的物理页上：按页表取背后的物理页段一起比
+//   （nvn_sparse_runs，与上传时读内容同一张页表）；页表接口不在 / 不是登记的虚拟池 / 段多于 PARK_RUNS_MAX → 判不出。
+//   区间可能落在虚拟池的缓冲别名里：按别名表换成背后物理页的地址也比一遍（rp_buf_alias_span）；跨段 → 判不出。
+static int park_span_touch(const tex_t *t, const uint64_t *spans, int nspan) {
+    if (!t || !t->mem || !t->pool || !t->L.size) return 1;
+    const uint64_t tlo = (uint64_t)(uintptr_t)t->mem, thi = tlo + t->L.size;
+    uint64_t runs[PARK_RUNS_MAX][2]; int nrun = 0;
+    if ((t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) || (t->d.flags & NVN_TEXTURE_FLAGS_SPARSE)) {
+        if (!nvn_sparse_pool || !nvn_sparse_runs || !nvn_sparse_pool(t->pool)) return 1;
+        if ((nrun = nvn_sparse_runs(t->pool, tlo, t->L.size, runs, PARK_RUNS_MAX)) < 0) return 1;
+    }
+    for (int i = 0; i < nspan; i++) {
+        const uint64_t lo = spans[2 * i], hi = spans[2 * i + 1];
+        if (park_hit(lo, hi, tlo, thi, runs, nrun)) return 1;
+        uint64_t phys;
+        const int k = rp_buf_alias_span(lo, hi - lo, &phys);
+        if (k < 0) return 1;
+        if (k > 0 && park_hit(phys, phys + (hi - lo), tlo, thi, runs, nrun)) return 1;
+    }
+    return 0;
 }
 void rp_pass_flush_for(nvn_gpu_cmd c, const tex_t *const *texs, int ntex, const uint64_t *spans, int nspan, const rp_pass_read *reads, int nread) {
     if (g_fl_byres < 0) rp_pass_flags_refresh();
@@ -1693,11 +1720,7 @@ void rp_pass_flush_for(nvn_gpu_cmd c, const tex_t *const *texs, int ntex, const 
         const tex_t *target = park_texture(e);
         int touch = !target;
         for (int i = 0; i < ntex && !touch; i++) touch = !texs[i] || tex_clear_overlap(target, texs[i]);
-        if (!touch && nspan > 0) {
-            uint64_t lo, hi;
-            if (!park_mem_span(target, &lo, &hi)) touch = 1;
-            else for (int i = 0; i < nspan && !touch; i++) touch = spans[2 * i] < hi && lo < spans[2 * i + 1];
-        }
+        if (!touch && nspan > 0) touch = park_span_touch(target, spans, nspan);
         if (!touch && nread > 0) touch = rp_tex_is_read(target, reads, nread);
         if (touch) groups |= group;
     }
