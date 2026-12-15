@@ -486,7 +486,7 @@ void nvk_gfx_warm_finished(struct nvk_gfx_warm_plan *p) {
     p->complete = measured && after.epoch == p->before.epoch && p->generation && attempted == p->count &&
         atomic_load(&p->results[CANON_COMPILED]) && !atomic_load(&p->results[CANON_FAILED]) &&
         !atomic_load(&p->nan_failed) && !atomic_load(&p->recipe_failed) &&
-        !atomic_load(&p->results[CANON_STOPPED]) && after.live_bytes <= NVK_DRIVER_CACHE_MAX;
+        !atomic_load(&p->results[CANON_STOPPED]) && after.live_bytes <= NVK_DRIVER_CACHE_LIMIT();
     if (p->late.status == LATE_INVALID) p->complete = 0;
     if (p->late.status == LATE_VALID) {
         struct canon_late *l = &p->late;

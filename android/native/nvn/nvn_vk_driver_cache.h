@@ -11,6 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <unistd.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -18,7 +19,28 @@ extern "C" {
 
 #define NVK_DRIVER_CACHE_MAGIC 0x53324150u   // "S2AP" little-endian
 #define NVK_DRIVER_CACHE_VERSION 1u
-#define NVK_DRIVER_CACHE_MAX (64u << 20)     // 64 MiB：超过就不落盘/不加载
+#define NVK_DRIVER_CACHE_MAX (512u << 20)    // 文件层硬上限 512 MiB：超过就不落盘/不加载。本机实际用的上限见 NVK_DRIVER_CACHE_LIMIT()
+#define NVK_DRIVER_CACHE_FLOOR (64u << 20)   // 本机上限的下限（原先全机型统一 64 MiB）
+
+// 本机驱动管线缓存上限：物理内存的 1/32，夹在 64 MiB～512 MiB；开关 nvk_plc_max_mib（>0，单位 MiB）指定时用它（同样不超硬上限）。
+// 原先全机型 64 MiB：Adreno 750 上一款大型游戏预热完要 283 MB，只能存部分快照，预热完成标记（要求缓存 ≤ 上限）永远不成立，
+//   每次进游戏都整轮重新预热约 20 分钟（#3213）。按内存放开：16 GB 机 512 MiB，8 GB 256 MiB，6 GB 192 MiB，4 GB 及以下 64 MiB。
+//   用宏是因为本头文件也被不链平台层的测试包含：只在用到的地方展开对 nvn_plat_flag 的调用。
+static inline size_t nvk_driver_cache_limit_of(int flag_mib) {
+    if (flag_mib > 0) {
+        const size_t want = (size_t)flag_mib << 20;
+        return want < NVK_DRIVER_CACHE_MAX ? want : NVK_DRIVER_CACHE_MAX;
+    }
+#if defined(_SC_PHYS_PAGES)   // 安卓（bionic）总有；严格 -std=c11 的宿主测试编译看不见它，按下限走（这些测试都用开关钉上限）
+    const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+    if (pages <= 0 || page <= 0) return NVK_DRIVER_CACHE_FLOOR;
+    const uint64_t by_ram = (uint64_t)pages * (uint64_t)page / 32u;
+    return by_ram < NVK_DRIVER_CACHE_FLOOR ? NVK_DRIVER_CACHE_FLOOR : by_ram > NVK_DRIVER_CACHE_MAX ? NVK_DRIVER_CACHE_MAX : (size_t)by_ram;
+#else
+    return NVK_DRIVER_CACHE_FLOOR;
+#endif
+}
+#define NVK_DRIVER_CACHE_LIMIT() nvk_driver_cache_limit_of(nvn_plat_flag("nvk_plc_max_mib", 0))
 #define NVK_DRIVER_CACHE_NAME 64
 
 #define NVK_PIPELINE_CACHE_HEADER_BYTES 32u

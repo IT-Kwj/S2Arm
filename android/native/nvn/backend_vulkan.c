@@ -3940,7 +3940,7 @@ static int plc_capture_locked(struct plcw_job *job, int midrun) {
     // 已存的是部分快照：驱动报的完整大小没变 = 没有新数据，同样跳过。不跳的话，超过上限的缓存在热局（管线多数命中缓存、
     //   大小不涨）里每次局中触发都要在建管线的线程上拷满上限字节、再在后台整份算摘要，才发现和盘上一样
     if (midrun && g_plc_partial_saved && g_plc_required_saved && size == g_plc_required_saved && !g_plcw_failed) return 0;
-    size_t cap = NVK_DRIVER_CACHE_MAX;
+    size_t cap = NVK_DRIVER_CACHE_LIMIT();   // 本机上限（按内存，见 nvn_vk_driver_cache.h）
     if (size < cap) {
         const size_t with_headroom = size + size / 4 + 4096;
         if (with_headroom < cap) cap = with_headroom;
@@ -3968,7 +3968,9 @@ static int plc_capture_locked(struct plcw_job *job, int midrun) {
         }
         uint32_t header_size = 0;
         if (got >= sizeof header_size) memcpy(&header_size, buf, sizeof header_size);
-        if (header_size < sizeof(VkPipelineCacheHeaderVersionOne) || got <= header_size || got < g_plc_size_saved) {
+        // 驱动在同一上限下挑的子集按条目取整，前后两次差几百字节是常态（#3213 Adreno：67108569 对已存的 67108843），
+        //   原先「比已存的短就不要」让局中与退出时的快照一律被拒、永远停在第一份；只拒明显变小（少 1/16 以上）的
+        if (header_size < sizeof(VkPipelineCacheHeaderVersionOne) || got <= header_size || got + got / 16 < g_plc_size_saved) {
             plc_logf(NVN_PLAT_LOG_WARN, "管线缓存：部分数据过短，保留旧快照 partial=1 required_bytes=%zu actual_bytes=%zu retained_bytes=%zu",
                      size, got, g_plc_size_saved);
             free(buf);
