@@ -18775,20 +18775,39 @@ static int rt_range_same(const p_set_rt *a, const p_set_rt *b) {
         depth.textureType == MTLTextureType2D && color.sampleCount == 1 && depth.sampleCount == 1 &&
         g_pass.reg_gen == g_reg_gen && g_pass.ser_gen == g_ser_gen && g_pass.range_dirty == nvn_dirty_now();
 }
+static inline int binding_samples_rt(__unsafe_unretained NvShader *sh, int i, const uint64_t *rs, int nr) {
+    const nvn_rbind *b = &sh->rf.b[i];
+    uint64_t h;
+    if (b->kind == NVN_RB_IMG) h = b->reg < 32 && sh->stage < 6 ? S.img[sh->stage][b->reg] : 0;
+    else if (b->kind == NVN_RB_TEX || b->kind == NVN_RB_TBUF)
+        h = sh->stage < 6 ? tex_slot_h(S.tex[sh->stage], S.img[sh->stage], b->reg) : 0;
+    else return 0;
+    int tid = (int)(h & 0xfffff);
+    rmu_lock();
+    uint64_t ser = tid < g_ntreg && g_treg[tid].ok ? g_treg[tid].t.serial : 0;
+    rmu_unlock();
+    if (ser) for (int j = 0; j < nr; j++) if (ser == rs[j]) return 1;
+    return 0;
+}
 static int draw_samples_rt(NvProg *pr, int open) {   // Sampled attachments keep the original conservative ser-level guard, not split by level/layer
     uint64_t rs[9]; int nr = 0;
     for (int k = 0; k < R.rt.n && k < 8; k++) if (R.rt.color[k] && (!open || g_fb_dirty[k])) rs[nr++] = R.rt.color[k]->serial;   // open: in the open pass a color slot nothing wrote holds what memory holds (② of the same-pass sampling)
     if (R.rt.depth) rs[nr++] = R.rt.depth->serial;
     if (!pr) return 1;
     if (!nr) return 0;
-    for (int st = 0; st < 5; st++) { __unsafe_unretained NvShader *sh = pr->sh[st]; if (!sh) continue;
+    for (int st = 0; st < 5; st++) { __unsafe_unretained NvShader *sh = pr->sh[st]; if (!sh || sh->rf.nb <= 0) continue;
         if (!sh->fb_tex) shader_bind_index(sh);
-        bind_walk w = {sh->rt_slots, 64};
-        for (int i; (i = bind_next(&w)) < sh->rf.nb;) { const nvn_rbind *b = &sh->rf.b[i]; uint64_t h;
-            if (b->kind == NVN_RB_IMG) h = b->reg < 32 && sh->stage < 6 ? S.img[sh->stage][b->reg] : 0; else if (b->kind == NVN_RB_TEX || b->kind == NVN_RB_TBUF) h = sh->stage < 6 ? tex_slot_h(S.tex[sh->stage], S.img[sh->stage], b->reg) : 0; else continue;
-            int tid = (int)(h & 0xfffff);
-            rmu_lock(); uint64_t ser = tid < g_ntreg && g_treg[tid].ok ? g_treg[tid].t.serial : 0; rmu_unlock();
-            for (int j = 0; j < nr; j++) if (ser && ser == rs[j]) return 1; } }
+        uint64_t bits = sh->rt_slots;
+        if (!bits && sh->rf.nb <= 64) continue;
+        // 前缀全部参与时直接顺序查。存在空档时才按位选，剩余声明仍逐项判断。
+        int i = 0;
+        if (bits != (UINT64_MAX >> (64 - MIN(sh->rf.nb, 64)))) {
+            for (; bits; bits &= bits - 1)
+                if (binding_samples_rt(sh, __builtin_ctzll(bits), rs, nr)) return 1;
+            i = 64;
+        }
+        for (; i < sh->rf.nb; i++) if (binding_samples_rt(sh, i, rs, nr)) return 1;
+    }
     return 0;
 }
 // S2Arm 11-05 能耗线（金刚）：开遍那一笔（pr0）起，按真实回放顺序扫到本遍结束，证明哪几张颜色附件到遍结束都没有绘制写（g_noload_mask，rp_begin_ex 不读入、sd_finish 不写回）。

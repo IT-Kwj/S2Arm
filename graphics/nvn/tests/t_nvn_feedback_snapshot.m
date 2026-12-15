@@ -472,6 +472,30 @@ static void binding_selection_test(void) {
     s->fb_tex=0; shader_bind_index(s);
     CHECK(s->storage_write && s->image_write, "a writable image after the prefix disallows eliding loads");
 }
+// 使用已登记的两个纹理号。最后一项先读目标，再改到另一个纹理，分类不变但句柄要重取。
+static void attachment_walk_test(tex_t *target) {
+    p_set_rt saved = R.rt;
+    uint64_t old0 = S.tex[1][0], old1 = S.tex[1][1];
+    memset(&R.rt, 0, sizeof R.rt); R.rt.n = 1; R.rt.color[0] = target;
+    const int counts[] = {0, 1, 63, 64, 65, 96};
+    for (unsigned k = 0; k < sizeof counts / sizeof *counts; k++) {
+        int n = counts[k];
+        for (int dense = 0; dense <= 1; dense++) {
+            NvProg *pr = [NvProg new];
+            NvShader *fs = [NvShader new]; fs->stage = 1; pr->sh[1] = fs;
+            fs->rf.nb = n; fs->rf.b = calloc(n + 1, sizeof *fs->rf.b); REQUIRE(fs->rf.b);
+            for (int i = 0; i < n; i++) fs->rf.b[i].kind = dense ? NVN_RB_TEX : NVN_RB_SAMP;
+            if (n) fs->rf.b[n - 1] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = 1};
+            S.tex[1][0] = 2; S.tex[1][1] = 1;
+            int hit = draw_samples_rt(pr, 0);
+            S.tex[1][1] = 2;
+            CHECK(hit == (n > 0) && !draw_samples_rt(pr, 0), "attachment lookup: %d bindings, dense=%d", n, dense);
+        }
+    }
+    R.rt = saved;
+    S.tex[1][0] = old0; S.tex[1][1] = old1;
+}
+
 int main(int argc, char **argv) {
     int all=argc==2 && !strcmp(argv[1],"--snap-all");
     REQUIRE(argc==1 || all);
@@ -503,6 +527,7 @@ int main(int argc, char **argv) {
         tex_t a,b,first,second; make_texture(&a,pool,0); make_texture(&b,pool,65536);
         make_texture(&first,pool,131072); make_texture(&second,pool,196608);
         nvn_be_reg_tex(1,&a,NULL); nvn_be_reg_tex(2,&b,NULL);
+        attachment_walk_test(&a);
         p_draw triangle={.prim=NVN_DRAW_PRIMITIVE_TRIANGLES, .count=3, .instances=1};
 
         if (!all) {
