@@ -3529,6 +3529,7 @@ static void alias_dead_views(void);
 static void alias_wb_drain(int wait);
 static void tex_idle_reclaim(void);
 static void bcal_sweep_overwritten(void);
+unsigned nvn_cmd_indirect_recorded(void);   // hle_nvn.c：本局录过的间接绘制种类（位）
 int nvn_cmd_call_target(uint64_t h);   // hle_nvn.c：回放 CALL 核目标（#768338 安全阀）
 int nvn_cmd_call_resolve(uint64_t h, uint64_t *to);
 int nvn_cmd_call_resolve_rec(const void *a, uint32_t size, uint64_t *to);   // hle_nvn.c：按整条 CALL 记录解析（带设备地址时按设备地址，#1783）   // hle_nvn.c：按设备地址解析 CALL 目标（#768338 根修）
@@ -20644,9 +20645,15 @@ static const char k_ixc_msl[] =
 "  if (i >= m) return;\n"
 "  uint t = i / 3, c = i % 3, p = j.prim == 7 ? t / 2 * 4 + (c ? c + (t & 1) : 0) : j.prim == 6 ? (c ? t + c : 0) : i, x = j.rec[2] + p;\n"   // quads (q, q+1+h, q+2+h), fans (0, t+1, t+2), as the CPU expansion in draw
 "  j.out[i] = (ulong)x * j.isz + j.isz > j.ilen ? 0u : j.isz == 1 ? uint(j.ib[x]) : j.isz == 2 ? uint(((device const ushort *)j.ib)[x]) : ((device const uint *)j.ib)[x]; }\n";
+// 录制线程可以在两次提交之间首见另一种间接绘制，不能缓存否定结果。原始列表未走录制时由实际绘制补记。
+static unsigned g_indirect_seen;
+static inline int indirect_seen(unsigned kind) {
+    if (!(g_indirect_seen & kind)) g_indirect_seen |= nvn_cmd_indirect_recorded();
+    return (g_indirect_seen & kind) != 0;
+}
 static int ixc_wanted(const p_draw *dw, const p_draw_idx *di) {
-    if (dw) return dw->ind && (dw->prim == 6 || dw->prim == 7 || dw->prim == DM_PRIM_MESH_TASKS);   // and NVN2 DrawMeshTasksIndirect (nvn_geometry.inc mesh_tasks_draw)
-    return di->ind && (di->prim == 6 || di->prim == 7 || di->itype == 0);
+    if (dw) return dw->ind && nvn_indirect_kind(dw->prim, -1) == NVN_INDIRECT_CONVERT;   // and NVN2 DrawMeshTasksIndirect (nvn_geometry.inc mesh_tasks_draw)
+    return di->ind && nvn_indirect_kind(di->prim, di->itype) == NVN_INDIRECT_CONVERT;
 }
 static const ixc_ent *ixc_find(const p_draw *dw, const p_draw_idx *di) {
     if (g_ixc_epoch != g_wr_epoch || g_ixc_sub != g_arena_gen) return NULL;
@@ -20671,6 +20678,7 @@ static void ixc_build(void) {
 static void ixc_prewarm(void) { if (!nvn2_on() || g_ixc_pre) return; g_ixc_pre = dispatch_group_create(); dispatch_group_async(g_ixc_pre, s2a_qos_global(S2A_QOS_SHADER_PREFETCH), ^{ @autoreleasepool { ixc_build(); } }); }
 static int ixc_ready(void) { if (g_ixc_pre) dispatch_group_wait(g_ixc_pre, DISPATCH_TIME_FOREVER); else ixc_build(); return g_ixc_ps[0] && g_ixc_ps[1]; }   // once: ixc_run keeps the table
 static void ixc_run(const p_draw *dw, const p_draw_idx *di) {
+    g_indirect_seen |= NVN_INDIRECT_CONVERT;
     static id at; static int failed;
     if (failed) return;
     if (!at) { NSError *e = nil;
@@ -20751,6 +20759,7 @@ static void ixc_run(const p_draw *dw, const p_draw_idx *di) {
 // Before a render pass opens (rp_begin_ex_), look ahead within the same target set for the first uncovered indirect draw needing ixc_run so it batch-converts up front and
 //   avoids splitting the render pass mid-way. Same OP_UPDATE_UB overlap guard as ixc_run.
 static void ixc_prefetch(void) {
+    if (!indirect_seen(NVN_INDIRECT_CONVERT)) return;
     if (!g_exec_next || g_ret_n > 8 || g_hoist_n || g_defer_nact || g_fz.active) return;
     fz_cursor cur = fz_cursor_from_exec();
     const uint8_t *q; op_hdr h; const void *a;
@@ -21012,6 +21021,7 @@ static void mdx_emit_q(mdx_qent *q, int nq, int prepass) {
                                           (unsigned long long)g_mdx_runs, (unsigned long long)g_mdx_draws, (unsigned long long)g_mdx_fast, (unsigned long long)g_mdx_splits, (unsigned long long)g_mdi_waits);
 }
 static void mdx_run(const p_draw *dw, const p_draw_idx *di) {
+    g_indirect_seen |= NVN_INDIRECT_MASK;   // 直接回放的命令表可能没经过录制入口，首笔仍在此处做原有的遮罩与限幅
     id<MTLComputePipelineState> ps; id at;
     if (!mdx_pipe(&ps, &at)) return;
     if (g_mdx_ep != g_mdx_epoch || g_mdx_sub != g_arena_gen || g_mdx_n > MDX_SLOTS / 4) { g_mdx_tag++; g_mdx_n = 0; g_mdx_ep = g_mdx_epoch; g_mdx_sub = g_arena_gen; }
@@ -21043,6 +21053,8 @@ static void mdx_run(const p_draw *dw, const p_draw_idx *di) {
 // 返回非零表示在下一次换程序之前就有一笔需要遮罩的间接绘制，可按当前程序一起提前复制 baseInstance。
 static int mdx_prepass(void) {
     g_mdx_pre_n = 0; g_mdx_pre_rem = 0;
+    // 没录过也没执行过间接绘制：不开计算管线，不沿 CALL 把后续命令扫到下一遍。首次用到后恢复原前瞻。
+    if (!indirect_seen(NVN_INDIRECT_MASK)) return 0;
     if (g_enc || g_defer_replaying || !g_exec_next || g_ret_n > 8) return 0;
     id<MTLComputePipelineState> ps; id at;
     if (!mdx_pipe(&ps, &at)) return 0;

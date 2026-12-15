@@ -198,6 +198,7 @@ static int nvn_be_shutdown_session_body(void) {
     memset(g_ubc, 0, sizeof g_ubc); // counters stay monotonic for the idle host worker
     memset(g_gw, 0, sizeof g_gw); g_gw_all = 0;
     g_ixc_n = g_wide_n = g_mdx_n = g_nlc = 0; g_mdx_stop = NULL;
+    g_mdx_pre_n = g_mdx_pre_rem = g_indirect_seen = 0;
     memset(&g_mdxc, 0, sizeof g_mdxc);
     free(g_sdx); free(g_sdx_tmp); free(g_sdx_op); free(g_rtx_seq); free(g_drx_seq);
     g_sdx = g_sdx_tmp = NULL; g_sdx_op = NULL; g_rtx_seq = g_drx_seq = NULL;

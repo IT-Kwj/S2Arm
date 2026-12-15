@@ -2832,13 +2832,25 @@ static void *rec(NVNcommandBuffer *c, uint32_t op, size_t payload) {
 //   （上游参考实现同样处理：Ryujinx.Graphics.Vulkan EnumConversion Polygon → TriangleFan）；扇形之后各条路径（展开、间接转换）照旧。
 //   #635：0100F43008C44000 Mac 局 16 笔「primitive type 9 not implemented」整笔丢掉（曾被当成曲面细分，日志里 hull / domain 都是「-」）
 static void prim_quad_strip(int32_t *prim, int32_t *count) { if (*prim == 8) { *prim = 5; if (*count > 0) *count &= ~1; } else if (*prim == 9) *prim = 6; }
-static void rec_draw(NVNcommandBuffer *c, p_draw d) { prim_quad_strip(&d.prim, &d.count); size_t n = d.ind || d.mdi_cnt || d.tfc ? sizeof d : offsetof(p_draw, ind); memcpy(rec(c, OP_DRAW, n), &d, n); }
+// 在录制时就给回放提示，首个混合命令表也能在开遍前预备间接参数。它只决定是否做前瞻，实际绘制仍逐笔解析。
+static _Atomic unsigned g_recorded_indirect;
+unsigned nvn_cmd_indirect_recorded(void) { return atomic_load_explicit(&g_recorded_indirect, memory_order_relaxed); }
+static inline void note_indirect(unsigned kind) {
+    if (!(nvn_cmd_indirect_recorded() & kind)) atomic_fetch_or_explicit(&g_recorded_indirect, kind, memory_order_relaxed);
+}
+static void rec_draw(NVNcommandBuffer *c, p_draw d) {
+    prim_quad_strip(&d.prim, &d.count);
+    if (d.ind || d.mdi_cnt) note_indirect(d.ind ? nvn_indirect_kind(d.prim, -1) : NVN_INDIRECT_MASK);
+    size_t n = d.ind || d.mdi_cnt || d.tfc ? sizeof d : offsetof(p_draw, ind);
+    memcpy(rec(c, OP_DRAW, n), &d, n);
+}
 static void rec_draw_idx(NVNcommandBuffer *c, p_draw_idx d) {
     prim_quad_strip(&d.prim, &d.count);
     if (!d.ind && !d.mdi_cnt && d.instances == 1 && !d.base_instance) {
         p_draw_idx_single s = {d.prim, d.itype, d.count, d.base_vertex, d.ibuf};
         memcpy(rec(c, OP_DRAW_IDX, sizeof s), &s, sizeof s);
     } else {
+        if (d.ind || d.mdi_cnt) note_indirect(d.ind ? nvn_indirect_kind(d.prim, d.itype) : NVN_INDIRECT_MASK);
         size_t n = d.ind || d.mdi_cnt ? sizeof d : offsetof(p_draw_idx, ind);
         memcpy(rec(c, OP_DRAW_IDX, n), &d, n);
     }
@@ -6385,12 +6397,12 @@ NVN(nvnCommandBufferDrawArraysInstanced, void, NVNcommandBuffer *c, NVNdrawPrimi
 int nvn_be_multi_draw_range(void);   // nvn_mtl.m 1 / 安卓 nvn_be_android.c 0
 enum { MDI_INLINE = 1024 };
 NVN(nvnCommandBufferMultiDrawElementsIndirectCount, void, NVNcommandBuffer *c, NVNdrawPrimitive pr, NVNindexType it, NVNbufferAddress ib, NVNbufferAddress ind, NVNbufferAddress cnt, int max, ptrdiff_t stride) {
-    if (max > MDI_INLINE && nvn_be_multi_draw_range()) { *REC(c, OP_MULTI_DRAW, p_multi_draw) = (p_multi_draw){GA(ind), GA(cnt), GA(ib), stride, max, pr, it, 0}; return; }
+    if (max > MDI_INLINE && nvn_be_multi_draw_range()) { note_indirect(nvn_indirect_kind(pr, it)); *REC(c, OP_MULTI_DRAW, p_multi_draw) = (p_multi_draw){GA(ind), GA(cnt), GA(ib), stride, max, pr, it, 0}; return; }
     if (max > MDI_INLINE) { ONCE_LOG("【红】 indirect-count multi-draw of up to %d draws: only the first %d are made", max, MDI_INLINE); max = MDI_INLINE; }
     for (int i = 0; i < max; i++) rec_draw_idx(c, (p_draw_idx){pr, it, 0, 0, 0, 1, GA(ib), GA(ind + (uint64_t)i * (uint64_t)stride), GA(cnt), i});
 }
 NVN(nvnCommandBufferMultiDrawArraysIndirectCount, void, NVNcommandBuffer *c, NVNdrawPrimitive pr, NVNbufferAddress ind, NVNbufferAddress cnt, int max, ptrdiff_t stride) {
-    if (max > MDI_INLINE && nvn_be_multi_draw_range()) { *REC(c, OP_MULTI_DRAW, p_multi_draw) = (p_multi_draw){GA(ind), GA(cnt), 0, stride, max, pr, -1, 0}; return; }
+    if (max > MDI_INLINE && nvn_be_multi_draw_range()) { note_indirect(nvn_indirect_kind(pr, -1)); *REC(c, OP_MULTI_DRAW, p_multi_draw) = (p_multi_draw){GA(ind), GA(cnt), 0, stride, max, pr, -1, 0}; return; }
     if (max > MDI_INLINE) { ONCE_LOG("【红】 indirect-count multi-draw of up to %d draws: only the first %d are made", max, MDI_INLINE); max = MDI_INLINE; }
     for (int i = 0; i < max; i++) rec_draw(c, (p_draw){pr, 0, 0, 1, 0, GA(ind + (uint64_t)i * (uint64_t)stride), GA(cnt), i});
 }
@@ -6778,6 +6790,7 @@ int dm_nvn_shutdown_session(void) {
     e = nvn_be_shutdown_session(); if (e) return e;
     if (g_pk) { CFDictionaryApplyFunction(g_pk, pk_free_session, NULL); CFRelease(g_pk); g_pk = NULL; }
     sh_shutdown();
+    atomic_store_explicit(&g_recorded_indirect, 0, memory_order_relaxed);
     free(g_ft); g_ft = NULL; g_nft = g_cft = 0;
     pthread_mutex_lock(&g_snap_rec_mu); nvn_hm_clear(&g_snap_rec_owner, NULL); pthread_mutex_unlock(&g_snap_rec_mu);   // 即时存档：录制归属指向上一局的游戏对象
     free(g_tpb); free(g_spb); g_tpb = g_spb = NULL;   // 池表按需增长（#1209），整表释放，下个会话从初始容量重来
