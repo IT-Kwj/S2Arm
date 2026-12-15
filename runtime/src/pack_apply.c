@@ -14,6 +14,7 @@
 #include "../include/s2a_selfcheck_page.h"   // 说明页标题「游戏资源不完整」与自检提示页同一句
 __attribute__((weak)) int s2a_ui_zh(void) { return 1; }   // 界面语言（s2a_ui_text.h）：iOS ios/app.m、Mac macos/front_mac.m 强定义；别的平台 / 只链本文件的单测按中文
 #include <dirent.h>
+#include <limits.h>
 #include <pthread.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -645,6 +646,55 @@ static void remove_tree(const char *p) {   // 删一棵树（自己建的、删�
     else unlink(p);
 }
 unsigned s2a_foreign_scan(const char *home, uint64_t *bytes, char *line, size_t n) { return s2a_foreign_scan_as(home, (unsigned)getuid(), bytes, line, n); }
+// 手机出包用过的旧运行根（pack/onphone/phone_pack.py phone_run_root：缺省 <容器>/Library/Caches/S2Arm/run；真机验收经 S2A_RUN_ROOT 给相对路径，
+//   每遍一个新的 Library/Caches/S2Arm/run_<标签>_<时刻>，跑完没人删——devicectl 删不了容器里的文件，只有 App 自己能删。12-15 iPhone 实机：14 个旧根、
+//   83.7 万个文件、30.5 GB）。启动时删 <容器>/Library/Caches/S2Arm 下名字以 run_ 开头、又不是本进程运行根（run_root_env = 本进程的 S2A_RUN_ROOT，
+//   相对的按 home 展开，可空）的目录；缺省根 run 与其他名字不动。返回删掉的目录数
+static int same_dir(const char *a, const char *b) {
+    char ra[PATH_MAX], rb[PATH_MAX];
+    if (realpath(a, ra) && realpath(b, rb)) return !strcmp(ra, rb);
+    size_t la = strlen(a), lb = strlen(b); while (la > 1 && a[la - 1] == '/') la--; while (lb > 1 && b[lb - 1] == '/') lb--;
+    return la == lb && !strncmp(a, b, la);
+}
+// 外来条目清点按装机代次沿用（12-15 iPhone 实机：容器里攒了 87 万个文件时每次启动整棵遍历十几秒，挡在导入前面）。属主不是 App 的条目只在装机 / 更新 /
+//   恢复时出现（App 自己建的都归自己）：key 由调用方给（App 包路径——每次装 / 更新换新目录——与容器元数据文件的修改时间），和缓存文件里记的一样就沿用上次
+//   的个数 / 字节 / 读数行（*reused = 1），否则整棵清点再记下。诊断包导出时照旧现扫（ios/diag.m）。缓存文件三行：key、「个数 字节」、读数行
+unsigned s2a_foreign_scan_cached(const char *home, const char *key, const char *cache, uint64_t *bytes, char *line, size_t n, int *reused) {
+    if (reused) *reused = 0;
+    FILE *f = (key && cache) ? fopen(cache, "r") : NULL;
+    if (f) {
+        char k[2400] = "", cnt[64] = "", l[1600] = ""; unsigned c = 0; unsigned long long b = 0;
+        int ok = fgets(k, sizeof k, f) && fgets(cnt, sizeof cnt, f) && sscanf(cnt, "%u %llu", &c, &b) == 2;
+        if (ok && !fgets(l, sizeof l, f)) l[0] = 0;
+        fclose(f);
+        k[strcspn(k, "\n")] = 0; l[strcspn(l, "\n")] = 0;
+        if (ok && !strcmp(k, key)) { if (bytes) *bytes = b; if (line && n) snprintf(line, n, "%s", l); if (reused) *reused = 1; return c; }
+    }
+    uint64_t b = 0; char l[1600] = ""; unsigned c = s2a_foreign_scan(home, &b, l, sizeof l);
+    if (bytes) *bytes = b; if (line && n) snprintf(line, n, "%s", l);
+    if (key && cache) { char tmp[2100]; snprintf(tmp, sizeof tmp, "%s.tmp", cache);
+        FILE *w = fopen(tmp, "w"); if (w) { int e = fprintf(w, "%s\n%u %llu\n%s\n", key, c, (unsigned long long)b, l) < 0; e |= fclose(w) != 0; if (e || rename(tmp, cache)) unlink(tmp); } }
+    return c;
+}
+int s2a_run_root_gc(const char *home, const char *run_root_env) {
+    char dir[1200], act[2400] = ""; snprintf(dir, sizeof dir, "%s/Library/Caches/S2Arm", home);
+    if (run_root_env && *run_root_env) snprintf(act, sizeof act, run_root_env[0] == '/' ? "%s%s" : "%s/%s", run_root_env[0] == '/' ? "" : home, run_root_env);
+    DIR *d = opendir(dir); if (!d) return 0;
+    char (*names)[256] = NULL; size_t cnt = 0, cap = 0; struct dirent *e;
+    while ((e = readdir(d))) {   // 先收名字再删：边读边删同一目录，读到哪些条目没有保证
+        if (strncmp(e->d_name, "run_", 4)) continue;
+        if (cnt == cap) { void *nn = realloc(names, (cap = cap ? cap * 2 : 16) * sizeof *names); if (!nn) break; names = nn; }
+        snprintf(names[cnt++], sizeof *names, "%s", e->d_name);
+    }
+    closedir(d);
+    int n = 0;
+    for (size_t i = 0; i < cnt; i++) {
+        char p[1500]; struct stat st; snprintf(p, sizeof p, "%s/%s", dir, names[i]);
+        if (lstat(p, &st) || !S_ISDIR(st.st_mode) || (act[0] && same_dir(p, act))) continue;
+        remove_tree(p); if (lstat(p, &st)) n++;
+    }
+    free(names); return n;
+}
 
 // ---- 资源包挪出 Documents（v0.3.0，11-11 真机复现：Documents 里几万个资源包文件拖住「文件」App 与系统选择器的「最近项目」，一直「正在加载」）：
 //   每款 Documents/games/<游戏号>/资源包 → Library/Application Support/S2Arm/games/<游戏号>/资源包（s2a_docs.h s2a_pack_root）。
