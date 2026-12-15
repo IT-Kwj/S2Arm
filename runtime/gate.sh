@@ -125,7 +125,13 @@ judge() {   # judge <键>：按 $OUT 里这一组的结果判，绿 G+1 / 红 R+
   #   本机连跑 120 次复现不出，查不下去）。留到本树 build/tests/gate_red/，每组只留最近 5 份，路径写进细节
   local keep="${S2A_GATE_RED_KEEP:-build/tests/gate_red}" kf=
   if mkdir -p "$keep" 2> /dev/null; then kf="$keep/$k.$(date +%m%d-%H%M%S).$$.out"; cp "$OUT/$k.out" "$kf" 2> /dev/null || kf=
-    ls -t "$keep/$k".*.out 2> /dev/null | tail -n +6 | while read -r old; do rm -f "$old"; done; fi
+    ls -t "$keep/$k".*.out 2> /dev/null | tail -n +6 | while read -r old; do rm -f "$old"; done
+    # 挂死取证的整份调用栈也留（12-15 nvn_vppack 挂死：栈只在 $OUT/<组>.ns/ 里，门禁一退就随 $OUT 删掉，细节里只有前 2 KB，
+    #   4 个进程只看到 3 个，卡在哪个子进程查不到）。与整份输出同名、后缀 .stacks.log，同样每组只留最近 5 份
+    local sf2 ks; for sf2 in "$OUT/$k.ns"/nostall_stacks.*.log; do [ -f "$sf2" ] || continue
+      ks="${kf%.out}.stacks.log"; [ -n "$kf" ] || ks="$keep/$k.$(date +%m%d-%H%M%S).$$.stacks.log"
+      cat "$sf2" >> "$ks" 2> /dev/null && d="$d"$'\n'"（整份调用栈：$(cd "$(dirname "$ks")" && pwd)/$(basename "$ks")）"; done
+    ls -t "$keep/$k".*.stacks.log 2> /dev/null | tail -n +6 | while read -r old; do rm -f "$old"; done; fi
   [ -n "$kf" ] && d="$d"$'\n'"（整份输出：$(cd "$(dirname "$kf")" && pwd)/$(basename "$kf")）"
   DET="${DET}✗ 组 ${k}：${why}"$'\n'"$d"$'\n'
 }
