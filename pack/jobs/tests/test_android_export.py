@@ -654,6 +654,19 @@ class ResumablePushTests(unittest.TestCase):
         self.chunk.start(); self.addCleanup(self.chunk.stop)
         self.channel_patch = mock.patch.object(android_export, "choose_push_channel", return_value=("SER1", "exec-in"))
         self.channel = self.channel_patch.start(); self.addCleanup(self.channel_patch.stop)
+        # 旧的分块 / 续传 / 坏块用例默认走 push_resumable（direct 返回回落）；直接流式用例自己把 direct_enabled 置真
+        self.direct_enabled = False
+        self._real_push_direct = android_export.push_direct
+        self.direct_mode = "push"
+        def direct_route(*a, **kw):
+            if not self.direct_enabled:
+                return android_export._FALLBACK
+            if self.direct_mode == "exec-in":
+                kw["method"] = "exec-in"
+            return self._real_push_direct(*a, **kw)
+        self.direct_patch = mock.patch.object(android_export, "push_direct", side_effect=direct_route)
+        self.direct_patch.start(); self.addCleanup(self.direct_patch.stop)
+        self.direct_fail = False
         self.clock = 1000.0      # 假钟：只有 sleep 让它走，等多久不用真等
         for name, fake in (("sleep", self.fake_sleep), ("monotonic", lambda: self.clock)):
             p = mock.patch.object(android_export.time, name, side_effect=fake)
@@ -687,6 +700,8 @@ class ResumablePushTests(unittest.TestCase):
             return mock.Mock(returncode=0, stdout="", stderr="")
         if verb == "push":
             if not self.sync_ok:
+                return mock.Mock(returncode=1, stdout="", stderr=self.cut_text)
+            if self.direct_fail and cmd[5].endswith(".part"):
                 return mock.Mock(returncode=1, stdout="", stderr=self.cut_text)
             data = bytearray(Path(cmd[4]).read_bytes())
             if self.direct_corrupt and cmd[5].endswith(".part") and data:
@@ -754,10 +769,26 @@ class ResumablePushTests(unittest.TestCase):
     def fake_popen(self, cmd, **kw):
         import shlex
         cmd = [str(x) for x in cmd]
-        if cmd[3] == "push":   # adb_watch 起的：输出写进给它的文件
-            r = self.fake_run(cmd)
-            kw["stdout"].write((r.stdout + r.stderr).encode())
-            return mock.Mock(returncode=r.returncode, wait=lambda timeout=None: r.returncode, poll=lambda: r.returncode)
+        if cmd[3] == "push":   # adb_watch 起的 / 直接推送：输出写进给它的文件
+            if kw.get("stdout") is not None and hasattr(kw["stdout"], "write"):
+                r = self.fake_run(cmd)
+                kw["stdout"].write((r.stdout + r.stderr).encode())
+                return mock.Mock(returncode=r.returncode, wait=lambda timeout=None: r.returncode, poll=lambda: r.returncode)
+            return mock.Mock(returncode=1, wait=lambda timeout=None: 1, poll=lambda: 1, kill=lambda: None)
+        # 直接 exec-in 流（push_direct）：stdin 就是打开的本地文件，手机端 cat >> .part 直接落盘
+        if cmd[3] == "exec-in" and hasattr(kw.get("stdin"), "read"):
+            raw = cmd[4]
+            pid = android_export.PHONE_PID
+            head, tail = f"echo $$ > {pid}; {{ cat >> ", '; echo "rc=$?" >&2; } 2>' + android_export.PHONE_LOG + f"; rm -f {pid}"
+            argv = shlex.split(raw[len(head):-len(tail)]) if raw.startswith(head) and raw.endswith(tail) else []
+            self.calls.append("direct-exec-in")
+            if len(argv) == 1 and not self.direct_fail:
+                data = bytearray(kw["stdin"].read())
+                if self.direct_corrupt and argv[0].endswith(".part") and data:
+                    data[0] ^= 0xff
+                self.fs[argv[0]] = data
+            rc = 1 if self.direct_fail or len(argv) != 1 else 0
+            return mock.Mock(returncode=rc, wait=lambda timeout=None: rc, poll=lambda: rc, kill=lambda: None)
         assert cmd[3] == "exec-in", cmd
         # 照手机 sh 认原串：重定向符必须是没加引号的 >>（'>>' 在 sh 里是文件名，cat 会去读它、什么也不写）；exec-in 不回传远端退出码
         raw = cmd[4]
@@ -861,16 +892,37 @@ class ResumablePushTests(unittest.TestCase):
     def test_auto_selected_push_method_is_used(self):
         # 自动测速选了 adb push：正常路径整文件直接推 .part + 推送后哈希校验，不再分块走 exec-in，落地后拉起 App
         self.channel.return_value = ("SER1", "push")
+        self.direct_enabled = True
         self.push()
         self.assert_landed()
         self.assertEqual(self.calls.count("exec-in"), 0)
         self.assertEqual(self.calls.count("shell:sha256sum"), 2)
         self.assertEqual(self.calls.count("push"), 2)
 
+    def test_auto_selected_exec_in_uses_direct_streaming(self):
+        # 自动测速选了 exec-in：整文件直接经 exec-in 流进 .part（不用分块 dd / 包装临时文件），结束后两端哈希校验
+        self.channel.return_value = ("SER1", "exec-in")
+        self.direct_enabled = True
+        self.direct_mode = "exec-in"
+        self.push()
+        self.assert_landed()
+        self.assertEqual(self.calls.count("direct-exec-in"), 2)
+        self.assertEqual(self.calls.count("shell:sha256sum"), 2)
+        self.assertEqual(self.calls.count("shell:dd"), 0)
+
+    def test_direct_exec_in_failure_falls_back_to_chunk_resume(self):
+        self.channel.return_value = ("SER1", "exec-in")
+        self.direct_enabled = True
+        self.direct_mode = "exec-in"
+        self.direct_fail = True
+        self.push()
+        self.assert_landed()
+
     def test_direct_push_with_existing_part_falls_back_to_resume(self):
         have = self.img.read_bytes()[:500_000]
         self.fs[self.part_name(self.img)] = bytearray(have)
         self.channel.return_value = ("SER1", "push")
+        self.direct_enabled = True
         self.push()
         self.assert_landed()
         self.assertEqual(self.sent, 3_000_000 - 500_000)   # 只有 .img 走分块续传；.s2arm 仍走直接推送
@@ -878,6 +930,7 @@ class ResumablePushTests(unittest.TestCase):
     def test_direct_push_hash_mismatch_falls_back_to_chunk_repair(self):
         self.direct_corrupt = True
         self.channel.return_value = ("SER1", "push")
+        self.direct_enabled = True
         self.push()
         self.assert_landed()
         self.assertGreater(self.sent, 0)
