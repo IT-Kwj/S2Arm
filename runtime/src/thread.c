@@ -1366,7 +1366,9 @@ void s2a_wg_frame(int fps) {
 extern void s2a_capacity_enter(int) __attribute__((weak));
 extern void s2a_capacity_leave(int) __attribute__((weak));
 #endif
+static void yb_window(int active);
 uint32_t s2a_thread_main_init(void) {
+    yb_window(1);
     if (thread_keys_init()) die("pthread_key_create");
     thr_t *t = calloc(1, sizeof *t);
     pthread_cond_init(&t->cv, NULL);
@@ -2350,16 +2352,39 @@ static int sig_obj(uint32_t h, int *bad) {   // 1 = 已触发（持 G）
 // 每圈夹 3 次服务调用、寄存器不变，原规则「夹任何系统调用就新一轮」使它从不退避，每局上亿次服务调用、烧满一核。
 // 头 2 ms 照旧 sched_yield（线程间交接多在这个范围内）；之后每次让步睡「已等时长 / 8」，夹在 10–250 µs。
 // 合 Switch 语义：游戏轮询的是内存 / 时钟 / 服务状态，睡只让它晚看到变化（≤ 250 µs），不会少看到唤醒；睡在系统调用里，虚拟核已在 svc_enter 放开，同核线程照常上核。
-// 值：1 = 缺省（250 µs 封顶、2 ms 起）；<封顶 µs>[:<起点 µs>] 自定；0 / 不设 = 关
+// S2A_YIELD_BACKOFF：不设或 1 沿用 250 µs 封顶、2 ms 起，0 关，<封顶 µs>[:<起点 µs>] 自定。
+// S2A_YIELD_START_US 仅覆盖连续让步起点。未设置、0 或无效值沿用上面的起点（短睡始终用原配置）。
 static int64_t now_mono_ns(void);
-static int64_t g_yb_cap = -1, g_yb_start = 2000000;
+static _Atomic int64_t g_yb_cap = -1;
+static int64_t g_yb_start = 2000000, g_yield_start = 2000000;
 static _Atomic uint64_t g_yb_yields, g_yb_sleeps, g_yb_sleep_ns;
-static int yb_on(void) {
-    if (g_yb_cap < 0) { const char *e = getenv("S2A_YIELD_BACKOFF"); g_yb_cap = 0;   // 10-24 缺省开（S2A_YIELD_BACKOFF=0 关）：虚拟核改按需后，让步自旋的能耗由它管
-        if (!e || !*e) e = "1";
-        if (strcmp(e, "0")) { g_yb_cap = 250000; if (strcmp(e, "1")) { g_yb_cap = atoll(e) * 1000; const char *c = strchr(e, ':'); if (c) g_yb_start = atoll(c + 1) * 1000; }
-            LOG("让步退避：开（连续让步 %lld µs 后开始睡，每次最多 %lld µs）", (long long)(g_yb_start / 1000), (long long)(g_yb_cap / 1000)); } }
-    return g_yb_cap > 0;
+
+static void yb_init(void) {
+    const char *e = getenv("S2A_YIELD_BACKOFF");
+    int64_t cap = 250000;
+    if (e && *e && strcmp(e, "1")) {
+        cap = atoll(e) * 1000;
+        const char *c = strchr(e, ':');
+        if (c) g_yb_start = atoll(c + 1) * 1000;
+    }
+    g_yield_start = g_yb_start;
+    const char *v = getenv("S2A_YIELD_START_US");
+    if (v && *v >= '0' && *v <= '9') {
+        char *end;
+        uint64_t us = strtoull(v, &end, 10);
+        if (!*end && us && us <= INT64_MAX / 1000) g_yield_start = (int64_t)us * 1000;
+    }
+    // 多条线程可能同时首次让步或短睡，两项起点都就绪后才发布上限。
+    atomic_store_explicit(&g_yb_cap, cap > 0 ? cap : 0, memory_order_release);
+    if (cap > 0) LOG("让步退避：开（连续让步 %lld µs 后开始睡，每次最多 %lld µs，短睡起点 %lld µs）",
+                     (long long)(g_yield_start / 1000), (long long)(cap / 1000), (long long)(g_yb_start / 1000));
+}
+static inline int64_t yb_limit(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    int64_t cap = atomic_load_explicit(&g_yb_cap, memory_order_acquire);
+    if (cap >= 0) return cap;
+    pthread_once(&once, yb_init);
+    return atomic_load_explicit(&g_yb_cap, memory_order_acquire);
 }
 // 有进展即返回（S2A_YIELD_FAST，缺省开；照上游 thr_yield，MIT）：新一轮（x19–x28 变了或中间真阻塞过）的让步不进内核、直接回游戏。
 //   Switch 同优先级轮转不靠这次 sched_yield：虚拟核在 svc_enter 放核、svc_exit 按 yielded 重取（core_claimed）；它只是给宿主调度器的提示。
@@ -2373,7 +2398,8 @@ static int yf_on(void) { if (g_yf < 0) { const char *e = getenv("S2A_YIELD_FAST"
 static _Atomic uint64_t g_sl_short, g_sl_hist[4], g_sl_bo, g_sl_bo_ns;
 static void sleep_hist(int64_t ns) { atomic_fetch_add_explicit(&g_sl_hist[ns < 100000 ? 0 : ns < 1000000 ? 1 : ns < 10000000 ? 2 : 3], 1, memory_order_relaxed); }
 static void yield_bo(thr_t *me, const uint64_t *regs) {
-    if (!yb_on()) { sched_yield(); return; }
+    int64_t cap = yb_limit();
+    if (cap <= 0) { sched_yield(); return; }
     uint64_t now = (uint64_t)now_mono_ns(), sig = 0xcbf29ce484222325ull;
     for (int i = 19; i <= 28; i++) sig = (sig ^ regs[i]) * 0x100000001b3ull;
     // 新一轮 = 中间真阻塞过（等事件 / 锁 / 条件），或寄存器变了且「换了调用点或距上次让步返回超过 SPIN_GAP_NS（20 µs）」——循环在干活。
@@ -2387,8 +2413,8 @@ static void yield_bo(thr_t *me, const uint64_t *regs) {
     atomic_fetch_add_explicit(&g_yb_yields, 1, memory_order_relaxed);
     uint64_t run = now - me->yrun_t0;
     if (fresh && yf_on()) { atomic_fetch_add_explicit(&g_yf_n, 1, memory_order_relaxed); me->y_ret = (uint64_t)now_mono_ns(); return; }
-    if (run < (uint64_t)g_yb_start) { sched_yield(); me->y_ret = (uint64_t)now_mono_ns(); return; }
-    uint64_t sl = run / 8; if (sl < 10000) sl = 10000; if (sl > (uint64_t)g_yb_cap) sl = (uint64_t)g_yb_cap;
+    if (run < (uint64_t)g_yield_start) { sched_yield(); me->y_ret = (uint64_t)now_mono_ns(); return; }
+    uint64_t sl = run / 8; if (sl < 10000) sl = 10000; if (sl > (uint64_t)cap) sl = (uint64_t)cap;
     struct timespec ts = {0, (long)sl}; nanosleep(&ts, NULL);
     atomic_fetch_add_explicit(&g_yb_sleeps, 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_yb_sleep_ns, sl, memory_order_relaxed);
     me->y_ret = (uint64_t)now_mono_ns();
@@ -2426,7 +2452,7 @@ static int64_t sleep_bo(thr_t *me, const uint64_t *regs, int64_t ns) {
 #else
     me->nsl++;
 #endif
-    if (!yb_on()) return ns;
+    if (yb_limit() <= 0) return ns;
     uint64_t now = (uint64_t)now_mono_ns(), seq = atomic_load_explicit(&me->nsvc_all, memory_order_relaxed);
     if (me->sl_lr != regs[30] || me->sl_seq + 1 != seq || now - me->sl_ret > SPIN_GAP_NS) me->sl_t0 = now;
     me->sl_lr = regs[30]; me->sl_seq = seq;
@@ -2514,6 +2540,64 @@ uint64_t s2a_test_tick_sleeps(void) { return atomic_load(&g_tw_sleeps); }
 void s2a_test_spin(int on) { g_spin_on = on; g_spin_poll = 2000000; }
 uint64_t s2a_test_spin_sleeps(void) { return atomic_load(&g_spin_sleeps); }
 #endif
+// 心跳只读现有累计数，不占游戏线程表的锁，不归零收局统计。每个量单独采样，
+// 若一笔睡眠跨过边界，发起次数和完成后的睡眠计数可能在相邻窗口。
+typedef struct {
+    unsigned long long yields, fast, sleeps, yield_ns;
+    unsigned long long tiny, short_calls, longer, extra_ns;
+    unsigned long long spins, spin_sleeps, spin_ns;
+} yb_counts;
+
+static yb_counts yb_read(void) {
+    return (yb_counts){
+        .yields = atomic_load_explicit(&g_yb_yields, memory_order_relaxed),
+        .fast = atomic_load_explicit(&g_yf_n, memory_order_relaxed),
+        .sleeps = atomic_load_explicit(&g_yb_sleeps, memory_order_relaxed),
+        .yield_ns = atomic_load_explicit(&g_yb_sleep_ns, memory_order_relaxed),
+        .tiny = atomic_load_explicit(&g_sl_short, memory_order_relaxed),
+        .short_calls = atomic_load_explicit(&g_sl_hist[0], memory_order_relaxed) +
+                       atomic_load_explicit(&g_sl_hist[1], memory_order_relaxed),
+        .longer = atomic_load_explicit(&g_sl_bo, memory_order_relaxed),
+        .extra_ns = atomic_load_explicit(&g_sl_bo_ns, memory_order_relaxed),
+        .spins = atomic_load_explicit(&g_spin_pass, memory_order_relaxed),
+        .spin_sleeps = atomic_load_explicit(&g_spin_sleeps, memory_order_relaxed),
+        .spin_ns = atomic_load_explicit(&g_spin_sleep_ns, memory_order_relaxed),
+    };
+}
+
+static pthread_mutex_t g_yb_mu = PTHREAD_MUTEX_INITIALIZER;
+static yb_counts g_yb_prev;
+static int64_t g_yb_epoch, g_yb_last = -1;
+
+static void yb_window(int active) {
+    pthread_mutex_lock(&g_yb_mu);
+    g_yb_epoch = g_yb_last = active ? now_mono_ns() : -1;
+    g_yb_prev = yb_read();
+    pthread_mutex_unlock(&g_yb_mu);
+}
+
+void s2a_yield_stat_heartbeat(void) {
+    // 以开局时刻分十秒窗。后台回调或重复通知不重复记账，漏过的窗口合并并报实际间隔。
+    const int64_t window = 10000000000LL;
+    pthread_mutex_lock(&g_yb_mu);
+    int64_t now = now_mono_ns();
+    if (g_yb_last < 0 || now <= g_yb_last || (now - g_yb_epoch) / window == (g_yb_last - g_yb_epoch) / window) {
+        pthread_mutex_unlock(&g_yb_mu);
+        return;
+    }
+    int64_t dt = now - g_yb_last;
+    yb_counts prev = g_yb_prev, cur = yb_read();
+    g_yb_last = now;
+    g_yb_prev = cur;
+    pthread_mutex_unlock(&g_yb_mu);
+    LOG("[退避增量] 窗口_ms=%lld 让步=%llu 直返=%llu 退避睡=%llu 让步睡_ns=%llu "
+        "短于20us=%llu 短睡=%llu 拉长=%llu 多睡_ns=%llu 过闸=%llu 闸睡=%llu 闸睡_ns=%llu",
+        (long long)(dt / 1000000), cur.yields - prev.yields, cur.fast - prev.fast,
+        cur.sleeps - prev.sleeps, cur.yield_ns - prev.yield_ns,
+        cur.tiny - prev.tiny, cur.short_calls - prev.short_calls, cur.longer - prev.longer, cur.extra_ns - prev.extra_ns,
+        cur.spins - prev.spins, cur.spin_sleeps - prev.spin_sleeps, cur.spin_ns - prev.spin_ns);
+}
+
 void s2a_yield_stat_log(const char *when) {
     if (g_spin_on >= 0 && atomic_load(&g_spin_pass))
         LOG("自旋闸 [%s]：过闸 %llu 次，睡 %llu 次、共 %.1f ms", when, (unsigned long long)atomic_load(&g_spin_pass), (unsigned long long)atomic_load(&g_spin_sleeps), atomic_load(&g_spin_sleep_ns) / 1e6);
@@ -2541,7 +2625,8 @@ void s2a_yield_stat_log(const char *when) {
     LOG("让步退避 [%s]：让步 %llu 次，其中退避睡 %llu 次、共 %.1f ms；有进展直接返回 %llu 次", when, (unsigned long long)atomic_load(&g_yb_yields), (unsigned long long)atomic_load(&g_yb_sleeps), atomic_load(&g_yb_sleep_ns) / 1e6, (unsigned long long)atomic_load(&g_yf_n));
 }
 #ifdef S2A_UNIT_TEST
-void s2a_test_yield_bo(int on) { g_yb_cap = on ? 250000 : 0; g_yb_start = 2000000; }
+void s2a_test_yield_bo(int on) { g_yield_start = g_yb_start = 2000000; g_yb_cap = on ? 250000 : 0; }
+void s2a_test_yield_window(int active) { yb_window(active); }
 void s2a_test_yield_fast(int on) { g_yf = on; }
 uint64_t s2a_test_yield_fastret(void) { return atomic_load(&g_yf_n); }
 uint64_t s2a_test_yield_sleeps(void) { return atomic_load(&g_yb_sleeps); }
@@ -4134,6 +4219,7 @@ int s2a_thread_session_reset(void) {
     memset(g_cown, 0, sizeof g_cown); memset(g_cown_t, 0, sizeof g_cown_t);
     memset(g_cw, 0, sizeof g_cw); g_ncw = 0;
     pthread_mutex_unlock(&g_cmu);
+    yb_window(0);
     atomic_store(&g_session_stop, 0);
     return 0;
 }
