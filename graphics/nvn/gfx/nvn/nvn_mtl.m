@@ -9761,6 +9761,7 @@ static void shmap_load_once(void) {
     id<MTLComputePipelineState> geo_pso; uint8_t geo_pso_bad;   // geo_pso_bad：建几何计算管线失败过，之后这支的几何绘制直接跳过、不重建（11-01 异度3 Spare-host：编译器内部错误每笔重建 13337 次）
     NSMutableDictionary<NSNumber *, id> *fn_t;   // S2Arm: per-output typed entry points main0_t built when a pipeline's attachments need them (pso_fout_variant), by need mask; NSNull = could not build
     id vp_main; uint32_t vp_mask; uint8_t vp_st, vp_pk;   // S2Arm: the padded variant <key>_vp<mask> (vp_kick) and the user(locn) it adds; vp_st SE_* as se_st, all under g_vp_mu
+    uint8_t native_lb, lb_bias_only;   // S2A_LBN 可特化为真；lb_bias_only 表示这支着色器不读表后半段的定点深度标志
     id<MTLLibrary> se_lib; NSString *se_name; uint8_t se_fc;   // 12-10：main0 声明了采样模拟开关 S2A_SE（编号 105，S2A.Dsh FsSe）—— 变体 = 它的库里按 se_name 特化 S2A_SE = true（se_packed），不再另有 _se 库
     id se_main; uint8_t se_st, se_fold;   // se_fold: the variant can read folded linear textures (its library has s2a_se_fold; se_lib_fold). S2Arm #800: the reduction variant <key>_se's main0 (se_fn) and where it stands (SE_NONE / SE_BUSY / SE_READY / SE_FAIL, atomic: se_want, se_done)
     uint8_t nts, size_abi, size_exact, rs_never;   // rs_never: legacy_1x only because it reads kinds the host never scales (never_scaled_*): internal resolution may scale its 2D reads (rs_bind_check)
@@ -10439,6 +10440,10 @@ static NSString *fnn(NvShader *o, NSString *entry) { return o->fnpfx.length && e
 //   0.7.0 的合编没把这两行提到全局），按名字认不出就不特化，片元按方程 0 / 系数 0 混合，画面成块全黑。编号是两端共用的契约，名字随合编写法变。
 //   返回 bit n = 输出 n 的 RGB 状态常量（编号 GAL_PBST_FC0 + 2n，uint）声明了；A 那个（+ 2n + 1）与它同一行生成、成对
 // 常量按编号认（不按名字：成批合编里没提到全局的常量名会带键命名空间前缀 n<键>::，按裸名找不到、设不上——0.7.0 黑块 #2253 的成因）
+enum { LBN_FC = 106 };   // S2A.Dsh NativeLod。采样器原生偏置能力按设备实测，同一着色器的所有管线共用
+static void set_native_lod(NvShader *sh, MTLFunctionConstantValues *cv) {
+    if (sh->native_lb) { bool on = true; [cv setConstantValue:&on type:MTLDataTypeBool atIndex:LBN_FC]; }
+}
 enum { SE_FC = 105 };   // main0 的采样模拟开关（bool S2A_SE）的函数常量编号 = S2A.Dsh SE_MARK（sh_fn_constants、se_spec）
 static int fc_has_index(NSDictionary<NSString *, MTLFunctionConstant *> *fc, NSUInteger idx) { for (MTLFunctionConstant *c in fc.allValues) if (c.index == idx) return 1; return 0; }
 static uint8_t pb_st_avail(NSDictionary<NSString *, MTLFunctionConstant *> *fc) {
@@ -10454,7 +10459,9 @@ static int sh_fn_constants(NvShader *o, id<MTLLibrary> lib, NSString *main, NSSt
     if (!fc.count) return 1;
     if (fc_has_index(fc, SE_FC)) { o->se_fc = 1; o->se_lib = lib; o->se_name = main; }   // 片元 / 计算：采样模拟在 main0 里由常量开关（se_packed）
     if (stage == 1 && fc[@"S2A_AT"]) { o->has_atms = 1; o->at_lib = lib; o->at_main = main; o->at_u = o->fn_u ? main_u : nil; o->fout_fc = fc[@"S2A_FU"] != nil; o->nd_fc = fc_has_index(fc, 104); }   // gap families 34 / 37 (fs_atms_fn)
-    NSError *fe = nil; id<MTLFunction> f = [lib newFunctionWithName:main constantValues:[MTLFunctionConstantValues new] error:&fe];
+    o->native_lb = !g_lb_emu && fc_has_index(fc, LBN_FC);
+    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new]; set_native_lod(o, cv);
+    NSError *fe = nil; id<MTLFunction> f = [lib newFunctionWithName:main constantValues:cv error:&fe];
     if (f) o->fn = f; else { MLOG("【红】 shader %s: specializing its function constants failed: %s", pc.UTF8String, fe.localizedDescription.UTF8String); return 0; }
     if (o->fn_u) { f = [lib newFunctionWithName:main_u constantValues:[MTLFunctionConstantValues new] error:&fe]; o->fn_u = f; }
     return 1;
@@ -10667,6 +10674,7 @@ static NvShader *shader_build(NSString *pc, int stage, int layer, int depth_zero
         for (NSUInteger b = 0; b < 4 && b < ts.count; b++) o->tf_stride[b] = (uint16_t)[ts[b] unsignedIntValue];
         if (!o->tf_fn) MLOG("【红】 shader %s: no transform feedback entry point %s in its library", pc.UTF8String, [j[@"entry_tf"] UTF8String]);
     }
+    o->lb_bias_only = [j[@"lb_bias_only"] isEqual:@YES];
     o->push = [j[@"s2a_push"] boolValue];   // S2Arm widen (see NvShader.push)
     o->fragc = [j[@"frag_coord"] boolValue];   // S2Arm widen (see NvShader.fragc)
     o->fragz = shader_fragz_from_json(j, o->fragc);   // see NvShader.fragz
@@ -13361,6 +13369,7 @@ static id<MTLFunction> fs_pb_fn(NvShader *fs, const pso_key *k, int at, int msof
     os_unfair_lock_lock(&g_atfn_lock); NvPbSpec *got = fs_pb_find(fs, &key); id<MTLFunction> f = got ? got->fn : nil; int failed = got && got->failed; os_unfair_lock_unlock(&g_atfn_lock);
     if (got) return failed ? nil : f;
     MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new]; bool on = true;
+    if (!mode) set_native_lod(fs, cv);   // 高级混合用另编的库，仍走表
     uint8_t stav = mode ? pb_st_avail(afc) : fs->pb_stav;   // 只设库里声明了的（旧库没有，照旧读 27 号槽）
     for (int i = 0; i < 8; i++) if (pb >> i & 1) {
         [cv setConstantValue:&on type:MTLDataTypeBool withName:[NSString stringWithFormat:@"s2a_pb%d_c", i]];
@@ -13506,6 +13515,7 @@ static id<MTLFunction> se_build(NvShader *sh, const uint8_t md[8], uint64_t code
 static id<MTLFunction> se_spec(NvShader *sh) {
     id<MTLLibrary> lib = sh->se_lib; NSString *nm = sh->se_name; if (!lib || !nm) return nil;
     MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new]; bool on = true; [cv setConstantValue:&on type:MTLDataTypeBool atIndex:SE_FC];
+    set_native_lod(sh, cv);
     NSError *e = nil; id<MTLFunction> f = [lib newFunctionWithName:nm constantValues:cv error:&e];
     NSUInteger al = fn_arg_len(f, sh);
     if (!f || al != sh->arg_len) { MLOG("【红】 shader %s: specializing main0's sampler emulation (S2A_SE) %s", sh->key, f ? "gave another argument buffer than main0" : e.localizedDescription.UTF8String); return nil; }
@@ -13729,6 +13739,7 @@ static id<MTLFunction> fs_atms_fn(NvShader *fs, int u, int at, int msoff, uint32
     if (msoff) { bool b = true; [cv setConstantValue:&b type:MTLDataTypeBool withName:@"S2A_MSOFF"]; }
     if (need) { uint32_t fu = need & 0xff, fsg = need >> 8; [cv setConstantValue:&fu type:MTLDataTypeUInt withName:@"S2A_FU"]; [cv setConstantValue:&fsg type:MTLDataTypeUInt withName:@"S2A_FS"]; }
     if (nd) [cv setConstantValue:&nd type:MTLDataTypeUInt atIndex:104];   // S2A_ND（Dsh.cs ND_DECL）：没有深度 / 模板附件，不写深度 / 模板（pso_nd_bits）；按编号设
+    if (!u) set_native_lod(fs, cv);
     NSError *e = nil; f = [fs->at_lib newFunctionWithName:u ? fs->at_u : fs->at_main constantValues:cv error:&e];
     if (!f) { MLOG("【红】 fragment shader %s: specializing alpha test %d / multisampling off %d / output types %#x failed: %s", fs->key, at, msoff, need, e.localizedDescription.UTF8String); return nil; }
     os_unfair_lock_lock(&g_atfn_lock); if (!fs->at_fns) fs->at_fns = [NSMutableDictionary dictionary]; fs->at_fns[key] = f; os_unfair_lock_unlock(&g_atfn_lock);
@@ -17399,6 +17410,7 @@ static int dc_samp(const nvn_rbind *b, int st) {   // the guest texture this sam
 static uint64_t lb_fill(NvShader *sh, int nvn_stage) {
     static id<MTLBuffer> zero; static uint64_t zero_gpu; static float q[NVN_REFL_MAXARG];
     if (!zero) { zero = [g_dev newBufferWithLength:sizeof q options:MTLResourceStorageModeShared]; res_add(zero); zero_gpu = zero.gpuAddress; }
+    if (sh->native_lb && sh->lb_bias_only) return zero_gpu;   // 无定点深度比较且偏置已交给采样器。旧库与模拟设备仍逐槽填表
     int top = -1, span = -1;   // q[0 .. top] written this draw (zeros between the entries that are set); span = LB_DC + the largest sampler member id: every
     //   sample_compare of the shader reads q[LB_DC + its id] (S2A.Dsh FsLb), so a table that is not the zero buffer runs at least that far (bias-only tables used to end at top)
     for (int i = 0; i < sh->rf.nb; i++) {

@@ -106,6 +106,8 @@ static NvShader *fixture(id<MTLLibrary> lib) {
     NvShader *s = [NvShader new]; s->stage = 5; strlcpy(s->key, CS_KEY, sizeof s->key);
     s->fn = [lib newFunctionWithName:@"main0"]; REQUIRE(s->fn);
     REQUIRE(sh_fn_constants(s, lib, @"main0", nil, 5, @(CS_KEY)));   // 同 shader_load：声明了函数常量的先特化；带 S2A_SE（12-10 FsSe）的记下库与入口（se_packed 特化取变体）
+    s->lb_bias_only = 1;   // 本核无比较采样。--emit-se 同新出包带原生偏置常量，独立变体那份为旧库
+    REQUIRE(s->native_lb == (s->se_fc && !g_lb_emu));
     s->ae = [s->fn newArgumentEncoderWithBufferIndex:0]; REQUIRE(s->ae); s->arg_len = s->ae.encodedLength;
     REQUIRE(s->arg_len >= 4 * 8 && !(s->arg_len % 8) && s->arg_len <= NVN_REFL_MAXARG * 8);
     NSDictionary *j = @{ @"route": @"B", @"threadgroup_size": @[@64, @1, @1], @"bindings": @[
@@ -137,6 +139,8 @@ static NvShader *fs_fixture(const char *fsmsl, prog_t *fprog) {
     NSDictionary *jv = @{ @"route": @"B", @"bindings": @[] }; char ev[512]; REQUIRE(!nvn_refl_from_json(jv, &fvs->rf, ev, sizeof ev));
     NvShader *ffs = [NvShader new]; ffs->stage = 1; strlcpy(ffs->key, FS_KEY, sizeof ffs->key); ffs->fn = [flib newFunctionWithName:@"main0"]; REQUIRE(ffs->fn);
     REQUIRE(sh_fn_constants(ffs, flib, @"main0", nil, 1, @(FS_KEY)));   // 带函数常量（t_red.py --emit-fs 经 FsAlphaMs；--emit-se 另带 S2A_SE）：同 shader_load 先特化
+    ffs->lb_bias_only = 1;   // 本核无比较采样。--emit-se 同新出包带原生偏置常量，独立变体那份为旧库
+    REQUIRE(ffs->native_lb == (ffs->se_fc && !g_lb_emu));
     ffs->ae = [ffs->fn newArgumentEncoderWithBufferIndex:0]; REQUIRE(ffs->ae); ffs->arg_len = ffs->ae.encodedLength;
     NSDictionary *jf = @{ @"route": @"B", @"bindings": @[
         @{ @"kind": @"tex", @"reg": @0, @"arg_id": @0, @"msl_name": @"cp_t_tcb_8", @"msl_type": @"texture2d<float>" },
