@@ -2860,15 +2860,19 @@ void s2a_mem_session_reset(void) {
 
 // 替页与栈搬移SVC进入安全点；普通查询与时钟不承担停全局线程的成本。
 // D-4WB4 常开审计（不看 S2A_MAP_DIAG）：栈映射漏还只有两种来路——某次 0x05 调到了但回了错误码，或某次 0x04 回 0 却没把借出记在源区上。
-//   0x04 / 0x05 每次回非 0 都打一行（地址、长度、回码、线程；每进程至多 64 行）；回 0 时核源区：0x04 后整段应已借出，0x05 后应已还清
+//   0x04 / 0x05 每次回非 0 都打一行普通信息（地址、长度、回码、线程；每进程至多 64 行）；回 0 时核源区：0x04 后整段应已借出，0x05 后应已还清
 //   （借出互斥，还回后不可能有别人借着），对不上打红。正常成功不出行
 static _Atomic int g_stack_audit_lines;
 static void stack_map_audit(int num, uint64_t dst, uint64_t src, uint64_t size, uint64_t rc) {
     const char *name = num == 0x04 ? "MapMemory" : "UnmapMemory";
     if (rc) {
+        // 普通信息行，不打红、不进分诊签名：目标已占是 SDK 选栈撞位、换位重试的预期路径，正常局也有；
+        //   源区不合格另有「MapMemory源不合格」红行（svc_mem_impl 里），回 0 账不对在下面打红
+        int busy = 0;
+        if (num == 0x04 && rc == 0xD401) { GMU_LOCK(); busy = map_find(dst, size) != 0; GMU_UNLOCK(); }
         if (atomic_fetch_add(&g_stack_audit_lines, 1) < 64)
-            LOG("【红】%s 回 %#llx：dst=%#llx src=%#llx size=%#llx 线程 %#llx", name, (unsigned long long)rc, (unsigned long long)dst,
-                (unsigned long long)src, (unsigned long long)size, (unsigned long long)(uintptr_t)pthread_self());
+            LOG("%s 回 %#llx：dst=%#llx src=%#llx size=%#llx 线程 %#llx%s", name, (unsigned long long)rc, (unsigned long long)dst,
+                (unsigned long long)src, (unsigned long long)size, (unsigned long long)(uintptr_t)pthread_self(), busy ? "（目标已占，SDK 换位重试）" : "");
         return;
     }
     if (!src || !size || src + size <= src) return;
