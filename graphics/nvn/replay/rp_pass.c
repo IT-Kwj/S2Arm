@@ -553,9 +553,10 @@ static inline void pkg_set_used(int g, uint8_t v) {
 // 真机上一笔四个开关每帧一万六千多次，合 0.9 毫秒。
 // 因此中途改开关要到下一次换目标 / 开提交才生效。查过：没有用例或诊断依赖同一提交内中途切换
 //（鸿蒙的开关是起局时的环境变量；安卓 setprop 本来也隔 250 毫秒才重读）。
-static int g_fl_park = -1, g_fl_area = -1;
+static int g_fl_park = -1, g_fl_area = -1, g_fl_byres = -1;
 void rp_pass_flags_refresh(void) {
     g_fl_park = nvn_plat_flag("nvk_clear_park", 1) != 0;
+    g_fl_byres = nvn_plat_flag("nvk_park_byres", 1) != 0;
     g_fl_area = nvn_plat_flag("nvk_pass_area", 1) != 0;
     g_plan_full = nvn_plat_flag("nvk_pass_plan_full", 1) != 0;
     g_fl_misc = nvn_plat_flag("nvk_misc_fast", 1) != 0;
@@ -1662,6 +1663,48 @@ void rp_pass_flush_submit(nvn_gpu_cmd c) { g_land_why = RP_PERF_P_LAND_SUBMIT; r
 void rp_pass_flush(nvn_gpu_cmd c) { pass_flush(c, 1); }
 void rp_pass_flush_copy(nvn_gpu_cmd c) { pass_flush(c, 0); }
 
+// ---------- 通道外操作按资源落地挂起清除（开关 nvk_park_byres，缺省 1；0 = 同 rp_pass_flush）----------
+// 挂起的清除只写它那张附件的存储：一次既不读也不写这段存储的操作，排在清除之前还是之后，结果逐位相同。
+// 所以通道外操作只落地「它可能碰到的挂起目标」所在的组，其余留给下一个用它的通道折成 LOAD_OP_CLEAR，
+// 或照旧在提交收尾 / 被读（rp_pass_land_reads）/ 换到别名目标 / 挂起表满时落地。
+// 「可能碰到」从宽，判不了一律算碰：
+//   · texs：同序号或存储内存相交（tex_clear_overlap：任一方没池 / 没地址 / 长度 0 / 虚拟池 / 稀疏 → 算相交）；
+//   · spans：缓冲一侧读写的游戏内存 [lo, hi)，与目标存储 [mem, mem + L.size) 相交，或目标内存身份拿不到；
+//   · reads：后端贴图 / 整池快照，比法同绘制前的 rp_pass_land_reads（rp_tex_is_read）。
+//   ntex < 0 = 调用方列不全身份 → 全部落地（同 rp_pass_flush）。三样都空 = 操作不碰任何贴图存储（屏障一类），只收通道。
+// 已折进通道的贴图清除表（rp_tex_clear_active）照旧在这里整表落地，不改。
+static int park_mem_span(const tex_t *t, uint64_t *lo, uint64_t *hi) {
+    if (!t || !t->mem || !t->pool || !t->L.size) return 0;
+    if ((t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) || (t->d.flags & NVN_TEXTURE_FLAGS_SPARSE)) return 0;   // 虚拟池 / 稀疏：地址不代表物理页
+    *lo = (uint64_t)(uintptr_t)t->mem; *hi = *lo + t->L.size;
+    return 1;
+}
+void rp_pass_flush_for(nvn_gpu_cmd c, const tex_t *const *texs, int ntex, const uint64_t *spans, int nspan, const rp_pass_read *reads, int nread) {
+    if (g_fl_byres < 0) rp_pass_flags_refresh();
+    if (!c || ntex < 0 || nspan < 0 || nread < 0 || !g_fl_byres) { rp_pass_flush(c); return; }
+    rp_pass_end(c);
+    if (rp_tex_clear_active) rp_pass_land_tex_clear(c, RP_TF_FALL_BOUNDARY);
+    if (!g_pk_used) return;
+    unsigned groups = 0;
+    for (int e = 0; e < PK_ENT; e++) {
+        if (!g_pk[e].used) continue;
+        const unsigned group = 1u << g_pk[e].grp;
+        if (groups & group) continue;
+        const tex_t *target = park_texture(e);
+        int touch = !target;
+        for (int i = 0; i < ntex && !touch; i++) touch = !texs[i] || tex_clear_overlap(target, texs[i]);
+        if (!touch && nspan > 0) {
+            uint64_t lo, hi;
+            if (!park_mem_span(target, &lo, &hi)) touch = 1;
+            else for (int i = 0; i < nspan && !touch; i++) touch = spans[2 * i] < hi && lo < spans[2 * i + 1];
+        }
+        if (!touch && nread > 0) touch = rp_tex_is_read(target, reads, nread);
+        if (touch) groups |= group;
+    }
+    park_land_selected(c, groups);   // 落地原因照旧记「通道外操作」（g_land_why 缺省值）
+    for (int g = 0; g < PK_GRP; g++) if (g_pkg[g].used) rp_perf_add(RP_PERF_P_LAND_SPARED, 1);   // 放过、还挂着的组
+}
+
 // 着色器变体请求使用目标槽数与每槽有效颜色格式（见 rp_draw）；在取程序之前判断，不能等开通道再置脏。
 static int rt_shader_same(const p_set_rt *a, const p_set_rt *b) {
     if (a->n != b->n) return 0;
@@ -1929,7 +1972,7 @@ void rp_pass_reset(void) {
     __atomic_store_n(&g_tex_fold_stats.crossed_passes, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_tex_fold_stats.read_cuts, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_tex_fold_stats.other_cuts, 0, __ATOMIC_RELAXED);
-    memset(&P, 0, sizeof P); memset(g_shu, 0, sizeof g_shu); park_drop_all(); sel_drop(); g_fl_park = g_fl_area = g_fl_misc = -1;
+    memset(&P, 0, sizeof P); memset(g_shu, 0, sizeof g_shu); park_drop_all(); sel_drop(); g_fl_park = g_fl_area = g_fl_misc = g_fl_byres = -1;
     P.want_colors = 0xff; P.rs = 1.0f; P.ds_next_use = 1; g_rs_bound = 1.0f;   // 同 P 的初值：清零会把「下一笔用深度模板」变成「不用」
     for (int i = 0; i < 8; i++) { if (g_sh[i].v) nvn_gpu_view_release(g_sh[i].v); if (g_sh[i].g) nvn_gpu_tex_release(g_sh[i].g); }
     memset(g_sh, 0, sizeof g_sh);

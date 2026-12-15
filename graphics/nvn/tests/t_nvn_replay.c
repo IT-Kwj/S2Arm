@@ -92,6 +92,7 @@ static void (*g_prebind_observe_draw)(void);
 static void (*g_cbuf_observe_pass_begin)(void);
 void rp_test_scalar_lookup(int sampler) { if (g_count_scalar) g_scalar_lookup[sampler]++; }
 #endif
+static int g_flag_park_byres = 1;   // 用例设：开关 nvk_park_byres（通道外操作按资源落地挂起清除；同代码缺省：开）
 static int g_flag_ds_none = -1;   // --ds-none 档设 1：开关 nvk_ds_none（鸿蒙产品缺省开；其余档取代码缺省 0，ds_none_on 进程内只读一次）
 static int g_flag_ts_true = -1;   // 用例设：开关 nvk_ts_true（-1 = 缺省，同代码缺省：开）
 static int g_flag_report_ts_no_flush = -1;   // 用例设：开关 nvk_report_ts_no_flush（-1 = 缺省，同代码缺省：开）
@@ -120,6 +121,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_bind_fast") && g_perf_bind_flag >= 0) return g_perf_bind_flag;
     if (!strcmp(name, "nvk_drv_memo") && g_perf_drv_flag >= 0) return g_perf_drv_flag;
 #endif
+    if (!strcmp(name, "nvk_park_byres")) return g_flag_park_byres;
     if (!strcmp(name, "nvk_ds_none")) return g_flag_ds_none < 0 ? dflt : g_flag_ds_none;
     if (!strcmp(name, "nvk_bindless_inc_sync")) return g_flag_bindless_inc < 0 ? dflt : g_flag_bindless_inc;
 #ifdef S2A_TEST_TREG_SCRUB
@@ -715,7 +717,8 @@ unsigned nvn_gpu_cmd_pass_cut_why(nvn_gpu_cmd c) { (void)c; return g_fake_cut_wh
 int nvn_gpu_cmd_pass_cut_ok(nvn_gpu_cmd c) { (void)c; return g_fake_cut_ok; }
 void nvn_gpu_barrier(nvn_gpu_cmd c, uint32_t bits) { (void)c; g_barrier_bits |= bits; g_barrier_at = g_npd; if (g_nbar < 8) { g_bar[g_nbar].bits = bits; g_bar[g_nbar].ndisp = g_ndisp_now(); } g_nbar++; }
 static int g_compute_read_barriers;
-void nvn_gpu_compute_to_graphics(nvn_gpu_cmd c) { (void)c; CHECK(!g_pass_open); g_compute_read_barriers++; }
+static int g_disp_npd = -1, g_cr_npd = -1;   // 最近一次派发 / 计算读屏障到达时已开过几个通道（t_park_byres）
+void nvn_gpu_compute_to_graphics(nvn_gpu_cmd c) { (void)c; CHECK(!g_pass_open); g_compute_read_barriers++; g_cr_npd = g_npd; }
 // 帧日志替身（生产在 android/native/nvn/nvn_vk_frame_log.c，回放核心按弱引用调）：记次数与最后一次读数（#1501 D①）
 static int g_fl_presents, g_fl_fences; static uint64_t g_fl_acq_ns, g_fl_pres_ns;
 void s2a_frame_log_present_timed(uint64_t acquire_ns, uint64_t present_ns) { g_fl_presents++; g_fl_acq_ns = acquire_ns; g_fl_pres_ns = present_ns; }
@@ -836,7 +839,7 @@ void nvn_gpu_copy_buf(nvn_gpu_cmd c, nvn_gpu_buf src, uint64_t soff, nvn_gpu_buf
 void nvn_gpu_copy_bufs_uniform(nvn_gpu_cmd c, const nvn_gpu_buf_copy *v, uint32_t n, uint32_t stages) { (void)c; g_ncopyv++; g_copyv_stages |= stages;
     for (uint32_t i = 0; i < n; i++) { CHECK(v[i].bytes == 4); if (g_nc4 < 64) { g_c4[g_nc4].s = v[i].src; g_c4[g_nc4].soff = v[i].soff; g_c4[g_nc4].d = v[i].dst; g_c4[g_nc4].doff = v[i].doff; g_c4[g_nc4].at_draw = g_ndd; g_nc4++; } g_ncopy4++; } }
 static int g_disp_in_pass;   // 派发到达时通道开着的次数（派发必须在通道外）
-void nvn_gpu_dispatch(nvn_gpu_cmd c, nvn_gpu_pipe cp, uint32_t x, uint32_t y, uint32_t z, nvn_gpu_buf ind, uint64_t ind_off) { (void)c; g_disp_ind = ind; g_disp_off = ind_off; g_ndisp++; g_disp_in_pass += g_pass_open; g_disp[0] = x; g_disp[1] = y; g_disp[2] = z; g_disp_pipe = cp; }
+void nvn_gpu_dispatch(nvn_gpu_cmd c, nvn_gpu_pipe cp, uint32_t x, uint32_t y, uint32_t z, nvn_gpu_buf ind, uint64_t ind_off) { (void)c; g_disp_npd = g_npd; g_disp_ind = ind; g_disp_off = ind_off; g_ndisp++; g_disp_in_pass += g_pass_open; g_disp[0] = x; g_disp[1] = y; g_disp[2] = z; g_disp_pipe = cp; }
 void nvn_gpu_set_dyn(nvn_gpu_cmd c, const nvn_gpu_dyn *d) { (void)c; g_set_dyns++; g_last_dyn = *d; }
 void nvn_gpu_set_vbuf(nvn_gpu_cmd c, uint32_t stream, nvn_gpu_buf b, uint64_t off) { (void)c; if (g_order_active && stream == 0) { g_order_vbuf = b; g_order_voff = off; } if (g_nvb < 4) { g_vb[g_nvb].stream = stream; g_vb[g_nvb].off = off; } g_nvb++; }
 static int g_bind_calls[5];   // 图形各阶段各发了几次绑定
@@ -13903,6 +13906,103 @@ static void t_frame_draws_merge(void) {
 //   同一提交里计算派发写一段存储缓冲，紧接着图形绘制读这段：读它的项要发现写后读、补一道计算→图形屏障；不读的项（无读访问位、不是常量缓冲）不补。
 //   两档必须读数相同：手工程序（read_mask_ready = 0，扫描时现铺位图）与注册过的程序（rp_prog_read_mask_update 算好的位图）。
 //   读项放在第 70 项（第二个 64 位字），前面 69 项是不读的存储缓冲项：位图跨字、跳过不读项都要走到。期望值按用例构造手算。
+// 通道外操作按资源落地挂起清除（rp_pass_flush_for，开关 nvk_park_byres）。期望按构造手写，不跑被测实现：
+//   A：16×16 RGBA8，放在 g_pmem 第 3 页（池 pk_pool 盖住 g_pmem，与缓冲同一地址空间），清成 (0.25,0,0,0) 挂起；之后一条通道外操作，再在 A 上画一笔。
+//   操作不碰 A → A 不单独落地：整段 1 个通道（A，load = CLEAR 0.25），操作到达时已开 0 个；通道外落地 0 组、放过 1 组次。
+//   操作碰 A  → 先落地：2 个通道（A 纯清除 CLEAR 0.25，A 画一笔 LOAD），操作到达时已开 1 个；通道外落地 1 组、放过 0。
+//   ① 派发只写存储缓冲第 1 页（与 A 不相交）→ 放过；② 同 ①、开关关 → 落地（旧行为）；③ 存储缓冲绑 A 所在的第 3 页 → 落地（缓冲一侧内存相交）；
+//   ④ 存储图像 = A → 落地；⑤ 存储图像 = X（第 5 页）→ 放过；⑥ 有一项指针取来的缓冲（UBOA，身份列不全）→ 落地；
+//   ⑦ 计算写存储缓冲第 1 页、这一笔画在 A 上并读那段缓冲 → 计算读屏障：屏障到达时已开 0 个通道、整段 1 个通道（A 的清除折进画的那个通道）；
+//   ⑧ 同 ⑦、开关关 → 屏障前先落地 A：屏障到达时已开 1 个、2 个通道。
+static pool_t g_pk_pool;
+static void pk_setup(void) {
+    ubop_fresh(); rp_draw_reset(); g_flag_clear_park = 1; g_flag_rt_cont = 1; g_resolve_rc = g_cresolve_rc = 0; g_gdraws = 0; g_disp_npd = g_cr_npd = -1;
+    memset(&g_pk_pool, 0, sizeof g_pk_pool); g_pk_pool.mem = g_pmem; g_pk_pool.size = sizeof g_pmem;
+}
+static tex_t pk_tex(uint64_t serial, int page, int flags) {
+    tex_t t = mk_tex(serial, 0, NVN_FORMAT_RGBA8, 16, 16, 1, flags); t.pool = &g_pk_pool; t.off = (int64_t)page * PG; t.mem = g_pmem + (size_t)page * PG; return t;
+}
+static void pk_head(stream *s, const tex_t *a) {
+    q_env(s); put_set_rt(s, a, NULL);
+    p_clear_color *cc = put(s, OP_CLEAR_COLOR, sizeof *cc); cc->index = 0; cc->mask = 0xf; cc->rgba[0] = 0.25f;
+}
+static void pk_run(stream *s, uint64_t p[RP_PERF_N]) { uint64_t p0[RP_PERF_N]; rp_perf_take(p0); submit1(s); fake_complete(NVN_GPU_DONE_OK); rp_perf_take(p); }
+static int pk_spared(const uint64_t *p) { return g_npd == 1 && g_pd[0].color[0].load == NVN_GPU_LOAD_CLEAR && g_pd[0].color[0].clear.f[0] == 0.25f && p[RP_PERF_P_LAND_OUT] == 0 && p[RP_PERF_P_LAND_SPARED] == 1; }
+static int pk_landed(const uint64_t *p) { return g_npd == 2 && g_pd[0].color[0].load == NVN_GPU_LOAD_CLEAR && g_pd[0].color[0].clear.f[0] == 0.25f &&
+                                                 g_pd[1].color[0].load == NVN_GPU_LOAD_LOAD && p[RP_PERF_P_LAND_OUT] == 1 && p[RP_PERF_P_LAND_SPARED] == 0; }
+static void t_park_byres(void) {
+    static const char *const kn[] = {"① 缓冲不相交", "② 开关关", "③ 缓冲盖住 A", "④ 图像 = A", "⑤ 图像 = X", "⑥ 指针取来的缓冲"};
+    for (int k = 0; k < 6; k++) {
+        pk_setup(); g_flag_park_byres = k != 1;
+        const uint64_t base = (uint64_t)(uintptr_t)g_pmem;
+        tex_t a = pk_tex(9601, 3, NVN_TEXTURE_FLAGS_IMAGE), x = pk_tex(9602, 5, NVN_TEXTURE_FLAGS_IMAGE);
+        CHECK(a.L.size > 0 && a.L.size <= PG);   // 构造前提：A 只占第 3 页
+        stream s = {0}; pk_head(&s, &a);
+        g_cprog.nent[0] = 1;
+        if (k <= 2) { ubop_ent(0, NVN_RB_SBUFP, 2, NVN_GPU_ACC_RW); put_bind(&s, OP_BIND_SSBO, 5, 2, base + (k == 2 ? 3 : 1) * PG, 256); }
+        else if (k <= 4) {
+            nvn_be_set_tex_pool_n(8); nvn_be_reg_tex(3, k == 3 ? &a : &x, NULL); rp_S.img[5][2] = 3;
+            g_cprog.ent[0][0] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_IMAGE, .src_kind = NVN_RB_IMG, .src_reg = 2, .src_reg2 = UINT16_MAX, .count = 1, .access = NVN_GPU_ACC_RW};
+            g_cprog.dtt[0][0] = NVN_TEXTURE_TARGET_2D + 1;
+        } else {   // 指针取来的缓冲（UBOA：用户 UBO 槽 0 内偏移 8 的 guest 指针 → 第 1 页 + 64，只读）：派发照常，但区间按池余量、不进认得的几类 → 身份列不全
+            static uint8_t mirror[sizeof g_pmem]; memcpy(mirror, g_pmem, sizeof mirror);
+            const uint64_t ptr = base + PG + 64 - 0x1000;   // nvn_ga2ca 替身 +0x1000
+            memcpy(g_pmem + 2 * PG + 8, &ptr, 8); memcpy(mirror + 2 * PG + 8, &ptr, 8); g_buf_cpu_fake = mirror;
+            g_cprog.ent[0][0] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_SSBO, .src_kind = NVN_RB_UBOA, .src_reg = 0, .src_off = 8, .count = 1, .access = NVN_GPU_ACC_R};
+            put_bind(&s, OP_BIND_UBO, 5, 0, base + 2 * PG, 32);
+        }
+        put_dispatch1(&s); q_draw(&s); end(&s);
+        const int d0 = g_ndisp;
+        uint64_t p[RP_PERF_N]; pk_run(&s, p);
+        const int disp = g_ndisp - d0;
+        printf("park byres %s：派发 %d、派发时已开 %d 个、通道 %d 个、笔 %d、通道外落地 %llu、放过 %llu\n", kn[k], disp, g_disp_npd, g_npd, g_gdraws,
+               (unsigned long long)p[RP_PERF_P_LAND_OUT], (unsigned long long)p[RP_PERF_P_LAND_SPARED]);
+        CHECK(g_gdraws == 1);
+        if (k == 5) {   // 身份列不全 → 全部落地，A 的清除排在派发前
+            const int byres_unknown_lands_all = 1;
+            CHECK(byres_unknown_lands_all && disp == 1 && pk_landed(p) && g_disp_npd == 1);
+            g_buf_cpu_fake = NULL;
+        } else if (k == 0 || k == 4) {
+            CHECK(disp == 1 && pk_spared(p) && g_disp_npd == 0);
+        } else if (k == 1) {
+            const int byres_flag_off_lands = 1;
+            CHECK(byres_flag_off_lands && disp == 1 && pk_landed(p) && g_disp_npd == 1);
+        } else if (k == 2) {
+            const int byres_buffer_touch_lands = 1;
+            CHECK(byres_buffer_touch_lands && disp == 1 && pk_landed(p) && g_disp_npd == 1);
+        } else {
+            const int byres_image_touch_lands = 1;
+            CHECK(byres_image_touch_lands && disp == 1 && pk_landed(p) && g_disp_npd == 1);
+        }
+        if (k == 3 || k == 4) { rp_S.img[5][2] = 0; nvn_be_unreg_tex_range(0, 8); nvn_be_set_tex_pool_n(0); }
+        nvn_be_pool_del(g_pmem);
+    }
+    for (int k = 0; k < 2; k++) {   // ⑦ / ⑧ 计算读屏障
+        pk_setup(); g_flag_park_byres = k == 0;
+        const uint64_t base = (uint64_t)(uintptr_t)g_pmem;
+        tex_t a = pk_tex(9603, 3, 0);
+        g_cprog.nent[0] = 1; ubop_ent(0, NVN_RB_SBUFP, 2, NVN_GPU_ACC_RW);
+        stream s = {0};
+        put_bind(&s, OP_BIND_SSBO, 5, 2, base + PG, 256);
+        put_dispatch1(&s);
+        pk_head(&s, &a);
+        g_fprog.nent[0] = 1;
+        g_fprog.ent[0][0] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_SSBO, .src_kind = NVN_RB_SBUFP, .src_reg = 2, .count = 1, .access = NVN_GPU_ACC_R};
+        put_bind(&s, OP_BIND_SSBO, 0, 2, base + PG, 256);
+        q_draw(&s); end(&s);
+        const int b0 = g_compute_read_barriers;
+        uint64_t p[RP_PERF_N]; pk_run(&s, p);
+        const int bars = g_compute_read_barriers - b0;
+        printf("park byres 计算读屏障 开关 %d：屏障 %d、屏障时已开 %d 个、通道 %d 个、笔 %d、通道外落地 %llu、放过 %llu\n", g_flag_park_byres, bars, g_cr_npd, g_npd, g_gdraws,
+               (unsigned long long)p[RP_PERF_P_LAND_OUT], (unsigned long long)p[RP_PERF_P_LAND_SPARED]);
+        if (k == 0) { const int byres_barrier_spares = 1; CHECK(byres_barrier_spares && bars == 1 && g_cr_npd == 0 && g_gdraws == 1 && pk_spared(p)); }
+        else { const int byres_barrier_flag_off_lands = 1; CHECK(byres_barrier_flag_off_lands && bars == 1 && g_cr_npd == 1 && g_gdraws == 1 && pk_landed(p)); }
+        g_fprog.nent[0] = 0; memset(&g_fprog.ent[0][0], 0, sizeof g_fprog.ent[0][0]);
+        nvn_be_pool_del(g_pmem);
+    }
+    g_flag_park_byres = 1; memset(&g_cprog, 0, sizeof g_cprog); pass_fresh();
+}
+
 static void t_compute_read_scan(void) {
     static const char *const kn[] = {"存储缓冲读项", "常量缓冲项", "不读的项"};
     for (int ready = 0; ready < 2; ready++)
@@ -14995,6 +15095,7 @@ int main(int argc, char **argv) {
         printf("pass store order: %d checks, %d failures\n", g_checks, g_fail);
         return g_fail != 0;
     }
+    if (argc == 2 && !strcmp(argv[1], "--park-byres")) { t_park_byres(); printf("park byres: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }   // 变异负对照只跑这一例（park_byres_mutation_test.py）
     if (argc == 2 && !strcmp(argv[1], "--alias-pool-index")) {
         t_alias_pool_index();
         printf("alias pool index: %d checks, %d failures\n", g_checks, g_fail);
@@ -15405,6 +15506,7 @@ int main(int argc, char **argv) {
     t_frame_take_delta();
     t_frame_draws_merge();
     t_compute_read_scan();
+    t_park_byres();
     t_misc_fast();
 #ifdef S2A_TEST_TREG_SCRUB
     t_hist_gate();

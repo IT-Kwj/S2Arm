@@ -3798,7 +3798,9 @@ afbc_draw_rebind:;
         }
 #undef ACCESS_READ
         if (need) {
-            rp_pass_flush(c);
+            // 计算读屏障不读写任何贴图存储：只收通道，挂起的清除留给之后用它的通道（nvk_park_byres；关着 = 旧行为全部落地）。
+            //   这笔绘制自己采样 / 图像读到的挂起目标，开通道前由 rp_pass_land_reads 落地；它的附件在开通道时吃掉挂起项
+            rp_pass_flush_for(c, NULL, 0, NULL, 0, NULL, 0);
             uint32_t game_barrier = rp_pass_take_barrier();
             // 游戏屏障可能只挡片元（后端按 NVN 位收窄）：要顺带发布计算写给顶点阶段，带上着色器失效位让后端照旧全屏障
             if (game_barrier) nvn_gpu_barrier(c, game_barrier | NVN_BARRIER_INVALIDATE_SHADER_BIT);
@@ -4866,6 +4868,50 @@ static const char *image_tbuf_resolve(nvn_gpu_cmd c, const struct rp_prog *pg, i
     return NULL;
 }
 #include "rp_tensor.inc"   // 张量核超分网络顶替（tensor_take）：用上面的 usrc_ids / 视图取法
+// 派发前按资源落地挂起清除（rp_pass_flush_for）：列出这次派发可能读写的贴图存储与游戏内存。
+//   采样 / 图像的后端视图、整池快照 → reads（比法同绘制前的 rp_pass_land_reads）；存储图像的登记快照 → texs（同序号 / 内存相交）；
+//   常量缓冲 / 存储缓冲 / 用户 UBO 当存储缓冲 → spans（游戏内存区间，读写都算）。采样器、驱动段、推常量、溢出区不碰游戏贴图存储，不进表。
+//   有一项来源不在认得的几类里（贴图 / 采样器数组、动态句柄、全局内存、指针取来的缓冲、图像原子、纹素缓冲图像……）回 -1 = 身份列不全，照旧全部落地。
+//   rd / tx 至少 RP_PROG_ENT_MAX 项，sp 至少 2 × RP_PROG_ENT_MAX 项。
+static int dispatch_touch(const struct rp_prog *pg, int st, const nvn_gpu_view *tv, const tex_t *const *images,
+                          rp_pass_read *rd, int *nrd, const tex_t **tx, int *ntx, uint64_t *sp, int *nsp) {
+    *nrd = *ntx = *nsp = 0;
+    for (uint32_t i = 0; i < pg->nent[0] && i < RP_PROG_ENT_MAX; i++) {
+        const nvn_gpu_layout_ent *e = &pg->ent[0][i];
+        switch (e->src_kind) {
+        case NVN_RB_TEX: case NVN_RB_TEXU:
+            if (e->count > 1) return -1;
+            if (tv[i]) { nvn_gpu_tex t = nvn_gpu_view_texture(tv[i]); if (!t) return -1; rd[(*nrd)++] = (rp_pass_read){.tex = t, .view = tv[i]}; }
+            break;
+        case NVN_RB_IMG:
+            if (e->cls == NVN_GPU_RES_IMAGE_TBUF || e->count > 1) return -1;   // 纹素缓冲图像：池镜像上的缓冲视图，写过的派发后拷回游戏内存
+            if (tv[i]) { nvn_gpu_tex t = nvn_gpu_view_texture(tv[i]); if (!t) return -1; rd[(*nrd)++] = (rp_pass_read){.tex = t, .view = tv[i]}; }
+            if (images[i]) tx[(*ntx)++] = images[i];
+            break;
+        case NVN_RB_TEXP: {
+            const int row = pool_row(st);
+            if (row < 0 || !g_ptd[row][i]) return -1;
+            rd[(*nrd)++] = (rp_pass_read){.pool = g_ptd[row][i]};
+            break; }
+        case NVN_RB_CBUF: case NVN_RB_SBUFP: case NVN_RB_UBOP: {
+            if (e->src_reg >= 16 || st < 0 || st > 5) return -1;
+            const p_bind_buf *b = e->src_kind == NVN_RB_SBUFP ? &rp_S.ssbo[st][e->src_reg] : &rp_S.ubo[st][e->src_reg];
+            if (e->src_kind == NVN_RB_SBUFP && sb_unmapped(b)) break;   // 绑的是 64 KiB 空缓冲，不碰游戏内存
+            const uint64_t len = e->src_kind == NVN_RB_CBUF ? cbuf_len(b) : sb_len(b, e->src_kind == NVN_RB_SBUFP);
+            if (!b->addr || !len) { if (e->src_kind == NVN_RB_CBUF) break; return -1; }
+            uint64_t end; if (__builtin_add_overflow(b->addr, len, &end)) return -1;
+            sp[2 * *nsp] = b->addr; sp[2 * *nsp + 1] = end; (*nsp)++;
+            break; }
+        case NVN_RB_TBUF:   // compute_views 取纹素缓冲前已整表落地过（rp_pass_flush）
+        case NVN_RB_SAMP: case NVN_RB_SAMPT: case NVN_RB_SAMPU: case NVN_RB_SAMPI: case NVN_RB_SAMPP:
+        case NVN_RB_SUPPORT: case NVN_RB_C1: case NVN_RB_DRV0: case NVN_RB_DRV2: case NVN_RB_PUSH: case NVN_RB_SPILL: case NVN_RB_UBOLEN: case NVN_RB_SBSZ:
+            break;
+        default:
+            return -1;
+        }
+    }
+    return 0;
+}
 void rp_dispatch(nvn_gpu_cmd c, const p_dispatch *dp, const void *rec) {
     struct rp_rec *const R = rp_rec_cur;
     if (!c) return;
@@ -4912,7 +4958,11 @@ cs_rebind:
     }
     if (tm) rp_perf_add(RP_PERF_DISP_RESOLVE_NS, dt_now() - r0);
     { const uint64_t f0 = tm ? dt_now() : 0;
-      rp_pass_flush(c);
+      // 只落地这次派发可能读写的挂起目标（nvk_park_byres）；来源列不全 = 全部落地
+      static rp_pass_read rd[RP_PROG_ENT_MAX]; static const tex_t *tx[RP_PROG_ENT_MAX]; static uint64_t sp[2 * RP_PROG_ENT_MAX];
+      int nrd, ntx, nsp;
+      if (dispatch_touch(pg, 5, tv, images, rd, &nrd, tx, &ntx, sp, &nsp) < 0) rp_pass_flush(c);
+      else rp_pass_flush_for(c, tx, ntx, sp, nsp, rd, nrd);
       if (tm) rp_perf_add(RP_PERF_DISP_FLUSH_NS, dt_now() - f0); }
     for (uint32_t i = 0; i < pg->nent[0]; i++) if (pg->ent[0][i].src_kind == NVN_RB_GMEM) {
         const char *why = gm_prepare(c, NVN_GPU_SH_CS);
