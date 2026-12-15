@@ -40,6 +40,11 @@ class ColimaGone(Exception):
 COLIMA_GONE=re.compile(r'colima (is )?not running')
 def colima_gone(stdout):
     return not re.search(r'^S2A_EXIT=\d+$',stdout,re.M) and bool(COLIMA_GONE.search(stdout))
+# colima ssh 自己报 ssh 以 255 退出（ssh 的传输错误码）且没有 S2A_EXIT 标记：虚拟机里的 sh 没跑完，连接断了，这个变体没有结论。
+#   12-14 门禁 runtime-host 先红后绿 3 次都是这样（程序首行已打出、随后 level=fatal msg="exit status 255"）；同版本在一台 Mac 实机上 12 次全过。
+SSH_DROPPED=re.compile(r'level=fatal msg="exit status 255"')
+def ssh_dropped(stdout):
+    return not re.search(r'^S2A_EXIT=\d+$',stdout,re.M) and bool(SSH_DROPPED.search(stdout))
 def main():
     ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--out',type=Path,required=True);ap.add_argument('--cc',default=None);args=ap.parse_args()
     final=args.out.resolve()
@@ -81,6 +86,13 @@ def main():
         if guest and colima:cmd=['colima','ssh','--','sh','-c',shlex.join(['env',*(f'{k}={v}' for k,v in env.items()),*map(str,cmd)])+'; echo "S2A_EXIT=$?"']
         p=subprocess.run([str(x) for x in cmd],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=30,env={**(cenv if guest and colima else os.environ),**env})
         status=p.returncode
+        if guest and colima and ssh_dropped(p.stdout):   # 传输断了：这次没有结论，重跑一次；再断就按环境未就绪退 75
+            (out/(name+'.ssh-dropped.log')).write_text(p.stdout)
+            print(f'🟡 线程联合单测 {name}：colima ssh 连接中途断了（没有 S2A_EXIT 标记），重跑一次',flush=True)
+            p=subprocess.run([str(x) for x in cmd],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=30,env={**(cenv if guest and colima else os.environ),**env})
+            status=p.returncode
+            if ssh_dropped(p.stdout):
+                (out/(name+'.log')).write_text(p.stdout);raise ColimaGone(f'{name}：连续两次 ssh 连接中途断开')
         if guest and colima:
             if colima_gone(p.stdout):
                 (out/(name+'.log')).write_text(p.stdout);raise ColimaGone(f'{name}：'+p.stdout.strip().splitlines()[-1][:200])
