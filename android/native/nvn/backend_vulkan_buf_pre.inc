@@ -44,6 +44,9 @@ static uint64_t bp_token, bp_reserved;
 static struct bp_pool bp_pools[BP_POOLS];
 static struct bp_row bp_rows[BP_ROWS];
 static const struct pre_kind bp_kind;
+// 读数行计数（不开诊断也记）：读进的清单行、后台建好、前台领到、前台冷建（有上局记录却没赶上）、到期作废
+enum { BP_STAT_MANIFEST, BP_STAT_PRE_OK, BP_STAT_PRE_HIT, BP_STAT_COLD, BP_STAT_EXPIRED, BP_STAT_N };
+static uint64_t bp_stat[BP_STAT_N];
 
 static int buf_memory_policy(int foreground);
 static nvn_gpu_rc buf_create_storage(uint64_t bytes, int mem, const void *init, int policy, int publish, int ma_cat,
@@ -58,6 +61,22 @@ static void bp_log(const char *fmt, ...) {
     vsnprintf(line, sizeof line, fmt, ap);
     va_end(ap);
     nvn_plat_log(NVN_PLAT_LOG_INFO, "buf_pre", line);
+}
+
+// 读数行：会话关闭打一次（"summary"）；局中在建好数 / 领到数每到 2 的幂各打一次——真机局大多强停进程、走不到关闭。
+//   与 rp_pre / teximg_pre 两类的读数行同一形状（manifest / pre_ok / pre_hit），强停局靠它判跨局命中
+static void bp_summary_log(const char *tag) {
+    bp_log("%s: manifest=%llu pre_ok=%llu pre_hit=%llu cold=%llu expired=%llu", tag,
+           (unsigned long long)__atomic_load_n(&bp_stat[BP_STAT_MANIFEST], __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&bp_stat[BP_STAT_PRE_OK], __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&bp_stat[BP_STAT_PRE_HIT], __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&bp_stat[BP_STAT_COLD], __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&bp_stat[BP_STAT_EXPIRED], __ATOMIC_RELAXED));
+}
+
+static void bp_stat_bump(int which, const char *tag) {
+    const uint64_t n = __atomic_add_fetch(&bp_stat[which], 1, __ATOMIC_RELAXED);
+    if (tag && !(n & (n - 1))) bp_summary_log(tag);
 }
 
 static void bp_timeline(const char *event, const struct bp_pool *p, uint64_t at) {
@@ -253,6 +272,9 @@ invalid:
 static void bp_load(const char *body, size_t len) {
     struct bp_row disk[BP_ROWS] = {0};
     bp_parse(body, len, disk);
+    uint64_t rows = 0;
+    while (rows < BP_ROWS && disk[rows].bytes) rows++;
+    __atomic_store_n(&bp_stat[BP_STAT_MANIFEST], rows, __ATOMIC_RELAXED);
     pthread_mutex_lock(&bp_mu);
     for (size_t i = 0; i < BP_ROWS && disk[i].bytes; ++i) {
         struct bp_row *r = bp_row_locked(disk[i].bytes, disk[i].flags);
@@ -327,6 +349,7 @@ static uint64_t bp_expire(uint64_t now) {
         if (p->state == BP_READY) {
             if (!p->valid || bp_stopping || now >= expires) {
                 bp_timeline(now >= expires ? "expire" : "discard", p, now);
+                if (now >= expires) bp_stat_bump(BP_STAT_EXPIRED, NULL);
                 bp_drop_locked(p);   // 中途放锁：表可能变，从头再扫
                 i = (size_t)-1;
                 next = UINT64_MAX;
@@ -372,6 +395,7 @@ static int bp_build_one(uint64_t now) {
     if (b && work->valid && !bp_stopping && work->finish_ns - work->registered_ns < BP_TTL_NS) {
         work->state = BP_READY;
         bp_timeline("worker-ready", work, work->finish_ns);
+        bp_stat_bump(BP_STAT_PRE_OK, "summary（局中：建好到 2 的幂）");
         pthread_cond_broadcast(&bp_cv);
     } else {
         if (b) bp_timeline("worker-discard", work, work->finish_ns);
@@ -436,13 +460,18 @@ static void bp_open(void) {
     memset(bp_rows, 0, sizeof bp_rows);
     bp_stopping = bp_diag = 0;
     bp_reserved = 0;
+    memset(bp_stat, 0, sizeof bp_stat);
     atomic_store_explicit(&bp_active, 0, memory_order_release);
     pthread_mutex_unlock(&bp_mu);
 }
 
 // close：共用层工作线程已退出（pre_stop_until 成功）之后调
 static void bp_close(void) {
-    atomic_store_explicit(&bp_active, 0, memory_order_release);
+    const int was = atomic_exchange_explicit(&bp_active, 0, memory_order_acq_rel);
+    if (was && (__atomic_load_n(&bp_stat[BP_STAT_MANIFEST], __ATOMIC_RELAXED) ||
+                __atomic_load_n(&bp_stat[BP_STAT_PRE_OK], __ATOMIC_RELAXED) ||
+                __atomic_load_n(&bp_stat[BP_STAT_COLD], __ATOMIC_RELAXED)))
+        bp_summary_log("summary");
 }
 
 nvn_gpu_rc nvn_vk_buf_pre_mirror_create(const void *mem, uint64_t bytes, uint64_t *proof,
@@ -474,6 +503,7 @@ nvn_gpu_rc nvn_vk_buf_pre_mirror_create(const void *mem, uint64_t bytes, uint64_
                 bp_give_locked(p);
                 p->state = BP_SPENT;
                 bp_timeline(waited ? "claim-waited" : "claim-ready", p, bp_diag ? now_ns() : 0);
+                bp_stat_bump(BP_STAT_PRE_HIT, "summary（局中：命中到 2 的幂）");
                 pthread_mutex_unlock(&bp_mu);
                 return rc(NVN_GPU_OK);
             }
@@ -497,6 +527,7 @@ nvn_gpu_rc nvn_vk_buf_pre_mirror_create(const void *mem, uint64_t bytes, uint64_
     nvn_gpu_rc r = buf_create_storage(bytes, NVN_GPU_MEM_SHARED, NULL, policy, 0, NVK_MA_FRONT_BUF, &attempt, &b, err);
     const uint64_t elapsed = begin ? now_ns() - begin : 0;
     bp_phases("foreground-cold", token, bytes, &attempt, r);
+    if (token) bp_stat_bump(BP_STAT_COLD, NULL);
     if (!nvn_gpu_ok(r)) return r;
     if (!buf_publish(b)) {
         buf_discard(b);

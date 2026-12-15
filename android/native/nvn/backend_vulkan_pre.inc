@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 S2Arm contributors
-// 跨局预建共用层：按上局首用记录、开局后台预建的各类（大池首份镜像 backend_vulkan_buf_pre.inc；之后贴图 / RT、渲染通道、
-//   会话开启固定预热也挂这里）共用一份作用域、清单落盘、显存预算、TTL 节拍和一条后台工作线程。接口说明见各函数注释。
+// 跨局预建共用层：按上局首用记录、开局后台预建的各类（渲染通道 backend_vulkan_rp_pre.inc、空白贴图 / RT backend_vulkan_teximg_pre.inc、
+//   大池首份镜像 backend_vulkan_buf_pre.inc）共用一份作用域、清单落盘、显存预算、TTL 节拍和一条后台工作线程。接口说明见各函数注释。
 //   各类自管：记录格式（load / save 只碰正文）、预建一项（build_one）、认领协议（READY / QUEUED / ALLOCATING 之类）、自己的锁。
 //   共用层的锁 pre_mu 只护本层状态；调各类回调时不持 pre_mu（回调里会拿各类自己的锁、建 Vulkan 对象、读写盘）。
 // 关闭：pre_stop_until 置停止、调各类 stop（唤醒各类自己的等待者）、有界等工作线程退出；工作线程退出前把脏清单落盘、调各类 drop_all。
@@ -14,9 +14,9 @@
 struct pre_kind {
     const char *name;    // 类名：日志、清单头
     const char *file;    // 清单文件名（放会话缓存目录）；NULL = 不读写清单
-    int order;           // 开局先后：0 渲染通道、1 管线、2 贴图 / RT 与大池镜像、3 固定预热；同 order 按登记先后
+    int order;           // 开局先后：0 渲染通道、1 管线、2 贴图 / RT 与大池镜像、3 固定预热；同 order 一组内轮转（每建一项换下一类先）
     uint64_t debounce_ns;                       // 打脏到落盘的防抖（记录少、变得慢的类给 0 = 下一轮就落）；关闭时一律立刻落
-    void (*load)(const char *body, size_t n);   // 工作线程：头已核过，只给正文；读不到 / 作用域不符不调
+    void (*load)(const char *body, size_t n);   // 工作线程：头已核过，只给正文；作用域不符 / 格式旧给 (NULL, 0)（文件在、0 行），读不到文件不调
     void (*save)(FILE *out);                    // 工作线程：写正文（不含头）
     void (*saved)(int ok);                      // 工作线程：落盘结果（可空，给本类记日志 / 计数）
     int (*build_one)(uint64_t now);             // 工作线程：建一项。1 = 建了（或处理了一项），0 = 现在没活
@@ -38,6 +38,7 @@ static pthread_t pre_thread;
 static int pre_cv_ready, pre_started, pre_running, pre_stopping, pre_kicked, pre_nslot;
 static uint64_t pre_reserved;   // 已领未还的预算（各类未认领项的显存）
 static struct pre_slot pre_slots[PRE_KINDS];
+static int pre_rr[PRE_KINDS];    // 同 order 一组内轮转的起点（按排序后组首下标记；只工作线程读写）
 static char pre_fp[256];        // 设备 / 驱动指纹（nvn_gpu_open 时定）
 
 int nvn_gpu_memory_budget(uint64_t *usage, uint64_t *budget);
@@ -62,6 +63,35 @@ static struct pre_slot *pre_slot_locked(const struct pre_kind *k) {
     return NULL;
 }
 
+// 没有宿主内存接口时（宿主单测、未接宿主表的进程）直接读 /proc/meminfo，与安卓 / 鸿蒙宿主 meminfo_query 同一来源
+static int pre_proc_meminfo(uint64_t *avail, uint64_t *total) {
+    FILE *f = fopen("/proc/meminfo", "re");
+    if (!f) return 0;
+    unsigned long long t = 0, a = 0, kb;
+    char line[160];
+    while ((!t || !a) && fgets(line, sizeof line, f)) {
+        if (!t && sscanf(line, "MemTotal: %llu kB", &kb) == 1) t = kb * 1024ull;
+        else if (!a && sscanf(line, "MemAvailable: %llu kB", &kb) == 1) a = kb * 1024ull;
+    }
+    fclose(f);
+    if (!t || !a) return 0;
+    *total = t; *avail = a;
+    return 1;
+}
+
+// 清单正文逐行读：把 body[*at..] 的下一行（含结尾换行）拷进 line。1 = 读到一行，0 = 读完，-1 = 行太长或最后一行没换行
+static int pre_body_line(const char *body, size_t n, size_t *at, char *line, size_t cap) {
+    if (*at >= n) return 0;
+    const char *nl = memchr(body + *at, '\n', n - *at);
+    if (!nl) return -1;
+    const size_t ln = (size_t)(nl - (body + *at)) + 1;
+    if (ln >= cap) return -1;
+    memcpy(line, body + *at, ln);
+    line[ln] = 0;
+    *at += ln;
+    return 1;
+}
+
 // 预算：两条水位都过才给。① 宿主 MemAvailable ≥ need + clamp(MemTotal / 12, 512 MiB, 1 GiB)（已领的显存已经算在
 //   MemAvailable 里，不再另加）；② VK_EXT_memory_budget 用量 + need ≤ 预算的 85%（扩展没启用就只看①）。
 //   没有固定合计上限（四类开局同时在建的峰值没有实测，写死会互挤）；nvk_pre_mb > 0 时作诊断用硬上限。
@@ -79,7 +109,7 @@ static int pre_budget_take(uint64_t bytes, const char **why) {
         s2a_host_meminfo memory = {.size = sizeof memory};
         if (host && host->meminfo && host->meminfo->query && host->meminfo->query(host->host, &memory) == 0 && memory.total_bytes) {
             avail = memory.available_bytes; total = memory.total_bytes; mem_ok = 1;
-        }
+        } else mem_ok = pre_proc_meminfo(&avail, &total);
     }
 #if defined(S2A_PRE_TEST) || defined(S2A_BUF_PRE_TEST)
     if (pre_test_vk_budget && pre_test_vk_budget(&use, &bud) > 0) vk_ok = 1;
@@ -109,8 +139,20 @@ static void pre_budget_give(uint64_t bytes) {
 }
 
 // 叫醒工作线程（各类有新活、有新到期时刻时调）
+static void *pre_worker(void *unused);
+
+// 工作线程按需起（同各类合一前的做法）：登记时只有读得到清单才起，否则等第一次打脏 / 踢醒（有活了）再起；
+//   没清单也没新键的会话不多起线程。调用方持 pre_mu。返回 0 = 起线程失败
+static int pre_ensure_locked(void) {
+    if (pre_started || pre_stopping || !pre_cv_ready || !pre_nslot) return 1;
+    if (nvk_driver_thread_create(&pre_thread, pre_worker, NULL, 0) != 0) return 0;   // 按清单预建管线：会进驱动编译器，8 MiB 栈
+    pre_started = pre_running = 1;
+    return 1;
+}
+
 static void pre_kick(void) {
     pthread_mutex_lock(&pre_mu);
+    pre_ensure_locked();
     pre_kicked = 1;
     if (pre_cv_ready) pthread_cond_signal(&pre_cv);
     pthread_mutex_unlock(&pre_mu);
@@ -121,6 +163,7 @@ static void pre_dirty(const struct pre_kind *k) {
     pthread_mutex_lock(&pre_mu);
     struct pre_slot *s = pre_slot_locked(k);
     if (s && s->k->file && !s->dirty) { s->dirty = 1; s->dirty_since = now_ns(); }
+    pre_ensure_locked();
     pre_kicked = 1;
     if (pre_cv_ready) pthread_cond_signal(&pre_cv);
     pthread_mutex_unlock(&pre_mu);
@@ -140,6 +183,7 @@ static void pre_load(struct pre_slot *s) {
     if (!fgets(head, sizeof head, f) || strcmp(head, want)) {
         fclose(f);
         pre_log("%s：清单作用域不符或格式旧，整份不用（%s）", s->k->name, s->path);
+        s->k->load(NULL, 0);   // 文件在、按 0 行算：各类照旧打「局中：…做完」读数行（manifest=0），读数脚本不断档
         return;
     }
     for (;;) {
@@ -214,8 +258,19 @@ static void *pre_worker(void *unused) {
             const uint64_t d = order[i]->k->expire(now);
             if (d < next) next = d;
         }
+        // 低 order 一组有活先做；同 order 一组内轮转：上次建了第 x 类，这次从 x 的下一类先问（大池镜像与贴图 / RT 同在 2，
+        //   不轮转则镜像要等贴图整轮建完、续建时又被插队）
         int did = 0;
-        for (int i = 0; i < n && !did; i++) if (order[i]->k->build_one) did = order[i]->k->build_one(now);
+        for (int i = 0; i < n && !did;) {
+            int j = i;
+            while (j < n && order[j]->k->order == order[i]->k->order) j++;
+            const int m = j - i, start = pre_rr[i] % m;
+            for (int t = 0; t < m && !did; t++) {
+                const int x = i + (start + t) % m;
+                if (order[x]->k->build_one && (did = order[x]->k->build_one(now))) pre_rr[i] = (start + t + 1) % m;
+            }
+            i = j;
+        }
         pthread_mutex_lock(&pre_mu);
         if (did || pre_kicked || pre_stopping) continue;
         if (next != UINT64_MAX) {
@@ -233,8 +288,8 @@ static void *pre_worker(void *unused) {
     return NULL;
 }
 
-// 登记一类并（第一次时）起工作线程。dir = 会话缓存目录（按游戏分）；scope_extra = 本类追加在设备指纹后的作用域（可空）。
-//   同一类重复登记只更新路径与作用域（还没读清单时）。返回 1 = 已登记、工作线程在跑。
+// 登记一类（读得到清单时顺带起工作线程）。dir = 会话缓存目录（按游戏分）；scope_extra = 本类追加在设备指纹后的作用域（可空）。
+//   同一类重复登记只更新路径与作用域（还没读清单时）。返回 1 = 已登记（有清单时工作线程已起，否则等有活再起）。
 static int pre_activate(const struct pre_kind *k, const char *dir, const char *scope_extra) {
     int ok = 0;
     pthread_mutex_lock(&pre_mu);
@@ -256,10 +311,7 @@ static int pre_activate(const struct pre_kind *k, const char *dir, const char *s
         if (snprintf(s->scope, sizeof s->scope, "%s%s%s", pre_fp, scope_extra && *scope_extra ? "/" : "",
                      scope_extra ? scope_extra : "") >= (int)sizeof s->scope) goto done;
     }
-    if (!pre_started) {
-        if (nvk_driver_thread_create(&pre_thread, pre_worker, NULL, 0) != 0) goto done;   // 按清单预建管线：会进驱动编译器
-        pre_started = pre_running = 1;
-    }
+    if (!s->loaded && s->path[0] && access(s->path, R_OK) == 0 && !pre_ensure_locked()) goto done;
     pre_kicked = 1;
     pthread_cond_signal(&pre_cv);
     ok = 1;
@@ -280,6 +332,7 @@ static void pre_open(void) {
     }
     pre_nslot = 0;
     memset(pre_slots, 0, sizeof pre_slots);
+    memset(pre_rr, 0, sizeof pre_rr);
     pre_stopping = pre_kicked = 0;
     pre_reserved = 0;
     pre_fp[0] = 0;
