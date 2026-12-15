@@ -15134,8 +15134,8 @@ int main(int argc, char **argv) {
         return g_fail != 0;
     }
     if (argc > 1 && !strcmp(argv[1], "--dirtylog-off")) { g_dirtylog_dflt = g_flag_buf_dirtylog = 0; argc--; argv++; }   // 关那一档：整套用例走逐页退回路径
-#ifdef S2A_GPU_LAND_TEST
     if (argc > 1 && !strcmp(argv[1], "--pipe-memo")) { g_flag_pipe_memo = 1; t_pipe_memo(); printf("pipe memo: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
+#ifdef S2A_GPU_LAND_TEST
     if (argc > 1 && !strcmp(argv[1], "--mirror-on-demand")) {
         t_mirror_on_demand();
         t_mirror_no_switch();
