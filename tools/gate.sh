@@ -32,6 +32,8 @@
 cutc() { perl -CS -ne "chomp; print substr(\$_, 0, $1), qq(\n)" 2> /dev/null; }
 set -u
 R=$(git rev-parse --show-toplevel) || exit 1; cd "$R"
+# 无进展看门狗没有被盯目录时（步级只盯日志）把停前抓的调用栈写进本树，门禁临时目录一退就删（12-15 nvn_vppack 挂死栈没留住）；只留最近 20 份
+export S2A_NOSTALL_STACKS_DIR=${S2A_NOSTALL_STACKS_DIR:-$R/build/tests/gate_red}
 # 环境下限（bash 5 / Python = PYTHON_MINIMUM，tools/env_floor.sh）：错环境跑出的红是假红，不够就不跑
 #   按本脚本所在仓库找；单测把 gate.sh 单独拷进假仓库跑（没有 env_floor.sh）时不核——外层门禁已核过同一环境；真仓库里一定在（tests/env_floor_test.sh 核）
 _ef=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
