@@ -2178,6 +2178,14 @@ typedef struct { uint8_t *mem; uint32_t cls, carved; } schunk;
 static uintptr_t *g_frame_chunks; static uint32_t g_frame_nchunks;   // 回放只用于旧式 CALL 的失效判断，不交给命令分配器
 static schunk *g_sh_chunk; static int g_sh_nchunk, g_sh_cchunk, g_sh_carving[SH_NCLS];   // g_sh_carving: index + 1 of the chunk a class carves from
 static snode *g_sh_bkt[SH_NBKT];
+// One bit per 64-byte block of a 4 KiB device page. Colliding pages share a union. Only
+// g_sh_mu holders modify the masks. A reader may skip the lock only on a definite miss.
+static _Atomic uint64_t g_sh_blocks[SH_NBKT];
+static inline uint64_t sh_blocks(uintptr_t page, uintptr_t lo, uintptr_t hi) {
+    unsigned first = (lo >> SH_PAGE_SHIFT) == page ? (lo >> (SH_PAGE_SHIFT - 6)) & 63u : 0;
+    unsigned last = ((hi - 1) >> SH_PAGE_SHIFT) == page ? ((hi - 1) >> (SH_PAGE_SHIFT - 6)) & 63u : 63;
+    return (UINT64_MAX << first) & (UINT64_MAX >> (63 - last));
+}
 static srec g_sh_all = { .prev = &g_sh_all, .next = &g_sh_all };
 // 句柄登记（#768338 安全阀，g_sh_mu 下读写）：结束了的录制的句柄 → 1 活着 / 2 已被覆盖、还在隔离区（宿主块完好）；隔离期满块被复用时删掉。
 //   内容共用的常驻副本（sh_intern）一直是 1。回放的 CALL 按它核目标（nvn_cmd_call_target）
@@ -2192,55 +2200,58 @@ static void shh_set(const uint8_t *h, uintptr_t st) { if (!h) return; uintptr_t 
 //   （同一块再被别的录制当开头用时覆盖；条目数以宿主块的开头位置数为上限）；g_shl：设备地址 → 此刻占着它的活录制句柄（录制死了就删）。
 //   长期列表 A 调用每帧在同一块内存里重录的 B：真机上 B 的句柄不变，A 跑的是此刻那块内存里的新内容；宿主每次重录换新句柄，靠这两张表从 A 记的旧句柄找到新录制
 static nvn_hmap g_shd = {.klen = 8}, g_shl = {.klen = 8};
-// g_shl 是真值。热 CALL 从一条缓存行取句柄，遇到淘汰或并发修改时走原锁路径。
+// 录 CALL 查活句柄 → 设备地址，回放 CALL 查设备地址 → 活句柄。分开记，两者不是一一对应：
+// 同地址重录时旧句柄可能还在隔离区，共用列表又没有设备地址。两个方向各占 128 KiB。
+// 真值仍在 g_shh / g_shd / g_shl。只返回同一代里成对读出的键和值，否则回到锁内重查。
 enum { SHL_CACHE_BITS = 11, SHL_CACHE_WAYS = 3 };
-struct shl_cache_set {
-    uint64_t seq, dev[SHL_CACHE_WAYS], live[SHL_CACHE_WAYS];
+struct sh_cache_set {
+    uint64_t seq, key[SHL_CACHE_WAYS], value[SHL_CACHE_WAYS];
     uint32_t rr, pad;
 };
-_Static_assert(sizeof(struct shl_cache_set) == 64, "one cache line per shl set");
-static _Alignas(64) struct shl_cache_set g_shl_cache[1u << SHL_CACHE_BITS];
+_Static_assert(sizeof(struct sh_cache_set) == 64, "one cache line per command address set");
+static _Alignas(64) struct sh_cache_set g_shl_cache[1u << SHL_CACHE_BITS], g_shd_cache[1u << SHL_CACHE_BITS];
 
-static inline unsigned shl_cache_index(uint64_t dev) {
-    return (unsigned)((dev * UINT64_C(0x9e3779b97f4a7c15)) >> (64 - SHL_CACHE_BITS));
+static inline unsigned sh_cache_index(uint64_t key) {
+    return (unsigned)((key * UINT64_C(0x9e3779b97f4a7c15)) >> (64 - SHL_CACHE_BITS));
 }
 
-static inline uint64_t shl_cache_get(uint64_t dev) {
-    const struct shl_cache_set *set = &g_shl_cache[shl_cache_index(dev)];
+static inline int sh_cache_get(const struct sh_cache_set *table, uint64_t key, uint64_t *out) {
+    const struct sh_cache_set *set = &table[sh_cache_index(key)];
     const uint64_t s = __atomic_load_n(&set->seq, __ATOMIC_ACQUIRE);
     if (s & 1) return 0;
-    uint64_t live = 0;
     for (unsigned w = 0; w < SHL_CACHE_WAYS; w++) {
-        if (__atomic_load_n(&set->dev[w], __ATOMIC_RELAXED) != dev) continue;
-        live = __atomic_load_n(&set->live[w], __ATOMIC_RELAXED);
-        break;
+        if (__atomic_load_n(&set->key[w], __ATOMIC_RELAXED) != key) continue;
+        uint64_t value = __atomic_load_n(&set->value[w], __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&set->seq, __ATOMIC_RELAXED) != s) return 0;
+        *out = value;   // 录制侧的 0 有意义，表示活着的无设备地址录制
+        return 1;
     }
-    __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    return __atomic_load_n(&set->seq, __ATOMIC_RELAXED) == s ? live : 0;
+    return 0;
 }
 
 // g_sh_mu 串行化写者。任何读到本次写入的槽内容的读者都必须能看到奇数代号或更新的代号。
-static inline uint64_t shl_cache_write_begin(struct shl_cache_set *set) {
+static inline uint64_t sh_cache_write_begin(struct sh_cache_set *set) {
     const uint64_t s = __atomic_load_n(&set->seq, __ATOMIC_RELAXED);
     __atomic_store_n(&set->seq, s + 1, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     return s;
 }
-static inline void shl_cache_write_end(struct shl_cache_set *set, uint64_t s) {
+static inline void sh_cache_write_end(struct sh_cache_set *set, uint64_t s) {
     __atomic_store_n(&set->seq, s + 2, __ATOMIC_RELEASE);
 }
-static inline void shl_cache_write_slot(struct shl_cache_set *set, unsigned w, uint64_t dev, uint64_t live) {
-    __atomic_store_n(&set->dev[w], dev, __ATOMIC_RELAXED);
-    __atomic_store_n(&set->live[w], live, __ATOMIC_RELAXED);
+static inline void sh_cache_write_slot(struct sh_cache_set *set, unsigned w, uint64_t key, uint64_t value) {
+    __atomic_store_n(&set->key[w], key, __ATOMIC_RELAXED);
+    __atomic_store_n(&set->value[w], value, __ATOMIC_RELAXED);
 }
 
-static void shl_cache_put_locked(uint64_t dev, uint64_t live) {
-    struct shl_cache_set *set = &g_shl_cache[shl_cache_index(dev)];
+static void sh_cache_put_locked(struct sh_cache_set *table, uint64_t key, uint64_t value) {
+    struct sh_cache_set *set = &table[sh_cache_index(key)];
     unsigned empty = SHL_CACHE_WAYS, w;
     for (w = 0; w < SHL_CACHE_WAYS; w++) {
-        const uint64_t k = __atomic_load_n(&set->dev[w], __ATOMIC_RELAXED);
-        if (k == dev) {
-            if (__atomic_load_n(&set->live[w], __ATOMIC_RELAXED) == live) return;
+        const uint64_t k = __atomic_load_n(&set->key[w], __ATOMIC_RELAXED);
+        if (k == key) {
+            if (__atomic_load_n(&set->value[w], __ATOMIC_RELAXED) == value) return;
             break;
         }
         if (!k && empty == SHL_CACHE_WAYS) empty = w;
@@ -2252,48 +2263,73 @@ static void shl_cache_put_locked(uint64_t dev, uint64_t live) {
             set->rr = (w + 1) % SHL_CACHE_WAYS;
         }
     }
-    const uint64_t s = shl_cache_write_begin(set);
-    shl_cache_write_slot(set, w, dev, live);
-    shl_cache_write_end(set, s);
+    const uint64_t s = sh_cache_write_begin(set);
+    sh_cache_write_slot(set, w, key, value);
+    sh_cache_write_end(set, s);
 }
 
-static void shl_cache_del_locked(uint64_t dev) {
-    struct shl_cache_set *set = &g_shl_cache[shl_cache_index(dev)];
+static void sh_cache_del_locked(struct sh_cache_set *table, uint64_t key) {
+    struct sh_cache_set *set = &table[sh_cache_index(key)];
     for (unsigned w = 0; w < SHL_CACHE_WAYS; w++) {
-        if (__atomic_load_n(&set->dev[w], __ATOMIC_RELAXED) != dev) continue;
-        const uint64_t s = shl_cache_write_begin(set);
-        shl_cache_write_slot(set, w, 0, 0);
-        shl_cache_write_end(set, s);
+        if (__atomic_load_n(&set->key[w], __ATOMIC_RELAXED) != key) continue;
+        const uint64_t s = sh_cache_write_begin(set);
+        sh_cache_write_slot(set, w, 0, 0);
+        sh_cache_write_end(set, s);
         return;
     }
 }
 
-static void shl_cache_clear_locked(void) {
+static void sh_cache_reset_locked(struct sh_cache_set *table) {
     for (unsigned i = 0; i < (1u << SHL_CACHE_BITS); i++) {
-        struct shl_cache_set *set = &g_shl_cache[i];
-        const uint64_t s = shl_cache_write_begin(set);
-        for (unsigned w = 0; w < SHL_CACHE_WAYS; w++) shl_cache_write_slot(set, w, 0, 0);
+        struct sh_cache_set *set = &table[i];
+        const uint64_t s = sh_cache_write_begin(set);
+        for (unsigned w = 0; w < SHL_CACHE_WAYS; w++) sh_cache_write_slot(set, w, 0, 0);
         set->rr = 0;
-        shl_cache_write_end(set, s);
+        sh_cache_write_end(set, s);
     }
 }
 
+static void shl_cache_clear_locked(void) {
+    sh_cache_reset_locked(g_shl_cache);
+    sh_cache_reset_locked(g_shd_cache);
+}
+
 #ifdef S2A_SHL_CACHE_TEST
-static uint64_t g_shl_test_slow;
+static uint64_t g_shl_test_slow, g_call_test_slow;
 #endif
+// 仅用于偶数的宿主首记录。控制描述必须在同一把锁下解析出句柄和设备起点。
+static uint64_t sh_raw_call_device(uintptr_t k) {
+    if (!k) return 0;
+    uint64_t d;
+    if (sh_cache_get(g_shd_cache, k, &d)) return d;
+#ifdef S2A_SHL_CACHE_TEST
+    __atomic_fetch_add(&g_call_test_slow, 1, __ATOMIC_RELAXED);
+#endif
+    pthread_mutex_lock(&g_sh_mu);
+    d = 0;
+    if ((uintptr_t)nvn_hm_get(&g_shh, &k) == 1) {
+        d = (uintptr_t)nvn_hm_get(&g_shd, &k);
+        sh_cache_put_locked(g_shd_cache, k, d);
+    }
+    pthread_mutex_unlock(&g_sh_mu);
+    return d;
+}
 static void shd_end(const srec *r) {   // g_sh_mu held
     if (!r->begin) return;
     uintptr_t k = (uintptr_t)r->begin, d = r->dev0;
-    if (!d) { nvn_hm_del(&g_shd, &k); return; }
-    nvn_hm_put(&g_shd, &k, (void *)d); nvn_hm_put(&g_shl, &d, (void *)k);
-    shl_cache_put_locked(d, k);
+    if (d) {
+        nvn_hm_put(&g_shd, &k, (void *)d); nvn_hm_put(&g_shl, &d, (void *)k);
+        sh_cache_put_locked(g_shl_cache, d, k);
+    } else nvn_hm_del(&g_shd, &k);
+    sh_cache_put_locked(g_shd_cache, k, d);
 }
 static void shd_kill(const srec *r) {   // g_sh_mu held：只删仍指向这条录制的项（同地址已有更新的录制就不动）
+    if (r->begin) sh_cache_del_locked(g_shd_cache, (uintptr_t)r->begin);   // 无设备地址也可能有缓存
     if (!r->dev0 || !r->begin) return;
     uintptr_t d = r->dev0;
     if ((uintptr_t)nvn_hm_get(&g_shl, &d) == (uintptr_t)r->begin) {
         nvn_hm_del(&g_shl, &d);
-        shl_cache_del_locked(d);
+        sh_cache_del_locked(g_shl_cache, d);
     }
 }
 // #1783：偶数键是对齐的宿主首记录。奇数键只给 NVN1 控制描述用，在同一把锁下随现有两张表存取：
@@ -2347,8 +2383,8 @@ static void sh_control_forget(NVNcommandHandle h) {
 static uintptr_t sh_control_target_locked(uintptr_t h, uintptr_t *dev) {
     *dev = (uintptr_t)nvn_hm_get(&g_shd, &h);
     if (*dev) {
-        uintptr_t live = shl_cache_get(*dev);
-        if (!live) live = (uintptr_t)nvn_hm_get(&g_shl, dev);
+        uint64_t live;
+        if (!sh_cache_get(g_shl_cache, *dev, &live)) live = (uintptr_t)nvn_hm_get(&g_shl, dev);
         if (live) return live;
     }
     // 活段沿用回放的设备地址缓存。只有借用段或已被覆盖的段才需要查录完时的宿主块。
@@ -2424,8 +2460,11 @@ static void sh_index(srec *r) {   // g_sh_mu held
     r->nnodes = n; n = 0;
     for (uint32_t i = 0; i < r->niv; i++)
         for (uintptr_t pg = r->iv[i].lo >> SH_PAGE_SHIFT; pg <= (r->iv[i].hi - 1) >> SH_PAGE_SHIFT; pg++) {
-            snode *d = &r->nodes[n++], **h = &g_sh_bkt[sh_hash(pg)];
+            uint32_t bucket = sh_hash(pg);
+            snode *d = &r->nodes[n++], **h = &g_sh_bkt[bucket];
             *d = (snode){*h, h, r, r->iv[i].lo, r->iv[i].hi, pg}; if (*h) (*h)->pprev = &d->next;
+            uint64_t bits = atomic_load_explicit(&g_sh_blocks[bucket], memory_order_relaxed);
+            atomic_store_explicit(&g_sh_blocks[bucket], bits | sh_blocks(pg, d->lo, d->hi), memory_order_release);
             __atomic_store_n(h, d, __ATOMIC_RELEASE);
         }
 }
@@ -2461,19 +2500,34 @@ static void sh_kill_range(uintptr_t lo, uintptr_t hi) {
     if (hi <= lo) return;
     uintptr_t p0 = lo >> SH_PAGE_SHIFT, p1 = (hi - 1) >> SH_PAGE_SHIFT; int all = p1 - p0 >= SH_NBKT;
     for (uintptr_t i = all ? 0 : p0; all ? i < SH_NBKT : i <= p1; i++) {
-        snode **h = &g_sh_bkt[all ? (uint32_t)i : sh_hash(i)];
+        uint32_t bucket = all ? (uint32_t)i : sh_hash(i);
+        snode **h = &g_sh_bkt[bucket];
+        uint64_t keep = 0;
         for (snode *d = *h; d; ) {
-            if ((all || d->page == i) && d->lo < hi && d->hi > lo) { sh_kill(d->r); d = *h; continue; }   // the kill unlinks all its nodes: walk the bucket again
+            if ((all || d->page == i) && d->lo < hi && d->hi > lo) {
+                sh_kill(d->r); d = *h; keep = 0; continue;   // removing the recording unlinks all its nodes
+            }
+            keep |= sh_blocks(d->page, d->lo, d->hi);
             d = d->next;
         }
+        // Rebuild only the bucket we just walked. Other pages of a killed recording can leave
+        // extra bits until their next locked walk, never a false negative.
+        if (keep != atomic_load_explicit(&g_sh_blocks[bucket], memory_order_relaxed))
+            atomic_store_explicit(&g_sh_blocks[bucket], keep, memory_order_release);
     }
 }
-// The device cursor is about to cover [lo, hi) of the game's memory: recordings there are being overwritten. Lock-free look at the buckets first: most writes land on
-// pages no live recording touches (a game re-records memory only after the recording there is dead to it, so no other thread indexes these pages meanwhile)
+static inline int sh_overlaps_page(uintptr_t lo, uintptr_t hi) {
+    if (hi <= lo) return 0;
+    uintptr_t p0 = lo >> SH_PAGE_SHIFT, p1 = (hi - 1) >> SH_PAGE_SHIFT;
+    if (p1 - p0 >= SH_NBKT) return 1;
+    for (uintptr_t p = p0; p <= p1; p++) {
+        uint64_t bits = atomic_load_explicit(&g_sh_blocks[sh_hash(p)], memory_order_acquire);
+        if (bits && (bits & sh_blocks(p, lo, hi))) return 1;
+    }
+    return 0;
+}
 static void sh_overwrite(uintptr_t lo, uintptr_t hi) {
-    uintptr_t p0 = lo >> SH_PAGE_SHIFT, p1 = (hi - 1) >> SH_PAGE_SHIFT; int any = p1 - p0 >= SH_NBKT;
-    for (uintptr_t p = p0; !any && p <= p1; p++) any = __atomic_load_n(&g_sh_bkt[sh_hash(p)], __ATOMIC_ACQUIRE) != NULL;
-    if (!any) return;
+    if (!sh_overlaps_page(lo, hi)) return;
     pthread_mutex_lock(&g_sh_mu); sh_kill_range(lo, hi); pthread_mutex_unlock(&g_sh_mu);
 }
 // 解析 CALL 目标（回放与前瞻扫描共用）：0 = 照 h 执行（活录制，或不在命令记录区：单测手拼的列表等不判）；2 = h 已死，同一设备地址上有新录制 *to（跳到它，同真机）；
@@ -2504,14 +2558,14 @@ int nvn_cmd_call_resolve_rec(const void *a, uint32_t size, uint64_t *to) {
     if (size >= 24) memcpy(&dev, (const uint8_t *)a + 8, 8);
     if (!dev) return nvn_cmd_call_resolve(h, to);
     uintptr_t k = (uintptr_t)h, d = (uintptr_t)dev; int r;
-    uintptr_t live = (uintptr_t)shl_cache_get(d);
-    if (live) { *to = live; return live == k ? 0 : 2; }
+    uint64_t live;
+    if (sh_cache_get(g_shl_cache, d, &live)) { *to = live; return live == k ? 0 : 2; }
 #ifdef S2A_SHL_CACHE_TEST
     __atomic_fetch_add(&g_shl_test_slow, 1, __ATOMIC_RELAXED);
 #endif
     pthread_mutex_lock(&g_sh_mu);
     live = (uintptr_t)nvn_hm_get(&g_shl, &d);
-    if (live) { shl_cache_put_locked(d, live); *to = live; r = live == k ? 0 : 2; }
+    if (live) { sh_cache_put_locked(g_shl_cache, d, live); *to = live; r = live == k ? 0 : 2; }
     else { uintptr_t st = (uintptr_t)nvn_hm_get(&g_shh, &k), hd = (uintptr_t)nvn_hm_get(&g_shd, &k); r = st == 2 && hd == d ? 1 : -1; }
     pthread_mutex_unlock(&g_sh_mu);
     return r;
@@ -2532,21 +2586,37 @@ static void sh_shutdown(void) {   // session end: every recording and chunk goes
     free(g_frame_chunks); g_frame_chunks = NULL; g_frame_nchunks = 0;
     free(g_shh.slots); nvn_hm_init(&g_shh, 8);
     free(g_shd.slots); nvn_hm_init(&g_shd, 8); free(g_shl.slots); nvn_hm_init(&g_shl, 8);
+    memset(g_sh_blocks, 0, sizeof g_sh_blocks);
     memset(g_sh_carving, 0, sizeof g_sh_carving); memset(g_sh_free, 0, sizeof g_sh_free); memset(g_sh_bkt, 0, sizeof g_sh_bkt);
     g_sh_all.next = g_sh_all.prev = &g_sh_all; g_sh_qhead = g_sh_qtail = NULL; g_sh_qbytes = g_sh_nlive = g_sh_live_bytes = g_sh_unanchored = 0; free(g_sh_it); g_sh_it = NULL; g_sh_itcap = g_sh_itn = 0; g_sh_shared_n = 0;
     pthread_mutex_unlock(&g_sh_mu);
 }
 #ifdef S2A_SHL_CACHE_TEST
-unsigned s2a_hle_test_shl_index(uint64_t dev) { return shl_cache_index(dev); }
+// Synthetic device spans, no command storage. Exercise the real index, overwrite and quarantine paths.
+void s2a_hle_test_index_span(uintptr_t lo, uintptr_t hi) {
+    srec *r = calloc(1, sizeof *r);
+    if (!r) abort();
+    r->iv = r->ivs; r->niv = 1; r->iv[0] = (siv){lo, hi};
+    pthread_mutex_lock(&g_sh_mu);
+    r->next = g_sh_all.next; r->prev = &g_sh_all;
+    r->next->prev = g_sh_all.next = r;
+    g_sh_nlive++; sh_index(r);
+    pthread_mutex_unlock(&g_sh_mu);
+}
+int s2a_hle_test_span_probe(uintptr_t lo, uintptr_t hi) { return sh_overlaps_page(lo, hi); }
+void s2a_hle_test_span_write(uintptr_t lo, uintptr_t hi) { sh_overwrite(lo, hi); }
+unsigned s2a_hle_test_shl_index(uint64_t dev) { return sh_cache_index(dev); }
 unsigned s2a_hle_test_shl_matches(uint64_t dev) {
-    const struct shl_cache_set *set = &g_shl_cache[shl_cache_index(dev)];
+    const struct sh_cache_set *set = &g_shl_cache[sh_cache_index(dev)];
     unsigned n = 0;
     pthread_mutex_lock(&g_sh_mu);
     for (unsigned w = 0; w < SHL_CACHE_WAYS; w++)
-        n += __atomic_load_n(&set->dev[w], __ATOMIC_RELAXED) == dev;
+        n += __atomic_load_n(&set->key[w], __ATOMIC_RELAXED) == dev;
     pthread_mutex_unlock(&g_sh_mu);
     return n;
 }
+uint64_t s2a_hle_test_call_slow(void) { return __atomic_load_n(&g_call_test_slow, __ATOMIC_RELAXED); }
+uint64_t s2a_hle_test_call_device(uint64_t handle) { return sh_raw_call_device((uintptr_t)handle); }
 uint64_t s2a_hle_test_shl_slow(void) { return __atomic_load_n(&g_shl_test_slow, __ATOMIC_RELAXED); }
 void s2a_hle_test_shl_record(uint64_t dev, uint64_t handle, int end) {
     const srec r = {.dev0 = (uintptr_t)dev, .begin = (uint8_t *)(uintptr_t)handle};
@@ -6355,12 +6425,12 @@ static const char *nvn2_red_why(const char *name) {
 NVN(nvnCommandBufferCallCommands, void, NVNcommandBuffer *c, int n, const NVNcommandHandle *h) {   // the source runs as it is at submit time (Copy above takes its records now)
     for (int i = 0; i < n; i++) {   // #1783：句柄后带上它此刻属于的设备地址（nvn_cmd_call_resolve_rec 按它判，句柄的宿主块之后被别的录制复用也认得出）
         uintptr_t k = h[i], d = 0;
-        pthread_mutex_lock(&g_sh_mu);
         if (k & 1) {
+            pthread_mutex_lock(&g_sh_mu);
             uintptr_t target = sh_control_target_locked(k, &d);
             if (target) k = target;
-        } else if ((uintptr_t)nvn_hm_get(&g_shh, &k) == 1) d = (uintptr_t)nvn_hm_get(&g_shd, &k);
-        pthread_mutex_unlock(&g_sh_mu);
+            pthread_mutex_unlock(&g_sh_mu);
+        } else d = sh_raw_call_device(k);
         uint8_t *p = cmd_alloc(CB(c), OP_CALL, 24);
         unsigned parts = (unsigned)(h[i] >> 48);
         ctl_split(CB(c), (h[i] & 1) && parts ? parts : 1);

@@ -14,6 +14,8 @@ extern int nvn_cmd_call_resolve_rec(const void *, uint32_t, uint64_t *);
 extern unsigned s2a_hle_test_shl_index(uint64_t dev);
 extern unsigned s2a_hle_test_shl_matches(uint64_t dev);
 extern uint64_t s2a_hle_test_shl_slow(void);
+extern uint64_t s2a_hle_test_call_slow(void);
+extern uint64_t s2a_hle_test_call_device(uint64_t handle);
 extern void s2a_hle_test_shl_record(uint64_t dev, uint64_t handle, int end);
 extern void s2a_hle_test_shl_shutdown(void);
 extern int hle_snap_save(FILE *);
@@ -108,6 +110,32 @@ static void call_cache_collisions(const uint64_t dev[CACHE_TEST_KEYS]) {
     s2a_hle_test_shl_shutdown();
 }
 
+static void call_device_hot(const uint64_t handles[CACHE_TEST_KEYS]) {
+    phase = "CALL 录制侧，活句柄含地址为零的共享录制，热查不进锁";
+    s2a_hle_test_shl_record(0, handles[0], 1);
+    s2a_hle_test_shl_record(0x18000, handles[1], 1);
+    uint64_t slow = s2a_hle_test_call_slow();
+    for (int i = 0; i < 10000; i++) {
+        CHECK(s2a_hle_test_call_device(handles[0]) == 0);
+        CHECK(s2a_hle_test_call_device(handles[1]) == 0x18000);
+    }
+    CHECK(s2a_hle_test_call_slow() == slow);
+    phase = "同组多句柄挤掉最早的条目，回填一次";
+    for (unsigned i = 2; i < CACHE_TEST_KEYS; i++)
+        s2a_hle_test_shl_record(0x18000 + i * 16, handles[i], 1);
+    for (int i = 0; i < 50; i++) CHECK(s2a_hle_test_call_device(handles[1]) == 0x18000);
+    CHECK(s2a_hle_test_call_slow() == slow + 1);
+    s2a_hle_test_shl_record(0x18000, handles[1], 0);
+    CHECK(s2a_hle_test_call_device(handles[1]) == 0);
+    s2a_hle_test_shl_record(0x38000, handles[1], 1);
+    CHECK(s2a_hle_test_call_device(handles[1]) == 0x38000);
+    s2a_hle_test_shl_record(0, handles[1], 1);
+    CHECK(s2a_hle_test_call_device(handles[1]) == 0);
+    s2a_hle_test_shl_shutdown();
+    CHECK(s2a_hle_test_call_device(handles[1]) == 0);
+}
+
+
 static void call_cache_snapshot(uint64_t dev) {
     phase = "快照重装清热键，按恢复后的大表回填";
     const uint64_t before = 0x44440, after = 0x55550;
@@ -126,6 +154,8 @@ static void call_cache_snapshot(uint64_t dev) {
     CHECK(hle_snap_ft_restore(NULL) == 0);   // 夹具没有 CPU 后填纹理。
     CHECK(s2a_hle_test_shl_matches(dev) == 0);
     call_expect(0x66660, dev + 0x1000, -1, 0x66660);
+    CHECK(s2a_hle_test_call_device(0x66660) == 0);
+    CHECK(s2a_hle_test_call_device(before) == dev);
     const uint64_t slow = s2a_hle_test_shl_slow();
     call_expect(before, dev, 0, before);
     call_expect(before, dev, 0, before);
@@ -195,6 +225,8 @@ static void *call_cache_reader(void *arg) {
         const uint64_t first = atomic_load(&race->step);
         uint64_t target;
         const int rc = call_lookup(missing, dev, &target);
+        const uint64_t device = s2a_hle_test_call_device(race_handle(first / 2, r->lane));
+        if (device && device != dev) r->torn++;
         const uint64_t last = atomic_load(&race->step);
         if (!((rc == -1 && target == missing) ||
               (rc == 2 && (target & 0xffff) == (race_handle(0, r->lane) & 0xffff) &&
@@ -203,6 +235,7 @@ static void *call_cache_reader(void *arg) {
         r->stable++;
         const uint64_t round = first / 2;
         const int live = round % CLEAR_PERIOD && round % READERS != r->lane;
+        if (device != (live ? dev : 0)) r->stale++;
         if (live ? rc != 2 || target != race_handle(round, r->lane) : rc != -1 || target != missing) r->stale++;
     }
     return NULL;
@@ -241,15 +274,90 @@ static void call_cache_stress(const uint64_t dev[CACHE_TEST_KEYS]) {
     s2a_hle_test_shl_shutdown();
 }
 
+extern void s2a_hle_test_index_span(uintptr_t lo, uintptr_t hi);
+extern int s2a_hle_test_span_probe(uintptr_t lo, uintptr_t hi);
+extern void s2a_hle_test_span_write(uintptr_t lo, uintptr_t hi);
+extern uint64_t s2a_hle_cmdshadow_live(void);
+
+static void span_lifetime(void) {
+    phase = "命令区间：同页、哈希碰撞、跨页、重录";
+    // Distinct 4 KiB pages in the same sh_hash bucket. All ranges below are half-open.
+    const uintptr_t a = 0x2000u << 12, b = 0x14511u << 12;
+    CHECK(!s2a_hle_test_span_probe(a, a));
+    CHECK(s2a_hle_test_span_probe(a, a + (1u << 28) + 1));
+    s2a_hle_test_index_span(a + 63, a + 65);
+    s2a_hle_test_index_span(b + 192, b + 256);
+    CHECK(s2a_hle_cmdshadow_live() == 2);
+    CHECK(s2a_hle_test_span_probe(a, a + 1));   // possible overlap in the same 64-byte block
+    s2a_hle_test_span_write(a, a + 63);
+    CHECK(s2a_hle_cmdshadow_live() == 2);
+    CHECK(!s2a_hle_test_span_probe(a + 128, a + 192));
+    CHECK(s2a_hle_test_span_probe(a + 192, a + 193));   // hash collision alone must not kill the other recording
+    s2a_hle_test_span_write(a + 192, a + 193);
+    CHECK(s2a_hle_cmdshadow_live() == 2);
+    s2a_hle_test_span_write(a + 64, a + 65);
+    CHECK(s2a_hle_cmdshadow_live() == 1);
+    CHECK(!s2a_hle_test_span_probe(a + 63, a + 64));
+    s2a_hle_test_span_write(b + 255, b + 256);
+    CHECK(s2a_hle_cmdshadow_live() == 0);
+
+    s2a_hle_test_index_span(a + 4095, a + 8193);
+    CHECK(s2a_hle_test_span_probe(a + 4095, a + 4096));
+    CHECK(s2a_hle_test_span_probe(a + 4130, a + 4140));
+    CHECK(s2a_hle_test_span_probe(a + 8192, a + 8193));
+    s2a_hle_test_span_write(a + 8193, a + 8256);
+    CHECK(s2a_hle_cmdshadow_live() == 1);
+    s2a_hle_test_span_write(a + 4094, a + 4097);
+    CHECK(s2a_hle_cmdshadow_live() == 0);
+    s2a_hle_test_index_span(a + 4094, a + 4095);
+    s2a_hle_test_span_write(a + 4094, a + 4096);
+    CHECK(s2a_hle_cmdshadow_live() == 0);
+    s2a_hle_test_index_span(a + 1, a + 128);
+    s2a_hle_test_shl_shutdown();
+    CHECK(!s2a_hle_test_span_probe(a + 2, a + 3));
+}
+
+// 直接逐条比半开区间。在索引上交替写入并登记新录制，逐步核对仍存活的数量。
+// 两个起点落到同一桶，序列固定，包含目录重建后跨页段留下的多余标记。
+static void span_sequence(void) {
+    phase = "覆盖索引与逐段扫描一致";
+    enum { N = 64 };
+    struct { uintptr_t lo, hi; } active[N];
+    uint32_t seed = 7;
+    unsigned n = 0, hits = 0;
+    for (unsigned step = 0; step < 4096; step++) {
+        seed = 1664525u * seed + 1013904223u;
+        uintptr_t lo = ((seed & 1 ? 0x2000u : 0x14511u) << 12) + ((seed >> 1) & 8191);
+        uintptr_t hi = lo + 1 + ((seed >> 14) & 511);
+        unsigned keep = 0;
+        for (unsigned i = 0; i < n; i++)
+            if (lo >= active[i].hi || hi <= active[i].lo) active[keep++] = active[i];
+        if (keep < n) { CHECK(s2a_hle_test_span_probe(lo, hi)); hits++; }
+        s2a_hle_test_span_write(lo, hi);
+        CHECK(s2a_hle_cmdshadow_live() == keep);
+        n = keep;
+        if (n < N && (seed >> 30)) {
+            s2a_hle_test_index_span(lo, hi);
+            active[n].lo = lo; active[n++].hi = hi;
+        }
+    }
+    CHECK(hits > 1000);
+    printf("区间对照 4096 轮，精确相交 %u 轮\n", hits);
+    s2a_hle_test_shl_shutdown();
+}
+
 int main(void) {
     uint64_t dev[CACHE_TEST_KEYS];
     phase = "同组地址夹具";
     colliding_devs(dev);
     call_cache_lifetime(dev);
     call_cache_collisions(dev);
+    call_device_hot(dev);
     call_cache_snapshot(dev[0]);
     frame_commands(dev);
     call_cache_stress(dev);
+    span_lifetime();
+    span_sequence();
     printf("✓ t_nvn_shl_cache：%u 项，0 不符\n", checks);
     return 0;
 }
