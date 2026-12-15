@@ -9117,18 +9117,21 @@ static int tex_swap_storage(id<MTLTexture> base, id<MTLTexture> w) {
     defer_obj_release(base);   // out of the residency set once the submissions that used it complete
     return n;
 }
-static int tex_widen(const tex_t *t, NSUInteger r, NSUInteger rh) {   // 1 = the storage is r wide and rh high now (canvas units: a storage the internal resolution scaled is r × s, nvn_rscale.inc)
+// exact (D-Z5RG #3241 / #2953 ②: a runtime screen change, widen_glue.inc wd_reaspect_to): the storage becomes exactly r × rh, smaller included. Kept capacity
+//   past the new request (portrait 1280×1210 → landscape asks 1564×720 → 1564×1210) holds the old aspect's picture: the core draws only the request, while copies and
+//   samplers span the whole storage, so landscape read stale portrait rows (white, torn) and back in portrait the extra 284 columns (mosaic, never recovering)
+static int tex_resize(const tex_t *t, NSUInteger r, NSUInteger rh, int exact) {
     id<MTLTexture> base = tex_mtl(t);
     if (!base) return 0;
     tex_extent cur = tex_extent_at(t, base, 0, 0);
-    if (cur.canvas.width >= r && cur.canvas.height >= rh) return 1;
-    tex_extent extent = tex_extent_grow(t, base, r, rh);
+    if (exact ? cur.canvas.width == r && cur.canvas.height == rh : cur.canvas.width >= r && cur.canvas.height >= rh) return 1;
+    tex_extent extent = exact ? tex_extent_fit(t, base, r, rh) : tex_extent_grow(t, base, r, rh);
     // internal resolution: the widened canvas × s would pass the device's texture limit (Metal asserts on such a descriptor) → the storage goes back to 1 first and is widened unscaled
     //   (a storage scaled to fit the limit at creation cannot go back: rs_rescale_to refuses, and it is not widened)
     if (rs_state(base) == RS_SCALED && ((rs_up_on() && (extent.physical.width > rs_tex_max() || extent.physical.height > rs_tex_max())) || extent.physical.width > rs_dev_max() || extent.physical.height > rs_dev_max())) {
         rs_rescale(base, 0, "放宽后放大超过贴图上限"); base = tex_mtl(t);
         if (!base || rs_state(base) == RS_SCALED) { RED_ONCE(189, "widen: scaled render target ser=%llu not widened: %lux%lu is past the texture limit and it could not go back to 1", (unsigned long long)t->serial, (unsigned long)extent.physical.width, (unsigned long)extent.physical.height); return 0; }
-        extent = tex_extent_grow(t, base, r, rh);
+        extent = exact ? tex_extent_fit(t, base, r, rh) : tex_extent_grow(t, base, r, rh);
     }
     int scaled = rs_state(base) == RS_SCALED; double ws = rs_of(base); NSUInteger cw = extent.canvas.width, ch = extent.canvas.height;
     r = extent.physical.width; rh = extent.physical.height;
@@ -9152,12 +9155,13 @@ static int tex_widen(const tex_t *t, NSUInteger r, NSUInteger rh) {   // 1 = the
     NSUInteger slices = base.arrayLength * (base.textureType == MTLTextureTypeCube || base.textureType == MTLTextureTypeCubeArray ? 6 : 1);
     for (NSUInteger l = 0; l < base.mipmapLevelCount; l++)
         for (NSUInteger sl = 0; sl < slices; sl++)
-            enc_b_copy_texture(b, base, sl, l, MTLOriginMake(0, 0, 0), MTLSizeMake(MAX(base.width >> l, 1u), MAX(base.height >> l, 1u), 1), w, sl, l, MTLOriginMake(0, 0, 0));
+            enc_b_copy_texture(b, base, sl, l, MTLOriginMake(0, 0, 0), MTLSizeMake(MAX(MIN(base.width, w.width) >> l, 1u), MAX(MIN(base.height, w.height) >> l, 1u), 1), w, sl, l, MTLOriginMake(0, 0, 0));   // exact may shrink: the overlap
     int n = tex_swap_storage(base, w);   // 打包贴图换的是 NvPkg 自己的 tex（tex_swap_storage 里）
-    if (g_wd_widened++ < 8) MLOG("widen: render target storage ser=%llu %lux%lu format %lu widened to %lux%lu (%d table entries moved)", (unsigned long long)t->serial, (unsigned long)base.width,
-                                 (unsigned long)base.height, (unsigned long)base.pixelFormat, (unsigned long)r, (unsigned long)rh, n);
+    if (g_wd_widened++ < 8) MLOG("widen: render target storage ser=%llu %lux%lu format %lu %s %lux%lu (%d table entries moved)", (unsigned long long)t->serial, (unsigned long)base.width,
+                                 (unsigned long)base.height, (unsigned long)base.pixelFormat, exact ? "fitted to" : "widened to", (unsigned long)r, (unsigned long)rh, n);
     return 1;
 }
+static int tex_widen(const tex_t *t, NSUInteger r, NSUInteger rh) { return tex_resize(t, r, rh, 0); }   // 1 = the storage is at least r wide and rh high now (canvas units: a storage the internal resolution scaled is r × s, nvn_rscale.inc)
 static tex_size attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const view_t *v, int has_v) {
     id<MTLTexture> base = tex_mtl(t); a.texture = base;
     tex_extent extent = tex_extent_at(t, base, has_v && v->set_levels ? v->base_level : 0, has_v && v->set_layers ? v->min_layer : 0);
