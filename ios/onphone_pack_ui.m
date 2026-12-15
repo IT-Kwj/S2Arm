@@ -369,8 +369,10 @@ static S2AOnPhonePickDelegate *g_pick;
 static void present_picker(int keys) {
     if (!g_pick) g_pick = [S2AOnPhonePickDelegate new];
     g_pick.keys = keys;
-    // 原件任何文件都能选（.nsp / .nsz / .xci / .xcz 没有系统类型，分享来的扩展名也可能被改；不是游戏文件时解包报真原因）；原地打开不拷贝
-    UIDocumentPickerViewController *p = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeData] asCopy:keys ? YES : NO];
+    // 原件任何文件都能选（.nsp / .nsz / .xci / .xcz 没有系统类型，分享来的扩展名也可能被改；不是游戏文件时解包报真原因）；原地打开不拷贝。
+    //   类型给 UTTypeItem 不给 UTTypeData：机上别的 App 可以给这些扩展名登记自己的类型，登记的类型不一定声明属于 public.data，
+    //   按 UTTypeData 筛时那份文件点了没反应、选择器不回调（#3230：本机文件 App 里的 xci，6 次弹出 0 次回调，密钥那次照常）
+    UIDocumentPickerViewController *p = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeItem] asCopy:keys ? YES : NO];
     p.delegate = g_pick; p.allowsMultipleSelection = !keys;
     s2a_present_picker(top_vc(), p, keys ? "onphone-keys" : "onphone-src");
 }
