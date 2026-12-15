@@ -326,7 +326,7 @@ uint64_t rp_pool_mirror_epoch(const uint8_t *mem, uint64_t size) {
 }
 int rp_pool_count(void) { pthread_mutex_lock(&g_mu); int n = g_npool; pthread_mutex_unlock(&g_mu); return n; }
 uint64_t rp_pool_fast_hits(void) { return pool_tls_cur()->fast_hits; }
-void nvn_be_pool_addressed(const void *mem, uint64_t size) { (void)mem; (void)size; }   // 原始全局内存表：翻译器的裸地址访问接上时用
+int nvn_be_pool_addressed(const void *mem, uint64_t size) { (void)mem; (void)size; return 0; }   // 回放后端没有原始池表，不给前端登记覆盖范围
 
 // ---------- 贴图：初始化只登记序号，建图在首次使用（nvn_mtl.m:2597 / :4113）----------
 // 弱链接[replay]：rp_tex_pre_reg

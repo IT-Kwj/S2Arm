@@ -1194,9 +1194,9 @@ static _Atomic uint64_t g_reg_gen = 1;   // Change generation of memory pool / t
 static struct { uintptr_t lo, hi; } *g_addr; static int g_naddr, g_addr_cap;
 static int addr_first(uintptr_t lo) { int a = 0, b = g_naddr; while (a < b) { int m = (a + b) / 2; if (g_addr[m].hi <= lo) a = m + 1; else b = m; } return a; }   // the first range that ends after lo
 static int addr_meets(uintptr_t lo, uintptr_t hi) { int i = addr_first(lo); return i < g_naddr && g_addr[i].lo < hi; }
-void nvn_be_pool_addressed(const void *mem, uint64_t size) {
+int nvn_be_pool_addressed(const void *mem, uint64_t size) {
     uintptr_t lo = (uintptr_t)mem, hi = lo + (size ? size : 1);
-    if (!mem) return;
+    if (!mem || hi <= lo) return 0;
     pthread_mutex_lock(&g_mu);
     int i = addr_first(lo);
     if (i == g_naddr || g_addr[i].lo > lo || g_addr[i].hi < hi) {
@@ -1204,13 +1204,14 @@ void nvn_be_pool_addressed(const void *mem, uint64_t size) {
         int j = i;
         while (j < g_naddr && g_addr[j].lo <= hi) { lo = MIN(lo, g_addr[j].lo); hi = MAX(hi, g_addr[j].hi); j++; }
         if (i == j && g_naddr == g_addr_cap) { int c = g_addr_cap ? g_addr_cap * 2 : 256;
-            if (!GROW(g_addr, (size_t)c * sizeof *g_addr, "addressed pool ranges")) { pthread_mutex_unlock(&g_mu); { static int said; if (!said++) MLOG("【红】 raw global memory: the addressed pool range table could not grow: pool %p+%#llx stays out of the pool table", mem, (unsigned long long)size); } return; }
+            if (!GROW(g_addr, (size_t)c * sizeof *g_addr, "addressed pool ranges")) { pthread_mutex_unlock(&g_mu); { static int said; if (!said++) MLOG("【红】 raw global memory: the addressed pool range table could not grow: pool %p+%#llx stays out of the pool table", mem, (unsigned long long)size); } return 0; }
             g_addr_cap = c; }
         if (j != i + 1) memmove(g_addr + i + 1, g_addr + j, (size_t)(g_naddr - j) * sizeof *g_addr);
         g_naddr += 1 - (j - i); g_addr[i].lo = lo; g_addr[i].hi = hi;
         atomic_fetch_add(&g_pool_gen, 1); atomic_fetch_add(&g_gmem_pgen, 1);   // the pool table rebuilds before the next draw that uses it (gmem_map)
     }
     pthread_mutex_unlock(&g_mu);
+    return 1;
 }
 // On-demand residency of memory pools: putting a zero-copy buffer into the residency set makes iOS read the whole pool into memory and pin it as wired, even a pool the game never uses
 // (they measured on a 17 Pro Max a 512 MB render-target pool addressed 0 times in a run, with about 530 MB more device wired memory; a 4 GB A14 was ended by the system within seconds of launch because of it).

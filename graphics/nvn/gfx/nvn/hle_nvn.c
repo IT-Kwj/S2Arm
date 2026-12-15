@@ -493,8 +493,18 @@ void nvn_gva_restore(const uint64_t *t, int n) {
     pthread_rwlock_unlock(&g_gva_lk);
 }
 // 驱动给出 GPU 地址的地方（缓冲 Initialize、池 / 缓冲 / 纹理取地址）都记一笔：原始全局内存（着色器从内存读出地址再访问）只够得着游戏手里有地址的池，
-//   宿主的原始池表只收这些池（nvn_mtl.m gmem_map，同上游参考实现（MIT）pool_mark_addressed）。同线程连续同一个池只记一次
-static void pool_mark_addressed(const pool_t *o) { static __thread const uint8_t *last; if (o && o->mem && o->mem != last) { last = o->mem; nvn_be_pool_addressed(o->mem, o->size); } }
+//   宿主的原始池表只收这些池（nvn_mtl.m gmem_map，同上游参考实现（MIT）pool_mark_addressed）。g_addr 中登记过的区间只会合并扩大。
+static void pool_mark_addressed(const pool_t *o) {
+    if (!o || !o->mem) return;
+    // 只记后端已经登记成功的长度。相同起点的新池可能更大，扩表失败后也必须能重试。
+    static _Thread_local struct { const uint8_t *mem; uint64_t size; } recent[32];
+    unsigned slot = (unsigned)((((uintptr_t)o->mem >> 12) * UINT64_C(0x9e3779b97f4a7c15)) >> 59);
+    if (recent[slot].mem == o->mem && recent[slot].size >= o->size) return;
+    if (nvn_be_pool_addressed(o->mem, o->size)) {
+        recent[slot].mem = o->mem;
+        recent[slot].size = o->size;
+    }
+}
 static inline uint64_t pool_ga(const pool_t *o) { pool_mark_addressed(o); return o->gva ? o->gva : (uint64_t)(uintptr_t)o->mem; }   // 池的缓冲区地址（游戏看到的）
 #define GA(a) nvn_ga2ca(a)
 
