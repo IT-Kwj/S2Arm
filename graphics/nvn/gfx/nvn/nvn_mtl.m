@@ -7521,8 +7521,15 @@ static void pkg_gpu_wrote(const tex_t *t, unsigned level, unsigned layer0, unsig
 // Partial re-upload into the texture itself (pages the CPU wrote after the GPU, see NvPkg pgpu): each rectangle's level / layer is deswizzled from guest memory once, only the rectangles go to the texture
 typedef struct { unsigned level, layer; uint32_t x, y, w, h; } up_rect;
 typedef struct { up_rect *r; int n, cap; } rect_list;
+enum { RECT_LOOKBACK = 64 };
 static void rect_add(void *u, unsigned level, unsigned layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
-    rect_list *L = u; if (L->n == L->cap) { int nc = L->cap ? 2 * L->cap : 16; up_rect *nr = realloc(L->r, (size_t)nc * sizeof *nr); if (!nr) return; L->r = nr; L->cap = nc; }
+    rect_list *L = u;
+    // A 3D or deep-tiled level comes back whole for every page of it (tex_bytes_rects): copy it once, not once per page. 0100606026F12000's 1024x1024x64 volume had 1877 changed pages,
+    //   1877 copies of 64 MB in one batch = 120 GB, and the GPU took about 5 s over them. Pages come in order, so a repeat is among the last few (levels and layers sharing a page)
+    //   Safe to drop: the list lives within one check of one texture, and the level is read out of guest memory once, right after the list is made (pkg_upload_rects), so equal
+    //   rectangles are the same bytes copied twice. No draw lies between them; a write seen by a later check makes a new list and a new copy
+    for (int i = L->n - 1, k = 0; i >= 0 && k < RECT_LOOKBACK; i--, k++) { const up_rect *q = &L->r[i]; if (q->level == level && q->layer == layer && q->x == x && q->y == y && q->w == w && q->h == h) return; }
+    if (L->n == L->cap) { int nc = L->cap ? 2 * L->cap : 16; up_rect *nr = realloc(L->r, (size_t)nc * sizeof *nr); if (!nr) return; L->r = nr; L->cap = nc; }
     L->r[L->n++] = (up_rect){level, layer, x, y, w, h};
 }
 static int pkg_upload_rects(const tex_t *t, id<MTLTexture> mt, const rect_list *L) {   // 0 = done
@@ -26063,6 +26070,16 @@ int mtl_rect_selftest(char *why, size_t n) {
     g.n = 0; tex_bytes_rects(&t, 0, t.L.size, rect_got_add, &g);   // the whole storage: every block row as full-width rectangles, covering all 256 rows
     uint32_t rows = 0; for (int i = 0; i < g.n; i++) { if (g.r[i].x || g.r[i].w != 256) { snprintf(why, n, "whole storage: rect %d at x %u width %u", i, g.r[i].x, g.r[i].w); return 1; } rows += g.r[i].h; }
     if (rows != 256) { snprintf(why, n, "whole storage covers %u rows (want 256)", rows); return 1; }
+    {   // a volume's level is one rectangle however many of its pages changed (2 levels here, so 2 rectangles: each level is its own copy); a 2D texture's pages keep every rectangle they need
+        tex_t v; memset(&v, 0, sizeof v); v.d.target = NVN_TEXTURE_TARGET_3D; v.d.format = NVN_FORMAT_R8; v.d.width = v.d.height = 256; v.d.depth = 64; v.d.levels = 2; nvn_tex_layout(&v.d, &v.L);
+        rect_list L = {0}; int pages = 0; for (uint64_t a = 0; a < v.L.size; a += 4096, pages++) tex_bytes_rects(&v, a, MIN(a + 4096, v.L.size), rect_add, &L);
+        int l0 = 0, l1 = 0; for (int i = 0; i < L.n; i++) { l0 += L.r[i].level == 0 && L.r[i].w == 256; l1 += L.r[i].level == 1 && L.r[i].w == 128; }
+        int total = L.n; free(L.r); if (pages < 1000 || total != 2 || l0 != 1 || l1 != 1) { snprintf(why, n, "3D 256x256x64 in 2 levels, %d pages changed: %d rects, level 0 %d, level 1 %d (want 2, 1, 1)", pages, total, l0, l1); return 1; }
+        rect_list P = {0}; for (uint64_t a = 0; a < t.L.size; a += 4096) tex_bytes_rects(&t, a, MIN(a + 4096, t.L.size), rect_add, &P);
+        static uint8_t seen[256][256]; memset(seen, 0, sizeof seen); for (int i = 0; i < P.n; i++) for (uint32_t y = P.r[i].y; y < P.r[i].y + P.r[i].h; y++) memset(&seen[y][P.r[i].x], 1, P.r[i].w);
+        free(P.r); uint32_t miss = 0; for (int y = 0; y < 256; y++) for (int x = 0; x < 256; x++) miss += !seen[y][x];
+        if (miss) { snprintf(why, n, "2D 256x256 taken page by page: %u texels in no rectangle (want 0)", miss); return 1; }
+    }
     snprintf(why, n, "tileH %u: GOB column 1 = rect 16,0 16x%u (the deswizzler agrees texel for texel), a byte in row 1 column 3 = 48,%u, rect 20,%u 5x5 = one block's bytes, whole storage = 256 full rows", th, MIN(rh, 256u), rh, rh + 2);
     return 0;
 }
