@@ -36,7 +36,8 @@ G=0; R=0; WHY=; DET=; TM=; BON=0; TC=
 #   （缺省核数一半），各组输出进临时目录，跑完按原顺序判。NVN 组共用的前置（宿主对象 / libnvn / 宽屏核心）先由 native-test-prereq 建一次，
 #   各组带 NVN_TEST_PREBUILT=1 不再各自 FORCE 重入（并行时会同时写同一个库）。对负载 / 计时敏感、偶发过的组（SER）放最后串行跑
 SER=" thread thread_plat svc_mem vawin vawin_ios26 "   # 11-19：nvn_bufreg_rate 改判登记表步数比、不再比墙钟，不怕抢核，移出串行组
-J=${NATIVE_GATE_J:-$(( $(sysctl -n hw.ncpu 2> /dev/null || nproc 2> /dev/null || echo 4) / 2 ))}; [ "$J" -ge 1 ] 2> /dev/null || J=1
+# 12-14：门禁里取 S2A_CPU_GATE（门禁按台核数 ÷ 槽数给这一步的核）；原先一律核数一半，门禁机多槽时各步叠起来超订
+J=${NATIVE_GATE_J:-${S2A_CPU_GATE:-$(( $(sysctl -n hw.ncpu 2> /dev/null || nproc 2> /dev/null || echo 4) / 2 ))}}; [ "$J" -ge 1 ] 2> /dev/null || J=1
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/s2a_native_gate_XXXXXX"); trap 'rm -rf "$OUT"' EXIT
 # 整步被外面停掉（门禁无进展看门狗、步时限发 TERM）时先说清还有哪几组在跑、各跑了多久、输出尾巴，再退：原先 EXIT 只删临时目录，
 #   11-19 两轮「挂死：连续 300 秒无进展」的红里看不出是哪一组挂住（每组本有 GT 秒时限，看门狗先到说明那组的进程收不掉）
