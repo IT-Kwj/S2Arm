@@ -709,21 +709,22 @@ namespace S2Arm.Gfx.Widen
             ulong runs = 0;
             if (!whole && cache)
             {
-                // 长段只动首尾一个向量时，至多重判一个矩阵窗口。直接查，避免为它把整段拿来比对。
-                bool edge = src.Length > 512 && _chg.Count == 1 &&
+                // 只动首尾一个向量时，至多重判一个矩阵窗口。直接查，避免为它把整段拿来比对。
+                bool edge = _chg.Count == 1 &&
                     (_chg[0].Hi == offset + 16 || _chg[0].Lo == offset + src.Length - 16);
-                cache = !edge && src.Length >= 256 && _chg.Count is >= 1 and <= 4 && !b.OverlapsHit(offset, offset + src.Length);
-                if (cache) foreach (var (lo, hi) in _chg)
-                {
-                    if (lo < offset || hi <= lo || hi > offset + src.Length || ((lo | hi) & 15) != 0) { cache = false; break; }
-                    runs = (runs << 16) | ((uint)(lo - offset) << 4) | ((uint)(hi - offset) >> 4);
-                }
+                cache = !edge && src.Length >= 256 && _chg.Count is >= 1 and <= 4 && (b.Hits.Count == 0 || !b.OverlapsHit(offset, offset + src.Length));
             }
             ref int misses = ref (whole ? ref _wholeMisses : ref _partialMisses);
             if (cache && misses >= MissInterval)
             {
                 if (++misses < MissInterval + ProbeEvery) cache = false;
                 else misses = MissInterval;
+            }
+            // 本笔不查表时省去区间编码。
+            if (cache && !whole) foreach (var (lo, hi) in _chg)
+            {
+                if (lo < offset || hi <= lo || hi > offset + src.Length || ((lo | hi) & 15) != 0) { cache = false; break; }
+                runs = (runs << 16) | ((uint)(lo - offset) << 4) | ((uint)(hi - offset) >> 4);
             }
             int k = 0, prior = b.Hits.Count;
             long tick = _rw.CameraTick, view = _rw.ViewTests;
@@ -844,6 +845,8 @@ namespace S2Arm.Gfx.Widen
         /// C、A 两行各登记一条命中（16 字节：C' = C − pad·A、A' = k·A）。三行都要在这次上传里（同矩阵窗口）。只变了 A 或只变了 C 时另一行上的旧命中不会被 DropHits 丢掉，按新值重算替换。</summary>
         void ScanRays(CbufShadow.Buf b, ReadOnlySpan<byte> src, int offset, int lo, int hi)
         {
+            // 本笔先判矩阵，再看有没有镜头。没有已登记镜头时，每对步长都不可能成立。
+            if (_rw.Cameras == 0) return;
             int end = offset + src.Length, first = (offset + 15) & ~15;
             // A 在 p、B 在 p+16、C 最远在 p−32 / p+80：碰到 [lo, hi) 的 p 在 (lo − 96, hi + 32)
             for (int p = Math.Max(first, (lo - 80) & ~15); p < hi + 32 && p + 32 <= end; p += 16)

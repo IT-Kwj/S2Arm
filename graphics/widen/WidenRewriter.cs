@@ -757,6 +757,7 @@ namespace S2Arm.Gfx.Widen
         // C 在 A 前两行到后四行里：C·A / |A|² ≈ −W/2（±3%：前向与 A、B 不严格正交，巫师3 差 6 像素）、|C|² ≈ 1 + tanX² + tanY²（±5%）。
 
         /// <summary>行 a、b（各 4 个浮点）是不是某个透视镜头的像素步长对；是则给出画布宽高（整数）与该镜头 tanX、tanY。</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool RayBasis(ReadOnlySpan<float> a, ReadOnlySpan<float> b, out int w, out int h, out float tanX, out float tanY)
         {
             w = h = 0; tanX = tanY = 0;
@@ -767,6 +768,12 @@ namespace S2Arm.Gfx.Widen
             if (MathF.Abs(la - lb) > 4e-3f * la) return false;
             float ab = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
             if (ab * ab > 4e-6f * la * lb) return false;
+            return MatchRaySize(la, lb, out w, out h, out tanX, out tanY);
+        }
+
+        bool MatchRaySize(float la, float lb, out int w, out int h, out float tanX, out float tanY)
+        {
+            w = h = 0; tanX = tanY = 0;
             float na = MathF.Sqrt(la), nb = MathF.Sqrt(lb);
             for (int i = 0; i < _camN; i++)
             {

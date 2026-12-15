@@ -431,6 +431,18 @@ static class T
             Submit(whole, 68);
             Check(what + "低复用：重新命中后恢复逐笔查询", 0L, Submit(whole, 68));
         }
+        // 小缓冲只改头或尾一粒，重判一个窗口比复制整段快。相同输入换缓冲时也直接判。
+        foreach (int edge in new[] { 0, 240 })
+        {
+            var f = new WidenSession(2346, 1080, false, true, false).Frame;
+            byte[] data = new byte[256];
+            f.OnGuestBound(1, 0, data); f.OnGuestBound(2, 0, data);
+            data[edge] = 1;
+            f.OnGuestBound(1, 0, data);
+            long scanned = f.ScanBytes;
+            f.OnGuestBound(2, 0, data);
+            Check("首尾一粒直接重判，不存全段快照 " + edge, true, f.ScanBytes > scanned);
+        }
         // 变动向量和相对区间相同，邻居不同。用变动段选槽后仍要比较完整的候选字节。
         {
             var f = new WidenSession(2346, 1080, false, true, false).Frame;
@@ -1950,6 +1962,20 @@ static class T
                 return f;
             }
             float[] rows = Rows(1, -959.5f, -539.5f);
+            // 射线在前，首个投影在后。是否有镜头要等这次上传的矩阵判完再看。
+            {
+                var f = new WidenFrame(new WidenRewriter(A0));
+                f.OnCreateTexture(2, 1920, 1080);
+                Check("没有镜头时不匹配射线步长", false, f.Rewriter.RayBasis(rows, rows.AsSpan(4), out _, out _, out _, out _));
+                byte[] data = new byte[128], output = new byte[128];
+                B(rows).CopyTo(data, 0); B(Proj()).CopyTo(data, 64);
+                f.OnGuestBound(1, 0, data);
+                int n = f.Emit(1, 0, data, output);
+                Check("同笔新镜头可供前面的射线使用", true, n == 3 && f.Rewriter.Stats.PixelRay == 1 && f.Rewriter.Stats.PixelStep == 1
+                    && MathF.Abs(BitConverter.ToSingle(output, 48) - (rows[12] - 213 * rows[0])) < 1e-5f);
+                Check("镜头匹配的画布尺寸", true, f.Rewriter.RayBasis(rows, rows.AsSpan(4), out int w, out int h, out _, out _) && w == 1920 && h == 1080);
+                Check("不正交的步长不匹配，失败时不带出尺寸", true, !f.Rewriter.RayBasis(rows, rows, out w, out h, out _, out _) && w == 0 && h == 0);
+            }
             WidenFrame Fr() { var f = new WidenFrame(new WidenRewriter(A0)); f.OnCreateTexture(2, 1920, 1080); f.OnBufferData(9, 0, B(Proj()), new byte[64]); return f; }
             var fr = Fr(); byte[] dst = new byte[64];
             bool sent = fr.OnBufferData(7, 0, B(rows), dst);
