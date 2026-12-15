@@ -45,6 +45,7 @@
 #include "nvn_vk_gpu_time.h"
 #include "../../../runtime/include/s2a_hostapi.h"
 #include "nvn_vk_cold_guard.h"
+#include "nvn_vk_thread.h"   // 会进驱动编译器的线程显式开大栈（BC 解码预热）
 #include "nvn_refl.h"
 #include "../../../graphics/nvn/gfx/tex/nvn_deswizzle.h"
 #include "backend_vulkan_deswizzle_spv.h"
@@ -4300,7 +4301,7 @@ static void bcdec_prewarm_open(void) {
     if (!g.dev->bc_decode_mask || !nvn_plat_flag("nvk_bcdec_prewarm", 1)) return;
     pthread_mutex_lock(&g_bc_mu);
     g.bc_state = BCDEC_RUNNING;
-    if (pthread_create(&g.bc_worker, NULL, bcdec_prewarm_main, NULL) == 0)
+    if (nvk_driver_thread_create(&g.bc_worker, bcdec_prewarm_main, NULL, 0) == 0)   // 预建 BC 解码计算管线：会进驱动编译器
         g.bc_worker_started = 1;
     else
         g.bc_state = BCDEC_IDLE;   // 起线程失败仍可按首次使用构建
