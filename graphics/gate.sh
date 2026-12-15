@@ -453,6 +453,7 @@ py_items() {
   HOOK_REST=1 job list_arg timeout 120 "$PYV" graphics/tools/direct/tests/t_list_arg.py
   HOOK_REST=1 job direct_unity timeout 300 python3 graphics/tools/direct/tests/t_unity.py   # 原先日志也叫 unity.log，把 shbake t_unity 的证据盖掉了
   HOOK_REST=1 job fout_want timeout 300 python3 graphics/tools/direct/tests/t_fout_want.py
+  HOOK_REST=1 job dshb_sweep timeout 300 python3 graphics/tools/direct/tests/t_dshb_sweep.py   # 被结束的出库留下的 dshb_* 工作目录回收
   need_dmsh_giant && job dmsh_giant timeout 300 python3 graphics/tools/direct/tests/t_dmsh_giant.py
   if has "$RUNG" direct_link; then
     job alpha_ms timeout 300 python3 graphics/tools/direct/tests/t_alpha_ms.py
