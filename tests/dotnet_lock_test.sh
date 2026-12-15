@@ -54,14 +54,16 @@ pkill -f "$T/fake" 2> /dev/null
 ck "⑦ 真 dotnet 留下常驻子进程（睡 60 秒）后，下一份 build 照常跑完（rc=${r7}；锁被子进程继承会等到 20 秒闹钟、rc=142）" '[ $r7 = 0 ]'
 RC=3 NAP=0 "$D" build; r8=$?
 ck "⑧ 包装退出码 = 真 dotnet 退出码（${r8}，应 3）" '[ $r8 = 3 ]'
-# ⑨ 编译并发封顶（11-13）：没自己给 -m 的编译类子命令紧跟子命令补 -m:4；显式 -m / -maxcpucount、S2A_DOTNET_M=0、restore、dotnet x.dll 都不补；S2A_DOTNET_M=6 补 -m:6
+# ⑨ 编译并发封顶（11-13）：没自己给 -m 的编译类子命令紧跟子命令补 -m:4（有 S2A_CPU_GATE 时补它，见 ⑨f）；显式 -m / -maxcpucount、S2A_DOTNET_M=0、restore、dotnet x.dll 都不补；S2A_DOTNET_M=6 补 -m:6
 printf '#!/bin/bash\necho "$*" >> "$ARGF"\n' > $T/argv.sh; chmod +x $T/argv.sh; export ARGF=$T/argf
-m9() { : > $T/argf; env S2A_DOTNET_REAL=$T/argv.sh S2A_DOTNET_LOCK= "$@" > /dev/null 2>&1; cat $T/argf; }
+m9() { : > $T/argf; env -u S2A_CPU_GATE S2A_DOTNET_REAL=$T/argv.sh S2A_DOTNET_LOCK= "$@" > /dev/null 2>&1; cat $T/argf; }   # 门禁步里跑本单测时环境带 S2A_CPU_GATE：先去掉，⑨a–e 测缺省
 ck "⑨a build 无 -m → 补 -m:4（$(m9 "$D" build p.csproj -c Release)）" '[ "$(m9 "$D" build p.csproj -c Release)" = "build -m:4 p.csproj -c Release" ]'
 ck "⑨b 显式 -m:2 不动" '[ "$(m9 "$D" build -m:2 p.csproj)" = "build -m:2 p.csproj" ]'
 ck "⑨c 显式 -maxcpucount:8 / /m 不动" '[ "$(m9 "$D" publish p.csproj -maxcpucount:8)" = "publish p.csproj -maxcpucount:8" ] && [ "$(m9 "$D" msbuild /m p.proj)" = "msbuild /m p.proj" ]'
 ck "⑨d S2A_DOTNET_M=0 不补、=6 补 -m:6" '[ "$(m9 env S2A_DOTNET_M=0 "$D" build p)" = "build p" ] && [ "$(m9 env S2A_DOTNET_M=6 "$D" test p)" = "test -m:6 p" ]'
 ck "⑨e restore / x.dll 不补；-- 之后的 -m 不算" '[ "$(m9 "$D" restore p)" = "restore p" ] && [ "$(m9 "$D" x.dll -m)" = "x.dll -m" ] && [ "$(m9 "$D" test p -- -m)" = "test -m:4 p -- -m" ]'
+# ⑨f 步内分核（12-14）：没给 S2A_DOTNET_M 时按 S2A_CPU_GATE 补（=2 → -m:2）；两个都给时 S2A_DOTNET_M 优先（6 胜 2）
+ck "⑨f S2A_CPU_GATE=2 → 补 -m:2（$(m9 env S2A_CPU_GATE=2 "$D" build p)）；S2A_DOTNET_M=6 优先" '[ "$(m9 env S2A_CPU_GATE=2 "$D" build p)" = "build -m:2 p" ] && [ "$(m9 env S2A_CPU_GATE=2 S2A_DOTNET_M=6 "$D" build p)" = "build -m:6 p" ]'
 # ⑩ 组内并行编 C# 的钩子单独跑时自己接锁（11-23：开发者单独跑 runtime/gate.sh，nxaot 与别的组同编 compat/tree 互踩、NU5026；门禁 tools/gate.sh 有锁）
 for hk in graphics/gate.sh runtime/gate.sh; do
   ck "⑩ $hk 单独跑时接上 C# 编译锁（没有 S2A_DOTNET_LOCK 就自己编包装、导出 DOTNET / S2A_DOTNET_LOCK）" \
