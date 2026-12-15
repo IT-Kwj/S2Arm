@@ -156,7 +156,7 @@ namespace S2Arm.Gfx.Widen
         }
 
         // ---------- 直连：着色器常量读法 ----------
-        readonly List<(CbufUse[] Uses, uint Mask)> _shaders = new() { default };   // 句柄 → 各槽读法（下标 = 槽号，null = 不读）；句柄 0 = 没登记
+        readonly List<(CbufUse[] Uses, uint Mask, ulong[] Prefix)> _shaders = new() { default };   // 句柄 → 各槽读法（下标 = 槽号，null = 不读）；句柄 0 = 没登记
         readonly List<bool> _push = new() { false };
         static readonly CbufUse[] s_unknown = MakeUnknown();
         static CbufUse[] MakeUnknown() { var u = new CbufUse[Slots]; for (int i = 0; i < Slots; i++) u[i] = new CbufUse { Binding = i, Dynamic = true }; return u; }
@@ -167,8 +167,13 @@ namespace S2Arm.Gfx.Widen
             CbufUse[] u = string.IsNullOrEmpty(useText) ? s_unknown : SpirvCbufUseText.Parse(useText, Slots);
             if (u == s_unknown) UnknownShaders++;
             uint mask = 0;   // 登记时保留非空槽，绘制及相机观察时只遍历与绑定的交集
-            for (int i = 0; i < Slots; i++) if (u[i] != null) mask |= 1u << i;
-            _shaders.Add((u, mask)); _push.Add(push);
+            ulong[] prefix = new ulong[Slots];
+            for (int i = 0; i < Slots; i++) if (u[i] != null)
+            {
+                mask |= 1u << i;
+                if (!u[i].Dynamic) foreach (int j in u[i].Indices) if ((uint)j < 64) prefix[i] |= 1UL << j;
+            }
+            _shaders.Add((u, mask, prefix)); _push.Add(push);
             return _shaders.Count - 1;
         }
 
@@ -186,7 +191,7 @@ namespace S2Arm.Gfx.Widen
                 if (onlyStage >= 0 && s != onlyStage) continue;
                 int h = s < shader.Length ? shader[s] : 0;
                 if (h <= 0 || h >= _shaders.Count) continue;
-                var (uses, mask) = _shaders[h];
+                var (uses, mask, prefix) = _shaders[h];
                 for (uint m = _bound[s] & mask; m != 0; m &= m - 1)
                 {
                     int slot = System.Numerics.BitOperations.TrailingZeroCount(m);
@@ -194,7 +199,7 @@ namespace S2Arm.Gfx.Widen
                     // 这段在影子里一个命中都没有：判改写 / 界面正交 / 写回原值对它都是空操作、出数必为 0，不进读列表（10-24 直连真机热点：每个读区间被各处反复查影子表）
                     CbufShadow.Buf sb = b.Buf is { Deleted: false } c && c.Key == b.Key ? c : Frame.Shadow.TryGet(b.Key);
                     if (sb == null || !sb.OverlapsHit(b.Off, b.Off + b.Len, ref b.HitHint)) { _noHit[s] |= 1u << slot; continue; }
-                    _reads[n++] = new CbufRead(b.Key, b.Off, b.Len, uses[slot], b.HitHint);
+                    _reads[n++] = new CbufRead(b.Key, b.Off, b.Len, uses[slot], b.HitHint, prefix[slot]);
                 }
             }
             return n;
@@ -210,7 +215,7 @@ namespace S2Arm.Gfx.Widen
             {
                 int h = s < shader.Length ? shader[s] : 0;
                 if (h <= 0 || h >= _shaders.Count) continue;
-                var (uses, mask) = _shaders[h];
+                var (uses, mask, _) = _shaders[h];
                 for (uint m = _bound[s] & mask; m != 0; m &= m - 1)
                 {
                     int slot = System.Numerics.BitOperations.TrailingZeroCount(m);
@@ -353,7 +358,7 @@ namespace S2Arm.Gfx.Widen
             if (cls == DrawClass.Scene && _depth != 0 && Frame.TargetWide && colorOut && !page)
             {
                 bool ok = Frame.DrawReadCam || wide;
-                if (!ok) foreach (ref readonly CbufRead r in _reads.AsSpan(0, n)) if (r.Use != null && Frame.ReadsWideProjection(r.Buffer, r.Offset, r.Size, r.Use)) { ok = true; break; }
+                if (!ok) foreach (ref readonly CbufRead r in _reads.AsSpan(0, n)) if (r.Use != null && Frame.ReadsKind(r, WidenKind.WideProjection)) { ok = true; break; }
                 if (ok) StretchOk++; else if (m == ViewportMode.ScaleK) StretchRisk++; else if (m == ViewportMode.CenterNative) SqueezeRisk++; else StretchOk++;
             }
             if (m == ViewportMode.CenterNative && _centerSaid < 8 && s_diag)
