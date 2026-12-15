@@ -400,10 +400,27 @@ static void check_fatal_note(char *out, size_t cap) {
 }
 
 // 建计算管线时驱动崩（Mali 族 doing=cpipe）：本线程挂的 SPIR-V 跟在致命行后按十六进制分行写出，玩家诊断包里就有那条着色器
-//   期望值手算：3 字节 01 ab ff → 一行 "[s2a] fatal spv cs=… 1/1 01abff"；2500 字节按每行 1024 字节分 3 行
+//   期望值手算：3 字节 01 ab ff → 一行 "[s2a] fatal spv cs=… 1/1 01abff"；2500 字节按每行 1024 字节分 3 行；
+//   每 16 字节一组空一格（诊断包脱敏把 ≥40 / ≥64 位连续十六进制涂掉），所以最长连续十六进制 = 32，去掉空格逐字节拼回原样
 static const unsigned char g_blob3[3] = {0x01, 0xab, 0xff};
 static unsigned char g_blob_big[2500];
 static void *blob_other_thread(void *arg) { (void)arg; s2a_fatal_note("cpipe cs=ffffffffffffffff"); s2a_fatal_note_blob(g_blob3, sizeof g_blob3); return NULL; }
+// fatal spv 各行第 6 个空格之后是十六进制组：拼回字节写进 dst，返回字节数；顺带量最长连续十六进制
+static size_t spv_rows_join(const char *out, unsigned char *dst, size_t cap, size_t *max_run) {
+    size_t n = 0; *max_run = 0;
+    for (const char *p = strstr(out, "[s2a] fatal spv"); p; p = strstr(p + 1, "[s2a] fatal spv")) {
+        const char *q = p; for (int sp = 0; sp < 6 && *q && *q != '\n'; ++q) if (*q == ' ') ++sp;
+        size_t run = 0; int hi = -1;
+        for (; *q && *q != '\n'; ++q) {
+            if (*q == ' ') { run = 0; continue; }
+            const int v = *q >= 'a' ? *q - 'a' + 10 : *q - '0';
+            if (++run > *max_run) *max_run = run;
+            if (hi < 0) hi = v; else { if (n < cap) dst[n] = (unsigned char)(hi << 4 | v); ++n; hi = -1; }
+        }
+    }
+    return n;
+}
+static unsigned char g_blob_back[4096];
 static void check_fatal_spv(char *out, size_t cap) {
     s2a_fatal_note("cpipe cs=0102030405060708");
     s2a_fatal_note_blob(g_blob3, sizeof g_blob3);
@@ -416,6 +433,11 @@ static void check_fatal_spv(char *out, size_t cap) {
     eq("SPIR-V：2500 字节分 3 行", 3, count_str(out, "[s2a] fatal spv cs=0102030405060708 bytes=2500 "));
     eq("SPIR-V：末行编号 3/3", 1, count_str(out, " 3/3 "));
     eq("SPIR-V：首行以 000102 开头", 1, count_str(out, " 1/3 000102"));
+    eq("SPIR-V：首行 16 字节一组、组间一个空格", 1, count_str(out, " 1/3 000102030405060708090a0b0c0d0e0f 101112131415161718191a1b1c1d1e1f 2021"));
+    { size_t run = 0; const size_t got = spv_rows_join(out, g_blob_back, sizeof g_blob_back, &run);
+      eq("SPIR-V：最长连续十六进制 32 位（低于脱敏的 40 / 64 位门槛）", 32, (long long)run);
+      eq("SPIR-V：三行去空格拼回 2500 字节", 2500, (long long)got);
+      eq("SPIR-V：拼回逐字节等于原件", 0, memcmp(g_blob_back, g_blob_big, sizeof g_blob_big)); }
     s2a_fatal_note(NULL);
     emit_line(out, cap, 0x7000000080, 0, 0, NULL, 0);
     eq("SPIR-V：注记清掉后不再写", 0, count_str(out, "fatal spv"));
