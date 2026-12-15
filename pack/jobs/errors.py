@@ -521,7 +521,7 @@ LOG_CAUSES = (
     (r"配置推导不支持本款", "game_structure_unsupported"),  # 非玩家句
     # 直连库 Metal 一份都没出（Build.cs Metal.Tally）：这台机器上的 Metal 编译器用不了
     (r"Metal 库一份都没出", "metal_unavailable"),  # 非玩家句
-    (r"这台电脑没装好离线着色器（Darling", "metal_unavailable"),  # 非玩家句：Linux 出 iPhone 包缺离线着色器、玩家没选不带着色器库（oneclick_win.py no_shader_gate）
+    (r"需要先安装 Metal 开发工具|需要先安装离线着色器", "metal_unavailable"),  # 非玩家句：出 iPhone / iPad 包开工前核 Metal 工具没过（oneclick_win.py metal_gate，12-15 #3235）
     # 资源包核对（pack/verify.py）：包里那份读出的 SHA 和 pack.py 记进 index 的不一样——同一个文件（NTFS 硬链接 / 克隆）两次读出不同，
     #   多见于读盘不稳定或有程序在改游戏库里的文件；核对已让这几个文件下次重算（11-13 玩家报错原先落成未归类 package_failed）
     (r"SHA 与 index 不符", "package_verify_mismatch"),  # 非玩家句
@@ -796,7 +796,31 @@ def player_words(code, log=None, texts=()):
             if _SHELL_ONLY.search(text):
                 m = _SHELL_BYTES.search(text)
                 return (BASE_SHELL_REASON.format(m["mb"]) if m else BASE_SHELL_REASON_NOSIZE), BASE_SHELL_ADVICE
-    return player_reason(code), None
+    said = player_reason(code)
+    if code in VAGUE:   # 只说得出「哪一步没成」的码：把这一单自己的失败原因接在后面上屏（12-15 维护者：失败页要显示真实原因，#3235 原先只有「出包未完成。」）
+        why = said_cause(log, texts)
+        if why:
+            said += "原因：" + why
+    return said, None
+
+
+# 话术只说「哪一步没成」、说不出为什么的码：上屏时接上这一单的原因原文（said_cause）
+VAGUE = {"package_failed", "configuration_failed", "shader_extract_failed", "compilation_failed", "rewrite_failed",
+         "resource_preparation_failed", "device_install_failed"}
+SAID_CAUSE_CHARS = 300
+
+
+def said_cause(log=None, texts=()):
+    """上屏用的失败原因原文：调用方给的原因（texts 里第一段不是文件路径的文字）优先，其次日志里这一步自己的红行（cause_line）；
+    去掉红行标记、并成一行、截到 SAID_CAUSE_CHARS 字。都没有 → None"""
+    picks = [t for t in texts if isinstance(t, str) and t.strip() and not os.path.isfile(t.strip())]
+    line = next(iter(picks), None) or cause_line(log)
+    if not line:
+        return None
+    for mark in _RED:
+        line = line.replace(mark, " ")
+    line = " ".join(line.split())
+    return line if len(line) <= SAID_CAUSE_CHARS else line[:SAID_CAUSE_CHARS] + "…"
 
 
 def missing_prebuilt(env=None):

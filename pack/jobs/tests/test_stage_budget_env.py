@@ -125,21 +125,18 @@ class StageBudgetEnv(unittest.TestCase):
                         self.assertEqual(actual['J'], str(j))
                         self.assertEqual(actual['S2A_CPU_BAKE'], str(bake))
 
-    def test_windows_without_metal_packs_runtime_only_library(self):
-        # 诊断#9478d5（11-14）不整单退 75；#3235 D-BE46（3707e6648）：缺 Metal 不再返回 None（资源包要件检查整单失败），出运行时现编的空直连库。
-        #   期望手写：direct 返回 out/direct、里面只有一个 b-* 空库；直连库脚本一次都没跑；说一行【黄】（带没找到的目录和「重新出包」）
+    def test_windows_without_metal_stops_and_says_install(self):
+        # 12-15 维护者拍板（#3235）：缺 Metal 不再「不带着色器库照出」（那条路最后核资源包必失败），直连阶段也停、说去装；直连库脚本一次都不跑
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             run = SimpleNamespace(out=root, step=lambda label, action: action(), sh=Mock(), say=Mock(), ev=Mock())
             with patch.object(oneclick_win, 'WIN', True), \
-                 patch.object(oneclick_win, 'metal_exe', return_value=root / 'nometal' / 'metal.exe'):
-                got = oneclick_win.direct(run, root / 'input', 'ios', 4)
-            self.assertEqual(got, root / 'direct')
-            self.assertEqual(len([p for p in got.iterdir() if p.name.startswith('b-')]), 1)
+                 patch.object(oneclick_win, 'metal_exe', return_value=root / 'nometal' / 'metal.exe'), \
+                 self.assertRaises(oneclick_win.Fail) as e:
+                oneclick_win.direct(run, root / 'input', 'ios', 4)
             run.sh.assert_not_called()
-            said = [c.args[0] for c in run.say.call_args_list]
-            self.assertEqual(len(said), 1)
-            self.assertTrue(said[0].startswith('【黄】') and str(root / 'nometal') in said[0] and '重新出包' in said[0], said[0])
+            self.assertIn('需要先安装 Metal 开发工具', str(e.exception))
+            self.assertIn(str(root / 'nometal'), str(e.exception))
 
 if __name__ == '__main__':
     unittest.main()

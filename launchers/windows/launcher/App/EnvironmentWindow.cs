@@ -672,6 +672,7 @@ public sealed partial class EnvironmentWindow : Window
         finally
         {
             EndJob(job); Render();
+            ResumeAfterMetal();
         }
     }
 }

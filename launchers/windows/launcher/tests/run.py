@@ -236,6 +236,12 @@ def main():
                        "--welcome-metal-probe", str(Path(temporary) / "out"), "--data-root=" + str(Path(temporary) / "data")], env)
             if "✓ 欢迎页缺 Metal 不堵门" not in out.stdout:
                 raise RuntimeError("welcome metal probe did not report success")
+        # 出苹果包缺 Metal：开工前提示安装（没有放行按钮）、去安装回欢迎页、装好接着出（12-15 #3235，UI.Snapshots/MetalInstallProbe.cs）
+        with tempfile.TemporaryDirectory(prefix="s2arm-metal-install-probe-") as temporary:
+            out = run([dotnet, "run", "--project", str(probe), "--no-build", "--configuration", "Release", "--",
+                       "--metal-install-probe", str(Path(temporary) / "out"), "--data-root=" + str(Path(temporary) / "data")], env)
+            if "✓ 缺 Metal 提示安装、装好接着出" not in out.stdout:
+                raise RuntimeError("metal install probe did not report success")
         # 安卓入口：游戏库「导出…」/ 欢迎页「下一步」进出包页、批量出包安卓一栏与结果行（UI.Snapshots/AndroidEntryProbe.cs）
         with tempfile.TemporaryDirectory(prefix="s2arm-android-entry-probe-") as temporary:
             out = run([dotnet, "run", "--project", str(probe), "--no-build", "--configuration", "Release", "--",

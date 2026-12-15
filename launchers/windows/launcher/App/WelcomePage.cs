@@ -28,7 +28,7 @@ public sealed partial class EnvironmentWindow
     // PcReady = 可以往下走（真准备好，或检查本身没做成也不拦）；绿勾和「检查全部通过」只给真准备好的（剃刀 W5：没查成也打绿勾、写全部通过，文案对不上）
     private bool PcReady => report is { Ready: true } || EnvironmentUnknown;
     private bool PcChecked => report is { Ready: true };
-    /// <summary>Metal 编译器没就绪但不挡（作业层 winenv IPA_ONLY：只有 iPhone / iPad 包才用，缺了也照出）：欢迎页第一步照常打勾往下走，
+    /// <summary>Metal 编译器没就绪但欢迎页不挡（作业层 winenv IPA_ONLY：只有 iPhone / iPad 包才用，点出这类包时才提示去装，AskInstallMetalAsync）：欢迎页第一步照常打勾往下走，
     ///   这一项留在第一步下面当提示（只出安卓包可以先跳过）；玩家装好切回窗口照样自动重查（EnvironmentWindow Activated）</summary>
     private EnvironmentCheck? MetalHint => report?.Checks.FirstOrDefault(c => c.Id == "metal" && !c.Blocking && c.Status != "ok");
     private bool GamesChosen => pendingImportPaths.Length > 0 || welcomeGameId != null;
