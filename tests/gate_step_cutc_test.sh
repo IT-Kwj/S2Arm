@@ -7,7 +7,7 @@
 set -u
 H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; bad=0
 ok() { echo "通 $1"; }; no() { echo "不通 $1"; bad=1; }
-GS=${S2A_GATE_STEP:-$H/android/tools/gate_step.sh}
+GS=${CUTC_TEST_GATE_STEP:-$H/android/tools/gate_step.sh}
 cat > "$T/agg.sh" <<'SH'
 set -uo pipefail
 source "$1"
