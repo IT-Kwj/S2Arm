@@ -40,12 +40,14 @@ ck "④ 负对照：删掉引用、引在设层之前都被点名" '[ "$(unsim "
 na=$(grep -hE '^# 模拟档不适用' "$here"/standalone/*.sh); badna=$(while IFS= read -r l; do
     [[ "$l" =~ ^\#\ 模拟档不适用\ ([a-z0-9_]+)：.+ ]] && case " $tiers " in (*" ${BASH_REMATCH[1]} "*) continue ;; esac; echo "$l"; done <<< "$na")
 ck "⑤ 不适用声明 $(grep -c . <<< "$na") 条，档名和原因都写对；坏的：${badna:-无}" '[ -z "$badna" ]'
-# 门禁的两步（12-14 拆）：各自真交给 run.sh 的 S2A_VK_PART 合起来 = 整个默认档；两份「门禁只看」一字不差，改一份漏一份就红
-part() { (cd "$T" && rm -rf gate && mkdir -p gate/tests gate/android/tests/vk && cp "$repo/tests/android_vk_test.sh" "$repo/tests/android_vk_fixtures_test.sh" gate/tests/ &&
+# 门禁的五步（12-14 拆：主套件 + 独立夹具 4 份）：各自真交给 run.sh 的 S2A_VK_PART 合起来 = 整个默认档；五份「门禁只看」一字不差，改一份漏一份就红
+part() { (cd "$T" && rm -rf gate && mkdir -p gate/tests gate/android/tests/vk && cp "$repo/tests/android_vk_test.sh" "$repo"/tests/android_vk_fixtures[0-3]_test.sh gate/tests/ &&
     printf 'echo "$S2A_VK_PART"\n' > gate/android/tests/vk/run.sh && env -u S2A_VK_PART -u S2A_ANDROID_VK_REMOTE bash "gate/tests/$1"); }
-parts="$(part android_vk_test.sh) $(part android_vk_fixtures_test.sh)"
+parts="$(part android_vk_test.sh)"; for k in 0 1 2 3; do parts="$parts $(part android_vk_fixtures${k}_test.sh)"; done
 for s in $parts; do S2A_VK_PART=$s bash "$here/run.sh" --list; done | sort > "$T/two"; env -u S2A_VK_PART bash "$here/run.sh" --list | sort > "$T/all"
-ck "⑥ 门禁两步（${parts}）合起来 $(wc -l < "$T/two" | tr -d ' ') 项 = 整个默认档 $(wc -l < "$T/all" | tr -d ' ') 项" '[ -s "$T/all" ] && cmp -s "$T/two" "$T/all"'
+ck "⑥ 门禁五步（${parts}）合起来 $(wc -l < "$T/two" | tr -d ' ') 项 = 整个默认档 $(wc -l < "$T/all" | tr -d ' ') 项" '[ -s "$T/all" ] && cmp -s "$T/two" "$T/all"'
 only() { grep -m1 '^# 门禁只看：' "$1"; }
-ck "⑥ 两步的「门禁只看」相同" '[ -n "$(only "$repo/tests/android_vk_test.sh")" ] && [ "$(only "$repo/tests/android_vk_test.sh")" = "$(only "$repo/tests/android_vk_fixtures_test.sh")" ]'
+for k in 0 1 2 3; do
+    ck "⑥ 夹具第 ${k} 份与主套件的「门禁只看」相同" '[ -n "$(only "$repo/tests/android_vk_test.sh")" ] && [ "$(only "$repo/tests/android_vk_test.sh")" = "$(only "$repo/tests/android_vk_fixtures'"${k}"'_test.sh")" ]'
+done
 [ $bad = 0 ] && echo "✓ sim_shard_test" || { echo "✗ sim_shard_test"; exit 1; }
