@@ -30,7 +30,7 @@ mutations = [
     ('最后一条没就绪就往前找', [('.dev_valid) break;', '.dev_valid) continue;')]),
     ('写回后不减在途', [('if (s->p[i].tracked) { s->p[i].tracked = 0; rpend_done(s->p[i].report); }\n                continue;', 'continue;'), ('if (s->p[i].tracked) rpend_done(s->p[i].report);   // 没执行', 'if (0) rpend_done(s->p[i].report);   // 没执行')]),
     ('失败的提交不减在途', [('if (s->p[i].tracked) rpend_done(s->p[i].report);   // 没执行', 'if (0) rpend_done(s->p[i].report);   // 没执行')]),
-    ('不等', [('while (!(ok = rpend_find(a, 0) < 0) && pthread_cond_timedwait', 'while (0 && pthread_cond_timedwait')]),
+    ('不等', [('while (!(ok = rpend_find(a, 0) < 0) && mono_cond_wait_until', 'while (0 && mono_cond_wait_until')]),
     ('报故障也推', [('if (d->status == NVN_GPU_DONE_OK && d->time_kind', 'if (d->time_kind')]),
 ]
 # 校准时刻在中切段就定了，逐项核对段内和跨提交用例的失败断言。
