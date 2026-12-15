@@ -203,7 +203,7 @@ static int child(int metal3) {
     const uint32_t want_pts = 0x44ffe000u;   // 2047.0f
     const uint32_t sent[4] = {0x0055aa00u, 0x0055aa01u, 0x0055aa02u, 0x0055aa03u};
 
-    // Case 1 + Case 2: back-to-back GPU-written indirect draws (array + indexed + array) then direct instanced draw in ONE pass.
+    // Case 1 + Case 2: one direct draw, then back-to-back GPU-written indirect draws (array + indexed + array) then direct instanced draw in ONE pass.
     uint32_t *ind = (uint32_t *)(storage + IND_OFF);
     // Word offsets: 0..3 arr0, 8..12 idx1, 16..19 arr2, all poisoned with stale CPU baseInstance 0x0badf00d
     uint32_t stale0[4] = {3, 1, 0, 0x0badf00du}; memcpy(ind + 0, stale0, 16);
@@ -219,6 +219,7 @@ static int child(int metal3) {
     API(nvnCommandBufferClearColorui)(&commands, 0, sent, 0xf);
     API(nvnCommandBufferBindProgram)(&commands, p_c0, NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
     API(nvnCommandBufferBindStorageBuffer)(&commands, NVN_SHADER_STAGE_VERTEX, 0, ssbo_addr, SSBO_SIZE);
+    API(nvnCommandBufferDrawElementsInstanced)(&commands, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_INT, 3, ib_addr + 9 * 4, 0, 5, 1);
     API(nvnCommandBufferDrawArraysIndirect)(&commands, NVN_DRAW_PRIMITIVE_TRIANGLES, ind_addr + 0 * 4);
     API(nvnCommandBufferDrawElementsIndirect)(&commands, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_INT, ib_addr, ind_addr + 8 * 4);
     API(nvnCommandBufferDrawArraysIndirect)(&commands, NVN_DRAW_PRIMITIVE_TRIANGLES, ind_addr + 16 * 4);

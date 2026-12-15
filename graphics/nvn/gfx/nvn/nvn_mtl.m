@@ -21040,20 +21040,22 @@ static void mdx_run(const p_draw *dw, const p_draw_idx *di) {
     #undef MDX_TAKE
     mdx_emit_q(q, nq, 0);
 }
-static void mdx_prepass(void) {
+// 返回非零表示在下一次换程序之前就有一笔需要遮罩的间接绘制，可按当前程序一起提前复制 baseInstance。
+static int mdx_prepass(void) {
     g_mdx_pre_n = 0; g_mdx_pre_rem = 0;
-    if (g_enc || g_defer_replaying || !g_exec_next || g_ret_n > 8) return;
+    if (g_enc || g_defer_replaying || !g_exec_next || g_ret_n > 8) return 0;
     id<MTLComputePipelineState> ps; id at;
-    if (!mdx_pipe(&ps, &at)) return;
+    if (!mdx_pipe(&ps, &at)) return 0;
     if (g_mdx_ep != g_mdx_epoch || g_mdx_sub != g_arena_gen || g_mdx_n > MDX_SLOTS / 4) { g_mdx_tag++; g_mdx_n = 0; g_mdx_ep = g_mdx_epoch; g_mdx_sub = g_arena_gen; }
     enum { QMAX = MDX_SLOTS / 4 };
-    static mdx_qent q[QMAX]; int nq = 0;
+    static mdx_qent q[QMAX]; int nq = 0, same_prog = 1;
     uint64_t lo = ~0ull, hi = 0;
     #define MDX_TAKE(IND, CNT, I, W, IB, IT) do { mdx_ent *e_ = mdx_slot((IND), (CNT)); if (e_->tag != g_mdx_tag && nq < QMAX) { *e_ = (mdx_ent){(IND), (CNT), 0, g_mdx_tag, 0}; g_mdx_n++; \
         q[nq].e = e_; q[nq].i = (uint32_t)(I); q[nq].ib = (IB); q[nq].isz = (IT) == 0 ? 1u : (IT) == 1 ? 2u : 4u; q[nq++].words = (W); lo = MIN(lo, MIN((IND), (CNT))); hi = MAX(hi, MAX((IND) + 4 * (W), (CNT) + 4)); } } while (0)
     fz_cursor cur = fz_cursor_from_exec();
     const uint8_t *p; op_hdr h; const void *a;
     for (int guard = 0; guard < 200000 && nq < QMAX && fz_next_md(&cur, &p, &h, &a); guard++) {
+        if (h.op == OP_BIND_PROGRAM && !nq) same_prog = 0;
         if (h.op == OP_SET_RT || h.op == OP_DISPATCH || h.op == OP_COPY_B2B || h.op == OP_CLEAR_BUF || h.op == OP_COPY_T2B || h.op == OP_SIGNAL_EVENT) break;
         if (h.op == OP_BARRIER) { int32_t bits; memcpy(&bits, a, 4); if (bits & NVN_BARRIER_ORDER_INDIRECT_DATA_BIT) break; continue; }
         if (h.op == OP_UPDATE_UB) {
@@ -21082,6 +21084,7 @@ static void mdx_prepass(void) {
     g_mdx_pre_rem = g_mdx_pre_n;
     g_mdx_pre_ep = g_mdx_epoch; g_mdx_pre_sub = g_arena_gen;
     if (nq) mdx_emit_q(q, nq, 1);
+    return nq && same_prog;
 }
 // The draws of one multi-draw are recorded back to back with the same state, and only the first few are live: each one replayed right after the one before it (no op between them,
 // the same open pass) is encoded alone, without the rest of draw's work, which cost a whole draw for each masked one (about 1.5 µs on an M4 Pro, 1,100 a frame in Kamura Village)
@@ -22141,7 +22144,12 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
     g_rp_layered = pr->sh[0] && pr->sh[0]->layer_out;
     if (g_enc && g_pass.layered != g_rp_layered) rp_end();   // a layered pass only for layer-writing vertex shaders (see rp_begin_ex)
     g_noload_mask = g_enc ? 0 : pass_color_unwritten(pr);   // color attachments proven unwritten to this pass's end are not loaded (see g_noload_mask)
-    if (!g_enc) { mdx_prepass(); binst_prepass(); }
+    if (!g_enc) {
+        // 第一遍先直接画、接着才间接画时，等 binst_run 学到读槽会在第一笔间接绘制处拆遍。
+        // 只采用前瞻能证明沿用本程序的需要。实际取用仍由 binst_take 逐项核记录、代号和掩码。
+        if (mdx_prepass() && !g_binst_mask && !g_geo_program && !g_mtk.on && ind_binst_on()) g_binst_mask = binst_need(pr);
+        binst_prepass();
+    }
     id<MTLRenderCommandEncoder> en = rp_begin_ex(mode);
     g_noload_mask = 0;
     g_rp_layered = 0;
