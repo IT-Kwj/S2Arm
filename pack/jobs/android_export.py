@@ -674,10 +674,12 @@ def _phone_file_sha256(adb, serial, path, size):
     return got[0].lower() if got and len(got[0]) == 64 else None
 
 
-def push_direct(adb, serial, local, remote, on_progress=None, say=None):
-    """正常大文件的最快路径：整份直接 `adb push` 到同目录隐藏 .part（手机只写这一遍），轮询手机大小报进度，完成后
-    全文件 SHA-256 两端比对再改名。已有 .part / 同名残留时返回 _FALLBACK，由 push_resumable 走分块断点续传 / 修复；
-    推失败、大小不对、校验不过同样回落，不在这里重造一套错误分类和分块修复。成功 None。"""
+def push_direct(adb, serial, local, remote, on_progress=None, say=None, method="push"):
+    """正常大文件的最快路径：整份直接写到同目录隐藏 .part（手机只写这一遍），轮询手机大小报进度，完成后
+    全文件 SHA-256 两端比对再改名。
+    method="push" 用 `adb push`；method="exec-in" 让 adb 的 stdin 直接接管本地文件流进 `cat >> .part`（不经管道转发、不切块）。
+    已有 .part / 同名残留时返回 _FALLBACK，由 push_resumable 走分块断点续传 / 修复；推失败、大小不对、校验不过同样回落，
+    不在这里重造一套错误分类和分块修复。成功 None。"""
     st = local.stat()
     size = st.st_size
     if size <= 0:
@@ -692,12 +694,24 @@ def push_direct(adb, serial, local, remote, on_progress=None, say=None):
     _stop_writer(adb, serial)
     log = tempfile.TemporaryFile()
     proc = None
+    local_in = None
     try:
         kw = dict(stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         if os.name == "nt":
             kw["creationflags"] = 0x08000000   # CREATE_NO_WINDOW
+        if method == "exec-in":
+            try:
+                local_in = open(local, "rb")
+            except OSError:
+                raise
+            kw["stdin"] = local_in
+            cmd = (f"echo $$ > {PHONE_PID}; {{ cat >> {shlex.quote(part)}; echo \"rc=$?\" >&2; }} "
+                   f"2>{PHONE_LOG}; rm -f {PHONE_PID}")
+            argv = [str(adb), "-s", serial, "exec-in", cmd]
+        else:
+            argv = [str(adb), "-s", serial, "push", str(local), part]
         try:
-            proc = subprocess.Popen([str(adb), "-s", serial, "push", str(local), part], **kw)
+            proc = subprocess.Popen(argv, **kw)
         except OSError:
             return _FALLBACK
         started = moved = time.monotonic()
@@ -749,13 +763,15 @@ def push_direct(adb, serial, local, remote, on_progress=None, say=None):
         if proc is not None and proc.poll() is None:
             proc.kill()
             proc.wait()
+        if local_in is not None:
+            local_in.close()
         log.close()
 
 
 def push_file(adb, serial, local, remote, on_progress=None, say=None, method=None):
-    """推一个文件：method="push"（自动测速选中的快路）先走整文件直接 adb push + 结束后整文件 SHA-256；
-    需要续传 / 修复 / 出错回落时交 push_resumable 分块路径（method="push" 作为恢复路径的首选，失败会自己换 exec-in）。
-    method="exec-in" / 缺省直接用原来的分块路径。进度按已报最大值转发，回落续传时界面不回退。"""
+    """推一个文件：自动测速选中的 method（push / exec-in）正常情况下都先走整文件直接流式写入 + 结束后整文件 SHA-256；
+    需要续传 / 修复 / 出错回落时交 push_resumable 分块路径（沿用该 method 作为恢复路径的首选，失败会自己换另一条）。
+    进度按已报最大值转发，回落续传时界面不回退。"""
     seen = 0
     def forward(done):
         nonlocal seen
@@ -763,11 +779,11 @@ def push_file(adb, serial, local, remote, on_progress=None, say=None, method=Non
         if on_progress is not None:
             on_progress(seen)
     on = forward if on_progress is not None else None
-    if method == "push":
-        text = push_direct(adb, serial, local, remote, on, say)
+    if method in ("push", "exec-in"):
+        text = push_direct(adb, serial, local, remote, on, say, method=method)
         if text is not _FALLBACK:
             return text
-        return push_resumable(adb, serial, local, remote, on, say, method="push")
+        return push_resumable(adb, serial, local, remote, on, say, method=method)
     return push_resumable(adb, serial, local, remote, on, say, method=method)
 
 
