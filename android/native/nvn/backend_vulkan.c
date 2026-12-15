@@ -45,6 +45,7 @@
 #include "nvn_vk_gpu_time.h"
 #include "../../../runtime/include/s2a_hostapi.h"
 #include "nvn_vk_cold_guard.h"
+#include "nvn_vk_thread.h"   // 会进驱动编译器的线程显式开大栈（nvn_vk_dq.inc / backend_vulkan_pre.inc）
 #include "nvn_refl.h"
 #include "../../../graphics/nvn/gfx/tex/nvn_deswizzle.h"
 #include "backend_vulkan_deswizzle_spv.h"

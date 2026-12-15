@@ -7,6 +7,7 @@
 #include "nvn_vk_pipe_warm.h"
 #include "nvn_vk_pipe_demand.h"   // 首遇在编（s2a_warm_progress 的 pending_first）
 #include "nvn_plat.h"
+#include "nvn_vk_thread.h"   // 会进驱动编译器的线程显式开大栈
 #include "../../../graphics/nvn/gfx/nvn/nvn_warm.h"   // 宿主读的进度结构 s2a_warm_state 与速率窗口（两端同一份）
 
 #include <errno.h>
@@ -505,7 +506,7 @@ void nvk_warm_start(void) {
     atomic_store(&g_why, WHY_DONE);
     g_state = W_RUNNING;
     g_live = 1;
-    int rc = pthread_create(&g_th, NULL, warm_main, NULL);
+    int rc = nvk_driver_thread_create(&g_th, warm_main, NULL, 0);   // 预热建管线：会进驱动编译器
     if (rc) {
         g_live = 0;
         g_state = W_IDLE;

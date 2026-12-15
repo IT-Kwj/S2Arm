@@ -256,7 +256,7 @@ static int pre_activate(const struct pre_kind *k, const char *dir, const char *s
                      scope_extra ? scope_extra : "") >= (int)sizeof s->scope) goto done;
     }
     if (!pre_started) {
-        if (pthread_create(&pre_thread, NULL, pre_worker, NULL) != 0) goto done;
+        if (nvk_driver_thread_create(&pre_thread, pre_worker, NULL, 0) != 0) goto done;   // 按清单预建管线：会进驱动编译器
         pre_started = pre_running = 1;
     }
     pre_kicked = 1;
