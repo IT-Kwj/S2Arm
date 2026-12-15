@@ -9,6 +9,7 @@
 #include <time.h>
 
 #include "nvn_pipe_pend.h"
+#include "nvn_vk_thread.h"   // 会进驱动编译器的线程显式开大栈
 #include "nvn_plat.h"     // nvn_plat_flag（debug.s2a.*）
 #include "rp_shader.h"    // rp_shader_prog_borrow/return / struct rp_prog
 #include "nvn_plat.h"     // 已有；nvn_plat_log / nvn_plat_flag
@@ -222,7 +223,7 @@ void nvn_vk_pipe_demand_start(void) {
 #if defined(S2A_NVN_PIPE_DEMAND_TEST)
     atomic_fetch_add_explicit(&g_workers, 1, memory_order_release);
 #endif
-    if (pthread_create(&g_th, NULL, dem_main, (void *)(uintptr_t)gen) != 0) {
+    if (nvk_driver_thread_create(&g_th, dem_main, (void *)(uintptr_t)gen, 0) != 0) {   // 按需建管线：会进驱动编译器
 #if defined(S2A_NVN_PIPE_DEMAND_TEST)
         atomic_fetch_sub_explicit(&g_workers, 1, memory_order_release);
 #endif

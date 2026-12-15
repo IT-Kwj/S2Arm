@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "mono_wait.h"   // 报告读数等待上限按单调钟（nvn_be_report_settle）
 
 void nvn_hle_queue_enter(void *q);   // hle_nvn.c
 void nvn_hle_piece_begun(void);
@@ -1370,10 +1371,10 @@ void nvn_be_report_settle(const void *rec) {
     const uint64_t a = (uint64_t)(uintptr_t)rec;
     pthread_mutex_lock(&g_rpend_mu);
     if (rpend_find(a, 0) < 0) { __atomic_fetch_add(&g_rpend_n[2], 1, __ATOMIC_RELAXED); pthread_mutex_unlock(&g_rpend_mu); return; }
-    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); const uint64_t t = (uint64_t)ts.tv_nsec + g_rpend_cap_ns; ts.tv_sec += (time_t)(t / 1000000000ull); ts.tv_nsec = (long)(t % 1000000000ull);
+    const uint64_t deadline = mono_now_ns() + g_rpend_cap_ns;   // 单调钟：墙上时间校时不让它提前判等满 / 多等（mono_wait.h）
     int ok = 0;
     g_rpend_waiting++;
-    while (!(ok = rpend_find(a, 0) < 0) && pthread_cond_timedwait(&g_rpend_cv, &g_rpend_mu, &ts) != ETIMEDOUT) { }
+    while (!(ok = rpend_find(a, 0) < 0) && mono_cond_wait_until(&g_rpend_cv, &g_rpend_mu, deadline) != ETIMEDOUT) { }
     g_rpend_waiting--;
     if (!ok) ok = rpend_find(a, 0) < 0;
     __atomic_fetch_add(&g_rpend_n[ok ? 0 : 1], 1, __ATOMIC_RELAXED);

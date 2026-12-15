@@ -45,6 +45,7 @@
 #include "nvn_vk_gpu_time.h"
 #include "../../../runtime/include/s2a_hostapi.h"
 #include "nvn_vk_cold_guard.h"
+#include "nvn_vk_thread.h"   // 会进驱动编译器的线程显式开大栈（BC 解码预热）
 #include "nvn_refl.h"
 #include "../../../graphics/nvn/gfx/tex/nvn_deswizzle.h"
 #include "backend_vulkan_deswizzle_spv.h"
@@ -81,6 +82,7 @@
 #include "spirv_frag_fetch.h" // 诊断：反馈采样是不是只读本像素（tile image 可行性，nvk_diag 的 GPUTIME 位开着才算）
 #include "spirv_write_bound.h"
 #include "spirv_compliance.h"   // #1865 统一装载闸：能力 / 扩展 / 存储类字节声明扫描
+#include "spirv_fs_depth_precise.h" // 片元 DepthReplacing 浮点算术补 NoContraction（防 Mesa NIR 代数改写造成 D16 差 1 ULP）
 #include "../capprobe/capprobe.h"
 #include "../../../runtime/src/s2a_sha256.h"
 _Static_assert(NVN_GPU_CONTRACT_VERSION == 33, "核对 Vulkan 后端与新版 NVN GPU 契约");
@@ -2389,6 +2391,7 @@ static void tex_release_memory(VkDevice d, struct nvn_gpu_tex_s *t, int allow_po
     t->mem_offset = 0;
 }
 
+#include "backend_vulkan_pre.inc"         // 跨局预建共用层：贴图 / RT、大池镜像、渲染通道三类都登记在这里
 #include "backend_vulkan_teximg_pre.inc"
 
 // 调用方持 g_mu。贴图 / 视图没有 retired 回调，最后一次引用结束即可销毁。
@@ -4299,7 +4302,7 @@ static void bcdec_prewarm_open(void) {
     if (!g.dev->bc_decode_mask || !nvn_plat_flag("nvk_bcdec_prewarm", 1)) return;
     pthread_mutex_lock(&g_bc_mu);
     g.bc_state = BCDEC_RUNNING;
-    if (pthread_create(&g.bc_worker, NULL, bcdec_prewarm_main, NULL) == 0)
+    if (nvk_driver_thread_create(&g.bc_worker, bcdec_prewarm_main, NULL, 0) == 0)   // 预建 BC 解码计算管线：会进驱动编译器
         g.bc_worker_started = 1;
     else
         g.bc_state = BCDEC_IDLE;   // 起线程失败仍可按首次使用构建
@@ -4329,11 +4332,10 @@ static int bcdec_stop_until(uint64_t deadline) {
 }
 
 #include "backend_vulkan_fp16_probe.inc"
-#include "backend_vulkan_pre.inc"
 #include "backend_vulkan_buf_pre.inc"
 
 static void rpp_open(const char *cache_dir);
-static int rpp_stop_until(uint64_t deadline);
+static void rpp_close(void);
 
 // ---------------------------------------------------------------- 打开 / 关闭 / 能力
 
@@ -4701,18 +4703,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
         pthread_mutex_unlock(&g_mu);
         return fail(err, NVN_GPU_E_TIMEOUT, "close 时限内 BC 解码管线仍在编译（保留资源，可再调一次）");
     }
-    if (!rpp_stop_until(deadline)) {
-        pthread_mutex_lock(&g_mu);
-        g.close_active = 0;
-        pthread_mutex_unlock(&g_mu);
-        return fail(err, NVN_GPU_E_TIMEOUT, "close 时限内 RenderPass 预暖线程仍在收尾（保留资源，可再调一次）");
-    }
-    if (!tip_stop_until(deadline)) {
-        pthread_mutex_lock(&g_mu);
-        g.close_active = 0;
-        pthread_mutex_unlock(&g_mu);
-        return fail(err, NVN_GPU_E_TIMEOUT, "close 时限内空白贴图预建线程仍在收尾（保留资源，可再调一次）");
-    }
+    rpp_close();   // 渲染通道 / 空白贴图预建都挂在共用层，上面 pre_stop_until 已等它们的工作线程退出、清单已落盘
 
     if (g.pending_probe.fence) {
         const uint64_t now = now_ns();
@@ -7138,6 +7129,35 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
                 static unsigned gc_said;
                 if (!__atomic_fetch_add(&gc_said, 1, __ATOMIC_RELAXED)) {
                     char line[320]; snprintf(line, sizeof line, "【红】GS 写认领改写失败（%.200s）：原样交驱动，Adreno 上这类写会重复", gc_why);
+                    nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", line);
+                }
+            }
+        }
+        // 片元 DepthReplacing 浮点精确保序（spirv_fs_depth_precise.h）：
+        //   带 OpExecutionMode DepthReplacing 的片元着色器若未对浮点算术标 NoContraction，Mesa NIR（Turnip / Lavapipe）
+        //   会把 fma(x, -z, x) + z 代数改写为 fma(1 - x, z, x)，在半点附近偏移 1 ULP（如 0x3f191919 → 0x3f19191a，
+        //   D16 0x9918 → 0x9919），导致后续带 NoContraction 的 VS 走 VK_COMPARE_OP_EQUAL 时整片剔除。
+        //   放在 spirv_digest 计算之前，离线库与现编共享同一入口，驱动管线缓存按补丁后 SPIR-V 字节自然区分。
+        //   debug.s2a.nvk_fs_depth_precise=0 仅作排障与同包负对照。
+        if (s->stage == NVN_GPU_SH_FS && nvn_plat_flag("nvk_fs_depth_precise", 1)) {
+            uint32_t *fdp_code = NULL; size_t fdp_bytes = 0; char fdp_why[160] = {0};
+            int fdp_n = s2a_spirv_fs_depth_precise(ci.pCode, ci.codeSize, &fdp_code, &fdp_bytes, fdp_why, sizeof fdp_why);
+            if (fdp_n > 0 && fdp_code) {
+                free(array_code);
+                array_code = fdp_code;
+                ci.pCode = fdp_code;
+                ci.codeSize = fdp_bytes;
+                static unsigned fdp_logs;
+                if (__atomic_fetch_add(&fdp_logs, 1, __ATOMIC_RELAXED) < 16) {
+                    char line[160];
+                    snprintf(line, sizeof line, "fs-depth-precise added=%d words=%zu", fdp_n, fdp_bytes / sizeof(uint32_t));
+                    nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);
+                }
+            } else if (fdp_n < 0) {
+                static unsigned fdp_said;
+                if (__atomic_fetch_add(&fdp_said, 1, __ATOMIC_RELAXED) < 16) {
+                    char line[320];
+                    snprintf(line, sizeof line, "【红】FS DepthReplacing NoContraction 改写失败（%.200s）：原样交驱动", fdp_why);
                     nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", line);
                 }
             }

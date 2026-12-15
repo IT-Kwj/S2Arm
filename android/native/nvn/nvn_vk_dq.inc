@@ -13,6 +13,7 @@
 // 一次提交必须带着它之前录的全部内容。参数拷不了的调用（带不认识的 pNext 链）等队列清空后直接调。
 // 生产者不止一条线程（回放线程、呈现线程），每条记录在自旋锁里写。
 #include "../../../runtime/include/s2a_mono_wait.h"
+#include "nvn_vk_thread.h"   // nvk_driver_thread_create（宿主单测直接 include 本文件，不经 backend_vulkan.c）
 #include <errno.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -1105,13 +1106,12 @@ static void vk_dq_init(VkDevice dev) {
     uint8_t *ring = malloc(dq_RING);
     if (!ring) { VKLOG("【红】两级回放：队列内存分配失败，回放线程自己录"); return; }
     { pthread_condattr_t ca; pthread_condattr_init(&ca); pthread_condattr_setclock(&ca, CLOCK_MONOTONIC); pthread_cond_init(&g_dq_cv, &ca); pthread_condattr_destroy(&ca); }   // 录制线程起来之前：没有人睡在它上面
-    pthread_t t; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    pthread_t t;
     void *creator = NULL;
 #ifdef __ANDROID__
     creator = (void *)(intptr_t)gettid();
 #endif
-    int rc = pthread_create(&t, &at, dq_recorder_main, creator);
-    pthread_attr_destroy(&at);
+    int rc = nvk_driver_thread_create(&t, dq_recorder_main, creator, 1);   // 首遇管线当场建：会进驱动编译器
     if (rc) { free(ring); VKLOG("【红】两级回放：录制线程起不来，回放线程自己录"); return; }
     g_dq_rec_th = t;
     g_dq_ring = ring;

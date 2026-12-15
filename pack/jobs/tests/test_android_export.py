@@ -399,6 +399,47 @@ class TwoPieceTests(unittest.TestCase):
             self.build(c, old)
         self.assertEqual(raised.exception.code, "tool_exit")
 
+    def stage_log_context(self):
+        """一键出包失败前在 --out 下写 light.log（Windows Run.sh 的位置）与 roots/.failed/ 下的改写日志"""
+        c = self.context()
+        self.red = "【红】编排中止：[WinError 1] Invalid function."
+        self.stack = '  File "pack/orch/roots.py", line 120, in _junction\n'
+
+        def run(cmd, log, env=None, cwd=None, on_line=None):
+            out = Path(str(cmd[cmd.index("--out") + 1]))
+            (out / "roots" / ".failed").mkdir(parents=True)
+            (out / "light.log").write_text(self.stack + self.red + "\n", encoding="utf-8")
+            (out / "roots" / ".failed" / "m.rewrite.log").write_text("x\n", encoding="utf-8")
+            Path(log).write_text("【红】light.log：rc=1；" + self.red + "\n", encoding="utf-8")
+            import core
+            raise core.Failure("打安卓包失败（退出码 1）：" + self.red, code="tool_exit")
+        c.run = run
+        return c
+
+    def test_failed_pack_stage_logs_reach_diagnostics(self):
+        """D-H965（Windows 0.8.3）：安卓轻阶段 rc=1，诊断包里只有「编排中止：[WinError 1]」一句，调用栈在 <游戏库>/Android/<款>/light.log，
+        诊断只收私有日志目录。期望：失败后 logs/<任务>-stages/ 里有 light.log（原文含栈）和 .failed 下的改写日志"""
+        c = self.stage_log_context()
+        with self.assertRaises(android_export.Failure):
+            self.build(c)
+        kept = c.private / "logs" / "t1-stages"
+        self.assertEqual((kept / "light.log").read_text(encoding="utf-8"), self.stack + self.red + "\n")
+        self.assertEqual((kept / "m.rewrite.log").read_text(encoding="utf-8"), "x\n")
+
+    def test_negative_control_stage_logs_not_kept_is_caught(self):
+        print('【负对照开始】', flush=True)
+        self.addCleanup(print, '【负对照结束】', flush=True)
+        src = Path(self.adapter.__file__).read_text(encoding="utf-8")
+        call = "copy_stage_logs([out, out / 'roots' / '.failed'], c.private / 'logs' / (c.task + '-stages'))"
+        self.assertEqual(src.count(call), 1)
+        old = types.ModuleType("adapter_without_stage_logs")   # 改前：失败不拷
+        old.__file__ = self.adapter.__file__
+        exec(compile(src.replace(call, "pass"), self.adapter.__file__, "exec"), old.__dict__)
+        c = self.stage_log_context()
+        with self.assertRaises(android_export.Failure):
+            self.build(c, old)
+        self.assertFalse((c.private / "logs" / "t1-stages" / "light.log").exists())
+
     def test_patches_prepared_like_ios_and_reach_oneclick(self):
         """同 iPhone 出包：解包后调 patches.prepare（target = android，按 S 级优化勾选），它写进 env 的补丁索引原样交给一键出包；一键出包从共用解包目录往下（--from-extract）。
         期望手写：prepare 调一次、参数 (程序号, 解包目录, android)；oneclick 的 env 带 S2A_CPATCH_DIRS=/idx/widescreen、命令带 --from-extract <解包目录>"""
