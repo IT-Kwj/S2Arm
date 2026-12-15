@@ -3,9 +3,19 @@
 #include "nvn_vk_program_result.h"
 #include "../direct/jv.h"   // #1434 共用跨度 JSON（原内嵌实现）
 #include "../direct/spirv_storage.h"
+#include "../direct/spirv_gmem.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+// 预编库已经在设备能力检查前降成逻辑寻址；现编在这里执行同一个严格转换。
+// 只认没有任何游戏槽来源的只读哨兵，不能把写日志或其它未实现槽位当成池表。
+static int pool_stage(struct fd_stage *st, const struct fd_binding *b) {
+    if (!st || !st->spirv || b->slot >= 0 || b->count != 1) return -1;
+    int raw = s2a_spirv_declares_cap(st->spirv, st->spirv_bytes, SpvCapabilityPhysicalStorageBufferAddresses);
+    if (raw < 0) return -1;
+    return s2a_spv_gmem(st->spirv, &st->spirv_bytes, (uint32_t)b->set, (uint32_t)b->binding, !raw);
+}
 
 static int fail(char *why, size_t n, const char *text) {
     if (why && n) snprintf(why, n, "%s", text);
@@ -473,7 +483,13 @@ static int parse_binding_list(struct s2a_jv bindings, int v2, struct fd_stage *s
             dst->storage_cb_slot = has_cb_slot ? (int32_t)cb_slot : -1;
             dst->storage_cb_offset = has_cb_off ? (int32_t)cb_off : -1;
             dst->storage_writable = (uint8_t)rw;
-            if (has_nvn) {
+            if (has_cb_slot && cb_slot == 255) {   // 只读池表哨兵（编译器 SbCbSlot 0xff）：现编在这里降成池表内偏移，同预编库
+                if (!has_cb_off || cb_off || rw || has_nvn || has_ubo_ptr || has_ubo_slot || has_ubo_off ||
+                    has_push_slot || has_push_off || dst->stage_idx < 0 || dst->stage_idx >= FD_MAX_STAGES ||
+                    pool_stage(&stages[dst->stage_idx], dst))
+                    return fail(why, why_size, "unsupported graphics pool operation");
+                dst->storage_kind = NVK_STORAGE_GMEM;
+            } else if (has_nvn) {
                 dst->storage_kind = 1;
                 dst->storage_slot = (int8_t)nvn;
             } else if (has_ubo_slot) {
@@ -610,6 +626,7 @@ static int parse_vertex_compute(struct s2a_jv vcs, int v2, struct fd_program *ou
     int rc = parse_binding_list(bindings, v2, stages, vc->bindings, &vc->binding_count, FD_VC_MAX_BINDINGS,
                                 "vertexCompute", "support 1 + 18+16+64+16", why, why_size);
     if (rc) return rc;
+    vc->stage.spirv_bytes = stages[0].spirv_bytes;   // 池表哨兵在借用的副本上就地降成逻辑寻址（同一块缓冲），长度会变：写回
     const uint32_t reserved[3][2] = { {0, vc->info_binding}, {1, vc->output_binding}, {2, vc->index_binding} };
     for (int i = 0; i < vc->binding_count; i++) {
         const struct fd_binding *b = &vc->bindings[i];
@@ -789,6 +806,11 @@ static int compute_storage(struct s2a_jv b, struct nvn_vk_compute_storage *s) {
     uint32_t q = 0, qo = 0;
     int hq = !s2a_jv_obj_find(b, "pushSlot", &v); if (hq && compute_u32(v, &q)) return -1;
     int hqo = !s2a_jv_obj_find(b, "pushOffset", &v); if (hqo && compute_u32(v, &qo)) return -1;
+    if (s->cb_slot == 255) {
+        if (s->cb_offset || s->writable || hn || hp || hu || ho || hq || hqo) return -1;
+        s->mapping = NVK_STORAGE_GMEM;
+        return 0;
+    }
     if (hn + hp + hu + hq != 1 || hu != ho || hq != hqo || (s->cb_offset & 3u)) return -1;
     if (hq && q < 8 && s->cb_slot == 24 + q && qo == s->cb_offset && qo + 8 <= 256) {   // NVN2 推常量槽 q 内 {地址, 大小}（c[24 + q]）
         s->mapping = NVK_STORAGE_PUSH; s->index = q; s->offset = qo; return 0;
@@ -1041,6 +1063,8 @@ int nvn_vk_program_parse_compute(const uint8_t *bytes, size_t length,
         }
         if (dst->kind == 1 && (dst->slot != -1 || compute_storage(b, &out->storage[i])))
             CS_FAIL("compute storage source mapping is unknown or inconsistent");
+        if (dst->kind == 1 && out->storage[i].mapping == NVK_STORAGE_GMEM && pool_stage(&out->stage, dst))
+            CS_FAIL("unsupported compute pool operation");
         if (dst->kind == 3) {
             dst->tex_slot = (int16_t)((dst->slot - 72) / 2);   // 图像槽（复用 tex_slot 字段，见上）
             if (image_classify(b, &out->stage, dst, why, why_size)) {

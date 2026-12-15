@@ -6,6 +6,9 @@
 #include "nvn2_cmd.h"   // p_multi_draw
 
 const char *rp_op_name(uint32_t op);   // 录制命令名（"OP_DRAW" …）；范围外返回 "OP_?"
+// 一行给出游戏看到的地址、宿主后备地址以及两侧都合法的长度。只在锁内枚举，不外借池对象。
+struct rp_pool_range { uint64_t guest, cpu, bytes; };
+int rp_pool_ranges(struct rp_pool_range *out, int cap, uint64_t *epoch);
 int rp_pool_count(void);                // 已登记的内存池个数
 uint64_t rp_pool_fast_hits(void);       // 调用线程的快路命中累计（只读；测试与调优观测点）
 void rp_pool_memo_stats(uint64_t *hits, uint64_t *lookups);   // 池查找的线程内备忘（rp_entry.c）：调用线程自己的累计命中数、查找数

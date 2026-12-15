@@ -16,6 +16,16 @@
 // 弱链接[replay]：rp_tex_ensure_storage
 // 弱链接[replay]：rp_tex_afbc_generation
 // 弱链接[replay]：nvn_gpu_xfb_set
+// 弱链接[replay]：rp_pool_ranges
+// 弱链接[replay]：rp_sub_fence
+// 弱链接[replay]：rp_fence_done
+// 弱链接[replay]：nvn_dirty_since
+// 弱链接[replay]：nvn_dirty_protect_armed
+#pragma weak nvn_dirty_protect_armed
+#pragma weak rp_pool_ranges
+#pragma weak rp_sub_fence
+#pragma weak rp_fence_done
+#pragma weak nvn_dirty_since
 #pragma weak rp_tex_ensure_storage
 #pragma weak rp_tex_afbc_generation
 #pragma weak nvn_gpu_xfb_set
@@ -1171,6 +1181,7 @@ static int alloc_fill(nvn_gpu_cmd c, uint64_t n, const void *src, nvn_gpu_slice 
 //      改缓冲的三个命令，它们改 rp_cpu_write_gen，表按它失效。
 //   ② 上一笔的绑定表：这个阶段的绑定状态没变（rp_args_dirty 没立）、程序和 base instance 也没变，非贴图项直接沿用上一笔的。
 extern uint64_t rp_cpu_write_gen;   // rp_buf.c
+#include "rp_gmem.h"
 enum { SLC_N = 512 };
 static struct {
     nvn_gpu_cmd c; uint64_t seg, gen, k0, k1; nvn_gpu_slice sl;
@@ -2093,6 +2104,7 @@ static int fast_items_ok(const struct rp_rec *R, const struct rp_prog *pg, int p
             if (e->access & NVN_GPU_ACC_W) return 0;
             if (i >= RP_PROG_ENT_MAX || !g_sb_ok[st][i]) return 0;
             break;
+        case NVN_RB_GMEM: return 0;   // 反馈表随本次提交轮换
         case NVN_RB_UBOA: case NVN_RB_SBUFQ: return 0;   // 每笔重读指针（UBO 里 / 推常量槽里）
         case NVN_RB_TBUF: return 0;  // 临时缓冲视图每笔重新建并绑定
         case NVN_RB_FBC: return 0;   // 高级混合的目标快照：视图跟着这笔的颜色附件，后端每笔按需重拍快照
@@ -2324,7 +2336,7 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
         }
         nvn_gpu_binding *o = &b[n];
         nvn_gpu_slice sl;
-        if (keep && !(patch_ubo && e->src_kind == NVN_RB_CBUF) && e->src_kind != NVN_RB_SBUFP && e->src_kind != NVN_RB_UBOA && e->src_kind != NVN_RB_SBUFQ &&
+        if (keep && !(patch_ubo && e->src_kind == NVN_RB_CBUF) && e->src_kind != NVN_RB_SBUFP && e->src_kind != NVN_RB_UBOA && e->src_kind != NVN_RB_SBUFQ && e->src_kind != NVN_RB_GMEM &&
             e->src_kind != NVN_RB_UBOP &&
             e->src_kind != NVN_RB_TEX && e->src_kind != NVN_RB_TEXU && e->src_kind != NVN_RB_IMG && e->src_kind != NVN_RB_TBUF) {
             if (e->src_kind == NVN_RB_CBUF) { const p_bind_buf *ub = &rp_S.ubo[st][e->src_reg]; CR_NOTE(ub->addr, cbuf_len(ub)); }
@@ -2348,6 +2360,11 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
         }
         memset(o, 0, sizeof *o); o->ent = (uint16_t)i; o->cls = e->cls;
         switch (e->src_kind) {
+            case NVN_RB_GMEM:
+                if (!gm_current || gm_current->sub != rp_sub_serial()) return skip("pool_map_not_prepared", rec);
+                cr_over = 1;
+                o->u.b.buf = gm_current->buf; o->u.b.len = gm_current->used;
+                break;
             case NVN_RB_SBUFP: case NVN_RB_UBOP: { cr_over = 1;   // 存储缓冲：取地址、绑池镜像里的那一段；可写的登记一次 GPU 写（完成后回写游戏内存）。两种来源只差在哪张表给地址：
                 // SBUFP 按 NVN 存储缓冲槽（rp_S.ssbo）；UBOP 按计算阶段的用户 UBO 槽（rp_S.ubo；反射映射 NVK_STORAGE_UBO_PTR），段的范围就是这个 UBO 绑定的地址与大小
                 const p_bind_buf *sb = e->src_reg < 16 ? (e->src_kind == NVN_RB_UBOP ? &rp_S.ubo[st][e->src_reg] : &rp_S.ssbo[st][e->src_reg]) : NULL;
@@ -3271,6 +3288,11 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
         for (uint32_t i = 0; i < n; i++) {
             const nvn_gpu_layout_ent *e = &ents[i];
             switch (e->src_kind) {
+                case NVN_RB_GMEM: {
+                    const char *why = gm_prepare(c, (unsigned)st);
+                    if (why) { skip(why, rec); return; }
+                    break;
+                }
                 case NVN_RB_SBUFP: case NVN_RB_UBOP: {
                     has_sb = 1;
                     const p_bind_buf *sb = e->src_reg < 16 ? (e->src_kind == NVN_RB_UBOP ? &rp_S.ubo[st][e->src_reg] : &rp_S.ssbo[st][e->src_reg]) : NULL;
@@ -4892,6 +4914,11 @@ cs_rebind:
     { const uint64_t f0 = tm ? dt_now() : 0;
       rp_pass_flush(c);
       if (tm) rp_perf_add(RP_PERF_DISP_FLUSH_NS, dt_now() - f0); }
+    for (uint32_t i = 0; i < pg->nent[0]; i++) if (pg->ent[0][i].src_kind == NVN_RB_GMEM) {
+        const char *why = gm_prepare(c, NVN_GPU_SH_CS);
+        if (why) { skip(why, rec); goto done; }
+        break;
+    }
     g_disp_ind = NULL; g_disp_ind_off = 0;
     { const uint64_t in0 = tm ? dt_now() : 0;
       int bad = dp->ind && ((dp->ind & 3) || !rp_buf_resolve(c, dp->ind, 12, &g_disp_ind, &g_disp_ind_off));
@@ -4992,6 +5019,7 @@ void rp_draw_reset(void) { struct rp_rec *const R = rp_rec_cur; c1_reset(); iq_r
 
     g_spill_on = -1; g_spill_said = 0;
     tensor_reset();   // 张量核网络：识别缓存、计数（先打局末一行）、临时图
+    gm_reset();
     rp_tm_reset();   // 分时抽样的开关也重新读（#1103）
     memset(g_ind_drv_ok, 0, sizeof g_ind_drv_ok); memset(g_ind_drv, 0, sizeof g_ind_drv); memset(g_lb, 0, sizeof g_lb);   // #941
     memset(g_hzt, 0, sizeof g_hzt); g_hzi = 0; g_hz_mask = 0; g_hz_on = hz_mode(nvn_plat_flag("nvk_binst_hoist", 2));   // 批量拷开关会话打开时读定

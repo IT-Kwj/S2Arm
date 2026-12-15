@@ -60,6 +60,8 @@ struct nvk_prog_rec {
     //   take 拿到的记录这里是 NULL。没有它（或解不开、与 identity 对不上）的 note 不进表。
     const uint8_t *input;
     uint32_t input_len;
+    // 只从已有的规范输入恢复，不改变预热清单的落盘格式。
+    uint32_t texture_array_length, sampler_array_length;
     struct nvk_warm_draw draw;  // 仅载入计划使用，从已解码规范输入提取
 };
 

@@ -874,9 +874,10 @@ void nvn_gpu_draw(nvn_gpu_cmd c, const nvn_gpu_draw_args *a) {
 }
 static uint32_t g_caps_remove;
 static uint32_t g_caps_extra;   // 用例临时打开的能力位（如间接计数多绘）
+static uint32_t g_caps_writable_stages;
 static uint32_t g_caps_min_ssbo; static uint64_t g_caps_max_ssbo;   // 用例临时设的 minStorageBufferOffsetAlignment / maxStorageBufferRange（0 = 不报，其余用例的口径）
 static uint32_t g_caps_min_texel, g_caps_max_texel; static uint64_t g_caps_max_ubo; static uint32_t g_caps_max_patch;   // g_caps_max_ubo / g_caps_max_patch：用例临时设的上限（0 = 不报）
-void nvn_gpu_caps_get(nvn_gpu_caps *out) { memset(out, 0, sizeof *out); out->min_ubo_align = 64; out->caps = (NVN_GPU_CAP_BLIT_SCALED | g_caps_extra) & ~g_caps_remove; out->min_ssbo_align = g_caps_min_ssbo; out->max_ssbo_range = g_caps_max_ssbo;
+void nvn_gpu_caps_get(nvn_gpu_caps *out) { memset(out, 0, sizeof *out); out->min_ubo_align = 64; out->caps = (NVN_GPU_CAP_BLIT_SCALED | g_caps_extra) & ~g_caps_remove; out->storage_stages = g_caps_writable_stages; out->min_ssbo_align = g_caps_min_ssbo; out->max_ssbo_range = g_caps_max_ssbo;
     out->min_texel_align = g_caps_min_texel; out->max_texel_elems = g_caps_max_texel; out->max_ubo_range = g_caps_max_ubo; out->max_patch_size = g_caps_max_patch; }
 static int g_arena697_fail;
 nvn_gpu_rc nvn_gpu_arena_alloc(nvn_gpu_cmd c, uint64_t bytes, uint32_t align, nvn_gpu_slice *out, nvn_gpu_err *err) { (void)c; (void)err;
@@ -7516,6 +7517,62 @@ static void t_tbuf_replay(void) {
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
     g_pg_tracked = tracked; nvn_be_pool_del(g_pmem); pass_fresh();
 }
+// 使用真实提交和回放，只有着色器设置访问位这一步由替身完成。首次冷读不把整个池搬进来，
+// 栅栏完成后同一地址才可读，注销后旧表的热度不能使这个地址继续生效。
+static void t_gmem_lookup(void) {
+    enum { map_bytes = 8192 * 32, header = map_bytes + 1024 };
+    // 使用独立地址，避免注销同一块共享测试内存上更早登记的另一份池。
+    static _Alignas(4096) uint8_t pool[8 * PG];
+    pass_fresh();
+    int old_auto = g_buf_cpu_auto;
+    g_buf_cpu_auto = 1;
+    g_caps_max_ssbo = 1 << 20; g_caps_writable_stages = 1 << NVN_GPU_SH_CS;
+    rp_draw_reset();
+    nvn_be_pool_add(pool, sizeof pool);
+    pool[33] = 0x9d;
+    g_cresolves = g_cresolve_rc = g_cpipe_gets = g_ndisp = g_cbinds = 0;
+    memset(&g_cprog, 0, sizeof g_cprog); g_cprog.is_compute = 1; g_cprog.sh[0] = &g_fsh[0];
+    g_cprog.nent[0] = 1;
+    g_cprog.ent[0][0] = (nvn_gpu_layout_ent){ .cls = NVN_GPU_RES_SSBO,
+        .src_kind = NVN_RB_GMEM, .access = NVN_GPU_ACC_RW, .count = 1 };
+    for (int turn = 0; turn < 3; turn++) {
+        g_ncb = 0;
+        p_dispatch dp = {.x=1, .y=1, .z=1};
+        nvn_be_sub_begin();
+        rp_dispatch(&g_fake_cmd, &dp, NULL);
+        CHECK(g_ndisp == (turn == 2 ? 4 : turn+1) && g_ncb == 1 && g_cb[0].u.b.buf);
+        if (g_ncb == 1 && g_cb[0].u.b.buf) {
+            uint8_t *bytes = nvn_gpu_buf_cpu(g_cb[0].u.b.buf);
+            // 同一会话还会登记其它池，索引由实际地址的排序决定。
+            uint64_t row[3]; unsigned i = 1;
+            for (; i < 8192; i++) {
+                memcpy(row, bytes+i*32, sizeof row);
+                if (row[0] >= (uintptr_t)pool) break;
+            }
+            CHECK(g_cb[0].u.b.len == header + (turn == 1 ? sizeof pool : 0));
+            if (turn == 0) {
+                CHECK(row[0] == (uintptr_t)pool && row[1] == row[0] && row[2] == row[0]+sizeof pool);
+                bytes[map_bytes+(i-1)/8] |= 1u << ((i-1)%8);
+            } else if (turn == 1) {
+                CHECK(row[0] == (uintptr_t)pool && row[0]+row[2] == header && row[1] == row[0]+sizeof pool);
+                if (g_cb[0].u.b.len > header+33) CHECK(bytes[header+33] == 0x9d && bytes[map_bytes+(i-1)/8] == 0);
+                // 这个独立池不受写保护，CPU 写后没有脏页事件。同一提交的下一次派发仍要读到新值，
+                // 且此前派发已引用的缓冲不能被 CPU 直接覆盖。
+                g_nbw = 0; pool[2] = 0xc7;
+                rp_dispatch(&g_fake_cmd, &dp, NULL);
+                CHECK(g_ndisp == 3 && g_nbw == 1 && g_bw[0].off == header &&
+                      g_bw[0].len == sizeof pool && g_bw[0].head[2] == 0xc7);
+                if (g_cb[0].u.b.len > header+2) CHECK(bytes[header+2] == 0);
+                g_nbw = 0; pool[2] = 0;
+            } else CHECK(row[0] != (uintptr_t)pool);
+        }
+        nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+        if (turn == 1) nvn_be_pool_del(pool);
+    }
+    g_caps_max_ssbo = g_caps_writable_stages = 0; g_buf_cpu_auto = old_auto;
+    pass_fresh();
+}
+
 // 存储缓冲的绑定窗口（同 Ryujinx AlignDown(基址, 宿主对齐)）：基址不对齐时窗口从 基址 & −对齐 起、长度补余数（着色器按这个起点取数）；
 // 长度夹到 maxStorageBufferRange，被夹短时具名记账、照画。图形（开通道前解析）与计算（发绑定时解析）两条路；UBOP 来源起点不动。
 static void sbuf_case(int stage, int kind, uint64_t addr, uint64_t size, uint32_t align, uint64_t range) {
@@ -15165,7 +15222,7 @@ int main(int argc, char **argv) {
     t_state_reserved_bits();
     t_pipe_fail_table();
     t_gs_dirty_and_topology();
-    t_gs_bind(); t_tessellation(); t_ub_fill_async(); t_ub_fill_steal_all(); t_ub_fill_hot_predictor(); t_storage_null_binding(); t_storage_sync_before_pass(); t_vtx_store_war(); t_stage_dropped_clears_binds(); t_sbuf_window(); t_sbuf_past_pool_end();
+    t_gs_bind(); t_tessellation(); t_ub_fill_async(); t_ub_fill_steal_all(); t_ub_fill_hot_predictor(); t_storage_null_binding(); t_storage_sync_before_pass(); t_vtx_store_war(); t_stage_dropped_clears_binds(); t_gmem_lookup(); t_sbuf_window(); t_sbuf_past_pool_end();
     t_graphics_high_slots();
     t_graphics_pool();
     t_tbuf_replay();

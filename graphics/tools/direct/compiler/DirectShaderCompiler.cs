@@ -188,7 +188,6 @@ namespace S2A.DirectCompiler
             var allocator = new DirectAllocator(profile) { RequestKey = requestId };
             // 顶点存储拆分（宿主没有 vertexPipelineStoresAndAtomics、顶点段写存储）：计算版及其绑定 / 保留位；null = 不拆
             VertexComputePart vertexCompute = null;
-            var accessors = new List<DirectGpuAccessor>();
             var translated = new List<(DirectStage stage, ShaderProgram shader, DirectGpuAccessor accessor)>();
             IReadOnlyDictionary<int, int> linkMapVs = null, linkMapFs = null;
             using var context = new GpuContext(new ProfileOnlyRenderer(profile.TranslationCaps), new DirtyHacks(Array.Empty<ulong>()))
@@ -202,7 +201,6 @@ namespace S2A.DirectCompiler
                     DirectStage cs = program.StageOf("cs");
                     ValidateComputeControl(cs, program.Compute);
                     var accessor = new DirectGpuAccessor(profile, program, cs, 0, allocator, queries);
-                    accessors.Add(accessor);
                     ShaderProgram shader = DecodeCompute(cs, accessor).Translate();
                     int limit = profile.Caps.MaximumComputeSharedMemorySize;
                     if (shader.BinaryCode != null && program.Compute.SharedMemoryBytes > limit)
@@ -250,7 +248,7 @@ namespace S2A.DirectCompiler
                     {
                         if (pass == 1)
                         {
-                            contexts.Clear(); translated.Clear(); accessors.Clear(); queries.Clear();
+                            contexts.Clear(); translated.Clear(); queries.Clear();
                             allocator = new DirectAllocator(profile) { RequestKey = requestId };
                         }
                         foreach (var item in ordered)
@@ -258,7 +256,6 @@ namespace S2A.DirectCompiler
                             DirectStage stage = program.StageOf(item.name);
                             if (stage == null || (layerSelect != null && item.name == "gs")) continue;
                             var accessor = new DirectGpuAccessor(profile, program, stage, item.index, allocator, queries, linked);
-                            accessors.Add(accessor);
                             contexts.Add((stage, accessor, ShaderCache.DecodeGraphicsShader(accessor, TargetApi.Vulkan, StageFlags(stage), 0)));
                         }
                         if (layerSelect is (int loc, int comp) &&
@@ -296,10 +293,19 @@ namespace S2A.DirectCompiler
                 throw new DirectCompileException("TRANSLATION", error.GetType().Name + ": " + error.Message);
             }
 
-            foreach (DirectGpuAccessor accessor in accessors)
-                if (accessor.Diagnostics.Count != 0)
-                    throw new DirectCompileException("TRANSLATION_DIAGNOSTIC",
-                        accessor.Diagnostics[0] + " (stage " + accessorStage(accessor, translated) + ")");
+            // 只有本阶段确实产出唯一的只读池表、没有写日志时，Load 备注才有可执行的后续路径。
+            // 不靠日志推断地址来源。原始指针还须由安卓消费端逐条验证并降为表内偏移。
+            const string rawLoad = "Global memory operation \"Load\" traced to no storage buffer: it goes through the memory pool table.";
+            foreach (var (stage, shader, accessor) in translated)
+            {
+                if (accessor.Diagnostics.Count == 0) continue;
+                var tables = shader.Info.SBuffers.Where(b => b.SbCbSlot == 0xff).ToArray();
+                bool poolRead = tables.Length == 1 && tables[0].SbCbOffset == 0 &&
+                    (tables[0].Flags & BufferUsageFlags.Write) == 0;
+                string diagnostic = accessor.Diagnostics.FirstOrDefault(m => !poolRead || m != rawLoad);
+                if (diagnostic != null)
+                    throw new DirectCompileException("TRANSLATION_DIAGNOSTIC", diagnostic + " (stage " + stage.Stage + ")");
+            }
 
             // NVN 高级混合（颜色目标 0）：请求带事实、片元形状认得时，加目标快照、在片元收尾按公式自算（DirectAdvancedBlend）。
             //   认不出不占绑定号：程序照常出、不带快照，回放按普通混合画并具名记账。不带事实的程序一字不动
@@ -354,9 +360,6 @@ namespace S2A.DirectCompiler
                     $"{stage.Stage}: computeState {facts.LocalSizeX}x{facts.LocalSizeY}x{facts.LocalSizeZ} shared {facts.SharedMemoryBytes} " +
                     $"does not match control {x}x{y}x{z} shared {aligned}");
         }
-
-        private static string accessorStage(DirectGpuAccessor accessor, List<(DirectStage stage, ShaderProgram shader, DirectGpuAccessor accessor)> translated) =>
-            translated.FirstOrDefault(t => ReferenceEquals(t.accessor, accessor)).stage?.Stage ?? "?";
 
         private static void ValidateSpirv(DirectStage stage, ShaderProgram shader, DirectGpuAccessor accessor,
             DirectAllocator allocator, DirectProfile profile, bool kindCheck, bool rejectViewportArray)
@@ -752,7 +755,7 @@ namespace S2A.DirectCompiler
                 // NVN2：地址在推常量槽 k = c[24 + k] 的 cbOffset 处（{8 字节地址, 4 字节大小}，同 Dsh.cs sbuf_push / iOS nvn_refl.h SBUFQ）。
                 //   不是用户 UBO：原先落进下一支成 uboSlot 21..28，安卓按 UBO 槽 < 16 具名拒。结果里写 pushSlot / pushOffset（见 WriteContent）
             }
-            else if (binding.CbSlot >= 3)
+            else if (binding.CbSlot >= 3 && binding.CbSlot != 0xff)
             {
                 binding.UboSlot = binding.CbSlot - 3;
                 binding.UboOffset = off;

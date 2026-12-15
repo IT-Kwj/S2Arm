@@ -255,6 +255,8 @@ static void check_periodic_save(const char *file) {
     g_warm_max = 2;
     CHECK(load_now() == 2 && nvk_prog_warm_take(&got) == 1 && rec_is(&got, 1) && got.uses == 3,
           "full program save persists the new heat order and use count");
+    CHECK(got.texture_array_length == 4096 && got.sampler_array_length == 4096,
+          "预热带还原编译请求里的两个池长");
 
     uint8_t c1[NVK_PROG_REC_C1_MIN];
     memset(c1, 0xb7, sizeof c1);

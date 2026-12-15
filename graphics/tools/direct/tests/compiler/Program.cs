@@ -2694,6 +2694,26 @@ internal static unsafe class Program
             Check(DirectComputeC0Reads.Analyze(C0ReadSetCollisionFixture(), 1, 1) == null,
                 "dynamic index on that same (set,binding) is still unknown");
         }
+        // 先从槽 0 取一对地址字，再经它取数并写回槽 0。换成通过裸指针写时，仍须报原诊断。
+        foreach (bool store in new[] { false, true })
+        {
+            ulong[] words = { 0, 0xEF9500003107FF00UL, 0xEED5200000070002UL,
+                store ? 0xEEDC200000070204UL : 0xEED4200000070204UL, 0, 0xEEDC200000870004UL, Exit, 0 };
+            byte[] code = new byte[words.Length * 8];
+            for (int i = 0; i < words.Length; i++) BinaryPrimitives.WriteUInt64LittleEndian(code.AsSpan(i * 8), words[i]);
+            byte[] request = RequestJson(profile, "compute", 2, 1, "pool-indirect", cs: code, csCbUse: 1);
+            if (store)
+            {
+                Throws("TRANSLATION_DIAGNOSTIC", () => DirectShaderCompiler.Compile(request), "拒绝未接入写日志的间接写");
+                continue;
+            }
+            using JsonDocument doc = ParseResult(DirectShaderCompiler.Compile(request));
+            var map = doc.RootElement.GetProperty("content").GetProperty("bindings").EnumerateArray()
+                .Single(b => b.TryGetProperty("cbSlot", out var slot) && slot.GetInt32() == 255);
+            Check(!map.GetProperty("rw").GetBoolean() && map.GetProperty("cbOffset").GetInt32() == 0 &&
+                  !map.TryGetProperty("uboSlot", out _) && !map.TryGetProperty("nvnSlot", out _),
+                  "间接读只声明一份只读池表，不冒充用户常量缓冲或存储槽");
+        }
         using (JsonDocument alignedDoc = ParseResult(DirectShaderCompiler.Compile(
             RequestJson(profile, "compute", 2, 1, "aligned-c0", cs: ComputeStorageGuest(0x310), csCbUse: 1))))
             Check(alignedDoc.RootElement.GetProperty("content").GetProperty("c0Reads").GetArrayLength() == 0,
