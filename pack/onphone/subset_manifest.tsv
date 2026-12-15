@@ -798,6 +798,7 @@
 文件	pack/romfs_image.py
 文件	pack/romfs_img.py
 文件	pack/save_identity.py
+文件	pack/share_std.py
 目录	pack/shell
 文件	pack/shell/manifest.py
 文件	pack/ship_ext.py
