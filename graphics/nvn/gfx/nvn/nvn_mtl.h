@@ -23,7 +23,7 @@ int rp_buf_alias_set(uint64_t at, uint64_t len, uint64_t phys);
 //   phys 不整段落在一条已登记的池里 → 0。add_at：一段宿主内存 host（页对齐，hlen 字节）登记在 at，缓冲释放时 munmap 它（失败时当场 munmap）；key 是注销用的键（nvn_be_pool_del）。都按 key 注销
 int nvn_be_pool_alias(uint64_t at, uint64_t len, uint64_t phys);
 int nvn_be_pool_add_at(uint64_t at, uint64_t len, void *host, uint64_t hlen, const void *key);
-void nvn_be_pool_addressed(const void *mem, uint64_t size);   // the game holds a GPU address in this pool range, so raw global memory may reach it (nvn_mtl.m gmem_map)
+int nvn_be_pool_addressed(const void *mem, uint64_t size);   // nonzero if this entire pool range is covered for raw global memory (nvn_mtl.m gmem_map)
 // memory pool Finalize: evict the textures built on this pool (pool object address) from the storage-sharing table
 void nvn_be_alias_drop_pool(const void *pool);
 int nvn_be_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off);   // 1 on success; buf is a (__bridge) id<MTLBuffer>
