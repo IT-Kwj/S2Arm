@@ -31,10 +31,14 @@ static inline size_t nvk_driver_cache_limit_of(int flag_mib) {
         const size_t want = (size_t)flag_mib << 20;
         return want < NVK_DRIVER_CACHE_MAX ? want : NVK_DRIVER_CACHE_MAX;
     }
+#if defined(_SC_PHYS_PAGES)   // 安卓（bionic）总有；严格 -std=c11 的宿主测试编译看不见它，按下限走（这些测试都用开关钉上限）
     const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
     if (pages <= 0 || page <= 0) return NVK_DRIVER_CACHE_FLOOR;
     const uint64_t by_ram = (uint64_t)pages * (uint64_t)page / 32u;
     return by_ram < NVK_DRIVER_CACHE_FLOOR ? NVK_DRIVER_CACHE_FLOOR : by_ram > NVK_DRIVER_CACHE_MAX ? NVK_DRIVER_CACHE_MAX : (size_t)by_ram;
+#else
+    return NVK_DRIVER_CACHE_FLOOR;
+#endif
 }
 #define NVK_DRIVER_CACHE_LIMIT() nvk_driver_cache_limit_of(nvn_plat_flag("nvk_plc_max_mib", 0))
 #define NVK_DRIVER_CACHE_NAME 64
