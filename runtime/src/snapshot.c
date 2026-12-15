@@ -352,13 +352,13 @@ enum { SNAP_REGIONS_MAGIC = 0x31475253u };   // "SRG1"
 static int close_sync(FILE *f);   // 下文（写完刷盘再关）
 static snap_region *g_snap_rg; static int g_snap_nrg = -1;   // 恢复局读进来的快照时块表（崩溃现场查）；-1 = 没有（不是恢复局 / 旧快照没这个文件）
 static void snap_regions_save(const char *dir) {
-    uint64_t b, s; s2a_window_get(&b, &s); snap_region *rg = NULL; int n = snap_regions_scan(b, s, &rg);
+    double t0 = now_s(); uint64_t b, s; s2a_window_get(&b, &s); snap_region *rg = NULL; int n = snap_regions_scan(b, s, &rg); double t1 = now_s();   // 计时：冻结中这一步占多少（存档停顿里能单独看出来）
     char p[2048]; snprintf(p, sizeof p, "%s/regions.bin", dir); FILE *f = n >= 0 ? fopen(p, "wb") : NULL; uint32_t mg = SNAP_REGIONS_MAGIC, nn = (uint32_t)(n > 0 ? n : 0);
     int bad = !f || fwrite(&mg, 4, 1, f) != 1 || fwrite(&nn, 4, 1, f) != 1 || (nn && fwrite(rg, sizeof *rg, nn, f) != nn);
     if (f) bad |= close_sync(f);
-    uint64_t rd = 0; for (int i = 0; i < n; i++) if (rg[i].prot & VM_PROT_READ) rd += rg[i].hi - rg[i].lo;
+    double t2 = now_s(); uint64_t rd = 0; for (int i = 0; i < n; i++) if (rg[i].prot & VM_PROT_READ) rd += rg[i].hi - rg[i].lo;
     if (bad) LOG("【黄】即时存档：窗口可访问块表没写成（映射对账诊断缺这份，不影响存档）");
-    else LOG("即时存档：窗口可访问块 %d 段（可读合计 %llu MB），记进 regions.bin 供恢复对账", n, (unsigned long long)(rd >> 20));
+    else LOG("即时存档：窗口可访问块 %d 段（可读合计 %llu MB），记进 regions.bin 供恢复对账（冻结中用时：查映射 %.1f ms、写盘 %.1f ms）", n, (unsigned long long)(rd >> 20), (t1 - t0) * 1e3, (t2 - t1) * 1e3);
     free(rg);
 }
 // 恢复收尾：读快照时的块表（留着给崩溃现场查），逐块对账，报「快照时可读、现在不可读」的段，并按表重开（D-CC27 根修：快照只存非零页，
