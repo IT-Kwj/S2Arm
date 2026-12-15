@@ -1012,7 +1012,7 @@ void s2a_dev_facts_summary(const struct s2a_dev_facts *f, const char *digest_hex
 }
 
 // ---------------- vk_device.c 的挂点 ----------------
-extern const char *s2a_android_gpu_driver_files_dir(void) __attribute__((weak));   // bridge.cpp：App 的 files 目录
+extern const char *s2a_app_files_dir(void) __attribute__((weak));   // App 的 files 目录：安卓 bridge.cpp、鸿蒙 ohos/host/host_ohos.c
 
 static double ms_since(const struct timespec *a) {
     struct timespec b; clock_gettime(CLOCK_MONOTONIC, &b);
@@ -1034,7 +1034,7 @@ int s2a_dev_facts_on_device_create(VkPhysicalDevice physical) {
     if (s2a_dev_profile_json(f, json, CAP, &len, digest)) {
         S2A_FLOG("【红】【事实】档案序列化失败（超过 %d 字节），本次不落盘", (int)CAP);
     } else {
-        const char *files = s2a_android_gpu_driver_files_dir ? s2a_android_gpu_driver_files_dir() : NULL;
+        const char *files = s2a_app_files_dir ? s2a_app_files_dir() : NULL;
         if (!files || files[0] != '/') {
             snprintf(where, sizeof where, "档案=未落盘（App 目录未配置）");
         } else {

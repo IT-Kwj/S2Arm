@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "debug_prop.h"
 
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
@@ -25,17 +26,6 @@
 #else
 #define S2A_DLOG(...) fprintf(stderr, __VA_ARGS__)
 #endif
-
-// 诊断开关读取：Android 走 debug.s2a.* 属性，宿主探针走环境变量（同一个名字）。
-static int prop_int(const char *name, int def) {
-#if defined(__ANDROID__)
-    char b[PROP_VALUE_MAX] = {0};
-    return __system_property_get(name, b) > 0 ? atoi(b) : def;
-#else
-    const char *e = getenv(name);
-    return e ? atoi(e) : def;
-#endif
-}
 
 static int fail(char *why, size_t n, const char *text) {
     if (why && n) snprintf(why, n, "%s", text);
@@ -296,7 +286,7 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     enabled_features.textureCompressionBC = features.textureCompressionBC;
     enabled_features.occlusionQueryPrecise = features.occlusionQueryPrecise;
     // debug.s2a.nvk_vstores=0：装成没有顶点写存储的设备（天玑 / 小米 O3 的 Mali 一档），在有这项特性的手机上验顶点存储拆分
-    enabled_features.vertexPipelineStoresAndAtomics = features.vertexPipelineStoresAndAtomics && prop_int("debug.s2a.nvk_vstores", 1) != 0;
+    enabled_features.vertexPipelineStoresAndAtomics = features.vertexPipelineStoresAndAtomics && s2a_debug_prop_int("debug.s2a.nvk_vstores", 1) != 0;
     enabled_features.fragmentStoresAndAtomics = features.fragmentStoresAndAtomics;
     enabled_features.shaderTessellationAndGeometryPointSize = features.shaderTessellationAndGeometryPointSize;
     enabled_features.shaderStorageImageMultisample = features.shaderStorageImageMultisample;
@@ -452,7 +442,7 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     border.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT;
     // 图形管线库缺省：ARM（vendorID 0x13B5）关，其他厂商开；显式设了属性照属性走。
     // 列出该扩展的 Mali 驱动（r54p1）164 局里 80 局报显卡致命错误，没有该扩展的 r32–r49 共 372 局为 0；因果未证，先退回整条建管线。
-    const int gpl_prop = prop_int("debug.s2a.nvk_pipe_gpl", INT_MIN);
+    const int gpl_prop = s2a_debug_prop_int("debug.s2a.nvk_pipe_gpl", INT_MIN);
     const int gpl_prop_set = gpl_prop != INT_MIN;
     const int want_gpl = gpl_prop_set ? gpl_prop == 1 : out->properties.vendorID != 0x13B5u;
     const int probe_gpl = want_gpl &&
@@ -462,7 +452,7 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
     // VK_KHR_dynamic_rendering：仅 GPL 可用且显式开 debug.s2a.nvk_gpl_dynrender=1 时启用（暂默认 0）。
     // 应用按 Vulkan 1.1 建，必须同时满足并启用前置依赖链 KHR_create_renderpass2 -> KHR_depth_stencil_resolve -> KHR_dynamic_rendering。
-    const int want_dynr = prop_int("debug.s2a.nvk_gpl_dynrender", 0) != 0;
+    const int want_dynr = s2a_debug_prop_int("debug.s2a.nvk_gpl_dynrender", 0) != 0;
     const int probe_dynr = probe_gpl && want_dynr &&
         has_device_extension(out->physical, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME) &&
         has_device_extension(out->physical, VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME) &&
@@ -521,11 +511,11 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
         out->timeline_semaphore_enabled = has_timeline && timeline.timelineSemaphore == VK_TRUE;
         out->shader_draw_parameters_enabled = draw_parameters.shaderDrawParameters == VK_TRUE;
         out->formats_4444_enabled = has_4444 && f4444.formatA4B4G4R4 == VK_TRUE;
-        out->depth_clip_control_enabled = has_dcc && dcc.depthClipControl == VK_TRUE && prop_int("debug.s2a.nvk_dcc", 1) != 0;
+        out->depth_clip_control_enabled = has_dcc && dcc.depthClipControl == VK_TRUE && s2a_debug_prop_int("debug.s2a.nvk_dcc", 1) != 0;
         out->placed_map = out->placed_ext && placed.memoryMapPlaced == VK_TRUE;
         out->placed_range = out->placed_ext && placed.memoryMapRangePlaced == VK_TRUE;
         out->placed_unmap_reserve = out->placed_ext && placed.memoryUnmapReserve == VK_TRUE;
-        out->transform_feedback_enabled = has_xfb && xfb.transformFeedback == VK_TRUE && prop_int("debug.s2a.nvk_xfb", 1) != 0;
+        out->transform_feedback_enabled = has_xfb && xfb.transformFeedback == VK_TRUE && s2a_debug_prop_int("debug.s2a.nvk_xfb", 1) != 0;
         if (out->transform_feedback_enabled) {   // NVN 有 4 个捕获槽，后端开始 / 暂停一次带满 4 个计数槽：设备给不到 4 个槽就不开
             VkPhysicalDeviceTransformFeedbackPropertiesEXT xp; memset(&xp, 0, sizeof xp);
             xp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT;
@@ -550,9 +540,9 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     const int descriptor_enable = descriptor_query && out->descriptor_indexing_runtime &&
                                   out->descriptor_indexing_partial && out->descriptor_indexing_sampled_nonuniform &&
                                   out->descriptor_indexing_storage_nonuniform;
-    const int want_hqr = prop_int("debug.s2a.nvk_host_query_reset", 1) != 0;
+    const int want_hqr = s2a_debug_prop_int("debug.s2a.nvk_host_query_reset", 1) != 0;
     const int hqr_enable = has_hqr && hqr.hostQueryReset == VK_TRUE && want_hqr;
-    const int want_cache_ctl = prop_int("debug.s2a.nvk_pipe_cache_ctl", 1) != 0;
+    const int want_cache_ctl = s2a_debug_prop_int("debug.s2a.nvk_pipe_cache_ctl", 1) != 0;
     const int cache_ctl_enable = want_cache_ctl && has_cache_ctl &&
                                  cache_ctl_supported.pipelineCreationCacheControl == VK_TRUE;
     const char *device_ext[36];
@@ -621,7 +611,7 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     // 默认路径不请求扩展、不挂 presentID、不轮询（同 frame_log/gpu_time 惯例）。
     // has_display_timing = advertise ∧ 本局已启用，cap 位与 attach 的 supported 都按可用性如实报。
     out->has_display_timing = has_device_extension(out->physical, "VK_GOOGLE_display_timing") &&
-                              prop_int("debug.s2a.display_timing", 0) == 1;
+                              s2a_debug_prop_int("debug.s2a.display_timing", 0) == 1;
     if (out->has_display_timing) device_ext[device_ext_count++] = "VK_GOOGLE_display_timing";
     // 零拷贝可行性探测（只读，不改行为）：VK_EXT_external_memory_host 允许把一个 host 指针导入成 VkBuffer
     // 内存——这是把 guest 内存直接交给 GPU、免掉每笔 memcpy 的唯一合法路径（Metal 侧靠
@@ -643,7 +633,7 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
         }
     }
     {
-        int want = prop_int("debug.s2a.host_import", 0);
+        int want = s2a_debug_prop_int("debug.s2a.host_import", 0);
         out->external_memory_host_enabled = out->has_external_memory_host && want;
         S2A_DLOG( "[s2a] host import: ext=%d want=%d enabled=%d align=%llu\n",
                 out->has_external_memory_host, want, out->external_memory_host_enabled,
@@ -651,7 +641,7 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     }
     // Android 共享后备页（AHB）：与 host import 同一件事的另一种实现，按设备实际支持二选一。
     out->has_ahb_import = has_device_extension(out->physical, "VK_ANDROID_external_memory_android_hardware_buffer");
-    out->ahb_import_enabled = out->has_ahb_import && prop_int("debug.s2a.mem_shared", 1);   // 本片起默认开：设备不支持 AHB 时 has_ahb_import=0，等价于关闭；debug.s2a.mem_shared=0 可关
+    out->ahb_import_enabled = out->has_ahb_import && s2a_debug_prop_int("debug.s2a.mem_shared", 1);   // 本片起默认开：设备不支持 AHB 时 has_ahb_import=0，等价于关闭；debug.s2a.mem_shared=0 可关
     // 按规范：导入外部内存后当前队列族要能使用它，必须同时启用 VK_EXT_queue_family_foreign。
     // 设备不提供这条扩展时不能只启用 AHB（会违反 spec），整条零拷贝路径关掉、回退上传。
     out->has_queue_family_foreign = has_device_extension(out->physical, "VK_EXT_queue_family_foreign");
