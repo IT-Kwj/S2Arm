@@ -871,6 +871,58 @@ int main(void) {
         s2a_mem_tmem_close(g_tm_a, g_tm_n); s2a_mem_query(g_tm_a, &q0);
         CHECK(q0.attr == 0, "传输内存关句柄：没映射时关 期望 源属性 0（还回）→ 实 %u", q0.attr);
         g_tm_a = 0;
+        // D-4WB4 借出账不变式（性质测试）：随机序列交错 MapMemory 栈 / UnmapMemory、传输内存借出 / 关句柄、代码内存建立 / 释放，
+        //   参照模型只记「哪页被谁借着」（不读实现），每步之后逐页比 QueryMemory 的属性 = 模型（有借出者 1、否则 0），每步的回码 = 模型（源有借出页回 0xD401、否则 0），
+        //   全部还完后池里每页属性 0、整池能再借。期望由模型独立算出；种子固定，失败时报种子与步号
+        {
+            enum { PG = 0x1000, NP = 64, NSLOT = 16, NOBJ = 24, STEPS = 40000 };
+            const uint64_t pool = hz + 0x100000, sbase = st + 0x280000, SSTEP = 0x10000;
+            struct { int kind; uint64_t a, n, dst; void *cm; } ob[NOBJ];   // kind 0 空、1 栈映射、2 传输内存、3 代码内存
+            int owner[NP]; memset(ob, 0, sizeof ob); for (int i = 0; i < NP; i++) owner[i] = 0;
+            int slot_used[NSLOT] = {0}; uint32_t seed = 0x4D5BE6u, x = seed; int bad = 0, ops[4] = {0}, rej = 0;
+            #define PRNG() (x ^= x << 13, x ^= x >> 17, x ^= x << 5, x)
+            for (int step = 0; step < STEPS && !bad; step++) {
+                int k = (int)(PRNG() % NOBJ);
+                if (!ob[k].kind) {   // 空格：新建一个借出者
+                    int kind = 1 + (int)(PRNG() % 3); uint64_t n = (1 + PRNG() % 4) * PG, a = pool + (PRNG() % (NP - n / PG + 1)) * PG;
+                    int busy = 0; for (uint64_t p = a; p < a + n; p += PG) busy |= owner[(p - pool) / PG] != 0;
+                    uint64_t want = busy ? 0xD401 : 0, got = 0, dst = 0; void *cm = NULL;
+                    if (kind == 1) {
+                        int sl = -1; for (int i = 0; i < NSLOT; i++) if (!slot_used[i]) { sl = i; break; }
+                        if (sl < 0) continue;
+                        dst = sbase + (uint64_t)sl * SSTEP; got = SV(0x04, dst, a, n); if (!got) slot_used[sl] = 1;
+                    } else if (kind == 2) got = s2a_mem_tmem_borrow(a, n, 3);
+                    else { g_hobj = NULL; memset(r, 0, sizeof r); r[1] = a; r[2] = n; svc_mem(0x4b, r, 0); got = r[0]; cm = g_hobj; }
+                    if (got != want) { CHECK(0, "借出账不变式：种子 %#x 第 %d 步 新建种类 %d 源 pool+%#llx+%#llx 期望回 %#llx → 实 %#llx", seed, step, kind,
+                                             (unsigned long long)(a - pool), (unsigned long long)n, (unsigned long long)want, (unsigned long long)got); bad = 1; break; }
+                    if (got) { rej++; continue; }
+                    ob[k].kind = kind; ob[k].a = a; ob[k].n = n; ob[k].dst = dst; ob[k].cm = cm; ops[kind]++;
+                    for (uint64_t p = a; p < a + n; p += PG) owner[(p - pool) / PG] = k + 1;
+                } else {   // 已有：还回
+                    uint64_t got = 0;
+                    if (ob[k].kind == 1) { got = SV(0x05, ob[k].dst, ob[k].a, ob[k].n); slot_used[(ob[k].dst - sbase) / SSTEP] = 0; }
+                    else if (ob[k].kind == 2) s2a_mem_tmem_close(ob[k].a, ob[k].n);
+                    else s2a_mem_codemem_free(ob[k].cm);
+                    if (got) { CHECK(0, "借出账不变式：种子 %#x 第 %d 步 UnmapMemory 期望 0 → 实 %#llx", seed, step, (unsigned long long)got); bad = 1; break; }
+                    for (uint64_t p = ob[k].a; p < ob[k].a + ob[k].n; p += PG) owner[(p - pool) / PG] = 0;
+                    ob[k].kind = 0; ops[0]++;
+                }
+                for (int i = 0; i < NP && !bad; i++) {
+                    s2a_meminfo q; s2a_mem_query(pool + (uint64_t)i * PG, &q); uint32_t want = owner[i] ? 1 : 0;
+                    if (q.attr != want) { CHECK(0, "借出账不变式：种子 %#x 第 %d 步后 pool+%#x 属性 期望 %u → 实 %u", seed, step, i * PG, want, q.attr); bad = 1; }
+                }
+            }
+            for (int k = 0; k < NOBJ && !bad; k++) {   // 全部还回
+                if (ob[k].kind == 1) SV(0x05, ob[k].dst, ob[k].a, ob[k].n); else if (ob[k].kind == 2) s2a_mem_tmem_close(ob[k].a, ob[k].n); else if (ob[k].kind == 3) s2a_mem_codemem_free(ob[k].cm);
+                ob[k].kind = 0;
+            }
+            int nz = 0; for (int i = 0; i < NP; i++) { s2a_meminfo q; s2a_mem_query(pool + (uint64_t)i * PG, &q); nz += q.attr != 0; }
+            uint32_t again = bad ? 1 : s2a_mem_tmem_borrow(pool, NP * PG, 3); if (!again) s2a_mem_tmem_unborrow(pool, NP * PG);
+            CHECK(!bad && nz == 0 && again == 0, "借出账不变式：%d 步（栈映射 %d / 传输内存 %d / 代码内存 %d 次建立、%d 次还回、%d 次按模型拒）全还完后 期望 0 页带属性、整池可再借 → 实 %d 页、再借回 %#x",
+                  STEPS, ops[1], ops[2], ops[3], ops[0], rej, nz, again);
+            printf("  借出账不变式：%d 步，栈映射 %d / 传输内存 %d / 代码内存 %d 次建立、%d 次还回、%d 次按模型拒；还完后带属性页 %d\n", STEPS, ops[1], ops[2], ops[3], ops[0], rej, nz);
+            #undef PRNG
+        }
         // 物理映射 16K 设只读 → 解除首个 4K → 再映射它：再映射的 4K 回读写，余下 12K 仍只读
         CHECK(SV(0x2C, az, 0x4000, 0) == 0 && SV(0x02, az, 0x4000, 1) == 0 && SV(0x2D, az, 0x1000, 0) == 0 && SV(0x2C, az, 0x1000, 0) == 0, "N2 P2-14：物理映射 / 设只读 / 解除 4K / 再映射 4K 四次应成功");
         s2a_mem_query(az, &q0); s2a_mem_query(az + 0x1000, &q1);

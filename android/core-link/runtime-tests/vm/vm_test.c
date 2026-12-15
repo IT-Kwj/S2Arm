@@ -43,6 +43,7 @@ static int g_hw_cores = 4;
 void s2a_thread_set_hw_cores(int n) { if (n > 0 && n <= 64) g_hw_cores = n; }
 int s2a_thread_hw_cores(void) { return g_hw_cores; }
 uint32_t s2a_mem_tmem_borrow(uint64_t a, uint64_t n, uint32_t perm);
+void s2a_mem_codemem_free(void *o);
 void s2a_mem_lockorder_vp_enter(void);
 void s2a_mem_test_lockorder_abort(void);
 void s2a_guest_va_report(const char *when);
@@ -455,6 +456,49 @@ static int case_tmem_close_mapped(void) {
     rc=call(0x52,72,b,0x1000,0,0);
     if (rc!=0xE401) FAIL_CASE("0x52 after handle close returned %#llx",(unsigned long long)rc);
     puts("PASS tmem-close-mapped: source stays borrowed, 0x2D 0xD401, 0x52 0xE401"); return 0;
+}
+// D-4WB4 借出账不变式（安卓路径：生产 svc_mem 的 __ANDROID__ 分支 0x04 / 0x05 拷贝栈、真实内核页）：随机交错 MapMemory 栈 / UnmapMemory、
+//   传输内存借出 / 关句柄、代码内存建立 / 释放；参照模型只记「哪页被谁借着」，每步比回码与逐页 QueryMemory 属性，全还完后整池属性 0、可再借。同 t_svc_mem 苹果那份
+static int case_borrow_invariant(void) {
+    enum { PG=0x1000, NP=64, NSLOT=16, NOBJ=24, STEPS=20000 };
+    arena_prepare(2u<<20,2u<<20,1u<<20);
+    const uint64_t pool=(uintptr_t)arena_alias, sbase=(uintptr_t)arena_map, SSTEP=0x10000;
+    assert(!call(0x2C,pool,NP*PG,0,0,0));
+    s2a_layout *layout=(s2a_layout *)(uintptr_t)s2a_layout_get(); layout->stack_base=sbase; layout->stack_size=NSLOT*SSTEP;
+    struct { int kind; uint64_t a,n,dst; void *cm; } ob[NOBJ]; int owner[NP]={0}, slot_used[NSLOT]={0}, ops[4]={0}, rej=0;
+    memset(ob,0,sizeof ob); uint32_t x=0x4D5BE6u;
+    #define PRNG() (x^=x<<13,x^=x>>17,x^=x<<5,x)
+    for (int step=0;step<STEPS;step++) {
+        int k=(int)(PRNG()%NOBJ);
+        if (!ob[k].kind) {
+            int kind=1+(int)(PRNG()%3); uint64_t n=(1+PRNG()%4)*PG, a=pool+(PRNG()%(NP-n/PG+1))*PG, dst=0, got=0; void *cm=NULL; int busy=0;
+            for (uint64_t q=a;q<a+n;q+=PG) busy|=owner[(q-pool)/PG]!=0;
+            if (kind==1) { int sl=-1; for (int i=0;i<NSLOT;i++) if (!slot_used[i]) { sl=i; break; } if (sl<0) continue;
+                dst=sbase+(uint64_t)sl*SSTEP; got=call(0x04,dst,a,n,0,0); if (!got) slot_used[sl]=1; }
+            else if (kind==2) got=s2a_mem_tmem_borrow(a,n,3);
+            else { code_object=NULL; got=call(0x4b,0,a,n,0,0); cm=code_object; }
+            if (got!=(busy?0xD401u:0)) FAIL_CASE("step %d kind %d pool+%#llx+%#llx want %#x got %#llx",step,kind,(unsigned long long)(a-pool),(unsigned long long)n,busy?0xD401u:0,(unsigned long long)got);
+            if (got) { rej++; continue; }
+            ob[k].kind=kind; ob[k].a=a; ob[k].n=n; ob[k].dst=dst; ob[k].cm=cm; ops[kind]++;
+            for (uint64_t q=a;q<a+n;q+=PG) owner[(q-pool)/PG]=k+1;
+        } else {
+            if (ob[k].kind==1) { uint64_t got=call(0x05,ob[k].dst,ob[k].a,ob[k].n,0,0); slot_used[(ob[k].dst-sbase)/SSTEP]=0;
+                if (got) FAIL_CASE("step %d unmap got %#llx",step,(unsigned long long)got); }
+            else if (ob[k].kind==2) s2a_mem_tmem_close(ob[k].a,ob[k].n);
+            else s2a_mem_codemem_free(ob[k].cm);
+            for (uint64_t q=ob[k].a;q<ob[k].a+ob[k].n;q+=PG) owner[(q-pool)/PG]=0;
+            ob[k].kind=0; ops[0]++;
+        }
+        for (int i=0;i<NP;i++) { s2a_meminfo mi; s2a_mem_query(pool+(uint64_t)i*PG,&mi);
+            if (mi.attr!=(owner[i]?1u:0u)) FAIL_CASE("after step %d pool+%#x attr want %u got %u",step,i*PG,owner[i]?1u:0u,mi.attr); }
+    }
+    for (int k=0;k<NOBJ;k++) { if (ob[k].kind==1) call(0x05,ob[k].dst,ob[k].a,ob[k].n,0,0); else if (ob[k].kind==2) s2a_mem_tmem_close(ob[k].a,ob[k].n); else if (ob[k].kind==3) s2a_mem_codemem_free(ob[k].cm); }
+    int nz=0; for (int i=0;i<NP;i++) { s2a_meminfo mi; s2a_mem_query(pool+(uint64_t)i*PG,&mi); nz+=mi.attr!=0; }
+    uint32_t again=s2a_mem_tmem_borrow(pool,NP*PG,3);
+    if (nz||again) FAIL_CASE("after release all: %d pages still borrowed, re-borrow %#x",nz,again);
+    printf("PASS borrow-invariant: %d steps, stack %d / tmem %d / code %d created, %d released, %d rejected by model, 0 pages borrowed after release\n",STEPS,ops[1],ops[2],ops[3],ops[0],rej);
+    #undef PRNG
+    return 0;
 }
 static int case_stray_alias_refill(void) {
     arena_prepare(4u<<20,2u<<20,1u<<20);
@@ -1030,6 +1074,7 @@ int main(int argc,char **argv) {
     if (!strcmp(mode,"backing-merge-unmap-serial")) return case_backing_merge_unmap_serial();
     if (!strcmp(mode,"nvn-remap-ref")) return case_nvn_remap_ref();
     if (!strcmp(mode,"tmem-close-mapped")) return case_tmem_close_mapped();
+    if (!strcmp(mode,"borrow-invariant")) return case_borrow_invariant();
     if (!strcmp(mode,"stray-alias-refill")) return case_stray_alias_refill();
     if (!strcmp(mode,"readonly-punch-race")) return case_readonly_punch_race();
     if (!strcmp(mode,"nvn-stopworld")) return case_nvn_stopworld();
