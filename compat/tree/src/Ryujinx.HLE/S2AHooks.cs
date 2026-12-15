@@ -43,7 +43,7 @@ namespace Ryujinx.HLE
         // IPC buffer descriptors carry 39-bit addresses. On macOS the game's address window tops out at 2^39 and an alias region that does not
         // fit is extended above it, so bit 39 of a buffer there is lost when the game packs the descriptor; this restores it (native
         // svc_mem.c s2a_ipc_addr39: only when the 39-bit address is not a game address and adding bit 39 gives a mapped one). Null = as decoded.
-        public static delegate* unmanaged<ulong, ulong> IpcAddr39;
+        public static delegate*<ulong, ulong> IpcAddr39;
         public static ulong FixIpcAddr(ulong a) => IpcAddr39 == null ? a : IpcAddr39(a);
         // ldr:ro LoadNro / UnloadNro (nn::ro). The NRO's code was rewritten at pack time like the exefs modules and is embedded in the app
         // (iOS cannot execute code loaded at run time); the native layer maps that image by the NRO file's SHA-256 (runtime/src/loader.c s2a_nro_map).

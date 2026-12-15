@@ -91,6 +91,7 @@ int s2a_mem_query(uint64_t addr, s2a_meminfo *out) {
     return 0;
 }
 int s2a_mem_mapped(uint64_t addr, uint64_t size) { (void)addr; (void)size; unbacked(__func__); return 0; }
+uint64_t s2a_ipc_addr39(uint64_t addr) { unbacked(__func__); return addr; }
 int s2a_mem_readable(uint64_t addr, uint64_t size) { (void)addr; (void)size; unbacked(__func__); return 0; }
 // #1217 P2：诊断单库带 NVN 前端（hle_nvn.c）但不跑原生 VM，这些入口按「不在背板区」
 // 返回；真游戏目标由 svc_mem.c 的强定义覆盖。
