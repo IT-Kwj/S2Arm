@@ -1602,6 +1602,12 @@ static void img_scan_report(void) {   // 主线程
 //   每进程第一次扫之前清点一次（pack_apply.c s2a_foreign_scan），读数进日志 / 诊断；只在真有影响时对玩家说：占用 ≥ 2 GB 时在库上说一次占了多少、
 //   为什么删不掉、怎么办（先导出存档 → 删除重装 S2Arm → 导回存档）。写不进导致装不上 / 起不了的，由解包失败码 ios_install_dir_unwritable 那条说
 unsigned s2a_foreign_scan(const char *home, uint64_t *bytes, char *line, size_t n);   // pack_apply.c
+unsigned s2a_foreign_scan_cached(const char *home, const char *key, const char *cache, uint64_t *bytes, char *line, size_t n, int *reused);   // pack_apply.c：装机代次没变沿用上次读数
+int s2a_run_root_gc(const char *home, const char *run_root_env);   // pack_apply.c：手机出包用过的旧运行根 Library/Caches/S2Arm/run_*
+static NSString *foreign_scan_key(void) {   // 装机代次：App 包路径（每次装 / 更新换新目录）+ 容器元数据文件（系统建、装机 / 恢复时改）的修改时间
+    struct stat st = {0}; stat([NSHomeDirectory() stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"].fileSystemRepresentation, &st);
+    return [NSString stringWithFormat:@"%@|%ld.%09ld", NSBundle.mainBundle.bundlePath, (long)st.st_mtimespec.tv_sec, (long)st.st_mtimespec.tv_nsec];
+}
 static uint64_t g_foreign_bytes;
 static void foreign_report(void) {   // 主线程
     if (g_foreign_bytes < (2ull << 30) || !g_lib_window) return;
@@ -1647,16 +1653,24 @@ static void img_scan_bg(void) {
         if (!atomic_exchange(&checked, 1) && !atomic_load(&g_game_picked)) { char d[1024]; s2a_container_docs(d, sizeof d);
             static atomic_int maint_done;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                if (!atomic_load(&maint_done)) { LOG("【红】启动维护 15 秒没做完（属主清点 / 补写权限 / 迁移 / 程序包清理），导入在它后面等：打全线程现场"); s2a_dump_threads("启动维护 15 秒没做完"); } });
-            char line[1600]; uint64_t fb = 0; if (s2a_foreign_scan(NSHomeDirectory().fileSystemRepresentation, &fb, line, sizeof line)) { LOG("【黄】%s", line); g_foreign_bytes = fb; r = 1; }
-            double t0 = CFAbsoluteTimeGetCurrent(), t1, t2;
+                if (!atomic_load(&maint_done)) { LOG("【红】启动维护 15 秒没做完（属主清点 / 补写权限 / 迁移 / 程序包清理 / 旧运行根清理），导入在它后面等：打全线程现场"); s2a_dump_threads("启动维护 15 秒没做完"); } });
+            double t0 = CFAbsoluteTimeGetCurrent(), tf, t1, t2;
+            { NSString *cd = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/S2Arm"]; [NSFileManager.defaultManager createDirectoryAtPath:cd withIntermediateDirectories:YES attributes:nil error:nil];
+              char line[1600]; uint64_t fb = 0; int reused = 0;
+              if (s2a_foreign_scan_cached(NSHomeDirectory().fileSystemRepresentation, foreign_scan_key().UTF8String, [cd stringByAppendingPathComponent:@"foreign_scan.txt"].fileSystemRepresentation, &fb, line, sizeof line, &reused)) {
+                  LOG("【黄】%s%s", line, reused ? "（装机没变，沿用上次清点）" : ""); g_foreign_bytes = fb; r = 1; } }
+            tf = CFAbsoluteTimeGetCurrent();
             { unsigned fixed = s2a_pack_repair_tree(d);   // 先补 App 自己名下缺写权限的目录 / 文件（D-A76N），电脑端下一次推送就写得进
               NSString *lib = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/S2Arm"]; fixed += s2a_pack_repair_tree(lib.fileSystemRepresentation);
               if (fixed) LOG("启动：%u 个目录 / 文件是 App 自己的但缺写权限，已补回属主读写（D-A76N）", fixed); }
             t1 = CFAbsoluteTimeGetCurrent(); pack_layout_prepare(d); t2 = CFAbsoluteTimeGetCurrent();
             int gc = s2a_program_gc(NSHomeDirectory().fileSystemRepresentation, time(NULL));   // 程序包旧版本目录（电脑端换上新版后留下的、推断了的）：启动时清，一进程一次
             if (gc) LOG("程序包清理：本次启动清掉 %d 项", gc);
-            { double t3 = CFAbsoluteTimeGetCurrent(); if (t3 - t0 > 2) LOG("启动维护用时 %.1f 秒：补写权限 %.1f / 迁移 %.1f / 程序包清理 %.1f", t3 - t0, t1 - t0, t2 - t1, t3 - t2); }
+            double t3 = CFAbsoluteTimeGetCurrent();
+            int rg = s2a_run_root_gc(NSHomeDirectory().fileSystemRepresentation, getenv("S2A_RUN_ROOT"));   // 手机出包用过的旧运行根（真机验收每遍一个新根，跑完没人删）
+            if (rg) LOG("出包旧运行根清理：本次启动清掉 %d 个（Library/Caches/S2Arm/run_*，本进程运行根不动）", rg);
+            { double t4 = CFAbsoluteTimeGetCurrent(); if (t4 - t0 > 2) LOG("启动维护用时 %.1f 秒：外来条目清点 %.1f / 补写权限 %.1f / 迁移 %.1f / 程序包清理 %.1f / 旧运行根清理 %.1f",
+                t4 - t0, tf - t0, t1 - tf, t2 - t1, t3 - t2, t4 - t3); }
             atomic_store(&maint_done, 1);
             dispatch_async(dispatch_get_main_queue(), ^{ import_watch_start(); }); }   // 导入文件夹这时已建好：开始盯着它
         atomic_store(&g_games_repairing, 0);

@@ -93,6 +93,7 @@ static void boundary_cases(const char *T) {
 
 unsigned s2a_pack_repair_modes_as(const char *docs, const char *root, unsigned self_uid); extern unsigned s2a_pack_repair_self_override; unsigned s2a_pack_repair_tree(const char *dir);
 const char *s2a_img_scan_skipped(void);
+unsigned s2a_foreign_scan_cached(const char *home, const char *key, const char *cache, uint64_t *bytes, char *line, size_t n, int *reused); int s2a_run_root_gc(const char *home, const char *run_root_env);
 unsigned s2a_foreign_scan(const char *home, uint64_t *bytes, char *line, size_t n); unsigned s2a_foreign_scan_as(const char *home, unsigned self_uid, uint64_t *bytes, char *line, size_t n);
 // 旧版电脑压缩推留下的 game.img 块（v0.5.0–0.7.x：.incoming/game.img.<号>.<块>.zst；12-09 起电脑原样直写 game.img，runtime/src/pack_apply.c zchunk_drop 只删不解）。
 //   夹具：合成单一 IMG（头 + 规律字节 + 文件尾 40 字节空目录表，长 2 × 64 KB + 5000）当电脑直写好的 game.img；另把一份内容不同的旧镜像按 64 KB 切 3 块，
@@ -1322,6 +1323,35 @@ int main(void) {
       char want[64]; snprintf(want, sizeof want, "属主 uid %u", (unsigned)getuid());
       CHECK(n0 == 0 && b0 == 0, "清点：全是自己的 → 0 个、0 字节（实际 %u、%llu）", n0, (unsigned long long)b0);
       CHECK(n1 == 4 && b1 >= 4096 && strstr(l1, want) && strstr(l1, "4 个"), "清点：把自己当外人 → 4 个、≥4096 字节、读数行带属主（实际 %u、%llu「%s」）", n1, (unsigned long long)b1, l1); }
+    { // 外来条目清点按装机代次沿用（12-15：87 万个文件时每次启动整棵遍历十几秒）。期望手写：
+      //   手写缓存「K1 / 7 8192 / X」→ 用 K1 调：返回 7、8192 字节、读数行 X、沿用 = 1（不扫：样本树里全是自己的，真扫只会是 0）；
+      //   换 K2 调：真扫 → 0 个、0 字节、沿用 = 0，缓存文件改成「K2 / 0 0 / 读数行」；再用 K2 调：沿用 = 1、0 个；缓存文件不存在：真扫、沿用 = 0
+      char F[1200], C[1300], buf[4096]; snprintf(F, sizeof F, "%s/foreign_cached", T); snprintf(C, sizeof C, "%s/cache.txt", F);
+      snprintf(c, sizeof c, "mkdir -p '%s/a' && printf 'K1\\n7 8192\\nX\\n' > '%s'", F, C); CHECK(sh(c) == 0, "造缓存样本");
+      uint64_t b = 0; char l[1600]; int ru = -1; unsigned n = s2a_foreign_scan_cached(F, "K1", C, &b, l, sizeof l, &ru);
+      CHECK(n == 7 && b == 8192 && !strcmp(l, "X") && ru == 1, "清点沿用：同 key 读缓存 7 / 8192 / X（实际 %u / %llu /「%s」/ 沿用 %d）", n, (unsigned long long)b, l, ru);
+      n = s2a_foreign_scan_cached(F, "K2", C, &b, l, sizeof l, &ru);
+      CHECK(n == 0 && b == 0 && ru == 0, "清点沿用：换 key 真扫 0 / 0 / 不沿用（实际 %u / %llu / %d）", n, (unsigned long long)b, ru);
+      FILE *cf = fopen(C, "r"); size_t got = cf ? fread(buf, 1, sizeof buf - 1, cf) : 0; buf[got] = 0; if (cf) fclose(cf);
+      CHECK(!strncmp(buf, "K2\n0 0\n", 7), "清点沿用：缓存改记 K2 与 0 0（实际「%.40s」）", buf);
+      n = s2a_foreign_scan_cached(F, "K2", C, &b, l, sizeof l, &ru); CHECK(n == 0 && ru == 1, "清点沿用：再用 K2 沿用（实际 %u / %d）", n, ru);
+      unlink(C); n = s2a_foreign_scan_cached(F, "K2", C, &b, l, sizeof l, &ru); CHECK(n == 0 && ru == 0, "清点沿用：没缓存文件 → 真扫（实际 %u / %d）", n, ru);
+      snprintf(c, sizeof c, "rm -rf '%s'", F); sh(c); }
+    { // 手机出包旧运行根清理（12-15：14 个旧根 30.5 GB 没人删）。期望手写：<H>/Library/Caches/S2Arm 下 run（缺省根）、run_a、run_b/x/f、run_c（普通文件）、other：
+      //   本进程根给相对 Library/Caches/S2Arm/run_b → 删 run_a 一个，其余都在；给绝对路径且带结尾斜杠的 run_b/ → 一个不删；不给 → 删 run_b，run / run_c / other 在；
+      //   没有这个目录 → 0、不崩
+      char H[1200], S[1300], p[1500]; snprintf(H, sizeof H, "%s/rr_home", T); snprintf(S, sizeof S, "%s/Library/Caches/S2Arm", H);
+      snprintf(c, sizeof c, "mkdir -p '%s/run' '%s/run_a/q' '%s/run_b/x' '%s/other' && echo f > '%s/run_b/x/f' && echo f > '%s/run_a/q/f' && echo c > '%s/run_c'", S, S, S, S, S, S, S);
+      CHECK(sh(c) == 0, "造运行根样本");
+      struct stat st; int k = s2a_run_root_gc(H, "Library/Caches/S2Arm/run_b");
+      #define RR_HAS(nm) (snprintf(p, sizeof p, "%s/%s", S, nm), !lstat(p, &st))
+      CHECK(k == 1 && !RR_HAS("run_a") && RR_HAS("run_b/x/f") && RR_HAS("run") && RR_HAS("run_c") && RR_HAS("other"), "旧运行根：相对根 run_b → 只删 run_a（删 %d）", k);
+      snprintf(p, sizeof p, "%s/run_b/", S); char abs_b[1500]; snprintf(abs_b, sizeof abs_b, "%s", p);
+      k = s2a_run_root_gc(H, abs_b); CHECK(k == 0 && RR_HAS("run_b/x/f"), "旧运行根：绝对路径带斜杠的 run_b/ → 不删（删 %d）", k);
+      k = s2a_run_root_gc(H, NULL); CHECK(k == 1 && !RR_HAS("run_b") && RR_HAS("run") && RR_HAS("run_c") && RR_HAS("other"), "旧运行根：不给根 → 删 run_b，run / run_c / other 在（删 %d）", k);
+      #undef RR_HAS
+      snprintf(c, sizeof c, "rm -rf '%s'", H); sh(c);
+      CHECK(s2a_run_root_gc(H, NULL) == 0, "旧运行根：目录不在 → 0"); }
     { // 资源包里 App 自己的、缺写权限的目录 / 文件补回属主读写（D-A76N）。期望手写：
       //   文档根 D（0555）、资源包根 R 下子目录 s（0555）、文件 s/f（0444）、文件 g（0644）→ 按真 uid 补 3 个（D、s、s/f），D / s 变 0755、s/f 变 0644、g 不动；
       //   补完后在 s 里能建文件；把「自己」当成别的 uid 再跑 → 一个都不补
