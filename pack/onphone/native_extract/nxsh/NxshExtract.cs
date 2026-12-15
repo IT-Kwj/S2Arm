@@ -106,8 +106,8 @@ static class Zstd
     {
         long avail = Math.Min(data.N - i, 64L << 20);
         if (avail <= 0) return null;
-        using var pin = data.Pin();
-        byte* b = pin.P + i;
+        using var pin = data.Pin(i, i + avail);
+        byte* b = pin.P;
         nuint cs = Methods.ZSTD_findFrameCompressedSize(b, (nuint)avail);
         ulong n = Methods.ZSTD_getFrameContentSize(b, (nuint)avail);
         if (IsErr(cs) || n == ContentError || (n < 1UL << 62 && n > 256UL << 20)) return null;
@@ -630,8 +630,8 @@ public static partial class NxshExtract
     {
         long s0 = zdict == null ? i : i + 2; lim = Math.Min(16L << 20, lim - s0);
         if (lim < 0) lim = 0;
-        using var pin = mv.Pin();
-        var z = Inflater.Run(pin.P + s0, lim, zdict == null ? Inflater.Zlib : Inflater.Raw, zdict);
+        s0 = Math.Min(s0, mv.N); using var pin = mv.Pin(s0, s0 + lim);
+        var z = Inflater.Run(pin.P, lim, zdict == null ? Inflater.Zlib : Inflater.Raw, zdict);
         if (z.Status < 0) return (null, 0, z.Err.Contains("too far back") ? "far" : null);
         long used = (s0 - i) + z.Used;
         if (z.Status == 0 && zdict == null) used = (s0 - i) + lim;
@@ -943,8 +943,8 @@ public static partial class NxshExtract
     {
         if (!b.Eq(i, GZ)) return null;
         long n = Math.Min(b.N - i, NxLz.MaxOut);
-        using var pin = b.Pin();
-        var z = Inflater.Run(pin.P + i, n, Inflater.Gzip, default, NxLz.MaxOut);
+        using var pin = b.Pin(i, i + n);
+        var z = Inflater.Run(pin.P, n, Inflater.Gzip, default, NxLz.MaxOut);
         if (z.Status != 1 || z.Out.Count == 0) return null;
         return (z.Result(), z.Used);
     }
@@ -1190,7 +1190,7 @@ public static partial class NxshExtract
         Err($"跳过 Wwise 音频包（{w}）：{Rel(p, root)}\t{RomfsList.FileSize(p)} 字节");
         return true;
     }
-    const long BIG = 128L << 20;
+    static readonly long BIG = long.TryParse(Environment.GetEnvironmentVariable("NXSH_BIG"), out var v) && v > 0 ? v : 128L << 20;   // 大文件的界；环境变量只给单测把界调低
     static bool BigSplit(string p)
     {
         byte[] m;

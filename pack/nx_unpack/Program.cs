@@ -109,6 +109,7 @@ static partial class P {
     // 一行红字 + 分类码（--inspect 的 stderr、完整解包的兜底共用同一份口径，两份入口说同一件事）
     static void Report(string code, string message, Exception e) {
         Console.Error.WriteLine("🔴 " + message);
+        if (code == "disk_full") foreach (Exception x in Chain(e)) if (x is DiskFullError full) { Console.Error.WriteLine(full.Note); break; }
         Console.Error.WriteLine($"【原因 {code}】");   // 与 --inspect 同形，日志聚合按「【原因 」分类
         KeyGenLine(code);
         if (Trace()) Console.Error.WriteLine(e.ToString());
@@ -147,9 +148,9 @@ static partial class P {
         return $"访问被拒绝（{first}）：被拒的是{what}。{fix}";
     }
     // .NET preserves Unix errno and wraps Windows filesystem errors in HRESULTs.
-    static bool DiskFull(IOException error) => OperatingSystem.IsWindows()
+    static bool DiskFull(IOException error) => error is DiskFullError || (OperatingSystem.IsWindows()
         ? error.HResult is unchecked((int)0x80070070) or unchecked((int)0x80070027)
-        : error.HResult == 28 || error.HResult == (OperatingSystem.IsMacOS() ? 69 : 122);
+        : error.HResult == 28 || error.HResult == (OperatingSystem.IsMacOS() ? 69 : 122));
 
     static (string Code, string Message) ExplainOne(Exception x) {
         string first = (x.Message ?? "").Split('\n')[0];
@@ -178,6 +179,8 @@ static partial class P {
                 return ("container_invalid", $"容器格式不对（{first}）：不是 xci / nsp，或包里的 .ncz 头损坏，换一份原始包");
             case ArgumentOutOfRangeException or IndexOutOfRangeException:
                 return ("out_of_range", $"读越界（{first}）：源文件被截断（NCZ 声明的长度比实际数据长），或内容号对不上；文件不完整就换一份完整的");
+            case DiskFullError full:
+                return ("disk_full", full.Player);
             case IOException io when DiskFull(io):
                 return ("disk_full", "写入内容所需的磁盘空间不足");
             case UnauthorizedAccessException or IOException when AccessDenied(x):
@@ -397,6 +400,8 @@ static partial class P {
         // 单测注入（tests/nx_unpack_fail_test.sh，#792）：Windows 目录改名被拦的原样异常（IOException + E_ACCESSDENIED），被拒路径在输出目录里 / 外
         if (Environment.GetEnvironmentVariable("S2A_NXUNPACK_TEST_THROW") is "denied-out" or "denied-src")
             throw new IOException($"Access to the path '{(Environment.GetEnvironmentVariable("S2A_NXUNPACK_TEST_THROW") == "denied-out" ? Path.Combine(D, "build", "extract", ".romfs-extract-40b3") : Path.Combine(Path.GetTempPath(), "src.xci"))}' is denied.", unchecked((int)0x80070005));
+        // 单测注入（D-WN5M）：真去占一个盘上放不下的输出文件
+        if (Environment.GetEnvironmentVariable("S2A_NXUNPACK_TEST_THROW") == "no-room") { Directory.CreateDirectory(D); OutputSpace.Create(Path.Combine(D, "no-room.img"), 1L << 50).Dispose(); }
         // 单测注入（诊断#f5eae9）：原件被别的程序独占时 .NET 的原样异常
         if (Environment.GetEnvironmentVariable("S2A_NXUNPACK_TEST_THROW") == "in-use")
             using (var own = new FileStream(a[^1], FileMode.Open, FileAccess.Read, FileShare.None)) new FileStream(a[^1], FileMode.Open, FileAccess.Read, FileShare.Read).Dispose();

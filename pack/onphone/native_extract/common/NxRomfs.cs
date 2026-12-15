@@ -347,7 +347,7 @@ public static class RomfsList
         var hit = InImage(p); return hit != null && hit.Value.im.HasDir(hit.Value.rel);
     }
     public static bool Exists(string p) => System.IO.File.Exists(p) || Directory.Exists(p) || IsFile(p) || IsDir(p);
-    /// <summary>映射计数：环境变量 S2A_MAP_LOG 指到文件时，每次 MapFile 追加一行「路径\t这次映射的字节数」
+    /// <summary>映射计数：环境变量 S2A_MAP_LOG 指到文件时，每次真映射一份追加一行「路径\t这次映射的字节数」（共用已有映射不记）
     /// （Unix 上 CreateViewAccessor 按窗口 mmap，映射的就是这个文件的长度；不设就不记）</summary>
     static void LogMap(string path, long n)
     {
@@ -363,15 +363,13 @@ public static class RomfsList
         {
             long n = new FileInfo(p).Length;
             if (n == 0) throw new PyValueError("cannot mmap an empty file");
-            var mmf = MemoryMappedFile.CreateFromFile(p, FileMode.Open, null, 0, MemoryMappedFileAccess.Read);
-            LogMap(p, n);
-            return new Mapped(mmf, 0, n, true);
+            return new Mapped((System.IO.Path.GetFullPath(p), System.IO.File.GetLastWriteTimeUtc(p)), 0, n,
+                () => (MemoryMappedFile.CreateFromFile(p, FileMode.Open, null, 0, MemoryMappedFileAccess.Read), true), () => OpenFile(p), () => LogMap(p, n));
         }
         var hit = InImage(p);
         if (hit == null || !hit.Value.im.Contains(hit.Value.rel)) throw new FileNotFoundException(p);
         var (off, size) = hit.Value.im.Span(hit.Value.rel);
-        LogMap(p, size);
-        return new Mapped(hit.Value.im.Mmf(), off, size, false);
+        return new Mapped(hit.Value.im, off, size, () => (hit.Value.im.Mmf(), false), () => OpenFile(p), () => LogMap(p, size));
     }
 
     /// heads()：每个普通文件的（大小、前 32 字节）。不落清单（Python 版的清单只是提速，内容与现读相同）

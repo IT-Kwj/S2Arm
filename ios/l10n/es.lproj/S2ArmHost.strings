@@ -902,7 +902,14 @@
 "onphonePack.keys.bad.title" = "Ese no es un archivo de claves";
 "onphonePack.keys.bad.body" = "El archivo elegido no contiene las claves necesarias para empaquetar, así que no se ha guardado. Elige el prod.keys extraído de tu propia consola (un archivo de texto, normalmente de unas decenas de KB).";
 "onphonePack.keys.saved" = "Claves importadas";
-"onphonePack.src.next" = "Ahora elige el archivo del juego.";
+"onphonePack.src.next" = "Ahora elige el archivo del juego. Si el juego base, la actualización y los DLC son archivos separados, selecciónalos todos a la vez.";
+"onphonePack.src.many" = "%@ y más (%d archivos)";
+"onphonePack.note.unused" = "Estos archivos son de otro juego y no se han usado:\n%@";
+"onphonePack.note.older" = "Tu biblioteca ya tiene una versión más reciente (%@). Esto la sustituirá por la %@. Para conservarla, toca Cancelar y selecciona también el archivo de actualización.";
+"onphonePack.note.noShadersHere" = "Los sombreadores de este juego no se pueden preparar en el iPhone, así que irá más a tirones. Para que vaya más fluido, empaquétalo en un ordenador.";
+"onphonePack.note.saveBackup" = "Se ha hecho una copia de tu partida antes de instalar: Archivos → S2Arm → %@";
+"onphonePack.note.saveBackupFailed" = "No se pudo hacer una copia de tu partida: %@. La partida no se ha modificado.";
+"onphonePack.stage.noShaders" = "Listo, sin sombreadores precompilados";
 "onphonePack.src.pick" = "Elegir archivo del juego…";
 "onphonePack.fail.stage" = "«%s» no terminó: %s";
 "onphonePack.fail.detail" = "no se pudo leer ni escribir %s";

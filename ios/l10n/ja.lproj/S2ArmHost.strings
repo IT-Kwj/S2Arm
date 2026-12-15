@@ -902,7 +902,14 @@
 "onphonePack.keys.bad.title" = "キーファイルではありません";
 "onphonePack.keys.bad.body" = "選んだファイルにはパッケージ作成に必要なキーが入っていないため、保存しませんでした。自分の本体から書き出した prod.keys（テキストファイル、通常は数十 KB）を選んでください。";
 "onphonePack.keys.saved" = "キーを読み込みました";
-"onphonePack.src.next" = "次にゲームファイルを選んでください。";
+"onphonePack.src.next" = "次にゲームファイルを選んでください。本体・更新・DLC が別ファイルの場合は、まとめて選択できます。";
+"onphonePack.src.many" = "%@ など %d 個のファイル";
+"onphonePack.note.unused" = "次のファイルは別のゲームのものなので使いませんでした：\n%@";
+"onphonePack.note.older" = "ライブラリには新しいバージョン（%@）があります。今回は %@ に置き換わります。新しい方を残すには、キャンセルして更新ファイルも一緒に選んでください。";
+"onphonePack.note.noShadersHere" = "このゲームのシェーダーは iPhone では事前に準備できないため、カクつきが増えます。なめらかに遊ぶにはパソコンでの作成をおすすめします。";
+"onphonePack.note.saveBackup" = "セーブデータを自動でバックアップしました：ファイル → S2Arm → %@";
+"onphonePack.note.saveBackupFailed" = "セーブデータを自動でバックアップできませんでした：%@。元のセーブデータは変更していません。";
+"onphonePack.stage.noShaders" = "完了（シェーダーは未コンパイル）";
 "onphonePack.src.pick" = "ゲームファイルを選択…";
 "onphonePack.fail.stage" = "「%s」が完了しませんでした：%s";
 "onphonePack.fail.detail" = "%s を読み書きできませんでした";

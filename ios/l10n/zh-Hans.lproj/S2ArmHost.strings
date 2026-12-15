@@ -908,7 +908,14 @@
 "onphonePack.keys.bad.title" = "这不是密钥文件";
 "onphonePack.keys.bad.body" = "选的文件里没有出包要用的密钥，没有存下。请选从你自己主机导出的 prod.keys（文本文件，通常几十 KB）。";
 "onphonePack.keys.saved" = "密钥已导入";
-"onphonePack.src.next" = "接下来选游戏文件。";
+"onphonePack.src.next" = "接下来选游戏文件。本体、更新、DLC 分开的，可以一次全选。";
+"onphonePack.src.many" = "%@ 等 %d 个文件";
+"onphonePack.note.unused" = "这几个文件不是这款游戏的，没有用上：\n%@";
+"onphonePack.note.older" = "游戏库里已经有更新的版本（%@），这次会换成 %@。想保留新版本就点取消，再把更新文件一起选上。";
+"onphonePack.note.noShadersHere" = "这款的着色器没法在手机上提前准备，玩起来会更卡。想要更流畅，建议用电脑出包。";
+"onphonePack.note.saveBackup" = "出包前的存档已自动备份：文件 App → S2Arm → %@";
+"onphonePack.note.saveBackupFailed" = "存档没能自动备份：%@。原来的存档没有动过。";
+"onphonePack.stage.noShaders" = "出好了，着色器没有预编";
 "onphonePack.src.pick" = "选择游戏文件…";
 "onphonePack.fail.stage" = "「%s」没做完：%s";
 "onphonePack.fail.detail" = "读写 %s 失败";

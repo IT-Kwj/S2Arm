@@ -65,6 +65,8 @@ typedef struct {
     char why[1024];                         // 失败原因（给玩家看的一句话，已按界面语言；细节进日志）
     char note[512];                         // 完成后的提示（例如还没有签名证书），没有为空
     double eta_s; int eta_rated;            // 预计还要多少秒（ios/onphone_verdict.h s2a_opp_eta）；eta_rated = 1 按当前段实时速度推的，0 = 还在估（先验）
+    char more[2048];                      // 附加提示，每条一段（整句已按界面语言）：有文件不是这款的、会换成更旧的版本、存档备份在哪；没有为空
+    int no_shaders;                         // 已经知道这款在手机上没法提前准备着色器（段 5 / 6 得出，出包还在跑时就提示）
     char degrade[1024];                     // 降级黄条（段 7 出了空库 / 运行时现编库：整句已按界面语言，含具名原因）；正常出库为空
 } s2a_opp_snapshot;
 
@@ -73,7 +75,9 @@ typedef void (*s2a_opp_cb)(const s2a_opp_snapshot *s, void *ctx);
 // 开始一单（同时只有一单）：src = 原件路径；bookmark = 原件的安全作用域书签（续跑时重新取访问权；可 NULL），work_dir = 工作目录（同卷，建议
 //   Library/Application Support/S2Arm/onphone_pack）；keys = prod.keys 路径。cb 在主线程回调（状态变化即回，进度最多每秒 4 次）。
 //   返回 0 已开始；-1 已有一单在跑或上次的活没处理（先继续或放弃）；-2 参数不对
-int s2a_onphone_pack_start(const char *src, const void *bookmark, size_t bookmark_n, const char *work_dir, const char *keys, s2a_opp_cb cb, void *ctx);
+#ifdef __OBJC__   // srcs：玩家选的文件（本体 / 升级档 / DLC 可以分几个），每个 {src 路径, bookmark 书签 base64}
+int s2a_onphone_pack_start(NSArray<NSDictionary *> *srcs, const char *work_dir, const char *keys, s2a_opp_cb cb, void *ctx);
+#endif
 // 读出上次没跑完的活（App 重开后调一次）：有 → 1，快照填好（state = S2A_OPP_SAVED 或 FAILED）；没有 → 0
 int s2a_onphone_pack_saved(const char *work_dir, s2a_opp_snapshot *out);
 // 接着跑上次的活 / 失败后重试（从第一个没完成的段起）：0 已开始；-1 没有可续的活或正在跑

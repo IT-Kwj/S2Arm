@@ -10,6 +10,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Text;
 
 namespace S2A.OnPhone.Common;
@@ -89,22 +90,24 @@ public static class PyPath
     }
 }
 
-/// <summary>只读字节视图，N 字节。数组形态（A 自 O 起）不钉住：数组随最后一个引用回收（钉住句柄靠终结器放时，每个数组要多活一轮 GC、被抬进 2 代，峰值堆的大半是这类待放数组）；映射形态（P 起）由 Keep 保住映射</summary>
+/// <summary>只读字节视图，N 字节。数组形态（A 自 O 起）不钉住：数组随最后一个引用回收（钉住句柄靠终结器放时，每个数组要多活一轮 GC、被抬进 2 代，峰值堆的大半是这类待放数组）；映射形态（P 起）由 Keep 保住映射；
+/// 窗口形态（A、P 都空，Keep 是 FileWindows，自 O 起）：地址空间放不下整份映射的大文件，取哪段读哪段</summary>
 public readonly unsafe struct Mem
 {
     readonly byte[] A; readonly long O; readonly byte* P; public readonly long N; readonly object Keep;
     Mem(byte[] a, long o, byte* p, long n, object keep) { A = a; O = o; P = p; N = n; Keep = keep; }
     internal Mem(byte* p, long n, object keep) : this(null, 0, p, n, keep) { }
+    internal Mem(FileWindows w, long o, long n) : this(null, o, null, n, w) { }
     public static Mem Of(byte[] a) => new Mem(a, 0, null, a?.Length ?? 0, null);
     // 取 [o, o+n) 的只读视图；映射形态每次取数读一下 Keep：结构体字段被拆开跟踪时，指针还在用、Keep 先判死被回收会读到已释放的内存
-    ReadOnlySpan<byte> S(long o, int n) { GC.KeepAlive(Keep); return A != null ? new ReadOnlySpan<byte>(A, (int)(O + o), n) : new ReadOnlySpan<byte>(P + o, n); }
+    ReadOnlySpan<byte> S(long o, int n) { GC.KeepAlive(Keep); if (P == null && Keep is FileWindows w) return w.Span(O + o, n); return A != null ? new ReadOnlySpan<byte>(A, (int)(O + o), n) : new ReadOnlySpan<byte>(P + o, n); }
     public long Length => N;
     public byte this[long i] => (ulong)i < (ulong)N ? S(i, 1)[0] : throw new PyIndexError();
     /// Python 切片 data[a:b]（a、b 非负；越界截短）→ 不复制的子视图
     public Mem Sub(long a, long b)
     {
         if (a < 0) a = 0; if (b > N) b = N; if (a > N) a = N; if (b < a) b = a;
-        return new Mem(A, O + a, A != null ? null : P + a, b - a, Keep);
+        return new Mem(A, O + a, P == null ? null : P + a, b - a, Keep);
     }
     public Mem Sub(long a) => Sub(a, N);
     /// Python 切片复制出 bytes
@@ -139,7 +142,7 @@ public readonly unsafe struct Mem
     public long Find(ReadOnlySpan<byte> pat, long start = 0, long end = long.MaxValue)
     {
         if (start < 0) start = 0; if (end > N) end = N;
-        const long CH = 1L << 30;
+        long CH = P == null && Keep is FileWindows ? FileWindows.Size : 1L << 30;
         long s = start;
         while (s + pat.Length <= end)
         {
@@ -161,11 +164,19 @@ public readonly unsafe struct Mem
         return r;
     }
     /// 原生解码器要裸指针：数组形态在 using 作用域里临时钉住、出作用域即放；映射形态直接给映射指针
-    public MemPin Pin()
+    public MemPin Pin() => Pin(0, N);
+    /// 只钉 [a, b)：返回的 P 指向 a。大文件里试解一段时用它，窗口形态只读进这一段
+    public MemPin Pin(long a, long b)
     {
-        if (A == null) return new MemPin(default, P, Keep);
+        if (P == null && Keep is FileWindows w)
+        {
+            if (b - a > Array.MaxLength) throw new PyValueError("要一次取的数据过大");
+            var (arr, at) = w.Get(O + a, (int)(b - a)); var g = GCHandle.Alloc(arr, GCHandleType.Pinned);
+            return new MemPin(g, (byte*)g.AddrOfPinnedObject() + at, null);
+        }
+        if (A == null) return new MemPin(default, P + a, Keep);
         var h = GCHandle.Alloc(A, GCHandleType.Pinned);
-        return new MemPin(h, (byte*)h.AddrOfPinnedObject() + O, null);
+        return new MemPin(h, (byte*)h.AddrOfPinnedObject() + O + a, null);
     }
 }
 
@@ -198,27 +209,74 @@ public unsafe ref struct MemPin
     public void Dispose() { GC.KeepAlive(keep); if (h.IsAllocated) h.Free(); }
 }
 
-/// <summary>文件映射视图（with map_file(...) as d）</summary>
+/// <summary>一个文件的按窗口读：取 [o, o+n) 时若不在最近几个窗口里，就从文件读一段进托管数组。返回的视图自己保住那段数组，窗口换掉也不失效。可多线程同时用。</summary>
+public sealed class FileWindows
+{
+    public const int Size = 16 << 20;
+    sealed record Win(long Off, byte[] B);
+    readonly RomFile f; readonly Win[] recent = new Win[3]; int turn;
+    internal FileWindows(RomFile f) { this.f = f; }
+    public (byte[] arr, int at) Get(long o, int n)
+    {
+        foreach (var w in recent) if (w != null && o >= w.Off && o + n <= w.Off + w.B.Length) return (w.B, (int)(o - w.Off));
+        if (o < 0 || o + n > f.Size) throw new PyIndexError();
+        // 要的段比窗口大时多读一倍：在一个位置试解不成、挪几个字节再试时不用整段重读
+        long len = Math.Min(f.Size - o, Math.Max(Size, Math.Min(2L * n, Array.MaxLength)));
+        var b = GC.AllocateUninitializedArray<byte>((int)len);
+        if (f.ReadAt(o, b) != b.Length) throw new IOException($"读不满：{f.Path} 自 {o} 起 {len} 字节");
+        recent[(uint)Interlocked.Increment(ref turn) % (uint)recent.Length] = new Win(o, b);
+        return (b, 0);
+    }
+    public ReadOnlySpan<byte> Span(long o, int n) { if (n == 0) return default; var (b, at) = Get(o, n); return new ReadOnlySpan<byte>(b, at, n); }
+}
+
+/// <summary>文件映射视图（with map_file(...) as d）。同一段文件全进程只映射一份，按引用数放：几路并行各映射一遍十几 GB 的文件，
+///   手机的地址空间放不下（「Cannot allocate memory」，整份漏抽）。一份也放不下时退成按窗口读（Win），内容相同</summary>
 public sealed unsafe class Mapped : IDisposable
 {
-    MemoryMappedViewAccessor acc; MemoryMappedFile own;
+    sealed class Share { public MemoryMappedViewAccessor Acc; public MemoryMappedFile Own; public byte* P; public int Refs; }
+    static readonly Dictionary<(object file, long off, long size), Share> Live = new();
+    readonly (object, long, long) key; Share sh;
     public Mem M { get; private set; }
-    /// 裸指针与长度（split 的 MappedView 包这一层，不另开映射）
-    public readonly byte* Ptr; public readonly long Len;
-    internal Mapped(MemoryMappedFile mmf, long off, long size, bool ownFile)
+    /// 裸指针与长度（split 的 MappedView 包这一层，不另开映射）；窗口形态 Ptr 为空、Win 有值
+    public readonly byte* Ptr; public readonly long Len; public readonly FileWindows Win;
+    /// <summary>超过这么多字节就当映射不下（单测用，环境变量 S2A_MAP_MAX；不设 = 不限）</summary>
+    static readonly long Max = long.TryParse(Environment.GetEnvironmentVariable("S2A_MAP_MAX"), out var v) && v > 0 ? v : long.MaxValue;
+    /// file：认「同一个文件」的键；open：真要映射时才开；win：映射不下时开随机读句柄；mapped：真映射了一份时回调（计数）
+    internal Mapped(object file, long off, long size, Func<(MemoryMappedFile mmf, bool own)> open, Func<RomFile> win, Action mapped)
     {
         if (size == 0) throw new PyValueError("cannot mmap an empty file");
-        acc = mmf.CreateViewAccessor(off, size, MemoryMappedFileAccess.Read);
-        if (ownFile) own = mmf;
-        byte* p = null; acc.SafeMemoryMappedViewHandle.AcquirePointer(ref p);
-        Ptr = p + acc.PointerOffset; Len = size;
-        M = new Mem(Ptr, size, this);
+        key = (file, off, size); Len = size;
+        for (int round = 0; ; round++)
+        {
+            lock (Live)
+            {
+                if (Live.TryGetValue(key, out sh)) { sh.Refs++; break; }
+                if (size <= Max) try { sh = Open(off, size, open); Live[key] = sh; mapped(); break; } catch (IOException) { sh = null; }
+            }
+            if (round == 0 && size <= Max) { GC.Collect(); GC.WaitForPendingFinalizers(); continue; }   // 没人用、等终结器放的旧映射先还回去（终结器也要 Live 这把锁，等的时候不能拿着）
+            Win = new FileWindows(win()); M = new Mem(Win, 0, size); GC.SuppressFinalize(this);
+            return;
+        }
+        Ptr = sh.P; M = new Mem(Ptr, size, this);
     }
-    public void Dispose()
+    static Share Open(long off, long size, Func<(MemoryMappedFile mmf, bool own)> open)
     {
-        if (acc == null) return;
-        acc.SafeMemoryMappedViewHandle.ReleasePointer(); acc.Dispose(); acc = null; own?.Dispose(); own = null;
-        GC.SuppressFinalize(this);
+        var (mmf, own) = open(); MemoryMappedViewAccessor acc;
+        try { acc = mmf.CreateViewAccessor(off, size, MemoryMappedFileAccess.Read); } catch { if (own) mmf.Dispose(); throw; }
+        byte* p = null; acc.SafeMemoryMappedViewHandle.AcquirePointer(ref p);
+        return new Share { Acc = acc, Own = own ? mmf : null, P = p + acc.PointerOffset, Refs = 1 };
     }
-    ~Mapped() { try { if (acc != null) { acc.SafeMemoryMappedViewHandle.ReleasePointer(); acc.Dispose(); own?.Dispose(); } } catch { } }
+    void Drop()
+    {
+        lock (Live)
+        {
+            if (sh == null) return;
+            var s = sh; sh = null;
+            if (--s.Refs > 0) return;
+            Live.Remove(key); s.Acc.SafeMemoryMappedViewHandle.ReleasePointer(); s.Acc.Dispose(); s.Own?.Dispose();
+        }
+    }
+    public void Dispose() { Drop(); GC.SuppressFinalize(this); }
+    ~Mapped() { try { Drop(); } catch { } }
 }

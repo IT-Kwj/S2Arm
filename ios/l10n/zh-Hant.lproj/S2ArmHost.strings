@@ -908,7 +908,14 @@
 "onphonePack.keys.bad.title" = "這不是金鑰檔案";
 "onphonePack.keys.bad.body" = "選取的檔案裡沒有打包要用的金鑰，沒有存下。請選從你自己主機匯出的 prod.keys（文字檔，通常幾十 KB）。";
 "onphonePack.keys.saved" = "金鑰已匯入";
-"onphonePack.src.next" = "接下來選遊戲檔案。";
+"onphonePack.src.next" = "接下來選擇遊戲檔案。本體、更新、DLC 分開的，可以一次全選。";
+"onphonePack.src.many" = "%@ 等 %d 個檔案";
+"onphonePack.note.unused" = "這幾個檔案不是這款遊戲的，沒有用上：\n%@";
+"onphonePack.note.older" = "遊戲庫裡已經有更新的版本（%@），這次會換成 %@。想保留新版本就點取消，再把更新檔案一起選上。";
+"onphonePack.note.noShadersHere" = "這款的著色器沒辦法在手機上提前準備，玩起來會更卡。想要更流暢，建議用電腦打包。";
+"onphonePack.note.saveBackup" = "打包前的存檔已自動備份：檔案 App → S2Arm → %@";
+"onphonePack.note.saveBackupFailed" = "存檔沒能自動備份：%@。原來的存檔沒有動過。";
+"onphonePack.stage.noShaders" = "打包好了，著色器沒有預先編譯";
 "onphonePack.src.pick" = "選擇遊戲檔案…";
 "onphonePack.fail.stage" = "「%s」沒做完：%s";
 "onphonePack.fail.detail" = "讀寫 %s 失敗";

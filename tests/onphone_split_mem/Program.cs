@@ -92,11 +92,41 @@ static class T
         Same(Vfs.Read(path, size - 10, 100), size - 10, 10, "越过文件尾的读");
     }
 
+    /// 大文件：整份映射与按窗口读给出的内容相同（期望字节按构造公式另算）；同一份文件只映射一次
+    static void Big(string dir, bool win)
+    {
+        const long W = 16 * MiB; long size = 3 * W + 12345, hit = W - 3;   // 要找的 8 字节跨过第一个窗口的边界
+        byte[] pat = "S2AWINDO"u8.ToArray(); string path = Path.Combine(dir, "big.bin");
+        using (var f = File.Create(path))
+        {
+            var buf = new byte[MiB];
+            for (long o = 0; o < size; o += buf.Length) { for (int k = 0; k < buf.Length; k++) buf[k] = R(o + k); f.Write(buf, 0, (int)Math.Min(buf.Length, size - o)); }
+            f.Position = hit; f.Write(pat);
+        }
+        byte Want(long o) => o >= hit && o < hit + 8 ? pat[o - hit] : R(o);
+        using (var a = S2A.OnPhone.Common.RomfsList.MapFile(path))
+        using (var b = S2A.OnPhone.Common.RomfsList.MapFile(path))
+        {
+            unsafe { Check(win ? a.Win != null && a.Ptr == null : a.Win == null && a.Ptr != null && a.Ptr == b.Ptr, win ? "映射不下：两份都按窗口读" : "同一份文件两次打开是同一块映射"); }
+            var m = a.M; long bad1 = -1; for (long o = 0; o < size && bad1 < 0; o += 4093) if (m[o] != Want(o)) bad1 = o;
+            Check(bad1 < 0, $"逐点读（步长 4093）首处不符 {bad1}（期望 -1）");
+            Check(m.Find(pat) == hit, $"跨窗口边界找 8 字节：{m.Find(pat)}（期望 {hit}）");
+            var s = m.Span(W / 2, W / 2 + 2 * W); int bad2 = -1; for (int k = 0; k < s.Length && bad2 < 0; k++) if (s[k] != Want(W / 2 + k)) bad2 = k;
+            Check(s.Length == 2 * W && bad2 < 0, $"一次取两个窗口长：{s.Length} 字节、首处不符 {bad2}（期望 {2 * W}、-1）");
+            unsafe { using var pin = m.Pin(hit, hit + 8); bool ok = true; for (int k = 0; k < 8; k++) ok &= pin.P[k] == pat[k]; Check(ok, "钉住一段交给原生解码器：内容对"); }
+            var d = Vfs.Read(path); Check(win ? d.Own is S2A.OnPhone.Common.FileWindows : d.Own is MappedView, $"直连那路整读的持有者 {d.Own?.GetType().Name}");
+            Check(d.Find(pat) == hit && d.Sl(hit, hit + 8).Solid().Span.SequenceEqual(pat) && d.U32(size - 4) == (uint)(Want(size - 4) | Want(size - 3) << 8 | Want(size - 2) << 16 | Want(size - 1) << 24), "直连那路：找、切片、读尾 4 字节都对");
+            a.Dispose(); Check(b.M[hit] == pat[0], "放掉一个，另一个照读");
+        }
+        string log = Environment.GetEnvironmentVariable("S2A_MAP_LOG"); int maps = File.Exists(log) ? File.ReadAllLines(log).Length : 0;
+        Check(maps == (win ? 0 : 1), $"真映射 {maps} 次（期望 {(win ? 0 : 1)}）");
+    }
+
     static int Main(string[] a)
     {
         Console.WriteLine($"avail={GC.GetGCMemoryInfo().TotalAvailableMemoryBytes}");
-        if (a.Length != 2) { Console.Error.WriteLine("用法：SplitMemTest nso|read <空目录>"); return 2; }
-        try { if (a[0] == "nso") Nso(a[1]); else if (a[0] == "read") Read(a[1]); else return 2; }
+        if (a.Length != 2) { Console.Error.WriteLine("用法：SplitMemTest nso|read|map|win <空目录>"); return 2; }
+        try { if (a[0] == "nso") Nso(a[1]); else if (a[0] == "read") Read(a[1]); else if (a[0] == "map") Big(a[1], false); else if (a[0] == "win") Big(a[1], true); else return 2; }
         catch (OutOfMemoryException e)
         {
             // 接住再打：不接时运行时在 POH 满的状态下只吐「Out of memory.」就中止，看不到是哪一笔分配

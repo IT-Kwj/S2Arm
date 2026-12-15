@@ -14,6 +14,7 @@ bad=0
 "${S2A_PY:-python3}" "$H/tests/onphone_subset_manifest_test.py" || { echo "【红】tests/onphone_subset_manifest_test.py 退出非 0"; bad=1; }
 "${S2A_PY:-python3}" "$H/tests/onphone_tools_identity_test.py" || { echo "【红】tests/onphone_tools_identity_test.py 退出非 0"; bad=1; }
 "${S2A_PY:-python3}" "$H/tests/onphone_loud_test.py" || { echo "【红】tests/onphone_loud_test.py 退出非 0"; bad=1; }
+"${S2A_PY:-python3}" "$H/tests/onphone_multi_source_test.py" || { echo "【红】tests/onphone_multi_source_test.py 退出非 0"; bad=1; }
 "${S2A_PY:-python3}" "$H/tests/onphone_bp_src_test.py" || { echo "【红】tests/onphone_bp_src_test.py 退出非 0"; bad=1; }
 "${S2A_PY:-python3}" "$H/tests/prebuilt_digest_preflight_test.py" || { echo "【红】tests/prebuilt_digest_preflight_test.py 退出非 0"; bad=1; }
 "${S2A_PY:-python3}" "$H/tests/test_onphone_stage_guard.py" || { echo "【红】tests/test_onphone_stage_guard.py 退出非 0"; bad=1; }

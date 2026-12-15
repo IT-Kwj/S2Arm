@@ -84,7 +84,7 @@ static class RomfsImageList {
         Directory.CreateDirectory(parent);
         string stage = Path.Combine(parent, ".romfs-image-" + Guid.NewGuid().ToString("N"));
         try {
-            using (var handle = File.OpenHandle(stage, FileMode.CreateNew, FileAccess.Write, FileShare.None, FileOptions.None, total)) {
+            using (var handle = OutputSpace.Create(stage, total)) {
                 RandomAccess.Write(handle, head, 0);
                 RandomAccess.Write(handle, meta, tables);
                 var order = Enumerable.Range(0, files.Count).OrderByDescending(i => files[i].Size).ToArray();   // 大文件先开，尾部不剩一个大文件单线程拖着

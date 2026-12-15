@@ -215,7 +215,9 @@ static NSString *fmt_bytes(uint64_t b) { return [NSByteCountFormatter stringFrom
     _state.text = [self stateText:s];
     BOOL fin = s->state == S2A_OPP_DONE || s->state == S2A_OPP_CANCELLED;
     // 段号写出来：段 6 到 100% 后段 7 从 0% 起，只看段内进度条像重来了（一款大型 3D 游戏实测）；总进度条在下面一行
-    _stageName.text = fin ? S2AL(@"onphonePack.stage.all") : [NSString stringWithFormat:S2AL(@"onphonePack.stageOf"), s->stage + 1, S2A_OPP_COUNT, s2a_onphone_pack_stage_name(s->stage)];
+    // 一支着色器都没预编：不写「全部完成」，这一段也不打勾（原因在下面黄字里）
+    BOOL bare = s->state == S2A_OPP_DONE && s->degrade[0];
+    _stageName.text = bare ? S2AL(@"onphonePack.stage.noShaders") : fin ? S2AL(@"onphonePack.stage.all") : [NSString stringWithFormat:S2AL(@"onphonePack.stageOf"), s->stage + 1, S2A_OPP_COUNT, s2a_onphone_pack_stage_name(s->stage)];
     double sf = fin ? (s->state == S2A_OPP_DONE) : s->status[s->stage] == S2A_OPP_ST_DONE ? 1 : s->status[s->stage] == S2A_OPP_ST_RUNNING ? s->stage_frac : 0;
     _stagePct.text = [NSString stringWithFormat:@"%d%%", (int)(sf * 100)];
     [_stageBar setProgress:(float)sf animated:YES]; [_totalBar setProgress:(float)s->total_frac animated:YES];
@@ -230,7 +232,7 @@ static NSString *fmt_bytes(uint64_t b) { return [NSByteCountFormatter stringFrom
     _elapsed.text = el;
     _mem.text = s->footprint ? [NSString stringWithFormat:S2AL(@"onphonePack.memory"), fmt_bytes(s->footprint), fmt_bytes(s->avail)] : @"";
     for (int i = 0; i < S2A_OPP_COUNT; i++) {
-        int st = s->status[i]; NSString *sym, *txt; UIColor *tint;
+        int st = bare && i == S2A_OPP_SHADER_BUILD ? S2A_OPP_ST_SKIPPED : s->status[i]; NSString *sym, *txt; UIColor *tint;
         switch (st) {
             case S2A_OPP_ST_DONE: sym = @"checkmark.circle.fill"; tint = s2a_notice_accent(); txt = S2AL(@"onphonePack.status.done"); break;
             case S2A_OPP_ST_RUNNING: sym = s->state == S2A_OPP_PAUSED || s->state == S2A_OPP_PAUSING ? @"pause.circle.fill" : @"arrow.triangle.2.circlepath.circle.fill";
@@ -246,6 +248,8 @@ static NSString *fmt_bytes(uint64_t b) { return [NSByteCountFormatter stringFrom
     NSMutableArray *m = [NSMutableArray array];
     if (s->state == S2A_OPP_FAILED && s->why[0]) [m addObject:@(s->why)];
     if (s->note[0]) [m addObject:@(s->note)];
+    if (s->no_shaders && !fin) [m addObject:S2AL(@"onphonePack.note.noShadersHere")];
+    if (s->more[0]) [m addObject:@(s->more)];
     if (s->mem_warned && !fin) [m addObject:S2AL(@"onphonePack.memoryWarned")];
     if (s->state == S2A_OPP_RUNNING || s->state == S2A_OPP_PAUSING || s->state == S2A_OPP_PAUSED || s->state == S2A_OPP_SAVED) [m addObject:S2AL(@"onphonePack.hint")];
     UIColor *base = s->state == S2A_OPP_FAILED ? [UIColor colorWithRed:1 green:0.55 blue:0.5 alpha:1] : [UIColor colorWithWhite:1 alpha:0.7];
@@ -330,14 +334,18 @@ static void keys_from_url(NSURL *u) {   // prod.keys：拷一份进 App（选择
     LOG("手机出包：密钥 %s → %s %s", u.lastPathComponent.UTF8String, k.UTF8String, ok ? "已存" : e.description.UTF8String);
     if (ok) dispatch_async(dispatch_get_main_queue(), ^{ pick_game(1); });
 }
-static void pack_from_url(NSURL *u) {
-    BOOL scoped = [u startAccessingSecurityScopedResource];
-    NSError *e = nil;
-    NSData *bm = [u bookmarkDataWithOptions:0 includingResourceValuesForKeys:nil relativeToURL:nil error:&e];
-    LOG("手机出包：选了原件 %s（书签 %lu 字节%s%s）", u.path.UTF8String, (unsigned long)bm.length, e ? "，" : "", e ? e.localizedDescription.UTF8String : "");
-    memset(&g_last, 0, sizeof g_last); snprintf(g_last.src_name, sizeof g_last.src_name, "%s", u.lastPathComponent.UTF8String); g_last.state = S2A_OPP_RUNNING;
-    int r = s2a_onphone_pack_start(u.fileSystemRepresentation, bm.bytes, bm.length, work_dir().fileSystemRepresentation, keys_path().fileSystemRepresentation, on_snapshot, NULL);
-    if (scoped) [u stopAccessingSecurityScopedResource];   // 编排线程按书签自己再取访问权
+// 本体、升级档、DLC 可以一次全选：哪个是什么由编排层按文件里写的程序号和类型分（pack/source_pick.py，与电脑端同一份），这里不看文件名
+static void pack_from_urls(NSArray<NSURL *> *urls) {
+    NSMutableArray *srcs = [NSMutableArray array];
+    for (NSURL *u in urls) {
+        BOOL scoped = [u startAccessingSecurityScopedResource]; NSError *e = nil;
+        NSData *bm = [u bookmarkDataWithOptions:0 includingResourceValuesForKeys:nil relativeToURL:nil error:&e];
+        LOG("手机出包：选了原件 %s（书签 %lu 字节%s%s）", u.path.UTF8String, (unsigned long)bm.length, e ? "，" : "", e ? e.localizedDescription.UTF8String : "");
+        [srcs addObject:@{@"src": u.path, @"bookmark": [bm base64EncodedStringWithOptions:0] ?: @""}];
+        if (scoped) [u stopAccessingSecurityScopedResource];   // 编排线程按书签自己再取访问权
+    }
+    memset(&g_last, 0, sizeof g_last); snprintf(g_last.src_name, sizeof g_last.src_name, "%s", urls[0].lastPathComponent.UTF8String); g_last.state = S2A_OPP_RUNNING;
+    int r = s2a_onphone_pack_start(srcs, work_dir().fileSystemRepresentation, keys_path().fileSystemRepresentation, on_snapshot, NULL);
     if (r) LOG("【黄】手机出包：没开始（%d：已有一单在跑或上次的活没处理）", r);
     else cpt_submit();
     show_page();
@@ -354,8 +362,8 @@ static void act_discard(S2AOnPhonePackVC *vc) {
 static S2AOnPhonePickDelegate *g_pick;
 @implementation S2AOnPhonePickDelegate
 - (void)documentPicker:(UIDocumentPickerViewController *)c didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
-    (void)c; NSURL *u = urls.firstObject; if (!u) return;
-    if (self.keys) keys_from_url(u); else pack_from_url(u);
+    (void)c; if (!urls.count) return;
+    if (self.keys) keys_from_url(urls[0]); else pack_from_urls(urls);
 }
 @end
 static void present_picker(int keys) {
@@ -363,7 +371,7 @@ static void present_picker(int keys) {
     g_pick.keys = keys;
     // 原件任何文件都能选（.nsp / .nsz / .xci / .xcz 没有系统类型，分享来的扩展名也可能被改；不是游戏文件时解包报真原因）；原地打开不拷贝
     UIDocumentPickerViewController *p = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeData] asCopy:keys ? YES : NO];
-    p.delegate = g_pick; p.allowsMultipleSelection = NO;
+    p.delegate = g_pick; p.allowsMultipleSelection = !keys;
     s2a_present_picker(top_vc(), p, keys ? "onphone-keys" : "onphone-src");
 }
 // 选原件。刚存好密钥时先说一句（原先接着弹出一模一样的选文件界面，玩家以为密钥没导进去，#3153）
@@ -393,7 +401,7 @@ void s2a_onphone_pack_offer_resume(void) {
     dispatch_async(dispatch_get_main_queue(), ^{ show_page(); });   // 下一拍：游戏库这一拍刚挂上，等它进窗口再盖出包页
 }
 // 验收用测试开关 S2A_ONPHONE_ACTION（tests/真机契约.md §1；只有 devicectl 起 App 能带环境变量，玩家点开不会有）：游戏库可操作后替玩家按出包页上的一个按钮，
-//   调的就是按钮 / 选择器回调那一个函数（s2a_shell_onphone_pack / pack_from_url / keys_from_url / act_resume / act_discard），只换掉「点」这一步：
+//   调的就是按钮 / 选择器回调那一个函数（s2a_shell_onphone_pack / pack_from_urls / keys_from_url / act_resume / act_discard），只换掉「点」这一步：
 //   验收不依赖 UI 自动化点屏（那要在手机上输锁屏密码开自动化）。放弃不弹确认框（等同点了确认）。主线程，游戏库第一次出现时调（app.m s2a_shell_library_appeared）
 void s2a_onphone_pack_test_action(void) {
     const char *v = getenv("S2A_ONPHONE_ACTION"); char docs[1024], path[1200];
@@ -408,7 +416,10 @@ void s2a_onphone_pack_test_action(void) {
     dispatch_async(dispatch_get_main_queue(), ^{   // 下一拍：游戏库这一拍刚挂上（同 offer_resume），等它进窗口再盖出包页 / 选择器
         switch (act) {
             case S2A_OPA_OPEN: s2a_shell_onphone_pack(); break;
-            case S2A_OPA_PACK: pack_from_url([NSURL fileURLWithPath:ps]); break;
+            case S2A_OPA_PACK: {   // 给的是文件夹 = 一次选中里面全部文件
+                NSURL *u = [NSURL fileURLWithPath:ps]; NSArray *in = [[NSFileManager.defaultManager contentsOfDirectoryAtURL:u includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:nil]
+                    sortedArrayUsingComparator:^(NSURL *a, NSURL *b) { return [a.path compare:b.path]; }];
+                pack_from_urls(in.count ? in : @[u]); break; }
             case S2A_OPA_KEYS: keys_from_url([NSURL fileURLWithPath:ps]); break;
             case S2A_OPA_RESUME: act_resume(); show_page(); break;
             case S2A_OPA_DISCARD: act_discard(g_page); break;

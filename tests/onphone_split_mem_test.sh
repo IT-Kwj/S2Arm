@@ -1,5 +1,5 @@
 #!/bin/bash
-# 门禁覆盖：pack/onphone/native_extract/split/* tests/onphone_split_mem/* tests/onphone_split_mem_test.sh
+# 门禁覆盖：pack/onphone/native_extract/common/* pack/onphone/native_extract/split/* tests/onphone_split_mem/* tests/onphone_split_mem_test.sh
 # 抽取库大缓冲不进 GC 堆：手机出包分堆档（无前缀十六进制 SOH=60000000 LOH=20000000 POH=8000000，即 1536/512/128 MiB）下，
 #   约 150 MiB 的 NSO 镜像与 200 MiB 段读 / 210 MiB 整读都通过（期望字节按构造公式另算）。
 #   每个用例先核 GC 自报可用上限 = 0x60000000+0x20000000+0x8000000（防档位没生效空转）。
@@ -53,6 +53,12 @@ for c in nso read; do
   run "$BAD" $c "$OUT/neg-$c.log"; rc=$?
   if [ $rc -ne 0 ] && grep -q 'OutOfMemoryException' "$OUT/neg-$c.log"; then echo "通 $c 负对照 OOM（rc=${rc}）：$(grep -m1 'OutOfMemoryException' "$OUT/neg-$c.log")"; else echo "不通 $c 负对照没 OOM（rc=${rc}）"; sed -n '1,20p' "$OUT/neg-$c.log"; bad=1; fi
   echo "【负对照结束】"
+done
+# 大文件：同一份只映射一次；地址空间放不下（S2A_MAP_MAX=1 当作放不下）时按窗口读，内容相同
+for c in map win; do
+  d="$T/$c"; mkdir -p "$d"; [ $c = win ] && mx=1 || mx=
+  S2A_MAP_MAX=$mx S2A_MAP_LOG="$d/maps.txt" timeout 300 "$DN" "$GOOD" $c "$d" > "$OUT/good-$c.log" 2>&1; rc=$?; rm -rf "$d"
+  if [ $rc -eq 0 ] && grep -q '^全通' "$OUT/good-$c.log"; then echo "通 大文件 ${c}：$(grep -c '^通' "$OUT/good-$c.log") 项"; else echo "不通 大文件 ${c} rc=${rc}"; sed -n '1,20p' "$OUT/good-$c.log"; bad=1; fi
 done
 [ $bad -eq 0 ] && echo "全通" || echo "有不通"
 exit $bad
