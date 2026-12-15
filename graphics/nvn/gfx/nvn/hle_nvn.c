@@ -2130,7 +2130,7 @@ static void cs_dump(void) {   // Called once per frame (at present)
 static void put_hdr(uint8_t *p, uint32_t op, uint32_t size) { op_hdr h = {op, size}; memcpy(p, &h, sizeof h); if (op) cs_op(op, size); }
 
 // Host blocks: power-of-two classes of 2^SH_CLS0 .. 2^(SH_CLS0 + SH_NCLS - 1) bytes carved from SH_CHUNK mmap'd chunks. Chunks are page aligned and hold nothing else, so the
-// frame recording saves them as they are and the replay maps them back at their addresses (nvn_frame_rec.inc, s2a_hle_cmdshadow_list). A recording's first block is as large
+// frame recording saves them as they are and the replay maps them back at their addresses (nvn_frame_rec.inc, s2a_hle_frame_commands_save). A recording's first block is as large
 // as the command buffer's previous recording took (cmd_t hint), so a list recorded again fits one block; a longer one goes on in blocks twice as large, up to the largest class.
 #define SH_CLS0 8
 #define SH_NCLS 13
@@ -2165,6 +2165,7 @@ typedef struct srec {
 static pthread_mutex_t g_sh_mu = PTHREAD_MUTEX_INITIALIZER;
 static sblk *g_sh_free[SH_NCLS];
 typedef struct { uint8_t *mem; uint32_t cls, carved; } schunk;
+static uintptr_t *g_frame_chunks; static uint32_t g_frame_nchunks;   // 回放只用于旧式 CALL 的失效判断，不交给命令分配器
 static schunk *g_sh_chunk; static int g_sh_nchunk, g_sh_cchunk, g_sh_carving[SH_NCLS];   // g_sh_carving: index + 1 of the chunk a class carves from
 static snode *g_sh_bkt[SH_NBKT];
 static srec g_sh_all = { .prev = &g_sh_all, .next = &g_sh_all };
@@ -2363,10 +2364,16 @@ uint64_t s2a_hle_cmdshadow_live(void) { uint64_t r, b; sh_live(&r, &b); return r
 uint64_t s2a_hle_cmdshadow_live_bytes(void) { uint64_t r, b; sh_live(&r, &b); return b; }
 uint64_t s2a_hle_cmdshadow_shared(void) { pthread_mutex_lock(&g_sh_mu); uint64_t n = g_sh_shared_n; pthread_mutex_unlock(&g_sh_mu); return n; }   // 单测：按内容共用了几次
 // 帧录（nvn_frame_rec.inc）：命令记录都在宿主块里（游戏窗口外），录像按原地址另存，回放映射回原地址
-int s2a_hle_cmdshadow_list(void (*cb)(void *ctx, const void *mem, size_t size), void *ctx) {
-    pthread_mutex_lock(&g_sh_mu); int n = 0; size_t pg = (size_t)getpagesize();
+static int sh_list_locked(void (*cb)(void *, const void *, size_t), void *ctx) {
+    int n = 0; size_t pg = (size_t)getpagesize();
     for (int i = 0; i < g_sh_nchunk; i++) if (g_sh_chunk[i].carved) { cb(ctx, g_sh_chunk[i].mem, (((size_t)g_sh_chunk[i].carved << (SH_CLS0 + g_sh_chunk[i].cls)) + pg - 1) & ~(pg - 1)); n++; }
-    pthread_mutex_unlock(&g_sh_mu); return n;
+    return n;
+}
+int s2a_hle_cmdshadow_list(void (*cb)(void *ctx, const void *mem, size_t size), void *ctx) {
+    pthread_mutex_lock(&g_sh_mu);
+    int n = sh_list_locked(cb, ctx);
+    pthread_mutex_unlock(&g_sh_mu);
+    return n;
 }
 // 弱链接[nvntest]：s2a_cmd_arena_map（命令记录区，runtime/src/vawin.c；NVN 单测不链原生层，链接行按这行放行未定义，runtime/build.mk 自动收）
 // 弱链接[nvntest]：s2a_cmd_arena_unmap（同上）
@@ -2470,7 +2477,10 @@ int nvn_cmd_call_resolve(uint64_t h, uint64_t *to) {
         uintptr_t d = (uintptr_t)nvn_hm_get(&g_shd, &k), live = d ? (uintptr_t)nvn_hm_get(&g_shl, &d) : 0;
         if (live && live != k) { *to = live; r = 2; }
         else if (st == 2) r = 1;
-        else for (int i = 0; i < g_sh_nchunk; i++) if (k >= (uintptr_t)g_sh_chunk[i].mem && k < (uintptr_t)g_sh_chunk[i].mem + SH_CHUNK) { r = -1; break; }
+        else {
+            for (int i = 0; i < g_sh_nchunk; i++) if (k - (uintptr_t)g_sh_chunk[i].mem < SH_CHUNK) { r = -1; break; }
+            for (uint32_t i = 0; i < g_frame_nchunks; i++) if (k - g_frame_chunks[i] < SH_CHUNK) { r = -1; break; }
+        }
     }
     pthread_mutex_unlock(&g_sh_mu);
     return r;
@@ -2509,6 +2519,7 @@ static void sh_shutdown(void) {   // session end: every recording and chunk goes
     for (srec *r = g_sh_qhead, *nx; r; r = nx) { nx = r->next; if (r->iv != r->ivs) free(r->iv); free(r); }
     for (int i = 0; i < g_sh_nchunk; i++) sh_chunk_unmap(g_sh_chunk[i].mem);
     free(g_sh_chunk); g_sh_chunk = NULL; g_sh_nchunk = g_sh_cchunk = 0;
+    free(g_frame_chunks); g_frame_chunks = NULL; g_frame_nchunks = 0;
     free(g_shh.slots); nvn_hm_init(&g_shh, 8);
     free(g_shd.slots); nvn_hm_init(&g_shd, 8); free(g_shl.slots); nvn_hm_init(&g_shl, 8);
     memset(g_sh_carving, 0, sizeof g_sh_carving); memset(g_sh_free, 0, sizeof g_sh_free); memset(g_sh_bkt, 0, sizeof g_sh_bkt);
@@ -6814,6 +6825,47 @@ static int hs_hm_load(FILE *f, nvn_hmap *m) {
     for (uint32_t i = 0; i < n; i++) { uint64_t k, v; if (hs_r(f, &k, 8) || hs_r(f, &v, 8)) return -1; nvn_hm_put(m, &k, (void *)(uintptr_t)v); }
     return (int)n;
 }
+// 帧录只需要已发布的句柄和命令块。不取仍在录制中的 srec 或宿主线程指针。
+// CALL 带录制时的设备地址，回放要从它找到重录后的新句柄；只保存记录字节会把有效的子列表误判为已覆盖。
+int s2a_hle_frame_commands_save(FILE *f, void (*cb)(void *, const void *, size_t), void *ctx) {
+    pthread_mutex_lock(&g_sh_mu);
+    int n = sh_list_locked(cb, ctx);
+    uint32_t count = (uint32_t)g_sh_nchunk;
+    int e = hs_w(f, &count, sizeof count);
+    for (uint32_t i = 0; !e && i < count; i++) {
+        uint64_t base = (uintptr_t)g_sh_chunk[i].mem;
+        e = hs_w(f, &base, 8);
+    }
+    if (!e) e = hs_hm_save(f, &g_shh) || hs_hm_save(f, &g_shd) || hs_hm_save(f, &g_shl);
+    pthread_mutex_unlock(&g_sh_mu);
+    return e ? -1 : n;
+}
+
+int s2a_hle_frame_commands_load(FILE *f) {
+    // 只从完整区段发布，损坏的录像不得留下半张真值表。
+    uint32_t count;
+    if (hs_r(f, &count, sizeof count)) return -1;
+    uintptr_t *bases = count ? malloc((size_t)count * sizeof *bases) : NULL;
+    if (count && (!bases || hs_r(f, bases, (size_t)count * sizeof *bases))) { free(bases); return -1; }
+    nvn_hmap maps[3] = {{.klen=8}, {.klen=8}, {.klen=8}};
+    for (int i = 0; i < 3; i++) {
+        int n = hs_hm_load(f, &maps[i]);
+        if (n < 0 || (uint32_t)n != maps[i].n) goto bad;
+    }
+    if (fgetc(f) != EOF || ferror(f)) goto bad;
+    pthread_mutex_lock(&g_sh_mu);
+    shl_cache_clear_locked();
+    free(g_shh.slots); free(g_shd.slots); free(g_shl.slots);
+    g_shh = maps[0]; g_shd = maps[1]; g_shl = maps[2];
+    free(g_frame_chunks); g_frame_chunks = bases; g_frame_nchunks = count;
+    pthread_mutex_unlock(&g_sh_mu);
+    return 0;
+bad:
+    for (int i = 0; i < 3; i++) free(maps[i].slots);
+    free(bases);
+    return -1;
+}
+
 int hle_snap_save(FILE *f) {
     int e = 0; uint32_t mg = 0x31534C48u;   // "HLS1"
     e |= hs_w(f, &mg, 4);

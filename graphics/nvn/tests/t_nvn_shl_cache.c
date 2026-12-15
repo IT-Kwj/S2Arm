@@ -20,6 +20,9 @@ extern int hle_snap_save(FILE *);
 extern int hle_snap_restore(FILE *);
 extern int hle_snap_ft_restore(const void *(*lookup)(uint64_t));
 
+extern int s2a_hle_frame_commands_save(FILE *, void (*)(void *, const void *, size_t), void *);
+extern int s2a_hle_frame_commands_load(FILE *);
+
 static unsigned checks;
 static const char *phase;
 #define CHECK(expr) do { checks++; if (!(expr)) { \
@@ -130,6 +133,44 @@ static void call_cache_snapshot(uint64_t dev) {
     s2a_hle_test_shl_shutdown();
 }
 
+static void no_chunks(void *ctx, const void *p, size_t n) {
+    (void)ctx; (void)p; (void)n;
+    CHECK(0);   // 合成句柄，不分配宿主块
+}
+static void frame_commands(const uint64_t dev[CACHE_TEST_KEYS]) {
+    phase = "帧录带走三张命令表，按设备地址重定向和隔离状态重现";
+    FILE *f = tmpfile();
+    CHECK(f != NULL);
+    const uint64_t first = 0x10100, next = 0x10200, retained = 0x10300;
+    s2a_hle_test_shl_record(dev[0], first, 1);
+    s2a_hle_test_shl_record(dev[0], first, 0);
+    s2a_hle_test_shl_record(dev[0], next, 1);
+    s2a_hle_test_shl_record(dev[1], retained, 1);
+    s2a_hle_test_shl_record(dev[1], retained, 0);
+    CHECK(s2a_hle_frame_commands_save(f, no_chunks, NULL) == 0);
+    s2a_hle_test_shl_shutdown();
+    call_expect(first, dev[0], -1, first);
+    s2a_hle_test_shl_record(dev[0], first, 1);
+    rewind(f);
+    CHECK(s2a_hle_frame_commands_load(f) == 0);
+    call_expect(first, dev[0], 2, next);
+    call_expect(next, dev[0], 0, next);
+    call_expect(retained, dev[1], 1, retained);
+    uint64_t to = 0;
+    CHECK(nvn_cmd_call_resolve_rec(&first, 16, &to) == 2 && to == next);   // 老记录没有设备起点，从句柄反查
+    CHECK(nvn_cmd_call_resolve_rec(&retained, 16, &to) == 1 && to == retained);
+    CHECK(fclose(f) == 0);
+    phase = "截断的帧录不能替换现有命令表";
+    f = tmpfile(); CHECK(f != NULL);
+    uint32_t truncated[] = {0, 0, 0, 1};
+    CHECK(fwrite(truncated, 1, sizeof truncated, f) == sizeof truncated);
+    rewind(f);
+    CHECK(s2a_hle_frame_commands_load(f) != 0);
+    call_expect(first, dev[0], 2, next);
+    CHECK(!fclose(f));
+    s2a_hle_test_shl_shutdown();
+}
+
 enum { READERS = 4, WRITES = 16000, CLEAR_PERIOD = 17 };
 struct cache_race {
     const uint64_t *dev;
@@ -207,6 +248,7 @@ int main(void) {
     call_cache_lifetime(dev);
     call_cache_collisions(dev);
     call_cache_snapshot(dev[0]);
+    frame_commands(dev);
     call_cache_stress(dev);
     printf("✓ t_nvn_shl_cache：%u 项，0 不符\n", checks);
     return 0;
