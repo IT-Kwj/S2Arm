@@ -328,6 +328,7 @@ static int feedback_borrow(struct nvn_gpu_cmd_s *c) {
         f->view = o->view; f->snap = o->snap; f->snap_src = o->snap_src; f->epoch = o->epoch; f->epoch_cs = o->epoch_cs; f->pass_serial = o->pass_serial; f->wseq = o->wseq; f->borrowed = 1;
         __atomic_fetch_add(&g_fbbar[o->pass_serial == c->fb_pass_serial ? FBB_BORROW_SAME : FBB_BORROW_CROSS], 1, __ATOMIC_RELAXED);
     }
+    c->feedback_borrowed = 1;
     pthread_spin_unlock(&g_fbw_lk);
     return 1;
 }
@@ -388,12 +389,14 @@ static void feedback_discard_draw(struct nvn_gpu_cmd_s *c) {
     last->next = NULL;
     c->feedback = c->feedback_stop;
     c->feedback_sets = 0;
+    c->feedback_borrowed = 0;
     feedback_free_list(first);
 }
 
 static int feedback_prepare(struct nvn_gpu_cmd_s *c, int compute) {
     c->feedback_stop = c->feedback;
     c->feedback_sets = 0;
+    c->feedback_borrowed = 0;
     if (compute || !c->feedback_on || !c->in_pass) return 1;
 
     uint64_t att_imgs[10], att_bloom = 0;

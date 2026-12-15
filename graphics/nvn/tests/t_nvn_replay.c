@@ -212,7 +212,7 @@ static int g_ft_hit;   // 脏页追踪的替身（真的在 hle_nvn.c）：nvn_f
 int nvn_ft_written(const tex_t *t) { if (g_ft_hit) nvn_be_tex_cpu_written(t); return g_ft_hit; }   // 与 hle_nvn.c 一致：命中时它自己记「CPU 写过」（会把 GPU 写过的归属清掉）
 
 // ---------- 后端替身：段只记账；完成由用例手动触发 ----------
-struct nvn_gpu_cmd_s { int live, is_pre; uint32_t nts; nvn_gpu_timestamp_result ts[64]; };
+struct nvn_gpu_cmd_s { int live, is_pre; uint32_t nts; nvn_gpu_timestamp_result ts[64]; int32_t occ_cur; uint32_t occ_n; uint64_t occ_val[64]; };
 static struct nvn_gpu_cmd_s g_fake_cmd, g_fake_pre;   // 主段 / 前置段各一个替身
 // 只供读写顺序夹具：编码时保存写入快照和绘制所用缓冲，最后按各段「前置、主段」顺序模拟 GPU 执行。
 static int g_order_active, g_order_seg, g_order_n, g_order_overflow;
@@ -227,7 +227,7 @@ void nvn_hle_submit_lock(void) { g_rt_locks++; CHECK(g_rt_locks == g_rt_unlocks 
 void nvn_hle_submit_unlock(void) { g_rt_unlocks++; CHECK(g_rt_unlocks == g_rt_locks); }
 static uint8_t gpu_byte(uint32_t layer, uint32_t level, int yo, int xo, uint64_t y, uint64_t i) { return (uint8_t)(0x40 + layer * 17 + level * 5 + ((uint64_t)yo + y) * 3 + ((uint64_t)xo + i)); }
 static void fake_complete(uint32_t status);   // 定义在本文件后面
-static struct { nvn_gpu_done_fn fn; void *user; uint64_t signal; uint32_t nts; nvn_gpu_timestamp_result ts[64]; } g_pend[72]; static int g_npend, g_main_commits; static uint64_t g_seg_t[8][2]; static int g_nseg_t, g_seg_i, g_duration_only;   // g_seg_t：假设备钟段首尾，按完成次序给（0 段 = 不给时间）
+static struct { nvn_gpu_done_fn fn; void *user; uint64_t signal; uint32_t nts; nvn_gpu_timestamp_result ts[64]; uint32_t nocc; uint64_t occ[64]; } g_pend[72]; static int g_npend, g_main_commits; static uint64_t g_seg_t[8][2]; static int g_nseg_t, g_seg_i, g_duration_only;   // g_seg_t：假设备钟段首尾，按完成次序给（0 段 = 不给时间）
 static int g_gdraws, g_ncd, g_cd[16];   // g_cd：每个主段提交时累计画了几笔（超长通道中途先交的用例看每段的笔数）   // g_pend：一次提交最多 64 个中间值 + 主段；g_main_commits：不算前置段
 static uint64_t g_fdone;
 static uint32_t g_occ_slots_decl; static int g_occ_log[32], g_nocc_log; static int g_rcond;
@@ -241,14 +241,19 @@ void nvn_gpu_timestamp(nvn_gpu_cmd c, uint32_t slot, uint32_t type) {
     if (g_ts_calls < 128) g_ts_types[g_ts_calls] = type;
     g_ts_calls++; c->ts[slot] = (nvn_gpu_timestamp_result){.host_ns = 1000 + 100 * (uint64_t)g_ts_calls, .valid = 1}; c->nts = slot + 1;
 }
-void nvn_gpu_occlusion(nvn_gpu_cmd c, int32_t slot) { (void)c; if (g_nocc_log < 32) g_occ_log[g_nocc_log] = slot; g_nocc_log++; }
+static uint64_t g_fake_occ_per_draw; static int g_fake_auto_idle;
+void nvn_gpu_occlusion(nvn_gpu_cmd c, int32_t slot) {
+    if (c) { c->occ_cur = slot; if (slot >= 0 && (uint32_t)slot < 64 && (uint32_t)slot + 1 > c->occ_n) c->occ_n = (uint32_t)slot + 1; }
+    if (g_nocc_log < 32) g_occ_log[g_nocc_log] = slot;
+    g_nocc_log++;
+}
 static int g_begin_fail_at;   // 第几次开主段失败（1 = 下一次；0 = 都成功）
 static int g_pre_fail_once;
 nvn_gpu_rc nvn_gpu_cmd_begin(const nvn_gpu_cmd_desc *d, nvn_gpu_cmd *out, nvn_gpu_err *err) { (void)err; g_begins++;
     struct nvn_gpu_cmd_s *c = d && d->label && strstr(d->label, "pre") ? &g_fake_pre : &g_fake_cmd;
     if (c == &g_fake_cmd && g_begin_fail_at && !--g_begin_fail_at) { *out = NULL; if (err) err->why[0] = 0; return (nvn_gpu_rc){NVN_GPU_E_OOM}; }
     if (c == &g_fake_pre && g_pre_fail_once) { g_pre_fail_once = 0; *out = NULL; return (nvn_gpu_rc){NVN_GPU_E_OOM}; }
-    c->nts = 0; memset(c->ts, 0, sizeof c->ts); c->live = 1; c->is_pre = c == &g_fake_pre; *out = c;
+    c->nts = 0; memset(c->ts, 0, sizeof c->ts); c->occ_cur = -1; c->occ_n = 0; memset(c->occ_val, 0, sizeof c->occ_val); c->live = 1; c->is_pre = c == &g_fake_pre; *out = c;
     if (g_order_active && !c->is_pre) g_order_seg++;
     if (!c->is_pre) g_occ_slots_decl = d ? d->occlusion_slots : 0;
     return (nvn_gpu_rc){NVN_GPU_OK}; }
@@ -278,7 +283,7 @@ void nvn_gpu_cmd_abort(nvn_gpu_cmd c) { fill_run_to(UINT64_MAX); c->live = 0; g_
 static const sync_t *g_watch_sync; static int g_watch_pub_at_commit = -1;
 nvn_gpu_rc nvn_gpu_cmd_commit(nvn_gpu_cmd c, uint64_t signal, nvn_gpu_done_fn done, void *user, nvn_gpu_err *err) {
     if (g_watch_sync) { uint64_t v = 0; g_watch_pub_at_commit = sync_published(g_watch_sync, &v) && v == signal; }
-    (void)err; fill_run_to(UINT64_MAX); c->live = 0; g_commits++; g_last_signal = signal; if (!c->is_pre) { g_main_commits++; if (g_ncd < 16) g_cd[g_ncd++] = g_gdraws; } g_pend[g_npend].fn = done; g_pend[g_npend].user = user; g_pend[g_npend].signal = signal; g_pend[g_npend].nts = c->nts; memcpy(g_pend[g_npend].ts, c->ts, sizeof c->ts); g_npend++; return (nvn_gpu_rc){NVN_GPU_OK}; }
+    (void)err; fill_run_to(UINT64_MAX); c->live = 0; g_commits++; g_last_signal = signal; if (!c->is_pre) { g_main_commits++; if (g_ncd < 16) g_cd[g_ncd++] = g_gdraws; } g_pend[g_npend].fn = done; g_pend[g_npend].user = user; g_pend[g_npend].signal = signal; g_pend[g_npend].nts = c->nts; memcpy(g_pend[g_npend].ts, c->ts, sizeof c->ts); g_pend[g_npend].nocc = c->occ_n; memcpy(g_pend[g_npend].occ, c->occ_val, sizeof c->occ_val); g_npend++; if (g_fake_auto_idle && !c->is_pre && (signal % 64u) != 0u) fake_complete(NVN_GPU_DONE_OK); return (nvn_gpu_rc){NVN_GPU_OK}; }
 nvn_gpu_rc nvn_gpu_fence_wait(uint64_t v, uint64_t timeout_ns, nvn_gpu_err *err) { (void)timeout_ns; (void)err; if (g_auto_done && v > g_fdone && g_npend) fake_complete(NVN_GPU_DONE_OK); return (nvn_gpu_rc){v <= g_fdone ? NVN_GPU_OK : NVN_GPU_E_TIMEOUT}; }
 // 贴图 / 视图 / 采样器 / 上传：只记账。贴图的 echo：第 0 级第 0 层（三维 = 整个体积）最近一次上传的源，copy_tex_buf 读回它（帧回放载回核对）
 struct nvn_gpu_tex_s { nvn_gpu_tex_desc d; uint64_t access_id; int ord; uint32_t px[4][4]; int views, released; uint8_t *echo; uint64_t echo_n, echo_row, echo_slice; }; struct nvn_gpu_view_s { nvn_gpu_tex of; int has_v; int rid; int tag; view_t v; nvn_gpu_buf buf; uint64_t off, bytes; uint32_t format; }; struct nvn_gpu_samp_s { int x; };   // ord：后端贴图的递增序号；px：像素替身（4 个 mip × 4 层各一个 32 位字）；v：建视图时收到的视图记录
@@ -695,7 +700,7 @@ void nvn_gpu_pass_begin(nvn_gpu_cmd c, const nvn_gpu_pass_desc *d) {
         g_color_target->of->px[0][0] = rgba;
     }
 }
-void nvn_gpu_pass_end(nvn_gpu_cmd c) { (void)c; g_pass_ends++; g_pass_open = 0; }
+void nvn_gpu_pass_end(nvn_gpu_cmd c) { if (c) c->occ_cur = -1; g_pass_ends++; g_pass_open = 0; }
 static int g_npd_now(void) { return g_npd; } static int g_ends_now(void) { return g_pass_ends; }
 static int g_ndisp_now(void);
 static struct { uint32_t bits; int ndisp; } g_bar[8]; static int g_nbar;   // 每次屏障：交了哪些位、当时已派发几次
@@ -703,7 +708,10 @@ static int g_fb_notes;   // 回放告诉后端「下一笔反馈快照要重拍�
 void nvn_gpu_note_texture_barrier(nvn_gpu_cmd c) { (void)c; g_fb_notes++; }
 void nvn_gpu_barrier_note(nvn_gpu_cmd c, uint32_t bits) { (void)c; (void)bits; }
 static int g_fake_cut_ok = 1;   // 替身：通道中间能不能交段（反馈快照沿用中 = 0）
+static int g_fake_cut_why = -1; // 替身：阻断原因位掩码（<0 按 g_fake_cut_ok 退回 0/4）
 uint64_t nvn_gpu_pass_area_saved(nvn_gpu_cmd c, unsigned *extra_cuts) { (void)c; if (extra_cuts) *extra_cuts = 0; return 0; }   // 档位 2（自动窗口）要后端有这项；替身不报省下的像素
+unsigned nvn_gpu_cmd_pass_cut_why(nvn_gpu_cmd c);
+unsigned nvn_gpu_cmd_pass_cut_why(nvn_gpu_cmd c) { (void)c; return g_fake_cut_why >= 0 ? (unsigned)g_fake_cut_why : (g_fake_cut_ok ? 0u : 4u); }
 int nvn_gpu_cmd_pass_cut_ok(nvn_gpu_cmd c) { (void)c; return g_fake_cut_ok; }
 void nvn_gpu_barrier(nvn_gpu_cmd c, uint32_t bits) { (void)c; g_barrier_bits |= bits; g_barrier_at = g_npd; if (g_nbar < 8) { g_bar[g_nbar].bits = bits; g_bar[g_nbar].ndisp = g_ndisp_now(); } g_nbar++; }
 static int g_compute_read_barriers;
@@ -857,6 +865,7 @@ void nvn_gpu_draw(nvn_gpu_cmd c, const nvn_gpu_draw_args *a) {
         else { int i = g_order_n++; g_order_ev[i].seg = g_order_seg; g_order_ev[i].pre = c->is_pre; g_order_ev[i].draw = 1; g_order_ev[i].buf = g_order_vbuf; g_order_ev[i].off = g_order_voff; }
     }
     g_gdraws++; g_last_da = *a; if (!g_pass_open) g_draw_outside++;
+    if (g_fake_occ_per_draw && c && c->occ_cur >= 0 && (uint32_t)c->occ_cur < 64) c->occ_val[c->occ_cur] += g_fake_occ_per_draw;
     if (g_last_dyn.has_sc) area_note(g_last_dyn.sc[0], g_last_dyn.sc[1], (uint32_t)g_last_dyn.sc[2], (uint32_t)g_last_dyn.sc[3]); else area_note(0, 0, g_area_fw, g_area_fh);
     if (g_color_sample_test) {
         nvn_gpu_view src = NULL;
@@ -916,7 +925,7 @@ uint64_t nvn_gpu_readback_record(nvn_gpu_cmd c, nvn_gpu_readback_span *spans, ui
 #endif
 static void fake_complete(uint32_t status) {
     for (int i = 0; i < g_npend; i++) { nvn_gpu_done d = {0}; d.signal = g_pend[i].signal; d.status = status; d.why = "替身失败";
-        if (status != NVN_GPU_DONE_FAILED) { d.occlusion = g_fake_occ; d.nocclusion = g_fake_nocc; d.timestamps = g_pend[i].ts; d.ntimestamps = g_pend[i].nts; if (g_seg_i < g_nseg_t) { d.time_kind = NVN_GPU_TIME_DEVICE; d.gpu_t0 = g_seg_t[g_seg_i][0]; d.gpu_t1 = g_seg_t[g_seg_i][1]; d.gpu_dur_ns = d.gpu_t1 - d.gpu_t0; g_seg_i++; } }
+        if (status != NVN_GPU_DONE_FAILED) { d.occlusion = g_fake_occ ? g_fake_occ : (g_fake_occ_per_draw ? g_pend[i].occ : NULL); d.nocclusion = g_fake_occ ? g_fake_nocc : (g_fake_occ_per_draw ? g_pend[i].nocc : 0); d.timestamps = g_pend[i].ts; d.ntimestamps = g_pend[i].nts; if (g_seg_i < g_nseg_t) { d.time_kind = NVN_GPU_TIME_DEVICE; d.gpu_t0 = g_seg_t[g_seg_i][0]; d.gpu_t1 = g_seg_t[g_seg_i][1]; d.gpu_dur_ns = d.gpu_t1 - d.gpu_t0; g_seg_i++; } }
         if (g_duration_only && d.time_kind == NVN_GPU_TIME_DEVICE) {
             d.time_kind = NVN_GPU_TIME_DURATION;
             d.gpu_t0 = d.gpu_t1 = 0;
@@ -8279,10 +8288,138 @@ static void t_split_pass(void) {
     CHECK(af_run(7, &b, &f0) == 1 && g_npd == 2);                     // 不够阈值：不断
     g_fake_cut_ok = 0;
     CHECK(af_run(20, &b, &f0) == 1 && g_npd == 2 && g_gdraws == 21);  // 反馈快照沿用中：不断
+    // 后端阻断原因码分账正控：依次返回 4(借快照) / 8(变换反馈) / 1(不在通道→其他) / 16(未知退回→其他)，验证各计数 +1 且 0 交段
+    {
+        static const struct { int why; int idx; } cases[4] = {
+            {4, RP_PERF_SPLIT_PASS_BLK_FB},
+            {8, RP_PERF_SPLIT_PASS_BLK_XFB},
+            {1, RP_PERF_SPLIT_PASS_BLK_OTHER},
+            {16, RP_PERF_SPLIT_PASS_BLK_OTHER},
+        };
+        uint64_t pf[RP_PERF_N];
+        rp_perf_take(pf);
+        for (int ci = 0; ci < 4; ci++) {
+            g_fake_cut_why = cases[ci].why;
+            CHECK(af_run(9, &b, &f0) == 1 && g_npd == 2 && g_gdraws == 10);
+            rp_perf_take(pf);
+            CHECK(pf[RP_PERF_SPLIT_PASS] == 0);
+            CHECK(pf[RP_PERF_SPLIT_PASS_FB] == 1);
+            CHECK(pf[RP_PERF_SPLIT_PASS_BLK_FB]    == (uint64_t)(cases[ci].idx == RP_PERF_SPLIT_PASS_BLK_FB));
+            CHECK(pf[RP_PERF_SPLIT_PASS_BLK_XFB]   == (uint64_t)(cases[ci].idx == RP_PERF_SPLIT_PASS_BLK_XFB));
+            CHECK(pf[RP_PERF_SPLIT_PASS_BLK_OTHER] == (uint64_t)(cases[ci].idx == RP_PERF_SPLIT_PASS_BLK_OTHER));
+        }
+        g_fake_cut_why = -1;
+    }
     g_fake_cut_ok = 1;
     rp_split_draws = 0;
     CHECK(af_run(20, &b, &f0) == 1 && g_npd == 2);                    // 整次提交只交一段：通道中间也不交
     rp_split_draws = keep; rp_split_idle_pass_draws = keep_p; pass_fresh();
+}
+
+// 活动遮挡查询跨段自然收槽正控：遮挡计数进行中时通道中间交段，验证 1/2/3 次切段与
+// 复位后 / 报告前 / 报告恰好落在切点上 / 切后再复位等边界下累计样本精确等于 N 笔 × k，且无槽号错位或耗尽。
+static void t_split_pass_occl(void) {
+    const int keep_draws = rp_split_draws, keep_idle = rp_split_idle_pass_draws, keep_max = rp_split_pass_max;
+    const uint64_t K = 13;
+    pass_fresh(); nvn_unimpl_reset();
+    // 预热：先让会话进入 g_occ_seg = 1（稳态），同时保证切段前 GPU 处于空闲态
+    {
+        uint64_t r0[2] = {0, 0};
+        stream w = {0}; q_env(&w); q_counter(&w, OP_RESET_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, NULL);
+        q_draw(&w); q_counter(&w, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, r0); end(&w);
+        rp_split_idle_pass_draws = 0;
+        submit1(&w); fake_complete(NVN_GPU_DONE_OK);
+    }
+    g_fake_cut_ok = 1; g_fake_cut_why = -1; g_fake_occ_per_draw = K;
+    rp_split_draws = 500; rp_split_idle_pass_draws = 8; rp_split_pass_max = 16;
+
+    // 1) 单次切段（不自动完成中途段：首切后 GPU 变忙，整次提交切 1 次 = 2 段）
+    {
+        uint64_t rep[2] = {~0ull, ~0ull};
+        tex_t A = mk_tex(7201, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+        const tex_t *rt[1] = {&A};
+        static stream s; memset(&s, 0, sizeof s);
+        q_env(&s); put_set_rt_n(&s, rt, 1, NULL);
+        q_counter(&s, OP_RESET_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, NULL);
+        for (int i = 0; i < 20; i++) q_draw(&s);
+        q_counter(&s, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, rep); end(&s);
+        CHECK(s.n <= sizeof s.b);
+        g_fake_auto_idle = 0; g_main_commits = 0; g_npd = 0; g_gdraws = 0;
+        submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_main_commits == 2 && g_gdraws == 20 && g_npd == 2);
+        CHECK(g_pd[0].occlusion == 1 && g_pd[1].occlusion == 1 && g_pd[1].color[0].load == NVN_GPU_LOAD_LOAD);
+        CHECK(rep[0] == 20u * K);
+    }
+
+    // 2) 连续切 2 次（20 笔、阈值 8 → 8+8+4）与 3 次（28 笔、阈值 8 → 8+8+8+4）
+    for (int want_cuts = 2; want_cuts <= 3; want_cuts++) {
+        const int ndraws = want_cuts == 2 ? 20 : 28;
+        uint64_t rep[2] = {~0ull, ~0ull};
+        tex_t A = mk_tex((uint64_t)(7210 + want_cuts), 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+        const tex_t *rt[1] = {&A};
+        static stream s; memset(&s, 0, sizeof s);
+        q_env(&s); put_set_rt_n(&s, rt, 1, NULL);
+        q_counter(&s, OP_RESET_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, NULL);
+        for (int i = 0; i < ndraws; i++) q_draw(&s);
+        q_counter(&s, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, rep); end(&s);
+        CHECK(s.n <= sizeof s.b);
+        g_fake_auto_idle = 1; g_main_commits = 0; g_npd = 0; g_gdraws = 0;
+        submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_main_commits == want_cuts + 1 && g_gdraws == ndraws && g_npd == want_cuts + 1);
+        for (int p = 0; p < g_npd; p++) CHECK(g_pd[p].occlusion == 1);
+        CHECK(rep[0] == (uint64_t)ndraws * K);
+    }
+
+    // 3) 切点落在复位之后 / 报告之前（且复位前绘制不得串入）、报告恰好落在切点上、切后复位再报告
+    {
+        rp_split_idle_pass_draws = 6;
+        uint64_t r_mid[2] = {~0ull, ~0ull}, r_at1[2] = {~0ull, ~0ull}, r_at2[2] = {~0ull, ~0ull}, r_after[2] = {~0ull, ~0ull};
+        tex_t A = mk_tex(7220, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+        const tex_t *rt[1] = {&A};
+        {
+            static stream s; memset(&s, 0, sizeof s);
+            q_env(&s); put_set_rt_n(&s, rt, 1, NULL);
+            for (int i = 0; i < 3; i++) q_draw(&s);
+            q_counter(&s, OP_RESET_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, NULL);
+            for (int i = 0; i < 10; i++) q_draw(&s);
+            q_counter(&s, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, r_mid); end(&s);
+            CHECK(s.n <= sizeof s.b);
+            g_fake_auto_idle = 1; g_main_commits = 0; g_gdraws = 0;
+            submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+            CHECK(g_main_commits == 3 && g_gdraws == 13 && r_mid[0] == 10u * K);
+        }
+        {
+            static stream s; memset(&s, 0, sizeof s);
+            q_env(&s); put_set_rt_n(&s, rt, 1, NULL);
+            q_counter(&s, OP_RESET_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, NULL);
+            for (int i = 0; i < 6; i++) q_draw(&s);
+            q_counter(&s, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, r_at1);
+            for (int i = 0; i < 6; i++) q_draw(&s);
+            q_counter(&s, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, r_at2); end(&s);
+            CHECK(s.n <= sizeof s.b);
+            g_fake_auto_idle = 1; g_main_commits = 0; g_gdraws = 0;
+            submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+            CHECK(g_main_commits == 2 && g_gdraws == 12 && r_at1[0] == 6u * K && r_at2[0] == 12u * K);
+        }
+        {
+            static stream s; memset(&s, 0, sizeof s);
+            q_env(&s); put_set_rt_n(&s, rt, 1, NULL);
+            q_counter(&s, OP_RESET_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, NULL);
+            for (int i = 0; i < 10; i++) q_draw(&s);
+            q_counter(&s, OP_RESET_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, NULL);
+            for (int i = 0; i < 4; i++) q_draw(&s);
+            q_counter(&s, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, r_after); end(&s);
+            CHECK(s.n <= sizeof s.b);
+            g_fake_auto_idle = 1; g_main_commits = 0; g_gdraws = 0;
+            submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+            CHECK(g_main_commits >= 2 && g_gdraws == 14 && r_after[0] == 4u * K);
+        }
+    }
+
+    CHECK(nvn_unimpl_kinds() == 0);
+    g_fake_occ_per_draw = 0; g_fake_auto_idle = 0;
+    rp_split_draws = keep_draws; rp_split_idle_pass_draws = keep_idle; rp_split_pass_max = keep_max;
+    pass_fresh();
 }
 
 // 超长通道中途先交（rp_exec.c pass_split）：同一个通道里自开（或上次切）以来画满 N 笔，下一笔之前结束通道、交出这一段，下一笔按 LOAD 续开。
@@ -15018,6 +15155,11 @@ int main(int argc, char **argv) {
 #endif
     if (argc > 1 && !strcmp(argv[1], "--sync-reuse")) { t_sync_reuse_after_gpu_write(); printf("sync reuse: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--mirror-disjoint")) { t_mirror_disjoint(); printf("mirror disjoint: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
+    if (argc == 2 && !strcmp(argv[1], "--split-pass-occl")) {
+        t_split_pass_occl();
+        printf("split pass occl: %d checks, %d failures\n", g_checks, g_fail);
+        return !g_checks ? 2 : g_fail != 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "--pass-plan")) {
         t_pass_superset();
         g_flag_plan_full = 1;
@@ -15133,6 +15275,7 @@ int main(int argc, char **argv) {
     t_pass_bc_shadow_3d();
     t_autoflush();
     t_split_pass();
+    t_split_pass_occl();
     t_split_long_pass();
     t_pass_fresh_zero();
     t_clear_skip_zero();

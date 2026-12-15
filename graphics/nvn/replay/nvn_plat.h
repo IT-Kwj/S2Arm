@@ -102,9 +102,12 @@ int nvn_plat_flag(const char *name, int dflt);
 #endif
 #define NVK_SPLIT_IDLE_DEFAULT 0
 
-// 显卡空闲时通道中间交段（rp_exec.c sub_split_pass，nvk_split_idle_pass 笔数）：鸿蒙 64（S2Harmony 原值）；安卓缺省关，待安卓真机证据再开
+// 显卡空闲时通道中间交段（rp_exec.c sub_split_pass，nvk_split_idle_pass 笔数）：
+//   鸿蒙 64；安卓 128（放开活动遮挡跨段续计，单次提交最多 8 次上限不变；调试包可用 debug.s2a.nvk_split_idle_pass=0 回退）；其余平台缺省关。
 #if defined(__OHOS__)
 #define NVK_SPLIT_IDLE_PASS_DEFAULT 64
+#elif defined(__ANDROID__)
+#define NVK_SPLIT_IDLE_PASS_DEFAULT 128
 #else
 #define NVK_SPLIT_IDLE_PASS_DEFAULT 0
 #endif
