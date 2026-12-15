@@ -3949,6 +3949,21 @@ static void plc_open(const char *dir) {
         memcpy(g_plc_uuid, digest, sizeof g_plc_uuid);
     }
 #endif
+    if (g.dev->robust_image_access) {
+        // 图像健壮性改的是驱动编出来的机器码（越界写要加判断），规范只按 pipelineCacheUUID 认缓存，
+        //   闭源驱动的缓存键里有没有这一位无从证明：按档位另起缓存域，开 / 关 / 1 档 / 2 档的二进制互不取用。
+        //   只换驱动二进制这一层；预编清单（pre_fp）记的是游戏用到哪些管线，与健壮性无关，不动。
+        const uint8_t lvl = (uint8_t)g.dev->robust_image_access;
+        static const char tag[] = "s2a:plc:robimg-v1";
+        s2a_sha256 sha;
+        uint8_t digest[32];
+        s2a_sha256_init(&sha);
+        s2a_sha256_update(&sha, tag, sizeof tag);
+        s2a_sha256_update(&sha, &lvl, 1);
+        s2a_sha256_update(&sha, g_plc_uuid, sizeof g_plc_uuid);
+        s2a_sha256_final(&sha, digest);
+        memcpy(g_plc_uuid, digest, sizeof g_plc_uuid);
+    }
     if (!nvn_plat_flag("nvk_pipe_cache", 1)) {
         plc_logf(NVN_PLAT_LOG_INFO, "管线缓存：开关 nvk_pipe_cache=0，管线不带缓存建");
         return;
