@@ -214,6 +214,7 @@ STUBS = {
 'org/s2arm/android/NativeBridge.java': '''package org.s2arm.android; final class NativeBridge {
  static final int LIBRARY_STALE=2; static int libraryState(String revisionRoot){return 0;}
  static RuntimeLibrary loaded(){throw new AssertionError("save import unexpectedly called");}
+ static void configureRunVersion(String packedLine,String runLine){}
  static void load(RuntimeLibrary runtime,String apk,String[] splits,String nativeDir) throws RuntimeLibrary.Rejected {
   throw new AssertionError("save import unexpectedly called");}
  static byte[] saveTransfer(byte[] request){throw new AssertionError("save service unexpectedly called");}

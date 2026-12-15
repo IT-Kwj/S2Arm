@@ -51,6 +51,8 @@ final class NativeBridge {
      * getFilesDir()）。native 只拼文件名，不写死包名（#1357）。启动加载库后调用一次。
      */
     static native int configureRedLogDir(String dir);
+    /** 出包版本 / 运行版本两行（RunVersion.lines）：起局前交给原生，会话宿主日志首行后紧跟写入（12-15；原先只进 logcat）。 */
+    static native void configureRunVersion(String packedLine, String runLine);
     /**
      * 直连编译诊断的根目录：当前应用 getExternalFilesDir()（外部私有目录，adb pull
      * 免 run-as）。native 在其下拼 direct-diagnostics，不写死包名。失败不阻断，

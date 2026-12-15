@@ -833,6 +833,14 @@ Java_org_s2arm_android_NativeBridge_configureProfileFreeze(JNIEnv *, jclass, jbo
 #endif
 }
 
+// 出包版本 / 运行版本两行（12-15）：起局前交给 os.c，会话日志绑好后紧跟首行写进宿主日志（原先只进 logcat）
+extern "C" void s2a_android_version_lines_set(const char *packed, const char *run);
+extern "C" JNIEXPORT void JNICALL
+Java_org_s2arm_android_NativeBridge_configureRunVersion(JNIEnv *env, jclass, jstring packed, jstring run) {
+    std::string p = jstring_or(env, packed, ""), r = jstring_or(env, run, "");
+    s2a_android_version_lines_set(p.c_str(), r.c_str());
+}
+
 // red.log 的目录由 Java 侧按当前应用传入（外部私有目录优先，不可用时 Java 再传内部私有目录）；
 // 这里只拼文件名，并预打开文件，把真正不可写的目录报回去（#1357）。
 extern "C" JNIEXPORT jint JNICALL
