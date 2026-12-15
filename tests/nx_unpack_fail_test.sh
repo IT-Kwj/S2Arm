@@ -203,6 +203,10 @@ upd_meta = make_nca(1, 0x0100123400000800, umfs, umbody); upd_meta_id = hashlib.
 # gen 1 Meta：用 0x66 加密，但 ks/prod.keys 里 key_area_key_application_01 是 0x55 → 触发 2002-4644
 bad_meta = make_nca(1, 0x0100123400000800, umfs, umbody, kak=b"\x66" * 16, kg1=2); bad_meta_id = hashlib.sha256(bad_meta).hexdigest()[:32]
 pfs0(os.path.join(T, "sparse_base.nsp"), [(prog_sp_id + ".nca", prog_sp), (base_meta_id + ".cnmt.nca", base_meta)])
+# 一份头是垃圾、另一份头能解开（#3191：头能解开的那份证明 header_key 是对的，坏的是文件）
+pfs0(os.path.join(T, "one_bad_header.nsp"), [(HEX + ".cnmt.nca", b"\x5a" * 0x1000), (base_meta_id + ".cnmt.nca", base_meta)])
+os.makedirs(os.path.join(T, "kwrong"), exist_ok=True)
+open(os.path.join(T, "kwrong", "prod.keys"), "w").write(open(os.path.join(T, "ks", "prod.keys")).read().replace("header_key = " + "11" * 32, "header_key = " + "22" * 32))
 pfs0(os.path.join(T, "sparse_with_update.nsp"), [(prog_sp_id + ".nca", prog_sp), (base_meta_id + ".cnmt.nca", base_meta), (upd_prog_id + ".nca", upd_prog), (upd_meta_id + ".cnmt.nca", upd_meta)])
 pfs0(os.path.join(T, "sparse_wrong_gen1.nsp"), [(prog_sp_id + ".nca", prog_sp), (base_meta_id + ".cnmt.nca", base_meta), (bad_meta_id + ".cnmt.nca", bad_meta)])
 print("fixtures ok")
@@ -328,6 +332,12 @@ ck "稀疏本体 + 更新 --exefs-only 解包：rc=0、解出 main 与 main.npdm
 
 run "$T/sp4" "$KS" "$T/osp4" "$T/sparse_base.nsp"
 ck "稀疏本体无更新单独解包：rc=1、明确提示稀疏本体需配合更新包、不误报 content_damaged/keys_wrong/校验跳过" '[ "$(cat "$T/sp4.rc")" = 1 ] && grep -q "稀疏本体" "$T/sp4" && grep -q "更新" "$T/sp4" && ! grep -q "校验跳过\|content_damaged\|keys_wrong" "$T/sp4"'
+
+# ---- 用例：NCA 头解不开（#3191：原先一律「容器格式不对，换一份原始包」，玩家不知道是 prod.keys 的事）。同一份好文件换错的 header_key → 说密钥；密钥对、只有一份头坏 → 说文件坏
+run "$T/hk1" "$T/kwrong/prod.keys" --inspect "$T/sparse_base.nsp"
+ck "header_key 不对：rc=3、分类 header_unreadable、直说多半是 prod.keys 不对或不完整、也可能是文件坏了、不说容器格式不对" '[ "$(cat "$T/hk1.rc")" = 3 ] && grep -q "【原因 header_unreadable】文件头解不开：多半是 prod.keys 不对或不完整，也可能是文件坏了" "$T/hk1" && ! grep -q "容器格式不对\|content_damaged" "$T/hk1"'
+run "$T/hk2" "$KS" --inspect "$T/one_bad_header.nsp"
+ck "密钥对、一份头坏：rc=3、分类 content_damaged、说密钥是对的、叫换文件、不怪 prod.keys" '[ "$(cat "$T/hk2.rc")" = 3 ] && grep -q "【原因 content_damaged】.*密钥是对的，是文件本身损坏或不完整" "$T/hk2" && ! grep -q "prod.keys 不对\|header_unreadable" "$T/hk2"'
 
 run "$T/sp5" "$KS" --inspect "$T/sparse_wrong_gen1.nsp"
 ck "同容器含稀疏本体 + 另一代密钥错误：SiblingDecrypts 不把稀疏段当损坏，仍归 keys_wrong（非 content_damaged）" '[ "$(cat "$T/sp5.rc")" = 3 ] && grep -q "【原因 keys_wrong】" "$T/sp5" && ! grep -q "【原因 content_damaged】" "$T/sp5"'

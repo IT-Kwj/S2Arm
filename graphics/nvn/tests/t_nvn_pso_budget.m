@@ -53,9 +53,31 @@ static void reset(const char *budget) {
     nvn_hm_clear(&g_pbase, (void (*)(void *))CFRelease); nvn_hm_clear(&g_pb_use_b, NULL); nvn_hm_clear(&g_pb_gone_b, NULL); atomic_store(&g_pb_bases, 0); atomic_store(&g_pb_bases_pub, 0); atomic_store(&g_pb_live_pub, 0);
     g_pb_cfail = 0; setenv("DM_PSO_BUDGET", budget, 1); g_pb_budget_init = 0; g_pb_frame = UINT64_MAX; g_pb_evicted = g_pb_rebuilt = 0; atomic_store(&g_pb_warm_stopped, 0);
 }
+// 命中应当保住原本最旧的管线，未命中不能把键插进使用表。两表容量故意不同。
+static void test_render_lookup(void) {
+    reset("10");
+    pso_key hit = key_of(0), miss = key_of(99);
+    CHECK(!pb_lookup_r(&hit) && !g_pb_use_r.n, "空表查找不登记使用帧");
+    for (int i = 0; i < 12; i++) put_r(i, (uint64_t)i * 100, NULL);
+    nvn_hm_grow(&g_pb_use_r);
+    REQUIRE(g_pb_use_r.cap != g_pso.cap);
+    atomic_store(&g_cur_frame, 2000);
+    void *object = nvn_hm_get(&g_pso, &hit);
+    CHECK(object && pb_lookup_r(&hit) == object && nvn_hm_get(&g_pb_use_r, &hit) == (void *)(uintptr_t)2001,
+          "渲染管线命中返回原对象，使用帧写入独立探测的槽");
+    CHECK(!pb_lookup_r(&miss) && g_pb_use_r.n == 12 && !nvn_hm_get(&g_pb_use_r, &miss),
+          "未命中不写使用表");
+    atomic_store(&g_cur_frame, 2001);
+    @autoreleasepool { pb_tick(); }
+    CHECK(has_r(0) && !has_r(1) && !has_r(2) && !has_r(3) && !has_r(4) && has_r(5) && g_pso.n == 8,
+          "预算超限保留刚命中的 0，淘汰 1 到 4");
+    pso_key gone = key_of(1);
+    CHECK(!pb_lookup_r(&gone) && !nvn_hm_get(&g_pb_use_r, &gone), "被淘汰的键不再命中或登记");
+}
 int main(void) { @autoreleasepool {
     setvbuf(stdout, NULL, _IOLBF, 0); alarm(60);
     mtl_init();
+    test_render_lookup();
     reset("10");
     __weak id w0 = nil, w1 = nil;
     for (int i = 0; i < 10; i++) put_r(i, (uint64_t)i * 100, i == 0 ? &w0 : i == 1 ? &w1 : NULL);

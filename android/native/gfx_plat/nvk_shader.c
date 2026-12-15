@@ -1392,8 +1392,9 @@ static void with_program_key(char *out, size_t cap, const char *why, const uint8
         snprintf(out + n, cap - (size_t)n, "（程序键 %02x%02x%02x%02x%02x%02x%02x%02x）",
                  key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7]);
 }
-// #2918：程序用了 warp（32 道）指令、本机子组却不到 32 道（Mali 为 16）。翻译器在这种设备上按「≤ 32」直接出原生子组运算，
-//   vote / ballot / shuffle 只看得到半个 warp，结果不对但不报错——这里把它变成具名读数：首次进未接清单，前 8 条和之后每 50 条打程序身份。
+// #2918：程序用了 warp（32 道）指令、本机子组却不到 32 道（Mali 为 16）。计算着色器由翻译器按 32 道 warp 模拟（S2ANarrowWarp，
+//   共享内存 + 工作组屏障），里面不再有原生子组运算，不进这里；图形阶段没有共享内存、交换落在发散控制流里的计算着色器也模拟不了，仍出原生子组运算，vote / ballot / shuffle 只看得到半个 warp，
+//   结果不对但不报错——这里把它变成具名读数：首次进未接清单，前 8 条和之后每 50 条打程序身份。
 static atomic_uint g_warp_narrow;
 static void warp_narrow_note(const uint8_t *bytes, size_t len, const uint8_t identity[32], const char *stage) {
     const int lanes = nvn_vk_program_warp_lanes(bytes, len);
@@ -1523,6 +1524,7 @@ static void load_cold_fragment(struct rp_prog *p, const nvn_gpu_shader_src *sour
 // lib = 这份结果字节来自出包预编库（shader_src.precompiled=1）：装载闸对表外声明按拒收，
 //   调用方照旧 mark_bad 退回现编。离线库 / 跨局缓存 / 现编结果传 0。
 uint32_t nvn_vk_max_vertex_output_components(void) __attribute__((weak));
+uint32_t nvn_vk_subgroup_size(void) __attribute__((weak));
 uint32_t nvn_vk_lp_dynset_limit(void) __attribute__((weak));
 static inline uint32_t nvk_lp_dynset_limit(void) {
     return nvn_vk_lp_dynset_limit ? nvn_vk_lp_dynset_limit() : 0u;
@@ -2024,6 +2026,22 @@ enum { LP_ST_UNSEEN, LP_ST_OPEN, LP_ST_MISSING, LP_ST_BAD, LP_ST_STALE };
 static _Atomic int g_lp_state;
 static const char *const k_lp_state[] = {"没查过", "已打开", "不在", "坏", "旧版"};
 static void lp_memo_clear_locked(void);
+// 「包里带了几支着色器」一行，直接写进宿主日志：nvn_plat_log 的普通行只进系统日志，玩家诊断里收不到，
+//   数残缺包时安卓一台都算不进来。开头与 iOS（nvn_mtl.m lp_pack_get）逐字相同，收取端一起数。
+//   开库时写一次；之后随「程序累计」的 5 秒窗口，新程序比上次写时多了四分之一（至少 20 支）再写，一局几十行封顶。
+//   应有条数：现在的安卓包里没有记，如实写不知道。
+static struct { uint32_t records, shards, shaders; char dir[1200]; } g_lp_count;   // g_lp_mu 下写，开库后不变（换根重开时重写）
+static size_t lp_count_text(char *b, size_t bn) {
+    const int n = snprintf(b, bn, "[s2a] direct library container: %u records in %u shards (%s/lib.idx) 库%s，着色器 %u 支、应有不知道；累计 命中 %llu / 没有 %llu / 拒收 %llu / 跨局缓存 %llu / 现编 %llu / 失败 %llu\n",
+        g_lp_count.records, g_lp_count.shards, g_lp_count.dir, k_lp_state[atomic_load(&g_lp_state)], g_lp_count.shaders,
+        (unsigned long long)atomic_load(&g_n_libpack), (unsigned long long)s2a_libpack_misses(), (unsigned long long)(s2a_libpack_rejects() + atomic_load(&g_n_libpack_bad)),
+        (unsigned long long)atomic_load(&g_n_cache), (unsigned long long)atomic_load(&g_n_compiled), (unsigned long long)atomic_load(&g_n_failed));
+    return n < 0 ? 0 : (size_t)n < bn ? (size_t)n : bn - 1;
+}
+static void lp_count_log_locked(void) {
+    char b[1600]; const size_t n = lp_count_text(b, sizeof b);
+    (void)!write(STDERR_FILENO, b, n);   // 一行一次写出：托管层也往同一个文件写
+}
 static struct s2a_libpack *libpack_for_locked(const char *root) {
     static struct s2a_libpack *lp; static char lp_root[1024], said_root[1024]; static int lp_red;
     if (!lp || strcmp(lp_root, root)) {
@@ -2034,13 +2052,17 @@ static struct s2a_libpack *libpack_for_locked(const char *root) {
         lp = NULL;
         int orc = s2a_libpack_open_root(&lp, root, dir, sizeof dir, stale, sizeof stale);   // 与 App 扫库同一判据（libpack_vk.h）
         if (orc == S2A_LIBPACK_ROOT_OPEN) { snprintf(lp_root, sizeof lp_root, "%s", root); atomic_store(&g_lp_state, LP_ST_OPEN);
-            char b[1300]; snprintf(b, sizeof b, "出包预编库已打开：%s", dir); nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", b); }
+            char b[1300]; snprintf(b, sizeof b, "出包预编库已打开：%s", dir); nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", b);
+            s2a_libpack_counts(lp, &g_lp_count.records, &g_lp_count.shards, &g_lp_count.shaders);
+            snprintf(g_lp_count.dir, sizeof g_lp_count.dir, "%s", dir); lp_count_log_locked(); }
         else {
             lp_root[0] = 0;
             atomic_store(&g_lp_state, orc == S2A_LIBPACK_ROOT_BAD ? LP_ST_BAD : orc == S2A_LIBPACK_ROOT_STALE ? LP_ST_STALE : LP_ST_MISSING);
             if (orc == S2A_LIBPACK_ROOT_BAD) { if (!lp_red++) red1("libpack_container_rejected", dir); }
             else if (strcmp(said_root, root)) {   // 不在 / 旧版：每个资源根只说一次（之后每次取程序都还会再试开，不重复打）
                 snprintf(said_root, sizeof said_root, "%s", root);
+                g_lp_count.records = g_lp_count.shards = g_lp_count.shaders = 0;
+                snprintf(g_lp_count.dir, sizeof g_lp_count.dir, "%s", dir); lp_count_log_locked();   // 不在 / 旧版也写：0 条
                 char b[2048];   // 旧版那句要放下 stale（≤255）+ dir（≤1199）+ 说明
                 if (orc == S2A_LIBPACK_ROOT_STALE)
                     snprintf(b, sizeof b, "【黄】出包预编库是旧版：包里是 %s，本版要 %s（App 更新换了着色器链号，这个包要重新出；本局首遇的程序只能靠跨局缓存或现场编）", stale, dir);
@@ -2742,6 +2764,11 @@ void rp_shader_tally_window(void) {
     uint64_t pn = 0; for (unsigned i = 0; i < NVK_PIPE_CREATION_BUCKETS; i++) pn += ps[i].created;
     static uint64_t last_p = UINT64_MAX;
     if (n != last) { last = n; char b[640]; prog_tally_text(b, sizeof b); nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", b); }
+    static uint64_t next_host = 20;   // 宿主日志那行的下一个节拍（见 lp_count_text）
+    if (n >= next_host) {
+        next_host = n + (n / 4 > 20 ? n / 4 : 20);
+        pthread_mutex_lock(&g_lp_mu); if (g_lp_count.dir[0]) lp_count_log_locked(); pthread_mutex_unlock(&g_lp_mu);
+    }
     if (pn != last_p) {   // 管线建（累计，只数真调 vkCreate 的）：预热带 / 绘制时首遇，图形与计算分开，次数与墙钟毫秒
         last_p = pn; char b[320];
         snprintf(b, sizeof b, "管线建累计：图形 预热 %llu 条 %.1f 毫秒、绘制时首遇 %llu 条 %.1f 毫秒；计算 预热 %llu 条 %.1f 毫秒、绘制时首遇 %llu 条 %.1f 毫秒",
@@ -2754,6 +2781,7 @@ void rp_shader_tally_window(void) {
 void nvk_shader_test_tally_line(char *out, size_t n) { if (out && n) prog_tally_text(out, n); }
 // 测试读数：事实复用放宽开关当下的取值（进程内首次读取），*dflt 回生产缺省——缺省值不在测试里写死，--fact-wide-default 进程只比对两者是否一致
 int nvk_shader_test_fact_wide(int *dflt) { if (dflt) *dflt = NVK_FACT_WIDE_DEFAULT ? 1 : 0; return fact_wide(); }
+void nvk_shader_test_count_line(char *out, size_t n) { if (out && n) { pthread_mutex_lock(&g_lp_mu); lp_count_text(out, n); pthread_mutex_unlock(&g_lp_mu); } }
 void nvk_shader_test_gate_line(char *out, size_t n) { if (out && n) lp_gate_text(out, n); }
 void nvk_shader_test_gate_probe_line(char *out, size_t n) { if (out && n && !lp_gate_probe_text(out, n)) out[0] = 0; }
 void nvk_shader_test_ssbo_line(char *out, size_t n) { if (out && n && !lp_ssbo_text(out, n)) out[0] = 0; }
@@ -3312,6 +3340,7 @@ static struct entry *warm_work_run(const struct nvk_prog_rec *rec, int nst) {
     // 结果合并命中时前台要把事实复用（#1187）登记到这份程序上，登记要用「编译器实际读了哪些绑定事实」的掩码：
     // 前台自己建的（work_run）本来就算好了，预热带建的也要算（纯函数，后台线程能算）。关着开关时保持原样不算。
     // 事实复用掩码 / 探查（纯函数，后台能算）：前台结果合并命中时要它，预热发布的程序登记进复用表也要它（fact_warm_note）。
+    if (e && !e->failed && !e->prog.lib_sourced && compute) e->fact_ok = (uint8_t)fact_cache_mask(bytes, len, &e->prog, e->fact_mask, &e->fact_probes);
     if (!compute && e && !e->failed && !(rec->stage_mask & 0x18u)) e->fact_ok = (uint8_t)fact_cache_mask(bytes, len, &e->prog, e->fact_mask, &e->fact_probes);
     free(bytes);
     return e;
@@ -4360,7 +4389,11 @@ static struct entry *build_compute(const uint8_t *bytes, size_t len, const struc
         e->failed = 1; return e;
     }
     e->prog.support_bytes = cp.support_bytes; e->prog.spill_bytes = cp.spill_bytes;
-    warp_narrow_note(bytes, len, identity, "计算");
+    const uint32_t host_lanes = nvn_vk_subgroup_size ? nvn_vk_subgroup_size() : 0;
+    if (host_lanes && host_lanes < 32 && nvn_vk_spirv_native_lanes(cp.stage.spirv, cp.stage.spirv_bytes)) {
+        if (lib) e->failed = 1;   // 便携库件按 32 道编、在窄子组上算错：不用，改由本机翻译器按本机宽度编（那边会模拟 32 道）
+        else warp_narrow_note(bytes, len, identity, "计算");
+    }
     for (int i = 0; i < cp.binding_count && !e->failed; i++) {
         const struct fd_binding *b = &cp.bindings[i];
         if (e->prog.nent[0] == RP_PROG_ENT_MAX) { red1("too_many_bindings", "cs"); e->failed = 1; break; }
@@ -4496,7 +4529,7 @@ static int shader_resolve_compute(const struct rp_prog **out) {   // 快路在�
     int rc = resolve_compute_slow(out, &pc);
     if (!rc && fast) last_put(key, pc.session, pc.generation, bad_gen, *out);
     else if (rc && fast && g_failed_perm) last_put(key, pc.session, pc.generation, bad_gen, &g_prog_failed_mark);
-    if (!rc && *out) compute_warm_note(*out, &pc, g_cs_input, g_cs_input_len);
+    if (!rc && *out) compute_warm_note(*out, &pc, g_cs_input_len ? g_cs_input : NULL, g_cs_input_len);
     g_cs_misses++;
     if (logging) { g_cs_miss_ns += now_ns() - t0; if (!((g_cs_hits + g_cs_misses) & 255)) cs_cache_log(); }
     return rc;
@@ -4575,6 +4608,29 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
     //   证不出的照用（计算阶段没登记的槽本来就不出事实）。预热建成的在这里核，本次从库里取的在下面核
     if (e && !lib_sampled_numeric(e, tex, ntex)) { rp_shader_lib_reject(&e->prog); e = NULL; }
     if (!e && t_cs_refl && (e = (struct entry *)nvn_hm_get(&g_refl, rq.identity))) { nvk_compute_request_release(&rq); *out = &e->prog; return 0; }   // 只要反射：取过的
+    // 事实复用（图形同款，见 1b）：身份里有一百多个贴图槽，编译器只查其中几个；别的槽换了贴图，身份变、程序不变。
+    //   不复用的话，同一份着色器每换一次无关贴图就当场重编一次（真机 01002B00111A2000：每几秒一帧 1.5 秒）。
+    static struct s2a_input_identity_decoded fid; uint8_t fact_base[32]; int reusable = 0;   // 只有提交线程进这里
+    if (!e) {
+        const struct rp_prog *fa = nvn_hm_get(&g_fact_aliases, rq.identity);
+        if (!fa) {
+            reusable = !s2a_input_identity_decode(rq.canonical, rq.canonical_bytes, &fid, NULL, 0) && fact_cache_hash(&fid.id, NULL, fact_base);
+            if (reusable) {
+                fact_warm_drain();
+                fa = fact_cache_find(&fid.id, fact_base, 0);
+                if (fa && !fa->lib_bad) {
+                    nvn_hm_put(&g_fact_aliases, rq.identity, (void *)fa);
+                    atomic_fetch_add_explicit(&g_n_fact, 1, memory_order_relaxed);
+                }
+            }
+        }
+        if (fa && !fa->lib_bad) {
+            g_cs_input_len = 0;   // 清单记的是 fa 自己的身份，本次请求的原文不是它的
+            nvk_compute_request_release(&rq);
+            *out = fa;
+            return 0;
+        }
+    }
     if (!e) {
         if (g_texpool_diag) g_pool_programs++;
         uint8_t *bytes = NULL; size_t len = 0;
@@ -4636,7 +4692,11 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
             if (cdir && !nvn_plat_flag("no_disk_cache", 0)) s2a_program_cache_store_async(cdir, rq.identity, bytes, len);
         }
         if (lpe) e = lpe;
-        else { e = build_compute(bytes, len, &rq.source, rq.identity, rp_S.skey[5], 0); free(bytes); }
+        else {
+            e = build_compute(bytes, len, &rq.source, rq.identity, rp_S.skey[5], 0);
+            if (reusable && e && !e->failed) e->fact_ok = (uint8_t)fact_cache_mask(bytes, len, &e->prog, e->fact_mask, &e->fact_probes);
+            free(bytes);
+        }
         if (t_cs_refl) {   // 只要反射：只有绑定、没有着色器，不发布进 g_progs，自己一张表（rp_shader_reset 放）
             if (e && !e->failed) (void)nvn_hm_put(&g_refl, rq.identity, e);
             else { entry_free(e); e = NULL; }
@@ -4651,6 +4711,7 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
         if (!have && e) (void)nvn_hm_put(&g_progs, rq.identity, e);
         pthread_mutex_unlock(&g_progs_mu);
         if (have) { entry_free(e); e = have; }
+        if (reusable && e && !e->failed && e->fact_ok) fact_cache_keep_mask(&fid.id, fact_base, e->fact_mask, &e->fact_probes, 0, &e->prog);
     }
     if (!e) { nvk_compute_request_release(&rq); return -1; }
     memcpy(g_cs_input, rq.canonical, rq.canonical_bytes); g_cs_input_len = rq.canonical_bytes;   // 释放前留一份原文给清单（compute_warm_note）
@@ -4956,7 +5017,7 @@ int nvk_prog_warm_build(const struct nvk_prog_rec *rec) {
     }
     struct entry *used = NULL;
     int failed = 1;
-    struct fact_warm_pend *fwp = rec->stage_mask != 32u ? fact_warm_prepare(rec->identity, e) : NULL;   // 发布前备好（见 fact_warm_prepare）
+    struct fact_warm_pend *fwp = fact_warm_prepare(rec->identity, e);   // 发布前备好（见 fact_warm_prepare）
     int pr = progs_publish(rec->identity, e, rec, epoch, &used, &failed);
     if (pr == 1 && !failed) fact_warm_push(fwp, epoch); else free(fwp);   // 只登记本线程发布成功的那份
     if (pr < 0) { warm_diag("程序预热：发布被拒（停局 / 换代 / 预热已静默）"); entry_free(e); nvk_prog_warm_stat_build(-1); return -1; }   // 停局 / 换代 / 已静默：丢弃

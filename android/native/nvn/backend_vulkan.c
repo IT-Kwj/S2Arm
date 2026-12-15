@@ -4538,6 +4538,13 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     return rc(NVN_GPU_OK);
 }
 
+// 宿主子组宽度（车道数）；没开 / 1.0 设备为 0（nvk_shader.c 判便携库件能不能直接用）
+uint32_t nvn_vk_subgroup_size(void) {
+    pthread_mutex_lock(&g_mu);
+    const uint32_t size = g_open && g.dev ? g.subgroup_size : 0;
+    pthread_mutex_unlock(&g_mu);
+    return size;
+}
 uint32_t nvn_vk_max_vertex_output_components(void) {
     pthread_mutex_lock(&g_mu);
     const uint32_t limit = g_open && g.dev ? g.dev->properties.limits.maxVertexOutputComponents : 0;

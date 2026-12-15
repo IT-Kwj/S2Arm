@@ -347,11 +347,33 @@ rm -f $DV/drop_count; FAKE_DROP=s.dat FAKE_DROP_N=2 run; ck "连漏两次 → RE
 g_prune() { grp prune   # 装包 / 推包前机上空间不够 → 卸 24 小时以上的我方 App 腾空间（11-06 维护者），本局的包不卸
   #   期望（按规则手写）：假设备上另有 io.s2arm.zz（没有装机记录、容器没文件）；ideviceinfo 报可写 1000 字节 → prune.log 有「卸 io.s2arm.zz」、run.log 有「腾空间」；
   #   本局包名照常装上、没被卸
-  run; mkdir -p $DV/apps/io.s2arm.zz; echo file:///x/zz/ > $DV/apps/io.s2arm.zz/url
+  #   卸前要先备好存档（12-14 起）：zz 里放一份单款包存档，假 s2a-devpush 直接读假设备目录；另放一份「暂停标记」验「有标记就一款不卸」。
+  #   标记路径用 S2A_DEV_PRUNE_PAUSED 指到本用例目录：不指的话会读到这台机器上真的那份（12-14 main 因此连红）
+  run; mkdir -p $DV/apps/io.s2arm.zz/Documents/SaveData/0; echo file:///x/zz/ > $DV/apps/io.s2arm.zz/url; echo 存档 > $DV/apps/io.s2arm.zz/Documents/SaveData/0/s.dat
+  cat > $G/devpush <<'DP'
+#!/usr/bin/env python3
+import os, shutil, sys
+_, _, bid, op, *a = sys.argv; B = os.path.join(os.environ["FAKE_DV"], "apps", bid)
+if op == "ls":
+    p = os.path.join(B, a[0])
+    if not os.path.isdir(p): sys.exit(1)
+    print("\n".join(sorted(os.listdir(p))))
+elif op == "ls-tree":
+    for r in a:
+        if not os.path.isdir(os.path.join(B, r)): print(f"M\t{r}"); continue
+        for d, ds, fs in os.walk(os.path.join(B, r)):
+            print("D\t" + os.path.relpath(d, B)); [print(f"F\t{os.path.getsize(os.path.join(d, f))}\t{os.path.relpath(os.path.join(d, f), B)}") for f in fs]
+elif op == "get-tree": shutil.copytree(os.path.join(B, a[0]), a[1], dirs_exist_ok=True); print("拉回 1 个文件、2 个目录")
+else: sys.exit(3)
+DP
   echo "file 1 再改" > $J/pack/romfs/f1.bin; mkpack $J/pack
-  printf '#!/bin/sh\necho 1000\n' > $G/ideviceinfo; chmod +x $G/ideviceinfo; PATH=$G:$PATH S2A_PRUNE_ROOTS=$G/rec S2A_SAVE_BACKUP_DIR=$G/bk run
+  printf '#!/bin/sh\necho 1000\n' > $G/ideviceinfo; chmod +x $G/ideviceinfo $G/devpush
+  prun() { FAKE_DV=$DV S2A_DEVPUSH=$G/devpush S2A_DEV_PRUNE_PAUSED=$G/paused PATH=$G:$PATH S2A_PRUNE_ROOTS=$G/rec S2A_SAVE_BACKUP_DIR=$G/bk run; }
   BB=$(sed -n 's/^BUNDLE=//p' $J/job.env)
-  ck "空间不够 → 卸旧的我方 App 腾空间（prune.log：$(grep -o '^卸 [^（]*' $OUT/prune.log 2> /dev/null | tr '\n' ' ')）、本局包 ${BB} 还在" '[ ! -d $DV/apps/io.s2arm.zz ] && grep -q "^卸 io.s2arm.zz" $OUT/prune.log && grep -q "腾空间" $OUT/run.log && [ -d $DV/apps/$BB ]'; }
+  echo 单测暂停 > $G/paused; prun
+  ck "有暂停标记 → 空间不够也一款不卸，日志写明" '[ -d $DV/apps/io.s2arm.zz ] && grep -q "腾空间已暂停" $OUT/run.log'
+  rm $G/paused; prun
+  ck "空间不够 → 卸旧的我方 App 腾空间（prune.log：$(grep -o '^卸 [^（]*' $OUT/prune.log 2> /dev/null | tr '\n' ' ')）、本局包 ${BB} 还在、存档已备份" '[ ! -d $DV/apps/io.s2arm.zz ] && grep -q "^卸 io.s2arm.zz" $OUT/prune.log && grep -q "腾空间" $OUT/run.log && [ -d $DV/apps/$BB ] && [ "$(cat $G/bk/*/keep/tree/Documents/SaveData/0/s.dat)" = 存档 ]'; }
 g_space() { grp space; run
 echo "file 1 改" > $J/pack/romfs/f1.bin; mkpack $J/pack
 printf '#!/bin/sh\necho 1000\n' > $G/ideviceinfo; chmod +x $G/ideviceinfo; PATH=$G:$PATH run

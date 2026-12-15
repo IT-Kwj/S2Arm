@@ -251,6 +251,13 @@
 "vpad.menu.volume" = "Son";
 "vpad.volume.mute" = "Muet";
 "vpad.menu.rumble.note" = "Partagé par le moteur du téléphone et les manettes ; sélectionner un niveau joue un échantillon";
+"vpad.padMotor.title" = "La manette a-t-elle vibré ?";
+"vpad.padMotor.message" = "Une courte vibration vient d’être envoyée à la manette. Certaines manettes n’ont pas de moteur ; le téléphone peut vibrer à la place.";
+"vpad.padMotor.yes" = "Oui, elle a vibré";
+"vpad.padMotor.no" = "Non, utiliser le téléphone";
+"vpad.padMotor.again" = "Réessayer";
+"vpad.padMotor.back" = "Revenir à la vibration de la manette";
+"vpad.padMotor.back.note" = "Le téléphone vibre à la place de cette manette";
 "vpad.menu.saves" = "Gérer les sauvegardes";
 "vpad.menu.stickFixed.note" = "Désactivé = le stick se centre là où votre doigt se pose";
 "vpad.menu.stickTuning" = "Réglage fin des sticks…";
@@ -712,6 +719,10 @@
 "kbd.mouse.recenter" = "Recentrer quand la souris s'arrête";
 "kbd.mouse.use" = "Utiliser la souris ou le trackpad";
 "kbd.mouse.offNote" = "Désactivé : cliquer sur le trackpad équivaut à toucher l’écran et affiche les boutons à l’écran et l’engrenage des réglages. Les boutons et les mouvements de la souris ne sont pas transmis au jeu.";
+"kbd.advanced" = "Avancé";
+"kbd.raw" = "Transmettre le clavier tel quel au jeu";
+"kbd.raw.note" = "À activer uniquement pour les jeux qui se jouent obligatoirement au clavier, comme les jeux de dactylographie ou de programmation.";
+"kbd.raw.onNote" = "Activé : les touches sont transmises telles quelles au jeu. Les réglages clavier de « Boutons de la manette » et « Sticks » (plus haut) ne sont pas utilisés. La souris fonctionne comme d’habitude.";
 "kbd.mouseButton.0" = "Bouton gauche";
 "kbd.mouseButton.1" = "Bouton droit";
 "kbd.mouseButton.2" = "Bouton central";

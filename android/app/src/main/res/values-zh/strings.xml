@@ -288,6 +288,13 @@
     <string name="touch_appearance_smaller">缩小</string>
     <string name="touch_appearance_larger">放大</string>
     <string name="touch_appearance_opacity_value">%1$d%%</string>
+    <string name="touch_key_title">%1$s 键</string>
+    <string name="touch_key_size">大小</string>
+    <string name="touch_key_opacity">不透明度</string>
+    <string name="touch_key_hide">隐藏这个键</string>
+    <string name="touch_key_reset">复位这个键</string>
+    <string name="touch_key_hint">拖动调位置；点一个按键单独调大小 / 不透明度（只对这款游戏生效）</string>
+    <string name="touch_key_value">%1$s %2$d%%</string>
     <!-- #528 第 13 项：游戏库「社区补丁…」（CommunityPatches / CommunityPatchSettings）。cpatch_* 逐字同 iOS ios/l10n 的 cpatch.*（%@ 写成 %1$s …）；cpatch_open / cpatch_load_failed 安卓自己的 -->
     <string name="cpatch_title">社区补丁</string>
     <string name="cpatch_notice">满屏和高帧率会增加负载和耗电，换取更好的游玩体验；低配设备请按需开关。</string>

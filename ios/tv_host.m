@@ -65,5 +65,6 @@ int s2a_phone_motion_available(void) { return 0; }
 void s2a_phone_motion_enable(int on) { (void)on; }
 int s2a_phone_motion_read(s2a_pad_motion *out) { (void)out; return 0; }
 uint64_t s2a_phone_rumble_session(void) { return 0; }
+int s2a_phone_rumble_supported(void) { return 0; }
 void s2a_phone_rumble_pair(const s2a_pad_vibration v[2]) { (void)v; }
 void s2a_phone_rumble_stop(void) {}

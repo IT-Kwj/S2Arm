@@ -265,6 +265,13 @@
     <string name="touch_appearance_smaller">Más pequeño</string>
     <string name="touch_appearance_larger">Más grande</string>
     <string name="touch_appearance_opacity_value">%1$d%%</string>
+    <string name="touch_key_title">Botón %1$s</string>
+    <string name="touch_key_size">Tamaño</string>
+    <string name="touch_key_opacity">Opacidad</string>
+    <string name="touch_key_hide">Ocultar este botón</string>
+    <string name="touch_key_reset">Restablecer este botón</string>
+    <string name="touch_key_hint">Arrastra para mover. Toca un botón para ajustar su tamaño / opacidad (solo para este juego).</string>
+    <string name="touch_key_value">%1$s %2$d%%</string>
     <string name="cpatch_title">Parches de la comunidad</string>
     <string name="cpatch_notice">La pantalla completa y velocidades de fotogramas más altas aumentan la carga y el consumo de energía a cambio de una mejor experiencia; actívalas según lo necesites en dispositivos de gama baja.</string>
     <string name="cpatch_footer">Los cambios se aplican la próxima vez que inicies el juego.</string>

@@ -1383,7 +1383,7 @@ static int lb_gen_clean(struct rp_rec *const R, int pi) {
     return 1;
 }
 
-// B3：驱动段暂存的按内容缓存。DRV0（2.5 KB）/ DRV2（0.29 KB）的整段内容只由下面这些输入决定，
+// B3：驱动段暂存的按内容缓存。DRV0 / DRV2（各 0xA00 字节）的整段内容只由下面这些输入决定，
 // 同一段里内容相同就复用同一片 slice，省掉每笔每阶段的 memset + 拷贝。段号（rp_seg_serial）进键：段内暂存随段回收，跨段不能复用。
 // 键仍按内容整份存下来逐字节比（碰撞不会错内容）；上面那层 64 位摘要只是先筛一遍，省掉线性扫多格时的大块比较。
 typedef struct {
@@ -1398,7 +1398,7 @@ static size_t drv0_key_size(const drv0_key *k) { return k->has_ub ? sizeof *k : 
 typedef struct { nvn_gpu_cmd c; uint64_t seg; uint32_t st; uint64_t h[41], img[8], sep[128], samp[128]; } drv2_key;
 // 表按 64 格两路探测；键里再放一个按字段算的 64 位摘要，先比摘要再比整键。
 // 真机上每帧 2292 次 DRV0 查询，原先线性扫 8 格 × 552 字节整键比较 ≈ 4.4 KB/次（一帧 10 MB 比较）。
-enum { DRV_CACHE_N = 64, DRV_CACHE_WAYS = 2 };
+enum { DRV_CACHE_N = 64, DRV_CACHE_WAYS = 2, DRV_CACHE_SETS = DRV_CACHE_N / DRV_CACHE_WAYS };
 static uint64_t drv_mix(uint64_t h, uint64_t v) { h ^= v; h *= 0x100000001B3ull; return h ^ (h >> 29); }
 static uint64_t drv0_hash(const drv0_key *k) {
     uint64_t h = 0x9E3779B97F4A7C15ull ^ k->c;
@@ -1418,11 +1418,19 @@ static uint64_t drv2_hash(const drv2_key *k) {
     for (int r = 0; r < 128; r++) { h = drv_mix(h, k->sep[r]); h = drv_mix(h, k->samp[r]); }
     return h;
 }
-static struct { drv0_key k; uint64_t h; uint8_t ok; nvn_gpu_slice sl; } g_drv0c[DRV_CACHE_N]; static int g_drv0c_next;
-static struct { drv2_key k; uint64_t h; uint8_t ok; nvn_gpu_slice sl; } g_drv2c[DRV_CACHE_N]; static int g_drv2c_next;
+static struct { drv0_key k; uint64_t h; uint8_t ok; nvn_gpu_slice sl; } g_drv0c[DRV_CACHE_N];
+static struct { drv2_key k; uint64_t h; uint8_t ok; nvn_gpu_slice sl; } g_drv2c[DRV_CACHE_N];
+// 查找只探测本组。组满后也只能在本组轮换，否则刚存的片段查不到，还会挤掉无关组。
+static uint8_t g_drv0c_next[DRV_CACHE_SETS], g_drv2c_next[DRV_CACHE_SETS];
+static uint32_t drv_victim(uint32_t base, uint8_t next[DRV_CACHE_SETS]) {
+    uint8_t *way = &next[base / DRV_CACHE_WAYS];
+    uint32_t slot = base + *way;
+    *way = (uint8_t)((*way + 1) % DRV_CACHE_WAYS);
+    return slot;
+}
 static int drv0_lookup(const drv0_key *k, nvn_gpu_slice *sl) {
     const size_t size = drv0_key_size(k);
-    uint64_t h = drv0_hash(k); uint32_t base = (uint32_t)(h % (DRV_CACHE_N / DRV_CACHE_WAYS)) * DRV_CACHE_WAYS;
+    uint64_t h = drv0_hash(k); uint32_t base = (uint32_t)(h % DRV_CACHE_SETS) * DRV_CACHE_WAYS;
     for (int w = 0; w < DRV_CACHE_WAYS; w++) {
         const uint32_t i = base + (uint32_t)w;
         if (g_drv0c[i].ok && g_drv0c[i].h == h && !memcmp(&g_drv0c[i].k, k, size)) { *sl = g_drv0c[i].sl; return 1; }
@@ -1431,14 +1439,14 @@ static int drv0_lookup(const drv0_key *k, nvn_gpu_slice *sl) {
 }
 static void drv0_store(const drv0_key *k, const nvn_gpu_slice *sl) {
     const size_t size = drv0_key_size(k);
-    uint64_t h = drv0_hash(k); uint32_t base = (uint32_t)(h % (DRV_CACHE_N / DRV_CACHE_WAYS)) * DRV_CACHE_WAYS;
+    uint64_t h = drv0_hash(k); uint32_t base = (uint32_t)(h % DRV_CACHE_SETS) * DRV_CACHE_WAYS;
     for (int w = 0; w < DRV_CACHE_WAYS; w++) if (!g_drv0c[base + w].ok || !memcmp(&g_drv0c[base + w].k, k, size)) {
         memcpy(&g_drv0c[base + w].k, k, size); g_drv0c[base + w].h = h; g_drv0c[base + w].ok = 1; g_drv0c[base + w].sl = *sl; return; }
-    uint32_t i = (uint32_t)(g_drv0c_next++ % DRV_CACHE_N);   // 这一组都占了：轮转替换
+    uint32_t i = drv_victim(base, g_drv0c_next);
     memcpy(&g_drv0c[i].k, k, size); g_drv0c[i].h = h; g_drv0c[i].ok = 1; g_drv0c[i].sl = *sl;
 }
 static int drv2_lookup(const drv2_key *k, nvn_gpu_slice *sl) {
-    uint64_t h = drv2_hash(k); uint32_t base = (uint32_t)(h % (DRV_CACHE_N / DRV_CACHE_WAYS)) * DRV_CACHE_WAYS;
+    uint64_t h = drv2_hash(k); uint32_t base = (uint32_t)(h % DRV_CACHE_SETS) * DRV_CACHE_WAYS;
     for (int w = 0; w < DRV_CACHE_WAYS; w++) {
         const uint32_t i = base + (uint32_t)w;
         if (g_drv2c[i].ok && g_drv2c[i].h == h && !memcmp(&g_drv2c[i].k, k, sizeof *k)) { *sl = g_drv2c[i].sl; return 1; }
@@ -1446,10 +1454,10 @@ static int drv2_lookup(const drv2_key *k, nvn_gpu_slice *sl) {
     return 0;
 }
 static void drv2_store(const drv2_key *k, const nvn_gpu_slice *sl) {
-    uint64_t h = drv2_hash(k); uint32_t base = (uint32_t)(h % (DRV_CACHE_N / DRV_CACHE_WAYS)) * DRV_CACHE_WAYS;
+    uint64_t h = drv2_hash(k); uint32_t base = (uint32_t)(h % DRV_CACHE_SETS) * DRV_CACHE_WAYS;
     for (int w = 0; w < DRV_CACHE_WAYS; w++) if (!g_drv2c[base + w].ok || !memcmp(&g_drv2c[base + w].k, k, sizeof *k)) {
         g_drv2c[base + w].k = *k; g_drv2c[base + w].h = h; g_drv2c[base + w].ok = 1; g_drv2c[base + w].sl = *sl; return; }
-    uint32_t i = (uint32_t)(g_drv2c_next++ % DRV_CACHE_N);
+    uint32_t i = drv_victim(base, g_drv2c_next);
     g_drv2c[i].k = *k; g_drv2c[i].h = h; g_drv2c[i].ok = 1; g_drv2c[i].sl = *sl;
 }
 // 部分沿用（开关 nvk_bind_part，缺省 0；1 = 开，2 = 照 1 判但每项仍按原路构造一遍、与沿用的逐项比对，不等计数）。每 256 次重读，可局内切换。
@@ -2033,7 +2041,7 @@ static void ubop_past_end_note(const struct rp_prog *pg, int pi, uint32_t i, con
 
 // 两个省重开关（缺省开；正式包里 nvn_plat_flag 只返回缺省值）：
 //   nvk_bind_fast：同一段里同程序 / 同 base_instance / 参数没变时整组沿用上一笔的绑定，不重建；
-//   nvk_drv_memo：驱动段（DRV0 / DRV2）暂存按内容命中，不重复落 2.5 KB / 0.29 KB。
+//   nvk_drv_memo：驱动段（DRV0 / DRV2）暂存按内容命中，不重复落 0xA00 字节。
 // 每 256 次重读一次，照后端 nvk_desc_memo 的读法。
 enum draw_flag { DRAW_BIND_FAST, DRAW_DRV_MEMO, DRAW_FLAG_COUNT };
 static int flag_read(enum draw_flag flag) {
@@ -2163,6 +2171,7 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
                          const nvn_gpu_view *tv, const nvn_gpu_samp *ts, const uint64_t *uboa, const void *rec);
 static int g_bind_vac; static nvn_gpu_binding g_vac_b[3];   // 顶点存储拆分的计算版这一组（定义与说明见 vac_dispatch）
 static int vac_dispatch(nvn_gpu_cmd c, const struct rp_prog *gp, const p_draw *dr, const p_draw_idx *di, const void *rec);
+#include "rp_indirect_quads.inc"
 #define g_spill     (R->spill)
 #define g_spill_len (R->spill_len)   // 本次派发的共享内存溢出缓冲（rp_dispatch 分配，绑定时用；0 = 没有）
 static int g_spill_on = -1, g_spill_said;   // 平台开关 nvk_spill（缺省开；关时 spill 程序的派发报名跳过，真机 A/B 用）；会话内前 64 次 spill 派发各记一行
@@ -3053,8 +3062,7 @@ static void rp_draw_body(nvn_gpu_cmd c, const p_draw *dr, const p_draw_idx *di, 
         nvn_gpu_caps caps; nvn_gpu_caps_get(&caps);   // 设备没开 drawIndirectCount 就不交（交了后端整段判失败），照旧报名跳过
         if (!(caps.caps & NVN_GPU_CAP_INDIRECT_COUNT)) { skip(g_decoded_count_n ? "indirect_count_unsupported" : "indirect_count_no_device_support", rec); return; }
     }
-    if (ind && (prim == 2 || prim == 7 || prim == 8 || prim == 9 ||
-                (di && di->itype == 0 && !(caps_cached()->caps & NVN_GPU_CAP_INDEX_UINT8)))) {
+    if (ind && (prim == 2 || (di && di->itype == 0 && !(caps_cached()->caps & NVN_GPU_CAP_INDEX_UINT8)))) {
         skip("indirect_topology_or_index_conversion", rec); return;
     }
     same_mode_tick(); same_report();
@@ -3099,7 +3107,10 @@ static void rp_draw_body(nvn_gpu_cmd c, const p_draw *dr, const p_draw_idx *di, 
     // 没有原生对应的图元：换成能画的图元号，要展开索引的记下展开方式（quads），索引在取资源那一步展开
     int restart = di && rp_S.restart.on;
     int quads = EXP_NONE;
-    if (prim == 8 && !gs && !restart) { count &= ~1u; if (count < 4) return; }   // 四边形带当三角带画：零头 1 个点在三角带里会多画一个三角形，丢掉
+    // 间接的四边形 / 四边形带：开通道前在 GPU 上把记录换成能画的（rp_indirect_quads.inc）；多边形就是原生三角扇，不用换
+    const int iq = ind ? iq_kind(prim, di != NULL, gs, restart) : IQ_NONE;
+    if (ind && !iq && (prim == 7 || prim == 8)) { skip(prim == 7 ? "indirect_indexed_quads" : "indirect_quad_strip_with_geometry_or_restart", rec); return; }
+    if (prim == 8 && !gs && !restart && !ind) { count &= ~1u; if (count < 4) return; }   // 四边形带当三角带画：零头 1 个点在三角带里会多画一个三角形，丢掉
     prim = prim_shape(prim, gs, ind != 0, restart, &quads);
     const p_set_rt *rt = rp_pass_target();
     if (!rt) { skip("draw_without_target", rec); return; }
@@ -3122,6 +3133,7 @@ static void rp_draw_body(nvn_gpu_cmd c, const p_draw *dr, const p_draw_idx *di, 
     const int split_ubo = rp_ubo_dirty_split_on();
     if (split_ubo && !args_dirty)
         for (unsigned st = 0; st < RP_PROG_STAGES; ++st) args_dirty |= rp_args_ubo[st];
+    nvn_gpu_slice iq_args = {0};   // 换好的间接记录（iq）：出库回退换程序重来时不再换一次
     int vac_done = 0;    // 顶点存储拆分的计算版已派发（出库回退换程序重来时不派发第二次：同一份客体代码，写的是同样的值）
     if (!g_prog || rp_pso_dirty || args_dirty) {
         struct rp_shader_req q; memset(&q, 0, sizeof q); q.prim = prim; q.rt_count = rt->n;
@@ -3160,6 +3172,7 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
     DT(RP_PERF_D_PROG);
     // 顶点存储拆分（程序带 vertexCompute 计算版）：去写版顶点画之前先派发计算版，写存储的那部分在那里做（见 vac_dispatch）；派发不成这笔不画
     if (g_prog->vac && !vac_done) { if (!vac_dispatch(c, g_prog, dr, di, rec)) return; vac_done = 1; }
+    if (iq && !iq_args.buf && !iq_get(c, rec, ind, iq, di ? 5 : 4, mdi_n ? mdi_n : 1, mdi_n ? mdi_stride : di ? 20 : 16, mdi_n != 0, &iq_args)) return;
     // 先把这笔要用的资源都取好：池镜像同步、贴图上传是传输，不能出现在通道里，必须在开通道之前做完
     nvn_gpu_buf vb_buf[16]; uint64_t vb_off[16]; uint32_t streams = 0;
     struct rp_vertex_decode decoded;
@@ -3489,6 +3502,10 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
             g_ind_drv_ok[st] = 1; g_lb[st].ok = 0; copied = 1;
         }
         if (copied) nvn_gpu_barrier(c, NVN_BARRIER_ORDER_INDIRECT_DATA_BIT | NVN_BARRIER_INVALIDATE_SHADER_BIT);   // transfer writes visible to driver uniform reads
+    }
+    if (iq) {   // 上面的驱动段拷贝读的是游戏的原记录；从这里起画的是换好的
+        a.ind = iq_args.buf; a.ind_off = iq_args.off; a.stride = iq == IQ_QUADS || di ? 20 : 16; indirect_bytes = (uint64_t)a.max_draws * a.stride;
+        if (iq == IQ_QUADS) { a.ibuf = g_iq_res.ib; a.ioff = 0; a.itype = 2; }
     }
     static nvn_gpu_view tv[RP_PROG_STAGES][RP_PROG_ENT_MAX]; static nvn_gpu_samp ts[RP_PROG_STAGES][RP_PROG_ENT_MAX];
 afbc_draw_rebind:;
@@ -4920,7 +4937,7 @@ done:
 }
 
 void rp_draw_stats(uint64_t *draws, uint64_t *skips) { if (draws) *draws = g_draws; if (skips) *skips = g_skips; }
-void rp_draw_reset(void) { struct rp_rec *const R = rp_rec_cur; c1_reset(); g_prebind.cmd = NULL; g_land_bound = -1; rp_access_reset(&g_compute_access); g_compute_access_on = -1; g_ndispatch_access = 0; g_caps_ok = 0; g_ubf_w = 0; g_ubf_cap = 0; g_ubf_done = 0; g_ubf_top_t = 0; memset(g_ubf, 0, sizeof g_ubf); memset(g_ubf_hot, 0, sizeof g_ubf_hot); g_ubf_steal = -1; g_arena_reason_n = 0; g_arena_reason_full = 0; rp_peek_reset(); g_misc_fast = -1; g_ib_c.ok = 0; g_sup_c.ok = 0;   // 会话重开：能力表重新取
+void rp_draw_reset(void) { struct rp_rec *const R = rp_rec_cur; c1_reset(); iq_reset(); g_prebind.cmd = NULL; g_land_bound = -1; rp_access_reset(&g_compute_access); g_compute_access_on = -1; g_ndispatch_access = 0; g_caps_ok = 0; g_ubf_w = 0; g_ubf_cap = 0; g_ubf_done = 0; g_ubf_top_t = 0; memset(g_ubf, 0, sizeof g_ubf); memset(g_ubf_hot, 0, sizeof g_ubf_hot); g_ubf_steal = -1; g_arena_reason_n = 0; g_arena_reason_full = 0; rp_peek_reset(); g_misc_fast = -1; g_ib_c.ok = 0; g_sup_c.ok = 0;   // 会话重开：能力表重新取
     g_hist_on = nvn_plat_flag("nvk_dump", 0) != 0; g_hist_n = 0;   // 调试历史：会话开始按 nvk_dump 定；旧的绘制历史不跨会话
 
     g_spill_on = -1; g_spill_said = 0;

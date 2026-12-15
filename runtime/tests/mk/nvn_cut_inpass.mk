@@ -12,5 +12,8 @@ $(BUILD)/tests/t_nvn_cut_inpass: graphics/nvn/tests/t_nvn_cut_inpass.m $(NVN_MTL
 .PHONY: native-test-nvn_cut_inpass
 native-test-nvn_cut_inpass: $(BUILD)/tests/t_nvn_cut_inpass
 	$(BUILD)/tests/t_nvn_cut_inpass
+	$(BUILD)/tests/t_nvn_cut_inpass --default
+	$(BUILD)/tests/t_nvn_cut_inpass --explicit64
+	$(BUILD)/tests/t_nvn_cut_inpass --off
 TEST_TARGETS += native-test-nvn_cut_inpass
 endif

@@ -252,6 +252,13 @@
 "vpad.menu.volume" = "Sound";
 "vpad.volume.mute" = "Mute";
 "vpad.menu.rumble.note" = "Shared by the phone motor and controllers; picking a level plays a sample";
+"vpad.padMotor.title" = "Did the controller vibrate?";
+"vpad.padMotor.message" = "S2Arm just sent a short rumble to your controller. Some controllers have no motor; the phone can vibrate instead.";
+"vpad.padMotor.yes" = "Yes, it did";
+"vpad.padMotor.no" = "No, use the phone";
+"vpad.padMotor.again" = "Try again";
+"vpad.padMotor.back" = "Use controller rumble";
+"vpad.padMotor.back.note" = "The phone is vibrating for this controller";
 "vpad.menu.saves" = "Manage saves";
 "vpad.menu.stickFixed.note" = "Off = the stick centers where your finger lands";
 "vpad.menu.stickTuning" = "Fine-tune sticks…";
@@ -718,6 +725,10 @@
 "kbd.mouse.recenter" = "Recenter when the mouse stops";
 "kbd.mouse.use" = "Use Mouse / Trackpad";
 "kbd.mouse.offNote" = "Off: clicking the trackpad works like touching the screen and brings up the on-screen buttons and the gear menu. Mouse buttons and movement are not sent to the game.";
+"kbd.advanced" = "Advanced";
+"kbd.raw" = "Pass Keyboard Directly to Game";
+"kbd.raw.note" = "Turn on only for games that must be played with a keyboard, such as typing or programming games.";
+"kbd.raw.onNote" = "On: keys are passed to the game as they are. The keyboard settings under Controller buttons and Sticks above are not used. The mouse works as usual.";
 "kbd.mouseButton.0" = "Left button";
 "kbd.mouseButton.1" = "Right button";
 "kbd.mouseButton.2" = "Middle button";

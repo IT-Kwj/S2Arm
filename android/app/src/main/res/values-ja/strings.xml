@@ -265,6 +265,13 @@
     <string name="touch_appearance_smaller">小さく</string>
     <string name="touch_appearance_larger">大きく</string>
     <string name="touch_appearance_opacity_value">%1$d%%</string>
+    <string name="touch_key_title">%1$s ボタン</string>
+    <string name="touch_key_size">サイズ</string>
+    <string name="touch_key_opacity">不透明度</string>
+    <string name="touch_key_hide">このボタンを非表示</string>
+    <string name="touch_key_reset">このボタンをリセット</string>
+    <string name="touch_key_hint">ドラッグで移動。ボタンをタップするとサイズ/不透明度を調整できます（このゲームのみ）</string>
+    <string name="touch_key_value">%1$s %2$d%%</string>
     <string name="cpatch_title">コミュニティパッチ</string>
     <string name="cpatch_notice">全画面と高フレームレートは負荷と消費電力を増やし、より良い体験と引き換えになります。低スペック端末では必要に応じて調整してください。</string>
     <string name="cpatch_footer">変更は次回ゲーム起動時に反映されます。</string>

@@ -69,7 +69,10 @@ static void fact_probe_dist(unsigned *maxv, unsigned *p99) {
 }
 /* 读数（「程序累计」行）：结果带探查记录的程序里，走上探查键的 / 点名事实没被探查覆盖退回的。 */
 static _Atomic unsigned long long g_n_probe_ok, g_n_probe_uncovered;
-static const char *fact_stage_name(unsigned st) { return st == 0 ? "vs" : st == 1 ? "fs" : st == 2 ? "gs" : NULL; }
+/* 计算阶段只走探查键（掩码数组没有它的位）。编号同阶段键的下标。 */
+enum { FACT_ST_CS = 5 };
+static const char *fact_stage_name(unsigned st) { return st == 0 ? "vs" : st == 1 ? "fs" : st == 2 ? "gs" : st == FACT_ST_CS ? "cs" : NULL; }
+static int fact_stage_of(const char *s) { return !strcmp(s, "vs") ? 0 : !strcmp(s, "fs") ? 1 : !strcmp(s, "gs") ? 2 : !strcmp(s, "cs") ? FACT_ST_CS : -1; }
 
 static unsigned fact_cache_stages(const struct s2a_input_identity *id) {
     return id->stage_mask == 1 ? 1 : id->stage_mask == 3 ? 2 : id->stage_mask == 7 ? 3 : 0;
@@ -167,7 +170,7 @@ static int fact_cache_mask(const uint8_t *bytes, size_t len, const struct rp_pro
      * 真机分离表程序全是 v2，原先在这里整份拒收，探查记录一条都数不到）。 */
     const int contract_v2 = !strcmp(text, "s2a-direct-program-content-v2");
     /* 位置掩码这条路（没有探查记录的结果）的额外条件记在 pos_ok，探查键不看它：探查集合本身就是全部依赖。 */
-    int pos_ok = 1;
+    int pos_ok = !pg->is_compute;
     /* Reflected resource use is included even if a future translator elides a
      * redundant query. Indirect/array resources need a separate contract. */
     for (unsigned st = 0; st < 3; st++) for (unsigned i = 0; i < pg->nent[st]; i++) {
@@ -190,8 +193,8 @@ static int fact_cache_mask(const uint8_t *bytes, size_t len, const struct rp_pro
         if (!strcmp(text, "GetCode")) code_reads++;
         if (!strcmp(text, "QueryConstantBufferUse")) {
             if (s2a_jv_obj_find(item, "arguments", &v) || s2a_jv_str(v, text, sizeof text)) return 0;
-            int st = !strcmp(text, "stage=vs") ? 0 : !strcmp(text, "stage=fs") ? 1 : !strcmp(text, "stage=gs") ? 2 : -1;
-            if (st < 0) return 0;
+            int st = strncmp(text, "stage=", 6) ? -1 : fact_stage_of(text + 6);
+            if (st < 0 || (st == FACT_ST_CS) != !!pg->is_compute) return 0;
             mask[3] |= 1u << st;
         }
         /* The compile named a handle outside the combined table (found or unbound). High-slot facts are in no key, so such a
@@ -203,23 +206,29 @@ static int fact_cache_mask(const uint8_t *bytes, size_t len, const struct rp_pro
             char stage[3]; long long handle; int cb, consumed = 0;
             if (sscanf(text + 14, "%2[^:]:%lld:%d%n", stage, &handle, &cb, &consumed) != 3 || text[14 + consumed] ||
                 handle < 0 || handle > 0xffffffffLL || cb < -1) return 0;
-            int st = !strcmp(stage, "vs") ? 0 : !strcmp(stage, "fs") ? 1 : !strcmp(stage, "gs") ? 2 : -1;
-            if (st < 0) return 0;
+            int st = fact_stage_of(stage);
+            if (st < 0 || (st == FACT_ST_CS) != !!pg->is_compute) return 0;
             if (npb < g_fact_probe_hard && fact_grow((void **)&t_fp_pb, &t_fp_pb_cap, npb + 1, sizeof *t_fp_pb)) t_fp_pb[npb++] = (struct fact_probe){(uint32_t)handle, (int32_t)cb, (uint8_t)st};
             else pb_over = 1;
         } else if (!strncmp(text, "texture-fact:", 13)) {
             char stage[3]; long long handle; int cb, consumed = 0;
             if (sscanf(text + 13, "%2[^:]:%lld:%d%n", stage, &handle, &cb, &consumed) != 3 || text[13 + consumed] ||
                 handle < 0 || handle > 0xffffffffLL) return 0;
-            int st = !strcmp(stage, "vs") ? 0 : !strcmp(stage, "fs") ? 1 : !strcmp(stage, "gs") ? 2 : -1;
-            if (st < 0) return 0;
-            if (ntf < g_fact_probe_hard && fact_grow((void **)&t_fp_tf, &t_fp_tf_cap, ntf + 1, sizeof *t_fp_tf)) t_fp_tf[ntf++] = (struct fact_probe){(uint32_t)handle, (int32_t)cb, (uint8_t)st};
+            int st = fact_stage_of(stage);
+            if (st < 0 || (st == FACT_ST_CS) != !!pg->is_compute) return 0;
+            /* 同一条事实被读几次就记几条（真机一支计算程序 5286 条、只有 5 个位置）：只留不同的位置，重复的不占硬顶。 */
+            unsigned dup = 0;
+            while (dup < ntf && !(t_fp_tf[dup].st == st && t_fp_tf[dup].handle == (uint32_t)handle && t_fp_tf[dup].cb == cb)) dup++;
+            if (dup < ntf) { }
+            else if (ntf < g_fact_probe_hard && fact_grow((void **)&t_fp_tf, &t_fp_tf_cap, ntf + 1, sizeof *t_fp_tf)) t_fp_tf[ntf++] = (struct fact_probe){(uint32_t)handle, (int32_t)cb, (uint8_t)st};
             else pb_over = 1;
-            if ((cb != -1 && cb != 2) || handle < 8 || handle > 70 || (handle & 1)) pos_ok = 0;
+            if (st == FACT_ST_CS || (cb != -1 && cb != 2) || handle < 8 || handle > 70 || (handle & 1)) pos_ok = 0;
             else mask[st] |= 1u << ((handle - 8) / 2);
         } else if (fact_wide() && !strcmp(text, "request:requiresLinkedVaryingInterface")) {
             /* QueryHostRequiresLinkedVaryingInterface: the request flag is part of the identity (version byte 5), hence of the
              * base key and every masked key, so a hit carries the same value. Other request:* sources need their own contract. */
+        } else if (pg->is_compute && !strcmp(text, "computeState")) {
+            /* 局部尺寸 / 共享内存 / 局部内存都从控制段解出，控制段随源内容摘要在基键里。 */
         } else if (strncmp(text, "code:sha256:", 12) && strncmp(text, "c1:sha256:", 10) &&
                    strncmp(text, "profile:", 8) && strncmp(text, "direct-v1:", 10) &&
                    strcmp(text, "graphicsState") && strcmp(text, "transformFeedbackEnabled") &&

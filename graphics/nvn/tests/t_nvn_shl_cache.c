@@ -113,12 +113,16 @@ static void call_cache_snapshot(uint64_t dev) {
     s2a_hle_test_shl_record(dev, before, 1);
     CHECK(hle_snap_save(f) == 0);
     s2a_hle_test_shl_record(dev, after, 1);
+    // #1783：快照之后才登记的新段不能在同进程恢复时冒充控制描述原来指向的命令表。
+    s2a_hle_test_shl_record(dev + 0x1000, 0x66660, 1);
+    call_expect(0x66660, dev + 0x1000, 0, 0x66660);
     call_expect(before, dev, 2, after);
     rewind(f);
     CHECK(hle_snap_restore(f) == 0);
     CHECK(fclose(f) == 0);
     CHECK(hle_snap_ft_restore(NULL) == 0);   // 夹具没有 CPU 后填纹理。
     CHECK(s2a_hle_test_shl_matches(dev) == 0);
+    call_expect(0x66660, dev + 0x1000, -1, 0x66660);
     const uint64_t slow = s2a_hle_test_shl_slow();
     call_expect(before, dev, 0, before);
     call_expect(before, dev, 0, before);

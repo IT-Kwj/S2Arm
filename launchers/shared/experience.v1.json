@@ -700,6 +700,10 @@
        "title": {"zh-Hans": "程序件异常偏大", "en": "Program files unusually large"},
        "detail": {"zh-Hans": "这款的程序件里混进了大文件（正常不到 50 MB），出包照常完成。", "en": "A large file ended up in this game's program files (normally under 50 MB). Packaging still finished."},
        "next_action": {"from": "pack/jobs/errors.py"}},
+      {"code": "foreign_files", "severity": "warn", "retryable": false, "recoverable": true,
+       "title": {"zh-Hans": "包里跳过了多余文件", "en": "Extra files left out"},
+       "detail": {"zh-Hans": "游戏文件夹里有不属于游戏的文件，没有放进包里；你的原文件没有改动。", "en": "The game folder contains files that do not belong to the game. They were left out of the package; your original files were not changed."},
+       "next_action": {"from": "pack/jobs/errors.py"}},
       {"code": "aoc_missing", "severity": "warn", "retryable": false, "recoverable": true,
        "title": {"zh-Hans": "包里缺追加内容", "en": "Add-on content missing"},
        "detail": {"zh-Hans": "有追加内容没解出，本体照常出好，包里不含这部分。", "en": "Some add-on content could not be extracted; the base game was still packaged, without that content."},
@@ -925,7 +929,8 @@
   "update_reasons": {
     "note": "「建议更新」原因 → 文案键的唯一来源（11-19 结构 9：Mac / Windows 原先各写一份，Windows 缺 libGen、两端都缺 shaderMiss）。后端原因见 pack/jobs/host_update.py；pack/jobs/tests/test_shared_tables.py 核后端会发的原因都在这里。可确认停装码的续跑参数写在 errors 各码的 accept 字段（同一处）",
     "rewriter": "update.hint.reason.rewriter", "tables": "update.hint.reason.tables", "hostAbi": "update.hint.reason.hostAbi", "shader": "update.hint.reason.shader",
-    "libGen": "update.hint.reason.shader", "shaderMiss": "update.hint.reason.shader", "shaderGap": "update.hint.reason.shader", "xlateFix": "update.hint.reason.shader"
+    "libGen": "update.hint.reason.shader", "shaderMiss": "update.hint.reason.shader", "shaderGap": "update.hint.reason.shader", "xlateFix": "update.hint.reason.shader",
+    "basePipelines": "update.hint.reason.shader"
   },
   "launcher": {
     "note": "启动器客户端界面文案（Windows Avalonia 客户端 #1629 起；Mac 新前端可复用）。键 = 客户端界面元素 id，zh-Hans / en 两份必填，客户端按界面语言取，缺键显示 [键名]、不在客户端存副本。环境检查项本身的名称 / 说明 / 下一步与官方页由后端给（pack/jobs/winenv.py checks[].name / message / action / url）；错误码的标题 / 说明用本文件 errors 段。加键：同一提交加 zh-Hans + en，revision +1（README「口径号」规则）。",

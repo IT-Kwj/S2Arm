@@ -163,6 +163,29 @@ static int wide_sample_x(int x,int base_l,int base_p) {
     int64_t phase=(int64_t)(2*x+1)*base_l%(2*base_p);
     return (int)((input*p*(2*base_l)+phase*l)/(l*(2*base_l)));
 }
+// Inspect both public entry points before replay. An offscreen viewport keeps its
+// size, and only an exact canvas width changes in the three highest slots.
+static void recorded_viewports(int wide) {
+    const float input[]={1,-2,1920,1080,3.5f,7,1920.5f,10,-5,6,32,18};
+    const float single[]={0,0,32,18,0,0};
+    const float expected[][6]={{1,-2,wide?2346.0f:1920.0f,1080,0,0},{3.5f,7,1920.5f,10,0,0},{-5,6,32,18,0,0}};
+    begin();
+    API(nvnCommandBufferSetViewport)(&commands,0,0,32,18);
+    API(nvnCommandBufferSetViewports)(&commands,13,3,input);
+    NVNcommandHandle h=API(nvnCommandBufferEndRecording)(&commands); REQUIRE(h);
+    uint64_t control=h,target=h; if(h&1) REQUIRE(nvn_cmd_call_resolve_rec(&control,16,&target)>=0);   // an NVN1 handle names its control descriptor, not the first record
+    const op_hdr *op=(const op_hdr *)(uintptr_t)target;
+    const size_t prefix=sizeof *op+offsetof(p_viewports,v);
+    REQUIRE(op->op==OP_VIEWPORTS&&op->size==prefix+sizeof single);
+    const p_viewports *v=(const p_viewports *)(op+1);
+    REQUIRE(v->first==0&&v->n==1&&!memcmp(v->v[0],single,sizeof single));
+    op=(const op_hdr *)((const uint8_t *)op+op->size);
+    REQUIRE(op->op==OP_VIEWPORTS&&op->size==prefix+sizeof expected);
+    v=(const p_viewports *)(op+1);
+    REQUIRE(v->first==13&&v->n==3&&!memcmp(v->v,expected,sizeof expected));
+    op=(const op_hdr *)((const uint8_t *)op+op->size);
+    REQUIRE(op->op==OP_END);
+}
 static void wide_gpu(int base_l) {
     int base_p=base_l==128?156:161,l=base_l>>2,p=base_p>>2;
     image source,target_image; make_image(&source,base_l,72,NVN_FORMAT_RGBA32F); make_image(&target_image,base_l,72,NVN_FORMAT_RGBA32F);
@@ -277,6 +300,7 @@ int main(int argc,char **argv) { @autoreleasepool {
     NSData *json=[NSData dataWithContentsOfFile:[@(argv[1]) stringByAppendingPathComponent:@"manifest.json"]]; REQUIRE(json);
     NSDictionary *manifest=[NSJSONSerialization JSONObjectWithData:json options:0 error:nil]; REQUIRE([manifest[@"chain"] isEqual:@DMSH_CHAIN]);
     assets=manifest[@"assets"]; REQUIRE(assets); setup(); shmap_load();
+    recorded_viewports(wide);
     if(wide) { wide_gpu(wide); return 0; }
     image source_a,source_b,out_a,out_b; make_image(&source_a,13,9,NVN_FORMAT_RGBA8); make_image(&source_b,21,13,NVN_FORMAT_RGBA8);
     make_image(&out_a,13,9,NVN_FORMAT_RGBA32F); make_image(&out_b,17,11,NVN_FORMAT_RGBA32F);
@@ -305,6 +329,12 @@ int main(int argc,char **argv) { @autoreleasepool {
       pixels(&out_a,0,10,6,0,0);
       begin(); states(); target(&out_a); API(nvnCommandBufferBindColorState)(&commands,&gt); API(nvnCommandBufferSetAlphaRef)(&commands,0.5f); draw_record(render,a); submit();
       pixels(&out_a,0,6,4,0,0); }
+    // 缺口族 34 的旧产物：片元库里没有 S2A_AT 常量（0.8.3 及以前翻的）。同一支源码去掉这两个常量重编成库、走正式装载（has_atms 由库里有没有 S2A_AT 判）：
+    //   开 GREATER 必须响一次红行 134（日志里数它 = 数旧产物真碰到 Alpha 测试的局），ALWAYS（没开）不响
+    { NvShader *old=load(@"size_lod0_old_ps"); REQUIRE(old&&!old->has_atms); const uint32_t cf[8]={MTLPixelFormatRGBA32Float}; pso_key k; const int before=g_red_once[134];
+      state_reset(); pso_key_fill(&k,vs,old,cf,0,0,1,0); REQUIRE(g_red_once[134]==before&&k.at==0);
+      S.color.alpha_func=NVN_ALPHA_FUNC_GREATER; pso_key_fill(&k,vs,old,cf,0,0,1,0); REQUIRE(g_red_once[134]==before+1&&k.at==0);
+      pso_key_fill(&k,vs,fs,cf,0,0,1,0); REQUIRE(g_red_once[134]==before+1&&k.at==NVN_ALPHA_FUNC_GREATER); state_reset(); }
     // 缺口族 37（多重采样关，白盒）：关多重采样、4 样本目标 → 管线键 msoff = 1；NVN 缺省（开）→ 0；带 S2A_MSOFF 的特化函数建得出
     { const uint32_t cf[8]={MTLPixelFormatRGBA32Float}; pso_key k; state_reset(); S.ms.enable=0; pso_key_fill(&k,vs,fs,cf,0,0,4,0); REQUIRE(fs->has_atms&&k.msoff==1&&k.at==0);   // 上一组的 GREATER 还在 S 里：先复位
       state_reset(); pso_key_fill(&k,vs,fs,cf,0,0,4,0); REQUIRE(k.msoff==0); REQUIRE(fs_atms_fn(fs,0,0,1,0,0)&&fs_atms_fn(fs,0,5,1,0,0)); }

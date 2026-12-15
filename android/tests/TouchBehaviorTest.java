@@ -67,6 +67,7 @@ public final class TouchBehaviorTest {
         hudRules();
         pageState();
         optimisticAutoPage();
+        radialWheel(reference);
         rejections();
         System.out.println(failures == 0 ? "TouchBehavior: " + checks + " checks, ok" : "TouchBehavior: " + failures + " of " + checks + " failed");
         System.exit(failures == 0 ? 0 : 1);
@@ -93,8 +94,10 @@ public final class TouchBehaviorTest {
         check(b.hud.set(2560.0 / 1600) == 0 && b.hud.set(2400.0 / 1080) == 1, "16:10 view -> first set, 20:9 view -> second");
         check(b.hud.icons.size() == 7 && b.hud.icons.get("R").region == 6, "seven key icons, R on the potion tile");
         check(b.stick("right", "combat").pulseMs == 140 && b.stick("right", "combat").tapPulse, "right stick dodges");
-        check(b.stick("left", "combat").fullTilt && !b.stick("left", "menu").fullTilt && b.stick("left", "menu").floating,
-                "left stick runs on combat, walks on menu, floats on both");
+        check(b.stick("left", "combat").fullTilt && b.stick("left", "combat").floating
+                && !b.stick("left", "menu").fullTilt && !b.stick("left", "menu").floating
+                && b.stick("left", "menu").radialSectors == 14 && b.stick("left", "menu").radialStartDeg == 180.0,
+                "left stick floats+runs on combat, fixed 14-sector radial wheel on menu");
         check(b.page("menu").name("zh-Hans-CN").equals("菜单") && b.page("menu").name("zh-Hant-TW").equals("選單")
                 && b.page("menu").name("de-DE").equals("Menu"), "page names by language tag");
         byte[] raw = Files.readAllBytes(assets.resolve("touch-layouts/01001B300B9BE000.json"));
@@ -448,5 +451,67 @@ public final class TouchBehaviorTest {
                 + "\"leaveGuardMs\":200}}", "leaveGuardMs without leaveKeys");
         rejects("{" + minHud + "\"autoPage\":{\"page\":\"a\",\"otherwise\":\"b\",\"when\":{\"region\":\"x\",\"metric\":\"lumaMean\",\"min\":1},"
                 + "\"leaveKeys\":[\"PLUS\"],\"leaveGuardMs\":2500}}", "leaveGuardMs above 2000 ms");
+    }
+
+    private static void radialWheel(String reference) {
+        rejects("{\"sticks\":{\"left\":{\"floating\":true,\"radialSectors\":14}}}", "radialSectors with floating");
+        rejects("{\"sticks\":{\"left\":{\"pulseMs\":140,\"radialSectors\":6}}}", "radialSectors with pulseMs");
+        rejects("{\"sticks\":{\"left\":{\"radialSectors\":1}}}", "radialSectors below 2");
+        rejects("{\"sticks\":{\"left\":{\"radialSectors\":29}}}", "radialSectors above 28");
+        rejects("{\"sticks\":{\"left\":{\"radialStartDeg\":90}}}", "radialStartDeg without radialSectors");
+
+        long[] now = {1_000_000_000L};
+        TouchPad p = pad(reference, "{\"sticks\":{\"left\":{\"radialSectors\":18,\"radialStartDeg\":180}}}");
+        p.setClock(() -> now[0]);
+        TouchPad.Control left = stick(p, 0);
+        check(left.radialCount() == 18, "18-sector radial wheel initialized");
+        float cx = left.x, cy = left.y, r = left.radius;
+
+        // Center deadzone stays neutral
+        p.down(1, cx + r * 0.05f, cy);
+        check(p.leftX() == 0 && p.leftY() == 0 && !p.consumeRadialHapticTick(), "radial center deadzone neutral");
+        p.up(1);
+
+        // Direct tap at 9 o'clock (180 deg) -> exact (-32767, 0) + haptic tick
+        p.down(1, cx - r * 0.7f, cy);
+        check(p.leftX() == -32767 && Math.abs(p.leftY()) <= 1, "direct tap 180 deg snaps exact unit vector");
+        check(p.consumeRadialHapticTick(), "initial tap fires radial haptic tick");
+
+        // Move slightly past midpoint (10.5 deg -> inside 3 deg hysteresis): stays locked to 180 deg
+        double slight = Math.toRadians(180.0 - 10.5);
+        p.move(1, cx + (float) Math.cos(slight) * r * 0.7f, cy - (float) Math.sin(slight) * r * 0.7f);
+        check(p.leftX() == -32767 && !p.consumeRadialHapticTick(), "18-sector hysteresis prevents boundary chatter");
+
+        // Move clearly into neighbor sector (160 deg): snaps cleanly + fires haptic tick
+        double nextAng = Math.toRadians(160.0);
+        p.move(1, cx + (float) Math.cos(nextAng) * r * 0.7f, cy - (float) Math.sin(nextAng) * r * 0.7f);
+        check(Math.abs(p.leftX() - Math.round(Math.cos(nextAng) * 32767)) <= 1
+                && Math.abs(p.leftY() - Math.round(Math.sin(nextAng) * 32767)) <= 1,
+                "crossing hysteresis snaps cleanly to 160 deg sector");
+        check(p.consumeRadialHapticTick(), "sector transition fires haptic tick");
+
+        // Quick-tap release (<120ms) holds exact sector for 70ms then releases
+        now[0] += 40_000_000L;
+        p.up(1);
+        check(p.leftX() != 0 || p.leftY() != 0, "quick tap latches sector for 70ms");
+        now[0] += 80_000_000L;
+        p.tick();
+        check(p.leftX() == 0 && p.leftY() == 0, "quick tap releases cleanly after 70ms");
+
+        // Dynamic angles + multi-touch re-engagement across focus toggle while left thumb stays held
+        float[] paragon4 = {
+            (float) Math.toRadians(-135), (float) Math.toRadians(-45),
+            (float) Math.toRadians(45), (float) Math.toRadians(135)
+        };
+        p.setRadialWheelAngles("left", paragon4, 2);
+        check(left.radialCount() == 4 && left.radialActiveSector() == 2, "dynamic 4-sector ring syncs selected slot");
+        p.down(2, cx + r * 0.6f, cy - r * 0.6f); // NE (+45 deg = slot 2)
+        p.consumeRadialHapticTick();
+        p.clearRadialWheelAngles("left");
+        p.setRadialWheelAngles("left", paragon4, 2);
+        p.move(2, cx - r * 0.6f, cy - r * 0.6f); // NW (+135 deg = slot 3)
+        check(p.leftX() < -20000 && p.leftY() > 20000, "multi-touch re-engages fixed wheel center accurately");
+        check(p.consumeRadialHapticTick(), "multi-touch re-engaged drag resumes haptic ticks");
+        p.up(2);
     }
 }

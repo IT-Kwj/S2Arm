@@ -272,6 +272,7 @@ def main():
                   f'进程却还在忙（CPU {c:.1f} 秒、编译子进程 {", ".join(comp) or "无"}），判卡死、停掉', file=sys.stderr, flush=True)
         else: continue
         d = next((w for w in watch if os.path.isdir(w)), None)
+        print('  停的时候还在的进程：' + '、'.join(f'{n or "?"}（{x}，CPU {s:.1f} 秒）' for x, (s, n) in sorted(t.items())), file=sys.stderr, flush=True)   # Windows 没有调用栈可抓，至少知道卡在哪个工具
         got = d and stacks(t, os.path.join(d, f'nostall_stacks.{p.pid}.log'))
         if got: print(f'  停之前各进程的调用栈（{len(t)} 个进程）：{got}', file=sys.stderr, flush=True)
         fwd(signal.SIGTERM, None)

@@ -118,7 +118,7 @@ static partial class P {
     // 任何没被专门接住的异常翻译成「能照做的红字 + 分类码」。分类码是给普查 / 日志聚合看的，不参与成功判定。
     //   异常链里每一个（含并行读包 AggregateException 的全部 inner）各分一次类，按 Prio 取最具体的那个（#772 F-nxunpack-leaf-first：
     //   原先只顺着第一条 inner 走到底，缺密钥 / 容器坏排在第二条时记成 internal，普查和「内部错误」混在一起）
-    static readonly string[] Prio = { "disk_full", "access_denied", "ticket_missing", "keys_missing", "keys_wrong", "hash_mismatch", "container_invalid", "out_of_range", "source_missing", "source_in_use", "io", "oom", "hresult", "source", "usage", "internal" };
+    static readonly string[] Prio = { "disk_full", "access_denied", "ticket_missing", "keys_missing", "keys_wrong", "header_unreadable", "hash_mismatch", "container_invalid", "out_of_range", "source_missing", "source_in_use", "io", "oom", "hresult", "source", "usage", "internal" };
     static (string Code, string Message) Explain(Exception e) {
         (string Code, string Message) best = ExplainOne(e); int bi = Array.IndexOf(Prio, best.Code);
         foreach (Exception x in Chain(e)) { var r = ExplainOne(x); int i = Array.IndexOf(Prio, r.Code); if (i < bi) { best = r; bi = i; } }
@@ -168,6 +168,12 @@ static partial class P {
                 return ("hash_mismatch", $"源文件数据哈希校验不过（{first}）：文件被改过（如合进改版资源的整合版）或损坏，换一份原版完整的文件");
             case HorizonResultException h:
                 return ("hresult", $"读内容失败（{first}）：分区表 / 内容头对不上（文件被截断或被改过），或这类内容本工具还不支持");
+            // NCA 头解不开（LibHac：「The file is not an NCA file or the header key is incorrect」，#3191）：原先并进 container_invalid 只叫玩家换文件，实际是 prod.keys 不对。
+            //   头都用同一把 header_key：同一份文件里别的内容头能解开 → 密钥是对的、是这份坏了；一个都解不开 → 两种都可能，多半是密钥
+            case InvalidDataException d when d.Message.Contains("Unable to decrypt NCA header") && HeaderOpens() is string id:
+                return ("content_damaged", $"有内容的文件头解不开，但同一份文件里别的内容（{id[..Math.Min(8, id.Length)]}）能正常解开：密钥是对的，是文件本身损坏或不完整。请换一份原版完整的文件（XCI / NSP）再导入（{first}）");
+            case InvalidDataException d when d.Message.Contains("Unable to decrypt NCA header"):
+                return ("header_unreadable", $"文件头解不开：多半是 prod.keys 不对或不完整，也可能是文件坏了。请先重新导出完整的 prod.keys 再导入；还不行就换一份原版完整的文件（{first}）");
             case InvalidDataException d:
                 return ("container_invalid", $"容器格式不对（{first}）：不是 xci / nsp，或包里的 .ncz 头损坏，换一份原始包");
             case ArgumentOutOfRangeException or IndexOutOfRangeException:
@@ -252,6 +258,12 @@ static partial class P {
             } catch (Exception) { }
         }
         return seen.Count == 0 ? "" : "标题密钥：" + string.Join("；", seen.Select(kv => $"rights id {kv.Key} {kv.Value}")) + "。";
+    }
+    // 这次给的文件里头能解开的第一份内容（header_key 对的证据）；一份都没有 → null
+    static string HeaderOpens() {
+        if (Ks == null) return null;
+        foreach (var (id, open) in Where.ToList()) try { _ = new Nca(Ks, open()).Header.ContentType; return id; } catch (Exception) { }
+        return null;
     }
     internal static string SiblingDecrypts() {
         if (Ks == null) return null;

@@ -76,6 +76,11 @@
 入	graphics/tools/direct/dsh/Py.cs	同上
 入	graphics/tools/direct/dsh/Tables.cs	同上
 入	graphics/tools/direct/dsh/Vin.cs	同上
+入	graphics/tools/direct/dsh/MeshStage.cs	S2A.Dsh 源码：任务 / 网格着色器改写成 Metal 对象 / 网格函数
+入	graphics/tools/direct/dsh/Outline.cs	S2A.Dsh 源码：大函数拆出
+入	graphics/tools/direct/dsh/Taint.cs	S2A.Dsh 源码：反射 tex_color_only
+入	graphics/tools/direct/dsh/Tensor.cs	S2A.Dsh 源码：半精度矩阵乘的改写
+外	graphics/tools/direct/dsh/DshVk.cs	Vulkan 导出，Metal 出库路径不引用；安卓目标由 VkFp 进键（见 dsh_vklib.py 那行）
 入	graphics/tools/direct/dsh/pull/Pull.cs	拉取式顶点输入变体 _bp 的生成（DshPull）：独立程序集，出库层 Build.cs PullBuild 从 _b.metal 现生成；主翻译器编译上引用不了它、不进翻译器指纹 Xfp，只经本阶段键失效
 入	graphics/tools/direct/dsh/pull/S2A.Dsh.Pull.csproj	同上的工程文件
 入	graphics/tools/direct/dsh/Nvn2.cs	S2A.Dsh 源码：Switch 2 控制段（同上，*.cs 全编）
@@ -88,6 +93,10 @@
 入	graphics/tools/direct/dsh/batch/PkgRead.cs	读着色器包 / shader_map.tsv（Build 与出包 Vulkan 库工具 vklib 共用一份，#1419 审 2）
 入	graphics/tools/direct/dsh/batch/Store.cs	内容寻址缓存仓与出库工具原生库的功能身份（11-24 从 Build.cs 挪出，苹果出库与出包 Vulkan 库共用）
 入	graphics/tools/direct/dsh/batch/Unity.cs	编批库源码、切批与共享入口改写（原 dmsh_build.py unity_flush / dmsh_ushare.py）
+入	graphics/tools/direct/dsh/batch/MetalBackend.cs	一份 MSL 怎么编成库字节（编译后端）
+外	graphics/tools/direct/dsh/batch/Admit.cs	内存准入：只管几个键同时做，不改每个键的产物
+外	graphics/tools/direct/dsh/batch/Stall.cs	编译子进程卡死判定：只决定停不停，不改产物
+外	graphics/tools/direct/dsh/batch/DshActivity.cs	进度文件里的活动行
 入	graphics/tools/direct/dsh/batch/dsh_batch.csproj	同上的工程文件
 入	graphics/tools/direct/compiler/Sha256.cs	S2A.Dsh.csproj 编进来的源码
 入	translator/dmsh_xlate/Program.cs	S2A.Dsh.csproj 原样编进来的翻译器（写成 $(Nx)… 静态扫描扫不出）：11-01 起出包直接从源码编，不再只经 dmsh_xlate_bin
