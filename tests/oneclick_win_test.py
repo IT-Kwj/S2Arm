@@ -1391,7 +1391,17 @@ class AndroidDirect(unittest.TestCase):
         run = oneclick_win.Run(self.t / 'o', None)
         ios, android = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(ios):
-            self.assertIsNone(self.saved['direct'](run, self.cur, 'ios', 1, 'X'))     # 苹果目标没 Metal：不出库
+            got = self.saved['direct'](run, self.cur, 'ios', 1, 'X')   # 苹果目标没 Metal：不编库，出运行时现编空库（#3235 D-BE46：原先返回 None，资源包要件检查整单判红）
+        self.assertEqual(got, run.out / 'direct')
+        b = [p for p in got.iterdir() if p.name.startswith('b-')]
+        self.assertEqual(len(b), 1)
+        idx = (b[0] / 'lib.idx').read_bytes()
+        self.assertEqual((len(idx), idx[:6]), (48, b'S2ALIB'))                       # 48 字节头：魔数 8 + 4×u32 + 链号 12 + 保留 12
+        self.assertIn('game\tX\n', (b[0] / 'inputs.tsv').read_text(encoding='utf-8'))
+        self.assertEqual([(got / n).read_text(encoding='utf-8') for n in ('keys.tsv', 'shader_map.tsv')], ['', ''])
+        self.assertIn('没找到 Metal 开发工具', (got / 'runtime_only.txt').read_text(encoding='utf-8'))
+        sys.path.insert(0, str(R / 'pack')); import ipa_tail
+        self.assertTrue(ipa_tail.runtime_only_lib(str(got)))                         # 资源包要件检查认它（不再「资源包没带直连库」整单失败）
         with contextlib.redirect_stdout(android):
             with self.assertRaises(Stop): self.saved['direct'](run, self.cur, 'android', 1, 'X')   # 安卓：过了 Metal 闸，走到取 dsx
         # 环境检查里 Metal 只提示、不挡（winenv IPA_ONLY）：出 iPhone 包那一步照样说清缺什么、后果、怎么补；安卓一句都不提
