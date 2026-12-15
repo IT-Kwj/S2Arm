@@ -163,9 +163,9 @@ diagnostic='Validation (Error|Warning)|VUID-|SYNC-HAZARD-'
 for mode in --gpl-sets-on --gpl-sets-off --no-gpl; do
     log="$out/run${mode}.log"
     extra_env=()
-    if [ "$mode" = "--no-gpl" ]; then extra_env=(env 'debug.s2a.nvk_pipe_gpl=0'); fi
+    if [ "$mode" = "--no-gpl" ]; then extra_env=('debug.s2a.nvk_pipe_gpl=0'); fi
     if [ "$mode" = "--gpl-sets-off" ]; then echo '【负对照开始】gpl-stage-sets --gpl-sets-off'; fi
-    timeout 120 "${extra_env[@]}" "$out/test" "$out/shaders" "$mode" > "$log" 2>&1 || { [ "$mode" = "--gpl-sets-off" ] && echo '【负对照结束】'; cat "$log"; exit 1; }
+    timeout 120 env "${extra_env[@]}" "$out/test" "$out/shaders" "$mode" > "$log" 2>&1 || { [ "$mode" = "--gpl-sets-off" ] && echo '【负对照结束】'; cat "$log"; exit 1; }
     if grep -qE "$diagnostic" "$log"; then
         [ "$mode" = "--gpl-sets-off" ] && echo '【负对照结束】'
         echo "【红】gpl-stage-sets $mode VVL/SyncVal error:" >&2
