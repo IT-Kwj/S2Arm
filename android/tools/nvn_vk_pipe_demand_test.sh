@@ -47,7 +47,12 @@ srcs=("$repo/android/tests/nvn_vk_pipe_demand_test.c" "$demand" "$repo/android/n
 # s2a_fu_rt_reset 是弱引用（nvn_first_use.c，本测不链）：ELF 认未定义弱符号，苹果 ld 要逐个放行
 weak=(); [ "$(uname -s)" = Darwin ] && read -r -a weak <<< "$(python3 "$repo/tools/weak_link_decl.py" flags pipedemand)"   # 清单从源码登记生成（nvn_vk_pipe_demand.c「弱链接[pipedemand]」）
 "$cc" -std=gnu11 -DS2A_NVN_PIPE_DEMAND_TEST=1 -O1 -g -pthread -Wall -Wextra -Werror "${incs[@]}" -o "$tmp/t" "${srcs[@]}" "${weak[@]}"
-"$tmp/t"
+if [ -n "${S2A_DEMAND_NEG:-}" ]; then   # 负对照按设计红：反证输出包进标记（门禁红步摘要靠它剔除），退出码照原样
+    echo '【负对照开始】'; rc=0; "$tmp/t" || rc=$?; echo '【负对照结束】'
+    [ "$rc" = 0 ] || exit "$rc"
+else
+    "$tmp/t"
+fi
 if [ -z "${S2A_DEMAND_NEG:-}" ]; then
     "$cc" -std=gnu11 -DS2A_NVN_PIPE_DEMAND_TEST=1 -O1 -g -pthread -fsanitize=address -fno-omit-frame-pointer "${incs[@]}" -o "$tmp/ta" "${srcs[@]}" "${weak[@]}"
     leak=1; [ "$(uname -s)" = Darwin ] && leak=0   # 苹果的 ASan 不支持泄漏检测（设 1 直接中止）
