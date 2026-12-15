@@ -31,7 +31,10 @@ typedef struct {
 #define nvn_gpu_pipe_desc mock_pipe_desc
 #define nvn_gpu_stage_desc mock_stage_desc
 
-static struct { VkDevice d; int gpl_stage_sets; } g = { .gpl_stage_sets = 1 };
+static struct { VkDevice d; int gpl_stage_sets; int dynrender; VkFormat gpl_fs_depth_fmt; VkFormat gpl_fs_ds_fmt; } g = {
+    .gpl_stage_sets = 1, .dynrender = 0,
+    .gpl_fs_depth_fmt = VK_FORMAT_D16_UNORM, .gpl_fs_ds_fmt = VK_FORMAT_D32_SFLOAT_S8_UINT
+};
 static VkPipelineCache g_plc;
 static uint32_t g_nvn_diag;
 
@@ -209,8 +212,8 @@ int main(void) {
     };
     VkPipelineLayoutCreateInfo pli = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
     VkPipeline linked1 = VK_NULL_HANDLE, linked2 = VK_NULL_HANDLE;
-    assert(gpl_link(&d, &gp, &pli, NULL, VK_NULL_HANDLE, NULL, VK_NULL_HANDLE, 0, &linked1) == VK_SUCCESS && linked1 != VK_NULL_HANDLE);
-    assert(gpl_link(&d, &gp, &pli, NULL, VK_NULL_HANDLE, NULL, VK_NULL_HANDLE, 0, &linked2) == VK_SUCCESS && linked2 != VK_NULL_HANDLE);
+    assert(gpl_link(&d, &gp, &pli, NULL, VK_NULL_HANDLE, NULL, VK_NULL_HANDLE, NULL, 0, &linked1) == VK_SUCCESS && linked1 != VK_NULL_HANDLE);
+    assert(gpl_link(&d, &gp, &pli, NULL, VK_NULL_HANDLE, NULL, VK_NULL_HANDLE, NULL, 0, &linked2) == VK_SUCCESS && linked2 != VK_NULL_HANDLE);
     assert(atomic_load(&gpl_link_calls) == 2);
     assert(atomic_load(&gpl_stats[GPL_OUT].lookup) == 2);
     assert(atomic_load(&gpl_stats[GPL_OUT].hit) == 1);
@@ -386,7 +389,7 @@ int main(void) {
         // 7a. nvk_diag < 5 -> zero shadow attribution recorded, zero attr log emitted
         g_nvn_diag = 4;
         VkPipeline p0 = VK_NULL_HANDLE;
-        assert(gpl_link(&d, &gp, &pli, NULL, VK_NULL_HANDLE, NULL, VK_NULL_HANDLE, 0, &p0) == VK_SUCCESS);
+        assert(gpl_link(&d, &gp, &pli, NULL, VK_NULL_HANDLE, NULL, VK_NULL_HANDLE, NULL, 0, &p0) == VK_SUCCESS);
         vkDestroyPipeline(g.d, p0, NULL);
         for (unsigned i = 0; i < 2; ++i)
             for (unsigned f = 0; f < GPL_ATTR_FACTORS; ++f)
@@ -432,25 +435,25 @@ int main(void) {
 
         dv.cfmt[0] = 1; rs_v.cullMode = VK_CULL_MODE_NONE; ds_v.depthTestEnable = VK_FALSE;
         pli_v.pSetLayouts = &dsl1; fs_pli_v.pSetLayouts = fs_canon_dsls;
-        assert(gpl_link(&dv, &gp_v, &pli_v, &pli_v, fake_lay, &fs_pli_v, fake_lay, 0, &pv[0]) == VK_SUCCESS);
+        assert(gpl_link(&dv, &gp_v, &pli_v, &pli_v, fake_lay, &fs_pli_v, fake_lay, NULL, 0, &pv[0]) == VK_SUCCESS);
         // Repeat v0 (cache hit) -> must not inflate uniq or pre_n/fs_n
-        assert(gpl_link(&dv, &gp_v, &pli_v, &pli_v, fake_lay, &fs_pli_v, fake_lay, 0, &pv[4]) == VK_SUCCESS);
+        assert(gpl_link(&dv, &gp_v, &pli_v, &pli_v, fake_lay, &fs_pli_v, fake_lay, NULL, 0, &pv[4]) == VK_SUCCESS);
 
         dv.cfmt[0] = 2; // v1: RP-only change
-        assert(gpl_link(&dv, &gp_v, &pli_v, &pli_v, fake_lay, &fs_pli_v, fake_lay, 0, &pv[1]) == VK_SUCCESS);
+        assert(gpl_link(&dv, &gp_v, &pli_v, &pli_v, fake_lay, &fs_pli_v, fake_lay, NULL, 0, &pv[1]) == VK_SUCCESS);
 
         dv.cfmt[0] = 1; rs_v.cullMode = VK_CULL_MODE_BACK_BIT; ds_v.depthTestEnable = VK_TRUE; // v2: RS-only change
-        assert(gpl_link(&dv, &gp_v, &pli_v, &pli_v, fake_lay, &fs_pli_v, fake_lay, 0, &pv[2]) == VK_SUCCESS);
+        assert(gpl_link(&dv, &gp_v, &pli_v, &pli_v, fake_lay, &fs_pli_v, fake_lay, NULL, 0, &pv[2]) == VK_SUCCESS);
 
         rs_v.cullMode = VK_CULL_MODE_NONE; ds_v.depthTestEnable = VK_FALSE;
         pli_v.pSetLayouts = &dsl2; fs_pli_v.pSetLayouts = fs_canon_dsls2; // v3: LAY-only change
-        assert(gpl_link(&dv, &gp_v, &pli_v, &pli_v, fake_lay, &fs_pli_v, fake_lay, 0, &pv[3]) == VK_SUCCESS);
+        assert(gpl_link(&dv, &gp_v, &pli_v, &pli_v, fake_lay, &fs_pli_v, fake_lay, NULL, 0, &pv[3]) == VK_SUCCESS);
 
         // v4: spec-only change + pre_dyn0 (fs_dsl[1]=NULL) + guard_slots=1
         pli_v.pSetLayouts = &dsl1; fs_pli_v.pSetLayouts = fs_nocanon_dsls;
         dv.st[NVN_GPU_SH_VS].spec = spec2;
         dv.st[NVN_GPU_SH_FS].spec = spec2;
-        assert(gpl_link(&dv, &gp_v, &pli_v, &pli_v, fake_lay, &fs_pli_v, fake_lay, 1u, &pv[5]) == VK_SUCCESS);
+        assert(gpl_link(&dv, &gp_v, &pli_v, &pli_v, fake_lay, &fs_pli_v, fake_lay, NULL, 1u, &pv[5]) == VK_SUCCESS);
 
         for (int i = 0; i < 6; ++i) vkDestroyPipeline(g.d, pv[i], NULL);
 
@@ -481,7 +484,7 @@ int main(void) {
         // 7c. !g.gpl_stage_sets -> pre_dyn0 must print "na" (avoid misleading 0% when stage-split manually disabled)
         g.gpl_stage_sets = 0;
         VkPipeline p_nost = VK_NULL_HANDLE;
-        assert(gpl_link(&dv, &gp_v, &pli_v, NULL, VK_NULL_HANDLE, NULL, VK_NULL_HANDLE, 0, &p_nost) == VK_SUCCESS);
+        assert(gpl_link(&dv, &gp_v, &pli_v, NULL, VK_NULL_HANDLE, NULL, VK_NULL_HANDLE, NULL, 0, &p_nost) == VK_SUCCESS);
         vkDestroyPipeline(g.d, p_nost, NULL);
         g_log_count = 0; g_attr_log_count = 0;
         gpl_close();
@@ -575,6 +578,38 @@ int main(void) {
         gpl_close();
         assert(atomic_load(&g_rss_reads) == 2); // +1 on close
         g_flag_budget_mb = -1;
+    }
+
+    // 9. GPL dynamic rendering: PRE/FS keys omit cfmt/dfmt/sfmt, keep samples; OUT keeps all formats.
+    {
+        nvn_gpu_pipe_desc d0 = d, d1 = d, d2 = d;
+        d0.cfmt[0] = 0x10; d0.dfmt = 0x20; d0.sfmt = 0x30; d0.samples = 1;
+        d1.cfmt[0] = 0x99; d1.dfmt = 0x88; d1.sfmt = 0x77; d1.samples = 1;
+        d2.cfmt[0] = 0x10; d2.dfmt = 0x20; d2.sfmt = 0x30; d2.samples = 4;
+        uint8_t k0[32], k1[32], k2[32];
+
+        g.dynrender = 0;
+        gpl_key(GPL_PRE, &d0, &gp, &pli, 0, k0);
+        gpl_key(GPL_PRE, &d1, &gp, &pli, 0, k1);
+        assert(memcmp(k0, k1, 32) != 0); // RenderPass mode: PRE depends on cfmt/dfmt/sfmt
+
+        g.dynrender = 1;
+        gpl_key(GPL_PRE, &d0, &gp, &pli, 0, k0);
+        gpl_key(GPL_PRE, &d1, &gp, &pli, 0, k1);
+        gpl_key(GPL_PRE, &d2, &gp, &pli, 0, k2);
+        assert(memcmp(k0, k1, 32) == 0); // dynrender: PRE invariant across cfmt/dfmt/sfmt
+        assert(memcmp(k0, k2, 32) != 0); // dynrender: PRE still differentiates samples (until EDS)
+
+        gpl_key(GPL_FS, &d0, &gp, &pli, 0, k0);
+        gpl_key(GPL_FS, &d1, &gp, &pli, 0, k1);
+        gpl_key(GPL_FS, &d2, &gp, &pli, 0, k2);
+        assert(memcmp(k0, k1, 32) == 0); // dynrender: FS invariant across cfmt/dfmt/sfmt
+        assert(memcmp(k0, k2, 32) != 0); // dynrender: FS still differentiates samples (until EDS)
+
+        gpl_key(GPL_OUT, &d0, &gp, &pli, 0, k0);
+        gpl_key(GPL_OUT, &d1, &gp, &pli, 0, k1);
+        assert(memcmp(k0, k1, 32) != 0); // dynrender: OUT MUST still differentiate formats
+        g.dynrender = 0;
     }
 
     printf("✓ vk_gpl_stats_test: PASS (VI/PRE/FS/OUT 4-part split/RSS-budget/lookup/hit/miss/reseen/uniq/evict/temp_fallback/stage-split-key/remap/attr/close-reset verified)\n");

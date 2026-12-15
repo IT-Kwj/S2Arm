@@ -122,10 +122,10 @@ static void clr_cmd_free(struct nvn_gpu_cmd_s *c, int raw_retire) {
         struct clr_pipe_temp *p = c->clear_pipes; c->clear_pipes = p->next;
         if (raw_retire) {
             dq_raw_destroy_pipeline(g.d, p->pipe, NULL);
-            dq_raw_destroy_render_pass(g.d, p->pass, NULL);
+            if (p->pass) dq_raw_destroy_render_pass(g.d, p->pass, NULL);
         } else {
             vkDestroyPipeline(g.d, p->pipe, NULL);
-            vkDestroyRenderPass(g.d, p->pass, NULL);
+            if (p->pass) vkDestroyRenderPass(g.d, p->pass, NULL);
         }
         free(p);
     }
@@ -133,7 +133,7 @@ static void clr_cmd_free(struct nvn_gpu_cmd_s *c, int raw_retire) {
 
 static void clr_close(void) {   // 会话关闭：设备还在
     pthread_mutex_lock(&g_clr_mu);
-    for (uint32_t i = 0; i < g_clr.n; i++) { vkDestroyPipeline(g.d, g_clr.p[i].pipe, NULL); vkDestroyRenderPass(g.d, g_clr.p[i].pass, NULL); }
+    for (uint32_t i = 0; i < g_clr.n; i++) { vkDestroyPipeline(g.d, g_clr.p[i].pipe, NULL); if (g_clr.p[i].pass) vkDestroyRenderPass(g.d, g_clr.p[i].pass, NULL); }
     if (g_clr.vs) vkDestroyShaderModule(g.d, g_clr.vs, NULL);
     for (int k = 0; k < 3; k++) for (int s = 0; s < 8; s++) if (g_clr.fs[k][s]) vkDestroyShaderModule(g.d, g_clr.fs[k][s], NULL);
     if (g_clr.layout) vkDestroyPipelineLayout(g.d, g_clr.layout, NULL);
@@ -188,8 +188,15 @@ static VkPipeline clr_pipe_get(struct nvn_gpu_cmd_s *c, const struct clr_key *k)
     memcpy(pd.cfmt, k->cfmt, sizeof pd.cfmt);
     pd.dfmt = k->dsfmt;
     pd.samples = k->samples;
-    VkRenderPass pass = make_pipeline_pass(&pd);
-    if (!pass) return VK_NULL_HANDLE;
+    VkRenderPass pass = VK_NULL_HANDLE;
+    VkPipelineRenderingCreateInfo dyn_ri;
+    VkFormat dyn_cfmt[8];
+    if (g.dynrender) {
+        if (!make_pipeline_rendering(&pd, &dyn_ri, dyn_cfmt)) return VK_NULL_HANDLE;
+    } else {
+        pass = make_pipeline_pass(&pd);
+        if (!pass) return VK_NULL_HANDLE;
+    }
 
     VkPipelineShaderStageCreateInfo st[2];
     memset(st, 0, sizeof st);
@@ -228,15 +235,20 @@ static VkPipeline clr_pipe_get(struct nvn_gpu_cmd_s *c, const struct clr_key *k)
     gp.pVertexInputState = &vi; gp.pInputAssemblyState = &ia; gp.pViewportState = &vp; gp.pRasterizationState = &rs;
     gp.pMultisampleState = &ms; gp.pDepthStencilState = &ds; gp.pColorBlendState = &cbs; gp.pDynamicState = &dyns;
     gp.layout = g_clr.layout; gp.renderPass = pass;
+    if (g.dynrender) gp.pNext = &dyn_ri;
     VkPipeline pipe = VK_NULL_HANDLE;
-    if (vkCreateGraphicsPipelines(g.d, g_plc, 1, &gp, NULL, &pipe) != VK_SUCCESS) { vkDestroyRenderPass(g.d, pass, NULL); return VK_NULL_HANDLE; }
+    if (vkCreateGraphicsPipelines(g.d, g_plc, 1, &gp, NULL, &pipe) != VK_SUCCESS) {
+        if (pass) vkDestroyRenderPass(g.d, pass, NULL);
+        return VK_NULL_HANDLE;
+    }
     plc_created();
     if (g_clr.n < CLR_MAX) {
         g_clr.p[g_clr.n].k = *k; g_clr.p[g_clr.n].pipe = pipe; g_clr.p[g_clr.n].pass = pass; g_clr.n++;
     } else {
         struct clr_pipe_temp *p = malloc(sizeof *p);
         if (!p) {
-            vkDestroyPipeline(g.d, pipe, NULL); vkDestroyRenderPass(g.d, pass, NULL);
+            vkDestroyPipeline(g.d, pipe, NULL);
+            if (pass) vkDestroyRenderPass(g.d, pass, NULL);
             set_sticky(c, NVN_GPU_E_OOM, "清除临时管线记录分配失败");
             return VK_NULL_HANDLE;
         }
