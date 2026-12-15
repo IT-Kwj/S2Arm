@@ -119,7 +119,18 @@ static int t_front_order(void) {   // O：在子进程里跑（DM_PSO_USER 与 p
     long mk0 = -1; NSArray *o0 = warm_front_order(ts, [NSSet set], &mk0); bad |= !(mk0 == 0 && o0 == ts);
     char up[] = "/tmp/t_warmtick_user_XXXXXX"; int fd = mkstemp(up); if (fd < 0) return 2; close(fd); setenv("DM_PSO_USER", up, 1);
     atomic_store(&g_ffrec_st, 1); ffrec_frame(1); ffrec_frame(FFREC_FRAMES - 1); int st4 = atomic_load(&g_ffrec_st); ffrec_frame(FFREC_FRAMES); int st5 = atomic_load(&g_ffrec_st);
-    g_ffrec = [NSMutableDictionary dictionaryWithDictionary:@{t_sk(1): @2, t_sk(4): @5, t_sk(9): @6}]; ffrec_step(2, NULL, nil, nil);
+    // 首帧 0 可登记，相同内容换地址不重记，表扩容后原值仍在。
+    for (int j = 0; j < 128; j++) ffrec_note(t_sk(j).bytes, (uint64_t)j);
+    for (int j = 0; j < 128; j++) {
+        NSData *key = t_sk(j); ffrec_note(key.bytes, (uint64_t)j + 500);
+        bad |= (uintptr_t)nvn_hm_get(&g_ffrec, key.bytes) != (uintptr_t)j + 1;
+    }
+    bad |= g_ffrec.n != 128;
+    ffrec_clear();
+    ffrec_note(t_sk(1).bytes, 15); ffrec_note(t_sk(9).bytes, 6);
+    ffrec_note(t_sk(1).bytes, 2); ffrec_note(t_sk(4).bytes, 5); ffrec_note(t_sk(1).bytes, 9);
+    ffrec_step(2, NULL, nil, nil);
+    bad |= g_ffrec.n != 0 || g_ffrec.slots != NULL;
     setenv("DM_PSO_MARK_FRAMES", "5", 1);
     NSString *txt = [NSString stringWithContentsOfFile:@(up) encoding:NSUTF8StringEncoding error:nil]; long fl = 0; NSMutableString *fr = [NSMutableString string];
     for (NSString *l in [txt componentsSeparatedByString:@"\n"]) if ([l hasPrefix:@"F\t"]) { fl++; NSArray *c = [l componentsSeparatedByString:@"\t"]; [fr appendFormat:@"%@ ", c.count == 3 ? c[2] : @"?"]; }
@@ -140,7 +151,6 @@ static int test_mark_batch(void) {
     pso_skey a = {0}, b = {0};
     ((uint8_t *)&a)[sizeof a - 1] = 0xab;
     ((uint8_t *)&b)[sizeof b - 1] = 0xcd;
-    NSData *ka = [NSData dataWithBytes:&a length:sizeof a], *kb = [NSData dataWithBytes:&b length:sizeof b];
     NSString *zeros = [@"" stringByPaddingToLength:2 * sizeof a - 2 withString:@"0" startingAtIndex:0];
     NSString *x = [zeros stringByAppendingString:@"ab"], *y = [zeros stringByAppendingString:@"cd"];
     NSString *original = [NSString stringWithFormat:@"# seed\nX\tother\nF\t%@\t0\nF\t%@\t0\nF\t%@\t063\nF\t%@\t63\nF\t%@\t64\textra\n",
@@ -149,15 +159,15 @@ static int test_mark_batch(void) {
     observed = pso_user_file();
     if (!observed || setvbuf(observed, NULL, _IOFBF, 16384)) { unlink(path); return 2; }
     // 刻意倒序，首用帧跨越同一位图的字边界。
-    g_ffrec = [@{kb:@64, ka:@63} mutableCopy];
+    ffrec_note(&b, 64); ffrec_note(&a, 63);
     ffrec_commit();
     NSString *want = [original stringByAppendingFormat:@"F\t%@\t63\nF\t%@\t64\n", x, y];
     int first = [[NSData dataWithContentsOfFile:@(path)] isEqualToData:[want dataUsingEncoding:NSUTF8StringEncoding]];
     unsigned a1 = flushes;
-    g_ffrec = [@{ka:@0, kb:@64} mutableCopy];
+    ffrec_note(&a, 0); ffrec_note(&b, 64);
     ffrec_commit();
     unsigned a2 = flushes - a1;
-    g_ffrec = [@{ka:@1800, kb:@63} mutableCopy];
+    ffrec_note(&a, 1800); ffrec_note(&b, 63);
     ffrec_commit();
     want = [want stringByAppendingFormat:@"F\t%@\t63\nF\t%@\t1800\n", y, x];
     unsigned a3 = flushes - a1 - a2;

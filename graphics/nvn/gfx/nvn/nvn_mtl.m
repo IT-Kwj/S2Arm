@@ -14540,6 +14540,8 @@ static int warm_marks_on(void) { return warm_mark_frames() > 0; }
 static NSArray<WarmTask *> *warm_parse_marks(NSArray<NSString *> *paths, long *lines, NSSet<NSData *> **marks) {
     NSMutableSet<NSData *> *mk = [NSMutableSet set];
     unsigned long long mark_n = warm_mark_frames();   // 放行只等帧号 ≤ N 的标记（见 warm_front_apply）
+    const char *env = getenv("DM_PSO_RECENT_FIRST");
+    NSMutableSet<NSData *> *recent = marks && mark_n && !(env && !strcmp(env, "0")) ? [NSMutableSet set] : nil;
     NSMutableArray<WarmTask *> *tasks = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set], *stale = [NSMutableSet set]; long n = 0;
     for (NSString *path in paths) {
@@ -14555,9 +14557,9 @@ static NSArray<WarmTask *> *warm_parse_marks(NSArray<NSString *> *paths, long *l
             if ([c[0] isEqualToString:@"F"]) {   // 首帧标记（见 warm_front_apply）：同 R 行的规整，不是要建的行、不计行数
                 pso_skey sk; if (c.count < 3 || pso_skey_parse(c[1].UTF8String, &sk)) continue;
                 const char *fe = c[2].UTF8String; char *fend; unsigned long long fr = strtoull(fe, &fend, 10);
-                if (fend == fe || *fend || fr > mark_n) continue;   // 帧号 > N：记下了，这次放行不等它
+                if (fend == fe || *fend || (fr > mark_n && (!recent || fr > FFREC_FRAMES))) continue;
                 skey_canon(&sk); sk.k.fc &= (uint8_t)se_mask();
-                [mk addObject:[NSData dataWithBytes:&sk length:sizeof sk]]; continue;
+                [(fr <= mark_n ? mk : recent) addObject:[NSData dataWithBytes:&sk length:sizeof sk]]; continue;
             }
             // S2Arm #800: a reduction-variant pipeline line (an R line's fc, a C line's third column: recorded where a GPU without the native reduction built one; the package's seed may
             //   carry them) is built as fc & the bits this GPU runs (se_mask): 0 on an Apple10 GPU, where it is the main0 pipeline and goes when another line already names that
@@ -14623,6 +14625,22 @@ static NSArray<WarmTask *> *warm_parse_marks(NSArray<NSString *> *paths, long *l
               [tasks insertObjects:ms atIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(at, ms.count)]];
               MLOG("pipeline prewarm: %lu task / mesh lines after the first %d graphics / compute lines moved up to there (the list predates mesh rows in the package seed)", (unsigned long)ms.count, (int)WARM_M_AFTER);
           } } }
+    // The first-frame gate still waits only for mk. Prioritize other known early graphics states in
+    // the background. Do not synthesize pipelines from F rows, promote expensive meshes or change
+    // cloud/prebuild consumers. Duplicate marks always keep their earliest priority.
+    if (recent.count) {
+        [recent minusSet:mk];
+        NSIndexSet *hits = [tasks indexesOfObjectsPassingTest:^BOOL(WarmTask *t, NSUInteger i, BOOL *stop) {
+            (void)i; (void)stop;
+            return t->kind == 1 && t->rs.count == 1 && [recent containsObject:t->rs[0]];
+        }];
+        if (hits.count) {
+            NSArray *earlier = [tasks objectsAtIndexes:hits];
+            [tasks removeObjectsAtIndexes:hits];
+            [tasks insertObjects:earlier atIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, hits.count)]];
+            MLOG("pipeline prewarm: %lu previously used background pipelines moved up", (unsigned long)hits.count);
+        }
+    }
     if (marks) *marks = mk;
     *lines = n; return tasks;
 }
@@ -14704,40 +14722,68 @@ static int fu_list_class(const pso_key *k, NvShader *vs, NvShader *fs) {
 //   跟 R 行走同一条路进种子：真机局 / Mac 局 / 手机出包收 pso_user.tsv → run_knowledge.py → pso_seed.py 写进随包 pso_manifest.tsv，
 //   所以玩家出完包的第一次开局就有标记。开局读清单时 warm_parse 收 F 行（同 R 行的规整），带标记的行排到最前，首帧前只等它们全部领走
 //   （WARM_WHY_MARK），其余照旧转后台；在编的那几条同 TAIL：游戏真用到时首遇按同键等那一条（不重编）。没有 F 行 / 一条都对不上：同原先
-static NSMutableDictionary<NSData *, NSNumber *> *g_ffrec;   // 记录窗口里用到的键 → 第一次用到的帧号（只在提交线程读写）
+// 提交线程每次命中已建管线也会走这里。按完整的种子键查表，值为首帧号 + 1（0 表示空槽）。
+// 等窗口结束才把每个唯一键与清单核对一次。取管线时不再为重复键分配 NSData。
+static nvn_hmap g_ffrec = {.klen = sizeof(pso_skey)};
 static long g_warm_mk;   // 本局清单最前面带首帧标记的行数（0 = 没有标记）
-static void ffrec_commit(void) { @autoreleasepool {   // 提交线程：F 行写进 pso_user.tsv（按帧号先后），打一行「头 X 帧要几条」曲线
-    NSDictionary<NSData *, NSNumber *> *keys = g_ffrec; g_ffrec = nil;
-    if (!keys.count) return;
-    long listed = 0; os_unfair_lock_lock(&g_wu_lock); NSDictionary *rows = g_wu_rows; os_unfair_lock_unlock(&g_wu_lock); for (NSData *d in keys) listed += rows[d] != nil;
-    FILE *file = pso_user_file();
-    if (file) {
-        pso_user_seen_load();
-        int wrote = 0;
-        for (NSData *d in [keys keysSortedByValueUsingSelector:@selector(compare:)]) {
-            enum { prefix = 2 + PSO_MARK_HEX };
-            char line[prefix + sizeof("\t18446744073709551615\n")] = "F\t";
-            pso_skey_hex(d.bytes, line + 2);
-            int n = snprintf(line + prefix, sizeof line - prefix, "\t%llu\n", keys[d].unsignedLongLongValue);
-            if (n < 2 || (size_t)n >= sizeof line - prefix) MDIE("invalid pipeline first-use frame length: %d", n);
-            if (!pso_remember_line(g_pso_user_seen, line, prefix + (size_t)n - 1)) continue;
-            fputs(line, file);
-            wrote = 1;
-        }
-        if (wrote) fflush(file);
+static void ffrec_note(const pso_skey *sk, uint64_t frame) {
+    uintptr_t old = (uintptr_t)nvn_hm_get(&g_ffrec, sk);
+    if (!old || frame < old - 1) nvn_hm_put(&g_ffrec, sk, (void *)(uintptr_t)(frame + 1));
+}
+static void ffrec_clear(void) {
+    free(g_ffrec.slots); g_ffrec = (nvn_hmap){.klen = sizeof(pso_skey)};
+}
+typedef struct { const pso_skey *sk; uint64_t frame; } ffrec_item;
+static int ffrec_order(const void *a, const void *b) {
+    const ffrec_item *x = a, *y = b;
+    return x->frame < y->frame ? -1 : x->frame > y->frame ? 1 : memcmp(x->sk, y->sk, sizeof(pso_skey));
+}
+static void ffrec_commit(void) { @autoreleasepool {
+    if (!g_ffrec.n) return;
+    // 只排指针，键在写完后统一释放。
+    __attribute__((objc_precise_lifetime)) NSMutableData *scratch = [NSMutableData dataWithLength:g_ffrec.n * sizeof(ffrec_item)];
+    ffrec_item *items = scratch.mutableBytes;
+    unsigned n = 0;
+    for (uint32_t i = 0; i < g_ffrec.cap; i++) if (g_ffrec.ctrl[i]) {
+        const pso_skey *sk = (const pso_skey *)nvn_hm_key_at_c(&g_ffrec, i);
+        items[n++] = (ffrec_item){sk, (uintptr_t)nvn_hm_val_at(&g_ffrec, i) - 1};
     }
+    qsort(items, n, sizeof *items, ffrec_order);
+    long listed = 0; os_unfair_lock_lock(&g_wu_lock); NSDictionary *rows = g_wu_rows; os_unfair_lock_unlock(&g_wu_lock);
+    FILE *file = pso_user_file();
+    if (file) pso_user_seen_load();
+    int wrote = 0;
+    for (unsigned j = 0; j < n; j++) {
+        const pso_skey *sk = items[j].sk;
+        if (rows.count) {
+            NSData *d = [[NSData alloc] initWithBytesNoCopy:(void *)sk length:sizeof *sk freeWhenDone:NO];
+            listed += rows[d] != nil;
+        }
+        if (!file) continue;
+        enum { prefix = 2 + PSO_MARK_HEX };
+        char line[prefix + sizeof("\t18446744073709551615\n")] = "F\t";
+        pso_skey_hex(sk, line + 2);
+        int len = snprintf(line + prefix, sizeof line - prefix, "\t%llu\n", (unsigned long long)items[j].frame);
+        if (len < 2 || (size_t)len >= sizeof line - prefix) MDIE("invalid pipeline first-use frame length: %d", len);
+        if (!pso_remember_line(g_pso_user_seen, line, prefix + (size_t)len - 1)) continue;
+        fputs(line, file);
+        wrote = 1;
+    }
+    if (wrote) fflush(file);
     static const unsigned long long at[] = {30, 60, 120, 300, 600, 900, 1200, FFREC_FRAMES}; char cv[256]; int o = 0;
-    for (size_t i = 0; i < sizeof at / sizeof *at; i++) { long n = 0; for (NSNumber *f in keys.allValues) n += f.unsignedLongLongValue <= at[i];
-        o += snprintf(cv + o, sizeof cv - o, "%s<=%llu: %ld", i ? ", " : "", at[i], n); }
-    MLOG("pipeline prepare: the first %d frames used %lu render pipelines (%ld of them in this run's prewarm lists, %ld lines marked ahead this run); by first-use frame %s; kept as F lines in pso_user.tsv for the next start and the seed",
-         FFREC_FRAMES, (unsigned long)keys.count, listed, g_warm_mk, cv);
+    unsigned used = 0;
+    for (size_t i = 0; i < sizeof at / sizeof *at; i++) {
+        while (used < n && items[used].frame <= at[i]) used++;
+        o += snprintf(cv + o, sizeof cv - o, "%s<=%llu: %u", i ? ", " : "", at[i], used);
+    }
+    ffrec_clear();
+    MLOG("pipeline prepare: the first %d frames used %u render pipelines (%ld of them in this run's prewarm lists, %ld lines marked ahead this run); by first-use frame %s; kept as F lines in pso_user.tsv",
+         FFREC_FRAMES, n, listed, g_warm_mk, cv);
 } }
-static void ffrec_step(int st, const pso_key *k, NvShader *vs, NvShader *fs) {   // 提交线程（pso_get_vs_ptr）：不进自动释放池（alloc / init）
+static void ffrec_step(int st, const pso_key *k, NvShader *vs, NvShader *fs) {
     if (st == 2) { if (atomic_exchange(&g_ffrec_st, 0) == 2) ffrec_commit(); return; }
     pso_skey sk; pso_skey_from(k, vs, fs, g_pso_lmap != NULL, g_pso_lmap ? &g_pso_fz : NULL, &sk);
-    if (!g_ffrec) g_ffrec = [[NSMutableDictionary alloc] init];
-    NSData *d = [[NSData alloc] initWithBytes:&sk length:sizeof sk];
-    if (!g_ffrec[d]) g_ffrec[d] = [[NSNumber alloc] initWithUnsignedLongLong:atomic_load_explicit(&g_cur_frame, memory_order_relaxed)];
+    ffrec_note(&sk, atomic_load_explicit(&g_cur_frame, memory_order_relaxed));
 }
 static void ffrec_frame(uint64_t f) {   // 呈现线程，每帧：到窗口末帧交给提交线程下一次取管线时写（写盘、MLOG 不在呈现线程）
     if (atomic_load_explicit(&g_ffrec_st, memory_order_relaxed) != 1 || f < FFREC_FRAMES) return;

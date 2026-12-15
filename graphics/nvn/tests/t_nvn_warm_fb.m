@@ -111,6 +111,29 @@ int main(void) { @autoreleasepool {
     VERIFY(tasks.count == 3 && nr == 1 && ns == 2 && [vk isEqualToString:[F stringByAppendingString:@"_b"]] && lines == 3,
            "② 清单 4 行 → 任务 %lu 个（渲染 %d、着色器 %d，渲染任务顶点键 %s，计入 %ld 行；期望 3 / 1 / 2 / F_b / 3）", (unsigned long)tasks.count, nr, ns, vk.UTF8String, lines);
 
+    // Put a previously needed graphics pipeline ahead of unmarked work without extending the first-frame wait.
+    {
+        pso_skey other = sk;
+        snprintf(other.vs, sizeof other.vs, "%s_b", O.UTF8String);
+        char ho[sizeof other * 2 + 1]; pso_skey_hex(&other, ho);
+        NSString *orderPath = [root stringByAppendingPathComponent:@"order.tsv"];
+        NSString *order = [NSString stringWithFormat:@"S\t%@_b\t0\nR\t%s\nR\t%s\nF\t%s\t610\nF\t%s\t27\nF\t%s\t750\nF\t%s\tbad\n", K, hx, ho, hx, ho, ho, hx];
+        REQUIRE([order writeToFile:orderPath atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+        setenv("DM_PSO_MARK_FRAMES", "300", 1);
+        NSSet<NSData *> *marks = nil; long count = 0, wait = 0;
+        NSArray<WarmTask *> *raw = warm_parse_marks(@[orderPath], &count, &marks);
+        NSArray<WarmTask *> *sorted = warm_front_order(raw, marks, &wait);
+        REQUIRE(count == 3 && sorted.count == 3);
+        VERIFY(wait == 1 && marks.count == 1 && sorted[0]->kind == 1 && [sorted[0]->vkey hasPrefix:O] &&
+               sorted[1]->kind == 1 && [sorted[1]->vkey hasPrefix:F] && sorted[2]->kind == 0,
+               "prior launch: wait for 27, then background 610 before unmarked shader (wait %ld, task kinds %d/%d/%d)",
+               wait, sorted[0]->kind, sorted[1]->kind, sorted[2]->kind);
+        NSArray<WarmTask *> *plain = warm_parse(@[orderPath], &count);
+        VERIFY(count == 3 && plain.count == 3 && plain[0]->kind == 0 && [plain[1]->vkey hasPrefix:F] &&
+               [plain[2]->vkey hasPrefix:O], "non-launch manifest consumers keep the original task order");
+        unsetenv("DM_PSO_MARK_FRAMES");
+    }
+
     // ⑫ D-PTC8（0.6.13 起局即 abort）：两份清单同时解析（云端种子在另一条队列上 warm_parse，本机清单同时在预热路径上），兜底目录那支同时往集合里加键。
     //   期望（按规则手写）：4 条线程 × 30 轮同时解析同一份 300 个兜底键的清单（每轮开始前清空集合，各线程等齐再开跑）→ 不崩，每条线程每轮都得 300 个任务，
     //   每轮结束集合里正好 300 个键。反证：warm_fb_ok_has / warm_fb_ok_add 去掉锁 → 进程在 CoreFoundation 里 abort（概率性，见提交说明里的次数）
