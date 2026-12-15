@@ -102,7 +102,7 @@ static int hud_cap_ensure_slot(struct hud_cap_ring_slot *sl, uint32_t count, uin
     iai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     iai.allocationSize = ireq.size;
     iai.memoryTypeIndex = itype;
-    if (itype == UINT32_MAX || vkAllocateMemory(g.d, &iai, NULL, &sl->image_mem) != VK_SUCCESS ||
+    if (itype == UINT32_MAX || ma_alloc(g.d, &iai, &sl->image_mem, NVK_MA_WSI) != VK_SUCCESS ||
         vkBindImageMemory(g.d, sl->image, sl->image_mem, 0) != VK_SUCCESS) {
         hud_cap_destroy_slot(sl);
         return 0;
@@ -135,7 +135,7 @@ static int hud_cap_ensure_slot(struct hud_cap_ring_slot *sl, uint32_t count, uin
     bai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     bai.allocationSize = breq.size;
     bai.memoryTypeIndex = btype;
-    if (btype == UINT32_MAX || vkAllocateMemory(g.d, &bai, NULL, &sl->buffer_mem) != VK_SUCCESS ||
+    if (btype == UINT32_MAX || ma_alloc(g.d, &bai, &sl->buffer_mem, NVK_MA_WSI) != VK_SUCCESS ||
         vkBindBufferMemory(g.d, sl->buffer, sl->buffer_mem, 0) != VK_SUCCESS ||
         vkMapMemory(g.d, sl->buffer_mem, 0, bytes, 0, &sl->mapped) != VK_SUCCESS) {
         hud_cap_destroy_slot(sl);

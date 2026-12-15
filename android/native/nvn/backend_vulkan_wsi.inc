@@ -433,7 +433,7 @@ static nvn_gpu_rc wsi_compose_image(VkExtent2D extent, VkFormat format, VkImageU
     if (type == UINT32_MAX) type = s2a_vk_memory_type(g.dev, req.memoryTypeBits, 0, NULL);
     VkMemoryAllocateInfo ai = {0}; ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     ai.allocationSize = req.size; ai.memoryTypeIndex = type;
-    r = type == UINT32_MAX ? VK_ERROR_FEATURE_NOT_PRESENT : vkAllocateMemory(g.d, &ai, NULL, &memory);
+    r = type == UINT32_MAX ? VK_ERROR_FEATURE_NOT_PRESENT : ma_alloc(g.d, &ai, &memory, NVK_MA_WSI);
     if (r == VK_SUCCESS) r = vkBindImageMemory(g.d, image, memory, 0);
     if (r != VK_SUCCESS) {
         vkDestroyImage(g.d, image, NULL); if (memory) vkFreeMemory(g.d, memory, NULL);
@@ -570,6 +570,70 @@ static int wsi_compose_rotate(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surface_s 
     return 1;
 }
 
+// 调试（开关 nvk_diag_stamp，缺省 0）：每次合成在交换链图左上角画一行条码 = 合成序号的低 16 位，
+//   录屏后按图里的序号排先后（设备截图的文件名时间和真正抓屏时刻差几百毫秒，按名字排会排错）。
+//   一行 18 格，格边长 = 图高 / 40，从 (格边, 格边) 起：第 0 格白、第 1 格黑（解码用的参照），后 16 格高位在前，白 = 1。
+//   颜色来自两张 1×1 小图（每帧清成白 / 黑再缩放贴过去），不用着色器。解码见 evidence 的 stamp.py
+static VkImage g_stamp_img[2]; static VkDeviceMemory g_stamp_mem[2]; static int g_stamp_bad;
+static int wsi_stamp_imgs(void) {
+    if (g_stamp_img[0]) return 1;
+    if (g_stamp_bad) return 0;
+    VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(g.phys, VK_FORMAT_R8G8B8A8_UNORM, &fp);
+    if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT)) { g_stamp_bad = 1; return 0; }
+    for (int k = 0; k < 2; k++) {
+        VkImageCreateInfo ci = {0}; ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ci.imageType = VK_IMAGE_TYPE_2D; ci.format = VK_FORMAT_R8G8B8A8_UNORM; ci.extent = (VkExtent3D){1, 1, 1};
+        ci.mipLevels = ci.arrayLayers = 1; ci.samples = VK_SAMPLE_COUNT_1_BIT; ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        VkImage image = VK_NULL_HANDLE; VkDeviceMemory memory = VK_NULL_HANDLE;
+        if (vkCreateImage(g.d, &ci, NULL, &image) != VK_SUCCESS) { g_stamp_bad = 1; return 0; }
+        VkMemoryRequirements req; vkGetImageMemoryRequirements(g.d, image, &req);
+        uint32_t type = s2a_vk_memory_type(g.dev, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, NULL);
+        if (type == UINT32_MAX) type = s2a_vk_memory_type(g.dev, req.memoryTypeBits, 0, NULL);
+        VkMemoryAllocateInfo ai = {0}; ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO; ai.allocationSize = req.size; ai.memoryTypeIndex = type;
+        VkResult r = type == UINT32_MAX ? VK_ERROR_FEATURE_NOT_PRESENT : ma_alloc(g.d, &ai, &memory, NVK_MA_WSI);
+        if (r == VK_SUCCESS) r = vkBindImageMemory(g.d, image, memory, 0);
+        if (r != VK_SUCCESS) { vkDestroyImage(g.d, image, NULL); if (memory) vkFreeMemory(g.d, memory, NULL); g_stamp_bad = 1; return 0; }
+        g_stamp_img[k] = image; g_stamp_mem[k] = memory;
+    }
+    return 1;
+}
+static int wsi_stamp_on(void) {
+    static int on = -1;
+    if (on < 0) { on = nvn_plat_flag("nvk_diag_stamp", 0) != 0;
+        if (on) nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", "【帧号条码】已开（nvk_diag_stamp=1）：左上角 18 格，白黑参照 + 合成序号低 16 位"); }
+    return on;
+}
+// target 须在 TRANSFER_DST_OPTIMAL（缩放拷贝、单遍合成、FSR / EASU 三条合成路径都在各自末尾调）；ext = target 的尺寸
+//   （缩放拷贝画在按窗口方向的中间图上，取逻辑尺寸；直接画进交换链图的两条取交换链尺寸）
+static void wsi_diag_stamp(struct nvn_gpu_cmd_s *c, VkImage target, VkExtent2D ext) {
+    static uint32_t seq;
+    if (!wsi_stamp_on() || !wsi_stamp_imgs()) return;
+    const uint32_t n = ++seq;
+    VkImageSubresourceRange whole = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    for (int k = 0; k < 2; k++) {
+        VkClearColorValue col; memset(&col, 0, sizeof col); col.float32[3] = 1.0f;
+        if (k == 0) col.float32[0] = col.float32[1] = col.float32[2] = 1.0f;
+        wsi_swap_barrier(c->cb, g_stamp_img[k], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        vkCmdClearColorImage(c->cb, g_stamp_img[k], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &col, 1, &whole);
+        wsi_swap_barrier(c->cb, g_stamp_img[k], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    }
+    // 条码格和刚贴的游戏画面重叠：写后写要屏障
+    wsi_swap_barrier(c->cb, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    int32_t cs = (int32_t)ext.height / 40; if (cs < 4) cs = 4;
+    if ((uint32_t)(cs * 19) > ext.width || (uint32_t)(cs * 2) > ext.height) return;
+    for (int i = 0; i < 18; i++) {
+        const int white = i == 0 ? 1 : i == 1 ? 0 : (int)((n >> (15 - (i - 2))) & 1u);
+        VkImageBlit bl; memset(&bl, 0, sizeof bl);
+        bl.srcSubresource = bl.dstSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        bl.srcOffsets[1] = (VkOffset3D){1, 1, 1};
+        bl.dstOffsets[0] = (VkOffset3D){cs * (1 + i), cs, 0}; bl.dstOffsets[1] = (VkOffset3D){cs * (2 + i), cs * 2, 1};
+        vkCmdBlitImage(c->cb, g_stamp_img[white ? 0 : 1], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_NEAREST);
+    }
+}
 // 先按窗口方向合成；非恒等链把结果留给旋转通道，恒等链直接呈现。
 static int wsi_compose_blit(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surface_s *s, uint32_t idx,
                             struct nvn_gpu_tex_s *st, const nvn_gpu_present_desc *d,
@@ -598,6 +662,7 @@ static int wsi_compose_blit(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surface_s *s
         bl.dstOffsets[0] = (VkOffset3D){dx, dy, 0}; bl.dstOffsets[1] = (VkOffset3D){dx + dw, dy + dh, 1};
         VkFilter filt = wsi_blit_filter(d, fp);
         vkCmdBlitImage(c->cb, st->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, filt);
+        wsi_diag_stamp(c, target, s->logical_extent);   // 调试：左上角帧号条码（nvk_diag_stamp，缺省关）
         if (hud_slot_out) *hud_slot_out = hud_capture_record(c, s, st, d, fp, 1);
     }
     if (encode) {
@@ -726,6 +791,16 @@ static int wsi_compose_single_pass(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surfa
     vkCmdDraw(c->cb, 3, 1, 0, 0);
     vkCmdEndRenderPass(c->cb);
     cmd_desc_invalidate(c, 1);
+    if (wsi_stamp_on()) {   // 调试：帧号条码（nvk_diag_stamp，缺省关）：转传输目标画条码再交；描述符失效与 HUD 抓取的次序同下面的正常路径
+        wsi_swap_barrier(c->cb, dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT);
+        wsi_diag_stamp(c, dst, s->extent);
+        wsi_compose_end(c->cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0);
+        if (hud_slot_out) *hud_slot_out = hud_capture_record(c, s, st, d, fp, 0);
+        image_barrier(c, st, VK_IMAGE_LAYOUT_GENERAL);
+        return 1;
+    }
     wsi_compose_end(c->cb, dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0);
     if (hud_slot_out) *hud_slot_out = hud_capture_record(c, s, st, d, fp, 0);
@@ -770,6 +845,14 @@ static int wsi_compose_easu(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surface_s *s
         !easu_compose(c, dst, s->extent, s->logical_extent, s->pretransform, phys_scissor,
                       0, s->format, d->src, &rect, d->flip_y, s->gen, encode))
         return 0;
+    if (wsi_stamp_on()) {   // 调试：帧号条码（nvk_diag_stamp，缺省关）：转传输目标画条码再交
+        wsi_swap_barrier(c->cb, dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT);
+        wsi_diag_stamp(c, dst, s->extent);
+        wsi_compose_end(c->cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0);
+        return 1;
+    }
     wsi_compose_end(c->cb, dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0);
     return 1;
@@ -798,6 +881,9 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
           snprintf(b, sizeof b, "只读反馈（每帧，近 300 帧，录制计数）：只读采样 %.2f 笔、快照拷贝 %.2f 次、重开 %.2f 次、深度模板留只读免拆 %.2f 笔、快照图新建 %.2f / 复用 %.2f；nvk_fb_read=%d none_ext=%d",
               ro / 300.0, cp / 300.0, split / 300.0, keep_ds / 300.0, snew / 300.0, sreuse / 300.0, feedback_read_enabled(nvn_plat_flag("nvk_fb_copy", 1)), g.dev->load_store_op_none_enabled);
           nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", b);
+          { static uint64_t last_ff[130]; int o = snprintf(b, sizeof b, "反馈读法（每帧，要拷快照的采样项；键 = 种类<<5|来源位：种类 1 取数 2 采样，来源 1 片元坐标 2 算术 4 常量缓冲 8 属性 16 其它；128 非片元 129 图池）：");
+            for (int i = 0; i < 130 && o > 0 && o < (int)sizeof b - 24; i++) { uint64_t d = diag_delta(&g_feedback_ff[i], &last_ff[i]); if (d) o += snprintf(b + o, sizeof b - o, " %d=%.2f", i, d / 300.0); }
+            nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", b); }
           uint64_t pskip = diag_delta(&g_feedback_stats[3], &last_feedback[3]);
           snprintf(b, sizeof b, "整池数组读数（每帧，近 300 帧，录制计数）：整池数组与写着的附件重叠而免拷 %.2f 笔", pskip / 300.0);
           nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", b);

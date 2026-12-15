@@ -103,7 +103,7 @@ static VkDeviceMemory texsub_make_slab(VkDevice device, VkDeviceSize bytes, uint
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = bytes, .memoryTypeIndex = type,
     };
     VkDeviceMemory memory = VK_NULL_HANDLE;
-    return vkAllocateMemory(device, &info, NULL, &memory) == VK_SUCCESS ? memory : VK_NULL_HANDLE;
+    return ma_alloc(device, &info, &memory, NVK_MA_TEX) == VK_SUCCESS ? memory : VK_NULL_HANDLE;   // 显存账：贴图子分配大块记 tex
 }
 
 static void *texsub_worker(void *unused) {

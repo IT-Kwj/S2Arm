@@ -397,13 +397,13 @@ static int tip_build_handle(const struct teximg_key *k, struct tip_handle *out) 
         };
         VkMemoryAllocateInfo exact = ai;
         exact.pNext = &dedicated;
-        if (vkAllocateMemory(g.d, &exact, NULL, &mem) == VK_SUCCESS) {
+        if (ma_alloc(g.d, &exact, &mem, NVK_MA_TEX) == VK_SUCCESS) {
             is_ded = 1;
             texsub_note_vk_alloc(1);
         }
     }
     if (!mem && !required) {
-        if (vkAllocateMemory(g.d, &ai, NULL, &mem) == VK_SUCCESS) {
+        if (ma_alloc(g.d, &ai, &mem, NVK_MA_TEX) == VK_SUCCESS) {
             texsub_note_vk_alloc(0);
         }
     }

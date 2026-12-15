@@ -46,7 +46,7 @@ static struct bp_row bp_rows[BP_ROWS];
 static const struct pre_kind bp_kind;
 
 static int buf_memory_policy(int foreground);
-static nvn_gpu_rc buf_create_storage(uint64_t bytes, int mem, const void *init, int policy, int publish,
+static nvn_gpu_rc buf_create_storage(uint64_t bytes, int mem, const void *init, int policy, int publish, int ma_cat,
                                     struct bp_attempt *attempt, nvn_gpu_buf *out, nvn_gpu_err *err);
 static int buf_publish(nvn_gpu_buf b);
 static void buf_discard(nvn_gpu_buf b);
@@ -363,7 +363,7 @@ static int bp_build_one(uint64_t now) {
     nvn_gpu_buf b = NULL;
     nvn_gpu_err err;
     nvn_gpu_rc r = buf_create_storage(work->bytes, NVN_GPU_MEM_SHARED, NULL, work->policy, 0,
-                                     &attempt, &b, &err);
+                                     NVK_MA_BUF_PRE, &attempt, &b, &err);
     bp_phases("worker-cold", work->token, work->bytes, &attempt, r);
     pthread_mutex_lock(&bp_mu);
     work->buf = b;
@@ -494,7 +494,7 @@ nvn_gpu_rc nvn_vk_buf_pre_mirror_create(const void *mem, uint64_t bytes, uint64_
     pthread_mutex_unlock(&bp_mu);
     const uint64_t begin = token && bytes < 8 * BP_MIB ? now_ns() : 0;
     nvn_gpu_buf b = NULL;
-    nvn_gpu_rc r = buf_create_storage(bytes, NVN_GPU_MEM_SHARED, NULL, policy, 0, &attempt, &b, err);
+    nvn_gpu_rc r = buf_create_storage(bytes, NVN_GPU_MEM_SHARED, NULL, policy, 0, NVK_MA_FRONT_BUF, &attempt, &b, err);
     const uint64_t elapsed = begin ? now_ns() - begin : 0;
     bp_phases("foreground-cold", token, bytes, &attempt, r);
     if (!nvn_gpu_ok(r)) return r;

@@ -22,7 +22,7 @@ static int isig_slot_open(struct isig_slot *sl) {
     VkMemoryRequirements req; vkGetBufferMemoryRequirements(g.d, sl->buf, &req);
     uint32_t type = s2a_vk_memory_type(g.dev, req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, NULL);
     VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = type};
-    if (type == UINT32_MAX || vkAllocateMemory(g.d, &ai, NULL, &sl->mem) != VK_SUCCESS ||
+    if (type == UINT32_MAX || ma_alloc(g.d, &ai, &sl->mem, NVK_MA_OTHER) != VK_SUCCESS ||
         vkBindBufferMemory(g.d, sl->buf, sl->mem, 0) != VK_SUCCESS || vkMapMemory(g.d, sl->mem, 0, ISIG_BYTES, 0, &sl->map) != VK_SUCCESS) {
         vkDestroyBuffer(g.d, sl->buf, NULL); if (sl->mem) vkFreeMemory(g.d, sl->mem, NULL);
         memset(sl, 0, sizeof *sl); return 0;
@@ -67,7 +67,7 @@ static int isig_chain_for(uint32_t w, uint32_t h) {
     uint32_t type = s2a_vk_memory_type(g.dev, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, NULL);
     if (type == UINT32_MAX) type = s2a_vk_memory_type(g.dev, req.memoryTypeBits, 0, NULL);
     VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = type};
-    if (type == UINT32_MAX || vkAllocateMemory(g.d, &ai, NULL, &g_isig.mem) != VK_SUCCESS || vkBindImageMemory(g.d, g_isig.img, g_isig.mem, 0) != VK_SUCCESS) {
+    if (type == UINT32_MAX || ma_alloc(g.d, &ai, &g_isig.mem, NVK_MA_OTHER) != VK_SUCCESS || vkBindImageMemory(g.d, g_isig.img, g_isig.mem, 0) != VK_SUCCESS) {
         isig_chain_close(); return 0;
     }
     g_isig.w = w0; g_isig.h = h0; g_isig.levels = levels;
