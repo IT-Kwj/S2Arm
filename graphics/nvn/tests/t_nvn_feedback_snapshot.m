@@ -118,6 +118,48 @@ static void binding(const char *name, NvShader *fs, tex_t *attachment, int isola
         isolated ? "different resources" : "original resource (read-only attachment)");
 }
 
+// A feedback sample addresses A, never the private duplicate-slot shadow.
+// Exercise both a masked shadow and a channel actually written through it.
+static void duplicate_feedback(prog_t *reader, prog_t *self, tex_t *a, tex_t *b, tex_t *out,
+                               const p_draw *triangle) {
+    struct { op_hdr hd; p_draw d; op_hdr end; } cmds={
+        .hd={OP_DRAW,sizeof(op_hdr)+sizeof(p_draw)},.d=*triangle,.end={OP_END,sizeof(op_hdr)}
+    };
+    for (int write=0; write<2; write++) {
+        nvn_be_sub_begin(); state_reset(); S.prog=bind_stages(write?reader:self, 0x1f); S.tex[1][0]=1; S.tex[1][1]=2;
+        clear(a,32,64,96); clear(b,160,192,224); clear(out,0,0,0);
+        S.chmask.mask=write?0xf00:0x00f;
+        targets(a,write?b:a,write?a:out);
+        uint64_t skipped=g_rtdup_skipped, merged=g_rtdup_merged;
+        nvn_be_exec((const uint8_t *)&cmds); rp_flush(); finish();
+        CHECK(g_rtdup_skipped-skipped==(write?0:1) && g_rtdup_merged-merged==(uint64_t)write,
+              "sampled duplicate slot write=%d: skipped %llu, merged %llu",write,
+              (unsigned long long)(g_rtdup_skipped-skipped),(unsigned long long)(g_rtdup_merged-merged));
+        pixels("sampled duplicate source",a,32,160,64);
+    }
+    // The second draw unmasks the shadow. It is too late to recover the
+    // initial bytes once the pass is open, so the first draw must keep them.
+    struct {
+        op_hdr h0; p_draw d0;
+        op_hdr hm; p_bind_state m; uint32_t pad;
+        op_hdr h1; p_draw d1;
+        op_hdr end;
+    } later={
+        .h0={OP_DRAW,sizeof(op_hdr)+sizeof(p_draw)},.d0=*triangle,
+        .hm={OP_BIND_STATE,sizeof(op_hdr)+sizeof(p_bind_state)+4},.m={.kind=2},
+        .h1={OP_DRAW,sizeof(op_hdr)+sizeof(p_draw)},.d1=*triangle,
+        .end={OP_END,sizeof(op_hdr)}
+    };
+    chmask_st mask={.mask=0x200}; memcpy(later.m.bytes,&mask,sizeof mask);
+    nvn_be_sub_begin(); state_reset(); S.prog=bind_stages(reader, 0x1f); S.tex[1][0]=1; S.tex[1][1]=2;
+    clear(a,32,64,96); clear(b,160,192,224);
+    S.chmask.mask=0; targets(a,b,a);
+    uint64_t before=g_rtdup_skipped;
+    nvn_be_exec((const uint8_t *)&later); rp_flush(); finish();
+    CHECK(g_rtdup_skipped==before,"no skip before a later shadow write");
+    pixels("unmasked green only keeps red and blue",a,32,160,96);
+}
+
 static void automatic_cases(NvProg *reader, prog_t *reader_p, NvProg *self, prog_t *self_p,
                             tex_t *a, tex_t *b, tex_t *out, const p_draw *triangle) {
     nvn_be_sub_begin(); state_reset(); S.prog=reader_p; S.tex[1][0]=1; S.tex[1][1]=2;
@@ -465,6 +507,7 @@ int main(int argc, char **argv) {
 
         if (!all) {
             automatic_cases(program,&p,self,&self_p,&a,&b,&first,&triangle);
+            duplicate_feedback(&p,&self_p,&a,&b,&first,&triangle);
             tex_t depth; memset(&depth,0,sizeof depth); depth.magic=MAGIC('T','E','X',0); depth.serial=nvn_new_serial();
             depth.d=(nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D, .format=NVN_FORMAT_DEPTH32F_STENCIL8, .width=4, .height=4, .depth=1, .levels=1};
             depth.pool=pool; depth.off=262144; depth.mem=pool->mem+262144; nvn_tex_layout(&depth.d,&depth.L); nvn_be_tex_init(&depth);

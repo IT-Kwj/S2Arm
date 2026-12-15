@@ -8896,7 +8896,7 @@ static int rt_dup_src(const p_set_rt *r, int i) {   // the earlier slot holding 
 }
 static int rt_dup_slot(const p_set_rt *r, int i) { return rt_dup_src(r, i) >= 0; }
 #include "nvn_pfkind.h"   // pf_int_kind
-static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const view_t *v, int has_v);
+static tex_size attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const view_t *v, int has_v);
 // 槽 i 能不能经影子画（并回只做浮点 / 归一化格式；pso_predict 与 rtdup_attach 共用，两边的管线格式一致）：能则 *pf 给影子 = 附件格式（rt_view_fmt，同不重复时这个槽挂上的格式），
 //   返回 NULL；不能返回原因（红 79 用）
 static const char *rtdup_no(const p_set_rt *r, int i, id<MTLTexture> base, MTLPixelFormat *pf) {
@@ -8939,12 +8939,14 @@ static int rtdup_attach(MTLRenderPassColorAttachmentDescriptor *a, int i, int j,
     if (R.clear_c[j]) { a.loadAction = MTLLoadActionClear; a.clearColor = R.cc[j]; }
     else if (g_noload_mask >> i & 1) { a.loadAction = MTLLoadActionDontCare; g_rtdup_skipped++; }   // proven unwritten to the pass end (pass_color_unwritten): no copy in; nothing written = nothing merged back (rtdup_flush skips wmask 0). A G-buffer that binds a target twice and never writes the second slot pays only the attachment
     else { enc_b_copy_texture(blit(), dst, sl, lv, MTLOriginMake(0, 0, 0), MTLSizeMake(w, h, 1), sh, 0, 0, MTLOriginMake(0, 0, 0)); a.loadAction = MTLLoadActionLoad; }
-    a.texture = sh; a.level = 0; a.slice = 0; a.depthPlane = 0; a.storeAction = MTLStoreActionStore;
+    a.texture = sh; a.level = 0; a.slice = 0; a.depthPlane = 0;
+    a.storeAction = a.loadAction == MTLLoadActionDontCare ? MTLStoreActionDontCare : MTLStoreActionStore;
     g_rtdup[i] = (rtdup_t){1, j, dst, sh, lv, sl, 0, 0}; g_rtdup_n++;
-    g_fb_dirty[i] = a.loadAction != MTLLoadActionLoad;
+    // An untouched shadow is not a producer of feedback for this slot.
+    g_fb_dirty[i] = a.loadAction == MTLLoadActionClear;
     static int once; if (!once++) MLOG("color slot %d holds the same texture as slot %d (ser=%llu): drawn into a %lux%lu shadow (Metal format %lu), its written channels merged back after the pass (first case pass %llu)",
                                        i, j, (unsigned long long)R.rt.color[i]->serial, (unsigned long)w, (unsigned long)h, (unsigned long)dst.pixelFormat, g_stat_pass + 1);
-    PD("P %llu c%d duplicate of c%d: shadow %lux%lu %s", g_stat_pass + 1, i, j, (unsigned long)w, (unsigned long)h, a.loadAction == MTLLoadActionClear ? "clear" : "copy");
+    PD("P %llu c%d duplicate of c%d: shadow %lux%lu %s", g_stat_pass + 1, i, j, (unsigned long)w, (unsigned long)h, a.loadAction == MTLLoadActionClear ? "clear" : a.loadAction == MTLLoadActionLoad ? "copy" : "unwritten");
     return 1;
 }
 // 记下这一笔槽 i（经影子）/ 槽 j 写的通道
@@ -9076,14 +9078,14 @@ static int tex_widen(const tex_t *t, NSUInteger r, NSUInteger rh) {   // 1 = the
                                  (unsigned long)base.height, (unsigned long)base.pixelFormat, (unsigned long)r, (unsigned long)rh, n);
     return 1;
 }
-static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const view_t *v, int has_v) {
+static tex_size attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const view_t *v, int has_v) {
     id<MTLTexture> base = tex_mtl(t); a.texture = base;
     tex_extent extent = tex_extent_at(t, base, has_v && v->set_levels ? v->base_level : 0, has_v && v->set_layers ? v->min_layer : 0);
     if (has_v && v->set_levels) a.level = extent.level;
     if (has_v && v->set_layers) { if (t->d.target == 2) a.depthPlane = extent.layer; else a.slice = extent.layer; }
-    if (base && mtl_fmt_block(base.pixelFormat)) { if (!bcrt_attach(a, base, v, has_v)) { rt_view_fmt(base, v, has_v); a.texture = nil; } return; }   // compressed formats: a shadow or nothing (see rt_view_fmt)
-    if (base && bcdec_attach(a, t, base, v, has_v)) return;   // 无 BC：解压存储的 BC 贴图被当块写（见 bcdec_attach）
-    if (base && mtl_fmt_depth(base.pixelFormat) && bcrt_attach(a, base, v, has_v)) return;   // a depth texture through a colour view: a shadow (see shrt_block)
+    if (base && mtl_fmt_block(base.pixelFormat)) { if (!bcrt_attach(a, base, v, has_v)) { rt_view_fmt(base, v, has_v); a.texture = nil; } return (tex_size){0}; }   // compressed formats: a shadow or nothing (see rt_view_fmt)
+    if (base && bcdec_attach(a, t, base, v, has_v)) return (tex_size){0};   // 无 BC：解压存储的 BC 贴图被当块写（见 bcdec_attach）
+    if (base && mtl_fmt_depth(base.pixelFormat) && bcrt_attach(a, base, v, has_v)) return (tex_size){0};   // a depth texture through a colour view: a shadow (see shrt_block)
     // A view that changes the format is attached as a Metal view of that format (pipeline formats follow the attachment). SMBW's last pass writes the RGBA8 swapchain texture through an RGBA8_SRGB view, so the hardware encodes sRGB on write;
     // attaching the base texture instead stored the linear values as they were and the whole picture came out dark (every value decoded from sRGB once more, on the Mac and the iPhone). The view lives until this submission completes
     if (base && has_v && v->set_format) {
@@ -9100,6 +9102,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
             if (nvn_fmt_to_mtl(v->format, &want, swz) && want && want != (uint32_t)base.pixelFormat)
                 RED_ONCE(68, "render target view format %#x cannot be attached (base texture Metal format %lu was created without the format-view usage): drawing in the base format", v->format, (unsigned long)base.pixelFormat); }
     }
+    return base ? extent.physical : (tex_size){0};
 }
 // The layers an attached render target view covers from its attached slice (3D: depth plane) on: the view's layer count (0: the rest), else every layer the texture has from there
 //   (ported from nxnative ffdf67de, MIT)
@@ -9307,6 +9310,7 @@ static id<MTL4RenderCommandEncoder> rp_begin_ex_(int clear_only) {
     if (rt_range_on()) dirty0=nvn_dirty_now();
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     MTL4RenderPassDescriptor *pd = pass_desc();
+    tex_size first_color = {0};
     int any = 0, lp_clear = 0;   // lp_clear: the load probe (DM_NVN_LOADPROBE) set a Clear below
     // 同一张贴图的后一个槽被清除：清的是那张贴图，交给更早的槽 j（它若自己也清，以它的为准）；影子随 j 的起点（rtdup_attach）
     memset(g_rtdup_why, 0, sizeof g_rtdup_why);
@@ -9314,7 +9318,8 @@ static id<MTL4RenderCommandEncoder> rp_begin_ex_(int clear_only) {
     for (int i = 0; i < R.rt.n; i++) {
         if (!R.rt.color[i] || (clear_only == 1 && !R.clear_c[i])) continue;
         if (i < 8) { int dj = rt_dup_src(&R.rt, i); if (dj >= 0) { if (rtdup_attach(pd.colorAttachments[i], i, dj, clear_only)) any = 1; continue; } }   // a slot attached twice: a shadow, or not attached (see rt_dup_slot / rtdup_attach)
-        attach(pd.colorAttachments[i], R.rt.color[i], &R.rt.cview[i], R.rt.has_cview[i]);
+        tex_size physical = attach(pd.colorAttachments[i], R.rt.color[i], &R.rt.cview[i], R.rt.has_cview[i]);
+        if (!i) first_color = physical;
         if (!pd.colorAttachments[i].texture) continue;
         any = 1;
         pd.colorAttachments[i].loadAction = R.clear_c[i] ? MTLLoadActionClear : MTLLoadActionLoad;
@@ -9402,12 +9407,16 @@ static id<MTL4RenderCommandEncoder> rp_begin_ex_(int clear_only) {
     g_rp_aw = g_rp_ah = 0;   // the render area (see g_rp_aw): no clears in this pass (a clear covers the whole target), no layered pass, not the TBDR modes
     if (rpa_on() && !g_rp_whole && !clear_only && R.has_sc && !g_rp_layered && !tbdr_on() && !R.clear_d && !R.clear_s) {
         int cl = 0; for (int i = 0; i < 8; i++) cl |= R.clear_c[i];
-        NSUInteger tw = 0, th = 0; if (!cl) rt_dims(&tw, &th);
+        // The first color attachment was resolved at its actual mip and scale
+        // above. Reuse that extent within this pass only. Keep the original
+        // lookup for depth-only passes, holes and attachment conversions.
+        NSUInteger tw = first_color.width, th = first_color.height;
+        if (!cl && !tw) rt_dims(&tw, &th);
         double prs = 1.0;   // this pass's internal resolution scale (rs_rts gave every attachment the same one; g_pass.rs is only set below)
         if (rs_on()) { id<MTLTexture> a = nil; for (int i = 0; !a && i < R.rt.n && i < 8; i++) if (R.rt.color[i]) a = pd.colorAttachments[i].texture;
             if (!a && R.rt.depth) a = pd.depthAttachment.texture ? pd.depthAttachment.texture : pd.stencilAttachment.texture; prs = rs_of(a); }
         long fx = 0, fy = 0; rpa_far(prs, &fx, &fy);
-        if (tw * th >= (1u << 24)) { NSUInteger w = MIN(tw, (NSUInteger)MAX(fx, 1L)), h = MIN(th, (NSUInteger)MAX(fy, 1L));
+        if (!cl && tw * th >= (1u << 24)) { NSUInteger w = MIN(tw, (NSUInteger)MAX(fx, 1L)), h = MIN(th, (NSUInteger)MAX(fy, 1L));
             if (w * h * 2 <= tw * th) { pd.renderTargetWidth = w; pd.renderTargetHeight = h; g_rp_aw = w; g_rp_ah = h;
                 static int once; if (!once++) MLOG("render area: a pass on a %lux%lu target opened at %lux%lu, its scissor's far corner (first case pass %llu; DM_NVN_RP_AREA=0 turns it off)",
                                                    (unsigned long)tw, (unsigned long)th, (unsigned long)w, (unsigned long)h, g_stat_pass + 1);
@@ -9758,6 +9767,7 @@ static inline int bind_next(bind_walk *w) {
     NvShader *geo_ps[5], *geo_rc[2];   // the passthrough fast path's (geo_pt_variants): _bgs<topology>, _bgc by depth mode
     uint8_t pend; uint64_t pend_frame;   // pend: a shader of it was still loading in the background past the submit thread's wait bound (shader_load_submit) at frame pend_frame: its draws / dispatches are skipped, it is resolved again the next frame (prog_get_ptr)
     uint8_t smask, unres;   // the stages the program's own shaders are for (bit = NVN stage bit, by each key's stage in the map, before prog_fold_gs); unres: a key had no stage (bind_stages)
+    uint8_t noload_misses;   // submit thread only, consecutive long color scans without a saving
     // S2Arm tessellation
     uint8_t tess_dom, tess_part, tess_cw, tess_point;   // 从domain shader的tess_mode解出（prog_get时）：域（0等值线1三角2四边形，同 dmsh_build.py TESS_DOM / 寄存器 TessMode 位 0–1）、分区（0整数1奇分数2偶分数）、顺逆、点模式
 } @end   // gp (S2Arm): the guest program, for its fragment shader's code / control at a typed-output variant (pso_fout_variant)   // geo_raster: GS output reader paired with this program's fragment stage
@@ -18782,9 +18792,9 @@ static int draw_samples_rt(NvProg *pr, int open) {   // Sampled attachments keep
     return 0;
 }
 // S2Arm 11-05 能耗线（金刚）：开遍那一笔（pr0）起，按真实回放顺序扫到本遍结束，证明哪几张颜色附件到遍结束都没有绘制写（g_noload_mask，rp_begin_ex 不读入、sd_finish 不写回）。
-//   写的判定与遍里的写入记录同一个（udc_slot_writes；带图像写的绘制当全写）。状态照 pso_predict_rest_ 重放后整份还原。只在 TBDR 关时用。设同一组目标不结束本遍（同目标续接，#41），扫描接着走；设别的目标才结束。
+//   写的判定与遍里的写入记录同一个（udc_slot_writes；带图像写的绘制当全写）。只前瞻会影响写入判定的状态，按改动过的阶段还原贴图和图像绑定。只在 TBDR 关时用。设同一组目标不结束本遍（同目标续接，#41），扫描接着走；设别的目标才结束。
 //   遍结束 = 设别的目标 / 拷贝 / 填充 / 贴图清除 / 派发 / DLSS / 不延后的常量更新 / 带几何阶段且过得了 geo_draw 早退检查的绘制（geo_draw 先结束当前遍；早退的不画也不结束遍，当不写接着扫）/ 提交末尾。
-//   证明不了（清除、DrawTexture、读附件当贴图、程序还没载入、扫描超 4096 条、游标出错）就返回 0：照常读入
+//   证明不了（清除、DrawTexture、读附件当贴图、程序还没载入、扫描超预算、游标出错）就返回 0：照常读入
 //   S2Arm 11-07 金刚（真机 GPU hang + 地面成块黑洞；诊断局同帧「color attachment ser=4619 was not loaded … but a draw wrote it: lookahead wrong」，写它的是直通快路几何绘制
 //   gs dda4fd846f421f3b_bgs3）：几何绘制「先结束本遍」有两处不成立，判不准就照常读入——
 //   ① 几何连段（nvn_geometry.inc geo_run_*）进行中开的遍（段里几何绘制的主遍绘制开出来的）：段里后面的几何绘制不结束主遍（geo_draw 的 `run && g_gr.active`），
@@ -18794,12 +18804,31 @@ static int draw_samples_rt(NvProg *pr, int open) {   // Sampled attachments keep
 static int geo_run_active(void);   // nvn_geometry.inc: a geometry run is open (g_gr.active)
 static int noload_writes(NvProg *pr, uint32_t want, uint32_t *need) {   // → 1 = cannot prove (stop, load all)
     if (!pr) return 1;
+    // A draw writing all remaining candidates already rules out every saving.
+    // No need to inspect its image bindings or resolve all its sampled textures.
+    uint32_t left = want & ~*need;
+    for (uint32_t bits = left; bits; bits &= bits - 1) {
+        int i = __builtin_ctz(bits);
+        if (udc_slot_writes(i, pr->sh[1])) *need |= 1u << i;
+    }
+    if ((*need & want) == want) return 1;
     for (int st = 0; st < 6; st++) { __unsafe_unretained NvShader *sh = pr->sh[st]; if (!sh) continue;
         if (!sh->fb_tex) shader_bind_index(sh);
         if (sh->image_write) return 1;
     }
-    if (draw_samples_rt(pr, 0)) return 1;
-    for (int i = 0; i < 8; i++) if ((want >> i & 1) && udc_slot_writes(i, pr->sh[1])) *need |= 1u << i;
+    if (draw_samples_rt(pr, 0)) {
+        // A sampled attachment needs its real contents. Its duplicate's
+        // private shadow is not addressable by the guest. Only retain
+        // masked shadows as candidates; later draws must still prove
+        // they never write them, using the normal pass lookahead.
+        uint32_t keep = 0;
+        for (uint32_t m = want & ~*need & ~g_fb_want_load & ~1u; m; m &= m - 1) {
+            int i = __builtin_ctz(m);
+            if (!((S.chmask.mask >> (4 * i)) & 15) && rt_dup_slot(&R.rt, i)) keep |= 1u << i;
+        }
+        if (!keep) return 1;
+        *need |= want & ~keep;
+    }
     return (*need & want) == want;
 }
 // DM_NVN_NOLOAD=0：关免加载（恒返回 0，照常读入），真机 A/B 判因果用（11-07 金刚 hang、鬼灭黑地面）；缺省开。第一次开遍时打一行当前状态
@@ -18816,9 +18845,24 @@ static uint32_t pass_color_unwritten(NvProg *pr0) {
     if (!want) return 0;
     uint32_t need = 0;
     if (!S.rast_discard && noload_writes(pr0, want, &need)) return 0;   // the opening draw itself
-    static typeof(S) Ssave; memcpy(&Ssave, &S, sizeof S); typeof(R) Rsave = R; int pso_dirty = g_pso_dirty, dss_dirty = g_dss_dirty;
+    // This proof observes only program bindings, channel mask, rasterizer discard
+    // and texture / image identifiers. Keep the normal decoders for partial stage
+    // binds and deferred handles. Save just the stages the lookahead overwrites.
+    static typeof(S) saved;
+    saved.prog = S.prog; saved.cprog = S.cprog;
+    memcpy(saved.bst, S.bst, sizeof S.bst); memcpy(saved.bser, S.bser, sizeof S.bser);
+    saved.chmask = S.chmask; saved.rast_discard = S.rast_discard;
+    int pso_dirty = g_pso_dirty;
+    unsigned touched = 0;
     fz_cursor cur = fz_cursor_from_exec(); int proven = 0;
-    for (int n = 0; n < 4096; n++) {
+    // 开遍程序相同时，连续三次扫过 256 条仍没省下一张附件，之后优先做短前瞻。
+    // 仅长遍推进计数，每 32 次再做一次完整检查。只记预算，绝不沿用上次的写入判断。
+    // 三处实景采样每帧扫 1.27 万至 1.80 万条，其中走到 256 条以上的遍均未省读。
+    enum { SHORT_SCAN = 256, FULL_SCAN = 4096, MISSES = 3, RECHECK = MISSES + 31 };
+    unsigned misses = pr0 ? pr0->noload_misses : 0;
+    int limit = misses >= MISSES && misses < RECHECK ? SHORT_SCAN : FULL_SCAN;
+    int n = 0;
+    for (; n < limit; n++) {
         const uint8_t *q; op_hdr hq; const void *aq;
         if (!fz_next(&cur, &q, &hq, &aq)) { proven = !cur.bad; break; }   // the submission ends: the pass ends with it (rp_flush before commit)
         int stop = 0;
@@ -18843,12 +18887,41 @@ static uint32_t pass_color_unwritten(NvProg *pr0) {
                 if (S.rast_discard) break;   // rasterizes nothing: no attachment written
                 if (noload_writes(pr, want, &need)) stop = 1;
                 break; }
-            default: state_op(hq.op, aq, hq.size); break;
+            case OP_BIND_PROGRAM: state_op(hq.op, aq, hq.size); break;
+            case OP_BIND_STATE: {
+                const p_bind_state *b = aq;
+                if (b->kind == 2) memcpy(&S.chmask, b->bytes, sizeof S.chmask);
+                break;
+            }
+            case OP_RAST_DISCARD: S.rast_discard = ((const p_rast_discard *)aq)->on; break;
+            case OP_BIND_TEX: case OP_BIND_TEX1: case OP_BIND_IMG: {
+                unsigned st = hq.op == OP_BIND_TEX1 ? ((const p_bind_tex1 *)aq)->stage : ((const p_bind_handles *)aq)->stage;
+                if (st >= 6) { stop = 1; break; }
+                if (!(touched & (1u << st))) {
+                    memcpy(saved.tex[st], S.tex[st], sizeof S.tex[st]);
+                    memcpy(saved.img[st], S.img[st], sizeof S.img[st]);
+                    touched |= 1u << st;
+                }
+                state_op(hq.op, aq, hq.size);
+                break;
+            }
+            default: break;
         }
         if (stop) break;
     }
-    memcpy(&S, &Ssave, sizeof S); R = Rsave; args_dirty_all(); g_pso_dirty = pso_dirty; g_dss_dirty = dss_dirty; prog_resolve();
-    return proven ? want & ~need : 0;
+    for (; touched; touched &= touched - 1) {
+        int st = __builtin_ctz(touched);
+        memcpy(S.tex[st], saved.tex[st], sizeof S.tex[st]);
+        memcpy(S.img[st], saved.img[st], sizeof S.img[st]);
+    }
+    S.prog = saved.prog; S.cprog = saved.cprog;
+    memcpy(S.bst, saved.bst, sizeof S.bst); memcpy(S.bser, saved.bser, sizeof S.bser);
+    S.chmask = saved.chmask; S.rast_discard = saved.rast_discard;
+    args_dirty_all(); g_pso_dirty = pso_dirty; prog_resolve();
+    uint32_t skip = proven ? want & ~need : 0;
+    if (pr0 && n >= SHORT_SCAN)
+        pr0->noload_misses = skip ? 0 : misses >= RECHECK ? MISSES : (uint8_t)(misses + 1);
+    return skip;
 }
 // The whole render pass's need for depth / stencil (bits: 1 depth 2 stencil; 3 = both needed or cannot be proven). Starting from the draw that opens the render pass, scan in real replay order to the end of the render pass:
 // the attached clears and this draw's state are counted first; later draws accumulate by their depth-stencil state; anything unprovable such as a mid-pass clear or nesting too deep is treated as both needed
@@ -22169,7 +22242,11 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
         if (!R.has_sc || fx > (long)g_rp_aw || fy > (long)g_rp_ah) rp_end(); }   // leaves the pass's render area (see g_rp_aw; storage pixels)
 
     fb_prepare(pr, prep);   // same-pass feedback sampling: copy the snapshot first (see fb_prepare)
-    if (R.has_sc && !g_enc) {
+    // Any valid attachment and mip contains (0, 0). When the scissor
+    // includes it, this preliminary emptiness check cannot reject the draw.
+    // Final clipping still uses the actual physical extent of the opened pass.
+    if (R.has_sc && !g_enc && (R.sc.x > 0 || R.sc.y > 0 ||
+        (long)R.sc.x + R.sc.w <= 0 || (long)R.sc.y + R.sc.h <= 0)) {
         NSUInteger tw0 = 0, th0 = 0; rt_dims(&tw0, &th0);
         long x0 = R.sc.x < 0 ? 0 : R.sc.x, y0 = R.sc.y < 0 ? 0 : R.sc.y, x1 = (long)R.sc.x + R.sc.w, y1 = (long)R.sc.y + R.sc.h;
         if (x1 > (long)tw0) x1 = tw0; if (y1 > (long)th0) y1 = th0;
