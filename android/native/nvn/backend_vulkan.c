@@ -39,6 +39,7 @@
 
 #include "nvn_vk_tex_suballoc.h"
 #include "nvn_vk_dirty_spv.h"
+#include "nvn_vk_point_size.h"   // 鸿蒙：不画点的管线用去掉点大小的顶点模块（安卓 / macOS 不编进这条路）
 #include "backend_vulkan_dirty_copy_spv.h"
 #include "nvn_vk_fp16_store.h"
 #include "nvn_backend.h"
@@ -378,6 +379,7 @@ struct reflected_binding { VkFormat texel_format; enum sampler_usage sampling;
 
 struct nvn_gpu_shader_s {
     VkShaderModule mod;
+    VkShaderModule mod_no_ps;   // 鸿蒙顶点阶段：去掉 gl_PerVertex.PointSize 的同一模块（nvn_vk_point_size.h）；不画点的管线用它，安卓恒空
     struct half_store_shader *half_store;
     struct nvn_vk_blend_shader *blend_guard;
     unsigned late_depth_facts;
@@ -3898,6 +3900,19 @@ static void plc_open(const char *dir) {
         s2a_sha256_final(&sha, digest);
         memcpy(g_plc_uuid, digest, sizeof g_plc_uuid);
     }
+#if defined(__OHOS__)
+    {   // 鸿蒙：顶点点大小后处理（nvn_vk_point_size.h）改了交给驱动的模块：按处理版本隔离管线缓存域
+        char tag[40];
+        snprintf(tag, sizeof tag, "s2a:plc:no-ps-v%u", NVK_POINT_SIZE_PASS_VERSION);
+        s2a_sha256 sha;
+        uint8_t digest[32];
+        s2a_sha256_init(&sha);
+        s2a_sha256_update(&sha, tag, strlen(tag) + 1);
+        s2a_sha256_update(&sha, g_plc_uuid, sizeof g_plc_uuid);
+        s2a_sha256_final(&sha, digest);
+        memcpy(g_plc_uuid, digest, sizeof g_plc_uuid);
+    }
+#endif
     if (!nvn_plat_flag("nvk_pipe_cache", 1)) {
         plc_logf(NVN_PLAT_LOG_INFO, "管线缓存：开关 nvk_pipe_cache=0，管线不带缓存建");
         return;
@@ -6654,6 +6669,7 @@ static int half_store_prepare(struct nvn_gpu_shader_s *sh, const uint32_t *sourc
 
 static void destroy_shader_objects(VkDevice dev, struct nvn_gpu_shader_s *sh) {
     if (sh->mod) vkDestroyShaderModule(dev, sh->mod, NULL);
+    if (sh->mod_no_ps) vkDestroyShaderModule(dev, sh->mod_no_ps, NULL);
     if (sh->dirty_module) vkDestroyShaderModule(dev, sh->dirty_module, NULL);
     free(sh->dirty_covered);
     if (sh->blend_guard) {
@@ -7349,6 +7365,24 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
         }
         VkResult module_result = vkCreateShaderModule(g.d, &ci, NULL, &sh->mod);
         if (module_result == VK_SUCCESS) sh->xfb = spv_declares_xfb(ci.pCode, ci.codeSize);
+        // 鸿蒙（Maleoon 916 阶段接口实际 12 槽，点大小占 1 槽）：顶点模块另备一份不带点大小的，建管线时不画点就用它。
+        //   装载期只知道阶段，按「不画点、顶点直连片元」问一次策略；改写不了的形状只记一行，管线照用原模块。安卓策略恒 0，不进这里。
+        if (module_result == VK_SUCCESS && sh->stage == NVN_GPU_SH_VS && nvk_point_size_wanted(0, 3u, sh->xfb)) {
+            uint32_t ps_words = 0; int ps_status = NVK_PS_UNCHANGED; const char *ps_why = "";
+            uint32_t *ps = nvn_vk_drop_point_size(ci.pCode, (uint32_t)(ci.codeSize / 4), &ps_words, &ps_status, &ps_why);
+            if (ps) {
+                const VkShaderModuleCreateInfo ps_ci = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                    .pCode = ps, .codeSize = (size_t)ps_words * sizeof *ps};
+                if (vkCreateShaderModule(g.d, &ps_ci, NULL, &sh->mod_no_ps) != VK_SUCCESS) sh->mod_no_ps = VK_NULL_HANDLE;
+                free(ps);
+            } else if (strcmp(ps_why, "no PointSize member")) {
+                static _Atomic int said;
+                if (!atomic_exchange(&said, 1)) {
+                    char line[200]; snprintf(line, sizeof line, "顶点点大小：这一形状不改写（%s），管线照用原模块（本局只打一次）", ps_why);
+                    nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);
+                }
+            }
+        }
         if (module_result == VK_SUCCESS &&
             (s->precompiled || (sh->stage == NVN_GPU_SH_CS &&
                                diag_on(NVN_DIAG_WRITEBOUND)))) {
@@ -8699,6 +8733,12 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
         stages[ns].stage = vk_shader_stage((nvn_gpu_stage)st);
         stages[ns].module = d->st[st].sh->mod;
         stages[ns].pName = d->st[st].sh->entry;
+        // 鸿蒙：不画点（点图元 / 多边形按点填充都算画点）、顶点直连片元的管线换不带点大小的顶点模块
+        if (st == NVN_GPU_SH_VS && d->st[st].sh->mod_no_ps &&
+            nvk_point_size_wanted(topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST || d->poly.mode == NVN_POLYGON_MODE_POINT,
+                                  (d->st[NVN_GPU_SH_FS].sh ? 2u : 0u) | 1u | (d->st[NVN_GPU_SH_GS].sh ? 4u : 0u) |
+                                  (d->st[NVN_GPU_SH_TCS].sh || d->st[NVN_GPU_SH_TES].sh ? 8u : 0u), d->st[st].sh->xfb))
+            stages[ns].module = d->st[st].sh->mod_no_ps;
         if (st == NVN_GPU_SH_FS && guard_slots) {
             stages[ns].module = guarded_fs;
             stages[ns].pSpecializationInfo = &blend_spec;
