@@ -31,7 +31,7 @@ void s2a_mem_test_setup(uint64_t, uint64_t, uint64_t, uint64_t, void *, uint64_t
 int s2a_snap_page_released(uint64_t hp);   // svc_mem.c：即时存档跳过已释放待清零的页
 uint64_t s2a_mem_test_punch_pending(void); void s2a_mem_test_punch_stats(uint64_t *inline_zero, uint64_t *forget);   // #258 懒清零
 void s2a_mem_test_subpage(uint64_t a, int on); void s2a_mem_test_map(uint64_t b, uint64_t n);
-void s2a_mem_test_map_diag_reset(void); void s2a_mem_test_stack(uint64_t base, uint64_t size);
+void s2a_mem_test_map_diag_reset(void); void s2a_mem_test_stack(uint64_t base, uint64_t size); void s2a_mem_test_src_state_reset(void);
 void s2a_mem_test_astype(uint32_t t);
 void s2a_mem_test_host_avail(uint64_t v); void s2a_mem_test_headroom_div(uint64_t d); void s2a_mem_test_host_meminfo(int ok, uint64_t avail, uint64_t total, uint64_t avphys);   // 扩池上限 = 池 + 池 / d（缺省 8；单测调大好用小映射测到边界）   // 应用池按宿主余量扩：测试里的宿主余量（缺省 0 = 宿主给不了，照模拟的池拒）
 int s2a_mem_mapped(uint64_t addr, uint64_t size);
@@ -802,8 +802,15 @@ int main(void) {
               "借出属性：借出段 / 其后 期望 +0x8000 0x4000 attr 1 perm 3 / +0xc000 attr 0 → 实 +%#llx %#llx attr %u perm %u / +%#llx attr %u",
               (unsigned long long)(q0.base - hz), (unsigned long long)q0.size, q0.attr, q0.perm, (unsigned long long)(q1.base - hz), q1.attr);
         CHECK(s2a_mem_tmem_borrow(hz + 0x9000, 0x1000, 3) == 0xD401, "借出属性：借出中（权限 3）的源再作传输内存源 期望 0xD401");
+        // D-4WB4：源不合格必回 0xD401，新版 SDK 随即逐块查源、不合格就断言中止——常开（不看 S2A_MAP_DIAG）、每进程只打一次，报出第一块不合格的账本与借出方
+        FILE *srclog = tmpfile(); int saved_logfd = g_s2a_logfd; char sl[2048] = ""; if (srclog) g_s2a_logfd = fileno(srclog);
+        unsetenv("S2A_MAP_DIAG"); s2a_mem_test_src_state_reset();
         { uint64_t e = SV(0x04, st + 0x100000, hz + 0x8000, 0x4000); CHECK(e == 0xD401, "借出属性：借出中的源作 MapMemory 源 期望 0xD401 → 实 %#llx", (unsigned long long)e);
           if (!e) SV(0x05, st + 0x100000, hz + 0x8000, 0x4000); }
+        if (srclog) { lseek(g_s2a_logfd, 0, SEEK_SET); ssize_t n = read(g_s2a_logfd, sl, sizeof sl - 1); sl[n > 0 ? n : 0] = 0; }
+        { char want[256]; snprintf(want, sizeof want, "第一块不合格 %#llx：账本 %#llx+0x4000 state=0x5 attr=0x1 perm=0x3 借出方=传输内存或代码内存",
+                                  (unsigned long long)(hz + 0x8000), (unsigned long long)(hz + 0x8000));
+          CHECK(srclog && strstr(sl, "【红】MapMemory源不合格：") && strstr(sl, want), "源不合格诊断（传输内存借出、诊断开关关）期望含「%s」→ 实「%s」", want, sl); }
         { uint8_t mi[0x28]; memset(r, 0, sizeof r); r[0] = (uint64_t)mi; r[2] = hz + 0x8000; svc_mem(0x06, r, 0); uint32_t at; memcpy(&at, mi + 0x14, 4);
           CHECK(r[0] == 0 && at == 1, "借出属性：QueryMemory（0x06）MemoryInfo +0x14 属性 期望 1 → 实 rc %#llx 属性 %u", (unsigned long long)r[0], at); }
         s2a_mem_tmem_unborrow(hz + 0x8000, 0x4000); s2a_mem_query(hz + 0x8000, &q0);
@@ -814,8 +821,18 @@ int main(void) {
         s2a_mem_query(hz + 0x10000, &q0);
         CHECK(q0.attr == 1, "借出属性：MapMemory 源 期望 属性 1 → 实 %u", q0.attr);
         CHECK(s2a_mem_tmem_borrow(hz + 0x10000, 0x4000, 3) == 0xD401, "借出属性：MapMemory 源再作传输内存源 期望 0xD401");
+        if (srclog) { ftruncate(g_s2a_logfd, 0); lseek(g_s2a_logfd, 0, SEEK_SET); }
         { uint64_t e = SV(0x04, st + 0x140000, hz + 0x10000, 0x4000); CHECK(e == 0xD401, "借出属性：MapMemory 源再作 MapMemory 源 期望 0xD401 → 实 %#llx", (unsigned long long)e);
           if (!e) SV(0x05, st + 0x140000, hz + 0x10000, 0x4000); }
+        if (srclog) { lseek(g_s2a_logfd, 0, SEEK_SET); ssize_t n = read(g_s2a_logfd, sl, sizeof sl - 1); sl[n > 0 ? n : 0] = 0; }
+        CHECK(srclog && !strstr(sl, "MapMemory源不合格"), "源不合格诊断每进程只打一次：第二次失败不再打 → 实「%s」", sl);
+        s2a_mem_test_src_state_reset();
+        if (srclog) { ftruncate(g_s2a_logfd, 0); lseek(g_s2a_logfd, 0, SEEK_SET); }
+        { uint64_t e = SV(0x04, st + 0x140000, hz + 0x10000, 0x4000); if (!e) SV(0x05, st + 0x140000, hz + 0x10000, 0x4000); }
+        if (srclog) { lseek(g_s2a_logfd, 0, SEEK_SET); ssize_t n = read(g_s2a_logfd, sl, sizeof sl - 1); sl[n > 0 ? n : 0] = 0; }
+        { char want[256]; snprintf(want, sizeof want, "attr=0x1 perm=0x3 借出方=栈映射 %#llx+0x4000 的源", (unsigned long long)(st + 0x100000));
+          CHECK(srclog && strstr(sl, want), "源不合格诊断（栈映射借出）期望含「%s」→ 实「%s」", want, sl); }
+        if (srclog) { g_s2a_logfd = saved_logfd; fclose(srclog); }
         CHECK(SV(0x05, st + 0x100000, hz + 0x10000, 0x4000) == 0, "借出属性：UnmapMemory 应成功");
         s2a_mem_query(hz + 0x10000, &q0);
         CHECK(q0.attr == 0 && s2a_mem_tmem_borrow(hz + 0x10000, 0x4000, 3) == 0, "借出属性：UnmapMemory 后 属性 0、再借成功 → 实 属性 %u", q0.attr);
