@@ -66,7 +66,9 @@ static int sample(const char *name, unsigned workers, int expected_on, const cha
     const uint64_t wait = perf[RP_PERF_RES_LW_NS];
     const unsigned batches = workers == 1 ? BATCHES : workers * WORKER_BATCHES;
     printf("%s batches=%u MP_LOG=%llu", name, batches, (unsigned long long)perf[RP_PERF_BUF_LOG_WORDS]);
-    int wrong = (wait > 0) != expected_on;
+    // 关时累计必须是 0；开时不判累计 > 0：时钟粒度可到 1 µs，快机无争用取锁每次都不到一格，累计合法为 0。
+    // 「开着」只按取时钟次数判（每批前后各一次），由带探针的变异测试构建核；不带探针的构建只核关。
+    int wrong = !expected_on && wait > 0;
 #ifdef T_BUF_RES_CLOCK_PROBE
     const unsigned clocks = atomic_load(&clock_calls);
     printf(" clocks=%u", clocks);
