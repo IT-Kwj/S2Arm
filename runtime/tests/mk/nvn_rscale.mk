@@ -20,6 +20,6 @@ native-test-nvn_rscale: $(BUILD)/tests/t_nvn_rscale
 	timeout 120 $(BUILD)/tests/t_nvn_rscale frac
 	NXGAL_BE=mtl3 timeout 120 $(BUILD)/tests/t_nvn_rscale up
 	NXGAL_BE=mtl3 timeout 120 $(BUILD)/tests/t_nvn_rscale frac
-	@echo '✓ t_nvn_rscale：Metal 4 / Metal 3 × 缩放 0.5 / 关 / 放大 2 / 放大 1.5 八遍各 37 组全过'
+	@echo '✓ t_nvn_rscale：Metal 4 / Metal 3 × 缩放 0.5 / 关 / 放大 2 / 放大 1.5 八遍各 39 组全过'
 TEST_TARGETS += native-test-nvn_rscale
 endif
