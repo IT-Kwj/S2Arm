@@ -567,6 +567,53 @@ int s2a_cmd_arena_has(const void *p, uint64_t n);
 extern int s2a_hle_cmdshadow_list(void (*cb)(void *ctx, const void *mem, size_t size), void *ctx);
 static uint64_t g_seg[256][2]; static int g_nseg;
 static void seg_cb(void *ctx, const void *mem, size_t n) { (void)ctx; if (g_nseg < 256) { g_seg[g_nseg][0] = (uint64_t)(uintptr_t)mem; g_seg[g_nseg][1] = n; g_nseg++; } }
+extern int s2a_hle_frame_commands_save(FILE *, void (*)(void *, const void *, size_t), void *);
+extern int s2a_hle_frame_commands_load(FILE *);
+
+// 同一父表连续调用两层。先保存一次，再在原设备起点重录两层并保存第二次。
+// 不挪动命令块，交替装入两份表，检查提交实际写到的 1 + 2 + 4 个槽，防止总从当前热键取值。
+static NVNcommandHandle nested_part(NVNcommandBuffer *c, NVNcommandHandle sub, unsigned start, unsigned n, uint32_t value) {
+    API(nvnCommandBufferBeginRecording)(c);
+    if (sub) API(nvnCommandBufferCallCommands)(c, 1, &sub);
+    for (unsigned i = 0; i < n; i++) ub(c, start + i, value + i);
+    return API(nvnCommandBufferEndRecording)(c);
+}
+static void nested_frames(void) {
+    phase = "⑨b 帧录切换后两层 CALL 都指向录制时的子表";
+    NVNcommandBuffer lower[2], middle[2], parent;
+    FILE *frames[2];
+    NVNcommandHandle root = 0;
+    new_cmd(&parent, 0xF0000, 4096);
+    for (unsigned i = 0; i < 2; i++) {
+        new_cmd(&lower[i], 0xF1000, 4096);
+        new_cmd(&middle[i], 0xF2000, 4096);
+        NVNcommandHandle leaf = nested_part(&lower[i], 0, 53, 4, 5300 + i * 100);
+        NVNcommandHandle mid = nested_part(&middle[i], leaf, 51, 2, 5100 + i * 100);
+        if (!i) root = nested_part(&parent, mid, 50, 1, 5000);
+        CHECK(leaf && mid && root);
+        frames[i] = tmpfile(); CHECK(frames[i]);
+        g_nseg = 0;
+        int n = s2a_hle_frame_commands_save(frames[i], seg_cb, NULL);
+        CHECK(n > 0 && n == g_nseg);
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        rewind(frames[i]);
+        CHECK(s2a_hle_frame_commands_load(frames[i]) == 0);
+        CHECK(!fclose(frames[i]));
+        memset(datamem + 50 * 16, 0, 7 * 16);
+        run(root);
+        CHECK(slot_is(50, 5000));
+        for (unsigned j = 0; j < 2; j++) CHECK(slot_is(51 + j, 5100 + i * 100 + j));
+        for (unsigned j = 0; j < 4; j++) CHECK(slot_is(53 + j, 5300 + i * 100 + j));
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        API(nvnCommandBufferFinalize)(&middle[i]);
+        API(nvnCommandBufferFinalize)(&lower[i]);
+    }
+    API(nvnCommandBufferFinalize)(&parent);
+    printf("%s：两次各 7 个槽通过\n", phase); fflush(stdout);
+}
+
 // 回放进程一侧：argv = --replay-check <地址> <大小> …；每段在本进程的命令记录区里、整段是一块不可访问的空保留
 static int replay_check(int argc, char **argv) {
     for (int i = 2; i + 1 < argc; i += 2) {
@@ -629,7 +676,7 @@ int main(int argc, char **argv) {
     NVNqueueBuilder qb = {{0}}; API(nvnQueueBuilderSetDefaults)(&qb); API(nvnQueueBuilderSetDevice)(&qb, &device); CHECK(API(nvnQueueInitialize)(&queue, &qb));
     new_pool(&cmdpool, &cmdmem, CMD_BYTES); new_pool(&datapool, &datamem, DATA_BYTES);
     data_ga = API(nvnMemoryPoolGetBufferAddress)(&datapool);
-    guest_untouched(); used_by_device(); callback_timing(); totk_slots(); release(); call_guard(); call_redirect(); call_host_reuse(); call_cached_control(); control_accounting(); copy_then_reuse(); spanning(); lm3_patch(); pool_binds_no_cmd_memory(); interned(); replayable(argv[0]);
+    guest_untouched(); used_by_device(); callback_timing(); totk_slots(); release(); call_guard(); call_redirect(); call_host_reuse(); call_cached_control(); control_accounting(); copy_then_reuse(); spanning(); lm3_patch(); pool_binds_no_cmd_memory(); interned(); replayable(argv[0]); nested_frames();
     API(nvnQueueFinish)(&queue);
     API(nvnMemoryPoolFinalize)(&cmdpool); API(nvnMemoryPoolFinalize)(&datapool); API(nvnQueueFinalize)(&queue); API(nvnDeviceFinalize)(&device);
     printf("✓ t_nvn_cmdshadow：%u 条断言（10 组：游戏内存不动、设备口径已用、回调时机、王国之泪排槽、覆盖释放、复制后重用、跨段跨块、录后改写句柄、池绑定不占命令内存、回放放回影子块）\n", checks);
