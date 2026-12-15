@@ -777,8 +777,6 @@ class Context:
         # 空间预检没过、玩家点「仍然继续」重交的出包任务（library.check_pack_space）：只认布尔值、只给 Mac 打包 / 打 iPhone 包
         if "spaceOverride" in request and (not isinstance(request["spaceOverride"], bool) or request.get("operation") not in ("build", "ipa")):
             raise Failure("spaceOverride 仅支持 Mac 打包（build）与打 iPhone 包（ipa）任务的布尔值。")
-        if "withoutShaders" in request and (not isinstance(request["withoutShaders"], bool) or request.get("operation") not in ("build", "ipa")):
-            raise Failure("withoutShaders 仅支持 Mac 打包（build）与打 iPhone 包（ipa）任务的布尔值。")
         # 同一次出包后面还有平台（pack/contracts/README.md「同一次出包后面还有平台」）：只给打 iPhone 包，只认布尔值
         if "followUp" in request and (not isinstance(request["followUp"], bool) or request.get("operation") != "ipa"):
             raise Failure("followUp 仅支持打 iPhone 包（ipa）任务的布尔值。")
@@ -1270,8 +1268,6 @@ class Context:
         #   照旧交给系统；只有启动器按 --control 测试实例起（S2ARM_CONTROL=1）时也静默
         if getattr(self, "operation", None) != "launch" or os.environ.get("S2ARM_CONTROL") == "1":
             env["S2A_CRASH_QUIET"] = "1"
-        if self.r.get("withoutShaders") is True:   # 玩家明说不带着色器库也出（Linux 缺离线着色器时的确认页 / 控制口 withoutShaders；pack/orch/oneclick_win.py no_shader_gate）
-            env["S2A_NO_SHADER_LIB_OK"] = "1"
         if self.r.get("spaceOverride") is True:   # 玩家点过「仍然继续」：直连阶段开工前的空间复核也只打黄（pack/jobs/space_rule.py）
             env["S2A_SPACE_OVERRIDE"] = "1"
         gid = self.r.get("gameId")

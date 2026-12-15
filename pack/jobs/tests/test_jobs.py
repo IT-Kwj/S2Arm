@@ -2459,6 +2459,38 @@ class JobsTests(unittest.TestCase):
             self.assertEqual(library.evict_extracts(self.c, skip=ids[0]), [ids[1]])
         self.assertTrue((old / "extract").exists()); self.assertFalse((new / "extract").exists())
 
+    def test_evict_extracts_drops_roots_linked_to_it(self):
+        # 12-15：存放位置不能克隆时产物根的 romfs.std 软链到共用解包。腾掉解包 → 软链到它的产物根一起删；产物根里是真文件（克隆来的）的不动
+        gid = "0100000000000303"; build = self._kept_game(gid, age=300)
+        (build / "extract/romfs.std").write_bytes(b"r" * 64)
+        linked, own = build / "k1/roots/g@v1", build / "k2/roots/g@v1"
+        linked.mkdir(parents=True); own.mkdir(parents=True)
+        os.symlink(os.path.realpath(build / "extract/romfs.std"), linked / "romfs.std"); (own / "romfs.std").write_bytes(b"r" * 64)
+        with patch.object(library, "_disk_free", lambda p: 0):
+            self.assertEqual(library.evict_extracts(self.c), [gid])
+        self.assertFalse((build / "extract").exists())
+        self.assertFalse((build / "k1/roots").exists(), "软链到被删解包的产物根要一起删")
+        self.assertTrue((own / "romfs.std").is_file(), "自带真文件的产物根不动")
+
+    def test_reusable_root_drops_linked_roots_when_extract_invalid(self):
+        # 12-15 二审：同键、解包还在但校验不过（接着要删掉重解）→ romfs.std 软链过去的产物根丢掉按冷出；解包校验过 / 产物根是真文件 → 复用
+        import build as b
+        with tempfile.TemporaryDirectory() as d:
+            ext = Path(d) / "extract"; ext.mkdir(); (ext / "romfs.std").write_bytes(b"r" * 64)
+            for linked, unpack_ok, want in ((True, True, True), (True, False, False), (False, False, True)):
+                roots = Path(d) / "roots"; v = roots / "g@v1"; v.mkdir(parents=True)
+                if linked:
+                    with patch.object(layout.share_std(self.c), "_clone", lambda s_, t_: False):
+                        layout.share_std(self.c).share(str(ext / "romfs.std"), str(v / "romfs.std"))
+                else:
+                    (v / "romfs.std").write_bytes(b"r")
+                with patch.object(layout, "current_root", lambda c, p: v if v.is_dir() else None):
+                    got = b.reusable_root(self.c, roots, "g", unpack_ok)
+                self.assertEqual(got is not None, want, (linked, unpack_ok))
+                self.assertEqual(roots.exists(), want, (linked, unpack_ok))
+                if roots.exists():
+                    layout.remove_tree(roots)
+
     def test_kept_room_counts_the_image_still_to_be_written(self):
         # 剩 30 GB、这款 9 GB：写完剩 21 ≥ 20 → 不边写边删；11 GB：写完剩 19 → 照旧边写边删；量不出 → 照旧
         game = self.game(packages=[self.package()])
@@ -3621,6 +3653,52 @@ class JobsTests(unittest.TestCase):
                 self.customize_game(**fields)
         custom = library.game_custom(self.c, "0100000000010000")
         self.assertEqual((custom["name"], custom["cover"]), ("好名字", None))
+
+    @staticmethod
+    def nacp_bytes(names):
+        """{语言槽: 名字} → 0x4000 字节旧格式 control.nacp（每项 0x300，名字在前 0x200）"""
+        out = bytearray(0x4000)
+        for i, n in names.items():
+            b = n.encode("utf-8"); out[i * 0x300:i * 0x300 + len(b)] = b
+        return bytes(out)
+
+    def test_ui_title_follows_interface_language(self):
+        """#2560：游戏库显示名跟界面语言；期望按夹具手写（13 繁「繁名」、14 简「简名」）"""
+        gid = "0100000000010000"
+        atomic(self.c.library / "catalog.json", dict(schema=1, games=[dict(id=gid, name="简名", display="", packages=[], hidden=False,
+                                                                            names={"zh-Hans": "简名", "zh-Hant": "繁名"})]))
+        game = self.c.catalog()["games"][0]
+        title = lambda lang: library.ui_title(Context(dict(self.request, **({"uiLanguage": lang} if lang else {}))), game)
+        self.assertEqual(title("zh-Hant"), "繁名")
+        self.assertEqual(title("zh-Hans"), "简名")
+        self.assertEqual(title("en"), "简名")   # 没有英文标题：用库里原来的名字
+        self.assertEqual(title(None), "简名")   # 旧客户端不带界面语言：同上
+        self.customize_game(name="我改的")
+        self.assertEqual(title("zh-Hant"), "我改的")   # 玩家改过名：不随界面语言换
+        self.assertEqual(library.pick_title({"zh-Hans": "简名"}, "zh-Hant"), "简名")   # 只有简体标题：繁体界面退到简体
+        self.assertEqual(library.pick_title({"zh-Hant": "繁名", "en": "Name"}, "ja"), "繁名")   # 没有日文标题：按简→繁→英
+        self.assertEqual(library.pick_title({"de": "Name DE"}, "zh-Hant"), "")   # 都不在规则里：空串，调用方用原名
+
+    def test_shell_title_rule_matches_jobs(self):
+        """手机 App 游戏库的取标题规则（Catalogue.swift）与作业层 pick_title 同一张表（#2560：三处同一规则）"""
+        import re
+        src = (Path(__file__).resolve().parents[3] / "shell/Sources/S2ArmShellHost/Catalogue.swift").read_text(encoding="utf-8")
+        body = src[src.index("static let uiPrefer"):src.index("static let nacpSlot")]
+        swift = {k: tuple(re.findall(r'"([^"]+)"', v)) for k, v in re.findall(r'"([^"]+)": \[([^\]]*)\]', body)}
+        self.assertEqual(swift, library.UI_PREFER)
+        fb = re.search(r"static let titleFallback = \[([^\]]*)\]", src).group(1)
+        self.assertEqual(tuple(re.findall(r'"([^"]+)"', fb)), library.TITLE_FALLBACK)
+
+    def test_heal_title_names_backfills_from_built_nacp(self):
+        """旧库只记了简中名：从已有产物的 control.nacp 补各语言标题，补过的不再动"""
+        gid = "0100000000010000"
+        atomic(self.c.library / "catalog.json", dict(schema=1, games=[dict(id=gid, name="简名", display="", packages=[], hidden=False)]))
+        self.assertEqual(layout.heal_title_names(self.c), 0)   # 还没出过包、没有 control.nacp：不补
+        nacp = self.c.library / "games" / gid / "current" / "ctl" / "control.nacp"
+        nacp.parent.mkdir(parents=True); nacp.write_bytes(self.nacp_bytes({13: "繁名", 14: "简名", 0: "Name"}))
+        self.assertEqual(layout.heal_title_names(self.c), 1)
+        self.assertEqual(self.c.catalog()["games"][0]["names"], {"en": "Name", "zh-Hant": "繁名", "zh-Hans": "简名"})
+        self.assertEqual(layout.heal_title_names(self.c), 0)
 
     def test_container_custom_lists_custom_and_default_entries(self):
         import ipa

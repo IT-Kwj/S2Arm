@@ -48,13 +48,14 @@ static id<MTLFunction> pull_fn(NvShader *vs) {   // 拉取入口（pull_entry）
 // 本笔的布局块：流基址按 4 字节对齐、低位并进属性偏移（dm_fetch 在元素对齐时按整字读）；没落在任何池里的流，它的属性读 0（同零缓冲）。只填本笔顶点着色器读的流。
 //   深度位取这支顶点着色器载入时的深度模式（vs->load_depth_zero：它的精确管线用的 main0 / main0_z 就按它选，拉取管线与之同约定；游戏改深度模式后程序在下一次取用时
 //   按新模式重载（prog_get_ptr / prog_depth_stale），新 vs 带新值）。每笔现填现绑（pull_bind），不缓存，拉取管线不因深度模式重建
-static void pull_layout_fill(pull_layout *L, NvShader *vs) {
+static void pull_layout_span(pull_layout *L, NvShader *vs, uint32_t *limit) {
     memset(L, 0, sizeof *L); uint32_t lo[16] = {0};
     L->depth_zero = vs && vs->load_depth_zero ? 1u : 0u;
     for (int st = 0; st < 16; st++) {
         uint64_t addr = S.vbuf[st].address, gpu, pav; void *mb; uint64_t mo;
         if (!addr || !gpu_addr_want(addr, 1, S.vbuf[st].size, &mb, &mo, &gpu, &pav)) continue;
         L->s[st].base = gpu & ~3ull; lo[st] = (uint32_t)(gpu & 3); L->s[st].stride = S.stream[st].stride; L->s[st].divisor = S.stream[st].divisor;
+        if (limit) limit[st] = (uint32_t)MIN((uint64_t)UINT32_MAX, MIN(pav, S.vbuf[st].size) + lo[st]);
     }
     for (int a = 0; a < 16 && a < S.nattr; a++) {
         va_st v = S.attr[a];
@@ -62,6 +63,7 @@ static void pull_layout_fill(pull_layout *L, NvShader *vs) {
         v.offset += lo[v.stream]; memcpy(&L->attr[a], &v, 4);
     }
 }
+static void pull_layout_fill(pull_layout *L, NvShader *vs) { pull_layout_span(L, vs, NULL); }
 static void pull_bind(id en, NvShader *vs) {   // en：Metal 4 渲染编码器（变量用 id，tools/mtl4_baseline.txt 棘轮）
     pull_layout L; pull_layout_fill(&L, vs);
     __unsafe_unretained id<MTLBuffer> ab; size_t off = arena_alloc_u(sizeof L, &ab);

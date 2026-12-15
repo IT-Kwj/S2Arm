@@ -75,6 +75,11 @@ struct s2a_vk_device {
     PFN_vkResetQueryPoolEXT reset_query_pool;
     int pipeline_creation_feedback_enabled; // 逻辑设备已启用 EXT，或有效 Vulkan 版本已达 1.3
     int graphics_pipeline_library_enabled;
+    // VK_KHR_dynamic_rendering：仅 GPL 开启且显式开 debug.s2a.nvk_gpl_dynrender=1 时启用；
+    // 未开时 Stock/Mali/默认 Turnip 零扩展变更。
+    int dynamic_rendering_enabled;
+    PFN_vkCmdBeginRenderingKHR cmd_begin_rendering;
+    PFN_vkCmdEndRenderingKHR cmd_end_rendering;
     int pipeline_creation_cache_control_enabled; // VK_EXT_pipeline_creation_cache_control + pipelineCreationCacheControl 已启用（非阻塞缓存命中探测）
     int imageless_framebuffer_enabled;   // 逻辑设备实际开启 KHR 扩展及 imagelessFramebuffer 特性。
     int image_format_list_enabled;   // 启用了 VK_KHR_image_format_list（应用 apiVersion 1.1，1.2 核心的格式列表结构要靠这条扩展；保 Adreno UBWC 用）

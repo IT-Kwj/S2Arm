@@ -45,7 +45,7 @@ from pack.orch.dirrename import rename_dir  # noqa: E402  目录改名带 Window
 from pack.container_custom import apply_custom  # noqa: E402
 from pack.onphone.inproc import run_py  # noqa: E402  仓库脚本进程内跑（不起子进程）
 from pack.shell import manifest as shell_manifest  # noqa: E402
-from pack.display_name import NoTitle, ascii_display_name, display_name, localized_names, nacp_path, title  # noqa: E402
+from pack.display_name import NoTitle, ascii_display_name, display_name, localized_names, nacp_path, title, title_names  # noqa: E402
 from module_order import load_order  # noqa: E402  Horizon 装载序（main → subsdk0..N → sdk）：排序规则只有这一份
 import struct  # noqa: E402
 
@@ -401,7 +401,7 @@ def program_image(gid):
 
 def cmd_program(a):
     """壳（只取随包表清单、核壳编号）+ 一款产物根 / 程序件 → <out>/{S2AImages-<游戏号>.dylib, Games/<游戏号>/}；先写同目录临时名、整目录改名就位。
-    out 已存在报红（不覆盖）。打印一行 JSON：{"gid", "image", "ast", "name", "display_version"}（游戏名 / 界面版本同容器目录清单的读法，读不到给空串）"""
+    out 已存在报红（不覆盖）。打印一行 JSON：{"gid", "image", "ast", "name", "names", "display_version"}（游戏名 / 界面版本同容器目录清单的读法，读不到给空串）"""
     _, tables, _ = shell_checked(a.shell)
     root, out = Path(a.root), Path(a.out)
     check_root(root)
@@ -428,9 +428,11 @@ def cmd_program(a):
         raise
     try:
         name = title(str(root))
-    except NoTitle:
-        name = ""
-    print(json.dumps(dict(gid=gid, image=program_image(gid), ast=ast, name=name, display_version=display_version(root) or ""), ensure_ascii=False))
+        with open(nacp_path(str(root)), 'rb') as f:
+            names = title_names(f.read())   # 各语言标题：手机 App 游戏库按界面语言选（同容器目录清单）
+    except (NoTitle, OSError):
+        name, names = "", {}
+    print(json.dumps(dict(gid=gid, image=program_image(gid), ast=ast, name=name, names=names, display_version=display_version(root) or ""), ensure_ascii=False))
 
 
 def cmd_container(a):
@@ -481,6 +483,10 @@ def cmd_container(a):
             except NoTitle as e:
                 red(f"{gid} 取不到游戏名：{e}")
             e = dict(title_id=gid, name=name, **compat)
+            with open(nacp_path(str(r)), 'rb') as f:   # 各语言标题：手机 App 游戏库按界面语言选（Catalogue.swift pickTitle；没有就用 name）
+                names = title_names(f.read())
+            if names:
+                e["names"] = names
             v = display_version(r)
             if v:
                 e["display_version"] = v

@@ -529,7 +529,7 @@ def program(gid, kit, shell, dest, engine_json):
     if engine_json:
         e = json.loads(Path(engine_json).read_text(encoding="utf-8"))
         packed = {k: v for k, v in (("packed_by_version", e.get("displayVersion")), ("packed_by_build", (e.get("commit") or "")[:9])) if v}
-    meta = dict(info, name=got.get("name", ""), display_version=got.get("display_version", ""),
+    meta = dict(info, name=got.get("name", ""), names=got.get("names") or {}, display_version=got.get("display_version", ""),
                 image_sha256=program_pack._sha(dest / program_pack.image_name(gid)), **packed)
     (dest / program_pack.META).write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
     cat = program_pack.catalogue(gid, meta, dest / program_pack.image_name(gid), team="")

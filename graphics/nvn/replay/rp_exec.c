@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "mono_wait.h"   // 报告读数等待上限按单调钟（nvn_be_report_settle）
 
 void nvn_hle_queue_enter(void *q);   // hle_nvn.c
 void nvn_hle_piece_begun(void);
@@ -371,10 +372,12 @@ uint64_t rp_buf_gpu_write_note_source(uint64_t, uint64_t, uint64_t, uint64_t *, 
 // 弱链接[replay]：nvn_gpu_readback_dirty_put
 // 弱链接[replay]：rp_buf_gpu_write_land_masked
 // 弱链接[replay]：rp_buf_gpu_write_note_ssbo
+// 弱链接[replay]：nvn_gpu_cmd_pass_cut_why
 #pragma weak nvn_gpu_readback_dirty_take
 #pragma weak nvn_gpu_readback_dirty_put
 #pragma weak rp_buf_gpu_write_land_masked
 #pragma weak rp_buf_gpu_write_note_ssbo
+unsigned nvn_gpu_cmd_pass_cut_why(nvn_gpu_cmd c) __attribute__((weak));
 
 static int compare_write_ref(const void *a, const void *b) {
     const struct rp_gpu_write_ref *x = a, *y = b;
@@ -759,17 +762,28 @@ int rp_split_idle_pass_draws = -1;   // 用例改它；-1 = 读开关 nvk_split_
 static void sub_split_pass(void) {
     struct rp_rec *const R = rp_rec_cur;
     const int thr = rp_split_idle_pass_draws >= 0 ? rp_split_idle_pass_draws : g_split_idle_pass_thr;
-    if (thr <= 0 || rp_split_draws <= 0 || !g_cmd || !g_sub || g_mid >= SUB_STEP - 4 || !rp_pass_is_open()) return;
+    if (thr <= 0 || rp_split_draws <= 0 || !g_cmd || !g_sub || !rp_pass_is_open()) return;
+    uint64_t nd = 0, ns = 0; rp_draw_stats(&nd, &ns);
+    if (nd - g_split_base < (uint64_t)thr || !gpu_idle()) return;
+    if (g_mid >= SUB_STEP - 4) { pf_add(RP_PERF_SPLIT_PASS_BLK_MID, 1); return; }
 #if defined(__ANDROID__) || defined(S2A_TEST_ANDROID_SPLIT)
     // 安卓：交段会把这一遍按 LOAD 收掉、下一笔重开。多采样的存 / 载带宽、影子附件要整张拷回、当前目标还挂着
     //   待折清除（park_here）——沿用长遍切分的同一组排除；切分总数也和它共用每次提交的上限。
-    // 遮挡会话不再整场排除：活动的查询由后端 nvn_gpu_cmd_pass_cut_ok（q_active）挡住；没有活动查询时交段
-    //   与按笔数交段同路，槽号由 seg_cut 续接（4.3k 笔/帧的标题每帧 13.5 段已证）。
-    if (!rp_pass_split_ok() || g_pass_cuts >= rp_split_pass_max) return;
+    // 遮挡会话不再整场排除：活动查询在通道结束时随段收掉，核心在新段取新槽，与换目标交段同路
+    //   （槽号由 seg_cut 续接、mid_done 汇总；4.3k 笔/帧的标题每帧 13.5 段已证）。
+    if (!rp_pass_split_ok()) { pf_add(RP_PERF_SPLIT_PASS_BLK_SHAPE, 1); return; }
+    if (g_pass_cuts >= rp_split_pass_max) { pf_add(RP_PERF_SPLIT_PASS_BLK_CAP, 1); return; }
 #endif
-    uint64_t nd = 0, ns = 0; rp_draw_stats(&nd, &ns);
-    if (nd - g_split_base < (uint64_t)thr || !gpu_idle()) return;
-    if (!nvn_gpu_cmd_pass_cut_ok(g_cmd)) { pf_add(RP_PERF_SPLIT_PASS_FB, 1); return; }   // 反馈快照沿用中：等它作废（屏障）再交
+    // 优先只调一次 nvn_gpu_cmd_pass_cut_why；弱符号缺席的后端退回 pass_cut_ok，阻断记入独立未知位 16u（「其他」桶）不污染「借快照」。
+    const unsigned w = nvn_gpu_cmd_pass_cut_why ? nvn_gpu_cmd_pass_cut_why(g_cmd)
+                                                : (nvn_gpu_cmd_pass_cut_ok(g_cmd) ? 0u : 16u);
+    if (w) {
+        pf_add(RP_PERF_SPLIT_PASS_FB, 1);
+        if (w & 4u) pf_add(RP_PERF_SPLIT_PASS_BLK_FB, 1);
+        if (w & 8u) pf_add(RP_PERF_SPLIT_PASS_BLK_XFB, 1);
+        if (!(w & (4u | 8u))) pf_add(RP_PERF_SPLIT_PASS_BLK_OTHER, 1);
+        return;
+    }
     g_split_base = nd; pf_add(RP_PERF_SPLIT_PASS, 1);
 #if defined(__ANDROID__) || defined(S2A_TEST_ANDROID_SPLIT)
     g_pass_cuts++;
@@ -1370,10 +1384,10 @@ void nvn_be_report_settle(const void *rec) {
     const uint64_t a = (uint64_t)(uintptr_t)rec;
     pthread_mutex_lock(&g_rpend_mu);
     if (rpend_find(a, 0) < 0) { __atomic_fetch_add(&g_rpend_n[2], 1, __ATOMIC_RELAXED); pthread_mutex_unlock(&g_rpend_mu); return; }
-    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); const uint64_t t = (uint64_t)ts.tv_nsec + g_rpend_cap_ns; ts.tv_sec += (time_t)(t / 1000000000ull); ts.tv_nsec = (long)(t % 1000000000ull);
+    const uint64_t deadline = mono_now_ns() + g_rpend_cap_ns;   // 单调钟：墙上时间校时不让它提前判等满 / 多等（mono_wait.h）
     int ok = 0;
     g_rpend_waiting++;
-    while (!(ok = rpend_find(a, 0) < 0) && pthread_cond_timedwait(&g_rpend_cv, &g_rpend_mu, &ts) != ETIMEDOUT) { }
+    while (!(ok = rpend_find(a, 0) < 0) && mono_cond_wait_until(&g_rpend_cv, &g_rpend_mu, deadline) != ETIMEDOUT) { }
     g_rpend_waiting--;
     if (!ok) ok = rpend_find(a, 0) < 0;
     __atomic_fetch_add(&g_rpend_n[ok ? 0 : 1], 1, __ATOMIC_RELAXED);

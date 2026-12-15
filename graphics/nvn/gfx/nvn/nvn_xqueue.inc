@@ -1,3 +1,4 @@
+#include "mono_wait.h"   // owed 等待截止按单调钟
 // ---------- Cross-queue event ordering (nvn_be_submit; included by nvn_mtl.m after nvn_be_exec) ----------
 // NVN has several queues that run side by side; a command buffer orders itself after another queue's work with WaitEvent, and the other queue's SignalEvent may be submitted later.
 // Here every queue is replayed into the one Metal queue, in the order the game submits. A wait whose signal was not replayed yet cannot be honoured in place (the GPU would wait
@@ -230,9 +231,9 @@ static int xq_owed_locked(const void *s, void **q) { for (int i = 0; i < g_nxq; 
 int nvn_be_xq_owed(const void *s, void **q) { pthread_mutex_lock(&g_xq_mu); int r = xq_owed_locked(s, q); pthread_mutex_unlock(&g_xq_mu); return r; }
 // SyncWait on an owed fence: wait up to ns for it to be published; 1 = published
 int nvn_be_xq_owed_wait(const void *s, uint64_t ns) {
-    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); uint64_t t = (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec + ns; ts.tv_sec = (time_t)(t / 1000000000ull); ts.tv_nsec = (long)(t % 1000000000ull);
+    const uint64_t dl = mono_now_ns() + ns;   // 单调钟（mono_wait.h）
     pthread_mutex_lock(&g_xq_mu); int r = 0;
-    while ((r = !xq_owed_locked(s, NULL)) == 0) if (pthread_cond_timedwait(&g_xq_cv, &g_xq_mu, &ts)) { r = !xq_owed_locked(s, NULL); break; }
+    while ((r = !xq_owed_locked(s, NULL)) == 0) if (mono_cond_wait_until(&g_xq_cv, &g_xq_mu, dl)) { r = !xq_owed_locked(s, NULL); break; }
     pthread_mutex_unlock(&g_xq_mu); return r;
 }
 // QueueWaitSync(q, s) with s owed by owner: q's later submissions go behind owner's parked work

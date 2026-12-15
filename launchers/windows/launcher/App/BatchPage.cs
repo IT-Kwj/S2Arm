@@ -265,7 +265,7 @@ public sealed partial class EnvironmentWindow
             var count = batchDraft.Count(r => r.Platforms.Length > 0);
             var start = Primary(T("batch.start").Replace("{0}", count.ToString()), () =>
             {
-                if (NeedsShaderConfirm && batchDraft.Any(r => r.Iphone)) _ = AskWithoutShadersAsync(T("batch.start").Replace("{0}", count.ToString()), () => _ = StartBatchAsync());
+                if (MetalMissing && batchDraft.Any(r => r.Iphone)) _ = AskInstallMetalAsync(T("batch.start").Replace("{0}", count.ToString()), () => _ = StartBatchAsync());
                 else _ = StartBatchAsync();
             }, count > 0 && !PackBusy && !libraryBusy && !batchRunning);
             AutomationId(start, "batch.start");
@@ -347,7 +347,7 @@ public sealed partial class EnvironmentWindow
     /// <summary>编排作业的计划：source = batch；选了安卓手机时带计划顶层 androidSerial（export_plan → 每一款安卓子作业的 installSerial）</summary>
     private Dictionary<string, object?> BatchExportPlan()
     {
-        var plan = ExportStream.BatchPlan(shadersAcknowledged);
+        var plan = ExportStream.BatchPlan();
         if (batchAndroidSerial is { Length: > 0 } serial) plan["androidSerial"] = serial;
         return plan;
     }

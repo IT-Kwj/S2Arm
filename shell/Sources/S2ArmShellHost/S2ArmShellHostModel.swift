@@ -194,22 +194,11 @@ public final class S2ArmShellHostModel {
             let ctl = pack.appendingPathComponent("ctl")
             let icon = ["SimplifiedChinese", "AmericanEnglish"].lazy.compactMap { try? Data(contentsOf: ctl.appendingPathComponent("icon_\($0).dat")) }.first
             NSLog("S2Arm 游戏库：%@ 在机上、不在这个 App 的清单里（别的电脑装的），显示需要重装", id)
-            return GameTile(id: id, title: nacpTitle(try? Data(contentsOf: ctl.appendingPathComponent("control.nacp"))) ?? id,
+            return GameTile(id: id, title: Catalogue.nacpTitle(ctl.appendingPathComponent("control.nacp")) ?? id,
                             icon: icon.flatMap { Artwork(id: id + ".icon", data: $0) },
                             state: .broken(reason: shellText("Reinstall from the original computer"),
                                            detail: shellText("This game was installed from another computer. Its saves and game data are still on this iPhone; in S2Arm on that computer, click “Export…” for this game, tick this iPhone and start to bring it back.")))
         }
-    }
-
-    /// NACP 标题：16 种语言各 0x300 字节（名字占前 0x200）；中文界面先取简体中文（14）再英文（0），否则反过来
-    static func nacpTitle(_ data: Data?) -> String? {
-        guard let data, data.count >= 16 * 0x300 else { return nil }
-        let order = Locale.preferredLanguages.first?.hasPrefix("zh") == true ? [14, 0] : [0, 14]
-        for i in order {
-            let start = data.startIndex + i * 0x300
-            if let t = String(data: data[start ..< start + 0x200].prefix { $0 != 0 }, encoding: .utf8), !t.isEmpty { return t }
-        }
-        return nil
     }
 
     /// 重判各款装机阶段（建好、回前台、解完、宿主说明里「重新检查」后，库开着时每秒一次）：

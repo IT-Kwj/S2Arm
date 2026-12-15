@@ -142,7 +142,7 @@ public struct LibraryView: View {
             ZStack(alignment: .topLeading) {
                 if layout.isCoverFlow, let selected { CoverFlowBackdrop(game: selected.game) } else { ShellPalette.background.ignoresSafeArea() }
                 if games.isEmpty {
-                    EmptyLibraryView()
+                    EmptyLibraryView(packOnPhone: guardedActions.onPackOnPhone)
                         .overlay(alignment: .top) {   // S2Arm: the version for screenshots and the player (#623), level with the chips
                             HStack(spacing: 10) {
                                 LibraryVersionBadge().layoutPriority(-1)

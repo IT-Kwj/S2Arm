@@ -125,8 +125,8 @@ elif mut == "skip-war-dep":
 elif mut == "skip-drawtex-check":
     p = mdir / "backend_vulkan_pass_overlap.inc"
     s = p.read_text()
-    old = '    if (k == c->open_att_n) return 1;\n    if (c->pending_pass.renderPass) { open_att_flush(c, PO_STAT_FLUSH_BIND); return 1; }'
-    new = '    return 1;\n    if (c->pending_pass.renderPass) { open_att_flush(c, PO_STAT_FLUSH_BIND); return 1; }'
+    old = '    if (k == c->open_att_n) return 1;\n    if (c->pending_pass_on) { open_att_flush(c, PO_STAT_FLUSH_BIND); return 1; }'
+    new = '    return 1;\n    if (c->pending_pass_on) { open_att_flush(c, PO_STAT_FLUSH_BIND); return 1; }'
     assert s.count(old) == 1, mut
     p.write_text(s.replace(old, new))
 elif mut == "3d-slice-overlap":

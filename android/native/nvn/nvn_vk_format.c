@@ -6,6 +6,7 @@
 #include "nvn_vattr_i2f.h"
 #include "nvn_fmt_info.h"
 #include "include/nvn.h"
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -244,12 +245,12 @@ VkFormat nvn_vk_format(uint32_t f) {
     case NVN_FORMAT_RGBA_ASTC_10x10_SRGB: return VK_FORMAT_ASTC_10x10_SRGB_BLOCK;
     case NVN_FORMAT_RGBA_ASTC_12x10_SRGB: return VK_FORMAT_ASTC_12x10_SRGB_BLOCK;
     case NVN_FORMAT_RGBA_ASTC_12x12_SRGB: return VK_FORMAT_ASTC_12x12_SRGB_BLOCK;
-    // UI2F / I2F：整数存储、顶点取样时转换成 float（Metal vconv_i2f 同义，200 → 200.0）。Vulkan USCALED/SSCALED 语义相同
-    // （同为不归一化整数→float），但驱动实现不可信：#2945 作者真机（22081212C，Adreno 730）上 RGBA16_SSCALED 取数出错，
-    // Iggy 矢量字形整字消失，改走 CPU 解码后完整；vivo Adreno 830 上同格式取数正确（顶点着色器写回对拍，±32 / 200 原样）。
-    // 设备报支持也不能信，所以这里的映射只作存储事实兜底，顶点路径不消费它：nvn_vattr_must_cpu_decode 把 0x51–0x68
-    // 全部 UI2F/I2F 钉成必须 CPU 解码（与 Metal vconv_i2f 同范围），转成 float 后经 R32G32B32A32_SFLOAT 合成 binding 进 shader。
-    // 贴图路径由 expand 指到同宽 float 格式。RGB10A2_UI2F/I2F 不在此列（Metal vconv_i2f 同样不含；没有取数出错的读数）。
+    // UI2F / I2F：整数存储、顶点取样时转换成 float（Metal vconv_i2f 同义，200 → 200.0）。
+    // 32 位 UI2F/I2F 无 Vulkan 等价格式，恒走 CPU 解码；8/16 位对应 Vulkan USCALED/SSCALED，
+    // 但 #2945 表明部分驱动（如 22081212C / Adreno 730 的 RGBA16_SSCALED）不能只凭能力位轻信。
+    // 因此缺省掩码为 0（全走 CPU 解码），会话开启时由启动行为探针（nvn_vk_vattr_probe.inc）实测每个 8/16 位格式：
+    // 通过的位由 nvn_vattr_must_cpu_decode 放行原生 USCALED/SSCALED，未通过的格式自动回退 CPU 解码。
+    // 贴图路径由 expand 指到同宽 float 格式。RGB10A2_UI2F/I2F 不在此列（Metal vconv_i2f 同样不含）。
     case NVN_FORMAT_R8_UI2F: return VK_FORMAT_R8_USCALED;
     case NVN_FORMAT_R8_I2F: return VK_FORMAT_R8_SSCALED;
     case NVN_FORMAT_R16_UI2F: return VK_FORMAT_R16_USCALED;
@@ -515,10 +516,71 @@ static void vattr_i2f32(const uint8_t *src, float *out, int n, int is_signed) {
     }
 }
 
-// 顶点路径必须走 CPU 解码的 NVN 格式（区间判定见 nvn_vattr_i2f.h）。
-// 返回 1 = 顶点路径必须解码（回放层 cpu_decode_streams 据此合成 RGBA32F 流；它按弱链接取这个导出符号）。
+// 8/16 位 UI2F/I2F（共 16 种）启动行为探针表与全局通过掩码（缺省 0 = 全部保守走 CPU 解码；
+// 32 位 UI2F/I2F 不在此表，恒走 CPU 解码）。
+static const struct {
+    uint32_t nvn_fmt;
+    VkFormat vk_fmt;
+    uint8_t comps, bits, is_signed;
+} k_vattr_scaled[NVN_VK_VATTR_SCALED_N] = {
+    {NVN_FORMAT_R8_UI2F,     VK_FORMAT_R8_USCALED,           1,  8, 0},
+    {NVN_FORMAT_R8_I2F,      VK_FORMAT_R8_SSCALED,           1,  8, 1},
+    {NVN_FORMAT_R16_UI2F,    VK_FORMAT_R16_USCALED,          1, 16, 0},
+    {NVN_FORMAT_R16_I2F,     VK_FORMAT_R16_SSCALED,          1, 16, 1},
+    {NVN_FORMAT_RG8_UI2F,    VK_FORMAT_R8G8_USCALED,         2,  8, 0},
+    {NVN_FORMAT_RG8_I2F,     VK_FORMAT_R8G8_SSCALED,         2,  8, 1},
+    {NVN_FORMAT_RG16_UI2F,   VK_FORMAT_R16G16_USCALED,       2, 16, 0},
+    {NVN_FORMAT_RG16_I2F,    VK_FORMAT_R16G16_SSCALED,       2, 16, 1},
+    {NVN_FORMAT_RGB8_UI2F,   VK_FORMAT_R8G8B8_USCALED,       3,  8, 0},
+    {NVN_FORMAT_RGB8_I2F,    VK_FORMAT_R8G8B8_SSCALED,       3,  8, 1},
+    {NVN_FORMAT_RGB16_UI2F,  VK_FORMAT_R16G16B16_USCALED,    3, 16, 0},
+    {NVN_FORMAT_RGB16_I2F,   VK_FORMAT_R16G16B16_SSCALED,    3, 16, 1},
+    {NVN_FORMAT_RGBA8_UI2F,  VK_FORMAT_R8G8B8A8_USCALED,     4,  8, 0},
+    {NVN_FORMAT_RGBA8_I2F,   VK_FORMAT_R8G8B8A8_SSCALED,     4,  8, 1},
+    {NVN_FORMAT_RGBA16_UI2F, VK_FORMAT_R16G16B16A16_USCALED, 4, 16, 0},
+    {NVN_FORMAT_RGBA16_I2F,  VK_FORMAT_R16G16B16A16_SSCALED, 4, 16, 1},
+};
+
+static _Atomic uint32_t g_vattr_scaled_ok_mask;
+
+int nvn_vk_vattr_scaled_index(uint32_t nvn_format) {
+    if (nvn_format < NVN_FORMAT_R8_UI2F || nvn_format > NVN_FORMAT_RGBA32_I2F) return -1;
+    const unsigned rel = nvn_format - (unsigned)NVN_FORMAT_R8_UI2F;
+    const unsigned pair = rel >> 1;      // 0..11: (R/RG/RGB/RGBA) × (8/16/32)
+    const unsigned wid = pair % 3u;      // 0=8b, 1=16b, 2=32b
+    if (wid == 2u) return -1;            // 32 位无 scaled 等价物
+    return (int)((pair / 3u) * 4u + wid * 2u + (rel & 1u));
+}
+
+int nvn_vk_vattr_scaled_entry(int idx, uint32_t *nvn_format, VkFormat *vk_format,
+                              int *comps, int *bits, int *is_signed) {
+    if (idx < 0 || idx >= NVN_VK_VATTR_SCALED_N) return 0;
+    if (nvn_format) *nvn_format = k_vattr_scaled[idx].nvn_fmt;
+    if (vk_format)  *vk_format  = k_vattr_scaled[idx].vk_fmt;
+    if (comps)      *comps      = k_vattr_scaled[idx].comps;
+    if (bits)       *bits       = k_vattr_scaled[idx].bits;
+    if (is_signed)  *is_signed  = k_vattr_scaled[idx].is_signed;
+    return 1;
+}
+
+void nvn_vk_vattr_set_scaled_ok_mask(uint32_t mask) {
+    atomic_store_explicit(&g_vattr_scaled_ok_mask, mask & ((1u << NVN_VK_VATTR_SCALED_N) - 1u), memory_order_release);
+}
+
+uint32_t nvn_vk_vattr_scaled_ok_mask(void) {
+    return atomic_load_explicit(&g_vattr_scaled_ok_mask, memory_order_acquire);
+}
+
+// 顶点路径是否必须走 CPU 解码的唯一判定来源：
+// - 非 UI2F/I2F 返回 0；
+// - 32 位 UI2F/I2F 恒返回 1（无 Vulkan scaled 格式）；
+// - 8/16 位 UI2F/I2F 仅当启动行为探针通过（对应掩码位为 1）时返回 0，其余返回 1。
 int nvn_vattr_must_cpu_decode(uint32_t nvn_format) {
-    return nvn_vattr_is_i2f(nvn_format);
+    if (!nvn_vattr_is_i2f(nvn_format)) return 0;
+    const int idx = nvn_vk_vattr_scaled_index(nvn_format);
+    if (idx < 0) return 1;
+    const uint32_t mask = atomic_load_explicit(&g_vattr_scaled_ok_mask, memory_order_acquire);
+    return ((mask >> (unsigned)idx) & 1u) ? 0 : 1;
 }
 
 int nvn_vattr_cpu_decode(uint32_t nvn_format, const uint8_t *src, float out[4]) {

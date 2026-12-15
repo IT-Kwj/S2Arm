@@ -13,6 +13,7 @@
 // 一次提交必须带着它之前录的全部内容。参数拷不了的调用（带不认识的 pNext 链）等队列清空后直接调。
 // 生产者不止一条线程（回放线程、呈现线程），每条记录在自旋锁里写。
 #include "../../../runtime/include/s2a_mono_wait.h"
+#include "nvn_vk_thread.h"   // nvk_driver_thread_create（宿主单测直接 include 本文件，不经 backend_vulkan.c）
 #include <errno.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -677,8 +678,17 @@ static void dq_run_timed(const dq_rec_hdr *h) {
         }
     }
 }
+// 致命行现场（runtime/src/crash_android_fatal.inc 弱引用，行尾 dq_op=）：崩在录制线程时报它正在回放哪条调用（D-2TJD：驱动在 dq_run 里读空指针，
+//   致命行只有驱动内偏移，看不出是哪种命令）。别的线程回 NULL。信号处理里调：只读两个原子量和常量名字表，不拿锁不分配
+static _Atomic uintptr_t g_dq_rec_self;
+const char *s2a_vk_dq_fatal_op(void) {
+    if (atomic_load_explicit(&g_dq_rec_self, memory_order_relaxed) != (uintptr_t)pthread_self()) return NULL;
+    const unsigned op = atomic_load_explicit(&g_dq_cur_op, memory_order_relaxed);
+    return op < OP_N ? g_dq_names[op] : "?";
+}
 static void *dq_recorder_main(void *arg) {
     (void)arg; 
+    atomic_store_explicit(&g_dq_rec_self, (uintptr_t)pthread_self(), memory_order_relaxed);
 #ifdef __ANDROID__
     pthread_setname_np(pthread_self(), "s2a-vk-record");
     if (s2a_android_set_thread_nice) s2a_android_set_thread_nice(-2);
@@ -1105,13 +1115,12 @@ static void vk_dq_init(VkDevice dev) {
     uint8_t *ring = malloc(dq_RING);
     if (!ring) { VKLOG("【红】两级回放：队列内存分配失败，回放线程自己录"); return; }
     { pthread_condattr_t ca; pthread_condattr_init(&ca); pthread_condattr_setclock(&ca, CLOCK_MONOTONIC); pthread_cond_init(&g_dq_cv, &ca); pthread_condattr_destroy(&ca); }   // 录制线程起来之前：没有人睡在它上面
-    pthread_t t; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    pthread_t t;
     void *creator = NULL;
 #ifdef __ANDROID__
     creator = (void *)(intptr_t)gettid();
 #endif
-    int rc = pthread_create(&t, &at, dq_recorder_main, creator);
-    pthread_attr_destroy(&at);
+    int rc = nvk_driver_thread_create(&t, dq_recorder_main, creator, 1);   // 首遇管线当场建：会进驱动编译器
     if (rc) { free(ring); VKLOG("【红】两级回放：录制线程起不来，回放线程自己录"); return; }
     g_dq_rec_th = t;
     g_dq_ring = ring;
@@ -1248,6 +1257,7 @@ static DQ_U void dq_direct_barrier(VkCommandBuffer cb, VkPipelineStageFlags src,
 #define vkCmdResolveImage w_vkCmdResolveImage
 #define vkCmdFillBuffer w_vkCmdFillBuffer
 #define vkCmdEndRenderPass w_vkCmdEndRenderPass
+#define vkCmdEndRendering w_vkCmdEndRendering
 #define vkCmdDrawIndexed w_vkCmdDrawIndexed
 #define vkCmdDraw w_vkCmdDraw
 #define vkCmdDispatchIndirect w_vkCmdDispatchIndirect
@@ -1256,6 +1266,7 @@ static DQ_U void dq_direct_barrier(VkCommandBuffer cb, VkPipelineStageFlags src,
 #define vkCmdBindVertexBuffers w_vkCmdBindVertexBuffers
 #define vkCmdBindIndexBuffer w_vkCmdBindIndexBuffer
 #define vkCmdBeginRenderPass w_vkCmdBeginRenderPass
+#define vkCmdBeginRendering w_vkCmdBeginRendering
 #define vkCmdBeginQuery w_vkCmdBeginQuery
 #define vkDestroyBuffer w_vkDestroyBuffer
 #define vkDestroyImage w_vkDestroyImage

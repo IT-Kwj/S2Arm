@@ -732,6 +732,23 @@ def folder_stamp(c, game):
     return hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest() if rows else None
 
 
+def reusable_root(c, roots, gid, unpack_ok):
+    """现行产物根能不能复用 → 版本目录 / None。产物根的 romfs.std 软链到共用解包（存放位置不能克隆）时，解包一变它就不能用：
+    已断 / 已换内容（解包被腾掉、重做过），或解包校验不过（unpack_ok 假：接着 ensure_extract 会删掉重解）→ 整个丢掉 roots 按冷出，
+    不留到 root_begin 才报红、白跑一次失败（12-15）"""
+    cur = layout.current_root(c, Path(roots) / (gid + layout.CURRENT))
+    if cur is None:
+        return None
+    why = layout.std_link_broken(c, cur)
+    if not why and not unpack_ok and (Path(cur) / "romfs.std").is_symlink():
+        why = "共用解包校验不过、要重新解包，软链过去的 romfs.std 会跟着变"  # 非玩家句
+    if not why:
+        return cur
+    print(f"[s2a] 产物根不能复用：{why}；丢掉产物根，从解包冷出", file=sys.stderr, flush=True)  # 非玩家句
+    layout.remove_tree(Path(roots))
+    return None
+
+
 def extract_valid(c, game):
     """共用解包目录能不能直接复用：快照里的所选包身份与现在相同、文件逐个对得上（只看大小与类型，不读内容）"""
     base = shared_dir(c, game)
@@ -1135,7 +1152,8 @@ def prepare(c):
         # 会复用缓存的步：共用解包快照对得上 → 解包；现行镜像就是从这一份产物根（同样的代码、工具、输入）出的（game.json imageKey）→ 改写与准备资源、
         #   直连库（各阶段按键跳过）。直连库若其实要重出（跑局知识等变了，DirectWatcher 看到直连临时版本），当场改回冷步
         unpack_ok = extract_valid(c, game)
-        warm = layout.game_info(c, game["id"]).get("imageKey") == key and layout.current_root(c, root / "roots" / (game["id"] + layout.CURRENT)) is not None
+        cur_root = reusable_root(c, root / "roots", game["id"], unpack_ok)
+        warm = layout.game_info(c, game["id"]).get("imageKey") == key and cur_root is not None
         ms.plan(c, size_gb, "build_dual", reused=(["unpack"] if unpack_ok else []) + (["refresh", "analyze", "direct"] if warm else []))
         logs = c.logs / c.task
         make_dirs(logs)

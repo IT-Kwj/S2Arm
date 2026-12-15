@@ -6,6 +6,9 @@
 #include "nvn2_cmd.h"   // p_multi_draw
 
 const char *rp_op_name(uint32_t op);   // 录制命令名（"OP_DRAW" …）；范围外返回 "OP_?"
+// 一行给出游戏看到的地址、宿主后备地址以及两侧都合法的长度。只在锁内枚举，不外借池对象。
+struct rp_pool_range { uint64_t guest, cpu, bytes; };
+int rp_pool_ranges(struct rp_pool_range *out, int cap, uint64_t *epoch);
 int rp_pool_count(void);                // 已登记的内存池个数
 uint64_t rp_pool_fast_hits(void);       // 调用线程的快路命中累计（只读；测试与调优观测点）
 void rp_pool_memo_stats(uint64_t *hits, uint64_t *lookups);   // 池查找的线程内备忘（rp_entry.c）：调用线程自己的累计命中数、查找数
@@ -201,7 +204,9 @@ enum { RP_PERF_SUBMIT_NS, RP_PERF_COMMIT_NS, RP_PERF_SUBS, RP_PERF_WAIT_NS, RP_P
        RP_PERF_WAIT_FAKED_N,   // 实验开关 nvk_sync_lag 下「没真等」的等待次数（量重叠上限用，画面可能错）
        RP_PERF_SPLIT_IDLE,     // 显卡空着时提早交的段数（nvk_split_idle）
        RP_PERF_SPLIT_PASS,     // 显卡空着时在通道中间交的段数（nvk_split_pass）
-       RP_PERF_SPLIT_PASS_FB,  // 想在通道中间交、因为反馈快照沿用中没交的次数
+       RP_PERF_SPLIT_PASS_FB,  // 想在通道中间交、被后端挡住没交的合计次数（兼容旧读数口径）
+       RP_PERF_SPLIT_PASS_BLK_FB, RP_PERF_SPLIT_PASS_BLK_XFB, RP_PERF_SPLIT_PASS_BLK_OTHER,
+       RP_PERF_SPLIT_PASS_BLK_SHAPE, RP_PERF_SPLIT_PASS_BLK_CAP, RP_PERF_SPLIT_PASS_BLK_MID,   // 通道中间交段空等期阻断分账：借快照 / 变换反馈 / 其他（含不在通道或弱符号退回）；形态不符 / 切分达上限 / 中间值不足
        RP_PERF_IDLE_GAME_NS, RP_PERF_IDLE_REPLAY_NS, RP_PERF_IDLE_SUBMIT_NS,   // 显卡空着的时间（CPU 侧估计）按原因分：等游戏发下一次提交 / 等回放录到交段 / 交后端（清空录制队列 + vkQueueSubmit）
        RP_PERF_TEX_LOG_N, RP_PERF_TEX_LOG_EV, RP_PERF_TEX_LOG_FALLBACK,   // CPU 贴图内容按脏页日志核对的次数 / 读到的事件数 / 日志不可用、退回整张逐页比的次数
        RP_PERF_TEX_UNARMED,    // CPU 贴图上传时有页加保护没落地（被并发的解保护挡住）：这次上传不算同步，下一次必重传

@@ -65,6 +65,16 @@ static void compute_library_numeric(void) {
 }
 
 int lp_prepared_facts_test(void) {
+    // 同一个程序换任意一个池，原来固化的数组长度和上界都不能复用。
+    struct lp_memo pool = {.tex_n = 77, .samp_n = 5}, ordinary = {0};
+    struct s2a_libpack_gfx gfx = {.texture_array_length = 77, .sampler_array_length = 5};
+    EXPECT(lp_memo_pool_matches(&pool, &gfx), "两种池长相同可复用");
+    gfx.texture_array_length++;
+    EXPECT(!lp_memo_pool_matches(&pool, &gfx), "贴图池换长必须重新特化");
+    gfx.texture_array_length--;
+    gfx.sampler_array_length++;
+    EXPECT(!lp_memo_pool_matches(&pool, &gfx), "采样器池换长必须重新特化");
+    EXPECT(lp_memo_pool_matches(&ordinary, &gfx), "不依赖整池数组时沿用模块");
     static const char *const formats[] = {"R8Unorm", "R8Uint", "R16Sint"};
     static const char *const same_class[] = {"Unknown", "R16Uint", "R8Sint"};
     static const uint8_t c1[256] = {0x12, 0x34}, other_c1[256] = {0x12, 0x56};

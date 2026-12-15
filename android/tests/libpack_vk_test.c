@@ -433,6 +433,115 @@ static void shard_lifetime(void) {
     s2a_libpack_close(lp);
 }
 
+// 合成片元程序。两条链分别用 UMin 限制索引，再把独立采样器与深度无关的 2D 图像组合。
+// 故意让旧数组长同时做 UMin 左操作数，原地覆盖常量会改掉与数组长度无关的使用点。
+static const uint32_t pool_fs[] = {
+    0x7230203, 0x10300, 0x70000, 0x26, 0x0,
+    0x20011u, 1,
+    0x6000bu, 1, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0,
+    0x3000eu, 0, 1,
+    0x5000fu, 4, 2, 0x6e69616du, 0,
+    0x30010u, 2, 7,
+    0x70005u, 3, 0x745f7066u, 0x635f6432u, 0x345f3062u, 0x30303030u, 0x303030u,
+    0x70005u, 4, 0x735f7066u, 0x3062635fu, 0x3030345fu, 0x30303030u, 48,
+    0x40047u, 3, 34, 0,
+    0x40047u, 3, 33, 16,
+    0x40047u, 4, 34, 0,
+    0x40047u, 4, 33, 22,
+    0x20013u, 5,
+    0x30021u, 6, 5,
+    0x40015u, 7, 32, 0,
+    0x40015u, 8, 32, 1,
+    0x30016u, 9, 32,
+    0x40017u, 10, 9, 2,
+    0x40017u, 11, 9, 4,
+    0x4002bu, 9, 12, 0,
+    0x5002cu, 10, 13, 12, 12,
+    0x4002bu, 7, 14, 0x100000u,
+    0x4002bu, 7, 15, 0xfffffu,
+    0x4002bu, 7, 16, 4096,
+    0x4002bu, 7, 17, 4095,
+    0x90019u, 18, 9, 1, 0, 0, 0, 1, 0,
+    0x3001bu, 19, 18,
+    0x2001au, 20,
+    0x4001cu, 21, 18, 14,
+    0x4001cu, 22, 20, 16,
+    0x40020u, 23, 0, 18,
+    0x40020u, 24, 0, 20,
+    0x40020u, 25, 0, 21,
+    0x40020u, 26, 0, 22,
+    0x4003bu, 25, 3, 0,
+    0x4003bu, 26, 4, 0,
+    0x50036u, 5, 2, 0, 6,
+    0x200f8u, 27,
+    0x7000cu, 7, 28, 1, 38, 14, 15,
+    0x4007cu, 8, 29, 28,
+    0x50041u, 23, 30, 3, 29,
+    0x4003du, 18, 31, 30,
+    0x7000cu, 7, 32, 1, 38, 16, 17,
+    0x4007cu, 8, 33, 32,
+    0x50041u, 24, 34, 4, 33,
+    0x4003du, 20, 35, 34,
+    0x50056u, 19, 36, 31, 35,
+    0x50057u, 11, 37, 36, 13,
+    0x100fdu,
+    0x10038u,
+};
+
+static void test_pool_arrays(void) {
+    const char *json =
+        "{\"key\":\"1032547698badcfe_b\",\"stage\":\"ps\",\"dm_ctl\":\"1032547698badcfe\",\"bindings\":["
+        "{\"msl_name\":\"fp_t2d_cb0_40000000\",\"kind\":\"tex\",\"reg\":null,\"arg_id\":2},"
+        "{\"msl_name\":\"fp_s_cb0_40000000\",\"kind\":\"?\",\"arg_id\":3}]}";
+    const char *profile = "{\"capabilities\":{\"supportsShaderNonUniformIndexing\":true}}";
+    int pool_used = 0;
+    struct s2a_libpack_gfx gfx = { .profile_json = profile, .profile_bytes = strlen(profile), .uses_pool_arrays = &pool_used };
+    for (int mode = 0; mode < 8; mode++) {
+        uint32_t fs[sizeof pool_fs / 4]; memcpy(fs, pool_fs, sizeof fs);
+        gfx.texture_array_length = mode == 1 ? 0 : mode == 2 ? 65535 : 37;
+        gfx.sampler_array_length = mode == 6 ? 4097 : 9;
+        gfx.profile_bytes = mode == 3 ? 0 : strlen(profile);
+        for (size_t i = 5; i < sizeof fs / 4; i += fs[i] >> 16) {
+            if (mode == 7 && (fs[i] & 65535) == SpvOpConstant && fs[i+3] == 1048575) fs[i+3]--;
+            if (mode == 4 && (fs[i] & 65535) == SpvOpExtInst) fs[i+4] = 41; // UMax 不能当 UMin
+            if (mode == 5 && (fs[i] & 65535) == SpvOpDecorate && fs[i+2] == SpvDecorationBinding && fs[i+3] == 22)
+                fs[i+3] = 28;
+        }
+        uint8_t *j = NULL; size_t n = 0; char why[192] = "";
+        int rc = c0_program(&gfx, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, json, fs, sizeof fs, &j, &n, why, sizeof why);
+        if (mode) {
+            CHECK(rc == S2A_LIBPACK_REJECT && !j, "池长、能力、上下限或绑定无法证明时拒绝整池版");
+        } else {
+            if (rc) printf("pool array: %s\n", why);
+            CHECK(rc == S2A_LIBPACK_HIT && j && pool_used, "图形库直接采用成对的整池数组");
+            struct fd_program out = {0};
+            if (j) {
+                CHECK(!nvn_vk_program_parse_graphics(j, n, &out, why, sizeof why), "整池数组进入共用解析器");
+                int tex = 0, samp = 0;
+                for (int k = 0; k < out.binding_count; k++) {
+                    struct fd_binding *b = &out.bindings[k];
+                    tex += b->pool == 1 && b->binding == 16 && b->count == 37;
+                    samp += b->pool == 2 && b->binding == 22 && b->count == 9;
+                }
+                CHECK(tex == 1 && samp == 1, "整池数组按实际池长建两种描述符");
+                const uint32_t *p = (const uint32_t *)out.stage[1].spirv;
+                uint32_t val[64] = {0}; int arrays = 0, clamps = 0, marks = 0;
+                for (size_t i = 5; i < out.stage[1].spirv_bytes/4; i += p[i] >> 16) {
+                    unsigned op = p[i] & 65535;
+                    if (op == SpvOpConstant && p[i+2] < 64) val[p[i+2]] = p[i+3];
+                    if (op == SpvOpTypeArray && p[i+3] < 64) arrays += val[p[i+3]] == (arrays ? 9u : 37u);
+                    if (op == SpvOpExtInst && p[i+5] < 64 && p[i+6] < 64)
+                        clamps += val[p[i+5]] == (clamps ? 4096u : 1048576u) && val[p[i+6]] == (clamps ? 8u : 36u);
+                    if (op == SpvOpDecorate && p[i+2] == SpvDecorationNonUniform) marks++;
+                }
+                CHECK(arrays == 2 && clamps == 2 && marks == 5, "数组长、UMin 独立特化，指针、加载和组合值都标记 NonUniform");
+                nvn_vk_program_free(&out);
+            }
+        }
+        free(j);
+    }
+}
+
 int main(void) {
     const char *tmp = getenv("TMPDIR"); if (!tmp || !*tmp) tmp = "/tmp";
     char tmpl[TMPL_CAP];
@@ -578,6 +687,23 @@ int main(void) {
         int rc = s2a_libpack_program_v1(lp, keys, 0x3 /* vs|fs */, NULL, 1, "sha256-aaa", "closure-x", &j, &jl, w, sizeof w);
         CHECK(rc == 0 && j && jl == strlen((const char *)j), "vs+fs program → HIT, NUL-terminated v1 bytes");
         CHECK(s2a_libpack_hits() == h0 + 1, "hit counter +1");
+        {   // 顶点段写存储（这份 _b.spv 带可写 sbuf reg7）× 本机档案 supportsVertexStoreAndAtomics：
+            //   假 → 拒收、来由 vertex_stores_unsupported、计数 +1（12-08 MateBook 库件交给驱动必建不成、绘制被跳过）；真 → 照常命中
+            static const char P_OFF[] = "{\"schema\":\"x\",\"capabilities\":{\"supportsVertexStoreAndAtomics\":false}}";
+            static const char P_ON[] = "{\"schema\":\"x\",\"capabilities\":{\"supportsVertexStoreAndAtomics\":true}}";
+            const struct s2a_libpack_gfx g_off = { .topology = "Triangles", .profile_json = P_OFF, .profile_bytes = sizeof P_OFF - 1 }, g_on = { .topology = "Triangles", .profile_json = P_ON, .profile_bytes = sizeof P_ON - 1 };
+            uint8_t *vj = NULL; size_t vjl = 0; char vw[192] = ""; const uint64_t r0 = s2a_libpack_vertex_stores_refused();
+            CHECK(s2a_libpack_program_v1(lp, keys, 0x3, &g_off, 1, "sha256-aaa", "closure-x", &vj, &vjl, vw, sizeof vw) == -1 && !vj
+                  && strstr(vw, "vertex_stores_unsupported") && s2a_libpack_vertex_stores_refused() == r0 + 1,
+                  "顶点写存储、设备不支持 → REJECT（来由 vertex_stores_unsupported、计数 +1）");
+            if (!strstr(vw, "vertex_stores_unsupported")) printf("  来由：%s\n", vw);
+            CHECK(s2a_libpack_program_v1(lp, keys, 0x3, &g_on, 1, "sha256-aaa", "closure-x", &vj, &vjl, vw, sizeof vw) == 0 && vj,
+                  "顶点写存储、设备支持 → HIT");
+            free(vj);
+            CHECK(s2a_libpack_profile_vertex_stores(P_OFF, sizeof P_OFF - 1) == 0 && s2a_libpack_profile_vertex_stores(P_ON, sizeof P_ON - 1) == 1
+                  && s2a_libpack_profile_vertex_stores("{\"supportsVertexStoreAndAtomics\":false}", 37) == 1 && s2a_libpack_profile_vertex_stores(NULL, 0) == 1,
+                  "档案判据只认 capabilities.supportsVertexStoreAndAtomics；没有 = 不按它拒");
+        }
         CHECK(has(j, "\"schema\":\"s2a-direct-program-v1\""), "v1 schema tag");
         CHECK(has(j, "\"contract\":\"s2a-direct-program-content-v1\""), "content contract tag");
         CHECK(has(j, "\"kind\":\"graphics\""), "graphics kind");
@@ -1482,6 +1608,7 @@ int main(void) {
     {
         snprintf(g_dir, sizeof g_dir, "%s/c0", tmpl);
         CHECK(mkdir(g_dir, 0700) == 0, "create graphics c0 pack directory");
+        test_pool_arrays();
         static const char *PS_C0_FMT =
             "{\"key\":\"1032547698badcfe_b\",\"stage\":\"ps\",\"dm_ctl\":\"1032547698badcfe\",\"bindings\":["
             "{\"msl_name\":\"fp_c%u\",\"kind\":\"drvcb\",\"bank\":%u,\"arg_id\":%u}]}";
@@ -1538,7 +1665,9 @@ int main(void) {
                     memcpy(fs + words, extra, sizeof extra); words += 11; fs[3] = 27;
                 }
                 if (mode == UNHANDLED && op == SpvOpLoad) {
-                    uint32_t other[] = {4u << 16 | SpvOpNot, 10, fs[3]++, 23};
+                    // 语法表不认的操作码（保留号 0xffff）：证明整份放弃、照常拷贝。原先用 OpNot 当例子，
+                    //   12-15 纯取值运算整类进了语法表（libpack_fout.h），OpNot 取值不影响读集，不再算不认得。
+                    uint32_t other[] = {4u << 16 | 0xffffu, 10, fs[3]++, 23};
                     memcpy(fs + words, other, sizeof other); words += 4;
                 }
             }

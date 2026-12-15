@@ -60,6 +60,9 @@ jobs:
           persist-credentials: false
       - name: 系统包（lavapipe / validation / SPIR-V 工具 / profiles 层构建依赖）
         run: |
+          # runner 镜像自带 packages.microsoft.com 的源，本作业一个包也不从它装；它偶发 403 / 未签名时 apt-get update 整步退出 100
+          #   （12-15 main f343b753c 的 contract-sim main-2of3，同一轮另两片照常）。先摘掉这个源，第三方源出问题不再连带本作业
+          grep -rl 'packages.microsoft.com' /etc/apt/sources.list.d/ | sudo xargs -r rm -f
           sudo apt-get update -q
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
             mesa-vulkan-drivers vulkan-validationlayers vulkan-tools glslc spirv-tools libvulkan-dev \

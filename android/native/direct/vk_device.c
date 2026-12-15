@@ -295,7 +295,8 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     enabled_features.textureCompressionASTC_LDR = features.textureCompressionASTC_LDR;
     enabled_features.textureCompressionBC = features.textureCompressionBC;
     enabled_features.occlusionQueryPrecise = features.occlusionQueryPrecise;
-    enabled_features.vertexPipelineStoresAndAtomics = features.vertexPipelineStoresAndAtomics;
+    // debug.s2a.nvk_vstores=0：装成没有顶点写存储的设备（天玑 / 小米 O3 的 Mali 一档），在有这项特性的手机上验顶点存储拆分
+    enabled_features.vertexPipelineStoresAndAtomics = features.vertexPipelineStoresAndAtomics && prop_int("debug.s2a.nvk_vstores", 1) != 0;
     enabled_features.fragmentStoresAndAtomics = features.fragmentStoresAndAtomics;
     enabled_features.shaderTessellationAndGeometryPointSize = features.shaderTessellationAndGeometryPointSize;
     enabled_features.shaderStorageImageMultisample = features.shaderStorageImageMultisample;
@@ -459,6 +460,15 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
         has_device_extension(out->physical, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
+    // VK_KHR_dynamic_rendering：仅 GPL 可用且显式开 debug.s2a.nvk_gpl_dynrender=1 时启用（暂默认 0）。
+    // 应用按 Vulkan 1.1 建，必须同时满足并启用前置依赖链 KHR_create_renderpass2 -> KHR_depth_stencil_resolve -> KHR_dynamic_rendering。
+    const int want_dynr = prop_int("debug.s2a.nvk_gpl_dynrender", 0) != 0;
+    const int probe_dynr = probe_gpl && want_dynr &&
+        has_device_extension(out->physical, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME) &&
+        has_device_extension(out->physical, VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME) &&
+        has_device_extension(out->physical, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+    VkPhysicalDeviceDynamicRenderingFeatures dynr = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES};
     // 变换反馈（NVN transform feedback）：列出扩展才查特性位；启用后直连编译器按控制段布局出 Xfb，后端录 Begin / End（rp_draw.c）
     const int has_xfb = has_device_extension(out->physical, VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME);
     VkPhysicalDeviceTransformFeedbackFeaturesEXT xfb = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT};
@@ -481,6 +491,7 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
         if (has_hqr) { *tail = &hqr; tail = &hqr.pNext; *tail = NULL; }
         if (has_cache_ctl) { *tail = &cache_ctl_supported; tail = &cache_ctl_supported.pNext; *tail = NULL; }
         if (probe_gpl) { *tail = &gpl; tail = &gpl.pNext; *tail = NULL; }
+        if (probe_dynr) { *tail = &dynr; tail = &dynr.pNext; *tail = NULL; }
         if (has_xfb) { *tail = &xfb; tail = &xfb.pNext; *tail = NULL; }
         query.pNext = &draw_parameters;
         if (out->has_swapchain_maintenance1) {
@@ -544,7 +555,7 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     const int want_cache_ctl = prop_int("debug.s2a.nvk_pipe_cache_ctl", 1) != 0;
     const int cache_ctl_enable = want_cache_ctl && has_cache_ctl &&
                                  cache_ctl_supported.pipelineCreationCacheControl == VK_TRUE;
-    const char *device_ext[31];
+    const char *device_ext[36];
     uint32_t device_ext_count = 0;
     if (fault.deviceFault) device_ext[device_ext_count++] = VK_EXT_DEVICE_FAULT_EXTENSION_NAME;
     if (hqr_enable) device_ext[device_ext_count++] = VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME;
@@ -554,10 +565,19 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     const int pipe_feedback_ext = !pipe_feedback_core &&
         has_device_extension(out->physical, VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME);
     if (pipe_feedback_ext) device_ext[device_ext_count++] = VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME;
+    const int enable_dynr = probe_dynr && gpl.graphicsPipelineLibrary == VK_TRUE && dynr.dynamicRendering == VK_TRUE;
     const uint32_t gpl_ext_at = device_ext_count;
+    uint32_t gpl_ext_n = 0;
     if (gpl.graphicsPipelineLibrary) {
         device_ext[device_ext_count++] = VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME;
         device_ext[device_ext_count++] = VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME;
+        gpl_ext_n += 2;
+        if (enable_dynr) {
+            device_ext[device_ext_count++] = VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME;
+            device_ext[device_ext_count++] = VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME;
+            device_ext[device_ext_count++] = VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME;
+            gpl_ext_n += 3;
+        }
     }
     if (cache_ctl_enable) device_ext[device_ext_count++] = VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME;
     // apiVersion=1.1，不能拿物理设备支持 1.3 当作应用已启用核心 NONE。
@@ -844,17 +864,22 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     if (gpl.graphicsPipelineLibrary) {
         gpl.pNext = (void *)device_info.pNext;
         device_info.pNext = &gpl;
+        if (enable_dynr) {
+            dynr.pNext = (void *)device_info.pNext;
+            device_info.pNext = &dynr;
+        }
     }
     VkResult device_result = vkCreateDevice(out->physical, &device_info, NULL, &out->device);
     if (gpl.graphicsPipelineLibrary &&
         (device_result == VK_ERROR_FEATURE_NOT_PRESENT || device_result == VK_ERROR_EXTENSION_NOT_PRESENT ||
          device_result == VK_ERROR_INITIALIZATION_FAILED)) {
-        // 驱动公布的可选 GPL 能力仍可能在逻辑设备创建时拒绝，只撤这两个扩展及其 feature。
-        const uint32_t tail = device_info.enabledExtensionCount - gpl_ext_at - 2;
-        memmove(device_ext + gpl_ext_at, device_ext + gpl_ext_at + 2, tail * sizeof device_ext[0]);
-        device_info.enabledExtensionCount -= 2;
+        // 驱动公布的可选 GPL（及挂靠其上的 dynrender dynamic_rendering）仍可能在逻辑设备创建时拒绝，成组撤回。
+        const uint32_t tail = device_info.enabledExtensionCount - gpl_ext_at - gpl_ext_n;
+        memmove(device_ext + gpl_ext_at, device_ext + gpl_ext_at + gpl_ext_n, tail * sizeof device_ext[0]);
+        device_info.enabledExtensionCount -= gpl_ext_n;
         device_info.pNext = gpl.pNext;
         gpl.graphicsPipelineLibrary = VK_FALSE;
+        dynr.dynamicRendering = VK_FALSE;
         S2A_DLOG("[s2a] vk graphics pipeline library: device create rejected (%d), retry without GPL\n", (int)device_result);
         device_result = vkCreateDevice(out->physical, &device_info, NULL, &out->device);
     }
@@ -889,6 +914,86 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     fprintf(stderr, "[s2a] vk graphics pipeline library: vendor=0x%04x driver=0x%08x source=%s want=%d probe=%d enabled=%d\n",
             out->properties.vendorID, out->properties.driverVersion, gpl_prop_set ? "property" : "default",
             want_gpl, probe_gpl, out->graphics_pipeline_library_enabled);
+    if (out->graphics_pipeline_library_enabled && enable_dynr && dynr.dynamicRendering == VK_TRUE) {
+        const uint32_t eff = s2a_vk_effective_api(out->properties.apiVersion);
+        out->cmd_begin_rendering = (PFN_vkCmdBeginRenderingKHR)s2a_vk_dev_entry(out->device, eff, VK_API_VERSION_1_3,
+            "vkCmdBeginRendering", 1, "vkCmdBeginRenderingKHR");
+        out->cmd_end_rendering = (PFN_vkCmdEndRenderingKHR)s2a_vk_dev_entry(out->device, eff, VK_API_VERSION_1_3,
+            "vkCmdEndRendering", 1, "vkCmdEndRenderingKHR");
+        out->dynamic_rendering_enabled = out->cmd_begin_rendering && out->cmd_end_rendering;
+    }
+    fprintf(stderr, "[s2a] vk dynamic rendering (GPL): want=%d probe=%d enabled=%d\n",
+            want_dynr, probe_dynr, out->dynamic_rendering_enabled);
+    {   // 只读能力全景探测（绝不改动已启用扩展/特性与 Stock 渲染路径）：记录物理设备 GPL / EDS / 动态渲染扩展与特性能力
+        const int has_gpl_ext = has_device_extension(out->physical, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+                                has_device_extension(out->physical, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+        const int has_eds1_ext = has_device_extension(out->physical, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+        const int has_eds2_ext = has_device_extension(out->physical, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
+        const int has_eds3_ext = has_device_extension(out->physical, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
+        const int has_vids_ext = has_device_extension(out->physical, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
+        const int has_dynr_ext = has_device_extension(out->physical, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) ||
+                                 s2a_vk_effective_api(out->properties.apiVersion) >= VK_API_VERSION_1_3;
+        VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT ro_gpl = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT };
+        VkPhysicalDeviceExtendedDynamicStateFeaturesEXT ro_eds1 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT };
+        VkPhysicalDeviceExtendedDynamicState2FeaturesEXT ro_eds2 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT };
+        VkPhysicalDeviceExtendedDynamicState3FeaturesEXT ro_eds3 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT };
+        VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT ro_vids = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT };
+        VkPhysicalDeviceDynamicRenderingFeatures ro_dynr = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES };
+        VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT ro_gpl_props = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT };
+        if (out->properties.apiVersion >= VK_API_VERSION_1_1) {
+            void *fchain = NULL;
+            if (has_gpl_ext) { ro_gpl.pNext = fchain; fchain = &ro_gpl; }
+            if (has_eds1_ext) { ro_eds1.pNext = fchain; fchain = &ro_eds1; }
+            if (has_eds2_ext) { ro_eds2.pNext = fchain; fchain = &ro_eds2; }
+            if (has_eds3_ext) { ro_eds3.pNext = fchain; fchain = &ro_eds3; }
+            if (has_vids_ext) { ro_vids.pNext = fchain; fchain = &ro_vids; }
+            if (has_dynr_ext) { ro_dynr.pNext = fchain; fchain = &ro_dynr; }
+            if (fchain) {
+                VkPhysicalDeviceFeatures2 fq = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = fchain };
+                vkGetPhysicalDeviceFeatures2(out->physical, &fq);
+            }
+            if (has_gpl_ext) {
+                VkPhysicalDeviceProperties2 pq = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &ro_gpl_props };
+                vkGetPhysicalDeviceProperties2(out->physical, &pq);
+            }
+        }
+        fprintf(stderr,
+                "[s2a] vk gpl caps (readonly): gpl_ext=%d gpl_feat=%d fast_link=%d indep_interp=%d "
+                "eds1=%d/%d eds2=%d/%d(logic=%d,patch=%d) "
+                "eds3=%d(poly=%d,smp=%d,smask=%d,a2c=%d,a2o=%d,lop=%d,cb_en=%d,cb_eq=%d,cb_wm=%d,dclamp=%d,dclip=%d,dneg1=%d) "
+                "vids=%d/%d dyn_rend=%d/%d max_sets=%u max_dyn_ubo=%u\n",
+                has_gpl_ext, ro_gpl.graphicsPipelineLibrary == VK_TRUE,
+                ro_gpl_props.graphicsPipelineLibraryFastLinking == VK_TRUE,
+                ro_gpl_props.graphicsPipelineLibraryIndependentInterpolationDecoration == VK_TRUE,
+                has_eds1_ext, ro_eds1.extendedDynamicState == VK_TRUE,
+                has_eds2_ext, ro_eds2.extendedDynamicState2 == VK_TRUE,
+                ro_eds2.extendedDynamicState2LogicOp == VK_TRUE,
+                ro_eds2.extendedDynamicState2PatchControlPoints == VK_TRUE,
+                has_eds3_ext,
+                ro_eds3.extendedDynamicState3PolygonMode == VK_TRUE,
+                ro_eds3.extendedDynamicState3RasterizationSamples == VK_TRUE,
+                ro_eds3.extendedDynamicState3SampleMask == VK_TRUE,
+                ro_eds3.extendedDynamicState3AlphaToCoverageEnable == VK_TRUE,
+                ro_eds3.extendedDynamicState3AlphaToOneEnable == VK_TRUE,
+                ro_eds3.extendedDynamicState3LogicOpEnable == VK_TRUE,
+                ro_eds3.extendedDynamicState3ColorBlendEnable == VK_TRUE,
+                ro_eds3.extendedDynamicState3ColorBlendEquation == VK_TRUE,
+                ro_eds3.extendedDynamicState3ColorWriteMask == VK_TRUE,
+                ro_eds3.extendedDynamicState3DepthClampEnable == VK_TRUE,
+                ro_eds3.extendedDynamicState3DepthClipEnable == VK_TRUE,
+                ro_eds3.extendedDynamicState3DepthClipNegativeOneToOne == VK_TRUE,
+                has_vids_ext, ro_vids.vertexInputDynamicState == VK_TRUE,
+                has_dynr_ext, ro_dynr.dynamicRendering == VK_TRUE,
+                out->properties.limits.maxBoundDescriptorSets,
+                out->properties.limits.maxDescriptorSetUniformBuffersDynamic);
+    }
     out->pipeline_creation_cache_control_enabled = cache_ctl_enable;
     S2A_DLOG("[s2a] vk pipeline cache control: ext=%d feature=%d want=%d enabled=%d\n",
              has_cache_ctl, cache_ctl_supported.pipelineCreationCacheControl == VK_TRUE,

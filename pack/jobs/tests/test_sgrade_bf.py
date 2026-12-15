@@ -253,6 +253,75 @@ class IosInputsImage(unittest.TestCase):
             self.assertEqual((root / "aoc/1/data").read_bytes(), b"dlc payload")
 
 
+class CopyRangeDiskFull(unittest.TestCase):
+    """12-15：从 game.img 拷 RomFS 段写满盘 → 不预检、写满当场报缺多少 / 哪块盘 / 哪个文件，并删掉半截文件；
+    虚拟 IMG 的 romfs.std 克隆不了（exFAT）→ 软链源，不整份拷。期望手写"""
+    def test_enospc_reports_and_removes_partial(self):
+        class Zeros:   # 假 game.img：一段 20 GB 的 RomFS（读不完、不占盘）
+            def seek(self, n): pass
+            def read(self, n): return bytes(n)
+        with tempfile.TemporaryDirectory() as d:
+            dst = Path(d) / "src" / "romfs.std"
+            real_open = open
+            class Full:   # 写进第一块 4 MiB 后盘满
+                def __init__(self, f): self.f, self.n = f, 0
+                def __enter__(self): return self
+                def __exit__(self, *a): self.f.close()
+                def write(self, b):
+                    self.n += 1
+                    if self.n > 1: raise OSError(28, "No space left on device", str(dst))
+                    self.f.write(b)
+            fake = lambda p, mode="r", *a, **k: Full(real_open(p, mode, *a, **k)) if "w" in mode else real_open(p, mode, *a, **k)
+            with patch.object(sgrade_bf, "open", fake, create=True), self.assertRaises(Failure) as cm:
+                sgrade_bf._copy_range(Zeros(), 0, 20 * 10**9, dst)
+            e, msg = cm.exception, str(cm.exception)
+            self.assertEqual(e.code, "disk_full")
+            self.assertIn("romfs.std", msg)
+            self.assertIn("共 20.0 GB", msg)
+            self.assertIn("还差约 20.0 GB", msg)   # 20e9 − 4 MiB
+            self.assertIn(f"所在的盘是 {sgrade_bf._mount_of(d)}", msg)
+            self.assertFalse(dst.exists(), "写了一半的文件要删掉")
+
+    def test_truncated_img_removes_partial(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "game.img"; src.write_bytes(b"x" * 100)
+            dst = Path(d) / "romfs.std"
+            with open(src, "rb") as f, self.assertRaises(Failure):
+                sgrade_bf._copy_range(f, 0, 200, dst)
+            self.assertFalse(dst.exists())
+
+    def test_clone_shares_std_instead_of_copying(self):
+        # 临时产物根克隆：romfs.std 不交给 clonedir（它跟随软链 / 克隆不了就整拷），走 share——卷不能克隆时是带身份记录的软链，不整份拷
+        import layout
+        c = types.SimpleNamespace(engine=str(Path(sgrade_bf.__file__).resolve().parents[2]))
+        share = layout.share_std(c)
+        with tempfile.TemporaryDirectory() as d:
+            src, dst = Path(d) / "src", Path(d) / "roots" / "g@sgbf"
+            (src / "exefs").mkdir(parents=True); (src / "exefs/main").write_bytes(b"m"); (src / "romfs.std").write_bytes(b"r" * 4096)
+            dst.parent.mkdir()
+            with patch.object(share, "_clone", lambda s_, d_: False):   # 模拟 exFAT：不能克隆
+                sgrade_bf._clone(c, src, dst)
+            std = dst / "romfs.std"
+            self.assertTrue(std.is_symlink()); self.assertEqual(os.readlink(std), os.path.realpath(src / "romfs.std"))
+            self.assertTrue((dst / share.REC).is_file()); self.assertIsNone(share.check(str(dst)))
+            self.assertEqual((dst / "exefs/main").read_bytes(), b"m")
+            # 源本身是软链（ios_inputs 建的）：照样只建软链到真实文件
+            dst2 = Path(d) / "roots" / "g@b"
+            with patch.object(share, "_clone", lambda s_, d_: False):
+                sgrade_bf._clone(c, dst, dst2)
+            self.assertEqual(os.readlink(dst2 / "romfs.std"), os.path.realpath(src / "romfs.std"))
+
+    def test_broken_std_link_is_red_not_missing(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "r"; root.mkdir(); os.symlink(str(Path(d) / "gone.std"), root / "romfs.std")
+            with self.assertRaises(Failure) as cm:
+                sgrade_bf._has_romfs(root)
+            self.assertIn("断了的软链", str(cm.exception))
+            c = types.SimpleNamespace(engine=str(Path(sgrade_bf.__file__).resolve().parents[2]))
+            with self.assertRaises(Failure):
+                sgrade_bf._clone(c, root, Path(d) / "x")
+
+
 class IosInputsLoose(unittest.TestCase):
     """#1961：旧版出包留下的散文件形态（.pack/romfs/ + index.tsv，没有 game.img）也是原料——原先回 (None, 'none')，「更新这款」误报「游戏文件不在了」"""
 

@@ -30,13 +30,12 @@ python3 -I -S -B pack/jobs/target_main.py --request <0600-请求文件>
 （`library.check_pack_space`）不足也不拦，只记一条 `disk_full` 警告诊断，任务记录
 `space.override=true`；真写满由出包中途的磁盘写满识别报错。其他操作或非布尔值拒绝。
 
-## 不带着色器库也出（12-11）
+## 缺 Metal 工具（12-15）
 
-`operation` 为 `build` / `ipa` 时可选 `withoutShaders: true`：这台电脑出不了着色器库
-（Linux 没装好 Darling + Apple Metal Toolchain）时，玩家明说不带着色器库也出才出；没有它，
-出包一开头就停、说明缺什么怎么装（`pack/orch/oneclick_win.py no_shader_gate`，错误码
-`metal_unavailable`）。导出编排的计划里同名字段原样带给 Mac / iPhone / Apple TV 子作业。
-其他操作或非布尔值拒绝。Windows 缺 Metal 不经这里：由启动器出包前的确认页告知、玩家自选。
+出 iPhone / iPad 包要的 Metal 工具（Windows：Metal Developer Tools；Linux：Darling + Apple Metal Toolchain）
+没就绪时，出包开工前（解包之前）就停，错误码 `metal_unavailable`，原因写缺什么、去哪装
+（`pack/orch/oneclick_win.py metal_gate`，作业层经 `--metal-check` 先问）。没有「不带着色器库也出」：
+启动器在点出包时就提示安装，装好回来接着出。
 
 ## 同一次出包后面还有平台（11-11）
 

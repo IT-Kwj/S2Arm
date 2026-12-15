@@ -125,21 +125,18 @@ class StageBudgetEnv(unittest.TestCase):
                         self.assertEqual(actual['J'], str(j))
                         self.assertEqual(actual['S2A_CPU_BAKE'], str(bake))
 
-    def test_windows_without_metal_packs_without_shader_library(self):
-        # 诊断#9478d5（11-14）：Windows 没找到 Metal 开发工具时原先整单退 75、什么都不出。物理上做得下去（product 收 dlib=None，游戏里现编），
-        #   期望手写：direct 返回 None、直连库脚本一次都没跑、说一行【黄】（带没找到的目录和「装好后重新出包」）、事件记 direct_skipped
+    def test_windows_without_metal_stops_and_says_install(self):
+        # 12-15 维护者拍板（#3235）：缺 Metal 不再「不带着色器库照出」（那条路最后核资源包必失败），直连阶段也停、说去装；直连库脚本一次都不跑
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             run = SimpleNamespace(out=root, step=lambda label, action: action(), sh=Mock(), say=Mock(), ev=Mock())
             with patch.object(oneclick_win, 'WIN', True), \
-                 patch.object(oneclick_win, 'metal_exe', return_value=root / 'nometal' / 'metal.exe'):
-                self.assertIsNone(oneclick_win.direct(run, root / 'input', 'ios', 4))
+                 patch.object(oneclick_win, 'metal_exe', return_value=root / 'nometal' / 'metal.exe'), \
+                 self.assertRaises(oneclick_win.Fail) as e:
+                oneclick_win.direct(run, root / 'input', 'ios', 4)
             run.sh.assert_not_called()
-            said = [c.args[0] for c in run.say.call_args_list]
-            self.assertEqual(len(said), 1)
-            self.assertTrue(said[0].startswith('【黄】') and str(root / 'nometal') in said[0] and '重新出包' in said[0], said[0])
-            run.ev.assert_called_once_with('direct_skipped', reason='metal_missing')
-
+            self.assertIn('需要先安装 Metal 开发工具', str(e.exception))
+            self.assertIn(str(root / 'nometal'), str(e.exception))
 
 if __name__ == '__main__':
     unittest.main()

@@ -2985,9 +2985,8 @@ def phone_game_name(c, ph, gid, names):
             dst = Path(w) / "control.nacp"
             cl = devpush_client(c, ph.udid, phone_bid(ph), w)
             if any(cl.get(f"{root}/ctl/control.nacp", dst) for root in (game_pack(gid, PACK_GAMES_ALT), game_pack(gid), game_pack_old(gid))):
-                dump = library.engine_tool(c, "ns2_dump")
-                n = dst.read_bytes()
-                return dump.nacp_title(n, 14) or dump.nacp_title(n, 0) or gid
+                dn = library.engine_tool(c, "display_name")
+                return library.pick_title(dn.title_names(dst.read_bytes()), c.r.get("uiLanguage")) or gid
     except Exception:   # noqa: BLE001 —— 名字读不到就用游戏号
         pass
     return gid
@@ -3035,6 +3034,7 @@ def push_program(cl, gid, pkg, inbox, custom=None, cat=None):
              if p.is_file() and p.name not in (program_pack.META, program_pack.KEY, program_pack.CATALOGUE)]
     if custom and custom.get("name"):
         shown["name"] = custom["name"]
+        shown.pop("names", None)   # 玩家改的名字不随界面语言换（手机按 names 选名，没有才用 name）
     if custom and custom.get("cover") and Path(custom["cover"]).is_file():
         icon = f"program/Games/{gid}/icon.jpg"
         files = [x for x in files if x[0] != icon] + [(icon, Path(custom["cover"]))]
@@ -4069,7 +4069,7 @@ def app_meta(c, gid):
     from space_rule import selected_packages
     gid = gid.upper()
     g = next((x for x in c.catalog()["games"] if str(x.get("id", "")).upper() == gid), {}) or {}
-    name = (library.game_custom(c, gid) or {}).get("name") or g.get("name") or gid
+    name = library.ui_title(c, dict(g, id=gid))   # 同游戏库显示名：改过名用改的，否则按界面语言选（#2560）
     try:
         picks = [p for p in selected_packages(g) if p.get("type") in ("base", "update")] if g.get("packages") else []
     except (KeyError, TypeError):

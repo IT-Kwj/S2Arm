@@ -69,6 +69,7 @@ uint64_t nvn_gpu_pipe_warm_hits(void) { return 0; }
 uint64_t nvn_gpu_pipe_warm_created(void) { return 0; }
 uint64_t nvn_gpu_pipe_warm_tag(nvn_gpu_pipe p) { (void)p; return 0; }
 void nvn_gpu_pipe_warm_tag_set(nvn_gpu_pipe p, uint64_t tag) { (void)p; (void)tag; }
+int nvn_vattr_must_cpu_decode(uint32_t f) { return f >= 0x51u && f <= 0x68u; }
 // 假程序表：P1 / P2 是已发布的图形程序（顶点 + 片元）
 static struct rp_prog g_progs[2];
 static int g_borrow_n;

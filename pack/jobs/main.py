@@ -199,6 +199,10 @@ def _run_request(request_path, *, context_class=Context, operation_overrides=Non
                 layout.heal_folder_names(c)
             except (OSError, ValueError) as error:
                 print(f"[s2a] 游戏文件夹改英文名没做成，下次导入 / 出包再试：{error}", file=sys.stderr, flush=True)
+            try:   # 出包刚解出 control.nacp：补各语言标题（游戏库按界面语言选名）
+                layout.heal_title_names(c)
+            except (OSError, ValueError) as error:
+                print(f"[s2a] 游戏各语言标题没补成，下次再试：{error}", file=sys.stderr, flush=True)
         # A completed save-directory swap is the commit point. A later cancel
         # signal cannot turn a committed restore into a misleading cancelled job.
         if not (c.operation == "saveRestore" and result.get("committed")):

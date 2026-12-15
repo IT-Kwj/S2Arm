@@ -1083,6 +1083,82 @@ int main(void) {
               WIFEXITED(cs) ? WEXITSTATUS(cs) : -1, WIFSIGNALED(cs) ? WTERMSIG(cs) : 0);
         munmap(R, RS + 2 * MB);
     }
+    {   // D-4WB4 离机压测：照 SDK MapAliasStack 的做法连续建 1000 条线程、穿插退出与堆源复用（iOS 卡 D-9NYB 建到 600 多条后中止）。
+        //   建线程：堆上按首次适配分一块栈（4 KB 对齐，16 KB–512 KB，16 KB 对齐与否混着，两条路径都走），栈区里随机挑目标 → MapMemory；
+        //   回 0xD401 时照 SDK：查目标（只查首页），非空闲就换位重试；首页空闲就逐块查源，有一块不是「状态 4/5/9、属性 0、权限 3」= SDK 中止（这里判红），都合格也换位重试。
+        //   退出：UnmapMemory、堆块还回首次适配表，下一条线程很可能拿到同一段。在跑的线程数在 20–120 之间来回涨落。
+        //   每步后核：在跑线程的源整段属性 1；全部退出后堆池属性全 0、栈区全空闲、常开审计 0 条红行
+        const uint64_t MB = 1ull << 20, HP = 48 * MB, SR = 256 * MB, RS = 512 * MB;
+        uint8_t *R = mmap(NULL, RS + 2 * MB, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        CHECK(R != MAP_FAILED, "线程压测：预留 512 MB 地址");
+        uint64_t b = ((uint64_t)R + 2 * MB - 1) & ~(2 * MB - 1), hz = b, az = b + 64 * MB, st = b + 128 * MB;
+        s2a_mem_test_setup(az, 64 * MB, b, RS, (void *)hz, 0); s2a_mem_test_sysres(0x2000000, 64 * MB); s2a_mem_test_stack(st, SR);
+        uint64_t r[8];
+        #define SV(n, x0, x1, x2) (memset(r, 0, sizeof r), r[0] = (x0), r[1] = (x1), r[2] = (x2), svc_mem((n), r, 0), r[0])
+        CHECK(SV(0x01, 0, HP, 0) == 0, "线程压测：堆长到 48 MB");
+        FILE *lg = tmpfile(); int saved_fd = g_s2a_logfd; if (lg) g_s2a_logfd = fileno(lg);
+        enum { NPG = 48 * 256, MAXT = 128, TOTAL = 1000 };
+        static uint8_t used[NPG];
+        struct { uint64_t src, dst, n; } th[MAXT]; int live = 0, created = 0, exited = 0, retries = 0, maxret = 0, aborts = 0, peak = 0, bad = 0;
+        uint32_t x = 0x9A11u, target = 60;
+        #define RND() (x ^= x << 13, x ^= x >> 17, x ^= x << 5, x)
+        while (created < TOTAL && !bad) {
+            if (RND() % 64 == 0) target = 20 + RND() % 101;
+            int grow = live < (int)target ? RND() % 4 != 0 : RND() % 4 == 0;
+            if (live == MAXT) grow = 0;
+            if (!live) grow = 1;
+            if (grow) {
+                const uint64_t sizes[] = {0x4000, 0x5000, 0x8000, 0x9000, 0x10000, 0x20000, 0x40000, 0x80000};
+                uint64_t n = sizes[RND() % 8], pg = n >> 12; int at = -1;
+                for (int i = 0; i + (int)pg <= NPG && at < 0; i++) {   // 首次适配：退出线程还回的块下次先被拿到
+                    int ok = 1; for (uint64_t k = 0; k < pg; k++) if (used[i + k]) { ok = 0; i += (int)k; break; }
+                    if (ok) at = i;
+                }
+                if (at < 0) { CHECK(0, "线程压测：堆池满（%d 条在跑）", live); bad = 1; break; }
+                uint64_t src = hz + ((uint64_t)at << 12), got = 0, dst = 0; int tries = 0;
+                for (;;) {
+                    dst = st + ((RND() % ((SR - n) >> 12)) << 12);
+                    got = SV(0x04, dst, src, n);
+                    if (got != 0xD401) break;
+                    s2a_meminfo d; s2a_mem_query(dst, &d);
+                    if (d.state != 0) { if (++tries > 1000) break; continue; }   // 目标已占：SDK 换位重试
+                    uint64_t p = src; s2a_meminfo q; int srcbad = 0;   // 目标空闲：SDK 逐块查源，不合格即中止
+                    while (p < src + n) { s2a_mem_query(p, &q); if (!(q.state == 4 || q.state == 5 || q.state == 9) || q.attr || q.perm != 3 || !q.size) { srcbad = 1; break; } p = q.base + q.size; }
+                    if (srcbad) { aborts++; CHECK(0, "线程压测：第 %d 条线程 SDK 会中止：源 hz+%#llx+%#llx 第一块不合格 %#llx state %u attr %u perm %u（在跑 %d、已退 %d）",
+                                                   created, (unsigned long long)(src - hz), (unsigned long long)n, (unsigned long long)(p - hz), q.state, q.attr, q.perm, live, exited); bad = 1; break; }
+                    if (++tries > 1000) break;   // 源逐块都合格：SDK 回 0 让调用方重试（目标首页空闲、后面的页撞了别的栈）
+                }
+                if (bad) break;
+                if (got) { CHECK(0, "线程压测：第 %d 条线程 MapMemory 回 %#llx（换位 %d 次）", created, (unsigned long long)got, tries); bad = 1; break; }
+                retries += tries; if (tries > maxret) maxret = tries;
+                for (uint64_t k = 0; k < pg; k++) used[at + k] = 1;
+                th[live].src = src; th[live].dst = dst; th[live].n = n; live++; created++; if (live > peak) peak = live;
+            } else {
+                int i = (int)(RND() % (uint32_t)live);
+                uint64_t got = SV(0x05, th[i].dst, th[i].src, th[i].n);
+                if (got) { CHECK(0, "线程压测：线程退出 UnmapMemory 回 %#llx", (unsigned long long)got); bad = 1; break; }
+                for (uint64_t k = 0; k < th[i].n >> 12; k++) used[((th[i].src - hz) >> 12) + k] = 0;
+                th[i] = th[--live]; exited++;
+            }
+            for (int i = 0; i < live && !bad; i++) {
+                s2a_meminfo q; s2a_mem_query(th[i].src, &q);
+                if (q.attr != 1 || q.base + q.size < th[i].src + th[i].n) { CHECK(0, "线程压测：在跑线程源 hz+%#llx 期望整段属性 1 → 实 属性 %u 段 %#llx+%#llx",
+                                                                                      (unsigned long long)(th[i].src - hz), q.attr, (unsigned long long)(q.base - hz), (unsigned long long)q.size); bad = 1; }
+            }
+        }
+        while (live && !bad) { live--; if (SV(0x05, th[live].dst, th[live].src, th[live].n)) { CHECK(0, "线程压测：收尾 UnmapMemory 失败"); bad = 1; } exited++; }
+        int attr_pages = 0, stack_busy = 0;
+        for (uint64_t p = hz; p < hz + HP; p += 0x1000) { s2a_meminfo q; s2a_mem_query(p, &q); attr_pages += q.attr != 0; }
+        for (uint64_t p = st; p < st + SR;) { s2a_meminfo q; s2a_mem_query(p, &q); if (q.state != 0) stack_busy++; if (!q.size) break; p = q.base + q.size; }
+        char lgbuf[4096] = ""; if (lg) { lseek(g_s2a_logfd, 0, SEEK_SET); ssize_t m = read(g_s2a_logfd, lgbuf, sizeof lgbuf - 1); lgbuf[m > 0 ? m : 0] = 0; g_s2a_logfd = saved_fd; fclose(lg); }
+        CHECK(!bad && attr_pages == 0 && stack_busy == 0 && !strstr(lgbuf, "【红】"),
+              "线程压测：全部退出后 期望 堆池带属性 0 页、栈区非空闲 0 段、0 条红行 → 实 %d 页、%d 段、日志「%.300s」", attr_pages, stack_busy, lgbuf);
+        printf("  线程压测：建 %d 条、退 %d 条、同时在跑峰值 %d、换位重试 %d 次（单次最多 %d）、SDK 会中止 %d 次；全退后带属性页 %d、栈区非空闲段 %d\n",
+               created, exited, peak, retries, maxret, aborts, attr_pages, stack_busy);
+        #undef RND
+        #undef SV
+        munmap(R, RS + 2 * MB);
+    }
     {   // 审计 11-01 18:00 P1-48 / P2-9（苹果栈搬移的拷贝式路径：源 / 目标不按 16 KB 宿主页对齐）。期望按语义直接写：
         //   P1-48 拷贝前对要读的一侧先报 host_write（生产 = 写跟踪「GPU 改过的子页先回写、跟踪页先解开」）：映射报源、解除报栈与源。
         //     替身在回调里把「GPU 写的值」落进内存（= 回写）：映射后栈上应见源的 GPU 值 0x5a（不是 CPU 旧值 0x11）、解除后源应见栈上的 GPU 值 0xa5（不是 0x22）；

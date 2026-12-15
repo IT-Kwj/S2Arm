@@ -830,10 +830,10 @@ void main() {{
         parse_text = (native/'nvn/nvn_vk_program_result.c').read_text(encoding='utf-8')
         shader_text = original.read_text(encoding='utf-8')
         gate = ('if (dst->kind == 3 && dst->count == 1 && dst->slot >= 72 && dst->slot < 88 && !(dst->slot & 1))\n'
-                '                dst->tex_slot = (int16_t)((dst->slot - 72) / 2);')
+                '            dst->tex_slot = (int16_t)((dst->slot - 72) / 2);')
         decl = 'if (le->src_kind == NVN_RB_IMG) sampled_decl('
         cases = [
-            ('parse-slot-unset', 'parse', gate, 'if (0)\n                dst->tex_slot = (int16_t)((dst->slot - 72) / 2);', 'maps to image slot 0'),
+            ('parse-slot-unset', 'parse', gate, 'if (0)\n            dst->tex_slot = (int16_t)((dst->slot - 72) / 2);', 'maps to image slot 0'),
             ('parse-slot-formula', 'parse', gate, gate.replace('(dst->slot - 72) / 2', '(dst->slot - 70) / 2'), 'maps to image slot 0'),
             ('parse-odd-word', 'parse', gate, gate.replace(' && !(dst->slot & 1)', ''), 'odd word 73: tex_slot stays -1'),
             ('parse-table-widened', 'parse', gate, gate.replace('dst->slot < 88', 'dst->slot < 90'), 'word 88 above the image table: tex_slot stays -1'),
