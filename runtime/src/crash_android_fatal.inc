@@ -571,6 +571,11 @@ static void s2a_android_fatal_line(int sig, uintptr_t addr, uintptr_t pc, uintpt
     }
     const char *note = s2a_fatal_note_mine();
     if (note) { s2a_w_raw(&w, " doing="); s2a_w_raw(&w, note); }
+#if defined(__ANDROID__) || defined(__OHOS__)
+    // 崩在两级回放录制线程时，正在回放的调用名（android/native/nvn/nvn_vk_dq.inc；宿主单测不链后端，同下面 s2a_vk_desc_ring_dump 只在安卓 / 鸿蒙引用）
+    { const char *s2a_vk_dq_fatal_op(void) __attribute__((weak)); const char *op = s2a_vk_dq_fatal_op ? s2a_vk_dq_fatal_op() : NULL;
+      if (op) { s2a_w_raw(&w, " dq_op="); s2a_w_raw(&w, op); } }
+#endif
     s2a_fatal_pipe_write(&w);
     // 行尾标 chained = 本次将链回旧处置（旧处置可能「认领」返回让进程续跑；不标的是恢复重放路径）。
     if (chained) s2a_w_raw(&w, " chained");

@@ -678,8 +678,17 @@ static void dq_run_timed(const dq_rec_hdr *h) {
         }
     }
 }
+// 致命行现场（runtime/src/crash_android_fatal.inc 弱引用，行尾 dq_op=）：崩在录制线程时报它正在回放哪条调用（D-2TJD：驱动在 dq_run 里读空指针，
+//   致命行只有驱动内偏移，看不出是哪种命令）。别的线程回 NULL。信号处理里调：只读两个原子量和常量名字表，不拿锁不分配
+static _Atomic uintptr_t g_dq_rec_self;
+const char *s2a_vk_dq_fatal_op(void) {
+    if (atomic_load_explicit(&g_dq_rec_self, memory_order_relaxed) != (uintptr_t)pthread_self()) return NULL;
+    const unsigned op = atomic_load_explicit(&g_dq_cur_op, memory_order_relaxed);
+    return op < OP_N ? g_dq_names[op] : "?";
+}
 static void *dq_recorder_main(void *arg) {
     (void)arg; 
+    atomic_store_explicit(&g_dq_rec_self, (uintptr_t)pthread_self(), memory_order_relaxed);
 #ifdef __ANDROID__
     pthread_setname_np(pthread_self(), "s2a-vk-record");
     if (s2a_android_set_thread_nice) s2a_android_set_thread_nice(-2);
