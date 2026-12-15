@@ -3543,6 +3543,7 @@ static void alias_dead_views(void);
 static void alias_wb_drain(int wait);
 static void tex_idle_reclaim(void);
 static void bcal_sweep_overwritten(void);
+unsigned nvn_cmd_indirect_recorded(void);   // hle_nvn.c：本局录过的间接绘制种类（位）
 int nvn_cmd_call_target(uint64_t h);   // hle_nvn.c：回放 CALL 核目标（#768338 安全阀）
 int nvn_cmd_call_resolve(uint64_t h, uint64_t *to);
 int nvn_cmd_call_resolve_rec(const void *a, uint32_t size, uint64_t *to);   // hle_nvn.c：按整条 CALL 记录解析（带设备地址时按设备地址，#1783）   // hle_nvn.c：按设备地址解析 CALL 目标（#768338 根修）
@@ -20665,9 +20666,15 @@ static const char k_ixc_msl[] =
 "  if (i >= m) return;\n"
 "  uint t = i / 3, c = i % 3, p = j.prim == 7 ? t / 2 * 4 + (c ? c + (t & 1) : 0) : j.prim == 6 ? (c ? t + c : 0) : i, x = j.rec[2] + p;\n"   // quads (q, q+1+h, q+2+h), fans (0, t+1, t+2), as the CPU expansion in draw
 "  j.out[i] = (ulong)x * j.isz + j.isz > j.ilen ? 0u : j.isz == 1 ? uint(j.ib[x]) : j.isz == 2 ? uint(((device const ushort *)j.ib)[x]) : ((device const uint *)j.ib)[x]; }\n";
+// 录制线程可以在两次提交之间首见另一种间接绘制，不能缓存否定结果。原始列表未走录制时由实际绘制补记。
+static unsigned g_indirect_seen;
+static inline int indirect_seen(unsigned kind) {
+    if (!(g_indirect_seen & kind)) g_indirect_seen |= nvn_cmd_indirect_recorded();
+    return (g_indirect_seen & kind) != 0;
+}
 static int ixc_wanted(const p_draw *dw, const p_draw_idx *di) {
-    if (dw) return dw->ind && (dw->prim == 6 || dw->prim == 7 || dw->prim == DM_PRIM_MESH_TASKS);   // and NVN2 DrawMeshTasksIndirect (nvn_geometry.inc mesh_tasks_draw)
-    return di->ind && (di->prim == 6 || di->prim == 7 || di->itype == 0);
+    if (dw) return dw->ind && nvn_indirect_kind(dw->prim, -1) == NVN_INDIRECT_CONVERT;   // and NVN2 DrawMeshTasksIndirect (nvn_geometry.inc mesh_tasks_draw)
+    return di->ind && nvn_indirect_kind(di->prim, di->itype) == NVN_INDIRECT_CONVERT;
 }
 static const ixc_ent *ixc_find(const p_draw *dw, const p_draw_idx *di) {
     if (g_ixc_epoch != g_wr_epoch || g_ixc_sub != g_arena_gen) return NULL;
@@ -20692,6 +20699,7 @@ static void ixc_build(void) {
 static void ixc_prewarm(void) { if (!nvn2_on() || g_ixc_pre) return; g_ixc_pre = dispatch_group_create(); dispatch_group_async(g_ixc_pre, s2a_qos_global(S2A_QOS_SHADER_PREFETCH), ^{ @autoreleasepool { ixc_build(); } }); }
 static int ixc_ready(void) { if (g_ixc_pre) dispatch_group_wait(g_ixc_pre, DISPATCH_TIME_FOREVER); else ixc_build(); return g_ixc_ps[0] && g_ixc_ps[1]; }   // once: ixc_run keeps the table
 static void ixc_run(const p_draw *dw, const p_draw_idx *di) {
+    g_indirect_seen |= NVN_INDIRECT_CONVERT;
     static id at; static int failed;
     if (failed) return;
     if (!at) { NSError *e = nil;
@@ -20772,6 +20780,7 @@ static void ixc_run(const p_draw *dw, const p_draw_idx *di) {
 // Before a render pass opens (rp_begin_ex_), look ahead within the same target set for the first uncovered indirect draw needing ixc_run so it batch-converts up front and
 //   avoids splitting the render pass mid-way. Same OP_UPDATE_UB overlap guard as ixc_run.
 static void ixc_prefetch(void) {
+    if (!indirect_seen(NVN_INDIRECT_CONVERT)) return;
     if (!g_exec_next || g_ret_n > 8 || g_hoist_n || g_defer_nact || g_fz.active) return;
     fz_cursor cur = fz_cursor_from_exec();
     const uint8_t *q; op_hdr h; const void *a;
@@ -21033,6 +21042,7 @@ static void mdx_emit_q(mdx_qent *q, int nq, int prepass) {
                                           (unsigned long long)g_mdx_runs, (unsigned long long)g_mdx_draws, (unsigned long long)g_mdx_fast, (unsigned long long)g_mdx_splits, (unsigned long long)g_mdi_waits);
 }
 static void mdx_run(const p_draw *dw, const p_draw_idx *di) {
+    g_indirect_seen |= NVN_INDIRECT_MASK;   // 直接回放的命令表可能没经过录制入口，首笔仍在此处做原有的遮罩与限幅
     id<MTLComputePipelineState> ps; id at;
     if (!mdx_pipe(&ps, &at)) return;
     if (g_mdx_ep != g_mdx_epoch || g_mdx_sub != g_arena_gen || g_mdx_n > MDX_SLOTS / 4) { g_mdx_tag++; g_mdx_n = 0; g_mdx_ep = g_mdx_epoch; g_mdx_sub = g_arena_gen; }
@@ -21061,20 +21071,24 @@ static void mdx_run(const p_draw *dw, const p_draw_idx *di) {
     #undef MDX_TAKE
     mdx_emit_q(q, nq, 0);
 }
-static void mdx_prepass(void) {
+// 返回非零表示在下一次换程序之前就有一笔需要遮罩的间接绘制，可按当前程序一起提前复制 baseInstance。
+static int mdx_prepass(void) {
     g_mdx_pre_n = 0; g_mdx_pre_rem = 0;
-    if (g_enc || g_defer_replaying || !g_exec_next || g_ret_n > 8) return;
+    // 没录过也没执行过间接绘制：不开计算管线，不沿 CALL 把后续命令扫到下一遍。首次用到后恢复原前瞻。
+    if (!indirect_seen(NVN_INDIRECT_MASK)) return 0;
+    if (g_enc || g_defer_replaying || !g_exec_next || g_ret_n > 8) return 0;
     id<MTLComputePipelineState> ps; id at;
-    if (!mdx_pipe(&ps, &at)) return;
+    if (!mdx_pipe(&ps, &at)) return 0;
     if (g_mdx_ep != g_mdx_epoch || g_mdx_sub != g_arena_gen || g_mdx_n > MDX_SLOTS / 4) { g_mdx_tag++; g_mdx_n = 0; g_mdx_ep = g_mdx_epoch; g_mdx_sub = g_arena_gen; }
     enum { QMAX = MDX_SLOTS / 4 };
-    static mdx_qent q[QMAX]; int nq = 0;
+    static mdx_qent q[QMAX]; int nq = 0, same_prog = 1;
     uint64_t lo = ~0ull, hi = 0;
     #define MDX_TAKE(IND, CNT, I, W, IB, IT) do { mdx_ent *e_ = mdx_slot((IND), (CNT)); if (e_->tag != g_mdx_tag && nq < QMAX) { *e_ = (mdx_ent){(IND), (CNT), 0, g_mdx_tag, 0}; g_mdx_n++; \
         q[nq].e = e_; q[nq].i = (uint32_t)(I); q[nq].ib = (IB); q[nq].isz = (IT) == 0 ? 1u : (IT) == 1 ? 2u : 4u; q[nq++].words = (W); lo = MIN(lo, MIN((IND), (CNT))); hi = MAX(hi, MAX((IND) + 4 * (W), (CNT) + 4)); } } while (0)
     fz_cursor cur = fz_cursor_from_exec();
     const uint8_t *p; op_hdr h; const void *a;
     for (int guard = 0; guard < 200000 && nq < QMAX && fz_next_md(&cur, &p, &h, &a); guard++) {
+        if (h.op == OP_BIND_PROGRAM && !nq) same_prog = 0;
         if (h.op == OP_SET_RT || h.op == OP_DISPATCH || h.op == OP_COPY_B2B || h.op == OP_CLEAR_BUF || h.op == OP_COPY_T2B || h.op == OP_SIGNAL_EVENT) break;
         if (h.op == OP_BARRIER) { int32_t bits; memcpy(&bits, a, 4); if (bits & NVN_BARRIER_ORDER_INDIRECT_DATA_BIT) break; continue; }
         if (h.op == OP_UPDATE_UB) {
@@ -21103,6 +21117,7 @@ static void mdx_prepass(void) {
     g_mdx_pre_rem = g_mdx_pre_n;
     g_mdx_pre_ep = g_mdx_epoch; g_mdx_pre_sub = g_arena_gen;
     if (nq) mdx_emit_q(q, nq, 1);
+    return nq && same_prog;
 }
 // The draws of one multi-draw are recorded back to back with the same state, and only the first few are live: each one replayed right after the one before it (no op between them,
 // the same open pass) is encoded alone, without the rest of draw's work, which cost a whole draw for each masked one (about 1.5 µs on an M4 Pro, 1,100 a frame in Kamura Village)
@@ -22162,7 +22177,12 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
     g_rp_layered = pr->sh[0] && pr->sh[0]->layer_out;
     if (g_enc && g_pass.layered != g_rp_layered) rp_end();   // a layered pass only for layer-writing vertex shaders (see rp_begin_ex)
     g_noload_mask = g_enc ? 0 : pass_color_unwritten(pr);   // color attachments proven unwritten to this pass's end are not loaded (see g_noload_mask)
-    if (!g_enc) { mdx_prepass(); binst_prepass(); }
+    if (!g_enc) {
+        // 第一遍先直接画、接着才间接画时，等 binst_run 学到读槽会在第一笔间接绘制处拆遍。
+        // 只采用前瞻能证明沿用本程序的需要。实际取用仍由 binst_take 逐项核记录、代号和掩码。
+        if (mdx_prepass() && !g_binst_mask && !g_geo_program && !g_mtk.on && ind_binst_on()) g_binst_mask = binst_need(pr);
+        binst_prepass();
+    }
     id<MTLRenderCommandEncoder> en = rp_begin_ex(mode);
     g_noload_mask = 0;
     g_rp_layered = 0;
