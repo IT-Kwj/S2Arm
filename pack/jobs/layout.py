@@ -922,6 +922,39 @@ def _english_from_disk(c, gid):
     return ""
 
 
+def heal_title_names(c):
+    """还没记各语言标题（names）的款：从这款已有产物里的 control.nacp 补上（12-15 #2560：旧库导入时只记了简中名，繁体界面也显示简体）。
+    启动器打开后第一次刷新、导入 / 出包结束时（main.HEAL_AFTER）各调一次；目录锁被占就这次不补，下次再试。补到几款返回几"""
+    cat_path = c.library / "catalog.json"
+    if not any(isinstance(g, dict) and "names" not in g for g in (read(cat_path, {}) or {}).get("games", [])):
+        return 0
+    try:
+        from library import engine_tool
+        titles = engine_tool(c, "display_name").title_names
+    except Exception:   # noqa: BLE001 —— 引擎工具载不进来：不补，界面照旧显示原名
+        return 0
+    healed = 0
+    with c.idle("catalog") as idle:
+        if not idle:
+            return 0
+        cat = read(cat_path, {}) or {}
+        for g in cat.get("games", []):
+            if not isinstance(g, dict) or "names" in g:
+                continue
+            gid = g.get("id", "").upper()
+            for p in (p for pattern in _NACP_GLOBS for p in sorted(c.library.glob(pattern.format(gid=gid)))):
+                try:
+                    names = titles(p.read_bytes())
+                except (OSError, ValueError):
+                    continue
+                if names:
+                    g["names"] = names; healed += 1
+                    break
+        if healed:
+            atomic(cat_path, cat)
+    return healed
+
+
 def _ascii_name(name):
     return bool(re.sub(r"[^A-Za-z0-9]", "", name or ""))
 

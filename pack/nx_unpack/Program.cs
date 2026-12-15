@@ -858,6 +858,8 @@ static partial class P {
                                            "Dutch", "CanadianFrench", "Portuguese", "Russian", "Korean", "TraditionalChinese", "BrazilianPortuguese" };
     // 游戏名：NACP 开头 16 个语言条目各 0x300 字节（名 0x200 + 发行商 0x100），取第一个非空；新 SDK 把这 0x3000 字节压成「u16 长度 + raw deflate」、解开是 32 × 0x300（上游 nx_extract 同法）
     // lang：0 美式英语 … 13 繁体中文、14 简体中文；该语言没填返回 null，lang<0 = 第一个非空
+    // 语言槽 → lproj 代码（同 pack/display_name.py LPROJ；只列手机 / 启动器界面会用到的，其余语言的标题不进库）
+    static readonly (int Slot, string Code)[] TitleLprojs = { (0, "en"), (1, "en-GB"), (2, "ja"), (3, "fr"), (5, "es-419"), (6, "es"), (9, "fr-CA"), (13, "zh-Hant"), (14, "zh-Hans") };
     static string TitleName(byte[] nacp, int lang) {
         byte[] t = nacp; int n = nacp[0] | nacp[1] << 8;
         if (n > 0 && n <= 0x2ffe) try {

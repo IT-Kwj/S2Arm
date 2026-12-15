@@ -3654,6 +3654,52 @@ class JobsTests(unittest.TestCase):
         custom = library.game_custom(self.c, "0100000000010000")
         self.assertEqual((custom["name"], custom["cover"]), ("好名字", None))
 
+    @staticmethod
+    def nacp_bytes(names):
+        """{语言槽: 名字} → 0x4000 字节旧格式 control.nacp（每项 0x300，名字在前 0x200）"""
+        out = bytearray(0x4000)
+        for i, n in names.items():
+            b = n.encode("utf-8"); out[i * 0x300:i * 0x300 + len(b)] = b
+        return bytes(out)
+
+    def test_ui_title_follows_interface_language(self):
+        """#2560：游戏库显示名跟界面语言；期望按夹具手写（13 繁「繁名」、14 简「简名」）"""
+        gid = "0100000000010000"
+        atomic(self.c.library / "catalog.json", dict(schema=1, games=[dict(id=gid, name="简名", display="", packages=[], hidden=False,
+                                                                            names={"zh-Hans": "简名", "zh-Hant": "繁名"})]))
+        game = self.c.catalog()["games"][0]
+        title = lambda lang: library.ui_title(Context(dict(self.request, **({"uiLanguage": lang} if lang else {}))), game)
+        self.assertEqual(title("zh-Hant"), "繁名")
+        self.assertEqual(title("zh-Hans"), "简名")
+        self.assertEqual(title("en"), "简名")   # 没有英文标题：用库里原来的名字
+        self.assertEqual(title(None), "简名")   # 旧客户端不带界面语言：同上
+        self.customize_game(name="我改的")
+        self.assertEqual(title("zh-Hant"), "我改的")   # 玩家改过名：不随界面语言换
+        self.assertEqual(library.pick_title({"zh-Hans": "简名"}, "zh-Hant"), "简名")   # 只有简体标题：繁体界面退到简体
+        self.assertEqual(library.pick_title({"zh-Hant": "繁名", "en": "Name"}, "ja"), "繁名")   # 没有日文标题：按简→繁→英
+        self.assertEqual(library.pick_title({"de": "Name DE"}, "zh-Hant"), "")   # 都不在规则里：空串，调用方用原名
+
+    def test_shell_title_rule_matches_jobs(self):
+        """手机 App 游戏库的取标题规则（Catalogue.swift）与作业层 pick_title 同一张表（#2560：三处同一规则）"""
+        import re
+        src = (Path(__file__).resolve().parents[3] / "shell/Sources/S2ArmShellHost/Catalogue.swift").read_text(encoding="utf-8")
+        body = src[src.index("static let uiPrefer"):src.index("static let nacpSlot")]
+        swift = {k: tuple(re.findall(r'"([^"]+)"', v)) for k, v in re.findall(r'"([^"]+)": \[([^\]]*)\]', body)}
+        self.assertEqual(swift, library.UI_PREFER)
+        fb = re.search(r"static let titleFallback = \[([^\]]*)\]", src).group(1)
+        self.assertEqual(tuple(re.findall(r'"([^"]+)"', fb)), library.TITLE_FALLBACK)
+
+    def test_heal_title_names_backfills_from_built_nacp(self):
+        """旧库只记了简中名：从已有产物的 control.nacp 补各语言标题，补过的不再动"""
+        gid = "0100000000010000"
+        atomic(self.c.library / "catalog.json", dict(schema=1, games=[dict(id=gid, name="简名", display="", packages=[], hidden=False)]))
+        self.assertEqual(layout.heal_title_names(self.c), 0)   # 还没出过包、没有 control.nacp：不补
+        nacp = self.c.library / "games" / gid / "current" / "ctl" / "control.nacp"
+        nacp.parent.mkdir(parents=True); nacp.write_bytes(self.nacp_bytes({13: "繁名", 14: "简名", 0: "Name"}))
+        self.assertEqual(layout.heal_title_names(self.c), 1)
+        self.assertEqual(self.c.catalog()["games"][0]["names"], {"en": "Name", "zh-Hant": "繁名", "zh-Hans": "简名"})
+        self.assertEqual(layout.heal_title_names(self.c), 0)
+
     def test_container_custom_lists_custom_and_default_entries(self):
         import ipa
         png = self.root / "my.png"; png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"x")
