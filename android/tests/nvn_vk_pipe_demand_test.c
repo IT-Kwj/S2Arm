@@ -24,6 +24,10 @@ static nvn_gpu_pipe g_try_cached_pipe;
 static int g_probe_hold, g_probe_entered;
 static int g_gate_hold, g_gate_entered;
 static int g_allow_submit_build;
+static int g_gate_prim = -1;             // >=0：闸只扣这一种 prim（其余直接建）
+static int g_in_flight, g_max_in_flight; // 同时在 nvn_gpu_pipe_get 里的条数
+static uint32_t g_order[32];             // 进 nvn_gpu_pipe_get 的先后（按 prim）
+static int g_order_n;
 static _Atomic int g_last_build_worker = -1;   // 由 fake 后端在 g_mu 内写，用例另一线程读
 extern void nvn_vk_pipe_demand_test_worker_pause(int on);
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
@@ -58,11 +62,15 @@ nvn_gpu_rc nvn_gpu_pipe_get(const nvn_gpu_pipe_desc *d, int mode, nvn_gpu_pipe *
     (void)mode;
     pthread_mutex_lock(&g_mu);
     g_build_calls++;
-    while (g_gate_hold) {
+    if (g_order_n < 32 && d) g_order[g_order_n++] = d->prim;
+    if (++g_in_flight > g_max_in_flight) g_max_in_flight = g_in_flight;
+    pthread_cond_broadcast(&g_cv);
+    while (g_gate_hold && (g_gate_prim < 0 || (d && d->prim == (uint32_t)g_gate_prim))) {
         g_gate_entered = 1;
         pthread_cond_broadcast(&g_cv);
         pthread_cond_wait(&g_cv, &g_mu);
     }
+    g_in_flight--;
     int fail = g_fail_next || (!demand_worker && !g_allow_submit_build);
     g_last_build_worker = demand_worker;
     nvn_gpu_pipe built = (nvn_gpu_pipe)(uintptr_t)(0x9000 + g_build_calls);
@@ -104,7 +112,17 @@ static int wait_gate_entered(uint32_t ms) {
     return entered;
 }
 static void gate_release(void) {
-    pthread_mutex_lock(&g_mu); g_gate_hold = 0; pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_mu);
+    pthread_mutex_lock(&g_mu); g_gate_hold = 0; g_gate_prim = -1; pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_mu);
+}
+static int wait_in_flight(int want, uint32_t ms) {
+    struct timespec until; clock_gettime(CLOCK_MONOTONIC, &until);
+    until.tv_sec += (time_t)(ms / 1000); until.tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (until.tv_nsec >= 1000000000L) { until.tv_sec++; until.tv_nsec -= 1000000000L; }
+    pthread_mutex_lock(&g_mu);
+    while (g_in_flight < want) if (s2a_cond_wait_mono(&g_cv, &g_mu, &until) != 0) break;
+    int got = g_in_flight;
+    pthread_mutex_unlock(&g_mu);
+    return got >= want;
 }
 static int wait_probe_entered(uint32_t ms) {
     struct timespec until; clock_gettime(CLOCK_MONOTONIC, &until);
@@ -326,6 +344,129 @@ static void check_cold_pair(void) {
     b.prim = 3;
     CHECK(wait_cold(&b, id, stale, &again) == NVK_DEMAND_FAILED && !again,
           "a mismatched variant cannot produce a pipeline");
+}
+
+static void check_urgent_workers(void) {
+    char why[128] = "";
+    nvn_gpu_pipe cached = NULL, out = NULL;
+    // 1) 急活新任务插队：worker 被 B 占住，依次入普通 N1/N2 再入急活 U1 → fresh=1 且 U1 先于 N1/N2 构建
+    {
+        nvn_vk_pipe_demand_stop();
+        CHECK(wait_demand_idle(HANG_MS), "urgent-new: idle before start");
+        nvn_vk_pipe_demand_test_set_workers(1);
+        nvn_vk_pipe_demand_start();
+        nvn_gpu_pipe_desc dB = {0}, dN1 = {0}, dN2 = {0}, dU1 = {0};
+        dB.st[0].sh = (nvn_gpu_shader)(uintptr_t)0x61; dB.prim = 100;
+        dN1.st[0].sh = (nvn_gpu_shader)(uintptr_t)0x61; dN1.prim = 101;
+        dN2.st[0].sh = (nvn_gpu_shader)(uintptr_t)0x61; dN2.prim = 102;
+        dU1.st[0].sh = (nvn_gpu_shader)(uintptr_t)0x61; dU1.prim = 103;
+        uint8_t idB[32], idN1[32], idN2[32], idU1[32];
+        set_ident(idB, 0xA1); set_ident(idN1, 0xA2); set_ident(idN2, 0xA3); set_ident(idU1, 0xA4);
+        pthread_mutex_lock(&g_mu);
+        g_has_inst = 0; g_fail_next = 0; g_gate_hold = 1; g_gate_prim = -1; g_gate_entered = 0; g_order_n = 0;
+        pthread_mutex_unlock(&g_mu);
+        CHECK(nvn_vk_pipe_demand_kick(&dB, idB, &cached) == NVK_DEMAND_PENDING, "urgent-new: kick blocker");
+        CHECK(wait_gate_entered(HANG_MS), "urgent-new: blocker occupies worker");
+        CHECK(nvn_vk_pipe_demand_kick(&dN1, idN1, &cached) == NVK_DEMAND_PENDING, "urgent-new: kick N1");
+        CHECK(nvn_vk_pipe_demand_kick(&dN2, idN2, &cached) == NVK_DEMAND_PENDING, "urgent-new: kick N2");
+        int fresh = -1;
+        CHECK(nvn_vk_pipe_demand_kick_urgent(&dU1, idU1, &cached, &fresh) == NVK_DEMAND_PENDING && fresh == 1,
+              "urgent-new: kick_urgent sets fresh=1 for new urgent item");
+        gate_release();
+        CHECK(nvn_vk_pipe_demand_wait(&dU1, idU1, 2000, &out, why, sizeof why) == 0 && out != NULL, "urgent-new: U1 builds");
+        CHECK(nvn_vk_pipe_demand_wait(&dN1, idN1, 2000, &out, why, sizeof why) == 0 && out != NULL, "urgent-new: N1 builds");
+        CHECK(nvn_vk_pipe_demand_wait(&dN2, idN2, 2000, &out, why, sizeof why) == 0 && out != NULL, "urgent-new: N2 builds");
+        pthread_mutex_lock(&g_mu);
+        int ok_order = g_order_n == 4 && g_order[0] == 100 && g_order[1] == 103 && g_order[2] == 101 && g_order[3] == 102;
+        pthread_mutex_unlock(&g_mu);
+        CHECK(ok_order, "urgent-new: U1 runs ahead of queued N1/N2");
+    }
+    // 2) 急活原地升档：N2 已在普通队列排队，再 kick_urgent(N2) → fresh=0、urgent_ups+1、N2 先于 N1 构建
+    {
+        nvn_gpu_pipe_desc dB = {0}, dN1 = {0}, dN2 = {0};
+        dB.st[0].sh = (nvn_gpu_shader)(uintptr_t)0x62; dB.prim = 200;
+        dN1.st[0].sh = (nvn_gpu_shader)(uintptr_t)0x62; dN1.prim = 201;
+        dN2.st[0].sh = (nvn_gpu_shader)(uintptr_t)0x62; dN2.prim = 202;
+        uint8_t idB[32], idN1[32], idN2[32];
+        set_ident(idB, 0xB1); set_ident(idN1, 0xB2); set_ident(idN2, 0xB3);
+        uint64_t ups0 = nvn_vk_pipe_demand_urgent_ups();
+        pthread_mutex_lock(&g_mu);
+        g_has_inst = 0; g_fail_next = 0; g_gate_hold = 1; g_gate_prim = -1; g_gate_entered = 0; g_order_n = 0;
+        pthread_mutex_unlock(&g_mu);
+        CHECK(nvn_vk_pipe_demand_kick(&dB, idB, &cached) == NVK_DEMAND_PENDING, "urgent-promote: kick blocker");
+        CHECK(wait_gate_entered(HANG_MS), "urgent-promote: blocker occupies worker");
+        CHECK(nvn_vk_pipe_demand_kick(&dN1, idN1, &cached) == NVK_DEMAND_PENDING, "urgent-promote: kick N1");
+        CHECK(nvn_vk_pipe_demand_kick(&dN2, idN2, &cached) == NVK_DEMAND_PENDING, "urgent-promote: kick N2");
+        int fresh = -1;
+        CHECK(nvn_vk_pipe_demand_kick_urgent(&dN2, idN2, &cached, &fresh) == NVK_DEMAND_PENDING && fresh == 0,
+              "urgent-promote: promoting existing queued item sets fresh=0");
+        CHECK(nvn_vk_pipe_demand_urgent_ups() == ups0 + 1, "urgent-promote: urgent_ups increments by 1");
+        gate_release();
+        CHECK(nvn_vk_pipe_demand_wait(&dN2, idN2, 2000, &out, why, sizeof why) == 0 && out != NULL, "urgent-promote: N2 builds");
+        CHECK(nvn_vk_pipe_demand_wait(&dN1, idN1, 2000, &out, why, sizeof why) == 0 && out != NULL, "urgent-promote: N1 builds");
+        pthread_mutex_lock(&g_mu);
+        int ok_order = g_order_n == 3 && g_order[0] == 200 && g_order[1] == 202 && g_order[2] == 201;
+        pthread_mutex_unlock(&g_mu);
+        CHECK(ok_order, "urgent-promote: promoted N2 runs ahead of N1");
+    }
+    // 4) 多 worker 并发（workers=3）：3 条配方同时进 nvn_gpu_pipe_get
+    {
+        nvn_vk_pipe_demand_stop();
+        CHECK(wait_demand_idle(HANG_MS), "multi-worker: idle before 3-worker start");
+        nvn_vk_pipe_demand_test_set_workers(3);
+        nvn_vk_pipe_demand_start();
+        CHECK(nvn_vk_pipe_demand_worker_count() == 3, "multi-worker: spawns 3 workers");
+        nvn_gpu_pipe_desc d[3]; uint8_t id[3][32];
+        pthread_mutex_lock(&g_mu);
+        g_has_inst = 0; g_fail_next = 0; g_gate_hold = 1; g_gate_prim = -1; g_gate_entered = 0;
+        g_in_flight = 0; g_max_in_flight = 0;
+        pthread_mutex_unlock(&g_mu);
+        for (int i = 0; i < 3; i++) {
+            memset(&d[i], 0, sizeof d[i]);
+            d[i].st[0].sh = (nvn_gpu_shader)(uintptr_t)0x64;
+            d[i].prim = (uint32_t)(400 + i);
+            set_ident(id[i], (uint8_t)(0xD1 + i));
+            CHECK(nvn_vk_pipe_demand_kick(&d[i], id[i], &cached) == NVK_DEMAND_PENDING, "multi-worker: kick item");
+        }
+        CHECK(wait_in_flight(3, 2000), "multi-worker: 3 workers enter pipe_get concurrently");
+        pthread_mutex_lock(&g_mu); int mif = g_max_in_flight; pthread_mutex_unlock(&g_mu);
+        CHECK(mif == 3, "multi-worker: max_in_flight reaches 3");
+        gate_release();
+        for (int i = 0; i < 3; i++) {
+            CHECK(nvn_vk_pipe_demand_wait(&d[i], id[i], 2000, &out, why, sizeof why) == 0 && out != NULL,
+                  "multi-worker: item builds cleanly");
+        }
+        CHECK(nvn_vk_pipe_demand_pending() == 0, "multi-worker: pending returns to 0");
+    }
+    // 5) 多 worker 部分超时停局：2 worker 中仅 1 个卡闸，stop 超时回收空闲 worker，滞留 worker 退出前拒绝重叠 start
+    {
+        nvn_vk_pipe_demand_stop();
+        CHECK(wait_demand_idle(HANG_MS), "partial-stop: idle before 2-worker start");
+        nvn_vk_pipe_demand_test_set_workers(2);
+        nvn_vk_pipe_demand_start();
+        CHECK(nvn_vk_pipe_demand_worker_count() == 2, "partial-stop: spawns 2 workers");
+        nvn_gpu_pipe_desc dStuck = {0};
+        dStuck.st[0].sh = (nvn_gpu_shader)(uintptr_t)0x65; dStuck.prim = 500;
+        uint8_t idStuck[32]; set_ident(idStuck, 0xE9);
+        pthread_mutex_lock(&g_mu);
+        g_has_inst = 0; g_fail_next = 0; g_gate_hold = 1; g_gate_prim = 500; g_gate_entered = 0;
+        pthread_mutex_unlock(&g_mu);
+        uint64_t tmo0 = nvn_vk_pipe_demand_test_stop_timeouts();
+        CHECK(nvn_vk_pipe_demand_kick(&dStuck, idStuck, &cached) == NVK_DEMAND_PENDING, "partial-stop: kick stuck item");
+        CHECK(wait_gate_entered(HANG_MS), "partial-stop: 1 worker enters stuck gate");
+        nvn_vk_pipe_demand_stop();
+        CHECK(nvn_vk_pipe_demand_test_stop_timeouts() == tmo0 + 1, "partial-stop: stop records timeout");
+        CHECK(nvn_vk_pipe_demand_worker_count() == 1, "partial-stop: idle worker reaped while 1 stuck worker remains");
+        CHECK(!nvn_vk_pipe_demand_quiescent(), "partial-stop: not quiescent while stuck worker lives");
+        nvn_vk_pipe_demand_start();
+        CHECK(nvn_vk_pipe_demand_worker_count() == 1, "partial-stop: start refuses overlap while stuck worker lives");
+        gate_release();
+        CHECK(wait_demand_idle(HANG_MS), "partial-stop: quiescent after stuck worker released");
+        CHECK(nvn_vk_pipe_demand_worker_count() == 0, "partial-stop: all workers reaped");
+        nvn_vk_pipe_demand_start();
+        CHECK(nvn_vk_pipe_demand_worker_count() == 2, "partial-stop: fresh 2-worker pool starts cleanly after reap");
+        nvn_vk_pipe_demand_test_set_workers(0);
+    }
 }
 
 int main(void) {
@@ -706,6 +847,7 @@ int main(void) {
         }
         pthread_mutex_lock(&g_mu); g_try_cached_enable = 0; g_try_cached_pipe = NULL; g_probe_hold = 0; pthread_mutex_unlock(&g_mu);
     }
+    check_urgent_workers();
     nvn_vk_pipe_demand_stop();
     CHECK(nvn_vk_pipe_demand_quiescent(), "final stop leaves no joinable worker");
     CHECK(nvn_vk_pipe_demand_worker_count() == 0, "final stop leaves no active worker");
