@@ -80,6 +80,7 @@
 #include "spirv_workgroup.h" // 最终 SPIR-V 的实际计算工作组尺寸（含 WorkgroupSize 的优先级）
 #include "spirv_write_bound.h"
 #include "spirv_compliance.h"   // #1865 统一装载闸：能力 / 扩展 / 存储类字节声明扫描
+#include "spirv_fs_depth_precise.h" // 片元 DepthReplacing 浮点算术补 NoContraction（防 Mesa NIR 代数改写造成 D16 差 1 ULP）
 #include "../capprobe/capprobe.h"
 #include "../../../runtime/src/s2a_sha256.h"
 _Static_assert(NVN_GPU_CONTRACT_VERSION == 33, "核对 Vulkan 后端与新版 NVN GPU 契约");
@@ -7116,6 +7117,35 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
                 static unsigned gc_said;
                 if (!__atomic_fetch_add(&gc_said, 1, __ATOMIC_RELAXED)) {
                     char line[320]; snprintf(line, sizeof line, "【红】GS 写认领改写失败（%.200s）：原样交驱动，Adreno 上这类写会重复", gc_why);
+                    nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", line);
+                }
+            }
+        }
+        // 片元 DepthReplacing 浮点精确保序（spirv_fs_depth_precise.h）：
+        //   带 OpExecutionMode DepthReplacing 的片元着色器若未对浮点算术标 NoContraction，Mesa NIR（Turnip / Lavapipe）
+        //   会把 fma(x, -z, x) + z 代数改写为 fma(1 - x, z, x)，在半点附近偏移 1 ULP（如 0x3f191919 → 0x3f19191a，
+        //   D16 0x9918 → 0x9919），导致后续带 NoContraction 的 VS 走 VK_COMPARE_OP_EQUAL 时整片剔除。
+        //   放在 spirv_digest 计算之前，离线库与现编共享同一入口，驱动管线缓存按补丁后 SPIR-V 字节自然区分。
+        //   debug.s2a.nvk_fs_depth_precise=0 仅作排障与同包负对照。
+        if (s->stage == NVN_GPU_SH_FS && nvn_plat_flag("nvk_fs_depth_precise", 1)) {
+            uint32_t *fdp_code = NULL; size_t fdp_bytes = 0; char fdp_why[160] = {0};
+            int fdp_n = s2a_spirv_fs_depth_precise(ci.pCode, ci.codeSize, &fdp_code, &fdp_bytes, fdp_why, sizeof fdp_why);
+            if (fdp_n > 0 && fdp_code) {
+                free(array_code);
+                array_code = fdp_code;
+                ci.pCode = fdp_code;
+                ci.codeSize = fdp_bytes;
+                static unsigned fdp_logs;
+                if (__atomic_fetch_add(&fdp_logs, 1, __ATOMIC_RELAXED) < 16) {
+                    char line[160];
+                    snprintf(line, sizeof line, "fs-depth-precise added=%d words=%zu", fdp_n, fdp_bytes / sizeof(uint32_t));
+                    nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);
+                }
+            } else if (fdp_n < 0) {
+                static unsigned fdp_said;
+                if (__atomic_fetch_add(&fdp_said, 1, __ATOMIC_RELAXED) < 16) {
+                    char line[320];
+                    snprintf(line, sizeof line, "【红】FS DepthReplacing NoContraction 改写失败（%.200s）：原样交驱动", fdp_why);
                     nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", line);
                 }
             }

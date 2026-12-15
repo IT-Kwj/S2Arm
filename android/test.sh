@@ -470,6 +470,10 @@ s2a_gate_step "$out/spv-workgroup-bytes-test"
 s2a_gate_step "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$android_dir/native/direct" -I "$repo_dir/graphics/third_party/spirv_cross" \
     "$android_dir/tests/t_spv_compliance.c" -o "$out/spv-compliance-test"
 s2a_gate_step "$out/spv-compliance-test"
+# 片元 DepthReplacing NoContraction 改写宿主件：10 类浮点算术 + Fma / 非 DepthReplacing 零拷贝 / 整数与 FMax 不误标 / 畸形模块具名报错
+s2a_gate_step "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$android_dir/native/direct" -I "$repo_dir/graphics/third_party/spirv_cross" \
+    "$android_dir/tests/t_spv_fs_depth_precise.c" -o "$out/spv-fs-depth-precise-test"
+s2a_gate_step "$out/spv-fs-depth-precise-test"
 # Shutdown admission, bounded waits and active-context retention (including negative controls).
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shutdown_test.py"
 # 上屏线程 CPU（rp_present.c，#1501 差距 9）：同线程配对 / 跨线程与时间倒退不计 / 首次只记起点 / 取走清零 / 会话清起点 / 上屏接线，6 个点变异各撤一处必红（纯宿主 C）
