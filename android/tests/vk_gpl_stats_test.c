@@ -31,8 +31,8 @@ typedef struct {
 #define nvn_gpu_pipe_desc mock_pipe_desc
 #define nvn_gpu_stage_desc mock_stage_desc
 
-static struct { VkDevice d; int gpl_stage_sets; int dynrender; VkFormat gpl_fs_depth_fmt; VkFormat gpl_fs_ds_fmt; } g = {
-    .gpl_stage_sets = 1, .dynrender = 0,
+static struct { VkDevice d; int gpl_stage_sets; int dynrender; int gpl_eds; int gpl_eds_clip_neg1; VkFormat gpl_fs_depth_fmt; VkFormat gpl_fs_ds_fmt; } g = {
+    .gpl_stage_sets = 1, .dynrender = 0, .gpl_eds = 0, .gpl_eds_clip_neg1 = 0,
     .gpl_fs_depth_fmt = VK_FORMAT_D16_UNORM, .gpl_fs_ds_fmt = VK_FORMAT_D32_SFLOAT_S8_UINT
 };
 static VkPipelineCache g_plc;
@@ -612,6 +612,154 @@ int main(void) {
         g.dynrender = 0;
     }
 
-    printf("✓ vk_gpl_stats_test: PASS (VI/PRE/FS/OUT 4-part split/RSS-budget/lookup/hit/miss/reseen/uniq/evict/temp_fallback/stage-split-key/remap/attr/close-reset verified)\n");
+    // 10. GPL EDS (EDS1/2/3 + rasterizationSamples):
+    //     - VI collapses to topology only (ignores vertex bindings/attrs/divisors/primitiveRestartEnable)
+    //     - PRE collapses cull/frontFace/depthBiasEnable/polygonMode/depthClamp/patch_size (+ optional clip_neg1),
+    //       while keeping static rasterizerDiscardEnable and has_tess
+    //     - With dynrender=1 && gpl_eds=1, PRE & FS also omit samples (dynamic RASTERIZATION_SAMPLES_EXT)
+    {
+        VkVertexInputBindingDescription vb0 = { .binding = 0, .stride = 16, .inputRate = VK_VERTEX_INPUT_RATE_VERTEX };
+        VkVertexInputBindingDescription vb1 = { .binding = 0, .stride = 32, .inputRate = VK_VERTEX_INPUT_RATE_INSTANCE };
+        VkVertexInputAttributeDescription va0 = { .location = 0, .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT, .offset = 0 };
+        VkVertexInputAttributeDescription va1 = { .location = 1, .binding = 0, .format = VK_FORMAT_R8G8B8A8_UNORM, .offset = 8 };
+        VkPipelineVertexInputStateCreateInfo vi0 = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+            .vertexBindingDescriptionCount = 1, .pVertexBindingDescriptions = &vb0,
+            .vertexAttributeDescriptionCount = 1, .pVertexAttributeDescriptions = &va0,
+        };
+        VkPipelineVertexInputStateCreateInfo vi1 = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+            .vertexBindingDescriptionCount = 1, .pVertexBindingDescriptions = &vb1,
+            .vertexAttributeDescriptionCount = 1, .pVertexAttributeDescriptions = &va1,
+        };
+        VkPipelineInputAssemblyStateCreateInfo ia0 = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+            .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, .primitiveRestartEnable = VK_FALSE,
+        };
+        VkPipelineInputAssemblyStateCreateInfo ia1 = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+            .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, .primitiveRestartEnable = VK_TRUE,
+        };
+        VkPipelineInputAssemblyStateCreateInfo ia_strip = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+            .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, .primitiveRestartEnable = VK_FALSE,
+        };
+        VkPipelineRasterizationStateCreateInfo rs0 = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE, .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+            .depthClampEnable = VK_FALSE, .depthBiasEnable = VK_FALSE, .rasterizerDiscardEnable = VK_FALSE, .lineWidth = 1.0f,
+        };
+        VkPipelineRasterizationStateCreateInfo rs1 = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            .polygonMode = VK_POLYGON_MODE_LINE, .cullMode = VK_CULL_MODE_BACK_BIT, .frontFace = VK_FRONT_FACE_CLOCKWISE,
+            .depthClampEnable = VK_TRUE, .depthBiasEnable = VK_TRUE, .rasterizerDiscardEnable = VK_FALSE, .lineWidth = 1.0f,
+        };
+        VkPipelineRasterizationStateCreateInfo rs_disc = rs0;
+        rs_disc.rasterizerDiscardEnable = VK_TRUE;
+        VkPipelineTessellationStateCreateInfo tess_ci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO, .patchControlPoints = 4,
+        };
+        VkPipelineMultisampleStateCreateInfo ms1 = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+        };
+        VkPipelineMultisampleStateCreateInfo ms4 = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_4_BIT,
+        };
+
+        nvn_gpu_pipe_desc d0 = d, d1 = d, d_ms4 = d;
+        d0.cfmt[0] = 0x10; d0.samples = 1; d0.clip_neg1 = 0; d0.patch_size = 0;
+        d1.cfmt[0] = 0x20; d1.samples = 1; d1.clip_neg1 = 1; d1.patch_size = 4;
+        d_ms4.cfmt[0] = 0x99; d_ms4.samples = 4; d_ms4.clip_neg1 = 1; d_ms4.patch_size = 3;
+
+        VkGraphicsPipelineCreateInfo gp0 = gp, gp1 = gp, gp_strip = gp, gp_disc = gp, gp_tess = gp, gp_ms4 = gp;
+        gp0.pVertexInputState = &vi0; gp0.pInputAssemblyState = &ia0; gp0.pRasterizationState = &rs0; gp0.pMultisampleState = &ms1;
+        gp1.pVertexInputState = &vi1; gp1.pInputAssemblyState = &ia1; gp1.pRasterizationState = &rs1; gp1.pMultisampleState = &ms1;
+        gp_strip.pVertexInputState = &vi0; gp_strip.pInputAssemblyState = &ia_strip;
+        gp_disc.pRasterizationState = &rs_disc;
+        gp_tess.pRasterizationState = &rs0; gp_tess.pTessellationState = &tess_ci;
+        gp_ms4.pRasterizationState = &rs1; gp_ms4.pMultisampleState = &ms4;
+
+        uint8_t k0[32], k1[32], k2[32];
+
+        // Off baseline: VI differentiates vertex layout/restart; PRE differentiates RS/clip_neg1/patch_size
+        g.gpl_eds = 0; g.gpl_eds_clip_neg1 = 0; g.dynrender = 0;
+        gpl_key(GPL_VI, &d0, &gp0, &pli, 0, k0);
+        gpl_key(GPL_VI, &d0, &gp1, &pli, 0, k1);
+        assert(memcmp(k0, k1, 32) != 0);
+        gpl_key(GPL_PRE, &d0, &gp0, &pli, 0, k0);
+        gpl_key(GPL_PRE, &d0, &gp1, &pli, 0, k1);
+        assert(memcmp(k0, k1, 32) != 0);
+
+        // GPL EDS ON (gpl_eds=1, clip_neg1 EDS + dynrender):
+        // VI keeps static vertex bindings/attrs (splits vi0 vs vi1) & topology, while collapsing primitiveRestartEnable (EDS2).
+        g.gpl_eds = 1; g.gpl_eds_clip_neg1 = 1; g.dynrender = 1;
+        {
+            VkGraphicsPipelineCreateInfo gp_pr = gp0;
+            gp_pr.pInputAssemblyState = &ia1; // same vi0, different primitiveRestartEnable
+            gpl_key(GPL_VI, &d0, &gp0, &pli, 0, k0);
+            gpl_key(GPL_VI, &d0, &gp_pr, &pli, 0, k1);
+            gpl_key(GPL_VI, &d0, &gp1, &pli, 0, k2);
+            assert(memcmp(k0, k1, 32) == 0); // primitiveRestartEnable collapsed under gpl_eds=1
+            assert(memcmp(k0, k2, 32) != 0); // static vertex layout still differentiates vi0 vs vi1
+            gpl_key(GPL_VI, &d0, &gp_strip, &pli, 0, k2);
+            assert(memcmp(k0, k2, 32) != 0); // topology still differentiates
+        }
+
+        // PRE: collapses across cull/frontFace/polyMode/depthBias/depthClamp/clip_neg1/patch_size/formats/samples
+        gpl_key(GPL_PRE, &d0, &gp0, &pli, 0, k0);
+        gpl_key(GPL_PRE, &d1, &gp1, &pli, 0, k1);
+        gpl_key(GPL_PRE, &d_ms4, &gp_ms4, &pli, 0, k2);
+        assert(memcmp(k0, k1, 32) == 0);
+        assert(memcmp(k0, k2, 32) == 0);
+        // PRE: MUST still split on static rasterizerDiscardEnable and has_tess
+        gpl_key(GPL_PRE, &d0, &gp_disc, &pli, 0, k1);
+        gpl_key(GPL_PRE, &d0, &gp_tess, &pli, 0, k2);
+        assert(memcmp(k0, k1, 32) != 0);
+        assert(memcmp(k0, k2, 32) != 0);
+
+        // PRE without clip_neg1 EDS: MUST still differentiate clip_neg1
+        g.gpl_eds_clip_neg1 = 0;
+        gpl_key(GPL_PRE, &d0, &gp0, &pli, 0, k0);
+        gpl_key(GPL_PRE, &d1, &gp1, &pli, 0, k1);
+        assert(memcmp(k0, k1, 32) != 0);
+        g.gpl_eds_clip_neg1 = 1;
+
+        // FS: with dynrender=1 && gpl_eds=1, collapses across samples=1 vs 4, formats, AND pDepthStencilState (GPL EDS EDS1 DS)
+        VkPipelineDepthStencilStateCreateInfo ds0 = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+            .depthTestEnable = VK_FALSE, .depthWriteEnable = VK_FALSE, .depthCompareOp = VK_COMPARE_OP_ALWAYS,
+        };
+        VkPipelineDepthStencilStateCreateInfo ds1 = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+            .depthTestEnable = VK_TRUE, .depthWriteEnable = VK_TRUE, .depthCompareOp = VK_COMPARE_OP_LESS,
+            .stencilTestEnable = VK_TRUE,
+        };
+        gp0.pDepthStencilState = &ds0;
+        gp_ms4.pDepthStencilState = &ds1;
+        gpl_key(GPL_FS, &d0, &gp0, &pli, 0, k0);
+        gpl_key(GPL_FS, &d_ms4, &gp_ms4, &pli, 0, k1);
+        assert(memcmp(k0, k1, 32) == 0);
+        // GPL EDS DS OFF: FS MUST still differentiate pDepthStencilState
+        g.gpl_eds = 0;
+        d_ms4.samples = 1; d_ms4.cfmt[0] = d0.cfmt[0]; gp_ms4.pMultisampleState = &ms1;
+        gpl_key(GPL_FS, &d0, &gp0, &pli, 0, k0);
+        gpl_key(GPL_FS, &d_ms4, &gp_ms4, &pli, 0, k1);
+        assert(memcmp(k0, k1, 32) != 0);
+        g.gpl_eds = 1; d_ms4.samples = 4; gp_ms4.pMultisampleState = &ms4;
+
+        // Legacy RenderPass (dynrender=0) + gpl_eds=1: PRE & FS MUST still differentiate samples
+        g.dynrender = 0;
+        d_ms4.cfmt[0] = d0.cfmt[0];
+        gpl_key(GPL_PRE, &d0, &gp0, &pli, 0, k0);
+        gpl_key(GPL_PRE, &d_ms4, &gp_ms4, &pli, 0, k1);
+        assert(memcmp(k0, k1, 32) != 0);
+        gpl_key(GPL_FS, &d0, &gp0, &pli, 0, k0);
+        gpl_key(GPL_FS, &d_ms4, &gp_ms4, &pli, 0, k1);
+        assert(memcmp(k0, k1, 32) != 0);
+
+        g.gpl_eds = 0; g.gpl_eds_clip_neg1 = 0; g.dynrender = 0;
+    }
+
+    printf("✓ vk_gpl_stats_test: PASS (VI/PRE/FS/OUT 4-part split/RSS-budget/lookup/hit/miss/reseen/uniq/evict/temp_fallback/stage-split-key/remap/attr/dynrender/eds/close-reset verified)\n");
     return 0;
 }

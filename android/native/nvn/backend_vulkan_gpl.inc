@@ -33,11 +33,15 @@ static void gpl_key_masked(unsigned part, const nvn_gpu_pipe_desc *d, const VkGr
     GPL_FIELD(part);
     if (part != GPL_VI && !shader_only && !(drop_mask & GPL_DROP_RP)) {
         // VK_KHR_dynamic_rendering: PRE/FS libraries do not depend on attachment formats
-        // (only OUT carries VkPipelineRenderingCreateInfo). Keep samples until GPL EDS G3.
+        // (only OUT carries VkPipelineRenderingCreateInfo).
+        // GPL EDS + dynrender: when both dynrender and gpl_eds are on, rasterizationSamples is dynamic,
+        // so PRE/FS keys also omit samples!
         if (!(g.dynrender && (part == GPL_PRE || part == GPL_FS))) {
             GPL_FIELD(d->cfmt); GPL_FIELD(d->dfmt); GPL_FIELD(d->sfmt);
         }
-        GPL_FIELD(d->samples);
+        if (!(g.dynrender && g.gpl_eds && (part == GPL_PRE || part == GPL_FS))) {
+            GPL_FIELD(d->samples);
+        }
     }
     if (part == GPL_PRE || part == GPL_FS) {
         // dlay_get interns identically defined sets for the whole device session.
@@ -59,16 +63,29 @@ static void gpl_key_masked(unsigned part, const nvn_gpu_pipe_desc *d, const VkGr
         const VkPipelineVertexInputDivisorStateCreateInfoEXT *div = vi->pNext;
         if (div) { GPL_ARRAY(div->pVertexBindingDivisors, div->vertexBindingDivisorCount); }
         GPL_FIELD(gp->pInputAssemblyState->topology);
-        GPL_FIELD(gp->pInputAssemblyState->primitiveRestartEnable);
+        // g.gpl_eds==1 时 PRIMITIVE_RESTART_ENABLE_EXT 为动态，不入 VI 键；仅 !g.gpl_eds 时静态哈希。
+        if (!g.gpl_eds) GPL_FIELD(gp->pInputAssemblyState->primitiveRestartEnable);
     } else if (part == GPL_PRE) {
         if (!shader_only && !(drop_mask & GPL_DROP_RS)) {
-            GPL_FIELD(*gp->pRasterizationState); // zero initialized, no pointer-valued state
-            GPL_FIELD(d->clip_neg1); GPL_FIELD(d->patch_size);
+            if (!g.gpl_eds) {
+                GPL_FIELD(*gp->pRasterizationState); // zero initialized, no pointer-valued state
+                GPL_FIELD(d->clip_neg1); GPL_FIELD(d->patch_size);
+            } else {
+                // GPL EDS (EDS1/2/3): cull/frontFace/depthBiasEnable/polygonMode/depthClamp/patchControlPoints
+                // (以及可选 clip_neg1) 均已动态化；仅保留静态 rasterizerDiscardEnable 与是否含细分阶段。
+                const VkBool32 rdisc = gp->pRasterizationState->rasterizerDiscardEnable;
+                const uint8_t has_tess = gp->pTessellationState != NULL ? 1u : 0u;
+                GPL_FIELD(rdisc);
+                GPL_FIELD(has_tess);
+                if (!g.gpl_eds_clip_neg1) GPL_FIELD(d->clip_neg1);
+            }
         }
     } else if (part == GPL_FS) {
         if (!shader_only && !(drop_mask & GPL_DROP_RS)) {
-            GPL_FIELD(*gp->pDepthStencilState);
-            GPL_FIELD(*gp->pMultisampleState);
+            if (!g.gpl_eds) GPL_FIELD(*gp->pDepthStencilState);
+            VkPipelineMultisampleStateCreateInfo ms_k = *gp->pMultisampleState;
+            if (g.dynrender && g.gpl_eds) ms_k.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+            GPL_FIELD(ms_k);
         }
         if (!content_only) {
             GPL_FIELD(guard_slots);
@@ -149,6 +166,8 @@ static _Atomic uint64_t gpl_ubo_dyn_ok, gpl_ubo_dyn_fallback, gpl_shared_ubo_dup
 #ifdef S2A_NVK_BACKEND_HOST_TEST
 static uint8_t gpl_last_keys[GPL_PARTS][32];   // protected by gpl_mu; snapshot of last gpl_link keys for host tests
 static uint32_t g_test_gpl_pre_view_mask;      // negative-control hook: force mismatched viewMask on PRE library
+static int g_test_gpl_fs_omit_ds_ri;           // negative-control hook: omit GPL_FS part_ri
+static uint32_t g_test_gpl_fs_ri_fmt[2];       // snapshot of last GPL_FS part_ri {depth, stencil} formats
 #endif
 static uint64_t gpl_age;
 static _Atomic int gpl_retry_logged;
@@ -569,18 +588,24 @@ static VkResult gpl_link(const nvn_gpu_pipe_desc *d, const VkGraphicsPipelineCre
             part_ri = *dyn_ri;
             part_ri.pNext = NULL;
             subset.pNext = &part_ri;
-        } else if (dyn_ri && n == GPL_FS && gp->pDepthStencilState &&
-                   (gp->pDepthStencilState->depthTestEnable || gp->pDepthStencilState->stencilTestEnable)) {
+        } else if (dyn_ri && n == GPL_FS &&
+#ifdef S2A_NVK_BACKEND_HOST_TEST
+                   !g_test_gpl_fs_omit_ds_ri &&
+#endif
+                   (g.gpl_eds || (gp->pDepthStencilState &&
+                                  (gp->pDepthStencilState->depthTestEnable || gp->pDepthStencilState->stencilTestEnable)))) {
             // Vulkan 规范 + Mesa vk_graphics_pipeline_state_fill（Turnip/Lavapipe 共用）：
             // renderPass==NULL 且 GPL_FS 未挂 VkPipelineRenderingCreateInfo 时等同深度/模板格式全 UNDEFINED，
-            // pDepthStencilState 会被忽略。挂接会话级固定的合法格式（open 时按本机支持选定，保证同键 FS 库内容 100% 确定可复现）：
-            // 纯深度用 VK_FORMAT_D16_UNORM（Vulkan 1.0+ 强制支持），含模板用本机支持的首个 D24_UNORM_S8_UINT / D32_SFLOAT_S8_UINT。
+            // 静态深度/模板态会被直接丢弃；动态 DS 下 Turnip 与 Vulkan 规范亦要求 FS 库携带非 UNDEFINED DS 格式。
+            // GPL EDS (g.gpl_eds)：深度/模板全走 EDS1 动态态，必须无条件挂接会话固定的深度+模板格式（g.gpl_fs_ds_fmt），
+            // 使同一 FS 键对应的库不依赖第一次绘制时的深度/模板开关。
             memset(&part_ri, 0, sizeof part_ri);
             part_ri.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-            if (gp->pDepthStencilState->stencilTestEnable) {
+            if (g.gpl_eds || (gp->pDepthStencilState && gp->pDepthStencilState->stencilTestEnable)) {
                 const VkFormat sf = g.gpl_fs_ds_fmt ? g.gpl_fs_ds_fmt : VK_FORMAT_D32_SFLOAT_S8_UINT;
                 part_ri.stencilAttachmentFormat = sf;
-                if (gp->pDepthStencilState->depthTestEnable) part_ri.depthAttachmentFormat = sf;
+                if (g.gpl_eds || (gp->pDepthStencilState && gp->pDepthStencilState->depthTestEnable))
+                    part_ri.depthAttachmentFormat = sf;
             } else {
                 part_ri.depthAttachmentFormat = g.gpl_fs_depth_fmt ? g.gpl_fs_depth_fmt : VK_FORMAT_D16_UNORM;
             }
@@ -593,11 +618,20 @@ static VkResult gpl_link(const nvn_gpu_pipe_desc *d, const VkGraphicsPipelineCre
             part_ri.viewMask = g_test_gpl_pre_view_mask;
             subset.pNext = &part_ri;
         }
+        if (n == GPL_FS) {
+            if (subset.pNext == &part_ri) {
+                g_test_gpl_fs_ri_fmt[0] = (uint32_t)part_ri.depthAttachmentFormat;
+                g_test_gpl_fs_ri_fmt[1] = (uint32_t)part_ri.stencilAttachmentFormat;
+            } else {
+                g_test_gpl_fs_ri_fmt[0] = 0;
+                g_test_gpl_fs_ri_fmt[1] = 0;
+            }
+        }
 #endif
         VkGraphicsPipelineCreateInfo ci = {.sType = gp->sType, .pNext = &subset,
             .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR, .basePipelineIndex = -1};
         const VkPipelineDynamicStateCreateInfo *all_dynamic = gp->pDynamicState;
-        VkDynamicState states[7];
+        VkDynamicState states[32];
         VkPipelineDynamicStateCreateInfo dynamic = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
         VkPipelineShaderStageCreateInfo stages[5];
         if (n == GPL_VI) {
@@ -606,17 +640,44 @@ static VkResult gpl_link(const nvn_gpu_pipe_desc *d, const VkGraphicsPipelineCre
         } else {
             ci.renderPass = dyn_ri ? VK_NULL_HANDLE : gp->renderPass;
             ci.subpass = dyn_ri ? 0 : gp->subpass;
+        }
+        if (all_dynamic) {
             for (uint32_t j = 0; j < all_dynamic->dynamicStateCount; ++j) {
                 VkDynamicState state = all_dynamic->pDynamicStates[j];
-                unsigned owner;
+                unsigned owners;
                 switch (state) {
+                case VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE_EXT:
+                    owners = 1u << GPL_VI;
+                    break;
                 case VK_DYNAMIC_STATE_VIEWPORT:
                 case VK_DYNAMIC_STATE_SCISSOR:
-                case VK_DYNAMIC_STATE_DEPTH_BIAS: owner = GPL_PRE; break;
-                case VK_DYNAMIC_STATE_BLEND_CONSTANTS: owner = GPL_OUT; break;
-                default: owner = GPL_FS; break; // stencil compare mask, write mask, reference
+                case VK_DYNAMIC_STATE_DEPTH_BIAS:
+                case VK_DYNAMIC_STATE_CULL_MODE_EXT:
+                case VK_DYNAMIC_STATE_FRONT_FACE_EXT:
+                case VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE_EXT:
+                case VK_DYNAMIC_STATE_POLYGON_MODE_EXT:
+                case VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT:
+                case VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT:
+                case VK_DYNAMIC_STATE_PATCH_CONTROL_POINTS_EXT:
+                    owners = 1u << GPL_PRE;
+                    break;
+                case VK_DYNAMIC_STATE_BLEND_CONSTANTS:
+                    owners = 1u << GPL_OUT;
+                    break;
+                case VK_DYNAMIC_STATE_RASTERIZATION_SAMPLES_EXT:
+                    owners = (1u << GPL_FS) | (1u << GPL_OUT);
+                    break;
+                case VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE_EXT:
+                case VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT:
+                case VK_DYNAMIC_STATE_DEPTH_COMPARE_OP_EXT:
+                case VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE_EXT:
+                case VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE_EXT:
+                case VK_DYNAMIC_STATE_STENCIL_OP_EXT:
+                default:
+                    owners = 1u << GPL_FS; // depth/stencil EDS1 + stencil compare/write/reference
+                    break;
                 }
-                if (owner == n) states[dynamic.dynamicStateCount++] = state;
+                if ((owners & (1u << n)) != 0u) states[dynamic.dynamicStateCount++] = state;
             }
             dynamic.pDynamicStates = states;
             if (dynamic.dynamicStateCount) ci.pDynamicState = &dynamic;
