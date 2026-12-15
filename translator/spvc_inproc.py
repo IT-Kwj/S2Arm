@@ -66,7 +66,8 @@ def _build(out, sdk=None, minver=None):   # sdk：'iphoneos' 时按 iOS 真机�
         #   Windows 出包机每份新检出全部着色器翻译缓存作废；/Brepro 时间戳取内容哈希。Mac 照旧（ToolLib.Fp 按 Mach-O 节内容算，不看文件头）
         # 只链接上面自己编出的目标文件。原先按「目录里所有 .o」收：引擎在 exFAT 盘上时 macOS 给每个 .o 另写一个 AppleDouble「._<名>.o」，
         #   一并交给 ld 报 unknown file type，直连库每次都出不来（#1529）。仍按目录列出的顺序链接：APFS 上这个顺序固定，库各节内容与原先相同
-        subprocess.run([*cxx, *(['-shared', '-Wl,/Brepro'] if WIN else (['-shared'] if LINUX else ['-dynamiclib'])), '-o', lib, *_own_objects(tmp, [*UNITS, 'main', 'shim'])], check=True)
+        # 随包切片（sdk 给了）的库 ID 写 @rpath/<库名>：不写时记成上面的随机临时目录，链接 UUID 跟着变，同源码每编一次字节不同（暂存指纹进壳号）
+        subprocess.run([*cxx, *(['-shared', '-Wl,/Brepro'] if WIN else (['-shared'] if LINUX else ['-dynamiclib'])), *(['-install_name', '@rpath/' + LIB] if sdk else []), '-o', lib, *_own_objects(tmp, [*UNITS, 'main', 'shim'])], check=True)
         os.replace(lib, out)
     finally: shutil.rmtree(tmp, ignore_errors=True)
 

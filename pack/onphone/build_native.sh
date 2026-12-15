@@ -25,7 +25,12 @@ case $WHAT/$PLAT in
     P=$R/pack/onphone/nx_unpack_lib
     # 中间目录按工程分开（--artifacts-path → artifacts/obj/<工程>/）：直连出库编排（dsh）带进来 compat/tree 的 Ryujinx 等工程，
     #   共用一个 obj 目录时它们的生成属性文件（AssemblyInfo / .NETCoreApp 特性）会互相混进同一编译，报 CS0579 重复特性
+    # 同源码同字节（手机出包暂存的内容指纹进壳号：库字节随提交 / 目录变，壳号就随提交变，真机证据换一笔说明也得重跑）：
+    #   版本串不带提交号（.NET 缺省把 +<提交> 写进 InformationalVersion，各程序集 ID 跟着变）；源码根与输出目录映射成固定名；
+    #   链接调试映射去掉输出目录前缀、目标文件时刻记 0（链接 UUID 按未剥离文件算，含 .o 路径与时刻）
+    export ZERO_AR_DATE=1
     "$DN" publish "$P/nx_unpack_lib.csproj" -c Release -r "$RID" -nodeReuse:false -p:UseSharedCompilation=false \
+      -p:IncludeSourceRevisionInInformationalVersion=false -p:ContinuousIntegrationBuild=true -p:PathMap="$O=/_o%2C$R=/_r" -p:S2AOsoPrefix="$O/" \
       --artifacts-path "$O/nxu-art-$PLAT" -p:OutputPath="$O/nxu-bin-$PLAT/" -p:PublishDir="$O/nxu-pub-$PLAT/" > "$O/nxu-$PLAT.log" 2>&1 \
       || { grep -E ' error ' "$O/nxu-$PLAT.log" | sort -u | head -20 >&2; exit 1; }
     ls -la "$O/nxu-pub-$PLAT/";;
