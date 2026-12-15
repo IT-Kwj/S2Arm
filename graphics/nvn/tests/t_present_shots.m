@@ -217,6 +217,18 @@ static void check_fx_window(void) {
             id<MTL4CommandBuffer> cb = g_present_cb[0];
             [cb beginCommandBufferWithAllocator:g_present_alloc4[0]];
             g_present_fx_direct = mode;
+            // 放大输出图同槽两条路共用、跨帧留着：先刷成品红，不然直读那条没画也会读到上一条路留下的同一张图（负对照：去掉直读的放大编码，原先仍全绿）
+            NvPresentFX *pre = present_fx_for(0, src, dst, crop, YES);
+            if (pre && pre->output) {
+                NSUInteger pw = pre->output.width, ph = pre->output.height;
+                id<MTLBuffer> mg = [g_dev newBufferWithLength:pw * ph * 4 options:MTLResourceStorageModeShared];
+                for (NSUInteger i = 0; i < pw * ph; i++) ((uint32_t *)mg.contents)[i] = 0xFFFF00FFu;
+                id<MTLCommandBuffer> pc = [g_q commandBuffer]; id<MTLBlitCommandEncoder> pb = [pc blitCommandEncoder];
+                [pb copyFromBuffer:mg sourceOffset:0 sourceBytesPerRow:4 * pw sourceBytesPerImage:4 * pw * ph sourceSize:MTLSizeMake(pw, ph, 1)
+                         toTexture:pre->output destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                [pb endEncoding]; [pc commit]; [pc waitUntilCompleted];
+                CHECK(!pc.error, "MetalFX case %d path %d output poisoned", n, mode);
+            }
             int ok = present_encode_m4(cb, src, dst, crop, 0);
             [cb endCommandBuffer];
             NvPresentFX *slot = g_present_fx_slots[0];
