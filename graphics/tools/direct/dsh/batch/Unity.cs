@@ -205,9 +205,10 @@ static class Unity
     // ================= unity_src =================
     // 全局行：头文件 / pragma / using，以及函数常量声明（同编号各键只能声明一次）：S2A_AT 那一行（FsAlphaMs / FsFout）、可编程混合开关 s2a_pb<n>_c 那一行（gal_colorround.c，#674），
     //   以及可编程混合的混合状态 s2a_pbr<n>_c / s2a_pba<n>_c 那两行（编号 40..55，#1369）。S2A_ND 那一行（编号 104，片元写深度 / 模板时 FsFout 加，12-05）。
+    //   S2A_LBN 那一行（编号 106，采样器原生偏置，NativeLod）；
     //   S2A_SE 那一行（编号 105，采样模拟开关，FsSe 加，12-10）；它的辅助声明块（DshCompiler.SeHelp，多行、各键逐字相同）由 Src 整块提到全局行之后、只出一次。#2253：漏了这两行，它们留在各键命名空间里——同批两键同编号编不过、退回逐键单批，
     //   单键批里常量名成了 n<键>::s2a_pbr<n>_c，宿主按名字找不到、不特化，片元按方程 0 / 系数 0 混合，0.7.0 出的包凡走可编程混合的绘制都画成全零（黑块）
-    static readonly Regex UG = PyRe(@"^\s*(#\s*include\s*<[^>]+>|#\s*pragma\s+(?:METAL|clang)\b.*|using\s+namespace\s+metal\s*;|constant int S2A_AT \[\[function_constant\(100\)\]\];.*|constant uint S2A_ND \[\[function_constant\(104\)\]\];.*|constant bool S2A_SE \[\[function_constant\(105\)\]\];.*|constant bool s2a_pb\d_c \[\[function_constant\(11\d\)\]\];.*|constant uint s2a_pb[ra]\d_c \[\[function_constant\((?:4\d|5[0-5])\)\]\];.*)\s*$", RegexOptions.Multiline);
+    static readonly Regex UG = PyRe(@"^\s*(#\s*include\s*<[^>]+>|#\s*pragma\s+(?:METAL|clang)\b.*|using\s+namespace\s+metal\s*;|constant int S2A_AT \[\[function_constant\(100\)\]\];.*|constant uint S2A_ND \[\[function_constant\(104\)\]\];.*|constant bool S2A_LBN \[\[function_constant\(106\)\]\];.*|constant bool S2A_SE \[\[function_constant\(105\)\]\];.*|constant bool s2a_pb\d_c \[\[function_constant\(11\d\)\]\];.*|constant uint s2a_pb[ra]\d_c \[\[function_constant\((?:4\d|5[0-5])\)\]\];.*)\s*$", RegexOptions.Multiline);
     // 入口：fragment / vertex / kernel，以及任务 / 网格着色器的 [[object]] void / [[mesh]] void（MeshStage.cs 出的形式；11-05 时之笛第十二版批量合编不认，抛 no entry point）
     static readonly Regex UE = PyRe(@"^((?:\[\[[^\]]*\]\]\s*)*(?:fragment|vertex|kernel|\[\[(?:object|mesh)\]\])\s+.*?\b)(main0\w*)(\s*\()", RegexOptions.Multiline);
     static readonly Regex Define = PyRe(@"^\s*#\s*define\s+(\w+)", RegexOptions.Multiline);

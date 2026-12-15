@@ -46,7 +46,6 @@ android/tools/power_state_test.sh	11-23 存量，待加标记
 graphics/metal/tests/t_m3pack.sh	11-23 存量，待加标记
 graphics/tools/direct/tests/t_dsh_mulext.py	11-23 存量，待加标记
 graphics/tools/direct/tests/t_dsh_tess_doms.py	11-23 存量，待加标记
-graphics/tools/direct/tests/t_dsh_wide.py	11-23 存量，待加标记
 graphics/tools/direct/tests/t_first_store.py	11-23 存量，待加标记
 graphics/tools/direct/tests/t_fs_int_outputs.py	11-23 存量，待加标记
 graphics/tools/direct/tests/t_gs_passthrough.py	11-23 存量，待加标记
