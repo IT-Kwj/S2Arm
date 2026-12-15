@@ -20,6 +20,8 @@
 #include "nvn_deswizzle.h"
 #include "../replay/nvn_unimpl.h"
 #include "../replay/nvn_plat.h"
+#include "../replay/rp_pipe_memo.h"   // 回放私有管线备忘的键（t_pipe_memo ⑤）
+static int g_flag_pipe_memo;   // --pipe-memo 档设 1：回放私有管线备忘（产品缺省开）；其余档关，旧用例照旧从替身后端看每次取管线的描述
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -112,6 +114,7 @@ static int vw_eff(void) { const char *e = getenv("T_VIEW_WAYS"); return e ? atoi
 static int vr_eff(void) { const char *e = getenv("T_VIEW_REUSE"); return e ? atoi(e) : g_vr_dflt > 0 ? g_vr_dflt : 0; }
 static int g_cbuf_gwp_flag;
 int nvn_plat_flag(const char *name, int dflt) {
+    if (!strcmp(name, "nvk_pipe_memo")) { const char *e = getenv("T_PIPE_MEMO"); return e ? atoi(e) : g_flag_pipe_memo; }   // 负对照：--pipe-memo 档设 T_PIPE_MEMO=0 必须红
     if (g_test_split_override >= 0 && !strcmp(name, "nvk_split")) return g_test_split_override;
     if (g_test_idle_split && !strcmp(name, "nvk_split_idle")) return 1;
     if (!strcmp(name, "nvk_diag")) return g_perf_diag_flag;
@@ -11553,6 +11556,48 @@ static void pf_draws(unsigned n, unsigned prim, int cull) {
     for (unsigned i = 0; i < n; i++) { p_draw *d = put(&s, OP_DRAW, sizeof *d); d->prim = prim; d->count = 3; }
     end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
 }
+// 回放私有管线备忘（rp_pipe_memo.h）。期望都按「同一配方后端只取一次」直接数出来，不跑被测实现推：
+//   ① A / B / A / B：每段新提交（换 cmd 必重取），后端只在第一次见到 A、B 时各取 1 次，共 2 次；每笔照常设管线、照常画。
+//   ② 换一个字段（剔除背面）是新配方：再取 1 次；同配方再来 0 次。
+//   ③ 会话重开（pass_fresh → rp_draw_reset）整表清空：A 再来取 1 次。
+//   ④ 取失败的配方不进表：后端失败后下一段改能建，照常再交后端（不会拿到空句柄）。
+//   ⑤ 键：描述 cfmt 起到末尾任一字节、任一阶段着色器、前 nspec 条特化常量变了都必须是不同的键；nspec 之外的特化常量不进键（后端也不比）。
+static void t_pipe_memo(void) {
+    pf_setup(); g_pipe_rc = 0;
+    int gets = g_pipe_gets, sets = g_set_pipes, draws = g_gdraws;
+    pf_draws(1, 4, -1); pf_draws(1, 5, -1); pf_draws(1, 4, -1); pf_draws(1, 5, -1);
+    printf("PIPE_MEMO aba: backend gets %d (expect 2), set_pipe %d, draws %d\n", g_pipe_gets - gets, g_set_pipes - sets, g_gdraws - draws);
+    CHECK(g_pipe_gets - gets == 2 && g_set_pipes - sets == 4 && g_gdraws - draws == 4);
+    gets = g_pipe_gets;
+    pf_draws(1, 4, NVN_FACE_BACK); CHECK(g_pipe_gets - gets == 1 && g_last_pdesc.poly.cull == NVN_FACE_BACK);
+    pf_draws(1, 4, NVN_FACE_BACK); CHECK(g_pipe_gets - gets == 1);
+    pf_setup(); gets = g_pipe_gets;
+    pf_draws(1, 4, -1); CHECK(g_pipe_gets - gets == 1);
+    pf_draws(1, 4, -1); CHECK(g_pipe_gets - gets == 1);
+    pf_setup(); gets = g_pipe_gets; draws = g_gdraws; g_pipe_why = "t"; 
+    g_pipe_rc = NVN_GPU_E_OOM; nvn_be_set_frame(0); pf_draws(1, 6, -1);
+    g_pipe_rc = 0; nvn_be_set_frame(30); pf_draws(1, 6, -1); nvn_be_set_frame(31); pf_draws(1, 6, -1);
+    printf("PIPE_MEMO fail: backend gets %d (expect 2), draws %d (expect 2)\n", g_pipe_gets - gets, g_gdraws - draws);
+    CHECK(g_pipe_gets - gets == 2 && g_gdraws - draws == 2);
+    g_pipe_why = NULL;
+    nvn_gpu_pipe_desc d; memset(&d, 0, sizeof d);
+    d.st[0].sh = &g_fsh[0]; d.st[1].sh = &g_fsh[1]; d.st[1].nspec = 1; d.st[1].spec[0] = (nvn_gpu_spec){.id = 1026, .type = NVN_GPU_SPEC_UINT, .bits = 3};
+    d.cfmt[0] = NVN_FORMAT_RGBA8; d.prim = 4;
+    struct rp_pm_key k0, k1; uint64_t h0 = 0, h1 = 0;
+    CHECK(rp_pm_key_of(&d, &k0, &h0));
+    int same_tail = 0;
+    for (size_t i = offsetof(nvn_gpu_pipe_desc, cfmt); i < sizeof d; i++) {
+        nvn_gpu_pipe_desc m = d; ((uint8_t *)&m)[i] ^= 0x01;
+        if (!rp_pm_key_of(&m, &k1, &h1) || !memcmp(&k0, &k1, sizeof k0)) same_tail++;
+    }
+    nvn_gpu_pipe_desc m = d; m.st[2].sh = &g_fsh[0]; CHECK(rp_pm_key_of(&m, &k1, &h1) && memcmp(&k0, &k1, sizeof k0));
+    m = d; m.st[1].spec[0].bits = 4; CHECK(rp_pm_key_of(&m, &k1, &h1) && memcmp(&k0, &k1, sizeof k0));
+    m = d; m.st[1].nspec = 0; CHECK(rp_pm_key_of(&m, &k1, &h1) && memcmp(&k0, &k1, sizeof k0));
+    m = d; m.st[1].spec[1].bits = 9; CHECK(rp_pm_key_of(&m, &k1, &h1) && !memcmp(&k0, &k1, sizeof k0) && h1 == h0);
+    m = d; m.st[0].nspec = RP_PM_SPEC_MAX; CHECK(!rp_pm_key_of(&m, &k1, &h1));   // 合计 5 条 > 4：不进表
+    printf("PIPE_MEMO key: tail bytes %zu, flips giving same key %d (expect 0)\n", sizeof d - offsetof(nvn_gpu_pipe_desc, cfmt), same_tail);
+    CHECK(same_tail == 0);
+}
 static void t_pipe_fail_table(void) {
     const char *reason; uint64_t fails, cached; char sum[1024];
     // 1. 确定性（COMPILE）：一段 5 笔只交后端 1 次，其余 4 笔失败表挡下；再来一段 5 笔 0 次；后端改成能建也不再试（整局不重建）
@@ -15089,6 +15134,7 @@ int main(int argc, char **argv) {
         return g_fail != 0;
     }
     if (argc > 1 && !strcmp(argv[1], "--dirtylog-off")) { g_dirtylog_dflt = g_flag_buf_dirtylog = 0; argc--; argv++; }   // 关那一档：整套用例走逐页退回路径
+    if (argc > 1 && !strcmp(argv[1], "--pipe-memo")) { g_flag_pipe_memo = 1; t_pipe_memo(); printf("pipe memo: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
 #ifdef S2A_GPU_LAND_TEST
     if (argc > 1 && !strcmp(argv[1], "--mirror-on-demand")) {
         t_mirror_on_demand();
