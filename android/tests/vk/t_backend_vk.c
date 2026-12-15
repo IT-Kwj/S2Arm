@@ -12807,6 +12807,7 @@ int main(int argc, char **argv) {
     if (argc > 2 && !strcmp(argv[2], "--compute-warm-core")) {
         g_desc.host_device = &g_dev;
         g_desc.app_label = "compute-warm-test";
+        g_bcdec_prewarm_off = 1;   // 同默认档 C44–C55 组：BC 解码预热不许进 C55 的计数窗口
         if (!open_backend()) {
             s2a_vk_device_destroy(&g_dev, 1);
             return 1;
@@ -13305,6 +13306,11 @@ int main(int argc, char **argv) {
     c43_blend(argv[1]);
     nvn_gpu_err e14;
     CHECK(OK(nvn_gpu_close(5000000000ull, &e14)), "C43 close：%d %s", e14.rc.code, e14.why);
+    // C44–C55 这一组（C47 中途关会话重开）不起 BC 解码预热：no_bc 档下预热线程在后台建 11 条计算管线，慢的 lavapipe（CI）上
+    //   要几百毫秒，会落进 C55 的计数窗口——测试钩子 __wrap_vkCreateComputePipelines 的闸拦第一个进来的线程、计数也不分是谁建的，
+    //   预热线程先进闸时「同配方只建一次」「预热命中一次」两项都对不上（957b2561d CI no_bc：「BC 解码预热：完成 503 ms」出在 C55 红之后）。
+    //   用到 BC 解码的用例照常在首次使用时同步建（bc_decoder_ready），同 c1581。
+    g_bcdec_prewarm_off = 1;
     if (!open_backend()) return 1;
     c44_prims(argv[1]);
     c46_blend_const(argv[1]);
@@ -13321,6 +13327,7 @@ int main(int argc, char **argv) {
     c55b_cs_exit_barrier(argv[1]);
     nvn_gpu_err e15;
     CHECK(OK(nvn_gpu_close(5000000000ull, &e15)), "C44 close：%d %s", e15.rc.code, e15.why);
+    g_bcdec_prewarm_off = 0;
     if (!open_backend()) return 1;
     c45_multi_blend(argv[1]);
     nvn_gpu_err e16;
