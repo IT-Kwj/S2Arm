@@ -2459,6 +2459,38 @@ class JobsTests(unittest.TestCase):
             self.assertEqual(library.evict_extracts(self.c, skip=ids[0]), [ids[1]])
         self.assertTrue((old / "extract").exists()); self.assertFalse((new / "extract").exists())
 
+    def test_evict_extracts_drops_roots_linked_to_it(self):
+        # 12-15：存放位置不能克隆时产物根的 romfs.std 软链到共用解包。腾掉解包 → 软链到它的产物根一起删；产物根里是真文件（克隆来的）的不动
+        gid = "0100000000000303"; build = self._kept_game(gid, age=300)
+        (build / "extract/romfs.std").write_bytes(b"r" * 64)
+        linked, own = build / "k1/roots/g@v1", build / "k2/roots/g@v1"
+        linked.mkdir(parents=True); own.mkdir(parents=True)
+        os.symlink(os.path.realpath(build / "extract/romfs.std"), linked / "romfs.std"); (own / "romfs.std").write_bytes(b"r" * 64)
+        with patch.object(library, "_disk_free", lambda p: 0):
+            self.assertEqual(library.evict_extracts(self.c), [gid])
+        self.assertFalse((build / "extract").exists())
+        self.assertFalse((build / "k1/roots").exists(), "软链到被删解包的产物根要一起删")
+        self.assertTrue((own / "romfs.std").is_file(), "自带真文件的产物根不动")
+
+    def test_reusable_root_drops_linked_roots_when_extract_invalid(self):
+        # 12-15 二审：同键、解包还在但校验不过（接着要删掉重解）→ romfs.std 软链过去的产物根丢掉按冷出；解包校验过 / 产物根是真文件 → 复用
+        import build as b
+        with tempfile.TemporaryDirectory() as d:
+            ext = Path(d) / "extract"; ext.mkdir(); (ext / "romfs.std").write_bytes(b"r" * 64)
+            for linked, unpack_ok, want in ((True, True, True), (True, False, False), (False, False, True)):
+                roots = Path(d) / "roots"; v = roots / "g@v1"; v.mkdir(parents=True)
+                if linked:
+                    with patch.object(layout.share_std(self.c), "_clone", lambda s_, t_: False):
+                        layout.share_std(self.c).share(str(ext / "romfs.std"), str(v / "romfs.std"))
+                else:
+                    (v / "romfs.std").write_bytes(b"r")
+                with patch.object(layout, "current_root", lambda c, p: v if v.is_dir() else None):
+                    got = b.reusable_root(self.c, roots, "g", unpack_ok)
+                self.assertEqual(got is not None, want, (linked, unpack_ok))
+                self.assertEqual(roots.exists(), want, (linked, unpack_ok))
+                if roots.exists():
+                    layout.remove_tree(roots)
+
     def test_kept_room_counts_the_image_still_to_be_written(self):
         # 剩 30 GB、这款 9 GB：写完剩 21 ≥ 20 → 不边写边删；11 GB：写完剩 19 → 照旧边写边删；量不出 → 照旧
         game = self.game(packages=[self.package()])

@@ -85,6 +85,8 @@ rule	runtime-host	android/tests/host_fields_test.c
 rule	runtime-host	$out/host-fields-test
 rule	runtime-host	android/tests/nvn_vk_format_test.c
 rule	runtime-host	$out/nvn-vk-format-test
+rule	runtime-host	android/tests/vk_gpl_stats_test.c
+rule	runtime-host	$out/vk-gpl-stats-test
 rule	runtime-host	android/tests/ts_queue_test.c
 rule	runtime-host	$out/ts-queue-test
 rule	runtime-host	android/tests/report_ts_test.c

@@ -127,6 +127,24 @@ static const char *feature_struct_bad(int st, const struct cs_shape *s) {
     case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES_EXT:
         return cs_has_ext(s, VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME) || eff >= VK_API_VERSION_1_3
             ? NULL : "pipeline_creation_cache_control 特性结构（1.3 核心 / VK_EXT_pipeline_creation_cache_control）";
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT:
+        return cs_has_ext(s, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) && cs_has_ext(s, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME)
+            ? NULL : "graphics_pipeline_library 特性结构（VK_EXT_graphics_pipeline_library + VK_KHR_pipeline_library）";
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT:
+        return cs_has_ext(s, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME) || eff >= VK_API_VERSION_1_3
+            ? NULL : "extended_dynamic_state 特性结构（VK_EXT_extended_dynamic_state）";
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT:
+        return cs_has_ext(s, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME) || eff >= VK_API_VERSION_1_3
+            ? NULL : "extended_dynamic_state2 特性结构（VK_EXT_extended_dynamic_state2）";
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT:
+        return cs_has_ext(s, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)
+            ? NULL : "extended_dynamic_state3 特性结构（VK_EXT_extended_dynamic_state3）";
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT:
+        return cs_has_ext(s, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME)
+            ? NULL : "vertex_input_dynamic_state 特性结构（VK_EXT_vertex_input_dynamic_state）";
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES:
+        return cs_has_ext(s, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) || eff >= VK_API_VERSION_1_3
+            ? NULL : "dynamic_rendering 特性结构（1.3 核心 / VK_KHR_dynamic_rendering）";
     default: return NULL;
     }
 }

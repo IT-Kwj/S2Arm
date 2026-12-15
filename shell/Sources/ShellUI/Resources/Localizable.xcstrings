@@ -14941,6 +14941,46 @@
         }
       }
     },
+    "No computer? Turn your own game file (.nsp, .nsz, .xci or .xcz) into a game right here on this iPhone.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No computer? Turn your own game file (.nsp, .nsz, .xci or .xcz) into a game right here on this iPhone."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "¿No tienes ordenador? Convierte tu propio archivo de juego (.nsp, .nsz, .xci o .xcz) en un juego aquí mismo, en este iPhone."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pas d’ordinateur ? Transformez votre propre fichier de jeu (.nsp, .nsz, .xci ou .xcz) en jeu directement sur cet iPhone."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パソコンがなくても、自分のゲームファイル（.nsp、.nsz、.xci、.xcz）をこの iPhone 上でそのままゲームにできます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有电脑？也可以直接在这台 iPhone 上，把你自己的游戏文件（.nsp、.nsz、.xci 或 .xcz）出包成游戏。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "沒有電腦？也可以直接在這臺 iPhone 上，把你自己的遊戲檔案（.nsp、.nsz、.xci 或 .xcz）出包成遊戲。"
+          }
+        }
+      }
+    },
     "Your own": {
       "localizations": {
         "de": {

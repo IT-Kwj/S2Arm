@@ -92,6 +92,8 @@ static int fixture_epoch_off, fixture_epoch_check;
 static int fixture_canon_off, fixture_canon_hitch, fixture_note_off, fixture_c1_repair;
 static int fixture_alias_flag = -1;   // 结果合并开关（debug.s2a.nvk_alias）：-1 = 取生产缺省，0 = 关
 static int fake_gs_result_tag;        // 非 0：结果里多带一个无关字段，同一份输入的结果字节（摘要）就不同
+static const char *fake_vc_section;   // 非 NULL：结果 content 里多带这一节 vertexCompute（顶点存储拆分）的正文
+static nvn_gpu_layout_ent vc_layout[16]; static uint32_t vc_layout_n;   // 计算阶段（CS）装载时收到的布局（顶点存储拆分的计算版）
 static int fixture_depth_zero, fixture_origin_lower_left, shader_load_count, shader_release_count;
 static int fixture_gate_probe;   // nvk_gate_probe：只读探测开关（缺省 0）
 static int fixture_used_slots = -1;   // -1 读生产缺省，0 走旧口径，1 只查用到的槽
@@ -365,7 +367,8 @@ static int32_t fake_compile(uint64_t session, uint64_t gen, s2a_direct_bytes req
         // 请求带 linkMapDiag 时照编译器口径在信封外层附 linkMap（VS 写逻辑 0/3/7、FS 读 3/7 → 压缩后宿主 0/1/2 与 1/2）
         const char *link_map = strstr(captured, "\"linkMapDiag\":true") ? ",\"linkMap\":{\"vs\":[[0,0],[3,1],[7,2]],\"fs\":[[3,1],[7,2]]}" : "";
         const char *fs = fake_gs_result_mode == 4 ? "" : ",{\"stage\":\"fs\",\"spirv\":\"AwIjBwABAwAAAAAAAQAAAAAAAAA=\"}";
-        int n = snprintf(result, sizeof result, "{\"schema\":\"s2a-direct-program-v1\",\"content\":{\"stages\":[{\"stage\":\"vs\",\"spirv\":\"AwIjBwABAwAAAAAAAQAAAAAAAAA=\"}%s%s],\"bindings\":[]%s}%s}", fs, extra, deps, link_map);
+        int n = snprintf(result, sizeof result, "{\"schema\":\"s2a-direct-program-v1\",\"content\":{\"stages\":[{\"stage\":\"vs\",\"spirv\":\"AwIjBwABAwAAAAAAAQAAAAAAAAA=\"}%s%s],\"bindings\":[]%s%s%s}%s}", fs, extra, deps,
+                         fake_vc_section ? ",\"vertexCompute\":" : "", fake_vc_section ? fake_vc_section : "", link_map);
         CHECK(n > 0 && (size_t)n < sizeof result, "GS result fixture fits");
         if (fake_gs_v2) {   // v2 内容契约（分离采样器 / 整池绑定的程序真编译器按 v2 写）：schema 与 contract 原地改成 v2（同长度）
             for (char *q = result; (q = strstr(q, "s2a-direct-program-v1")) != NULL; q++) q[20] = '2';
@@ -425,6 +428,7 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *o, n
         }
 #endif
         shader_load_count++; gs_loads[s->stage]++; gs_blob_bytes[s->stage] = s->bytes;
+        if (s->stage == NVN_GPU_SH_CS && s->layout) { vc_layout_n = s->layout->nent < 16 ? s->layout->nent : 16; memcpy(vc_layout, s->layout->ent, vc_layout_n * sizeof *vc_layout); }
         *o = (nvn_gpu_shader)(uintptr_t)(fixture_libpack_prepare ? shader_load_count : (int)s->stage + 1);
         return (nvn_gpu_rc){NVN_GPU_OK};
     }
@@ -1869,6 +1873,69 @@ static void graphics_c1_full_test(void) {
     // 0x200 那份与 0x100 那份同内容组（warm_identity 指回 0x100 那份）：按变体记——代表那条加一次使用 +1、自己按 rec.alias 进清单 +1，共 +2
     CHECK(w2.recorded == w1.recorded + 2, "c1 full: long-c1 variant touches its representative and is recorded itself (%llu -> %llu)", (unsigned long long)w1.recorded, (unsigned long long)w2.recorded);
     if (p) CHECK(nvk_prog_warm_contains(p->identity), "c1 full: long-c1 program itself is in the warm manifest");
+}
+
+// 顶点存储拆分（编译结果 vertexCompute）：现编结果带计算版时，build 另建一份计算程序挂在 rp_prog.vac 上——客体绑定照图形阶段的写法进布局，
+//   末尾三项保留位（NVN_RB_VAC：vb_info / vertex_output / 索引缓冲纹理）；随程序一起释放。期望值是下面结果文档里写的号：
+//   support (0,0) → SUPPORT；存储缓冲 (1,3) nvnSlot 2 可写 → SBUFP 2 读写；常量缓冲 slot 0 (0,2) → DRV0；保留位 (0,1) UBO、(1,0) SSBO 读写、(2,0) TBUF；全部只在计算阶段可见。
+//   负对照：同一份结果的 vertexCompute 撞了保留位 → 解析拒收、整份程序失败（不拿去写版照画）
+#define VC_SPV "AwIjBwADAQAAAAAAQAAAAAAAAAAPAAUABQAAAAEAAABtYWluAAAAABAABgABAAAAEQAAACAAAAABAAAAAQAAAEcABAAKAAAAIgAAAAAAAABHAAQACgAAACEAAAAAAAAAOwAEAAIAAAAKAAAAAgAAAEcABAALAAAAIgAAAAAAAABHAAQACwAAACEAAAABAAAAOwAEAAIAAAALAAAAAgAAAEcABAAMAAAAIgAAAAEAAABHAAQADAAAACEAAAAAAAAAOwAEAAIAAAAMAAAADAAAAEcABAANAAAAIgAAAAIAAABHAAQADQAAACEAAAAAAAAAOwAEAAIAAAANAAAAAAAAAEcABAAOAAAAIgAAAAEAAABHAAQADgAAACEAAAADAAAAOwAEAAIAAAAOAAAADAAAAEcABAAPAAAAIgAAAAAAAABHAAQADwAAACEAAAACAAAAOwAEAAIAAAAPAAAAAgAAAA=="
+static void vertex_compute_build_test(void) {
+    static const char good[] = "{\"spirv\":\"" VC_SPV "\",\"vertexInfoBinding\":1,\"vertexOutputBinding\":0,\"indexBufferTextureBinding\":0,\"outputBytesPerVertex\":16,\"bindings\":["
+        "{\"stage\":\"program\",\"kind\":\"support\",\"set\":0,\"binding\":0,\"count\":1},"
+        "{\"stage\":\"vs\",\"kind\":\"storage\",\"set\":1,\"binding\":3,\"count\":1,\"rw\":true,\"cbSlot\":0,\"cbOffset\":304,\"nvnSlot\":2},"
+        "{\"stage\":\"vs\",\"kind\":\"uniform\",\"set\":0,\"binding\":2,\"count\":1,\"slot\":0}]}";
+    static const char clash[] = "{\"spirv\":\"" VC_SPV "\",\"vertexInfoBinding\":1,\"vertexOutputBinding\":3,\"indexBufferTextureBinding\":0,\"outputBytesPerVertex\":16,\"bindings\":["
+        "{\"stage\":\"program\",\"kind\":\"support\",\"set\":0,\"binding\":0,\"count\":1},"
+        "{\"stage\":\"vs\",\"kind\":\"storage\",\"set\":1,\"binding\":3,\"count\":1,\"rw\":true,\"cbSlot\":0,\"cbOffset\":304,\"nvnSlot\":2},"
+        "{\"stage\":\"vs\",\"kind\":\"uniform\",\"set\":0,\"binding\":2,\"count\":1,\"slot\":0}]}";
+    const int saved_gs = fake_gs_success, saved_mode = fake_gs_result_mode, saved_deps = fake_gs_fact_deps, saved_tag = fake_gs_result_tag;   // 后面的用例接着用这几个开关：原样还回去
+    for (int round = 0; round < 2; round++) {
+        rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset();
+        uint8_t ks[2][8]; for (unsigned st = 0; st < 2; st++) gs_source_ex(st, 20 + (unsigned)round, 0, ks[st]);
+        fake_gs_success = 1; fake_gs_result_mode = 1; fake_gs_fact_deps = 0; fake_gs_result_tag = 0; separate_fixture = 0; fake_reg_changes = 0;
+        fixture_depth_zero = fixture_origin_lower_left = 0;
+        shader_load_count = shader_release_count = 0; memset(gs_loads, 0, sizeof gs_loads); vc_layout_n = 0;
+        fake_vc_section = round ? clash : good;
+        struct rp_shader_req q = {0}; q.prim = 4; const struct rp_prog *p = NULL;
+        {   // 两段程序（vs + fs）：结果也只有这两段，顶点存储拆分只对没有几何段的程序出
+            memset(&gs_program, 0, sizeof gs_program); gs_program.magic = MAGIC('P','R','O','G'); gs_program.serial = 2100 + (uint64_t)round; gs_program.nstage = 2;
+            memset(gs_stages, 0xff, sizeof gs_stages); memset(gs_keys, 0, sizeof gs_keys);
+            for (unsigned st = 0; st < 2; st++) { gs_stages[st] = (uint8_t)st; memcpy(gs_keys[st], ks[st], 8); }
+            gs_keys_ok = 3;
+            p_bind_program_id bind = {&gs_program, gs_program.serial, 0x1f, 0};
+            CHECK(rp_state_op(OP_BIND_PROGRAM, &bind, sizeof bind + 8), "vertex compute fixture binds a vs+fs program");
+        }
+        bind_pools(100);
+        const int rc = rp_shader_resolve(&q, &p);
+        if (round) {
+            CHECK(rc != 0 && !p && gs_loads[NVN_GPU_SH_CS] == 0 && nvn_unimpl_count("shader", "program_parse_failed") == 1,
+                  "vertex compute: reserved-slot clash refuses the whole program (rc=%d)", rc);
+        } else {
+            CHECK(!rc && p && p->vac, "vertex compute: program resolves with a compute version attached (rc=%d)", rc);
+            if (p && p->vac) {
+                const struct rp_vac *v = p->vac; const nvn_gpu_layout_ent *e = v->prog.ent[0];
+                CHECK(v->prog.is_compute && v->prog.sh[0] && v->local[0] == 32 && v->local[1] == 1 && v->local[2] == 1 && v->out_bytes == 16 && v->prog.nent[0] == 6,
+                      "vertex compute: compute program shape (nent=%u)", v->prog.nent[0]);
+                CHECK(gs_loads[NVN_GPU_SH_CS] == 1 && gs_loads[NVN_GPU_SH_VS] == 1 && gs_loads[NVN_GPU_SH_FS] == 1 && vc_layout_n == 6,
+                      "vertex compute: one CS load beside the VS / FS loads, with the full layout");
+                CHECK(e[0].src_kind == NVN_RB_SUPPORT && e[0].set == 0 && e[0].binding == 0 &&
+                      e[1].src_kind == NVN_RB_SBUFP && e[1].set == 1 && e[1].binding == 3 && e[1].src_reg == 2 && e[1].access == NVN_GPU_ACC_RW &&
+                      e[2].src_kind == NVN_RB_DRV0 && e[2].set == 0 && e[2].binding == 2,
+                      "vertex compute: guest bindings in graphics-stage form (support / NVN slot 2 RW / DRV0)");
+                CHECK(e[3].src_kind == NVN_RB_VAC && e[3].src_reg == 0 && e[3].set == 0 && e[3].binding == 1 && e[3].cls == NVN_GPU_RES_UBO &&
+                      e[4].src_kind == NVN_RB_VAC && e[4].src_reg == 1 && e[4].set == 1 && e[4].binding == 0 && e[4].cls == NVN_GPU_RES_SSBO && e[4].access == NVN_GPU_ACC_RW &&
+                      e[5].src_kind == NVN_RB_VAC && e[5].src_reg == 2 && e[5].set == 2 && e[5].binding == 0 && e[5].cls == NVN_GPU_RES_TBUF,
+                      "vertex compute: three reserved slots at the end (vb_info / vertex_output / index buffer)");
+                int cs_only = 1; for (int i = 0; i < 6; i++) cs_only &= e[i].stages == 1u << NVN_GPU_SH_CS;
+                CHECK(cs_only && !memcmp(vc_layout, e, sizeof vc_layout[0] * 6), "vertex compute: every item visible to CS only, backend got the same layout");
+                CHECK(p->nent[0] == 0, "vertex compute: the draw-side vs keeps its own (empty) layout");
+            }
+        }
+        rp_shader_reset();
+        CHECK(shader_release_count == shader_load_count, "vertex compute[%d]: every backend shader released once, the compute version included (%d/%d)", round, shader_release_count, shader_load_count);
+    }
+    fake_vc_section = NULL; fake_gs_success = saved_gs; fake_gs_result_mode = saved_mode; fake_gs_fact_deps = saved_deps; fake_gs_result_tag = saved_tag;
 }
 
 static void graphics_alias_test(int flag_on) {
@@ -3993,6 +4060,7 @@ int main(int argc, char **argv) {
     graphics_high_slot_test();
     graphics_active_ubo_test();
     graphics_c1_full_test();
+    vertex_compute_build_test();
     graphics_alias_test(1);
     graphics_alias_fact_test(1);
     graphics_alias_fact_bg_test(1);

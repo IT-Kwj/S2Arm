@@ -115,6 +115,8 @@ struct s2a_libpack_gfx {
 };
 uint64_t s2a_libpack_vs_depth_patches(void);
 int s2a_libpack_profile_geometry_shader(const char *profile_json, size_t profile_bytes);
+int s2a_libpack_profile_vertex_stores(const char *profile_json, size_t profile_bytes);   // 档案 supportsVertexStoreAndAtomics；没有 = 1
+uint64_t s2a_libpack_vertex_stores_refused(void);   // 顶点段写存储、设备不支持而拒收（改由现编拆分）的库件段数
 /* 能力核（见 .c）：删掉模块用不上的 Float64 / Int64 能力声明（本后端设备从不启用 shaderFloat64 / shaderInt64），
  * 真用到 64 位浮点 / 整型或声明 Int64Atomics 就拒。0 = 可用（*n 可能变小）；-1 = 拒，why 以具名原因开头
  * （fp64_type_used / int64_type_used / int64_atomics_used）。 */

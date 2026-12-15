@@ -211,6 +211,10 @@ static void nvn_frames(void) {
             if (local == 108) { uint64_t n, ns; nvn_be_link_sample(&n, &ns); phase_hz[phase] = ns > phase_ns ? (n - phase_n) * 1e9 / (ns - phase_ns) : 0; }
         }
         if (dynamic && (local == 47 || local == 108)) window_state(phase, local);
+        // FPS_TEST_PRESLOW_MS=<毫秒>：焦点格失焦之前每帧游戏多花这么久（开局慢 / 高负载的确定性替身）：20 Hz 那一批按墙钟约 1.5 秒凑满，
+        //   前 10 帧每帧多 200 ms 时一定先于失焦凑满（12-14 门禁机满载下焦点格时红时绿的那种先后），判据按事件先后照样要绿
+        { static int preslow = -1; if (preslow < 0) { const char *e = getenv("FPS_TEST_PRESLOW_MS"); preslow = e ? atoi(e) : 0; }
+          if (focus_probe && preslow > 0 && frame < 10) { struct timespec s_ = {0, (long)preslow * 1000000L}; nanosleep(&s_, NULL); } }
         if (focus_probe && (frame == 10 || frame == 55)) {
             dispatch_sync(dispatch_get_main_queue(), ^{
                 NSWindow *window = nil;

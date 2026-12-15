@@ -494,7 +494,10 @@ int main(void) {
             char out[2048]; ssize_t got;
             unsetenv("S2A_MAP_DIAG"); s2a_mem_test_map_diag_reset();
             uint64_t off = SV(0x04, b + 0x4000, b + 8, 0x4000, 0);
-            CHECK(off == 0xCC01 && lseek(g_s2a_logfd, 0, SEEK_END) == 0, "诊断缺省关闭且返回值不变");
+            lseek(g_s2a_logfd, 0, SEEK_SET); got = read(g_s2a_logfd, out, sizeof out - 1); if (got < 0) got = 0; out[got] = 0;
+            // 详细首失败诊断缺省关；D-4WB4 常开审计照打一行回码
+            CHECK(off == 0xCC01 && !strstr(out, "MapMemory首失败") && strstr(out, "【红】MapMemory 回 0xcc01："), "详细诊断缺省关闭、返回值不变、常开审计打一行红（对齐错正常局不该出现）→ 实「%s」", out);
+            ftruncate(g_s2a_logfd, 0); lseek(g_s2a_logfd, 0, SEEK_SET);
             setenv("S2A_MAP_DIAG", "1", 1);
             uint64_t one = SV(0x04, b + 0x4000, b + 8, 0x4000, 0);
             uint64_t two = SV(0x04, b + 0x4000, b, 0, 0);
@@ -832,6 +835,29 @@ int main(void) {
         if (srclog) { lseek(g_s2a_logfd, 0, SEEK_SET); ssize_t n = read(g_s2a_logfd, sl, sizeof sl - 1); sl[n > 0 ? n : 0] = 0; }
         { char want[256]; snprintf(want, sizeof want, "attr=0x1 perm=0x3 借出方=栈映射 %#llx+0x4000 的源", (unsigned long long)(st + 0x100000));
           CHECK(srclog && strstr(sl, want), "源不合格诊断（栈映射借出）期望含「%s」→ 实「%s」", want, sl); }
+        // D-4WB4 常开审计：0x04 / 0x05 每次回非 0 都打一行（地址、长度、回码、线程）；0x04 回 0 时核源区整段记了借出、0x05 回 0 时核已还清，对不上打红。正常成功不出行
+        #define SRCLOG_READ() do { if (srclog) { lseek(g_s2a_logfd, 0, SEEK_SET); ssize_t n_ = read(g_s2a_logfd, sl, sizeof sl - 1); sl[n_ > 0 ? n_ : 0] = 0; } } while (0)
+        #define SRCLOG_CLEAR() do { if (srclog) { ftruncate(g_s2a_logfd, 0); lseek(g_s2a_logfd, 0, SEEK_SET); } sl[0] = 0; } while (0)
+        SRCLOG_CLEAR();
+        { uint64_t e = SV(0x05, st + 0x100000, hz + 0x30000, 0x4000); SRCLOG_READ(); char want[160];
+          snprintf(want, sizeof want, "【红】UnmapMemory 回 %#llx：dst=%#llx src=%#llx size=0x4000 线程 ", (unsigned long long)e, (unsigned long long)(st + 0x100000), (unsigned long long)(hz + 0x30000));
+          CHECK(e && srclog && strstr(sl, want), "映射审计：UnmapMemory 回非 0（漏还签名）打红 期望非 0 且日志含「%s」→ 实 rc %#llx 日志「%s」", want, (unsigned long long)e, sl); }
+        SRCLOG_CLEAR();
+        { uint64_t e = SV(0x04, st + 0x100000, hz + 0x40000, 0x4000); SRCLOG_READ(); char want[160];
+          snprintf(want, sizeof want, "MapMemory 回 0xd401：dst=%#llx src=%#llx size=0x4000 线程 ", (unsigned long long)(st + 0x100000), (unsigned long long)(hz + 0x40000));
+          CHECK(e == 0xD401 && srclog && strstr(sl, want) && strstr(sl, "（目标已占，SDK 换位重试）") && !strstr(sl, "【红】"),
+                "映射审计：MapMemory 目标已占（SDK 撞位重试）期望 0xD401、普通行含「%s」、不出红行 → 实 rc %#llx 日志「%s」", want, (unsigned long long)e, sl); }
+        SRCLOG_CLEAR();
+        { CHECK(SV(0x04, st + 0x180000, hz + 0x50000, 0x4000) == 0 && SV(0x05, st + 0x180000, hz + 0x50000, 0x4000) == 0, "映射审计：正常映射 / 解除应成功");
+          SRCLOG_READ(); CHECK(!strstr(sl, "【红】"), "映射审计：正常映射 / 解除不出红行 → 实「%s」", sl); }
+        SRCLOG_CLEAR();
+        { extern int s2a_mem_test_skip_borrow_mark; s2a_mem_test_skip_borrow_mark = 1;
+          uint64_t e = SV(0x04, st + 0x180000, hz + 0x50000, 0x4000); s2a_mem_test_skip_borrow_mark = 0; SRCLOG_READ(); char want[200];
+          snprintf(want, sizeof want, "【红】MapMemory 回 0 但源区借出账不对：dst=%#llx src=%#llx size=0x4000，%#llx 应已借出", (unsigned long long)(st + 0x180000), (unsigned long long)(hz + 0x50000), (unsigned long long)(hz + 0x50000));
+          CHECK(e == 0 && srclog && strstr(sl, want), "映射审计：成功但源区没记借出 期望日志含「%s」→ 实 rc %#llx 日志「%s」", want, (unsigned long long)e, sl);
+          if (!e) SV(0x05, st + 0x180000, hz + 0x50000, 0x4000); }
+        #undef SRCLOG_READ
+        #undef SRCLOG_CLEAR
         if (srclog) { g_s2a_logfd = saved_logfd; fclose(srclog); }
         CHECK(SV(0x05, st + 0x100000, hz + 0x10000, 0x4000) == 0, "借出属性：UnmapMemory 应成功");
         s2a_mem_query(hz + 0x10000, &q0);
@@ -871,6 +897,58 @@ int main(void) {
         s2a_mem_tmem_close(g_tm_a, g_tm_n); s2a_mem_query(g_tm_a, &q0);
         CHECK(q0.attr == 0, "传输内存关句柄：没映射时关 期望 源属性 0（还回）→ 实 %u", q0.attr);
         g_tm_a = 0;
+        // D-4WB4 借出账不变式（性质测试）：随机序列交错 MapMemory 栈 / UnmapMemory、传输内存借出 / 关句柄、代码内存建立 / 释放，
+        //   参照模型只记「哪页被谁借着」（不读实现），每步之后逐页比 QueryMemory 的属性 = 模型（有借出者 1、否则 0），每步的回码 = 模型（源有借出页回 0xD401、否则 0），
+        //   全部还完后池里每页属性 0、整池能再借。期望由模型独立算出；种子固定，失败时报种子与步号
+        {
+            enum { PG = 0x1000, NP = 64, NSLOT = 16, NOBJ = 24, STEPS = 40000 };
+            const uint64_t pool = hz + 0x100000, sbase = st + 0x280000, SSTEP = 0x10000;
+            struct { int kind; uint64_t a, n, dst; void *cm; } ob[NOBJ];   // kind 0 空、1 栈映射、2 传输内存、3 代码内存
+            int owner[NP]; memset(ob, 0, sizeof ob); for (int i = 0; i < NP; i++) owner[i] = 0;
+            int slot_used[NSLOT] = {0}; uint32_t seed = 0x4D5BE6u, x = seed; int bad = 0, ops[4] = {0}, rej = 0;
+            #define PRNG() (x ^= x << 13, x ^= x >> 17, x ^= x << 5, x)
+            for (int step = 0; step < STEPS && !bad; step++) {
+                int k = (int)(PRNG() % NOBJ);
+                if (!ob[k].kind) {   // 空格：新建一个借出者
+                    int kind = 1 + (int)(PRNG() % 3); uint64_t n = (1 + PRNG() % 4) * PG, a = pool + (PRNG() % (NP - n / PG + 1)) * PG;
+                    int busy = 0; for (uint64_t p = a; p < a + n; p += PG) busy |= owner[(p - pool) / PG] != 0;
+                    uint64_t want = busy ? 0xD401 : 0, got = 0, dst = 0; void *cm = NULL;
+                    if (kind == 1) {
+                        int sl = -1; for (int i = 0; i < NSLOT; i++) if (!slot_used[i]) { sl = i; break; }
+                        if (sl < 0) continue;
+                        dst = sbase + (uint64_t)sl * SSTEP; got = SV(0x04, dst, a, n); if (!got) slot_used[sl] = 1;
+                    } else if (kind == 2) got = s2a_mem_tmem_borrow(a, n, 3);
+                    else { g_hobj = NULL; memset(r, 0, sizeof r); r[1] = a; r[2] = n; svc_mem(0x4b, r, 0); got = r[0]; cm = g_hobj; }
+                    if (got != want) { CHECK(0, "借出账不变式：种子 %#x 第 %d 步 新建种类 %d 源 pool+%#llx+%#llx 期望回 %#llx → 实 %#llx", seed, step, kind,
+                                             (unsigned long long)(a - pool), (unsigned long long)n, (unsigned long long)want, (unsigned long long)got); bad = 1; break; }
+                    if (got) { rej++; continue; }
+                    ob[k].kind = kind; ob[k].a = a; ob[k].n = n; ob[k].dst = dst; ob[k].cm = cm; ops[kind]++;
+                    for (uint64_t p = a; p < a + n; p += PG) owner[(p - pool) / PG] = k + 1;
+                } else {   // 已有：还回
+                    uint64_t got = 0;
+                    if (ob[k].kind == 1) { got = SV(0x05, ob[k].dst, ob[k].a, ob[k].n); slot_used[(ob[k].dst - sbase) / SSTEP] = 0; }
+                    else if (ob[k].kind == 2) s2a_mem_tmem_close(ob[k].a, ob[k].n);
+                    else s2a_mem_codemem_free(ob[k].cm);
+                    if (got) { CHECK(0, "借出账不变式：种子 %#x 第 %d 步 UnmapMemory 期望 0 → 实 %#llx", seed, step, (unsigned long long)got); bad = 1; break; }
+                    for (uint64_t p = ob[k].a; p < ob[k].a + ob[k].n; p += PG) owner[(p - pool) / PG] = 0;
+                    ob[k].kind = 0; ops[0]++;
+                }
+                for (int i = 0; i < NP && !bad; i++) {
+                    s2a_meminfo q; s2a_mem_query(pool + (uint64_t)i * PG, &q); uint32_t want = owner[i] ? 1 : 0;
+                    if (q.attr != want) { CHECK(0, "借出账不变式：种子 %#x 第 %d 步后 pool+%#x 属性 期望 %u → 实 %u", seed, step, i * PG, want, q.attr); bad = 1; }
+                }
+            }
+            for (int k = 0; k < NOBJ && !bad; k++) {   // 全部还回
+                if (ob[k].kind == 1) SV(0x05, ob[k].dst, ob[k].a, ob[k].n); else if (ob[k].kind == 2) s2a_mem_tmem_close(ob[k].a, ob[k].n); else if (ob[k].kind == 3) s2a_mem_codemem_free(ob[k].cm);
+                ob[k].kind = 0;
+            }
+            int nz = 0; for (int i = 0; i < NP; i++) { s2a_meminfo q; s2a_mem_query(pool + (uint64_t)i * PG, &q); nz += q.attr != 0; }
+            uint32_t again = bad ? 1 : s2a_mem_tmem_borrow(pool, NP * PG, 3); if (!again) s2a_mem_tmem_unborrow(pool, NP * PG);
+            CHECK(!bad && nz == 0 && again == 0, "借出账不变式：%d 步（栈映射 %d / 传输内存 %d / 代码内存 %d 次建立、%d 次还回、%d 次按模型拒）全还完后 期望 0 页带属性、整池可再借 → 实 %d 页、再借回 %#x",
+                  STEPS, ops[1], ops[2], ops[3], ops[0], rej, nz, again);
+            printf("  借出账不变式：%d 步，栈映射 %d / 传输内存 %d / 代码内存 %d 次建立、%d 次还回、%d 次按模型拒；还完后带属性页 %d\n", STEPS, ops[1], ops[2], ops[3], ops[0], rej, nz);
+            #undef PRNG
+        }
         // 物理映射 16K 设只读 → 解除首个 4K → 再映射它：再映射的 4K 回读写，余下 12K 仍只读
         CHECK(SV(0x2C, az, 0x4000, 0) == 0 && SV(0x02, az, 0x4000, 1) == 0 && SV(0x2D, az, 0x1000, 0) == 0 && SV(0x2C, az, 0x1000, 0) == 0, "N2 P2-14：物理映射 / 设只读 / 解除 4K / 再映射 4K 四次应成功");
         s2a_mem_query(az, &q0); s2a_mem_query(az + 0x1000, &q1);
@@ -1003,6 +1081,82 @@ int main(void) {
         int cs = 0; pid_t cw = c > 0 ? waitpid(c, &cs, 0) : -1;
         CHECK(cw == c && c > 0 && WIFEXITED(cs) && WEXITSTATUS(cs) == 0, "族 26 子进程 期望 正常退出 0 → 实 退出 %d 信号 %d",
               WIFEXITED(cs) ? WEXITSTATUS(cs) : -1, WIFSIGNALED(cs) ? WTERMSIG(cs) : 0);
+        munmap(R, RS + 2 * MB);
+    }
+    {   // D-4WB4 离机压测：照 SDK MapAliasStack 的做法连续建 1000 条线程、穿插退出与堆源复用（iOS 卡 D-9NYB 建到 600 多条后中止）。
+        //   建线程：堆上按首次适配分一块栈（4 KB 对齐，16 KB–512 KB，16 KB 对齐与否混着，两条路径都走），栈区里随机挑目标 → MapMemory；
+        //   回 0xD401 时照 SDK：查目标（只查首页），非空闲就换位重试；首页空闲就逐块查源，有一块不是「状态 4/5/9、属性 0、权限 3」= SDK 中止（这里判红），都合格也换位重试。
+        //   退出：UnmapMemory、堆块还回首次适配表，下一条线程很可能拿到同一段。在跑的线程数在 20–120 之间来回涨落。
+        //   每步后核：在跑线程的源整段属性 1；全部退出后堆池属性全 0、栈区全空闲、常开审计 0 条红行
+        const uint64_t MB = 1ull << 20, HP = 48 * MB, SR = 256 * MB, RS = 512 * MB;
+        uint8_t *R = mmap(NULL, RS + 2 * MB, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        CHECK(R != MAP_FAILED, "线程压测：预留 512 MB 地址");
+        uint64_t b = ((uint64_t)R + 2 * MB - 1) & ~(2 * MB - 1), hz = b, az = b + 64 * MB, st = b + 128 * MB;
+        s2a_mem_test_setup(az, 64 * MB, b, RS, (void *)hz, 0); s2a_mem_test_sysres(0x2000000, 64 * MB); s2a_mem_test_stack(st, SR);
+        uint64_t r[8];
+        #define SV(n, x0, x1, x2) (memset(r, 0, sizeof r), r[0] = (x0), r[1] = (x1), r[2] = (x2), svc_mem((n), r, 0), r[0])
+        CHECK(SV(0x01, 0, HP, 0) == 0, "线程压测：堆长到 48 MB");
+        FILE *lg = tmpfile(); int saved_fd = g_s2a_logfd; if (lg) g_s2a_logfd = fileno(lg);
+        enum { NPG = 48 * 256, MAXT = 128, TOTAL = 1000 };
+        static uint8_t used[NPG];
+        struct { uint64_t src, dst, n; } th[MAXT]; int live = 0, created = 0, exited = 0, retries = 0, maxret = 0, aborts = 0, peak = 0, bad = 0;
+        uint32_t x = 0x9A11u, target = 60;
+        #define RND() (x ^= x << 13, x ^= x >> 17, x ^= x << 5, x)
+        while (created < TOTAL && !bad) {
+            if (RND() % 64 == 0) target = 20 + RND() % 101;
+            int grow = live < (int)target ? RND() % 4 != 0 : RND() % 4 == 0;
+            if (live == MAXT) grow = 0;
+            if (!live) grow = 1;
+            if (grow) {
+                const uint64_t sizes[] = {0x4000, 0x5000, 0x8000, 0x9000, 0x10000, 0x20000, 0x40000, 0x80000};
+                uint64_t n = sizes[RND() % 8], pg = n >> 12; int at = -1;
+                for (int i = 0; i + (int)pg <= NPG && at < 0; i++) {   // 首次适配：退出线程还回的块下次先被拿到
+                    int ok = 1; for (uint64_t k = 0; k < pg; k++) if (used[i + k]) { ok = 0; i += (int)k; break; }
+                    if (ok) at = i;
+                }
+                if (at < 0) { CHECK(0, "线程压测：堆池满（%d 条在跑）", live); bad = 1; break; }
+                uint64_t src = hz + ((uint64_t)at << 12), got = 0, dst = 0; int tries = 0;
+                for (;;) {
+                    dst = st + ((RND() % ((SR - n) >> 12)) << 12);
+                    got = SV(0x04, dst, src, n);
+                    if (got != 0xD401) break;
+                    s2a_meminfo d; s2a_mem_query(dst, &d);
+                    if (d.state != 0) { if (++tries > 1000) break; continue; }   // 目标已占：SDK 换位重试
+                    uint64_t p = src; s2a_meminfo q; int srcbad = 0;   // 目标空闲：SDK 逐块查源，不合格即中止
+                    while (p < src + n) { s2a_mem_query(p, &q); if (!(q.state == 4 || q.state == 5 || q.state == 9) || q.attr || q.perm != 3 || !q.size) { srcbad = 1; break; } p = q.base + q.size; }
+                    if (srcbad) { aborts++; CHECK(0, "线程压测：第 %d 条线程 SDK 会中止：源 hz+%#llx+%#llx 第一块不合格 %#llx state %u attr %u perm %u（在跑 %d、已退 %d）",
+                                                   created, (unsigned long long)(src - hz), (unsigned long long)n, (unsigned long long)(p - hz), q.state, q.attr, q.perm, live, exited); bad = 1; break; }
+                    if (++tries > 1000) break;   // 源逐块都合格：SDK 回 0 让调用方重试（目标首页空闲、后面的页撞了别的栈）
+                }
+                if (bad) break;
+                if (got) { CHECK(0, "线程压测：第 %d 条线程 MapMemory 回 %#llx（换位 %d 次）", created, (unsigned long long)got, tries); bad = 1; break; }
+                retries += tries; if (tries > maxret) maxret = tries;
+                for (uint64_t k = 0; k < pg; k++) used[at + k] = 1;
+                th[live].src = src; th[live].dst = dst; th[live].n = n; live++; created++; if (live > peak) peak = live;
+            } else {
+                int i = (int)(RND() % (uint32_t)live);
+                uint64_t got = SV(0x05, th[i].dst, th[i].src, th[i].n);
+                if (got) { CHECK(0, "线程压测：线程退出 UnmapMemory 回 %#llx", (unsigned long long)got); bad = 1; break; }
+                for (uint64_t k = 0; k < th[i].n >> 12; k++) used[((th[i].src - hz) >> 12) + k] = 0;
+                th[i] = th[--live]; exited++;
+            }
+            for (int i = 0; i < live && !bad; i++) {
+                s2a_meminfo q; s2a_mem_query(th[i].src, &q);
+                if (q.attr != 1 || q.base + q.size < th[i].src + th[i].n) { CHECK(0, "线程压测：在跑线程源 hz+%#llx 期望整段属性 1 → 实 属性 %u 段 %#llx+%#llx",
+                                                                                      (unsigned long long)(th[i].src - hz), q.attr, (unsigned long long)(q.base - hz), (unsigned long long)q.size); bad = 1; }
+            }
+        }
+        while (live && !bad) { live--; if (SV(0x05, th[live].dst, th[live].src, th[live].n)) { CHECK(0, "线程压测：收尾 UnmapMemory 失败"); bad = 1; } exited++; }
+        int attr_pages = 0, stack_busy = 0;
+        for (uint64_t p = hz; p < hz + HP; p += 0x1000) { s2a_meminfo q; s2a_mem_query(p, &q); attr_pages += q.attr != 0; }
+        for (uint64_t p = st; p < st + SR;) { s2a_meminfo q; s2a_mem_query(p, &q); if (q.state != 0) stack_busy++; if (!q.size) break; p = q.base + q.size; }
+        char lgbuf[4096] = ""; if (lg) { lseek(g_s2a_logfd, 0, SEEK_SET); ssize_t m = read(g_s2a_logfd, lgbuf, sizeof lgbuf - 1); lgbuf[m > 0 ? m : 0] = 0; g_s2a_logfd = saved_fd; fclose(lg); }
+        CHECK(!bad && attr_pages == 0 && stack_busy == 0 && !strstr(lgbuf, "【红】"),
+              "线程压测：全部退出后 期望 堆池带属性 0 页、栈区非空闲 0 段、0 条红行 → 实 %d 页、%d 段、日志「%.300s」", attr_pages, stack_busy, lgbuf);
+        printf("  线程压测：建 %d 条、退 %d 条、同时在跑峰值 %d、换位重试 %d 次（单次最多 %d）、SDK 会中止 %d 次；全退后带属性页 %d、栈区非空闲段 %d\n",
+               created, exited, peak, retries, maxret, aborts, attr_pages, stack_busy);
+        #undef RND
+        #undef SV
         munmap(R, RS + 2 * MB);
     }
     {   // 审计 11-01 18:00 P1-48 / P2-9（苹果栈搬移的拷贝式路径：源 / 目标不按 16 KB 宿主页对齐）。期望按语义直接写：

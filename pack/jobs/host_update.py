@@ -226,7 +226,7 @@ def ios_lib_reasons(c, gid, ios=None, want=None):
     if (ios_runtime_only(c, gid) or ios_extract_lost(c, gid, ios.get("builtBy"))) and built_older(c, ios.get("builtBy")):
         why.append("shaderGap")
     # 翻译器修复（链号不变、已出的包不会因链号被提示）：维护者清单 translator/xlate_affected.tsv 里这款包之后的修复步有它的键（xlate_affected.affected）
-    if not kept and xlate_affected.affected(getattr(c, "engine", None), ios, Path(layout.ios_pack(c, gid)) / "shaders/direct") > 0:
+    if not kept and xlate_affected.affected(getattr(c, "engine", None), ios, Path(layout.ios_pack(c, gid)) / "shaders/direct", gid=gid) > 0:
         why.append("xlateFix")
     if pipelines_lost(c, gid, ios):
         why.append("basePipelines")

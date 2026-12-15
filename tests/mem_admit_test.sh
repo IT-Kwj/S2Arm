@@ -26,6 +26,7 @@
 #   ⑪ dsh_batch.py build 直接调用也过准入：账本出现 dsh/<键> 的 use 行、核数 = -j，且只有这一行（不重复记账）
 #   ㉓ 按此刻可用内存放（S2A_MEM_AVAIL_MB）：本单 + 账内各单还没用到的预留 > 可用 → 排队；负控给大可用直接放行
 #   ㉔ 账锁被别的作业占着、一轮等不到（S2A_MEM_LOCK_S）→ 接着排，锁放了就放行，不报 125（#2241）
+#   ㉖ 排队中收到 TERM → 3 秒内退出 143、排队票删掉、命令没起（12-14：旧写法 TERM 只转发给子命令，排队时被吞，孤儿排了 2 小时）
 #   ㉕ 作业树上锁（12-07）：在一棵分离头工作树里调 mem_admit，命令跑的时候该树有 git worktree lock（理由「tree_lock pid <mem_admit 的 pid>：mem_admit 类别/键」），
 #     跑完锁没了；该树本来就被别人锁着 → 不重锁、跑完也不替人解
 #   ④ 负控：S2A_MEM_ADMIT=0（去掉准入）同样三个申请，第 3 个不排队直接起 → 用例 ① 的「第 3 个被挡」在此红，证明用例 ① 测的是准入本身
@@ -37,7 +38,7 @@ ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
 #   waitf 的上限是第 2 个参数（原先取 $3，调用处写的上限从没生效）
 waitf() { local i; for i in $(seq 1 "${2:-600}"); do [ -e "$1" ] && return 0; sleep 0.1; done; return 1; }
 waitg() { local i; for i in $(seq 1 "${3:-600}"); do grep -q "$2" "$1" 2> /dev/null && return 0; sleep 0.1; done; return 1; }
-printf 'dsh\ta\t4\t估\ndsh\tb\t4\t估\ndsh\tc\t4\t估\nmem\tbig\t0.3\t估\nappbuild\tp\t4\t估\ndsh\td\t2\t估\n' > "$T/seed.tsv"
+printf 'dsh\ta\t4\t估\ndsh\tb\t4\t估\ndsh\tc\t4\t估\ndsh\te\t4\t估\nmem\tbig\t0.3\t估\nappbuild\tp\t4\t估\ndsh\td\t2\t估\n' > "$T/seed.tsv"
 export S2A_MEM_TOTAL_GB=10 S2A_MEM_SEED=$T/seed.tsv S2A_MEM_POLL=0.2 S2A_MEM_SAMPLE_S=0.2 S2A_MEM_SAY_S=1 S2A_MEM_AVAIL_GB=100   # 此刻可用内存固定 100 GB：只 ㉓ 测可用内存，其余用例不随本机负载变
 # 一道「占着内存直到放行文件出现」的命令：起了就写 <D>/<名>.in；目录没了（测试收尾删了 ${T}）或测试进程没了就退出（11-11：测试被 KILL 时收尾 trap 不跑、目录还在，
 #   两个夹具空转 41 小时、每秒各起 10 个 sleep；见 ⑩b）
@@ -51,6 +52,15 @@ ck "① 第 3 个（8 + 4 > 10）被挡：命令没起" '[ ! -e "$A/c.in" ]'
 ck "① admit.log 有排队原因行：写明等谁（dsh/a）与差 2.0 GB" 'grep "【排队】mem_admit dsh/c" "$A/mem/admit.log" | grep -q "dsh/a" && grep "【排队】mem_admit dsh/c" "$A/mem/admit.log" | grep -q "差 2.0 GB"'
 ck "⑫ 排队行写明预留来源：「需 4.0 GB（估）」（11-04 Switch2 线：看不出等的是缺省估值）" 'grep "【排队】mem_admit dsh/c" "$A/mem/admit.log" | grep -q "需 4.0 GB（估）"'
 ck "⑰ 给了出包进度文件：排队行同时写进 <进度文件>.wait（进程号<TAB>【排队】行），出包心跳读它（审计 #1534 P1-110）" 'grep -q "【排队】mem_admit dsh/c：需 4.0 GB" "$A/prog.tsv.wait" && kill -0 "$(cut -f1 "$A/prog.tsv.wait")"'
+# ㉖ 排队中收到 TERM（门禁超时 / 调用方被掐时 timeout、进程组收尾发的就是它）→ 3 秒内退出、退出码 143、排队票删掉、命令没起。
+#   12-14：旧写法 TERM 陷阱只转发给子命令，排队时还没有子命令 → 信号被吞、照旧排；一个被掐单测留下的 mem_admit 父进程已是 1，排了 2 小时、每 2 秒进锁判一次账
+hold "$A" e; EP=$!; waitg "$A/mem/admit.log" '【排队】mem_admit dsh/e'; kill -TERM "$EP"
+for i in $(seq 1 30); do kill -0 "$EP" 2> /dev/null || break; sleep 0.1; done
+ck "㉖ 排队中 TERM：3 秒内退出" '! kill -0 "$EP" 2> /dev/null'
+kill -0 "$EP" 2> /dev/null && kill -KILL "$EP"   # 旧写法 TERM 停不掉：收掉它，别让下面 wait 卡死整个单测
+wait "$EP"; erc=$?
+ck "㉖ 排队中 TERM：退出码 143（期望 143 → 真 ${erc}）" '[ "$erc" = 143 ]'
+ck "㉖ 排队中 TERM：排队票删掉、命令没起" '! ls "$A"/mem/q.*."$EP" > /dev/null 2>&1 && [ ! -e "$A/e.in" ]'
 touch "$A/a.go"; waitf "$A/c.in" 300   # 按事件等，上限 30 秒：11-04 本机 1 分钟负载 50–60 时 10 秒上限 3 次红 1 次
 ck "② 第 1 个结束后第 3 个放行（4 + 4 ≤ 10）" '[ -e "$A/c.in" ]'
 ck "⑰ 放行后 <进度文件>.wait 删掉（心跳不再报在等）" '[ ! -e "$A/prog.tsv.wait" ]'

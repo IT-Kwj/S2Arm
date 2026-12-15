@@ -429,6 +429,12 @@ static void query_vulkan(VkPhysicalDevice physical, struct s2a_dev_facts *f) {
     f->swapchain_m1.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT;
     f->hqr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES_EXT;
     f->pipe_cache_ctl.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES_EXT;
+    f->gpl.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT;
+    f->eds1.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT;
+    f->eds2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT;
+    f->eds3.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT;
+    f->vids.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT;
+    f->dyn_rend.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
     // 低于 1.1 的设备：本实例按 1.1 建，Features2 / Properties2 对它不成立（后端也建不了它）——整条扩展查询链都不挂，只记核心查询
     // 已转正的扩展：设备版本够（timeline / 描述符索引 1.2）就算有，不要求再列扩展名。4444 例外：1.3 只转正了格式枚举，
     //   VkPhysicalDevice4444FormatsFeaturesEXT 没有核心版，没列扩展时挂进链不合规（驱动多半忽略，位停在 0 被当成「实测不支持」），只在列了扩展时挂
@@ -449,11 +455,19 @@ static void query_vulkan(VkPhysicalDevice physical, struct s2a_dev_facts *f) {
         if ((f->have_swapchain_m1 = listed(f, "VK_EXT_swapchain_maintenance1") || listed(f, "VK_KHR_swapchain_maintenance1"))) LINK(chain, &f->swapchain_m1);
         if ((f->have_hqr = listed(f, VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME) || api >= VK_API_VERSION_1_2)) LINK(chain, &f->hqr);
         if ((f->have_pipe_cache_ctl = listed(f, VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME))) LINK(chain, &f->pipe_cache_ctl);
+        if ((f->have_gpl = listed(f, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+                           listed(f, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME))) LINK(chain, &f->gpl);
+        if ((f->have_eds1 = listed(f, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME))) LINK(chain, &f->eds1);
+        if ((f->have_eds2 = listed(f, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME))) LINK(chain, &f->eds2);
+        if ((f->have_eds3 = listed(f, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME))) LINK(chain, &f->eds3);
+        if ((f->have_vids = listed(f, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME))) LINK(chain, &f->vids);
+        if ((f->have_dyn_rend = listed(f, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) || api >= VK_API_VERSION_1_3)) LINK(chain, &f->dyn_rend);
     }
     if (chain) {
         VkPhysicalDeviceFeatures2 q = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = chain };
         vkGetPhysicalDeviceFeatures2(physical, &q);
     }
+    f->gpl.pNext = NULL; f->eds1.pNext = NULL; f->eds2.pNext = NULL; f->eds3.pNext = NULL; f->vids.pNext = NULL; f->dyn_rend.pNext = NULL;
     f->placed_map = placed.memoryMapPlaced; f->placed_range = placed.memoryMapRangePlaced; f->placed_unmap_reserve = placed.memoryUnmapReserve;
 
     // 属性：驱动身份、单次分配上限、子组、各扩展的上限
@@ -469,6 +483,8 @@ static void query_vulkan(VkPhysicalDevice physical, struct s2a_dev_facts *f) {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT };
     VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT };
     VkPhysicalDeviceMapMemoryPlacedPropertiesEXT pp = { .sType = S2A_FSTYPE_PLACED_PROPERTIES };
+    f->gpl_props = (VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT){
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT };
     f->fc = (VkPhysicalDeviceFloatControlsProperties){ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES };
     chain = NULL;
     // driverProperties 是 1.2 核心 / VK_KHR_driver_properties：有效版本 ≥ 1.2 或列了扩展才挂（同 vk_device.c）；没有 = 驱动身份未知（null）
@@ -482,6 +498,7 @@ static void query_vulkan(VkPhysicalDevice physical, struct s2a_dev_facts *f) {
         else if (f->have_vdiv) LINK(chain, &vp);
         if ((f->have_host_import = listed(f, "VK_EXT_external_memory_host"))) LINK(chain, &hp);
         if (f->have_placed) LINK(chain, &pp);
+        if (f->have_gpl) LINK(chain, &f->gpl_props);
         // 浮点控制属性：1.2 核心或列了 VK_KHR_shader_float_controls 才挂（同 driverProperties 的挂法）
         if ((f->have_fc = api >= VK_API_VERSION_1_2 || listed(f, "VK_KHR_shader_float_controls"))) LINK(chain, &f->fc);
     }
@@ -490,6 +507,7 @@ static void query_vulkan(VkPhysicalDevice physical, struct s2a_dev_facts *f) {
         vkGetPhysicalDeviceProperties2(physical, &q);
     }
     f->fc.pNext = NULL;   // 挂链时指向本函数栈上的其他属性结构，查完不留
+    f->gpl_props.pNext = NULL;
     f->driver_id = (int)driver.driverID;
     snprintf(f->driver_name, sizeof f->driver_name, "%s", driver.driverName);
     f->max_alloc = m3.maxMemoryAllocationSize; f->max_per_set = m3.maxPerSetDescriptors;
@@ -698,7 +716,7 @@ static void emit_vulkan(struct jw *w, const struct s2a_dev_facts *f) {
     // features：核心 55 项全写；扩展特性只写挂了查询结构的那几组
     jw_key(w, &first, "features");
     {
-        struct kvn t[96]; size_t n = 0;
+        struct kvn t[160]; size_t n = 0;
 #define F(x) kv_add(t, &n, #x, "%d", f->features.x ? 1 : 0);
         S2A_FACT_FEATURES(F)
 #undef F
@@ -725,6 +743,29 @@ static void emit_vulkan(struct jw *w, const struct s2a_dev_facts *f) {
         if (f->have_swapchain_m1) B("swapchainMaintenance1", f->swapchain_m1.swapchainMaintenance1);
         if (f->have_hqr) B("hostQueryReset", f->hqr.hostQueryReset);
         if (f->have_pipe_cache_ctl) B("pipelineCreationCacheControl", f->pipe_cache_ctl.pipelineCreationCacheControl);
+        if (f->have_gpl) B("graphicsPipelineLibrary", f->gpl.graphicsPipelineLibrary);
+        if (f->have_eds1) B("extendedDynamicState", f->eds1.extendedDynamicState);
+        if (f->have_eds2) {
+            B("extendedDynamicState2", f->eds2.extendedDynamicState2);
+            B("extendedDynamicState2LogicOp", f->eds2.extendedDynamicState2LogicOp);
+            B("extendedDynamicState2PatchControlPoints", f->eds2.extendedDynamicState2PatchControlPoints);
+        }
+        if (f->have_eds3) {
+            B("extendedDynamicState3DepthClampEnable", f->eds3.extendedDynamicState3DepthClampEnable);
+            B("extendedDynamicState3PolygonMode", f->eds3.extendedDynamicState3PolygonMode);
+            B("extendedDynamicState3RasterizationSamples", f->eds3.extendedDynamicState3RasterizationSamples);
+            B("extendedDynamicState3SampleMask", f->eds3.extendedDynamicState3SampleMask);
+            B("extendedDynamicState3AlphaToCoverageEnable", f->eds3.extendedDynamicState3AlphaToCoverageEnable);
+            B("extendedDynamicState3AlphaToOneEnable", f->eds3.extendedDynamicState3AlphaToOneEnable);
+            B("extendedDynamicState3LogicOpEnable", f->eds3.extendedDynamicState3LogicOpEnable);
+            B("extendedDynamicState3ColorBlendEnable", f->eds3.extendedDynamicState3ColorBlendEnable);
+            B("extendedDynamicState3ColorBlendEquation", f->eds3.extendedDynamicState3ColorBlendEquation);
+            B("extendedDynamicState3ColorWriteMask", f->eds3.extendedDynamicState3ColorWriteMask);
+            B("extendedDynamicState3DepthClipEnable", f->eds3.extendedDynamicState3DepthClipEnable);
+            B("extendedDynamicState3DepthClipNegativeOneToOne", f->eds3.extendedDynamicState3DepthClipNegativeOneToOne);
+        }
+        if (f->have_vids) B("vertexInputDynamicState", f->vids.vertexInputDynamicState);
+        if (f->have_dyn_rend) B("dynamicRendering", f->dyn_rend.dynamicRendering);
 #undef B
         kv_emit(w, t, n);
     }
@@ -751,7 +792,7 @@ static void emit_vulkan(struct jw *w, const struct s2a_dev_facts *f) {
     // properties：限值整组 + 扩展属性（只写查了的）
     jw_key(w, &first, "properties");
     {
-        struct kvn t[24]; size_t n = 0;
+        struct kvn t[40]; size_t n = 0;
         kv_add(t, &n, "deviceType", "%d", (int)f->props.deviceType);
         if (f->have_core11) {
             kv_add(t, &n, "maxMemoryAllocationSize", "%llu", (unsigned long long)f->max_alloc);
@@ -771,6 +812,11 @@ static void emit_vulkan(struct jw *w, const struct s2a_dev_facts *f) {
             kv_add(t, &n, "supportsNonZeroFirstInstance", "%d", f->vdiv_nonzero_first_instance ? 1 : 0);
         if (f->have_host_import) kv_add(t, &n, "minImportedHostPointerAlignment", "%llu", (unsigned long long)f->host_align);
         if (f->have_placed) kv_add(t, &n, "minPlacedMemoryMapAlignment", "%llu", (unsigned long long)f->placed_align);
+        if (f->have_gpl) {
+            kv_add(t, &n, "graphicsPipelineLibraryFastLinking", "%d", f->gpl_props.graphicsPipelineLibraryFastLinking ? 1 : 0);
+            kv_add(t, &n, "graphicsPipelineLibraryIndependentInterpolationDecoration", "%d",
+                   f->gpl_props.graphicsPipelineLibraryIndependentInterpolationDecoration ? 1 : 0);
+        }
         kv_add(t, &n, "limits", "%s", "");   // 占位：排序后在这里写整组限值
         qsort(t, n, sizeof *t, kvn_cmp);
         int pf = 1;

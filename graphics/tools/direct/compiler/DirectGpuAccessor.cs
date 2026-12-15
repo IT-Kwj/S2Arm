@@ -57,13 +57,21 @@ namespace S2A.DirectCompiler
         // 请求里的 requestId 原样（宿主：各阶段 8 字节程序键的十六进制连写）。只在被拒的错误消息里标出是哪个程序，不参与任何判断；缺省 null（离线 / 用例）。
         public string RequestKey;
 
-        public DirectAllocator(DirectProfile profile)
+        public DirectAllocator(DirectProfile profile) : this(profile, false)
+        {
+        }
+
+        // vertexAsCompute：顶点转计算（顶点存储拆分的计算版）。翻译器在常量缓冲 / 存储缓冲 / 贴图的低号上为 vb_info、vertex_output、索引与顶点缓冲纹理留了位
+        //   （Ryujinx ResourceReservations(vertexAsCompute: true)），客体绑定要从留位之后分，否则与保留绑定撞号。留位数取同一份 ResourceReservationCounts，不手写
+        public DirectAllocator(DirectProfile profile, bool vertexAsCompute)
         {
             _profile = profile;
             // 锁版本 translator 自己的保留槽；不能复制手写数字。
-            ReservedConstantBuffers = new ResourceReservationCounts(false, false).ReservedConstantBuffers;
-            if (ReservedConstantBuffers != 1)
+            var counts = new ResourceReservationCounts(false, vertexAsCompute);
+            ReservedConstantBuffers = counts.ReservedConstantBuffers;
+            if (new ResourceReservationCounts(false, false).ReservedConstantBuffers != 1)
                 throw new DirectCompileException("IDENTITY", "translator reserved support-buffer count changed");
+            _storage = counts.ReservedStorageBuffers; _textures = counts.ReservedTextures; _images = counts.ReservedImages;
             Bindings.Add(new DirectBinding("program", "support", "SupportBuffer.Binding", 0, SupportBuffer.Binding, 1));
         }
 
@@ -247,9 +255,14 @@ namespace S2A.DirectCompiler
         // 句柄经多层 phi 汇合（循环 / 分支里每条路各算一次同一个 c2 字 OR）时按值逐层比叶子，认出唯一句柄。
         //   同 iOS 翻译器 translator/dmsh_xlate/Program.cs（QueryBindlessPhiSeeThrough => true），两端不再分叉。
         public bool QueryBindlessPhiSeeThrough() => Record("QueryBindlessPhiSeeThrough", "", true, "translator:phi-see-through (same as dmsh_xlate)");
-        // #2234 新加：从客体常量缓冲动态取出的句柄保留给宿主按描述符池查（Metal 直连的池指针 ABI）。安卓 Vulkan 直连宿主没有这份合同，
-        //   绑定按 VulkanSpv 口径（同 dsh DshVk.cs 传 bindlessUniformHandles: false），显式答假 = 接口缺省，SPIR-V 不变。
-        public bool QueryHostSupportsBindlessUniformHandles() => Record("QueryHostSupportsBindlessUniformHandles", "", false, "direct-v1:no descriptor-pool pointer ABI (Metal only)");
+        // 游戏 UBO 里按运行时下标取的句柄（#2234 加的开关；上游 BindlessToArray 对 c3 起的常量缓冲把它改成「从某字起 N 个句柄」的贴图数组）：
+        //   安卓直连宿主答真——句柄留在着色器里，经 BindlessElimination 的整池回退按池编号查（低 20 位贴图、高 12 位采样器，同硬件），
+        //   编出两条整池绑定，宿主按 NVN_RB_TEXP / SAMPP 绑贴图池 / 采样器池快照（rp_draw.c pool_table_resolve，增量更新）。
+        //   答假时这类数组要游戏 UBO 长度事实，展开后每项一个绑定：#3109 一款 Switch 2 游戏片头的片元读几百项的句柄表，
+        //   一个阶段一百多个绑定，撞后端每阶段 64 项的上限，时间线进失败终态、整局黑屏。
+        //   只影响「游戏 UBO + 运行时下标」这一种形状（BindlessToArray 第 178 行的分支）：c2 句柄表与常量偏移的句柄照旧。
+        //   出包 Vulkan 库（dsh DshVk.cs）仍传假：那里编不出的程序运行时走现编，结果一致；改出包那边会换掉全部离线库指纹，单独定。
+        public bool QueryHostSupportsBindlessUniformHandles() => Record("QueryHostSupportsBindlessUniformHandles", "", true, "direct-v1:uniform handles index the descriptor pools (NVN_RB_TEXP / SAMPP)");
         // 0 = 回退数组一律按池长（上游原样）：安卓宿主 textureArrayLength / samplerArrayLength 就是真实描述符池容量（vk_record.c OP_SET_TEX_POOL），
         //   贴图缓冲 / 图像也按池编号取；没有 nvn_mtl.m TEXD 那种按槽绑的约定，答 32 会把编号 ≥ 32 的贴图缓冲 / 图像夹到第 31 项读错图
         public bool QueryS2ARuntimeState() => Record("QueryS2ARuntimeState", "", false, "direct-v1:host does not fill s2a_flags / s2a_point");
@@ -270,6 +283,7 @@ namespace S2A.DirectCompiler
         public bool QueryHostSpirvLayerNv() => Record("QueryHostSpirvLayerNv", "", _profile.Caps.S2ASpirvLayerNv, ProfileSource);
         public int QueryHostMaximumVertexOutputComponents() => Record("QueryHostMaximumVertexOutputComponents", "", _profile.Caps.MaximumVertexOutputComponents, ProfileSource);
         public int QueryHostMaximumFragmentInputComponents() => Record("QueryHostMaximumFragmentInputComponents", "", _profile.Caps.MaximumFragmentInputComponents, ProfileSource);
+        public int QueryHostMaximumComputeWorkGroupInvocations() => Record("QueryHostMaximumComputeWorkGroupInvocations", "", _profile.Caps.S2AMaximumComputeWorkGroupInvocations, ProfileSource);
         public int QueryHostGatherBiasPrecision() => Record("QueryHostGatherBiasPrecision", "", _profile.Caps.GatherBiasPrecision, ProfileSource);
         public bool QueryHostReducedPrecision() => Record("QueryHostReducedPrecision", "", _profile.Caps.ReduceShaderPrecision, ProfileSource);
         public bool QueryHostHasFrontFacingBug() => Record("QueryHostHasFrontFacingBug", "", _profile.Caps.HasFrontFacingBug, ProfileSource);

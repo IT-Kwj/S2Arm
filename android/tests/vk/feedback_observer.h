@@ -50,6 +50,7 @@ static unsigned observed_dead_samples;   // 绘制时绑着的组里被采样的
 static unsigned observed_expect_samples=1, observed_early_destroy;
 static VkImage observed_copy_targets[32];
 static unsigned observed_ntargets;
+static _Atomic int observed_active;
 static _Atomic int observed_fence_proven;
 static int observed_aborted;
 static VkFramebuffer observed_fb;
@@ -60,11 +61,13 @@ static void (*observed_on_begin)(const VkRenderPassBeginInfo *);
 static void (*observed_on_draw)(void);
 static unsigned (*observed_sample_sets)(void);
 static PFN_vkVoidFunction (*observed_command)(const char *);
+static __attribute__((unused)) void observer_stop(void) { atomic_store(&observed_active, 0); }
 static void observer_reset(void) {
     observed_nv=observed_nf=observed_ns=observed_draws=observed_overlap=observed_copies=observed_dead_samples=0;
     observed_descriptor_writes=0;
     observed_ntargets=observed_early_destroy=0;observed_expect_samples=1;observed_aborted=0;atomic_store(&observed_fence_proven,0);
     observed_fb=VK_NULL_HANDLE;memset(observed_bound,0,sizeof observed_bound);
+    atomic_store(&observed_active, 1);
 }
 static unsigned observed_view(VkImageView v) {
     for(unsigned i=0;i<observed_nv;i++)if(observed_views[i].view==v)return i;
@@ -77,6 +80,7 @@ static unsigned observed_set(VkDescriptorSet s) {
 OBS_REAL(vkCreateImageView);
 VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateImageView(VkDevice d,const VkImageViewCreateInfo *p,const VkAllocationCallbacks *a,VkImageView *v) {
     VkResult r=__real_vkCreateImageView(d,p,a,v);
+    if (!atomic_load(&observed_active)) return r;
     pthread_mutex_lock(&observed_mu);
     if(r==VK_SUCCESS){unsigned i=0;while(i<observed_nv&&observed_views[i].view!=*v)i++;if(i==observed_nv){REQUIRE(observed_nv<256);observed_nv++;}observed_views[i].view=*v;observed_views[i].image=p->image;observed_views[i].range=p->subresourceRange;observed_views[i].dead=0;}
     pthread_mutex_unlock(&observed_mu);return r;
@@ -85,6 +89,7 @@ OBS_TYPE(vkCreateImageView);
 OBS_REAL(vkCreateFramebuffer);
 VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateFramebuffer(VkDevice d,const VkFramebufferCreateInfo *p,const VkAllocationCallbacks *a,VkFramebuffer *f) {
     VkResult r=__real_vkCreateFramebuffer(d,p,a,f);
+    if (!atomic_load(&observed_active)) return r;
     pthread_mutex_lock(&observed_mu);
     if (r == VK_SUCCESS) {
         unsigned i = 0;
@@ -97,6 +102,7 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateFramebuffer(VkDevice d,const VkFra
 OBS_TYPE(vkCreateFramebuffer);
 OBS_REAL(vkCmdBeginRenderPass);
 VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdBeginRenderPass(VkCommandBuffer c,const VkRenderPassBeginInfo *p,VkSubpassContents s) {
+    if (!atomic_load(&observed_active)) { __real_vkCmdBeginRenderPass(c, p, s); return; }
     pthread_mutex_lock(&observed_mu);
     observed_fb = p->framebuffer;
     unsigned f = 0;
@@ -109,6 +115,7 @@ VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdBeginRenderPass(VkCommandBuffer c,const V
 OBS_TYPE(vkCmdBeginRenderPass);
 OBS_REAL(vkUpdateDescriptorSets);
 VKAPI_ATTR void VKAPI_CALL __wrap_vkUpdateDescriptorSets(VkDevice d,uint32_t n,const VkWriteDescriptorSet *w,uint32_t nc,const VkCopyDescriptorSet *cp) {
+    if (!atomic_load(&observed_active)) { __real_vkUpdateDescriptorSets(d, n, w, nc, cp); return; }
     pthread_mutex_lock(&observed_mu);
     observed_descriptor_writes += n;
     for(uint32_t i=0;i<n;i++)if(w[i].descriptorType==VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE||w[i].descriptorType==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER){REQUIRE(w[i].dstBinding<4&&w[i].dstArrayElement+w[i].descriptorCount<=8);unsigned si=observed_set(w[i].dstSet);for(uint32_t k=0;k<w[i].descriptorCount;k++)observed_sets[si].views[w[i].dstBinding][w[i].dstArrayElement+k]=w[i].pImageInfo[k].imageView;}
@@ -118,7 +125,7 @@ VKAPI_ATTR void VKAPI_CALL __wrap_vkUpdateDescriptorSets(VkDevice d,uint32_t n,c
 OBS_TYPE(vkUpdateDescriptorSets);
 OBS_REAL(vkCmdBindDescriptorSets);
 VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdBindDescriptorSets(VkCommandBuffer c,VkPipelineBindPoint b,VkPipelineLayout l,uint32_t first,uint32_t n,const VkDescriptorSet *s,uint32_t no,const uint32_t *o) {
-    if(b==VK_PIPELINE_BIND_POINT_GRAPHICS){REQUIRE(first+n<=16);for(uint32_t i=0;i<n;i++)observed_bound[first+i]=s[i];}
+    if (atomic_load(&observed_active) && b==VK_PIPELINE_BIND_POINT_GRAPHICS){REQUIRE(first+n<=16);for(uint32_t i=0;i<n;i++)observed_bound[first+i]=s[i];}
     __real_vkCmdBindDescriptorSets(c,b,l,first,n,s,no,o);
 }
 OBS_TYPE(vkCmdBindDescriptorSets);
@@ -130,6 +137,7 @@ static int observed_intersects(VkImageSubresourceRange a,VkImageSubresourceRange
 }
 OBS_REAL(vkCmdDraw);
 VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdDraw(VkCommandBuffer c,uint32_t n,uint32_t instances,uint32_t first,uint32_t base) {
+    if (!atomic_load(&observed_active)) { __real_vkCmdDraw(c, n, instances, first, base); return; }
     pthread_mutex_lock(&observed_mu);
     unsigned f=0;while(f<observed_nf&&observed_fbs[f].fb!=observed_fb)f++;REQUIRE(f<observed_nf);
     unsigned samples=0;
@@ -150,6 +158,7 @@ VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdDraw(VkCommandBuffer c,uint32_t n,uint32_
 OBS_TYPE(vkCmdDraw);
 OBS_REAL(vkCmdCopyImage);
 VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdCopyImage(VkCommandBuffer c,VkImage src,VkImageLayout sl,VkImage dst,VkImageLayout dl,uint32_t n,const VkImageCopy *r) {
+    if (!atomic_load(&observed_active)) { __real_vkCmdCopyImage(c, src, sl, dst, dl, n, r); return; }
     pthread_mutex_lock(&observed_mu);observed_copies++;
     unsigned i=0;while(i<observed_ntargets&&observed_copy_targets[i]!=dst)i++;
     if(i==observed_ntargets){REQUIRE(i<32);observed_copy_targets[observed_ntargets++]=dst;}
@@ -158,6 +167,7 @@ VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdCopyImage(VkCommandBuffer c,VkImage src,V
 OBS_TYPE(vkCmdCopyImage);
 OBS_REAL(vkDestroyImageView);
 VKAPI_ATTR void VKAPI_CALL __wrap_vkDestroyImageView(VkDevice d,VkImageView v,const VkAllocationCallbacks *a) {
+    if (!atomic_load(&observed_active)) { __real_vkDestroyImageView(d, v, a); return; }
     pthread_mutex_lock(&observed_mu);
     unsigned vi=observed_view(v);observed_views[vi].dead=1;
     for(unsigned i=0;i<observed_ntargets;i++)if(observed_views[vi].image==observed_copy_targets[i]&&!atomic_load(&observed_fence_proven)&&!observed_aborted)observed_early_destroy++;
@@ -167,7 +177,7 @@ OBS_TYPE(vkDestroyImageView);
 OBS_REAL(vkWaitForFences);
 VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkWaitForFences(VkDevice d,uint32_t n,const VkFence *f,VkBool32 all,uint64_t timeout) {
     VkResult r=__real_vkWaitForFences(d,n,f,all,timeout);
-    if(r==VK_SUCCESS)atomic_store(&observed_fence_proven,1);
+    if(atomic_load(&observed_active) && r==VK_SUCCESS)atomic_store(&observed_fence_proven,1);
     return r;
 }
 OBS_TYPE(vkWaitForFences);

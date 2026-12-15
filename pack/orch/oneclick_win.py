@@ -24,7 +24,7 @@
 今晚实测（11-05 Windows 出包机 20 核）：旷野之息 解包 39 秒 / 轻阶段 ~260 秒 / 直连库 267 秒 / ipa 136 秒；金刚 导出整理 91 秒 / 轻阶段 ~300 秒 / 直连库 493 秒 / ipa 196 秒。
 """
 import os as _pw_os, sys as _pw_sys; _pw_sys.path.append(_pw_os.path.join(_pw_os.path.dirname(_pw_os.path.abspath(__file__)), '..', '..', 'tools')); from pool_workers import cores  # noqa: E402  核数 / 进程池路数唯一来源（tools/pool_workers.py，#1332）
-import argparse, glob, importlib.util, json, ntpath, os, re, shutil, stat, subprocess, sys, tempfile, time
+import argparse, glob, hashlib, importlib.util, json, ntpath, os, re, shutil, stat, subprocess, sys, tempfile, time
 from contextlib import contextmanager
 from pathlib import Path
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
@@ -731,21 +731,35 @@ def linux_metal_env(env):
     env['PATH'] = (os.environ.get('S2A_METAL_SHIM') or str(R / 'tools/darling-metal')) + os.pathsep + env['PATH']
 
 
+def runtime_only_direct(out, tid, why):
+    """缺 Metal 工具、这次不编着色器库 → 运行时现编空直连库（同抽取缺口那条路，graphics/tools/direct/runtime_only_lib.py 的形态：
+    空 b-<链>/lib.idx + inputs.tsv、空 keys.tsv / shader_map.tsv、runtime_only.txt），宿主按直连起、没编过的着色器首遇现编。
+    12-15 #3235 D-BE46：原先这里返回 None（不带直连库），12-10 起资源包要件检查（pack/ipa_tail.py check_pack_inputs）把「产物根没有直连库」判成出包失败，
+      Windows 没装 Metal 开发工具的电脑出 iPhone / iPad 包，前面说「这次不带着色器库，游戏能玩」，跑完最后一步却整单失败；空库是检查认的合法形态，两处说法一致"""
+    sys.path.insert(0, str(R / 'translator')); sys.path.insert(0, str(R / 'graphics/tools/direct'))
+    import dmsh_chain, runtime_only_lib as rol
+    rol.rmtree(str(out)); out.mkdir(parents=True)
+    gap = out.parent / f'{out.name}_gap.txt'; gap.write_text(why + '\n', encoding='utf-8', newline='\n')
+    tag = 'x' + hashlib.sha256((why + '\n').encode()).hexdigest()[:11]   # 同 runtime_only_lib.py 的 auto：按缺口原因算
+    rol.build(str(out), dmsh_chain.version(), tid or '', tag, str(gap), '')
+    return out
+
+
 def direct(run, cur, target, jobs, tid=None, name='direct'):
     """直连库。缓存：S2A_DIRECT_CACHE（整条路径）> S2A_DIRECT_CACHE_ROOT/<程序号>（常驻，按款共用，11-06 出包速度线：Windows 出包机原先每单私有、成功即删，同款再出从零翻译 + 编 Metal）
     > <工作目录>/dcache（本单私有）。常驻时同款两单按文件锁串行（日志 logs/、跑局知识快照同目录），出完把本次 logs/ 拷回 <工作目录>/dcache/logs
     （tools/tianyan_lane.py 拉 direct_fail.log / 判红日志的路径不变），再按预算淘汰"""
-    if WIN and target != 'android' and not metal_exe().is_file():   # 安卓出 Vulkan 库不用 Metal。物理上做得下去：不带着色器库照出包（product 收 dlib=None），游戏里首次遇到的画面现编、前几分钟会卡
+    out = run.out / name   # 多程序合集序号 n：direct_p<n>（sub_programs）
+    if WIN and target != 'android' and not metal_exe().is_file():   # 安卓出 Vulkan 库不用 Metal
         run.say(f'【黄】没找到 Metal 开发工具（{metal_exe().parent}）：这次不带着色器库，游戏能玩，首次遇到的画面现编、前几分钟会卡；'
                 f'在「准备这台电脑」装好 Metal 开发工具后重新出包就不卡')
         run.ev('direct_skipped', reason='metal_missing')
-        return None
+        return runtime_only_direct(out, tid, f'没找到 Metal 开发工具（{metal_exe().parent}）')
     if LINUX and not WIN and target != 'android' and not _linux_metal_ready():
         run.say('【黄】没有可用的 Darling Metal 工具链：这次不带着色器库，游戏能玩，首次遇到的画面现编、前几分钟会卡；'
                 '在设置里装好离线着色器后重新出包就不卡')
         run.ev('direct_skipped', reason='metal_missing')
-        return None
-    out = run.out / name   # 多程序合集序号 n：direct_p<n>（sub_programs）
+        return runtime_only_direct(out, tid, '没有可用的 Darling Metal 工具链')
     # 直连翻译库：启动器随发版预编的在就用（同 Mac pack/stage_direct.sh 内置 dsx/libdsx.dylib）；源码树现编（Windows dsx_win.py，Linux graphics/dsx/Makefile 的 linux/libdsx.so）
     dsx = (prebuilt(dsx_rel()) or R / ('build/dsx/win/dsx.dll' if WIN else 'build/dsx/linux/libdsx.so')) if WIN or LINUX else None
     if WIN and not prebuilt(dsx_rel()): run.step('编 dsx', lambda: run.sh([PY, '-X', 'utf8', str(R / 'graphics/dsx/dsx_win.py'), str(dsx)], 'dsx_build.log'))

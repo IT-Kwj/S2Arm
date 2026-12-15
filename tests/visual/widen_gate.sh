@@ -78,7 +78,7 @@ EOF
 if [ $# -ge 1 ]; then PLAY=$1
 else
   PLAY=$T/play
-  make -C graphics/metal OUT="$T/gal" "$T/gal/libnxgal.dylib" -j8 > "$T/make.log" 2>&1 || { tail -5 "$T/make.log"; die "libnxgal 编译失败"; }
+  make -C graphics/metal OUT="$T/gal" "$T/gal/libnxgal.dylib" -j"${S2A_CPU_GATE:-8}" > "$T/make.log" 2>&1 || { tail -5 "$T/make.log"; die "libnxgal 编译失败"; }
   make -C graphics/dsx OUT="$T/dsx" "$T/dsx/libdsx.dylib" >> "$T/make.log" 2>&1 || { tail -5 "$T/make.log"; die "libdsx 编译失败"; }   # 回放器参照端循环上限 DllImport("dsx")
   env S2A_DOTNET_TIMEOUT_S=400 dotnet build -c Release --artifacts-path "$T/art" -p:OutDir="$PLAY/" tests/visual/galplay > "$T/build.log" 2>&1 || { grep -E ' error ' "$T/build.log" | sort -u | head -5; die "galplay 编译失败"; }
   cp "$T/gal/libnxgal.dylib" "$T/dsx/libdsx.dylib" "$PLAY/"

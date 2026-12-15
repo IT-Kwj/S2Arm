@@ -43,6 +43,7 @@ static int cache_status(struct nvk_driver_cache_status *out, int measure) {
 }
 #define nvn_gpu_vk_pipe_cache_status cache_status
 static uint32_t nvk_lp_dynset_limit(void) { return 8; }   // 动态 UBO 拆组缺省开（#3149）：收据域带上它
+static int nvk_gpl_stage_sets_on(void) { return 0; }
 #include "marker.inc"
 
 int s2a_direct_provider_compile_context(struct s2a_direct_compile_context *out) {

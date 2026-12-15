@@ -45,6 +45,7 @@
 #include <sys/mman.h>
 #include <errno.h>
 #include <pthread.h>
+#include "mono_wait.h"   // 翻走等待截止按单调钟
 #include "mem_cap.h"
 #include <pthread/qos.h>
 #include <sys/resource.h>
@@ -4278,12 +4279,11 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
                 //   崩局 3/3 紧随其后（游戏按图号取的对象为空，读 +0x40），不崩的 17 局 0 次。真机这里一直阻塞到翻走；500 ms 只兜「真没有呈现方」的局，超时不交出在屏图。
                 uint64_t bound = 500000000ull; (void)present_period;
                 atomic_fetch_add_explicit(&g_acq_cnt[0], 1, memory_order_relaxed);
-                struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_nsec += (long)(bound % 1000000000ull); dl.tv_sec += (time_t)(bound / 1000000000ull);
-                if (dl.tv_nsec >= 1000000000L) { dl.tv_nsec -= 1000000000L; dl.tv_sec++; }
+                const uint64_t dl = mono_now_ns() + bound;   // 单调钟（mono_wait.h）：墙上时间校时不让 500 ms 兜底提前 / 拖长
                 uint64_t w0 = now_ns(); DM_BLOCK_BEGIN();
                 pthread_mutex_lock(&g_flip_mu);
                 while (__atomic_load_n(&o->shown, __ATOMIC_RELAXED) == sh && !dm_gfx_session_stopping())
-                    if (pthread_cond_timedwait(&g_flip_cv, &g_flip_mu, &dl) == ETIMEDOUT) break;
+                    if (mono_cond_wait_until(&g_flip_cv, &g_flip_mu, dl) == ETIMEDOUT) break;
                 int flip = __atomic_load_n(&o->shown, __ATOMIC_RELAXED) != sh;
                 pthread_mutex_unlock(&g_flip_mu);
                 DM_BLOCK_END();

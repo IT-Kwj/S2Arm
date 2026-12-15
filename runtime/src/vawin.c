@@ -2508,17 +2508,22 @@ void s2a_low_holes(uint64_t *total, uint64_t *largest) {
 //   （即时存档，0 = 没有），h = 高位区上限（2^39 与地址上限取小），far_at_end = 窗口之上是远端（乙布局）。→ 1 = 给 [*lo, *hi)，0 = 没有
 //   ① 窗口下方宿主段：段底放着命令记录区就从它之后算；扣完还有空就给它
 //   ② 没有宿主段、或被命令记录区占满：给窗口之上到 h（甲布局，同 t_vawin_tail）；窗口之上是远端（乙布局）不给
+//   ③ 两段都能给：给大的那段。12-14 iPhone 实机多款容器：起宿主前低区碎了，3 块 829 MB 的匿名保留先落进宿主段，重占的窗口被顶到 0x7100000000，
+//     宿主段扣完命令记录区只剩 1 GB 且已被占 829 MB；原先照给这 1 GB，直连库段放进 155 MB 就满、2122 段 540 MB 退回低区，窗口之上 28 GB 空着
 //   12-11 D-F63J 定因：多款容器构造期按占位走乙布局（宿主段 0x7000000000 底部 3 GB 是命令记录区），起宿主前按导入的款放掉重占落成甲布局、
 //   窗口紧贴命令记录区（0x70c0000000）；原先只看 keep_lo、整段交出 [0x7000000000, 0x70c0000000)，这段全被命令记录区占着——写跟踪快照池、直连库段
 //   都放不进高位区、退回低区，低区耗尽 abort（窗口之上 25 GB 空着）。同 D-XJC2
 int s2a_host_hi_pick(uint64_t keep_lo, uint64_t base, uint64_t size, uint64_t ca, uint64_t ca_len, uint64_t h, int far_at_end, uint64_t *lo, uint64_t *hi) {
     *lo = *hi = 0;
+    uint64_t a = 0;   // ① 的起点；0 = 没有 ①
     if (keep_lo && keep_lo < base) {
-        uint64_t a = keep_lo;
+        a = keep_lo;
         if (ca && ca <= a && ca + ca_len > a) a = ca + ca_len;
-        if (a < base) { *lo = a; *hi = base; return 1; }
+        if (a >= base) a = 0;
     }
-    if (far_at_end || base + size >= h) return 0;
+    int up = !far_at_end && base + size < h;   // ② 能给
+    if (a && (!up || base - a >= h - (base + size))) { *lo = a; *hi = base; return 1; }
+    if (!up) return 0;
     *lo = base + size; *hi = h; return 1;
 }
 int s2a_host_hi_range(uint64_t *lo, uint64_t *hi) {

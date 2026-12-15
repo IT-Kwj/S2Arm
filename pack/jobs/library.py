@@ -2792,6 +2792,17 @@ def kept_room(c, game):
         return False
 
 
+def _roots_linked_to(build, extract):
+    """build/<键>/roots 里有版本的 romfs.std 是指向 extract（真实路径）之下的软链 → 那些 roots 目录"""
+    out = []
+    for roots in sorted(Path(build).glob("*/roots")):
+        for v in os.scandir(roots):   # 只看各版本目录顶层那一个文件名，不遍历 RomFS
+            std = os.path.join(v.path, "romfs.std")
+            if os.path.islink(std) and (os.readlink(std) + "/").startswith(extract.rstrip("/") + "/"):
+                out.append(roots); break
+    return out
+
+
 def evict_extracts(c, *, need=KEEP_EXTRACT_RESERVE, skip=None, rm=None):
     """存放位置所在的盘剩得比 need 少 → 从最久没用的那份留着的解包删起，够了就停；skip 这款不动。→ 删了哪几款"""
     kept = []
@@ -2806,9 +2817,12 @@ def evict_extracts(c, *, need=KEEP_EXTRACT_RESERVE, skip=None, rm=None):
             continue
         build = layout.build_dir(c, gid, create=False)
         drop_kept_mark(c, gid)
+        ext = os.path.realpath(build / KEPT_NAMES[0])
         for name in KEPT_NAMES[:2]:
             if os.path.lexists(build / name):
                 (rm or _rm)(c, root, build / name)
+        for roots in _roots_linked_to(build, ext):   # 12-15：romfs.std 软链到这份解包的产物根（存放位置不能克隆时）随解包一起删——留着只剩断链，下次出包白跑一次失败
+            (rm or _rm)(c, root, roots)
         gone.append(gid)
     if gone:
         print(f"[s2a] 盘剩得少，删掉最久没用的解包：{' '.join(gone)}", file=sys.stderr, flush=True)  # 非玩家句
@@ -2829,7 +2843,12 @@ def _keep_stage_logs(c, gid):
              # 阶段失败时各阶段把自己的日志拷进产物根旁的 .failed/（如改写 pack/stage_rewrite.sh 的 <款>_<模块>.log）：玩家报出包超时 / 改写失败时要的就是它（#251 诊断包里没有）
              *work.glob("roots/.failed"), *layout.build_dir(c, gid, create=False).glob("*/roots/.failed"),
              *work.glob("work/roots/.failed")]   # Windows 一键出包的产物根在工作目录下（pack/jobs/ipa.py win_oneclick --out <工作目录>/work）：改写失败留的 <款>_<模块>.rewrite.log（#1476 诊断包里只有 light.log）
-    dest = c.logs / (c.task + "-stages")
+    copy_stage_logs(roots, c.logs / (c.task + "-stages"))
+
+
+def copy_stage_logs(roots, dest):
+    """各目录下的 *.log 拷进 dest（诊断包按任务收 logs/<任务>-stages/）：只拷文件，单份 8 MB 以内，最多 64 份。
+    iPhone 失败收尾（_keep_stage_logs）与安卓出包失败（pack/targets/android/adapter.py：一键出包写在 <游戏库>/Android/<款>/，不在私有日志目录下）同用"""
     count = 0
     for root in roots:
         for log in sorted(p for p in root.glob("*.log") if not layout.os_junk(p.name)):

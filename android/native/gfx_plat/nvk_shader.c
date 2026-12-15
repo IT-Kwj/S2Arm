@@ -340,6 +340,7 @@ struct lp_prepared {
     size_t bytes;
 };
 
+static void vac_free(const struct rp_vac *v);
 static void prog_release(struct rp_prog *p) {
     for (int st = 0; st < RP_PROG_STAGES; st++)
         if (p->sh[st]) nvn_gpu_shader_release(p->sh[st]);
@@ -347,6 +348,7 @@ static void prog_release(struct rp_prog *p) {
         nvn_gpu_shader_release(p->cold->fragment);
         free((void *)p->cold);
     }
+    vac_free(p->vac); p->vac = NULL;
     for (int st = 0; st < RP_PROG_STAGES; st++) free((void *)p->c1[st]);
     free(p->tess);
 }
@@ -1521,13 +1523,81 @@ static void load_cold_fragment(struct rp_prog *p, const nvn_gpu_shader_src *sour
     free(buf);
 }
 
+// 顶点存储拆分（编译结果 vertexCompute，Ryujinx 顶点转计算）：建这笔绘制之前派发的计算版。客体绑定照图形阶段的写法逐项进布局（layout_ent：
+//   状态按顶点阶段的槽取，回放 rp_draw.c vac_dispatch 绑到计算管线），再加保留位（NVN_RB_VAC：0 vb_info、1 vertex_output、2 索引缓冲纹理、3 + 位置 属性缓冲纹理）。
+//   失败已具名记账，返回 NULL（整份程序按失败处理，这笔不画——不拿去写版的 vs 照画）
+static void vac_free(const struct rp_vac *v) {
+    if (!v) return;
+    if (v->prog.sh[0]) nvn_gpu_shader_release(v->prog.sh[0]);
+    free((void *)v->prog.c1[0]);
+    free((void *)v);
+}
+static struct rp_vac *build_vac(struct fd_vertex_compute *vc, uint32_t support_bytes, const struct s2a_source_entry_view *vs, const uint8_t identity[32]) {
+    struct rp_vac *v = calloc(1, sizeof *v);
+    if (!v) { red1("vertex_compute_alloc_failed", "vs"); return NULL; }
+    struct rp_prog *p = &v->prog;
+    p->is_compute = 1; p->support_bytes = support_bytes; memcpy(p->identity, identity, 32);
+    memcpy(v->local, vc->local_size, sizeof v->local); v->out_bytes = vc->output_bytes; v->atomic = vc->has_atomic;
+    const uint8_t *k = vs && vs->key ? vs->key : identity;
+    const uint32_t nres = 3u + (uint32_t)__builtin_popcount(vc->vb_mask);   // 保留位：三项 + 每个属性位置一项
+    for (int i = 0; i < vc->binding_count; i++) {
+        const struct fd_binding *b = &vc->bindings[i];
+        if (p->nent[0] + nres >= RP_PROG_ENT_MAX) { red1("too_many_bindings", "vertex compute"); goto fail; }   // 留出保留位
+        nvn_gpu_layout_ent *le = &p->ent[0][p->nent[0]];
+        if (binding_over_16bit(b, k, "vs")) goto fail;
+        if (!layout_ent(b, le)) {
+            char nm[56], wy[96]; snprintf(nm, sizeof nm, "vertex_compute_binding_kind_%d_slot_%d", b->kind, b->slot);
+            with_program_key(wy, sizeof wy, "vs", k); red1(nm, wy); goto fail;
+        }
+        if ((le->src_kind == NVN_RB_TEXU || le->src_kind == NVN_RB_TBUFU) && !usrc_put(p, b, le)) { red1("too_many_uniform_handles", "vs"); goto fail; }
+        if (le->cls == NVN_GPU_RES_TBUF && le->src_kind != NVN_RB_TBUF) { red1("texture_buffer_replay_unsupported", "vs"); goto fail; }
+        le->stages = 1u << NVN_GPU_SH_CS;
+        const uint32_t n = p->nent[0];
+        if (b->kind == 2 || b->kind == 3) sampled_decl(&vc->stage, (uint32_t)b->set, (uint32_t)b->binding, &p->dtt[0][n], &p->dcls[0][n], &p->difmt[0][n]);
+        if (le->cls == NVN_GPU_RES_TBUF && p->dtt[0][n] != NVN_TEXTURE_TARGET_BUFFER + 1) { red1("tbuf_shader_type_unproven", "vs"); goto fail; }
+        if (le->cls == NVN_GPU_RES_IMAGE_TBUF && p->dtt[0][n] != NVN_TEXTURE_TARGET_BUFFER + 1) { red1("image_tbuf_shader_type_unproven", "vs"); goto fail; }
+        if (le->src_kind == NVN_RB_TEX && le->src_reg >= 32 && le->src_reg < 40 && le->src_reg2 == UINT16_MAX && le->cls == NVN_GPU_RES_TEX_SAMP && le->count == 1)
+            p->sampler_unused[0][n] = (uint8_t)s2a_spirv_sampler_unused((const uint32_t *)vc->stage.spirv, vc->stage.spirv_bytes, (unsigned)b->set, (unsigned)b->binding);
+        p->nent[0]++;
+    }
+    { const struct { uint8_t set, cls, access; uint32_t binding; } r[3] = {
+          { 0, NVN_GPU_RES_UBO, NVN_GPU_ACC_R, vc->info_binding }, { 1, NVN_GPU_RES_SSBO, NVN_GPU_ACC_RW, vc->output_binding }, { 2, NVN_GPU_RES_TBUF, NVN_GPU_ACC_R, vc->index_binding } };
+      for (int i = 0; i < 3; i++) {
+          nvn_gpu_layout_ent *le = &p->ent[0][p->nent[0]++]; memset(le, 0, sizeof *le);
+          le->set = r[i].set; le->binding = (uint16_t)r[i].binding; le->cls = r[i].cls; le->access = r[i].access; le->count = 1;
+          le->src_kind = NVN_RB_VAC; le->src_reg = (uint16_t)i; le->src_reg2 = UINT16_MAX; le->stages = 1u << NVN_GPU_SH_CS;
+      }
+      for (uint32_t loc = 0; loc < 32; loc++) {   // 顶点属性缓冲纹理（set 2、vb_binding + 位置）：src_reg = 3 + 位置，回放 vac_dispatch 按游戏的属性 / 流状态现建
+          if (!(vc->vb_mask >> loc & 1u)) continue;
+          if (p->nent[0] >= RP_PROG_ENT_MAX) { red1("too_many_bindings", "vertex compute"); goto fail; }
+          nvn_gpu_layout_ent *le = &p->ent[0][p->nent[0]++]; memset(le, 0, sizeof *le);
+          le->set = 2; le->binding = (uint16_t)(vc->vb_binding + loc); le->cls = NVN_GPU_RES_TBUF; le->access = NVN_GPU_ACC_R; le->count = 1;
+          le->src_kind = NVN_RB_VAC; le->src_reg = (uint16_t)(3u + loc); le->src_reg2 = UINT16_MAX; le->stages = 1u << NVN_GPU_SH_CS;
+      } }
+    { nvn_gpu_layout L = {0}; L.ent = p->ent[0]; L.nent = p->nent[0]; L.support_bytes = support_bytes; L.id_src = "s2a-direct-program-v1";
+      nvn_gpu_shader_src ss = {0}; ss.stage = NVN_GPU_SH_CS; ss.kind = NVN_GPU_BLOB_SPIRV; ss.blob = vc->stage.spirv; ss.bytes = vc->stage.spirv_bytes; ss.entry = "main"; ss.layout = &L;
+      if (vs && vs->key) memcpy(ss.key, vs->key, 8);
+      nvn_gpu_err err = {0};
+      nvn_gpu_rc lr = nvn_gpu_shader_load(&ss, &p->sh[0], &err);
+      if (!nvn_gpu_ok(lr)) { red_load(lr, &ss, "vertex_compute_shader_load_failed", err.why); goto fail; } }
+    if (vs) prog_c1_take(p, 0, vs->c1, vs->c1_bytes);   // 计算版读的 c1 就是顶点阶段的那一段
+    return v;
+fail:
+    vac_free(v);
+    return NULL;
+}
+
 // lib = 这份结果字节来自出包预编库（shader_src.precompiled=1）：装载闸对表外声明按拒收，
 //   调用方照旧 mark_bad 退回现编。离线库 / 跨局缓存 / 现编结果传 0。
 uint32_t nvn_vk_max_vertex_output_components(void) __attribute__((weak));
 uint32_t nvn_vk_subgroup_size(void) __attribute__((weak));
 uint32_t nvn_vk_lp_dynset_limit(void) __attribute__((weak));
+int nvn_vk_gpl_stage_sets_on(void) __attribute__((weak));
 static inline uint32_t nvk_lp_dynset_limit(void) {
     return nvn_vk_lp_dynset_limit ? nvn_vk_lp_dynset_limit() : 0u;
+}
+static inline int nvk_gpl_stage_sets_on(void) {
+    return nvn_vk_gpl_stage_sets_on ? nvn_vk_gpl_stage_sets_on() : 0;
 }
 static _Atomic uint64_t g_lp_link_padded;
 static _Atomic uint64_t g_lp_link_refused;   // 出包预编程序因两段接口对不上退回现编的份数（本局）
@@ -1754,8 +1824,14 @@ static struct entry *build_graphics(const uint8_t *bytes, size_t len,
         else if (st == NVN_GPU_SH_FS && nst == 2 && !(opt && opt->canon)) load_cold_fragment(&e->prog, &src);
         prog_c1_take(&e->prog, st, views[st].c1, views[st].c1_bytes);
     }
+    // 顶点存储拆分：出包预编库件不接（库件的特化常量只按图形阶段给，计算版没有同一份证明），按失败退回现编；现编的建计算版
+    if (!e->failed && fp.vc.present) {
+        if (lib) { red1("vertex_compute_from_library", "vs"); e->failed = 1; }
+        else if (!(e->prog.vac = build_vac(&fp.vc, fp.support_bytes, &views[0], identity))) e->failed = 1;
+    }
     nvn_vk_program_free(&fp);
     if (e->failed) for (int st = 0; st < RP_PROG_STAGES; st++) if (e->prog.sh[st]) { nvn_gpu_shader_release(e->prog.sh[st]); e->prog.sh[st] = NULL; }
+    if (e->failed) { vac_free(e->prog.vac); e->prog.vac = NULL; }
     if (!e->failed && rp_prog_read_mask_update) rp_prog_read_mask_update(&e->prog);   // 布局定了：计算读扫描的位图在这里算一次
     if (!e->failed && link_padded) atomic_fetch_add_explicit(&g_lp_link_padded, 1, memory_order_relaxed);
     return e;
@@ -5068,7 +5144,9 @@ static void lp_warm_marker(char dir[512], uint8_t mark[32], const char *root,
     s2a_sha256 sha;
     s2a_sha256_init(&sha);
     s2a_sha256_update(&sha, domain, strlen(domain) + 1);
-    if (nvk_lp_dynset_limit() > 0)
+    if (nvk_gpl_stage_sets_on())
+        s2a_sha256_update(&sha, "gpl-sets-v2", sizeof "gpl-sets-v2");
+    else if (nvk_lp_dynset_limit() > 0)
         s2a_sha256_update(&sha, "dynset-v1", sizeof "dynset-v1");
     s2a_sha256_update(&sha, name + 8, 64);
     s2a_sha256_update(&sha, cache->uuid, sizeof cache->uuid);

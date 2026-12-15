@@ -52,7 +52,9 @@ int main(int argc, char **argv) {
     // 编译并发封顶（11-13 维护者机器风扇狂转：dotnet build 不带 -m 时 dotnet 自己补「-maxcpucount」= 全部核，编一个 romfs_index 拉起 17 个 MSBuild 节点、瞬时约 11 核；
     //   根目录 Directory.Build.rsp 压不住——命令行里的 -maxcpucount 优先）：编译类子命令没自己给 -m 的，紧跟子命令补 -m:<S2A_DOTNET_M，缺省 4>（0 = 不补）。
     //   实测 romfs_index 全量编：节点 17 → 3，用时 11 → 8 秒（节点多反而慢）。调用方显式给了 -m / -maxcpucount 的（如 t_dsh.sh 按 DSH_J）原样不动
-    static char mopt[32]; const char *mn = getenv("S2A_DOTNET_M"); if (!mn || !*mn) mn = "4";
+    //   12-14 步内分核：没给 S2A_DOTNET_M 时取 S2A_CPU_GATE（门禁按「台核数 ÷ 槽数」给每步的核，make -j 等同取它），都没有才 4。
+    //   门禁机 5 槽时各步按 1 核记账、却各自补 -m:4，CPU 空闲连续几分钟 0%
+    static char mopt[32]; const char *mn = getenv("S2A_DOTNET_M"); if (!mn || !*mn) mn = getenv("S2A_CPU_GATE"); if (!mn || !*mn) mn = "4";
     if (build && strcmp(argv[1], "restore") && strcmp(mn, "0")) {
         int has = 0;
         for (int i = 2; i < argc && !has; i++) {

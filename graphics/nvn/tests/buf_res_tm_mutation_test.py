@@ -69,6 +69,10 @@ def main():
         exe = build(code)
         run(exe)
         run(exe, "concurrent")
+        # 粗粒度时钟（快机无争用取锁每次不到一格）：累计等待为 0 仍须判「开着」，开关只按取时钟次数判。
+        coarse = replace_once(code, "clock_gettime(CLOCK_MONOTONIC, &ts); return",
+                              "clock_gettime(CLOCK_MONOTONIC, &ts); ts.tv_sec = 1; ts.tv_nsec = 0; return")
+        run(build(coarse))
         if not args.sanitizer:
             print("【负对照开始】", flush=True)
             for anchor, replacement, mode, red in MUTANTS:
