@@ -92,7 +92,134 @@ static void t_link(void) {
     CHECK(nvn_vk_spirv_link_ok((const uint8_t *)junk, sizeof junk, (const uint8_t *)f7.w, f7.n * 4, &miss) == 1, "上一段读不了：不下结论");
 }
 
+// ---- 顶点存储拆分（content.vertexCompute）：按 Ryujinx 顶点转计算的布局手搭一个最小计算版模块 ----
+//   入口 GLCompute + LocalSize(lx, ly, lz)；描述符：vb_info（set 0 / 1，Uniform）、vertex_output（set 1 / 0，StorageBuffer）、
+//   ib_data（set 2 / 0，UniformConstant），客体存储缓冲（set 1 / 3）、客体贴图（set 2 / 34）；extra = 再加一个 vb_data（set 2 / 2，顶点属性缓冲，回放没接）
+static void b64(const uint8_t *in, size_t n, char *out) {
+    static const char t[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t o = 0;
+    for (size_t i = 0; i < n; i += 3) {
+        uint32_t v = (uint32_t)in[i] << 16 | (i + 1 < n ? (uint32_t)in[i + 1] << 8 : 0) | (i + 2 < n ? in[i + 2] : 0);
+        out[o++] = t[v >> 18 & 63]; out[o++] = t[v >> 12 & 63];
+        out[o++] = i + 1 < n ? t[v >> 6 & 63] : '='; out[o++] = i + 2 < n ? t[v & 63] : '=';
+    }
+    out[o] = 0;
+}
+static void vc_module(char *out, uint32_t model, uint32_t lx, uint32_t ly, uint32_t lz, int extra) {   // extra 的第 1 位：加 vb_data；第 2 位：加一条 OpAtomicIAdd
+    struct spv m; spv_begin(&m);
+    { uint32_t a[4] = {model, 1, 0x6e69616d, 0}; spv_op(&m, 15, 4, a); }   // OpEntryPoint model %1 "main"
+    { uint32_t a[5] = {1, 17, lx, ly, lz}; spv_op(&m, 16, 5, a); }       // OpExecutionMode %1 LocalSize
+    static const uint32_t vars[6][4] = { {10, 0, 1, 2}, {11, 1, 0, 12}, {12, 2, 0, 0}, {13, 1, 3, 12}, {14, 2, 34, 0}, {15, 2, 2, 0} };   // id, set, binding, 存储类
+    for (int i = 0; i < (extra & 1 ? 6 : 5); i++) {
+        uint32_t ds[3] = {vars[i][0], 34, vars[i][1]}, bd[3] = {vars[i][0], 33, vars[i][2]}, v[3] = {2, vars[i][0], vars[i][3]};
+        spv_op(&m, 71, 3, ds); spv_op(&m, 71, 3, bd); spv_op(&m, 59, 3, v);
+    }
+    if (extra & 2) { uint32_t a[6] = {1, 40, 13, 1, 1, 1}; spv_op(&m, 234, 6, a); }   // OpAtomicIAdd
+    b64((const uint8_t *)m.w, m.n * 4, out);
+}
+// 结果文档：vc = vertexCompute 节的正文（NULL = 不带）
+static int vc_parse(const char *vc, struct fd_program *p, char *why, size_t cap) {
+    static char json[8192];
+    int n = snprintf(json, sizeof json, "{\"schema\":\"s2a-direct-program-v1\",\"content\":{"
+        "\"stages\":[{\"stage\":\"vs\",\"spirv\":\"%s\"},{\"stage\":\"fs\",\"spirv\":\"%s\"}],"
+        "\"bindings\":[{\"stage\":\"program\",\"kind\":\"support\",\"set\":0,\"binding\":0,\"count\":1},"
+        "{\"stage\":\"vs\",\"kind\":\"storage\",\"set\":1,\"binding\":0,\"count\":1,\"rw\":false,\"cbSlot\":0,\"cbOffset\":144,\"nvnSlot\":2}]%s%s}}",
+        k_spirv, k_spirv, vc ? ",\"vertexCompute\":" : "", vc ? vc : "");
+    if (n <= 0 || (size_t)n >= sizeof json) return -9;
+    memset(p, 0, sizeof *p); why[0] = 0;
+    return nvn_vk_program_parse_graphics((const uint8_t *)json, (size_t)n, p, why, cap);
+}
+#define VC_BINDINGS "[{\"stage\":\"program\",\"kind\":\"support\",\"set\":0,\"binding\":0,\"count\":1}," \
+    "{\"stage\":\"vs\",\"kind\":\"storage\",\"set\":1,\"binding\":3,\"count\":1,\"rw\":true,\"cbSlot\":0,\"cbOffset\":144,\"nvnSlot\":2}," \
+    "{\"stage\":\"vs\",\"kind\":\"texture\",\"source\":\"texture\",\"set\":2,\"binding\":34,\"count\":1,\"slot\":10}]"
+static void vc_doc(char *out, size_t cap, const char *spirv, const char *info, const char *outb, const char *ib, const char *bytes, const char *bindings, const char *extra) {
+    int n = snprintf(out, cap, "{\"spirv\":\"%s\"", spirv);
+    if (info) n += snprintf(out + n, cap - (size_t)n, ",\"vertexInfoBinding\":%s", info);
+    if (outb) n += snprintf(out + n, cap - (size_t)n, ",\"vertexOutputBinding\":%s", outb);
+    if (ib) n += snprintf(out + n, cap - (size_t)n, ",\"indexBufferTextureBinding\":%s", ib);
+    if (bytes) n += snprintf(out + n, cap - (size_t)n, ",\"outputBytesPerVertex\":%s", bytes);
+    if (bindings) n += snprintf(out + n, cap - (size_t)n, ",\"bindings\":%s", bindings);
+    snprintf(out + n, cap - (size_t)n, "%s}", extra ? extra : "");
+}
+static void t_vertex_compute(void) {
+    static char ok_spv[2048], vtx_spv[2048], z2_spv[2048], attr_spv[2048], doc[6144]; char why[256];
+    static struct fd_program p, q;
+    vc_module(ok_spv, 5, 32, 1, 1, 0); vc_module(vtx_spv, 0, 32, 1, 1, 0); vc_module(z2_spv, 5, 32, 1, 2, 0); vc_module(attr_spv, 5, 32, 1, 1, 1);
+    // 合法的一节：字段逐个读对（期望值就是上面文档里写的数）
+    vc_doc(doc, sizeof doc, ok_spv, "1", "0", "0", "16", VC_BINDINGS, NULL);
+    int rc = vc_parse(doc, &p, why, sizeof why);
+    CHECK(rc == 0, "vertexCompute: well-formed section parses");
+    if (rc) printf("  why: %s\n", why);
+    CHECK(p.vc.present && p.vc.stage.present && p.vc.stage.spirv && p.vc.local_size[0] == 32 && p.vc.local_size[1] == 1 && p.vc.local_size[2] == 1,
+          "vertexCompute: compute SPIR-V kept and LocalSize read as 32x1x1");
+    CHECK(p.vc.info_binding == 1 && p.vc.output_binding == 0 && p.vc.index_binding == 0 && p.vc.output_bytes == 16, "vertexCompute: reserved slots and bytes per vertex");
+    CHECK(p.vc.binding_count == 3 && p.vc.bindings[0].is_support && p.vc.bindings[1].kind == 1 && p.vc.bindings[1].set == 1 && p.vc.bindings[1].binding == 3 &&
+          p.vc.bindings[1].storage_kind == 1 && p.vc.bindings[1].storage_slot == 2 && p.vc.bindings[1].storage_writable == 1 && p.vc.bindings[1].stage_idx == 0,
+          "vertexCompute: guest storage binding parsed with the graphics grammar (NVN slot 2, writable, stage vs)");
+    CHECK(p.vc.bindings[2].kind == 2 && p.vc.bindings[2].tex_slot == 1 && p.vc.bindings[2].binding == 34, "vertexCompute: guest texture slot 10 -> combined slot 1");
+    CHECK(p.binding_count == 2 && p.bindings[1].storage_writable == 0, "vertexCompute: top-level bindings unaffected (draw-side vs is read-only)");
+    // 不带 vertexCompute 的同一份结果：顶层字段逐字节相同、vc 全零（现有行为不变）
+    rc = vc_parse(NULL, &q, why, sizeof why);
+    { static const struct fd_vertex_compute zero;
+      CHECK(rc == 0 && !memcmp(&q.vc, &zero, sizeof zero) && q.binding_count == p.binding_count && q.support_bytes == p.support_bytes &&
+            !memcmp(q.bindings, p.bindings, sizeof q.bindings), "no vertexCompute: same top-level parse, vc stays zero"); }
+    CHECK(!p.vc.has_atomic, "vertexCompute: no atomic instruction -> has_atomic 0");
+    { static char at_spv[2048]; static struct fd_program r; vc_module(at_spv, 5, 32, 1, 1, 2); vc_doc(doc, sizeof doc, at_spv, "1", "0", "0", "16", VC_BINDINGS, NULL);
+      rc = vc_parse(doc, &r, why, sizeof why); CHECK(rc == 0 && r.vc.has_atomic == 1, "vertexCompute: OpAtomicIAdd in the module -> has_atomic 1"); nvn_vk_program_free(&r); }
+    // 顶点属性缓冲纹理：编译器给了起始号（vertexBufferTextureBinding）时，SPIR-V 在 set 2 声明的起始号 + i 认作属性位置 i、记进 vb_mask。
+    //   期望手算：属性模块声明 set 2 binding 2，起始号 1 → 位置 1 → vb_mask = 0x2；起始号与索引缓冲纹理同号（0）拒收
+    { static struct fd_program r; vc_doc(doc, sizeof doc, attr_spv, "1", "0", "0", "16", VC_BINDINGS, ",\"vertexBufferTextureBinding\":1");
+      rc = vc_parse(doc, &r, why, sizeof why);
+      CHECK(rc == 0 && r.vc.has_vb == 1 && r.vc.vb_binding == 1 && r.vc.vb_mask == 0x2u, "vertexCompute: attribute buffer texture set 2 binding 2 with base 1 -> location 1");
+      if (rc) printf("  why: %s\n", why);
+      nvn_vk_program_free(&r);
+      vc_doc(doc, sizeof doc, attr_spv, "1", "0", "0", "16", VC_BINDINGS, ",\"vertexBufferTextureBinding\":0");
+      rc = vc_parse(doc, &r, why, sizeof why);
+      CHECK(rc != 0 && strstr(why, "overlaps the index buffer texture"), "vertexCompute: attribute buffer base on the index buffer texture slot is refused");
+      nvn_vk_program_free(&r);
+      vc_doc(doc, sizeof doc, ok_spv, "1", "0", "0", "16", VC_BINDINGS, ",\"vertexBufferTextureBinding\":1");
+      rc = vc_parse(doc, &r, why, sizeof why);
+      CHECK(rc == 0 && r.vc.has_vb == 1 && r.vc.vb_mask == 0, "vertexCompute: a module without attribute reads keeps vb_mask 0");
+      nvn_vk_program_free(&r); }
+    nvn_vk_program_free(&p); nvn_vk_program_free(&q);
+    CHECK(p.vc.stage.spirv == NULL, "vertexCompute: free releases the compute SPIR-V");
+    // 拒收：每条都具名（原因里带上出错的那一项）
+    static const struct { const char *spirv_kind, *info, *outb, *ib, *bytes, *bindings, *extra, *want, *what; } bad[] = {
+        {"ok", "1", "0", "0", NULL, VC_BINDINGS, NULL, "outputBytesPerVertex", "missing outputBytesPerVertex"},
+        {"ok", NULL, "0", "0", "16", VC_BINDINGS, NULL, "vertexInfoBinding", "missing vertexInfoBinding"},
+        {"ok", "1", "0", "0", "16", NULL, NULL, "bindings are missing", "missing bindings"},
+        {"ok", "0", "0", "0", "16", VC_BINDINGS, NULL, "vertexInfoBinding outside", "vb_info on the support binding 0"},
+        {"ok", "19", "0", "0", "16", VC_BINDINGS, NULL, "vertexInfoBinding outside", "vb_info binding past 18"},
+        {"ok", "1", "16", "0", "16", VC_BINDINGS, NULL, "vertexOutputBinding outside", "vertex_output binding 16"},
+        {"ok", "1", "0", "64", "16", VC_BINDINGS, NULL, "indexBufferTextureBinding outside", "index buffer texture binding 64"},
+        {"ok", "1", "0", "0", "18", VC_BINDINGS, NULL, "outputBytesPerVertex is zero", "bytes per vertex not word aligned"},
+        {"ok", "1", "0", "0", "0", VC_BINDINGS, NULL, "outputBytesPerVertex is zero", "bytes per vertex zero"},
+        {"ok", "1", "0", "0", "1028", VC_BINDINGS, NULL, "outputBytesPerVertex is zero", "bytes per vertex over 1024"},
+        {"ok", "1", "0", "0", "-1", VC_BINDINGS, NULL, "outputBytesPerVertex is missing", "negative bytes per vertex"},
+        {"ok", "1", "0", "0", "16", VC_BINDINGS, ",\"geometryOutputBinding\":1", "unknown", "unknown field"},
+        {"ok", "1", "3", "0", "16", VC_BINDINGS, NULL, "collides", "guest storage set 1 binding 3 on the vertex_output slot"},
+        {"ok", "1", "0", "34", "16", VC_BINDINGS, NULL, "collides", "guest texture set 2 binding 34 on the index buffer slot"},
+        {"ok", "1", "0", "0", "16", "[{\"stage\":\"fs\",\"kind\":\"storage\",\"set\":1,\"binding\":3,\"count\":1,\"rw\":true,\"cbSlot\":0,\"cbOffset\":144,\"nvnSlot\":2}]", NULL, "stage is not vs", "binding of another stage"},
+        {"ok", "1", "0", "0", "16", "[{\"stage\":\"vs\",\"kind\":\"bogus\",\"set\":1,\"binding\":3}]", NULL, "unknown binding kind", "binding kind checked like the top level"},
+        {"ok", "1", "0", "0", "16", "[{\"stage\":\"vs\",\"kind\":\"storage\",\"set\":1,\"binding\":3,\"count\":1,\"cbSlot\":0,\"cbOffset\":144,\"nvnSlot\":2}]", NULL, "rw fact is missing", "storage rw fact required like the top level"},
+        {"attr", "1", "0", "0", "16", VC_BINDINGS, NULL, "neither bound nor reserved", "SPIR-V declares a vertex attribute buffer but no vertexBufferTextureBinding is given"},
+        {"vtx", "1", "0", "0", "16", VC_BINDINGS, NULL, "not GLCompute", "entry point is not GLCompute"},
+        {"z2", "1", "0", "0", "16", VC_BINDINGS, NULL, "LocalSize", "LocalSize z = 2"},
+        {"junk", "1", "0", "0", "16", VC_BINDINGS, NULL, "spirv is missing or invalid", "spirv not base64 of a module"},
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        const char *spv = !strcmp(bad[i].spirv_kind, "ok") ? ok_spv : !strcmp(bad[i].spirv_kind, "attr") ? attr_spv : !strcmp(bad[i].spirv_kind, "vtx") ? vtx_spv :
+                          !strcmp(bad[i].spirv_kind, "z2") ? z2_spv : "!!!!";
+        vc_doc(doc, sizeof doc, spv, bad[i].info, bad[i].outb, bad[i].ib, bad[i].bytes, bad[i].bindings, bad[i].extra);
+        rc = vc_parse(doc, &p, why, sizeof why);
+        char msg[384]; snprintf(msg, sizeof msg, "vertexCompute refused: %s (rc=%d why=%s)", bad[i].what, rc, why);
+        CHECK(rc != 0 && strstr(why, bad[i].want), msg);
+        nvn_vk_program_free(&p);
+    }
+}
+
 int main(void) {
+    t_vertex_compute();
     char why[192] = "";
     struct fd_program p;
     // c2 image-table words 72..86 are also sampled through combined slots 32..39.

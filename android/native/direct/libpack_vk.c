@@ -6,6 +6,7 @@
 //   0x168 区 = 128+），_b.json 的 tex reg 是已解好的 NVN 纹理号 → slot = 8 + reg×2（reg<32）
 //   或 0x5A + (reg-128)×2；img 句柄在 0x120 区 → slot = 0x48 + reg×2。
 #include "libpack_vk.h"
+#include "spirv_storage.h"   // s2a_spirv_storage_need：顶点段写存储闸（同后端 spv_vertex_missing 一份判据）
 #include "jv.h"   // 跨度式 JSON：_b.json 有长串字段（pos_slice 表 base64），s2a_json 短串上限吃不下
 #include "spirv_workgroup.h"   // s2a_spv_workgroup_bytes：计算出库的设备共享内存上限闸
 #include "../nvn/nvn_vk_program_result.h"   // SUPPORT_DEFAULT_BYTES：计算结果的 supportLayout.requiredSize
@@ -58,6 +59,8 @@ struct s2a_libpack {
 static _Atomic uint64_t g_hits, g_misses, g_rejects, g_caps_stripped, g_interlock_dropped;
 uint64_t s2a_libpack_hits(void) { return atomic_load(&g_hits); }
 uint64_t s2a_libpack_caps_stripped(void) { return atomic_load(&g_caps_stripped); }
+static _Atomic uint64_t g_vstores_refused;
+uint64_t s2a_libpack_vertex_stores_refused(void) { return atomic_load(&g_vstores_refused); }
 uint64_t s2a_libpack_interlock_dropped(void) { return atomic_load(&g_interlock_dropped); }
 uint64_t s2a_libpack_misses(void) { return atomic_load(&g_misses); }
 uint64_t s2a_libpack_rejects(void) { return atomic_load(&g_rejects); }
@@ -1220,6 +1223,18 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
             if (sn != sn0 && !atomic_exchange(&lp->caps_said, 1))   // 每局首次一行（信息级），之后只计数
                 LP_LOG("libpack_caps_stripped: program %s %s dropped %zu unused 64-bit capability declaration(s) (Float64/Int64 without a 64-bit type); counted per module, first one this session",
                        khex, sname, (sn0 - sn) / 8); }
+        // 顶点段写存储要设备特性 vertexPipelineStoresAndAtomics（VUID-RuntimeSpirv-NonWritable-06341）：本机档案没有时，库件（出包期不做顶点存储拆分）
+        //   交给驱动必建不成、这笔绘制被跳过。这里拒收、退回现编：现编按同一份档案拆成计算版 + 去写版（DirectShaderCompiler.NeedsVertexStoreSplit），画面完整。
+        //   带几何的程序现编也不拆，拒了只多一次白编，照旧交给后端具名报缺。首例具名红，之后每 64 份一行。
+        if (nvn == 0 && !compute && gs_topology < 0 && !refl && gfx && !s2a_libpack_profile_vertex_stores(gfx->profile_json, gfx->profile_bytes) &&
+            s2a_spirv_storage_need(spv, sn, 0) != 0) {   // 0 = ExecutionModel Vertex；解析不了按「要」算（同后端 spv_vertex_missing）
+            uint64_t n = atomic_fetch_add(&g_vstores_refused, 1);
+            if (!(n & 63))
+                LP_RED("libpack_vertex_stores_refused: program %s %s writes storage in the vertex stage and the device has no "
+                       "vertexPipelineStoresAndAtomics; refused, live compile splits it (%llu refused so far)", khex, sname, (unsigned long long)(n + 1));
+            lp_fail_reflect(why, why_size, "vertex_stores_unsupported: %s %s writes storage, device has no vertexPipelineStoresAndAtomics", khex, sname);
+            goto done;
+        }
         // 带几何的程序：每一段都不许写视口号 / 视口掩码（lp_spv_viewport_builtin，同现编具名拒）
         if (gs_topology >= 0) {
             int vp = lp_spv_viewport_builtin(spv, sn);
@@ -1308,6 +1323,15 @@ static int lp_input_topology(const char *t) {
     if (!strcmp(t, "Lines")) return 1;
     if (!strcmp(t, "Triangles")) return 3;
     return -1;
+}
+// 本机档案 capabilities.supportsVertexStoreAndAtomics（DirectProfile 必填项）；没有档案 / 没有这一项 = 1（原行为：不按它拒）
+int s2a_libpack_profile_vertex_stores(const char *profile_json, size_t profile_bytes) {
+    if (!profile_json || !profile_bytes) return 1;
+    struct s2a_jv top = { profile_json, profile_bytes }, caps, f;
+    int b = 1;
+    if (!s2a_jv_is_object(top) || s2a_jv_obj_find(top, "capabilities", &caps) || !s2a_jv_is_object(caps) ||
+        s2a_jv_obj_find(caps, "supportsVertexStoreAndAtomics", &f) || s2a_jv_bool(f, &b)) return 1;
+    return b != 0;
 }
 // 本局 effective profile 的 capabilities.supportsGeometryShader（现编 profile.Caps.SupportsGeometryShader 同一字段）：1 开 / 0 没开或读不出
 int s2a_libpack_profile_geometry_shader(const char *profile_json, size_t profile_bytes) {
