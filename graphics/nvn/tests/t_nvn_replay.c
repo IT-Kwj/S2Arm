@@ -951,19 +951,28 @@ static void t_state_persists(void) {   // 结论 B：状态跨命令缓冲、跨
 static void t_unimpl_names(void) {   // 没接的命令按命令名报出并计数，回放继续走完
     nvn_unimpl_reset(); int red0 = g_red_lines;
     stream a = {0};
-    put(&a, OP_DRAW_TEX, sizeof(p_draw_tex)); put(&a, OP_MULTI_DRAW, sizeof(p_multi_draw)); put(&a, OP_MULTI_DRAW, sizeof(p_multi_draw)); put(&a, OP_DLSS, sizeof(p_dlss));
+    put(&a, OP_DRAW_TEX, sizeof(p_draw_tex)); put(&a, OP_MULTI_DRAW, sizeof(p_multi_draw)); put(&a, OP_MULTI_DRAW, sizeof(p_multi_draw));
     p_alpha_ref *ar = put(&a, OP_ALPHA_REF, sizeof *ar); ar->ref = 0.25f;   // 排在未接命令之后：证明没有因首个未接而停
     end(&a);
     submit1(&a); fake_complete(NVN_GPU_DONE_OK);
     CHECK(nvn_unimpl_count("op", "OP_DRAW_TEX") == 1);
     CHECK(nvn_unimpl_count("op", "OP_MULTI_DRAW") == 0 && nvn_unimpl_count("draw", "multi_draw_invalid") == 2);   // 已接：空记录（max 0）按非法报名
-    CHECK(nvn_unimpl_count("op", "OP_DLSS") == 1);
     CHECK(nvn_unimpl_count("op", "OP_ALPHA_REF") == 0);
-    CHECK(nvn_unimpl_kinds() == 3);
-    CHECK(g_red_lines - red0 == 3);   // 每种只在首次出现打一行
+    CHECK(nvn_unimpl_kinds() == 2);
+    CHECK(g_red_lines - red0 == 2);   // 每种只在首次出现打一行
     char buf[256]; nvn_unimpl_dump(buf, sizeof buf);
-    CHECK(!strcmp(buf, "op\tOP_DRAW_TEX\t1\ndraw\tmulti_draw_invalid\t2\nop\tOP_DLSS\t1\n"));
+    CHECK(!strcmp(buf, "op\tOP_DRAW_TEX\t1\ndraw\tmulti_draw_invalid\t2\n"));
     CHECK(rp_S.alpha_ref == 0.25f);
+}
+
+static void t_dlss_dispatch(void) {   // OP_DLSS 已接入 rp_op_dlss：不按未接 op 计，缺图由 dlss 自己具名报红
+    nvn_unimpl_reset();
+    stream a = {0};
+    put(&a, OP_DLSS, sizeof(p_dlss));
+    end(&a);
+    submit1(&a); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(nvn_unimpl_count("op", "OP_DLSS") == 0);
+    CHECK(nvn_unimpl_count("dlss", "missing_texture") == 1);
 }
 
 static void t_one_commit_per_submit(void) {   // 结论 C：绘制攒着，一次提交一段
@@ -14903,6 +14912,7 @@ int main(int argc, char **argv) {
     t_view_holder_tags();
     t_state_persists();
     t_unimpl_names();
+    t_dlss_dispatch();
     t_one_commit_per_submit();
     t_event_after_done();
     t_fence_sync();

@@ -38,6 +38,7 @@ static uint64_t afbc_generation(void) {
 // 内部分辨率（rp_rscale.h）：这些入口在 rp_res.c / rp_pass.c 里；只编回放核一部分的宿主单测不链它们（地址为空），开关关着时也走不到调用
 // 弱链接[replay]：rp_rs_live
 // 弱链接[replay]：rp_rs_state_id
+// 弱链接[replay]：rp_rs_native
 // 弱链接[replay]：rp_rs_native_id
 // 弱链接[replay]：rp_rs_queued
 // 弱链接[replay]：rp_rs_flush
@@ -46,6 +47,7 @@ static uint64_t afbc_generation(void) {
 // 弱链接[replay]：rp_rs_exact_note
 #pragma weak rp_rs_live
 #pragma weak rp_rs_state_id
+#pragma weak rp_rs_native
 #pragma weak rp_rs_native_id
 #pragma weak rp_rs_queued
 #pragma weak rp_rs_flush
@@ -4794,6 +4796,7 @@ static const char *image_tbuf_resolve(nvn_gpu_cmd c, const struct rp_prog *pg, i
     return NULL;
 }
 #include "rp_tensor.inc"   // 张量核超分网络顶替（tensor_take）：用上面的 usrc_ids / 视图取法
+#include "rp_dlss.inc"   // NVN2 DLSS 求值（rp_op_dlss）：FSR1 EASU 空间放大到输出色子矩形
 void rp_dispatch(nvn_gpu_cmd c, const p_dispatch *dp, const void *rec) {
     struct rp_rec *const R = rp_rec_cur;
     if (!c) return;
@@ -4942,6 +4945,7 @@ void rp_draw_reset(void) { struct rp_rec *const R = rp_rec_cur; c1_reset(); iq_r
 
     g_spill_on = -1; g_spill_said = 0;
     tensor_reset();   // 张量核网络：识别缓存、计数（先打局末一行）、临时图
+    rp_dlss_reset();   // DLSS 求值临时图
     rp_tm_reset();   // 分时抽样的开关也重新读（#1103）
     memset(g_ind_drv_ok, 0, sizeof g_ind_drv_ok); memset(g_ind_drv, 0, sizeof g_ind_drv); memset(g_lb, 0, sizeof g_lb);   // #941
     memset(g_hzt, 0, sizeof g_hzt); g_hzi = 0; g_hz_mask = 0; g_hz_on = hz_mode(nvn_plat_flag("nvk_binst_hoist", 2));   // 批量拷开关会话打开时读定

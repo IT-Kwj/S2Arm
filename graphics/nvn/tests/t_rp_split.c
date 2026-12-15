@@ -7,6 +7,7 @@
 #include <string.h>
 #include "rp_split.h"
 #include "nvn_obj.h"
+#include "nvn2_cmd.h"
 
 static int g_checks, g_fail;
 static void check(int ok, const char *red, const char *what) {
@@ -66,6 +67,7 @@ int main(void) {
         CL(OP_END);           check(pc == 1 && hz == 0 && df == 0, "T7-classify", "END=关通道");
         CL(OP_BARRIER);       check(pc == 1 && hz == 0 && df == 0, "T7-classify", "BARRIER=关通道");
         CL(OP_CLEAR_COLOR);   check(pc == 1 && hz == 0 && df == 0, "T7-classify", "CLEAR_COLOR=关通道候选");
+        CL(OP_DLSS);          check(pc == 1 && hz == 0 && df == 0, "T7-classify", "DLSS=通道外求值（关通道候选）");
         CL(OP_REPORT_COUNTER); check(pc == 1 && hz == 0 && df == 1, "T7-classify", "REPORT_COUNTER=关通道+延迟（录制侧仍做）");
         CL(OP_FENCE_SYNC);    check(pc == 0 && hz == 0 && df == 1, "T7-classify", "FENCE_SYNC=延迟");
         CL(OP_SIGNAL_EVENT);  check(pc == 0 && hz == 0 && df == 1, "T7-classify", "SIGNAL_EVENT=延迟");
