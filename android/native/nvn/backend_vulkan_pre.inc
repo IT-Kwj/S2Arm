@@ -6,6 +6,7 @@
 //   共用层的锁 pre_mu 只护本层状态；调各类回调时不持 pre_mu（回调里会拿各类自己的锁、建 Vulkan 对象、读写盘）。
 // 关闭：pre_stop_until 置停止、调各类 stop（唤醒各类自己的等待者）、有界等工作线程退出；工作线程退出前把脏清单落盘、调各类 drop_all。
 #include "nvk_atomic_file.h"
+#include "nvn_vk_thread.h"   // nvk_driver_thread_create（宿主单测直接 include 本文件，不经 backend_vulkan.c）
 
 #define PRE_KINDS 8
 #define PRE_MIB (1024ull * 1024)
