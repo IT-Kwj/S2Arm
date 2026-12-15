@@ -457,6 +457,43 @@ int main(void) {
                 bad++;
             }
         }
+        // 启动行为探针掩码：置位 8/16 位后仅对应格式放行原生，32 位 UI2F/I2F 恒为 1（即使传入高位全 1）。
+        nvn_vk_vattr_set_scaled_ok_mask(0xffffffffu);
+        if (nvn_vk_vattr_scaled_ok_mask() != 0xffffu) {
+            printf("scaled-mask clamp -> 0x%x FAIL\n", nvn_vk_vattr_scaled_ok_mask());
+            bad++;
+        }
+        for (int idx = 0; idx < NVN_VK_VATTR_SCALED_N; idx++) {
+            uint32_t nf = 0; VkFormat vf = VK_FORMAT_UNDEFINED; int c = 0, b = 0, s = 0;
+            int ok = nvn_vk_vattr_scaled_entry(idx, &nf, &vf, &c, &b, &s) == 1 &&
+                     nvn_vk_vattr_scaled_index(nf) == idx &&
+                     nvn_vk_format(nf) == vf &&
+                     nvn_vattr_must_cpu_decode(nf) == 0;
+            if (!ok) { printf("scaled-entry idx=%d fmt=0x%02x FAIL\n", idx, nf); bad++; }
+        }
+        uint32_t i2f32[] = { NVN_FORMAT_R32_UI2F, NVN_FORMAT_R32_I2F, NVN_FORMAT_RG32_UI2F, NVN_FORMAT_RG32_I2F,
+                             NVN_FORMAT_RGB32_UI2F, NVN_FORMAT_RGB32_I2F, NVN_FORMAT_RGBA32_UI2F, NVN_FORMAT_RGBA32_I2F };
+        for (unsigned i = 0; i < sizeof i2f32 / sizeof i2f32[0]; i++) {
+            if (nvn_vk_vattr_scaled_index(i2f32[i]) != -1 || nvn_vattr_must_cpu_decode(i2f32[i]) != 1) {
+                printf("scaled-32bit 0x%02x leaked FAIL\n", i2f32[i]);
+                bad++;
+            }
+        }
+        // 单比特选择性：仅开 bit 15（RGBA16_I2F）时，仅 0x66 返回 0，其余 15 个 8/16 位仍返回 1。
+        nvn_vk_vattr_set_scaled_ok_mask(1u << 15);
+        for (int idx = 0; idx < NVN_VK_VATTR_SCALED_N; idx++) {
+            uint32_t nf = 0; nvn_vk_vattr_scaled_entry(idx, &nf, NULL, NULL, NULL, NULL);
+            int expect = (idx == 15) ? 0 : 1;
+            if (nvn_vattr_must_cpu_decode(nf) != expect) {
+                printf("scaled-single idx=%d fmt=0x%02x got=%d exp=%d FAIL\n", idx, nf, nvn_vattr_must_cpu_decode(nf), expect);
+                bad++;
+            }
+        }
+        nvn_vk_vattr_set_scaled_ok_mask(0u);
+        if (nvn_vattr_must_cpu_decode(NVN_FORMAT_RGBA16_I2F) != 1) {
+            printf("scaled-reset FAIL\n");
+            bad++;
+        }
     }
     // 不解码的格式返回 0：调用方按“不支持”明确报红（不猜、不兜底）。
     {
