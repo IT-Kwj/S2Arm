@@ -919,3 +919,5 @@
 "onphonePack.note.noPrecompile" = "Aucun shader précompilé cette fois : la première partie saccadera. Raison : %s";
 "onphonePack.bg.title" = "Empaquetage de « %@ »";
 "onphonePack.bg.subtitle" = "%@ · %d %% au total";
+"library.importWait.title" = "Importation de nouveaux fichiers";
+"library.importWait.body" = "Les fichiers de jeu que vous venez d'ajouter sont en cours d'importation. Le jeu démarrera automatiquement avec la nouvelle version une fois terminé.";

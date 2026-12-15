@@ -925,3 +925,5 @@
 "onphonePack.note.noPrecompile" = "No shaders were precompiled this time, so the first play will stutter. Reason: %s";
 "onphonePack.bg.title" = "Packing “%@”";
 "onphonePack.bg.subtitle" = "%@ · %d%% overall";
+"library.importWait.title" = "Importing new files";
+"library.importWait.body" = "The game files you just added are being imported. The game will start automatically when it's done, with the new version.";

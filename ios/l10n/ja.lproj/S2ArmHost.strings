@@ -919,3 +919,5 @@
 "onphonePack.note.noPrecompile" = "今回はシェーダーを事前コンパイルしていないため、初回プレイはカクつきます。原因：%s";
 "onphonePack.bg.title" = "「%@」をパッケージ化中";
 "onphonePack.bg.subtitle" = "%@ · 全体 %d%%";
+"library.importWait.title" = "新しいファイルを取り込み中";
+"library.importWait.body" = "追加したゲームファイルを取り込んでいます。完了すると新しいバージョンで自動的に始まります。";

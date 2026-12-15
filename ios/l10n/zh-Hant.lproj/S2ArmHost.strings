@@ -925,3 +925,5 @@
 "onphonePack.note.noPrecompile" = "本次沒有預編，首次遊玩會卡頓，原因：%s";
 "onphonePack.bg.title" = "正在出包：「%@」";
 "onphonePack.bg.subtitle" = "%@ · 總進度 %d%%";
+"library.importWait.title" = "正在匯入新檔案";
+"library.importWait.body" = "你剛放進來的遊戲檔案正在匯入，匯入完會自動開始，玩到的是新版本。";
