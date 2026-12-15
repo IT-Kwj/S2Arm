@@ -1,6 +1,9 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include "nvn_obj.h"
 
 typedef struct {
@@ -98,15 +101,47 @@ static inline void pso_skey_from(const pso_key *k, NvShader *vs, NvShader *fs, i
 static inline void pso_skey_hex(const pso_skey *key, char *out) {
     static const char hex[] = "0123456789abcdef";
     const uint8_t *p = (const uint8_t *)key;
-    for (size_t i = 0; i < sizeof *key; i++) { out[i * 2] = hex[p[i] >> 4]; out[i * 2 + 1] = hex[p[i] & 15]; }
+    size_t i = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    // 一次查 16 个字节的高、低四位，交错写出小写十六进制。
+    uint8x16_t table = vld1q_u8((const uint8_t *)hex);
+    for (; i + 16 <= sizeof *key; i += 16) {
+        uint8x16_t x = vld1q_u8(p + i);
+        uint8x16x2_t pair = {{vqtbl1q_u8(table, vshrq_n_u8(x, 4)),
+                              vqtbl1q_u8(table, vandq_u8(x, vdupq_n_u8(15)))}};
+        vst2q_u8((uint8_t *)out + 2 * i, pair);
+    }
+#endif
+    for (; i < sizeof *key; i++) { out[i * 2] = hex[p[i] >> 4]; out[i * 2 + 1] = hex[p[i] & 15]; }
     out[sizeof *key * 2] = 0;
 }
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+static inline uint8x16_t pso_nibbles(uint8x16_t x, uint8x16_t *bad) {
+    uint8x16_t digit = vsubq_u8(x, vdupq_n_u8('0'));
+    uint8x16_t alpha = vsubq_u8(vorrq_u8(x, vdupq_n_u8(32)), vdupq_n_u8('a'));
+    uint8x16_t numeric = vcleq_u8(digit, vdupq_n_u8(9));
+    *bad = vorrq_u8(*bad, vbicq_u8(vcgtq_u8(alpha, vdupq_n_u8(5)), numeric));
+    return vbslq_u8(numeric, digit, vaddq_u8(alpha, vdupq_n_u8(10)));
+}
+#endif
 
 static inline int pso_skey_parse(const char *hex, pso_skey *out) {
     size_t n = sizeof *out * 2;
     if (!hex || strlen(hex) != n) return -1;
     uint8_t *p = (uint8_t *)out;
-    for (size_t i = 0; i < n; i += 2) {
+    size_t i = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    for (; i + 32 <= n; i += 32) {
+        uint8x16_t bad = vdupq_n_u8(0);
+        uint8x16x2_t chars = vld2q_u8((const uint8_t *)hex + i);
+        uint8x16_t hi = pso_nibbles(chars.val[0], &bad);
+        uint8x16_t lo = pso_nibbles(chars.val[1], &bad);
+        if (vmaxvq_u8(bad)) return -1;
+        vst1q_u8(p + i / 2, vorrq_u8(vshlq_n_u8(hi, 4), lo));
+    }
+#endif
+    for (; i < n; i += 2) {
         int a = hex[i] >= '0' && hex[i] <= '9' ? hex[i] - '0' : hex[i] >= 'a' && hex[i] <= 'f' ? hex[i] - 'a' + 10 : hex[i] >= 'A' && hex[i] <= 'F' ? hex[i] - 'A' + 10 : -1;
         int b = hex[i + 1] >= '0' && hex[i + 1] <= '9' ? hex[i + 1] - '0' : hex[i + 1] >= 'a' && hex[i + 1] <= 'f' ? hex[i + 1] - 'a' + 10 : hex[i + 1] >= 'A' && hex[i + 1] <= 'F' ? hex[i + 1] - 'A' + 10 : -1;
         if (a < 0 || b < 0) return -1;

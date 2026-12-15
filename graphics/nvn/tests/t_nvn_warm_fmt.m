@@ -13,7 +13,46 @@ static unsigned checks, fails;
 
 static pso_key fk(uint32_t c0, uint32_t c3, uint32_t d, uint32_t s) { pso_key k; memset(&k, 0, sizeof k); k.cfmt[0] = c0; k.cfmt[3] = c3; k.dfmt = d; k.sfmt = s; return k; }
 
+static void key_text(void) {
+    // 覆盖每一字节的所有值，独立逐字节参考，大小写混用。表前后保留哨兵。
+    pso_skey sk, decoded;
+    char output[sizeof sk * 2 + 3], *hex = output + 1;
+    size_t n = sizeof sk * 2;
+    int bad = 0;
+    for (unsigned shift = 0; shift < 256; shift++) {
+        for (size_t i = 0; i < sizeof sk; i++) ((uint8_t *)&sk)[i] = (uint8_t)(shift + 29 * i);
+        memset(output, '?', sizeof output);
+        pso_skey_hex(&sk, hex);
+        bad |= output[0] != '?' || hex[n] != 0 || hex[n+1] != '?';
+        if (bad) break;
+        for (size_t i = 0; i < sizeof sk; i++) {
+            char expected[3];
+            snprintf(expected, sizeof expected, "%02x", ((uint8_t *)&sk)[i]);
+            bad |= memcmp(expected, hex + 2*i, 2) != 0;
+        }
+        for (size_t i = shift & 1; i < n; i += 2)
+            if (hex[i] >= 'a' && hex[i] <= 'f') hex[i] -= 'a' - 'A';
+        bad |= pso_skey_parse(hex, &decoded) || memcmp(&sk, &decoded, sizeof sk);
+    }
+    VERIFY(!bad, "③ 管线键编码与逐字节小写十六进制相同，大小写混用逐位还原");
+    pso_skey_hex(&sk, hex);
+    static const unsigned char invalid[] = {0, '/', ':', '@', 'G', 96, 'g', 255};
+    unsigned missed = 0;
+    for (size_t i = 0; i < n; i++) {
+        char saved = hex[i];
+        for (size_t j = 0; j < sizeof invalid; j++) {
+            hex[i] = (char)invalid[j];
+            missed += !pso_skey_parse(hex, &decoded);
+        }
+        hex[i] = saved;
+    }
+    hex[n] = '0'; hex[n+1] = 0;
+    VERIFY(!missed && pso_skey_parse(hex, &decoded) && pso_skey_parse(NULL, &decoded),
+           "④ 非法十六进制字符、截断、超长和空指针，漏检 %u 项", missed);
+}
+
 int main(void) { @autoreleasepool {
+    key_text();
     setvbuf(stdout, NULL, _IOLBF, 0);
     pso_key a = fk(80, 0, 252, 0), b = fk(252, 0, 0, 0), c = fk(80, 253, 0, 0), d = fk(80, 0, 80, 0), e = fk(80, 0, 0, 252), f = fk(0, 0, 260, 260);
     VERIFY(!pso_key_fmt_bad(&a) && pso_key_fmt_bad(&b) && pso_key_fmt_bad(&c) && pso_key_fmt_bad(&d) && pso_key_fmt_bad(&e) && !pso_key_fmt_bad(&f),
