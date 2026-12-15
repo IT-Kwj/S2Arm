@@ -49,7 +49,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from cs_pipelines import container, lib_functions, single_fn_lib, tt_command, tt_suffix, run_tt, clone, sdk_tool, WIN, win_tool, TOOL_STOP, TOOL_WHY   # 同一套库读法与 metal-tt 调法
+from cs_pipelines import container, lib_functions, single_fn_lib, tt_command, tt_env, run_tt, clone, put_same, sdk_tool, win_args, WIN, win_tool, TOOL_STOP, TOOL_WHY   # 同一套库读法与 metal-tt 调法
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'tools'))
 from pool_workers import cores   # 核数 / 进程池路数唯一来源（tools/pool_workers.py，#1332）
@@ -236,7 +236,7 @@ def main():
     used, warm = 0, '没出（0 对）'
     if jobs:
         argv0, ttpath, ttver = tt_command(a.plat)
-        env = dict(os.environ, DIRHELPER_USER_DIR_SUFFIX=tt_suffix(ttpath)) if ttver != 'fake' else dict(os.environ)
+        env = tt_env(ttpath, ttver)
     work = Path(tempfile.mkdtemp(prefix='base_pipelines.', dir=a.out.parent))
     try:
         sdk = 'iphoneos' if a.plat == 'ios' else 'macosx'
@@ -272,7 +272,7 @@ def main():
                     try:
                         one_lib = single_fn_lib(data, fn); ok = lib_functions(one_lib).get(fn, ('',))[0] == h
                     except (ValueError, struct.error): ok = False
-                    if ok: tmp = work / f'm{h}.{threading.get_ident()}.metallib'; tmp.write_bytes(one_lib); os.replace(tmp, ml)
+                    if ok: tmp = work / f'm{h}.{threading.get_ident()}.metallib'; tmp.write_bytes(one_lib); put_same(tmp, ml)
                 if ml.is_file(): return ml, 'm' + h, consts[fn], False
             sp = work / f's{sh}.metallib'
             with smu:
@@ -304,7 +304,7 @@ def main():
             stem = dst.name.split('.')[0]
             script = work / f'{stem}.mtl4-json'
             script.write_text(json.dumps({'version': {'major': 0, 'minor': 1, 'sub_minor': 0}, 'generator': 'MetalFramework',
-                                          'libraries': [{'label': 'LV', 'path': str(vl[0])}, {'label': 'LF', 'path': str(fl[0])}],
+                                          'libraries': [{'label': n, 'path': x[0].name if WIN else str(x[0])} for n, x in (('LV', vl), ('LF', fl))],
                                           'function_descriptors': fdd, 'pipeline_descriptors': {'render_pipeline_descriptors': [pipe]}}))
             tmp = work / f'{stem}.bin'
             for n in range(6):
@@ -317,7 +317,7 @@ def main():
                 try: tmp.write_bytes(lzfse(tmp.read_bytes()))
                 except (OSError, ValueError) as e: return ('-', 'lzfse', str(e)[:160])
             if cf:
-                cf.parent.mkdir(parents=True, exist_ok=True); clone(tmp, cf)
+                cf.parent.mkdir(parents=True, exist_ok=True); clone(tmp, cf, put_same)
             os.replace(tmp, dst); return 'built'
 
         def one(job):
@@ -338,9 +338,10 @@ def main():
         if jobs:   # 首查预热对先出（本工具现编小库，与目标同 SDK、同最低系统版本，库与归档一起随包）
             wm = work / f'{WARM}.metal'; wm.write_text(WARM_SRC); wair, wlib = work / f'{WARM}.air', work / f'{WARM}.metallib'
             mc = [str(win_tool('metal')), '-target', f'air64-apple-{a.plat}{a.os}.0'] if WIN else ['xcrun', '-sdk', sdk, 'metal', f'-m{a.plat}-version-min={a.os}.0']
-            p = subprocess.run(mc + ['-c', str(wm), '-o', str(wair)], capture_output=True, text=True)
+            run = lambda argv: subprocess.run(win_args(argv, work) if WIN else argv, cwd=work if WIN else None, env=env if WIN else None, capture_output=True, text=True)
+            p = run(mc + ['-c', str(wm), '-o', str(wair)])
             if not p.returncode:
-                p = subprocess.run(sdk_tool(sdk, 'metallib') + [str(wair), '-o', str(wlib)], capture_output=True, text=True)
+                p = run(sdk_tool(sdk, 'metallib') + [str(wair), '-o', str(wlib)])
             if p.returncode:
                 r = (p.returncode, 'metal', (p.stderr.strip().splitlines() or ['无输出'])[-1][:160])
             else:

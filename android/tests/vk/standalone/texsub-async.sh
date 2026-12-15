@@ -71,6 +71,7 @@ C
 }
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR"
 export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_VALIDATE_SYNC=1
+. "$repo/android/tests/vk/profile_env.sh"
 unset VK_LAYER_ENABLES
 backend="$repo/android/native/nvn/backend_vulkan.c"
 build "$out/test" "$backend"

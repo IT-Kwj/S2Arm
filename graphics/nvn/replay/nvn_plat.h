@@ -61,7 +61,9 @@ int nvn_plat_flag(const char *name, int dflt);
 #define NVK_DYN_UBO_PART_DEFAULT 0
 #endif
 
-// 一笔绘制「和上一笔一样」的段短路（nvk_draw_same，rp_draw_same.inc）的缺省值：鸿蒙开、其余关。
+// 一笔绘制「和上一笔一样」的段短路（nvk_draw_same，rp_draw_same.inc）的缺省值：鸿蒙开，其余（含安卓）关。
+//   安卓 12-13 先关（= 0.8.3 的取值）：#3177 报贴图类沿用了旧句柄，修法合入、比对档剩下的不符定因之前不开；debug.s2a.nvk_draw_same=1 仍可打开。
+//   12-12 安卓随 #3038 跟开时的依据：判定在共用回放层、与后端无关，三档逐笔相同 + 回放核整套比对档由 tests/rp_draw_same_test.sh 守；安卓真机见 integ17 的 vivo 局。
 //   12-03：鸿蒙按 1 档编回放核整套（-D__OHOS__）有 14 项红，#293 已修（回放核心四档 0 红）。
 //   真机帧回放 f2c-archA-same1 / same2（f6600 走动重场景 2886 笔）：比对档没有新增红、开与比对出图逐遍相同；主回放循环开 28.05 / 28.04 对关 28.10 / 28.53 ms（约 1%）。
 #if defined(__OHOS__)
@@ -105,6 +107,15 @@ int nvn_plat_flag(const char *name, int dflt);
 #define NVK_SPLIT_IDLE_PASS_DEFAULT 64
 #else
 #define NVK_SPLIT_IDLE_PASS_DEFAULT 0
+#endif
+
+// 跨局首用贴图双指纹验证预算预上传（nvk_tex_pre，rp_tex_pre.inc）：安卓缺省 1（录制+预上传）；
+//   0 = 全关（零指纹/零录制/零写盘，供纯净 ABBA 对照且保留既有 tex_pre.tsv）；2 = 仅录制不预上传。
+//   非安卓平台缺省 0，不干扰 iOS/macOS/鸿蒙。
+#if defined(__ANDROID__)
+#define NVK_TEX_PRE_DEFAULT 1
+#else
+#define NVK_TEX_PRE_DEFAULT 0
 #endif
 
 enum { NVN_PLAT_DIR_CACHE = 0, NVN_PLAT_DIR_DIAG = 1 };

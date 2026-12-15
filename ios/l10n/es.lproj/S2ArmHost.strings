@@ -251,6 +251,13 @@
 "vpad.menu.volume" = "Sonido";
 "vpad.volume.mute" = "Silenciar";
 "vpad.menu.rumble.note" = "Compartida por el motor del teléfono y los mandos; elegir un nivel reproduce un ejemplo";
+"vpad.padMotor.title" = "¿Vibró el mando?";
+"vpad.padMotor.message" = "Se acaba de enviar una vibración corta al mando. Algunos mandos no tienen motor; el teléfono puede vibrar en su lugar.";
+"vpad.padMotor.yes" = "Sí, vibró";
+"vpad.padMotor.no" = "No, usar el teléfono";
+"vpad.padMotor.again" = "Probar otra vez";
+"vpad.padMotor.back" = "Volver a la vibración del mando";
+"vpad.padMotor.back.note" = "El teléfono vibra en lugar de este mando";
 "vpad.menu.saves" = "Gestionar partidas guardadas";
 "vpad.menu.stickFixed.note" = "Desactivado = el stick se centra donde tocas";
 "vpad.menu.stickTuning" = "Ajuste fino de sticks…";
@@ -712,6 +719,10 @@
 "kbd.mouse.recenter" = "Recentrar al detener el ratón";
 "kbd.mouse.use" = "Usar ratón o trackpad";
 "kbd.mouse.offNote" = "Desactivado: hacer clic en el trackpad equivale a tocar la pantalla y muestra los botones en pantalla y el menú del engranaje. Los botones y el movimiento del ratón no se envían al juego.";
+"kbd.advanced" = "Avanzado";
+"kbd.raw" = "Pasar el teclado directamente al juego";
+"kbd.raw.note" = "Actívalo solo en juegos que requieren teclado, como los de mecanografía o programación.";
+"kbd.raw.onNote" = "Activado: las teclas se pasan al juego tal cual. Los ajustes de teclado de «Botones del mando» y «Sticks» (arriba) no se usan. El ratón funciona como siempre.";
 "kbd.mouseButton.0" = "Botón izquierdo";
 "kbd.mouseButton.1" = "Botón derecho";
 "kbd.mouseButton.2" = "Botón central";
@@ -888,6 +899,11 @@
 "onphonePack.keys.title" = "Elige tu prod.keys";
 "onphonePack.keys.body" = "El empaquetado necesita las claves extraídas de tu propia consola. Elige tu archivo prod.keys; S2Arm guarda una copia en este iPhone.";
 "onphonePack.keys.pick" = "Elegir prod.keys…";
+"onphonePack.keys.bad.title" = "Ese no es un archivo de claves";
+"onphonePack.keys.bad.body" = "El archivo elegido no contiene las claves necesarias para empaquetar, así que no se ha guardado. Elige el prod.keys extraído de tu propia consola (un archivo de texto, normalmente de unas decenas de KB).";
+"onphonePack.keys.saved" = "Claves importadas";
+"onphonePack.src.next" = "Ahora elige el archivo del juego.";
+"onphonePack.src.pick" = "Elegir archivo del juego…";
 "onphonePack.fail.stage" = "«%s» no terminó: %s";
 "onphonePack.fail.detail" = "no se pudo leer ni escribir %s";
 "onphonePack.fail.python" = "las herramientas de empaquetado de esta app no pudieron iniciarse (los detalles están en el informe de diagnóstico)";

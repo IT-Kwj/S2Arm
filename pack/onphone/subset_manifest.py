@@ -26,20 +26,35 @@
   ④ 与「量出来的记录」取并集：数据文件（.tsv / .json / C# 源码等被当数据读的）、目录、原生库访问记录照旧并入。
      量出来的记录默认读 pack/onphone/subset_measured.tsv（原先仓库外那份 audit_union5.tsv 的仓库内副本），
      可用 --audit 再并新的；--measured none 只要静态闭包（单测负对照用）。
+  ⑤ 按款数据表（PER_GAME 几个目录，文件名 / 目录名带程序号或构建号）整目录收：量出来的记录只有量过的那几款，
+     别的款的表不在清单里，手机上就当「这款没有表」照出、不出声（0.8.1：缺陷修补表、帧率表、宽屏启用表、按款配置档都没进 App）。
 
 完整性的证明面：代码文件由 ①②③ 的传递闭包保证（构造性：清单里每个文件 import 的仓库内模块都在清单里，
-  入口里点名的每个脚本都在清单里）；数据文件不在静态可达范围内，由审计记录保证——审计少记的只可能是数据，
-  不会再出现「脚本漏了」这一类。
+  入口里点名的每个脚本都在清单里）；按款数据表由 ⑤ 整目录保证；其余数据文件不在静态可达范围内，由审计记录保证。
 """
 import argparse
 import ast
 import os
 from pathlib import Path
+import re
 import sys
 
 HERE = Path(__file__).resolve().parent
 R = HERE.parent.parent
 MEASURED = "pack/onphone/subset_measured.tsv"
+PER_GAME = ("graphics/nvn/games", "graphics/widen/tables", "runtime/fix", "runtime/fps")   # 按款数据表目录（⑤）
+PER_GAME_NAME = re.compile(r"(?<![0-9A-Za-z])(0[0-9A-Fa-f]{15}|[0-9a-f]{16}|[0-9a-f]{32})(?![0-9A-Za-z])")   # 程序号 / 构建号（16 或 32 位）
+
+
+def per_game_files(root, d):
+    """按款数据表目录 d 下的表（相对仓库路径，排好序）；目录不在 → 空"""
+    root = Path(root)
+    return sorted(p.relative_to(root).as_posix() for p in (root / d).rglob("*.tsv") if p.is_file())
+
+
+def per_game_missing(root):
+    """随包的仓库里哪几个按款数据表目录一张按款的表都没有 = 打包漏带（≠ 这款没有表）。仓库里每个目录都有表，只剩汇总文件也算缺"""
+    return [d for d in PER_GAME if not any(PER_GAME_NAME.search(f) for f in per_game_files(root, d))]
 
 
 def const(expr, names):
@@ -218,6 +233,10 @@ def build(entries, measured_paths, with_static=True):
                 got[rel] = kind
     if with_static:
         for rel in static_closure(entries) | digest_inputs(R):
+            if got.get(rel) != "写":
+                got[rel] = "文件"
+    for d in PER_GAME:
+        for rel in per_game_files(R, d):
             if got.get(rel) != "写":
                 got[rel] = "文件"
     for rel, kind in list(got.items()):

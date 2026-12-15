@@ -201,8 +201,6 @@ int s2a_snap_arena_place(uint64_t out, uint64_t below, uint64_t a, uint64_t host
 int s2a_snap_arena_place2(uint64_t out, uint64_t fit, uint64_t *below, uint64_t a, uint64_t host_min, uint64_t span, uint64_t margin);   // layout.c：宿主段不够时按本款已知最高跨度决定让不让窗口（11-21）
 uint64_t s2a_span_seed(uint64_t pid);   // vawin.c：种子表里本款的最高跨度（0 = 没有）
 uint64_t s2a_sainit_size(uint64_t alias_base, uint64_t alias_size, uint64_t win_end, uint64_t pool, uint64_t size);   // layout.c：分配器预留压小后的尺寸（等于 size = 不压）
-uint64_t s2a_alias_report_size(uint64_t alias_base, uint64_t alias_size, uint64_t win_end, uint64_t hole, uint64_t need, int alias_gb, int full_flag);   // layout.c：报给游戏的别名区大小（#1441）
-int s2a_alias_import_note(const char *module, const char *name);   // svc_mem.c：#1441 第四条，游戏模块导入 GetRemoteMemoryUsage 则别名区不收小（loader.c 重定位时调）
 // 按宿主占到的窗口 [win_base, +win_size) 排布局：放得下标准布局就照标准排，放不下就小区在前、别名区伸出窗口。
 //   out->win_size = 布局实际用的宿主地址（其余还给宿主）；*mod_base = 模块段起点。0 成功，-1 地址空间类型不支持，-2 窗口连前段都放不下
 //   alias_gb：出包静态认出的开局别名区大区（GiB，含 SDK 元数据；0 = 没有）——非 0 即别名优先，乙里放得下它时别名区收到窗口末、不伸出；
@@ -289,6 +287,7 @@ extern int g_nmod, g_mod_cap;
 int s2a_key_page_writable(module_t *m);
 int s2a_module_rebind(module_t *m, const char *name, uint64_t v);   // loader.c：改指模块 m 对 name 的导入（出包期 GLSLC 工具模式）
 // 四个线程槽：K18 = 游戏的 x18、KTLS = tpidr_el0、KTLR = tpidrro_el0（ThreadLocalRegion）、KGATE = 门入口；实际键号由装载器写进键页
+#define S2A_GUEST_ADMIT_STOPPING (-108)   // 安卓逐线程准入返回：宿主已请求停局（= android/native/runtime/runtime.h 的 S2A_RUNTIME_STOP，runtime.c 里静态核对）
 extern pthread_key_t g_key18, g_keytls, g_keytlr, g_keygate;
 void load_modules(const char *dir, const char **names, int n);
 int s2a_module_order_ok(const char *const *names, int n);   // Horizon 装载序（loader.c）：main → subsdk0..N 数字序 → sdk，名单外的名排中间按名定序

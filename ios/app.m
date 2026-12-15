@@ -302,9 +302,12 @@ static void s2a_ios_suspend_enqueue(int on, const char *why) {
     }];
     dispatch_async(s2a_lifecycle_queue(), ^{
         s2a_ios_suspend(1, why);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{   // 不占生命周期队列：玩家马上切回来时恢复不等它
+        void (*par_bg)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "s2a_pso_archive_background"); if (par_bg) par_bg();   // 记下的管线趁后台时间写进归档（至多 3 秒）
         dispatch_async(dispatch_get_main_queue(), ^{
             UIBackgroundTaskIdentifier finished = task; task = UIBackgroundTaskInvalid;
             if (finished != UIBackgroundTaskInvalid) [app endBackgroundTask:finished];
+        });
         });
     });
 }
@@ -1305,6 +1308,7 @@ static void library_play_go(const char *gid, S2ASceneDelegate *sd) {
         NSString *rv = info[@"S2ADisplayVersion"] ?: info[@"CFBundleShortVersionString"] ?: @"", *rb = info[@"S2ACommit"] ?: @"";
         s2a_version_lines(pc, gid, rv.UTF8String, rb.UTF8String, pk, sizeof pk, rn, sizeof rn);
         LOG("%s", pk); LOG("%s", rn);
+        if (lc && s2a_lib_version_line(lc->game_data, gid, pk, sizeof pk)) LOG("%s", pk);
     }
     [sd enterGame];
 }

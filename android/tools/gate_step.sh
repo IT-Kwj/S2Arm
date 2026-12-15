@@ -51,12 +51,18 @@ s2a_gate_step() {
     if [ -n "${S2A_GK_ON:-}" ]; then
         if ! s2a_gate_key_of "$@"; then
             s2a_gate_note "【红】安卓门禁步没有登记子项键：${S2A_GK_CMD:0:160}（在 android/tools/gate_keys.tsv 加 rule 行）"
-            return 1
+            # 跑完全部再汇总：没登记记一红（整步判红），这一步照跑、不挡后面的步；S2A_GATE_STOP_FIRST=1 或没开摘要目录时照旧当场停
+            [ -n "${S2A_GATE_SUMMARY_DIR:-}" ] && [ "${S2A_GATE_STOP_FIRST:-0}" != 1 ] || return 1
+            [ -s "$S2A_GATE_SUMMARY_DIR/first_rc" ] || echo 1 > "$S2A_GATE_SUMMARY_DIR/first_rc"
+            printf '✗ 子项键没登记：%s\n' "${S2A_GK_CMD:0:160}" >> "$S2A_GATE_SUMMARY_DIR/failed"
+            echo red >> "$S2A_GATE_SUMMARY_DIR/steps"
+            if s2a_gate_par_on; then S2A_GATE_NOKEY=1 s2a_gate_par_spawn "$@"; return 0; fi
+            S2A_GATE_NOKEY=1 s2a_gate_run_one serial "$@"; return $?
         fi
         if [ -n "${GATE_ONLY:-}" ] && [[ " $GATE_ONLY " != *" $S2A_GK_KEY "* ]]; then S2A_GK_SKIP=$((S2A_GK_SKIP + 1)); return 0; fi
         S2A_GK_RUN=$((S2A_GK_RUN + 1))
     fi
-    # Direct test.sh users retain its original stdout/stderr and exit semantics.
+    # 没开摘要目录（没调 s2a_gate_init）的调用方保留原样的输出与退出语义。android/test.sh 直接运行时会自己 init（12-12），走下面的汇总。
     if [ -z "${S2A_GATE_SUMMARY_FILE:-}" ]; then "$@"; return $?; fi
     if s2a_gate_par_on; then s2a_gate_par_spawn "$@"; return 0; fi
     s2a_gate_run_one serial "$@"
@@ -106,6 +112,8 @@ s2a_gate_run_one() {
     # 跑完全部再汇总（12-02：遇红即停让红项「修一处露一处」，caps_shape → GS 变异 → apk-loader 三轮才看全）：
     #   门禁里子项失败记下后返回 0、接着跑后面的子项；s2a_gate_finish 见到记过失败就把整步判红。S2A_GATE_STOP_FIRST=1 回到遇红即停
     #   整步退出码 = 第一个失败子项的退出码（同遇红即停时：75 = 环境没就绪等约定照旧）
+    # 汇总行的分母（一步一行；没登记子项键的步进来前已记过一红，S2A_GATE_NOKEY）
+    if [ -n "${S2A_GATE_NOKEY:-}" ]; then :; elif [ "$rc" -ne 0 ]; then echo red >> "$S2A_GATE_SUMMARY_DIR/steps"; else echo ok >> "$S2A_GATE_SUMMARY_DIR/steps"; fi
     if [ "$rc" -ne 0 ] && [ ! -s "$S2A_GATE_SUMMARY_DIR/first_rc" ]; then echo "$rc" > "$S2A_GATE_SUMMARY_DIR/first_rc"; fi
     if [ "$mode" = par ]; then s2a_gate_par_unlock; return 0; fi
     if [ "$rc" -ne 0 ] && [ "${S2A_GATE_STOP_FIRST:-0}" != 1 ]; then return 0; fi
@@ -175,6 +183,10 @@ s2a_gate_finish() {
     s2a_gate_par_wait   # 并行子步全部跑完、记完账再判
     # 子项失败被记下、整套照常跑完（见 s2a_gate_step 末尾）：最后一步绿也按第一个失败子项的退出码判红
     if [ "$rc" -eq 0 ] && [ -s "$S2A_GATE_SUMMARY_DIR/first_rc" ]; then rc=$(cat "$S2A_GATE_SUMMARY_DIR/first_rc"); fi
+    # 射程：跑了几步、红几步（没登记子项键也算一红）；红的步名在下面的失败子项摘要里
+    local n_all=0 n_red=0
+    if [ -s "$S2A_GATE_SUMMARY_DIR/steps" ]; then n_all=$(grep -c . "$S2A_GATE_SUMMARY_DIR/steps"); n_red=$(grep -c '^red$' "$S2A_GATE_SUMMARY_DIR/steps" || true); fi
+    printf '安卓单测汇总：跑了 %s 步，红 %s 步（退出码 %s）\n' "$n_all" "$n_red" "$rc"   # 标准输出：成功时标准错误保持为空（gate_failure_summary_test）
     if [ "$rc" -ne 0 ]; then
         if [ -s "$S2A_GATE_SUMMARY_DIR/failed" ]; then   # tools/gate.sh red_view 只取这一段做红步摘要
             # 各失败子项的末 200 行放在摘要段里、行首「  ┊ 」：tools/gate.sh red_view 只取这一段，show 把「  ┊」行原样带进门禁存档（至多 400 行）

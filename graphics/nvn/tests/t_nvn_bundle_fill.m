@@ -80,6 +80,12 @@ int main(int argc, char **argv) { @autoreleasepool {
         NSString *a = par_ckey_pc(@"c1c1c1c1c1c1c1c1_b"), *b = par_ckey(s, 0);
         VERIFY(a && [a isEqualToString:b], "⓪b 补的键 %s = 随包 / 首遇的键 %s", a.UTF8String, b.UTF8String); }
 
+    {   // ⓪c 吃紧的判法（12-14）：逐秒喂帧号。60 帧一秒 → 不紧；掉到 50 → 紧（低于九成 54）；回到 57 → 不紧；帧率正常但发热严重（2）→ 紧、偏热（1）→ 不紧；从没到过 10 帧 → 不判
+        bf_rate r = {0}; const uint64_t S = 1000000000ull; bf_tight(&r, S, 0, 0);
+        int a1 = bf_tight(&r, 2 * S, 60, 0), a2 = bf_tight(&r, 3 * S, 110, 0), a3 = bf_tight(&r, 4 * S, 167, 0), a4 = bf_tight(&r, 4 * S + 1, 167, 2), a5 = bf_tight(&r, 4 * S + 2, 167, 1);
+        bf_rate q = {0}; bf_tight(&q, S, 0, 0); bf_tight(&q, 2 * S, 8, 0); int b1 = bf_tight(&q, 3 * S, 8, 0);
+        VERIFY(!a1 && a2 && !a3 && a4 && !a5 && !b1, "⓪c 吃紧：60 帧 %d / 掉到 50 帧 %d / 57 帧 %d / 发热严重 %d / 偏热 %d / 没出过 10 帧 %d，期望 0 / 1 / 0 / 1 / 0 / 0", a1, a2, a3, a4, a5, b1); }
+
     mtl_init(); shmap_load();   // 读完映射表起开局预热：没有预热清单，走无清单分支（挂上补随包）
     par_open_dir();
     NSArray<NSString *> *todo = bf_todo_of(g_shmap, g_par_have ?: [NSSet set]);

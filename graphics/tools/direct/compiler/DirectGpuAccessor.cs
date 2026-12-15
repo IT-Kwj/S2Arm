@@ -317,9 +317,24 @@ namespace S2A.DirectCompiler
         //   （0x168 + 8 槽，字 90..344 偶）：读的就是那个分离贴图槽的句柄字（采样器位为 0，取尺寸 / texelFetch 常见），
         //   宿主按 (字, cbufSlot 2, separate) 给的事实就是它的事实（同 c2 查询回落到 −1 组合事实的对称规则）。空轨 2nd 9000：fs handle 90 / 92 / 124。
         private static bool IsSeparateTextureWord(int word) => word >= 0x168 / 4 && word < 0x568 / 4 && (word & 1) == 0;
-        private DirectTextureFact FindTexture(int handle, int cbufSlot) =>
-            _program.Textures.FirstOrDefault(t =>
+        // 贴图事实的每一次查表都记一条依赖（同一 (阶段, 句柄, cbuf) 只记第一次）：「查过这个位置，有 / 没有」。
+        //   编译器读贴图事实只经这三个入口（FindTexture / HasDirectTextureFact / HasTextureFact，都按 (阶段, 句柄, cbuf) 查），
+        //   所以这组记录就是「结果依赖哪些事实」的完整集合——没查过的位置绑着什么都不影响结果；查过但没有，也是依赖（有了就可能换分支）。
+        //   宿主按它算复用键（nvk_shader_fact_cache.h 的探查键），只取这些位置上的事实，分离贴图表 / 高位槽也能复用（12-12）。
+        private readonly HashSet<(int, int)> _probed = new();
+        private void Probe(int handle, int cbufSlot, bool hit)
+        {
+            if (_probed.Add((handle, cbufSlot)))
+                Record("ProbeTexture", $"handle={handle},cbufSlot={cbufSlot}", hit ? "hit" : "miss",
+                    "texture-probe:" + _stage.Stage + ":" + handle + ":" + cbufSlot);
+        }
+        private DirectTextureFact FindTexture(int handle, int cbufSlot)
+        {
+            DirectTextureFact fact = _program.Textures.FirstOrDefault(t =>
                 t.Stage == _stage.Stage && t.Handle == handle && t.CbufSlot == cbufSlot);
+            Probe(handle, cbufSlot, fact != null);
+            return fact;
+        }
 
         private DirectTextureFact NeedTexture(string method, int handle, int cbufSlot)
         {
@@ -449,10 +464,9 @@ namespace S2A.DirectCompiler
 
         // 反射到 cbuf 句柄时能否当作同一个组合槽：只认经 c2 句柄表读的、且有同句柄直接事实
         public bool HasDirectTextureFact(int handle, int cbufSlot) => cbufSlot == HandleTableCbuf &&
-            _program.Textures.Any(t => t.Stage == _stage.Stage && t.Handle == handle && t.CbufSlot == -1);
+            FindTexture(handle, -1) != null;
         // 是否有这个 c2 字本身的精确事实（运行时句柄从驱动句柄表读；类型 / 格式由翻译期的同字事实给出）
-        public bool HasTextureFact(int handle, int cbufSlot) =>
-            _program.Textures.Any(t => t.Stage == _stage.Stage && t.Handle == handle && t.CbufSlot == cbufSlot);
+        public bool HasTextureFact(int handle, int cbufSlot) => FindTexture(handle, cbufSlot) != null;
 
         public SamplerType QuerySamplerType(int handle, int cbufSlot = -1) =>
             Record("QuerySamplerType", $"handle={handle},cbufSlot={cbufSlot}",

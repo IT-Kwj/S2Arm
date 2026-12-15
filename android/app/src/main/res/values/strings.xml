@@ -286,9 +286,18 @@
     <string name="mods_note_empty">The romfs of “%1$s” is empty; skipped</string>
     <string name="mods_note">Mods apply from the next launch, stacked by folder name (later ones win). Uncheck to turn one off. Change mods while the game is not running.</string>
     <string name="touch_appearance_opacity">Control opacity</string>
+    <string name="touch_menu_page_auto">Touch page: auto (now %1$s)</string>
+    <string name="touch_menu_page_locked">Touch page: %1$s (tap for next)</string>
     <string name="touch_appearance_smaller">Smaller</string>
     <string name="touch_appearance_larger">Larger</string>
     <string name="touch_appearance_opacity_value">%1$d%%</string>
+    <string name="touch_key_title">%1$s button</string>
+    <string name="touch_key_size">Size</string>
+    <string name="touch_key_opacity">Opacity</string>
+    <string name="touch_key_hide">Hide this button</string>
+    <string name="touch_key_reset">Reset this button</string>
+    <string name="touch_key_hint">Drag to move. Tap a button to adjust its own size / opacity (this game only).</string>
+    <string name="touch_key_value">%1$s %2$d%%</string>
     <!-- #528 第 13 项：游戏库「社区补丁…」（CommunityPatches / CommunityPatchSettings）。cpatch_* 逐字同 iOS ios/l10n 的 cpatch.*（%@ 写成 %1$s …）；cpatch_open / cpatch_load_failed 安卓自己的 -->
     <string name="cpatch_title">Community patches</string>
     <string name="cpatch_notice">Full screen and higher frame rates add load and use more power in exchange for a better experience; turn them on as you like on lower-end devices.</string>
@@ -333,11 +342,33 @@
     <string name="game_language_restart">Takes effect the next time you open this game.</string>
     <string name="game_language_fallback">This game doesn\'t have %1$s; it starts in %2$s.</string>
     <string name="game_language_got_it">Got it</string>
+    <!-- App 界面语言（UiLanguageSettings，文案同 iOS settings.language.*） -->
+    <string name="ui_language">Interface language</string>
+    <string name="ui_language_item">Interface language: %1$s</string>
+    <string name="ui_language_system">Same as system</string>
+    <string name="ui_language_zh_hans">简体中文</string>
+    <string name="ui_language_zh_hant">繁體中文</string>
+    <string name="ui_language_en">English</string>
+    <string name="ui_language_ja">日本語</string>
+    <string name="ui_language_es">Español</string>
+    <string name="ui_language_fr">Français</string>
+    <string name="ui_language_restart">Close and reopen S2Arm to use the new language.</string>
+    <string name="ui_language_save_failed">Could not save the interface language.</string>
     <!-- 游戏音量（GameVolumeSettings，文案同 iOS vpad.menu.volume / vpad.volume.mute） -->
     <string name="game_volume">Sound</string>
     <string name="game_volume_item">Sound: %1$s</string>
     <string name="game_volume_mute">Mute</string>
     <string name="game_volume_save_failed">Could not save the sound setting for this game.</string>
+    <!-- 震动强度档位（GameRumbleSettings，文案同 iOS vpad.rumble.strength / vpad.rumble.level.0–5） -->
+    <string name="rumble_strength">Rumble strength</string>
+    <string name="rumble_strength_item">Rumble strength: %1$s</string>
+    <string name="rumble_level_0">Weakest</string>
+    <string name="rumble_level_1">Weak</string>
+    <string name="rumble_level_2">Standard</string>
+    <string name="rumble_level_3">Strong</string>
+    <string name="rumble_level_4">Strongest</string>
+    <string name="rumble_level_5">Max blast</string>
+    <string name="rumble_strength_save_failed">Could not save the rumble strength for this game.</string>
     <!-- 金手指面板（CheatsPanel，同 iOS ios/vpad_cheats.m）：逐字同 iOS ios/l10n 的 cheats.*（%@ 写成 %1$s、%2$s），cheats_delete 同 common.delete -->
     <string name="cheats_title">Cheats</string>
     <string name="cheats_import">Import .txt</string>
@@ -430,6 +461,7 @@
     <string name="odpack_pick_folder">Choose game folder</string>
     <string name="odpack_change_folder">Change folder</string>
     <string name="odpack_pick_keys_note">No prod.keys in this folder. Choose your prod.keys file.</string>
+    <string name="odpack_wrong_keys_note">That file is not prod.keys. Choose your prod.keys file.</string>
     <string name="odpack_scanning">Reading the game folder…</string>
     <string name="odpack_no_games">No .nsp / .xci / .nsz / .xcz / .nup files in %1$s</string>
     <string name="odpack_space">Your game files: %1$s. Packing needs about %2$s more free space while it runs (free now: %3$s). If space runs out, packing stops with an error.</string>
@@ -453,6 +485,9 @@
     <!-- #2921 游戏库这款的「满屏」开关：逐字同 iOS settings.toggle.fullscreen / settings.fullscreen.patchNote -->
     <string name="settings_toggle_fullscreen">Full screen</string>
     <string name="settings_fullscreen_patch_note">Community full-screen patch</string>
+    <string name="settings_fps_title">Frame rate</string>
+    <string name="settings_fps_patch_note">Community patch · up to %1$d fps</string>
+    <string name="settings_patch_note">Community patch</string>
     <string name="game_back_confirm">Press Back again to exit the game</string>
     <string name="gpu_driver_import">Import a third-party GPU driver…</string>
     <string name="gpu_driver_zip">From a .zip package</string>

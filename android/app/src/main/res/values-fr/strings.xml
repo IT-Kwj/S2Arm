@@ -260,9 +260,18 @@
     <string name="mods_note_empty">Le romfs de « %1$s » est vide ; ignoré</string>
     <string name="mods_note">Les mods s\'appliquent au prochain lancement et s\'empilent par nom de dossier (les suivants l\'emportent). Décochez-en un pour le désactiver. Modifiez les mods quand le jeu n\'est pas en cours.</string>
     <string name="touch_appearance_opacity">Opacité des commandes</string>
+    <string name="touch_menu_page_auto">Page tactile : automatique (actuelle : %1$s)</string>
+    <string name="touch_menu_page_locked">Page tactile : %1$s (touchez pour la suivante)</string>
     <string name="touch_appearance_smaller">Plus petit</string>
     <string name="touch_appearance_larger">Plus grand</string>
     <string name="touch_appearance_opacity_value">%1$d%%</string>
+    <string name="touch_key_title">Bouton %1$s</string>
+    <string name="touch_key_size">Taille</string>
+    <string name="touch_key_opacity">Opacité</string>
+    <string name="touch_key_hide">Masquer ce bouton</string>
+    <string name="touch_key_reset">Réinitialiser ce bouton</string>
+    <string name="touch_key_hint">Glisser pour déplacer. Toucher un bouton pour ajuster sa taille / opacité (pour ce jeu uniquement).</string>
+    <string name="touch_key_value">%1$s %2$d%%</string>
     <string name="cpatch_title">Correctifs de la communauté</string>
     <string name="cpatch_notice">Le plein écran et les fréquences d\'images plus élevées augmentent la charge et consomment plus d\'énergie en échange d\'une meilleure expérience ; activez-les selon vos besoins sur les appareils moins puissants.</string>
     <string name="cpatch_footer">Les modifications prendront effet au prochain démarrage du jeu.</string>
@@ -305,11 +314,33 @@
     <string name="game_language_restart">Prend effet la prochaine fois que vous ouvrez ce jeu.</string>
     <string name="game_language_fallback">Ce jeu n\'a pas %1$s ; il démarre en %2$s.</string>
     <string name="game_language_got_it">Compris</string>
+    <!-- App 界面语言（UiLanguageSettings，文案同 iOS settings.language.*） -->
+    <string name="ui_language">Langue de l\'interface</string>
+    <string name="ui_language_item">Langue de l\'interface : %1$s</string>
+    <string name="ui_language_system">Identique au système</string>
+    <string name="ui_language_zh_hans">简体中文</string>
+    <string name="ui_language_zh_hant">繁體中文</string>
+    <string name="ui_language_en">English</string>
+    <string name="ui_language_ja">日本語</string>
+    <string name="ui_language_es">Español</string>
+    <string name="ui_language_fr">Français</string>
+    <string name="ui_language_restart">Fermez et rouvrez S2Arm pour utiliser la nouvelle langue.</string>
+    <string name="ui_language_save_failed">Impossible d’enregistrer la langue de l’interface.</string>
     <!-- 游戏音量（GameVolumeSettings，文案同 iOS vpad.menu.volume / vpad.volume.mute） -->
     <string name="game_volume">Son</string>
     <string name="game_volume_item">Son : %1$s</string>
     <string name="game_volume_mute">Muet</string>
     <string name="game_volume_save_failed">Impossible d’enregistrer le réglage du son pour ce jeu.</string>
+    <!-- 震动强度档位（GameRumbleSettings，文案同 iOS vpad.rumble.strength / vpad.rumble.level.0–5） -->
+    <string name="rumble_strength">Intensité de vibration</string>
+    <string name="rumble_strength_item">Intensité de vibration : %1$s</string>
+    <string name="rumble_level_0">Très faible</string>
+    <string name="rumble_level_1">Faible</string>
+    <string name="rumble_level_2">Standard</string>
+    <string name="rumble_level_3">Fort</string>
+    <string name="rumble_level_4">Très fort</string>
+    <string name="rumble_level_5">Explosion maximale</string>
+    <string name="rumble_strength_save_failed">Impossible d’enregistrer l’intensité de vibration pour ce jeu.</string>
     <string name="cheats_title">Codes de triche</string>
     <string name="cheats_import">Importer .txt</string>
     <string name="cheats_footer">Activez les entrées une par une ; chacune prend effet en environ une seconde, sans redémarrage. Les codes de triche peuvent affecter les sauvegardes, faites une copie d\'abord.</string>
@@ -407,6 +438,7 @@
     <string name="odpack_pick_folder">Choisir le dossier des jeux</string>
     <string name="odpack_change_folder">Changer de dossier</string>
     <string name="odpack_pick_keys_note">Ce dossier ne contient pas de prod.keys. Choisissez votre fichier prod.keys.</string>
+    <string name="odpack_wrong_keys_note">Ce fichier n’est pas prod.keys. Choisissez votre fichier prod.keys.</string>
     <string name="odpack_scanning">Lecture du dossier des jeux…</string>
     <string name="odpack_no_games">Aucun fichier .nsp / .xci / .nsz / .xcz dans %1$s</string>
     <string name="odpack_space">Fichiers du jeu : %1$s. L’empaquetage a besoin d’environ %2$s d’espace libre supplémentaire pendant son exécution (libre actuellement : %3$s). S’il n’y a plus de place, il s’arrête avec une erreur.</string>
@@ -430,6 +462,9 @@
     <!-- #2921 游戏库这款的「满屏」开关：逐字同 iOS settings.toggle.fullscreen / settings.fullscreen.patchNote -->
     <string name="settings_toggle_fullscreen">Plein écran</string>
     <string name="settings_fullscreen_patch_note">Correctif plein écran de la communauté</string>
+    <string name="settings_fps_title">Fréquence d\'images</string>
+    <string name="settings_fps_patch_note">Correctif de la communauté · jusqu\'à %1$d fps</string>
+    <string name="settings_patch_note">Correctif de la communauté</string>
     <string name="game_back_confirm">Appuyez de nouveau sur Retour pour quitter le jeu</string>
     <!-- #2926 第三方驱动导入 / GPU 就绪检查（ahearnlam） -->
     <string name="gpu_driver_import">Importer un pilote GPU tiers…</string>

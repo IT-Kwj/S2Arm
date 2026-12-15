@@ -64,6 +64,16 @@ def pkg_srcs():
     return _PKG_SRCS
 
 
+def runtime_only_why(direct):
+    """空直连库（<direct>/runtime_only.txt）为什么空：graphics/tools/direct/runtime_only_lib.py 首行固定写「本款离线直连库为空…」、原因从第二行起。
+    原先两处都取首行，完成页的「原因」只剩那句固定话，0 支的诊断看不出真因。读不到 → 空串"""
+    try:
+        lines = (Path(direct) / "runtime_only.txt").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    return next((l.strip() for l in lines if l.strip() and not l.startswith("本款离线直连库为空")), "")[:300]  # 非玩家句
+
+
 def shared_redact():
     engine_tools()
     import redact
@@ -1072,6 +1082,14 @@ class Context:
                 self.stage_activity()
         return pos + end + 1
 
+    # 「分析画面」里同一批文件要过两遍，两个计数各走一次 0–100%（#3185：18 万个文件放机械硬盘，第一遍走满又从头开始，玩家以为重来）。
+    #   只换给玩家看的名字：计数器自己的名字写在抽取工具里，改那边会让所有人的抽取缓存作废
+    COUNTER_SHOWN = {
+        "游戏输入键":  # 非玩家句（工具里的计数名）
+            "先核对一遍游戏文件",
+        "直连库·直连抽取":  # 非玩家句（工具里的计数名）
+            "再读一遍游戏文件，抽出着色器"}
+
     def emit_stage_counter(self, main, pulse=False, updates=None):
         activity = getattr(self, "_batch_activity", None)
         data = activity.snapshot() if activity else None
@@ -1083,8 +1101,8 @@ class Context:
             # Only elapsed time advances during a long batch, never its MB numerator.
             t = time.time() if pulse and c["name"] == main["name"] else c["t"]
             rate = (c["done"] - c["d0"]) / (t - c["t0"]) if t > c["t0"] and c["done"] > c["d0"] else None
-            counters.append(dict(name=c["name"], done=c["done"], total=c["total"], rate=round(rate, 3) if rate else None))
-        message = f"{main['name']} {main['done']}/{main['total']}"
+            counters.append(dict(name=self.COUNTER_SHOWN.get(c["name"], c["name"]), done=c["done"], total=c["total"], rate=round(rate, 3) if rate else None))
+        message = f"{self.COUNTER_SHOWN.get(main['name'], main['name'])} {main['done']}/{main['total']}"
         if active:
             message += "（" + activity.describe(data) + "）"
             activity.sent()
@@ -1727,13 +1745,13 @@ def win_runtime_env(runtime, engine, system_root):
                 S2A_ENGINE=str(engine))
 
 
-LINUX_RUNTIME_PATH = ["python/bin", "zstd"]   # 同随包 launchers/linux/s2arm_env.sh 的 PATH（tests 核两处一致）
+LINUX_RUNTIME_PATH = ["python/bin", "tools", "zstd"]   # 同随包 launchers/linux/s2arm_env.sh 的 PATH（tests 核两处一致）
 
 
 def linux_runtime_env(runtime, engine):
     """Linux 出包作业的环境（同随包 s2arm_env.sh）：随包 Python / zstd + 系统目录（bash 用系统 /bin/bash；不带 .NET：C# 件是 NativeAOT 单文件），预编件在引擎 Binaries/Prepare"""
     paths = [str(Path(runtime) / d) for d in LINUX_RUNTIME_PATH] + ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
-    # 出 iPhone 包的随包 spirv-cross 命令行（同 launchers/linux/launcher/Runtime/s2arm_env.sh：预编件里有就放 PATH 最前）：
+    # 出 iPhone 包的随包 spirv-cross 命令行（同 launchers/linux/s2arm_env.sh：预编件里有就放 PATH 最前）：
     #   translator/dmsh_chain.py 按 PATH 上的 spirv-cross 核链号，这里重建 PATH 时漏了它，Linux 编着色器库报「spirv-cross: actual missing」
     spvc = Path(engine) / "Binaries/Prepare/spvc/cli/bin"
     if spvc.is_dir():

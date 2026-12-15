@@ -206,7 +206,16 @@ static int pool_find_fast(pool_tls *const t, uint64_t addr, uint64_t len, const 
     t->fast_hits++;
     return 1;
 }
-void nvn_be_pool_add(const void *mem, uint64_t size) {
+#if defined(__ANDROID__) || defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
+int nvn_vk_buf_pre_enabled(void) __attribute__((weak));
+void nvn_vk_buf_pre_pool_add(const void *, uint64_t, uint32_t) __attribute__((weak));
+void nvn_vk_buf_pre_pool_invalidate(const void *, uint64_t) __attribute__((weak));
+void nvn_vk_buf_pre_pool_del(const void *) __attribute__((weak));
+#endif
+
+static void pool_add(const void *mem, uint64_t size, uint32_t flags, int typed) {
+    (void)flags;
+    (void)typed;
     if (!mem || !size) return;
     pthread_mutex_lock(&g_mu);
     if (pool_reserve_locked()) {
@@ -217,11 +226,33 @@ void nvn_be_pool_add(const void *mem, uint64_t size) {
         g_pool[at] = (__typeof__(g_pool[0])){mem, size};
         g_npool++;
         pool_maxend_recompute();
+#if defined(__ANDROID__) || defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
+        if (nvn_vk_buf_pre_enabled && nvn_vk_buf_pre_enabled()) {
+            nvn_vk_buf_pre_pool_invalidate(mem, size);
+            if (typed && size > 4 * 1024 * 1024) {
+                int overlap = 0;
+                for (int i = 0; i < g_npool; ++i) {
+                    if (i == at) continue;
+                    const uint64_t other = (uintptr_t)g_pool[i].mem;
+                    if (other >= b ? other - b < size : b - other < g_pool[i].size) {
+                        overlap = 1;
+                        break;
+                    }
+                }
+                if (!overlap) nvn_vk_buf_pre_pool_add(mem, size, flags);
+            }
+        }
+#endif
         __atomic_add_fetch(&g_pool_epoch, 1, __ATOMIC_RELEASE);
     }
     else { pthread_mutex_unlock(&g_mu); nvn_unimpl("limit", "pool_table_alloc_failed", mem); return; }
     pthread_mutex_unlock(&g_mu);
 }
+void nvn_be_pool_add(const void *mem, uint64_t size) { pool_add(mem, size, 0, 0); }
+#if defined(__ANDROID__) || defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
+void nvn_be_pool_add_typed(const void *mem, uint64_t size, uint32_t flags) { pool_add(mem, size, flags, 1); }
+#endif
+
 // 池上伸出池尾的缓冲对象（D-6VG6，同 nvn_mtl.m nvn_be_pool_cover）：把这个池在本后端的登记扩到 [mem, mem + need)，越过池尾的访问落在池存储之后同一处内存（真机语义）。
 //   本表注销只删第一个同起点的条目，所以原地加长那一条，不另登记。池尾之后那段须整段映射着（mincore 每页都认），否则不扩、记一笔（读写会 SIGSEGV）
 void nvn_be_pool_cover(const void *mem, uint64_t size, uint64_t need) {
@@ -230,7 +261,14 @@ void nvn_be_pool_cover(const void *mem, uint64_t size, uint64_t need) {
     for (uintptr_t p = a; p < e; p += pg) { unsigned char v[1]; if (mincore((void *)p, pg, (void *)v)) { nvn_unimpl("limit", "pool_cover_tail_unmapped", mem); return; } }
     pthread_mutex_lock(&g_mu);
     for (int i = 0; i < g_npool; i++) if (g_pool[i].mem == mem) {
-        if (g_pool[i].size < need) { g_pool[i].size = need; pool_maxend_recompute(); __atomic_add_fetch(&g_pool_epoch, 1, __ATOMIC_RELEASE); }
+        if (g_pool[i].size < need) {
+            g_pool[i].size = need;
+            pool_maxend_recompute();
+            __atomic_add_fetch(&g_pool_epoch, 1, __ATOMIC_RELEASE);
+#if defined(__ANDROID__) || defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
+            if (nvn_vk_buf_pre_pool_invalidate) nvn_vk_buf_pre_pool_invalidate(mem, need);
+#endif
+        }
         break; }
     pthread_mutex_unlock(&g_mu);
 }
@@ -239,6 +277,9 @@ void nvn_be_pool_del(const void *mem) {
     for (int i = 0; i < g_npool; i++) if (g_pool[i].mem == mem) {
         memmove(&g_pool[i], &g_pool[i + 1], (size_t)(g_npool - i - 1) * sizeof g_pool[0]);
         g_npool--;
+#if defined(__ANDROID__) || defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
+        if (nvn_vk_buf_pre_pool_del) nvn_vk_buf_pre_pool_del(mem);
+#endif
         pool_maxend_recompute();
         __atomic_add_fetch(&g_pool_epoch, 1, __ATOMIC_RELEASE);
         break; }
@@ -288,6 +329,8 @@ uint64_t rp_pool_fast_hits(void) { return pool_tls_cur()->fast_hits; }
 void nvn_be_pool_addressed(const void *mem, uint64_t size) { (void)mem; (void)size; }   // 原始全局内存表：翻译器的裸地址访问接上时用
 
 // ---------- 贴图：初始化只登记序号，建图在首次使用（nvn_mtl.m:2597 / :4113）----------
+// 弱链接[replay]：rp_tex_pre_reg
+void rp_tex_pre_reg(const tex_t *t) __attribute__((weak));
 static nvn_hmap g_tex_live; static int g_tex_live_inited;
 static _Atomic uint64_t g_tex_init_n, g_tex_rel_n;
 void nvn_be_tex_init(const tex_t *t) {
@@ -297,6 +340,7 @@ void nvn_be_tex_init(const tex_t *t) {
     if (!g_tex_live_inited) { nvn_hm_init(&g_tex_live, 8); g_tex_live_inited = 1; }
     nvn_hm_put(&g_tex_live, &t->serial, (void *)1);
     pthread_mutex_unlock(&g_mu);
+    if (rp_tex_pre_reg) rp_tex_pre_reg(t);
 }
 void nvn_be_tex_release(tex_t *t) {
     if (!t || !t->serial) return;
@@ -305,6 +349,21 @@ void nvn_be_tex_release(tex_t *t) {
     if (g_tex_live_inited) nvn_hm_del(&g_tex_live, &t->serial);
     pthread_mutex_unlock(&g_mu);
     rp_res_tex_gone(t->serial);
+}
+int rp_tex_is_live(uint64_t serial) {
+    if (!serial) return 0;
+    pthread_mutex_lock(&g_mu);
+    const int live = g_tex_live_inited && nvn_hm_get(&g_tex_live, &serial) != NULL;
+    pthread_mutex_unlock(&g_mu);
+    return live;
+}
+int rp_tex_pre_live_and_pool(uint64_t serial, uint64_t addr, uint64_t len) {
+    if (!serial || !len) return 0;
+    pthread_mutex_lock(&g_mu);
+    const int ok = g_tex_live_inited && nvn_hm_get(&g_tex_live, &serial) != NULL &&
+                   pool_find_locked(addr, len, NULL, NULL);
+    pthread_mutex_unlock(&g_mu);
+    return ok;
 }
 int rp_tex_live_n(void) { pthread_mutex_lock(&g_mu); int n = g_tex_live_inited ? (int)g_tex_live.n : 0; pthread_mutex_unlock(&g_mu); return n; }
 void nvn_be_tex_counters(uint64_t *init, uint64_t *rel) { if (init) *init = atomic_load(&g_tex_init_n); if (rel) *rel = atomic_load(&g_tex_rel_n); }

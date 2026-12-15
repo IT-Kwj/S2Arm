@@ -10,8 +10,9 @@
 #include <string.h>
 
 static nvn_gpu_err err;
-static int dq;
-static unsigned checks, failures;
+static int dq, diag;
+static unsigned checks, failures, diag_logs;
+static char diag_last[256];
 static uint64_t next_signal;
 static _Atomic unsigned depth_modules;
 static _Atomic(VkShaderModule) latest_depth_module;
@@ -57,8 +58,18 @@ const char *const *nvn_plat_vk_instance_exts(uint32_t *n) { *n = 0; return NULL;
 VkResult nvn_plat_vk_surface_create(VkInstance i, void *w, VkSurfaceKHR *s) { *s = VK_NULL_HANDLE; return VK_ERROR_EXTENSION_NOT_PRESENT; }
 int nvn_plat_window_size(void *w, uint32_t *x, uint32_t *y) { return 0; }
 void nvn_plat_safepoint(void) {}
-int nvn_plat_flag(const char *name, int fallback) { return !strcmp(name, "nvk_dq") ? dq : fallback; }
-void nvn_plat_log(int level, const char *topic, const char *line) { fprintf(stderr, "[%s] %s\n", topic, line); }
+int nvn_plat_flag(const char *name, int fallback) {
+    if (!strcmp(name, "nvk_dq")) return dq;
+    if (!strcmp(name, "nvk_depth_replaced_diag")) return diag;
+    return fallback;
+}
+void nvn_plat_log(int level, const char *topic, const char *line) {
+    if (!strcmp(topic, "depth-replaced")) {
+        diag_logs++;
+        snprintf(diag_last, sizeof diag_last, "%s", line);
+    }
+    fprintf(stderr, "[%s] %s\n", topic, line);
+}
 
 static nvn_gpu_shader shader(const char *dir, const char *file, nvn_gpu_stage stage, const nvn_gpu_layout *layout) {
     char path[1024];
@@ -77,25 +88,36 @@ static nvn_gpu_shader shader(const char *dir, const char *file, nvn_gpu_stage st
     return sh;
 }
 
-static nvn_gpu_tex image(int format, int levels, int layers) {
+static nvn_gpu_tex image_wh(int format, unsigned w, unsigned h, int levels, int layers, int samples) {
     nvn_gpu_tex_desc desc = {0};
-    desc.d.width = desc.d.height = 32;
-    desc.d.depth = layers;
-    desc.d.levels = levels;
+    desc.d.width = w;
+    desc.d.height = h;
+    desc.d.depth = samples > 1 ? 1 : layers;
+    desc.d.levels = samples > 1 ? 1 : levels;
+    desc.d.samples = samples > 1 ? samples : 0;
     desc.d.format = format;
-    desc.d.target = layers > 1 ? NVN_TEXTURE_TARGET_2D_ARRAY : NVN_TEXTURE_TARGET_2D;
+    desc.d.target = samples > 1 ? NVN_TEXTURE_TARGET_2D_MULTISAMPLE
+                                : (layers > 1 ? NVN_TEXTURE_TARGET_2D_ARRAY : NVN_TEXTURE_TARGET_2D);
     desc.usage = NVN_GPU_TEX_RENDER | NVN_GPU_TEX_SAMPLED;
     nvn_gpu_tex t = NULL;
     GPU(nvn_gpu_tex_create(&desc, &t, &err));
     return t;
 }
 
-static nvn_gpu_view slice(nvn_gpu_tex t, unsigned mip, unsigned layer) {
+static nvn_gpu_tex image(int format, int levels, int layers) {
+    return image_wh(format, 32, 32, levels, layers, 1);
+}
+
+static nvn_gpu_view slice_target(nvn_gpu_tex t, unsigned mip, unsigned layer, int target) {
     view_t v = {.set_levels = 1, .base_level = mip, .nlevels = 1, .set_layers = 1,
-                .min_layer = layer, .nlayers = 1, .set_target = 1, .target = NVN_TEXTURE_TARGET_2D};
+                .min_layer = layer, .nlayers = 1, .set_target = 1, .target = target};
     nvn_gpu_view view = NULL;
     GPU(nvn_gpu_view_create(t, &v, &view, &err));
     return view;
+}
+
+static nvn_gpu_view slice(nvn_gpu_tex t, unsigned mip, unsigned layer) {
+    return slice_target(t, mip, layer, NVN_TEXTURE_TARGET_2D);
 }
 
 static nvn_gpu_cmd command(void) {
@@ -147,9 +169,29 @@ static void draw(nvn_gpu_cmd c, nvn_gpu_pipe p, unsigned w) {
     nvn_gpu_draw(c, &args);
 }
 
-static int needed(nvn_gpu_cmd c, const nvn_gpu_pipe_desc *p) {
+static int needed_unsup(nvn_gpu_cmd c, const nvn_gpu_pipe_desc *p, unsigned unsupported) {
     return nvn_vk_depth_latez_needed &&
-        nvn_vk_depth_latez_needed(c, p->st[NVN_GPU_SH_FS].sh, &p->ds, &p->poly, 0);
+        nvn_vk_depth_latez_needed(c, p->st[NVN_GPU_SH_FS].sh, &p->ds, &p->poly, unsupported);
+}
+
+static int needed(nvn_gpu_cmd c, const nvn_gpu_pipe_desc *p) {
+    return needed_unsup(c, p, 0);
+}
+
+static void flush_diag(void) {
+    diag_last[0] = 0;
+    (void)nvn_gpu_present(NULL, NULL, NULL, 0, NULL, NULL, &err);
+}
+
+static void check_skip_mask_case(nvn_gpu_view depth, const nvn_gpu_pipe_desc *p, unsigned unsupported,
+                                 const char *needle, const char *msg) {
+    nvn_gpu_cmd c = command();
+    pass(c, depth, NULL, NVN_GPU_LOAD_LOAD, 32);
+    CHECK(needed_unsup(c, p, unsupported) == 0, msg);
+    nvn_gpu_pass_end(c);
+    submit(c);
+    flush_diag();
+    CHECK(strstr(diag_last, needle) != NULL, msg);
 }
 
 static void expect(nvn_gpu_cmd c, nvn_gpu_view depth, unsigned w, const nvn_gpu_pipe_desc *p,
@@ -165,9 +207,96 @@ static void paint(nvn_gpu_cmd c, nvn_gpu_view depth, nvn_gpu_pipe producer) {
     nvn_gpu_pass_end(c);
 }
 
+static void clear_depth_pass(nvn_gpu_cmd c, nvn_gpu_view depth, unsigned w, float val, int has_stencil) {
+    nvn_gpu_pass_desc desc = {.depth = {.view = depth, .load = NVN_GPU_LOAD_CLEAR, .store = NVN_GPU_STORE_STORE},
+        .clear_depth = val, .w = w, .h = w, .layers = 1};
+    if (has_stencil) desc.stencil = (nvn_gpu_att){.view = depth, .load = NVN_GPU_LOAD_CLEAR, .store = NVN_GPU_STORE_STORE};
+    nvn_gpu_pass_begin(c, &desc);
+    nvn_gpu_pass_end(c);
+}
+
+static void test_blit_producer(const char *tag, int fmt, int src_samples, const nvn_gpu_pipe_desc *pd_read,
+                               nvn_gpu_shader equal, nvn_gpu_shader far,
+                               nvn_gpu_tex color16, nvn_gpu_view cv16, nvn_gpu_buf readback) {
+    char msg[128];
+    const int has_stencil = fmt == NVN_FORMAT_DEPTH32F_STENCIL8;
+    nvn_gpu_tex src = image_wh(fmt, 32, 32, 1, 1, src_samples);
+    nvn_gpu_tex dst = image_wh(fmt, 32, 32, 2, 2, 1);
+    nvn_gpu_view sv = slice_target(src, 0, 0, src_samples > 1 ? NVN_TEXTURE_TARGET_2D_MULTISAMPLE : NVN_TEXTURE_TARGET_2D);
+    nvn_gpu_view d00 = slice(dst, 0, 0), d01 = slice(dst, 0, 1), d10 = slice(dst, 1, 0), d11 = slice(dst, 1, 1);
+    const NVNcopyRegion sr = {0, 0, 0, 32, 32, 1}, dr = {0, 0, 0, 16, 16, 1};
+
+    nvn_gpu_cmd c = command();
+    clear_depth_pass(c, sv, 32, 0.5f, has_stencil);
+    submit(c);
+
+    c = command();
+    snprintf(msg, sizeof msg, "%s target starts clean", tag);
+    expect(c, d11, 16, pd_read, 0, msg);
+    nvn_gpu_blit(c, sv, &sr, d11, &dr, 0);
+    snprintf(msg, sizeof msg, "pending %s selects consumer variant", tag);
+    expect(c, d11, 16, pd_read, 1, msg);
+    snprintf(msg, sizeof msg, "pending %s keeps other mip/layer clean", tag);
+    expect(c, d00, 32, pd_read, 0, msg);
+    expect(c, d01, 32, pd_read, 0, msg);
+    expect(c, d10, 16, pd_read, 0, msg);
+    nvn_gpu_cmd_abort(c);
+
+    c = command();
+    snprintf(msg, sizeof msg, "aborted %s is not published", tag);
+    expect(c, d11, 16, pd_read, 0, msg);
+    nvn_gpu_blit(c, sv, &sr, d11, &dr, 0);
+    submit(c);
+
+    c = command();
+    snprintf(msg, sizeof msg, "submitted %s selects consumer variant", tag);
+    expect(c, d11, 16, pd_read, 1, msg);
+    snprintf(msg, sizeof msg, "submitted %s keeps other mip/layer clean", tag);
+    expect(c, d00, 32, pd_read, 0, msg);
+    expect(c, d01, 32, pd_read, 0, msg);
+    expect(c, d10, 16, pd_read, 0, msg);
+    submit(c);
+
+    for (int arm = 0; arm < 2; arm++) {
+        c = command();
+        pass(c, d11, cv16, NVN_GPU_LOAD_LOAD, 16);
+        nvn_gpu_pipe_desc pd = *pd_read;
+        pd.st[NVN_GPU_SH_VS].sh = arm == 0 ? equal : far;
+        const int late = needed(c, &pd);
+        snprintf(msg, sizeof msg, "%s LOAD consumer needs variant", tag);
+        CHECK(late == 1, msg);
+#if S2A_TEST_DEPTH_LATEZ_FIELD
+        pd.late_depth = (uint8_t)late;
+#endif
+        nvn_gpu_pipe selected = pipeline(&pd);
+        draw(c, selected, 16);
+        nvn_gpu_pass_end(c);
+        const NVNcopyRegion roi = {0, 0, 0, 4, 1, 1};
+        nvn_gpu_copy_tex_buf(c, color16, 0, 0, &roi, readback, 0, 16, 16);
+        submit(c);
+        const unsigned char *pixels = nvn_gpu_buf_cpu(readback);
+        int correct = pixels != NULL;
+        for (unsigned i = 0; correct && i < 4; i++)
+            correct = pixels[4*i] == (arm == 1 ? 0 : 255) && pixels[4*i+3] == 255;
+        snprintf(msg, sizeof msg, "%s consumer preserves depth compare", tag);
+        CHECK(correct, msg);
+    }
+
+    c = command();
+    clear_depth_pass(c, d11, 16, 1.0f, has_stencil);
+    snprintf(msg, sizeof msg, "whole clear after %s removes mark", tag);
+    expect(c, d11, 16, pd_read, 0, msg);
+    submit(c);
+
+    nvn_gpu_view_release(d11); nvn_gpu_view_release(d10); nvn_gpu_view_release(d01); nvn_gpu_view_release(d00);
+    nvn_gpu_view_release(sv);
+    nvn_gpu_tex_release(dst); nvn_gpu_tex_release(src);
+}
+
 int main(int argc, char **argv) {
-    if (argc != 3) return 2;
+    if (argc != 3 && argc != 4) return 2;
     dq = atoi(argv[2]);
+    diag = argc == 4 ? atoi(argv[3]) : 0;
     struct s2a_vk_device device;
     char why[256];
     if (s2a_vk_device_create(&device, why, sizeof why)) { fprintf(stderr,"%s\n",why); return 2; }
@@ -295,6 +424,77 @@ int main(int argc, char **argv) {
     CHECK(nvn_gpu_clear_att_image(c, s0, VK_IMAGE_ASPECT_DEPTH_BIT, NULL, 1.0f, 0), "outside depth clear accepted");
     expect(c, s0, 32, &pd_read_ds, 0, "outside depth clear removes mark");
     submit(c);
+
+    // 内部深度辅助写路径（depth_blit / depth_resolve_msaa）均写 gl_FragDepth：
+    // 必须按精确目标子资源（mip/layer）记入 late_depth，且遵守 commit/abort 发布与整清除撤标契约。
+    nvn_gpu_tex color16 = image_wh(NVN_FORMAT_RGBA8, 16, 16, 1, 1, 1);
+    nvn_gpu_view cv16 = slice(color16, 0, 0);
+    test_blit_producer("depth_blit", NVN_FORMAT_DEPTH32F_STENCIL8, 1, &pd_read_ds,
+                       equal, far, color16, cv16, readback);
+    REQUIRE(device.properties.limits.sampledImageDepthSampleCounts & VK_SAMPLE_COUNT_4_BIT);
+    test_blit_producer("depth_resolve_msaa", NVN_FORMAT_DEPTH32F, 4, &pd_read,
+                       equal, far, color16, cv16, readback);
+    nvn_gpu_view_release(cv16); nvn_gpu_tex_release(color16);
+
+    if (!diag) {
+        flush_diag();
+        CHECK(diag_logs == 0, "diag disabled emits no depth-replaced log");
+    } else {
+        flush_diag();
+        // 核验 depth_blit / depth_resolve_msaa 计入 writes_depth，且 skip_state_mask 逐位及组合准确并按帧清零。
+        nvn_gpu_tex bsrc_ds = image_wh(NVN_FORMAT_DEPTH32F_STENCIL8, 32, 32, 1, 1, 1);
+        nvn_gpu_tex bdst_ds = image_wh(NVN_FORMAT_DEPTH32F_STENCIL8, 32, 32, 1, 1, 1);
+        nvn_gpu_tex bsrc_ms = image_wh(NVN_FORMAT_DEPTH32F, 32, 32, 1, 1, 4);
+        nvn_gpu_tex bdst_1x = image_wh(NVN_FORMAT_DEPTH32F, 32, 32, 1, 1, 1);
+        nvn_gpu_view bsv_ds = slice(bsrc_ds, 0, 0), bdv_ds = slice(bdst_ds, 0, 0);
+        nvn_gpu_view bsv_ms = slice_target(bsrc_ms, 0, 0, NVN_TEXTURE_TARGET_2D_MULTISAMPLE), bdv_1x = slice(bdst_1x, 0, 0);
+        const NVNcopyRegion full = {0, 0, 0, 32, 32, 1};
+        c = command();
+        clear_depth_pass(c, bsv_ds, 32, 0.5f, 1);
+        clear_depth_pass(c, bsv_ms, 32, 0.5f, 0);
+        nvn_gpu_blit(c, bsv_ds, &full, bdv_ds, &full, 0);
+        nvn_gpu_blit(c, bsv_ms, &full, bdv_1x, &full, 0);
+        submit(c);
+        flush_diag();
+        CHECK(strstr(diag_last, "writes_depth=2 ") != NULL, "diag counts depth_blit and depth_resolve_msaa writers");
+
+        c = command();
+        paint(c, d0, writer_pipe);
+        submit(c);
+        flush_diag();
+
+        nvn_gpu_pipe_desc st_pd = pd_read; st_pd.ds.st = 1;
+        check_skip_mask_case(d0, &st_pd, 0, "skip_state=1 skip_state_mask=0x20", "diag skip_state_mask stencil bit");
+        nvn_gpu_pipe_desc po_pd = pd_read; po_pd.poly.offset_en = 1u << NVN_POLYGON_MODE_FILL;
+        check_skip_mask_case(d0, &po_pd, 0, "skip_state=1 skip_state_mask=0x40", "diag skip_state_mask poly_offset bit");
+        check_skip_mask_case(d0, &pd_read, NVN_GPU_LATEZ_SKIP_COLD, "skip_state=1 skip_state_mask=0x1", "diag skip_state_mask cold bit");
+        check_skip_mask_case(d0, &pd_read, NVN_GPU_LATEZ_SKIP_RAST_DISCARD, "skip_state=1 skip_state_mask=0x2", "diag skip_state_mask rast_discard bit");
+        check_skip_mask_case(d0, &pd_read, NVN_GPU_LATEZ_SKIP_DEPTH_CLAMP, "skip_state=1 skip_state_mask=0x4", "diag skip_state_mask depth_clamp bit");
+        check_skip_mask_case(d0, &pd_read, NVN_GPU_LATEZ_SKIP_A2C, "skip_state=1 skip_state_mask=0x8", "diag skip_state_mask a2c bit");
+
+        nvn_gpu_pipe_desc pd_write_ms = pd_write; pd_write_ms.samples = 4;
+        nvn_gpu_pipe writer_ms = pipeline(&pd_write_ms);
+        c = command();
+        paint(c, bsv_ms, writer_ms);
+        submit(c);
+        flush_diag();
+        check_skip_mask_case(bsv_ms, &pd_read, 0, "skip_state=1 skip_state_mask=0x10", "diag skip_state_mask samples bit");
+
+        nvn_gpu_pipe_desc combo = pd_read;
+        combo.ds.st = 1;
+        combo.poly.offset_en = 1u << NVN_POLYGON_MODE_FILL;
+        check_skip_mask_case(d0, &combo, NVN_GPU_LATEZ_SKIP_DEPTH_CLAMP,
+                             "skip_state=1 skip_state_mask=0x64", "diag skip_state_mask combines multiple bits");
+
+        const unsigned before_logs = diag_logs;
+        flush_diag();
+        CHECK(diag_logs == before_logs, "diag resets counters after present");
+
+        nvn_gpu_view_release(bdv_1x); nvn_gpu_view_release(bsv_ms);
+        nvn_gpu_view_release(bdv_ds); nvn_gpu_view_release(bsv_ds);
+        nvn_gpu_tex_release(bdst_1x); nvn_gpu_tex_release(bsrc_ms);
+        nvn_gpu_tex_release(bdst_ds); nvn_gpu_tex_release(bsrc_ds);
+    }
 
     nvn_gpu_buf_release(readback, NULL, NULL);
     nvn_gpu_view_release(cv); nvn_gpu_view_release(mip1); nvn_gpu_view_release(d1); nvn_gpu_view_release(d0);

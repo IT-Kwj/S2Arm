@@ -306,6 +306,23 @@ def fail_why(log):
     return l.replace('\r', '')[:160]
 
 
+def keep_failed_logs(ms, w, tid):
+    """出库失败、删临时目录之前：看门狗停之前抓的调用栈写在第一个被盯目录里（Metal 编批是 ms，马上要删；安卓是 w/vk），挪进 w；
+    再把 w/build.log 和各份调用栈拷进产物根旁的 .failed/（诊断包收它，pack/jobs/library.py _keep_stage_logs）。没设 S2A_ROOTS（开发机单独跑）只挪不拷。→ 拷成的路径"""
+    for d in (ms, w + '/vk'):
+        for p in glob.glob(glob.escape(d) + '/nostall_stacks.*.log'):
+            try: shutil.move(p, w + '/' + os.path.basename(p))
+            except OSError as e: say(f'🟡 挂死时的调用栈没留住：{e}')
+    roots = os.environ.get('S2A_ROOTS'); out = []
+    if not roots: return out
+    for p in [w + '/build.log', *sorted(glob.glob(glob.escape(w) + '/nostall_stacks.*.log'))]:
+        if not os.path.isfile(p): continue
+        q = f'{roots}/.failed/{tid}_direct_{os.path.basename(p)}'
+        try: os.makedirs(os.path.dirname(q), exist_ok=True); shutil.copyfile(p, q); out.append(q)
+        except OSError as e: say(f'🟡 出库日志没留住：{e}')
+    return out
+
+
 # ---- 换进位（原 swap_out 里那段 Python；单测直接调 swap）----
 class SwapError(Exception): pass
 
@@ -664,6 +681,7 @@ class Lib:
         done = [False]; self.done = done; btx = []
         # 成功：临时目录换进来的是旧版本，删；失败：只删库，work 留着看日志（下次起跑时清）
         def fin():
+            if not done[0]: keep_failed_logs(MS, W, TID)
             rmtree(MS); rmtree(OS)
             for b in btx: rmtree(b)
             if done[0]: rmtree(W)
@@ -720,9 +738,8 @@ class Lib:
             xrc = self.extract(X, W + '/extract.log')
             # 退 3 = 只有直连用的那几份抽不出（运行时现编的 GLSL 没抓到输出、认不出着色器容器……）：出运行时现编空直连库、照常换进输出目录、退 0
             #   （11-06 Windows 出包机疯狂兔子 / 马力欧高尔夫）。一个 Python 进程做完清目录、出空库、换进位、拷日志
-            # 退 4 = 直连用的工具自己出错（extract.py 头注释）：安卓目标报红（12-10：Linux 出包 shader_split 崩了也走退 3 出空库、只打黄，包里没有直连库）；
-            #   Apple 目标同退 3（11-05 维护者定：直连库编不出照出包、运行时现编兜底）
-            if xrc == 4 and VK: red(f'直连抽取工具出错（{X}）', [self.PY, self.R + '/graphics/tools/direct/extract.py'], xrc, log_text(W + '/extract.log'), W + '/extract.log')
+            # 退 4 = 直连用的工具自己出错（extract.py 头注释）：各目标都同退 3 出空库、运行时现编兜底（11-05 维护者定：直连库编不出照出包；安卓运行时也有现场编译），
+            #   另打一行 🔴 写明工具出错（和合法缺口分得开），但不拦出包。12-10 起安卓目标在这里整单报红，Unreal + Oodle 存档这类款安卓出包全部失败（#2584），撤掉
             if xrc in (3, 4):
                 cmd = [PY, R + '/graphics/tools/direct/runtime_only_lib.py', OS, V, TID, 'auto', W + '/direct_gap.txt', PROF + '/game.tsv', '--gap-from', W + '/extract.log',
                        '--swap-to', OUT, '--logs-from', W, '--logs-to', C]
@@ -730,7 +747,9 @@ class Lib:
                 if o: print(o, flush=True)
                 if rc != 0: red('出运行时现编空直连库失败', cmd, rc, run.err + '\n' + o)
                 g = (lines_of(W + '/direct_gap.txt') or [''])[0].strip()
-                done[0] = True; say(f'🟡 {TID} 离线 0 支、运行时首遇现编（{g[:200]}）'); raise Exit(0)
+                why = '直连抽取工具出错（不是合法缺口，见 extract.log），' if xrc == 4 else ''
+                if xrc == 4: say(f'🔴 {TID} 直连抽取工具出错（{g[:200]}）；照出运行时现编空直连库，不拦出包')   # 红行留着看得见，退出码照旧 0
+                done[0] = True; say(f'🟡 {TID} {why}离线 0 支、运行时首遇现编（{g[:200]}）'); raise Exit(0)
             if xrc != 0: red(f'抽取失败（{X}）', [self.PY, self.R + '/graphics/tools/direct/extract.py'], xrc, log_text(W + '/extract.log'), W + '/extract.log')
         # 翻译编译开工前复核盘（pack/jobs/space_rule.py，#265）：预估不够只打黄、照常开编（space_rule.py 恒退 0，不许堵门）；真写满时写盘报 ENOSPC，那才是物理停（disk_full）
         src = run([PY, R + '/pack/jobs/space_rule.py', 'direct-check', ROOT, C, OUT])
@@ -943,7 +962,7 @@ class Lib:
         nu, nk, miss = self.counts()
         m = json.load(open(W + '/merged/merge.json', encoding='utf-8'))
         put_json(OS + '/direct_lib.json', {'title': TID, 'chain': V, 'union': nu, 'built': nk, 'missing': miss, 'profile_only': st['PROF_ONLY'], 'aoc_dirs': st['AOCS'], 'merge': m,
-                                           'pso_seed': 'gen' if self.PSO_GEN else 'profile', 'jobs': int(self.J),
+                                           'extract_lost': extract_lost(self.W), 'pso_seed': 'gen' if self.PSO_GEN else 'profile', 'jobs': int(self.J),
                                            'wall_s': {'split': st['ts'], 's2a_extract': st['tx'], 'merge': st['tm'], 'build': tb, 'total': secs() - st['T0']}})
         GLMSG, GLX = self.gl_also()
         VKMSG, VKX = self.vk_also()
@@ -1001,6 +1020,13 @@ def nonempty(p):
 
 def put(p, text):
     with open(p, 'w', encoding='utf-8', newline='\n') as f: f.write(text)
+
+
+def extract_lost(w):
+    """这次抽取漏了几处（0 = 抽全了）：两路抽取的降级表处数合计（一路整步作废、读不了的文件、丢了的程序块）；「同键不同内容」不是漏。
+    随包记在 direct_lib.json：作业层按它判这份库抽全没有，没抽全的不进重编缓存（pack/jobs/sgrade_bf.py extract_complete）"""
+    rows = [l.split('\t') for t in ('s2x', 'split') for l in lines_of(f'{w}/{t}/degrade.tsv') or []]
+    return sum(int(r[2]) for r in rows if len(r) > 2 and r[2].isdigit() and r[1] != 'split:same_key')
 
 
 def put_json(p, obj):

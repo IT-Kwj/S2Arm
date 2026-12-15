@@ -1292,6 +1292,10 @@ uint64_t s2a_window_spare(void) { uint64_t t = 0, l = 0; if (!g_ok) return 0; ho
 
 // [lo, hi) 里的空洞用不可访问的保留占住（只占空洞，不盖已有映射：不带 MAP_FIXED 按提示放，落点不对就退还记 *bad）；累计段数 / 字节。
 //   不用 mach_vm.h：iOS SDK 里它不可用（进 App 的代码按 iOS SDK 编），真机上也要占（S2A_VA_IOS26 在 iOS 27 测试设备上复现 iOS 26 的宿主地址预算）
+// S2A_VA_CAP_MB 占死的空洞记账（12-12）：多款容器构造期按占位占窗口后，选了游戏「放掉按导入的款重占」时要先把这些段放掉，
+//   否则重占只剩被占死的地址、最大一块 0 MB 起不了局（iPhone 诊断复现小地址机型用；没设开关时这张表永远空）
+static struct { uint64_t a, n; } g_cap_dead[64]; static int g_cap_dead_n, g_cap_fencing;
+static void cap_dead_release(void) { for (int i = 0; i < g_cap_dead_n; i++) munmap((void *)g_cap_dead[i].a, g_cap_dead[i].n); g_cap_dead_n = 0; }
 static void fence_holes(uint64_t lo, uint64_t hi, uint64_t *tot, int *n, int *bad) {
     vm_address_t a = lo;
     while (a < hi) {
@@ -1301,6 +1305,7 @@ static void fence_holes(uint64_t lo, uint64_t hi, uint64_t *tot, int *n, int *ba
         if (he > a) {
             void *f = mmap((void *)a, he - a, PROT_NONE, MAP_PRIVATE | MAP_ANON, VM_MAKE_TAG(VM_MEMORY_GUARD), 0);
             if (f == (void *)a) { *tot += he - a; (*n)++; } else { if (f != MAP_FAILED) munmap(f, he - a); (*bad)++; }
+            if (f == (void *)a && g_cap_fencing && g_cap_dead_n < 64) { g_cap_dead[g_cap_dead_n].a = a; g_cap_dead[g_cap_dead_n].n = he - a; g_cap_dead_n++; }
         }
         if (!ok || r >= hi) break;
         a = r + sz;
@@ -1421,19 +1426,24 @@ uint64_t s2a_window_widen_lo(uint64_t keep_lo, uint64_t base, uint64_t used_end,
     if (u > lo) lo = u;
     return lo < base ? lo : 0;
 }
+// 窗口换基址的前提（放宽、上移共用）：文件后备没接长、没有定过后备的块、整段还是占位时的不可访问。what = 日志里说的动作
+static int window_untouched(const char *what) {
+    if (g_gextra) { LOG("【红】地址窗口：想%s，但文件后备已往窗口外接长（%llu MB），不动窗口", what, (unsigned long long)(g_gextra >> 20)); return 0; }
+    if (g_gfd >= 0 && !g_gwhole && g_gchunk) for (uint64_t i = 0; i < g_gchunk_n; i++) if (gc_get(i) != GC_UNDEC) {   // 块偏移按窗口基址算，放宽 / 上移都要换基址：有定过的块就不放宽
+        LOG("【红】地址窗口：想%s，但文件后备已有定过后备的块（%#llx），不动窗口", what, (unsigned long long)(g_base + i * GCHUNK)); return 0; }
+    for (vm_address_t a = (vm_address_t)g_base, end = (vm_address_t)(g_base + g_size); a < end; ) {   // 窗口还原封不动（布局前，整段 PROT_NONE）才动：要整段重映射
+        vm_address_t ra = a; vm_size_t sz = 0; vm_region_basic_info_data_64_t bi; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj = MACH_PORT_NULL;
+        if (vm_region_64(mach_task_self(), &ra, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&bi, &cnt, &obj) != KERN_SUCCESS || ra >= end) break;
+        if (bi.protection != VM_PROT_NONE) { LOG("【红】地址窗口：想%s，但窗口里已有放开过的映射（%#llx +%llu MB），不动窗口", what, (unsigned long long)ra, (unsigned long long)(sz >> 20)); return 0; }
+        a = ra + sz;
+    }
+    return 1;
+}
 int s2a_window_span_widen(void) {
     if (!g_ok || !g_span_learned || !g_keep_lo) return 0;   // 没按学到的跨度收窄：不是这条路径的问题
     s2a_window_span_forget();
     uint64_t learned = g_span_learned; g_span_learned = 0;
-    if (g_gextra) { LOG("【红】地址窗口：想当场放宽，但文件后备已往窗口外接长（%llu MB），不放宽", (unsigned long long)(g_gextra >> 20)); return 0; }
-    if (g_gfd >= 0 && !g_gwhole && g_gchunk) for (uint64_t i = 0; i < g_gchunk_n; i++) if (gc_get(i) != GC_UNDEC) {   // 块偏移按窗口基址算，放宽要换基址：有定过的块就不放宽
-        LOG("【红】地址窗口：想当场放宽，但文件后备已有定过后备的块（%#llx），不放宽", (unsigned long long)(g_base + i * GCHUNK)); return 0; }
-    for (vm_address_t a = (vm_address_t)g_base, end = (vm_address_t)(g_base + g_size); a < end; ) {   // 窗口还原封不动（布局前，整段 PROT_NONE）才放宽：要整段重映射
-        vm_address_t ra = a; vm_size_t sz = 0; vm_region_basic_info_data_64_t bi; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj = MACH_PORT_NULL;
-        if (vm_region_64(mach_task_self(), &ra, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&bi, &cnt, &obj) != KERN_SUCCESS || ra >= end) break;
-        if (bi.protection != VM_PROT_NONE) { LOG("【红】地址窗口：想当场放宽，但窗口里已有放开过的映射（%#llx +%llu MB），不放宽", (unsigned long long)ra, (unsigned long long)(sz >> 20)); return 0; }
-        a = ra + sz;
-    }
+    if (!window_untouched("当场放宽")) return 0;
     uint64_t used = g_keep_lo;
     for (vm_address_t a = (vm_address_t)g_keep_lo;; ) {   // [留宿主底, 窗口底) 里已占映射的最高末端
         vm_size_t sz = 0; vm_region_basic_info_data_64_t bi; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj = MACH_PORT_NULL;
@@ -1458,6 +1468,29 @@ int s2a_window_span_widen(void) {
     if (g_gfd >= 0 && !gchunk_alloc(g_gwhole ? GC_FILE : GC_UNDEC)) die("客体内存文件后备：放宽后块状态表分配失败");
     if (g_gfd < 0) { free(g_gchunk); g_gchunk = NULL; free(g_gtouch); g_gtouch = NULL; g_gchunk_n = 0; }
     { void (*gc)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "s2a_gc_limit_reapply"); if (gc) gc(); }   // GC 上限是按放宽前的低区选的（gclimit.c），按现在的重选
+    return 1;
+}
+// 选定游戏后按本款跨度收窗口、而这一款有远端段时：窗口顶不动、底往上移到只剩 size，放出来的下半段还给宿主（svc_mem.c layout_prepare 在布局前调）。
+//   多款容器构造期还没选游戏，窗口按最大的一款占、底压在宿主下限上；选定后原先从窗口末往回收，而窗口末之后是这一款的远端地址、不能给宿主（s2a_window_trim），
+//   收出来的就一直空占着：宿主只有低区 + 9 GB，12-14 D-2DTA 三局、D-KX2A 一局用光后分配对象失败退出，同时有 26 GB / 13 GB 占着没人用。
+//   上移后的摆法同单款包（构造期就知道跨度：窗口顶在空洞末尾、其余都在下方给宿主）。底取 1 GiB 对齐（窗口可能比 size 大不到 1 GiB）。回 1 = 移了
+int s2a_window_slide_top(uint64_t size) {
+    const uint64_t G = 1ull << 30;
+    if (!g_ok || !size || size >= g_size || g_res != g_size) return 0;
+    uint64_t end = g_base + g_size, lo = (end - size) & ~(G - 1);
+    if (lo <= g_base || !window_untouched("上移窗口")) return 0;
+    uint64_t was = g_base, n = end - lo;
+    if (munmap((void *)was, lo - was)) { LOG("【红】地址窗口：上移时放不掉 %#llx +%llu MB（errno=%d），不动窗口", (unsigned long long)was, (unsigned long long)((lo - was) >> 20), errno); return 0; }
+    if (g_gfd >= 0 && g_gwhole) {   // 文件后备整段进文件：偏移按窗口基址算，从 0 重映射（窗口还没有内容）
+        void *q = mmap((void *)lo, n, PROT_NONE, MAP_FIXED | MAP_SHARED, g_gfd, 0);
+        if (q != (void *)lo) { int er = errno; if (mmap((void *)lo, n, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0) != (void *)lo) die("地址窗口：上移后占不回 %#llx +%llu MB", (unsigned long long)lo, (unsigned long long)(n >> 20));
+            close(g_gfd); g_gfd = -1; LOG("【红】客体内存文件后备：窗口上移后重映射成文件失败（errno=%d），照旧用匿名内存", er); } }
+    LOG("地址窗口：%#llx +%llu MB 上移到 %#llx +%llu MB，下方 %llu MB 还给宿主（这一款有远端段，窗口末之后不能给宿主）",
+        (unsigned long long)was, (unsigned long long)(g_size >> 20), (unsigned long long)lo, (unsigned long long)(n >> 20), (unsigned long long)((lo - was) >> 20));
+    g_base = lo; g_size = g_res = n;
+    if (g_gfd >= 0 && !gchunk_alloc(g_gwhole ? GC_FILE : GC_UNDEC)) die("客体内存文件后备：上移后块状态表分配失败");
+    if (g_gfd < 0) { free(g_gchunk); g_gchunk = NULL; free(g_gtouch); g_gtouch = NULL; g_gchunk_n = 0; }
+    { void (*gc)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "s2a_gc_limit_reapply"); if (gc) gc(); }   // GC 上限按上移前的低区选的，按现在的重选
     return 1;
 }
 // Mac：别名区伸出窗口的那段直接并进窗口（svc_mem.c layout_prepare 在开远端前调）。窗口顶在 2^39，其上在 Mac 上是空的（内核保护区在窗口下方），
@@ -1754,7 +1787,8 @@ static void vawin_reserve(void) {
     //   窗口照下面「放不下」的取法占，之后到 2^39 的空洞占死：别名区伸出段落进 Mac 的 GPU 保留区（不可访问），同设备上伸出段越过地址上限
     const char *ce = getenv("S2A_VA_CAP_MB"); uint64_t cap = ce && atoll(ce) > 0 ? (uint64_t)atoll(ce) << 20 : 0, fat, lat, want;
     pick_hole(hi, g_need, &at, &sz, &g_fit, &fat, cap, &lat);
-    if (cap) { if (lat) { fat = lat; g_fit = cap; } else g_fit = 0; sz = 0; }
+    // 没有整块放得下 cap 的空洞（多款容器重占时命令记录区已占着最大空洞底部）：开关只往小压，退回最大一块（fat / g_fit 原样），不压成 0
+    if (cap) { if (lat) { fat = lat; g_fit = cap; } sz = 0; }
     // 36 位款 2^36 以下放不下（#1419：macOS 27 / iOS 27 的 [6, 64) GB 是系统只读区与保护区，只剩 [4, 6) GB 零散 1.8 GB）：改在 2^36 以上找一块按 2^36 对齐的 64 GiB，
     //   窗口整段落在这一块里（as_type.h s2a_as_type_end）。游戏地址仍等于宿主地址；老 SDK 打包 IPC 描述符丢掉的 36 位以上由服务层按块补回（svc_mem.c s2a_ipc_addr39）。
     //   先找放得下整个标准布局的、地址最低的一块；都放不下就记各块里最大的一段，走下面「按需」那条
@@ -1854,7 +1888,7 @@ static void vawin_reserve(void) {
     guest_file_attach();
     LOG("窗口已占 %#llx +%llu MB（本款要 %llu MB + 尾部统一分配 %llu MB；所在空洞 %llu MB、%s 以下最大一块 %llu MB、地址上限 %#llx）", (unsigned long long)at, (unsigned long long)(want >> 20),
         (unsigned long long)(g_need >> 20), (unsigned long long)((want > g_need ? want - g_need : 0) >> 20), (unsigned long long)(sz >> 20), hb, (unsigned long long)(g_fit >> 20), (unsigned long long)top);
-    if (cap) { uint64_t ft = 0; int fn = 0, fb = 0; fence_holes(at + want, 1ull << 39, &ft, &fn, &fb);   // 宿主保留段（窗口下方）由 iphone_va_fence 按低区规则处理
+    if (cap) { uint64_t ft = 0; int fn = 0, fb = 0; g_cap_fencing = 1; fence_holes(at + want, 1ull << 39, &ft, &fn, &fb); g_cap_fencing = 0;   // 宿主保留段（窗口下方）由 iphone_va_fence 按低区规则处理
         LOG("地址窗口压到 %llu MB（S2A_VA_CAP_MB）：窗口之后到 2^39 的空洞 %d 段 %llu GB 已占死%s", (unsigned long long)(want >> 20), fn, (unsigned long long)(ft >> 30), fb ? "【红】有段没占上" : ""); }
     cmd_arena_reserve();   // 要在 iPhone 地址围栏之前：围栏把 2^39 之上的空洞几乎全占死（11-05 旷野之息录 / 放都报「2^39 之上没有 1024 MB 的空洞」）
     snap_guard_take();     // 有快照的款：快照那局的窗口 / 命令记录区落点先占住，GC 与宿主的库进不去（要在 GC 上限重选之前）
@@ -1931,7 +1965,7 @@ static int reserve_late_(void) {
             npdm_astype(), (unsigned long long)(below_now >> 20), (unsigned long long)(below_real >> 20), g_ok ? "占位窗口占到了" : "占位窗口没占成");
         if (g_ok) munmap((void *)g_base, g_res);
         g_ok = 0; g_base = g_size = g_res = 0; g_need = 0;
-        snap_guard_drop(); vawin_reserve();
+        cap_dead_release(); snap_guard_drop(); vawin_reserve();
         return g_ok;
     }
     if (!g_ok && !g_need) {
@@ -1945,7 +1979,7 @@ static int reserve_late_(void) {
             LOG("地址窗口：构造期按 %llu MB 占的窗口 %#llx +%llu MB，启动后导入的款要 %llu MB，起宿主前放掉重占",
                 (unsigned long long)(was >> 20), (unsigned long long)g_base, (unsigned long long)(g_res >> 20), (unsigned long long)(now >> 20));
             munmap((void *)g_base, g_res); g_ok = 0; g_base = g_size = g_res = 0;
-            snap_guard_drop(); vawin_reserve();
+            cap_dead_release(); snap_guard_drop(); vawin_reserve();
         }
     }
     return g_ok;

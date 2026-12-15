@@ -245,7 +245,11 @@ def _defaults(platform=None):   # 本仓库当前提交、壳输入指纹、直�
     pre = "tvos" if tv else ""
     ik = inputs_key()
     st = os.environ.get("S2A_ONPHONE_STAGE")   # 手机出包暂存也是壳的构建输入（stage_key）：并进输入指纹
-    if st: ik = hashlib.sha256(f"{ik}\0onphone\0{stage_key(st)}".encode()).hexdigest()[:16]
+    #   Windows / Linux 组装不出壳、手上没有暂存（暂存是 Mac 编的二进制，源码算不出），但要算出同一个壳号（核预编壳、写 engine.json shellId）：
+    #   发版把 Mac 上算好的暂存指纹经 S2A_ONPHONE_STAGE_KEY 传过去（12-13 0.8.1：Windows 组装按不带暂存算壳号，核壳不过）
+    sk = stage_key(st) if st else os.environ.get("S2A_ONPHONE_STAGE_KEY", "")
+    if sk and not re.fullmatch("[0-9a-f]{16}", sk): raise ShellError(f"S2A_ONPHONE_STAGE_KEY 要 16 位十六进制（pack/shell/manifest.py stage_key），给的是 {sk!r}")
+    if sk and not tv: ik = hashlib.sha256(f"{ik}\0onphone\0{sk}".encode()).hexdigest()[:16]   # 只进 iOS 壳（Apple TV 壳不收暂存，pack/shell_build.sh）
     return commit, ik, dmsh_chain.version(), pre + m.group(1) if m else "", pre + sdk.group(1) if sdk else ""
 
 

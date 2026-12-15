@@ -226,16 +226,27 @@ def links_supported(path):
         return True
     if is_network_path(str(Path(path).absolute())):
         return False
+    return _volume_fs(path) in (None, 'NTFS', 'REFS')
+
+
+def exfat(path):
+    if os.name != 'nt':
+        return False
+    path = os.path.realpath(path)
+    return not is_network_path(path) and _volume_fs(path) == 'EXFAT'
+
+
+def _volume_fs(path):
     getpath = _api('kernel32', 'GetVolumePathNameW', W.BOOL, W.LPCWSTR, W.LPWSTR, W.DWORD)
     root = C.create_unicode_buffer(1024)
     if not getpath(long_path(str(Path(path).absolute())), root, len(root)):
-        return True
+        return None
     fs = C.create_unicode_buffer(64)
     getinfo = _api('kernel32', 'GetVolumeInformationW', W.BOOL, W.LPCWSTR,
                    W.LPWSTR, W.DWORD, C.c_void_p, C.c_void_p, C.c_void_p, W.LPWSTR, W.DWORD)
     if not getinfo(root.value, None, 0, None, None, None, fs, len(fs)):
-        return True
-    return fs.value.upper() in ('NTFS', 'REFS')
+        return None
+    return fs.value.upper()
 
 
 _DRIVE_TYPES = {0: '未知', 1: '根路径无效', 2: '可移动盘', 3: '本地硬盘', 4: '网络盘', 5: '光驱', 6: '内存盘'}
@@ -396,7 +407,47 @@ def seal(path, readonly=True):
                 p.chmod(after)
 
 
-def remove_owned(path):
+SWEEP_WAIT = (0.2, 0.4, 0.6, 0.8)   # 打扫旧东西：删不掉下次再清，不多等
+REMOVE_WAIT = SWEEP_WAIT + ((1.0, 2.0, 3.0, 4.0, 5.0) if os.name == 'nt' else ())   # 删不掉时逐次等几秒再试；Windows 上杀毒 / 索引占着刚写的文件，2 秒常不够（D-DPHP）
+
+
+def _holders(files):
+    """Windows：哪些进程开着这些文件 → ['名（进程号）']；查不了 → []（只是附注，不许盖住原错误）。用系统的重启管理器，同 launchers/windows/installer/dir_holders.ps1"""
+    class Info(C.Structure):
+        _fields_ = [('pid', W.DWORD), ('start', W.FILETIME), ('app', W.WCHAR * 256), ('service', W.WCHAR * 64),
+                    ('kind', C.c_int), ('status', W.ULONG), ('session', W.DWORD), ('restartable', W.BOOL)]
+    if os.name != 'nt' or not files:
+        return []
+    try:
+        rm, h = C.WinDLL('rstrtmgr.dll'), W.DWORD()
+        if rm.RmStartSession(C.byref(h), 0, C.create_unicode_buffer(33)):
+            return []
+        try:
+            if rm.RmRegisterResources(h, len(files), (W.LPCWSTR * len(files))(*map(str, files)), 0, None, 0, None):
+                return []
+            need, n, why = W.UINT(), W.UINT(16), W.DWORD()
+            got = (Info * 16)()
+            if rm.RmGetList(h, C.byref(need), C.byref(n), got, C.byref(why)):
+                return []
+            return [f'{got[i].app}（{got[i].pid}）' for i in range(n.value)]
+        finally:
+            rm.RmEndSession(h)
+    except (OSError, AttributeError, ValueError):
+        return []
+
+
+def _blocked_note(error, path, waits):
+    """删不掉的错误上记下还剩什么、谁占着：只有「目录不是空的」一句时，分不清是有程序在写，还是删掉的文件还被占着没落地"""
+    try:
+        left = [Path(path)] if not Path(path).is_dir() else list(Path(path).iterdir())
+    except OSError:
+        left = []
+    who = _holders([p for p in left if p.is_file()][:20])
+    error.add_note(f'（删不掉 {Path(path).name}：等了 {sum(waits):.0f} 秒；还剩 {"、".join(p.name for p in left[:5]) or "列不出东西（已删的文件还被别的程序开着）"}；'
+                   f'占用者 {"、".join(who) or "没查到"}）')
+
+
+def remove_owned(path, waits=REMOVE_WAIT):
     """Caller passes an exact owned path; unlink reparse objects without walking."""
     path = Path(path)
     try:
@@ -410,24 +461,34 @@ def remove_owned(path):
             _win_acl(path, False)
         else:
             path.chmod(stat.S_IMODE(path.stat().st_mode) | 0o700)
-        for attempt in range(5):   # 删的同时目录里又被写进文件（外置盘访达 .DS_Store / ._ 等，#369）：重列再删
+        for wait in (*waits, None):   # 删的同时目录里又被写进文件（外置盘访达 .DS_Store / ._ 等，#369）：重列再删
             for p in path.iterdir():
-                remove_owned(p)
+                remove_owned(p, waits)
             try:
                 path.rmdir()
                 break
             except OSError as e:
-                if e.errno != errno.ENOTEMPTY or attempt == 4:
+                if e.errno != errno.ENOTEMPTY and getattr(e, 'winerror', None) != 32:
                     raise
-                time.sleep(0.2 * (attempt + 1))
+                if wait is None:
+                    _blocked_note(e, path, waits)
+                    raise
+                time.sleep(wait)
     elif path.exists():
         if os.name == 'nt':
             # 封存（拒写项，seal）不拒删：先直接删。共用数据树的文件是各版本共用的硬链接，解封会连带解掉别的版本（访问控制项挂在文件本身上）
-            try:
-                path.unlink()
-                return
-            except PermissionError:
-                pass
+            #   别的程序开着、不许删（32）：等它放手；先改名挪开不行，里面有文件开着时 Windows 连目录改名也拒（实测 WinError 5）
+            for wait in (*waits, None):
+                try:
+                    path.unlink()
+                    return
+                except PermissionError as e:
+                    if e.winerror != 32:
+                        break
+                    if wait is None:
+                        _blocked_note(e, path, waits)
+                        raise
+                    time.sleep(wait)
             _win_acl(path, False)
         path.chmod(stat.S_IMODE(path.stat().st_mode) | stat.S_IWUSR)
         path.unlink()
@@ -563,7 +624,7 @@ def shared_print(root):
 
 
 class Roots:
-    def __init__(self, path=None, *, shared=None, repo=REPO):
+    def __init__(self, path=None, *, shared=None, repo=REPO, scratch=None):
         run = Path(os.environ.get('S2A_RUN_ROOT', Path.home() / '.s2arm/run')) / 's2arm'
         self.shared_path = Path(os.environ.get('S2A_ROOTS_SHARED', run / 'roots')).resolve()
         self.private_path = Path(os.environ.get('S2A_ROOTS_PRIV', run / 'roots_priv')).resolve()
@@ -577,6 +638,10 @@ class Roots:
         # 实目录模式（游戏库在 exFAT / FAT32 上，v0.3.1 玩家确认后照用）：卷上建不了目录链接——RomFS 留在各版本里、不进 .romfs_store，
         #   每个版本各占一份 RomFS，空间预算按多一份算（space_rule）。现行与别的卷一样是指针文件（pack/orch/current.py），不再改名换目录
         self.plain = not links_supported(self.path)
+        # #3138：只有安卓一键出包向串行 refresh 传本单临时根。仅凭 plain 或卷格式不接管已有版本。
+        self.disposable = (scratch is not None and self.path == Path(scratch) and self.path.name.startswith('.android-roots-')
+                           and os.environ.get('S2A_PACK_PLAT') == 'android' and not self.shared
+                           and self.plain and exfat(self.path) and not os.environ.get('S2A_ROOT_CUR'))
         self._held = set()   # 本对象正持着提交锁的款（锁是按打开的文件算的 flock：同一进程再开一次会等自己）
 
     def _guard(self, game):
@@ -717,7 +782,23 @@ class Roots:
                 self._held.discard(game)
                 filelock.unlock(stream)
 
-    def _clone(self, source, dest, game, *, own_romfs=False, env=None):
+    def handoff(self, source, dest):
+        if not self.disposable or source.parent != self.path or dest.parent != self.path:
+            return False
+        image = source / ROMFS_IMAGE
+        try:
+            if is_link(source) or is_link(dest) or self._pinned(source):
+                return False
+            st = image.lstat()
+            if (not stat.S_ISREG(st.st_mode) or is_link(image) or st.st_nlink != 1
+                    or st.st_dev != dest.stat().st_dev or os.path.lexists(dest / ROMFS_IMAGE)):
+                return False
+            image.rename(dest / ROMFS_IMAGE)   # 同卷改名；不能用跨卷时会复制再删源的 move
+            return True
+        except OSError:
+            return False
+
+    def _clone(self, source, dest, game, *, own_romfs=False, env=None, tx=None):
         self._validate(source, game)
         target = self._romfs(source, game)
         dest.mkdir()
@@ -728,6 +809,8 @@ class Roots:
                     self._copy_tree(target, dest / 'romfs')
                 else:
                     directory_link(target, dest / 'romfs', relative=f'../.romfs_store/{game}/{target.name}')
+            elif p.name == ROMFS_IMAGE and tx and not own_romfs and tx.borrow(p, dest):
+                pass
             elif p.is_dir():
                 self._copy_tree(p, dest / p.name, hardlink=p.name in SHARED_TREES)
             else:
@@ -791,9 +874,10 @@ class Roots:
         if os.path.lexists(dest) or os.path.lexists(self.path / f'{game}@{tag}'):
             raise Conflict('版本名已存在，不覆写其它事务')
         current = None if _no_boot else self.cur(game)
+        tx = Transaction(self, game, tag, dest, env=env)
         try:
             if current:
-                self._clone(current, dest, game, own_romfs=own_romfs, env=env)
+                self._clone(current, dest, game, own_romfs=own_romfs, env=env, tx=tx)
             else:
                 dest.mkdir()
             text(dest / '.root_base', (current.name if current else '无') + '\n')
@@ -801,11 +885,10 @@ class Roots:
             text(dest / '.root_pid', f'{os.getpid()} {process_start(os.getpid())}\n')
             stages = sorted(current.glob('.stage_*')) if current else ()
             text(dest / '.root_base_stages', ''.join(f'{p.name}\t{read(p)}\n' for p in stages if p.is_file()))
-            tx = Transaction(self, game, tag, dest, env=env)
             tx.shared = shared_print(dest)
             return tx
         except BaseException as e:
-            cleanup_after(e, remove_owned, dest)
+            cleanup_after(e, tx.abort)
             raise
 
     def _intern(self, version, game):
@@ -921,7 +1004,7 @@ def _prune_one(p):
     删不掉（诊断#8735d6 D-GGG5：Windows 杀毒 / 索引开着句柄，删除挂起，remove_owned 重试 2 秒后仍 WinError 145「目录不是空的」）
     只说一句黄、接着删下一份，不把已成功的提交报成出包失败；残留下次 prune 再删（同 stages.Dependencies.close，D-CFH5）"""
     try:
-        remove_owned(p)
+        remove_owned(p, SWEEP_WAIT)
     except OSError as e:
         print(f'【黄】旧版本没删干净（下次出包再清）{p}：{e}', file=sys.stderr)
 
@@ -930,13 +1013,32 @@ class Transaction:
     def __init__(self, roots, game, tag, path, *, env=None):
         self.roots, self.game, self.tag, self.path = roots, game, tag, path
         self.closed = False
+        self.borrowed = None
         self.env = env
         self.shared = {}   # begin 记的 SHARED_TREES 指纹（shared_print）；提交时核
 
+    def borrow(self, image, dest):
+        """现行版本的镜像改名挪进本事务（Roots.handoff）→ 挪了没有。先记原位再挪：两步之间被打断，abort 也知道要放回去"""
+        self.borrowed = image
+        if self.roots.handoff(image.parent, dest):
+            return True
+        self.borrowed = None
+        return False
+
     def abort(self):
-        if not self.closed:
-            remove_owned(self.path)
-            self.closed = True
+        if self.closed:
+            return
+        image = self.path / ROMFS_IMAGE
+        if self.borrowed and image.is_file() and not os.path.lexists(self.borrowed):
+            try:
+                rename_dir(image, self.borrowed)   # 带 Windows 占用退避的改名，单个文件同样适用
+            except OSError as e:
+                # 放不回去：镜像只有这一份，连同本事务目录留着不删；不往外抛，各阶段 except 里 abort 之后才 raise 起因，抛了就把起因盖住
+                print(f'【黄】阶段中止时 RomFS 镜像没能放回 {self.borrowed.parent.name}（{e}），留在 {self.path.name}', file=sys.stderr)
+                self.closed = True
+                return
+        remove_owned(self.path)
+        self.closed = True
 
     def _replay(self, current, patterns):
         r = self.path.with_name(self.path.name + '.rb')

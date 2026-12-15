@@ -503,7 +503,7 @@ static int easu_compose(struct nvn_gpu_cmd_s *c, VkImage dstImg, VkExtent2D dstE
         g_easu_q.slot++;
     }
     // 抽象绑定/动态状态仍属于调用方；物理命令缓冲被辅助绘制改过，下一笔须全部重发。
-    es_reset(c); memset(c->dsh_ok, 0, sizeof c->dsh_ok); c->desc_point = 0;
+    es_reset(c); memset(c->dsh_ok, 0, sizeof c->dsh_ok); cmd_desc_invalidate(c, 3); c->desc_point = 0;
     __atomic_add_fetch(&g_easu_hits, 1, __ATOMIC_RELAXED);
     return 1;
 }
@@ -602,7 +602,7 @@ static void tensor_kernel(struct nvn_gpu_cmd_s *c, int k, struct nvn_gpu_view_s 
     vkCmdDispatch(c->cb, (gw + 7) / 8, (gh + 7) / 8, 1);
     full_barrier(c);
     cmd_ref(c, sv, REF_VIEW); cmd_ref(c, dv, REF_VIEW);
-    es_reset(c); memset(c->dsh_ok, 0, sizeof c->dsh_ok); c->desc_point = 0;   // 绑定 / 推常量被这一核改过：下一笔绘制 / 派发全部重发
+    es_reset(c); memset(c->dsh_ok, 0, sizeof c->dsh_ok); cmd_desc_invalidate(c, 3); c->desc_point = 0;   // 绑定 / 推常量被这一核改过：下一笔绘制 / 派发全部重发
     __atomic_add_fetch(&g_tensor_runs[k], 1, __ATOMIC_RELAXED);
 }
 

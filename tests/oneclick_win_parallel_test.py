@@ -47,6 +47,16 @@ chk('S2A_MEM_TOTAL_GB 手动指定', 16, ow.mem_gb())
 os.environ['S2A_MEM_AVAIL_MB'] = '1000000'   # direct() 那条按总量算（门禁在 Windows 上跑时不读真可用内存）
 chk('S2A_MEM_AVAIL_MB 手动指定', 1000000, ow.mem_avail_mb())
 
+# Linux 读 /proc/meminfo 的 MemAvailable（原先只认 Windows，日志写「此刻可用 读不到」、路数只按总量封顶）：16777216 kB → 16384 MB；Mac 照旧 None
+import builtins, io
+keep_env, keep_plat, keep_open = os.environ.pop('S2A_MEM_AVAIL_MB'), sys.platform, builtins.open
+builtins.open = lambda f, *a, **k: io.StringIO('MemTotal: 33554432 kB\nMemFree: 1 kB\nMemAvailable: 16777216 kB\n') if f == '/proc/meminfo' else keep_open(f, *a, **k)
+try:
+    sys.platform = 'linux'; chk('Linux 可用内存取 MemAvailable', 16384, ow.mem_avail_mb())
+    sys.platform = 'darwin'; chk('Mac 不在这里读', None, ow.mem_avail_mb())
+finally:
+    sys.platform, builtins.open = keep_plat, keep_open; os.environ['S2A_MEM_AVAIL_MB'] = keep_env
+
 seen = {}
 real_sh = ow.Run.sh
 def fake_sh(self, args, log, env=None, ok=(0,), cwd=None):

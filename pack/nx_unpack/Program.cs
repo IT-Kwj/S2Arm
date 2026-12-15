@@ -118,7 +118,7 @@ static partial class P {
     // 任何没被专门接住的异常翻译成「能照做的红字 + 分类码」。分类码是给普查 / 日志聚合看的，不参与成功判定。
     //   异常链里每一个（含并行读包 AggregateException 的全部 inner）各分一次类，按 Prio 取最具体的那个（#772 F-nxunpack-leaf-first：
     //   原先只顺着第一条 inner 走到底，缺密钥 / 容器坏排在第二条时记成 internal，普查和「内部错误」混在一起）
-    static readonly string[] Prio = { "disk_full", "access_denied", "ticket_missing", "keys_missing", "keys_wrong", "hash_mismatch", "container_invalid", "out_of_range", "source_missing", "io", "oom", "hresult", "source", "usage", "internal" };
+    static readonly string[] Prio = { "disk_full", "access_denied", "ticket_missing", "keys_missing", "keys_wrong", "header_unreadable", "hash_mismatch", "container_invalid", "out_of_range", "source_missing", "source_in_use", "io", "oom", "hresult", "source", "usage", "internal" };
     static (string Code, string Message) Explain(Exception e) {
         (string Code, string Message) best = ExplainOne(e); int bi = Array.IndexOf(Prio, best.Code);
         foreach (Exception x in Chain(e)) { var r = ExplainOne(x); int i = Array.IndexOf(Prio, r.Code); if (i < bi) { best = r; bi = i; } }
@@ -128,6 +128,9 @@ static partial class P {
     //   原先落进 io「读源文件失败、文件被截断」，玩家去换源文件；被拒的其实多是我们自己的解包工作目录（受控文件夹访问 / 杀毒软件拦写入）
     static bool AccessDenied(Exception x) => x is UnauthorizedAccessException ||
         x is IOException && (x.HResult == unchecked((int)0x80070005) || x.HResult == 13 || (x.Message ?? "").StartsWith("Access to the path", StringComparison.Ordinal));
+    // Windows：ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION；Unix 上 .NET 用 flock 模拟，拿不到锁是 EWOULDBLOCK（macOS 35、Linux 11）
+    static bool SharingDenied(IOException e) => OperatingSystem.IsWindows()
+        ? e.HResult is unchecked((int)0x80070020) or unchecked((int)0x80070021) : e.HResult == (OperatingSystem.IsMacOS() ? 35 : 11);
     internal static string OutDir;   // 本次输出目录（Run 里赋值）：被拒路径在它下面 = 我们自己的工作目录
     static bool InOutDir(Exception x) {   // 异常原文点名的路径在本次输出目录下
         var m = System.Text.RegularExpressions.Regex.Match(x.Message ?? "", "'([^']+)'");
@@ -165,6 +168,12 @@ static partial class P {
                 return ("hash_mismatch", $"源文件数据哈希校验不过（{first}）：文件被改过（如合进改版资源的整合版）或损坏，换一份原版完整的文件");
             case HorizonResultException h:
                 return ("hresult", $"读内容失败（{first}）：分区表 / 内容头对不上（文件被截断或被改过），或这类内容本工具还不支持");
+            // NCA 头解不开（LibHac：「The file is not an NCA file or the header key is incorrect」，#3191）：原先并进 container_invalid 只叫玩家换文件，实际是 prod.keys 不对。
+            //   头都用同一把 header_key：同一份文件里别的内容头能解开 → 密钥是对的、是这份坏了；一个都解不开 → 两种都可能，多半是密钥
+            case InvalidDataException d when d.Message.Contains("Unable to decrypt NCA header") && HeaderOpens() is string id:
+                return ("content_damaged", $"有内容的文件头解不开，但同一份文件里别的内容（{id[..Math.Min(8, id.Length)]}）能正常解开：密钥是对的，是文件本身损坏或不完整。请换一份原版完整的文件（XCI / NSP）再导入（{first}）");
+            case InvalidDataException d when d.Message.Contains("Unable to decrypt NCA header"):
+                return ("header_unreadable", $"文件头解不开：多半是 prod.keys 不对或不完整，也可能是文件坏了。请先重新导出完整的 prod.keys 再导入；还不行就换一份原版完整的文件（{first}）");
             case InvalidDataException d:
                 return ("container_invalid", $"容器格式不对（{first}）：不是 xci / nsp，或包里的 .ncz 头损坏，换一份原始包");
             case ArgumentOutOfRangeException or IndexOutOfRangeException:
@@ -177,6 +186,9 @@ static partial class P {
             //   不在的是我们自己的解包工作目录时不算原件的事，照 io 报
             case FileNotFoundException or DirectoryNotFoundException when !InOutDir(x):
                 return ("source_missing", $"找不到源文件（{first}）：原件被挪走或删掉了，或它所在的磁盘没连上（外置盘掉线？）。接上那块盘、确认文件还在原位置，或把原件重新放进来再试");
+            // 别的程序独占着原件（诊断#f5eae9：原先落进 io「文件被截断、换一份完整的」，玩家去重下文件）
+            case IOException io when SharingDenied(io) && !InOutDir(x):
+                return ("source_in_use", $"打不开源文件（{first}）：另一个程序正占着它，文件本身没有坏、不用换。关掉正在用这个文件的程序（下载、网盘、压缩软件等）再试；找不到是哪个就重启电脑");
             case IOException io:   // 含 EndOfStreamException（NCZ 临时文件 / zstd 流提前结束）
                 return ("io", $"读源文件失败（{first}）：文件被截断或读不动（外置盘掉线？），换一份完整的");
             case OutOfMemoryException:
@@ -246,6 +258,12 @@ static partial class P {
             } catch (Exception) { }
         }
         return seen.Count == 0 ? "" : "标题密钥：" + string.Join("；", seen.Select(kv => $"rights id {kv.Key} {kv.Value}")) + "。";
+    }
+    // 这次给的文件里头能解开的第一份内容（header_key 对的证据）；一份都没有 → null
+    static string HeaderOpens() {
+        if (Ks == null) return null;
+        foreach (var (id, open) in Where.ToList()) try { _ = new Nca(Ks, open()).Header.ContentType; return id; } catch (Exception) { }
+        return null;
     }
     internal static string SiblingDecrypts() {
         if (Ks == null) return null;
@@ -379,6 +397,9 @@ static partial class P {
         // 单测注入（tests/nx_unpack_fail_test.sh，#792）：Windows 目录改名被拦的原样异常（IOException + E_ACCESSDENIED），被拒路径在输出目录里 / 外
         if (Environment.GetEnvironmentVariable("S2A_NXUNPACK_TEST_THROW") is "denied-out" or "denied-src")
             throw new IOException($"Access to the path '{(Environment.GetEnvironmentVariable("S2A_NXUNPACK_TEST_THROW") == "denied-out" ? Path.Combine(D, "build", "extract", ".romfs-extract-40b3") : Path.Combine(Path.GetTempPath(), "src.xci"))}' is denied.", unchecked((int)0x80070005));
+        // 单测注入（诊断#f5eae9）：原件被别的程序独占时 .NET 的原样异常
+        if (Environment.GetEnvironmentVariable("S2A_NXUNPACK_TEST_THROW") == "in-use")
+            using (var own = new FileStream(a[^1], FileMode.Open, FileAccess.Read, FileShare.None)) new FileStream(a[^1], FileMode.Open, FileAccess.Read, FileShare.Read).Dispose();
         var srcs = new List<string>(); ulong? selectedTitle = null; string titleKeys = null; int programIndex = 0;
         // 只解本体、不叠更新（诊断用：同一份整合包复现旧版本的问题）：--base-only 或环境 S2A_UNPACK_BASE_ONLY=1（出包流水线经环境带下来）。缺省照旧叠最新更新
         bool baseOnly = Environment.GetEnvironmentVariable("S2A_UNPACK_BASE_ONLY") == "1";
@@ -702,7 +723,7 @@ static partial class P {
     static void Index(string src, bool inspect = false) {
         // 长度取打开后的流（跟随符号链接）：FileInfo(src).Length 在 Unix 上是链接自身的长度（10-26 Downloads 里指向移动硬盘的链接全当成非卡带镜像）
         string fn = Path.GetFileName(src); bool xci = false; long len;
-        using (var fh = File.OpenRead(src)) {
+        using (var fh = SourceSlice.OpenStream(src)) {
             len = fh.Length;
             if (len == 0) throw new SourceError($"{fn} 是 0 字节：源文件是空的（拷贝 / 下载没完成），换一份完整的");
             byte[] m = new byte[4]; if (len >= 0x104) { fh.Position = 0x100; fh.ReadExactly(m); xci = m.AsSpan().SequenceEqual("HEAD"u8); } }

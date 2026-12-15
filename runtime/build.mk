@@ -37,7 +37,9 @@ endif
 VAGUARD := $(BUILD)/libs2a_vaguard.dylib
 $(VAGUARD): macos/vaguard.c
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -dynamiclib -install_name @executable_path/libs2a_vaguard.dylib -o $@ $<
+# 先链到本进程独有的临时名再 mv（12-12）：只编预检几组并行各起一个 make、同时链这个共享库，ld 撞上对方刚建的输出文件报
+#   「open() failed, errno=17 (File exists)」，随机挂一组。mv 同盘原子替换，谁后到谁覆盖，内容相同；带 -g 时的 .dSYM 照 s2arm-host 一样跟着挪
+	$(CC) $(CFLAGS) -dynamiclib -install_name @executable_path/libs2a_vaguard.dylib -o $@.tmp.$$$$ $< && mv -f $@.tmp.$$$$ $@ && { [ ! -d $@.tmp.$$$$.dSYM ] || { rm -rf $@.dSYM && mv $@.tmp.$$$$.dSYM $@.dSYM; }; } || { rm -rf $@.tmp.$$$$ $@.tmp.$$$$.dSYM; exit 1; }
 $(BUILD)/s2arm-host: platform/plat.h platform/plat_asm.h $(VAGUARD)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(NATIVE_INC) -o $@.tmp.$$$$ $(HOST_SRCS) $(HOST_LIBS) -Wl,-weak_library,$(VAGUARD) $(S2A_HOST_WEAK) && mv -f $@.tmp.$$$$ $@ && { [ ! -d $@.tmp.$$$$.dSYM ] || { rm -rf $@.dSYM && mv $@.tmp.$$$$.dSYM $@.dSYM; }; } || { rm -rf $@.tmp.$$$$ $@.tmp.$$$$.dSYM; exit 1; }   # 弱引用：链了就取，没链为空指针
@@ -59,7 +61,7 @@ ifeq ($(S2A_UNAME),Darwin)
 #   （10-24 gate-host 门禁 t_ios_prewarm 红：窗口按真实空洞选址后，没装上护栏的进程里 malloc 预留的 24 GB 让 2^39 以下最大空洞只剩 26–29 GB）
 TEST_VAGUARD := $(BUILD)/tests/libs2a_vaguard.dylib
 $(TEST_VAGUARD): $(VAGUARD)
-	@mkdir -p $(BUILD)/tests && cp -f $(VAGUARD) $@
+	@mkdir -p $(BUILD)/tests && cp -f $(VAGUARD) $@.tmp.$$$$ && mv -f $@.tmp.$$$$ $@
 
 endif
 

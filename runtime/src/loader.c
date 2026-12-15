@@ -429,7 +429,8 @@ static void register_gates_text(module_t *m, struct loader_text *text) {
         char tail; int used = 0;
         if (sscanf(line, "%lx %15s %d %lx %n%c", &ret, kind, &arg, &orig, &used, &tail) != 4)
             die("%s: 门表行格式错误", text->what);
-        if (!s2a_in_patch(m, (uint64_t)m->base + ret) || orig >= m->text_end || (ret & 3) || (orig & 3))   // 返回点在任一补丁岛里
+        // 返回点在任一补丁岛里；原址在只读段之前：代码段尾到只读段之间的填充也算代码，社区补丁往这里写新函数，里面的读计时器 / svc 改写器照常走门（rewriter.c 的 w 行尾巴）
+        if (!s2a_in_patch(m, (uint64_t)m->base + ret) || orig >= (m->ro_off > m->text_end ? m->ro_off : m->text_end) || (ret & 3) || (orig & 3))
             die("%s: 门返回点或原址越界", text->what);
 #endif
         if (count == 4) {
@@ -653,7 +654,6 @@ static void relocate(module_t *m) {
                     if (nforeign <= 4) snprintf(foreign + strlen(foreign), sizeof foreign - strlen(foreign), "%s%s", nforeign > 1 ? " " : "", nm);
                 }
             } else {
-                s2a_alias_import_note(m->name, nm);   // 带远端内存的新一代 sdk：别名区不收小（svc_mem.c，#1441 第四条）；游戏代码跑之前、第一次问 GetInfo 3 之前（放在 #if 之前：夹进 else 与下一句之间会让 else 只管它、直连 LookupSymbol 跳板被覆盖）
 #if defined(__aarch64__)
                 if (!strcmp(nm, RO_LOOKUP_SYMBOL) && s2a_gfx_mode() == S2A_GFX_DIRECT) v = ro_lookup_bind(m->name);   // 按名查符号：直连先问图形层（上面的跳板）
                 else
@@ -1393,6 +1393,7 @@ void load_modules_from_source(const struct s2a_loader_source *source, const char
     }
     if (cpatch_rc != ENOENT) source->release(source->context, &cpatch);
     free(fixups);
+    g_nboot = g_nmod;   // 金手指「main」区换算（s2a_main_region_va）按起局模块走；安卓包的程序模块全装、不剔 GPU 驱动，g_boot_cut 保持缺省（#3163：漏了这行，金手指读写全落空）
     finish_modules();
 }
 #endif

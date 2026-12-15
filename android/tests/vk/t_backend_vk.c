@@ -86,6 +86,7 @@ static int g_pool_rec_flag = -1;    // 整池组回收 nvk_pool_rec：-1 = 后�
 static int g_pool_memo_flag = -1;   // 整池数组组备忘 nvk_pool_memo：-1 = 后端缺省（开），>= 0 = 读成这个值（t_pool_table.c 的备忘用例用；后端每 256 次绑定重读，改完调 nvn_gpu_vk_test_pool_memo_refresh 立即作废缓存）
 #ifdef S2A_RP_DEP_MODE_TEST
 static int rp_dep_requested = -1;
+static int rp_dep_overlap_off;   // rp_dep_mode_test 期间把片元级重叠读成关（见那里的说明）
 #endif
 #ifdef S2A_PASS_OVERLAP_TEST
 static int pass_overlap_requested = -1;
@@ -94,6 +95,7 @@ static int pass_overlap_dflt_seen = -1;
 int nvn_plat_flag(const char *name, int dflt) {
 #ifdef S2A_RP_DEP_MODE_TEST
     if (!strcmp(name, "nvk_rp_dep_narrow") && rp_dep_requested >= 0) return rp_dep_requested;
+    if (!strcmp(name, "nvk_pass_overlap") && rp_dep_overlap_off) return 0;
 #endif
 #ifdef S2A_GPU_DESWIZZLE_TEST
     if (!strcmp(name, "nvk_desw_min_kb")) return 0;
@@ -437,6 +439,7 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkEnumerateDeviceExtensionProperties(VkPhy
 static int g_inspect_creation_feedback;
 static unsigned g_creation_feedback_chained[2];
 static unsigned g_creation_feedback_real_valid[2];
+static unsigned g_creation_feedback_no_stage[2];
 static VkPipelineCreationFeedback *find_creation_feedback(const void *next) {
     for (const VkBaseInStructure *p = next; p; p = p->pNext) {
         if (p->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO)
@@ -446,9 +449,15 @@ static VkPipelineCreationFeedback *find_creation_feedback(const void *next) {
 }
 // Keep the real Vulkan result and object. Replace only returned feedback for deterministic
 // accounting assertions; an invalid sample's other flag bits and duration are undefined.
-static void inspect_creation_feedback(unsigned compute, const void *next, VkPipelineCache cache) {
+static void inspect_creation_feedback(unsigned compute, const void *next, uint32_t stages, VkPipelineCache cache) {
     VkPipelineCreationFeedback *feedback = find_creation_feedback(next);
     if (!feedback) return;
+    for (const VkBaseInStructure *p = next; p; p = p->pNext) {
+        if (p->sType != VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO) continue;
+        // 有驱动不看个数、直接往分阶段存储里写：指针不许为空；个数按规范等于这次创建的 stageCount
+        const VkPipelineCreationFeedbackCreateInfo *fi = (const void *)p;
+        g_creation_feedback_no_stage[compute] += !fi->pPipelineStageCreationFeedbacks || fi->pipelineStageCreationFeedbackCount != stages;
+    }
     g_creation_feedback_real_valid[compute] += !!(feedback->flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT);
     const VkPipelineCreationFeedbackFlags valid = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
     const VkPipelineCreationFeedbackFlags hit = cache ? VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT : 0;
@@ -472,7 +481,7 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateGraphicsPipelines(VkDevice device,
     const VkResult r = __real_vkCreateGraphicsPipelines(device, cache, n, ci, a, out);
 #ifdef S2A_PIPE_CREATION_FEEDBACK_TEST
     if (g_inspect_creation_feedback && r == VK_SUCCESS)
-        for (uint32_t i = 0; i < n; i++) inspect_creation_feedback(0, ci[i].pNext, cache);
+        for (uint32_t i = 0; i < n; i++) inspect_creation_feedback(0, ci[i].pNext, ci[i].stageCount, cache);
 #endif
     return r;
 }
@@ -492,7 +501,7 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateComputePipelines(VkDevice device, 
     const VkResult r = __real_vkCreateComputePipelines(device, cache, n, ci, a, out);
 #ifdef S2A_PIPE_CREATION_FEEDBACK_TEST
     if (g_inspect_creation_feedback && r == VK_SUCCESS)
-        for (uint32_t i = 0; i < n; i++) inspect_creation_feedback(1, ci[i].pNext, cache);
+        for (uint32_t i = 0; i < n; i++) inspect_creation_feedback(1, ci[i].pNext, 1, cache);
 #endif
     return r;
 }
@@ -532,9 +541,9 @@ static atomic_int g_nchk;   // 判过的检查数：汇总行打出来，绿要�
         atomic_fetch_add_explicit(&g_nchk, 1, memory_order_relaxed); \
         if (!(cond)) {                                       \
             g_fail++;                                        \
-            printf("FAIL %s:%d: ", __FILE__, __LINE__);      \
-            printf(__VA_ARGS__);                             \
-            printf("\n");                                    \
+            char check_msg_[4096];   /* 整行一次写出：分几次写时，后端线程的日志会插进行中间，按整行找 ^FAIL 的负对照就认不出 */ \
+            snprintf(check_msg_, sizeof check_msg_, __VA_ARGS__); \
+            printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, check_msg_); \
         }                                                    \
     } while (0)
 #define OK(r) ((r).code == NVN_GPU_OK)
@@ -1066,7 +1075,10 @@ static void c1581_report_probe_timeout(void) {
 static void c1581_cmdpool(void) {
     c1581_report_probe_timeout();
     nvn_gpu_err e = {0};
-    if (!open_backend()) { CHECK(0, "C1581 open"); return; }
+    g_stg_pretouch_off = 1;
+    const int opened_1 = open_backend();
+    g_stg_pretouch_off = 0;
+    if (!opened_1) { CHECK(0, "C1581 open"); return; }
     pthread_mutex_lock(&g_cmdpool_mu);
     memset(g_cmdpool, 0, sizeof g_cmdpool); g_cmdpool_peak = g_cmdpool_resets = g_cmdpool_overflow = 0; g_cmdpool_track = 1;
     pthread_mutex_unlock(&g_cmdpool_mu);
@@ -1092,7 +1104,10 @@ static void c1581_cmdpool(void) {
     CHECK(overflow == 0, "C1581 跟踪异常期望 0 → %u", overflow);
 
     // 前置缓冲已分配但 begin 失败：真实失败回调与 close 仍须销毁整池。
-    if (!open_backend()) { CHECK(0, "C1581 failure open"); return; }
+    g_stg_pretouch_off = 1;
+    const int opened_2 = open_backend();
+    g_stg_pretouch_off = 0;
+    if (!opened_2) { CHECK(0, "C1581 failure open"); return; }
     pthread_mutex_lock(&g_cmdpool_mu);
     memset(g_cmdpool, 0, sizeof g_cmdpool); g_cmdpool_peak = g_cmdpool_resets = g_cmdpool_overflow = 0; g_cmdpool_track = 1;
     pthread_mutex_unlock(&g_cmdpool_mu);
@@ -1101,8 +1116,11 @@ static void c1581_cmdpool(void) {
     if (t && c) {
         atomic_store(&g_cmdpool_failed_begin, 0); atomic_store(&g_cmdpool_fail_begin, 1);
         nvn_gpu_rc r = nvn_gpu_cmd_commit(c, 1, on_done, NULL, &e);
+        // 异步提交（nvk_dq_async_submit，缺省 1）下录制线程上的 begin 失败在提交返回之后才知道：commit 照常返回，
+        // 失败从围栏报（段标失败、回调收失败）；同步提交仍在 commit 当场报。两条路都必须报出来、注入只命中一次
+        const int via_fence = OK(r) && !OK(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &e));
         atomic_store(&g_cmdpool_fail_begin, 0);
-        CHECK(!OK(r) && atomic_load(&g_cmdpool_failed_begin) == 1, "C1581 前置 begin 注入应失败：rc=%d 命中=%d", r.code, atomic_load(&g_cmdpool_failed_begin));
+        CHECK((!OK(r) || via_fence) && atomic_load(&g_cmdpool_failed_begin) == 1, "C1581 前置 begin 注入应失败：rc=%d 围栏报=%d 命中=%d", r.code, via_fence, atomic_load(&g_cmdpool_failed_begin));
         nvn_gpu_tex_release(t);
     } else { CHECK(0, "C1581 failure create"); if (c) nvn_gpu_cmd_abort(c); if (t) nvn_gpu_tex_release(t); }
     CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "C1581 failure close: %s", e.why);
@@ -7570,10 +7588,15 @@ close:
     free(fs_blob);
     CHECK(OK(nvn_gpu_close(5000000000ull, &error)), "rp dep 关闭会话：%s", error.why);
 }
+// 片元级重叠开（缺省，#3065）时通道模板与实际通道一律 dependencyCount = 0（依赖改在通道外按需发显式屏障，屏障的阶段 / 访问仍取自
+//   pass_deps，随会话开时锁定的 rp_dep_narrow），这里按 dependencyCount == 2 数通道就一条都数不到。本用例验的是「会话中途改窄 / 宽
+//   请求不改变通道依赖，模板与实际通道保持兼容」，只在通道自带依赖的形态（重叠关）上有东西可验，所以两个臂都在重叠关下跑。
 static void rp_dep_mode_test(const char *dir) {
+    rp_dep_overlap_off = 1;
     rp_dep_mode_arm(dir, 1);
     rp_dep_mode_arm(dir, 0);
     rp_dep_requested = -1;
+    rp_dep_overlap_off = 0;
 }
 #endif
 
@@ -8749,10 +8772,10 @@ static void c85_descriptor_reuse(const char *dir) {
         nvn_gpu_clear_rect(c,&cl); nvn_gpu_set_pipe(c,pipe); nvn_gpu_set_dyn(c,&dyn); nvn_gpu_set_vbuf(c,0,vb,0); nvn_gpu_bind(c,NVN_GPU_SH_FS,binds,2);
         unsigned before=desc_demand(); nvn_gpu_draw(c,&da); CHECK(g_memo_on || desc_demand()-before==2,"C85 clear后重建两组");
         nvn_gpu_set_pipe(c,pipe2); nvn_gpu_bind(c,NVN_GPU_SH_FS,binds,2); da.prim=5; before=desc_demand(); nvn_gpu_draw(c,&da);
-        // 换管线（管线自己的 VkPipelineLayout 换了）后两组都要重新取：备忘关着，每组一次取组，共 2；
-        // 备忘开着：pipe 与 pipe2 的描述符布局结构相同、按结构共用同一个 VkDescriptorSetLayout（#1096），备忘的键（布局句柄 + 每条描述符的
-        // binding / 类型 / 资源）相同 → 两组都命中、0 次取组；组仍照常重绑（下面的 48 像素核对）。
-        CHECK(desc_demand()-before==(g_memo_on ? 0u : 2u),"C85 layout换后：备忘%s，期望取组 %u 次，实为 %u 次",g_memo_on?"开":"关",g_memo_on?0u:2u,desc_demand()-before);
+        // 管线布局去重（nvk_playout_dedup，缺省 1）下，pipe 与 pipe2 描述符布局结构相同、共用同一个 VkPipelineLayout，
+        // 切换后直接沿用已绑描述符组、无论备忘开关均 0 次取组；关闭去重（0）时才因 VkPipelineLayout 变化在备忘关着时重取 2 组。
+        const unsigned expect_switch = (g_memo_on || nvn_plat_flag("nvk_playout_dedup", 1)) ? 0u : 2u;
+        CHECK(desc_demand()-before==expect_switch,"C85 layout换后：备忘%s，期望取组 %u 次，实为 %u 次",g_memo_on?"开":"关",expect_switch,desc_demand()-before);
         // 旧 stage 绑定仍保留：无组管线必须忽略它们，回来后重建全部组。
         nvn_gpu_set_pipe(c,no_sets); before=desc_demand(); nvn_gpu_draw(c,&da);
         CHECK(desc_demand()==before,"C85 无组管线不分配");
@@ -9855,6 +9878,7 @@ static void *create_demand_pipelines(void *sdir) {
 
 static void creation_feedback_arm(const char *sdir, struct s2a_vk_device *dev, enum nvk_pipe_feedback_mode mode) {
     const int expected = mode == NVK_PIPE_FEEDBACK_ON;
+    const int expected_cs = expected && dev->properties.vendorID != 0x13B5;   // ARM Mali：计算管线不带反馈（r44p1 在这里访问地址 0）
     g_desc.host_device = dev;
     g_creation_feedback_off = mode == NVK_PIPE_FEEDBACK_OFF;
     if (!open_backend()) {
@@ -9862,6 +9886,7 @@ static void creation_feedback_arm(const char *sdir, struct s2a_vk_device *dev, e
     } else {
         memset(g_creation_feedback_chained, 0, sizeof g_creation_feedback_chained);
         memset(g_creation_feedback_real_valid, 0, sizeof g_creation_feedback_real_valid);
+        memset(g_creation_feedback_no_stage, 0, sizeof g_creation_feedback_no_stage);
         g_inspect_creation_feedback = 1;
         const uint64_t before = rp_sync_pipelines_created();
         nvn_gpu_pipe_warm_scope(1);
@@ -9872,12 +9897,14 @@ static void creation_feedback_arm(const char *sdir, struct s2a_vk_device *dev, e
         c88_make_pipes(sdir);
         CHECK(rp_sync_pipelines_created() - before == 3, "long frame counts two foreground graphics pipelines and one compute");
         g_inspect_creation_feedback = 0;
-        const char *arm = expected ? "supported" : g_creation_feedback_off ? "switch-off" : "unavailable";
+        const char *arm = expected ? expected_cs ? "supported" : "mali" : g_creation_feedback_off ? "switch-off" : "unavailable";
         printf("PSO feedback arm=%s chained gfx=%u compute=%u (expected %u/%u), real valid=%u/%u\n",
                arm, g_creation_feedback_chained[0], g_creation_feedback_chained[1],
-               expected ? 4u : 0u, expected ? 2u : 0u, g_creation_feedback_real_valid[0], g_creation_feedback_real_valid[1]);
+               expected ? 4u : 0u, expected_cs ? 2u : 0u, g_creation_feedback_real_valid[0], g_creation_feedback_real_valid[1]);
         CHECK(g_creation_feedback_chained[0] == (expected ? 4u : 0u) &&
-              g_creation_feedback_chained[1] == (expected ? 2u : 0u), "PSO feedback pNext count");
+              g_creation_feedback_chained[1] == (expected_cs ? 2u : 0u), "PSO feedback pNext count");
+        CHECK(!g_creation_feedback_no_stage[0] && !g_creation_feedback_no_stage[1],
+              "PSO feedback stage storage missing: gfx=%u compute=%u", g_creation_feedback_no_stage[0], g_creation_feedback_no_stage[1]);
         struct nvk_pipe_creation_stats stats[NVK_PIPE_CREATION_BUCKETS];
         CHECK(nvn_vk_pipe_creation_stats(stats) == mode, "PSO feedback latched mode (%s)", arm);
         static const struct nvk_pipe_creation_stats wanted[NVK_PIPE_CREATION_BUCKETS] = {
@@ -9888,11 +9915,12 @@ static void creation_feedback_arm(const char *sdir, struct s2a_vk_device *dev, e
         };
         for (unsigned i = 0; i < NVK_PIPE_CREATION_BUCKETS; i++) {
             const struct nvk_pipe_creation_stats got = stats[i], want = wanted[i];
-            const uint64_t valid = expected ? want.valid : 0;
+            const int on = i == NVK_PIPE_COMPUTE_WARM || i == NVK_PIPE_COMPUTE_DRAW ? expected_cs : expected;
+            const uint64_t valid = on ? want.valid : 0;
             CHECK(got.created == want.created && got.no_feedback == want.created - valid &&
-                  got.valid == valid && got.app_hit == (expected ? want.app_hit : 0) &&
-                  got.driver_ns == (expected ? want.driver_ns : 0) &&
-                  got.driver_p95_le_ns == (expected ? want.driver_p95_le_ns : 0) && got.wall_ns > 0,
+                  got.valid == valid && got.app_hit == (on ? want.app_hit : 0) &&
+                  got.driver_ns == (on ? want.driver_ns : 0) &&
+                  got.driver_p95_le_ns == (on ? want.driver_p95_le_ns : 0) && got.wall_ns > 0,
                   "PSO feedback bucket %u (%s): created=%llu valid=%llu no_feedback=%llu app_hit=%llu driver_ns=%llu p95_le_ns=%llu wall_ns=%llu",
                   i, arm, (unsigned long long)got.created, (unsigned long long)got.valid, (unsigned long long)got.no_feedback,
                   (unsigned long long)got.app_hit, (unsigned long long)got.driver_ns,
@@ -9915,6 +9943,10 @@ static void creation_feedback_arm(const char *sdir, struct s2a_vk_device *dev, e
 static void creation_feedback_test(const char *sdir) {
     creation_feedback_arm(sdir, &g_dev, NVK_PIPE_FEEDBACK_ON);
     creation_feedback_arm(sdir, &g_dev, NVK_PIPE_FEEDBACK_OFF);
+    const uint32_t vendor = g_dev.properties.vendorID;
+    g_dev.properties.vendorID = 0x13B5;
+    creation_feedback_arm(sdir, &g_dev, NVK_PIPE_FEEDBACK_ON);
+    g_dev.properties.vendorID = vendor;
     struct s2a_vk_device without = {0};
     char why[256] = {0};
     g_hide_creation_feedback = 1;
@@ -12459,6 +12491,9 @@ static void test_land_readback(int fail_invalidate) {
         nvn_gpu_cmd b = begin_cmd();
         nvn_gpu_fill_buf(b, mirror, 0, 128, 0x22222222u);
         CHECK(OK(nvn_gpu_cmd_commit(b, 3, land_done, &b_result, &err)), "land: B submit %s", err.why);
+        // 异步提交（nvk_dq_async_submit 缺省 1）下 B 的 vkQueueSubmit 在录制线程上做；绕过后端直接往队列上提交前先排空，
+        // 既保证原生提交落在 B 之后，也不与录制线程同时操作队列（队列要外部同步）。
+        { extern void nvn_vk_dbg_dq_drain(void); nvn_vk_dbg_dq_drain(); }
         // A 的 CPU 完成线程仍堵在 gate。直接排队一个 Vulkan 栅栏，证明 B 的真实 GPU 工作已经结束。
         VkFence fence = VK_NULL_HANDLE;
         const VkFenceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
@@ -12502,9 +12537,12 @@ static void test_land_readback(int fail_invalidate) {
         extern uint64_t nvn_vk_dbg_dq_opcnt(const char *name);
         const uint64_t nb = nvn_vk_dbg_dq_opcnt("begin_command_buffer"), ne = nvn_vk_dbg_dq_opcnt("end_command_buffer"),
                        nr = nvn_vk_dbg_dq_opcnt("reset_command_pool");
+        // 整池 reset 在 nvk_seg_cmd_prereset（缺省 1）下由完成线程归还前预重置，不再排进录制线程：两条路有一条在做就算没留给回放线程
+        extern uint64_t nvn_vk_dbg_seg_cmd_preresets(void);
+        const uint64_t np = nvn_vk_dbg_seg_cmd_preresets();
         if (getenv("S2A_TEST_NVK_DQ"))
-            CHECK(nb > 0 && ne > 0 && nr > 0, "land: DQ 未接管 begin/end/reset（记录 %llu/%llu/%llu）",
-                  (unsigned long long)nb, (unsigned long long)ne, (unsigned long long)nr);
+            CHECK(nb > 0 && ne > 0 && (nr > 0 || np > 0), "land: DQ 未接管 begin/end/reset（记录 %llu/%llu/%llu，完成线程预重置 %llu）",
+                  (unsigned long long)nb, (unsigned long long)ne, (unsigned long long)nr, (unsigned long long)np);
         else
             CHECK(nb == 0 && ne == 0 && nr == 0, "land: DQ 关着仍记录了 begin/end/reset（%llu/%llu/%llu）",
                   (unsigned long long)nb, (unsigned long long)ne, (unsigned long long)nr);

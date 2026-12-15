@@ -26,7 +26,7 @@ build_bin() {
         -I "$inc_dir" "${inc[@]}" \
         "$repo/android/tests/vk/t_tex_upload_pool.c" "$repo/graphics/nvn/replay/nvn_unimpl.c" \
         "$backend_c" "${common_src[@]}" \
-        -Wl,--wrap=vkCreateBuffer -Wl,--gc-sections -lvulkan -lpthread -lm -o "$bin"
+        -Wl,--wrap=vkCreateBuffer -Wl,--wrap=vkDestroyBuffer -Wl,--gc-sections -lvulkan -lpthread -lm -o "$bin"
 }
 
 build_bin "$repo/android/native/nvn" "$repo/android/native/nvn/backend_vulkan.c" "$out/test"
@@ -35,6 +35,7 @@ export VK_ICD_FILENAMES="$S2A_LAVAPIPE_ICD"
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD"
 export VK_LAYER_PATH="$S2A_VK_LAYER_DIR"
 export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+. "$repo/android/tests/vk/profile_env.sh"
 unset VK_LAYER_ENABLES
 export VK_LAYER_VALIDATE_SYNC=1
 cat > "$out/vk_layer_settings.txt" <<'SETTINGS'
@@ -79,6 +80,17 @@ if ! timeout 60 "$out/test" default pressure > "$out/pressure.log" 2>&1 ||
     failed=1
 else
     grep '^bucket pressure' "$out/pressure.log"
+fi
+
+ac_log="$out/abort-close.log"
+if ! timeout 120 "$out/test" default abort-close > "$ac_log" 2>&1 ||
+   grep -qE "$validation_diagnostic|ERROR: (Address|Leak|Thread)Sanitizer|runtime error:" "$ac_log" ||
+   ! grep -Fxq 'staging-abort-close old_destroys=1 new_destroys=1 failures=0' "$ac_log"; then
+    cat "$ac_log"
+    failed=1
+else
+    grep '^staging-abort-close ' "$ac_log"
+    echo "PASS staging abort-close barrier"
 fi
 
 # 变异负对照：跳过 tex_batch_overlaps 重叠区检测，使 Case 2 跨两次 vkCmdCopyBufferToImage 的同 mip 重叠写
@@ -248,6 +260,36 @@ if [ "$default_rc" -ne 1 ] || ! grep -Fxq 'heap tiers cases=3 failures=3' "$mut_
 else
     grep '^FAIL heap tier' "$mut_default/run.log"
     echo "tex-upload-pool 缺省预触负对照 PASS：3 个档位断言均已拦截"
+fi
+echo "【负对照结束】"
+
+# 变异负对照：移除 nvn_gpu_close() 对 g.abort_active == 0 的等待，确认 abort-close 确定性屏障用例立即转红（短 close 不再超时或触发双销毁/校验错）。
+echo "【负对照开始】tex-upload-pool：移除 abort_active 等待（abort-close 断言应红）"
+mut_ac="$out/mut-abort-close"
+mkdir -p "$mut_ac"
+cp "$repo/android/native/nvn/backend_vulkan_tex_pool.inc" "$mut_ac/backend_vulkan_tex_pool.inc"
+python3 - "$repo/android/native/nvn/backend_vulkan.c" "$mut_ac/backend_vulkan.c" <<'PY'
+import sys
+src = open(sys.argv[1], 'r', encoding='utf-8').read()
+old = 'g.commit_active == 0 && g.abort_active == 0 &&'
+new = 'g.commit_active == 0 && 1 &&'
+assert old in src, 'abort_active mutation anchor missing'
+open(sys.argv[2], 'w', encoding='utf-8').write(src.replace(old, new, 1))
+PY
+build_bin "$mut_ac" "$mut_ac/backend_vulkan.c" "$mut_ac/test"
+set +e
+(timeout 60 "$mut_ac/test" default abort-close > "$mut_ac/run.log" 2>&1) 2>/dev/null
+ac_mut_rc=$?
+set -e
+ac_mut_fail=$(grep -m1 '^FAIL ' "$mut_ac/run.log" || true)
+if [ "$ac_mut_rc" -ne 86 ] ||
+   ! printf '%s\n' "$ac_mut_fail" | grep -qFx 'FAIL short close during concurrent abort eviction must timeout and preserve objects (rc=0 d0=1 d1=1)' ||
+   grep -qE "$validation_diagnostic" "$mut_ac/run.log"; then
+    echo "【红】abort_active 负对照未按预期拦截（rc=${ac_mut_rc}, fail=${ac_mut_fail}）" >&2
+    cat "$mut_ac/run.log" >&2
+    failed=1
+else
+    echo "tex-upload-pool abort_active 负对照 PASS：rc=${ac_mut_rc}, ${ac_mut_fail}"
 fi
 echo "【负对照结束】"
 

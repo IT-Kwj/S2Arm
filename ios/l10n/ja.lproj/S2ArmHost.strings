@@ -251,6 +251,13 @@
 "vpad.menu.volume" = "サウンド";
 "vpad.volume.mute" = "ミュート";
 "vpad.menu.rumble.note" = "スマホのモーターとコントローラーで共有します。レベルを選ぶとサンプル振動が再生されます。";
+"vpad.padMotor.title" = "コントローラーは振動しましたか？";
+"vpad.padMotor.message" = "コントローラーに短い振動を送りました。モーターのないコントローラーもあり、その場合は代わりにスマホを振動させられます。";
+"vpad.padMotor.yes" = "振動した";
+"vpad.padMotor.no" = "振動しない（スマホで振動）";
+"vpad.padMotor.again" = "もう一度試す";
+"vpad.padMotor.back" = "コントローラーの振動に戻す";
+"vpad.padMotor.back.note" = "このコントローラーの代わりにスマホが振動しています";
 "vpad.menu.saves" = "セーブデータ管理";
 "vpad.menu.stickFixed.note" = "オフにすると指を置いた位置がスティックの中心になります";
 "vpad.menu.stickTuning" = "スティックを細かく調整…";
@@ -712,6 +719,10 @@
 "kbd.mouse.recenter" = "マウス停止時に中央に戻す";
 "kbd.mouse.use" = "マウス／トラックパッドを使用";
 "kbd.mouse.offNote" = "オフ：トラックパッドのクリックは画面へのタッチと同じ扱いになり、画面上のボタンと歯車を表示できます。マウスのボタンと動きはゲームに送られません。";
+"kbd.advanced" = "詳細";
+"kbd.raw" = "キーボードをそのままゲームに渡す";
+"kbd.raw.note" = "タイピングやプログラミングなど、キーボードが必須のゲームでのみオンにしてください。";
+"kbd.raw.onNote" = "オン：キーの入力をそのままゲームに渡します。上の「コントローラーボタン」「摇杆」のキーボード設定は使われません。マウスはこれまでどおり使えます。";
 "kbd.mouseButton.0" = "左ボタン";
 "kbd.mouseButton.1" = "右ボタン";
 "kbd.mouseButton.2" = "中ボタン";
@@ -888,6 +899,11 @@
 "onphonePack.keys.title" = "prod.keys を選択";
 "onphonePack.keys.body" = "パッケージ化には、自分の本体から取り出したキーが必要です。prod.keys を選ぶと、S2Arm がこの iPhone にコピーを保存します。";
 "onphonePack.keys.pick" = "prod.keys を選択…";
+"onphonePack.keys.bad.title" = "キーファイルではありません";
+"onphonePack.keys.bad.body" = "選んだファイルにはパッケージ作成に必要なキーが入っていないため、保存しませんでした。自分の本体から書き出した prod.keys（テキストファイル、通常は数十 KB）を選んでください。";
+"onphonePack.keys.saved" = "キーを読み込みました";
+"onphonePack.src.next" = "次にゲームファイルを選んでください。";
+"onphonePack.src.pick" = "ゲームファイルを選択…";
 "onphonePack.fail.stage" = "「%s」が完了しませんでした：%s";
 "onphonePack.fail.detail" = "%s を読み書きできませんでした";
 "onphonePack.fail.python" = "このアプリのパッケージ化ツールを起動できませんでした（詳細は診断レポートにあります）";

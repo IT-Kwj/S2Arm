@@ -227,11 +227,16 @@ def main():
         assert identity.read_bytes() == bytes.fromhex((ROOT/'android/tests/golden/fill_facts_identity.hex').read_text(encoding='ascii'))
         return 0
 
-    if sys.argv[1:] in (['--lp-prepared'], ['--lp-prepared-plain']):
+    if sys.argv[1:] in (['--lp-prepared'], ['--lp-prepared-plain'], ['--lp-prepared-mutants']):
         cases = [('scalar', 'sampler2D tex', '', 'texture(tex, uv)'),
                  ('array', 'sampler2D tex[2]', '', 'texture(tex[int(gl_FragCoord.x) & 1], uv)'),
                  ('alias', 'sampler2D tex', 'layout(set=0,binding=10) uniform sampler2D aliasTex;',
-                  'texture(tex, uv) + texture(aliasTex, uv)')]
+                  'texture(tex, uv) + texture(aliasTex, uv)'),
+                 ('1d-array', 'sampler1DArray tex', '', 'texture(tex, vec2(uv.x, 0))'),
+                 ('2d-array', 'sampler2DArray tex', '', 'texture(tex, vec3(uv, 0))'),
+                 ('cube-array', 'samplerCubeArray tex', '', 'texture(tex, vec4(uv, 1, 0))'),
+                 *((shape, 'sampler2D tex', '', 'texture(tex, uv)')
+                   for shape in ('high', 'separate', 'ubo', 'ubo-pair'))]
         fixtures = []
         for shape, sampler, extra, sample in cases:
             glsl = out / f'prepared-{shape}.frag'
@@ -250,19 +255,64 @@ void main() {{
                 'glslangValidator', '-V', '--target-env', 'vulkan1.1']
             subprocess.run([*command, str(glsl), '-o', str(spv)], check=True)
             fixtures.append((str(spv), shape))
-        sanitized = sys.argv[1:] == ['--lp-prepared']
-        flags = ['-DS2A_TEST_LP_PREPARED']
+        sanitized = sys.argv[1:] != ['--lp-prepared-plain']
+        flags = ['-DS2A_TEST_LP_PREPARED', '-DS2A_TEST_PREP']
         if sanitized:
             flags += ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
         unit = ROOT / 'android/tests/lp_prepared_facts_test.c'
+        shader_text = original.read_text(encoding='utf-8')
+        # 源快照借用计数：被测着色器里的 s2a_source_acquire 换成夹具的计数版（nvk_shader_pool_test.c，S2A_TEST_PREP）。
+        shim = '#define s2a_source_acquire prep_test_source_acquire\n'
+
+        def build(name, text, args):
+            source = out / f'{name}-nvk-shader.c'
+            source.write_text(shim + text, encoding='utf-8')
+            return run(name, unit, args=args, extra_flags=(*flags, f'-DLP_PREPARED_SHADER_SOURCE="{source}"'))
+
+        if sys.argv[1:] == ['--lp-prepared-mutants']:
+            variants = [
+                ('empty-source', 'if (atomic_load_explicit(&g_lp_prep_v2, memory_order_relaxed) &&',
+                 'if (0 && atomic_load_explicit(&g_lp_prep_v2, memory_order_relaxed) &&',
+                 'scalar', 'empty resident table source acquires'),
+                ('float-split', 'prepare->options.v2 ? g.color_outputs : &color', '&color',
+                 'scalar', '600 Float identities: one stop report'),
+                ('no-c1', 'if (!lp_prepared_c1_ok(&p->prog, q))', 'if (0 && !lp_prepared_c1_ok(&p->prog, q))',
+                 'scalar', 'same source SHA with different effective C1 tail'),
+                ('no-normalization', '|| t->is_buffer || !t->normalized ||', '|| t->is_buffer ||',
+                 'scalar', 'a changed effective target does not reuse the prepared stages'),
+                ('no-ubo-prep', 'case NVN_RB_TEX: case NVN_RB_TEXU:',
+                 'case NVN_RB_TEX:', 'ubo', 'ubo reuses stage load across Float masks and identities'),
+                ('no-separate-coordinate', '*bank = 2; *word = 90 + 2 * (b->src_reg - 128);',
+                 '*bank = 2; *word = 88 + 2 * (b->src_reg - 128);',
+                 'separate', 'separate starts with a two-stage library program'),
+            ]
+            by_shape = {shape: (spv, shape) for spv, shape in fixtures}
+            print('【负对照开始】', flush=True)
+            for name, before, after, shape, expected in variants:
+                assert shader_text.count(before) == 1, name
+                result = build(f'prepared-mutant-{name}', shader_text.replace(before, after),
+                               ('--lp-prepared', *by_shape[shape]))
+                if result.returncode != 1 or f'FAIL: {expected}' not in result.stderr:
+                    print(result.stdout, result.stderr, file=sys.stderr)
+                    raise AssertionError(f'{name}: expected assertion {expected!r}, rc={result.returncode}')
+                print(f'PASS: prepared mutant {name}: {expected}')
+            print('【负对照结束】', flush=True)
+            print(f'PASS: {len(variants)} prepared reuse mutants')
+            return 0
+
         name = 'libpack-prepared' if sanitized else 'libpack-prepared-plain'
-        first = run(name, unit, args=('--lp-prepared',), extra_flags=flags)
+        first = build(name, shader_text, ('--lp-prepared',))
         results = [first]
         arms = [('--lp-prepared-off',), ('--lp-prepared-facts',),
                 *(('--lp-prepared', *fixture) for fixture in fixtures)]
         for args in arms:
             results.append(subprocess.run([str(out / name), *args],
                                           capture_output=True, text=True, timeout=30))
+        for fixture in fixtures:
+            if fixture[1] in ('scalar', '2d-array', 'high', 'separate', 'ubo'):
+                results.append(subprocess.run([str(out / name), '--lp-prepared', *fixture],
+                                              capture_output=True, text=True, timeout=30,
+                                              env=dict(os.environ, S2A_TEST_PREP_V2='0')))
         for result in results:
             print(result.stdout, end='')
             print(result.stderr, end='', file=sys.stderr)
@@ -271,23 +321,22 @@ void main() {{
         if not sanitized:
             return 0
 
-        source = original.read_text()
         variants = [
             ('one-class', '    return fi.kind == NVN_FMT_UINT ? 2 : fi.kind == NVN_FMT_SINT ? 3 : 1;',
              '    return 1;', 'prepared rejects cross-class R8Unorm -> R8Uint'),
-            ('skip-class-comparison', ' || memcmp(p->num_class, num_class, sizeof num_class)',
+            ('skip-class-comparison',
+             '    if (memcmp(p->num_class, num_class, sizeof num_class)) { lp_diag_add(LP_CLONE_CLASS); return NULL; }\n',
              '', 'prepared rejects cross-class R8Uint -> R16Sint'),
         ]
+        print('【负对照开始】', flush=True)
         for variant, before, after, assertion in variants:
-            assert source.count(before) == 1, (variant, 'mutation anchor')
-            mutated = out / f'prepared-{variant}.c'
-            mutated.write_text(source.replace(before, after))
-            result = run(f'prepared-{variant}', unit, args=('--lp-prepared-facts',),
-                         extra_flags=(*flags, f'-DLP_PREPARED_SHADER_SOURCE="{mutated}"'))
+            assert shader_text.count(before) == 1, (variant, 'mutation anchor')
+            result = build(f'prepared-{variant}', shader_text.replace(before, after), ('--lp-prepared-facts',))
             assert result.returncode == 1 and f'FAIL: {assertion}' in result.stderr, (
                 variant, result.returncode, result.stdout, result.stderr)
             assert 'AddressSanitizer' not in result.stderr and 'runtime error:' not in result.stderr, result.stderr
             print(f'{variant}: expected assertion failure: {assertion}')
+        print('【负对照结束】', flush=True)
         print(f'PASS: {len(variants)} prepared numeric negative controls')
         return 0
 
@@ -631,12 +680,11 @@ void main() {{
 
     if sys.argv[1:] == ['--lp-gate-mutants']:
         # 负对照：出包预编库状态闸（libpack_gate_mask）与读数各撤一处，--lp-gate 必红。
-        #   六条闸各撤一位：被撤的那一条不再挡下，库里明明有的程序被取走，「库没被查」的断言红；
+        #   五条闸各撤一位：被撤的那一条不再挡下，库里明明有的程序被取走，「库没被查」的断言红；
         #   直方图的两处累加、闸位集合落到快照上、并列时取位集合小的在前，各撤 / 改一处：读数那一行红。
         code = original.read_text()
         gate_lines = (
             ('depth', '    if (g->depth_mode && !depth_clip_cap()) m |= LPG_DEPTH;\n', "gate case 'depth mode' #0: library not used"),
-            ('origin', '    if (g->y_negate) m |= LPG_ORIGIN;\n', "gate case 'origin lower-left' #0: library not used"),
             ('alpha', '    if (g->alpha_test_compare && strcmp(g->alpha_test_compare, "Always")) m |= LPG_ALPHA;\n', "gate case 'alpha test' #0: library not used"),
             ('a2c', '    if (g->alpha_to_coverage_enable) m |= LPG_A2C;\n', "gate case 'alpha to coverage' #0: library not used"),
             ('dual', '    if (g->dual_source_blend) m |= LPG_DUAL;\n', "gate case 'dual source blend' #0: library not used"),
@@ -1025,12 +1073,12 @@ void main() {{
              'different result is not merged'),
             ('alias-c1-ignored', 's2a_sha256_update(&h, len4, 4); s2a_sha256_update(&h, k->c1[st], k->c1_len[st]);',
              '(void)len4;', 1, 'different c1 is not merged'),
-            ('alias-fact-registration-omitted', 'if (reusable && ae->fact_ok) fact_cache_keep_mask(&id, fact_base, ae->fact_mask, &ae->prog);',
+            ('alias-fact-registration-omitted', 'if (reusable && ae->fact_ok) fact_cache_keep_mask(&id, fact_base, ae->fact_mask, &ae->fact_probes, shape_ok, &ae->prog);',
              '(void)ae->fact_mask;', 1, 'reuses the program (no live compile'),
             # 预热线程建的那份也要算事实掩码：撤掉后，合并命中它的前台身份登记不上事实复用（真机现编 3 → 198 次的另一半）
             # 事实复用（#1187）：身份不同、编译器读到的事实相同 → 复用同一程序，不再编
-            ('fact-reuse-disabled', 'if (reusable && (*out = fact_cache_find(&id, fact_base))',
-             'if (0 && reusable && (*out = fact_cache_find(&id, fact_base))', 1, 'unqueried combined texture reuses compiled program'),
+            ('fact-reuse-disabled', 'if (reusable && (*out = fact_cache_find(&id, fact_base, shape_ok))',
+             'if (0 && reusable && (*out = fact_cache_find(&id, fact_base, shape_ok))', 1, 'unqueried combined texture reuses compiled program'),
             # 高槽（c2 字 72–86）事实、签名与图像优先：撤掉任一处，对应断言必须变红
             ('high-facts-withdraw', 'for (int slot = 0; slot < 8; slot++) {\n            long id = handles[slot]',
              'for (int slot = 0; slot < 0; slot++) {\n            long id = handles[slot]', 1, 'high-slot texture fact'),
@@ -1044,7 +1092,7 @@ void main() {{
             ('inactive-ubo-withdraw', 'for (int st = 0; st < nst; st++) if (stages & (1u << st)) { uint32_t m = 0;',
              'for (int st = 0; st < 6; st++) { uint32_t m = 0;', 1,
              'inactive stage UBO keeps graphics identity'),
-            ('alias-bg-fact-mask-omitted', 'if (!compute && e && !e->failed && !(rec->stage_mask & 0x18u) && alias_on()) e->fact_ok = (uint8_t)fact_cache_mask(bytes, len, &e->prog, e->fact_mask);',
+            ('alias-bg-fact-mask-omitted', 'if (!compute && e && !e->failed && !(rec->stage_mask & 0x18u)) e->fact_ok = (uint8_t)fact_cache_mask(bytes, len, &e->prog, e->fact_mask, &e->fact_probes);',
              '(void)0;', 1, 'alias fact-bg[on] s2: identity differing only in an unread texture fact reuses the program'),
             # 开关关闭态（--alias-off 另起进程）：开关读了不用，关闭态下 B 就会被合并，「B 读自己的文件」必须变红
             ('alias-flag-ignored', 'if (v < 0) v = nvn_plat_flag("nvk_alias", 1) ? 1 : 0; return v;',
@@ -1122,6 +1170,17 @@ void main() {{
             # 掩码只管完整组合表：越过 96 条时第 4 个字（常量缓冲使用位）会把第 97 条选进键
             ('hash-unbounded', 'header', 'i < id->texture_count && i < combined', 'i < id->texture_count && i < combined + 64',
              wide + 'the 97th fact is outside the key although a constant-buffer bit is set'),
+            # 计算阶段的复用：撤掉查表 / 不登记 / 键里漏掉计算的探查 / 控制段来源不认，各自变红
+            ('cs-no-lookup', 'source', 'fa = fact_cache_find(&fid.id, fact_base, 0);', 'fa = NULL;',
+             'cs fact reuse: a fact the compiler never probed does not recompile'),
+            ('cs-no-register', 'source', 'if (reusable && e && !e->failed && e->fact_ok) fact_cache_keep_mask(&fid.id', 'if (0) fact_cache_keep_mask(&fid.id',
+             'cs fact reuse: a fact the compiler never probed does not recompile'),
+            ('cs-probe-not-in-key', 'header', 'if (t->stage && !strcmp(t->stage, sn) && t->handle', 'if (t->stage && strcmp(sn, "cs") && !strcmp(t->stage, sn) && t->handle',
+             'cs fact reuse: a probed fact that changed recompiles'),
+            ('cs-fact-repeats-fill-cap', 'header', 'while (dup < ntf && ', 'dup = ntf; while (dup < ntf && ',
+             'cs fact reuse: repeated reads of one fact do not exhaust the cap'),
+            ('cs-state-source-rejected', 'header', 'pg->is_compute && !strcmp(text, "computeState")', '0',
+             'cs fact reuse: a fact the compiler never probed does not recompile'),
             # 请求开关依赖来源：不认 / 认全部 request:*
             ('request-flag-not-accepted', 'header', '} else if (fact_wide() && !strcmp(text, "request:requiresLinkedVaryingInterface")) {',
              '} else if (0 && !strcmp(text, "request:requiresLinkedVaryingInterface")) {',
@@ -1130,13 +1189,33 @@ void main() {{
              '} else if (fact_wide() && !strncmp(text, "request:", 8)) {',
              wide + 'another request:* source keeps the exact identity path'),
             # 问过高槽句柄（没有这条事实）的程序不进复用
-            ('high-handle-guard-removed', 'header', 'fact_args_high_handle(text)) return 0;', 'fact_args_high_handle(text) && 0) return 0;',
+            ('high-handle-guard-removed', 'header', 'fact_args_high_handle(text)) pos_ok = 0;', 'fact_args_high_handle(text) && 0) pos_ok = 0;',
              wide + 'a handle-72 query is never answered from another identity (unbound'),
+            # 探查键（12-12）：键里不放查过位置上的事实 / 解析时丢掉分离表（cbuf 2）的查询记录 → 查过的位置换贴图也被复用，必红
+            ('probe-key-drops-fact', 'header', 'tex[selected.texture_count++] = *t; break;', 'break;',
+             'fact probe: a probed separate-table word stays in the key'),
+            ('probe-record-dropped', 'header', 'if (npb < g_fact_probe_hard && fact_grow((void **)&t_fp_pb, &t_fp_pb_cap, npb + 1, sizeof *t_fp_pb)) t_fp_pb[npb++] =', 'if (cb == 2 && handle == 90) {} else if (npb < g_fact_probe_hard && fact_grow((void **)&t_fp_pb, &t_fp_pb_cap, npb + 1, sizeof *t_fp_pb)) t_fp_pb[npb++] =',
+             'fact probe: a probed separate-table word stays in the key'),
+            ('bypass-source-accepted', 'header', 'strcmp(text, "first-version-four-sets") && strcmp(text, "first-version-no-transform-feedback")) {',
+             'strcmp(text, "first-version-four-sets") && strcmp(text, "first-version-no-transform-feedback") && strncmp(text, "texture-buffer-lengths:", 23)) {',
+             'fact probe: a non-probe fact source keeps the exact identity path'),
+            # 超硬顶：不计数 → 读数断言必红；硬顶不生效（用编译期常量）→ 超顶程序被复用，必红
+            ('probe-hard-uncounted', 'header', 'const unsigned long long k = atomic_fetch_add_explicit(&g_n_probe_hard, 1, memory_order_relaxed);',
+             'const unsigned long long k = 99;', 'fact probe hard cap: the tally counts the over-cap program'),
+            ('probe-hard-ignored', 'header', 'if (npb < g_fact_probe_hard && fact_grow(', 'if (npb < FACT_PROBE_HARD && fact_grow(',
+             'fact probe hard cap: an over-cap program is not reused'),
+            # v2 内容契约被整份拒收（12-12 前的行为）→ 带探查记录的 v2 程序不复用，必红；位置掩码收 v2 → 无探查的 v2 被复用，必红
+            ('probe-v2-rejected', 'header', '(strcmp(text, "s2a-direct-program-content-v1") && strcmp(text, "s2a-direct-program-content-v2"))',
+             'strcmp(text, "s2a-direct-program-content-v1")', 'fact probe v2: a v2 program with probes reuses for an unprobed word'),
+            ('pos-accepts-v2', 'header', '    if (contract_v2) {', '    if (0 && contract_v2) {',
+             'fact probe v2: a v2 program without probes keeps the exact identity path'),
+            ('probe-miss-dropped', 'header', 'if (npb < g_fact_probe_hard && fact_grow((void **)&t_fp_pb, &t_fp_pb_cap, npb + 1, sizeof *t_fp_pb)) t_fp_pb[npb++] =', 'if (cb == 2 && handle == 94) {} else if (npb < g_fact_probe_hard && fact_grow((void **)&t_fp_pb, &t_fp_pb_cap, npb + 1, sizeof *t_fp_pb)) t_fp_pb[npb++] =',
+             'fact probe: a probed-absent word that appears forces a recompile'),
             # 计数与读数
-            ('fact-counter-not-counted', 'source', 'atomic_fetch_add_explicit(&g_n_fact, 1, memory_order_relaxed);', '(void)0;',
+            ('fact-counter-not-counted', 'source', 'nvn_hm_put(&g_fact_aliases, sha, (void *)*out);\n        atomic_fetch_add_explicit(&g_n_fact, 1, memory_order_relaxed);', 'nvn_hm_put(&g_fact_aliases, sha, (void *)*out);\n        (void)0;',
              wide + 'tally counts the 4 new identities served by reuse'),
-            ('fact-tally-not-printed', 'source', 'if (used + 1 < bn) snprintf(b + used, bn - used, "、事实复用 命中 %llu、',
-             'if (0) snprintf(b + used, bn - used, "、事实复用 命中 %llu、', wide + 'tally counts the 4 new identities served by reuse'),
+            ('fact-tally-not-printed', 'source', 'if (used + 1 < bn) snprintf(b + used, bn - used, "、事实复用 命中 %llu（预热登记 %llu；探查键 收 %llu / 超硬顶 %llu / 没覆盖 %llu，每程序探查 最大 %u / P99 %u）、',
+             'if (0) snprintf(b + used, bn - used, "、事实复用 命中 %llu（预热登记 %llu；探查键 收 %llu / 超硬顶 %llu / 没覆盖 %llu，每程序探查 最大 %u / P99 %u）、', wide + 'tally counts the 4 new identities served by reuse'),
             # 开关：读了不用（开关关闭态另起进程跑），以及头文件里每处放宽各自不看开关
             ('flag-ignored', 'source', 'if (v < 0) v = nvn_plat_flag("nvk_fact_wide", NVK_FACT_WIDE_DEFAULT) ? 1 : 0; return v;',
              'if (v < 0) { (void)nvn_plat_flag("nvk_fact_wide", NVK_FACT_WIDE_DEFAULT); v = 1; } return v;', 'fact wide off: the request-flag source still blocks reuse', ('--fact-wide-off',)),

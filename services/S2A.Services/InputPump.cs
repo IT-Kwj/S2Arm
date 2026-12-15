@@ -24,6 +24,13 @@ namespace S2A.Services
             public nint RumbleSession, SetRumblePair, StopRumble, SetMotionEnabled, ReadMotion;
         }
         public static HostFeedback Feedback;
+        // 平台登记的本地多手柄读取口（同 s2a_vpad_read_pad / pad_count / player_mask / set_cap 的协议），登记原因同上；没登记的照旧按名查导出
+        [StructLayout(LayoutKind.Sequential)]
+        public struct HostPads
+        {
+            public nint ReadPad, PadCount, PlayerMask, SetCap;
+        }
+        public static HostPads RegisteredPads;
         // Optional platform touch consumer, on this same HID owner thread.
         // Absent on Apple and other hosts; no second sampler or HID writer.
         public static Action<Switch> TouchHook;
@@ -65,6 +72,24 @@ namespace S2A.Services
         internal static delegate* unmanaged<int> PlayerMask;
         private static delegate* unmanaged<int, void> _vpadSetCap;   // 宿主分槽按游戏人数上限压缩名次（runtime/src/pad.c s2a_vpad_set_cap；没导出的宿主为空）
         private static void PublishCap() { if (_vpadSetCap != null) _vpadSetCap(_padCap < MaxPads ? _padCap : 0); }
+        // 平台登记的宿主（安卓）：游戏声明收的玩家号也算上限，从 Player1 起连续收几个就是几人；超出的手柄由宿主并回玩家 1
+        private static int _hostCap;
+        private static void PublishHostCap(Switch device)
+        {
+            if (RegisteredPads.SetCap == 0) return;
+            int supported = 0;
+            for (int i = 0; i < MaxPads; i++) if (device.Hid.Npads.IsSupportedPlayer(PlayerIndex.Player1 + i)) supported |= 1 << i;
+            int cap = AcceptedPlayers(_padCap, supported);
+            if (cap == _hostCap) return;
+            _hostCap = cap;
+            ((delegate* unmanaged<int, void>)RegisteredPads.SetCap)(cap < MaxPads ? cap : 0);
+        }
+        internal static int AcceptedPlayers(int cap, int supported)
+        {
+            int n = 1;   // 至少 1 人：只收掌机格的游戏也是一个玩家
+            while (n < cap && n < MaxPads && (supported >> n & 1) != 0) n++;
+            return n;
+        }
         private static volatile int _pads = EnvPads;
         private static volatile PlayerIndex _second = PlayerIndex.Unknown;
         // 手柄设置小程序最近一次给的人数上限（缺省 MaxPads）：真机上多连的手柄不分给游戏，直到下次小程序放宽或这局结束。
@@ -422,6 +447,13 @@ namespace S2A.Services
             if (NativeLibrary.TryGetExport(NativeLibrary.GetMainProgramHandle(), "s2a_kb_read", out nint kb))   // 平台例外：runtime/src/pad.c 只进苹果宿主（安卓不编），同手柄读口按符号查、没有即键盘区同改前
                 _kbRead = (delegate* unmanaged<ulong*, uint*, void>)kb;
 
+            if (RegisteredPads.ReadPad != 0)
+            {
+                _vpadReadPad = (delegate* unmanaged<int, int*, uint>)RegisteredPads.ReadPad;
+                _vpadPadCount = (delegate* unmanaged<int>)RegisteredPads.PadCount;
+                PlayerMask = (delegate* unmanaged<int>)RegisteredPads.PlayerMask;
+            }
+
             // iOS 壳的触屏虚拟手柄（ios/vpad.m）：同样按符号查，有就接到 InputHook（Mac 宿主没有这个导出，保持为空）
             if (InputHook == null && NativeLibrary.TryGetExport(NativeLibrary.GetMainProgramHandle(), "s2a_vpad_read", out nint vp))
             {
@@ -511,6 +543,7 @@ namespace S2A.Services
             _pads = EnvPads;
             _padCap = MaxPads;   // 上一局小程序给的上限不带进下一局
             PublishCap();
+            _hostCap = 0;
             _second = PlayerIndex.Unknown;
             _lastSticks = default;
             _movedOffHandheld = false;   // 审计 P1-94：上一局「挪出掌机格」不带进下一局（同进程重启）
@@ -966,7 +999,7 @@ namespace S2A.Services
                 int effectiveMask = ConfiguredMask(_pads, liveMask, _everLive);
                 if (effectiveMask != _physicalMask) { _physicalMask = effectiveMask; SetPrimary(device, _player, _type); }
                 device.System.S2ASetLocalMultiplayer(neededPads >= 2);   // 实接 ≥ 2 只（或高槽位仍在玩）：游戏看到主机运行模式；变化时同真机插拔底座发通知
-                if (Environment.TickCount64 >= nextFollow) { FollowNow(device); nextFollow = Environment.TickCount64 + 250; }
+                if (Environment.TickCount64 >= nextFollow) { FollowNow(device); PublishHostCap(device); nextFollow = Environment.TickCount64 + 250; }
 
                 GamepadInput input = new() { PlayerId = _player };
                 PadSnapshot snapshot = default;

@@ -164,7 +164,7 @@ STUBS = {
  public ScrollView(Context c){} public void addView(View v){} }''',
 'android/app/Activity.java': '''package android.app; import android.content.*; import android.os.Bundle; import android.content.res.Resources; import android.view.View; import java.io.File;
  public class Activity extends Context { public static File testRoot; public static final int RESULT_OK=-1; private Intent intent=new Intent();
- public Activity(){super(testRoot);} public void onCreate(Bundle b){} protected void onResume(){} protected void onPause(){} protected void onNewIntent(Intent i){}
+ public Activity(){super(testRoot);} protected void attachBaseContext(Context base){} public void onCreate(Bundle b){} protected void onResume(){} protected void onPause(){} protected void onNewIntent(Intent i){}
  protected void onActivityResult(int a,int b,Intent i){} protected void onSaveInstanceState(Bundle b){} protected void onDestroy(){} public Intent getIntent(){return intent;} public void setIntent(Intent i){intent=i;}
  public void onBackPressed(){} public Resources getResources(){return new Resources();} public void setContentView(View v){} public void startActivityForResult(Intent i,int n){}
  public final java.util.List<Intent> started=new java.util.ArrayList<>();
@@ -191,13 +191,13 @@ STUBS = {
   public Builder setView(android.view.View v){return this;} public Builder setPositiveButton(int id,DialogInterface.OnClickListener l){return this;} public Builder setNegativeButton(int id,DialogInterface.OnClickListener l){return this;} public Builder setNeutralButton(int id,DialogInterface.OnClickListener l){return this;}
   public AlertDialog create(){throw new AssertionError("save dialog unexpectedly called");}
   public AlertDialog show(){return new AlertDialog();} } }''',
-'org/s2arm/android/R.java': '''package org.s2arm.android; public class R { public static class string { public static final int panel_close=9001, gpu_driver_import=9401, gpu_driver_zip=9402, gpu_driver_folder=9403, gpu_driver_clear=9404, gpu_driver_none=9405, gpu_driver_current=9406, gpu_driver_ok=9407, gpu_driver_cleared=9408, gpu_driver_not_archive=9409, gpu_driver_too_big=9410, gpu_driver_bad=9411, gpu_driver_no_external=9412, gpu_driver_io=9413, gpu_driver_io_detail=9414, gpu_readiness_open=9415, gpu_readiness_title=9416, gpu_readiness_copy=9417, gpu_readiness_copied=9418, gpu_readiness_system=9419, gpu_readiness_empty=9420, gpu_driver_known_bad=9421, settings_toggle_fullscreen=9201, settings_fullscreen_patch_note=9202, import_game=1, fps_overlay_show=2, export_diagnostics=3, export_diagnostics_running=4, export_diagnostics_failed=5, export_diagnostics_done=6,
+'org/s2arm/android/R.java': '''package org.s2arm.android; public class R { public static class string { public static final int panel_close=9001, gpu_driver_import=9401, gpu_driver_zip=9402, gpu_driver_folder=9403, gpu_driver_clear=9404, gpu_driver_none=9405, gpu_driver_current=9406, gpu_driver_ok=9407, gpu_driver_cleared=9408, gpu_driver_not_archive=9409, gpu_driver_too_big=9410, gpu_driver_bad=9411, gpu_driver_no_external=9412, gpu_driver_io=9413, gpu_driver_io_detail=9414, gpu_readiness_open=9415, gpu_readiness_title=9416, gpu_readiness_copy=9417, gpu_readiness_copied=9418, gpu_readiness_system=9419, gpu_readiness_empty=9420, gpu_driver_known_bad=9421, settings_toggle_fullscreen=9201, settings_fullscreen_patch_note=9202, settings_fps_title=9203, settings_fps_patch_note=9204, settings_patch_note=9205, import_game=1, fps_overlay_show=2, export_diagnostics=3, export_diagnostics_running=4, export_diagnostics_failed=5, export_diagnostics_done=6,
  library_delete=9101, library_delete_cancel=9102, library_delete_title=9103, library_delete_message=9104, library_delete_busy_playing=9105, library_delete_busy_import=9106, library_deleted=9107, library_delete_failed=9108, library_deleted_with_saves=9109, library_delete_saves=9110,
  library_game_starting=7, library_current_game=8, library_switch_title=9, library_switch_message=10, library_switch_confirm=11, library_switch_waiting=12, library_switch_timeout=13, library_launch_failed=14, library_switch_cancel=15, player_err_fmt=100, player_err_import=101, player_err_start=102, player_err_no_space=103, player_err_no_space_next=104, player_err_apk=105, player_err_apk_next=106, player_err_access=107, player_err_access_next=108, player_err_pack=109, player_err_pack_next=110, player_err_other=111, player_err_other_next=112, player_err_vulkan10=990, player_err_vulkan10_next=991, library_title=113, library_more=114, import_progress=115,
  save_diagnostics=116, save_diagnostics_done=117, save_diagnostics_failed=118,
  player_err_all_files=130, player_err_all_files_next=131, player_err_in_place=132, player_err_in_place_next=133,
  in_place_game=134, in_place_access_title=135, in_place_access_text=136, in_place_access_open=137, in_place_not_local=138,
- last_session_dismiss=119, quality_high=139, quality_saver=140, quality_note=141,
+ last_session_dismiss=119, quality_high=139, quality_saver=140, quality_note=141, ui_language_restart=9601,
  mods_title=142, mods_for_game=143, mods_no_game=144, mods_import_zip=145, mods_import_folder=146, mods_none=147, mods_item=148, mods_remove=149,
  mods_working=150, mods_imported=151, mods_failed=152, mods_err_not_archive=153, mods_err_too_many=154, mods_err_too_large=155, mods_err_no_romfs=156,
  mods_err_missing=157, mods_err_name_taken=158, mods_note_other_game=159, mods_note_exefs=160, mods_note_empty=161, mods_note=162,
@@ -225,6 +225,11 @@ STUBS = {
  static java.util.List<String> supported(android.content.Context c, String t) throws java.io.IOException, BootContract.BadGame {return java.util.List.of();}
  static String note(android.content.Context c, String t, java.util.List<String> s) {return null;}
  static void show(android.app.Activity a, String t, java.util.List<String> s, Runnable r) {throw new AssertionError("game language unexpectedly opened");} }''',
+# App 界面语言另有 UiLanguageTest / ui_language_settings_test；这里只套原 context、按钮上写一句，点开选择框不该走到
+'org/s2arm/android/UiLanguageSettings.java': '''package org.s2arm.android; final class UiLanguageSettings {
+ static android.content.Context wrap(android.content.Context base) {return base;}
+ static String item(android.content.Context c) {return "language";}
+ static void show(android.app.Activity a, Runnable r) {throw new AssertionError("interface language unexpectedly opened");} }''',
 # 游戏音量另有 GameVolumeTest / game_volume_settings_test；这里面板只读按钮上的字，点开滑条不该走到
 'org/s2arm/android/GameVolumeSettings.java': '''package org.s2arm.android; final class GameVolumeSettings {
  static String item(android.content.Context c, String t) {return "sound";}
@@ -236,6 +241,9 @@ STUBS = {
  static void copyToLaunch(android.content.Context c, android.content.Intent i, String t) {}
  static String caps(android.content.Context c, String t) {return null;}
  static Boolean fullscreenChosen(android.content.Context c, String t) {return null;}
+ static Boolean fpsChosen(android.content.Context c, String t) {return null;}
+ static void setFps(android.content.Context c, String t, boolean on) {throw new AssertionError("frame rate unexpectedly toggled");}
+ static String saved(android.content.Context c, String t) {return null;}
  static void setFullscreen(android.content.Context c, String t, CommunityPatches.Table x, boolean on) {throw new AssertionError("fullscreen unexpectedly toggled");} }''',
 # 手柄钮的列表读系统输入设备表（只在真机上有）；导入用例里不该被点开
 'org/s2arm/android/ControllerList.java': '''package org.s2arm.android; final class ControllerList { static void show(android.app.Activity a) {throw new AssertionError("controller list unexpectedly opened");} }''',

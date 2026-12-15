@@ -15,6 +15,7 @@ cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -I "$repo/and
     "$repo/android/tests/vk/t_dref_arr.c" -lvulkan -lm -o "$out/test"
 export VK_ICD_FILENAMES="$S2A_LAVAPIPE_ICD" VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD"
 export VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+. "$repo/android/tests/vk/profile_env.sh"
 set +e
 timeout 300 "$out/test" "$out/dref_arr.spv" > "$out/run.log" 2>&1
 rc=$?

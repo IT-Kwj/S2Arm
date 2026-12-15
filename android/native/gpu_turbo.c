@@ -5,6 +5,7 @@
 // 每 250 ms 判定一次，其余时间在条件变量上睡眠。
 #include "gpu_turbo.h"
 #include "gpu_turbo_policy.h"
+#include "idle_pace.h"
 #include "system_tuning.h"
 #include <errno.h>
 #include <pthread.h>
@@ -256,11 +257,12 @@ static void *gpu_turbo_main(void *arg) {
         if (k != kick) { kick = k; next_tick = 0; }
         if (now >= next_tick) {
             gq_poll(&gq, now);
+            const int idle_now = s2a_idle_is_active();
             const struct s2a_turbo_in in = {
                 .now_ns = now,
                 .frames = atomic_load_explicit(&g_frames, memory_order_relaxed),
-                .period_ns = s2a_android_session_period_ns(),   // 本局最短周期，不是当前周期（system_tuning.h）
-                .mode = unavailable ? S2A_TURBO_OFF : read_gpu_mode(),
+                .period_ns = idle_now ? 33333333ULL : s2a_android_session_period_ns(),
+                .mode = (unavailable || idle_now) ? S2A_TURBO_OFF : read_gpu_mode(),
                 .foreground = atomic_load(&g_fg), .surface = atomic_load(&g_surface), .stopped = atomic_load(&g_stop),
                 .fq_work = gq.work, .fq_time = gq.time, .max_khz = gq.max_khz,
             };

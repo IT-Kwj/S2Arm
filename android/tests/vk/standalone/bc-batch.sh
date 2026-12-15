@@ -6,7 +6,7 @@ set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
 out="$repo/build/vk-bc-batch"
 mkdir -p "$out"
-build=$(mktemp -d)
+build="$out/src"; rm -rf "$build"; mkdir -p "$build"   # 固定目录：生成的源在这里编，随机目录名会进编译缓存的键，每档都重编
 trap 'rm -rf "$build"' EXIT
 : "${S2A_LAVAPIPE_ICD:?lavapipe required}" "${S2A_VK_LAYER_DIR:?validation required}"
 inc=()
@@ -61,7 +61,7 @@ int bc_batch_fixture_shadow_unwrap(nvn_gpu_cmd ch, nvn_gpu_tex src_tex, nvn_gpu_
         if (!bc_shadow_ensure_ex(c, target, total, g.bc_batch_on)) return 0;
         for (uint32_t layer = 0; layer < layers && rc_is(c->sticky, NVN_GPU_OK); layer++) {
             const uint64_t at = offset + (uint64_t)layer * plane;
-            if (!bc_record_slice_ex(c, target, t->bc_sbuf, at, ((uint64_t)h + 3) / 4, row, at, row,
+            if (!bc_record_slice_ex(c, target, t->bc_sbuf, t->bc_soff + at, ((uint64_t)h + 3) / 4, row, at, row,
                                     l, layer, (VkOffset3D){0}, (VkExtent3D){w, h, 1}, 0, BC_SRC_GPU_BUF))
                 return 0;
         }
@@ -78,6 +78,7 @@ compile() {
 }
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR"
 export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_VALIDATE_SYNC=1
+. "$repo/android/tests/vk/profile_env.sh"
 export S2A_VK_BC_DECODE=force
 unset VK_LAYER_ENABLES
 run() {

@@ -50,6 +50,7 @@
 入	pack/ue_pak.py
 入	runtime/src/glslc_tool.c
 入	runtime/src/oodle_tool.c
+入	pack/gamedec/Glslc.cs	GLSLC 模式：执行游戏自带编译器出着色器二进制
 入	pack/gamedec/Guest.cs
 入	pack/gamedec/Locate.cs
 入	pack/gamedec/Nso.cs

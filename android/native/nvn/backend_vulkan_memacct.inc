@@ -10,7 +10,7 @@
 #define MA_STEP (256ull << 20)
 #define MA_SLOTS (1u << 17)
 static const char *const ma_names[NVK_MA_N] = {
-    "tex", "tex-bcdec", "bc-decode-dst", "bc-staging", "bc-shadow", "upload-staging", "frontend-buf", "wsi", "other",
+    "tex", "tex-bcdec", "bc-decode-dst", "bc-staging", "bc-shadow", "upload-staging", "frontend-buf", "wsi", "buf-pre", "other",
 };
 static struct { VkDeviceMemory m; uint64_t bytes; uint32_t cat; } g_ma_tab[MA_SLOTS];
 static pthread_mutex_t g_ma_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -258,3 +258,10 @@ static VKAPI_ATTR void VKAPI_CALL ma_vkFreeMemory(VkDevice d, VkDeviceMemory m, 
 }
 #undef vkFreeMemory
 #define vkFreeMemory ma_vkFreeMemory
+// 放弃段的直接释放（nvn_vk_dq.inc 的 dq_raw_free_memory，绕过两级回放的包装）定义在本文件之前、不走上面的重定向：同样先出账，
+//   否则放弃段里释放的缓冲显存永远留在账上，句柄被驱动再分出去时表里还多一条同句柄的旧项。
+static void ma_dq_raw_free_memory(VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a) {
+    if (m) nvn_vk_memacct_free(m);
+    dq_raw_free_memory(d, m, a);
+}
+#define dq_raw_free_memory ma_dq_raw_free_memory

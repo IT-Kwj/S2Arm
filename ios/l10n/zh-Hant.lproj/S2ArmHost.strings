@@ -221,6 +221,13 @@
 "vpad.menu.volume" = "聲音";
 "vpad.volume.mute" = "靜音";
 "vpad.menu.rumble.note" = "手機馬達和手把共用；選擇強度時會以該強度震一下";
+"vpad.padMotor.title" = "手把震了嗎？";
+"vpad.padMotor.message" = "剛才試著讓手把震了一下。有些手把裡沒有馬達，可以改成由手機來震。";
+"vpad.padMotor.yes" = "震了";
+"vpad.padMotor.no" = "沒震，改用手機震";
+"vpad.padMotor.again" = "再震一次";
+"vpad.padMotor.back" = "改回手把震動";
+"vpad.padMotor.back.note" = "這支手把的震動現在由手機代勞";
 "vpad.menu.saves" = "存檔管理";
 "vpad.menu.stickFixed.note" = "關閉 = 以手指按下的位置為中心";
 "vpad.menu.stickTuning" = "手感微調…";
@@ -718,6 +725,10 @@
 "kbd.mouse.recenter" = "停手後視角回正";
 "kbd.mouse.use" = "使用滑鼠 / 觸控式軌跡板";
 "kbd.mouse.offNote" = "已關閉：按一下觸控式軌跡板就像手指碰螢幕，可以叫出虛擬按鍵和設定齒輪；滑鼠按鍵和移動都不會傳給遊戲。";
+"kbd.advanced" = "進階";
+"kbd.raw" = "把鍵盤原樣交給遊戲";
+"kbd.raw.note" = "只給打字、程式設計這類必須用鍵盤玩的遊戲開啟。";
+"kbd.raw.onNote" = "已開啟：鍵盤按鍵原樣交給遊戲，上面「手把按鍵」「搖桿」裡的鍵盤設定這時不生效；滑鼠照常。";
 "kbd.mouseButton.0" = "左鍵";
 "kbd.mouseButton.1" = "右鍵";
 "kbd.mouseButton.2" = "中鍵";
@@ -894,6 +905,11 @@
 "onphonePack.keys.title" = "選擇 prod.keys 金鑰檔案";
 "onphonePack.keys.body" = "出包要用從你自己主機匯出的金鑰。選好 prod.keys 檔案後，S2Arm 會在這台 iPhone 上留一份。";
 "onphonePack.keys.pick" = "選擇 prod.keys…";
+"onphonePack.keys.bad.title" = "這不是金鑰檔案";
+"onphonePack.keys.bad.body" = "選取的檔案裡沒有打包要用的金鑰，沒有存下。請選從你自己主機匯出的 prod.keys（文字檔，通常幾十 KB）。";
+"onphonePack.keys.saved" = "金鑰已匯入";
+"onphonePack.src.next" = "接下來選遊戲檔案。";
+"onphonePack.src.pick" = "選擇遊戲檔案…";
 "onphonePack.fail.stage" = "「%s」沒做完：%s";
 "onphonePack.fail.detail" = "讀寫 %s 失敗";
 "onphonePack.fail.python" = "這份 App 裡的出包元件起不來（詳情在診斷包裡）";

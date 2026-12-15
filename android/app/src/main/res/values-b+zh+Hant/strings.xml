@@ -260,9 +260,18 @@
     <string name="mods_note_empty">「%1$s」的 romfs 是空的，沒收</string>
     <string name="mods_note">mod 下次啟動生效，按資料夾名稱順序疊加，後面的覆蓋前面的；取消勾選即關閉。改 mod 前先結束遊戲。</string>
     <string name="touch_appearance_opacity">按鍵不透明度</string>
+    <string name="touch_menu_page_auto">觸控按鍵頁：自動（目前 %1$s）</string>
+    <string name="touch_menu_page_locked">觸控按鍵頁：%1$s（點一下換下一頁）</string>
     <string name="touch_appearance_smaller">縮小</string>
     <string name="touch_appearance_larger">放大</string>
     <string name="touch_appearance_opacity_value">%1$d%%</string>
+    <string name="touch_key_title">%1$s 鍵</string>
+    <string name="touch_key_size">大小</string>
+    <string name="touch_key_opacity">不透明度</string>
+    <string name="touch_key_hide">隱藏這個按鍵</string>
+    <string name="touch_key_reset">重設這個按鍵</string>
+    <string name="touch_key_hint">拖動以調整位置；點一個按鍵可單獨調整大小 / 不透明度（只對這款遊戲生效）</string>
+    <string name="touch_key_value">%1$s %2$d%%</string>
     <string name="cpatch_title">社群修補檔</string>
     <string name="cpatch_notice">滿屏和高幀率會增加負載和耗電量，換取更好的遊玩體驗；低階裝置請依需要開關。</string>
     <string name="cpatch_footer">變更會在下次啟動遊戲時生效</string>
@@ -305,11 +314,33 @@
     <string name="game_language_restart">下次開啟這款遊戲時生效。</string>
     <string name="game_language_fallback">這款不支援%1$s，啟動時用%2$s。</string>
     <string name="game_language_got_it">我知道了</string>
+    <!-- App 界面语言（UiLanguageSettings，文案同 iOS settings.language.*） -->
+    <string name="ui_language">介面語言</string>
+    <string name="ui_language_item">介面語言：%1$s</string>
+    <string name="ui_language_system">跟隨系統</string>
+    <string name="ui_language_zh_hans">简体中文</string>
+    <string name="ui_language_zh_hant">繁體中文</string>
+    <string name="ui_language_en">English</string>
+    <string name="ui_language_ja">日本語</string>
+    <string name="ui_language_es">Español</string>
+    <string name="ui_language_fr">Français</string>
+    <string name="ui_language_restart">關閉 S2Arm 再重新開啟後生效。</string>
+    <string name="ui_language_save_failed">介面語言沒存下來。</string>
     <!-- 游戏音量（GameVolumeSettings，文案同 iOS vpad.menu.volume / vpad.volume.mute） -->
     <string name="game_volume">聲音</string>
     <string name="game_volume_item">聲音：%1$s</string>
     <string name="game_volume_mute">靜音</string>
     <string name="game_volume_save_failed">這款的聲音設定沒存下來。</string>
+    <!-- 震动强度档位（GameRumbleSettings，文案同 iOS vpad.rumble.strength / vpad.rumble.level.0–5） -->
+    <string name="rumble_strength">震動強度</string>
+    <string name="rumble_strength_item">震動強度：%1$s</string>
+    <string name="rumble_level_0">弱</string>
+    <string name="rumble_level_1">較弱</string>
+    <string name="rumble_level_2">標準</string>
+    <string name="rumble_level_3">較強</string>
+    <string name="rumble_level_4">強</string>
+    <string name="rumble_level_5">震到爆</string>
+    <string name="rumble_strength_save_failed">這款的震動強度沒存下來。</string>
     <string name="cheats_title">金手指</string>
     <string name="cheats_import">匯入 txt</string>
     <string name="cheats_footer">逐條開啟，約 1 秒生效，不需重新啟動。金手指可能影響存檔，建議先備份。</string>
@@ -407,6 +438,7 @@
     <string name="odpack_pick_folder">選擇遊戲資料夾</string>
     <string name="odpack_change_folder">換資料夾</string>
     <string name="odpack_pick_keys_note">這個資料夾裡沒有 prod.keys，請選一下你的 prod.keys 檔案。</string>
+    <string name="odpack_wrong_keys_note">你選的不是 prod.keys，請重新選你的 prod.keys 檔案。</string>
     <string name="odpack_scanning">正在讀取遊戲資料夾…</string>
     <string name="odpack_no_games">%1$s 裡沒有 .nsp / .xci / .nsz / .xcz 檔案</string>
     <string name="odpack_space">原檔共 %1$s。出包過程中還需要約 %2$s 可用空間（手機目前剩 %3$s）；空間不足會在中途報錯停止。</string>
@@ -430,6 +462,9 @@
     <!-- #2921 游戏库这款的「满屏」开关：逐字同 iOS settings.toggle.fullscreen / settings.fullscreen.patchNote -->
     <string name="settings_toggle_fullscreen">滿屏</string>
     <string name="settings_fullscreen_patch_note">社區滿屏補丁接管</string>
+    <string name="settings_fps_title">幀率</string>
+    <string name="settings_fps_patch_note">社區補丁接管 · 最高 %1$d 幀</string>
+    <string name="settings_patch_note">社區補丁接管</string>
     <string name="game_back_confirm">再按一次返回鍵退出遊戲</string>
     <!-- #2926 第三方驅動程式匯入 / GPU 就緒檢查（ahearnlam） -->
     <string name="gpu_driver_import">匯入第三方驅動程式…</string>

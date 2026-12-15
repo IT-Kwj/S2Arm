@@ -261,12 +261,27 @@ _NOP, _BRA, _EXIT = 0x50b0000000070f00, (0xe2400fffff87000f, 0xe2400fffff07000f)
 def code_ok(code, ctl):
     """候选机器码像不像这个控制段的指令区：控制段 +0x700 记着指令区终点（其后是常量段 c1）；指令区去掉末尾的 0 之后最后一个字是 NOP 或跳回自身，且区内有 EXIT。
     四款已知真着色器 37661 支全部满足（10-17 核过）；把相邻的字符串表 / 别的着色器尾巴当机器码配出来的幽灵过不了"""
-    import struct as _s
-    c1o = _s.unpack_from('<I', ctl, 0x700)[0]
-    if not (16 <= c1o <= len(code)) or c1o % 8: return False
-    W = list(_s.unpack_from('<%dQ' % (c1o // 8), code, 0))
-    while W and W[-1] == 0: W.pop()
-    return bool(W) and (W[-1] == _NOP or W[-1] in _BRA) and _EXIT in W
+    return code_ok_at(code, 0, len(code), ctl)
+def code_ok_at(data, at, dn, ctl):
+    """同 code_ok，候选是 data[at:at + dn]，原地分块看、不整段切出来。大文件里的压缩数据会碰巧带着控制段标记，后面的长度是乱数、可达几个 GB：
+    原先整段复制再拆成 Python 整数列表（每 8 字节约 40 字节），一款 7.3 万支着色器的游戏单个抽取进程涨过 18 GB，16 GB 的电脑出不成包（12-13）"""
+    c1o = struct.unpack_from('<I', ctl, 0x700)[0]
+    if not (16 <= c1o <= dn) or c1o % 8: return False
+    e = c1o   # 指令区去掉末尾全 0 的字之后的终点
+    while e:
+        lo = max(0, e - 0x10000); t = bytes(data[at + lo:at + e]).rstrip(b'\0')
+        if t: e = lo + (len(t) + 7) // 8 * 8; break
+        e = lo
+    if not e: return False
+    w = struct.unpack('<Q', bytes(data[at + e - 8:at + e]))[0]
+    if w != _NOP and w not in _BRA: return False
+    x = struct.pack('<Q', _EXIT)
+    for lo in range(0, e, 0x10000):   # 块起点按 8 对齐：一个字不会跨块
+        t = bytes(data[at + lo:at + min(lo + 0x10000, e)]); i = t.find(x)
+        while i >= 0:
+            if i % 8 == 0: return True
+            i = t.find(x, i + 1)
+    return False
 def rec_hdr(data, c, cn, dn):
     """控制段前紧贴的 32 字节记录头（11-02 World War Z initial.pak 的 *.sdc 解压后，每支一条）：4 个 u64，相对记录起点 r0 = c − 0x20：
     [控制段偏移 = 0x20][控制块长 ≥ 控制段自报长][机器码长 = 控制段 +0x704][机器码偏移 ≥ 0x20 + 控制块长]。控制块比控制段多 0x18 字节的那些（WWZ 7 支里 5 支），
@@ -279,7 +294,7 @@ def rec_hdr(data, c, cn, dn):
     if o != 0x20 or not (cn <= cb <= cn + 0x100) or n != dn or co < 0x20 + cb or co > 0x20 + cb + 0x100: return None
     r = c - 0x20 + co
     if r + dn > len(data): return None
-    return r if data[r:r + 4] in (bytes.fromhex('78563412'), bytes.fromhex('79563412')) or code_ok(data[r:r + dn], data[c:c + cn]) else None
+    return r if data[r:r + 4] in (bytes.fromhex('78563412'), bytes.fromhex('79563412')) or code_ok_at(data, r, dn, data[c:c + cn]) else None
 def scan_adj(path, data, rows, blobs, stat, tag='adj', owned=frozenset()):
     """控制段与自己的机器码紧挨着：正向（暗黑三：控制段后紧跟 78563412 开头的机器码）或反向（暗黑2 SHAD 包：机器码紧贴在控制段之前）。
     控制段自带长度（+0x20）与机器码长度（+0x704），只认长度恰好接上的一对，不两两乱配。
@@ -300,14 +315,14 @@ def scan_adj(path, data, rows, blobs, stat, tag='adj', owned=frozenset()):
     # 「机器码在前」背靠背排的（11-02 Unravel Two 的 PhyreEngine 集群：机器码 1、控制段 1、机器码 2、控制段 2…）：控制段后面带头的是下一支的机器码，按正向带头会切给上一支，
     #   出幽灵键、丢真着色器；「控制段在前」的（暗黑三 / 怪猎崛起）两支长度相同时前面也恰好是一段像样的机器码。两头都像的分不出，按这段字节里只有一头像的控制段多数定方向：
     #   反向（前面紧贴一段带头、像指令的机器码）多才对两头都像的取前面那段，正向多或一样多照旧取后面
-    def rev_ok(c, cn, dn): return 0 < dn <= c and data[c - dn:c - dn + 4] in (HDR[:4], bytes.fromhex('79563412')) and code_ok(data[c - dn:c], data[c:c + cn])
+    def rev_ok(c, cn, dn): return 0 < dn <= c and data[c - dn:c - dn + 4] in (HDR[:4], bytes.fromhex('79563412')) and code_ok_at(data, c - dn, dn, data[c:c + cn])
     vote = 0
     for m in re.finditer(bytes.fromhex('3412769801000000'), data):
         c = m.start()
         if c in owned or c + 0x708 > len(data): continue
         cn, dn = struct.unpack_from('<I', data, c + 0x20)[0], struct.unpack_from('<I', data, c + 0x704)[0]
         if not (0x708 <= cn <= 0x100000) or c + cn > len(data): continue
-        f = data[c + cn:c + cn + 16] == HDR and c + cn + dn <= len(data) and code_ok(data[c + cn:c + cn + dn], data[c:c + cn]); r = rev_ok(c, cn, dn)
+        f = data[c + cn:c + cn + 16] == HDR and c + cn + dn <= len(data) and code_ok_at(data, c + cn, dn, data[c:c + cn]); r = rev_ok(c, cn, dn)
         vote += (r and not f) - (f and not r)
     rev_first = vote > 0
     for m in re.finditer(bytes.fromhex('3412769801000000'), data):
@@ -322,10 +337,10 @@ def scan_adj(path, data, rows, blobs, stat, tag='adj', owned=frozenset()):
         if fwd and rev_first and rev_ok(c, cn, dn): fwd = False   # 这段字节是「机器码在前」背靠背排的：两头都像时取前面那段（见 rev_first）
         if fwd: code = data[c + cn:c + cn + dn]; used.add(c + cn)   # 正向带头（暗黑三 / 怪猎崛起 SDF 的图形着色器）
         elif (r := rec_hdr(data, c, cn, dn)) is not None: code = data[r:r + dn]; used.add(r)   # 控制段前紧贴 32 字节记录头、头里写着机器码偏移（World War Z .sdc）
-        elif 8 + dn <= c and struct.unpack_from('<I', data, c - 4)[0] == cn and struct.unpack_from('<I', data, c - 8 - dn)[0] == dn and code_ok(data[c - 4 - dn:c - 4], ctl):
+        elif 8 + dn <= c and struct.unpack_from('<I', data, c - 4)[0] == cn and struct.unpack_from('<I', data, c - 8 - dn)[0] == dn and code_ok_at(data, c - 4 - dn, dn, ctl):
             code = data[c - 4 - dn:c - 4]   # 两段都带 u32 长度前缀、机器码在前：[机器码长][机器码][控制段长][控制段]（UE4 Switch 着色器条目，八方旅人2，见 scan_ue）
-        elif 0 < dn <= c and code_ok(data[c - dn:c], ctl): code = data[c - dn:c]   # 反向：机器码紧贴在控制段之前（暗黑2 SHAD 包）
-        elif c + cn + dn <= len(data) and code_ok(data[c + cn:c + cn + dn], ctl): code = data[c + cn:c + cn + dn]   # 正向无头：计算着色器紧跟控制段（怪猎崛起 SDF）
+        elif 0 < dn <= c and code_ok_at(data, c - dn, dn, ctl): code = data[c - dn:c]   # 反向：机器码紧贴在控制段之前（暗黑2 SHAD 包）
+        elif c + cn + dn <= len(data) and code_ok_at(data, c + cn, dn, ctl): code = data[c + cn:c + cn + dn]   # 正向无头：计算着色器紧跟控制段（怪猎崛起 SDF）
         else: pend.append((c, ctl, dn)); continue
         put(c, ctl, code, '')
     # 控制段与机器码分表存放（异度之刃3 模型里的着色器表：一组控制段挨着放、机器码按同样顺序挨着放在后面，靠偏移表互指）：挨着找不到的控制段
@@ -335,7 +350,7 @@ def scan_adj(path, data, rows, blobs, stat, tag='adj', owned=frozenset()):
         for c, ctl, dn in pend:
             for k in range(j, len(hs)):
                 h = hs[k]; nxt = hs[k + 1] if k + 1 < len(hs) else len(data)   # 机器码按表挨着放：配上的段不能越过下一个未认领的头（越过一定是配错，着色器线审）
-                if h + dn <= nxt and code_ok(data[h:h + dn], ctl): put(c, ctl, data[h:h + dn], 'tbl'); j = k + 1; nt += 1; break
+                if h + dn <= nxt and code_ok_at(data, h, dn, ctl): put(c, ctl, data[h:h + dn], 'tbl'); j = k + 1; nt += 1; break
             else: stat['相邻但机器码不像指令（丢弃）'] += 1
         if nt: stat['分表配对'] += nt
     stat['相邻控制段+机器码'] += n
@@ -1304,7 +1319,9 @@ if __name__ == '__main__':
         flush(blobs, outdir)
     # 各进程的 p<进程号>.pk 合成一份 p0.pk：同键取 (控制段, 机器码) 字节序最小、记录按键排序——产物与 J / 进程号 / 写盘先后无关（见 srcpack.py 头注）
     import srcpack
-    srcpack.consolidate(outdir)
+    try: srcpack.consolidate(outdir)
+    except BaseException:   # 扫都扫完了、只差收尾：这一路整步作废，把作废了几支说出来（graphics/tools/direct/extract.py 据此报「缺 N 支」）
+        print(f'【红】着色器已抽到 {len({r[0] for r in rows})} 支，收尾没做成', file=sys.stderr, flush=True); raise
     # 同键多来源（多内容键的各份来自不同文件）取 (阶段, 来源, 变体号) 最小的一行：只依赖行内容，不依赖合并次序（次序随 J 变）
     uniq = {}
     for key, st, src, v in rows:

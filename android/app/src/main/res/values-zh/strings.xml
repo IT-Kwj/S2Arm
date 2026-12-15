@@ -283,9 +283,18 @@
     <string name="mods_note_empty">「%1$s」的 romfs 是空的，没收</string>
     <string name="mods_note">mod 下次起局生效，按文件夹名顺序叠，后面的覆盖前面的；取消勾选即关闭。改 mod 前先结束游戏。</string>
     <string name="touch_appearance_opacity">按键不透明度</string>
+    <string name="touch_menu_page_auto">触屏键位页：自动（当前 %1$s）</string>
+    <string name="touch_menu_page_locked">触屏键位页：%1$s（点一下换下一页）</string>
     <string name="touch_appearance_smaller">缩小</string>
     <string name="touch_appearance_larger">放大</string>
     <string name="touch_appearance_opacity_value">%1$d%%</string>
+    <string name="touch_key_title">%1$s 键</string>
+    <string name="touch_key_size">大小</string>
+    <string name="touch_key_opacity">不透明度</string>
+    <string name="touch_key_hide">隐藏这个键</string>
+    <string name="touch_key_reset">复位这个键</string>
+    <string name="touch_key_hint">拖动调位置；点一个按键单独调大小 / 不透明度（只对这款游戏生效）</string>
+    <string name="touch_key_value">%1$s %2$d%%</string>
     <!-- #528 第 13 项：游戏库「社区补丁…」（CommunityPatches / CommunityPatchSettings）。cpatch_* 逐字同 iOS ios/l10n 的 cpatch.*（%@ 写成 %1$s …）；cpatch_open / cpatch_load_failed 安卓自己的 -->
     <string name="cpatch_title">社区补丁</string>
     <string name="cpatch_notice">满屏和高帧率会增加负载和耗电，换取更好的游玩体验；低配设备请按需开关。</string>
@@ -330,11 +339,33 @@
     <string name="game_language_restart">下次打开这款游戏时生效。</string>
     <string name="game_language_fallback">这款不支持%1$s，起局用%2$s。</string>
     <string name="game_language_got_it">知道了</string>
+    <!-- App 界面语言（UiLanguageSettings，文案同 iOS settings.language.*） -->
+    <string name="ui_language">界面语言</string>
+    <string name="ui_language_item">界面语言：%1$s</string>
+    <string name="ui_language_system">跟随系统</string>
+    <string name="ui_language_zh_hans">简体中文</string>
+    <string name="ui_language_zh_hant">繁體中文</string>
+    <string name="ui_language_en">English</string>
+    <string name="ui_language_ja">日本語</string>
+    <string name="ui_language_es">Español</string>
+    <string name="ui_language_fr">Français</string>
+    <string name="ui_language_restart">关掉 S2Arm 再重新打开后生效。</string>
+    <string name="ui_language_save_failed">界面语言没存下来。</string>
     <!-- 游戏音量（GameVolumeSettings，文案同 iOS vpad.menu.volume / vpad.volume.mute） -->
     <string name="game_volume">声音</string>
     <string name="game_volume_item">声音：%1$s</string>
     <string name="game_volume_mute">静音</string>
     <string name="game_volume_save_failed">这款的声音设置没存下来。</string>
+    <!-- 震动强度档位（GameRumbleSettings，文案同 iOS vpad.rumble.strength / vpad.rumble.level.0–5） -->
+    <string name="rumble_strength">震动强度</string>
+    <string name="rumble_strength_item">震动强度：%1$s</string>
+    <string name="rumble_level_0">弱</string>
+    <string name="rumble_level_1">较弱</string>
+    <string name="rumble_level_2">标准</string>
+    <string name="rumble_level_3">较强</string>
+    <string name="rumble_level_4">强</string>
+    <string name="rumble_level_5">震爆我</string>
+    <string name="rumble_strength_save_failed">这款的震动强度没存下来。</string>
     <!-- 金手指面板（CheatsPanel，同 iOS ios/vpad_cheats.m）：逐字同 iOS ios/l10n 的 cheats.*（%@ 写成 %1$s、%2$s），cheats_delete 同 common.delete -->
     <string name="cheats_title">金手指</string>
     <string name="cheats_import">导入 txt</string>
@@ -427,6 +458,7 @@
     <string name="odpack_pick_folder">选择游戏目录</string>
     <string name="odpack_change_folder">换目录</string>
     <string name="odpack_pick_keys_note">这个目录里没有 prod.keys，请选一下你的 prod.keys 文件。</string>
+    <string name="odpack_wrong_keys_note">你选的不是 prod.keys，请重新选你的 prod.keys 文件。</string>
     <string name="odpack_scanning">正在读游戏目录…</string>
     <string name="odpack_no_games">%1$s 里没有 .nsp / .xci / .nsz / .xcz / .nup 文件</string>
     <string name="odpack_space">原件共 %1$s。出包过程中还要约 %2$s 空闲空间（手机现在剩 %3$s）；空间不够会在中途报错停下。</string>
@@ -450,6 +482,9 @@
     <!-- #2921 游戏库这款的「满屏」开关：逐字同 iOS settings.toggle.fullscreen / settings.fullscreen.patchNote -->
     <string name="settings_toggle_fullscreen">满屏</string>
     <string name="settings_fullscreen_patch_note">社区满屏补丁接管</string>
+    <string name="settings_fps_title">帧率</string>
+    <string name="settings_fps_patch_note">社区补丁接管 · 最高 %1$d 帧</string>
+    <string name="settings_patch_note">社区补丁接管</string>
     <string name="game_back_confirm">再按一次返回键退出游戏</string>
     <string name="gpu_driver_import">导入第三方驱动…</string>
     <string name="gpu_driver_zip">从 zip 包导入</string>

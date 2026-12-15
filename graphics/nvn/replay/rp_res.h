@@ -161,7 +161,7 @@ void rp_view_track_note(int cpu);
 void rp_view_pin_end(void);
 // 标量采样的可选预绑定。开始时同时钉住视图并取代际，结束时只认证仍在登记表里的原视图。
 struct rp_sample_stamp {
-    uint64_t registry, storage, content, dirty, mapping, segment, failed_upload, blocked;
+    uint64_t registry, storage, content, dirty, lser, mapping, segment, failed_upload, blocked;
 };
 struct rp_sample_slot {
     nvn_gpu_view view;
@@ -216,6 +216,22 @@ int rp_tex_is_read(const tex_t *t, const struct rp_pass_read *reads, int n);
 int rp_tex_storage_aliases(const tex_t *a, const tex_t *b);
 // 会话收尾：放掉全部后端对象、清表。
 void rp_res_reset(void);
+// 跨局首用贴图预上传（rp_tex_pre.inc）
+struct rp_tex_pre_stats {
+    int mode, on, stopped;
+    uint32_t loaded, candidates, cold_candidates, ready;
+    uint64_t cap_bytes, done_bytes;
+    uint64_t polls, miss;
+    uint64_t pre_n, pre_bytes, pre_ns;
+    uint64_t hit_n, hit_bytes;
+    uint64_t mem_held_frames;
+    uint64_t rec_frames, save_count, saved_entries;
+};
+void rp_tex_pre_reg(const tex_t *t);
+void rp_tex_pre_tick(void);
+void rp_tex_pre_frame_end(void);
+void rp_tex_pre_stop_flush(void);
+void rp_tex_pre_get_stats(struct rp_tex_pre_stats *out);
 // 读数（单测 / 内存账）
 int rp_res_tex_built(void);      // 已建的后端贴图个数
 int rp_res_tex_serials(void);    // 已解析的贴图对象个数（多个对象可共用一份存储）

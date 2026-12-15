@@ -25,6 +25,7 @@ build() {   # $1 = 产物名，$2 = 后端目录（正式源码或改坏的副�
 }
 build test "$repo/android/native/nvn"
 export VK_ICD_FILENAMES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+. "$repo/android/tests/vk/profile_env.sh"
 export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
 failed=0
 for dq in 0 1; do
@@ -63,8 +64,8 @@ negative() {   # $1 = 名，$2 = 期望命中的红行（grep -E）
         echo "【负对照开始】"; tail -n 30 "$out/neg-$1.log"; echo "【负对照结束】"; failed=1
     else
         echo "【负对照开始】"
-        echo "feedback-snap-pool negative $1: PASS（用例红 $(grep -c '^  【红】' "$out/neg-$1.log") 行，含预期行）"
-        grep '^  【红】' "$out/neg-$1.log"
+        echo "负对照·预期：feedback-snap-pool negative $1 抓到（用例红 $(grep -c '^  【红】' "$out/neg-$1.log") 行，含预期行）"
+        grep '^  【红】' "$out/neg-$1.log" | sed 's/^  【红】/  负对照·预期：/'
         echo "【负对照结束】"
     fi
 }

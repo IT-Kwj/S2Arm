@@ -111,6 +111,40 @@ namespace S2A.Services.Tests
                 }
                 finally { Ryujinx.HLE.S2AHooks.SnapForceDomainIds = null; }
             }
+            // ⑮ 随机序列对照直白模型：域对象建 / 发请求（有的建出活句柄）/ 句柄关 / 对象关，关闭可以迟到（号先被重新分走、记账后到）。
+            //   判据（不看被测实现）：此刻开着的每个对象，建它那条和发给它的每一条都得还在日志里——少一条，恢复时重放就找不到对象
+            {
+                int lost = 0, late = 0, steps = 0; string lostAt = "";
+                for (int seed = 1; seed <= 200; seed++)
+                {
+                    var rnd = new Random(seed); var handles = new HashSet<int>(); var t = new ReqTable { HasLiveHandles = handles.Contains }; int seq = 0;
+                    t.Add(seq, new byte[1], new ReqTable.Key(1, 0)); t.Created(seq++, new ReqTable.Key(7, 0));
+                    var open = new Dictionary<int, List<int>>(); var lateCloses = new List<(int Id, int Seq)>(); const int Ids = 4;
+                    for (int i = 0; i < 400; i++, steps++)
+                    {
+                        int id = 2 + rnd.Next(Ids); var k = new ReqTable.Key(7, id);
+                        switch (rnd.Next(6))
+                        {
+                            case 0: if (!open.ContainsKey(id)) { t.Add(seq, new byte[1], new ReqTable.Key(7, 1)); t.Created(seq, k); open[id] = new List<int> { seq++ }; } break;
+                            case 1: case 2: if (open.TryGetValue(id, out var l)) { if (rnd.Next(3) == 0) handles.Add(seq); t.Add(seq, new byte[1], k); l.Add(seq++); } break;
+                            case 3: if (handles.Count > 0) { var hs = new List<int>(handles); handles.Remove(hs[rnd.Next(hs.Count)]); } break;
+                            case 4:
+                                if (!open.Remove(id)) break;
+                                int cs = seq++;
+                                if (rnd.Next(2) == 0)
+                                {   // 迟到：号放出来马上被另一条线程分走并先记账，关闭的记账后到
+                                    t.Add(seq, new byte[1], new ReqTable.Key(7, 1)); t.Created(seq, k); open[id] = new List<int> { seq++ }; lateCloses.Add((id, cs)); late++;
+                                }
+                                else { t.Add(cs, new byte[1], k); t.Close(k, cs); }
+                                break;
+                            case 5: break;
+                        }
+                        if (lateCloses.Count > 0 && rnd.Next(2) == 0) { var (lid, ls) = lateCloses[0]; lateCloses.RemoveAt(0); var lk = new ReqTable.Key(7, lid); t.Add(ls, new byte[1], lk); t.Close(lk, ls); }
+                        foreach (var kv in open) foreach (int s in kv.Value) if (!t.Has(s)) { lost++; if (lostAt == "") lostAt = $"种子 {seed} 第 {i} 步 对象 {kv.Key} 少第 {s} 条（建它的是 {kv.Value[0]}）"; }
+                    }
+                }
+                rows.Add(($"⑮ 随机 200 组 {steps} 步（迟到的关闭 {(late > 1000 ? "超过 1000" : late.ToString())} 次）：开着的对象缺的请求", "0", lost == 0 ? "0" : $"{lost}；{lostAt}"));
+            }
             // ⑪ 会话号关了会分给别的会话：克隆 8 先关、号 8 给了无关会话 → 它的域对象 3 与会话 7 的域对象 3 是两个，7 的建立（3）和 8 的建立（6）都留着；
             //   会话 7（域的最早会话）先关、克隆 8 还在、号 7 给了无关会话 → 8 的域对象 3 的建立（3）与 7 的（6）都留着，从 8 关掉只收它自己
             foreach (bool rootFirst in new[] { false, true })

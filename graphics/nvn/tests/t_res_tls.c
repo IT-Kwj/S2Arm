@@ -48,7 +48,8 @@ static void t_res_tls(void) {
     int before[5], after[5];
     test_res_tls_snapshot(VIEW_ID, dtt, before);
     expect_state("initial-sentinels", !memcmp(initial, before, sizeof initial));
-    if (sizeof(void *) == 8) expect_state("memo-size", test_res_vm_size() == 88);
+    // struct vm_ent 含 8 个 64 位字段（含新增 dirty-log lser）+ 6 个 32 位字段 + 7 个 8 位字段 = 95B 有效载荷，8B 对齐后 96B。
+    if (sizeof(void *) == 8) expect_state("memo-size", test_res_vm_size() == 96);
 
     nvn_be_sub_begin();
     res_fresh();

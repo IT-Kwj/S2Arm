@@ -372,12 +372,17 @@ uint64_t nvn_be_present(const tex_t *t, double period_s, const int crop[4]) {
     const uint64_t seq = atomic_load_explicit(&g_adpf_seq, memory_order_relaxed);
     if (!surf) { if (s2a_adpf_invisible) s2a_adpf_invisible(); }
     else if (seq && s2a_adpf_frame_end) {
-        const double ns = period_s * 1e9;
+        // 弱链接[replay]：s2a_idle_is_active（android/native/idle_pace.c；单测与其它平台不链它）
+        extern int s2a_idle_is_active(void) __attribute__((weak));
+        const double eff_period = (s2a_idle_is_active && s2a_idle_is_active() && period_s < 0.030) ? (1.0 / 30.0) : period_s;
+        const double ns = eff_period * 1e9;
         s2a_adpf_frame_end(ns > 0 && ns < 9.0e18 ? (int64_t)ns : 0, seq);
     }
     int accepted = 0;
     const uint64_t ticket = present_impl(t, period_s, crop, &accepted);
     if (surf && seq && s2a_adpf_present_result) s2a_adpf_present_result(seq, accepted);
+    // 弱链接[replay]：s2a_idle_pace_after_present（同上）
+    { extern void s2a_idle_pace_after_present(double) __attribute__((weak)); if (surf && s2a_idle_pace_after_present) s2a_idle_pace_after_present(period_s); }
     const uint64_t next = atomic_fetch_add_explicit(&g_adpf_seq, 1, memory_order_relaxed) + 1;
     if (surf && s2a_adpf_work_begin) s2a_adpf_work_begin(next);
     return ticket;
@@ -386,10 +391,13 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
 static uint64_t present_impl(const tex_t *t, double period_s, const int crop[4], int *accepted) {
     static long n; RP_TC("s2a.frame", ++n); RP_TB("s2a:present"); uint64_t r = present_impl_(t, period_s, crop, accepted); RP_TE(); return r;
 }
+// 弱链接[replay]：rp_tex_pre_frame_end
+void rp_tex_pre_frame_end(void) __attribute__((weak));
 static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4], int *accepted) {   // period_s：交给回写暂存自动选择（nvn_gpu_land_auto_present）
     const int perf_diag = rp_perf_refresh();
     rp_pool_stats_frame();   // 池统计（开关 pool_stats；关着每帧只读一次开关，回放与池查找路径不动）
     rp_tm_frame_end();   // 一帧结束：刚结束的是采样帧就记一帧，再定下一帧要不要逐步计时（分时抽样，#1103）
+    if (rp_tex_pre_frame_end) rp_tex_pre_frame_end();
     pthread_mutex_lock(&g_pmu);
     uint64_t ticket = ++g_ticket; double zero = 0;
     __atomic_store(&g_shown[ticket % PT_RING], &zero, __ATOMIC_RELEASE);
@@ -676,13 +684,14 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
                 { uint64_t bt_tot = 0, bt_be = 0, bt_n = 0; rp_bind_tm_take(&bt_tot, &bt_be, &bt_n);
                   uint64_t bt_drv = 0, bt_buf = 0, bt_rest = 0; rp_bind_tm_take2(&bt_drv, &bt_buf, &bt_rest);
                   uint64_t bt_alloc = 0, bt_copy = 0; rp_bind_tm_take3(&bt_alloc, &bt_copy);
-                  snprintf(b, sizeof b, "分时（绑定重建，每帧）：重建 %.0f 次共 %.2f 毫秒（交后端 %.2f；暂存与构造 %.2f，其中驱动段 %.2f、常量缓冲与支持块 %.2f、其它 %.2f；暂存里申请 %.2f、拷贝 %.2f）；常量缓冲暂存 %.0f 次共 %.0f KB（去重后真落暂存 %.0f KB；其中程序自带常量段 %.0f 次；交后端异步填 %.0f 次、改内存前等填完 %.0f 次（代拷 %.0f 笔共 %.0f KB、撞上录制线程正在拷 %.0f 次）；有还没落地的 GPU 写、直接绑镜像 %.0f 次）、段内切片表命中 %.0f 块；改 / 拷游戏内存的命令改在 GPU 上做 %.0f 次",
+                  snprintf(b, sizeof b, "分时（绑定重建，每帧）：重建 %.0f 次共 %.2f 毫秒（交后端 %.2f；暂存与构造 %.2f，其中驱动段 %.2f、常量缓冲与支持块 %.2f、其它 %.2f；暂存里申请 %.2f、拷贝 %.2f）；常量缓冲暂存 %.0f 次共 %.0f KB（去重后真落暂存 %.0f KB；其中程序自带常量段 %.0f 次；交后端异步填 %.0f 次、改内存前等填完 %.0f 次（代拷 %.0f 笔共 %.0f KB、撞上录制线程正在拷 %.0f 次）；有还没落地的 GPU 写、直接绑镜像 %.0f 次）、段内切片表命中 %.0f 块；改 / 拷游戏内存的命令改在 GPU 上做 %.0f 次；常量缓冲预解析沿用 %.0f 次",
                            (double)bt_n / f, (double)bt_tot / 1e6 / f, (double)bt_be / 1e6 / f, (double)(bt_tot - bt_be) / 1e6 / f,
                            (double)bt_drv / 1e6 / f, (double)bt_buf / 1e6 / f, (double)bt_rest / 1e6 / f,
                            (double)bt_alloc / 1e6 / f, (double)bt_copy / 1e6 / f,
                            (double)pf[RP_PERF_UBO_N] / f, (double)pf[RP_PERF_UBO_KB] / f, (double)pf[RP_PERF_UBO_STAGED_B] / 1024.0 / f, (double)pf[RP_PERF_UBO_C1_N] / f,
                            (double)pf[RP_PERF_UBO_FILL_N] / f, (double)pf[RP_PERF_UBO_FILL_WAIT_N] / f, (double)pf[RP_PERF_UBO_FILL_STEAL_N] / f, (double)pf[RP_PERF_UBO_FILL_STEAL_B] / 1024.0 / f, (double)pf[RP_PERF_UBO_FILL_BUSY_N] / f,
-                           (double)pf[RP_PERF_UBO_MIRROR_N] / f, (double)pf[RP_PERF_BIND_SLICE_HIT] / f, (double)pf[RP_PERF_BUF_GPU_ORDER_N] / f);
+                           (double)pf[RP_PERF_UBO_MIRROR_N] / f, (double)pf[RP_PERF_BIND_SLICE_HIT] / f, (double)pf[RP_PERF_BUF_GPU_ORDER_N] / f,
+                           (double)pf[RP_PERF_UBO_PREP_HIT] / f);
                   nvn_plat_log(NVN_PLAT_LOG_INFO, "present", b); }
                 { uint64_t hb[5]; rp_frame_gap_take(hb); uint64_t ht = hb[0] + hb[1] + hb[2] + hb[3] + hb[4]; if (!ht) ht = 1;
                   snprintf(b, sizeof b, "分时（上屏间隔分布）：不到 29 毫秒 %.0f%%、29–37.5 毫秒 %.0f%%、37.5–46 毫秒 %.0f%%、46–54 毫秒 %.0f%%、更长 %.0f%%",

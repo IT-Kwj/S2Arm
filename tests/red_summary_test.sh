@@ -18,6 +18,7 @@ set -uo pipefail
 unset GATE_RED_FULL GATE_RED_FULL_MAX   # 门禁守护（gate2 step.sh）给每步设 GATE_RED_FULL=1：本测各用例自己点名设，不继承（12-06 main 红）
 H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d "${TMPDIR:-/tmp}/t_red_sum.XXXXXX"); trap 'rm -rf "$T"' EXIT; bad=0
 ok() { echo "通 $1"; }; no() { echo "不通 $1"; bad=1; }
+eval "$(grep '^cutc() {' "$H/tools/gate.sh")"   # show 段用 cutc 按字符截（12-12）
 eval "$(sed -n '/^# >>> show/,/^# <<< show/p' "$H/tools/gate.sh")"
 gl_put() { :; }; CUR=x; L=$T/L; mkdir -p "$L"
 sum() { printf '%s\n' "$2" > "$L/s.rc"; cp "$1" "$L/s.log"; show "" s "钩子 测试" 1800; }

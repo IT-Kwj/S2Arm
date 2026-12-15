@@ -45,6 +45,7 @@ def registry(c=None):
     """登记表按请求的引擎目录取（同其余作业模块读仓库数据的口径 c.engine / …）：引擎快照里是 Engine/pack/downstream/schemes.json"""
     engine = getattr(c, "engine", None) if c is not None else None
     return Path(engine) / "pack" / "downstream" / "schemes.json" if engine else REGISTRY
+HOST_NAMES = dict(mac="Mac", windows="Windows", linux="Linux")   # 登记表 hosts 认的电脑 → 界面上的叫法
 REQUIRED = ("id", "name", "repo", "license", "titleIds", "needs", "bundle", "targets", "copy")
 CHOICE = "downstream.json"   # 这款文件夹里记玩家的选择：{"scheme": 方案 id 或 ""（原版）, "at": 时刻}
 
@@ -83,8 +84,8 @@ def load(path=None, c=None):
             if not isinstance(t, dict) or not isinstance(t.get("tool"), str) or not t["tool"].strip():
                 raise SchemeError(f"下游方案 {s['id']} 的 targets.{plat} 要写 tool（做包工具的路径）")  # 非玩家句
             hs = t.get("hosts") or ["mac"]
-            if not isinstance(hs, list) or any(h not in ("mac", "windows") for h in hs):
-                raise SchemeError(f"下游方案 {s['id']} 的 targets.{plat}.hosts 每项只能是 mac / windows")  # 非玩家句
+            if not isinstance(hs, list) or any(h not in HOST_NAMES for h in hs):
+                raise SchemeError(f"下游方案 {s['id']} 的 targets.{plat}.hosts 每项只能是 {' / '.join(HOST_NAMES)}")  # 非玩家句
             if "package" in t and (not isinstance(t["package"], str) or not t["package"].strip()):
                 raise SchemeError(f"下游方案 {s['id']} 的 targets.{plat}.package 不能为空")  # 非玩家句
             apk = t.get("apk")
@@ -131,7 +132,7 @@ def update_of(game):
     return max(ups, key=lambda p: p["version"]) if ups else None
 
 
-HOST = "windows" if os.name == "nt" else "mac"
+HOST = "windows" if os.name == "nt" else "mac" if sys.platform == "darwin" else "linux"   # 原先 Linux 也算 mac：玩家选得了下游方案，到做包那步才失败
 
 
 PLATFORMS = ("ios", "android")   # 登记表 targets 认的平台：ios = iPhone / iPad 的独立 App 与导入包，android = 安卓的独立 APK 与导入包
@@ -143,7 +144,7 @@ def target(scheme, plat="ios"):
 
 
 def hosts(scheme, plat="ios"):
-    """这个平台能在哪些电脑上出包：登记表 targets.<plat>.hosts（mac / windows）；没写 = 只有 mac（下游做包工具要在这台电脑上跑，
+    """这个平台能在哪些电脑上出包：登记表 targets.<plat>.hosts（mac / windows / linux）；没写 = 只有 mac（下游做包工具要在这台电脑上跑，
     Windows 上能不能跑由下游包件决定，下游声明了才放开，#1272）"""
     return target(scheme, plat).get("hosts") or ["mac"]
 
@@ -164,9 +165,10 @@ def eligibility(scheme, game, lang="zh", host=None, plat="ios"):
     原因写清只支持哪一版、现在是哪一版、怎么办（lang = zh / en）。plat 缺省 ios（确认页与读库按 iPhone 的登记判）
     """
     if (host or HOST) not in hosts(scheme, plat):
+        names = [HOST_NAMES[h] for h in hosts(scheme, plat)]
         if lang == "en":
-            return False, f"{scheme['name']} can be built on a Mac only for now; use S2Arm on a Mac to choose it"
-        return False, f"{scheme['name']} 目前只能在 Mac 上出包：用 Mac 版 S2Arm 才能选它"  # 非玩家句
+            return False, f"{scheme['name']} can be built on {' / '.join(names)} only for now; use S2Arm there to choose it"
+        return False, f"{scheme['name']} 目前只能在 {' / '.join(names)} 上出包：用 {' / '.join(names)} 版 S2Arm 才能选它"  # 非玩家句
     vs = versions(scheme)
     if not vs:
         return True, ""
@@ -181,18 +183,27 @@ def eligibility(scheme, game, lang="zh", host=None, plat="ios"):
     return False, f"{scheme['name']} 只支持 {want} 更新，{f'你导入的是 {have}' if up else '你还没导入更新'}。导入 {want} 更新后可选"  # 非玩家句
 
 
+def here(scheme):
+    """这个方案在这台电脑上能出哪些平台（登记了、hosts 里有本机）"""
+    return [p for p in sorted(scheme["targets"]) if HOST in hosts(scheme, p)]
+
+
+def _judged(scheme):
+    """「能不能选」按哪个平台判：这台电脑能出的头一个；一个都出不了就拿登记的头一个，原因里会说要用哪种电脑"""
+    return (here(scheme) or sorted(scheme["targets"]) or ["ios"])[0]
+
+
 def describe(c, game, schemes=None):
     """读库时附在每款游戏上的 downstream 字段（没命中 → None）：方案、能不能选与原因、登记了哪些平台、终端、确认页文案、玩家上次的选择（None = 没选过，第一次导出弹确认页）。
     「能不能选」按本机能出的平台判（两个平台都登记时看 iPhone 那份：确认页上推荐按钮只有一个，版本要求两个平台共用）"""
     s = match(game, schemes, c)
     if not s:
         return None
-    plats = sorted(s["targets"])
-    here = [p for p in plats if HOST in hosts(s, p)]
-    ok, why = eligibility(s, game, plat=(here or plats or ["ios"])[0])
+    plat = _judged(s)
+    ok, why = eligibility(s, game, plat=plat)
     choice = read(_choice_path(c, game["id"], create=False), None)
     return dict(id=s["id"], name=s["name"], repo=s["repo"], tag=s["bundle"]["tag"], commit=s["bundle"]["commit"], license=s["license"],
-                targets=sorted(s["targets"]), eligible=ok, reason=dict(zh=why, en=eligibility(s, game, "en")[1]), copy=s["copy"],   # 界面按语言挑
+                targets=sorted(s["targets"]), here=here(s), eligible=ok, reason=dict(zh=why, en=eligibility(s, game, "en", plat=plat)[1]), copy=s["copy"],   # 界面按语言挑
                 choice=choice.get("scheme") if isinstance(choice, dict) else None)
 
 
@@ -210,7 +221,7 @@ def set_choice(c):
         raise Failure("游戏库里没有这款游戏。")
     if want:
         s = requested(c, game)
-        ok, why = eligibility(s, game)
+        ok, why = eligibility(s, game, plat=_judged(s))
         if not ok:
             raise Failure(why, code="downstream_ineligible")
     atomic(_choice_path(c, gid), dict(scheme=want, at=time.time()))
@@ -223,9 +234,11 @@ def chosen(c, gid):
     return (rec.get("scheme") or "") if isinstance(rec, dict) else ""
 
 
-def requested(c, game):
+def requested(c, game, plat=None):
     """这一单走不走下游：请求带 scheme 键就按它（"" = 原版）；不带就按玩家在确认页记下的选择（这款文件夹 downstream.json）。
-    这样各个前端（两版 Mac 启动器、出包编排的子作业、s2armctl）只管弹确认页记选择，出包 / 装机请求不用各自加字段。→ 方案或 None（原版）"""
+    这样各个前端（两版 Mac 启动器、出包编排的子作业、s2armctl）只管弹确认页记选择，出包 / 装机请求不用各自加字段。→ 方案或 None（原版）。
+    plat = 这一单出哪个平台：选择是按款记的、一次管两个平台，而方案可能只有一个平台能在这台电脑上出（例如 Linux 只出得了安卓那份）——
+    出不了的那个平台照原版出，并说明白，不拿去做到一半再失败"""
     if "scheme" in c.r:
         want = c.r.get("scheme") or ""
     else:
@@ -237,6 +250,9 @@ def requested(c, game):
         return None
     if not s or s["id"] != want:
         raise Failure("这款游戏没有这个下游方案。", code="job_failed")
+    if plat and target(s, plat) and HOST not in hosts(s, plat):
+        c.emit("message", f"{s['name']} 的{dict(ios='iPhone 版', android='安卓版')[plat]}在这台电脑上出不了，这次按原版方案处理")  # 非玩家句
+        return None
     return s
 
 
@@ -696,13 +712,13 @@ def install_android(c, serial, record):
     android, data = Path(record["androidDir"]), Path(record.get("dataDir") or "")
     adb = ax.fetch_adb(c)
     def fail(text, code="android_install_failed", reason=None):
-        raise Failure("安卓 App 已出好，装到手机没成功。", code=code, internal=str(text)[-600:],
+        raise Failure("安卓 App 已出好，装到手机没成功。", code=code, internal=str(text)[:200] + str(text)[200:][-600:],
                       facts=dict(reason=reason or ax.install_reason(str(text)), serial=serial, package=pkg))
     def sh(*argv, timeout=60):   # adb shell 把后面的参数用空格拼成一条命令交给手机上的 sh 再拆：整条先按 shell 规则引好，
         #   「D2R Mobile」这类带空格的路径才是一个参数（12-09 vivo：不引时 ls / stat 落空、旧 .holes 清不掉、rm -rf 落到 S2X/D2R 上）
         return ax._adb(adb, serial, "shell", shlex.join(argv), timeout=timeout)
     c.begin("装安卓 App", 1, 4)
-    rc, text = ax._adb(adb, serial, "install", "-r", str(apk), timeout=None)
+    rc, text = ax.adb_watch(adb, serial, "install", "-r", str(apk), limit=ax.install_limit(apk))
     if rc:
         if "INSTALL_FAILED_UPDATE_INCOMPATIBLE" in text or "signatures do not match" in text:
             raise Failure(f"手机上装着同一个包名、别的签名的 {record.get('name') or 'App'}，装不上。"
@@ -732,14 +748,14 @@ def install_android(c, serial, record):
         rc, text = sh("stat", "-c", "%s", f"{ANDROID_REMOTE}/data/{f.name}", timeout=60)
         if rc == 0 and text.strip().isdigit() and int(text.strip()) == size:   # 手机上这份大小一样：跳过
             continue
-        rc, text = ax._adb(adb, serial, "push", str(f), f"{ANDROID_REMOTE}/data/{f.name}", timeout=None)
+        rc, text = ax.adb_watch(adb, serial, "push", str(f), f"{ANDROID_REMOTE}/data/{f.name}", grows=f"{ANDROID_REMOTE}/data/{f.name}")
         if rc:
             fail(text)
     c.begin("推导入包（先删掉手机上的旧导入包）", 3, 4)
     rc, text = sh("rm", "-rf", f"{ANDROID_REMOTE}/android", timeout=120)
     if rc:
         fail(text)
-    rc, text = ax._adb(adb, serial, "push", str(android), f"{ANDROID_REMOTE}/", timeout=None)
+    rc, text = ax.adb_watch(adb, serial, "push", str(android), f"{ANDROID_REMOTE}/", grows=f"{ANDROID_REMOTE}/android")
     if rc:
         fail(text)
     c.begin("拉起 App", 4, 4)

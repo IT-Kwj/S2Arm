@@ -105,7 +105,7 @@ static inline struct shadow *shadow_lookup_locked(const uint8_t *mem) {
 }
 static uint64_t g_sync_bytes, g_sync_runs;
 static nvn_gpu_buf g_null_storage;
-static int g_gw_live;   // 所有池的未落地登记数（含正在落地的项）
+_Alignas(64) static int g_gw_live;   // 所有池的未落地登记数（含正在落地的项）
 // 有未落地 GPU 写的池（ngw > 0；正在落地的项也在 ngw 里）。rp_buf_gpu_pending 每个常量缓冲问一次、一帧上万次，
 // 绝大多数所在的池根本没有未落地的写：先比这几个池的范围，都不相交就不必找池、查镜像表。持 g_bmu 读写。
 static struct shadow **g_act; static int g_nact, g_cact, g_act_all;   // g_act_all：表长不了（内存不足），之后一律走完整判定
@@ -113,18 +113,55 @@ static struct shadow **g_act; static int g_nact, g_cact, g_act_all;   // g_act_a
 //   回放线程上这把锁的加解锁约占 4%。写者都已持 g_bmu：每次改表后按序号锁（seqlock）发布一份 [起点, 长度] 表；
 //   读者不加锁读，读前读后序号相同且为偶数才用，否则回落锁内原判定。表满（> ACTR_N）或 g_act_all 时发布「一律走完整判定」。
 #define ACTR_N 64
-static uint64_t g_actr_lo[ACTR_N], g_actr_sz[ACTR_N]; static int g_actr_n; static unsigned g_actr_seq;   // g_actr_n：-1 = 一律相交
+struct actr_range { uint64_t lo, sz; };
+static struct {
+    unsigned seq;
+    int n;   // -1 = 一律相交
+    uint64_t min_lo, max_last;
+    _Alignas(64) struct actr_range ranges[ACTR_N];
+} g_actr;
+#if defined(__aarch64__) && defined(__clang__)
+#if !__has_feature(thread_sanitizer) && !__has_feature(address_sanitizer)
+#define ACTR_PAIR_LOAD 1
+#endif
+#endif
+static inline struct actr_range actr_load(const struct actr_range *r) {
+    struct actr_range out;
+#ifdef ACTR_PAIR_LOAD
+    // 两次对齐的 64 位读可由 ldp 一起发出。两半来自同一版由调用方的序号前后验保证。
+    __asm__ volatile("ldp %0, %1, %2" : "=&r"(out.lo), "=&r"(out.sz) : "Q"(*r) : "memory");
+#else
+    // 保留可移植的原子读，让消毒器看得到快照的访问。
+    out.lo = __atomic_load_n(&r->lo, __ATOMIC_RELAXED);
+    out.sz = __atomic_load_n(&r->sz, __ATOMIC_RELAXED);
+#endif
+    return out;
+}
 static void actr_pub(void) {   // 持 g_bmu
-    const unsigned q = __atomic_load_n(&g_actr_seq, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_actr_seq, q + 1, __ATOMIC_RELAXED);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
     const int n = g_act_all || g_nact > ACTR_N ? -1 : g_nact;
+    struct actr_range ranges[ACTR_N];
+    uint64_t max_last = 0;
     for (int i = 0; i < n; i++) {
-        __atomic_store_n(&g_actr_lo[i], (uint64_t)(uintptr_t)g_act[i]->mem, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_actr_sz[i], g_act[i]->size, __ATOMIC_RELAXED);
+        const struct actr_range r = {(uint64_t)(uintptr_t)g_act[i]->mem, g_act[i]->size};
+        int j = i;
+        while (j && ranges[j - 1].lo > r.lo) { ranges[j] = ranges[j - 1]; j--; }
+        ranges[j] = r;
+        // 活动池至少有一笔写，大小非零。存最后一个字节，允许包络覆盖 UINT64_MAX。
+        const uint64_t tail = r.sz - 1;
+        const uint64_t last = tail > UINT64_MAX - r.lo ? UINT64_MAX : r.lo + tail;
+        if (last > max_last) max_last = last;
     }
-    __atomic_store_n(&g_actr_n, n, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_actr_seq, q + 2, __ATOMIC_RELEASE);
+    const unsigned q = __atomic_load_n(&g_actr.seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_actr.seq, q + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    for (int i = 0; i < n; i++) {
+        __atomic_store_n(&g_actr.ranges[i].lo, ranges[i].lo, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_actr.ranges[i].sz, ranges[i].sz, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&g_actr.min_lo, n > 0 ? ranges[0].lo : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_actr.max_last, max_last, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_actr.n, n, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_actr.seq, q + 2, __ATOMIC_RELEASE);
 }
 static void act_add(struct shadow *s) {
     if (s->act) return;
@@ -215,6 +252,11 @@ static void shadow_free(struct shadow *s, int defer) { act_del(s); if (s->ngw) _
 static uint64_t g_buf_ep = 1;   // 解析结果的代号（rp_buf_epoch）：同一段地址解析出的 (缓冲, 偏移, 要不要同步) 可能变了就加一；改的人持 g_bmu
 static void ep_bump(void) { __atomic_add_fetch(&g_buf_ep, 1, __ATOMIC_RELEASE); }
 uint64_t rp_buf_epoch(void) { return __atomic_load_n(&g_buf_ep, __ATOMIC_ACQUIRE); }
+// 与解析代号分开：MapVirtual 先推解析代号，之后才发布别名。所有发布入口持 g_bmu，
+// 用同一次序包住副本交换、发布钩子和代际更新；奇数表示仍在发布。
+static uint64_t g_alias_seq;
+static void alias_seq_step(void) { __atomic_add_fetch(&g_alias_seq, 1, __ATOMIC_SEQ_CST); }
+uint64_t rp_buf_alias_seq(void) { return __atomic_load_n(&g_alias_seq, __ATOMIC_SEQ_CST); }
 static _Thread_local uint64_t g_tl_sync, g_tl_sync_at, g_tl_logev, g_tl_rebuild, g_tl_evin, g_tl_ev_a, g_tl_ev_b, g_tl_cur0, g_tl_cur1, g_tl_prev_ser, g_tl_prev_gap, g_tl_ev_ser; static _Thread_local int g_tl_sync_how;   // g_tl_ev_ser：这一轮读到事件的那几次读，读的时候日志序号最大是多少
 static uint64_t g_rdk;   // 读数：镜像日志被读的总次数（持 g_bmu 加）
 // 弱链接[replay]：nvn_dirty_log_serial
@@ -329,10 +371,26 @@ int nvn_gpu_buf_mirror_upload(nvn_gpu_buf b, uint64_t off, const void *src, uint
 static int mirror_snapshot(nvn_gpu_buf b, const void *pool, uint64_t off, uint64_t bytes, void *dst);
 void nvn_vk_cold_mirror_track(nvn_gpu_buf) __attribute__((weak));
 void nvn_vk_cold_mirror_host_write(nvn_gpu_buf, uint64_t, uint64_t) __attribute__((weak));
-static int mirror_make(struct shadow *s, int i) {
+#if defined(__ANDROID__) || defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
+nvn_gpu_rc nvn_vk_buf_pre_mirror_create(const void *, uint64_t, uint64_t *, nvn_gpu_buf *, nvn_gpu_err *) __attribute__((weak));
+void nvn_vk_buf_pre_used(const void *, uint64_t) __attribute__((weak));
+#endif
+
+// 大池首份镜像：安卓后端有大池预分配（backend_vulkan_buf_pre.inc）时先领后台建好的那份；proof 回「这次冷建可作跨局证据」的票号
+static nvn_gpu_rc mirror_create(const struct shadow *s, uint64_t *proof, nvn_gpu_buf *out, nvn_gpu_err *err) {
+#if defined(__ANDROID__) || defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
+    if (proof && nvn_vk_buf_pre_mirror_create && s->size > 4 * 1024 * 1024)
+        return nvn_vk_buf_pre_mirror_create(s->mem, s->size, proof, out, err);
+#else
+    (void)proof;
+#endif
+    return nvn_gpu_buf_create(s->size, NVN_GPU_MEM_SHARED, NULL, out, err);
+}
+
+static int mirror_make(struct shadow *s, int i, uint64_t *proof) {
     struct mirror *m = &s->m[i];
     nvn_gpu_buf b = NULL; nvn_gpu_err err = {0};
-    if (!nvn_gpu_ok(nvn_gpu_buf_create(s->size, NVN_GPU_MEM_SHARED, NULL, &b, &err))) {
+    if (!nvn_gpu_ok(mirror_create(s, proof, &b, &err))) {
         // 完整原因：池大小、申请字节、单次分配上限、SSBO 范围上限、错误码、后端原文。按池大小去重（同一池每笔都会走到这里）。
         nvn_gpu_caps cp; nvn_gpu_caps_get(&cp);
         static uint64_t said_size[8]; static int nsaid;
@@ -357,16 +415,10 @@ static int mirror_make(struct shadow *s, int i) {
     if (s->log_on && log_arm(s, m)) m->path = MP_LOG;   // 起不了日志就沿用逐页路径
     return 1;
 }
-static __attribute__((noinline)) struct shadow *shadow_get_slow(const uint8_t *mem, uint64_t size) {
+static __attribute__((noinline)) struct shadow *shadow_make(const uint8_t *mem, uint64_t size, uint64_t *proof) {
     uint64_t k = (uint64_t)(uintptr_t)mem;
-    struct shadow *s = nvn_hm_get(&g_shadow, &k);
-    if (s) {
-        if (s->failed) { nvn_unimpl("gpu", "buf_create_pool_mirror", mem); return NULL; }
-        *shadow_ic_slot(mem) = (struct shadow_ic_entry){mem, s};
-        return s;
-    }
     size_t ps = nvn_dirty_page_size();
-    s = calloc(1, sizeof *s);
+    struct shadow *s = calloc(1, sizeof *s);
     if (!s) { nvn_unimpl("gpu", "pool_mirror_alloc_failed", mem); return NULL; }
     s->mem = mem; s->size = size;
     if (g_land_chk < 0) g_land_chk = nvn_plat_flag("nvk_land_check", 0);   // 在建池镜像时读（不在上屏路径上第一次读新开关，见测试方法坑 4）
@@ -375,11 +427,22 @@ static __attribute__((noinline)) struct shadow *shadow_get_slow(const uint8_t *m
     s->untracked = nvn_dirty_span(mem, (size_t)size) == NULL;   // 池登记时就定了（写跟踪在登记池的同一刻起区间），之后不变
     // 脏页追加日志：开关开着、写跟踪给这个池起了日志（nvk_session 在登记任何池之前配置）才用；整池的范围句柄在这里取一次
     if (nvn_plat_flag("nvk_buf_dirtylog", 1) && (s->span = nvn_dirty_span(mem, (size_t)size))) { uint64_t id, cur; s->log_on = nvn_dirty_log_open(s->span, &id, &cur); }
-    if (!mirror_make(s, 0)) { s->failed = 1; s->untracked = 0; nvn_hm_put(&g_shadow, &k, s); nvn_unimpl("gpu", "buf_create_pool_mirror", mem); return NULL; }
+    if (!mirror_make(s, 0, proof)) { s->failed = 1; s->untracked = 0; nvn_hm_put(&g_shadow, &k, s); nvn_unimpl("gpu", "buf_create_pool_mirror", mem); return NULL; }
     if (s->untracked) __atomic_add_fetch(&g_untracked_shadows, 1, __ATOMIC_RELEASE);
     nvn_hm_put(&g_shadow, &k, s);
     *shadow_ic_slot(mem) = (struct shadow_ic_entry){mem, s};
     return s;
+}
+static __attribute__((noinline)) struct shadow *shadow_get_slow(const uint8_t *mem, uint64_t size) {
+    uint64_t k = (uint64_t)(uintptr_t)mem;
+    struct shadow *s = nvn_hm_get(&g_shadow, &k);
+    if (s) {
+        if (s->failed) { nvn_unimpl("gpu", "buf_create_pool_mirror", mem); return NULL; }
+        *shadow_ic_slot(mem) = (struct shadow_ic_entry){mem, s};
+        return s;
+    }
+    uint64_t proof = 0;   // GPU 写先建也接管同一张预分配票；单纯登记写入不训练跨局清单（只有解析冷建记证据，见 resolve_cold_locked）
+    return shadow_make(mem, size, &proof);
 }
 static __attribute__((noinline)) struct shadow *shadow_get(const uint8_t *mem, uint64_t size) {
     const struct shadow_ic_entry *e = shadow_ic_slot(mem);
@@ -429,14 +492,14 @@ static struct mirror *mirror_pick(struct shadow *s, uint64_t off, uint64_t len, 
     int i = mirror_slot(s, off, len);
     const uint64_t sub = rp_sub_serial();
     if (!g_mirror2_cap) {
-        if (!s->m[i].buf && !mirror_make(s, i)) i = 0;
+        if (!s->m[i].buf && !mirror_make(s, i, NULL)) i = 0;
     } else if (s->chosen_sub != sub) {
         const int other = i ^ 1;
         // 必须先于本提交交出缓冲句柄。登记不能再次择份；内存不足时沿用原份和有序传输。
         if (resolve_may_switch && s->size <= ((uint64_t)g_mirror2_cap << 20) &&
             !s->ngw && !s->landing && !rp_fence_done(s->m[i].use_fence) &&
             rp_fence_done(s->m[other].use_fence) && !mirror_has_alias(s) && mirror_dirty_initialized(s, &s->m[i], off, len) &&
-            (s->m[other].buf || mirror_make(s, other))) {
+            (s->m[other].buf || mirror_make(s, other, NULL))) {
             s->chosen = (uint8_t)other;
             i = other;
             ep_bump();
@@ -1214,7 +1277,21 @@ static int resolve_log(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t
     if (pages) { rp_perf_add(RP_PERF_BUF_SLOW_N, 1); rp_perf_add(RP_PERF_BUF_PAGES_N, pages); } else rp_perf_add(RP_PERF_BUF_FAST_N, 1);
     return 1;
 }
-static int g_res_tm = -1; static unsigned g_res_tmk;
+static _Atomic int g_res_tm = -1;
+static _Atomic unsigned g_res_tmk;
+static int res_tm_on(void) {
+    // 两条解析路径共用进程级缓存，批量路径在拿 g_bmu 之前也要读。
+    int enabled = atomic_load_explicit(&g_res_tm, memory_order_relaxed);
+    if (enabled >= 0) {
+        // 仅用于抽样重读，允许并发重叠，无需原子加。
+        const unsigned k = atomic_load_explicit(&g_res_tmk, memory_order_relaxed) + 1;
+        atomic_store_explicit(&g_res_tmk, k, memory_order_relaxed);
+        if (k & 255) return enabled;
+    }
+    enabled = nvn_plat_flag("nvk_res_tm", 0) != 0;
+    atomic_store_explicit(&g_res_tm, enabled, memory_order_relaxed);
+    return enabled;
+}
 static uint64_t res_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
 static int mirror_has_alias(const struct shadow *s) {
     for (size_t i = 0; i < alias_count; i++)
@@ -1224,8 +1301,7 @@ static int mirror_has_alias(const struct shadow *s) {
 
 static int resolve_part_locked(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t size,
                                struct shadow *s, struct mirror *m, int count_resolve) {
-    if (g_res_tm < 0 || !(++g_res_tmk & 255)) g_res_tm = nvn_plat_flag("nvk_res_tm", 0) != 0;
-    const uint64_t q0 = g_res_tm ? res_now() : 0;
+    const uint64_t q0 = res_tm_on() ? res_now() : 0;
     if (count_resolve) rp_perf_add(RP_PERF_RES_N, 1);
     if (!s) s = shadow_get(mem, size);
     if (!s) return 0;
@@ -1266,9 +1342,13 @@ static int resolve_inner(uint64_t addr, uint64_t len, const uint8_t *mem, uint64
     return resolve_part_locked(addr, len, mem, size, s, m, 1);   // 日志不可用（不受写跟踪 / 重叠池 / 跟踪不可靠 / 开关关）
 }
 // 返回这一段用的镜像（就是刚同步过的那一份），解析不出来返回 NULL。调用方直接用它，不再各查一次池镜像表、各挑一次镜像。
-static struct mirror *resolve_locked(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t size) {
-    struct shadow *s = shadow_get(mem, size);
-    if (!s) { g_exact_unknown = 1; return NULL; }
+static struct mirror *resolve_shadow_locked(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t size,
+                                            struct shadow *s) {
+    if (!s || s->failed) {
+        if (s) nvn_unimpl("gpu", "buf_create_pool_mirror", mem);
+        g_exact_unknown = 1;
+        return NULL;
+    }
     // 整段先选一次镜像：未落地的 GPU 写可能只覆盖其中一个摘要块。
     struct mirror *m = mirror_pick(s, addr - (uint64_t)(uintptr_t)mem, len, 1, NULL);
     // 虚拟地址上的 CPU 写不经过物理地址的页保护。提交内首次访问这份镜像时
@@ -1291,6 +1371,26 @@ static struct mirror *resolve_locked(uint64_t addr, uint64_t len, const uint8_t 
         mirror_touch(m, off, off + len);
     } else g_exact_unknown = 1;
     return ok ? m : NULL;
+}
+// 池第一次被解析（没有镜像）：建首份镜像，建成且这一段用的就是它时把预分配票号报回去，作跨局清单的证据（nvn_vk_buf_pre_used）
+static __attribute__((noinline)) struct mirror *resolve_cold_locked(uint64_t addr, uint64_t len,
+        const uint8_t *mem, uint64_t size) {
+    uint64_t proof = 0;
+    struct shadow *s = shadow_make(mem, size, &proof);
+    struct mirror *m = resolve_shadow_locked(addr, len, mem, size, s);
+#if defined(__ANDROID__) || defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
+    if (s && m == &s->m[0] && proof && nvn_vk_buf_pre_used) nvn_vk_buf_pre_used(mem, proof);
+#endif
+    return m;
+}
+static struct mirror *resolve_locked(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t size) {
+    const struct shadow_ic_entry *e = shadow_ic_slot(mem);
+    if (e->mem == mem) return resolve_shadow_locked(addr, len, mem, size, e->s);
+    uint64_t k = (uint64_t)(uintptr_t)mem;
+    struct shadow *s = nvn_hm_get(&g_shadow, &k);
+    if (!s) return resolve_cold_locked(addr, len, mem, size);
+    if (!s->failed) *shadow_ic_slot(mem) = (struct shadow_ic_entry){mem, s};
+    return resolve_shadow_locked(addr, len, mem, size, s);
 }
 // 宿主用例的替身钩子（弱符号，生产里没有实现）：返回非 0 时解析一律失败，
 // 用来构造「准备阶段给不出镜像」这条只能靠故障注入覆盖的路径。
@@ -1329,7 +1429,7 @@ static void resolve_multi_chunk(int n, const uint64_t *guest, const uint64_t *le
     if (&rp_tex_clear_active && rp_tex_clear_active && rp_pass_tex_clear_before_buf)
         for (int i = 0; i < n; i++)
             if (mem[i]) rp_pass_tex_clear_before_buf(NULL, addr[i], len[i]);
-    const uint64_t w0 = (g_res_tm && n) ? res_now() : 0;
+    const uint64_t w0 = res_tm_on() ? res_now() : 0;
     pthread_mutex_lock(&g_bmu);
     if (w0) rp_perf_add(RP_PERF_RES_LW_NS, res_now() - w0);
     for (int i = 0; i < n; i++) {
@@ -1358,8 +1458,12 @@ void rp_buf_pool_gone(const void *mem) {
     size_t kept = 0;
     for (size_t i = 0; i < alias_count; i++)
         if (aliases[i].pool != k) aliases[kept++] = aliases[i];
-    alias_count = kept;
-    alias_pub();
+    if (kept != alias_count) {
+        alias_count = kept;
+        alias_seq_step();
+        alias_pub();
+        alias_seq_step();
+    }
     struct shadow *s = nvn_hm_del(&g_shadow, &k);
     struct shadow_ic_entry *e = shadow_ic_slot(mem);
     if (e->mem == mem) *e = (struct shadow_ic_entry){0};
@@ -1442,7 +1546,9 @@ void rp_buf_reset(void) {
     if (g_null_storage) nvn_gpu_buf_release(g_null_storage, NULL, NULL);
     g_null_storage = NULL;
     free(aliases); aliases = NULL; alias_count = alias_cap = 0;
+    alias_seq_step();
     alias_pub_reset();
+    alias_seq_step();
     free(g_act); g_act = NULL; g_nact = g_cact = g_act_all = 0;
     actr_pub();
     free(g_shadow.slots); nvn_hm_init(&g_shadow, 8); g_mirror_cur = 0;
@@ -1491,8 +1597,9 @@ int rp_buf_gpu_unlanded(void) { pthread_mutex_lock(&g_bmu); const int n = g_gw_l
 #else
 #define NVK_GWP_SEQ_DEFAULT 0
 #endif
-static _Atomic int g_gwp_seq = -1; static unsigned g_gwp_k;   // 开关 nvk_gwp_seq 的缓存与读取计数（每 4096 次重读，局内可切）
-uint64_t rp_gwp_seq_hits;   // 无锁快照答出的次数（单测用）
+static _Atomic int g_gwp_seq = -1;
+_Alignas(64) static unsigned g_gwp_k;   // 每 4096 次重读开关，频繁写的计数与快照分开
+_Alignas(64) uint64_t rp_gwp_seq_hits;   // 无锁快照答出的次数（单测用）
 void rp_gwp_seq_test_reset(void) { atomic_store_explicit(&g_gwp_seq, -1, memory_order_relaxed); }
 // 1 可能相交（包含表满），0 无相交，-1 由调用方按原路径持锁初筛。
 static int actr_any(uint64_t addr, uint64_t len) {
@@ -1503,16 +1610,27 @@ static int actr_any(uint64_t addr, uint64_t len) {
         atomic_store_explicit(&g_gwp_seq, enabled, memory_order_relaxed);
     }
     if (!enabled) return -1;
-    const unsigned q = __atomic_load_n(&g_actr_seq, __ATOMIC_ACQUIRE);
+    const unsigned q = __atomic_load_n(&g_actr.seq, __ATOMIC_ACQUIRE);
     if (q & 1) return -1;
-    const int n = __atomic_load_n(&g_actr_n, __ATOMIC_RELAXED);
+    const int n = __atomic_load_n(&g_actr.n, __ATOMIC_RELAXED);
     int any = n < 0;
-    for (int i = 0; i < n && i < ACTR_N && !any; i++) {
-        const uint64_t lo = __atomic_load_n(&g_actr_lo[i], __ATOMIC_RELAXED), sz = __atomic_load_n(&g_actr_sz[i], __ATOMIC_RELAXED);
-        any = addr >= lo ? addr - lo < sz : lo - addr < len;
+    if (n > 0) {
+        const uint64_t min_lo = __atomic_load_n(&g_actr.min_lo, __ATOMIC_RELAXED);
+        const uint64_t max_last = __atomic_load_n(&g_actr.max_last, __ATOMIC_RELAXED);
+        if (addr <= max_last && (addr >= min_lo || min_lo - addr < len)) {
+            for (int i = 0; i < n; i++) {
+#ifdef S2A_TEST_ACTR_SCAN
+                void rp_test_actr_visit(void);
+                rp_test_actr_visit();
+#endif
+                const struct actr_range r = actr_load(&g_actr.ranges[i]);
+                if (addr < r.lo) { any = r.lo - addr < len; break; }   // 后续池起点只会更大
+                if (addr - r.lo < r.sz) { any = 1; break; }
+            }
+        }
     }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    if (__atomic_load_n(&g_actr_seq, __ATOMIC_RELAXED) != q) return -1;
+    if (__atomic_load_n(&g_actr.seq, __ATOMIC_RELAXED) != q) return -1;
     __atomic_store_n(&rp_gwp_seq_hits, __atomic_load_n(&rp_gwp_seq_hits, __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);   // 单测读数，不用原子加
     return any;
 }

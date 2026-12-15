@@ -39,7 +39,7 @@
 extern "C" {
 #endif
 
-#define NVN_GPU_CONTRACT_VERSION 32   // 改任何签名或语义 +1；两个后端与核心同批改，t_nvn_backend.c 的签名表同批改
+#define NVN_GPU_CONTRACT_VERSION 33   // 改任何签名或语义 +1；两个后端与核心同批改，t_nvn_backend.c 的签名表同批改
 /* 定稿 #1（调用形式）：链接期直接调用 nvn_gpu_*。每个平台构建只链一个后端，Metal 3 / 4 的选择留在 Metal 后端内部。
    理由：零间接、可内联；同进程 A/B 对照没有真实消费者，不为它新增注册实体（vickwv 同意）。 */
 
@@ -246,6 +246,11 @@ void nvn_gpu_tex_info_get(nvn_gpu_tex t, nvn_gpu_tex_info *out);   // 实际尺�
 // 复用快照录原普通存储时 *plain_bytes 为紧排字节数，供回放沿用普通上传统计；其余情况为 0。
 int nvn_gpu_tex_bc1_snapshot(nvn_gpu_cmd c, nvn_gpu_tex t, const void *bytes, uint64_t size, uint64_t serial,
                              nvn_gpu_tex *replacement, uint64_t *plain_bytes);
+// 可选：[提交] 尚未建存储的完整 BC1 首传。只在快照就绪后按最终格式建存储并录上传。
+// 1 = 成功、*out 得到首个存储；0 = 不适用或准备失败，可照旧建图上传；-1 = 建图或录制失败、*out 为空。
+// -1 时 err 为同步建图错误或段的首错。已录命令仍由原段保活，调用方不得用同段重试粘滞错误。
+int nvn_gpu_tex_create_bc1_snapshot(nvn_gpu_cmd c, const nvn_gpu_tex_desc *d, const void *bytes, uint64_t size,
+                                    uint64_t serial, nvn_gpu_tex *out, uint64_t *plain_bytes, nvn_gpu_err *err);
 // 可选：从原始压缩影子重建普通解码存储，让后续写入 / 异格式拷贝沿用原行为。
 // 返回 1 = 重建已录，0 = 当前已是普通存储，-1 = 命令段失败。
 int nvn_gpu_tex_bc1_unwrap(nvn_gpu_cmd c, nvn_gpu_tex t, nvn_gpu_tex *replacement);
@@ -359,6 +364,17 @@ typedef struct {
     uint8_t depth_clamp;             // v6：深度夹取（NVN SetDepthClamp）：1 = 超出近远面的片元夹到范围内而不是裁掉。必须与 nvn_gpu_dyn.depth_clamp 相同
     uint8_t late_depth;              // Vulkan: replace the interpolated fragment depth, preserving the test.
 } nvn_gpu_pipe_desc;
+// nvn_vk_depth_latez_needed 的状态跳过掩码位（nvk_depth_replaced_diag=1 汇总到 skip_state_mask）：
+// 低位由调用方经 unsupported 传入，高位由后端按通道/管线状态补充。
+enum {
+    NVN_GPU_LATEZ_SKIP_COLD         = 1u << 0,
+    NVN_GPU_LATEZ_SKIP_RAST_DISCARD = 1u << 1,
+    NVN_GPU_LATEZ_SKIP_DEPTH_CLAMP  = 1u << 2,
+    NVN_GPU_LATEZ_SKIP_A2C          = 1u << 3,
+    NVN_GPU_LATEZ_SKIP_SAMPLES      = 1u << 4,
+    NVN_GPU_LATEZ_SKIP_STENCIL      = 1u << 5,
+    NVN_GPU_LATEZ_SKIP_POLY_OFFSET  = 1u << 6,
+};
 enum {
     NVN_GPU_PIPE_SYNC = 0,         // 现在就建，阻塞到出结果
     NVN_GPU_PIPE_ASYNC = 1,        // 丢后台编（已缓存则立即返回）；没好返回 NVN_GPU_E_PENDING

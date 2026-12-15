@@ -6,6 +6,8 @@
 # 料：build/libpack-ssbo-window/stages（宿主出料：S2A_DSH_VK_EMIT_DIR=<仓库>/build/libpack-ssbo-window/stages bash graphics/tools/direct/tests/t_dsh_vk.sh，
 #   要 dotnet，容器里没有，由 android/tests/vk/run.sh 在宿主先出；缺料不静默跳过，红）。单独跑用 run.sh --libpack-ssbo-window
 # 门禁间接：android/tests/vk/run.sh 默认档按 standalone/*.sh 通配逐个跑
+# 模拟档不适用 no_vertex_stores：本夹具测的就是顶点 / 几何段写存储缓冲，设备没有 vertexPipelineStoresAndAtomics 时引擎按设计不画这些笔
+# 模拟档不适用 ssbo_align_256：16 / 64 / 256 三档对齐由夹具自己逐档造，底子设备先成了 256，16 和 64 两档就造不出来
 # 撤改负控（各自必须红在「guest bytes」断言，且没有校验层错）：
 #   --negative-mask-double 固化的掩码按 2A 取（错档）；--negative-mask-half 按 A/2 取；--negative-window 回放把窗口起点挪出一个 A（基址跨窗）；
 #   --negative-cs-gate 计算取库把「非对齐」仍当闸（修前口径）：计算档的非对齐基址不再命中库，红在「library hit」。
@@ -66,7 +68,7 @@ elif mode.startswith('--negative-canon-'):
         '--negative-canon-clip': ('desc.clip_neg1 = (uint8_t)dcc;', 'desc.clip_neg1 = 0;'),
         '--negative-canon-remap': ('.zremap = !dcc,', '.zremap = 0,'),
         '--negative-canon-nan': ('desc.color.blend_en = 1;', 'desc.color.blend_en = 0;'),
-        '--negative-canon-source': ('if (pairs_fd < 0 && manifest_fd < 0)', 'if (pairs_fd < 0)'),
+        '--negative-canon-source': ('if (pairs_fd < 0 && manifest_fd < 0 && !late_data)', 'if (pairs_fd < 0)'),
         '--negative-canon-recipe-failed': ('!atomic_load(&p->recipe_failed)', '1'),
         '--negative-canon-drop': ('if (!p->dcc && canon_drop_unwritten(&hint))', 'if (p->dcc && canon_drop_unwritten(&hint))'),
     }[mode]
@@ -102,6 +104,7 @@ cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-p
     -Wl,--wrap=vkGetPipelineCacheData -Wl,--wrap=vkCreateRenderPass -lvulkan -lpthread -lm -o "$binary"
 export VK_ICD_FILENAMES="$S2A_LAVAPIPE_ICD" VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD"
 export VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+. "$repo/android/tests/vk/profile_env.sh"
 unset VK_LAYER_ENABLES
 export VK_LAYER_VALIDATE_SYNC=1
 validation_diagnostic='Validation (Error|Warning)|VUID-|SYNC-HAZARD-|UNASSIGNED-'
@@ -155,6 +158,28 @@ if [ -n "$mode" ]; then
     fi
     exit 0
 fi
+for dq in 0 1; do
+    for prep in 0 1; do
+        log="$out/run-prepared-dq$dq-v$prep.log"
+        rc=0
+        (
+            unset S2A_TEST_NVK_DQ
+            if [ "$dq" = 1 ]; then export S2A_TEST_NVK_DQ=1; fi
+            S2A_TEST_LP_PREP="$prep" S2A_TEST_CANON_DCC=1 \
+                timeout 60 "$binary" "$out/shaders" "$stages" \
+                "$repo/graphics/nvn/games/01006F8002326000/pso_manifest.tsv"
+        ) > "$log" 2>&1 || rc=$?
+        if [ "$rc" != 0 ] || ! grep -q 'device: llvmpipe' "$log" ||
+            ! grep -q 'libpack prepared replay: failures=0' "$log" || grep -qE "$validation_diagnostic" "$log"; then
+            cat "$log"
+            echo "【红】LibPack Float 准备产物（DQ=$dq v2=${prep}）" >&2
+            exit 1
+        fi
+        grep 'nvk_lp_prep v2=' "$log"
+        echo "【绿】LibPack Float 准备产物 DQ=$dq v2=${prep}，RGBA 和 SSBO 逐字节通过，VVL + SyncVal 0 错 0 告警"
+    done
+done
+if [ "${S2A_TEST_LP_PREP_ONLY:-0}" = 1 ]; then exit 0; fi
 for dcc in 1 0; do
     if [ "${S2A_TEST_DRIVER_MARKERS_ONLY:-}" != 1 ]; then
         log="$out/run-dcc-$dcc.log"

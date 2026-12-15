@@ -99,7 +99,37 @@ class StageGuard(unittest.TestCase):
         self.assertEqual(ids["a"], want_a)
         self.assertEqual(len({ids["无"], ids["a"], ids["b"]}), 3, ids)
 
+    def test_tvos_shell_id_ignores_stage(self):
+        # 0.8.1：发版出壳起缺省带暂存，Apple TV 壳不收暂存（pack/shell_build.sh tvos 时 unset）：tvOS 壳号带不带暂存必须相同，iOS 壳号必须不同
+        a = make_stage(self.t / "a")
+        env = {k: v for k, v in os.environ.items() if k not in ("S2A_ONPHONE_STAGE", "S2A_APPLE_OS")}
+        code = "import sys; sys.path.insert(0, sys.argv[1]); from pack.shell import manifest as m; print(m.current_id(sys.argv[2]))"
+        ids = {}
+        for plat in ("ios", "tvos"):
+            for name, st in (("无", None), ("a", a)):
+                e = dict(env, **({"S2A_ONPHONE_STAGE": str(st)} if st else {}))
+                r = subprocess.run([sys.executable, "-c", code, str(ROOT), plat], capture_output=True, text=True, env=e, cwd=ROOT)
+                self.assertEqual(r.returncode, 0, r.stderr); ids[plat, name] = r.stdout.strip()
+        self.assertEqual(ids["tvos", "无"], ids["tvos", "a"], ids)
+        self.assertNotEqual(ids["ios", "无"], ids["ios", "a"], ids)
+
+    def test_stage_key_env_same_id(self):
+        # 0.8.1：Windows / Linux 组装没有暂存，只拿 Mac 算好的指纹（S2A_ONPHONE_STAGE_KEY）也要算出同一个 iOS 壳号；tvOS 不受影响；格式不对报错
+        a = make_stage(self.t / "a")
+        env = {k: v for k, v in os.environ.items() if k not in ("S2A_ONPHONE_STAGE", "S2A_ONPHONE_STAGE_KEY", "S2A_APPLE_OS")}
+        code = "import sys; sys.path.insert(0, sys.argv[1]); from pack.shell import manifest as m; print(m.current_id(sys.argv[2]))"
+        key = manifest.stage_key(a)
+        def cid(plat, **extra):
+            r = subprocess.run([sys.executable, "-c", code, str(ROOT), plat], capture_output=True, text=True, env=dict(env, **extra), cwd=ROOT)
+            return r.returncode, r.stdout.strip(), r.stderr
+        rc1, by_dir, e1 = cid("ios", S2A_ONPHONE_STAGE=str(a)); rc2, by_key, e2 = cid("ios", S2A_ONPHONE_STAGE_KEY=key); rc0, none, _ = cid("ios")
+        self.assertEqual((rc1, rc2), (0, 0), e1 + e2)
+        self.assertEqual(by_dir, by_key); self.assertNotEqual(by_key, none)
+        self.assertEqual(cid("tvos", S2A_ONPHONE_STAGE_KEY=key)[1], cid("tvos")[1])
+        rc, _, err = cid("ios", S2A_ONPHONE_STAGE_KEY="xyz")
+        self.assertNotEqual(rc, 0); self.assertIn("S2A_ONPHONE_STAGE_KEY", err)
+
 
 if __name__ == "__main__":
-    os.environ.pop("S2A_ONPHONE_STAGE", None)
+    os.environ.pop("S2A_ONPHONE_STAGE", None); os.environ.pop("S2A_ONPHONE_STAGE_KEY", None)
     unittest.main(verbosity=2)

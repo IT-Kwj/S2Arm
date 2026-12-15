@@ -24,6 +24,7 @@ build() {
 }
 
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+. "$repo/android/tests/vk/profile_env.sh"
 unset VK_LAYER_ENABLES
 export VK_LAYER_VALIDATE_SYNC=1
 cat > "$out/vk_layer_settings.txt" <<'SETTINGS'
@@ -50,7 +51,7 @@ if [ "$bad" -ne 0 ]; then exit 1; fi
 echo '【绿】cmdpool-release DQ=0/1，VVL + SyncVal 0 错 0 告警'
 
 echo '【负对照开始】'
-for kind in reset-flags timestamp-cleanup; do
+for kind in reset-flags timestamp-cleanup every-large per-pool; do
     mut="$out/$kind"
     mkdir -p "$mut"
     python3 - "$backend" "$mut/backend_vulkan.c" "$kind" <<'PYM'
@@ -68,6 +69,8 @@ edits = {
         '            if (c->tsq) vkDestroyQueryPool(g.d, c->tsq, NULL);  // 遮挡池失败',
         '',
     ),
+    'every-large': ('kept_sum > CMD_POOL_KEEP_DRAWS', 'mine >= 512'),
+    'per-pool': ('kept_sum > CMD_POOL_KEEP_DRAWS', 'mine > CMD_POOL_KEEP_DRAWS'),
 }
 old, new = edits[kind]
 assert text.count(old) == 1, f'{kind}: mutation anchor changed'
@@ -76,6 +79,8 @@ PYM
     build "$mut/test" "$mut/backend_vulkan.c"
     want='driver receives RELEASE_RESOURCES on reuse 32 and 64 only'
     if [ "$kind" = timestamp-cleanup ]; then want='timestamp query pool destroyed exactly once after injected begin OOM'; fi
+    if [ "$kind" = every-large ]; then want='segments within the keep budget reuse driver blocks; over budget releases once'; fi
+    if [ "$kind" = per-pool ]; then want='keep budget is the sum over idle pools'; fi
     for dq in 0 1; do
         log="$mut/dq$dq.log"
         rc=0

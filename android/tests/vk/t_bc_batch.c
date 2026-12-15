@@ -39,6 +39,9 @@ int nvn_plat_flag(const char *name, int dflt) {
         return g_bc_batch_override >= 0 ? g_bc_batch_override : dflt;
     }
     if (!strcmp(name, "nvk_bc_upload_time")) return g_bc_time_on;
+    // 本夹具按「每张影子独占一个缓冲、清零用 VK_WHOLE_SIZE」数影子清零次数（观测器分不出共享缓冲里切出的区间清零和
+    // 别的零填充），所以关影子子分配；子分配 + 批上传（局部上传清零只清本张区间、合并拷贝带本张偏移）由 bc-shadow-sub 夹具测
+    if (!strcmp(name, "nvk_bc_shadow_sub")) return 0;
     return backend_fixture_flag(name, dflt);
 }
 

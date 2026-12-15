@@ -1630,6 +1630,7 @@ def export_s2arm(c, gid, *, folder=None, sign=True, step=0, total=3):
             digest.update(blk)
     return dict(gameId=gid, s2armPath=str(out), s2armBytes=out.stat().st_size, sha256=digest.hexdigest(),
                 resourcePath=str(linked or game_img) if game_img.is_file() else "", resourceLinked=bool(linked), exported=True,
+                notes=packer.no_pipelines_notes(Path(pack) / "shaders/direct"),   # 完成页主区：这份成品没带随包管线
                 signedWith=signed_with or dict(mode="none", name="", team=None))   # 完成页：「已用 Apple ID {name} 签好」/「未签名，导入后由手机签」
 
 
@@ -1754,7 +1755,7 @@ def readiness(c):
         items.append(dict(id=key, ok=bool(ok), waiting=wait, blocking=key == "package" and not ok, title=title, detail=note if ok else "" if wait else detail, who=who,
                           action=None if ok or wait else action, url=None if ok or wait else url))
     import downstream
-    scheme = downstream.requested(c, next((g for g in c.catalog()["games"] if g["id"].upper() == gid.upper()), dict(id=gid)))
+    scheme = downstream.requested(c, next((g for g in c.catalog()["games"] if g["id"].upper() == gid.upper()), dict(id=gid)), "ios")
     if scheme:   # 下游深度方案出的是独立 App（install → downstream.install_ios）：iPhone 版看它自己的出包记录，不看容器件（原先一律报没做好，实际装得上）
         rec = downstream.last_record(c, gid.upper(), scheme)
         ipa_path = (rec or {}).get("ipa") or ""
@@ -3078,16 +3079,29 @@ def push_program(cl, gid, pkg, inbox, custom=None, cat=None):
     return dict(sha=cat["image_sha256"], team=cat.get("team"), host_abi=cat["host_abi"], rewriter_id=cat.get("rewriter_id", ""), dir=vdir, look=look_of(custom))
 
 
-def program_on_phone(cl, gid, docs="Documents"):
+def program_on_phone(cl, gid, docs="Documents", ours=()):
     """设备记录说这款程序包推过时，核手机上真在不在（D-TW8E：玩家在 App 里删了这款——程序包和资源一起挪走、账本记 removed——
     电脑再推只按记录判，程序包没补推，资源推完了还是「还缺 .s2arm」）。在 = 清单 program/catalogue.json 在，或导入文件夹里还有没导走的 <号>.s2arm；
-    读不了（锁屏、断开、工具太旧）→ 按在算，照旧信记录"""
+    读不了（锁屏、断开、工具太旧）→ 按在算，照旧信记录。
+    ours = 电脑这份程序的摘要（推过的、没签名的原样）：机上清单写着别的摘要 = 这款在手机上被换过（手机自己出包、导入了别处的 .s2arm），不算在。
+    手机换证书重签会改 image_sha256，原来的留在 source_sha256，两个有一个对上就是同一份；清单读不全、没写摘要 → 按在算"""
     head = getattr(cl, "head", None)
     if head is None:
         return True
-    got = head(f"{PACK_GAMES}/{gid.upper()}/program/catalogue.json", 0)
-    if got is None or got[0] >= 0:
+    rel = f"{PACK_GAMES}/{gid.upper()}/program/catalogue.json"
+    got = head(rel, 1 << 16)
+    if got is None:
+        got = head(rel, 0)   # 没有 s2a-devpush 的通道读不了内容，只答得出在不在
+    if got is None:
         return True
+    if got[0] >= 0:
+        try:
+            cat = json.loads(got[1])
+            there = {cat.get("image_sha256"), cat.get("source_sha256")} - {None, ""}
+        except (ValueError, AttributeError, TypeError):
+            there = set()
+        if not there or not ours or there & set(ours):
+            return True
     pend = head(f"{import_inbox(cl, docs)}/{gid.upper()}.s2arm", 0)
     return pend is None or pend[0] > 0
 
@@ -3112,8 +3126,8 @@ def push_programs(c, cl, games, rec, team, bundle, signer, docs="Documents"):
         custom = next((v for k, v in looks.items() if k.upper() == g.upper()), None)
         want = dict(cat or json.loads((Path(pkg) / "catalogue.json").read_text(encoding="utf-8")), look=look_of(custom))
         why = program_pack.need(c, g, old, team, want=want)
-        if not why and docs == "Documents" and not program_on_phone(cl, g, docs):
-            why = {"missing"}   # 记录说推过、手机上却没有（玩家在 App 里删过这款，#1942 D-TW8E）：照没推过补推
+        if not why and docs == "Documents" and not program_on_phone(cl, g, docs, {old.get("sha"), want.get("image_sha256"), want.get("source_sha256")} - {None, ""}):
+            why = {"missing"}   # 记录说推过、手机上却没有（玩家在 App 里删过这款，#1942 D-TW8E）或已换成别的（在手机上重新出过包，#2560）：照没推过补推
         if not why:
             out[g] = old
             continue
@@ -4883,7 +4897,7 @@ def install(c):
 def _install(c):
     gid = c.r.get("gameId") or ""
     import downstream
-    scheme = downstream.requested(c, dict(id=gid))   # 下游深度方案出的是独立 App：自己的包名，不进容器（pack/jobs/downstream.py）
+    scheme = downstream.requested(c, dict(id=gid), "ios")   # 下游深度方案出的是独立 App：自己的包名，不进容器（pack/jobs/downstream.py）
     if scheme:
         if wants_export(c):   # 导出自签包（#2329）：下游 ipa 签进权限 + 资源档案文件夹 + 说明，玩家用 AltStore / SideStore 装、经「文件」App 放资源（downstream.export_ios）
             return downstream.export_ios(c, next((g for g in c.catalog()["games"] if g["id"].upper() == gid.upper()), dict(id=gid)), scheme)

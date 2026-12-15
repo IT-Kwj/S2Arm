@@ -59,6 +59,18 @@ class S2armExport(unittest.TestCase):
             assert not any(m.pax_headers for m in ms), "不用 pax 头"
             return [m.name for m in ms], {m.name: t.extractfile(m).read() for m in ms}, t
 
+    def test_notes_tell_missing_pipelines(self):
+        """成品里有 Metal 直连库：没有随包管线 → 完成页两句（没带上、影响与办法）；有一份归档 → 不提。没有直连库的款也不提"""
+        self.fixture()
+        self.assertEqual(self.export()["notes"], [], "没有直连库")
+        d = self.pack / "shaders/direct"
+        (d / "b-x").mkdir(parents=True); (d / "b-x/lib.idx").write_bytes(b"i")
+        notes = self.export()["notes"]
+        self.assertEqual(notes[0], "这款没带上随包管线：出包时没编成")
+        self.assertEqual(len(notes), 2); self.assertIn("手机现编", notes[1])
+        (d / "pipelines.ios27").mkdir(); (d / "pipelines.ios27/p1.mtl4archive").write_bytes(b"a")
+        self.assertEqual(self.export()["notes"], [], "带了随包管线")
+
     def test_s2arm_contents(self):
         self.fixture()
         r = self.export()
@@ -335,7 +347,7 @@ class S2armExport(unittest.TestCase):
         calls = []
         with patch.object(install, "export_s2arm", lambda c, g: calls.append(("s2arm", g)) or {}), \
                 patch.object(install, "ensure_shell_ipa", lambda c: calls.append(("ipa",)) or Path("S2Arm.ipa")), \
-                patch.object(install, "ios_pack", lambda c, g: self.pack), patch("downstream.requested", lambda c, g: None, create=True):
+                patch.object(install, "ios_pack", lambda c, g: self.pack), patch("downstream.requested", lambda c, g, plat=None: None, create=True):
             install._install(self.c)
         self.assertEqual(calls, [("ipa",), ("s2arm", self.A)], "通用 S2Arm 导出到文件夹：先放本版 S2Arm.ipa，再出这款的 .s2arm（#502）")
 

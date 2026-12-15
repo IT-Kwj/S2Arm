@@ -77,14 +77,18 @@ source = runtime.read_text()
 assert source.count(old) == 1
 mutant.write_text(source.replace(old, "services.error)"))
 bad = out / "runtime-missing-ready-check"
-subprocess.run(base + [str(test), str(mutant), str(guest)] + [str(p) for p in direct] + ["-o", str(bad)], check=True)
-r = subprocess.run([str(bad), "false-ready"], capture_output=True, text=True, timeout=10)
+print("【负对照开始】", flush=True)   # 变异按设计红的输出不进门禁红步摘要（tools/test_wired_lint.py 负对照标记）
+try:
+    subprocess.run(base + [str(test), str(mutant), str(guest)] + [str(p) for p in direct] + ["-o", str(bad)], check=True)
+    r = subprocess.run([str(bad), "false-ready"], capture_output=True, text=True, timeout=10)
+finally:
+    print("【负对照结束】", flush=True)
 (out / "negative-control.json").write_text(json.dumps(dict(
     mutation="omit services Ready admission", returncode=r.returncode,
     stdout=r.stdout, stderr=r.stderr), ensure_ascii=False, indent=2) + "\n")
 if r.returncode == 0:
     raise SystemExit("FAIL: false-ready negative control did not reject the mutant")
-print(f"negative control: PASS (mutant rejected, exit {r.returncode})")
+print(f"负对照·预期：negative control: PASS (mutant rejected, exit {r.returncode})")
 
 # 负控：校正时不丢离线库，v2-closure-stale 必须变红。
 old = "descriptor.profile_count = 0;"
@@ -92,8 +96,12 @@ assert source.count(old) == 1
 mutant = out / "runtime-keep-stale-library.c"
 mutant.write_text(source.replace(old, ""))
 bad = out / "runtime-keep-stale-library"
-subprocess.run(base + [str(test), str(mutant), str(guest)] + [str(p) for p in direct] + ["-o", str(bad)], check=True)
-r = subprocess.run([str(bad), "v2-closure-stale"], capture_output=True, text=True, timeout=10)
+print("【负对照开始】", flush=True)
+try:
+    subprocess.run(base + [str(test), str(mutant), str(guest)] + [str(p) for p in direct] + ["-o", str(bad)], check=True)
+    r = subprocess.run([str(bad), "v2-closure-stale"], capture_output=True, text=True, timeout=10)
+finally:
+    print("【负对照结束】", flush=True)
 if r.returncode == 0:
     raise SystemExit("FAIL: stale-library negative control did not reject the mutant")
-print(f"negative control: PASS (stale library kept is rejected, exit {r.returncode})")
+print(f"负对照·预期：negative control: PASS (stale library kept is rejected, exit {r.returncode})")

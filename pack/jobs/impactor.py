@@ -5,7 +5,7 @@
 只改 anisette 服务器的选择（默认服务器被 Apple 以 -23782 拒绝的账号才换备用服务器，见 patches/README.md）。
 这一层：找到 / 核对 Impactor、出包后在资源管理器里选中 ipa、分步引导、把 Impactor 报错翻成共用错误码。
 Linux 不打开 Impactor 的窗口：Apple ID 登录、签名、装机全走随包 plumesign 的命令行（apple_login.py 的 appleLogin 作业 +
-  install_win.install_app），启动器只留自己那一个窗口。随包因此只要 plumesign（BUNDLED_LINUX），AppImage 可带可不带。
+  install_win.install_app），启动器只留自己那一个窗口。随包因此只要 plumesign（PLUMESIGN_LINUX），AppImage 可带可不带。
 
   python -m pack.jobs.impactor status [--online]   装没装、版本对不对（--online 再问 GitHub 最新版）；一行 JSON
   python -m pack.jobs.impactor download             用缺省浏览器打开实测版本的官方发布页
@@ -35,10 +35,9 @@ BUNDLED = {IMPACTOR_EXE: 'a3b4294693533ba5c90cd68a0574174b337faf8997dcf256e26bac
            PLUMESIGN_EXE: 'b2a5cd93cbad2f37e5f453653a907fa9ad171158537e7fc9087bfa2c12cdb544'}   # s2a9 重编（0009 开通重试；0008 只改设备查找，Windows 照编）
 # Linux 启动器不打开 Impactor 的窗口：Apple ID 登录、签名、装机全走 plumesign 命令行（apple_login.py 的 appleLogin 作业 +
 #   install_win.install_app），窗口只留启动器自己那一个。随包因此只要 plumesign；Impactor 的 AppImage 可带可不带（带 = 诊断页的兜底出口）。
-#   自带产物同一套自编 v2.7.3-s2a9 的 Linux 目标（tools/plumesign_build.py），哈希随发版钉在这里，打了不一样的内核就拒打（同 Windows）
+#   自带产物同一套自编 v2.7.3-s2a9 的 Linux 目标：AppImage 构建在低 glibc 容器里从钉住的源码现编（launchers/linux/build_portable.sh），不钉二进制摘要
 IMPACTOR_LINUX = 'Impactor-linux-x86_64.AppImage'
 PLUMESIGN_LINUX = 'plumesign-linux-x86_64'
-BUNDLED_LINUX = {PLUMESIGN_LINUX: '295a134a69cf6dc6f6a822b248a88af6c4f9738a131da9944a6fbb586e3cc3f1'}   # s2a9 通用壳（补丁 0001～0009；0008 让 --udid 查设备也认 USBMUXD_SOCKET_ADDRESS，0009 开通重试），Linux x86_64
 # Mac 启动器随包同版 plumesign（0.6.0 通用壳：Mac 的 Apple ID 改用它登录、签名，自管私钥，免费团队也能签程序库）。
 #   自编 v2.7.3-s2a9 通用版（补丁 0001～0009；0006 按公钥复用证书，导入的 SideStore 证书也认，#2015；0007 多个团队时不弹选单）（Mac 实机，rustc 1.94.0，固定目标目录）；Mac 发版要公证，随包时由 sign_release.sh 用我们的开发者身份重签外层签名，内容不改
 PLUMESIGN_MAC = 'plumesign-macos-universal'

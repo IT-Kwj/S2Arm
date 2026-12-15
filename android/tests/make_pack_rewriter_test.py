@@ -506,6 +506,24 @@ class MakePackRewriterTest(unittest.TestCase):
         result=self.command([sys.executable,str(MAKE),str(self.root),'--root',str(self.root),'--force'],self.env)
         self.assertNotEqual(result.returncode,0);self.assertEqual(snapshot(self.root),before)
 
+    def test_fixups_header_allows_repeated_table_rows(self):
+        # rewriter.c 每个兜底点一行 # TRAP、每条远跳一行 # FAR：两条以上照样出包，它们后面的表头照读；单值表头重复仍拒
+        head='# TARGET\tandroid\n# TRAP_SITES\t2\n'
+        trap='# TRAP\t0x100\tw1\t3\t0xd503201f\n# TRAP\t0x104\tw1\t4\t0xd503201f\n'
+        far='# FAR_JUMPS\t2\n# FAR\t0x200\t-0x20000\tE\n# FAR\t-0x20004\t0x204\tX\n'
+        tail='# KEY_K18_IDX\t0\n'
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'main.fixups.tsv'
+            for name,rows,extra in (('TRAP',trap,{}),('FAR',far,{'FAR_JUMPS':'2'}),('both',trap+far,{'FAR_JUMPS':'2'})):
+                with self.subTest(rows=name):
+                    path.write_text(head+rows+tail,encoding='utf-8')
+                    self.assertEqual(pack.fixups_header(str(path)),
+                                     {'TARGET':'android','TRAP_SITES':'2','KEY_K18_IDX':'0',**extra})
+            for name,text in (('TARGET',head+'# TARGET\tandroid\n'),('no tab',head+'# TRAP 0x100\n')):
+                with self.subTest(rejected=name):
+                    path.write_text(text,encoding='utf-8')
+                    with self.assertRaises(SystemExit):pack.fixups_header(str(path))
+
     def check_shared_page_contract(self, backend):
         (self.root/'exefs/main').write_bytes(self.original_nso)
         (self.root/'exefs/sdk').unlink()

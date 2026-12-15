@@ -153,11 +153,13 @@ def main(argv):
         ls = lines_of(X + '/s2x.log') or []
         red = [l for l in ls if '[RED]' in l or '【红】' in l or 'Error' in l]
         sw = red[-1][:200] if red else next((l for l in reversed(ls) if l), '')[:200] or f'退出码 {sxrc}'
+        lost = next((int(m[1]) for m in (re.search(r'着色器已抽到 (\d+) 支，收尾没做成', l) for l in reversed(ls)) if m), 0)   # nxsh_extract 收尾出错时写的；更早就停了的数不出
+        if lost: sw = f'缺 {lost} 支：{sw}'
         say(f'🟡 S2Arm 抽取没跑成（{sw}；{X}/s2x.log），只用直连抽取的结果'); tail(X + '/s2x.log', 3)
         try:
             os.makedirs(X + '/s2x/src', exist_ok=True)
             for n, t in (('rows.tsv', '# 键\t阶段\t来源\t变体号\n'), ('index.tsv', '# 键\t阶段\t首个来源\t变体号\n'),
-                         ('degrade.tsv', f'extract\ts2x_failed\t1\t\tS2Arm 抽取没跑成（{sw}），只用直连抽取的结果\n')):
+                         ('degrade.tsv', f'extract\ts2x_failed\t{lost or 1}\t\tS2Arm 抽取没跑成（{sw}），只用直连抽取的结果\n')):
                 with open(f'{X}/s2x/{n}', 'w', encoding='utf-8', newline='\n') as f: f.write(t)
         except OSError as e:
             print(e, file=sys.stderr); raise Exit(1)

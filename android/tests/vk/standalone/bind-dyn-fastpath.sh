@@ -3,7 +3,7 @@
 # 门禁间接：android/tests/vk/run.sh 默认执行 standalone/*.sh，也可单跑 --bind-dyn-fastpath。
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
-out=$(mktemp -d)
+out="$repo/build/vk-bind-dyn-fastpath"; rm -rf "$out"; mkdir -p "$out"   # 固定目录：生成的源在这里编，随机目录名会进编译缓存的键，每档都重编
 trap 'rm -rf "$out"' EXIT
 source_file=${S2A_VK_BACKEND_SRC:-$repo/android/native/nvn/backend_vulkan.c}
 inc=()

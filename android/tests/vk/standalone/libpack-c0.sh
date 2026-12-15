@@ -64,6 +64,7 @@ cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-p
     -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 "${inc[@]}" "${src[@]}" -Wl,--gc-sections -lvulkan -lpthread -lm -o "$binary"
 export VK_ICD_FILENAMES="$S2A_LAVAPIPE_ICD" VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD"
 export VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+. "$repo/android/tests/vk/profile_env.sh"
 set +e
 timeout 120 "$binary" "$out/shaders" > "$log" 2>&1
 rc=$?
@@ -76,8 +77,11 @@ if [ -n "$mode" ]; then
         --negative-drv2) expect='bank 2 c2: byte' ;;
         *) expect='bank 0 c0 pixel' ;;
     esac
-    if [ "$rc" = 0 ] || ! grep -q 'device: llvmpipe' "$log" || ! grep -q "FAIL .*: $expect" "$log" || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then cat "$log"; exit 1; fi
-    echo "libpack-c0 $mode: PASS（撤改后红在「${expect}」）"
+    if [ "$rc" = 0 ] || ! grep -q 'device: llvmpipe' "$log" || ! grep -q "FAIL .*: $expect" "$log" || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then
+        echo '【负对照开始】'; cat "$log"; echo '【负对照结束】'   # 撤改后的原始输出（按设计带 FAIL）包进标记；真失败那句留在段外
+        echo "【红】libpack-c0 $mode 没红在「${expect}」（rc=${rc}）" >&2; exit 1
+    fi
+    echo '【负对照开始】'; echo "负对照·预期：libpack-c0 $mode 撤改后红在「${expect}」"; echo '【负对照结束】'
     exit 0
 fi
 cat "$log"

@@ -64,6 +64,31 @@ class Pick(unittest.TestCase):
         self.assertEqual(pick([('/g/a.xci', [pkg('base', 'A' * 16, 'A', isa='aarch32')])])[0], 1)
         self.assertEqual(pick([('/g/a.xci', [pkg('base', 'A' * 16, 'A')])], want='C' * 16)[0], 1)
 
+    def read_fail(self, errname, rows=(), err='Container metadata could not be decrypted.\n【原因 container_invalid】容器格式不对：不是 xci / nsp\n', want=''):
+        """rows 读得出，另有一个 /g/bad.nsp 读不出、stderr 存成 errname"""
+        with tempfile.TemporaryDirectory() as d:
+            n = len(rows) + 1
+            with open(os.path.join(d, 'idx'), 'w') as idx:
+                for i, (f, packages) in enumerate(rows, 1):
+                    idx.write(f'{i}\t{f}\n'); Path(d, f'i{i}.json').write_text(json.dumps({'packages': packages}))
+                idx.write(f'{n}\t/g/bad.nsp\n')
+            Path(d, errname.format(n)).write_text(err, encoding='utf-8')
+            p = subprocess.run([sys.executable, str(R / 'pack/source_pick.py'), d], capture_output=True, text=True, env=dict(os.environ, S2A_WANT_TID=want))
+        return p.returncode, p.stderr.strip()
+
+    def test_unreadable_says_why(self):   # D-DPDZ：唯一的安装包读不出，原先只报「本体应恰好 1 款，实际 0 款」。期望手写
+        for name in ('i{}.err', 'e{}'):   # 手机 / Windows 与 Mac 一键出包各自的存法
+            self.assertEqual(self.read_fail(name), (1, '🔴 安装包读不出来：bad.nsp：容器格式不对：不是 xci / nsp'))
+        self.assertEqual(self.read_fail('e{}', err='first\nlast line\n'), (1, '🔴 安装包读不出来：bad.nsp：last line'))
+        rc, err = self.read_fail('e{}', [('/g/u.nsp', [pkg('update', 'A' * 16, 'Game')])])   # 有更新、本体那份读不出：两样都说
+        self.assertEqual(rc, 1); self.assertIn('实际 0 款', err); self.assertIn('另有读不出来的：bad.nsp：容器格式不对', err)
+        self.assertEqual(self.read_fail('e{}', [('/g/b.xci', [pkg('base', 'A' * 16, 'Game')])])[0], 0)   # 本体读得出就照出
+
+    def test_unreadable_with_title_id(self):   # #3191：启动器总会给程序号，走「指定的程序号不在」那一句，也要点名文件和原因。期望手写
+        rc, err = self.read_fail('i{}.err', want='A' * 16, err='head\n【原因 header_unreadable】文件头解不开：多半是 prod.keys 不对或不完整\n')
+        self.assertEqual((rc, err), (1, '🔴 指定的程序号 ' + 'A' * 16 + ' 不在这些包里的本体中（有：无）；读不出来的：bad.nsp：文件头解不开：多半是 prod.keys 不对或不完整'))
+        self.assertNotIn('读不出来', pick([('/g/a.xci', [pkg('base', 'A' * 16, 'A')])], want='C' * 16)[2])   # 都读得出、只是号不对：照旧那句
+
 
 class Check(unittest.TestCase):
     def test_missing_fonts_is_75(self):
@@ -913,6 +938,205 @@ class InstallWin(unittest.TestCase):
         self.assertIsInstance(e, install_win.Fail); self.assertEqual(e.err, 'login_identity_rejected'); self.assertNotIn('push', got)
 
 
+
+
+class ExfatAndroid(unittest.TestCase):
+    def setUp(self):
+        from pack.orch import roots
+        import shutil
+        self.roots = roots
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.out = Path(tmp.name)
+        self.x = self.out / 'extract'
+        (self.x / 'exefs').mkdir(parents=True)
+        self.data = RomfsOneCopy.tiny_std('data.bin', b'payload')
+        (self.x / 'romfs.std').write_bytes(self.data)
+        self.enterContext(patch.dict(os.environ, S2A_PACK_PLAT='android', S2A_DUAL='0',
+                                     S2A_EXFAT_HANDOFF='1', S2A_ROOTS_PLAIN='1'))
+        self.enterContext(patch.object(roots, 'exfat', return_value=True, create=True))
+        self.enterContext(patch.object(oneclick_win, 'WIN', True))
+        self.enterContext(patch.object(roots, '_hardlink', return_value=False))
+        self.enterContext(patch.object(oneclick_win, 'junction', lambda dst, src: shutil.copytree(src, dst)))
+
+    def test_private_chain(self):
+        from pack.orch import refresh
+        run = oneclick_win.Run(self.out)
+        self.addCleanup(run.timing.close)
+        with oneclick_win.android_workspace(run, self.x):
+            store = self.roots.Roots(run.scratch, scratch=run.scratch)
+            cur = refresh.seed(store, 'test', self.x)
+            # 两个只读阶段、一次中止重试、组工作根。输入外始终只有一份。
+            for tag in ('light', 'retry', 'profile'):
+                tx = store.begin('test', tag)
+                self.assertEqual((tx.path / 'romfs.std').read_bytes(), self.data)
+                self.assertEqual(len(list(run.scratch.rglob('romfs.std'))), 1, tag)
+                if tag == 'retry':
+                    tx.abort()
+                    self.assertEqual((cur / 'romfs.std').read_bytes(), self.data)
+                else:
+                    cur = tx.commit()
+            tx = store.begin('test', 'writer', own_romfs=True)
+            (tx.path / 'romfs.std').write_bytes(b'private')
+            self.assertEqual((cur / 'romfs.std').read_bytes(), self.data)
+            tx.abort()
+            w = oneclick_win.product(run, cur, None)
+            self.assertEqual((w / 'romfs.std').read_bytes(), self.data)
+            self.assertEqual(len(list(self.out.rglob('romfs.std'))), 2)
+        self.assertEqual(list(self.out.rglob('romfs.std')), [self.x / 'romfs.std'])
+        self.assertEqual((self.x / 'romfs.std').read_bytes(), self.data)
+
+    def test_other_roots_and_pins(self):
+        from pack.orch import refresh
+        store = self.roots.Roots(self.out / '.android-roots-test')
+        cur = refresh.seed(store, 'test', self.x)
+        for name, private, pinned in [('normal', False, False), ('reader', True, True)]:
+            store = self.roots.Roots(store.path, scratch=store.path if private else None)
+            with patch.object(store, '_pinned', return_value=pinned):
+                tx = store.begin('test', name)
+                self.assertEqual((cur / 'romfs.std').read_bytes(), self.data)
+                self.assertEqual((tx.path / 'romfs.std').read_bytes(), self.data)
+                tx.abort()
+
+    def test_pack_handoff(self):
+        # 两次打包用同一份字节。只读阶段的最后一份交给 pack，外部输入永远不能交。
+        import importlib.util
+        from pack.targets.android import package
+        spec = importlib.util.spec_from_file_location('android_make_pack', R / 'android/tools/make_pack.py')
+        packer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(packer)
+        nacp = self.x / 'control.nacp'
+        nacp.write_bytes(bytes(0x3038) + (1).to_bytes(8, 'little'))
+        scratch = (self.out / '.android-roots-test').resolve()
+        product = scratch / 'product'
+        product.mkdir(parents=True)
+        for directory in (product, self.x):
+            (directory / 'unpack.tsv').write_bytes(b'title_id\t0000000000000001\n')
+        expected = None
+        for mode in ('external', 'bake', 'busy', 'private'):
+            with self.subTest(mode=mode), patch.dict(os.environ, S2A_ANDROID_SCRATCH=str(scratch),
+                                                     S2A_VULKAN_PROFILE='profile' if mode == 'bake' else ''):
+                source = (self.x if mode == 'external' else product) / 'romfs.std'
+                if mode != 'external': source.write_bytes(self.data)
+                target = scratch / 'pack'
+                with contextlib.ExitStack() as stack:
+                    if mode == 'busy': stack.enter_context(patch.object(Path, 'rename', side_effect=PermissionError))
+                    packer.write_pack(str(target), [('romfs.std', str(source)), ('ctl/control.nacp', str(nacp))])
+                self.assertEqual((target / 'romfs.std').read_bytes(), self.data)
+                self.assertEqual(source.exists(), mode != 'private', mode)
+                if source.exists(): self.assertEqual(source.read_bytes(), self.data)
+                raw = (target / 'index.tsv').read_bytes()
+                package.image_pack(package.load_img(), source.parent, target, [])
+                actual = (raw, (target / 'game.img').read_bytes(), (target / 'index.tsv').read_bytes())
+                if expected is None: expected = actual
+                self.assertEqual(actual, expected)
+                target.rename(scratch / mode)
+        self.assertEqual((self.x / 'romfs.std').read_bytes(), self.data)
+
+    def test_failure_and_parallel_jobs(self):
+        from pack.orch import refresh
+        import errno
+        a, b = oneclick_win.Run(self.out), oneclick_win.Run(self.out)
+        self.addCleanup(a.timing.close)
+        self.addCleanup(b.timing.close)
+        with oneclick_win.android_workspace(a, self.x):
+            first = a.scratch
+            with self.assertRaises(KeyboardInterrupt), oneclick_win.android_workspace(b, self.x):
+                second = b.scratch
+                self.assertNotEqual(first, second)
+                for job in (first, second):
+                    store = self.roots.Roots(job, scratch=job)
+                    cur = refresh.seed(store, 'test', self.x)
+                with patch.object(store, '_shards', side_effect=OSError(errno.ENOSPC, 'full')):
+                    with self.assertRaises(OSError) as error:
+                        store.begin('test', 'fail')
+                    self.assertEqual(error.exception.errno, errno.ENOSPC)
+                self.assertEqual((cur / 'romfs.std').read_bytes(), self.data)
+                self.assertEqual((store.begin('test', 'retry').commit() / 'romfs.std').read_bytes(), self.data)
+                raise KeyboardInterrupt
+            self.assertFalse(second.exists())
+            self.assertEqual(next(first.rglob('romfs.std')).read_bytes(), self.data)
+        self.assertFalse(first.exists())
+        self.assertEqual((self.x / 'romfs.std').read_bytes(), self.data)
+
+    def test_abort_rename_back_fails(self):
+        """中止时镜像改名放不回去：镜像不丢、不盖住起因、工作根不出缺 RomFS 的包"""
+        from pack.orch import refresh
+        run = oneclick_win.Run(self.out)
+        self.addCleanup(run.timing.close)
+        with oneclick_win.android_workspace(run, self.x):
+            store = self.roots.Roots(run.scratch, scratch=run.scratch)
+            cur = refresh.seed(store, 'test', self.x)
+            tx = store.begin('test', 'stage')
+            err = io.StringIO()
+            with patch.object(self.roots, 'rename_dir', side_effect=PermissionError(13, 'busy')), contextlib.redirect_stderr(err):
+                with self.assertRaisesRegex(RuntimeError, '起因'):   # 同 stages.py 各阶段的写法：except 里 abort，再抛起因
+                    try:
+                        raise RuntimeError('起因')
+                    except BaseException:
+                        tx.abort()
+                        raise
+            self.assertIn('没能放回', err.getvalue())
+            self.assertEqual((tx.path / 'romfs.std').read_bytes(), self.data)
+            with self.assertRaisesRegex(oneclick_win.Fail, 'RomFS 镜像'):
+                oneclick_win.product(run, cur, None)
+        self.assertEqual((self.x / 'romfs.std').read_bytes(), self.data)
+
+    def test_interrupt_right_after_handoff(self):
+        """改名刚做完、还没返回就被打断：abort 照样放回现行版本，不随半成品一起删"""
+        from pack.orch import refresh
+        run = oneclick_win.Run(self.out)
+        self.addCleanup(run.timing.close)
+        with oneclick_win.android_workspace(run, self.x):
+            store = self.roots.Roots(run.scratch, scratch=run.scratch)
+            cur = refresh.seed(store, 'test', self.x)
+            real = store.handoff
+            def broken(source, dest):
+                self.assertTrue(real(source, dest))
+                raise KeyboardInterrupt
+            with patch.object(store, 'handoff', broken), self.assertRaises(KeyboardInterrupt):
+                store.begin('test', 'stage')
+            self.assertEqual((cur / 'romfs.std').read_bytes(), self.data)
+
+    def test_dead_work_swept(self):
+        """强杀留下的临时根下一单开头清；还活着的、没有记录的、链接不碰；收尾删不掉不算失败"""
+        gone = subprocess.Popen([sys.executable, '-c', ''])
+        gone.wait()
+        def make(name, owner):
+            d = self.out / ('.android-roots-' + name)
+            (d / 'test@v1').mkdir(parents=True)
+            (d / 'test@v1/romfs.std').write_bytes(b'x')
+            if owner is not None: (d / '.owner').write_text(owner, encoding='utf-8')
+            return d
+        me = self.roots.process_start(os.getpid())
+        self.assertTrue(me)
+        dead = make('dead', f'{gone.pid} Mon Jan  1 00:00:00 2024\n')
+        reused = make('reused', f'{os.getpid()} Mon Jan  1 00:00:00 2024\n')   # 同号、起始时刻不同 = 另一个进程
+        alive = make('alive', f'{os.getpid()} {me}\n')
+        blank = make('blank', None)
+        run = oneclick_win.Run(self.out)
+        self.addCleanup(run.timing.close)
+        with oneclick_win.android_workspace(run, self.x):
+            self.assertEqual([d.exists() for d in (dead, reused, alive, blank)], [False, False, True, True])
+            self.assertEqual((run.scratch / '.owner').read_text(encoding='utf-8'), f'{os.getpid()} {me}\n')
+            mine = run.scratch
+            oneclick_win.sweep_android_work(self.out)   # 另一单同时起：不清正在用的
+            self.assertTrue(mine.is_dir())
+        self.assertFalse(mine.exists())
+        stuck = make('stuck', f'{gone.pid} Mon Jan  1 00:00:00 2024\n')
+        err = io.StringIO()
+        with patch.object(self.roots, 'remove_owned', side_effect=PermissionError(13, 'busy')), contextlib.redirect_stderr(err):
+            oneclick_win.sweep_android_work(self.out)
+        self.assertTrue(stuck.is_dir())
+        self.assertIn('没删干净', err.getvalue())
+
+    def test_opt_out(self):
+        run = oneclick_win.Run(self.out)
+        self.addCleanup(run.timing.close)
+        for fs, flag in [(False, '1'), (True, '0')]:
+            with patch.object(self.roots, 'exfat', return_value=fs), patch.dict(os.environ, S2A_EXFAT_HANDOFF=flag):
+                with oneclick_win.android_workspace(run, self.x):
+                    self.assertIsNone(run.scratch)
 
 
 class RomfsOneCopy(unittest.TestCase):

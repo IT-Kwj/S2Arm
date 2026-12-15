@@ -3,11 +3,13 @@
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import plistlib
 import shlex
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
 import zipfile
@@ -504,7 +506,7 @@ class ExportTest(unittest.TestCase):
         import install as inst
         with tempfile.TemporaryDirectory() as d:
             c = self.ctx(d)
-            with unittest.mock.patch.object(ds, "requested", lambda c, g: scheme()), \
+            with unittest.mock.patch.object(ds, "requested", lambda c, g, plat=None: scheme()), \
                  unittest.mock.patch.object(ds, "export_ios", lambda c, g, s: ("exported", g["id"], s["id"])), \
                  unittest.mock.patch.object(ds, "install_ios", lambda *a: self.fail("导出不该去装机")):
                 self.assertEqual(inst.install(c), ("exported", TITLE, "demo"))
@@ -696,6 +698,24 @@ class HostTest(unittest.TestCase):
         s = scheme(targets=dict(ios=dict(tool="t.py", hosts=["mac", "windows"])))
         self.assertEqual(ds.eligibility(s, game(), host="windows"), (True, ""))
 
+    def test_linux_is_its_own_host(self):
+        # 期望手写：方案 iPhone 只登记 mac / windows、安卓登记了 linux。Linux 上能出的只有安卓；确认页按安卓判；记下的选择只管得了安卓，出 iPhone 照原版并说一句
+        s = scheme(targets=dict(ios=dict(tool="t.py", hosts=["mac", "windows"]), android=dict(tool="a.py", hosts=["mac", "linux"])))
+        c = unittest.mock.Mock(r=dict(scheme=s["id"]))
+        with unittest.mock.patch.object(ds, "match", lambda g, schemes=None, c=None: s):
+            for host, here, ios in (("linux", ["android"], False), ("windows", ["ios"], True), ("mac", ["android", "ios"], True)):
+                with self.subTest(host), unittest.mock.patch.object(ds, "HOST", host):
+                    c.emit.reset_mock()
+                    self.assertEqual(ds.here(s), here)
+                    self.assertEqual(ds.requested(c, game(), "ios") is s, ios)
+                    self.assertEqual(c.emit.call_count, 0 if ios else 1)
+                    self.assertEqual(ds.requested(c, game(), "android") is s, "android" in here)
+                    self.assertIs(ds.requested(c, game()), s)
+        self.assertEqual(ds.eligibility(s, game(), host="linux"), (False, "Demo 目前只能在 Mac / Windows 上出包：用 Mac / Windows 版 S2Arm 才能选它"))
+
+    def test_this_computer_is_recognised(self):
+        self.assertEqual(ds.HOST, {"win32": "windows", "darwin": "mac"}.get(sys.platform, "linux"))
+
     def test_real_registry_opens_windows(self):
         # 下游 v2.3.3 起做包不再要 C 编译器 / .NET / spirv-cross（壳里自带预编件，#1272），Windows 也能出：登记表放开
         real = ds.load()
@@ -752,7 +772,7 @@ class AndroidRegistryTest(unittest.TestCase):
             (dict(tool="t.py", package="p", apk=dict(urls=["https://x/y.apk"], sha256="abc", tag="v1")), "64 位"),
             (dict(tool="t.py", package="", apk=dict(urls=["https://x/y.apk"], sha256="a" * 64, tag="v1")), "package 不能为空"),
             (dict(tool="", hosts=["mac"]), "要写 tool"),
-            (dict(tool="t.py", hosts=["linux"]), "mac / windows"),
+            (dict(tool="t.py", hosts=["bsd"]), "mac / windows / linux"),
             (dict(tool="t.py", package="p", apk=dict(urls=[], sha256="a" * 64, tag="v1")), "urls 不能为空"),
             (dict(tool="t.py", package="p", apk=dict(urls=["https://x/y.apk"], sha256="a" * 64, tag="2.3.8")), "形如 v2.3.8"),
             (dict(tool="t.py", apk=dict(urls=["https://x/y.apk"], sha256="a" * 64, tag="v1")), "要写 package"),
@@ -956,6 +976,7 @@ class AndroidInstallTest(unittest.TestCase):
         import android_export
         with unittest.mock.patch.object(android_export, "fetch_adb", lambda c=None: Path("/usr/bin/adb")), \
              unittest.mock.patch.object(android_export, "_adb", adb), \
+             unittest.mock.patch.object(android_export, "adb_watch", lambda a, s, *args, **kw: adb(a, s, *args)), \
              unittest.mock.patch.object(ds, "out_dir", lambda c, gid, s: Path(self.d.name) / "out"):
             return ds.install_android(self.c, "SERIAL1", self.rec)
 
@@ -1039,6 +1060,70 @@ class AndroidInstallTest(unittest.TestCase):
         with self.assertRaises(Failure) as e:
             self.go(adb)
         self.assertEqual(e.exception.code, "package_failed")
+
+
+@unittest.skipIf(os.name == "nt", "替身是 sh 脚本")
+class AndroidStallTest(unittest.TestCase):
+    """装机 / 推送卡住不许无限等（真起子进程，adb 是 sh 脚本替身，手机目录 = 临时目录）。期望手写：
+    install 一直不返回 / 推资源、推导入包写到一半不动 → 停下、reason=stalled、原文写清是哪一步；一直在涨的慢推送远超静默时限也照样推完"""
+    STUB = '''#!/bin/sh
+shift 2; verb=$1; shift
+case $verb in
+  shell) eval "set -- $*"
+    case $1 in du) [ -e "$PHONE/$(basename "$3")" ] && echo "$(wc -c < "$PHONE/$(basename "$3")" | tr -d ' ') $3";; stat) exit 1;; esac;;
+  install) [ "$HANG" = install ] && exec sleep 60; echo Success;;
+  push) n=$(basename "$1"); echo x > "$PHONE/$n"
+    [ "$HANG" = "$n" ] && exec sleep 60
+    [ "$SLOW" = "$n" ] && for i in 1 2 3 4 5 6 7 8 9 10 11 12; do sleep 0.25; echo x >> "$PHONE/$n"; done
+    echo "$n" >> "$PHONE/.pushed";;
+esac
+exit 0
+'''
+
+    def go(self, **env):
+        import android_export as ax
+        t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup); d = Path(t.name)
+        (d / "phone").mkdir(); (d / "data").mkdir(); (d / "android").mkdir()
+        (d / "data/a.data").write_bytes(b"x"); (d / "android/pack_info.txt").write_text("x"); (d / "app.apk").write_bytes(b"A")
+        stub = d / "adb"; stub.write_text(self.STUB); stub.chmod(0o755)
+        rec = dict(scheme="demo", name="Demo", gameId=TITLE, package="p", apk=str(d / "app.apk"), androidDir=str(d / "android"), dataDir=str(d / "data"))
+        P = unittest.mock.patch.object
+        with P(ax, "fetch_adb", lambda c=None: stub), P(ax, "QUIET", 1.5, create=True), P(ax, "QUIET_POLL", 0.1, create=True), \
+                P(ax, "install_limit", lambda apk: 1.5, create=True), P(ds, "out_dir", lambda c, gid, s: d / "out"), \
+                unittest.mock.patch.dict(os.environ, dict(PHONE=str(d / "phone"), HANG="", SLOW=""), clear=False), \
+                unittest.mock.patch.dict(os.environ, env):
+            t0 = time.monotonic()
+            try:
+                ds.install_android(AndroidContext(d), "SER", rec)
+                return None, time.monotonic() - t0, (d / "phone/.pushed").read_text().split()
+            except Failure as e:
+                return e, time.monotonic() - t0, []
+
+    def stalled(self, hang, word):
+        e, took, _ = self.go(HANG=hang)
+        self.assertIsNotNone(e, f"{hang} 卡住却报成功")
+        self.assertLess(took, 30, f"{hang} 卡住没停")
+        self.assertEqual((e.code, e.facts["reason"]), ("android_install_failed", "stalled"))
+        self.assertIn(word, e.internal)
+
+    def test_install_that_never_returns_stops(self): self.stalled("install", "install 跑了")
+    def test_data_push_that_stops_growing_stops(self): self.stalled("a.data", "push 连续")
+    def test_package_push_that_stops_growing_stops(self): self.stalled("android", "push 连续")
+
+    def test_slow_push_that_keeps_growing_is_never_cut(self):
+        e, took, pushed = self.go(SLOW="a.data")
+        self.assertIsNone(e, e and e.internal)
+        self.assertGreater(took, 2.5, "替身没真慢下来，这条等于没测")
+        self.assertEqual(pushed, ["a.data", "android"])
+
+    def test_install_limit_grows_with_package_size(self):
+        import android_export as ax
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "x.apk"
+            with open(f, "wb") as h: h.truncate(3000 << 20)   # 稀疏文件，不占盘
+            self.assertEqual(ax.install_limit(f), 3600)
+
+
 class InstallIosBgTaskIds(unittest.TestCase):
     """install_ios 改包名时后台任务标识前缀跟着换（直接赋 CFBundleIdentifier 留旧前缀：真机「继续处理任务注册不了」、后台只剩约 30 秒）。
     期望手写（包名按 bundle_id 规则 io.s2arm.ds.<方案>.<团队号小写>）；ditto 真解，写完 Info.plist 后 install_entitlements 处截停读盘"""

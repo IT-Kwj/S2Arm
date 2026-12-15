@@ -207,6 +207,7 @@ int nvk_prog_warm_touch_proven(const struct nvk_prog_note_proof *proof, const st
     (void)proof; (void)rec; (void)rep; return 0;
 }
 int nvk_prog_warm_contains(const uint8_t identity[32]) { (void)identity; return 0; }
+int nvk_prog_warm_input(const uint8_t identity[32], uint8_t *out, size_t cap, size_t *out_len) { (void)identity; (void)out; (void)cap; (void)out_len; return 0; }   // 预热登记取规范输入（12-12）：本夹具没有清单
 
 // ---- 夹具 ----
 static void ident_fill(uint8_t id[32], unsigned seed) {

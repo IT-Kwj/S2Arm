@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1   // process_vm_readv (rp_cpu_peek.h)
+#endif
 #include "rp_res.h"
 // 弱链接[replay]：nvn_gpu_pool_update
 // 弱链接[replay]：nvn_gpu_pool_texture_at
@@ -44,6 +47,8 @@ struct rp_tex {
                                //   贴图对象会先于存储释放、地址被别的对象复用（11-30 play15：按指针读到 25x1203777424 这类垃圾描述）
     uint8_t uploaded;
     uint8_t ever_uploaded;   // WriteTexels 会使 uploaded 失效，下一次传输仍属于重传
+    uint8_t pre;             // 跨局预上传（rp_tex_pre.inc）：0 = 非预上传，1 = 已预上传待首次真用，2 = 已命中
+    uint64_t pre_fp;         // 预上传时的首尾 4 KiB 指纹（首次真用时带入本帧录制，防隔局丢失）
     uint8_t need_init;         // 刚建的存储，初始内容还没定（init_content）
     uint8_t zero_pending;      // 初始内容该是全零、还没填：等第一个通道用清零载入做掉（rp_view_for_attach / rp_tex_take_zero）
     uint8_t in_alias;
@@ -55,6 +60,8 @@ struct rp_tex {
     uint8_t check_dirty;       // 上次核对内容时判过脏、但没能传（没有段 / 上传失败）：下一次必须重查
     uint8_t rs, rs_logged, rs_fails;   // 内部分辨率（rp_rscale.inc）：状态 RS_*、覆盖面报告打过候选行、退回原尺寸失败次数
     uint8_t rd_clean_ok;      // 成功读日志之前取到的序号已完整发布
+    uint8_t check_lser_ok;    // 上次核对时日志序号已完整发布（防止分裂发布空窗里 check_epoch 假命中）
+    uint8_t log_proven_ok;    // 已在当前 log_span 上于完整发布序号 log_proven_ser 处证明干净且加保护落地（SM_TEX 比对档晚到写证明）
     uint8_t log_ok;            // 在所属池的脏页追加日志上有游标（log_span / log_id / log_cur）：核对只读游标之后的事件、与本贴图范围求交
     uint8_t unarmed;           // 最近一次上传时有页加保护没落地（被并发的解保护挡住、此刻仍可写）：之后的写可能不缺页、不进日志也不推代号，这次上传不算同步
     uint8_t gl_defer;          // 上传因按需落回连续推迟的次数（满 GLAND_DEFER_MAX 这次不等；传成了清零）
@@ -71,6 +78,7 @@ struct rp_tex {
     uint64_t stamp;            // 最近一次上传取的脏页代号
     uint64_t up_sub;           // 最近一次上传所在的提交序号
     uint64_t check_epoch;      // 上次核对内容时的全局写代号（nvn_dirty_now）：等于当前值 = 那之后没有任何被跟踪的页被写过
+    uint64_t check_lser;       // 上次核对内容时的脏页日志序号（vt_lser）：缺页先追加日志后推写代号，空窗里写代号未动但日志序号已推进
     uint64_t check_seg;        // 上次核对所在的段号：换段（新一次提交）必重核一次
     uint64_t check_map;        // 上次核对时的映射代际（换底 / 重新登记后句柄与保护状态都要重验）
     uint64_t vgen;             // 虚拟池贴图：最近一次上传前取的映射代号（nvn_sparse_gen）；之后落到本贴图页上的映射请求，页的代号都大于它
@@ -79,7 +87,7 @@ struct rp_tex {
     uint64_t *ph; uint32_t nph;   // 块线性 CPU 贴图：每个宿主页里这张贴图字节的散列（重传时记，upload_bl_dirty 只传字节真变了的页；NULL = 没记）
     uint64_t (*runs)[2]; int nruns;   // 虚拟池贴图：背后连续物理页的段（物理地址、字节数）；0 = 还没缓存，-1 = 段太多不缓存
     const void *span;          // 跟踪区间句柄（nvn_dirty_span）：NULL = 这段内存没被写跟踪，只能每次保守查
-    const void *log_span; uint64_t log_id, log_cur; uint64_t rd_ser;   // rd_ser：读数（nvk_draw_same 比对档）：上次读这张贴图日志时的日志序号   // 脏页日志游标（tex_log_arm 起；log_ok 为 0 时不用）
+    const void *log_span; uint64_t log_id, log_cur; uint64_t rd_ser, log_proven_ser;   // rd_ser：读数（nvk_draw_same 比对档）：上次读这张贴图日志时的日志序号；log_proven_ser：最近一次已完整发布且确认干净/落保护时的日志序号   // 脏页日志游标（tex_log_arm 起；log_ok 为 0 时不用）
     uint64_t rd_clean_ser, rd_clean_map;   // 成功读日志之前取到的已发布序号 / 映射代号（序号快路核对，见 rp_res.h rp_lser_env_moved）
     const uint8_t *mem; uint64_t size;
     uint32_t rs_w, rs_h;       // 内部分辨率：已缩时后端存储的实际宽高（游戏看到的仍是 d.width / d.height）
@@ -90,16 +98,16 @@ struct rp_tex {
     struct rp_tex *alias_prev, *alias_next;
 };
 enum { VM_N = 1024 };
-struct vm_ent { int id; int slot; uint8_t dtt, dcls, ok, cpu, probed, nar, ru; uint64_t stamp, dnow, dmap, seg; nvn_gpu_view view; uint64_t serial, uid; uint32_t rid, rser, ruid, rall; };   // probed：在出库绑定核对（g_decl_probe）里取到的，目标与数值类型都核过
+struct vm_ent { int id; int slot; uint8_t dtt, dcls, ok, cpu, probed, nar, ru; uint64_t stamp, dnow, dmap, seg, lser; nvn_gpu_view view; uint64_t serial, uid; uint32_t rid, rser, ruid, rall; };   // probed：在出库绑定核对（g_decl_probe）里取到的，目标与数值类型都核过
 enum { SM_N = 256 };
 struct samp_rev { uint32_t rall, rsamp, rid; };
 struct samp_memo { int sid, tid; uint64_t stamp; nvn_gpu_samp s; struct samp_rev rev; uint8_t nar; };
 enum { SERIAL_MEMO_N = 64 };
 struct serial_memo_ent { uint64_t serial, gen; struct rp_tex *x; };
-struct view_track_tls { int on, bad, cpu, n, lbusy, samp_seen; uint64_t dnow, dmap, seg, lser, samp_gen; };   // samp_seen / samp_gen：本段取过窄作废采样器时的登记代号
+struct view_track_tls { int on, bad, cpu, n, lbusy, used_prebind; uint64_t stamp0, dnow, dmap, seg, lser; };
 // 同一份线程内状态只解析一个 TLS 描述符。先排备忘、跟踪和 pin 的热标量，数组放尾部。
 struct rp_res_tls {
-    uint64_t vm_stamp, vm_key[4];
+    uint64_t vm_stamp, vm_key[4], sample_pin_stamp, sample_pin_lser, sample_pin_dnow, sample_pin_dmap, sample_pin_seg, sample_pin_blocked;
     struct view_track_tls vt;
     int pin, ntmp, pool_retired;   // 本线程窗口深度、暂借视图数、是否有池快照待归还
     int res_volatile, res_cpu;   // 取视图是否避开备忘、是否依赖 CPU 写代号
@@ -107,8 +115,8 @@ struct rp_res_tls {
     int res_frec_gpu, vtag, in_pool_build, attach_intent, gland_in_sync;
     int decl_stage_not, decl_slot_not;   // 按位取反存储：全零还原为 -1
     uint8_t decl_key[8];
-    int up_how;
-    uint64_t uploads, up_serial, up_prevser;
+    int up_how, up_all_late_proven, cur_up_proven_ok, cur_dirty_from_log;
+    uint64_t uploads, up_serial, up_prevser, up_min_prev_clean_ser, up_min_ev_ser, cur_up_proven_ser, cur_dirty_ev_ser;
     int track_slots[64];
     struct { uint64_t hits, lookups; struct serial_memo_ent e[SERIAL_MEMO_N]; } serial_memo;
     struct vm_ent vm[VM_N];
@@ -130,6 +138,13 @@ static void rs_cpu_back_locked(const tex_t *t, struct rp_tex *x);   // rp_rscale
 static void rs_present_check(const tex_t *t);
 static void rs_pool_note(int base, uint32_t n);
 static void rs_reset_locked(void);
+static void tp_first_upload(const tex_t *t, uint64_t up_ns);
+static void tp_hit(const tex_t *t, struct rp_tex *x);
+static void tp_reset(void);
+static uint64_t tp_now_ns(void);
+static _Thread_local int g_tp_active;
+static _Thread_local nvn_gpu_cmd g_tp_pre_cmd;
+static _Thread_local uint64_t g_tp_pre_sub;
 enum { ALIAS_USE_FLAGS = NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_ADAPTIVE_ZCULL | NVN_TEXTURE_FLAGS_DEPTH16_PREFER_FAST_CLEAR | NVN_TEXTURE_FLAGS_ZCULL_SUPPORT_STENCIL };
 enum { SWZ_IDENTITY = 2 | 3 << 3 | 4 << 6 | 5 << 9 };   // tex_builder_t.swz 打包法下的 R G B A：等于没设
 static void alias_key_of(alias_key *k, const tex_t *t) { memset(k, 0, sizeof *k); k->pool = (uint64_t)(uintptr_t)t->pool; k->off = t->off; k->d = t->d; k->d.flags &= ~(int)ALIAS_USE_FLAGS; }
@@ -143,7 +158,7 @@ static nvn_gpu_samp g_query_sampler;
 
 static pthread_mutex_t g_rmu = PTHREAD_MUTEX_INITIALIZER;
 static treg_t *g_treg; static int g_ntreg;
-// 登记表的无锁读（开关 nvk_treg_lockfree，缺省 0；rp_tex_snap_by_id）：写方（游戏线程登记 / 注销、扩容、收局）照旧持 g_rmu，
+// 登记表的无锁读（事实摘要常开；描述快照由 nvk_treg_lockfree 控制，缺省 1）：写方（游戏线程登记 / 注销、扩容、收局）照旧持 g_rmu，
 //   改快照字段（t / v / ok / has_v）与换表前后各把 g_treg_seq 加一（奇数 = 正在写）；快照字段与表指针、表长一律原子地写。
 //   读方不拿锁：读序号 → 逐字原子地拷快照 → 再读序号，两次相等且是偶数才算数，否则持锁重读。扩容换下的旧表不放，留到收局（g_treg_old），
 //   读方拿着旧表地址时读到的仍是那块内存，只会因序号变了而作废，不会读到已释放的内存。
@@ -225,6 +240,7 @@ uint32_t rp_test_alias_pool_count(void) {
 #endif
 
 static nvn_hmap g_live = {.klen = sizeof(live_key)};
+static nvn_hmap g_bc1_cold_defer = {.klen = 8};          // 尚未建图的序号：保留按需落回的推迟次数
 static nvn_hmap g_cpu_ser = {.klen = 8};                    // 记成 CPU 写过的序号（可能早于首次使用）：值 1 = 推断（刷新范围 / 脏页），2 = 游戏显式 WriteTexels
 // 持 g_rmu。满表后新图直接用原有宽用途，避免环形淘汰导致同一批图重复搬运。
 enum { AFBC_RT_KEYS = 64 };
@@ -514,16 +530,38 @@ static void gland_commit_locked(struct gland_st *s, const uint8_t *img, const ui
 static int gland_skip_on(void);
 static int gland_can_skip(const struct gland_st *s, uint64_t h0, uint64_t h1);
 struct gland_job { uint64_t uid, seq; nvn_gpu_buf buf; };
-// 持 g_rmu：落回改了 [mem, mem + size) 的游戏内存。整池数组快照（rp_pool_table，增量模式）命中时不逐槽解析，读这段的 CPU 贴图不会自己核对脏页：
-//   同 mark_cpu 按实际图像唤醒覆盖它们的槽，下次取表走原有上传流程（落回前已经 dm_guest_write_prepare 记脏，核对会判脏重传）
+#ifdef S2A_TEST_TREG_SCRUB
+static void (*g_rp_test_content_pub_mid)(void);
+void rp_res_set_content_pub_mid_hook(void (*fn)(void));
+void rp_res_set_content_pub_mid_hook(void (*fn)(void)) { g_rp_test_content_pub_mid = fn; }
+#endif
+static void tex_bytes_drop(struct rp_tex *x);
+// 持 g_rmu：落回改了 [mem, mem + size) 的游戏内存。
+//   不仅在增量组表模式下按图像唤醒槽，还要作废与该段重叠的 CPU 贴图缓存（清 uploaded / check_dirty / rd_clean_ok / rev_uid），
+//   全部逐项状态变更完成后再以 SEQ_CST 统一发布收尾全局戳（g_sample_content / g_memo_gen），
+//   避免无锁跟踪窗口在分裂发布空窗里以新全局戳命中旧项，并避免脏页位图全零/仅无关位时局部路径漏传。
 static void gland_wake(const struct gland_st *s) {
-    sample_content_bump();
-    if (g_pool_delta_on != 1) return;
+#ifdef S2A_TEST_TREG_SCRUB
+    if (g_rp_test_content_pub_mid) g_rp_test_content_pub_mid();
+#endif
     const uintptr_t a = (uintptr_t)s->t.mem, e = a + s->t.L.size;
     for (uint32_t i = 0; i < g_by_serial.cap; i++) {
-        const struct rp_tex *y = nvn_hm_val_at(&g_by_serial, i);
-        if (y && y->cpu && y->g && y->mem && (uintptr_t)y->mem < e && (uintptr_t)y->mem + y->size > a) pool_image_wake_locked(y->g);
+        struct rp_tex *y = nvn_hm_val_at(&g_by_serial, i);
+        if (!y || !y->cpu || !y->mem) continue;
+        if ((uintptr_t)y->mem < e && (uintptr_t)y->mem + y->size > a) {
+            if (!y->gpu_written) {
+                tex_bytes_drop(y);
+                y->check_dirty = 1;
+                y->uploaded = 0;
+                y->rd_clean_ok = 0;
+                y->log_proven_ok = 0;
+            }
+            rev_uid(y->uid);
+            if (g_pool_delta_on == 1 && y->g) pool_image_wake_locked(y->g);
+        }
     }
+    sample_content_bump();
+    __atomic_fetch_add(&g_memo_gen, 1, __ATOMIC_SEQ_CST);
 }
 static void gland_ready(void *arg, int ok) {   // 完成线程：暂存拷贝所在的提交做完了
     struct gland_job *j = arg; nvn_gpu_buf free_buf = j->buf;
@@ -986,7 +1024,7 @@ static nvn_gpu_rc view_make(int tag, nvn_gpu_tex g, const view_t *v, nvn_gpu_vie
 // ---------- 登记 ----------
 static void treg_drop_view(treg_t *r) {
     if (r->owned) {
-        __atomic_fetch_add(&g_memo_gen, 1, __ATOMIC_RELEASE);   // 备忘里可能记着这个视图
+        __atomic_fetch_add(&g_memo_gen, 1, __ATOMIC_SEQ_CST);   // 备忘里可能记着这个视图（与 rp_view_track_reuse / 备忘命中按顺序一致配对）
         rev_id((int)(r - g_treg));
         if (PIN_DEPTH()) { r->owned->next = g_pinned_registered_views; g_pinned_registered_views = r->owned; __atomic_add_fetch(&g_pin_pend, 1, __ATOMIC_SEQ_CST); }
         else { nvn_gpu_view_release(r->owned->view); free(r->owned); }
@@ -1009,7 +1047,7 @@ void nvn_be_set_tex_pool_n(int n) {
             } else pool_change_locked(gen, 0, 0, 0);
         }
     }
-    __atomic_fetch_add(&g_memo_gen, 1, __ATOMIC_RELEASE); rev_all();   // 取视图备忘：池容量变（鸿蒙 nvk_view_memo 的作废点，照鸿蒙原样每次都作废）
+    __atomic_fetch_add(&g_memo_gen, 1, __ATOMIC_SEQ_CST); rev_all();   // 取视图备忘：池容量变（鸿蒙 nvk_view_memo 的作废点，照鸿蒙原样每次都作废）
     pthread_mutex_unlock(&g_rmu);
 }
 void nvn_be_reg_tex(int id, const tex_t *t, const view_t *v) {
@@ -1263,16 +1301,21 @@ static void mark_cpu(const tex_t *t, int inferred) {
         if (gpu_content_kept(g, t)) { pthread_mutex_unlock(&g_rmu); return; }
     }
     if (!inferred || !nvn_hm_get(&g_cpu_ser, &t->serial)) nvn_hm_put(&g_cpu_ser, &t->serial, (void *)(uintptr_t)(inferred ? 1 : 2));   // 显式的不被之后的推断降级
-    sample_content_bump();
-    __atomic_fetch_add(&g_memo_gen, 1, __ATOMIC_RELEASE); rev_ser(t->serial); if (x) rev_uid(x->uid);
+#ifdef S2A_TEST_TREG_SCRUB
+    if (g_rp_test_content_pub_mid) g_rp_test_content_pub_mid();
+#endif
+    rev_ser(t->serial); if (x) rev_uid(x->uid);
     if (!x) { x = live_storage(t); if (x) rev_uid(x->uid); }
     if (x) {
         // 整池缓存命中会跳过逐视图解析，按实际图像唤醒覆盖它的槽，下次取表走原有上传流程。
         if (g_pool_delta_on == 1) pool_image_wake_locked(x->g);
         zero_pend_set(x, 0); tex_bytes_drop(x); x->cpu = 1; x->gpu_written = 0;
-        x->uploaded = 0; x->check_epoch = 0; x->check_seg = 0; x->check_dirty = 1;
+        x->uploaded = 0; x->check_epoch = 0; x->check_seg = 0; x->check_dirty = 1; x->log_proven_ok = 0;
     }
     linear_wb_cancel(t);   // 线性目标回写：游戏 CPU 写了这段，之前登记的 GPU 内容不再写回（不拿旧的 GPU 内容盖掉 CPU 写的字节）
+    // 全部逐项状态变更与 rev_ser/rev_uid 完成后再以 SEQ_CST 发布收尾全局戳，消除无锁跟踪窗口的分裂发布空窗。
+    sample_content_bump();
+    __atomic_fetch_add(&g_memo_gen, 1, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&g_rmu);
 }
 void nvn_be_tex_cpu_written(const tex_t *t) { mark_cpu(t, 0); }
@@ -1587,6 +1630,7 @@ static int cpu_content(const tex_t *t, int *sparse) {
 static void tex_log_arm(struct rp_tex *x, const tex_t *t) {
     x->log_ok = 0;
     x->rd_clean_ok = 0;
+    x->log_proven_ok = 0;
     if (!nvn_plat_flag("nvk_buf_dirtylog", 1)) return;
     uint64_t wlo, whi; tex_window(t, &wlo, &whi);   // 与 upload_all 的保护 / 跟踪句柄同一段：只有池里那段
     const void *sp = nvn_dirty_span(t->mem + wlo, whi - wlo);
@@ -1636,9 +1680,22 @@ static __attribute__((noinline)) int tex_check_dirty(struct rp_tex *x, const tex
         if (x->log_span == x->span && nvn_dirty_log_read(x->log_span, x->log_id, &x->log_cur, tex_log_event, &q)) {
             x->rd_clean_ok = (uint8_t)(settled != 0);
             x->rd_clean_ser = rser; x->rd_clean_map = rmap;
+            if (!q.hit) {
+                if (settled && !x->unarmed) { x->log_proven_ok = 1; x->log_proven_ser = rser; }
+            } else {
+                x->log_proven_ok = 0;
+                // 这条写的序号取下界「证明序号 + 1」：证明干净时 ≤ 证明序号的写都已发布、也都被这个游标读过，之后读到的命中必然更晚。
+                //   与此刻有没有别的写正写到一半无关——要求读的那一刻已写完，会把判定后才到的写误报成漏判（vivo 一局 72 次里 1 次）。
+                //   没有证明（log_proven_ok = 0）时 note_upload_late 先看 cur_up_proven_ok，不会用到这个值。
+                g_rtls.cur_dirty_from_log = 1;
+                g_rtls.cur_dirty_ev_ser = x->log_proven_ser + 1;
+            }
             rp_perf_add(RP_PERF_TEX_LOG_N, 1); rp_perf_add(RP_PERF_TEX_LOG_EV, q.ev);
             return q.hit && (!q.runs || !tex_bytes_unchanged(x, t, &runs));
         }
+        g_rtls.cur_dirty_from_log = 0;
+        g_rtls.cur_dirty_ev_ser = 0;
+        g_rtls.up_all_late_proven = 0;
         rp_perf_add(RP_PERF_TEX_LOG_FALLBACK, 1);
         tex_log_arm(x, t);
     }
@@ -1662,6 +1719,9 @@ static void vf_drop_of(const struct rp_tex *x);   // 按目标取视图的表里
 // 弱链接[replay]：nvn_gpu_tex_bc1_unwrap
 int nvn_gpu_tex_bc1_snapshot(nvn_gpu_cmd, nvn_gpu_tex, const void *, uint64_t, uint64_t, nvn_gpu_tex *, uint64_t *) __attribute__((weak));
 int nvn_gpu_tex_bc1_unwrap(nvn_gpu_cmd, nvn_gpu_tex, nvn_gpu_tex *) __attribute__((weak));
+// 弱链接[replay]：nvn_gpu_tex_create_bc1_snapshot
+int nvn_gpu_tex_create_bc1_snapshot(nvn_gpu_cmd, const nvn_gpu_tex_desc *, const void *, uint64_t, uint64_t,
+                                    nvn_gpu_tex *, uint64_t *, nvn_gpu_err *) __attribute__((weak));
 
 // 只换物理资源，保留逻辑串号和别名。旧视图走原有 pin 与后端在途引用保活。
 // 后端贴图句柄的放出（持 g_rmu）。rp_tex_resolve 的调用方（拷贝、上传、读回、清除、影子附件）拿到句柄、放了锁，到后端 cmd_ref 登记它之间
@@ -1731,6 +1791,7 @@ static void tex_replace_storage(struct rp_tex *x, nvn_gpu_tex next) {
     tex_bytes_drop(x);
     vf_drop_of(x);
     ser_gen_bump();
+    __atomic_fetch_add(&g_memo_gen, 1, __ATOMIC_SEQ_CST);
     pool_change_locked(__atomic_add_fetch(&g_treg_gen, 1, __ATOMIC_SEQ_CST), 0, 0, 0);
     for (int r = 0; r < g_ntreg && x->nreg > 0; r++)
         if (g_treg[r].of == x) treg_drop_view(&g_treg[r]);
@@ -1760,8 +1821,6 @@ static int bc1_replay_format(int format) {
 void rp_res_xfer_aborted(uint64_t sub) {
     if (g_bc1_upload_sub != sub && g_tex_bytes_upload_sub != sub) return;
     pthread_mutex_lock(&g_rmu);
-    sample_content_bump();
-    atomic_fetch_add_explicit(&g_pool_backing_gen, 1, memory_order_relaxed);
     for (size_t i = 0; i < g_by_serial.cap; i++) {
         struct rp_tex *x = nvn_hm_val_at(&g_by_serial, i);
         if (!x || (x->bc1_upload_sub != sub && x->byte_upload_sub != sub) || x->gpu_written) continue;
@@ -1769,10 +1828,13 @@ void rp_res_xfer_aborted(uint64_t sub) {
         x->byte_upload_sub = 0;
         tex_bytes_drop(x);
         // 丢掉的那次上传已推进页代号（x->stamp）、重记逐页散列，脏行 / 脏页快路会判「没再写过」而不传：清 uploaded 走整张重传
-        if (x->cpu) { x->check_dirty = 1; x->uploaded = 0; }
+        if (x->cpu) { x->check_dirty = 1; x->uploaded = 0; x->log_proven_ok = 0; }
         else x->need_init = 1;
         rev_uid(x->uid);
     }
+    sample_content_bump();
+    __atomic_fetch_add(&g_memo_gen, 1, __ATOMIC_SEQ_CST);
+    atomic_fetch_add_explicit(&g_pool_backing_gen, 1, memory_order_relaxed);
     pthread_mutex_unlock(&g_rmu);
 }
 
@@ -1809,9 +1871,29 @@ static void bl_ph_all(const tex_t *t, struct rp_tex *x) {   // 整张重传前�
     if (x->nph != np) { bl_ph_drop(x); x->ph = malloc(np * sizeof *x->ph); if (!x->ph) return; x->nph = (uint32_t)np; }
     for (size_t k = 0; k < np; k++) { const uint8_t *lo; size_t n; bl_page_span(t, k, &lo, &n); x->ph[k] = bl_page_hash(lo, n); }
 }
-static int upload_all(const tex_t *t, struct rp_tex *x, nvn_gpu_cmd c, int track) {
+static nvn_gpu_tex create_dense(const tex_t *t, nvn_gpu_tex_desc d);
+static int init_from_storage(const tex_t *t);
+enum { COLD_NO_CONTENT = 1 };
+
+// 仅当本张贴图上传前已在同一 log_span 上于完整发布序号处证明干净且加保护落地、本次确由日志命中重叠事件触发，
+// 才保留为「可证的判定后晚到写」；任一上传不满足即清 up_all_late_proven，避免把非日志/未落地/预判定漏判归入 g_sm_late。
+// 「加保护落地」只看上传前（cur_up_proven_ok 在动手之前冻结）：这次重传时游戏还在写、没能重新锁住，只说明下一笔不能信缓存（check_dirty 已置），
+//   不否定这一笔判定时是干净的（#3177 n06ody：vivo 一局 10 次全是这一种，日志序号都恰好前进了）。
+static void note_upload_late(struct rp_res_tls *tl, const struct rp_tex *x) {
+    if (tl->cur_up_proven_ok && tl->cur_dirty_from_log && x->log_ok &&
+        tl->cur_dirty_ev_ser > tl->cur_up_proven_ser) {
+        if (tl->cur_up_proven_ser < tl->up_min_prev_clean_ser) tl->up_min_prev_clean_ser = tl->cur_up_proven_ser;
+        if (tl->cur_dirty_ev_ser < tl->up_min_ev_ser) tl->up_min_ev_ser = tl->cur_dirty_ev_ser;
+    } else {
+        tl->up_all_late_proven = 0;
+    }
+    tl->cur_up_proven_ok = 0;
+    tl->cur_dirty_from_log = 0;
+}
+
+static int upload_all(const tex_t *t, struct rp_tex *x, nvn_gpu_cmd c, int track, const nvn_gpu_tex_desc *cold) {
     tex_bytes_drop(x);
-    rp_perf_add(RP_PERF_TEX_UP_N, 1); rp_perf_add(RP_PERF_TEX_UP_KB, t->L.size / 1024);
+    if (!cold) { rp_perf_add(RP_PERF_TEX_UP_N, 1); rp_perf_add(RP_PERF_TEX_UP_KB, t->L.size / 1024); }
     { const char *why = NULL; int lc = x->sparse ? 0 : linear_class(t, &why, 1);   // 真要传：线性渲染目标也按线性逐行拷（见 linear_class）   // 线性：走下面 nvn_deswizzle 的逐行拷贝（源行距由公共布局解释）；虚拟池里的 SPARSE 标志不是线性族
         if (lc < 0) { nvn_unimpl("tex", why, t); return -1; }
         uint64_t lo, hi;
@@ -1827,7 +1909,7 @@ static int upload_all(const tex_t *t, struct rp_tex *x, nvn_gpu_cmd c, int track
         bc1_replay_format(t->d.format) && rp_fold_1d_target(t->d.target) == t->d.target;
     // 这段池还有尚未落地的 GPU 写，CPU 地址的内容是旧的。当前契约只能接 CPU 快照，拒绝上传并留待重试。
     // 先于取源与武装：-2 每次重试都不付池外副本的拷贝、也不动日志游标与保护。
-    if ((gpu || candidate) && rp_buf_gpu_pending((uint64_t)(uintptr_t)(t->mem + wlo), whi - wlo)) {
+    if ((gpu || candidate || cold) && rp_buf_gpu_pending((uint64_t)(uintptr_t)(t->mem + wlo), whi - wlo)) {
         nvn_unimpl("tex", "gpu_deswizzle_pending_pool_write", t); return -2;
     }
     // GPU 写过、还只在宿主存储里的内容先落回这段游戏内存（gland_*）：暂存还没做完就推迟，同上面的在途缓冲写
@@ -1835,19 +1917,27 @@ static int upload_all(const tex_t *t, struct rp_tex *x, nvn_gpu_cmd c, int track
         if (++x->gl_defer == GLAND_DEFER_MAX) { char b_[200]; snprintf(b_, sizeof b_, "【黄】按需落回：序号 %llu 连续推迟满 %d 次，这次不等、照游戏内存现有字节传，暂存做完当场落", (unsigned long long)t->serial, (int)GLAND_DEFER_MAX); nvn_plat_log(NVN_PLAT_LOG_WARN, "tex", b_); }
         nvn_unimpl("tex", "gpu_land_pending", t); return -2; }
     x->gl_defer = 0;
+    if (cold && !track) {
+        const uint64_t scan_begin = res_now();
+        const int from = init_from_storage(t);
+        rp_perf_add(RP_PERF_RES_SCAN, res_now() - scan_begin);
+        if (!from) return COLD_NO_CONTENT;
+    }
+    if (cold) { rp_perf_add(RP_PERF_TEX_UP_N, 1); rp_perf_add(RP_PERF_TEX_UP_KB, t->L.size / 1024); }
     // 非线性的布局伸出池子（真机：存储偏移 -1；宿主用例：128x64x64 三维贴图 2 MiB 放在 1 MiB 的池里）：从 rp_tex_src 的副本反交织，池外按 0，不越界读
     uint8_t *part = NULL; const uint8_t *src = NULL;
     uint64_t st = 0, vg = 0, miss = 0; int armed = 1;
+    int larm_s0 = 1, larm_s1 = 1; uint64_t larm_ser0 = 0, larm_ser1 = 0;
     if (x->sparse) {   // 虚拟池贴图：先取映射代号、给背后的物理页加保护、取写代号，再按页表读：取代号之后的映射 / 写下次查得到
         vg = nvn_sparse_gen();
         if (track) { nvn_sparse_protect(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size); st = nvn_dirty_now(); }
-        x->span = NULL; x->log_ok = 0; x->rd_clean_ok = 0;   // 页表上的物理页不在这张贴图自己的跟踪区间里：核对走 sparse_clean
+        x->span = NULL; x->log_ok = 0; x->rd_clean_ok = 0; x->log_proven_ok = 0;   // 页表上的物理页不在这张贴图自己的跟踪区间里：核对走 sparse_clean
         if (!(part = sparse_read(t, &miss))) { nvn_unimpl("limit", "tex_sparse_copy_alloc", t); return -1; }
         src = part;
     } else {
+        if (track) { larm_ser0 = vt_lser(&larm_s0); tex_log_arm(x, t); nvn_dirty_protect(t->mem + wlo, whi - wlo); st = nvn_dirty_now(); x->span = nvn_dirty_span(t->mem + wlo, whi - wlo); armed = tex_pages_armed(x, t); larm_ser1 = vt_lser(&larm_s1); }   // 先保护、取代号、再读：取代号之后的写下次查得到
         src = rp_tex_src(t, &part);
         if (!src) { nvn_unimpl("limit", "tex_outside_pool_copy_alloc", t); return -1; }
-        if (track) { tex_log_arm(x, t); nvn_dirty_protect(t->mem + wlo, whi - wlo); st = nvn_dirty_now(); x->span = nvn_dirty_span(t->mem + wlo, whi - wlo); armed = tex_pages_armed(x, t); }   // 先保护、取代号、再读：取代号之后的写下次查得到
         if (track && x->ever_uploaded && !part && !wlo && whi == t->L.size && bl_static_ok(t)) bl_ph_all(t, x); else bl_ph_drop(x);   // 重传：记逐页散列（见 bl_ph_all）
     }
     struct tex_byte_cache *byte_cache = NULL;
@@ -1865,7 +1955,23 @@ static int upload_all(const tex_t *t, struct rp_tex *x, nvn_gpu_cmd c, int track
     int is3d = t->d.target == NVN_TEXTURE_TARGET_3D;
     const int one_d = t->d.target == NVN_TEXTURE_TARGET_1D || t->d.target == NVN_TEXTURE_TARGET_1D_ARRAY;   // 一维每层一行；一维数组的 height 是层数，不是行数（#1810）
     uint8_t *tmp = NULL; size_t cap = 0; int rc = 0;
-    if (candidate) {
+    if (cold) {
+        uint64_t plain_bytes = 0;
+        nvn_gpu_err err = {0};
+        const int result = nvn_gpu_tex_create_bc1_snapshot(c, cold, src, t->L.size, t->serial, &x->g, &plain_bytes, &err);
+        if (result < 0) {
+            if (nvn_unimpl("gpu", "bc1_create_snapshot", t) == 1) nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", err.why);
+            rc = -1; goto done;
+        }
+        if (result > 0) {
+            g_bc1_upload_sub = x->bc1_upload_sub = rp_sub_serial();
+            if (plain_bytes) up_bytes_add(gpu ? t->L.size : plain_bytes);
+            goto done;
+        }
+        x->g = create_dense(t, *cold);
+        if (!x->g) { rc = -1; goto done; }
+    }
+    if (candidate && !cold) {
         nvn_gpu_tex next = NULL;
         if (!tex_spare_node(x)) { rc = -2; goto done; }
         uint64_t plain_bytes = 0;
@@ -1904,6 +2010,7 @@ static int upload_all(const tex_t *t, struct rp_tex *x, nvn_gpu_cmd c, int track
         }
     }
 done:
+    if (cold && !rc && nvn_gpu_cmd_record_ok && !nvn_gpu_cmd_record_ok(c)) rc = -1;
     if (rc) bl_ph_drop(x);   // 没传成：散列不代表 GPU 上的内容
     free(tmp); free(part);
     if (byte_cache) {
@@ -1916,7 +2023,7 @@ done:
         }
     }
     if (!rc) note_tex_upload(x);
-    if (!rc && track) { x->stamp = st; x->uploaded = 1; x->unarmed = !armed; if (!armed) rp_perf_add(RP_PERF_TEX_UNARMED, 1); g_uploads++; g_rtls.uploads++; g_rtls.up_serial = t->serial; g_rtls.up_how = 1 | (x->log_ok ? 4 : 0) | (x->unarmed ? 8 : 0); }   // 加保护没落地：下一次必重传（rp_tex_resolve）
+    if (!rc && track) { x->stamp = st; x->uploaded = 1; x->unarmed = !armed; if (!armed) rp_perf_add(RP_PERF_TEX_UNARMED, 1); g_uploads++; g_rtls.uploads++; g_rtls.up_serial = t->serial; g_rtls.up_how = 1 | (x->log_ok ? 4 : 0) | (x->unarmed ? 8 : 0); note_upload_late(&g_rtls, x); if (!x->sparse && armed && x->log_ok && x->log_span == x->span && larm_s0 && larm_s1 && larm_ser0 == larm_ser1) { x->log_proven_ok = 1; x->log_proven_ser = larm_ser0; } else x->log_proven_ok = 0; }   // 加保护没落地：下一次必重传（rp_tex_resolve）
     if (x->sparse && !rc) {
         x->vgen = vg; x->nruns = 0;   // 重传之后第一次检查整段走，按新的 vgen / stamp 重建物理段缓存
         static _Atomic int said;
@@ -1952,10 +2059,13 @@ static int upload_linear_dirty(const tex_t *t, struct rp_tex *x, nvn_gpu_cmd c) 
     const size_t npg = (size_t)(((a + len - 1) & ~(uintptr_t)(P - 1)) - first) / P + 1;
     uint64_t *bits = calloc((npg + 63) / 64, sizeof *bits);
     if (!bits) return -1;
+    int larm_s0 = 1, larm_s1 = 1;
+    const uint64_t larm_ser0 = vt_lser(&larm_s0);
     tex_log_arm(x, t);   // 同 upload_all：先起游标再加保护；游标之前的写由下面按旧代号取的位图接住
     nvn_dirty_protect(t->mem, len);
     const uint64_t st = nvn_dirty_now();
     const int armed = tex_pages_armed(x, t);   // 读内容之前查：之后才重新只读的页不能证明中间那次写已读到
+    const uint64_t larm_ser1 = vt_lser(&larm_s1);
     long n = nvn_dirty_written_pages(x->span, t->mem, len, x->stamp, bits, npg);
     if (n < 0 || (size_t)n != npg) { free(bits); return -1; }
     // 脏页 → 行区间（合并相邻）；脏行过半就整张传，省得逐段的固定开销反而更贵
@@ -1991,7 +2101,7 @@ static int upload_linear_dirty(const tex_t *t, struct rp_tex *x, nvn_gpu_cmd c) 
     if (rc) return 1;
     if (nrun) note_tex_upload(x);   // 脏页核对后实际没有上传任何行时，只刷新同步代号
     rp_perf_add(RP_PERF_TEX_UP_PART, 1);
-    x->stamp = st; x->unarmed = !armed; if (!armed) rp_perf_add(RP_PERF_TEX_UNARMED, 1); g_uploads++; g_rtls.uploads++; g_rtls.up_serial = t->serial; g_rtls.up_how = 2 | (x->log_ok ? 4 : 0) | (x->unarmed ? 8 : 0);
+    x->stamp = st; x->unarmed = !armed; if (!armed) rp_perf_add(RP_PERF_TEX_UNARMED, 1); g_uploads++; g_rtls.uploads++; g_rtls.up_serial = t->serial; g_rtls.up_how = 2 | (x->log_ok ? 4 : 0) | (x->unarmed ? 8 : 0); note_upload_late(&g_rtls, x); if (armed && x->log_ok && x->log_span == x->span && larm_s0 && larm_s1 && larm_ser0 == larm_ser1) { x->log_proven_ok = 1; x->log_proven_ser = larm_ser0; } else x->log_proven_ok = 0;
     return 0;
 }
 
@@ -2039,7 +2149,8 @@ static int gland_overlaps(const tex_t *t) {   // 持 g_rmu：这张贴图那段�
 }
 // 返回 0 = 已按矩形传完；-1 = 不适用（没传过 / 不被跟踪 / 线性 / 三维、多重采样、深分块 / BC1 快照 / 内部分辨率 / 伸出池子 / 有待落回的 GPU 写 / 脏页过半），调用方整张传；1 = 失败
 static int upload_bl_dirty(const tex_t *t, struct rp_tex *x, nvn_gpu_cmd c) {
-    if (!x->uploaded || !x->span || x->sparse || x->rs || !t->mem || !bl_static_ok(t)) return -1;
+    // 同 upload_linear_dirty：上次取源时仍有可写页，稍后的写可能没推进页代号，必须整张重传后才能再用脏页位图。
+    if (x->unarmed || !x->uploaded || !x->span || x->sparse || x->rs || !t->mem || !bl_static_ok(t)) return -1;
     uint64_t wlo, whi; tex_window(t, &wlo, &whi);
     if (wlo || whi != t->L.size || gland_overlaps(t)) return -1;
     int bw = 1, bh = 1; const int bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
@@ -2049,10 +2160,13 @@ static int upload_bl_dirty(const tex_t *t, struct rp_tex *x, nvn_gpu_cmd c) {
     const size_t npg = bl_npages(t);
     uint64_t *bits = calloc((npg + 63) / 64, sizeof *bits);
     if (!bits) return -1;
+    int larm_s0 = 1, larm_s1 = 1;
+    const uint64_t larm_ser0 = vt_lser(&larm_s0);
     tex_log_arm(x, t);   // 同 upload_all / upload_linear_dirty：先起游标再加保护、取代号，再按旧代号取位图、读内容
     nvn_dirty_protect(t->mem, len);
     const uint64_t st = nvn_dirty_now();
     const int armed = tex_pages_armed(x, t);
+    const uint64_t larm_ser1 = vt_lser(&larm_s1);
     const long n = nvn_dirty_written_pages(x->span, t->mem, len, x->stamp, bits, npg);
     if (n < 0 || (size_t)n != npg) { free(bits); return -1; }
     // 记过逐页散列（重传过）：被写的页里字节没变的不传（同苹果端 ph），散列随之更新为现在的内容
@@ -2091,7 +2205,7 @@ static int upload_bl_dirty(const tex_t *t, struct rp_tex *x, nvn_gpu_cmd c) {
     if (rc) { bl_ph_drop(x); return 1; }   // 没传完：散列已按新内容更新，丢掉，下次整张传、重记
     if (nrect) { note_tex_upload(x); rp_perf_add(RP_PERF_TEX_BL_PART, 1); rp_perf_add(RP_PERF_TEX_BL_KB, dirty / 1024); }
     else rp_perf_add(RP_PERF_TEX_BL_SAME, 1);   // 被写的页字节全没变：不传，只刷新同步代号
-    x->stamp = st; x->unarmed = !armed; if (!armed) rp_perf_add(RP_PERF_TEX_UNARMED, 1); g_uploads++; g_rtls.uploads++; g_rtls.up_serial = t->serial; g_rtls.up_how = 2 | (x->log_ok ? 4 : 0) | (x->unarmed ? 8 : 0);
+    x->stamp = st; x->unarmed = !armed; if (!armed) rp_perf_add(RP_PERF_TEX_UNARMED, 1); g_uploads++; g_rtls.uploads++; g_rtls.up_serial = t->serial; g_rtls.up_how = 2 | (x->log_ok ? 4 : 0) | (x->unarmed ? 8 : 0); note_upload_late(&g_rtls, x); if (armed && x->log_ok && x->log_span == x->span && larm_s0 && larm_s1 && larm_ser0 == larm_ser1) { x->log_proven_ok = 1; x->log_proven_ser = larm_ser0; } else x->log_proven_ok = 0;
     return 0;
 }
 
@@ -2109,15 +2223,20 @@ static int fmt_nonfinite(const tex_t *t) {   // 浮点格式的存储里有 Inf 
     default: return 0;
     }
 }
-static int init_from_storage(const tex_t *t) {
+static int can_init_from_storage(const tex_t *t) {
     if (!t->mem || !t->pool || (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) || t->has_layout) return 0;
     if (t->d.samples > 1 || t->d.target == NVN_TEXTURE_TARGET_BUFFER || fmt_depth(t->d.format)) return 0;
-    int no_cpu = (t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) != 0;
-    if (no_cpu && (t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE)) return 0;   // CPU 不能访问的池里带压缩提示的贴图：那段内存对 CPU 可能没有意义
-    if (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_SPARSE)) return 0;   // 线性 / 稀疏的上传还没接（upload_all 记账）
-    { uint64_t lo, hi; tex_window(t, &lo, &hi); if (!mem_any(t->mem + lo, hi - lo)) return 0; }   // 只扫池里那段：池外按 0（rp_tex_src）
-    if (no_cpu && fmt_nonfinite(t)) return 0;   // 游戏写不了这种池：里面的 Inf / NaN 是别人留下的，不是数据
-    return 1;
+    if ((t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) &&
+        (t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE)) return 0;   // 这段显存可能不含可直接读的贴图字节
+    return !(t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_SPARSE));
+}
+
+static int init_from_storage(const tex_t *t) {
+    if (!can_init_from_storage(t)) return 0;
+    uint64_t lo, hi;
+    tex_window(t, &lo, &hi);   // 只扫池里那段，池外按 0
+    return mem_any(t->mem + lo, hi - lo) &&
+           (!(t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) || !fmt_nonfinite(t));
 }
 static uint64_t g_new_sizes[64]; static int g_new_nsizes;   // 诊断读数：这一窗口里新建贴图的宽高（只在提交线程记，呈现线程取时可能少看一条，不要紧）
 static void new_size_note(uint32_t w, uint32_t h) { uint64_t k = (uint64_t)w << 32 | h; for (int i = 0; i < g_new_nsizes; i++) if (g_new_sizes[i] == k) return; if (g_new_nsizes < 64) g_new_sizes[g_new_nsizes++] = k; }
@@ -2210,7 +2329,7 @@ static void tex_free(struct rp_tex *x) {
     else g_pool_backing_gen++;
     zero_pend_set(x, 0);
     if (x->rs == RS_SCALED || x->rs == RS_WOULD) __atomic_fetch_add(&g_rs_live, -1, __ATOMIC_RELAXED);   // 内部分辨率的现存计数跟着存储走
-    __atomic_fetch_add(&g_memo_gen, 1, __ATOMIC_RELEASE); rev_uid(x->uid);
+    __atomic_fetch_add(&g_memo_gen, 1, __ATOMIC_SEQ_CST); rev_uid(x->uid);
     live_remove(x);
     vf_drop_of(x);   // 视图表按存储认视图：存储放掉之前，它名下的视图一并放（序号销毁时不再放，见 g_vf 一节）
     if (x->nreg > 0) ser_gen_bump();
@@ -2356,6 +2475,10 @@ static void alias_take_over(const alias_key *nk, uint64_t nsize) {
 static int tex_clear_pending(nvn_gpu_cmd c) { return c && rp_pass_tex_clear_before_tex && &rp_tex_clear_active && rp_tex_clear_active; }
 static void tex_clear_before(const tex_t *t, nvn_gpu_cmd c) { if (tex_clear_pending(c)) rp_pass_tex_clear_before_tex(c, t); }
 static nvn_gpu_cmd tex_upload_cmd(const tex_t *t, struct rp_tex *x) {
+    if (g_tp_pre_cmd) {
+        x->up_sub = g_tp_pre_sub;
+        return g_tp_pre_cmd;
+    }
     if (rp_pass_tex_clear_xfer && rp_pass_tex_clear_xfer(NULL,
             &(struct rp_tex_clear_access){.tex = t, .image = x->g}))
         x->up_sub = rp_sub_serial();
@@ -2456,12 +2579,74 @@ static struct rp_tex *deferred_first_use(const tex_t *t, nvn_gpu_cmd c, int plai
 // 解析存储。调用方持 g_rmu，本函数从头到尾不放锁：返回的 x 到调用方放锁为止都在表里、没被放掉。
 // 要在存储上建视图的调用方必须在同一次持锁里把视图建完再放锁——放了锁再按序号重查一次，中间别的线程 Finalize 这张贴图
 // （rp_res_tex_gone）就查不到了：取不到视图，开通道失败，这一笔绘制被整笔跳过（#205）。NULL = 没有可用的存储（已记账）。
+static int bc1_cold_wanted(const tex_t *t, int cpu, int sparse, const nvn_gpu_tex_desc *d) {
+    if (!nvn_gpu_tex_create_bc1_snapshot || !bc1_replay_format(t->d.format) || !t->mem || sparse ||
+        (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_SPARSE)) ||
+        (d->usage & (NVN_GPU_TEX_RENDER | NVN_GPU_TEX_STORAGE)) ||
+        (!cpu && !can_init_from_storage(t))) return 0;
+    switch (t->d.target) {
+    case NVN_TEXTURE_TARGET_2D: case NVN_TEXTURE_TARGET_2D_ARRAY:
+    case NVN_TEXTURE_TARGET_CUBEMAP: case NVN_TEXTURE_TARGET_CUBEMAP_ARRAY: break;
+    default: return 0;
+    }
+    nvn_gpu_caps caps;
+    nvn_gpu_caps_get(&caps);
+    const uint32_t need = NVN_GPU_CAP_BC1_SNAPSHOT | NVN_GPU_CAP_TEX_ASTC;
+    return (caps.caps & need) == need && nvn_plat_flag("nvk_bc1_create_snap", 1);
+}
+
+// x 还没进序号表：只有实际建成并录好的 backing 才能出现在视图路径。
+static int bc1_cold_init(const tex_t *t, struct rp_tex *x, const nvn_gpu_tex_desc *d, int attach) {
+    nvn_gpu_cmd xc = tex_upload_cmd(t, x);
+    if (!xc) {
+        x->g = create_dense(t, *d);
+        return x->g ? 0 : -1;
+    }
+    const uint64_t begin = res_now();
+    int lset0 = 1, lset1 = 1;
+    const uint64_t lser0 = x->cpu ? vt_lser(&lset0) : 0;
+    const uint64_t epoch = x->cpu ? nvn_dirty_now() : 0;
+    const uint64_t segment = x->cpu ? rp_seg_serial() : 0;
+    const uint64_t mapping = x->cpu ? nvn_dirty_mapping_generation() : 0;
+    const int result = upload_all(t, x, xc, x->cpu, d);
+    const uint64_t elapsed = res_now() - begin;
+    if (result <= 0) up_ns_add(elapsed);
+    if (result < 0) return result;
+    x->need_init = 0;
+    if (result == COLD_NO_CONTENT) {
+        x->g = create_dense(t, *d);
+        if (!x->g) return -1;
+        if (attach && zero_deferrable(t)) {
+            zero_pend_set(x, 1);
+            rp_perf_add(RP_PERF_RES_ZDEFER, 1);
+        } else {
+            const uint64_t zero_begin = res_now();
+            zero_fill(t, x, xc);
+            rp_perf_add(RP_PERF_RES_ZERO, res_now() - zero_begin);
+            rp_perf_add(RP_PERF_RES_ZERON, 1);
+        }
+    } else if (x->cpu) {
+        const uint64_t lser1 = vt_lser(&lset1);
+        x->check_epoch = epoch;
+        x->check_lser = lser0;
+        x->check_lser_ok = (uint8_t)(lset0 && lset1 && lser1 == lser0);
+        x->check_seg = segment;
+        x->check_map = mapping;
+        x->check_dirty = x->unarmed;
+    } else {
+        rp_perf_add(RP_PERF_RES_UP, elapsed);
+        rp_perf_add(RP_PERF_RES_UPN, 1);
+    }
+    return 0;
+}
+
 static struct rp_tex *tex_resolve_locked(const tex_t *t, nvn_gpu_cmd c, int plain) {
     if (!t || !t->serial) return NULL;
     struct rp_res_tls *const tl = res_tls();
     const int tm_ = rp_tm();
     const uint64_t r1_ = tm_ ? res_now() : 0;
     struct rp_tex *x = by_serial_fast(tl, t->serial);
+    int cold_uploaded = 0;
     if (!x) {
         rp_perf_add(RP_PERF_RES_NEW, 1); new_size_note(t->d.width, t->d.height);
         int track_linear = 0;
@@ -2500,8 +2685,10 @@ static struct rp_tex *tex_resolve_locked(const tex_t *t, nvn_gpu_cmd c, int plai
                         d.usage |= NVN_GPU_TEX_RT_FORMAT_LIST;
                 }
             }
-            nvn_gpu_tex g = create_dense(t, d);   // 建不出来已在 create_dense 里记账（首次带后端原因）
-            if (!g) return NULL;
+            const int cold = c && !plain && !track_linear && !tl->res_frec_gpu &&
+                             bc1_cold_wanted(t, cpu, sp, &d);
+            nvn_gpu_tex g = cold ? NULL : create_dense(t, d);
+            if (!cold && !g) return NULL;
             x = calloc(1, sizeof *x);
             struct tex_limbo *ln = x ? calloc(1, sizeof *ln) : NULL;
             if (!ln) { free(x); nvn_gpu_tex_release(g); nvn_unimpl("oom", "texture_state_allocation", t); return NULL; }   // 句柄还没发布：当场放
@@ -2511,7 +2698,23 @@ static struct rp_tex *tex_resolve_locked(const tex_t *t, nvn_gpu_cmd c, int plai
                 if (x->has_storage) atomic_fetch_add_explicit(&g_afbc_premarked, 1, memory_order_relaxed);
                 else atomic_fetch_add_explicit(&g_afbc_created, 1, memory_order_relaxed);
             }
-            x->cpu = (uint8_t)cpu; x->sparse = (uint8_t)sp; x->mem = t->mem; x->size = t->L.size; x->need_init = 1; x->uid = ++g_tex_uid; g_built++;
+            x->cpu = (uint8_t)cpu; x->sparse = (uint8_t)sp; x->mem = t->mem; x->size = t->L.size; x->need_init = 1; x->uid = ++g_tex_uid;
+            if (bc1_replay_format(t->d.format)) x->gl_defer = (uint8_t)(uintptr_t)nvn_hm_del(&g_bc1_cold_defer, &t->serial);
+            if (cold) {
+                const int result = bc1_cold_init(t, x, &d, tl->attach_intent);
+                if (result < 0) {
+                    if (result == -2 && x->gl_defer)
+                        nvn_hm_put(&g_bc1_cold_defer, &t->serial, (void *)(uintptr_t)x->gl_defer);
+                    if (x->g) nvn_gpu_tex_release(x->g);
+                    tex_nodes_free(x);
+                    tex_bytes_drop(x);
+                    free(x);
+                    if (result == -2) return deferred_first_use(t, c, plain);
+                    return NULL;
+                }
+                cold_uploaded = x->uploaded;
+            }
+            g_built++;
             if (rp_rs_on()) x->gd = d;   // 内部分辨率：换存储时照这份描述建
             if (tl->in_pool_build) g_pool_tex_made++;
             if (live) memcpy(&x->live, &lk, sizeof lk);
@@ -2529,6 +2732,7 @@ static struct rp_tex *tex_resolve_locked(const tex_t *t, nvn_gpu_cmd c, int plai
         if (track_linear) x->cpu = 1;
         nvn_hm_put(&g_by_serial, &t->serial, x); sers_add(x, t->serial); ser_gen_bump(); rev_ser(t->serial); x->src = *t; x->has_src = 1;
     }
+    if (!g_tp_active && x->pre == 1) tp_hit(t, x);
     if (plain && c && bc1_replay_format(t->d.format) && nvn_gpu_tex_bc1_unwrap) {
         x->prefer_plain = 1;
         if (!tex_require_plain(x, c)) return NULL;
@@ -2541,7 +2745,7 @@ static struct rp_tex *tex_resolve_locked(const tex_t *t, nvn_gpu_cmd c, int plai
             if (xc) {   // 三段分别计时：扫存储定来源 / 整张上传 / 整张填零
                 uint64_t i0_ = res_now(); int from = init_from_storage(t); uint64_t i1_ = res_now(); rp_perf_add(RP_PERF_RES_SCAN, i1_ - i0_);
                 int zero = !from;
-                if (from) { zero = upload_all(t, x, xc, 0); uint64_t i2_ = res_now(); rp_perf_add(RP_PERF_RES_UP, i2_ - i1_); up_ns_add(i2_ - i1_); rp_perf_add(RP_PERF_RES_UPN, 1); i1_ = i2_;
+                if (from) { zero = upload_all(t, x, xc, 0, NULL); uint64_t i2_ = res_now(); rp_perf_add(RP_PERF_RES_UP, i2_ - i1_); up_ns_add(i2_ - i1_); rp_perf_add(RP_PERF_RES_UPN, 1); i1_ = i2_;
                     if (zero == -2) { x->need_init = 1; x->up_sub = up_sub0; return deferred_first_use(t, c, plain); } }
                 if (zero && tl->attach_intent && zero_deferrable(t)) { zero_pend_set(x, 1); rp_perf_add(RP_PERF_RES_ZDEFER, 1); }
                 else if (zero) { zero_fill(t, x, xc); rp_perf_add(RP_PERF_RES_ZERO, res_now() - i1_); rp_perf_add(RP_PERF_RES_ZERON, 1); }
@@ -2555,7 +2759,7 @@ static struct rp_tex *tex_resolve_locked(const tex_t *t, nvn_gpu_cmd c, int plai
     if (x->rs == RS_SCALED && x->cpu) {   // 内部分辨率：游戏用 CPU 写了缩放存储的内容（WriteTexels 等）。下面要按原尺寸整张重传：先换回原尺寸存储，内容不用带
         rs_cpu_back_locked(t, x);
     }
-    if (x->cpu && !x->gpu_written && c && t->mem) {
+    if (!cold_uploaded && x->cpu && !x->gpu_written && c && t->mem) {
         // 池镜像有在途的缓冲写时，客体字节还没回写。下一次使用再取，避免上传旧值。
         if (x->in_alias && (t->d.flags & NVN_TEXTURE_FLAGS_LINEAR) &&
             rp_buf_gpu_pending((uintptr_t)t->mem, t->L.size)) {
@@ -2569,13 +2773,17 @@ static struct rp_tex *tex_resolve_locked(const tex_t *t, nvn_gpu_cmd c, int plai
             tex_bytes_drop(x);
             x->check_dirty = 1;
             x->uploaded = 0;   // 同 rp_res_xfer_aborted：这次上传的页代号与散列不作数，整张重传
+            x->log_proven_ok = 0;
         }
         // 内容核对按「全局写代号」只做一次（同 rp_buf.c 的页核对快路）：代号没动 = 上次核对之后游戏没写过任何被跟踪的页。
         // 段号进键：换段（新一次提交）必重核一次——「一次提交里游戏不能改 GPU 正在读的贴图」只对一次提交成立。
         // 映射代际进键：换底 / 重新登记后旧句柄与保护状态都不作数（同 rp_buf 的 seen_map）。
         // 虚拟池贴图（x->sparse）没有自己的跟踪区间；映射代号也进键：只映射、没写任何页时写代号不动，但贴图的内容已经变了。
+        int lset0 = 1;
+        const uint64_t lser0 = vt_lser(&lset0);
         const uint64_t now0 = nvn_dirty_now(), map0 = nvn_dirty_mapping_generation(), seg0 = rp_seg_serial(), vg0 = x->sparse ? nvn_sparse_gen() : 0;
-        if (tex_epoch_on() && x->uploaded && (x->span || x->sparse) && !x->check_dirty && x->check_epoch == now0 && x->check_seg == seg0 && x->check_map == map0
+        if (tex_epoch_on() && x->uploaded && (x->span || x->sparse) && !x->check_dirty && x->check_epoch == now0 &&
+            x->check_lser_ok && lset0 && x->check_lser == lser0 && x->check_seg == seg0 && x->check_map == map0
             && x->check_vgen == vg0 && !nvn_dirty_tracking_unreliable()) {
             rp_perf_add(RP_PERF_TEX_EPOCH, 1);
         } else {
@@ -2584,6 +2792,11 @@ static struct rp_tex *tex_resolve_locked(const tex_t *t, nvn_gpu_cmd c, int plai
                 uint64_t wlo, whi; tex_window(t, &wlo, &whi);   // 同 upload_all：只跟踪池里那段
                 x->span = nvn_dirty_span(t->mem + wlo, whi - wlo);   // 换底 / 重新登记后重取句柄（NULL = 不再被跟踪，照旧每次都查）
             }
+            tl->cur_up_proven_ok = x->uploaded && !x->check_dirty && !x->sparse && !x->unarmed &&
+                x->log_ok && x->log_proven_ok && x->log_span == x->span;
+            tl->cur_up_proven_ser = x->log_proven_ser;
+            tl->cur_dirty_from_log = 0;
+            tl->cur_dirty_ev_ser = 0;
             if (!x->uploaded || x->check_dirty || (x->sparse ? !sparse_clean(x, t) : tex_content_dirty(x, t))) {
                 const uint64_t up_sub0 = x->up_sub;   // 推迟时什么也没录：还原（同上）
                 nvn_gpu_cmd xc = tex_upload_cmd(t, x);   // 上传是传输：录进前置段（本次提交里第二次上传才回主段）
@@ -2592,27 +2805,36 @@ static struct rp_tex *tex_resolve_locked(const tex_t *t, nvn_gpu_cmd c, int plai
                 const char *trigger = NULL; texdiag_sample sample = {0};
                 if (diag) { trigger = first ? "first" : x->check_dirty ? "retry" : !x->span ? "untracked" : nvn_dirty_tracking_unreliable() ? "unreliable" : "dirty"; sample = texdiag_begin(t); }
                 const uint64_t u0_ = xc ? res_now() : 0;
+                const uint64_t tp_u0_ = (xc && first && !g_tp_active) ? tp_now_ns() : 0;
                 int pr = xc ? upload_linear_dirty(t, x, xc) : 1;   // 线性单级二维：只传脏行（不适用返回 -1 再整张传）
                 if (xc && pr < 0) pr = upload_bl_dirty(t, x, xc);   // 块线性：只传脏页装的纹素矩形（不适用返回 -1 再整张传）
-                int ur = xc && pr < 0 ? upload_all(t, x, xc, 1) : 0;
-                if (xc) up_ns_add(res_now() - u0_);
+                int ur = xc && pr < 0 ? upload_all(t, x, xc, 1, NULL) : 0;
+                const uint64_t up_elapsed_ = xc ? res_now() - u0_ : 0;
+                if (xc) up_ns_add(up_elapsed_);
                 int success = xc && (pr == 0 || (pr < 0 && ur == 0));
+                if (!g_tp_active && first && success && !x->sparse) {
+                    const uint64_t tp_elapsed_ = tp_u0_ ? (tp_now_ns() - tp_u0_) : up_elapsed_;
+                    tp_first_upload(t, tp_elapsed_);
+                }
                 if (diag) texdiag_end(&sample, t, x, first, trigger, success);   // 先收尾：回收快照、记事件（-2 延迟也按 unknown_upload 记）
                 // 推迟（GPU 写还没落回游戏内存 / 池里有在途的缓冲写，-2 在动存储之前返回）：这次不传，下次取用必重查重传（check_dirty）。
                 //   存储里已有内容（传过）就用它画这一笔：读的是写入者自己那份时它就是 GPU 的最新内容，别的情形是上一版内容、晚一帧换新；
                 //   返回空会让调用方按 texture_slot_unresolved 整笔不画（普查：一款 3D 游戏开场推迟 24 次、每次缺一整笔）。
                 //   从没传过的存储内容未定义：同步落回（deferred_first_use → gland_sync）后从头重取；做不到照旧返回空、具名跳笔
+                if (ur == -2) { tl->cur_up_proven_ok = 0; tl->cur_dirty_from_log = 0; }
                 if (ur == -2) { x->check_dirty = 1; x->up_sub = up_sub0; if (!x->uploaded && !x->ever_uploaded) return deferred_first_use(t, c, plain); }
-                if (success) { x->check_epoch = now0; x->check_seg = seg0; x->check_map = map0; x->check_vgen = vg0; x->check_dirty = x->unarmed; }   // 加保护没落地：不算同步，下一次必重查重传
+                if (success) { int lset1 = 1; const uint64_t lser1 = vt_lser(&lset1); x->check_epoch = now0; x->check_lser = lser0; x->check_lser_ok = (uint8_t)(lset0 && lset1 && lser1 == lser0); x->check_seg = seg0; x->check_map = map0; x->check_vgen = vg0; x->check_dirty = x->unarmed; }   // 加保护没落地：不算同步，下一次必重查重传
                 else x->check_dirty = 1;
-            } else { x->check_epoch = now0; x->check_seg = seg0; x->check_map = map0; x->check_vgen = vg0; x->check_dirty = 0; }
+            } else { int lset1 = 1; const uint64_t lser1 = vt_lser(&lset1); x->check_epoch = now0; x->check_lser = lser0; x->check_lser_ok = (uint8_t)(lset0 && lset1 && lser1 == lser0); x->check_seg = seg0; x->check_map = map0; x->check_vgen = vg0; x->check_dirty = 0; }
+            tl->cur_up_proven_ok = 0;
+            tl->cur_dirty_from_log = 0;
         }
     }
     // CPU 内容的存储：上面的纪元快路成立（核对过、没脏、仍被跟踪）时，在同一个（写代号、映射代号、段号）里再取一定还是走快路——按这三个记进备忘
     if (x->zero_pending || x->need_init || x->rs) tl->res_volatile = 1;
     else if (x->cpu && !x->gpu_written) {
         // 共用的线性存储每次都要问池镜像有没有在途的缓冲写；字节上传可能要重试的也每次都要问：这两种不看写代号，备忘的键挡不住
-        if (!c || !t->mem || !tex_epoch_on() || !x->uploaded || !x->span || x->check_dirty || nvn_dirty_tracking_unreliable() ||
+        if (!c || !t->mem || !tex_epoch_on() || !x->uploaded || !x->span || x->check_dirty || !x->check_lser_ok || x->unarmed || nvn_dirty_tracking_unreliable() ||
             (x->in_alias && (t->d.flags & NVN_TEXTURE_FLAGS_LINEAR)) || x->byte_upload_sub) tl->res_volatile = 1;
         else tl->res_cpu = 1;
     }
@@ -2829,7 +3051,9 @@ static void pool_retired_drain_locked(struct rp_res_tls *tl, const pthread_t *ow
     tl->pool_retired = 0;
 }
 static void pin_own_end(struct rp_res_tls *tl) {   // 收窗口出口（不持 g_rmu）：本线程最外层窗口结束时归还本线程借用
-    if (tl->pin || (!tl->ntmp && !tl->pool_retired)) return;
+    if (tl->pin) return;
+    tl->vt.on = 0;   // 提前退出（goto draw_done / draw_rebind / afbc_draw_retry）跳过 rp_view_track_end 时随之收口，不把 vt.on 漏到下一笔
+    if (!tl->ntmp && !tl->pool_retired) return;
     pthread_mutex_lock(&g_rmu);
     if (tl->ntmp) pin_drain_own_tmp_locked(tl);
     if (tl->pool_retired) {
@@ -2930,12 +3154,22 @@ static void view_pin_end_lf(struct rp_res_tls *tl, const void *ra) {
     pthread_mutex_unlock(&g_rmu);
 }
 static struct rp_sample_stamp sample_stamp_read(void) {
+    int settled = 1;
+    const uint64_t lser = vt_lser(&settled);
     return (struct rp_sample_stamp){
         .registry = rp_tex_reg_gen(), .storage = rp_tex_ser_gen(), .content = sample_content_load(),
-        .dirty = nvn_dirty_now(), .mapping = nvn_dirty_mapping_generation(), .segment = rp_seg_serial(),
+        .dirty = nvn_dirty_now(), .lser = lser, .mapping = nvn_dirty_mapping_generation(), .segment = rp_seg_serial(),
         .failed_upload = tex_bytes_failure_epoch(),
-        .blocked = (&rp_tex_clear_active && rp_tex_clear_active) || nvn_dirty_tracking_unreliable()
+        .blocked = (&rp_tex_clear_active && rp_tex_clear_active) || nvn_dirty_tracking_unreliable() || !settled
     };
+}
+static uint64_t vm_stamp_now(struct rp_res_tls *tl);
+static void sample_pin_note_tls(struct rp_res_tls *tl, const struct rp_sample_stamp *stamp) {
+    tl->sample_pin_lser = stamp->lser;
+    tl->sample_pin_dnow = stamp->dirty;
+    tl->sample_pin_dmap = stamp->mapping;
+    tl->sample_pin_seg = stamp->segment;
+    tl->sample_pin_blocked = stamp->blocked;
 }
 void rp_sample_pin_begin(struct rp_sample_stamp *stamp) {
     struct rp_res_tls *const tl = res_tls();
@@ -2943,7 +3177,11 @@ void rp_sample_pin_begin(struct rp_sample_stamp *stamp) {
         tl->pin++;
         if (__atomic_fetch_add(&g_pin_depth, 1, __ATOMIC_SEQ_CST) == 0) __atomic_fetch_add(&g_pin_token, 1, __ATOMIC_SEQ_CST);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        // 先于 sample_stamp_read 拍 vm_stamp：若两者之间或之后到 rp_view_track_end 之间有登记/释放/脏页推进，
+        // 要么 sample_stamp_read 失配拒绝 prebind 复用，要么 end 时校验失配拒绝记入 SM_TEX。
+        tl->sample_pin_stamp = vm_stamp_now(tl);
         *stamp = sample_stamp_read();
+        sample_pin_note_tls(tl, stamp);
 #ifdef S2A_TEST_GRMU_UNLOCK
         atomic_fetch_add_explicit(&s2a_test_sample_pin_lf_begin, 1, memory_order_relaxed);
 #endif
@@ -2951,7 +3189,9 @@ void rp_sample_pin_begin(struct rp_sample_stamp *stamp) {
     }
     pthread_mutex_lock(&g_rmu);
     view_pin_begin_locked(tl);
+    tl->sample_pin_stamp = vm_stamp_now(tl);
     *stamp = sample_stamp_read();
+    sample_pin_note_tls(tl, stamp);
     pthread_mutex_unlock(&g_rmu);
 }
 int rp_sample_pin_end(const struct rp_sample_stamp *stamp, struct rp_sample_slot *const *slots, size_t count) {
@@ -2984,7 +3224,7 @@ int rp_sample_pin_end(const struct rp_sample_stamp *stamp, struct rp_sample_slot
             !g_sreg[sid].ok || g_sreg[sid].s != slot->sampler) continue;
         if (x->need_init || x->zero_pending || x->sparse || x->afbc_rt ||
             (r->t.d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_SPARSE))) continue;
-        if (x->cpu && (!x->uploaded || !x->span || x->check_dirty ||
+        if (x->cpu && (!x->uploaded || !x->span || x->check_dirty || x->unarmed || !x->check_lser_ok || x->check_lser != now.lser ||
                        x->check_epoch != now.dirty || x->check_map != now.mapping || x->check_seg != now.segment)) continue;
         slot->cpu = x->cpu && !x->gpu_written;   // 同 tex_resolve_locked 记备忘时识别 CPU 内容的口径
         slot->serial = r->t.serial;
@@ -3147,6 +3387,7 @@ void rp_res_tex_gone(uint64_t serial) {
     vf_drop_serial(serial);
     struct rp_tex *x = nvn_hm_del(&g_by_serial, &serial);
     nvn_hm_del(&g_cpu_ser, &serial);
+    nvn_hm_del(&g_bc1_cold_defer, &serial);
     if (x) {   // 序号不再指向它：经这个序号取到它的组表槽按图像唤醒重取（同 tex_free）
         sers_remove(x, serial);
         if (g_pool_delta_on == 1) { if (x->g) pool_image_wake_locked(x->g); }
@@ -3367,18 +3608,21 @@ static int vr_live(const struct vm_ent *e) { return e->ruid == __atomic_load_n(&
 static uint64_t vm_stamp_now(struct rp_res_tls *tl) {
     if (!__atomic_load_n(&g_pin_depth, __ATOMIC_ACQUIRE)) return 0;
     const uint64_t k[4] = {__atomic_load_n(&g_treg_gen, __ATOMIC_ACQUIRE), __atomic_load_n(&g_ser_gen, __ATOMIC_ACQUIRE),
-                           __atomic_load_n(&g_memo_gen, __ATOMIC_ACQUIRE), 0};
+                           __atomic_load_n(&g_memo_gen, __ATOMIC_ACQUIRE), sample_content_load()};
     if (memcmp(k, tl->vm_key, sizeof k)) { for (int i = 0; i < 4; i++) if (k[i] != tl->vm_key[i]) atomic_fetch_add_explicit(&g_vm_why[i], 1, memory_order_relaxed);
         memcpy(tl->vm_key, k, sizeof k); tl->vm_stamp++; }
     return tl->vm_stamp + 1;   // 0 留给「不可用」
 }
 static nvn_gpu_view view_by_id_decl_raw(int id, uint8_t dtt, uint8_t dcls, int elem, nvn_gpu_cmd c, tex_t *t_out);
 // 一笔里取视图 / 采样器能不能整段沿用上一笔（nvk_draw_same）：跟踪窗口里只要有一次取法不归备忘管，就不沿用；归备忘管的，沿用的前提就是备忘的前提
-//   （登记 / 序号 / 备忘三个代号没变；CPU 内容的还要写代号、映射代号、段没变），并且照备忘命中那样把表里的视图标成本轮已交出
+//   （登记 / 序号 / 备忘 / 内容四个代号没变；CPU 内容的还要写代号、日志序号、映射代号、段没变），并且照备忘命中那样把表里的视图标成本轮已交出
 static uint64_t vt_lser(int *settled) { *settled = 1; return nvn_dirty_log_serial ? nvn_dirty_log_serial(settled) : 0; }   // 缺页时先追加日志、后推代际：只比写代号会在空窗里说「没变」
 void rp_view_track_begin(void) {
     struct rp_res_tls *const tl = res_tls();
-    tl->vt.on = 1; tl->vt.bad = tl->vt.cpu = tl->vt.n = tl->vt.samp_seen = 0;
+    tl->vt.on = 1; tl->vt.bad = tl->vt.cpu = tl->vt.n = tl->vt.used_prebind = 0;
+    tl->up_all_late_proven = 1; tl->up_min_prev_clean_ser = UINT64_MAX; tl->up_min_ev_ser = UINT64_MAX;
+    tl->cur_up_proven_ok = 0; tl->cur_dirty_from_log = 0;
+    tl->vt.stamp0 = vm_stamp_now(tl);
     int settled;
     tl->vt.lser = vt_lser(&settled);
     tl->vt.lbusy = !settled;
@@ -3388,13 +3632,29 @@ void rp_view_track_begin(void) {
 }
 static void vt_view(struct rp_res_tls *tl, int slot, int cpu) { if (!tl->vt.on) return; tl->vt.cpu |= cpu; if (slot < 0) return; if (tl->vt.n == 64) { tl->vt.bad = 1; return; } tl->track_slots[tl->vt.n++] = slot; }
 static void vt_bad(struct rp_res_tls *tl) { if (tl->vt.on) tl->vt.bad = 1; }
-void rp_view_track_note(int cpu) { vt_view(res_tls(), -1, cpu); }   // 登记视图（不在 g_vf 表里，同备忘命中登记视图时的 slot = -1）
+void rp_view_track_note(int cpu) {   // 登记视图（不在 g_vf 表里，同备忘命中登记视图时的 slot = -1）
+    struct rp_res_tls *const tl = res_tls();
+    if (tl->vt.on) tl->vt.used_prebind = 1;
+    vt_view(tl, -1, cpu);
+}
 int rp_view_track_end(struct rp_view_track *out) {   // 返回 1 = 这一段可以给下一笔沿用
     struct rp_res_tls *const tl = res_tls();
+    const int was_on = tl->vt.on;
     tl->vt.on = 0; out->ok = 0; if (tl->vt.bad) return 0;
+    if (!was_on) return 0;
     out->stamp = vm_stamp_now(tl); if (!out->stamp || rp_rs_on() || (tl->vt.cpu && tl->vt.lbusy)) return 0;   // CPU 内容：取之前有日志事件写到一半，这一轮的核对不作数
-    // 取过窄作废的采样器后若登记又变了，不能给旧句柄记成这一笔结束时的新代号。
-    if (tl->vt.samp_seen && tl->vt.samp_gen != tl->vm_key[0]) return 0;
+    // 取视图窗口内（及 prebind 钉住起点到 begin 之间）任何视图 / 采样器作废或脏页推进都必须拒记：
+    // 1) 决不能把本笔已挂起待释放的旧句柄记成结束后的新代号，否则窗口收尾 release 后下一笔 SM_TEX 沿用已释放句柄；
+    // 2) 若 prebind 在 sample_pin_begin 处按旧 lser/dnow 复用，而到 view_track_begin 之间发生了写，决不能给它盖上更新后的 lser/dnow。
+    if (!tl->vt.stamp0 || out->stamp != tl->vt.stamp0) return 0;
+    if (tl->vt.used_prebind && tl->sample_pin_stamp != tl->vt.stamp0) return 0;
+    if (tl->vt.used_prebind && (tl->sample_pin_blocked ||
+        (tl->vt.cpu && (tl->sample_pin_lser != tl->vt.lser || tl->sample_pin_dnow != tl->vt.dnow ||
+                        tl->sample_pin_dmap != tl->vt.dmap || tl->sample_pin_seg != tl->vt.seg)))) return 0;
+    int st_end = 1;
+    if (tl->vt.cpu && (vt_lser(&st_end) != tl->vt.lser || !st_end || nvn_dirty_now() != tl->vt.dnow ||
+                       nvn_dirty_mapping_generation() != tl->vt.dmap || rp_seg_serial() != tl->vt.seg ||
+                       nvn_dirty_tracking_unreliable())) return 0;
     out->cpu = tl->vt.cpu; out->lser = tl->vt.lser; out->dnow = tl->vt.dnow; out->dmap = tl->vt.dmap; out->seg = tl->vt.seg; out->n = tl->vt.n; memcpy(out->slot, tl->track_slots, (size_t)tl->vt.n * sizeof out->slot[0]); out->ok = 1;
     return 1;
 }
@@ -3402,10 +3662,13 @@ int rp_view_track_reuse(const struct rp_view_track *t) {   // 钉住窗口里调
     if (!t->ok || rp_rs_on()) return 0;
     struct rp_res_tls *const tl = res_tls();
     if (vm_stamp_now(tl) != t->stamp) return 0;
-    int st_; if (t->cpu && (t->lser != vt_lser(&st_) || t->dnow != nvn_dirty_now() || t->dmap != nvn_dirty_mapping_generation() || t->seg != rp_seg_serial() || nvn_dirty_tracking_unreliable())) return 0;
-    const uint64_t tok = __atomic_load_n(&g_pin_token, __ATOMIC_RELAXED);
+    int st_; if (t->cpu && (t->lser != vt_lser(&st_) || !st_ || t->dnow != nvn_dirty_now() || t->dmap != nvn_dirty_mapping_generation() || t->seg != rp_seg_serial() || nvn_dirty_tracking_unreliable())) return 0;
+    const uint64_t tok = __atomic_load_n(&g_pin_token, __ATOMIC_ACQUIRE);
     for (int i = 0; i < t->n; i++) __atomic_store_n(&g_vf_seen[t->slot[i]], (uint32_t)tok, __ATOMIC_SEQ_CST);
-    return __atomic_load_n(&g_memo_gen, __ATOMIC_SEQ_CST) == tl->vm_key[2];   // 先立记号、再核作废代号（同备忘命中）
+    return __atomic_load_n(&g_treg_gen, __ATOMIC_SEQ_CST) == tl->vm_key[0] &&
+           __atomic_load_n(&g_ser_gen, __ATOMIC_SEQ_CST) == tl->vm_key[1] &&
+           __atomic_load_n(&g_memo_gen, __ATOMIC_SEQ_CST) == tl->vm_key[2] &&
+           __atomic_load_n(&g_sample_content, __ATOMIC_SEQ_CST) == tl->vm_key[3];   // 先立记号、再核四个作废代号（同备忘命中并覆盖采样器 / 登记 / 存储 / 异步落回与中止）
 }
 nvn_gpu_view rp_view_by_id_decl(int id, uint8_t dtt, uint8_t dcls, int elem, nvn_gpu_cmd c, tex_t *t_out) {
     struct rp_res_tls *const tl = res_tls();
@@ -3422,15 +3685,16 @@ nvn_gpu_view rp_view_by_id_decl(int id, uint8_t dtt, uint8_t dcls, int elem, nvn
     if (e2 && !VM_KEY(e) && VM_KEY(e2)) { struct vm_ent *t = e; e = e2; e2 = t; }   // 键在第二格：拿它来核，另一格作伙伴
     // 出库绑定核对中（g_decl_probe）只认核对时记下的项：没核对过的项可能是声明桥接不了的零贴图、或数值类型不符的视图，
     //   拿来就跳过了核对，出库版不会换现编版。核对时取到视图 = 桥接得了且数值类型相符，非核对时同一组键取到的也是它。
+    int vm_st_ = 1;
     if (e->ok && e->id == id && e->dtt == dtt && e->dcls == dcls && (nr ? vr_fresh(e) : e->stamp == st) && (!g_decl_probe || e->probed) &&
-        (!e->cpu || (e->dnow == nvn_dirty_now() && e->dmap == nvn_dirty_mapping_generation() && e->seg == rp_seg_serial() && !nvn_dirty_tracking_unreliable()))) {
+        (!e->cpu || (e->lser == vt_lser(&vm_st_) && vm_st_ && e->dnow == nvn_dirty_now() && e->dmap == nvn_dirty_mapping_generation() && e->seg == rp_seg_serial() && !nvn_dirty_tracking_unreliable()))) {
         // 命中：视图还活着（放任何视图都会让备忘作废）。表里的视图照 rp_view_for 标本轮已交出，免得这一笔后面取别的视图时轮转把它放了。
         //   代号核过之后别的线程可能刚好放掉这一格：先立记号、再核一次作废代号（顺序一致，与 vf_drop 的次序相反）。
         //   代号没变 = 这之前没放过任何视图、这一格还是它；之后再放的一定看得到记号，会挂到窗口结束。变了就按没命中重取。
         //   记号值：本线程正钉着，这期间 g_pin_token 不变（只在深度 0 与 1 之间翻）。
         int live = 1;
         if (e->slot >= 0) {
-            __atomic_store_n(&g_vf_seen[e->slot], __atomic_load_n(&g_pin_token, __ATOMIC_RELAXED), __ATOMIC_SEQ_CST);
+            __atomic_store_n(&g_vf_seen[e->slot], __atomic_load_n(&g_pin_token, __ATOMIC_ACQUIRE), __ATOMIC_SEQ_CST);
             live = nr ? vr_live(e) : __atomic_load_n(&g_memo_gen, __ATOMIC_SEQ_CST) == tl->vm_key[2];
         }
         if (live && nr == 2) {
@@ -3451,12 +3715,17 @@ nvn_gpu_view rp_view_by_id_decl(int id, uint8_t dtt, uint8_t dcls, int elem, nvn
 #undef VM_KEY
     atomic_fetch_add_explicit(&g_vm_miss, 1, memory_order_relaxed);
     tl->res_volatile = 0; tl->res_cpu = 0; tl->vm_slot_plus_one = 0;
+    int ls_st = 1; const uint64_t ls = vt_lser(&ls_st);
     const uint64_t dn = nvn_dirty_now(), dm = nvn_dirty_mapping_generation(), sg = rp_seg_serial();
     const uint32_t any0 = __atomic_load_n(&g_rev_any, __ATOMIC_SEQ_CST); const uint64_t st0 = vm_stamp_now(tl);
     nvn_gpu_view out = view_by_id_decl_raw(id, dtt, dcls, elem, c, t_out);
     // 取的过程中代号动了（新建存储会加序号代号）：这一次的结果按新代号记不可靠，不记
     if (!(out && !tl->res_volatile && st0 && vm_stamp_now(tl) == st0)) vt_bad(tl); else vt_view(tl, tl->vm_slot_plus_one - 1, tl->res_cpu);
-    if (out && !tl->res_volatile && st0 && vm_stamp_now(tl) == st0) { e->nar = 0;
+    int ls_st2 = 1;
+    const int cpu_vm_ok = !tl->res_cpu || (ls_st && vt_lser(&ls_st2) == ls && ls_st2 && nvn_dirty_now() == dn &&
+                                           nvn_dirty_mapping_generation() == dm && rp_seg_serial() == sg &&
+                                           !nvn_dirty_tracking_unreliable());
+    if (out && !tl->res_volatile && st0 && vm_stamp_now(tl) == st0 && cpu_vm_ok) { e->nar = 0;
         pthread_mutex_lock(&g_rmu);   // 依赖的三样：号的登记、序号→存储、存储。取之前到现在没有任何一格动过才记窄代号
         if (id < g_ntreg && g_treg[id].ok && __atomic_load_n(&g_rev_any, __ATOMIC_SEQ_CST) == any0) {
             struct rp_tex *x = nvn_hm_get(&g_by_serial, &g_treg[id].t.serial);
@@ -3464,7 +3733,7 @@ nvn_gpu_view rp_view_by_id_decl(int id, uint8_t dtt, uint8_t dcls, int elem, nvn
         }
         pthread_mutex_unlock(&g_rmu);
         if (e2) { struct vm_ent *pa = &tl->vm[(uint32_t)(e - tl->vm) ^ 1u]; e->ru = 1; pa->ru = 0; }
-        e->id = id; e->dtt = dtt; e->dcls = dcls; e->stamp = st0; e->view = out; e->slot = tl->vm_slot_plus_one - 1; e->cpu = (uint8_t)tl->res_cpu; e->probed = (uint8_t)(g_decl_probe != 0); e->dnow = dn; e->dmap = dm; e->seg = sg; e->ok = 1;
+        e->id = id; e->dtt = dtt; e->dcls = dcls; e->stamp = st0; e->view = out; e->slot = tl->vm_slot_plus_one - 1; e->cpu = (uint8_t)tl->res_cpu; e->probed = (uint8_t)(g_decl_probe != 0); e->dnow = dn; e->dmap = dm; e->seg = sg; e->lser = ls; e->ok = 1;
         // 取之前读的写代号：取的过程中游戏又写了，下次比对不等，自然重取（宁可多取不能少查）
     }
     return out;
@@ -3601,36 +3870,112 @@ static nvn_gpu_view view_by_id_decl(int id, uint8_t dtt, uint8_t dcls, int elem,
     return rp_view_for(&t, sample_view_rec(&t, &v, 1, &sv), c);
 }
 
-// 一组贴图槽的「编译事实」摘要：每槽取绑定贴图的有效格式、有效目标、深度（没登记的槽取「在不在池范围里」）。
-// 着色器来源拿它判断「这些槽对编译来说跟上次一样」，一次加锁看完一组，不必逐槽取快照。
-uint64_t rp_tex_fact_sig(const uint64_t *handles, int n, int tex_base, int tex_pool_n) {
-    uint64_t hsh = 1469598103934665603ull;
-    #define SIG_MIX(v) do { hsh ^= (uint64_t)(v); hsh *= 1099511628211ull; } while (0)
-    pthread_mutex_lock(&g_rmu);
-    for (int i = 0; i < n; i++) {
-        long id = handles[i] ? (long)(handles[i] & 0xFFFFF) : (long)tex_base;
-        if (id >= 0 && id < g_ntreg && g_treg[id].ok) { const treg_t *r = &g_treg[id];
-            SIG_MIX(1); SIG_MIX(r->has_v && r->v.set_format ? r->v.format : r->t.d.format); SIG_MIX(r->has_v && r->v.set_target ? r->v.target : r->t.d.target); SIG_MIX(r->t.d.depth);
-        } else { SIG_MIX(2); SIG_MIX(id >= tex_base && (uint64_t)(id - tex_base) < (uint64_t)tex_pool_n); }
+static int g_treg_lf = -1; static unsigned g_treg_lfk;
+uint64_t s2a_treg_lf_hits, s2a_treg_lf_retries;
+#ifdef S2A_TEST_TREG_MIDREAD
+// 宿主用例在读到一半时插一次登记、注销或扩容，确定性验证序号变化后的重读。
+void (*s2a_test_treg_midread)(int id);
+void (*s2a_test_treg_table_midread)(void);
+#endif
+static int treg_lockfree_enabled(void) {
+    int enabled = __atomic_load_n(&g_treg_lf, __ATOMIC_RELAXED);
+    const unsigned tick = __atomic_load_n(&g_treg_lfk, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_treg_lfk, tick + 1, __ATOMIC_RELAXED);
+    if (enabled < 0 || !(tick & 255)) {
+        enabled = nvn_plat_flag("nvk_treg_lockfree", 1) != 0;   // 缺省开（同 main）；每 256 次重读：局内可轮臂
+        __atomic_store_n(&g_treg_lf, enabled, __ATOMIC_RELAXED);
     }
-    pthread_mutex_unlock(&g_rmu);
-    #undef SIG_MIX
-    return hsh;
+    return enabled;
+}
+static void treg_lf_note(uint64_t *counter) {
+    __atomic_store_n(counter, __atomic_load_n(counter, __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);
 }
 
-// 贴图号 → 登记时的贴图描述快照（着色器编译事实用；不建图）。1 = 有
-static int g_treg_lf = -1; static unsigned g_treg_lfk;
-uint64_t s2a_treg_lf_hits, s2a_treg_lf_retries;   // 读数 / 用例：无锁读成了几次、序号变了退回持锁几次
+// 指针和容量分别写。先核对它们来自同一代才能索引，避免拿新容量索引旧表。
+static int treg_read_table(uint64_t seq, const treg_t **table, int *count) {
+    if (seq & 1) return 0;
+    *table = __atomic_load_n(&g_treg, __ATOMIC_RELAXED);
 #ifdef S2A_TEST_TREG_MIDREAD
-// 宿主单测：无锁读拷快照拷到一半时回调一次，用例在这一刻插入写方动作（同号重登记 / 扩容换表），让「写到一半被读」「旧表被放」确定地发生，
-//   负对照不靠两线程碰运气撞时机（12-07：门禁机满载时两线程撞不上，负对照 3 次都没变红，先红后绿放行过 4 次）
-void (*s2a_test_treg_midread)(int id);
+    if (s2a_test_treg_table_midread) s2a_test_treg_table_midread();
 #endif
+    *count = __atomic_load_n(&g_ntreg, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return __atomic_load_n(&g_treg_seq, __ATOMIC_RELAXED) == seq;
+}
+
+// 与 treg_put 用同一批对齐的 32 位原子字；view 的位域和 16 位格式从本地副本取。
+_Static_assert(sizeof(int) == 4 && offsetof(treg_t, t.d.format) % 4 == 0 && offsetof(treg_t, t.d.target) % 4 == 0 &&
+               offsetof(treg_t, t.d.depth) % 4 == 0 && offsetof(view_t, format) + sizeof(uint16_t) <= 8 &&
+               offsetof(view_t, target) + sizeof(uint8_t) <= 8, "贴图事实必须落在对应的快照字内");
+static uint64_t treg_fact_hash(const treg_t *table, int count, const uint64_t *handles, int n,
+                               int tex_base, int tex_pool_n, int lockfree) {
+    uint64_t hsh = UINT64_C(1469598103934665603);
+#define SIG_MIX(v) do { hsh ^= (uint64_t)(v); hsh *= UINT64_C(1099511628211); } while (0)
+#define FACT_WORD(field) __atomic_load_n(words + offsetof(treg_t, field) / 4, __ATOMIC_RELAXED)
+    for (int i = 0; i < n; i++) {
+        const long id = handles[i] ? (long)(handles[i] & 0xFFFFF) : (long)tex_base;
+        const treg_t *r = table && id >= 0 && id < count ? &table[id] : NULL;
+        if (r && __atomic_load_n(&r->ok, __ATOMIC_RELAXED)) {
+            const uint32_t *words = (const uint32_t *)(const void *)r;
+            view_t v = {0};
+            if (__atomic_load_n(&r->has_v, __ATOMIC_RELAXED)) {
+                const uint32_t view_words[] = {FACT_WORD(v),
+                    __atomic_load_n(words + offsetof(treg_t, v) / 4 + 1, __ATOMIC_RELAXED)};
+                memcpy(&v, view_words, sizeof view_words);
+            }
+            SIG_MIX(1);
+            SIG_MIX(v.set_format ? (int)v.format : (int32_t)FACT_WORD(t.d.format));
+            SIG_MIX(v.set_target ? (int)v.target : (int32_t)FACT_WORD(t.d.target));
+            SIG_MIX(FACT_WORD(t.d.depth));
+        } else {
+            SIG_MIX(2);
+            SIG_MIX(id >= tex_base && (uint64_t)(id - tex_base) < (uint64_t)tex_pool_n);
+        }
+#ifdef S2A_TEST_TREG_MIDREAD
+        if (lockfree && !i && r && s2a_test_treg_midread) s2a_test_treg_midread((int)id);
+#endif
+    }
+    (void)lockfree;
+#undef FACT_WORD
+#undef SIG_MIX
+    return hsh;
+}
+static int treg_fact_lockfree(const uint64_t *handles, int n, int tex_base, int tex_pool_n, uint64_t *result) {
+    const uint64_t seq = __atomic_load_n(&g_treg_seq, __ATOMIC_ACQUIRE);
+    const treg_t *table;
+    int count;
+    if (!treg_read_table(seq, &table, &count)) return 0;
+    const uint64_t h = treg_fact_hash(table, count, handles, n, tex_base, tex_pool_n, 1);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);   // 整组事实读完再确认同一代
+    if (__atomic_load_n(&g_treg_seq, __ATOMIC_RELAXED) != seq) return 0;
+    *result = h;
+    return 1;
+}
+
+// 一组贴图槽的编译事实只接受同一代。写入撞上任意槽时，持锁重读整组。
+uint64_t rp_tex_fact_sig(const uint64_t *handles, int n, int tex_base, int tex_pool_n) {
+    uint64_t h;
+    if (treg_fact_lockfree(handles, n, tex_base, tex_pool_n, &h)) {
+#ifdef S2A_TEST_TREG_MIDREAD
+        treg_lf_note(&s2a_treg_lf_hits);
+#endif
+        return h;
+    }
+#ifdef S2A_TEST_TREG_MIDREAD
+    treg_lf_note(&s2a_treg_lf_retries);
+#endif
+    pthread_mutex_lock(&g_rmu);
+    h = treg_fact_hash(g_treg, g_ntreg, handles, n, tex_base, tex_pool_n, 0);
+    pthread_mutex_unlock(&g_rmu);
+    return h;
+}
+
 // 无锁读：1 = 读到（ok 照登记表），0 = 没读成（序号变了或正在写），调用方持锁重读
 static int treg_snap_lockfree(int id, tex_t *t, view_t *v, int *has_v, int *ok) {
     const uint64_t s1 = __atomic_load_n(&g_treg_seq, __ATOMIC_ACQUIRE);
-    if (s1 & 1) return 0;
-    const treg_t *arr = __atomic_load_n(&g_treg, __ATOMIC_RELAXED); const int n = __atomic_load_n(&g_ntreg, __ATOMIC_RELAXED);
+    const treg_t *arr;
+    int n;
+    if (!treg_read_table(s1, &arr, &n)) return 0;
     treg_t tmp = {0}; uint8_t rok = 0, rhv = 0;   // 置零只为 gcc -Wmaybe-uninitialized：tmp 只在 rok 时读
     if (arr && id >= 0 && id < n) {
         const uint32_t *src = (const uint32_t *)(const void *)&arr[id]; uint32_t *dst = (uint32_t *)(void *)&tmp;
@@ -3656,10 +4001,9 @@ int rp_tex_snap_by_id(int id, tex_t *t, view_t *v, int *has_v) {
 #ifdef S2A_TEST_TREG_SCRUB
     s2a_treg_snap_calls++;
 #endif
-    if (g_treg_lf < 0 || !(++g_treg_lfk & 255)) g_treg_lf = nvn_plat_flag("nvk_treg_lockfree", 1) != 0;   // 每 256 次重读：局内可轮臂
-    if (g_treg_lf) {
-        if (treg_snap_lockfree(id, t, v, has_v, &ok)) { s2a_treg_lf_hits++; return ok; }
-        s2a_treg_lf_retries++;
+    if (treg_lockfree_enabled()) {
+        if (treg_snap_lockfree(id, t, v, has_v, &ok)) { treg_lf_note(&s2a_treg_lf_hits); return ok; }
+        treg_lf_note(&s2a_treg_lf_retries);
     }
     pthread_mutex_lock(&g_rmu);
     if (id >= 0 && id < g_ntreg && g_treg[id].ok) { if (t) *t = g_treg[id].t; if (v) *v = g_treg[id].v; if (has_v) *has_v = g_treg[id].has_v; ok = 1; }
@@ -3778,10 +4122,6 @@ static nvn_gpu_samp samp_for_tex_raw(int sid, int tid, int *plain) {
 static int view_memo_on(void); static uint64_t vm_stamp_now(struct rp_res_tls *tl);
 static nvn_gpu_samp samp_memo_narrow(struct rp_res_tls *tl, struct samp_memo *e, int sid, int tid, int mode) {
     int plain;
-    if (tl->vt.on && !tl->vt.samp_seen) {
-        tl->vt.samp_gen = rp_tex_reg_gen();
-        tl->vt.samp_seen = 1;
-    }
     const struct samp_rev rev = samp_rev_now(sid, tid);
     if (e->s && e->sid == sid && e->tid == tid && e->nar && samp_rev_eq(e->rev, rev)) {
         if (mode != 2) return e->s;
@@ -4234,6 +4574,7 @@ static void pool_cache_reset(void) {
 }
 
 void rp_res_reset(void) {
+    rp_tex_pre_stop_flush();
     pool_cache_reset();   // 池快照先放（引用着零贴图 / 视图 / 采样器）
     pthread_mutex_lock(&g_rmu);
     g_afbc_key_count = 0;
@@ -4271,7 +4612,7 @@ void rp_res_reset(void) {
     for (int j = 0; j < n; j++) { if (all[j]->g) nvn_gpu_tex_release(all[j]->g); tex_nodes_free(all[j]); tex_bytes_drop(all[j]); texdiag_drop(all[j]); free(all[j]->runs); free(all[j]->sers); free(all[j]); }
     free(all);
     tex_limbo_drain(g_limbo); g_limbo = NULL; memset(g_hold_on, 0, sizeof g_hold_on); g_hold_over = 0;   // 收尾：没配上 end 的窗口一并关，里面延后的后端贴图也放掉
-    nvn_hmap *clr[] = {&g_by_serial, &g_alias, &g_alias_pools, &g_cpu_ser, &g_pool_gpu, &g_live};
+    nvn_hmap *clr[] = {&g_by_serial, &g_alias, &g_alias_pools, &g_cpu_ser, &g_bc1_cold_defer, &g_pool_gpu, &g_live};
     for (size_t k = 0; k < sizeof clr / sizeof clr[0]; k++) { uint32_t kl = clr[k]->klen; free(clr[k]->slots); nvn_hm_init(clr[k], kl); }
     if (g_texdiag_on == 1 && g_texdiag_events) {
         char line[256]; snprintf(line, sizeof line, "events=%llu first=%llu repeat=%llu initial=%llu same=%llu changed=%llu unknown=%llu",
@@ -4286,6 +4627,7 @@ void rp_res_reset(void) {
     atomic_store_explicit(&g_sample_pin_lf, -1, memory_order_relaxed);
     rs_reset_locked();
     pthread_mutex_unlock(&g_rmu);
+    tp_reset();
 }
 
 int rp_res_tex_built(void) { pthread_mutex_lock(&g_rmu); int n = g_built; pthread_mutex_unlock(&g_rmu); return n; }
@@ -4293,6 +4635,11 @@ int rp_res_tex_serials(void) { pthread_mutex_lock(&g_rmu); int n = (int)g_by_ser
 uint64_t rp_res_thread_uploads(void) { return g_rtls.uploads; }
 uint64_t rp_res_thread_upload_last(int *how) { if (how) *how = g_rtls.up_how; return g_rtls.up_serial; }
 uint64_t rp_res_thread_upload_prevser(void) { return g_rtls.up_prevser; }   // 最近一次核对日志的贴图：它上一次读日志时的序号   // 本线程上传的次数（比对档用）
+void rp_res_thread_upload_late(int *all_proven, uint64_t *min_prev_clean, uint64_t *min_ev) {
+    if (all_proven) *all_proven = g_rtls.up_all_late_proven;
+    if (min_prev_clean) *min_prev_clean = g_rtls.up_min_prev_clean_ser;
+    if (min_ev) *min_ev = g_rtls.up_min_ev_ser;
+}
 uint64_t rp_res_uploads(void) { pthread_mutex_lock(&g_rmu); uint64_t n = g_uploads; pthread_mutex_unlock(&g_rmu); return n; }
 
 // 调试：序号 → 后端贴图（没建过 = NULL）。读回落盘用（rp_debug_dump_chain）
@@ -4344,6 +4691,14 @@ int rp_tex_storage_aliases(const tex_t *a, const tex_t *b) {
 
 #define g_attach_intent (g_rtls.attach_intent)
 #include "rp_rscale.inc"
+// 弱链接[replay]：rp_tex_pre_live_and_pool
+// 弱链接[replay]：rp_post_sub_begin
+// 弱链接[replay]：rp_post_sub_commit
+// 弱链接[replay]：rp_post_sub_abort
+// 弱链接[replay]：rp_tex_pre_mem_avail
+// 弱链接[replay]：rp_tex_pre_now_ns
+// 弱链接[replay]：nvn_plat_dir（清单目录由平台件给；只链回放核心的宿主夹具没有它 = 不读写清单、预上传不开）
+#include "rp_tex_pre.inc"
 #undef g_attach_intent
 
 // ---------- 帧录（rp_frec.inc）：登记表存盘 / 恢复 ----------
@@ -4483,7 +4838,7 @@ int rp_res_frec_load(FILE *f) {
         for (uint32_t k = 0; k < n; k++) {
             uint64_t key; if (rf_r(f, &key, 8)) return -1;
             if (which) nvn_be_pool_gpu_written((const void *)(uintptr_t)key);
-            else { pthread_mutex_lock(&g_rmu); nvn_hm_put(&g_cpu_ser, &key, (void *)1); __atomic_fetch_add(&g_memo_gen, 1, __ATOMIC_RELEASE); rev_all(); pthread_mutex_unlock(&g_rmu); }   // 同 mark_cpu（恢复时还没有存储，只进表）
+            else { pthread_mutex_lock(&g_rmu); nvn_hm_put(&g_cpu_ser, &key, (void *)1); __atomic_fetch_add(&g_memo_gen, 1, __ATOMIC_SEQ_CST); rev_all(); pthread_mutex_unlock(&g_rmu); }   // 同 mark_cpu（恢复时还没有存储，只进表）
         }
     }
     return 0;

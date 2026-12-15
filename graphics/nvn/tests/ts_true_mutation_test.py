@@ -33,6 +33,17 @@ mutations = [
     ('不等', [('while (!(ok = rpend_find(a, 0) < 0) && pthread_cond_timedwait', 'while (0 && pthread_cond_timedwait')]),
     ('报故障也推', [('if (d->status == NVN_GPU_DONE_OK && d->time_kind', 'if (d->time_kind')]),
 ]
+# 校准时刻在中切段就定了，逐项核对段内和跨提交用例的失败断言。
+gap_mutations = [
+    ('早期报告倒扣末段空等', 'idle = s->p[i].ts->gap_ns;', 'idle = gap_ns;', 'rec[0][0] == 1000000'),
+    ('校准报告未扣空等', 'idle = s->p[i].ts->gap_ns;', 'idle = 0;', 'rec[1][0] == 1080800'),
+    ('扣空等后引入倒序', '&& tick < prev->tick)', '&& 0)', 'rec[1][0] == 1000000'),
+    ('校准失败后仍扣空等', 'uint64_t idle = 0;', 'uint64_t idle = gap_ns;', 'rec[1][0] == g_tick'),
+    ('前条回落漏记', 'if (timestamp && s->p[i].calibrated) {',
+     'if (timestamp && s->p[i].calibrated && s->p[i].ts && s->p[i].ts->values[s->p[i].slot].valid) {', 'second[0] == first[0]'),
+    ('缺段计时漏记', 't->frame = frame;', 'if (d->time_kind == NVN_GPU_TIME_DEVICE) t->frame = frame;', 'second[0] == 576000'),
+    ('原始逆序也钳位', 'raw >= prev->raw && ', '', 'second[0] == 364800'),
+]
 srcs = ['graphics/nvn/tests/t_nvn_replay.c', 'graphics/nvn/tests/nvn_clear_view_unused.c',
         *('graphics/nvn/replay/' + x for x in ('rp_exec.c', 'rp_split.c', 'rp_copy_t2b.c', 'rp_clear_tex.c', 'rp_draw_tex.c', 'rp_state.c', 'rp_draw.c', 'rp_entry.c', 'rp_res.c', 'rp_buf.c', 'rp_pass.c', 'rp_present.c', 'nvn_unimpl.c')),
         'graphics/nvn/gfx/nvn/nvn_tex.c', 'graphics/nvn/gfx/tex/nvn_deswizzle.c']
@@ -77,8 +88,14 @@ def main():
         if r.returncode != 1 or 'ts_true ' not in r.stdout and 'g_ts_calls' not in r.stdout and 'g_rs_' not in r.stdout and ' d[' not in r.stdout:
             raise SystemExit(name + '：变异体没有让 ts_true / 等写回 用例变红')
         print('  %s：已拦住' % name, flush=True)
+    for i, (name, old, new, expected) in enumerate(gap_mutations):
+        assert base.count(old) == 1, (name, '变异锚点', old)
+        r = run('gap%d' % i, RES, base.replace(old, new))
+        if r.returncode != 1 or expected not in r.stdout:
+            raise SystemExit(f'{name}：变异体没有命中 {expected}')
+        print(f'  {name}：已拦住（{expected}）', flush=True)
     print('【负对照结束】', flush=True)
-    print('PASS: 报告时刻真先后共 %d 个变异体全部被单测拦住' % len(mutations))
+    print('PASS: 报告时刻真先后与校准扣空等共 %d 个变异体全部被单测拦住' % (len(mutations) + len(gap_mutations)))
 
 
 main()
