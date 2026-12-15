@@ -29,6 +29,8 @@ cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-p
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
 export VK_LAYER_VALIDATE_SYNC=1
 unset VK_LAYER_ENABLES
+# 模拟档（sim_tiers.sh）叠在校验层之上；不引就只在基线档跑
+. "$repo/android/tests/vk/profile_env.sh"
 timeout 90 "$out/test" "$out/shaders" 2>&1 | tee "$out/run.log"
 grep -q 'device: llvmpipe' "$out/run.log"
 grep -q 'vertex store split case=sequential indexed=0 dispatch=1 bad_vec4=0' "$out/run.log"
