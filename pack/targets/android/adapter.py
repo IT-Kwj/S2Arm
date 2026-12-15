@@ -124,6 +124,13 @@ def build(c, extra_env=None, on_line=None):
                     c.run(['bash', c.engine / 'pack/oneclick/oneclick.sh', '--from-extract', extraction, '--target', 'android', '--keys', c.keys, '--fonts', fonts,
                            '--out', out, '--events', events], log, env=env, on_line=on_line)
             except Failure as error:
+                # 一键出包各步日志（seed.log / light.log …，pack/orch/oneclick_win.py Run.sh）和阶段失败留的 roots/.failed/ 都写在 out（游戏库下），
+                #   诊断包只收私有日志目录：不拷过去，玩家报的只有「编排中止：[WinError 1]」一句、看不到出错的调用栈（D-H965）
+                from library import copy_stage_logs
+                try:
+                    copy_stage_logs([out, out / 'roots' / '.failed'], c.private / 'logs' / (c.task + '-stages'))
+                except OSError:
+                    pass   # 诊断附带：拷不成不顶掉本来的失败原因
                 # D-N69N：一键出包非 0 退出原先原样抛 tool_exit（「打安卓包失败（退出码 1）」），红行里写满盘等确凿原因玩家看不到；
                 #   与打 iPhone 包同一判法（ipa.oneclick_failure：日志确凿根因 → 阶段映射），超时 / 取消等别的码不动
                 if error.code != 'tool_exit':

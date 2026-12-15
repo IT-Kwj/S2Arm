@@ -2829,7 +2829,12 @@ def _keep_stage_logs(c, gid):
              # 阶段失败时各阶段把自己的日志拷进产物根旁的 .failed/（如改写 pack/stage_rewrite.sh 的 <款>_<模块>.log）：玩家报出包超时 / 改写失败时要的就是它（#251 诊断包里没有）
              *work.glob("roots/.failed"), *layout.build_dir(c, gid, create=False).glob("*/roots/.failed"),
              *work.glob("work/roots/.failed")]   # Windows 一键出包的产物根在工作目录下（pack/jobs/ipa.py win_oneclick --out <工作目录>/work）：改写失败留的 <款>_<模块>.rewrite.log（#1476 诊断包里只有 light.log）
-    dest = c.logs / (c.task + "-stages")
+    copy_stage_logs(roots, c.logs / (c.task + "-stages"))
+
+
+def copy_stage_logs(roots, dest):
+    """各目录下的 *.log 拷进 dest（诊断包按任务收 logs/<任务>-stages/）：只拷文件，单份 8 MB 以内，最多 64 份。
+    iPhone 失败收尾（_keep_stage_logs）与安卓出包失败（pack/targets/android/adapter.py：一键出包写在 <游戏库>/Android/<款>/，不在私有日志目录下）同用"""
     count = 0
     for root in roots:
         for log in sorted(p for p in root.glob("*.log") if not layout.os_junk(p.name)):
