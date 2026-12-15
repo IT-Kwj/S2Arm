@@ -2752,6 +2752,14 @@ static void ubx_fix(int from) { uint64_t m = from ? g_ubx_hi[from - 1] : 0; for 
 // A new deferred update [lo, hi) (mtl_sub_update): the ones it covers whole never need to land (the same landing writes these bytes after them, and the draws that read them hold
 // their ring copies, ubd_shadow) and leave both lists; then it joins them. Games rewrite one block before every draw group (Breath of the Wild: the same 64 bytes), so this keeps the list short
 static void ubd_add(uint64_t lo, uint64_t hi, uint64_t gpu, size_t off, id<MTLBuffer> buf) {
+    // Consecutive writes to exactly the last range neither change the union nor
+    // displace another update. Among equal starts the last deferred entry sorts last.
+    if (g_nubd && lo == g_ubd[g_nubd - 1].lo && hi == g_ubd[g_nubd - 1].hi) {
+        ubd_ent e = {lo, hi, gpu, off, buf, g_ubd_seq++};
+        g_ubx[ubx_ub(lo) - 1] = e;
+        g_ubd[g_nubd - 1] = e;
+        return;
+    }
     int a = ubx_lb(lo), b = ubx_lb(hi), w = a;   // the covered ones start inside [lo, hi)
     for (int i = a; i < b; i++) if (g_ubx[i].hi > hi) g_ubx[w++] = g_ubx[i];
     if (w < b) {   // some were covered: out of the list in order too
@@ -2764,11 +2772,16 @@ static void ubd_add(uint64_t lo, uint64_t hi, uint64_t gpu, size_t off, id<MTLBu
     ubx_fix(a < at ? a : at);
 }
 static int ubd_hits(uint64_t lo, uint64_t hi) {
-    if (hi <= lo || !g_nubd) return 0;
+    // The first start and final prefix maximum bound the union. Reject disjoint
+    // bindings before searching. If all entries start before hi, the maximum proves a hit.
+    if (hi <= lo || !g_nubd || lo >= g_ubx_hi[g_nubd - 1] || hi <= g_ubx[0].lo) return 0;
+    if (hi > g_ubx[g_nubd - 1].lo) return 1;
     int j = ubx_lb(hi); return j > 0 && g_ubx_hi[j - 1] > lo;   // some entry starting before hi ends after lo
 }
 // Whether the deferred updates cover [lo, hi) entirely (any order of overlap): from at = lo, the farthest end among the entries starting at or before at, until at reaches hi
 static int ubd_covers(uint64_t lo, uint64_t hi) {
+    if (hi <= lo) return 1;
+    if (!g_nubd || lo < g_ubx[0].lo || hi > g_ubx_hi[g_nubd - 1]) return 0;
     for (uint64_t at = lo; at < hi;) { int j = ubx_ub(at); if (!j || g_ubx_hi[j - 1] <= at) return 0; at = g_ubx_hi[j - 1]; }
     return 1;
 }
