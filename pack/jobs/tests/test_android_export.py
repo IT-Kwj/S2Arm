@@ -651,6 +651,8 @@ class ResumablePushTests(unittest.TestCase):
         self.append_error = ""   # 手机上往 .part 接的那条 cat 报的错
         self.chunk = mock.patch.object(android_export, "PUSH_CHUNK", 1 << 20)
         self.chunk.start(); self.addCleanup(self.chunk.stop)
+        self.channel_patch = mock.patch.object(android_export, "choose_push_channel", return_value=("SER1", "exec-in"))
+        self.channel = self.channel_patch.start(); self.addCleanup(self.channel_patch.stop)
         self.clock = 1000.0      # 假钟：只有 sleep 让它走，等多久不用真等
         for name, fake in (("sleep", self.fake_sleep), ("monotonic", lambda: self.clock)):
             p = mock.patch.object(android_export.time, name, side_effect=fake)
@@ -848,6 +850,13 @@ class ResumablePushTests(unittest.TestCase):
         self.assert_landed()
         self.assertEqual(self.sent, 3_700_000)
         self.assertEqual(self.calls[-1], "shell:monkey")
+
+    def test_auto_selected_push_method_is_used(self):
+        # 自动测速选了 adb push：不该再每块先走 exec-in，两个文件照样逐字节落地并拉起 App
+        self.channel.return_value = ("SER1", "push")
+        self.push()
+        self.assert_landed()
+        self.assertEqual(self.calls.count("exec-in"), 0)
 
     def test_drop_mid_chunk_resumes_without_resending(self):
         # 第 1 块收 300 000 字节就断（有进展：直接接着送）；第 3 次一个字节没进（等设备重连再试）；第 4 次断在 10 字节
@@ -1107,6 +1116,55 @@ class ResumablePushTests(unittest.TestCase):
         self.push()
         self.assert_landed()
         self.assertTrue(any("重新传" in x for x in self.said), self.said)   # 进度会退回去，界面要说清
+
+
+class PushChannelTests(unittest.TestCase):
+    """自动选最快推送通道：同一台手机的 USB / 无线两条 adb 传输都测，每条传输上 exec-in 与 adb push 两种推法都测，
+    用实测耗时选最快的；读不到硬件号、探测失败、小文件都回退原序列号 + exec-in，不拦截推送。"""
+    def setUp(self):
+        import tempfile
+        t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup)
+        self.src = Path(t.name) / "game.img"
+        self.src.write_bytes(b"x" * 64)
+
+    def test_dual_transport_and_method_pick_measured_fastest(self):
+        times = {("USB", False): 0.30, ("USB", True): 0.50, ("WIFI", False): 0.80, ("WIFI", True): 0.20}
+        with mock.patch.object(android_export, "PUSH_PROBE", 64), mock.patch.object(android_export, "PUSH_PROBE_MIN", 1), \
+                mock.patch.object(android_export, "_candidate_transports", return_value=["USB", "WIFI"]), \
+                mock.patch.object(android_export, "_probe_upload", side_effect=lambda a, s, l, p, sync: times[(s, sync)]), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(android_export.choose_push_channel("adb", "USB", self.src), ("WIFI", "push"))
+        times = {("USB", False): 0.20, ("USB", True): 0.90, ("WIFI", False): 0.80, ("WIFI", True): 0.70}
+        with mock.patch.object(android_export, "PUSH_PROBE", 64), mock.patch.object(android_export, "PUSH_PROBE_MIN", 1), \
+                mock.patch.object(android_export, "_candidate_transports", return_value=["USB", "WIFI"]), \
+                mock.patch.object(android_export, "_probe_upload", side_effect=lambda a, s, l, p, sync: times[(s, sync)]), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(android_export.choose_push_channel("adb", "USB", self.src), ("USB", "exec-in"))
+
+    def test_probe_failure_falls_back_to_original_exec_in(self):
+        with mock.patch.object(android_export, "PUSH_PROBE", 64), mock.patch.object(android_export, "PUSH_PROBE_MIN", 1), \
+                mock.patch.object(android_export, "_candidate_transports", return_value=["SER1"]), \
+                mock.patch.object(android_export, "_probe_upload", return_value=None):
+            self.assertEqual(android_export.choose_push_channel("adb", "SER1", self.src), ("SER1", "exec-in"))
+        with mock.patch.object(android_export, "PUSH_PROBE", 4096), mock.patch.object(android_export, "PUSH_PROBE_MIN", 1 << 20):
+            self.assertEqual(android_export.choose_push_channel("adb", "SER1", self.src), ("SER1", "exec-in"))
+
+    def test_candidate_transports_keeps_only_same_hardware_id(self):
+        devices = [dict(serial="USB", state="device"), dict(serial="WIFI", state="device"), dict(serial="OTHER", state="device")]
+        ids = {"USB": "PHONE1", "WIFI": "PHONE1", "OTHER": "PHONE2"}
+        with mock.patch.object(android_export, "list_devices", return_value=devices), \
+                mock.patch.object(android_export, "_hardware_id", side_effect=lambda a, s: ids.get(s)):
+            self.assertEqual(android_export._candidate_transports("adb", "USB"), ["USB", "WIFI"])
+            self.assertEqual(android_export._candidate_transports("adb", "MISSING"), ["MISSING"])
+            ids["WIFI"] = "PHONE2"
+            self.assertEqual(android_export._candidate_transports("adb", "USB"), ["USB"])
+
+    def test_hardware_id_uses_standard_getprop_and_skips_placeholders(self):
+        answers = iter([(0, "unknown\n"), (0, "ABC123\n")])
+        with mock.patch.object(android_export, "_adb", side_effect=lambda *a, **k: next(answers)):
+            self.assertEqual(android_export._hardware_id("adb", "S"), "ABC123")
+        with mock.patch.object(android_export, "_adb", return_value=(0, "0123456789abcdef\n")):
+            self.assertIsNone(android_export._hardware_id("adb", "S"))
 
 
 @unittest.skipIf(os.name == "nt", "替身用 sh 执行手机上那条命令")

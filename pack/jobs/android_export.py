@@ -353,12 +353,18 @@ def push_to_phone(adb, serial, s2arm, img, folder, progress=None, say=None):
     rc, text = _adb(adb, serial, "shell", "mkdir", "-p", IMPORT_DIR, timeout=60)
     if rc:
         fail(text)
+    # 同一台手机既插着 USB 又开着无线调试时，按实测速度自动挑最快的传输和推法（USB 2.0 可能比无线慢，不按连接类型猜）
+    try:
+        probe_src = Path(img) if Path(img).stat().st_size >= Path(s2arm).stat().st_size else Path(s2arm)
+    except OSError:
+        probe_src = Path(img)
+    serial, method = choose_push_channel(adb, serial, probe_src)
     # progress(已推字节, 总字节)：两个文件合计，每核对上一块报一次（#3081：大包推送几十分钟界面一动不动，玩家只能 adb shell ls 看文件涨）
     sizes = [Path(x).stat().st_size for x in (img, s2arm)] if progress else [0, 0]
     for k, path in enumerate((img, s2arm)):   # .img 先、.s2arm 后：App 认 .s2arm 时同批的 .img 已在
         on = (lambda done, b=sum(sizes[:k]): progress(b + done, sum(sizes))) if progress else None
         try:
-            text = push_resumable(adb, serial, Path(path), f"{IMPORT_DIR}/{Path(path).name}", on, say)
+            text = push_resumable(adb, serial, Path(path), f"{IMPORT_DIR}/{Path(path).name}", on, say, method=method)
         except OSError as error:
             text = f"读不了电脑上的 {path}：{type(error).__name__}: {error}"  # 非玩家句
         if text is not None:
@@ -369,6 +375,9 @@ def push_to_phone(adb, serial, s2arm, img, folder, progress=None, say=None):
 
 
 PUSH_CHUNK = 256 << 20   # 分块：每块推满就核这一块的 sha256，对不上只重推这一块。必须是 1 MiB 的整数倍（手机上按 dd bs=1M 取块）
+PUSH_PROBE = 8 << 20     # 自动选最快通道的试探大小：同一台手机的每条 adb 传输（USB / 无线）× exec-in / adb push 各推这么多，选实测快的
+PUSH_PROBE_MIN = 1 << 20   # 比这小就不测了：包本来就小，多写一遍不划算
+PUSH_PROBE_TIMEOUT = 120   # 单次试探最多等这么久（慢线 / 旧设备也能测完；超时当这条不可用）
 PUSH_STALLS = 5          # 等也没用的原因（空间不足、没允许调试）连续这么多轮就停；别的原因按时间等，见 QUIET
 PUSH_RETRY = 5           # 停住后隔多少秒重读一次手机上的大小、再接着推。等多久才放弃同 QUIET（300 秒没变大）：
 #                          #3175 玩家停住后 39 秒再点就从原处推完了，旧代码约 30 秒就放弃；300 秒留约 7 倍余量，也和另一条推送路一个口径
@@ -487,6 +496,134 @@ def _feed_sync(adb, serial, local, part, off, n):
         _adb(adb, serial, "shell", _sh("rm", "-f", PIECE), timeout=60)
 
 
+def _hardware_id(adb, serial):
+    """同一台手机 USB / 无线两条 adb 传输共用的硬件序列号；读不到或占位值 → None（不合并，免得把两台机器当成一台）。
+    只用系统标准 getprop，不按传输序列号格式（USB 串号 / 192.168.x.x:5555 / adb-xxx._adb-tls-connect._tcp）或品牌猜"""
+    for prop in ("ro.serialno", "ro.boot.serialno"):
+        try:
+            rc, text = _adb(adb, serial, "shell", "getprop", prop, timeout=8)
+        except Exception:
+            continue
+        lines = text.strip().splitlines()
+        val = lines[0].strip() if rc == 0 and lines else ""
+        if val and val.lower() not in ("unknown", "0123456789abcdef", "0000000000000000") and re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", val):
+            return val
+    return None
+
+
+def _candidate_transports(adb, serial):
+    """同一台手机同时连着 USB 和无线（adb devices 里两条 transport）时，把这两条序列号都列出来给测速挑。
+    只有一条、读不到硬件序列号、或对着选的这条读不到硬件号时只返回原序列号，不改玩家选的设备"""
+    try:
+        devices = list_devices(adb, timeout=15)
+    except Exception:
+        return [serial]
+    online = [d.get("serial") for d in devices if d.get("state") == "device" and d.get("serial")]
+    if serial not in online or len(online) <= 1:
+        return [serial]
+    want = _hardware_id(adb, serial)
+    if not want:
+        return [serial]
+    out = [serial]
+    for other in online:
+        if other != serial and _hardware_id(adb, other) == want:
+            out.append(other)
+    return out
+
+
+def _write_probe_file(size):
+    fd, name = tempfile.mkstemp(prefix="s2a-push-probe-")
+    path = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            block = bytes(range(256)) * 4096   # 1 MiB 非零字节：不依赖 USB / 无线对全零的压缩差异
+            left = size
+            while left > 0:
+                n = min(left, len(block))
+                out.write(block[:n])
+                left -= n
+    except BaseException:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def _probe_upload(adb, serial, local, part, sync):
+    """把本地 local 按 sync 选的推法写到手机上 part，等到手机上的大小到齐 → 耗时（秒）；失败 / 超时 / 不支持 → None"""
+    size = local.stat().st_size
+    try:
+        _adb(adb, serial, "shell", _sh("rm", "-f", part), timeout=60)
+        t0 = time.monotonic()
+        if sync:
+            rc, _ = _feed_sync(adb, serial, local, part, 0, size)
+        else:
+            rc, _ = _feed(adb, serial, local, part, 0, size)
+        if rc:
+            if not sync:
+                _stop_writer(adb, serial)
+            return None
+        deadline = t0 + PUSH_PROBE_TIMEOUT
+        while True:
+            have, _ = _remote_size(adb, serial, part)
+            if have is not None and have >= size:
+                return time.monotonic() - t0 if have == size else None
+            if time.monotonic() >= deadline:
+                if not sync:
+                    _stop_writer(adb, serial)
+                return None
+            time.sleep(0.02)
+    except Exception:
+        try:
+            if not sync:
+                _stop_writer(adb, serial)
+        except Exception:
+            pass
+        return None
+    finally:
+        try:
+            _adb(adb, serial, "shell", _sh("rm", "-f", part, PIECE, PHONE_LOG), timeout=60)
+        except Exception:
+            pass
+
+
+def choose_push_channel(adb, serial, source):
+    """实际测速选最快推送通道 → (serial, method)，method = "exec-in" | "push"。
+    · 同一台手机既连着 USB 又连着无线时，两条传输都测（USB 2.0 可能比无线慢，不按连接类型猜）
+    · 每条传输上比较 exec-in 直写与 adb push + 手机拼块两种推法，选实测快的
+    试探写 /data/local/tmp 并清理；任何一步不可用（老系统缺命令、只读、没权限、无足够空间）回退原序列号 + exec-in，不拦推送。
+    全流程只信设备回报的标准 shell 结果与耗时读数，不按品牌 / 型号 / 序列号格式分支"""
+    if PUSH_PROBE <= 0:
+        return serial, "exec-in"
+    try:
+        size = min(int(PUSH_PROBE), int(source.stat().st_size))
+        if size < PUSH_PROBE_MIN:
+            return serial, "exec-in"
+        local = _write_probe_file(size)
+    except OSError:
+        return serial, "exec-in"
+    try:
+        best = None
+        for cand in _candidate_transports(adb, serial):
+            for method, sync in (("exec-in", False), ("push", True)):
+                secs = _probe_upload(adb, cand, local, f"/data/local/tmp/s2a_push_probe_{os.getpid()}", sync)
+                if secs is not None and secs > 0 and (best is None or secs < best[0]):
+                    best = (secs, cand, method)
+        if best is None:
+            return serial, "exec-in"
+        secs, cand, method = best
+        print(f"[s2a] 推送测速：{size >> 20} MiB 选 {cand} / {'adb push' if method == 'push' else 'exec-in'}（{secs * 1000:.0f} ms）",
+              file=sys.stderr, flush=True)  # 非玩家句
+        return cand, method
+    finally:
+        try:
+            local.unlink()
+        except OSError:
+            pass
+
+
 def _stop_writer(adb, serial):
     """停掉手机上还在往 .part 写的那一条（PHONE_PID 那个 sh 和它起的 cat）。电脑上的 adb 把一整块收进自己的内存就退出了，手机那头还在慢慢写：
     手机停住时它没死，不停掉就再起一条的话，它一恢复就把重复的数据插进后面的块（#3175 查的时候 vivo 冻住写入实测）。认命令行再停，不误停别的"""
@@ -520,14 +657,15 @@ def _chunk_matches(adb, serial, local, part, off, n):
     return got == [h.hexdigest()]
 
 
-def push_resumable(adb, serial, local, remote, on_progress=None, say=None):
+def push_resumable(adb, serial, local, remote, on_progress=None, say=None, method=None):
     """#2909：把 local 推成手机上的 remote，分块推、每块核 sha256、断了续传不整份重来 → 成功 None，失败返回 adb 原文。
     先写导入文件夹里的隐藏文件 .<名字>.<字节数>-<修改时间>.part（App 只认 .s2arm / .img、跳过点开头的，半截永远不会被当成包），
     按 PUSH_CHUNK 分块经 exec-in 追加；断在块中间时回读手机上的实际大小，从那里接（已写进去的不重送）。
     每块推满就比手机上这一块和本地同位置的 sha256：对得上再推下一块，对不上把 .part 截回块起点只重推这一块（玩家实测：
     大文件偶发写坏，分块推完比对 sha256 能兜住）。所有块都对上 = 整个文件逐字节核过，才同目录改名成正式名。
     上次没推完留下的同源 .part 走同一套：已写满的块逐块核，坏的从那块起重推；换了源文件留下的 .part 删掉。
-    两条路：_feed（缺省）和 _feed_sync；一轮一个字节都没写进去，下一轮换另一条，通了就一直用它。
+    两条路：_feed（exec-in）和 _feed_sync（adb push）；method="push" / "exec-in" 指定初始用哪条，缺省 exec-in；
+    一轮一个字节都没写进去，下一轮换另一条，通了就一直用它（自动选好的通道停了也能退到另一条）。
     停住了（手机上没变大）就每 PUSH_RETRY 秒重读大小、再接着推，QUIET 秒都没变大才放弃，原文带手机端的报错；
     空间不足、没允许调试连续 PUSH_STALLS 轮就停；同一块连续 PUSH_BAD 次校验不一致、或传到一半的文件被删 PUSH_BAD 次也放弃。"""
     st = local.stat()
@@ -581,7 +719,7 @@ def push_resumable(adb, serial, local, remote, on_progress=None, say=None):
             pause(min(1, PUSH_RETRY))
 
     ok, bad, lost = 0, 0, 0   # ok：已核对上的前缀（块边界）；lost：传到一半的文件变短 / 不见了几次
-    sync = False   # 现在走哪条路
+    sync = method == "push"   # 现在走哪条路（choose_push_channel 测出来的；没给就照旧从 exec-in 开始）
     while ok < size:
         end = min(ok + PUSH_CHUNK, size)
         moved, rounds, told, said = time.monotonic(), 0, None, {}   # moved：上次变大的时刻；told：停住时记过的原因；said：两条路各自最后的原话
