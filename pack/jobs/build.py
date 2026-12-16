@@ -749,8 +749,10 @@ def reusable_root(c, roots, gid, unpack_ok):
     return None
 
 
-def extract_valid(c, game):
-    """共用解包目录能不能直接复用：快照里的所选包身份与现在相同、文件逐个对得上（只看大小与类型，不读内容）"""
+def extract_valid(c, game, parked=False):
+    """共用解包目录能不能直接复用：快照里的所选包身份与现在相同、文件逐个对得上（只看大小与类型，不读内容）。
+    parked：romfs.std 腾进了 IMG（park_romfs）、IMG 还在且没换，也算能复用——要用 RomFS 的调用方（ensure_extract）先 restore_romfs 拷回；
+    只读 exefs 的调用方也可传。缺省不算：空间预算等要的是「RomFS 在不在盘上」的物理事实"""
     base = shared_dir(c, game)
     # 快照连同所选包的身份一起记（原先解包目录在按 inputIdentity 分的 <键>/ 下；挪到共用目录后换了所选包 / DLC 不能还认旧解包）
     checkpoint = read(base / "extract-checkpoint.json", {})
@@ -760,10 +762,127 @@ def extract_valid(c, game):
         stamp = folder_stamp(c, game)
         if stamp and checkpoint.get("folderStamp") != stamp:
             raise Failure("游戏文件夹里的文件变了")   # 非玩家句：下面当场接住，只用来判快照作废
-        validate_files(c, base / "extract", checkpoint.get("files"))
+        files = checkpoint.get("files")
+        if parked and isinstance(files, dict) and parked_romfs(c, base / "extract", files):
+            files = {k: v for k, v in files.items() if k != STD}
+            if not files:
+                return True
+        validate_files(c, base / "extract", files)
         return True
     except (Failure, OSError, ValueError, AttributeError, KeyError):
         return False
+
+
+# 出包写完 IMG 不留解包里那份 RomFS（12-16）：解包 = exefs（几十 MB）+ romfs.std（标准 RomFS 镜像，大头）+ DLC；
+#   IMG（pack/img.py v1）的 RomFS 段与 romfs.std 逐字节同一份（img.orig_romfs：镜像只能是原版）。写完 IMG 就删 romfs.std、记一条指针，
+#   重出时从 IMG 段拷回（不重解原件；M 系列 Mac 实测 26.25 GB 40.7 秒）。exefs / ctl / DLC 留着：IMG 里没有 exefs 程序文件，重出要重译。
+STD = "romfs.std"
+PARKED = "romfs.std.in-img.json"   # extract/ 下：{img, offset, length, imgSize, imgMtimeNs, mtimeNs}；romfs.std 不在、这条在 = RomFS 在那份 IMG 里
+SAMPLE = 1 << 16                   # 腾之前逐字节比对的样本块：头、中、尾各一块（同一份的前提靠构造，样本只防构造被打破时静默错）
+
+
+def _img(c):
+    spec = importlib.util.spec_from_file_location("s2a_pack_img", Path(c.engine) / "pack/img.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def parked_romfs(c, extraction, files=None):
+    """解包的 romfs.std 腾进了 IMG、IMG 还在原处且没换（大小、修改时间同指针）、段长同快照 → 指针；否则 None"""
+    extraction = Path(extraction)
+    if (extraction / STD).exists():
+        return None
+    p = read(extraction / PARKED, None)
+    try:
+        st = os.stat(p["img"])
+        if st.st_size != p["imgSize"] or st.st_mtime_ns != p["imgMtimeNs"]:
+            return None
+        if files is not None and files.get(STD, [None])[0] != p["length"]:
+            return None
+        return p
+    except (OSError, TypeError, KeyError):
+        return None
+
+
+def _same_bytes(a, a_at, b, b_at, length):
+    with open(a, "rb") as fa, open(b, "rb") as fb:
+        for at in sorted({0, max(0, length // 2 - SAMPLE // 2), max(0, length - SAMPLE)}):
+            n = min(SAMPLE, length - at)
+            if os.pread(fa.fileno(), n, a_at + at) != os.pread(fb.fileno(), n, b_at + at):
+                return False
+    return True
+
+
+def park_romfs(c, game, img):
+    """出包写好 IMG 之后：共用解包里的 romfs.std 与 IMG 的 RomFS 段是同一份 → 删 romfs.std、记指针（parked_romfs）。
+    → 腾出的字节数；不是同一份 / 已腾过 / 解包不完整 → 0（不删，照旧留着）。克隆它的产物根版本目录由调用方另处理（park_root_std）"""
+    extraction = shared_dir(c, game) / "extract"
+    std = extraction / STD
+    if not extract_valid(c, game) or not std.is_file() or std.is_symlink():
+        return 0
+    try:
+        h = _img(c).header(str(img))
+    except Exception:   # 不是真 IMG（虚拟描述、读不了）：不腾
+        return 0
+    off, length = h["romfs"]
+    st, ist = std.stat(), os.stat(img)
+    if not off or length != st.st_size or not _same_bytes(std, 0, img, off, length):
+        print(f"[s2a] 解包的 romfs.std 和 {img} 的 RomFS 段不是同一份（{st.st_size} / {length} 字节），留着不腾", file=sys.stderr, flush=True)  # 非玩家句
+        return 0
+    atomic(extraction / PARKED, dict(img=str(Path(img).resolve()), offset=off, length=length, imgSize=ist.st_size,
+                                     imgMtimeNs=ist.st_mtime_ns, mtimeNs=st.st_mtime_ns))
+    std.unlink()
+    # 剩下的 exefs / ctl / DLC 留给下一次重出：打「特意留着」标记（library.KEPT_MARK），启动器空闲清扫（sweep_residue）不当残留删；
+    #   盘紧时照旧按最久没用的先腾（evict_extracts）
+    import library
+    library._kept_mark(c, game["id"]).touch()
+    print(f"[s2a] 解包的 RomFS（{length / 1e9:.1f} GB）已在 IMG 里，删掉解包那份；重出时从 IMG 拷回", file=sys.stderr, flush=True)  # 非玩家句
+    return length
+
+
+def park_root_std(c, version, extraction):
+    """产物根版本目录的 romfs.std 是解包那份的克隆（APFS 不另占，但解包删了它还占着同一块）→ 换成指向解包 romfs.std 的软链 + 身份记录
+    （pack/share_std.py 同一格式：大小 + 修改时间取腾之前那份；拷回时原样设回，阶段开工 share_std check 照过）。已是软链 / 不在 → 不动。→ 换了没有"""
+    std = Path(version) / STD
+    p = read(Path(extraction) / PARKED, None)
+    if not p or std.is_symlink() or not std.is_file() or std.stat().st_size != p["length"]:
+        return False
+    target = os.path.realpath(Path(extraction)) + os.sep + STD
+    rec = Path(version) / ".romfs.std.src"
+    atomic(rec, dict(path=target, size=p["length"], mtime_ns=p["mtimeNs"]))
+    tmp = std.with_name(STD + ".link.tmp")
+    tmp.unlink(missing_ok=True)
+    os.symlink(target, tmp)
+    os.replace(tmp, std)
+    return True
+
+
+def restore_romfs(c, extraction, p):
+    """把腾进 IMG 的 RomFS 段拷回解包 romfs.std（同目录临时名写完改名，修改时间设回腾之前那份）→ 字节数"""
+    extraction = Path(extraction)
+    c.emit("message", f"从这款的游戏 IMG 取回 RomFS（{p['length'] / 1e9:.1f} GB，不重新解包原件）")
+    tmp = extraction / (STD + ".part")
+    tmp.unlink(missing_ok=True)
+    try:
+        with open(p["img"], "rb") as src, open(tmp, "xb") as dst:
+            at, left, block = p["offset"], p["length"], 8 << 20
+            while left:
+                c.check()
+                b = os.pread(src.fileno(), min(block, left), at)
+                if not b:
+                    raise Failure("游戏 IMG 比记录的短，取不回 RomFS")  # 非玩家句
+                dst.write(b)
+                at += len(b)
+                left -= len(b)
+            dst.flush()
+            os.fsync(dst.fileno())
+        os.utime(tmp, ns=(time.time_ns(), p["mtimeNs"]))
+        os.replace(tmp, extraction / STD)
+    finally:
+        tmp.unlink(missing_ok=True)
+    (extraction / PARKED).unlink(missing_ok=True)
+    return p["length"]
 
 
 def reader_program(c):
@@ -915,7 +1034,7 @@ def ensure_extract(c, game, packages, env, logs, valid=None, prefetch=False):
     extraction = base / "extract"
     identity, stamp = input_identity(game), folder_stamp(c, game)   # 指纹取在解包前：解包期间又改了，下次照样认得出
     if valid is None:
-        valid = extract_valid(c, game)
+        valid = extract_valid(c, game, parked=True)
     ms.reuse(c, "unpack", valid)   # 打 iPhone 包在这一步开始后才判：当场改标、重发计划
     ms.enter(c, "unpack")
     if not valid and extraction.exists():
@@ -975,6 +1094,9 @@ def ensure_extract(c, game, packages, env, logs, valid=None, prefetch=False):
             c.diagnostic("追加内容 %d 份只有授权或数据解不开，包里不含（%s）" % (len(lic), "、".join(lic[:5]) + (" 等" if len(lic) > 5 else "")), code="aoc_missing", severity="warning")
         atomic(base / "extract-checkpoint.json", {"inputIdentity": identity, "files": snapshot(c, extraction), **({"folderStamp": stamp} if stamp else {})})
     else:
+        parked = parked_romfs(c, extraction)
+        if parked:
+            restore_romfs(c, extraction, parked)
         c.emit("cache", "已验证并复用解包产物", cacheHit=True)
     return extraction
 
@@ -1151,7 +1273,10 @@ def prepare(c):
         make_dirs(root)
         # 会复用缓存的步：共用解包快照对得上 → 解包；现行镜像就是从这一份产物根（同样的代码、工具、输入）出的（game.json imageKey）→ 改写与准备资源、
         #   直连库（各阶段按键跳过）。直连库若其实要重出（跑局知识等变了，DirectWatcher 看到直连临时版本），当场改回冷步
-        unpack_ok = extract_valid(c, game)
+        unpack_ok = extract_valid(c, game, parked=True)
+        parked = unpack_ok and parked_romfs(c, shared_dir(c, game) / "extract")
+        if parked:   # RomFS 腾进了别的平台出的 IMG：产物根的 romfs.std 可能软链到解包那份，判复用（reusable_root）前先拷回
+            restore_romfs(c, shared_dir(c, game) / "extract", parked)
         cur_root = reusable_root(c, root / "roots", game["id"], unpack_ok)
         warm = layout.game_info(c, game["id"]).get("imageKey") == key and cur_root is not None
         ms.plan(c, size_gb, "build_dual", reused=(["unpack"] if unpack_ok else []) + (["refresh", "analyze", "direct"] if warm else []))

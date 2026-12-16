@@ -126,7 +126,7 @@ def original_exefs(c, game, work, kit=None):
     saved = sgrade.saved_program(c, game["id"])   # 出包时存下的原始程序（pack/jobs/sgrade.py）：有就不用回原件
     if ok(saved):
         return saved
-    if extract_valid(c, game) and ok(shared_dir(c, game) / "extract/exefs"):
+    if extract_valid(c, game, parked=True) and ok(shared_dir(c, game) / "extract/exefs"):
         return shared_dir(c, game) / "extract/exefs"
     try:
         mac = layout.image_mac(c, game["id"], create=False) / "exefs"
