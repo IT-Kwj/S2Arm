@@ -53,6 +53,10 @@ struct nvk_gfx_warm_plan {
     int finished, complete, requested;
     int keys_owner;        // 本计划装了常驻键表：建的顺序按程序创建信号排（canon_pick）
     size_t seq, hinted;    // 按键序走到哪了；按信号提前建了几份
+    uint8_t (*seen_keys)[2][8];   // 随包种子表 pso_manifest.tsv 里各行的（VS，FS），按行序 = 各局真跑的首用序（种子表本来就按首用序写、不排序）
+    size_t nseen, seen_cap;
+    uint32_t *order;       // 上面这串在规范表中的序号（去重、按首用序）：栈空时按它建，不再按键序
+    size_t norder, order_at, ordered;   // 份数；取到第几份；按首用序建了几份
 };
 
 static int canon_stopping(const struct nvk_gfx_warm_plan *plan) {
@@ -172,6 +176,18 @@ static int canon_drop_unwritten(struct canon_recipe_hint *hint) {
     return changed;
 }
 
+// 种子表每行的（VS，FS）按行序记下（首用序）：装表后排成建的先后（canon_order_build）
+static int canon_seen_add(struct nvk_gfx_warm_plan *p, uint8_t key[2][8]) {
+    if (p->nseen == p->seen_cap) {
+        const size_t cap = p->seen_cap ? 2 * p->seen_cap : 256;
+        uint8_t (*keys)[2][8] = realloc(p->seen_keys, cap * sizeof *keys);
+        if (!keys) return 0;
+        p->seen_keys = keys;
+        p->seen_cap = cap;
+    }
+    memcpy(p->seen_keys[p->nseen++], key, sizeof *p->seen_keys);
+    return 1;
+}
 static int canon_pairs_read(struct nvk_gfx_warm_plan *p, int fd, int manifest, nvn_hmap *pairs) {
     const size_t limit = manifest ? 128u << 20 : 16u << 20;
     struct stat st;
@@ -201,13 +217,14 @@ static int canon_pairs_read(struct nvk_gfx_warm_plan *p, int fd, int manifest, n
             p->rows[result]++;
             if (result == CANON_ROW_IGNORE || result == CANON_ROW_MALFORMED || result == CANON_ROW_VS_ONLY) continue;
             if (result != CANON_ROW_RECIPE) {
-                if (!canon_pair_add(p, pairs, key)) { ok = 0; break; }
+                if (!canon_pair_add(p, pairs, key) || !canon_seen_add(p, key)) { ok = 0; break; }
                 continue;
             }
         }
         const uint32_t pair = canon_pair_add(p, pairs, key);
         if (!pair) { ok = 0; break; }
         if (!manifest) continue;
+        if (!canon_seen_add(p, key)) { ok = 0; break; }
         if (hint.inst_locs) hint.inst_locs &= canon_vertex_mask(p->lp, &vertex_masks, key[0]);
         if (canon_recipe_add(p, &recipes, pair, &hint) < 0) { ok = 0; break; }
         if (!p->dcc && canon_drop_unwritten(&hint)) {
@@ -277,6 +294,8 @@ void nvk_gfx_warm_end(struct nvk_gfx_warm_plan *plan) {
         canon_stats(plan, 0, 0);
     }
     free(plan->late.recipes);
+    free(plan->order);
+    free(plan->seen_keys);
     s2a_libpack_close(plan->lp);
     free(plan->recipes);
     free(plan->pairs);
@@ -371,7 +390,8 @@ static int canon_install_keys(const struct nvk_gfx_warm_plan *p) {
     pthread_mutex_unlock(&g_hint_mu);
     return 1;
 }
-// 这一次建哪一份：装表的计划先取栈顶还没建的；栈空时用调用方给的序号，那份已提前建过就往后找第一份没建的。
+// 这一次建哪一份：装表的计划先取栈顶还没建的（*hinted = 1）；栈空取种子表首用序的下一份没建的（*hinted = 2）；
+//   都取完才用调用方给的序号（键序），那份已提前建过就往后找第一份没建的。
 //   每次调用都取一份没建过的：调用次数 = 份数时每份恰好建一次（完成判据「试过 = 份数」不变）。不是装表的计划（同进程第二个计划）照旧按给的序号
 static size_t canon_pick(struct nvk_gfx_warm_plan *p, size_t index, int *hinted) {
     *hinted = 0;
@@ -383,6 +403,10 @@ static size_t canon_pick(struct nvk_gfx_warm_plan *p, size_t index, int *hinted)
         if (!atomic_load_explicit(&g_canon_state[i], memory_order_relaxed)) { pick = i; *hinted = 1; }
     }
     pthread_mutex_unlock(&g_hint_mu);
+    while (pick == p->count && p->order_at < p->norder) {
+        const uint32_t i = p->order[p->order_at++];
+        if (!atomic_load_explicit(&g_canon_state[i], memory_order_relaxed)) { pick = i; *hinted = 2; }
+    }
     if (pick == p->count) {
         if (!atomic_load_explicit(&g_canon_state[index], memory_order_relaxed)) pick = index;
         else {
@@ -408,6 +432,25 @@ int nvk_gfx_canon_pair_where(const uint8_t vs[8], const uint8_t fs[8], size_t *i
     const uint64_t ms = atomic_load_explicit(&g_canon_hint_ms[at], memory_order_relaxed);
     if (ms) *hint_age_ms = (int64_t)(now_ns() / 1000000u + 1 - ms);
     return 1;
+}
+// 按首用序建（不依赖提前量的一层）：随包种子表 pso_manifest.tsv 本来就按各局真跑的首用序写（pso_seed.py：按来源先后、各自行序去重，不排序），
+//   规范表读它时按键排了序、丢了这个先后，一局只按键序跑到 2%（12-16 长局：82 条首遇慢建全在规范表里、都在预热跑到的位置之后；
+//   拿那几局首遇慢建的 100 对去核出包种子来源，98 对本来就在里面）。这里把种子表的行序映射成规范表序号，栈空时按它建。
+//   不另加表：先后只取种子表已有的游戏侧阶段键与行序，不存翻译器产物；重复对只取第一次
+static void canon_order_build(struct nvk_gfx_warm_plan *p) {
+    uint8_t *seen = calloc(p->count ? p->count : 1, 1);
+    if (!seen || !(p->order = malloc((p->count ? p->count : 1) * sizeof *p->order))) { free(seen); return; }
+    for (size_t r = 0; r < p->nseen; ++r) {
+        const size_t i = canon_key_find(p->seen_keys[r][0], p->seen_keys[r][1], p->count);
+        if (i < p->count && !seen[i]) { seen[i] = 1; p->order[p->norder++] = (uint32_t)i; }
+    }
+    free(seen);
+    free(p->seen_keys);   // 映射完就不再要原键
+    p->seen_keys = NULL;
+    p->seen_cap = 0;
+    char b[160];
+    snprintf(b, sizeof b, "规范预热按种子表首用序：%zu 行，排上 %zu 份", p->nseen, p->norder);
+    nvn_plat_log(NVN_PLAT_LOG_INFO, "warm", b);
 }
 int nvk_gfx_warm_begin(struct nvk_gfx_warm_plan **out, int (*stopping)(void *), void *user) {
     *out = NULL;
@@ -478,6 +521,7 @@ int nvk_gfx_warm_begin(struct nvk_gfx_warm_plan **out, int (*stopping)(void *), 
     for (size_t i = 0; i < p->count; ++i) p->pairs_only += !p->pairs[i].first;
     qsort(p->pairs, p->count, sizeof *p->pairs, canon_pair_compare);
     p->keys_owner = canon_install_keys(p);
+    if (p->keys_owner) canon_order_build(p);
     *out = p;
     shader_leave();
     return (int)p->count;
@@ -598,11 +642,11 @@ void nvk_gfx_warm_build(struct nvk_gfx_warm_plan *p, size_t index) {
     if (p->keys_owner) atomic_store_explicit(&g_canon_state[index], 2, memory_order_relaxed);
     const size_t built = atomic_fetch_add_explicit(&g_canon_next, 1, memory_order_relaxed) + 1;
     if (hinted) {
-        const size_t h = ++p->hinted;
+        const size_t h = hinted == 1 ? ++p->hinted : ++p->ordered;
         if (!(h & (h - 1)) || !(h % 64))
         {
-            char b[128];
-            snprintf(b, sizeof b, "规范预热按程序创建提前建累计 %zu 份（共建 %zu 份，其余按键序）", h, built);
+            char b[160];
+            snprintf(b, sizeof b, "规范预热提前建：按程序创建 %zu 份、按种子表首用序 %zu 份（共建 %zu 份，其余按键序）", p->hinted, p->ordered, built);
             nvn_plat_log(NVN_PLAT_LOG_INFO, "warm", b);
         }
     }
