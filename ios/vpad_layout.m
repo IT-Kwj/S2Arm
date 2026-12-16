@@ -331,7 +331,56 @@ static int read_enabled(NSURL *file, BOOL *enabled) {
     *enabled = [value[@"enabled"] boolValue]; return 1;
 }
 
+NSString *const S2AVPadLayoutGlobalFolder = @"global";
+// 全部游戏共用的默认布局（#3252）：多款容器壳里，没单独改过的游戏跟着 App 级 VPadLayouts/global 走，单独改过的用自己的目录。
+//   一款是「跟随」还是「自己一份」记在本款布局目录的标记里（.own / .follow）；两个都没有时按目录里有没有玩家留下的状态判一次并记 .own
+//   （升级上来的玩家：改过的游戏照旧用自己的，没碰过的跟随——全局默认是空的时候就是内置默认布局，行为不变）。
+//   跟随中的存储读 global；第一次写盘（prepareDirectory）先把 global 整份复制进本款、记 .own，再写——改的只是这一款。
+//   分屏存储与共用存储共享同一个跟随对象，谁先写都一起换到本款目录。
+@interface S2AVPadLayoutFollow : NSObject
+@property(nonatomic, copy) NSURL *gameRoot, *globalRoot;
+@property(nonatomic) BOOL following;
+@end
+@implementation S2AVPadLayoutFollow
+@end
+// 布局目录里不算「状态」的项：跟随标记、旧版接入标记、备份目录、导入时的临时文件
+static BOOL layout_entry_is_marker(NSString *name) {
+    return [@[@".own", @".follow", @".legacy_adopted", @".own_backup"] containsObject:name] || [name hasPrefix:@".import-"];
+}
+// 玩家在这款留下过的状态（判「升级上来的玩家这款改没改过」）；旧版接入的布局文件不算（只复制、没选上）
+static BOOL layout_root_has_own_state(NSURL *root) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSString *sub in @[@"", @"split"])
+        for (NSString *name in @[@".selection.json", @".key_style.json", @".hold_lock.json", @".stick_mode.json", @".manual", @".last_keys.json", @"mine.json"]) {
+            NSURL *dir = sub.length ? [root URLByAppendingPathComponent:sub isDirectory:YES] : root;
+            if ([fm fileExistsAtPath:[dir URLByAppendingPathComponent:name].path]) return YES;
+        }
+    return NO;
+}
+// 把 from 里的状态项（文件与 split 子目录，标记除外）逐项复制到 to：同名先删再拷；to 里别的项不动
+static BOOL layout_root_copy(NSURL *from, NSURL *to, NSError **error) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm createDirectoryAtURL:to withIntermediateDirectories:YES attributes:nil error:error]) return NO;
+    NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:from.path error:nil] ?: @[];
+    for (NSString *name in names) {
+        if (layout_entry_is_marker(name)) continue;
+        NSURL *dst = [to URLByAppendingPathComponent:name];
+        [fm removeItemAtURL:dst error:nil];
+        if (![fm copyItemAtURL:[from URLByAppendingPathComponent:name] toURL:dst error:error]) return NO;
+    }
+    return YES;
+}
+static BOOL layout_mark(NSURL *root, NSString *on, NSString *off, NSError **error) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm createDirectoryAtURL:root withIntermediateDirectories:YES attributes:nil error:error]) return NO;
+    if (![[NSData data] writeToURL:[root URLByAppendingPathComponent:on] options:NSDataWritingAtomic error:error]) return NO;
+    [fm removeItemAtURL:[root URLByAppendingPathComponent:off] error:nil];
+    return YES;
+}
+
 @implementation S2AVPadLayoutStore {
+    S2AVPadLayoutFollow *_follow;   // nil = 不分跟随（单款壳、单测直接给目录）
+    BOOL _sub;                      // 跟随时：YES = 分屏存储（根下 split）
     S2AVPadLayoutStore *_commonStore;
     NSString *_splitKeys;
     NSString *_selectionProblem;
@@ -345,12 +394,38 @@ static int read_enabled(NSURL *file, BOOL *enabled) {
     NSString *_stickProblem;
     NSString *_visibilityProblem;
 }
+@synthesize directory = _directory;   // directory 有自写 getter（跟随时现算），要显式声明实例变量
 - (instancetype)initWithDirectory:(NSURL *)directory { return [self initWithDirectory:directory settingsDirectory:directory]; }
+- (NSURL *)directory {
+    if (!_follow) return _directory;
+    NSURL *root = _follow.following ? _follow.globalRoot : _follow.gameRoot;
+    return _sub ? [root URLByAppendingPathComponent:@"split" isDirectory:YES] : root;
+}
+// 本款跟随与否：标记优先；都没有时按有没有玩家状态判一次并记下（记不下也照判，下次再判结果相同）
++ (S2AVPadLayoutFollow *)followForGame:(NSURL *)game settings:(NSURL *)settings {
+    if (!game || !settings || [game.URLByStandardizingPath.path isEqualToString:settings.URLByStandardizingPath.path]) return nil;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    S2AVPadLayoutFollow *f = [S2AVPadLayoutFollow new];
+    f.gameRoot = game; f.globalRoot = [settings URLByAppendingPathComponent:S2AVPadLayoutGlobalFolder isDirectory:YES];
+    if ([fm fileExistsAtPath:[game URLByAppendingPathComponent:@".own"].path]) f.following = NO;
+    else if ([fm fileExistsAtPath:[game URLByAppendingPathComponent:@".follow"].path]) f.following = YES;
+    else if (layout_root_has_own_state(game)) { f.following = NO; layout_mark(game, @".own", @".follow", nil); }
+    else f.following = YES;
+    return f;
+}
+- (instancetype)initWithFollow:(S2AVPadLayoutFollow *)follow sub:(BOOL)sub directory:(NSURL *)directory settingsDirectory:(NSURL *)settingsDirectory {
+    _follow = follow; _sub = sub;
+    return [self initWithDirectory:directory settingsDirectory:settingsDirectory];
+}
+- (S2AVPadLayoutStore *)freshCommon {   // 现读共用选择（编辑器与游戏内各有 store）；跟随对象照传
+    return [[S2AVPadLayoutStore alloc] initWithFollow:_follow sub:NO directory:_commonStore->_directory settingsDirectory:_settingsDirectory];
+}
 - (BOOL)split { return _commonStore!=nil; }
 - (instancetype)initWithDirectory:(NSURL *)directory settingsDirectory:(NSURL *)settingsDirectory split:(BOOL)split {
-    self=[self initWithDirectory:split ? [directory URLByAppendingPathComponent:@"split" isDirectory:YES] : directory settingsDirectory:settingsDirectory];
+    S2AVPadLayoutFollow *follow = [S2AVPadLayoutStore followForGame:directory settings:settingsDirectory];
+    self=[self initWithFollow:follow sub:split directory:split ? [directory URLByAppendingPathComponent:@"split" isDirectory:YES] : directory settingsDirectory:settingsDirectory];
     if (self && split) {
-        _commonStore=[[S2AVPadLayoutStore alloc] initWithDirectory:directory settingsDirectory:settingsDirectory];
+        _commonStore=[[S2AVPadLayoutStore alloc] initWithFollow:follow sub:NO directory:directory settingsDirectory:settingsDirectory];
         _splitKeys=_selectedIdentifier;
         if ([_commonStore.selectedIdentifier isEqualToString:S2AVPadLayoutTouchIdentifier]) _selectedIdentifier=S2AVPadLayoutTouchIdentifier;
         _manualChosen=_commonStore.manualChosen; _holdLockEnabled=_commonStore.holdLockEnabled; _holdLockProblem=_commonStore->_holdLockProblem;
@@ -358,13 +433,13 @@ static int read_enabled(NSURL *file, BOOL *enabled) {
     return self;
 }
 - (instancetype)initWithDirectory:(NSURL *)directory settingsDirectory:(NSURL *)settingsDirectory {
-    if (!(self = [super init])) return nil;
-    _directory = [directory copy]; _settingsDirectory = [settingsDirectory copy]; _selectedIdentifier = S2AVPadLayoutDefaultIdentifier; _diagnostics = @[];
+    if (!(self = [super init])) return nil;   // _follow / _sub 由 initWithFollow 先设好（alloc 后实例变量已在，super init 不清）
+    _directory = [directory copy]; /*跟随时 getter 按跟随对象算*/ _settingsDirectory = [settingsDirectory copy]; _selectedIdentifier = S2AVPadLayoutDefaultIdentifier; _diagnostics = @[];
     _hapticFeedbackEnabled = YES;
     if (read_enabled([_settingsDirectory URLByAppendingPathComponent:@".haptics.json"], &_hapticFeedbackEnabled) < 0)
         _hapticProblem = [NSString stringWithFormat:S2AL(@"vpad.layout.error"), @"F01.haptics", S2AL(@"vpad.layout.problem.haptics")];
     _holdLockEnabled = YES;
-    if (read_enabled([_directory URLByAppendingPathComponent:@".hold_lock.json"], &_holdLockEnabled) < 0)
+    if (read_enabled([self.directory URLByAppendingPathComponent:@".hold_lock.json"], &_holdLockEnabled) < 0)
         _holdLockProblem = [NSString stringWithFormat:S2AL(@"vpad.layout.error"), @"F01.holdLock", S2AL(@"vpad.layout.problem.holdLock")];
     [self loadKeyStyles]; [self loadStickMode];
     _idleKeyOpacity = 0.25;
@@ -379,7 +454,7 @@ static int read_enabled(NSURL *file, BOOL *enabled) {
             _idleKeyOpacity = [value[@"idleKeyOpacity"] doubleValue];
         else _visibilityProblem = [NSString stringWithFormat:S2AL(@"vpad.layout.error"), @"F01.visibility", S2AL(@"vpad.layout.problem.visibility")];
     }
-    NSURL *url = [_directory URLByAppendingPathComponent:@".selection.json"];
+    NSURL *url = [self.directory URLByAppendingPathComponent:@".selection.json"];
     if ([NSFileManager.defaultManager fileExistsAtPath:url.path]) {
         NSError *error;
         NSDictionary *attributes = [NSFileManager.defaultManager attributesOfItemAtPath:url.path error:&error];
@@ -405,11 +480,11 @@ static int read_enabled(NSURL *file, BOOL *enabled) {
             _stickDeadzone = [value[@"deadzone"] doubleValue]; _stickSaturation = [value[@"saturation"] doubleValue]; _stickExponent = [value[@"exponent"] doubleValue];
         } else _stickProblem = [NSString stringWithFormat:S2AL(@"vpad.layout.error"), @"F01.stick", S2AL(@"vpad.layout.problem.stick")];
     }
-    _manualChosen = [NSFileManager.defaultManager fileExistsAtPath:[_directory URLByAppendingPathComponent:@".manual"].path];
+    _manualChosen = [NSFileManager.defaultManager fileExistsAtPath:[self.directory URLByAppendingPathComponent:@".manual"].path];
     return self;
 }
 - (NSURL *)urlForIdentifier:(NSString *)identifier {
-    return [_directory URLByAppendingPathComponent:[identifier stringByAppendingString:@".json"]];
+    return [self.directory URLByAppendingPathComponent:[identifier stringByAppendingString:@".json"]];
 }
 - (S2AVPadLayout *)readIdentifier:(NSString *)identifier error:(NSError **)error {
     NSURL *url = [self urlForIdentifier:identifier];
@@ -434,7 +509,7 @@ static int read_enabled(NSURL *file, BOOL *enabled) {
     if (_stickModeProblem) [problems addObject:_stickModeProblem];
     if (_stickProblem) [problems addObject:_stickProblem];
     if (_visibilityProblem) [problems addObject:_visibilityProblem];
-    NSError *error; NSArray *urls = [NSFileManager.defaultManager contentsOfDirectoryAtURL:_directory includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:&error];
+    NSError *error; NSArray *urls = [NSFileManager.defaultManager contentsOfDirectoryAtURL:self.directory includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:&error];
     if (!urls && error.code != NSFileReadNoSuchFileError) [problems addObject:error.localizedDescription];
     for (NSURL *url in [urls sortedArrayUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) { return [a.lastPathComponent compare:b.lastPathComponent]; }]) {
         if (![url.pathExtension.lowercaseString isEqualToString:@"json"]) continue;
@@ -454,7 +529,11 @@ static int read_enabled(NSURL *file, BOOL *enabled) {
     return [self readIdentifier:_selectedIdentifier error:error];
 }
 - (BOOL)prepareDirectory:(NSError **)error {
-    return [NSFileManager.defaultManager createDirectoryAtURL:_directory withIntermediateDirectories:YES attributes:nil error:error];
+    if (_follow.following) {   // 跟随中第一次写：global 整份复制进本款、记 .own，之后读写都在本款（分屏 / 共用两份存储共享跟随对象，一起换）
+        if (!layout_root_copy(_follow.globalRoot, _follow.gameRoot, error) || !layout_mark(_follow.gameRoot, @".own", @".follow", error)) return NO;
+        _follow.following = NO;
+    }
+    return [NSFileManager.defaultManager createDirectoryAtURL:self.directory withIntermediateDirectories:YES attributes:nil error:error];
 }
 - (BOOL)prepareSettingsDirectory:(NSError **)error {
     return [NSFileManager.defaultManager createDirectoryAtURL:_settingsDirectory withIntermediateDirectories:YES attributes:nil error:error];
@@ -478,10 +557,10 @@ static int read_enabled(NSURL *file, BOOL *enabled) {
     }
     if (![self prepareDirectory:error]) return NO;
     NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"schemaVersion": @1, @"enabled": (enabled ? @YES : @NO)} options:0 error:error];
-    if (!data || ![data writeToURL:[_directory URLByAppendingPathComponent:@".hold_lock.json"] options:NSDataWritingAtomic error:error]) return NO;
+    if (!data || ![data writeToURL:[self.directory URLByAppendingPathComponent:@".hold_lock.json"] options:NSDataWritingAtomic error:error]) return NO;
     _holdLockEnabled = enabled; _holdLockProblem = nil; return YES;
 }
-- (NSURL *)stickModeFile { return [_directory URLByAppendingPathComponent:@".stick_mode.json"]; }
+- (NSURL *)stickModeFile { return [self.directory URLByAppendingPathComponent:@".stick_mode.json"]; }
 - (void)loadStickMode {
     _stickFixed = NO; _stickSensitivity = 1; _stickCenters[0] = CGPointMake(0.12, 0.66); _stickCenters[1] = CGPointMake(0.63, 0.66);
     NSData *data = [NSData dataWithContentsOfURL:self.stickModeFile];
@@ -521,7 +600,7 @@ static S2AVPadKeyStyle key_style_snapped(S2AVPadKeyStyle s) {
 static BOOL key_style_valid(S2AVPadKeyStyle s) {
     return isfinite(s.scale) && isfinite(s.opacity) && s.scale >= S2A_VPAD_SCALE_MIN && s.scale <= S2A_VPAD_SCALE_MAX && s.opacity >= 0.2 && s.opacity <= 1;
 }
-- (NSURL *)keyStyleFile { return [_directory URLByAppendingPathComponent:@".key_style.json"]; }
+- (NSURL *)keyStyleFile { return [self.directory URLByAppendingPathComponent:@".key_style.json"]; }
 - (void)loadKeyStyles {
     _keyStyles = [NSMutableDictionary dictionary]; _keyTheme = 0; _globalScale = _globalOpacity = 1;
     NSData *data = [NSData dataWithContentsOfURL:self.keyStyleFile];
@@ -533,8 +612,15 @@ static BOOL key_style_valid(S2AVPadKeyStyle s) {
     _keyTheme = [doc[@"theme"] integerValue]; _globalScale = [doc[@"globalScale"] doubleValue]; _globalOpacity = [doc[@"globalOpacity"] doubleValue];
 }
 - (BOOL)saveKeyStyles:(NSError **)error {
+    NSDictionary *doc = @{@"schemaVersion": @1, @"theme": @(_keyTheme), @"keys": _keyStyles, @"globalScale": @(_globalScale), @"globalOpacity": @(_globalOpacity)};
+    if (_follow.following) {   // 跟随中与 global 现有的一样（没有文件 = 缺省外观）就不写：编辑取消整体还原会走这里，不该把这款变成「单独改过」
+        NSData *cur = [NSData dataWithContentsOfURL:self.keyStyleFile];
+        id was = cur ? [NSJSONSerialization JSONObjectWithData:cur options:0 error:nil] : nil;
+        BOOL plain = _keyTheme == 0 && _keyStyles.count == 0 && fabs(_globalScale - 1) < 1e-9 && fabs(_globalOpacity - 1) < 1e-9;
+        if (cur ? [was isEqual:doc] : plain) { _keyStyleProblem = nil; return YES; }
+    }
     if (![self prepareDirectory:error]) return NO;
-    NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"schemaVersion": @1, @"theme": @(_keyTheme), @"keys": _keyStyles, @"globalScale": @(_globalScale), @"globalOpacity": @(_globalOpacity)} options:0 error:error];
+    NSData *data = [NSJSONSerialization dataWithJSONObject:doc options:0 error:error];
     if (!data || ![data writeToURL:self.keyStyleFile options:NSDataWritingAtomic error:error]) return NO;
     _keyStyleProblem = nil; return YES;
 }
@@ -593,7 +679,7 @@ static BOOL key_style_valid(S2AVPadKeyStyle s) {
     if (!data || ![S2AVPadLayout readData:data error:error] || ![self prepareDirectory:error]) return NO;
     NSURL *url = [self urlForIdentifier:layout.identifier];
     if ([NSFileManager.defaultManager fileExistsAtPath:url.path]) return [self replaceLayout:layout error:error];   // 同 id 已有：导入即更新这一份（原先拒收、要玩家去改 JSON 里的 id）
-    NSURL *temporary = [_directory URLByAppendingPathComponent:[@".import-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+    NSURL *temporary = [self.directory URLByAppendingPathComponent:[@".import-" stringByAppendingString:NSUUID.UUID.UUIDString]];
     if (![data writeToURL:temporary options:NSDataWritingAtomic error:error]) return NO;
     // moveItem refuses an existing destination; the visible file is always complete.
     BOOL ok = [NSFileManager.defaultManager moveItemAtURL:temporary toURL:url error:error];
@@ -601,15 +687,15 @@ static BOOL key_style_valid(S2AVPadKeyStyle s) {
     return ok;
 }
 - (BOOL)selectIdentifier:(NSString *)identifier error:(NSError **)error {
-    if (_commonStore) _commonStore=[[S2AVPadLayoutStore alloc] initWithDirectory:_commonStore.directory settingsDirectory:_settingsDirectory];
+    if (_commonStore) _commonStore=[self freshCommon];
     if (_commonStore && [identifier isEqualToString:S2AVPadLayoutTouchIdentifier]) return [self setTouchOnly:YES error:error]>=0;
     if (!identifier_ok(identifier)) return fail(error, @"F01.identity", S2AL(@"vpad.layout.err.id"));
     if (![S2AVPadLayout isBuiltinIdentifier:identifier] && ![self readIdentifier:identifier error:error]) return NO;
     if (![self prepareDirectory:error]) return NO;
-    NSURL *selection=[_directory URLByAppendingPathComponent:@".selection.json"];
+    NSURL *selection=[self.directory URLByAppendingPathComponent:@".selection.json"];
     NSData *before=_commonStore ? [NSData dataWithContentsOfURL:selection] : nil;
     NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"schemaVersion": @1, @"id": identifier} options:0 error:error];
-    if (![data writeToURL:[_directory URLByAppendingPathComponent:@".selection.json"] options:NSDataWritingAtomic error:error]) return NO;
+    if (![data writeToURL:[self.directory URLByAppendingPathComponent:@".selection.json"] options:NSDataWritingAtomic error:error]) return NO;
     if (_commonStore && [_commonStore setTouchOnly:NO error:error]<0) {
         if (before) [before writeToURL:selection options:NSDataWritingAtomic error:nil]; else [NSFileManager.defaultManager removeItemAtURL:selection error:nil];
         return NO;
@@ -643,14 +729,44 @@ static BOOL key_style_valid(S2AVPadKeyStyle s) {
         [[NSData data] writeToURL:marker options:NSDataWritingAtomic error:nil];   // 没有旧布局的不写标记：以后从旧版备份恢复了 App 级目录仍能接进来
     return copied;
 }
+- (BOOL)canFollowGlobal { return _follow != nil; }
+- (BOOL)followsGlobal { return _follow.following; }
+- (BOOL)followGlobal:(NSError **)error {
+    if (!_follow) return fail(error, @"F01.global", S2AL(@"vpad.layout.err.global"));
+    if (_follow.following) return YES;
+    NSFileManager *fm = NSFileManager.defaultManager; NSURL *game = _follow.gameRoot, *backup = [game URLByAppendingPathComponent:@".own_backup" isDirectory:YES];
+    [fm removeItemAtURL:backup error:nil];   // 只留最近一份
+    if (![fm createDirectoryAtURL:backup withIntermediateDirectories:YES attributes:nil error:error]) return NO;
+    for (NSString *name in [fm contentsOfDirectoryAtPath:game.path error:nil] ?: @[]) {
+        if (layout_entry_is_marker(name)) continue;
+        if (![fm moveItemAtURL:[game URLByAppendingPathComponent:name] toURL:[backup URLByAppendingPathComponent:name] error:error]) return NO;
+    }
+    if (!layout_mark(game, @".follow", @".own", error)) return NO;
+    _follow.following = YES; return YES;
+}
+- (BOOL)makeGlobalDefault:(NSError **)error {
+    if (!_follow) return fail(error, @"F01.global", S2AL(@"vpad.layout.err.global"));
+    if (_follow.following) return YES;   // 跟随中：本来就是默认那份
+    NSFileManager *fm = NSFileManager.defaultManager; NSURL *global = _follow.globalRoot, *parent = global.URLByDeletingLastPathComponent;
+    NSURL *fresh = [parent URLByAppendingPathComponent:@".global_new" isDirectory:YES], *prev = [parent URLByAppendingPathComponent:@".global_prev" isDirectory:YES];
+    [fm removeItemAtURL:fresh error:nil];
+    if (!layout_root_copy(_follow.gameRoot, fresh, error)) { [fm removeItemAtURL:fresh error:nil]; return NO; }
+    // 「玩家在这款手动选过方案」只属于这一款：不进默认。进了的话跟随默认的游戏都算手动选过，游戏声明触屏时的自动切（S2AVPadTouchAuto）就全停了。
+    //   游戏自己的行为（自动切触屏）优先于全部游戏的默认（与安卓「本款内置预设优先」同一口径，#3252）
+    [fm removeItemAtURL:[fresh URLByAppendingPathComponent:@".manual"] error:nil];
+    [fm removeItemAtURL:prev error:nil];   // 上一份默认留一份备份（只留最近一份）
+    if ([fm fileExistsAtPath:global.path] && ![fm moveItemAtURL:global toURL:prev error:error]) { [fm removeItemAtURL:fresh error:nil]; return NO; }
+    if (![fm moveItemAtURL:fresh toURL:global error:error]) { [fm moveItemAtURL:prev toURL:global error:nil]; return NO; }
+    return [self followGlobal:error];   // 这款与默认一样了，改成跟随：以后改默认这款一起变
+}
 - (BOOL)markManual:(NSError **)error {
     if (_commonStore) { BOOL ok=[_commonStore markManual:error]; if (ok) _manualChosen=YES; return ok; }
     if (_manualChosen) return YES;
     if (![self prepareDirectory:error]) return NO;
-    if (![[NSData data] writeToURL:[_directory URLByAppendingPathComponent:@".manual"] options:NSDataWritingAtomic error:error]) return NO;
+    if (![[NSData data] writeToURL:[self.directory URLByAppendingPathComponent:@".manual"] options:NSDataWritingAtomic error:error]) return NO;
     _manualChosen = YES; return YES;
 }
-- (NSURL *)lastKeysURL { return [_directory URLByAppendingPathComponent:@".last_keys.json"]; }
+- (NSURL *)lastKeysURL { return [self.directory URLByAppendingPathComponent:@".last_keys.json"]; }
 - (NSString *)lastKeysIdentifier {   // 记下的按键方案；读不到 / 坏了 / 已失效 → default
     NSData *data = [NSData dataWithContentsOfURL:[self lastKeysURL] options:0 error:nil];
     id value = data.length <= 4096 && data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
@@ -662,7 +778,7 @@ static BOOL key_style_valid(S2AVPadKeyStyle s) {
 - (int)setTouchOnly:(BOOL)on error:(NSError **)error {
     if (_commonStore) {
         // 编辑器和游戏内各有 store；切模式前现读共用选择，不能把另一份刚保存的布局覆盖成旧缓存。
-        _commonStore=[[S2AVPadLayoutStore alloc] initWithDirectory:_commonStore.directory settingsDirectory:_settingsDirectory];
+        _commonStore=[self freshCommon];
         int r=[_commonStore setTouchOnly:on error:error];
         if (r>=0) _selectedIdentifier=on ? S2AVPadLayoutTouchIdentifier : _splitKeys;
         return r;

@@ -40,7 +40,8 @@ char *s2a_shell_vpad_layout_json(const char *game_id, double safe_w, double safe
         NSString *sel = s.selectedIdentifier;
         NSString *kind = [sel isEqualToString:S2AVPadLayoutMineIdentifier] ? @"mine" : [sel isEqualToString:S2AVPadLayoutDefaultIdentifier] ? @"default"
                        : [sel isEqualToString:S2AVPadLayoutTouchIdentifier] ? @"touch" : @"other";
-        NSDictionary *doc = @{@"selected": kind, @"hasMine": @(hasMine), @"holdLock": @(s.holdLockEnabled), @"buttons": b.buttons};
+        NSDictionary *doc = @{@"selected": kind, @"hasMine": @(hasMine), @"holdLock": @(s.holdLockEnabled), @"buttons": b.buttons,
+                              @"followsGlobal": @(s.followsGlobal)};   // #3252：本款跟着全部游戏的默认（库页可据此标注）
         NSData *d = [NSJSONSerialization dataWithJSONObject:doc options:0 error:nil]; if (!d) return NULL;
         char *out = malloc(d.length + 1); if (!out) return NULL;
         memcpy(out, d.bytes, d.length); out[d.length] = 0; return out;
