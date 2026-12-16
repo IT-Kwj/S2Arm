@@ -130,6 +130,9 @@ s2a_gate_step bash "$android_dir/tools/nvn_vk_frame_log_test.sh"
 s2a_gate_step bash "$android_dir/tests/nvk_shown_timing_test.sh"
 # WSI preTransform (4 corners x 4 orientations, scissor, selection, and shader parity).
 s2a_gate_step bash "$android_dir/tests/nvk_wsi_prerot_test.sh"
+# 上屏放大选择（android/tools/nvk_wsi_easu_select_test.sh：生产选择 / 合成函数原样抽出来编、Vulkan 命令用替身）：
+#   画质提升 → 模式（Bilinear / Nearest / Fsr / XEngine / 旧 S2A_HIGH_QUALITY）、FSR / XEngine 的回落与预旋转改走 EASU，带 8 个变异体负对照
+s2a_gate_step sh "$android_dir/tools/nvk_wsi_easu_select_test.sh"
 # 设备 / 实例扩展查询：枚举失败（能力未知、报红）与确实不支持分开；VK_INCOMPLETE 重取。
 s2a_gate_step bash "$android_dir/tests/vk_dev_ext_test.sh"
 # 支持范围下限：GPU 只支持 Vulkan 1.0（物理设备 apiVersion < 1.1）具名拒绝，原因短语与外壳 PlayerError 一致；3 个负对照。

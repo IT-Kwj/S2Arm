@@ -683,6 +683,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL __wrap_vkGetDeviceProcAddr(VkDevice dev
 #endif
 static nvn_gpu_open_desc g_desc;
 extern uint64_t s2a_vk_easu_hits(void);   // backend_vulkan_easu.inc
+extern uint64_t s2a_vk_rcas_hits(void);   // 同上：FSR 第二趟（RCAS）
 
 // 保守故障注入：不等 fence 就返回 TIMEOUT，记录完成证明前的视图销毁；其余调用走真实 Vulkan。
 static int g_bc_inject_wait, g_bc_unproven, g_bc_early_destroy;
@@ -11917,9 +11918,10 @@ static int present_upscale_only(void) {
     nvn_gpu_tex_upload(c, tex, 0, 0, NULL, px, 192 * 4, sizeof px);
     CHECK(OK(nvn_gpu_cmd_commit(c, 1, on_done, NULL, &e)), "PRESENT_UPSCALE commit：%s", e.why);
     CHECK(OK(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &e)), "PRESENT_UPSCALE wait：%s", e.why);
-    for (int on = 0; on <= 1; on++) {
+    // on：0 缩放拷贝 / 1 只 EASU / 2 FSR（EASU 进中间图 + RCAS 写交换链）。FSR 也记一次 EASU，另记一次 RCAS
+    for (int on = 0; on <= 2; on++) {
         g_upscale_flag = on;
-        uint64_t hits0 = s2a_vk_easu_hits();
+        uint64_t hits0 = s2a_vk_easu_hits(), rcas0 = s2a_vk_rcas_hits();
         nvn_gpu_drawable dr; memset(&dr, 0, sizeof dr);
         nvn_gpu_rc r = nvn_gpu_drawable_acquire(sf, 1000000000ull, NULL, &dr, &e);
         CHECK(OK(r), "PRESENT_UPSCALE 关=%d acquire：%d %s", on, r.code, e.why);
@@ -11928,9 +11930,11 @@ static int present_upscale_only(void) {
         pd.src = view; pd.filter = 1;   // 192x108 -> 320x180：非整数倍
         r = nvn_gpu_present(sf, &dr, &pd, 100 + (uint64_t)on, on_shown, NULL, &e);
         CHECK(OK(r), "PRESENT_UPSCALE 关=%d present：%d %s", on, r.code, e.why);
-        uint64_t delta = s2a_vk_easu_hits() - hits0;
-        CHECK(delta == (uint64_t)on, "PRESENT_UPSCALE 关=%d：EASU 次数应为 %d，得 %llu（格式不匹配会回落 blit）", on, on, (unsigned long long)delta);
-        printf("PRESENT_UPSCALE 关=%d：present 成功、EASU 次数 %llu\n", on, (unsigned long long)delta);
+        uint64_t delta = s2a_vk_easu_hits() - hits0, rdelta = s2a_vk_rcas_hits() - rcas0;
+        const uint64_t want = on ? 1 : 0, rwant = on == 2 ? 1 : 0;
+        CHECK(delta == want, "PRESENT_UPSCALE 模式=%d：EASU 次数应为 %llu，得 %llu（格式不匹配会回落 blit）", on, (unsigned long long)want, (unsigned long long)delta);
+        CHECK(rdelta == rwant, "PRESENT_UPSCALE 模式=%d：RCAS 次数应为 %llu，得 %llu（FSR 录不了会回落缩放拷贝）", on, (unsigned long long)rwant, (unsigned long long)rdelta);
+        printf("PRESENT_UPSCALE 模式=%d：present 成功、EASU 次数 %llu、RCAS 次数 %llu\n", on, (unsigned long long)delta, (unsigned long long)rdelta);
     }
     // 跨字节序：源 BGRA8、目标是交换链（RGBA8）。EASU 应照样走，写出时换回目标字节序。
     {

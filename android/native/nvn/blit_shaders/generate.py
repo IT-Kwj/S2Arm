@@ -49,14 +49,16 @@ with tempfile.TemporaryDirectory(prefix='s2a-depth-shaders-') as directory:
 # depth/stencil helper header above stays byte-identical.
 easl = ['// SPDX-License-Identifier: Apache-2.0',
         '// Copyright 2026 S2Arm contributors',
-        '// Generated from blit_shaders/fullscreen.vert, blit_shaders/easu.frag and blit_shaders/easu_fast.frag by blit_shaders/generate.py.',
-        '// easu.frag is an MIT-licensed port of AMD FidelityFX FSR1 EASU; see nvn_vk_easu_license.txt.',
+        '// Generated from blit_shaders/fullscreen.vert, easu.frag, easu_mp.frag, easu_fast.frag and rcas.frag by blit_shaders/generate.py.',
+        '// easu.frag / easu_mp.frag / rcas.frag are MIT-licensed ports of AMD FidelityFX FSR1 EASU / RCAS; see nvn_vk_easu_license.txt.',
         '// Regenerate: python3 android/native/nvn/blit_shaders/generate.py --glslc "$GLSLC"',
         '#pragma once']
 with tempfile.TemporaryDirectory(prefix='s2a-easu-shaders-') as directory:
     emit(directory, 'fullscreen.vert', 'vs', easl, 'k_easu_')
     emit(directory, 'easu.frag', 'fs', easl, 'k_easu_')
     emit(directory, 'easu_fast.frag', 'fs', easl, 'k_easu_fast_')   # FP16 5-tap Catmull-Rom + CAS (nvk_easu_mode=1)
+    emit(directory, 'easu_mp.frag', 'fs', easl, 'k_easu_mp_')
+    emit(directory, 'rcas.frag', 'fs', easl, 'k_rcas_')
 (here.parent/'nvn_vk_easu_spv.h').write_text('\n'.join(easl)+'\n')
 
 # DrawTexture built-in quad (#1452). Own header so the headers above stay byte-identical.
