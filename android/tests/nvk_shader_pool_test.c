@@ -234,6 +234,11 @@ int rp_pool_find(uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *siz
     return addr >= lo && addr + len <= hi;
 }
 static int fake_ubo_missing;   // 1：请求里没有 (fs, 92, c3) 的事实就照真编译器报 MISSING_FACT
+// 双槽分离句柄（类型 1，D-H78E）：贴图半在 c3 第 92 字、采样器半在 c4 第 93 字，编译器报的坐标是打包的
+//   handle = 类型<<28 | 采样器字<<14 | 贴图字、cbufSlot = 贴图槽 | (采样器槽 + 1)<<16（ubo_coord_unpack 的口径）
+#define SEP_HANDLE ((1u << 28) | (93u << 14) | 92u)
+#define SEP_CBUF (3 | ((4 + 1) << 16))
+static int fake_ubo_sep_missing;   // 1：请求里没有这份打包坐标的事实就报 MISSING_FACT
 static char fake_len_missing[16];   // "阶段:槽"（如 "cs:6"）：请求里没有这个槽的句柄数组长度就报 QueryTextureArrayLengthFromBuffer 缺事实（同编译器原文）
 static int fake_cs_ubo_missing;   // 1：计算请求里没有 (cs, 40, c6) 的事实就照真机那条报 MISSING_FACT（#1594 片 9）
 static int fake_cs_ubo_many;      // N > 0：计算请求要 (cs, 40 .. 40+N−1, c6) 全部 N 个事实，缺哪个先报哪个（真机编译器一次只报第一个缺的）
@@ -276,6 +281,15 @@ static int32_t fake_compile(uint64_t session, uint64_t gen, s2a_direct_bytes req
                 s2a_direct_bytes payload = {(const uint8_t *)err, (uint64_t)n};
                 (void)emit(sink, payload); return -1;
             }
+        }
+    }
+    if (fake_ubo_sep_missing) {
+        char pat[96]; snprintf(pat, sizeof pat, "\"stage\":\"fs\",\"handle\":%u,\"cbufSlot\":%d,", SEP_HANDLE, SEP_CBUF);
+        if (!strstr(captured, pat)) {
+            static char err[200];
+            int n = snprintf(err, sizeof err, "{\"schema\":\"s2a-direct-error-v1\",\"code\":\"MISSING_FACT\",\"message\":\"QuerySamplerType has no source (stage=fs,handle=%u,cbufSlot=%d)\"}", SEP_HANDLE, SEP_CBUF);
+            s2a_direct_bytes payload = {(const uint8_t *)err, (uint64_t)n};
+            (void)emit(sink, payload); return -1;
         }
     }
     if (fake_ubo_missing && !strstr(captured, "\"stage\":\"fs\",\"handle\":92,\"cbufSlot\":3,")) {
@@ -2347,6 +2361,44 @@ static void graphics_ubo_len_learn_test(void) {
     memset(rp_S.ubo[0], 0, sizeof rp_S.ubo[0]); memset(rp_S.ubo[1], 0, sizeof rp_S.ubo[1]);
     rp_shader_reset();
 }
+// 学到的句柄坐标跨局落盘（<direct-cache>/ubo-handles-v2.bin）要原样带回双槽分离的打包坐标：handle 用到第 28 位、cbufSlot 用到第 16 位，
+//   旧格式（16 位字号 + 8 位槽号）存不下。第一局：报缺 → 学 → 当场重编（2 次编译）并落盘；换局清表后：
+//   第一份请求就带这份坐标（1 次编译）。期望值来自打包规则本身，不跑被测实现就算得出。
+static void graphics_ubo_sep_cache_test(void) {
+    char dir[] = "/tmp/s2a-ubo-cache-XXXXXX";
+    if (!mkdtemp(dir)) { CHECK(0, "ubo cache: temp dir"); return; }
+    setenv("S2A_DIRECT_CACHE_DIR", dir, 1);
+    rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset();
+    uint8_t keys[2][8]; for (unsigned st = 0; st < 2; st++) gs_source(st, 0, keys[st]);
+    memset(&gs_program, 0, sizeof gs_program); gs_program.magic = MAGIC('P','R','O','G');
+    gs_program.serial = 951; gs_program.nstage = 2;
+    memset(gs_stages, 0xff, sizeof gs_stages); memset(gs_keys, 0, sizeof gs_keys);
+    for (unsigned st = 0; st < 2; st++) { gs_stages[st] = (uint8_t)st; memcpy(gs_keys[st], keys[st], 8); }
+    gs_keys_ok = 3; p_bind_program_id bind = {&gs_program, gs_program.serial, 0x1f, 0};
+    CHECK(rp_state_op(OP_BIND_PROGRAM, &bind, sizeof bind + 8), "ubo cache: fixture binds");
+    bind_pools(100); separate_fixture = 1; fake_reg_changes = 0;
+    fake_gs_success = 1; fake_gs_result_mode = 1; fake_ubo_sep_missing = 1;
+    static uint32_t samp_mem[128];
+    memset(ubo_mem, 0, sizeof ubo_mem); memset(samp_mem, 0, sizeof samp_mem);
+    ubo_mem[92] = 78;   // 贴图半：池起点 0，低 20 位就是贴图号；采样器半在 c4 第 93 字（0 号采样器）
+    rp_S.ubo[1][0].addr = (uint64_t)(uintptr_t)ubo_mem; rp_S.ubo[1][0].size = sizeof ubo_mem;
+    rp_S.ubo[1][1].addr = (uint64_t)(uintptr_t)samp_mem; rp_S.ubo[1][1].size = sizeof samp_mem;
+    struct rp_shader_req q = {0}; q.prim = 4; const struct rp_prog *p = NULL;
+    char pat[96]; snprintf(pat, sizeof pat, "\"stage\":\"fs\",\"handle\":%u,\"cbufSlot\":%d,", SEP_HANDLE, SEP_CBUF);
+    compiler_calls = 0;
+    CHECK(!rp_shader_resolve(&q, &p) && p && compiler_calls == 2 && strstr(captured, pat),
+          "ubo cache: session 1 learns the packed separate coordinate and recompiles at once (calls=%d)", compiler_calls);
+    char path[256]; snprintf(path, sizeof path, "%s/ubo-handles-v2.bin", dir);
+    struct stat sb = {0};
+    CHECK(!stat(path, &sb) && sb.st_size == 8 + 20, "ubo cache: one v2 record on disk (size=%lld, want 28)", (long long)sb.st_size);
+    rp_shader_reset(); compiler_calls = 0; captured[0] = 0;   // 换局：内存表清空、落盘的那份下一次种回来
+    CHECK(!rp_shader_resolve(&q, &p) && p && compiler_calls == 1 && strstr(captured, pat),
+          "ubo cache: session 2 carries the packed coordinate from disk in its first request (calls=%d)", compiler_calls);
+    unsetenv("S2A_DIRECT_CACHE_DIR"); unlink(path); rmdir(dir);
+    fake_ubo_sep_missing = 0; fake_gs_success = 0; fake_gs_result_mode = 0; separate_fixture = 0; fake_reg_changes = 1;
+    memset(&rp_S.ubo[1][0], 0, sizeof rp_S.ubo[1][0]); memset(&rp_S.ubo[1][1], 0, sizeof rp_S.ubo[1][1]);
+    rp_shader_reset(); rp_state_reset();
+}
 static void graphics_ubo_handle_fact_test(void) {
     rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset();
     uint8_t keys[2][8]; for (unsigned st = 0; st < 2; st++) gs_source(st, 0, keys[st]);
@@ -4314,6 +4366,7 @@ int main(int argc, char **argv) {
     graphics_alias_fact_test(1);
     graphics_alias_fact_bg_test(1);
     graphics_ubo_handle_fact_test();
+    graphics_ubo_sep_cache_test();
     graphics_ubo_len_learn_test();
     graphics_reject_context_test();
     query_sampler_test();
