@@ -1094,6 +1094,7 @@ class Profiles(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("note: built with this Mac's compilers (synthetic)", result.stderr)
         self.assertIn("跑局知识快照：来源 0 份", result.stdout, "玩家机缺省读了 ~/Documents")
+        self.assertIn(f"【黄】{TID} 种子来源 0 份，开局预热无料", result.stdout, "来源 0 份出了只有表头的种子表却不说（12-16 安卓包种子表一直空、没人看见）")
         self.assertEqual((Path(generated["profile"]) / "game.tsv").read_bytes(),
                          (output / "game.tsv").read_bytes())
         self.assertEqual((output / "keys.tsv").read_text(), "aaaaaaaaaaaaaaaa\n")

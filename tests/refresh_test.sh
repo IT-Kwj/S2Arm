@@ -38,6 +38,9 @@ echo "$s 止 \$(date +%s.%N)" >> $T/log
 [ "\${FAKE_FAIL:-}" = "$s" ] && { echo "🔴 $s 桩失败"; exit 1; }
 [ "\${FAKE_GAP:-}" = "$s" ] && { echo "【黄】acnh 直连缺口：桩缺口 3 支"; exit 3; }
 [ "\${FAKE_DFAIL:-}" = "$s" ] && { echo "【红】acnh 直连库失败：直连抽取失败（桩：Unity 无类型树）"; exit 3; }
+# FAKE_YEL=<阶段>:<末行>：那段照常退 0、末行换成给的黄行（🟡 / 【黄】开头），核安卓末行把链上各段的黄项都收进来
+[ "\${FAKE_YEL%%:*}" = "$s" ] && { echo "\${FAKE_YEL#*:}"; exit 0; }
+[ "\${FAKE_YEL2%%:*}" = "$s" ] && { echo "\${FAKE_YEL2#*:}"; exit 0; }
 echo "🟢 $s 桩"
 EOF
 done
@@ -113,16 +116,22 @@ PYEOF
 ATE false
 o=$(rm -f $T/android-prog; S2A_PACK_PLAT=android S2A_PROGRESS=$T/android-prog R); r=$?; ran=$(grep ' 起 ' $T/log | cut -d' ' -f1 | LC_ALL=C sort | tr '\n' ' '); pg=$(cut -f3,4 $T/android-prog 2> /dev/null | tr '\t\n' '/ ')
 ck "⑫ Android enabled=false：跑系统数据 / 追加内容 / 能力清单 / 索引，抽取与直连库 skipped、不跑，rc=${r}，阶段 ${ran}，进度 ${pg}" \
-  '[ $r = 0 ] && [ "$ran" = "aoc caps romfsidx sysdata " ] && [ "$pg" = "1/6 2/6 3/6 4/6 5/6 6/6 " ] && grep -q "^extract skipped（安卓运行时未读 LibPack，#1434 接上后恢复）$" <<< "$o" && grep -q "^direct skipped（安卓运行时未读 LibPack，#1434 接上后恢复）$" <<< "$o" && ! grep -q "^extract " $T/log && ! grep -q "^direct " $T/log'
+  '[ $r = 0 ] && [ "$ran" = "aoc caps romfsidx sysdata " ] && [ "$pg" = "1/7 2/7 3/7 4/7 5/7 6/7 7/7 " ] && grep -q "^extract skipped（安卓运行时未读 LibPack，#1434 接上后恢复）$" <<< "$o" && grep -q "^direct skipped（安卓运行时未读 LibPack，#1434 接上后恢复）$" <<< "$o" && ! grep -q "^extract " $T/log && ! grep -q "^direct " $T/log'
 ck "⑫ Android enabled=false：末行带 skipped 黄项（一键出包的 result warnings 从这行取，rc=${r}）" \
   'grep -q "^🟢 acnh Android 共享资源已刷新：.*；🟡 1 项：离线 Vulkan 直连库 skipped（安卓运行时未读 LibPack，#1434 接上后恢复）$" <<< "$o"'
 ck "⑫ Android enabled=false：⏱ 分阶段用时里 extract / direct 记 0 秒" '[[ "$(grep "^⏱" <<< "$o")" =~ extract\ 0\ .*direct\ 0 ]]'
 ATE true
 o=$(rm -f $T/android-prog; S2A_PACK_PLAT=android S2A_PROGRESS=$T/android-prog R); r=$?; ran=$(grep ' 起 ' $T/log | cut -d' ' -f1 | LC_ALL=C sort | tr '\n' ' '); pg=$(cut -f3,4 $T/android-prog 2> /dev/null | tr '\t\n' '/ ')
 # 安卓全开时实际跑的阶段（按名排序，手写自 target.json「refresh」bash 端清单）：⑪ 与 ⑪b 共用这一份，不各写一遍（12-04 两支各改一处、合在一起就红）
-ANDROID_FULL="aoc caps direct direct_profile extract romfsidx sysdata "
-ck "⑪ Android enabled=true：系统数据、追加内容、能力清单、索引、配置推导、抽取、直连库（清单 target.json refresh 六组），rc=${r}，阶段 ${ran}，进度 ${pg}" '[ $r = 0 ] && [ "$ran" = "$ANDROID_FULL" ] && [ "$pg" = "1/6 2/6 3/6 4/6 5/6 6/6 " ]'
+ANDROID_FULL="aoc caps direct direct_profile direct_seed extract romfsidx sysdata "
+ck "⑪ Android enabled=true：系统数据、追加内容、能力清单、索引、配置推导、抽取、直连库、管线种子表（清单 target.json refresh 七组），rc=${r}，阶段 ${ran}，进度 ${pg}" '[ $r = 0 ] && [ "$ran" = "$ANDROID_FULL" ] && [ "$pg" = "1/7 2/7 3/7 4/7 5/7 6/7 7/7 " ]'
 ck "⑪ Android 抽取在 RomFS 索引之后、直连库在抽取之后，各跑一次" 'python3 -c "import sys; e,i,d,x=map(float,sys.argv[1:]); sys.exit(0 if e >= i and d >= x else 1)" $(t extract 起) $(t romfsidx 止) $(t direct 起) $(t extract 止) && [ "$(grep -c "^extract 起" $T/log)" = 1 ] && [ "$(grep -c "^direct 起" $T/log)" = 1 ]'
+# 12-16：管线种子表 direct_seed 进安卓清单（同 iOS），在直连库之后跑一次；链上各段的黄项（直连缺口 🟡、种子来源 0 份【黄】）都进末行、按项计数，不互相顶掉
+ck "⑪ Android 管线种子表在直连库之后、只跑一次" '[ "$(grep -c "^direct_seed 起" $T/log)" = 1 ] && python3 -c "import sys; s,d=map(float,sys.argv[1:]); sys.exit(0 if s >= d else 1)" $(t direct_seed 起) $(t direct 止)'
+o=$(S2A_PACK_PLAT=android FAKE_YEL="direct_seed:【黄】桩款 种子来源 0 份，开局预热无料（桩）" R); r=$?; l=$(grep '^🟢 .* Android 共享资源已刷新：' <<< "$o" | tail -1)
+ck "⑪c 种子来源 0 份的【黄】进末行（rc=${r}；${l:0:120}）" '[ $r = 0 ] && [[ "$l" == *"；🟡 1 项：桩款 种子来源 0 份，开局预热无料（桩）" ]]'
+o=$(S2A_PACK_PLAT=android FAKE_YEL="direct:🟡 直连缺口（部分出库）：桩 2 支" FAKE_YEL2="direct_seed:【黄】桩款 种子来源 0 份，开局预热无料（桩）" R); r=$?; l=$(grep '^🟢 .* Android 共享资源已刷新：' <<< "$o" | tail -1)
+ck "⑪c 直连缺口与种子来源 0 份两项都进末行、计 2 项（rc=${r}；${l:0:160}）" '[ $r = 0 ] && [[ "$l" == *"；🟡 2 项：直连缺口（部分出库）：桩 2 支；桩款 种子来源 0 份，开局预热无料（桩）" ]]'
 for stage in sysdata aoc caps romfsidx; do
   o=$(S2A_PACK_PLAT=android FAKE_FAIL=$stage R); r=$?
   ck "⑪ Android ${stage} 失败即红" '[ $r = 1 ] && [[ "$o" == *"刷新停在 $stage 阶段"* ]]'

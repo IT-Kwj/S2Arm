@@ -74,9 +74,9 @@ if [ "${S2A_PACK_PLAT:-ios}" = android ]; then
   AP=$("${S2A_PY:-python3}" "$H/targets/android/package.py" --refresh-plan bash) && [ -n "$AP" ] || { echo "【红】$G 读不出安卓刷新阶段清单（pack/targets/android/target.json refresh）"; exit 1; }
   DSKP=$("${S2A_PY:-python3}" "$H/targets/android/package.py" --direct-enabled 2>/dev/null)   # 链开关只有一份：package.py direct_enabled
   export S2A_RESOURCE_KEY_ONCE_FILE="$L/resource-input.key"   # 同苹果路线：抽取与直连库共用这一轮算好的资源输入键
-  CT=${J:-${S2A_DIRECT_J:-$S2A_CPU_BAKE}}; DY=; KF=$(dirname "$(dirname "$L")")/.failed; COFF=
+  CT=${J:-${S2A_DIRECT_J:-$S2A_CPU_BAKE}}; DY=; DN=0; KF=$(dirname "$(dirname "$L")")/.failed; COFF=
   ayel() {   # ayel <段> <rc>：记黄项（原因取该段输出末行）、输出副本进 .failed/<款>_android_<段>.out
-    DY="安卓直连库没出（$1 rc=$2：$(tail -1 "$L/$1.out" | sed -E 's/^【(红|黄)】//' | cut -c1-200)；运行时现编）"
+    DN=$((DN + 1)); DY="${DY:+${DY}；}安卓直连库没出（$1 rc=$2：$(tail -1 "$L/$1.out" | sed -E 's/^【(红|黄)】//' | cut -c1-200)；运行时现编）"
     if mkdir -p "$KF" && cp "$L/$1.out" "$KF/${G}_android_$1.out"; then echo "🟡 $G ${DY}，接着出包（输出副本 $KF/${G}_android_$1.out）"
     else echo "🟡 $G ${DY}，接着出包（输出副本没留下：写不进 ${KF}）"; fi
   }
@@ -95,14 +95,15 @@ if [ "${S2A_PACK_PLAT:-ios}" = android ]; then
       if [ "$rc" != 0 ]; then
         [ "$f" = red ] && { sed '$d' "$L/$s.out"; echo "【红】$G 刷新停在 $s 阶段（rc=${rc}），现行 = $(basename "$(root_cur "$G")")"; exit 1; }
         ayel "$s" "$rc"; COFF=1
-      elif [ -n "$ch" ] && tail -1 "$L/$s.out" | grep -q '^🟡'; then DY=$(tail -1 "$L/$s.out" | sed 's/^🟡 *//' | cut -c1-200); fi
+      elif [ -n "$ch" ] && tail -1 "$L/$s.out" | grep -q '^🟡\|^【黄】'; then   # 链上各段的黄项都进末行（直连缺口、种子来源 0 份…），不互相顶掉
+        DN=$((DN + 1)); DY="${DY:+${DY}；}$(tail -1 "$L/$s.out" | sed -E 's/^(🟡|【黄】) *//' | cut -c1-200)"; fi
     done < <(awk -F'\t' -v g="$g" '$1 == g' <<< "$AP")
     GI=$((GI + 1)); prog_tick 刷新各阶段 "$GI" "$NG"
   done
-  [ "$DSKP" = skip ] && DY="离线 Vulkan 直连库 skipped（安卓运行时未读 LibPack，#1434 接上后恢复）"
+  [ "$DSKP" = skip ] && DN=1 && DY="离线 Vulkan 直连库 skipped（安卓运行时未读 LibPack，#1434 接上后恢复）"
   # 首局预热种子不在刷新里出：出包时 pack/targets/android/package.py warm_seed 现收（Mac 与 Windows 编排同一个产出点）
   tail_gc   # 出包收尾当场修剪（见上）：各段刚退出、钉已失效
-  echo "🟢 $G Android 共享资源已刷新：$(basename "$(root_cur "$G")")${DY:+；🟡 1 项：$DY}"
+  echo "🟢 $G Android 共享资源已刷新：$(basename "$(root_cur "$G")")${DY:+；🟡 ${DN} 项：$DY}"
   exit 0
 fi
 # 只有直连（11-07 拆通用模式：兼容模式 S2A_DUAL=0、普查精简档 --lite 两条只服务通用模式的路一起删）。快路（11-06 出包速度线，维护者：玩家都是冷出包）：直连链不等改写那一组，见下面

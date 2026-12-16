@@ -16,6 +16,8 @@
 #   ⑩ 只调换 S / R 行先后（种子表行序 = 首用序，是产物的一部分）→ 直连键不变、种子键变（如实：行序会改随包种子表）
 #   ⑪ Mac 局收局并进种子目录（tools/pso_seed_keep.sh）：首次建表、再并只补新行不改旧行序、没新行不动文件、本机没有表退 0；--all 一次性迁移文稿里每一款、不收 .bak 目录
 #   ⑫ 种子工具失败 → 种子段退 0、打【黄】、现行种子表留着、不记键；修好再跑重新生成（审计 #1592 P1-100）
+#   ⑬ 种子来源 0 份（12-16：安卓出包机道没接来源，出的包种子表只有表头却一声不吭）→ 种子段退 0、末行【黄】「种子来源 0 份，开局预热无料」，再跑走跳过也照打；
+#      有来源时（①–⑫）不打这行。反证：改前的 stage_direct_seed.sh 末行是 🟢，⑬ 两条红
 #   反证：fixture 里的 stage_direct.sh 去掉「KT="$KT know-$KNK"」一行（= 修前只按游戏输入与代码进键）→ 新 P 行直连键不变
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); bad=0
 ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
@@ -120,6 +122,12 @@ ck "⑫ 种子工具失败：种子段退 0（${RS}）、打【黄】写明缺�
 cp $T/pso_seed.real $T/repo/graphics/tools/direct/pso_seed.py
 OS=$(bash $T/repo/pack/stage_direct_seed.sh acnh 2>&1); RS=$?
 ck "⑫ 修好再跑：重新生成、种子表 +1 行（${M0} → $(rows)）、记种子键" '[ $RS = 0 ] && [ "$(rows)" = $((M0 + 1)) ] && [ -s "$(cur)/.stage_direct_seed" ]'
+# ⑬ 有来源（上面 ⑫ 修好再跑那次）不打；来源目录换成空的 → 末行【黄】；不变再跑（走跳过）照打
+ck "⑬ 有来源时不打「种子来源 0 份」" '[[ "$OS" != *"种子来源 0 份"* ]]'
+mkdir -p $T/norun; S2A_RUN_ROOT=$T/norun S
+ck "⑬ 来源 0 份：种子段退 0（${RS}）、末行【黄】（$(tail -1 <<< "$OS" | cut -c1-60)）" '[ $RS = 0 ] && [[ "$(tail -1 <<< "$OS")" == "【黄】"*" 种子来源 0 份，开局预热无料"* ]]'
+S2A_RUN_ROOT=$T/norun S
+ck "⑬ 来源 0 份不变再跑：走跳过、末行照打【黄】" '[ $RS = 0 ] && [[ "$OS" == *跳过* ]] && [[ "$(tail -1 <<< "$OS")" == "【黄】"*" 种子来源 0 份，开局预热无料"* ]]'
 source $T/repo/pack/roots.sh; _root_rm $T
 [ $bad = 0 ] && echo "跑局知识进阶段键单测：全通" || echo "跑局知识进阶段键单测：有不通"
 exit $bad

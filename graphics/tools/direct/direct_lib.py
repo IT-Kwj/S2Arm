@@ -826,7 +826,7 @@ class Lib:
         return p.wait()
 
     # ④⑤ 安卓（VK=1，#783）：graphics/tools/direct/vklib/dsh_vklib.py 按需编 dsh_vklib 再调：逐键出 Vulkan 产物，把成功批次打成 LibPack 容器 <临时输出>/b-<链>-vk/；
-    #   收表、出 keys.tsv（只列出成的键）、vk_build.tsv 副本与 direct_lib.json，换进位。不编 Metal，不出 ps_inputs / c1_full / cb_extent / 管线种子表
+    #   收表、出 keys.tsv（只列出成的键）、vk_build.tsv 副本、管线种子表（同苹果 seed_table）与 direct_lib.json，换进位。不编 Metal，不出 ps_inputs / c1_full / cb_extent
     def android(self, st):
         R, PY, TID, W, OS, P = self.R, self.PY, self.TID, self.W, self.OS, st['P']
         V = st['V']
@@ -848,10 +848,11 @@ class Lib:
         tb = secs() - st['s']
         self.prog('收表')
         self.collect()
+        self.seed_table(st['KN'])
         nu, nk, miss = self.counts()
         m = json.load(open(W + '/merged/merge.json', encoding='utf-8'))
         put_json(OS + '/direct_lib.json', {'title': TID, 'chain': V, 'target': 'android', 'union': nu, 'built': nk, 'missing': miss, 'profile_only': st['PROF_ONLY'], 'aoc_dirs': st['AOCS'], 'merge': m,
-                                           'jobs': int(self.J), 'wall_s': {'split': st['ts'], 's2a_extract': st['tx'], 'merge': st['tm'], 'build': tb, 'total': secs() - st['T0']}})
+                                           'pso_seed': 'gen' if self.PSO_GEN else 'profile', 'jobs': int(self.J), 'wall_s': {'split': st['ts'], 's2a_extract': st['tx'], 'merge': st['tm'], 'build': tb, 'total': secs() - st['T0']}})
         self.prog('换进位')
         self.swap_out()
         self.done[0] = True
@@ -859,6 +860,29 @@ class Lib:
         head = '🟢' if miss == 0 else f'🟡 直连缺口（部分出库）：{GAPS or f"没出成 {miss} 支"}（运行时走现编）；'
         say(f'{head} {TID} 安卓 Vulkan 库 b-{V}-vk：并集 {nu}，出库 {nk}，没出成 {miss}；用时 抽取 {st["ts"]}+{st["tx"]} / 合并 {st["tm"]} / 出库 {tb} / 合计 {secs() - st["T0"]} 秒（{last_line(W + "/build.log")[:80]}）')
         raise Exit(0)
+
+    def seed_table(self, KN):
+        """⑤ 收表之后的管线种子表（苹果 / 安卓同一条路：两端宿主都按 R 行预建，安卓 android/native/gfx_plat/nvk_gfx_canon_warm.inc、nvk_gpl_warm.inc）。
+        配置档没有时 direct_lib.json 记 pso_seed=gen；配置档维护过的记 profile、收表时原样带了。经 pack/stage_direct.sh 出库（S2A_PSO_SEED_STAGE=1）不在这里生成，
+        归轻阶段 pack/stage_direct_seed.sh；这里只不发布配置档那份只有表头的空表。单独调用（Windows 出包 pack/orch/oneclick_win.py、单测）照旧在这里按快照的 seen.tsv 生成。
+        （12-16：安卓原先不进这一步，零配置推导的占位空表原样随包，玩家安卓包开局预热一直没料）"""
+        R, PY, TID, W, OS = self.R, self.PY, self.TID, self.W, self.OS
+        if self.PSO_GEN and os.environ.get('S2A_PSO_SEED_STAGE', '0') == '1': rmtree(OS + '/pso_manifest.tsv')
+        elif self.PSO_GEN:
+            # 种子表是锦上添花（审计 #1592 P1-100）：出不来只打【黄】、放只有表头的空表，库照常换进位
+            def seedsoft(why):
+                say(f'🟡 {TID} 管线种子表这次没生成：{why}；库照常出，缺的是首局管线预建（首遇现编）；包里那张空表的表头记着同一原因')
+                put(OS + '/pso_manifest.tsv', f'# Prewarm seed list: empty (generation failed at packing time: {why.replace(chr(9), "").replace(chr(10), "")[:200]}); pipelines compile at their first use\n')
+            if not os.path.isfile(KN + '/seen.tsv'): seedsoft(f'跑局知识快照缺 seen.tsv（{KN}）')
+            else:
+                rc, SK = run([PY, R + '/graphics/tools/direct/pso_layout.py', 'skey-size'], capture=True, err=W + '/pso_seed.log')
+                if rc != 0: seedsoft(f'量不出管线键字节数（{W}/pso_seed.log）')
+                elif run([PY, R + '/graphics/tools/direct/pso_seed.py', OS + '/pso_manifest.tsv', OS + '/keys.tsv', W + '/merged/shader_map.tsv', SK, KN + '/seen.tsv'], log=W + '/pso_seed.log', mode='a') != 0:
+                    seedsoft(f'pso_seed.py 失败：{last_line(W + "/pso_seed.log")[:200]}')
+                else: say(last_line(W + '/pso_seed.log')[:300])
+                # 来源 0 份不静默（同 pack/stage_direct_seed.sh zero_note）：份数取本次快照 run_knowledge.py 的汇总行「来源 N 份」
+                if re.search(r'^跑局知识快照：来源 0 份', '\n'.join(lines_of(W + '/run_knowledge.log') or []), re.M):
+                    say(f'【黄】{TID} 种子来源 0 份，开局预热无料（本机 pso_seed/ 没有这款、没设 S2A_PSO_SOURCES、云端也没取到）：包里种子表只有表头，首局管线全部首遇现编')
 
     def collect(self):   # ⑤ 收表（苹果 / 安卓同一张清单 TABLES）
         P = f'{self.W}/profile/{self.TID}'
@@ -945,21 +969,7 @@ class Lib:
         # ⑤ 收表、出 keys.tsv（以实际出成的 iOS 库为准）
         if not os.path.isdir(f'{OS}/b-{V}'): red(f'没出 b-{V}（出库退 0 却没写库目录）', bcmd, brc, log_text(log), f'{OS}/b-{V}；{log}')
         self.collect()
-        # 管线种子表（配置档没有时，direct_lib.json 记 pso_seed=gen；配置档维护过的记 profile、上面收表时原样带了）：经 pack/stage_direct.sh 出库（S2A_PSO_SEED_STAGE=1）不在这里生成，
-        #   归轻阶段 pack/stage_direct_seed.sh；这里只不发布配置档那份只有表头的空表。单独调用（Windows 出包 pack/orch/oneclick_win.py、单测）照旧在这里按快照的 seen.tsv 生成
-        if self.PSO_GEN and os.environ.get('S2A_PSO_SEED_STAGE', '0') == '1': rmtree(OS + '/pso_manifest.tsv')
-        elif self.PSO_GEN:
-            # 种子表是锦上添花（审计 #1592 P1-100）：出不来只打【黄】、放只有表头的空表，库照常换进位
-            def seedsoft(why):
-                say(f'🟡 {TID} 管线种子表这次没生成：{why}；库照常出，缺的是首局管线预建（首遇现编）；包里那张空表的表头记着同一原因')
-                put(OS + '/pso_manifest.tsv', f'# Prewarm seed list: empty (generation failed at packing time: {why.replace(chr(9), "").replace(chr(10), "")[:200]}); pipelines compile at their first use\n')
-            if not os.path.isfile(KN + '/seen.tsv'): seedsoft(f'跑局知识快照缺 seen.tsv（{KN}）')
-            else:
-                rc, SK = run([PY, R + '/graphics/tools/direct/pso_layout.py', 'skey-size'], capture=True, err=W + '/pso_seed.log')
-                if rc != 0: seedsoft(f'量不出管线键字节数（{W}/pso_seed.log）')
-                elif run([PY, R + '/graphics/tools/direct/pso_seed.py', OS + '/pso_manifest.tsv', OS + '/keys.tsv', W + '/merged/shader_map.tsv', SK, KN + '/seen.tsv'], log=W + '/pso_seed.log', mode='a') != 0:
-                    seedsoft(f'pso_seed.py 失败：{last_line(W + "/pso_seed.log")[:200]}')
-                else: say(last_line(W + '/pso_seed.log')[:300])
+        self.seed_table(KN)
         nu, nk, miss = self.counts()
         m = json.load(open(W + '/merged/merge.json', encoding='utf-8'))
         put_json(OS + '/direct_lib.json', {'title': TID, 'chain': V, 'union': nu, 'built': nk, 'missing': miss, 'profile_only': st['PROF_ONLY'], 'aoc_dirs': st['AOCS'], 'merge': m,
