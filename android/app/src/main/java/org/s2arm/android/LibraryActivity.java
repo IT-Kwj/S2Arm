@@ -62,6 +62,7 @@ public final class LibraryActivity extends Activity {
     private final Set<String> libraryStale = new HashSet<>();   // 能玩、但出包预编库是给别的 App 版本出的款：状态点黄，开始时提示一句（不拦）
     private final java.util.Map<String, String> names = new java.util.HashMap<>();
     private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final LibraryRelaunch relaunch = new LibraryRelaunch(this, ui, this::show, text -> { status.setTextColor(0xFFFF5252); show(text); });
     private static final int SAVE_DIAGNOSTICS = 4,
         PICK_MOD_ZIP = 5, PICK_MOD_DIR = 6, PICK_SAVE = 7, EXPORT_SAVE = 8,
         PICK_DRIVER_ZIP = 10, PICK_DRIVER_DIR = 11;
@@ -1171,7 +1172,7 @@ public final class LibraryActivity extends Activity {
         // 回到页面先收起上一轮的状态行（启动中、切换等待、诊断已导出、导入结果…），再重新扫描。
         status.setVisibility(android.view.View.GONE);
         importLines.clear();
-        relaunchIfAsked();   // 上一局要求重新起局（新建或 onNewIntent 之后都走到这里；取一次就从 intent 上摘掉）
+        relaunch.ifAsked();   // 上一局要求重新起局（LibraryRelaunch；新建或 onNewIntent 之后都走到这里；取一次就从 intent 上摘掉）
         if (shelf != null) shelf.refreshPlaytime();   // 刚玩完回来：重读游玩时间
         if (library != null) {
             boolean receive = getIntent().hasExtra(EXTRA_IMPORT_RECEIVE);
@@ -1224,59 +1225,6 @@ public final class LibraryActivity extends Activity {
     private void saveDiagnostics(android.net.Uri target, String name) { DiagnosticExportFlow.save(this, target, name, this::show); }
 
     @Override protected void onNewIntent(Intent intent) { super.onNewIntent(intent); setIntent(intent); }
-
-    // 上一局要求换程序 / 同程序重启（ProgramRelaunch）：等它的进程退出，按它交来的起局参数（同一款、带序号）重新起局；20 秒还没退就如实说。
-    //   交来的参数从本页 intent 上取下，之后玩家在库页点别的款不会带上序号
-    private void relaunchIfAsked() {
-        Intent intent = getIntent();
-        Bundle next = intent == null ? null : intent.getBundleExtra(ProgramRelaunch.LIBRARY_EXTRA);
-        if (next == null) { hideRelaunchCover(); return; }
-        intent.removeExtra(ProgramRelaunch.LIBRARY_EXTRA);
-        setIntent(intent);
-        String titleId = next.getString(GameActivity.TITLE_EXTRA);
-        if (titleId == null) { android.util.Log.e("S2Arm", "【红】Relaunch request without a title id"); return; }
-        Intent options = new Intent();
-        options.putExtras(next);
-        String name = next.getString(GameActivity.NAME_EXTRA, titleId);
-        show(getString(R.string.library_relaunch_waiting, name));
-        // 等旧进程退出的这一段（真机约 1.5 秒）不露出库页：盖一张和游戏加载页同样子的「正在重新启动…」，玩家看到的是
-        //   游戏 → 加载页 → 游戏；新一局的加载页接着说同一句。没起成（超时 / 起局失败）就撤掉，露出状态行里的原因
-        hideRelaunchCover();
-        relaunchCover = MainActivity.loadPage(this, next.getString(GameActivity.NAME_EXTRA), R.string.load_restarting);
-        ((android.view.ViewGroup) findViewById(android.R.id.content)).addView(relaunchCover, new android.widget.FrameLayout.LayoutParams(
-            android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT));
-        waitThenRelaunch(options, titleId, name, 0);
-    }
-
-    private android.view.View relaunchCover;   // 换程序重新起局时盖住库页（relaunchIfAsked）；回到库页 / 没起成时撤掉
-
-    private void hideRelaunchCover() {
-        if (relaunchCover == null) return;
-        ((android.view.ViewGroup) relaunchCover.getParent()).removeView(relaunchCover);
-        relaunchCover = null;
-    }
-
-    private void waitThenRelaunch(Intent options, String titleId, String name, int tries) {
-        if (isDestroyed()) return;
-        if (GameActivity.runningPid(this) == 0) {
-            try {
-                startActivity(GameActivity.launch(this, options, titleId).addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION), ProgramRelaunch.quietStart(this));
-            } catch (RuntimeException error) {
-                android.util.Log.e("S2Arm", "Game relaunch failed: " + error);
-                hideRelaunchCover();
-                status.setTextColor(0xFFFF5252);
-                show(PlayerError.text(this, R.string.player_err_start, error));
-            }
-            return;
-        }
-        if (tries >= 40) {
-            hideRelaunchCover();
-            status.setTextColor(0xFFFF5252);
-            show(getString(R.string.library_relaunch_timeout, name));
-            return;
-        }
-        ui.postDelayed(() -> waitThenRelaunch(options, titleId, name, tries + 1), 500);
-    }
 
     private void pickSave() {
         String title = shelf.selectedId();

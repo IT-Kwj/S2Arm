@@ -31,6 +31,7 @@ FILES = {
     'keyboard': JAVA / 'HostKeyboard.java',
     'legacy': JAVA / 'LegacyTextInput.java',
     'relaunch': JAVA / 'ProgramRelaunch.java',
+    'librelaunch': JAVA / 'LibraryRelaunch.java',
     'manifest': ANDROID / 'app/src/main/AndroidManifest.xml',
     'styles31': RES / 'values-v31/styles.xml',
     'en': RES / 'values/strings.xml',
@@ -128,19 +129,21 @@ def problems(src):
     page = body(main, 'private LinearLayout buildLoadPage(String name)')
     need('getBooleanExtra(ProgramRelaunch.RELAUNCHED_EXTRA, false)' in page and 'relaunched ? R.string.load_restarting : R.string.load_starting' in page,
          'load page: a relaunched session says Restarting')
-    asked = body(lib, 'private void relaunchIfAsked()')
-    need('if (next == null) { hideRelaunchCover(); return; }' in asked
-         and 'relaunchCover = MainActivity.loadPage(this, next.getString(GameActivity.NAME_EXTRA), R.string.load_restarting);' in asked
-         and asked.index('relaunchCover = MainActivity.loadPage') < asked.index('waitThenRelaunch('),
+    # 库页这一半在 LibraryRelaunch（库页导入单测换成桩）；库页回到前台就问一次
+    need('relaunch.ifAsked();' in body(lib, 'protected void onResume()'), 'relaunch: the library asks on every resume')
+    asked = body(src['librelaunch'], 'void ifAsked()')
+    need('if (next == null) { hideCover(); return; }' in asked
+         and 'cover = MainActivity.loadPage(page, next.getString(GameActivity.NAME_EXTRA), R.string.load_restarting);' in asked
+         and asked.index('cover = MainActivity.loadPage') < asked.index('waitThenRelaunch('),
          'relaunch: the library is covered by the same load page while the old game exits')
-    wait = body(lib, 'private void waitThenRelaunch(')
-    need(wait.count('hideRelaunchCover();') == 2, 'relaunch: a failed or timed-out relaunch takes the cover away so the reason shows')
+    wait = body(src['librelaunch'], 'private void waitThenRelaunch(')
+    need(wait.count('hideCover();') == 2, 'relaunch: a failed or timed-out relaunch takes the cover away so the reason shows')
     # 换程序两跳不放系统切换动画、启动窗只铺纯色（真机录屏：没设时旧页缩成卡片滑走、白底启动窗闪过）
     quiet = body(src['relaunch'], 'static Bundle quietStart(Context context)')
     need('makeCustomAnimation(context, 0, 0)' in quiet and 'SPLASH_SCREEN_STYLE_SOLID_COLOR' in quiet,
          'relaunch: quiet start = no switch animation and a solid-colour splash')
     need('startActivity(ProgramRelaunch.toLibrary(this, getIntent(), program), ProgramRelaunch.quietStart(this));' in body(main, 'private void relaunch(')
-         and 'startActivity(GameActivity.launch(this, options, titleId).addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION), ProgramRelaunch.quietStart(this));' in wait
+         and 'page.startActivity(GameActivity.launch(page, options, titleId).addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION), ProgramRelaunch.quietStart(page));' in wait
          and 'Intent.FLAG_ACTIVITY_NO_ANIMATION' in body(src['relaunch'], 'static Intent toLibrary('),
          'relaunch: both hops (game -> library, library -> game) start quietly')
     themes = {st.get('name'): {i.get('name'): (i.text or '').strip() for i in st} for st in ET.fromstring(src['styles31']).iter('style')}
