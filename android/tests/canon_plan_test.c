@@ -61,7 +61,9 @@ static int test_dcc = 1;
 #define nvn_plat_flag(k, d) (d)
 static char summary[1600];
 static unsigned wall_warnings, errors;
+static char order_note[256];
 static void log_plan(const char *text) {
+    if (strstr(text, "规范预热按种子表首用序")) snprintf(order_note, sizeof order_note, "%s", text);
     if (strstr(text, "late_time_limit_s=60")) ++wall_warnings;
     if (strstr(text, "libpack_gfx_canon warm candidates=")) {
         snprintf(summary, sizeof summary, "%s", text);
@@ -303,6 +305,8 @@ int main(int argc, char **argv) {
     put("pso_manifest.tsv", data);
     struct nvk_gfx_warm_plan *p = begin(1);
     assert(p->recipe_count == 1 && !p->late.count);
+    // 头一个计划装表：种子表那一行（S / C / M 行不算）按首用序排上第 0 份
+    assert(p->keys_owner && p->norder == 1 && p->order[0] == 0 && strstr(order_note, "1 行，排上 1 份"));
     uint8_t base[32] = {0}, expected[32] = {0};
     char dir[512] = {0};
     lp_warm_marker(dir, expected, root, "libpack-gfx-canon", "nvk-libpack-gfx-canon-v5", &receipt, &p->pc);
@@ -629,10 +633,24 @@ int main(int argc, char **argv) {
         memcpy(prog2[1], keys[1][1], 8);
         nvk_gfx_canon_hint((const uint8_t (*)[8])prog2, 3);
         assert(g_hint_top == 2 && g_hint_stack[1] == 1);
+        // 种子表首用序：行序 第 2 份、第 2 份重复、表里没有的键、第 0 份 → 4 行、排上 [2, 0]（重复只取第一次、表外键跳过）
+        static uint8_t seen_rows[4][2][8];
+        const int rows[] = {2, 2, 9, 0};
+        for (int r = 0; r < 4; ++r) {
+            if (rows[r] == 9) memset(seen_rows[r], 0x55, sizeof seen_rows[r]);
+            else memcpy(seen_rows[r], keys[rows[r]], sizeof seen_rows[r]);
+        }
         struct nvk_gfx_warm_plan q = {.count = 4, .keys_owner = 1};
+        q.seen_keys = malloc(sizeof seen_rows);
+        assert(q.seen_keys);
+        memcpy(q.seen_keys, seen_rows, sizeof seen_rows);
+        q.nseen = q.seen_cap = 4;
+        canon_order_build(&q);
+        assert(q.norder == 2 && q.order[0] == 2 && q.order[1] == 0 && !q.seen_keys && strstr(order_note, "4 行，排上 2 份"));
+        q.norder = 1;   // 只留第 2 份：取份顺序 栈顶 1、栈顶 3、首用序 2、键序（序号 3 已建 → 第一份没建的 0）
         int hinted = -1;
         const size_t want[4] = {1, 3, 2, 0};
-        const int want_hinted[4] = {1, 1, 0, 0};
+        const int want_hinted[4] = {1, 1, 2, 0};
         for (size_t call = 0; call < 4; ++call) {
             const size_t got = canon_pick(&q, call, &hinted);
             if (got != want[call] || hinted != want_hinted[call]) {
@@ -646,7 +664,8 @@ int main(int argc, char **argv) {
         int64_t age = -2;
         assert(nvk_gfx_canon_pair_where(keys[3][0], keys[3][1], &index, &built, &state, &age) == 1 && index == 3 && state == 2 && age >= 0);
         assert(nvk_gfx_canon_pair_where(keys[2][0], keys[2][1], &index, &built, &state, &age) == 1 && index == 2 && age == -1);
-        puts("PASS canon warm builds pairs of newly created programs first");
+        free(q.order);
+        puts("PASS canon warm builds pairs of newly created programs first, then the seed list first-use order");
     }
     return 0;
 }
