@@ -1620,11 +1620,14 @@ static void graphics_fact_probe_test(void) {
     bind_separate(1, 0, 1, 77);
     CHECK(!rp_shader_resolve(&q, &p) && p && compiler_calls == 1, "fact probe: program with a texture-buffer-lengths read compiles (calls=%d)", compiler_calls);
     rp_S.ubo[1][15].size = 16;
-    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 2, "fact probe: an active UBO mask change compiles (calls=%d)", compiler_calls);
+    // 句柄数组长度只给编译器真查过的槽（ubo_len_mask）：让编译器先报缺片元 c18 的长度，同一笔学到并重编（+2），之后这个槽才算「查过」
+    snprintf(fake_len_missing, sizeof fake_len_missing, "fs:18");
+    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 3, "fact probe: an active UBO mask change compiles and learns the queried c18 length (calls=%d)", compiler_calls);
     rp_S.ubo[1][15].size = 32;
-    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 3, "fact probe: a queried UBO length change recompiles (calls=%d)", compiler_calls);
+    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 4, "fact probe: a queried UBO length change recompiles (calls=%d)", compiler_calls);
+    fake_len_missing[0] = 0;
     bind_separate(1, 1, 1, 77);   // 没探查过的分离表字 92
-    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 4, "fact probe: a non-probe fact source keeps the exact identity path (calls=%d)", compiler_calls);
+    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 5, "fact probe: a non-probe fact source keeps the exact identity path (calls=%d)", compiler_calls);
     fact_wide_end();
 }
 
