@@ -56,6 +56,8 @@ struct occ_ev { uint32_t pos; uint32_t report; uint64_t addr; };   // 遮挡计�
 struct gw_ev { uint64_t pool_key, id, readback_plus_one; };   // 本段里 GPU 写进池的一段（rp_buf_gpu_write_note 的登记）
 struct sub { struct ts_segment *ts_head, *ts_current; uint32_t refs; /* 录制者/末段回调持一引用，每个 mid 回调另持一引用。 */
              struct post *p; int n, cap, nfx; /* nfx：p 里时间戳报告以外的条数 */ uint64_t t_commit, frame; struct occ_ev *oe; int noe, oecap; uint64_t fence; struct gw_ev *gw; int ngw, gwcap; uint64_t readback_bytes;
+    unsigned jit_slot, jit_bad, jit_kicked;   // 槽号从 1 开始，0 表示这次提交不参与预测
+    uint64_t jit_base, jit_draws, jit_limit, jit_rec, jit_gpu, jit_kick_ns;
     unsigned idle_cuts;   // 本次客体提交已用的空闲早交次数，随 sub 分配清零
     uint64_t *oc; uint32_t noc, occ_base; int gw_incomplete;   // oc：中途交过段的提交，各段的遮挡槽结果按整次提交的槽号攒在这里（没拆过为 NULL）；occ_base：最后一段的第一个槽号
     struct sub_cb { void (*fn)(void *arg, int ok); void *arg; } *cb; int ncb, cbcap; int cb_ok; };   // cb：整次提交做完后要跑的回调（rp_sub_defer）；cb_ok：提交成功（sub_done 记）
@@ -67,7 +69,15 @@ struct sub { struct ts_segment *ts_head, *ts_current; uint32_t refs; /* 录制�
 uint64_t s2a_rp_test_clock_ns(void);   // 测试提供
 static uint64_t now_ns(void) { return s2a_rp_test_clock_ns(); }
 #else
-static uint64_t now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
+#ifdef S2A_TEST_ANDROID_SPLIT
+uint64_t rp_test_split_ns;
+#endif
+static uint64_t now_ns(void) {
+#ifdef S2A_TEST_ANDROID_SPLIT
+    if (rp_test_split_ns) return rp_test_split_ns;
+#endif
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
 #endif
 // 三条时间线（每帧：游戏线程 CPU / GPU 执行 / 谁等谁）用：本线程 CPU 时间
 static uint64_t thr_cpu_ns(void) { struct timespec ts; return clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) ? 0 : (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
@@ -258,6 +268,58 @@ static void red(const char *fmt, const char *why) { char b[512]; snprintf(b, siz
 // 显卡是不是空着：最近交出去的段的栅栏值 vs 已完成（含失败）的最大栅栏值。交段只在回放线程上，完成在回调线程上记。
 // 用栅栏值而不是计数：丢掉未完成段的用例（只清待完成表、不回调）之后，下一段做完就自然恢复。
 static uint64_t g_commit_sig, g_done_sig, g_last_done_ns, g_sub_begin_ns;   // g_last_done_ns：最近一段完成的时刻；g_sub_begin_ns：这次提交开始回放的时刻
+// 每帧前四次客体提交各自预测，后续提交不借槽。槽号和阈值跟随提交，回调不读下一次录制的状态。
+enum { JIT_SUBS = 4 };
+static struct jit_slot { uint64_t rec, gpu, draws; unsigned misses; } jit_slots[JIT_SUBS];
+static pthread_mutex_t jit_mu = PTHREAD_MUTEX_INITIALIZER;
+static unsigned jit_next;
+#if defined(__ANDROID__) || defined(S2A_TEST_ANDROID_SPLIT)
+static uint64_t jit_frame;
+static void jit_begin(struct sub *s, uint64_t base) {
+    const uint64_t frame = rp_frame();
+    if (frame != jit_frame) { jit_frame = frame; jit_next = 0; }
+    if (jit_next >= JIT_SUBS) return;
+    s->jit_slot = ++jit_next; s->jit_base = base;
+    pthread_mutex_lock(&jit_mu);
+    const struct jit_slot prev = jit_slots[s->jit_slot - 1];
+    pthread_mutex_unlock(&jit_mu);
+    if (prev.rec > prev.gpu) {
+        // 录制慢于执行时，推迟首个常规切点，留 2 毫秒余量。笔数超过上次的 1.5 倍便放行。
+        s->jit_kick_ns = prev.rec - prev.gpu + 2000000ull;
+        s->jit_limit = prev.draws + prev.draws / 2;
+    }
+}
+#endif
+static int jit_hold(struct sub *s, uint64_t nd) {
+    if (!s->jit_kick_ns || s->jit_kicked) return 0;
+    if (nd - s->jit_base <= s->jit_limit && now_ns() - g_sub_begin_ns < s->jit_kick_ns) return 1;
+    s->jit_kicked = 1;
+    return 0;
+}
+// 段按提交顺序完成。任一段缺时长就整次丢弃，不能把缺失的段当成零耗时。
+static void jit_done(struct sub *s, const nvn_gpu_done *d, int last) {
+    if (!s->jit_slot) return;
+    if (d->status == NVN_GPU_DONE_FAILED || d->time_kind == NVN_GPU_TIME_NONE) s->jit_bad = 1;
+    const uint64_t max_ns = 200000000ull;
+    if (!s->jit_bad && s->jit_gpu <= max_ns)
+        s->jit_gpu = d->gpu_dur_ns > max_ns ? max_ns + 1 : s->jit_gpu + d->gpu_dur_ns;
+    if (!last) return;
+
+    // 按整次提交记缺样，避免一个多段提交连扣多次。加载尖刺不参与平滑。
+    pthread_mutex_lock(&jit_mu);
+    struct jit_slot *v = &jit_slots[s->jit_slot - 1];
+    if (s->jit_bad) {
+        if (++v->misses >= 3) *v = (struct jit_slot){0};
+    } else {
+        v->misses = 0;
+        if (s->jit_rec <= max_ns && s->jit_gpu <= max_ns) {
+            v->gpu = v->rec ? (3 * v->gpu + s->jit_gpu) / 4 : s->jit_gpu;
+            v->rec = v->rec ? (3 * v->rec + s->jit_rec) / 4 : s->jit_rec;
+            v->draws = s->jit_draws;
+        }
+    }
+    pthread_mutex_unlock(&jit_mu);
+}
 static inline void seg_commit_note(uint64_t sig) { g_commit_sig = sig; }
 static inline void seg_done_note(const nvn_gpu_done *d) {
     __atomic_store_n(&g_last_done_ns, now_ns(), __ATOMIC_RELAXED);
@@ -469,6 +531,7 @@ static void sub_done(void *user, const nvn_gpu_done *d) {
         failure = (nvn_gpu_done){.status = NVN_GPU_DONE_FAILED, .why = "回写暂存缺少完整的 CPU 可见数据"};
         d = &failure;
     }
+    jit_done(s, d, 1);
     ts_capture(s->ts_current, d, s->frame);
     uint64_t t_done = now_ns();
     if (s->t_commit) { pf_add(RP_PERF_DONE_NS, t_done - s->t_commit); pf_add(RP_PERF_DONE_N, 1); }
@@ -700,6 +763,10 @@ int rp_cold_submit_scope(nvn_gpu_cmd cmd, nvn_gpu_cmd *pre) {
 }
 
 void rp_exec_reset(void) {   // 会话收尾：遮挡计数与条件渲染的账清掉
+    jit_next = 0;
+    pthread_mutex_lock(&jit_mu);
+    memset(jit_slots, 0, sizeof jit_slots);
+    pthread_mutex_unlock(&jit_mu);
     memset(&g_gap, 0, sizeof g_gap);
     for (int i = 0; i < RP_GT_FRAMES; ++i) atomic_store(&g_rp_gt_frames[i].untagged, 0);
     memset(g_ts_published, 0, sizeof g_ts_published);
@@ -709,6 +776,7 @@ void rp_exec_reset(void) {   // 会话收尾：遮挡计数与条件渲染的账
 }
 
 extern int rp_split_pass_draws;   // 下面 pass_split 一节
+static int g_split_pass_occ;
 static int g_split_pass_thr;       // 开关 nvk_split_pass：开提交时读一次（每笔绘制都要看，见 rp_pass_flags_refresh）
 static int g_split_idle_pass_thr;  // 开关 nvk_split_idle_pass：同上，开提交时读一次（setprop 最迟一个属性缓存周期生效，不用重启）
 void nvn_be_sub_begin(void) {
@@ -728,6 +796,10 @@ void nvn_be_sub_begin(void) {
                                //   同线程开的窗口不挡本线程放句柄，后端等录了它的命令做完才真放）
     g_split_pass_thr = nvn_plat_flag("nvk_split_pass", rp_split_pass_draws); rp_pass_flags_refresh();
     g_split_idle_pass_thr = nvn_plat_flag("nvk_split_idle_pass", NVK_SPLIT_IDLE_PASS_DEFAULT);
+#if defined(__ANDROID__) || defined(S2A_TEST_ANDROID_SPLIT)
+    g_split_pass_occ = nvn_plat_flag("nvk_split_pass_occ", 1) == 1;
+    if (g_sub && nvn_plat_flag("nvk_jit_kick", NVK_JIT_KICK_DEFAULT) == 1) jit_begin(g_sub, g_split_base);
+#endif
     rp_dirty_all();   // 新段：已发给后端的状态全部重发；rp_S / rp_R 不动
 }
 
@@ -735,7 +807,7 @@ struct mid { struct ts_segment *ts; struct sub *s; uint32_t base; uint8_t counte
 static void mid_done(void *user, const nvn_gpu_done *d) {   // 中途交的段完成：遮挡槽的结果先攒进所属提交（它的最后一段还没完成：段按提交顺序完成）
     seg_done_note(d);
     struct mid *m = user;
-    if (m) ts_capture(m->ts, d, m->frame);
+    if (m) { jit_done(m->s, d, 0); ts_capture(m->ts, d, m->frame); }
     if (d->status == NVN_GPU_DONE_FAILED) {
         if (rp_res_byte_upload_failed) rp_res_byte_upload_failed();
         red("中途交的段失败：%s", d->why ? d->why : "?");
@@ -756,6 +828,10 @@ static void mid_done(void *user, const nvn_gpu_done *d) {   // 中途交的段�
 // 按笔数、只在换渲染目标处交，是真机上量过有效的形态（3D 那款场景每帧约 2000 笔、交 7 段：12.6 → 20–23 帧）。
 // 调试开关 nvk_split 改每段的笔数，0 = 不交（整次提交只交一段）。
 int rp_split_draws = NVK_SPLIT_DRAWS_DEFAULT;   // 每段的笔数（用例改小了测）
+// 可选交段先交待发的前置段，再交主段。最后 16 个值留给强制落回和遮挡复位。
+static int split_reserved(const struct rp_rec *R) {
+    return g_mid + (g_pre != NULL) >= SUB_STEP - 16;
+}
 static void sub_split(void) {
     struct rp_rec *const R = rp_rec_cur;
     int thr = nvn_plat_flag("nvk_split", rp_split_draws);
@@ -767,16 +843,13 @@ static void sub_split(void) {
         static int idle_thr = -1; if (idle_thr < 0) idle_thr = nvn_plat_flag("nvk_split_idle", NVK_SPLIT_IDLE_DEFAULT);
         if (idle_thr <= 0 || nd - g_split_base < (uint64_t)idle_thr || !gpu_idle()) return;
     }
-    // 常规切段和空闲早交都先交待发的前置段。两段各占一个值，最后 16 个留给落回和遮挡复位（各平台都生效）。
-    if (g_mid + (g_pre != NULL) >= SUB_STEP - 16) {
+    if (split_reserved(R)) {
         pf_add(RP_PERF_SPLIT_RESERVED, 1);
         return;
     }
-    if (early) {
-        if (g_sub->idle_cuts >= 8) return;
-        ++g_sub->idle_cuts;
-    }
-    if (early) pf_add(RP_PERF_SPLIT_IDLE, 1);
+    if (early && g_sub->idle_cuts >= 8) return;
+    if (jit_hold(g_sub, nd)) return;
+    if (early) { ++g_sub->idle_cuts; pf_add(RP_PERF_SPLIT_IDLE, 1); }
     g_split_base = nd;
     pf_add(RP_PERF_SEG_CUT_DRAWS, 1);
     seg_cut(g_occ_seg);
@@ -786,31 +859,43 @@ static void sub_split(void) {
 // 只在绘制之间、没有攒着的多笔间接绘制组时调；做法同第一次遮挡复位的就地交段（occ_first_reset_cut）。
 // 后端要声明「通道中间交段不改变反馈采样语义」（nvn_gpu_cmd_pass_cut_ok）；安卓后端 12-11 起支持，缺省仍关，等真机 A/B。
 int rp_split_idle_pass_draws = -1;   // 用例改它；-1 = 读开关 nvk_split_idle_pass。整次提交只交一段（rp_split_draws / nvk_split 为 0）时也不在通道中间交
+static int pass_cut_blocked(nvn_gpu_cmd cmd) {
+    // 优先只调一次 nvn_gpu_cmd_pass_cut_why；弱符号缺席的后端退回 pass_cut_ok，阻断记入独立未知位 16u（「其他」桶）不污染「借快照」。
+    const unsigned w = nvn_gpu_cmd_pass_cut_why ? nvn_gpu_cmd_pass_cut_why(cmd)
+                                                : (nvn_gpu_cmd_pass_cut_ok(cmd) ? 0u : 16u);
+    if (w) {
+        pf_add(RP_PERF_SPLIT_PASS_FB, 1);
+        if (w & 4u) pf_add(RP_PERF_SPLIT_PASS_BLK_FB, 1);
+        if (w & 8u) pf_add(RP_PERF_SPLIT_PASS_BLK_XFB, 1);
+        if (!(w & (4u | 8u))) pf_add(RP_PERF_SPLIT_PASS_BLK_OTHER, 1);
+        return 1;
+    }
+    return 0;
+}
+// 活动查询已占用最后一槽时，收掉当前通道后无法在下一段续计。
+static int occ_cannot_resume(void) {
+    return g_occ_counting && g_occ_seg && g_occ_next >= OCC_SLOTS;
+}
 static void sub_split_pass(void) {
     struct rp_rec *const R = rp_rec_cur;
+    if (g_sub && g_sub->jit_kick_ns) return;
     const int thr = rp_split_idle_pass_draws >= 0 ? rp_split_idle_pass_draws : g_split_idle_pass_thr;
     if (thr <= 0 || rp_split_draws <= 0 || !g_cmd || !g_sub || !rp_pass_is_open()) return;
     uint64_t nd = 0, ns = 0; rp_draw_stats(&nd, &ns);
     if (nd - g_split_base < (uint64_t)thr || !gpu_idle()) return;
-    if (g_mid >= SUB_STEP - 4) { pf_add(RP_PERF_SPLIT_PASS_BLK_MID, 1); return; }
+    if (occ_cannot_resume()) return;
 #if defined(__ANDROID__) || defined(S2A_TEST_ANDROID_SPLIT)
+    if (split_reserved(R)) { pf_add(RP_PERF_SPLIT_PASS_BLK_MID, 1); return; }
     // 安卓：交段会把这一遍按 LOAD 收掉、下一笔重开。多采样的存 / 载带宽、影子附件要整张拷回、当前目标还挂着
     //   待折清除（park_here）——沿用长遍切分的同一组排除；切分总数也和它共用每次提交的上限。
     // 遮挡会话不再整场排除：活动查询在通道结束时随段收掉，核心在新段取新槽，与换目标交段同路
     //   （槽号由 seg_cut 续接、mid_done 汇总；4.3k 笔/帧的标题每帧 13.5 段已证）。
     if (!rp_pass_split_ok()) { pf_add(RP_PERF_SPLIT_PASS_BLK_SHAPE, 1); return; }
     if (g_pass_cuts >= rp_split_pass_max) { pf_add(RP_PERF_SPLIT_PASS_BLK_CAP, 1); return; }
+#else
+    if (g_mid >= SUB_STEP - 4) { pf_add(RP_PERF_SPLIT_PASS_BLK_MID, 1); return; }
 #endif
-    // 优先只调一次 nvn_gpu_cmd_pass_cut_why；弱符号缺席的后端退回 pass_cut_ok，阻断记入独立未知位 16u（「其他」桶）不污染「借快照」。
-    const unsigned w = nvn_gpu_cmd_pass_cut_why ? nvn_gpu_cmd_pass_cut_why(g_cmd)
-                                                : (nvn_gpu_cmd_pass_cut_ok(g_cmd) ? 0u : 16u);
-    if (w) {
-        pf_add(RP_PERF_SPLIT_PASS_FB, 1);
-        if (w & 4u) pf_add(RP_PERF_SPLIT_PASS_BLK_FB, 1);
-        if (w & 8u) pf_add(RP_PERF_SPLIT_PASS_BLK_XFB, 1);
-        if (!(w & (4u | 8u))) pf_add(RP_PERF_SPLIT_PASS_BLK_OTHER, 1);
-        return;
-    }
+    if (pass_cut_blocked(g_cmd)) return;
     g_split_base = nd; pf_add(RP_PERF_SPLIT_PASS, 1);
 #if defined(__ANDROID__) || defined(S2A_TEST_ANDROID_SPLIT)
     g_pass_cuts++;
@@ -825,20 +910,26 @@ static void sub_split_pass(void) {
 // 录完到 GPU 做完 10–33 → 6–10 毫秒），一家按时长（翻译超过 3 毫秒，那款 3D 游戏 25.5 → 30.0 帧，按它的翻译速度约合千笔）。
 // 时长受首用管线编译这类停顿左右：几笔很慢的绘制也会被切，GPU 那头却没多少活，白付一次切段成本；笔数稳定、可复现。
 // 切一段的固定成本（状态全部重发、附件多存 / 载一遍）见 sub_split 的说明，所以只对超长通道生效，且每次提交最多切 rp_split_pass_max 次。
-// 不切的形态（rp_pass_split_ok 与下面）：用了遮挡计数的会话（槽按段声明、通道内的槽是连续计的）、影子附件（切一次要多拷回 / 拷进一整张）、
+// 不切的形态（rp_pass_split_ok 与下面）：非安卓排除用了遮挡计数的会话（安卓缺省按后端反馈与变换捕获判定，nvk_split_pass_occ=0 恢复排除）、影子附件（切一次要多拷回 / 拷进一整张）、
 // 多重采样目标（多重采样附件存 / 载的带宽是单采样的数倍）、当前目标还挂着待折清除、诊断开关把载入或存储换成了 DONTCARE。
 int rp_split_pass_draws = 600;   // 每段笔数（用例改小了测）
 int rp_split_pass_max = 8;       // 每次提交里通道中途最多切几次（防退化）
 static void pass_split(void) {
     struct rp_rec *const R = rp_rec_cur;
-    if (!g_cmd || !g_sub || g_mid >= SUB_STEP - 4 || g_pass_cuts >= rp_split_pass_max || g_occ_used || g_occ_seg) return;
+    if (!g_cmd || !g_sub || g_pass_cuts >= rp_split_pass_max || (!g_split_pass_occ && (g_occ_used || g_occ_seg))) return;
     const int thr = g_split_pass_thr;
     if (thr <= 0 || rp_pass_draws() < thr || !rp_pass_split_ok()) return;
+    if (split_reserved(R) || occ_cannot_resume()) return;
+    if (g_split_pass_occ && pass_cut_blocked(g_cmd)) return;
+    if (g_sub->jit_kick_ns) {
+        uint64_t nd, ns; rp_draw_stats(&nd, &ns);
+        if (jit_hold(g_sub, nd)) return;
+    }
     rp_pass_end(g_cmd);
     pf_add(RP_PERF_P_CUT_LONG, 1); g_pass_cuts++;
     { uint64_t nd = 0, ns = 0; rp_draw_stats(&nd, &ns); g_split_base = nd; }
     pf_add(RP_PERF_SEG_CUT_PASS, 1);
-    seg_cut(0);
+    seg_cut(g_occ_seg);
 }
 static void submit_pre(nvn_gpu_err *err) {
     struct rp_rec *const R = rp_rec_cur;
@@ -952,6 +1043,11 @@ static uint64_t sub_commit_body(int *committed_ok) {
     if (s && (s->n || s->noe || s->ngw)) { pf_add(RP_PERF_FX_SUBS, 1); pf_add(RP_PERF_FX_OCC, (uint64_t)s->noe); pf_add(RP_PERF_FX_GW, (uint64_t)s->ngw); }   // 这次提交做完时有东西要写回游戏内存（事件、计数器报告、遮挡结果、GPU 写的缓冲）
     rc_commit(f);
     sub_record_readback(s, c);
+    if (s && s->jit_slot) {
+        uint64_t nd, ns; rp_draw_stats(&nd, &ns);
+        s->jit_draws = nd - s->jit_base;
+        s->jit_rec = now_ns() - g_sub_begin_ns;
+    }
     seg_commit_note(f); RP_TC("s2a.inflight", __atomic_add_fetch(&g_tr_inflight, 1, __ATOMIC_RELAXED)); if (!nvn_gpu_ok(rp_gt_commit(c, f, sub_done, s, s ? s->frame : rp_frame(), &err))) red("提交失败：%s", err.why);
     pf_add(RP_PERF_SEG_MAIN, 1);
     idle_account(was_idle, t_call);

@@ -89,8 +89,14 @@ VkResult __wrap_vkResetCommandPool(VkDevice d, VkCommandPool p, VkCommandPoolRes
     return __real_vkResetCommandPool(d, p, flags);
 }
 
+static int batch_default = -1;
 int nvn_plat_flag(const char *name, int dflt) {
     if (!name) return dflt;
+    if (!strcmp(name, "nvk_dq_pub_batch")) {
+        batch_default = dflt;
+        const char *e = getenv("S2A_TEST_DQ_BATCH");
+        return e ? atoi(e) : dflt;
+    }
     if (!strcmp(name, "nvk_dq")) return g_dq_on;
     if (!strcmp(name, "nvk_dq_async_submit")) return g_async_flag;
     // 本夹具数主线程上的整池 reset（异步提交下应全挪到录制线程、关着时全在主线程）；完成线程预重置（nvk_seg_cmd_prereset，
@@ -199,6 +205,7 @@ static int run_multi_seg(const char *mode, int expect_async) {
     nvn_gpu_open_desc od = {.host_device = &dev};
     nvn_gpu_err err = {0};
     GPU(nvn_gpu_open(&od, &err));
+    REQUIRE(batch_default == 0);
 
     nvn_gpu_tex_desc td = {0};
     td.d.width = W; td.d.height = H; td.d.depth = 1; td.d.levels = 1;

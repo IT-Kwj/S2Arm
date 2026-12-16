@@ -104,6 +104,7 @@ static int g_flag_ds_none = -1;   // --ds-none 档设 1：开关 nvk_ds_none（�
 static int g_flag_ts_true = -1;   // 用例设：开关 nvk_ts_true（-1 = 缺省，同代码缺省：开）
 static int g_flag_report_ts_no_flush = -1;   // 用例设：开关 nvk_report_ts_no_flush（-1 = 缺省，同代码缺省：开）
 static int g_flag_clear_skip_zero = -1;   // 用例设：开关 nvk_clear_skip_zero（-1 = 缺省，同代码缺省：开）
+static int g_test_jit = -1, g_test_occ = -1;
 static int g_test_idle_split, g_test_split_override = -1;
 static int g_perf_diag_flag = 1, g_perf_hitch_flag;
 #ifdef S2A_TEST_REPLAY_PERF
@@ -121,6 +122,8 @@ static int vr_eff(void) { const char *e = getenv("T_VIEW_REUSE"); return e ? ato
 static int g_cbuf_gwp_flag;
 int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_pipe_memo")) { const char *e = getenv("T_PIPE_MEMO"); return e ? atoi(e) : g_flag_pipe_memo; }   // 负对照：--pipe-memo 档设 T_PIPE_MEMO=0 必须红
+    if (!strcmp(name, "nvk_jit_kick") && g_test_jit >= 0) return g_test_jit;
+    if (!strcmp(name, "nvk_split_pass_occ") && g_test_occ >= 0) return g_test_occ;
     if (g_test_split_override >= 0 && !strcmp(name, "nvk_split")) return g_test_split_override;
     if (g_test_idle_split && !strcmp(name, "nvk_split_idle")) return 1;
     if (!strcmp(name, "nvk_diag")) return g_perf_diag_flag;
@@ -225,7 +228,8 @@ static int g_ft_hit;   // 脏页追踪的替身（真的在 hle_nvn.c）：nvn_f
 int nvn_ft_written(const tex_t *t) { if (g_ft_hit) nvn_be_tex_cpu_written(t); return g_ft_hit; }   // 与 hle_nvn.c 一致：命中时它自己记「CPU 写过」（会把 GPU 写过的归属清掉）
 
 // ---------- 后端替身：段只记账；完成由用例手动触发 ----------
-struct nvn_gpu_cmd_s { int live, is_pre; uint64_t stg; uint32_t nts; nvn_gpu_timestamp_result ts[64]; int32_t occ_cur; uint32_t occ_n; uint64_t occ_val[64]; };
+enum { FAKE_OCC_SLOTS = 2048 };
+struct nvn_gpu_cmd_s { int live, is_pre; uint64_t stg; uint32_t nts; nvn_gpu_timestamp_result ts[64]; int32_t occ_cur; uint32_t occ_n; uint64_t occ_val[FAKE_OCC_SLOTS]; };
 static struct nvn_gpu_cmd_s g_fake_cmd, g_fake_pre;   // 主段 / 前置段各一个替身
 // 只供读写顺序夹具：编码时保存写入快照和绘制所用缓冲，最后按各段「前置、主段」顺序模拟 GPU 执行。
 static int g_order_active, g_order_seg, g_order_n, g_order_overflow;
@@ -240,7 +244,7 @@ void nvn_hle_submit_lock(void) { g_rt_locks++; CHECK(g_rt_locks == g_rt_unlocks 
 void nvn_hle_submit_unlock(void) { g_rt_unlocks++; CHECK(g_rt_unlocks == g_rt_locks); }
 static uint8_t gpu_byte(uint32_t layer, uint32_t level, int yo, int xo, uint64_t y, uint64_t i) { return (uint8_t)(0x40 + layer * 17 + level * 5 + ((uint64_t)yo + y) * 3 + ((uint64_t)xo + i)); }
 static void fake_complete(uint32_t status);   // 定义在本文件后面
-static struct { nvn_gpu_done_fn fn; void *user; uint64_t signal; uint32_t nts; nvn_gpu_timestamp_result ts[64]; uint32_t nocc; uint64_t occ[64]; } g_pend[72]; static int g_npend, g_main_commits; static uint64_t g_seg_t[8][2]; static int g_nseg_t, g_seg_i, g_duration_only;   // g_seg_t：假设备钟段首尾，按完成次序给（0 段 = 不给时间）
+static struct { nvn_gpu_done_fn fn; void *user; uint64_t signal; uint32_t nts; nvn_gpu_timestamp_result ts[64]; uint32_t nocc; uint64_t occ[FAKE_OCC_SLOTS]; } g_pend[72]; static int g_npend, g_main_commits; static uint64_t g_seg_t[8][2]; static int g_nseg_t, g_seg_i, g_duration_only;   // g_seg_t：假设备钟段首尾，按完成次序给（0 段 = 不给时间）
 static int g_gdraws, g_ncd, g_cd[16];   // g_cd：每个主段提交时累计画了几笔（超长通道中途先交的用例看每段的笔数）   // g_pend：一次提交最多 64 个中间值 + 主段；g_main_commits：不算前置段
 static uint64_t g_fdone;
 static uint32_t g_occ_slots_decl; static int g_occ_log[32], g_nocc_log; static int g_rcond;
@@ -256,7 +260,7 @@ void nvn_gpu_timestamp(nvn_gpu_cmd c, uint32_t slot, uint32_t type) {
 }
 static uint64_t g_fake_occ_per_draw; static int g_fake_auto_idle;
 void nvn_gpu_occlusion(nvn_gpu_cmd c, int32_t slot) {
-    if (c) { c->occ_cur = slot; if (slot >= 0 && (uint32_t)slot < 64 && (uint32_t)slot + 1 > c->occ_n) c->occ_n = (uint32_t)slot + 1; }
+    if (c) { c->occ_cur = slot; if (slot >= 0 && (uint32_t)slot < FAKE_OCC_SLOTS && (uint32_t)slot + 1 > c->occ_n) c->occ_n = (uint32_t)slot + 1; }
     if (g_nocc_log < 32) g_occ_log[g_nocc_log] = slot;
     g_nocc_log++;
 }
@@ -884,7 +888,7 @@ void nvn_gpu_draw(nvn_gpu_cmd c, const nvn_gpu_draw_args *a) {
         else { int i = g_order_n++; g_order_ev[i].seg = g_order_seg; g_order_ev[i].pre = c->is_pre; g_order_ev[i].draw = 1; g_order_ev[i].buf = g_order_vbuf; g_order_ev[i].off = g_order_voff; }
     }
     g_gdraws++; g_last_da = *a; if (!g_pass_open) g_draw_outside++;
-    if (g_fake_occ_per_draw && c && c->occ_cur >= 0 && (uint32_t)c->occ_cur < 64) c->occ_val[c->occ_cur] += g_fake_occ_per_draw;
+    if (g_fake_occ_per_draw && c && c->occ_cur >= 0 && (uint32_t)c->occ_cur < FAKE_OCC_SLOTS) c->occ_val[c->occ_cur] += g_fake_occ_per_draw;
     if (g_last_dyn.has_sc) area_note(g_last_dyn.sc[0], g_last_dyn.sc[1], (uint32_t)g_last_dyn.sc[2], (uint32_t)g_last_dyn.sc[3]); else area_note(0, 0, g_area_fw, g_area_fh);
     if (g_color_sample_test) {
         nvn_gpu_view src = NULL;
@@ -8864,7 +8868,7 @@ static void t_split_pass_occl(void) {
 // 期望值手算（N = 12，用例把 rp_split_pass_draws 改小）：40 笔 → 在第 13、25、37 笔之前各切一次，主段 4 个，各段提交时累计 12 / 24 / 36 / 40 笔；
 // 第一个通道吃掉整屏清除（CLEAR），续开的三个都是 LOAD，四个通道存储都是 STORE、挂的是同一张图。12 笔正好满阈值但没有第 13 笔：不切。
 // 缺省值 600 原样跑一遍 1300 笔：在第 601、1201 笔之前切，主段 3 个，累计 600 / 1200 / 1300。每次提交最多切 2 次时 60 笔：累计 12 / 24 / 60。
-// 不切的形态（各 40 笔，主段都只有 1 个）：开关 0、多重采样目标、影子附件（深度图经颜色视图当目标）、会话用过遮挡计数、诊断开关把载入或存储换成 DONTCARE。
+// 不切的形态（各 40 笔，主段都只有 1 个）：开关 0、多重采样目标、影子附件（深度图经颜色视图当目标）、禁用遮挡跨段且会话用过遮挡计数、诊断开关把载入或存储换成 DONTCARE。
 enum { SP_PLAIN, SP_MSAA, SP_SHADOW, SP_OCC, SP_DIAG_STORE, SP_DIAG_LOAD };
 static int sp_run(int kind, int draws) {
     pass_fresh(); g_gdraws = 0; g_draw_outside = 0;
@@ -8875,7 +8879,11 @@ static int sp_run(int kind, int draws) {
     view_t v; memset(&v, 0, sizeof v); v.set_format = 1; v.format = NVN_FORMAT_R16;
     static stream h, b; memset(&h, 0, sizeof h); q_env(&h);
     if (kind == SP_SHADOW) put_set_rt_v(&h, &A, &v); else { const tex_t *a_[1] = {&A}; put_set_rt_n(&h, a_, 1, NULL); }
-    if (kind == SP_OCC) q_counter(&h, OP_RESET_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, NULL);
+    uint64_t samples[2] = {~0ull, 0};
+    if (kind == SP_OCC) {
+        g_fake_occ_per_draw = 13;
+        q_counter(&h, OP_RESET_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, NULL);
+    }
     p_clear_color *cc = put(&h, OP_CLEAR_COLOR, sizeof *cc); cc->index = 0; cc->mask = 0xf; end(&h);
     const int chunk = 40; memset(&b, 0, sizeof b); for (int i = 0; i < chunk; i++) q_draw(&b); end(&b);   // 一条列表 40 笔（4096 字节放得下），整次提交里按需回放几遍
     CHECK(b.n <= sizeof b.b);
@@ -8883,17 +8891,201 @@ static int sp_run(int kind, int draws) {
     g_ncd = 0; g_npend = 0; const uint64_t f0 = nvn_be_last_fence();
     nvn_be_sub_begin(); nvn_be_exec(h.b);
     for (int i = 0; i < draws / chunk; i++) nvn_be_exec(b.b);
-    nvn_be_exec(t.b); nvn_be_sub_commit();
+    nvn_be_exec(t.b);
+    if (kind == SP_OCC) {
+        stream report = {0};
+        q_counter(&report, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, samples); end(&report);
+        nvn_be_exec(report.b);
+    }
+    nvn_be_sub_commit();
     CHECK(g_npend && g_pend[g_npend - 1].signal == f0 + 64);   // 回写都在最后一段（+64），切出去的段依次取 +1、+2…（前置段也占）
     for (int i = 1; i < g_npend; i++) CHECK(g_pend[i].signal > g_pend[i - 1].signal);
     fake_complete(NVN_GPU_DONE_OK);
+    if (kind == SP_OCC) {
+        CHECK(samples[0] == (uint64_t)draws * 13 && !nvn_unimpl_count("occl", "slots_exhausted"));
+        g_fake_occ_per_draw = 0;
+    }
     g_flag_diag_store_dc = g_flag_diag_load_dc = 0;
     CHECK(g_gdraws == draws && g_draw_outside == 0);   // 切与不切画的笔数一样，每笔都在通道里
     return g_ncd;
 }
+#ifdef S2A_TEST_ANDROID_SPLIT
+// 两条通道内切段路径都要给后续强制提交留出空间。最后一组故意把暂存提前交到 +59。
+static void t_pass_budget(void) {
+    const uint64_t cap = rp_pre_stg_cap;
+    const int idle = rp_split_idle_pass_draws, limit = rp_split_pass_draws;
+    const int split = g_test_split_override;
+    pass_fresh();
+    tex_t a = mk_tex(171, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+    const tex_t *rt[] = {&a};
+    stream s = {0}; q_env(&s); put_set_rt_n(&s, rt, 1, NULL);
+    q_draw(&s); q_draw(&s); end(&s);
+    g_test_split_override = 0; g_test_jit = 0;
+    rp_pre_stg_cap = 256;
+    submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+    for (int early = 0; early <= 1; ++early) {
+        rp_split_pass_draws = early ? 0 : 1;
+        rp_split_idle_pass_draws = early ? 1 : 0;
+        for (int arm = 0; arm < 3; ++arm) {
+            const int mid = arm == 2 ? 59 : 47;
+            const int pending = arm != 0;
+            nvn_be_sub_begin();
+            const uint64_t base = rp_sub_fence() - 64, cuts = rp_pre_cap_cuts();
+            CHECK(rp_pre_cmd() == &g_fake_pre);
+            for (int i = 0; i < mid - !pending; ++i) {
+                g_fake_pre.stg = rp_pre_stg_cap;
+                CHECK(rp_pre_cmd() == &g_fake_pre && !g_fake_pre.stg);
+                fake_complete(NVN_GPU_DONE_OK);
+            }
+            CHECK(rp_pre_cap_cuts() == cuts + mid - !pending);
+            if (!pending) { CHECK(rp_pre_flush() == base + mid); fake_complete(NVN_GPU_DONE_OK); }
+            CHECK(g_last_signal == base + mid);
+            const int start = g_main_commits;
+            nvn_be_exec(s.b);
+            CHECK(g_main_commits == start + !pending);
+            CHECK(rp_pre_cmd() && rp_pre_flush() == base + mid + !pending + 1);
+            nvn_be_sub_commit(); CHECK(g_last_signal == base + 64);
+            fake_complete(NVN_GPU_DONE_OK);
+        }
+    }
+    rp_pre_stg_cap = cap; rp_split_idle_pass_draws = idle; rp_split_pass_draws = limit;
+    g_test_split_override = split; g_test_jit = -1; pass_fresh();
+}
+
+// 同次提交前 2047 个槽各画一笔，再用最后一个槽连续画 601 笔。两种切点都不能丢末笔。
+static void t_last_occl_slot(void) {
+    const int idle = rp_split_idle_pass_draws, limit = rp_split_pass_draws, split = g_test_split_override;
+    for (int early = 0; early <= 1; ++early) {
+        pass_fresh();
+        g_test_split_override = 0; g_test_jit = 0;
+        rp_split_idle_pass_draws = 0; rp_split_pass_draws = early ? 0 : 600;
+        tex_t a = mk_tex(172, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+        tex_t b = mk_tex(173, 0x4000, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+        const tex_t *aa[] = {&a}, *bb[] = {&b};
+        uint64_t samples[2] = {~0ull, 0};
+        stream h = {0}, one = {0}, last = {0}, chunk = {0}, tail = {0};
+        q_env(&h); put_set_rt_n(&h, aa, 1, NULL);
+        q_counter(&h, OP_RESET_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, NULL); q_draw(&h); end(&h);
+        submit1(&h); fake_complete(NVN_GPU_DONE_OK);
+        q_counter(&one, OP_RESET_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, NULL); q_draw(&one); end(&one);
+        put_set_rt_n(&last, bb, 1, NULL); q_counter(&last, OP_RESET_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, NULL); end(&last);
+        for (int i = 0; i < 40; ++i) q_draw(&chunk);
+        end(&chunk);
+        q_draw(&tail); q_counter(&tail, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, samples); end(&tail);
+        g_fake_occ_per_draw = 13;
+        g_fake_cut_ok = 0;   // 前 2047 笔不切，确保最后的切点从同一段出发
+        const int start = g_main_commits;
+        nvn_be_sub_begin(); nvn_be_exec(h.b);
+        for (int i = 1; i < FAKE_OCC_SLOTS - 1; ++i) nvn_be_exec(one.b);
+        CHECK(g_fake_cmd.occ_n == FAKE_OCC_SLOTS - 1);
+        nvn_be_exec(last.b); g_fake_cut_ok = 1;
+        rp_split_idle_pass_draws = early ? FAKE_OCC_SLOTS - 1 + 600 : 0;
+        for (int i = 0; i < 15; ++i) nvn_be_exec(chunk.b);
+        CHECK(g_fake_cmd.occ_cur == FAKE_OCC_SLOTS - 1);
+        nvn_be_exec(tail.b); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_main_commits == start + 1);
+        CHECK(!nvn_unimpl_count("occl", "slots_exhausted"));
+        CHECK(samples[0] == 601u * 13);
+        g_fake_occ_per_draw = 0;
+    }
+    rp_split_idle_pass_draws = idle; rp_split_pass_draws = limit;
+    g_test_split_override = split; g_test_jit = -1; pass_fresh();
+}
+
+static void t_jit_split(void) {
+    extern uint64_t rp_test_split_ns;
+    const int old_split = g_test_split_override;
+    uint64_t pf[RP_PERF_N];
+    pass_fresh();
+    tex_t a = mk_tex(111, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+    tex_t b = mk_tex(112, 0x4000, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+    const tex_t *aa[] = {&a}, *bb[] = {&b};
+    stream pair = {0};
+    q_env(&pair); put_set_rt_n(&pair, aa, 1, NULL); q_draw(&pair);
+    put_set_rt_n(&pair, bb, 1, NULL); q_draw(&pair); end(&pair);
+    submit1(&pair); fake_complete(NVN_GPU_DONE_OK);
+    rp_test_split_ns = 1000000000;
+    g_test_split_override = 64;
+    // 冷槽未达笔数不交段。给下帧留下 R=20ms、G=2ms。
+    nvn_be_set_frame(100); nvn_be_sub_begin(); rp_perf_take(pf);
+    int start = g_main_commits;
+    rp_test_split_ns += 3000000; nvn_be_exec(pair.b); nvn_be_exec(pair.b);
+    CHECK(g_main_commits == start);
+    rp_test_split_ns += 17000000; nvn_be_sub_commit();
+    g_seg_i = 0; g_nseg_t = 1; g_seg_t[0][0] = 1000000; g_seg_t[0][1] = 3000000;
+    fake_complete(NVN_GPU_DONE_OK); g_seg_i = g_nseg_t = 0;
+    rp_perf_take(pf); CHECK(!pf[RP_PERF_SPLIT_IDLE]);
+    // 热槽达到笔数后仍等 kick，放行后恢复正常笔数切点。
+    g_test_split_override = 1;
+    nvn_be_set_frame(101); nvn_be_sub_begin(); start = g_main_commits;
+    rp_test_split_ns += 3000000; nvn_be_exec(pair.b); CHECK(g_main_commits == start);
+    rp_test_split_ns += 17000000; nvn_be_exec(pair.b); CHECK(g_main_commits > start);
+    start = g_main_commits; g_test_split_override = 64;
+    rp_test_split_ns += 3000000; nvn_be_exec(pair.b); CHECK(g_main_commits == start);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    // 暂存达到上限时，下一次索取前置段会提前提交。热槽已到交段时间，
+    // 仍要把待发的前置段算进预算，给落回和遮挡复位留出最后 16 个值。
+    const uint64_t old_cap = rp_pre_stg_cap;
+    rp_pre_stg_cap = 256;
+    g_test_split_override = 1;
+    for (int cuts = 46; cuts <= 47; ++cuts) {
+        nvn_be_set_frame(102 + cuts); nvn_be_sub_begin(); rp_perf_take(pf);
+        const uint64_t end_signal = rp_sub_fence(), before = rp_pre_cap_cuts();
+        start = g_main_commits;
+        CHECK(rp_pre_cmd() == &g_fake_pre);
+        for (int i = 0; i < cuts; ++i) {
+            g_fake_pre.stg = rp_pre_stg_cap;
+            CHECK(rp_pre_cmd() == &g_fake_pre && !g_fake_pre.stg);
+            CHECK(g_last_signal == end_signal - 64 + i + 1);
+            fake_complete(NVN_GPU_DONE_OK);
+        }
+        CHECK(rp_pre_cap_cuts() - before == (uint64_t)cuts);
+        rp_test_split_ns += 3000000; nvn_be_exec(pair.b);
+        CHECK(g_main_commits == start);
+        rp_test_split_ns += 17000000; nvn_be_exec(pair.b); rp_perf_take(pf);
+        CHECK(g_main_commits == start + (cuts == 46));
+        CHECK(pf[RP_PERF_SPLIT_RESERVED] && g_last_signal < end_signal);
+        nvn_be_sub_commit(); CHECK(g_last_signal == end_signal);
+        fake_complete(NVN_GPU_DONE_OK);
+    }
+    rp_pre_stg_cap = old_cap;
+    // 显式关闭预测时，达到笔数立即交段。
+    g_test_jit = 0; nvn_be_set_frame(150); nvn_be_sub_begin(); start = g_main_commits;
+    nvn_be_exec(pair.b); CHECK(g_main_commits > start);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    // 60 帧档：录制 12 ms，执行 8 ms，首个交段应等到第 6 ms。每次用同一帧内槽号，
+    // 3 ms 和 7 ms 各观察一次。尖刺不进均值，有效样本打断缺样序列，连续三次缺样才回到冷槽。
+    g_test_jit = -1;
+    pass_fresh(); submit1(&pair); fake_complete(NVN_GPU_DONE_OK);
+    static const struct { int rec_ms, gpu_ms, hold; } cases[] = {
+        {12, 8, 0}, {201, 8, 1}, {12, 201, 1}, {12, 0, 1}, {12, 0, 1},
+        {12, 8, 1}, {12, 0, 1}, {12, 0, 1}, {12, 0, 1}, {12, 8, 0},
+    };
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        nvn_be_set_frame(200 + i); nvn_be_sub_begin();
+        start = g_main_commits;
+        rp_test_split_ns += 3000000; nvn_be_exec(pair.b);
+        CHECK((g_main_commits == start) == cases[i].hold);
+        rp_test_split_ns += 4000000; nvn_be_exec(pair.b);
+        CHECK(g_main_commits > start);
+        rp_test_split_ns += (cases[i].rec_ms - 7) * 1000000ull;
+        nvn_be_sub_commit();
+        CHECK(g_npend > 0 && g_npend <= 8);
+        g_seg_i = 0; g_nseg_t = cases[i].gpu_ms ? g_npend : 0;
+        for (int j = 0; j < g_nseg_t; ++j) {
+            const uint64_t duration = cases[i].gpu_ms * 1000000ull;
+            g_seg_t[j][0] = 1 + j * duration / g_nseg_t;
+            g_seg_t[j][1] = 1 + (j + 1) * duration / g_nseg_t;
+        }
+        fake_complete(NVN_GPU_DONE_OK); g_seg_i = g_nseg_t = 0;
+    }
+    g_test_jit = -1; g_test_split_override = old_split;
+    rp_test_split_ns = 0; nvn_be_set_frame(0); pass_fresh();
+}
+#endif
 static void t_split_long_pass(void) {
     const int keep = rp_split_pass_draws, keep_max = rp_split_pass_max;
-    const int keep_idle = rp_split_idle_pass_draws; rp_split_idle_pass_draws = 0;   // 本地显卡空闲交段（缺省 64 笔）关掉，只量上游按笔数切
+    const int keep_idle = rp_split_idle_pass_draws; rp_split_idle_pass_draws = 0;   // 本地显卡空闲交段关掉，只量上游按笔数切
     CHECK(keep == 600 && keep_max == 8);   // 缺省：每段 600 笔、每次提交最多切 8 次
     rp_split_pass_draws = 12;
     CHECK(sp_run(SP_PLAIN, 40) == 4 && g_cd[0] == 12 && g_cd[1] == 24 && g_cd[2] == 36 && g_cd[3] == 40);
@@ -8911,7 +9103,12 @@ static void t_split_long_pass(void) {
     g_flag_split_pass = 0; CHECK(sp_run(SP_PLAIN, 40) == 1 && g_npd == 1); g_flag_split_pass = -1;   // 开关 0 = 关
     CHECK(sp_run(SP_MSAA, 40) == 1 && g_npd == 1);
     CHECK(sp_run(SP_SHADOW, 40) == 1 && g_npd == 1);
+#ifdef S2A_TEST_ANDROID_SPLIT
+    CHECK(sp_run(SP_OCC, 40) == 4);
+    g_test_occ = 0;
+#endif
     CHECK(sp_run(SP_OCC, 40) == 1);
+    g_test_occ = -1;
     CHECK(sp_run(SP_DIAG_STORE, 40) == 1 && g_npd == 1);
     CHECK(sp_run(SP_DIAG_LOAD, 40) == 1 && g_npd == 1);
     rp_split_pass_draws = keep;   // 缺省值原样：1300 笔
@@ -15940,6 +16137,11 @@ int main(int argc, char **argv) {
     t_split_pass();
     t_split_pass_occl();
     t_split_long_pass();
+#ifdef S2A_TEST_ANDROID_SPLIT
+    t_pass_budget();
+    t_last_occl_slot();
+    t_jit_split();
+#endif
     t_pass_fresh_zero();
     t_clear_skip_zero();
     t_frame_overlap();

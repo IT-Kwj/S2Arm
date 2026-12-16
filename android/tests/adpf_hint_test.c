@@ -23,6 +23,8 @@ static int creates, reports, closes, updates, fail_report, fail_create, fail_upd
 static int active_during_report;
 static uint64_t gpu_session_during_report;
 static int enabled = 1;
+static const char *target_win_property = "";
+const char *s2a_adpf_test_target_win(void) { return target_win_property; }
 static int device_api = 36;
 int s2a_adpf_test_device_api(void) { return device_api; }
 int s2a_adpf_test_enabled(void) { return enabled; }
@@ -402,6 +404,12 @@ static void test_target(void) {
     CHECK(creates == c0 + 1 && created_target == 25000000);
     frame(10100, 20, 16666667);                                    // 回到 60 帧档：目标跟着收紧到 12,500,000
     CHECK(updated_target == 12500000);
+    // 无属性时 60 帧周期保留至 5 秒边界。窗口按帧末时刻计，过期时立即恢复 30 帧目标。
+    const int previous = updates;
+    frame(15099, 20, 33333334);
+    CHECK(updates == previous);
+    frame(15100, 20, 33333334);
+    CHECK(updates == previous + 1 && updated_target == 25000000);
     s2a_android_session_period_reset();
 }
 
@@ -739,7 +747,9 @@ static void test_adaptive_60fps_headroom(void) {
 }
 
 int main(void) {
+    target_win_property = "0";   // 关闭滑窗，单独验证逐帧切换和 update 失败后的重试
     test_lifecycle();
+    target_win_property = "";
     test_pipeline_refused();
     test_pipeline_step_down();
     test_pipeline_all_refused();

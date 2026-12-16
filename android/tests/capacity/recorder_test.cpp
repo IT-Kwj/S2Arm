@@ -34,6 +34,7 @@ int main(int argc,char **argv) {
     assert(!mkdir(root.c_str(),0700));
     setenv("S2A_TEST_CPU_ROOT",root.c_str(),1);
     setenv("S2A_TEST_DEBUG_GATE","1",1);
+    setenv("S2A_DEBUG_CAPACITY_AFFINITY","split",1);
     cpu_set_t full; assert(!sched_getaffinity(0,sizeof(full),&full));
     CPU_ZERO(&allowed); CPU_ZERO(&main_mask); CPU_ZERO(&recorder_mask);
     std::vector<int> ids;

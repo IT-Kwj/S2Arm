@@ -1,6 +1,8 @@
 #define _GNU_SOURCE 1
 #include "../../native/capacity_affinity.h"
 #include <sched.h>
+#include <pthread.h>
+#include <initializer_list>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <cerrno>
@@ -10,6 +12,12 @@
 #include <cassert>
 #include <atomic>
 static int configured_cpus = 3;
+static int samplers;
+extern "C" int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+extern "C" int __wrap_pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), void *arg) {
+    ++samplers;
+    return __real_pthread_create(t,a,fn,arg);
+}
 extern "C" long __real_sysconf(int);
 extern "C" long __wrap_sysconf(int name) noexcept {
     return name == _SC_NPROCESSORS_CONF ? configured_cpus : __real_sysconf(name);
@@ -26,6 +34,30 @@ static void capacity(const char *root, int cpu, int value) {
  char dir[512],path[512];std::snprintf(dir,sizeof(dir),"%s/cpu%d",root,cpu);mkdir(dir,0700);
  std::snprintf(path,sizeof(path),"%s/cpu%d/cpu_capacity",root,cpu);FILE *f=std::fopen(path,"w");assert(f);std::fprintf(f,"%d\n",value);std::fclose(f);
 }
+static void explicit_mode(const char *mode) {
+    setenv("S2A_TEST_DEBUG_GATE","1",1);
+    setenv("S2A_DEBUG_CAPACITY_AFFINITY",mode,1);
+    s2a_capacity_test_reset_mode();
+}
+static void observe_both(unsigned allowed) {
+    mask = allowed;
+    const int writes = sets.load(), started = samplers;
+    s2a_capacity_enter(1);   // 录制线程也可能先注册
+    s2a_capacity_enter(0);
+    s2a_capacity_check();
+    s2a_capacity_foreground(0);
+    s2a_capacity_foreground(1);
+    s2a_capacity_leave(0);
+    s2a_capacity_leave(1);
+    assert(mask == allowed && sets == writes && samplers == started);
+}
+static void expect_mask(int role, unsigned expected) {
+    mask = 0xff;
+    s2a_capacity_enter(role);
+    assert(mask == expected);
+    s2a_capacity_leave(role);
+    assert(mask == 0xff);
+}
 int main(int argc,char **argv) {
  char root[]="/tmp/s2a-capacity-XXXXXX";assert(mkdtemp(root));setenv("S2A_TEST_CPU_ROOT",root,1);
  capacity(root,0,256);capacity(root,1,512);capacity(root,2,1024);
@@ -33,11 +65,23 @@ int main(int argc,char **argv) {
      if (!std::strcmp(argv[1], "tiers")) {
          configured_cpus = 8;
          for (int cpu=0; cpu<8; ++cpu) capacity(root,cpu,cpu<4 ? 256 : cpu<7 ? 750 : 1024);
-         mask = 0xff;
-         s2a_capacity_enter(1);
-         assert(mask == 0x70 && "recorder must use CPUs 4,5,6");
-         s2a_capacity_leave(1);
-         assert(mask == 0xff);
+         observe_both(0xff);
+         s2a_capacity_test_reset_mode();
+         observe_both(0x71);   // 允许集合看不到顶核，仍按完整拓扑选缺省
+         s2a_capacity_test_reset_mode();
+         observe_both(0x81);
+         setenv("S2A_TEST_DEBUG_GATE","1",1);
+         setenv("S2A_DEBUG_CAPACITY_AFFINITY","split",1);
+         observe_both(0xff);   // 首次注册后不再读覆盖
+         explicit_mode("0"); observe_both(0xff);
+         assert(samplers == 0);
+         explicit_mode("1"); expect_mask(0,0x80); expect_mask(1,0x80);
+         explicit_mode("top2grp"); expect_mask(0,0xf0); expect_mask(1,0xf0);
+         for (const char *mode : {"split2","split"}) {
+             explicit_mode(mode);
+             expect_mask(0,0x80); expect_mask(1,0x70);
+         }
+         assert(samplers > 0);   // 显式绑核档确实启动过采样，验证计数桩
          mask = 0x91;  // Only one middle-tier CPU is allowed.
          s2a_capacity_enter(1);
          assert(mask == 0x10);
@@ -48,6 +92,19 @@ int main(int argc,char **argv) {
          s2a_capacity_enter(1);
          s2a_capacity_leave(1);
          assert(mask == 0x81 && sets == writes);
+     } else if (!std::strcmp(argv[1], "other-tiers")) {
+         configured_cpus = 8;
+         for (int cpu=0; cpu<8; ++cpu) capacity(root,cpu,cpu<7 ? 500 : 1024);
+         expect_mask(0,0x80); expect_mask(1,0x7f);   // 两档单顶
+         s2a_capacity_test_reset_mode();
+         for (int cpu=0; cpu<7; ++cpu) capacity(root,cpu,cpu<2 ? 256 : cpu<5 ? 500 : 750);
+         expect_mask(0,0x80); expect_mask(1,0x60);   // 四档、次档仅两个核，不做整合
+         s2a_capacity_test_reset_mode();
+         capacity(root,4,750);
+         expect_mask(0,0x70); expect_mask(1,0x70);   // 四档整合
+         s2a_capacity_test_reset_mode();
+         capacity(root,2,256); capacity(root,3,256); capacity(root,6,1024);
+         expect_mask(0,0x80); expect_mask(1,0x30);   // 三档双顶
      } else if (!std::strcmp(argv[1], "oryon")) {
          // 6+2 同构两档（同一种核只差主频：3.63 / 4.61 GHz，算力 1024×3.63/4.61≈806）：主线程进 6+2 计划，落在 cpu2-5
          configured_cpus = 8;
@@ -64,6 +121,7 @@ int main(int argc,char **argv) {
          s2a_capacity_leave(0);
          assert(mask == 0xff);
      } else if (!std::strcmp(argv[1], "topology")) {
+         explicit_mode("split");
          mask = 3;  // Highest-capacity CPU 2 is configured but currently unavailable.
          s2a_capacity_enter(1);
          assert(mask == 2 && "recorder must keep the middle tier when the top CPU is unavailable");
@@ -94,9 +152,9 @@ int main(int argc,char **argv) {
      }
      return 0;
  }
- // The production default pins the maximum group even with a stale debug override.
+ // 调试入口关闭时忽略残留的 split2，三档单顶不绑核。
  setenv("S2A_DEBUG_CAPACITY_AFFINITY","split2",1);
- s2a_capacity_enter(0); assert(mask==4 && sets==1); s2a_capacity_leave(0); assert(mask==7 && sets==2);
+ observe_both(7);
  capacity(root,0,512);capacity(root,1,1024);
  sets=gets=0; setenv("S2A_TEST_DEBUG_GATE","1",1); s2a_capacity_test_reset_mode();
  setenv("S2A_DEBUG_CAPACITY_AFFINITY","0",1);

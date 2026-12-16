@@ -17,6 +17,8 @@
 #include <string.h>
 #include <stdio.h>
 #ifndef S2A_ADPF_TEST
+#include <stdbool.h>
+#include "debug_gate.h"
 #include <dirent.h>
 #include <dlfcn.h>
 #include <stdlib.h>
@@ -368,8 +370,32 @@ static uint64_t scan_prev_ns;
 int s2a_adpf_session_active(void) {
     return atomic_load_explicit(&session_active, memory_order_relaxed);
 }
+// mu 内维护近 5 秒的递增候选队列，相同周期只留最新一帧。最小值过期后次小值接替。
+static int target_win;
+enum { WIN_CAP = 1024 };
+static struct { uint64_t at; int64_t period; } win[WIN_CAP];
+static unsigned win_head, win_len;
+static int64_t target_min_locked(uint64_t now, int64_t period) {
+    while (win_len && now - win[win_head].at >= 5000000000ULL) {
+        win_head = (win_head + 1) % WIN_CAP; win_len--;
+    }
+    while (win_len && win[(win_head + win_len - 1) % WIN_CAP].period >= period) win_len--;
+    if (win_len == WIN_CAP) { win_head = (win_head + 1) % WIN_CAP; win_len--; }
+    unsigned tail = (win_head + win_len++) % WIN_CAP;
+    win[tail].at = now; win[tail].period = period;
+    return win[win_head].period;
+}
 static int enabled_locked(uint64_t now) {
     if (!property_checked || now < property_checked || now - property_checked >= 1000000000ULL) {
+#ifdef S2A_ADPF_TEST
+        extern const char *s2a_adpf_test_target_win(void);
+        const char *v = s2a_adpf_test_target_win();
+#else
+        char v[PROP_VALUE_MAX] = {0};
+        if (s2a_debug_entries_open()) __system_property_get("debug.s2a.adpf_target_win", v);
+#endif
+        target_win = strcmp(v, "0") != 0;
+        if (!target_win || now < property_checked) win_len = 0;
         int was = enabled;
         enabled = platform_enabled(); property_checked = now;
         if (was != enabled) ADPF_LOG("[s2a-adpf] enabled=%d (debug.s2a.adpf)", enabled);
@@ -385,6 +411,7 @@ static void log_stats_locked(void) {
              session_tid, session_max_cap, nmembers, stats.report2, stats.report2_fail);
 }
 static void close_locked(void) {
+    win_len = 0;
     if (s2a_adpf_gpu_session()) {
         pthread_mutex_lock(&gpu_mu);
         atomic_store_explicit(&gpu_session, 0, memory_order_release);
@@ -676,6 +703,7 @@ void s2a_adpf_frame_end(int64_t target_ns, uint64_t seq) {
         if (!force_pipeline) cap &= ~CAP_PIPELINE;
     }
 #endif
+    if (target_win) target_ns = target_min_locked(now, target_ns);
     const int64_t tight_target = s2a_adpf_target_ns(target_ns);
     int64_t adpf_target = tight_target;
     // Adaptive headroom for 60 FPS (<=20ms period): ignore harmless 1-2ms Choreographer vsync jitter

@@ -97,17 +97,17 @@ int nvn_plat_flag(const char *name, int dflt);
 // 宿主回放用例 t_nvn_replay 编 Android 笔数以覆盖提交边界；t_nvn_replay_split300 不带该宏，核非安卓缺省 300。
 #if defined(__ANDROID__) || defined(S2A_TEST_ANDROID_SPLIT)
 #define NVK_SPLIT_DRAWS_DEFAULT 64
+#define NVK_JIT_KICK_DEFAULT 1
 #else
 #define NVK_SPLIT_DRAWS_DEFAULT 300
+#define NVK_JIT_KICK_DEFAULT 0
 #endif
 #define NVK_SPLIT_IDLE_DEFAULT 0
 
 // 显卡空闲时通道中间交段（rp_exec.c sub_split_pass，nvk_split_idle_pass 笔数）：
-//   鸿蒙 64；安卓 128（放开活动遮挡跨段续计，单次提交最多 8 次上限不变；调试包可用 debug.s2a.nvk_split_idle_pass=0 回退）；其余平台缺省关。
+//   鸿蒙 64，安卓和其余平台缺省关。安卓调试包设 128 可恢复原来的空闲交段阈值。
 #if defined(__OHOS__)
 #define NVK_SPLIT_IDLE_PASS_DEFAULT 64
-#elif defined(__ANDROID__)
-#define NVK_SPLIT_IDLE_PASS_DEFAULT 128
 #else
 #define NVK_SPLIT_IDLE_PASS_DEFAULT 0
 #endif

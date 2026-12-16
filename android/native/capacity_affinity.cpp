@@ -76,7 +76,7 @@ std::string mask_string(const cpu_set_t *mask, size_t bytes) {
     }
     return out.empty()?"-":out;
 }
-// Production defaults to split. Debug mode may explicitly disable or select another strategy.
+// 缺省在首次注册时按完整容量拓扑决定，显式 split 仍可复测原策略。
 const char *read_capacity_mode() {
     if (s2a_debug_entries_open()) {
         const char *v = std::getenv("S2A_DEBUG_CAPACITY_AFFINITY");
@@ -88,7 +88,7 @@ const char *read_capacity_mode() {
             if (!std::strcmp(v,"top2grp")) return "top2grp";
         }
     }
-    return "split";
+    return "default";
 }
 // pthread_create can be called before debug_env is installed. Observe without
 // freezing until the first guest role registers after debug environment seal.
@@ -146,11 +146,10 @@ void apply(Slot &s,int role) {
   try {
     if (!s.tid || s.applied || s.external) return;
     const char *mode=capacity_mode();
-    const bool act=enabled();
     auto failed=[&](const char *reason,int error) {
         placement_log("[s2a-capacity] role=%d tid=%d mode=%s role0_mask=? role1_mask=? actual=? result=%s errno=%d",
                       role,s.tid,mode,reason,error);
-        if (act && foreground && !stopping && !topology_failed) fallback_to_mode0(role,s.tid,reason,error); else clear(s);
+        if (enabled() && foreground && !stopping && !topology_failed) fallback_to_mode0(role,s.tid,reason,error); else clear(s);
     };
     long cpus=sysconf(_SC_NPROCESSORS_CONF);
     if(cpus<=0 || cpus>65536) { failed("cpu-count",EINVAL); return; }
@@ -184,6 +183,15 @@ void apply(Slot &s,int role) {
     // Consolidating onto second_tier keeps prime (X4) and secondary midB rail completely idle.
     std::set<unsigned> tiers_set;
     for (const auto &c_ : cap) if (c_.capacity > 0) tiers_set.insert(c_.capacity);
+    if (!std::strcmp(mode,"default")) {
+        // 三档单顶核上，主线程与回放线程会争用唯一的顶核。两角色均保留原掩码，
+        // 复用显式 0 的观察路径，不启动放核采样，也不把策略选择记作拓扑失败。
+        mode = tiers_set.size() == 3 && groups.first.size() == 1 ? "0" : "split";
+        frozen_mode.store(mode,std::memory_order_release);
+        placement_log("[s2a-capacity] requested=default effective=%s tiers=%zu highest_count=%zu",
+                      mode,tiers_set.size(),groups.first.size());
+    }
+    const bool act=enabled();
     const bool consolidate_4tier = tiers_set.size() >= 4 && groups.second.size() >= 3;
     const bool consolidate_2tier_oryon = !consolidate_4tier && oryon_6p2(tiers_set, groups.first.size(), groups.second.size());
     std::vector<unsigned> oryon_fg;

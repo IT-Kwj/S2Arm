@@ -61,13 +61,16 @@ static struct {
     _Atomic int g_dq_opt;
     _Atomic int g_dq_stat;
     _Atomic int g_dq_spin;
+    _Atomic int batch;
     _Atomic int g_dq_poll_us;
     _Atomic uint64_t g_dq_wake_bytes;
 } g_dq_config = {.g_dq_opt = 1, .g_dq_spin = 200};
 static struct {
-    _Alignas(64) _Atomic uint32_t g_dq_pl;   // 从 dq_rec_begin 到 dq_rec_end 持有
-    uint64_t g_dq_w;
-    uint64_t g_dq_rd_cached;               // 只在生产者锁内读写
+    _Alignas(64) _Atomic uint32_t g_dq_pl;   // 慢路从 dq_rec_begin 到 dq_rec_end 持有，快路由 owner + busy 保护
+    _Atomic unsigned owner;
+    unsigned pending, fast;
+    uint64_t g_dq_w;   // 单写者，推进时用松序原子写，供 pending 旁读；录制线程仍只读已发布位置
+    uint64_t g_dq_rd_cached;               // 只由拥有写权的生产者读写
     _Atomic uint64_t g_dq_pub;
     uint64_t g_dq_recs;                    // 单写者，诊断可并发读
 } g_dq_producer;
@@ -291,6 +294,70 @@ static inline void dq_pl_unlock(void) {
     atomic_store_explicit(&g_dq_pl, 0u, memory_order_release);
 }
 
+// 同一生产者可以保留写权，但不能跨调用持有不可抢占的锁。慢路持 pl 先撤销写权，
+// 只等已经进入的那条写完。槽位不复用、不指向 TLS，线程退出也能收尾，超出的线程走逐条发布。
+enum { DQ_WRITERS = 64 };
+static _Atomic unsigned dq_writer_count;
+static _Atomic int dq_busy[DQ_WRITERS + 1];
+static _Thread_local unsigned dq_writer;
+
+static void dq_batch_reclaim(void) {   // 已持 pl
+    unsigned old = atomic_exchange(&g_dq_producer.owner, 0);
+    if (!old) return;
+    while (atomic_load(&dq_busy[old])) dq_cpu_pause();
+    if (g_dq_producer.pending) {
+        atomic_store(&g_dq_pub, g_dq_w);
+        g_dq_producer.pending = 0;
+    }
+}
+
+static void dq_batch_enter(size_t need) {
+    if (!dq_writer) dq_writer = atomic_fetch_add(&dq_writer_count, 1) + 1;
+    if (dq_writer <= DQ_WRITERS && atomic_load(&g_dq_producer.owner) == dq_writer) {
+        // 两侧均用 seq_cst：撤权方看见 busy，或本线程复查发现写权已撤。
+        atomic_store(&dq_busy[dq_writer], 1);
+        if (atomic_load(&g_dq_producer.owner) == dq_writer &&
+            g_dq_w % dq_RING + need <= dq_RING && g_dq_w + need - g_dq_rd_cached <= dq_RING) {
+            g_dq_producer.fast = dq_writer;
+            return;
+        }
+        atomic_store(&dq_busy[dq_writer], 0);
+    }
+    dq_pl_lock();
+    dq_batch_reclaim();   // 换线程、回绕和环满等待前先发布，快路绝不等录制线程腾空间
+}
+
+static void dq_batch_leave(void) {
+    unsigned fast = g_dq_producer.fast;
+    if (fast) {
+        g_dq_producer.fast = 0;
+        atomic_store(&dq_busy[fast], 0);
+    } else {
+        if (dq_writer <= DQ_WRITERS) atomic_store(&g_dq_producer.owner, dq_writer);
+        dq_pl_unlock();
+    }
+}
+
+static int dq_batch_small(const dq_rec_hdr *h) {
+    if (h->size > 4096) return 0;
+    switch (h->op) {
+    case OP_vkCmdBindPipeline: case OP_vkCmdBindDescriptorSets: case OP_vkCmdBindVertexBuffers:
+    case OP_vkCmdBindIndexBuffer: case OP_vkCmdPushConstants: case OP_vkCmdSetViewport:
+    case OP_vkCmdSetScissor: case OP_vkCmdSetBlendConstants: case OP_vkCmdSetStencilReference:
+    case OP_vkCmdSetStencilCompareMask: case OP_vkCmdSetStencilWriteMask: case OP_vkCmdSetDepthBias:
+    case OP_vkCmdSetLineWidth: case OP_vkCmdSetCullModeEXT: case OP_vkCmdSetFrontFaceEXT:
+    case OP_vkCmdSetDepthBiasEnableEXT: case OP_vkCmdSetPrimitiveRestartEnableEXT:
+    case OP_vkCmdSetPatchControlPointsEXT: case OP_vkCmdSetPolygonModeEXT:
+    case OP_vkCmdSetRasterizationSamplesEXT: case OP_vkCmdSetDepthClampEnableEXT:
+    case OP_vkCmdSetDepthClipNegativeOneToOneEXT: case OP_vkCmdSetDepthTestEnableEXT:
+    case OP_vkCmdSetDepthWriteEnableEXT: case OP_vkCmdSetDepthCompareOpEXT:
+    case OP_vkCmdSetDepthBoundsTestEnableEXT: case OP_vkCmdSetStencilTestEnableEXT:
+    case OP_vkCmdSetStencilOpEXT:
+        return 1;
+    default: return 0;   // draw、dispatch、屏障、结束通道、提交等均立即发布
+    }
+}
+
 enum { DQ_POLL_MAX_US = 2000 };
 // 诊断读数（nvk_diag 的 GPUTIME 位 开着才计；backend_vulkan_wsi.inc 随「对象读数」每 300 帧打一行）
 enum { DQS_SLEEP, DQS_TMO, DQS_TMO_WORK, DQS_WAKE, DQS_DRAIN_WAIT, DQS_DRAIN_NS, DQS_N };   // 录制线程进睡眠次数 / 定时醒次数 / 其中醒来发现有活的次数 / 生产者真去叫醒的次数 / 清空要等的次数 / 清空等待总纳秒
@@ -363,6 +430,11 @@ static void dq_wake(void) { if (atomic_load(&g_dq_sleeping)) { DQ_ST(DQS_WAKE, 1
 static void vk_dq_drain(void) {
     atomic_fetch_add_explicit(&g_dq_drain_calls, 1, memory_order_relaxed);
     if (!g_dq_ring) return;
+    if (atomic_load_explicit(&g_dq_config.batch, memory_order_relaxed)) {
+        dq_pl_lock();
+        dq_batch_reclaim();
+        dq_pl_unlock();
+    }
     uint64_t w = atomic_load(&g_dq_pub);   // 到此刻已经写完的记录（原文在自旋锁里读写位置；这里读已发布的位置，免得开关关着时每个调用都过一次锁。别的线程正写到一半的那条不算，它那次调用还没返回）
     if (atomic_load_explicit(&g_dq_rd, memory_order_acquire) >= w) return;
     const int st_on = atomic_load_explicit(&g_dq_stat, memory_order_relaxed);
@@ -393,7 +465,8 @@ done:
 static void *dq_rec_begin(uint32_t op, VkCommandBuffer cb, size_t n) {   // room for a record with n bytes after its header
     size_t need = (sizeof(dq_rec_hdr) + n + 15) & ~(size_t)15;   // 16-byte records: the ring's end always has room for a whole header
     if (need > dq_RING / 4) return NULL;   // (no call copies that much: such a call is made directly)
-    dq_pl_lock();   // released by dq_rec_end
+    if (atomic_load_explicit(&g_dq_config.batch, memory_order_relaxed)) dq_batch_enter(need);
+    else dq_pl_lock();   // released by dq_rec_end
     size_t off = (size_t)(g_dq_w % dq_RING);
     // 上次 acquire 到的读位置只会落后。按它算还有空间时不必读另一核的缓存行。
     // 保留两个环满循环的原文和缩进，供覆盖等待及唤醒的变异用例使用。
@@ -412,7 +485,7 @@ static void *dq_rec_begin(uint32_t op, VkCommandBuffer cb, size_t n) {   // room
             }
             g_dq_rd_cached = atomic_load_explicit(&g_dq_rd, memory_order_acquire);
         }
-        dq_rec_hdr *h = (dq_rec_hdr *)(g_dq_ring + off); h->op = OP_WRAP; h->size = (uint32_t)(dq_RING - off); g_dq_w += dq_RING - off; atomic_store_explicit(&g_dq_pub, g_dq_w, memory_order_release); off = 0;
+        dq_rec_hdr *h = (dq_rec_hdr *)(g_dq_ring + off); h->op = OP_WRAP; h->size = (uint32_t)(dq_RING - off); __atomic_store_n(&g_dq_w, g_dq_w + dq_RING - off, __ATOMIC_RELAXED); atomic_store_explicit(&g_dq_pub, g_dq_w, memory_order_release); off = 0;
     }
     if (__builtin_expect(g_dq_w + need - g_dq_rd_cached > dq_RING, 0)) {
         const uint64_t rw1_ = (__builtin_expect(atomic_load_explicit(&g_dq_hitch_log, memory_order_relaxed), 0) &&
@@ -432,10 +505,22 @@ static void *dq_rec_begin(uint32_t op, VkCommandBuffer cb, size_t n) {   // room
     return h + 1;
 }
 static void dq_rec_end(void *payload) {
-    dq_rec_hdr *h = (dq_rec_hdr *)payload - 1; g_dq_w += h->size; __atomic_store_n(&g_dq_recs, g_dq_recs + 1, __ATOMIC_RELAXED);   // 自旋锁里：写者只有一个，读者（用例 / 读数）用原子读
-    const uint64_t w = g_dq_w;
+    dq_rec_hdr *h = (dq_rec_hdr *)payload - 1;
+    const uint64_t w = g_dq_w + h->size;
+    __atomic_store_n(&g_dq_w, w, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_dq_recs, g_dq_recs + 1, __ATOMIC_RELAXED);
+    const int batch = atomic_load_explicit(&g_dq_config.batch, memory_order_relaxed);
+    if (batch) {
+        if (dq_writer <= DQ_WRITERS && dq_batch_small(h) && ++g_dq_producer.pending < 32 &&
+            !atomic_load_explicit(&g_dq_sleeping, memory_order_relaxed)) {
+            dq_batch_leave();
+            return;
+        }
+        g_dq_producer.pending = 0;
+    }
     atomic_store(&g_dq_pub, w);   // (seq_cst, against the recorder's sleep flag: either it sees this record or this sees it asleep)
-    dq_pl_unlock();
+    if (batch) dq_batch_leave();
+    else dq_pl_unlock();
     if (atomic_load(&g_dq_sleeping)) {   // 录制线程醒着就不用叫：它做完手头的会看到这一条
         if (atomic_load_explicit(&g_dq_stat, memory_order_relaxed) && !atomic_load_explicit(&g_dq_t0, memory_order_relaxed)) {   // 读数：记下睡着期间第一条记录发布的时刻（只在睡着时记，醒着时发布的记录不读时钟）
             uint64_t z = 0; atomic_compare_exchange_strong_explicit(&g_dq_t0, &z, dq_now_ns(), memory_order_relaxed, memory_order_relaxed);
@@ -732,7 +817,19 @@ static void *dq_recorder_main(void *arg) {
                 pthread_mutex_lock(&g_dq_mu);
                 if (atomic_load(&g_dq_draining)) pthread_cond_broadcast(&g_dq_dcv);
                 atomic_store_explicit(&g_dq_t0, 0, memory_order_relaxed);   // 上一觉遗留的时间戳（生产者在我醒来之后才落下的）作废；下一行的 seq_cst 存储把它排在「睡着」标志之前
+                // 先收尾批再宣布睡眠。环满的生产者可能持 pl 等本线程，持 mu 时只试取，不反向等锁。
+                const int batch = atomic_load_explicit(&g_dq_config.batch, memory_order_relaxed);
+                if (batch) {
+                    unsigned unlocked = 0;
+                    if (!atomic_compare_exchange_strong(&g_dq_pl, &unlocked, 1u)) {
+                        pthread_mutex_unlock(&g_dq_mu);
+                        sched_yield();
+                        continue;
+                    }
+                    dq_batch_reclaim();
+                }
                 atomic_store(&g_dq_sleeping, 1); DQ_ST(DQS_SLEEP, 1);
+                if (batch) dq_pl_unlock();
                 while ((pub = atomic_load(&g_dq_pub)) == r) {
                     const int poll_us = atomic_load_explicit(&g_dq_poll_us, memory_order_relaxed);   // 每圈都读：开关变了，dq_tune 叫醒一下，这里就按新的睡
                     if (poll_us <= 0) { wait_us = 0; pthread_cond_wait(&g_dq_cv, &g_dq_mu); continue; }
@@ -1148,6 +1245,14 @@ static void vk_dq_init(VkDevice dev) {
     if (dq_drain_diag_on()) dq_drain_diag_reset_baseline();
     atomic_store_explicit(&g_dq_stat, diag_on(NVN_DIAG_GPUTIME), memory_order_relaxed);
     if (g_dq_ring) vk_dq_drain();   // 会话重开前清空队列，确保改 g_fill_mask / g_dq_hitch_log 时无在途记录
+#ifdef __ANDROID__
+    const int batch = nvn_plat_flag("nvk_dq_pub_batch", 1) != 0;
+#else
+    const int batch = nvn_plat_flag("nvk_dq_pub_batch", 0) != 0;
+#endif
+    pthread_mutex_lock(&g_dq_mu);   // 会话切换不能跨过录制线程的睡前检查
+    atomic_store(&g_dq_config.batch, batch);
+    pthread_mutex_unlock(&g_dq_mu);
     g_fill_mask = nvn_plat_flag("nvk_bind_dq_headroom", 1) ? (FILL_TAB - 1) : (FILL_TAB_BASE - 1);
     atomic_store_explicit(&g_dq_hitch_log, nvn_plat_flag("nvk_hitch_log", 0) != 0, memory_order_relaxed);
     dq_hitch_reset();
@@ -1201,7 +1306,8 @@ void nvn_vk_dbg_dq_drain(void) { vk_dq_drain(); }   // 用例用：等录制线�
 uint64_t nvn_vk_dbg_dq_recs(void) { return __atomic_load_n(&g_dq_recs, __ATOMIC_RELAXED); }   // 用例读：至今交给录制线程的调用数
 uint64_t nvn_vk_dbg_dq_pending(void) {   // 用例读：队列里尚未被录制线程消化的字节数（0 = 已清空）
     if (!g_dq_ring) return 0;
-    const uint64_t w = atomic_load(&g_dq_pub);
+    // 合批尾部已经写完但可能还未发布。只取快照，不触发发布或清空。
+    const uint64_t w = __atomic_load_n(&g_dq_w, __ATOMIC_RELAXED);
     const uint64_t rd = atomic_load_explicit(&g_dq_rd, memory_order_acquire);
     return w > rd ? w - rd : 0;
 }

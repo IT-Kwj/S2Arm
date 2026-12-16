@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 S2Arm contributors
 // 宿主单测：android/native/gfx_plat/flag_cache.h（nvn_plat_flag 的线程内读数缓存）。期望值全部手算：
-//   命中不再读、过期边界（now == until 就算过期）、没设返回「本次调用的缺省」、值 0 与没设区分、同槽冲突与超量名字不串、长名字直读、TTL=0 每次都读。
+//   命中不再读、过期边界（now == until 就算过期）、没设返回「本次调用的缺省」、值 0 与没设区分、同槽冲突与多名字不串、长名字直读、TTL=0 每次都读。
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -71,17 +71,18 @@ int main(void) {
     kv_set("nvk_d", 1, 6);
     CHECK(get("nvk_d", 2, 100, 50) == 6, "T5 又设回 6：期望 6");
 
-    // T6 超量名字不串：300 个名字（> 64 个槽，必然挤占 / 同槽冲突），每个的值 = i*3+1，i 是 7 的倍数的没设；5 轮轮流问，期望值每次都对
+    // T6 多名字不串：300 个名字，每个的值 = i*3+1，i 是 7 的倍数的没设；5 轮轮流问，期望值每次都对
     reset();
     for (int i = 0; i < 300; i++) { char nm[32]; snprintf(nm, sizeof nm, "nvk_t%d", i); kv_set(nm, i % 7 != 0, i * 3 + 1); }
     int bad = 0, total = 0;
     for (int round = 0; round < 5; round++)
         for (int i = 0; i < 300; i++) {
             char nm[32]; snprintf(nm, sizeof nm, "nvk_t%d", i);
-            const int want = i % 7 != 0 ? i * 3 + 1 : -77, got = get(nm, -77, 5000, 1000000); total++;
+            const int want = i % 7 != 0 ? i * 3 + 1 : -77, got = get(nm, -77, 5000000000ull + round * 62000000ull, 250000000ull); total++;
             if (got != want) { if (!bad) printf("FAIL T6 名字 %s：期望 %d → %d\n", nm, want, got); bad++; }
         }
     CHECK(bad == 0, "T6 300 个名字 × 5 轮 = %d 次问，答错 %d 次：期望 0", total, bad);
+    CHECK(g_reads == 300, "T6 250ms 内 300 个名字 × 5 轮，真读期望 300 → %d", g_reads);
     // 放得进表的 24 个名字轮流问 5 轮（共 120 次）：真读应当远少于问的次数（首轮 24 次，加上偶发的同窗口挤占）
     reset();
     for (int i = 0; i < 24; i++) { char nm[32]; snprintf(nm, sizeof nm, "nvk_u%d", i); kv_set(nm, 1, i); }
@@ -89,18 +90,18 @@ int main(void) {
     CHECK(bad == 0, "T6 24 个名字 × 5 轮：答错期望 0 → %d", bad);
     CHECK(g_reads <= 48, "T6 缓存应当起作用：120 次问的真读次数 期望 ≤ 48 → %d", g_reads);
 
-    // T7 同槽冲突：找 6 个名字落在同一个槽（探测窗口 FC_PROBE=4，第 5、6 个要挤占），按顺序各问两遍，值必须都对
+    // T7 同槽冲突：找 10 个名字落在同一个槽，按顺序各问两遍，值必须都对
     reset();
-    {   char names[6][32]; int found = 0;
-        for (int i = 0; i < 100000 && found < 6; i++) {
+    {   char names[10][32]; int found = 0;
+        for (int i = 0; i < 100000 && found < 10; i++) {
             char nm[32]; snprintf(nm, sizeof nm, "nk%d", i);
             uint32_t h = 2166136261u; for (const char *p = nm; *p; p++) h = (h ^ (uint8_t)*p) * 16777619u;
             if ((h & (FC_SLOTS - 1)) == 5) { snprintf(names[found], sizeof names[found], "%s", nm); kv_set(nm, 1, 100 + found); found++; }
         }
-        CHECK(found == 6, "T7 找同槽名字：期望 6 个 → %d", found);
+        CHECK(found == 10, "T7 找同槽名字：期望 10 个 → %d", found);
         int wrong = 0;
         for (int pass = 0; pass < 2; pass++) for (int i = 0; i < found; i++) if (get(names[i], -1, 0, 1000) != 100 + i) wrong++;
-        CHECK(wrong == 0, "T7 6 个同槽名字各问两遍：答错期望 0 → %d", wrong);
+        CHECK(wrong == 0, "T7 10 个同槽名字各问两遍：答错期望 0 → %d", wrong);
     }
 
     // T8 长名字（≥ FC_NAME_MAX 个字节）不进表：每次都读，值对

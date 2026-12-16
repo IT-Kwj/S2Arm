@@ -21,7 +21,7 @@ static inline int fc_value(const char *name, const char *value) {
     return atoi(value);
 }
 
-enum { FC_SLOTS = 64, FC_PROBE = 4, FC_NAME_MAX = 40 };   // FC_SLOTS 必须是 2 的幂；名字长到 FC_NAME_MAX 个字节以上的不进表
+enum { FC_SLOTS = 512, FC_PROBE = 32, FC_NAME_MAX = 40 };   // FC_SLOTS 必须是 2 的幂；名字长到 FC_NAME_MAX 个字节以上的不进表
 
 struct fc_ent { char name[FC_NAME_MAX]; int32_t val; uint8_t has, used; uint64_t until; };
 struct fc_tab { struct fc_ent e[FC_SLOTS]; };
@@ -35,8 +35,10 @@ static inline int fc_get(struct fc_tab *t, const char *name, int dflt, uint64_t 
     while (n < FC_NAME_MAX && name[n]) { h = (h ^ (uint8_t)name[n]) * 16777619u; n++; }
     if (n >= FC_NAME_MAX) return rd(name, &v, user) ? v : dflt;   // 名字太长：不进表，每次直读
     struct fc_ent *slot = NULL;
+    // 约 300 个开关时 8 次探测仍会驱逐。用高位选奇数步长，低位相同的名字不再共用整条探测链。
+    const uint32_t step = (h >> 16) | 1u;
     for (uint32_t p = 0; p < FC_PROBE; p++) {
-        struct fc_ent *e = &t->e[(h + p) & (FC_SLOTS - 1)];
+        struct fc_ent *e = &t->e[(h + p * step) & (FC_SLOTS - 1)];
         if (!e->used) { slot = e; break; }   // 探测链上的项从不删除，遇到空位说明表里没有这个名字
         if (!strcmp(e->name, name)) {
             if (now < e->until) return e->has ? e->val : dflt;

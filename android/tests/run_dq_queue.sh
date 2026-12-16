@@ -56,12 +56,18 @@ run() {   # $1 = 可执行文件，$2 = 日志，其余 = 传给可执行文件�
 }
 
 # ---- 正控：真实现
+# 宿主缺省逐条发布。主套与变异显式覆盖安卓合批路径。
+export S2A_TEST_DQ_BATCH=1
 build "$out/real" ""
 run "$out/real" "$out/log_real"
 cat "$out/log_real"
 if [ "$rc" -ne 0 ] || ! grep -q '^dq_queue_test：.*，0 项红' "$out/log_real" || grep -q '【红】' "$out/log_real"; then
     echo "【红】两级回放队列宿主用例（真实现）：rc=$rc" >&2; exit 1
 fi
+
+# 关掉批量发布后，同一批命令必须逐条可见。
+env -u S2A_TEST_DQ_BATCH "$out/real" C13
+S2A_TEST_DQ_BATCH=0 "$out/real" C13
 
 # ---- 正控（TSan）：同一份用例换 ThreadSanitizer 编
 tsan_pre=(); tsan_ok=0

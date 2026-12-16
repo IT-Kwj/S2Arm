@@ -46,10 +46,14 @@ khronos_validation.syncval_shader_accesses_heuristic = true
 SETTINGS
 export VK_LAYER_SETTINGS_PATH="$out/vk_layer_settings.txt"
 
-for dq in 0 1; do
+# 宿主缺省逐条发布，显式启用合批后再验同步和异步提交。
+for queue in dq0 dq1 dq1-batched; do
+    dq=${queue:2:1}
+    opts=()
+    if [ "$queue" = dq1-batched ]; then opts=(S2A_TEST_DQ_BATCH=1); fi
     for mode in on off; do
-        log="$out/${mode}-dq${dq}.log"
-        timeout 60 "$out/test" "$mode" "$dq" > "$log" 2>&1 || { cat "$log"; exit 1; }
+        log="$out/${mode}-${queue}.log"
+        env "${opts[@]}" timeout 60 "$out/test" "$mode" "$dq" > "$log" 2>&1 || { cat "$log"; exit 1; }
         if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then
             cat "$log"
             exit 1

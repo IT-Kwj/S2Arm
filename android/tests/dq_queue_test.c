@@ -53,7 +53,13 @@
 static _Atomic int g_flag_dq = 1, g_flag_spin = 200, g_flag_poll = 0, g_flag_wake_kb = 0;
 uint32_t g_nvn_diag = NVN_DIAG_GPUTIME;
 static _Atomic int g_red_logs, g_drain_slow;   // g_drain_slow：「清空等了超过 1 秒」的自报次数。只计数不判红：它按墙钟报，机器被饿住时没有缺陷也会报；清空真卡死由看门狗收场（M14 负控证明），清空完成后的条数 / 哈希才是对错判据
+static int batch_default = -1;
 int nvn_plat_flag(const char *name, int dflt) {
+    if (!strcmp(name, "nvk_dq_pub_batch")) {
+        batch_default = dflt;
+        const char *e = getenv("S2A_TEST_DQ_BATCH");
+        return e ? atoi(e) : dflt;
+    }
     if (!strcmp(name, "nvk_dq")) return atomic_load(&g_flag_dq);
     if (!strcmp(name, "nvk_dq_spin")) return atomic_load(&g_flag_spin);
     if (!strcmp(name, "nvk_dq_poll_us")) return atomic_load(&g_flag_poll);
@@ -836,6 +842,49 @@ static void run_hotpath_checks(void) {
     CHECK(deltas[0] == 0 && deltas[1] == DRAWS, "C12b：诊断开关未按预期控制调用计数");
 }
 
+static void *batch_bind(void *unused) {
+    (void)unused;
+    vkCmdBindPipeline(cb_of(0), VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipeline)(uintptr_t)1);
+    return NULL;
+}
+
+static void run_batch_phase(void) {
+    const char *value = getenv("S2A_TEST_DQ_BATCH");
+    const int batch = value && atoi(value);
+    CHECK(batch_default == 0, "C13：非安卓缺省应逐条发布");
+    CHECK(atomic_load(&g_dq_config.batch) == batch, "C13：会话未采用指定发布模式");
+    phase("C13 发布边界与尾批交接");
+    vk_dq_drain();
+    set_wait(0, 0, 0);
+    reset_sinks();
+    atomic_store(&g_c8_pause, atomic_load(&g_fill_seq) + 1);
+    vk_dq_fill(g_c8_dst[0], g_c8_src[0], 256);
+    c8_wait_paused();   // 不让录制线程睡前收走尾批
+    const uint64_t start = atomic_load(&g_dq_pub);
+    const uint64_t pending = nvn_vk_dbg_dq_pending();
+    for (int i = 0; i < 31; ++i) batch_bind(NULL);
+    CHECK(nvn_vk_dbg_dq_pending() == pending + g_dq_w - start && nvn_vk_dbg_dq_pending() > 0,
+          "C13：队列读数漏掉未发布的尾批");
+    CHECK((atomic_load(&g_dq_pub) == start) == batch, "C13：前 31 条发布时机错误");
+    batch_bind(NULL);
+    CHECK(atomic_load(&g_dq_pub) == g_dq_w, "C13：第 32 条没有发布");
+    batch_bind(NULL);
+    issue_draws(0, 1);
+    CHECK(atomic_load(&g_dq_pub) == g_dq_w, "C13：draw 没有发布");
+    batch_bind(NULL);
+    const uint64_t first = g_dq_w;
+    pthread_t other;
+    pthread_create(&other, NULL, batch_bind, NULL);
+    pthread_join(other, NULL);
+    CHECK(atomic_load(&g_dq_pub) == (batch ? first : g_dq_w), "C13：切换线程未按边界交接");
+    c8_release();
+    CHECK(wait_executed(0, 36, 500) >= 0, "C13：录制线程睡前丢了退出线程的尾批");
+    vk_dq_drain();
+    CHECK(nvn_vk_dbg_dq_pending() == 0, "C13：清空后仍报积压");
+    CHECK(g_cnt[0] == 36, "C13：尾批重复或丢失");
+    printf("C13 nvk_dq_pub_batch=%d\n", batch);
+}
+
 int main(int argc, char **argv) {
     const char *only = argc > 1 ? argv[1] : NULL;
 #define WANT(id) (!only || !strcmp(only, id))
@@ -863,6 +912,7 @@ int main(int argc, char **argv) {
     if (WANT("C8")) run_fill_steal_phase();
     if (WANT("C1c")) { set_wait(0, 0, 16); run_seq_phase("C1c 多生产者序列（只按批叫 + 清空噪声）", 4, 160000, 1, 0); set_wait(200, 0, 0); }
     if (WANT("C12")) run_hotpath_checks();
+    if (WANT("C13")) run_batch_phase();
     CHECK(atomic_load(&g_red_logs) == 0, "队列自己报过 %d 次红", atomic_load(&g_red_logs));
     printf("dq_queue_test：%d 项检查，%d 项红（交给录制线程 %llu 条，直调 %llu 次；清空等超过 1 秒的自报 %d 次，只计数）\n", g_checks, g_bad, (unsigned long long)nvn_vk_dbg_dq_recs(), (unsigned long long)g_dq_direct, atomic_load(&g_drain_slow));
     return g_bad ? 1 : 0;
