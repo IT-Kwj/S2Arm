@@ -23,6 +23,8 @@ struct s2a_record_dispatch_state {
     int32_t tex_pool_base;              // 已绑定纹理池的全局描述符编号基址；-1 = 未知/没绑
     uint8_t tex_pool_seen, samp_pool_seen;
     uint32_t ubo_use[6];
+    // 用户常量缓冲（cbuf 3..18 → 槽 0..15）各槽绑定字节数（0 = 没绑）；QueryTextureArrayLengthFromBuffer 的按阶段长度来源
+    uint32_t ubo_bytes[16];
     int ubo_use_overflow;
     uint32_t ubo_seen, ssbo_seen; // bit per slot: an explicit bind/unbind was observed
     struct { uint64_t addr, size; } ubo[16], ssbo[16];

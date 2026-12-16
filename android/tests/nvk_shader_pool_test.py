@@ -1017,6 +1017,30 @@ void main() {{
         print(f'PASS: {len(cases)} graphics image negative controls')
         return 0
 
+    if sys.argv[1:] == ['--ubo-len-mutants']:
+        # 负对照：句柄数组长度只给学过的槽（nvk_shader.c ubo_len_mask）。改回「所有槽都给」/ 不学 / 快路摘要不按学过的槽，各自必红
+        code = original.read_text()
+        variants = (
+            ('all-slots', '    if (!g_ubo_need_n) return 0;\n    const struct ubo_need *e = ubo_need_at(st, stage_key((unsigned)st), 0);\n    return e ? e->len_mask : 0;\n',
+             '    (void)st; return 0xffff;\n', 'a shader that never asked for a buffer length gets no length in its request'),
+            ('no-learn', '    if (len_query) {', '    if (0 && len_query) {', 'missing cs c6 length is learned and compiled in the same dispatch'),
+            ('cs-sig-every-slot', '        if (lm >> i & 1u) MIX(ubo_len_bytes(5, i));', '        (void)lm; MIX(ubo_len_bytes(5, i));',
+             "an unlearned slot's binding size changes nothing"),
+            ('gfx-sig-every-slot', '            if (lm >> i & 1u) MIX(ubo_len_bytes(st, i));', '            (void)lm; MIX(ubo_len_bytes(st, i));',
+             'unlearned vs c3 size change reuses the program'),
+        )
+        print('【负对照开始】', flush=True)
+        for name, before, after, expected in variants:
+            assert code.count(before) == 1, (name, 'mutation anchor')
+            path = out / ('ubo-len-mutant-' + name + '.c')
+            path.write_text(code.replace(before, after))
+            result = run('ubo-len-' + name, path)
+            assert result.returncode != 0 and 'FAIL: ' + expected in result.stderr, (name, f'returncode={result.returncode}', result.stdout[-2000:], result.stderr[-4000:])
+            print(f'{name}: expected assertion failure: {expected}', flush=True)
+        print('【负对照结束】', flush=True)
+        print(f'PASS: {len(variants)} buffer-length learning negative controls')
+        return 0
+
     if sys.argv[1:] == ['--cs-ubo-sampler-mutants']:
         # 负对照（#1594 片 10）：计算程序装载时把游戏 UBO 形态的类型 3 句柄放进程序的 usrc 表（build_compute 的 usrc_put），撤掉 / 改成对所有项都放，默认流程里的用例必红
         code = original.read_text()
@@ -1199,8 +1223,9 @@ void main() {{
              'MIX(0xC5C5C5C5C5C5C5C5ull); (void)s2a_source_epoch();', 1, 'CS source poison advances the epoch'),
             ('cs-source-key-omitted', '{ uint64_t k; memcpy(&k, rp_S.skey[5], 8); MIX(k); }',
              '{ (void)rp_S.skey[5]; }', 1, 'changed CS source key recompiles'),
-            ('cs-ubo-use-omitted', '{ uint32_t m = 0; for (int i = 0; i < 16; i++) if (rp_S.ubo[5][i].size) m |= 1u << i; MIX(m); }',
-             '{ (void)rp_S.ubo[5]; }', 1, 'changed CS constant-buffer use recompiles'),
+            # 计算键里用户常量缓冲「有没有」的掩码不进摘要（学过长度的槽另 MIX 长度，见 cs-sig-every-slot）
+            ('cs-ubo-use-omitted', '        if (lm >> i & 1u) MIX(ubo_len_bytes(5, i));   // 同图形：只有学过的槽（见 ubo_len_mask）\n    } MIX(m); }',
+             '        if (lm >> i & 1u) MIX(ubo_len_bytes(5, i));   // 同图形：只有学过的槽（见 ubo_len_mask）\n    } (void)m; }', 1, 'changed CS constant-buffer use recompiles'),
             ('cs-unaligned-omitted', 'rp_S.ssbo[5][i].addr % pc->storage_buffer_offset_alignment) un = 1; MIX(un);',
              'rp_S.ssbo[5][i].addr % pc->storage_buffer_offset_alignment) un = 1; MIX(un & 0);', 1, 'unaligned CS storage address recompiles'),
             ('cs-pool-omitted', 'MIX(rp_S.tex_pool_n); MIX(rp_S.samp_pool_n); MIX(rp_S.tex_base);',
@@ -1239,8 +1264,8 @@ void main() {{
             # 会话重置清空事实复用的别名表与依赖索引（rp_shader_reset → fact_cache_reset）
             ('fact-reset-withdraw', '    fact_cache_reset();', '    (void)fact_cache_reset;', 1, 'reset clears aliases and dependency index'),
             # 只有活动阶段的 UBO 使用进图形请求事实（不活动阶段的 UBO 不改身份）
-            ('inactive-ubo-withdraw', 'for (int st = 0; st < nst; st++) if (stages & (1u << st)) { uint32_t m = 0;',
-             'for (int st = 0; st < 6; st++) { uint32_t m = 0;', 1,
+            ('inactive-ubo-withdraw', 'for (int st = 0; st < nst; st++) if (stages & (1u << st)) {\n        uint32_t m = 0;\n        const uint16_t lm = ubo_len_mask(st);',
+             'for (int st = 0; st < 6; st++) {\n        uint32_t m = 0;\n        const uint16_t lm = ubo_len_mask(st);', 1,
              'inactive stage UBO keeps graphics identity'),
             ('alias-bg-fact-mask-omitted', 'if (!compute && e && !e->failed && !(rec->stage_mask & 0x18u)) e->fact_ok = (uint8_t)fact_cache_mask(bytes, len, &e->prog, e->fact_mask, &e->fact_probes);',
              '(void)0;', 1, 'alias fact-bg[on] s2: identity differing only in an unread texture fact reuses the program'),
@@ -1393,7 +1418,7 @@ void main() {{
         print(f'PASS: {len(changes)} negative controls')
         return 0
     if sys.argv[1:]:
-        raise ValueError('usage: nvk_shader_pool_test.py [--withdraw | --rs-frag | --lib-mask-mutants | --fact-wide-mutants | --gs-libpack-mutants | --lp-prepared | --lp-prepared-plain | --cs-libpack-mutants | --lp-gate-mutants | --compute-warm-mutants | --diag-mutants | --live-compile-mutants | --graphics-image-mutants | --cs-ubo-sampler-mutants]'
+        raise ValueError('usage: nvk_shader_pool_test.py [--withdraw | --ubo-len-mutants | --rs-frag | --lib-mask-mutants | --fact-wide-mutants | --gs-libpack-mutants | --lp-prepared | --lp-prepared-plain | --cs-libpack-mutants | --lp-gate-mutants | --compute-warm-mutants | --diag-mutants | --live-compile-mutants | --graphics-image-mutants | --cs-ubo-sampler-mutants]'
                          '（其余参数是 gs_compiler_chain_test.py / tbuf_compiler_chain_test.py 的子命令）')
     # 存储图像的声明（数值类 + SPIR-V Image Format）落程序记录：生产 sampled_decl，手搭 SPIR-V
     exe = out/'image-decl'

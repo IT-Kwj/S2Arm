@@ -3,6 +3,7 @@
 // 并行回放切 chunk 规划器：见 rp_split.h。纯逻辑、无平台依赖，宿主单测 t_rp_split.c 直链。
 #include "rp_split.h"
 #include "nvn_obj.h"
+#include "nvn2_cmd.h"
 
 void rp_split_classify(unsigned op, unsigned char *pass_close, unsigned char *hazard, unsigned char *defer) {
     unsigned char pc = 0, hz = 0, df = 0;
@@ -10,7 +11,7 @@ void rp_split_classify(unsigned op, unsigned char *pass_close, unsigned char *ha
     // 通道关闭候选点（与 rp_pass.c 的通道结束原因对照：换目标 / 中途整屏清除 / 屏障 / 收尾）。
     // 中途清除若并没真关通道，这里只是多给一个切点：通道开闭状态随 chunk 起点快照带走，语义不变。
     // 计数器报告在 walk 时会 rp_pass_flush 关通道，同记。
-    case OP_SET_RT: case OP_CLEAR_COLOR: case OP_CLEAR_DS: case OP_BARRIER: case OP_END:
+    case OP_SET_RT: case OP_CLEAR_COLOR: case OP_CLEAR_DS: case OP_BARRIER: case OP_END: case OP_DLSS:
         pc = 1;
         break;
     // CPU 侧顺序语义无法推迟/分份：回读（CPU 读 GPU 结果）、遮挡复位（查询状态机与段声明纠缠）。

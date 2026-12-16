@@ -35,7 +35,7 @@ struct rp_lb {
     uint8_t ncbuf_r, cbuf_r_over;   // 这一组绑的暂存常量缓冲区间；记满 / 有存储缓冲或镜像常量缓冲时 cbuf_r_over = 1
     struct { uint64_t addr; uint32_t len; } cbuf_r[16];
     uint16_t bof[RP_PROG_ENT_MAX];
-    nvn_gpu_binding b[RP_PROG_ENT_MAX];
+    nvn_gpu_binding b[RP_BIND_MAX];
     uint64_t ub_a[RP_PROG_ENT_MAX], ub_s[RP_PROG_ENT_MAX];
     uint8_t ub_staged[RP_PROG_ENT_MAX];
     const uint8_t *cpu[RP_PROG_ENT_MAX];

@@ -128,6 +128,9 @@ struct s2a_compile_request_input {
     // 驱动的贴图句柄表（常量缓冲 2）有多少个 8 字节项；0 = 不给（请求里不出 textureBufferLengths）。
     // 着色器按运行时下标取句柄时，翻译器把它变成长度为这个数的贴图数组（BindlessToArray）。
     uint32_t handle_table_entries;
+    // 用户常量缓冲（cbuf 3..18 → 槽 0..15）在各 NVN 图形阶段的绑定字节数（0 = 没绑）。
+    // QueryTextureArrayLengthFromBuffer 按 Ryujinx 口径取绑定范围 ÷ 8（8 字节一个句柄）；按阶段分开，不把 VS/FS 同槽混成一个长度。
+    uint32_t ubo_bytes[5][16];
 };
 
 struct s2a_compile_outcome {

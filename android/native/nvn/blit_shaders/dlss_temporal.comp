@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 S2Arm contributors
+//
+// NVN2 DLSS 求值的安卓时域超分核（回放 rp_dlss.inc，后端 nvn_gpu_dlss_temporal）。
+// 空间部分沿用 easu.comp（AMD FidelityFX FSR1 EASU，MIT）的 12-tap 核，映射里折进本帧抖动；
+// 随后用深度 / 运动向量把上一帧历史重投影到本帧虚拟网格，做邻域夹取后按历史权重混合，写 RGBA16F（a = 当前深度，供下一帧拒收遮挡切换）。
+// 输入：0 当前色（960x540）、1 深度、2 运动向量（RG16F，乘 mv_scale 成输入像素）、3 历史（上一帧输出）；
+// 输出：4 本帧结果（同尺寸历史纹理）。全部用最近点采样（历史双线性在核内手工做，不依赖浮点线性过滤）。
+
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D srcColor;
+layout(set = 0, binding = 1) uniform sampler2D srcDepth;
+layout(set = 0, binding = 2) uniform sampler2D srcMotion;
+layout(set = 0, binding = 3) uniform sampler2D histColor;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D dstColor;
+
+layout(push_constant) uniform Pc {
+    vec4 con0;       // EASU：输出像素 -> 输入色纹理像素坐标（含抖动）
+    vec4 con1;
+    vec4 con2;
+    vec4 con3;
+    vec4 depthMap;   // x,y = 尺度；z,w = 偏移（归一化深度纹理坐标，含抖动）
+    vec4 motionMap;  // x,y = 尺度；z,w = 偏移（归一化运动向量纹理坐标，含抖动）
+    vec4 motionNorm; // x,y = 输入内容宽高（像素）；z,w 保留
+    vec2 mvScale;    // 运动向量乘数（输入像素）
+    float preExposure;
+    uint flags;      // bit0 = 历史重置（首帧 / 游戏要求）
+} pc;
+
+void easuTap(inout vec3 aC, inout float aW, vec2 off, vec2 dir, vec2 len2,
+             float lob, float clp, vec3 c) {
+    vec2 v;
+    v.x = off.x * dir.x + off.y * dir.y;
+    v.y = off.x * (-dir.y) + off.y * dir.x;
+    v *= len2;
+    float d2 = v.x * v.x + v.y * v.y;
+    d2 = min(d2, clp);
+    float wB = (2.0 / 5.0) * d2 - 1.0;
+    float wA = lob * d2 - 1.0;
+    wB *= wB;
+    wA *= wA;
+    wB = (25.0 / 16.0) * wB - (25.0 / 16.0 - 1.0);
+    float w = wB * wA;
+    aC += c * w;
+    aW += w;
+}
+
+void easuSet(inout vec2 dir, inout float len, vec2 pp, int quad,
+             float lA, float lB, float lC, float lD, float lE) {
+    float w = 0.0;
+    if (quad == 0) w = (1.0 - pp.x) * (1.0 - pp.y);
+    if (quad == 1) w = pp.x * (1.0 - pp.y);
+    if (quad == 2) w = (1.0 - pp.x) * pp.y;
+    if (quad == 3) w = pp.x * pp.y;
+
+    float dc = lD - lC;
+    float cb = lC - lB;
+    float lenX = max(abs(dc), abs(cb));
+    float dirX = lD - lB;
+    dir.x += dirX * w;
+    float rX = lenX > 0.0 ? clamp(abs(dirX) / lenX, 0.0, 1.0) : 0.0;
+    len += rX * rX * w;
+
+    float ec = lE - lC;
+    float ca = lC - lA;
+    float lenY = max(abs(ec), abs(ca));
+    float dirY = lE - lA;
+    dir.y += dirY * w;
+    float rY = lenY > 0.0 ? clamp(abs(dirY) / lenY, 0.0, 1.0) : 0.0;
+    len += rY * rY * w;
+}
+
+vec4 histFetchBilinear(sampler2D tex, vec2 uv, ivec2 sz) {
+    vec2 pos = uv * vec2(sz) - 0.5;
+    vec2 fl = floor(pos);
+    vec2 f = pos - fl;
+    ivec2 i0 = ivec2(fl);
+    ivec2 i1 = i0 + 1;
+    ivec2 hi = sz - 1;
+    vec4 a = texelFetch(tex, clamp(i0, ivec2(0), hi), 0);
+    vec4 b = texelFetch(tex, clamp(ivec2(i1.x, i0.y), ivec2(0), hi), 0);
+    vec4 c = texelFetch(tex, clamp(ivec2(i0.x, i1.y), ivec2(0), hi), 0);
+    vec4 d = texelFetch(tex, clamp(i1, ivec2(0), hi), 0);
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+void main() {
+    ivec2 ip = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 outSize = imageSize(dstColor);
+    if (ip.x >= outSize.x || ip.y >= outSize.y) return;
+
+    // ---- 空间：FSR1 EASU（jitter 已折进 con0.zw），输出虚拟网格上的本帧色 ----
+    vec2 pp0 = vec2(ip) * pc.con0.xy + pc.con0.zw;
+    vec2 fp = floor(pp0);
+    vec2 pp = pp0 - fp;
+    ivec2 curTexel = ivec2(floor(pp0 + 0.5));   // 当前像素对应的低分辨率输入纹素（邻域夹取的中心）
+
+    vec2 p0 = fp * pc.con1.xy + pc.con1.zw;
+    vec2 p1 = p0 + pc.con2.xy;
+    vec2 p2 = p0 + pc.con2.zw;
+    vec2 p3 = p0 + pc.con3.xy;
+
+    vec4 bczzR = textureGather(srcColor, p0, 0);
+    vec4 bczzG = textureGather(srcColor, p0, 1);
+    vec4 bczzB = textureGather(srcColor, p0, 2);
+    vec4 ijfeR = textureGather(srcColor, p1, 0);
+    vec4 ijfeG = textureGather(srcColor, p1, 1);
+    vec4 ijfeB = textureGather(srcColor, p1, 2);
+    vec4 klhgR = textureGather(srcColor, p2, 0);
+    vec4 klhgG = textureGather(srcColor, p2, 1);
+    vec4 klhgB = textureGather(srcColor, p2, 2);
+    vec4 zzonR = textureGather(srcColor, p3, 0);
+    vec4 zzonG = textureGather(srcColor, p3, 1);
+    vec4 zzonB = textureGather(srcColor, p3, 2);
+
+    vec4 bczzL = bczzB * 0.5 + (bczzR * 0.5 + bczzG);
+    vec4 ijfeL = ijfeB * 0.5 + (ijfeR * 0.5 + ijfeG);
+    vec4 klhgL = klhgB * 0.5 + (klhgR * 0.5 + klhgG);
+    vec4 zzonL = zzonB * 0.5 + (zzonR * 0.5 + zzonG);
+
+    float bL = bczzL.x, cL = bczzL.y;
+    float iL = ijfeL.x, jL = ijfeL.y, fL = ijfeL.z, eL = ijfeL.w;
+    float kL = klhgL.x, lL = klhgL.y, hL = klhgL.z, gL = klhgL.w;
+    float oL = zzonL.z, nL = zzonL.w;
+
+    vec2 dir = vec2(0.0);
+    float len = 0.0;
+    easuSet(dir, len, pp, 0, bL, eL, fL, gL, jL);
+    easuSet(dir, len, pp, 1, cL, fL, gL, hL, kL);
+    easuSet(dir, len, pp, 2, fL, iL, jL, kL, nL);
+    easuSet(dir, len, pp, 3, gL, jL, kL, lL, oL);
+
+    float dirR = dir.x * dir.x + dir.y * dir.y;
+    bool zro = dirR < (1.0 / 32768.0);
+    dirR = inversesqrt(max(dirR, 1e-30));
+    dirR = zro ? 1.0 : dirR;
+    dir.x = zro ? 1.0 : dir.x;
+    dir *= dirR;
+
+    len = len * 0.5;
+    len *= len;
+    float stretch = (dir.x * dir.x + dir.y * dir.y) / max(abs(dir.x), abs(dir.y));
+    vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
+    float lob = 0.5 + ((1.0 / 4.0 - 0.04) - 0.5) * len;
+    float clp = 1.0 / lob;
+
+    vec3 min4 = min(min(vec3(ijfeR.z, ijfeG.z, ijfeB.z), vec3(klhgR.w, klhgG.w, klhgB.w)),
+                    min(vec3(ijfeR.y, ijfeG.y, ijfeB.y), vec3(klhgR.x, klhgG.x, klhgB.x)));
+    vec3 max4 = max(max(vec3(ijfeR.z, ijfeG.z, ijfeB.z), vec3(klhgR.w, klhgG.w, klhgB.w)),
+                    max(vec3(ijfeR.y, ijfeG.y, ijfeB.y), vec3(klhgR.x, klhgG.x, klhgB.x)));
+
+    vec3 aC = vec3(0.0);
+    float aW = 0.0;
+    easuTap(aC, aW, vec2(0.0, -1.0) - pp, dir, len2, lob, clp, vec3(bczzR.x, bczzG.x, bczzB.x));
+    easuTap(aC, aW, vec2(1.0, -1.0) - pp, dir, len2, lob, clp, vec3(bczzR.y, bczzG.y, bczzB.y));
+    easuTap(aC, aW, vec2(-1.0, 1.0) - pp, dir, len2, lob, clp, vec3(ijfeR.x, ijfeG.x, ijfeB.x));
+    easuTap(aC, aW, vec2(0.0, 1.0) - pp, dir, len2, lob, clp, vec3(ijfeR.y, ijfeG.y, ijfeB.y));
+    easuTap(aC, aW, vec2(0.0, 0.0) - pp, dir, len2, lob, clp, vec3(ijfeR.z, ijfeG.z, ijfeB.z));
+    easuTap(aC, aW, vec2(-1.0, 0.0) - pp, dir, len2, lob, clp, vec3(ijfeR.w, ijfeG.w, ijfeB.w));
+    easuTap(aC, aW, vec2(1.0, 1.0) - pp, dir, len2, lob, clp, vec3(klhgR.x, klhgG.x, klhgB.x));
+    easuTap(aC, aW, vec2(2.0, 1.0) - pp, dir, len2, lob, clp, vec3(klhgR.y, klhgG.y, klhgB.y));
+    easuTap(aC, aW, vec2(2.0, 0.0) - pp, dir, len2, lob, clp, vec3(klhgR.z, klhgG.z, klhgB.z));
+    easuTap(aC, aW, vec2(1.0, 0.0) - pp, dir, len2, lob, clp, vec3(klhgR.w, klhgG.w, klhgB.w));
+    easuTap(aC, aW, vec2(1.0, 2.0) - pp, dir, len2, lob, clp, vec3(zzonR.z, zzonG.z, zzonB.z));
+    easuTap(aC, aW, vec2(0.0, 2.0) - pp, dir, len2, lob, clp, vec3(zzonR.w, zzonG.w, zzonB.w));
+    vec3 curRgb = min(max4, max(min4, aC / aW));
+
+    // ---- 时域：深度 / 运动向量 / 历史重投影 ----
+    vec2 uvD = (vec2(ip) + 0.5) * pc.depthMap.xy + pc.depthMap.zw;
+    vec2 uvM = (vec2(ip) + 0.5) * pc.motionMap.xy + pc.motionMap.zw;
+    float dcur = texture(srcDepth, uvD).r;
+    vec2 mvPx = texture(srcMotion, uvM).rg * pc.mvScale;
+
+    vec2 outSizeF = vec2(outSize);
+    vec2 uvContent = (vec2(ip) + 0.5) / outSizeF;
+    // 真机火纹实测：motion 纹理（RG16F，乘 mv_scale 成输入像素）按「当前 → 上一帧」方向存（prev = cur + mvec）。
+    vec2 prevUv = uvContent + mvPx / max(pc.motionNorm.xy, vec2(1.0));
+
+    vec3 curStored = curRgb * pc.preExposure;
+    bool valid = (pc.flags & 1u) == 0u;
+    if (valid && (any(lessThan(prevUv, vec2(0.0))) || any(greaterThanEqual(prevUv, vec2(1.0))))) valid = false;
+    vec4 histSamp = vec4(0.0);
+    if (valid) {
+        ivec2 hp = clamp(ivec2(floor(prevUv * outSizeF)), ivec2(0), outSize - 1);
+        float dhist = texelFetch(histColor, hp, 0).a;
+        float tol = max(0.01, 0.05 * max(abs(dcur), abs(dhist)));
+        if (abs(dcur - dhist) > tol) valid = false;
+    }
+    if (valid) {
+        histSamp = histFetchBilinear(histColor, prevUv, outSize);
+        // 当前低分辨率 3x3 邻域夹取，压住遮挡 / 光照突变处的历史残影
+        ivec2 srcSz = textureSize(srcColor, 0);
+        ivec2 ctr = curTexel;
+        vec3 mn = vec3(1e30), mx = vec3(-1e30);
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                ivec2 q = clamp(ctr + ivec2(dx, dy), ivec2(0), srcSz - 1);
+                vec3 c = texelFetch(srcColor, q, 0).rgb * pc.preExposure;
+                mn = min(mn, c);
+                mx = max(mx, c);
+            }
+        }
+        vec3 ext = (mx - mn) * 0.05 + vec3(1e-5);
+        histSamp.rgb = clamp(histSamp.rgb, mn - ext, mx + ext);
+        if (any(isnan(histSamp.rgb)) || any(isinf(histSamp.rgb))) valid = false;
+    }
+    vec3 outStored = valid ? mix(curStored, histSamp.rgb, 0.9) : curStored;
+    vec3 finalRgb = outStored / max(pc.preExposure, 1e-6);
+    imageStore(dstColor, ip, vec4(finalRgb, dcur));
+}

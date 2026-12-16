@@ -514,8 +514,11 @@ namespace S2A.DirectCompiler
             Record("QuerySamplerArrayLengthFromPool", "stage=" + _stage.Stage, _program.SamplerArrayLength, "sampler-pool-capacity");
         public int QueryTextureArrayLengthFromBuffer(int slot)
         {
-            if (!_program.TextureBufferLengths.TryGetValue(slot, out int length))
-                throw Missing("QueryTextureArrayLengthFromBuffer", "slot=" + slot);
+            int length = 0;
+            bool found = _program.StageTextureBufferLengths.TryGetValue(_stage.Stage, out var stageLengths) &&
+                         stageLengths.TryGetValue(slot, out length);
+            if (!found && !_program.TextureBufferLengths.TryGetValue(slot, out length))
+                throw Missing("QueryTextureArrayLengthFromBuffer", "stage=" + _stage.Stage + ",slot=" + slot);   // 宿主按 (阶段, 槽) 学（nvk_shader.c ubo_need_learn）
             return Record("QueryTextureArrayLengthFromBuffer", "slot=" + slot, length, "texture-buffer-lengths:" + slot);
         }
 
