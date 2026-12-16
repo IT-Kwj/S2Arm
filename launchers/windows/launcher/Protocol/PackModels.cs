@@ -107,6 +107,12 @@ public sealed class MilestoneTrack
     public double? SinceAdvance(double now) => AdvancedAt is { } a ? Math.Max(0, now - a) : null;
     /// <summary>当前计数器的速率起点（时刻、完成数）与总数；换计数器（总数变 / 从头数 / 换步）就从这一条重算（同 Mac JobProgress）</summary>
     private (double T, double Done, double Total)? rateOrigin;
+    /// <summary>当前计数器读数（字节 / 项等）与单位：界面「14.5 GB / 27.3 GB · 16.5 MB/s」用，同 Mac JobProgress.done/total/unit</summary>
+    public double? Done { get; private set; }
+    public double? Total { get; private set; }
+    public string Unit { get; private set; } = "";
+    /// <summary>本计数器实测速率（单位同 Unit：B/s 或项/s）；量满 2 秒才给，换计数器清空（同 Mac JobProgress.rate）</summary>
+    public double? Rate { get; private set; }
     /// <summary>按实测速率算的本步还需（秒）与算出它的时刻：两次事件之间倒数</summary>
     private double? eta, etaAt;
     private const double MinimumSpan = 2.0;
@@ -123,20 +129,28 @@ public sealed class MilestoneTrack
         }
         if (e.TryGetProperty("milestone", out var m) && m.ValueKind == JsonValueKind.String && m.GetString() is { Length: > 0 } id && id != Current)
         {
-            Current = id; Fraction = null; rateOrigin = null; eta = etaAt = null;
+            Current = id; Fraction = null; rateOrigin = null; eta = etaAt = null; Rate = null; Done = null; Total = null; Unit = "";
             started.TryAdd(id, now);
         }
         if (e.TryGetProperty("overall", out var o) && o.ValueKind == JsonValueKind.Number)
             Overall = Math.Max(Overall ?? 0, Math.Min(1, o.GetDouble()));
         if (e.TryGetProperty("advancedAt", out var adv) && adv.ValueKind == JsonValueKind.Number) AdvancedAt = adv.GetDouble();
         if (type is "stage" or "message" or "cache") Fraction = null;   // 新的一句说明 = 上一个百分比不再代表当前在做的事（社区贡献者补丁 #8）
+        if (type == "stage") { rateOrigin = null; eta = etaAt = null; Rate = null; Done = null; Total = null; Unit = ""; }   // 换了一步：旧计数 / 速率不再属于这一条
         if (type == "progress" && e.TryGetProperty("totalUnits", out var total) && total.ValueKind == JsonValueKind.Number && total.GetDouble() > 0 &&
             e.TryGetProperty("doneUnits", out var done) && done.ValueKind == JsonValueKind.Number)
         {
             double d = done.GetDouble(), n = total.GetDouble();
+            Unit = e.TryGetProperty("unit", out var u) && u.ValueKind == JsonValueKind.String ? u.GetString() ?? "" : "";
+            Done = Math.Min(d, n); Total = n;
             Fraction = Math.Min(1, Math.Max(0, d / n));
-            if (rateOrigin is not { } ro || ro.Total != n || d < ro.Done) { rateOrigin = (now, d, n); eta = etaAt = null; }
-            else if (now - ro.T >= MinimumSpan && d > ro.Done) { eta = Math.Max(0, n - d) / ((d - ro.Done) / (now - ro.T)); etaAt = now; }
+            if (rateOrigin is not { } ro || ro.Total != n || d < ro.Done) { rateOrigin = (now, d, n); eta = etaAt = null; Rate = null; }
+            else if (now - ro.T >= MinimumSpan && d > ro.Done)
+            {
+                var speed = (d - ro.Done) / (now - ro.T);
+                Rate = speed;
+                eta = Math.Max(0, n - d) / speed; etaAt = now;
+            }
         }
         if (type is "stage" or "progress" or "message" && e.TryGetProperty("message", out var text) && text.ValueKind == JsonValueKind.String &&
             text.GetString() is { Length: > 0 } message)
