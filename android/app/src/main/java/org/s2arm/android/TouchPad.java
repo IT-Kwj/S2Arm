@@ -105,11 +105,15 @@ final class TouchPad {
     private final float[][] dynamicRadialAngles = new float[2][];
     private final int[] dynamicRadialSelected = {-1, -1};
     private boolean radialHapticPending;
+    private boolean buttonHapticPending;
 
     List<Control> controls() { return controls; }
 
     boolean hit(float x, float y) {
-        for (Control c : controls) if (c.hit(x, y) || inFloatingArea(c, x, y) || inSwipeArea(c, x, y)) return true;
+        for (Control c : controls) {
+            boolean direct = !(c.kind == STICK && c.feel.swipeOnly) && c.hit(x, y);
+            if (direct || inFloatingArea(c, x, y) || inSwipeArea(c, x, y)) return true;
+        }
         return false;
     }
 
@@ -173,6 +177,12 @@ final class TouchPad {
     boolean consumeRadialHapticTick() {
         boolean v = radialHapticPending;
         radialHapticPending = false;
+        return v;
+    }
+
+    boolean consumeButtonHapticTick() {
+        boolean v = buttonHapticPending;
+        buttonHapticPending = false;
         return v;
     }
 
@@ -539,7 +549,7 @@ final class TouchPad {
         pointers.put(id, new float[] {x, y});
         Control grabbed = null;
         for (Control c : controls)
-            if (c.kind == STICK && !c.feel.floating && c.hit(x, y) && !sticks.containsValue(c)) { grabbed = c; break; }
+            if (c.kind == STICK && !c.feel.floating && !c.feel.swipeOnly && c.hit(x, y) && !sticks.containsValue(c)) { grabbed = c; break; }
         if (grabbed == null && !overKey(x, y))
             for (Control c : controls)
                 if (c.kind == STICK && c.radialAngles != null && !sticks.containsValue(c)
@@ -564,6 +574,14 @@ final class TouchPad {
                 pulseUntil[grabbed.bit] = 0;
             }
             sticks.put(id, grabbed);
+        }
+        if (grabbed == null && behavior != null && behavior.hasHapticKeys && behavior.hapticKeyMask != 0) {
+            int hitMask = 0;
+            for (Control c : controls) {
+                if (c.kind == BUTTON && c.hit(x, y)) { hitMask = 1 << c.bit; break; }
+                if (c.kind == DPAD && c.hit(x, y)) { hitMask = dpadBits(c, x, y); break; }
+            }
+            if ((hitMask & behavior.hapticKeyMask) != 0) buttonHapticPending = true;
         }
         update();
     }

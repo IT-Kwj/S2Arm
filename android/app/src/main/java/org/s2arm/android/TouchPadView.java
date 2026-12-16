@@ -446,9 +446,13 @@ final class TouchPadView extends View {
             if ((rawReleased & (behavior.autoPage.leaveKeyMask | behavior.autoPage.enterKeyMask)) != 0) armHudBurst();
         }
         int pressed = pad.buttons() & ~lastButtons;
-        if (pad.consumeRadialHapticTick()) {
+        boolean radialTick = pad.consumeRadialHapticTick();
+        boolean buttonTick = pad.consumeButtonHapticTick();
+        if (buttonTick) {
+            triggerMicroHaptic(0.38f, 0L);
+        } else if (radialTick) {
             triggerMicroHaptic(0.38f, 22_000_000L);
-        } else if (pressed != 0) {
+        } else if (pressed != 0 && (behavior == null || !behavior.hasHapticKeys)) {
             performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
         }
         lastButtons = pad.buttons();
@@ -617,6 +621,7 @@ final class TouchPadView extends View {
         if (!controlsVisible && !editing) return;
         if (editing) canvas.drawColor(0x66000000);   // the game dims; every control can be dragged
         for (TouchPad.Control c : pad.controls()) {
+            if (c.kind == TouchPad.STICK && c.feel.swipeOnly && !editing) continue;
             float shown = visibility(c);
             boolean picked = editing && (c == dragging || c.id.equals(selected));
             ring.setColor(appearanceColor(0x99FFFFFF, shown));

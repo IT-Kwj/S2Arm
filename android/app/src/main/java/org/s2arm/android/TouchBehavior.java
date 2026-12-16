@@ -25,6 +25,7 @@ import java.util.Set;
  * "behavior": {
  *   "opacityPercent": 80,                 control opacity until the player picks one
  *   "minPressMs": 55,                     a tapped key stays down at least this long (games that poll slowly)
+ *   "hapticKeys": ["PLUS", "MINUS"],      optional selective haptic keys (omitted = all keys; [] = silent)
  *   "sticks": {"left": STICK, "right": STICK},
  *   "pages": [PAGE, ...],                 alternative control sets; the touch menu switches them
  *   "autoPage": {"page": id, "otherwise": id, "when": RULE, "enter": n, "leave": n},
@@ -54,16 +55,16 @@ final class TouchBehavior {
     static final int MAX_REGIONS = 10;
 
     static final class Stick {
-        static final Stick PLAIN = new Stick(false, false, 0, false, null, 0, 0.0);
-        final boolean floating, fullTilt, tapPulse;
+        static final Stick PLAIN = new Stick(false, false, 0, false, null, false, 0, 0.0);
+        final boolean floating, fullTilt, tapPulse, swipeOnly;
         final int pulseMs;
         final double[] swipeArea;   // {x0, y0, x1, y1}; null: none
         final int radialSectors;    // 0: normal analog; 2..28: fixed sector radial wheel
         final double radialStartDeg; // polar angle (deg, 0=right, 90=up, 180=left) of sector 0
         Stick(boolean floating, boolean fullTilt, int pulseMs, boolean tapPulse, double[] swipeArea,
-              int radialSectors, double radialStartDeg) {
+              boolean swipeOnly, int radialSectors, double radialStartDeg) {
             this.floating = floating; this.fullTilt = fullTilt; this.pulseMs = pulseMs; this.tapPulse = tapPulse;
-            this.swipeArea = swipeArea;
+            this.swipeArea = swipeArea; this.swipeOnly = swipeOnly;
             this.radialSectors = radialSectors; this.radialStartDeg = radialStartDeg;
         }
     }
@@ -131,15 +132,20 @@ final class TouchBehavior {
 
     final Integer opacityPercent;   // null: not declared
     final int minPressMs;
+    final boolean hasHapticKeys;    // true when "hapticKeys" is explicitly declared
+    final Set<String> hapticKeys;   // empty when silent or undeclared
+    final int hapticKeyMask;        // Npad button bitmask for hapticKeys
     final Map<String, Stick> sticks;
     final List<Page> pages;
     final AutoPage autoPage;
     final Hud hud;
 
-    private TouchBehavior(Integer opacityPercent, int minPressMs, Map<String, Stick> sticks, List<Page> pages,
+    private TouchBehavior(Integer opacityPercent, int minPressMs, boolean hasHapticKeys, Set<String> hapticKeys,
+                          int hapticKeyMask, Map<String, Stick> sticks, List<Page> pages,
                           AutoPage autoPage, Hud hud) {
-        this.opacityPercent = opacityPercent; this.minPressMs = minPressMs; this.sticks = sticks;
-        this.pages = pages; this.autoPage = autoPage; this.hud = hud;
+        this.opacityPercent = opacityPercent; this.minPressMs = minPressMs;
+        this.hasHapticKeys = hasHapticKeys; this.hapticKeys = hapticKeys; this.hapticKeyMask = hapticKeyMask;
+        this.sticks = sticks; this.pages = pages; this.autoPage = autoPage; this.hud = hud;
     }
 
     Page page(String id) {
@@ -155,9 +161,12 @@ final class TouchBehavior {
     }
 
     static TouchBehavior parse(Object json) {
-        Map<String, Object> o = fields(json, "behavior", "opacityPercent", "minPressMs", "sticks", "pages", "autoPage", "hud");
+        Map<String, Object> o = fields(json, "behavior", "opacityPercent", "minPressMs", "hapticKeys", "sticks", "pages", "autoPage", "hud");
         Integer opacity = o.containsKey("opacityPercent") ? integer(o.get("opacityPercent"), 0, 100) : null;
         int minPress = o.containsKey("minPressMs") ? integer(o.get("minPressMs"), 0, 500) : 0;
+        boolean hasHapticKeys = o.containsKey("hapticKeys");
+        Set<String> hapticKeys = hasHapticKeys ? keySet(o.get("hapticKeys"), "hapticKeys") : Collections.emptySet();
+        int hapticKeyMask = keyMask(hapticKeys);
         Map<String, Stick> sticks = o.containsKey("sticks") ? sticks(o.get("sticks")) : Collections.emptyMap();
         Hud hud = o.containsKey("hud") ? hud(o.get("hud")) : null;
         Map<String, Integer> regions = new HashMap<>();
@@ -204,7 +213,7 @@ final class TouchBehavior {
                 hud = new Hud(hud.tile, hud.strideFrames, hud.regionNames, hud.maxAspects, hud.sets, Collections.unmodifiableMap(icons));
             }
         }
-        return new TouchBehavior(opacity, minPress, sticks, Collections.unmodifiableList(pages), auto, hud);
+        return new TouchBehavior(opacity, minPress, hasHapticKeys, hapticKeys, hapticKeyMask, sticks, Collections.unmodifiableList(pages), auto, hud);
     }
 
     private static Map<String, Stick> sticks(Object json) {
@@ -218,7 +227,7 @@ final class TouchBehavior {
 
     private static Stick stick(Object json) {
         Map<String, Object> s = fields(json, "stick",
-                "floating", "fullTilt", "pulseMs", "tapPulse", "swipeArea", "radialSectors", "radialStartDeg");
+                "floating", "fullTilt", "pulseMs", "tapPulse", "swipeArea", "swipeOnly", "radialSectors", "radialStartDeg");
         boolean floating = bool(s, "floating");
         int pulse = s.containsKey("pulseMs") ? integer(s.get("pulseMs"), 16, 1000) : 0;
         boolean tap = bool(s, "tapPulse");
@@ -242,7 +251,9 @@ final class TouchBehavior {
             for (int i = 0; i < 4; i++) { swipe[i] = number(r.get(i)); require(swipe[i] >= 0 && swipe[i] <= 1, "swipeArea outside [0, 1]"); }
             require(swipe[2] > swipe[0] && swipe[3] > swipe[1], "swipeArea is empty");
         }
-        return new Stick(floating, fullTilt, pulse, tap, swipe, radialSectors, radialStartDeg);
+        boolean swipeOnly = bool(s, "swipeOnly");
+        require(!swipeOnly || swipe != null, "swipeOnly needs swipeArea");
+        return new Stick(floating, fullTilt, pulse, tap, swipe, swipeOnly, radialSectors, radialStartDeg);
     }
 
     private static Page page(Object json) {
