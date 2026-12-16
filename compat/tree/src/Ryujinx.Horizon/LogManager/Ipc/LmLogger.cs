@@ -56,7 +56,7 @@ namespace Ryujinx.Horizon.LogManager.Ipc
         }
 
         [CmifCommand(3)] // 20.0.0+
-        // S2Arm: DevNotify(nn::diag::DevNotificationHeader (0x28 in-data, opaque), buffer<char, 0x21> text). Wire format from the Zelda OoT (Switch 2)
+        // S2Arm: DevNotify(nn::diag::DevNotificationHeader (0x28 in-data, opaque), buffer<char, 0x21> text). Wire format from a Switch 2 game's
         //   sdk proxy; nn::lm::DevNotify aborts on any failing result except one code, and the game imports nn::diag::detail::DevNotifyImpl.
         //   lm's job is to take the notification; no developer host is attached to this console, so it only goes to the guest log.
         public Result DevNotify(DevNotificationHeader header, [Buffer(HipcBufferFlags.In | HipcBufferFlags.AutoSelect)] ReadOnlySpan<byte> text)

@@ -1,4 +1,4 @@
-"""translator/shader_split.py 大文件走 mmap（P5R 玩家：12.7 GB 的 CPK 整读进一个进程 13 GB）：合成字节，不用游戏数据。期望手写：
+"""translator/shader_split.py 大文件走 mmap（一款 CRI 中间件游戏的玩家：12.7 GB 的 CPK 整读进一个进程 13 GB）：合成字节，不用游戏数据。期望手写：
 ① Mapped 的「多字节包含」按内容判（裸 mmap 判 False——这次抓到的坑，作对照），逐字节遍历是整数（同 bytes）
 ② 超过 BIG 的普通文件交给 scan_plain 的是 Mapped、不超过的是 bytes；同一份内容两种读法 scan_file 结果相同
 ③ RomFS 只有镜像（不落散文件，#1560 大乱斗特别版 16 GB 单文件在 15 GB 机器上卡死）：map_big 映射镜像里那一段、不拷贝——拷贝那条路调 romfs_list.open_file，

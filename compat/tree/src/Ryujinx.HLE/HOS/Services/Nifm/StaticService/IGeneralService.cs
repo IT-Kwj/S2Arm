@@ -103,7 +103,7 @@ namespace Ryujinx.HLE.HOS.Services.Nifm.StaticService
 
         [CommandCmif(101)]
         // GetCurrentNetworkProfile (Switch 2 SDK, nn::nifm::GetCurrentNetworkProfile(NetworkProfileDataV2*)) -> buffer<nn::nifm::detail::sf::NetworkProfileDataV2, 0x1a, 0x1b4>
-        // S2Arm: wire format from the Zelda OoT (Switch 2) sdk proxy (C buffer fixed 0x1b4, no in-data, no pid). Without internet access the console has no
+        // S2Arm: wire format from a Switch 2 game's sdk proxy (C buffer fixed 0x1b4, no in-data, no pid). Without internet access the console has no
         //   current network: same reply as command 5 (NoInternetConnection; SDK GetCurrentProxySetting passes it up, the game skips the proxy).
         //   With internet access the V2 layout (0x1b4 vs V1 0x17c) is not known: reported red, never a made-up profile.
         public ResultCode GetCurrentNetworkProfileV2(ServiceCtx context)

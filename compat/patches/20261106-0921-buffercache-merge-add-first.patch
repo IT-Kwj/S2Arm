@@ -22,7 +22,7 @@ index 8c0e81f0b3c1885dc8b9598f5dfba4d6613bb33a..a4de1b25c972c1d6c49efde386d80b18
                      Buffer buffer = _buffers.FindOverlap(subRange.Address, subRange.Size);
  
 +                    // S2A：已映射子段的物理缓冲上面 CreateBuffer 刚建过；查不到 = 缓冲表不一致，
-+                    //   报红带地址/大小，不返回假缓冲（BotW 9400 NRE 顶帧）
++                    //   报红带地址/大小，不返回假缓冲（一款开放世界游戏 9400 NRE 顶帧）
 +                    if (buffer == null)
 +                    {
 +                        throw new InvalidOperationException($"S2A buffer cache inconsistent: no physical buffer for mapped range 0x{subRange.Address:X}+0x{subRange.Size:X}");
@@ -56,7 +56,7 @@ index 8c0e81f0b3c1885dc8b9598f5dfba4d6613bb33a..a4de1b25c972c1d6c49efde386d80b18
 +            // S2A：新缓冲先入表再做下面的活——CopyTo / SynchronizeMemory / RecreateMultiRangeBuffers 都会
 +            //   回到缓冲表（重建多段缓冲会对同段地址 CreateBuffer）。先入表让任何重入都看到一致表；
 +            //   否则空窗里建出的缓冲与本缓冲重叠，「互不重叠」表被破坏，之后 FindOverlap 拿空 → NRE
-+            //   （BotW 8E/9000/9400 generic READY+~70s 根因：两条 CreateBufferAligned 合并分支同此窗）
++            //   （一款开放世界游戏 8E/9000/9400 generic READY+~70s 根因：两条 CreateBufferAligned 合并分支同此窗）
 +            _buffers.Add(newBuffer);
 +
              for (int index = 0; index < overlaps.Length; index++)
@@ -67,7 +67,7 @@ index 8c0e81f0b3c1885dc8b9598f5dfba4d6613bb33a..a4de1b25c972c1d6c49efde386d80b18
                  Buffer subBuffer = _buffers.FindOverlap(subRange.Address, subRange.Size);
  
 +                // S2A：已映射子段必有物理缓冲（TranslateAndCreate* 已建）；查不到 = 缓冲表不一致，
-+                //   报红带地址/大小，不静默跳过、不返回假缓冲（BotW 9000 NRE 顶帧）
++                //   报红带地址/大小，不静默跳过、不返回假缓冲（一款开放世界游戏 9000 NRE 顶帧）
 +                if (subBuffer == null)
 +                {
 +                    throw new InvalidOperationException($"S2A buffer cache inconsistent: no physical buffer for mapped range 0x{subRange.Address:X}+0x{subRange.Size:X}");
@@ -125,8 +125,8 @@ index 624a86d8aaf1447d78fb39e531b6f962378594f2..3c8e2351389ff1e78c623ab3b56c424c
 @@ -19,6 +19,7 @@
      <InternalsVisibleTo Include="S2A.GraphicsWriterTest" /> <!-- 真实缓存文件的图形关闭写盘排空回归 -->
      <InternalsVisibleTo Include="S2A.VvlStageTest" /> <!-- S2A：宿主侧 VVL 回归单测（graphics/tools/shbake/tests/vvl）直测 ShaderInfoBuilder 内部类型 -->
-     <InternalsVisibleTo Include="S2A.GpuBufferHoleTest" /> <!-- S2A：带洞多段缓冲提交绑定单测（tests/gpu_bufferhole，BotW qbotw8e NRE） -->
-+    <InternalsVisibleTo Include="S2A.GpuBufferRecreateTest" /> <!-- S2A：缓冲表合并窗口一致性单测（tests/gpu_bufrecreate，BotW 8E/9000/9400 NRE） -->
+     <InternalsVisibleTo Include="S2A.GpuBufferHoleTest" /> <!-- S2A：带洞多段缓冲提交绑定单测（tests/gpu_bufferhole，一款开放世界游戏 NRE） -->
++    <InternalsVisibleTo Include="S2A.GpuBufferRecreateTest" /> <!-- S2A：缓冲表合并窗口一致性单测（tests/gpu_bufrecreate，一款开放世界游戏 8E/9000/9400 NRE） -->
    </ItemGroup>
  
    <ItemGroup>

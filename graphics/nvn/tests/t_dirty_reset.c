@@ -1,6 +1,6 @@
 // Two real sessions in one process: page geometry and registered hooks survive.
 // Between sessions the same two resets the in-process restart runs (runtime/src/session.c): the graphics layer's nvn_dirty_reset_session and the native
-// layer's s2a_direct_host_session_reset, which clears every direct-host callback slot. 11-02 BotW restart on an iPhone: the second session protected pool
+// layer's s2a_direct_host_session_reset, which clears every direct-host callback slot. 11-02 an open-world game restarting on an iPhone: the second session protected pool
 // pages but its fault hook had been cleared and nvn_dirty registered it only once per process, so the first guest write to such a page was a SIGBUS.
 #include "../gfx/nvn/nvn_dirty.h"
 #include "../host/dm.h"

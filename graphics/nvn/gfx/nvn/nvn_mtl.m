@@ -8753,7 +8753,7 @@ void nvn_be_tex_release(tex_t *t) {
     id holder = hm_get_id(&g_by_serial, &t->serial);
     if ([holder isKindOfClass:[NvPkg class]]) {
         // #778 (reporter shengyifan's minimal repro): a texture the GPU wrote (NvPkg) is finalized while recorded commands still sample it by this serial
-        //   (late / in flight). Dropping it from g_by_serial made tex_get re-create it from the all-zero guest storage (BotW's 100x56 / 400x225 R8 masks:
+        //   (late / in flight). Dropping it from g_by_serial made tex_get re-create it from the all-zero guest storage (an open-world game's 100x56 / 400x225 R8 masks:
         //   one-frame light / dark flashes on iPad). Keep the GPU result under the existing bounded ghost-ring lifetime instead, as tex_put does for evicted ones
         tex_put_locked(t->serial, holder);
         ser_map_del_locked(SR_LIVE, &g_by_serial, t->serial); drop_note(t->serial, DR_FINALIZED);   // borrow-safe: the ghost ring keeps holder (tex_put_locked above), so a replay borrowing it this submission still has it
@@ -9533,7 +9533,7 @@ static void bare_dims(NSUInteger *w, NSUInteger *h);
 static nvn_hmap g_rt_seen = {.klen = 8};
 // The same history keyed by storage (memory + format) instead of the texture object's serial: a game that makes new texture objects over the same memory every frame
 //   (Breath of the Wild's dynamic resolution: 1564×720 → 1407×648 → 1329×612 G-buffer views; Tears of the Kingdom's G-buffer: a new serial every frame) never had two frames on one
-//   serial, so every first use in its G-buffer pass waited for its pipeline on the submit thread (11-06 iPhone BotW: 214 of 507 ms after MARK). Storage drawn every frame and started
+//   serial, so every first use in its G-buffer pass waited for its pipeline on the submit thread (11-06 iPhone, an open-world game: 214 of 507 ms after MARK). Storage drawn every frame and started
 //   fresh this frame is made again next frame whatever object views it. Key: {storage address, format}
 typedef struct { uint64_t mem, fmt; } rt_mem_key;
 static nvn_hmap g_rt_seen_mem = {.klen = sizeof(rt_mem_key)};
@@ -12398,7 +12398,7 @@ static void tex_mis_note(NvShader *sh, int stage, int slot, int tid, id<MTLTextu
          ph ? " (the game's start-up placeholder texture)" : d3 ? " (游戏绑了不同维度的贴图：3D 贴图在声明 2D 的槽，Ryujinx 同样不绑、读 0；真机可能取第 0 层)" : "");
 }
 // Alpha from red: the fragment shaders the game profile's alpha_from_red lists read a single-channel render target whose channel mapping is exactly (R, 0, 0, 1) as (R, 0, 0, R).
-// A workaround for NintendoWare layout captures (BotW, Odyssey): the game rebuilds each capture on the same storage with its own mapping ((1, 1, 1, R) for an A8 capture), which was lost while
+// A workaround for NintendoWare layout captures (two first-party games): the game rebuilds each capture on the same storage with its own mapping ((1, 1, 1, R) for an A8 capture), which was lost while
 // nvnTextureCompare ignored the mapping and left the creation-time (R, 0, 0, 1), alpha always 1 (hard-edged prompt boxes, white coin cards). Since that fix it no longer fires (docs/agents/04-graphics.md).
 // Only render targets qualify (captures always are; asset and CPU-written textures are not). DM_NVN_ALPHA_RED=0 turns it off, <keys,...> replaces the list. Caller holds g_rmu
 static char g_afr_keys[48][20]; static int g_afr_nk = -1;
@@ -13497,7 +13497,7 @@ static void vconv_bind(id<MTL4RenderCommandEncoder> en, NvShader *vs, int tf, co
         }
         for (int i = 0; i < 64 && !gpu; i++) if (g_vconv[i].serial == g_arena_gen && g_vconv[i].addr == addr && g_vconv[i].size == size && g_vconv[i].v0 == v0 && g_vconv[i].nv == nv && g_vconv[i].fmt == (uint32_t)f && g_vconv[i].off == off && g_vconv[i].stride == stride) gpu = g_vconv[i].gpu;
         if (!gpu && addr) {
-            // 源地址先按常规顶点绑定同一个查池函数换成宿主可读指针（含虚拟池页表影子）：查不到的地址不读（11-06 FC26 真机开赛 SIGSEGV：
+            // 源地址先按常规顶点绑定同一个查池函数换成宿主可读指针（含虚拟池页表影子）：查不到的地址不读（11-06 一款体育游戏真机开赛 SIGSEGV：
             //   512 MB 虚拟池没占到宿主地址，GPU 地址 0xc0…换不回宿主地址，这里原先直接当指针读）；与常规路径（红 162，读零）一致，这个槽不绑
             void *sb = NULL; uint64_t so = 0, sg = 0, sav = 0; const uint8_t *src = NULL;
             if (nv && nv * 16 <= (4u << 20) && gpu_addr_want(addr + off + v0 * stride, 1, (nv - 1) * stride + es, &sb, &so, &sg, &sav)) src = (const uint8_t *)((__bridge id<MTLBuffer>)sb).contents + so;
@@ -22904,7 +22904,7 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
     if (rs_on() && S.prog && !g_geo_program && !g_mtk.on && !g_defer_replaying && !g_fbc.forcing) rs_pre_draw(prog_get(S.prog));
     if (dw && dw->prim == DM_PRIM_MESH_TASKS && !g_mtk.on) { mesh_tasks_draw(dw); return; }   // NVN2 task / mesh draw: binds its stages and comes back with its pixel stage (nvn_geometry.inc)
     g_udc_precise = 0;   // only this draw's own udc_note_draw may cover its encode (a draw that returned without encoding leaves no stale cover)
-    g_udc_lmap = NULL; g_udc_fsfn = 0;   // the output map is this draw's own too: the one a previous (on-chip read / merged) draw used must not judge the next pass's lookahead (pass_color_unwritten) or a geometry / tessellation draw's writes (11-06 TotK: tiled lights black outside the lit tiles)
+    g_udc_lmap = NULL; g_udc_fsfn = 0;   // the output map is this draw's own too: the one a previous (on-chip read / merged) draw used must not judge the next pass's lookahead (pass_color_unwritten) or a geometry / tessellation draw's writes (11-06 an open-world game: tiled lights black outside the lit tiles)
     g_draw_binst = (uint32_t)(dw ? dw->base_instance : di ? di->base_instance : 0);   // c0 + 0x644 of the stages that read the driver segment (encode_args)
     if (!g_geo_program && S.prog) {
         __unsafe_unretained NvProg *geometry_program = prog_get(S.prog);   // borrowed: the serial table holds it (prog_get)
@@ -26936,7 +26936,7 @@ int nvn_be_link_wait_tick(int vsyncs, uint64_t timeout_ns) {
     // Wait for the display link only when running faster than the display: if a display-link tick has already passed since the previous frame started work (this frame is already behind), start immediately instead of waiting in vain for the next display-link tick --
     // otherwise when the frame time is slightly more than one display-link period it would "miss the tick -> wait another whole tick", locking the frame rate straight to half (measured on Mac under windowed load: runs of dropped frames)
     // Convert the final capped period to ticks of the current link rate.
-    // A frame presented with interval N blocks the game for N vsyncs on the Switch, as the display callback holds it N ticks: games that scale their time step by the interval (BotW's VFR: interval / 2)
+    // A frame presented with interval N blocks the game for N vsyncs on the Switch, as the display callback holds it N ticks: games that scale their time step by the interval (an open-world game's VFR: interval / 2)
     // ran at double speed while they produced interval-2 frames every 60 Hz tick (iPhone log: Link sprinting with B, the interval flapping 1 ↔ 2)
     // 0只给原本不锁垂直同步的前端限120上限：等一个真实链接拍，不把它误算为一个60Hz游戏vsync（120Hz下两拍）。
     if (vsyncs < 0) vsyncs = 1;

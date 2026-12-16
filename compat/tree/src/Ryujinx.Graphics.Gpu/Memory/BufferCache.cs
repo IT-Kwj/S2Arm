@@ -444,7 +444,7 @@ namespace Ryujinx.Graphics.Gpu.Memory
                     Buffer buffer = _buffers.FindOverlap(subRange.Address, subRange.Size);
 
                     // S2A：已映射子段的物理缓冲上面 CreateBuffer 刚建过；查不到 = 缓冲表不一致，
-                    //   报红带地址/大小，不返回假缓冲（BotW 9400 NRE 顶帧）
+                    //   报红带地址/大小，不返回假缓冲（一款开放世界游戏 9400 NRE 顶帧）
                     if (buffer == null)
                     {
                         throw new InvalidOperationException($"S2A buffer cache inconsistent: no physical buffer for mapped range 0x{subRange.Address:X}+0x{subRange.Size:X}");
@@ -726,7 +726,7 @@ namespace Ryujinx.Graphics.Gpu.Memory
             // S2A：新缓冲先入表再做下面的活——CopyTo / SynchronizeMemory / RecreateMultiRangeBuffers 都会
             //   回到缓冲表（重建多段缓冲会对同段地址 CreateBuffer）。先入表让任何重入都看到一致表；
             //   否则空窗里建出的缓冲与本缓冲重叠，「互不重叠」表被破坏，之后 FindOverlap 拿空 → NRE
-            //   （BotW 8E/9000/9400 generic READY+~70s 根因：两条 CreateBufferAligned 合并分支同此窗）
+            //   （一款开放世界游戏 8E/9000/9400 generic READY+~70s 根因：两条 CreateBufferAligned 合并分支同此窗）
             _buffers.Add(newBuffer);
 
             for (int index = 0; index < overlaps.Length; index++)
@@ -1017,7 +1017,7 @@ namespace Ryujinx.Graphics.Gpu.Memory
                 Buffer subBuffer = _buffers.FindOverlap(subRange.Address, subRange.Size);
 
                 // S2A：已映射子段必有物理缓冲（TranslateAndCreate* 已建）；查不到 = 缓冲表不一致，
-                //   报红带地址/大小，不静默跳过、不返回假缓冲（BotW 9000 NRE 顶帧）
+                //   报红带地址/大小，不静默跳过、不返回假缓冲（一款开放世界游戏 9000 NRE 顶帧）
                 if (subBuffer == null)
                 {
                     throw new InvalidOperationException($"S2A buffer cache inconsistent: no physical buffer for mapped range 0x{subRange.Address:X}+0x{subRange.Size:X}");

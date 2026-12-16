@@ -23,7 +23,7 @@ static pthread_once_t g_read_once = PTHREAD_ONCE_INIT;
 static size_t g_read_batch_pages = 1;
 // Experiment DEBUG_S2A_GUEST_READ_DIRECT=1: after the same admission check, copy through the
 // tracker's untracked read (direct memcpy except tracker PROT_NONE pages). It removed the per-page
-// mmap + alias + munmap (~11% of the BotW GPU thread on Mate90) but measured 9.5 fps against
+// mmap + alias + munmap (~11% of an open-world game's GPU thread on Mate90) but measured 9.5 fps against
 // 11.0-13.2 fps for this default path at the same spot, so it stays opt-in.
 static int g_read_alias_always = 1;
 static void read_init(void) {
