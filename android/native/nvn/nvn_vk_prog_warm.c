@@ -1018,6 +1018,7 @@ void nvk_prog_warm_note(const struct nvk_prog_rec *rec_in) {
             }
         if (payload_changed) {
             s->note_version = ++g.note_version;
+            g.st.changed++;
             g.payload_dirty = 1;
         }
         g.st.recorded++;
@@ -1049,6 +1050,7 @@ void nvk_prog_warm_note(const struct nvk_prog_rec *rec_in) {
         ix_del_locked(cold);
         slot_payload_free(&g.v[cold]);
         g.v[cold] = (struct slot){ .rec = *rec, .last_use_rank = rank, .note_version = ++g.note_version, .blank = blank, .blank_len = blank_len };
+        g.st.changed++;
         ix_add_locked(cold);
         g.v[cold].rec.uses = rec->uses ? rec->uses : 1;
         g.st.recorded++;
@@ -1058,6 +1060,7 @@ void nvk_prog_warm_note(const struct nvk_prog_rec *rec_in) {
     }
     if (ensure_cap_locked(g.n + 1)) { pthread_mutex_unlock(&g.mu); free(blank); return; }
     g.v[g.n] = (struct slot){ .rec = *rec, .last_use_rank = rank, .note_version = ++g.note_version, .blank = blank, .blank_len = blank_len };
+    g.st.changed++;
     if (!g.v[g.n].rec.uses) g.v[g.n].rec.uses = 1;
     g.n++;
     ix_add_locked(g.n - 1);
