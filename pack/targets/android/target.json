@@ -171,6 +171,14 @@
         "fail": "red",
         "chain": "direct",
         "windows": "direct_lib"
+      },
+      {
+        "id": "direct_seed",
+        "group": 7,
+        "fail": "red",
+        "chain": "direct",
+        "windows": "direct_lib",
+        "why": "管线种子表 shaders/direct/pso_manifest.tsv（同 iOS）：安卓宿主开局按 R 行预建；原先这段不在清单里，零配置推导的占位空表原样随包，开局预热一直没料。种子工具出不来时这段自己打黄、照常出包，非 0 只有产物根坏了"
       }
     ]
   }

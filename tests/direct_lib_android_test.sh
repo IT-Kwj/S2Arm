@@ -1,7 +1,7 @@
 #!/bin/bash
 # 门禁覆盖：graphics/tools/direct/direct_lib.py tests/direct_lib_android_test.sh
 # 直连库出包脚本的安卓目标单测（graphics/tools/direct/direct_lib.py，S2A_DIRECT_TARGETS=android，#783；假仓库 + 桩，约 3 秒）：bash tests/direct_lib_android_test.sh
-#   脚本原样拷进假仓库；抽取合并、配对表、出库工具 dsh_vklib 换成桩（桩记下调用与参数）。Metal 那几步（fout_want.py / se_want.py / dsh_batch.py / spvc_inproc.py / pso_seed.py）
+#   脚本原样拷进假仓库；抽取合并、配对表、出库工具 dsh_vklib 换成桩（桩记下调用与参数）。Metal 那几步（fout_want.py / se_want.py / dsh_batch.py / spvc_inproc.py）
 #   假仓库里不放：安卓分支调到它们就找不到、报红。期望按 #783 直连线 / 出包线的答复手写：
 #   ① 出成：<输出>/b-<链>-vk/ 里是库容器（lib.idx + lib.000.pak，桩代写），没有逐键散文件、没有 Metal 的 b-<链>/；keys.tsv 只列 vk_build.tsv 里 ok 的键、排好序；
 #      vk_build.tsv 副本、表与 key_map 收进输出目录；direct_lib.json 记 target=android；
@@ -11,6 +11,9 @@
 #   ④ Vulkan / OpenGL 款 → 退出 0、不出库、不调出库工具
 #   ⑤ 出库工具失败 → 退出 1、🔴、输出目录不动
 #   ⑥ 只出安卓却要发布 iOS（S2A_DIRECT_PUBLISH=ios）→ 退出 1、🔴、不调出库工具
+#   ⑦ 管线种子表（12-16，同苹果；真工具 pso_seed.py / pso_layout.py）：配置档没有种子表 → 单独出库在输出目录生成、只收键在本库 keys.tsv 里的 R 行，direct_lib.json 记 pso_seed=gen；
+#      经阶段出库（S2A_PSO_SEED_STAGE=1）→ 不生成也不发布配置档那张只有表头的空表（归 pack/stage_direct_seed.sh），仍记 gen；配置档维护过种子表 → 原样带、记 profile。
+#      反证：改前的安卓分支不进种子表这一步，输出目录里是配置档的占位空表、direct_lib.json 没有 pso_seed，⑦ 三条全红
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); bad=0; trap 'rm -rf "$T"' EXIT
 ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
 P=$T/repo; mkdir -p $P/graphics/tools/direct/vklib $P/graphics/nvn/tools $P/graphics/nvn/games $P/translator $P/pack $P/tools
@@ -45,6 +48,7 @@ cat > $P/graphics/tools/direct/run_knowledge.py <<'EOF'
 import os, sys
 os.makedirs(sys.argv[1], exist_ok=True)
 for t in ('pairs', 'fout_want', 'se_want', 'seen'): open(os.path.join(sys.argv[1], t + '.tsv'), 'w').write('# 桩\n')
+if os.environ.get('FAKE_SEEN'): open(os.path.join(sys.argv[1], 'seen.tsv'), 'w').write(open(os.environ['FAKE_SEEN']).read())   # ⑦ 种子来源
 print('跑局知识快照：桩')
 EOF
 # 出库工具桩：记参数；FAKE_VK_RC 非空就按它退出；否则 --out 里 a / c 两键 ok（出 _b.spv + _b.json）、b / d（gs）skipped；FAKE_VK_FAILED 时 b 为 failed 并非零退出，
@@ -97,5 +101,21 @@ o=$(FAKE_VK_RC=1 D); r=$?
 ck "⑤ 出库工具失败（rc=${r}）：退 1、🔴、输出目录不动" '[ $r = 1 ] && [[ "$o" == *"🔴 安卓 Vulkan 库出库失败 rc=1"* ]] && [ "$(snap)" = "$s0" ] && [ -z "$(ls -d $O.stage.* 2> /dev/null)" ]'
 nv=$(n $T/calls.vk); o=$(PUB=ios D); r=$?
 ck "⑥ 只出安卓却要发布 iOS（rc=${r}）：退 1、🔴、不调出库工具" '[ $r = 1 ] && [[ "$o" == *🔴* ]] && [ "$(n $T/calls.vk)" = "$nv" ]'
+# ⑦ 种子表：真工具拷进假仓库；来源两条 R 行——顶点 / 片元键都在本库（aaaa… / cccc…，keys.tsv 列的 ok 键）的那条收、顶点键 eeee… 不在库里的那条滤掉
+for f in pso_seed.py pso_layout.py pso_layout.json; do cp "$H/graphics/tools/direct/$f" $P/graphics/tools/direct/; done
+SKB=$(python3 $P/graphics/tools/direct/pso_layout.py skey-size)
+rrow() { python3 -c "import sys; n=int(sys.argv[3]); b=bytearray(n); b[0:18]=sys.argv[1].encode(); b[24:42]=sys.argv[2].encode(); print('R\t' + b.hex())" "$1" "$2" "$SKB"; }
+{ rrow aaaaaaaaaaaaaaaa_b cccccccccccccccc_b; rrow eeeeeeeeeeeeeeee_b cccccccccccccccc_b; } > $T/seen.tsv
+printf '# Provisional profile: empty until recorded（零配置推导的占位空表，graphics/nvn/tools/profile_write.py EMPTY_TABLES）\n' > $T/prof/0100ABCD00000000/pso_manifest.tsv
+o=$(FAKE_SEEN=$T/seen.tsv FAKE_RUN=4 D); r=$?
+jv() { python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('pso_seed', '没有'))" $O/direct_lib.json 2> /dev/null; }
+nr=$(grep -c '^R' $O/pso_manifest.tsv 2> /dev/null); ra=$(grep '^R' $O/pso_manifest.tsv 2> /dev/null | cut -f2 | cut -c1-36)
+ck "⑦ 单独出库（rc=${r}）：输出目录生成种子表、R 行 ${nr:-0} 条（期望 1，只收键在本库的）、direct_lib.json pso_seed=$(jv)（期望 gen）" '[ $r = 0 ] && grep -q "^# Prewarm seed list" $O/pso_manifest.tsv && [ "$nr" = 1 ] && [ "$ra" = "$(printf aaaaaaaaaaaaaaaa_b | xxd -p)" ] && [ "$(jv)" = gen ]'
+o=$(FAKE_SEEN=$T/seen.tsv FAKE_RUN=5 S2A_PSO_SEED_STAGE=1 D); r=$?
+ck "⑦ 经阶段出库（rc=${r}）：输出目录不带配置档那张占位空表（种子表归 stage_direct_seed.sh）、pso_seed=$(jv)（期望 gen）" '[ $r = 0 ] && [ ! -e $O/pso_manifest.tsv ] && [ "$(jv)" = gen ]'
+printf '# 手工维护\n%s\n' "$(rrow dddddddddddddddd_b cccccccccccccccc_b)" > $T/prof/0100ABCD00000000/pso_manifest.tsv
+o=$(FAKE_SEEN=$T/seen.tsv FAKE_RUN=6 D); r=$?
+ck "⑦ 配置档维护过种子表（rc=${r}）：原样带、pso_seed=$(jv)（期望 profile）" '[ $r = 0 ] && cmp -s $T/prof/0100ABCD00000000/pso_manifest.tsv $O/pso_manifest.tsv && [ "$(jv)" = profile ]'
+rm -f $T/prof/0100ABCD00000000/pso_manifest.tsv
 [ $bad = 0 ] && echo "直连库安卓目标单测：全通" || echo "直连库安卓目标单测：有不通"
 exit $bad

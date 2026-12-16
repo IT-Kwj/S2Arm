@@ -1387,7 +1387,7 @@ class AndroidDirect(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertFalse([c for c in self.calls if c[0] in ('product', 'android')], self.calls)
     def test_chain_stages_are_all_red_in_the_list(self):
-        self.assertEqual({e['id']: e['fail'] for e in self.plan() if e.get('chain')}, {'direct_profile': 'red', 'extract': 'red', 'direct': 'red'})
+        self.assertEqual({e['id']: e['fail'] for e in self.plan() if e.get('chain')}, {'direct_profile': 'red', 'extract': 'red', 'direct': 'red', 'direct_seed': 'red'})
     def test_light_stages_come_from_the_list(self):
         from pack.orch.stages import LIGHT_ORDER
         want = ','.join(sorted((e['id'] for e in self.plan() if not e.get('chain')), key=LIGHT_ORDER.index))
