@@ -8,6 +8,7 @@ uint64_t s2a_ap_frames(void);   // runtime/src/ap_host.c
 
 static UILabel *g_hud;
 static UIView *g_panel;
+static NSTimer *g_panel_timer;
 static NSString *g_build;
 static double g_bt0 = -1, g_bl0 = -1, g_rate = NAN;   // 电量：起点时刻 / 电量，变动 ≥ 1% 后算速率（%/分）
 
@@ -88,10 +89,20 @@ void s2a_hud_attach(UIView *root) {
     LOG("开发浮层：开（S2A_HUD=1，每 0.5 秒刷新，不进截图 / 存帧）");
     const char *fl = getenv("S2A_HUD_FLIP"); int flip = fl ? atoi(fl) : 0;
     __block double last = CACurrentMediaTime();
-    [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
+    g_panel_timer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
         (void)t;
         if (flip > 0 && CACurrentMediaTime() - last >= flip) { last = CACurrentMediaTime(); g_panel.hidden = !g_panel.hidden; LOG("开发浮层：%s（S2A_HUD_FLIP=%d，第 %llu 帧）", g_panel.hidden ? "隐藏" : "显示", flip, (unsigned long long)s2a_ap_frames()); }
         if (!g_panel.hidden) tick();
     }];
     tick();
+}
+// 游戏内齿轮菜单「性能浮层」一并管这块大面板（D-RFS8：玩家把两种浮层都叫「性能浮层」，菜单里关掉只收了右上角小胶囊，
+//   大面板只能去设置 → 开发与诊断里关、下次启动才生效，玩家以为关不掉）。关：当场收起，并把设置里的开关一起关掉，下次启动也不再出
+BOOL s2a_hud_panel_shown(void) { return g_panel != nil; }
+void s2a_hud_panel_close(void) {
+    if (!g_panel) return;
+    [g_panel_timer invalidate]; g_panel_timer = nil;
+    [g_panel removeFromSuperview]; g_panel = nil; g_hud = nil;
+    [NSUserDefaults.standardUserDefaults setBool:NO forKey:@"S2ADevHUD"];
+    LOG("开发浮层：关（游戏内「性能浮层」关掉，设置里的诊断浮层开关一并关）");
 }
