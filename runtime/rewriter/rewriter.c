@@ -1898,7 +1898,7 @@ static void window_emit(Window* w) {
       used |= w->seg.v[k].ins.v[i].regs;
   int S, T;
   pick(used, &S, &T);
-  /* 安卓/鸿蒙窗口一律抬帧：暂存 STPRE 抬 F，环内 sp 指令按同一 F 重编码（TotK main 的
+  /* 安卓/鸿蒙窗口一律抬帧：暂存 STPRE 抬 F，环内 sp 指令按同一 F 重编码（一款开放世界游戏 main 的
    * LL/SC 环里 ldr x18,[sp,#0xf0] 曾把整包打成 android-below-sp-v1 被打包器拒收）；
    * 写 sp / 写回 / 不认得的形态在 win_frame 里就 fail → 窗口记缺口，不产 below-sp 包 */
   int F = noredzone() ? win_frame(w) : 0;
