@@ -106,7 +106,9 @@ static int slow_ms(void) { static int v = -1; if (v < 0) { const char *e = geten
 static void delay(int frame) {
     // FPS_TEST_SLOW_MS=<毫秒>：计时窗口里每帧游戏自己多花这么久（慢机 / 高负载的确定性替身，不在共享主机上造满载）。
     //   12 ms 复现 11-23 门禁机那次（GL 上限 120 均值 12.27 ms > 1.3 倍判红）：限帧器照样每帧排拍，只是帧本身比周期长
-    if (slow_ms() && frame > 48 && frame <= 48 + samples) { struct timespec s = {0, (long)slow_ms() * 1000000L}; nanosleep(&s, NULL); }
+    //   动态格按阶段内帧号（每阶段 109 帧，计时窗口同为第 49–108 帧）
+    int lf = dynamic ? frame % 109 : frame;
+    if (slow_ms() && lf > 48 && lf <= 48 + samples) { struct timespec s = {0, (long)slow_ms() * 1000000L}; nanosleep(&s, NULL); }
     // 停顿放在计时窗口（第 48 帧起）之前：仍在 HUD 的 10 秒环里产生慢帧，但不混进周期判据（#619：8.3 ms 周期下 60 个样本只有 0.5 秒，停顿 200 ms 会把均值撑出容差）
     if (check_hud && frame == 20) { struct timespec pause = {0, 200000000}; nanosleep(&pause, NULL); }
 }
@@ -116,7 +118,7 @@ static double median10(const double *v) {   // 10 个数的中位数（第 5、6
     for (int i = 1; i < 10; i++) for (int j = i; j > 0 && a[j - 1] > a[j]; j--) { double t = a[j]; a[j] = a[j - 1]; a[j - 1] = t; }
     return (a[4] + a[5]) / 2;
 }
-static void dynamic_result(int phase, const double *times, uint64_t first, double hz) {
+static void dynamic_result(int phase, const double *times, uint64_t first, double hz, uint64_t decisions, const uint64_t period[2]) {
     // 期望来自60Hz游戏vsync：2/60、3/60，以及逐帧2↔3的均值，不从被测实现反推。
     // 回 1 场景阶段 2 游戏间隔 1：没被抬高，上限 30 不压到原生 60 以下（11-25 #502），按 1/60
     const double expected[] = {1000.0 / 30, 50, return_one ? 1000.0 / 60 : 1000.0 / 30, 1000.0 / 24};
@@ -124,8 +126,20 @@ static void dynamic_result(int phase, const double *times, uint64_t first, doubl
     // 阶段 3（逐帧 2↔3）：30 / 20 Hz 链路给不出 50 / 33.3 ms 的整刻度，链路回 60 Hz，2、3 个 60 Hz 刻度交替，均值 41.7 ms；
     //   11-04 金刚真机：原先链路留在 30 Hz、间隔 3 取整成 2 刻度，均值 50 ms（1.2 倍）也落在旧的 1.3 倍容差里，所以本阶段上限收到 1.1 倍
     double hi = phase == 3 ? 1.10 : 1.30;
-    CHECK(mean >= expected[phase] * .90 && mean <= expected[phase] * hi,
-        "NVN动态阶段%d真实取图周期 %.3f ms，期望 %.3f ms（上限 %.2f 倍）", phase, mean, expected[phase], hi);
+    // 墙钟上沿量的是机器快不快（12-16 门禁机负载下回 1 格阶段 0 均值 44.444 ms = 1.33 倍、真实显示间隔 45.402 ms 判红、复跑绿，守望派单）。
+    //   照原生节拍格的做法按节拍器自己的决定判：窗口 60 帧每帧都做过节拍决定；第 107 / 108 帧用的周期 = 那一帧游戏间隔对应的期望周期
+    //   （期望由游戏 60 Hz vsync 算出、不读被测实现：阶段 3 第 107 帧间隔 3 = 50 ms、第 108 帧间隔 2 = 33.333 ms；其余阶段两帧同 expected；留 1 µs 取整）。
+    //   墙钟与真实显示间隔只判下沿（负载只会更慢；节拍器被拿掉时远低于周期）。阶段 3 原 1.1 倍上沿要拦的「链路留在 30 Hz」由下面的链接频率判据拦
+    const double want_ms[2] = {phase == 3 ? 50 : expected[phase], phase == 3 ? 1000.0 / 30 : expected[phase]};
+    CHECK(decisions == 60, "NVN动态阶段%d：计时窗口 60 帧里节拍器做过决定 %llu 帧（期望每帧都做）", phase, (unsigned long long)decisions);
+    for (int i = 0; i < 2; i++) {
+        uint64_t want = (uint64_t)(want_ms[i] * 1e6 + .5);
+        CHECK(period[i] + 1000 >= want && period[i] <= want + 1000, "NVN动态阶段%d第%d帧：节拍器用的周期 %llu ns，期望 %.3f ms", phase, 107 + i, (unsigned long long)period[i], want_ms[i]);
+    }
+    CHECK(mean >= expected[phase] * .90,
+        "NVN动态阶段%d真实取图周期 %.3f ms，期望 ≥ %.3f ms 的九成（只判下沿，上沿看节拍器读数）", phase, mean, expected[phase]);
+    // 慢调度注入那一格：先证注入真生效（均值确实超出旧判据的上沿，旧判据在这里必红），上面的节拍器判据照样要绿
+    if (slow_ms()) CHECK(mean > expected[phase] * hi, "NVN动态阶段%d慢调度注入生效：每帧多花 %d ms，均值 %.3f ms > %.3f ms（旧墙钟上沿判据在这里会红）", phase, slow_ms(), mean, expected[phase] * hi);
     const double rates[] = {30, 20, return_one ? 60 : 30};
     // Per-frame changes are asynchronous hints, not an instantaneous 24 Hz
     // callback clock. Keep exact stable rates and bound the mixed phase by
@@ -146,8 +160,8 @@ static void dynamic_result(int phase, const double *times, uint64_t first, doubl
         (unsigned long long)first, (unsigned long long)(first + 59), actual, discarded, unconfirmed);
     CHECK(actual >= 45, "NVN动态阶段%d真实显示%u/60", phase, actual);
     double shown = gaps ? sum * 1000 / gaps : 0;
-    CHECK(shown >= expected[phase] * .90 && shown <= expected[phase] * hi,
-        "NVN动态阶段%d实际显示周期 %.3f ms / %u次，期望 %.3f ms", phase, shown, gaps, expected[phase]);
+    CHECK(shown >= expected[phase] * .90,
+        "NVN动态阶段%d实际显示周期 %.3f ms / %u次，期望 ≥ %.3f ms 的九成（只判下沿）", phase, shown, gaps, expected[phase]);
 }
 
 static void nvn_frames(void) {
@@ -184,7 +198,7 @@ static void nvn_frames(void) {
     NV(nvnWindowBuilderSetPresentInterval)(&wb, interval);
     CHECK(NV(nvnWindowInitialize)(&window, &wb), "NVN 生产窗口初始化");
     double submit[60]; uint64_t present_pace = 0; double phase_stamp[4][61] = {0}, phase_hz[4] = {0}, transition[4][12] = {0};
-    uint64_t phase_n = 0, phase_ns = 0;
+    uint64_t phase_n = 0, phase_ns = 0, dyn_pace[4][2] = {{0}}, dyn_period[4][2] = {{0}};
     int frames = flap ? 360 : deactivate || focus_probe || stall_probe ? 139 : dynamic ? 4 * 109 : 49 + samples;
     uint64_t inactive_n = 0, inactive_ns = 0;
     for (int frame = 0; frame < frames; frame++) {
@@ -207,7 +221,8 @@ static void nvn_frames(void) {
         if (!dynamic && !flap) mark(frame);
         else if (dynamic && local >= 48) {
             phase_stamp[phase][local - 48] = clock_s();
-            if (local == 48) nvn_be_link_sample(&phase_n, &phase_ns);
+            if (local == 48) { nvn_be_link_sample(&phase_n, &phase_ns); uint64_t p; s2a_nvn_pace_stats(&dyn_pace[phase][0], &p); }
+            if (local == 107 || local == 108) s2a_nvn_pace_stats(&dyn_pace[phase][1], &dyn_period[phase][local - 107]);
             if (local == 108) { uint64_t n, ns; nvn_be_link_sample(&n, &ns); phase_hz[phase] = ns > phase_ns ? (n - phase_n) * 1e9 / (ns - phase_ns) : 0; }
         }
         if (dynamic && (local == 47 || local == 108)) window_state(phase, local);
@@ -319,7 +334,7 @@ static void nvn_frames(void) {
                 (unsigned long long)ticket, transition[phase][local]);
             if (a > 0 && b > a) printf("%.3f\n", (b - a) * 1000); else puts("未测");
         }
-        dynamic_result(phase, phase_stamp[phase], phase * 109 + 50, phase_hz[phase]);
+        dynamic_result(phase, phase_stamp[phase], phase * 109 + 50, phase_hz[phase], dyn_pace[phase][1] - dyn_pace[phase][0], dyn_period[phase]);
     }
     if (return_one) {
         // No presents remain in the queue: prove the cap in the production
