@@ -542,6 +542,7 @@ namespace S2A.Dsh
                         ?? throw new DshError("reflection failed", "first-invocation store to " + f.Name + ", which is no storage buffer binding"), ["word"] = f.Word, ["value"] = f.Value }).ToList();
                 refl["vertex_inputs"] = All(@"(\w+)\s+\w+\s*\[\[attribute\((\d+)\)\]\]", src).Select(m => (object)new PyDict { ["location"] = (long)Int(m.Groups[2].Value), ["msl_type"] = m.Groups[1].Value }).ToList();
                 refl["raster"] = RasterFacts(stage, src); refl["vs_pad"] = pad;
+                if (stage == "ps" && PlainColorOutputs(src)) refl["color_outputs_only"] = true;
                 if (UserLocs(src, stage) is { } ul) refl[stage == "vs" ? "user_out" : "user_in"] = ul;   // 同 dmsh_build.py user_locs：宿主建管线前核对配对
                 if (stage == "vs" && full.Contains(PushParam, StringComparison.Ordinal)) refl["s2a_push"] = true;   // 宽屏：上屏入口读 s2a_push（同 dmsh_build.py）
                 // 宽屏几何判据（11-06，移植通用模式 SpirvPosSlice / GeomCovers）：能外推的顶点着色器带位置切片（deflate 压缩的原 SPIR-V），宿主在「原尺寸居中层收缩 + 推满」
@@ -1983,6 +1984,14 @@ namespace S2A.Dsh
 
         // 片元着色器读不读 gl_FragCoord.z：SPIRV-Cross 的 MSL 里片元坐标就叫 gl_FragCoord（入口参数和传进辅助函数的形参同名），按分量访问；带 z 的分量 / 混洗（.z、.zw、.xyz）算读
         internal static bool FragZ(string src) => Search(@"\bgl_FragCoord\.[xyzw]*z", src).Success;
+        // The host can omit an unused depth attachment only if the fragment
+        // stage can run without it. Unknown output members are not a proof.
+        internal static bool PlainColorOutputs(string src)
+        {
+            if (!Has(src, "fragment main0_out main0(")) return false;
+            var o = Search(@"struct main0_out\s*\{(.*?)\};", src, RegexOptions.Singleline);
+            return o.Success && Full(@"\s*(?:(?:float|u?int)[234]? \w+ \[\[color\([0-7]\)\]\];\s*)+", o.Groups[1].Value).Success;
+        }
         internal static PyDict RasterFacts(string stage, string src)
         {
             if (stage == "ps")

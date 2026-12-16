@@ -448,6 +448,18 @@ vertex main0_out main0(main0_in in [[stage_in]])
 """
 
 
+class PlainColor(unittest.TestCase):
+    def test_all_fields_must_be_color_outputs(self):
+        self.assertTrue(dshfn.fn("plain_color_outputs", FS))
+        member = "float4 m_11 [[color(1)]];"
+        for other in ("float z [[depth(any)]];", "uint s [[stencil]];",
+                      "uint m [[sample_mask]];", "float strange;", "float4 v [[user(locn1)]];"):
+            with self.subTest(other=other):
+                self.assertFalse(dshfn.fn("plain_color_outputs", FS.replace(member, other)))
+        self.assertFalse(dshfn.fn("plain_color_outputs", FS.replace("fragment main0_out", "fragment float")))
+        self.assertFalse(dshfn.fn("plain_color_outputs", VS))
+
+
 class InstanceProjection(unittest.TestCase):
     def facts(self, source):
         return dshfn.fn("raster_facts", "vs", source)
