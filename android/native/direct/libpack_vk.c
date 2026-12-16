@@ -1526,7 +1526,7 @@ int s2a_libpack_program_v1(const struct s2a_libpack *lp_c, const uint8_t keys[6]
         if (count) atomic_fetch_add(&g_misses, 1);
         return S2A_LIBPACK_MISS;
     }
-    if (gfx && gfx->zremap && ((stages != 0x1 && stages != 0x3) || gfx->require_ssbo_window)) {
+    if (gfx && gfx->zremap && stages != 0x1 && stages != 0x3) {   // 叠存储窗口可以：两段改写互不相干（顶点段 Position.z / 具名窗口掩码常量）
         if (count) atomic_fetch_add(&g_rejects, 1);
         return lp_fail(why, why_size, "vsdepth_program_shape");
     }
