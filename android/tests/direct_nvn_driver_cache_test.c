@@ -2,7 +2,9 @@
 //   * 正常写→读回字节一致、名字带 UUID/版本；
 //   * 不同 UUID 互不读取；
 //   * 损坏（magic/版本/长度/SHA/短读）一律拒绝；
-//   * 覆盖写原子生效；空/超限拒绝。
+//   * 覆盖写原子生效；空/超限拒绝；
+//   * 清旧标识：只删认得出的旧标识普通文件，留当前那份和别的文件。
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -142,9 +144,57 @@ int main(void) {
           "complete snapshot can replace same-sized partial payload");
     free(got);
     free(raw);
+    {   // 清旧标识：期望值按文件名规则手算——删 B（另一标识）、v0 旧版本，共 2 个、字节 = 两份文件大小之和
+        char pb[600], pv0[600], other[16][600];
+        CHECK(nvk_driver_cache_write(dir, uuid_b, payload2, sizeof payload2, 0, why, sizeof why) == 0, "prune: write b");
+        CHECK(nvk_driver_cache_name(uuid_b, name) == 0, "prune: name b");
+        snprintf(pb, sizeof pb, "%s/%s", dir, name);
+        const long size_b = file_size(pb);
+        snprintf(pv0, sizeof pv0, "%s/0123456789abcdef0123456789abcdef-v0.bin", dir);
+        CHECK(write_raw(pv0, "old", 3) == 0, "prune: write v0");
+        const char *keep_names[] = {
+            "programs-v6.bin",                                     // 别的缓存
+            "diag_spv_ea553ae2a17fd237_249788.spv",                // 诊断落盘
+            "0123456789ABCDEF0123456789abcdef-v1.bin",             // 大写：不是我们写的名字
+            "0123456789abcdef0123456789abcde-v1.bin",              // 31 位
+            "0123456789abcdef0123456789abcdef-v1.bin.tmp.42",      // 写到一半的临时文件
+            "0123456789abcdef0123456789abcdef-v.bin",              // 没有版本号
+            "0123456789abcdef0123456789abcdef-v1.bin.bak",
+        };
+        const int nk = (int)(sizeof keep_names / sizeof keep_names[0]);
+        for (int i = 0; i < nk; i++) {
+            snprintf(other[i], sizeof other[i], "%s/%s", dir, keep_names[i]);
+            CHECK(write_raw(other[i], "x", 1) == 0, "prune: write other");
+        }
+        char subdir[600], link[600];
+        snprintf(subdir, sizeof subdir, "%s/fedcba9876543210fedcba9876543210-v1.bin", dir);   // 名字对、是目录：不删
+        CHECK(mkdir(subdir, 0700) == 0, "prune: mkdir lookalike");
+        snprintf(link, sizeof link, "%s/00000000000000000000000000000000-v1.bin", dir);      // 名字对、是链接：不删
+        CHECK(symlink(pb, link) == 0, "prune: symlink lookalike");
+        uint64_t freed = 0;
+        const int n = nvk_driver_cache_prune(dir, uuid_a, &freed);
+        CHECK(n == 2, "prune removes exactly the other uuid and the old version");
+        CHECK(freed == (uint64_t)size_b + 3u, "prune reports freed bytes");
+        CHECK(access(pb, F_OK) != 0 && errno == ENOENT, "prune: other uuid gone");
+        CHECK(access(pv0, F_OK) != 0, "prune: old version gone");
+        CHECK(nvk_driver_cache_read(dir, uuid_a, &got, &got_bytes, &partial, why, sizeof why) == 0 &&
+              got_bytes == sizeof payload2 && !memcmp(got, payload2, got_bytes), "prune keeps the current cache intact");
+        free(got);
+        for (int i = 0; i < nk; i++) CHECK(file_size(other[i]) == 1, "prune leaves unrelated files");
+        struct stat st;
+        CHECK(stat(subdir, &st) == 0 && S_ISDIR(st.st_mode), "prune leaves directories");
+        CHECK(lstat(link, &st) == 0 && S_ISLNK(st.st_mode), "prune leaves symlinks");
+        CHECK(nvk_driver_cache_prune(dir, uuid_a, NULL) == 0, "second prune finds nothing");
+        char missing[600];
+        snprintf(missing, sizeof missing, "%s/nope", dir);
+        CHECK(nvk_driver_cache_prune(missing, uuid_a, NULL) == -1, "prune on missing dir fails");
+        for (int i = 0; i < nk; i++) unlink(other[i]);
+        unlink(link);
+        rmdir(subdir);
+    }
     unlink(path);
     rmdir(dir);
     if (fails) { printf("driver cache test: %d FAILED\n", fails); return 1; }
-    printf("driver cache test: ok (round-trip, isolation, corruption, atomic overwrite)\n");
+    printf("driver cache test: ok (round-trip, isolation, corruption, atomic overwrite, prune)\n");
     return 0;
 }

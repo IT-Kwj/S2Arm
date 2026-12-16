@@ -7,6 +7,7 @@
 #endif
 #include "nvn_vk_driver_cache.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -217,4 +218,37 @@ int nvk_driver_cache_write(const char *dir, const uint8_t uuid[16], const void *
     int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dfd >= 0) { (void)fsync(dfd); close(dfd); }   // 目录项也落盘；失败不回滚已成功的 rename
     return 0;
+}
+
+// 认得出的驱动缓存文件名：恰好 32 位小写十六进制 + "-v" + 1–9 位数字 + ".bin"（nvk_driver_cache_name 的形状）。
+static int is_cache_name(const char *n) {
+    for (int i = 0; i < 32; i++)
+        if (!((n[i] >= '0' && n[i] <= '9') || (n[i] >= 'a' && n[i] <= 'f'))) return 0;
+    if (n[32] != '-' || n[33] != 'v') return 0;
+    int d = 0;
+    while (n[34 + d] >= '0' && n[34 + d] <= '9') d++;
+    return d >= 1 && d <= 9 && !strcmp(n + 34 + d, ".bin");
+}
+
+int nvk_driver_cache_prune(const char *dir, const uint8_t keep[16], uint64_t *bytes) {
+    if (bytes) *bytes = 0;
+    char keep_name[NVK_DRIVER_CACHE_NAME];
+    if (!dir || !dir[0] || nvk_driver_cache_name(keep, keep_name)) return -1;
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) return -1;
+    DIR *d = fdopendir(dfd);
+    if (!d) { close(dfd); return -1; }
+    int removed = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (!is_cache_name(e->d_name) || !strcmp(e->d_name, keep_name)) continue;
+        struct stat st;
+        if (fstatat(dfd, e->d_name, &st, AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode)) continue;   // 只删普通文件
+        if (unlinkat(dfd, e->d_name, 0) == 0) {
+            removed++;
+            if (bytes) *bytes += (uint64_t)st.st_size;
+        }
+    }
+    closedir(d);   // 连带关 dfd
+    return removed;
 }

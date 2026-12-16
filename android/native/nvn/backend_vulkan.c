@@ -1271,6 +1271,7 @@ static struct nvn_gpu_pipe_s *g_cpipe_ht[CPIPE_BUCKETS];
 static VkPipelineCache g_plc;                // VK_NULL_HANDLE = 没有（开关关了 / 驱动建不出）：建管线时照传，空句柄就是不带缓存
 #define NVK_SG64_CACHE_VERSION "sg32-v1"
 static char g_plc_dir[480];                  // 落盘目录副本；空 = 不落盘（只在本局内复用，收尾不写）
+static int g_plc_pruned;                     // 本次打开已清过旧标识缓存文件（第一次写成后清一次）
 static uint8_t g_plc_uuid[VK_UUID_SIZE];     // 设备 + 驱动的管线缓存标识（文件名里带它，换驱动不互读）
 static size_t g_plc_loaded;                  // 开会话时读到并交给驱动的字节数（0 = 没读到）
 static uint64_t g_plc_rejected;              // 本会话里旧文件读不出 / 驱动不收、被丢掉的次数
@@ -3891,6 +3892,7 @@ static void plc_open(const char *dir) {
     g_plc_loaded = 0;
     g_plc_rejected = 0;
     __atomic_store_n(&g_plc_made, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_plc_pruned, 0, __ATOMIC_RELAXED);
     g_plc_t_open = now_ns();
     __atomic_store_n(&g_plc_t_saved, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_plc_made_saved, 0, __ATOMIC_RELAXED);
@@ -3949,6 +3951,21 @@ static void plc_open(const char *dir) {
         memcpy(g_plc_uuid, digest, sizeof g_plc_uuid);
     }
 #endif
+    if (g.dev->robust_image_access) {
+        // 图像健壮性改的是驱动编出来的机器码（越界写要加判断），规范只按 pipelineCacheUUID 认缓存，
+        //   闭源驱动的缓存键里有没有这一位无从证明：按档位另起缓存域，开 / 关 / 1 档 / 2 档的二进制互不取用。
+        //   只换驱动二进制这一层；预编清单（pre_fp）记的是游戏用到哪些管线，与健壮性无关，不动。
+        const uint8_t lvl = (uint8_t)g.dev->robust_image_access;
+        static const char tag[] = "s2a:plc:robimg-v1";
+        s2a_sha256 sha;
+        uint8_t digest[32];
+        s2a_sha256_init(&sha);
+        s2a_sha256_update(&sha, tag, sizeof tag);
+        s2a_sha256_update(&sha, &lvl, 1);
+        s2a_sha256_update(&sha, g_plc_uuid, sizeof g_plc_uuid);
+        s2a_sha256_final(&sha, digest);
+        memcpy(g_plc_uuid, digest, sizeof g_plc_uuid);
+    }
     if (!nvn_plat_flag("nvk_pipe_cache", 1)) {
         plc_logf(NVN_PLAT_LOG_INFO, "管线缓存：开关 nvk_pipe_cache=0，管线不带缓存建");
         return;
@@ -4165,6 +4182,13 @@ static void *plcw_main(void *arg) {
                 continued = nvk_driver_cache_matches(job->dir, job->uuid, previous_size, previous);
             plc_ensure_dir(job->dir);
             written = nvk_driver_cache_write(job->dir, job->uuid, job->data, job->size, job->partial, why, sizeof why) == 0;
+            if (written && !__atomic_exchange_n(&g_plc_pruned, 1, __ATOMIC_RELAXED)) {
+                // 新标识第一次写成后清同目录的旧标识文件（换驱动 / 换缓存域后它们再也读不到）；每次打开只清一次
+                uint64_t freed = 0;
+                int n = nvk_driver_cache_prune(job->dir, job->uuid, &freed);
+                plc_logf(n < 0 ? NVN_PLAT_LOG_WARN : NVN_PLAT_LOG_INFO, "管线缓存：清旧标识文件 %d 个（%llu 字节）",
+                         n, (unsigned long long)freed);
+            }
             if (written)
                 plc_logf(NVN_PLAT_LOG_INFO, "管线缓存：局中写出 %zu 字节（代际 %llu，取数据 %.1f ms，写盘 %.1f ms） driver_blob save_ok=1 saved_bytes=%zu pipelines_created=%llu partial=%d required_bytes=%zu actual_bytes=%zu",
                          job->size, (unsigned long long)job->made, job->get_ms, plc_ms(started, now_ns()),
