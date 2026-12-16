@@ -395,6 +395,10 @@ typedef struct { uint32_t occlusion_slots; const char *label; } nvn_gpu_cmd_desc
 // 开一段命令。一次 NVN 提交可切成多段，段与段按 commit 顺序在 GPU 上执行。线程：[提交]。生命周期：到 commit 或 abort。
 // 出错：NVN_GPU_E_DEVICE / NVN_GPU_E_OOM / NVN_GPU_E_STOPPED / NVN_GPU_E_FAILED（时间线已失败终态，见 commit）。
 nvn_gpu_rc nvn_gpu_cmd_begin(const nvn_gpu_cmd_desc *d, nvn_gpu_cmd *out, nvn_gpu_err *err);
+// 这个段到目前为止挂了多少暂存字节（上传 / 缓冲写的中转块，段在 GPU 上做完才还）。回放层据此把攒得太多的前置段先交出去，
+//   不让一次提交里成百上千张首用贴图的暂存一起压到段末（12-16 长局：进世界 1 秒建约 2000 张贴图，上传暂存涨到 0.85–1.37 GB）。
+//   可选：没实现的后端（回放层弱链接为空）= 不按暂存量切段
+uint64_t nvn_gpu_cmd_staging_bytes(nvn_gpu_cmd c);
 // 丢弃一段未提交的命令（Stop / OOM / 核心放弃本次提交）：不执行、不调 done、不推进时间线；它对句柄的引用（总则 ①）随即解除。线程：[提交]。
 void nvn_gpu_cmd_abort(nvn_gpu_cmd c);
 

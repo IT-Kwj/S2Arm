@@ -217,7 +217,7 @@ static int g_ft_hit;   // 脏页追踪的替身（真的在 hle_nvn.c）：nvn_f
 int nvn_ft_written(const tex_t *t) { if (g_ft_hit) nvn_be_tex_cpu_written(t); return g_ft_hit; }   // 与 hle_nvn.c 一致：命中时它自己记「CPU 写过」（会把 GPU 写过的归属清掉）
 
 // ---------- 后端替身：段只记账；完成由用例手动触发 ----------
-struct nvn_gpu_cmd_s { int live, is_pre; uint32_t nts; nvn_gpu_timestamp_result ts[64]; int32_t occ_cur; uint32_t occ_n; uint64_t occ_val[64]; };
+struct nvn_gpu_cmd_s { int live, is_pre; uint64_t stg; uint32_t nts; nvn_gpu_timestamp_result ts[64]; int32_t occ_cur; uint32_t occ_n; uint64_t occ_val[64]; };
 static struct nvn_gpu_cmd_s g_fake_cmd, g_fake_pre;   // 主段 / 前置段各一个替身
 // 只供读写顺序夹具：编码时保存写入快照和绘制所用缓冲，最后按各段「前置、主段」顺序模拟 GPU 执行。
 static int g_order_active, g_order_seg, g_order_n, g_order_overflow;
@@ -258,7 +258,7 @@ nvn_gpu_rc nvn_gpu_cmd_begin(const nvn_gpu_cmd_desc *d, nvn_gpu_cmd *out, nvn_gp
     struct nvn_gpu_cmd_s *c = d && d->label && strstr(d->label, "pre") ? &g_fake_pre : &g_fake_cmd;
     if (c == &g_fake_cmd && g_begin_fail_at && !--g_begin_fail_at) { *out = NULL; if (err) err->why[0] = 0; return (nvn_gpu_rc){NVN_GPU_E_OOM}; }
     if (c == &g_fake_pre && g_pre_fail_once) { g_pre_fail_once = 0; *out = NULL; return (nvn_gpu_rc){NVN_GPU_E_OOM}; }
-    c->nts = 0; memset(c->ts, 0, sizeof c->ts); c->occ_cur = -1; c->occ_n = 0; memset(c->occ_val, 0, sizeof c->occ_val); c->live = 1; c->is_pre = c == &g_fake_pre; *out = c;
+    c->nts = 0; memset(c->ts, 0, sizeof c->ts); c->occ_cur = -1; c->occ_n = 0; memset(c->occ_val, 0, sizeof c->occ_val); c->live = 1; c->stg = 0; c->is_pre = c == &g_fake_pre; *out = c;
     if (g_order_active && !c->is_pre) g_order_seg++;
     if (!c->is_pre) g_occ_slots_decl = d ? d->occlusion_slots : 0;
     return (nvn_gpu_rc){NVN_GPU_OK}; }
@@ -358,7 +358,9 @@ static const void *g_prot_log[8]; static size_t g_prot_llen[8]; static int g_pro
 // 用例开 g_up_vol_check：按真后端口径核源长度——image_bytes 是整块源（三维 = 全部片）的可读长度：BC 现解路线（设备不支持 BC 压缩采样）
 //   bc_src_check 要 image_bytes ≥ (片数 - 1) × 片距 + (块行 - 1) × 行距 + 一行块字节，不够即粘滞「BC 上传源体积长度非法」；非 BC 路线暂存只拷 image_bytes 字节
 static int g_up_vol_check, g_up_short;
+uint64_t nvn_gpu_cmd_staging_bytes(nvn_gpu_cmd c) { return c ? c->stg : 0; }   // 段暂存替身：每次贴图上传按源字节记
 void nvn_gpu_tex_upload(nvn_gpu_cmd c, nvn_gpu_tex t, uint32_t level, uint32_t layer, const NVNcopyRegion *r, const void *src, uint64_t row_bytes, uint64_t image_bytes) {
+    if (c) c->stg += image_bytes;
     if (g_up_vol_check && t && r) {
         int bw = 1, bh = 1; const int bpb = nvn_fmt_bpb(t->d.d.format, &bw, &bh);
         const uint64_t packed = (uint64_t)((r->width + bw - 1) / bw) * (uint64_t)bpb, rows = (uint64_t)((r->height + bh - 1) / bh), dp = r->depth > 1 ? (uint64_t)r->depth : 1;
@@ -3498,6 +3500,28 @@ static void t_cpu_upload(void) {   // 存储里是 CPU 写的数据：首次使�
     CHECK(first - first0 == 1 && repeat - repeat0 == 2);   // 两级首传一次，脏写与 WriteTexels 后各重传一次
     nvn_be_tex_release(&t);
     CHECK(g_tex_releases - r0 == 1 && rp_res_tex_built() == 0);                     // CPU 内容贴图不进共用表：对象 Finalize 即放
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+}
+
+// 前置段暂存到上限就先交（pre_cap_cut，12-16 长局进世界 1 秒首用约 2000 张贴图、暂存涨到 0.85–1.37 GB）：
+//   上限 300 字节，三张 8x8 RGBA8 单级贴图各传 256 字节。第一张开前置段（挂 256）；第二张来要段时挂 256 < 300 不切（挂 512）；
+//   第三张来要段时 512 ≥ 300：先交这个前置段（主段之前交出 1 次），新开前置段录第三张。三张都录在前置段、各传一次
+static void t_pre_stg_cap(void) {
+    nvn_be_sub_begin(); res_fresh();
+    const uint64_t cap0 = rp_pre_stg_cap; rp_pre_stg_cap = 300;
+    tex_t a = mk_tex(70001, 0, NVN_FORMAT_RGBA8, 8, 8, 1, 0), b = mk_tex(70002, 4096, NVN_FORMAT_RGBA8, 8, 8, 1, 0), c = mk_tex(70003, 8192, NVN_FORMAT_RGBA8, 8, 8, 1, 0);
+    memset(g_tmem, 0x5a, 5 * 4096);   // 有内容：首用整张上传（全零会走清零）
+    const int k0 = g_commits, m0 = g_main_commits; const uint64_t n0 = rp_pre_cap_cuts();
+    CHECK(rp_tex_resolve(&a, &g_fake_cmd) != NULL && g_fake_pre.stg == 256 && g_commits - k0 == 0);
+    CHECK(rp_tex_resolve(&b, &g_fake_cmd) != NULL && g_fake_pre.stg == 512 && g_commits - k0 == 0 && rp_pre_cap_cuts() - n0 == 0);
+    CHECK(rp_tex_resolve(&c, &g_fake_cmd) != NULL);
+    CHECK(rp_pre_cap_cuts() - n0 == 1 && g_commits - k0 == 1 && g_main_commits - m0 == 0 && g_fake_pre.live && g_fake_pre.stg == 256);
+    CHECK(g_nup == 3 && g_up[0].pre == 1 && g_up[1].pre == 1 && g_up[2].pre == 1);
+    rp_pre_stg_cap = 0;   // 关：不再切
+    tex_t d = mk_tex(70004, 12288, NVN_FORMAT_RGBA8, 8, 8, 1, 0), e = mk_tex(70005, 16384, NVN_FORMAT_RGBA8, 8, 8, 1, 0);
+    CHECK(rp_tex_resolve(&d, &g_fake_cmd) != NULL && rp_tex_resolve(&e, &g_fake_cmd) != NULL && rp_pre_cap_cuts() - n0 == 1 && g_commits - k0 == 1 && g_fake_pre.stg == 768);
+    rp_pre_stg_cap = cap0;
+    nvn_be_tex_release(&a); nvn_be_tex_release(&b); nvn_be_tex_release(&c); nvn_be_tex_release(&d); nvn_be_tex_release(&e);
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
 }
 
@@ -15460,6 +15484,7 @@ int main(int argc, char **argv) {
     t_frec_img_diff();
     t_create_stats();
     t_cpu_upload();
+    t_pre_stg_cap();
     t_gpu_deswizzle_route();
     t_gpu_deswizzle_pending();
     t_gpu_deswizzle_backend_fail();

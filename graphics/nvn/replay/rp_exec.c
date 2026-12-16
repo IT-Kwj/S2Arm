@@ -287,6 +287,29 @@ static void pre_done(void *user, const nvn_gpu_done *d) {
     free(p);
 }
 
+// 前置段暂存上限（12-16 长局：进世界那 1 秒一次提交里首用约 2000 张贴图，全录进同一个前置段，暂存要等段末交出、GPU 做完才还，
+//   上传暂存涨到 0.85–1.37 GB，进程 rss 4 GB 被系统 SIGKILL）。这里在下一次要前置段时看它已挂的暂存：到了上限就先交出去
+//   （rp_pre_flush 同路：前置段本来就排在本段之前执行，早交只是早开工、已录命令的先后不变），再开新的前置段接着录。
+//   只在「来要前置段」这一刻切：调用方拿到段后录完这一份资源才会再来要，不会切掉别人手里正在录的段。
+//   一次提交的中间值有限（SUB_STEP），用完就不切（退回原样攒到段末，正确性不变）。0 = 关
+// 弱链接[replay]：nvn_gpu_cmd_staging_bytes
+uint64_t nvn_gpu_cmd_staging_bytes(nvn_gpu_cmd c) __attribute__((weak));
+uint64_t rp_pre_stg_cap = 64ull << 20;
+static _Atomic uint64_t g_pre_cap_cuts;
+uint64_t rp_pre_cap_cuts(void) { return atomic_load_explicit(&g_pre_cap_cuts, memory_order_relaxed); }
+static void pre_cap_cut(struct rp_rec *const R) {
+    if (!g_pre || !rp_pre_stg_cap || !nvn_gpu_cmd_staging_bytes) return;
+    const uint64_t held = nvn_gpu_cmd_staging_bytes(g_pre);
+    if (held < rp_pre_stg_cap || !rp_pre_flush()) return;
+    const uint64_t n = atomic_fetch_add_explicit(&g_pre_cap_cuts, 1, memory_order_relaxed) + 1;
+    if (!(n & (n - 1))) {
+        char b[160];
+        snprintf(b, sizeof b, "前置段暂存到 %llu MB（上限 %llu MB）先交：累计 %llu 次",
+                 (unsigned long long)(held >> 20), (unsigned long long)(rp_pre_stg_cap >> 20), (unsigned long long)n);
+        nvn_plat_log(NVN_PLAT_LOG_INFO, "replay", b);
+    }
+}
+
 // 资源同步该录进哪一段。传输不能出现在渲染通道里，所以同步一律录进前置段，它在 GPU 上先于本次提交的全部通道执行。
 // 前提是「同步的内容对本次提交里每个使用点都成立」：回放发生在游戏提交之后，游戏对池内存的写在提交前已经做完，这个前提成立；
 // 例外是同一资源在本次提交里已经同步过又变了（命令流里按序的写、别的线程正在写下一帧）：那一次必须排在已录的绘制之后，
@@ -296,6 +319,7 @@ nvn_gpu_cmd rp_xfer_cmd(uint64_t *last_sub) {
     if (!g_cmd) return NULL;
     if (*last_sub == g_sub_serial) { if (rp_pass_is_open()) pf_add(RP_PERF_P_CUT_XFER, 1); rp_pass_end(g_cmd); rp_gpu_wr_gen++; return g_cmd; }
     *last_sub = g_sub_serial;
+    pre_cap_cut(R);
     if (!g_pre) { nvn_gpu_err err = {0}; nvn_gpu_cmd_desc d = {0, "nvn submit pre"};
         if (!nvn_gpu_ok(nvn_gpu_cmd_begin(&d, &g_pre, &err))) { g_pre = NULL; rp_pass_end(g_cmd); rp_gpu_wr_gen++; return g_cmd; } }
     return g_pre;
@@ -306,6 +330,7 @@ nvn_gpu_cmd rp_xfer_cmd(uint64_t *last_sub) {
 nvn_gpu_cmd rp_pre_cmd(void) {
     struct rp_rec *const R = rp_rec_cur;
     if (!g_cmd || !g_sub) return NULL;
+    pre_cap_cut(R);
     if (!g_pre) { nvn_gpu_err err = {0}; nvn_gpu_cmd_desc d = {0, "nvn submit pre"}; if (!nvn_gpu_ok(nvn_gpu_cmd_begin(&d, &g_pre, &err))) g_pre = NULL; }
     return g_pre;
 }

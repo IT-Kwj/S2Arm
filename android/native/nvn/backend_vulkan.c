@@ -737,6 +737,7 @@ struct nvn_gpu_cmd_s {
     uint32_t refseen_hits;           // 本段备忘命中的次数（只给宿主用例读：nvn_gpu_vk_test_cmd_refseen_hits）
     struct vk_staging *staging;
     uint32_t nstaging, scap;
+    uint64_t stg_bytes;              // 本段挂着的暂存块字节合计（段完成才还）：回放层按它把前置段攒到上限就先交（nvn_gpu_cmd_staging_bytes）
     struct nvn_gpu_buf_s *arena;
     uint64_t arena_used, arena_cap;
     nvn_gpu_slice deswizzle_scratch;   // GPU 中间输出，拷到贴图后可在本段重用；由 arena 持有到段完成
@@ -4694,7 +4695,7 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     plc_open(cache);
     pthread_mutex_unlock(&g_plc_mu);   // 缓存是加速不是前提：里面任何一步失败都落到「不带缓存」，不让 open 失败
     if (nvn_plat_flag("nvk_gpu_deswizzle", 1) && !deswizzle_open())
-        nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", "【红】GPU 解排不可用，本局采用 CPU 解排");
+        nvn_plat_log(NVN_PLAT_LOG_WARN, "gpu", "【黄】GPU 解排不可用，本局采用 CPU 解排");   // 退回 CPU 解排照常出画，不是失败：标黄，免得 grep【红】的人和监视误判
     g.bc1_fused_alpha = nvn_plat_flag("nvk_bc1_fused_alpha", 1) != 0;
     g.bc1_astc_scratch_on = nvn_plat_flag("nvk_bc1_astc_scratch", 1) != 0;
     g.bc_batch_on = nvn_plat_flag("nvk_bc_batch", 1) != 0;
@@ -5573,8 +5574,12 @@ static struct nvn_gpu_buf_s *new_staging(struct nvn_gpu_cmd_s *c, uint64_t reque
         c->scap = n;
     }
     c->staging[c->nstaging++].buf = b;
+    c->stg_bytes += b->bytes;
     return b;
 }
+
+// 段里挂了多少暂存（契约见 nvn_backend.h）：录制线程独占这个段，读写都在同一线程，不加锁
+uint64_t nvn_gpu_cmd_staging_bytes(nvn_gpu_cmd ch) { return ch ? ((struct nvn_gpu_cmd_s *)ch)->stg_bytes : 0; }
 
 // 会话开启预热段级热池（debug.s2a.nvk_seg_prewarm，缺省 1；nvk_stg_pretouch=0 同关，保冷起步单测）：
 // 1) g_seg_cmd：8 组命令池 + 主命令缓冲，消除首景连续开段的冷建池；

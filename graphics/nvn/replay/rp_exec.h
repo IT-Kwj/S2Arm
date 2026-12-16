@@ -321,6 +321,8 @@ void rp_draw_log_arm(int lines);   // 接下来的 lines 笔绘制（含被跳�
 nvn_gpu_cmd rp_xfer_cmd(uint64_t *last_sub);
 // 把前置段先交出去，返回它的栅栏值；没有前置段 / 不在提交里 / 中间值用完 / 交失败返回 0。之后的传输另开前置段，仍排在本段之前（rp_res.c gland_sync 用）
 uint64_t rp_pre_flush(void);
+extern uint64_t rp_pre_stg_cap;   // 前置段暂存上限（字节，0 = 不按暂存量切）：到了就先交，见 rp_exec.c pre_cap_cut
+uint64_t rp_pre_cap_cuts(void);   // 累计按暂存上限先交了几次
 // 当前前置段（没有就开一个）；不在提交里或开不了返回 NULL（不像 rp_xfer_cmd 那样退回主段）
 nvn_gpu_cmd rp_pre_cmd(void);
 // 遮挡计数（rp_exec.c）：通道与绘制那边的接入点
