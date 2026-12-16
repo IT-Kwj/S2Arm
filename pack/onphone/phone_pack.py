@@ -354,7 +354,13 @@ class Stages:
         j, out, _ = self._paths(req)
         self.sub("着色器出库与预编", 0.0, 1.0)   # 段内进度由 shader_build.py 经宿主钩子写
         phone_pso_sources(self._ctx(req)["tid"])   # 本机真跑记录 + 云端种子进跑局知识快照
-        self.D.shader_build(self.nat, out / "root", out)
+        # 缓存仓在 Library/Caches（存储紧时系统可整棵清）：出库给本单用到的条目在作业目录（Application Support，不被系统清）下留硬链接底，
+        #   被清了从底读回（graphics/tools/direct/dsh/batch/Store.cs Pin）；作业目录随出完 / 取消 / 放弃整个删，宿主下次启动没在跑的单也清这一层
+        os.environ["S2A_DIRECT_PIN"] = str(j / "cache_pin")
+        try:
+            self.D.shader_build(self.nat, out / "root", out)
+        finally:
+            os.environ.pop("S2A_DIRECT_PIN", None)
         r = self.D.shader_build_summary(out / "root", out)   # degrade（走空库的具名原因）交回宿主：完成页黄条 + host.log
         if r.get("degrade"):
             self.D.say(f"【黄】本次没有预编，首次游玩会卡顿：{r['degrade']}")

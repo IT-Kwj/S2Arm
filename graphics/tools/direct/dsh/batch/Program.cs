@@ -70,6 +70,7 @@ static class DshBatch
         }
         if (argv.Length >= 3 && argv[0] == "--metal-compile") return Metal.CompileCli(argv[1..]);   // 单测：盘写满整次停、普通编不过只记这一支（graphics/tools/direct/tests/t_metal_nospace.py）
         if (argv.Length == 1 && argv[0] == "--compiler-why") { Console.Out.Write(Metal.CompilerWhy(Console.In.ReadToEnd()) ?? ""); return 0; }   // 单测：编译器 stderr → 出库清单记的那一句（Metal.CompilerWhy）
+        if (argv.Length == 5 && argv[0] == "--store-pin") return Store.PinCli(argv[1..]);   // 单测：缓存仓被整棵清后从本单留底读回（graphics/tools/direct/tests/t_store_pin.py）
         if (argv.Length == 4 && argv[0] == "--metal-lanes") return Metal.LanesCli(argv[1..]);   // 单测：单键超封顶按源码大小记 metal 内存（graphics/tools/direct/tests/t_metal_key_lanes.py）
         if (argv.Length >= 1 && argv[0] == "--unity") return Unity.Cli(argv[1..]);
         Console.Error.WriteLine("用法：dsh_batch build … | --xfp | --unity … | --libpack … | --c1cb …（见 Program.cs 文件头）"); return 2;

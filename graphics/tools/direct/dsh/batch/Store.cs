@@ -7,6 +7,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -14,15 +15,67 @@ using System.Text;
 static class Store
 {
     static string Root; static readonly ConcurrentDictionary<string, byte> Used = new();
-    public static void Open(string root) { Root = root; Directory.CreateDirectory(root); }
+    // 本单留底（12-16，手机出包）：仓在 Library/Caches 下，iOS 存储紧时可整棵清掉；出库中途有几处按「刚判过命中 / 刚写进仓」只记仓键、过后再读
+    //   （翻译命中后读回、iOS 库延迟取字节、索引条目），条目被清就读不到。给了留底目录（--pin，放在不会被系统清的作业目录里）时，本单用到 / 写入的
+    //   每一条都在留底下建一个硬链接（同盘卷，不多占空间）；仓里那条没了就从留底读回并计数，不报红、不重编。收尾整棵删留底（ClosePin）。
+    //   没给（电脑端）一切照旧
+    static string Pin; static readonly ConcurrentDictionary<string, byte> Pinned = new(); static int PinReads, PinFails;
+    public static void Open(string root, string pin = null)
+    {
+        Root = root; Directory.CreateDirectory(root);
+        Pin = null; Pinned.Clear(); PinReads = PinFails = 0;
+        if (pin == null || OperatingSystem.IsWindows()) return;
+        try { if (Directory.Exists(pin)) Directory.Delete(pin, true); Directory.CreateDirectory(pin); Pin = pin; } catch (IOException) { } catch (UnauthorizedAccessException) { }   // 上次中断留下的整棵清掉再用
+    }
+    /// <summary>收尾：删留底目录，返回（从留底读回的条数, 没建成留底的条数）</summary>
+    public static (int Reads, int Fails) ClosePin()
+    {
+        var r = (PinReads, PinFails);
+        if (Pin != null) { try { Directory.Delete(Pin, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+        Pin = null; Pinned.Clear(); return r;
+    }
+    // 苹果按绝对路径取 libSystem（iOS 上 NativeAOT 默认探测 "libc" 不保证找得到，本库没把 libc 设成 DirectPInvoke）；Linux 取 libc
+    [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "link", SetLastError = true)] static extern int link_apple(string from, string to);
+    [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "unlink", SetLastError = true)] static extern int unlink_apple(string path);
+    [DllImport("libc", EntryPoint = "link", SetLastError = true)] static extern int link_libc(string from, string to);
+    [DllImport("libc", EntryPoint = "unlink", SetLastError = true)] static extern int unlink_libc(string path);
+    static int link(string from, string to) => OperatingSystem.IsMacOS() || OperatingSystem.IsIOS() || OperatingSystem.IsTvOS() || OperatingSystem.IsMacCatalyst() ? link_apple(from, to) : link_libc(from, to);
+    static int unlink(string path) => OperatingSystem.IsMacOS() || OperatingSystem.IsIOS() || OperatingSystem.IsTvOS() || OperatingSystem.IsMacCatalyst() ? unlink_apple(path) : unlink_libc(path);
+    static string PinOf(string p) => Path.Combine(Pin, Path.GetRelativePath(Root, p));
+    // 给仓里这条建留底；again = 仓里换了新文件（Put 改名覆盖）：旧链接指着旧文件，先去掉再链
+    static void Keep(string p, bool again = false)
+    {
+        if (Pin == null || (!again && !Pinned.TryAdd(p, 0))) return;
+        var q = PinOf(p);
+        try { Directory.CreateDirectory(Path.GetDirectoryName(q)); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        if (again) { unlink(q); Pinned[p] = 0; }
+        if (link(p, q) != 0 && Marshal.GetLastPInvokeError() != 17 /* EEXIST */) { System.Threading.Interlocked.Increment(ref PinFails); Pinned.TryRemove(p, out _); }
+    }
     static string PathOf(string key) { var h = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key))).ToLowerInvariant(); return Path.Combine(Root, h[..2], h + ".e"); }
-    public static bool Exists(string key) { var p = PathOf(key); if (!File.Exists(p)) return false; Used[p] = 0; return true; }
+    public static bool Exists(string key)
+    {
+        var p = PathOf(key);
+        if (File.Exists(p)) { Used[p] = 0; Keep(p); return true; }
+        return Pin != null && Pinned.ContainsKey(p) && File.Exists(PinOf(p));
+    }
     /// <summary>删一条（没有就算了）：库条目换成引用后，原键那条带库字节的要去掉</summary>
-    public static void Delete(string key) { var p = PathOf(key); Used.TryRemove(p, out _); try { File.Delete(p); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+    public static void Delete(string key)
+    {
+        var p = PathOf(key); Used.TryRemove(p, out _); try { File.Delete(p); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        if (Pin != null && Pinned.TryRemove(p, out _)) unlink(PinOf(p));
+    }
     public static Dictionary<string, byte[]> Get(string key)
     {
         var p = PathOf(key); Used[p] = 0;
-        byte[] d; try { d = File.ReadAllBytes(p); } catch (IOException) { return null; } catch (UnauthorizedAccessException) { return null; }
+        byte[] d;
+        try { d = File.ReadAllBytes(p); Keep(p); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // 仓里没了：本单留过底就从留底读回（系统清了缓存），没留过就是真没命中
+            if (Pin == null || !Pinned.ContainsKey(p)) return null;
+            try { d = File.ReadAllBytes(PinOf(p)); System.Threading.Interlocked.Increment(ref PinReads); }
+            catch (Exception e2) when (e2 is IOException or UnauthorizedAccessException) { return null; }
+        }
         try
         {
             // 落盘格式 DSZ1 + zlib(DSE1 整串，含末尾校验)：不是 DSZ1 的（旧未压缩条目）当没有、重新翻译（11-08 维护者：不留兼容读法）
@@ -64,14 +117,40 @@ static class Store
         //   仓按键寻址：目标已有一条键对、校验过的条目就是别人先写成了，丢掉自己这份；还没有就稍等重试，三次仍不行照抛（真权限 / 盘问题不吞）
         for (int attempt = 1; ; attempt++)
         {
-            try { File.Move(tmp, p, true); return; }
+            try { File.Move(tmp, p, true); Keep(p, again: true); return; }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
-                if (Get(key) != null) { try { File.Delete(tmp); } catch { } return; }
+                if (Get(key) != null) { try { File.Delete(tmp); } catch { } return; }   // Get 里已给它留底
                 if (attempt == 3) { try { File.Delete(tmp); } catch { } throw; }
                 System.Threading.Thread.Sleep(200 * attempt);
             }
         }
+    }
+    /// <summary>单测入口（graphics/tools/direct/tests/t_store_pin.py）：--store-pin &lt;仓根&gt; &lt;留底目录&gt; &lt;旧条数&gt; &lt;新条数&gt;。
+    ///   先不带留底写「旧条数」条（上一单留在仓里的），再带留底：旧的按出库的样子判命中（Exists + Get）、新写「新条数」条（Put）；
+    ///   然后整棵删仓根（系统清缓存的样子），逐条 Get 核内容；再写一条新的核仓还能用；收尾 ClosePin。
+    ///   打印：read_ok=<内容对的条数> pin_reads=<从留底读回> pin_fails=<没建成> pin_left=<收尾后留底目录还在 1/0> put_after=<清后写读 1/0></summary>
+    internal static int PinCli(string[] a)
+    {
+        string root = a[0], pin = a[1]; int old = int.Parse(a[2]), fresh = int.Parse(a[3]);
+        static Dictionary<string, byte[]> V(string k) => new() { ["v"] = Encoding.UTF8.GetBytes("value of " + k) };
+        Open(root);
+        for (int i = 0; i < old; i++) Put($"xl/old{i}", V($"old{i}"));
+        Open(root, pin);
+        for (int i = 0; i < old; i++) if (!Exists($"xl/old{i}") || Get($"xl/old{i}") == null) { Console.WriteLine($"setup: old{i} not hit"); return 2; }
+        for (int i = 0; i < fresh; i++) Put($"mtl/ios/new{i}", V($"new{i}"));
+        Directory.Delete(root, true);   // 系统清缓存：整棵目录连同分片子目录一起没了
+        int ok = 0;
+        foreach (var k in Enumerable.Range(0, old).Select(i => $"xl/old{i}").Concat(Enumerable.Range(0, fresh).Select(i => $"mtl/ios/new{i}")))
+        {
+            var e = Get(k); var want = "value of " + k[(k.LastIndexOf('/') + 1)..];
+            if (e != null && e.TryGetValue("v", out var v) && Encoding.UTF8.GetString(v) == want) ok++;
+        }
+        Put("xl/after", V("after")); var af = Get("xl/after");
+        int putAfter = af != null && Encoding.UTF8.GetString(af["v"]) == "value of after" ? 1 : 0;
+        var (r, f) = ClosePin();
+        Console.WriteLine($"read_ok={ok} pin_reads={r} pin_fails={f} pin_left={(Directory.Exists(pin) ? 1 : 0)} put_after={putAfter}");
+        return 0;
     }
     // 整理：只收旧 Python 仓、给本次用到的条目刷新修改时间（早于一天才刷，命中不改写条目），不删任何条目——淘汰按容量预算 LRU 另做：
     //   开发机 tools/gc.sh → tools/direct_cache_lru.py（cache/direct 下全部款合计超 S2A_DIRECT_CACHE_BUDGET_GB 才按修改时间删最久没用的，在跑的款不动），
