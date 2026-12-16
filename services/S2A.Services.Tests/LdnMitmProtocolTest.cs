@@ -14,6 +14,24 @@ namespace S2A.Services.Tests
 {
     public static partial class Program
     {
+        // ④b 的替身：不真连，ConnectAsync 返回 true 后 IsConnecting / IsConnected 都保持 false，200 毫秒后在别的线程回调一次。
+        private sealed class ConnectGapClient : LdnProxyTcpClient
+        {
+            private readonly bool _connect;
+
+            public ConnectGapClient(bool connect) : base(new LanProtocol(null!), IPAddress.Loopback, 9) { _connect = connect; }
+
+            public override bool ConnectAsync()
+            {
+                new Thread(() =>
+                {
+                    Thread.Sleep(200);
+                    if (_connect) OnConnected(); else OnDisconnected();
+                }) { IsBackground = true }.Start();
+                return true;
+            }
+        }
+
         // ldn_mitm 的通用线协议回归：不按游戏 / 程序号分支，期望值来自网络字节序与原版 accept 后立即登记站点的行为。
         [SoloTest("--ldn-mitm-protocol")]
         private static int LdnMitmProtocolTest()
@@ -87,6 +105,18 @@ namespace S2A.Services.Tests
             Expect(Volatile.Read(ref connectPackets) == 1 && received.NodeId == sent.NodeId && received.IsConnected == sent.IsConnected,
                 "Connect 包跨 TCP 分片完整还原",
                 $"packets={Volatile.Read(ref connectPackets)}, nodeId={received.NodeId}, connected={received.IsConnected}");
+
+            // ④b 加入方 Connect 以连接完成回调为准，不看 IsConnecting：替身客户端发起后 IsConnecting 一直是 false（相当于库里「已清
+            //   IsConnecting、还没置 IsConnected」的空档），200 毫秒后才回调。期望不跑被测实现即知：回调 OnConnected → true，
+            //   回调 OnDisconnected → false。改前「IsConnecting 一清就返回 IsConnected」的轮询写法在第一项必红（立刻返回 false）。
+            {
+                using ConnectGapClient late = new(connect: true);
+                bool lateOk = late.Connect();
+                Expect(lateOk, "加入方 Connect 等 OnConnected（IsConnecting 已清、200 毫秒后才回调）", $"Connect={lateOk}");
+                using ConnectGapClient refused = new(connect: false);
+                bool refusedOk = refused.Connect();
+                Expect(!refusedOk, "加入方 Connect 收到 OnDisconnected 判失败", $"Connect={refusedOk}");
+            }
 
             // ⑤ 加入方收到房主主动断开时必须上报一次远端掉线；本地 Dispose / DisconnectAndStop 不得误报。
             LanProtocol disconnectProtocol = new(null!);

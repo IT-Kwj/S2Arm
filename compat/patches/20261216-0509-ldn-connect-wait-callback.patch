@@ -1,0 +1,61 @@
+diff --git a/src/Ryujinx.HLE/HOS/Services/Ldn/UserServiceCreator/LdnMitm/Proxy/LdnProxyTcpClient.cs b/src/Ryujinx.HLE/HOS/Services/Ldn/UserServiceCreator/LdnMitm/Proxy/LdnProxyTcpClient.cs
+index 925734ff4ebcba46a78814893bea7f3faaf0110a..255e9c2c50495b3cfe0965db548726f93742a2d0 100644
+--- a/src/Ryujinx.HLE/HOS/Services/Ldn/UserServiceCreator/LdnMitm/Proxy/LdnProxyTcpClient.cs
++++ b/src/Ryujinx.HLE/HOS/Services/Ldn/UserServiceCreator/LdnMitm/Proxy/LdnProxyTcpClient.cs
+@@ -14,6 +14,9 @@ namespace Ryujinx.HLE.HOS.Services.Ldn.UserServiceCreator.LdnMitm.Proxy
+         private int _localDisconnect;
+         private int _remoteDisconnectNotified;
+         private readonly IPAddress _localAddress;
++        // 连接完成信号：OnConnected（成功，IsConnected 已置）/ OnDisconnected（失败或断开）各置一次。
++        private readonly ManualResetEventSlim _connectDone = new(false);
++        private int _connectResult;   // 0 = 还没回调，1 = 先到的是 OnConnected，-1 = 先到的是 OnDisconnected
+ 
+         public LdnProxyTcpClient(LanProtocol protocol, IPAddress address, int port, IPAddress localAddress = null) : base(address, port)
+         {
+@@ -40,6 +43,8 @@ namespace Ryujinx.HLE.HOS.Services.Ldn.UserServiceCreator.LdnMitm.Proxy
+         protected override void OnConnected()
+         {
+             Logger.Info?.PrintMsg(LogClass.ServiceLdn, $"LdnProxyTCPClient connected!");
++            Interlocked.CompareExchange(ref _connectResult, 1, 0);
++            _connectDone.Set();
+         }
+ 
+         protected override void OnReceived(byte[] buffer, long offset, long size)
+@@ -86,6 +91,8 @@ namespace Ryujinx.HLE.HOS.Services.Ldn.UserServiceCreator.LdnMitm.Proxy
+ 
+         protected override void OnDisconnected()
+         {
++            Interlocked.CompareExchange(ref _connectResult, -1, 0);
++            _connectDone.Set();
+             Logger.Info?.PrintMsg(LogClass.ServiceLdn,
+                 $"LdnProxyTCPClient disconnected; endpoint={Endpoint}, localClose={Volatile.Read(ref _localDisconnect) != 0}");
+ 
+@@ -102,17 +109,22 @@ namespace Ryujinx.HLE.HOS.Services.Ldn.UserServiceCreator.LdnMitm.Proxy
+             base.Dispose(disposingManagedResources);
+         }
+ 
++        // 等连接完成回调，不轮询标志：NetCoreServer 的 ProcessConnect 先清 IsConnecting、再设套接字选项并按发送 / 接收缓冲大小
++        //   预留缓冲、最后才置 IsConnected 并调 OnConnected。原先「IsConnecting 一清就返回 IsConnected」落在这段空档里，
++        //   连接其实成功了却返回 false（机器忙时空档变长：门禁 main 上「加入方 TCP 可连接测试房主：未连接」时红时绿）。
++        //   结果取先到的那个回调（不再读 IsConnected）；发起走虚调用 ConnectAsync（本类不改写它，出货行为同 base），单测替身据此注入回调时序。
+         public override bool Connect()
+         {
+-            // TODO: NetCoreServer has a Connect() method, but it currently leads to weird issues.
+-            base.ConnectAsync();
+-
+-            while (IsConnecting)
++            _connectDone.Reset();
++            Volatile.Write(ref _connectResult, 0);
++            if (!ConnectAsync())
+             {
+-                Thread.Sleep(1);
++                return IsConnected;   // 已连上或正在连：不重复发起
+             }
+ 
+-            return IsConnected;
++            _connectDone.Wait();
++
++            return Volatile.Read(ref _connectResult) == 1;
+         }
+ 
+         public bool Start()
