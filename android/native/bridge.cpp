@@ -1435,6 +1435,8 @@ Java_org_s2arm_android_NativeBridge_setAudioOutputAllowed(JNIEnv *, jclass, jboo
 #if defined(S2A_ANDROID_GAME_RUNTIME) && defined(S2A_ANDROID_DEBUG_ENV) && defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
 extern "C" void nvn_vk_stage_foreground(int visible);
 #endif
+// 弱声明放在条件编译外：退后台写出是出货路径，所有目标都要编得过；没链 nvk 后端的目标（诊断目标）这里是空指针、不叫。
+extern "C" int nvn_gpu_vk_pipe_cache_kick(void) __attribute__((weak));   // nvn/backend_vulkan.c
 extern "C" JNIEXPORT void JNICALL
 Java_org_s2arm_android_NativeBridge_setForeground(JNIEnv *, jclass, jlong handle, jboolean foreground) {
     if (!handle) return;
@@ -1442,6 +1444,10 @@ Java_org_s2arm_android_NativeBridge_setForeground(JNIEnv *, jclass, jlong handle
 #if defined(S2A_ANDROID_GAME_RUNTIME) && defined(S2A_ANDROID_DEBUG_ENV) && defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
     nvn_vk_stage_foreground(foreground != JNI_FALSE);
 #endif
+    // 退后台叫一次驱动管线缓存局中写出（不等）：玩家划掉前几乎总先切后台，划掉 / 被系统杀没有停局收尾写，
+    //   本局还没写出的那批管线就丢了（后端自己只在建管线那一刻判补写）。取数据在本线程约 10 毫秒，写盘在后台线程。
+    if (!foreground && nvn_gpu_vk_pipe_cache_kick && nvn_gpu_vk_pipe_cache_kick())
+        __android_log_print(ANDROID_LOG_INFO, "S2Arm", "nvk gpu: 退后台：驱动管线缓存局中写出一份（本局还有没写出的新管线）");
     s2a_aaudio_set_foreground(foreground != JNI_FALSE);
     s2a_capacity_foreground(foreground != JNI_FALSE);
     s2a_adpf_set_foreground(foreground != JNI_FALSE);

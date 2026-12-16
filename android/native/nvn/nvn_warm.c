@@ -7,6 +7,7 @@
 #include "nvn_vk_gfx_warm.h"
 #include "nvn_vk_pipe_warm.h"
 #include "nvn_vk_pipe_demand.h"   // 首遇在编（s2a_warm_progress 的 pending_first）
+#include "nvn_vk_driver_cache.h"  // 驱动管线缓存成批提前写出（warm_tick_plc）
 #include "nvn_plat.h"
 #include "nvn_vk_thread.h"   // 会进驱动编译器的线程显式开大栈
 #include "../../../graphics/nvn/gfx/nvn/nvn_warm.h"   // 宿主读的进度结构 s2a_warm_state 与速率窗口（两端同一份）
@@ -255,7 +256,41 @@ static void warm_persist(int stopping, const char *tag) {
 //   两份都算：安卓上有的游戏管线配方整局只有二十来条，新内容几乎全在程序清单（真机一局 30 秒内新增上千条），只数管线就永远凑不成一批
 //   （bench / 玩家直接杀进程没有停局：进新区域那一批首遇管线若落在最后一个 30 秒里，下一局清单里没有它们，照样现建、照样卡）。
 //   两种落盘都把 burst.saved 推到当时的条数。成批那次一定打一行（真机按这一行的时刻和条数核成批首遇落了盘）。
-struct warm_save_clock { int64_t next_save, last_save; int burst_on; struct warm_burst burst; };
+struct warm_save_clock { int64_t next_save, last_save; int burst_on; struct warm_burst burst; struct warm_burst plc; int64_t plc_kick; };
+
+// 弱链接：宿主单测只链本文件时没有后端，不叫
+int nvn_gpu_vk_pipe_cache_status(struct nvk_driver_cache_status *out, int measure) __attribute__((weak));
+int nvn_gpu_vk_pipe_cache_kick(void) __attribute__((weak));
+
+// 驱动管线缓存（VkPipelineCache）成批即写。后端只在「建管线那一刻」判局中补写（比上次多 64 条且距上次 ≥ 30 秒），
+//   进程在两次之间被杀，最后不到 30 秒里建的管线全丢：12-16 vivo 冷局最后一次局中写出在 32 条绘制路径计算管线之前 2 秒，
+//   下一局这些计算管线只命中驱动缓存 2/36，预热照样编 7 秒（驱动缓存 23621945 字节 = 冷局最后那次写出）。
+// 判据数的是「绘制路径」新建（游戏首遇、提交线程等着编的那些：贵、丢了下一局又卡）：本局累计 ≥ 4 条没叫过、距上次叫 ≥ 5 秒，就叫。
+//   不数预热线程建的：冷局图形预热整局一直在建（vivo pb_C2：640 条贯穿 180 秒），数总数就永远等不到「安静」——第一版这样写，真机一次没叫过。
+//   不要求「这批安静」：首遇一批前后拖十几秒、后面还零星跟着（vivo pb_C4：计算 2→32 条 18:56:45→59，图形绘制路径 64 条到 59.9，
+//   08.4 被强杀），等安静就落空——第二版这样写，那一批一份没写进去。所以只按 5 秒节流：一批进行中每 5 秒写一份，最后一份距批尾不超过 5 秒。
+//   写出取数据走驱动自带同步（后端局中补写本来就在游戏线程上取），不怕和提交线程建管线并发；绘制路径新建一局约百条，写出次数有界。
+//   叫的时候后端把本局所有没写出的（含预热建的）一并写出。基线跟本协调线程叫过的那次走。
+#define WARM_PLC_DRAW_MIN 4
+#ifndef WARM_PLC_QUIET_MS
+#define WARM_PLC_QUIET_MS 0     // 负对照（宿主单测）编成 2000 = 第二版「等安静」
+#endif
+static void warm_tick_plc(int64_t now, struct warm_save_clock *sv) {
+    struct nvk_driver_cache_status st;
+    struct nvk_pipe_creation_stats pc[NVK_PIPE_CREATION_BUCKETS];
+    if (!sv->burst_on || !nvn_gpu_vk_pipe_cache_status || !nvn_gpu_vk_pipe_cache_kick) return;
+    if (!nvn_gpu_vk_pipe_cache_status(&st, 0) || !st.persistent || st.saving) return;
+    (void)nvn_vk_pipe_creation_stats(pc);
+    const uint64_t draws = pc[NVK_PIPE_GFX_DRAW].created + pc[NVK_PIPE_COMPUTE_DRAW].created;
+    if (!warm_burst_due(&sv->plc, draws, now, sv->plc_kick, WARM_PLC_QUIET_MS, WARM_BURST_GAP_MS, WARM_PLC_DRAW_MIN)) return;
+    sv->plc_kick = now;
+    const int kicked = nvn_gpu_vk_pipe_cache_kick();
+    if (kicked)
+        warm_log("nvk warm 驱动管线缓存成批提前写出：绘制路径新建 %llu 条（上次叫时 %llu 条），本局经缓存建出 %llu 条（上次写出时 %llu 条），不等下一条新管线",
+                 (unsigned long long)draws, (unsigned long long)sv->plc.saved,
+                 (unsigned long long)st.created, (unsigned long long)st.committed);
+    if (kicked || st.committed >= st.created) warm_burst_saved(&sv->plc, draws);   // 后端已全写出也算：不每 5 秒空叫
+}
 // gpl = 这一处要连带落 GPL 子库清单（忙循环；空闲分支每轮自己落，传 0）
 static void warm_tick_save(int64_t now, struct warm_save_clock *sv, struct nvk_gfx_warm_plan *gfx, int gpl) {
     struct nvk_prog_warm_stats ps;
@@ -265,6 +300,7 @@ static void warm_tick_save(int64_t now, struct warm_save_clock *sv, struct nvk_g
     nvk_prog_warm_stats(&ps);
     nvk_pipe_warm_stats(&qs);
     const uint64_t news = ps.changed + qs.recorded;
+    warm_tick_plc(now, sv);
     if (now >= sv->next_save) {
         sv->next_save = now + WARM_SAVE_MS;
         warm_persist(0, "定期");

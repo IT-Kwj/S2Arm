@@ -54,6 +54,9 @@ struct nvk_driver_cache_status {
 // 成功返回 1。measure=0 不向驱动取数，只读已有回执。
 int nvn_gpu_vk_pipe_cache_status(struct nvk_driver_cache_status *out, int measure);
 void nvn_gpu_vk_pipe_cache_flush(uint64_t deadline);
+// 局中补写的时间驱动入口：本局有没写出的新管线、写盘线程空闲时，立刻起一次局中写出（不看 30 秒间隔与 64 条阈值），不等。
+//   返回 1 = 起了。后端自己只在建管线那一刻判局中补写，一批建完之后再没新建就等不到；时机由调用方（nvn_warm.c 协调线程，成批判据）定。
+int nvn_gpu_vk_pipe_cache_kick(void);
 // Backend writer notification. A null previous digest denotes the first complete lineage.
 // This runs outside the backend cache lock, before the writer reports completion.
 void nvk_shader_driver_cache_saved(uint64_t epoch, uint64_t generation,

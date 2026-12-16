@@ -10416,6 +10416,45 @@ static void c907_retained_flush(const char *sdir) {
     printf("C907 保留路径管线缓存落盘：已核对（%ld 字节）\n", d1.size);
 }
 
+// C908：局中补写的时间驱动入口 nvn_gpu_vk_pipe_cache_kick（nvn_warm.c 协调线程按成批判据叫）。阈值调到建管线那一刻永远不判补写：
+//  ① 建 3 条管线后目录为空（负对照：后端自己的判据不会写，没有这次叫就没有文件）；
+//  ② 叫一次返回 1、后台写完成 1 次、目录里恰好 1 个正式文件、无残留临时文件，会话仍开着；
+//  ③ 没有新管线再叫：返回 0、不写（不重复写同一份）。
+int nvn_gpu_vk_pipe_cache_kick(void);
+static void c908_kick(const char *sdir) {
+    char tmpl[512];
+    const char *tmp = getenv("TMPDIR");
+    snprintf(tmpl, sizeof tmpl, "%s/s2a-plc908.XXXXXX", tmp && tmp[0] ? tmp : "/tmp");
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != NULL, "C908 建不出临时目录");
+    if (!dir) return;
+    size_t keep_extra = g_plc_extra, keep_per = g_plc_per_pipe; int keep_strip = g_plc_strip_tail;
+    g_plc_extra = 0; g_plc_per_pipe = 0; g_plc_strip_tail = 0;
+    nvn_gpu_err e;
+    CHECK(c89_open(dir, 1000000, 3600000, 3600000), "C908 open");
+    c88_make_pipes(sdir);
+    struct c89_dir before = c89_scan(dir);
+    CHECK(before.nreg == 0 && before.nother == 0, "C908 ① 叫之前目录应为空（建管线那一刻的补写不该触发）→ 正式 %d 个、其他 %d 个", before.nreg, before.nother);
+    struct c89_st b = c89_stats();
+    const int k1 = nvn_gpu_vk_pipe_cache_kick();
+    struct c89_st a = c89_wait_done(&b, 1, 5000);
+    struct c89_dir d1 = c89_scan(dir);
+    CHECK(k1 == 1, "C908 ② 有没写出的新管线时应起一次写出 → 返回 %d", k1);
+    CHECK(a.saves == b.saves + 1 && a.ok == b.ok + 1 && a.failed == b.failed, "C908 ② 应交后台写 1 次且成功 → saves +%llu ok +%llu failed +%llu",
+          (unsigned long long)(a.saves - b.saves), (unsigned long long)(a.ok - b.ok), (unsigned long long)(a.failed - b.failed));
+    CHECK(d1.nreg == 1 && d1.nother == 0 && d1.size > 0, "C908 ② 目录里应恰好 1 个正式文件、无临时文件 → 正式 %d 个、其他 %d 个、%ld 字节", d1.nreg, d1.nother, d1.size);
+    c89_sleep_ms(20);   // 同 C907：等后台写线程清掉「在飞」
+    const int k2 = nvn_gpu_vk_pipe_cache_kick();
+    struct c89_st a2 = c89_stats();
+    struct c89_dir d2 = c89_scan(dir);
+    CHECK(k2 == 0 && a2.saves == a.saves, "C908 ③ 没有新管线：不该再起写出 → 返回 %d、saves +%llu", k2, (unsigned long long)(a2.saves - a.saves));
+    CHECK(c89_same_file(&d1, &d2), "C908 ③ 文件应原样不动");
+    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "C908 close：%d %s", e.rc.code, e.why);
+    g_plc_extra = keep_extra; g_plc_per_pipe = keep_per; g_plc_strip_tail = keep_strip;
+    c89_rm_tree(dir);
+    printf("C908 时间驱动的局中补写：已核对（%ld 字节）\n", d1.size);
+}
+
 #ifdef S2A_PIPE_CACHE_TAIL_TEST
 struct c907_tail_stop { atomic_int entered, returned; };
 static void *c907_tail_stop_main(void *arg) {
@@ -12754,6 +12793,7 @@ int main(int argc, char **argv) {
         if (!getenv("S2A_TEST_BOUNDED_CACHE_ONLY")) {
             c89_midrun_save(argv[1]);
             c907_retained_flush(argv[1]);
+            c908_kick(argv[1]);
             c907_retained_tail(argv[1]);
             c907_midrun_no_amplify(argv[1]);
             c907_expired_deadline_dispatches(argv[1]);
@@ -13506,6 +13546,7 @@ int main(int argc, char **argv) {
     c89_midrun_save(argv[1]);  // 同上；还会起子进程（被 SIGKILL 的那一局）
     c658_suite(argv[1],0);   // Independently opens/closes; absent count capability is a negative control.
     c907_retained_flush(argv[1]);   // 停局保留会话时的管线缓存落盘（#907 合入补）
+    c908_kick(argv[1]);             // 时间驱动的局中补写（成批新管线之后不等下一条）
 #ifdef S2A_PIPE_CACHE_TAIL_TEST
     c907_retained_tail(argv[1]);
     c907_midrun_no_amplify(argv[1]);
