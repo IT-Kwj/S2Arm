@@ -81,6 +81,7 @@ uint64_t s2a_guest_tick_hz(void) { return 19200000; }
 int rp_tex_clear_active;
 void rp_tex_hold_begin(void) {}   // main #3xx 起 rp_exec 调它（rp_res.c 不进本夹具）
 void rp_tex_hold_end(void) {}
+void rp_res_tex_evict(nvn_gpu_cmd c) { (void)c; }   // 段开头的贴图回收 / 已读标记扫描（rp_res.c 不进本夹具）
 int s2a_nvn_render_cond(void) { REQUIRE(0); return 0; }
 
 // 只替代游戏的通道规划。切遍要真实结束 VkRenderPass，续遍用 LOAD 保住第一笔像素。
