@@ -82,6 +82,8 @@ int s2a_onphone_pipelines_bg_run(const char *pdir, const char *seed_dir, int (*y
 // 编译路数控制器的宿主探针（Metal.PhoneLanes 经 dlsym 取）：out[0] App 余量 MB、out[1] 整机可用 MB，返回 0；本机核数
 int s2a_onphone_mem_probe(long long out[2]);
 int s2a_onphone_cpu_cores(void);
+// 整机 CPU 忙的累计秒（各核 user + system + nice 相加；读不到 -1）：出库「[分段]」行报段内整机忙几核（编译在系统编译服务进程里，本进程 CPU 不计）
+double s2a_onphone_cpu_busy_s(void);
 
 #ifdef __cplusplus
 }

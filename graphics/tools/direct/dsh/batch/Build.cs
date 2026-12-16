@@ -68,19 +68,24 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
     //   入仓 + 存源码累计秒（Store.Put / KeepSrc）、变体拼批累计秒（读回源码 + Unity.VarSrc）：变体段 358 秒里约四成不在编译器（12-09 sifu29），这几个数定它落在哪
     // 本进程 CPU 秒：iOS 上 Process.TotalProcessorTime 抛 PlatformNotSupportedException（12-09 真机段 7 因此 6 秒失败），拿不到记 NaN、分段行写「不可得」
     static double CpuS() { try { return Process.GetCurrentProcess().TotalProcessorTime.TotalSeconds; } catch (PlatformNotSupportedException) { return double.NaN; } }
+    // 整机 CPU 忙累计秒（手机入口由宿主 s2a_onphone_cpu_busy_s 接上；命令行没有 = null）：编译在系统编译服务进程里，本进程 CPU 不计它，
+    //   「[分段]」行按段内差 ÷ 墙钟报整机忙几核，对照核数看核有没有吃满（12-16 手机冷跑段 7 41 分钟拆账）
+    internal static Func<double> SysBusy; static double LastBusy = double.NaN;
     static void Phase(string name)
     {
         var t = Clock.Elapsed.TotalSeconds; double cpu = CpuS();
+        double busy = SysBusy?.Invoke() ?? double.NaN; if (busy < 0) busy = double.NaN;
         long cc = Interlocked.Read(ref Metal.CcTicks), st = Interlocked.Read(ref Metal.StTicks), vb = Interlocked.Read(ref VbTicks);
         static double S(long d) => (double)d / Stopwatch.Frequency;
-        Say($"[分段] {name} {t - LastPhase:F1} 秒（累计 {t:F1}）；本进程 CPU {(double.IsNaN(cpu) ? "不可得" : $"{cpu - LastCpu:F1} 秒")}、编译器调用 {S(cc - LastCc):F1} 秒、入仓存源码 {S(st - LastSt):F1} 秒、变体拼批 {S(vb - LastVb):F1} 秒");
-        LastPhase = t; LastCpu = cpu; LastCc = cc; LastSt = st; LastVb = vb;
+        string sys = double.IsNaN(busy) || double.IsNaN(LastBusy) || t - LastPhase <= 0 ? "" : $"、整机 CPU 忙 {(busy - LastBusy) / (t - LastPhase):F1} 核（共 {Metal.PhoneLanes.Cores} 核）";
+        Say($"[分段] {name} {t - LastPhase:F1} 秒（累计 {t:F1}）；本进程 CPU {(double.IsNaN(cpu) ? "不可得" : $"{cpu - LastCpu:F1} 秒")}、编译器调用 {S(cc - LastCc):F1} 秒、入仓存源码 {S(st - LastSt):F1} 秒、变体拼批 {S(vb - LastVb):F1} 秒{sys}");
+        LastPhase = t; LastCpu = cpu; LastCc = cc; LastSt = st; LastVb = vb; LastBusy = busy;
     }
     internal static long VbTicks;
 
     public static int Entry(string[] argv)
     {
-        A = new Dictionary<string, string>();
+        A = new Dictionary<string, string>(); LastBusy = double.NaN;   // 手机上同一进程会出多单：整机忙读数从本单第一段起算
         var flags = new HashSet<string>();
         for (int i = 0; i < argv.Length; i++)
         {
@@ -719,12 +724,15 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         using var tk = new Ticker("直连库·编批库（MB）", jobs.Sum(j => j.Tick));
         // 一项编了很久当场记一行（0400A3A01EE4C000 Windows 出包：编批库一小时一批都没编完、被无进展看门狗停掉，日志里一行都没有，定不了是哪批）
         var mg = new MemGate("编批库");
+        var took = new ConcurrentBag<(double S, int Mb)>(); var wall = Stopwatch.StartNew();
         Parallel.ForEach(InOrder(jobs), new ParallelOptions { MaxDegreeOfParallelism = Pool(lanes) }, j =>
         {
             var sw = Stopwatch.StartNew(); mg.Run(j.Mb, j.Name, j.Run); tk.Step(j.Tick);
+            if (j.Mb > 0) took.Add((sw.Elapsed.TotalSeconds, j.Mb));
             if (sw.Elapsed.TotalSeconds >= SlowJobS) Say($"[unity] slow: {j.Name}, {j.Mb} MB, {sw.Elapsed.TotalSeconds:F0} s");
         });   // 大的先编；拼源码与回填在多出的那些线程里做，Metal 不断粮
         mg.Report();
+        Say(BatchSpread(took.ToArray(), wall.Elapsed.TotalSeconds, lanes, jobs.Count(j => j.Mb == 0)));
         var vinOrder = vinPlanOrder;
         if (!failed.IsEmpty)
         {
@@ -737,6 +745,18 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         }
         Count("vin batches", vinOrder.Count(b => vinBuilt.GetValueOrDefault(string.Join(',', b))) + vinReuse.Values.Count(h => vinBuilt.GetValueOrDefault(string.Join(',', h.Keys))));
         return new Dictionary<string, string>(failed, StringComparer.Ordinal);
+    }
+    /// <summary>编批库一行分布（12-16：手机冷跑段 7 41 分钟、编批库占大头，只有总时长定不了先压哪里）：要编的批数、每批用时 p50 / p90 / 最长、
+    ///   源码 MB 合计、本段墙钟、各批用时之和 ÷ 墙钟 = 平均同时在编几路（对照路数上限：远低于上限 = 没喂满，接近上限 = 卡在编译器本身）。
+    ///   took 是要编的批（拿来的不算），reused 是拿来的批数</summary>
+    internal static string BatchSpread((double S, int Mb)[] took, double wallS, int lanes, int reused)
+    {
+        if (took.Length == 0) return $"[编批库分布] 要编 0 批、拿来 {reused} 批：没有要编的";
+        var s = took.Select(t => t.S).OrderBy(x => x).ToArray();
+        double P(double q) => s[Math.Min(s.Length - 1, (int)Math.Floor(q * (s.Length - 1) + 0.5))];
+        double sum = s.Sum();
+        return $"[编批库分布] 要编 {s.Length} 批（源码 {took.Sum(t => (long)t.Mb)} MB）、拿来 {reused} 批；每批 p50 {P(0.5):F1} 秒、p90 {P(0.9):F1} 秒、最长 {s[^1]:F1} 秒；"
+             + $"墙钟 {wallS:F1} 秒、各批用时之和 {sum:F1} 秒 → 平均同时在编 {(wallS > 0 ? sum / wallS : 0):F2} 路（上限 {lanes} 路）";
     }
     /// <summary>编批库的大对象闸（12-09）：同时在编的批按「源码 MB × 每 MB 工作集」占预算，超了就等别的批编完再开，路数随托管堆余量走。
     ///   来由：Mac 判官一款大型 3D 游戏在出包分堆档（大对象堆 512 MB）下，影子输入库每批 3 M 字符、多路并发，拼批源码（UTF-16 + UTF-8）与读回的库同时常驻
