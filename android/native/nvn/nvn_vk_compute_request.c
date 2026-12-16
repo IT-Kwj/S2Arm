@@ -366,7 +366,7 @@ int nvk_compute_request_prepare(const struct s2a_record_dispatch_state *s,
                 if (s->ubo_bytes[i] < 8) continue;
                 if (!first) sb_puts(&b, ",");
                 first = 0;
-                char sl[8]; snprintf(sl, sizeof sl, "%d", i + 3);
+                char sl[12]; snprintf(sl, sizeof sl, "%d", i + 3);   // 12 = 任意 int 的十进制位数 + 符号 + 结尾 0（gcc -Werror=format-truncation 按 int 全域判）
                 sb_key_u32(&b, sl, s->ubo_bytes[i] / 8);
             }
             sb_puts(&b, "}}");
