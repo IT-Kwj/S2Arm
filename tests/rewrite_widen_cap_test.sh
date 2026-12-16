@@ -12,6 +12,7 @@
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; bad=0
 ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
 PY=${S2A_PY:-$HOME/.s2arm/venv/bin/python3}; [ -x "$PY" ] || PY=python3
+NEG=${REW:+1}; [ -n "$NEG" ] && echo "【负对照开始】REW=${REW}（旧改写器：① 应红）"   # 门禁红步摘要靠段标记剔除按设计红出的行
 REW=${REW:-$(python3 "$H/pack/rewriter.py" c-path 2>/dev/null | tail -1)}; [ -x "$REW" ] || { echo "不通 取不到 C 改写器（python3 pack/rewriter.py c-path）"; exit 1; }
 N=1121; mkdir -p "$T/exefs"
 $PY - "$T/exefs/main" "$N" <<'EOF'
@@ -66,4 +67,5 @@ for e in "0 0 16 1024" "1007 0 1023 2031" "1008 1 0 1024" "1120 1 112 1136"; do
 done
 r=$(run 1008); ck "② 1008 行：退出 0（${r}）、KEY_PAGE_SIZE $(ksz 1008)（期望 0x4000）、main.widen.tsv $(rows 1008) 行" '[ "$r" = 0 ] && [ "$(ksz 1008)" = 0x4000 ] && [ "$(rows 1008)" = 1008 ]'
 r=$(run 1); ck "③ 1 行：退出 0（${r}）、KEY_PAGE_SIZE $(ksz 1)（期望 0x4000）、main.widen.tsv $(rows 1) 行" '[ "$r" = 0 ] && [ "$(ksz 1)" = 0x4000 ] && [ "$(rows 1)" = 1 ]'
+[ -n "$NEG" ] && echo "【负对照结束】"
 [ $bad = 0 ] && echo "rewrite_widen_cap 单测全过（${N} / 1008 / 1 行三例 + 4 个跳板解码）" || { echo "rewrite_widen_cap 单测有不通"; exit 1; }
