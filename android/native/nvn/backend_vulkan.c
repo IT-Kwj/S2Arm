@@ -17014,8 +17014,37 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
     return err->rc;
 }
 
+// 显存账按时间一行（memacct tick，每 5 秒最多一行，提交时顺带看）：memacct step 只在合计越过新的 256 MiB 台阶时报，平台期几分钟没有一行，
+//   和按时间采的系统读数（每 5 秒 meminfo / smaps）对不上（真机 12-16 trL2：15:29:02 → 15:31:43 两分 41 秒没有一行，中段对账错位）。
+//   一行带：各类别现存量（同 step）、驱动视角各堆用量 / 预算（VK_EXT_memory_budget，扩展没启用就不列）、宿主 MemAvailable。
+static void ma_tick(void) {
+    static _Atomic uint64_t next_ns;
+    const uint64_t now = now_ns();
+    uint64_t due = atomic_load_explicit(&next_ns, memory_order_relaxed);
+    if (now < due || !atomic_compare_exchange_strong(&next_ns, &due, now + 5000000000ull)) return;
+    char line[1024]; int at;
+    pthread_mutex_lock(&g_ma_mu);
+    at = snprintf(line, sizeof line, "memacct tick: total=%.1fMiB peak=%.1fMiB live=%llu |", (double)g_ma_total / 1048576.0,
+                  (double)g_ma_peak / 1048576.0, (unsigned long long)g_ma_n);
+    if (at > 0 && (size_t)at < sizeof line) at += ma_cats_locked(line + at, sizeof line - (size_t)at);
+    pthread_mutex_unlock(&g_ma_mu);
+    if (at > 0 && (size_t)at < sizeof line && g.phys && g.dev && g.dev->memory_budget_enabled) {
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT mb = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+        VkPhysicalDeviceMemoryProperties2 mp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = &mb};
+        vkGetPhysicalDeviceMemoryProperties2(g.phys, &mp);
+        at += snprintf(line + at, sizeof line - (size_t)at, " | heaps");
+        for (uint32_t i = 0; i < mp.memoryProperties.memoryHeapCount && at > 0 && (size_t)at < sizeof line; i++)
+            at += snprintf(line + at, sizeof line - (size_t)at, " %u=%.0f/%.0fMiB", i, (double)mb.heapUsage[i] / 1048576.0, (double)mb.heapBudget[i] / 1048576.0);
+    }
+    uint64_t av = 0, tot = 0;
+    if (at > 0 && (size_t)at < sizeof line && nvn_gpu_mem_info(&av, &tot))
+        at += snprintf(line + at, sizeof line - (size_t)at, " | avail=%.0fMiB", (double)av / 1048576.0);
+    if (at > 0) nvn_plat_log(NVN_PLAT_LOG_INFO, "mem", line);
+}
+
 nvn_gpu_rc nvn_gpu_cmd_commit(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn done, void *user, nvn_gpu_err *err) {
     if (!ch) return fail(err, NVN_GPU_E_ARG, "cmd 为空");
+    ma_tick();
     if (!g_open) return fail(err, NVN_GPU_E_STOPPED, "后端未打开");
     if (g_in_callback) return fail(err, NVN_GPU_E_ORDER, "回调里不许提交");
     struct nvn_gpu_cmd_s *c = ch;
