@@ -1691,6 +1691,37 @@ def caves(im, code_end, words, data):
     return out, ''
 
 
+def _mem_rw(word, addr):
+    """访存方向：'r' 读 / 'w' 写（含原子读改写、交换、比较交换、独占存）/ None 不访存（预取也算 None）"""
+    ins = next(_cs_one().disasm(struct.pack('<I', word), addr), None)
+    if ins is None: return None
+    m = ins.mnemonic
+    if _ATOMIC.match(m) or m.startswith('st'): return 'w'
+    if m.startswith('ld'): return 'r'
+    return None
+
+
+def cheat_memw(im, text_end, words):
+    """金手指把游戏里的「读内存」换成了「写内存」（12-16 D-EJ4N：「心心上限最大」把取上限的公共函数改成往调用对象写 120.0、
+    「装备耐久不减」把读耐久改成往虚函数返回的指针写 60000——别的对象也走这两个函数就被写坏，坏数据进存档）。
+    改到的有效指令原本是读，新代码（这一字本身，或它跳进的本份补丁写的新代码，顺控制流走到跳回原代码为止）里有写 → 返回那一处偏移；没有 → None。
+    不拦：照常进包、缺省关，玩家打开时单独提示（cpatch.tsv 第 12 列 memw → runtime/src/cpatch.c s2a_cpatch_cheat 返回 2 → 服务层状态「关（会写游戏内存）」）"""
+    def word(o): return int.from_bytes(bytes(words[o]), 'little') if o in words else None
+    for w0 in sorted(words):
+        orig = int.from_bytes(im[w0:w0 + 4], 'little')
+        if fill(im, w0) or word(w0) == orig or _mem_rw(orig, w0) != 'r': continue
+        o, seen = w0, set()
+        while o not in seen and len(seen) < 256:
+            seen.add(o); w = word(o)
+            if w is None or (o != w0 and o < text_end and w == int.from_bytes(im[o:o + 4], 'little')): break   # 回到原代码
+            if _mem_rw(w, o) == 'w': return w0
+            _, _, kind, t = _dec(w, o)
+            if kind == 'b' and t is not None: o = t
+            elif kind == 'end': break
+            else: o += 4
+    return None
+
+
 def _cs_one():
     global _cs
     if _cs is None:
@@ -1935,9 +1966,13 @@ def plan(root, default_on, index_dirs):
             setbit[k] = bits.get(mod, 0); bits[mod] = setbit[k] + 1
         for x in us: ubits.setdefault(x, set()).add(setbit[k])
     crows = []   # 金手指各条的行：倒序并进 rows（见上「后写的生效」）
+    memw = set()   # 把读内存换成写内存的金手指条目（见 cheat_memw）：cpatch.tsv 第 12 列 memw
     for uid, mod, u, words, data in cheats:
         if uid in dropped: log.append(f'不收\t{uid}\t{mod}\t{u["name"][:40]}\t{mod} 槽 2046 的 64 位用尽'); continue
         im = img(mod)[0]; mine = []; lits, pool = literal_pool(im, words)
+        mw = cheat_memw(im, img(mod)[1], words)
+        if mw is not None:
+            memw.add(uid); log.append(f'提示\t{uid}\t{mod}\t{u["name"][:40]}\t{mod}+{mw:#x} 原来读内存，改成了写内存：打开时单独提示「会往游戏内存写数据，可能把存档写坏」')
         for w0, nb in sorted(words.items()):
             orig = int.from_bytes(im[w0:w0 + 4], 'little'); new = int.from_bytes(nb, 'little')
             if new == orig or w0 in pool: continue   # 字面量池的常量字不出行（见 literal_pool）
@@ -1979,7 +2014,8 @@ def plan(root, default_on, index_dirs):
             tf = (u.get('meta') or {}).get('fps') if uid.startswith('fps:') else None
             ta = (u.get('meta') or {}).get('aspect') if uid.startswith('widescreen:') else None
             # 第 12 列模式（自适应满屏，11-13）：both = 主机 / 掌机两档渲染尺寸都按画幅（出包补齐了另一档）；docked = 只有主机档（宿主切主机模式）；空 = 不涉渲染尺寸
-            md = ('both' if '@y4/' in dw else 'docked') if uid.startswith('wsauto:') and '@x4' in dw else ''
+            #   金手指写 memw = 这条把读内存换成了写内存（cheat_memw），宿主打开时单独提示
+            md = ('both' if '@y4/' in dw else 'docked') if uid.startswith('wsauto:') and '@x4' in dw else 'memw' if uid in memw else ''
             f.write('\t'.join([uid, mod, str(bit), u['cat'], re.sub(r'[\t\n]', ' ', u['name']), u['license'], u['path'], dw, '1' if uid in on else '0', str(tf) if tf else '', f'{ta:.4f}' if ta else '', md,
                                fps_group(u) if uid.startswith('fps:') else '', (u.get('meta') or {}).get('dir', '') if uid.startswith('gfx:') else '']) + '\n')
     with open(os.path.join(root, 'cpatch_plan.log'), 'a') as f: f.write('\n'.join(log) + '\n')

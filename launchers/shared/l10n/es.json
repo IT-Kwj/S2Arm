@@ -1172,6 +1172,8 @@
   "display.cheats.shared.warn.title": "Truco compartido por otro jugador",
   "display.cheats.shared.warn.message": "Este truco lo compartió otro jugador y S2Arm no lo ha comprobado. Podría hacer que el juego falle o dañar tu partida guardada. ¿Activarlo de todos modos?",
   "display.cheats.shared.warn.on": "Activar de todos modos",
+  "display.cheats.memw.warn.title": "Este truco escribe en la memoria del juego",
+  "display.cheats.memw.warn.message": "Este truco escribe datos en la memoria del juego. Podría dañar tu partida guardada, y una partida dañada no se puede reparar. ¿Activarlo de todos modos?",
   "save.previous.ask.title": "Este juego no pudo cargar su partida la última vez. ¿Volver a la partida guardada anterior?",
   "save.previous.ask.crash": "La última sesión se cerró justo al empezar. Puedes volver a cambiar en cualquier momento.",
   "save.previous.ask.guard": "Una comprobación de la partida no coincidió en la última sesión. Puedes volver a cambiar en cualquier momento.",

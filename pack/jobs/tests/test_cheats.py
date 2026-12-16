@@ -202,6 +202,21 @@ class CheatsTests(unittest.TestCase):
             it = cheats.listing(self.c, self.game)["items"][0]
         self.assertEqual((it["ok"], it["reason"]), (True, ""))
 
+    def test_memw_from_pack_table(self):
+        # 出包把「把读内存换成写内存」的金手指在 cpatch.tsv 第 12 列记 memw（D-EJ4N）：启动器开局前就列成 memw（没有 status.txt 也认），打开前单独提示。
+        #   只认类别 cheat 且来源 / 段名对得上的那条；服务层跑过一局后写的状态「关（会写游戏内存）」显示成「关」。期望手写
+        self.d.mkdir(parents=True, exist_ok=True)
+        (self.d / f"{BID}.txt").write_text("[A]\n04000000 00000010 00000001\n\n[B]\n04000000 00000020 00000001\n")
+        from layout import image_mac
+        tsv = image_mac(self.c, GID) / "cpatch.tsv"; tsv.parent.mkdir(parents=True, exist_ok=True)
+        head = "编号\t模块\t位\t类别\t段名\t许可\t来源\t数据写入\t缺省开\t目标帧率\t画幅\t模式\t组\t方向"
+        tsv.write_text(head + f"\ncheat:x:1\tmain\t0\tcheat\tA\t\t{BID}.txt\t\t0\t\t\tmemw\t\t\ncheat:x:2\tmain\t1\tcheat\tB\t\t{BID}.txt\t\t0\t\t\t\t\t\n"
+                       f"wsauto:y:w\tmain\t2\twidescreen\tA\t\t{BID}.txt\t\t0\t\t\tmemw\t\t\n", encoding="utf-8")
+        got = {it["name"]: (it["memw"], it["status"]) for it in cheats.listing(self.c, self.game)["items"]}
+        self.assertEqual(got, {"A": (True, ""), "B": (False, "")})
+        (self.d / "status.txt").write_text(f"{BID}.txt/A\t关（会写游戏内存）\n", encoding="utf-8")
+        self.assertEqual(cheats.listing(self.c, self.game)["items"][0]["status"], "关")
+
     def test_fixed_address_by_opcode(self):
         # 期望按 Atmosphere 指令表手判：0 / 1 型第 3 位区号非 0、5 型区号非 0 且第 5 位（以寄存器为基址）为 0 → 写死地址
         text = ("[Coins]\n02100000 5C27B318 0000270f\n\n[Health]\n11160000 5C3BE7DC 00000000\n01100000 5C3BE7DC 00000006\n20000000\n\n"

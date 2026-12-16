@@ -67,7 +67,7 @@ UIDocumentPickerViewController *s2a_cheats_import_picker(void) {
 static NSString *cheat_status_text(NSString *st) {
     NSDictionary *t = @{@"生效中": S2AL(@"cheats.status.active"), @"生效中（编进游戏）": S2AL(@"cheats.status.packed"), @"地址未就绪": S2AL(@"cheats.status.addressNotReady"), @"执行出错": S2AL(@"cheats.status.execError"),
         @"改代码，不支持": S2AL(@"cheats.status.modifiesCode"), @"改代码，没编进包": S2AL(@"cheats.status.notPacked"), @"格式不对": S2AL(@"cheats.status.badFormat"), @"版本不符": S2AL(@"cheats.status.versionMismatch"),
-        @"关": S2AL(@"cheats.status.off"), @"游戏未装载": S2AL(@"cheats.status.gameNotLoaded"), @"指令有误": S2AL(@"cheats.status.badInstruction")};
+        @"关": S2AL(@"cheats.status.off"), @"关（会写游戏内存）": S2AL(@"cheats.status.off"), @"游戏未装载": S2AL(@"cheats.status.gameNotLoaded"), @"指令有误": S2AL(@"cheats.status.badInstruction")};
     return st ? t[st] ?: st : nil;
 }
 
@@ -206,7 +206,7 @@ static NSString *cheat_status_text(NSString *st) {
     NSString *name = row[@"name"], *key = [NSString stringWithFormat:@"%@/%@", f.file, name];
     cell.textLabel.text = [name isEqual:@"未命名"] ? S2AL(@"cheats.unnamed") : name; cell.selectionStyle = UITableViewCellSelectionStyleNone;   // 「未命名」是与 Cheats.cs 共用的条目名标识（开关键里照原样用），只换显示
     BOOL on = [_on containsObject:key]; NSString *st = _status[key];
-    NSString *detail = on ? (st && ![st isEqual:@"关"] ? cheat_status_text(st) : S2AL(@"cheats.status.pending")) : nil;
+    NSString *detail = on ? (st && ![st hasPrefix:@"关"] ? cheat_status_text(st) : S2AL(@"cheats.status.pending")) : nil;
     if ([f.fixed containsObject:name]) detail = detail ? [NSString stringWithFormat:@"%@ · %@", detail, S2AL(@"cheats.fixedAddress")] : S2AL(@"cheats.fixedAddress");
     cell.detailTextLabel.text = detail; cell.detailTextLabel.numberOfLines = 0;
     // 生效了（读数值的条目「生效中」、编进游戏的「生效中（编进游戏）」）都写绿色「已生效」（11-13 ç»´æ¤è：原来的字像还在等）
@@ -218,9 +218,12 @@ static NSString *cheat_status_text(NSString *st) {
 - (void)shareToggled:(UISwitch *)sw { [NSUserDefaults.standardUserDefaults setBool:sw.on forKey:@"S2ACheatsShare"]; }
 - (void)toggled:(UISwitch *)sw {
     NSString *key = sw.accessibilityIdentifier;
-    // 玩家分享、未验证的（补丁库「玩家分享」上游，文件名 <构建号>.player.txt）：打开前提示一句可能坏存档，不拦
-    if (sw.on && [[key componentsSeparatedByString:@"/"].firstObject hasSuffix:@".player.txt"]) {
-        UIAlertController *a = [UIAlertController alertControllerWithTitle:S2AL(@"cheats.shared.warn.title") message:S2AL(@"cheats.shared.warn.message") preferredStyle:UIAlertControllerStyleAlert];
+    // 打开前提示一句，不拦：编进包、把读内存换成写内存的（服务层状态「关（会写游戏内存）」，pack/cpatch.py cheat_memw）单独说会写游戏内存、可能写坏存档；
+    //   否则玩家分享、未验证的（补丁库「玩家分享」上游，文件名 <构建号>.player.txt）提示可能坏存档
+    BOOL memw = [_status[key] isEqual:@"关（会写游戏内存）"];
+    if (sw.on && (memw || [[key componentsSeparatedByString:@"/"].firstObject hasSuffix:@".player.txt"])) {
+        UIAlertController *a = [UIAlertController alertControllerWithTitle:memw ? S2AL(@"cheats.memw.warn.title") : S2AL(@"cheats.shared.warn.title")
+                                                                   message:memw ? S2AL(@"cheats.memw.warn.message") : S2AL(@"cheats.shared.warn.message") preferredStyle:UIAlertControllerStyleAlert];
         [a addAction:[UIAlertAction actionWithTitle:S2AL(@"common.cancel") style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { (void)x; sw.on = NO; }]];
         [a addAction:[UIAlertAction actionWithTitle:S2AL(@"cheats.shared.warn.on") style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x; [self applyToggle:sw]; }]];
         [self presentViewController:a animated:YES completion:nil]; return;

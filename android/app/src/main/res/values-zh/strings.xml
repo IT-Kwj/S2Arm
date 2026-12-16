@@ -396,6 +396,8 @@
     <string name="cheats_shared_warn_title">其他玩家分享的金手指</string>
     <string name="cheats_shared_warn_message">这条是其他玩家分享的，S2Arm 没验证过，可能让游戏出错或弄坏存档。仍要打开吗？</string>
     <string name="cheats_shared_warn_on">仍然打开</string>
+    <string name="cheats_memw_warn_title">这条会写游戏内存</string>
+    <string name="cheats_memw_warn_message">这条会往游戏内存写数据，可能把存档写坏，坏了修不回来。仍要打开吗？</string>
     <!-- 安卓自己的三条：iOS 的 cheats.footer.empty 说「点右上角」、cheats.status.modifiesCode 教玩家重出 iPhone 包，在安卓上都不对；文件 · 状态的格式 iOS 写在代码里 -->
     <string name="cheats_footer_empty">还没有金手指文件，点「导入 txt」。</string>
     <string name="cheats_status_modifies_code">要改游戏代码，手机上导入的用不了</string>

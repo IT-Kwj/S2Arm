@@ -27,6 +27,8 @@
 "cheats.shared.warn.title" = "其他玩家分享的金手指";
 "cheats.shared.warn.message" = "這條是其他玩家分享的，S2Arm 沒驗證過，可能讓遊戲出錯或弄壞存檔。仍要打開嗎？";
 "cheats.shared.warn.on" = "仍然打開";
+"cheats.memw.warn.title" = "這條會寫遊戲記憶體";
+"cheats.memw.warn.message" = "這條會往遊戲記憶體寫資料，可能把存檔寫壞，壞了修不回來。仍要打開嗎？";
 "cheats.import.badItem" = "%@（%@）";
 "cheats.import.failed" = "有檔案未匯入";
 "cheats.import.failed.message" = "%@";

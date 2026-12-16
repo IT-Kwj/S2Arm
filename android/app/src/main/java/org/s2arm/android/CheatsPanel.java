@@ -43,6 +43,7 @@ final class CheatsPanel {
     static final Map<String, Integer> STATUS = new HashMap<>();
     static {
         STATUS.put("生效中", R.string.cheats_status_active);
+        STATUS.put("关（会写游戏内存）", R.string.cheats_status_off);   // = Cheats.OFF_MEMW
         STATUS.put("生效中（编进游戏）", R.string.cheats_status_packed);
         STATUS.put("地址未就绪", R.string.cheats_status_address_not_ready);
         STATUS.put("执行出错", R.string.cheats_status_exec_error);
@@ -207,7 +208,7 @@ final class CheatsPanel {
         Runnable state = () -> {
             boolean enabled = on.contains(key);
             String st = status.get(key);
-            String d = enabled ? (st != null && !Cheats.OFF.equals(st) ? statusText(st) : activity.getString(R.string.cheats_status_pending)) : null;
+            String d = enabled ? (st != null && !st.startsWith(Cheats.OFF) ? statusText(st) : activity.getString(R.string.cheats_status_pending)) : null;
             if (f.fixed.contains(row.name)) {
                 String fixed = activity.getString(R.string.cheats_fixed_address);
                 d = d == null ? fixed : activity.getString(R.string.cheats_file_status, d, fixed);
@@ -221,8 +222,10 @@ final class CheatsPanel {
         refreshers.add(state);
         sw.setOnCheckedChangeListener((button, checked) -> {
             if (checked == on.contains(key)) return;
-            if (checked && Cheats.shared(f.name)) {   // 玩家分享、未验证：打开前提示一句，不拦
-                new AlertDialog.Builder(activity).setTitle(R.string.cheats_shared_warn_title).setMessage(R.string.cheats_shared_warn_message)
+            boolean memw = Cheats.OFF_MEMW.equals(status.get(key));   // 会写游戏内存的（同 iOS）单独提示；否则玩家分享、未验证的提示可能坏存档；都不拦
+            if (checked && (memw || Cheats.shared(f.name))) {
+                new AlertDialog.Builder(activity).setTitle(memw ? R.string.cheats_memw_warn_title : R.string.cheats_shared_warn_title)
+                    .setMessage(memw ? R.string.cheats_memw_warn_message : R.string.cheats_shared_warn_message)
                     .setPositiveButton(R.string.cheats_shared_warn_on, (d, w) -> toggle(key, true, sw, state))
                     .setNegativeButton(android.R.string.cancel, (d, w) -> sw.setChecked(false))
                     .setOnCancelListener(d -> sw.setChecked(false)).show();

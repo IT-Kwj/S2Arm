@@ -27,6 +27,8 @@
 "cheats.shared.warn.title" = "Truco compartido por otro jugador";
 "cheats.shared.warn.message" = "Este truco lo compartió otro jugador y S2Arm no lo ha comprobado. Podría hacer que el juego falle o dañar tu partida guardada. ¿Activarlo de todos modos?";
 "cheats.shared.warn.on" = "Activar de todos modos";
+"cheats.memw.warn.title" = "Este truco escribe en la memoria del juego";
+"cheats.memw.warn.message" = "Este truco escribe datos en la memoria del juego. Podría dañar tu partida guardada, y una partida dañada no se puede reparar. ¿Activarlo de todos modos?";
 "cheats.import.badItem" = "%@ (%@)";
 "cheats.import.failed" = "Algunos archivos no se importaron";
 "cheats.import.failed.message" = "%@";

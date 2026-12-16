@@ -370,6 +370,8 @@
     <string name="cheats_shared_warn_title">其他玩家分享的金手指</string>
     <string name="cheats_shared_warn_message">這條是其他玩家分享的，S2Arm 沒驗證過，可能讓遊戲出錯或弄壞存檔。仍要打開嗎？</string>
     <string name="cheats_shared_warn_on">仍然打開</string>
+    <string name="cheats_memw_warn_title">這條會寫遊戲記憶體</string>
+    <string name="cheats_memw_warn_message">這條會往遊戲記憶體寫資料，可能把存檔寫壞，壞了修不回來。仍要打開嗎？</string>
     <string name="cheats_footer_empty">還沒有金手指檔案，請點「匯入 txt」。</string>
     <string name="cheats_status_modifies_code">要修改遊戲程式碼，手機上匯入的用不了</string>
     <string name="cheats_file_status">%1$s · %2$s</string>

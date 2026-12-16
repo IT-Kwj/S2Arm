@@ -370,6 +370,8 @@
     <string name="cheats_shared_warn_title">ほかのプレイヤーが共有したチート</string>
     <string name="cheats_shared_warn_message">ほかのプレイヤーが共有したチートで、S2Arm では確認していません。ゲームの不具合やセーブデータの破損を起こす可能性があります。それでもオンにしますか？</string>
     <string name="cheats_shared_warn_on">それでもオンにする</string>
+    <string name="cheats_memw_warn_title">ゲームのメモリに書き込むチート</string>
+    <string name="cheats_memw_warn_message">このチートはゲームのメモリにデータを書き込みます。セーブデータが壊れるおそれがあり、壊れたデータは元に戻せません。それでもオンにしますか？</string>
     <string name="cheats_footer_empty">チートファイルがまだありません。「txt をインポート」をタップしてください。</string>
     <string name="cheats_status_modifies_code">ゲームコードを変更するため、スマホ上でインポートしても動作しません</string>
     <string name="cheats_file_status">%1$s · %2$s</string>

@@ -1261,6 +1261,8 @@
   "display.cheats.shared.warn.title": "其他玩家分享的金手指",
   "display.cheats.shared.warn.message": "這條是其他玩家分享的，S2Arm 沒驗證過，可能讓遊戲出錯或弄壞存檔。仍要打開嗎？",
   "display.cheats.shared.warn.on": "仍然打開",
+  "display.cheats.memw.warn.title": "這條會寫遊戲記憶體",
+  "display.cheats.memw.warn.message": "這條會往遊戲記憶體寫資料，可能把存檔寫壞，壞了修不回來。仍要打開嗎？",
   "save.previous.ask.title": "這款上次沒能正常讀取存檔，要回到上一份存檔嗎？",
   "save.previous.ask.crash": "上一局一開始就退出了。回到上一份後也能隨時換回來。",
   "save.previous.ask.guard": "上一局保存時有一次存檔沒核對上。回到上一份後也能隨時換回來。",

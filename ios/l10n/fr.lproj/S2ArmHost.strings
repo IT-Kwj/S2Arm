@@ -27,6 +27,8 @@
 "cheats.shared.warn.title" = "Code partagé par un autre joueur";
 "cheats.shared.warn.message" = "Ce code de triche a été partagé par un autre joueur et n'a pas été vérifié par S2Arm. Il peut perturber le jeu ou endommager votre sauvegarde. L'activer quand même ?";
 "cheats.shared.warn.on" = "Activer quand même";
+"cheats.memw.warn.title" = "Ce code écrit dans la mémoire du jeu";
+"cheats.memw.warn.message" = "Ce code de triche écrit des données dans la mémoire du jeu. Il peut endommager votre sauvegarde, et une sauvegarde endommagée ne peut pas être réparée. L'activer quand même ?";
 "cheats.import.badItem" = "%@ (%@)";
 "cheats.import.failed" = "Certains fichiers n'ont pas été importés";
 "cheats.import.failed.message" = "%@";

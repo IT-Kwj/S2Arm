@@ -399,6 +399,8 @@
     <string name="cheats_shared_warn_title">Cheat shared by another player</string>
     <string name="cheats_shared_warn_message">This cheat was shared by another player and hasn\'t been checked by S2Arm. It could make the game misbehave or damage your save. Turn it on anyway?</string>
     <string name="cheats_shared_warn_on">Turn on anyway</string>
+    <string name="cheats_memw_warn_title">This cheat writes to game memory</string>
+    <string name="cheats_memw_warn_message">This cheat writes data into the game\'s memory. It could corrupt your save, and a corrupted save can\'t be repaired. Turn it on anyway?</string>
     <!-- 安卓自己的三条：iOS 的 cheats.footer.empty 说「点右上角」、cheats.status.modifiesCode 教玩家重出 iPhone 包，在安卓上都不对；文件 · 状态的格式 iOS 写在代码里 -->
     <string name="cheats_footer_empty">No cheat files yet. Tap “Import .txt”.</string>
     <string name="cheats_status_modifies_code">Changes game code, so it can\'t run when imported on the phone</string>

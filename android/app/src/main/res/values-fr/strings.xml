@@ -370,6 +370,8 @@
     <string name="cheats_shared_warn_title">Code partagé par un autre joueur</string>
     <string name="cheats_shared_warn_message">Ce code de triche a été partagé par un autre joueur et n\'a pas été vérifié par S2Arm. Il peut perturber le jeu ou endommager votre sauvegarde. L\'activer quand même ?</string>
     <string name="cheats_shared_warn_on">Activer quand même</string>
+    <string name="cheats_memw_warn_title">Ce code écrit dans la mémoire du jeu</string>
+    <string name="cheats_memw_warn_message">Ce code de triche écrit des données dans la mémoire du jeu. Il peut endommager votre sauvegarde, et une sauvegarde endommagée ne peut pas être réparée. L\'activer quand même ?</string>
     <string name="cheats_footer_empty">Aucun fichier de codes de triche pour l\'instant. Touchez « Importer .txt ».</string>
     <string name="cheats_status_modifies_code">Modifie le code du jeu, impossible à exécuter après importation sur le téléphone</string>
     <string name="cheats_file_status">%1$s · %2$s</string>

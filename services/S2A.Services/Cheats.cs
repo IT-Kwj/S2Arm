@@ -227,9 +227,12 @@ namespace S2A.Services
                 {
                     var p = new Item { Entry = e, Shipped = shipped.Contains(name) };
                     bool on = e.Master ? fileOn : enabled.Contains(e.Key);
-                    bool packed = match && exe != 0 && l != null && ToNative(e, on);
+                    int native = match && exe != 0 && l != null ? ToNative(e, on) : 0;
+                    bool packed = native != 0;
                     if (!match) { p.Status = "版本不符"; p.Off = true; }
-                    else if (!on) p.Status = "关";
+                    // 编进包、把读内存换成了写内存的（runtime/src/cpatch.c 返回 2，出包 pack/cpatch.py cheat_memw）：关着时写这个状态，
+                    //   三端金手指页据此在玩家打开时单独提示「会往游戏内存写数据，可能把存档写坏」（不拦）
+                    else if (!on) p.Status = native == 2 ? "关（会写游戏内存）" : "关";
                     else if (exe == 0 || l == null) { p.Status = "游戏未装载"; p.Off = true; }
                     else
                     {
@@ -260,15 +263,15 @@ namespace S2A.Services
             return bid.Length < 16 || (!string.IsNullOrEmpty(buildId) && buildId.StartsWith(bid[..16], StringComparison.OrdinalIgnoreCase));
         }
 
-        // 交原生层开关这条（编进包的才认）→ 编进包了
-        private static bool ToNative(Entry e, bool on)
+        // 交原生层开关这条（编进包的才认）→ 0 没编进包；1 编进包了；2 编进包了、且这条把读内存换成了写内存
+        private static int ToNative(Entry e, bool on)
         {
             int r;
             byte[] f = Encoding.UTF8.GetBytes(e.File + "\0"), n = Encoding.UTF8.GetBytes(e.Name + "\0");
             try { fixed (byte* pf = f, pn = n) r = Imports.s2a_cpatch_cheat(pf, pn, on ? 1 : 0); }
-            catch (Exception x) when (x is DllNotFoundException or EntryPointNotFoundException) { return false; }
-            if (r == 1) { seenNative.Add(e.Key); if (on) _native.Add(e.Key); else _native.Remove(e.Key); }
-            return r == 1;
+            catch (Exception x) when (x is DllNotFoundException or EntryPointNotFoundException) { return 0; }
+            if (r == 1 || r == 2) { seenNative.Add(e.Key); if (on) _native.Add(e.Key); else _native.Remove(e.Key); return r; }
+            return 0;
         }
 
         private static void WriteStatus(string dir, List<Item> programs)

@@ -1172,6 +1172,8 @@
   "display.cheats.shared.warn.title": "Code partagé par un autre joueur",
   "display.cheats.shared.warn.message": "Ce code de triche a été partagé par un autre joueur et n'a pas été vérifié par S2Arm. Il peut perturber le jeu ou endommager votre sauvegarde. L'activer quand même ?",
   "display.cheats.shared.warn.on": "Activer quand même",
+  "display.cheats.memw.warn.title": "Ce code écrit dans la mémoire du jeu",
+  "display.cheats.memw.warn.message": "Ce code de triche écrit des données dans la mémoire du jeu. Il peut endommager votre sauvegarde, et une sauvegarde endommagée ne peut pas être réparée. L'activer quand même ?",
   "save.previous.ask.title": "Ce jeu n’a pas pu charger sa sauvegarde la dernière fois. Revenir à la sauvegarde précédente ?",
   "save.previous.ask.crash": "La dernière session s’est fermée dès le début. Vous pourrez revenir en arrière à tout moment.",
   "save.previous.ask.guard": "Une vérification de sauvegarde n’a pas correspondu lors de la dernière session. Vous pourrez revenir en arrière à tout moment.",
