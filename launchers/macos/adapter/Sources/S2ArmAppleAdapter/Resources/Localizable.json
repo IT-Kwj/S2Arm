@@ -9980,8 +9980,12 @@
   "en": "This iPhone isn't connected to this Mac and hasn't been registered to your account yet, so no development profile can be created for it."
  },
  {
-  "source": "手机上还没装 S2Arm：先点「安装 S2Arm」，装好后再把这款推到 iPhone。",
-  "en": "S2Arm is not installed on this phone yet. Click \"Install S2Arm\" first, then push this game to iPhone."
+  "source": "手机上找不到单独安装的 S2Arm：S2Arm 若装在 LiveContainer 里，电脑认不出也推不进；请把 S2Arm 单独装（SideStore / 签名工具直装，或点「安装 S2Arm」），装好后再把这款推到 iPhone。",
+  "en": "Can't find a separately installed S2Arm on this phone. If S2Arm is installed inside LiveContainer, the computer can't see it or push to it. Install S2Arm on its own (directly with SideStore or a signing tool, or click \"Install S2Arm\"), then push this game to iPhone."
+ },
+ {
+  "source": "这台电脑缺 Apple 设备支持，认不出 iPhone / iPad：请从微软商店装 Apple Devices（或 iTunes）后重试。",
+  "en": "This computer is missing Apple device support, so it can't see your iPhone / iPad. Install Apple Devices (or iTunes) from the Microsoft Store, then try again."
  },
  {
   "source": "手机上的 S2Arm 不是这一版：先点「更新 S2Arm」，再把这款推到 iPhone。",

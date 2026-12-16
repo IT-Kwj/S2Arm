@@ -673,7 +673,7 @@ import TestPixels
                                                                        ExportFlow.Row(device: "P3", kind: "iPhone", name: "备用机")])
         flow.rows[0].state = .done
         flow.rows[1].state = .failed; flow.rows[1].code = "shell_install_required"   // 码与原因句取作业层同一对（pack/jobs/install.py SHELL_INSTALL_FIRST / SHELL_UPDATE_FIRST）
-        flow.rows[1].message = "手机上还没装 S2Arm：先点「安装 S2Arm」，装好后再把这款推到 iPhone。"
+        flow.rows[1].message = "手机上找不到单独安装的 S2Arm：S2Arm 若装在 LiveContainer 里，电脑认不出也推不进；请把 S2Arm 单独装（SideStore / 签名工具直装，或点「安装 S2Arm」），装好后再把这款推到 iPhone。"
         flow.rows[2].state = .failed; flow.rows[2].code = "shell_update_required"
         flow.rows[2].message = "手机上的 S2Arm 不是这一版：先点「更新 S2Arm」，再把这款推到 iPhone。"
         model.exportFlows["0100A"] = flow

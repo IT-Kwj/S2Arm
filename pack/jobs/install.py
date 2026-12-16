@@ -2109,9 +2109,9 @@ def win_udid(c, W):
         try:
             links = W.mux_devices()
         except OSError as e:
-            hint = ("随包 usbmuxd 没起来：重启 S2Arm 再试；仍不行把日志 logs/usbmuxd.log 发给我们"
-                    if sys.platform.startswith("linux") else "从 Microsoft Store 装「Apple 设备」后重试")
-            raise Failure(f"连不上本机苹果设备服务（{e}）：{hint}。", code="device_pairing_required") from e
+            if not sys.platform.startswith("linux"):
+                raise Failure(APPLE_DEVICES_MISSING, code="win_apple_devices_missing", internal=f"连不上本机苹果设备服务：{e}") from e  # 非玩家句
+            raise Failure(f"连不上本机苹果设备服务（{e}）：随包 usbmuxd 没起来：重启 S2Arm 再试；仍不行把日志 logs/usbmuxd.log 发给我们。", code="device_pairing_required") from e
         udids = list(dict.fromkeys(u for u, _, _ in links if u))
         if (want and match(udids)) or (not want and udids):
             break
@@ -3216,7 +3216,11 @@ UPDATE_NEEDS_REPACK_SOURCE_ELSEWHERE = "这款的着色器库这次没能重编�
 UPDATE_NEEDS_SOURCE_ELSEWHERE = "这款的着色器库这次没能重编：游戏库里重编要用的游戏文件和这款的原件都不在了。到游戏页点「更新这款」，按那里的提示先找回这款的原件，再从原件重新出整个包。"
 UPDATE_NEEDS_REPACK_ELSEWHERE = "这款要整款重新出包才能更新完（运行环境的约定变了，只换着色器库不够）：原件还在，到游戏页点「更新这款」，按那里的提示从原件重新出整个包（时间较长）。"
 UPDATE_NEEDS_REPACK_NO_SOURCE_ELSEWHERE = "这款要整款重新出包才能更新完（运行环境的约定变了，只换着色器库不够），但这款的原件不在了。到游戏页点「更新这款」，按那里的提示先找回这款的原件，再从原件重新出整个包。"
-SHELL_INSTALL_FIRST = "手机上还没装 S2Arm：先点「安装 S2Arm」，装好后再把这款推到 iPhone。"
+# 手机上列不出 S2Arm（#3267 / D-KF98：装在 LiveContainer 里的 S2Arm 系统只看得到 LiveContainer 本身，电脑认不出、推不进）：玩家判断不了是哪种，直接说
+SHELL_INSTALL_FIRST = "手机上找不到单独安装的 S2Arm：S2Arm 若装在 LiveContainer 里，电脑认不出也推不进；请把 S2Arm 单独装（SideStore / 签名工具直装，或点「安装 S2Arm」），装好后再把这款推到 iPhone。"
+# Windows 连不上本机苹果设备服务（#3267 / D-2E39：WinError 10061 = 没装 Apple Devices / iTunes）：直接说缺什么、去哪装；码 win_apple_devices_missing 与「准备这台电脑」那一项同码，
+#   界面行上给「去准备这台电脑」一键跳过去（launchers/windows/launcher/App/ExportFlow.cs）。原先报 device_pairing_required，下一步写成「重新连线、点信任」，玩家照做没用
+APPLE_DEVICES_MISSING = "这台电脑缺 Apple 设备支持，认不出 iPhone / iPad：请从微软商店装 Apple Devices（或 iTunes）后重试。"
 SHELL_UPDATE_FIRST = "手机上的 S2Arm 不是这一版：先点「更新 S2Arm」，再把这款推到 iPhone。"
 
 
@@ -4273,7 +4277,7 @@ PUSH_SELECTED = "push_selected.json"   # 「更新所选」这一轮的进度（
 # 换哪一款都一样做不下去的：手机上没装 / 壳不是本版、手机断开或没准备好——整轮停下报这个原因；别的失败只记这一款、接着推下一款
 PUSH_OFFLINE = ("device_not_connected", "device_not_ready", "device_pairing_required")   # 设备没连上 / 没就绪：「更新所选」改成只在电脑上更新（#2875）
 PUSH_OFFLINE_LOCAL = "设备没连上：所选 {0} 款已在电脑上更新好。连上设备后再点「更新所选」把它们推过去（只推变了的）。"
-PUSH_SELECTED_STOP = ("shell_install_required", "shell_update_required", "device_not_connected", "device_not_ready", "device_required")
+PUSH_SELECTED_STOP = ("shell_install_required", "shell_update_required", "win_apple_devices_missing", "device_not_connected", "device_not_ready", "device_required")
 
 
 def ensure_ios_pack(c, gid):

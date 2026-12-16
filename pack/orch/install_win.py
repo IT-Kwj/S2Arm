@@ -96,6 +96,13 @@ def ensure_paired(udid, devpush=None, say=lambda m: print(m, flush=True), log=No
     say('已和手机配对')
 
 
+def mux_fail(e):
+    """连不上本机苹果设备服务：Windows 是没装 Apple Devices / iTunes（#3267：WinError 10061），直接说缺什么、去哪装（同 pack/jobs/install.py APPLE_DEVICES_MISSING，
+    码 win_apple_devices_missing 与「准备这台电脑」那一项同码）；Linux 是 usbmuxd 没起来"""
+    if sys.platform.startswith('linux'): return Fail(f'连不上本机苹果设备服务（{e}）：装 usbmuxd（libimobiledevice）后重试', 75, 'device_pairing_required')
+    return Fail('这台电脑缺 Apple 设备支持，认不出 iPhone / iPad：请从微软商店装 Apple Devices（或 iTunes）后重试。', 75, 'win_apple_devices_missing')
+
+
 def mux_devices():
     """本机设备服务列出的设备 → [(UDID, 连接方式, 设备编号)]"""
     out = []
@@ -539,7 +546,7 @@ def install_signed(exe, app, udid, log):
     给 .app 目录直接走 installation_proxy 装；--udid 比的是设备编号，同 sign_install）"""
     if not exe: raise Fail('找不到 plumesign（随 S2Arm 附带；源码树用 --plumesign / S2A_PLUMESIGN 指定）', 75, 'impactor_missing')
     try: devs = mux_devices()
-    except OSError as e: raise Fail(f'连不上本机苹果设备服务（{e}）：' + ('装 usbmuxd（libimobiledevice）后重试' if sys.platform.startswith('linux') else '装 iTunes 或「Apple 设备」'), 75, 'device_pairing_required')
+    except OSError as e: raise mux_fail(e)
     dev = device_id(udid, devs)
     if dev is None: raise Fail(f'设备服务里没有 {udid}：插上线并解锁', 75, 'device_not_connected')
     p = subprocess.run([exe, 'device', '--udid', str(dev), '--install', str(app)], capture_output=True, text=True, encoding='utf-8', errors='replace',
@@ -588,7 +595,7 @@ def install_app(a, say=lambda m: print(m, flush=True)):
     exe = plumesign_path(a.plumesign)
     if not exe: raise Fail('找不到 plumesign（Impactor 官方同版命令行，和 Impactor 放在同一目录，或用 --plumesign / S2A_PLUMESIGN 指定）', 75, 'impactor_missing')
     try: devs = mux_devices()
-    except OSError as e: raise Fail(f'连不上本机苹果设备服务（{e}）：' + ('装 usbmuxd（libimobiledevice）后重试' if sys.platform.startswith('linux') else '装 iTunes 或「Apple 设备」'), 75, 'device_pairing_required')
+    except OSError as e: raise mux_fail(e)
     dev = device_id(a.udid, devs)
     # Mac 上手机只在同一 Wi-Fi（D-WFBG / D-ST8X）：设备服务（usbmux）看不到，devicectl（CoreDevice）看得到。调用方给了别的装法（a.fallback_install，
     #   Mac PlumeMacPhone 的 devicectl）就只签名不登记（这台更新 S2Arm 时早已登记在团队里，描述文件带着它），签好的包交它装；Windows 不给，照旧报没连上

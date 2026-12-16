@@ -701,6 +701,8 @@ public sealed partial class EnvironmentWindow
             {
                 var acts = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
                 if (code is "shell_install_required" or "shell_update_required") acts.Children.Add(Action("export.device.openConsole", () => OpenConsoleFor(device)));
+                // 缺 Apple Devices（#3267）：一键回欢迎页第一步「准备这台电脑」，那里 Apple 设备一项带官方页面按钮（同缺 Metal，ExportPages.cs 那条「去安装」）
+                if (code is "win_apple_devices_missing") acts.Children.Add(Action("export.device.preparePc", () => { welcomeHome = true; Navigate("library"); }));
                 if (code is "apple_not_signed_in" or "apple_session_expired" or "apple_team_not_chosen") acts.Children.Add(Action(AppleLoginActionKey, () => OpenAppleLoginOrImpactor(expired: true), AppleLoginAvailable));   // 登录好点「重试」
                 var retry = Action("phone.retry", () => { RunExportRow(run, game, device, chain: false); Render(); }, !PhonePushing(game.Id) || installDevice != device);
                 AutomationId(retry, "exportgame.retry." + device);
