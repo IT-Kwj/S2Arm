@@ -206,4 +206,14 @@ public func s2a_shell_library_vc(_ cataloguePath: UnsafePointer<CChar>?) -> Unsa
     let vc = LibraryHostingController(rootView: S2ArmShellHostView(model: model))
     return Unmanaged.passRetained(vc as UIViewController).toOpaque()
 }
+
+/// 测试开关 S2A_LIBRARY_AUTOPLAY 的入口（ios/app.m，声明在 s2a_shell.h）：库里这款可玩就同玩家点开始、返回 1；
+///   还不可玩返回 0，why（可为空）写此刻的状态；库界面还没建返回 -1。主线程
+@MainActor @_cdecl("s2a_shell_autoplay")
+public func s2a_shell_autoplay(_ gameID: UnsafePointer<CChar>?, _ why: UnsafeMutablePointer<CChar>?, _ whyLen: Int32) -> Int32 {
+    guard let model = g_refreshModel, let gameID else { return -1 }
+    guard let state = model.autoPlay(String(cString: gameID)) else { return 1 }
+    if let why, whyLen > 0 { _ = state.withCString { strlcpy(why, $0, Int(whyLen)) } }
+    return 0
+}
 #endif

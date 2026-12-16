@@ -24,6 +24,9 @@ int s2a_shell_play(const char *game_id);
 //   返回 +1 的 UIViewController（ARC 下 (__bridge_transfer UIViewController *)s2a_shell_library_vc(p)），失败不返回 NULL：
 //   清单读不了时界面照出、列表为空并记日志。
 void *s2a_shell_library_vc(const char *catalogue_json_path);
+// 测试开关 S2A_LIBRARY_AUTOPLAY（ios/app.m）替玩家点开始，走界面同一道门（实现在 S2ArmShellHost，Swift @_cdecl；只在 iOS 有）：
+//   这款在库里判成可玩 → 同点开始、返回 1；还不可玩（没导完 / 安装中 / 需要游戏数据…）→ 0，why 写此刻状态（why_n 为 0 不写）；库界面还没建 → -1。主线程
+int s2a_shell_autoplay(const char *game_id, char *why, int why_n);
 
 // 本款装机阶段（11-07 Duo「游戏没能启动」：库里对资源包不在机上的款仍给 Play；v0.2.3 装机蒙版：传着的款要显示进度）：
 //   s2a_shell_game_install_state：1 就绪 / 2 传完了只等解开 / 3 传输中（推送没完：有 资源包/.transfer 按它画进度，没有按文件改动判传断了）/ 5 外部来源离线（本体是指向游戏来源文件夹的软链接、打不开）/ 0 没有本体（资源包不在或是空的，或清单写着本体 game.img 而它不在——两件套导入 .s2arm 先到时就是这样，D-84EQ）：库里显示「需要游戏数据」，玩家删过的不显示。

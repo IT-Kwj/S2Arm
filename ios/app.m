@@ -53,6 +53,8 @@ void s2a_shell_refresh(void) __attribute__((weak_import));
 void *s2a_shell_cloud_sync_vc(const char *game_id, void (*done)(void *ctx), void *ctx) __attribute__((weak_import));
 // 弱链接[ios]：s2a_shell_cloud_upload_background
 void s2a_shell_cloud_upload_background(const char *game_id) __attribute__((weak_import));
+// 弱链接[ios]：s2a_shell_autoplay
+int s2a_shell_autoplay(const char *game_id, char *why, int why_n) __attribute__((weak_import));
 void s2a_boot_rebase(const char *why);   // boot.c：起局计时起点改为此刻（多款容器点 Play；不进 native.h——它在抽取阶段键里，改它冷全库）
 const char *s2a_host_pre_ui_checks(void);   // host_main.c：起 UIKit 前读游戏相关值的检查（多款容器在选游戏之后调）
 #include <stdatomic.h>
@@ -1917,12 +1919,26 @@ static void widget_open(NSURL *url, void *ctx) {
           dispatch_async(dispatch_get_main_queue(), ^{ library_play(g, (__bridge void *)sd); free(g); });
           return;
       } }
-    // 测试开关（真机自动化点不到库界面的「开始」，同 diag.m S2A_OPEN_SETTINGS）：S2A_LIBRARY_AUTOPLAY=<程序号> 库界面挂上 2 秒后替玩家点这款的开始，
-    //   走的就是玩家点开始那条路（library_play：崩溃恢复 → 起局前检查 → 起宿主），用来在多款容器里验证起局前的处理
+    // 测试开关（真机自动化点不到库界面的「开始」，同 diag.m S2A_OPEN_SETTINGS）：S2A_LIBRARY_AUTOPLAY=<程序号> 库界面挂上后替玩家点这款的开始，
+    //   走的就是玩家点开始那条路（library_play：崩溃恢复 → 起局前检查 → 起宿主），用来在多款容器里验证起局前的处理。
+    //   12-15 测试链首次部署的款：原先挂上 2 秒就直接 library_play，绕过库界面「这款可玩才放行」那道门；启动维护 / 导入还没做完、程序包清单不在，
+    //   起局被拒「不在本包游戏清单」，重跑才过。现在经 s2a_shell_autoplay 走同一道门：每秒问一次，可玩才点，状态变了记一行；30 分钟还不可玩记【红】、不点
     { const char *e = getenv("S2A_LIBRARY_AUTOPLAY");
       if (e && *e && !s2a_process_prewarmed()) { char *gid = strdup(e); S2ASceneDelegate *sd = self;
-          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-              LOG("游戏库：测试开关 S2A_LIBRARY_AUTOPLAY=%s，替玩家点开始", gid); library_play(gid, (__bridge void *)sd); free(gid); }); } }
+          if (!s2a_shell_autoplay) {   // 壳没带库界面的 C 入口：照旧 2 秒后直接起
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                  LOG("游戏库：测试开关 S2A_LIBRARY_AUTOPLAY=%s，替玩家点开始（壳没有 s2a_shell_autoplay，不等库里可玩）", gid); library_play(gid, (__bridge void *)sd); free(gid); });
+          } else {
+              double t0 = CFAbsoluteTimeGetCurrent(); __block NSString *last = @""; __block void (^ask)(void);
+              ask = [^{
+                  char why[160] = ""; int r = s2a_shell_autoplay(gid, why, (int)sizeof why); double w = CFAbsoluteTimeGetCurrent() - t0;
+                  if (r == 1) { LOG("游戏库：测试开关 S2A_LIBRARY_AUTOPLAY=%s，库里可玩，替玩家点开始（等了 %.1f 秒）", gid, w); free(gid); ask = nil; return; }
+                  if (r == 0 && ![last isEqualToString:@(why)]) { last = @(why); LOG("游戏库：测试开关 S2A_LIBRARY_AUTOPLAY=%s，库里这款还不可玩（%s），等它可玩再点", gid, why); }
+                  if (w > 1800) { LOG("【红】游戏库：测试开关 S2A_LIBRARY_AUTOPLAY=%s，等了 %.0f 秒库里这款仍不可玩（%s），不点", gid, w, r < 0 ? "库界面没建" : why); free(gid); ask = nil; return; }
+                  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ask);
+              } copy];
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ask);
+          } } }
     // 测试开关 S2A_LIBRARY_RESTORE=<程序号>（冒烟 ⑨ / 快照恢复矩阵）：库界面挂上 2 秒后替玩家长按这款点「回到上次存下的这一刻」——
     //   同一个 s2a_shell_restore_snapshot：给不给（s2a_snap_restore_offered）→ 设绝对路径 S2A_SNAP_RESTORE → library_play 起宿主。构造期不知道要恢复，同玩家。
     //   存快照之后游戏又存过档时玩家会看到确认框，自动化点不了：按「退回」那一支走（当前存档先整棵备份，同玩家点确认）。给不了 / 没快照只打一行，不起局

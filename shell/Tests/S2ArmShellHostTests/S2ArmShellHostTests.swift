@@ -758,3 +758,23 @@ nonisolated(unsafe) private var lastPlayed = ""
     #expect(store.interfaceLanguage == "system", "存了不认的值按跟随系统显示")
     if case .choice(let o) = ShellSettingsRows.languageRow(store).kind { #expect(o.map(\.id) == ["system", "zh-Hans", "zh-Hant", "en", "ja", "es", "fr"] && o[1].label == "简体中文") } else { Issue.record("不是选项行") }
 }
+
+// 测试开关 S2A_LIBRARY_AUTOPLAY（12-15 测试链首次部署的款「不在本包游戏清单」被拒）：替玩家点开始走同一道门——
+//   不可玩时不起局、也不弹「需要游戏数据」说明（每秒问一次不能每次弹框），返回此刻状态；可玩了才起局；不在列表的款先重读清单（新导入的）
+@MainActor @Test func autoPlayWaitsUntilPlayable() {
+    let one = Data(#"{"schema":1,"games":[{"title_id":"0100000000010000","name":"A"}]}"#.utf8)
+    let two = Data(#"{"schema":1,"games":[{"title_id":"0100000000010000","name":"A"},{"title_id":"0100000000020000","name":"B"}]}"#.utf8)
+    var ready: Set<String> = [], listing = one
+    var played: [String] = [], picked: [String] = []
+    let model = S2ArmShellHostModel(catalogue: Catalogue.parse(one, baseDirectory: URL(fileURLWithPath: "/")), play: { played.append($0) },
+                                    installState: { ready.contains($0) ? 1 : 0 }, pickGameData: { picked.append($0) },
+                                    reloadCatalogue: { Catalogue.parse(listing, baseDirectory: URL(fileURLWithPath: "/")) })
+    #expect(model.autoPlay("0100000000020000") == "not in library")
+    #expect(model.autoPlay("0100000000010000") != nil)              // 资源没到位：needsGameData，不起局
+    #expect(played.isEmpty && picked.isEmpty)
+    ready.insert("0100000000010000")
+    #expect(model.autoPlay("0100000000010000") == nil && played == ["0100000000010000"])
+    listing = two; ready.insert("0100000000020000")                // 新导入的款：清单里有了、资源也到了
+    #expect(model.autoPlay("0100000000020000") == nil && played == ["0100000000010000", "0100000000020000"])
+    #expect(picked.isEmpty)
+}
