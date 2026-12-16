@@ -209,19 +209,26 @@ static uint8_t mask_slots(uint32_t color_write_mask) {
 // 通道规划（超集通道的挂法）：从本笔记录往后看到这个通道必然结束的地方，把途中每一笔按当时写掩码要写的槽并起来，开通道时只挂这些
 //   （不再一律挂全部槽：多挂一槽就多一次整张载入 + 保存）。只看状态里的写掩码（OP_BIND_STATE 第 2 类），不看后面各笔程序的输出掩码——
 //   宁多不少。规划只决定开通道时挂哪些；之后每一笔照旧自己判（要写没挂的槽 / 采样多挂的那张图 → 收通道重开），正确性不靠前瞻。
-//   停在一定收通道的命令（换目标、清除、拷贝、派发、屏障、等同步、子列表、结束）或看满 PLAN_SCAN 条；跟 OP_JUMP。
-enum { PLAN_SCAN = 4096 };
+//   停在一定收通道的命令（换到别的目标、清除、拷贝、派发、屏障、等同步、最外层结束）或看满 PLAN_SCAN 条；跟 OP_JUMP，
+//   跟进 OP_CALL 的子列表（同回放：解析目标、深度上限、环路保护，子列表结束回到调用处接着看），
+//   换回同一组目标（rt_same，nvk_rt_cont 开着时回放续接、不收通道）接着看。
+//   量过（12-15，一款大型 3D 游戏 720p）：「写掩码变了」收通道的 100% 是「要写的槽开通道时没挂」，前瞻原先停在子列表与同目标重设上。
+enum { PLAN_SCAN = 4096, PLAN_DEPTH = 16 };
+// 弱链接[replay]：nvn_cmd_call_resolve
+int nvn_cmd_call_resolve(uint64_t h, uint64_t *to) __attribute__((weak));   // hle_nvn.c：同回放的 OP_CALL 目标解析
 // 本笔（rec 那一条）按它确切的写掩码算（w0：状态写掩码与程序输出掩码相与之后的槽），从下一条起往后只看状态写掩码
 #ifdef S2A_TEST_SEL_MEMO
 static unsigned g_plan_calls, g_plan_steps;
 unsigned rp_test_plan_calls(void) { return g_plan_calls; }
 unsigned rp_test_plan_steps(void) { return g_plan_steps; }
 #endif
+static int rt_same(const p_set_rt *a, const p_set_rt *b);
 static uint8_t plan_writes(const void *rec, uint32_t chmask, uint8_t w0, uint8_t all) {
 #ifdef S2A_TEST_SEL_MEMO
     g_plan_calls++;
 #endif
     uint8_t w = w0; const uint8_t *p = rec;
+    const uint8_t *ret[PLAN_DEPTH]; uint64_t tgt[PLAN_DEPTH]; int depth = 0;
     const int fast = misc_fast_on();
     if (fast && (w & all) == all) return w;
     { op_hdr h0; memcpy(&h0, p, sizeof h0); if (h0.size < 8 || (h0.size & 7)) return w; p += h0.size; }
@@ -231,12 +238,27 @@ static uint8_t plan_writes(const void *rec, uint32_t chmask, uint8_t w0, uint8_t
 #endif
         op_hdr h; memcpy(&h, p, sizeof h);
         if (h.size < 8 || (h.size & 7)) break;
+        if (h.op == OP_END && depth) { p = ret[--depth]; continue; }   // 子列表结束：回到调用处
         switch (h.op) {
             case OP_JUMP: { const uint8_t *to; memcpy(&to, p + 8, 8); if (!to) return w; p = to; continue; }
+            case OP_CALL: {
+                uint64_t t; memcpy(&t, p + 8, 8);
+                if (!nvn_cmd_call_resolve || depth >= PLAN_DEPTH) return w;
+                uint64_t to; int ck = nvn_cmd_call_resolve(t, &to);
+                if (ck == 2) { t = to; ck = 0; }
+                if (ck < 0 || !t) break;   // 回放跳过这次调用：越过
+                for (int i = 0; i < depth; i++) if (tgt[i] == t) return w;   // 环路：回放也跳过，保守停
+                ret[depth] = p + h.size; tgt[depth] = t; depth++;
+                p = (const uint8_t *)(uintptr_t)t;
+                continue; }
+            case OP_SET_RT: {
+                p_set_rt t; const p_set_rt *r = set_rt_rec(p + 8, h.size, &t);
+                if (!r || !P.has_rt || !rt_same(&P.rt, r) || !(misc_fast_on() ? g_fl_rt_cont : nvn_plat_flag("nvk_rt_cont", 1))) return w;
+                break; }   // 同一组目标：回放续接，接着看
             case OP_DRAW: case OP_DRAW_IDX: case OP_MULTI_DRAW: w |= mask_slots(chmask); if (fast && (w & all) == all) return w; break;
             case OP_BIND_STATE: { p_bind_state b; if (h.size - 8 >= sizeof b) { memcpy(&b, p + 8, sizeof b); if (b.kind == 2) { chmask_st cm; memcpy(&cm, b.bytes, sizeof cm); chmask = cm.mask; } } break; }
-            case OP_SET_RT: case OP_CLEAR_COLOR: case OP_CLEAR_DS: case OP_CLEAR_TEX: case OP_COPY_T2B: case OP_COPY_B2T: case OP_COPY_T2T:
-            case OP_DISPATCH: case OP_BARRIER: case OP_WAIT_SYNC: case OP_CALL: case OP_END: case OP_DRAW_TEX: return w;
+            case OP_CLEAR_COLOR: case OP_CLEAR_DS: case OP_CLEAR_TEX: case OP_COPY_T2B: case OP_COPY_B2T: case OP_COPY_T2T:
+            case OP_DISPATCH: case OP_BARRIER: case OP_WAIT_SYNC: case OP_END: case OP_DRAW_TEX: return w;
             default: break;   // 其余（绑定、状态、计数器、常量更新等）不结束通道，越过
         }
         p += h.size;
