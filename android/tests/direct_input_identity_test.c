@@ -124,6 +124,7 @@ int main(void) {
     MUTATE(m.texture_array_length = 1, "texture pool capacity is covered");
     MUTATE(m.sampler_array_length = 1, "sampler pool capacity is covered");
     MUTATE(m.transform_feedback_enabled = 1, "transform feedback is covered");
+    MUTATE(m.ubo_bytes[1][3] = 1024, "user UBO bound byte length is covered");
     MUTATE(mg.rt_count = 3, "color target count is covered");
     MUTATE(mg.topology = "Lines", "topology is covered");
     MUTATE(mg.topology = NULL, "absent topology differs from a name");
@@ -136,6 +137,24 @@ int main(void) {
         CHECK(s2a_input_identity_decode(ab, an, &ad, awhy, sizeof awhy) == 0 && ad.gfx.advanced_blend == 0x417, "advanced blend section decodes back");
         ab[n] = 'B';
         CHECK(s2a_input_identity_decode(ab, an, &ad, awhy, sizeof awhy) != 0, "unknown trailing graphics section is rejected");
+    }
+    {   // 用户常量缓冲长度段往返：只有存在非零值时在末尾追加 'U' + 6×16 个 u32；解码读回同值、重编码逐字节一致
+        struct s2a_input_identity m = in; m.ubo_bytes[1][3] = 1024; m.ubo_bytes[5][15] = 64;
+        uint8_t ub[8192]; size_t un = 0; struct s2a_input_identity_decoded ud; char uwhy[128] = "";
+        CHECK(s2a_input_identity_encode(&m, ub, sizeof ub, &un) == 0 && un == n + 1 + 6 * 16 * 4 && ub[n] == 'U',
+              "user UBO byte lengths append a fixed tagged trailing section");
+        CHECK(s2a_input_identity_decode(ub, un, &ud, uwhy, sizeof uwhy) == 0 &&
+              ud.id.ubo_bytes[1][3] == 1024 && ud.id.ubo_bytes[5][15] == 64 && ud.id.ubo_bytes[0][0] == 0,
+              "user UBO byte length section decodes back");
+        uint8_t re[8192]; size_t rn = 0;
+        CHECK(s2a_input_identity_encode(&ud.id, re, sizeof re, &rn) == 0 && rn == un && !memcmp(re, ub, un),
+              "decoded user UBO identity re-encodes byte for byte");
+        uint8_t trunc[8192]; memcpy(trunc, ub, un - 4);
+        CHECK(s2a_input_identity_decode(trunc, un - 4, &ud, uwhy, sizeof uwhy) != 0,
+              "truncated user UBO length section is rejected");
+        uint8_t badtag[8192]; memcpy(badtag, ub, un); badtag[n] = 'V';
+        CHECK(s2a_input_identity_decode(badtag, un, &ud, uwhy, sizeof uwhy) != 0,
+              "unknown user UBO length section tag is rejected");
     }
     MUTATE(mg.tess_mode = 0, "tess mode value is covered");
     MUTATE(mg.fragment_output_types[2] = "Uint", "fragment output format is covered");

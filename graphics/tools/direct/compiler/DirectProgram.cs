@@ -174,15 +174,21 @@ namespace S2A.DirectCompiler
         public readonly DirectComputeFacts Compute;
         public readonly DirectTextureFact[] Textures;
         public readonly Dictionary<int, int> TextureBufferLengths;
+        // 用户常量缓冲里的贴图句柄表长度：阶段名 → cbuf 槽号 → 8 字节项数（QueryTextureArrayLengthFromBuffer）。
+        // VS / FS 的同一 cbuf 槽可绑不同大小的范围，不能共用一个按槽号的字典。
+        public readonly Dictionary<string, Dictionary<int, int>> StageTextureBufferLengths;
         public readonly int SamplerArrayLength, TextureArrayLength;
         public readonly bool TransformFeedbackEnabled;
 
         private DirectProgram(string kind, DirectStage[] stages, DirectGraphicsFacts graphics, DirectComputeFacts compute,
-            DirectTextureFact[] textures, Dictionary<int, int> textureBufferLengths, int samplerArrayLength,
+            DirectTextureFact[] textures, Dictionary<int, int> textureBufferLengths,
+            Dictionary<string, Dictionary<int, int>> stageTextureBufferLengths, int samplerArrayLength,
             int textureArrayLength, bool transformFeedbackEnabled)
         {
             Kind = kind; Stages = stages; Graphics = graphics; Compute = compute; Textures = textures;
-            TextureBufferLengths = textureBufferLengths; SamplerArrayLength = samplerArrayLength;
+            TextureBufferLengths = textureBufferLengths;
+            StageTextureBufferLengths = stageTextureBufferLengths;
+            SamplerArrayLength = samplerArrayLength;
             TextureArrayLength = textureArrayLength; TransformFeedbackEnabled = transformFeedbackEnabled;
         }
 
@@ -191,7 +197,8 @@ namespace S2A.DirectCompiler
         public static DirectProgram Parse(JsonElement e, string where, DirectProfile profile, int requestVersion = 1)
         {
             JsonStrict.OnlyKeys(e, where, "kind", "stages", "graphicsState", "computeState", "textures",
-                "samplerArrayLength", "textureArrayLength", "textureBufferLengths", "transformFeedbackEnabled");
+                "samplerArrayLength", "textureArrayLength", "textureBufferLengths", "stageTextureBufferLengths",
+                "transformFeedbackEnabled");
             string kind = JsonStrict.String(e, "kind", where, 15);
             if (kind != "graphics" && kind != "compute")
                 throw new DirectCompileException("UNSUPPORTED_PROGRAM", where + ".kind must be graphics or compute");
@@ -304,10 +311,33 @@ namespace S2A.DirectCompiler
                     bufferLengths[slot] = length;
                 }
             }
+            var stageBufferLengths = new Dictionary<string, Dictionary<int, int>>();
+            if (e.TryGetProperty("stageTextureBufferLengths", out JsonElement stageLengths))
+            {
+                if (stageLengths.ValueKind != JsonValueKind.Object)
+                    throw new DirectCompileException("INVALID_JSON", where + ".stageTextureBufferLengths is not an object");
+                foreach (JsonProperty stageProp in stageLengths.EnumerateObject())
+                {
+                    if (stageProp.Name is not ("vs" or "fs" or "gs" or "tcs" or "tes" or "cs"))
+                        throw new DirectCompileException("INVALID_JSON", where + ".stageTextureBufferLengths stage is unknown");
+                    if (stageProp.Value.ValueKind != JsonValueKind.Object)
+                        throw new DirectCompileException("INVALID_JSON", where + ".stageTextureBufferLengths." + stageProp.Name + " is not an object");
+                    var map = new Dictionary<int, int>();
+                    foreach (JsonProperty lengthProp in stageProp.Value.EnumerateObject())
+                    {
+                        if (!int.TryParse(lengthProp.Name, out int slot) || slot < 0 || slot > 1 << 20 ||
+                            lengthProp.Value.ValueKind != JsonValueKind.Number || !lengthProp.Value.TryGetInt32(out int length) ||
+                            length < 1 || length > 1 << 20 || map.ContainsKey(slot))
+                            throw new DirectCompileException("INVALID_JSON", where + ".stageTextureBufferLengths." + stageProp.Name + " entry is invalid");
+                        map[slot] = length;
+                    }
+                    stageBufferLengths[stageProp.Name] = map;
+                }
+            }
             int samplerLength = JsonStrict.Int(e, "samplerArrayLength", where, 1, 1048576);
             int textureLength = JsonStrict.Int(e, "textureArrayLength", where, 1, 1048576);
             return new DirectProgram(kind, stages.ToArray(), graphics, compute, textures.ToArray(),
-                bufferLengths, samplerLength, textureLength, tf);
+                bufferLengths, stageBufferLengths, samplerLength, textureLength, tf);
         }
 
         private static SamplerType ParseSamplerType(string text, string where)

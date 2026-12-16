@@ -165,6 +165,16 @@ int s2a_input_identity_encode(const struct s2a_input_identity *in, uint8_t *buf,
         wu8(&w, 'A');
         wu32(&w, (uint32_t)g->advanced_blend);
     }
+    {
+        int any_ubo_bytes = 0;
+        for (int st = 0; st < 6 && !any_ubo_bytes; st++)
+            for (int i = 0; i < 16; i++) if (in->ubo_bytes[st][i]) { any_ubo_bytes = 1; break; }
+        if (any_ubo_bytes) {
+            wu8(&w, 'U');
+            for (int st = 0; st < 6; st++)
+                for (int i = 0; i < 16; i++) wu32(&w, in->ubo_bytes[st][i]);
+        }
+    }
     if (w.overflow) return -1;
     *len = w.n;
     return 0;
@@ -368,10 +378,16 @@ int s2a_input_identity_decode(const uint8_t *buf, size_t len, struct s2a_input_i
         out->id.compute_has_unaligned_ssbo = has;
         out->id.compute_unaligned_ssbo = value;
     }
-    if (out->id.stage_mask != 0x20 && r.off < r.len) {   // 图形身份末尾可选的高级混合段（见编码端）；0 不会被编出来，读到就是不规范
+    if (out->id.stage_mask != 0x20 && r.off < r.len && r.p[r.off] == 'A') {   // 图形身份末尾可选的高级混合段（见编码端）；0 不会被编出来，读到就是不规范
         uint8_t tag = 0; uint32_t adv = 0;
         if (rd_u8(&r, &tag) || tag != 'A' || rd_u32(&r, &adv) || !adv || adv > 0x7ff) { set_why(why, why_size, "unknown trailing graphics section"); return -1; }
         out->gfx.advanced_blend = (int)adv;
+    }
+    if (r.off < r.len) {   // 可选：用户常量缓冲绑定字节数段（见编码端）；缺省全 0，存在时固定 6×16 个 u32
+        uint8_t tag = 0;
+        if (rd_u8(&r, &tag) || tag != 'U' || r.len - r.off != 6u * 16u * 4u) { set_why(why, why_size, "unknown trailing identity section"); return -1; }
+        for (int st = 0; st < 6; st++)
+            for (int i = 0; i < 16; i++) if (rd_u32(&r, &out->id.ubo_bytes[st][i])) goto bad;
     }
     if (r.off != r.len) { set_why(why, why_size, "trailing bytes after the canonical input"); return -1; }
     {

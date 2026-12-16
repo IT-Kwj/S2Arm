@@ -96,8 +96,13 @@ int main(void) {
           "compute direct separate texture keeps 'no second source'");
     CHECK(!map_cs("\"slot\":90,\"uboSlot\":1,\"uboOffset\":1024,\"constSampler\":7", &e, why, sizeof why) && strstr(why, "constant sampler"),
           "compute: c2 slot and UBO word together stay rejected by name");
-    CHECK(!map_cs("\"uboSlot\":1,\"uboOffset\":1024", &e, why, sizeof why),
-          "compute UBO-word texture without a constant sampler stays rejected");
+    {   // 组合句柄在游戏 UBO 里（BindlessToArray 的 UBO 贴图数组 / 计算侧句柄）：TEXU + SAMPU 读同一个字，低 20 位贴图、高 12 位采样器
+        struct rp_prog pg; memset(&pg, 0, sizeof pg);
+        int ok = map_cs_pg("\"uboSlot\":1,\"uboOffset\":1024", &e, &pg, why, sizeof why);
+        CHECK(ok && e.cls == NVN_GPU_RES_TEX_SAMP && e.src_kind == NVN_RB_TEXU && e.src_reg == 1 && (int)e.src_off == 1024 && e.count == 1 &&
+              e.src_reg2 == 0 && pg.nusrc == 1 && pg.usrc[0].samp_kind == NVN_RB_SAMPU,
+              "compute combined UBO handle maps to TEXU + SAMPU usrc without a constant sampler");
+    }
     // 片 10：计算阶段的游戏 UBO 形态：布局项仍是 TEXU（src_reg / src_off = 贴图字所在的 UBO 号 / 字节偏移），src_reg2 是 usrc 表下标，采样器来源在表项里
     //   （SAMPI + 池下标 + samp_pool = 1）。下标 0 / 4095 是真下标。与图形侧（片 3）同一个 layout_ent / usrc_put，逐字段一致
     {

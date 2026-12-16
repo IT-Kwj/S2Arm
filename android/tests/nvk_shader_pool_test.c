@@ -306,7 +306,7 @@ static int32_t fake_compile(uint64_t session, uint64_t gen, s2a_direct_bytes req
         // 4：整池数组（v2 结果：贴图池 8448 项 + 采样器池 1280 项，#1594 片 8）；5：同样 8448 项但不带 pool 的普通数组（计算侧仍不接，ARRAY_UNSUPPORTED）；
         // 6：带 pool 但池长只有 1（形状不对，整份拒，走 compute_program_parse_failed 而不是 ARRAY_UNSUPPORTED）
         // 7：贴图字在游戏常量缓冲里的常量采样器（uboSlot 2 / uboOffset 160 / 池下标 260，#1594 片 10）；
-        // 8：同一个计算程序三项（两个 UBO 形态 + 一个 c2 形态 slot 100 / 池下标 259）；9：UBO 形态但没有 constSampler（计算侧不接，整份拒）
+        // 8：同一个计算程序三项（两个 UBO 形态 + 一个 c2 形态 slot 100 / 池下标 259）；9：UBO 形态但没有 constSampler（组合句柄：TEXU + SAMPU 读同一字）
         const char *bindings = fake_cs_success == 4 ?
             "[{\"stage\":\"cs\",\"kind\":\"texture\",\"source\":\"texture\",\"set\":2,\"binding\":0,\"count\":8448,\"pool\":\"texture\"},"
             "{\"stage\":\"cs\",\"kind\":\"texture\",\"source\":\"texture\",\"set\":2,\"binding\":1,\"count\":1280,\"pool\":\"sampler\"}]" :
@@ -755,8 +755,8 @@ static void compute_fast_path_test(void) {
         if (!a) continue;
         int calls = compiler_calls; uint64_t hits = nvk_shader_cs_fast_hits();
         CHECK(hits == 0, "CS first dispatch is not a fast-path hit (reg_changes=%d)", rc_mode);
-        // 地址 / 长度 / 句柄变了，编译请求读的输入没变：请求与身份逐字节不变，必须直接复用。
-        rp_S.ubo[5][0].addr = 0x2000; rp_S.ubo[5][0].size = 128;      // 「有没有」不变
+        // 地址 / 句柄变了，编译请求读的输入没变：请求与身份逐字节不变，必须直接复用。
+        rp_S.ubo[5][0].addr = 0x2000;                                 // 只换地址（绑定字节数进请求，保持不变）
         rp_S.ssbo[5][0].addr = 0x30000; rp_S.ssbo[5][0].size = 1024;  // 仍按 16 对齐
         rp_S.ssbo[5][1].addr = 0x50000; rp_S.ssbo[5][1].size = 64;    // 多绑一个对齐的存储缓冲：不进请求
         rp_S.tex[5][0] = 79;                                          // 另一个句柄，格式 / 目标 / 深度同 78
@@ -777,6 +777,7 @@ static void compute_fast_path_test(void) {
         // 编译请求读的输入，每一项变了都必须重新走请求（编译器被调用、拿到新程序、不算命中）。
         CS_MISS("changed CS source key recompiles", memcpy(rp_S.skey[5], dig2, 8), memcpy(rp_S.skey[5], rp_S.skey[0], 8));
         CS_MISS("changed CS constant-buffer use recompiles", (rp_S.ubo[5][1].addr = 0x6000, rp_S.ubo[5][1].size = 32), (rp_S.ubo[5][1].addr = 0, rp_S.ubo[5][1].size = 0));
+        CS_MISS("changed CS constant-buffer length recompiles", (rp_S.ubo[5][0].size = 128), (rp_S.ubo[5][0].size = 64));
         CS_MISS("unaligned CS storage address recompiles", (rp_S.ssbo[5][2].addr = 0x70001, rp_S.ssbo[5][2].size = 16), (rp_S.ssbo[5][2].addr = 0, rp_S.ssbo[5][2].size = 0));
         CS_MISS("CS pool size update recompiles", bind_pools(101), bind_pools(100));
         CS_MISS("changed CS texture fact recompiles", rp_S.tex[5][3] = 77, rp_S.tex[5][3] = 0);
@@ -896,8 +897,8 @@ static void compute_fact_reuse_test(void) {
     (void)nvk_shader_test_fact_probe_hard(0); rp_shader_reset(); compiler_calls = 2; fake_cs_deps = CS_DEPS;
     CHECK(rp_shader_resolve_compute(&a) == 0 && a && compiler_calls == 3, "cs fact reuse: baseline for the mask case");
     compiler_calls = 2;
-    rp_S.ubo[5][1].addr = 0x3000; rp_S.ubo[5][1].size = 64;   // 常量缓冲使用掩码在基键里：不复用
-    CHECK(rp_shader_resolve_compute(&b) == 0 && b && b != a && compiler_calls == 3, "cs fact reuse: another constant-buffer mask recompiles (calls=%d)", compiler_calls);
+    rp_S.ubo[5][1].addr = 0x3000; rp_S.ubo[5][1].size = 64;   // 编译器没查 QueryConstantBufferUse：掩码变也复用
+    CHECK(rp_shader_resolve_compute(&b) == 0 && b == a && compiler_calls == 2, "cs fact reuse: unqueried constant-buffer mask reuses (calls=%d)", compiler_calls);
     // 依赖清单里有不认识的来源：整份不进复用，照旧按完整身份重编
     rp_shader_reset(); compiler_calls = 0; fake_cs_deps = CS_DEPS ",{\"source\":\"request:unknown\",\"method\":\"QueryX\",\"value\":\"1\"}";
     CHECK(rp_shader_resolve_compute(&a) == 0 && a && compiler_calls == 1, "cs fact reuse: unknown dependency source compiles");
@@ -937,11 +938,16 @@ static void compute_ubo_handle_fact_test(void) {
     CHECK(cs_ubo_fact_in_request("2d", 0), "recompile carries texture 77's unnormalized fact");
     ubo_mem[40] = 79;   // 79 与 78 事实相同：回到第一份程序，不重编（按事实认，不按句柄认）
     CHECK(rp_shader_resolve_compute(&b) == 0 && b == a && compiler_calls == calls + 1, "same facts as 78 reuse the first program (calls=%d)", compiler_calls - calls);
-    // 反例：句柄字读不到（槽长度盖不住第 40 字）→ 不给事实：请求与第一次缺事实那份逐字节相同，命中那份失败项，不编、不猜、不循环
+    // 反例：句柄字读不到（槽长度盖不住第 40 字）→ 不给事实：长度进了身份，换长度后按新身份编一次（仍缺事实被拒），再取同一长度命中失败项，不循环
     rp_S.ubo[5][3].size = 40 * 4;
     const int before = compiler_calls; captured[0] = 0; nvn_unimpl_reset();
-    CHECK(rp_shader_resolve_compute(&b) == -1 && compiler_calls == before && !captured[0], "unreadable cs handle word reuses the fact-less failure (calls=%d)", compiler_calls - before);
+    CHECK(rp_shader_resolve_compute(&b) == -1 && compiler_calls == before + 1 && captured[0] &&
+          strstr(captured, "\"stageTextureBufferLengths\":{\"cs\":{\"6\":20}}") != NULL,
+          "unreadable cs handle word compiles fact-less once under its new length identity (calls=%d captured=%d)", compiler_calls - before, captured[0] != 0);
     CHECK(nvn_unimpl_count("shader", "ubo_handle_unreadable") >= 1, "unreadable cs handle word is reported by name, not skipped silently");
+    const int after_fail = compiler_calls; captured[0] = 0;
+    CHECK(rp_shader_resolve_compute(&b) == -1 && compiler_calls == after_fail && !captured[0],
+          "same unreadable cs handle word reuses the fact-less failure (calls=%d)", compiler_calls - after_fail);
     // 换局清表：同样的输入要重新学（两次编译）
     rp_shader_reset(); rp_S.ubo[5][3].size = sizeof ubo_mem; ubo_mem[40] = 78; compiler_calls = 0;
     CHECK(rp_shader_resolve_compute(&b) == 0 && b && compiler_calls == 2, "session reset forgets learned cs coordinates (calls=%d)", compiler_calls);
@@ -1071,8 +1077,8 @@ static int emit_real_request(const char *profile_path, const char *closure, cons
         CHECK(!rp_shader_resolve(&q, &prog) && prog == first && compiler_calls == 1,
               "real compiler dependency trace permits unused texture reuse");
         rp_S.ubo[0][15].size = 16;
-        CHECK(!rp_shader_resolve(&q, &prog) && prog != first && compiler_calls == 2,
-              "real compiler active-stage UBO mask remains strict without dependency queries");
+        CHECK(!rp_shader_resolve(&q, &prog) && prog == first && compiler_calls == 1,
+              "real compiler dependency trace permits unqueried active-stage UBO mask reuse");
         fprintf(stderr, "real compiler dependency reuse: checks=%d failures=%d\n", checks, failures);
         return failures != 0;
     }
@@ -1267,13 +1273,16 @@ static void graphics_fact_reuse_test(void) {
     rp_S.tex[1][1] = 77;
     CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 3, "queried c2 fallback texture changes recompile");
     rp_S.ubo[0][15].size = 16;
-    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 4, "active UBO change still recompiles under fact reuse");
+    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 4, "queried-stage UBO mask change recompiles under fact reuse");
+    const struct rp_prog *stable = p;
+    rp_S.ubo[0][15].size = 32;
+    CHECK(!rp_shader_resolve(&q, &p) && p == stable && compiler_calls == 4, "queried-stage UBO bound size change reuses (calls=%d)", compiler_calls);
     rp_S.ubo[1][15].size = 16;
-    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 5, "unqueried active-stage UBO mask remains strict");
+    CHECK(!rp_shader_resolve(&q, &p) && p == stable && compiler_calls == 4, "unqueried-stage UBO mask change reuses (calls=%d)", compiler_calls);
     q.rt_count = 1; q.rt_format[0] = NVN_FORMAT_RGBA8;
-    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 5, "attachment count alone does not split shader identity");
+    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 4, "attachment count alone does not split shader identity");
     q.rt_format[0] = NVN_FORMAT_R32UI;
-    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 6, "changed compiler output numeric type recompiles");
+    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 5, "changed compiler output numeric type recompiles");
     // A BUFFER fact excludes the entire request from the dependency shortcut,
     // even if the mock result itself does not reflect a buffer binding.
     rp_shader_reset(); rp_state_reset();
@@ -1564,8 +1573,12 @@ static void graphics_fact_probe_test(void) {
     fact_wide_begin(1, 6, 972);
     bind_separate(1, 0, 1, 77);
     CHECK(!rp_shader_resolve(&q, &p) && p && compiler_calls == 1, "fact probe: program with a texture-buffer-lengths read compiles (calls=%d)", compiler_calls);
+    rp_S.ubo[1][15].size = 16;
+    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 2, "fact probe: an active UBO mask change compiles (calls=%d)", compiler_calls);
+    rp_S.ubo[1][15].size = 32;
+    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 3, "fact probe: a queried UBO length change recompiles (calls=%d)", compiler_calls);
     bind_separate(1, 1, 1, 77);   // 没探查过的分离表字 92
-    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 2, "fact probe: a non-probe fact source keeps the exact identity path (calls=%d)", compiler_calls);
+    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 4, "fact probe: a non-probe fact source keeps the exact identity path (calls=%d)", compiler_calls);
     fact_wide_end();
 }
 
@@ -2274,11 +2287,16 @@ static void graphics_ubo_handle_fact_test(void) {
     CHECK(ubo_fact_in_request("2d", 0), "recompile carries texture 77's unnormalized fact");
     ubo_mem[92] = 79;   // 79 与 78 事实相同：回到第一份程序，不重编
     CHECK(!rp_shader_resolve(&q, &p) && p == first && compiler_calls == 3, "same facts as 78 reuse the first program (calls=%d)", compiler_calls);
-    // 反例：句柄字读不到（槽长度不够盖住第 92 字）→ 不给事实：请求与第一次缺事实那份逐字节相同，命中那份失败项，不编、不猜、不循环
+    // 反例：句柄字读不到（槽长度不够盖住第 92 字）→ 不给事实：长度进了身份，换长度后按新身份编一次（仍缺事实被拒），再取同一长度命中失败项，不循环
     rp_S.ubo[1][0].size = 92 * 4;
     int before = compiler_calls; captured[0] = 0;
-    CHECK(rp_shader_resolve(&q, &p) == -1 && compiler_calls == before && !captured[0], "unreadable handle word reuses the fact-less failure (calls=%d)", compiler_calls - before);
+    CHECK(rp_shader_resolve(&q, &p) == -1 && compiler_calls == before + 1 && captured[0] &&
+          strstr(captured, "\"stageTextureBufferLengths\":{\"fs\":{\"3\":46}}") != NULL,
+          "unreadable handle word compiles fact-less once under its new length identity (calls=%d captured=%d)", compiler_calls - before, captured[0] != 0);
     CHECK(nvn_unimpl_count("shader", "ubo_handle_unreadable") >= 1, "unreadable handle word is reported by name, not skipped silently");
+    int after_fail = compiler_calls; captured[0] = 0;
+    CHECK(rp_shader_resolve(&q, &p) == -1 && compiler_calls == after_fail && !captured[0],
+          "same unreadable handle word reuses the fact-less failure (calls=%d)", compiler_calls - after_fail);
     // 换局清表：同样的输入要重新学（两次编译）
     rp_shader_reset(); rp_S.ubo[1][0].size = sizeof ubo_mem; ubo_mem[92] = 78; compiler_calls = 0;
     CHECK(!rp_shader_resolve(&q, &p) && p && compiler_calls == 2, "session reset forgets learned coordinates (calls=%d)", compiler_calls);
@@ -2527,7 +2545,7 @@ static void compute_pool_test(void) {
         } else if (mode == 5) {
             CHECK(rc == -1 && !p && cs_loads == 0 && nvn_unimpl_count("shader", "texture_pool_array_unsupported") == 1,
                   "plain 8448-element compute array is still rejected as array_unsupported (rc=%d loads=%d)", rc, cs_loads);
-            CHECK(strstr(last_red, "stage cs descriptor array length=8448 exceeds 64") && strstr(last_red, needle),
+            CHECK(strstr(last_red, "stage cs descriptor array length=8448 exceeds 256") && strstr(last_red, needle),
                   "rejection line carries stage, length and the 8-byte program key (%s): %s", needle, last_red);
         } else {   // 6：形状不对的池数组走「解析失败」的具名行，原因 + 程序键同样齐全，不记成数组未接
             CHECK(rc == -1 && !p && cs_loads == 0 && nvn_unimpl_count("shader", "compute_program_parse_failed") == 1 &&
@@ -2579,8 +2597,18 @@ static void compute_ubo_const_sampler_test(void) {
                       "the c2 constant sampler entry of the same program stays a plain TEX entry (not in the usrc table)");
             }
         } else {
-            CHECK(rc == -1 && !p && cs_loads == 0 && nvn_unimpl_count("shader", "compute_program_parse_failed") == 1,
-                  "compute UBO texture without a constant sampler is a named parse failure (rc=%d loads=%d)", rc, cs_loads);
+            CHECK(rc == 0 && p && p->is_compute && p->nent[0] == 1 && cs_loads == 1 &&
+                  nvn_unimpl_count("shader", "compute_program_parse_failed") == 0,
+                  "compute UBO combined handle fixture loads with one layout entry (rc=%d loads=%d red=%s)", rc, cs_loads, last_red);
+            if (rc == 0 && p && p->nent[0] == 1) {
+                const nvn_gpu_layout_ent *t = &p->ent[0][0];
+                CHECK(t->src_kind == NVN_RB_TEXU && t->cls == NVN_GPU_RES_TEX_SAMP && t->count == 1 && t->src_reg == 2 && t->src_off == 160 &&
+                      t->src_reg2 == 0 && t->stages == (1u << NVN_GPU_SH_CS),
+                      "compute combined UBO handle maps to TEXU + usrc[0]");
+                CHECK(p->nusrc == 1 && p->usrc[0].tex.reg == 2 && p->usrc[0].tex.off == 160 && !p->usrc[0].tex.sid &&
+                      p->usrc[0].samp_kind == NVN_RB_SAMPU && p->usrc[0].samp.reg == 2 && p->usrc[0].samp.off == 160,
+                      "compute combined UBO usrc reads texture and sampler from the same word (SAMPU)");
+            }
         }
     }
     fake_cs_success = 0; separate_fixture = 0;
@@ -4242,12 +4270,12 @@ int main(int argc, char **argv) {
     CHECK(diag_lines == 0, "disabled diagnostic emits no line");
     CHECK(diag_queries == 1, "disabled debug property read only once, got %d", diag_queries);
     for (unsigned i = 0; i < 3; ++i) {
-        unsigned lengths[] = {64, 65, 524288};
+        unsigned lengths[] = {256, 257, 524288};
         rp_shader_reset(); nvn_unimpl_reset(); last_red[0] = 0; compiler_calls = 0;
         fake_array_count = lengths[i]; bind_pools((int)fake_array_count);
         int rc = rp_shader_resolve(&q, &p);
         CHECK(compiler_calls == 1, "array length %u reaches compiler", fake_array_count);
-        if (fake_array_count == 64) CHECK(rc == 0 && p, "array at limit still loads");
+        if (fake_array_count == 256) CHECK(rc == 0 && p, "array at limit still loads");
         else {
             char number[32]; snprintf(number, sizeof number, "%u", fake_array_count);
             CHECK(rc != 0 && !p, "array length %u refuses program", fake_array_count);
@@ -4255,7 +4283,7 @@ int main(int argc, char **argv) {
             CHECK(strstr(last_red, number) && strstr(last_red, "vs"), "array red reports exact length %u and vs: %s", fake_array_count, last_red);
         }
     }
-    rp_shader_reset(); diag_enabled = 1; last_stats[0] = 0; fake_array_count = 65; bind_pools(65);
+    rp_shader_reset(); diag_enabled = 1; last_stats[0] = 0; fake_array_count = 257; bind_pools(257);
     rp_shader_resolve(&q, &p); rp_shader_resolve(&q, &p);
     last_stats[0] = 0; s2a_direct_summary(0);
     CHECK(!strstr(last_stats, "phase=final"), "timeout summary is never labelled final");
@@ -4345,7 +4373,7 @@ int main(int argc, char **argv) {
         CHECK(rp_shader_resolve(&q, &p) != 0, "first missing fact rejected");
         fake_compile_error = errors[3]; bind_pools(102);
         CHECK(rp_shader_resolve(&q, &p) != 0, "second missing fact rejected");
-        fake_compile_error = NULL; fake_array_count = 65; bind_pools(65);
+        fake_compile_error = NULL; fake_array_count = 257; bind_pools(257);
         CHECK(rp_shader_resolve(&q, &p) != 0, "separate oversized layout rejected");
         bind_pools(101); CHECK(rp_shader_resolve(&q, &p) != 0, "reused failure remains rejected");
         last_stats[0] = reason_history[0] = 0; s2a_direct_summary(1);

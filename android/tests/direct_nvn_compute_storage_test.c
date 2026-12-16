@@ -551,7 +551,7 @@ static int parse_v2_case(const char *bindings, struct nvn_vk_compute_program *p,
 
 // 整池数组（#1594 片 8：编译器 ResolvePoolSlots 给 cs 的回退，pool:"texture" / "sampler"，count = 池长）：
 //   接受口径与图形阶段同一份合同（只认 v2 贴图绑定、count 2..65534、不带槽位来源），计算侧另要求 stage 是 cs、不带存储来源 / 每组字节数；
-//   不带 pool 的大数组仍按原样拒（count > 64 报 ARRAY_UNSUPPORTED 带 stage / 长度；2..64 报「arrays are unsupported」）
+//   不带 pool 的大数组仍按原样拒（count > 256 报 ARRAY_UNSUPPORTED 带 stage / 长度；2..256 报「arrays are unsupported」）
 static void case_pool(void) {
     group("[P] 整池数组 pool 绑定（stage cs）");
     static const char tex_pool[] = "{\"stage\":\"cs\",\"kind\":\"texture\",\"source\":\"texture\",\"set\":2,\"binding\":0,\"count\":8448,\"pool\":\"texture\"}";
@@ -588,9 +588,9 @@ static void case_pool(void) {
         nvn_vk_program_free_compute(&p);
     }
     // 不带 pool 的数组：行为与以前一致（这条是「放开 pool 没连带放开普通大数组」的对照）
-    snprintf(b, sizeof b, "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":8,\"count\":65}");
+    snprintf(b, sizeof b, "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":8,\"count\":257}");
     why[0] = 0; rc = parse_v2_case(b, &p, why, sizeof why);
-    ck_true("[P3] 无 pool 的 65 项数组：ARRAY_UNSUPPORTED，原因带 stage 与长度", rc == NVK_PROGRAM_ARRAY_UNSUPPORTED && strstr(why, "stage cs descriptor array length=65 exceeds 64"), why);
+    ck_true("[P3] 无 pool 的 257 项数组：ARRAY_UNSUPPORTED，原因带 stage 与长度", rc == NVK_PROGRAM_ARRAY_UNSUPPORTED && strstr(why, "stage cs descriptor array length=257 exceeds 256"), why);
     snprintf(b, sizeof b, "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":8,\"count\":2}");
     why[0] = 0; rc = parse_v2_case(b, &p, why, sizeof why);
     ck_true("[P3] 无 pool 的 2 项数组：拒绝「arrays are unsupported」", rc != 0 && rc != NVK_PROGRAM_ARRAY_UNSUPPORTED && strstr(why, "descriptor arrays are unsupported"), why);
@@ -774,9 +774,11 @@ int main(void) {
         rc = parse_cs_one(1, "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"uboSlot\":2,\"uboOffset\":160,\"constSampler\":260,\"count\":1}", &p, why, sizeof why);
         ck_true("compute v1 result with a UBO-word constant sampler is rejected by name", rc != 0 && strstr(why, "constant sampler"), why);
         nvn_vk_program_free_compute(&p);
-        // 没有 constSampler 的 UBO 形态（组合句柄在游戏 UBO 里，采样器取同字高位）：计算侧仍不接（这一片只接常量采样器）
+        // 没有 constSampler 的 UBO 形态（组合句柄在游戏 UBO 里，采样器取同字高位）：与图形组合句柄同一合同，解析成 TEXU + SAMPU
         rc = parse_cs_one(2, "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"uboSlot\":2,\"uboOffset\":160,\"count\":1}", &p, why, sizeof why);
-        ck_true("compute v2 UBO-word texture without a constant sampler is still rejected", rc != 0, why);
+        ck_true("compute v2 combined UBO texture accepted", rc == 0 && p.binding_count == 1 && p.bindings[0].kind == 2 &&
+                p.bindings[0].tex_ubo == 1 && p.bindings[0].samp_src == FD_SAMP_UBO && p.bindings[0].tex_u.slot == 2 &&
+                p.bindings[0].tex_u.offset == 160 && p.bindings[0].count == 1 && p.bindings[0].tex_slot == -1, why);
         nvn_vk_program_free_compute(&p);
         // 数组：老的「描述符数组」拒绝在前面（本片不放开）
         rc = parse_cs_one(2, "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":90,\"constSampler\":257,\"count\":2}", &p, why, sizeof why);

@@ -592,6 +592,25 @@ void nvn_gpu_blit(nvn_gpu_cmd c, nvn_gpu_view src, const NVNcopyRegion *sr, nvn_
 //   easu：FSR1 EASU（AMD FidelityFX，MIT）把 src 区域放大写满整张 dst（a = 1）。出错：粘滞 ORDER / ARG / UNSUPPORTED。线程：[提交]
 void nvn_gpu_tensor_domain(nvn_gpu_cmd c, nvn_gpu_view src, const int32_t sr[4], nvn_gpu_view dst, int dom);
 void nvn_gpu_easu(nvn_gpu_cmd c, nvn_gpu_view src, const int32_t sr[4], nvn_gpu_view dst);
+// 可选（Vulkan）：NVN2 DLSS 的时域超分一步（回放 rp_dlss.inc）：本帧色经 FSR1 EASU（映射折进 jitter）后，按深度 / 运动向量把 hist_in 重投影并夹取混合，写满 hist_out（RGBA16F，a = 本帧深度）。
+//   color/depth/motion/hist_in 为可采样单采样二维视图，hist_out 为可存储 RGBA16F 二维单级视图且与 hist_in 同尺寸；rect[4] = 各输入视图内的宿主存储像素 {x,y,w,h}；
+//   dst_w/dst_h = 输出内容尺寸（= hist 纹理尺寸）；in_w/in_h = 输入内容像素尺寸（jitter 与运动向量换算用）。
+//   flags 位 0 = 历史重置（忽略 hist_in，只做空间）。成功录制返回 1；管线 / 描述符建不出等不录返回 0（不置粘滞，调用方回落空间路径）。
+//   目前不读偏置掩码 / 曝光纹理 / 叠加调试项；pre_exposure 标量按核内直接乘入当前色后还原（火纹实测为 1）。
+//   参数不合法 / 通道内调用置粘滞错误并返回 0（调用方不要回落）。线程：[提交]
+typedef struct {
+    int32_t color_rect[4];
+    int32_t depth_rect[4];
+    int32_t motion_rect[4];
+    uint32_t dst_w, dst_h;
+    uint32_t in_w, in_h;
+    float jitter[2];
+    float mv_scale[2];
+    float pre_exposure;
+    uint32_t flags;
+} nvn_gpu_dlss_params;
+int nvn_gpu_dlss_temporal(nvn_gpu_cmd c, nvn_gpu_view color, nvn_gpu_view depth, nvn_gpu_view motion,
+                         nvn_gpu_view hist_in, nvn_gpu_view hist_out, const nvn_gpu_dlss_params *p);
 // 可选：CopyTextureToTexture 单层二维颜色变换。源为多采样浮点或归一化格式，目标为单采样颜色。
 // 源端点可反向，按目标中心选源纹素并平均全部样本。成功录制返回 1，失败令命令段报错并返回 0。
 int nvn_gpu_blit_msaa_color(nvn_gpu_cmd c, nvn_gpu_view src, const NVNcopyRegion *sr,

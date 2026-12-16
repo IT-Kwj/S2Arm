@@ -103,7 +103,7 @@ static inline int rp_decl_view_target(const tex_t *t, view_t *v, int has_v, uint
         const uint32_t total = rp_tex_layer_count(t);
         const int explicit_layers = has_v && v->set_layers;
         const uint32_t base = explicit_layers ? v->min_layer : 0;
-        const uint32_t count = explicit_layers ? (v->nlayers ? v->nlayers : 1) : total;
+        const uint32_t count = explicit_layers ? (v->nlayers ? v->nlayers : (base < total ? total - base : 0)) : total;
         // 后端可以把不完整的立方层范围当二维视图用，采样绑定必须保留着色器的声明维度。
         if (base >= total || count > total - base || count < 6 || count % 6) return -1;
         if (want == NVN_TEXTURE_TARGET_CUBEMAP) return count == 6 ? 0 : -1;

@@ -852,6 +852,7 @@ struct facts {
     int unused_unaligned_ssbo;  // 旧口径有非对齐绑定，槽证明后才清掉
     int ntex;
     uint32_t ubo_use[6];
+    uint32_t ubo_bytes[RP_PROG_STAGES][16];   // 用户常量缓冲绑定字节数（0 = 没绑）；QueryTextureArrayLengthFromBuffer 的按阶段长度来源
     struct img_miss img[RP_PROG_STAGES][8];   // [阶段][高槽]：why = IMGF_*（0 = 事实给了）
     struct s2a_compile_texture_src tex[S2A_COMPILE_TEXTURE_MAX];
     char tfmt[S2A_COMPILE_TEXTURE_MAX][S2A_TEX_FORMAT_MAX], tsmp[S2A_COMPILE_TEXTURE_MAX][S2A_TEX_SAMPLER_MAX];
@@ -901,6 +902,59 @@ static struct ubo_need *ubo_need_find(int st) {
     struct ubo_need *e = ubo_need_at(st, stage_key((unsigned)st), 0);
     return e && e->n ? e : NULL;
 }
+// 学到的常量缓冲句柄坐标跨局落盘（<direct-cache>/ubo-handles.bin）：RDR 等无出包预编库的游戏，
+// 每份着色器第一次见都要先被编译器报 MISSING_FACT 拒一次再重编；坐标持久化后下一局直接带齐事实。
+#define UBO_CACHE_MAGIC "S2AUBO1\n"
+#define UBO_CACHE_MAX_BYTES (4u * 1024u * 1024u)
+#define UBO_CACHE_PATH 640
+static int g_ubo_cache_loaded;
+static char *ubo_cache_path(char *buf, size_t n) {
+    const char *cdir = getenv("S2A_DIRECT_CACHE_DIR");
+    if (!cdir || !*cdir) return NULL;
+    int w = snprintf(buf, n, "%s/ubo-handles.bin", cdir);
+    return (w > 0 && (size_t)w < n) ? buf : NULL;
+}
+static void ubo_cache_load(void) {
+    if (g_ubo_cache_loaded) return;
+    g_ubo_cache_loaded = 1;
+    char path[UBO_CACHE_PATH];
+    if (!ubo_cache_path(path, sizeof path)) return;
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    char hdr[8];
+    uint8_t b[12];
+    if (fread(hdr, 1, 8, f) != 8 || memcmp(hdr, UBO_CACHE_MAGIC, 8)) { fclose(f); return; }
+    while (fread(b, 1, sizeof b, f) == sizeof b) {
+        const int st = b[0], cbuf = b[1];
+        const unsigned word = (unsigned)b[2] | ((unsigned)b[3] << 8);
+        if (st < 0 || st > 5 || cbuf < 3 || cbuf > 18) continue;
+        struct ubo_need *e = ubo_need_at(st, b + 4, 1);
+        if (!e) break;
+        int dup = 0;
+        for (unsigned i = 0; i < e->n; i++) if (e->c[i].word == word && e->c[i].cbuf == cbuf) { dup = 1; break; }
+        if (!dup && e->n < UBO_NEED_COORDS) {
+            e->c[e->n].word = (uint16_t)word; e->c[e->n].cbuf = (uint8_t)cbuf; e->n++;
+            atomic_fetch_add_explicit(&g_ubo_seeded, 1, memory_order_relaxed);
+        }
+    }
+    fclose(f);
+}
+static void ubo_cache_append(int st, const uint8_t key[8], unsigned word, int cbuf) {
+    char path[UBO_CACHE_PATH];
+    if (!ubo_cache_path(path, sizeof path)) return;
+    const char *cdir = getenv("S2A_DIRECT_CACHE_DIR");
+    if (cdir && *cdir) { if (mkdir(cdir, 0700) != 0 && errno != EEXIST) return; }
+    FILE *f = fopen(path, "a+b");
+    if (!f) return;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    if (sz < 0 || (unsigned long)sz > UBO_CACHE_MAX_BYTES) { fclose(f); return; }
+    if (sz == 0) fwrite(UBO_CACHE_MAGIC, 1, 8, f);
+    uint8_t b[12] = {(uint8_t)st, (uint8_t)cbuf, (uint8_t)(word & 0xff), (uint8_t)((word >> 8) & 0xff)};
+    memcpy(b + 4, key, 8);
+    fwrite(b, 1, sizeof b, f);
+    fclose(f);
+}
 // 现编失败的摘要里带编译器错误 JSON；只认 MISSING_FACT 且坐标是用户常量缓冲（cbufSlot 3..18）的那种。1 = 学到新坐标
 // 阶段号 = NVN 阶段（0 顶点 / 1 片元 / 2 几何 / 5 计算）；keys[st] 是该阶段的键，nst 是 keys 的项数，st_mask 是调用方这份请求里有的阶段
 // （图形传 0x7 = 顶点 / 片元 / 几何，计算传 1 << 5）：编译器报的阶段不在里面的不学，免得把别的阶段的坐标记到不相干的键名下。
@@ -920,6 +974,7 @@ static int ubo_need_learn(const char *summary, const uint8_t (*keys)[8], int nst
     for (unsigned i = 0; i < e->n; i++) if (e->c[i].word == word && e->c[i].cbuf == cbuf) return 0;
     if (e->n == UBO_NEED_COORDS) { red1("ubo_handle_need_coords_full", "一份着色器读的常量缓冲句柄超过 64 个"); return 0; }
     e->c[e->n].word = (uint16_t)word; e->c[e->n].cbuf = (uint8_t)cbuf; e->n++;
+    ubo_cache_append(st, keys[st], word, cbuf);
     atomic_fetch_add_explicit(&g_ubo_learnt, 1, memory_order_relaxed);
     return 1;
 }
@@ -932,6 +987,7 @@ static struct s2a_libpack *libpack_for_locked(const char *root);
 enum { UBO_SEED_SEEN = 8192 };
 static uint64_t g_ubo_seed_seen[UBO_SEED_SEEN];   // (键 ^ 阶段) 的指纹，0 = 空格；表满就不记（只是多查几次库）
 static void ubo_need_seed(int st, const uint8_t key[8]) {
+    ubo_cache_load();
     const char *root = getenv("S2A_SHADER_REVISION_ROOT");
     if (!root || !*root || nvn_plat_flag("no_libpack", 0) || ubo_need_at(st, key, 0)) return;
     uint64_t fp = 1469598103934665603ull;
@@ -1147,7 +1203,16 @@ static void fill_facts(const struct rp_shader_req *q, const struct s2a_direct_co
     if (!any_ssbo || pc->storage_buffer_offset_alignment) { g->has_unaligned_ssbo = 1; g->unaligned_ssbo = unaligned; }
     for (int i = 0; i < 32; i++) g->attribute_types[i] = num_type(i < rp_S.nattr && i < NVN_VATTR_MAX ? rp_S.attr[i].fmt : 0, 1);
     for (int i = 0; i < 8; i++) g->fragment_output_types[i] = i < q->rt_count && q->rt_format[i] ? num_type(q->rt_format[i], 0) : "Float";
-    for (int st = 0; st < nst; st++) if (stages & (1u << st)) { uint32_t m = 0; for (int i = 0; i < 16; i++) if (rp_S.ubo[st][i].size) m |= 1u << i; f->ubo_use[st] = m << 3; }   // 用户常量缓冲从 c3 起
+    for (int st = 0; st < nst; st++) if (stages & (1u << st)) {
+        uint32_t m = 0;
+        for (int i = 0; i < 16; i++) {
+            const uint64_t sz = rp_S.ubo[st][i].size;
+            if (!sz) continue;
+            m |= 1u << i;
+            f->ubo_bytes[st][i] = (uint32_t)(sz > 0x10000u ? 0x10000u : sz);   // 与绑定侧 cbuf_len 同一个 64 KiB 上限
+        }
+        f->ubo_use[st] = m << 3;   // 用户常量缓冲从 c3 起
+    }
     // 组合贴图槽事实：顶点、片元各 32 槽。槽里是「贴图号 | 采样器号 << 20」；没绑过的槽读作池里的第 0 项。
     for (int st = 0; st < nst; st++) if (stages & (1u << st)) for (int slot = 0; slot < 32; slot++) {
         uint64_t h = rp_S.tex[st][slot]; long id = h ? (long)(h & 0xFFFFF) : (long)rp_S.tex_base;
@@ -1270,10 +1335,11 @@ static int layout_ent(const struct fd_binding *b, nvn_gpu_layout_ent *e) {
     if (b->kind == 2 && b->fb_color) { e->cls = NVN_GPU_RES_TEX_SAMP; e->src_kind = NVN_RB_FBC; return 1; }
     // 句柄在游戏用户常量缓冲里（iOS NVN_RB_TEXU / TBUFU）：src_reg / src_off = 句柄字所在的常量槽与字节偏移；
     //   另一半与采样器来源放进程序的 usrc 表（usrc_put，src_reg2 = 表下标），核心逐笔从常量缓冲读句柄
-    if (b->kind == 2 && b->tex_ubo && b->count == 1) {
+    if (b->kind == 2 && b->tex_ubo && b->count >= 1) {
         e->cls = b->texel_buffer ? NVN_GPU_RES_TBUF : NVN_GPU_RES_TEX_SAMP;
         e->src_kind = b->texel_buffer ? NVN_RB_TBUFU : NVN_RB_TEXU;
         e->src_reg = b->tex_u.slot; e->src_off = b->tex_u.offset;
+        e->count = (uint16_t)b->count;
         return 1;
     }
     // 贴图数组：着色器按运行时下标取句柄，数组第 k 项 = 驱动句柄表的第 (src_reg + k) 个 8 字节项（核心按项逐个绑）
@@ -3260,6 +3326,7 @@ static struct entry *work_run(const struct work_snap *s, enum nvn_lf_event lf_re
         memcpy(in.textures, s->f.tex, (size_t)s->f.ntex * sizeof in.textures[0]);
         in.texture_count = s->f.ntex;
         in.handle_table_entries = HANDLE_TABLE_ENTRIES;
+        memcpy(in.ubo_bytes, s->f.ubo_bytes, sizeof in.ubo_bytes);
         if (s->stages & 0x18u) {
             const struct s2a_source_entry_view *tes = &s->views[NVN_GPU_SH_TES];
             // NVN1 域着色器控制段存 GL 枚举。布局与 iOS TessCtl.Nvn1 一致。
@@ -3876,7 +3943,10 @@ static uint64_t input_sig(const struct rp_shader_req *q, const struct s2a_direct
     for (uint32_t active = stages; active; active &= active - 1) {
         const int st = __builtin_ctz(active);
         uint32_t m = 0;
-        for (int i = 0; i < 16; i++) if (rp_S.ubo[st][i].size) m |= 1u << i;
+        for (int i = 0; i < 16; i++) if (rp_S.ubo[st][i].size) {
+            m |= 1u << i;
+            MIX((uint32_t)(rp_S.ubo[st][i].size > 0x10000u ? 0x10000u : rp_S.ubo[st][i].size));   // QueryTextureArrayLengthFromBuffer 的按槽长度进请求 / 身份
+        }
         MIX(m);
     }
     MIX(rp_S.tex_pool_n); MIX(rp_S.samp_pool_n); MIX(rp_S.tf_on); MIX(rp_S.tex_base);
@@ -4295,6 +4365,7 @@ static int resolve_candidate(const struct rp_shader_req *q, const struct rp_prog
     }
     id.source_present = (uint8_t)((1u << source_count) - 1);
     memcpy(id.ubo_use, f->ubo_use, sizeof id.ubo_use);
+    memcpy(id.ubo_bytes, f->ubo_bytes, sizeof f->ubo_bytes);
     id.texture_array_length = (uint32_t)rp_S.tex_pool_n; id.sampler_array_length = (uint32_t)rp_S.samp_pool_n; id.transform_feedback_enabled = rp_S.tf_on;
     id.gfx = &f->gfx; id.textures = f->tex; id.texture_count = f->ntex;
     static uint8_t idbuf[S2A_INPUT_IDENTITY_MAX]; size_t idlen = 0; uint8_t sha[32];
@@ -4306,6 +4377,7 @@ static int resolve_candidate(const struct rp_shader_req *q, const struct rp_prog
         fill_facts(q, &pc, &ref, stages, nst, 0, 0);
         struct s2a_input_identity ref_id = id;
         memcpy(ref_id.ubo_use, ref.ubo_use, sizeof ref_id.ubo_use);
+        memcpy(ref_id.ubo_bytes, ref.ubo_bytes, sizeof ref.ubo_bytes);
         ref_id.gfx = &ref.gfx; ref_id.textures = ref.tex; ref_id.texture_count = ref.ntex;
         size_t ref_len = 0;
         if (s2a_input_identity_encode(&ref_id, refbuf, sizeof refbuf, &ref_len) ||
@@ -4633,7 +4705,7 @@ static struct entry *build_compute(const uint8_t *bytes, size_t len, const struc
 // 计算程序的快路：与图形那条（input_sig + g_last_tab）同一套做法——先算「编译请求的全部输入」的摘要，命中就直接返回上次的 rp_prog*。
 // 为什么值得：一款每帧 20 多个计算派发（GPU 剔除 / 后处理）的游戏，每次派发都走完整请求——32 + 128 个组合贴图槽逐槽取快照、
 // 建编译请求（含整份 profile 的 JSON 解析与 SHA-256）、算身份、查表，真机上约 130 微秒 / 次、一帧 2.5 毫秒。
-// 摘要 = 编译请求真正读的那些输入：来源代际、阶段键、用户常量缓冲「有没有」（掩码，不含地址 / 长度）、存储缓冲地址是否未对齐、
+// 摘要 = 编译请求真正读的那些输入：来源代际、阶段键、用户常量缓冲「有没有」（掩码）与绑定字节数（不含地址）、存储缓冲地址是否未对齐、
 // 贴图池与采样器池的起点与容量、32 个组合槽与 128 个分离槽的编译事实摘要（格式 / 目标 / 深度，不含句柄本身）。
 // 之前的键带着每次派发都不同的地址和句柄，再加每帧都推进的贴图登记代号，等于从不命中。
 // 摘要只含「会进请求」的输入，所以同一个着色器换了绑定地址、换了同样格式的贴图，请求与身份逐字节不变，直接复用。
@@ -4643,7 +4715,10 @@ static uint64_t compute_input_sig(const struct s2a_direct_compile_context *pc) {
     #define MIX(v) do { h ^= (uint64_t)(v); h *= 1099511628211ull; } while (0)
     MIX(0xC5C5C5C5C5C5C5C5ull); MIX(s2a_source_epoch());   // 来源登记冲突会毒化短键并推进代际；命中快表前也必须失效。
     { uint64_t k; memcpy(&k, rp_S.skey[5], 8); MIX(k); }
-    { uint32_t m = 0; for (int i = 0; i < 16; i++) if (rp_S.ubo[5][i].size) m |= 1u << i; MIX(m); }
+    { uint32_t m = 0; for (int i = 0; i < 16; i++) if (rp_S.ubo[5][i].size) {
+        m |= 1u << i;
+        MIX((uint32_t)(rp_S.ubo[5][i].size > 0x10000u ? 0x10000u : rp_S.ubo[5][i].size));   // QueryTextureArrayLengthFromBuffer 的按槽长度进请求 / 身份
+    } MIX(m); }
     { int un = 0; for (int i = 0; i < 16; i++) if (rp_S.ssbo[5][i].addr && pc->storage_buffer_offset_alignment && rp_S.ssbo[5][i].addr % pc->storage_buffer_offset_alignment) un = 1; MIX(un); MIX(pc->storage_buffer_offset_alignment); }
     MIX(rp_S.tex_pool_n); MIX(rp_S.samp_pool_n); MIX(rp_S.tex_base);
     MIX(combined_fact_sig(5)); MIX(sep_fact_sig(5));
@@ -4712,7 +4787,12 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
     g_failed_perm = 0;
     static struct s2a_record_dispatch_state st; memset(&st, 0, sizeof st);
     memcpy(st.keys[0], rp_S.skey[5], 8); st.stages = 32;
-    { uint32_t m = 0; for (int i = 0; i < 16; i++) if (rp_S.ubo[5][i].size) m |= 1u << i; st.ubo_use[5] = m << 3; }   // 用户常量缓冲从 c3 起
+    { uint32_t m = 0; for (int i = 0; i < 16; i++) {
+        const uint64_t sz = rp_S.ubo[5][i].size;
+        if (!sz) continue;
+        m |= 1u << i;
+        st.ubo_bytes[i] = (uint32_t)(sz > 0x10000u ? 0x10000u : sz);   // 与图形侧同一个 64 KiB 上限
+    } st.ubo_use[5] = m << 3; }   // 用户常量缓冲从 c3 起
     st.tex_pool_n = (uint32_t)rp_S.tex_pool_n; st.samp_pool_n = (uint32_t)rp_S.samp_pool_n; st.tex_pool_seen = rp_S.tex_pool_n > 0; st.samp_pool_seen = rp_S.samp_pool_n > 0; st.tex_pool_base = rp_S.tex_base;
     // 贴图事实：计算阶段的 32 个组合槽，取法同图形（没绑过的槽读作池里的第 0 项）
     // 168 = 32 组合 + 128 分离 + 8 图像；再留 UBO_NEED_COORDS 项给句柄在用户常量缓冲里的贴图（ubo_need_learn 学到的坐标，每份着色器至多 UBO_NEED_COORDS 个）
@@ -5017,7 +5097,7 @@ void rp_shader_reset(void) {
     memset(g_slot_fact, 0, sizeof g_slot_fact);
     free(g_sbu); g_sbu = NULL; g_sbu_cap = g_sbu_n = 0; g_sbu_on = -1;   // 「阶段键 → 用到的存储缓冲槽」缓存：随库走，换局 / 换库根不留旧答案；开关下一局重读
     memset(g_ubo_need, 0, sizeof g_ubo_need); g_ubo_need_n = 0; g_ubo_learned = 0; atomic_store(&g_ubo_default_fact, 0);
-    memset(g_ubo_seed_seen, 0, sizeof g_ubo_seed_seen); atomic_store(&g_ubo_seeded, 0); atomic_store(&g_ubo_learnt, 0);   // 照库种坐标的「查过」表随坐标表一起清
+    memset(g_ubo_seed_seen, 0, sizeof g_ubo_seed_seen); atomic_store(&g_ubo_seeded, 0); atomic_store(&g_ubo_learnt, 0); g_ubo_cache_loaded = 0;   // 照库种坐标的「查过」表随坐标表一起清
     memset(g_idg, 0, sizeof g_idg); memset(g_idg_set, 0, sizeof g_idg_set);
     g_idg_groups = g_idg_idents = g_idg_resolves = g_idg_compiles = g_idg_loads = g_idg_multi = 0; g_idg_last_ns = 0;
     g_cs_hits = g_cs_misses = g_cs_hit_ns = g_cs_miss_ns = 0; g_mark_cs_hits = g_mark_cs_misses = g_mark_cs_hit_ns = g_mark_cs_miss_ns = 0;

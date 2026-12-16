@@ -745,6 +745,38 @@ int s2a_compile_request_build(const struct s2a_compile_request_input *in,
         sb_key_u32(&b, "2", in->handle_table_entries);
         sb_puts(&b, "}");
     }
+    {
+        // 用户常量缓冲里的句柄数组长度：每 8 字节一个 32 位组合句柄（Ryujinx QueryTextureArrayLengthFromBuffer = 绑定字节数 / 8）。
+        // 按阶段写，避免 VS / FS 同一 cbuf 槽绑定范围不同时猜到另一边；只有 >= 8 字节（至少一个句柄槽）才写。
+        static const char *const st_names[5] = {"vs", "fs", "gs", "tcs", "tes"};
+        int any = 0;
+        for (int st = 0; st < 5; st++) for (int i = 0; i < 16; i++) if (in->ubo_bytes[st][i] >= 8) any = 1;
+        if (any) {
+            sb_puts(&b, ",");
+            sb_json_string(&b, "stageTextureBufferLengths");
+            sb_puts(&b, ":{");
+            int first_st = 1;
+            for (int st = 0; st < 5; st++) {
+                int has = 0;
+                for (int i = 0; i < 16; i++) if (in->ubo_bytes[st][i] >= 8) has = 1;
+                if (!has) continue;
+                if (!first_st) sb_puts(&b, ",");
+                first_st = 0;
+                sb_json_string(&b, st_names[st]);
+                sb_puts(&b, ":{");
+                int first = 1;
+                for (int i = 0; i < 16; i++) {
+                    if (in->ubo_bytes[st][i] < 8) continue;
+                    if (!first) sb_puts(&b, ",");
+                    first = 0;
+                    char sl[8]; snprintf(sl, sizeof sl, "%d", i + 3);
+                    sb_key_u32(&b, sl, in->ubo_bytes[st][i] / 8);
+                }
+                sb_puts(&b, "}");
+            }
+            sb_puts(&b, "}");
+        }
+    }
     sb_puts(&b, ",");
     sb_json_string(&b, "transformFeedbackEnabled");
     sb_puts(&b, ":");

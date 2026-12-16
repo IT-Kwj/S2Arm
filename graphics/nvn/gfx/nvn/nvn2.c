@@ -630,6 +630,11 @@ static int vi_pure(const char *n) {
     return !strcmp(n, "_ZN2nn2vi12ListDisplaysEPNS0_11DisplayInfoEi") || !strncmp(n, "_ZN2nn2vi21LayerCreationSettings", 32) || !strncmp(n, "_ZNK2nn2vi21LayerCreationSettings", 33)
         || !strcmp(n, "_ZN2nn2vi22SetSharingLayerEnabledEb") || !strcmp(n, "_ZN2nn2vi24SetRecordingLayerEnabledEb") || !strcmp(n, "_ZN2nn2vi25SetMovieMakerLayerEnabledEb");
 }
+// 显示层裁切（nn::vi::SetLayerCrop）：sdk 原实现把宿主静态图层 +8 当 vi2 图层转发（跳空），宿主答（hle_nvn.c h_vi_set_layer_crop；不链 hle_nvn.c 的单测弱引用为空）
+extern int32_t h_vi_set_layer_crop(void *layer, int32_t x, int32_t y, int32_t w, int32_t h) __attribute__((weak));
+static uint32_t vi_set_layer_crop(void *layer, int32_t x, int32_t y, int32_t w, int32_t h) {
+    return h_vi_set_layer_crop ? (uint32_t)h_vi_set_layer_crop(layer, x, y, w, h) : 0;
+}
 void *nvn2_vi_entry(const char *name) {
     if (!name || !nvn2_on()) return NULL;
     static const struct { const char *n; void *f; } t[] = {
@@ -646,6 +651,7 @@ void *nvn2_vi_entry(const char *name) {
         {"_ZN2nn2vi20CreateRecordingLayerEPPNS0_5LayerEPNS0_7DisplayEPKNS0_21LayerCreationSettingsE", (void *)vi_special_layer},
         {"_ZN2nn2vi21CreateMovieMakerLayerEPPNS0_5LayerEPNS0_7DisplayEPKNS0_21LayerCreationSettingsE", (void *)vi_special_layer},
         {"_ZN2nn2vi12DestroyLayerEPNS0_5LayerE", (void *)vi_nop},
+        {"_ZN2nn2vi12SetLayerCropEPNS0_5LayerEiiii", (void *)vi_set_layer_crop},
         {"_ZN2nn2vi15GetNativeWindowEPPvPNS0_5LayerE", (void *)vi_native_window},
         {"_ZN2nn2vi16GetInternalLayerEPKNS0_5LayerE", (void *)vi_internal_layer},
         {"_ZN2nn2vi16SetLayerUserDataEPNS0_5LayerEm", (void *)vi_user_data},
