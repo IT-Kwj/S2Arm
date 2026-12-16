@@ -86,6 +86,7 @@
 #include "spirv_write_bound.h"
 #include "spirv_compliance.h"   // #1865 统一装载闸：能力 / 扩展 / 存储类字节声明扫描
 #include "spirv_fs_depth_precise.h" // 片元 DepthReplacing 浮点算术补 NoContraction（防 Mesa NIR 代数改写造成 D16 差 1 ULP）
+#include "spirv_gather_bias.h"
 #include "../capprobe/capprobe.h"
 #include "../../../runtime/src/s2a_sha256.h"
 _Static_assert(NVN_GPU_CONTRACT_VERSION == 33, "核对 Vulkan 后端与新版 NVN GPU 契约");
@@ -7236,6 +7237,32 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
                     snprintf(line, sizeof line, "hmma-gather sites=%u words=%u", gather_sites, gather_words);
                     nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);
                 }
+            }
+        }
+        // 必须在 dref_arr 前。它为显式 LOD 比较合成的 Gather 与双线性权重共用原坐标，
+        // 只偏移其中的 Gather 会取到相邻四元组，破坏显式 LOD 比较的结果。
+        // 离线包与现编的所有阶段共用。先改坐标再算摘要，开关两档不复用同一模块摘要。
+        if (g.dev->properties.vendorID != 0x10deu && nvn_plat_flag("nvk_gather_bias", 1)) {
+            uint32_t *code = NULL;
+            size_t bytes = 0;
+            char why[160];
+            const uint32_t bits = g.dev->properties.limits.subTexelPrecisionBits;
+            int added = s2a_spirv_gather_bias(ci.pCode, ci.codeSize, bits, &code, &bytes, why, sizeof why);
+            if (added > 0) {
+                free(array_code);
+                array_code = code;
+                ci.pCode = code;
+                ci.codeSize = bytes;
+                static unsigned logs;
+                if (__atomic_fetch_add(&logs, 1, __ATOMIC_RELAXED) < 16) {
+                    char line[160];
+                    snprintf(line, sizeof line, "gather-bias stage=%d bits=%u added=%d words=%zu", s->stage, bits, added, bytes / 4);
+                    nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);
+                }
+            } else if (added < 0) {
+                char line[256];
+                snprintf(line, sizeof line, "【红】Gather 坐标偏移改写失败（%s），沿用原模块", why);
+                nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", line);
             }
         }
         // 显式 LOD 的 2D 阵列深度比较拆成深度比较 Gather + 双线性权重（nvn_vk_dref_arr.h）：Mali-G720（vendorID 0x13B5）建某些

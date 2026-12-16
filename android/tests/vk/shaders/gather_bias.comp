@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+layout(local_size_x=1) in;
+layout(binding=0) uniform sampler2D tex;
+layout(std430, binding=1) writeonly buffer Result { vec4 taps; };
+void main() {
+    // 像素 (5,3) 中心左上 0.001 纹素，两个方向的尺寸不同。
+    taps = textureGather(tex, (vec2(5.5, 3.5) - 0.001) / vec2(16, 8));
+}
