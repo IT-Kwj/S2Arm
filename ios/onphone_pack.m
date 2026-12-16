@@ -846,6 +846,8 @@ int s2a_onphone_pack_saved(const char *work, s2a_opp_snapshot *out) {
     @autoreleasepool {
         pthread_mutex_lock(&g_mu);
         if (G.active) { snap_locked(out); pthread_mutex_unlock(&g_mu); return 1; }
+        // 没在跑：上一单中途被杀留下的缓存仓留底（pack/onphone/phone_pack.py S2A_DIRECT_PIN，只是硬链接）清掉，续跑时着色器段会重建
+        [NSFileManager.defaultManager removeItemAtPath:[@(work) stringByAppendingPathComponent:@"job/cache_pin"] error:nil];
         NSDictionary *d = load_job([@(work) stringByAppendingPathComponent:@"job"]);
         if (d) { snprintf(G.work, sizeof G.work, "%s", work); snprintf(G.job, sizeof G.job, "%s/job", work); apply_job_locked(d); snap_locked(out); }
         pthread_mutex_unlock(&g_mu);

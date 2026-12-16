@@ -887,6 +887,7 @@ class Lib:
         if rc != 0: red('spirv-cross 进程内库编不出', cmd, rc, run.err + '\n' + SPVC)
         BA = ['--pkg', W + '/merged/pkg', '--profile', P, '--game', BG, '--chain', V, '--inputs', BI, '--profile-rows', W + '/profile_rows.txt', '--out', MS, '--iosout', OS, '--publish', st['PUB'],
               '--cas', C + '/store', '--dsx', os.environ.get('DSX_LIB') or R + '/build/dsx/libdsx.dylib', '--spvc', SPVC, '-j', self.J, '--lock', self.TR + '/dmsh_chain.lock']
+        if os.environ.get('S2A_DIRECT_PIN'): BA += ['--pin', os.environ['S2A_DIRECT_PIN']]   # 本单留底目录（手机出包：作业目录下，缓存仓被系统清时从这里读回）
         if st['NOMAC']: BA.append('--no-mac')
         if st['NOIOS']: BA.append('--no-ios')
         if KM: BA += ['--export-mac', KM]

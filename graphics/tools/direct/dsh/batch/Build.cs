@@ -136,12 +136,17 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         Spill = new BlobFile(Path.Combine(Work, "spill.dat"), compress: true); MAC = new Side(Work); IOS = IosLib ? new Side(Work) : null;
         // 发布 iOS 时 iOS 库只存缓存仓、暂存只记仓键（12-12 Windows 出 iOS 峰值：原先暂存一份原样 + 仓里一份压缩，库同时两份）；发布打包时按键从仓取、写进分片、仓里换成引用
         if (IOS != null && Publish == "ios") IOS.StoreLibs = true;
-        Store.Open(Path.Combine(Cas, "dshb"));
+        Store.Open(Path.Combine(Cas, "dshb"), A.GetValueOrDefault("--pin"));   // --pin：本单留底目录（手机出包给作业目录下的，仓被系统清时从这里读回，见 Store.Pin）
         int rc;
         try { rc = Run(); }
         // D 路中途失效（回调返回 2）：整次停。后面每支的判定都一样，继续跑只会把「没库」当成出库成功——设计页 §4 的兜底在上层
         catch (Exception e) when (e is Metal.DFailError || e is AggregateException ag && ag.Flatten().InnerExceptions.Any(x => x is Metal.DFailError)) { rc = 3; }
-        finally { Metal.PhoneLanes.Stop(); try { Directory.Delete(Work, true); } catch { } }   // 手机编译路数控制器收尾（没起过 = 空操作）
+        finally
+        {
+            Metal.PhoneLanes.Stop(); try { Directory.Delete(Work, true); } catch { }   // 手机编译路数控制器收尾（没起过 = 空操作）
+            var (pr, pf) = Store.ClosePin();
+            if (pr > 0 || pf > 0) Say($"缓存仓留底：仓里被清掉 {pr} 条，从本单留底读回（不重编）；{pf} 条没建成留底");
+        }
         if (Metal.DFailed) { Say(DFallLine); rc = 3; }   // 退出码 3 + 这一行 = 上层按 §4 走「运行时现编空直连库」，不把这次当出库成功
         return rc;
     }
