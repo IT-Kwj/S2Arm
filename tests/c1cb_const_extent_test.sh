@@ -21,4 +21,79 @@ ck "退出 0" 0 "$r"
 ck "只读常量下标的槽 1 照旧出整槽界 1:32" 1 "$([[ "$toks" == *" 1:32 "* ]] && echo 1 || echo 0)"
 ck "有动态下标的槽 0 不出整槽界（没有 0:…）" 0 "$([[ "$toks" == *" 0:"* ]] && echo 1 || echo 0)"
 ck "有动态下标的槽 0 出常量下标界 c0:2368（148 × 16）" 1 "$([[ "$toks" == *" c0:2368 "* ]] && echo 1 || echo 0)"
+# SPIRV-Cross 的循环形状，提前跳出后仍用本轮计数值。动态读取按该笔长度钳位。
+# 降序 2、1，循环内最大下标 (2*16+352)/16 = 24，退出后最大下标 (2*64+216+4)/16 向下取整为 21。
+# 反例保留固定下标 13 的补零界 c0:224，不能把它当成整槽界。
+python3 - "$T/loop" $CMD <<'PYCASE' || bad=1
+from pathlib import Path
+import json
+import subprocess
+import sys
+
+root = Path(sys.argv[1])
+root.mkdir()
+test="""
+struct S { constant _9* vs_u [[id(0)]]; };
+vertex float4 main0(uint lim, constant S &spvDescriptorSet0 [[buffer(0)]])
+{
+    float4 value = (*spvDescriptorSet0.vs_u)._m0[13];
+    uint _9 = max(lim, 1u) - 1u;
+    int _32 = 2;
+    int _33;
+    do
+    {
+        _33 = _32;
+        uint _34 = uint(int(uint((_33 << 4) + 352) >> uint(2)));
+        uint _35 = uint(int(uint(int(_34)) >> uint(2)));
+        value += (*spvDescriptorSet0.vs_u)._m0[min(_35, _9)];
+        if (value.x < 0.0)
+        {
+            break;
+        }
+        _32 = _33 + (-1);
+    } while (!(_33 <= 1));
+    int _40 = _33 << 6;
+    uint _41 = uint(int(uint(_40 + 216) >> uint(2)));
+    int _42 = int(_41) + 1;
+    uint _43 = uint(int(uint(_42) >> uint(2)));
+    return value + (*spvDescriptorSet0.vs_u)._m0[min(_43, _9)];
+}
+"""
+cases = {
+    "down": (test, "0:400"),
+    "up": (test.replace("= 2;", "= 1;").replace("+ (-1)", "+ 1").replace("<= 1", ">= 6"), "0:608"),
+    "after": (test.replace("+ 352", "+ 192"), "0:352"),
+    "entry": (test + test.replace("main0", "main0_gs"), "0:400"),
+    "disagree": (test + test.replace("main0", "main0_gs").replace("= 2;", "= 50;"), "c0:224"),
+}
+for key, before, after in (
+    ("write", "if (value", "_32 = 10; if (value"),
+    ("alias", "value +=", "thread uint &x = _35; value +="),
+    ("address", "value +=", "poke(&_35); value +="),
+    ("call", "int _40", "poke(_33); int _40"),
+    ("assign", "value +=", "(_35) = 300; value +="),
+    ("step", "+ (-1)", "+ 1"),
+    ("continue", "break;", "continue;"),
+    ("initial", "= 2;", "= int(lim);"),
+    ("limit", "<= 1", "<= lim"),
+    ("dynamic", "+ 352", "+ int(lim)"),
+    ("delta", "_33 + (-1)", "_33 + int(lim)"),
+    ("shift", "_33 << 4", "_33 << 36"),
+    ("wrap", "+ 352", "+ 4294967232u"),
+    ("negative", "+ 352", "- 352"),
+    ("mixed", "int _40", "value += (*spvDescriptorSet0.vs_u)._m0[lim]; int _40"),
+):
+    assert before in test
+    cases[key] = (test.replace(before, after), "c0:224")
+for name, (src, _) in cases.items():
+    binding = dict(msl_name="vs_u", msl_type="constant _9*", arg_id=0, kind="cbuf", reg=0)
+    (root / (name + "_b.metal")).write_text(src)
+    (root / (name + "_b.json")).write_text(json.dumps(dict(key=name + "_b", route="B", bindings=[binding])))
+result = subprocess.run([*sys.argv[2:], "--c1cb", root, "-j", "1"], text=True, stdout=subprocess.PIPE, check=True)
+rows = {row[2]: row[3].strip() for row in map(lambda line: line.split("\t"), result.stdout.splitlines()) if len(row) == 4}
+errors = [f"{key} 期望 {want} 实得 {rows.get(key)}" for key, (_, want) in cases.items() if rows.get(key) != want]
+if errors:
+    sys.exit("\n".join(errors))
+print(f"✓ 计数循环读界及反例 {len(cases)} 项")
+PYCASE
 [ $bad = 0 ] && echo "c1cb_const_extent：全过" || { echo "c1cb_const_extent：有失败（输出：${o:0:300}）"; }; exit $bad
