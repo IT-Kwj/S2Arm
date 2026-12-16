@@ -670,7 +670,8 @@ class WinInstall(unittest.TestCase):
         """装到哪台（11-13 维护者：插着一台手机就别说识别不了）。期望手写：设备服务里只有一台、没带设备号 → 装它；带了号而那台这次没列出 → 不换装到连着的另一台，
         报 device_not_connected（11-21：原先「只连着一台就装它」把游戏装进了没打算装的 iPad）；
         选的那台列着 → 装它（同网也算，不换插线的另一台）；多台对不上 → 没带号报 device_required、带了号报 device_not_connected 并说连着几台；
-        一台都没有 → device_not_connected；设备服务连不上 → device_pairing_required"""
+        一台都没有 → device_not_connected；设备服务连不上（Windows 没装 Apple Devices，#3267 WinError 10061）→ win_apple_devices_missing，
+        原因句直接说缺 Apple 设备支持、去微软商店装（不再报 device_pairing_required 叫人重插点信任）"""
         import install
         with patch.object(install, "LINK_RETRY_WAIT", 0):
             w = FakeW([("U1", "USB", 3)]); self.go(w, device=None)
@@ -693,9 +694,10 @@ class WinInstall(unittest.TestCase):
             w = FakeW([("U2", "USB", 3), ("U1", "Network", 9)])   # 选的那台走 Wi-Fi、另一台插着线：装选的那台
             self.go(w, device="U1")
             self.assertEqual(w.calls[0].udid, "U1")
-            with self.assertRaises(core.Failure) as e:
+            with self.assertRaises(core.Failure) as e, patch.object(install.sys, "platform", "win32"):
                 self.go(FakeW(ConnectionRefusedError()))
-            self.assertEqual(e.exception.code, "device_pairing_required")
+            self.assertEqual((e.exception.code, str(e.exception)),
+                             ("win_apple_devices_missing", "这台电脑缺 Apple 设备支持，认不出 iPhone / iPad：请从微软商店装 Apple Devices（或 iTunes）后重试。"))
 
     def test_shared_code_passes_through(self):
         with self.assertRaises(core.Failure) as e:

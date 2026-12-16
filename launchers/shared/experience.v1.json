@@ -1519,6 +1519,7 @@
       {"id": "export.page.start.devices", "zh-Hans": "装到勾选的 {0} 台", "en": "Install on {0} selected"},
       {"id": "update.done.next", "zh-Hans": "电脑上这款已更新好。设备上装的还是旧的：点「导出…」勾上那台就会换成新版。", "en": "This game is updated on this computer. Devices still have the old one: click “Export…” and tick a device to replace it with the new version."},
       {"id": "export.device.openConsole", "zh-Hans": "去 S2Arm 卡", "en": "Open the S2Arm card"},
+      {"id": "export.device.preparePc", "zh-Hans": "去准备这台电脑", "en": "Get this PC ready"},
       {"id": "export.page.prepare", "zh-Hans": "这款还没做好 iPhone 版：开始后会先在电脑上做好", "en": "This game's iPhone version isn't ready yet: after you start, it's prepared on this computer first"},
       {"id": "export.run.packing", "zh-Hans": "正在电脑上做好 iPhone 版，做好后接着导出…", "en": "Preparing the iPhone version on this computer; the export continues when it's done…"},
       {"id": "export.run.packFailed", "zh-Hans": "iPhone 版没做好，这次没有导出：{0}", "en": "The iPhone version couldn't be prepared, so nothing was exported: {0}"},
