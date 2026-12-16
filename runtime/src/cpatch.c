@@ -91,7 +91,7 @@ static int g_fps_on = -1, g_fps_want;   // 跟随开关的最近状态（-1 = �
 // 金手指（编号 cheat:，pack/cpatch.py scan_cheats；11-12）：缺省全关、不看 S2A_CPATCH_ON，由服务层金手指线程（services/S2A.Services/Cheats.cs）按玩家开关逐条调 s2a_cpatch_cheat。
 //   「位」列是逗号表（共享挂钩按「共用这条改动的条目集合」分位，见 cpatch.py）或「-」（只写填充 / 数据、不占位）。
 //   数据写入是各条的开关字（空洞开关表搬到映像结尾的可写区后）：变体（伤害 x2 / x5…）写同一处，每次开关先把关着的写回原值、再按表序写开着的（同 Atmosphere 每帧「主代码清零 → 各条写」）
-struct cp_cheat { module_t *m; _Atomic uint64_t *slot; char *file, *name, *spec; uint64_t bits; int on; };
+struct cp_cheat { module_t *m; _Atomic uint64_t *slot; char *file, *name, *spec; uint64_t bits; int on, memw; };   // memw：第 12 列「把读内存换成写内存」（pack/cpatch.py cheat_memw）
 static struct cp_cheat *g_ch; static int g_nch, g_cch;
 static pthread_mutex_t g_ch_lock = PTHREAD_MUTEX_INITIALIZER;
 int s2a_cpatch_fps_count(void) { return atomic_load(&g_nfps); }
@@ -477,7 +477,7 @@ static void cpatch_load_stream(module_t *m, FILE *f) {
                 g_ch = q; g_cch = nc;
             }
             struct cp_cheat *h = &g_ch[g_nch++];
-            h->m = m; h->slot = NULL; h->bits = bits; h->on = 0;
+            h->m = m; h->slot = NULL; h->bits = bits; h->on = 0; h->memw = c[11] && !strcmp(c[11], "memw");
             h->file = strdup(c[6]); h->name = strdup(c[4]); h->spec = strdup(c[7]);
             if (!h->file || !h->name || !h->spec) die("金手指表项分配失败");
             cheat_mods++;
@@ -904,14 +904,14 @@ void s2a_cpatch_screen_changed(void) {
     if (fps_pick() != g_fps_target) s2a_cpatch_fps_follow(1);
 }
 // 金手指逐条开关（Cheats.cs 每次重载开关表时对每条调；主代码 = 同文件任一条开着）：
-//   → 1 这条编进了包、已按 on 生效；0 包里没有这条（交运行时 Tamper）
+//   → 1 这条编进了包、已按 on 生效；2 同 1，且这条把读内存换成了写内存（表第 12 列 memw）；0 包里没有这条（交运行时 Tamper）
 int s2a_cpatch_cheat(const char *file, const char *name, int on) {
     int hit = 0;
     pthread_mutex_lock(&g_ch_lock);
     struct cp_cheat *h = NULL;
     for (int i = 0; i < g_nch; i++) if (!strcmp(g_ch[i].file, file) && !strcmp(g_ch[i].name, name)) { h = &g_ch[i]; break; }
     if (h && h->slot) {
-        hit = 1;
+        hit = h->memw ? 2 : 1;   // 2 = 编进包、且这条把读内存换成了写内存：服务层状态写「关（会写游戏内存）」，界面打开时单独提示
         if (h->on != !!on) {
             h->on = !!on;
             uint64_t all = 0, want = 0;   // 本模块全部金手指位 / 开着的位

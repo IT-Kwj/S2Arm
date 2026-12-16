@@ -28,6 +28,8 @@
 "cheats.shared.warn.title" = "其他玩家分享的金手指";
 "cheats.shared.warn.message" = "这条是其他玩家分享的，S2Arm 没验证过，可能让游戏出错或弄坏存档。仍要打开吗？";
 "cheats.shared.warn.on" = "仍然打开";
+"cheats.memw.warn.title" = "这条会写游戏内存";
+"cheats.memw.warn.message" = "这条会往游戏内存写数据，可能把存档写坏，坏了修不回来。仍要打开吗？";
 "cheats.import.badItem" = "%@（%@）";
 "cheats.import.failed" = "有文件没导入";
 "cheats.import.failed.message" = "%@";

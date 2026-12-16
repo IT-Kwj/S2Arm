@@ -202,6 +202,14 @@ class CheatsTests(unittest.TestCase):
             it = cheats.listing(self.c, self.game)["items"][0]
         self.assertEqual((it["ok"], it["reason"]), (True, ""))
 
+    def test_memw_from_service_status(self):
+        # 服务层把「编进包、把读内存换成写内存」的关着条目写成「关（会写游戏内存）」（D-EJ4N）：启动器列成 memw、状态显示「关」，打开前单独提示。期望手写
+        self.d.mkdir(parents=True, exist_ok=True)
+        (self.d / f"{BID}.txt").write_text("[A]\n04000000 00000010 00000001\n\n[B]\n04000000 00000020 00000001\n")
+        (self.d / "status.txt").write_text(f"{BID}.txt/A\t关（会写游戏内存）\n{BID}.txt/B\t关\n", encoding="utf-8")
+        got = {it["name"]: (it["memw"], it["status"]) for it in cheats.listing(self.c, self.game)["items"]}
+        self.assertEqual(got, {"A": (True, "关"), "B": (False, "关")})
+
     def test_fixed_address_by_opcode(self):
         # 期望按 Atmosphere 指令表手判：0 / 1 型第 3 位区号非 0、5 型区号非 0 且第 5 位（以寄存器为基址）为 0 → 写死地址
         text = ("[Coins]\n02100000 5C27B318 0000270f\n\n[Health]\n11160000 5C3BE7DC 00000000\n01100000 5C3BE7DC 00000006\n20000000\n\n"

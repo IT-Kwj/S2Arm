@@ -370,6 +370,8 @@
     <string name="cheats_shared_warn_title">Truco compartido por otro jugador</string>
     <string name="cheats_shared_warn_message">Este truco lo compartió otro jugador y S2Arm no lo ha comprobado. Podría hacer que el juego falle o dañar tu partida guardada. ¿Activarlo de todos modos?</string>
     <string name="cheats_shared_warn_on">Activar de todos modos</string>
+    <string name="cheats_memw_warn_title">Este truco escribe en la memoria del juego</string>
+    <string name="cheats_memw_warn_message">Este truco escribe datos en la memoria del juego. Podría dañar tu partida guardada, y una partida dañada no se puede reparar. ¿Activarlo de todos modos?</string>
     <string name="cheats_footer_empty">Aún no hay archivos de trucos. Toca «Importar .txt».</string>
     <string name="cheats_status_modifies_code">Modifica el código del juego, por lo que no puede ejecutarse al importarse en el teléfono</string>
     <string name="cheats_file_status">%1$s · %2$s</string>

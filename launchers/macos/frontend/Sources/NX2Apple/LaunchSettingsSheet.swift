@@ -61,6 +61,7 @@ struct LaunchCheat: Identifiable {
     let license: String
     let status: String
     let fixed: Bool   // 写死地址（pack/jobs/cheats.py fixed_address）：标「地址写死，可能不生效」
+    let memw: Bool    // 编进包、把读内存换成了写内存（pack/cpatch.py cheat_memw，服务层状态）：打开前单独提示会写游戏内存、可能写坏存档，不拦
     let shared: Bool  // 玩家分享、未验证（补丁库「玩家分享」上游，pack/jobs/cheats.py PLAYER_REPO）：打开前提示一句可能坏存档，不拦
 
     init?(_ raw: [String: Any]) {
@@ -68,7 +69,7 @@ struct LaunchCheat: Identifiable {
         id = key; name = raw["name"] as? String ?? key; enabled = raw["enabled"] as? Bool ?? false; ok = raw["ok"] as? Bool ?? false
         reason = raw["reason"] as? String ?? ""; fromLibrary = raw["from"] as? String == "library"; repo = raw["repo"] as? String ?? ""
         author = raw["author"] as? String ?? ""; license = raw["license"] as? String ?? ""; status = raw["status"] as? String ?? ""
-        fixed = raw["fixed"] as? Bool ?? false; shared = raw["shared"] as? Bool ?? false
+        fixed = raw["fixed"] as? Bool ?? false; shared = raw["shared"] as? Bool ?? false; memw = raw["memw"] as? Bool ?? false
     }
 }
 
@@ -174,6 +175,8 @@ struct LaunchSettingsSheet: View {
     @State private var settingsWrites = 0
     /// 待确认的玩家分享金手指 id（改走 SwiftUI .alert 挂在当前 sheet 上，避免在 Toggle 回调里同步 NSAlert.runModal() 导致 macOS 26/27 Liquid Glass 按钮文字空白）
     @State private var pendingSharedCheat: String?
+    /// 待确认的那条会写游戏内存（memw）：提示换成「会往游戏内存写数据」那一句
+    private var pendingMemw: Bool { pendingSharedCheat.flatMap { id in cheats.first(where: { $0.id == id })?.memw } ?? false }
 
     private var lang: String { loc.lang.sharedCode }
     private func t(_ id: String) -> String { BackendText.launcherText(id, language: lang) }
@@ -221,7 +224,7 @@ struct LaunchSettingsSheet: View {
             }
         }
         .launcherSheet()
-        .alert(t("display.cheats.shared.warn.title"),
+        .alert(t(pendingMemw ? "display.cheats.memw.warn.title" : "display.cheats.shared.warn.title"),
                isPresented: Binding(get: { pendingSharedCheat != nil }, set: { if !$0 { pendingSharedCheat = nil } })) {
             Button(t("display.cheats.shared.warn.on")) {
                 if let id = pendingSharedCheat {
@@ -231,7 +234,7 @@ struct LaunchSettingsSheet: View {
             }
             Button(t("action.cancel"), role: .cancel) { pendingSharedCheat = nil }
         } message: {
-            Text(t("display.cheats.shared.warn.message"))
+            Text(t(pendingMemw ? "display.cheats.memw.warn.message" : "display.cheats.shared.warn.message"))
         }
         .onExitCommand { dismiss() }
         .task(id: cheatsDirectory) { await watchCheats(in: cheatsDirectory) }
@@ -442,10 +445,10 @@ struct LaunchSettingsSheet: View {
         return parts.joined(separator: " · ")
     }
 
-    /// 打开玩家分享、未验证的条目前提示一句（可能坏存档），不拦：玩家点「仍然打开」照开
+    /// 打开玩家分享、未验证的条目或会写游戏内存的条目前提示一句（可能坏存档），不拦：玩家点「仍然打开」照开
     private func toggleCheat(_ id: String, _ on: Bool) {
         guard !cheatsHeld else { return }
-        if on, cheats.first(where: { $0.id == id })?.shared == true {
+        if on, let ch = cheats.first(where: { $0.id == id }), ch.shared || ch.memw {
             pendingSharedCheat = id
         } else {
             submit(["cheat." + id: on]) { await load(nil, cheats: [id: on]) }

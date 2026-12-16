@@ -28,6 +28,8 @@
 "cheats.shared.warn.title" = "Cheat shared by another player";
 "cheats.shared.warn.message" = "This cheat was shared by another player and hasn't been checked by S2Arm. It could make the game misbehave or damage your save. Turn it on anyway?";
 "cheats.shared.warn.on" = "Turn on anyway";
+"cheats.memw.warn.title" = "This cheat writes to game memory";
+"cheats.memw.warn.message" = "This cheat writes data into the game's memory. It could corrupt your save, and a corrupted save can't be repaired. Turn it on anyway?";
 "cheats.import.badItem" = "%@ (%@)";
 "cheats.import.failed" = "Some files weren’t imported";
 "cheats.import.failed.message" = "%@";

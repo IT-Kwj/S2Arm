@@ -35,6 +35,8 @@ final class Cheats {
     static final String ENABLED = "enabled.txt", STATUS = "status.txt", SOURCES = "sources.json";
     static final String UNNAMED = "未命名", MASTER = "主代码";   // 与 Cheats.cs 共用的条目名（开关键里照原样用），只在显示时换
     static final String ACTIVE = "生效中", PACKED = "生效中（编进游戏）", OFF = "关", MISMATCH = "版本不符";
+    /** 关着、编进包、且把读内存换成了写内存（服务层写，pack/cpatch.py cheat_memw）：打开前单独提示会写游戏内存、可能写坏存档，不拦。 */
+    static final String OFF_MEMW = "关（会写游戏内存）";
 
     private Cheats() {}
 

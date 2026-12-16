@@ -2245,6 +2245,8 @@
       {"id": "display.cheats.shared.warn.title", "zh-Hans": "其他玩家分享的金手指", "en": "Cheat shared by another player"},
       {"id": "display.cheats.shared.warn.message", "zh-Hans": "这条是其他玩家分享的，S2Arm 没验证过，可能让游戏出错或弄坏存档。仍要打开吗？", "en": "This cheat was shared by another player and hasn't been checked by S2Arm. It could make the game misbehave or damage your save. Turn it on anyway?"},
       {"id": "display.cheats.shared.warn.on", "zh-Hans": "仍然打开", "en": "Turn on anyway"},
+      {"id": "display.cheats.memw.warn.title", "zh-Hans": "这条会写游戏内存", "en": "This cheat writes to game memory"},
+      {"id": "display.cheats.memw.warn.message", "zh-Hans": "这条会往游戏内存写数据，可能把存档写坏，坏了修不回来。仍要打开吗？", "en": "This cheat writes data into the game's memory. It could corrupt your save, and a corrupted save can't be repaired. Turn it on anyway?"},
       {"id": "save.previous.ask.title", "zh-Hans": "这款上次没能正常读存档，要回到上一份存档吗？", "en": "This game couldn’t load its save last time. Go back to the previous save?"},
       {"id": "save.previous.ask.crash", "zh-Hans": "上一局一开始就退出了。回到上一份后也能随时换回来。", "en": "The last session quit right at the start. You can switch back at any time."},
       {"id": "save.previous.ask.guard", "zh-Hans": "上一局保存时有一次存档没核对上。回到上一份后也能随时换回来。", "en": "A save check didn’t match during the last session. You can switch back at any time."},
