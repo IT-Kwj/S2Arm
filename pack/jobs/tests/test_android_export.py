@@ -648,25 +648,9 @@ class ResumablePushTests(unittest.TestCase):
         self.calls = []
         self.dead = None         # exec-in 累计收满这么多字节后再也写不进去、也不报错（#3175 玩家的样子）
         self.sync_ok = True      # adb push 这条路通不通（接到 .part 上的字节也计进 sent）
-        self.direct_corrupt = False   # 整文件直接 push 到 .part 时写坏首字节（验证失败要回落分块修复）
         self.append_error = ""   # 手机上往 .part 接的那条 cat 报的错
         self.chunk = mock.patch.object(android_export, "PUSH_CHUNK", 1 << 20)
         self.chunk.start(); self.addCleanup(self.chunk.stop)
-        self.channel_patch = mock.patch.object(android_export, "choose_push_channel", return_value=("SER1", "exec-in"))
-        self.channel = self.channel_patch.start(); self.addCleanup(self.channel_patch.stop)
-        # 旧的分块 / 续传 / 坏块用例默认走 push_resumable（direct 返回回落）；直接流式用例自己把 direct_enabled 置真
-        self.direct_enabled = False
-        self._real_push_direct = android_export.push_direct
-        self.direct_mode = "push"
-        def direct_route(*a, **kw):
-            if not self.direct_enabled:
-                return android_export._FALLBACK
-            if self.direct_mode == "exec-in":
-                kw["method"] = "exec-in"
-            return self._real_push_direct(*a, **kw)
-        self.direct_patch = mock.patch.object(android_export, "push_direct", side_effect=direct_route)
-        self.direct_patch.start(); self.addCleanup(self.direct_patch.stop)
-        self.direct_fail = False
         self.clock = 1000.0      # 假钟：只有 sleep 让它走，等多久不用真等
         for name, fake in (("sleep", self.fake_sleep), ("monotonic", lambda: self.clock)):
             p = mock.patch.object(android_export.time, name, side_effect=fake)
@@ -701,12 +685,7 @@ class ResumablePushTests(unittest.TestCase):
         if verb == "push":
             if not self.sync_ok:
                 return mock.Mock(returncode=1, stdout="", stderr=self.cut_text)
-            if self.direct_fail and cmd[5].endswith(".part"):
-                return mock.Mock(returncode=1, stdout="", stderr=self.cut_text)
-            data = bytearray(Path(cmd[4]).read_bytes())
-            if self.direct_corrupt and cmd[5].endswith(".part") and data:
-                data[0] ^= 0xff
-            self.fs[cmd[5]] = data
+            self.fs[cmd[5]] = bytearray(Path(cmd[4]).read_bytes())
             return mock.Mock(returncode=0, stdout="1 file pushed\n", stderr="")
         assert verb == "shell", cmd
         line = " ".join(cmd[4:])
@@ -749,9 +728,6 @@ class ResumablePushTests(unittest.TestCase):
             assert opt["bs"] == "1048576" and argv[4:7] == ["|", "head", "-c"] and argv[8:] == ["|", "sha256sum"], line
             off, n = int(opt["skip"]) << 20, int(argv[7])
             out = self.hashlib.sha256(bytes(self.fs.get(opt["if"], b"")[off:off + n])).hexdigest() + "  -\n"
-        elif argv[0] == "sha256sum":   # 整文件校验（直接推送路径）
-            data = bytes(self.fs.get(argv[1], b""))
-            out = self.hashlib.sha256(data).hexdigest() + "  " + argv[-1] + "\n"
         elif argv[0] == "truncate":   # truncate -s N 路径
             assert argv[1] == "-s", line
             del self.fs[argv[3]][int(argv[2]):]
@@ -769,26 +745,10 @@ class ResumablePushTests(unittest.TestCase):
     def fake_popen(self, cmd, **kw):
         import shlex
         cmd = [str(x) for x in cmd]
-        if cmd[3] == "push":   # adb_watch 起的 / 直接推送：输出写进给它的文件
-            if kw.get("stdout") is not None and hasattr(kw["stdout"], "write"):
-                r = self.fake_run(cmd)
-                kw["stdout"].write((r.stdout + r.stderr).encode())
-                return mock.Mock(returncode=r.returncode, wait=lambda timeout=None: r.returncode, poll=lambda: r.returncode)
-            return mock.Mock(returncode=1, wait=lambda timeout=None: 1, poll=lambda: 1, kill=lambda: None)
-        # 直接 exec-in 流（push_direct）：stdin 就是打开的本地文件，手机端 cat >> .part 直接落盘
-        if cmd[3] == "exec-in" and hasattr(kw.get("stdin"), "read"):
-            raw = cmd[4]
-            pid = android_export.PHONE_PID
-            head, tail = f"echo $$ > {pid}; {{ cat >> ", '; echo "rc=$?" >&2; } 2>' + android_export.PHONE_LOG + f"; rm -f {pid}"
-            argv = shlex.split(raw[len(head):-len(tail)]) if raw.startswith(head) and raw.endswith(tail) else []
-            self.calls.append("direct-exec-in")
-            if len(argv) == 1 and not self.direct_fail:
-                data = bytearray(kw["stdin"].read())
-                if self.direct_corrupt and argv[0].endswith(".part") and data:
-                    data[0] ^= 0xff
-                self.fs[argv[0]] = data
-            rc = 1 if self.direct_fail or len(argv) != 1 else 0
-            return mock.Mock(returncode=rc, wait=lambda timeout=None: rc, poll=lambda: rc, kill=lambda: None)
+        if cmd[3] == "push":   # adb_watch 起的：输出写进给它的文件
+            r = self.fake_run(cmd)
+            kw["stdout"].write((r.stdout + r.stderr).encode())
+            return mock.Mock(returncode=r.returncode, wait=lambda timeout=None: r.returncode, poll=lambda: r.returncode)
         assert cmd[3] == "exec-in", cmd
         # 照手机 sh 认原串：重定向符必须是没加引号的 >>（'>>' 在 sh 里是文件名，cat 会去读它、什么也不写）；exec-in 不回传远端退出码
         raw = cmd[4]
@@ -888,52 +848,6 @@ class ResumablePushTests(unittest.TestCase):
         self.assert_landed()
         self.assertEqual(self.sent, 3_700_000)
         self.assertEqual(self.calls[-1], "shell:monkey")
-
-    def test_auto_selected_push_method_is_used(self):
-        # 自动测速选了 adb push：正常路径整文件直接推 .part + 推送后哈希校验，不再分块走 exec-in，落地后拉起 App
-        self.channel.return_value = ("SER1", "push")
-        self.direct_enabled = True
-        self.push()
-        self.assert_landed()
-        self.assertEqual(self.calls.count("exec-in"), 0)
-        self.assertEqual(self.calls.count("shell:sha256sum"), 2)
-        self.assertEqual(self.calls.count("push"), 2)
-
-    def test_auto_selected_exec_in_uses_direct_streaming(self):
-        # 自动测速选了 exec-in：整文件直接经 exec-in 流进 .part（不用分块 dd / 包装临时文件），结束后两端哈希校验
-        self.channel.return_value = ("SER1", "exec-in")
-        self.direct_enabled = True
-        self.direct_mode = "exec-in"
-        self.push()
-        self.assert_landed()
-        self.assertEqual(self.calls.count("direct-exec-in"), 2)
-        self.assertEqual(self.calls.count("shell:sha256sum"), 2)
-        self.assertEqual(self.calls.count("shell:dd"), 0)
-
-    def test_direct_exec_in_failure_falls_back_to_chunk_resume(self):
-        self.channel.return_value = ("SER1", "exec-in")
-        self.direct_enabled = True
-        self.direct_mode = "exec-in"
-        self.direct_fail = True
-        self.push()
-        self.assert_landed()
-
-    def test_direct_push_with_existing_part_falls_back_to_resume(self):
-        have = self.img.read_bytes()[:500_000]
-        self.fs[self.part_name(self.img)] = bytearray(have)
-        self.channel.return_value = ("SER1", "push")
-        self.direct_enabled = True
-        self.push()
-        self.assert_landed()
-        self.assertEqual(self.sent, 3_000_000 - 500_000)   # 只有 .img 走分块续传；.s2arm 仍走直接推送
-
-    def test_direct_push_hash_mismatch_falls_back_to_chunk_repair(self):
-        self.direct_corrupt = True
-        self.channel.return_value = ("SER1", "push")
-        self.direct_enabled = True
-        self.push()
-        self.assert_landed()
-        self.assertGreater(self.sent, 0)
 
     def test_drop_mid_chunk_resumes_without_resending(self):
         # 第 1 块收 300 000 字节就断（有进展：直接接着送）；第 3 次一个字节没进（等设备重连再试）；第 4 次断在 10 字节
@@ -1193,66 +1107,6 @@ class ResumablePushTests(unittest.TestCase):
         self.push()
         self.assert_landed()
         self.assertTrue(any("重新传" in x for x in self.said), self.said)   # 进度会退回去，界面要说清
-
-
-class PushChannelTests(unittest.TestCase):
-    """自动选最快推送通道：同一台手机的 USB / 无线两条 adb 传输都测，每条传输上 exec-in 与 adb push 两种推法都测，
-    用实测耗时选最快的；读不到硬件号、探测失败、小文件都回退原序列号 + exec-in，不拦截推送。"""
-    def setUp(self):
-        import tempfile
-        t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup)
-        self.src = Path(t.name) / "game.img"
-        self.src.write_bytes(b"x" * 64)
-
-    def test_dual_transport_and_method_pick_measured_fastest(self):
-        times = {("USB", False): 0.30, ("USB", True): 0.50, ("WIFI", False): 0.80, ("WIFI", True): 0.20}
-        with mock.patch.object(android_export, "PUSH_PROBE", 64), mock.patch.object(android_export, "PUSH_PROBE_MIN", 1), \
-                mock.patch.object(android_export, "_candidate_transports", return_value=["USB", "WIFI"]), \
-                mock.patch.object(android_export, "_probe_upload", side_effect=lambda a, s, l, p, sync: times[(s, sync)]), \
-                contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(android_export.choose_push_channel("adb", "USB", self.src), ("WIFI", "push"))
-        times = {("USB", False): 0.20, ("USB", True): 0.90, ("WIFI", False): 0.80, ("WIFI", True): 0.70}
-        with mock.patch.object(android_export, "PUSH_PROBE", 64), mock.patch.object(android_export, "PUSH_PROBE_MIN", 1), \
-                mock.patch.object(android_export, "_candidate_transports", return_value=["USB", "WIFI"]), \
-                mock.patch.object(android_export, "_probe_upload", side_effect=lambda a, s, l, p, sync: times[(s, sync)]), \
-                contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(android_export.choose_push_channel("adb", "USB", self.src), ("USB", "exec-in"))
-
-    def test_probe_failure_falls_back_to_original_exec_in(self):
-        with mock.patch.object(android_export, "PUSH_PROBE", 64), mock.patch.object(android_export, "PUSH_PROBE_MIN", 1), \
-                mock.patch.object(android_export, "_candidate_transports", return_value=["SER1"]), \
-                mock.patch.object(android_export, "_probe_upload", return_value=None):
-            self.assertEqual(android_export.choose_push_channel("adb", "SER1", self.src), ("SER1", "exec-in"))
-        with mock.patch.object(android_export, "PUSH_PROBE", 4096), mock.patch.object(android_export, "PUSH_PROBE_MIN", 1 << 20):
-            self.assertEqual(android_export.choose_push_channel("adb", "SER1", self.src), ("SER1", "exec-in"))
-
-    def test_candidate_transports_keeps_only_same_hardware_id(self):
-        devices = [dict(serial="USB", state="device"), dict(serial="WIFI", state="device"), dict(serial="OTHER", state="device")]
-        ids = {"USB": "PHONE1", "WIFI": "PHONE1", "OTHER": "PHONE2"}
-        with mock.patch.object(android_export, "list_devices", return_value=devices), \
-                mock.patch.object(android_export, "_hardware_id", side_effect=lambda a, s: ids.get(s)):
-            self.assertEqual(android_export._candidate_transports("adb", "USB"), ["USB", "WIFI"])
-            self.assertEqual(android_export._candidate_transports("adb", "MISSING"), ["MISSING"])
-            ids["WIFI"] = "PHONE2"
-            self.assertEqual(android_export._candidate_transports("adb", "USB"), ["USB"])
-
-    def test_hardware_id_uses_standard_getprop_and_skips_placeholders(self):
-        answers = iter([(0, "unknown\n"), (0, "ABC123\n")])
-        with mock.patch.object(android_export, "_adb", side_effect=lambda *a, **k: next(answers)):
-            self.assertEqual(android_export._hardware_id("adb", "S"), "ABC123")
-        with mock.patch.object(android_export, "_adb", return_value=(0, "0123456789abcdef\n")):
-            self.assertIsNone(android_export._hardware_id("adb", "S"))
-
-    def test_probe_file_is_incompressible(self):
-        # adb push 可能压缩传输：试探文件若是重复字节会把 push 测得虚快（8 MiB 重复 0.25 s / 随机 1.15 s），必须用不可压缩数据
-        import zlib
-        path = android_export._write_probe_file(64 << 10)
-        try:
-            data = path.read_bytes()
-        finally:
-            path.unlink()
-        self.assertEqual(len(data), 64 << 10)
-        self.assertGreater(len(zlib.compress(data)), (64 << 10) * 0.9)
 
 
 @unittest.skipIf(os.name == "nt", "替身用 sh 执行手机上那条命令")
