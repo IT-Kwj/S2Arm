@@ -138,6 +138,7 @@ struct nvk_prog_warm_stats {
     uint64_t loaded;      // 最近成功 load 接纳的磁盘条数（含与本局记录重合项）
     uint64_t rejected;    // 最近成功 load 逐条过滤/容量排除的条数；整份失败不改统计
     uint64_t recorded;    // 本局 note 收下的条数
+    uint64_t changed;     // 本局 note 改了清单载荷的次数（新收 / 载荷改写 / 顶掉冷条目；只碰热度的不算）：成批落盘按它数新内容（nvn_warm.c）
     uint64_t built;       // 预热带发布成功的条数
     uint64_t failed;      // 预热带失败的条数
     uint64_t retried;     // 返回 1 等待编译的条数
