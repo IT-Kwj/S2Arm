@@ -735,6 +735,7 @@ struct nvn_gpu_cmd_s {
     uint32_t refseen_hits;           // 本段备忘命中的次数（只给宿主用例读：nvn_gpu_vk_test_cmd_refseen_hits）
     struct vk_staging *staging;
     uint32_t nstaging, scap;
+    uint64_t stg_bytes;              // 本段挂着的暂存块字节合计（段完成才还）：回放层按它把前置段攒到上限就先交（nvn_gpu_cmd_staging_bytes）
     struct nvn_gpu_buf_s *arena;
     uint64_t arena_used, arena_cap;
     nvn_gpu_slice deswizzle_scratch;   // GPU 中间输出，拷到贴图后可在本段重用；由 arena 持有到段完成
@@ -5571,8 +5572,12 @@ static struct nvn_gpu_buf_s *new_staging(struct nvn_gpu_cmd_s *c, uint64_t reque
         c->scap = n;
     }
     c->staging[c->nstaging++].buf = b;
+    c->stg_bytes += b->bytes;
     return b;
 }
+
+// 段里挂了多少暂存（契约见 nvn_backend.h）：录制线程独占这个段，读写都在同一线程，不加锁
+uint64_t nvn_gpu_cmd_staging_bytes(nvn_gpu_cmd ch) { return ch ? ((struct nvn_gpu_cmd_s *)ch)->stg_bytes : 0; }
 
 // 会话开启预热段级热池（debug.s2a.nvk_seg_prewarm，缺省 1；nvk_stg_pretouch=0 同关，保冷起步单测）：
 // 1) g_seg_cmd：8 组命令池 + 主命令缓冲，消除首景连续开段的冷建池；
