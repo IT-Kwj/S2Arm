@@ -663,10 +663,10 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
                     nvn_plat_log(NVN_PLAT_LOG_INFO, "present", b); }
                 if (nvn_gpu_thin_take) {   // 薄通道（常开计数）：a 空通道整段不开（nvk_thin_empty）；b 挂起清除单独落地的原因、纯清除通道改通道外清（nvk_thin_clear）；c 第一笔整片盖满的颜色不载入（nvk_thin_fs）
                     uint64_t q[12] = {0}; nvn_gpu_thin_take(q);
-                    snprintf(b, sizeof b, "分时（薄通道，每帧）：空通道不开 %.1f 段（省掉载入 %.1f 面、保存 %.1f 面，共 %.0f KB）；挂起清除单独落地 %.1f 组（提交收尾 %.1f、通道外操作 %.1f、被读 %.1f、换到别名目标 %.1f、挂起表满 %.1f），其中改通道外清 %.1f 个（省掉白载入 %.1f 面）；第一笔整片盖满的颜色不载入 %.1f 面 %.0f KB（候选笔 %.1f：状态不行 %.1f、位置判不出 %.1f、没盖满 %.1f）",
+                    snprintf(b, sizeof b, "分时（薄通道，每帧）：空通道不开 %.1f 段（省掉载入 %.1f 面、保存 %.1f 面，共 %.0f KB）；挂起清除单独落地 %.1f 组（提交收尾 %.1f、通道外操作 %.1f、被读 %.1f、换到别名目标 %.1f、挂起表满 %.1f；通道外操作按资源放过 %.1f），其中改通道外清 %.1f 个（省掉白载入 %.1f 面）；第一笔整片盖满的颜色不载入 %.1f 面 %.0f KB（候选笔 %.1f：状态不行 %.1f、位置判不出 %.1f、没盖满 %.1f）",
                              (double)q[0] / f, (double)q[1] / f, (double)q[2] / f, (double)q[3] / f,
                              (double)(pf[RP_PERF_P_LAND_SUBMIT] + pf[RP_PERF_P_LAND_OUT] + pf[RP_PERF_P_LAND_READ] + pf[RP_PERF_P_LAND_ALIAS] + pf[RP_PERF_P_LAND_FULL]) / f,
-                             (double)pf[RP_PERF_P_LAND_SUBMIT] / f, (double)pf[RP_PERF_P_LAND_OUT] / f, (double)pf[RP_PERF_P_LAND_READ] / f, (double)pf[RP_PERF_P_LAND_ALIAS] / f, (double)pf[RP_PERF_P_LAND_FULL] / f,
+                             (double)pf[RP_PERF_P_LAND_SUBMIT] / f, (double)pf[RP_PERF_P_LAND_OUT] / f, (double)pf[RP_PERF_P_LAND_READ] / f, (double)pf[RP_PERF_P_LAND_ALIAS] / f, (double)pf[RP_PERF_P_LAND_FULL] / f, (double)pf[RP_PERF_P_LAND_SPARED] / f,
                              (double)pf[RP_PERF_P_THIN_CLR] / f, (double)pf[RP_PERF_P_THIN_CLR_LOADS] / f,
                              (double)q[8] / f, (double)q[9] / f, (double)q[4] / f, (double)q[5] / f, (double)q[6] / f, (double)q[7] / f);
                     nvn_plat_log(NVN_PLAT_LOG_INFO, "present", b); }

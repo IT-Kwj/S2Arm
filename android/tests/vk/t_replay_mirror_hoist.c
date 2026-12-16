@@ -89,6 +89,7 @@ void rp_pass_end(nvn_gpu_cmd c) {
     if (pass_open) { nvn_gpu_pass_end(c); pass_open = 0; }
 }
 void rp_pass_flush(nvn_gpu_cmd c) { rp_pass_end(c); }
+void rp_pass_flush_for(nvn_gpu_cmd c,const tex_t*const*texs,int ntex,const uint64_t*spans,int nspan,const rp_pass_read*reads,int nread){(void)texs;(void)ntex;(void)spans;(void)nspan;(void)reads;(void)nread;rp_pass_flush(c);}   // 替身：按资源落地不在这里测，一律整体落地（同旧行为）
 
 enum { WIDTH = 4, HEIGHT = 4 };
 static void write_vertices(uint8_t *dst, int green) {
