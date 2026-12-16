@@ -1,6 +1,7 @@
 """Mac preparation/launch adapter. All engine transformations stay in S2Arm."""
 from __future__ import annotations
 import contextlib
+import errno
 import hashlib
 import importlib.util
 import json
@@ -790,19 +791,32 @@ def _img(c):
 
 def parked_romfs(c, extraction, files=None):
     """解包的 romfs.std 腾进了 IMG、IMG 还在原处且没换（大小、修改时间同指针）、段长同快照 → 指针；否则 None"""
+    return _parked(extraction, files)[0]
+
+
+def parked_why(c, extraction, files=None):
+    """腾过（有指针、romfs.std 不在）但拷回不了 → 一句真原因（IMG 被删 / 被换 / 段长对不上）；没腾过或拷得回 → None"""
+    return _parked(extraction, files)[1]
+
+
+def _parked(extraction, files):
     extraction = Path(extraction)
-    if (extraction / STD).exists():
-        return None
+    if (extraction / STD).exists() or not (extraction / PARKED).is_file():
+        return None, None
     p = read(extraction / PARKED, None)
     try:
-        st = os.stat(p["img"])
+        img = p["img"]
+        try:
+            st = os.stat(img)
+        except OSError as error:
+            return None, f"游戏 IMG {img} 不在了（{error.strerror}）"  # 非玩家句
         if st.st_size != p["imgSize"] or st.st_mtime_ns != p["imgMtimeNs"]:
-            return None
+            return None, f"游戏 IMG {img} 腾之后被换过（大小 {p['imgSize']}→{st.st_size}，修改时间变了）"  # 非玩家句
         if files is not None and files.get(STD, [None])[0] != p["length"]:
-            return None
-        return p
-    except (OSError, TypeError, KeyError):
-        return None
+            return None, f"解包快照记的 RomFS 长度与 IMG 段长 {p['length']} 对不上"  # 非玩家句
+        return p, None
+    except (TypeError, KeyError) as error:
+        return None, f"RomFS 指针记录坏了（{error!r}）"  # 非玩家句
 
 
 def _same_bytes(a, a_at, b, b_at, length):
@@ -859,19 +873,21 @@ def park_root_std(c, version, extraction):
 
 
 def restore_romfs(c, extraction, p):
-    """把腾进 IMG 的 RomFS 段拷回解包 romfs.std（同目录临时名写完改名，修改时间设回腾之前那份）→ 字节数"""
+    """把腾进 IMG 的 RomFS 段拷回解包 romfs.std（同目录临时名写完改名，修改时间设回腾之前那份）→ 字节数。
+    拷回失败照实报（盘满 / 读写错，带原句），不退回重解原件：退回会把真问题（IMG 坏、盘坏）藏起来"""
     extraction = Path(extraction)
     c.emit("message", f"从这款的游戏 IMG 取回 RomFS（{p['length'] / 1e9:.1f} GB，不重新解包原件）")
     tmp = extraction / (STD + ".part")
-    tmp.unlink(missing_ok=True)
+    t0 = time.monotonic()
     try:
+        tmp.unlink(missing_ok=True)
         with open(p["img"], "rb") as src, open(tmp, "xb") as dst:
             at, left, block = p["offset"], p["length"], 8 << 20
             while left:
                 c.check()
                 b = os.pread(src.fileno(), min(block, left), at)
                 if not b:
-                    raise Failure("游戏 IMG 比记录的短，取不回 RomFS")  # 非玩家句
+                    raise OSError(errno.EIO, f"游戏 IMG 在偏移 {at} 提前读完，比记录的短 {left} 字节", p["img"])  # 非玩家句
                 dst.write(b)
                 at += len(b)
                 left -= len(b)
@@ -879,9 +895,15 @@ def restore_romfs(c, extraction, p):
             os.fsync(dst.fileno())
         os.utime(tmp, ns=(time.time_ns(), p["mtimeNs"]))
         os.replace(tmp, extraction / STD)
+    except OSError as error:
+        code = "disk_full" if error.errno == errno.ENOSPC else "disk_io_error"
+        raise Failure(f"从游戏 IMG 拷回 RomFS 失败：{error.strerror or error}（{error.filename or p['img']}）", code=code,  # 非玩家句
+                      internal=f"restore_romfs {p['img']} 偏移 {p['offset']} 长 {p['length']}：{error!r}") from error  # 非玩家句
     finally:
         tmp.unlink(missing_ok=True)
     (extraction / PARKED).unlink(missing_ok=True)
+    dt = time.monotonic() - t0
+    print(f"[s2a] RomFS 从 IMG 拷回 {p['length'] / 1e9:.2f} GB / {dt:.1f} 秒（{p['length'] / 1e9 / max(dt, 1e-3):.2f} GB/s）", file=sys.stderr, flush=True)  # 非玩家句
     return p["length"]
 
 
@@ -1037,6 +1059,10 @@ def ensure_extract(c, game, packages, env, logs, valid=None, prefetch=False):
         valid = extract_valid(c, game, parked=True)
     ms.reuse(c, "unpack", valid)   # 打 iPhone 包在这一步开始后才判：当场改标、重发计划
     ms.enter(c, "unpack")
+    why = None if valid else parked_why(c, extraction)
+    if why:   # RomFS 腾进过 IMG、现在拷不回：不悄悄重解，黄字写明原因再重解原件
+        print(f"[s2a] RomFS 拷不回：{why}；这次重新解包原件", file=sys.stderr, flush=True)  # 非玩家句
+        c.diagnostic("游戏 IMG 取不回 RomFS，这次重新解包原件：" + why, code="romfs_restore_unavailable", severity="warning")  # 非玩家句
     if not valid and extraction.exists():
         from library import _rmtree, drop_kept_mark
         drop_kept_mark(c, game["id"])
