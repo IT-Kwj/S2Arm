@@ -39,6 +39,8 @@ int main(void) { @autoreleasepool {
     if (off) {
         tex_t a; make(&a, gpu, 0, 1480, 832, NVN_FORMAT_RGBA8);
         CHECK(rh_texture(&a, tex_desc(&a, 0)) == nil, "开关关：rh_texture 不进堆");
+        id<MTLTexture> direct = pkg_alloc_texture(&a, tex_desc(&a, 1), nil, 1);
+        CHECK(direct && !direct.heap && !g_rh_made, "关闭回收时首次整面清除也独立分配");
         id<MTLTexture> m = tex_mtl(&a); CHECK(m && !m.heap && g_rh_made == 0, "经 tex_mtl 建的目标自己一次分配（有贴图 %d、没有堆 %d、新建堆 %llu）", m != nil, m && !m.heap, (unsigned long long)g_rh_made);
         printf("%s t_nvn_rt_recycle: %u checks %u failures\n", failures ? "✗" : "✓", checks, failures); return failures != 0;
     }
@@ -90,6 +92,28 @@ int main(void) { @autoreleasepool {
         id<MTLTexture> n = rs_rescale_to(m, 2.0, "单测");
         CHECK(n && n != m && n.width == 1280 && n.height == 720 && n.heap && g_rh_made == 4,
               "⑧ 内部分辨率换存储：新存储 %lux%lu（期望 1280x720）建在回收堆里 %d、新建堆 %llu（期望 4）", (unsigned long)n.width, (unsigned long)n.height, n && n.heap, (unsigned long long)g_rh_made);
+    }
+    {   // ⑨ 经页表解析的目标，只有开遍整面清除才和 GPU 目标一样回收。
+        tex_t a; make(&a, gpu, 56u << 20, 512, 256, NVN_FORMAT_R8);
+        id<MTLTexture> normal = pkg_alloc_texture(&a, tex_desc(&a, 1), nil, 0);
+        CHECK(normal && !normal.heap, "普通首传仍独立分配");
+        CHECK(pkg_alloc_texture(&a, tex_desc(&a, 1), normal, 1) == normal, "已有同形空闲贴图优先");
+        uint64_t reuses = g_rh_reused;
+        void *old = NULL;
+        @autoreleasepool {
+            id<MTLTexture> m = pkg_alloc_texture(&a, tex_desc(&a, 1), nil, 1);
+            old = (__bridge void *)m.heap;
+            CHECK(m && old, "确定整面清除的目标使用可回收堆");
+        }
+        id<MTLTexture> next = pkg_alloc_texture(&a, tex_desc(&a, 1), nil, 1);
+        CHECK(next && old && (__bridge void *)next.heap == old && g_rh_reused == reuses + 1, "释放后下一份目标复用同一堆");
+        if (next) { res_add(next); res_commit(); }   // 堆的登记先排队，在提交时才可查。
+        CHECK(next.heap && [g_res containsAllocation:next.heap] && !tracked(next), "复用后由堆保持驻留");
+        id<MTLTexture> other = pkg_alloc_texture(&a, tex_desc(&a, 1), nil, 1);
+        CHECK(other.heap && other.heap != next.heap, "仍在使用的堆不能交给第二张贴图");
+        a.pool = cpu;
+        id<MTLTexture> host = pkg_alloc_texture(&a, tex_desc(&a, 1), nil, 1);
+        CHECK(host && !host.heap, "CPU 可见池仍独立分配");
     }
     printf("%s t_nvn_rt_recycle: %u checks %u failures\n", failures ? "✗" : "✓", checks, failures);
     return failures != 0;
