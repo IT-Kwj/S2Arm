@@ -930,6 +930,8 @@
 "onphonePack.fail.detail" = "couldn’t read or write %s";
 "onphonePack.fail.python" = "the packing tools in this app couldn’t start (details are in the diagnostic report)";
 "onphonePack.note.noCert" = "There’s no signing certificate on this iPhone yet. Before you start the game, import one in Settings → Signing certificate.";
+"onphonePack.note.noSeed" = "No internet connection, so the cloud pipeline seed wasn’t downloaded. The game may stutter more the first time you play; packing again while online improves this.";
+"onphonePack.note.seedSlow" = "The network was too slow to download the cloud pipeline seed. The game may stutter more the first time you play; packing again on a better connection improves this.";
 "onphonePack.note.signFailed" = "Not signed yet: %s. S2Arm tries again when you start the game.";
 "onphonePack.note.noPrecompile" = "No shaders were precompiled this time, so the first play will stutter. Reason: %s";
 "onphonePack.bg.title" = "Packing “%@”";

@@ -930,6 +930,8 @@
 "onphonePack.fail.detail" = "读写 %s 失败";
 "onphonePack.fail.python" = "这份 App 里的出包组件起不来（详情在诊断包里）";
 "onphonePack.note.noCert" = "这台 iPhone 上还没有签名证书：开始游戏前，到设置 →「签名证书」导入一张。";
+"onphonePack.note.noSeed" = "没联网，未取到云端管线种子：首次进游戏可能较卡，联网后重新出包可改善。";
+"onphonePack.note.seedSlow" = "网络太慢，没取到云端管线种子：首次进游戏可能较卡，网络好时重新出包可改善。";
 "onphonePack.note.signFailed" = "还没签上：%s。开始游戏时会再签一次。";
 "onphonePack.note.noPrecompile" = "本次没有预编，首次游玩会卡顿，原因：%s";
 "onphonePack.bg.title" = "正在出包：「%@」";

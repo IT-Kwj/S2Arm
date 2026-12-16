@@ -924,6 +924,8 @@
 "onphonePack.fail.detail" = "%s を読み書きできませんでした";
 "onphonePack.fail.python" = "このアプリのパッケージ化ツールを起動できませんでした（詳細は診断レポートにあります）";
 "onphonePack.note.noCert" = "この iPhone にはまだ署名証明書がありません。ゲームを始める前に、設定 →「署名証明書」で読み込んでください。";
+"onphonePack.note.noSeed" = "インターネットに接続されていないため、クラウドのパイプラインシードを取得できませんでした。初回プレイ時にカクつくことがあります。オンラインで再パックすると改善します。";
+"onphonePack.note.seedSlow" = "ネットワークが遅く、クラウドのパイプラインシードを取得できませんでした。初回プレイ時にカクつくことがあります。回線の良いときに再パックすると改善します。";
 "onphonePack.note.signFailed" = "まだ署名されていません：%s。ゲーム開始時にもう一度試します。";
 "onphonePack.note.noPrecompile" = "今回はシェーダーを事前コンパイルしていないため、初回プレイはカクつきます。原因：%s";
 "onphonePack.bg.title" = "「%@」をパッケージ化中";

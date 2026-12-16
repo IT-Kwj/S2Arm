@@ -930,6 +930,8 @@
 "onphonePack.fail.detail" = "讀寫 %s 失敗";
 "onphonePack.fail.python" = "這份 App 裡的出包元件起不來（詳情在診斷包裡）";
 "onphonePack.note.noCert" = "這台 iPhone 上還沒有簽名憑證：開始遊戲前，到設定 →「簽名憑證」匯入一張。";
+"onphonePack.note.noSeed" = "沒連網，未取得雲端管線種子：首次進遊戲可能較卡，連網後重新出包可改善。";
+"onphonePack.note.seedSlow" = "網路太慢，沒取得雲端管線種子：首次進遊戲可能較卡，網路好時重新出包可改善。";
 "onphonePack.note.signFailed" = "還沒簽上：%s。開始遊戲時會再簽一次。";
 "onphonePack.note.noPrecompile" = "本次沒有預編，首次遊玩會卡頓，原因：%s";
 "onphonePack.bg.title" = "正在出包：「%@」";
