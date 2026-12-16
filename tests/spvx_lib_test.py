@@ -21,6 +21,27 @@ def harden(lib, spv):
     return out
 
 
+def static_ubo(lib, path):
+    # 同一支原创片元，保留两处读取，只把第一处的动态下标换成已有的常量。
+    spv = words(path)
+    chains, capacity = [], None
+    i = 5
+    while i < len(spv):
+        n, op = spv[i] >> 16, spv[i] & 65535
+        if op == 65 and n == 6:  # OpAccessChain ..., fp_c4, 0, index
+            chains.append(i + 5)
+        if op == 43 and n == 4 and spv[i + 3] == 4096:  # OpConstant
+            capacity = spv[i + 2]
+        i += n
+    assert len(chains) == 2 and capacity is not None
+    spv[chains[0]] = spv[chains[1]]  # 两次均读 data[2]，没有活跃的界长表引用
+    if harden(lib, spv) is not None:
+        raise AssertionError("纯静态读取仍带未使用的界长表")
+    spv[chains[0]] = capacity  # data[4096] 超过声明，即使是常量也必须保留钳位
+    if not harden(lib, spv):
+        raise AssertionError("超声明上界的常量读取漏掉钳位")
+
+
 def main():
     os.environ.pop("NXGAL_BOUNDS_COUNT", None)   # 计数关（缺省、出包口径）；计数开会多插收尾，金样不含
     lib = ctypes.CDLL(sys.argv[1])
@@ -46,6 +67,8 @@ def main():
             flipped[len(flipped) // 2] ^= 1
             if flipped == got:
                 raise AssertionError("negative control failed: a one-word-corrupted expectation still matched " + case.name)
+    static_ubo(lib, Path(sys.argv[2]) / "frag_ubo.spv.hex")
+    print("✓ 直连常量缓冲：声明内的纯静态读免去无用表，超声明的静态读保留钳位")
     ok = not bad and len(cases) == 5
     print(("✓" if ok else "✗") + f" SPIR-V 加固：期望 5 支 SPIR-V 与金样逐字节相同（加固 4 / 原样 1）、一字错的金样被拒 → 真结果 "
           f"{len(cases) - len(bad)}/{len(cases)} 相同（加固 {kinds['hardened']} / 原样 {kinds['unchanged']}）"

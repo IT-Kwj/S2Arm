@@ -1,5 +1,5 @@
 // 出库链移进 C#（11-01 出包线）：c1 越界核查表（translator/c1_guard.py）+ 常量读范围表（cb_extent.py）的现行出库口径（cb_extent.py --both：both_jobs / both_of / 两张表），
-//   输出与旧 Python 逐字节相同。规则说明见两个 Python 文件头；这里只记移植上的语义对齐：
+//   以旧 Python 为基线，另对可证明边界的循环下标给出常量槽整段读界（见 Counters）。规则说明见两个 Python 文件头；这里只记移植上的语义对齐：
 //   - 正则：Python str 模式的 \w \s \d \b 都是 Unicode 语义，.NET 的不完全一样，统一换成显式写法（W / S / B 三个片段）：
 //     \w = 字母或数字类（str.isalnum）或 _ → [\p{L}\p{N}_]；\s = str.isspace，比 .NET \s 多 \x1c-\x1f；\d 两边都是 \p{Nd}；\b 用 W 写成前后看。
 //     pattern.match(s, pos) 用 \G 锚定；fullmatch 用 ^(?:…)\z（.NET 的 $ 会放过结尾换行）。str.strip / isalnum 同样按 Python 的字符集手写。
@@ -150,6 +150,10 @@ static class C1Cb
     {
         readonly Dictionary<string, (string Kind, string Text)> definitions;
         readonly Dictionary<string, Iv> memo = new();
+        // 只在原分析没有整槽界时启用。循环界推导不借用无界整数的回绕、截断假设。
+        public Dictionary<string, Iv> Counters;
+        public bool UsedCounter;
+        static bool Fits(Iv v) => Known(v.L, v.H) && v.L >= 0 && v.H >= v.L && v.H <= int.MaxValue;
         readonly Dictionary<string, object> tokCache;
         readonly int lim;   // PyLimit - 进 Interval 之前的帧
         int depth, frames, top;
@@ -167,6 +171,7 @@ static class C1Cb
             Enter();
             try
             {
+                if (Counters != null && Counters.TryGetValue(name, out var counter)) { UsedCounter = true; return counter; }
                 if (memo.TryGetValue(name, out var mv)) return mv;
                 if (!definitions.TryGetValue(name, out var def) || depth > 32) return Unb;
                 memo[name] = Unb;
@@ -174,7 +179,12 @@ static class C1Cb
                 Iv value;
                 try { value = Expression(def.Text); }
                 finally { depth--; }
-                if (def.Kind == "bool") value = new Iv(0, 1);
+                if (Counters != null)
+                {
+                    if (def.Kind == "uint" && !Fits(value)) value = new Iv(0, null);   // 只可用作 min 的上限
+                    else if (def.Kind is not ("uint" or "int") || !Fits(value)) value = Unb;
+                }
+                else if (def.Kind == "bool") value = new Iv(0, 1);
                 else if (def.Kind.StartsWith('u')) { Probe(1); if (!(Known(value.L) && value.L.Value >= 0)) value = new Iv(0, null); }   // known()
                 memo[name] = value;
                 return value;
@@ -222,6 +232,7 @@ static class C1Cb
             {
                 var cond = Binary_(1);
                 if (Peek() != "?") return cond;
+                if (Counters != null) return Unb;
                 Take("?"); var a = Ternary(); Take(":"); var b = Ternary();
                 Probe(1);   // known()
                 return new Iv(Known(a.L, b.L) ? Min(a.L.Value, b.L.Value) : null, Known(a.H, b.H) ? Max(a.H.Value, b.H.Value) : null);
@@ -239,7 +250,10 @@ static class C1Cb
                 {
                     var op = Take(); var right = Binary_(Binary[op] + 1);
                     Probe(op is "||" or "&&" or "==" or "!=" or "<" or ">" or "<=" or ">=" ? 1 : 2);   // combine（除比较外再调 known）
+                    if (Counters != null && (!Fits(left) || !Fits(right) || op is not ("+" or "-" or "*" or "<<" or ">>") ||
+                        (op is "<<" or ">>" && right.H > 30))) return Unb;
                     left = Combine(op, left, right);
+                    if (Counters != null && !Fits(left)) return Unb;
                 }
                 return left;
             }
@@ -288,6 +302,7 @@ static class C1Cb
             try
             {
                 var t = Peek();
+                if (Counters != null && t is "-" or "!" or "~" or "*") throw new PyValueError();
                 if (t == "-") { Take(); var v = Unary(); Probe(1); return new Iv(Known(v.H) ? -v.H : null, Known(v.L) ? -v.L : null); }
                 if (t == "+") { Take(); return Unary(); }
                 if (t == "!") { Take(); Unary(); return new Iv(0, 1); }
@@ -321,7 +336,7 @@ static class C1Cb
                 var t = Take();
                 if (t == "(") { var v = Ternary(); Take(")"); return v; }
                 Probe(2);   // re.fullmatch → _compile
-                if (IntLit.IsMatch(t)) { var v = ParseInt(t); return new Iv(v, v); }
+                if (IntLit.IsMatch(t)) { var v = ParseInt(t); return Counters != null && v > int.MaxValue ? Unb : new Iv(v, v); }
                 if (FloatLit.IsMatch(t)) return Unb;
                 if (!Ident.IsMatch(t)) throw new PyValueError();
                 if (Peek() == "(")
@@ -353,6 +368,13 @@ static class C1Cb
             Enter();
             try
             {
+                if (Counters != null)
+                {
+                    if (name is "uint" or "int" && args.Count == 1 && Fits(args[0])) return args[0];
+                    // 直连库的动态读取用 min(计算出的下标, 本笔槽长 - 1) 钳位。两项非负，任一已证上界就足够。
+                    if (name != "min" || args.Count != 2 || !Known(args[0].L, args[1].L) ||
+                        args[0].L < 0 || args[1].L < 0 || (!Fits(args[0]) && !Fits(args[1]))) return Unb;
+                }
                 if (name == "as_type_u" && args.Count == 1) return new Iv(0, null);
                 if ((name == "int" || name == "uint" || name == "short" || name == "ushort" || name == "long" || name == "ulong") && args.Count == 1)
                 {
@@ -576,9 +598,90 @@ static class C1Cb
         return o;
     }
 
+    // SPIRV-Cross 的一类计数循环把迭代值拆成两个临时量。每轮头一句 i = next，末句
+    // next = i ± 1，出口比较的仍是 i。break 只会提前退出，循环外用 i 也在同一闭区间内。
+    // 只认完整形状。主入口、深度变体、几何捕获可能复用编号，须逐处相符，不能只信第一处。
+    static readonly Regex LoopHead = new(
+        @"(?m)^[ \t]*int (?<next>_[0-9]+) = (?<first>0|[1-9][0-9]*);\s*int (?<i>_[0-9]+);\s*do\s*\{\s*\k<i> = \k<next>;", O);
+    static readonly Regex LoopTail = new(
+        @"\G(?<next>_[0-9]+) = (?<i>_[0-9]+) (?<step>\+ \(-1\)|- 1|\+ 1);\s*\} while \(!\(\k<i> (?<cmp><=|>=) (?<last>0|[1-9][0-9]*)\)\);", O);
+    static readonly Regex Flow = new(@"\b(?:goto|continue|switch|for|while|do)\b|#", O);
+    static readonly Regex TempUse = new(@"\b_[0-9]+\b", O);
+    static readonly Regex ValueMin = new(@"\bmin\((_[0-9]+), (_[0-9]+)\)", O);
+    static bool EndsInToken(ReadOnlySpan<char> prefix, string token)
+        => prefix.EndsWith(token, StringComparison.Ordinal) && (prefix.Length == token.Length || !PyIsWord(prefix[^(token.Length + 1)]));
+
+    static Dictionary<string, Iv> Counters(string s, Dictionary<string, (string Kind, string Text)> defs)
+    {
+        var bounds = new Dictionary<string, Iv>();
+        if (s.Contains("goto", StringComparison.Ordinal) || s.Contains("#define", StringComparison.Ordinal)) return bounds;
+        var known = new HashSet<int>();   // 两条声明、循环头赋值、步进与终止条件里出现的位置
+        var carries = new HashSet<string>();
+        var bad = new HashSet<string>();
+        foreach (Match head in LoopHead.Matches(s))
+        {
+            int start = head.Index + head.Length, brace = start, depth = 1;
+            for (; brace < s.Length; brace++)
+            {
+                if (s[brace] == '{') depth++;
+                if (s[brace] == '}' && --depth == 0) break;
+            }
+            if (brace >= s.Length || Flow.IsMatch(s.AsSpan(start, brace - start))) continue;
+            int step = s.LastIndexOf('\n', brace - 1);
+            if (step < start) continue;
+            while (step > start && char.IsWhiteSpace(s[step])) step--;
+            if (s[step] != ';') continue;
+            step = s.LastIndexOf('\n', step) + 1;
+            while (step < brace && char.IsWhiteSpace(s[step])) step++;
+            var tail = LoopTail.Match(s, step);
+            string next = head.Groups["next"].Value, i = head.Groups["i"].Value;
+            if (!tail.Success || next == i || next != tail.Groups["next"].Value || i != tail.Groups["i"].Value ||
+                !int.TryParse(head.Groups["first"].Value, out int first) || !int.TryParse(tail.Groups["last"].Value, out int last)) continue;
+            bool up = tail.Groups["step"].Value == "+ 1";
+            if (up != (tail.Groups["cmp"].Value == ">=") || (up ? first > last || last == int.MaxValue : first < last)) continue;
+            var bound = new Iv(Math.Min(first, last), Math.Max(first, last));
+            if (bounds.TryGetValue(i, out var old) && (bound.L != old.L || bound.H != old.H)) bad.Add(i);
+            bounds[i] = bound; carries.Add(next);
+            foreach (var hit in TempUse.EnumerateMatches(s.AsSpan(head.Index, head.Length))) known.Add(head.Index + hit.Index);
+            foreach (var hit in TempUse.EnumerateMatches(s.AsSpan(step, tail.Length))) known.Add(step + hit.Index);
+        }
+        if (bounds.Count == 0) return bounds;
+        foreach (Match min in ValueMin.Matches(s)) { known.Add(min.Groups[1].Index); known.Add(min.Groups[2].Index); }
+        // 循环量和据它算地址的中间量都不能被间接修改。除已识别的位置、唯一赋值定义外，
+        // 只收按值使用的算术操作数和标量转换。传址、传入别的函数、未识别的同名声明都退回。
+        foreach (var m in TempUse.EnumerateMatches(s))
+        {
+            if (known.Contains(m.Index)) continue;
+            string name = s.Substring(m.Index, m.Length);
+            if (carries.Contains(name)) { bounds.Clear(); return bounds; }
+            if (!bounds.ContainsKey(name) && !defs.ContainsKey(name)) continue;
+            var a = s.AsSpan(0, m.Index).TrimEnd();
+            var b = s.AsSpan(m.Index + m.Length).TrimStart();
+            if (a.EndsWith("&") || a.EndsWith("++") || a.EndsWith("--")) { bad.Add(name); continue; }
+            if (!bounds.ContainsKey(name) && b.StartsWith("= ") && defs.TryGetValue(name, out var def) && EndsInToken(a, def.Kind)) continue;
+            if (b.StartsWith("<< ") || b.StartsWith(">> ") || b.StartsWith("+ ") || b.StartsWith("- ") || b.StartsWith("* ") || b.StartsWith("& ")) continue;
+            if (b.StartsWith(")") && (EndsInToken(a, "float(") || EndsInToken(a, "int(") || EndsInToken(a, "uint("))) continue;
+            bad.Add(name);
+        }
+        foreach (string name in bad.Concat(carries)) { bounds.Remove(name); defs.Remove(name); }
+        return bounds;
+    }
+
     sealed class Ctx
     {
         public readonly string Source;
+        Dictionary<string, Iv> counters;
+        Dictionary<string, (string, string)> loopDefs;
+        public Iv LoopIndex(string index)
+        {
+            if (!Source.Contains("} while (!(", StringComparison.Ordinal)) return Unb;
+            counters ??= Counters(Source, loopDefs = new(Defs));   // 只过滤循环证明用的副本，不能影响其它读法和 c1 表
+            if (counters.Count == 0) return Unb;
+            var iv = new Interval(loopDefs, TokCache, PyBaseCb) { Counters = counters };
+            Iv v = iv.Expression(index);
+            iv.Done();
+            return iv.UsedCounter && Known(v.L, v.H) && v.L >= 0 && v.H >= v.L && v.H <= int.MaxValue ? v : Unb;
+        }
         Dictionary<string, (string, string)> defs;
         public readonly Dictionary<string, object> TokCache = new();
         public Ctx(string s) { Source = s; }
@@ -638,8 +741,13 @@ static class C1Cb
             foreach (var index in new HashSet<string>(reads))
             {
                 var v = c.Eval(index, PyBaseCb);
-                if (!Known(v.L, v.H) || v.L < 0) { high = null; continue; }   // 动态下标：整槽界不住（宿主按 gal_ubo_len 钳），接着看别的下标里常量能读多远
-                known = Max(known, v.H.Value);
+                if (!Known(v.L, v.H) || v.L < 0)
+                {
+                    if (high == null) continue;
+                    v = c.LoopIndex(index);
+                    if (!Known(v.H)) { high = null; continue; }
+                }
+                else known = Max(known, v.H.Value);   // 仍有无界读取时，c<reg> 只按旧口径给固定读取补零
                 if (high != null) high = Max(high.Value, v.H.Value);
             }
             // #1763 / #2237：同一槽里常量下标读到绑定之外（硬件读 0），而它又有动态下标所以不出整槽界：记下常量下标的上界，宿主绑定短于它时补零

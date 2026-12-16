@@ -91,6 +91,7 @@ typedef struct {
     uint32_t cst_v[512], cst_id[512]; int ncst;
     // 常量缓冲长度表（每集一个）
     uint32_t ubo_n[GAL_MAX_SETS], ulen_var[GAL_MAX_SETS], ulen_ptr_u32;
+    int ulen_used;    // 本支有钳位或写保护实际用到了常量缓冲长度
     int direct; uint8_t *cslot; uint32_t name_end, ann_beg; wbuf names;   // 直连口径（见文件头 ①）：cslot[变量] = 名字 <阶段>_c<N> 的 N + 1（0 = 不是）；新增 OpName 插在原名字段末尾（没有就在首条注解前）
     uint32_t cvar[GAL_OOB_NVAR], c_true, ptr_pb;   // 每类越界一个私有布尔「全在界内」（初值真）；真常量；Private bool 指针类型
     uint32_t st[GAL_SPVX_NSTAT];
@@ -228,6 +229,7 @@ static int rewrite_chain(sx *s, fn_ctx *f, wbuf *o, const uint32_t *p, uint32_t 
             uint32_t u = as_u32(s, o, idx); if (!u) { red(s, GAL_SPVX_SKIP, "下标不是 32 位整数"); cur = elem; continue; }
             ent_val *e = ubo_len(s, f, s->dset[base], ub); if (!e) { red(s, GAL_SPVX_SKIP, "函数内长度值过多"); return 0; }
             uint32_t in1 = ult(s, o, u, e->len);
+            if (need_inb || !is_c || cv >= len_c) s->ulen_used = 1;
             if (!(is_c && cv < len_c)) {
                 uint32_t c = umin(s, o, u, e->last);
                 if (len_c < 4096) { c = umin(s, o, c, sx_cst(s, len_c - 1)); in1 = land(s, o, in1, ult(s, o, u, sx_cst(s, len_c))); }   // 比 Ryujinx 惯例短的数组再钳一次
@@ -376,6 +378,12 @@ static uint32_t *spv_bounds(const uint32_t *in, uint32_t nw, uint32_t *onw, uint
         if (op == SpvOpPhi) { if (nphi == cphi) { cphi = cphi * 2 + 16; phis = realloc(phis, cphi * 4); } phis[nphi++] = body.n; }
         wb_put(&body, p, n); i += n;
     }
+    // 直连的声明内常量读取一直沿用原下标，宿主的短绑定处理不变。若整支只有这种改写，
+    // 新增的长度比较结果既不控制地址也不控制写入，计数关时无消费者。直接交回原模块，
+    // 避免留下只声明、不读取的 gal_ubo_len 成员，让宿主每笔都要为它建表。动态下标、越界常量、
+    // 其他种类的钳位、写保护或诊断计数仍走完整改写；之后的纹素缓冲前导处理照常进行。
+    if (direct && !s->ulen_used && !s->st[GAL_SPVX_CLAMP] && !s->st[GAL_SPVX_SKIP] && !gal_spvx_counting())
+        s->st[GAL_SPVX_UBO] = 0;
     if (!s->st[GAL_SPVX_CLAMP] && !s->st[GAL_SPVX_UBO]) goto fail;   // 没有要改的：用原码
     // 原有 OpPhi 的前驱：被拆的块，终结指令已在最后一个拆出块里
     for (int k = 0; k < nphi; k++) {

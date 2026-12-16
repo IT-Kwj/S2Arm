@@ -40,6 +40,7 @@ static class Fn
                     "mesh_own_shared" => MeshStage.OwnShared(H(0)),
                     "mesh_guard_loops" => MeshStage.GuardLoops(S(0)),
                     "raster_facts" => DshCompiler.RasterFacts(S(0), S(1)),
+                    "plain_color_outputs" => DshCompiler.PlainColorOutputs(S(0)),
                     "frag_z" => DshCompiler.FragZ(S(0)),   // 读不读 gl_FragCoord.z（t_frag_z.py）
                     "int_inputs" => DshCompiler.IntInputs(S(0)),
                     "vs_init" => DshCompiler.VsInit(S(0)),

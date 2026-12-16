@@ -542,6 +542,7 @@ namespace S2A.Dsh
                         ?? throw new DshError("reflection failed", "first-invocation store to " + f.Name + ", which is no storage buffer binding"), ["word"] = f.Word, ["value"] = f.Value }).ToList();
                 refl["vertex_inputs"] = All(@"(\w+)\s+\w+\s*\[\[attribute\((\d+)\)\]\]", src).Select(m => (object)new PyDict { ["location"] = (long)Int(m.Groups[2].Value), ["msl_type"] = m.Groups[1].Value }).ToList();
                 refl["raster"] = RasterFacts(stage, src); refl["vs_pad"] = pad;
+                if (stage == "ps" && PlainColorOutputs(src)) refl["color_outputs_only"] = true;
                 if (UserLocs(src, stage) is { } ul) refl[stage == "vs" ? "user_out" : "user_in"] = ul;   // 同 dmsh_build.py user_locs：宿主建管线前核对配对
                 if (stage == "vs" && full.Contains(PushParam, StringComparison.Ordinal)) refl["s2a_push"] = true;   // 宽屏：上屏入口读 s2a_push（同 dmsh_build.py）
                 // 宽屏几何判据（11-06，移植通用模式 SpirvPosSlice / GeomCovers）：能外推的顶点着色器带位置切片（deflate 压缩的原 SPIR-V），宿主在「原尺寸居中层收缩 + 推满」
@@ -1768,7 +1769,56 @@ namespace S2A.Dsh
         // #1152：插值量 locn L 是不是「本顶点裁剪坐标本身」（.x = P.x、.y = P.y、.w = P.w，main0 与 main0_z 都成立）：片元自己做 (x / w) * 0.5 + 0.5、
         //   (y / w) * -0.5 + 0.5（异度之刃 3 / DE 的 G-buffer 贴花、灯光），算出来就是本像素的屏幕坐标，与 scr_uv 同一件事换个地方算。返回升序 locn 列表
         internal static List<object> ScrPosLocns(string src) => ScrLocns(src).Pos;
-        internal static (List<object> Uv, List<object> Pos) ScrLocns(string src)
+        // An early exit which puts every vertex of an instance at (0,0,*,1)
+        // produces no filled triangles if its inputs all advance per instance.
+        // Record those input locations as a separate, conditional fact. The
+        // ordinary scr_uv facts must remain valid without any host checks.
+        static string AfterPointExits(string src, string body, SortedSet<int> required)
+        {
+            const string ret = "return out;";
+            int last = body.LastIndexOf(ret, StringComparison.Ordinal);
+            if (last <= 0) return null;
+            int early = body.LastIndexOf(ret, last - 1, StringComparison.Ordinal);
+            if (early < 0) return null;
+            int stop = body.IndexOf('}', early);
+            if (stop < 0 || body[(early + ret.Length)..stop].Trim().Length != 0) return null;
+            string prefix = body[..(stop + 1)], tail = body[(stop + 1)..];
+            if (prefix.Length > 16384 || prefix.Count(c => c == '{') != prefix.Count(c => c == '}') ||
+                !tail.TrimEnd().EndsWith(ret, StringComparison.Ordinal) || tail.IndexOf("return", StringComparison.Ordinal) != tail.LastIndexOf(ret, StringComparison.Ordinal)) return null;
+            int branch = prefix.IndexOf("if (", StringComparison.Ordinal);
+            if (branch < 0 || Has(prefix[..branch], "return")) return null;
+            foreach (string assign in new[] { "out.gl_Position.x = 0.0;", "out.gl_Position.y = 0.0;", "out.gl_Position.w = 1.0;" })
+            {
+                if (!Has(prefix[..branch], assign)) return null;
+                prefix = prefix.Replace(assign, "");
+            }
+            // Screen-space x,y,w never change before an early exit. Account
+            // for the depth conversion inserted before a vertex return.
+            prefix = prefix.Replace("out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5);", "")
+                           .Replace("out.gl_Position.z", "0").Replace(ret, "");
+            if (Has(prefix, "gl_Position") || Has(prefix, "return")) return null;
+            var input = Search(@"struct main0_in\s*\{(.*?)\};", src, RegexOptions.Singleline);
+            if (!input.Success) return null;
+            var attrs = new Dictionary<string, int>();
+            foreach (Match m in All(@"\b(m_\d+) \[\[attribute\((\d+)\)\]\]", input.Groups[1].Value))
+                if (!attrs.TryAdd(m.Groups[1].Value, Int(m.Groups[2].Value))) return null;
+            foreach (Match m in All(@"\bin\.(m_\d+)\.[xyzw]\b", prefix))
+            {
+                if (!attrs.TryGetValue(m.Groups[1].Value, out int slot) || (uint)slot >= 16) return null;
+                required.Add(slot);
+            }
+            // Only scalar arithmetic, the listed inputs, and constant-buffer
+            // members with literal indices. Unknown identifiers (including
+            // vertex ID), texture reads and alternative return paths reject.
+            prefix = R(@"\bin\.m_\d+\.[xyzw]\b|\(\*spvDescriptorSet0\.vp_c\d+\)\._m\d+\[\d+\]\.[xyzw]\b").Replace(prefix, "0");
+            prefix = R(@"\bout\.(?:m_\d+(?:\.[xyzw])?|gl_PointSize)\b|main0_out out = \{\};").Replace(prefix, "0");
+            foreach (Match m in All(@"\b[A-Za-z_]\w*", prefix))
+                if (!Full(@"_\d+|float4?|int|uint|bool|true|false|if|abs|trunc|thread|volatile|const|s2a_nc(?:Add|Mul|v?[zo])|spvF(?:Add|Mul)", m.Value).Success)
+                    return null;
+            return required.Count != 0 ? tail : null;
+        }
+
+        internal static (List<object> Uv, List<object> Pos) ScrLocns(string src, SortedSet<int> instance = null)
         {
             var none = (new List<object>(), new List<object>());
             static (string Top, List<string> Blocks) SplitDepth(string body)
@@ -1794,6 +1844,7 @@ namespace S2A.Dsh
             {
                 string body = FnBody(src, entry);
                 if (body == null) { if (entry == "main0") return none; continue; }
+                if (instance != null && (body = AfterPointExits(src, body, instance)) == null) return none;
                 var (top, blocks) = SplitDepth(body);
                 var notDef = new HashSet<string>();   // 块里又赋过值的临时量：值随路径变，不能代回
                 foreach (string blk in blocks)
@@ -1810,7 +1861,7 @@ namespace S2A.Dsh
                 }
                 foreach (string v in notDef) defs.Remove(v);
                 string Last(string lhs) { string v = null; foreach (Match m in All(Esc(lhs) + @"\s*=(?!=)\s*([^;]+);", top)) v = m.Groups[1].Value.Trim(); return v; }
-                var lin = new LinForm(defs);
+                var lin = new LinForm(defs, instance != null);
                 string px = Last("out.gl_Position.x"), py = Last("out.gl_Position.y"), pw = Last("out.gl_Position.w");
                 if (px == null || py == null || pw == null) return none;
                 var lx = lin.Of(px); var ly = lin.Of(py); var lw = lin.Of(pw);
@@ -1845,7 +1896,8 @@ namespace S2A.Dsh
                 public string Text() => string.Join("+", A.Select(kv => kv.Value.ToString("R", System.Globalization.CultureInfo.InvariantCulture) + "*" + kv.Key)) + "+" + C.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
             }
             readonly Dictionary<string, string> _defs; readonly Dictionary<string, L> _memo = new(); readonly HashSet<string> _busy = new();
-            public LinForm(Dictionary<string, string> defs) { _defs = defs; }
+            readonly bool _fma;
+            public LinForm(Dictionary<string, string> defs, bool fma = false) { _defs = defs; _fma = fma; }
             public L Of(string e) { try { return Expr(e.Trim()); } catch (FormatException) { return null; } }
             static bool IsNum(string t, out double v) => double.TryParse(t.TrimEnd('f', 'F'), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out v) && Full(@"[0-9.]+(?:[eE][-+]?[0-9]+)?[fF]?", t).Success;
             // 按顶层（括号 / 方括号外）运算符切分；ops 是要切的字符，返回 (运算符, 片段)，首段运算符为 '\0'。一元负号不切（前面是开头或运算符）
@@ -1912,6 +1964,14 @@ namespace S2A.Dsh
                 if (e[0] == '+') return Factor(e[1..]);
                 if (Wrapped(e)) return Expr(e[1..^1].Trim());
                 if (IsNum(e, out double v)) return new L { C = v };
+                if (_fma && e.StartsWith("fma(", StringComparison.Ordinal) && Wrapped(e[3..]))
+                {
+                    var a = Split(e[4..^1], ",");
+                    if (a.Count == 3)
+                        for (int i = 0; i < 2; i++)
+                            if (IsNum(a[i].Part, out double c) && (c == 0 || c == 0.5 || c == -0.5))
+                                return Expr(a[1 - i].Part).Scale(c).Plus(Expr(a[2].Part));
+                }
                 if (Full(@"_\d+", e).Success && _defs.TryGetValue(e, out var def))
                 {
                     if (_memo.TryGetValue(e, out var m)) return m;
@@ -1924,6 +1984,14 @@ namespace S2A.Dsh
 
         // 片元着色器读不读 gl_FragCoord.z：SPIRV-Cross 的 MSL 里片元坐标就叫 gl_FragCoord（入口参数和传进辅助函数的形参同名），按分量访问；带 z 的分量 / 混洗（.z、.zw、.xyz）算读
         internal static bool FragZ(string src) => Search(@"\bgl_FragCoord\.[xyzw]*z", src).Success;
+        // The host can omit an unused depth attachment only if the fragment
+        // stage can run without it. Unknown output members are not a proof.
+        internal static bool PlainColorOutputs(string src)
+        {
+            if (!Has(src, "fragment main0_out main0(")) return false;
+            var o = Search(@"struct main0_out\s*\{(.*?)\};", src, RegexOptions.Singleline);
+            return o.Success && Full(@"\s*(?:(?:float|u?int)[234]? \w+ \[\[color\([0-7]\)\]\];\s*)+", o.Groups[1].Value).Success;
+        }
         internal static PyDict RasterFacts(string stage, string src)
         {
             if (stage == "ps")
@@ -1936,6 +2004,16 @@ namespace S2A.Dsh
             var (scr, scrPos) = ScrLocns(src);   // 10-30：屏幕坐标插值量（与下面的整片覆盖证明无关，带分支的顶点着色器也照判；同 dmsh_build.py）
             var body = Search(@"\bvertex\s+\w+\s+\w+\s*\(.*?\)\s*\{(.*)\}\s*$", src, RegexOptions.Singleline);
             var neg = new PyDict { ["pos_attr"] = -1L, ["scr_uv"] = scr, ["scr_pos"] = scrPos };
+            if (scr.Count == 0 && src.IndexOf("return out;", StringComparison.Ordinal) != src.LastIndexOf("return out;", StringComparison.Ordinal))
+            {
+                var attrs = new SortedSet<int>();
+                var instanceUv = ScrLocns(src, attrs).Uv;
+                if (instanceUv.Count != 0 && attrs.Count != 0)
+                {
+                    neg["scr_instance_uv"] = instanceUv;
+                    neg["scr_instance_attrs"] = attrs.Select(x => (object)(long)x).ToList();
+                }
+            }
             if (!body.Success || Search(@"\b(if|for|while|switch|do)\b|clip_distance|ClipDistance", body.Groups[1].Value).Success) return neg;
             string b = body.Groups[1].Value;
             var attr = new Dictionary<string, int>(); foreach (Match m in All(@"(\w+)\s+(\w+)\s*\[\[attribute\((\d+)\)\]\]", src)) attr[m.Groups[2].Value] = Int(m.Groups[3].Value);
