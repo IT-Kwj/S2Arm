@@ -4,9 +4,11 @@
 # GPL 并行预热池（android/native/gfx_plat/nvk_gpl_warm.inc）的 ThreadSanitizer 用例：nvk_gpl_warm_test.c 头注第 4 条
 # 「快速起停在 -fsanitize=thread 下零竞争、零释放后使用」的实跑。android/test.sh 那一步是普通编译，证不了这一条。
 #   正控：真实现用 TSan 编，不带任何抑制表，必须零报告；
-#   负控：变异一份临时 .inc——停池时不等工作线程退出（去掉 pthread_join）就销毁锁、释放池——必须报 ThreadSanitizer 警告。
-#     原先的变异是「先销毁队列锁再 join」：Linux 上 TSan 报，macOS 上工作线程拿已销毁的锁卡住、TSan 不报，等满超时（rc=124）；
-#     不 join 就释放在两个平台上都报（释放与工作线程的访问竞争 / 释放后使用）。
+#   负控：变异一份临时 .inc——工作线程退出时数「已退出工作线程数」（workers_done）不拿 eff_mu——必须报 ThreadSanitizer 警告。
+#     这一处每个工作线程退出时必走，且之后不再拿任何锁：快速起停（Test 5，3 个工作线程 × 50 轮）里两个工作线程的 ++ 之间
+#     没有任何先行关系，TSan 按先行关系判、不靠线程碰巧交错，每轮都报。
+#     以前两版变异都靠交错：「先销毁队列锁再 join」macOS 上卡住不报；「不 join 就释放」要工作线程在释放后恰好醒来碰到池才报，
+#     工作线程没醒就停在已释放的条件变量上、等满 60 秒（12-16 main 2a578361d 一红一绿，rc=124）。
 #     预热池自己销毁 q_mu / eff_mu / 两个条件变量；Vulkan 用例的 tsan.supp 全局压 race:pthread_mutex_destroy，
 #     所以这里不用抑制表，销毁类竞态要能报出来。
 #   没有能跑的 TSan 运行时（新内核随机映射超出假设且没有 setarch）就跳过，不算红。
@@ -52,15 +54,17 @@ mkdir -p "$out/mut"
 python3 - "$a/native/gfx_plat/nvk_gpl_warm.inc" "$out/mut/nvk_gpl_warm.inc" <<'PY'
 import sys
 s = open(sys.argv[1]).read()
-old = '    for (int i = 0; i < p->workers_spawned; ++i)\n        pthread_join(p->workers[i], NULL);\n'
+old = ('    pthread_mutex_lock(&p->eff_mu);\n'
+       '    const int last_worker = (++p->workers_done == p->workers_spawned);\n'
+       '    pthread_mutex_unlock(&p->eff_mu);\n')
 assert s.count(old) == 1, 'mutation anchor'
-open(sys.argv[2], 'w').write(s.replace(old, '    // 变异：不等工作线程退出就往下销毁锁、释放池\n'))
+open(sys.argv[2], 'w').write(s.replace(old, '    const int last_worker = (++p->workers_done == p->workers_spawned);   // 变异：不拿 eff_mu\n'))
 PY
 build "$out/mut_exe" "$out/mut"
 run "$out/mut_exe" "$out/log_mut" 60
 if ! grep -q 'WARNING: ThreadSanitizer' "$out/log_mut"; then
     echo '【负对照结束】'
-    cat "$out/log_mut" >&2; echo "【红】负对照：停池不等工作线程就释放，TSan 没报（rc=${rc}）" >&2; exit 1
+    cat "$out/log_mut" >&2; echo "【红】负对照：工作线程退出计数不拿锁，TSan 没报（rc=${rc}）" >&2; exit 1
 fi
-echo "【绿】负对照：停池不等工作线程就释放 → $(grep -m1 'WARNING: ThreadSanitizer' "$out/log_mut" | sed 's/^ *//')（rc=${rc}）"
+echo "【绿】负对照：工作线程退出计数不拿锁 → $(grep -m1 'WARNING: ThreadSanitizer' "$out/log_mut" | sed 's/^ *//')（rc=${rc}）"
 echo '【负对照结束】'
