@@ -31,6 +31,7 @@ NVK_TEST_LIBPACK_GFX=pass "$tmp/t"
 NVK_TEST_LIBPACK_GFX=stop "$tmp/t"
 NVK_TEST_ALIAS_FIRST=bg "$tmp/t"              # Step 2D10-A：变体程序先于管线（0 丢单、0 5 秒空等）
 NVK_TEST_ALIAS_FIRST=legacy "$tmp/t"          # Step 2D10-A：nvk_warm_alias_first=0 回退验证失败与溢出如实上报
+NVK_TEST_GPL_WARM=1 "$tmp/t"                  # GPL 并行预热：非阻塞启动 + seal 时序 + stop 回收
 "$cc_bin" "${CFLAGS[@]}" -g -fsanitize=address -o "$tmp/asan" "$android/tests/nvn_warm_test.c" "$android/native/nvn/nvn_warm.c"
 ASAN_OPTIONS=halt_on_error=1 NVK_TEST_ALIAS_FIRST=bg "$tmp/asan"
 "$cc_bin" "${CFLAGS[@]}" -g -fsanitize=thread -o "$tmp/tsan" "$android/tests/nvn_warm_test.c" "$android/native/nvn/nvn_warm.c"
@@ -38,6 +39,7 @@ ASAN_OPTIONS=halt_on_error=1 NVK_TEST_ALIAS_FIRST=bg "$tmp/asan"
 tsan_run=(); [ "$(uname -s)" = Linux ] && tsan_run=(setarch "$(uname -m)" -R)
 TSAN_OPTIONS="halt_on_error=1 exitcode=66" NVK_TEST_PROGRESS_RACE=1 ${tsan_run[@]+"${tsan_run[@]}"} "$tmp/tsan"   # ⑨ 读进度与预热并发：有告警就以 66 退出
 TSAN_OPTIONS="halt_on_error=1 exitcode=66" NVK_TEST_ALIAS_FIRST=bg ${tsan_run[@]+"${tsan_run[@]}"} "$tmp/tsan"
+TSAN_OPTIONS="halt_on_error=1 exitcode=66" NVK_TEST_GPL_WARM=1 ${tsan_run[@]+"${tsan_run[@]}"} "$tmp/tsan"
 
 # ---- 负对照：done 漏数失败的程序行（⑧ 第二批含固定失败的 3 号，done 停在 5 等不到 6，必须变红）----
 python3 - "$android/native/nvn/nvn_warm.c" "$tmp/nvn_warm_done_neg.c" <<'PY'
