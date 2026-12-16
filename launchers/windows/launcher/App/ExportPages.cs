@@ -1637,12 +1637,6 @@ public sealed partial class EnvironmentWindow
                     Foreground = Accent, Margin = new Thickness(0, 4, 0, 0) });
                 var details = new List<string>();
                 if (packTrack.Fraction is { } f) details.Add($"{(int)(f * 100)}%");
-                if (packTrack.Done is { } done && packTrack.Total is { } total && total > 0)
-                    details.Add(packTrack.Unit == "B" ? FormatBytes((long)done) + " / " + FormatBytes((long)total)
-                        : (long)done + " / " + (long)total + (packTrack.Unit is "MB" ? " MB" : ""));
-                if (packTrack.Rate is { } rate && rate > 0)
-                    details.Add(packTrack.Unit == "B" ? FormatBytes((long)rate) + "/s"
-                        : rate.ToString("0.0") + (packTrack.Unit is "MB" ? " MB/s" : "/s"));
                 if (estimate.StepRemainingByRate is { } sr)
                     details.Add(T("export.step.left").Replace("{0}", Duration(sr)));
                 if (packTrack.Message.Length > 0) details.Add(packTrack.Message);
