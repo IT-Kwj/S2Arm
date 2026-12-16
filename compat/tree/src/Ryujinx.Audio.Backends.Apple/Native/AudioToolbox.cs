@@ -39,9 +39,9 @@ namespace Ryujinx.Audio.Backends.Apple.Native
         //   （-66683 未知属性，同队列 'aqdc' 正常），设备号改从系统对象取
         internal const uint kAudioObjectSystemObject = 1;
         internal const uint kAudioHardwarePropertyDefaultOutputDevice = 0x644F7574;   // 'dOut'
-        // S2Arm（11-14 设备缓冲）：CoreAudio HAL 设备属性——设备 IO 缓冲帧数（UInt32，'bsiz'）、作用域（'glob'）、元素（主元素 = 0）。
+        // S2Arm（11-14 设备缓冲）：CoreAudio HAL 设备属性——设备 IO 缓冲帧数（UInt32，'fsiz'）、作用域（'glob'）、元素（主元素 = 0）。
         //   仅 macOS 有 HAL（iOS 走 AVAudioSession 的 setPreferredIOBufferDuration，见 AppleHardwareDeviceDriver.S2AConfigureSession）
-        internal const uint kAudioDevicePropertyBufferFrameSize = 0x6273697A;   // 'bsiz'
+        internal const uint kAudioDevicePropertyBufferFrameSize = 0x6673697A;   // 'fsiz'（帧；'bsiz' 是按字节的旧属性 kAudioDevicePropertyBufferSize）
         internal const uint kAudioObjectPropertyScopeGlobal = 0x676C6F62;   // 'glob'
         internal const uint kAudioObjectPropertyElementMain = 0;
         // S2Arm（11-14 设备缓冲）：AudioObjectPropertyAddress = { Selector, Scope, Element }（按头文件顺序，UInt32 × 3）
