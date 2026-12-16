@@ -19,6 +19,10 @@
 #include <ftw.h>
 #include <time.h>
 #include <mach-o/dyld.h>
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include "ctr_summary.h"   // 每局开局一行容器摘要（iOS 宿主后台线程）
+#endif
 
 #define WHY(...) do { if (why && why_n) snprintf(why, why_n, __VA_ARGS__); } while (0)
 
@@ -462,8 +466,19 @@ static void waive(const char *fmt, ...) {
     void (*f)(const char *) = (void (*)(const char *))dlsym(RTLD_DEFAULT, "s2a_check_waived");
     if (f) f(m); else LOG("【黄】校验没过，照常继续：%s", m);
 }
+#if TARGET_OS_IPHONE
+static void *ctr_summary_thread(void *home) {
+    s2a_ctr_sum s; char line[1600];
+    if (!s2a_ctr_summarize((const char *)home, &s)) { s2a_ctr_line(&s, line, sizeof line); LOG("%s", line); }
+    free(home); return NULL;
+}
+#endif
 static void decide(void) {
     s2a_selfsign_probe();
+#if TARGET_OS_IPHONE
+    { const char *h = getenv("HOME"); char *hc = h && *h ? strdup(h) : NULL; pthread_t th; pthread_attr_t at;   // 后台走一遍容器，不挡起局
+      if (hc && !pthread_attr_init(&at) && !pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED)) { if (pthread_create(&th, &at, ctr_summary_thread, hc)) free(hc); pthread_attr_destroy(&at); } else free(hc); }
+#endif
     char exe[S2A_LCTX_PATH]; uint32_t n = sizeof exe;
     if (_NSGetExecutablePath(exe, &n)) { snprintf(g_err, sizeof g_err, "取不到可执行文件路径"); return; }
     char *sl = strrchr(exe, '/'); if (sl) *sl = 0;
