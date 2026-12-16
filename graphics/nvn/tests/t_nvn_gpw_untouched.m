@@ -22,6 +22,84 @@ static uint64_t touched(const void *p, size_t n) {
 }
 static void mark(uint8_t *p, uint64_t n) { pthread_mutex_lock(&g_gpw_mu); gpw_add(p, 0, n); pthread_mutex_unlock(&g_gpw_mu); }
 static uint64_t stale_bytes(const uint8_t *p, uint64_t n) { uint64_t *runs = NULL, b = 0; gpw_stale(p, n, &runs, &b); free(runs); return b; }
+extern int thread_selfcounts(int type, void *buf, size_t nbytes);
+static uint64_t instructions(void) {
+    uint64_t c[2]={0};
+    if (thread_selfcounts(1, c, sizeof c)) return 0;
+    return c[0];
+}
+// Per-GOB reference, independent of the production block and word layout.
+// Each clear makes only currently marked GOBs current, even across boundaries.
+static void clear_test(uint8_t *p) {
+    enum { NGOB = 2048 };
+    uint8_t set[NGOB]; memset(set, 1, sizeof set);
+    uint64_t base = (uint64_t)(uintptr_t)p;
+    mark(p, NGOB * 512);
+    uint32_t seed = 5243;
+    for (int i = 0; i < 350; i++) {
+        seed = seed * 1664525u + 1013904223u;
+        unsigned a = seed % (NGOB * 512 - 1);
+        unsigned bytes = i % 9 ? (seed >> 14) % (NGOB * 512 - a) + 1 : 1;
+        unsigned first = a / 512, end = (a + bytes + 511) / 512;
+        if (i % 4 == 1) {
+            mark(p + a, bytes);
+            memset(set+first, 1, end-first);
+        } else {
+            unsigned removed = 0;
+            for (unsigned j=first; j<end; j++) { removed += set[j]; set[j] = 0; }
+            uint64_t gen = g_gpw_gen;
+            gpw_clear(base + a, bytes);
+            REQUIRE(g_gpw_gen == gen + removed);
+        }
+        uint64_t *runs = NULL, dirty = 0;
+        int nr = gpw_stale(p, NGOB * 512, &runs, &dirty), row = 0;
+        unsigned count = 0;
+        for (int k=0; k<NGOB; k++) {
+            if (row<nr && runs[2*row+1] <= (uint64_t)k * 512) row++;
+            int hit = row<nr && runs[2*row] <= (uint64_t)k * 512;
+            REQUIRE(hit == set[k]); count += set[k];
+        }
+        REQUIRE(dirty == count * 512ull);
+        free(runs);
+    }
+    CHECK(1, "350 changes across block/word boundaries match the byte map");
+}
+static void check_bounds(uint8_t *p, size_t size) {
+    uint64_t lo = 0, hi = 0;
+    gpw_clear((uintptr_t)p, size);
+    REQUIRE(!gpw_bounds(p, 0, &lo, &hi));
+    REQUIRE(!gpw_bounds(p + 31, size - 31, &lo, &hi));
+    // 三个不相邻的块。窗口两端位于 GOB 内，边界按查询范围截短。
+    mark(p + 63*512, 512);
+    mark(p + 510*512, 4*512);
+    mark(p + 1025*512, 512);
+    struct { size_t a, e, first, past; } cuts[] = {
+        {0, 63*512, 0, 0}, {0, size, 63*512, 1026*512},
+        {63*512+3, 64*512-9, 0, 500}, {64*512, 1025*512, 446*512, 450*512},
+        {512*512-8, 512*512+13, 0, 21}, {514*512, 1025*512+10, 511*512, 511*512+10},
+        {514*512, 1025*512, 0, 0}, {1026*512, size, 0, 0}
+    };
+    for (size_t i=0;i<sizeof cuts/sizeof cuts[0];i++) {
+        int any = gpw_bounds(p + cuts[i].a, cuts[i].e - cuts[i].a, &lo, &hi);
+        CHECK(any == !!cuts[i].past && (!any || (lo == cuts[i].first && hi == cuts[i].past)),
+              "回写筛选 %zu：%d [%llu,%llu)，期望 %d [%zu,%zu)", i,any,(unsigned long long)lo,
+              (unsigned long long)hi,!!cuts[i].past,cuts[i].first,cuts[i].past);
+    }
+    mark(p,size);
+    uint64_t before=instructions();
+    REQUIRE(gpw_bounds(p,size,&lo,&hi) && lo==0 && hi==size);
+    uint64_t after = instructions();
+    double per = before && after >= before ? (after-before)/(double)(size/512) : 0;
+    if (per > 0) printf("筛选 %zu KiB，%.2f 条指令/GOB（只报数）\n", size>>10, per);
+    // 内容核对留到真正使用时。CPU 写过的块不应被覆盖。
+    p[73]^=1;
+    uint64_t gen = g_gpw_gen;
+    CHECK(gpw_bounds(p, size, &lo, &hi) && lo == 0 && hi == size && gen == g_gpw_gen,
+          "预筛不能提前删掉 CPU 已写的首块，实际复制前仍需精查");
+    CHECK(stale_bytes(p,size)==size-512, "后续精查保留 CPU 改过的 512 字节");
+    gpw_clear((uintptr_t)p, size);
+}
+
 int main(void) {
     @autoreleasepool {
         setvbuf(stdout, NULL, _IOLBF, 0);
@@ -47,6 +125,15 @@ int main(void) {
         b[2 * pg + 600] ^= 0x5A;
         s = stale_bytes(b, M);
         CHECK(s == M - 512, "⑤ 改第 2 页第 600 字节：陈旧 %llu 字节（期望 %u）", (unsigned long long)s, M - 512);
+        mark(a, N);
+        uint64_t gen = g_gpw_gen, before = instructions();
+        gpw_clear((uint64_t)(uintptr_t)a + 1, N - 2);
+        uint64_t after = instructions();
+        double per = before && after >= before ? (double)(after - before) / (N / 512) : 0;
+        CHECK(g_gpw_gen == gen + N / 512 && !stale_bytes(a,N), "64 MiB 非对齐清理逐位推进代数");
+        if (per > 0) printf("清理 64 MiB，%.2f 条指令/GOB（只报数）\n", per);
+        clear_test(b);
+        check_bounds(b, M);
         printf("%s t_nvn_gpw_untouched: %u checks %u failures\n", failures ? "✗" : "✓", checks, failures);
         return failures != 0;
     }
