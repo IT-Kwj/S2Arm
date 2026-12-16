@@ -310,8 +310,10 @@ def env_items(target, shell):
 
 class Run:
     def __init__(self, out, events=None):
+        global ASIDE
         self.scratch = None
         self.out = Path(out); self.out.mkdir(parents=True, exist_ok=True)
+        ASIDE = self.out / '.s2a-stale'; rmtree_loud(ASIDE, strict=False)   # 上次挪开的删不掉的目录：这次身份能删就清掉，删不掉照说
         self.timing = open(self.out / 'timing.tsv', 'a', encoding='utf-8', newline='\n')
         self.evf = open(events, 'w', encoding='utf-8', newline='\n') if events else None; self.k = 0
 
@@ -933,6 +935,22 @@ def rows_of(p):
     except OSError: return []
 
 
+ASIDE = None   # 删不掉的目录挪到哪（本作业工作根下，Run 设）；没设就挪到同级的点名目录
+
+
+def move_aside(p):
+    """删不掉的目录整个改名挪开，返回新位置；挪不动返回 None。改名只要上级目录给删子项的权限，不用读得了里面（12-15 D-WW9W：
+    以管理员身份出过包，Python 3.12.4+ 的 mkdtemp 建的目录只给 SYSTEM / 管理员组 / 属主，属主是管理员组；之后普通身份列不出它、删不掉，
+    这一单每次出包都停在「删不掉」。Windows 实测：普通身份 rmtree 报 WinError 5，同一身份改名上级目录成功）"""
+    stamp = time.strftime('%Y%m%d-%H%M%S') + f'-{os.getpid()}'
+    for dst in ([ASIDE / f'{p.name}-{stamp}'] if ASIDE else []) + [p.with_name(f'.s2a-stale-{p.name}-{stamp}')]:
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True); os.replace(p, dst); return dst
+        except OSError:
+            continue
+    return None
+
+
 def rmtree_loud(p, strict=True):
     """删整棵目录：不在就算删完；只读文件（只读位，os.unlink 不认、报 WinError 5）先去掉只读再删；还删不掉的报出来——
     strict 抛错（之后要在原处重建的输出目录，残留会混进新产物），否则说一句黄（只是收尾清理）。原先 rmtree(ignore_errors=True) 静默留残留"""
@@ -955,6 +973,12 @@ def rmtree_loud(p, strict=True):
             shutil.rmtree(p, onerror=retry)
     except OSError as e:
         if strict:
+            # 之后要在原处重建：挪开也满足「残留不混进新产物」，这次照常出包；挪不动才停
+            dst = move_aside(Path(p))
+            if dst:
+                print(f'【黄】{p} 删不掉（{e.strerror or e}；{getattr(e, "filename", "") or ""}），已整个挪到 {dst}，这次照常出包。'
+                      f'以管理员身份出过包会留下只有管理员能删的文件：以管理员身份运行一次启动器再出包会清掉它，也可以在资源管理器里删这个目录', file=sys.stderr)
+                return
             raise OSError(e.errno, f'删不掉 {p}（{e.strerror or e}；{getattr(e, "filename", "") or ""}）') from e
         print(f'【黄】没删干净 {p}：{e}', file=sys.stderr)
 
