@@ -1970,6 +1970,45 @@ out:
     nvn_be_sub_begin(); res_fresh(); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
     return proxied;
 }
+// 在账按全部主机贴图记（12-16 trL1：在账只记能收的那些，GPU 写过的大贴图占满了也从不超预算，一次没收、被杀）：
+//   P 同上（组表里、可换替身，客体字节 S）；R 同尺寸、GPU 写过（不归回收管）。物理内存报 12·S、千分比 125 → 预算 ≈ 1.5·S；余量 4 GiB（不低）。
+//   期望：在账 = P + R ≈ 2·S > 预算 → 第 12 秒 P 闲 12 秒换替身；常驻行报「在账里不归回收管 1 张」、最多的原因「GPU 写过」。
+//   旧口径（只记能收的）：在账 S < 预算 → 不换，红
+static void rt_gpu_tex(tex_t *t);   // 定义在本文件后面
+static int pool_reclaim_other_run(void) {
+    nvn_be_sub_begin(); res_fresh(); nvn_unimpl_reset(); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    g_flag_budget_pm = 125; g_flag_reclaim_mb = -1; rp_tex_reclaim_every = 1; rp_tex_reclaim_clock = RC_T0;
+    g_ma_avail = 4ull << 30; g_ma_ok = 1; g_buf_cpu_auto = 1; g_rc_lines = 0;
+    const uint8_t dtt = NVN_TEXTURE_TARGET_2D + 1;
+    tex_t P = mk_tex(7411, 0, NVN_FORMAT_R8, 256, 256, 4, 0), R = mk_tex(7413, 0x40000, NVN_FORMAT_R8, 256, 256, 4, 0);
+    const uint64_t S = P.L.size;
+    g_ma_total = 12 * S;
+    rt_gpu_tex(&R);
+    memset(g_tmem, 0x11, 0x20000);   // P 的游戏内存有内容：按内容判成 CPU 贴图（全 0 会判成 GPU 的，不归回收管）
+    nvn_be_set_tex_pool_n(8); nvn_be_reg_tex(2, &P, NULL);
+    const char *why = NULL; int proxied = 0;
+    nvn_be_sub_begin();
+    nvn_gpu_buf mb = rp_pool_mark_buf();
+    nvn_gpu_pool_table t = rp_pool_table(&g_fake_cmd, 0, 0, 8, dtt, 0, &why);
+    nvn_gpu_tex p0 = t ? nvn_gpu_view_texture(t->views[2]) : NULL;
+    CHECK(mb && t && !why && p0);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    if (!mb || !p0) goto out;
+    rp_tex_reclaim_clock = RC_T0 + 12 * RC_S;
+    nvn_be_sub_begin();
+    t = rp_pool_table(&g_fake_cmd, 0, 0, 8, dtt, 0, &why);
+    { nvn_gpu_tex p1 = t ? nvn_gpu_view_texture(t->views[2]) : NULL; proxied = p1 && p1 != p0 && p1->d.d.width == 64; }
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    g_rc_lines = 0;   // 只看第 12 秒之后的行（前面用例留下的打行节拍可能在建表前就打过一行）
+    for (int i = 0; i < 300 && !g_rc_lines; i++) { nvn_be_sub_begin(); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK); }
+    CHECK(g_rc_lines >= 1 && strstr(g_rc_line, "在账里不归回收管 1 张") && strstr(g_rc_line, "最多：GPU 写过"));
+    printf("在账含不归回收管的：P 换替身 %d（期望 1）；常驻行：%s\n", proxied, g_rc_line);
+out:
+    nvn_be_unreg_tex_range(0, 8); nvn_be_tex_release(&R);
+    g_flag_budget_pm = -1; g_ma_ok = 0; g_buf_cpu_auto = 0; rp_tex_reclaim_every = NVN_RECLAIM_EVERY; rp_tex_reclaim_clock = 0;
+    nvn_be_sub_begin(); res_fresh(); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    return proxied;
+}
 static void t_tex_evict(void) {
     // 共用判据（nvn_tex_reclaim.h）手算：余量够 / 门槛 0 → 不放；余量 600 门槛 1000 → 放 1400；预算 = 总量 / 1000 × 千分比；超预算放到 85%；
     //   按时间闲置：没读过算闲；替身起始级 = 最长边 ≤ 64 的第一级（256 → 2，64 → 0 不做，级数不够 → 0）；排序按最久没读、同时刻按号
@@ -1995,6 +2034,7 @@ static void t_tex_evict(void) {
     printf("【负对照结束】换了 %d 张\n", p_off);
     CHECK(p_on == 1 && p_off == 0);
     printf("整池按读回收：余量不低、在账超预算时闲置的组表贴图换替身 %d 张（期望 1：P），缺页下一次提交换回并整张重传，要原尺寸的不换；不设预算换 %d 张（期望 0）\n", p_on, p_off);
+    CHECK(pool_reclaim_other_run() == 1);
 }
 
 // 块线性 CPU 贴图只重传被写过的页装的纹素矩形（upload_bl_dirty）：RGBA8 256x256 两级。第一次整张（两级各一次）；

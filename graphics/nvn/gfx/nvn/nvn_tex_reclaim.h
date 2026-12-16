@@ -70,7 +70,13 @@ typedef struct {
     uint64_t budget, held, avail, total, proxies, next_log;   // proxies：替身在用张数（端内现数）
     uint64_t win_full, win_proxy, win_bytes, win_miss, win_back, miss_all, no_proxy, exact, pinned, unmarked;
     int miss_ids[8]; uint32_t nmiss_ids;   // 本窗缺页的格号（前 8 个）
+    uint64_t other_n, other_bytes, other_top_bytes; const char *other_top;   // 在账里不归回收管的（端内按原因分）：张数、字节、字节最多的原因
 } nvn_reclaim_stat;
+// 不归回收管的贴图按原因累加（调用方每轮先清零 n / bytes 两个数组）；写进 s：合计与字节最多的那条
+static inline void nvn_reclaim_other(nvn_reclaim_stat *s, const char *const *why, const uint64_t *n, const uint64_t *bytes, int nwhy) {
+    s->other_n = s->other_bytes = s->other_top_bytes = 0; s->other_top = NULL;
+    for (int i = 0; i < nwhy; i++) { s->other_n += n[i]; s->other_bytes += bytes[i]; if (bytes[i] > s->other_top_bytes) { s->other_top_bytes = bytes[i]; s->other_top = why[i]; } }
+}
 // 记一次缺页（格号 id）
 static inline void nvn_reclaim_miss(nvn_reclaim_stat *s, int id) {
     s->win_miss++; s->miss_all++;
@@ -87,12 +93,14 @@ static inline void nvn_reclaim_line(char *line, size_t cap, nvn_reclaim_stat *s,
     char ids[96]; size_t o = 0; ids[0] = 0;
     for (uint32_t i = 0; i < s->nmiss_ids && o < sizeof ids - 12; i++) o += (size_t)snprintf(ids + o, sizeof ids - o, "%s%d", i ? "," : "", s->miss_ids[i]);
     snprintf(line, cap, "[贴图回收] 提交 %llu：预算 %.0f MiB（物理 %.0f MiB × %d‰）/ 在账 %.0f MiB / 余量 %.0f MiB；本窗放 %llu 张（整张 %llu、换替身 %llu）%.1f MiB；"
-             "缺页 本窗 %llu 次（格号 %s）累计 %llu 次，换回 %llu 张；替身在用 %llu 张；不换替身：要原尺寸 %llu、无尾段 %llu；钉住 %llu（其中离线库程序读整池 %llu）",
+             "缺页 本窗 %llu 次（格号 %s）累计 %llu 次，换回 %llu 张；替身在用 %llu 张；不换替身：要原尺寸 %llu、无尾段 %llu；钉住 %llu（其中离线库程序读整池 %llu）；"
+             "在账里不归回收管 %llu 张 %.0f MiB（最多：%s %.0f MiB）",
              (unsigned long long)sub, (double)s->budget / 1048576.0, (double)s->total / 1048576.0, permille,
              (double)s->held / 1048576.0, (double)s->avail / 1048576.0, (unsigned long long)(s->win_full + s->win_proxy), (unsigned long long)s->win_full,
              (unsigned long long)s->win_proxy, (double)s->win_bytes / 1048576.0, (unsigned long long)s->win_miss, s->nmiss_ids ? ids : "无",
              (unsigned long long)s->miss_all, (unsigned long long)s->win_back, (unsigned long long)s->proxies, (unsigned long long)s->exact,
-             (unsigned long long)s->no_proxy, (unsigned long long)s->pinned, (unsigned long long)s->unmarked);
+             (unsigned long long)s->no_proxy, (unsigned long long)s->pinned, (unsigned long long)s->unmarked,
+             (unsigned long long)s->other_n, (double)s->other_bytes / 1048576.0, s->other_top ? s->other_top : "无", (double)s->other_top_bytes / 1048576.0);
     s->win_full = s->win_proxy = s->win_bytes = s->win_miss = s->win_back = 0; s->nmiss_ids = 0;
 }
 #endif

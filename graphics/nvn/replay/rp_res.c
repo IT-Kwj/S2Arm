@@ -4631,14 +4631,21 @@ static int evict_pinned(const struct rp_tex *x) {
         for (int k = 0; k < POOL_CACHE_N; k++) if (g_pcache[k].used && !g_pcache[k].samp && !g_pcache[k].watch) return 1;
     return 0;
 }
-static int evict_class(const struct rp_tex *x) {   // 算不算可回收的一类（不看闲置）：在账按它累加
-    if (!x->g || !x->cpu || !x->uploaded || x->gpu_written || x->in_alias || x->gl || x->pre == 1 || x->frec || x->rs != RS_NONE ||
-        x->sparse || x->need_init || x->zero_pending || x->sers_lost || x->has_storage || x->byte_upload_sub || !x->nsers ||
-        (x->afbc_usage & (NVN_GPU_TEX_STORAGE | NVN_GPU_TEX_ATOMIC))) return 0;
-    if ((x->src.d.flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE))) return 0;   // 同 iOS：显示 / 视频解码目标不收
+// 不归回收管的原因（evict_class 的返回值减 1 作下标；常驻行报字节最多的一条）
+static const char *const g_evict_why[] = {"没有主机存储", "GPU 写过", "没有游戏内存", "还没传过", "别名", "GL 共享", "预建", "帧记录", "缩放图", "稀疏",
+                                          "待初始化", "待清零", "序号丢过", "可写存储", "按字节传", "没有序号", "可写 / 原子用法", "显示 / 视频解码", "序号对不上"};
+enum { EVICT_WHY_N = (int)(sizeof g_evict_why / sizeof *g_evict_why) };
+static int evict_class(const struct rp_tex *x) {   // 0 = 可回收的一类（不看闲置）；否则 1 + g_evict_why 下标（在账照记全部贴图，这里只定谁能收）
+    // GPU 写过的 cpu 也清了：先判它，报的原因才是真的
+    const int c[] = {!x->g, x->gpu_written, !x->cpu, !x->uploaded, x->in_alias, x->gl, x->pre == 1, x->frec, x->rs != RS_NONE, x->sparse,
+                     x->need_init, x->zero_pending, x->sers_lost, x->has_storage, x->byte_upload_sub, !x->nsers,
+                     (x->afbc_usage & (NVN_GPU_TEX_STORAGE | NVN_GPU_TEX_ATOMIC)) != 0,
+                     (x->src.d.flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE)) != 0};   // 同 iOS：显示 / 视频解码目标不收
+    _Static_assert(sizeof c / sizeof *c + 1 == EVICT_WHY_N, "evict_class 条件与 g_evict_why 一一对应");
+    for (int i = 0; i < (int)(sizeof c / sizeof *c); i++) if (c[i]) return 1 + i;
     uint32_t live = 0;   // 反查表里真指着它的序号数要等于 users：对不上（记账漏过）就不动，免得留下指着已放存储的序号
     for (uint32_t i = 0; i < x->nsers; i++) if (nvn_hm_get(&g_by_serial, &x->sers[i]) == x) live++;
-    return live == (uint32_t)x->users;
+    return live == (uint32_t)x->users ? 0 : EVICT_WHY_N;
 }
 // 持 g_rmu：撤掉指着 x 的全部序号，放存储
 static void evict_one_locked(struct rp_tex *x) {
@@ -4685,13 +4692,14 @@ void rp_res_tex_evict(nvn_gpu_cmd c) {
     const int unmarked = g_pool_unmarked_ns && !nvn_reclaim_idle_ns(now, __atomic_load_n(&g_pool_unmarked_ns, __ATOMIC_RELAXED), rp_tex_reclaim_idle_ms);
     pass++;
     nvn_reclaim_cand *cd = NULL; uint32_t n = 0, cap = 0;
-    uint64_t held = 0, proxies = 0, no_proxy = 0, exact = 0, pinned = 0;
+    uint64_t held = 0, proxies = 0, no_proxy = 0, exact = 0, pinned = 0, on[EVICT_WHY_N] = {0}, ob[EVICT_WHY_N] = {0};
     for (uint32_t i = 0; i < g_by_serial.cap; i++) {
         struct rp_tex *x = nvn_hm_val_at(&g_by_serial, i);
         if (!x || x->evict_pass == pass) continue;
         x->evict_pass = pass;
-        if (!evict_class(x)) continue;
-        held += proxy_bytes_of(x);
+        held += x->g ? proxy_bytes_of(x) : 0;   // 在账 = 全部主机贴图（同 iOS：预算比的是总占用，不只是能收的那些）
+        const int why = evict_class(x);
+        if (why) { on[why - 1]++; ob[why - 1] += x->g ? x->size : 0; continue; }
         if (x->pbase) { proxies++; continue; }
         if (!tick || !nvn_reclaim_idle_ns(now, x->read_ns, rp_tex_reclaim_idle_ms)) continue;
         uint32_t pb = 0;
@@ -4724,6 +4732,7 @@ void rp_res_tex_evict(nvn_gpu_cmd c) {
     g_rc.win_full += nf; g_rc.win_proxy += np; g_rc.win_bytes += freed;
     if (tick || log_now) { g_rc.budget = budget; g_rc.held = held; g_rc.avail = av; g_rc.total = total; g_rc.proxies = proxies; }
     if (tick) { g_rc.no_proxy = no_proxy; g_rc.exact = exact; g_rc.pinned = pinned; g_rc.unmarked = unmarked ? pinned : 0; }
+    if (tick || log_now) nvn_reclaim_other(&g_rc, g_evict_why, on, ob, EVICT_WHY_N);
     if (log_now) reclaim_log(sub);
     pthread_mutex_unlock(&g_rmu);
 }

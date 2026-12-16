@@ -12013,13 +12013,19 @@ static void tex_idle_reclaim(void) {
     uint64_t av = 0, lo = tex_reclaim_low(); if (!mem_avail(&av)) return;   // unknown headroom (the Mac): not reclaimed
     const uint64_t now = reclaim_now(), total = mem_total(), budget = nvn_reclaim_budget(total, tex_budget_pm());
     typedef struct { nvn_reclaim_cand r; const uint8_t *mem; uint64_t size; uint32_t w, h, d, lv, tg, fmt, fl, pb; void *tx; } cand_t;   // r：共用排序键（最近一次用的时刻、序号、字节、对象）；mem..fl：审计行用；pb：替身起始级（0 = 整张放）；tx：贴图（retained）
-    uint32_t n = 0, cap = 0; cand_t *c = NULL; uint64_t held = 0, exact = 0, no_proxy = 0, pinned = 0;
+    uint32_t n = 0, cap = 0; cand_t *c = NULL; uint64_t held = 0, exact = 0, no_proxy = 0, pinned = 0, on[3] = {0}, ob[3] = {0};
     rmu_lock(); pthread_mutex_lock(&g_smu);
     for (uint32_t i = 0; i < g_by_serial.cap; i++) {   // what the host textures hold
         void *v = nvn_hm_val_at(&g_by_serial, i); if (!v) continue;
         __unsafe_unretained id o = (__bridge id)v; id<MTLTexture> tx = [o isKindOfClass:[NvPkg class]] ? ((NvPkg *)o)->tex : [o conformsToProtocol:@protocol(MTLTexture)] ? (id<MTLTexture>)o : nil;
-        if (tx && !tx.buffer) held += tx.allocatedSize;
+        if (!tx || tx.buffer) continue;
+        held += tx.allocatedSize;
+        uint64_t ser; memcpy(&ser, nvn_hm_key_at_c(&g_by_serial, i), sizeof ser);   // 不归回收管的按原因记（与下面候选扫描的前三条同口径）
+        const int h = (int)(uintptr_t)nvn_hm_get(&g_treg_ser, &ser); const tex_t *t = h ? &g_treg[h - 1].t : NULL;
+        const int why = !h ? 1 : !t->mem || !t->L.size ? 2 : (t->d.flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE)) ? 3 : 0;
+        if (why) { on[why - 1]++; ob[why - 1] += tx.allocatedSize; }
     }
+    nvn_reclaim_other(&g_rcs, (const char *const[]){"没登记编号", "没有游戏内存", "显示 / 视频解码"}, on, ob, 3);
     const uint64_t want = MAX(nvn_reclaim_over(held, budget), nvn_reclaim_want(av, lo));
     for (uint32_t i = 0; want && i < g_by_serial.cap; i++) {   // over the budget / short of headroom: the candidates
         void *v = nvn_hm_val_at(&g_by_serial, i); if (!v) continue;
