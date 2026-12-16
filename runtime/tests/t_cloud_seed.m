@@ -55,6 +55,7 @@ int main(void) { @autoreleasepool {
     NSString *site_g = [NSString stringWithFormat:@"%@/g/%@.pso.tsv.gz", site, G];
     CHECK([pack writeToFile:site_g atomically:YES]);
     setenv("S2A_PATCH_BASE", [NSURL fileURLWithPath:site].absoluteString.UTF8String, 1);
+    setenv("S2A_CLOUD_SEED_TEST_RETRY_SCALE", "0.05", 1);   // 重试等待 4 / 12 秒 → 0.2 / 0.6 秒
     NSString *seed = [NSString stringWithFormat:@"%@/games/%@/wire/%@/pso_cloud.tsv", docs, G, G];
 
     // ④ games/<号> 不在：不取
@@ -93,10 +94,30 @@ int main(void) { @autoreleasepool {
     s2a_cloud_seed_fetch(docs.UTF8String, G.UTF8String, 1); usleep(800000);
     CHECK([rd(seed) isEqual:bs]);
 
-    // ⑧ 下载站没有这款：本地目录取不到文件（file:// 报错，不是 404）→ 已有表留着（真下载站 404 记空表由真机局核）
+    // ⑧ 本地目录取不到文件（file:// 报「找不到所请求的 URL」，是网络层错误、不是 404，同 12-16 手机断网时的报法）→ 按网络失败重试，
+    //   共 3 次（首次 + 等 4 秒 + 等 12 秒，单测按 0.05 缩成 0.2 / 0.6 秒）；重试期间「待收尾」一直在，等的人等到第 3 次失败才放；已有表留着
     CHECK([fm removeItemAtPath:site_g error:nil]);
-    s2a_cloud_seed_fetch(docs.UTF8String, G.UTF8String, 1); usleep(800000);
+    int at0 = s2a_cloud_seed_attempts();
+    s2a_cloud_seed_fetch(docs.UTF8String, G.UTF8String, 1); usleep(100000);
+    CHECK(s2a_cloud_seed_wait(G.UTF8String, 0.15) == 1);   // 首次已失败、在等重试：还算在取
+    CHECK(s2a_cloud_seed_wait(G.UTF8String, 10) == 0);
+    CHECK(s2a_cloud_seed_attempts() - at0 == 3);
     CHECK([rd(seed) isEqual:bs]);
+
+    // ⑫ 断一下又好了：首次失败（文件不在）后、重试前把包放回 → 第 2 次取到，表 = 新包；只发了 2 次
+    NSString *body5 = @"S\t5555666677778888_b\t1\n", *want5 = [head stringByAppendingString:body5];
+    at0 = s2a_cloud_seed_attempts();
+    s2a_cloud_seed_fetch(docs.UTF8String, G.UTF8String, 1); usleep(100000);
+    CHECK(s2a_cloud_seed_attempts() - at0 == 1);
+    CHECK([gz(u8(body5)) writeToFile:site_g atomically:YES]);
+    CHECK(s2a_cloud_seed_wait(G.UTF8String, 10) == 0);
+    CHECK([rd(seed) isEqual:want5] && s2a_cloud_seed_attempts() - at0 == 2);
+    bs = want5;
+
+    // ⑬ 重试判据（期望手写）：第 1 / 2 次失败后等 4 / 12 秒；第 3 次失败、不可重试、第 0 次都不再试；从首次算加等待超过 50 秒不再试（边界 50 含）
+    CHECK(s2a_cloud_seed_retry_after(1, 0, 1) == 4 && s2a_cloud_seed_retry_after(2, 14, 1) == 12);
+    CHECK(s2a_cloud_seed_retry_after(3, 30, 1) == -1 && s2a_cloud_seed_retry_after(1, 0, 0) == -1 && s2a_cloud_seed_retry_after(0, 0, 1) == -1);
+    CHECK(s2a_cloud_seed_retry_after(2, 38, 1) == 12 && s2a_cloud_seed_retry_after(2, 38.5, 1) == -1 && s2a_cloud_seed_retry_after(1, 46.5, 1) == -1);
 
     // ⑨ 同一款连发两次取（起局时「开这一款」与「游戏库出现」各取一次，D-467Y / D-782R 写不进）：第二次跳过（只取一份）；表 = 新包；wire 目录不留 .part 残文件
     NSString *body2 = @"S\tcafe0000beef1111_b\t1\n";
