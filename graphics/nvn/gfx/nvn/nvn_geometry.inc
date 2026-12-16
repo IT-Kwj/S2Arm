@@ -567,9 +567,9 @@ static int mtk_emu_prep(const p_draw *dw, NvShader *ts, NvShader *ms, uint64_t i
     if (mxc_mode()) {   // 视口（存储像素）与开关，见 mxc_patch
         const tex_t *t = R.has_rt && R.rt.n > 0 && R.rt.color[0] ? R.rt.color[0] : R.has_rt ? R.rt.depth : NULL; uint32_t lv = 0;
         if (t == (R.has_rt && R.rt.n > 0 ? R.rt.color[0] : NULL)) lv = t && R.rt.has_cview[0] && R.rt.cview[0].set_levels ? R.rt.cview[0].base_level : 0; else lv = t && R.rt.has_dview && R.rt.dview.set_levels ? R.rt.dview.base_level : 0;
-        double rs = t ? rs_of(tex_mtl(t)) : 1.0; float v[4];
+        rs_xy_t rs = t ? rs_xy(tex_mtl(t), lv) : RS_XY_ONE; float v[4];
         if (S.has_vp) { v[0] = S.vp[0][0]; v[1] = S.vp[0][1]; v[2] = S.vp[0][2]; v[3] = S.vp[0][3]; } else { v[0] = v[1] = 0; v[2] = t ? (float)MAX(t->d.width >> lv, 1u) : 1; v[3] = t ? (float)MAX(t->d.height >> lv, 1u) : 1; }
-        if (rs != 1.0) for (int i = 0; i < 4; i++) v[i] = (float)(v[i] * rs);
+        if (!rs_xy_one(rs)) for (int i = 0; i < 4; i++) v[i] = (float)(v[i] * (i & 1 ? rs.y : rs.x));
         int px = t && t->d.samples <= 1 && g_wd <= 0 && v[2] > 0 && v[3] > 0;
         for (int i = 0; i < 4 && px; i++) px = v[i] == floorf(v[i]);
         memcpy(h + 24, v, 16); h[28] = 1u | (px ? 2u : 0u); }

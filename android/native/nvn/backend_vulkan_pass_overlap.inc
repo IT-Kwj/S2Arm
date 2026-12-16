@@ -275,7 +275,7 @@ static int open_att_draw_check(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pip
     if (!c->open_att_n) return 1;
     int reason = PO_STAT_FLUSH_BIND;
     if (!open_att_binds_conflict(c, p, &reason)) return 1;
-    if (c->pending_pass.renderPass) {
+    if (c->pending_pass_on) {
         open_att_flush(c, reason);
         return 1;
     }
@@ -294,7 +294,7 @@ static int open_att_view_read_check(struct nvn_gpu_cmd_s *c, const struct nvn_gp
     uint32_t k = 0;
     while (k < c->open_att_n && !open_att_view_overlaps_ent(&c->open_att[k], v, 0, 1)) k++;
     if (k == c->open_att_n) return 1;
-    if (c->pending_pass.renderPass) { open_att_flush(c, PO_STAT_FLUSH_BIND); return 1; }
+    if (c->pending_pass_on) { open_att_flush(c, PO_STAT_FLUSH_BIND); return 1; }
     c->open_att_reopen_reason = PO_STAT_FLUSH_BIND;
     if (pass_reopen(c, g.pd_occl_defer && c->feedback_on)) return 1;
     c->open_att_reopen_reason = 0;

@@ -11,10 +11,11 @@
 # 撤改负控（各自必须红在「guest bytes」断言，且没有校验层错）：
 #   --negative-mask-double 固化的掩码按 2A 取（错档）；--negative-mask-half 按 A/2 取；--negative-window 回放把窗口起点挪出一个 A（基址跨窗）；
 #   --negative-cs-gate 计算取库把「非对齐」仍当闸（修前口径）：计算档的非对齐基址不再命中库，红在「library hit」。
+#   --negative-zremap-window 取库合成恢复「VS 深度重映射叠存储窗口就拒」（修前口径）：深度叠不对齐的档不再命中库，红在「zw-… library hit」。
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
 mode=${1:-}
-case "$mode" in ''|--negative-mask-double|--negative-mask-half|--negative-window|--negative-cs-gate|--negative-canon-generation|--negative-canon-digest|--negative-canon-epoch|--negative-canon-clip|--negative-canon-remap|--negative-canon-nan|--negative-canon-source|--negative-canon-recipe-failed|--negative-canon-drop|--negative-marker-renew|--negative-marker-continuity) ;; *) exit 64 ;; esac
+case "$mode" in ''|--negative-zremap-window|--negative-mask-double|--negative-mask-half|--negative-window|--negative-cs-gate|--negative-canon-generation|--negative-canon-digest|--negative-canon-epoch|--negative-canon-clip|--negative-canon-remap|--negative-canon-nan|--negative-canon-source|--negative-canon-recipe-failed|--negative-canon-drop|--negative-marker-renew|--negative-marker-continuity) ;; *) exit 64 ;; esac
 stages="${S2A_SSBO_WINDOW_STAGES:-$repo/build/libpack-ssbo-window/stages}"
 [ -f "${stages}/window_vs.key" ] || { echo "【红】缺宿主出料 ${stages}（见本脚本文件头）" >&2; exit 2; }
 out="$repo/build/vk-libpack-ssbo-window"
@@ -78,6 +79,10 @@ elif mode == '--negative-cs-gate':
     path, name = repo / 'android/native/gfx_plat/nvk_shader.c', 'nvk_shader_mutant.c'
     before = 'rp_S.skey[5], unaligned ? LIBPACK_SSBO_WINDOW : LIBPACK_ALIGNED,'
     after = 'rp_S.skey[5], unaligned ? LIBPACK_OTHER_STATE : LIBPACK_ALIGNED,'
+elif mode == '--negative-zremap-window':
+    path, name = repo / 'android/native/direct/libpack_vk.c', 'libpack_mutant.c'
+    before = 'if (gfx && gfx->zremap && stages != 0x1 && stages != 0x3) {'
+    after = 'if (gfx && gfx->zremap && ((stages != 0x1 && stages != 0x3) || gfx->require_ssbo_window)) {'
 elif mode == '--negative-window':
     path, name = repo / 'graphics/nvn/replay/rp_draw.c', 'rp_draw_mutant.c'
     before = 'if (align_down && cp->min_ssbo_align > 1) { const uint64_t r = a & (uint64_t)(cp->min_ssbo_align - 1); a -= r; l += r; }'
@@ -113,13 +118,14 @@ printf '%s\n' '{"source":"probe","gs_occlusion":"supported"}' > "$out/gs-probe-r
 export S2A_CAPPROBE_RESULT="$out/gs-probe-result.json"
 run_fixture() {
     rc=0
-    S2A_TEST_CANON_DCC="$1" S2A_TEST_DRIVER_MARKERS_ONLY="${2:-}" timeout 600 "$binary" "$out/shaders" "$stages" \
+    S2A_TEST_CANON_DCC="$1" S2A_TEST_DRIVER_MARKERS_ONLY="${2:-}" S2A_TEST_ZREMAP_WINDOW="${3:-}" timeout 600 "$binary" "$out/shaders" "$stages" \
         "$repo/graphics/nvn/games/01006F8002326000/pso_manifest.tsv" > "$log" 2>&1 || rc=$?
 }
 if [ -n "$mode" ]; then
     case "$mode" in
         --negative-canon-remap|--negative-canon-drop) run_fixture 0 ;;
         --negative-marker-*) run_fixture 1 1 ;;
+        --negative-zremap-window) run_fixture 0 "" 1 ;;
         *) run_fixture 1 ;;
     esac
     # 撤改后必须红在字节断言上（不是编译 / 设备 / 校验层错），而且不能全红：对齐且余数 0 的用例里错掩码仍可能碰巧对，所以只要求有断言红
@@ -131,6 +137,8 @@ if [ -n "$mode" ]; then
         pat='FAIL .*: graphics Canon no marker for uncommitted generation'; what='缓存落盘代际'
     elif [ "$mode" = --negative-canon-digest ]; then
         pat='FAIL .*: graphics Canon rejects a changed cache digest'; what='驱动缓存摘要'
+    elif [ "$mode" = --negative-zremap-window ]; then
+        pat='FAIL .*: zw-A[0-9]+-rem[0-9]+ library hit'; what='深度叠窗口 library hit'
     elif [ "$mode" = --negative-cs-gate ]; then
         pat='FAIL .*: cs-A[0-9]+-rem[0-9]+ library hit'; what='library hit'
     elif [ "$mode" = --negative-canon-epoch ]; then
@@ -200,15 +208,27 @@ for dcc in 1 0; do
         exit 1
     fi
 done
+log="$out/run-zremap-window.log"
+run_fixture 0 "" 1
+cat "$log"
+if [ "$rc" != 0 ] || ! grep -q 'device: llvmpipe' "$log" ||
+    ! grep -qx 'libpack zremap window: cases=12 failures=0' "$log" || grep -qE "$validation_diagnostic" "$log"; then
+    echo '【红】LibPack 深度叠存储窗口：取库 / VS 深度重映射 / 逐字节读回失败，或有 Vulkan 校验错误' >&2
+    exit 1
+fi
+echo '【绿】LibPack 深度叠存储窗口（无 DCC、客体 near=-w）：12 档都从库取到、VS 深度重映射各 1 次、逐字节读回与手算一致'
 echo '【绿】Canon 驱动缓存续签：两档 DCC 的 Warm2/Warm3 都命中回执，五种无效缓存都重跑，VVL + SyncVal 0 错 0 告警'
 if [ "${S2A_TEST_DRIVER_MARKERS_ONLY:-}" = 1 ]; then exit 0; fi
 echo '【绿】LibPack 存储缓冲窗口：VS、FS、GS、CS 各 12 档，逐字节读回与手算一致，GS 覆盖点、线、三角，CS 覆盖原子加及旧值，旧库只支持对齐绑定，VVL + SyncVal 0 错 0 告警'
-echo '【负对照开始】'
-for mutant in mask-double mask-half window cs-gate canon-generation canon-digest canon-epoch canon-clip canon-remap canon-nan canon-source canon-recipe-failed canon-drop marker-renew marker-continuity; do
-    if ! bash "$0" "--negative-$mutant"; then
-        echo '【负对照结束】'
-        echo "【红】LibPack 存储缓冲窗口负对照失败：$mutant" >&2
-        exit 1
-    fi
-done
-echo '【负对照结束】'
+if [ -z "${S2A_SIM_TIER:-}" ]; then   # 负对照只在基线跑，模拟档不重跑（理由见 sim_tiers.sh「负对照只在基线跑」）
+    echo '【负对照开始】'
+    for mutant in mask-double mask-half window cs-gate zremap-window canon-generation canon-digest canon-epoch canon-clip canon-remap canon-nan canon-source canon-recipe-failed canon-drop marker-renew marker-continuity; do
+        if ! bash "$0" "--negative-$mutant"; then
+            echo '【负对照结束】'
+            echo "【红】LibPack 存储缓冲窗口负对照失败：$mutant" >&2
+            exit 1
+        fi
+    done
+    echo '【负对照结束】'
+else echo "负对照：模拟档 ${S2A_SIM_TIER} 不重跑（基线已跑）"
+fi

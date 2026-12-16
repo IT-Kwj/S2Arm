@@ -6,6 +6,8 @@
 //   0x168 区 = 128+），_b.json 的 tex reg 是已解好的 NVN 纹理号 → slot = 8 + reg×2（reg<32）
 //   或 0x5A + (reg-128)×2；img 句柄在 0x120 区 → slot = 0x48 + reg×2。
 #include "libpack_vk.h"
+#include "spirv_storage.h"   // s2a_spirv_storage_need：顶点段写存储闸（同后端 spv_vertex_missing 一份判据）
+#include "spirv_gmem.h"
 #include "jv.h"   // 跨度式 JSON：_b.json 有长串字段（pos_slice 表 base64），s2a_json 短串上限吃不下
 #include "spirv_workgroup.h"   // s2a_spv_workgroup_bytes：计算出库的设备共享内存上限闸
 #include "../nvn/nvn_vk_program_result.h"   // SUPPORT_DEFAULT_BYTES：计算结果的 supportLayout.requiredSize
@@ -58,6 +60,8 @@ struct s2a_libpack {
 static _Atomic uint64_t g_hits, g_misses, g_rejects, g_caps_stripped, g_interlock_dropped;
 uint64_t s2a_libpack_hits(void) { return atomic_load(&g_hits); }
 uint64_t s2a_libpack_caps_stripped(void) { return atomic_load(&g_caps_stripped); }
+static _Atomic uint64_t g_vstores_refused;
+uint64_t s2a_libpack_vertex_stores_refused(void) { return atomic_load(&g_vstores_refused); }
 uint64_t s2a_libpack_interlock_dropped(void) { return atomic_load(&g_interlock_dropped); }
 uint64_t s2a_libpack_misses(void) { return atomic_load(&g_misses); }
 uint64_t s2a_libpack_rejects(void) { return atomic_load(&g_rejects); }
@@ -544,9 +548,12 @@ static int lp_kind_metal_only(const char *kind) {
     return !strcmp(kind, "ubolen") || !strcmp(kind, "uvx") || !strcmp(kind, "lb") || !strcmp(kind, "sbsize") || !strcmp(kind, "tblead");
 }
 
+#include "libpack_texture_pool.h"
+
 static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_stage,
                             int stage_no, const char *v1_stage, int compute, const uint8_t *spv, size_t spv_size,
-                            int reflect_only, int *sep, struct lp_emitted_bindings *emitted, char *why, size_t why_size) {
+                            int reflect_only, int pool_binding, const struct s2a_libpack_gfx *gfx, struct lp_tex_pool pools[2],
+                            int *sep, struct lp_emitted_bindings *emitted, char *why, size_t why_size) {
     struct s2a_jv arr;
     if (s2a_jv_obj_find(top, "bindings", &arr) || !s2a_jv_is_array(arr))
         return lp_fail(why, why_size, "%s: no bindings array", lib_stage);
@@ -566,6 +573,25 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
             return lp_fail(why, why_size, "%s bindings[%u] arg_id %u: binding number exceeds 16 bits", lib_stage, i, arg_id);
         uint32_t binding = arg_id * 6 + (uint32_t)stage_no;
         // 采样器半边：组合纹理在 .spv 只留一个合并变量、吃 texture 成员的号（dsh_vk ②）——v1 不出行
+        int half = lp_pool_half(msl, stage_no);
+        if (half >= 0) {
+            // 拒绝自相矛盾的反射。整池与单槽、组合纹理的读取语义不同。
+            struct s2a_jv reg;
+            uint32_t length = !gfx ? 0 : half ? gfx->sampler_array_length : gfx->texture_array_length;
+            if (reflect_only || pools[half].count || !length || length > (half ? 4096u : 65534u) ||
+                (!s2a_jv_obj_find(b, "reg", &reg) && !s2a_jv_is_null(reg)) ||
+                (half ? (strcmp(kind, "?") && strcmp(kind, "samp_pool")) : (strcmp(kind, "tex") && strcmp(kind, "tex_pool"))))
+                return lp_fail(why, why_size, "%s %s: invalid pool length or source", lib_stage, msl);
+            memcpy(pools[half].name, msl, strlen(msl)+1);
+            pools[half].binding = binding;
+            pools[half].count = length < 2 ? 2 : length;
+            emitted->uses_v2 = 1;
+            lp_record_binding(emitted, binding, LP_BINDING_GUEST);
+            jw_fmt(j, "%s{\"kind\":\"texture\",\"stage\":\"%s\",\"set\":0,\"binding\":%u,\"count\":%u,\"pool\":\"%s\"}",
+                   *sep ? "," : "", v1_stage, binding, pools[half].count, half ? "sampler" : "texture");
+            *sep = 1;
+            continue;
+        }
         size_t ml = strlen(msl);
         int sampler_half = (ml > 5 && !strcmp(msl + ml - 5, "Smplr"));
         const char *v1kind = NULL; uint32_t slot = 0; int has_slot = 0;
@@ -681,7 +707,10 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
                 int pn = snprintf(provenance, sizeof provenance, ",\"cbSlot\":%u,\"cbOffset\":%u%s", cb_slot, cb_off, pv);
                 if (pn < 0 || (size_t)pn >= sizeof provenance) return lp_fail(why, why_size, "%s bindings[%u] provenance too long", lib_stage, i);
             }
-            // gmem_map/gmem_log/geometry：宿主哨兵槽，无 guest 映射——storage_kind 留 0，消费端如实报不支持；
+            // 只给逐指令验证并转换成功的只读表发哨兵槽，反射模式不能凭空造来源。
+            if (!strcmp(kind, "gmem_map") && pool_binding == (int)binding)
+                snprintf(provenance, sizeof provenance, ",\"cbSlot\":255,\"cbOffset\":0");
+            // gmem_log/geometry：宿主哨兵槽，无 guest 映射——storage_kind 留 0，消费端如实报不支持；
             //   sbuf_push（地址在 NVN2 推常量槽里，iOS SBUFQ）同样不挂来源（v1 没有推常量来源），与它出现前「sbuf 无槽号」的结果相同
         } else if (!strcmp(kind, "support")) {
             v1kind = "support";   // 程序级支撑缓冲，绑定号由本阶段换算
@@ -702,7 +731,7 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
         //   存储出处——图形只接 nvnSlot（layout_ent 只认 storage_kind 1），计算另接 uboPtr / uboSlot+uboOffset
         //   （compute_storage 三种映射；图形消费端还没接，出的照样是死绑定）。
         int is_support = !strcmp(v1kind, "support");
-        int mappable = is_support || has_slot || strstr(provenance, "\"uboHandle\"")
+        int mappable = is_support || has_slot || (pool_binding == (int)binding && !strcmp(kind, "gmem_map")) || strstr(provenance, "\"uboHandle\"")
             || strstr(provenance, "\"nvnSlot\"")
             || (compute && (strstr(provenance, "\"uboPtr\"") || strstr(provenance, "\"uboSlot\"")));
         // 只要绑定表（reflect_only，张量核网络顶替）：模块不执行，存储类绑定拿不到来源（gmem_map 池表等）也不会被读写——
@@ -764,6 +793,26 @@ static int lp_spv_binding_is_set0_ubo(const uint8_t *spv, size_t n, uint32_t bin
         i += wc;
     }
     return found == 1 && lp_spv_var_is_set0_ubo(w, nw, id);
+}
+
+// 池表版 Vulkan 仍读驱动常量段，Metal 反射可能已经消掉 c0。只恢复同阶段、
+// 同名、唯一的 set 0 Uniform Block，不用缺号推断纹理或任意 UBO。
+static int lp_pool_c0(const uint8_t *spv, size_t n, int stage, uint32_t binding) {
+    const char *name = stage == 0 ? "vp_c0" : stage == 4 ? "fp_c0" : NULL;
+    if (!name || binding % 6u != (uint32_t)stage || !lp_spv_binding_is_set0_ubo(spv, n, binding)) return 0;
+    const uint32_t *w = (const uint32_t *)spv;
+    uint32_t id = 0, named = 0;
+    for (size_t i = 5; i < n / 4; i += w[i] >> 16) {
+        if (!(w[i] >> 16) || (w[i] >> 16) > n / 4 - i) return 0;
+        if ((w[i] & 65535u) == SpvOpFunction) break;
+        if (w[i] == ((4u << 16) | SpvOpName) && !memcmp(w+i+2, name, 6)) {
+            if (named) return 0;
+            named = w[i+1];
+        }
+        if (w[i] == ((4u << 16) | SpvOpDecorate) && w[i+2] == SpvDecorationBinding && w[i+3] == binding)
+            id = w[i+1];
+    }
+    return named && named == id;
 }
 
 // 一个阶段：取键的 _b.json + _b.spv → 校验 → 往 jw 写 stage 项与 bindings 项。
@@ -1206,10 +1255,33 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
         }
         if (nvn == 1 && gfx) lp_adapt_fragment(gfx->color_outputs, &spv, &sn);
         const int stage_no = lp_stage_no(st);
+        int pool_binding = -1;
         const int refl = gfx && gfx->reflect_only;   // 只要绑定表（s2a_libpack_gfx.reflect_only）：下面三道「能不能在本设备上跑」的闸不核
         if (!refl) {
             int window = lp_stage_ssbo_window(top, gfx, stage_no, spv, sn, contract, why, why_size);
             if (window != 0) { out = window; goto done; }
+        }
+        // 先守住原有窗口证明。整池的相对读取不能替其它存储绑定证明它们的对齐和范围。
+        if (!refl && lp_spv_has_capability(spv, sn, SpvCapabilityPhysicalStorageBufferAddresses) == 1) {
+            // 单有能力声明不能证明使用了池表。没有哨兵时，交回原本的能力和绑定检查。
+            int has_pool = 0;
+            struct s2a_jv list, b;
+            if (s2a_jv_obj_find(top, "bindings", &list) || !s2a_jv_is_array(list)) {
+                lp_fail_reflect(why, why_size, "%s missing pool bindings", khex); goto done;
+            }
+            struct s2a_jv_it it; s2a_jv_arr_begin(list, &it);
+            while (s2a_jv_arr_next(&it, &b) == 1) {
+                char kind[32]; uint32_t arg, rw;
+                if (jf_str(b, "kind", kind, sizeof kind) || !strcmp(kind, "gmem_log")) { has_pool = 1; pool_binding = -1; break; }
+                if (strcmp(kind, "gmem_map")) continue;
+                has_pool = 1;
+                if (pool_binding >= 0 || jf_bool(b, "rw", &rw) || rw || jf_u32(b, "arg_id", &arg) ||
+                    arg > (UINT16_MAX - (uint32_t)stage_no) / 6) { pool_binding = -1; break; }
+                pool_binding = (int)arg * 6 + stage_no;
+            }
+            if (has_pool && (pool_binding < 0 || s2a_spv_gmem_lower(spv, &sn, 0, (uint32_t)pool_binding))) {
+                lp_fail_reflect(why, why_size, "%s unsupported physical memory operation or pool binding", khex); goto done;
+            }
         }
         if (!refl) {   char cw[128] = ""; const size_t sn0 = sn; const uint64_t il0 = s2a_libpack_interlock_dropped();
             if (s2a_libpack_spv_admit_caps(spv, &sn, cw, sizeof cw)) { lp_fail_reflect(why, why_size, "%s %s %s", khex, sname, cw); goto done; }
@@ -1220,6 +1292,18 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
             if (sn != sn0 && !atomic_exchange(&lp->caps_said, 1))   // 每局首次一行（信息级），之后只计数
                 LP_LOG("libpack_caps_stripped: program %s %s dropped %zu unused 64-bit capability declaration(s) (Float64/Int64 without a 64-bit type); counted per module, first one this session",
                        khex, sname, (sn0 - sn) / 8); }
+        // 顶点段写存储要设备特性 vertexPipelineStoresAndAtomics（VUID-RuntimeSpirv-NonWritable-06341）：本机档案没有时，库件（出包期不做顶点存储拆分）
+        //   交给驱动必建不成、这笔绘制被跳过。这里拒收、退回现编：现编按同一份档案拆成计算版 + 去写版（DirectShaderCompiler.NeedsVertexStoreSplit），画面完整。
+        //   带几何的程序现编也不拆，拒了只多一次白编，照旧交给后端具名报缺。首例具名红，之后每 64 份一行。
+        if (nvn == 0 && !compute && gs_topology < 0 && !refl && gfx && !s2a_libpack_profile_vertex_stores(gfx->profile_json, gfx->profile_bytes) &&
+            s2a_spirv_storage_need(spv, sn, 0) != 0) {   // 0 = ExecutionModel Vertex；解析不了按「要」算（同后端 spv_vertex_missing）
+            uint64_t n = atomic_fetch_add(&g_vstores_refused, 1);
+            if (!(n & 63))
+                LP_RED("libpack_vertex_stores_refused: program %s %s writes storage in the vertex stage and the device has no "
+                       "vertexPipelineStoresAndAtomics; refused, live compile splits it (%llu refused so far)", khex, sname, (unsigned long long)(n + 1));
+            lp_fail_reflect(why, why_size, "vertex_stores_unsupported: %s %s writes storage, device has no vertexPipelineStoresAndAtomics", khex, sname);
+            goto done;
+        }
         // 带几何的程序：每一段都不许写视口号 / 视口掩码（lp_spv_viewport_builtin，同现编具名拒）
         if (gs_topology >= 0) {
             int vp = lp_spv_viewport_builtin(spv, sn);
@@ -1262,7 +1346,16 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
         const char *v1_stage = lp_v1_stage_name(st);
         struct lp_emitted_bindings *emitted = &contract->emitted;
         struct lp_spv_bindings *declared = &contract->declared;
-        if (lp_emit_bindings(binds, top, st, stage_no, v1_stage, compute, spv, sn, refl, bind_sep, emitted, why, why_size)) goto done;
+        struct lp_tex_pool pools[2] = {0};
+        if (lp_emit_bindings(binds, top, st, stage_no, v1_stage, compute, spv, sn, refl, pool_binding, gfx, pools,
+                             bind_sep, emitted, why, why_size)) goto done;
+        if (pools[0].count || pools[1].count) {
+            if (!lp_pool_specialize(&spv, &sn, pools, gfx)) {
+                lp_fail_reflect(why, why_size, "%s unsupported texture/sampler pool arrays", khex);
+                goto done;
+            }
+            if (gfx->uses_pool_arrays) *gfx->uses_pool_arrays = 1;
+        }
         if (lp_spv_read_bindings(spv, sn, declared)) {
             lp_fail_reflect(why, why_size, "%s %s decorations unreadable", khex, sname);
             goto done;
@@ -1273,6 +1366,14 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
                 uint32_t binding = declared->number[i];
                 int skipped = 0;
                 if (lp_json_has_binding(top, stage_no, binding, &skipped)) continue;
+                if (pool_binding >= 0 && !skipped && !emitted->c0_count && lp_pool_c0(spv, sn, stage_no, binding)) {
+                    jw_fmt(binds, "%s{\"kind\":\"uniform\",\"stage\":\"%s\",\"set\":0,\"binding\":%u,\"slot\":0}",
+                           *bind_sep ? "," : "", v1_stage, binding);
+                    *bind_sep = 1;
+                    emitted->c0_count = 1; emitted->c0_binding = binding;
+                    lp_record_binding(emitted, binding, LP_BINDING_GUEST);
+                    continue;
+                }
                 if ((int)binding == declared->support) {
                     lp_emit_support(binds, bind_sep, binding, compute);
                     lp_record_binding(emitted, binding, LP_BINDING_SUPPORT);
@@ -1308,6 +1409,15 @@ static int lp_input_topology(const char *t) {
     if (!strcmp(t, "Lines")) return 1;
     if (!strcmp(t, "Triangles")) return 3;
     return -1;
+}
+// 本机档案 capabilities.supportsVertexStoreAndAtomics（DirectProfile 必填项）；没有档案 / 没有这一项 = 1（原行为：不按它拒）
+int s2a_libpack_profile_vertex_stores(const char *profile_json, size_t profile_bytes) {
+    if (!profile_json || !profile_bytes) return 1;
+    struct s2a_jv top = { profile_json, profile_bytes }, caps, f;
+    int b = 1;
+    if (!s2a_jv_is_object(top) || s2a_jv_obj_find(top, "capabilities", &caps) || !s2a_jv_is_object(caps) ||
+        s2a_jv_obj_find(caps, "supportsVertexStoreAndAtomics", &f) || s2a_jv_bool(f, &b)) return 1;
+    return b != 0;
 }
 // 本局 effective profile 的 capabilities.supportsGeometryShader（现编 profile.Caps.SupportsGeometryShader 同一字段）：1 开 / 0 没开或读不出
 int s2a_libpack_profile_geometry_shader(const char *profile_json, size_t profile_bytes) {
@@ -1405,6 +1515,7 @@ int s2a_libpack_program_v1(const struct s2a_libpack *lp_c, const uint8_t keys[6]
     struct s2a_libpack *lp = (struct s2a_libpack *)lp_c;
     g_lp_why = S2A_LIBPACK_WHY_NONE;
     if (!lp || !lp->p.idx || !keys || !json || !json_len || !stages) return S2A_LIBPACK_INVALID;
+    if (gfx && gfx->uses_pool_arrays) *gfx->uses_pool_arrays = 0;
     *json = NULL; *json_len = 0;
     const int count = !gfx || !gfx->speculative;
     // 图形接受口径同现编（DirectProgram.Parse）：vs+fs，或 vs+gs+fs（几何走原生几何阶段），或只有 vs（只写深度的绘制：
@@ -1415,7 +1526,7 @@ int s2a_libpack_program_v1(const struct s2a_libpack *lp_c, const uint8_t keys[6]
         if (count) atomic_fetch_add(&g_misses, 1);
         return S2A_LIBPACK_MISS;
     }
-    if (gfx && gfx->zremap && ((stages != 0x1 && stages != 0x3) || gfx->require_ssbo_window)) {
+    if (gfx && gfx->zremap && stages != 0x1 && stages != 0x3) {   // 叠存储窗口可以：两段改写互不相干（顶点段 Position.z / 具名窗口掩码常量）
         if (count) atomic_fetch_add(&g_rejects, 1);
         return lp_fail(why, why_size, "vsdepth_program_shape");
     }

@@ -833,6 +833,14 @@ Java_org_s2arm_android_NativeBridge_configureProfileFreeze(JNIEnv *, jclass, jbo
 #endif
 }
 
+// 出包版本 / 运行版本两行（12-15）：起局前交给 os.c，会话日志绑好后紧跟首行写进宿主日志（原先只进 logcat）
+extern "C" void s2a_android_version_lines_set(const char *packed, const char *run);
+extern "C" JNIEXPORT void JNICALL
+Java_org_s2arm_android_NativeBridge_configureRunVersion(JNIEnv *env, jclass, jstring packed, jstring run) {
+    std::string p = jstring_or(env, packed, ""), r = jstring_or(env, run, "");
+    s2a_android_version_lines_set(p.c_str(), r.c_str());
+}
+
 // red.log 的目录由 Java 侧按当前应用传入（外部私有目录优先，不可用时 Java 再传内部私有目录）；
 // 这里只拼文件名，并预打开文件，把真正不可写的目录报回去（#1357）。
 extern "C" JNIEXPORT jint JNICALL
@@ -973,6 +981,8 @@ Java_org_s2arm_android_NativeBridge_configureFrameLogDir(JNIEnv *env, jclass, js
 // 第三个读者：设备档案（direct/dev_facts.c，#1749 M0）写 files/devprofile/。
 static std::string g_gpu_driver_files_dir, g_gpu_driver_external_dir;
 extern "C" const char *s2a_android_gpu_driver_files_dir(void) { return g_gpu_driver_files_dir.c_str(); }
+// 设备档案（direct/dev_facts.c）的落盘根，平台无关名：鸿蒙由 ohos/host/host_ohos.c 提供
+extern "C" const char *s2a_app_files_dir(void) { return g_gpu_driver_files_dir.c_str(); }
 extern "C" const char *s2a_android_gpu_driver_external_dir(void) { return g_gpu_driver_external_dir.c_str(); }
 // 隔离探针（direct_session.c）：诊断 / 非 game 构建里没有这个符号。
 extern "C" int s2a_android_vk_probe_driver(void) __attribute__((weak));

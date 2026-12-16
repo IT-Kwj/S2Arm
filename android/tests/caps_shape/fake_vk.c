@@ -12,6 +12,8 @@
 char cs_create_device_why[256];
 uint32_t cs_enabled_ext_count;
 int cs_fault_feature, cs_fault_feature_enabled;
+int (*cs_device_create_fault)(void);   // 非空且返回非 0：vkCreateDevice 像真驱动建不成设备那样回 INITIALIZATION_FAILED（导入驱动回落用例）
+unsigned cs_instance_creates, cs_instance_destroys, cs_device_creates;
 const char *cs_enabled_ext[32];
 uint32_t cs_queried_fmt_count;
 uint32_t cs_features2_calls, cs_properties2_calls;
@@ -70,9 +72,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo *ci, 
         for (size_t k = 0; k < sizeof cs_instance_ext / sizeof *cs_instance_ext; k++) ok |= !strcmp(cs_instance_ext[k], ci->ppEnabledExtensionNames[i]);
         if (!ok) return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
+    cs_instance_creates++;
     *out = (VkInstance)H(0x1000); return VK_SUCCESS;
 }
-VKAPI_ATTR void VKAPI_CALL vkDestroyInstance(VkInstance i, const VkAllocationCallbacks *a) { (void)i; (void)a; }
+VKAPI_ATTR void VKAPI_CALL vkDestroyInstance(VkInstance i, const VkAllocationCallbacks *a) { (void)i; (void)a; cs_instance_destroys++; }
 VKAPI_ATTR VkResult VKAPI_CALL vkEnumeratePhysicalDevices(VkInstance i, uint32_t *count, VkPhysicalDevice *out) {
     (void)i; if (out && *count) out[0] = (VkPhysicalDevice)H(0x2000); *count = 1; return VK_SUCCESS;
 }
@@ -127,6 +130,24 @@ static const char *feature_struct_bad(int st, const struct cs_shape *s) {
     case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES_EXT:
         return cs_has_ext(s, VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME) || eff >= VK_API_VERSION_1_3
             ? NULL : "pipeline_creation_cache_control 特性结构（1.3 核心 / VK_EXT_pipeline_creation_cache_control）";
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT:
+        return cs_has_ext(s, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) && cs_has_ext(s, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME)
+            ? NULL : "graphics_pipeline_library 特性结构（VK_EXT_graphics_pipeline_library + VK_KHR_pipeline_library）";
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT:
+        return cs_has_ext(s, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME) || eff >= VK_API_VERSION_1_3
+            ? NULL : "extended_dynamic_state 特性结构（VK_EXT_extended_dynamic_state）";
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT:
+        return cs_has_ext(s, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME) || eff >= VK_API_VERSION_1_3
+            ? NULL : "extended_dynamic_state2 特性结构（VK_EXT_extended_dynamic_state2）";
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT:
+        return cs_has_ext(s, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)
+            ? NULL : "extended_dynamic_state3 特性结构（VK_EXT_extended_dynamic_state3）";
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT:
+        return cs_has_ext(s, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME)
+            ? NULL : "vertex_input_dynamic_state 特性结构（VK_EXT_vertex_input_dynamic_state）";
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES:
+        return cs_has_ext(s, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) || eff >= VK_API_VERSION_1_3
+            ? NULL : "dynamic_rendering 特性结构（1.3 核心 / VK_KHR_dynamic_rendering）";
     default: return NULL;
     }
 }
@@ -236,6 +257,8 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(VkPhysicalDevice p, Vk
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice p, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *a, VkDevice *out) {
     (void)p; (void)a; const struct cs_shape *s = cs_shape();
     cs_create_device_why[0] = 0; cs_enabled_ext_count = 0; cs_fault_feature_enabled = 0;
+    cs_device_creates++;
+    if (cs_device_create_fault && cs_device_create_fault()) return VK_ERROR_INITIALIZATION_FAILED;
     for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) {
         if (cs_enabled_ext_count < 32) cs_enabled_ext[cs_enabled_ext_count++] = ci->ppEnabledExtensionNames[i];
         if (!cs_has_ext(s, ci->ppEnabledExtensionNames[i])) {

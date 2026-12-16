@@ -13,6 +13,7 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Ryujinx.LibHac" Version="0.21.0-alpha.133" />
+    <Compile Include="../../graphics/tools/direct/dsh/batch/ProgressAppend.cs" Link="ProgressAppend.cs" />   <!-- 出包进度文件跨进程原子追加（与 dsh_batch / vklib 同一份） -->
     <PackageReference Include="ZstdSharp.Port" Version="0.8.8" />   <!-- NCZ（nsz / xcz）的标准 zstd；NSO 的 ZBIC 段用自写的 ZbicDecoder.cs（11-04 换掉 ezhevita.ZstdSharp.Zbic） -->
   </ItemGroup>
 

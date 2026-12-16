@@ -43,6 +43,10 @@ static int cache_status(struct nvk_driver_cache_status *out, int measure) {
 }
 #define nvn_gpu_vk_pipe_cache_status cache_status
 static uint32_t nvk_lp_dynset_limit(void) { return 8; }   // 动态 UBO 拆组缺省开（#3149）：收据域带上它
+static int stage_sets, dynrender, eds;
+static int nvk_gpl_eds_on(void) { return eds; }
+static int nvk_gpl_stage_sets_on(void) { return stage_sets; }
+static int nvk_gpl_dynrender_on(void) { return dynrender; }
 #include "marker.inc"
 
 int s2a_direct_provider_compile_context(struct s2a_direct_compile_context *out) {
@@ -304,6 +308,22 @@ int main(int argc, char **argv) {
     lp_warm_marker(dir, expected, root, "libpack-gfx-canon", "nvk-libpack-gfx-canon-v5", &receipt, &p->pc);
     memcpy(base, p->mark, 32);
     assert(!memcmp(base, expected, 32));
+    // 同一份种子在渲染方式、描述符集与 EDS 八种组合间不能共用预热收据。
+    uint8_t marks[8][32];
+    for (int mode = 0; mode < 8; ++mode) {
+        stage_sets = mode & 1;
+        dynrender = (mode >> 1) & 1;
+        eds = mode >> 2;
+        lp_warm_marker(dir, marks[mode], root, "libpack-gfx-canon", "nvk-libpack-gfx-canon-v5", &receipt, &p->pc);
+        for (int j = 0; j < mode; ++j) assert(memcmp(marks[j], marks[mode], 32));
+    }
+    char gpl_dir[512] = {0};
+    uint8_t gpl_key[32] = {0};
+    lp_warm_marker(gpl_dir, gpl_key, root, "libpack-gpl-warm", "nvk-gpl-warm-v1", &receipt, &p->pc);
+    assert(strcmp(gpl_dir, dir) && memcmp(gpl_key, marks[7], 32));
+    stage_sets = dynrender = eds = 0;
+    assert(!memcmp(base, marks[0], 32));
+    puts("PASS separate warm receipts for dynamic rendering, stage sets and EDS");
     nvk_gfx_warm_build(p, 0);
     nvk_gfx_warm_finished(p);
     assert(p->complete && calls == 1 && !strstr(summary, "late_"));
@@ -314,8 +334,19 @@ int main(int argc, char **argv) {
     // base-only receipt must not hide a broken installation.
     receipt.committed = 2;
     assert(lp_warm_mark_store(dir, base, receipt.epoch, 2) == 1);
+    assert(lp_warm_mark_store(gpl_dir, gpl_key, receipt.epoch, 2) == 1);
+    assert(!strcmp(g_lp_warm_mark.dir, dir) && !strcmp(g_lp_warm_mark_gpl.dir, gpl_dir));
     receipt.committed = 0;
     receipt.loaded_bytes = receipt.saved_bytes;
+    assert(lp_warm_mark_hit(gpl_dir, gpl_key, &receipt));
+    receipt.saved_digest[0] ^= 2;
+    assert(!lp_warm_mark_hit(gpl_dir, gpl_key, &receipt));
+    receipt.saved_digest[0] ^= 2;
+    receipt.partial = 1;
+    assert(!lp_warm_mark_hit(gpl_dir, gpl_key, &receipt));
+    receipt.partial = 0;
+    assert(!lp_warm_mark_hit(dir, gpl_key, &receipt));
+    puts("PASS GPL marker: exact digest only; partial, stale and cross-domain receipts rejected");
     assert(!begin(0));
     assert(!symlink(object, "pso_late.tsv"));
     errors = calls = 0;

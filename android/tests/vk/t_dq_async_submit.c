@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "nvn_backend.h"
 #include "vk_die.h"
@@ -111,12 +112,15 @@ void nvn_plat_log(int level, const char *cls, const char *text) {
     }
 }
 
+// 判红即 _exit(1)，不回 main 走 exit()：此时设备没关，录制线程（dq=1）可能还在建管线（缺 BC 的档按需建计算解码管线），
+// exit() 跑 loader / 驱动的退出清理会和它抢，loader 报 Invalid device [VUID-…]、进程 abort。
+// 负对照按「日志无 VUID」判，这条抢跑会把预期的红判成「触发了 VVL」（12-15 CI fixtures-1of8 no_bc 档）。
 #define REQUIRE(cond) do { \
-    if (!(cond)) { fprintf(stderr, "【红】dq-async-submit failed line %d: %s\n", __LINE__, #cond); return 1; } \
+    if (!(cond)) { fprintf(stderr, "【红】dq-async-submit failed line %d: %s\n", __LINE__, #cond); fflush(NULL); _exit(1); } \
 } while (0)
 #define GPU(call) do { \
     nvn_gpu_rc rc_ = (call); \
-    if (!nvn_gpu_ok(rc_)) { fprintf(stderr, "【红】gpu failed line %d: rc=%d why=%s\n", __LINE__, rc_.code, err.why); return 1; } \
+    if (!nvn_gpu_ok(rc_)) { fprintf(stderr, "【红】gpu failed line %d: rc=%d why=%s\n", __LINE__, rc_.code, err.why); fflush(NULL); _exit(1); } \
 } while (0)
 
 enum { W = 8, H = 8, BYTES = W * H * 4, N_SEGS = 36 };

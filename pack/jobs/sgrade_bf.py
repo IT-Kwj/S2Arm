@@ -12,6 +12,7 @@
     （宿主 graphics/nvn/lib_pack.inc lp_pick 同键同种类先取覆盖层），加进资源包清单；「更新 iPhone」按机上清单只推变了的文件（010074F013262000 约 160 MB），主容器不动不推。"""
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -47,9 +48,18 @@ def _scratch(c, gid):
 
 
 def _clone(c, src, dst):
-    r = subprocess.run([sys.executable, "-X", "utf8", str(Path(c.engine) / "tools/clonedir.py"), str(src), str(dst)], capture_output=True, text=True)
+    """产物根形态目录克隆进临时产物根。RomFS 镜像 romfs.std 不交给 clonedir（它跟随软链、克隆不了就整份拷，exFAT 上每次 16 GB）：
+    跳过它，再按 pack/share_std.py share 放进去——能克隆就克隆，不能就软链到真实文件并写身份记录（后面各阶段 root_begin 照这条软链走，同 roots.sh）"""
+    std = Path(src) / "romfs.std"
+    has = std.is_file()
+    if std.is_symlink() and not has:
+        raise Failure(f"产物根的 romfs.std 是断了的软链（指向 {os.readlink(std)}）：共用解包已被删掉，要重新出包")  # 非玩家句
+    r = subprocess.run([sys.executable, "-X", "utf8", str(Path(c.engine) / "tools/clonedir.py"), str(src), str(dst), *(["romfs.std"] if has else [])],
+                       capture_output=True, text=True)
     if r.returncode:
         raise Failure("克隆产物根失败：" + (r.stderr.strip().splitlines() or ["无输出"])[-1][:200])  # 非玩家句
+    if has:
+        layout.share_std(c).share(str(std), str(Path(dst) / "romfs.std"))
 
 
 def rebuild(c, gid, src_root, plat, work):
@@ -360,9 +370,9 @@ def ios_inputs(c, gid, work):
         src, _ = img.romfs_source(str(gimg))
         with img.open_img(str(gimg)) as f:
             # 标准 RomFS 段原样拷成产物根的镜像 romfs.std（段内偏移相对段首，拷出来就是独立的标准 RomFS），不再展开成几十万个散文件；
-            #   虚拟 IMG 的 RomFS 段本来就是一个独立的 romfs.std：同卷克隆过来，不拷
+            #   虚拟 IMG 的 RomFS 段本来就是一个独立的 romfs.std：同卷克隆过来，不拷；克隆不了（exFAT）就软链并写身份记录（pack/share_std.py），同样不拷
             if h["romfs"][1] and src != str(gimg):
-                _clone_file(src, root / "romfs.std")
+                _clone_file(src, root / "romfs.std") if WIN else layout.share_std(c).share(src, str(root / "romfs.std"))   # Windows 建软链要权限：照旧
             elif h["romfs"][1]:
                 _copy_range(f, h["romfs"][0], h["romfs"][1], root / "romfs.std")
             else:
@@ -416,16 +426,35 @@ def _link_dir(src, dst):
         _winapi.CreateJunction(str(src), str(dst))
 
 
+def _mount_of(path):
+    p = os.path.realpath(path)
+    while not os.path.ismount(p) and os.path.dirname(p) != p:
+        p = os.path.dirname(p)
+    return p
+
+
 def _copy_range(f, off, size, dst):
+    """game.img 里的一段拷成独立文件。不预检空间（不许堵门：物理上做得下就做）；写满了当场报缺多少、哪块盘、哪个文件，并删掉写了一半的文件。
+    12-15：一款 16 GB RomFS 的游戏在 exFAT 上「更新 iPhone 程序」这里写满，原先只有英文原句、半截文件留在盘上"""
     make_dirs(dst.parent)
     f.seek(off)
-    with open(dst, "wb") as g:
-        left = size
-        while left:
-            b = f.read(min(left, 1 << 22))
-            if not b:
-                raise Failure(f"game.img 截短：{dst.name} 少 {left} 字节")  # 非玩家句
-            g.write(b); left -= len(b)
+    left = size
+    try:
+        with open(dst, "wb") as g:
+            while left:
+                b = f.read(min(left, 1 << 22))
+                if not b:
+                    raise Failure(f"game.img 截短：{dst.name} 少 {left} 字节")  # 非玩家句
+                g.write(b); left -= len(b)
+    except BaseException as e:
+        Path(dst).unlink(missing_ok=True)   # 写了一半的文件一律删掉：盘满、截短、被取消都不留半截
+        if isinstance(e, OSError) and e.errno in (errno.ENOSPC, errno.EDQUOT):
+            disk = _mount_of(dst.parent)
+            free = shutil.disk_usage(dst.parent).free
+            raise Failure(f"磁盘空间不足：把游戏资源拷成 {dst.name}（共 {size / 1e9:.1f} GB）时写满了，还差约 {left / 1e9:.1f} GB。"
+                          f"所在的盘是 {disk}，现在剩 {free / 1e9:.1f} GB（写了一半的文件已删掉）。腾出空间后重试即可。",
+                          code="disk_full", internal=f"_copy_range ENOSPC {dst} size={size} left={left} free={free}") from e
+        raise
 
 
 def _img(c):
@@ -442,7 +471,11 @@ def _std_or_dir(root):
 
 
 def _has_romfs(root):
-    """目录有 RomFS：产物根形态（_std_or_dir），或 Mac 运行版本的 game.img（0.6.0 一款一份资源，用时拷出 RomFS 段）"""
+    """目录有 RomFS：产物根形态（_std_or_dir），或 Mac 运行版本的 game.img（0.6.0 一款一份资源，用时拷出 RomFS 段）。
+    romfs.std 是断了的软链（共用解包被删）→ 报红点名，不当「没有 RomFS」悄悄跳过"""
+    std = Path(root) / "romfs.std"
+    if std.is_symlink() and not std.is_file():
+        raise Failure(f"{std} 是断了的软链（指向 {os.readlink(std)}）：共用解包已被删掉，要重新出包")  # 非玩家句
     return _std_or_dir(root) or (Path(root) / "game.img").is_file()
 
 

@@ -293,15 +293,38 @@ class RmtreeLoud(unittest.TestCase):
                 os.chmod(d / 'sub', 0o500)
             oneclick_win.rmtree_loud(d)
             self.assertFalse(d.exists())
-            d.mkdir()
-            with patch.object(oneclick_win.shutil, 'rmtree', side_effect=PermissionError(13, '拒绝访问', str(d))):
-                with self.assertRaises(OSError) as cm:
-                    oneclick_win.rmtree_loud(d)
-                self.assertIn('删不掉', str(cm.exception)); self.assertIn(str(d), str(cm.exception))
+            d.mkdir(); (d / 'keep.bin').write_bytes(b'k')
+            deny = patch.object(oneclick_win.shutil, 'rmtree', side_effect=PermissionError(13, '拒绝访问', str(d)))
+            with deny, patch.object(oneclick_win, 'ASIDE', None):
+                with patch.object(oneclick_win.os, 'replace', side_effect=PermissionError(13, '拒绝访问')):   # 删不掉也挪不动：strict 照旧抛
+                    with self.assertRaises(OSError) as cm:
+                        oneclick_win.rmtree_loud(d)
+                    self.assertIn('删不掉', str(cm.exception)); self.assertIn(str(d), str(cm.exception))
                 err = io.StringIO()
                 with contextlib.redirect_stderr(err):
                     oneclick_win.rmtree_loud(d, strict=False)
-                self.assertIn('【黄】没删干净', err.getvalue())
+                self.assertIn('【黄】没删干净', err.getvalue()); self.assertTrue(d.exists())   # 非 strict 不挪
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    oneclick_win.rmtree_loud(d)   # 12-15 D-WW9W：删不掉、挪得动 → 挪到同级点名目录，不抛
+                moved = [q for q in Path(t).iterdir() if q.name.startswith('.s2a-stale-out-')]
+                self.assertFalse(d.exists()); self.assertEqual(len(moved), 1)
+                self.assertEqual((moved[0] / 'keep.bin').read_bytes(), b'k'); self.assertIn('已整个挪到', err.getvalue())
+            d.mkdir(); (d / 'keep.bin').write_bytes(b'k2')
+            with deny, patch.object(oneclick_win, 'ASIDE', Path(t) / 'aside'), contextlib.redirect_stderr(io.StringIO()):
+                oneclick_win.rmtree_loud(d)   # 作业设了挪放处：挪进 aside/out-<时间>
+            inside = list((Path(t) / 'aside').iterdir())
+            self.assertFalse(d.exists()); self.assertEqual(len(inside), 1); self.assertTrue(inside[0].name.startswith('out-'))
+            self.assertEqual((inside[0] / 'keep.bin').read_bytes(), b'k2')
+
+    def test_run_clears_aside(self):
+        """作业开头清上次挪开的目录（这次身份删得掉就删）"""
+        with tempfile.TemporaryDirectory() as t:
+            (Path(t) / '.s2a-stale/out-1').mkdir(parents=True); (Path(t) / '.s2a-stale/out-1/a.bin').write_bytes(b'a')
+            with patch.object(oneclick_win, 'ASIDE', None):
+                oneclick_win.Run(t)
+                self.assertEqual(oneclick_win.ASIDE, Path(t) / '.s2a-stale')
+            self.assertFalse((Path(t) / '.s2a-stale').exists())
 
 
 class StepRc(unittest.TestCase):
@@ -1389,15 +1412,11 @@ class AndroidDirect(unittest.TestCase):
         def prebuilt(name): raise Stop(name)
         oneclick_win.prebuilt = prebuilt
         run = oneclick_win.Run(self.t / 'o', None)
-        ios, android = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(ios):
-            self.assertIsNone(self.saved['direct'](run, self.cur, 'ios', 1, 'X'))     # 苹果目标没 Metal：不出库
-        with contextlib.redirect_stdout(android):
-            with self.assertRaises(Stop): self.saved['direct'](run, self.cur, 'android', 1, 'X')   # 安卓：过了 Metal 闸，走到取 dsx
-        # 环境检查里 Metal 只提示、不挡（winenv IPA_ONLY）：出 iPhone 包那一步照样说清缺什么、后果、怎么补；安卓一句都不提
-        self.assertIn('【黄】没找到 Metal 开发工具', ios.getvalue())
-        self.assertIn('装好 Metal 开发工具后重新出包', ios.getvalue())
-        self.assertNotIn('Metal', android.getvalue())
+        with self.assertRaises(oneclick_win.Fail) as e:
+            self.saved['direct'](run, self.cur, 'ios', 1, 'X')   # 苹果目标没 Metal：停，说去装（12-15 #3235：不再出空库 / 不带库往下走）
+        self.assertIn('需要先安装 Metal 开发工具', str(e.exception))
+        self.assertFalse((run.out / 'direct').exists())
+        with self.assertRaises(Stop): self.saved['direct'](run, self.cur, 'android', 1, 'X')   # 安卓：过了 Metal 闸，走到取 dsx
     def test_direct_enabled_reads_target_json(self):
         import importlib.util
         spec = importlib.util.spec_from_file_location('pkg_t', R / 'pack/targets/android/package.py'); pkg = importlib.util.module_from_spec(spec); spec.loader.exec_module(pkg)

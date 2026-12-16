@@ -26,7 +26,7 @@ def main():
                '-p:ShaderDir=' + str(shader_dir), '-p:BaseIntermediateOutputPath=' + str(Path(tmp) / 'obj') + '/',
                '-o', str(out), '-v:q']
         subprocess.run(cmd, env=env, check=True, timeout=120)
-        return subprocess.run([dshfn.dotnet(), str(out / 'dsh_cmp.dll')], env=env, timeout=60).returncode
+        return dshfn.run_ir(out / 'dsh_cmp.dll', env)
 
 
 if __name__ == '__main__':

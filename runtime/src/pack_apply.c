@@ -14,6 +14,7 @@
 #include "../include/s2a_selfcheck_page.h"   // 说明页标题「游戏资源不完整」与自检提示页同一句
 __attribute__((weak)) int s2a_ui_zh(void) { return 1; }   // 界面语言（s2a_ui_text.h）：iOS ios/app.m、Mac macos/front_mac.m 强定义；别的平台 / 只链本文件的单测按中文
 #include <dirent.h>
+#include <limits.h>
 #include <pthread.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -645,6 +646,61 @@ static void remove_tree(const char *p) {   // 删一棵树（自己建的、删�
     else unlink(p);
 }
 unsigned s2a_foreign_scan(const char *home, uint64_t *bytes, char *line, size_t n) { return s2a_foreign_scan_as(home, (unsigned)getuid(), bytes, line, n); }
+// 手机出包用过的旧运行根（pack/onphone/phone_pack.py phone_run_root：缺省 <容器>/Library/Caches/S2Arm/run；真机验收经 S2A_RUN_ROOT 给相对路径，
+//   每遍一个新的 Library/Caches/S2Arm/run_<标签>_<时刻>，跑完没人删——devicectl 删不了容器里的文件，只有 App 自己能删。12-15 iPhone 实机：14 个旧根、
+//   83.7 万个文件、30.5 GB）。启动时删 <容器>/Library/Caches/S2Arm 下名字以 run_ 开头、又不是本进程运行根（run_root_env = 本进程的 S2A_RUN_ROOT，
+//   相对的按 home 展开，可空）的目录；缺省根 run 与其他名字不动。返回删掉的目录数
+static int same_dir(const char *a, const char *b) {
+    char ra[PATH_MAX], rb[PATH_MAX];
+    if (realpath(a, ra) && realpath(b, rb)) return !strcmp(ra, rb);
+    size_t la = strlen(a), lb = strlen(b); while (la > 1 && a[la - 1] == '/') la--; while (lb > 1 && b[lb - 1] == '/') lb--;
+    return la == lb && !strncmp(a, b, la);
+}
+// 外来条目清点按装机代次沿用（12-15 iPhone 实机：容器里攒了 87 万个文件时每次启动整棵遍历十几秒，挡在导入前面）。属主不是 App 的条目只在装机 / 更新 /
+//   恢复时出现（App 自己建的都归自己）：key 由调用方给（App 包路径——每次装 / 更新换新目录——与容器元数据文件的修改时间），和缓存文件里记的一样就沿用上次
+//   的个数 / 字节 / 读数行（*reused = 1），否则整棵清点再记下。诊断包导出时照旧现扫（ios/diag.m）。缓存文件三行：key、「个数 字节」、读数行
+unsigned s2a_foreign_scan_cached(const char *home, const char *key, const char *cache, uint64_t *bytes, char *line, size_t n, int *reused) {
+    if (reused) *reused = 0;
+    FILE *f = (key && cache) ? fopen(cache, "r") : NULL;
+    if (f) {
+        char k[2400] = "", cnt[64] = "", l[1600] = ""; unsigned c = 0; unsigned long long b = 0;
+        int ok = fgets(k, sizeof k, f) && fgets(cnt, sizeof cnt, f) && sscanf(cnt, "%u %llu", &c, &b) == 2;
+        if (ok && !fgets(l, sizeof l, f)) l[0] = 0;
+        fclose(f);
+        k[strcspn(k, "\n")] = 0; l[strcspn(l, "\n")] = 0;
+        if (ok && !strcmp(k, key)) {
+            if (bytes) *bytes = b;
+            if (line && n) snprintf(line, n, "%s", l);
+            if (reused) *reused = 1;
+            return c;
+        }
+    }
+    uint64_t b = 0; char l[1600] = ""; unsigned c = s2a_foreign_scan(home, &b, l, sizeof l);
+    if (bytes) *bytes = b;
+    if (line && n) snprintf(line, n, "%s", l);
+    if (key && cache) { char tmp[2100]; snprintf(tmp, sizeof tmp, "%s.tmp", cache);
+        FILE *w = fopen(tmp, "w"); if (w) { int e = fprintf(w, "%s\n%u %llu\n%s\n", key, c, (unsigned long long)b, l) < 0; e |= fclose(w) != 0; if (e || rename(tmp, cache)) unlink(tmp); } }
+    return c;
+}
+int s2a_run_root_gc(const char *home, const char *run_root_env) {
+    char dir[1200], act[2400] = ""; snprintf(dir, sizeof dir, "%s/Library/Caches/S2Arm", home);
+    if (run_root_env && *run_root_env) snprintf(act, sizeof act, run_root_env[0] == '/' ? "%s%s" : "%s/%s", run_root_env[0] == '/' ? "" : home, run_root_env);
+    DIR *d = opendir(dir); if (!d) return 0;
+    char (*names)[256] = NULL; size_t cnt = 0, cap = 0; struct dirent *e;
+    while ((e = readdir(d))) {   // 先收名字再删：边读边删同一目录，读到哪些条目没有保证
+        if (strncmp(e->d_name, "run_", 4)) continue;
+        if (cnt == cap) { void *nn = realloc(names, (cap = cap ? cap * 2 : 16) * sizeof *names); if (!nn) break; names = nn; }
+        snprintf(names[cnt++], sizeof *names, "%s", e->d_name);
+    }
+    closedir(d);
+    int n = 0;
+    for (size_t i = 0; i < cnt; i++) {
+        char p[1500]; struct stat st; snprintf(p, sizeof p, "%s/%s", dir, names[i]);
+        if (lstat(p, &st) || !S_ISDIR(st.st_mode) || (act[0] && same_dir(p, act))) continue;
+        remove_tree(p); if (lstat(p, &st)) n++;
+    }
+    free(names); return n;
+}
 
 // ---- 资源包挪出 Documents（v0.3.0，11-11 真机复现：Documents 里几万个资源包文件拖住「文件」App 与系统选择器的「最近项目」，一直「正在加载」）：
 //   每款 Documents/games/<游戏号>/资源包 → Library/Application Support/S2Arm/games/<游戏号>/资源包（s2a_docs.h s2a_pack_root）。
@@ -1486,6 +1542,8 @@ int s2a_s2arm_stage(const char *src, const char *img, const char *stage, const c
 // 导入文件夹里认领 / 导入失败过的文件（0.6.0 自签走查 B1）：原先失败的文件原样留着、每次扫描（回前台、文件夹有写入、「重新检查」）都整份重新解压 / 读一遍。
 //   按「路径 + 大小 + 修改时间」记住，没变就跳过；玩家换了文件、或文件还在拷而变大，下次照常再试。进程内表（重开 App 会再试一次、再报一次）。持 s2a_img_scan 的锁用
 static struct { char path[600]; off_t size; long long mtime; } g_scan_failed[32]; static int g_scan_failed_n;
+static pthread_mutex_t g_scan_failed_mu = PTHREAD_MUTEX_INITIALIZER;   // g_scan_failed：扫描（持 g_scan_mu）写、s2a_import_pending_for（不持）读
+static void scan_failed_note_locked(const char *p, const struct stat *st);
 static long long st_mtime_ns(const struct stat *st) {   // 苹果叫 st_mtimespec，安卓 / Linux 叫 st_mtim（本文件安卓也编）
 #ifdef __APPLE__
     return (long long)st->st_mtimespec.tv_sec * 1000000000LL + st->st_mtimespec.tv_nsec;
@@ -1499,12 +1557,58 @@ static int scan_failed_same(const char *p, const struct stat *st) {
     return 0;
 }
 static void scan_failed_note(const char *p, const struct stat *st) {
+    pthread_mutex_lock(&g_scan_failed_mu); scan_failed_note_locked(p, st); pthread_mutex_unlock(&g_scan_failed_mu);
+}
+static void scan_failed_note_locked(const char *p, const struct stat *st) {
     int i = 0; while (i < g_scan_failed_n && strcmp(g_scan_failed[i].path, p)) i++;
     if (i == g_scan_failed_n) { if (g_scan_failed_n < 32) g_scan_failed_n++; else i = (int)(st->st_ino % 32); }
     snprintf(g_scan_failed[i].path, sizeof g_scan_failed[i].path, "%s", p); g_scan_failed[i].size = st->st_size;
     g_scan_failed[i].mtime = st_mtime_ns(st);
 }
-static int img_scan_dir(const char *proc_docs, const char *dir, int depth, int pass, int *placed) {
+// ---- 按款认导入文件夹里的文件（12-15：点开始只等「这款」待导入的文件，别的款在导入 / 启动维护在跑都不等）----
+//   .s2arm：流式解压开头、读第一个 tar 条目 s2arm.json 的 title_id（只解到够用为止，几十 KB）；IMG（完整包 / 着色器更新包）：头 16..32 是游戏号。
+//   认不出游戏号的（手机导出的 romfs 镜像、坏文件）不算任何一款的待导入
+static int s2arm_peek_gid(const char *src, char gid[17]) {   // 0 = 读到
+    gid[0] = 0; int in = open(src, O_RDONLY); if (in < 0) return -1;
+    size_t cap = 512 + 65536 + 512, have = 0; uint8_t *ob = malloc(cap); uint8_t ib[16384]; ssize_t r; int rc = -1;
+    ZSTD_DStream *z = ZSTD_createDStream(); ZSTD_initDStream(z);
+    while (ob && have < cap && (r = read(in, ib, sizeof ib)) > 0) {
+        ZSTD_inBuffer zi = {ib, (size_t)r, 0};
+        while (zi.pos < zi.size && have < cap) { ZSTD_outBuffer zo = {ob + have, cap - have, 0}; size_t e = ZSTD_decompressStream(z, &zo, &zi);
+            if (ZSTD_isError(e)) { have = cap + 1; break; } have += zo.pos; if (!zo.pos && zi.pos == zi.size) break; }
+        if (have >= 512 && have <= cap) { char nm[101]; memcpy(nm, ob, 100); nm[100] = 0;
+            char sz[13]; memcpy(sz, ob + 124, 12); sz[12] = 0; unsigned long long n = strtoull(sz, NULL, 8);
+            if (strcmp(nm, "s2arm.json") || n > 65536) break;
+            if (have >= 512 + n) { char *j = malloc(n + 1); if (!j) break; memcpy(j, ob + 512, n); j[n] = 0;
+                char g[40] = ""; s2arm_json_str(j, "title_id", g, sizeof g); free(j);
+                for (int i = 0; g[i]; i++) if (g[i] >= 'a' && g[i] <= 'f') g[i] -= 32;
+                if (strlen(g) == 16) { memcpy(gid, g, 17); rc = 0; } break; } }
+    }
+    ZSTD_freeDStream(z); free(ob); close(in); return rc;
+}
+static int import_file_gid(const char *path, const char *name, char gid[17]) {   // 0 = 认出这份文件归哪款
+    gid[0] = 0;
+    if (ends_with(name, ".s2arm")) return s2arm_peek_gid(path, gid);
+    int fd = open(path, O_RDONLY); if (fd < 0) return -1; uint8_t h[136]; int ok = pread(fd, h, sizeof h, 0) == (ssize_t)sizeof h && !memcmp(h, "S2AIMG01", 8); close(fd);
+    if (!ok) return -1;
+    memcpy(gid, h + 16, 16); gid[16] = 0;
+    for (int i = 0; i < 16; i++) if (!((gid[i] >= '0' && gid[i] <= '9') || (gid[i] >= 'A' && gid[i] <= 'F'))) { gid[0] = 0; return -1; }
+    return 0;
+}
+static pthread_mutex_t g_scan_mu = PTHREAD_MUTEX_INITIALIZER;   // 认领（导入文件夹）与外部来源链接共用：同一款的资源包根一次只一边改。按文件拿（12-15）：只导一款时最多等别款正在导的那一份
+static int pending_dir(const char *dir, int depth, const char *gid) {
+    DIR *d = opendir(dir); if (!d) return 0; struct dirent *e; int hit = 0;
+    while (!hit && (e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        char p[2400]; struct stat st; snprintf(p, sizeof p, "%s/%s", dir, e->d_name); if (lstat(p, &st)) continue;
+        if (S_ISDIR(st.st_mode)) { if (depth < 2) hit = pending_dir(p, depth + 1, gid); continue; }
+        if (!S_ISREG(st.st_mode)) continue;
+        pthread_mutex_lock(&g_scan_failed_mu); int failed = scan_failed_same(p, &st); pthread_mutex_unlock(&g_scan_failed_mu);
+        char g[17]; if (!failed && !import_file_gid(p, e->d_name, g) && !strcmp(g, gid)) hit = 1;
+    }
+    closedir(d); return hit;
+}
+static int img_scan_dir(const char *proc_docs, const char *dir, int depth, int pass, int *placed, const char *only) {   // only 非空：只导这一款的文件
     DIR *d = opendir(dir); if (!d) return 0;
     char *names[512]; int nn = 0; struct dirent *e;
     while ((e = readdir(d)) && nn < 512) { if (e->d_name[0] == '.') continue; if (depth == 0 && !strcmp(e->d_name, "games")) continue; names[nn++] = strdup(e->d_name); }
@@ -1516,17 +1620,26 @@ static int img_scan_dir(const char *proc_docs, const char *dir, int depth, int p
     for (int i = 0; i < nn; i++) {
         char p[2400]; struct stat st; snprintf(p, sizeof p, "%s/%s", dir, names[i]);
         if (!lstat(p, &st)) {
-            if (S_ISDIR(st.st_mode) && depth < 2) img_scan_dir(proc_docs, p, depth + 1, pass, placed);
-            else if (S_ISREG(st.st_mode) && scan_failed_same(p, &st)) { /* 上次失败、文件没变：不再整份重解 */ }
-            else if (S_ISREG(st.st_mode) && pass == 0 && ends_with(names[i], ".s2arm")) { char g[17]; int r = s2a_s2arm_import(proc_docs, p, g, sizeof g);
-                // 导好就删（同 IMG 认领后挪走）；失败原样留着，码与原因都交给库界面（原先只给码、原因空 → 库上不弹，失败没有一点声音）
-                if (!r) { unlink(p); (*placed)++; }
-                else if (r < 0) { snprintf(g_img_code, sizeof g_img_code, "%s", g_s2arm_code); msgf(g_img_err, sizeof g_img_err, "%s：%s", names[i], g_s2arm_err[0] ? g_s2arm_err : g_s2arm_code);
-                    if (!strstr(g_img_code, "space")) scan_failed_note(p, &st);   // 空间不够：腾出来后同一个文件要能再导，不记
+            char og[17];
+            if (S_ISDIR(st.st_mode)) { if (depth < 2) img_scan_dir(proc_docs, p, depth + 1, pass, placed, only); }
+            else if (S_ISREG(st.st_mode) && (!only || (!import_file_gid(p, names[i], og) && !strcmp(og, only)))) {   // 只导一款：别的款 / 认不出的留给整遍扫描
+                // 扫描锁按文件拿（12-15）：整遍扫描与只导一款（s2a_img_scan_game）各走各的，最多等对方正在导的那一份。拿到锁后重看：对方可能刚导完删掉、或刚记了失败
+                pthread_mutex_lock(&g_scan_mu);
+                pthread_mutex_lock(&g_scan_failed_mu); int gone = lstat(p, &st) || !S_ISREG(st.st_mode), failed = !gone && scan_failed_same(p, &st); pthread_mutex_unlock(&g_scan_failed_mu);
+                if (gone || failed) { /* 已导走 / 上次失败、文件没变：不再整份重解 */ }
+                else {
+                    if (pass == 0 && ends_with(names[i], ".s2arm")) { char g[17]; int r = s2a_s2arm_import(proc_docs, p, g, sizeof g);
+                    // 导好就删（同 IMG 认领后挪走）；失败原样留着，码与原因都交给库界面（原先只给码、原因空 → 库上不弹，失败没有一点声音）
+                    if (!r) { unlink(p); (*placed)++; }
+                    else if (r < 0) { snprintf(g_img_code, sizeof g_img_code, "%s", g_s2arm_code); msgf(g_img_err, sizeof g_img_err, "%s：%s", names[i], g_s2arm_err[0] ? g_s2arm_err : g_s2arm_code);
+                        if (!strstr(g_img_code, "space")) scan_failed_note(p, &st);   // 空间不够：腾出来后同一个文件要能再导，不记
+                        LOG("【红】资源导入（%s）：%s", g_img_code, g_img_err); } }
+                    else if (st.st_size >= 4096) { int r = img_place(proc_docs, p, pass); if (!r) (*placed)++; else if (r < 0) { int e = errno; if (r != -13 && e != ENOSPC && e != EDQUOT) scan_failed_note(p, &st);   // 更新包等本体（-13）、空间不够：条件变了同一个文件要再试，不记
+                    snprintf(g_img_code, sizeof g_img_code, "%s", r == -13 ? "ios_import_update_no_base" : r == -14 ? "ios_import_update_mismatch" : r == -11 ? "ios_install_img_format" : r == -4 && (e == ENOSPC || e == EDQUOT) ? "ios_install_no_space" : "ios_import_img_failed");
                     LOG("【红】资源导入（%s）：%s", g_img_code, g_img_err); } }
-            else if (S_ISREG(st.st_mode) && st.st_size >= 4096) { int r = img_place(proc_docs, p, pass); if (!r) (*placed)++; else if (r < 0) { int e = errno; if (r != -13 && e != ENOSPC && e != EDQUOT) scan_failed_note(p, &st);   // 更新包等本体（-13）、空间不够：条件变了同一个文件要再试，不记
-                snprintf(g_img_code, sizeof g_img_code, "%s", r == -13 ? "ios_import_update_no_base" : r == -14 ? "ios_import_update_mismatch" : r == -11 ? "ios_install_img_format" : r == -4 && (e == ENOSPC || e == EDQUOT) ? "ios_install_no_space" : "ios_import_img_failed");
-                LOG("【红】资源导入（%s）：%s", g_img_code, g_img_err); } }
+                }
+                pthread_mutex_unlock(&g_scan_mu);
+            }
         }
         free(names[i]);
     }
@@ -1534,12 +1647,28 @@ static int img_scan_dir(const char *proc_docs, const char *dir, int depth, int p
 }
 // 认领只扫 Documents 下的导入文件夹（v0.3.0 起，原先扫整个 Documents）：名字按界面语言建（app.m），两种都认，切了语言照样认
 const char *const s2a_img_import_dirs[2] = {"放这里导入", "Import Here"};
-static pthread_mutex_t g_scan_mu = PTHREAD_MUTEX_INITIALIZER;   // 认领（导入文件夹）与外部来源链接共用：同一款的资源包根一次只一边改
+// 这款在导入文件夹里有没有还没导入的文件（.s2arm 或 IMG；上次导入失败、文件没变的不算）。不拿扫描锁：扫描在跑时也立刻答，
+//   正在导的那份导完才删，导的时候照样算「待导入」。1 = 有
+int s2a_import_pending_for(const char *proc_docs, const char *gid) {
+    if (!proc_docs || !gid || strlen(gid) != 16) return 0;
+    for (int i = 0; i < 2; i++) { char dir[2200]; snprintf(dir, sizeof dir, "%s/%s", proc_docs, s2a_img_import_dirs[i]); if (pending_dir(dir, 0, gid)) return 1; }
+    return 0;
+}
+// 只导这一款的文件（点开始时这款有待导入的：插队先导，不等整遍扫描 / 启动维护）。同一把扫描锁，和整遍扫描串行；返回导好的个数
+int s2a_img_scan_game(const char *proc_docs, const char *gid) {
+    if (!proc_docs || !gid || strlen(gid) != 16) return 0;
+    int placed = 0;   // 不清 g_img_err 那几个报告串：整遍扫描攒的失败原因还要报给库界面；这里导的失败照样写进去
+    for (int pass = 0; pass < 2; pass++)
+        for (int i = 0; i < 2; i++) { char dir[2200]; snprintf(dir, sizeof dir, "%s/%s", proc_docs, s2a_img_import_dirs[i]); img_scan_dir(proc_docs, dir, 0, pass, &placed, gid); }
+    return placed;
+}
 int s2a_img_scan(const char *proc_docs) {   // 回前台 / 「重新检查」可能同时调：一把锁串起来，免得两边抢着挪同一个文件
-    pthread_mutex_lock(&g_scan_mu); int placed = 0; g_img_err[0] = 0; g_img_code[0] = 0; g_img_noshaders[0] = 0; g_img_skipped[0] = 0; g_img_pairmiss[0] = 0;
+    static pthread_mutex_t whole = PTHREAD_MUTEX_INITIALIZER;   // 整遍扫描之间串行（报告串一遍一清）；每份文件的导入另按文件拿 g_scan_mu（img_scan_dir）
+    pthread_mutex_lock(&whole); int placed = 0;
+    pthread_mutex_lock(&g_scan_mu); g_img_err[0] = 0; g_img_code[0] = 0; g_img_noshaders[0] = 0; g_img_skipped[0] = 0; g_img_pairmiss[0] = 0; pthread_mutex_unlock(&g_scan_mu);
     for (int pass = 0; pass < 2; pass++)   // 先完整包、后更新包（img_place）
-        for (int i = 0; i < 2; i++) { char dir[2200]; snprintf(dir, sizeof dir, "%s/%s", proc_docs, s2a_img_import_dirs[i]); img_scan_dir(proc_docs, dir, 0, pass, &placed); }
-    pthread_mutex_unlock(&g_scan_mu); return placed;
+        for (int i = 0; i < 2; i++) { char dir[2200]; snprintf(dir, sizeof dir, "%s/%s", proc_docs, s2a_img_import_dirs[i]); img_scan_dir(proc_docs, dir, 0, pass, &placed, NULL); }
+    pthread_mutex_unlock(&whole); return placed;
 }
 // ---- 外部游戏来源（11-22 维护者：游戏库设置里加的「游戏来源文件夹」，如外接硬盘）----
 //   壳（S2ArmShellHost GameSources.swift）解析书签、拿到访问权后把文件夹路径与来源号交进来。只认电脑「导出」的完整 .img（格式 1、头魔数 S2AIMG01、

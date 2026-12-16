@@ -340,6 +340,48 @@ void main() {{
         print(f'PASS: {len(variants)} prepared numeric negative controls')
         return 0
 
+    if sys.argv[1:] == ['--lib-mask-mutants']:
+        # 事实复用登记库程序的掩码 fact_cache_mask_lib：fact_mask_lib_test.c 逐类核拒收（真头文件全过）；
+        #   负对照：在 fact_cache_mask_lib 函数体里逐类撤掉拒收 / 收窄条件，对应那一行必红（别的函数里同样的文字不动）
+        cache_path = native/'gfx_plat/nvk_shader_fact_cache.h'
+        cache = cache_path.read_text()
+        base.append('-I'+str(native/'gfx_plat'))
+        test_c = ROOT/'android/tests/fact_mask_lib_test.c'
+        def build_run(tag, header_text):
+            d = out/('lib-mask-' + tag); d.mkdir(exist_ok=True)
+            (d/'nvk_shader.c').write_text(original.read_text())
+            (d/'nvk_shader_fact_cache.h').write_text(header_text)
+            src = d/'fact_mask_lib_test.c'
+            src.write_text(test_c.read_text().replace('#include "../native/gfx_plat/nvk_shader.c"', f'#include "{d/"nvk_shader.c"}"'))
+            exe = d/'test'
+            host_link.run(base + ['-I' + str(ROOT/'android/tests'), str(src), *map(str, libs), strip, '-lm', '-o', str(exe)], check=True, timeout=120)
+            return subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+        good = build_run('real', cache)
+        sys.stdout.write(good.stdout)
+        assert good.returncode == 0 and 'all checks passed' in good.stdout, (good.returncode, good.stdout, good.stderr)
+        lo = cache.index('static int fact_cache_mask_lib(')
+        hi = cache.index('\n}\n', lo) + 3
+        body = cache[lo:hi]
+        for name, before, after, expected in [
+            ('tbuf', 'e->src_kind == NVN_RB_TBUF ', '0 ', 'texture buffer (TBUF) refused'),
+            ('texu', 'e->src_kind == NVN_RB_TEXU ', '0 ', 'user-cbuf texture handle (TEXU) refused'),
+            ('tbufu', 'e->src_kind == NVN_RB_TBUFU ', '0 ', 'user-cbuf texture buffer handle (TBUFU) refused'),
+            ('texp', 'e->src_kind == NVN_RB_TEXP ', '0 ', 'whole texture pool (TEXP) refused'),
+            ('sampp', 'e->src_kind == NVN_RB_SAMPP ', '0 ', 'whole sampler pool (SAMPP) refused'),
+            ('image', 'e->cls == NVN_GPU_RES_IMAGE ', '0 ', 'storage image refused'),
+            ('image-tbuf', 'e->cls == NVN_GPU_RES_IMAGE_TBUF)', '0)', 'storage image buffer refused'),
+            ('array', 'e->count != 1 || ', '', 'combined texture array refused'),
+            ('high-slot', 'e->src_reg >= 32 || ', '', 'combined slot >= 32 refused'),
+            ('second-source', ' || e->src_reg2 != UINT16_MAX', '', 'separate sampler second source refused'),
+            ('live', '!pg->lib_sourced || ', '', 'live-compiled program refused'),
+            ('compute', ' || pg->is_compute', '', 'compute program refused'),
+        ]:
+            assert body.count(before) == 1, (name, 'mutation anchor')
+            r = build_run(name, cache[:lo] + body.replace(before, after) + cache[hi:])
+            assert r.returncode != 0 and ('FAIL: ' + expected) in r.stderr, (name, r.returncode, r.stdout, r.stderr)
+            print(f'NEGATIVE CONTROL PASS: lib mask {name} -> FAIL: {expected}', flush=True)
+        return 0
+
     if sys.argv[1:] == ['--fu-reflection']:
         import base64
         exe = out/'graphics-fu-reflection'
@@ -378,6 +420,42 @@ void main() {{
         mut_res = subprocess.run([str(mut_exe), readonly_b64, '0'], capture_output=True, text=True, timeout=30)
         assert mut_res.returncode != 0 and 'FAIL: final module read-only proof' in mut_res.stderr, (mut_res.returncode, mut_res.stdout, mut_res.stderr)
         print('PASS: loaded image read, store, atomic across live and LibPack graphics programs (+ default negative control)')
+        return 0
+
+    if sys.argv[1:] == ['--rs-frag']:
+        # 内部分辨率：生产 build 给片元单项贴图记 rs_norm（graphics_image_layout_test.c rs_frag，真片元 SPIR-V 用 glslc 编）。
+        #   期望（手算，不跑被测实现）：只按归一化坐标采样、比例 50 → 1；同一份着色器比例 100（开关关）→ 0；
+        #   取纹素（没有 Ryujinx 倍率辅助函数）比例 50 → 0。负对照：撤掉「记 1」那一句 → 第一例必红
+        import base64
+        cmd = ['glslc', '--target-env=vulkan1.1'] if shutil.which('glslc') else ['glslangValidator', '-V', '--target-env', 'vulkan1.1']
+        encoded = {}
+        for name, body in [('sample', 'texture(t, vec2(0.5))'), ('fetch', 'texelFetch(t, ivec2(0), 0)')]:
+            frag = out/f'rs-{name}.frag'; spv = out/f'rs-{name}.spv'
+            frag.write_text(f'#version 450\nlayout(set=2,binding=0) uniform sampler2D t;\nlayout(location=0) out vec4 color;\nvoid main() {{ color = {body}; }}\n')
+            subprocess.run([*cmd, str(frag), '-o', str(spv)], check=True)
+            encoded[name] = base64.b64encode(spv.read_bytes()).decode()
+        test_src = (ROOT/'android/tests/graphics_image_layout_test.c').read_text()
+        inc_line = '#include "../native/gfx_plat/nvk_shader.c"'
+        assert test_src.count(inc_line) == 1, 'graphics_image_layout_test include anchor'
+        def build_exe(tag, shader):
+            src = out/f'graphics_image_layout_{tag}.c'
+            src.write_text(test_src.replace(inc_line, f'#include "{shader}"'))
+            exe = out/f'graphics-rs-{tag}'
+            host_link.run(base + ['-I' + str(ROOT/'android/tests'), str(src), *map(str, libs), strip, '-lm', '-o', str(exe)], check=True, timeout=120)
+            return exe
+        exe = build_exe('real', original)
+        for name, scale, want in [('sample', 50, 1), ('sample', 100, 0), ('fetch', 50, 0)]:
+            r = subprocess.run([str(exe), '--rs-frag', encoded[name], str(scale), str(want)], capture_output=True, text=True, timeout=30)
+            sys.stdout.write(r.stdout)
+            assert r.returncode == 0, (name, scale, want, r.stdout, r.stderr)
+        shader_src = original.read_text()
+        old = 'e->prog.rs_norm[st][ni] = 1;'
+        assert shader_src.count(old) == 1, 'rs_norm write anchor'
+        mut = out/'nvk_shader_rs_unwired.c'
+        mut.write_text(shader_src.replace(old, '(void)0;'))
+        r = subprocess.run([str(build_exe('unwired', mut)), '--rs-frag', encoded['sample'], '50', '1'], capture_output=True, text=True, timeout=30)
+        assert r.returncode != 0 and 'FAIL: rs_norm[1][0] = 0 (want 1' in r.stderr, (r.returncode, r.stdout, r.stderr)
+        print('NEGATIVE CONTROL PASS: rs_norm write removed -> normalized-only fragment texture reads 0')
         return 0
 
     if sys.argv[1:] in (['--warm-fout'], ['--warm-fout-mutants']):
@@ -630,6 +708,69 @@ void main() {{
             print(f'PASS: {name} produces expected behavior failure')
         return 0
 
+    if sys.argv[1:] == ['--lib-fact-mutants']:
+        # 负对照：撤掉库程序的事实复用登记，只差未读槽事实的第二个身份不再复用，--lib-fact 必红；
+        #   掩码不收组合表槽（漏掉反射出的贴图绑定）→ 读了该槽的库件被不同格式的身份复用，--lib-fact-read 必红
+        code = original.read_text()
+        print('【负对照开始】库程序事实复用', flush=True)
+        reg = 'if (fact_lib_on()) le->fact_ok = (uint8_t)fact_cache_mask_lib(&le->prog, le->fact_mask);'
+        assert code.count(reg) == 1, ('lib-fact-not-registered', 'mutation anchor')
+        path = out / 'lib-fact-mutant-not-registered.c'
+        path.write_text(code.replace(reg, reg.replace('if (fact_lib_on())', 'if (0 && fact_lib_on())')))
+        result = run('lib-fact-not-registered', path, args=('--lib-fact',))
+        expected = 'reuses the registered library program'
+        assert result.returncode != 0 and expected in result.stderr, ('lib-fact-not-registered', result.stdout[-2000:], result.stderr[-2000:])
+        print(f'lib-fact-not-registered: expected assertion failure: {expected}', flush=True)
+        print('【负对照结束】库程序事实复用', flush=True)
+        return 0
+
+    if sys.argv[1:] == ['--tally-line-mutants']:
+        # 负对照：「程序累计」行缓冲退回 640 字节（真机被截的那个大小），末段「库件准备复用」读不到，--lp-prepared 必红
+        code = original.read_text()
+        old, new = 'enum { NVK_TALLY_LINE = 1024 };', 'enum { NVK_TALLY_LINE = 640 };'
+        assert code.count(old) == 1, ('mutation anchor', old)
+        path = out / 'tally-line-mutant-640.c'
+        path.write_text(code.replace(old, new))
+        print('【负对照开始】程序累计行缓冲 640 字节', flush=True)
+        result = run('tally-line-640', path, args=('--lp-prepared',))
+        expected = 'tally line keeps its last field, prepared reuse'
+        assert result.returncode != 0 and expected in result.stderr, (f'returncode={result.returncode}', result.stdout[-2000:], result.stderr[-2000:])
+        print(f'640: expected assertion failure: {expected}', flush=True)
+        print('【负对照结束】程序累计行缓冲', flush=True)
+        return 0
+
+    if sys.argv[1:] == ['--spv-override-mutants']:
+        # 负对照：着色器替换的接线各撤一处，--spv-override 必红
+        code = original.read_text()
+        print('【负对照开始】着色器替换接线各撤一处', flush=True)
+        for name, old, new, expected in (
+            ('not-called', '        if (views[st].key) spv_override(views[st].key, st, &src);\n', '        (void)spv_override;\n',
+             'flag on, override present: fragment stage'),
+            ('flag-ignored', 'if (!v) return;\n    const char *dir = nvn_plat_dir(NVN_PLAT_DIR_CACHE);', 'const char *dir = nvn_plat_dir(NVN_PLAT_DIR_CACHE);',
+             'flag off, override present: fragment stage'),
+            ('no-magic-check', '&& b[0] == 0x07230203u', '',
+             'file is not SPIR-V: fragment stage'),
+        ):
+            mutant = code
+            if name == 'no-magic-check':
+                header = original.parent / 'nvk_spv_override.h'
+                htext = header.read_text()
+                assert htext.count(old) == 1, (name, 'mutation anchor', old)
+                mdir = out / 'spv-override-mutant-hdr'
+                mdir.mkdir(exist_ok=True)
+                (mdir / 'nvk_spv_override.h').write_text(htext.replace(old, new))
+                path = out / ('spv-override-mutant-' + name + '.c')
+                path.write_text(code.replace('#include "nvk_spv_override.h"', '#include "' + str(mdir / 'nvk_spv_override.h') + '"'))
+            else:
+                assert mutant.count(old) == 1, (name, 'mutation anchor', old)
+                path = out / ('spv-override-mutant-' + name + '.c')
+                path.write_text(mutant.replace(old, new))
+            result = run('spv-override-' + name, path, args=('--spv-override-off' if name == 'flag-ignored' else '--spv-override',))
+            assert result.returncode != 0 and expected in result.stderr, (name, f'returncode={result.returncode}', result.stdout, result.stderr)
+            print(f'{name}: expected assertion failure: {expected}', flush=True)
+        print('【负对照结束】着色器替换 3 处', flush=True)
+        return 0
+
     if sys.argv[1:] == ['--gs-libpack-mutants']:
         # 负对照：图形（三段 / 只有顶点）程序查出包预编库的接线各撤一处，--gs-libpack 必红
         code = original.read_text()
@@ -830,10 +971,10 @@ void main() {{
         parse_text = (native/'nvn/nvn_vk_program_result.c').read_text(encoding='utf-8')
         shader_text = original.read_text(encoding='utf-8')
         gate = ('if (dst->kind == 3 && dst->count == 1 && dst->slot >= 72 && dst->slot < 88 && !(dst->slot & 1))\n'
-                '                dst->tex_slot = (int16_t)((dst->slot - 72) / 2);')
+                '            dst->tex_slot = (int16_t)((dst->slot - 72) / 2);')
         decl = 'if (le->src_kind == NVN_RB_IMG) sampled_decl('
         cases = [
-            ('parse-slot-unset', 'parse', gate, 'if (0)\n                dst->tex_slot = (int16_t)((dst->slot - 72) / 2);', 'maps to image slot 0'),
+            ('parse-slot-unset', 'parse', gate, 'if (0)\n            dst->tex_slot = (int16_t)((dst->slot - 72) / 2);', 'maps to image slot 0'),
             ('parse-slot-formula', 'parse', gate, gate.replace('(dst->slot - 72) / 2', '(dst->slot - 70) / 2'), 'maps to image slot 0'),
             ('parse-odd-word', 'parse', gate, gate.replace(' && !(dst->slot & 1)', ''), 'odd word 73: tex_slot stays -1'),
             ('parse-table-widened', 'parse', gate, gate.replace('dst->slot < 88', 'dst->slot < 90'), 'word 88 above the image table: tex_slot stays -1'),
@@ -941,18 +1082,27 @@ void main() {{
         # guard; the compiler sees the copied producer and copied header.
         cache = (native/'gfx_plat/nvk_shader_fact_cache.h').read_text()
         base.append('-I'+str(native/'gfx_plat'))
-        for name, before, after in [
+        def scoped(text, scope):
+            # scope = 函数头前缀：变异只在这个函数体里找锚点、只改这一处；别的函数里出现同样的文字不影响
+            if scope is None:
+                return 0, len(text)
+            start = text.index(scope)
+            assert text.count(scope) == 1, (scope, 'scope anchor')
+            return start, text.index('\n}\n', start) + 3
+        for name, scope, before, after in [
             # 锚点取组合表那一行：事实复用放宽（#2166）后，表后高槽事实的检查里也有一模一样的尾巴（那处由 --fact-wide-mutants 的 tail-buffer-accepted 钉）
-            ('input', 't->handle != 8 + 2 * slot || t->cbuf_slot != -1 || t->separate || t->is_buffer) return 0;',
+            ('input', None, 't->handle != 8 + 2 * slot || t->cbuf_slot != -1 || t->separate || t->is_buffer) return 0;',
                       't->handle != 8 + 2 * slot || t->cbuf_slot != -1 || t->separate) return 0;'),
-            ('reflection', 'e->src_kind == NVN_RB_TBUF || ', ''),
+            # 反射段在 fact_cache_mask 里；库程序掩码 fact_cache_mask_lib 也有同样的拒收前缀，所以限定在函数体内找
+            ('reflection', 'static int fact_cache_mask(', 'e->src_kind == NVN_RB_TBUF || ', ''),
         ]:
-            assert cache.count(before) == 1, (name, 'mutation anchor')
+            lo, hi = scoped(cache, scope)
+            assert cache[lo:hi].count(before) == 1, (name, 'mutation anchor')
             directory = out/('tbuf-cache-' + name)
             directory.mkdir(exist_ok=True)
             shader = directory/'nvk_shader.c'
             shader.write_text(code)
-            (directory/'nvk_shader_fact_cache.h').write_text(cache.replace(before, after))
+            (directory/'nvk_shader_fact_cache.h').write_text(cache[:lo] + cache[lo:hi].replace(before, after) + cache[hi:])
             if name == 'input':
                 result = run('tbuf-cache-input-test', shader)
                 expected = 'TBUF input fact prevents dependency identity reuse'
@@ -1243,7 +1393,7 @@ void main() {{
         print(f'PASS: {len(changes)} negative controls')
         return 0
     if sys.argv[1:]:
-        raise ValueError('usage: nvk_shader_pool_test.py [--withdraw | --fact-wide-mutants | --gs-libpack-mutants | --lp-prepared | --lp-prepared-plain | --cs-libpack-mutants | --lp-gate-mutants | --compute-warm-mutants | --diag-mutants | --live-compile-mutants | --graphics-image-mutants | --cs-ubo-sampler-mutants]'
+        raise ValueError('usage: nvk_shader_pool_test.py [--withdraw | --rs-frag | --lib-mask-mutants | --fact-wide-mutants | --gs-libpack-mutants | --lp-prepared | --lp-prepared-plain | --cs-libpack-mutants | --lp-gate-mutants | --compute-warm-mutants | --diag-mutants | --live-compile-mutants | --graphics-image-mutants | --cs-ubo-sampler-mutants]'
                          '（其余参数是 gs_compiler_chain_test.py / tbuf_compiler_chain_test.py 的子命令）')
     # 存储图像的声明（数值类 + SPIR-V Image Format）落程序记录：生产 sampled_decl，手搭 SPIR-V
     exe = out/'image-decl'
@@ -1281,6 +1431,16 @@ void main() {{
     # 三段程序（vs + fs + gs）查出包预编库：环境变量与深度能力缓存是进程级的，单独起一个进程
     gsl = run('test-gs-libpack', original, args=('--gs-libpack',))
     sys.stdout.write(gsl.stdout); sys.stderr.write(gsl.stderr)
+    # 调试开关 nvk_spv_override：开关在进程内只读一次，开（替换 / 没文件 / 不是 SPIR-V）与关各起一个进程；负对照见 --spv-override-mutants
+    spo = run('test-spv-override', original, args=('--spv-override',))
+    sys.stdout.write(spo.stdout); sys.stderr.write(spo.stderr)
+    # 事实复用登记出包预编库程序（fact_cache_mask_lib）：开（生产缺省）/ 关（nvk_fact_lib=0）各一个进程，开关进程内只读一次
+    lfact = run('test-lib-fact', original, args=('--lib-fact',))
+    sys.stdout.write(lfact.stdout); sys.stderr.write(lfact.stderr)
+    lfact_off = subprocess.run([str(out/'test-lib-fact'), '--lib-fact-off'], capture_output=True, text=True, timeout=30)
+    sys.stdout.write(lfact_off.stdout); sys.stderr.write(lfact_off.stderr)
+    spo_off = subprocess.run([str(out/'test-spv-override'), '--spv-override-off'], capture_output=True, text=True, timeout=30)
+    sys.stdout.write(spo_off.stdout); sys.stderr.write(spo_off.stderr)
     # 计算程序查出包预编库的非对齐闸（#496085）：库根环境变量进程级，单独起一个进程
     csl2 = run('test-cs-libpack', original, args=('--cs-libpack',))
     sys.stdout.write(csl2.stdout); sys.stderr.write(csl2.stderr)
@@ -1307,7 +1467,7 @@ void main() {{
         env.update(S2A_COMPUTE_WARM='0', S2A_DIRECT_CACHE_DIR=str(cache_off))
         cs_off = run('test-compute-warm-off', original, args=('--compute-warm-off',), env=env)
         sys.stdout.write(cs_off.stdout); sys.stderr.write(cs_off.stderr)
-    return (result.returncode or live_rc or gsl.returncode or csl2.returncode or off.returncode or fact_off.returncode or
+    return (result.returncode or live_rc or gsl.returncode or spo.returncode or spo_off.returncode or lfact.returncode or lfact_off.returncode or csl2.returncode or off.returncode or fact_off.returncode or
             fact_default.returncode or on.returncode or cs_off.returncode)
 
 if __name__ == '__main__':

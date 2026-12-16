@@ -392,6 +392,46 @@ def _dir_title(source):
     return source.name
 
 
+def nacp_names(c, root):
+    """目录里 control.nacp（ctl/ 或 exefs/）的各语言标题 {lproj: 名字}（display_name.title_names）；没有 / 读不了 → {}"""
+    for rel in ("ctl/control.nacp", "exefs/control.nacp"):
+        p = Path(root) / rel
+        if p.is_file():
+            try:
+                return engine_tool(c, "display_name").title_names(p.read_bytes())
+            except (OSError, ValueError):
+                return {}
+    return {}
+
+
+def ui_title(c, game):
+    """游戏库里显示的名字：玩家改过名用改的；否则按这次请求的界面语言（uiLanguage）从各语言标题里选（12-15 #2560：繁体界面一直显示简体名）；
+    选不出（没带界面语言、这款还没记各语言标题）用库里原来的名字"""
+    custom = game_custom(c, game["id"])["name"]
+    if custom:
+        return custom
+    return pick_title(game.get("names"), c.r.get("uiLanguage")) or game.get("name") or game["id"]
+
+
+# 界面语言 → 依次看哪几种语言的标题（lproj 代码，同 pack/display_name.py LPROJ）；界面语言同 runtime/include/s2a_ui_lang.h 的六种。
+#   放作业层不放引擎：游戏库列表在引擎还没准备好时也要能显示。手机端同一张表在 shell/Sources/S2ArmShellHost/Catalogue.swift uiPrefer
+UI_PREFER = {"zh-Hant": ("zh-Hant", "zh-Hans"), "zh-Hans": ("zh-Hans", "zh-Hant"), "en": ("en", "en-GB"), "ja": ("ja",),
+             "es": ("es", "es-419"), "fr": ("fr", "fr-CA")}
+
+
+# 界面语言那几种都没有时的次序：简中、繁中、美式英语、英式英语（同 pack/display_name.py title() 的 ORDER）
+TITLE_FALLBACK = ("zh-Hans", "zh-Hant", "en", "en-GB")
+
+
+def pick_title(names, ui_language):
+    """取标题的唯一规则（电脑游戏库、导出名、手机 App 游戏库同一条；手机端 Swift 照抄在 Catalogue.swift pickTitle，单测核两边表一致）：
+    界面语言那几种（UI_PREFER）→ TITLE_FALLBACK → 空串（调用方用原来的名字）"""
+    for code in UI_PREFER.get(ui_language or "", ()) + TITLE_FALLBACK:
+        if (names or {}).get(code):
+            return names[code]
+    return ""
+
+
 def extract_inspect(c, source, icon_dir):
     """解包目录 → 与 inspect / nup_inspect 同形的包元数据。三种 format（已在 import_games 按判据分开）：
     a. dump（Switch 2 导出）: 有 base/exefs/main.npdm
@@ -512,7 +552,7 @@ def extract_inspect(c, source, icon_dir):
         cells = dict(l.split("\t", 1) for l in (source / "unpack.tsv").read_text(encoding="utf-8").splitlines() if "\t" in l)
         version = int(cells.get("update") or 0) if (cells.get("update") or "0").isdigit() else 0
     return [dict(titleId=f"{tid:016X}", baseId=f"{tid:016X}", type="base", version=version, name=name, englishName=english,
-                 display=display, guestIsa="unknown", builds={}, contentBytes=total, format=fmt, sha256=sha)]
+                 display=display, guestIsa="unknown", builds={}, contentBytes=total, format=fmt, sha256=sha, names=nacp_names(c, source))]
 
 
 def nup_inspect(c, source, icon_dir):
@@ -1934,6 +1974,9 @@ def record_import_packages(c, cat, source, packages, icons, sha, extracted):
         if not same:
             icon = Path(icons) / (metadata["titleId"] + ".jpg")
             english_name = metadata.pop("englishName", "") or ""
+            names = metadata.pop("names", None) or {}
+            if names:   # 各语言标题（读取器 / 目录导入读 control.nacp）：游戏库按界面语言选名（ui_title）
+                game["names"] = names
             if english_name and not game.get("englishName"):   # #765：旧记录里英文名是空串也补上（原先只判键在不在，空串挡住新读到的英文名，文件夹落成游戏号）
                 game["englishName"] = english_name
             if icon.is_file():
@@ -2185,6 +2228,7 @@ def catalog(c):
         sweep_trash(c)   # 删除时挪进 .s2a-trash 而当时没删干净的：同在启动时清一次（玩家反馈 11-11 删除先挪再删）
         sweep_shared_due(c)   # 删除时有别的款在出包、没清成的共用编译缓存：启动时补清（#2916）
         sweep_private_tmp(c)   # 作业被打断（卡死 / 强退 / 断电）留在私有目录的临时目录：同在启动时清一次（#1471）
+        layout.heal_title_names(c)   # 旧库只记了简中名的款：从已有产物的 control.nacp 补各语言标题（游戏库按界面语言选名，#2560）
         unseal_builds(c)   # 旧版本留下的只读 RomFS 共享存储：每款一次加回写权限，玩家手动删旧产物不再被挡
     cat = c.catalog()
     input_supported, input_reason = toolchain.input_interface(c)
@@ -2240,7 +2284,7 @@ def catalog(c):
                                 volume=_volume(root) if root else "", default=root == c.library if root else True)
         custom = game_custom(c, game["id"])
         game["customName"], game["customCover"] = bool(custom["name"]), custom["cover"] is not None
-        game["name"] = custom["name"] or game["name"]
+        game["name"] = ui_title(c, game)
         game["cover"] = game_cover(c, game["id"], custom)
         banner = layout.path(c, game["id"], "banner.jpg", create=False)
         # 已下载的商店横图另给一份（#378）：Mac 游戏库顶部大图按「玩家换的 → 横图 → 封面」取，不把 256×256 的图标放大；列表卡片照旧用 cover
@@ -2792,6 +2836,17 @@ def kept_room(c, game):
         return False
 
 
+def _roots_linked_to(build, extract):
+    """build/<键>/roots 里有版本的 romfs.std 是指向 extract（真实路径）之下的软链 → 那些 roots 目录"""
+    out = []
+    for roots in sorted(Path(build).glob("*/roots")):
+        for v in os.scandir(roots):   # 只看各版本目录顶层那一个文件名，不遍历 RomFS
+            std = os.path.join(v.path, "romfs.std")
+            if os.path.islink(std) and (os.readlink(std) + "/").startswith(extract.rstrip("/") + "/"):
+                out.append(roots); break
+    return out
+
+
 def evict_extracts(c, *, need=KEEP_EXTRACT_RESERVE, skip=None, rm=None):
     """存放位置所在的盘剩得比 need 少 → 从最久没用的那份留着的解包删起，够了就停；skip 这款不动。→ 删了哪几款"""
     kept = []
@@ -2806,9 +2861,12 @@ def evict_extracts(c, *, need=KEEP_EXTRACT_RESERVE, skip=None, rm=None):
             continue
         build = layout.build_dir(c, gid, create=False)
         drop_kept_mark(c, gid)
+        ext = os.path.realpath(build / KEPT_NAMES[0])
         for name in KEPT_NAMES[:2]:
             if os.path.lexists(build / name):
                 (rm or _rm)(c, root, build / name)
+        for roots in _roots_linked_to(build, ext):   # 12-15：romfs.std 软链到这份解包的产物根（存放位置不能克隆时）随解包一起删——留着只剩断链，下次出包白跑一次失败
+            (rm or _rm)(c, root, roots)
         gone.append(gid)
     if gone:
         print(f"[s2a] 盘剩得少，删掉最久没用的解包：{' '.join(gone)}", file=sys.stderr, flush=True)  # 非玩家句

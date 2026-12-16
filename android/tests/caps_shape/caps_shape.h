@@ -35,6 +35,8 @@ VkFormatProperties cs_format(const struct cs_shape *s, VkFormat f);
 extern char cs_create_device_why[256];
 // Isolated synthetic fault-feature case. Real profile runs leave the bit clear.
 extern int cs_fault_feature, cs_fault_feature_enabled;
+extern int (*cs_device_create_fault)(void);
+extern unsigned cs_instance_creates, cs_instance_destroys, cs_device_creates;
 extern uint32_t cs_enabled_ext_count;
 extern const char *cs_enabled_ext[32];
 // 假驱动记下的每次 vkGetPhysicalDeviceFormatProperties 查询（去重；测试核对它们都在设备事实的格式表里）

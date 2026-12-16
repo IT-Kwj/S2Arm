@@ -32,6 +32,8 @@
 cutc() { perl -CS -ne "chomp; print substr(\$_, 0, $1), qq(\n)" 2> /dev/null; }
 set -u
 R=$(git rev-parse --show-toplevel) || exit 1; cd "$R"
+# 无进展看门狗没有被盯目录时（步级只盯日志）把停前抓的调用栈写进本树，门禁临时目录一退就删（12-15 nvn_vppack 挂死栈没留住）；只留最近 20 份
+export S2A_NOSTALL_STACKS_DIR=${S2A_NOSTALL_STACKS_DIR:-$R/build/tests/gate_red}
 # 环境下限（bash 5 / Python = PYTHON_MINIMUM，tools/env_floor.sh）：错环境跑出的红是假红，不够就不跑
 #   按本脚本所在仓库找；单测把 gate.sh 单独拷进假仓库跑（没有 env_floor.sh）时不核——外层门禁已核过同一环境；真仓库里一定在（tests/env_floor_test.sh 核）
 _ef=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -531,8 +533,12 @@ gl_put() {   # gl_put <结果文件> <显示名> <退出码> <秒数>：台账�
 red_view() {   # red_view <日志>：红步摘要的取材（11-23 维护者：反证输出混进红行摘要，误导两轮定位）——
   #   ① 「【负对照开始】」到「【负对照结束】」之间的行是反证按设计打出的红，一律不算；② 日志里有「【失败子项摘要开始】…【失败子项摘要结束】」
   #   （聚合钩子在结尾给出失败子项自己的红行，见 android/tools/gate_step.sh）就只取最后那段——通过的子项打的红字不进摘要
-  awk '/^【失败子项摘要开始】/ { d = 1; buf = ""; next } /^【失败子项摘要结束】/ { d = 0; got = 1; out = buf; next } d { buf = buf $0 "\n"; next }
-       /【负对照开始】/ { n = 1; next } /【负对照结束】/ { n = 0; next } !n { all = all $0 "\n" } END { printf "%s", got ? out : all }' "$1" 2> /dev/null
+  #   ③（12-15）按字节读（LC_ALL=C）：macOS awk 在 UTF-8 区域设置下碰到日志里半个汉字报「towc: multibyte conversion failure」整个退出，
+  #   原先 2>/dev/null 吞掉报错、摘要取材成空，红步只剩一句没有红因的结论；解析失败不再静默：报一行【红】带原因（red_pick 第二档会取到它）
+  local err
+  { err=$(LC_ALL=C awk '/^【失败子项摘要开始】/ { d = 1; buf = ""; next } /^【失败子项摘要结束】/ { d = 0; got = 1; out = buf; next } d { buf = buf $0 "\n"; next }
+       /【负对照开始】/ { n = 1; next } /【负对照结束】/ { n = 0; next } !n { all = all $0 "\n" } END { printf "%s", got ? out : all }' "$1" 2>&1 >&3); } 3>&1
+  [ -z "$err" ] || printf '【红】门禁解析这一步的日志失败，红因可能不全：%s\n' "$(printf '%s\n' "$err" | head -1 | cutc 160)"
 }
 RED_CASE='^(不通|✗|FAIL[: ]|ERROR: )|AssertionError|: (RED|FAIL)$'
 RED_HEAD='^([[:space:]]|┊|│|‖|[|])*【红】'   # 行首【红】：允许前导空白与钩子证据段的装饰前缀

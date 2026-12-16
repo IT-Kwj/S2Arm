@@ -279,6 +279,28 @@ static int fact_cache_mask(const uint8_t *bytes, size_t len, const struct rp_pro
     return pos_ok;
 }
 
+/* 出包预编库程序（lib_sourced）没有编译依赖记录，掩码取它的反射绑定：库件命中的两道核对——
+ * lib_sampled_numeric（按反射出的贴图绑定读该槽格式）与 lib_outputs_ok（读 gfx 输出类型，在基键里；写掩码不在基键里，
+ * resolve_slow 对每次返回的库件按本次事实重核，事实复用命中也过这一道）——读的贴图事实只在反射出的组合表槽上。
+ * 所以掩码 = 反射出的组合表槽，规则与 fact_cache_mask 的反射段一致；核对会读到组合表之外的绑定（贴图缓冲、用户常量缓冲句柄、
+ * 整池、数组、图像）一律不收。调用方只在两道核对都过之后登记，同掩码键的下一个身份反射槽事实逐字节相同，取样核对结论必然相同
+ * （numeric_checked 记在程序上，复用时不重核）。走位置掩码键：探查记录为空，要求事实表形状合格（fact_cache_keep_mask）。
+ * 调试开关 nvk_fact_lib=0 关。 */
+static int fact_cache_mask_lib(const struct rp_prog *pg, uint32_t mask[4]) {
+    memset(mask, 0, 4 * sizeof *mask);
+    if (!pg->lib_sourced || pg->is_compute) return 0;
+    for (unsigned st = 0; st < 3; st++) for (unsigned i = 0; i < pg->nent[st]; i++) {
+        const nvn_gpu_layout_ent *e = &rp_prog_ent(pg, st)[i];
+        if (e->src_kind == NVN_RB_TEX) {
+            if (e->count != 1 || e->src_reg >= 32 || e->src_reg2 != UINT16_MAX) return 0;
+            mask[st] |= 1u << e->src_reg;
+        } else if (e->src_kind == NVN_RB_TBUF || e->src_kind == NVN_RB_TEXU || e->src_kind == NVN_RB_TBUFU ||
+                   e->src_kind == NVN_RB_TEXP || e->src_kind == NVN_RB_SAMPP ||
+                   e->cls == NVN_GPU_RES_IMAGE || e->cls == NVN_GPU_RES_IMAGE_TBUF) return 0;
+    }
+    return 1;
+}
+
 struct fact_variant {
     struct fact_variant *next;
     const struct rp_prog *prog;

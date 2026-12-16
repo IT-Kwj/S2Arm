@@ -60,6 +60,8 @@ struct nvk_prog_rec {
     //   take 拿到的记录这里是 NULL。没有它（或解不开、与 identity 对不上）的 note 不进表。
     const uint8_t *input;
     uint32_t input_len;
+    // 只从已有的规范输入恢复，不改变预热清单的落盘格式。
+    uint32_t texture_array_length, sampler_array_length;
     struct nvk_warm_draw draw;  // 仅载入计划使用，从已解码规范输入提取
 };
 
@@ -136,6 +138,7 @@ struct nvk_prog_warm_stats {
     uint64_t loaded;      // 最近成功 load 接纳的磁盘条数（含与本局记录重合项）
     uint64_t rejected;    // 最近成功 load 逐条过滤/容量排除的条数；整份失败不改统计
     uint64_t recorded;    // 本局 note 收下的条数
+    uint64_t changed;     // 本局 note 改了清单载荷的次数（新收 / 载荷改写 / 顶掉冷条目；只碰热度的不算）：成批落盘按它数新内容（nvn_warm.c）
     uint64_t built;       // 预热带发布成功的条数
     uint64_t failed;      // 预热带失败的条数
     uint64_t retried;     // 返回 1 等待编译的条数

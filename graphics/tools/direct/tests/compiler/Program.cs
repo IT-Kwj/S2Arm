@@ -335,6 +335,39 @@ internal static unsafe class Program
     // LDC.64 R0:R1,c[0][offset]; LDG.E.32 R2,[R0]; STG.E.32 [R0+4],R2;
     // MOV32I R3,42; STG.E.32 [R0+8],R3; EXIT。独立语义：复制 word0 到 word1，word2=42。
     // 每 32 B 的零 scheduler 仅供软件 Decoder 跳过，不宣称可直接在 Maxwell 硬件运行。
+    // 顶点写存储（顶点存储拆分夹具）：LDC.64 R0 = c0[0x110]（存储缓冲 0 的地址），MOV32I R3 = 0x2A，STG.32 [R0 + 8] = R3；
+    //   readBack 时改成 LDG.32 R2 = [R0]、STG.32 [R0 + 8] = R2（读回自己写的绑定 → 拆分前提不满足）。着色器头置「写全局内存」位（同 dsh_vklib 夹具 vs2）
+    private static byte[] VertexStoreGuest(bool readBack = false)
+    {
+        var ops = new List<ulong> { 0xEF9500000007FF00UL | (0x110UL << 20) };
+        if (readBack) { ops.Add(0xEED4200000070002UL); ops.Add(0xEEDC200000870002UL); }   // 读到的值写回 [R0 + 8]：读是真依赖，删不掉
+        else { ops.Add(0x0100000002A7F003UL); ops.Add(0xEEDC200000870003UL); }
+        byte[] b = Guest(false, ops.ToArray());
+        BinaryPrimitives.WriteUInt32LittleEndian(b, BinaryPrimitives.ReadUInt32LittleEndian(b) | (1u << 16) | (1u << 26));
+        return b;
+    }
+
+    // 顶点窄写存储（8 / 16 位）：LDC.64 R0 = c0[0x110]，MOV32I R3 = 0x2A，STG.U8 / STG.U16 [R0 + 8] = R3（STG 的 LsSize 位 48..50：0 = U8、2 = U16、4 = 32）。
+    //   GlobalToStorage 把窄写翻成辅助函数里的比较交换循环，主函数里只剩一条调用（#506 MateBook 5ffc67a3 / 7dd3a282 去写版漏扫的就是这类）
+    private static byte[] VertexNarrowStoreGuest(int bits)
+    {
+        ulong stg = bits == 8 ? 0xEED8200000870003UL : 0xEEDA200000870003UL;
+        byte[] b = Guest(false, new[] { 0xEF9500000007FF00UL | (0x110UL << 20), 0x0100000002A7F003UL, stg });
+        BinaryPrimitives.WriteUInt32LittleEndian(b, BinaryPrimitives.ReadUInt32LittleEndian(b) | (1u << 16) | (1u << 26));
+        return b;
+    }
+
+    // 顶点存储原子（拆分放行「结果没人用」的原子）：LDC.64 R0 = c0[0x110]，MOV32I R3 = 1，ATOM.ADD.U32 Rd = [R0 + 8], R3；
+    //   resultUsed 时把 Rd（R2）写回 [R0 + 16]（结果有真用处 → 拒）；否则 Rd 留着不用
+    private static byte[] VertexAtomicGuest(bool resultUsed = false)
+    {
+        var ops = new List<ulong> { 0xEF9500000007FF00UL | (0x110UL << 20), 0x010000000017F003UL, 0xED01000080370002UL };
+        if (resultUsed) ops.Add(0xEEDC200001070002UL);   // STG.32 [R0 + 16] = R2
+        byte[] b = Guest(false, ops.ToArray());
+        BinaryPrimitives.WriteUInt32LittleEndian(b, BinaryPrimitives.ReadUInt32LittleEndian(b) | (1u << 16) | (1u << 26));
+        return b;
+    }
+
     private static byte[] ComputeStorageGuest(int cbOffset, bool prefix = false)
     {
         var ops = new List<ulong> {
@@ -569,7 +602,7 @@ internal static unsafe class Program
     private static readonly string[] FragmentTypes = { "Float", "Uint", "Sint" };
 
     private static byte[] ProfileJson(string profileHash = null, uint maxTextures = 64,
-        string closure = null, bool transformFeedback = false)
+        string closure = null, bool transformFeedback = false, bool? vertexStores = null, int computeInvocations = 0)
     {
         SupportLayout support = SupportLayout.Compile();
         using var stream = new MemoryStream();
@@ -617,7 +650,9 @@ internal static unsafe class Program
                 "supportsViewportIndexVertexTessellation", "supportsViewportMask", "supportsViewportSwizzle",
                 "supportsIndirectParameters", "supportsDepthClipControl", "s2aVertexPull",
             };
+            if (vertexStores != null) flags[Array.IndexOf(keys, "supportsVertexStoreAndAtomics")] = vertexStores.Value;
             for (int i = 0; i < keys.Length; i++) w.WriteBoolean(keys[i], flags[i]);
+            if (computeInvocations > 0) w.WriteNumber("s2aMaximumComputeWorkGroupInvocations", computeInvocations);   // 同 DirectProfileComposer：只在放不下 32×32 时写
             w.WriteNumber("uniformBufferSetIndex", 0);
             w.WriteNumber("storageBufferSetIndex", 1);
             w.WriteNumber("textureSetIndex", 2);
@@ -769,7 +804,8 @@ internal static unsafe class Program
         string textureFacts = null, bool transformFeedback = false, uint localSize = 1,
         byte[] overrideCode = null, int controlX = -1, uint fsCbUse = 0, string closure = null,
         string textureBufferLengths = null, uint csCbUse = 0, uint sharedBytes = 0, string[] attributeTypes = null,
-        bool linked = false, byte[] vsControl = null, string stageTextureBufferLengths = null)
+        bool linked = false, byte[] vsControl = null, string stageTextureBufferLengths = null,
+        uint vsCbUse = 0)
     {
         using var stream = new MemoryStream();
         using (var w = new Utf8JsonWriter(stream))
@@ -790,7 +826,7 @@ internal static unsafe class Program
             w.WriteStartArray("stages");
             if (kind == "graphics")
             {
-                WriteStage(w, "vs", overrideCode ?? vs, 0, vsControl);
+                WriteStage(w, "vs", overrideCode ?? vs, vsCbUse, vsControl);
                 if (fs != null || overrideCode != null) WriteStage(w, "fs", overrideCode ?? fs, fsCbUse);   // fs 不给 = 只有顶点阶段的程序
             }
             else
@@ -1524,6 +1560,27 @@ internal static unsafe class Program
             // 负对照：池长到 16 位布局表达不了（65535）时不收成池绑定，照旧具名拒
             string bigPool = Encoding.UTF8.GetString(poolReq).Replace("\"textureArrayLength\":64", "\"textureArrayLength\":65535");
             Throws("UNSUPPORTED_PROGRAM", () => DirectShaderCompiler.Compile(Encoding.UTF8.GetBytes(bigPool)), "texture pool of 65535 entries is not taken as a pool binding");
+        }
+
+        // 句柄数组在游戏自己的 UBO 里、按运行时下标取（LDC R4 = c[9][R5 + 0x40]，R5 来自属性、取值不可证）：#3109 一款 Switch 2 游戏片头的片元
+        //   读几百项的句柄表。上游 BindlessToArray 会把它改成「c9 起 N 个句柄」的数组（要游戏 UBO 长度事实，展开后每项一个绑定，
+        //   一个阶段几百项，撞后端每阶段 64 项绑定的上限）。安卓直连宿主有整池描述符数组（NVN_RB_TEXP / SAMPP），句柄留给着色器按池查：
+        //   结果必须是两条 pool 绑定（贴图池长 64、采样器池长 8），不是贴图数组，也不要 UBO 长度事实
+        {
+            byte[] fsUboArr = Guest(true, new[] { Ald(1, 0, 5), Ldc(4, 0x40, 9, 5), Fadd32i(2, 0.5f), Fadd32i(3, 0.5f), TexBindless2D(0, 2, 4) }, new[] { 1 });
+            const string arrFact = "[{\"stage\":\"fs\",\"handle\":0,\"cbufSlot\":-1,\"samplerType\":\"2d\",\"format\":\"R8G8B8A8Unorm\",\"isBuffer\":false,\"normalized\":true,\"separate\":false,\"arrayLength\":1}]";
+            try
+            {
+                using JsonDocument doc = ParseResult(DirectShaderCompiler.Compile(RequestJson(profile, "graphics", 1, 1, "ubo-handle-array", vs, fsUboArr, textureFacts: arrFact, fsCbUse: 1u << 9)));
+                JsonElement[] binds = doc.RootElement.GetProperty("content").GetProperty("bindings").EnumerateArray().ToArray();
+                JsonElement[] texPool = binds.Where(b => b.TryGetProperty("pool", out JsonElement p) && p.GetString() == "texture").ToArray();
+                JsonElement[] sampPool = binds.Where(b => b.TryGetProperty("pool", out JsonElement p) && p.GetString() == "sampler").ToArray();
+                JsonElement[] texArr = binds.Where(b => b.GetProperty("kind").GetString() == "texture" && !b.TryGetProperty("pool", out _)).ToArray();
+                Check(texPool.Length == 1 && texPool[0].GetProperty("count").GetInt32() == 64 && texPool[0].GetProperty("stage").GetString() == "fs" &&
+                      sampPool.Length == 1 && sampPool[0].GetProperty("count").GetInt32() == 8 && texArr.Length == 0,
+                      "UBO handle array at a runtime index: texture pool 64 + sampler pool 8, no per-element texture binding (" + string.Join(" ", binds.Select(b => b.GetRawText())) + ")");
+            }
+            catch (Exception error) { Check(false, "UBO handle array at a runtime index compiles to two pool bindings: " + error.Message); }
         }
 
         // 句柄在游戏自己的 UBO 里（认领 #999）：LDC Rh, c[4][off]; TEX.B Rd, Rcoord, Rh。真实编译器、真实 BindlessElimination。
@@ -2642,6 +2699,26 @@ internal static unsafe class Program
                 "same-binding-number dynamic UBO in another set must not poison c0 reads");
             Check(DirectComputeC0Reads.Analyze(C0ReadSetCollisionFixture(), 1, 1) == null,
                 "dynamic index on that same (set,binding) is still unknown");
+        }
+        // 先从槽 0 取一对地址字，再经它取数并写回槽 0。换成通过裸指针写时，仍须报原诊断。
+        foreach (bool store in new[] { false, true })
+        {
+            ulong[] words = { 0, 0xEF9500003107FF00UL, 0xEED5200000070002UL,
+                store ? 0xEEDC200000070204UL : 0xEED4200000070204UL, 0, 0xEEDC200000870004UL, Exit, 0 };
+            byte[] code = new byte[words.Length * 8];
+            for (int i = 0; i < words.Length; i++) BinaryPrimitives.WriteUInt64LittleEndian(code.AsSpan(i * 8), words[i]);
+            byte[] request = RequestJson(profile, "compute", 2, 1, "pool-indirect", cs: code, csCbUse: 1);
+            if (store)
+            {
+                Throws("TRANSLATION_DIAGNOSTIC", () => DirectShaderCompiler.Compile(request), "拒绝未接入写日志的间接写");
+                continue;
+            }
+            using JsonDocument doc = ParseResult(DirectShaderCompiler.Compile(request));
+            var map = doc.RootElement.GetProperty("content").GetProperty("bindings").EnumerateArray()
+                .Single(b => b.TryGetProperty("cbSlot", out var slot) && slot.GetInt32() == 255);
+            Check(!map.GetProperty("rw").GetBoolean() && map.GetProperty("cbOffset").GetInt32() == 0 &&
+                  !map.TryGetProperty("uboSlot", out _) && !map.TryGetProperty("nvnSlot", out _),
+                  "间接读只声明一份只读池表，不冒充用户常量缓冲或存储槽");
         }
         using (JsonDocument alignedDoc = ParseResult(DirectShaderCompiler.Compile(
             RequestJson(profile, "compute", 2, 1, "aligned-c0", cs: ComputeStorageGuest(0x310), csCbUse: 1))))
@@ -4362,6 +4439,165 @@ internal static unsafe class Program
             float[] swapped = AdvInterpret(DirectAdvancedBlend.Rewrite(plain, 0x17, 2, 99), cases[0].src, cases[0].src);
             var ov = cases.First(c => c.mode == 0x17 && c.overlap == 0 && !c.pre && c.src[0] == 0.8f);
             Check(swapped != null && Math.Abs(swapped[0] - ov.want[0]) > 1e-3f, "advanced blend SPIR-V reverse check: feeding the source as the target changes the OVERLAY result");
+        }
+
+        // 11) 顶点存储拆分（宿主没有 vertexPipelineStoresAndAtomics，第 2 项的翻译器一半）：同一份顶点代码出去写版顶点 + 计算版。
+        //   期望按构造写死：原产物顶点段有可写存储缓冲（没有 NonWritable、有一条 OpStore 写进 StorageBuffer 指针）；
+        //   去写版顶点：0 条写存储、所有 StorageBuffer 变量（或其块类型）NonWritable、仍是 Vertex 入口、过 spirv-val；
+        //   计算版：GLCompute 入口、有写存储（夹具的那一条）、过 spirv-val；读回自己写的绑定 → UNSUPPORTED_PROGRAM（不拆）
+        {
+            // 存储缓冲：StorageBuffer 类变量，或 Uniform 类、块类型带 BufferBlock 的变量（直连产物是 SPIR-V 1.3，用后者）
+            static int SpvAtomics(byte[] spv)
+            {
+                var w = new uint[spv.Length / 4]; Buffer.BlockCopy(spv, 0, w, 0, w.Length * 4); int n = 0;
+                for (int i = 5; i < w.Length && (w[i] >> 16) != 0; i += (int)(w[i] >> 16)) if ((w[i] & 0xffff) is >= 227 and <= 242) n++;
+                return n;
+            }
+            static (bool vertex, bool compute, int storageStores, bool allSsboNonWritable) SpvFacts(byte[] spv)
+            {
+                var w = new uint[spv.Length / 4]; Buffer.BlockCopy(spv, 0, w, 0, w.Length * 4);
+                bool vertex = false, compute = false; int stores = 0;
+                var ptrClass = new Dictionary<uint, (uint cls, uint target)>(); var bufferBlock = new HashSet<uint>();
+                var nonWritable = new HashSet<uint>(); var memberNw = new HashSet<uint>();
+                var vars = new List<(uint var, uint ptr)>(); var chains = new Dictionary<uint, uint>(); var storeTargets = new List<uint>();
+                for (int i = 5; i < w.Length && (w[i] >> 16) != 0; i += (int)(w[i] >> 16))
+                {
+                    uint op = w[i] & 0xffff;
+                    if (op == 15) { vertex |= w[i + 1] == 0; compute |= w[i + 1] == 5; }
+                    if (op == 71 && w[i + 2] == 3) bufferBlock.Add(w[i + 1]);             // OpDecorate BufferBlock
+                    if (op == 71 && w[i + 2] == 24) nonWritable.Add(w[i + 1]);            // OpDecorate NonWritable
+                    if (op == 72 && w[i + 3] == 24) memberNw.Add(w[i + 1]);               // OpMemberDecorate NonWritable
+                    if (op == 32) ptrClass[w[i + 1]] = (w[i + 2], w[i + 3]);              // OpTypePointer
+                    if (op == 59) vars.Add((w[i + 2], w[i + 1]));                          // OpVariable
+                    if (op == 65 || op == 66) chains[w[i + 2]] = w[i + 3];                 // OpAccessChain：结果 → 基变量
+                    if (op == 62) storeTargets.Add(w[i + 1]);                              // OpStore
+                }
+                bool IsSsbo(uint ptr) => ptrClass.TryGetValue(ptr, out var pc) && (pc.cls == 12 || (pc.cls == 2 && bufferBlock.Contains(pc.target)));
+                var ssbo = vars.Where(v => IsSsbo(v.ptr)).ToList();
+                var ssboVars = ssbo.Select(v => v.var).ToHashSet();
+                foreach (uint t in storeTargets) if (chains.TryGetValue(t, out uint b) && ssboVars.Contains(b)) stores++;
+                bool allNw = ssbo.All(v => nonWritable.Contains(v.var) || nonWritable.Contains(ptrClass[v.ptr].target) || memberNw.Contains(ptrClass[v.ptr].target));
+                return (vertex, compute, stores, allNw);
+            }
+            static bool SpirvVal(byte[] spv, string name)
+            {
+                string path = Path.Combine(Path.GetTempPath(), "s2a-split-" + name + "-" + Environment.ProcessId + ".spv");
+                File.WriteAllBytes(path, spv);
+                try
+                {
+                    using var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Environment.GetEnvironmentVariable("SPIRV_VAL") ?? "spirv-val",
+                        "--target-env vulkan1.1 \"" + path + "\"") { RedirectStandardError = true, RedirectStandardOutput = true });
+                    string msg = proc.StandardError.ReadToEnd() + proc.StandardOutput.ReadToEnd(); proc.WaitForExit();
+                    if (proc.ExitCode != 0) Console.WriteLine("spirv-val " + name + ": " + msg.Trim());
+                    return proc.ExitCode == 0;
+                }
+                finally { File.Delete(path); }
+            }
+            DirectProfile splitProfile;
+            using (JsonDocument pd = JsonDocument.Parse(profile)) splitProfile = DirectProfile.Parse(pd.RootElement, "profile");
+            byte[] splitReq = RequestJson(profile, "graphics", 1, 1, "vs-split", VertexStoreGuest(), FsUniform(), vsCbUse: 1);
+            using (JsonDocument orig = ParseResult(DirectShaderCompiler.Compile(splitReq)))
+            {
+                var o = SpvFacts(orig.RootElement.GetProperty("content").GetProperty("stages")[0].GetProperty("spirv").GetBytesFromBase64());
+                Check(o.vertex && o.storageStores == 1 && !o.allSsboNonWritable, $"vs-split: original vertex writes storage (stores {o.storageStores}, all NonWritable {o.allSsboNonWritable})");
+            }
+            DirectProgram splitProgram;
+            using (JsonDocument rd = JsonDocument.Parse(splitReq)) splitProgram = DirectProgram.Parse(rd.RootElement.GetProperty("program"), "program", splitProfile);
+            var (gv, vc) = DirectShaderCompiler.TranslateVertexStoreSplit(splitProfile, splitProgram);
+            var g = SpvFacts(gv.BinaryCode); var c = SpvFacts(vc.BinaryCode);
+            Check(g.vertex && g.storageStores == 0 && g.allSsboNonWritable, $"vs-split: store-free vertex has 0 storage stores and only NonWritable storage (stores {g.storageStores}, all NonWritable {g.allSsboNonWritable})");
+            Check(SpirvVal(gv.BinaryCode, "vs"), "vs-split: store-free vertex passes spirv-val (vulkan1.1)");
+            Check(c.compute && !c.vertex && c.storageStores >= 1, $"vs-split: vertex-as-compute is a GLCompute entry that keeps the storage store (stores {c.storageStores})");
+            Check(SpirvVal(vc.BinaryCode, "cs"), "vs-split: vertex-as-compute passes spirv-val (vulkan1.1)");
+            byte[] backReq = RequestJson(profile, "graphics", 1, 1, "vs-split-rb", VertexStoreGuest(readBack: true), FsUniform(), vsCbUse: 1);
+            DirectProgram backProgram;
+            using (JsonDocument rd = JsonDocument.Parse(backReq)) backProgram = DirectProgram.Parse(rd.RootElement.GetProperty("program"), "program", splitProfile);
+            Throws("UNSUPPORTED_PROGRAM", () => DirectShaderCompiler.TranslateVertexStoreSplit(splitProfile, backProgram), "vs-split: reading back a written storage binding refuses the split");
+
+            // 原子：结果没人用的放行（去写版 0 个原子、计算版恰好保留 1 个）；结果有用处的照旧具名拒
+            DirectProgram atomProgram;
+            using (JsonDocument rd = JsonDocument.Parse(RequestJson(profile, "graphics", 1, 1, "vs-split-at", VertexAtomicGuest(), FsUniform(), vsCbUse: 1))) atomProgram = DirectProgram.Parse(rd.RootElement.GetProperty("program"), "program", splitProfile);
+            var (agv, avc) = DirectShaderCompiler.TranslateVertexStoreSplit(splitProfile, atomProgram);
+            var ag = SpvFacts(agv.BinaryCode); var ac = SpvFacts(avc.BinaryCode);
+            Check(ag.vertex && SpvAtomics(agv.BinaryCode) == 0 && ag.allSsboNonWritable && SpirvVal(agv.BinaryCode, "vs-at"), $"vs-split atomic: store-free vertex has 0 atomics and only NonWritable storage (atomics {SpvAtomics(agv.BinaryCode)}, all NonWritable {ag.allSsboNonWritable})");
+            Check(ac.compute && SpvAtomics(avc.BinaryCode) == 1 && SpirvVal(avc.BinaryCode, "vc-at"), $"vs-split atomic: vertex-as-compute keeps exactly one atomic (atomics {SpvAtomics(avc.BinaryCode)})");
+            DirectProgram atomUsed;
+            using (JsonDocument rd = JsonDocument.Parse(RequestJson(profile, "graphics", 1, 1, "vs-split-atu", VertexAtomicGuest(resultUsed: true), FsUniform(), vsCbUse: 1))) atomUsed = DirectProgram.Parse(rd.RootElement.GetProperty("program"), "program", splitProfile);
+            Throws("UNSUPPORTED_PROGRAM", () => DirectShaderCompiler.TranslateVertexStoreSplit(splitProfile, atomUsed), "vs-split atomic: an atomic whose result is used is refused by name");
+
+            // 窄写（8 / 16 位）：写在辅助函数的比较交换循环里。去写版 0 写存储、0 原子、全部 NonWritable、过 spirv-val；计算版恰好留那 1 个比较交换
+            foreach (int bits in new[] { 16, 8 })
+            {
+                DirectProgram narrow;
+                using (JsonDocument rd = JsonDocument.Parse(RequestJson(profile, "graphics", 1, 1, "vs-split-n" + bits, VertexNarrowStoreGuest(bits), FsUniform(), vsCbUse: 1))) narrow = DirectProgram.Parse(rd.RootElement.GetProperty("program"), "program", splitProfile);
+                var (ngv, nvc) = DirectShaderCompiler.TranslateVertexStoreSplit(splitProfile, narrow);
+                var ng = SpvFacts(ngv.BinaryCode); var nc = SpvFacts(nvc.BinaryCode);
+                Check(ng.vertex && ng.storageStores == 0 && SpvAtomics(ngv.BinaryCode) == 0 && ng.allSsboNonWritable && SpirvVal(ngv.BinaryCode, "vs-n" + bits),
+                      $"vs-split store{bits}: store-free vertex has 0 storage stores, 0 atomics and only NonWritable storage (stores {ng.storageStores}, atomics {SpvAtomics(ngv.BinaryCode)}, all NonWritable {ng.allSsboNonWritable})");
+                Check(nc.compute && SpvAtomics(nvc.BinaryCode) == 1 && SpirvVal(nvc.BinaryCode, "vc-n" + bits),
+                      $"vs-split store{bits}: vertex-as-compute keeps the compare-and-swap loop (atomics {SpvAtomics(nvc.BinaryCode)})");
+            }
+            if (Environment.GetEnvironmentVariable("S2A_DUMP_VAC") is { Length: > 0 } dumpVac) { File.WriteAllBytes(dumpVac, avc.BinaryCode); }
+
+            // 接进 Compile：档案没有 vertexPipelineStoresAndAtomics 时，产物的 vs 是去写版、另带 vertexCompute 节（计算版 + 绑定表 + 保留位）；
+            //   档案有这项时产物不变（没有 vertexCompute、vs 照常写存储）
+            byte[] noStores = ProfileJson(vertexStores: false);
+            using (JsonDocument cut = ParseResult(DirectShaderCompiler.Compile(RequestJson(noStores, "graphics", 1, 1, "vs-split-c", VertexStoreGuest(), FsUniform(), vsCbUse: 1))))
+            {
+                JsonElement content = cut.RootElement.GetProperty("content");
+                var v = SpvFacts(content.GetProperty("stages")[0].GetProperty("spirv").GetBytesFromBase64());
+                Check(v.vertex && v.storageStores == 0 && v.allSsboNonWritable, $"vs-split compile: vs stage is the store-free variant (stores {v.storageStores}, all NonWritable {v.allSsboNonWritable})");
+                bool hasVc = content.TryGetProperty("vertexCompute", out JsonElement vcs);
+                Check(hasVc, "vs-split compile: content carries a vertexCompute section");
+                if (hasVc)
+                {
+                    var c2 = SpvFacts(vcs.GetProperty("spirv").GetBytesFromBase64());
+                    Check(c2.compute && c2.storageStores >= 1, $"vs-split compile: vertexCompute is a GLCompute module that keeps the store (stores {c2.storageStores})");
+                    Check(SpirvVal(vcs.GetProperty("spirv").GetBytesFromBase64(), "vc"), "vs-split compile: vertexCompute passes spirv-val (vulkan1.1)");
+                    int vi = vcs.GetProperty("vertexInfoBinding").GetInt32(), vo = vcs.GetProperty("vertexOutputBinding").GetInt32(), ib = vcs.GetProperty("indexBufferTextureBinding").GetInt32(), ob = vcs.GetProperty("outputBytesPerVertex").GetInt32();
+                    var guest = vcs.GetProperty("bindings").EnumerateArray().ToList();
+                    bool noClash = guest.All(g => !(g.GetProperty("kind").GetString() == "uniform" && g.GetProperty("binding").GetInt32() == vi) &&
+                                                  !(g.GetProperty("kind").GetString() == "storage" && g.GetProperty("binding").GetInt32() == vo) &&
+                                                  !(g.GetProperty("kind").GetString() == "texture" && g.GetProperty("binding").GetInt32() == ib));
+                    bool hasGuestStore = guest.Any(g => g.GetProperty("kind").GetString() == "storage" && g.GetProperty("rw").GetBoolean());
+                    Check(vi == 1 && vo == 0 && ib == 0 && ob > 0 && noClash && hasGuestStore,
+                          $"vs-split compile: reserved bindings vertexInfo {vi} / vertexOutput {vo} / indexBuffer {ib}, {ob} output bytes per vertex, guest bindings after the reserved ones and the written storage buffer is rw");
+                    // 属性缓冲纹理起始号：Ryujinx ResourceReservations 在索引缓冲纹理（ReservedTextures）、拓扑重映射（+1）之后，= 索引号 + 2
+                    int vb = vcs.TryGetProperty("vertexBufferTextureBinding", out JsonElement vbe) ? vbe.GetInt32() : -1;
+                    Check(vb == ib + 2, $"vs-split compile: vertexBufferTextureBinding {vb} = indexBuffer {ib} + 2 (after the topology remap texture)");
+                }
+            }
+            using (JsonDocument keep = ParseResult(DirectShaderCompiler.Compile(RequestJson(profile, "graphics", 1, 1, "vs-split-k", VertexStoreGuest(), FsUniform(), vsCbUse: 1))))
+            {
+                JsonElement content = keep.RootElement.GetProperty("content");
+                var v = SpvFacts(content.GetProperty("stages")[0].GetProperty("spirv").GetBytesFromBase64());
+                Check(!content.TryGetProperty("vertexCompute", out _) && v.storageStores == 1, "vs-split compile: with vertex stores supported the program is unchanged (no vertexCompute, vs keeps its store)");
+            }
+            Throws("UNSUPPORTED_PROGRAM", () => DirectShaderCompiler.Compile(RequestJson(noStores, "graphics", 1, 1, "vs-split-crb", VertexStoreGuest(readBack: true), FsUniform(), vsCbUse: 1)),
+                   "vs-split compile: a vertex shader that reads back what it writes is refused by name, not silently split");
+
+            // 顶点转计算的工作组形状跟宿主线程上限走：上游 32×32 = 1024，宿主一组放不下（Vulkan 只保证 128，Maleoon 512）时建管线失败、整笔不画。
+            //   期望值：x 恒 32；上限 < 1024 时 y = 上限 / 32（512 → 16、128 → 4），够用（档案不写）时 y = 32；三者线程数都不超上限
+            static uint[] VcLocal(byte[] spv)
+            {
+                for (int i = 5; i < spv.Length / 4;)
+                {
+                    uint w0 = BitConverter.ToUInt32(spv, i * 4); int len = (int)(w0 >> 16), op = (int)(w0 & 0xFFFF);
+                    if (len == 0) break;
+                    if (op == 16 && BitConverter.ToUInt32(spv, (i + 2) * 4) == 17)   // OpExecutionMode … LocalSize
+                        return new[] { BitConverter.ToUInt32(spv, (i + 3) * 4), BitConverter.ToUInt32(spv, (i + 4) * 4), BitConverter.ToUInt32(spv, (i + 5) * 4) };
+                    i += len;
+                }
+                return null;
+            }
+            foreach (var (limit, wantY) in new[] { (0, 32u), (512, 16u), (128, 4u) })
+            {
+                byte[] p = ProfileJson(vertexStores: false, computeInvocations: limit);
+                using JsonDocument r = ParseResult(DirectShaderCompiler.Compile(RequestJson(p, "graphics", 1, 1, "vs-split-ls" + limit, VertexStoreGuest(), FsUniform(), vsCbUse: 1)));
+                uint[] ls = r.RootElement.GetProperty("content").TryGetProperty("vertexCompute", out JsonElement vce) ? VcLocal(vce.GetProperty("spirv").GetBytesFromBase64()) : null;
+                Check(ls != null && ls[0] == 32 && ls[1] == wantY && ls[2] == 1 && (limit == 0 || ls[0] * ls[1] <= limit),
+                      $"vs-split compile: host work-group limit {limit} gives vertexCompute LocalSize 32x{wantY}x1 (got {(ls == null ? "none" : string.Join("x", ls))})");
+            }
         }
 
         // 10) 支持缓冲布局身份稳定。

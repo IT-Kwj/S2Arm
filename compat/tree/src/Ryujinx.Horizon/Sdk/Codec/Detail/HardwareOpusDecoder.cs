@@ -52,6 +52,7 @@ namespace Ryujinx.Horizon.Sdk.Codec.Detail
 
             public int SampleRate { get; }
             public int ChannelsCount { get; }
+            public string Layout { get; }   // 诊断用：单流 / 多流 流数+双声道流数
 
             public NativeDecoder(int sampleRate, int channelsCount, int streams, int coupledStreams, byte[] mapping)
             {
@@ -69,6 +70,7 @@ namespace Ryujinx.Horizon.Sdk.Codec.Detail
 
                 SampleRate = sampleRate;
                 ChannelsCount = channelsCount;
+                Layout = mapping == null ? "单流" : $"多流 {streams} 流（双声道 {coupledStreams}）";
             }
 
             // 返回每声道解出的样本数，或 libopus 负错误码
@@ -107,6 +109,14 @@ namespace Ryujinx.Horizon.Sdk.Codec.Detail
 
         internal static int LiveCount => Volatile.Read(ref s_live);
 
+        // 到上限时报的账（12-15 D-34WP：一款 SDK 不退让的游戏撞上限后 20 ms 内崩在游戏代码里，同族旧诊断每次崩溃前都先撞它）：
+        //   累计开 / 关个数与现存解码器各开了多久——开关成对、现存的都是刚开的 = 游戏真要这么多个；现存里有开了很久的 = 关会话没还名额（泄漏）。
+        //   同一秒里连撞只报第一次，其余计数并进下一行（一份诊断里出现过 15186 行刷屏）
+        private static long s_opened, s_closed, s_lastLimitLog, s_quiet;
+        private static readonly object s_liveLock = new();
+        private static readonly System.Collections.Generic.Dictionary<HardwareOpusDecoder, long> s_liveSince = new();
+        private static readonly System.Diagnostics.Stopwatch s_clock = System.Diagnostics.Stopwatch.StartNew();
+
         internal static bool TryReserve()
         {
             if (Interlocked.Increment(ref s_live) <= MaxLive)
@@ -115,7 +125,23 @@ namespace Ryujinx.Horizon.Sdk.Codec.Detail
             }
 
             Interlocked.Decrement(ref s_live);
-            Logger.Info?.Print(LogClass.ServiceAudio, $"[S2A hwopus] 同时存活的解码器已到上限 {MaxLive}，这次回「资源不足」（0x3026F），游戏自己退让");
+            long now = s_clock.ElapsedMilliseconds;
+            if (now - Interlocked.Read(ref s_lastLimitLog) < 1000)
+            {
+                Interlocked.Increment(ref s_quiet);
+
+                return false;
+            }
+
+            Interlocked.Exchange(ref s_lastLimitLog, now);
+            long quiet = Interlocked.Exchange(ref s_quiet, 0), oldest, newest; int n;
+            lock (s_liveLock)
+            {
+                n = s_liveSince.Count; oldest = now; newest = n == 0 ? now : long.MinValue;
+                foreach (long t in s_liveSince.Values) { oldest = Math.Min(oldest, t); newest = Math.Max(newest, t); }
+            }
+            Logger.Info?.Print(LogClass.ServiceAudio, $"[S2A hwopus] 同时存活的解码器已到上限 {MaxLive}，这次回「资源不足」（0x3026F），游戏自己退让；"
+                + $"累计开 {Interlocked.Read(ref s_opened)} / 关 {Interlocked.Read(ref s_closed)}，现存 {n} 个最早开于 {(now - oldest) / 1000.0:F1} 秒前、最近开于 {(now - newest) / 1000.0:F1} 秒前；上一行以来同样撞上限又 {quiet} 次没逐条报");
 
             return false;
         }
@@ -124,6 +150,8 @@ namespace Ryujinx.Horizon.Sdk.Codec.Detail
         internal HardwareOpusDecoder MarkReserved()
         {
             _reserved = true;
+            Interlocked.Increment(ref s_opened);
+            lock (s_liveLock) s_liveSince[this] = s_clock.ElapsedMilliseconds;
 
             return this;
         }
@@ -152,7 +180,13 @@ namespace Ryujinx.Horizon.Sdk.Codec.Detail
         internal Result DecodeForAudioCodec(ReadOnlySpan<byte> input, Span<byte> output, bool reset, out int outSamples)
         {
             outSamples = 0;
-            Result result = GetPacketNumSamples(_decoder, out _, input.Slice(8, (int)BinaryPrimitives.ReadUInt32BigEndian(input)));
+            ReadOnlySpan<byte> packet = input.Slice(8, (int)BinaryPrimitives.ReadUInt32BigEndian(input));
+            Result result = GetPacketNumSamples(_decoder, out int numSamples, packet);
+
+            if (result.IsFailure)
+            {
+                LogBadPacket(_decoder, result, packet, input.Length, numSamples, "hwacod 坏包 2111-0036");
+            }
 
             return result.IsFailure ? result : DecodeInterleavedInternal(out _, out outSamples, out _, output, input, reset, withPerf: false);
         }
@@ -277,6 +311,11 @@ namespace Ryujinx.Horizon.Sdk.Codec.Detail
             Span<short> outPcmSpace = MemoryMarshal.Cast<byte, short>(output);
             Result result = DecodeInterleaved(_decoder, reset, input, outPcmSpace, output.Length, out outConsumed, out outSamples);
 
+            if (result == CodecResult.OpusInvalidPacket)
+            {
+                NoteInvalidPacket(input, output.Length);
+            }
+
             if (withPerf)
             {
                 // This is the time the DSP took to process the request, TODO: fill this.
@@ -284,6 +323,25 @@ namespace Ryujinx.Horizon.Sdk.Codec.Detail
             }
 
             return result;
+        }
+
+        // S2Arm：libopus 判坏包时游戏多半直接 abort（0x10A6F / 2111-0133，#3237 开局约 1 秒退出），诊断里只剩结果码。
+        //   每局前 3 次把解码器参数和包头 + 前 16 字节原样写进日志，下一份诊断能直接看出是哪种包、哪里不对。
+        private static int s_invalidNoted;
+
+        private void NoteInvalidPacket(ReadOnlySpan<byte> input, int outputSize)
+        {
+            int n = Interlocked.Increment(ref s_invalidNoted);
+            if (n > 3)
+            {
+                return;
+            }
+
+            int headerSize = Unsafe.SizeOf<OpusPacketHeader>();
+            string len = input.Length >= headerSize ? OpusPacketHeader.FromSpan(input).Length.ToString() : "-";
+            string head = Convert.ToHexString(input[..Math.Min(input.Length, headerSize + 16)]);
+            Logger.Warning?.Print(LogClass.ServiceAudio,
+                $"[S2A hwopus] libopus 判坏包（第 {n} 次）：{_decoder.SampleRate} Hz {_decoder.ChannelsCount} 声道，输入 {input.Length} 字节、包头长度 {len}、输出缓冲 {outputSize} 字节；开头 {head}");
         }
 
         private static Result GetPacketNumSamples(NativeDecoder decoder, out int numSamples, ReadOnlySpan<byte> packet)
@@ -307,6 +365,24 @@ namespace Ryujinx.Horizon.Sdk.Codec.Detail
             }
 
             return Result.Success;
+        }
+
+        // S2Arm：解码失败回给游戏的结果多半让游戏当场中止（D-RF77 / D-4NKD：0100A00019DE0000 1.0.141667 开局 2111-0133），
+        //   手边没有那一版、复现不了时只能靠玩家诊断里这一行：包长、TOC 字节、前 32 字节、解码器参数。每进程只记前 4 次
+        private static int s_badPacketLogs;
+
+        private static void LogBadPacket(NativeDecoder decoder, Result result, ReadOnlySpan<byte> packet, int streamSize, int detail, string toGame)
+        {
+            if (Interlocked.Increment(ref s_badPacketLogs) > 4)
+            {
+                return;
+            }
+
+            string head = Convert.ToHexString(packet[..Math.Min(packet.Length, 32)]);
+            string toc = packet.Length > 0 ? $"0x{packet[0]:X2}" : "无";
+
+            Logger.Warning?.Print(LogClass.ServiceAudio, $"[S2A hwopus] 坏包 {2000 + result.Module}-{result.Description:D4}（libopus {detail}，回游戏 {toGame}）：包长 {packet.Length}、调用给的输入 {streamSize} 字节、TOC {toc}、" +
+                $"解码器 {decoder.SampleRate} Hz {decoder.ChannelsCount} 声道 {decoder.Layout}、前 {Math.Min(packet.Length, 32)} 字节 {head}");
         }
 
         private static Result DecodeInterleaved(
@@ -341,6 +417,11 @@ namespace Ryujinx.Horizon.Sdk.Codec.Detail
 
             Result result = GetPacketNumSamples(decoder, out int numSamples, opusData);
 
+            if (result.IsFailure)
+            {
+                LogBadPacket(decoder, result, opusData, streamSize, numSamples, "成功、0 样本（上游原样）");
+            }
+
             if (result.IsSuccess)
             {
                 if ((uint)numSamples * (uint)decoder.ChannelsCount * sizeof(short) > outputSize)
@@ -356,6 +437,16 @@ namespace Ryujinx.Horizon.Sdk.Codec.Detail
                 int decoded = decoder.Decode(opusData, outPcmData, numSamples);
 
                 // 错误码对应同上游（Concentus 抛 OpusException 时的分支）
+                if (decoded < 0)
+                {
+                    LogBadPacket(decoder, decoded switch
+                    {
+                        OpusBadArg => CodecResult.OpusBadArg,
+                        OpusInvalidPacket => CodecResult.OpusInvalidPacket,
+                        _ => CodecResult.InvalidLength,
+                    }, opusData, streamSize, decoded, "这个结果");
+                }
+
                 switch (decoded)
                 {
                     case OpusBufferTooSmall:
@@ -392,6 +483,8 @@ namespace Ryujinx.Horizon.Sdk.Codec.Detail
                 {
                     _reserved = false;
                     Interlocked.Decrement(ref s_live);
+                    Interlocked.Increment(ref s_closed);
+                    lock (s_liveLock) s_liveSince.Remove(this);
                 }
             }
         }

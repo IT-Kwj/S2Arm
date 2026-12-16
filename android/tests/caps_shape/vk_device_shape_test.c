@@ -23,7 +23,7 @@ static struct { struct s2a_vk_device *dev; } g;
 // capprobe 判定固定为「支持」（收益闸放行）：几何着色器开不开只剩能力闸——设备不支持就必须关
 const char *s2a_capprobe_gs_occ_state(void) { return "caps-shape-test:supported"; }
 // bridge.cpp 的 App files 目录：dev_facts.c 的建设备挂点往 <它>/devprofile/ 写档案
-const char *s2a_android_gpu_driver_files_dir(void) { return getenv("S2A_TEST_FILES_DIR"); }
+const char *s2a_app_files_dir(void) { return getenv("S2A_TEST_FILES_DIR"); }
 static int in_fact_table(VkFormat f) {
     VkFormat g;
     for (size_t i = 0; s2a_dev_facts_format_name(i, &g); i++) if (g == f) return 1;
@@ -109,6 +109,14 @@ int main(int argc, char **argv) {
     EXPECT(!cs_is_core_alias_entry((const void *)d.reset_query_pool), "vkResetQueryPool 取了核心名入口（申请 1.1，应取 vkResetQueryPoolEXT）");
     EXPECT(!cs_is_core_alias_entry((const void *)d.draw_indirect_count) && !cs_is_core_alias_entry((const void *)d.draw_indexed_indirect_count),
            "vkCmdDraw(Indexed)IndirectCount 取了核心名入口（申请 1.1，应取 KHR 名）");
+    // 固定相同的 GPL 能力，只切换驱动身份和属性。显式开启仍需通过后续特性探测。
+    EXPECT(s2a_vk_gpl_dynamic_wanted(VK_DRIVER_ID_MESA_TURNIP, 1, INT_MIN), "Turnip 快速链接应默认开");
+    EXPECT(!s2a_vk_gpl_dynamic_wanted(VK_DRIVER_ID_MESA_TURNIP, 0, INT_MIN), "无快速链接不应默认开");
+    EXPECT(!s2a_vk_gpl_dynamic_wanted(VK_DRIVER_ID_MESA_TURNIP, 1, 0), "Turnip 显式关闭应生效");
+    EXPECT(!s2a_vk_gpl_dynamic_wanted(VK_DRIVER_ID_QUALCOMM_PROPRIETARY, 1, INT_MIN), "高通原生驱动不应默认开");
+    EXPECT(s2a_vk_gpl_dynamic_wanted(VK_DRIVER_ID_QUALCOMM_PROPRIETARY, 1, 1), "高通原生驱动显式开启应生效");
+    EXPECT(!s2a_vk_gpl_dynamic_wanted(VK_DRIVER_ID_MESA_LLVMPIPE, 1, INT_MIN), "llvmpipe 不应默认开");
+    EXPECT(!s2a_vk_gpl_dynamic_wanted(0, 1, INT_MIN), "未知驱动不应默认开");
     // 取名规则本身（s2a_vk_pick_entry，期望按规范手算）：申请 1.1 取 KHR；申请 1.2 取 core；扩展没启用且没进核心 → NULL
     EXPECT(!strcmp(s2a_vk_pick_entry(VK_API_VERSION_1_1, VK_API_VERSION_1_2, "vkCmdDrawIndirectCount", 1, "vkCmdDrawIndirectCountKHR"), "vkCmdDrawIndirectCountKHR"),
            "申请 1.1 时 IndirectCount 应取 KHR 名");

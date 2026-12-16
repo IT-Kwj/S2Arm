@@ -22,7 +22,7 @@ class Routing(unittest.TestCase):
         self.root = Path(self.tmp.name) / 'repo with spaces'
         for name in ('tests/vulkan',):
             shutil.copytree(ROOT / name, self.root / name)
-        for name in ('tools/colima_up.sh', 'tools/plock.sh', 'tools/flock_hold.py'):   # macOS 入口按需拉起 colima（tests/vulkan/run.sh）
+        for name in ('tools/colima_up.sh', 'tools/plock.sh', 'tools/flock_hold.py', 'tools/bin/timeout'):   # macOS 入口按需拉起 colima（tests/vulkan/run.sh；colima 调用经 tools/bin/timeout 限时）
             (self.root / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / name, self.root / name)
         for name in ('tests/shader_cases_test.sh', 'android/tests/vk/run.sh'):

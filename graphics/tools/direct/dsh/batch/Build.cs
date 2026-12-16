@@ -109,6 +109,7 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
             var g = ReadStamp(d).GetValueOrDefault("game");
             if (g != null && g != Game) return Fail($"[RED] {d} holds the shader libraries of game {g}, not {Game}: give each game its own output directory");
         }
+        Metal.SweepStaleWork(Path.GetTempPath());   // 上次被结束的出库留下的工作目录（见 Metal.SweepStaleWork）
         Work = Path.Combine(Path.GetTempPath(), $"dshb_{Environment.ProcessId}_{Guid.NewGuid():N}"); Directory.CreateDirectory(Work);
         Spill = new BlobFile(Path.Combine(Work, "spill.dat"), compress: true); MAC = new Side(Work); IOS = IosLib ? new Side(Work) : null;
         // 发布 iOS 时 iOS 库只存缓存仓、暂存只记仓键（12-12 Windows 出 iOS 峰值：原先暂存一份原样 + 仓里一份压缩，库同时两份）；发布打包时按键从仓取、写进分片、仓里换成引用
@@ -1445,8 +1446,7 @@ sealed class Ticker : IDisposable
             {
                 try
                 {
-                    using var f = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
-                    f.Write(bytes, 0, bytes.Length); return;
+                    ProgressAppend.Line(path, bytes); return;   // 跨进程原子追加（ProgressAppend.cs：Unix 走 O_APPEND）
                 }
                 catch (IOException) { if (i < 2) Thread.Sleep(20); }
                 catch (UnauthorizedAccessException) { return; }
@@ -1544,6 +1544,26 @@ static partial class Metal
     {
         try { return LockPath == null ? null : File.ReadAllLines(LockPath).Where(l => l.StartsWith("metal_iphoneos\t", StringComparison.Ordinal)).Select(l => l[(l.IndexOf('\t') + 1)..].Trim()).FirstOrDefault(); }
         catch (IOException) { return null; }
+    }
+    /// <summary>上一次出库被结束（手机上 App 被系统杀、电脑上进程被关）时，finally 没跑到，临时目录里留下 dshb_&lt;进程号&gt;_&lt;GUID&gt; / dshb_probe_&lt;进程号&gt; 工作目录（一次 1.5–3 GB，
+    /// 12-15 iPhone 实机：tmp 里 6 个共 10.6 GB）。每次出库开工前删掉属主进程已不在的；本进程与还活着的进程的不碰。手机上 App 只有一个进程，别的进程号都是被杀掉的上一个自己。→ 删掉的目录数</summary>
+    public static int SweepStaleWork(string tmp)
+    {
+        int n = 0; IEnumerable<string> dirs;
+        try { dirs = Directory.EnumerateDirectories(tmp, "dshb_*").ToList(); } catch (IOException) { return 0; } catch (UnauthorizedAccessException) { return 0; }
+        foreach (var d in dirs)
+        {
+            var m = Regex.Match(Path.GetFileName(d), @"^dshb_(?:probe_(\d+)|(\d+)_[0-9a-f]{32})$");
+            if (!m.Success || !int.TryParse(m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value, out int pid) || pid == Environment.ProcessId || PidAlive(pid)) continue;
+            try { Directory.Delete(d, true); n++; } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+        return n;
+    }
+    static bool PidAlive(int pid)
+    {
+        if (OperatingSystem.IsIOS() || OperatingSystem.IsTvOS()) return false;
+        try { using var p = Process.GetProcessById(pid); return !p.HasExited; }
+        catch (ArgumentException) { return false; } catch (InvalidOperationException) { return false; } catch (PlatformNotSupportedException) { return false; }
     }
     /// <summary>只试编（#2491：玩家 Windows 工具 31001 不认 -fmetal-math-mode=relaxed，抽取先跑了 26 分钟才在这里报红）：direct_lib.py 抽取前先调，
     /// 同一份编译约定（MacMetal / IosMetal）与同一个 Probe，编译器用不了当场报。→ null 正常 / 一行【红】原因</summary>

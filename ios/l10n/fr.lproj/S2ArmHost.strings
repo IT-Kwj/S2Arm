@@ -172,6 +172,15 @@
 "vpad.layout.2d" = "Disposition 2D";
 "vpad.layout.2d.note" = "Croix directionnelle agrandie avec diagonales, sans sticks ; pour jeux à défilement latéral et jeux en pixel art";
 "vpad.layout.err.builtin" = "default / touch sont des dispositions intégrées ; enregistrer sous une nouvelle disposition";
+"vpad.layout.err.global" = "Cette app ne contient qu'un jeu : il n'y a pas de disposition par défaut pour tous les jeux";
+"vpad.global.following" = "Ce jeu : disposition par défaut de tous les jeux";
+"vpad.global.following.note" = "Modifier les boutons ici ne change que ce jeu";
+"vpad.global.own" = "Ce jeu : sa propre disposition";
+"vpad.global.make" = "Par défaut pour tous les jeux";
+"vpad.global.make.note" = "Les jeux non personnalisés l'utilisent ; les jeux personnalisés gardent la leur";
+"vpad.global.follow" = "Rétablir par défaut";
+"vpad.global.follow.note" = "Ce jeu reprend la disposition par défaut de tous les jeux ; la sienne est gardée en sauvegarde";
+"vpad.error.globalNotSaved" = "La disposition par défaut n'a pas été enregistrée";
 "vpad.layout.err.buttonCount" = "Les 14 boutons sont requis ; LS/RS peuvent être ajoutés";
 "vpad.layout.err.buttonFields" = "Champs, plages ou ID de boutons invalides ; les ID doivent être uniques";
 "vpad.layout.err.buttonMissing" = "Boutons requis manquants";
@@ -919,3 +928,5 @@
 "onphonePack.note.noPrecompile" = "Aucun shader précompilé cette fois : la première partie saccadera. Raison : %s";
 "onphonePack.bg.title" = "Empaquetage de « %@ »";
 "onphonePack.bg.subtitle" = "%@ · %d %% au total";
+"library.importWait.title" = "Importation de nouveaux fichiers";
+"library.importWait.body" = "Les fichiers de jeu que vous venez d'ajouter sont en cours d'importation. Le jeu démarrera automatiquement avec la nouvelle version une fois terminé.";

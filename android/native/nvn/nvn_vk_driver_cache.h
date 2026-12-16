@@ -91,6 +91,12 @@ int nvk_driver_cache_matches(const char *dir, const uint8_t uuid[16], size_t siz
 int nvk_driver_cache_write(const char *dir, const uint8_t uuid[16], const void *data, size_t size, int partial,
                            char *why, size_t why_size);
 
+// 删同目录里当前驱动再也读不到的缓存文件（<32 位小写十六进制>-v<数字>.bin、普通文件、不是 keep 那份），不进子目录：
+//   名字里是别的文件格式版本，或文件里驱动标准头（vendorID / deviceID / pipelineCacheUUID）与 keep 那份不同（换了驱动 / 设备）。
+//   同一驱动按缓存域派生的别的标识不删：域可以来回切（LibPack 开关、健壮性档位），切回去要热起。
+// 返回删掉的个数，*bytes = 删掉的字节数（可为 NULL）；目录打不开或 keep 那份读不出驱动头返回 -1（一个都不删）。
+int nvk_driver_cache_prune(const char *dir, const uint8_t keep[16], uint64_t *bytes);
+
 #ifdef __cplusplus
 }
 #endif

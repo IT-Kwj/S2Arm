@@ -130,6 +130,9 @@ s2a_gate_step bash "$android_dir/tools/nvn_vk_frame_log_test.sh"
 s2a_gate_step bash "$android_dir/tests/nvk_shown_timing_test.sh"
 # WSI preTransform (4 corners x 4 orientations, scissor, selection, and shader parity).
 s2a_gate_step bash "$android_dir/tests/nvk_wsi_prerot_test.sh"
+# 上屏放大选择（android/tools/nvk_wsi_easu_select_test.sh：生产选择 / 合成函数原样抽出来编、Vulkan 命令用替身）：
+#   画质提升 → 模式（Bilinear / Nearest / Fsr / XEngine / 旧 S2A_HIGH_QUALITY）、FSR / XEngine 的回落与预旋转改走 EASU，带 8 个变异体负对照
+s2a_gate_step sh "$android_dir/tools/nvk_wsi_easu_select_test.sh"
 # 设备 / 实例扩展查询：枚举失败（能力未知、报红）与确实不支持分开；VK_INCOMPLETE 重取。
 s2a_gate_step bash "$android_dir/tests/vk_dev_ext_test.sh"
 # 支持范围下限：GPU 只支持 Vulkan 1.0（物理设备 apiVersion < 1.1）具名拒绝，原因短语与外壳 PlayerError 一致；3 个负对照。
@@ -386,10 +389,34 @@ s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror \
     -I "$android_dir/tests/vkhost" -I "$repo_dir/graphics/nvn/third_party/vulkan-headers/include" \
     "$android_dir/tests/nvn_vk_format_test.c" "$android_dir/native/nvn/nvn_vk_format.c" -o "$out/nvn-vk-format-test"
 s2a_gate_step "$out/nvn-vk-format-test"
+# GPL 4 段局部缓存统计与回收：lookup / hit / miss / build_ns / evict / temp_fallback 与收工摘要/归零。
+s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror \
+    -I "$android_dir/native/nvn" -I "$repo_dir/graphics/nvn/gfx/nvn" \
+    -I "$repo_dir/graphics/nvn/gfx/nvn/include" \
+    -I "$repo_dir/graphics/nvn/replay" \
+    -I "$repo_dir/graphics/nvn/third_party/vulkan-headers/include" \
+    -I "$repo_dir/runtime/src" \
+    "$android_dir/tests/vk_gpl_stats_test.c" "$repo_dir/runtime/src/s2a_sha256.c" -lpthread -o "$out/vk-gpl-stats-test"
+s2a_gate_step "$out/vk-gpl-stats-test"
+# GPL 并行成对预热（programs-v6 + TSV 对）：配对 release、Warm-2 marker 秒跳、blob 预算止损、大核并发聚类与有界 Stop。
+s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror \
+    -I "$android_dir/native" -I "$android_dir/native/nvn" -I "$android_dir/native/gfx_plat" \
+    -I "$repo_dir/graphics/nvn/gfx/nvn" -I "$repo_dir/graphics/nvn/gfx/nvn/include" \
+    -I "$repo_dir/graphics/nvn/replay" \
+    -I "$repo_dir/graphics/nvn/third_party/vulkan-headers/include" \
+    -I "$repo_dir/runtime/src" \
+    "$android_dir/tests/nvk_gpl_warm_test.c" "$repo_dir/runtime/src/s2a_sha256.c" -lpthread -o "$out/nvk-gpl-warm-test"
+s2a_gate_step "$out/nvk-gpl-warm-test"
+# 同一用例的 ThreadSanitizer 实跑（头注第 4 条）+ 停池先销毁队列锁的负对照；没有能跑的 TSan 运行时就跳过
+s2a_gate_step bash "$android_dir/tests/run_gpl_warm_tsan.sh"
 # 时间戳待写队列的纯记账（不依赖 Vulkan）：帧序号 FIFO 退休 / 跨帧槽位环 / validBits 回绕。
 s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -I "$android_dir/native/nvn" \
     "$android_dir/tests/ts_queue_test.c" -o "$out/ts-queue-test"
 s2a_gate_step "$out/ts-queue-test"
+# 内部分辨率：「只按归一化坐标采样」证明里函数体字面量不当结果号（spirv_sampler_use.h s2a_spirv_lit_word）。
+s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -I "$android_dir/native/gfx_plat" \
+    "$android_dir/tests/spirv_lit_word_test.c" -o "$out/spirv-lit-word-test"
+s2a_gate_step "$out/spirv-lit-word-test"
 # #653：逐报告时间戳校准纯数学（不建 Vulkan device，不替代真机/VVL 验证）。
 s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -I "$android_dir/native/nvn" \
     "$android_dir/tests/report_ts_test.c" -o "$out/report-ts-test"
@@ -441,6 +468,10 @@ s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --withdraw
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --fact-wide-mutants
 # 几何着色器走出包预编库的负对照（正例在上面无参那一步里单独起进程跑）：撤掉接线各一处，--gs-libpack 必红
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --gs-libpack-mutants
+s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --spv-override-mutants
+s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --tally-line-mutants
+s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --lib-fact-mutants
+s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --lib-mask-mutants
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --lp-output
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --lp-prepared
 # 准备产物复用（#3036）：空常驻表短路 / 浮点写掩码拆分 / C1 核对 / 归一化 / UBO 句柄准入 / 独立贴图坐标各撤一处，对应断言必红
@@ -460,6 +491,7 @@ s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --live-compile-
 # 图形阶段存储图像（#999）：句柄字 72..86 偶 → 图像槽 / 表外·奇字·数组不猜 / 声明落程序记录；解析与声明各改坏一处，graphics_image_layout_test 必红
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --graphics-image-mutants
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --fu-reflection
+s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --rs-frag
 # 计算程序装载：游戏 UBO 形态的类型 3 句柄进程序 usrc 表（#1594 片 10）：撤掉这一步、或对所有项都放，必红（真解析 + 生产 build_compute）
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --cs-ubo-sampler-mutants
 # Workgroup 共享字节核算的宿主件：OpTypeFloat/Int 词数分校、位宽负控、无共享变量零计数

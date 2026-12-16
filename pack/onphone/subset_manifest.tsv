@@ -375,6 +375,7 @@
 文件	compat/tree/src/Ryujinx.Graphics.Shader/Translation/RegisterUsage.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/Translation/ResourceManager.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/Translation/ResourceReservations.cs
+文件	compat/tree/src/Ryujinx.Graphics.Shader/Translation/S2AVertexStoreSplitException.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/Translation/ShaderDefinitions.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/Translation/ShaderHeader.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/Translation/Ssa.cs
@@ -574,6 +575,7 @@
 文件	graphics/tools/direct/dsh/batch/MetalBackend.cs
 文件	graphics/tools/direct/dsh/batch/PkgRead.cs
 文件	graphics/tools/direct/dsh/batch/Program.cs
+文件	graphics/tools/direct/dsh/batch/ProgressAppend.cs
 文件	graphics/tools/direct/dsh/batch/Stall.cs
 文件	graphics/tools/direct/dsh/batch/Store.cs
 文件	graphics/tools/direct/dsh/batch/Unity.cs
@@ -581,6 +583,7 @@
 目录	graphics/tools/direct/dsh/pull
 文件	graphics/tools/direct/dsh/pull/Pull.cs
 文件	graphics/tools/direct/dsh/pull/S2A.Dsh.Pull.csproj
+文件	graphics/tools/direct/dsh/pull/WideLine.cs
 文件	graphics/tools/direct/fout_want.py
 文件	graphics/tools/direct/merge_extract.py
 文件	graphics/tools/direct/pso_layout.json
@@ -797,6 +800,7 @@
 文件	pack/romfs_image.py
 文件	pack/romfs_img.py
 文件	pack/save_identity.py
+文件	pack/share_std.py
 目录	pack/shell
 文件	pack/shell/manifest.py
 文件	pack/ship_ext.py

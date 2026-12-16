@@ -325,10 +325,19 @@ static int backing_disk_fd(void) {
     if (!fstatat(root, "guest-disk.enabled", &marker, AT_SYMLINK_NOFOLLOW) &&
         S_ISREG(marker.st_mode)) {
         // mmap 的实际写入晚于稀疏文件扩展。留出空间余量，避免在已接近满盘时启用。
+        // 退回时写明是哪一条：#3232 玩家诊断只有一句「unavailable」，分不出是空间不够还是建不了临时文件。
         struct statvfs fs;
-        if (!fstatvfs(root, &fs) && (uint64_t)fs.f_bavail * fs.f_frsize >= (24ull << 30))
-            fd = openat(root, ".", O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
-        if (fd < 0) fprintf(stderr, "s2a: guest disk unavailable, using memfd\n");
+        if (fstatvfs(root, &fs)) {
+            fprintf(stderr, "s2a: guest disk unavailable (statvfs errno=%d), using memfd\n", errno);
+        } else {
+            const uint64_t avail = (uint64_t)fs.f_bavail * fs.f_frsize;
+            if (avail < (24ull << 30))
+                fprintf(stderr, "s2a: guest disk unavailable (free %llu MB < 24576 MB), using memfd\n",
+                        (unsigned long long)(avail >> 20));
+            else if ((fd = openat(root, ".", O_TMPFILE | O_RDWR | O_CLOEXEC, 0600)) < 0)
+                fprintf(stderr, "s2a: guest disk unavailable (O_TMPFILE errno=%d, free %llu MB), using memfd\n",
+                        errno, (unsigned long long)(avail >> 20));
+        }
     }
     close(root);
     return fd;

@@ -66,7 +66,7 @@ static int cold_guard_pipes(const struct nvn_gpu_pipe_s *a, const struct nvn_gpu
                             uint32_t ent) {
     const nvn_gpu_stage fs = NVN_GPU_SH_FS;
     // 这条路径把直绘改成两笔间接绘制；受 firstInstance 限制时走原始直绘。
-    if (!a || !b || a == b || !a->pass || !b->pass || a->actual_samples != b->actual_samples ||
+    if (!a || !b || a == b || !a->is_gfx || !b->is_gfx || a->actual_samples != b->actual_samples ||
         a->first_instance_zero || b->first_instance_zero ||
         !a->key.st[NVN_GPU_SH_VS].sh || !a->key.st[fs].sh || !b->key.st[fs].sh ||
         a->key.st[NVN_GPU_SH_GS].sh || a->key.st[NVN_GPU_SH_TCS].sh || a->key.st[NVN_GPU_SH_TES].sh ||
@@ -322,6 +322,8 @@ int nvn_vk_cold_guard_draw(nvn_gpu_cmd c, const nvn_gpu_draw_args *draw) {
     vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, b->pipe);
     c->es.gpipe = b->pipe;
     c->es_count[ES_PIPE]++;
+    c->es.eds_last_pipe = NULL;
+    if (b->eds_active) eds_emit(c, b);
     vkCmdDrawIndirect(c->cb, act.ind->buffer, act.ind_off + act.stride, 1, act.stride);
     loss_note_program(c, b);
     atomic_fetch_add_explicit(&g.cold_pairs, 1, memory_order_relaxed);

@@ -17,8 +17,9 @@ public static class UpdateClientCases
         {
             var engine = Path.Combine(root, "engine"); var runtime = Path.Combine(root, "runtime");
             Directory.CreateDirectory(Path.Combine(engine, "pack", "jobs"));
-            Directory.CreateDirectory(Path.Combine(runtime, "python"));
-            var exe = Path.Combine(runtime, "python", "python.exe");
+            // 随包 Python 的位置按平台（同 UpdateClient：Linux 打包是 python/bin/python3，其余 python/python.exe）；原先只摆了后一种，Linux 门禁上恒红
+            var exe = OperatingSystem.IsLinux() ? Path.Combine(runtime, "python", "bin", "python3") : Path.Combine(runtime, "python", "python.exe");
+            Directory.CreateDirectory(Path.GetDirectoryName(exe)!);
             // Windows 上 python.exe 单拷起不来（同目录的 python3xx.dll 与 Lib 标准库都要在）：整个安装目录拷过去；别的系统软链接即可
             // 别的系统写一个 exec 转发脚本，不用软链：macOS 的 /usr/bin/python3 是 xcrun 转发壳，按调用名找工具，软链成 python.exe 就去找「python.exe」、起不来，
             //   PATH 里 /usr/bin 排在 homebrew 前时这条必红（与超时无关）

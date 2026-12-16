@@ -31,8 +31,9 @@ contract() {   # 建设备调了下限检查；外壳认的两个短语都在原
   python3 - "$out/vk_device.c" "$out/PlayerError.java" <<'PY'
 import re, sys
 s = open(sys.argv[1]).read(); j = open(sys.argv[2]).read()
-m = re.search(r'^int s2a_vk_device_create\(.*?^\}', s, re.M | re.S)
-if not m: sys.exit('FAIL: s2a_vk_device_create not found')
+# 建一次设备的正文在 device_create_once（s2a_vk_device_create 先用它建、导入驱动建不成再回落系统驱动重建一次，两次都过这里的下限检查）
+m = re.search(r'^static int device_create_once\(.*?^\}', s, re.M | re.S)
+if not m: sys.exit('FAIL: device_create_once not found')
 body = m.group(0)
 props = body.find('vkGetPhysicalDeviceProperties(out->physical, &out->properties);')
 call = body.find('if (physical_api_floor(out->properties.apiVersion, why, why_size)) return -1;')

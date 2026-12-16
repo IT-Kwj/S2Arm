@@ -45,6 +45,7 @@
 #include <sys/mman.h>
 #include <errno.h>
 #include <pthread.h>
+#include "mono_wait.h"   // 翻走等待截止按单调钟
 #include "mem_cap.h"
 #include <pthread/qos.h>
 #include <sys/resource.h>
@@ -673,9 +674,14 @@ NVN(nvnSamplerPoolGetSize, int, const NVNsamplerPool *sp) { return ((const dpool
 
 // ---------- Textures ----------
 #define TB(b) ((tex_builder_t *)(b))
-// 宽画布（安卓直连）：规则见 nvn_wide.h。s2a_screen_w 只有安卓原生层有（弱符号，iOS / Mac 为空 → 宽屏不开，全部原样）。
+// 宽画布（安卓 / 鸿蒙直连）：规则见 nvn_wide.h。苹果不走：那边由回放层放宽（widen_glue.inc 建放宽存储、按贴图换算视口和上屏裁剪），
+//   这里再放一次就叠成两层——裁剪框 1920 → 2346 → 2867，上屏取到没画的列、画面横向压窄。
+#if defined(__APPLE__)
+static int wide_w(void) { return 0; }
+#else
 extern int s2a_screen_w(void) __attribute__((weak));
 static int wide_w(void) { return nvn_wide_w(s2a_screen_w ? s2a_screen_w() : 0); }
+#endif
 static _Atomic int g_wide_video_frame;   // 本帧有视频面写入（解码/清零/拷贝）；只在宽屏开时记
 static void wide_note_write(const tex_t *t) { if (t && nvn_wide_mark_video(wide_w(), 0, &t->d)) atomic_store(&g_wide_video_frame, 1); }
 
@@ -4106,7 +4112,9 @@ void nvn_be_res_stats(char *out, size_t n);
 void nvn_be_barrier_stats(uint64_t *skip, uint64_t *full);
 extern uint32_t nvn_be_present_qos(void);
 static uint64_t g_frame;
-static uint64_t g_acq_wait_ns, g_pq_wait_ns;   // Accumulated display-link wait / wait for the present queue to return inside acquire, recorded per frame at present (there can be several acquires within one frame)
+static uint64_t g_acq_wait_ns, g_pq_wait_ns;   // Accumulated scheduled slot wait / wait for the present queue to return inside acquire, recorded per frame at present (there can be several acquires within one frame)
+static _Atomic uint64_t g_acq_pace_ns;   // actual pacing time across all acquires since the last present
+static _Atomic int g_acq_link_follow;     // at least one acquire waited for a display tick
 static uint64_t g_fs_start, g_fs_wait;   // frame step (fstep_tick): when the first acquire after a present returned (the frame's start, 0 = none yet), and its pacing wait
 uint64_t dm_nvn_frame_count(void) { return g_frame; }
 // 把真实帧数登记给 nvn2.c（nvn2.c 内的弱定义会遮蔽本强定义，vi::GetLatestFrameNumber / ListFrameHistory 必须走这里，见 nvn2_vi_frames_register）
@@ -4276,12 +4284,11 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
                 //   崩局 3/3 紧随其后（游戏按图号取的对象为空，读 +0x40），不崩的 17 局 0 次。真机这里一直阻塞到翻走；500 ms 只兜「真没有呈现方」的局，超时不交出在屏图。
                 uint64_t bound = 500000000ull; (void)present_period;
                 atomic_fetch_add_explicit(&g_acq_cnt[0], 1, memory_order_relaxed);
-                struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_nsec += (long)(bound % 1000000000ull); dl.tv_sec += (time_t)(bound / 1000000000ull);
-                if (dl.tv_nsec >= 1000000000L) { dl.tv_nsec -= 1000000000L; dl.tv_sec++; }
+                const uint64_t dl = mono_now_ns() + bound;   // 单调钟（mono_wait.h）：墙上时间校时不让 500 ms 兜底提前 / 拖长
                 uint64_t w0 = now_ns(); DM_BLOCK_BEGIN();
                 pthread_mutex_lock(&g_flip_mu);
                 while (__atomic_load_n(&o->shown, __ATOMIC_RELAXED) == sh && !dm_gfx_session_stopping())
-                    if (pthread_cond_timedwait(&g_flip_cv, &g_flip_mu, &dl) == ETIMEDOUT) break;
+                    if (mono_cond_wait_until(&g_flip_cv, &g_flip_mu, dl) == ETIMEDOUT) break;
                 int flip = __atomic_load_n(&o->shown, __ATOMIC_RELAXED) != sh;
                 pthread_mutex_unlock(&g_flip_mu);
                 DM_BLOCK_END();
@@ -4313,6 +4320,12 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
         else if (wait) sleep_until_ns(at);
         pace_follow_set(o, follow);
         pace_ns = now_ns() - p0;
+        // @wait_ms is the scheduled wait until this slot is available. With a
+        // display link, the actual wait for a tick can differ even when it is zero.
+        if (frame_rec()) {
+            atomic_fetch_add_explicit(&g_acq_pace_ns, pace_ns, memory_order_relaxed);
+            if (follow) atomic_store_explicit(&g_acq_link_follow, 1, memory_order_relaxed);
+        }
     } else {   // DM_DETCLOCK_PACE=1 (used by the screenshot gate): while the guest clock advances per frame, each frame's wall clock is no shorter than one step -- frame count and in-game time are deterministic, and the background loading thread has at least one step of wall clock available per frame;
                // When the machine is fully loaded frames only get slower and the background only gets more wall clock, so the picture captured at "the Nth frame after the message" is independent of load
         static int pace = -1; static uint64_t step, last;
@@ -5021,6 +5034,14 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         }
         trow(g_frame, "@rec_ms", rec * tb.numer / tb.denom / 1e6); trow(g_frame, "@submit_ms", sub * tb.numer / tb.denom / 1e6);
         tpush(4, rec * tb.numer / tb.denom / 1e6); tpush(5, sub * tb.numer / tb.denom / 1e6);
+    }
+    if (frame_rec()) {
+        uint64_t elapsed = atomic_exchange_explicit(&g_acq_pace_ns, 0, memory_order_relaxed);
+        int followed = atomic_exchange_explicit(&g_acq_link_follow, 0, memory_order_relaxed);
+        if (prev_in) {
+            trow(f, "@acquire_pace_ms", elapsed / 1e6);
+            trow(f, "@link_follow", followed);
+        }
     }
     if (prev_in) {
         double fr = (t0 - prev_in) / 1e6, wk = (t0 - prev_out) / 1e6, nv = atomic_exchange(&g_nvn_ns, 0) / 1e6;
@@ -6754,7 +6775,10 @@ NVN(nvnCommandBufferSetViewportSwizzles, void, NVNcommandBuffer *c, int first, i
     for (int i = 0; i < n; i++) for (int k = 0; k < 4; k++) r->sw[i][k] = (uint8_t)((s[4 * i + k] ^ 2 * k) & 7);
 }
 NVN(nvnCommandBufferSetAlphaRef, void, NVNcommandBuffer *c, float r) { *REC(c, OP_ALPHA_REF, p_alpha_ref) = (p_alpha_ref){r, 0}; }   // the replay keeps it for the alpha-tested fragment variants (nvn_mtl.m alpha_ref_bind)
-NVN(nvnCommandBufferSetLineWidth, void, NVNcommandBuffer *c, float w) { (void)c; if (w != 1.0f) ONCE_LOG("SetLineWidth %.2f: Metal has only 1-pixel lines", w); }
+NVN(nvnCommandBufferSetLineWidth, void, NVNcommandBuffer *c, float w) {
+    // #2433：状态随命令顺序生效，NVN1 每次占 12 个设备字节。沿用状态记录，旧操作码不变。
+    DEV_EXACT(OP_BIND_STATE, 12, bind_state(c, 6, &w, sizeof w));
+}
 NVN(nvnCommandBufferSetPointSize, void, NVNcommandBuffer *c, float s) { (void)c; (void)s; ONCE_LOG("SetPointSize: the point size comes from the shader"); }
 NVN(nvnCommandBufferSetPrimitiveRestart, void, NVNcommandBuffer *c, uint32_t en, int idx) { *REC(c, OP_PRIM_RESTART, p_prim_restart) = (p_prim_restart){(en & 0xff) != 0, (uint32_t)idx}; }
 NVN(nvnCommandBufferSetPatchSize, void, NVNcommandBuffer *c, int sz) {

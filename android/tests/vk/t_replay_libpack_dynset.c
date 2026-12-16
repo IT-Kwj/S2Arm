@@ -127,6 +127,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_pipe_cache")) return g_flag_pipe_cache;
     if (!strcmp(name, "nvk_desc_range_bind") && g_flag_desc_range_bind >= 0) return g_flag_desc_range_bind;
     if (!strcmp(name, "nvk_playout_dedup") && g_flag_playout_dedup >= 0) return g_flag_playout_dedup;
+    if (!strcmp(name, "nvk_gpl_stage_sets")) return 0;   // legacy 2-set LibPack dynset fixture isolates from GPL 4-set stage split
     if (!strcmp(name, "nvk_gpl") && g_flag_no_gpl) return 0;
     return backend_fixture_flag(name, dflt);
 }
@@ -258,6 +259,8 @@ void rp_tex_mark_gpu_written(const tex_t *t) { (void)t; }
 int rp_tex_debug_state(uint64_t s) { (void)s; return 0; }
 nvn_gpu_tex rp_tex_backend_by_serial(uint64_t s) { (void)s; return NULL; }
 const char *nvn_plat_dir(int which) { (void)which; return NULL; }
+const void *nvn_dirty_span(const void *a, size_t n) { (void)a; (void)n; return NULL; }
+long nvn_dirty_page_gens(const void *s, const void *a, size_t l, uint64_t *g, size_t n) { (void)s; (void)a; (void)l; (void)g; (void)n; return -1; }
 const p_set_rt *rp_pass_target(void) { return &target; }
 int rp_pass_slot_attached(int i) { return i == 0; }
 void rp_pass_slot_size(int i, uint32_t *w, uint32_t *h) { (void)i; *w = 32; *h = 4; }
@@ -285,6 +288,7 @@ int rp_pass_begin(nvn_gpu_cmd c) {
 }
 int rp_pass_is_open(void) { return pass_began; }
 void rp_pass_flush(nvn_gpu_cmd c) { if (pass_began) nvn_gpu_pass_end(c); pass_began = 0; }
+void rp_pass_flush_for(nvn_gpu_cmd c,const tex_t*const*texs,int ntex,const uint64_t*spans,int nspan,const rp_pass_read*reads,int nread){(void)texs;(void)ntex;(void)spans;(void)nspan;(void)reads;(void)nread;rp_pass_flush(c);}   // 替身：按资源落地不在这里测，一律整体落地（同旧行为）
 
 static const char profile_json[] = "{\"schema\":\"s2a-direct-profile-v1\",\"profileHash\":\"sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"capabilities\":{\"storageBufferOffsetAlignment\":16}}";
 int s2a_direct_provider_compile_context(struct s2a_direct_compile_context *c) {

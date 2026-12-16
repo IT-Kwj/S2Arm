@@ -468,7 +468,7 @@ nvn_gpu_rc nvn_gpu_pool_bind(nvn_gpu_cmd c, nvn_gpu_stage st, uint32_t ent, nvn_
         pool_cmd_unref(c, t);
         return pool_bind_error(c, err, NVN_GPU_E_LAYOUT, "pool table type, size or set conflicts with shader layout");
     }
-    const char *limit = pool_pipeline_limit(c->pipe, c->pipe->pass ? &c->pipe->key : NULL);
+    const char *limit = pool_pipeline_limit(c->pipe, c->pipe->is_gfx ? &c->pipe->key : NULL);
     if (limit) { pool_cmd_unref(c, t); return pool_bind_error(c, err, NVN_GPU_E_UNSUPPORTED, limit); }
     for (uint32_t i = 0; i < c->nbinds[st]; i++)
         if (c->binds[st][i].b.ent == ent) {

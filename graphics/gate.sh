@@ -453,6 +453,7 @@ py_items() {
   HOOK_REST=1 job list_arg timeout 120 "$PYV" graphics/tools/direct/tests/t_list_arg.py
   HOOK_REST=1 job direct_unity timeout 300 python3 graphics/tools/direct/tests/t_unity.py   # 原先日志也叫 unity.log，把 shbake t_unity 的证据盖掉了
   HOOK_REST=1 job fout_want timeout 300 python3 graphics/tools/direct/tests/t_fout_want.py
+  HOOK_REST=1 job dshb_sweep timeout 300 python3 graphics/tools/direct/tests/t_dshb_sweep.py   # 被结束的出库留下的 dshb_* 工作目录回收
   need_dmsh_giant && job dmsh_giant timeout 300 python3 graphics/tools/direct/tests/t_dmsh_giant.py
   if has "$RUNG" direct_link; then
     job alpha_ms timeout 300 python3 graphics/tools/direct/tests/t_alpha_ms.py
@@ -659,7 +660,10 @@ rcof seg_chunks; sgc=$?; sgcr=$(tail -1 "$LOG/seg_chunks.log")
 # 多线程渲染器等程序不自旋（Ryujinx 补丁 progq-wait-block，10-24 出图停 60 秒以上）：所等程序后台永不编完也返回、待编队列里的当场建且出队不重建、失败也返回；编 S2A.ProgQueueTest 约 20–60 秒
 rcof prog_queue; r=$?; reg $r "等程序不自旋：$(tail -1 "$LOG/prog_queue.log")（退出 ${r}）" "$LOG/prog_queue.log"
 # 目标设备能力串（TargetCaps.Parse → NxCaps.Build）：缺省保留 BC、实测无 BC 走非压缩、非法串必须抛异常（11-01 审计 P1-64：原先白名单写「没人调」，扫描洗成全绿）
-rcof targetcaps; r=$?; reg $r "目标设备能力串：$(tail -1 "$LOG/targetcaps.log")（退出 ${r}）" "$LOG/targetcaps.log"
+rcof targetcaps; r=$?
+# 12-15 门禁洞：退出 0 还要见到测试程序自己的收尾行（Main 前退出 0 原先判绿）
+[ $r = 0 ] && ! grep -q '^Target capability regression checks passed\.$' "$LOG/targetcaps.log" && { echo "【红】targetcaps 退出 0 但没有收尾行「Target capability regression checks passed.」" >> "$LOG/targetcaps.log"; r=1; }
+reg $r "目标设备能力串：$(tail -1 "$LOG/targetcaps.log")（退出 ${r}）" "$LOG/targetcaps.log"
 else sv=0; svr="特化核对：本批没改到 shbake / 其 Ryujinx 依赖，不跑"; sgc=0; sgcr="录段分块：同上不跑"; reg 0 "shbake .NET 组（特化核对 / 录段分块 / 等程序不自旋 / 转计算 / 片元输出 / 实化 / 翻译告警 / seen）：本批没改到 shbake 及其 Ryujinx / NxGalCaps / Widen 依赖，不跑"; fi
 if has "$RUNG" frame_pacing; then rcof frame_pacing; r=$?; reg $r "帧节奏策略与交换间隔：$(tail -1 "$LOG/frame_pacing.log")（退出 ${r}）" "$LOG/frame_pacing.log"
 else reg 0 "帧节奏策略：本批没改到 S2A.Gfx 及其 Ryujinx.HLE 依赖，不跑"; fi

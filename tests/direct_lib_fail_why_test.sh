@@ -6,7 +6,7 @@
 #   ② 没有异常字样 → 取最后一行非缩进、非「[直连库]」进度的输出
 #   ③ 超长原因截到 160 字
 #   ⑤ 出库失败留日志（keep_failed_logs）：要删的临时目录里的调用栈挪进 work、连同 build.log 拷进 <S2A_ROOTS>/.failed；别的文件不拷；没设 S2A_ROOTS 只挪不拷
-#   ⑥ 真起看门狗盯那个目录、命令睡着不动 → 停掉后照 ⑤ 留，.failed 里那份有进程段（证文件名两边对得上）
+#   ⑥ 真起看门狗盯那个目录、命令睡着不动 → 停掉后照 ⑤ 留，.failed 里停树那份有进程段（证文件名两边对得上）；先抓的 slow 份若有也一并拷进
 #   ④ 拼成的红行（原因在路径前）过脱敏后原因还在、路径被抹（负对照：旧写法原因不在行里）
 set -u; H=$(cd "$(dirname "$0")/.." && pwd)
 exec "${S2A_PYTHON:-${S2A_PY:-python3}}" - "$H" <<'PY'
@@ -50,7 +50,9 @@ with tempfile.TemporaryDirectory() as TT:
     if os.path.exists('/usr/bin/sample'):
         t, ms, w, roots = keep(True)
         r = subprocess.run([sys.executable, H + '/tools/nostall.py', '--watch', ms, '2', '--', 'sh', '-c', 'sleep 60; true'], capture_output=True, env=dict(os.environ, S2A_NOSTALL_POLL='1'))
-        g = run_keep(ms, w, roots); txt = ''.join(open(f'{roots}/.failed/{x}', encoding='utf-8').read() for x in g)
-        ck(f'⑥ 看门狗停掉（rc={r.returncode}）后 .failed 里有调用栈（{len(g)} 份，{txt.count("== 进程")} 个进程段）', r.returncode == 124 and len(g) == 1 and txt.count('== 进程') == 2)
+        g = run_keep(ms, w, roots); k = [x for x in g if '.slow' not in x]; txt = ''.join(open(f'{roots}/.failed/{x}', encoding='utf-8').read() for x in k)
+        # 停树那份（不带 slow）恰 1 份、2 个进程段；起步时 sleep 的一点 CPU 算「在忙」，产出窗口满时可能先抓一份 slow1（12-16 先抓栈），它同样要拷进 .failed
+        ck(f'⑥ 看门狗停掉（rc={r.returncode}）后 .failed 里有调用栈（{g}：停树那份 {len(k)} 份，{txt.count("== 进程")} 个进程段；先抓的 {len(g) - len(k)} 份）',
+           r.returncode == 124 and len(k) == 1 and txt.count('== 进程') == 2 and all(x.endswith('.slow1.log') for x in g if x not in k) and len(g) - len(k) <= 1)
 print('direct_lib fail_why 单测全过' if not bad else 'direct_lib fail_why 单测有不通'); sys.exit(1 if bad else 0)
 PY

@@ -56,9 +56,11 @@ var packMutexProbe = args.Length > 0 && args[0] == "--pack-mutex-probe";
 var androidCardsProbe = args.Length > 0 && args[0] == "--android-cards-probe";
 // --welcome-metal-probe <目录>：欢迎页缺 Metal 不堵门（只提示，放密钥 / 下一步照出，WelcomeMetalProbe.cs）
 var welcomeMetalProbe = args.Length > 0 && args[0] == "--welcome-metal-probe";
+// --metal-install-probe <目录>：出苹果包缺 Metal 开工前提示安装、装好接着出（12-15 #3235，MetalInstallProbe.cs）
+var metalInstallProbe = args.Length > 0 && args[0] == "--metal-install-probe";
 // --android-entry-probe <目录>：安卓入口（游戏库导出… / 欢迎页下一步进出包页、批量出包安卓一栏，AndroidEntryProbe.cs）
 var androidEntryProbe = args.Length > 0 && args[0] == "--android-entry-probe";
-if (androidEntryProbe || welcomeMetalProbe || reportProbe || buildRouteProbe || dismissProbe || installActionProbe || detailsProbe || consoleProbe || updateExportProbe || walkProbe || confirmProbe || coverProbe || endJobProbe || packMutexProbe || controlBuildProbe) args = args[1..];
+if (androidEntryProbe || welcomeMetalProbe || metalInstallProbe || reportProbe || buildRouteProbe || dismissProbe || installActionProbe || detailsProbe || consoleProbe || updateExportProbe || walkProbe || confirmProbe || coverProbe || endJobProbe || packMutexProbe || controlBuildProbe) args = args[1..];
 var outDir = args.Length > 0 ? args[0] : Path.Combine(
     Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
     ".s2arm/run/s2arm/cmdr/evidence/launcher/win");
@@ -90,6 +92,7 @@ if (packMutexProbe) { Environment.Exit(PackMutexProbe.Run(outDir)); }
 if (walkProbe) { Environment.Exit(WalkProbe.Run(outDir)); }
 if (androidCardsProbe) { Environment.Exit(AndroidCardsProbe.Run(outDir)); }
 if (welcomeMetalProbe) { Environment.Exit(WelcomeMetalProbe.Run(outDir)); }
+if (metalInstallProbe) { Environment.Exit(MetalInstallProbe.Run(outDir)); }
 if (androidEntryProbe) { Environment.Exit(AndroidEntryProbe.Run(outDir)); }
 
 // ── 统一夹具游戏（不用固定游戏名字符串以外的占位）────────────────────

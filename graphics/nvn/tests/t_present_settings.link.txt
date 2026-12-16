@@ -1,10 +1,11 @@
 # 上屏设置矩阵的链接清单：由 graphics/nvn/tests/t_present_settings_closure.py 按链接器实算生成，不要手改（改了也会被构建核对拦住）。
 # 构建（t_present_settings.sh）只编、只链 src 行；门禁按本清单的路径算 present_settings_test / present_settings_env_test 的输入。
-# 候选 109 个源文件，闭包 98 个。
+# 候选 113 个源文件，闭包 102 个。
 src graphics/track/glue.c
 src graphics/track/track.c
 src ios/cheats_parse.m
 src ios/ldn_lan.m
+src ios/web_page.m
 src macos/cheat_panel.m
 src macos/controller_view.m
 src macos/front_mac.m
@@ -52,6 +53,8 @@ src runtime/src/gclimit.c
 src runtime/src/gfxmode.c
 src runtime/src/glslc_tool.c
 src runtime/src/guest_main.c
+src runtime/src/guest_why.S
+src runtime/src/guest_why.c
 src runtime/src/hostmem_apple.c
 src runtime/src/hud.c
 src runtime/src/imgpack.c
@@ -96,6 +99,7 @@ src runtime/src/touch.c
 src runtime/src/traps.c
 src runtime/src/vawin.c
 src runtime/src/waived.c
+src runtime/src/web_page.c
 src runtime/src/widen.c
 src runtime/src/widen_remember.c
 src runtime/src/xstack.c
@@ -168,6 +172,7 @@ hdr runtime/include/s2a_text_input_rules.h
 hdr runtime/include/s2a_ui_lang.h
 hdr runtime/include/s2a_ui_text.h
 hdr runtime/include/s2a_unattended.h
+hdr runtime/include/s2a_web_page.h
 hdr runtime/include/s2a_widen_remember.h
 hdr runtime/include/s2a_window.h
 hdr runtime/ns2pro/include/NS2Transport.h
@@ -191,6 +196,7 @@ hdr runtime/src/snap_wq.h
 hdr runtime/src/snapalias.h
 hdr runtime/src/snapfile.h
 hdr runtime/src/snapfmt.h
+hdr runtime/src/snapregions.h
 hdr runtime/src/span_seed.inc
 hdr runtime/src/thread_wait_diag.inc
 hdr runtime/src/xs_frame.h
@@ -249,6 +255,7 @@ lib graphics/nvn/gfx/gl/gl_widen.inc
 lib graphics/nvn/gfx/nvn/hle_nvn.c
 lib graphics/nvn/gfx/nvn/include/nvn.h
 lib graphics/nvn/gfx/nvn/mem_cap.h
+lib graphics/nvn/gfx/nvn/mono_wait.h
 lib graphics/nvn/gfx/nvn/nvn2.c
 lib graphics/nvn/gfx/nvn/nvn2.h
 lib graphics/nvn/gfx/nvn/nvn2_cmd.h

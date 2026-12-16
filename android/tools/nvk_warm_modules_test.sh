@@ -110,11 +110,13 @@ print(f'PASS: 重算身份负对照 {len(cases)} 项全部变红')
 PY
 echo '【负对照结束】'
 pipe_flags=(-std=gnu11 -O1 -Wall -Wextra -Werror -pthread -D_GNU_SOURCE
+  -I "$android/tests/vkhost" -I "$repo/graphics/nvn/third_party/vulkan-headers/include"
   -I "$android/native" -I "$android/native/nvn" -I "$android/native/direct"
   -I "$repo/graphics/nvn/replay" -I "$repo/graphics/nvn/gfx/nvn" -I "$repo/graphics/nvn/gfx/nvn/include" -I "$repo/graphics/nvn/gfx/tex")
-# 对目录的 fsync 注入 I/O 失败，普通文件仍调用宿主 fsync。
+# 对目录的 fsync 注入 I/O 失败，普通文件仍调用宿主 fsync；同链 nvn_vk_format.c 以验证强符号 nvn_vattr_must_cpu_decode 生效。
+"$cc" "${pipe_flags[@]}" -c "$android/native/nvn/nvn_vk_format.c" -o "$tmp/fmt.o"
 "$cc" "${pipe_flags[@]}" -Dfsync=nvk_test_fsync -c "$android/native/nvn/nvn_vk_pipe_warm.c" -o "$tmp/pipe.o"
-"$cc" "${pipe_flags[@]}" -DNVK_TEST_DIR_FSYNC -o "$tmp/t_pipe" "$android/tests/nvn_vk_pipe_warm_test.c" "$tmp/pipe.o"
+"$cc" "${pipe_flags[@]}" -DNVK_TEST_DIR_FSYNC -o "$tmp/t_pipe" "$android/tests/nvn_vk_pipe_warm_test.c" "$tmp/pipe.o" "$tmp/fmt.o"
 "$tmp/t_pipe"
 # 负对照（管线清单满表淘汰规则：先挑本轮没碰过的旧条目）：各改被测实现一处，整套用例必须红在对应的断言上（编译失败不算红）
 python3 - "$repo" "$tmp" <<'PY'
@@ -123,7 +125,7 @@ repo, tmp = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 src, test = repo/'android/native/nvn/nvn_vk_pipe_warm.c', repo/'android/tests/nvn_vk_pipe_warm_test.c'
 text = src.read_text()
 inc = []
-for d in ('android/native', 'android/native/nvn', 'android/native/direct', 'graphics/nvn/replay', 'graphics/nvn/gfx/nvn', 'graphics/nvn/gfx/nvn/include', 'graphics/nvn/gfx/tex'):
+for d in ('android/tests/vkhost', 'graphics/nvn/third_party/vulkan-headers/include', 'android/native', 'android/native/nvn', 'android/native/direct', 'graphics/nvn/replay', 'graphics/nvn/gfx/nvn', 'graphics/nvn/gfx/nvn/include', 'graphics/nvn/gfx/tex'):
     inc += ['-I', str(repo/d)]
 INS = '    s->fresh = 1;   // 新记进来的算本轮碰过：旧条目挤光之前不会被下一条新配方挤掉\n'
 TCH = '    s->fresh = 1;   // 命中（含 memo / 桶链 / 标签快路径）也算本轮碰过\n'
@@ -156,7 +158,7 @@ for name, edits, expects in cases:
         t = t.replace(old, new)
     m = tmp / f'pipe_warm_{name}.c'; m.write_text(t)
     exe = tmp / f't_pipe_{name}'
-    subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-O1', '-Wall', '-Wextra', '-Werror', '-pthread', '-D_GNU_SOURCE', *inc, '-o', str(exe), str(test), str(m)], check=True)
+    subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-O1', '-Wall', '-Wextra', '-Werror', '-pthread', '-D_GNU_SOURCE', *inc, '-o', str(exe), str(test), str(m), str(tmp/'fmt.o')], check=True)
     d = tmp / f'pw_dir_{name}'; d.mkdir()
     r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=300, env=dict(os.environ, S2A_PW_DIR=str(d)))
     out = r.stdout + r.stderr

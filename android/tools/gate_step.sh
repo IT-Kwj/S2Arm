@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Gate-only child isolation: preserve the failing child's first red, not red
 # negative controls printed by earlier successful children.
+# 按字符截前 N 个（同 tools/gate.sh 的 cutc，12-15 补到这里）：原先 cut -c1-N / ${x:0:N} 在 GNU cut 与 C 区域设置下按字节截，
+#   汉字落在截断点就切成半个字，失败子项摘要带着坏字节进门禁回执与守望日志，按 UTF-8 读的 awk / sed 整个退出、红集合读成空
+s2a_gate_cutc() { perl -CS -ne "chomp; print substr(\$_, 0, $1), qq(\n)"; }
+
 s2a_gate_init() {
     S2A_GATE_SUMMARY_DIR=$(mktemp -d "${TMPDIR:-/tmp}/s2a-android-gate-summary.XXXXXXXX")
     S2A_GATE_SUMMARY_FILE="$S2A_GATE_SUMMARY_DIR/failure"
@@ -50,11 +54,11 @@ s2a_gate_key_of() {
 s2a_gate_step() {
     if [ -n "${S2A_GK_ON:-}" ]; then
         if ! s2a_gate_key_of "$@"; then
-            s2a_gate_note "【红】安卓门禁步没有登记子项键：${S2A_GK_CMD:0:160}（在 android/tools/gate_keys.tsv 加 rule 行）"
+            s2a_gate_note "【红】安卓门禁步没有登记子项键：$(printf '%s\n' "$S2A_GK_CMD" | s2a_gate_cutc 160)（在 android/tools/gate_keys.tsv 加 rule 行）"
             # 跑完全部再汇总：没登记记一红（整步判红），这一步照跑、不挡后面的步；S2A_GATE_STOP_FIRST=1 或没开摘要目录时照旧当场停
             [ -n "${S2A_GATE_SUMMARY_DIR:-}" ] && [ "${S2A_GATE_STOP_FIRST:-0}" != 1 ] || return 1
             [ -s "$S2A_GATE_SUMMARY_DIR/first_rc" ] || echo 1 > "$S2A_GATE_SUMMARY_DIR/first_rc"
-            printf '✗ 子项键没登记：%s\n' "${S2A_GK_CMD:0:160}" >> "$S2A_GATE_SUMMARY_DIR/failed"
+            printf '✗ 子项键没登记：%s\n' "$(printf '%s\n' "$S2A_GK_CMD" | s2a_gate_cutc 160)" >> "$S2A_GATE_SUMMARY_DIR/failed"
             echo red >> "$S2A_GATE_SUMMARY_DIR/steps"
             if s2a_gate_par_on; then S2A_GATE_NOKEY=1 s2a_gate_par_spawn "$@"; return 0; fi
             S2A_GATE_NOKEY=1 s2a_gate_run_one serial "$@"; return $?
@@ -71,7 +75,7 @@ s2a_gate_step() {
 # 一个子项：serial = 输出边跑边打（tee）；par = 写自己的日志、跑完持锁整段打出（并行时不交错），收尾记账也持锁
 s2a_gate_run_one() {
     local mode=$1; shift
-    local log rc first last cmd
+    local log rc first last cmd t0=$SECONDS took name
     local -a status
     log=$(mktemp "$S2A_GATE_SUMMARY_DIR/step.XXXXXXXX")
     rc=0
@@ -86,17 +90,22 @@ s2a_gate_run_one() {
             [ "$rc" -ne 0 ] || rc=${status[1]}
         }
     fi
+    # 子项计时：［app］键是安卓支的关键路径（中位十几分钟），内部没有分项计时就看不出哪项慢：
+    #   每个子项打一行「子项 <名> <秒> 秒」，并记进摘要目录，结尾 s2a_gate_finish 按用时排前 10 打一段。并行子步记的是它自己的墙钟
+    took=$((SECONDS - t0)); name="$*"; name=${name//"$PWD"\//}; name=$(printf '%s\n' "$name" | s2a_gate_cutc 160)
+    printf '子项 %s %s 秒\n' "$name" "$took"
+    printf '%s\t%s\n' "$took" "$name" >> "$S2A_GATE_SUMMARY_DIR/timings"
     if [ "$rc" -ne 0 ]; then
         # 失败子项自己的红行（反证段【负对照开始】…【负对照结束】不算）：结尾成段给 tools/gate.sh 的红步摘要（11-23：摘要原先 grep 整份日志，
         #   通过的子项按设计打的负对照红行——provider 缺导出场景、save_atomic 变异、caps_shape 策略反证——把真红 demand 计时挤成了第 5 条）
         cmd="$*"; cmd=${cmd//"$PWD"\//}   # 仓库根前缀去掉：沙箱路径每次不同，带着它守望签名就不稳
-        { printf '✗ 子项 %s（rc=%s）\n' "$cmd" "$rc" | cut -c1-200
+        { printf '✗ 子项 %s（rc=%s）\n' "$cmd" "$rc" | s2a_gate_cutc 200
           awk '/【负对照开始】/ { n = 1; next } /【负对照结束】/ { n = 0; next } !n' "$log" |
-            grep -a -E '^(不通|✗|FAIL: |FAIL|ERROR: |RED)|AssertionError|【红】|🔴|: error:' | head -8 | cut -c1-200 || true; } >> "$S2A_GATE_SUMMARY_DIR/failed"   # 没有红行（set -e / pipefail 下 grep 退 1）不能中断收尾
+            grep -a -E '^(不通|✗|FAIL: |FAIL|ERROR: |RED)|AssertionError|【红】|🔴|: error:' | head -8 | s2a_gate_cutc 200 || true; } >> "$S2A_GATE_SUMMARY_DIR/failed"   # 没有红行（set -e / pipefail 下 grep 退 1）不能中断收尾
     fi
     if [ "$rc" -ne 0 ]; then
         # 红步留完整证据（12-02：门禁只留一行摘要，apk-loader 红了 1462 秒看不出是超时还是挂起）：本子项末 200 行 + 退出码，汇总时成段打出
-        { printf '【子项输出末 200 行开始】%s（rc=%s）\n' "$(printf '%s' "$*" | cut -c1-160)" "$rc"
+        { printf '【子项输出末 200 行开始】%s（rc=%s）\n' "$(printf '%s\n' "$*" | s2a_gate_cutc 160)" "$rc"
           tail -200 "$log"; echo '【子项输出末 200 行结束】'; } >> "$S2A_GATE_SUMMARY_DIR/tails"
     fi
     if [ "$rc" -ne 0 ] && { [ ! -s "$S2A_GATE_SUMMARY_FILE" ] || [ -e "$S2A_GATE_SUMMARY_FILE.note" ]; }; then
@@ -186,6 +195,9 @@ s2a_gate_finish() {
     # 射程：跑了几步、红几步（没登记子项键也算一红）；红的步名在下面的失败子项摘要里
     local n_all=0 n_red=0
     if [ -s "$S2A_GATE_SUMMARY_DIR/steps" ]; then n_all=$(grep -c . "$S2A_GATE_SUMMARY_DIR/steps"); n_red=$(grep -c '^red$' "$S2A_GATE_SUMMARY_DIR/steps" || true); fi
+    if [ -s "$S2A_GATE_SUMMARY_DIR/timings" ]; then   # 用时前 10（标准输出：成功时标准错误保持为空）
+        echo '子项用时前 10（秒）：'; sort -t $'\t' -k1,1nr "$S2A_GATE_SUMMARY_DIR/timings" | head -10 | sed 's/^/  /'
+    fi
     printf '安卓单测汇总：跑了 %s 步，红 %s 步（退出码 %s）\n' "$n_all" "$n_red" "$rc"   # 标准输出：成功时标准错误保持为空（gate_failure_summary_test）
     if [ "$rc" -ne 0 ]; then
         if [ -s "$S2A_GATE_SUMMARY_DIR/failed" ]; then   # tools/gate.sh red_view 只取这一段做红步摘要

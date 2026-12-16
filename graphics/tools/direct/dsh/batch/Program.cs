@@ -56,6 +56,7 @@ static class DshBatch
             string why = Metal.ProbeOnly(!argv.Contains("--no-mac"), !argv.Contains("--no-ios"));
             Console.WriteLine(why ?? "metal probe ok"); return why == null ? 0 : 1;
         }
+        if (argv.Length == 2 && argv[0] == "--sweep-stale-work") { Console.WriteLine($"swept {Metal.SweepStaleWork(argv[1])}"); return 0; }   // 单测：清被结束的出库留下的 dshb_* 工作目录（t_dshb_sweep.py）
         if (argv.Length >= 1 && argv[0] == "build") return Build.Entry(argv[1..]);
         if (argv.Length >= 1 && argv[0] == "--c1cb") return C1Cb.Cli(argv[1..]);
         if (argv.Length >= 4 && argv[0] == "--admit-sim") return AdmitSim.Cli(argv[1..]);   // 翻译内存准入的单测入口（Admit.cs）

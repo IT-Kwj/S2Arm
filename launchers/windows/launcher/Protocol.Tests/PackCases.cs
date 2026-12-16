@@ -69,6 +69,24 @@ public static class PackCases
         Feed(slope, """{"type":"progress","milestone":"direct","doneUnits":500,"totalUnits":99084}""", 140);
         Feed(slope, """{"type":"progress","milestone":"ipa","doneUnits":600,"totalUnits":99084}""", 150);
         check(slope.Estimate(150).StepRemainingByRate is null, "slope: a new step starts its rate over");
+
+        // 界面计数与推送速度（同 Mac JobProgress.done/total/unit/rate）：字节计数给 Done / Total / Unit="B"，
+        // 量满 2 秒给 Rate；换计数器或换步清空速度；重复读数不改速率。
+        var speed = new MilestoneTrack();
+        Feed(speed, """{"type":"plan","milestones":[{"id":"push","label":"推到手机","purpose":""}]}""", 0);
+        Feed(speed, """{"type":"stage","milestone":"push","message":"推到手机"}""", 1);
+        Feed(speed, """{"type":"progress","milestone":"push","doneUnits":0,"totalUnits":1000,"unit":"B"}""", 10);
+        check(speed.Done == 0 && speed.Total == 1000 && speed.Unit == "B" && speed.Rate is null, "speed: first counter reading has no rate yet");
+        Feed(speed, """{"type":"progress","milestone":"push","doneUnits":200,"totalUnits":1000,"unit":"B"}""", 12);
+        check(speed.Done == 200 && speed.Rate is { } sp1 && Math.Abs(sp1 - 100) < 1e-9, "speed: 200 B over 2 s = 100 B/s");
+        Feed(speed, """{"type":"progress","milestone":"push","doneUnits":200,"totalUnits":1000,"unit":"B"}""", 20);
+        check(speed.Rate is { } sp2 && Math.Abs(sp2 - 20) < 1e-9 && speed.Done == 200, "speed: same done later is cumulative average (200 B / 10 s)");
+        Feed(speed, """{"type":"progress","milestone":"push","doneUnits":0,"totalUnits":500,"unit":"B"}""", 21);
+        check(speed.Rate is null && speed.Done == 0 && speed.Total == 500, "speed: a new counter starts its rate over");
+        Feed(speed, """{"type":"progress","milestone":"push","doneUnits":100,"totalUnits":500,"unit":"B"}""", 23);
+        check(speed.Rate is { } sp3 && Math.Abs(sp3 - 50) < 1e-9, "speed: new counter rate 50 B/s");
+        Feed(speed, """{"type":"stage","milestone":"push","message":"推到手机"}""", 24);
+        check(speed.Done is null && speed.Rate is null, "speed: a stage event clears the old counter");
         // ---- 上次前进（#1770）：作业事件 advancedAt（Unix 秒）原样记下，心跳只带旧值；没有这个字段的旧事件不显示 ----
         var moved = new MilestoneTrack();
         check(moved.SinceAdvance(100) is null, "advanced: no advancedAt yet, nothing shown");

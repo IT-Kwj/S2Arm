@@ -27,10 +27,33 @@ NVK_WARM_OFF=1 "$tmp/t"                      # ⑦ 开关关 + 无预热线程�
 NVK_WARM_SLOW_SAVE_US=3000000 "$tmp/t"        # ⑤ 慢落盘：Stop 必须有界
 NVK_WARM_OFF=1 NVK_WARM_SLOW_SAVE_US=3000000 "$tmp/t"   # ⑥ 没有预热线程 + 慢落盘
 NVK_TEST_PROGRESS=1 "$tmp/t"                 # ⑧ 进度读数
+NVK_TEST_BURST=on "$tmp/t"                   # ⑩ 成批新配方：开局 5 秒提前落一次，不等 10 秒定期（nvn_warm_burst.h）
+NVK_TEST_BURST=off "$tmp/t"                  # ⑩ 开关 nvk_warm_burst_save=0：10 秒前不提前落盘
+NVK_TEST_BURST=prog "$tmp/t"                 # ⑩ 新内容在程序清单（管线 0 条）：同样提前落一次
+NVK_TEST_BURST=hot "$tmp/t"                  # ⑩ 只是反复使用（热度变、载荷不变）：不提前落盘
+# ⑩ 负对照：判据恒不到（只靠周期落盘）→ on 必须红在「one early save」
+"$cc_bin" "${CFLAGS[@]}" -DNVN_WARM_NEG_NO_BURST -o "$tmp/t_noburst" "$android/tests/nvn_warm_test.c" "$android/native/nvn/nvn_warm.c"
+if NVK_TEST_BURST=on "$tmp/t_noburst" > "$tmp/noburst.log" 2>&1; then echo "负对照失效：去掉成批落盘后 ⑩ 仍绿" >&2; exit 1; fi
+grep -q "one early save" "$tmp/noburst.log" || { cat "$tmp/noburst.log" >&2; echo "负对照红在别处" >&2; exit 1; }
+echo "负对照·预期：PASS: 去掉成批落盘 → ⑩ 红在 one early save"
+# ⑩ 负对照：只数管线新配方（不数程序清单载荷变更）→ prog 必须红在「one early save」
+sed 's/const uint64_t news = ps.changed + qs.recorded;/const uint64_t news = qs.recorded;/' "$android/native/nvn/nvn_warm.c" > "$tmp/nvn_warm_pipeonly.c"
+cmp -s "$android/native/nvn/nvn_warm.c" "$tmp/nvn_warm_pipeonly.c" && { echo "负对照没改到源码（锚点变了）" >&2; exit 1; }
+"$cc_bin" "${CFLAGS[@]}" -o "$tmp/t_pipeonly" "$android/tests/nvn_warm_test.c" "$tmp/nvn_warm_pipeonly.c"
+if NVK_TEST_BURST=prog "$tmp/t_pipeonly" > "$tmp/pipeonly.log" 2>&1; then echo "负对照失效：只数管线时 prog 仍绿" >&2; exit 1; fi
+grep -q "one early save" "$tmp/pipeonly.log" || { cat "$tmp/pipeonly.log" >&2; echo "负对照红在别处" >&2; exit 1; }
+echo "负对照·预期：PASS: 只数管线新配方 → ⑩ prog 红在 one early save"
+# 纯判据（手算期望：安静 2 秒 / 间隔 5 秒 / 至少 16 条）与它的负对照
+"$cc_bin" -std=gnu11 -Wall -Wextra -Werror -I "$android/native/nvn" -o "$tmp/burst" "$android/tests/nvn_warm_burst_test.c"
+"$tmp/burst"
+"$cc_bin" -std=gnu11 -Wall -Wextra -Werror -DNVN_WARM_NEG_NO_BURST -I "$android/native/nvn" -o "$tmp/burst_neg" "$android/tests/nvn_warm_burst_test.c"
+if "$tmp/burst_neg" > "$tmp/burst_neg.log"; then echo "负对照失效：判据恒不到时纯判据单测仍绿" >&2; exit 1; fi
+echo "负对照·预期：PASS: 纯判据 $(tail -1 "$tmp/burst_neg.log")"
 NVK_TEST_LIBPACK_GFX=pass "$tmp/t"
 NVK_TEST_LIBPACK_GFX=stop "$tmp/t"
 NVK_TEST_ALIAS_FIRST=bg "$tmp/t"              # Step 2D10-A：变体程序先于管线（0 丢单、0 5 秒空等）
 NVK_TEST_ALIAS_FIRST=legacy "$tmp/t"          # Step 2D10-A：nvk_warm_alias_first=0 回退验证失败与溢出如实上报
+NVK_TEST_GPL_WARM=1 "$tmp/t"                  # GPL 并行预热：非阻塞启动 + seal 时序 + stop 回收
 "$cc_bin" "${CFLAGS[@]}" -g -fsanitize=address -o "$tmp/asan" "$android/tests/nvn_warm_test.c" "$android/native/nvn/nvn_warm.c"
 ASAN_OPTIONS=halt_on_error=1 NVK_TEST_ALIAS_FIRST=bg "$tmp/asan"
 "$cc_bin" "${CFLAGS[@]}" -g -fsanitize=thread -o "$tmp/tsan" "$android/tests/nvn_warm_test.c" "$android/native/nvn/nvn_warm.c"
@@ -38,6 +61,7 @@ ASAN_OPTIONS=halt_on_error=1 NVK_TEST_ALIAS_FIRST=bg "$tmp/asan"
 tsan_run=(); [ "$(uname -s)" = Linux ] && tsan_run=(setarch "$(uname -m)" -R)
 TSAN_OPTIONS="halt_on_error=1 exitcode=66" NVK_TEST_PROGRESS_RACE=1 ${tsan_run[@]+"${tsan_run[@]}"} "$tmp/tsan"   # ⑨ 读进度与预热并发：有告警就以 66 退出
 TSAN_OPTIONS="halt_on_error=1 exitcode=66" NVK_TEST_ALIAS_FIRST=bg ${tsan_run[@]+"${tsan_run[@]}"} "$tmp/tsan"
+TSAN_OPTIONS="halt_on_error=1 exitcode=66" NVK_TEST_GPL_WARM=1 ${tsan_run[@]+"${tsan_run[@]}"} "$tmp/tsan"
 
 # ---- 负对照：done 漏数失败的程序行（⑧ 第二批含固定失败的 3 号，done 停在 5 等不到 6，必须变红）----
 python3 - "$android/native/nvn/nvn_warm.c" "$tmp/nvn_warm_done_neg.c" <<'PY'

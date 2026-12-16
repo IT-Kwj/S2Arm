@@ -24,7 +24,7 @@ namespace S2A.DshVkLib
                 last = now;
                 var bytes = Encoding.UTF8.GetBytes($"{now}\t{stage}\t{Math.Min(d, total)}\t{total}\n");
                 for (int i = 0; i < 3; i++)
-                    try { using var f = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete); f.Write(bytes, 0, bytes.Length); return; }
+                    try { ProgressAppend.Line(path, bytes); return; }   // 跨进程原子追加（dsh/batch/ProgressAppend.cs）
                     catch (IOException) { if (i < 2) System.Threading.Thread.Sleep(20); }
                     catch (UnauthorizedAccessException) { return; }
             }

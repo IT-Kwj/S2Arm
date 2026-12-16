@@ -27,10 +27,10 @@ static void dtx_cmd_free(struct nvn_gpu_cmd_s *c, int raw_retire) {
         struct dtx_pipe_temp *p = c->dtx_pipes; c->dtx_pipes = p->next;
         if (raw_retire) {
             dq_raw_destroy_pipeline(g.d, p->pipe, NULL);
-            dq_raw_destroy_render_pass(g.d, p->pass, NULL);
+            if (p->pass) dq_raw_destroy_render_pass(g.d, p->pass, NULL);
         } else {
             vkDestroyPipeline(g.d, p->pipe, NULL);
-            vkDestroyRenderPass(g.d, p->pass, NULL);
+            if (p->pass) vkDestroyRenderPass(g.d, p->pass, NULL);
         }
         free(p);
     }
@@ -38,7 +38,7 @@ static void dtx_cmd_free(struct nvn_gpu_cmd_s *c, int raw_retire) {
 
 static void dtx_close(void) {   // 会话关闭：设备还在
     pthread_mutex_lock(&g_dtx_mu);
-    for (uint32_t i = 0; i < g_dtx.n; i++) { vkDestroyPipeline(g.d, g_dtx.p[i].pipe, NULL); vkDestroyRenderPass(g.d, g_dtx.p[i].pass, NULL); }
+    for (uint32_t i = 0; i < g_dtx.n; i++) { vkDestroyPipeline(g.d, g_dtx.p[i].pipe, NULL); if (g_dtx.p[i].pass) vkDestroyRenderPass(g.d, g_dtx.p[i].pass, NULL); }
     if (g_dtx.vs) vkDestroyShaderModule(g.d, g_dtx.vs, NULL);
     if (g_dtx.fs) vkDestroyShaderModule(g.d, g_dtx.fs, NULL);
     if (g_dtx.msaa_vs) vkDestroyShaderModule(g.d, g_dtx.msaa_vs, NULL);
@@ -93,8 +93,15 @@ static VkPipeline dtx_pipe_get(struct nvn_gpu_cmd_s *c, const struct dtx_key *k,
     if (!dtx_common(k->msaa_resolve)) { *why = "着色器 / 布局建不出"; return VK_NULL_HANDLE; }
     nvn_gpu_pipe_desc pd; memset(&pd, 0, sizeof pd);
     memcpy(pd.cfmt, k->cfmt, sizeof pd.cfmt); pd.dfmt = k->dsfmt; pd.samples = k->samples;
-    VkRenderPass pass = make_pipeline_pass(&pd);
-    if (!pass) { *why = "兼容渲染通道建不出"; return VK_NULL_HANDLE; }
+    VkRenderPass pass = VK_NULL_HANDLE;
+    VkPipelineRenderingCreateInfo dyn_ri;
+    VkFormat dyn_cfmt[8];
+    if (g.dynrender) {
+        if (!make_pipeline_rendering(&pd, &dyn_ri, dyn_cfmt)) { *why = "动态渲染格式信息建不出"; return VK_NULL_HANDLE; }
+    } else {
+        pass = make_pipeline_pass(&pd);
+        if (!pass) { *why = "兼容渲染通道建不出"; return VK_NULL_HANDLE; }
+    }
     VkPipelineShaderStageCreateInfo st[2]; memset(st, 0, sizeof st);
     st[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO; st[0].stage = VK_SHADER_STAGE_VERTEX_BIT; st[0].module = k->msaa_resolve ? g_dtx.msaa_vs : g_dtx.vs; st[0].pName = "main";
     st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO; st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = k->msaa_resolve ? g_dtx.msaa_fs : g_dtx.fs; st[1].pName = "main";
@@ -118,7 +125,9 @@ static VkPipeline dtx_pipe_get(struct nvn_gpu_cmd_s *c, const struct dtx_key *k,
         VkBlendOp er = vk_blend_op(b->eq_rgb), ea = vk_blend_op(b->eq_a);
         if (sf == VK_BLEND_FACTOR_MAX_ENUM || df == VK_BLEND_FACTOR_MAX_ENUM || sa == VK_BLEND_FACTOR_MAX_ENUM ||
             da == VK_BLEND_FACTOR_MAX_ENUM || er == VK_BLEND_OP_MAX_ENUM || ea == VK_BLEND_OP_MAX_ENUM) {
-            vkDestroyRenderPass(g.d, pass, NULL); *why = "混合因子 / 运算未实现"; return VK_NULL_HANDLE;
+            if (pass) { vkDestroyRenderPass(g.d, pass, NULL); }
+            *why = "混合因子 / 运算未实现";
+            return VK_NULL_HANDLE;
         }
         cb[0].blendEnable = VK_TRUE;
         cb[0].srcColorBlendFactor = sf; cb[0].dstColorBlendFactor = df; cb[0].colorBlendOp = er;
@@ -134,14 +143,24 @@ static VkPipeline dtx_pipe_get(struct nvn_gpu_cmd_s *c, const struct dtx_key *k,
     gp.pVertexInputState = &vi; gp.pInputAssemblyState = &ia; gp.pViewportState = &vp; gp.pRasterizationState = &rs;
     gp.pMultisampleState = &ms; gp.pDepthStencilState = &ds; gp.pColorBlendState = &cbs; gp.pDynamicState = &dyns;
     gp.layout = k->msaa_resolve ? g_dtx.msaa_layout : g_dtx.layout; gp.renderPass = pass;
+    if (g.dynrender) gp.pNext = &dyn_ri;
     VkPipeline pipe = VK_NULL_HANDLE;
-    if (vkCreateGraphicsPipelines(g.d, g_plc, 1, &gp, NULL, &pipe) != VK_SUCCESS) { vkDestroyRenderPass(g.d, pass, NULL); *why = "vkCreateGraphicsPipelines 失败"; return VK_NULL_HANDLE; }
+    if (vkCreateGraphicsPipelines(g.d, g_plc, 1, &gp, NULL, &pipe) != VK_SUCCESS) {
+        if (pass) vkDestroyRenderPass(g.d, pass, NULL);
+        *why = "vkCreateGraphicsPipelines 失败";
+        return VK_NULL_HANDLE;
+    }
     plc_created();
     if (g_dtx.n < DTX_MAX) {
         g_dtx.p[g_dtx.n].k = *k; g_dtx.p[g_dtx.n].pipe = pipe; g_dtx.p[g_dtx.n].pass = pass; g_dtx.n++;
     } else {
         struct dtx_pipe_temp *p = malloc(sizeof *p);
-        if (!p) { vkDestroyPipeline(g.d, pipe, NULL); vkDestroyRenderPass(g.d, pass, NULL); *why = "临时管线记录分配失败"; return VK_NULL_HANDLE; }
+        if (!p) {
+            vkDestroyPipeline(g.d, pipe, NULL);
+            if (pass) vkDestroyRenderPass(g.d, pass, NULL);
+            *why = "临时管线记录分配失败";
+            return VK_NULL_HANDLE;
+        }
         *p = (struct dtx_pipe_temp){*k, pipe, pass, c->dtx_pipes}; c->dtx_pipes = p;
     }
     return pipe;

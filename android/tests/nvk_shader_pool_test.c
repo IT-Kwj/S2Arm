@@ -92,8 +92,12 @@ static int fixture_epoch_off, fixture_epoch_check;
 static int fixture_canon_off, fixture_canon_hitch, fixture_note_off, fixture_c1_repair;
 static int fixture_alias_flag = -1;   // 结果合并开关（debug.s2a.nvk_alias）：-1 = 取生产缺省，0 = 关
 static int fake_gs_result_tag;        // 非 0：结果里多带一个无关字段，同一份输入的结果字节（摘要）就不同
+static const char *fake_vc_section;   // 非 NULL：结果 content 里多带这一节 vertexCompute（顶点存储拆分）的正文
+static nvn_gpu_layout_ent vc_layout[16]; static uint32_t vc_layout_n;   // 计算阶段（CS）装载时收到的布局（顶点存储拆分的计算版）
 static int fixture_depth_zero, fixture_origin_lower_left, shader_load_count, shader_release_count;
 static int fixture_gate_probe;   // nvk_gate_probe：只读探测开关（缺省 0）
+static int fixture_spv_override;   // nvk_spv_override：调试换阶段 SPIR-V（缺省 0）
+static int fixture_fact_lib = -1;   // nvk_fact_lib：事实复用登记库程序（-1 = 取生产缺省，开）
 static int fixture_used_slots = -1;   // -1 读生产缺省，0 走旧口径，1 只查用到的槽
 static int fake_cs_success, cs_loads;
 static const char *fake_cs_deps;   // 非空：计算结果带这份依赖清单（真编译器的形状）
@@ -121,7 +125,11 @@ void nvk_shader_test_fact_cache_size(uint32_t out[2]);
 static int fixture_ssbo_window = -1;
 void nvn_plat_safepoint(void) {}
 // 宿主夹具没有跨局缓存目录：程序预热清单不落盘（nvk_prog_warm 只读平台目录，不读环境变量）。
-const char *nvn_plat_dir(int which) { return which == NVN_PLAT_DIR_CACHE ? getenv("S2A_PW_TEST_DIR") : NULL; }
+// S2A_PW_TEST_PLAT_CACHE：只换平台缓存目录（着色器替换 spv-override/ 从这里读），会话缓存目录照旧
+const char *nvn_plat_dir(int which) {
+    const char *o = getenv("S2A_PW_TEST_PLAT_CACHE");
+    return which == NVN_PLAT_DIR_CACHE ? (o ? o : getenv("S2A_PW_TEST_DIR")) : NULL;
+}
 static int fixture_warm_nowindow, fixture_warm_capture, fixture_no_libpack;
 int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_prog_warm_fast") && fixture_note_off) return 0;
@@ -145,6 +153,8 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_link_refused_file") && record_link_refused) return 1;
     if (!strcmp(name, "nvk_link_map_diag")) return link_map_flag;
     if (!strcmp(name, "nvk_gate_probe")) return fixture_gate_probe;
+    if (!strcmp(name, "nvk_spv_override")) return fixture_spv_override;
+    if (fixture_fact_lib >= 0 && !strcmp(name, "nvk_fact_lib")) return fixture_fact_lib;
     if (fixture_used_slots >= 0 && !strcmp(name, "nvk_lp_used_slots")) return fixture_used_slots;
     if (fixture_fact_wide >= 0 && !strcmp(name, "nvk_fact_wide")) return fixture_fact_wide;
     return dflt;
@@ -365,7 +375,8 @@ static int32_t fake_compile(uint64_t session, uint64_t gen, s2a_direct_bytes req
         // 请求带 linkMapDiag 时照编译器口径在信封外层附 linkMap（VS 写逻辑 0/3/7、FS 读 3/7 → 压缩后宿主 0/1/2 与 1/2）
         const char *link_map = strstr(captured, "\"linkMapDiag\":true") ? ",\"linkMap\":{\"vs\":[[0,0],[3,1],[7,2]],\"fs\":[[3,1],[7,2]]}" : "";
         const char *fs = fake_gs_result_mode == 4 ? "" : ",{\"stage\":\"fs\",\"spirv\":\"AwIjBwABAwAAAAAAAQAAAAAAAAA=\"}";
-        int n = snprintf(result, sizeof result, "{\"schema\":\"s2a-direct-program-v1\",\"content\":{\"stages\":[{\"stage\":\"vs\",\"spirv\":\"AwIjBwABAwAAAAAAAQAAAAAAAAA=\"}%s%s],\"bindings\":[]%s}%s}", fs, extra, deps, link_map);
+        int n = snprintf(result, sizeof result, "{\"schema\":\"s2a-direct-program-v1\",\"content\":{\"stages\":[{\"stage\":\"vs\",\"spirv\":\"AwIjBwABAwAAAAAAAQAAAAAAAAA=\"}%s%s],\"bindings\":[]%s%s%s}%s}", fs, extra, deps,
+                         fake_vc_section ? ",\"vertexCompute\":" : "", fake_vc_section ? fake_vc_section : "", link_map);
         CHECK(n > 0 && (size_t)n < sizeof result, "GS result fixture fits");
         if (fake_gs_v2) {   // v2 内容契约（分离采样器 / 整池绑定的程序真编译器按 v2 写）：schema 与 contract 原地改成 v2（同长度）
             for (char *q = result; (q = strstr(q, "s2a-direct-program-v1")) != NULL; q++) q[20] = '2';
@@ -425,6 +436,7 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *o, n
         }
 #endif
         shader_load_count++; gs_loads[s->stage]++; gs_blob_bytes[s->stage] = s->bytes;
+        if (s->stage == NVN_GPU_SH_CS && s->layout) { vc_layout_n = s->layout->nent < 16 ? s->layout->nent : 16; memcpy(vc_layout, s->layout->ent, vc_layout_n * sizeof *vc_layout); }
         *o = (nvn_gpu_shader)(uintptr_t)(fixture_libpack_prepare ? shader_load_count : (int)s->stage + 1);
         return (nvn_gpu_rc){NVN_GPU_OK};
     }
@@ -1884,6 +1896,69 @@ static void graphics_c1_full_test(void) {
     if (p) CHECK(nvk_prog_warm_contains(p->identity), "c1 full: long-c1 program itself is in the warm manifest");
 }
 
+// 顶点存储拆分（编译结果 vertexCompute）：现编结果带计算版时，build 另建一份计算程序挂在 rp_prog.vac 上——客体绑定照图形阶段的写法进布局，
+//   末尾三项保留位（NVN_RB_VAC：vb_info / vertex_output / 索引缓冲纹理）；随程序一起释放。期望值是下面结果文档里写的号：
+//   support (0,0) → SUPPORT；存储缓冲 (1,3) nvnSlot 2 可写 → SBUFP 2 读写；常量缓冲 slot 0 (0,2) → DRV0；保留位 (0,1) UBO、(1,0) SSBO 读写、(2,0) TBUF；全部只在计算阶段可见。
+//   负对照：同一份结果的 vertexCompute 撞了保留位 → 解析拒收、整份程序失败（不拿去写版照画）
+#define VC_SPV "AwIjBwADAQAAAAAAQAAAAAAAAAAPAAUABQAAAAEAAABtYWluAAAAABAABgABAAAAEQAAACAAAAABAAAAAQAAAEcABAAKAAAAIgAAAAAAAABHAAQACgAAACEAAAAAAAAAOwAEAAIAAAAKAAAAAgAAAEcABAALAAAAIgAAAAAAAABHAAQACwAAACEAAAABAAAAOwAEAAIAAAALAAAAAgAAAEcABAAMAAAAIgAAAAEAAABHAAQADAAAACEAAAAAAAAAOwAEAAIAAAAMAAAADAAAAEcABAANAAAAIgAAAAIAAABHAAQADQAAACEAAAAAAAAAOwAEAAIAAAANAAAAAAAAAEcABAAOAAAAIgAAAAEAAABHAAQADgAAACEAAAADAAAAOwAEAAIAAAAOAAAADAAAAEcABAAPAAAAIgAAAAAAAABHAAQADwAAACEAAAACAAAAOwAEAAIAAAAPAAAAAgAAAA=="
+static void vertex_compute_build_test(void) {
+    static const char good[] = "{\"spirv\":\"" VC_SPV "\",\"vertexInfoBinding\":1,\"vertexOutputBinding\":0,\"indexBufferTextureBinding\":0,\"outputBytesPerVertex\":16,\"bindings\":["
+        "{\"stage\":\"program\",\"kind\":\"support\",\"set\":0,\"binding\":0,\"count\":1},"
+        "{\"stage\":\"vs\",\"kind\":\"storage\",\"set\":1,\"binding\":3,\"count\":1,\"rw\":true,\"cbSlot\":0,\"cbOffset\":304,\"nvnSlot\":2},"
+        "{\"stage\":\"vs\",\"kind\":\"uniform\",\"set\":0,\"binding\":2,\"count\":1,\"slot\":0}]}";
+    static const char clash[] = "{\"spirv\":\"" VC_SPV "\",\"vertexInfoBinding\":1,\"vertexOutputBinding\":3,\"indexBufferTextureBinding\":0,\"outputBytesPerVertex\":16,\"bindings\":["
+        "{\"stage\":\"program\",\"kind\":\"support\",\"set\":0,\"binding\":0,\"count\":1},"
+        "{\"stage\":\"vs\",\"kind\":\"storage\",\"set\":1,\"binding\":3,\"count\":1,\"rw\":true,\"cbSlot\":0,\"cbOffset\":304,\"nvnSlot\":2},"
+        "{\"stage\":\"vs\",\"kind\":\"uniform\",\"set\":0,\"binding\":2,\"count\":1,\"slot\":0}]}";
+    const int saved_gs = fake_gs_success, saved_mode = fake_gs_result_mode, saved_deps = fake_gs_fact_deps, saved_tag = fake_gs_result_tag;   // 后面的用例接着用这几个开关：原样还回去
+    for (int round = 0; round < 2; round++) {
+        rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset();
+        uint8_t ks[2][8]; for (unsigned st = 0; st < 2; st++) gs_source_ex(st, 20 + (unsigned)round, 0, ks[st]);
+        fake_gs_success = 1; fake_gs_result_mode = 1; fake_gs_fact_deps = 0; fake_gs_result_tag = 0; separate_fixture = 0; fake_reg_changes = 0;
+        fixture_depth_zero = fixture_origin_lower_left = 0;
+        shader_load_count = shader_release_count = 0; memset(gs_loads, 0, sizeof gs_loads); vc_layout_n = 0;
+        fake_vc_section = round ? clash : good;
+        struct rp_shader_req q = {0}; q.prim = 4; const struct rp_prog *p = NULL;
+        {   // 两段程序（vs + fs）：结果也只有这两段，顶点存储拆分只对没有几何段的程序出
+            memset(&gs_program, 0, sizeof gs_program); gs_program.magic = MAGIC('P','R','O','G'); gs_program.serial = 2100 + (uint64_t)round; gs_program.nstage = 2;
+            memset(gs_stages, 0xff, sizeof gs_stages); memset(gs_keys, 0, sizeof gs_keys);
+            for (unsigned st = 0; st < 2; st++) { gs_stages[st] = (uint8_t)st; memcpy(gs_keys[st], ks[st], 8); }
+            gs_keys_ok = 3;
+            p_bind_program_id bind = {&gs_program, gs_program.serial, 0x1f, 0};
+            CHECK(rp_state_op(OP_BIND_PROGRAM, &bind, sizeof bind + 8), "vertex compute fixture binds a vs+fs program");
+        }
+        bind_pools(100);
+        const int rc = rp_shader_resolve(&q, &p);
+        if (round) {
+            CHECK(rc != 0 && !p && gs_loads[NVN_GPU_SH_CS] == 0 && nvn_unimpl_count("shader", "program_parse_failed") == 1,
+                  "vertex compute: reserved-slot clash refuses the whole program (rc=%d)", rc);
+        } else {
+            CHECK(!rc && p && p->vac, "vertex compute: program resolves with a compute version attached (rc=%d)", rc);
+            if (p && p->vac) {
+                const struct rp_vac *v = p->vac; const nvn_gpu_layout_ent *e = v->prog.ent[0];
+                CHECK(v->prog.is_compute && v->prog.sh[0] && v->local[0] == 32 && v->local[1] == 1 && v->local[2] == 1 && v->out_bytes == 16 && v->prog.nent[0] == 6,
+                      "vertex compute: compute program shape (nent=%u)", v->prog.nent[0]);
+                CHECK(gs_loads[NVN_GPU_SH_CS] == 1 && gs_loads[NVN_GPU_SH_VS] == 1 && gs_loads[NVN_GPU_SH_FS] == 1 && vc_layout_n == 6,
+                      "vertex compute: one CS load beside the VS / FS loads, with the full layout");
+                CHECK(e[0].src_kind == NVN_RB_SUPPORT && e[0].set == 0 && e[0].binding == 0 &&
+                      e[1].src_kind == NVN_RB_SBUFP && e[1].set == 1 && e[1].binding == 3 && e[1].src_reg == 2 && e[1].access == NVN_GPU_ACC_RW &&
+                      e[2].src_kind == NVN_RB_DRV0 && e[2].set == 0 && e[2].binding == 2,
+                      "vertex compute: guest bindings in graphics-stage form (support / NVN slot 2 RW / DRV0)");
+                CHECK(e[3].src_kind == NVN_RB_VAC && e[3].src_reg == 0 && e[3].set == 0 && e[3].binding == 1 && e[3].cls == NVN_GPU_RES_UBO &&
+                      e[4].src_kind == NVN_RB_VAC && e[4].src_reg == 1 && e[4].set == 1 && e[4].binding == 0 && e[4].cls == NVN_GPU_RES_SSBO && e[4].access == NVN_GPU_ACC_RW &&
+                      e[5].src_kind == NVN_RB_VAC && e[5].src_reg == 2 && e[5].set == 2 && e[5].binding == 0 && e[5].cls == NVN_GPU_RES_TBUF,
+                      "vertex compute: three reserved slots at the end (vb_info / vertex_output / index buffer)");
+                int cs_only = 1; for (int i = 0; i < 6; i++) cs_only &= e[i].stages == 1u << NVN_GPU_SH_CS;
+                CHECK(cs_only && !memcmp(vc_layout, e, sizeof vc_layout[0] * 6), "vertex compute: every item visible to CS only, backend got the same layout");
+                CHECK(p->nent[0] == 0, "vertex compute: the draw-side vs keeps its own (empty) layout");
+            }
+        }
+        rp_shader_reset();
+        CHECK(shader_release_count == shader_load_count, "vertex compute[%d]: every backend shader released once, the compute version included (%d/%d)", round, shader_release_count, shader_load_count);
+    }
+    fake_vc_section = NULL; fake_gs_success = saved_gs; fake_gs_result_mode = saved_mode; fake_gs_fact_deps = saved_deps; fake_gs_result_tag = saved_tag;
+}
+
 static void graphics_alias_test(int flag_on) {
     const char *tag = flag_on ? "on" : "off";
     char dir[] = "/tmp/s2a-alias-fg-XXXXXX";
@@ -2364,13 +2439,71 @@ static int compute_warm_off_test(void) {
     return failures ? 1 : 0;
 }
 
+// 内部分辨率的取纹素倍率表（s2a_spirv_fetch_scales）：手拼 Ryujinx 旧口径形态（同 tests/visual/widen_unit 的 SpirvFetchScale 用例）——
+//   TexelFetchScale(坐标, 缩放下标, 分量号) / TextureSizeUnscale(尺寸分量, 缩放下标)，参数是局部变量指针、常量先存进局部变量；
+//   支持缓冲 %9（binding 0、Uniform），贴图 %42（binding 130）。mode：0 正常、1 取图坐标不经过缩放、2 尺寸 y 分量没反缩放、3 缩放后加运行时偏移
+static size_t fetch_scale_spv(uint32_t *v, int mode) {
+    size_t n = 0;
+#define J(...) do {                                        \
+        uint32_t words[] = { __VA_ARGS__ };                 \
+        const size_t count = sizeof words / sizeof words[0]; \
+        words[0] |= (uint32_t)count << 16;                   \
+        memcpy(v + n, words, sizeof words);                  \
+        n += count;                                         \
+    } while (0)
+    v[n++] = 0x07230203u; v[n++] = 0x00010000u; v[n++] = 0; v[n++] = 200; v[n++] = 0;
+    J(71, 9, 33, 0); J(71, 42, 33, 130); J(22, 1, 32); J(21, 2, 32, 1);
+    J(43, 2, 3, 0); J(43, 2, 4, 1); J(43, 2, 5, 5); J(43, 2, 6, 2);
+    J(25, 40, 1, 1, 0, 0, 0, 1, 0); J(27, 41, 40); J(59, 30, 9, 2); J(59, 31, 42, 0);
+    J(54, 2, 50, 0, 60); J(55, 61, 51); J(55, 61, 52); J(55, 61, 53); J(61, 2, 55, 52); J(65, 62, 56, 9, 5, 55); J(56);
+    J(54, 2, 70, 0, 60); J(55, 61, 71); J(55, 61, 72); J(61, 2, 75, 72); J(65, 62, 76, 9, 5, 75); J(56);
+    J(54, 2, 99, 0, 60);
+    uint32_t co = 114;
+    if (mode != 1) {
+        J(62, 81, 100); J(62, 82, 6); J(62, 83, 3); J(57, 2, 110, 50, 81, 82, 83);
+        J(62, 84, 101); J(62, 85, 6); J(62, 86, 4); J(57, 2, 111, 50, 84, 85, 86);
+        J(62, 87, 110); J(62, 88, 111); J(61, 2, 112, 87); J(61, 2, 113, 88);
+        if (mode == 3) { J(128, 2, 130, 112, 102); J(128, 2, 131, 113, 102); J(80, 90, 114, 130, 131); }
+        else J(80, 90, 114, 112, 113);
+    } else { co = 110; J(80, 90, 110, 100, 101); }
+    J(61, 41, 115, 42); J(100, 40, 116, 115); J(95, 91, 117, 116, co);
+    J(103, 90, 118, 116, 3); J(81, 2, 119, 118, 0); J(81, 2, 120, 118, 1);
+    J(62, 89, 119); J(62, 92, 6); J(57, 2, 121, 70, 89, 92);
+    if (mode != 2) { J(62, 93, 120); J(57, 2, 122, 70, 93, 92); }
+    J(56);
+#undef J
+    return n * 4;
+}
+static void fetch_scale_test(void) {
+    static uint32_t v[512]; s2a_fetch_scale tab[8]; int n = -1;
+    size_t b = fetch_scale_spv(v, 0);
+    CHECK(s2a_spirv_fetch_scales(v, b, 0, 0, tab, 8, &n) && n == 1 && tab[0].index == 3 && tab[0].set == 0 && tab[0].binding == 130, "fetch and size helpers map render_scale[3] to binding 130");
+    b = fetch_scale_spv(v, 3);
+    CHECK(s2a_spirv_fetch_scales(v, b, 0, 0, tab, 8, &n) && n == 1 && tab[0].index == 3, "runtime offset after scaling stays exact");
+    b = fetch_scale_spv(v, 1);
+    CHECK(!s2a_spirv_fetch_scales(v, b, 0, 0, tab, 8, &n) && n == 0, "unscaled 2D texel fetch is not exact");
+    b = fetch_scale_spv(v, 2);
+    CHECK(!s2a_spirv_fetch_scales(v, b, 0, 0, tab, 8, &n) && n == 0, "size component without unscale is not exact");
+    b = fetch_scale_spv(v, 0);
+    CHECK(!s2a_spirv_fetch_scales(v, b, 0, 1, tab, 8, &n), "helpers are recognized only on the program's support binding");
+    CHECK(!s2a_spirv_fetch_scales(v, b - 1, 0, 0, tab, 8, &n), "malformed word stream is not exact");
+}
+
 static void query_sampler_test(void) {
+    fetch_scale_test();
     CHECK(s2a_spirv_sampler_unused(sampler_query_spv, sizeof sampler_query_spv, 2, 0), "query descriptor does not use sampler");
     CHECK(!s2a_spirv_sampler_unused(sampler_sample_spv, sizeof sampler_sample_spv, 2, 0), "actual sampling still needs sampler");
     CHECK(s2a_spirv_sampler_unused(sampler_mixed_spv, sizeof sampler_mixed_spv, 2, 0) &&
           !s2a_spirv_sampler_unused(sampler_mixed_spv, sizeof sampler_mixed_spv, 2, 1), "sampler use proof is per binding");
     CHECK(!s2a_spirv_sampler_unused(sampler_query_spv, sizeof sampler_query_spv, 0, 0) &&
           !s2a_spirv_sampler_unused(sampler_query_spv, sizeof sampler_query_spv - 1, 2, 0), "unknown descriptor and malformed word stream do not prove sampler unused");
+    // 内部分辨率（graphics/nvn/replay/rp_rscale.h）：「只按归一化坐标采样」的证明——尺寸查询不算、textureLod 算、按绑定分开、找不到 / 字流坏了不算
+    CHECK(!s2a_spirv_sample_only(sampler_query_spv, sizeof sampler_query_spv, 2, 0), "size query is not normalized-only sampling");
+    CHECK(s2a_spirv_sample_only(sampler_sample_spv, sizeof sampler_sample_spv, 2, 0), "textureLod is normalized-only sampling");
+    CHECK(!s2a_spirv_sample_only(sampler_mixed_spv, sizeof sampler_mixed_spv, 2, 0) &&
+          s2a_spirv_sample_only(sampler_mixed_spv, sizeof sampler_mixed_spv, 2, 1), "normalized-only proof is per binding");
+    CHECK(!s2a_spirv_sample_only(sampler_sample_spv, sizeof sampler_sample_spv, 0, 0) &&
+          !s2a_spirv_sample_only(sampler_sample_spv, sizeof sampler_sample_spv - 1, 2, 0), "unknown descriptor and malformed word stream do not prove normalized-only sampling");
     for (int query = 0; query < 2; ++query) {
         rp_state_reset(); rp_shader_reset(); source(); bind_pools(100); separate_fixture = 1;
         fake_cs_success = query ? 2 : 3;
@@ -3019,7 +3152,35 @@ done:
     if (scalar) CHECK(prep_diag_lines == 1, "default diagnostic off emits no second summary");
 }
 
+static int spv_override_case;   // --spv-override：gs_libpack_test 只跑着色器替换那段
+// 事实复用登记出包预编库程序（nvk_shader_fact_cache.h fact_cache_mask_lib）：库件没有反射贴图绑定时，两个身份只差组合表里一个槽的贴图事实，
+//   第二个直接走事实复用拿第一个的程序（不取库、不克隆、不新建程序条目），「事实复用 命中」+1；基键里的量（池长）不同照旧各取各的。
+//   开关在进程内只读一次：开（生产缺省）/ 关（nvk_fact_lib=0）各一个进程
+static int lib_fact_case;
+static void lib_fact_test(void) {
+    const int on = fixture_fact_lib != 0;
+    rp_shader_reset(); separate_fixture = 1; fake_gs_result_mode = 1; compiler_calls = 0;
+    struct rp_shader_req q = {0}; q.prim = 4;
+    const struct rp_prog *p1 = NULL, *p2 = NULL, *p3 = NULL, *p4 = NULL;
+    bind_pools(100); rp_S.tex[1][1] = 79; sampled_fixture_format = NVN_FORMAT_RGBA8UI;   // 79 恒为 RGBA8；78 才吃 sampled_fixture_format
+    const unsigned long long h0 = fact_hits_now();
+    CHECK(!rp_shader_resolve(&q, &p1) && p1 && p1->lib_sourced && compiler_calls == 0, "lib fact: first identity comes from the library");
+    rp_S.tex[1][1] = 78;   // 片元组合表第 1 槽换成整数格式的贴图：事实变、身份变，库件没读这个槽
+    CHECK(!rp_shader_resolve(&q, &p2) && p2 && p2->lib_sourced && compiler_calls == 0, "lib fact: second identity resolves without compiling");
+    if (!p1 || !p2) return;
+    CHECK(memcmp(p1->identity, p2->identity, 32) != 0 || on, "lib fact: the unread slot fact really changed the identity");
+    CHECK((p2 == p1) == on, "lib fact: an identity that differs only in an unread slot reuses the registered library program (same=%d on=%d)", p2 == p1, on);
+    CHECK(fact_hits_now() == h0 + (on ? 1u : 0u), "lib fact: reuse is counted once (hits %llu -> %llu)", h0, fact_hits_now());
+    CHECK(!rp_shader_resolve(&q, &p3) && p3 == p2, "lib fact: the reused identity resolves to the same program again");
+    bind_pools(102); sampled_fixture_format = NVN_FORMAT_RGBA8;   // 池长在基键里：不复用
+    CHECK(!rp_shader_resolve(&q, &p4) && p4 && p4->lib_sourced && p4 != p1, "lib fact: a base-key difference (pool length) is not reused");
+    CHECK(fact_hits_now() == h0 + (on ? 1u : 0u), "lib fact: base-key difference adds no reuse hit");
+    rp_S.tex[1][1] = 0; sampled_fixture_format = 0; separate_fixture = 0; fake_gs_result_mode = 0;
+}
 static int gs_libpack_test(int diagnose_refusals, int numeric) {
+    // 准备复用档量的是「只差未用槽的身份」走库件克隆；事实复用登记库程序会先把这种身份领走（同一程序指针），
+    //   本档开局关掉登记（在第一次取库之前关，fact_lib_on 首次读就定型）
+    if (prepare_shape || fixture_libpack_prepare) fixture_fact_lib = 0;
     fake_depth_clip = 1;   // 深度 near=-w 也能用预编库（libpack_state_ok），夹具不带深度零
     rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset();
     uint8_t k[3][8], alternate_vs[8];
@@ -3207,6 +3368,34 @@ static int gs_libpack_test(int diagnose_refusals, int numeric) {
         link_refused_test(root,k,hx);
         goto cleanup_gs;
     }
+    if (lib_fact_case) { lib_fact_test(); goto cleanup_gs; }
+    if (spv_override_case) {   // 调试开关 nvk_spv_override：spv-override/<片元键>_1.spv 替换片元阶段，其余阶段照用库件
+        // 开关在进程内只读一次（spv_override 缓存），开 / 关两档各起一个进程：fixture_spv_override 由 main 按参数在一切装载之前定
+        char od[600], sub[640], f[720];
+        snprintf(od, sizeof od, "%s/plat_cache", root); mkdir(od, 0700);
+        snprintf(sub, sizeof sub, "%s/spv-override", od); mkdir(sub, 0700);
+        snprintf(f, sizeof f, "%s/%s_1.spv", sub, hx[1]);
+        static const uint32_t repl[9] = {0x07230203u, 0x00010300u, 0, 1, 0, 0x00010000u, 0x00010000u, 0x00010000u, 0x00010000u};
+        static const uint32_t not_spv[6] = {0x12345678u, 0, 0, 0, 0, 0};
+        setenv("S2A_PW_TEST_PLAT_CACHE", od, 1);
+        const struct { const char *what; int flag; const uint32_t *file; size_t bytes; size_t fs; } arm[4] = {
+            {"flag on, override present", 1, repl, sizeof repl, sizeof repl},
+            {"flag off, override present", 0, repl, sizeof repl, sizeof spv0},
+            {"flag on, no override file", 1, NULL, 0, sizeof spv0},
+            {"flag on, file is not SPIR-V", 1, not_spv, sizeof not_spv, sizeof spv0}};
+        for (int a = 0; a < 4; a++) {
+            if (arm[a].flag != fixture_spv_override) continue;
+            unlink(f);
+            if (arm[a].file) { FILE *w = fopen(f, "wb"); CHECK(w && fwrite(arm[a].file, 1, arm[a].bytes, w) == arm[a].bytes, "spv override: write fixture"); if (w) fclose(w); }
+            rp_shader_reset(); nvn_unimpl_reset(); compiler_calls = 0; memset(gs_loads, 0, sizeof gs_loads); memset(gs_blob_bytes, 0, sizeof gs_blob_bytes);
+            struct rp_shader_req q = {0}; q.prim = 4; const struct rp_prog *p = NULL;
+            CHECK(rp_shader_resolve(&q, &p) == 0 && p, "spv override %s: program resolves", arm[a].what);
+            CHECK(gs_blob_bytes[NVN_GPU_SH_FS] == arm[a].fs, "spv override %s: fragment stage %zu bytes (got %zu)", arm[a].what, arm[a].fs, gs_blob_bytes[NVN_GPU_SH_FS]);
+            CHECK(gs_blob_bytes[NVN_GPU_SH_VS] == sizeof spv0, "spv override %s: vertex stage is the library's", arm[a].what);
+        }
+        unlink(f); rmdir(sub); rmdir(od); unsetenv("S2A_PW_TEST_PLAT_CACHE");
+        goto cleanup_gs;
+    }
     const uint32_t prims[4] = {4, 0, 1, 4};   // 三角列表 / 点 / 线 / 三角列表但 profile 没开几何
     const char *what[4] = {"triangles", "points", "lines", "triangles, geometryShader off"};
     for (int c = 0; c < 4; c++) {
@@ -3266,6 +3455,13 @@ static int gs_libpack_test(int diagnose_refusals, int numeric) {
             } else {
                 CHECK(shader_load_count == before,
                       "default reuses prepared stages on unused slot change (%d -> %d)", before, shader_load_count);
+
+                // 「库件准备复用」排在「程序累计」行末尾：整行按生产缓冲取，读得到它和它的数
+                extern void nvk_shader_test_tally_line(char *out, size_t n);
+                char tl[2048]; nvk_shader_test_tally_line(tl, sizeof tl);
+                const char *ph = strstr(tl, "库件准备复用 ");
+                CHECK(ph && strtoull(ph + strlen("库件准备复用 "), NULL, 10) >= 1,
+                      "tally line keeps its last field, prepared reuse (%zu bytes): %s", strlen(tl), tl);
             }
             sampled_fixture_format = 0;
             separate_fixture = 0;
@@ -3906,6 +4102,9 @@ int main(int argc, char **argv) {
     if (argc == 5 && !strcmp(argv[1], "--warm-fout")) {
         output_fixture_path = argv[2];
         warm_fout_mode = argv[3]; warm_fout_case = argv[4];
+        // representative 验「同一组句柄、不同身份 → 预热清单只记一个代表」。事实复用登记库程序（nvk_fact_lib，缺省开）会把
+        //   只差写掩码的第二笔直接并到第一份程序对象上（身份都不新出），代表机制就测不到了：这一例关掉登记，单独钉代表
+        if (!strcmp(warm_fout_case, "representative")) fixture_fact_lib = 0;
         return gs_libpack_test(0, 0);
     }
 #endif
@@ -3931,6 +4130,14 @@ int main(int argc, char **argv) {
         return gs_libpack_test(0, 0);
     }
     if (argc == 2 && !strcmp(argv[1], "--gs-libpack")) return gs_libpack_test(0, 0);
+    if (argc == 2 && (!strcmp(argv[1], "--lib-fact") || !strcmp(argv[1], "--lib-fact-off"))) {
+        lib_fact_case = 1; if (!strcmp(argv[1], "--lib-fact-off")) fixture_fact_lib = 0;
+        return gs_libpack_test(0, 0);
+    }
+    if (argc == 2 && (!strcmp(argv[1], "--spv-override") || !strcmp(argv[1], "--spv-override-off"))) {
+        spv_override_case = 1; fixture_spv_override = !strcmp(argv[1], "--spv-override");
+        return gs_libpack_test(0, 0);
+    }
     if (argc == 2 && !strcmp(argv[1], "--link-refused-file")) return gs_libpack_test(1, 0);
     if (argc == 2 && !strcmp(argv[1], "--cs-libpack")) return cs_libpack_test();
     if (argc == 2 && !strcmp(argv[1], "--compute-warm")) return compute_warm_test();
@@ -4021,6 +4228,7 @@ int main(int argc, char **argv) {
     graphics_high_slot_test();
     graphics_active_ubo_test();
     graphics_c1_full_test();
+    vertex_compute_build_test();
     graphics_alias_test(1);
     graphics_alias_fact_test(1);
     graphics_alias_fact_bg_test(1);

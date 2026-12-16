@@ -71,6 +71,7 @@ if [ "$failed" -ne 0 ]; then
     exit 1
 fi
 
+if [ -z "${S2A_SIM_TIER:-}" ]; then   # 负对照只在基线跑，模拟档不重跑（理由见 sim_tiers.sh「负对照只在基线跑」）
 echo "【负对照开始】teximg-pre：短路 tip_claim()（预期 dq1 拦截，不回流主输出）"
 mut="$out/mut"
 mkdir -p "$mut"
@@ -100,23 +101,24 @@ cp "$repo/android/native/nvn/backend_vulkan.c" "$mut2/backend_vulkan.c"
 python3 - "$repo/android/native/nvn/backend_vulkan_teximg_pre.inc" "$mut2/backend_vulkan_teximg_pre.inc" <<'PY'
 import sys
 src = open(sys.argv[1], 'r', encoding='utf-8').read()
-old = """        uint8_t built_p1[TIP_MAX_ROWS] = {0};
-        int stop = 0, full = 0;
-        for (uint32_t i = 0; i < n_disk; i++) {
-            if (tip_prewarm_one(&disk[i], &stop, &full)) built_p1[i] = 1;
-            if (stop || full) break;
+old = """    if (g_tip_phase == TIP_PH_P1) {
+        if (g_tip_cur >= g_tip_plan_n) {
+            g_tip_phase = TIP_PH_P2;
+            g_tip_cur = 0;
+            g_tip_cur_c = 1;
+            return 1;
         }
-        if (!stop && !full) {
-            for (uint32_t i = 0; i < n_disk; i++) {
-                if (!built_p1[i]) continue;
-                const uint32_t want = disk[i].manifest_cnt > TIP_MAX_PER_KEY ? TIP_MAX_PER_KEY : disk[i].manifest_cnt;
-                for (uint32_t c = 1; c < want; c++) {"""
-new = """        int stop = 0, full = 0;
-        {
-            for (uint32_t i = 0; i < n_disk; i++) {
-                const uint32_t want = disk[i].manifest_cnt > TIP_MAX_PER_KEY ? TIP_MAX_PER_KEY : disk[i].manifest_cnt;
-                for (uint32_t c = 0; c < want; c++) {"""
-assert old in src, '2-pass mutation anchor missing'
+        idx = g_tip_cur++;
+    } else {
+        while (g_tip_cur < g_tip_plan_n && (!g_tip_built_p1[g_tip_cur] || g_tip_cur_c >= g_tip_plan[g_tip_cur].want)) {"""
+new = """    if (g_tip_phase == TIP_PH_P1) {
+        g_tip_phase = TIP_PH_P2;
+        g_tip_cur = 0;
+        g_tip_cur_c = 0;
+        return 1;
+    } else {
+        while (g_tip_cur < g_tip_plan_n && g_tip_cur_c >= g_tip_plan[g_tip_cur].want) {"""
+assert src.count(old) == 1, '2-pass mutation anchor missing'
 open(sys.argv[2], 'w', encoding='utf-8').write(src.replace(old, new, 1))
 PY
 build_bin "$mut2" "$mut2/backend_vulkan.c" "$mut2/test"
@@ -129,7 +131,7 @@ if [ "$mut2_rc" -eq 0 ]; then
     exit 1
 fi
 echo "【负对照结束】teximg-pre 1-pass 变异被预期拦截（rc=${mut2_rc}）"
-echo "【负对照开始】teximg-pre：恢复 V1 原始分数，预期 s7 分配命中断言拦截"
+echo "【负对照开始】teximg-pre：去掉单次建图耗时上限，预期 s7 分配命中断言拦截"
 mut3="$out/mut3"
 mkdir -p "$mut3"
 cp "$repo/android/native/nvn/backend_vulkan.c" "$mut3/backend_vulkan.c"
@@ -137,8 +139,7 @@ python3 - "$repo/android/native/nvn/backend_vulkan_teximg_pre.inc" "$mut3/backen
 from pathlib import Path
 import sys
 s = Path(sys.argv[1]).read_text()
-old = """        if (ver == 1) tot_ns = tot_ns > TIP_MAX_V1_SCORE_NS ? 0 : tot_ns / peak;
-        r->alloc_ns = tot_ns <= TIP_MAX_SAMPLE_NS ? tot_ns : 0;"""
+old = """        r->alloc_ns = tot_ns <= TIP_MAX_SAMPLE_NS ? tot_ns : 0;"""
 assert s.count(old) == 1
 Path(sys.argv[2]).write_text(s.replace(old, '        r->alloc_ns = tot_ns;'))
 PY_MUT
@@ -147,12 +148,12 @@ set +e
 timeout 60 "$mut3/test" dq1 > "$mut3/run.log" 2>&1
 mut3_rc=$?
 set -e
-if [ "$mut3_rc" -ne 1 ] || ! grep -Fq 'FAIL s7 stale V1 uptime must not displace the measured key expected 0' "$mut3/run.log"; then
-    echo "【红】teximg-pre V1 污染负对照未命中 s7 认领断言（rc=${mut3_rc}）" >&2
+if [ "$mut3_rc" -ne 1 ] || ! grep -Fq 'FAIL s7 over-cap build time must not displace the measured key expected 0' "$mut3/run.log"; then
+    echo "【红】teximg-pre 耗时上限负对照未命中 s7 认领断言（rc=${mut3_rc}）" >&2
     cat "$mut3/run.log" >&2
     exit 1
 fi
-echo "【负对照结束】teximg-pre V1 污染分数挤掉实测键"
+echo "【负对照结束】teximg-pre 超上限耗时挤掉实测键"
 
 echo "【负对照开始】teximg-pre：撤销滚动续建唤醒（预期 s9 拦截）"
 mut4="$out/mut4"
@@ -164,7 +165,7 @@ import sys
 s = Path(sys.argv[1]).read_text()
 old = """                if (g_tip_refill_on && g_tip_plan_n) {
                     g_tip_refill_need = 1;
-                    pthread_cond_signal(&g_tip_cv);
+                    kick = 1;
                 }"""
 assert s.count(old) == 1, 'rolling refill wake anchor missing'
 Path(sys.argv[2]).write_text(s.replace(old, '                (void)g_tip_refill_on;'))
@@ -209,4 +210,6 @@ if [ "$mut5_rc" -ne 1 ] || ! grep -Fq 'FAIL s11 ROI priority must prebuild compa
     exit 1
 fi
 echo "【负对照结束】teximg-pre 回退旧优先级被 s11 精确拦截"
-echo "【绿】teximg-pre：两遍预建、滚动预算续建、单位显存 ROI、V1→V2、精确键与预算诊断、MemAvailable 守卫、OOM 回退与回收、双 DQ VVL/SyncVal 0 错、五个负对照"
+else echo "负对照：模拟档 ${S2A_SIM_TIER} 不重跑（基线已跑）"
+fi   # 负对照段（段内有 here-doc，不缩进）
+echo "【绿】teximg-pre：两遍预建、滚动预算续建、单位显存 ROI、建图耗时上限、精确键与预算诊断、MemAvailable 守卫、OOM 回退与回收、双 DQ VVL/SyncVal 0 错、五个负对照"

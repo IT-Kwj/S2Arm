@@ -26,6 +26,7 @@
 import atexit, ctypes, os, re, signal, stat, subprocess, sys, tempfile, time
 
 COMPILER = re.compile(r'^(xcrun|metal[-\w.]*|metallib|air[-\w.]*|clang(\+\+)?(-\d+)?|spirv-[-\w.]+|glslc|glslangValidator|dxc)$')
+EARLY_MAX = 3   # 先抓栈（不停）：产出连续 <无进展秒> 不动就抓一次，每段停顿一次、一次运行至多这么多份（见 main）
 OUT_X = 6   # 产出上限 = <无进展秒> × OUT_X（出包链缺省 600 → 3600 秒）：正常最慢的一步（满载换页、缺页读）也在几百秒内写出东西
 PEEK, DEPTH = 64, 3   # 被盯目录只看自身与前 PEEK 项里的子目录（至多 DEPTH 层），不列全目录（10-31 符文工房5：一层平铺 26.9 万个文件，全量列一次 36 秒以上、卡在 IO 等待）
 
@@ -223,6 +224,15 @@ def linux_stacks(t, dest):
         return dest
     except OSError: return None
 
+def keep_dir():
+    d = os.environ.get('S2A_NOSTALL_STACKS_DIR')
+    if not d: return None
+    try:
+        os.makedirs(d, exist_ok=True)
+        old = sorted((f for f in os.listdir(d) if f.startswith('nostall_stacks.') and f.endswith('.log')), key=lambda f: os.path.getmtime(os.path.join(d, f)))
+        for f in old[:max(0, len(old) - 19)]: os.unlink(os.path.join(d, f))
+    except OSError: return None
+    return d
 def main():
     a, watch = sys.argv[1:], []
     while len(a) >= 2 and a[0] == '--watch': watch.append(a[1]); a = a[2:]
@@ -252,6 +262,7 @@ def main():
     signal.signal(signal.SIGTERM, fwd); signal.signal(signal.SIGINT, fwd)
     last_cpu, last_fp, last_io, since = -1.0, footprint(watch), {}, time.time()
     since_out = since
+    early_due, early_n = True, 0   # 先抓栈：本段停顿还没抓过 / 已抓份数
     while True:
         try: rc = p.wait(timeout=poll); return rc if rc >= 0 else 128 - rc
         except subprocess.TimeoutExpired: pass
@@ -264,6 +275,17 @@ def main():
         now = time.time()
         if out: since_out = now
         if moved: since = now
+        if out: early_due = True
+        elif early_due and early_n < EARLY_MAX and now - since_out >= limit and now - since < limit:
+            # 先抓栈不停（12-16 D-N2YW：Mac 出包收尾一小时没产出，看门狗 3600 秒才停；玩家中途取消 / 退出时走不到停树那一步，一份栈都没有，定不了因）：
+            #   产出连续 <无进展秒>（出包链 600 = 10 分钟）没前进就先抓一次各进程调用栈，进程照跑；产出再前进算新一段，下一段停顿再抓，一次运行至多 EARLY_MAX 份。
+            #   文件名 nostall_stacks.<号>.slow<n>.log 同停树那份的样式：出库失败 / 取消收尾（direct_lib keep_failed_logs）照样挪进 .failed/、诊断包收
+            early_due, early_n = False, early_n + 1
+            d = next((w for w in watch if os.path.isdir(w)), None) or keep_dir()
+            got = d and stacks(t, os.path.join(d, f'nostall_stacks.{p.pid}.slow{early_n}.log'))
+            print(f'【黄】无进展看门狗：{" ".join(cmd)[:160]} 产出 {now - since_out:.0f} 秒没前进（进程在忙，先不停）：'
+                  + (f'已抓各进程调用栈 {got}' if got else '调用栈没抓成（没有可写的被盯目录或平台不支持）'), file=sys.stderr, flush=True)
+            continue
         if now - since >= limit:
             print(f'【红】无进展看门狗：{" ".join(cmd)[:160]} {limit:.0f} 秒没有任何进展——进程树 CPU 时间没涨（停在 {c:.1f} 秒）、磁盘读写字节没涨、'
                   f'被盯的输出 / 日志没有新写入（{len(watch)} 处）、树里没有编译子进程，判挂死、停掉', file=sys.stderr, flush=True)
@@ -271,7 +293,8 @@ def main():
             print(f'【红】无进展看门狗：{" ".join(cmd)[:160]} {limit * OUT_X:.0f} 秒产出没有前进——被盯的输出 / 日志 / 出包进度（{len(watch)} 处）一次新写入都没有，'
                   f'进程却还在忙（CPU {c:.1f} 秒、编译子进程 {", ".join(comp) or "无"}），判卡死、停掉', file=sys.stderr, flush=True)
         else: continue
-        d = next((w for w in watch if os.path.isdir(w)), None)
+        # 没有被盯目录（门禁步级 tools/gate.sh 只盯日志文件）就写进 S2A_NOSTALL_STACKS_DIR（12-15：原先没目录就不抓，步级挂死连栈都没有）；该目录只留最近 20 份
+        d = next((w for w in watch if os.path.isdir(w)), None) or keep_dir()
         print('  停的时候还在的进程：' + '、'.join(f'{n or "?"}（{x}，CPU {s:.1f} 秒）' for x, (s, n) in sorted(t.items())), file=sys.stderr, flush=True)   # Windows 没有调用栈可抓，至少知道卡在哪个工具
         got = d and stacks(t, os.path.join(d, f'nostall_stacks.{p.pid}.log'))
         if got: print(f'  停之前各进程的调用栈（{len(t)} 个进程）：{got}', file=sys.stderr, flush=True)

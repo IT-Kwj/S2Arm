@@ -6,6 +6,9 @@
 #include "nvn2_cmd.h"   // p_multi_draw
 
 const char *rp_op_name(uint32_t op);   // 录制命令名（"OP_DRAW" …）；范围外返回 "OP_?"
+// 一行给出游戏看到的地址、宿主后备地址以及两侧都合法的长度。只在锁内枚举，不外借池对象。
+struct rp_pool_range { uint64_t guest, cpu, bytes; };
+int rp_pool_ranges(struct rp_pool_range *out, int cap, uint64_t *epoch);
 int rp_pool_count(void);                // 已登记的内存池个数
 uint64_t rp_pool_fast_hits(void);       // 调用线程的快路命中累计（只读；测试与调优观测点）
 void rp_pool_memo_stats(uint64_t *hits, uint64_t *lookups);   // 池查找的线程内备忘（rp_entry.c）：调用线程自己的累计命中数、查找数
@@ -35,6 +38,9 @@ uint64_t rp_buf_epoch(void);       // 同一段地址解析出的结果可能变
 uint64_t rp_buf_alias_seq(void);   // 虚拟池别名发布序号，奇数表示发布中（rp_buf.c）
 int rp_buf_reuse_ok(void);
 int rp_buf_has_aliases(void);      // 当前是否存在活跃的虚拟池连续物理别名（rp_buf.c）
+// [addr, addr+len) 在虚拟池别名表里的落点：0 = 不碰任何别名段（地址就是它自己）；1 = 整段在一个别名段里，*phys = 背后物理页的地址；
+//   -1 = 跨段 / 只有一部分在别名段里（判不出）。取 g_bmu：调用方不持它（同 buf_address）
+int rp_buf_alias_span(uint64_t addr, uint64_t len, uint64_t *phys);
 int rp_buf_resolve_multi(int n, const uint64_t *addr, const uint64_t *len, nvn_gpu_buf *buf, uint64_t *off, unsigned char *ok);   // 一次抢锁解析多段
 // 回放窗口 = 一次提交的回放（nvn_be_sub_begin → nvn_be_sub_commit，开窗口的线程是回放线程）。窗口开着时别的线程销毁池（MapVirtual 改 run、MemoryPoolFinalize），
 // 镜像缓冲不当场放（回放线程手里可能已有 rp_buf_resolve 取到、后端还没 cmd_ref 的句柄），推迟到窗口收尾；窗口外或同线程销毁照旧当场放。
@@ -138,6 +144,10 @@ struct rp_tex_clear_access {
 // 兑现相交的待清项，并返回传输是否必须在主段排在清除之后。
 int rp_pass_tex_clear_xfer(nvn_gpu_cmd c, const struct rp_tex_clear_access *access);
 void rp_pass_flush_copy(nvn_gpu_cmd c);
+// 通道外操作前按资源落地挂起清除（rp_pass.c，开关 nvk_park_byres）：收通道，只落地这次操作可能读写的挂起目标所在的组。
+//   texs / ntex：操作读写的贴图；spans / nspan：缓冲一侧读写的游戏内存，[lo, hi) 成对放；reads / nread：后端贴图 / 整池快照。
+//   ntex < 0 = 身份列不全 → 全部落地；三样都空 = 不碰任何贴图存储（只收通道）。
+void rp_pass_flush_for(nvn_gpu_cmd c, const tex_t *const *texs, int ntex, const uint64_t *spans, int nspan, const rp_pass_read *reads, int nread);
 void rp_pass_reset(void);
 int rp_pass_is_open(void);
 int rp_pass_draws(void);      // 当前通道已画的笔数（通道没开 = 0）
@@ -202,7 +212,9 @@ enum { RP_PERF_SUBMIT_NS, RP_PERF_COMMIT_NS, RP_PERF_SUBS, RP_PERF_WAIT_NS, RP_P
        RP_PERF_WAIT_FAKED_N,   // 实验开关 nvk_sync_lag 下「没真等」的等待次数（量重叠上限用，画面可能错）
        RP_PERF_SPLIT_IDLE,     // 显卡空着时提早交的段数（nvk_split_idle）
        RP_PERF_SPLIT_PASS,     // 显卡空着时在通道中间交的段数（nvk_split_pass）
-       RP_PERF_SPLIT_PASS_FB,  // 想在通道中间交、因为反馈快照沿用中没交的次数
+       RP_PERF_SPLIT_PASS_FB,  // 想在通道中间交、被后端挡住没交的合计次数（兼容旧读数口径）
+       RP_PERF_SPLIT_PASS_BLK_FB, RP_PERF_SPLIT_PASS_BLK_XFB, RP_PERF_SPLIT_PASS_BLK_OTHER,
+       RP_PERF_SPLIT_PASS_BLK_SHAPE, RP_PERF_SPLIT_PASS_BLK_CAP, RP_PERF_SPLIT_PASS_BLK_MID,   // 通道中间交段空等期阻断分账：借快照 / 变换反馈 / 其他（含不在通道或弱符号退回）；形态不符 / 切分达上限 / 中间值不足
        RP_PERF_IDLE_GAME_NS, RP_PERF_IDLE_REPLAY_NS, RP_PERF_IDLE_SUBMIT_NS,   // 显卡空着的时间（CPU 侧估计）按原因分：等游戏发下一次提交 / 等回放录到交段 / 交后端（清空录制队列 + vkQueueSubmit）
        RP_PERF_TEX_LOG_N, RP_PERF_TEX_LOG_EV, RP_PERF_TEX_LOG_FALLBACK,   // CPU 贴图内容按脏页日志核对的次数 / 读到的事件数 / 日志不可用、退回整张逐页比的次数
        RP_PERF_TEX_UNARMED,    // CPU 贴图上传时有页加保护没落地（被并发的解保护挡住）：这次上传不算同步，下一次必重传
@@ -220,7 +232,7 @@ enum { RP_PERF_SUBMIT_NS, RP_PERF_COMMIT_NS, RP_PERF_SUBS, RP_PERF_WAIT_NS, RP_P
        RP_PERF_SUBMIT_CPU_NS, RP_PERF_WAIT_CPU_NS, RP_PERF_SUB_TID_SAME, RP_PERF_SUB_TID_OTHER,   // 三条时间线：提交里本线程 CPU / 等 GPU（同步 + Finish）时本线程 CPU / 提交线程与上屏线程同 / 不同的次数
        RP_PERF_P_TRIM, RP_PERF_LAND_PREFIX_N, RP_PERF_LAND_PREFIX_SAVED,
        RP_PERF_P_THIN_CLR, RP_PERF_P_THIN_CLR_LOADS,   // 薄通道 b：纯清除通道改通道外清的个数、省掉的白载入面数（rp_pass.c thin_clear_outside）
-       RP_PERF_P_LAND_SUBMIT, RP_PERF_P_LAND_OUT, RP_PERF_P_LAND_READ, RP_PERF_P_LAND_ALIAS, RP_PERF_P_LAND_FULL,   // 挂起清除没被下一个通道吃掉、单独落地的组数，按原因：提交收尾 / 通道外操作 / 被读 / 换到别名目标 / 挂起表满   // 生效读数：clear-only 通道裁掉附件（nvk_clear_only_attachments）；计算写边界只回写前缀的次数与少回写的字节（nvk_land_bound）
+       RP_PERF_P_LAND_SUBMIT, RP_PERF_P_LAND_OUT, RP_PERF_P_LAND_READ, RP_PERF_P_LAND_ALIAS, RP_PERF_P_LAND_FULL, RP_PERF_P_LAND_SPARED,   // SPARED：通道外操作按资源放过、留着挂起的组次（rp_pass_flush_for）。 挂起清除没被下一个通道吃掉、单独落地的组数，按原因：提交收尾 / 通道外操作 / 被读 / 换到别名目标 / 挂起表满   // 生效读数：clear-only 通道裁掉附件（nvk_clear_only_attachments）；计算写边界只回写前缀的次数与少回写的字节（nvk_land_bound）
        RP_PERF_AR_GAP_NS, RP_PERF_AR_OVL1_NS, RP_PERF_AR_OVL2_NS, RP_PERF_WAIT_LATEST_N,   // 异步回放估算（docs/harmony/异步回放设计.md §4.1，只读）：同一线程两次提交之间游戏自己的墙钟 / 1 档可重叠 / 2 档上限 / 等的是最近一次提交的栅栏
        RP_PERF_P_DSNONE, RP_PERF_P_DSNONE_KB,   // 深度按需（nvk_ds_none）：没挂深度模板附件的通道数 / 因此省掉的载入 + 保存千字节（按深度图那一级的像素数 × 每像素字节，rp_pass.c）
        RP_PERF_D_TOTAL, RP_PERF_PSPLIT_NS,   // 一笔绘制 rp_draw 进门到出门的墙钟（九步之外还有多少）；绘制命令前 pass_split 的耗时（帧回放分项拆「绘制类命令」用，开 nvk_tm_full / nvk_exec_tm）

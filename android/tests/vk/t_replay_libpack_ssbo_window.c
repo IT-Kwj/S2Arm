@@ -60,7 +60,8 @@ const prog_t *nvn_prog_snap_get(uint64_t serial, uint8_t keys[6][8], uint8_t *ok
     *ok = (uint8_t)((1u << guest_program.nstage) - 1);
     return &guest_program;
 }
-int rp_depth_zero(void) { return !g_dev.depth_clip_control_enabled; }
+static int guest_near_neg1;   // S2A_TEST_ZREMAP_WINDOW：客体按 near = -w（深度闸），无 DCC 时取库要 VS 深度重映射
+int rp_depth_zero(void) { return guest_near_neg1 ? 0 : !g_dev.depth_clip_control_enabled; }
 int rp_origin_lower_left(void) { return 0; }
 void rp_perf_add(int index, uint64_t value) { (void)index; (void)value; }
 uint64_t rp_frame(void) { return 1; }
@@ -140,6 +141,7 @@ static void pass_begin_now(nvn_gpu_cmd c) {
 }
 int rp_pass_begin(nvn_gpu_cmd c) { if (!pass_open) pass_begin_now(c); return 1; }
 void rp_pass_flush(nvn_gpu_cmd c) { if (pass_open) { nvn_gpu_pass_end(c); pass_open = 0; } }
+void rp_pass_flush_for(nvn_gpu_cmd c,const tex_t*const*texs,int ntex,const uint64_t*spans,int nspan,const rp_pass_read*reads,int nread){(void)texs;(void)ntex;(void)spans;(void)nspan;(void)reads;(void)nread;rp_pass_flush(c);}   // 替身：按资源落地不在这里测，一律整体落地（同旧行为）
 nvn_gpu_cmd rp_xfer_cmd(uint64_t *last) { rp_pass_flush(active); *last = serial_no; return active; }
 
 static char profile_json[320];
@@ -1241,6 +1243,33 @@ int main(int argc, char **argv) {
     printf("real minStorageBufferOffsetAlignment=%u\n", real_align);
     if (real_align > 16) { fprintf(stderr, "FAIL: fixture expects the base device to report 16, got %u\n", real_align); return 2; }
 
+    // 深度叠存储窗口（S2A_TEST_ZREMAP_WINDOW=1，配 S2A_TEST_CANON_DCC=0）：无 DCC、客体 near = -w，顶点+片元程序同时挡深度闸与不对齐闸
+    //   （余数 0 时只挡深度闸）。期望：都从库取到（不现编、不拒）、取用时顶点段做了一次 VS 深度重映射、窗口掩码照样固化——
+    //   客体字节与手算期望逐字节相同（同正档 A×rem 的 12 档）。原先「zremap 叠 require_ssbo_window 就拒」时余数非 0 的 9 档红在 library hit。
+    const char *zw = getenv("S2A_TEST_ZREMAP_WINDOW");
+    if (zw && atoi(zw)) {
+        CHECK(!g_dev.depth_clip_control_enabled, "zremap-window: fixture presents no depth clip control");
+        guest_near_neg1 = 1;
+        static const uint32_t zt[3] = {16, 64, 256};
+        int cases = 0;
+        for (int t = 0; t < 3; t++) {
+            const uint32_t A = zt[t], rems[4] = {0, 4, A / 2, A - 4};
+            for (int k = 0; k < 4; k++) {
+                char tag[48]; snprintf(tag, sizeof tag, "zw-A%u-rem%u", A, rems[k]);
+                compile_calls = 0;
+                const uint64_t p0 = s2a_libpack_vs_depth_patches();
+                struct result r = run_case(tag, A, A, rems[k], V_WINDOW, -1);
+                const uint64_t patched = s2a_libpack_vs_depth_patches() - p0;
+                CHECK(r.hit == 1 && r.rej == 0 && compile_calls == 0, "%s library hit (hits+%d rejects+%d, live compiles %d)", tag, r.hit, r.rej, compile_calls);
+                CHECK(patched == 1, "%s VS depth remap applied once (%llu)", tag, (unsigned long long)patched);
+                CHECK(r.drew && r.mismatches == 0, "%s guest bytes with depth remap mismatches=%d", tag, r.mismatches);
+                cases++;
+            }
+        }
+        s2a_vk_device_destroy(&g_dev, 1);
+        printf("libpack zremap window: cases=%d failures=%d\n", cases, g_fail);
+        return !!g_fail;
+    }
     const char *markers_only = getenv("S2A_TEST_DRIVER_MARKERS_ONLY");
     if (argc == 6 || (markers_only && *markers_only)) {
         if (argc == 6) roll_warm2(argv[4], !strcmp(argv[5], "grow"));

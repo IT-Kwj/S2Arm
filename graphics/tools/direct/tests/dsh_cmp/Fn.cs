@@ -40,6 +40,7 @@ static class Fn
                     "mesh_own_shared" => MeshStage.OwnShared(H(0)),
                     "mesh_guard_loops" => MeshStage.GuardLoops(S(0)),
                     "raster_facts" => DshCompiler.RasterFacts(S(0), S(1)),
+                    "plain_color_outputs" => DshCompiler.PlainColorOutputs(S(0)),
                     "frag_z" => DshCompiler.FragZ(S(0)),   // 读不读 gl_FragCoord.z（t_frag_z.py）
                     "int_inputs" => DshCompiler.IntInputs(S(0)),
                     "vs_init" => DshCompiler.VsInit(S(0)),
@@ -72,6 +73,7 @@ static class Fn
                     "fs_fout" => DshCompiler.FsFout(S(0)),
                     "fs_uvx" => DshCompiler.FsUvx(S(0)),
                     "fs_lb" => DshCompiler.FsLb(S(0)),
+                    "native_lod" => DshCompiler.NativeLod(S(0)),
                     "fs_rd" => DshCompiler.FsRd(S(0)),
                     "fs_se" => DshCompiler.FsSe(S(0)),   // 采样模拟并进主入口、由函数常量 S2A_SE 开关（12-10）：期望由 fs_rd 金样推出（t_dsh_fn.py）
                     "helper_samples" => DshCompiler.HelperSamples(S(0)),
@@ -107,6 +109,7 @@ static class Fn
                     // 11-01 dsh 收敛：离线链 Python reflect / tex_scales 删了，tests/dmsh_reflect_test.sh、dmsh_tex_scales_test.sh 改测这里（经 dshfn.py）
                     "wide_loads" => DshCompiler.WideLoads(S(0)),   // 存储缓冲逐字读合并（tests/t_dsh_wide.py）
                     "mul_extended" => DshCompiler.MulExtended(S(0)),   // 标量宽乘法离开 optnone 模板（tests/t_dsh_mulext.py）
+                    "share_fma_inputs" => DshCompiler.ShareFmaInputs(S(0)),   // NoContraction 防折叠读（tests/t_dsh_fma.py）
                     "pool_arrays" => ((Func<object>)(() => { try { return DshCompiler.PoolArrays(S(0)); } catch (DshError de) { return new PyDict { ["err"] = de.Status, ["detail"] = de.Detail }; } }))(),   // 池数组改池指针（PoolArrays）；失败带原因原文
                     "reflect_detail" => ((Func<object>)(() => { try { return DshCompiler.Reflect(S(0), S(1), a[2].AsObject()); } catch (DshError de) { return new PyDict { ["err"] = de.Status, ["detail"] = de.Detail }; } }))(),   // 失败带原因原文（上面 reflect 只回类名）
                     "tex_scales" => typeof(DshCompiler).GetMethod("TexScales", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)

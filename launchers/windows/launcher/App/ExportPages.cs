@@ -155,7 +155,7 @@ public sealed partial class EnvironmentWindow
     private const string PlatformIos = "ios";
     private const string PlatformTv = "tvos";
     private bool exportIos = true;
-    private bool shadersAcknowledged;   // Linux 缺离线着色器时玩家选了「仍然出包」：这一轮不再重复弹确认
+    private Action? afterMetalInstall;   // 缺 Metal 停下的那一单（点了「去安装」）：装好重查通过后接着出（ResumeAfterMetal）
     /// <summary>出包页勾了 Apple TV（11-16 维护者：Windows 出 Apple TV 包后导出安装包 .ipa，玩家自己签名装到电视）</summary>
     private bool exportTv;
     // 安卓（开关后，缺省关：作业层 androidDevices 回报 enabled 才开卡，pack/jobs/android_export.py）：出 APK，选了手机就接着装（adb 序列号）
@@ -972,30 +972,7 @@ public sealed partial class EnvironmentWindow
             if (!await ChooseDownstreamAsync(game)) { exportRuns.Remove(game.Id); Render(); return; }   // 关掉方案确认页 = 这次不出，也不导出
             game = catalog?.Games.FirstOrDefault(g => g.Id == game.Id) ?? game;
         }
-        // 出 iPhone / iPad 包、这台电脑的 Metal 工具没就绪（#3030）：作业层照样能出，但包里不带着色器库，游戏里一路现编卡顿。
-        //   原先只在出包日志打一行黄，玩家看不到；现在先问：说清缺什么、后果、怎么装，玩家选「仍然出包」才照出
-        if ((exportIos || ExportRunPacking(game.Id)) && MetalHint is not null && !await ConfirmNoMetalAsync()) { exportRuns.Remove(game.Id); Render(); return; }
-        StartPack(game);
-    }
-
-    /// <summary>缺 Metal 工具时出 iPhone 包的确认页（同玩家提示口径两个选项）：「返回」/「仍然出包」→ true 才出；怎么装写在正文里（「准备这台电脑」的打开官方页面，装好切回自动重查）</summary>
-    private async Task<bool> ConfirmNoMetalAsync()
-    {
-        var dialog = NewDialog(T("export.nometal.title"), 560);
-        var anyway = false;
-        var body = new StackPanel { Spacing = 14, Margin = new Thickness(28) };
-        body.Children.Add(Label(T("export.nometal.title"), 20));
-        body.Children.Add(new TextBlock { Text = T("export.nometal.body"), FontSize = 14, TextWrapping = TextWrapping.Wrap });
-        var buttons = new WrapPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
-        var later = DialogButton(T("export.nometal.later"), true, () => dialog.Close());
-        AutomationId(later, "export.nometal.later");
-        var go = DialogButton(T("export.nometal.anyway"), false, () => { anyway = true; dialog.Close(); });
-        AutomationId(go, "export.nometal.anyway");
-        buttons.Children.Add(later); buttons.Children.Add(go);
-        body.Children.Add(buttons);
-        dialog.Content = body;
-        await dialog.ShowDialog(this);
-        return anyway;
+        StartPack(game);   // 缺 Metal 工具：StartPack 开工前提示去装（AskInstallMetalAsync）
     }
 
     /// <summary>弹确认页、记下选择、重读游戏库；没选（关掉）或记不下 → false（原因写在出包页「移植方案」下）</summary>
@@ -1095,8 +1072,9 @@ public sealed partial class EnvironmentWindow
     /// <summary>Linux 的离线着色器靠 Darling + Apple Metal 工具链；没装好时包照样能出、能玩，只是首次遇到的画面在设备上现编、前几分钟会卡。
     /// 讲清后果让玩家选，不替玩家拒绝。只看这两项检查，不看整份环境是否就绪；只有 iPhone / iPad / Apple TV 包用得到，只出安卓不问。
     /// 检查还没回来时不问（不拿「没装」吓人）：真缺的由出包作业开头报</summary>
-    private bool offlineShadersLocal = OperatingSystem.IsLinux();   // 着色器库要在这台电脑上编（Windows / Mac 另有路线）；单独成字段，探针在别的系统上也能摆出 Linux 的情形
-    private bool NeedsShaderConfirm => offlineShadersLocal && !shadersAcknowledged && ShadersMissing(report);
+    /// <summary>出 iPhone / iPad / Apple TV 包要的 Metal 工具没就绪（Windows：Metal 编译器；Linux：Darling + Apple Metal Toolchain）。
+    /// 环境没查成（report 为空 / 报错）不在这里拦：作业层开工前按同一判据再核一次（pack/orch/oneclick_win.py metal_missing），缺了照实报</summary>
+    private bool MetalMissing => ShadersMissing(report);
 
     public static bool ShadersMissing(EnvironmentReport? report) =>
         report?.Checks.Any(c => c.Id is "metal" or "darling" && c.Status != "ok") == true;
@@ -1104,33 +1082,53 @@ public sealed partial class EnvironmentWindow
     /// <summary>这一单会不会出 iPhone / iPad / Apple TV 包：「只出安卓」的不会，导出确认页起的会，其余看出包页勾的平台</summary>
     private bool PacksApple(LibraryGame game) => !androidOnly.ContainsKey(game.Id) && (exportIos || exportTv || ExportRunPacking(game.Id));
 
-    /// <summary>确认页本体：subtitle = 这款名字 / 批量的款数；选「仍然出包」记下确认（之后的出包请求带 withoutShaders）再接着出</summary>
-    private async Task AskWithoutShadersAsync(string subtitle, Action proceed)
+    /// <summary>缺 Metal 工具时点出苹果包（12-15 维护者拍板 #3235：「没装 Metal 开发工具就提示用户安装」，只这一种方案，不再「不带着色器库照出」）：
+    /// 开工前就停，说清缺什么、怎么装；「去安装」直达装 Metal 的那一页（Windows「准备这台电脑」、Linux「设置 → 离线着色器」），
+    /// 记下这一单，装好回来重查通过就接着出（CheckAsync 收尾 ResumeAfterMetal），不用重选。subtitle = 这款名字 / 批量的款数</summary>
+    private async Task AskInstallMetalAsync(string subtitle, Action proceed)
     {
-        var dialog = NewDialog(L("没有离线着色器", "No offline shaders"), 520);
+        var linux = OperatingSystem.IsLinux();
+        var title = linux ? L("需要先安装离线着色器", "Install offline shaders first") : T("export.nometal.title");
+        var dialog = NewDialog(title, 560);
         var body = new StackPanel { Spacing = 14, Margin = new Thickness(28) };
-        body.Children.Add(Label(L("没有离线着色器", "No offline shaders"), 20));
+        body.Children.Add(Label(title, 20));
         body.Children.Add(Muted(subtitle, 13));
         body.Children.Add(new TextBlock
         {
-            Text = L("这台电脑还没装好 Darling 或 Apple Metal Toolchain。包能照常出、也能玩，但首局遇到的画面要在设备上当场编着色器，前几分钟会卡。现在装上，之后出的包就不卡。",
-                     "Darling or Apple's Metal Toolchain is not set up on this computer. The package still builds and plays, but shaders for newly seen scenes compile on the device during play, so the first few minutes stutter. Installing it now makes later packages smooth."),
+            Text = linux
+                ? L("出 iPhone / iPad 包要用离线着色器（Darling + Apple Metal Toolchain）编着色器库，这台电脑还没装好。\n点「去安装」打开「设置 → 离线着色器」，点「下载并安装离线着色器」。装好后 S2Arm 自动重新检查，然后接着出，不用重新选。",
+                    "Exporting for iPhone / iPad needs offline shaders (Darling + Apple Metal Toolchain) to build the shader library, and they aren't set up on this computer.\nClick “Install” to open Settings → Offline shaders and click “Download and install offline shaders”. Once installed, S2Arm checks again and continues exporting — no need to choose again.")
+                : T("export.nometal.body"),
             FontSize = 14, TextWrapping = TextWrapping.Wrap
         });
         var buttons = new WrapPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
-        buttons.Children.Add(DialogButton(L("先去安装", "Install first"), true, () => { dialog.Close(); Navigate("settings"); _ = CheckAsync(); Render(); }));
-        var anyway = DialogButton(L("仍然出包", "Pack anyway"), false, () => { shadersAcknowledged = true; dialog.Close(); proceed(); });
-        AutomationId(anyway, "export.pack_anyway");
-        buttons.Children.Add(anyway);
+        var later = DialogButton(T("export.nometal.later"), false, () => { afterMetalInstall = null; dialog.Close(); });
+        AutomationId(later, "export.nometal.later");
+        var install = DialogButton(linux ? L("去安装", "Install") : T("export.nometal.install"), true, () =>
+        {
+            afterMetalInstall = proceed;
+            dialog.Close();
+            if (linux) Navigate("settings"); else { welcomeHome = true; Navigate("library"); }   // Windows：欢迎页第一步「准备这台电脑」列着 Metal 那一项和官方页面按钮
+        });
+        AutomationId(install, "export.nometal.install");
+        buttons.Children.Add(later); buttons.Children.Add(install);
         body.Children.Add(buttons);
         dialog.Content = body;
         await dialog.ShowDialog(this);
     }
 
+    /// <summary>环境重查收尾：之前因缺 Metal 停下的那一单，现在 Metal 就绪了就接着出（还缺就继续等，玩家可以再点出包）</summary>
+    private void ResumeAfterMetal()
+    {
+        if (afterMetalInstall is not { } next || report is not { Error: null } || MetalMissing) return;
+        afterMetalInstall = null;
+        next();
+    }
+
     private void StartPack(LibraryGame game, bool spaceOverride = false, bool watch = true)
     {
         if (ExportStops(game)) return;
-        if (PacksApple(game) && NeedsShaderConfirm) { _ = AskWithoutShadersAsync(game.Name, () => StartPack(game, spaceOverride, watch)); return; }
+        if (PacksApple(game) && MetalMissing) { _ = AskInstallMetalAsync(game.Name, () => StartPack(game, spaceOverride, watch)); return; }
         // 「仍然出包」重试沿用这一款上次选的位置；出包页没读到这款时不传，后端按这款现在的位置
         var location = !spaceOverride || packGame?.Id != game.Id ? (locationsFor == game.Id && exportLocation.Length > 0 ? exportLocation : null) : packLocation;
         if (packRunning || batchRunning)
@@ -1202,7 +1200,7 @@ public sealed partial class EnvironmentWindow
         if (!only && (exportIos || forExport is not null)) platforms.Add("iphone");
         if (!only && exportTv && forExport is null) platforms.Add("appletv");
         if (only || (exportAndroid && androidEnabled && forExport is null)) platforms.Add("android");
-        var plan = ExportStream.InlinePlan(game.Id, game.Name, platforms, packLocation, spaceOverride, shadersAcknowledged);
+        var plan = ExportStream.InlinePlan(game.Id, game.Name, platforms, packLocation, spaceOverride);
         if (platforms.Contains("android") && (only ? onlySerial : AndroidPhone) is { Length: > 0 } serial) plan["androidSerial"] = serial;   // 出好接着装到这台安卓手机（export_plan → installSerial）
         if (SGradeOff().Contains(game.Id)) plan["sgrade"] = false;   // 出包页取消「S 级优化（Beta）」：这次不带社区补丁与金手指（pack/jobs/patches.py prepare）
         return plan;
@@ -1639,6 +1637,12 @@ public sealed partial class EnvironmentWindow
                     Foreground = Accent, Margin = new Thickness(0, 4, 0, 0) });
                 var details = new List<string>();
                 if (packTrack.Fraction is { } f) details.Add($"{(int)(f * 100)}%");
+                if (packTrack.Done is { } done && packTrack.Total is { } total && total > 0)
+                    details.Add(packTrack.Unit == "B" ? FormatBytes((long)done) + " / " + FormatBytes((long)total)
+                        : (long)done + " / " + (long)total + (packTrack.Unit is "MB" ? " MB" : ""));
+                if (packTrack.Rate is { } rate && rate > 0)
+                    details.Add(packTrack.Unit == "B" ? FormatBytes((long)rate) + "/s"
+                        : rate.ToString("0.0") + (packTrack.Unit is "MB" ? " MB/s" : "/s"));
                 if (estimate.StepRemainingByRate is { } sr)
                     details.Add(T("export.step.left").Replace("{0}", Duration(sr)));
                 if (packTrack.Message.Length > 0) details.Add(packTrack.Message);

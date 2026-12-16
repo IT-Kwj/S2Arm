@@ -310,8 +310,10 @@ def env_items(target, shell):
 
 class Run:
     def __init__(self, out, events=None):
+        global ASIDE
         self.scratch = None
         self.out = Path(out); self.out.mkdir(parents=True, exist_ok=True)
+        ASIDE = self.out / '.s2a-stale'; rmtree_loud(ASIDE, strict=False)   # 上次挪开的删不掉的目录：这次身份能删就清掉，删不掉照说
         self.timing = open(self.out / 'timing.tsv', 'a', encoding='utf-8', newline='\n')
         self.evf = open(events, 'w', encoding='utf-8', newline='\n') if events else None; self.k = 0
 
@@ -735,17 +737,8 @@ def direct(run, cur, target, jobs, tid=None, name='direct'):
     """直连库。缓存：S2A_DIRECT_CACHE（整条路径）> S2A_DIRECT_CACHE_ROOT/<程序号>（常驻，按款共用，11-06 出包速度线：Windows 出包机原先每单私有、成功即删，同款再出从零翻译 + 编 Metal）
     > <工作目录>/dcache（本单私有）。常驻时同款两单按文件锁串行（日志 logs/、跑局知识快照同目录），出完把本次 logs/ 拷回 <工作目录>/dcache/logs
     （tools/tianyan_lane.py 拉 direct_fail.log / 判红日志的路径不变），再按预算淘汰"""
-    if WIN and target != 'android' and not metal_exe().is_file():   # 安卓出 Vulkan 库不用 Metal。物理上做得下去：不带着色器库照出包（product 收 dlib=None），游戏里首次遇到的画面现编、前几分钟会卡
-        run.say(f'【黄】没找到 Metal 开发工具（{metal_exe().parent}）：这次不带着色器库，游戏能玩，首次遇到的画面现编、前几分钟会卡；'
-                f'在「准备这台电脑」装好 Metal 开发工具后重新出包就不卡')
-        run.ev('direct_skipped', reason='metal_missing')
-        return None
-    if LINUX and not WIN and target != 'android' and not _linux_metal_ready():
-        run.say('【黄】没有可用的 Darling Metal 工具链：这次不带着色器库，游戏能玩，首次遇到的画面现编、前几分钟会卡；'
-                '在设置里装好离线着色器后重新出包就不卡')
-        run.ev('direct_skipped', reason='metal_missing')
-        return None
     out = run.out / name   # 多程序合集序号 n：direct_p<n>（sub_programs）
+    metal_gate(target)   # 开头已核过（main / 作业层 --metal-check）；直调本函数的也不许没 Metal 往下走
     # 直连翻译库：启动器随发版预编的在就用（同 Mac pack/stage_direct.sh 内置 dsx/libdsx.dylib）；源码树现编（Windows dsx_win.py，Linux graphics/dsx/Makefile 的 linux/libdsx.so）
     dsx = (prebuilt(dsx_rel()) or R / ('build/dsx/win/dsx.dll' if WIN else 'build/dsx/linux/libdsx.so')) if WIN or LINUX else None
     if WIN and not prebuilt(dsx_rel()): run.step('编 dsx', lambda: run.sh([PY, '-X', 'utf8', str(R / 'graphics/dsx/dsx_win.py'), str(dsx)], 'dsx_build.log'))
@@ -835,18 +828,28 @@ def _linux_metal_ready():
     return True
 
 
-def no_shader_gate(run, target, allowed):
-    """Linux 出 iPhone / iPad 包、离线着色器没装好：开头就停（不解包、不让玩家白等），除非玩家明说不带着色器库也出（allowed）。
-    原先只在直连阶段打一行【黄】、照出缺库包（同 0.7.3 Windows 缺 Metal：玩家以为出好了，游戏里一路现编 7–9 帧）。
-    Windows 不走这里：缺 Metal 由启动器出包前的确认页告知、玩家自选（#3030），作业层照旧跳过直连库"""
-    if not LINUX or WIN or target == 'android' or _linux_metal_ready():
-        return
-    if not allowed:
-        raise Fail('这台电脑没装好离线着色器（Darling + Apple Metal Toolchain），出 iPhone / iPad 包编不了着色器库：'
-                   '在 S2Arm「设置 → 离线着色器」点「下载并安装离线着色器」，装好后重新出包。'
-                   '确实要不带着色器库出（游戏里首次遇到的画面现编、前几分钟会卡）：出包确认页选「仍然出包」，'
-                   '控制口请求带 withoutShaders: true，命令行加 --without-shaders')
-    run.say('【黄】离线着色器没装好，按玩家明确选择不带着色器库出包：游戏里首次遇到的画面现编、前几分钟会卡')
+def metal_missing(target):
+    """出 iPhone / iPad 包要的 Metal 工具没就绪 → 给玩家的一句（缺什么、去哪装、装好接着出）；就绪或不出苹果包 → None。
+    12-15 维护者拍板（#3235 D-BE46）：「没装 Metal 开发工具就提示用户安装」——只留这一种方案：开工前就停、不解包不白等；
+      原先的「这次不带着色器库、继续往下走」（Windows 直连阶段跳过 / Linux 确认页「仍然出包」 / 4785ce29e 的运行时现编空库）全部删掉，
+      那条路 12-10 起会在最后核资源包时整单失败（Windows 没装 Metal 的电脑出 iPhone 包必失败）"""
+    if target == 'android':
+        return None
+    if WIN:
+        if metal_exe().is_file(): return None
+        return (f'需要先安装 Metal 开发工具：出 iPhone / iPad 包要用它编着色器（没找到 {metal_exe().parent}）。'
+                '在 S2Arm「准备这台电脑」装好 Metal 开发工具，回来接着出包。')
+    if LINUX:
+        if _linux_metal_ready(): return None
+        return ('需要先安装离线着色器（Darling + Apple Metal Toolchain）：出 iPhone / iPad 包要用它编着色器。'
+                '在 S2Arm「设置 → 离线着色器」点「下载并安装离线着色器」，装好回来接着出包。')
+    return None
+
+
+def metal_gate(target):
+    """开工前（解包之前）核 Metal 工具：缺了就停，原因写给玩家（作业层 pack/jobs/ipa.py 在自己解包之前用 --metal-check 先问同一个判据）"""
+    why = metal_missing(target)
+    if why: raise Fail(why)
 
 
 def mac_targets():
@@ -932,6 +935,22 @@ def rows_of(p):
     except OSError: return []
 
 
+ASIDE = None   # 删不掉的目录挪到哪（本作业工作根下，Run 设）；没设就挪到同级的点名目录
+
+
+def move_aside(p):
+    """删不掉的目录整个改名挪开，返回新位置；挪不动返回 None。改名只要上级目录给删子项的权限，不用读得了里面（12-15 D-WW9W：
+    以管理员身份出过包，Python 3.12.4+ 的 mkdtemp 建的目录只给 SYSTEM / 管理员组 / 属主，属主是管理员组；之后普通身份列不出它、删不掉，
+    这一单每次出包都停在「删不掉」。Windows 实测：普通身份 rmtree 报 WinError 5，同一身份改名上级目录成功）"""
+    stamp = time.strftime('%Y%m%d-%H%M%S') + f'-{os.getpid()}'
+    for dst in ([ASIDE / f'{p.name}-{stamp}'] if ASIDE else []) + [p.with_name(f'.s2a-stale-{p.name}-{stamp}')]:
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True); os.replace(p, dst); return dst
+        except OSError:
+            continue
+    return None
+
+
 def rmtree_loud(p, strict=True):
     """删整棵目录：不在就算删完；只读文件（只读位，os.unlink 不认、报 WinError 5）先去掉只读再删；还删不掉的报出来——
     strict 抛错（之后要在原处重建的输出目录，残留会混进新产物），否则说一句黄（只是收尾清理）。原先 rmtree(ignore_errors=True) 静默留残留"""
@@ -954,6 +973,12 @@ def rmtree_loud(p, strict=True):
             shutil.rmtree(p, onerror=retry)
     except OSError as e:
         if strict:
+            # 之后要在原处重建：挪开也满足「残留不混进新产物」，这次照常出包；挪不动才停
+            dst = move_aside(Path(p))
+            if dst:
+                print(f'【黄】{p} 删不掉（{e.strerror or e}；{getattr(e, "filename", "") or ""}），已整个挪到 {dst}，这次照常出包。'
+                      f'以管理员身份出过包会留下只有管理员能删的文件：以管理员身份运行一次启动器再出包会清掉它，也可以在资源管理器里删这个目录', file=sys.stderr)
+                return
             raise OSError(e.errno, f'删不掉 {p}（{e.strerror or e}；{getattr(e, "filename", "") or ""}）') from e
         print(f'【黄】没删干净 {p}：{e}', file=sys.stderr)
 
@@ -1271,11 +1296,13 @@ def main(argv=None):
     ap.add_argument('--check', action='store_true'); ap.add_argument('--from-extract'); ap.add_argument('--events')
     ap.add_argument('--rt-shaders', metavar='DIR')   # 内部验证包：真机转储的着色器并进解包目录（put_rt）；不给 = 不带（缺省行为不变）
     ap.add_argument('--install', metavar='UDID'); ap.add_argument('--name'); ap.add_argument('--suffix'); ap.add_argument('--plumesign'); ap.add_argument('--devpush')
-    # Linux 没装好离线着色器（Darling + Apple Metal Toolchain）时，要玩家明说「不带着色器库也出」才出（12-11）：界面在确认页选「仍然出包」、
-    #   控制口带 withoutShaders、命令行给本参数（作业层把请求里的 withoutShaders 换成 S2A_NO_SHADER_LIB_OK=1 传下来）
-    ap.add_argument('--without-shaders', action='store_true')
+    ap.add_argument('--metal-check', action='store_true')   # 只核出苹果包要的 Metal 工具：缺 → 打玩家句退 1，就绪退 0（作业层解包前先问，pack/jobs/ipa.py）
     ap.add_argument('--patches', action='store_true')   # 维护方出包机道：解包后按真构建号取统一包的社区补丁（community_patches），同启动器作业层 patches.prepare
     a = ap.parse_args(argv)
+    if a.metal_check:
+        why = metal_missing(a.target)
+        if why: print(why)
+        return 1 if why else 0
     if a.install and a.target != 'ios': ap.error('--install 只用于 --target ios')
     if a.target == 'android':   # 同 pack/oneclick/oneclick.sh：各阶段按安卓出（改写目标、出库平台），宽屏不自动跑
         os.environ.update(S2A_PACK_PLAT='android', S2A_TARGET='android', S2A_WIDEN_AUTO_RUN='0')
@@ -1301,10 +1328,10 @@ def main(argv=None):
     work_temp(run.out)
     share_walk_dir(a.out)
     # 自检只当提示、不拦（不许堵门，11-14 诊断#9478d5：一项判缺就整单退 75，什么都不做）：照做，真用到缺的那件的那步才失败、报那步的原话；
-    #   Metal 不是必需的：没有就这次不带着色器库（direct 里跳过），游戏里首次遇到的画面现编
+    #   出 iPhone / iPad 包的 Metal 工具例外：开工前就核（metal_gate），缺了当场停、告诉玩家去装（12-15 维护者：不再「这次不带着色器库」往下走）
     for n, _, why, *_ in bad: run.say(f'【黄】环境自检说缺 {n}：{why}（照做，到要用它的那步再看）')
     try:
-        no_shader_gate(run, a.target, a.without_shaders or os.environ.get('S2A_NO_SHADER_LIB_OK') == '1')
+        metal_gate(a.target)
         x, tid, src_dir = from_extract(run, a.from_extract) if a.from_extract else unpack(run, a.source, a.title_id)
         if a.rt_shaders:
             if a.from_extract: raise Fail('--rt-shaders 不和 --from-extract 同用（那是别人的解包目录，不往里写）：把转储放进解包目录的 rt_shaders/')

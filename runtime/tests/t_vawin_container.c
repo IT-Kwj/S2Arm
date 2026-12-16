@@ -198,7 +198,15 @@ int main(int argc, char **argv) {
       // 起宿主前核占位窗口：真实需求 0 → 留着；36 位款（类型 1）→ 重占；类型 3、按本款宿主该留的 ≥ 现在留的 → 留着；该留的更少（小内存 iPad 本可多给窗口）→ 重占
       ck(s2a_window_late_keep(0, -1, 3ull << 30, 3ull << 30) == 1, "⑩ 起宿主前仍没有可算的款：占位窗口留着");
       ck(s2a_window_late_keep(69944ull << 20, 1, 3ull << 30, 3ull << 30) == 0, "⑩ 导入的是 36 位款：放掉重占");
-      ck(s2a_window_late_keep(69944ull << 20, 3, 3ull << 30, 3ull << 30) == 1 && s2a_window_late_keep(69944ull << 20, 3, 3ull << 30, 9ull << 30) == 1, "⑩ 类型 3、宿主该留的不比现在少：留着");
+      ck(s2a_window_late_keep(69944ull << 20, 3, 3ull << 30, 3ull << 30) == 1, "⑩ 类型 3、宿主该留的与现在留的一样：留着");
+      ck(s2a_window_late_keep(69944ull << 20, 3, 3ull << 30, 9ull << 30) == 0, "⑩ 类型 3、宿主该留的比现在多：放掉重占（12-15 前判留着）");
+      // 12-15 一款 Switch 2 大型 3D 游戏（池 9 GiB）iPhone 实机多款容器：容器里有一款没学到跨度，构造期整容器按不知道、宿主段留下限 6144 MB；
+      //   选中这款后按本款学到的跨度 13254 MB、应用池 9216 MB 该留 46080 MB。期望手算：窗口 = ceil(13254 × 1.25 + 2048, 1 GiB) = 19 GiB，
+      //   2^39 以下最大一块 64 GiB − 19 GiB = 45 GiB = 46080 MB；按池 64 − ceil(9 GiB + 512 MB) = 54 GiB 比它大，取 45 GiB。留 6144 ≠ 46080 → 重占
+      { uint64_t s2a_window_host_below_for_pool(uint64_t, uint64_t, uint64_t);
+        uint64_t real = s2a_window_host_below_for_pool(64ull << 30, 13254ull << 20, 9ull << 30);
+        char m[160]; snprintf(m, sizeof m, "⑩ 这款按本款学到的跨度 + 应用池该留 46080 MB：实 %llu MB", (unsigned long long)(real >> 20)); ck(real == 46080ull << 20, m);
+        ck(s2a_window_late_keep(32830ull << 20, 3, 6144ull << 20, real) == 0, "⑩ 多款容器占位留 6144 MB、这款该留 46080 MB：放掉重占"); }
       ck(s2a_window_late_keep(3285ull << 20, 3, 3ull << 30, 2ull << 30) == 0, "⑩ 按本款应用池宿主该少留（小内存 iPad 窗口本可更大）：放掉重占"); }
     // ⑫ 非空容器构造期也占位（映射重叠 D-6ZMK 等：容器里原有小款、后导入大款）。按 iPhone 实机钩子局读数建模，空洞 [0x7000000000, 0x8000000000) 64 GB、
     //   小款 A 32770 MB、大款 B 69944 MB，界面期 GC 一次保留 10 GB、落空洞里窗口外地址最低放得下的地方（实机落点紧贴构造期窗口末）。

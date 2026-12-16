@@ -15,6 +15,8 @@
 #     不再报「colima 没在跑」退 75（本机巡查闲置 15 分钟会停 colima，原先这步在 Mac 门禁机上整段环境未就绪：start 0 次、退 75）
 #   ⑨（12-11）CTest 跑到一半虚拟机被停（colima ssh 失败、之后 status 不在）→ 退 75、点名「跑到一半」，不是红（12-11 一台 Mac 门禁机之鉴：列车据红退回无关的支）
 #   ⑩ 同样 ssh 失败但虚拟机还在（CTest 真红）→ 退 1，不被当成环境未就绪
+#   ⑪（12-15）虚拟机卡死：colima status 一直不回（孙进程 sleep 600 占着）、S2A_COLIMA_STATUS_S=3 → 10 秒内退 75、点名「不响应」、
+#     一次 start 都不调、卡住的 status 连同孙进程都被收掉（一台 Mac 门禁机之鉴：status 内部 ssh 永远等，这步挂 300 秒记成被测支红）
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); bad=0; SL=
 trap '[ -n "$SL" ] && kill $SL 2> /dev/null; rm -rf "$T"' EXIT
 [ "$(uname -s)" = Darwin ] || { echo "跳过：只在 macOS 上走 colima"; exit 75; }   # 环境未就绪、不当绿；Linux 自检按 tools/contrib_tools.tsv 记「交 Mac 门禁」，不选这一步
@@ -22,7 +24,7 @@ ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
 mkdir -p $T/bin; cat > $T/bin/colima <<'EOF'
 #!/bin/bash
 case $1 in
-  status) [ -f "$STUB/up" ];;
+  status) [ -n "${STUB_STATUS_HANG:-}" ] && { echo $$ > "$STUB/hang.pid"; sleep 600; }; [ -f "$STUB/up" ];;
   list) echo "PROFILE    STATUS"; [ -f "$STUB/inst" ] && echo "default    Stopped"; exit 0;;
   start) echo start >> "$STUB/starts"; sleep "${STUB_START_S:-0}"; touch "$STUB/up";;
   ssh) [ -n "${STUB_SSH_DROP:-}" ] && rm -f "$STUB/up"; exit "${STUB_SSH_RC:-0}";;
@@ -60,4 +62,8 @@ reset inst; touch $T/s/up; o=$(STUB_SSH_DROP=1 STUB_SSH_RC=1 run); rc=$?
 ck "⑨ 跑到一半虚拟机被停 → 退 75、点名跑到一半（rc=${rc}；$(tail -1 <<< "$o" | cut -c1-80)）" '[ $rc = 75 ] && grep -q "跑到一半 colima 虚拟机不在了" <<< "$o"'
 reset inst; touch $T/s/up; o=$(STUB_SSH_RC=1 run); rc=$?
 ck "⑩ ssh 失败但虚拟机还在 → 退 1 红（rc=${rc}；$(tail -1 <<< "$o" | cut -c1-80)）" '[ $rc = 1 ] && ! grep -q "环境未就绪" <<< "$o"'
+reset inst; t0=$(date +%s); o=$(STUB_STATUS_HANG=1 S2A_COLIMA_STATUS_S=3 run); rc=$?; dt=$(( $(date +%s) - t0 ))
+hp=$(cat $T/s/hang.pid 2> /dev/null); sleep 0.5
+ck "⑪ 虚拟机卡死 → ${dt} 秒退 75、点名不响应、不 start、卡住的进程收掉（rc=${rc}，$(starts) 次；$(tail -1 <<< "$o" | cut -c1-80)）" \
+  '[ $rc = 75 ] && [ $dt -le 10 ] && grep -q "colima 虚拟机不响应" <<< "$o" && [ "$(starts)" = 0 ] && [ -n "$hp" ] && ! kill -0 $hp 2> /dev/null && ! pgrep -P $hp > /dev/null'
 [ $bad = 0 ] && echo "linux_ctest_colima 单测全过" || { echo "linux_ctest_colima 单测有不通"; exit 1; }

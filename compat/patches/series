@@ -753,3 +753,7 @@
 20261214-1415-ipc-addr-managed-hook.patch
 20261210-0809-hid-handheld-docked.patch
 20261213-2019-spirv-txq-2d-depth.patch
+20261214-1756-vertex-store-split.patch
+20261215-0731-hwopus-invalid-packet-diag.patch
+20261215-0739-hwopus-bad-packet-log.patch
+20261215-2230-hwopus-limit-why.patch

@@ -172,6 +172,15 @@
 "vpad.layout.2d" = "2D レイアウト";
 "vpad.layout.2d.note" = "斜め入力可能な大きめの十字キー、スティックなし。横スクロールやピクセルゲームに最適";
 "vpad.layout.err.builtin" = "default / touch は組み込みレイアウトです。新しいレイアウトとして保存してください";
+"vpad.layout.err.global" = "この App はゲームが 1 本だけのため、全ゲーム共通の既定レイアウトはありません";
+"vpad.global.following" = "このゲーム：全ゲーム共通の既定レイアウト";
+"vpad.global.following.note" = "ここでボタンを変えると、このゲームだけが変わります";
+"vpad.global.own" = "このゲーム：個別のレイアウト";
+"vpad.global.make" = "全ゲームの既定にする";
+"vpad.global.make.note" = "個別に変えていないゲームはこれを使います。個別に変えたゲームはそのまま";
+"vpad.global.follow" = "既定に戻す";
+"vpad.global.follow.note" = "このゲームを全ゲーム共通の既定に戻します。個別のレイアウトはバックアップとして残ります";
+"vpad.error.globalNotSaved" = "既定レイアウトを保存できませんでした";
 "vpad.layout.err.buttonCount" = "14 個のボタンすべてが必要です。LS/RS は追加可能";
 "vpad.layout.err.buttonFields" = "ボタンのフィールド、範囲、ID が無効です。ID は一意である必要があります";
 "vpad.layout.err.buttonMissing" = "必須ボタンがありません";
@@ -919,3 +928,5 @@
 "onphonePack.note.noPrecompile" = "今回はシェーダーを事前コンパイルしていないため、初回プレイはカクつきます。原因：%s";
 "onphonePack.bg.title" = "「%@」をパッケージ化中";
 "onphonePack.bg.subtitle" = "%@ · 全体 %d%%";
+"library.importWait.title" = "新しいファイルを取り込み中";
+"library.importWait.body" = "追加したゲームファイルを取り込んでいます。完了すると新しいバージョンで自動的に始まります。";

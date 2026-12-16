@@ -70,6 +70,7 @@ run_case() {
     if [[ ${FPS_FOCUS_BREAK_RUN:-0} == 1 ]]; then name="$name-negctl"; fi
     if [[ -n ${FPS_TEST_SLOW_MS:-} ]]; then name="$name-slow${FPS_TEST_SLOW_MS}"; fi
     if [[ -n ${FPS_TEST_PRESLOW_MS:-} ]]; then name="$name-preslow${FPS_TEST_PRESLOW_MS}"; fi
+    if [[ ${FPS_TEST_FOCUS_SYSTEM_RESIGN:-0} == 1 ]]; then name="$name-sysresign"; fi
     # 浮层目标：本测游戏没被抬高，有原生节拍（交换间隔 ≥1、刷新率 >0）时上限不压，目标 = 游戏帧率 hz / 间隔；没有原生节拍时目标 = 上限（11-25 #502）
     local hud_target=$fps
     if [[ "$interval" -gt 0 && "$hz" -gt 0 ]]; then hud_target=$((hz / interval)); fi
@@ -175,7 +176,10 @@ if [[ ${FPS_FOCUS_ONLY:-0} == 1 ]]; then
     for backend in mtl4 mtl3; do run_case "$backend" 1 nvn 30 3 60 50 1 0 0 0 0 1; done
     # 开局慢：失焦前每帧多 200 ms，20 Hz 那一批先于失焦凑满（按事件先后判，见上方焦点判据）
     FPS_TEST_PRESLOW_MS=200 run_case mtl4 1 nvn 30 3 60 50 1 0 0 0 0 1
-    printf 'fps limit focus probes: %d/3 passed, %d untested (logs: %s)\n' "$((cases - bad))" "$incomplete" "$out"
+    # 桌面有人切 App（12-15 门禁机）：模拟恢复后来一条系统真实失活通知 → 生产失活处理按焦点读数判（读到模拟值）、照绿；
+    #   生产无条件发布「没焦点」时就是门禁机上那种「恢复后 active=0、新一批凑不满」红
+    if [[ "$S2A_FRONT_NO_ACTIVATE" == 1 ]]; then FPS_TEST_FOCUS_SYSTEM_RESIGN=1 run_case mtl4 1 nvn 30 3 60 50 1 0 0 0 0 1; fi
+    printf 'fps limit focus probes: %d/%d passed, %d untested (logs: %s)\n' "$((cases - bad))" "$cases" "$incomplete" "$out"
     # 【负对照开始】焦点模拟开着时，把生产窗口委托的失 / 得 key 处理换成空实现（处理路径坏掉）：焦点格必须红
     if [[ "$S2A_FRONT_NO_ACTIVATE" == 1 ]]; then
         b0=$bad; FPS_FOCUS_BREAK_RUN=1 run_case mtl4 1 nvn 30 3 60 50 1 0 0 0 0 1 2> /dev/null || true

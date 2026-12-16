@@ -13,7 +13,7 @@ static NvProg *g_tp; static NvShader *g_tvs;
 static void base_state(void) {   // 正例：左上角原点、视口不 swizzle、视口 = 0,0,1280,720 = 目标、顶点 locn6 是屏幕坐标、宽屏关、无几何 / 曲面 / 图层
     atomic_store(&g_origin_ll, 0); memset(S.vp_sw, 0, sizeof S.vp_sw);
     S.has_vp = 1; S.vp[0][0] = 0; S.vp[0][1] = 0; S.vp[0][2] = 1280; S.vp[0][3] = 720;
-    g_pass.tw = 1280; g_pass.th = 720; g_pass.cw = 1280; g_pass.ch = 720; g_pass.rs = 1.0; g_wd = 0;   // 开遍时三者一起定（rp_begin_ex_）：画布 = 存储 / 比例，没缩时画布就是存储
+    g_pass.tw = 1280; g_pass.th = 720; g_pass.cw = 1280; g_pass.ch = 720; g_pass.rs = RS_XY_ONE; g_wd = 0;   // 开遍时三者一起定（rp_begin_ex_）：画布 = 存储 / 比例，没缩时画布就是存储
     g_tvs->rf.scr_uv = 1u << 6; g_tvs->rf.scr_pos = 0; g_tvs->layer_out = 0; g_tvs->push = 0;
     for (int st = 0; st < 6; st++) g_tp->sh[st] = nil;
     g_tp->sh[0] = g_tvs;
@@ -22,6 +22,112 @@ static void base_state(void) {   // 正例：左上角原点、视口不 swizzle
 int main(void) {
     @autoreleasepool {
         g_tp = [NvProg new]; g_tvs = [NvShader new]; g_tvs->stage = 0;
+        {
+            base_state();
+            // 没有设备的单测入口：不能假定能在片元程序取重心坐标。
+            char why[256];
+            NSArray *calls = @[@{@"fc": @0, @"tex_reg": @2, @"varying_locn": @6, @"proj": @1},
+                               @{@"fc": @1, @"tex_reg": @1, @"varying_locn": @6, @"proj": @1}];
+            NSDictionary *outputs = @{@"outputs": @[@{@"color": @0}], @"primitive_gradients": @2, @"calls":calls};
+            NvShader *fs = [NvShader new];
+            NSDictionary *fsJson = @{@"route":@"B", @"bindings":@[], @"fetch":outputs};
+            int rc = nvn_refl_from_json(fsJson, &fs->rf, why, sizeof why);
+            shader_projection_proof(fs, fsJson, 1);
+            uint64_t state = g_fbr[FBR_STATE];
+            int tile = fb_tile_try(g_tp, fs, 0, 1, nil, 1, NVN_DRAW_PRIMITIVE_TRIANGLES);
+            CHECK(!rc && !tile && g_fbr[FBR_STATE] == state + 1, "无重心坐标能力先回退，不尝试特化依赖图元梯度的入口");
+            int fx[32] = {0, -1};
+            CHECK(!bf_uses_gradients(fs, fx), "只读第一项不要求重心坐标");
+            fx[1] = 0;
+            CHECK(bf_uses_gradients(fs, fx), "第二项读颜色槽 0 时也要求重心坐标");
+            fs->primitive_gradients |= 1u << 31;
+            fx[1] = -1;
+            CHECK(!bf_uses_gradients(fs, fx), "清单中超出实际采样数的位忽略");
+            fs->primitive_gradients = 2;
+            state = g_fbr[FBR_STATE];
+            tile = fb_tile_try(g_tp, fs, 0, 2, nil, 1, NVN_DRAW_PRIMITIVE_TRIANGLES);
+            CHECK(!tile && g_fbr[FBR_STATE] == state, "其它槽不要求片元重心坐标");
+            g_barycentric = 1; S.poly.mode = NVN_POLYGON_MODE_FILL;
+            CHECK(fb_gradient_ok(NVN_DRAW_PRIMITIVE_TRIANGLES) && fb_gradient_ok(NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP),
+                  "有重心坐标能力的两种实心三角形");
+            CHECK(!fb_gradient_ok(NVN_DRAW_PRIMITIVE_LINES) && !fb_gradient_ok(NVN_DRAW_PRIMITIVE_POINTS) &&
+                  !fb_gradient_ok(-1), "其它与未知图元仍保留原采样");
+            S.poly.mode = NVN_POLYGON_MODE_LINE;
+            CHECK(!fb_gradient_ok(NVN_DRAW_PRIMITIVE_TRIANGLES), "线框不使用重心坐标");
+            S.poly.mode = NVN_POLYGON_MODE_FILL; g_barycentric = 0;
+            NvShader *plain = [NvShader new];
+            NSDictionary *plainJson = @{@"route":@"B", @"bindings":@[], @"fetch":@{@"outputs":outputs[@"outputs"]}};
+            rc = nvn_refl_from_json(plainJson, &plain->rf, why, sizeof why);
+            shader_projection_proof(plain, plainJson, 1);
+            for (id invalid in @[@(-1), @0.5, @YES, @"2", @4294967296ULL]) {
+                NvShader *unknown = [NvShader new]; unknown->rf.nfc = 2;
+                shader_projection_proof(unknown, @{@"fetch":@{@"primitive_gradients":invalid}}, 1);
+                CHECK(!unknown->rf.nfc && !unknown->primitive_gradients, "梯度标记不完整，不选瓦片专用入口");
+            }
+            uint64_t plain_count = g_fbr[FBR_NO_FC];
+            tile = fb_tile_try(g_tp, plain, 0, 1, nil, 1, NVN_DRAW_PRIMITIVE_TRIANGLES);
+            CHECK(!rc && !tile && g_fbr[FBR_NO_FC] == plain_count + 1, "旧版清单沿用既有的逐槽判断");
+        }
+        {
+            tex_t next = {0};
+            next.d.target = NVN_TEXTURE_TARGET_2D;
+            next.d.width = 1280; next.d.height = 720;
+            base_state(); g_pass.cw = 320; g_pass.ch = 180;
+            CHECK(fb_scr_proof(g_tp, g_tvs, 6, 0, &next, 1, -1), "开遍前：新附件匹配视口，旧遍只有四分之一宽高");
+            CHECK(!fb_scr_proof(g_tp, g_tvs, 6, 0, &next, 0, -1), "遍已开：实际画布较小，不拿附件尺寸替代");
+            S.vp[0][2] = 320; S.vp[0][3] = 180;
+            CHECK(!fb_scr_proof(g_tp, g_tvs, 6, 0, &next, 1, -1), "开遍前：只有旧遍匹配，不能用瓦片值代替采样");
+            CHECK(fb_scr_proof(g_tp, g_tvs, 6, 0, &next, 0, -1), "遍已开：仍按当前画布核对视口");
+            base_state(); S.vp[0][0] = 1;
+            CHECK(!fb_scr_proof(g_tp, g_tvs, 6, 0, &next, 1, -1), "开遍前：视口有偏移，拒绝");
+            base_state(); atomic_store(&g_origin_ll, 1);
+            CHECK(!fb_scr_proof(g_tp, g_tvs, 6, 0, &next, 1, -1), "开遍前：坐标原点不符，拒绝");
+        }
+        {
+            base_state();
+            char why[256];
+            NvShader *test = [NvShader new];
+            NSDictionary *attrs = @{@"scr_instance_uv": @[@2], @"scr_instance_attrs": @[@5, @9]};
+            NSDictionary *testJson = @{@"route":@"B", @"bindings":@[], @"raster":attrs};
+            int rc = nvn_refl_from_json(testJson, &test->rf, why, sizeof why);
+            shader_projection_proof(test, testJson, 0);
+            CHECK(!rc && test->scr_instance_uv == 4 && test->scr_instance_attrs == 544 && !test->rf.scr_uv,
+                  "逐实例条件和无条件屏幕坐标分别读取（%s）", why);
+            S.nattr = 10; S.nstream = 3; S.poly.mode = NVN_POLYGON_MODE_FILL;
+            S.attr[5] = (va_st){.stream=1, .fmt=NVN_FORMAT_RGBA32F};
+            S.attr[9] = (va_st){.stream=2, .fmt=NVN_FORMAT_RGBA32F};
+            S.stream[1] = (vs_st){.stride=16, .divisor=1};
+            S.stream[2] = (vs_st){.stride=32, .divisor=2};
+            const int tri = NVN_DRAW_PRIMITIVE_TRIANGLES;
+            CHECK(instance_uv_ok(test, 2, tri), "三角形的两个条件输入都按实例取");
+            CHECK(fb_scr_proof(g_tp, test, 2, 0, NULL, 0, tri), "同一遍已开：带图元与逐实例条件的屏幕投影");
+            CHECK(!fb_scr_proof(g_tp, test, 2, 1, NULL, 0, tri), "不能把投影视为原始裁剪坐标");
+            S.vp[0][3] = 719;
+            CHECK(!fb_scr_proof(g_tp, test, 2, 0, NULL, 0, tri), "条件证明仍需整屏视口");
+            S.vp[0][3] = 720;
+            CHECK(!instance_uv_ok(test, 3, tri), "其它插值量不借用此证明");
+            CHECK(!instance_uv_ok(test, 2, NVN_DRAW_PRIMITIVE_POINTS), "点图元不可用退化三角形证明");
+            CHECK(!instance_uv_ok(test, 2, NVN_DRAW_PRIMITIVE_LINES), "线图元不可用退化三角形证明");
+            CHECK(!scr_proof(g_tp, test, 2, 0, 1, NULL), "普通投影证明不受条件标记影响");
+            S.stream[2].divisor = 0; CHECK(!instance_uv_ok(test, 2, tri), "有一项逐顶点取就不能省略快照");
+            S.stream[2].divisor = 1; S.nstream = 2; CHECK(!instance_uv_ok(test, 2, tri), "流尚未绑定则拒绝");
+            S.nstream = 3; S.nattr = 9; CHECK(!instance_uv_ok(test, 2, tri), "未绑定属性拒绝");
+            S.nattr = 10; S.poly.mode = NVN_POLYGON_MODE_LINE;
+            CHECK(!instance_uv_ok(test, 2, tri), "线框仍走原采样");
+            S.poly.mode = NVN_POLYGON_MODE_FILL; g_wd = 1;
+            CHECK(!instance_uv_ok(test, 2, tri), "加宽可能外推顶点，仍走原采样");
+            NvShader *bad = [NvShader new];
+            NSDictionary *invalid = @{@"scr_instance_uv": @[@2], @"scr_instance_attrs": @[@5, @17]};
+            NSDictionary *badJson = @{@"route":@"B", @"bindings":@[], @"raster":invalid};
+            rc = nvn_refl_from_json(badJson, &bad->rf, why, sizeof why);
+            shader_projection_proof(bad, badJson, 0);
+            CHECK(!projection_mask(@[@1, @2.5], 16) && !projection_mask(@[@YES], 16) &&
+                  !projection_mask(@[@(-1)], 16) && !projection_mask(@[], 16), "不把部分有效的属性表当作证明");
+            NvShader *missing = [NvShader new];
+            shader_projection_proof(missing, @{@"raster":@{@"scr_instance_uv":@[@2]}}, 0);
+            CHECK(!missing->scr_instance_uv && !missing->scr_instance_attrs, "缺少输入属性时不接受按实例的投影");
+            CHECK(!rc && !bad->scr_instance_uv && !bad->scr_instance_attrs, "无效属性不可丢一项后继续证明");
+        }
         base_state(); CHECK(scr_proof(g_tp, g_tvs, 6, 0, 0, NULL) == 1, "正例：左上角原点、无 swizzle、视口满、locn6 屏幕坐标 → 可证");
         base_state(); CHECK(scr_proof(g_tp, g_tvs, 5, 0, 0, NULL) == 0, "插值量 locn5 没有屏幕坐标事实 → 不证");
         base_state(); atomic_store(&g_origin_ll, 1); CHECK(scr_proof(g_tp, g_tvs, 6, 0, 0, NULL) == 0, "左下角原点（视口上下翻转）→ 不证");
@@ -51,7 +157,7 @@ int main(void) {
             WD_STATE(); g_wd = 0; CHECK(scr_proof(g_tp, g_tvs, 6, 0, 1, &a) == 0, "满屏没在加宽（g_wd 0）→ 不证");
             WD_STATE(); S.vp[0][3] = 899; CHECK(scr_proof(g_tp, g_tvs, 6, 0, 1, &a) == 0, "视口比附件游戏尺寸少一行 → 不证");
             WD_STATE(); S.vp[0][1] = 225; CHECK(scr_proof(g_tp, g_tvs, 6, 0, 1, &a) == 0, "视口原点不在 0,0 → 不证");
-            WD_STATE(); g_pass.rs = 0.5; CHECK(scr_proof(g_tp, g_tvs, 6, 0, 1, &a) == 0, "内部分辨率缩放中（画布单位另算）→ 不证");
+            WD_STATE(); g_pass.rs = (rs_xy_t){0.5, 0.5}; CHECK(scr_proof(g_tp, g_tvs, 6, 0, 1, &a) == 0, "内部分辨率缩放中（画布单位另算）→ 不证");
             WD_STATE(); g_pass.ch = 900; S.vp[0][3] = 900; CHECK(scr_proof(g_tp, g_tvs, 6, 0, 1, &a) == 1, "画布没加宽、视口盖满画布 → 照原规则可证");
             WD_STATE(); atomic_store(&g_origin_ll, 1); CHECK(scr_proof(g_tp, g_tvs, 6, 0, 1, &a) == 0, "满屏视口但左下角原点 → 不证");
             #undef WD_STATE

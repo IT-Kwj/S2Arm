@@ -45,6 +45,10 @@ static uint64_t g_ca_base, g_va_cap = 64ull << 30; static int g_ca_cut;   // 命
 static uint64_t g_snap_below;   // 即时存档（iOS）：命令记录区放在窗口下方宿主保留段底部时的长度（0 = 没放那里）。11-20 起不再为它从窗口里让、不扩宿主段，只在宿主段本来就够大时切（s2a_snap_arena_place）
 static uint64_t g_snap_out;     // 即时存档（iOS）、窗口放不下标准布局：命令记录区 + 虚拟池区放在窗口所在空洞之外的这处（0 = 没放）
 #endif
+#define CMD_ARENA (1ull << 30)
+#define VP_ARENA (64ull << 30)
+static uint64_t g_ca_used, g_va_used;   // 命令记录区 / 虚拟池区已切出的字节（定义提前：reserve_late_ 重占前要核「还没人切过」）
+static int g_ca_done;   // cmd_arena_reserve 占过（只占一次；多款容器起宿主前放掉占位重占时连它一起放掉、清零重占，见 reserve_late_）
 static uint64_t g_snap_squeeze;   // 即时存档（iOS；Mac 不让，恒 0）：快照区让窗口时窗口少了多少（0 = 没让）。被让掉的那段 = [窗口末, 窗口末 + 它)，见 s2a_snap_needwin_hit
 static uint64_t g_keep_lo;   // 放不下标准布局时窗口下方留给宿主的那段起点（0 = 没有）：Mac 复现 iPhone 约束时不占它（iphone_va_fence）
 static uint64_t g_res;       // 起局时预留的大小（收尾部前的 g_size）：「还给系统 / 交尾部分配的那段」= [g_base + g_size, g_base + g_res)
@@ -1568,12 +1572,14 @@ uint64_t s2a_window_need_or_placeholder(uint64_t need, int empty) { return !need
 //   窗口之上 29.6 GB 全被围成别名区伸出段，宿主只剩低区约 400 MB、GC 不设上限，开局即崩（D-XJC2 / D-35WP / D-BSA9 / D-634Z / D-C9GV，0.7.0–0.7.3）
 int s2a_window_ctr_placeholder(int ctr, int empty, uint64_t need, int astype, int late) { return !late && ctr && (empty || astype == CTR_AST_MIXED ? !need : need && astype == 3); }
 // 起宿主前核占位窗口（纯函数，t_vawin_container 测）：真实的款装进占位窗口行不行 → 1 = 留着（只换回真实需求），0 = 放掉按真实的款重占。
-//   36 位款要 2^36 一带的空洞（占位按 39 位占的）；真实应用池要窗口下方少留宿主（小内存 iPad：本可以多给窗口）——这两种按真实的款重占，同改动前；
-//   真实需求 0（还是没有可算的款）也留着，等下一次
+//   36 位款要 2^36 一带的空洞（占位按 39 位占的）→ 重占；真实需求 0（还是没有可算的款）留着，等下一次。
+//   类型 3：窗口下方宿主段按选中这款定（s2a_window_host_below_for_pool：本款学到的跨度、应用池），占位时留的（below_now，不含即时存档让出的那段）跟它不一样就重占。
+//   12-15 一款 Switch 2 大型 3D 游戏（池 9 GiB）：原判据只在「该留的更少」（小内存 iPad）时重占，该留的更多时照留占位——多款容器里它按本款该留 46080 MB、实际 9216 MB，
+//   游戏走整份标准布局（跨度 32829 MB；单款容器 13254 MB）、GC 落按需 704 MB 档；iPhone 实机同存档同场景多款容器 11–13 帧，单款容器 39–50 帧
 int s2a_window_late_keep(uint64_t now, int astype, uint64_t below_now, uint64_t below_real) {
     if (!now) return 1;
     if (astype != 3) return 0;
-    return below_real >= below_now;
+    return below_real == below_now;
 }
 static int astype_of(const char *npdm) {   // main.npdm 的地址空间类型（同 svc_mem.c npdm_read：+0x0C 位 1–3，只读头 16 字节）；读不到 / 不是 META 为 -1
     uint8_t h[0x10]; int fd = npdm && npdm[0] ? open(npdm, O_RDONLY) : -1; ssize_t n = fd >= 0 ? read(fd, h, sizeof h) : -1; if (fd >= 0) close(fd);
@@ -1953,7 +1959,7 @@ static int reserve_late_(void) {
         uint64_t now = need_from_npdm();
         if (!now && g_ctr_empty) { LOG("地址窗口：起宿主前容器里仍没有可算的游戏，占位窗口留着"); return g_ok; }
         g_placeholder = 0;
-        uint64_t below_now = g_ok && g_base > g_keep_lo ? g_base - g_keep_lo : 0;
+        uint64_t below_now = g_ok && g_base > g_keep_lo + g_snap_squeeze ? g_base - g_keep_lo - g_snap_squeeze : 0;   // 不含即时存档让出的那段：重占时按同样规则再让
         uint64_t below_real = s2a_window_host_below_for_pool(g_fit, g_span_learned, s2a_window_container_pool());
         if (g_ok && s2a_window_late_keep(now, npdm_astype(), below_now, below_real)) {
             LOG("地址窗口：构造期占位占的窗口 %#llx +%llu MB 留着，导入的款要 %llu MB（下方宿主 %llu MB，按本款应 %llu MB），选了游戏再按本款学到的跨度收窄",
@@ -1963,8 +1969,22 @@ static int reserve_late_(void) {
         }
         LOG("地址窗口：构造期占位窗口不合导入的款（地址空间类型 %d、下方宿主 %llu MB、按本款应 %llu MB、%s），放掉按导入的款重占",
             npdm_astype(), (unsigned long long)(below_now >> 20), (unsigned long long)(below_real >> 20), g_ok ? "占位窗口占到了" : "占位窗口没占成");
+        // 命令记录区 + 虚拟池区（即时存档）构造期跟着占位窗口放在宿主段底部 / 窗口外：不放掉的话它把空洞切成两段，重占只能从它上面起，
+        //   宿主段剩 0（12-15 iPhone 实机：按本款应留 46080 MB，重占后 [C# 初始化后] 窗口下方只有这 3072 MB、空 0 MB，45 秒后游戏崩在 main+0x1116a4 取址 0x18）。
+        //   起宿主前还没人切过它就一起放掉，按重占后的布局再放；已切过（不该发生）就不重占，占位窗口照留
+        if (g_ca_base && (g_ca_used || g_va_used)) {
+            LOG("【红】地址窗口：命令记录区 %#llx 起宿主前已切过（命令 %llu、虚拟池 %llu 字节），不能跟着重占；占位窗口照留",
+                (unsigned long long)g_ca_base, (unsigned long long)g_ca_used, (unsigned long long)g_va_used);
+            g_need = now; return g_ok;
+        }
         if (g_ok) munmap((void *)g_base, g_res);
-        g_ok = 0; g_base = g_size = g_res = 0; g_need = 0;
+        if (g_ca_base) munmap((void *)g_ca_base, CMD_ARENA + g_va_cap);
+        if (g_snap_squeeze) { void (*band)(uint64_t, uint64_t) = (void (*)(uint64_t, uint64_t))dlsym(RTLD_DEFAULT, "s2a_far_squeeze_band"); if (band) band(0, 0); }
+        g_ok = 0; g_base = g_size = g_res = 0; g_need = 0; g_snap_squeeze = 0;   // 让不让、让多少按重占那次重定
+        g_ca_base = 0; g_ca_cut = 0; g_va_cap = VP_ARENA; g_ca_done = 0;
+#if !TARGET_OS_OSX
+        g_snap_below = g_snap_out = 0;
+#endif   // 命令记录区放哪也按重占那次重定（vawin_reserve 里 cmd_arena_reserve 再占）
         cap_dead_release(); snap_guard_drop(); vawin_reserve();
         return g_ok;
     }
@@ -1989,11 +2009,10 @@ static int reserve_late_(void) {
 //   块原先 mmap(NULL) 落在内核挑的低区，回放进程同址常被它自己的库 / 堆 / Metal 占着（7df29fdfc 后回放全红）；放窗口尾部也不够：窗口放不下标准布局的款没有尾部（11-05 哆啦A梦 1350 高，尾部 0 MB）。
 //   所以录 / 放两种进程（S2A_CMD_ARENA=1 也开，给单测用）在构造期、窗口之后再占一块 CMD_ARENA：2^39 之上（客体地址够不着）、地址上限以下最高的空洞，同一台机器同一个宿主两次起进程落在同一处。
 //   录的进程按顺序切块（s2a_cmd_arena_map）；放的进程只占不切（切了会占掉要放回的地址），回放按映射段 MAP_FIXED 放回。其余进程不占，命令记录照旧 mmap(NULL)
-#define CMD_ARENA (1ull << 30)
+// CMD_ARENA 定义在文件头（reserve_late_ 也用）
 // 紧接着同一块保留里再放 VP_ARENA 给虚拟池（graphics/nvn hle_nvn.c vpool_reserve）：虚拟池各有一段自己的地址（贴图 / 缓冲地址 = 池基址 + 偏移，写在游戏内存里），
 //   原先 mmap(NULL) 落在内核挑的低区，回放进程同址占不回（11-05 旷野之息唯一的虚拟池 0x131310000+0x7300000，回放读到别的映射或 SIGBUS 在 pkg_upload）。只给地址、不建页
-#define VP_ARENA (64ull << 30)
-static uint64_t g_ca_used, g_va_used;   // g_ca_base / g_ca_cut / g_va_cap 定义在上面（s2a_window_snap_late 要用）
+// VP_ARENA 定义在文件头
 static pthread_mutex_t g_ca_mu = PTHREAD_MUTEX_INITIALIZER;
 // 即时存档开关与快照清单读取的弱缺省（快照关、没有清单）：宿主与 iOS 壳链着 snapsw.c / snapshot.c，用它们的正式定义；
 //   只编 vawin.c 的地址窗口单测（runtime/tests/mk/vawin*.mk、guest_file*.mk、ios_prewarm.mk 共 18 份）不链快照模块，取这里的缺省（同 egl.m s2a_gl_first_use 的写法）
@@ -2170,7 +2189,7 @@ int s2a_window_replay_retake(void) {   // host_main.c 在帧回放分支（Mac�
     return win_retake(mwb, mws, 0, 0, "帧回放", "录像", "回放会报红退出");
 }
 static void cmd_arena_reserve(void) {   // 占窗口那一步在围栏前调；窗口没占到提前返回的路径由 vawin_boot 补调（只占一次）
-    static int done; if (done++) return;
+    if (g_ca_done++) return;
 #if !TARGET_OS_OSX
     // 开关读数放在最前（11-22 0.6.8 候选冒烟 ③f）：下面「窗口外 / 宿主段底部」两条放法都提前返回，原先这行只在通用路径打，快照真开着的局反而没有读数
     LOG("即时存档：开关 %s（依据 %s）", s2a_snap_mode() ? "开" : "关", s2a_snap_source());

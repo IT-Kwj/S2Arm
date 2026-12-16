@@ -173,6 +173,15 @@
 "vpad.layout.2d" = "2D layout";
 "vpad.layout.2d.note" = "Bigger D-pad with diagonals, no sticks; for side-scrollers and pixel games";
 "vpad.layout.err.builtin" = "default / touch are built-in layouts; save as a new layout instead";
+"vpad.layout.err.global" = "This app holds a single game, so there is no default layout for all games";
+"vpad.global.following" = "This game: uses the default layout for all games";
+"vpad.global.following.note" = "Changing buttons here changes this game only";
+"vpad.global.own" = "This game: its own layout";
+"vpad.global.make" = "Make default for all games";
+"vpad.global.make.note" = "Games you haven't customised use this; customised games keep theirs";
+"vpad.global.follow" = "Restore default";
+"vpad.global.follow.note" = "This game goes back to the default for all games; its own layout is kept as a backup";
+"vpad.error.globalNotSaved" = "The default layout wasn't saved";
 "vpad.layout.err.buttonCount" = "All 14 buttons are required; LS/RS may be added";
 "vpad.layout.err.buttonFields" = "Invalid button fields, ranges or IDs; IDs must be unique";
 "vpad.layout.err.buttonMissing" = "Required buttons are missing";
@@ -925,3 +934,5 @@
 "onphonePack.note.noPrecompile" = "No shaders were precompiled this time, so the first play will stutter. Reason: %s";
 "onphonePack.bg.title" = "Packing “%@”";
 "onphonePack.bg.subtitle" = "%@ · %d%% overall";
+"library.importWait.title" = "Importing new files";
+"library.importWait.body" = "The game files you just added are being imported. The game will start automatically when it's done, with the new version.";

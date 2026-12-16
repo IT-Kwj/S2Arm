@@ -214,7 +214,31 @@ def compare(name, got_path):
         if k not in g: bad.append('%s：档案 %r / 生成的没有这项' % (k, v)); continue   # null 也算：值不知道，但这项该现查到
         if v is None: skipped += 1; continue
         if g[k] != v: bad.append('%s：档案 %r / 生成 %r' % (k, v, g[k]))
-    extra_queried = {'.vulkan.features.hostQueryReset', '.vulkan.features.pipelineCreationCacheControl'}
+    extra_queried = {
+        '.vulkan.features.hostQueryReset',
+        '.vulkan.features.pipelineCreationCacheControl',
+        '.vulkan.features.graphicsPipelineLibrary',
+        '.vulkan.features.extendedDynamicState',
+        '.vulkan.features.extendedDynamicState2',
+        '.vulkan.features.extendedDynamicState2LogicOp',
+        '.vulkan.features.extendedDynamicState2PatchControlPoints',
+        '.vulkan.features.extendedDynamicState3DepthClampEnable',
+        '.vulkan.features.extendedDynamicState3PolygonMode',
+        '.vulkan.features.extendedDynamicState3RasterizationSamples',
+        '.vulkan.features.extendedDynamicState3SampleMask',
+        '.vulkan.features.extendedDynamicState3AlphaToCoverageEnable',
+        '.vulkan.features.extendedDynamicState3AlphaToOneEnable',
+        '.vulkan.features.extendedDynamicState3LogicOpEnable',
+        '.vulkan.features.extendedDynamicState3ColorBlendEnable',
+        '.vulkan.features.extendedDynamicState3ColorBlendEquation',
+        '.vulkan.features.extendedDynamicState3ColorWriteMask',
+        '.vulkan.features.extendedDynamicState3DepthClipEnable',
+        '.vulkan.features.extendedDynamicState3DepthClipNegativeOneToOne',
+        '.vulkan.features.vertexInputDynamicState',
+        '.vulkan.features.dynamicRendering',
+        '.vulkan.properties.graphicsPipelineLibraryFastLinking',
+        '.vulkan.properties.graphicsPipelineLibraryIndependentInterpolationDecoration',
+    }
     if z(want['vulkan']['extensions'].get('VK_KHR_vertex_attribute_divisor')) > 0:
         # Older archives did not query the KHR divisor feature and properties.
         extra_queried.update({

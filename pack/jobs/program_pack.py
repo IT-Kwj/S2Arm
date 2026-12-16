@@ -121,7 +121,7 @@ def build(c, gid, *, kit=None, shell=None, info=None, banner=None, platform="ios
         if got.get("gid") != gid:
             raise Failure(f"程序件 {kit} 的程序号是 {got.get('gid')}，不是 {gid}", code="job_failed")  # 非玩家句
         import core
-        (out / META).write_text(json.dumps(dict(info, name=got.get("name", ""), display_version=got.get("display_version", ""),
+        (out / META).write_text(json.dumps(dict(info, name=got.get("name", ""), names=got.get("names") or {}, display_version=got.get("display_version", ""),
                                                 image_sha256=_sha(out / image_name(gid)), **core.packed_by(c.engine)), ensure_ascii=False), encoding="utf-8")   # 出包版本记在出程序的这一刻：键没变复用的旧包照旧是当初那版出的
         (out / KEY).write_text(key, encoding="utf-8")
         if dest.exists():
@@ -139,6 +139,8 @@ def catalogue(gid, meta, image, team):
     out = dict(schema=SCHEMA, title_id=gid, name=meta.get("name", ""), display_version=meta.get("display_version", ""),
                host_abi=meta["host_abi"], chain=meta["chain"], rewriter_id=meta.get("rewriter_id", ""),
                image=image_name(gid), image_sha256=_sha(image), team=team)
+    if meta.get("names"):   # 各语言标题（ship_ext program）：手机 App 游戏库按界面语言选，没有就用 name
+        out["names"] = meta["names"]
     out.update({k: meta[k] for k in PACKED_BY if meta.get(k)})   # 出包版本（build 时记的；没记 = 本字段之前出的包，手机起局写「未记」）
     if (Path(image).parent / "Games" / gid / "icon.jpg").is_file():
         out["icon"] = f"Games/{gid}/icon.jpg"

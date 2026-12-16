@@ -1,5 +1,6 @@
 // 预热调度：见 nvn_warm.h 的合同。一个后台线程按「先程序、后管线」的顺序把清单喂完。
 #include "../../../runtime/include/s2a_mono_wait.h"
+#include "nvn_warm_burst.h"
 #include "nvn_warm.h"
 #include "nvn_diag.h"
 #include "nvn_vk_prog_warm.h"
@@ -28,6 +29,9 @@
 #define WARM_PIPE_RETRY_MS 5000    // 管线：等程序发布，正常只差毫秒级
 #define WARM_SAVE_MS 30000          // 定期落盘：进程被强杀时最后一次 Stop 不会来，清单不能只靠收尾写
 #define WARM_FIRST_SAVE_MS 10000    // 第一次定期落盘（本局前面的记录先落地，别都压在 30 秒之后）
+#define WARM_BURST_QUIET_MS 2000    // 成批新配方后：安静这么久（没再收新配方）就落盘，不等 30 秒周期（nvn_warm_burst.h）
+#define WARM_BURST_GAP_MS 5000      // 离上次落盘至少这么久
+#define WARM_BURST_MIN 16           // 自上次落盘新收至少这么多条才算一批
 #define WARM_IDLE_MS 250            // 清单做完之后线程留在原地等 Stop 的睡眠粒度（它还要负责定期落盘）
 // Stop 的统一截止（nvn_warm.h 合同：交互调用方只等 ≤500 毫秒；会话硬界限 700 毫秒，见 nvk_session.h）。
 // 三段各自有上限，加起来不越过统一截止：① 等线程走到退出点 ② 后台构建静默 ③ 等清单落盘完成。
@@ -246,6 +250,38 @@ static void warm_persist(int stopping, const char *tag) {
              (unsigned long long)ps.recorded, (unsigned long long)qs.recorded);
 }
 
+// 协调线程每轮调一次：到 30 秒周期就定期落盘；没到但「自上次落盘清单新内容成了一批、且安静了」就提前落一次
+//   新内容 = 程序清单载荷变更（stats.changed：新收 / 改写，只碰热度的不算）+ 管线新配方（stats.recorded：只在清单里没有时加）。
+//   两份都算：安卓上有的游戏管线配方整局只有二十来条，新内容几乎全在程序清单（真机一局 30 秒内新增上千条），只数管线就永远凑不成一批
+//   （bench / 玩家直接杀进程没有停局：进新区域那一批首遇管线若落在最后一个 30 秒里，下一局清单里没有它们，照样现建、照样卡）。
+//   两种落盘都把 burst.saved 推到当时的条数。成批那次一定打一行（真机按这一行的时刻和条数核成批首遇落了盘）。
+struct warm_save_clock { int64_t next_save, last_save; int burst_on; struct warm_burst burst; };
+// gpl = 这一处要连带落 GPL 子库清单（忙循环；空闲分支每轮自己落，传 0）
+static void warm_tick_save(int64_t now, struct warm_save_clock *sv, struct nvk_gfx_warm_plan *gfx, int gpl) {
+    struct nvk_prog_warm_stats ps;
+    struct nvk_pipe_warm_stats qs;
+    memset(&ps, 0, sizeof ps);
+    memset(&qs, 0, sizeof qs);
+    nvk_prog_warm_stats(&ps);
+    nvk_pipe_warm_stats(&qs);
+    const uint64_t news = ps.changed + qs.recorded;
+    if (now >= sv->next_save) {
+        sv->next_save = now + WARM_SAVE_MS;
+        warm_persist(0, "定期");
+    } else if (sv->burst_on && warm_burst_due(&sv->burst, news, now, sv->last_save, WARM_BURST_QUIET_MS, WARM_BURST_GAP_MS, WARM_BURST_MIN)) {
+        sv->next_save = now + WARM_SAVE_MS;
+        warm_persist(0, "成批新配方后");
+        warm_log("nvk warm 成批新配方提前落盘：本局清单新内容 %llu 条（程序 %llu、管线 %llu；上次落盘时 %llu 条），不等 30 秒周期",
+                 (unsigned long long)news, (unsigned long long)ps.changed, (unsigned long long)qs.recorded, (unsigned long long)sv->burst.saved);
+    } else {
+        return;
+    }
+    sv->last_save = now;
+    warm_burst_saved(&sv->burst, news);
+    nvk_gfx_warm_persist(gfx);
+    if (gpl) nvk_gpl_warm_persist();
+}
+
 // 停局落盘：由落盘者（预热线程退出前 / 一次性 saver）调用；完成后置标志并唤醒 Stop 的等待者。
 // Stop 侧只等 g_saved，不做任何文件动作。
 static void warm_persist_stop(void) {
@@ -327,6 +363,7 @@ static void *warm_main(void *unused) {
     g_t0 = warm_now_ms();
     atomic_store(&g_wp_t0, warm_now_ns());
     struct nvk_gfx_warm_plan *gfx = NULL;
+    int gpl_warm_active = 0, gpl_warm_sealed = 0;
     int loaded = warm_load();
     if (loaded == -1) {   // 载入重试期间就收到 Stop：照常落盘退出（清单落盘归本线程）
         warm_log("nvk warm：载入清单时收到 Stop，清单没载入");
@@ -341,7 +378,9 @@ static void *warm_main(void *unused) {
     // 先做上一局真用过的清单，最后才做包内配方：配方是整包的、冷编可达数分钟（真机 01002B00111A2000 有 1600 条以上，7 分钟没做完），
     //   排在前面时清单整局轮不到，玩家走到的场景照样当场编。新装的第一局没有清单，直接从配方开始。
     //   配方期间照常定期落盘，进程被强杀也不丢本局前面的记录。
-    int64_t next_save = g_t0 + WARM_FIRST_SAVE_MS;
+    // 成批新配方后尽快落盘（nvn_warm_burst.h；开关 nvk_warm_burst_save，缺省 1，局内只读一次）
+    struct warm_save_clock sv = { .next_save = g_t0 + WARM_FIRST_SAVE_MS, .last_save = warm_now_ms(),
+                                  .burst_on = nvn_plat_flag("nvk_warm_burst_save", 1) != 0 };
     int gfx_count = 0, gfx_at = -1;   // -1 = 包内配方还没打开（上一局清单做完才打开）
     struct nvk_prog_rec pr;
     struct nvk_pipe_rec qr;
@@ -351,6 +390,8 @@ static void *warm_main(void *unused) {
     int prog_budget = loaded < 0 ? 0 : nvk_prog_warm_pending();
     int pipe_budget = loaded < 0 ? 0 : nvk_pipe_warm_pending();
     int alias_budget = loaded < 0 ? 0 : nvk_prog_warm_alias_pending();   // 同内容组的变体程序（清单 rec.alias，开局冻结）：代表与管线都取完才取
+    // 清单冻结后、第一次发布程序前启动。标记已命中或两种来源均为空时不建池。
+    gpl_warm_active = nvk_gpl_warm_start(prog_budget > 0 || alias_budget > 0, warm_gfx_stopping, NULL);
     int prog_done = loaded < 0 ? 1 : 0, idle_rounds = 0, drained = 0;
     if (loaded >= 0) {   // 进度：本局预热集（开局冻结的这批）就是宿主看到的 total
         atomic_store(&g_wp_total, (long)prog_budget + pipe_budget);
@@ -405,6 +446,11 @@ static void *warm_main(void *unused) {
         }
         // 第三遍：管线（代表程序与变体程序全部发布之后才开始，顺序由这份循环保证）。
         if (!did && prog_done && (!g_alias_first || alias_budget <= 0)) {
+            if (gpl_warm_active && !gpl_warm_sealed) {
+                // programs-v6 与变体均已送完：封口 GPL warm 队列（0-file 冷局立即 skip=no_pairs，有 TSV 对则续跑）
+                nvk_gpl_warm_seal();
+                gpl_warm_sealed = 1;
+            }
             if (pipe_budget > 0 && nvk_pipe_warm_take(&qr)) {
                 pipe_budget--;
                 int rc = nvk_pipe_warm_build(&qr);
@@ -469,26 +515,23 @@ static void *warm_main(void *unused) {
             if (!drained) (void)wp_sample(warm_now_ns(), warm_rows_done());   // 没人读时速率窗口也往前走（同 iOS）
             if (!drained && now - last_log >= WARM_LOG_MS) { last_log = now; warm_progress("进度"); }
             // 定期落盘：玩家直接杀进程时没有 Stop，本局记录靠这一步落盘（文件有界，原子写；
-            // 只有载荷变更才写盘，热度可等停局保存）。
-            if (now >= next_save) {
-                next_save = now + WARM_SAVE_MS;
-                warm_persist(0, "定期");
-                nvk_gfx_warm_persist(gfx);
-            }
+            // 只有载荷变更才写盘，热度可等停局保存）。成批新配方安静后提前落一次（warm_tick_save）。
+            warm_tick_save(now, &sv, gfx, gpl_warm_active);
         }
         continue;
 idle:
+        if (gpl_warm_active && !gpl_warm_sealed) {
+            nvk_gpl_warm_seal();
+            gpl_warm_sealed = 1;
+        }
+        if (gpl_warm_active) nvk_gpl_warm_persist();
         if (!did) {
             (void)warm_sleep_or_stop(WARM_IDLE_MS);
-            int64_t now = warm_now_ms();
-            if (now >= next_save) {
-                next_save = now + WARM_SAVE_MS;
-                warm_persist(0, "定期");
-                nvk_gfx_warm_persist(gfx);
-            }
+            warm_tick_save(warm_now_ms(), &sv, gfx, 0);
         }
     }
 stopped:
+    if (gpl_warm_active) nvk_gpl_warm_stop();
     nvk_gfx_warm_end(gfx);
     warm_exit_stop();
     return NULL;

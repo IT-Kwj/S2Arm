@@ -142,6 +142,15 @@
 "vpad.layout.2d" = "2D 配置";
 "vpad.layout.2d.note" = "十字鍵放大、可按斜角，沒有搖桿，適合橫向捲軸和像素遊戲";
 "vpad.layout.err.builtin" = "default / touch 是內建方案，請另存為新方案";
+"vpad.layout.err.global" = "這個 App 只裝了一款遊戲，沒有「全部遊戲的預設佈局」";
+"vpad.global.following" = "本款：跟著全部遊戲的預設佈局";
+"vpad.global.following.note" = "在這款裡改按鍵，只改這一款";
+"vpad.global.own" = "本款：單獨的佈局";
+"vpad.global.make" = "設為全部遊戲的預設";
+"vpad.global.make.note" = "沒單獨改過的遊戲都用這套；單獨改過的照舊";
+"vpad.global.follow" = "恢復預設";
+"vpad.global.follow.note" = "這款改回跟著全部遊戲的預設；自己的佈局留一份備份";
+"vpad.error.globalNotSaved" = "預設佈局沒存上";
 "vpad.layout.err.buttonCount" = "需要完整的 14 個按鍵，可另外提供 LS/RS";
 "vpad.layout.err.buttonFields" = "按鍵欄位、範圍或編號無效，且編號不可重複";
 "vpad.layout.err.buttonMissing" = "缺少必要按鍵";
@@ -925,3 +934,5 @@
 "onphonePack.note.noPrecompile" = "本次沒有預編，首次遊玩會卡頓，原因：%s";
 "onphonePack.bg.title" = "正在出包：「%@」";
 "onphonePack.bg.subtitle" = "%@ · 總進度 %d%%";
+"library.importWait.title" = "正在匯入新檔案";
+"library.importWait.body" = "你剛放進來的遊戲檔案正在匯入，匯入完會自動開始，玩到的是新版本。";

@@ -172,6 +172,15 @@
 "vpad.layout.2d" = "Diseño 2D";
 "vpad.layout.2d.note" = "Cruceta ampliada con diagonales, sin sticks; para juegos de desplazamiento lateral y píxeles";
 "vpad.layout.err.builtin" = "default / touch son diseños integrados; guarda como un diseño nuevo en su lugar";
+"vpad.layout.err.global" = "Esta app solo tiene un juego, así que no hay diseño predeterminado para todos los juegos";
+"vpad.global.following" = "Este juego: usa el diseño predeterminado de todos los juegos";
+"vpad.global.following.note" = "Cambiar botones aquí solo cambia este juego";
+"vpad.global.own" = "Este juego: su propio diseño";
+"vpad.global.make" = "Predeterminado para todos los juegos";
+"vpad.global.make.note" = "Los juegos sin personalizar lo usan; los personalizados conservan el suyo";
+"vpad.global.follow" = "Restaurar predeterminado";
+"vpad.global.follow.note" = "Este juego vuelve al predeterminado de todos los juegos; su propio diseño se guarda como copia";
+"vpad.error.globalNotSaved" = "No se guardó el diseño predeterminado";
 "vpad.layout.err.buttonCount" = "Se requieren los 14 botones; LS/RS pueden añadirse";
 "vpad.layout.err.buttonFields" = "Campos, rangos o identificadores de botones no válidos; los identificadores deben ser únicos";
 "vpad.layout.err.buttonMissing" = "Faltan botones requeridos";
@@ -919,3 +928,5 @@
 "onphonePack.note.noPrecompile" = "Esta vez no se precompilaron los sombreadores; la primera partida irá a tirones. Motivo: %s";
 "onphonePack.bg.title" = "Empaquetando «%@»";
 "onphonePack.bg.subtitle" = "%@ · %d%% en total";
+"library.importWait.title" = "Importando archivos nuevos";
+"library.importWait.body" = "Se están importando los archivos de juego que acabas de añadir. El juego empezará automáticamente con la nueva versión al terminar.";

@@ -328,6 +328,7 @@ static int feedback_borrow(struct nvn_gpu_cmd_s *c) {
         f->view = o->view; f->snap = o->snap; f->snap_src = o->snap_src; f->epoch = o->epoch; f->epoch_cs = o->epoch_cs; f->pass_serial = o->pass_serial; f->wseq = o->wseq; f->borrowed = 1;
         __atomic_fetch_add(&g_fbbar[o->pass_serial == c->fb_pass_serial ? FBB_BORROW_SAME : FBB_BORROW_CROSS], 1, __ATOMIC_RELAXED);
     }
+    c->feedback_borrowed = 1;
     pthread_spin_unlock(&g_fbw_lk);
     return 1;
 }
@@ -336,7 +337,7 @@ static int feedback_restart(struct nvn_gpu_cmd_s *c, uint16_t read_mask, int cop
     // 读回时并回原槽（occl_spare_*），样本数连续。不截断查询后假报成功：续段槽要不到（保险丝到顶 / 分配或建池失败）时，
     // 只这一个查询续不下去（occl_spare_reserve 已记下，它的读数按未完成处理），拆通道照做、整段不失败。
     // occl_spare_reserve 只在主机侧预留、不录命令，所以放在拆通道之前。
-    const int pending = c->pending_pass.renderPass != VK_NULL_HANDLE;
+    const int pending = c->pending_pass_on != 0;
     const int reuse = pending && c->feedback_read_mask == read_mask;
     const int32_t occ = c->q_active;
     struct occl_cont cont = {0};
@@ -363,6 +364,7 @@ static int feedback_restart(struct nvn_gpu_cmd_s *c, uint16_t read_mask, int cop
     if (reuse) {
         // 仍是同一组附件与 LOAD/STORE。快照拷贝已把源恢复为 GENERAL，首绘使用原先保活的 framebuffer。
         c->pending_pass.renderArea = (VkRect2D){{0, 0}, {d.w, d.h}};
+        c->pending_dyn_ri.renderArea = (VkRect2D){{0, 0}, {d.w, d.h}};
         c->pass_desc.area_w = c->pass_desc.area_h = 0;
     } else {
         pass_begin_held(c, &d, 1);
@@ -388,12 +390,14 @@ static void feedback_discard_draw(struct nvn_gpu_cmd_s *c) {
     last->next = NULL;
     c->feedback = c->feedback_stop;
     c->feedback_sets = 0;
+    c->feedback_borrowed = 0;
     feedback_free_list(first);
 }
 
 static int feedback_prepare(struct nvn_gpu_cmd_s *c, int compute) {
     c->feedback_stop = c->feedback;
     c->feedback_sets = 0;
+    c->feedback_borrowed = 0;
     if (compute || !c->feedback_on || !c->in_pass) return 1;
 
     uint64_t att_imgs[10], att_bloom = 0;

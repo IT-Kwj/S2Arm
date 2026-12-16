@@ -444,6 +444,7 @@ static void null_jump_note(ucontext_t *uc) {
 int s2a_va_short_last(uint64_t fa, int *num, uint64_t *a, uint64_t *n, uint64_t *count) __attribute__((weak));
 uint64_t s2a_guest_x18_now(void) __attribute__((weak));   // thread.c
 int s2a_phys_unmap_hit(uint64_t fa, uint64_t *a, uint64_t *n, uint64_t *back, uint64_t *ago_ms, uint64_t *total) __attribute__((weak));   // svc_mem.c
+int s2a_snap_region_at(uint64_t a, uint64_t *lo, uint64_t *hi, uint32_t *prot) __attribute__((weak));   // snapshot.c（苹果平台；D-CC27 映射对账）
 static void fault_region_note(int sig, siginfo_t *si, ucontext_t *uc) {
     if (sig != SIGBUS && sig != SIGSEGV) return;
     uint64_t fa = (uint64_t)(uintptr_t)si->si_addr, esr = uc->uc_mcontext->__es.__esr; const char *rw = (esr >> 6 & 1) ? "写" : "读";
@@ -458,6 +459,11 @@ static void fault_region_note(int sig, siginfo_t *si, ucontext_t *uc) {
             LOG("出事地址 %#llx 在游戏自己解除的物理映射段里：倒数第 %llu 次 UnmapPhysicalMemory %#llx +%#llx（%llu ms 前；本局共解除 %llu 次）——游戏拿着已释放内存的指针",
                 (unsigned long long)fa, (unsigned long long)back, (unsigned long long)a, (unsigned long long)n, (unsigned long long)ago, (unsigned long long)total);
         else if (s2a_phys_unmap_hit) LOG("出事地址 %#llx 不在最近 %llu 次 UnmapPhysicalMemory 的段里（本局共解除 %llu 次）", (unsigned long long)fa, (unsigned long long)(total < 32 ? total : 32), (unsigned long long)total); }
+    {   // 恢复局：出事地址在快照那一刻是什么（D-CC27：恢复后 128 MB 块从没打开、游戏读它 SIGBUS，定不了是恢复漏开还是指针本身不对）
+        uint64_t lo = 0, hi = 0; uint32_t p = 0; int k = s2a_snap_region_at ? s2a_snap_region_at(fa, &lo, &hi, &p) : -1;
+        if (k == 1) LOG("【红】出事地址 %#llx 快照时能访问：落在快照时的块 [%#llx, %#llx) 权限 %c%c%c——恢复没把它照原样打开", (unsigned long long)fa, (unsigned long long)lo,
+                        (unsigned long long)hi, p & VM_PROT_READ ? 'r' : '-', p & VM_PROT_WRITE ? 'w' : '-', p & VM_PROT_EXECUTE ? 'x' : '-');
+        else if (k == 0) LOG("出事地址 %#llx 快照时也不能访问（不在快照时的可访问块里）：不是恢复漏开，指针本身指错了地方", (unsigned long long)fa); }
     // 游戏的 x18 在线程槽里（iOS 不许用 x18，补丁区转接代码从槽里取、用完写回）：补丁区里崩时出事指针常是它（诊断#ff9a04）
     if (s2a_guest_x18_now) LOG("游戏 x18（线程槽）= %#llx", (unsigned long long)s2a_guest_x18_now());
     vm_address_t r = (vm_address_t)fa; vm_size_t sz = 0; natural_t depth = 0; vm_region_submap_info_data_64_t info; mach_msg_type_number_t cnt;

@@ -32,7 +32,10 @@
     X(vkCmdEndRendering) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkUpdateDescriptorSets) X(vkCmdBindVertexBuffers) X(vkCmdBindIndexBuffer) X(vkCmdSetViewport) X(vkCmdSetScissor) \
     X(vkCmdSetBlendConstants) X(vkCmdSetStencilReference) X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilWriteMask) X(vkCmdSetDepthBias) X(vkCmdSetLineWidth) X(vkCmdDraw) \
     X(vkCmdPushConstants) X(vkCmdDrawIndexed) X(vkCmdDrawIndirect) X(vkCmdDrawIndexedIndirect) X(vkCmdDispatch) X(vkCmdDispatchIndirect) X(vkCmdResetQueryPool) \
-    X(vkCmdWriteTimestamp) X(vkCmdBindTransformFeedbackBuffersEXT) X(vkCmdBeginTransformFeedbackEXT) X(vkCmdEndTransformFeedbackEXT) X(vkCmdDrawIndirectByteCountEXT) X(vkCmdDrawIndirectCount) X(vkCmdDrawIndexedIndirectCount) X(vkCmdBeginQuery) X(vkCmdEndQuery)
+    X(vkCmdWriteTimestamp) X(vkCmdBindTransformFeedbackBuffersEXT) X(vkCmdBeginTransformFeedbackEXT) X(vkCmdEndTransformFeedbackEXT) X(vkCmdDrawIndirectByteCountEXT) X(vkCmdDrawIndirectCount) X(vkCmdDrawIndexedIndirectCount) X(vkCmdBeginQuery) X(vkCmdEndQuery) \
+    X(vkCmdSetCullModeEXT) X(vkCmdSetFrontFaceEXT) X(vkCmdSetDepthBiasEnableEXT) X(vkCmdSetPrimitiveRestartEnableEXT) X(vkCmdSetPatchControlPointsEXT) \
+    X(vkCmdSetPolygonModeEXT) X(vkCmdSetRasterizationSamplesEXT) X(vkCmdSetDepthClampEnableEXT) X(vkCmdSetDepthClipNegativeOneToOneEXT) \
+    X(vkCmdSetDepthTestEnableEXT) X(vkCmdSetDepthWriteEnableEXT) X(vkCmdSetDepthCompareOpEXT) X(vkCmdSetDepthBoundsTestEnableEXT) X(vkCmdSetStencilTestEnableEXT) X(vkCmdSetStencilOpEXT)
 #define DQ_SYNC(X) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkAllocateCommandBuffers) X(vkResetCommandPool) X(vkQueueSubmit) X(vkQueuePresentKHR) X(vkQueueWaitIdle) X(vkDeviceWaitIdle) \
     X(vkDestroyCommandPool) X(vkFreeCommandBuffers) X(vkResetCommandBuffer)
 #define DQ_REAL(f) static PFN_##f r_##f;
@@ -467,6 +470,8 @@ typedef struct { VkBuffer b; VkDeviceSize off; VkIndexType t; } a_index;
 typedef struct { float c[4]; } a_blend;
 typedef struct { VkStencilFaceFlags f; uint32_t v; } a_stencil;
 typedef struct { float c, clamp, slope; } a_bias;
+typedef struct { uint32_t v; } a_u32;
+typedef struct { VkStencilFaceFlags f; VkStencilOp fail, pass, dfail; VkCompareOp cmp; } a_stencil_op;
 typedef struct { uint32_t a, b, c, d; int32_t e; uint32_t f; } a_draw;
 typedef struct { VkPipelineLayout l; VkShaderStageFlags st; uint32_t off, size; } a_push;
 typedef struct { VkBuffer b; VkDeviceSize off; uint32_t n, stride; } a_indirect;
@@ -630,6 +635,21 @@ static void dq_run(const dq_rec_hdr *h) {
     case OP_vkCmdSetStencilCompareMask: { const a_stencil *a = (const void *)p; r_vkCmdSetStencilCompareMask(cb, a->f, a->v); break; }
     case OP_vkCmdSetStencilWriteMask: { const a_stencil *a = (const void *)p; r_vkCmdSetStencilWriteMask(cb, a->f, a->v); break; }
     case OP_vkCmdSetDepthBias: { const a_bias *a = (const void *)p; r_vkCmdSetDepthBias(cb, a->c, a->clamp, a->slope); break; }
+    case OP_vkCmdSetCullModeEXT: { const a_u32 *a = (const void *)p; r_vkCmdSetCullModeEXT(cb, (VkCullModeFlags)a->v); break; }
+    case OP_vkCmdSetFrontFaceEXT: { const a_u32 *a = (const void *)p; r_vkCmdSetFrontFaceEXT(cb, (VkFrontFace)a->v); break; }
+    case OP_vkCmdSetDepthBiasEnableEXT: { const a_u32 *a = (const void *)p; r_vkCmdSetDepthBiasEnableEXT(cb, (VkBool32)a->v); break; }
+    case OP_vkCmdSetPrimitiveRestartEnableEXT: { const a_u32 *a = (const void *)p; r_vkCmdSetPrimitiveRestartEnableEXT(cb, (VkBool32)a->v); break; }
+    case OP_vkCmdSetPatchControlPointsEXT: { const a_u32 *a = (const void *)p; r_vkCmdSetPatchControlPointsEXT(cb, a->v); break; }
+    case OP_vkCmdSetPolygonModeEXT: { const a_u32 *a = (const void *)p; r_vkCmdSetPolygonModeEXT(cb, (VkPolygonMode)a->v); break; }
+    case OP_vkCmdSetRasterizationSamplesEXT: { const a_u32 *a = (const void *)p; r_vkCmdSetRasterizationSamplesEXT(cb, (VkSampleCountFlagBits)a->v); break; }
+    case OP_vkCmdSetDepthClampEnableEXT: { const a_u32 *a = (const void *)p; r_vkCmdSetDepthClampEnableEXT(cb, (VkBool32)a->v); break; }
+    case OP_vkCmdSetDepthClipNegativeOneToOneEXT: { const a_u32 *a = (const void *)p; r_vkCmdSetDepthClipNegativeOneToOneEXT(cb, (VkBool32)a->v); break; }
+    case OP_vkCmdSetDepthTestEnableEXT: { const a_u32 *a = (const void *)p; r_vkCmdSetDepthTestEnableEXT(cb, (VkBool32)a->v); break; }
+    case OP_vkCmdSetDepthWriteEnableEXT: { const a_u32 *a = (const void *)p; r_vkCmdSetDepthWriteEnableEXT(cb, (VkBool32)a->v); break; }
+    case OP_vkCmdSetDepthCompareOpEXT: { const a_u32 *a = (const void *)p; r_vkCmdSetDepthCompareOpEXT(cb, (VkCompareOp)a->v); break; }
+    case OP_vkCmdSetDepthBoundsTestEnableEXT: { const a_u32 *a = (const void *)p; r_vkCmdSetDepthBoundsTestEnableEXT(cb, (VkBool32)a->v); break; }
+    case OP_vkCmdSetStencilTestEnableEXT: { const a_u32 *a = (const void *)p; r_vkCmdSetStencilTestEnableEXT(cb, (VkBool32)a->v); break; }
+    case OP_vkCmdSetStencilOpEXT: { const a_stencil_op *a = (const void *)p; r_vkCmdSetStencilOpEXT(cb, a->f, a->fail, a->pass, a->dfail, a->cmp); break; }
     case OP_vkCmdSetLineWidth: { float w; memcpy(&w, p, sizeof w); r_vkCmdSetLineWidth(cb, w); break; }
     case OP_vkCmdDraw: { const a_draw *a = (const void *)p; r_vkCmdDraw(cb, a->a, a->b, a->c, a->d); break; }
     case OP_vkCmdDrawIndexed: { const a_draw *a = (const void *)p; r_vkCmdDrawIndexed(cb, a->a, a->b, a->c, a->e, a->f); break; }
@@ -678,8 +698,17 @@ static void dq_run_timed(const dq_rec_hdr *h) {
         }
     }
 }
+// 致命行现场（runtime/src/crash_android_fatal.inc 弱引用，行尾 dq_op=）：崩在录制线程时报它正在回放哪条调用（D-2TJD：驱动在 dq_run 里读空指针，
+//   致命行只有驱动内偏移，看不出是哪种命令）。别的线程回 NULL。信号处理里调：只读两个原子量和常量名字表，不拿锁不分配
+static _Atomic uintptr_t g_dq_rec_self;
+const char *s2a_vk_dq_fatal_op(void) {
+    if (atomic_load_explicit(&g_dq_rec_self, memory_order_relaxed) != (uintptr_t)pthread_self()) return NULL;
+    const unsigned op = atomic_load_explicit(&g_dq_cur_op, memory_order_relaxed);
+    return op < OP_N ? g_dq_names[op] : "?";
+}
 static void *dq_recorder_main(void *arg) {
     (void)arg; 
+    atomic_store_explicit(&g_dq_rec_self, (uintptr_t)pthread_self(), memory_order_relaxed);
 #ifdef __ANDROID__
     pthread_setname_np(pthread_self(), "s2a-vk-record");
     if (s2a_android_set_thread_nice) s2a_android_set_thread_nice(-2);
@@ -973,6 +1002,26 @@ static DQ_U VKAPI_ATTR void VKAPI_CALL w_vkCmdSetBlendConstants(VkCommandBuffer 
 W_STENCIL(vkCmdSetStencilReference) W_STENCIL(vkCmdSetStencilCompareMask) W_STENCIL(vkCmdSetStencilWriteMask)
 static DQ_U VKAPI_ATTR void VKAPI_CALL w_vkCmdSetDepthBias(VkCommandBuffer cb, float c, float clamp, float slope) {
     { DQ_BEGIN(OP_vkCmdSetDepthBias, a_bias, 0); *a = (a_bias){c, clamp, slope}; (void)at_; dq_rec_end(base_); return; } direct: DQ_DIRECT(vkCmdSetDepthBias, cb, c, clamp, slope); }
+#define W_EDS_U32(f, T) static DQ_U VKAPI_ATTR void VKAPI_CALL w_##f(VkCommandBuffer cb, T v) { \
+    { DQ_BEGIN(OP_##f, a_u32, 0); *a = (a_u32){(uint32_t)v}; (void)at_; dq_rec_end(base_); return; } direct: DQ_DIRECT(f, cb, v); }
+W_EDS_U32(vkCmdSetCullModeEXT, VkCullModeFlags)
+W_EDS_U32(vkCmdSetFrontFaceEXT, VkFrontFace)
+W_EDS_U32(vkCmdSetDepthBiasEnableEXT, VkBool32)
+W_EDS_U32(vkCmdSetPrimitiveRestartEnableEXT, VkBool32)
+W_EDS_U32(vkCmdSetPatchControlPointsEXT, uint32_t)
+W_EDS_U32(vkCmdSetPolygonModeEXT, VkPolygonMode)
+W_EDS_U32(vkCmdSetRasterizationSamplesEXT, VkSampleCountFlagBits)
+W_EDS_U32(vkCmdSetDepthClampEnableEXT, VkBool32)
+W_EDS_U32(vkCmdSetDepthClipNegativeOneToOneEXT, VkBool32)
+W_EDS_U32(vkCmdSetDepthTestEnableEXT, VkBool32)
+W_EDS_U32(vkCmdSetDepthWriteEnableEXT, VkBool32)
+W_EDS_U32(vkCmdSetDepthCompareOpEXT, VkCompareOp)
+W_EDS_U32(vkCmdSetDepthBoundsTestEnableEXT, VkBool32)
+W_EDS_U32(vkCmdSetStencilTestEnableEXT, VkBool32)
+static DQ_U VKAPI_ATTR void VKAPI_CALL w_vkCmdSetStencilOpEXT(VkCommandBuffer cb, VkStencilFaceFlags f,
+        VkStencilOp fail, VkStencilOp pass, VkStencilOp dfail, VkCompareOp cmp) {
+    { DQ_BEGIN(OP_vkCmdSetStencilOpEXT, a_stencil_op, 0); *a = (a_stencil_op){f, fail, pass, dfail, cmp}; (void)at_; dq_rec_end(base_); return; }
+    direct: DQ_DIRECT(vkCmdSetStencilOpEXT, cb, f, fail, pass, dfail, cmp); }
 static DQ_U VKAPI_ATTR void VKAPI_CALL w_vkCmdSetLineWidth(VkCommandBuffer cb, float w) {
     { DQ_BEGIN(OP_vkCmdSetLineWidth, float, 0); *a = w; (void)at_; dq_rec_end(base_); return; } direct: DQ_DIRECT(vkCmdSetLineWidth, cb, w); }
 static DQ_U VKAPI_ATTR void VKAPI_CALL w_vkCmdDraw(VkCommandBuffer cb, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {
@@ -1244,10 +1293,26 @@ static DQ_U void dq_direct_barrier(VkCommandBuffer cb, VkPipelineStageFlags src,
 #define vkCmdSetStencilCompareMask w_vkCmdSetStencilCompareMask
 #define vkCmdSetScissor w_vkCmdSetScissor
 #define vkCmdSetDepthBias w_vkCmdSetDepthBias
+#define vkCmdSetCullModeEXT w_vkCmdSetCullModeEXT
+#define vkCmdSetFrontFaceEXT w_vkCmdSetFrontFaceEXT
+#define vkCmdSetDepthBiasEnableEXT w_vkCmdSetDepthBiasEnableEXT
+#define vkCmdSetPrimitiveRestartEnableEXT w_vkCmdSetPrimitiveRestartEnableEXT
+#define vkCmdSetPatchControlPointsEXT w_vkCmdSetPatchControlPointsEXT
+#define vkCmdSetPolygonModeEXT w_vkCmdSetPolygonModeEXT
+#define vkCmdSetRasterizationSamplesEXT w_vkCmdSetRasterizationSamplesEXT
+#define vkCmdSetDepthClampEnableEXT w_vkCmdSetDepthClampEnableEXT
+#define vkCmdSetDepthClipNegativeOneToOneEXT w_vkCmdSetDepthClipNegativeOneToOneEXT
+#define vkCmdSetDepthTestEnableEXT w_vkCmdSetDepthTestEnableEXT
+#define vkCmdSetDepthWriteEnableEXT w_vkCmdSetDepthWriteEnableEXT
+#define vkCmdSetDepthCompareOpEXT w_vkCmdSetDepthCompareOpEXT
+#define vkCmdSetDepthBoundsTestEnableEXT w_vkCmdSetDepthBoundsTestEnableEXT
+#define vkCmdSetStencilTestEnableEXT w_vkCmdSetStencilTestEnableEXT
+#define vkCmdSetStencilOpEXT w_vkCmdSetStencilOpEXT
 #define vkCmdSetBlendConstants w_vkCmdSetBlendConstants
 #define vkCmdResolveImage w_vkCmdResolveImage
 #define vkCmdFillBuffer w_vkCmdFillBuffer
 #define vkCmdEndRenderPass w_vkCmdEndRenderPass
+#define vkCmdEndRendering w_vkCmdEndRendering
 #define vkCmdDrawIndexed w_vkCmdDrawIndexed
 #define vkCmdDraw w_vkCmdDraw
 #define vkCmdDispatchIndirect w_vkCmdDispatchIndirect
@@ -1256,6 +1321,7 @@ static DQ_U void dq_direct_barrier(VkCommandBuffer cb, VkPipelineStageFlags src,
 #define vkCmdBindVertexBuffers w_vkCmdBindVertexBuffers
 #define vkCmdBindIndexBuffer w_vkCmdBindIndexBuffer
 #define vkCmdBeginRenderPass w_vkCmdBeginRenderPass
+#define vkCmdBeginRendering w_vkCmdBeginRendering
 #define vkCmdBeginQuery w_vkCmdBeginQuery
 #define vkDestroyBuffer w_vkDestroyBuffer
 #define vkDestroyImage w_vkDestroyImage

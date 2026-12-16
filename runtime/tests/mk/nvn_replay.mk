@@ -25,6 +25,10 @@ native-test-nvn_replay:
 	timeout 30 $(BUILD)/tests/t_nvn_replay --dirty-log-serial-skip   # 弱序号符号缺席，仍逐次读日志
 	timeout 30 $(BUILD)/tests/t_nvn_replay --alias-pool-index
 	python3 graphics/nvn/tests/alias_pool_index_mutation_test.py -- $(CC) $(CFLAGS) $(NVN_REPLAY_TEST_FLAGS) $(NVN_REPLAY_TEST_SRC) $(NVN_REPLAY_WEAK) -lm
+	timeout 30 $(BUILD)/tests/t_nvn_replay --split-pass-occl
+	python3 graphics/nvn/tests/split_pass_occl_mutation_test.py -- $(CC) $(CFLAGS) $(NVN_REPLAY_TEST_FLAGS) $(NVN_REPLAY_TEST_SRC) $(NVN_REPLAY_WEAK) -lm
+	timeout 30 $(BUILD)/tests/t_nvn_replay --park-byres   # 通道外操作按资源落地挂起清除（nvk_park_byres）
+	python3 graphics/nvn/tests/park_byres_mutation_test.py -- $(CC) $(CFLAGS) $(NVN_REPLAY_TEST_FLAGS) $(NVN_REPLAY_TEST_SRC) $(NVN_REPLAY_WEAK) -lm
 	timeout 30 $(BUILD)/tests/t_nvn_replay --split-draws
 	timeout 30 $(BUILD)/tests/t_nvn_replay --split-idle
 	timeout 30 $(BUILD)/tests/t_nvn_replay docs/直连_Vulkan回放接线表.tsv
@@ -106,6 +110,9 @@ native-test-nvn_replay:
 	@if timeout 30 $(BUILD)/tests/t_nvn_replay_neg_passreset --frec-gputex > $(BUILD)/tests/t_nvn_replay_neg_passreset.out 2>&1; then echo "【红】 负对照（每遍开头不清落回账）没红"; cat $(BUILD)/tests/t_nvn_replay_neg_passreset.out; exit 1; \
 	  else grep -q 'frec-pass-reset: dropped=1 read=2 guest_zero=0' $(BUILD)/tests/t_nvn_replay_neg_passreset.out || { echo "【红】 负对照红了但不是 read=2 guest_zero=0（场景没成立）"; cat $(BUILD)/tests/t_nvn_replay_neg_passreset.out; exit 1; }; \
 	  echo "负对照：每遍开头不清落回账后 --frec-gputex 红（$$(grep -c '【红】' $(BUILD)/tests/t_nvn_replay_neg_passreset.out) 项，上一遍的 GPU 内容落回进游戏内存 read=2 guest_zero=0）"; fi
+	timeout 30 $(BUILD)/tests/t_nvn_replay --pipe-memo   # 回放私有管线备忘：同配方后端只取一次、换字段必重取、复位清空、失败不进表
+	@if T_PIPE_MEMO=0 timeout 30 $(BUILD)/tests/t_nvn_replay --pipe-memo > $(BUILD)/tests/t_nvn_replay_neg_pmemo.out 2>&1; then echo "【红】 负对照（关掉管线备忘）没红"; cat $(BUILD)/tests/t_nvn_replay_neg_pmemo.out; exit 1; \
+	  else grep -q 'backend gets 4 (expect 2)' $(BUILD)/tests/t_nvn_replay_neg_pmemo.out || { echo "【红】 负对照红了但不是 backend gets 4（场景没成立）"; cat $(BUILD)/tests/t_nvn_replay_neg_pmemo.out; exit 1; }; echo "负对照：关掉管线备忘后 --pipe-memo 红（A/B/A/B 后端取 4 次）"; fi
 	timeout 30 $(BUILD)/tests/t_nvn_replay --ds-none   # 开关 nvk_ds_none 开那一档（鸿蒙产品缺省）：清除开通道不吃绘制留下的「不用深度」意向
 	timeout 30 $(BUILD)/tests/t_nvn_replay --dirtylog-off docs/直连_Vulkan回放接线表.tsv   # 开关 nvk_buf_dirtylog 关那一档整套再跑一遍：逐页退回路径
 	@echo '✓ t_nvn_replay：回放核心状态继承 / 未接命令报名 / 一次提交一段 / 完成后回写 / 接线表与名字表一致 / 分层扫描'

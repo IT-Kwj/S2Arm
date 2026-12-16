@@ -13,6 +13,9 @@
 //
 // 开关：debug.s2a.nvk_pipe_async（缺省 1；release 包属性门关着→读不到→缺省开；调试包设 0 退回同步建）。三档上限沿用 iOS DM_NVN_PSO_*：
 //    debug.s2a.fu_item_ms（2000）/ fu_frame_ms（100）/ fu_unsafe_ms（10000）。
+//    debug.s2a.nvk_pipe_workers（缺省 1，上限 4）：后台建管线的 worker 线程数。
+// 急活：nvn_vk_pipe_demand_kick_urgent（不可跳绘制、推演）新活进优先队；同键已在普通队排队就原地升到优先队
+//   （*fresh=0、urgent_ups+1）。worker 先取优先队。冷片段变体不进优先队。
 // 生命周期：会话 open 后 start；Stop/close 前 stop（有界等待；超时后保留 worker 与 claim 的会话归属）。
 #pragma once
 #include <stddef.h>
@@ -40,10 +43,14 @@ void nvn_vk_pipe_demand_test_set_on(int on);
 int  nvn_vk_pipe_demand_test_lifecycle_busy(void);
 int  nvn_vk_pipe_demand_test_lock_lifecycle(void);
 void nvn_vk_pipe_demand_test_unlock_lifecycle(void);
+void nvn_vk_pipe_demand_test_set_workers(int n);   // >0 时代替 debug.s2a.nvk_pipe_workers（下一次 start 生效）
 #endif
 int  nvn_vk_pipe_demand_on(void);
 
 int  nvn_vk_pipe_demand_kick(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32], nvn_gpu_pipe *cached);
+// 同 kick，但进优先队；*fresh=1 表示本次新入队（0 = 已在途、命中或升档）。
+int  nvn_vk_pipe_demand_kick_urgent(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32], nvn_gpu_pipe *cached, int *fresh);
+uint64_t nvn_vk_pipe_demand_urgent_ups(void);   // 本局普通队原地升到优先队的次数
 // Optional cold fragment variant. Results share the worker and lifetime
 // budget, but have a separate demand identity and never wait on the caller.
 int  nvn_vk_pipe_demand_cold_kick(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32],

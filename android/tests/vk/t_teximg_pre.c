@@ -362,6 +362,8 @@ int main(int argc, char **argv) {
             fclose(mf);
         }
         CHECK(have_rt_tpl, "s1 manifest must contain dedicated RT template row");
+        CHECK(!strncmp(s1_hdr, "S2A_PRE_V1\tteximg\t", 18) && strchr(s1_hdr, '\n'),
+              "s1 manifest header comes from the shared prebuild layer: %s", s1_hdr);
     }
 
     // ---- Session 2: cross-session async pre-creation claim (2x gt4m + 1x dedicated RT) ----
@@ -449,16 +451,16 @@ int main(int argc, char **argv) {
     if (have_rt_tpl) {
         FILE *mf = fopen(manifest, "w");
         REQUIRE(mf != NULL);
-        fprintf(mf, "S2A_TEXIMG_PRE_V1%s", strchr(s1_hdr, '\t'));
+        fputs(s1_hdr, mf);
         for (unsigned i = 0; i < 100; i++) {
             const unsigned w = 128 + i, h = 128;
             const unsigned pk = i < 15 ? 12u : 1u;
             const unsigned long long rb = (unsigned long long)w * h * 4ull;
             const unsigned long long tns = (unsigned long long)(200 - i) * 100000ull;
-            fprintf(mf, "%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%x\t%x\t%u\t%u\t%u\t%u\t%x\t%x\t%u\t%llu\t%llu\t1\n",
+            fprintf(mf, "%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%x\t%x\t%u\t%u\t%u\t%u\t%x\t%x\t%u\t%llu\t%llu\t1\t0\t%u\n",
                     rt_f[0], rt_f[1], rt_f[2], rt_f[3], w, h, rt_f[6], rt_f[7], rt_f[8], rt_f[9],
                     rt_f[10], rt_f[11], rt_f[12], rt_f[13], rt_f[14], rt_f[15], rt_f[16], rt_f[17],
-                    pk, rb, tns);
+                    pk, rb, tns, pk);
         }
         fclose(mf);
 
@@ -495,13 +497,13 @@ int main(int argc, char **argv) {
         // ---- Session 6: 2-pass Pass-1 coverage guarantee under tight 1 MiB budget ----
         mf = fopen(manifest, "w");
         REQUIRE(mf != NULL);
-        fprintf(mf, "S2A_TEXIMG_PRE_V1%s", strchr(s1_hdr, '\t'));
+        fputs(s1_hdr, mf);
         // Key A: 256x256 (256 KiB), peak=12 (3 MiB > 1 MiB budget!), higher alloc_ns
-        fprintf(mf, "%u\t%u\t%u\t%u\t256\t256\t%u\t%u\t%u\t%u\t%x\t%x\t%u\t%u\t%u\t%u\t%x\t%x\t12\t262144\t90000000\t1\n",
+        fprintf(mf, "%u\t%u\t%u\t%u\t256\t256\t%u\t%u\t%u\t%u\t%x\t%x\t%u\t%u\t%u\t%u\t%x\t%x\t12\t262144\t90000000\t1\t0\t12\n",
                 rt_f[0], rt_f[1], rt_f[2], rt_f[3], rt_f[6], rt_f[7], rt_f[8], rt_f[9],
                 rt_f[10], rt_f[11], rt_f[12], rt_f[13], rt_f[14], rt_f[15], rt_f[16], rt_f[17]);
         // Key B: 260x256 (~260 KiB), peak=1, lower alloc_ns -> Pass 1 must still prebuild 1x Key B!
-        fprintf(mf, "%u\t%u\t%u\t%u\t260\t256\t%u\t%u\t%u\t%u\t%x\t%x\t%u\t%u\t%u\t%u\t%x\t%x\t1\t266240\t10000000\t1\n",
+        fprintf(mf, "%u\t%u\t%u\t%u\t260\t256\t%u\t%u\t%u\t%u\t%x\t%x\t%u\t%u\t%u\t%u\t%x\t%x\t1\t266240\t10000000\t1\t0\t1\n",
                 rt_f[0], rt_f[1], rt_f[2], rt_f[3], rt_f[6], rt_f[7], rt_f[8], rt_f[9],
                 rt_f[10], rt_f[11], rt_f[12], rt_f[13], rt_f[14], rt_f[15], rt_f[16], rt_f[17]);
         fclose(mf);
@@ -535,16 +537,14 @@ int main(int argc, char **argv) {
         g_tip_mb = 256;
     }
 
-    // At 1 MiB only one of these 768+ KiB keys fits. A stale uptime score
-    // must not crowd out a genuinely measured key.
+    // At 1 MiB only one of these 768+ KiB keys fits. A recorded build time over the 60 s sample cap
+    // is dropped on load and must not crowd out a genuinely measured key.
     if (have_rt_tpl) {
         FILE *mf = fopen(manifest, "w");
         REQUIRE(mf != NULL);
-        const char *scope = strchr(s1_hdr, '\t');
-        REQUIRE(scope != NULL);
-        fprintf(mf, "S2A_TEXIMG_PRE_V1%s", scope);
-        manifest_rt(mf, rt_f, 512, 384, 7200000000000ull, 0, 0);
-        manifest_rt(mf, rt_f, 520, 384, 12000000ull, 0, 0);
+        fputs(s1_hdr, mf);
+        manifest_rt(mf, rt_f, 512, 384, 7200000000000ull, 1, 0);
+        manifest_rt(mf, rt_f, 520, 384, 12000000ull, 1, 0);
         REQUIRE(fclose(mf) == 0);
         g_tip_mb = 1;
         g_hitch = 1;
@@ -556,23 +556,13 @@ int main(int argc, char **argv) {
             sleep_ms(10);
         }
         CHECK(stats[TIP_STAT_MANIFEST_ROWS] == 2 && stats[TIP_STAT_PRE_OK] == 1 &&
-              stats[TIP_STAT_PRE_SKIP_MEM] == 1, "s7 both V1 keys retained under tight budget");
-        mf = fopen(manifest, "r");
-        REQUIRE(mf != NULL);
+              stats[TIP_STAT_PRE_SKIP_MEM] == 1, "s7 both keys loaded, only the measured one fits the tight budget");
         char line[640];
-        CHECK(fgets(line, sizeof line, mf) && strstr(line, "S2A_TEXIMG_PRE_V2"), "s7 manifest rewritten as V2");
-        unsigned retained = 0;
-        while (fgets(line, sizeof line, mf)) {
-            if (strstr(line, "\t512\t384\t") && strstr(line, "\t1\t786432\t0\t1\t0\t1\n")) retained |= 1;
-            if (strstr(line, "\t520\t384\t") && strstr(line, "\t1\t798720\t12000000\t1\t0\t1\n")) retained |= 2;
-        }
-        fclose(mf);
-        CHECK(retained == 3, "s7 retain both V1 keys, bytes and peaks, clear only the uptime score");
         nvn_gpu_tex different = tracked_rt(521, 384, 1, "s7 key-diff width must allocate");
-        nvn_gpu_tex texture = tracked_rt(520, 384, 0, "s7 stale V1 uptime must not displace the measured key");
+        nvn_gpu_tex texture = tracked_rt(520, 384, 0, "s7 over-cap build time must not displace the measured key");
         nvn_gpu_tex depleted = tracked_rt(520, 384, 1, "s7 second request after claim must allocate");
         nvn_gpu_tex limited = tracked_rt(512, 384, 1, "s7 key skipped on budget must allocate");
-        CHECK(nvn_vk_teximg_pre_hitch_take(line, sizeof line) && strstr(line, "manifest=V1 budget=1.0MiB") &&
+        CHECK(nvn_vk_teximg_pre_hitch_take(line, sizeof line) && strstr(line, "manifest=V2 budget=1.0MiB") &&
               strstr(line, "key-diff:width") && strstr(line, "depleted") && strstr(line, "quota "),
               "s7 exclusive miss reasons for three distinct requests: %s", line);
         printf("teximg-pre s7 %s\n", line);
@@ -589,7 +579,7 @@ int main(int argc, char **argv) {
         // That allocation fails on the worker. The other key still prebuilds and the original falls back.
         mf = fopen(manifest, "w");
         REQUIRE(mf != NULL);
-        fprintf(mf, "S2A_TEXIMG_PRE_V2%s", scope);
+        fputs(s1_hdr, mf);
         manifest_rt(mf, rt_f, 512, 384, 6000000ull, 5, 0);
         manifest_rt(mf, rt_f, 256, 384, 40000000ull, 1, 3000);
         REQUIRE(fclose(mf) == 0);
@@ -620,7 +610,7 @@ int main(int argc, char **argv) {
         {
             mf = fopen(manifest, "w");
             REQUIRE(mf != NULL);
-            fprintf(mf, "S2A_TEXIMG_PRE_V2%s", scope);
+            fputs(s1_hdr, mf);
             // 3 keys x ~786 KiB each (total ~3.1 MiB across peak=1+2+1 > 1 MiB budget)
             manifest_rt_peak(mf, rt_f, 512, 384, 1u, 15000000ull, 1u, 0u);
             manifest_rt_peak(mf, rt_f, 516, 384, 2u, 10000000ull, 2u, 1000u);
@@ -688,7 +678,7 @@ int main(int argc, char **argv) {
             // ABBA rollback: nvk_teximg_pre_refill=0 must keep Key 2 in quota miss without refilling
             mf = fopen(manifest, "w");
             REQUIRE(mf != NULL);
-            fprintf(mf, "S2A_TEXIMG_PRE_V2%s", scope);
+            fputs(s1_hdr, mf);
             manifest_rt_peak(mf, rt_f, 512, 384, 1u, 15000000ull, 1u, 0u);
             manifest_rt_peak(mf, rt_f, 516, 384, 1u, 10000000ull, 1u, 1000u);
             REQUIRE(fclose(mf) == 0);
@@ -716,7 +706,7 @@ int main(int argc, char **argv) {
         {
             mf = fopen(manifest, "w");
             REQUIRE(mf != NULL);
-            fprintf(mf, "S2A_TEXIMG_PRE_V2%s", scope);
+            fputs(s1_hdr, mf);
             manifest_rt_peak(mf, rt_f, 512, 384, 1u, 15000000ull, 1u, 0u);
             manifest_rt_peak(mf, rt_f, 516, 384, 1u, 10000000ull, 1u, 1000u);
             REQUIRE(fclose(mf) == 0);
@@ -752,7 +742,7 @@ int main(int argc, char **argv) {
         {
             mf = fopen(manifest, "w");
             REQUIRE(mf != NULL);
-            fprintf(mf, "S2A_TEXIMG_PRE_V2%s", scope);
+            fputs(s1_hdr, mf);
             // Giant 1600x1600 (~9.77 MiB): alloc=4ms, demand=1, first=2s -> old score 1.33ms > compact 0.77ms
             // Compact 1024x1024 (4 MiB):   alloc=5ms, demand=4, first=25s -> new ROI score 2.3x higher than giant!
             manifest_rt_peak(mf, rt_f, 1600, 1600, 1u, 4000000ull, 1u, 2000u);

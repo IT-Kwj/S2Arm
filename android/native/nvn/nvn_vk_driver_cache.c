@@ -7,6 +7,7 @@
 #endif
 #include "nvn_vk_driver_cache.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -217,4 +218,68 @@ int nvk_driver_cache_write(const char *dir, const uint8_t uuid[16], const void *
     int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dfd >= 0) { (void)fsync(dfd); close(dfd); }   // 目录项也落盘；失败不回滚已成功的 rename
     return 0;
+}
+
+// 认得出的驱动缓存文件名：恰好 32 位小写十六进制 + "-v" + 1–9 位数字 + ".bin"（nvk_driver_cache_name 的形状）。
+//   *version = 名字里的文件格式版本（超出 uint32 的按 0，必不等于当前版本）。
+static int is_cache_name(const char *n, uint32_t *version) {
+    for (int i = 0; i < 32; i++)
+        if (!((n[i] >= '0' && n[i] <= '9') || (n[i] >= 'a' && n[i] <= 'f'))) return 0;
+    if (n[32] != '-' || n[33] != 'v') return 0;
+    int d = 0;
+    uint64_t v = 0;
+    while (n[34 + d] >= '0' && n[34 + d] <= '9') v = v * 10 + (uint64_t)(n[34 + d++] - '0');
+    *version = v > UINT32_MAX ? 0 : (uint32_t)v;
+    return d >= 1 && d <= 9 && !strcmp(n + 34 + d, ".bin");
+}
+
+// 读出文件里写它的驱动的标准头（VkPipelineCacheHeaderVersionOne：headerSize、headerVersion、vendorID、deviceID、
+//   pipelineCacheUUID，共 32 字节，规范规定在驱动交出的缓存数据最前面）。本层头合法（magic、版本、长度与文件一致）才算读到。
+//   0 = 读到；-1 = 读不了 / 不是本版格式（不据此删）。只读头，不读整份。
+static int driver_header_at(int dfd, const char *name, uint8_t out[NVK_PIPELINE_CACHE_HEADER_BYTES]) {
+    int fd = openat(dfd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    struct stat st;
+    uint8_t hdr[HDR_BYTES + NVK_PIPELINE_CACHE_HEADER_BYTES];
+    int ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= (off_t)sizeof hdr && !read_full(fd, hdr, sizeof hdr) &&
+             get_u32(hdr) == NVK_DRIVER_CACHE_MAGIC && (get_u32(hdr + 4) & ~HDR_PARTIAL) == NVK_DRIVER_CACHE_VERSION &&
+             get_u64(hdr + 8) == (uint64_t)st.st_size - HDR_BYTES;
+    close(fd);
+    if (!ok) return -1;
+    memcpy(out, hdr + HDR_BYTES, NVK_PIPELINE_CACHE_HEADER_BYTES);
+    return 0;
+}
+
+int nvk_driver_cache_prune(const char *dir, const uint8_t keep[16], uint64_t *bytes) {
+    if (bytes) *bytes = 0;
+    char keep_name[NVK_DRIVER_CACHE_NAME];
+    if (!dir || !dir[0] || nvk_driver_cache_name(keep, keep_name)) return -1;
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) return -1;
+    // 参照 = 刚写成的当前标识那份里的驱动头：当前驱动是谁以它为准。读不到就一个都不删（没有依据判「换了驱动」）
+    uint8_t current[NVK_PIPELINE_CACHE_HEADER_BYTES];
+    if (driver_header_at(dfd, keep_name, current)) { close(dfd); return -1; }
+    DIR *d = fdopendir(dfd);
+    if (!d) { close(dfd); return -1; }
+    int removed = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        uint32_t version;
+        if (!is_cache_name(e->d_name, &version) || !strcmp(e->d_name, keep_name)) continue;
+        struct stat st;
+        if (fstatat(dfd, e->d_name, &st, AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode)) continue;   // 只删普通文件
+        // 删 = 这一版任何缓存域都再也读不到：① 名字里是别的文件格式版本；② 本版格式、但写它的驱动 / 设备不是当前这个。
+        //   同一驱动按缓存域派生的另一标识（LibPack 开关、健壮性档位、动态渲染组合…）一律留：切回那个域还要用它热起。
+        //   本版格式但头读不了（坏文件）也留：判不出是谁写的不删，那个域下次写会原子覆盖它
+        if (version == NVK_DRIVER_CACHE_VERSION) {
+            uint8_t other[NVK_PIPELINE_CACHE_HEADER_BYTES];
+            if (driver_header_at(dfd, e->d_name, other) || !memcmp(other, current, sizeof current)) continue;
+        }
+        if (unlinkat(dfd, e->d_name, 0) == 0) {
+            removed++;
+            if (bytes) *bytes += (uint64_t)st.st_size;
+        }
+    }
+    closedir(d);   // 连带关 dfd
+    return removed;
 }

@@ -30,6 +30,8 @@ CS = re.compile(r"Directory\.(Enumerate|Get)(Files|Directories|FileSystemEntries
 
 # (文件, 范围（Python 函数名 / shell 行内特征串 / C# 方法外层：*）) → 理由
 ALLOW = {
+    ("pack/jobs/library.py", "_roots_linked_to:scandir"):
+        "误判：列的是 build/<键>/roots 下的产物根版本目录，只看每个版本顶层 romfs.std 是不是软链，不进 RomFS",
     ("pack/jobs/downstream.py", "build_android:rglob"):
         "误判：rglob 的是下游做包工具写出的安卓导入包目录 <out>/android（只为报大小），不是 RomFS；RomFS 由做包工具自己读",
     ("pack/img.py", "convert:walk"):

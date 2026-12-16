@@ -200,7 +200,7 @@ public static partial class SaveTransfer
     // 目标（数据根现有）与备份两边的账号存档归属：组 = 程序号/类型，值 = 用户号集合。目标里没有存档 → null
     private static (Dictionary<string, HashSet<string>> target, Dictionary<string, HashSet<string>> backup)? OwnerSets(Context c, JsonNode manifest)
     {
-        var scan = Scan(c.Root);
+        var scan = Scan(c.Root, ScanMode.Saves);
         if (!scan.Files.Keys.Any(n => n.StartsWith("bis/user/save/", StringComparison.Ordinal))) return null;
         var target = Entries(name => SmallFile(Path.Combine(c.Root, name)), scan.Files.Keys, scan.Directories);
         static Dictionary<string, HashSet<string>> Owners(JsonArray entries) => entries.GroupBy(e => Str(e, "programId") + "/" + Str(e, "type"))
@@ -241,7 +241,7 @@ public static partial class SaveTransfer
     }
     private static JsonObject MakeManifest(Context c, string root, out Snapshot scan)
     {
-        scan = Scan(root);
+        scan = Scan(root, ScanMode.Saves);
         Require(scan.Files.Keys.Any(n => n.StartsWith("bis/user/save/", StringComparison.Ordinal)), T("此游戏尚无可备份存档。", "This game has no save to back up yet."), "save_empty");
         // 用户档案与存档索引是这款第一次起局时模拟器建的：存档从电脑推进来、还没起过局的 App 两样都没有。原先读档案时「找不到文件」被归成笼统的 save_invalid，
         //   玩家看不出缺什么。先核在不在，缺了说清怎么办

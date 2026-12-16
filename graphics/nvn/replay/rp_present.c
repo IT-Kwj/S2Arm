@@ -614,8 +614,14 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
                              (unsigned long long)pf[RP_PERF_SPLIT_RESERVED], (unsigned long long)pf[RP_PERF_SUB_MID_EXHAUSTED]);
                     nvn_plat_log(NVN_PLAT_LOG_INFO, "present", msg);
                 }
-                { char sb[300]; const double cut_long = (double)pf[RP_PERF_P_CUT_LONG] / f, cut_idle = (double)pf[RP_PERF_SPLIT_PASS] / f;
-                  snprintf(sb, sizeof sb, "分时（交段）：显卡空着时提早交 %.1f 段/帧（nvk_split_idle）、通道中间交 %.1f 段/帧（长遍 %.1f、空等 %.1f；因反馈快照没交 %.1f 次）；显卡空等（CPU 侧估计）每帧：等游戏 %.1f、等回放 %.1f、交后端 %.1f 毫秒", (double)pf[RP_PERF_SPLIT_IDLE] / f, cut_long + cut_idle, cut_long, cut_idle, (double)pf[RP_PERF_SPLIT_PASS_FB] / f, (double)pf[RP_PERF_IDLE_GAME_NS] / 1e6 / f, (double)pf[RP_PERF_IDLE_REPLAY_NS] / 1e6 / f, (double)pf[RP_PERF_IDLE_SUBMIT_NS] / 1e6 / f); nvn_plat_log(NVN_PLAT_LOG_INFO, "present", sb); }
+                { char sb[512]; const double cut_long = (double)pf[RP_PERF_P_CUT_LONG] / f, cut_idle = (double)pf[RP_PERF_SPLIT_PASS] / f;
+                  snprintf(sb, sizeof sb, "分时（交段）：显卡空着时提早交 %.1f 段/帧（nvk_split_idle）、通道中间交 %.1f 段/帧（长遍 %.1f、空等 %.1f；被后端挡住 %.1f 次（借快照 %.1f / 变换反馈 %.1f / 其他 %.1f；形状 %.1f / 上限 %.1f / 中间值 %.1f））；显卡空等（CPU 侧估计）每帧：等游戏 %.1f、等回放 %.1f、交后端 %.1f 毫秒",
+                           (double)pf[RP_PERF_SPLIT_IDLE] / f, cut_long + cut_idle, cut_long, cut_idle, (double)pf[RP_PERF_SPLIT_PASS_FB] / f,
+                           (double)pf[RP_PERF_SPLIT_PASS_BLK_FB] / f, (double)pf[RP_PERF_SPLIT_PASS_BLK_XFB] / f,
+                           (double)pf[RP_PERF_SPLIT_PASS_BLK_OTHER] / f,
+                           (double)pf[RP_PERF_SPLIT_PASS_BLK_SHAPE] / f, (double)pf[RP_PERF_SPLIT_PASS_BLK_CAP] / f,
+                           (double)pf[RP_PERF_SPLIT_PASS_BLK_MID] / f,
+                           (double)pf[RP_PERF_IDLE_GAME_NS] / 1e6 / f, (double)pf[RP_PERF_IDLE_REPLAY_NS] / 1e6 / f, (double)pf[RP_PERF_IDLE_SUBMIT_NS] / 1e6 / f); nvn_plat_log(NVN_PLAT_LOG_INFO, "present", sb); }
                 {   // 抽样说明（另起一行、不改原有各行的格式）：绘制各步 / 开通道细分 / 贴图解析的等锁与持锁三处按计时过的帧数求每帧值（#1103）
                     char tb[260]; snprintf(tb, sizeof tb, "分时（计时抽样）：每 %u 帧（最长隔 1 秒）完整计 1 帧，本窗口计了 %llu 帧；绘制各步、开通道细分、贴图解析的等锁与持锁按计时的帧数求每帧毫秒（nvk_tm_full=1 每帧都计）",
                                            rp_tm_stride(), (unsigned long long)pf[RP_PERF_TM_FRAMES]);
@@ -657,10 +663,10 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
                     nvn_plat_log(NVN_PLAT_LOG_INFO, "present", b); }
                 if (nvn_gpu_thin_take) {   // 薄通道（常开计数）：a 空通道整段不开（nvk_thin_empty）；b 挂起清除单独落地的原因、纯清除通道改通道外清（nvk_thin_clear）；c 第一笔整片盖满的颜色不载入（nvk_thin_fs）
                     uint64_t q[12] = {0}; nvn_gpu_thin_take(q);
-                    snprintf(b, sizeof b, "分时（薄通道，每帧）：空通道不开 %.1f 段（省掉载入 %.1f 面、保存 %.1f 面，共 %.0f KB）；挂起清除单独落地 %.1f 组（提交收尾 %.1f、通道外操作 %.1f、被读 %.1f、换到别名目标 %.1f、挂起表满 %.1f），其中改通道外清 %.1f 个（省掉白载入 %.1f 面）；第一笔整片盖满的颜色不载入 %.1f 面 %.0f KB（候选笔 %.1f：状态不行 %.1f、位置判不出 %.1f、没盖满 %.1f）",
+                    snprintf(b, sizeof b, "分时（薄通道，每帧）：空通道不开 %.1f 段（省掉载入 %.1f 面、保存 %.1f 面，共 %.0f KB）；挂起清除单独落地 %.1f 组（提交收尾 %.1f、通道外操作 %.1f、被读 %.1f、换到别名目标 %.1f、挂起表满 %.1f；通道外操作按资源放过 %.1f），其中改通道外清 %.1f 个（省掉白载入 %.1f 面）；第一笔整片盖满的颜色不载入 %.1f 面 %.0f KB（候选笔 %.1f：状态不行 %.1f、位置判不出 %.1f、没盖满 %.1f）",
                              (double)q[0] / f, (double)q[1] / f, (double)q[2] / f, (double)q[3] / f,
                              (double)(pf[RP_PERF_P_LAND_SUBMIT] + pf[RP_PERF_P_LAND_OUT] + pf[RP_PERF_P_LAND_READ] + pf[RP_PERF_P_LAND_ALIAS] + pf[RP_PERF_P_LAND_FULL]) / f,
-                             (double)pf[RP_PERF_P_LAND_SUBMIT] / f, (double)pf[RP_PERF_P_LAND_OUT] / f, (double)pf[RP_PERF_P_LAND_READ] / f, (double)pf[RP_PERF_P_LAND_ALIAS] / f, (double)pf[RP_PERF_P_LAND_FULL] / f,
+                             (double)pf[RP_PERF_P_LAND_SUBMIT] / f, (double)pf[RP_PERF_P_LAND_OUT] / f, (double)pf[RP_PERF_P_LAND_READ] / f, (double)pf[RP_PERF_P_LAND_ALIAS] / f, (double)pf[RP_PERF_P_LAND_FULL] / f, (double)pf[RP_PERF_P_LAND_SPARED] / f,
                              (double)pf[RP_PERF_P_THIN_CLR] / f, (double)pf[RP_PERF_P_THIN_CLR_LOADS] / f,
                              (double)q[8] / f, (double)q[9] / f, (double)q[4] / f, (double)q[5] / f, (double)q[6] / f, (double)q[7] / f);
                     nvn_plat_log(NVN_PLAT_LOG_INFO, "present", b); }

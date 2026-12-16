@@ -683,6 +683,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL __wrap_vkGetDeviceProcAddr(VkDevice dev
 #endif
 static nvn_gpu_open_desc g_desc;
 extern uint64_t s2a_vk_easu_hits(void);   // backend_vulkan_easu.inc
+extern uint64_t s2a_vk_rcas_hits(void);   // 同上：FSR 第二趟（RCAS）
 
 // 保守故障注入：不等 fence 就返回 TIMEOUT，记录完成证明前的视图销毁；其余调用走真实 Vulkan。
 static int g_bc_inject_wait, g_bc_unproven, g_bc_early_destroy;
@@ -10457,7 +10458,11 @@ static void c907_retained_tail(const char *sdir) {
     }
     atomic_store(&g_plc_release_write, 1);
     if (started) pthread_join(thread, NULL);
-    c89_wait_done(&baseline, 2, 1000);
+    // 截止只约束 Stop 等多久，不约束写盘线程：慢盘上（CI 共享机 fsync 可达秒级）Stop 到期返回时旧快照还在写，
+    //   写完后线程照常追写新代际。这里等两次写都有结论（提前到达即返回）并核实，不按固定 1 秒读盘上内容
+    struct c89_st settled = c89_wait_done(&baseline, 2, 60000);
+    CHECK((settled.ok + settled.failed) - (baseline.ok + baseline.failed) >= 2, "C907 尾片两次写盘都应有结论 → %llu 次",
+          (unsigned long long)((settled.ok + settled.failed) - (baseline.ok + baseline.failed)));
     struct c89_dir found = c89_scan(dir);
     snprintf(file, sizeof file, "%s/%s", dir, found.name);
     size_t bytes = 0;
@@ -11917,9 +11922,10 @@ static int present_upscale_only(void) {
     nvn_gpu_tex_upload(c, tex, 0, 0, NULL, px, 192 * 4, sizeof px);
     CHECK(OK(nvn_gpu_cmd_commit(c, 1, on_done, NULL, &e)), "PRESENT_UPSCALE commit：%s", e.why);
     CHECK(OK(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &e)), "PRESENT_UPSCALE wait：%s", e.why);
-    for (int on = 0; on <= 1; on++) {
+    // on：0 缩放拷贝 / 1 只 EASU / 2 FSR（EASU 进中间图 + RCAS 写交换链）。FSR 也记一次 EASU，另记一次 RCAS
+    for (int on = 0; on <= 2; on++) {
         g_upscale_flag = on;
-        uint64_t hits0 = s2a_vk_easu_hits();
+        uint64_t hits0 = s2a_vk_easu_hits(), rcas0 = s2a_vk_rcas_hits();
         nvn_gpu_drawable dr; memset(&dr, 0, sizeof dr);
         nvn_gpu_rc r = nvn_gpu_drawable_acquire(sf, 1000000000ull, NULL, &dr, &e);
         CHECK(OK(r), "PRESENT_UPSCALE 关=%d acquire：%d %s", on, r.code, e.why);
@@ -11928,9 +11934,11 @@ static int present_upscale_only(void) {
         pd.src = view; pd.filter = 1;   // 192x108 -> 320x180：非整数倍
         r = nvn_gpu_present(sf, &dr, &pd, 100 + (uint64_t)on, on_shown, NULL, &e);
         CHECK(OK(r), "PRESENT_UPSCALE 关=%d present：%d %s", on, r.code, e.why);
-        uint64_t delta = s2a_vk_easu_hits() - hits0;
-        CHECK(delta == (uint64_t)on, "PRESENT_UPSCALE 关=%d：EASU 次数应为 %d，得 %llu（格式不匹配会回落 blit）", on, on, (unsigned long long)delta);
-        printf("PRESENT_UPSCALE 关=%d：present 成功、EASU 次数 %llu\n", on, (unsigned long long)delta);
+        uint64_t delta = s2a_vk_easu_hits() - hits0, rdelta = s2a_vk_rcas_hits() - rcas0;
+        const uint64_t want = on ? 1 : 0, rwant = on == 2 ? 1 : 0;
+        CHECK(delta == want, "PRESENT_UPSCALE 模式=%d：EASU 次数应为 %llu，得 %llu（格式不匹配会回落 blit）", on, (unsigned long long)want, (unsigned long long)delta);
+        CHECK(rdelta == rwant, "PRESENT_UPSCALE 模式=%d：RCAS 次数应为 %llu，得 %llu（FSR 录不了会回落缩放拷贝）", on, (unsigned long long)rwant, (unsigned long long)rdelta);
+        printf("PRESENT_UPSCALE 模式=%d：present 成功、EASU 次数 %llu、RCAS 次数 %llu\n", on, (unsigned long long)delta, (unsigned long long)rdelta);
     }
     // 跨字节序：源 BGRA8、目标是交换链（RGBA8）。EASU 应照样走，写出时换回目标字节序。
     {
@@ -12807,6 +12815,7 @@ int main(int argc, char **argv) {
     if (argc > 2 && !strcmp(argv[2], "--compute-warm-core")) {
         g_desc.host_device = &g_dev;
         g_desc.app_label = "compute-warm-test";
+        g_bcdec_prewarm_off = 1;   // 同默认档 C44–C55 组：BC 解码预热不许进 C55 的计数窗口
         if (!open_backend()) {
             s2a_vk_device_destroy(&g_dev, 1);
             return 1;
@@ -13305,6 +13314,11 @@ int main(int argc, char **argv) {
     c43_blend(argv[1]);
     nvn_gpu_err e14;
     CHECK(OK(nvn_gpu_close(5000000000ull, &e14)), "C43 close：%d %s", e14.rc.code, e14.why);
+    // C44–C55 这一组（C47 中途关会话重开）不起 BC 解码预热：no_bc 档下预热线程在后台建 11 条计算管线，慢的 lavapipe（CI）上
+    //   要几百毫秒，会落进 C55 的计数窗口——测试钩子 __wrap_vkCreateComputePipelines 的闸拦第一个进来的线程、计数也不分是谁建的，
+    //   预热线程先进闸时「同配方只建一次」「预热命中一次」两项都对不上（957b2561d CI no_bc：「BC 解码预热：完成 503 ms」出在 C55 红之后）。
+    //   用到 BC 解码的用例照常在首次使用时同步建（bc_decoder_ready），同 c1581。
+    g_bcdec_prewarm_off = 1;
     if (!open_backend()) return 1;
     c44_prims(argv[1]);
     c46_blend_const(argv[1]);
@@ -13321,6 +13335,7 @@ int main(int argc, char **argv) {
     c55b_cs_exit_barrier(argv[1]);
     nvn_gpu_err e15;
     CHECK(OK(nvn_gpu_close(5000000000ull, &e15)), "C44 close：%d %s", e15.rc.code, e15.why);
+    g_bcdec_prewarm_off = 0;
     if (!open_backend()) return 1;
     c45_multi_blend(argv[1]);
     nvn_gpu_err e16;

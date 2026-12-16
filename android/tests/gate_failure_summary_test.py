@@ -125,7 +125,21 @@ s2a_gate_note "🔴 门禁找不到 JDK 17 的 javac"; exit 1'''
         result = subprocess.run(['bash', '-c', script, 'fixture', str(HELPER)], text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         # 成功也打一行射程（跑了几步、红几步），在标准输出；标准错误保持为空
-        self.assertEqual(result.stdout.strip().splitlines(), ['ok', '安卓单测汇总：跑了 1 步，红 0 步（退出码 0）'])
+        self.assertEqual(result.stdout.strip().splitlines(), ['ok', '子项 bash -c echo ok 0 秒', '子项用时前 10（秒）：', '  0\tbash -c echo ok',
+                                                               '安卓单测汇总：跑了 1 步，红 0 步（退出码 0）'])
+        self.assertEqual(result.stderr, '')
+
+    def test_each_child_is_timed_and_slowest_listed_first(self):
+        # 子项计时（12-15）：期望手写——睡 2 秒的子项记 2 秒、立刻返回的记 0 秒；结尾用时前 10 按秒数从大到小，慢的在前；标准错误仍为空
+        script = ('set -euo pipefail; source "$1"; s2a_gate_init; trap \'s2a_gate_finish $?\' EXIT; '
+                  's2a_gate_step bash -c "true"; s2a_gate_step bash -c "sleep 2"')
+        result = subprocess.run(['bash', '-c', script, 'fixture', str(HELPER)], text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertIn('子项 bash -c true 0 秒', lines)
+        self.assertIn('子项 bash -c sleep 2 2 秒', lines)
+        top = lines[lines.index('子项用时前 10（秒）：') + 1:][:2]
+        self.assertEqual(top, ['  2\tbash -c sleep 2', '  0\tbash -c true'])
         self.assertEqual(result.stderr, '')
 
 

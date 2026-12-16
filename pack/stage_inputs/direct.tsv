@@ -82,6 +82,7 @@
 入	graphics/tools/direct/dsh/Tensor.cs	S2A.Dsh 源码：半精度矩阵乘的改写
 外	graphics/tools/direct/dsh/DshVk.cs	Vulkan 导出，Metal 出库路径不引用；安卓目标由 VkFp 进键（见 dsh_vklib.py 那行）
 入	graphics/tools/direct/dsh/pull/Pull.cs	拉取式顶点输入变体 _bp 的生成（DshPull）：独立程序集，出库层 Build.cs PullBuild 从 _b.metal 现生成；主翻译器编译上引用不了它、不进翻译器指纹 Xfp，只经本阶段键失效
+入	graphics/tools/direct/dsh/pull/WideLine.cs	同上：宽线入口（Pull.cs 的 partial）
 入	graphics/tools/direct/dsh/pull/S2A.Dsh.Pull.csproj	同上的工程文件
 入	graphics/tools/direct/dsh/Nvn2.cs	S2A.Dsh 源码：Switch 2 控制段（同上，*.cs 全编）
 入	graphics/tools/direct/dsh/S2A.Dsh.csproj	S2A.Dsh 工程（编哪些源码、翻译器指纹 Xfp 怎么算）
@@ -97,6 +98,7 @@
 外	graphics/tools/direct/dsh/batch/Admit.cs	内存准入：只管几个键同时做，不改每个键的产物
 外	graphics/tools/direct/dsh/batch/Stall.cs	编译子进程卡死判定：只决定停不停，不改产物
 外	graphics/tools/direct/dsh/batch/DshActivity.cs	进度文件里的活动行
+外	graphics/tools/direct/dsh/batch/ProgressAppend.cs	进度文件跨进程原子追加（Unix O_APPEND）
 入	graphics/tools/direct/dsh/batch/dsh_batch.csproj	同上的工程文件
 入	graphics/tools/direct/compiler/Sha256.cs	S2A.Dsh.csproj 编进来的源码
 入	translator/dmsh_xlate/Program.cs	S2A.Dsh.csproj 原样编进来的翻译器（写成 $(Nx)… 静态扫描扫不出）：11-01 起出包直接从源码编，不再只经 dmsh_xlate_bin
