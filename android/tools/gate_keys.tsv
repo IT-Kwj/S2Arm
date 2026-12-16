@@ -138,6 +138,7 @@ rule	runtime-core	android/tools/power_state_test.sh
 rule	runtime-core	android/tests/direct_framelog_test.py
 rule	runtime-core	android/tests/direct_trace_test.py
 rule	runtime-core	android/tests/direct_game_mode_test.py
+rule	runtime-core	android/tests/pair_prefetch_signal_test.py
 rule	runtime-core	android/tests/device_lock_test.py
 rule	runtime-core	android/tests/device_round_test.py
 rule	runtime-core	android/tests/run_manifest_test.py
