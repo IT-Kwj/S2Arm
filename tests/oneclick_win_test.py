@@ -293,15 +293,38 @@ class RmtreeLoud(unittest.TestCase):
                 os.chmod(d / 'sub', 0o500)
             oneclick_win.rmtree_loud(d)
             self.assertFalse(d.exists())
-            d.mkdir()
-            with patch.object(oneclick_win.shutil, 'rmtree', side_effect=PermissionError(13, '拒绝访问', str(d))):
-                with self.assertRaises(OSError) as cm:
-                    oneclick_win.rmtree_loud(d)
-                self.assertIn('删不掉', str(cm.exception)); self.assertIn(str(d), str(cm.exception))
+            d.mkdir(); (d / 'keep.bin').write_bytes(b'k')
+            deny = patch.object(oneclick_win.shutil, 'rmtree', side_effect=PermissionError(13, '拒绝访问', str(d)))
+            with deny, patch.object(oneclick_win, 'ASIDE', None):
+                with patch.object(oneclick_win.os, 'replace', side_effect=PermissionError(13, '拒绝访问')):   # 删不掉也挪不动：strict 照旧抛
+                    with self.assertRaises(OSError) as cm:
+                        oneclick_win.rmtree_loud(d)
+                    self.assertIn('删不掉', str(cm.exception)); self.assertIn(str(d), str(cm.exception))
                 err = io.StringIO()
                 with contextlib.redirect_stderr(err):
                     oneclick_win.rmtree_loud(d, strict=False)
-                self.assertIn('【黄】没删干净', err.getvalue())
+                self.assertIn('【黄】没删干净', err.getvalue()); self.assertTrue(d.exists())   # 非 strict 不挪
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    oneclick_win.rmtree_loud(d)   # 12-15 D-WW9W：删不掉、挪得动 → 挪到同级点名目录，不抛
+                moved = [q for q in Path(t).iterdir() if q.name.startswith('.s2a-stale-out-')]
+                self.assertFalse(d.exists()); self.assertEqual(len(moved), 1)
+                self.assertEqual((moved[0] / 'keep.bin').read_bytes(), b'k'); self.assertIn('已整个挪到', err.getvalue())
+            d.mkdir(); (d / 'keep.bin').write_bytes(b'k2')
+            with deny, patch.object(oneclick_win, 'ASIDE', Path(t) / 'aside'), contextlib.redirect_stderr(io.StringIO()):
+                oneclick_win.rmtree_loud(d)   # 作业设了挪放处：挪进 aside/out-<时间>
+            inside = list((Path(t) / 'aside').iterdir())
+            self.assertFalse(d.exists()); self.assertEqual(len(inside), 1); self.assertTrue(inside[0].name.startswith('out-'))
+            self.assertEqual((inside[0] / 'keep.bin').read_bytes(), b'k2')
+
+    def test_run_clears_aside(self):
+        """作业开头清上次挪开的目录（这次身份删得掉就删）"""
+        with tempfile.TemporaryDirectory() as t:
+            (Path(t) / '.s2a-stale/out-1').mkdir(parents=True); (Path(t) / '.s2a-stale/out-1/a.bin').write_bytes(b'a')
+            with patch.object(oneclick_win, 'ASIDE', None):
+                oneclick_win.Run(t)
+                self.assertEqual(oneclick_win.ASIDE, Path(t) / '.s2a-stale')
+            self.assertFalse((Path(t) / '.s2a-stale').exists())
 
 
 class StepRc(unittest.TestCase):
