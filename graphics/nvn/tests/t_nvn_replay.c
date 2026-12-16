@@ -15337,6 +15337,7 @@ int main(int argc, char **argv) {
     t_hot_flags();
     t_sel_memo();
     t_pass_superset();
+    t_pass_plan_follow();
     t_pass_state_keep();
     t_pass_clear_park();
     t_pass_clear_park_tail();
