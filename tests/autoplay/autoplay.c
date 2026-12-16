@@ -1021,7 +1021,7 @@ static int gate_playable(int playable, int escalated, vkey *ks, int *nk, const c
 //   「见过」与「按了变没变」（inject）同一判据：亮度摘要和细节摘要都没变才算同一状态（11-02 nav1102r 太鼓复判：协议各页只差正文字形，
 //    inject 靠细节摘要判出翻页，只比亮度摘要的旧判法把每一页都认成见过，RIGHT 又被拉黑，卡在 3/22）
 #define PAGE_ST 6
-static struct { float pg[NG], pge[NG]; uint8_t mm[NG], me[NG]; char tried[256], ban[256]; int asks, jev_miss, fast_stay, st_n, in_from, in_n, back_n; vkey in_ks[4]; float st[PAGE_ST][NG], ste[PAGE_ST][NG]; uint8_t *stl[PAGE_ST]; } g_pages[PAGE_MAX]; static int g_page_n;   // jev_miss = 这页上一问是 Jev 答的、没推进
+static struct { float pg[NG], pge[NG]; uint8_t mm[NG], me[NG]; char tried[256], ban[256]; int asks, jev_miss, fast_stay, st_n, in_from, in_n, back_n, fb_n; vkey in_ks[4]; float st[PAGE_ST][NG], ste[PAGE_ST][NG]; uint8_t *stl[PAGE_ST]; } g_pages[PAGE_MAX]; static int g_page_n;   // jev_miss = 这页上一问是 Jev 答的、没推进
 // 认页扣掉动画格：当前采到的（g_mm / g_me）∪ 那页记下的（mm / me）；都没有就是整屏 dncc
 //   亮度摘要或细节摘要任一相关 ≥ 0.9 就是同一页：同布局换文字的页（协议各页、问卷各题）亮度相关高、细节相关低，归同一页走页内状态；
 //   背景昼夜变色 / 云在飘的菜单亮度相关掉到 0.7 甚至负值、细节（字和框）相关仍 ≥ 0.96（11-02 nav1102r 泰拉瑞亚：标题页被认成第 3 / 9 / 10 / 11 页，
@@ -1030,7 +1030,7 @@ static int page_find(const float *pg, const float *pge) { int best = -1; float b
     float v = fmaxf(dncc_m(pg, g_pages[j].pg, g_mm_n ? g_mm : NULL, g_pages[j].mm), dncc_m(pge, g_pages[j].pge, g_me, g_pages[j].me)); if (v >= bs) { bs = v; best = j; } } return best; }
 static int page_id(const float *pg, const float *pge) {
     int j = page_find(pg, pge); if (j >= 0) return j;
-    j = g_page_n < PAGE_MAX ? g_page_n++ : PAGE_MAX - 1; memcpy(g_pages[j].pg, pg, sizeof g_pages[j].pg); memcpy(g_pages[j].pge, pge, sizeof g_pages[j].pge); memset(g_pages[j].me, 0, sizeof g_pages[j].me); g_pages[j].tried[0] = g_pages[j].ban[0] = 0; g_pages[j].asks = g_pages[j].jev_miss = g_pages[j].fast_stay = g_pages[j].st_n = g_pages[j].in_n = g_pages[j].back_n = 0; memset(g_pages[j].mm, 0, sizeof g_pages[j].mm); return j;
+    j = g_page_n < PAGE_MAX ? g_page_n++ : PAGE_MAX - 1; memcpy(g_pages[j].pg, pg, sizeof g_pages[j].pg); memcpy(g_pages[j].pge, pge, sizeof g_pages[j].pge); memset(g_pages[j].me, 0, sizeof g_pages[j].me); g_pages[j].tried[0] = g_pages[j].ban[0] = 0; g_pages[j].asks = g_pages[j].jev_miss = g_pages[j].fast_stay = g_pages[j].st_n = g_pages[j].in_n = g_pages[j].back_n = g_pages[j].fb_n = 0; memset(g_pages[j].mm, 0, sizeof g_pages[j].mm); return j;
 }
 // 页内状态见过没有（d 亮度摘要、e 细节摘要，比较扣掉动画格，同 moved_m / edge_moved）；add = 没见过就记下。返回 1 = 见过
 // 逐像素第三道（11-04 归族 B：真女神转生V / 数码宝贝连弹同版式 DLC 通知，只换标题和几个字，32×18 亮度 / 细节摘要都判同一状态，对的键 B / A 被当来回拉黑）：
@@ -1270,8 +1270,11 @@ static void *ap_main(void *a) {
             //   答的全是试过的 = 模型想不出别的：代码按固定顺序挑一个这页没试过的动作按（戦国5 环境设定页就缺一下 DOWN），都试过了才算失败
             if (!nk && g_vis_empty == 1 && ++vis_wait <= 10) { LOG("自动玩家：驾驶员说等（第 %d 次），3 秒后再问", vis_wait); ap_sleep_us(3e6); poll_digest(0.5); continue; }
             if (!nk && g_vis_empty) { static const char *fb[] = {"DOWN", "UP", "RIGHT", "LEFT", "PLUS", "A:1.5", "X", "Y", "R", "L", "ZR", "B"};   // + 排在前（11-03 火影协议末页图例「+ 同意」，B 是返回）；B 最后（多是退回上一页）
-                for (size_t q = 0; q < sizeof fb / sizeof fb[0] && !nk; q++) { char pat[16], cur[2100]; snprintf(pat, sizeof pat, ",%s,", fb[q]); snprintf(cur, sizeof cur, ",%s,", tried);
-                    if (!strstr(cur, pat) && key_parse(fb[q], &ks[0])) { nk = 1; LOG("自动玩家：驾驶员%s，代码兜底按这页没试过的 %s", g_vis_empty == 1 ? "一直说等" : "答的全是试过的键", fb[q]); } } }
+                // 这页的兜底按固定顺序往下轮（fb_n），不每次从头挑：带动画光标的页（12-16 一款大型 3D 游戏开场等输入页右下箭头在闪）每按一下都落到没见过的页内状态，
+                //   「页内有进展」清掉试过没用，从头挑就永远挑回 DOWN（54 下 DOWN、一次没轮到 A）；轮完一圈再从头
+                const size_t nfb = sizeof fb / sizeof fb[0];
+                for (size_t r = 0; r < nfb && !nk; r++) { size_t q = (g_pages[pi].fb_n + r) % nfb; char pat[16], cur[2100]; snprintf(pat, sizeof pat, ",%s,", fb[q]); snprintf(cur, sizeof cur, ",%s,", tried);
+                    if (!strstr(cur, pat) && key_parse(fb[q], &ks[0])) { nk = 1; g_pages[pi].fb_n = (int)((q + 1) % nfb); LOG("自动玩家：驾驶员%s，代码兜底按这页没试过的 %s", g_vis_empty == 1 ? "一直说等" : "答的全是试过的键", fb[q]); } } }
             if (!nk) { if (++vis_fail >= 3) { snprintf(fin_why, sizeof fin_why, "导航卡住（驾驶员连续 3 次没给出可用键）"); break; } ap_sleep_us(2e6); poll_digest(0.5); continue; }
             if (!g_vis_empty) vis_wait = 0;   // 兜底按的键不清等待计数（不然每按一个兜底键又要等满 10 次）
             vis_fail = 0;
