@@ -235,6 +235,7 @@ namespace S2A.Services.Tests
             }
             if (args is ["--horizon-merge-lifecycle"]) return HorizonMergeLifecycleTest();
             if (args is ["--apple-audio-dispose"]) return AppleAudioDispose();
+            if (args is ["--apple-audio-buffer-frames"]) return AppleAudioBufferFrames();   // 11-14 加的用例一直没接入口（#1308 查到常量单位错时才发现），同 dispose 放在 FakeNative 之前
             if (IFileWriteLengthTest() != 0) return 1;
             FakeNative.Install();
             // 平台装配（同 services/aot/Compose.cs）：存档原子提交的宿主目录原语（#1072），单测宿主是 Mac

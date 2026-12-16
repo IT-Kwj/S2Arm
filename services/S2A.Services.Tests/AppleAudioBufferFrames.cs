@@ -30,10 +30,10 @@ namespace S2A.Services.Tests
                 return 1;
             }
 
-            // ① 四字符码常量：'bsiz'（设备 IO 缓冲帧数）、'glob'（全局作用域）、'dOut'（系统默认输出设备）。
+            // ① 四字符码常量：'fsiz'（设备 IO 缓冲帧数；'bsiz' 是按字节的旧属性，不能用）、'glob'（全局作用域）、'dOut'（系统默认输出设备）。
             //   值错了 AudioObject 调用会打到别的属性上（设坏设备状态），常量先钉死
             static uint Fcc(string s) => (uint)(s[0] << 24 | s[1] << 16 | s[2] << 8 | s[3]);
-            Check("kAudioDevicePropertyBufferFrameSize = 'bsiz'", kAudioDevicePropertyBufferFrameSize == Fcc("bsiz"), $"0x{kAudioDevicePropertyBufferFrameSize:X8}");
+            Check("kAudioDevicePropertyBufferFrameSize = 'fsiz'", kAudioDevicePropertyBufferFrameSize == Fcc("fsiz"), $"0x{kAudioDevicePropertyBufferFrameSize:X8}");
             Check("kAudioObjectPropertyScopeGlobal = 'glob'", kAudioObjectPropertyScopeGlobal == Fcc("glob"), $"0x{kAudioObjectPropertyScopeGlobal:X8}");
             Check("kAudioHardwarePropertyDefaultOutputDevice = 'dOut'", kAudioHardwarePropertyDefaultOutputDevice == Fcc("dOut"), $"0x{kAudioHardwarePropertyDefaultOutputDevice:X8}");
             Check("kAudioObjectSystemObject = 1", kAudioObjectSystemObject == 1);
@@ -106,7 +106,15 @@ namespace S2A.Services.Tests
                     uint frames = 0;
                     uint readSize = sizeof(uint);
                     int getResult = AudioObjectGetPropertyData(device, ref address, 0, nint.Zero, ref readSize, ref frames);
-                    Check("读设备当前缓冲帧数（'bsiz'，只读）", getResult == 0 && frames > 0, $"rc={getResult}，当前 {frames} 帧");
+                    Check("读设备当前缓冲帧数（'fsiz'，只读）", getResult == 0 && frames > 0, $"rc={getResult}，当前 {frames} 帧");
+                    // 单位核对（#1308：常量曾是 'bsiz' = 按字节的旧属性，帧数当字节写，「最低 32 帧」实为 32 字节）：同一设备按字节读的 'bsiz' = 帧数 × 每帧字节数，
+                    //   每帧至少 2 字节（单声道 16 位），所以字节数必须大于帧数且整除；常量若又指回 'bsiz'，两次读同一属性、相等即红
+                    address.Selector = Fcc("bsiz");
+                    uint bytes = 0;
+                    readSize = sizeof(uint);
+                    int bytesResult = AudioObjectGetPropertyData(device, ref address, 0, nint.Zero, ref readSize, ref bytes);
+                    Check("帧数与字节数分得开（'bsiz' 字节 = 'fsiz' 帧 × 每帧字节，每帧 ≥ 2 字节）", getResult == 0 && bytesResult == 0 && frames > 0 && bytes >= 2 * frames && bytes % frames == 0,
+                        $"rc={bytesResult}，'bsiz' {bytes} 字节、'fsiz' {frames} 帧");
                 }
             }
 
@@ -116,7 +124,7 @@ namespace S2A.Services.Tests
                 return 1;
             }
 
-            Console.WriteLine("PASS：S2A_AUDIO_BUFFER_FRAMES 解析口径（16 倍数 16–512，没设 / 不合法 = 不请求）+ 'bsiz'/'glob'/'dOut' 常量与设备缓冲只读互操作");
+            Console.WriteLine("PASS：S2A_AUDIO_BUFFER_FRAMES 解析口径（16 倍数 16–512，没设 / 不合法 = 不请求）+ 'fsiz'/'glob'/'dOut' 常量与设备缓冲只读互操作");
             return 0;
         }
     }
