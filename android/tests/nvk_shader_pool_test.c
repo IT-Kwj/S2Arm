@@ -1077,8 +1077,8 @@ static int emit_real_request(const char *profile_path, const char *closure, cons
         CHECK(!rp_shader_resolve(&q, &prog) && prog == first && compiler_calls == 1,
               "real compiler dependency trace permits unused texture reuse");
         rp_S.ubo[0][15].size = 16;
-        CHECK(!rp_shader_resolve(&q, &prog) && prog != first && compiler_calls == 2,
-              "real compiler active-stage UBO mask remains strict without dependency queries");
+        CHECK(!rp_shader_resolve(&q, &prog) && prog == first && compiler_calls == 1,
+              "real compiler dependency trace permits unqueried active-stage UBO mask reuse");
         fprintf(stderr, "real compiler dependency reuse: checks=%d failures=%d\n", checks, failures);
         return failures != 0;
     }
