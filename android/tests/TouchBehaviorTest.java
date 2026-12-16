@@ -68,6 +68,7 @@ public final class TouchBehaviorTest {
         pageState();
         optimisticAutoPage();
         radialWheel(reference);
+        hapticKeysAndSwipeOnly(reference);
         rejections();
         System.out.println(failures == 0 ? "TouchBehavior: " + checks + " checks, ok" : "TouchBehavior: " + failures + " of " + checks + " failed");
         System.exit(failures == 0 ? 0 : 1);
@@ -98,6 +99,11 @@ public final class TouchBehaviorTest {
                 && !b.stick("left", "menu").fullTilt && !b.stick("left", "menu").floating
                 && b.stick("left", "menu").radialSectors == 14 && b.stick("left", "menu").radialStartDeg == 180.0,
                 "left stick floats+runs on combat, fixed 14-sector radial wheel on menu");
+        check(b.hasHapticKeys && b.hapticKeys.contains("PLUS") && b.hapticKeys.contains("LEFT") && !b.hapticKeys.contains("A"),
+                "preset declares selective utility hapticKeys (action keys silent)");
+        check(b.stick("right", "combat").swipeOnly && b.stick("right", "combat").swipeArea != null,
+                "preset right stick uses swipeOnly (no redundant static button)");
+        check(b.autoPage.leaveKeys.contains("LEFT"), "preset autoPage leaveKeys includes LEFT");
         check(b.page("menu").name("zh-Hans-CN").equals("菜单") && b.page("menu").name("zh-Hant-TW").equals("選單")
                 && b.page("menu").name("de-DE").equals("Menu"), "page names by language tag");
         byte[] raw = Files.readAllBytes(assets.resolve("touch-layouts/01001B300B9BE000.json"));
@@ -513,5 +519,60 @@ public final class TouchBehaviorTest {
         check(p.leftX() < -20000 && p.leftY() > 20000, "multi-touch re-engages fixed wheel center accurately");
         check(p.consumeRadialHapticTick(), "multi-touch re-engaged drag resumes haptic ticks");
         p.up(2);
+    }
+
+    private static void hapticKeysAndSwipeOnly(String reference) {
+        rejects("{\"hapticKeys\":[\"UNKNOWN\"]}", "hapticKeys rejects unknown key id");
+        rejects("{\"sticks\":{\"right\":{\"pulseMs\":140,\"swipeOnly\":true}}}", "swipeOnly requires swipeArea");
+
+        // Selective hapticKeys: utility key fires on EVERY press (even rapid taps during minPressMs), action key stays silent
+        long[] clock = {1_000_000_000L};
+        TouchPad hp = pad(reference, "{\"minPressMs\":80,\"hapticKeys\":[\"PLUS\",\"LEFT\"]}");
+        hp.setClock(() -> clock[0]);
+        TouchPad.Control btnA = hp.control("A");
+        TouchPad.Control btnPlus = hp.control("PLUS");
+        TouchPad.Control dpad = hp.control("DPAD");
+        hp.down(1, btnA.x, btnA.y);
+        check(!hp.consumeButtonHapticTick(), "action key A stays silent when excluded from hapticKeys");
+        hp.up(1);
+
+        hp.down(2, btnPlus.x, btnPlus.y);
+        check(hp.consumeButtonHapticTick(), "utility key PLUS fires button haptic tick");
+        hp.up(2);
+        // Rapid second tap 20ms later while minPressMs (80ms) still holds the logical bit
+        clock[0] += 20_000_000L;
+        check((hp.buttons() & (1 << 10)) != 0, "minPressMs still holds PLUS bit");
+        hp.down(3, btnPlus.x, btnPlus.y);
+        check(hp.consumeButtonHapticTick(), "rapid consecutive tap on PLUS still fires button haptic tick");
+        hp.up(3);
+
+        // D-pad arm in hapticKeys (LEFT) fires; arm not in hapticKeys (RIGHT) stays silent
+        hp.down(4, dpad.x - dpad.radius * 0.6f, dpad.y);
+        check(hp.consumeButtonHapticTick(), "D-pad LEFT in hapticKeys fires button haptic tick");
+        hp.up(4);
+        hp.down(5, dpad.x + dpad.radius * 0.6f, dpad.y);
+        check(!hp.consumeButtonHapticTick(), "D-pad RIGHT not in hapticKeys stays silent");
+        hp.up(5);
+
+        // Empty hapticKeys = all buttons silent
+        TouchPad silent = pad(reference, "{\"hapticKeys\":[]}");
+        TouchPad.Control sPlus = silent.control("PLUS");
+        silent.down(1, sPlus.x, sPlus.y);
+        check(!silent.consumeButtonHapticTick(), "empty hapticKeys keeps all keys silent");
+        silent.up(1);
+
+        // swipeOnly stick: direct tap on stick home does NOT fire tapPulse, while swipe in swipeArea fires full pulse
+        TouchPad sp = pad(reference, "{\"sticks\":{\"right\":{\"pulseMs\":140,\"tapPulse\":true,\"swipeArea\":[0.5,0.0,1.0,1.0],\"swipeOnly\":true}}}");
+        sp.setClock(() -> clock[0]);
+        TouchPad.Control right = stick(sp, 1);
+        // Tapping right stick center without dragging (only inside swipeArea) must NOT trigger tapPulse
+        sp.down(10, right.x, right.y);
+        sp.up(10);
+        check(sp.rightX() == 0 && sp.rightY() == 0, "swipeOnly stick ignores tap without drag");
+        // Dragging inside swipeArea by >= radius fires directional pulse cleanly
+        sp.down(11, 700, 120);
+        sp.move(11, 700 + right.radius * 1.2f, 120);
+        check(sp.rightX() == 32767 && sp.rightY() == 0, "swipeOnly stick still fires swipeArea directional pulse");
+        sp.up(11);
     }
 }
