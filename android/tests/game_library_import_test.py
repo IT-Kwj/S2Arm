@@ -264,6 +264,9 @@ STUBS = {
  public static final String EXTRA="resume"; public static String requireSame(File f,int p,String t,File g) throws IOException,BootContract.BadGame{return t;} }''',
 # 在手机上出包（Beta）页：库页只拿它的类开页面；真类连着前台服务与 android.system，这里不编
 'org/s2arm/android/PackActivity.java': '''package org.s2arm.android; public class PackActivity {}''',
+# 库页这一半的换程序重新起局（LibraryRelaunch）：真类连着加载页 MainActivity 与 ProgramRelaunch（android.system），这里不编；本测各局都不是换程序起的局
+'org/s2arm/android/LibraryRelaunch.java': '''package org.s2arm.android; final class LibraryRelaunch {
+ LibraryRelaunch(android.app.Activity a,android.os.Handler h,java.util.function.Consumer<String> s,java.util.function.Consumer<String> f){} void ifAsked(){} }''',
 'org/s2arm/android/GameActivity.java': '''package org.s2arm.android; import android.content.*; public class GameActivity { static final String SWITCH_EXTRA="org.s2arm.android.SWITCH_GAME", NAME_EXTRA="s2arm.game_name";
  public static int runningPid(Context c){return 0;} public static Intent launch(Context c,Intent i,String t){return i.putExtra("fixture.title",t);} }''',
 'org/s2arm/android/BootSpecSource.java': '''package org.s2arm.android; import java.io.*; import android.content.Context;

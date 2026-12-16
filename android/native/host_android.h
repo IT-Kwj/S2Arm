@@ -100,6 +100,10 @@ int s2a_android_host_publish_running(int (*publish)(void));
 int s2a_android_host_stop_fd(void);
 int s2a_android_host_take_stop(uint32_t *reason, char *detail, size_t n);
 
+// 换程序 / 同程序重启：发停局 S2A_HOST_STOP_RELAUNCH（detail = s2a_host_select_program 登记的序号）；受理回 0，这一局已在收回 -3。
+//   runtime/src/session.c 的 s2a_host_restart 在安卓上核完会话状态后调它
+int s2a_host_relaunch(void);
+
 #ifdef __cplusplus
 }
 #endif

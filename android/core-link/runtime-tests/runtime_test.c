@@ -19,12 +19,20 @@
 // own real-Bionic fixture in runtime/direct-vk-tests/session_test.c.
 // vk-prepare（#274）：手动 Vulkan 直连准备失败（如本包没有有效 direct-vulkan.txt）→ 报红一次、不装载模块。
 static int is(const char *s);
+// 多程序合集（runtime.h program_index）：原生按这一支读的目录。v2 用例的期望由用例自己定（根 /frozen/game，v2-program 为 programs/2），替身逐次核对并计数
+static const char *g_expect_data;
+static int g_data_checks;
+static void data_dir_is(const char *dir) {
+    if (!g_expect_data) return;
+    if (strcmp(dir, g_expect_data)) { fprintf(stderr, "data dir %s != %s\n", dir, g_expect_data); abort(); }
+    g_data_checks++;
+}
 int s2a_android_vk_session_prepare(const struct s2a_wsi_api *api, const char *game, const char *state) {
-    (void)api; assert(game && state); return is("vk-prepare") ? EINVAL : 0;
+    (void)api; assert(game && state); data_dir_is(game); return is("vk-prepare") ? EINVAL : 0;
 }
 int s2a_android_vk_skip_module(const char *name) { assert(name); return 0; }
 void s2a_nro_table_load(const char *dir) { assert(dir); }
-void s2a_caps_apply(const char *dir) { (void)dir; }
+void s2a_caps_apply(const char *dir) { assert(dir); data_dir_is(dir); }
 void s2a_game_defaults_apply(const char *dir, const char *caps) { (void)dir; (void)caps; }
 void s2a_fps_start(const char *dir) { assert(dir); }
 // 12-02 补齐 runtime.c 后来接上的外部件（原先这里没有替身，本单测在 main 上链接不过）：一律回中性值、不加行为
@@ -182,6 +190,7 @@ int s2a_direct_frontend_ready(void) { return g_frontend_ready; }
 int s2a_android_services_start_v2(const struct s2a_android_services_request_v2 *r,
                                   struct s2a_android_services_status *s) {
     assert(r->base.version == S2A_ANDROID_SERVICES_ABI_V2 && r->flags == 0);
+    assert(!strcmp(r->base.game_data_dir, "/frozen/game"));   // 多程序合集：服务层永远拿根（它按用户通道序号自己找 programs/<n>/）
     g_v2_services++;
     if (g_v2_seen_direct) {
         assert(r->graphics && r->graphics_mode == S2A_GRAPHICS_DIRECT && r->graphics->session == session);
@@ -232,6 +241,8 @@ int main(int argc,char **argv) {
         r2.services.base.size = S2A_ANDROID_SERVICES_REQUEST_V2_SIZE;
         r2.module_dir = r.module_dir; r2.module_names = r.module_names; r2.module_count = r.module_count;
         r2.program_id = r.program_id;
+        g_expect_data = "/frozen/game";
+        if (is("v2-program")) { r2.program_index = 2; g_expect_data = "/frozen/game/programs/2"; }   // 服务层仍拿根（下面核 g_v2_services）
 
         int expect_generic = 1, expect_frontend_fail = 0, expect_invalid = 0, expect_manual_direct_fail = 0;
         struct s2a_graphics_descriptor_v1 parsed;
@@ -240,7 +251,7 @@ int main(int argc,char **argv) {
         char key[65];
         assert(!s2a_direct_implementation_key(&parsed, parsed.profile_hashes[0], key, why, sizeof why));
 
-        if (is("v2-generic")) {
+        if (is("v2-generic") || is("v2-program")) {
             // AUTO + 无描述：不大意创建 provider。
         } else if (is("v2-direct") || is("v2-direct-manual") || is("v2-leftover") ||
                    is("v2-closure-stale") || is("v2-closure-same") || is("v2-closure-nostub")) {
@@ -310,6 +321,7 @@ int main(int argc,char **argv) {
             bad.size = 8; assert(s2a_android_runtime_run_v2(&bad) == S2A_RUNTIME_ARGUMENT);
             bad = r2; bad.version = 1; assert(s2a_android_runtime_run_v2(&bad) == S2A_RUNTIME_ARGUMENT);
             bad = r2; bad.mode_preference = 3; assert(s2a_android_runtime_run_v2(&bad) == S2A_RUNTIME_ARGUMENT);
+            bad = r2; bad.program_index = 16; assert(s2a_android_runtime_run_v2(&bad) == S2A_RUNTIME_ARGUMENT);   // 多程序合集序号上限 15
             bad = r2; bad.services.graphics = (const s2a_direct_api_v1 *)&bad;
             assert(s2a_android_runtime_run_v2(&bad) == S2A_RUNTIME_ARGUMENT);
             bad = r2; bad.services.flags = 1; assert(s2a_android_runtime_run_v2(&bad) == S2A_RUNTIME_ARGUMENT);
@@ -334,6 +346,7 @@ int main(int argc,char **argv) {
             assert(rc == S2A_RUNTIME_RETURNED && guest_calls == 1 && g_v2_services == 1);
             const struct s2a_direct_selection *sel = s2a_direct_selection_current();
             assert(sel);
+            assert(g_data_checks >= 2);   // 能力清单 + Vulkan 准备都按这一支的目录读过（v2-program 为 programs/2）
             if (expect_generic) {
                 assert(sel->decision == S2A_DIRECT_DECISION_GENERIC && g_provider_prepares == 0);
             } else {

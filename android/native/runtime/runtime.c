@@ -120,8 +120,14 @@ int s2a_direct_frontend_ready(void) __attribute__((weak));
 static int run_common(const struct s2a_android_runtime_request *r,
                       struct s2a_android_services_request_v2 *services_v2,
                       const struct s2a_graphics_descriptor_v1 *descriptor,
-                      uint32_t mode_preference) {
+                      uint32_t mode_preference, uint32_t program_index) {
     if (!valid(r, services_v2 != NULL)) return S2A_RUNTIME_ARGUMENT;
+    // 这一支程序的游戏数据目录（序号 0 = 根本身；见 runtime.h program_index）。服务层仍拿根
+    char data_dir[1100];
+    int dn = program_index ? snprintf(data_dir, sizeof data_dir, "%s/programs/%u", r->services.game_data_dir, program_index)
+                           : snprintf(data_dir, sizeof data_dir, "%s", r->services.game_data_dir);
+    if (program_index >= 16 || dn < 0 || (size_t)dn >= sizeof data_dir) return S2A_RUNTIME_ARGUMENT;
+    if (program_index) fprintf(stderr, "[s2a] 多程序合集：本局程序序号 %u，原生读 %s\n", program_index, data_dir);
     pthread_mutex_lock(&g_lock);
     if (g_used) { pthread_mutex_unlock(&g_lock); return S2A_RUNTIME_ALREADY_USED; }
     g_used = 1;
@@ -179,7 +185,7 @@ static int run_common(const struct s2a_android_runtime_request *r,
             memset(&context, 0, sizeof context);
             // provider 按 <game_data_dir>/shaders/vulkan/direct 找离线库：这是已激活 revision 的根，
             // 不是 module_dir（module_dir 是 exefs 那一层，拼出来的路径不存在）。
-            context.game_data_dir = r->services.game_data_dir;
+            context.game_data_dir = data_dir;
             context.state_dir = r->services.state_dir;
             context.lease_api = r->services.lease_api;
             context.display_hz = 0;
@@ -223,7 +229,7 @@ static int run_common(const struct s2a_android_runtime_request *r,
             // 直连安全网（共用 dguard.c，接口 dguard_android.h）：NVN 直连已提交、客体代码
             // 还没跑——武装点与 iOS host_main 的 begin/arm 时机一致。满限 + 无人值守收局，
             // 有人局提示后照常武装继续；debug.s2a.dguard=0 整局不武装（launch 里判）。
-            int dg = s2a_android_dguard_launch(r->program_id, r->services.game_data_dir, frozen->table.version);
+            int dg = s2a_android_dguard_launch(r->program_id, data_dir, frozen->table.version);
             if (dg) return failed(S2A_RUNTIME_DIRECT, dg,
                 "direct safety guard stopped unattended launch (consecutive failures at limit)");
         } else {
@@ -231,7 +237,7 @@ static int run_common(const struct s2a_android_runtime_request *r,
             services_v2->graphics_mode = 0;
         }
     }
-    int graphics = s2a_android_vk_session_prepare(r->services.lease_api, r->services.game_data_dir, r->services.state_dir);
+    int graphics = s2a_android_vk_session_prepare(r->services.lease_api, data_dir, r->services.state_dir);
     if (graphics) {
         char detail[96];
         snprintf(detail, sizeof detail, "graphics cold-start preparation failed (errno=%d)", graphics);
@@ -252,8 +258,8 @@ static int run_common(const struct s2a_android_runtime_request *r,
         else if (stall == 2) fprintf(stderr, "[s2a] 停帧救场标记 cpatch_stall_off 在，但启动环境已给 S2A_FPS60，按启动环境\n");
         else if (stall < 0) fprintf(stderr, "[s2a] 【红】停帧救场标记在，写 S2A_FPS60=0 失败（errno=%d），本局帧率补丁照清单\n", -stall);
     }
-    s2a_caps_apply(r->services.game_data_dir);
-    s2a_game_defaults_apply(r->module_dir, r->services.game_data_dir);   // 逐款缺省：清单之后、未设才写（模块目录 = main.npdm / 随行表所在；清单目录判杠杆）
+    s2a_caps_apply(data_dir);
+    s2a_game_defaults_apply(r->module_dir, data_dir);   // 逐款缺省：清单之后、未设才写（模块目录 = main.npdm / 随行表所在；清单目录判杠杆）
     char npdm[1100];
     int n = r->npdm_path ? snprintf(npdm, sizeof npdm, "%s", r->npdm_path) :
         snprintf(npdm, sizeof npdm, "%s/main.npdm", r->module_dir);
@@ -262,7 +268,7 @@ static int run_common(const struct s2a_android_runtime_request *r,
     //   苹果侧模块装载经 s2a_mem_mod_base 读过 NPDM，APK 装载不经那条路。读不到（−1）不拦：照 Switch 1 往下走，s2a_mem_init 读 NPDM 失败会自己报。
     if (s2a_npdm_ounce(npdm) < 0) fprintf(stderr, "[s2a] 装模块前读不到 NPDM（%s），Switch 2 SDK 接管本局不启用，由 s2a_mem_init 再读\n", npdm);
     if (r->module_source) {
-        s2a_nro_table_load(r->services.game_data_dir);
+        s2a_nro_table_load(data_dir);
         load_modules_from_source(r->module_source, names, (int)count);
     }
     else load_modules(r->module_dir, names, (int)count);
@@ -322,7 +328,7 @@ static int run_common(const struct s2a_android_runtime_request *r,
     // 鸿蒙出包把 fps.tsv 放在模块目录（<游戏>/ohos-<指纹>/fps.tsv，pack/targets/ohos），不在游戏数据根。
     s2a_fps_start(r->module_dir ? r->module_dir : s2a_module_dir());
 #else
-    s2a_fps_start(r->services.game_data_dir);
+    s2a_fps_start(data_dir);
 #endif
     // 在执行任何 SDK 指令前解析全部必需入口。DT_INIT 仍由共享 loader 按逆依赖顺序遍历。
     static const char *const sdk[] = {"_init_libc0", "nnosInitialize", "_init_libc1",
@@ -380,12 +386,12 @@ static int run_common(const struct s2a_android_runtime_request *r,
 }
 
 int s2a_android_runtime_run(const struct s2a_android_runtime_request *r) {
-    return run_common(r, NULL, NULL, S2A_DIRECT_MODE_AUTO);
+    return run_common(r, NULL, NULL, S2A_DIRECT_MODE_AUTO, 0);
 }
 
 int s2a_android_runtime_run_v2(const struct s2a_android_runtime_request_v2 *r) {
     if (!r || r->size < sizeof *r || r->version != S2A_ANDROID_RUNTIME_ABI_V2 ||
-        r->reserved || r->reserved0 || r->mode_preference > S2A_DIRECT_MODE_DIRECT)
+        r->program_index >= 16 || r->reserved0 || r->mode_preference > S2A_DIRECT_MODE_DIRECT)
         return S2A_RUNTIME_ARGUMENT;
     // runtime 输入不得夹带已构造的 graphics table，也不得自行声明 direct mode：
     // 这两项只能由 native 在 Prepare/commit 后填写。
@@ -442,7 +448,7 @@ int s2a_android_runtime_run_v2(const struct s2a_android_runtime_request_v2 *r) {
     struct s2a_android_services_request_v2 services;
     memset(&services, 0, sizeof services);
     services.base = v1.services;
-    return run_common(&v1, &services, parsed, r->mode_preference);
+    return run_common(&v1, &services, parsed, r->mode_preference, r->program_index);
 }
 
 int s2a_android_runtime_status(uint64_t session, struct s2a_android_runtime_status *out) {

@@ -94,8 +94,11 @@ class PackRunVersionTest(unittest.TestCase):
 
     def test_both_make_pack_calls_carry_packed_flags(self):
         src = (ROOT / 'pack/targets/android/package.py').read_text(encoding='utf-8')
-        self.assertEqual(src.count("'make_pack.py'"), 2)
-        self.assertEqual(src.count('*packed_flags]'), 2)   # 每次 make_pack 调用的参数表都以出包版本收尾
+        # 每次 make_pack 调用（根包出包 / 挂描述符，多程序合集每支再各两次）的参数表都带出包版本：从 'make_pack.py' 数到这次调用的 check=True
+        calls = [part.split('check=True', 1)[0] for part in src.split("'make_pack.py'")[1:]]
+        self.assertGreaterEqual(len(calls), 2)
+        for call in calls:
+            self.assertIn('*packed_flags', call)
 
     def test_gradle_reads_run_version_file(self):
         gradle = (ROOT / 'android/app/build.gradle').read_text(encoding='utf-8')

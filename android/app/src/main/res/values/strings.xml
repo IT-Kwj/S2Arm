@@ -232,6 +232,8 @@
     <string name="library_switch_confirm">Close and start</string>
     <string name="library_switch_waiting">Closing %1$s…</string>
     <string name="library_switch_timeout">The running game did not close within 20 seconds. Wait a moment and tap again.</string>
+    <string name="library_relaunch_waiting">Restarting %1$s…</string>
+    <string name="library_relaunch_timeout">%1$s asked to restart, but the previous run did not close within 20 seconds. Tap the game again to start it.</string>
     <string name="library_switch_cancel">Cancel</string>
     <string name="library_delete">Delete game</string>
     <string name="library_delete_cancel">Cancel</string>
@@ -430,6 +432,7 @@
     <string name="keyboard_invalid">Check the length and the allowed characters</string>
     <!-- Loading page in the game (iOS ios/loadpage.m); library: App settings / Game settings sections and the controllers chip (iOS "Game settings", "Controllers", "No controllers connected") -->
     <string name="load_starting">Starting…</string>
+    <string name="load_restarting">Restarting…</string>
     <string name="settings_app_section">App settings</string>
     <string name="settings_game_section">Game settings</string>
     <string name="controllers_title">Controllers</string>

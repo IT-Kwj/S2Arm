@@ -976,22 +976,57 @@ def fixups_header(path):
     return out
 
 
-def identity_mismatch_red(out, nacp_id):
-    """出包期身份交叉核（玩家帖：程序和元数据来自不同区域的拼装转包，装上后起局被身份校验以 -104 拦下）。
-    exefs/main.npdm 的 ACI0 程序号与 ctl/control.nacp 0x3038 的应用号对不上，只打一行【红】说清哪个号来自哪一层，
-    出包照常（不因校验不过就拒绝：起局那道身份校验照旧拦，这里只是把原因提前、讲明白）。读不出 NPDM 就不比。"""
+def program_title(out, nacp_id):
+    """这个包的程序号 + 出包期身份交叉核（玩家帖：程序和元数据来自不同区域的拼装转包，装上后起局被身份校验以 -104 拦下）。
+    程序号认程序本体 exefs/main.npdm 的 ACI0；ctl/control.nacp 0x3038 是应用号。多程序合集的各支共用应用的 control（#3254 真文件：
+    序号 1 的 NPDM 是 …C001、control 是 …C000），子程序号 = 应用号 + 序号（1..MAX_PROGRAMS-1），这是同一应用、不是拼装。
+    别的对不上只打一行【红】说清哪个号来自哪一层，程序号照旧取应用号、出包照常（起局那道身份校验照旧拦，这里只是把原因提前、讲明白）。
+    读不出 NPDM 就取应用号、不比"""
     try:
         npdm = Path(out, 'exefs', 'main.npdm').read_bytes()
         aci = struct.unpack_from('<I', npdm, 0x70)[0]
         if npdm[:4] != b'META' or npdm[aci:aci + 4] != b'ACI0':
-            return
+            return nacp_id
         npdm_id = struct.unpack_from('<Q', npdm, aci + 0x10)[0]
     except (OSError, struct.error):
-        return
-    if npdm_id != nacp_id:
-        print(f'【红】程序号对不上：程序本体 exefs/main.npdm（ACI0）是 {npdm_id:016X}，元数据 ctl/control.nacp（0x3038）是 {nacp_id:016X}。'
-              '这份源的程序和元数据来自不同区域 / 版本（拼装过的转包），装上后起局会被身份校验拦下（-104）。'
-              '换一份同区域、没拼装过的原件重新出包；本包照常出完。', file=sys.stderr, flush=True)
+        return nacp_id
+    if 0 <= npdm_id - nacp_id < MAX_PROGRAMS:
+        return npdm_id
+    print(f'【红】程序号对不上：程序本体 exefs/main.npdm（ACI0）是 {npdm_id:016X}，元数据 ctl/control.nacp（0x3038）是 {nacp_id:016X}。'
+          '这份源的程序和元数据来自不同区域 / 版本（拼装过的转包），装上后起局会被身份校验拦下（-104）。'
+          '换一份同区域、没拼装过的原件重新出包；本包照常出完。', file=sys.stderr, flush=True)
+    return nacp_id
+
+
+MAX_PROGRAMS = 16   # runtime/include/s2a_programs.h S2A_PROGRAMS_MAX；services Application.MaxPrograms
+PROGRAM_ARTIFACT = 'programs/{n}/game-build-artifact.json'
+
+
+def program_entries(out, title_id):
+    """多程序合集（#1545 / #3254）：包里 programs/<n>/ 是序号 n 那一支自己的完整安卓包（make_pack --program 嵌进来：
+    它自己的 index.tsv / manifest.json / game-build-artifact.json / modules/ / 原始资源 / 直连描述符），根 artifact 记
+    [{index, artifact, sha256}]，手机 BootContract 按序号读那份 artifact、以 programs/<n>/ 为内容根照同一套规则核。
+    序号从 1 起连续（服务层 Application.ProgramCount 按 programs/<n>/exefs/main.npdm 连续数）；子包程序号 = 根程序号 + n。"""
+    rows = []
+    for n in range(1, MAX_PROGRAMS):
+        rel = PROGRAM_ARTIFACT.format(n=n)
+        path = os.path.join(out, rel)
+        if not os.path.isfile(path):
+            break
+        with open(path, 'rb') as f:
+            data = f.read()
+        child = json.loads(data)
+        want = f'{int(title_id, 16) + n:016X}'
+        if child.get('titleId') != want:
+            sys.exit(f'【红】多程序合集序号 {n} 的程序号 {child.get("titleId")} 不是根程序号 + {n}（{want}）')
+        if child.get('programs'):
+            sys.exit(f'【红】多程序合集序号 {n} 的子包自己又带 programs（只许一层）')
+        rows.append({'index': n, 'artifact': rel, 'sha256': hashlib.sha256(data).hexdigest()})
+    stray = [d for d in (os.listdir(os.path.join(out, 'programs')) if os.path.isdir(os.path.join(out, 'programs')) else [])
+             if not (d.isdigit() and 1 <= int(d) <= len(rows))]
+    if stray:
+        sys.exit(f'【红】多程序合集 programs/ 下有不连续或不认得的目录：{sorted(stray)}（序号要从 1 起连续、每支是 make_pack 出的完整子包）')
+    return rows
 
 
 def write_artifact(out, index_sha, files, total, graphics=None, packed=None):
@@ -1002,7 +1037,7 @@ def write_artifact(out, index_sha, files, total, graphics=None, packed=None):
         nacp = f.read()
     if len(nacp) < 0x3040 or not struct.unpack_from('<Q', nacp, 0x3038)[0]:
         sys.exit('ctl/control.nacp has no application id')
-    identity_mismatch_red(out, struct.unpack_from('<Q', nacp, 0x3038)[0])
+    title = program_title(out, struct.unpack_from('<Q', nacp, 0x3038)[0])
     # modules 顺序 = 装载顺序（BootContract → load_modules_from_source → loader.c 全局符号解析），按 Horizon 序写：
     # main → subsdk0..N（数字序）→ sdk；字母序会让 subsdk 里和 sdk 重名的符号错绑到 sdk。
     modules = []
@@ -1023,7 +1058,7 @@ def write_artifact(out, index_sha, files, total, graphics=None, packed=None):
     stamp = datetime.datetime.fromtimestamp(int(os.environ.get('SOURCE_DATE_EPOCH', '0')) or datetime.datetime.now().timestamp(),
                                             datetime.timezone.utc)
     artifact = {
-        'version': 1, 'titleId': f'{struct.unpack_from("<Q", nacp, 0x3038)[0]:016X}', 'contentRoot': 'sha256-' + index_sha,
+        'version': 1, 'titleId': f'{title:016X}', 'contentRoot': 'sha256-' + index_sha,
         'target': 'android', 'guestAbi': 'aarch64', 'rewriteAbi': REWRITE_ABI,
         'runtime': {'version': RUNTIME_VERSION, 'backend': 'vulkan'},
         'package': {'manifest': 'manifest.json', 'indexSha256': index_sha, 'files': files, 'bytes': total},
@@ -1039,6 +1074,9 @@ def write_artifact(out, index_sha, files, total, graphics=None, packed=None):
             artifact[key] = rel
     if os.path.isfile(os.path.join(out, 'aoc.tsv')) and os.path.isdir(os.path.join(out, 'aoc')):
         artifact['aoc'] = {'index': 'aoc.tsv', 'root': 'aoc'}
+    programs = program_entries(out, artifact['titleId'])
+    if programs:
+        artifact['programs'] = programs
     if graphics is not None:
         # 只有图形这一项可选能力由本仓实现；requiredFeatures 里出现别的名字，BootContract 会拒绝整个包。
         if graphics['title_id'] != artifact['titleId']:
@@ -1059,6 +1097,25 @@ def write_artifact(out, index_sha, files, total, graphics=None, packed=None):
         f.write('\n')
 
 
+def program_packs(specs, out):
+    """--program N=PACK → [('programs/N', PACK)]：只收 make_pack 出好的完整包（manifest v2 + index + artifact），序号从 1 连续、不重复"""
+    entries, seen = [], set()
+    for spec in specs:
+        index, sep, pack = spec.partition('=')
+        if not sep or not index.isdigit() or not 1 <= int(index) < MAX_PROGRAMS or int(index) in seen:
+            sys.exit(f'--program 要写成 N=包目录（N 为 1..{MAX_PROGRAMS - 1}、不重复）：{spec!r}')
+        pack = os.path.abspath(pack)
+        if not is_pack(pack) or not os.path.isfile(os.path.join(pack, 'game-build-artifact.json')):
+            sys.exit(f'--program {index}：{pack} 不是出好的安卓包（manifest.json v2 + index.tsv + game-build-artifact.json）')
+        if os.path.commonpath((pack, out)) in (pack, out):
+            sys.exit(f'--program {index}：子包 {pack} 与输出 {out} 重叠')
+        seen.add(int(index))
+        entries.append((f'programs/{int(index)}', pack))
+    if seen and seen != set(range(1, len(seen) + 1)):
+        sys.exit(f'--program 序号要从 1 起连续：{sorted(seen)}')
+    return entries
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('out')
@@ -1076,11 +1133,13 @@ def main():
     parser.add_argument('--direct-graphics', metavar='DESCRIPTOR',
                         help='graphics.v1.json from the direct pipeline: packs it at ' + GRAPHICS_MANIFEST +
                              ' and declares requiredFeatures [' + GRAPHICS_FEATURE + ']')
+    parser.add_argument('--program', action='append', default=[], metavar='N=PACK',
+                        help='多程序合集：把序号 N 那一支已出好的安卓包（make_pack 输出目录）整份嵌进 programs/N/（可重复，N 从 1 连续）')
     parser.add_argument('--packed-by-version', default='', help='出包版本：启动器界面版本字（pack/jobs/core.display_version）')
     parser.add_argument('--packed-by-build', default='', help='出包版本：引擎提交号前 9 位（pack/jobs/core.engine_commit）')
     args = parser.parse_args()
     if args.attach_graphics:
-        if args.direct_graphics or args.direct_vulkan or args.game_resource_cache or args.force:
+        if args.direct_graphics or args.direct_vulkan or args.game_resource_cache or args.force or args.program:
             parser.error('--attach-graphics only takes the pack and the packed-by stamp')
         n, total = attach_graphics(os.path.abspath(args.out), args.attach_graphics,
                                    packed=dict(packed_by_version=args.packed_by_version, packed_by_build=args.packed_by_build))
@@ -1133,6 +1192,7 @@ def main():
                                     args.direct_vulkan, game_entries=game_entries)
         if graphics is not None:
             entries.append((GRAPHICS_MANIFEST, args.direct_graphics))
+        entries += program_packs(args.program, out)
         n, total = write_pack(out, entries, args.force, graphics, static_cache=cache,
                               packed=dict(packed_by_version=args.packed_by_version, packed_by_build=args.packed_by_build))
     print(f'{n} files, {total} bytes: {out}')

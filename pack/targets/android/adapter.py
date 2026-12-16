@@ -128,12 +128,23 @@ def build(c, extra_env=None, on_line=None):
                 env['S2A_NX_UNPACK'] = str(reader(c))
             env.update({k: v for k, v in (extra_env or {}).items() if k in ('S2A_ANDROID_ENGINE', 'S2A_ANDROID_BANNER')})
             log = c.private / 'logs' / (c.task + '-android.log')
+            # 多程序合集（#3254）：共用解包目录只有序号 0；其余序号由一键出包从原件解，原件一并交下去（同 iPhone 出包 ipa.py：
+            #   Windows / Linux 跟在 oneclick_win 参数后、带 --title-id；Mac 软链进临时目录经 S2A_SUBPROGRAM_SOURCES，出包结束即清）。
+            #   原先不给，多程序合集安卓出包一律报「原件没一起给」
+            source_stage = None
             try:
                 if os.name == 'nt' or sys.platform.startswith('linux'):   # Windows / Linux：原生 Python 编排（pack/orch/oneclick_win.py --target android，同 iPhone 的 win_oneclick），从引擎根按包起
+                    from library import source_path
                     env.update(S2A_FONTS=str(fonts), S2A_KEYS=str(c.keys))
+                    sources = list(dict.fromkeys(str(source_path(c, p)) for p in selected_packages(game)))
                     c.run([sys.executable, '-X', 'utf8', '-m', 'pack.orch.oneclick_win', '--from-extract', extraction, '--target', 'android', '--out', out,
-                           '--events', events], log, env=env, cwd=c.engine, on_line=on_line)
+                           '--events', events, *(['--title-id', gid] if gid else []), *sources], log, env=env, cwd=c.engine, on_line=on_line)
                 else:
+                    import tempfile
+                    from library import stage_sources
+                    source_stage = Path(tempfile.mkdtemp(prefix='.oneclick-src-', dir=out))
+                    stage_sources(c, selected_packages(game), source_stage)
+                    env['S2A_SUBPROGRAM_SOURCES'] = str(source_stage)
                     c.run(['bash', c.engine / 'pack/oneclick/oneclick.sh', '--from-extract', extraction, '--target', 'android', '--keys', c.keys, '--fonts', fonts,
                            '--out', out, '--events', events], log, env=env, on_line=on_line)
             except Failure as error:
@@ -150,6 +161,9 @@ def build(c, extra_env=None, on_line=None):
                     raise
                 from ipa import oneclick_failure
                 raise oneclick_failure(events, None, log) from error
+            finally:
+                if source_stage is not None:
+                    shutil.rmtree(source_stage, ignore_errors=True)
             result = oneclick_result(events) or {}
             if not result.get('ok'):
                 raise Failure('安卓出包没有报告本轮交付物。')

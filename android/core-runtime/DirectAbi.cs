@@ -114,7 +114,7 @@ namespace S2A.Android.Aot
     public unsafe struct DirectRuntimeRequestV2
     {
         public uint Size, Version;
-        public uint ModePreference, Reserved;
+        public uint ModePreference, ProgramIndex;   // ProgramIndex：多程序合集这局跑哪一支（runtime.h program_index，原 Reserved）
         public DirectServicesRequestV2 Services;
         public byte* ModuleDir;
         public nint ModuleNames;

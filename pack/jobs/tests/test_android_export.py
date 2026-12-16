@@ -316,10 +316,10 @@ class TwoPieceTests(unittest.TestCase):
                                   fonts_dir=lambda: self.base, env=lambda: {"PATH": os.defpath}, run=run, runs=runs, events=events)
         return c
 
-    def build(self, c, module=None, **kw):
+    def build(self, c, module=None, packages=(), **kw):
         import library
         import core
-        with mock.patch.object(library, "require_game"), mock.patch.object(library, "selected_packages", return_value=[]), \
+        with mock.patch.object(library, "require_game"), mock.patch.object(library, "selected_packages", return_value=list(packages)), \
                 self.shared_extract(), \
                 mock.patch("host_update.engine_compat", return_value=dict(hostAbi=3, dmshChain="c1")), \
                 mock.patch.object(core, "packed_by", return_value={"packed_by_version": "v0.7.0", "packed_by_build": "abcdef012"}), \
@@ -483,6 +483,64 @@ class TwoPieceTests(unittest.TestCase):
         # 负对照 3：交付目录没清 / 文件夹里多出别的东西 → 「只两个文件」红
         (self.library / "Android" / GID / "game.apk").write_bytes(b"old")
         self.assertTrue(two_piece_problems(self.library / "Android" / GID))
+
+    def test_multi_program_sources_reach_oneclick(self):
+        """多程序合集（#3254）：共用解包目录只有序号 0，其余序号要一键出包从原件解——原件同 iPhone 出包（ipa.py）一并交下去：
+        Windows / Linux 跟在 oneclick_win 参数后、带 --title-id；Mac 软链进临时目录经 S2A_SUBPROGRAM_SOURCES，出包结束删掉。
+        期望手写：两份选中原件 a.xci / b.nsp；12-15 真机出包前这两条都没给，多程序款报「原件没一起给」"""
+        import library
+        src = self.base / "src"
+        src.mkdir()
+        files = {"aa": src / "a.xci", "bb": src / "b.nsp"}
+        for f in files.values():
+            f.write_bytes(b"x")
+        packages = [dict(sha256=k, path=str(v)) for k, v in files.items()]
+        def attempt(module, platform_name):
+            c = self.context()
+            seen = {}
+            inner = c.run
+            def run(cmd, log, env=None, cwd=None, on_line=None):
+                stage = (env or {}).get("S2A_SUBPROGRAM_SOURCES")
+                if stage:
+                    seen["stage"] = stage
+                    seen["entries"] = sorted(os.readlink(Path(stage) / n) for n in os.listdir(stage))
+                inner(cmd, log, env=env, cwd=cwd, on_line=on_line)
+            c.run = run
+            with mock.patch.object(library, "source_path", side_effect=lambda _c, p: Path(p["path"])), \
+                    mock.patch.object(module.sys, "platform", platform_name), \
+                    mock.patch.object(module, "deliver", return_value=(Path(os.devnull), Path(os.devnull))):
+                self.build(c, module, packages=packages)
+            return c, seen
+        if os.name != "nt":   # Mac 分支（os.name 为 nt 时一律走 Windows 分支）
+            c, seen = attempt(self.adapter, "darwin")
+            self.assertEqual(seen.get("entries"), sorted(str(f) for f in files.values()))
+            self.assertFalse(Path(seen["stage"]).exists(), "原件临时目录出包结束即清")
+            self.assertNotIn(str(src / "a.xci"), c.runs[0]["cmd"])
+            shutil.rmtree(self.library / "Android" / GID, ignore_errors=True)
+        c, seen = attempt(self.adapter, "linux")
+        cmd = c.runs[0]["cmd"]
+        self.assertEqual(cmd[-2:], [str(files["aa"]), str(files["bb"])])
+        self.assertEqual(cmd[cmd.index("--title-id") + 1], GID)
+        self.assertNotIn("stage", seen)
+        # 负对照：恢复成改前（两条都不给）→ 原件到不了一键出包
+        print('【负对照开始】', flush=True)   # 按设计红的反证输出不进门禁红步摘要（tools/test_wired_lint.py 负对照标记）
+        self.addCleanup(print, '【负对照结束】', flush=True)
+        text = Path(self.adapter.__file__).read_text(encoding="utf-8")
+        for old_line in ("                    env['S2A_SUBPROGRAM_SOURCES'] = str(source_stage)\n",
+                         "                           '--events', events, *(['--title-id', gid] if gid else []), *sources], log, env=env, cwd=c.engine, on_line=on_line)\n"):
+            self.assertEqual(text.count(old_line), 1)
+        text = text.replace("                    env['S2A_SUBPROGRAM_SOURCES'] = str(source_stage)\n", "")
+        text = text.replace("'--events', events, *(['--title-id', gid] if gid else []), *sources], log", "'--events', events], log")
+        old = types.ModuleType("adapter_without_sources")
+        old.__file__ = self.adapter.__file__
+        exec(compile(text, self.adapter.__file__, "exec"), old.__dict__)
+        shutil.rmtree(self.library / "Android" / GID, ignore_errors=True)
+        c, seen = attempt(old, "linux")
+        self.assertNotIn(str(files["aa"]), c.runs[0]["cmd"])
+        if os.name != "nt":
+            shutil.rmtree(self.library / "Android" / GID, ignore_errors=True)
+            c, seen = attempt(old, "darwin")
+            self.assertNotIn("entries", seen)
 
     def test_packaged_build_needs_no_dotnet_sdk(self):
         """随包模式（请求带 engineBundle）、本机没有 .NET SDK：不报 dotnet_sdk_missing，子进程环境也不塞 DOTNET / DOTNET_ROOT"""

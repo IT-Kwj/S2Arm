@@ -48,24 +48,24 @@ namespace S2A.Services
         internal static Func<int> RestartHook;
 
         // 发起进程内重启（runtime/src/session.c s2a_host_restart → host_main.c s2a_host_rebuild，同设置页「立刻重启」）：只受理、异步执行，
-        //   旧客体 / 服务 / 图形由退休线程收，不在调用线程等。返回 0 = 已受理；-1 没有运行中的会话；-2 缺生命周期支持（安卓没有这个导出）；-3 另一次重启 / 前后台切换在进行
+        //   旧客体 / 服务 / 图形由退休线程收，不在调用线程等。返回 0 = 已受理；-1 没有运行中的会话；-2 缺生命周期支持（宿主没有这个导出）；-3 另一次重启 / 前后台切换在进行
         internal static unsafe int RequestRestart()
         {
             if (RestartHook != null) return RestartHook();
-            if (!System.Runtime.InteropServices.NativeLibrary.TryGetExport(System.Runtime.InteropServices.NativeLibrary.GetMainProgramHandle(), "s2a_host_restart", out nint restart)) return -2;   // 平台例外：进程内重启只在苹果宿主提供（安卓桩没有 s2a_host_restart，进不了 Native.Imports 的 DllImport）
-            return ((delegate* unmanaged<delegate* unmanaged<int, byte*, nint, void>, nint, int>)restart)(&RestartFinished, 0);
+            try { return Native.Imports.s2a_host_restart(&RestartFinished, 0); }   // 苹果：进程内重建；安卓：停局后按序号换进程重新拉起（host_android.c）
+            catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException) { return -2; }
         }
 
         // 单测替身：设了就代替原生 s2a_host_select_program（返回值同其约定）
         internal static Func<int, int> SelectProgramHook;
 
         // 多程序合集：登记下一局装哪一支程序的模块（runtime/src/programs.c s2a_host_select_program，只登记、不重启）。
-        //   0 = 已登记；-1 = 原生模块目录里没有这个序号；-2 = 宿主没登记根目录；-4 = 没有这个导出（安卓不提供进程内重建）
+        //   0 = 已登记；-1 = 原生模块目录里没有这个序号；-2 = 宿主没登记根目录；-4 = 宿主没有这个导出
         internal static unsafe int SelectProgram(int index)
         {
             if (SelectProgramHook != null) return SelectProgramHook(index);
-            if (!System.Runtime.InteropServices.NativeLibrary.TryGetExport(System.Runtime.InteropServices.NativeLibrary.GetMainProgramHandle(), "s2a_host_select_program", out nint select)) return -4;   // 平台例外：同 s2a_host_restart，只在苹果宿主提供
-            return ((delegate* unmanaged<int, int>)select)(index);
+            try { return Native.Imports.s2a_host_select_program(index); }   // 苹果 runtime/src/programs.c；安卓 host_android.c
+            catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException) { return -4; }
         }
 
         [System.Runtime.InteropServices.UnmanagedCallersOnly]
@@ -818,6 +818,9 @@ namespace S2A.Services
             content.LoadEntries(); // Ryujinx 界面启动时做的一步；不做则 Horizon 服务（ngc 等）挂载系统数据时查不到存储位置而崩
             AccountManager account = new(libHac.RyujinxClient, null);
             UserChannelPersistence channel = Channel;   // 进程级，跨重启存活（见 Channel）
+            // 换进程重新起局的壳（安卓）：上一个进程换程序 / 同程序重启前写下的通道在这里读回（ChannelHandoff.cs）
+            if (ChannelHandoff.Load(ChannelHandoff.PathFromEnvironment(), channel))
+                Console.Error.WriteLine($"S2A 用户通道交接：本局程序序号 {channel.Index}（上一序号 {channel.PreviousIndex}，方式 {channel.Kind}）");
 
             if (!LdnMitmRequested && LdnServer == "lan") StartLanDiscovery();
             // 游戏不支持系统语言时的退路：只从宿主主语言出发（Host.Language：显式指定 → 平台标签 → 宿主首选第一项），见 SystemLocale.TitleFallback
@@ -1042,8 +1045,11 @@ namespace S2A.Services
                 SwitchProgram(channel, kind, value);
                 return;
             }
+            string handoff = ChannelHandoff.PathFromEnvironment();   // 换进程重新起局的壳：先写好下一局的通道（同程序：序号不变）
+            if (handoff != null) ChannelHandoff.Save(handoff, channel, kind, kind == ProgramSpecifyKind.RestartProgram ? channel.Index : (int)value);
             channel.ExecuteProgram(kind, value);
             int rc = Host.RequestRestart();
+            if (rc != 0) ChannelHandoff.Discard(handoff);
             if (rc != 0) Red.Report("ExecuteProgram：同程序重启发起失败", $"{kind} 序号 {value}，s2a_host_restart = {rc}");
             else Console.Error.WriteLine($"S2A 同程序重启：游戏请求 {kind} 序号 {value}，已发起进程内重启（上一序号 {channel.PreviousIndex}）");
         }
@@ -1072,9 +1078,12 @@ namespace S2A.Services
                 Red.Report("ExecuteProgram：多程序合集切程序未受理（原生）", $"{why}，s2a_host_select_program = {rc}");
                 return;
             }
+            string handoff = ChannelHandoff.PathFromEnvironment();   // 换进程重新起局的壳：重启前写好下一局的通道，没受理就删
+            if (handoff != null) ChannelHandoff.Save(handoff, channel, kind, index);
             rc = Host.RequestRestart();
             if (rc != 0)
             {
+                ChannelHandoff.Discard(handoff);
                 int back = Host.SelectProgram(channel.Index);
                 Red.Report("ExecuteProgram：多程序合集切程序重启发起失败", $"{why}，s2a_host_restart = {rc}，原生登记改回当前序号 = {back}");
                 return;

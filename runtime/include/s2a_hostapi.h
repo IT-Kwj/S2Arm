@@ -194,6 +194,9 @@ enum {
     S2A_HOST_STOP_LOW_MEMORY = 1,
     S2A_HOST_STOP_DEVICE_LOST = 2,
     S2A_HOST_STOP_ERROR = 3,
+    // 游戏要求换一支程序重新起局（ExecuteProgram / RestartProgram）：detail 是下一局的程序序号（十进制）。
+    //   不能进程内重建的壳（安卓）据此按正常收局结束这一局，再按序号重新拉起；进程内重建的壳（苹果）不发它
+    S2A_HOST_STOP_RELAUNCH = 4,
 };
 
 typedef struct s2a_host_stop_v1 {

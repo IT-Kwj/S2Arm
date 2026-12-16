@@ -62,6 +62,7 @@ public final class LibraryActivity extends Activity {
     private final Set<String> libraryStale = new HashSet<>();   // 能玩、但出包预编库是给别的 App 版本出的款：状态点黄，开始时提示一句（不拦）
     private final java.util.Map<String, String> names = new java.util.HashMap<>();
     private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final LibraryRelaunch relaunch = new LibraryRelaunch(this, ui, this::show, text -> { status.setTextColor(0xFFFF5252); show(text); });
     private static final int SAVE_DIAGNOSTICS = 4,
         PICK_MOD_ZIP = 5, PICK_MOD_DIR = 6, PICK_SAVE = 7, EXPORT_SAVE = 8,
         PICK_DRIVER_ZIP = 10, PICK_DRIVER_DIR = 11;
@@ -1171,6 +1172,7 @@ public final class LibraryActivity extends Activity {
         // 回到页面先收起上一轮的状态行（启动中、切换等待、诊断已导出、导入结果…），再重新扫描。
         status.setVisibility(android.view.View.GONE);
         importLines.clear();
+        relaunch.ifAsked();   // 上一局要求重新起局（LibraryRelaunch；新建或 onNewIntent 之后都走到这里；取一次就从 intent 上摘掉）
         if (shelf != null) shelf.refreshPlaytime();   // 刚玩完回来：重读游玩时间
         if (library != null) {
             boolean receive = getIntent().hasExtra(EXTRA_IMPORT_RECEIVE);

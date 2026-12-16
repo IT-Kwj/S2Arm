@@ -88,6 +88,15 @@ final class BootContract {
         }
     }
 
+    static final int MAX_PROGRAMS = 16;   // runtime/include/s2a_programs.h S2A_PROGRAMS_MAX
+
+    /** 根 artifact programs[] 一行：序号 n 的子 artifact 路径与 sha256 */
+    static final class ProgramRef {
+        final int index;
+        final String artifact, sha256;
+        ProgramRef(int index, String artifact, String sha256) { this.index = index; this.artifact = artifact; this.sha256 = sha256; }
+    }
+
     static final class Game {
         final String titleId, contentRoot, revisionDir, artifact, artifactSha256;
         final String rewriteAbi, runtimeVersion, backend;
@@ -98,6 +107,12 @@ final class BootContract {
         final List<Module> modules;
         final Apk apk;
         final Graphics graphics;   // null = 没有 org.s2arm.graphics.v1，本局只能 generic
+        /** 多程序合集序号 1.. 的子 artifact（根才有；BootContract.openProgram 按序号核、取） */
+        final List<ProgramRef> programs = new ArrayList<>();
+        /** 多程序合集：这一支属于游戏库里哪一款（根的程序号与 artifact sha256）。根就是自己；openProgram 给子支填根的。
+         *  起局回执（GameResume）按它记，库页认得出正在跑的子支是这一款；titleId 是这一支自己的程序号（原生核图形描述符用） */
+        String libraryTitleId, libraryArtifactSha256;
+        int program;
         /** 出包版本（12-03）：artifact 的 packed_by_version / packed_by_build（出包时 make_pack 记的）；null = 这份包出的时候还不记 */
         String packedByVersion, packedByBuild;
         boolean mapped;
@@ -124,6 +139,8 @@ final class BootContract {
             this.modules = modules;
             this.apk = apk;
             this.graphics = graphics;
+            this.libraryTitleId = titleId;
+            this.libraryArtifactSha256 = artifactSha256;
         }
 
         /** 内容文件（romfs / exefs / 模块 …）所在目录：原地来源是登记的根目录，否则是私有版本目录。
@@ -298,6 +315,45 @@ final class BootContract {
 
         File revision = under(root, revisionDir, "revisionDir");
         if (!revision.isDirectory()) throw new BadGame("revision directory is missing: " + revisionDir);
+        return fromArtifact(root, revision, revisionDir, titleId, contentRoot, artifactRel, artifactSha, "");
+    }
+
+    /**
+     * 多程序合集（#1545 / #3254）：序号 n（0 = 根）那一支。n ≥ 1 时读根 artifact 的 programs[] 里那一行、核那份子 artifact 的 sha256，
+     * 再按根同一套规则核它：内容根仍是这个版本目录，子 artifact 里的路径都在 programs/&lt;n&gt;/ 下（子包是 make_pack 整份嵌进来的完整包）。
+     * 返回的 Game 的 npdm / romfs / modules / graphics 都是带 programs/&lt;n&gt;/ 前缀的路径，下游按版本目录解析不用改。
+     */
+    static Game openProgram(File gameRoot, int program) throws BadGame {
+        return openProgram(gameRoot, open(gameRoot), program);
+    }
+
+    /** 同上，根已经核过（game = open(gameRoot) 的结果）。 */
+    static Game openProgram(File gameRoot, Game game, int program) throws BadGame {
+        if (program == 0) return game;
+        ProgramRef ref = null;
+        for (ProgramRef p : game.programs) if (p.index == program) ref = p;
+        if (ref == null) throw new BadGame("package has no program " + program + " (programs 1.." + game.programs.size() + ")");
+        try {
+            File root = gameRoot.getCanonicalFile();
+            File revision = under(root, game.revisionDir, "revisionDir");
+            String child = String.format("%016X", Long.parseUnsignedLong(game.titleId, 16) + program);
+            Game sub = fromArtifact(root, revision, game.revisionDir, child, game.contentRoot, ref.artifact, ref.sha256, "programs/" + program + "/");
+            sub.libraryTitleId = game.titleId;
+            sub.libraryArtifactSha256 = game.artifactSha256;
+            sub.program = program;
+            sub.packedByVersion = game.packedByVersion;
+            sub.packedByBuild = game.packedByBuild;
+            return sub;
+        } catch (BadGame e) {
+            throw e;
+        } catch (IOException | RuntimeException e) {
+            throw new BadGame("program " + program + ": " + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+        }
+    }
+
+    /** 根（prefix 空）或多程序合集一支（prefix = programs/&lt;n&gt;/）。contentRoot 是这个版本的（current.json）：子包 artifact 里的是子包自己的，只对根核。 */
+    private static Game fromArtifact(File root, File revision, String revisionDir, String titleId, String contentRoot,
+                                     String artifactRel, String artifactSha, String prefix) throws BadGame, IOException {
         File artifact = under(revision, artifactRel, "artifact");
         if (!artifact.isFile()) throw new BadGame("artifact is missing: " + artifactRel);
         if (!sha256(artifact).equals(artifactSha)) throw new BadGame("artifact does not match artifactSha256");
@@ -308,7 +364,7 @@ final class BootContract {
         if (av != 1) throw new BadGame(artifactRel + " version " + av + " is not 1");
         if (!titleId.equals(string(art, "titleId", artifactRel)))
             throw new BadGame("artifact titleId differs from current.json");
-        if (!contentRoot.equals(string(art, "contentRoot", artifactRel)))
+        if (prefix.isEmpty() && !contentRoot.equals(string(art, "contentRoot", artifactRel)))
             throw new BadGame("artifact contentRoot differs from current.json");
         if (!"android".equals(string(art, "target", artifactRel)))
             throw new BadGame("artifact target is not android");
@@ -332,13 +388,14 @@ final class BootContract {
         long packageBytes = number(pkg, "bytes", artifactRel + ".package");
         if (packageFiles < 1) throw new BadGame("artifact package.files is not positive");
         if (packageBytes < 1) throw new BadGame("artifact package.bytes is not positive");
-        requireFile(revision, "manifest.json", "package manifest");
-        requireFile(revision, "index.tsv", "package index");
+        requireFile(revision, prefix + "manifest.json", "package manifest");
+        requireFile(revision, prefix + "index.tsv", "package index");
         String inPlaceRoot = inPlaceRoot(revision, root.getParentFile());
         // 内容文件的根：原地来源是登记的共享存储目录，否则就是版本目录本身
         File content = inPlaceRoot == null ? revision : new File(inPlaceRoot);
 
         Apk apk = null;
+        if (!prefix.isEmpty() && art.containsKey("apk")) throw new BadGame(artifactRel + " (program) must not carry an apk object");
         if (art.containsKey("apk")) {
             Map<String, Object> a = object(art, "apk", artifactRel);
             String packageName = string(a, "packageName", artifactRel + ".apk");
@@ -356,16 +413,18 @@ final class BootContract {
             apk = new Apk(packageName, versionCode, apkSha, certSha, assetRoot);
         }
 
-        String npdm = path(art, "npdm", artifactRel);
-        String control = path(art, "control", artifactRel);
-        String romfs = path(art, "romfs", artifactRel);
+        String npdm = prefix + path(art, "npdm", artifactRel);
+        String control = prefix + path(art, "control", artifactRel);
+        String romfsRel = path(art, "romfs", artifactRel);
+        String romfs = prefix + romfsRel;
+        if (!prefix.isEmpty() && romfsRel.equals(IMAGE)) throw new BadGame(artifactRel + " (program) romfs must not be " + IMAGE);
         requireFile(content, npdm, "npdm");
         requireFile(content, control, "control");
         // 镜像形态（make_pack.romfs_image）：artifact 写 romfs.std，是文件；否则是 romfs/ 目录
-        if (romfs.equals("romfs.std")) requireFile(content, romfs, "romfs");
-        else if (romfs.equals(IMAGE)) requireImage(revision, content, control);   // 两件套：RomFS 在 game.img 里，服务层按 programDir/game.img 读（RomFsIndex.OpenImg）
+        if (romfsRel.equals("romfs.std")) requireFile(content, romfs, "romfs");
+        else if (romfsRel.equals(IMAGE)) requireImage(revision, content, control);   // 两件套：RomFS 在 game.img 里，服务层按 programDir/game.img 读（RomFsIndex.OpenImg）
         else requireDirectory(content, romfs, "romfs");
-        if (art.containsKey("systemData")) requireDirectory(content, path(art, "systemData", artifactRel), "systemData");
+        if (art.containsKey("systemData")) requireDirectory(content, prefix + path(art, "systemData", artifactRel), "systemData");
 
         List<Object> modules = array(art, "modules", artifactRel);
         if (modules.isEmpty()) throw new BadGame("artifact has no modules");
@@ -380,10 +439,10 @@ final class BootContract {
             String source = string(m, "source", where);
             if (!source.equals("apk-asset") && !source.equals("revision"))
                 throw new BadGame(where + ".source is neither apk-asset nor revision");
-            String image = path(m, "image", where);
-            String fixups = path(m, "fixups", where);
-            String gates = path(m, "gates", where);
-            String widen = m.containsKey("widen") ? path(m, "widen", where) : "";
+            String image = prefix + path(m, "image", where);
+            String fixups = prefix + path(m, "fixups", where);
+            String gates = prefix + path(m, "gates", where);
+            String widen = m.containsKey("widen") ? prefix + path(m, "widen", where) : "";
             if (!image.endsWith(".patched.bin"))
                 throw new BadGame(where + ".image is not a *.patched.bin path");
             String base = image.substring(image.lastIndexOf('/') + 1, image.length() - ".patched.bin".length());
@@ -448,17 +507,34 @@ final class BootContract {
             long bytes = number(graphicsExtension, "bytes", where);
             if (bytes < 1 || bytes > MAX_GRAPHICS_DESCRIPTOR)
                 throw new BadGame(where + ".bytes is outside 1.." + MAX_GRAPHICS_DESCRIPTOR);
-            File descriptor = requireFile(content, manifest, "graphics manifest");
+            File descriptor = requireFile(content, prefix + manifest, "graphics manifest");
             if (descriptor.length() != bytes)
                 throw new BadGame(where + ".bytes " + bytes + " != file length " + descriptor.length());
             if (!sha256(descriptor).equals(hash))
                 throw new BadGame(where + ".sha256 does not match " + manifest);
-            graphics = new Graphics(manifest, hash, bytes, read(descriptor, MAX_GRAPHICS_DESCRIPTOR));
+            graphics = new Graphics(prefix + manifest, hash, bytes, read(descriptor, MAX_GRAPHICS_DESCRIPTOR));
         }
 
         Game game = new Game(titleId, contentRoot, revisionDir, artifactRel, artifactSha,
             rewriteAbi, runtimeVersion, backend, npdm, control, romfs,
-            new File(content, "modules").getPath(), inPlaceRoot, packageFiles, packageBytes, out, apk, graphics);
+            new File(content, prefix + "modules").getPath(), inPlaceRoot, packageFiles, packageBytes, out, apk, graphics);
+        if (art.containsKey("programs")) {
+            if (!prefix.isEmpty()) throw new BadGame(artifactRel + " (program) must not nest programs");
+            List<Object> programs = array(art, "programs", artifactRel);
+            if (programs.size() >= MAX_PROGRAMS) throw new BadGame(artifactRel + ".programs has more than " + (MAX_PROGRAMS - 1) + " entries");
+            for (int i = 0; i < programs.size(); i++) {
+                String where = artifactRel + ".programs[" + i + "]";
+                Map<String, Object> p = Json.object(programs.get(i), where);
+                long index = number(p, "index", where);
+                if (index != i + 1) throw new BadGame(where + ".index is " + index + ", programs must be numbered 1.. in order");
+                String rel = path(p, "artifact", where);
+                if (!rel.equals("programs/" + index + "/game-build-artifact.json"))
+                    throw new BadGame(where + ".artifact is not programs/" + index + "/game-build-artifact.json");
+                String sha = string(p, "sha256", where);
+                if (!HEX64.matcher(sha).matches()) throw new BadGame(where + ".sha256 is not 64 lowercase hex");
+                game.programs.add(new ProgramRef((int) index, rel, sha));
+            }
+        }
         game.packedByVersion = optionalString(art, "packed_by_version");   // 只进起局日志，不参与校验：不是字符串当没记
         game.packedByBuild = optionalString(art, "packed_by_build");
         return game;

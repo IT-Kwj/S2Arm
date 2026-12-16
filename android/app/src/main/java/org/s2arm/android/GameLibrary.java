@@ -60,6 +60,7 @@ final class GameLibrary {
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Listener listener;
     private final String selectedTitle;
+    private final int selectedProgram;   // 多程序合集起哪一支（ProgramRelaunch.PROGRAM_EXTRA；0 = 根）
     private boolean selectedRequested;
 
     /** 电脑发起的导入 / 原地登记把这次的进度与结论回给发起方（LibraryActivity 的导入连接，android/tools/deploy_game.py 读）：
@@ -75,13 +76,14 @@ final class GameLibrary {
         if (r != null) r.line(text);
     }
 
-    GameLibrary(Context context, Listener listener) { this(context, listener, null); }
+    GameLibrary(Context context, Listener listener) { this(context, listener, null, 0); }
 
-    GameLibrary(Context context, Listener listener, String selectedTitle) {
+    GameLibrary(Context context, Listener listener, String selectedTitle, int selectedProgram) {
         GameFingerprint.setStatProvider(AndroidFileStamp::read);
         GameFingerprint.setStatProbe(AndroidFileStamp::probe);
         GameInstall.setDirectorySync(AndroidDirectorySync::sync);
         this.selectedTitle = selectedTitle;
+        this.selectedProgram = selectedProgram;
         this.context = context;
         this.listener = listener;
         importDirs = GameInstall.importDirectories(context.getFilesDir(), context.getExternalFilesDir(null));
@@ -192,6 +194,7 @@ final class GameLibrary {
                     phase = GameFingerprint.Timing.start(timing);
                     BootSpec spec = BootSpecSource.build(context, gamesDir, boot);
                     GameLanguageSettings.applyTo(spec);   // 库页给这款选了游戏语言：HostApi 冻结的语言标签换成选的那种
+                    spec.program = selectedProgram;
                     GameFingerprint.Timing.end(timing, "boot_spec", phase);
                     spec.mode = "game";
                     phase = GameFingerprint.Timing.start(timing);

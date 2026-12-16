@@ -231,6 +231,8 @@
     <string name="library_switch_confirm">结束并启动</string>
     <string name="library_switch_waiting">正在结束「%1$s」…</string>
     <string name="library_switch_timeout">正在运行的游戏 20 秒内没有退出。请稍等片刻再点一次。</string>
+    <string name="library_relaunch_waiting">正在重新启动「%1$s」…</string>
+    <string name="library_relaunch_timeout">「%1$s」要求重新启动，但上一局 20 秒内没有退出。请再点一次这款游戏。</string>
     <string name="library_switch_cancel">取消</string>
     <string name="library_delete">删除游戏</string>
     <string name="library_delete_cancel">取消</string>
@@ -427,6 +429,7 @@
     <string name="keyboard_invalid">请检查字数和允许输入的字符</string>
     <!-- 游戏局加载页（同 iOS ios/loadpage.m）；游戏库：「App 设置」「游戏设置」两节与手柄钮（同 iOS「游戏设置」「手柄」「未连接手柄」） -->
     <string name="load_starting">正在启动…</string>
+    <string name="load_restarting">正在重新启动…</string>
     <string name="settings_app_section">App 设置</string>
     <string name="settings_game_section">游戏设置</string>
     <string name="controllers_title">手柄</string>

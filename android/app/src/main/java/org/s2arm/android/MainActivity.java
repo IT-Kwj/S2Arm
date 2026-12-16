@@ -405,7 +405,7 @@ public class MainActivity extends Activity
                     tryStartGame();
                 });
             }
-        }, gameMode ? getIntent().getStringExtra(GameActivity.TITLE_EXTRA) : null);
+        }, gameMode ? getIntent().getStringExtra(GameActivity.TITLE_EXTRA) : null, ProgramRelaunch.program(getIntent()));
         graphicsModePreference = graphicsModeFromIntent(getIntent());
         requestOrientation(getIntent());
         updateTouchPad();
@@ -483,6 +483,9 @@ public class MainActivity extends Activity
                 GameVolumeSettings.apply(this, getIntent());
                 // 这款的震动强度档位（同 iOS 按款 0..5，缺省「标准」）：交给原生，手机马达和手柄马达同一档，一个进程只设一次
                 GameRumbleSettings.apply(this, getIntent());
+                // 换程序 / 同程序重启的通道交接文件（ProgramRelaunch）：告诉服务层在哪；不是重新起局就删掉残留
+                try { ProgramRelaunch.apply(getCacheDir(), getIntent()); }
+                catch (android.system.ErrnoException handoffError) { throw new IllegalStateException("Channel handoff configuration failed", handoffError); }
                 // 金手指（同 iOS 面板，四指菜单进入）：起宿主前登记金手指宿主、设这款的金手指目录；服务层 Cheats.cs 的线程只在登记过的宿主上起
                 cheatsDir = CheatsPanel.configure(getFilesDir(), getIntent().getStringExtra(GameActivity.TITLE_EXTRA));
             }
@@ -725,7 +728,7 @@ public class MainActivity extends Activity
                 names, images, fixups, gates, widen, frozen.npdmPath,
                 frozen.revisionDir, frozen.stateDir, frozen.programId,
                 frozen.bootJson, frozen.nativeConsoleMode(), frozen.modePreference,
-                frozen.graphicsDescriptor);
+                frozen.graphicsDescriptor, frozen.program);
             if (rc != 0) throw new IllegalStateException("game launch rejected: " + rc);
             Log.i("S2Arm", "Game startup accepted: " + frozen.titleId + " session " + frozen.sessionId
                 + " consoleMode " + frozen.consoleMode.value);
@@ -779,32 +782,46 @@ public class MainActivity extends Activity
         }
     };
 
-    /** 游戏局的加载页（同 iOS ios/loadpage.m 之后启动的样子）：黑底居中，游戏名 + 转圈 + 「正在启动…」；名字没带来就只有后两样。 */
+    /** 游戏局的加载页（同 iOS ios/loadpage.m 之后启动的样子）：黑底居中，游戏名 + 转圈 + 「正在启动…」；名字没带来就只有后两样。
+     *  换程序 / 同程序重启起的这一局（ProgramRelaunch.RELAUNCHED_EXTRA）说「正在重新启动…」，和库页那一段过渡同一个样子、同一句话。 */
     private LinearLayout buildLoadPage(String name) {
-        float dp = getResources().getDisplayMetrics().density;
-        LinearLayout page = new LinearLayout(this);
+        boolean relaunched = getIntent().getBooleanExtra(ProgramRelaunch.RELAUNCHED_EXTRA, false);
+        LinearLayout page = loadPage(this, name, relaunched ? R.string.load_restarting : R.string.load_starting);
+        loadSpinner = page.findViewWithTag(LOAD_SPINNER);
+        loadText = page.findViewWithTag(LOAD_TEXT);
+        return page;
+    }
+
+    static final String LOAD_SPINNER = "load-spinner", LOAD_TEXT = "load-text";
+
+    /** 加载页的样子（游戏局起局、库页等换程序重新起局共用）：黑底居中，名字 + 转圈 + 一行字；挡住下面的点按。 */
+    static LinearLayout loadPage(android.content.Context context, String name, int text) {
+        float dp = context.getResources().getDisplayMetrics().density;
+        LinearLayout page = new LinearLayout(context);
         page.setOrientation(LinearLayout.VERTICAL);
         page.setGravity(android.view.Gravity.CENTER);
         page.setBackgroundColor(Color.BLACK);
-        page.setClickable(true);   // 加载时点不到下面的虚拟手柄
+        page.setClickable(true);   // 加载时点不到下面的虚拟手柄 / 库页
         int side = Math.round(32 * dp);
         page.setPadding(side, side, side, side);
         if (name != null && !name.isEmpty()) {
-            TextView title = new TextView(this);
+            TextView title = new TextView(context);
             title.setText(name); title.setTextColor(Color.WHITE); title.setTextSize(20);
             title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD); title.setGravity(android.view.Gravity.CENTER); title.setMaxLines(2);
             page.addView(title, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         }
-        loadSpinner = new android.widget.ProgressBar(this);
+        android.widget.ProgressBar spinner = new android.widget.ProgressBar(context);
+        spinner.setTag(LOAD_SPINNER);
         LinearLayout.LayoutParams spin = new LinearLayout.LayoutParams(Math.round(32 * dp), Math.round(32 * dp));
         spin.topMargin = Math.round(22 * dp);
-        page.addView(loadSpinner, spin);
-        loadText = new TextView(this);
-        loadText.setText(R.string.load_starting); loadText.setTextColor(0xB3FFFFFF); loadText.setTextSize(15);
-        loadText.setGravity(android.view.Gravity.CENTER);
-        LinearLayout.LayoutParams line = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        line.topMargin = Math.round(14 * dp);
-        page.addView(loadText, line);
+        page.addView(spinner, spin);
+        TextView line = new TextView(context);
+        line.setTag(LOAD_TEXT);
+        line.setText(text); line.setTextColor(0xB3FFFFFF); line.setTextSize(15);
+        line.setGravity(android.view.Gravity.CENTER);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = Math.round(14 * dp);
+        page.addView(line, lp);
         return page;
     }
 
@@ -1329,6 +1346,7 @@ public class MainActivity extends Activity
     // HostApi stop: the runtime ended the session. Tell the player why and leave; the teardown
     // (render thread, surface) is onDestroy's, as for any finish.
     @Override public void onSessionStop(int reason, String detail) {
+        if (reason == ProgramRelaunch.STOP_RELAUNCH && gameMode) { relaunch(detail); return; }
         String why = NativeBridge.stopReason(reason) + (detail.isEmpty() ? "" : ": " + detail);
         String readable = PlayerError.stopText(this, detail);   // 认得出的原因（如 GPU 只支持 Vulkan 1.0）给玩家一句看得懂的话
         if (readable != null) showFailure(readable, null);
@@ -1337,6 +1355,23 @@ public class MainActivity extends Activity
             android.widget.Toast.LENGTH_LONG).show();
         if (gameMode) stopGame(why, true, LastSession.cleanStop(reason));
         else finish();
+    }
+    // 游戏要求换程序 / 同程序重启（ProgramRelaunch）：先把原局起局参数加上序号交给库页（主进程等本进程退出后重新起局），再按正常收局结束这一局
+    private void relaunch(String detail) {
+        int program = ProgramRelaunch.parse(detail);
+        if (program < 0) {
+            String why = "relaunch with a malformed program index \"" + detail + "\"";
+            Log.e("S2Arm", "【红】" + why);
+            stopGame(why, true, false);
+            return;
+        }
+        Log.i("S2Arm", "Game asked to relaunch into program " + program + " (was " + ProgramRelaunch.program(getIntent()) + ")");
+        try {
+            startActivity(ProgramRelaunch.toLibrary(this, getIntent(), program), ProgramRelaunch.quietStart(this));
+        } catch (RuntimeException error) {
+            Log.e("S2Arm", "【红】Cannot hand the relaunch to the library", error);
+        }
+        stopGame("relaunch into program " + program, true, true);
     }
     // Debug: `am start ... --es s2arm.orientation landscape|reverse-landscape|portrait` rotates this activity only;
     // `--es s2arm.panel off|on` hides the diagnostic panel so screenshots show the surface;

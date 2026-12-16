@@ -134,7 +134,7 @@ final class NativeBridge {
                                String[] names, String[] images, String[] fixups, String[] gates, String[] widen,
                                String npdm, String gameDataDir, String stateDir, long programId,
                                String bootSpec, int consoleMode, int modePreference,
-                               byte[] graphicsDescriptor);
+                               byte[] graphicsDescriptor, int programIndex);   // programIndex：多程序合集这局跑哪一支（0 = 根）
     /** 锁存停止并交给普通 native 退出线程；不销毁仍可能被 guest/GPU 使用的宿主。 */
     static native void stopGame(long host, String reason, boolean normal);
     static native String describe(long host);

@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="AppTheme" parent="android:style/Theme.Material.NoActionBar">
+    <!-- 全 App 主题的公共项；AppTheme 在 values-v31 另加系统启动窗的底色 -->
+    <style name="AppThemeBase" parent="android:style/Theme.Material.NoActionBar">
         <item name="android:fontFamily">sans</item>
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:windowActionModeOverlay">true</item>
@@ -10,6 +11,12 @@
         <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
         <!-- 全 App 的对话框都由 new android.app.AlertDialog.Builder(activity) 建，主题取这一条 -->
         <item name="android:alertDialogTheme">@style/S2ArmDialogTheme</item>
+    </style>
+    <style name="AppTheme" parent="AppThemeBase" />
+
+    <!-- 游戏页（GameActivity）：窗口底色黑，起局时系统启动窗和加载页同色，不先闪 App 底色 -->
+    <style name="GameTheme" parent="AppTheme">
+        <item name="android:windowBackground">@android:color/black</item>
     </style>
 
     <!-- 系统对话框主题：深色圆角卡片，取值逐项对应 iOS 端 shell/Sources/ShellUI/ShellStyle.swift

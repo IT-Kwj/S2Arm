@@ -1,6 +1,7 @@
 #include "host_android.h"
 #include "host_ui_android.h"
 #include "input.h"
+#include "s2a_programs.h"   // s2a_host_select_program（本文件末尾安卓实现）
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -139,8 +140,8 @@ static void copy_utf8(char *out, size_t n, const char *text) {
     out[len] = 0;
 }
 
-static void request_stop(void *host, uint32_t reason, const char *detail) {
-    (void)host;
+// 返回这次是不是第一个停局请求（只有第一个被采纳，同一局后来的都忽略）
+static int latch_stop(uint32_t reason, const char *detail) {
     pthread_mutex_lock(&g.stop_lock);
     int first = !g.stop_requested;
     int startup = first && !g.guest_entered;
@@ -160,6 +161,12 @@ static void request_stop(void *host, uint32_t reason, const char *detail) {
     if (first) s2a_android_ui_stop();
     uint64_t one = 1;
     if (first && write(g.stop_fd, &one, sizeof one) < 0) { /* EAGAIN: already readable */ }
+    return first;
+}
+
+static void request_stop(void *host, uint32_t reason, const char *detail) {
+    (void)host;
+    (void)latch_stop(reason, detail);
 }
 
 #define TABLE(type) {.size = sizeof(type), .abi_version = S2A_HOST_API_ABI_VERSION}
@@ -285,4 +292,22 @@ int s2a_android_host_take_stop(uint32_t *reason, char *detail, size_t n) {
     }
     pthread_mutex_unlock(&g.stop_lock);
     return take;
+}
+
+// 多程序合集 / 同程序重启（runtime/include/s2a_programs.h、s2a_session.h 的同名导出，服务层 Host.SelectProgram / RequestRestart 按名找）。
+//   安卓不做进程内重建：s2a_host_restart（runtime/src/session.c，先核会话在运行）转到这里走 HostApi 停局（S2A_HOST_STOP_RELAUNCH，
+//   detail = 下一局序号），壳按正常收局结束这一局，再由库页（主进程）按序号重新拉起游戏进程（ProgramRelaunch）。旧进程随收局 _exit，callback 不会被调。
+//   序号上限同 s2a_programs.h（16 支）；包里有没有这一支由服务层先核（Application.ProgramCount），新进程起局时壳再按序号核一次。
+static int g_next_program;
+int s2a_host_select_program(int n) {
+    if (n < 0 || n >= 16) return -1;
+    __atomic_store_n(&g_next_program, n, __ATOMIC_RELEASE);
+    return 0;
+}
+
+int s2a_host_relaunch(void) {
+    char detail[16];
+    snprintf(detail, sizeof detail, "%d", __atomic_load_n(&g_next_program, __ATOMIC_ACQUIRE));
+    // 这一局已在收（别的停局请求先到）：不采纳，同 s2a_session.h「另一次重启在进行」，服务层据此不改用户通道
+    return latch_stop(S2A_HOST_STOP_RELAUNCH, detail) ? 0 : -3;
 }

@@ -88,8 +88,10 @@ ck "⑫ Mac 路径：host_main.c 非 iOS 分支在首次 load_session_modules �
   'awk "/^#if !TARGET_OS_IPHONE/{f=1} f&&/s2a_caps_apply\(dir\)/{c=NR} /load_session_modules\(NULL\)/{l=NR} END{exit !(c && l && c < l)}" $HM && [ "$(grep -c "原因：%s" $H/runtime/src/caps.c)" = 3 ]'
 # 安卓：资源包带清单进游戏数据根、运行时装载前读、caps.c 编进游戏目标
 #   找单引号用 grep -F 字面串，不用 \x27：GNU grep 的 BRE 不认这个转义，按字面找「x27」，Linux 上本项必红（11-01 #933 / #1252 撞到）
-ck "⑬ 安卓路径：make_pack 把 s2a_caps.tsv 放进游戏数据根，runtime.c 装载前 s2a_caps_apply(game_data_dir)，Runtime.cmake 编入 caps" \
-  'grep -qF "'"'"'s2a_caps.tsv'"'"')" $H/android/tools/make_pack.py && awk "/s2a_caps_apply\(r->services.game_data_dir\)/{c=NR} /load_modules_from_source\(r->module_source/{l=NR} END{exit !(c && l && c < l)}" $H/android/native/runtime/runtime.c && grep -q "set(core .* caps " $H/android/core-link/Runtime.cmake'
+#   多程序合集（12-16）：本局程序的数据目录 data_dir 由游戏数据根派生（序号 0 = 根本身，其余 <根>/programs/<n>），清单按本局程序读
+ck "⑬ 安卓路径：make_pack 把 s2a_caps.tsv 放进游戏数据根，runtime.c 装载前 s2a_caps_apply(本局程序的数据目录，由 game_data_dir 派生)，Runtime.cmake 编入 caps" \
+  'grep -qF "'"'"'s2a_caps.tsv'"'"')" $H/android/tools/make_pack.py && grep -qF "\"%s\", r->services.game_data_dir);" $H/android/native/runtime/runtime.c && grep -qF "\"%s/programs/%u\", r->services.game_data_dir, program_index)" $H/android/native/runtime/runtime.c \
+   && awk "/s2a_caps_apply\(data_dir\)/{c=NR} /load_modules_from_source\(r->module_source/{l=NR} END{exit !(c && l && c < l)}" $H/android/native/runtime/runtime.c && grep -q "set(core .* caps " $H/android/core-link/Runtime.cmake'
 # ⑭–⑯ 同局 A/B 结论（docs/名单_60帧逻辑速度/<程序号>.tsv，tools/fps_ab_ledger.py 入账，11-02）：红 → fps60 0（任何来源都关）；绿、没有别的帧率来源 → fps60 1 + fps60_display 1、来源写 A/B 绿（放行列不再改开关，全引擎默认开）；
 #   绿但有帧率表（fps.tsv 自己管出图间隔）→ fps60 1、不写 fps60_display
 reg; fps; cov; ab() { mkdir -p $G/docs/名单_60帧逻辑速度; printf '程序号\t构建号\t款\t结论\tρ\tq\t依据\t日期\t放行\n%s\t%s\tmk8d\t%s\t%s\t2.0\t普查\t2026-11-02\t%s\n' "$PID" "$BID" "$1" "$2" "${3:-}" > $G/docs/名单_60帧逻辑速度/$PID.tsv; }

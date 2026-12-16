@@ -81,6 +81,7 @@
                 android:value="Keep the active local game session running when switching apps until the game exits." />
         </service>
         <activity android:name=".GameActivity" android:exported="false" android:process=":game"
+            android:theme="@style/GameTheme"
             android:preferMinimalPostProcessing="true"
             android:launchMode="singleTask" android:taskAffinity="${applicationId}.game"
             android:excludeFromRecents="true" android:screenOrientation="sensorLandscape"

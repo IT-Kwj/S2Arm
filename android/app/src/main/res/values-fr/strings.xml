@@ -209,6 +209,8 @@
     <string name="library_switch_confirm">Fermer et lancer</string>
     <string name="library_switch_waiting">Fermeture de %1$s…</string>
     <string name="library_switch_timeout">Le jeu en cours ne s\'est pas fermé en 20 secondes. Patientez un instant et touchez à nouveau.</string>
+    <string name="library_relaunch_waiting">Redémarrage de %1$s…</string>
+    <string name="library_relaunch_timeout">%1$s a demandé à redémarrer, mais la session précédente ne s\'est pas fermée en 20 secondes. Touchez à nouveau le jeu pour le lancer.</string>
     <string name="library_switch_cancel">Annuler</string>
     <string name="library_delete">Supprimer le jeu</string>
     <string name="library_delete_cancel">Annuler</string>
@@ -398,6 +400,7 @@
     <string name="keyboard_cancel">Annuler</string>
     <string name="keyboard_invalid">Vérifiez la longueur et les caractères autorisés</string>
     <string name="load_starting">Démarrage…</string>
+    <string name="load_restarting">Redémarrage…</string>
     <string name="settings_app_section">Réglages de l\'app</string>
     <string name="settings_game_section">Réglages du jeu</string>
     <string name="controllers_title">Manettes</string>

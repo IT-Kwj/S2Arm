@@ -209,6 +209,8 @@
     <string name="library_switch_confirm">Cerrar e iniciar</string>
     <string name="library_switch_waiting">Cerrando %1$s…</string>
     <string name="library_switch_timeout">El juego en marcha no se cerró en 20 segundos. Espera un momento y vuelve a tocar.</string>
+    <string name="library_relaunch_waiting">Reiniciando %1$s…</string>
+    <string name="library_relaunch_timeout">%1$s pidió reiniciarse, pero la sesión anterior no se cerró en 20 segundos. Toca el juego otra vez para iniciarlo.</string>
     <string name="library_switch_cancel">Cancelar</string>
     <string name="library_delete">Eliminar juego</string>
     <string name="library_delete_cancel">Cancelar</string>
@@ -398,6 +400,7 @@
     <string name="keyboard_cancel">Cancelar</string>
     <string name="keyboard_invalid">Comprueba la longitud y los caracteres permitidos</string>
     <string name="load_starting">Iniciando…</string>
+    <string name="load_restarting">Reiniciando…</string>
     <string name="settings_app_section">Ajustes de la app</string>
     <string name="settings_game_section">Ajustes del juego</string>
     <string name="controllers_title">Mandos</string>
