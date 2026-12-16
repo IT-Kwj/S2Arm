@@ -327,6 +327,7 @@ static void *warm_main(void *unused) {
     g_t0 = warm_now_ms();
     atomic_store(&g_wp_t0, warm_now_ns());
     struct nvk_gfx_warm_plan *gfx = NULL;
+    int gpl_warm_active = 0, gpl_warm_sealed = 0;
     int loaded = warm_load();
     if (loaded == -1) {   // 载入重试期间就收到 Stop：照常落盘退出（清单落盘归本线程）
         warm_log("nvk warm：载入清单时收到 Stop，清单没载入");
@@ -351,6 +352,8 @@ static void *warm_main(void *unused) {
     int prog_budget = loaded < 0 ? 0 : nvk_prog_warm_pending();
     int pipe_budget = loaded < 0 ? 0 : nvk_pipe_warm_pending();
     int alias_budget = loaded < 0 ? 0 : nvk_prog_warm_alias_pending();   // 同内容组的变体程序（清单 rec.alias，开局冻结）：代表与管线都取完才取
+    // 清单冻结后、第一次发布程序前启动。标记已命中或两种来源均为空时不建池。
+    gpl_warm_active = nvk_gpl_warm_start(prog_budget > 0 || alias_budget > 0, warm_gfx_stopping, NULL);
     int prog_done = loaded < 0 ? 1 : 0, idle_rounds = 0, drained = 0;
     if (loaded >= 0) {   // 进度：本局预热集（开局冻结的这批）就是宿主看到的 total
         atomic_store(&g_wp_total, (long)prog_budget + pipe_budget);
@@ -405,6 +408,11 @@ static void *warm_main(void *unused) {
         }
         // 第三遍：管线（代表程序与变体程序全部发布之后才开始，顺序由这份循环保证）。
         if (!did && prog_done && (!g_alias_first || alias_budget <= 0)) {
+            if (gpl_warm_active && !gpl_warm_sealed) {
+                // programs-v6 与变体均已送完：封口 GPL warm 队列（0-file 冷局立即 skip=no_pairs，有 TSV 对则续跑）
+                nvk_gpl_warm_seal();
+                gpl_warm_sealed = 1;
+            }
             if (pipe_budget > 0 && nvk_pipe_warm_take(&qr)) {
                 pipe_budget--;
                 int rc = nvk_pipe_warm_build(&qr);
@@ -474,10 +482,16 @@ static void *warm_main(void *unused) {
                 next_save = now + WARM_SAVE_MS;
                 warm_persist(0, "定期");
                 nvk_gfx_warm_persist(gfx);
+                if (gpl_warm_active) nvk_gpl_warm_persist();
             }
         }
         continue;
 idle:
+        if (gpl_warm_active && !gpl_warm_sealed) {
+            nvk_gpl_warm_seal();
+            gpl_warm_sealed = 1;
+        }
+        if (gpl_warm_active) nvk_gpl_warm_persist();
         if (!did) {
             (void)warm_sleep_or_stop(WARM_IDLE_MS);
             int64_t now = warm_now_ms();
@@ -489,6 +503,7 @@ idle:
         }
     }
 stopped:
+    if (gpl_warm_active) nvk_gpl_warm_stop();
     nvk_gfx_warm_end(gfx);
     warm_exit_stop();
     return NULL;

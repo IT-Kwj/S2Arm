@@ -211,7 +211,7 @@ struct lp_prepared;
 #define FACT_PROBE_HARD 4096   // 探查记录按程序真实需要动态长度存；这是防异常的硬顶（远超实测，超了打红计数、整程序不进复用），不是容量（12-12）
 struct fact_probe { uint32_t handle; int32_t cb; uint8_t st; };   // cb 可为打包值（用户常量缓冲里的分离句柄，如 0x11000F）
 struct fact_probes { uint16_t n; uint8_t on; const struct fact_probe *p; };
-struct entry { struct rp_prog prog; struct nvk_prog_note_proof note_proof; struct nvk_warm_draw draw; struct lp_prepared *prepared; int failed; uint8_t transient_fail; int warm; int warm_hit; uint8_t nowindow_seed; uint8_t nowindow_reused; uint8_t numeric_checked; struct s2a_frag_outputs outputs; uint8_t outputs_unknown; uint8_t fact_ok; uint32_t fact_mask[4]; struct fact_probes fact_probes; uint8_t res_ok; uint8_t res_key[32]; uint8_t seen; };   // res_key：这份程序的结果合并比对键（结果摘要 / 负载长度 / 阶段数 / c1 的 SHA-256，见 alias_key_hash；结果合并 #1355）；seen：rp_shader_reset 按「同一 entry 只释放一次」去重时的临时标记   // fact_*：结果字节里读出的「编译器实际读了哪些绑定事实」（nvk_shader_fact_cache.h），work_run 里算好，发布后由提交线程入表   // warm：预热带发布；warm_hit：已被真实 draw 采用过一次（验收计数口径）
+struct entry { struct rp_prog prog; struct nvk_prog_note_proof note_proof; struct nvk_warm_draw draw; struct lp_prepared *prepared; int failed; uint8_t transient_fail; int warm; int warm_hit; uint8_t nowindow_seed; uint8_t nowindow_reused; uint8_t numeric_checked; uint8_t link_padded; struct s2a_frag_outputs outputs; uint8_t outputs_unknown; uint8_t fact_ok; uint32_t fact_mask[4]; struct fact_probes fact_probes; uint8_t res_ok; uint8_t res_key[32]; uint8_t seen; };   // res_key：这份程序的结果合并比对键（结果摘要 / 负载长度 / 阶段数 / c1 的 SHA-256，见 alias_key_hash；结果合并 #1355）；seen：rp_shader_reset 按「同一 entry 只释放一次」去重时的临时标记   // fact_*：结果字节里读出的「编译器实际读了哪些绑定事实」（nvk_shader_fact_cache.h），work_run 里算好，发布后由提交线程入表   // warm：预热带发布；warm_hit：已被真实 draw 采用过一次（验收计数口径）
 // 只要绑定反射（rp_shader_reflect_compute，张量核超分网络顶替）：置位期间 build_compute 只解析绑定、不装着色器，resolve_compute_slow 只取在手的结果字节（离线库 / 跨局缓存 / 出包预编库）、
 //   不现编、不发布进 g_progs（同 iOS nvn_mtl.m t_refl_only）。出包预编库按 reflect_only 取（libpack_fetch）：只要绑定表，不核存储窗口变体 / 能力 / 共享内存这些执行闸。只在提交线程上置位
 static _Thread_local int t_cs_refl;
@@ -1628,6 +1628,10 @@ uint32_t nvn_vk_subgroup_size(void) __attribute__((weak));
 uint32_t nvn_vk_lp_dynset_limit(void) __attribute__((weak));
 int nvn_vk_gpl_stage_sets_on(void) __attribute__((weak));
 int nvn_vk_gpl_dynrender_on(void) __attribute__((weak));
+int nvn_vk_gpl_eds_on(void) __attribute__((weak));
+// 隔离宿主测试不链 backend_vulkan.c（实机 APK 与 backend_vulkan.c 同链强定义）。
+void nvn_gpu_vk_shader_retain(nvn_gpu_shader sh) __attribute__((weak));
+int nvn_gpu_vk_shader_content(nvn_gpu_shader sh, uint8_t out[32]) __attribute__((weak));
 static inline uint32_t nvk_lp_dynset_limit(void) {
     return nvn_vk_lp_dynset_limit ? nvn_vk_lp_dynset_limit() : 0u;
 }
@@ -1636,6 +1640,9 @@ static inline int nvk_gpl_stage_sets_on(void) {
 }
 static inline int nvk_gpl_dynrender_on(void) {
     return nvn_vk_gpl_dynrender_on ? nvn_vk_gpl_dynrender_on() : 0;
+}
+static inline int nvk_gpl_eds_on(void) {
+    return nvn_vk_gpl_eds_on ? nvn_vk_gpl_eds_on() : 0;
 }
 static _Atomic uint64_t g_lp_link_padded;
 static _Atomic uint64_t g_lp_link_refused;   // 出包预编程序因两段接口对不上退回现编的份数（本局）
@@ -1662,7 +1669,7 @@ static int lp_fixed_binding(const nvn_gpu_layout_ent *ent, const struct fd_stage
 }
 
 struct lp_build_options {
-    int fixed, c0_bound, fu_reflection, v2;
+    int fixed, c0_bound, fu_reflection, v2, gpl_warm;
     nvn_gpu_pipe_desc *canon;
     int canon_unproven, canon_oom;
 };
@@ -1878,7 +1885,7 @@ static struct entry *build_graphics(const uint8_t *bytes, size_t len,
         if (lib) lp_diag_add(route == LP_BUILD_FG ? LP_FG_LOAD : LP_WARM_LOAD);
         nvn_gpu_rc lr = nvn_gpu_shader_load(&src, &e->prog.sh[st], &err);
         if (!nvn_gpu_ok(lr)) { red_load(lr, &src, "shader_load_failed", err.why); e->failed = 1; }
-        else if (st == NVN_GPU_SH_FS && nst == 2 && !(opt && opt->canon)) load_cold_fragment(&e->prog, &src);
+        else if (st == NVN_GPU_SH_FS && nst == 2 && !(opt && (opt->canon || opt->gpl_warm))) load_cold_fragment(&e->prog, &src);
         prog_c1_take(&e->prog, st, views[st].c1, views[st].c1_bytes);
     }
     // 顶点存储拆分：出包预编库件不接（库件的特化常量只按图形阶段给，计算版没有同一份证明），按失败退回现编；现编的建计算版
@@ -1890,7 +1897,10 @@ static struct entry *build_graphics(const uint8_t *bytes, size_t len,
     if (e->failed) for (int st = 0; st < RP_PROG_STAGES; st++) if (e->prog.sh[st]) { nvn_gpu_shader_release(e->prog.sh[st]); e->prog.sh[st] = NULL; }
     if (e->failed) { vac_free(e->prog.vac); e->prog.vac = NULL; }
     if (!e->failed && rp_prog_read_mask_update) rp_prog_read_mask_update(&e->prog);   // 布局定了：计算读扫描的位图在这里算一次
-    if (!e->failed && link_padded) atomic_fetch_add_explicit(&g_lp_link_padded, 1, memory_order_relaxed);
+    if (!e->failed && link_padded) {
+        e->link_padded = 1;
+        atomic_fetch_add_explicit(&g_lp_link_padded, 1, memory_order_relaxed);
+    }
     return e;
 }
 
@@ -5110,6 +5120,9 @@ int rp_shader_prog_borrowed(void) {
 //  -1 = 失败（跨局缓存/离线库里没有这份身份的结果字节，或 parse/建对象失败；已计数，本局不再重试）。
 // 只按内容身份读盘 + parse + 建对象：清单里没有编译事实，预热不重建编译请求、不启动编译 worker；
 // 现编请求只能由真实 draw/dispatch 捕获，预热读不到结果时让真实首用走需求路径。
+static int nvk_gpl_warm_retain_pair(nvn_gpu_shader vs, nvn_gpu_shader fs);
+static void nvk_gpl_warm_enqueue_retained(nvn_gpu_shader sh_vs, nvn_gpu_shader sh_fs, int clip_neg1, int padded);
+
 int nvk_prog_warm_build(const struct nvk_prog_rec *rec) {
     if (!rec) return -1;
     int nst = stage_nst(rec->stage_mask);
@@ -5126,8 +5139,18 @@ int nvk_prog_warm_build(const struct nvk_prog_rec *rec) {
     struct entry *have = progs_get_locked(rec->identity);
     if (have) {
         int failed = have->failed;
-        if (!failed && !have->prog.lib_bad && !shader_stopped() && !g_warm_quiesced) canon_publish_locked(rec->identity, have);
+        nvn_gpu_shader h_vs = NULL, h_fs = NULL;
+        int h_cn1 = 0, h_pad = 0;
+        if (!failed && !have->prog.lib_bad && !shader_stopped() && !g_warm_quiesced) {
+            canon_publish_locked(rec->identity, have);
+            if (rec->stage_mask == 3u && nvk_gpl_warm_retain_pair(have->prog.sh[0], have->prog.sh[1])) {
+                h_vs = have->prog.sh[0]; h_fs = have->prog.sh[1];
+                h_cn1 = (have->prog.z_raw && rec->depth_neg1) ? 1 : 0;
+                h_pad = have->link_padded ? 1 : 0;
+            }
+        }
         pthread_mutex_unlock(&g_progs_mu);
+        if (h_vs && h_fs) nvk_gpl_warm_enqueue_retained(h_vs, h_fs, h_cn1, h_pad);
         nvk_prog_warm_stat_build(failed ? -1 : 0);
         return failed ? -1 : 0;
     }
@@ -5179,11 +5202,29 @@ int nvk_prog_warm_build(const struct nvk_prog_rec *rec) {
     }
     struct entry *used = NULL;
     int failed = 1;
+    // GPL warm 成对数据源：在 progs_publish 移交 e 所有权前 retain (sh[VS], sh[FS])，零二次解析/合成，
+    // 严格配对 release（发布成功移交后台队列，失败或取消立即释放）。
+    nvn_gpu_shader gpl_vs = NULL, gpl_fs = NULL;
+    int gpl_cn1 = 0, gpl_pad = 0;
+    if (rec->stage_mask == 3u && !e->failed && !e->prog.lib_bad && nvk_gpl_warm_retain_pair(e->prog.sh[0], e->prog.sh[1])) {
+        gpl_vs = e->prog.sh[0];
+        gpl_fs = e->prog.sh[1];
+        gpl_cn1 = (e->prog.z_raw && rec->depth_neg1) ? 1 : 0;
+        gpl_pad = e->link_padded ? 1 : 0;
+    }
     struct fact_warm_pend *fwp = fact_warm_prepare(rec->identity, e);   // 发布前备好（见 fact_warm_prepare）
     int pr = progs_publish(rec->identity, e, rec, epoch, &used, &failed);
     if (pr == 1 && !failed) fact_warm_push(fwp, epoch); else free(fwp);   // 只登记本线程发布成功的那份
-    if (pr < 0) { warm_diag("程序预热：发布被拒（停局 / 换代 / 预热已静默）"); entry_free(e); nvk_prog_warm_stat_build(-1); return -1; }   // 停局 / 换代 / 已静默：丢弃
+    if (pr < 0) {
+        if (gpl_vs) nvn_gpu_shader_release(gpl_vs);
+        if (gpl_fs) nvn_gpu_shader_release(gpl_fs);
+        warm_diag("程序预热：发布被拒（停局 / 换代 / 预热已静默）"); entry_free(e); nvk_prog_warm_stat_build(-1); return -1;
+    }   // 停局 / 换代 / 已静默：丢弃
     if (pr == 0) entry_free(e);   // 首次结果为准（同身份早已发布，含失败项）
+    if (gpl_vs && gpl_fs) {
+        if (!failed) nvk_gpl_warm_enqueue_retained(gpl_vs, gpl_fs, gpl_cn1, gpl_pad);
+        else { nvn_gpu_shader_release(gpl_vs); nvn_gpu_shader_release(gpl_fs); }
+    }
     int rc = failed ? -1 : 0;     // 失败标志在发布锁内读好带出来（发布后 entry 归缓存，不能再碰）
     nvk_prog_warm_stat_build(rc);
     return rc;
@@ -5230,8 +5271,13 @@ static void lp_warm_marker(char dir[512], uint8_t mark[32], const char *root,
     s2a_sha256 sha;
     s2a_sha256_init(&sha);
     s2a_sha256_update(&sha, domain, strlen(domain) + 1);
-    if (nvk_gpl_dynrender_on()) {
-        const char *tag = nvk_gpl_stage_sets_on() ? "gpl-dr-v1" : "gpl-dr-s0-v1";
+    if (nvk_gpl_dynrender_on() || nvk_gpl_eds_on()) {
+        const int sets = nvk_gpl_stage_sets_on();
+        const char *tag = (nvk_gpl_dynrender_on() && nvk_gpl_eds_on())
+                              ? (sets ? "gpl-dr-eds-v3" : "gpl-dr-eds-s0-v3")
+                          : nvk_gpl_dynrender_on()
+                              ? (sets ? "gpl-dr-v1" : "gpl-dr-s0-v1")
+                              : (sets ? "gpl-eds-v3" : "gpl-eds-s0-v3");
         s2a_sha256_update(&sha, tag, strlen(tag) + 1);
     } else if (nvk_gpl_stage_sets_on())
         s2a_sha256_update(&sha, "gpl-sets-v2", sizeof "gpl-sets-v2");
@@ -5255,12 +5301,19 @@ struct lp_warm_attested {
 // backend cache lock across file I/O. Entries own their paths beyond plan teardown.
 static pthread_mutex_t g_lp_warm_marks_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct lp_warm_attested g_lp_warm_mark;
+static struct lp_warm_attested g_lp_warm_mark_gpl;
 static uint64_t g_lp_warm_broken_epoch;
+
+static struct lp_warm_attested *lp_warm_mark_slot_locked(const char *dir) {
+    const char *name = strrchr(dir, '/');
+    if (name && !strcmp(name + 1, "libpack-gpl-warm")) return &g_lp_warm_mark_gpl;
+    return &g_lp_warm_mark;
+}
 
 static void lp_warm_remember_locked(const char *dir,
                                     const uint8_t key[32], const struct nvk_driver_cache_status *cache,
                                     uint64_t generation) {
-    struct lp_warm_attested *m = &g_lp_warm_mark;
+    struct lp_warm_attested *m = lp_warm_mark_slot_locked(dir);
     memcpy(m->key, key, sizeof m->key);
     memcpy(m->digest, cache->saved_digest, sizeof m->digest);
     snprintf(m->dir, sizeof m->dir, "%s", dir);
@@ -5313,8 +5366,10 @@ void nvk_shader_driver_cache_saved(uint64_t epoch, uint64_t generation,
     unsigned renewed = 0, revoked = 0;
     pthread_mutex_lock(&g_lp_warm_marks_mu);
     if (!continued) g_lp_warm_broken_epoch = epoch;
-    struct lp_warm_attested *m = &g_lp_warm_mark;
-    if (m->epoch == epoch) {
+    struct lp_warm_attested *marks[2] = {&g_lp_warm_mark, &g_lp_warm_mark_gpl};
+    for (unsigned i = 0; i < 2; ++i) {
+        struct lp_warm_attested *m = marks[i];
+        if (m->epoch != epoch) continue;
         if (!continued) {
             // A later save can reproduce an older SHA even after continuity broke.
             const uint8_t no_receipt[32] = {0};
@@ -5342,3 +5397,4 @@ void nvk_shader_driver_cache_saved(uint64_t epoch, uint64_t generation,
 }
 
 #include "nvk_gfx_canon_warm.inc"
+#include "nvk_gpl_warm.inc"
