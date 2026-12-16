@@ -88,16 +88,22 @@ public static class ControlPortCases
         File.WriteAllText(Path.Combine(lib, ".s2arm-library.json"), "{\"schema\":1,\"id\":\"x\"}");
         check(LibraryPaths.JobsDir(root) == Path.Combine(root, "logs", "jobs") && LibraryPaths.LogsRoot(root) == Path.Combine(root, "logs"), "paths: built library still keeps logs and jobs in the private root");
         check(LibraryPaths.DefaultLibrary(root) == Path.Combine(root, "DefaultLibrary"), "paths: custom data root keeps its own default library");
-        // 私有目录 / 新缺省库和作业层同一取法：先读 LOCALAPPDATA / USERPROFILE 环境变量（作业层 layout.standard_private、Path.home()）
-        var savedLocal = Environment.GetEnvironmentVariable("LOCALAPPDATA"); var savedProfile = Environment.GetEnvironmentVariable("USERPROFILE");
+        // 私有目录 / 新缺省库和作业层同一取法（作业层 layout.standard_private、new_default_library = Path.home()）：
+        //   Windows / 其余读 LOCALAPPDATA、USERPROFILE；Linux 读 XDG_DATA_HOME、HOME（layout.standard_private 的 Linux 分支）。
+        //   期望值照作业层各平台的规则手写；原先只写了 Windows 那一支，Linux 门禁上恒红
+        bool linux = OperatingSystem.IsLinux();
+        string dataVar = linux ? "XDG_DATA_HOME" : "LOCALAPPDATA", homeVar = linux ? "HOME" : "USERPROFILE";
+        var savedData = Environment.GetEnvironmentVariable(dataVar); var savedHome = Environment.GetEnvironmentVariable(homeVar);
         try
         {
-            Environment.SetEnvironmentVariable("LOCALAPPDATA", Path.Combine(root, "AppData", "Local"));
-            Environment.SetEnvironmentVariable("USERPROFILE", Path.Combine(root, "home"));
-            check(LibraryPaths.StandardPrivateRoot == Path.Combine(root, "AppData", "Local", "S2Arm", "WindowsLauncher"), "paths: private root follows LOCALAPPDATA like the job layer");
-            check(LibraryPaths.DefaultLibrary(LibraryPaths.StandardPrivateRoot) == Path.Combine(root, "home", "S2Arm"), "paths: new default library follows USERPROFILE like the job layer");
+            Environment.SetEnvironmentVariable(dataVar, Path.Combine(root, "AppData", "Local"));
+            Environment.SetEnvironmentVariable(homeVar, Path.Combine(root, "home"));
+            string wantPrivate = linux ? Path.Combine(root, "AppData", "Local", "S2Arm")
+                                       : Path.Combine(root, "AppData", "Local", "S2Arm", "WindowsLauncher");
+            check(LibraryPaths.StandardPrivateRoot == wantPrivate, $"paths: private root follows {dataVar} like the job layer");
+            check(LibraryPaths.DefaultLibrary(LibraryPaths.StandardPrivateRoot) == Path.Combine(root, "home", "S2Arm"), $"paths: new default library follows {homeVar} like the job layer");
         }
-        finally { Environment.SetEnvironmentVariable("LOCALAPPDATA", savedLocal); Environment.SetEnvironmentVariable("USERPROFILE", savedProfile); }
+        finally { Environment.SetEnvironmentVariable(dataVar, savedData); Environment.SetEnvironmentVariable(homeVar, savedHome); }
         // 搬库标记：设置里是旧路径、新位置有库、旧位置没库 → 用新位置；别的路径不动
         var old = Path.Combine(root, "DefaultLibrary");
         File.WriteAllText(Path.Combine(root, "library-relocate.json"), JsonSerializer.Serialize(new Dictionary<string, string> { ["from"] = old, ["to"] = lib, ["state"] = "done" }));
