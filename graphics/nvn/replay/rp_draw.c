@@ -4601,7 +4601,7 @@ static const char *compute_views(nvn_gpu_cmd c, const struct rp_prog **pgp, int 
 //     间接 / 多绘（顶点数在 GPU 上，CPU 分不了输出、算不了组数）；带索引且开着图元重启（Ryujinx 计算版把重启索引也当顶点跑，按它的号写存储）；
 //     带索引且计算版里有原子（同一顶点号被多个索引引用时图形管线可能只跑一次，计算版跑多次，计数不同）；
 //     首顶点 ≠ 0（Ryujinx 计算版的 VertexIndex = vertex_counts.z + (vertex_counts.z + 索引)，首顶点加了两次，与图形管线的 gl_VertexIndex 不同）；
-//     内部分辨率开着（计算版的贴图读没有倍率证明）；整池数组（池快照表按图形阶段行存，计算版没有自己的行）
+//     整池数组（池快照表按图形阶段行存，计算版没有自己的行）
 // g_bind_vac：bind_stage_at 这一组是顶点转计算版（状态取 st = 0 的槽、绑到计算阶段、不碰图形阶段的沿用 / 预解析缓存）；
 // g_vac_b：本笔现填的保留位绑定（NVN_RB_VAC 的 src_reg 0 vb_info / 1 vertex_output / 2 索引缓冲纹理 / 3 + 位置 属性缓冲纹理）
 static int vac_dispatch(nvn_gpu_cmd c, const struct rp_prog *gp, const p_draw *dr, const p_draw_idx *di, const void *rec) {
@@ -4612,7 +4612,7 @@ static int vac_dispatch(nvn_gpu_cmd c, const struct rp_prog *gp, const p_draw *d
     if (di && rp_S.restart.on) return skip("vertex_compute_primitive_restart", rec);
     const int32_t first = di ? di->base_vertex : dr->first;
     if (first) return skip("vertex_compute_first_vertex_nonzero", rec);
-    if (rp_rs_on()) return skip("vertex_compute_render_scale", rec);
+    if (rp_rs_on() && rp_rs_live()) rs_pre_draw(c, pg);   // 内部分辨率：计算版读的贴图没有倍率证明（顶点阶段的槽，rs_read_why 一律不安全）→ 派发前把读到的缩放图换回原尺寸，照常派发、不跳过这笔
     for (uint32_t i = 0; i < pg->nent[0]; i++)
         if (pg->ent[0][i].src_kind == NVN_RB_TEXP || pg->ent[0][i].src_kind == NVN_RB_SAMPP) return skip("vertex_compute_pool_array", rec);
     const uint32_t count = (uint32_t)(di ? di->count : dr->count);
