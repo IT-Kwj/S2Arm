@@ -3,7 +3,7 @@
 //   * 不同 UUID 互不读取；
 //   * 损坏（magic/版本/长度/SHA/短读）一律拒绝；
 //   * 覆盖写原子生效；空/超限拒绝；
-//   * 清旧标识：只删认得出的旧标识普通文件，留当前那份和别的文件。
+//   * 清旧标识：只删别的文件格式版本、或别的驱动写的缓存文件；同驱动别的缓存域、坏文件、别的文件都留。
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -144,12 +144,27 @@ int main(void) {
           "complete snapshot can replace same-sized partial payload");
     free(got);
     free(raw);
-    {   // 清旧标识：期望值按文件名规则手算——删 B（另一标识）、v0 旧版本，共 2 个、字节 = 两份文件大小之和
-        char pb[600], pv0[600], other[16][600];
+    {   // 清旧标识。期望值按造的文件手算：keep = A（payload2，驱动头 = 0xA5×32）。
+        //   B：另一标识、同驱动头（同驱动别的缓存域，#LibPack 开↔关 / 健壮档位）→ 留；
+        //   C：另一标识、驱动头里 deviceID / pipelineCacheUUID 不同（换了驱动）→ 删；
+        //   v0：别的文件格式版本 → 删；D：本版名字、内容坏（判不出驱动）→ 留。删 2 个，字节 = C 文件大小 + 3
+        char pb[600], pc[600], pd[600], pv0[600], other[16][600];
+        uint8_t uuid_c[16], uuid_d[16], drv_y[300];
+        uuid_fill(uuid_c, 77);
+        uuid_fill(uuid_d, 131);
+        memcpy(drv_y, payload2, sizeof drv_y);
+        drv_y[12] ^= 1;   // deviceID 变
+        drv_y[20] ^= 1;   // pipelineCacheUUID 变
         CHECK(nvk_driver_cache_write(dir, uuid_b, payload2, sizeof payload2, 0, why, sizeof why) == 0, "prune: write b");
+        CHECK(nvk_driver_cache_write(dir, uuid_c, drv_y, sizeof drv_y, 0, why, sizeof why) == 0, "prune: write c");
         CHECK(nvk_driver_cache_name(uuid_b, name) == 0, "prune: name b");
         snprintf(pb, sizeof pb, "%s/%s", dir, name);
-        const long size_b = file_size(pb);
+        CHECK(nvk_driver_cache_name(uuid_c, name) == 0, "prune: name c");
+        snprintf(pc, sizeof pc, "%s/%s", dir, name);
+        CHECK(nvk_driver_cache_name(uuid_d, name) == 0, "prune: name d");
+        snprintf(pd, sizeof pd, "%s/%s", dir, name);
+        CHECK(write_raw(pd, "bad", 3) == 0, "prune: write corrupt d");
+        const long size_b = file_size(pb), size_c = file_size(pc);
         snprintf(pv0, sizeof pv0, "%s/0123456789abcdef0123456789abcdef-v0.bin", dir);
         CHECK(write_raw(pv0, "old", 3) == 0, "prune: write v0");
         const char *keep_names[] = {
@@ -169,14 +184,23 @@ int main(void) {
         char subdir[600], link[600];
         snprintf(subdir, sizeof subdir, "%s/fedcba9876543210fedcba9876543210-v1.bin", dir);   // 名字对、是目录：不删
         CHECK(mkdir(subdir, 0700) == 0, "prune: mkdir lookalike");
-        snprintf(link, sizeof link, "%s/00000000000000000000000000000000-v1.bin", dir);      // 名字对、是链接：不删
-        CHECK(symlink(pb, link) == 0, "prune: symlink lookalike");
+        snprintf(link, sizeof link, "%s/00000000000000000000000000000000-v0.bin", dir);      // 名字对、是链接：不删
+        CHECK(symlink(pc, link) == 0, "prune: symlink lookalike");
+        uint8_t uuid_none[16];
+        uuid_fill(uuid_none, 200);
+        CHECK(nvk_driver_cache_prune(dir, uuid_none, NULL) == -1 && file_size(pc) == size_c && file_size(pv0) == 3,
+              "prune without a readable current file deletes nothing");
         uint64_t freed = 0;
         const int n = nvk_driver_cache_prune(dir, uuid_a, &freed);
-        CHECK(n == 2, "prune removes exactly the other uuid and the old version");
-        CHECK(freed == (uint64_t)size_b + 3u, "prune reports freed bytes");
-        CHECK(access(pb, F_OK) != 0 && errno == ENOENT, "prune: other uuid gone");
+        CHECK(n == 2, "prune removes exactly the other-driver file and the old format version");
+        CHECK(freed == (uint64_t)size_c + 3u, "prune reports freed bytes");
+        CHECK(access(pc, F_OK) != 0 && errno == ENOENT, "prune: other-driver file gone");
         CHECK(access(pv0, F_OK) != 0, "prune: old version gone");
+        CHECK(file_size(pb) == size_b, "prune keeps the same driver's other cache domain");
+        CHECK(nvk_driver_cache_read(dir, uuid_b, &got, &got_bytes, &partial, why, sizeof why) == 0 &&
+              got_bytes == sizeof payload2 && !memcmp(got, payload2, got_bytes), "kept domain file still reads back intact");
+        free(got);
+        CHECK(file_size(pd) == 3, "prune keeps a current-format file it cannot attribute");
         CHECK(nvk_driver_cache_read(dir, uuid_a, &got, &got_bytes, &partial, why, sizeof why) == 0 &&
               got_bytes == sizeof payload2 && !memcmp(got, payload2, got_bytes), "prune keeps the current cache intact");
         free(got);
@@ -188,6 +212,7 @@ int main(void) {
         char missing[600];
         snprintf(missing, sizeof missing, "%s/nope", dir);
         CHECK(nvk_driver_cache_prune(missing, uuid_a, NULL) == -1, "prune on missing dir fails");
+        unlink(pb); unlink(pd);
         for (int i = 0; i < nk; i++) unlink(other[i]);
         unlink(link);
         rmdir(subdir);
