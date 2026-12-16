@@ -4693,7 +4693,7 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     plc_open(cache);
     pthread_mutex_unlock(&g_plc_mu);   // 缓存是加速不是前提：里面任何一步失败都落到「不带缓存」，不让 open 失败
     if (nvn_plat_flag("nvk_gpu_deswizzle", 1) && !deswizzle_open())
-        nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", "【红】GPU 解排不可用，本局采用 CPU 解排");
+        nvn_plat_log(NVN_PLAT_LOG_WARN, "gpu", "【黄】GPU 解排不可用，本局采用 CPU 解排");   // 退回 CPU 解排照常出画，不是失败：标黄，免得 grep【红】的人和监视误判
     g.bc1_fused_alpha = nvn_plat_flag("nvk_bc1_fused_alpha", 1) != 0;
     g.bc1_astc_scratch_on = nvn_plat_flag("nvk_bc1_astc_scratch", 1) != 0;
     g.bc_batch_on = nvn_plat_flag("nvk_bc_batch", 1) != 0;
