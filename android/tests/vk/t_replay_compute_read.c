@@ -143,6 +143,7 @@ static void pass(nvn_gpu_cmd c,int clear){
 }
 int rp_pass_begin(nvn_gpu_cmd c){if(!pass_open)pass(c,0);return 1;}
 void rp_pass_flush(nvn_gpu_cmd c){if(pass_open){nvn_gpu_pass_end(c);pass_open=0;}}
+void rp_pass_flush_for(nvn_gpu_cmd c,const tex_t*const*texs,int ntex,const uint64_t*spans,int nspan,const rp_pass_read*reads,int nread){(void)texs;(void)ntex;(void)spans;(void)nspan;(void)reads;(void)nread;rp_pass_flush(c);}   // 替身：按资源落地不在这里测，一律整体落地（同旧行为）
 void rp_pass_end(nvn_gpu_cmd cmd) { rp_pass_flush(cmd); }
 // Vulkan 调用观察器：动态入口与直接符号均转发真函数，不能把未支持入口伪造成可用。
 static int explicit_settings=1,trace_window,normalize_dependencies,cross_segment;

@@ -123,6 +123,7 @@ static int pass_began;   // 开过几次通道
 static nvn_gpu_cmd pass_cmd;
 static int open_mode;
 void rp_pass_flush(nvn_gpu_cmd c) {
+void rp_pass_flush_for(nvn_gpu_cmd c,const tex_t*const*texs,int ntex,const uint64_t*spans,int nspan,const rp_pass_read*reads,int nread){(void)texs;(void)ntex;(void)spans;(void)nspan;(void)reads;(void)nread;rp_pass_flush(c);}   // 替身：按资源落地不在这里测，一律整体落地（同旧行为）
     if (!pass_cmd) return;
     CHECK(pass_cmd == c, "flush must use the command buffer that opened the pass");
     if (pass_cmd != c) return;
