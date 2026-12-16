@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include "archangel_wings_01001b300b9be000.h"
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -297,6 +298,9 @@ int s2a_module_map_mem(const char *what, const char *fixups, size_t fixups_len, 
     m->patch2_size = l2;
     if (far) { memcpy(m->base, raw, l->file_image_len); memcpy(a, raw + l->file_image_len, sz - l->file_image_len); }
     else memcpy(m->base, raw, sz);
+#if defined(__ANDROID__)
+    s2a_01001b300b9be000_apply_archangel_wings(what, m->base, far ? (uint64_t)l->file_image_len : (uint64_t)sz);
+#endif
     if (l2) memcpy(m->base + l->patch2_off, raw + sz, sz_all - sz);
     uint64_t *page = (uint64_t *)(m->base + l->key_page_off);
     memset(page, 0, PAGE16);
