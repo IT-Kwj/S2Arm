@@ -17143,24 +17143,23 @@ int nvn_gpu_memory_budget(uint64_t *usage, uint64_t *budget) {
     return 1;
 }
 
-// 内存余量（nvn_backend.h nvn_gpu_mem_avail）：宿主 MemAvailable。手机上显存就是系统内存，内核按系统可用内存杀进程（安卓真机长局 12-16：游戏内存 4.4 GB 固定，
-//   贴图显存 45 秒 0.5 → 3.3 GB 后被 OOM 杀），所以按 MemAvailable 判，不按 VK_EXT_memory_budget（统一内存上它报的是整机量）。读法同跨局预建（pre_budget_take）。
-//   读数缓存 250 ms：回放层每 NVN_RECLAIM_EVERY 次提交问一次，提交密的时候不必每次读 /proc/meminfo。
-int nvn_gpu_mem_avail(uint64_t *avail) {
+// 内存余量与总量（nvn_backend.h nvn_gpu_mem_info）：宿主 MemAvailable / MemTotal。手机上显存就是系统内存，内核按系统可用内存杀进程（安卓真机长局 12-16：
+//   游戏内存 4.4 GB 固定，贴图显存 45 秒 0.5 → 3.3 GB 后被 OOM 杀），所以按 /proc/meminfo 判，不按 VK_EXT_memory_budget（统一内存上它报的是整机量）。
+//   读法同跨局预建（pre_budget_take）。读数缓存 250 ms：回放层每 NVN_RECLAIM_EVERY 次提交问一次，提交密的时候不必每次读 /proc/meminfo。
+int nvn_gpu_mem_info(uint64_t *avail, uint64_t *total) {
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    static uint64_t at_ns, av; static int ok;
-    if (!avail) return 0;
+    static uint64_t at_ns, av, tot; static int ok;
+    if (!avail || !total) return 0;
     const uint64_t now = now_ns();
     pthread_mutex_lock(&mu);
     if (!at_ns || now - at_ns >= 250000000ull) {
-        uint64_t total = 0;
-        at_ns = now; ok = 0;
+        at_ns = now; ok = 0; av = tot = 0;
         const s2a_host_api_v1 *host = s2a_host_get ? s2a_host_get() : NULL;
         s2a_host_meminfo m = {.size = sizeof m};
-        if (host && host->meminfo && host->meminfo->query && host->meminfo->query(host->host, &m) == 0 && m.total_bytes) { av = m.available_bytes; ok = 1; }
-        else ok = pre_proc_meminfo(&av, &total);
+        if (host && host->meminfo && host->meminfo->query && host->meminfo->query(host->host, &m) == 0 && m.total_bytes) { av = m.available_bytes; tot = m.total_bytes; ok = 1; }
+        else ok = pre_proc_meminfo(&av, &tot) && tot;
     }
-    *avail = av;
+    *avail = av; *total = tot;
     const int r = ok;
     pthread_mutex_unlock(&mu);
     return r;

@@ -2202,6 +2202,11 @@ static const char *pool_table_resolve(nvn_gpu_cmd c, const struct rp_prog *pg, i
     const uint32_t pn = e->count ? (uint32_t)e->count - 1 : 0;
     if (row < 0 || i >= RP_PROG_ENT_MAX) return "pool_table_unresolved";
     if (pn != (uint32_t)(sp ? rp_S.samp_pool_n : rp_S.tex_pool_n)) return "pool_length_mismatch";
+    if (!sp) {   // 读整池贴图却不写已读标记的程序（离线库编的）：回收看不见它读谁，组表里的贴图按老规矩钉住（rp_res.c rp_pool_unmarked_note）
+        const nvn_gpu_layout_ent *es = rp_prog_ent(pg, pi); int marked = 0;
+        for (uint32_t k = 0; k < pg->nent[pi] && k < RP_PROG_ENT_MAX && !marked; k++) marked = es[k].src_kind == NVN_RB_PMARK;
+        if (!marked) rp_pool_unmarked_note();
+    }
     const char *why = NULL;
     g_ptd[row][i] = rp_pool_table(c, sp, sp ? rp_S.samp_base : rp_S.tex_base, pn, rp_prog_dtt(pg, pi)[i], rp_prog_dcls(pg, pi)[i], &why);
     return g_ptd[row][i] ? NULL : why ? why : "pool_table_unresolved";

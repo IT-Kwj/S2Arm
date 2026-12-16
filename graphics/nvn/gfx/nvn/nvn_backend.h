@@ -399,10 +399,10 @@ nvn_gpu_rc nvn_gpu_cmd_begin(const nvn_gpu_cmd_desc *d, nvn_gpu_cmd *out, nvn_gp
 //   不让一次提交里成百上千张首用贴图的暂存一起压到段末（12-16 长局：进世界 1 秒建约 2000 张贴图，上传暂存涨到 0.85–1.37 GB）。
 //   可选：没实现的后端（回放层弱链接为空）= 不按暂存量切段
 uint64_t nvn_gpu_cmd_staging_bytes(nvn_gpu_cmd c);
-// 内存余量（回放层回收贴图副本用，rp_res.c rp_res_tex_evict；判据见 nvn_tex_reclaim.h）：*avail = 系统此刻还能给本进程的内存字节
-//   （安卓：MemAvailable；手机上显存就是系统内存）。余量低于门槛时回放层从最久没用的起放闲置的、内容来自游戏内存的贴图副本，下次用到按游戏内存重建重传。
+// 内存余量与总量（回放层回收贴图副本用，rp_res.c rp_res_tex_evict；判据见 nvn_tex_reclaim.h）：*avail = 系统此刻还能给本进程的内存字节，
+//   *total = 物理内存字节（安卓：MemAvailable / MemTotal；手机上显存就是系统内存）。回放层按 total 定可回收副本的预算，avail 低于门槛时加速回收。
 //   返回 0 = 读不到（不回收）。可选：没实现的后端（回放层弱链接为空）= 不回收。线程：[提交]。
-int nvn_gpu_mem_avail(uint64_t *avail);
+int nvn_gpu_mem_info(uint64_t *avail, uint64_t *total);
 // 丢弃一段未提交的命令（Stop / OOM / 核心放弃本次提交）：不执行、不调 done、不推进时间线；它对句柄的引用（总则 ①）随即解除。线程：[提交]。
 void nvn_gpu_cmd_abort(nvn_gpu_cmd c);
 
