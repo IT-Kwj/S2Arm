@@ -21,8 +21,9 @@ CC = os.environ.get('CC', 'cc')
 DRAW = 'graphics/nvn/replay/rp_draw.c'
 
 HEAD = 'if (e->src_kind == NVN_RB_TEXU) {   // 贴图字在游戏用户常量缓冲里的类型 3 句柄（#1594 片 10）'
-SHAPE = 'if (e->count != 1 || e->src_reg2 >= pg->nusrc) return "uniform_handle_shape";'
-STAGE = 'const char *bad = usrc_ids(st, &pg->usrc[e->src_reg2], &tid, &sid);'   # 合并后计算路径按派发阶段 st（5 派发 / 0 顶点转计算）取，见 rp_draw.c 计算绑定处
+SHAPE = 'if (e->src_reg2 >= pg->nusrc) return "uniform_handle_shape";\n            const struct rp_usrc *u = &pg->usrc[e->src_reg2];'   # 句柄来源表下标先查；数组（count > 1）合法，另有上限
+ARRCAP = 'if (e->count > RP_TEXARR_MAX || arr_n + e->count > RP_TEXARR_TOTAL) return "uniform_handle_array_unsupported_shape";'
+STAGE = 'int tid = 0, sid = 0; const char *bad = usrc_ids(st, u, &tid, &sid);   // 常量缓冲取这一阶段'   # 合并后计算路径按派发阶段 st（5 派发 / 0 顶点转计算）取，见 rp_draw.c 计算绑定处
 VIEW = 'tv[i] = rp_view_by_ubo_handle_decl(tid, pg->dtt[0][i], pg->dcls[0][i], c, NULL);'
 SAMP = 'ts[i] = const_samp ? rp_samp_for_const_handle(sid, tid, rp_S.samp_base, rp_S.samp_pool_n) : rp_samp_or_default(sid, tid);'
 FAIL = 'if (!ts[i] && const_samp) return "const_sampler_unresolved";'   # 合并后计算路径的绑定抽成返回原因字串的函数（同 SHAPE）
@@ -30,16 +31,16 @@ FAIL = 'if (!ts[i] && const_samp) return "const_sampler_unresolved";'   # 合并
 mutations = [
     ('计算阶段不处理 NVN_RB_TEXU（退回修前：这一项落到「不是 NVN_RB_TEX 就略过」）', [(HEAD, 'if (0 && e->src_kind == NVN_RB_TEXU) {   // 变异')],
      'g_ndisp == d0 + 1 && g_ncb == 1'),
-    ('贴图字取图形阶段（1）绑的常量缓冲，不取计算阶段（5）绑的那一份', [(STAGE, 'const char *bad = usrc_ids(1, &pg->usrc[e->src_reg2], &tid, &sid);')],
+    ('贴图字取图形阶段（1）绑的常量缓冲，不取计算阶段（5）绑的那一份', [(STAGE, 'int tid = 0, sid = 0; const char *bad = usrc_ids(1, u, &tid, &sid);   // 常量缓冲取这一阶段')],
      'g_cb[0].u.ts.view->of->d.d.width == 2 && g_cb[0].u.ts.samp && g_cb[0].u.ts.samp->x == 1'),
     ('采样器一律按登记号原值取（不或字高位、不加池起点、没登记不绑默认采样器）', [(SAMP, 'ts[i] = rp_samp_for_tex(sid, tid);')],
      'g_ndisp == d0 + 5 && g_cb[0].u.ts.view'),
     ('登记了但后端建不出的采样器不具名跳过', [(FAIL, '')],
      'nvn_unimpl_count("draw", "const_sampler_unresolved") == 1 && rp_const_samp_default_count() == fail_csd0'),
-    ('形状校验不看数组（count > 1 照样往下取）', [(SHAPE, 'if (e->src_reg2 >= pg->nusrc) return "uniform_handle_shape";')],
+    ('句柄数组不看单个数组上限（超过 RP_TEXARR_MAX 照样往下取）', [(ARRCAP, 'if (arr_n + e->count > RP_TEXARR_TOTAL) return "uniform_handle_array_unsupported_shape";')],
+     'nvn_unimpl_count("draw", "uniform_handle_array_unsupported_shape") == 1'),
+    ('形状校验不看句柄来源表下标（越界下标照样往下取）', [(SHAPE, 'const struct rp_usrc *u = &pg->usrc[e->src_reg2];')],
      'nvn_unimpl_count("draw", "uniform_handle_shape") == 1'),
-    ('形状校验不看句柄来源表下标（越界下标照样往下取）', [(SHAPE, 'if (e->count != 1) return "uniform_handle_shape";')],
-     'nvn_unimpl_count("draw", "uniform_handle_shape") == 2'),
     ('取视图时不带着色器声明的目标 / 数值类（空槽建不出声明类型的零贴图）', [(VIEW, 'tv[i] = rp_view_by_ubo_handle_decl(tid, 0, 0, c, NULL);')],
      'g_cb[0].u.ts.view->of->d.d.width == 1 && g_cb[0].u.ts.view->of->d.d.format == NVN_FORMAT_RGBA8 && rp_ubo_zero_count() == uz0 + 1'),
 ]
