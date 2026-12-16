@@ -28,6 +28,7 @@
 #include <unistd.h>
 
 #include "nvn_diag.h"
+#include "nvn_vk_driver_cache.h"
 #include "../../android/native/nvn/nvn_warm.h"
 #include "../../android/native/nvn/nvn_vk_prog_warm.h"
 #include "../../android/native/nvn/nvn_vk_gfx_warm.h"
@@ -57,6 +58,25 @@ static atomic_int g_red_seen;
 uint32_t g_nvn_diag;
 static atomic_int g_periodic_lane_logs, g_periodic_save_logs;
 static atomic_int g_periodic_prog_calls, g_periodic_pipe_calls;
+// 桩：后端驱动管线缓存（nvn_gpu_vk_pipe_cache_status / kick）。created = 本局经缓存建出条数，committed = 已写出的代际；
+//   kick 起一次写出即把 committed 推到 created（写盘线程完成），记次数与第一次的时刻；busy = 1 时报「正在写」。
+static _Atomic uint64_t g_plc_created, g_plc_committed;
+static atomic_int g_plc_kicks, g_plc_busy;
+static _Atomic int64_t g_plc_first_kick_ms;
+int nvn_gpu_vk_pipe_cache_status(struct nvk_driver_cache_status *out, int measure) {
+    (void)measure; memset(out, 0, sizeof *out);
+    out->created = atomic_load(&g_plc_created); out->committed = atomic_load(&g_plc_committed);
+    out->persistent = 1; out->saving = atomic_load(&g_plc_busy);
+    return 1;
+}
+int nvn_gpu_vk_pipe_cache_kick(void) {
+    if (atomic_load(&g_plc_created) <= atomic_load(&g_plc_committed)) return 0;
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    int64_t zero = 0; atomic_compare_exchange_strong(&g_plc_first_kick_ms, &zero, (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+    atomic_fetch_add(&g_plc_kicks, 1);
+    atomic_store(&g_plc_committed, atomic_load(&g_plc_created));
+    return 1;
+}
 static atomic_int g_burst_logs, g_burst_flag = 1;   // NVK_TEST_BURST：成批新配方提前落盘的日志行数 / 开关 nvk_warm_burst_save
 static _Atomic uint64_t g_pipe_recorded;            // 桩 nvk_pipe_warm_stats.recorded（本局新收管线配方累计）
 static _Atomic uint64_t g_prog_changed, g_prog_touch; // 桩 nvk_prog_warm_stats.changed（载荷变更）/ 额外的 recorded（只碰热度的使用）
@@ -81,11 +101,13 @@ static void take_token(void) {
 static _Atomic long g_fake_first_pend;
 long nvn_vk_pipe_demand_pending(void) { return atomic_load(&g_fake_first_pend); }
 
+static _Atomic uint64_t g_plc_draw;   // 桩：绘制路径新建累计（warm_tick_plc 的判据输入）
 enum nvk_pipe_feedback_mode nvn_vk_pipe_creation_stats(struct nvk_pipe_creation_stats out[NVK_PIPE_CREATION_BUCKETS]) {
     memset(out, 0, sizeof(*out) * NVK_PIPE_CREATION_BUCKETS);
     out[NVK_PIPE_GFX_WARM] = (struct nvk_pipe_creation_stats){.created = 2, .valid = 1, .no_feedback = 1,
                                                           .app_hit = 1, .driver_ns = 100, .driver_p95_le_ns = 103,
                                                           .wall_ns = 200};
+    out[NVK_PIPE_COMPUTE_DRAW].created = atomic_load(&g_plc_draw);   // NVK_TEST_BURST=plc*：绘制路径新建（桩）
     return NVK_PIPE_FEEDBACK_ON;
 }
 
@@ -654,6 +676,50 @@ static void t_burst(const char *mode) {
     assert(nvk_warm_stop() == 0);
 }
 
+// 驱动管线缓存成批提前写出（warm_tick_plc）：开局即在绘制路径建 40 条（一批首遇计算管线），之后再没新的绘制路径新建。
+//   期望手算：协调线程下一轮就叫（不等安静；距上次叫的 5 秒门对第一次不起作用），首次在开局后 [0, 1000) 毫秒，9.5 秒内只 1 次；
+//   不等 10 秒的预热清单定期落盘。
+//   plctrickle = 绘制路径每 300 毫秒新建 1 条、一直不停（真机首遇一批拖十几秒）：第 4 条在约 1200 毫秒 → 叫；5 秒门 → 约 6200 毫秒再叫；
+//     下一次要 ≥ 11200 毫秒，9.5 秒内恰 2 次。负对照 -DWARM_PLC_QUIET_MS=2000（第二版「等安静」）跑 plctrickle 必红（一次都不叫）。
+//   plc = 缺省开；plcmix = 同时预热线程每 50 毫秒建 1 条（created 一直在涨，真机冷局就是这样）：照样 1 次、同一窗口——
+//     第一版数总数，这一档永远等不到安静（vivo pb_C2 一次没叫）；plcwarm = 只有预热建、绘制路径 0 条：0 次；
+//   plcoff = nvk_warm_burst_save=0：0 次；plcbusy = 后端一直在写：0 次（不叫第二份）。
+//   负对照 -DNVN_WARM_NEG_NO_BURST 跑 plc 必红（只剩后端「建管线那一刻」的判，桩里不建 = 永远不写）。
+static atomic_int g_plc_feed_stop;
+static void *plc_feed(void *arg) {   // 预热线程持续建管线的替身：经缓存建出条数每 50 毫秒 +1
+    (void)arg;
+    while (!atomic_load(&g_plc_feed_stop)) { atomic_fetch_add(&g_plc_created, 1); usleep(50000); }
+    return NULL;
+}
+static void t_plc(const char *mode) {
+    g_flag = 1;
+    atomic_store(&g_burst_flag, strcmp(mode, "plcoff") != 0);
+    atomic_store(&g_plc_created, 0); atomic_store(&g_plc_committed, 0); atomic_store(&g_plc_kicks, 0);
+    atomic_store(&g_plc_first_kick_ms, 0); atomic_store(&g_plc_busy, !strcmp(mode, "plcbusy"));
+    atomic_store(&g_plc_draw, 0); atomic_store(&g_plc_feed_stop, 0);
+    const int feed = !strcmp(mode, "plcmix") || !strcmp(mode, "plcwarm"), trickle = !strcmp(mode, "plctrickle");
+    pthread_t feeder;
+    const int64_t t0 = now_ms();
+    nvk_warm_start();
+    if (feed) assert(pthread_create(&feeder, NULL, plc_feed, NULL) == 0);
+    if (strcmp(mode, "plcwarm") && !trickle) { atomic_fetch_add(&g_plc_created, 40); atomic_store(&g_plc_draw, 40); }
+    for (int64_t next = t0 + 300; now_ms() - t0 < 9500; usleep(10000))
+        if (trickle && now_ms() >= next) { next += 300; atomic_fetch_add(&g_plc_created, 1); atomic_fetch_add(&g_plc_draw, 1); }
+    if (feed) { atomic_store(&g_plc_feed_stop, 1); pthread_join(feeder, NULL); }
+    const int64_t first = atomic_load(&g_plc_first_kick_ms), dt = first ? first - t0 : -1;
+    printf("驱动缓存成批写出（%s）：叫写出 %d 次，首次在开局后 %lld 毫秒\n", mode, atomic_load(&g_plc_kicks), (long long)dt);
+    if (!strcmp(mode, "plc") || !strcmp(mode, "plcmix")) {
+        assert(atomic_load(&g_plc_kicks) == 1 && "plc burst: one early driver cache write");
+        assert(dt >= 0 && dt < 1000);
+    } else if (trickle) {
+        assert(atomic_load(&g_plc_kicks) == 2 && "plc trickle: a write every 5 s while first-use builds keep coming");
+        assert(dt >= 1000 && dt < 2500);
+    } else {
+        assert(atomic_load(&g_plc_kicks) == 0);
+    }
+    assert(nvk_warm_stop() == 0);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);   // 断言跳 abort 时不丢读数行（负对照要看到真实的 Stop 耗时）
     g_nvn_diag = getenv("NVK_TEST_LONGFRAME") ? NVN_DIAG_LONGFRAME : 0;
@@ -666,6 +732,7 @@ int main(void) {
     const char *gfx = getenv("NVK_TEST_LIBPACK_GFX");
     if (gfx) { t_libpack_gfx(!strcmp(gfx, "stop")); return 0; }
     const char *burst = getenv("NVK_TEST_BURST");
+    if (burst && !strncmp(burst, "plc", 3)) { t_plc(burst); printf("nvk warm scheduler test: ok（驱动缓存 %s）\n", burst); return 0; }
     if (burst) { t_burst(burst); printf("nvk warm scheduler test: ok（成批落盘 %s）\n", burst); return 0; }
     if (getenv("NVK_TEST_PROGRESS")) { t_progress(); printf("nvk warm scheduler test: ok（进度）\n"); return 0; }
     if (getenv("NVK_TEST_PROGRESS_RACE")) { t_progress_race(); printf("nvk warm scheduler test: ok（进度并发）\n"); return 0; }

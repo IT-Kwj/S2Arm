@@ -31,11 +31,32 @@ NVK_TEST_BURST=on "$tmp/t"                   # ⑩ 成批新配方：开局 5 �
 NVK_TEST_BURST=off "$tmp/t"                  # ⑩ 开关 nvk_warm_burst_save=0：10 秒前不提前落盘
 NVK_TEST_BURST=prog "$tmp/t"                 # ⑩ 新内容在程序清单（管线 0 条）：同样提前落一次
 NVK_TEST_BURST=hot "$tmp/t"                  # ⑩ 只是反复使用（热度变、载荷不变）：不提前落盘
+NVK_TEST_BURST=plc "$tmp/t"                  # ⑪ 驱动管线缓存：一批新管线安静 2 秒后叫后端写出一次，不等建下一条
+NVK_TEST_BURST=plcmix "$tmp/t"               # ⑪ 预热线程同时一直在建（真机冷局）：绘制路径那批照样叫 1 次
+NVK_TEST_BURST=plcwarm "$tmp/t"              # ⑪ 只有预热线程建、绘制路径 0 条：不叫
+NVK_TEST_BURST=plctrickle "$tmp/t"           # ⑪ 绘制路径一直零星新建、从不安静（真机首遇一批拖十几秒）：每 5 秒叫一次，9.5 秒内 2 次
+NVK_TEST_BURST=plcoff "$tmp/t"               # ⑪ 开关 nvk_warm_burst_save=0：不叫
+NVK_TEST_BURST=plcbusy "$tmp/t"              # ⑪ 后端正在写：不叫第二份
 # ⑩ 负对照：判据恒不到（只靠周期落盘）→ on 必须红在「one early save」
 "$cc_bin" "${CFLAGS[@]}" -DNVN_WARM_NEG_NO_BURST -o "$tmp/t_noburst" "$android/tests/nvn_warm_test.c" "$android/native/nvn/nvn_warm.c"
 if NVK_TEST_BURST=on "$tmp/t_noburst" > "$tmp/noburst.log" 2>&1; then echo "负对照失效：去掉成批落盘后 ⑩ 仍绿" >&2; exit 1; fi
 grep -q "one early save" "$tmp/noburst.log" || { cat "$tmp/noburst.log" >&2; echo "负对照红在别处" >&2; exit 1; }
 echo "负对照·预期：PASS: 去掉成批落盘 → ⑩ 红在 one early save"
+if NVK_TEST_BURST=plc "$tmp/t_noburst" > "$tmp/noplc.log" 2>&1; then echo "负对照失效：去掉成批判据后 ⑪ 仍绿" >&2; exit 1; fi
+grep -q "one early driver cache write" "$tmp/noplc.log" || { cat "$tmp/noplc.log" >&2; echo "负对照红在别处" >&2; exit 1; }
+echo "负对照·预期：PASS: 去掉成批判据 → ⑪ 红在 one early driver cache write"
+# ⑪ 负对照：数经缓存建出的总数（第一版的写法，真机冷局一次没叫）→ plcmix 必须红在「one early driver cache write」
+sed 's/const uint64_t draws = pc\[NVK_PIPE_GFX_DRAW\].created + pc\[NVK_PIPE_COMPUTE_DRAW\].created;/const uint64_t draws = st.created;/' "$android/native/nvn/nvn_warm.c" > "$tmp/nvn_warm_total.c"
+cmp -s "$android/native/nvn/nvn_warm.c" "$tmp/nvn_warm_total.c" && { echo "负对照没改到源码（锚点变了）" >&2; exit 1; }
+"$cc_bin" "${CFLAGS[@]}" -o "$tmp/t_total" "$android/tests/nvn_warm_test.c" "$tmp/nvn_warm_total.c"
+if NVK_TEST_BURST=plcmix "$tmp/t_total" > "$tmp/total.log" 2>&1; then echo "负对照失效：数总数时 plcmix 仍绿" >&2; exit 1; fi
+grep -q "one early driver cache write" "$tmp/total.log" || { cat "$tmp/total.log" >&2; echo "负对照红在别处" >&2; exit 1; }
+echo "负对照·预期：PASS: 数经缓存建出总数 → ⑪ plcmix 红在 one early driver cache write"
+# ⑪ 负对照：等这批安静 2 秒（第二版的写法，真机 pb_C4 批尾没写进去）→ plctrickle 必须红在「a write every 5 s」
+"$cc_bin" "${CFLAGS[@]}" -DWARM_PLC_QUIET_MS=2000 -o "$tmp/t_quiet" "$android/tests/nvn_warm_test.c" "$android/native/nvn/nvn_warm.c"
+if NVK_TEST_BURST=plctrickle "$tmp/t_quiet" > "$tmp/quiet.log" 2>&1; then echo "负对照失效：等安静时 plctrickle 仍绿" >&2; exit 1; fi
+grep -q "a write every 5 s" "$tmp/quiet.log" || { cat "$tmp/quiet.log" >&2; echo "负对照红在别处" >&2; exit 1; }
+echo "负对照·预期：PASS: 等这批安静 → ⑪ plctrickle 红在 a write every 5 s"
 # ⑩ 负对照：只数管线新配方（不数程序清单载荷变更）→ prog 必须红在「one early save」
 sed 's/const uint64_t news = ps.changed + qs.recorded;/const uint64_t news = qs.recorded;/' "$android/native/nvn/nvn_warm.c" > "$tmp/nvn_warm_pipeonly.c"
 cmp -s "$android/native/nvn/nvn_warm.c" "$tmp/nvn_warm_pipeonly.c" && { echo "负对照没改到源码（锚点变了）" >&2; exit 1; }
