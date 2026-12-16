@@ -229,7 +229,7 @@ static void check_rect_union(void) {
     free(l.r);
 }
 // 和贴图的脏页检查一样，从头向后查。不能跨过未映射或不可读的中间页，
-// 下次检查要重新看权限。用查询次数衡量连续大块，避免依赖测试机时钟频率。
+// 下次检查要重新看权限。用查询次数衡量连续大块，避免依赖机器时钟频率。
 static void test_ph_window(void) {
     const size_t pg = nvn_dirty_page_size(), size = pg * 96;
     uint8_t *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
