@@ -735,17 +735,17 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         //   拿来的批不编，但照它的源码 MB 计进度（Tick）：原先不计，热缓存全拿来时计数停在「0/1」十几分钟（12-06 #2647 Windows，回填 1559 批 763 秒），玩家当卡住取消。Mb 仍只算要编的（决定放宽路数）
         look.Dispose();   // 准备段到此结束（活动记录先报它结束，再由编批库计数接上）
         int Mb(long n) => (int)Math.Max(1, (n + (1 << 20) - 1) >> 20);
-        var jobs = reuse.Values.Select(h => (Run: (Action)(() => Reused(h, false)), Mb: 0, Tick: Mb(h.Keys.Sum(k => plan.Len[k])), Name: "reused " + h.Name)).Concat(vinReuse.Values.Select(h => (Run: (Action)(() => Reused(h, true)), Mb: 0, Tick: Mb(h.Keys.Sum(k => Unity.PyLen(vinSrc[k]))), Name: "reused vin " + h.Name)))
-            .Concat(units.Select(b => (Run: (Action)(() => OneBatch(b)), Mb: Mb(b.Sum(k => plan.Len[k])), Tick: Mb(b.Sum(k => plan.Len[k])), Name: $"u{Dg(b[0])} ({b.Count} keys)"))).Concat(vinPlanOrder.Select(b => (Run: (Action)(() => VinOne(b)), Mb: Mb(b.Sum(k => Unity.PyLen(vinSrc[k]))), Tick: Mb(b.Sum(k => Unity.PyLen(vinSrc[k]))), Name: $"vin {Dg(b[0])} ({b.Count} keys)"))).ToList();
+        var jobs = reuse.Values.Select(h => (Run: (Action)(() => Reused(h, false)), Mb: 0, Len: 0L, Tick: Mb(h.Keys.Sum(k => plan.Len[k])), Name: "reused " + h.Name)).Concat(vinReuse.Values.Select(h => (Run: (Action)(() => Reused(h, true)), Mb: 0, Len: 0L, Tick: Mb(h.Keys.Sum(k => Unity.PyLen(vinSrc[k]))), Name: "reused vin " + h.Name)))
+            .Concat(units.Select(b => (Run: (Action)(() => OneBatch(b)), Mb: Mb(b.Sum(k => plan.Len[k])), Len: b.Sum(k => plan.Len[k]), Tick: Mb(b.Sum(k => plan.Len[k])), Name: $"u{Dg(b[0])} ({b.Count} keys)"))).Concat(vinPlanOrder.Select(b => (Run: (Action)(() => VinOne(b)), Mb: Mb(b.Sum(k => Unity.PyLen(vinSrc[k]))), Len: b.Sum(k => Unity.PyLen(vinSrc[k])), Tick: Mb(b.Sum(k => Unity.PyLen(vinSrc[k]))), Name: $"vin {Dg(b[0])} ({b.Count} keys)"))).ToList();
         int lanes = jobs.Any(j => j.Mb > 0) ? LiveLanes("编批库") : NJ; using var wide = Metal.Widen(lanes, jobs.Any(j => j.Mb > 0) ? "编批库" : null);   // 全拿缓存（没有要编的批）不读内存、不打行；先于 Ticker：活动记录报放宽后的路数
         using var tk = new Ticker("直连库·编批库（MB）", jobs.Sum(j => j.Tick));
         // 一项编了很久当场记一行（0400A3A01EE4C000 Windows 出包：编批库一小时一批都没编完、被无进展看门狗停掉，日志里一行都没有，定不了是哪批）
         var mg = new MemGate("编批库");
-        var took = new ConcurrentBag<(double S, int Mb)>(); var wall = Stopwatch.StartNew();
+        var took = new ConcurrentBag<(double S, long Len)>(); var wall = Stopwatch.StartNew();
         Parallel.ForEach(InOrder(jobs), new ParallelOptions { MaxDegreeOfParallelism = Pool(lanes) }, j =>
         {
             var sw = Stopwatch.StartNew(); mg.Run(j.Mb, j.Name, j.Run); tk.Step(j.Tick);
-            if (j.Mb > 0) took.Add((sw.Elapsed.TotalSeconds, j.Mb));
+            if (j.Mb > 0) took.Add((sw.Elapsed.TotalSeconds, j.Len));
             if (sw.Elapsed.TotalSeconds >= SlowJobS) Say($"[unity] slow: {j.Name}, {j.Mb} MB, {sw.Elapsed.TotalSeconds:F0} s");
         });   // 大的先编；拼源码与回填在多出的那些线程里做，Metal 不断粮
         mg.Report();
@@ -764,15 +764,15 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         return new Dictionary<string, string>(failed, StringComparer.Ordinal);
     }
     /// <summary>编批库一行分布（12-16：手机冷跑段 7 41 分钟、编批库占大头，只有总时长定不了先压哪里）：要编的批数、每批用时 p50 / p90 / 最长、
-    ///   源码 MB 合计、本段墙钟、各批用时之和 ÷ 墙钟 = 平均在途几批（每批计时含等编译闸：线程池比编译闸宽一倍，12-16 实机读到 11.99 > 6 路即此；真在编几路 = 编译器调用 ÷ 墙钟）。
+    ///   源码合计（各批源码码点数之和，MSL 是 ASCII，= 字节；12-16 前按每批向上取整到整 MB、至少 1 MB 记，小批多的款虚高约 2.4 倍）、本段墙钟、各批用时之和 ÷ 墙钟 = 平均在途几批（每批计时含等编译闸：线程池比编译闸宽一倍，12-16 实机读到 11.99 > 6 路即此；真在编几路 = 编译器调用 ÷ 墙钟）。
     ///   took 是要编的批（拿来的不算），reused 是拿来的批数</summary>
-    internal static string BatchSpread((double S, int Mb)[] took, double wallS, int lanes, int reused)
+    internal static string BatchSpread((double S, long Len)[] took, double wallS, int lanes, int reused)
     {
         if (took.Length == 0) return $"[编批库分布] 要编 0 批、拿来 {reused} 批：没有要编的";
         var s = took.Select(t => t.S).OrderBy(x => x).ToArray();
         double P(double q) => s[Math.Min(s.Length - 1, (int)Math.Floor(q * (s.Length - 1) + 0.5))];
         double sum = s.Sum();
-        return $"[编批库分布] 要编 {s.Length} 批（源码 {took.Sum(t => (long)t.Mb)} MB）、拿来 {reused} 批；每批（备源码 + 等编译闸 + 编，线程池比编译闸宽一倍）p50 {P(0.5):F1} 秒、p90 {P(0.9):F1} 秒、最长 {s[^1]:F1} 秒；"
+        return $"[编批库分布] 要编 {s.Length} 批（源码 {took.Sum(t => t.Len) / 1048576.0:F1} MB）、拿来 {reused} 批；每批（备源码 + 等编译闸 + 编，线程池比编译闸宽一倍）p50 {P(0.5):F1} 秒、p90 {P(0.9):F1} 秒、最长 {s[^1]:F1} 秒；"
              + $"墙钟 {wallS:F1} 秒、各批用时之和 {sum:F1} 秒 → 平均在途 {(wallS > 0 ? sum / wallS : 0):F2} 批（编译闸 {lanes} 路；真在编几路看「[分段] 编批库」行的编译器调用 ÷ 墙钟）";
     }
     /// <summary>编批库的大对象闸（12-09）：同时在编的批按「源码 MB × 每 MB 工作集」占预算，超了就等别的批编完再开，路数随托管堆余量走。
