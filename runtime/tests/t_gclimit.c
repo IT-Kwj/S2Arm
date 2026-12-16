@@ -12,7 +12,7 @@ static uint64_t g_later;   // 快照落点护栏放掉后的最大一块（0 = �
 void s2a_low_holes_unguarded(uint64_t *largest) { *largest = g_later > g_largest ? g_later : g_largest; }
 
 // 出包选档（12-08）：初始化回调里看到的那组变量
-static int g_init_calls; static char g_init_total[32], g_init_soh[32], g_init_loh[32], g_init_poh[32], g_init_cons[32];
+static int g_init_calls; static char g_init_total[32], g_init_soh[32], g_init_loh[32], g_init_poh[32], g_init_cons[32], g_init_gen0[32];
 static int bad;
 #define CHECK(c, ...) do { if (!(c)) { printf("✗ "); printf(__VA_ARGS__); printf("\n"); bad++; } } while (0)
 static const char *const vars[] = {"DOTNET_GCHeapHardLimit", "DOTNET_GCHeapHardLimitPercent", "DOTNET_GCHeapHardLimitSOH", "DOTNET_GCHeapHardLimitLOH", "DOTNET_GCHeapHardLimitPOH"};
@@ -25,6 +25,7 @@ static void init_probe(void) {
     snprintf(g_init_loh, sizeof g_init_loh, "%s", ev("DOTNET_GCHeapHardLimitLOH"));
     snprintf(g_init_poh, sizeof g_init_poh, "%s", ev("DOTNET_GCHeapHardLimitPOH"));
     snprintf(g_init_cons, sizeof g_init_cons, "%s", ev("DOTNET_GCConserveMemory"));
+    snprintf(g_init_gen0, sizeof g_init_gen0, "%s", ev("DOTNET_GCgen0size"));
 }
 void s2a_gc_limit_for_pack_reset(void);   // gclimit.c 只单测用：运行时初始化不可逆，生产里没有复位
 
@@ -114,6 +115,8 @@ int main(void) {
             ev("DOTNET_GCHeapHardLimit"), ev("DOTNET_GCHeapHardLimitSOH"), ev("DOTNET_GCHeapHardLimitLOH"), ev("DOTNET_GCHeapHardLimitPOH"));
       CHECK(!strcmp(g_init_cons, "5") && !strcmp(ev("DOTNET_GCConserveMemory"), "-"),
             "出包初始化时应带 DOTNET_GCConserveMemory=5、返回后不留（游戏局运行时不受影响），实 初始化时 %s / 返回后 %s", g_init_cons, ev("DOTNET_GCConserveMemory"));
+      CHECK(!strcmp(g_init_gen0, "4000000") && !strcmp(ev("DOTNET_GCgen0size"), "-"),
+            "出包初始化时应带 DOTNET_GCgen0size=4000000（0 代 64 MB）、返回后不留，实 初始化时 %s / 返回后 %s", g_init_gen0, ev("DOTNET_GCgen0size"));
       s2a_gc_limit_for_pack(init_probe);
       CHECK(g_init_calls == 1, "第二次调：运行时已初始化，回调不应再被调，实 %d", g_init_calls); }
     // 原先一个变量都没有：出包设的那组在返回后要全部不存在
@@ -134,6 +137,12 @@ int main(void) {
       CHECK(!strcmp(g_init_cons, "0") && !strcmp(ev("DOTNET_GCConserveMemory"), "0"), "外部已设 GCConserveMemory=0：应照用、返回后仍 0，实 初始化时 %s / 返回后 %s",
             g_init_cons, ev("DOTNET_GCConserveMemory"));
       unsetenv("DOTNET_GCConserveMemory"); }
+    // 外部已设 DOTNET_GCgen0size：照用不改，返回后仍是外部那个值
+    { clear(); setenv("DOTNET_GCgen0size", "1000000", 1); g_largest = 6144 * MBy; g_later = 0; s2a_gc_limit_for_pack_reset();
+      s2a_gc_limit_for_pack(init_probe);
+      CHECK(!strcmp(g_init_gen0, "1000000") && !strcmp(ev("DOTNET_GCgen0size"), "1000000"), "外部已设 GCgen0size=1000000：应照用、返回后仍是它，实 初始化时 %s / 返回后 %s",
+            g_init_gen0, ev("DOTNET_GCgen0size"));
+      unsetenv("DOTNET_GCgen0size"); }
     s2a_gc_limit_for_pack_reset();
     clear();
     printf("%s t_gclimit：%d 处不符（四档门槛 12 例、两数判据 10 例、各档设变量、外部指定不改、出包余量 11 例、出包选档与变量还原 4 组）\n", bad ? "✗" : "✓", bad);

@@ -94,13 +94,17 @@ void s2a_gc_limit_apply(void) {
 static int g_pack_done;
 // 出包库运行时初始化（12-09）：另带 DOTNET_GCConserveMemory=5（大对象堆碎片超过约 5% 时 2 代 GC 顺手压缩它；大对象堆默认不压缩）。
 //   Mac 判官一款大型 3D 游戏：直连库翻译段每键 MB 级大数组进大对象堆，段末大对象堆 499 MB 里碎片 480；带上后段末 56 MB、碎片 29。
-//   外部已设就照用；初始化后还原（同进程游戏局那份运行时不受影响）
+//   12-16 再带 DOTNET_GCgen0size=4000000（0 代预算 64 MB，数值十六进制）：工作站 GC 在分堆上限下 0 代预算只有 10 MB（GC 配置行 GCGen0MaxBudget=10485760），
+//   直连库翻译每键分配 3–8 MB，几乎每键一次 0 代回收、连带大量 1 代。Mac 同款 GC 配置跑一款游戏 19612 键翻译段：0/1/2 代 10745/3784/921 → 2527/1721/997 次、
+//   暂停 37.1 → 14.1 秒、段墙钟 161 → 140 秒；0 代 64 MB 在三档 SOH 上限（384 / 1024 / 1536 MB）里都放得下。
+//   两个都是外部已设就照用；初始化后还原（同进程游戏局那份运行时不受影响）
 static void pack_init(void (*nx_init)(void)) {
     if (!nx_init) { LOG("【红】出包 GC 上限：没有出包库的初始化入口，运行时将按这组变量起"); return; }
-    const char *cv = getenv("DOTNET_GCConserveMemory"); char *old = cv ? strdup(cv) : NULL;
-    if (!old) setenv("DOTNET_GCConserveMemory", "5", 1);
+    static const char *const nv[2][2] = {{"DOTNET_GCConserveMemory", "5"}, {"DOTNET_GCgen0size", "4000000"}};
+    int mine[2];
+    for (int i = 0; i < 2; i++) { mine[i] = getenv(nv[i][0]) == NULL; if (mine[i]) setenv(nv[i][0], nv[i][1], 1); }
     nx_init();
-    if (old) free(old); else unsetenv("DOTNET_GCConserveMemory");
+    for (int i = 0; i < 2; i++) if (mine[i]) unsetenv(nv[i][0]);
 }
 void s2a_gc_limit_for_pack(void (*nx_init)(void)) {
     if (g_pack_done) { LOG("出包 GC 上限：出包库运行时已初始化，沿用（不再重选）"); return; }
