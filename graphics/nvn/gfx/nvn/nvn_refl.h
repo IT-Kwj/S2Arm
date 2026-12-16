@@ -25,6 +25,7 @@ enum { NVN_REFL_PUSH_SLOTS = 8, NVN_REFL_PUSH_BYTES = 256 };   // SBUFQ bounds: 
 //   implementation (MIT) the reference port nvn_refl.h TEXP / SAMPP): one argument buffer entry, the GPU address of the table the replay keeps for the element type dtt / dpf and the pool bound at the draw
 //   (nvn_mtl.m pool_gpu), laid out as DMSH_POOL_HEAD bytes of head (the bound n, the read bitmap's address) and then one 8-byte resource ID per ID. Buffer textures keep TEXD's slot arrays
 #define DMSH_POOL_HEAD 16   // = Dsh.cs POOL_HEAD: uint n, 4 bytes of padding, ulong address of the read bitmap (bit i of 32-bit word i / 32: a shader read texture ID i, Dsh.cs POOL_MARK / nvn_mtl.m pool_seen_scan)
+#define DMSH_POOL_EXACT_OFF 2228224   // = Dsh.cs POOL_EXACT_OFF: the "read at its own size" bitmap (dm_pool_mark_x: .read / size queries / writes) starts this many bytes after the read bitmap a table names; = (1 + POOL_TABS) × POOL_SEEN_WORDS × 4 (nvn_mtl.m asserts it)
 // IMGU: an image whose handle is in a uniform buffer (uniform slot r, byte off; the texture ID is the low 20 bits of that word, as TBUFU; No Man's Sky 11-05). rw as IMG
 // TBUFU: a buffer texture whose handle is in a uniform buffer (uniform slot r, byte off; Ryujinx ReadPackedId: the texture ID is the low 20 bits of that word, a buffer texture takes no sampler)
 // SAMPI: the sampler ID is a constant in the shader (reg = the ID; Ryujinx's SeparateConstantSamplerHandle: the handle ORs a constant sampler into a bound texture, Monster Hunter Rise)

@@ -29,7 +29,7 @@ static unsigned checks, fails;
 #define VERIFY(c, ...) do { checks++; int ok_ = !!(c); if (!ok_) fails++; printf("%s ", ok_ ? "PASS" : "FAIL"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)
 enum { MEM = 256 << 20, IO_OFF = 0x1000 };   // ⑲ 再要约 67 MB
 static uint8_t *memory; static pool_t *pool; static size_t mem_next = 0x100000;
-static tex_t texs[410];
+static tex_t texs[420];
 
 static tex_t *texture_ex(int id, uint32_t w, uint32_t h, int flags, float val) {   // 每个纹素 = val
     tex_t *t = &texs[id]; memset(t, 0, sizeof *t); t->magic = MAGIC('T', 'E', 'X', 0); t->serial = nvn_new_serial();
@@ -42,6 +42,33 @@ static tex_t *texture_ex(int id, uint32_t w, uint32_t h, int flags, float val) {
     return t;
 }
 static tex_t *texture(int id, uint32_t w, uint32_t h, int flags) { return texture_ex(id, w, h, flags, (float)id + 0.5f); }
+// 带 mip 的：第 k 级每个纹素 = id + 0.5 + k（替身读到的是哪一级，读数就说出来）
+static tex_t *texture_mip(int id, uint32_t w, uint32_t h, uint32_t levels) {
+    tex_t *t = &texs[id]; memset(t, 0, sizeof *t); t->magic = MAGIC('T', 'E', 'X', 0); t->serial = nvn_new_serial();
+    t->d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_R32F, .width = w, .height = h, .depth = 1, .levels = levels};
+    nvn_tex_layout(&t->d, &t->L); REQUIRE(t->L.size);
+    size_t off = (mem_next + 0xffff) & ~(size_t)0xffff; REQUIRE(off + t->L.size <= MEM); mem_next = off + t->L.size;
+    t->pool = pool; t->off = (int64_t)off; t->mem = pool->mem + off;
+    for (uint32_t k = 0; k < levels; k++) {
+        uint64_t a = nvn_tex_level_offset(&t->d, k), b = k + 1 < levels ? nvn_tex_level_offset(&t->d, k + 1) : t->L.size; REQUIRE(a < b && b <= t->L.size);
+        float *p = (float *)(memory + off + a); for (uint64_t i = 0; i < (b - a) / 4; i++) p[i] = (float)id + 0.5f + (float)k;
+    }
+    nvn_be_tex_init(t); nvn_be_reg_tex(id, t, NULL);
+    return t;
+}
+// 回收那次提交：登记着的全记成这次提交刚用过，只有 idle 里那几张（按贴图：同一序号的各编号）记成很久以前用过、读过；时钟钉在 1 小时后
+static void empty_sub(void);
+// 钉住时钟到一小时后提交一次：登记的编号都记刚用过，只有序号 sers 的编号链闲置（游戏已释放对象的贴图 texs[].serial 已清零，按序号给）
+static void reclaim_sub_ser(const uint64_t *sers, int ni) {
+    g_reclaim_clock = reclaim_now() + 3600ull * 1000000000ull;
+    os_unfair_lock_lock(&g_rmu);
+    for (int i = 0; i < g_ntreg; i++) if (g_treg[i].ok) g_treg[i].used = g_fence + 1;
+    for (int j = 0; j < ni; j++) for (int h = (int)(uintptr_t)nvn_hm_get(&g_treg_ser, &sers[j]); h; h = g_treg[h - 1].ser_next) { g_treg[h - 1].used = 1; g_treg[h - 1].rd_ns = 1; }
+    os_unfair_lock_unlock(&g_rmu);
+    g_reclaim_next = 0; empty_sub();
+    g_reclaim_clock = 0;
+}
+static void reclaim_sub(const int *idle, int ni) { uint64_t s[8]; for (int j = 0; j < ni && j < 8; j++) s[j] = texs[idle[j]].serial; reclaim_sub_ser(s, ni < 8 ? ni : 8); }
 // 这次提交里贴图池表（基址 0）第 tid 项：直接经 pool_gpu 取（不派发）
 static uint64_t table_entry(int tid, int unused, uint64_t *gpu) {
     (void)unused; const pool_tab *tp = NULL; for (int i = 0; i < POOL_TABS; i++) if (g_ptab[i].used && !g_ptab[i].samp && g_ptab[i].base == 0) tp = &g_ptab[i];
@@ -89,6 +116,24 @@ static NSString *const POOL_SRC =
      "    for (int k = 0; k < 4; k++) {\n        uint t = min(h[k] & 1048575u, 1048575u), s = min(h[k] >> 20u, 4095u);\n"
      "        r[k] = (&spvDescriptorSet0.cp_t2d_cb0_40000000->e[0])[dm_pool_mark(spvDescriptorSet0.cp_t2d_cb0_40000000, min(uint(t), spvDescriptorSet0.cp_t2d_cb0_40000000->n))]"
      ".sample((&spvDescriptorSet0.cp_s_cb0_40000000->e[0])[min(uint(s), spvDescriptorSet0.cp_s_cb0_40000000->n)], float2(0.5), level(0.0)).x;\n    }\n"
+     "    spvDescriptorSet0.cp_s0[1] = as_type<uint4>(r);\n}\n";
+// 按原尺寸读（Dsh.cs 改写成 dm_pool_mark_x：.read / 取尺寸 / 写）：已读位之外再在 DMSH_POOL_EXACT_OFF 之后置「要原尺寸」位；读第 0 级 (0, 0) 纹素
+static NSString *const EXACT_SRC =
+    @"template<typename P> static inline __attribute__((always_inline)) uint dm_pool_mark(constant P* p, uint i)\n{\n"
+     "    device uint* w = reinterpret_cast<device uint*>(p->seen) + (i >> 5);\n    uint b = 1u << (i & 31u);\n"
+     "    if (!(*w & b)) atomic_fetch_or_explicit(reinterpret_cast<device atomic_uint*>(w), b, memory_order_relaxed);\n    return i;\n}\n\n"
+     "template<typename P> static inline __attribute__((always_inline)) uint dm_pool_mark_x(constant P* p, uint i)\n{\n"
+     "    device uint* w = reinterpret_cast<device uint*>(p->seen + 2228224ul) + (i >> 5);\n    uint b = 1u << (i & 31u);\n"
+     "    if (!(*w & b)) atomic_fetch_or_explicit(reinterpret_cast<device atomic_uint*>(w), b, memory_order_relaxed);\n    return dm_pool_mark(p, i);\n}\n\n"
+     "struct spvPool_cp_t2d_cb0_40000000\n{\n    uint n;\n    ulong seen;\n    array<texture2d<float>, 1> e;\n};\n\n"
+     "struct spvPool_cp_s_cb0_40000000\n{\n    uint n;\n    ulong seen;\n    array<sampler, 1> e;\n};\n\n"
+     "struct spvDescriptorSetBuffer0\n{\n    device uint4* cp_s0 [[id(0)]];\n    constant spvPool_cp_t2d_cb0_40000000* cp_t2d_cb0_40000000 [[id(1)]];\n"
+     "    constant spvPool_cp_s_cb0_40000000* cp_s_cb0_40000000 [[id(2)]];\n};\n\n"
+     "kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]], uint3 gid [[thread_position_in_grid]])\n{\n"
+     "    if (gid.x != 0) return;\n    uint4 h = spvDescriptorSet0.cp_s0[0]; float4 r;\n"
+     "    for (int k = 0; k < 4; k++) {\n        uint t = min(h[k] & 1048575u, 1048575u);\n"
+     "        r[k] = (&spvDescriptorSet0.cp_t2d_cb0_40000000->e[0])[dm_pool_mark_x(spvDescriptorSet0.cp_t2d_cb0_40000000, min(uint(t), spvDescriptorSet0.cp_t2d_cb0_40000000->n))]"
+     ".read(uint2(0), 0).x;\n    }\n"
      "    spvDescriptorSet0.cp_s0[1] = as_type<uint4>(r);\n}\n";
 // 旧语义：32 项槽位数组（TEXD / SAMPD），下标夹到 31
 static NSString *const SLOT_SRC =
@@ -383,9 +428,9 @@ int main(void) { @autoreleasepool {
                (unsigned long long)(s1 - s0), (unsigned long long)(d1 - d0), (long long)(s2 - s1), (unsigned long long)(d2 - d1), nb0, (long long)(s3 - s1), (long long)d3 - (long long)d2);
     }
     // ⑮ 内存吃紧时放掉闲置的活对象贴图（#1386，nvn_mtl.m tex_idle_reclaim）。期望按语义手写：
-    //    150 闲置、存储没被 GPU 写过、不在池表里 → 被放（序号表里没了）；151 闲置但存储上有 GPU 写记录 → 留；152 刚用过 → 留；153 只经池表读过（登记在池表里，GPU 随时会读）→ 留；
-    //    放了 1 张；再经池读 150 → 从游戏内存重建，读得 150.50。余量充足（不设假余量）时什么都不放。
-    //    负对照：去掉 GPU 写判断 → 151 被放、红；去掉池表判断 → 池表那张被放、红；去掉闲置判断 → 152 被放、红
+    //    150 闲置、存储没被 GPU 写过、不在池表里 → 被放（序号表里没了）；151 闲置但存储上有 GPU 写记录 → 留；152 刚用过 → 留；153 只经池表读过（池表里的，4x4 没有尾段 mip：
+    //    换不成替身，整张放会让表项读占位，不放）→ 留；放了 1 张；再经池读 150 → 从游戏内存重建，读得 150.50。余量未知（不设假余量）时什么都不放。
+    //    闲置按时间（10 秒）：回收那次提交的时钟钉在 1 小时后。负对照：去掉 GPU 写判断 → 151 被放、红；池表里没尾段的也整张放 → 153 被放、红；去掉闲置判断 → 152 被放、红
     if (cs) {
         texture(150, 4, 4, 0); texture(151, 4, 4, 0); texture(152, 4, 4, 0);
         os_unfair_lock_lock(&g_rmu); REQUIRE(tex_by_id(150)); REQUIRE(tex_by_id(151)); REQUIRE(tex_by_id(152)); os_unfair_lock_unlock(&g_rmu);
@@ -395,22 +440,17 @@ int main(void) { @autoreleasepool {
         { __unsafe_unretained id o = tex_get(texs[pin].serial); id<MTLTexture> x = [o isKindOfClass:[NvPkg class]] ? ((NvPkg *)o)->tex : (id<MTLTexture>)o; REQUIRE(x && !x.buffer && tex_pinned((__bridge void *)x));
           uint64_t *rr = NULL, bb = 0; REQUIRE(gpw_stale(texs[pin].mem, texs[pin].L.size, &rr, &bb) == 0); free(rr); }
         empty_sub(); empty_sub(); empty_sub();
-        g_tex_idle_subs = 2;
-        os_unfair_lock_lock(&g_rmu);
-        for (int i = 0; i < g_ntreg; i++) if (g_treg[i].ok) g_treg[i].used = g_fence + 1;   // everything else counts as just used
-        g_treg[150].used = g_treg[151].used = 1; for (int h = (int)(uintptr_t)nvn_hm_get(&g_treg_ser, &texs[pin].serial); h; h = g_treg[h - 1].ser_next) g_treg[h - 1].used = 1;
-        os_unfair_lock_unlock(&g_rmu);
-        uint64_t n0 = g_reclaim_n; g_reclaim_next = 0; empty_sub();
+        uint64_t n0 = g_reclaim_n;
+        reclaim_sub((int[]){150, 151, pin}, 3);
         int quiet = (int)(g_reclaim_n - n0);   // 余量未知（Mac、没设假余量）：不放
-        os_unfair_lock_lock(&g_rmu); g_treg[150].used = g_treg[151].used = 1; for (int h = (int)(uintptr_t)nvn_hm_get(&g_treg_ser, &texs[pin].serial); h; h = g_treg[h - 1].ser_next) g_treg[h - 1].used = 1; os_unfair_lock_unlock(&g_rmu);   // 上一次提交里池表重走会把登记着的贴图记成刚用过
-        atomic_store(&g_mem_avail_fake, (int64_t)100 << 20); g_reclaim_next = 0; empty_sub();
+        atomic_store(&g_mem_avail_fake, (int64_t)100 << 20); reclaim_sub((int[]){150, 151, pin}, 3);
         int gone150 = !made(150), kept = made(151) && made(152) && made(pin); uint64_t dn = g_reclaim_n - n0;
         read4(cs, 150u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20);
         read4(cs, 150u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20);
         VERIFY(quiet == 0 && gone150 && kept && dn == 1 && near(out4[0], 150.5f) && made(150),
                "⑮ 闲置活对象贴图回收：余量未知时放 %d 张（期望 0）；余量 100 MB 时 150 放了 %d、151 / 152 / 池表 %d 都留 %d、共放 %llu 张（期望 1、1、1）；重建后读 150 得 %.2f（期望 150.50）",
                quiet, gone150, pin, kept, (unsigned long long)dn, out4[0]);
-        atomic_store(&g_mem_avail_fake, -1); g_tex_idle_subs = TEX_IDLE_SUBS;
+        atomic_store(&g_mem_avail_fake, -1);
     }
     // ⑯ #674：池表同提交滞留哑图 + 在途 GPU 缓冲原地覆写竞态（画面隔帧亮暗闪烁）
     if (cs) {
@@ -534,11 +574,12 @@ int main(void) { @autoreleasepool {
     }
         // ⑳–㉒ 池持有、可回收（#2269：游戏登记后释放贴图对象、只经池读；主机上池描述符照样有效）。手算：
         //   ⑳ 390 经池读过、建好后游戏释放对象 → 仍在序号表、不在已释放环、记为池持有；再读得 390.50
-        //   ㉑ 余量 100 MB、只有它闲置 → 被回收（序号表没了），池表那格是占位、下一次取表不建回来；之后第一次读得 0（占位）、第二次重建得 390.50
+        //   ㉑ 余量 100 MB、只有它闲置 → 被回收（序号表没了）；它 256x256 4 级、第 k 级纹素 390.5 + k，池表那格换成尾段替身（最长边 ≤ 64 的第 2 级起）、不是占位，
+        //      下一次取表不建回来；之后第一次读得 392.50（替身：第 2 级的真内容，不是 0）、第二次按游戏内存重建得 390.50
         //   ㉒ 编号 390 改登记别的贴图 → 旧序号不再池持有、不在序号表（真正放了）
         if (cs) {
             atomic_fetch_add(&g_cur_frame, 1); pool_walk_frame(); g_walk_spent = 0;
-            texture(390, 4, 4, 0);
+            texture_mip(390, 256, 256, 4);
             read4(cs, 390u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20); read4(cs, 390u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20);
             uint64_t ser = texs[390].serial; REQUIRE(ser && made(390));
             nvn_be_tex_release(&texs[390]);
@@ -546,23 +587,54 @@ int main(void) { @autoreleasepool {
             read4(cs, 390u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20); float r0 = out4[0];
             VERIFY(in_tab && !in_ghost && held && near(r0, 390.5f), "⑳ 池持有：释放对象后在序号表 %d、在已释放环 %d、池持有 %d（期望 1、0、1）；读得 %.2f（期望 390.50）", in_tab, in_ghost, held, r0);
             empty_sub(); empty_sub(); empty_sub();
-            g_tex_idle_subs = 2;
-            os_unfair_lock_lock(&g_rmu);
-            for (int i = 0; i < g_ntreg; i++) if (g_treg[i].ok) g_treg[i].used = g_fence + 1;
-            g_treg[390].used = 1;
-            os_unfair_lock_unlock(&g_rmu);
-            atomic_store(&g_mem_avail_fake, (int64_t)100 << 20); g_reclaim_next = 0; empty_sub();
-            atomic_store(&g_mem_avail_fake, -1); g_tex_idle_subs = TEX_IDLE_SUBS;
+            id<MTLTexture> h390 = tex_get(ser); NSUInteger lv390 = h390.mipmapLevelCount; uint64_t np0 = g_rcs.win_proxy;
+            atomic_store(&g_mem_avail_fake, (int64_t)100 << 20); reclaim_sub_ser(&ser, 1);
+            uint64_t np1 = g_rcs.win_proxy; int px390 = g_treg[390].px;
+            atomic_store(&g_mem_avail_fake, -1);
             pthread_mutex_lock(&g_smu); int gone = hm_get_id(&g_by_serial, &ser) == nil; pthread_mutex_unlock(&g_smu);
-            uint64_t e = table_entry(390, 0, NULL); int dummy = e == g_ptab[0].dummy;
+            uint64_t e = table_entry(390, 0, NULL); int dummy = e == g_ptab[0].dummy || !e;
             pthread_mutex_lock(&g_smu); int still_gone = hm_get_id(&g_by_serial, &ser) == nil; pthread_mutex_unlock(&g_smu);
             read4(cs, 390u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20); float r1 = out4[0];
             read4(cs, 390u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20); float r2 = out4[0];
-            VERIFY(gone && dummy && still_gone && near(r1, 0.0f) && near(r2, 390.5f),
-                   "㉑ 池持有的可回收：回收后不在序号表 %d、池表那格是占位 %d、取表后仍没建 %d（期望 1、1、1）；读到 %.2f、再读 %.2f（期望 0.00、390.50）", gone, dummy, still_gone, r1, r2);
+            VERIFY(gone && !dummy && still_gone && near(r1, 392.5f) && near(r2, 390.5f),
+                   "㉑ 池持有的可回收：回收后不在序号表 %d、池表那格是占位 %d、取表后仍没建 %d（期望 1、0、1）；读到 %.2f、再读 %.2f（期望 392.50 替身、390.50 重建）；诊断：主机级数 %lu、换替身 %llu、px %d、无尾段 %llu 要原尺寸 %llu 钉住 %llu",
+                   gone, dummy, still_gone, r1, r2, (unsigned long)lv390, (unsigned long long)(np1 - np0), px390, (unsigned long long)g_rcs.no_proxy, (unsigned long long)g_rcs.exact, (unsigned long long)g_rcs.pinned);
             texture(390, 4, 4, 0);
             pthread_mutex_lock(&g_smu); int held2 = nvn_hm_get(&g_pool_held, &ser) != NULL, in_tab2 = hm_get_id(&g_by_serial, &ser) != nil; pthread_mutex_unlock(&g_smu);
             VERIFY(!held2 && !in_tab2, "㉒ 登记换掉后旧序号真正放了：池持有 %d、在序号表 %d（期望 0、0）", held2, in_tab2);
+        }
+        // ㉒b 整池按读回收（方案 A，nvn_tex_reclaim.h 两端共用判据）：余量不低（假余量 100 GB）但在账超预算（假物理内存 1 MB × 125‰）→ 必须收。手算：
+        //   411：256x256 4 级、经采样读过、闲置 → 换尾段替身（第 2 级起），读得 413.50（411.5 + 2），记缺页 1 次、格号 411；再读按游戏内存整张重建得 411.50，换回 1 张
+        //   412：同样大小、经 .read 读过（dm_pool_mark_x：要原尺寸）、闲置 → 不换，「要原尺寸」计 ≥ 1，读得 412.50
+        //   413：同样大小、经采样读过、这次提交刚用过 → 不动，读得 413.50
+        //   负对照：超预算不收（只按余量）→ 411 仍在、读得 411.50，红；要原尺寸的也换 → 412 读到第 2 级 414.50，红；不按读时刻（池表重走算用）→ 411 不换，红
+        if (cs) {
+            NvShader *xs = shader(EXACT_SRC, refl, err, sizeof err); REQUIRE(xs);
+            uint64_t nl = g_rcs.next_log; g_rcs.next_log = ~0ull; g_rcs.win_miss = g_rcs.win_back = 0; g_rcs.nmiss_ids = 0;   // 这一段不打计数行（打行清本窗）
+            texture_mip(411, 256, 256, 4); texture_mip(412, 256, 256, 4); texture_mip(413, 256, 256, 4);
+            read4(cs, 411u | 1u << 20, 413u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20); read4(cs, 411u | 1u << 20, 413u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20);
+            read4(xs, 412u, 412u, 412u, 412u); read4(xs, 412u, 412u, 412u, 412u);
+            REQUIRE(made(411) && made(412) && made(413) && near(out4[0], 412.5f));
+            empty_sub();
+            nvn_reclaim_stat st0 = g_rcs; uint64_t e411 = table_entry(411, 0, NULL);
+            atomic_store(&g_mem_avail_fake, (int64_t)100 << 30); g_mem_total_fake = 1 << 20; g_tex_budget_pm = 125;
+            reclaim_sub((int[]){411, 412}, 2);
+            int pxa = g_treg[411].px; uint64_t live_a = g_px_live;
+            atomic_store(&g_mem_avail_fake, -1); g_mem_total_fake = 0; g_tex_budget_pm = -1;
+            int gone = !made(411), kept = made(412) && made(413); uint64_t p411 = table_entry(411, 0, NULL);
+            int proxied = p411 && p411 != e411 && p411 != g_ptab[0].dummy; int pxb = g_treg[411].px;
+            read4(cs, 411u | 1u << 20, 413u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20); float r1 = out4[0], r8 = out4[1];
+            read4(cs, 411u | 1u << 20, 413u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20); float r2 = out4[0];
+            read4(xs, 412u, 412u, 412u, 412u); float r7 = out4[0];
+            uint64_t miss = g_rcs.miss_all - st0.miss_all, back = g_rcs.win_back - st0.win_back;
+            int id_hit = 0; for (uint32_t i = 0; i < g_rcs.nmiss_ids; i++) id_hit |= g_rcs.miss_ids[i] == 411;
+            char line[480]; nvn_reclaim_stat cp = g_rcs; nvn_reclaim_line(line, sizeof line, &cp, 1, 125);
+            VERIFY(gone && kept && proxied && near(r1, 413.5f) && near(r8, 413.5f) && near(r2, 411.5f) && near(r7, 412.5f) && miss == 1 && id_hit && back == 1 && g_rcs.exact >= 1 &&
+                   g_rcs.budget == (1u << 20) / 1000 * 125 && strstr(line, "缺页 本窗 1 次（格号 411") && strstr(line, "[贴图回收]"),
+                   "㉒b 超预算必须收：411 放了 %d、412 / 413 留 %d、411 表项换替身 %d（期望 1、1、1）；读 411 得 %.2f（期望 413.50 替身）、413 得 %.2f（期望 413.50）、再读 411 得 %.2f（期望 411.50 重建）、"
+                   "412 得 %.2f（期望 412.50）；缺页 %llu 次、格号含 411 %d、换回 %llu 张、要原尺寸 %llu（期望 1、1、1、≥1）；预算 %llu B；计数行「%s」；诊断：回收后 px %d 替身在用 %llu、取表后 px %d",
+                   gone, kept, proxied, r1, r8, r2, r7, (unsigned long long)miss, id_hit, (unsigned long long)back, (unsigned long long)g_rcs.exact, (unsigned long long)g_rcs.budget, line, pxa, (unsigned long long)live_a, pxb);
+            g_rcs.next_log = nl;
         }
         // ㉓ 热贴图指纹预建（pool_hot.tsv）：冷贴图建表不预建，被着色器读过一次之后记录指纹；下一轮建表只预建命中的热贴图、冷贴图仍不建，且受内存余量门槛保护
         if (cs) {

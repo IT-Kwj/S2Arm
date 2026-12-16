@@ -4,7 +4,7 @@
 #   11-22 #2051（0100AD80208A8000）：8 支计算着色器的 cp_ib_cb0_40000000_（图像缓冲、格式空）原先只按 _cb0_40000000 收尾判，没改成池指针，
 #   反射成没有槽号的 img，宿主「B binding … has no resolved slot number」整支拒载，游戏发起的计算落空。
 # 期望按规则手写（不跑被测实现）：
-#   ① 图像缓冲池、格式空（名字以「_」收尾）→ 成员换成 constant spvPool_<名>* [[id(0)]]，写改成 (&…->e[0])[dm_pool_mark(…)]；反射 kind tex_pool、elem 原样
+#   ① 图像缓冲池、格式空（名字以「_」收尾）→ 成员换成 constant spvPool_<名>* [[id(0)]]，写改成 (&…->e[0])[dm_pool_mark_x(…)]（写是按原尺寸的用法：另置「要原尺寸」位，宿主回收不给它换尾段替身）；反射 kind tex_pool、elem 原样
 #   ② 2D 读写图像池、格式带下划线（rgb10_a2）→ 同上
 #   ③ 格式 r32ui 的图像缓冲池 → 同上
 #   ④ 负对照：同名形状但不够池长（32 项，POOL_MIN 33 以下）→ 原样
@@ -40,7 +40,7 @@ for (name, nm, el, ln, use, pooled), src, r, rf in zip(cases, srcs, res, refl):
     elif not pooled: err = None if out == src else '应原样，真结果改了'
     else:
         need = [f'constant spvPool_{nm}* {nm} [[id(0)]];', f'struct spvPool_{nm}\n{{\n    uint n;\n    ulong seen;\n    array<{el}, 1> e;\n}};',
-                f'(&spvDescriptorSet0.{nm}->e[0])[dm_pool_mark(spvDescriptorSet0.{nm}, ']
+                f'(&spvDescriptorSet0.{nm}->e[0])[dm_pool_mark_x(spvDescriptorSet0.{nm}, ']
         err = next((f'改写后缺 {m!r}' for m in need if m not in out), None)
         if err is None:
             b = rf.get('ok'); b = b[0] if isinstance(b, list) and b else b
@@ -67,7 +67,7 @@ ares = dshfn.batch([('pool_arrays', [s]) for s in asrcs])
 arefl = dshfn.batch([('reflect_detail', ['cs', r.get('ok'), {'sbufs': []}]) if isinstance(r.get('ok'), str) else ('reflect_detail', ['cs', '', {}]) for r in ares])
 for (name, nm, el, use, want_err), r, rf in zip(acases, ares, arefl):
     n += 1; out = r.get('ok'); got = rf.get('ok')
-    if not isinstance(out, str) or f'(&spvDescriptorSet0.{nm}->e[0])[dm_pool_mark(' not in out: err = f'池改写没发生：{str(out)[:120]}'
+    if not isinstance(out, str) or f'(&spvDescriptorSet0.{nm}->e[0])[dm_pool_mark_x(' not in out: err = f'池改写没发生：{str(out)[:120]}'
     elif want_err is None:
         b = got[0] if isinstance(got, list) and got else got
         err = None if isinstance(b, dict) and (b.get('kind'), b.get('elem')) == ('tex_pool', el) else f'反射 {got}，应 (tex_pool, {el})'

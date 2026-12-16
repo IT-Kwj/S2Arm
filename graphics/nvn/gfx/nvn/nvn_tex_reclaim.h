@@ -18,9 +18,9 @@
 #define NVN_TEX_RECLAIM_H
 #include <stdint.h>
 #include <stdlib.h>
+#include <stdio.h>
 
 enum {
-    NVN_RECLAIM_IDLE = 300,    // 闲置满这么多次提交才算候选（iOS 起用的值；30 帧下约 10 秒）
     NVN_RECLAIM_EVERY = 30,    // 每这么多次提交看一次余量
     NVN_RECLAIM_LOW_MB = 1536, // 余量门槛缺省值（iOS DM_NVN_RECLAIM_MB / 安卓 nvk_tex_reclaim_mb 可改；0 = 不按余量加速）
     NVN_RECLAIM_IDLE_MS = 10000,          // 最近一次被读起闲置满这么多毫秒才算候选（按时间）
@@ -54,10 +54,6 @@ static inline uint32_t nvn_reclaim_proxy_base(uint32_t w, uint32_t h, uint32_t d
     }
     return 0;
 }
-// 闲置够不够（按提交次数，旧判据；iOS 在换成按时间之前用）：now = 当前提交号，used = 最近一次取用时记的「提交号 + 1」（0 = 从没记过，按闲置算）
-static inline int nvn_reclaim_idle(uint64_t now, uint64_t used, uint64_t idle) {
-    return now + 1 - used >= idle;
-}
 
 typedef struct { uint64_t used, key, bytes; void *o; } nvn_reclaim_cand;   // key：端内认这张贴图的号（序号）；o：端内对象
 static inline int nvn_reclaim_cmp_(const void *a, const void *b) {
@@ -68,5 +64,35 @@ static inline int nvn_reclaim_cmp_(const void *a, const void *b) {
 // 最久没用的排在前面
 static inline void nvn_reclaim_sort(nvn_reclaim_cand *c, uint32_t n) {
     if (n > 1) qsort(c, n, sizeof *c, nvn_reclaim_cmp_);
+}
+// 常驻计数（两端同一份口径、同一行格式；本窗 = 上一行之后）。端内只管往里记数，打行用 nvn_reclaim_line
+typedef struct {
+    uint64_t budget, held, avail, total, proxies, next_log;   // proxies：替身在用张数（端内现数）
+    uint64_t win_full, win_proxy, win_bytes, win_miss, win_back, miss_all, no_proxy, exact, pinned, unmarked;
+    int miss_ids[8]; uint32_t nmiss_ids;   // 本窗缺页的格号（前 8 个）
+} nvn_reclaim_stat;
+// 记一次缺页（格号 id）
+static inline void nvn_reclaim_miss(nvn_reclaim_stat *s, int id) {
+    s->win_miss++; s->miss_all++;
+    if (s->nmiss_ids < sizeof s->miss_ids / sizeof s->miss_ids[0]) s->miss_ids[s->nmiss_ids++] = id;
+}
+// 这次提交该不该打行（每 NVN_RECLAIM_LOG_EVERY 次提交一行；第一次调只定下一行在哪）
+static inline int nvn_reclaim_log_due(nvn_reclaim_stat *s, uint64_t sub) {
+    if (!s->next_log) { s->next_log = sub + NVN_RECLAIM_LOG_EVERY; return 0; }
+    if (sub < s->next_log) return 0;
+    s->next_log = sub + NVN_RECLAIM_LOG_EVERY; return 1;
+}
+// 常驻计数行；打完清本窗计数
+static inline void nvn_reclaim_line(char *line, size_t cap, nvn_reclaim_stat *s, uint64_t sub, int permille) {
+    char ids[96]; size_t o = 0; ids[0] = 0;
+    for (uint32_t i = 0; i < s->nmiss_ids && o < sizeof ids - 12; i++) o += (size_t)snprintf(ids + o, sizeof ids - o, "%s%d", i ? "," : "", s->miss_ids[i]);
+    snprintf(line, cap, "[贴图回收] 提交 %llu：预算 %.0f MiB（物理 %.0f MiB × %d‰）/ 在账 %.0f MiB / 余量 %.0f MiB；本窗放 %llu 张（整张 %llu、换替身 %llu）%.1f MiB；"
+             "缺页 本窗 %llu 次（格号 %s）累计 %llu 次，换回 %llu 张；替身在用 %llu 张；不换替身：要原尺寸 %llu、无尾段 %llu；钉住 %llu（其中离线库程序读整池 %llu）",
+             (unsigned long long)sub, (double)s->budget / 1048576.0, (double)s->total / 1048576.0, permille,
+             (double)s->held / 1048576.0, (double)s->avail / 1048576.0, (unsigned long long)(s->win_full + s->win_proxy), (unsigned long long)s->win_full,
+             (unsigned long long)s->win_proxy, (double)s->win_bytes / 1048576.0, (unsigned long long)s->win_miss, s->nmiss_ids ? ids : "无",
+             (unsigned long long)s->miss_all, (unsigned long long)s->win_back, (unsigned long long)s->proxies, (unsigned long long)s->exact,
+             (unsigned long long)s->no_proxy, (unsigned long long)s->pinned, (unsigned long long)s->unmarked);
+    s->win_full = s->win_proxy = s->win_bytes = s->win_miss = s->win_back = 0; s->nmiss_ids = 0;
 }
 #endif

@@ -4489,11 +4489,7 @@ static uint64_t reclaim_now(void) { return rp_tex_reclaim_clock ? rp_tex_reclaim
 static nvn_gpu_buf g_pmark; static uint8_t g_pmark_failed;
 static uint64_t g_pmark_scan_ns, g_pool_unmarked_ns;
 static uint8_t g_pmiss_pending;
-static struct {   // 常驻计数（本窗 = 上一行日志之后）
-    uint64_t budget, held, avail, total, proxies, next_log;
-    uint64_t win_full, win_proxy, win_bytes, win_miss, win_back, miss_all, no_proxy, exact, pinned, unmarked;
-    int miss_ids[8]; uint32_t nmiss_ids;
-} g_rc;
+static nvn_reclaim_stat g_rc;   // 常驻计数（两端同一份：nvn_tex_reclaim.h）
 
 nvn_gpu_buf rp_pool_mark_buf(void) {
     nvn_gpu_buf b = __atomic_load_n(&g_pmark, __ATOMIC_ACQUIRE);
@@ -4505,7 +4501,7 @@ nvn_gpu_buf rp_pool_mark_buf(void) {
         if (!nvn_gpu_ok(nvn_gpu_buf_create(RP_PMARK_BYTES, NVN_GPU_MEM_SHARED, NULL, &b, &err)) || !b || !nvn_gpu_buf_cpu(b)) {
             if (b) nvn_gpu_buf_release(b, NULL, NULL);
             b = NULL; g_pmark_failed = 1;
-            char m[300]; snprintf(m, sizeof m, "整池贴图已读标记缓冲建不出来（%llu 字节）：%s；读整池的程序按 pool_mark_buffer_unavailable 跳过", (unsigned long long)RP_PMARK_BYTES, err.why);
+            char m[sizeof err.why + 200]; snprintf(m, sizeof m, "整池贴图已读标记缓冲建不出来（%llu 字节）：%s；读整池的程序按 pool_mark_buffer_unavailable 跳过", (unsigned long long)RP_PMARK_BYTES, err.why);
             nvn_plat_log(NVN_PLAT_LOG_RED, "tex", m);
         } else {
             memset(nvn_gpu_buf_cpu(b), 0, RP_PMARK_BYTES);
@@ -4544,8 +4540,7 @@ static void pmark_scan_locked(uint64_t now) {
             x->read_ns = now;
             if (ex) x->pexact = 1;
             if (x->pbase && !x->pmiss) {
-                x->pmiss = 1; g_pmiss_pending = 1; g_rc.win_miss++; g_rc.miss_all++;
-                if (g_rc.nmiss_ids < sizeof g_rc.miss_ids / sizeof g_rc.miss_ids[0]) g_rc.miss_ids[g_rc.nmiss_ids++] = id;
+                x->pmiss = 1; g_pmiss_pending = 1; nvn_reclaim_miss(&g_rc, id);
             }
         }
     }
@@ -4659,17 +4654,9 @@ static void evict_one_locked(struct rp_tex *x) {
     tex_free(x);   // 里面按图像唤醒组表槽、作废视图表 / 登记视图 / 取视图备忘，句柄有窗口开着就进待放链
     ser_gen_bump();
 }
-static void reclaim_log(uint64_t sub) {   // 常驻计数行（锁外打）
-    char ids[96]; size_t o = 0; ids[0] = 0;
-    for (uint32_t i = 0; i < g_rc.nmiss_ids && o < sizeof ids - 12; i++) o += (size_t)snprintf(ids + o, sizeof ids - o, "%s%d", i ? "," : "", g_rc.miss_ids[i]);
+static void reclaim_log(uint64_t sub) {   // 常驻计数行（格式两端共用：nvn_reclaim_line）
     char line[480];
-    snprintf(line, sizeof line, "[贴图回收] 提交 %llu：预算 %.0f MiB（物理 %.0f MiB × %d‰）/ 在账 %.0f MiB / 余量 %.0f MiB；本窗放 %llu 张（整张 %llu、换替身 %llu）%.1f MiB；"
-             "缺页 本窗 %llu 次（格号 %s）累计 %llu 次，换回 %llu 张；替身在用 %llu 张；不换替身：要原尺寸 %llu、无尾段 %llu；钉住 %llu（其中离线库程序读整池 %llu）",
-             (unsigned long long)sub, (double)g_rc.budget / 1048576.0, (double)g_rc.total / 1048576.0, nvn_plat_flag("nvk_tex_budget_permille", NVN_RECLAIM_BUDGET_PERMILLE),
-             (double)g_rc.held / 1048576.0, (double)g_rc.avail / 1048576.0, (unsigned long long)(g_rc.win_full + g_rc.win_proxy), (unsigned long long)g_rc.win_full,
-             (unsigned long long)g_rc.win_proxy, (double)g_rc.win_bytes / 1048576.0, (unsigned long long)g_rc.win_miss, g_rc.nmiss_ids ? ids : "无",
-             (unsigned long long)g_rc.miss_all, (unsigned long long)g_rc.win_back, (unsigned long long)g_rc.proxies, (unsigned long long)g_rc.exact,
-             (unsigned long long)g_rc.no_proxy, (unsigned long long)g_rc.pinned, (unsigned long long)g_rc.unmarked);
+    nvn_reclaim_line(line, sizeof line, &g_rc, sub, nvn_plat_flag("nvk_tex_budget_permille", NVN_RECLAIM_BUDGET_PERMILLE));
     nvn_plat_log(NVN_PLAT_LOG_INFO, "tex", line);
 }
 // 回放线程每段开头、主段开好之后调（rp_exec.c nvn_be_sub_begin）
@@ -4686,9 +4673,7 @@ void rp_res_tex_evict(nvn_gpu_cmd c) {
         g_pmiss_pending = 0;
         for (uint32_t i = 0; i < g_by_serial.cap; i++) { struct rp_tex *x = nvn_hm_val_at(&g_by_serial, i); if (x && x->pmiss && x->pbase && !proxy_back_locked(x)) g_pmiss_pending = 1; }
     }
-    int log_now = 0;
-    if (!g_rc.next_log) g_rc.next_log = sub + NVN_RECLAIM_LOG_EVERY;
-    if (sub >= g_rc.next_log) { g_rc.next_log = sub + NVN_RECLAIM_LOG_EVERY; log_now = 1; }
+    const int log_now = nvn_reclaim_log_due(&g_rc, sub);
     if (sub < g_evict_next && !log_now) { pthread_mutex_unlock(&g_rmu); return; }
     const int tick = sub >= g_evict_next;
     if (tick) g_evict_next = sub + rp_tex_reclaim_every;
@@ -4739,10 +4724,7 @@ void rp_res_tex_evict(nvn_gpu_cmd c) {
     g_rc.win_full += nf; g_rc.win_proxy += np; g_rc.win_bytes += freed;
     if (tick || log_now) { g_rc.budget = budget; g_rc.held = held; g_rc.avail = av; g_rc.total = total; g_rc.proxies = proxies; }
     if (tick) { g_rc.no_proxy = no_proxy; g_rc.exact = exact; g_rc.pinned = pinned; g_rc.unmarked = unmarked ? pinned : 0; }
-    if (log_now) {
-        reclaim_log(sub);
-        g_rc.win_full = g_rc.win_proxy = g_rc.win_bytes = g_rc.win_miss = g_rc.win_back = 0; g_rc.nmiss_ids = 0;
-    }
+    if (log_now) reclaim_log(sub);
     pthread_mutex_unlock(&g_rmu);
 }
 

@@ -887,7 +887,14 @@ namespace S2A.Dsh
         internal const int POOL_HEAD = 16;   // = nvn_refl.h DMSH_POOL_HEAD：池表头 = 上界 n（uint）、4 字节空、已读位图的 GPU 地址（ulong）；元素 0 从这里起，每项 8 字节资源号
         internal const string POOL_MARK = "template<typename P> static inline __attribute__((always_inline)) uint dm_pool_mark(constant P* p, uint i)\n{\n"
             + "    device uint* w = reinterpret_cast<device uint*>(p->seen) + (i >> 5);\n    uint b = 1u << (i & 31u);\n"
-            + "    if (!(*w & b)) atomic_fetch_or_explicit(reinterpret_cast<device atomic_uint*>(w), b, memory_order_relaxed);\n    return i;\n}\n\n";
+            + "    if (!(*w & b)) atomic_fetch_or_explicit(reinterpret_cast<device atomic_uint*>(w), b, memory_order_relaxed);\n    return i;\n}\n\n"
+            // 按原尺寸读（.read / 取尺寸 / 写，或看不出是采样的用法）：已读位之外，再在同一缓冲 POOL_EXACT_OFF 之后的「要原尺寸」位图里置位——宿主回收时不给它换尾段替身（nvn_mtl.m pool_exact）
+            + "template<typename P> static inline __attribute__((always_inline)) uint dm_pool_mark_x(constant P* p, uint i)\n{\n"
+            + "    device uint* w = reinterpret_cast<device uint*>(p->seen + " + POOL_EXACT_OFF + "ul) + (i >> 5);\n    uint b = 1u << (i & 31u);\n"
+            + "    if (!(*w & b)) atomic_fetch_or_explicit(reinterpret_cast<device atomic_uint*>(w), b, memory_order_relaxed);\n    return dm_pool_mark(p, i);\n}\n\n";
+        internal const string POOL_EXACT_OFF = "2228224";   // = nvn_refl.h DMSH_POOL_EXACT_OFF：已读位图整块（(1 + 16 张表) × 2^20 / 32 字 × 4 字节）之后
+        // 采样读（.sample / .sample_compare / .gather / .gather_compare，可套一层 spvDepthCast）：换成尾段替身只是糊，只置已读位；其余用法都按要原尺寸置位
+        static readonly Regex s_poolSampled = new(@"^\)?\.(?:sample|sample_compare|gather|gather_compare)\(", RegexOptions.CultureInvariant);
         static readonly Regex s_poolArr = new(@"^(\s*)array<(.+), (\d+)> (\w+) \[\[\s*id\(", RegexOptions.Multiline | RegexOptions.CultureInvariant);
         static readonly Regex s_poolMember = new(@"^(\s*)(.+?)\s+(\w+)\s*\[\[\s*id\((\d+)\)\s*((?:,[^\]]*)?)\]\];", RegexOptions.Multiline | RegexOptions.CultureInvariant);
         static readonly Regex s_poolOwnSide = new(@"\bdiscard_fragment\b|\[\[\s*depth\(|\[\[\s*sample_mask\s*\]\]|\[\[\s*stencil\s*\]\]|\.write\(|\batomic_\w+_explicit\b|^\s*device\s", RegexOptions.Multiline | RegexOptions.CultureInvariant);
@@ -1042,7 +1049,9 @@ namespace S2A.Dsh
                         depth += src[j] == '[' ? 1 : src[j] == ']' ? -1 : 0; j++;
                     }
                     string bs = m.Groups[1].Value + "." + nm, index = "min(uint(" + src[(m.Index + m.Length)..(j - 1)] + "), " + bs + "->n)";
-                    sb.Append(src, pos, m.Index - pos).Append("(&").Append(bs).Append("->e[0])[").Append(el == "sampler" ? index : "dm_pool_mark(" + bs + ", " + index + ")").Append(']');
+                    var after = s_poolSampled.Match(src, j, Math.Min(24, src.Length - j));
+                    bool sampled = after.Success && (after.Value[0] == '.' || src.AsSpan(0, m.Index).EndsWith("spvDepthCast(", StringComparison.Ordinal));
+                    sb.Append(src, pos, m.Index - pos).Append("(&").Append(bs).Append("->e[0])[").Append(el == "sampler" ? index : (sampled ? "dm_pool_mark(" : "dm_pool_mark_x(") + bs + ", " + index + ")").Append(']');
                     pos = j;
                 }
                 src = sb.Append(src, pos, src.Length - pos).ToString();

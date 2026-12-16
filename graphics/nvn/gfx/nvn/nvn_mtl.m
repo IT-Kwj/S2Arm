@@ -3543,7 +3543,7 @@ static void rt_keep_state(void);
 static void ghost_finish_submission(void);
 static void alias_dead_views(void);
 static void alias_wb_drain(int wait);
-static void tex_idle_reclaim(void);
+static void tex_idle_reclaim(void); static void tex_reclaim_commit(uint64_t fence);
 static void bcal_sweep_overwritten(void);
 unsigned nvn_cmd_indirect_recorded(void);   // hle_nvn.c：本局录过的间接绘制种类（位）
 int nvn_cmd_call_target(uint64_t h);   // hle_nvn.c：回放 CALL 核目标（#768338 安全阀）
@@ -3644,11 +3644,13 @@ uint64_t nvn_be_sub_commit(void) {
     up_flush();
     g_cut_copy = 0;
     ghost_finish_submission();   // before the fence is taken: what it drops is released behind this submission
-    tex_idle_reclaim();   // #1386: under memory pressure, idle live textures whose content the guest storage still holds (their views go in alias_dead_views below)
+    tex_idle_reclaim();   // #1386: over the budget / under memory pressure, idle textures whose content the guest storage still holds (their views go in alias_dead_views below)
+    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }   // the stand-ins' copies (proxy_make)
     alias_dead_views();   // likewise for the texture-ID views of textures dropped as overwritten
     bcal_sweep_overwritten();   // and the writer textures the block-compressed alias table keeps over storage since overwritten
     alias_wb_drain(0);   // #674: write back GPU-written unreferenced shared textures queued by alias_orph_evict (those whose last GPU write has completed) before releasing them
     uint64_t fence = ++g_fence;
+    tex_reclaim_commit(fence);   // when this submission was committed (idleness is a time), and the resident count line
     rc_commit(fence);
     gw_commit(fence);
     if (g_vis_ring_i >= 0) g_vis_ring[g_vis_ring_i].fence = fence;
@@ -3799,7 +3801,7 @@ void nvn_be_drain(void) { if (mtl_gpu_halted()) { MLOG("GPU 安全停中：后�
 
 // ================= Render replay =================
 #include "../../host/front.h"
-static int g_red_once[218];   // RED_ONCE keys 0..217 (217: a texture at internal resolution over a window to land could not be drawn back to the game's size, gpu_land (D-AE6B); 215: #674 programmable blending, the blend state for slot 27 could not be staged in the frame arena (enc_r_slot27), the draw keeps the bit map only; 214: 画法拷贝的源级别 / 层超出源贴图（copy_t2t_draw）；213: 同一张贴图挂在两个颜色槽、后一个槽经影子画（rtdup_attach），同一遍里两个槽写了同一通道：遍末按后一个槽并回，两槽之间的先后不保留; 211–212: PR3c 出图 PSO 多槽 — 211 PQ 层目标（RGB10A2Unorm）的出图管线建不出：HDR 槽回退 SDR 基线（红一次 + 死槽负缓存，不 MDIE——基线槽照旧 MDIE，B4 不放宽 SDR 现状）；212 上屏目标像素格式超过 4 种（gal_present.m 同数四槽），本格式本帧不出图；207–208: nvn_present_fsr.inc FSR 1 on the present — 207 the shaders / pipelines could not be made, 208 a slot's textures / buffers / argument tables could not be allocated; either way the present goes on bilinear; 206: a BC texture drawn as blocks on a GPU without BC, its shadow / staging / decode not made, bcdec_attach / bcdec_flush; 205: texture upload / pool-storage synchronization; 202–204: nvn_stex.inc 放置式稀疏贴图块管理 — CPU 写的 / GPU 写的稀疏贴图同步失败（没堆页 / 暂存），稀疏贴图不做 tex_upgrade 整张复制; 198–201: nvn_sparse_tex.inc Metal sparse textures — heap / texture not made, page / level deswizzle failed, map / upload command buffer failed; 195–197: nvn_tensor.inc tensor_fix_in, the tensor stand-in's fixed-size input; 194: #798 a texel buffer's aligned lead view could not be made, tbl_view; 193: a texture outside any memory pool with an unmapped storage tail, #b5a081; 188–192: internal resolution — 188 a draw / dispatch still held scaled image-slot storages after the retry limit, rs_pre_draw / rs_pre_images; 189 a storage past the device texture limit, rs_rescale / tex_widen; 190 a CPU readback of an enlarged storage not scaled back linearly, nvn_be_read_texels; 191 an image-slot storage that could not go back to its own size; 192 a screenshot of the enlarged window texture not scaled back; 187: a multisample count the GPU does not support, stepped down, mtl_samples_supported (#903); 186: a packaged texture's storage runs past the end of its memory pool, pkg_upload_ (#819); 183 / 184 / 185: an incompatible Metal texture format view fell back to the base format in rt_view_fmt / attach / clear_tex; 182: a block-compressed texture whose GPU writer resolved to its own Metal format, bcal_copy; 181: a texture view whose target and layer range Metal cannot express (#199), tex_by_id; 179 / 180: a pass's own depth attachment sampled in it could not be copied / viewed (#387); 178: a slot read on-chip by the first draw of a pass was not opened loaded; 177: a compute dispatch's binding ended the shared encoder again on the retry; 175 / 176: a block-compressed texture's GPU-written bytes not taken: no host texture of the uncompressed writer / no staging buffer, bcal_sync; 174: a converted vertex attribute stream address in no memory pool, vconv_bind; 172 / 173: a pool table for handles traced to no slot could not be allocated / grown, pool_tab_new / pool_tab_put_n; 171: a first-invocation store skipped, dispatch; 170: an sRGB / linear view not made again on its upgraded parent, tex_upgrade; 169: a storage buffer address pushed into an NVN2 push slot the pools do not hold (SBUFQ; until 11-07 a not-loaded color attachment written); 167 / 168: a storage buffer address the pools do not hold, slot / handle in a uniform buffer; 166: a texture turning packaged whose old host texture has another shape, its GPU-written texels not carried over, carry_gpu) (162: a vertex buffer address the pools do not hold, bind_vbufs) (160 / 161 / 163–165: tensor-core network stand-in, nvn_tensor.inc; 147–159 left for the NVN2 task / mesh branch) (143–146: NVN2 DLSS → MetalFX, nvn_dlss.inc) (139–142: folded linear textures: tex_linear, se_want, se_bind, copies / clears into one) (137 / 138: a GL texture an NVN texture is built from has no usable storage / no matching NVN format) (136: a draw's binding ended its pass twice) (134 / 135: alpha test / multisampling off the fragment shader cannot take); same-pass feedback snapshot too large 127, native image atomics use 128/129, same-pass feedback view narrowing 133; 209–210: a vertex stream the draw reads past its bound range not limited — the range is over the staging size / a GPU write on the stream is queued in this submission, bind_vbufs vbuf_limit; 207–208: nvn_present_fsr.inc FSR 1 on the present — 207 the shaders / pipelines could not be made, 208 a slot's textures / buffers / argument tables could not be allocated; either way the present goes on bilinear; 206: a BC texture drawn as blocks on a GPU without BC, its shadow / staging / decode not made, bcdec_attach / bcdec_flush; 205: texture upload / pool-storage synchronization; 202–204: nvn_stex.inc 放置式稀疏贴图块管理 — CPU 写的 / GPU 写的稀疏贴图同步失败（没堆页 / 暂存），稀疏贴图不做 tex_upgrade 整张复制; 198–201: nvn_sparse_tex.inc Metal sparse textures — heap / texture not made, page / level deswizzle failed, map / upload command buffer failed; 195–197: nvn_tensor.inc tensor_fix_in, the tensor stand-in's fixed-size input; 194: #798 a texel buffer's aligned lead view could not be made, tbl_view; 193: a texture outside any memory pool with an unmapped storage tail, #b5a081; 188–192: internal resolution — 188 a draw / dispatch still held scaled image-slot storages after the retry limit, rs_pre_draw / rs_pre_images; 189 a storage past the device texture limit, rs_rescale / tex_widen; 190 a CPU readback of an enlarged storage not scaled back linearly, nvn_be_read_texels; 191 an image-slot storage that could not go back to its own size; 192 a screenshot of the enlarged window texture not scaled back; 187: a multisample count the GPU does not support, stepped down, mtl_samples_supported (#903); 186: a packaged texture's storage runs past the end of its memory pool, pkg_upload_ (#819); 183 / 184 / 185: an incompatible Metal texture format view fell back to the base format in rt_view_fmt / attach / clear_tex; 182: a block-compressed texture whose GPU writer resolved to its own Metal format, bcal_copy; 181: a texture view whose target and layer range Metal cannot express (#199), tex_by_id; 179 / 180: a pass's own depth attachment sampled in it could not be copied / viewed (#387); 178: a slot read on-chip by the first draw of a pass was not opened loaded; 177: a compute dispatch's binding ended the shared encoder again on the retry; 175 / 176: a block-compressed texture's GPU-written bytes not taken: no host texture of the uncompressed writer / no staging buffer, bcal_sync; 174: a converted vertex attribute stream address in no memory pool, vconv_bind; 172 / 173: a pool table for handles traced to no slot could not be allocated / grown, pool_tab_new / pool_tab_put_n; 171: a first-invocation store skipped, dispatch; 170: an sRGB / linear view not made again on its upgraded parent, tex_upgrade; 169: a storage buffer address pushed into an NVN2 push slot the pools do not hold (SBUFQ; until 11-07 a not-loaded color attachment written); 167 / 168: a storage buffer address the pools do not hold, slot / handle in a uniform buffer; 166: a texture turning packaged whose old host texture has another shape, its GPU-written texels not carried over, carry_gpu) (162: a vertex buffer address the pools do not hold, bind_vbufs) (160 / 161 / 163–165: tensor-core network stand-in, nvn_tensor.inc; 147–159 left for the NVN2 task / mesh branch) (143–146: NVN2 DLSS → MetalFX, nvn_dlss.inc) (139–142: folded linear textures: tex_linear, se_want, se_bind, copies / clears into one) (137 / 138: a GL texture an NVN texture is built from has no usable storage / no matching NVN format) (136: a draw's binding ended its pass twice) (134 / 135: alpha test / multisampling off the fragment shader cannot take); same-pass feedback snapshot too large 127, native image atomics use 128/129, same-pass feedback view narrowing 133
+static int g_red_once[219];   // RED_ONCE keys 0..218 (218: a tail-mip stand-in for an idle pool texture could not be made, proxy_make; 217: a texture at internal resolution over a window to land could not be drawn back to the game's size, gpu_land (D-AE6B); 215: #674 programmable blending, the blend state for slot 27 could not be staged in the frame arena (enc_r_slot27), the draw keeps the bit map only; 214: 画法拷贝的源级别 / 层超出源贴图（copy_t2t_draw）；213: 同一张贴图挂在两个颜色槽、后一个槽经影子画（rtdup_attach），同一遍里两个槽写了同一通道：遍末按后一个槽并回，两槽之间的先后不保留; 211–212: PR3c 出图 PSO 多槽 — 211 PQ 层目标（RGB10A2Unorm）的出图管线建不出：HDR 槽回退 SDR 基线（红一次 + 死槽负缓存，不 MDIE——基线槽照旧 MDIE，B4 不放宽 SDR 现状）；212 上屏目标像素格式超过 4 种（gal_present.m 同数四槽），本格式本帧不出图；207–208: nvn_present_fsr.inc FSR 1 on the present — 207 the shaders / pipelines could not be made, 208 a slot's textures / buffers / argument tables could not be allocated; either way the present goes on bilinear; 206: a BC texture drawn as blocks on a GPU without BC, its shadow / staging / decode not made, bcdec_attach / bcdec_flush; 205: texture upload / pool-storage synchronization; 202–204: nvn_stex.inc 放置式稀疏贴图块管理 — CPU 写的 / GPU 写的稀疏贴图同步失败（没堆页 / 暂存），稀疏贴图不做 tex_upgrade 整张复制; 198–201: nvn_sparse_tex.inc Metal sparse textures — heap / texture not made, page / level deswizzle failed, map / upload command buffer failed; 195–197: nvn_tensor.inc tensor_fix_in, the tensor stand-in's fixed-size input; 194: #798 a texel buffer's aligned lead view could not be made, tbl_view; 193: a texture outside any memory pool with an unmapped storage tail, #b5a081; 188–192: internal resolution — 188 a draw / dispatch still held scaled image-slot storages after the retry limit, rs_pre_draw / rs_pre_images; 189 a storage past the device texture limit, rs_rescale / tex_widen; 190 a CPU readback of an enlarged storage not scaled back linearly, nvn_be_read_texels; 191 an image-slot storage that could not go back to its own size; 192 a screenshot of the enlarged window texture not scaled back; 187: a multisample count the GPU does not support, stepped down, mtl_samples_supported (#903); 186: a packaged texture's storage runs past the end of its memory pool, pkg_upload_ (#819); 183 / 184 / 185: an incompatible Metal texture format view fell back to the base format in rt_view_fmt / attach / clear_tex; 182: a block-compressed texture whose GPU writer resolved to its own Metal format, bcal_copy; 181: a texture view whose target and layer range Metal cannot express (#199), tex_by_id; 179 / 180: a pass's own depth attachment sampled in it could not be copied / viewed (#387); 178: a slot read on-chip by the first draw of a pass was not opened loaded; 177: a compute dispatch's binding ended the shared encoder again on the retry; 175 / 176: a block-compressed texture's GPU-written bytes not taken: no host texture of the uncompressed writer / no staging buffer, bcal_sync; 174: a converted vertex attribute stream address in no memory pool, vconv_bind; 172 / 173: a pool table for handles traced to no slot could not be allocated / grown, pool_tab_new / pool_tab_put_n; 171: a first-invocation store skipped, dispatch; 170: an sRGB / linear view not made again on its upgraded parent, tex_upgrade; 169: a storage buffer address pushed into an NVN2 push slot the pools do not hold (SBUFQ; until 11-07 a not-loaded color attachment written); 167 / 168: a storage buffer address the pools do not hold, slot / handle in a uniform buffer; 166: a texture turning packaged whose old host texture has another shape, its GPU-written texels not carried over, carry_gpu) (162: a vertex buffer address the pools do not hold, bind_vbufs) (160 / 161 / 163–165: tensor-core network stand-in, nvn_tensor.inc; 147–159 left for the NVN2 task / mesh branch) (143–146: NVN2 DLSS → MetalFX, nvn_dlss.inc) (139–142: folded linear textures: tex_linear, se_want, se_bind, copies / clears into one) (137 / 138: a GL texture an NVN texture is built from has no usable storage / no matching NVN format) (136: a draw's binding ended its pass twice) (134 / 135: alpha test / multisampling off the fragment shader cannot take); same-pass feedback snapshot too large 127, native image atomics use 128/129, same-pass feedback view narrowing 133; 209–210: a vertex stream the draw reads past its bound range not limited — the range is over the staging size / a GPU write on the stream is queued in this submission, bind_vbufs vbuf_limit; 207–208: nvn_present_fsr.inc FSR 1 on the present — 207 the shaders / pipelines could not be made, 208 a slot's textures / buffers / argument tables could not be allocated; either way the present goes on bilinear; 206: a BC texture drawn as blocks on a GPU without BC, its shadow / staging / decode not made, bcdec_attach / bcdec_flush; 205: texture upload / pool-storage synchronization; 202–204: nvn_stex.inc 放置式稀疏贴图块管理 — CPU 写的 / GPU 写的稀疏贴图同步失败（没堆页 / 暂存），稀疏贴图不做 tex_upgrade 整张复制; 198–201: nvn_sparse_tex.inc Metal sparse textures — heap / texture not made, page / level deswizzle failed, map / upload command buffer failed; 195–197: nvn_tensor.inc tensor_fix_in, the tensor stand-in's fixed-size input; 194: #798 a texel buffer's aligned lead view could not be made, tbl_view; 193: a texture outside any memory pool with an unmapped storage tail, #b5a081; 188–192: internal resolution — 188 a draw / dispatch still held scaled image-slot storages after the retry limit, rs_pre_draw / rs_pre_images; 189 a storage past the device texture limit, rs_rescale / tex_widen; 190 a CPU readback of an enlarged storage not scaled back linearly, nvn_be_read_texels; 191 an image-slot storage that could not go back to its own size; 192 a screenshot of the enlarged window texture not scaled back; 187: a multisample count the GPU does not support, stepped down, mtl_samples_supported (#903); 186: a packaged texture's storage runs past the end of its memory pool, pkg_upload_ (#819); 183 / 184 / 185: an incompatible Metal texture format view fell back to the base format in rt_view_fmt / attach / clear_tex; 182: a block-compressed texture whose GPU writer resolved to its own Metal format, bcal_copy; 181: a texture view whose target and layer range Metal cannot express (#199), tex_by_id; 179 / 180: a pass's own depth attachment sampled in it could not be copied / viewed (#387); 178: a slot read on-chip by the first draw of a pass was not opened loaded; 177: a compute dispatch's binding ended the shared encoder again on the retry; 175 / 176: a block-compressed texture's GPU-written bytes not taken: no host texture of the uncompressed writer / no staging buffer, bcal_sync; 174: a converted vertex attribute stream address in no memory pool, vconv_bind; 172 / 173: a pool table for handles traced to no slot could not be allocated / grown, pool_tab_new / pool_tab_put_n; 171: a first-invocation store skipped, dispatch; 170: an sRGB / linear view not made again on its upgraded parent, tex_upgrade; 169: a storage buffer address pushed into an NVN2 push slot the pools do not hold (SBUFQ; until 11-07 a not-loaded color attachment written); 167 / 168: a storage buffer address the pools do not hold, slot / handle in a uniform buffer; 166: a texture turning packaged whose old host texture has another shape, its GPU-written texels not carried over, carry_gpu) (162: a vertex buffer address the pools do not hold, bind_vbufs) (160 / 161 / 163–165: tensor-core network stand-in, nvn_tensor.inc; 147–159 left for the NVN2 task / mesh branch) (143–146: NVN2 DLSS → MetalFX, nvn_dlss.inc) (139–142: folded linear textures: tex_linear, se_want, se_bind, copies / clears into one) (137 / 138: a GL texture an NVN texture is built from has no usable storage / no matching NVN format) (136: a draw's binding ended its pass twice) (134 / 135: alpha test / multisampling off the fragment shader cannot take); same-pass feedback snapshot too large 127, native image atomics use 128/129, same-pass feedback view narrowing 133
 // The key must be a constant inside the table: a key past the end wrote into the statics next to it (11-05: nvn_tensor.inc used 160 / 161 with 147 slots)
 #define RED_ONCE(k, ...) do { _Static_assert((k) >= 0 && (k) < (int)(sizeof g_red_once / sizeof g_red_once[0]), "RED_ONCE key outside g_red_once"); if (!g_red_once[k]++) MLOG("【红】 " __VA_ARGS__); } while (0)
 
@@ -4167,7 +4169,8 @@ static int serial_holds(nvn_hmap *m, id o) {
 //   runs zeroed as for any texture whose storage another GPU write covered (tex_init_fill)
 static uint64_t g_alias_dead;   // live objects' textures dropped as overwritten (alias_take_over)
 static uint64_t *g_alias_dead_ser; static uint32_t g_alias_dead_n, g_alias_dead_cap;   // their serials, under g_smu, until alias_dead_views
-static uint64_t *g_held_dead_ser; static uint32_t g_held_dead_n, g_held_dead_cap;
+typedef struct { uint64_t ser; void *px; const void *src; } held_dead_t;   // px: its tail-mip stand-in (retained, NULL: entries go to the dummy); src: the texture it stands in for (compared only)
+static held_dead_t *g_held_dead; static uint32_t g_held_dead_n, g_held_dead_cap;
 static uint64_t g_held_reclaim_n, g_held_reclaim_b;   // pool-held textures idle reclaim let go, and their bytes (pool tables stat line)   // pool-held serials idle reclaim let go this submission (alias_dead_views)
 // 持 g_smu。传入 end 时，返回从 lo 起连续可写或应跳过的一段，避免一个新别名让两侧的旧内容也无法落回。
 // 异步回写按过期位的粒度（512 字节）保护交叠部分。其他调用只判有无交叠，沿用精确区间。
@@ -11512,7 +11515,9 @@ typedef struct { tex_t t; int ok; view_t v; int has_v; void *view; uint64_t view
                  void *im, *im_of; uint64_t im_rid; uint8_t im_buf;                         // im: the view an image slot reads in the shader's pixel class (img_fit), im_of = the view it was built from; im_buf: im is a texture-buffer view (made over the pool buffer, res_add'ed), set where im is made
                  uint8_t tt1, gone, cached;   // tt1: Metal texture type + 1 a pool walk found here (0 = not looked; pool_gpu skips the ID in tables of another type); gone: its memory pool was finalized (treg_drop_pool_views), until registered again; cached: may hold a view (the suffix of the serial chain)
                  int ser_next, ser_prev;   // ID + 1 links. The head stores the negated tail link in ser_prev.
-                 uint64_t used; } treg_t;   // used: g_fence + 1 when a binding last resolved this ID (tex_fast / tex_fast_rid / tex_by_id_ptr); tex_idle_reclaim lets go of the textures idle longest
+                 uint64_t used;
+                 uint64_t rd_ns;   // when a shader last read this ID through a pool table (pool_seen_scan: the read bitmap is taken and cleared at each submission)
+                 uint8_t px; } treg_t;   // px: 1 = its table entries hold a tail-mip stand-in (tex_idle_reclaim), 2 = a shader read the stand-in (a miss) and the texture is being made again   // used: g_fence + 1 when a binding last resolved this ID (tex_fast / tex_fast_rid / tex_by_id_ptr); tex_idle_reclaim lets go of the textures idle longest
 static treg_t *g_treg; static int g_ntreg;
 // Texture serial → the IDs registered with it (ok): the first ID + 1 here, the rest chained through ser_next / ser_prev. Exactly the IDs with ok set (linked where ok and t change:
 //   nvn_be_reg_tex, nvn_be_unreg_tex_range). A finalized texture's IDs are found by its serial (treg_sweep_gone, alias_dead_views): those passes walked the whole registry, about
@@ -11883,7 +11888,7 @@ void mtl_tb2_stats(uint64_t *binds, uint64_t *made, uint64_t *fail, uint64_t *ta
 // Textures dropped as overwritten (alias_take_over) are still retained by the texture-ID views made from them (each view retains its base): drop those views and the serial's
 //   view-cache set, so the memory goes once the GPU is done (11-05 Ocarina of Time Mac run: without this 597 MB of evicted depth textures stayed alive through views alone).
 //   The IDs resolve again on their next use (g_ser_gen moved at the eviction). Submit thread, at the end of the submission; takes g_rmu then g_smu as everywhere else
-static void pool_evict_id(int id_); static void pool_seen_clear(int id_);   // pool tables below
+static void pool_evict_id(int id_); static void pool_seen_clear(int id_); static int pool_proxy_id(int id_, void *ov, void *pv); static void pool_px_handoff(id<MTLTexture> px); static void *proxy_view_of(void *ovp, id<MTLTexture> px, uint32_t pb);   // pool tables below; the stand-ins below
 // 换存储后（swap_drop_views_locked 记下的序号）：视图缓存（g_vc）与贴图 ID 缓存（g_treg 的 view / alt / ar / im）里根存储是旧存储的视图丢掉，
 //   旧存储不再被拉住；从新存储做的照留。ID 缓存的主视图是旧存储的，派生的 alt / ar / im 一起丢、这个 ID 下次按新存储再解析（pool_dirty）。
 //   old 只比地址、不解引用：仍被视图拉住的旧存储地址不会被复用；已放掉的旧存储下没有视图可比。提交线程、提交末尾，先 g_rmu 后 g_smu 同各处
@@ -11910,12 +11915,25 @@ static void swap_dead_views(void) {
 }
 static void alias_dead_views(void) {
     swap_dead_views();   // 换存储后从旧存储做的视图（swap_drop_views_locked）
-    pthread_mutex_lock(&g_smu); uint32_t hn = g_held_dead_n; uint64_t *held = hn ? malloc(hn * sizeof *held) : NULL; if (held) memcpy(held, g_held_dead_ser, hn * sizeof *held); else hn = 0; g_held_dead_n = 0; pthread_mutex_unlock(&g_smu);
-    if (hn) {   // pool-held textures idle reclaim let go: their IDs read the dummy until a shader reads one again (the read bit cleared, pool_seen_word then makes it anew)
+    pthread_mutex_lock(&g_smu); uint32_t hn = g_held_dead_n; held_dead_t *held = hn ? malloc(hn * sizeof *held) : NULL; if (held) memcpy(held, g_held_dead, hn * sizeof *held); else hn = 0; g_held_dead_n = 0; pthread_mutex_unlock(&g_smu);
+    if (hn) {   // pool-held / table-named textures idle reclaim let go: their IDs' entries read the tail-mip stand-in (tex_idle_reclaim proxy_make), else the dummy, until a shader reads one
+        //   again (the read bit cleared, pool_seen_word then makes it anew)
         rmu_lock();
-        for (uint32_t k = 0; k < hn; k++) { vc_set *v = nvn_hm_get(&g_vc, &held[k]); if (v) { nvn_hm_del(&g_vc, &held[k]); vc_set_free(v); } }
-        for (uint32_t k = 0; k < hn; k++)
-            for (int h = (int)(uintptr_t)nvn_hm_get(&g_treg_ser, &held[k]); h; h = g_treg[h - 1].ser_next) { g_treg_ser_walk++; treg_drop_views(&g_treg[h - 1]); pool_seen_clear(h - 1); pool_evict_id(h - 1); }
+        for (uint32_t k = 0; k < hn; k++) { vc_set *v = nvn_hm_get(&g_vc, &held[k].ser); if (v) { nvn_hm_del(&g_vc, &held[k].ser); vc_set_free(v); } }
+        for (uint32_t k = 0; k < hn; k++) {
+            id<MTLTexture> px = held[k].px ? (__bridge id<MTLTexture>)held[k].px : nil; uint32_t pb = px ? (uint32_t)(((__bridge id<MTLTexture>)held[k].src).mipmapLevelCount - px.mipmapLevelCount) : 0;
+            for (int h = (int)(uintptr_t)nvn_hm_get(&g_treg_ser, &held[k].ser); h; h = g_treg[h - 1].ser_next) {
+                treg_t *r = &g_treg[h - 1]; g_treg_ser_walk++;
+                void *ov = r->view, *pv = px && ov && (__bridge const void *)swap_root(ov) == held[k].src ? proxy_view_of(ov, px, pb) : NULL;
+                if (ov) CFRetain(ov);   // compared with the entries after treg_drop_views let go of the ID's hold
+                treg_drop_views(r); pool_seen_clear(h - 1);
+                if (!pv || !pool_proxy_id(h - 1, ov, pv)) pool_evict_id(h - 1);
+                if (pv) CFRelease(pv);
+                if (ov) CFRelease(ov);
+            }
+            if (held[k].px) pool_px_handoff((__bridge_transfer id)held[k].px);   // the entries' views hold it now
+            CFRelease(held[k].src);
+        }
         rmu_unlock();
         free(held);
     }
@@ -11931,54 +11949,122 @@ static void alias_dead_views(void) {
 // #1386 (S2Arm 11-18): live texture objects the game keeps but no longer draws with. Each live object holds a private Metal texture until the game finalizes it; a streaming
 //   open world keeps thousands of objects alive, so the host copies only grew (D-53JX, Ocarina of Time on iOS 0.5.8: 151 textures / 345 MB at frame 600 → 3419 / 3129 MB at frame
 //   80700, 1403 MB left to the memory limit; on an 8 GB phone the same growth eats the page cache the file-backed guest memory needs, #1623). On the Switch a texture object is a
-//   descriptor over guest memory and costs nothing more. Under memory pressure (the headroom to the memory limit, mem_avail, under tex_reclaim_low) this lets go of the textures
-//   whose content the guest storage still holds — never GPU-written (no write on record over their bytes, gpw_stale), not named by a pool table (pinned: the GPU may read them any
-//   frame without a binding resolving them), not display / video-decode — idle at least TEX_IDLE_SUBS submissions, least recently used first, until the headroom is back to twice the
-//   threshold. They go as alias_take_over lets go of overwritten live textures: out of the serial table, the serial's ID views and view-cache set at the end of the submission
-//   (alias_dead_views), g_ser_gen moved so the next use makes the texture anew from guest memory. Unknown headroom (the Mac) never reclaims. Submit thread, before alias_dead_views
-// 判据（什么时候收、收谁、收多少）与安卓 / 鸿蒙回放层共用一份：nvn_tex_reclaim.h；这里只写 iOS 怎么放
+//   descriptor over guest memory and costs nothing more.
+// 判据（什么时候收、收谁、收多少）与安卓回放层共用一份：nvn_tex_reclaim.h；这里只写 iOS 怎么认候选、怎么放：
+//   什么时候：每 TEX_RECLAIM_EVERY 次提交看一次；主机贴图在账（g_by_serial 里贴图的 allocatedSize 之和）超过预算（物理内存 × tex_budget_pm ‰）就收，
+//     余量（mem_avail）低于 tex_reclaim_low 只是让它收得更多。余量不知道的（Mac）不收。
+//   收谁：内容还在游戏内存里的（没被 GPU 写过：gpw_stale），不是显示 / 视频解码，最近一次被用（绑定解析 used，按提交号查 g_fence_ns）和最近一次被池读
+//     （rd_ns，着色器的已读位图每次提交取走清零）都早于 g_tex_idle_ms 毫秒的，最久没用的先收。组表不再一律钉住：组表里的（tex_pinned）也收，
+//     只是不整张放而换成尾段替身（proxy_make：最长边 ≤ NVN_RECLAIM_PROXY_EDGE 的那一级起，GPU 从原贴图拷，真内容），表项改指替身（alias_dead_views、pool_proxy_id）；
+//     要原尺寸读的（着色器 dm_pool_mark_x 置过位：.read / 取尺寸 / 写，pool_exact）、图像表里的、没有尾段的、视图够不到尾段的不收。
+//   收了以后：不在组表里的同 alias_take_over 放法，下次取用按游戏内存重建；替身被着色器读到算缺页（pool_seen_scan），这一 ID 当作新读的、按游戏内存整张重建
+//     （pool_seen_word），那几帧读替身：糊，不黑不花。
+//   常驻计数行（nvn_reclaim_line，两端同格式）每 NVN_RECLAIM_LOG_EVERY 次提交一行。提交线程、alias_dead_views 之前
 #include "nvn_tex_reclaim.h"
-enum { TEX_IDLE_SUBS = NVN_RECLAIM_IDLE, TEX_RECLAIM_EVERY = NVN_RECLAIM_EVERY };
-static uint64_t g_tex_idle_subs = TEX_IDLE_SUBS;   // tests lower it
+enum { TEX_RECLAIM_EVERY = NVN_RECLAIM_EVERY, FENCE_NS_RING = 16384 };
+static uint64_t g_tex_idle_ms = NVN_RECLAIM_IDLE_MS;   // tests lower it
+static int g_tex_budget_pm = -1;   // ‰ of physical memory (DM_NVN_TEX_BUDGET_PERMILLE; tests set it); -1 = not read yet
+static uint64_t g_reclaim_clock, g_mem_total_fake;   // tests pin the clock (ns) and the physical memory; 0 = the real ones
+static uint64_t g_fence_ns[FENCE_NS_RING];   // when each submission was committed (nvn_be_sub_commit): used is a submission number, idleness a time
+static int g_pool_look;   // > 0 inside a pool table lookup: not a use (a table names the texture whether or not a shader reads it; rd_ns says when one did)
+static nvn_reclaim_stat g_rcs; static uint64_t g_px_live;   // the resident count line; IDs whose entries hold a stand-in now
 static uint64_t g_reclaim_n, g_reclaim_b, g_reclaim_runs, g_reclaim_next, g_reclaim_gpw_ever;   // g_reclaim_gpw_ever: let go though the GPU once wrote a whole level (audit)
-static int tex_pinned(void *o);
+static int tex_pinned(void *o); static int pool_exact(int id_); static int pool_rw_covers(int id_);
+static uint64_t reclaim_now(void) { return g_reclaim_clock ? g_reclaim_clock : clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+static uint64_t fence_ns(uint64_t f) {   // when submission f (a used stamp: the open one at the time) was committed; not yet: now; past the ring: long ago; 0: never
+    if (!f) return 0;
+    if (f > g_fence) return reclaim_now();
+    if (g_fence - f >= FENCE_NS_RING) return 1;
+    uint64_t t = g_fence_ns[f % FENCE_NS_RING]; return t ? t : 1;
+}
+static uint64_t mem_total(void) { return g_mem_total_fake ? g_mem_total_fake : (uint64_t)NSProcessInfo.processInfo.physicalMemory; }
+static int tex_budget_pm(void) { if (g_tex_budget_pm < 0) { const char *e = getenv("DM_NVN_TEX_BUDGET_PERMILLE"); int v = e && *e ? atoi(e) : NVN_RECLAIM_BUDGET_PERMILLE; g_tex_budget_pm = v < 0 ? 0 : v; } return g_tex_budget_pm; }
 static uint64_t tex_reclaim_low(void) { static int64_t v = -1; if (v < 0) { const char *e = getenv("DM_NVN_RECLAIM_MB"); int64_t m = e && *e ? (int64_t)atoll(e) : NVN_RECLAIM_LOW_MB; v = (m < 0 ? 0 : m) << 20; } return (uint64_t)v; }
+static NSUInteger tex_slices(id<MTLTexture> t) { MTLTextureType y = t.textureType; return y == MTLTextureType3D ? 1 : t.arrayLength * (y == MTLTextureTypeCube || y == MTLTextureTypeCubeArray ? 6 : 1); }
+// The stand-in: levels pb.. of s in a texture of their own, copied on the GPU in this submission (s stays alive behind it: it is released behind this submission). nil: not made
+static id<MTLTexture> proxy_make(id<MTLTexture> s, uint32_t pb) {
+    MTLTextureDescriptor *d = [MTLTextureDescriptor new];
+    d.textureType = s.textureType; d.pixelFormat = s.pixelFormat; d.arrayLength = s.arrayLength; d.sampleCount = 1;
+    d.width = MAX(s.width >> pb, 1u); d.height = MAX(s.height >> pb, 1u); d.depth = s.textureType == MTLTextureType3D ? MAX(s.depth >> pb, 1u) : s.depth;
+    d.mipmapLevelCount = s.mipmapLevelCount - pb; d.storageMode = MTLStorageModePrivate; d.hazardTrackingMode = s.hazardTrackingMode; d.usage = s.usage;
+    id<MTLTexture> p = [g_dev newTextureWithDescriptor:d];
+    if (!p) { RED_ONCE(218, "texture stand-in not made: %lux%lux%lu format %lu from level %u", (unsigned long)s.width, (unsigned long)s.height, (unsigned long)s.depth, (unsigned long)s.pixelFormat, pb); return nil; }
+    res_add(p);
+    id<MTL4ComputeCommandEncoder> b = blit(); NSUInteger sl = tex_slices(s);
+    for (NSUInteger l = 0; l < d.mipmapLevelCount; l++) {
+        NSUInteger w = MAX(s.width >> (l + pb), 1u), h = MAX(s.height >> (l + pb), 1u), z = s.textureType == MTLTextureType3D ? MAX(s.depth >> (l + pb), 1u) : 1;
+        for (NSUInteger k = 0; k < sl; k++) enc_b_copy_texture(b, s, k, l + pb, MTLOriginMake(0, 0, 0), MTLSizeMake(w, h, z), p, k, l, MTLOriginMake(0, 0, 0));
+    }
+    return p;
+}
+// The stand-in's view for an ID whose table entries hold view ov (a view of the texture the stand-in replaces): the same format, type, slices and swizzle, its levels shifted by pb
+//   (those under pb dropped). NULL: no level of ov is in the stand-in. Retained
+static void *proxy_view_of(void *ovp, id<MTLTexture> px, uint32_t pb) {
+    id<MTLTexture> ov = (__bridge id<MTLTexture>)ovp;
+    NSUInteger l0 = ov.parentTexture ? ov.parentRelativeLevel : 0, ln = ov.mipmapLevelCount, s0 = ov.parentTexture ? ov.parentRelativeSlice : 0;
+    if (l0 + ln <= pb) return NULL;
+    NSUInteger a = l0 > pb ? l0 - pb : 0, e = l0 + ln - pb;
+    id<MTLTexture> v = [px newTextureViewWithPixelFormat:ov.pixelFormat textureType:ov.textureType levels:NSMakeRange(a, e - a) slices:NSMakeRange(s0, tex_slices(ov)) swizzle:ov.swizzle];
+    return v ? (__bridge_retained void *)v : NULL;
+}
 static void tex_idle_reclaim(void) {
     if (g_fence < g_reclaim_next) return;
     g_reclaim_next = g_fence + TEX_RECLAIM_EVERY;
-    uint64_t av = 0, lo = tex_reclaim_low(); if (!lo || !mem_avail(&av) || av >= lo) return;
-    typedef struct { nvn_reclaim_cand r; const uint8_t *mem; uint64_t size; uint32_t w, h, d, lv, tg, fmt, fl; } cand_t;   // r：共用排序键（used、序号、字节、对象）；mem..fl：审计行用   // w..fl: the registration's description (audit line)
-    uint32_t n = 0, cap = 0; cand_t *c = NULL;
+    uint64_t av = 0, lo = tex_reclaim_low(); if (!mem_avail(&av)) return;   // unknown headroom (the Mac): not reclaimed
+    const uint64_t now = reclaim_now(), total = mem_total(), budget = nvn_reclaim_budget(total, tex_budget_pm());
+    typedef struct { nvn_reclaim_cand r; const uint8_t *mem; uint64_t size; uint32_t w, h, d, lv, tg, fmt, fl, pb; void *tx; } cand_t;   // r：共用排序键（最近一次用的时刻、序号、字节、对象）；mem..fl：审计行用；pb：替身起始级（0 = 整张放）；tx：贴图（retained）
+    uint32_t n = 0, cap = 0; cand_t *c = NULL; uint64_t held = 0, exact = 0, no_proxy = 0, pinned = 0;
     rmu_lock(); pthread_mutex_lock(&g_smu);
-    for (uint32_t i = 0; i < g_by_serial.cap; i++) {
+    for (uint32_t i = 0; i < g_by_serial.cap; i++) {   // what the host textures hold
         void *v = nvn_hm_val_at(&g_by_serial, i); if (!v) continue;
         __unsafe_unretained id o = (__bridge id)v; id<MTLTexture> tx = [o isKindOfClass:[NvPkg class]] ? ((NvPkg *)o)->tex : [o conformsToProtocol:@protocol(MTLTexture)] ? (id<MTLTexture>)o : nil;
+        if (tx && !tx.buffer) held += tx.allocatedSize;
+    }
+    const uint64_t want = MAX(nvn_reclaim_over(held, budget), nvn_reclaim_want(av, lo));
+    for (uint32_t i = 0; want && i < g_by_serial.cap; i++) {   // over the budget / short of headroom: the candidates
+        void *v = nvn_hm_val_at(&g_by_serial, i); if (!v) continue;
+        __unsafe_unretained id o = (__bridge id)v; id<MTLTexture> tx = [o isKindOfClass:[NvPkg class]] ? ((NvPkg *)o)->tex : [o conformsToProtocol:@protocol(MTLTexture)] ? (id<MTLTexture>)o : nil;
+        if (!tx || tx.buffer) continue;
         uint64_t ser; memcpy(&ser, nvn_hm_key_at_c(&g_by_serial, i), sizeof ser);
-        // a pool table names it (pinned): the GPU may read it any frame. Unless only the pool holds it (finalized, g_pool_held): then it goes as the others do and its
-        //   table entries become the dummy (alias_dead_views, pool_evict_id), a shader's next read making it again — the footprint stays under this policy (#2269)
-        if (!tx || tx.buffer || (tex_pinned((__bridge void *)tx) && !nvn_hm_get(&g_pool_held, &ser))) continue;
         int h = (int)(uintptr_t)nvn_hm_get(&g_treg_ser, &ser); if (!h) continue;   // no registered ID: nothing tells when it was used
-        const tex_t *t = &g_treg[h - 1].t; uint64_t used = 0;
+        const tex_t *t = &g_treg[h - 1].t;
         if (!t->mem || !t->L.size || (t->d.flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE))) continue;
-        for (int k = h; k; k = g_treg[k - 1].ser_next) used = MAX(used, g_treg[k - 1].used);
-        if (!nvn_reclaim_idle(g_fence, used, g_tex_idle_subs)) continue;
+        const int pin = tex_pinned((__bridge void *)tx);
+        uint64_t last = 0; int rw = 0, ex = 0, far = 1;
+        uint32_t pb = pin ? nvn_reclaim_proxy_base((uint32_t)tx.width, (uint32_t)tx.height, tx.textureType == MTLTextureType3D ? (uint32_t)tx.depth : 1, (uint32_t)tx.mipmapLevelCount, NVN_RECLAIM_PROXY_EDGE) : 0;
+        for (int k = h; k; k = g_treg[k - 1].ser_next) {
+            const treg_t *r = &g_treg[k - 1]; last = MAX(last, MAX(fence_ns(r->used), r->rd_ns));
+            if (!pin) continue;
+            rw |= pool_rw_covers(k - 1); ex |= pool_exact(k - 1);
+            if (r->view) { id<MTLTexture> rv = (__bridge id<MTLTexture>)r->view; NSUInteger l0 = rv.parentTexture ? rv.parentRelativeLevel : 0;   // its entries must reach the stand-in's levels
+                far &= swap_root(r->view) == tx && l0 + rv.mipmapLevelCount > pb; }
+        }
+        if (!nvn_reclaim_idle_ns(now, last, g_tex_idle_ms)) continue;
+        if (pin && rw) { pinned++; continue; }   // an image table names it: shaders may write it
+        if (pin && ex) { exact++; continue; }    // read at its own size: a stand-in would read other texels
+        if (pin && (!pb || !far || tx.sampleCount > 1)) { no_proxy++; continue; }
         if (n == cap) { cap = cap ? cap * 2 : 256; cand_t *g = realloc(c, cap * sizeof *c); if (!g) break; c = g; }
-        c[n++] = (cand_t){{used, ser, tx.allocatedSize, v}, t->mem, t->L.size, t->d.width, t->d.height, t->d.depth, t->d.levels, (uint32_t)t->d.target, (uint32_t)t->d.format, (uint32_t)t->d.flags};
+        c[n++] = (cand_t){{last, ser, tx.allocatedSize, v}, t->mem, t->L.size, t->d.width, t->d.height, t->d.depth, t->d.levels, (uint32_t)t->d.target, (uint32_t)t->d.format, (uint32_t)t->d.flags, pin ? pb : 0, (void *)CFBridgingRetain(tx)};
     }
     pthread_mutex_unlock(&g_smu); rmu_unlock();
     uint32_t m = 0;
     for (uint32_t j = 0; j < n; j++) {   // outside the locks: the write ledger has its own
         uint64_t *runs = NULL, b = 0; int w = gpw_stale(c[j].mem, c[j].size, &runs, &b); free(runs);
-        if (w == 0) c[m++] = c[j];
+        if (w == 0) c[m++] = c[j]; else CFRelease(c[j].tx);
     }
-    uint64_t want = nvn_reclaim_want(av, lo), freed = 0, cnt = 0;
-    nvn_reclaim_cand *rc = m ? malloc(m * sizeof *rc) : NULL; if (!rc) m = 0;
-    for (uint32_t j = 0; j < m; j++) { rc[j] = c[j].r; rc[j].o = &c[j]; }   // 排序只动共用键，审计字段经 o 取回
-    nvn_reclaim_sort(rc, m);   // least recently used first
-    pthread_mutex_lock(&g_smu);
-    for (uint32_t q = 0; freed < want && q < m; q++) {
+    uint64_t freed = 0, cnt = 0, nproxy = 0;
+    g_rcs.budget = budget; g_rcs.held = held; g_rcs.avail = av; g_rcs.total = total; g_rcs.unmarked = 0;
+    if (want) { g_rcs.exact = exact; g_rcs.no_proxy = no_proxy; g_rcs.pinned = pinned; }   // what the last look for candidates left
+    nvn_reclaim_cand *rc = m ? malloc(m * sizeof *rc) : NULL; uint32_t mr = rc ? m : 0;
+    for (uint32_t j = 0; j < mr; j++) { rc[j] = c[j].r; rc[j].o = &c[j]; }   // 排序只动共用键，审计字段经 o 取回
+    nvn_reclaim_sort(rc, mr);   // least recently used first
+    for (uint32_t q = 0; freed < want && q < mr; q++) {
         const cand_t x = *(const cand_t *)rc[q].o;
-        id o = hm_get_id(&g_by_serial, &x.r.key); if ((__bridge void *)o != x.r.o) continue;   // replaced or finalized meanwhile
+        id<MTLTexture> px = x.pb ? proxy_make((__bridge id<MTLTexture>)x.tx, x.pb) : nil;   // outside the locks (a copy encoder may open)
+        if (x.pb && !px) { g_rcs.no_proxy++; continue; }
+        pthread_mutex_lock(&g_smu);
+        id o = hm_get_id(&g_by_serial, &x.r.key);
+        if ((__bridge void *)o != x.r.o) { pthread_mutex_unlock(&g_smu); if (px) defer_obj_release(px); continue; }   // replaced or finalized meanwhile
         {   // 审计（12-07 无声坏图：只在压内存放贴图的局里出直边色块）：放掉的每张贴图记身份；曾整级被 GPU 写过（g_gpw_ser 有它）却判「游戏内存里有内容」的，
             //   重建会读到游戏内存里的旧字节——这是「日志不报的坏图」的一条路，标【红】。前 32 张与之后 2 的幂次各一行
             static uint64_t seen; const uint64_t k = ++seen;
@@ -11991,22 +12077,31 @@ static void tex_idle_reclaim(void) {
             }
         }
         if (alias_has(o) || tbuf_view_has(o)) defer_obj_unref(o); else defer_obj_release(o); ser_map_del_locked(SR_LIVE, &g_by_serial, x.r.key); drop_note(x.r.key, DR_RECLAIM);   // as serial_del (deferred, borrow-safe): a shared texture stays in the sharing table (unreferenced now, alias_orphan_pass)
-        freed += x.r.bytes; cnt++;
-        if (nvn_hm_get(&g_pool_held, &x.r.key)) {   // pool-held: its table entries go to the dummy at the end of the submission, not looked up again (that made it again at once)
-            if (g_held_dead_n == g_held_dead_cap) { uint32_t cc = g_held_dead_cap ? 2 * g_held_dead_cap : 64; uint64_t *q = realloc(g_held_dead_ser, cc * sizeof *q); if (q) { g_held_dead_ser = q; g_held_dead_cap = cc; } }
-            if (g_held_dead_n < g_held_dead_cap) g_held_dead_ser[g_held_dead_n++] = x.r.key;
+        const uint64_t pxb = px ? px.allocatedSize : 0;
+        freed += x.r.bytes > pxb ? x.r.bytes - pxb : 0; cnt++; nproxy += px != nil;
+        if (px || nvn_hm_get(&g_pool_held, &x.r.key)) {   // table entries change at the end of the submission: to the stand-in, else to the dummy; not looked up again (that made it again at once)
+            if (g_held_dead_n == g_held_dead_cap) { uint32_t cc = g_held_dead_cap ? 2 * g_held_dead_cap : 64; held_dead_t *q2 = realloc(g_held_dead, cc * sizeof *q2); if (q2) { g_held_dead = q2; g_held_dead_cap = cc; } }
+            if (g_held_dead_n < g_held_dead_cap) g_held_dead[g_held_dead_n++] = (held_dead_t){x.r.key, px ? (void *)CFBridgingRetain(px) : NULL, CFRetain(x.tx)};
+            else if (px) defer_obj_release(px);
             g_held_reclaim_n++; g_held_reclaim_b += x.r.bytes;
         } else {
-        if (g_alias_dead_n == g_alias_dead_cap) { uint32_t cc = g_alias_dead_cap ? 2 * g_alias_dead_cap : 64; uint64_t *q = realloc(g_alias_dead_ser, cc * sizeof *q); if (q) { g_alias_dead_ser = q; g_alias_dead_cap = cc; } }
+        if (g_alias_dead_n == g_alias_dead_cap) { uint32_t cc = g_alias_dead_cap ? 2 * g_alias_dead_cap : 64; uint64_t *q2 = realloc(g_alias_dead_ser, cc * sizeof *q2); if (q2) { g_alias_dead_ser = q2; g_alias_dead_cap = cc; } }
         if (g_alias_dead_n < g_alias_dead_cap) g_alias_dead_ser[g_alias_dead_n++] = x.r.key;
         }
+        pthread_mutex_unlock(&g_smu);
     }
-    if (cnt) { g_ser_gen++; g_reclaim_n += cnt; g_reclaim_b += freed; g_reclaim_runs++; }
-    pthread_mutex_unlock(&g_smu);
+    if (cnt) { pthread_mutex_lock(&g_smu); g_ser_gen++; pthread_mutex_unlock(&g_smu); g_reclaim_n += cnt; g_reclaim_b += freed; g_reclaim_runs++; }
+    g_rcs.win_full += cnt - nproxy; g_rcs.win_proxy += nproxy; g_rcs.win_bytes += freed;
+    for (uint32_t j = 0; j < m; j++) CFRelease(c[j].tx);
     free(rc); free(c);
-    if (cnt) MLOG("idle live textures let go for memory headroom: %llu, %llu MB (headroom %llu MB under %llu MB; %llu candidates); %llu, %llu MB in %llu runs so far; once GPU-written %llu",
-                  (unsigned long long)cnt, (unsigned long long)(freed >> 20), (unsigned long long)(av >> 20), (unsigned long long)(lo >> 20), (unsigned long long)n,
+    if (cnt) MLOG("idle textures let go: %llu (%llu as tail-mip stand-ins), %llu MB (held %llu MB over a budget of %llu MB, headroom %llu MB under %llu MB; %llu candidates); %llu, %llu MB in %llu runs so far; once GPU-written %llu",
+                  (unsigned long long)cnt, (unsigned long long)nproxy, (unsigned long long)(freed >> 20), (unsigned long long)(held >> 20), (unsigned long long)(budget >> 20), (unsigned long long)(av >> 20), (unsigned long long)(lo >> 20), (unsigned long long)n,
                   (unsigned long long)g_reclaim_n, (unsigned long long)(g_reclaim_b >> 20), (unsigned long long)g_reclaim_runs, (unsigned long long)g_reclaim_gpw_ever);
+}
+static void tex_reclaim_commit(uint64_t fence) {   // submission fence committed now; every NVN_RECLAIM_LOG_EVERY the resident count line (nvn_reclaim_line, the Android replay layer prints the same)
+    g_fence_ns[fence % FENCE_NS_RING] = reclaim_now();
+    if (!nvn_reclaim_log_due(&g_rcs, fence) || !g_rcs.total) return;
+    g_rcs.proxies = g_px_live; char line[480]; nvn_reclaim_line(line, sizeof line, &g_rcs, fence, tex_budget_pm()); MLOG("%s", line);
 }
 static void ptba_drop_tid(int tid);
 static void ptba_drop_pool(const void *pool);
@@ -12047,6 +12142,7 @@ static int pool_seen_any(int id_) {
 }
 static void pool_seen_clear(int id_) {   // an ID given another texture has not been read as that texture
     if (id_ < 0 || id_ >= (int)(POOL_SEEN_WORDS * 32)) return;
+    if (id_ < g_ntreg && g_treg[id_].px) { if (g_treg[id_].px == 1) g_px_live--; g_treg[id_].px = 0; }
     uint32_t b = 1u << (id_ & 31);
     g_seen_done[(unsigned)id_ >> 5] &= ~b; g_seen_todo[(unsigned)id_ >> 5] &= ~b;
     if (g_seen_ptr) { atomic_fetch_and((_Atomic uint32_t *)g_seen_ptr + ((unsigned)id_ >> 5), ~b); pool_seen_clear_slices(id_); }
@@ -12207,7 +12303,7 @@ static void *tex_by_id_ptr(int tid) {   // Caller holds g_rmu
     if (g_tpool_n && tid >= g_tpool_n) { if (!g_stat_tex_oob++) MLOG("texture ID %d outside the pool (capacity %d) treated as an empty slot: reads 0", tid, g_tpool_n); return NULL; }
     if (tid == 0 && !g_tid0_reg) { if (!g_stat_tex_null++) MLOG("texture ID 0 read with nothing registered there (a slot left at the zero handle): the empty descriptor, reads 0 (frame %llu, first case)", (unsigned long long)atomic_load(&g_cur_frame)); return NULL; }
     if (tid < 0 || tid >= g_ntreg || !g_treg[tid].ok) { RED_ONCE(10, "texture ID %d not registered", tid); return NULL; }
-    treg_t *rp = &g_treg[tid]; rp->used = g_fence + 1;
+    treg_t *rp = &g_treg[tid]; if (!g_pool_look) rp->used = g_fence + 1;
     uint64_t sg = g_ser_gen, dg = nvn_dirty_now();   // Take the generations first and then look up: if a change happens in between, the next time must take the slow path
     // A CPU-written texture checked in this check period (g_pkg_epoch: the submission, split at waits on another queue) is not checked again: every draw of a submission runs on the GPU
     //   after the submit and the replay runs inside the game's submit call, so one look at guest memory per period is what the GPU reads (11-02 Breath of the Wild outdoors: textures
@@ -12308,7 +12404,7 @@ static void *tex_by_id_ptr(int tid) {   // Caller holds g_rmu
 }
 // Hot-path object fetch: if the table entry is valid, return the table-held pointer directly (without ARC retain / autorelease), otherwise take the slow path to build / validate. Caller holds g_rmu.
 static inline __attribute__((always_inline)) void *tex_fast(int tid) {
-    if (tid >= 0 && tid < g_ntreg && g_treg[tid].ok && g_treg[tid].view && g_treg[tid].view_ser == g_ser_gen && (!g_treg[tid].view_pkg || g_treg[tid].view_dirty == nvn_dirty_now() || g_treg[tid].view_ep == g_pkg_epoch)) { g_treg[tid].used = g_fence + 1; return g_treg[tid].view; }
+    if (tid >= 0 && tid < g_ntreg && g_treg[tid].ok && g_treg[tid].view && g_treg[tid].view_ser == g_ser_gen && (!g_treg[tid].view_pkg || g_treg[tid].view_dirty == nvn_dirty_now() || g_treg[tid].view_ep == g_pkg_epoch)) { if (!g_pool_look) g_treg[tid].used = g_fence + 1; return g_treg[tid].view; }
     return tex_by_id_ptr(tid);
 }
 // The texture type the shader declares differs from the one the descriptor gives: use a compatible view. Maxwell sample instructions carry their own dimension, and a non-array instruction reading a 2D array texture reads layer 0;
@@ -12593,7 +12689,7 @@ static int img_atomic_prepare(NvShader *sh, int st) {
     return ok;
 }
 static inline __attribute__((always_inline)) uint64_t tex_fast_rid(int tid, void **out) {
-    if (tid >= 0 && tid < g_ntreg && g_treg[tid].ok && g_treg[tid].view && g_treg[tid].view_ser == g_ser_gen && (!g_treg[tid].view_pkg || g_treg[tid].view_dirty == nvn_dirty_now() || g_treg[tid].view_ep == g_pkg_epoch)) { g_treg[tid].used = g_fence + 1; if (out) *out = g_treg[tid].view; return g_treg[tid].view_rid; }
+    if (tid >= 0 && tid < g_ntreg && g_treg[tid].ok && g_treg[tid].view && g_treg[tid].view_ser == g_ser_gen && (!g_treg[tid].view_pkg || g_treg[tid].view_dirty == nvn_dirty_now() || g_treg[tid].view_ep == g_pkg_epoch)) { if (!g_pool_look) g_treg[tid].used = g_fence + 1; if (out) *out = g_treg[tid].view; return g_treg[tid].view_rid; }
     void *tp = tex_by_id_ptr(tid); __unsafe_unretained id<MTLTexture> t = (__bridge id<MTLTexture>)tp; if (out) *out = tp; return t ? t.gpuResourceID._impl : 0;
 }
 // Buffer textures of a format the host expands (nvn_fmt_expanded: three-component RGB8 / 16 / 32, *_UI2F / *_I2F, RGB10A2 signed): Metal has no such texture buffer format,
@@ -16384,17 +16480,36 @@ static uint64_t ph_prewarm_limit(int id_, int rw) {
 //   base + index at each submission (pool_seen_fold). With one shared bitmap such a table's bits named the wrong IDs and the IDs it read were never made for the read —
 //   a table walk that made small textures up front hid it, and it walks none now (#2269)
 static uint64_t pool_seen_gpu(int base, int ti) {
-    if (!g_seen_buf) { g_seen_buf = [g_dev newBufferWithLength:(1 + POOL_TABS) * POOL_SEEN_WORDS * 4 options:MTLResourceStorageModeShared]; g_seen_ptr = (uint32_t *)g_seen_buf.contents; res_add(g_seen_buf); }
+    if (!g_seen_buf) { g_seen_buf = [g_dev newBufferWithLength:2 * DMSH_POOL_EXACT_OFF options:MTLResourceStorageModeShared]; g_seen_ptr = (uint32_t *)g_seen_buf.contents; res_add(g_seen_buf); }   // the read bitmaps, then as many "read at its own size" bitmaps (dm_pool_mark_x)
     if (!base) return g_seen_buf.gpuAddress;
     memset(g_seen_ptr + (size_t)(1 + ti) * POOL_SEEN_WORDS, 0, POOL_SEEN_WORDS * 4);   // a new table in this slot: nothing it read yet
+    memset(g_seen_ptr + DMSH_POOL_EXACT_OFF / 4 + (size_t)(1 + ti) * POOL_SEEN_WORDS, 0, POOL_SEEN_WORDS * 4);
     return g_seen_buf.gpuAddress + (uint64_t)(1 + ti) * POOL_SEEN_WORDS * 4;
+}
+_Static_assert(DMSH_POOL_EXACT_OFF == (1 + POOL_TABS) * POOL_SEEN_WORDS * 4, "nvn_refl.h DMSH_POOL_EXACT_OFF (= Dsh.cs POOL_EXACT_OFF) is where the read bitmaps end");
+// Read at its own size (a .read, a size query, a write: Dsh.cs dm_pool_mark_x) through any table: no tail-mip stand-in for it (tex_idle_reclaim). These bits are never cleared
+static int pool_exact(int id_) {
+    if (!g_seen_ptr || id_ < 0 || id_ >= (int)(POOL_SEEN_WORDS * 32)) return 0;
+    const uint32_t *x = g_seen_ptr + DMSH_POOL_EXACT_OFF / 4;
+    if (atomic_load_explicit((_Atomic uint32_t *)&x[(unsigned)id_ >> 5], memory_order_relaxed) >> (id_ & 31) & 1) return 1;
+    for (int k = 0; k < g_ptab_max; k++) { const pool_tab *t = &g_ptab[k]; if (!t->used || t->samp || !t->base || id_ < t->base || (uint32_t)(id_ - t->base) >= POOL_SEEN_WORDS * 32) continue;
+        uint32_t l = (uint32_t)(id_ - t->base); if (atomic_load_explicit((_Atomic uint32_t *)&x[(size_t)(1 + k) * POOL_SEEN_WORDS + (l >> 5)], memory_order_relaxed) >> (l & 31) & 1) return 1; }
+    return 0;
+}
+// The IDs a word of the read bitmap names were read now (rd_ns); an ID whose entries hold a stand-in was read through it: a miss (made again as a new read, pool_seen_word)
+static void pool_read_stamp(unsigned i, uint32_t v, uint64_t now) {
+    for (; v; v &= v - 1) {
+        int id_ = (int)i * 32 + __builtin_ctz(v); if (id_ >= g_ntreg) break;
+        treg_t *r = &g_treg[id_]; r->rd_ns = now;
+        if (r->px == 1) { r->px = 2; g_px_live--; nvn_reclaim_miss(&g_rcs, id_); }
+    }
 }
 static void pool_seen_fold(void) {   // the slices of tables at a non-zero base into the global bitmap, by ID (base + index)
     uint32_t *g = g_seen_ptr;
     for (int k = 0; k < g_ptab_max; k++) {
         const pool_tab *t = &g_ptab[k]; if (!t->used || t->samp || !t->base) continue;
         const uint32_t *sl = g + (size_t)(1 + k) * POOL_SEEN_WORDS; unsigned words = MIN(t->n / 32 + 1, (unsigned)POOL_SEEN_WORDS);
-        for (unsigned j = 0; j < words; j++) for (uint32_t v = atomic_load((_Atomic uint32_t *)&sl[j]); v; v &= v - 1) {
+        for (unsigned j = 0; j < words; j++) for (uint32_t v = atomic_load((_Atomic uint32_t *)&sl[j]) ? atomic_exchange((_Atomic uint32_t *)&sl[j], 0) : 0; v; v &= v - 1) {   // taken: a shader's next read sets it again
             uint32_t id_ = (uint32_t)t->base + j * 32 + (uint32_t)__builtin_ctz(v); if (id_ >= POOL_SEEN_WORDS * 32) break;
             atomic_fetch_or((_Atomic uint32_t *)&g[id_ >> 5], 1u << (id_ & 31)); }
     }
@@ -16515,6 +16630,21 @@ static int pool_rw_covers(int id_) { for (int k = 0; k < g_ptab_max; k++) if (g_
 static void pool_evict_id(int id_) {   // every table entry for texture ID id_ to the dummy (g_rmu held, submit thread): a pool-held texture reclaim let go (alias_dead_views)
     for (int k = 0; k < g_ptab_max; k++) { const pool_tab *t = &g_ptab[k]; if (t->used && !t->samp && pool_covers(t, id_)) pool_ent_put(k, (uint32_t)(id_ - t->base), NULL, 0); }
 }
+// A stand-in the entries name now (pool_proxy_id): it leaves the residency set when the last entry naming it goes (pin_del returns 1: its retire is noted as asked for already).
+//   Not through res_remove while pinned (pool_pin_retire): that queues its entries to be looked up again, which made the texture it stands in for again at once. Named by none: behind this submission
+static void pool_px_handoff(id<MTLTexture> px) {
+    void *k = (__bridge void *)px;
+    pthread_mutex_lock(&g_pin_mu); int pinned = g_pin.n && nvn_hm_get(&g_pin, &k) != NULL; if (pinned) nvn_hm_put(&g_pin_ret, &k, (void *)1); pthread_mutex_unlock(&g_pin_mu);
+    if (!pinned) defer_obj_release(px);
+}
+// The entries for texture ID id_ that name view ov to its stand-in's view pv, the others to the dummy (g_rmu held, submit thread; alias_dead_views). 0: no entry named ov
+static int pool_proxy_id(int id_, void *ov, void *pv) {
+    int hit = 0; uint64_t rid = ((__bridge id<MTLTexture>)pv).gpuResourceID._impl;
+    for (int k = 0; k < g_ptab_max; k++) { const pool_tab *t = &g_ptab[k]; if (!t->used || t->samp || !pool_covers(t, id_)) continue;
+        uint32_t i = (uint32_t)(id_ - t->base); int me = t->obj[i] == ov && !t->rw; pool_ent_put(k, i, me ? pv : NULL, me ? rid : 0); hit |= me; }
+    if (hit) { g_treg[id_].px = 1; g_px_live++; }
+    return hit;
+}
 // The texture ID id_ names, made if the budget allows (limit: the largest texture made up front; a texture a shader read is made up to POOL_REQ_BYTES a frame). NULL: the dummy;
 //   *left: registered and left out by the budget (pool_left_scan makes it later). write: for an image table, which writes it: a render target no pass has written yet is made too
 //   (as an image slot makes it), else a target only shaders write through a pool stays the dummy for good
@@ -16528,7 +16658,7 @@ static void *pool_tex_obj(int id_, uint64_t limit, int *left, uint64_t *rid, int
     int seen = pool_seen(id_), hot_rereg = !seen && r->was_seen;
     if (!made && pool_tex_size(&r->t) > limit && !((seen || hot_rereg) && g_walk_req < POOL_REQ_BYTES)) { *left = 1; pool_miss_set(id_, PM_LEFT); return NULL; }
     if (hot_rereg) r->was_seen = 0;
-    void *tv = NULL; uint64_t tr = tex_fast_rid(id_, &tv);
+    void *tv = NULL; g_pool_look++; uint64_t tr = tex_fast_rid(id_, &tv); g_pool_look--;
     if (!made && tv) { g_walk_spent += pool_tex_size(&r->t); if (seen || hot_rereg) g_walk_req += pool_tex_size(&r->t); }
     if (!tv || !tr) { pool_miss_set(id_, PM_FAILED); return NULL; }
     pool_miss_set(id_, PM_MADE);
@@ -16855,6 +16985,7 @@ static void pool_seen_word(unsigned i, int recheck, int dg_chg, int sg_chg, uint
         int was_hot_pre = !unmade && ph_pre_take(id_);
         if ((unmade && (g_treg[id_].view || tex_get(g_treg[id_].t.serial))) || was_hot_pre) {
             if (!g_treg[id_].gone && tex_storage_live(&g_treg[id_])) ph_record_tex(&g_treg[id_].t);
+            if (unmade && g_treg[id_].px == 2) { g_treg[id_].px = 0; g_rcs.win_back++; }   // a miss on its stand-in: made again from guest memory
             if (unmade) {
                 g_pool_seen_late++;
                 // The first cases one by one (#2269): which way each was missed — waiting in the budget queue, or not there (a registration path that never looked it up)
@@ -16873,7 +17004,7 @@ static void pool_seen_word(unsigned i, int recheck, int dg_chg, int sg_chg, uint
             if (!sg_chg && r->view && r->view_ser == sg && (!r->view_pkg || (g_cb && ep && r->view_ep == ep)) && pool_tabs_match(id_, r->view, r->view_rid)) continue;   // guest-memory dirty bumps only affect CPU-written textures not yet checked this epoch
             g_pool_upd_seen++;
             if (r->view && !pool_rw_covers(id_)) {
-                void *tv = NULL; uint64_t tr = tex_fast_rid(id_, &tv);
+                void *tv = NULL; g_pool_look++; uint64_t tr = tex_fast_rid(id_, &tv); g_pool_look--;
                 if (pool_tabs_match(id_, tv, tr)) continue;
             }
             { int lr = pool_tex_update(id_, 0); if (pool_dset_has(&g_punwritten, id_)) pu_settle(id_, lr); }
@@ -16893,9 +17024,12 @@ static void pool_seen_scan(void) {
     if (new_sub) {
         pool_walk_frame();
         pool_seen_fold();
-        const uint32_t *w = g_seen_ptr; unsigned words = MIN((unsigned)g_ntreg / 32 + 1, (unsigned)POOL_SEEN_WORDS);
+        uint32_t *w = g_seen_ptr; unsigned words = MIN((unsigned)g_ntreg / 32 + 1, (unsigned)POOL_SEEN_WORDS); const uint64_t now = reclaim_now();
         for (unsigned i = 0; i < words; i++) {
-            uint32_t fresh = w[i] & ~g_seen_done[i];
+            // Taken and cleared: the bits a shader set since the last submission are when each ID was last read (rd_ns, tex_idle_reclaim); g_seen_done keeps which were ever read
+            uint32_t rd = atomic_load_explicit((_Atomic uint32_t *)&w[i], memory_order_relaxed) ? atomic_exchange((_Atomic uint32_t *)&w[i], 0) : 0;
+            if (rd) pool_read_stamp(i, rd, now);
+            uint32_t fresh = rd & ~g_seen_done[i];
             if (fresh) {
                 g_seen_done[i] |= fresh; g_seen_todo[i] |= fresh;
                 if (!(g_seen_listed[i >> 5] & (1u << (i & 31)))) { g_seen_listed[i >> 5] |= 1u << (i & 31); g_seen_words[g_nseen_words++] = (uint16_t)i; }
