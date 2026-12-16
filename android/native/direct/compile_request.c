@@ -769,7 +769,7 @@ int s2a_compile_request_build(const struct s2a_compile_request_input *in,
                     if (in->ubo_bytes[st][i] < 8) continue;
                     if (!first) sb_puts(&b, ",");
                     first = 0;
-                    char sl[8]; snprintf(sl, sizeof sl, "%d", i + 3);
+                    char sl[12]; snprintf(sl, sizeof sl, "%d", i + 3);   // 12 = 任意 int 的十进制位数 + 符号 + 结尾 0（gcc -Werror=format-truncation）
                     sb_key_u32(&b, sl, in->ubo_bytes[st][i] / 8);
                 }
                 sb_puts(&b, "}");
