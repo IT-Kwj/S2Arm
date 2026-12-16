@@ -31,7 +31,8 @@ CASES = (
      {"byres_buffer_touch_lands", "byres_buffer_op_touch_lands"},
      {"byres_buffer_touch_lands", "byres_buffer_op_touch_lands", "byres_virtual_phys_touch_lands", "byres_virtual_unknown_lands", "byres_alias_phys_touch_lands", "byres_alias_partial_lands"}),
     ("虚拟池目标不比背后的物理页", PASS,
-     "    for (int r = 0; r < nrun; r++) if (lo < runs[r][0] + runs[r][1] && runs[r][0] < hi) return 1;\n", "",
+     "    for (int r = 0; r < nrun; r++) if (lo < runs[r][0] + runs[r][1] && runs[r][0] < hi) return 1;\n",
+     "    (void)runs; (void)nrun;\n",   # 参数照旧引用：删整行会让 -Werror,-Wunused-parameter 先把变异体编不过
      {"byres_virtual_phys_touch_lands"}, {"byres_virtual_phys_touch_lands"}),
     ("虚拟池判不出当不碰", PASS,
      "        if ((nrun = nvn_sparse_runs(t->pool, tlo, t->L.size, runs, PARK_RUNS_MAX)) < 0) return 1;",
