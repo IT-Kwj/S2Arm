@@ -468,7 +468,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                 // S2Arm 11-07: upstream turned "else { if (c) {...} [else {...}] }" into an ElseIf block here. The SPIR-V generator
                 // (SpirvGenerator BlockEntered) only takes an immediately following Else as the false target of an If and emits no branch
                 // into an ElseIf block, so the else-if arm became unreachable and was dropped. With DebugMode on every Else holds comment
-                // nodes and never got rewritten; with it off, propagation empties the Else and the arm vanished (BotW skinning vertex shader
+                // nodes and never got rewritten; with it off, propagation empties the Else and the arm vanished (an open-world game's skinning vertex shader
                 // 0068dfb7db3baf9a kept bone 0 of 4). ElseIf only prettifies GLSL; the nested else { if } has the same meaning, so keep it.
             }
         }
