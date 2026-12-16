@@ -7989,23 +7989,29 @@ static void canon_yield_to_draw(void) {
     nvn_plat_log(NVN_PLAT_LOG_INFO, "pipe", b);
 }
 static uint64_t thread_cpu_ns(void) { struct timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
-int nvk_gfx_canon_pair_where(const uint8_t vs[8], const uint8_t fs[8], size_t *index, size_t *next) __attribute__((weak));
+int nvk_gfx_canon_pair_where(const uint8_t vs[8], const uint8_t fs[8], size_t *index, size_t *built, int *state,
+                             int64_t *hint_age_ms) __attribute__((weak));
 static void first_use_slow_note(const nvn_gpu_pipe_desc *d, uint64_t wall, uint64_t cpu, unsigned others, unsigned canon_others,
                                 const VkPipelineCreationFeedback *feedback) {
     const struct nvn_gpu_shader_s *vs = d->st[NVN_GPU_SH_VS].sh, *fs = d->st[NVN_GPU_SH_FS].sh;
-    size_t index = 0, next = 0;
-    const int where = vs && fs && nvk_gfx_canon_pair_where ? nvk_gfx_canon_pair_where(vs->src_key, fs->src_key, &index, &next) : -1;
-    char canon[96];
+    size_t index = 0, built = 0;
+    int state = 0;
+    int64_t hint_age = -1;
+    const int where = vs && fs && nvk_gfx_canon_pair_where
+        ? nvk_gfx_canon_pair_where(vs->src_key, fs->src_key, &index, &built, &state, &hint_age) : -1;
+    char canon[192], hint[64] = "没收到程序创建信号";
+    if (hint_age >= 0) snprintf(hint, sizeof hint, "程序创建信号在 %.1f 秒前", (double)hint_age / 1e3);
     if (where < 0) snprintf(canon, sizeof canon, "规范表 无");
     else if (!where) snprintf(canon, sizeof canon, "规范表 不在（真新组合）");
-    else snprintf(canon, sizeof canon, "规范表 第 %zu 份（预热已跑到 %zu 份，%s）", index, next, index < next ? "已跑过" : "还没跑到");
+    else snprintf(canon, sizeof canon, "规范表 第 %zu 份（预热已建 %zu 份，这份%s；%s）", index, built,
+                  state == 2 ? "已建" : state == 1 ? "在建" : "还没建", hint);
     const int valid = feedback && (feedback->flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT);
     char key[2][17] = {"", ""};
     for (int k = 0; k < 8; ++k) {
         if (vs) snprintf(key[0] + 2 * k, 3, "%02x", vs->src_key[k]);
         if (fs) snprintf(key[1] + 2 * k, 3, "%02x", fs->src_key[k]);
     }
-    char b[320];
+    char b[400];
     snprintf(b, sizeof b, "首遇建管线慢：vkCreate 墙钟 %.1f 毫秒、本线程 CPU %.1f 毫秒；起建时另有 %u 条在建（其中规范预热 %u 条）；驱动缓存%s；%s；VS %s FS %s",
              (double)wall / 1e6, (double)cpu / 1e6, others, canon_others,
              !valid ? "反馈无效" : (feedback->flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) ? "命中" : "未命中", canon,

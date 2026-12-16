@@ -51,6 +51,8 @@ struct nvk_gfx_warm_plan {
     uint8_t mark[32];
     char mark_dir[512];
     int finished, complete, requested;
+    int keys_owner;        // 本计划装了常驻键表：建的顺序按程序创建信号排（canon_pick）
+    size_t seq, hinted;    // 按键序走到哪了；按信号提前建了几份
 };
 
 static int canon_stopping(const struct nvk_gfx_warm_plan *plan) {
@@ -281,22 +283,130 @@ void nvk_gfx_warm_end(struct nvk_gfx_warm_plan *plan) {
     free(plan);
 }
 
-// 首遇建管线读数（后端 vkCreate 慢于 100 毫秒那一行）：查这条绘制的 VS/FS 在不在规范预热表里、表里第几份、预热已跑到第几份。
+// 首遇建管线读数（后端 vkCreate 慢于 100 毫秒那一行）：查这条绘制的 VS/FS 在不在规范预热表里、表里第几份、这份建了没有、程序创建信号来了多久。
 //   键表在第一次排好序后常驻一份只读副本（每份 16 字节，2.7 万份约 430 KB），不随计划释放：后端任何时刻查都不碰已释放的计划
 static uint8_t (*g_canon_keys)[2][8];
 static _Atomic size_t g_canon_nkeys, g_canon_next;
 static int canon_key_compare(const void *a, const void *b) { return memcmp(a, b, sizeof(uint8_t[2][8])); }
-// 返回 1 = 在表里（*index 为排序后的第几份、*next 为预热已跑到第几份）；0 = 不在；-1 = 本局没有规范预热表
-int nvk_gfx_canon_pair_where(const uint8_t vs[8], const uint8_t fs[8], size_t *index, size_t *next) {
-    const size_t n = atomic_load_explicit(&g_canon_nkeys, memory_order_acquire);
-    *next = atomic_load_explicit(&g_canon_next, memory_order_relaxed);
-    if (!n) return -1;
+static size_t canon_key_find(const uint8_t vs[8], const uint8_t fs[8], size_t n) {   // 返回序号；n = 不在表里
     uint8_t want[2][8];
     memcpy(want[0], vs, 8);
     memcpy(want[1], fs, 8);
     const uint8_t (*hit)[2][8] = bsearch(want, g_canon_keys, n, sizeof *g_canon_keys, canon_key_compare);
-    if (!hit) return 0;
-    *index = (size_t)(hit - (const uint8_t (*)[2][8])g_canon_keys);
+    return hit ? (size_t)(hit - (const uint8_t (*)[2][8])g_canon_keys) : n;
+}
+
+// 按程序创建提前建（12-16 长局读数：82 条首遇慢建 82 条都在规范表里、都排在预热跑到的位置之后；预热按键序一局只跑到 2%）。
+//   游戏建一个程序（ProgramSetShaders）就说明它的阶段组合快要画了：把这些阶段两两成对在表里查，查到的序号压栈，
+//   预热每建一份先从栈顶取（最新建的程序最先画），栈空才按键序走。同一份只压一次（首次信号时刻非 0 即已压过）。
+//   表还没装好（清单预热没做完）时来的信号先按原键存着，装表时按到达顺序压栈。
+//   每份的状态：0 没建、1 在建、2 建完；探针按它报「已建 / 在建 / 还没建」，不再按序号和进度比（顺序不再是键序）。
+static pthread_mutex_t g_hint_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t (*g_hint_raw)[2][8];
+static uint64_t *g_hint_raw_ms;
+static size_t g_hint_raw_n, g_hint_raw_cap;
+static uint32_t *g_hint_stack;
+static size_t g_hint_top;
+static _Atomic uint64_t *g_canon_hint_ms;   // 每份首次收到程序创建信号的时刻（单调钟毫秒）；0 = 没收到
+static _Atomic uint8_t *g_canon_state;
+static void canon_hint_push_locked(size_t index, uint64_t ms) {
+    uint64_t none = 0;
+    if (atomic_compare_exchange_strong_explicit(&g_canon_hint_ms[index], &none, ms, memory_order_relaxed, memory_order_relaxed))
+        g_hint_stack[g_hint_top++] = (uint32_t)index;   // 每份最多压一次，栈容量 = 表份数，不会溢出
+}
+void nvk_gfx_canon_hint(const uint8_t (*keys)[8], int n) {
+    static const uint8_t zero[8];
+    const uint64_t ms = now_ns() / 1000000u + 1;   // 单调钟毫秒 + 1：0 留给「没收到」
+    pthread_mutex_lock(&g_hint_mu);
+    const size_t nk = atomic_load_explicit(&g_canon_nkeys, memory_order_relaxed);
+    for (int i = 0; i < n; ++i) {
+        if (!memcmp(keys[i], zero, 8)) continue;
+        for (int j = 0; j < n; ++j) {
+            if (j == i || !memcmp(keys[j], zero, 8)) continue;   // 阶段序与 VS/FS 无关：两个方向都查，表里只有真 VS→FS 那个方向
+            if (nk) {
+                const size_t index = canon_key_find(keys[i], keys[j], nk);
+                if (index < nk) canon_hint_push_locked(index, ms);
+                continue;
+            }
+            if (g_hint_raw_n == g_hint_raw_cap) {
+                const size_t cap = g_hint_raw_cap ? 2 * g_hint_raw_cap : 1024;
+                uint8_t (*raw)[2][8] = realloc(g_hint_raw, cap * sizeof *raw);
+                if (raw) g_hint_raw = raw;
+                uint64_t *raw_ms = raw ? realloc(g_hint_raw_ms, cap * sizeof *raw_ms) : NULL;
+                if (raw_ms) g_hint_raw_ms = raw_ms;
+                if (!raw || !raw_ms) continue;   // 分配失败只丢这条提速信号
+                g_hint_raw_cap = cap;
+            }
+            memcpy(g_hint_raw[g_hint_raw_n][0], keys[i], 8);
+            memcpy(g_hint_raw[g_hint_raw_n][1], keys[j], 8);
+            g_hint_raw_ms[g_hint_raw_n++] = ms;
+        }
+    }
+    pthread_mutex_unlock(&g_hint_mu);
+}
+// 装表（第一次 begin 排好序后）：键表、每份状态、信号时刻、栈一起分配，表装好前攒下的原键按到达顺序压栈。返回 1 = 装上了
+static int canon_install_keys(const struct nvk_gfx_warm_plan *p) {
+    if (atomic_load_explicit(&g_canon_nkeys, memory_order_relaxed)) return 0;
+    uint8_t (*keys)[2][8] = malloc(p->count * sizeof *keys);
+    _Atomic uint64_t *hint_ms = calloc(p->count, sizeof *hint_ms);
+    _Atomic uint8_t *state = calloc(p->count, sizeof *state);
+    uint32_t *stack = malloc(p->count * sizeof *stack);
+    if (!keys || !hint_ms || !state || !stack) { free(keys); free(hint_ms); free(state); free(stack); return 0; }
+    for (size_t i = 0; i < p->count; ++i) memcpy(keys[i], p->pairs[i].key, sizeof keys[i]);
+    pthread_mutex_lock(&g_hint_mu);
+    g_canon_keys = keys;
+    g_canon_hint_ms = hint_ms;
+    g_canon_state = state;
+    g_hint_stack = stack;
+    for (size_t r = 0; r < g_hint_raw_n; ++r) {
+        const size_t index = canon_key_find(g_hint_raw[r][0], g_hint_raw[r][1], p->count);
+        if (index < p->count) canon_hint_push_locked(index, g_hint_raw_ms[r]);
+    }
+    free(g_hint_raw);
+    free(g_hint_raw_ms);
+    g_hint_raw = NULL;
+    g_hint_raw_ms = NULL;
+    g_hint_raw_n = g_hint_raw_cap = 0;
+    atomic_store_explicit(&g_canon_nkeys, p->count, memory_order_release);
+    pthread_mutex_unlock(&g_hint_mu);
+    return 1;
+}
+// 这一次建哪一份：装表的计划先取栈顶还没建的；栈空时用调用方给的序号，那份已提前建过就往后找第一份没建的。
+//   每次调用都取一份没建过的：调用次数 = 份数时每份恰好建一次（完成判据「试过 = 份数」不变）。不是装表的计划（同进程第二个计划）照旧按给的序号
+static size_t canon_pick(struct nvk_gfx_warm_plan *p, size_t index, int *hinted) {
+    *hinted = 0;
+    if (!p->keys_owner) return index;
+    size_t pick = p->count;
+    pthread_mutex_lock(&g_hint_mu);
+    while (g_hint_top && pick == p->count) {
+        const uint32_t i = g_hint_stack[--g_hint_top];
+        if (!atomic_load_explicit(&g_canon_state[i], memory_order_relaxed)) { pick = i; *hinted = 1; }
+    }
+    pthread_mutex_unlock(&g_hint_mu);
+    if (pick == p->count) {
+        if (!atomic_load_explicit(&g_canon_state[index], memory_order_relaxed)) pick = index;
+        else {
+            while (p->seq < p->count && atomic_load_explicit(&g_canon_state[p->seq], memory_order_relaxed)) ++p->seq;
+            pick = p->seq < p->count ? p->seq : index;
+        }
+    }
+    atomic_store_explicit(&g_canon_state[pick], 1, memory_order_relaxed);
+    return pick;
+}
+// 返回 1 = 在表里（*index 表里第几份、*built 预热已建几份、*state 0 没建 / 1 在建 / 2 建完、*hint_age_ms 程序创建信号到现在多少毫秒，没收到为 -1）；
+//   0 = 不在；-1 = 本局没有规范预热表
+int nvk_gfx_canon_pair_where(const uint8_t vs[8], const uint8_t fs[8], size_t *index, size_t *built, int *state, int64_t *hint_age_ms) {
+    const size_t n = atomic_load_explicit(&g_canon_nkeys, memory_order_acquire);
+    *built = atomic_load_explicit(&g_canon_next, memory_order_relaxed);
+    *state = 0;
+    *hint_age_ms = -1;
+    if (!n) return -1;
+    const size_t at = canon_key_find(vs, fs, n);
+    if (at == n) return 0;
+    *index = at;
+    *state = atomic_load_explicit(&g_canon_state[at], memory_order_relaxed);
+    const uint64_t ms = atomic_load_explicit(&g_canon_hint_ms[at], memory_order_relaxed);
+    if (ms) *hint_age_ms = (int64_t)(now_ns() / 1000000u + 1 - ms);
     return 1;
 }
 int nvk_gfx_warm_begin(struct nvk_gfx_warm_plan **out, int (*stopping)(void *), void *user) {
@@ -367,10 +477,7 @@ int nvk_gfx_warm_begin(struct nvk_gfx_warm_plan **out, int (*stopping)(void *), 
     p->before.live_bytes = measured.live_bytes;
     for (size_t i = 0; i < p->count; ++i) p->pairs_only += !p->pairs[i].first;
     qsort(p->pairs, p->count, sizeof *p->pairs, canon_pair_compare);
-    if (!atomic_load_explicit(&g_canon_nkeys, memory_order_relaxed) && (g_canon_keys = malloc(p->count * sizeof *g_canon_keys))) {
-        for (size_t i = 0; i < p->count; ++i) memcpy(g_canon_keys[i], p->pairs[i].key, sizeof g_canon_keys[i]);
-        atomic_store_explicit(&g_canon_nkeys, p->count, memory_order_release);
-    }
+    p->keys_owner = canon_install_keys(p);
     *out = p;
     shader_leave();
     return (int)p->count;
@@ -485,8 +592,20 @@ static enum canon_result canon_compile(struct nvk_gfx_warm_plan *p, const struct
 void nvk_gfx_warm_build(struct nvk_gfx_warm_plan *p, size_t index) {
     if (!p || index >= p->count) return;
     if (shader_enter()) { atomic_fetch_add(&p->results[CANON_STOPPED], 1); return; }
+    int hinted;
+    index = canon_pick(p, index, &hinted);
     const enum canon_result result = canon_compile(p, &p->pairs[index]);
-    atomic_store_explicit(&g_canon_next, index + 1, memory_order_relaxed);
+    if (p->keys_owner) atomic_store_explicit(&g_canon_state[index], 2, memory_order_relaxed);
+    const size_t built = atomic_fetch_add_explicit(&g_canon_next, 1, memory_order_relaxed) + 1;
+    if (hinted) {
+        const size_t h = ++p->hinted;
+        if (!(h & (h - 1)) || !(h % 64))
+        {
+            char b[128];
+            snprintf(b, sizeof b, "规范预热按程序创建提前建累计 %zu 份（共建 %zu 份，其余按键序）", h, built);
+            nvn_plat_log(NVN_PLAT_LOG_INFO, "warm", b);
+        }
+    }
     // A deterministic miss cannot produce a variant. A transient failure must retry.
     if (result != CANON_COMPILED && result != CANON_STOPPED && p->pairs[index].late_first) {
         size_t skipped = 0;

@@ -585,11 +585,14 @@ int main(int argc, char **argv) {
     }
     release_stages(&input);
     puts("PASS real VS/FS link and 17 single-allocation failures with no false receipt");
-    {   // 首遇读数查表：常驻键表 = 第一次排好序的表；表里第 0 份查得到、序号 0；改一个字节查不到；预热进度 = 最近建的序号 + 1（上面最后建的是第 0 份）
+    {   // 首遇读数查表：常驻键表 = 第一次排好序的表（装表的是第一个计划，1 份，上面建过）；第 0 份查得到、序号 0、已建、没收到程序信号；改一个字节查不到
         size_t index = 99, next = 0;
+        int state = -1;
+        int64_t age = 0;
         const size_t n = atomic_load(&g_canon_nkeys);
         assert(n > 0 && g_canon_keys);
-        assert(nvk_gfx_canon_pair_where(g_canon_keys[0][0], g_canon_keys[0][1], &index, &next) == 1 && index == 0 && next == 1);
+        assert(nvk_gfx_canon_pair_where(g_canon_keys[0][0], g_canon_keys[0][1], &index, &next, &state, &age) == 1 && index == 0 &&
+               next >= 1 && state == 2 && age == -1);
         uint8_t fs[8];
         memcpy(fs, g_canon_keys[n - 1][1], 8);
         fs[7] ^= 0xff;
@@ -597,8 +600,53 @@ int main(int argc, char **argv) {
         memcpy(vs, g_canon_keys[n - 1][0], 8);
         int found = 0;
         for (size_t i = 0; i < n; ++i) found |= !memcmp(g_canon_keys[i][0], vs, 8) && !memcmp(g_canon_keys[i][1], fs, 8);
-        assert(nvk_gfx_canon_pair_where(vs, fs, &index, &next) == found);
+        assert(nvk_gfx_canon_pair_where(vs, fs, &index, &next, &state, &age) == found);
         puts("PASS canon pair lookup for slow first-use builds");
+    }
+    {   // 按程序创建提前建。换上一张 4 份的表（键已排序：第 i 份 VS = {i+1}、FS = {0x80+i}），手算：
+        //   程序 1 = {第 3 份 FS, 第 3 份 VS}（阶段序反着给）→ 只有 VS→FS 方向在表里 → 压第 3 份；同一程序再来一次不重压 → 栈里 1 份
+        //   程序 2 = {第 1 份 VS, 第 1 份 FS, 全零阶段} → 压第 1 份（全零键不配对）；栈 [3, 1]
+        //   取份（调用方给的序号依次 0、1、2、3）：栈顶 1（提前）→ 栈顶 3（提前）→ 序号 2（键序）→ 序号 3 已建、往后找第一份没建的 = 0
+        //   四次各取一份、互不重复；探针读第 3 份 = 建了、信号时刻 ≥ 0；第 2 份没收到信号
+        static uint8_t keys[4][2][8];
+        for (int i = 0; i < 4; ++i) { memset(keys[i], 0, sizeof keys[i]); keys[i][0][7] = (uint8_t)(i + 1); keys[i][1][7] = (uint8_t)(0x80 + i); }
+        static _Atomic uint64_t hint_ms[4];
+        static _Atomic uint8_t state4[4];
+        static uint32_t stack[4];
+        g_canon_keys = keys;
+        g_canon_hint_ms = hint_ms;
+        g_canon_state = state4;
+        g_hint_stack = stack;
+        g_hint_top = 0;
+        atomic_store(&g_canon_nkeys, 4);
+        uint8_t prog1[2][8], prog2[3][8] = {{0}};
+        memcpy(prog1[0], keys[3][1], 8);
+        memcpy(prog1[1], keys[3][0], 8);
+        nvk_gfx_canon_hint((const uint8_t (*)[8])prog1, 2);
+        nvk_gfx_canon_hint((const uint8_t (*)[8])prog1, 2);
+        assert(g_hint_top == 1 && g_hint_stack[0] == 3);
+        memcpy(prog2[0], keys[1][0], 8);
+        memcpy(prog2[1], keys[1][1], 8);
+        nvk_gfx_canon_hint((const uint8_t (*)[8])prog2, 3);
+        assert(g_hint_top == 2 && g_hint_stack[1] == 1);
+        struct nvk_gfx_warm_plan q = {.count = 4, .keys_owner = 1};
+        int hinted = -1;
+        const size_t want[4] = {1, 3, 2, 0};
+        const int want_hinted[4] = {1, 1, 0, 0};
+        for (size_t call = 0; call < 4; ++call) {
+            const size_t got = canon_pick(&q, call, &hinted);
+            if (got != want[call] || hinted != want_hinted[call]) {
+                printf("FAIL: 第 %zu 次取份 期望 第 %zu 份（提前 %d），真结果 第 %zu 份（提前 %d）\n", call, want[call], want_hinted[call], got, hinted);
+                return 1;
+            }
+            atomic_store(&state4[got], 2);
+        }
+        size_t index = 0, built = 0;
+        int state = -1;
+        int64_t age = -2;
+        assert(nvk_gfx_canon_pair_where(keys[3][0], keys[3][1], &index, &built, &state, &age) == 1 && index == 3 && state == 2 && age >= 0);
+        assert(nvk_gfx_canon_pair_where(keys[2][0], keys[2][1], &index, &built, &state, &age) == 1 && index == 2 && age == -1);
+        puts("PASS canon warm builds pairs of newly created programs first");
     }
     return 0;
 }
