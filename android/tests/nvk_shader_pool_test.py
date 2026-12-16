@@ -340,6 +340,48 @@ void main() {{
         print(f'PASS: {len(variants)} prepared numeric negative controls')
         return 0
 
+    if sys.argv[1:] == ['--lib-mask-mutants']:
+        # 事实复用登记库程序的掩码 fact_cache_mask_lib：fact_mask_lib_test.c 逐类核拒收（真头文件全过）；
+        #   负对照：在 fact_cache_mask_lib 函数体里逐类撤掉拒收 / 收窄条件，对应那一行必红（别的函数里同样的文字不动）
+        cache_path = native/'gfx_plat/nvk_shader_fact_cache.h'
+        cache = cache_path.read_text()
+        base.append('-I'+str(native/'gfx_plat'))
+        test_c = ROOT/'android/tests/fact_mask_lib_test.c'
+        def build_run(tag, header_text):
+            d = out/('lib-mask-' + tag); d.mkdir(exist_ok=True)
+            (d/'nvk_shader.c').write_text(original.read_text())
+            (d/'nvk_shader_fact_cache.h').write_text(header_text)
+            src = d/'fact_mask_lib_test.c'
+            src.write_text(test_c.read_text().replace('#include "../native/gfx_plat/nvk_shader.c"', f'#include "{d/"nvk_shader.c"}"'))
+            exe = d/'test'
+            host_link.run(base + ['-I' + str(ROOT/'android/tests'), str(src), *map(str, libs), strip, '-lm', '-o', str(exe)], check=True, timeout=120)
+            return subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+        good = build_run('real', cache)
+        sys.stdout.write(good.stdout)
+        assert good.returncode == 0 and 'all checks passed' in good.stdout, (good.returncode, good.stdout, good.stderr)
+        lo = cache.index('static int fact_cache_mask_lib(')
+        hi = cache.index('\n}\n', lo) + 3
+        body = cache[lo:hi]
+        for name, before, after, expected in [
+            ('tbuf', 'e->src_kind == NVN_RB_TBUF ', '0 ', 'texture buffer (TBUF) refused'),
+            ('texu', 'e->src_kind == NVN_RB_TEXU ', '0 ', 'user-cbuf texture handle (TEXU) refused'),
+            ('tbufu', 'e->src_kind == NVN_RB_TBUFU ', '0 ', 'user-cbuf texture buffer handle (TBUFU) refused'),
+            ('texp', 'e->src_kind == NVN_RB_TEXP ', '0 ', 'whole texture pool (TEXP) refused'),
+            ('sampp', 'e->src_kind == NVN_RB_SAMPP ', '0 ', 'whole sampler pool (SAMPP) refused'),
+            ('image', 'e->cls == NVN_GPU_RES_IMAGE ', '0 ', 'storage image refused'),
+            ('image-tbuf', 'e->cls == NVN_GPU_RES_IMAGE_TBUF)', '0)', 'storage image buffer refused'),
+            ('array', 'e->count != 1 || ', '', 'combined texture array refused'),
+            ('high-slot', 'e->src_reg >= 32 || ', '', 'combined slot >= 32 refused'),
+            ('second-source', ' || e->src_reg2 != UINT16_MAX', '', 'separate sampler second source refused'),
+            ('live', '!pg->lib_sourced || ', '', 'live-compiled program refused'),
+            ('compute', ' || pg->is_compute', '', 'compute program refused'),
+        ]:
+            assert body.count(before) == 1, (name, 'mutation anchor')
+            r = build_run(name, cache[:lo] + body.replace(before, after) + cache[hi:])
+            assert r.returncode != 0 and ('FAIL: ' + expected) in r.stderr, (name, r.returncode, r.stdout, r.stderr)
+            print(f'NEGATIVE CONTROL PASS: lib mask {name} -> FAIL: {expected}', flush=True)
+        return 0
+
     if sys.argv[1:] == ['--fu-reflection']:
         import base64
         exe = out/'graphics-fu-reflection'
@@ -1315,7 +1357,7 @@ void main() {{
         print(f'PASS: {len(changes)} negative controls')
         return 0
     if sys.argv[1:]:
-        raise ValueError('usage: nvk_shader_pool_test.py [--withdraw | --fact-wide-mutants | --gs-libpack-mutants | --lp-prepared | --lp-prepared-plain | --cs-libpack-mutants | --lp-gate-mutants | --compute-warm-mutants | --diag-mutants | --live-compile-mutants | --graphics-image-mutants | --cs-ubo-sampler-mutants]'
+        raise ValueError('usage: nvk_shader_pool_test.py [--withdraw | --lib-mask-mutants | --fact-wide-mutants | --gs-libpack-mutants | --lp-prepared | --lp-prepared-plain | --cs-libpack-mutants | --lp-gate-mutants | --compute-warm-mutants | --diag-mutants | --live-compile-mutants | --graphics-image-mutants | --cs-ubo-sampler-mutants]'
                          '（其余参数是 gs_compiler_chain_test.py / tbuf_compiler_chain_test.py 的子命令）')
     # 存储图像的声明（数值类 + SPIR-V Image Format）落程序记录：生产 sampled_decl，手搭 SPIR-V
     exe = out/'image-decl'
