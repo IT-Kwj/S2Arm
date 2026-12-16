@@ -64,6 +64,19 @@ def deliver(c, gid, game, out, program, pack, image=None):
     return s2arm, img
 
 
+def park(c, game, img, roots, extraction):
+    """.img 交付好之后不留解包那份 RomFS（12-16，build.park_romfs）：解包 romfs.std 删掉、记指针，重出时从这份 .img 拷回；
+    产物根各版本目录里克隆它的 romfs.std 换成软链 + 身份记录（不然克隆还占着同一块，腾了等于没腾）。腾不成只记一行，不影响交付"""
+    import build
+    try:
+        if not build.park_romfs(c, game, img):
+            return
+        for version in sorted(Path(roots).glob('*/' + build.STD)):
+            build.park_root_std(c, version.parent, extraction)
+    except OSError as error:
+        print(f'[s2a] 腾解包 RomFS 没做完：{c.redact(str(error))}', file=sys.stderr, flush=True)  # 非玩家句
+
+
 def build(c, extra_env=None, on_line=None):
     """extra_env：作业层给的少数 S2A_* 设置（c.env() 会清掉它们）：S2A_ANDROID_ENGINE 预编引擎目录（取 identity.json）、S2A_ANDROID_BANNER 游戏库商店横图。
     on_line：一键出包逐行输出交给它（作业层的里程碑认行器 milestones.OneclickLines，同打 iPhone 包）。
@@ -146,6 +159,7 @@ def build(c, extra_env=None, on_line=None):
                 raise Failure('安卓交付物不完整。')
             c.begin('打包 .s2arm')   # 与 iPhone 导出同一阶段名（翻译表已有）
             s2arm, img = deliver(c, gid, game, out, program, pack)
+            park(c, game, img, out / 'roots', extraction)
             return dict(target='android', s2arm=str(s2arm), img=str(img), folder=str(out),
                         outputBytes=s2arm.stat().st_size + img.stat().st_size)
         except (OSError, KeyError, ValueError, ContractError) as error:

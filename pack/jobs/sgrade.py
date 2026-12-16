@@ -55,7 +55,7 @@ def find_program(c, game, extract=True):
     if d:
         return "saved", d
     try:
-        if extract_valid(c, game):
+        if extract_valid(c, game, parked=True):   # 只取 exefs：RomFS 腾进 IMG 也行
             return "cache", shared_dir(c, game) / "extract/exefs"
     except (OSError, Failure, ValueError):
         pass

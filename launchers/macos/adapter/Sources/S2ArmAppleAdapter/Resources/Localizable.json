@@ -8460,6 +8460,10 @@
   "en": "Unpacking finished; verifying the merged result and writing the cache"
  },
  {
+  "source": "从这款的游戏 IMG 取回 RomFS（{0} GB，不重新解包原件）",
+  "en": "Restoring the RomFS from this game's IMG ({0} GB, without unpacking the original again)"
+ },
+ {
   "source": "解包结果缺少 NPDM 或 NACP。",
   "en": "The unpacked result is missing the NPDM or NACP."
  },
