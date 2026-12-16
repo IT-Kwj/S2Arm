@@ -668,10 +668,16 @@ unsigned s2a_foreign_scan_cached(const char *home, const char *key, const char *
         if (ok && !fgets(l, sizeof l, f)) l[0] = 0;
         fclose(f);
         k[strcspn(k, "\n")] = 0; l[strcspn(l, "\n")] = 0;
-        if (ok && !strcmp(k, key)) { if (bytes) *bytes = b; if (line && n) snprintf(line, n, "%s", l); if (reused) *reused = 1; return c; }
+        if (ok && !strcmp(k, key)) {
+            if (bytes) *bytes = b;
+            if (line && n) snprintf(line, n, "%s", l);
+            if (reused) *reused = 1;
+            return c;
+        }
     }
     uint64_t b = 0; char l[1600] = ""; unsigned c = s2a_foreign_scan(home, &b, l, sizeof l);
-    if (bytes) *bytes = b; if (line && n) snprintf(line, n, "%s", l);
+    if (bytes) *bytes = b;
+    if (line && n) snprintf(line, n, "%s", l);
     if (key && cache) { char tmp[2100]; snprintf(tmp, sizeof tmp, "%s.tmp", cache);
         FILE *w = fopen(tmp, "w"); if (w) { int e = fprintf(w, "%s\n%u %llu\n%s\n", key, c, (unsigned long long)b, l) < 0; e |= fclose(w) != 0; if (e || rename(tmp, cache)) unlink(tmp); } }
     return c;
