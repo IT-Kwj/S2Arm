@@ -1866,9 +1866,10 @@ NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData 
     for (int i = 0; i < npin; i++) prog_pin_add(o->serial, o, &pinrefs[i]);
     prog_pin_release(old_serial, o);   // 新阶段已经 pin 好：旧阶段不再被当前 program 引用，源快照可淘汰
 #endif
-#if !defined(__ANDROID__) && !defined(__OHOS__)
-    nvn_be_pair_prefetch((const uint8_t (*)[8])pre_keys, n);   // 这对顶点 / 片元的随包拉取基础管线先在后台取（nvn_mtl.m），首遇直接用拉取管线画
-#endif
+    // 这对顶点 / 片元的程序创建信号：苹果先在后台取随包拉取基础管线（nvn_mtl.m），首遇直接用拉取管线画；
+    //   安卓 / 鸿蒙走回放层（rp_entry.c）转给规范预热，把这些阶段对提到预热队首（nvk_gfx_canon_hint；鸿蒙没有规范预热层时落到空实现）。
+    //   原先只在苹果上调：12-16 安卓局日志「按程序创建 0 份」，信号一次没送到
+    nvn_be_pair_prefetch((const uint8_t (*)[8])pre_keys, n);
     OLOG("ProgramSetShaders %p n=%d data0=%#llx", (void *)p, n, n ? (unsigned long long)sd[0].data : 0ull);
     return 1;
 }
