@@ -75,7 +75,7 @@ s2a_gate_step() {
 # 一个子项：serial = 输出边跑边打（tee）；par = 写自己的日志、跑完持锁整段打出（并行时不交错），收尾记账也持锁
 s2a_gate_run_one() {
     local mode=$1; shift
-    local log rc first last cmd
+    local log rc first last cmd t0=$SECONDS took name
     local -a status
     log=$(mktemp "$S2A_GATE_SUMMARY_DIR/step.XXXXXXXX")
     rc=0
@@ -90,6 +90,11 @@ s2a_gate_run_one() {
             [ "$rc" -ne 0 ] || rc=${status[1]}
         }
     fi
+    # 子项计时：［app］键是安卓支的关键路径（中位十几分钟），内部没有分项计时就看不出哪项慢：
+    #   每个子项打一行「子项 <名> <秒> 秒」，并记进摘要目录，结尾 s2a_gate_finish 按用时排前 10 打一段。并行子步记的是它自己的墙钟
+    took=$((SECONDS - t0)); name="$*"; name=${name//"$PWD"\//}; name=$(printf '%s\n' "$name" | s2a_gate_cutc 160)
+    printf '子项 %s %s 秒\n' "$name" "$took"
+    printf '%s\t%s\n' "$took" "$name" >> "$S2A_GATE_SUMMARY_DIR/timings"
     if [ "$rc" -ne 0 ]; then
         # 失败子项自己的红行（反证段【负对照开始】…【负对照结束】不算）：结尾成段给 tools/gate.sh 的红步摘要（11-23：摘要原先 grep 整份日志，
         #   通过的子项按设计打的负对照红行——provider 缺导出场景、save_atomic 变异、caps_shape 策略反证——把真红 demand 计时挤成了第 5 条）
@@ -190,6 +195,9 @@ s2a_gate_finish() {
     # 射程：跑了几步、红几步（没登记子项键也算一红）；红的步名在下面的失败子项摘要里
     local n_all=0 n_red=0
     if [ -s "$S2A_GATE_SUMMARY_DIR/steps" ]; then n_all=$(grep -c . "$S2A_GATE_SUMMARY_DIR/steps"); n_red=$(grep -c '^red$' "$S2A_GATE_SUMMARY_DIR/steps" || true); fi
+    if [ -s "$S2A_GATE_SUMMARY_DIR/timings" ]; then   # 用时前 10（标准输出：成功时标准错误保持为空）
+        echo '子项用时前 10（秒）：'; sort -t $'\t' -k1,1nr "$S2A_GATE_SUMMARY_DIR/timings" | head -10 | sed 's/^/  /'
+    fi
     printf '安卓单测汇总：跑了 %s 步，红 %s 步（退出码 %s）\n' "$n_all" "$n_red" "$rc"   # 标准输出：成功时标准错误保持为空（gate_failure_summary_test）
     if [ "$rc" -ne 0 ]; then
         if [ -s "$S2A_GATE_SUMMARY_DIR/failed" ]; then   # tools/gate.sh red_view 只取这一段做红步摘要
