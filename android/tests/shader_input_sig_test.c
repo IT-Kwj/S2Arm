@@ -130,7 +130,10 @@ static uint64_t input_sig_reference(const struct rp_shader_req *q,
     for (int i = 16; i < rp_S.nattr && i < NVN_VATTR_MAX; i++) ADD(rp_S.attr[i].fmt);   // NVN2 的 16..31 槽（main 加的）
     for (unsigned st = 0; st < RP_PROG_STAGES; st++) if (stages & (1u << st)) {
         uint32_t mask = 0;
-        for (int i = 0; i < 16; i++) if (rp_S.ubo[st][i].size) mask |= 1u << i;
+        for (int i = 0; i < 16; i++) if (rp_S.ubo[st][i].size) {
+            mask |= 1u << i;
+            ADD((uint32_t)(rp_S.ubo[st][i].size > 0x10000u ? 0x10000u : rp_S.ubo[st][i].size));   // QueryTextureArrayLengthFromBuffer 的按槽长度进请求 / 身份
+        }
         ADD(mask);
     }
     ADD(rp_S.tex_pool_n); ADD(rp_S.samp_pool_n); ADD(rp_S.tf_on); ADD(rp_S.tex_base);
