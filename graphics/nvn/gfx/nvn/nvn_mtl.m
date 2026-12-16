@@ -123,6 +123,7 @@ static void warm_start(void), warm_announce(void);
 static void warm_claim(void);
 static void warm_bump(const char *vk, const char *fk);   // 游戏登记着色器程序时把预热清单里这对着色器的管线提到队头（warm_pick）
 static void cloud_od_bump(const char *vk, const char *fk);   // 同一时刻：云端种子按需表里这一对的管线行交后台建（nvn_warm.h warm_od）
+static void cloud_od_stage(const char *k);   // 只有顶点或只有片元的程序（分阶段登记）：这一阶段记账，两阶段齐了的行交后台建（warm_od_stage）
 
 static id<MTLDevice> g_dev;
 static const char *g_lib_xfp;   // 本款直连库印章里的翻译器指纹（inputs.tsv 的 xfp 行）；旧印章没有 = NULL
@@ -11479,7 +11480,8 @@ static void *prog_get_ptr(const prog_t *cp) {   // Called only on the submit thr
         if (!sh && st == 2) strlcpy(o->gs_miss, k.UTF8String, sizeof o->gs_miss);
     }
     prog_fold_gs(o);   // a slice-writing geometry shader: the vertex shader's layer entry points instead
-    if (o->sh[0]) { warm_bump(o->sh[0]->key, o->sh[1] ? o->sh[1]->key : NULL); cloud_od_bump(o->sh[0]->key, o->sh[1] ? o->sh[1]->key : NULL); }   // 预热还在跑：这对着色器的管线插到队头（warm_pick）；云端种子按需表里这一对的行交后台建
+    if (o->sh[0]) { warm_bump(o->sh[0]->key, o->sh[1] ? o->sh[1]->key : NULL); cloud_od_bump(o->sh[0]->key, o->sh[1] ? o->sh[1]->key : NULL); }
+    if (!o->sh[0] != !o->sh[1]) cloud_od_stage(o->sh[0] ? o->sh[0]->key : o->sh[1]->key);   // 分阶段登记（只有顶点或只有片元）：按对查不中，按阶段记账、齐了再交（warm_od_stage）   // 预热还在跑：这对着色器的管线插到队头（warm_pick）；云端种子按需表里这一对的行交后台建
     if (o->sh[4] && !o->sh[4]->mesh_kind) {   // S2Arm tessellation: 从domain shader解析曲面细分参数（NVN2 网格着色器也在 4 号位，不是域着色器）（prog_get时，首次使用该程序绘制前）
         uint32_t dm = o->sh[4]->tess_mode;
         o->tess_dom = dm & 3; o->tess_part = (dm >> 4) & 3;
@@ -15794,13 +15796,14 @@ static dispatch_queue_t cloud_od_queue(void) { static dispatch_queue_t q; static
 static void cloud_od_load(NSString *path) {
     if (!path || atomic_exchange(&g_cd_loaded, 1)) return;
     long lines = 0; NSArray<WarmTask *> *ts = warm_parse(@[path], &lines);
-    uint64_t *keys = calloc(ts.count ? ts.count : 1, sizeof *keys); long pairs = 0;
-    for (NSUInteger i = 0; i < ts.count; i++) { WarmTask *t = ts[i]; if (t->kind != 1 && t->kind != 4) continue;
-        keys[i] = warm_od_hash(t->vkey.UTF8String, t->fkey ? t->fkey.UTF8String : NULL); if (!keys[i]) keys[i] = 1; pairs++; }
-    warm_od o; memset(&o, 0, sizeof o); int ok = warm_od_build(&o, keys, (long)ts.count) == 0; free(keys);
+    uint64_t *keys = calloc(ts.count ? ts.count : 1, sizeof *keys), *vk = calloc(ts.count ? ts.count : 1, sizeof *vk), *fk = calloc(ts.count ? ts.count : 1, sizeof *fk); long pairs = 0;
+    for (NSUInteger i = 0; keys && vk && fk && i < ts.count; i++) { WarmTask *t = ts[i]; if (t->kind != 1 && t->kind != 4) continue;
+        keys[i] = warm_od_hash(t->vkey.UTF8String, t->fkey ? t->fkey.UTF8String : NULL); if (!keys[i]) keys[i] = 1; pairs++;
+        vk[i] = warm_od_hash1(t->vkey.UTF8String); fk[i] = t->fkey ? warm_od_hash1(t->fkey.UTF8String) : 0; }
+    warm_od o; memset(&o, 0, sizeof o); int ok = keys && vk && fk && warm_od_build(&o, keys, (long)ts.count) == 0 && warm_od_build_stage(&o, keys, vk, fk) == 0; free(keys); free(vk); free(fk);
     if (!ok) { warm_od_free(&o); MLOG("【红】 pipeline prewarm: the cloud seed's on-demand table could not be built (out of memory): %s unused this run", path.UTF8String); return; }
     os_unfair_lock_lock(&g_cd_lock); warm_od_free(&g_cd); g_cd = o; g_cd_tasks = ts; os_unfair_lock_unlock(&g_cd_lock);
-    MLOG("pipeline prewarm: the cloud seed %s: %ld lines kept as an on-demand table (%ld pipeline lines, built when the game registers their shader pair), none prewarmed in bulk", path.UTF8String, lines, pairs);
+    MLOG("pipeline prewarm: the cloud seed %s: %ld lines kept as an on-demand table (%ld pipeline lines, built when the game registers their shader pair, or both stages one at a time), none prewarmed in bulk", path.UTF8String, lines, pairs);
 }
 static void cloud_od_bump(const char *vk, const char *fk) {
     if (!vk || !atomic_load(&g_cd_loaded)) return;
@@ -15810,6 +15813,20 @@ static void cloud_od_bump(const char *vk, const char *fk) {
     uint64_t total = atomic_fetch_add(&g_cd_built, (uint64_t)n) + (uint64_t)n, before = total - (uint64_t)n;
     if (!before || (before ^ total) > before) MLOG("pipeline prewarm: cloud seed on demand: %llu lines handed to the background so far (the game registered their shader pairs)", (unsigned long long)total);
     for (long k = 0; k < n; k++) { WarmTask *t = ts[(NSUInteger)rows[k]]; FIRST_PEND_IN(); dispatch_async(cloud_od_queue(), ^{ @autoreleasepool { FIRST_PEND_SCOPE; if (!dm_gfx_session_stopping()) warm_task(t); } }); }
+}
+static _Atomic uint64_t g_cd_stage_built;   // 其中按单阶段登记交出去的行数
+static void cloud_od_stage(const char *k) {
+    if (!k || !atomic_load(&g_cd_loaded)) return;
+    uint64_t h = warm_od_hash1(k); if (!h) return;
+    for (;;) {
+        long rows[64]; os_unfair_lock_lock(&g_cd_lock); long n = warm_od_stage(&g_cd, h, rows, 64); NSArray<WarmTask *> *ts = g_cd_tasks; os_unfair_lock_unlock(&g_cd_lock);
+        if (n <= 0) return;
+        uint64_t total = atomic_fetch_add(&g_cd_stage_built, (uint64_t)n) + (uint64_t)n, before = total - (uint64_t)n;
+        atomic_fetch_add(&g_cd_built, (uint64_t)n);
+        if (!before || (before ^ total) > before) MLOG("pipeline prewarm: cloud seed on demand: %llu lines handed to the background after both their stages were registered one at a time (vertex-only / fragment-only programs)", (unsigned long long)total);
+        for (long j = 0; j < n; j++) { WarmTask *t = ts[(NSUInteger)rows[j]]; FIRST_PEND_IN(); dispatch_async(cloud_od_queue(), ^{ @autoreleasepool { FIRST_PEND_SCOPE; if (!dm_gfx_session_stopping()) warm_task(t); } }); }
+        if (n < 64) return;   // 满 64 行：同一阶段可能还有齐了没交的，接着取（warm_od_stage 记账幂等）
+    }
 }
 // ios/cloud_seed.m：云端种子写好时调（多款容器别的款不算）。开局前到的 warm_start 自己读；起局后才到的在这里读成按需表
 __attribute__((visibility("default"))) void s2a_warm_cloud_arrived(const char *path) {

@@ -26,6 +26,37 @@ int main(void) {
       CHECK(claimed == 4 && !o.claimed[2] && !o.claimed[3] && !o.claimed[6] && !o.claimed[7] && !o.claimed[8] && !o.claimed[9], "本局 N = 10 行、碰到 2 对：共交出 4 行，B、D 与非管线行都没建（实得 %ld）", claimed);
       CHECK(warm_od_hash("va", "fa") != warm_od_hash("vaf", "a") && warm_od_hash("v", NULL) == warm_od_hash("v", ""), "指纹：分隔符分得开、片元空与空串同");
       warm_od_free(&o); }
+    // 按阶段的按需表（分阶段登记的游戏：顶点、片元各登记成一个程序）。表 6 行：0 (va,fa) 1 (va,fb) 2 (vb,fa) 3 (vc,—) 4 非管线行 5 (vd,fd)。手算：
+    //   先登记片元 fa → 0 行（va / vb 都没到）；登记 va → 行 0（va+fa 齐了；行 1 还缺 fb）；登记 vc → 行 3（只要顶点）；va 再登记 → 0；登记 fb → 行 1；
+    //   vb 没登记过，行 2 不交；行 5 先由整对登记 (vd,fd) 交出，之后单阶段登记 vd、fd → 0（每行只交一次）；共交出 4 行：0、1、3、5
+    { const char *v[6] = {"va", "va", "vb", "vc", NULL, "vd"}, *f[6] = {"fa", "fb", "fa", NULL, NULL, "fd"};
+      uint64_t keys[6], vk[6], fk[6];
+      for (int i = 0; i < 6; i++) { keys[i] = v[i] ? warm_od_hash(v[i], f[i]) : 0; vk[i] = v[i] ? warm_od_hash1(v[i]) : 0; fk[i] = v[i] ? warm_od_hash1(f[i]) : 0; }
+      warm_od o; memset(&o, 0, sizeof o);
+      CHECK(warm_od_build(&o, keys, 6) == 0 && warm_od_build_stage(&o, keys, vk, fk) == 0 && o.sn == 9, "按阶段下标：5 条管线行、9 个阶段（实得 %ld）", o.sn);
+      long out[16];
+      CHECK(warm_od_bump(&o, warm_od_hash("vd", "fd"), out, 16) == 1 && out[0] == 5, "整对登记 (vd,fd)：交出行 5");
+      CHECK(warm_od_stage(&o, warm_od_hash1("fa"), out, 16) == 0, "先登记片元 fa：0 行（顶点都没到）");
+      long n1 = warm_od_stage(&o, warm_od_hash1("va"), out, 16);
+      CHECK(n1 == 1 && out[0] == 0, "登记 va：交出行 0（实得 %ld 行）", n1);
+      long n2 = warm_od_stage(&o, warm_od_hash1("vc"), out, 16);
+      CHECK(n2 == 1 && out[0] == 3, "登记 vc（这行没有片元）：交出行 3（实得 %ld 行）", n2);
+      CHECK(warm_od_stage(&o, warm_od_hash1("va"), out, 16) == 0, "va 再登记：0 行");
+      long n3 = warm_od_stage(&o, warm_od_hash1("fb"), out, 16);
+      CHECK(n3 == 1 && out[0] == 1, "登记 fb：交出行 1（实得 %ld 行）", n3);
+      CHECK(warm_od_stage(&o, warm_od_hash1("vd"), out, 16) == 0 && warm_od_stage(&o, warm_od_hash1("fd"), out, 16) == 0, "行 5 已由整对交过：vd、fd 再到 0 行");
+      long claimed = 0; for (long i = 0; i < o.rows; i++) claimed += o.claimed[i];
+      CHECK(claimed == 4 && o.claimed[0] && o.claimed[1] && !o.claimed[2] && o.claimed[3] && !o.claimed[4] && o.claimed[5], "共交出 4 行（0、1、3、5），vb 没登记的行 2 与非管线行 4 没建（实得 %ld）", claimed);
+      CHECK(warm_od_hash1(NULL) == 0 && warm_od_hash1("") == 0 && warm_od_hash1("a") != 0, "单阶段键：空 = 0、非空非 0");
+      warm_od_free(&o); }
+    // 上限 cap：同一顶点 vx 配 fy、fz 两行，先登记 fy、fz，再登记 vx、cap = 1 → 交 1 行；同 key 再调 → 交另 1 行；第三次 → 0
+    { uint64_t keys[2] = {warm_od_hash("vx", "fy"), warm_od_hash("vx", "fz")}, vk[2] = {warm_od_hash1("vx"), warm_od_hash1("vx")}, fk[2] = {warm_od_hash1("fy"), warm_od_hash1("fz")};
+      warm_od o; memset(&o, 0, sizeof o); long out[4];
+      CHECK(warm_od_build(&o, keys, 2) == 0 && warm_od_build_stage(&o, keys, vk, fk) == 0, "cap 表建好");
+      warm_od_stage(&o, fk[0], out, 4); warm_od_stage(&o, fk[1], out, 4);
+      long a1 = warm_od_stage(&o, vk[0], out, 1), r1 = out[0], a2 = warm_od_stage(&o, vk[0], out, 1), r2 = out[0], a3 = warm_od_stage(&o, vk[0], out, 1);
+      CHECK(a1 == 1 && a2 == 1 && a3 == 0 && r1 != r2, "cap = 1：交 1、再调交另 1、第三次 0（实得 %ld %ld %ld）", a1, a2, a3);
+      warm_od_free(&o); }
     // 首装窗口：清单 0..4 = 库 图 计 网 网（kind 0 1 2 4 4）。w0 = 0：网格先（下标 3、4）、再图形 / 计算（1、2）、库行（0）不进窗
     { const uint8_t k5[5] = {0, 1, 2, 4, 4}; long out[WARM_WIN_ROWS]; long m = warm_win_order(k5, 5, 0, out);
       CHECK(m == 4 && out[0] == 3 && out[1] == 4 && out[2] == 1 && out[3] == 2, "窗口序：网格、图形、计算；库行不进（得 %ld 条）", m);
