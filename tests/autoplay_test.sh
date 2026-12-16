@@ -76,6 +76,7 @@ SCN=coop    run coop    FAKE_MAP='TITLE=A/2:A/A;MENU=A;GAME=LS_RIGHT:play' &
 SCN=pflash  run pflash  FAKE_MAP='TITLE=PLUS/A;MENU=A;GAME=LS_RIGHT:play;PAUSE=PLUS' S2A_AP_MAX_STEPS=16 &
 SCN=pmenu   run pmenu   FAKE_MAP='TITLE=PLUS/A;MENU=PLUS/A;GAME=LS_RIGHT:play' S2A_AP_MAX_STEPS=16 &
 SCN=cstay   run cstay   FAKE_MAP='TITLE=A;MENU=A;GAME=LS_RIGHT:play' FAKE_ESC_MAP='TITLE=X' S2A_AP_MAX_STEPS=12 &
+SCN=waitcur run waitcur FAKE_MAP='TITLE=WAIT;MENU=A;GAME=LS_RIGHT:play' S2A_AP_MAX_STEPS=30 &
 SCN=ok      run nokey   FAKE_MAP=$MAP_OK S2A_VISION_SH= S2A_VISION_BACKEND=or HOME=$T/nohome &
 # ⑨b 显式 cli 后端（本机 claude CLI）：PATH 上没有 claude（只放 timeout）→ 起步报红、不问；⑨c 驾驶员回「不可用」（退出 3 + unavailable）→ 红停、只问 1 次、收局理由带原因
 mkdir -p $T/nocli_bin; ln -sf "$(command -v timeout)" $T/nocli_bin/timeout
@@ -312,6 +313,8 @@ ck "㊽ 弹窗页出口只回到进它的那一页（环，11-04 归族 A：Snip
 #   第 4 问升级（升级标记 0 0 0 1），升级后端答 X 进菜单，菜单 A 进局、打 MARK。修前：A 每次算「页内有进展」、上一问没推进的标记一直是 0，从不升级，12 步用完
 ck "㊾ 快档在页内打转不离开这页（11-04 c1104_r2 泰拉瑞亚角色创建页：haiku 连答 25 次 A、从没升级）：连续 3 问后升级，升级后端答 X 进菜单、打 MARK（标题升级标记 实为 $(grep '^TITLE' $T/cstay/vision_env.log 2> /dev/null | cut -d' ' -f2 | tr '\n' ' ')，要 0 0 0 1）" \
   '[ "$(grep "^TITLE" $T/cstay/vision_env.log | cut -d" " -f2 | tr "\n" " ")" = "0 0 0 1 " ] && [ "$(J cstay marked)" = True ]'
+ck "㊿w 带动画光标的等输入页（12-16 一款大型 3D 游戏开场等输入页：驾驶员一直答等、非 A 键每下都到页内新状态）：兜底按顺序轮到 A 进菜单、打 MARK（兜底按键 $(grep -ao '代码兜底按这页没试过的 [A-Z:.0-9]*' $T/waitcur/host.log 2> /dev/null | awk '{print $NF}' | tr '\n' ' ')；MARK $(J waitcur marked)）" \
+  '[ "$(J waitcur marked)" = True ] && [ "$(grep -ac "代码兜底按这页没试过的 DOWN" $T/waitcur/host.log)" -le 1 ]'
 ck "㊻ 协议末页图例「+ 同意 / B 返回」、驾驶员只答 A（11-03 火影 16/16 页）：代码兜底先按 +、不先按 B 退回，进菜单打 MARK" \
   'L agree | grep -q "代码兜底按这页没试过的 PLUS" && ! L agree | grep -q "\[游戏\] 进 PAUSE" && [ "$(J agree marked)" = True ]'
 ck "㊵ 读档确认「是 / 否」两项循环、高亮看不出（11-02 塞尔达智慧的再现真机：UP 判没变又重按一次挪回「否」、A 不按，自动玩家永远过不了）：方向键判没变不重按，下一问光标已在「是」、A 进菜单、打 MARK（标题问答 $(grep '^YES' $T/yesno/vision_calls.log 2> /dev/null | cut -d' ' -f2 | tr '\n' ' ')）" \

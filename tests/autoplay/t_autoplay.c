@@ -44,6 +44,7 @@
 //   pmenu    PLUS 在两张不同菜单页来回（仿 11-03 过场菜单来回）：TITLE 条纹菜单 → PLUS → MENU 不同条纹、亮度相近 → PLUS 回 TITLE；A 进局（菜单来回不能记开关）
 //   cstay    泰拉瑞亚角色创建页（11-04 c1104_r2）：标题 A 每按一次只把一个亮块挪到新位置（页内新状态、不离开这页，14 个位置轮转），X 才进菜单；菜单 A → 局内。
 //            快档驾驶员（FAKE_MAP）只答 A、升级后端（FAKE_ESC_MAP）答 X：快档在页内打转时要升级
+//   waitcur  带动画光标的等输入页（12-16 一款大型 3D 游戏开场等输入页）：驾驶员一直答等；A 以外的键每按一下只把亮块挪到新位置（页内新状态、不离开这页），A 才进菜单；菜单 A → 局内
 // 帧间隔 S2A_TEST_FRAME_MS（缺省 33.3），与自动玩家同按 S2A_AP_TIMESCALE 倍率出帧。
 #include "autoplay_host.h"
 #include <math.h>
@@ -101,7 +102,7 @@ int32_t nxgal_screenshot(void *out, int32_t cap, int32_t *w, int32_t *h) {
             int edge = ((x == bx0 || x == bx1) && y >= by0 && y <= by1) || ((y == by0 || y == by1) && x >= bx0 && x <= bx1);
             uint8_t *q = p + (y * W + x) * 4; q[0] = q[1] = q[2] = edge ? 255 : 100; q[3] = 255; continue; }
         uint8_t v = !strcmp(g_scn, "pflash") && st == TITLE ? 255 : !strcmp(g_scn, "pflash") && st == PAUSE ? 0 : !strcmp(g_scn, "pmenu") && st == MENU && atomic_load(&g_hl) == 2 ? (uint8_t)((y / 2) % 2 ? 180 : 60) : !strcmp(g_scn, "pmenu") && st == MENU ? (uint8_t)((x / 4) % 2 ? 190 : 50) : !strcmp(g_scn, "pauseb") && st == PAUSE ? (uint8_t)(blur5(x + cam, y) / 2 + (y >= 16 && y < 20 && x >= 20 && x < 44 ? 120 : 64)) : !strcmp(g_scn, "waves") && st == TITLE && y >= H / 2 ? noise(x + (int)atomic_load(&g_frames), y) : !strcmp(g_scn, "cut") && (st == TITLE || st == PAUSE) ? (uint8_t)(noise(x + cam, y) / (st == PAUSE ? 3 : 1)) : !strcmp(g_scn, "pausep") && st == PAUSE ? (uint8_t)(noise(x + cam, y) / 3 + (y >= 16 && y < 20 && x >= 20 && x < 44 ? 120 : 0)) : st == TITLE && !strcmp(g_scn, "lang") && atomic_load(&g_hl) && x >= 30 && x < 34 && y >= 8 + 6 * atomic_load(&g_hl) && y < 12 + 6 * atomic_load(&g_hl) ? 255 :
-            st == TITLE && !strcmp(g_scn, "cstay") ? (x >= 4 * (atomic_load(&g_hl) % 14) && x < 4 * (atomic_load(&g_hl) % 14) + 4 && y >= 16 && y < 20 ? 255 : (y / 3) % 2 ? 200 : 40) :
+            st == TITLE && (!strcmp(g_scn, "cstay") || !strcmp(g_scn, "waitcur")) ? (x >= 4 * (atomic_load(&g_hl) % 14) && x < 4 * (atomic_load(&g_hl) % 14) + 4 && y >= 16 && y < 20 ? 255 : (y / 3) % 2 ? 200 : 40) :
             st == TITLE && !strcmp(g_scn, "daynight") && y < H / 2 ? (uint8_t)(atomic_load(&g_tvis) % 2 ? y * 8 : 255 - y * 8) :
             st == TITLE && !strcmp(g_scn, "pager") ? (x >= 8 + 10 * atomic_load(&g_hl) && x < 12 + 10 * atomic_load(&g_hl) && y >= 16 && y < 20 ? 255 : (y / 3) % 2 ? 200 : 40) :
             st == TITLE && !strcmp(g_scn, "pagetext") ? (x == 9 + 10 * atomic_load(&g_hl) && y >= 9 && y <= 27 ? 255 : 100) :
@@ -220,6 +221,7 @@ static void *game(void *a) {
             continue; }
         if (st == TITLE && !strcmp(g_scn, "sideways")) { if ((k & S2A_AP_SL) == S2A_AP_SL && (k & S2A_AP_SR) == S2A_AP_SR) set_state(MENU); continue; }
         if (st == TITLE && !strcmp(g_scn, "agree")) { if (down & S2A_AP_PLUS) set_state(MENU); else if (down & S2A_AP_B) set_state(PAUSE); continue; }
+        if (st == TITLE && !strcmp(g_scn, "waitcur")) { if (down & S2A_AP_A) set_state(MENU); else if (down) { atomic_fetch_add(&g_hl, 1); s2a_ap_log("[游戏] 等输入页：非 A 键挪亮块（第 %d 下）", atomic_load(&g_hl)); } continue; }
         if (st == TITLE && !strcmp(g_scn, "cstay")) { if (down & S2A_AP_A) { atomic_fetch_add(&g_hl, 1); s2a_ap_log("[游戏] 角色创建页：A 挪亮块（第 %d 下）", atomic_load(&g_hl)); } else if (down & S2A_AP_X) set_state(MENU); continue; }
         if (st == TITLE && !strcmp(g_scn, "waves")) { if (down & S2A_AP_X) set_state(MENU); continue; }
         if (st == TITLE && (!strcmp(g_scn, "pager") || !strcmp(g_scn, "pagetext"))) { int hl = atomic_load(&g_hl);
