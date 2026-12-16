@@ -26,7 +26,20 @@
 #include <dlfcn.h>
 #include <sys/system_properties.h>
 #include <android/log.h>
-#define S2A_FLOG(...) __android_log_print(ANDROID_LOG_INFO, "S2Arm", __VA_ARGS__)
+#include <stdarg.h>
+#include "nvn_plat.h"
+// 【事实】【策略】行走 nvn_plat_log：照旧进系统日志；调试入口开着时同一行也进本局宿主日志（标准错误已接到 host-*.log）。
+//   真机 logcat 会整段丢掉游戏进程的行（「游戏在跑、logcat 里这个进程 0 行」），只进 logcat 的事实行在那种局里读不到。
+//   调试门由 nvn_plat_log 判，这里不直接引平台私有的 debug_gate.h（分层规则 R-04）。
+__attribute__((format(printf, 1, 2))) static void s2a_flog(const char *fmt, ...) {
+    char line[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    if (n >= 0) nvn_plat_log(NVN_PLAT_LOG_INFO, "facts", line);
+}
+#define S2A_FLOG(...) s2a_flog(__VA_ARGS__)
 #else
 #define S2A_FLOG(...) (fprintf(stderr, __VA_ARGS__), fputc('\n', stderr))
 #endif

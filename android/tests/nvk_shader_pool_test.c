@@ -96,6 +96,8 @@ static const char *fake_vc_section;   // 非 NULL：结果 content 里多带这�
 static nvn_gpu_layout_ent vc_layout[16]; static uint32_t vc_layout_n;   // 计算阶段（CS）装载时收到的布局（顶点存储拆分的计算版）
 static int fixture_depth_zero, fixture_origin_lower_left, shader_load_count, shader_release_count;
 static int fixture_gate_probe;   // nvk_gate_probe：只读探测开关（缺省 0）
+static int fixture_spv_override;   // nvk_spv_override：调试换阶段 SPIR-V（缺省 0）
+static int fixture_fact_lib = -1;   // nvk_fact_lib：事实复用登记库程序（-1 = 取生产缺省，开）
 static int fixture_used_slots = -1;   // -1 读生产缺省，0 走旧口径，1 只查用到的槽
 static int fake_cs_success, cs_loads;
 static const char *fake_cs_deps;   // 非空：计算结果带这份依赖清单（真编译器的形状）
@@ -123,7 +125,11 @@ void nvk_shader_test_fact_cache_size(uint32_t out[2]);
 static int fixture_ssbo_window = -1;
 void nvn_plat_safepoint(void) {}
 // 宿主夹具没有跨局缓存目录：程序预热清单不落盘（nvk_prog_warm 只读平台目录，不读环境变量）。
-const char *nvn_plat_dir(int which) { return which == NVN_PLAT_DIR_CACHE ? getenv("S2A_PW_TEST_DIR") : NULL; }
+// S2A_PW_TEST_PLAT_CACHE：只换平台缓存目录（着色器替换 spv-override/ 从这里读），会话缓存目录照旧
+const char *nvn_plat_dir(int which) {
+    const char *o = getenv("S2A_PW_TEST_PLAT_CACHE");
+    return which == NVN_PLAT_DIR_CACHE ? (o ? o : getenv("S2A_PW_TEST_DIR")) : NULL;
+}
 static int fixture_warm_nowindow, fixture_warm_capture, fixture_no_libpack;
 int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_prog_warm_fast") && fixture_note_off) return 0;
@@ -147,6 +153,8 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_link_refused_file") && record_link_refused) return 1;
     if (!strcmp(name, "nvk_link_map_diag")) return link_map_flag;
     if (!strcmp(name, "nvk_gate_probe")) return fixture_gate_probe;
+    if (!strcmp(name, "nvk_spv_override")) return fixture_spv_override;
+    if (fixture_fact_lib >= 0 && !strcmp(name, "nvk_fact_lib")) return fixture_fact_lib;
     if (fixture_used_slots >= 0 && !strcmp(name, "nvk_lp_used_slots")) return fixture_used_slots;
     if (fixture_fact_wide >= 0 && !strcmp(name, "nvk_fact_wide")) return fixture_fact_wide;
     return dflt;
@@ -3058,7 +3066,35 @@ done:
     if (scalar) CHECK(prep_diag_lines == 1, "default diagnostic off emits no second summary");
 }
 
+static int spv_override_case;   // --spv-override：gs_libpack_test 只跑着色器替换那段
+// 事实复用登记出包预编库程序（nvk_shader_fact_cache.h fact_cache_mask_lib）：库件没有反射贴图绑定时，两个身份只差组合表里一个槽的贴图事实，
+//   第二个直接走事实复用拿第一个的程序（不取库、不克隆、不新建程序条目），「事实复用 命中」+1；基键里的量（池长）不同照旧各取各的。
+//   开关在进程内只读一次：开（生产缺省）/ 关（nvk_fact_lib=0）各一个进程
+static int lib_fact_case;
+static void lib_fact_test(void) {
+    const int on = fixture_fact_lib != 0;
+    rp_shader_reset(); separate_fixture = 1; fake_gs_result_mode = 1; compiler_calls = 0;
+    struct rp_shader_req q = {0}; q.prim = 4;
+    const struct rp_prog *p1 = NULL, *p2 = NULL, *p3 = NULL, *p4 = NULL;
+    bind_pools(100); rp_S.tex[1][1] = 79; sampled_fixture_format = NVN_FORMAT_RGBA8UI;   // 79 恒为 RGBA8；78 才吃 sampled_fixture_format
+    const unsigned long long h0 = fact_hits_now();
+    CHECK(!rp_shader_resolve(&q, &p1) && p1 && p1->lib_sourced && compiler_calls == 0, "lib fact: first identity comes from the library");
+    rp_S.tex[1][1] = 78;   // 片元组合表第 1 槽换成整数格式的贴图：事实变、身份变，库件没读这个槽
+    CHECK(!rp_shader_resolve(&q, &p2) && p2 && p2->lib_sourced && compiler_calls == 0, "lib fact: second identity resolves without compiling");
+    if (!p1 || !p2) return;
+    CHECK(memcmp(p1->identity, p2->identity, 32) != 0 || on, "lib fact: the unread slot fact really changed the identity");
+    CHECK((p2 == p1) == on, "lib fact: an identity that differs only in an unread slot reuses the registered library program (same=%d on=%d)", p2 == p1, on);
+    CHECK(fact_hits_now() == h0 + (on ? 1u : 0u), "lib fact: reuse is counted once (hits %llu -> %llu)", h0, fact_hits_now());
+    CHECK(!rp_shader_resolve(&q, &p3) && p3 == p2, "lib fact: the reused identity resolves to the same program again");
+    bind_pools(102); sampled_fixture_format = NVN_FORMAT_RGBA8;   // 池长在基键里：不复用
+    CHECK(!rp_shader_resolve(&q, &p4) && p4 && p4->lib_sourced && p4 != p1, "lib fact: a base-key difference (pool length) is not reused");
+    CHECK(fact_hits_now() == h0 + (on ? 1u : 0u), "lib fact: base-key difference adds no reuse hit");
+    rp_S.tex[1][1] = 0; sampled_fixture_format = 0; separate_fixture = 0; fake_gs_result_mode = 0;
+}
 static int gs_libpack_test(int diagnose_refusals, int numeric) {
+    // 准备复用档量的是「只差未用槽的身份」走库件克隆；事实复用登记库程序会先把这种身份领走（同一程序指针），
+    //   本档开局关掉登记（在第一次取库之前关，fact_lib_on 首次读就定型）
+    if (prepare_shape || fixture_libpack_prepare) fixture_fact_lib = 0;
     fake_depth_clip = 1;   // 深度 near=-w 也能用预编库（libpack_state_ok），夹具不带深度零
     rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset();
     uint8_t k[3][8], alternate_vs[8];
@@ -3246,6 +3282,34 @@ static int gs_libpack_test(int diagnose_refusals, int numeric) {
         link_refused_test(root,k,hx);
         goto cleanup_gs;
     }
+    if (lib_fact_case) { lib_fact_test(); goto cleanup_gs; }
+    if (spv_override_case) {   // 调试开关 nvk_spv_override：spv-override/<片元键>_1.spv 替换片元阶段，其余阶段照用库件
+        // 开关在进程内只读一次（spv_override 缓存），开 / 关两档各起一个进程：fixture_spv_override 由 main 按参数在一切装载之前定
+        char od[600], sub[640], f[720];
+        snprintf(od, sizeof od, "%s/plat_cache", root); mkdir(od, 0700);
+        snprintf(sub, sizeof sub, "%s/spv-override", od); mkdir(sub, 0700);
+        snprintf(f, sizeof f, "%s/%s_1.spv", sub, hx[1]);
+        static const uint32_t repl[9] = {0x07230203u, 0x00010300u, 0, 1, 0, 0x00010000u, 0x00010000u, 0x00010000u, 0x00010000u};
+        static const uint32_t not_spv[6] = {0x12345678u, 0, 0, 0, 0, 0};
+        setenv("S2A_PW_TEST_PLAT_CACHE", od, 1);
+        const struct { const char *what; int flag; const uint32_t *file; size_t bytes; size_t fs; } arm[4] = {
+            {"flag on, override present", 1, repl, sizeof repl, sizeof repl},
+            {"flag off, override present", 0, repl, sizeof repl, sizeof spv0},
+            {"flag on, no override file", 1, NULL, 0, sizeof spv0},
+            {"flag on, file is not SPIR-V", 1, not_spv, sizeof not_spv, sizeof spv0}};
+        for (int a = 0; a < 4; a++) {
+            if (arm[a].flag != fixture_spv_override) continue;
+            unlink(f);
+            if (arm[a].file) { FILE *w = fopen(f, "wb"); CHECK(w && fwrite(arm[a].file, 1, arm[a].bytes, w) == arm[a].bytes, "spv override: write fixture"); if (w) fclose(w); }
+            rp_shader_reset(); nvn_unimpl_reset(); compiler_calls = 0; memset(gs_loads, 0, sizeof gs_loads); memset(gs_blob_bytes, 0, sizeof gs_blob_bytes);
+            struct rp_shader_req q = {0}; q.prim = 4; const struct rp_prog *p = NULL;
+            CHECK(rp_shader_resolve(&q, &p) == 0 && p, "spv override %s: program resolves", arm[a].what);
+            CHECK(gs_blob_bytes[NVN_GPU_SH_FS] == arm[a].fs, "spv override %s: fragment stage %zu bytes (got %zu)", arm[a].what, arm[a].fs, gs_blob_bytes[NVN_GPU_SH_FS]);
+            CHECK(gs_blob_bytes[NVN_GPU_SH_VS] == sizeof spv0, "spv override %s: vertex stage is the library's", arm[a].what);
+        }
+        unlink(f); rmdir(sub); rmdir(od); unsetenv("S2A_PW_TEST_PLAT_CACHE");
+        goto cleanup_gs;
+    }
     const uint32_t prims[4] = {4, 0, 1, 4};   // 三角列表 / 点 / 线 / 三角列表但 profile 没开几何
     const char *what[4] = {"triangles", "points", "lines", "triangles, geometryShader off"};
     for (int c = 0; c < 4; c++) {
@@ -3305,6 +3369,13 @@ static int gs_libpack_test(int diagnose_refusals, int numeric) {
             } else {
                 CHECK(shader_load_count == before,
                       "default reuses prepared stages on unused slot change (%d -> %d)", before, shader_load_count);
+
+                // 「库件准备复用」排在「程序累计」行末尾：整行按生产缓冲取，读得到它和它的数
+                extern void nvk_shader_test_tally_line(char *out, size_t n);
+                char tl[2048]; nvk_shader_test_tally_line(tl, sizeof tl);
+                const char *ph = strstr(tl, "库件准备复用 ");
+                CHECK(ph && strtoull(ph + strlen("库件准备复用 "), NULL, 10) >= 1,
+                      "tally line keeps its last field, prepared reuse (%zu bytes): %s", strlen(tl), tl);
             }
             sampled_fixture_format = 0;
             separate_fixture = 0;
@@ -3945,6 +4016,9 @@ int main(int argc, char **argv) {
     if (argc == 5 && !strcmp(argv[1], "--warm-fout")) {
         output_fixture_path = argv[2];
         warm_fout_mode = argv[3]; warm_fout_case = argv[4];
+        // representative 验「同一组句柄、不同身份 → 预热清单只记一个代表」。事实复用登记库程序（nvk_fact_lib，缺省开）会把
+        //   只差写掩码的第二笔直接并到第一份程序对象上（身份都不新出），代表机制就测不到了：这一例关掉登记，单独钉代表
+        if (!strcmp(warm_fout_case, "representative")) fixture_fact_lib = 0;
         return gs_libpack_test(0, 0);
     }
 #endif
@@ -3970,6 +4044,14 @@ int main(int argc, char **argv) {
         return gs_libpack_test(0, 0);
     }
     if (argc == 2 && !strcmp(argv[1], "--gs-libpack")) return gs_libpack_test(0, 0);
+    if (argc == 2 && (!strcmp(argv[1], "--lib-fact") || !strcmp(argv[1], "--lib-fact-off"))) {
+        lib_fact_case = 1; if (!strcmp(argv[1], "--lib-fact-off")) fixture_fact_lib = 0;
+        return gs_libpack_test(0, 0);
+    }
+    if (argc == 2 && (!strcmp(argv[1], "--spv-override") || !strcmp(argv[1], "--spv-override-off"))) {
+        spv_override_case = 1; fixture_spv_override = !strcmp(argv[1], "--spv-override");
+        return gs_libpack_test(0, 0);
+    }
     if (argc == 2 && !strcmp(argv[1], "--link-refused-file")) return gs_libpack_test(1, 0);
     if (argc == 2 && !strcmp(argv[1], "--cs-libpack")) return cs_libpack_test();
     if (argc == 2 && !strcmp(argv[1], "--compute-warm")) return compute_warm_test();

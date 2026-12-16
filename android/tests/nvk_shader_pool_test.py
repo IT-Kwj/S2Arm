@@ -630,6 +630,69 @@ void main() {{
             print(f'PASS: {name} produces expected behavior failure')
         return 0
 
+    if sys.argv[1:] == ['--lib-fact-mutants']:
+        # 负对照：撤掉库程序的事实复用登记，只差未读槽事实的第二个身份不再复用，--lib-fact 必红；
+        #   掩码不收组合表槽（漏掉反射出的贴图绑定）→ 读了该槽的库件被不同格式的身份复用，--lib-fact-read 必红
+        code = original.read_text()
+        print('【负对照开始】库程序事实复用', flush=True)
+        reg = 'if (fact_lib_on()) le->fact_ok = (uint8_t)fact_cache_mask_lib(&le->prog, le->fact_mask);'
+        assert code.count(reg) == 1, ('lib-fact-not-registered', 'mutation anchor')
+        path = out / 'lib-fact-mutant-not-registered.c'
+        path.write_text(code.replace(reg, reg.replace('if (fact_lib_on())', 'if (0 && fact_lib_on())')))
+        result = run('lib-fact-not-registered', path, args=('--lib-fact',))
+        expected = 'reuses the registered library program'
+        assert result.returncode != 0 and expected in result.stderr, ('lib-fact-not-registered', result.stdout[-2000:], result.stderr[-2000:])
+        print(f'lib-fact-not-registered: expected assertion failure: {expected}', flush=True)
+        print('【负对照结束】库程序事实复用', flush=True)
+        return 0
+
+    if sys.argv[1:] == ['--tally-line-mutants']:
+        # 负对照：「程序累计」行缓冲退回 640 字节（真机被截的那个大小），末段「库件准备复用」读不到，--lp-prepared 必红
+        code = original.read_text()
+        old, new = 'enum { NVK_TALLY_LINE = 1024 };', 'enum { NVK_TALLY_LINE = 640 };'
+        assert code.count(old) == 1, ('mutation anchor', old)
+        path = out / 'tally-line-mutant-640.c'
+        path.write_text(code.replace(old, new))
+        print('【负对照开始】程序累计行缓冲 640 字节', flush=True)
+        result = run('tally-line-640', path, args=('--lp-prepared',))
+        expected = 'tally line keeps its last field, prepared reuse'
+        assert result.returncode != 0 and expected in result.stderr, (f'returncode={result.returncode}', result.stdout[-2000:], result.stderr[-2000:])
+        print(f'640: expected assertion failure: {expected}', flush=True)
+        print('【负对照结束】程序累计行缓冲', flush=True)
+        return 0
+
+    if sys.argv[1:] == ['--spv-override-mutants']:
+        # 负对照：着色器替换的接线各撤一处，--spv-override 必红
+        code = original.read_text()
+        print('【负对照开始】着色器替换接线各撤一处', flush=True)
+        for name, old, new, expected in (
+            ('not-called', '        if (views[st].key) spv_override(views[st].key, st, &src);\n', '        (void)spv_override;\n',
+             'flag on, override present: fragment stage'),
+            ('flag-ignored', 'if (!v) return;\n    const char *dir = nvn_plat_dir(NVN_PLAT_DIR_CACHE);', 'const char *dir = nvn_plat_dir(NVN_PLAT_DIR_CACHE);',
+             'flag off, override present: fragment stage'),
+            ('no-magic-check', '&& b[0] == 0x07230203u', '',
+             'file is not SPIR-V: fragment stage'),
+        ):
+            mutant = code
+            if name == 'no-magic-check':
+                header = original.parent / 'nvk_spv_override.h'
+                htext = header.read_text()
+                assert htext.count(old) == 1, (name, 'mutation anchor', old)
+                mdir = out / 'spv-override-mutant-hdr'
+                mdir.mkdir(exist_ok=True)
+                (mdir / 'nvk_spv_override.h').write_text(htext.replace(old, new))
+                path = out / ('spv-override-mutant-' + name + '.c')
+                path.write_text(code.replace('#include "nvk_spv_override.h"', '#include "' + str(mdir / 'nvk_spv_override.h') + '"'))
+            else:
+                assert mutant.count(old) == 1, (name, 'mutation anchor', old)
+                path = out / ('spv-override-mutant-' + name + '.c')
+                path.write_text(mutant.replace(old, new))
+            result = run('spv-override-' + name, path, args=('--spv-override-off' if name == 'flag-ignored' else '--spv-override',))
+            assert result.returncode != 0 and expected in result.stderr, (name, f'returncode={result.returncode}', result.stdout, result.stderr)
+            print(f'{name}: expected assertion failure: {expected}', flush=True)
+        print('【负对照结束】着色器替换 3 处', flush=True)
+        return 0
+
     if sys.argv[1:] == ['--gs-libpack-mutants']:
         # 负对照：图形（三段 / 只有顶点）程序查出包预编库的接线各撤一处，--gs-libpack 必红
         code = original.read_text()
@@ -1281,6 +1344,16 @@ void main() {{
     # 三段程序（vs + fs + gs）查出包预编库：环境变量与深度能力缓存是进程级的，单独起一个进程
     gsl = run('test-gs-libpack', original, args=('--gs-libpack',))
     sys.stdout.write(gsl.stdout); sys.stderr.write(gsl.stderr)
+    # 调试开关 nvk_spv_override：开关在进程内只读一次，开（替换 / 没文件 / 不是 SPIR-V）与关各起一个进程；负对照见 --spv-override-mutants
+    spo = run('test-spv-override', original, args=('--spv-override',))
+    sys.stdout.write(spo.stdout); sys.stderr.write(spo.stderr)
+    # 事实复用登记出包预编库程序（fact_cache_mask_lib）：开（生产缺省）/ 关（nvk_fact_lib=0）各一个进程，开关进程内只读一次
+    lfact = run('test-lib-fact', original, args=('--lib-fact',))
+    sys.stdout.write(lfact.stdout); sys.stderr.write(lfact.stderr)
+    lfact_off = subprocess.run([str(out/'test-lib-fact'), '--lib-fact-off'], capture_output=True, text=True, timeout=30)
+    sys.stdout.write(lfact_off.stdout); sys.stderr.write(lfact_off.stderr)
+    spo_off = subprocess.run([str(out/'test-spv-override'), '--spv-override-off'], capture_output=True, text=True, timeout=30)
+    sys.stdout.write(spo_off.stdout); sys.stderr.write(spo_off.stderr)
     # 计算程序查出包预编库的非对齐闸（#496085）：库根环境变量进程级，单独起一个进程
     csl2 = run('test-cs-libpack', original, args=('--cs-libpack',))
     sys.stdout.write(csl2.stdout); sys.stderr.write(csl2.stderr)
@@ -1307,7 +1380,7 @@ void main() {{
         env.update(S2A_COMPUTE_WARM='0', S2A_DIRECT_CACHE_DIR=str(cache_off))
         cs_off = run('test-compute-warm-off', original, args=('--compute-warm-off',), env=env)
         sys.stdout.write(cs_off.stdout); sys.stderr.write(cs_off.stderr)
-    return (result.returncode or live_rc or gsl.returncode or csl2.returncode or off.returncode or fact_off.returncode or
+    return (result.returncode or live_rc or gsl.returncode or spo.returncode or spo_off.returncode or lfact.returncode or lfact_off.returncode or csl2.returncode or off.returncode or fact_off.returncode or
             fact_default.returncode or on.returncode or cs_off.returncode)
 
 if __name__ == '__main__':
