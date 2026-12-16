@@ -129,6 +129,7 @@ SIG(nvn_gpu_pipe_lookup, int (*)(const nvn_gpu_pipe_desc *, nvn_gpu_pipe *));
 SIG(nvn_gpu_cpipe_get, nvn_gpu_rc (*)(const nvn_gpu_stage_desc *, int, nvn_gpu_pipe *, nvn_gpu_err *));
 SIG(nvn_gpu_cmd_begin, nvn_gpu_rc (*)(const nvn_gpu_cmd_desc *, nvn_gpu_cmd *, nvn_gpu_err *));
 SIG(nvn_gpu_cmd_staging_bytes, uint64_t (*)(nvn_gpu_cmd));
+SIG(nvn_gpu_tex_budget, int (*)(uint64_t *, uint64_t *));
 SIG(nvn_gpu_cmd_abort, void (*)(nvn_gpu_cmd));
 SIG(nvn_gpu_pass_begin, void (*)(nvn_gpu_cmd, const nvn_gpu_pass_desc *));
 SIG(nvn_gpu_pass_end, void (*)(nvn_gpu_cmd));

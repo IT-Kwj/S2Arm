@@ -399,6 +399,10 @@ nvn_gpu_rc nvn_gpu_cmd_begin(const nvn_gpu_cmd_desc *d, nvn_gpu_cmd *out, nvn_gp
 //   不让一次提交里成百上千张首用贴图的暂存一起压到段末（12-16 长局：进世界 1 秒建约 2000 张贴图，上传暂存涨到 0.85–1.37 GB）。
 //   可选：没实现的后端（回放层弱链接为空）= 不按暂存量切段
 uint64_t nvn_gpu_cmd_staging_bytes(nvn_gpu_cmd c);
+// 显存压力（回放层回收主机贴图副本用，rp_res.c tex_evict）：*usage = 后端现占显存，*budget = 现在最多该占多少（已扣掉给系统留的保底）。
+//   usage > budget 时回放层从最久没用的起，放掉闲置的、内容来自游戏内存的贴图副本（下次用到按游戏内存重建重传）。
+//   返回 0 = 读不到（不回收）。可选：没实现的后端（回放层弱链接为空）= 不回收。线程：[提交]。
+int nvn_gpu_tex_budget(uint64_t *usage, uint64_t *budget);
 // 丢弃一段未提交的命令（Stop / OOM / 核心放弃本次提交）：不执行、不调 done、不推进时间线；它对句柄的引用（总则 ①）随即解除。线程：[提交]。
 void nvn_gpu_cmd_abort(nvn_gpu_cmd c);
 

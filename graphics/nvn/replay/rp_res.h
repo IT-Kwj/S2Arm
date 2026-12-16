@@ -34,6 +34,7 @@ uint64_t rp_tex_afbc_generation(void);
 int rp_tex_afbc_take(uint64_t counts[4]);
 // 回放窗口：开着的时候别的线程销毁贴图 / 池，后端贴图延到收尾再放，rp_tex_resolve 返回的句柄到那时为止可用。
 // 一次提交的回放由 rp_exec.c 开关；窗口外要录后端命令的（ReadTexels）自己开关，须持提交锁。
+void rp_res_tex_evict(void);   // 主机贴图副本回收：后端报显存压力时放掉闲置的 CPU 贴图副本（回放线程每段开头调，见 rp_res.c）
 void rp_tex_hold_begin(void);
 void rp_tex_hold_end(void);
 // 帧回放：录下的「只在 GPU 上」的贴图内容直接传进后端存储并归 GPU（不经游戏内存，见 rp_res.c）。不在提交里、持提交锁调；0 = 成功
