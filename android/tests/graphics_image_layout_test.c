@@ -29,8 +29,10 @@ void nvn_gpu_shader_release(nvn_gpu_shader s) { (void)s; }
 // 平台桩：开关默认取生产缺省值；红行记下最后一条（失败时好定位）
 static char g_last_red[256];
 static int g_fu_reflect_flag = -1;
+static int g_res_scale = -1;   // --rs-frag：内部分辨率比例（nvk_res_scale）；rp_rs_on 进程内只读一次，所以每个进程一档
 int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_fu_reflect_safe") && g_fu_reflect_flag >= 0) return g_fu_reflect_flag;
+    if (!strcmp(name, "nvk_res_scale") && g_res_scale >= 0) return g_res_scale;
     return dflt;
 }
 const char *nvn_plat_dir(int which) { (void)which; return NULL; }
@@ -174,7 +176,40 @@ static void fu_reflection(const char *fragment, int writable) {
     g_fu_reflect_flag = -1;
 }
 
+// 内部分辨率（graphics/nvn/replay/rp_rscale.h）：生产 build 给片元阶段单项贴图记 rs_norm（回放 rp_draw.c 据此决定缩放图要不要退回原尺寸）。
+//   fragment = glslc 编的真片元 SPIR-V（set 2 / binding 0 的 sampler2D）；scale = nvk_res_scale；want = 期望的 rs_norm[1][0]。
+//   开关关着（100）不扫、一律 0；只按归一化坐标采样 → 1；取纹素（没经过 Ryujinx 倍率辅助函数，倍率表不精确）→ 0。
+static void rs_frag(const char *fragment, int scale, int want) {
+    char json[16384];
+    int n = snprintf(json, sizeof json,
+        "{\"schema\":\"s2a-direct-program-v2\",\"content\":{\"contract\":\"s2a-direct-program-content-v2\","
+        "\"stages\":[{\"stage\":\"vs\",\"spirv\":\"%s\"},{\"stage\":\"fs\",\"spirv\":\"%s\"}],"
+        "\"bindings\":[{\"stage\":\"fs\",\"kind\":\"texture\",\"source\":\"texture\",\"set\":2,\"binding\":0,\"count\":1,\"slot\":72}]}}",
+        S2A_TEST_VERT_1, fragment);
+    CHECK(n > 0 && (size_t)n < sizeof json, "test program fits");
+    if (n <= 0 || (size_t)n >= sizeof json) return;
+    g_res_scale = scale;
+    struct s2a_source_entry_view views[RP_PROG_STAGES] = {0};
+    uint8_t id[32] = {2};
+    CHECK(nvk_shader_open() == 0, "open shader session for rs_norm");
+    struct entry *e = build((const uint8_t *)json, (size_t)n, views, 3u, id, 0);
+    CHECK(e && !e->failed, "graphics texture program accepted");
+    if (e && !e->failed) {
+        char what[160];
+        CHECK(e->prog.nent[1] == 1, "fragment stage has the one texture entry");
+        snprintf(what, sizeof what, "rs_norm[1][0] = %u (want %d, nvk_res_scale %d)", e->prog.rs_norm[1][0], want, scale);
+        CHECK(e->prog.rs_norm[1][0] == want && e->prog.rs_si[1][0] == 0, what);
+        if (e->prog.rs_norm[1][0] == want) printf("PASS: %s\n", what);
+    }
+    nvk_shader_stop();
+    rp_shader_reset();
+}
+
 int main(int argc, char **argv) {
+    if (argc == 5 && !strcmp(argv[1], "--rs-frag")) {
+        rs_frag(argv[2], atoi(argv[3]), atoi(argv[4]));
+        return fails ? 1 : 0;
+    }
     if (argc == 3) {
         fu_reflection(argv[1], atoi(argv[2]));
         return fails ? 1 : 0;

@@ -2421,13 +2421,71 @@ static int compute_warm_off_test(void) {
     return failures ? 1 : 0;
 }
 
+// 内部分辨率的取纹素倍率表（s2a_spirv_fetch_scales）：手拼 Ryujinx 旧口径形态（同 tests/visual/widen_unit 的 SpirvFetchScale 用例）——
+//   TexelFetchScale(坐标, 缩放下标, 分量号) / TextureSizeUnscale(尺寸分量, 缩放下标)，参数是局部变量指针、常量先存进局部变量；
+//   支持缓冲 %9（binding 0、Uniform），贴图 %42（binding 130）。mode：0 正常、1 取图坐标不经过缩放、2 尺寸 y 分量没反缩放、3 缩放后加运行时偏移
+static size_t fetch_scale_spv(uint32_t *v, int mode) {
+    size_t n = 0;
+#define J(...) do {                                        \
+        uint32_t words[] = { __VA_ARGS__ };                 \
+        const size_t count = sizeof words / sizeof words[0]; \
+        words[0] |= (uint32_t)count << 16;                   \
+        memcpy(v + n, words, sizeof words);                  \
+        n += count;                                         \
+    } while (0)
+    v[n++] = 0x07230203u; v[n++] = 0x00010000u; v[n++] = 0; v[n++] = 200; v[n++] = 0;
+    J(71, 9, 33, 0); J(71, 42, 33, 130); J(22, 1, 32); J(21, 2, 32, 1);
+    J(43, 2, 3, 0); J(43, 2, 4, 1); J(43, 2, 5, 5); J(43, 2, 6, 2);
+    J(25, 40, 1, 1, 0, 0, 0, 1, 0); J(27, 41, 40); J(59, 30, 9, 2); J(59, 31, 42, 0);
+    J(54, 2, 50, 0, 60); J(55, 61, 51); J(55, 61, 52); J(55, 61, 53); J(61, 2, 55, 52); J(65, 62, 56, 9, 5, 55); J(56);
+    J(54, 2, 70, 0, 60); J(55, 61, 71); J(55, 61, 72); J(61, 2, 75, 72); J(65, 62, 76, 9, 5, 75); J(56);
+    J(54, 2, 99, 0, 60);
+    uint32_t co = 114;
+    if (mode != 1) {
+        J(62, 81, 100); J(62, 82, 6); J(62, 83, 3); J(57, 2, 110, 50, 81, 82, 83);
+        J(62, 84, 101); J(62, 85, 6); J(62, 86, 4); J(57, 2, 111, 50, 84, 85, 86);
+        J(62, 87, 110); J(62, 88, 111); J(61, 2, 112, 87); J(61, 2, 113, 88);
+        if (mode == 3) { J(128, 2, 130, 112, 102); J(128, 2, 131, 113, 102); J(80, 90, 114, 130, 131); }
+        else J(80, 90, 114, 112, 113);
+    } else { co = 110; J(80, 90, 110, 100, 101); }
+    J(61, 41, 115, 42); J(100, 40, 116, 115); J(95, 91, 117, 116, co);
+    J(103, 90, 118, 116, 3); J(81, 2, 119, 118, 0); J(81, 2, 120, 118, 1);
+    J(62, 89, 119); J(62, 92, 6); J(57, 2, 121, 70, 89, 92);
+    if (mode != 2) { J(62, 93, 120); J(57, 2, 122, 70, 93, 92); }
+    J(56);
+#undef J
+    return n * 4;
+}
+static void fetch_scale_test(void) {
+    static uint32_t v[512]; s2a_fetch_scale tab[8]; int n = -1;
+    size_t b = fetch_scale_spv(v, 0);
+    CHECK(s2a_spirv_fetch_scales(v, b, 0, 0, tab, 8, &n) && n == 1 && tab[0].index == 3 && tab[0].set == 0 && tab[0].binding == 130, "fetch and size helpers map render_scale[3] to binding 130");
+    b = fetch_scale_spv(v, 3);
+    CHECK(s2a_spirv_fetch_scales(v, b, 0, 0, tab, 8, &n) && n == 1 && tab[0].index == 3, "runtime offset after scaling stays exact");
+    b = fetch_scale_spv(v, 1);
+    CHECK(!s2a_spirv_fetch_scales(v, b, 0, 0, tab, 8, &n) && n == 0, "unscaled 2D texel fetch is not exact");
+    b = fetch_scale_spv(v, 2);
+    CHECK(!s2a_spirv_fetch_scales(v, b, 0, 0, tab, 8, &n) && n == 0, "size component without unscale is not exact");
+    b = fetch_scale_spv(v, 0);
+    CHECK(!s2a_spirv_fetch_scales(v, b, 0, 1, tab, 8, &n), "helpers are recognized only on the program's support binding");
+    CHECK(!s2a_spirv_fetch_scales(v, b - 1, 0, 0, tab, 8, &n), "malformed word stream is not exact");
+}
+
 static void query_sampler_test(void) {
+    fetch_scale_test();
     CHECK(s2a_spirv_sampler_unused(sampler_query_spv, sizeof sampler_query_spv, 2, 0), "query descriptor does not use sampler");
     CHECK(!s2a_spirv_sampler_unused(sampler_sample_spv, sizeof sampler_sample_spv, 2, 0), "actual sampling still needs sampler");
     CHECK(s2a_spirv_sampler_unused(sampler_mixed_spv, sizeof sampler_mixed_spv, 2, 0) &&
           !s2a_spirv_sampler_unused(sampler_mixed_spv, sizeof sampler_mixed_spv, 2, 1), "sampler use proof is per binding");
     CHECK(!s2a_spirv_sampler_unused(sampler_query_spv, sizeof sampler_query_spv, 0, 0) &&
           !s2a_spirv_sampler_unused(sampler_query_spv, sizeof sampler_query_spv - 1, 2, 0), "unknown descriptor and malformed word stream do not prove sampler unused");
+    // 内部分辨率（graphics/nvn/replay/rp_rscale.h）：「只按归一化坐标采样」的证明——尺寸查询不算、textureLod 算、按绑定分开、找不到 / 字流坏了不算
+    CHECK(!s2a_spirv_sample_only(sampler_query_spv, sizeof sampler_query_spv, 2, 0), "size query is not normalized-only sampling");
+    CHECK(s2a_spirv_sample_only(sampler_sample_spv, sizeof sampler_sample_spv, 2, 0), "textureLod is normalized-only sampling");
+    CHECK(!s2a_spirv_sample_only(sampler_mixed_spv, sizeof sampler_mixed_spv, 2, 0) &&
+          s2a_spirv_sample_only(sampler_mixed_spv, sizeof sampler_mixed_spv, 2, 1), "normalized-only proof is per binding");
+    CHECK(!s2a_spirv_sample_only(sampler_sample_spv, sizeof sampler_sample_spv, 0, 0) &&
+          !s2a_spirv_sample_only(sampler_sample_spv, sizeof sampler_sample_spv - 1, 2, 0), "unknown descriptor and malformed word stream do not prove normalized-only sampling");
     for (int query = 0; query < 2; ++query) {
         rp_state_reset(); rp_shader_reset(); source(); bind_pools(100); separate_fixture = 1;
         fake_cs_success = query ? 2 : 3;
