@@ -78,6 +78,8 @@ static int has_device_extension(VkPhysicalDevice physical, const char *name) { r
 
 // 弱链接[capshape]：nvn_plat_vk_instance_exts（宿主能力形态档 android/tests/caps_shape 不链平台件，靠弱符号为空）
 // 弱链接[capshape]：s2a_android_vk_custom_driver_prepare
+// 弱链接[capshape]：s2a_android_vk_custom_driver_abandon
+// 弱链接[capshape]：s2a_android_vk_driver_origin
 const char *const *nvn_plat_vk_instance_exts(uint32_t *n) __attribute__((weak));
 
 // ---------- 调试：Khronos 校验层（开关 debug.s2a.vk_validation=1，默认关） ----------
@@ -121,7 +123,15 @@ void s2a_vk_format_properties(VkPhysicalDevice physical, VkFormat format, VkForm
     vkGetPhysicalDeviceFormatProperties(physical, format, out);
 }
 
-int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) {
+extern void *s2a_android_vk_custom_driver_prepare(const char *) __attribute__((weak));
+extern void s2a_android_vk_custom_driver_abandon(const char *why) __attribute__((weak));
+// 诊断开关 debug.s2a.vk_fail_custom_device=1（要 debug.s2a.debug_env=1 打开调试门）：只在导入驱动在用时让建设备按失败处理；
+//   系统驱动不受影响，回落后的第二次照常建
+static int custom_device_fault_wanted(void) {
+    return s2a_debug_prop_int("debug.s2a.debug_env", 0) == 1 && s2a_debug_prop_int("debug.s2a.vk_fail_custom_device", 0) == 1 &&
+           s2a_android_vk_custom_driver_prepare && s2a_android_vk_custom_driver_prepare(NULL);
+}
+static int device_create_once(struct s2a_vk_device *out, char *why, size_t why_size) {
     if (!out) return fail(why, why_size, "null device");
     memset(out, 0, sizeof *out);
     uint32_t api = VK_API_VERSION_1_1;
@@ -172,6 +182,10 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     {
         extern void *s2a_android_vk_custom_driver_prepare(const char *) __attribute__((weak));
         if (s2a_android_vk_custom_driver_prepare) (void)s2a_android_vk_custom_driver_prepare(NULL);
+        // 驱动来源在碰驱动之前就打：建设备失败的局也认得出是哪个驱动（D-36XT：那局失败、来源行只在成功后才打，认不出）。
+        //   成功后 provider_nvk.c 身份行后面还有一行，回落过的局那一行写的是回落后的来源
+        extern const char *s2a_android_vk_driver_origin(void) __attribute__((weak));
+        if (s2a_android_vk_driver_origin) fprintf(stderr, "[s2a] GPU 驱动来源：%s\n", s2a_android_vk_driver_origin());
     }
     if (vkCreateInstance(&info, NULL, &out->instance) != VK_SUCCESS)
         return fail(why, why_size, "vkCreateInstance failed");
@@ -935,6 +949,13 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
         S2A_DLOG("[s2a] vk graphics pipeline library: device create rejected (%d), retry without GPL\n", (int)device_result);
         device_result = vkCreateDevice(out->physical, &device_info, NULL, &out->device);
     }
+    if (device_result == VK_SUCCESS && custom_device_fault_wanted()) {
+        // 诊断开关：导入驱动真建成了设备，这里拆掉、按建设备失败往下走，真机验「导入驱动建不成设备 → 回落系统驱动」整条路
+        vkDestroyDevice(out->device, NULL);
+        out->device = VK_NULL_HANDLE;
+        fprintf(stderr, "[s2a] 【诊断】vk_fail_custom_device=1：导入驱动建成的设备已拆掉，按 vkCreateDevice 失败处理\n");
+        device_result = VK_ERROR_INITIALIZATION_FAILED;
+    }
     if (device_result != VK_SUCCESS) return fail(why, why_size, "vkCreateDevice failed");
     if (fault.deviceFault) {
         out->get_device_fault_info = (PFN_vkGetDeviceFaultInfoEXT)vkGetDeviceProcAddr(out->device, "vkGetDeviceFaultInfoEXT");
@@ -1126,6 +1147,27 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
 int s2a_vk_device_wait_idle(struct s2a_vk_device *device) {
     if (!device || !device->device) return VK_SUCCESS;
     return (int)vkDeviceWaitIdle(device->device);
+}
+
+// 玩家导入的驱动在这台机上建不成设备（建实例、找物理设备、能力下限、vkCreateDevice 任一步失败）时，撤掉导入驱动、
+//   用系统驱动再建一次（产品规则：导入驱动失败自动回系统驱动；原先只兜「驱动加载失败」，D-36XT 那局加载成功、建设备失败，直接收局）。
+//   只重试一次；撤不干净（已建出的设备等不到空闲）就不重试，照原样把失败交给调用方走保留路径。
+int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) {
+    if (device_create_once(out, why, why_size) == 0) return 0;
+    if (!out || !s2a_android_vk_custom_driver_prepare || !s2a_android_vk_custom_driver_abandon ||
+        !s2a_android_vk_custom_driver_prepare(NULL))
+        return -1;   // 用的本来就是系统驱动：没有可回落的
+    char first[192];
+    snprintf(first, sizeof first, "%s", why && why_size && why[0] ? why : "unknown");
+    if (s2a_vk_device_destroy(out, 0)) return -1;
+    s2a_android_vk_custom_driver_abandon(first);
+    if (device_create_once(out, why, why_size) == 0) return 0;
+    if (why && why_size) {
+        char second[192];
+        snprintf(second, sizeof second, "%s", why);
+        snprintf(why, why_size, "%s (custom driver: %s)", second, first);
+    }
+    return -1;
 }
 
 int s2a_vk_device_destroy(struct s2a_vk_device *device, int idle_proven) {

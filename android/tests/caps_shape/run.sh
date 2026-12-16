@@ -249,3 +249,27 @@ dp_build dp_mut "$out/dp_mut.h" -D__OHOS__ -I "$repo/ohos/native/compat_android"
 if "$out/dp_mut" > "$out/dp_mut.log"; then echo '【红】诊断开关读法负对照漏抓：头里只认 __ANDROID__ 时鸿蒙例仍绿'; cat "$out/dp_mut.log"; exit 1; fi
 grep -q 'DEBUG_S2A_T_ZERO=0：期望 0，读到 7' "$out/dp_mut.log" || { echo '【红】诊断开关读法负对照红错了地方'; cat "$out/dp_mut.log"; exit 1; }
 echo "PASS: 诊断开关读法 宿主 2 项 + 鸿蒙 4 项；负对照（只认 __ANDROID__）鸿蒙例按预期变红"
+
+# 导入驱动建不成设备 → 撤掉、回落系统驱动重建一次（D-36XT）：生产 vk_device.c 原样 + 假驱动按用例让 vkCreateDevice 失败
+fresh_src
+build fallback "$out" "$here/vk_device_fallback_test.c"
+mkdir -p "$out/fallback.files"
+S2A_TEST_FILES_DIR="$out/fallback.files" S2A_CAPS_SHAPE=mali-g710-r32p1 "$out/fallback" > "$out/fallback.log" 2>&1 || { cat "$out/fallback.log"; echo '【红】导入驱动建设备回落'; exit 1; }
+cat "$out/fallback.log"
+# 负对照：副本里去掉回落（失败即返回，同改前行为）→「导入驱动失败回落」那例必须红在「撤导入驱动次数」上
+echo '【负对照开始】'
+"${PY:-python3}" - "$out/src/vk_device.c" <<'PY'
+import sys; p = sys.argv[1]; s = open(p).read()
+a = '    if (device_create_once(out, why, why_size) == 0) return 0;\n    if (!out || !s2a_android_vk_custom_driver_prepare'
+assert s.count(a) == 1, '负对照原文找不到'
+open(p, 'w').write(s.replace(a, '    if (device_create_once(out, why, why_size) == 0) return 0;\n    return -1;\n    if (!out || !s2a_android_vk_custom_driver_prepare'))
+PY
+build fallback_mut "$out" "$here/vk_device_fallback_test.c"
+mkdir -p "$out/fallback_mut.files"
+if S2A_TEST_FILES_DIR="$out/fallback_mut.files" S2A_CAPS_SHAPE=mali-g710-r32p1 "$out/fallback_mut" > "$out/fallback_mut.log" 2>&1; then
+  echo '【负对照结束】'; cat "$out/fallback_mut.log"; echo '【红】导入驱动回落负对照漏抓：去掉回落仍绿'; exit 1
+fi
+grep -q 'FAIL: \[导入驱动失败回落\] 撤导入驱动次数 期望 1 → 实得 0' "$out/fallback_mut.log" || { echo '【负对照结束】'; cat "$out/fallback_mut.log"; echo '【红】导入驱动回落负对照红错了地方'; exit 1; }
+echo '【负对照结束】'
+echo "PASS: 导入驱动回落负对照（去掉回落）按预期红在「撤导入驱动次数 期望 1 → 实得 0」"
+fresh_src
