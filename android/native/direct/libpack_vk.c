@@ -714,6 +714,8 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
             //   sbuf_push（地址在 NVN2 推常量槽里，iOS SBUFQ）同样不挂来源（v1 没有推常量来源），与它出现前「sbuf 无槽号」的结果相同
         } else if (!strcmp(kind, "support")) {
             v1kind = "support";   // 程序级支撑缓冲，绑定号由本阶段换算
+        } else if (!strcmp(kind, "pmark")) {
+            v1kind = "poolMark";   // 整池贴图已读标记缓冲（Dsh.cs Reflect pmark）：没有客体来源，回放绑自持的那块（nvk_shader.c → NVN_RB_PMARK）
         } else {
             return lp_fail(why, why_size, "%s bindings[%u] %s kind '%s' not mappable", lib_stage, i, msl, kind);
         }
@@ -730,8 +732,8 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
         //   原因写进 why，不把死绑定写进结果。认得的来源：guest 槽；uboHandle 句柄（TEXU/TBUFU）；
         //   存储出处——图形只接 nvnSlot（layout_ent 只认 storage_kind 1），计算另接 uboPtr / uboSlot+uboOffset
         //   （compute_storage 三种映射；图形消费端还没接，出的照样是死绑定）。
-        int is_support = !strcmp(v1kind, "support");
-        int mappable = is_support || has_slot || (pool_binding == (int)binding && !strcmp(kind, "gmem_map")) || strstr(provenance, "\"uboHandle\"")
+        int is_support = !strcmp(v1kind, "support"), is_pmark = !strcmp(v1kind, "poolMark");
+        int mappable = is_support || is_pmark || has_slot || (pool_binding == (int)binding && !strcmp(kind, "gmem_map")) || strstr(provenance, "\"uboHandle\"")
             || strstr(provenance, "\"nvnSlot\"")
             || (compute && (strstr(provenance, "\"uboPtr\"") || strstr(provenance, "\"uboSlot\"")));
         // 只要绑定表（reflect_only，张量核网络顶替）：模块不执行，存储类绑定拿不到来源（gmem_map 池表等）也不会被读写——
@@ -743,7 +745,7 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
         lp_record_binding(emitted, binding, is_support ? LP_BINDING_SUPPORT : LP_BINDING_GUEST);
         jw_fmt(j, "%s{\"kind\":\"%s\",\"stage\":\"%s\",\"set\":0,\"binding\":%u", *sep ? "," : "", v1kind, is_support ? "program" : v1_stage, binding);
         *sep = 1;
-        if (compute) jw_str(j, ",\"count\":1");   // 计算合同必填；.spv 里每个成员是单个描述符（数组形的 tex_c2a 等无槽，解析器另拒）
+        if (compute || is_pmark) jw_str(j, ",\"count\":1");   // 已读标记：消费端按单个描述符认（nvk_shader.c kind 5 count 1）   // 计算合同必填；.spv 里每个成员是单个描述符（数组形的 tex_c2a 等无槽，解析器另拒）
         if (has_slot) jw_fmt(j, ",\"slot\":%u", slot);
         if (has_sampler_slot) jw_fmt(j, ",\"samp_slot\":%u", sampler_slot);
         if (provenance[0]) jw_str(j, provenance);
@@ -1434,7 +1436,8 @@ int s2a_libpack_profile_geometry_shader(const char *profile_json, size_t profile
 //   不认得的种类按「可能是存储」处理：库以后加了新的存储类绑定，也不会被悄悄当成「没用存储缓冲」。
 static int lp_kind_storage_class(const char *kind) {
     static const char *const non_storage[] = { "tex", "tbuf", "tex_pool", "tex_ubo", "tbuf_ubo", "tex_c2a", "samp", "samp_id", "samp_ubo",
-        "samp_c2a", "samp_pool", "samp_tex", "img", "img_ubo", "cbuf", "c1", "ubolen", "uvx", "lb", "sbsize", "tblead", "drvcb", "support" };
+        "samp_c2a", "samp_pool", "samp_tex", "img", "img_ubo", "cbuf", "c1", "ubolen", "uvx", "lb", "sbsize", "tblead", "drvcb", "support",
+        "pmark" };   // pmark：整池贴图已读标记，回放自持的那块，不是游戏的存储缓冲
     if (!strcmp(kind, "sbuf")) return 1;
     for (size_t i = 0; i < sizeof non_storage / sizeof non_storage[0]; i++) if (!strcmp(kind, non_storage[i])) return 0;
     return -1;

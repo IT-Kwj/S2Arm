@@ -2252,6 +2252,7 @@ namespace S2A.Dsh
                 if (pool.Success) e.Set("kind", sampPool ? "samp_pool" : "tex_pool").Set("elem", pool.Groups[1].Value);   // 追不到槽的句柄读的池（PoolArrays；宿主 nvn_refl.h TEXP / SAMPP）
                 else if (HELPERS.TryGetValue(nm, out long hr)) e.Set("kind", "geometry").Set("reg", hr);
                 else if (nm == "support_buffer") e.Set("kind", "support");
+                else if (nm.EndsWith("_s2a_pmark", StringComparison.Ordinal)) e.Set("kind", "pmark");   // 整池贴图已读标记缓冲（S2APoolReadMark，只安卓 Vulkan 出库有；libpack_vk.c 出 poolMark）
                 else if (nm == UVX) e.Set("kind", "uvx");   // 宽屏 16:9 采样换算（FsUvx）
                 else if (nm == LB) e.Set("kind", "lb");   // #800 采样器偏置表（FsLb）
                 else if (nm == "gal_ubo_len") e.Set("kind", "ubolen");   // #1204 T1 常量缓冲界长表（gal_spvx.m 直连口径：uint[NVN 统一缓冲槽] = 绑定的 vec4 个数，宿主按当前绑定填）

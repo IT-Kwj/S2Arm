@@ -640,6 +640,40 @@ static class Program
             DshVk.CompileWithSpv(gvkey, "vs", gvs, gvctl, emit, xc, tables, true, root);
             File.WriteAllText(Path.Combine(emit, "window_gs_vs.key"), gvkey);
         }
+        // ⑯ 整池贴图已读标记（S2APoolReadMark，回放「读到才建」/ 按读回收靠它）：句柄来自属性（ALD 位置 1 → R4，追不到槽）的片元 TEX.B 按编号读整池。
+        //   出库（CompileWithSpv，安卓离线库那条）要发标记：_b.json 恰一条 kind pmark 成员，.spv 里同名变量 (set, binding) = (0, arg_id × 6 + 4) 且入口取用，spirv-val 过。
+        //   负对照：同一支走不开 pool_mark 的翻译（TranslateForVulkan，与 iOS / Metal 作业同口径）→ .spv 里没有 _s2a_pmark 变量（iOS 产物不变的那一半）。
+        //   修前（12-16 trL2 读码定因）出库访问器不实现标记绑定，_b.json 没有 pmark，回放见到不带标记的整池读就整局退回全建
+        {
+            var pmh = Sph(2 | (3 << 5) | (5 << 10), 15); pmh[0x30 + 24 + 1] = 0xAA;   // 片元、写 RGBA 颜色 0；输入属性 1 的 x 分量在读
+            ulong texB(int rd, int coord, int handle) => 0xDE80000000000000UL | (7UL << 16) | (2UL << 28) | (0xFUL << 31) | ((ulong)handle << 20) | ((ulong)coord << 8) | (ulong)rd;
+            var pmcode = Bundles(pmh, new[] { Ald(4, 0x90, 0), Mov32i(2, 0x3f000000), Mov32i(3, 0x3f000000), texB(0, 2, 4), EXIT });
+            var pmctl = new byte[0x880]; pmctl[0x10] = 41;
+            string pmkey = Convert.ToHexStringLower(SHA256.HashData(pmctl.AsSpan(0, 0x880)))[..16];
+            string pmdir = Path.Combine(root, "pmark"); Directory.CreateDirectory(pmdir);
+            string why16 = null;
+            try { DshVk.CompileWithSpv(pmkey, "ps", pmcode, pmctl, pmdir, xc, tables, true, root); } catch (DshError e) { why16 = e.Status + ": " + e.Detail; }
+            string pmj = Path.Combine(pmdir, pmkey + "_b.json"), pms = Path.Combine(pmdir, pmkey + "_b.spv");
+            var pmbinds = why16 == null && File.Exists(pmj) ? JsonNode.Parse(File.ReadAllText(pmj))!["bindings"]!.AsArray().OfType<JsonObject>().ToList() : new List<JsonObject>();
+            var pmk = pmbinds.Where(o => (string)o["kind"] == "pmark").ToList();
+            var pmres = File.Exists(pms) ? Resources(File.ReadAllBytes(pms)) : new();
+            bool pmpool = pmbinds.Any(o => (string)o["kind"] is "tex" or "tex_pool" && ((string)o["msl_name"]).Contains("40000000"));
+            Check($"⑯ 出库片元读整池：_b.json 恰一条 pmark 成员（{pmk.Count} 条），并有整池贴图成员",
+                pmk.Count == 1 && pmpool, why16 ?? string.Join(" ", pmbinds.Select(o => (string)o["msl_name"] + ":" + (string)o["kind"])));
+            Check("⑯ 出库 .spv：pmark 同名变量 (set, binding) = (0, arg_id × 6 + 4)、入口取用",
+                pmk.Count == 1 && pmres.TryGetValue((string)pmk[0]["msl_name"], out var pmv) && pmv.Set == 0 && pmv.Binding == (long)pmk[0]["arg_id"] * 6 + 4 && pmv.Used,
+                string.Join(" ", pmres.Select(r => r.Key + "=" + r.Value.Set + "/" + r.Value.Binding + (r.Value.Used ? "" : "(未用)"))));
+            if (File.Exists(pms))
+            {
+                var pmvp = Process.Start(new ProcessStartInfo(val) { ArgumentList = { "--target-env", "vulkan1.1", pms }, RedirectStandardError = true, RedirectStandardOutput = true });
+                string pmverr = pmvp.StandardError.ReadToEnd() + pmvp.StandardOutput.ReadToEnd(); pmvp.WaitForExit();
+                Check("⑯ 出库 .spv（带已读标记写）spirv-val --target-env vulkan1.1", pmvp.ExitCode == 0, pmverr.Trim());
+            }
+            var pmnres = Resources(DshCompiler.TranslateForVulkan("ps", pmcode, pmctl, root).Spv);
+            Check($"⑯ 负对照：不开 pool_mark 的翻译（同 iOS 作业）.spv 里没有 _s2a_pmark 变量、整池照读（{pmnres.Count} 个资源变量）",
+                pmnres.Count > 0 && !pmnres.Keys.Any(k => k.EndsWith("_s2a_pmark", StringComparison.Ordinal)) && pmnres.Keys.Any(k => k.Contains("40000000")),
+                string.Join(" ", pmnres.Keys));
+        }
         Console.WriteLine(bad == 0 ? "dsh_vk: 全过" : "dsh_vk: 有不通");
         return bad;
     }

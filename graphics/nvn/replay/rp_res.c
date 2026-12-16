@@ -4521,8 +4521,12 @@ nvn_gpu_buf rp_pool_mark_buf(void) {
     pthread_mutex_unlock(&g_rmu);
     return b;
 }
+static uint64_t g_pool_unmarked_n;   // 不带已读标记的整池读次数（状态行 pool-unmarked；首次一行具名日志）
 void rp_pool_unmarked_note(void) {
     __atomic_store_n(&g_pool_unmarked_ns, g_sub_now_ns ? g_sub_now_ns : res_now(), __ATOMIC_RELAXED);
+    if (__atomic_fetch_add(&g_pool_unmarked_n, 1, __ATOMIC_RELAXED) == 0)
+        nvn_plat_log(NVN_PLAT_LOG_WARN, "tex", "pool_read_unmarked: a program reads the whole texture pool without the read-mark binding "
+                     "(offline library built before marks, or a stage that cannot write storage); building every pool texture this session");
     if (__atomic_exchange_n(&g_pool_gate_off, 1, __ATOMIC_SEQ_CST) != 1) atomic_fetch_add_explicit(&g_pool_backing_gen, 1, memory_order_seq_cst);   // 退回全建：组表下次取整表重解析
 }
 // 持 g_rmu：号 id 要不要在组表里建（读到才建）。已读过的、或存储已经在的（别处取用建的）照给
@@ -4892,9 +4896,10 @@ void nvn_be_view_census(char *out, size_t n) {
         if (g_pcache[k].treg_gen != tg || g_pcache[k].ser_gen != rp_tex_ser_gen()) { pc_stale++; pc_stale_items += g_pcache[k].n; }
     }
     snprintf(out, n, "treg-views=%d vf-views=%d pinned=%d pin-tmp=%d pin-depth=%u pool-cache=%d/%llu stale=%d/%llu builds=%llu pool-build-storages=%llu"
-             " pool-read-skip=%llu pool-read-build=%s storages=%d by-serial=%u alias=%u alias-taken=%llu alias-dead=%llu",
+             " pool-read-skip=%llu pool-read-build=%s pool-unmarked=%llu storages=%d by-serial=%u alias=%u alias-taken=%llu alias-dead=%llu",
              treg, vf, pinned, g_npin_tmp, PIN_DEPTH(), pc, (unsigned long long)pc_items, pc_stale, (unsigned long long)pc_stale_items,
-             (unsigned long long)g_pool_builds, (unsigned long long)g_pool_tex_made, (unsigned long long)g_pool_gate_skip, g_pool_gate_off == 0 ? "on" : g_pool_gate_off > 0 ? "off" : "unset", g_built, g_by_serial.n, g_alias.n,
+             (unsigned long long)g_pool_builds, (unsigned long long)g_pool_tex_made, (unsigned long long)g_pool_gate_skip, g_pool_gate_off == 0 ? "on" : g_pool_gate_off > 0 ? "off" : "unset",
+             (unsigned long long)__atomic_load_n(&g_pool_unmarked_n, __ATOMIC_RELAXED), g_built, g_by_serial.n, g_alias.n,
              (unsigned long long)g_alias_taken, (unsigned long long)g_alias_dead);
     pthread_mutex_unlock(&g_rmu);
 }
@@ -4932,7 +4937,7 @@ void rp_res_reset(void) {
     memset(g_fmt_caps, 0, sizeof g_fmt_caps);
     if (g_query_sampler) nvn_gpu_samp_release(g_query_sampler);
     if (g_pmark) nvn_gpu_buf_release(g_pmark, NULL, NULL);   // 整池已读标记（主机贴图副本回收一节）
-    g_pmark = NULL; g_pmark_failed = 0; g_pmark_scan_ns = g_pool_unmarked_ns = g_sub_now_ns = 0; memset(g_pseen, 0, sizeof g_pseen); g_pool_gate_off = -1; g_pool_gate_skip = 0; g_pmiss_pending = 0; memset(&g_rc, 0, sizeof g_rc);
+    g_pmark = NULL; g_pmark_failed = 0; g_pmark_scan_ns = g_pool_unmarked_ns = g_sub_now_ns = 0; memset(g_pseen, 0, sizeof g_pseen); g_pool_gate_off = -1; g_pool_gate_skip = 0; g_pool_unmarked_n = 0; g_pmiss_pending = 0; memset(&g_rc, 0, sizeof g_rc);
     g_query_sampler = NULL;
     treg_w_begin(); free(g_treg); __atomic_store_n(&g_treg, (treg_t *)NULL, __ATOMIC_RELAXED); __atomic_store_n(&g_ntreg, 0, __ATOMIC_RELAXED); treg_w_end();
     for (int i = 0; i < g_ntreg_old; i++) free(g_treg_old[i]);

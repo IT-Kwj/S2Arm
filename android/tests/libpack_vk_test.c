@@ -492,7 +492,8 @@ static void test_pool_arrays(void) {
     const char *json =
         "{\"key\":\"1032547698badcfe_b\",\"stage\":\"ps\",\"dm_ctl\":\"1032547698badcfe\",\"bindings\":["
         "{\"msl_name\":\"fp_t2d_cb0_40000000\",\"kind\":\"tex\",\"reg\":null,\"arg_id\":2},"
-        "{\"msl_name\":\"fp_s_cb0_40000000\",\"kind\":\"?\",\"arg_id\":3}]}";
+        "{\"msl_name\":\"fp_s_cb0_40000000\",\"kind\":\"?\",\"arg_id\":3},"
+        "{\"msl_name\":\"fp_s2a_pmark\",\"kind\":\"pmark\",\"arg_id\":5}]}";   // 整池贴图已读标记（Dsh.cs Reflect pmark）
     const char *profile = "{\"capabilities\":{\"supportsShaderNonUniformIndexing\":true}}";
     int pool_used = 0;
     struct s2a_libpack_gfx gfx = { .profile_json = profile, .profile_bytes = strlen(profile), .uses_pool_arrays = &pool_used };
@@ -524,6 +525,10 @@ static void test_pool_arrays(void) {
                     samp += b->pool == 2 && b->binding == 22 && b->count == 9;
                 }
                 CHECK(tex == 1 && samp == 1, "整池数组按实际池长建两种描述符");
+                int pmark = 0;   // 已读标记：kind 5（nvk_shader.c → NVN_RB_PMARK）、片元、单个描述符、绑定号 = arg_id 5 × 6 + 阶段号 4 = 34
+                for (int k = 0; k < out.binding_count; k++)
+                    pmark += out.bindings[k].kind == 5 && out.bindings[k].binding == 34 && out.bindings[k].count == 1 && !strcmp(out.bindings[k].stage, "fs");
+                CHECK(pmark == 1, "出库片元的 pmark 成员转成一条 poolMark（kind 5、fs、绑定 34、count 1）");
                 const uint32_t *p = (const uint32_t *)out.stage[1].spirv;
                 uint32_t val[64] = {0}; int arrays = 0, clamps = 0, marks = 0;
                 for (size_t i = 5; i < out.stage[1].spirv_bytes/4; i += p[i] >> 16) {

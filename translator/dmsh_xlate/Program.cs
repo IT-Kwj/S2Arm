@@ -74,6 +74,11 @@ static class SwshXlate
         public SetBindingPair CreateImageBinding(int count, bool isBuffer) { int b = _binding; _binding += count; return new(0, b); }
         public SetBindingPair CreateStorageBufferBinding(int index) => new(0, _binding++);
         public SetBindingPair CreateTextureBinding(int count, bool isBuffer) { int b = _binding; _binding += count; return new(0, b); }
+        // S2A 整池贴图已读标记（S2APoolReadMark：整池读前写 data[编号] = 1，宿主按它只建读到的贴图、判副本闲置）：只有安卓 Vulkan 出库作业开（job pool_mark，
+        //   DshVk.VulkanSpv 写）；iOS / Metal 作业不开——那边宿主在 MSL 层注入 dm_pool_mark（Dsh.cs POOL_MARK），翻译器产物不变。
+        //   出库作业只有 vs / ps / cs（DshVk.VulkanSpv）。片元写存储是安卓建设备的必需特性（android/native/direct/vk_device.c）；顶点段写存储要 vertexPipelineStoresAndAtomics，
+        //   库件载入时按 .spv 实际有没有顶点写存储核本机档案，没有就拒收、退回现编（libpack_vk.c vertex_stores_unsupported），所以这里不必按档案挑阶段
+        public SetBindingPair CreateS2APoolMarkBinding(ShaderStage stage) => _job["pool_mark"] is JsonNode pm && (bool)pm ? new(0, _binding++) : new(-1, -1);
         // An address past the code is no code (upstream (MIT) 9507c221c): FindBrxTargetsAmpere ends a jump table on it when the words after the table are not code offsets; the slice threw
         public ReadOnlySpan<ulong> GetCode(ulong address, int minimumSize) => address >= (ulong)_code.Length ? default : MemoryMarshal.Cast<byte, ulong>(new ReadOnlySpan<byte>(_code)[(int)address..]);
         // 追不到槽的句柄（Ryujinx 回退 <阶段>_<t|s>_cb0_40000000）：采样贴图按整段编号读池（纹理号 20 位、采样器号 12 位，同上游参考实现（MIT）Program.cs），
