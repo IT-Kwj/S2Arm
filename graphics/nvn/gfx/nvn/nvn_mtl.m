@@ -6143,6 +6143,17 @@ static id<MTLTexture> gstex_new(const tex_t *t) {
     }
     return nil;
 }
+static id<MTLTexture> pkg_alloc_texture(const tex_t *t, MTLTextureDescriptor *d, id<MTLTexture> reuse, int initial_clear) {
+    if (reuse && reuse.pixelFormat == d.pixelFormat && reuse.width == d.width && reuse.height == d.height &&
+        reuse.mipmapLevelCount == d.mipmapLevelCount && reuse.textureType == d.textureType) return reuse;
+    // A first-use clear initializes every texel. Reuse only retired heap
+    // storage, with the same CPU visibility and device rules as other RTs.
+    if (initial_clear) {
+        id<MTLTexture> rt = rh_texture(t, d);
+        if (rt) return rt;
+    }
+    return [g_dev newTextureWithDescriptor:d];
+}
 static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture> reuse, uint64_t **ph, uint32_t *nph, int bg_hash, const uint8_t *src_override, int initial_clear) {   // bg_hash: take ph on ph_queue (the first upload, see NvPkg ph)
     uint64_t stl0 = stl_now();
     MTLTextureDescriptor *d = tex_desc(t, 1);
@@ -6153,8 +6164,7 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
         id<MTLTexture> st = sp_upload(t, d);
         if (st) { stl_add(STL_CREATE, stl0); return st; }
     }
-    id<MTLTexture> mt = reuse && reuse.pixelFormat == d.pixelFormat && reuse.width == d.width && reuse.height == d.height && reuse.mipmapLevelCount == d.mipmapLevelCount && reuse.textureType == d.textureType
-                        ? reuse : [g_dev newTextureWithDescriptor:d];
+    id<MTLTexture> mt = pkg_alloc_texture(t, d, reuse, initial_clear);
     stl_add(STL_CREATE, stl0);
     if (!mt) { RED_ONCE(2, "failed to create MTLTexture ser=%llu %ux%u format %#x target %d samples %d levels %u", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, t->d.target, t->d.samples, t->d.levels); return nil; }
     if (g_allocprof > 0) { static int n; if (n++ < 30 || n % 500 == 0) MLOG("new texture (%s) #%d ser=%llu %ux%ux%u format %#x target %d levels %u storage %p", __func__, n, (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.target, t->d.levels, (void *)t->mem); }
