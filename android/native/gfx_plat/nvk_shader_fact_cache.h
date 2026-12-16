@@ -117,8 +117,15 @@ static int fact_cache_hash(const struct s2a_input_identity *id, const uint32_t m
     /* rt_count is native bookkeeping; the compiler receives all eight output
      * types, which remain in the identity regardless of attachment count. */
     graphics.rt_count = 0; selected.gfx = &graphics;
-    // Active-stage UBO masks remain strict even when no query is recorded.
-    // fill_facts already omits stages not submitted to the compiler.
+    // UBO bound byte lengths are only read by QueryTextureArrayLengthFromBuffer; that dependency source
+    // ("texture-buffer-lengths:*") is rejected by fact_cache_mask, so programs in this cache never use them.
+    // Clearing them here keeps a shader from splitting into one program per object buffer size
+    // (RDR: hundreds of identical programs differing only in ubo_bytes).
+    memset(selected.ubo_bytes, 0, sizeof selected.ubo_bytes);
+    // QueryConstantBufferUse records mask[3] bits per stage. Unqueried stages' constant-buffer use masks do not
+    // affect the compiler output; keep them zero so object-level UBO binding changes reuse the program.
+    // mask == NULL is the base key: all stages zeroed, matching variants whose mask[3] has no bits set.
+    for (int st = 0; st < 6; st++) if (!mask || !(mask[3] & (1u << st))) selected.ubo_use[st] = 0;
     selected.texture_count = 0; selected.textures = tex;
     /* Only the complete combined table (stages * 32 <= 96 entries) is selectable: trailing high-slot facts never reach
      * a key, and indexing mask[i / 32] past the table would alias mask[3] (the constant-buffer use bits). */
@@ -132,13 +139,16 @@ static int fact_cache_hash(const struct s2a_input_identity *id, const uint32_t m
 }
 
 /* 探查键：基键的同一份编码，贴图事实只放「探查过的位置上本身份的那条事实」（按探查记录的顺序；同位置多条取第一条，同 FindTexture）。 */
-static int fact_cache_hash_probe(const struct s2a_input_identity *id, const struct fact_probes *pr, uint8_t out[32]) {
+static int fact_cache_hash_probe(const struct s2a_input_identity *id, const uint32_t mask[4],
+                                const struct fact_probes *pr, uint8_t out[32]) {
     if (!pr || !pr->on || pr->n > FACT_PROBE_HARD) return 0;
     struct s2a_input_identity selected = *id;
     if (!fact_grow((void **)&t_fp_tex, &t_fp_tex_cap, pr->n ? pr->n : 1, sizeof *t_fp_tex)) return 0;
     struct s2a_compile_texture_src *tex = t_fp_tex;
     struct s2a_compile_graphics_src graphics = *id->gfx;
     graphics.rt_count = 0; selected.gfx = &graphics;
+    memset(selected.ubo_bytes, 0, sizeof selected.ubo_bytes);   // 同 fact_cache_hash：接受进本表的程序不依赖 UBO 绑定字节数
+    for (int st = 0; st < 6; st++) if (!mask || !(mask[3] & (1u << st))) selected.ubo_use[st] = 0;
     selected.texture_count = 0; selected.textures = tex;
     for (unsigned k = 0; k < pr->n; k++) {
         const char *sn = fact_stage_name(pr->p[k].st);
@@ -277,7 +287,7 @@ struct fact_variant {
     uint8_t key[32];
 };
 static int fact_cache_key(const struct s2a_input_identity *id, const uint32_t mask[4], const struct fact_probes *pr, uint8_t out[32]) {
-    return pr && pr->on ? fact_cache_hash_probe(id, pr, out) : fact_cache_hash(id, mask, out);
+    return pr && pr->on ? fact_cache_hash_probe(id, mask, pr, out) : fact_cache_hash(id, mask, out);
 }
 static nvn_hmap g_fact_variants = {.klen = 32};
 /* Exact aliases are non-owning; only g_progs releases backend programs. */

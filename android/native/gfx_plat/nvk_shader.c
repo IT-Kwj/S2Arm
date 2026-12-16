@@ -891,6 +891,59 @@ static struct ubo_need *ubo_need_find(int st) {
     struct ubo_need *e = ubo_need_at(st, stage_key((unsigned)st), 0);
     return e && e->n ? e : NULL;
 }
+// 学到的常量缓冲句柄坐标跨局落盘（<direct-cache>/ubo-handles.bin）：RDR 等无出包预编库的游戏，
+// 每份着色器第一次见都要先被编译器报 MISSING_FACT 拒一次再重编；坐标持久化后下一局直接带齐事实。
+#define UBO_CACHE_MAGIC "S2AUBO1\n"
+#define UBO_CACHE_MAX_BYTES (4u * 1024u * 1024u)
+#define UBO_CACHE_PATH 640
+static int g_ubo_cache_loaded;
+static char *ubo_cache_path(char *buf, size_t n) {
+    const char *cdir = getenv("S2A_DIRECT_CACHE_DIR");
+    if (!cdir || !*cdir) return NULL;
+    int w = snprintf(buf, n, "%s/ubo-handles.bin", cdir);
+    return (w > 0 && (size_t)w < n) ? buf : NULL;
+}
+static void ubo_cache_load(void) {
+    if (g_ubo_cache_loaded) return;
+    g_ubo_cache_loaded = 1;
+    char path[UBO_CACHE_PATH];
+    if (!ubo_cache_path(path, sizeof path)) return;
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    char hdr[8];
+    uint8_t b[12];
+    if (fread(hdr, 1, 8, f) != 8 || memcmp(hdr, UBO_CACHE_MAGIC, 8)) { fclose(f); return; }
+    while (fread(b, 1, sizeof b, f) == sizeof b) {
+        const int st = b[0], cbuf = b[1];
+        const unsigned word = (unsigned)b[2] | ((unsigned)b[3] << 8);
+        if (st < 0 || st > 5 || cbuf < 3 || cbuf > 18) continue;
+        struct ubo_need *e = ubo_need_at(st, b + 4, 1);
+        if (!e) break;
+        int dup = 0;
+        for (unsigned i = 0; i < e->n; i++) if (e->c[i].word == word && e->c[i].cbuf == cbuf) { dup = 1; break; }
+        if (!dup && e->n < UBO_NEED_COORDS) {
+            e->c[e->n].word = (uint16_t)word; e->c[e->n].cbuf = (uint8_t)cbuf; e->n++;
+            atomic_fetch_add_explicit(&g_ubo_seeded, 1, memory_order_relaxed);
+        }
+    }
+    fclose(f);
+}
+static void ubo_cache_append(int st, const uint8_t key[8], unsigned word, int cbuf) {
+    char path[UBO_CACHE_PATH];
+    if (!ubo_cache_path(path, sizeof path)) return;
+    const char *cdir = getenv("S2A_DIRECT_CACHE_DIR");
+    if (cdir && *cdir) { if (mkdir(cdir, 0700) != 0 && errno != EEXIST) return; }
+    FILE *f = fopen(path, "a+b");
+    if (!f) return;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    if (sz < 0 || (unsigned long)sz > UBO_CACHE_MAX_BYTES) { fclose(f); return; }
+    if (sz == 0) fwrite(UBO_CACHE_MAGIC, 1, 8, f);
+    uint8_t b[12] = {(uint8_t)st, (uint8_t)cbuf, (uint8_t)(word & 0xff), (uint8_t)((word >> 8) & 0xff)};
+    memcpy(b + 4, key, 8);
+    fwrite(b, 1, sizeof b, f);
+    fclose(f);
+}
 // 现编失败的摘要里带编译器错误 JSON；只认 MISSING_FACT 且坐标是用户常量缓冲（cbufSlot 3..18）的那种。1 = 学到新坐标
 // 阶段号 = NVN 阶段（0 顶点 / 1 片元 / 2 几何 / 5 计算）；keys[st] 是该阶段的键，nst 是 keys 的项数，st_mask 是调用方这份请求里有的阶段
 // （图形传 0x7 = 顶点 / 片元 / 几何，计算传 1 << 5）：编译器报的阶段不在里面的不学，免得把别的阶段的坐标记到不相干的键名下。
@@ -910,6 +963,7 @@ static int ubo_need_learn(const char *summary, const uint8_t (*keys)[8], int nst
     for (unsigned i = 0; i < e->n; i++) if (e->c[i].word == word && e->c[i].cbuf == cbuf) return 0;
     if (e->n == UBO_NEED_COORDS) { red1("ubo_handle_need_coords_full", "一份着色器读的常量缓冲句柄超过 64 个"); return 0; }
     e->c[e->n].word = (uint16_t)word; e->c[e->n].cbuf = (uint8_t)cbuf; e->n++;
+    ubo_cache_append(st, keys[st], word, cbuf);
     atomic_fetch_add_explicit(&g_ubo_learnt, 1, memory_order_relaxed);
     return 1;
 }
@@ -922,6 +976,7 @@ static struct s2a_libpack *libpack_for_locked(const char *root);
 enum { UBO_SEED_SEEN = 8192 };
 static uint64_t g_ubo_seed_seen[UBO_SEED_SEEN];   // (键 ^ 阶段) 的指纹，0 = 空格；表满就不记（只是多查几次库）
 static void ubo_need_seed(int st, const uint8_t key[8]) {
+    ubo_cache_load();
     const char *root = getenv("S2A_SHADER_REVISION_ROOT");
     if (!root || !*root || nvn_plat_flag("no_libpack", 0) || ubo_need_at(st, key, 0)) return;
     uint64_t fp = 1469598103934665603ull;
@@ -4870,7 +4925,7 @@ void rp_shader_reset(void) {
     memset(g_slot_fact, 0, sizeof g_slot_fact);
     free(g_sbu); g_sbu = NULL; g_sbu_cap = g_sbu_n = 0; g_sbu_on = -1;   // 「阶段键 → 用到的存储缓冲槽」缓存：随库走，换局 / 换库根不留旧答案；开关下一局重读
     memset(g_ubo_need, 0, sizeof g_ubo_need); g_ubo_need_n = 0; g_ubo_learned = 0; atomic_store(&g_ubo_default_fact, 0);
-    memset(g_ubo_seed_seen, 0, sizeof g_ubo_seed_seen); atomic_store(&g_ubo_seeded, 0); atomic_store(&g_ubo_learnt, 0);   // 照库种坐标的「查过」表随坐标表一起清
+    memset(g_ubo_seed_seen, 0, sizeof g_ubo_seed_seen); atomic_store(&g_ubo_seeded, 0); atomic_store(&g_ubo_learnt, 0); g_ubo_cache_loaded = 0;   // 照库种坐标的「查过」表随坐标表一起清
     memset(g_idg, 0, sizeof g_idg); memset(g_idg_set, 0, sizeof g_idg_set);
     g_idg_groups = g_idg_idents = g_idg_resolves = g_idg_compiles = g_idg_loads = g_idg_multi = 0; g_idg_last_ns = 0;
     g_cs_hits = g_cs_misses = g_cs_hit_ns = g_cs_miss_ns = 0; g_mark_cs_hits = g_mark_cs_misses = g_mark_cs_hit_ns = g_mark_cs_miss_ns = 0;

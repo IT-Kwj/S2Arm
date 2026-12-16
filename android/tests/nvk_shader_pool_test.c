@@ -885,8 +885,8 @@ static void compute_fact_reuse_test(void) {
     (void)nvk_shader_test_fact_probe_hard(0); rp_shader_reset(); compiler_calls = 2; fake_cs_deps = CS_DEPS;
     CHECK(rp_shader_resolve_compute(&a) == 0 && a && compiler_calls == 3, "cs fact reuse: baseline for the mask case");
     compiler_calls = 2;
-    rp_S.ubo[5][1].addr = 0x3000; rp_S.ubo[5][1].size = 64;   // 常量缓冲使用掩码在基键里：不复用
-    CHECK(rp_shader_resolve_compute(&b) == 0 && b && b != a && compiler_calls == 3, "cs fact reuse: another constant-buffer mask recompiles (calls=%d)", compiler_calls);
+    rp_S.ubo[5][1].addr = 0x3000; rp_S.ubo[5][1].size = 64;   // 编译器没查 QueryConstantBufferUse：掩码变也复用
+    CHECK(rp_shader_resolve_compute(&b) == 0 && b == a && compiler_calls == 2, "cs fact reuse: unqueried constant-buffer mask reuses (calls=%d)", compiler_calls);
     // 依赖清单里有不认识的来源：整份不进复用，照旧按完整身份重编
     rp_shader_reset(); compiler_calls = 0; fake_cs_deps = CS_DEPS ",{\"source\":\"request:unknown\",\"method\":\"QueryX\",\"value\":\"1\"}";
     CHECK(rp_shader_resolve_compute(&a) == 0 && a && compiler_calls == 1, "cs fact reuse: unknown dependency source compiles");
@@ -1261,13 +1261,16 @@ static void graphics_fact_reuse_test(void) {
     rp_S.tex[1][1] = 77;
     CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 3, "queried c2 fallback texture changes recompile");
     rp_S.ubo[0][15].size = 16;
-    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 4, "active UBO change still recompiles under fact reuse");
+    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 4, "queried-stage UBO mask change recompiles under fact reuse");
+    const struct rp_prog *stable = p;
+    rp_S.ubo[0][15].size = 32;
+    CHECK(!rp_shader_resolve(&q, &p) && p == stable && compiler_calls == 4, "queried-stage UBO bound size change reuses (calls=%d)", compiler_calls);
     rp_S.ubo[1][15].size = 16;
-    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 5, "unqueried active-stage UBO mask remains strict");
+    CHECK(!rp_shader_resolve(&q, &p) && p == stable && compiler_calls == 4, "unqueried-stage UBO mask change reuses (calls=%d)", compiler_calls);
     q.rt_count = 1; q.rt_format[0] = NVN_FORMAT_RGBA8;
-    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 5, "attachment count alone does not split shader identity");
+    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 4, "attachment count alone does not split shader identity");
     q.rt_format[0] = NVN_FORMAT_R32UI;
-    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 6, "changed compiler output numeric type recompiles");
+    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 5, "changed compiler output numeric type recompiles");
     // A BUFFER fact excludes the entire request from the dependency shortcut,
     // even if the mock result itself does not reflect a buffer binding.
     rp_shader_reset(); rp_state_reset();
@@ -1558,8 +1561,12 @@ static void graphics_fact_probe_test(void) {
     fact_wide_begin(1, 6, 972);
     bind_separate(1, 0, 1, 77);
     CHECK(!rp_shader_resolve(&q, &p) && p && compiler_calls == 1, "fact probe: program with a texture-buffer-lengths read compiles (calls=%d)", compiler_calls);
+    rp_S.ubo[1][15].size = 16;
+    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 2, "fact probe: an active UBO mask change compiles (calls=%d)", compiler_calls);
+    rp_S.ubo[1][15].size = 32;
+    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 3, "fact probe: a queried UBO length change recompiles (calls=%d)", compiler_calls);
     bind_separate(1, 1, 1, 77);   // 没探查过的分离表字 92
-    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 2, "fact probe: a non-probe fact source keeps the exact identity path (calls=%d)", compiler_calls);
+    CHECK(!rp_shader_resolve(&q, &p) && compiler_calls == 4, "fact probe: a non-probe fact source keeps the exact identity path (calls=%d)", compiler_calls);
     fact_wide_end();
 }
 
