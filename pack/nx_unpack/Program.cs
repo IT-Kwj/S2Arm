@@ -485,10 +485,15 @@ static partial class P {
                      .OrderBy(m => (m.TitleId - tid - 0x1000).ToString(), StringComparer.Ordinal).ToList();   // 按序号的字符串序（= pack.py 遍历 data/<游戏>/aoc 时子目录的排序）
         string baseId = CidAt(app, ContentType.Program), patId = pat == null ? null : CidAt(pat, ContentType.Program);
         string ctrlId = (pat == null ? null : CidAt(pat, ContentType.Control)) ?? CidAt(app, ContentType.Control);
-        // 包里几支程序（本体清单里 Program 的序号从 0 起连续）；单程序款只有一份 Program，不读头
-        var progs = app.ContentEntries.Where(c => c.Type == ContentType.Program).ToList();
-        int programs = progs.Count <= 1 ? progs.Count : ProgramPick.Count(progs.Select(c => { try { return IndexOf(Hex(c)); } catch (Exception) { return -1; } }));
-        if (baseId == null) { Console.Error.WriteLine($"🔴 本体清单里没有序号 {programIndex} 的程序（共 {programs} 支，序号 0..{programs - 1}）{BrokenNote()}"); return 1; }
+        // 包里几支程序：本体与更新清单里 Program 的序号合起来、从 0 起连续（更新可以新加子程序，#3254）；两边都只有一份 Program 的单程序款不读头
+        var progs = app.ContentEntries.Where(c => c.Type == ContentType.Program).Concat(pat?.ContentEntries.Where(c => c.Type == ContentType.Program) ?? Enumerable.Empty<CnmtContentEntry>()).ToList();
+        int programs = app.ContentEntries.Count(c => c.Type == ContentType.Program) <= 1 && (pat?.ContentEntries.Count(c => c.Type == ContentType.Program) ?? 0) <= 1
+            ? Math.Min(1, progs.Count) : ProgramPick.Count(progs.Select(c => { try { return IndexOf(Hex(c)); } catch (Exception) { return -1; } }));
+        if (baseId == null && patId != null && !Where.ContainsKey(patId)) { Console.Error.WriteLine($"🔴 清单里的内容 {patId} 不在给的文件里（更新 / 基础分在别的文件？一起给）{BrokenNote()}"); return 1; }
+        var (srcProg, srcPatch, srcErr) = ProgramPick.Source(baseId, patId, () => { var pn = new Nca(Ks, Where[patId]()); return pn.SectionExists(NcaSectionType.Data) && IsPatchData(pn); }, programIndex);
+        if (srcErr != null) { Console.Error.WriteLine($"🔴 {srcErr}（共 {programs} 支，序号 0..{programs - 1}）{BrokenNote()}"); return 1; }
+        if (baseId == null) Console.WriteLine($"🟡 序号 {programIndex} 的程序是更新 v{pat.TitleVersion.Version} 新加的（本体里没有），单用更新里这份完整程序 {srcProg[..8]}");
+        baseId = srcProg; patId = srcPatch;
         ulong pid = tid + (ulong)programIndex;   // 这支程序自己的程序号（本体清单的程序号 = 序号 0；DLC 仍按应用号 tid 认）
         // 多程序合集才多写两行（单程序款 unpack.tsv 逐字节不变）：programs = 支数、program_index = 本次解的序号
         string multi = programs > 1 || programIndex > 0 ? $"programs\t{programs}\nprogram_index\t{programIndex}\n" : "";
