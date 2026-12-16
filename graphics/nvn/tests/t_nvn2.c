@@ -351,6 +351,9 @@ int main(void) {
             "_ZN2nn2vi30InitializeCopyrightFramebufferEPvm", "_ZN2nn2vi27WriteToCopyrightFramebufferEPKvmiiiiNS0_10OriginModeE",
             "_ZN2nn2vi16SetLayerUserDataEPNS0_5LayerEm" };
         for (unsigned i = 0; i < sizeof ok0 / sizeof *ok0; i++) { void *f = nvn2_vi_entry(ok0[i]); CHECK(f && !nvn2_red_of(f) && ((uint32_t (*)(void *, uint64_t, uint64_t))f)(ly, 0, 0) == 0); }
+        // 显示层裁切：RDR 的 Switch 2 版调 SetLayerCrop；sdk 原实现把宿主静态图层当 vi2 图层跳空（单测不链 hle_nvn，弱符号缺省回 0）
+        uint32_t (*crop)(void *, int32_t, int32_t, int32_t, int32_t) = (uint32_t (*)(void *, int32_t, int32_t, int32_t, int32_t))nvn2_vi_entry("_ZN2nn2vi12SetLayerCropEPNS0_5LayerEiiii");
+        CHECK(crop && crop(ly, 0, 0, 1280, 720) == 0);
         // LayerCreationSettings 纯值对象、Set*LayerEnabled 转 am 服务：照原路径
         //   类成员 / detail：没有原路径必中止的实证，不做红桩，照原路径（打红行）
         CHECK(!nvn2_vi_entry("_ZN2nn2vi5Layer4OpenEPKNS0_21LayerCreationSettingsEPNS0_7DisplayEPKc") && !nvn2_vi_entry("_ZN2nn2vi6detail14DefaultDisplay3GetEv"));
