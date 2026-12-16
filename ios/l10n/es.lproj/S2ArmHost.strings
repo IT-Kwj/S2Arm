@@ -924,6 +924,8 @@
 "onphonePack.fail.detail" = "no se pudo leer ni escribir %s";
 "onphonePack.fail.python" = "las herramientas de empaquetado de esta app no pudieron iniciarse (los detalles están en el informe de diagnóstico)";
 "onphonePack.note.noCert" = "Aún no hay certificado de firma en este iPhone. Antes de empezar el juego, importa uno en Ajustes → Certificado de firma.";
+"onphonePack.note.noSeed" = "Sin conexión a internet: no se descargó la semilla de pipelines de la nube. El juego puede ir a tirones la primera vez; volver a empaquetar con conexión lo mejora.";
+"onphonePack.note.seedSlow" = "La red era demasiado lenta para descargar la semilla de pipelines de la nube. El juego puede ir a tirones la primera vez; volver a empaquetar con mejor conexión lo mejora.";
 "onphonePack.note.signFailed" = "Aún sin firmar: %s. S2Arm lo intentará de nuevo al empezar el juego.";
 "onphonePack.note.noPrecompile" = "Esta vez no se precompilaron los sombreadores; la primera partida irá a tirones. Motivo: %s";
 "onphonePack.bg.title" = "Empaquetando «%@»";

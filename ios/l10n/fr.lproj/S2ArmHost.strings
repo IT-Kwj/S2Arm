@@ -924,6 +924,8 @@
 "onphonePack.fail.detail" = "impossible de lire ou d’écrire %s";
 "onphonePack.fail.python" = "les outils d’empaquetage de cette app n’ont pas pu démarrer (détails dans le rapport de diagnostic)";
 "onphonePack.note.noCert" = "Aucun certificat de signature sur cet iPhone pour l’instant. Avant de lancer le jeu, importez-en un dans Réglages → Certificat de signature.";
+"onphonePack.note.noSeed" = "Pas de connexion internet : la graine de pipelines du cloud n’a pas été téléchargée. Le jeu peut saccader la première fois ; refaire le paquet en ligne améliore cela.";
+"onphonePack.note.seedSlow" = "Le réseau était trop lent pour télécharger la graine de pipelines du cloud. Le jeu peut saccader la première fois ; refaire le paquet avec une meilleure connexion améliore cela.";
 "onphonePack.note.signFailed" = "Pas encore signé : %s. S2Arm réessaiera au lancement du jeu.";
 "onphonePack.note.noPrecompile" = "Aucun shader précompilé cette fois : la première partie saccadera. Raison : %s";
 "onphonePack.bg.title" = "Empaquetage de « %@ »";

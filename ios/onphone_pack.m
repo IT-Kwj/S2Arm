@@ -87,6 +87,7 @@ static struct {
     char gid[20], name[256], version[64], src_name[256], why[1024], note[512];
     char more[2048];                // 附加提示（见 onphone_pack.h）；续跑标记里存着
     int no_shaders;
+    int noseed;                       // 段 7 前云端管线种子没取到：1 取失败（没联网等）/ 2 等 60 秒还没取完；续跑标记里存着，出好时并进完成页提示（没网时基础管线静默少出，玩家首局更卡却不知道原因）
     char degrade[512];                // 段 7 走空库的具名原因（phone_pack.py shaderbuild 交回的 degrade，取自报错原文首行）；续跑标记里存着
     char work[1024], job[1100], keys[1024];
     char run_id[40];                  // 本单号：开始出包时新给、续跑沿用（存进 job.json），写进终态文件 pack.state
@@ -178,7 +179,7 @@ static void save_job_locked(void) {
     double el = G.elapsed_acc + (G.run_t0 ? now_s() - G.run_t0 : 0);
     NSDictionary *d = @{@"v": @1, @"srcs": G.srcs ?: @[], @"status": st,
                         @"gid": @(G.gid), @"name": @(G.name), @"version": @(G.version), @"src_name": @(G.src_name), @"elapsed": @(el),
-                        @"failed": @(G.state == S2A_OPP_FAILED), @"why": @(G.why), @"note": @(G.note), @"more": @(G.more), @"no_shaders": @(G.no_shaders), @"degrade": @(G.degrade), @"stage": @(G.stage), @"run_id": @(G.run_id)};
+                        @"failed": @(G.state == S2A_OPP_FAILED), @"why": @(G.why), @"note": @(G.note), @"more": @(G.more), @"no_shaders": @(G.no_shaders), @"degrade": @(G.degrade), @"noseed": @(G.noseed), @"stage": @(G.stage), @"run_id": @(G.run_id)};
     NSData *j = [NSJSONSerialization dataWithJSONObject:d options:NSJSONWritingPrettyPrinted error:nil];
     if (![j writeToFile:job_path() atomically:YES]) plog("【黄】续跑标记写不进 %s（App 被杀后要从头来）", job_path().UTF8String);
 }
@@ -195,6 +196,7 @@ static void apply_job_locked(NSDictionary *d) {
     snprintf(G.why, sizeof G.why, "%s", str_of(d[@"why"]).UTF8String); snprintf(G.note, sizeof G.note, "%s", str_of(d[@"note"]).UTF8String);
     snprintf(G.degrade, sizeof G.degrade, "%s", str_of(d[@"degrade"]).UTF8String); snprintf(G.more, sizeof G.more, "%s", str_of(d[@"more"]).UTF8String); G.no_shaders = [d[@"no_shaders"] boolValue];
     snprintf(G.run_id, sizeof G.run_id, "%s", str_of(d[@"run_id"]).UTF8String);
+    G.noseed = [d[@"noseed"] isKindOfClass:NSNumber.class] ? [d[@"noseed"] intValue] : 0;
     NSArray *st = [d[@"status"] isKindOfClass:NSArray.class] ? d[@"status"] : @[];
     for (int i = 0; i < S2A_OPP_COUNT; i++) { int v = (int)st.count == S2A_OPP_COUNT ? [st[i] intValue] : 0; G.status[i] = v == S2A_OPP_ST_DONE || v == S2A_OPP_ST_SKIPPED ? v : S2A_OPP_ST_TODO; }   // 段数与存档不同（段表改过）：存的段号对不上，全部从头跑
     G.stage = [d[@"stage"] intValue]; G.elapsed_acc = [d[@"elapsed"] doubleValue];
@@ -634,9 +636,12 @@ static void cloud_seed_early(int s) {
     // 段 2：总是按 ETag 比对取一次（已有表且下载站没变 = 304）；段 7：表还没有才再取（续跑跳过了段 2，或段 2 那次没取到）
     if (s == S2A_OPP_SAVEID || ![NSFileManager.defaultManager fileExistsAtPath:t]) s2a_cloud_seed_fetch(docs, G.gid, 0);
     if (s != S2A_OPP_SHADER_BUILD) return;
-    double t0 = now_s(); int r = s2a_cloud_seed_wait(G.gid, 60);
+    double t0 = now_s(); int r = s2a_cloud_seed_wait(G.gid, 60), have = [NSFileManager.defaultManager fileExistsAtPath:t];
     plog("云端管线种子：段 7 前等了 %.1f 秒%s，%s", now_s() - t0, r ? "（到 60 秒还在取，不再等）" : "",
-         [NSFileManager.defaultManager fileExistsAtPath:t] ? "本机有 pso_cloud.tsv，进种子表" : "本机没有 pso_cloud.tsv（没取到），种子表只用本机记录");
+         have ? "本机有 pso_cloud.tsv，进种子表" : "本机没有 pso_cloud.tsv（没取到），种子表只用本机记录");
+    // 下载站没有这款时取件会记一张空表（文件在）；文件不在 = 真没取到（没联网 / 取失败 / 太慢）：不拦出包，完成页与日志说清后果
+    pthread_mutex_lock(&g_mu); G.noseed = have ? 0 : r ? 2 : 1; pthread_mutex_unlock(&g_mu);
+    if (!have) plog("【黄】%s没取到云端管线种子：这款的基础管线只按本机记录出，首次进游戏可能较卡；联网后重新出包可改善", r ? "网络太慢、60 秒内" : "没联网（或取件失败）、");
 }
 
 // ---- 预建开局管线（段 12，12-10） ----
@@ -758,6 +763,10 @@ static void *runner(void *a) {
             G.stage_frac = 1; save_job_locked(); notify_locked(1);
         }
         G.state = S2A_OPP_DONE; clock_run_locked(0);
+        if (G.noseed) {   // 签名段会改写 G.note，种子提示在出好时并进去（完成页读 note）
+            size_t n = strlen(G.note);
+            snprintf(G.note + n, sizeof G.note - n, "%s%s", n ? "\n" : "", (G.noseed == 2 ? S2AL(@"onphonePack.note.seedSlow") : S2AL(@"onphonePack.note.noSeed")).UTF8String);
+        }
         plog("🟢 出好了：%s（%s），用时 %.0f 秒，全单 phys_footprint 峰值 %.1f MB%s%s", G.name, G.gid, G.elapsed_acc, G.peak / 1048576.0, G.note[0] ? "；" : "", G.note);
         { NSString *j = @(G.job); pthread_mutex_unlock(&g_mu); keep_job_logs(j); [NSFileManager.defaultManager removeItemAtPath:j error:nil]; pthread_mutex_lock(&g_mu); }
         char done_gid[sizeof G.gid]; snprintf(done_gid, sizeof done_gid, "%s", G.gid);
@@ -822,7 +831,7 @@ int s2a_onphone_pack_start(NSArray<NSDictionary *> *srcs, const char *work, cons
         NSString *job = [@(work) stringByAppendingPathComponent:@"job"];
         if (G.active || load_job(job)) { pthread_mutex_unlock(&g_mu); return -1; }
         [NSFileManager.defaultManager removeItemAtPath:job error:nil];   // 没有续跑标记的残留（上一单写了一半）
-        memset(G.status, 0, sizeof G.status); G.stage = 0; G.elapsed_acc = 0; G.s7_keys = 0; G.total_shown = 0; G.gid[0] = G.name[0] = G.version[0] = G.note[0] = G.more[0] = G.degrade[0] = 0; G.no_shaders = 0;
+        memset(G.status, 0, sizeof G.status); G.stage = 0; G.elapsed_acc = 0; G.s7_keys = 0; G.total_shown = 0; G.gid[0] = G.name[0] = G.version[0] = G.note[0] = G.more[0] = G.degrade[0] = 0; G.no_shaders = 0; G.noseed = 0;
         snprintf(G.run_id, sizeof G.run_id, "%08x%08x", (unsigned)time(NULL), arc4random());   // 新单新号（续跑沿用 job.json 里的）
         G.srcs = srcs; NSString *first = str_of(srcs[0][@"src"]).lastPathComponent;   // 认出游戏名之前界面上先显示文件名
         snprintf(G.src_name, sizeof G.src_name, "%s", (srcs.count > 1 ? [NSString stringWithFormat:S2AL(@"onphonePack.src.many"), first, (int)srcs.count] : first).UTF8String);
