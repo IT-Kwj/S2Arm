@@ -715,7 +715,7 @@ void nvn_be_sub_begin(void) {
     rp_perf_refresh();
     struct rp_rec *const R = rp_rec_cur;
     g_sub_begin_ns = now_ns();
-    rp_res_tex_evict();    // 本段还没取用任何贴图：显存压力下先放闲置的贴图副本（rp_res.c；开窗之前调，放出的句柄不必进待放链）
+    rp_res_tex_evict();    // 本段还没取用任何贴图：内存余量低时先放闲置的贴图副本（rp_res.c；开窗之前调，放出的句柄不必进待放链）
     rp_tex_hold_begin();   // 同下一行：别的线程销毁贴图 / 池不当场放后端贴图（rp_res.c tex_handle_release）
     rp_buf_hold_begin();   // 回放窗口开：到 nvn_be_sub_commit 收尾之前，别的线程销毁池不当场放镜像缓冲（rp_buf.c）
     g_sub = calloc(1, sizeof *g_sub);

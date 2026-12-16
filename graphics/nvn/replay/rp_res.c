@@ -6,6 +6,7 @@
 // 弱链接[replay]：nvn_gpu_pool_texture_at
 #include <stddef.h>
 #include "rp_exec.h"
+#include "nvn_tex_reclaim.h"   // 贴图副本回收判据（与 iOS nvn_mtl.m tex_idle_reclaim 共用一份）
 #include "rp_state.h"
 #include "nvn_unimpl.h"
 #include "nvn_plat.h"
@@ -95,7 +96,7 @@ struct rp_tex {
     uint8_t *diag_prev; uint64_t diag_bytes, diag_version;   // 仅诊断开关开启时保存整份原始字节
     uint64_t *sers; uint32_t nsers, csers; uint8_t sers_lost;   // 指过这份存储的序号（序号表的反查，接管撤序号用；可能有过时项，用时按序号表核对）；sers_lost：记账分配失败过，接管退回整表扫
     alias_key alias;           // 进共用表时的键，独立于之后更新的 src
-    uint64_t use_seg;          // 最近一次被解析（取用）时的后端段号（rp_seg_serial）：主机副本回收（tex_evict）按它挑最久没用的
+    uint64_t used;             // 最近一次被解析（取用）时的提交号 + 1（rp_sub_serial；0 = 没记过）：主机副本回收（rp_res_tex_evict）按它挑最久没用的
     uint64_t evict_pass;       // 回收扫描去重：一份存储被多个序号指着，同一轮只收集一次
     struct rp_tex *alias_prev, *alias_next;
 };
@@ -245,7 +246,7 @@ static nvn_hmap g_live = {.klen = sizeof(live_key)};
 static nvn_hmap g_bc1_cold_defer = {.klen = 8};          // 尚未建图的序号：保留按需落回的推迟次数
 static nvn_hmap g_evicted = {.klen = 8};                    // 主机副本被回收过、还没重建的序号（tex_evict）：重建时照 CPU 内容建、记重建次数
 static uint64_t g_evict_rounds, g_evict_n, g_evict_bytes, g_evict_rebuilt;   // 主机副本回收的累计：回收轮数、张数、客体字节、之后被重建的张数（持 g_rmu）
-static uint64_t g_evict_last_ns;   // 上一轮回收的时刻（只回放线程读写）：两轮至少隔 250 ms
+static uint64_t g_evict_next;   // 下一次看余量的提交号（只回放线程读写）：每 NVN_RECLAIM_EVERY 次提交看一次
 static nvn_hmap g_cpu_ser = {.klen = 8};                    // 记成 CPU 写过的序号（可能早于首次使用）：值 1 = 推断（刷新范围 / 脏页），2 = 游戏显式 WriteTexels
 // 持 g_rmu。满表后新图直接用原有宽用途，避免环形淘汰导致同一批图重复搬运。
 enum { AFBC_RT_KEYS = 64 };
@@ -2738,7 +2739,7 @@ static struct rp_tex *tex_resolve_locked(const tex_t *t, nvn_gpu_cmd c, int plai
         if (track_linear) x->cpu = 1;
         nvn_hm_put(&g_by_serial, &t->serial, x); sers_add(x, t->serial); ser_gen_bump(); rev_ser(t->serial); x->src = *t; x->has_src = 1;
     }
-    x->use_seg = rp_seg_serial();
+    x->used = rp_sub_serial() + 1;
     if (!g_tp_active && x->pre == 1) tp_hit(t, x);
     if (plain && c && bc1_replay_format(t->d.format) && nvn_gpu_tex_bc1_unwrap) {
         x->prefer_plain = 1;
@@ -4256,7 +4257,6 @@ struct rp_pool_cache {
     uint32_t n;
     uint8_t dtt, dcls;
     uint64_t treg_gen, ser_gen, backing_gen;
-    uint64_t use_seg;   // 最近一次被取用（命中或新建）时的后端段号：表里的图像随时可能被 GPU 动态索引，这段时间内不回收它们的副本（tex_evict）
     int wake_pending;
     struct pool_watch *watch;
     uint64_t *wake;
@@ -4452,46 +4452,39 @@ static nvn_gpu_pool_table pool_update_delta(struct rp_pool_cache *p, uint64_t tg
 // 内容来自游戏内存的贴图（CPU 贴图），后端那份是游戏内存的副本：放掉了，下次用到按游戏内存重建、整张重传，内容一样。
 // 回放层原先让副本与游戏贴图对象同寿命，游戏不 Finalize 就一直占着。安卓真机长局（12-16，进程 smaps）：游戏内存 4.4 GB 固定，
 //   memacct tex 212 MiB / 14 张 → 2446 MiB / 124 张单调涨（在涨的是 upload 贴图，例如 1536² ASTC 留存 92 张），驱动显存 45 秒 0.54 → 3.25 GB，
-//   局到 225–310 秒被内核 OOM 杀。Switch 上这些贴图只在游戏内存里一份；手机上多出来的是我们的副本，该按内存压力回收（同 yuzu 贴图缓存按显存预算回收闲置项）。
-// 什么时候收：后端报显存压力（nvn_gpu_tex_budget：usage > budget）。每段开头问一次（nvn_be_sub_begin，这时本段还没取用任何贴图），
-//   两轮之间至少隔 250 ms（放掉的显存要等用过它的段在 GPU 上做完才还，账要过一会才降）。
-// 收哪些：CPU 贴图、已传过、没被 GPU 写过、闲置满 nvk_tex_evict_idle 段（缺省 32）、不在最近取用过的组表里（组表里的图像随时可能被 GPU 动态索引）；
-//   共用表的、按需落回的、跨局预上传待首用的、帧回放载回的、内部分辨率换过底的、虚拟池的、还没定初始内容的、能当存储图像的都不收
-//   （能当附件的格式建图时一律带 RENDER 用途，usage_of；真被画过就是 GPU 写过，不必按用途挡）。
-//   从最久没用的起，收到账面降到预算的 85% 为止（按客体字节估；后端存储可能更大，多收不少收）。
-// 怎么收：同游戏 Finalize（rp_res_tex_gone）撤掉每个指着它的序号，但序号的「CPU 写过」记录（g_cpu_ser）留着，另记进 g_evicted：重建时照 CPU 贴图建。
-// 日志：tex-evict 行，前 20 轮逐轮、之后到 2 的幂报：本轮张数 / 字节、累计、重建张数、预算读数、因组表在用跳过的张数。开关 nvk_tex_evict=0 关。
-// 弱链接[replay]：nvn_gpu_tex_budget
-int nvn_gpu_tex_budget(uint64_t *usage, uint64_t *budget) __attribute__((weak));
-struct evict_cand { struct rp_tex *x; uint64_t seg; };
-static int evict_cmp(const void *a, const void *b) {
-    const uint64_t x = ((const struct evict_cand *)a)->seg, y = ((const struct evict_cand *)b)->seg;
-    return x < y ? -1 : x > y;
-}
-// 持 g_rmu。组表在用：最近 idle 段内取用过的图像组表里挂着它的槽；挂不上反索引的表（非增量 / 反索引申请失败）认不出哪些图在里面，表在用时凡登记过视图的一律算在用
-static int evict_pool_busy(const struct rp_tex *x, uint64_t seg, uint64_t idle) {
+//   局到 225–310 秒被内核 OOM 杀。iOS 同一件事 11-18 起由 nvn_mtl.m tex_idle_reclaim 做（#1386）。
+// 判据（什么时候收、收谁、收多少）两端共用一份：nvn_tex_reclaim.h。这里只写回放层怎么认候选、怎么放：
+//   余量：后端 nvn_gpu_mem_avail（安卓 MemAvailable）；门槛开关 nvk_tex_reclaim_mb（缺省 NVN_RECLAIM_LOW_MB，0 = 不收）。每 NVN_RECLAIM_EVERY 次提交在段开头看一次
+//     （nvn_be_sub_begin，这时本段还没取用任何贴图）。
+//   候选：CPU 贴图、已传过、没被 GPU 写过、闲置满 rp_tex_reclaim_idle 次提交（缺省 NVN_RECLAIM_IDLE）、没被组表钉住（组表里的图像 GPU 随时可能动态索引；
+//     挂不上反索引的图像组表认不出里面有谁，有这种表时凡登记过视图的一律算钉住）；共用表的、按需落回的、跨局预上传待首用的、帧回放载回的、
+//     内部分辨率换过底的、虚拟池的、还没定初始内容的、能当存储图像的都不收（能当附件的格式建图时一律带 RENDER 用途，usage_of；真被画过就是 GPU 写过）。
+//   放：同游戏 Finalize（rp_res_tex_gone）撤掉每个指着它的序号、放存储；序号的「CPU 写过」记录（g_cpu_ser）留着，另记进 g_evicted：重建时照 CPU 贴图建。
+//   字节按客体大小累加（后端存储可能更大：多收不少收）。
+// 日志：memacct tex-evict 行，前 20 轮逐轮、之后到 2 的幂报。
+// 弱链接[replay]：nvn_gpu_mem_avail
+int nvn_gpu_mem_avail(uint64_t *avail) __attribute__((weak));
+uint64_t rp_tex_reclaim_idle = NVN_RECLAIM_IDLE, rp_tex_reclaim_every = NVN_RECLAIM_EVERY;   // 用例改小了测
+// 持 g_rmu。组表钉住：有图像组表的槽挂着它；挂不上反索引的图像组表认不出里面有谁，有这种表时凡登记过视图的一律算钉住
+static int evict_pinned(const struct rp_tex *x) {
     if (!x->g) return 0;
     const uint64_t key = (uintptr_t)x->g;
-    for (struct pool_watch *w = nvn_hm_get(&g_pool_watches, &key); w; w = w->next)
-        if (seg - w->cache->use_seg < idle) return 1;
+    if (nvn_hm_get(&g_pool_watches, &key)) return 1;
     if (x->nreg > 0)
-        for (int k = 0; k < POOL_CACHE_N; k++) {
-            const struct rp_pool_cache *p = &g_pcache[k];
-            if (p->used && !p->samp && !p->watch && seg - p->use_seg < idle) return 1;
-        }
+        for (int k = 0; k < POOL_CACHE_N; k++) if (g_pcache[k].used && !g_pcache[k].samp && !g_pcache[k].watch) return 1;
     return 0;
 }
-static int evict_ok(const struct rp_tex *x, uint64_t seg, uint64_t idle) {
+static int evict_ok(const struct rp_tex *x, uint64_t sub) {
     if (!x->g || !x->cpu || !x->uploaded || x->gpu_written || x->in_alias || x->gl || x->pre == 1 || x->frec || x->rs != RS_NONE ||
         x->sparse || x->need_init || x->zero_pending || x->sers_lost || x->has_storage || x->byte_upload_sub || !x->nsers ||
-        (x->afbc_usage & (NVN_GPU_TEX_STORAGE | NVN_GPU_TEX_ATOMIC)) || seg - x->use_seg < idle) return 0;
+        (x->afbc_usage & (NVN_GPU_TEX_STORAGE | NVN_GPU_TEX_ATOMIC)) || !nvn_reclaim_idle(sub, x->used, rp_tex_reclaim_idle)) return 0;
+    if ((x->src.d.flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE))) return 0;   // 同 iOS：显示 / 视频解码目标不收
     uint32_t live = 0;   // 反查表里真指着它的序号数要等于 users：对不上（记账漏过）就不动，免得留下指着已放存储的序号
     for (uint32_t i = 0; i < x->nsers; i++) if (nvn_hm_get(&g_by_serial, &x->sers[i]) == x) live++;
     return live == (uint32_t)x->users;
 }
-// 持 g_rmu：撤掉指着 x 的全部序号，放存储。返回客体字节
-static uint64_t evict_one_locked(struct rp_tex *x) {
-    const uint64_t bytes = x->size;
+// 持 g_rmu：撤掉指着 x 的全部序号，放存储
+static void evict_one_locked(struct rp_tex *x) {
     while (x->nsers) {
         const uint64_t s = x->sers[--x->nsers];
         if (nvn_hm_get(&g_by_serial, &s) != x) continue;
@@ -4503,59 +4496,58 @@ static uint64_t evict_one_locked(struct rp_tex *x) {
     }
     tex_free(x);   // 里面按图像唤醒组表槽、作废视图表 / 登记视图 / 取视图备忘，句柄有窗口开着就进待放链
     ser_gen_bump();
-    return bytes;
 }
 // 回放线程每段开头调（rp_exec.c nvn_be_sub_begin）
 void rp_res_tex_evict(void) {
     static uint64_t pass;
-    if (!nvn_gpu_tex_budget || !nvn_plat_flag("nvk_tex_evict", 1)) return;
-    const uint64_t now = res_now();
-    if (g_evict_last_ns && now - g_evict_last_ns < 250000000ull) return;
-    uint64_t use = 0, bud = 0;
-    if (!nvn_gpu_tex_budget(&use, &bud) || use <= bud) return;
-    g_evict_last_ns = now;
-    const uint64_t target = bud / 100 * 85, want = use - target;
-    const uint64_t seg = rp_seg_serial();
-    int idle_f = nvn_plat_flag("nvk_tex_evict_idle", 32);
-    const uint64_t idle = idle_f > 1 ? (uint64_t)idle_f : 2;   // 至少隔一段：本段与上一段刚取用过的不收
+    if (!nvn_gpu_mem_avail) return;
+    const uint64_t sub = rp_sub_serial();
+    if (sub < g_evict_next) return;
+    g_evict_next = sub + rp_tex_reclaim_every;
+    const int low_mb = nvn_plat_flag("nvk_tex_reclaim_mb", NVN_RECLAIM_LOW_MB);
+    const uint64_t low = low_mb > 0 ? (uint64_t)low_mb << 20 : 0;
+    uint64_t av = 0;
+    if (!low || !nvn_gpu_mem_avail(&av)) return;
+    const uint64_t want = nvn_reclaim_want(av, low);
+    if (!want) return;
     pthread_mutex_lock(&g_rmu);
-    if (PIN_DEPTH()) { pthread_mutex_unlock(&g_rmu); g_evict_last_ns = 0; return; }   // 有线程在无锁取视图窗口里：下一段再来
+    if (PIN_DEPTH()) { pthread_mutex_unlock(&g_rmu); g_evict_next = 0; return; }   // 有线程在无锁取视图窗口里：下一段再来
     pass++;
-    struct evict_cand *c = NULL; uint32_t n = 0, cap = 0, pool_busy = 0;
+    nvn_reclaim_cand *c = NULL; uint32_t n = 0, cap = 0, pinned = 0;
     for (uint32_t i = 0; i < g_by_serial.cap; i++) {
         struct rp_tex *x = nvn_hm_val_at(&g_by_serial, i);
         if (!x || x->evict_pass == pass) continue;
         x->evict_pass = pass;
-        if (!evict_ok(x, seg, idle)) continue;
-        if (evict_pool_busy(x, seg, idle)) { pool_busy++; continue; }
+        if (!evict_ok(x, sub)) continue;
+        if (evict_pinned(x)) { pinned++; continue; }
         if (n == cap) {
-            struct evict_cand *nc = realloc(c, (size_t)(cap = cap ? cap * 2 : 256) * sizeof *c);
+            nvn_reclaim_cand *nc = realloc(c, (size_t)(cap = cap ? cap * 2 : 256) * sizeof *c);
             if (!nc) break;
             c = nc;
         }
-        c[n++] = (struct evict_cand){x, x->use_seg};
+        c[n++] = (nvn_reclaim_cand){x->used, x->uid, x->size, x};
     }
-    if (n) qsort(c, n, sizeof *c, evict_cmp);
+    nvn_reclaim_sort(c, n);   // 最久没用的在前
     uint64_t freed = 0; uint32_t k = 0;
-    for (; k < n && freed < want; k++) freed += evict_one_locked(c[k].x);
+    for (; k < n && freed < want; k++) { freed += c[k].bytes; evict_one_locked(c[k].o); }
     free(c);
     if (k) { g_evict_rounds++; g_evict_n += k; g_evict_bytes += freed; }
     const uint64_t rounds = g_evict_rounds, tn = g_evict_n, tb = g_evict_bytes, rb = g_evict_rebuilt;
     pthread_mutex_unlock(&g_rmu);
     if (k && (rounds <= 20 || !(rounds & (rounds - 1)))) {
         char line[400];
-        snprintf(line, sizeof line, "memacct tex-evict: 贴图副本回收第 %llu 轮：本轮 %u 张 %.1f MiB（候选 %u 张，组表在用跳过 %u 张）；累计 %llu 张 %.1f MiB，回收后重建 %llu 张；"
-                 "预算读数 用量 %.1f MiB / 预算 %.1f MiB，收到 %.1f MiB 为止；闲置门槛 %llu 段",
-                 (unsigned long long)rounds, k, (double)freed / 1048576.0, n, pool_busy, (unsigned long long)tn, (double)tb / 1048576.0,
-                 (unsigned long long)rb, (double)use / 1048576.0, (double)bud / 1048576.0, (double)target / 1048576.0, (unsigned long long)idle);
+        snprintf(line, sizeof line, "memacct tex-evict: 贴图副本回收第 %llu 轮：本轮 %u 张 %.1f MiB（候选 %u 张，组表钉住跳过 %u 张）；累计 %llu 张 %.1f MiB，回收后重建 %llu 张；"
+                 "余量 %.1f MiB 低于门槛 %.1f MiB，收到回 2 倍门槛（要放 %.1f MiB）；闲置门槛 %llu 次提交",
+                 (unsigned long long)rounds, k, (double)freed / 1048576.0, n, pinned, (unsigned long long)tn, (double)tb / 1048576.0,
+                 (unsigned long long)rb, (double)av / 1048576.0, (double)low / 1048576.0, (double)want / 1048576.0, (unsigned long long)rp_tex_reclaim_idle);
         nvn_plat_log(NVN_PLAT_LOG_INFO, "tex", line);
-    } else if (!k) {   // 超预算却一张没收：首次和之后每到 2 的幂次报一行（看得出是没有候选还是组表占着）
+    } else if (!k) {   // 余量低却一张没收：首次和之后每到 2 的幂次报一行（看得出是没有候选还是组表钉着）
         static uint64_t dry;
         const uint64_t d = ++dry;
         if (!(d & (d - 1))) {
-            char line[240];
-            snprintf(line, sizeof line, "memacct tex-evict: 超预算但没有可回收的副本（第 %llu 次）：用量 %.1f MiB / 预算 %.1f MiB，候选 0 张，组表在用跳过 %u 张",
-                     (unsigned long long)d, (double)use / 1048576.0, (double)bud / 1048576.0, pool_busy);
+            char line[260];
+            snprintf(line, sizeof line, "memacct tex-evict: 余量 %.1f MiB 低于门槛 %.1f MiB 但没有可回收的副本（第 %llu 次）：候选 0 张，组表钉住跳过 %u 张",
+                     (double)av / 1048576.0, (double)low / 1048576.0, (unsigned long long)d, pinned);
             nvn_plat_log(NVN_PLAT_LOG_INFO, "tex", line);
         }
     }
@@ -4578,7 +4570,6 @@ nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c, int samp, int base, uint32_t n, 
         if (g_pcache[k].treg_gen == tg &&
             (incremental ? samp || (g_pcache[k].backing_gen == bg && !g_pcache[k].wake_pending)
                          : g_pcache[k].ser_gen == sg && (samp || g_pcache[k].backing_gen == bg))) {
-            g_pcache[k].use_seg = rp_seg_serial();
             pthread_mutex_unlock(&g_rmu);
             return g_pcache[k].t;
         }
@@ -4641,7 +4632,7 @@ nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c, int samp, int base, uint32_t n, 
     pool_watch_drop_locked(&g_pcache[slot]);
     g_pcache[slot].used = 1; g_pcache[slot].samp = samp; g_pcache[slot].base = base; g_pcache[slot].n = n;
     g_pcache[slot].dtt = dtt; g_pcache[slot].dcls = dcls; g_pcache[slot].treg_gen = tg; g_pcache[slot].ser_gen = sg; g_pcache[slot].t = t;
-    g_pcache[slot].backing_gen = bg; g_pcache[slot].use_seg = rp_seg_serial();
+    g_pcache[slot].backing_gen = bg;
     if (incremental) {
         pool_watch_init_locked(&g_pcache[slot]);
         // 建表期间的 CPU 写：挂好反索引后按唤醒日志补到对应槽；挂不上反索引才整表核对（原先一律整表核对，见 POOL_WAKE_LOG_N）
@@ -4745,7 +4736,7 @@ void rp_res_reset(void) {
     }
     g_texdiag_events = g_texdiag_first = g_texdiag_same = g_texdiag_changed = g_texdiag_initial = g_texdiag_unknown = 0;
     g_tex_auto = (struct rp_auto_window){0};
-    g_built = 0; g_evict_rounds = g_evict_n = g_evict_bytes = g_evict_rebuilt = g_evict_last_ns = 0; g_bc1_upload_sub = 0; g_tex_bytes_upload_sub = 0; g_tex_bytes_on = -1; __atomic_store_n(&g_zero_pend_n, 0, __ATOMIC_RELEASE); ser_gen_bump(); rev_all(); g_texdiag_on = -1;
+    g_built = 0; g_evict_rounds = g_evict_n = g_evict_bytes = g_evict_rebuilt = g_evict_next = 0; g_bc1_upload_sub = 0; g_tex_bytes_upload_sub = 0; g_tex_bytes_on = -1; __atomic_store_n(&g_zero_pend_n, 0, __ATOMIC_RELEASE); ser_gen_bump(); rev_all(); g_texdiag_on = -1;
     g_pool_delta_on = -1;
     atomic_store_explicit(&g_sample_pin_lf, -1, memory_order_relaxed);
     rs_reset_locked();

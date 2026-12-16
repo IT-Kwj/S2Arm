@@ -1,5 +1,6 @@
 // 回放核心（graphics/nvn/replay）的宿主单测：纯 C，后端与平台件都是本文件里的替身，不需要 GPU。
 // 期望值都由用例自己写下的输入直接得出，不经被测实现计算。
+#include "nvn_tex_reclaim.h"
 #include "nvn_obj.h"
 #include "nvn2_cmd.h"
 #include "nvn_backend.h"
@@ -50,7 +51,7 @@ static int g_mm_lines; static char g_mm_last[200];   // #1810：「贴图类型�
 static char g_spill_line[300]; static const char *g_cs_note_stub;   // spill 派发日志行（回放层，cls "replay"）/ 后端给的「没走出库」原因替身
 const char *nvk_shader_cs_lib_note(const uint8_t key[8]) { (void)key; return g_cs_note_stub; }   // 弱符号的真实现在 nvk_shader.c；这里给回放核心用例一个可控替身
 void nvn_plat_log(int level, const char *cls, const char *text) { if (cls && text && !strcmp(cls, "replay") && strstr(text, "spill 派发")) snprintf(g_spill_line, sizeof g_spill_line, "%s", text); if (cls && text && !strcmp(cls, "tex") && strstr(text, "贴图类型不符")) { g_mm_lines++; snprintf(g_mm_last, sizeof g_mm_last, "%s", text); } if (cls && text && !strcmp(cls, "draw")) { if (strstr(text, "读不到")) g_dl_unread++; if (strstr(text, " 存")) g_dl_lines++; } if (cls && !strcmp(cls, "tex-reupload-summary")) { snprintf(g_tdiag_summary, sizeof g_tdiag_summary, "%s", text); g_tdiag_summaries++; return; } if (cls && !strcmp(cls, "tex-reupload")) { if (g_tdiag_n < 32) snprintf(g_tdiag_lines[g_tdiag_n], 320, "%s", text); g_tdiag_n++; return; } if (level == NVN_PLAT_LOG_INFO && text && strstr(text, "类型 3 句柄的采样器号")) { g_csd_lines++; snprintf(g_csd_line, sizeof g_csd_line, "%s", text); } if (level == NVN_PLAT_LOG_INFO && text && strstr(text, "常量缓冲句柄指向没登记的贴图号")) { g_ubo_zero_lines++; snprintf(g_ubo_zero_line, sizeof g_ubo_zero_line, "%s", text); } if (cls && !strcmp(cls, "poolstats")) { if (g_ps_n < 8) snprintf(g_ps_lines[g_ps_n], 320, "%s", text); g_ps_n++; return; } if(level == NVN_PLAT_LOG_RED && strstr(text,"后续不同原因详情省略（最多8）"))g_arena_truncated_lines++; if (level == NVN_PLAT_LOG_RED && strstr(text,"arena_alloc_failed rc=")) { if(g_arena_detail_lines<32)snprintf(g_arena697_lines[g_arena_detail_lines],256,"%s",text); g_arena_detail_lines++; snprintf(g_arena_detail,sizeof g_arena_detail,"%s",text); } if (level == NVN_PLAT_LOG_RED && text && strstr(text, "图形管线建失败")) { g_pf_red++; snprintf(g_pf_last, sizeof g_pf_last, "%s", text); } if (level == NVN_PLAT_LOG_RED) { g_red_lines++; snprintf(g_last_red, sizeof g_last_red, "%s", text); } }
-static int g_flag_tex_evict = 1;   // 用例设：开关 nvk_tex_evict（主机贴图副本回收，缺省同产品：开）
+static int g_flag_reclaim_mb = -1;   // 用例设：开关 nvk_tex_reclaim_mb（主机贴图副本回收的余量门槛，-1 = 产品缺省）
 static int g_flag_finish_lag;   // 用例设：开关 nvk_finish_lag 的值
 static int g_flag_spill = 1;    // 用例设：开关 nvk_spill（缺省同产品：开）
 static int g_flag_sync_lag;     // 用例设：开关 nvk_sync_lag 的值（产品缺省：鸿蒙 6、其他平台 1；用例固定 0，测的是「真等」这条契约）
@@ -134,7 +135,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     // A stale developer property must leave generation-checked pool lookups active.
     if (!strcmp(name, "nvk_pool_nofast")) return 1;
     if (!strcmp(name, "nvk_tex_reupload_diag")) return g_flag_tdiag;
-    if (!strcmp(name, "nvk_tex_evict")) return g_flag_tex_evict;
+    if (!strcmp(name, "nvk_tex_reclaim_mb")) return g_flag_reclaim_mb < 0 ? dflt : g_flag_reclaim_mb;
     if (!strcmp(name, "nvk_tex_gpu_land")) { g_gland_dflt = dflt; return g_flag_gland; }
     if (!strcmp(name, "nvk_gland_eager")) { g_gland_eager_dflt = dflt; return g_flag_gland_eager; }
     if (!strcmp(name, "nvk_gland_skip_same")) return g_flag_gland_skip_same < 0 ? dflt : g_flag_gland_skip_same;
@@ -1839,17 +1840,19 @@ static void t_tex_linear_dirty_rows(void) {
     nvn_be_sub_commit();
 }
 
-// 主机贴图副本回收（rp_res.c rp_res_tex_evict）的显存压力读数替身：预算 0 = 读不到（其余用例都在这档，不回收）
-static uint64_t g_tb_use, g_tb_bud;
-int nvn_gpu_tex_budget(uint64_t *usage, uint64_t *budget) { *usage = g_tb_use; *budget = g_tb_bud; return g_tb_bud != 0; }
-// 主机贴图副本回收：四张 4096 字节的线性 R8 CPU 贴图。A、C 在第 1 段取用（C 随即标成 GPU 写过）、D 在第 2 段、B 在之后 40 段每段都取用。
-//   然后报超预算：用量 10001 / 预算 10000 → 收到 8500 为止，要放 1501 字节，一张（4096）就够。期望（按规则手算，不看实现）：
-//   ① 只放 A 一张：最久没用的 CPU 贴图；D 比 A 晚用、一张已够不再放；B 闲置 < 32 段；C GPU 写过，内容不在游戏内存里。
-//   ② 再取 B、C、D：不新建存储；再取 A：新建一张、整张上传，内容是游戏内存此刻的字节（回收后改过的 0x5A）。
-//   ③ 负对照：开关 nvk_tex_evict=0 同样步骤，一张不放。
-static int tex_evict_run(int on) {
+// 主机贴图副本回收（rp_res.c rp_res_tex_evict）的内存余量替身：g_ma_ok 0 = 读不到（其余用例都在这档，不回收）
+static uint64_t g_ma_avail; static int g_ma_ok;
+int nvn_gpu_mem_avail(uint64_t *avail) { *avail = g_ma_avail; return g_ma_ok; }
+extern uint64_t rp_tex_reclaim_idle, rp_tex_reclaim_every;
+// 主机贴图副本回收：四张 4096 字节的线性 R8 CPU 贴图。A、C 在第 1 次提交取用（C 随即标成 GPU 写过）、D 在第 2 次、B 在之后 40 次每次都取用。
+//   闲置门槛改 32 次提交、每次提交都看余量。然后报余量：门槛 1 MiB、余量 1 MiB − 1 字节 → 要放回 2 倍门槛 = 1 MiB + 1 字节，比四张合计还多。
+//   期望（按 nvn_tex_reclaim.h 的判据手算，不看实现）：
+//   ① 放 A、D 两张：闲置 ≥ 32 次提交的 CPU 贴图全收；B 闲置 < 32；C GPU 写过，内容不在游戏内存里。
+//   ② 再取 B、C：不新建；再取 D、A：各新建一张、整张上传，A 的内容是游戏内存此刻的字节（回收后改过的 0x5A）。
+//   ③ 负对照：门槛开关 nvk_tex_reclaim_mb=0 同样步骤，一张不放。
+static int tex_evict_run(int low_mb) {
     res_fresh();
-    g_flag_tex_evict = on; g_tb_use = g_tb_bud = 0;
+    g_flag_reclaim_mb = low_mb; g_ma_ok = 0; rp_tex_reclaim_idle = 32; rp_tex_reclaim_every = 1;
     tex_t A = mk_tex(7301, 0, NVN_FORMAT_R8, 4096, 1, 1, NVN_TEXTURE_FLAGS_LINEAR), B = mk_tex(7302, 8192, NVN_FORMAT_R8, 4096, 1, 1, NVN_TEXTURE_FLAGS_LINEAR),
           C = mk_tex(7303, 16384, NVN_FORMAT_R8, 4096, 1, 1, NVN_TEXTURE_FLAGS_LINEAR), D = mk_tex(7304, 24576, NVN_FORMAT_R8, 4096, 1, 1, NVN_TEXTURE_FLAGS_LINEAR);
     memset(g_tmem, 0x11, 32768);
@@ -1857,21 +1860,22 @@ static int tex_evict_run(int on) {
     nvn_be_sub_begin();
     CHECK(rp_tex_resolve(&A, &g_fake_cmd) != NULL && rp_tex_resolve(&C, &g_fake_cmd) != NULL);
     rp_tex_mark_gpu_written(&C);
-    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);   // 每段交完让替身 GPU 做完：待完成表只有 72 格，替身上传记录只有 16 格（g_nup 每段归零）
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);   // 每次提交完让替身 GPU 做完：待完成表只有 72 格，替身上传记录只有 16 格（g_nup 每次归零）
     nvn_be_sub_begin(); CHECK(rp_tex_resolve(&D, &g_fake_cmd) != NULL); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
     for (int i = 0; i < 40; i++) { g_nup = 0; nvn_be_sub_begin(); CHECK(rp_tex_resolve(&B, &g_fake_cmd) != NULL); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK); }
-    g_tb_use = 10001; g_tb_bud = 10000;
+    g_ma_avail = (1u << 20) - 1; g_ma_ok = 1;
     const int r0 = g_tex_releases;
     nvn_be_sub_begin();
     const int freed = g_tex_releases - r0;
-    g_tb_use = g_tb_bud = 0;
+    g_ma_ok = 0;
     memset(g_tmem, 0x5A, 4096);   // 回收之后游戏改了 A 的内容：重建要传新字节
-    const int c0 = g_tex_creates;
+    int c0 = g_tex_creates;
     g_nup = 0;
-    CHECK(rp_tex_resolve(&B, &g_fake_cmd) != NULL && rp_tex_resolve(&C, &g_fake_cmd) != NULL && rp_tex_resolve(&D, &g_fake_cmd) != NULL);
+    CHECK(rp_tex_resolve(&B, &g_fake_cmd) != NULL && rp_tex_resolve(&C, &g_fake_cmd) != NULL);
     CHECK(g_tex_creates == c0);
-    if (on) {
-        g_nup = 0;
+    if (low_mb) {
+        CHECK(rp_tex_resolve(&D, &g_fake_cmd) != NULL && g_tex_creates == c0 + 1);
+        g_nup = 0; c0 = g_tex_creates;
         CHECK(rp_tex_resolve(&A, &g_fake_cmd) != NULL);
         CHECK(g_tex_creates == c0 + 1);
         int same = g_nup == 1 && g_up[0].first[0] == 0x5A; for (int i = 0; same && i < 4096; i++) same = g_up_all[0][i] == 0x5A;
@@ -1879,17 +1883,23 @@ static int tex_evict_run(int on) {
     }
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
     nvn_be_tex_release(&A); nvn_be_tex_release(&B); nvn_be_tex_release(&C); nvn_be_tex_release(&D);
-    g_flag_tex_evict = 1;
+    g_flag_reclaim_mb = -1; rp_tex_reclaim_idle = NVN_RECLAIM_IDLE; rp_tex_reclaim_every = NVN_RECLAIM_EVERY;
     return freed;
 }
 static void t_tex_evict(void) {
+    // 共用判据（nvn_tex_reclaim.h）手算：余量够 / 门槛 0 → 不放；余量 600 门槛 1000 → 放 1400；闲置按「提交号 + 1」记；排序按最久没用、同提交按号
+    CHECK(nvn_reclaim_want(2000, 1000) == 0 && nvn_reclaim_want(1000, 1000) == 0 && nvn_reclaim_want(10, 0) == 0 && nvn_reclaim_want(600, 1000) == 1400);
+    CHECK(nvn_reclaim_idle(331, 32, 300) && !nvn_reclaim_idle(330, 32, 300) && nvn_reclaim_idle(5, 0, 6) && !nvn_reclaim_idle(4, 0, 6));
+    nvn_reclaim_cand c[4] = {{9, 2, 0, NULL}, {3, 7, 0, NULL}, {9, 1, 0, NULL}, {5, 4, 0, NULL}};
+    nvn_reclaim_sort(c, 4);
+    CHECK(c[0].key == 7 && c[1].key == 4 && c[2].key == 1 && c[3].key == 2);
     const int f_on = tex_evict_run(1);
-    CHECK(f_on == 1);
-    printf("【负对照开始】主机贴图副本回收关（nvk_tex_evict=0）：期望一张不放\n");
+    CHECK(f_on == 2);
+    printf("【负对照开始】主机贴图副本回收门槛 0（nvk_tex_reclaim_mb=0）：期望一张不放\n");
     const int f_off = tex_evict_run(0);
     printf("【负对照结束】放了 %d 张\n", f_off);
     CHECK(f_off == 0);
-    printf("主机贴图副本回收：超预算放最久没用的 CPU 贴图 %d 张（期望 1），重建传游戏内存新字节；开关关 %d 张（期望 0）\n", f_on, f_off);
+    printf("主机贴图副本回收：余量低于门槛时放闲置的 CPU 贴图 %d 张（期望 2：A、D），重建传游戏内存新字节；门槛 0 放 %d 张（期望 0）\n", f_on, f_off);
 }
 
 // 块线性 CPU 贴图只重传被写过的页装的纹素矩形（upload_bl_dirty）：RGBA8 256x256 两级。第一次整张（两级各一次）；

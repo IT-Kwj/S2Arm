@@ -17143,40 +17143,27 @@ int nvn_gpu_memory_budget(uint64_t *usage, uint64_t *budget) {
     return 1;
 }
 
-// 显存压力（nvn_backend.h nvn_gpu_tex_budget）：usage = 本后端在账的显存（memacct 合计，含贴图 / 暂存 / 缓冲）；
-//   budget = usage + 宿主 MemAvailable − 保底。手机上显存就是系统内存，内核按系统可用内存杀进程（安卓真机长局 12-16：游戏内存 4.4 GB 固定，
-//   贴图显存 45 秒 0.5 → 3.3 GB 后被 OOM 杀），所以预算按 MemAvailable 算，不按 VK_EXT_memory_budget（统一内存上它报的是整机量）。
-//   保底同跨局预建（backend_vulkan_pre.inc pre_budget_take）：clamp(MemTotal / 12, 512 MiB, 1 GiB)；nvk_tex_evict_reserve_mb > 0 时用它。
-//   读数缓存 250 ms：每段开头都问，读 /proc/meminfo 不能每段一次。
-int nvn_gpu_tex_budget(uint64_t *usage, uint64_t *budget) {
+// 内存余量（nvn_backend.h nvn_gpu_mem_avail）：宿主 MemAvailable。手机上显存就是系统内存，内核按系统可用内存杀进程（安卓真机长局 12-16：游戏内存 4.4 GB 固定，
+//   贴图显存 45 秒 0.5 → 3.3 GB 后被 OOM 杀），所以按 MemAvailable 判，不按 VK_EXT_memory_budget（统一内存上它报的是整机量）。读法同跨局预建（pre_budget_take）。
+//   读数缓存 250 ms：回放层每 NVN_RECLAIM_EVERY 次提交问一次，提交密的时候不必每次读 /proc/meminfo。
+int nvn_gpu_mem_avail(uint64_t *avail) {
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    static uint64_t at_ns, avail, total; static int ok;
-    if (!usage || !budget) return 0;
-    *usage = *budget = 0;
+    static uint64_t at_ns, av; static int ok;
+    if (!avail) return 0;
     const uint64_t now = now_ns();
     pthread_mutex_lock(&mu);
     if (!at_ns || now - at_ns >= 250000000ull) {
+        uint64_t total = 0;
         at_ns = now; ok = 0;
         const s2a_host_api_v1 *host = s2a_host_get ? s2a_host_get() : NULL;
         s2a_host_meminfo m = {.size = sizeof m};
-        if (host && host->meminfo && host->meminfo->query && host->meminfo->query(host->host, &m) == 0 && m.total_bytes) {
-            avail = m.available_bytes; total = m.total_bytes; ok = 1;
-        } else ok = pre_proc_meminfo(&avail, &total);
+        if (host && host->meminfo && host->meminfo->query && host->meminfo->query(host->host, &m) == 0 && m.total_bytes) { av = m.available_bytes; ok = 1; }
+        else ok = pre_proc_meminfo(&av, &total);
     }
-    const int have = ok; const uint64_t a = avail, t = total;
+    *avail = av;
+    const int r = ok;
     pthread_mutex_unlock(&mu);
-    if (!have) return 0;
-    uint64_t reserve = t / 12;
-    if (reserve < 512 * PRE_MIB) reserve = 512 * PRE_MIB;
-    if (reserve > 1024 * PRE_MIB) reserve = 1024 * PRE_MIB;
-    const int rmb = nvn_plat_flag("nvk_tex_evict_reserve_mb", 0);
-    if (rmb > 0) reserve = (uint64_t)rmb * PRE_MIB;
-    pthread_mutex_lock(&g_ma_mu);
-    const uint64_t u = g_ma_total;
-    pthread_mutex_unlock(&g_ma_mu);
-    *usage = u;
-    *budget = a >= reserve ? u + (a - reserve) : (u > reserve - a ? u - (reserve - a) : 0);
-    return 1;
+    return r;
 }
 
 void nvn_gpu_stats(nvn_gpu_stat_fn fn, void *user, int take) {
