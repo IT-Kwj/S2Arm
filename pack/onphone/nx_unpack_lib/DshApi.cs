@@ -82,6 +82,7 @@ static unsafe class NxDshApi
             Metal.SrcDir = SrcDir();   // 管线段的源码存件（Metal.KeepSrc）：宿主设了目录才存
             // 编译路数控制器的宿主探针（ios/onphone_pack_shader.m）：余量（App / 整机，MB）与本机核数；取不到按 2 路、核数取 .NET 的
             Metal.PhoneLanes.Wire(dlsym(RTLD_DEFAULT, "s2a_onphone_mem_probe"), dlsym(RTLD_DEFAULT, "s2a_onphone_cpu_cores"));
+            { IntPtr busy = dlsym(RTLD_DEFAULT, "s2a_onphone_cpu_busy_s"); Build.SysBusy = busy == IntPtr.Zero ? null : () => ((delegate* unmanaged<double>)busy)(); }   // 整机 CPU 忙累计秒（「[分段]」行报段内忙几核）
             Build.Phone = true;
             if (a.Length >= 1 && a[0] == "--metal-probe")   // 抽取前先试编（direct_lib.py，同命令行 Program.cs --metal-probe）：编译走宿主回调（Metal.PhoneProbeOnly）
             {
@@ -101,7 +102,7 @@ static unsafe class NxDshApi
             Console.SetOut(so); Console.SetError(se);
             if (e != null && e != o) e.Dispose();
             o?.Dispose();
-            Metal.SetPhoneCb(IntPtr.Zero); Metal.SrcDir = null; Build.Phone = false; Metal.PhoneLanes.Wire(IntPtr.Zero, IntPtr.Zero);
+            Metal.SetPhoneCb(IntPtr.Zero); Metal.SrcDir = null; Build.Phone = false; Metal.PhoneLanes.Wire(IntPtr.Zero, IntPtr.Zero); Build.SysBusy = null;
         }
     }
 }

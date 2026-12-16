@@ -698,6 +698,18 @@ int s2a_onphone_mem_probe(long long out[2]) {
     return 0;
 }
 // 本机核数（路数上限）：activeProcessorCount（A19 Pro = 2 性能 + 4 能效 = 6；编译在服务进程里，能效核也分担）。Mac 替身认 S2A_E2E_CORES 模拟手机
+// 整机 CPU 忙的累计秒（12-16 段 7 拆账）：所有核 user + system + nice 时钟滴答相加 ÷ 每秒滴答数，读不到回 -1。
+//   段 7 的 Metal 编译跑在系统编译服务进程里，本进程 CPU 不计它；出库「[分段]」行按两次读数之差 ÷ 墙钟报「整机 CPU 忙几核」，看核有没有吃满
+double s2a_onphone_cpu_busy_s(void) {
+    static mach_port_t host; if (!host) host = mach_host_self();
+    natural_t n = 0; processor_info_array_t a = NULL; mach_msg_type_number_t c = 0;
+    if (host_processor_info(host, PROCESSOR_CPU_LOAD_INFO, &n, &a, &c) != KERN_SUCCESS || !a) return -1;
+    processor_cpu_load_info_t l = (processor_cpu_load_info_t)a; unsigned long long t = 0;
+    for (natural_t i = 0; i < n; i++) t += (unsigned long long)l[i].cpu_ticks[CPU_STATE_USER] + l[i].cpu_ticks[CPU_STATE_SYSTEM] + l[i].cpu_ticks[CPU_STATE_NICE];
+    vm_deallocate(mach_task_self(), (vm_address_t)a, (vm_size_t)c * sizeof *a);
+    long hz = sysconf(_SC_CLK_TCK); return (double)t / (double)(hz > 0 ? hz : 100);
+}
+
 int s2a_onphone_cpu_cores(void) {
 #if !TARGET_OS_IPHONE
     const char *c = getenv("S2A_E2E_CORES"); if (c && atoi(c) > 0) return atoi(c);
