@@ -133,6 +133,12 @@ static partial class P {
     static bool SharingDenied(IOException e) => OperatingSystem.IsWindows()
         ? e.HResult is unchecked((int)0x80070020) or unchecked((int)0x80070021) : e.HResult == (OperatingSystem.IsMacOS() ? 35 : 11);
     internal static string OutDir;   // 本次输出目录（Run 里赋值）：被拒路径在它下面 = 我们自己的工作目录
+    internal static string KeysPath;   // 本次的 prod.keys 路径（读钥匙前赋值）：「路径不在」点名的是它 = 缺钥匙，不是原件丢了
+    static bool IsKeysPath(Exception x) {   // 异常原文点名的路径就是本次的 prod.keys
+        var m = System.Text.RegularExpressions.Regex.Match(x.Message ?? "", "'([^']+)'");
+        string p = x is FileNotFoundException f && f.FileName != null ? f.FileName : m.Success ? m.Groups[1].Value : null;
+        return p != null && KeysPath != null && string.Equals(Path.GetFullPath(p), Path.GetFullPath(KeysPath), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+    }
     static bool InOutDir(Exception x) {   // 异常原文点名的路径在本次输出目录下
         var m = System.Text.RegularExpressions.Regex.Match(x.Message ?? "", "'([^']+)'");
         return m.Success && OutDir != null && Path.GetFullPath(m.Groups[1].Value).StartsWith(Path.GetFullPath(OutDir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
@@ -187,6 +193,9 @@ static partial class P {
                 return ("access_denied", DeniedMessage(x, first));
             // 打开时路径不在（原件挪走 / 删掉、外置盘没连上；诊断#24fb13：原先落进 io「文件被截断、换一份完整的」，玩家去重下文件）。
             //   不在的是我们自己的解包工作目录时不算原件的事，照 io 报
+            // 缺的是 prod.keys 本身（12-16 手机出包：换机 / 清过数据后容器里没有钥匙，原先落进下面 source_missing，叫玩家去查外置盘）
+            case FileNotFoundException or DirectoryNotFoundException when IsKeysPath(x):
+                return ("keys_missing", $"缺密钥文件 prod.keys（{first}）：请重新导入 prod.keys 再试（换了设备或清过数据后要重新导入）。游戏原件没有问题，不用动外置盘");
             case FileNotFoundException or DirectoryNotFoundException when !InOutDir(x):
                 return ("source_missing", $"找不到源文件（{first}）：原件被挪走或删掉了，或它所在的磁盘没连上（外置盘掉线？）。接上那块盘、确认文件还在原位置，或把原件重新放进来再试");
             // 别的程序独占着原件（诊断#f5eae9：原先落进 io「文件被截断、换一份完整的」，玩家去重下文件）
@@ -396,7 +405,7 @@ static partial class P {
             return 2;
         }
         var t0 = DateTime.UtcNow;
-        Ks = ExternalKeyReader.ReadKeyFile(a[0]); string D = a[1]; OutDir = D; bool nacpOnly = false, aocOnly = false, aocIndex = false, exefsOnly = false, htmlOnly = false;
+        KeysPath = a[0]; Ks = ExternalKeyReader.ReadKeyFile(a[0]); string D = a[1]; OutDir = D; bool nacpOnly = false, aocOnly = false, aocIndex = false, exefsOnly = false, htmlOnly = false;
         // 单测注入（tests/nx_unpack_fail_test.sh，#792）：Windows 目录改名被拦的原样异常（IOException + E_ACCESSDENIED），被拒路径在输出目录里 / 外
         if (Environment.GetEnvironmentVariable("S2A_NXUNPACK_TEST_THROW") is "denied-out" or "denied-src")
             throw new IOException($"Access to the path '{(Environment.GetEnvironmentVariable("S2A_NXUNPACK_TEST_THROW") == "denied-out" ? Path.Combine(D, "build", "extract", ".romfs-extract-40b3") : Path.Combine(Path.GetTempPath(), "src.xci"))}' is denied.", unchecked((int)0x80070005));
