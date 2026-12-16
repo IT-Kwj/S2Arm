@@ -73,6 +73,19 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
     internal static Func<double> SysBusy; static double LastBusy = double.NaN;
     // 各段 GC 次数（0 / 1 / 2 代）与暂停秒：翻译段 GC 暂停占墙钟一半（12-16 手机冷跑 51.5%），先看是哪代、多少次再定怎么压
     static int LastG0, LastG1, LastG2; static double LastPause;
+    // 最近一次 0 代回收前 0 代多大（≈ 0 代预算）：翻译段 0 代回收 66 次/秒（12-16 实机），要看预算是不是被压到几 MB；只读 GC 统计，不触发回收
+    static string Gen0Budget()
+    {
+        var gi = GC.GetGCMemoryInfo(GCKind.Ephemeral);
+        return gi.Index == 0 || gi.GenerationInfo.Length == 0 ? "" : $"、最近一次 0 代回收前 0 代 {gi.GenerationInfo[0].SizeBeforeBytes >> 20} MB";
+    }
+    // 出库开头一行 GC 生效配置（GC.GetConfigurationVariables：运行时初始化时读到的值，含是否分区 / 段与区大小 / 各堆上限 / 并发）：
+    //   手机上两份 .NET 运行时读同一组 DOTNET_GC* 环境，Mac 上的 CoreCLR 与手机 NativeAOT 是否同为分区模式没法在 Mac 上推，直接打出来定 GC 怎么调
+    static string GcConfigLine()
+    {
+        try { return "[GC 配置] " + string.Join("；", GC.GetConfigurationVariables().OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key}={kv.Value}")); }
+        catch (Exception e) { return $"[GC 配置] 读不到（{e.GetType().Name}）"; }
+    }
     static void Phase(string name)
     {
         var t = Clock.Elapsed.TotalSeconds; double cpu = CpuS();
@@ -81,14 +94,14 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         long cc = Interlocked.Read(ref Metal.CcTicks), st = Interlocked.Read(ref Metal.StTicks), vb = Interlocked.Read(ref VbTicks);
         static double S(long d) => (double)d / Stopwatch.Frequency;
         string sys = double.IsNaN(busy) || double.IsNaN(LastBusy) || t - LastPhase <= 0 ? "" : $"、整机 CPU 忙 {(busy - LastBusy) / (t - LastPhase):F1} 核（共 {Metal.PhoneLanes.Cores} 核）";
-        Say($"[分段] {name} {t - LastPhase:F1} 秒（累计 {t:F1}）；本进程 CPU {(double.IsNaN(cpu) ? "不可得" : $"{cpu - LastCpu:F1} 秒")}、编译器调用 {S(cc - LastCc):F1} 秒、入仓存源码 {S(st - LastSt):F1} 秒、变体拼批 {S(vb - LastVb):F1} 秒{sys}；GC 0/1/2 代 {g0 - LastG0}/{g1 - LastG1}/{g2 - LastG2} 次、暂停 {pause - LastPause:F1} 秒");
+        Say($"[分段] {name} {t - LastPhase:F1} 秒（累计 {t:F1}）；本进程 CPU {(double.IsNaN(cpu) ? "不可得" : $"{cpu - LastCpu:F1} 秒")}、编译器调用 {S(cc - LastCc):F1} 秒、入仓存源码 {S(st - LastSt):F1} 秒、变体拼批 {S(vb - LastVb):F1} 秒{sys}；GC 0/1/2 代 {g0 - LastG0}/{g1 - LastG1}/{g2 - LastG2} 次、暂停 {pause - LastPause:F1} 秒{Gen0Budget()}");
         LastPhase = t; LastCpu = cpu; LastCc = cc; LastSt = st; LastVb = vb; LastBusy = busy; LastG0 = g0; LastG1 = g1; LastG2 = g2; LastPause = pause;
     }
     internal static long VbTicks;
 
     public static int Entry(string[] argv)
     {
-        A = new Dictionary<string, string>(); LastBusy = double.NaN;
+        A = new Dictionary<string, string>(); LastBusy = double.NaN; Say(GcConfigLine());
         LastG0 = GC.CollectionCount(0); LastG1 = GC.CollectionCount(1); LastG2 = GC.CollectionCount(2); LastPause = GC.GetTotalPauseDuration().TotalSeconds;   // 手机上同一进程会出多单：整机忙读数从本单第一段起算
         var flags = new HashSet<string>();
         for (int i = 0; i < argv.Length; i++)
