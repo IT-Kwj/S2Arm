@@ -20,9 +20,16 @@ T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/run"
 need_verdict '^PASS progress append: 60000 lines' env MSBUILDDISABLENODEREUSE=1 S2A_DOTNET_TIMEOUT_S=600 \
   "$DN" run -c Release --project "$H/tests/progress_append/Probe.csproj" --artifacts-path "$T/art" -p:UseSharedCompilation=false -- "$T/run" "$(umask)" || fail=1
+# ④ O_APPEND 按内核家族取（12-16：iPhone 上 IsMacOS() 为假落到 Linux 的 0x400 = Darwin 的 O_TRUNC，每写一行先清空文件）：
+#   标志表按 <fcntl.h> 手写期望；调用处只以「是不是 Linux / Android」选，不再用 IsMacOS
+need_verdict '^PASS append flags' env MSBUILDDISABLENODEREUSE=1 S2A_DOTNET_TIMEOUT_S=600 \
+  "$DN" run -c Release --project "$H/tests/progress_append/Probe.csproj" --artifacts-path "$T/art" -p:UseSharedCompilation=false -- flags || fail=1
+if grep -q 'AppendFlags(OperatingSystem.IsLinux() || OperatingSystem.IsAndroid())' "$H/graphics/tools/direct/dsh/batch/ProgressAppend.cs" && ! grep -q 'IsMacOS()' "$H/graphics/tools/direct/dsh/batch/ProgressAppend.cs"; then
+  echo "通 ④ 调用处按 Linux / Android 选 O_APPEND，iOS / tvOS 走 Darwin 值"; else echo "不通 ④ 调用处还按 IsMacOS() 选 O_APPEND（iPhone 上会落成 O_TRUNC）"; fail=1; fi
 cat > "$T/OldAppend.cs" <<'CS'
 using System.IO;
 static class ProgressAppend {
+    internal static int AppendFlags(bool linuxKernel) => 0;   // 只为编过（④ 的 flags 用例不跑这份）
     internal static void Line(string path, byte[] bytes) {   // main 12-16 前的写法：FileMode.Append 只在打开时定位文件尾一次
         using var f = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
         f.Write(bytes, 0, bytes.Length);
