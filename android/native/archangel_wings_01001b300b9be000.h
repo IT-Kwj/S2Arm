@@ -6,7 +6,13 @@
 #define S2A_ARCHANGEL_WINGS_01001B300B9BE000_H
 
 #if defined(__ANDROID__)
+#if __has_include(<android/log.h>)
 #include <android/log.h>
+#else   // 宿主侧 APK 装载单测（android/core-link/runtime-tests/apk-loader/run.py）在 macOS 上按安卓分支编 module.c，没有 NDK 头：日志改走 stderr
+#define ANDROID_LOG_INFO 4
+#define ANDROID_LOG_WARN 5
+#define __android_log_print(prio, tag, ...) ((void)(prio), (void)(tag), fprintf(stderr, __VA_ARGS__), fputc('\n', stderr))
+#endif
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -954,15 +960,19 @@ static void s2a_01001b300b9be000_apply_archangel_wings(const char *what, uint8_t
         rm_cosm[2] != 0xa9027bfdu || rm_cosm[3] != 0x910083fdu ||
         *h_stl_c != 0xd10203ffu || *h_pow_c != 0xd10103ffu || *h_eg_c != 0xb9000109u ||
         *h_cr_c != 0x9407cbaeu || *h_srt_c != 0xd10203ffu || *h_app_c != 0x9408c6dcu) {
+        fprintf(stderr, "[s2a] 【红】01001B300B9BE000 翅膀 Mod 已开（S2A_01001B300B9BE000_ARCHANGEL_WINGS=1），%s 的 8 处锚点指令与 2.7.7.92380 主程序对不上，整组没装\n", what ? what : "main");
         return;
     }
 
     const uint64_t aw_cave_off = 0x1adfda0ull;
     const uint64_t up16_sz = (image_len + 0x3fffull) & ~0x3fffull;
-    if (image_len > aw_cave_off || up16_sz < aw_cave_off + 0x1b8ull) return;
     uint32_t *acave = (uint32_t *)(base + aw_cave_off);
-    for (int i = 0; i < (0x1b8 / 4); i++) {
-        if (acave[i] != 0) return;
+    int cave_ok = image_len <= aw_cave_off && up16_sz >= aw_cave_off + 0x1b8ull;
+    for (int i = 0; cave_ok && i < (0x1b8 / 4); i++) cave_ok = acave[i] == 0;
+    if (!cave_ok) {
+        fprintf(stderr, "[s2a] 【红】01001B300B9BE000 翅膀 Mod 已开，锚点对上但尾页空洞 0x1adfda0..0x1adff58 不在映像尾页或不是全零（镜像长 %#llx），整组没装\n",
+                (unsigned long long)image_len);
+        return;
     }
 
     __atomic_store_n(&g_aw_main_base, (uintptr_t)base, __ATOMIC_RELEASE);
@@ -980,7 +990,7 @@ static void s2a_01001b300b9be000_apply_archangel_wings(const char *what, uint8_t
     tr[8]  = 0xa9bd7bfdu; tr[9]  = 0xa90107e0u; tr[10] = 0xf90013e2u;
     tr[11] = 0x58000170u; tr[12] = 0xd63f0200u; tr[13] = 0xb50000e0u;
     tr[14] = 0xa94107e0u; tr[15] = 0xf94013e2u; tr[16] = 0xa8c37bfdu;
-    tr[17] = 0xd10203ffu; tr[18] = 0x17b0451fu; tr[19] = 0xd503201fu;
+    tr[17] = 0xd10203ffu; tr[18] = 0x17b04527u;   // b 0x6f1284（原入口 +4）；0x17b0451f 落到 0x6f1264 的 bl 0x6f1280，不命中的查表会无限递归 tr[19] = 0xd503201fu;
     tr[20] = 0xa8c37bfdu; tr[21] = 0xd65f03c0u;
     uint64_t fn2 = (uint64_t)(uintptr_t)&d3_archangel_string_override;
     tr[22] = (uint32_t)(fn2 & 0xffffffffull); tr[23] = (uint32_t)(fn2 >> 32);
