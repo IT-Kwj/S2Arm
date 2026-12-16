@@ -20,6 +20,12 @@ static class Program
             for (int i = 0; i < Lines; i++) ProgressAppend.Line(args[1], Encoding.UTF8.GetBytes(Row(w, i)));
             return 0;
         }
+        if (args.Length == 1 && args[0] == "flags")   // ④ 标志表（期望手写自 <fcntl.h>：O_WRONLY 1；O_APPEND Darwin 0x8、Linux 0x400；Darwin 的 0x400 是 O_TRUNC）
+        {
+            bool okf = ProgressAppend.AppendFlags(false) == 0x9 && ProgressAppend.AppendFlags(true) == 0x401;
+            Console.WriteLine($"{(okf ? "PASS" : "FAIL")} append flags: darwin {ProgressAppend.AppendFlags(false):x} (want 9), linux {ProgressAppend.AppendFlags(true):x} (want 401)");
+            return okf ? 0 : 1;
+        }
         string dir = args[0], path = Path.Combine(dir, "progress.tsv");
         int umask = Convert.ToInt32(args[1], 8);
         // 本进程若由 dotnet 宿主起（dotnet Probe.dll），子进程要带上 dll；由 apphost 起（dotnet run 缺省）则直接起自己
