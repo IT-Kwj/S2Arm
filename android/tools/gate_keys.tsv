@@ -90,6 +90,7 @@ rule	runtime-host	android/tests/vk_gpl_stats_test.c
 rule	runtime-host	$out/vk-gpl-stats-test
 rule	runtime-host	android/tests/nvk_gpl_warm_test.c
 rule	runtime-host	$out/nvk-gpl-warm-test
+rule	runtime-host	android/tests/run_gpl_warm_tsan.sh
 rule	runtime-host	android/tests/ts_queue_test.c
 rule	runtime-host	$out/ts-queue-test
 rule	runtime-host	android/tests/report_ts_test.c

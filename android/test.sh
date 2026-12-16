@@ -407,6 +407,8 @@ s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror \
     -I "$repo_dir/runtime/src" \
     "$android_dir/tests/nvk_gpl_warm_test.c" "$repo_dir/runtime/src/s2a_sha256.c" -lpthread -o "$out/nvk-gpl-warm-test"
 s2a_gate_step "$out/nvk-gpl-warm-test"
+# 同一用例的 ThreadSanitizer 实跑（头注第 4 条）+ 停池先销毁队列锁的负对照；没有能跑的 TSan 运行时就跳过
+s2a_gate_step bash "$android_dir/tests/run_gpl_warm_tsan.sh"
 # 时间戳待写队列的纯记账（不依赖 Vulkan）：帧序号 FIFO 退休 / 跨帧槽位环 / validBits 回绕。
 s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -I "$android_dir/native/nvn" \
     "$android_dir/tests/ts_queue_test.c" -o "$out/ts-queue-test"
