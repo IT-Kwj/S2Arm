@@ -663,11 +663,41 @@ static struct {
     VkPipeline pipe;
     int failed;
 } g_dlss_pipe;
+// 自研时域核 GPU 时间（诊断）：一对时间戳包住 EASU + 历史重投影，隔帧非阻塞回读。
+static struct {
+    VkQueryPool pool;
+    double period_ns;
+    int inited;
+    uint32_t slot;
+    uint64_t sum_ns, n;
+} g_dlss_q;
+static void dlss_q_init_locked(void) {
+    if (g_dlss_q.inited) return;
+    g_dlss_q.inited = 1;
+    VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(g.phys, &pp);
+    uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(g.phys, &nq, NULL);
+    if (!nq) return;
+    VkQueueFamilyProperties *qf = calloc(nq, sizeof *qf);
+    if (!qf) return;
+    vkGetPhysicalDeviceQueueFamilyProperties(g.phys, &nq, qf);
+    uint32_t bits = 0;
+    for (uint32_t i = 0; i < nq; i++) if (qf[i].timestampValidBits > bits) bits = qf[i].timestampValidBits;
+    free(qf);
+    if (!bits || pp.limits.timestampPeriod <= 0.0f) return;
+    VkQueryPoolCreateInfo ci; memset(&ci, 0, sizeof ci);
+    ci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    ci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    ci.queryCount = EASU_QSLOTS * 2u;
+    if (vkCreateQueryPool(g.d, &ci, NULL, &g_dlss_q.pool) != VK_SUCCESS) { g_dlss_q.pool = VK_NULL_HANDLE; return; }
+    g_dlss_q.period_ns = (double)pp.limits.timestampPeriod;
+}
 static void dlss_fail_locked(const char *why) {
     if (!g_dlss_pipe.failed) nvn_plat_log(NVN_PLAT_LOG_RED, "dlss", why);
     g_dlss_pipe.failed = 1;
 }
 static void dlss_close_locked(void) {
+    if (g_dlss_q.pool) vkDestroyQueryPool(g.d, g_dlss_q.pool, NULL);
+    memset(&g_dlss_q, 0, sizeof g_dlss_q);
     if (g_dlss_pipe.pipe) vkDestroyPipeline(g.d, g_dlss_pipe.pipe, NULL);
     if (g_dlss_pipe.layout) vkDestroyPipelineLayout(g.d, g_dlss_pipe.layout, NULL);
     if (g_dlss_pipe.mod) vkDestroyShaderModule(g.d, g_dlss_pipe.mod, NULL);
@@ -752,10 +782,29 @@ int nvn_gpu_dlss_temporal(nvn_gpu_cmd ch, nvn_gpu_view color, nvn_gpu_view depth
 
     pthread_mutex_lock(&g_easu_mu);
     const int ready = dlss_temporal_pipe_locked();
+    if (ready) dlss_q_init_locked();
     VkPipeline pipe = g_dlss_pipe.pipe; VkPipelineLayout layout = g_dlss_pipe.layout;
     VkSampler samp = ready ? present_sampler_locked(VK_FILTER_NEAREST) : VK_NULL_HANDLE;
+    VkQueryPool qp = g_dlss_q.pool;
+    const uint32_t qs = g_dlss_q.slot % EASU_QSLOTS;
     pthread_mutex_unlock(&g_easu_mu);
     if (!ready || !samp || !pipe) return 0;   // 不置粘滞：调用方回落到纯空间 EASU
+    if (qp && g_dlss_q.slot > 0) {
+        const uint32_t prev = (g_dlss_q.slot + EASU_QSLOTS - 1u) % EASU_QSLOTS;
+        uint64_t r[2] = {0, 0};
+        if (vkGetQueryPoolResults(g.d, qp, prev * 2u, 2, sizeof r, r, sizeof(uint64_t),
+                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && r[1] > r[0]) {
+            g_dlss_q.sum_ns += (uint64_t)((double)(r[1] - r[0]) * g_dlss_q.period_ns);
+            if (++g_dlss_q.n >= 300) {
+                char b[280];
+                snprintf(b, sizeof b, "自研时域 GPU 时间（近 %llu 帧平均，%ux%u → %ux%u）：%.3f 毫秒（只含 EASU + 历史重投影，不含上屏 blit）",
+                         (unsigned long long)g_dlss_q.n, pp->in_w, pp->in_h, pp->dst_w, pp->dst_h,
+                         (double)g_dlss_q.sum_ns / (double)g_dlss_q.n / 1e6);
+                nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", b);
+                g_dlss_q.sum_ns = 0; g_dlss_q.n = 0;
+            }
+        }
+    }
     VkDescriptorSet set;
     if (!alloc_sets(c, &g_dlss_pipe.dsl, 1, &set, NULL, 0, 0)) { set_sticky(c, NVN_GPU_E_OOM, "DLSS 时域超分：描述符组分配失败"); return 0; }
     VkDescriptorImageInfo ii[5]; memset(ii, 0, sizeof ii);
@@ -803,11 +852,19 @@ int nvn_gpu_dlss_temporal(nvn_gpu_cmd ch, nvn_gpu_view color, nvn_gpu_view depth
     if (c->tb_active) tex_batch_flush(c);
     full_barrier(c);
     for (int i = 0; i < 5; i++) image_barrier(c, sv[i]->tex, VK_IMAGE_LAYOUT_GENERAL);
+    if (qp) {
+        vkCmdResetQueryPool(c->cb, qp, qs * 2u, 2);
+        vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, qs * 2u);
+    }
     vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, NULL);
     vkCmdPushConstants(c->cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof p, &p);
     vkCmdDispatch(c->cb, (pp->dst_w + 7) / 8, (pp->dst_h + 7) / 8, 1);
     full_barrier(c);
+    if (qp) {
+        vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, qs * 2u + 1u);
+        g_dlss_q.slot++;
+    }
     for (int i = 0; i < 5; i++) cmd_ref(c, sv[i], REF_VIEW);
     es_reset(c); memset(c->dsh_ok, 0, sizeof c->dsh_ok); cmd_desc_invalidate(c, 3); c->desc_point = 0;
     return 1;
