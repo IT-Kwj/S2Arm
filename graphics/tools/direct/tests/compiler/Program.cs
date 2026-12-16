@@ -250,6 +250,20 @@ internal static unsafe class Program
         return code;
     }
 
+    // 模块里有没有这条 OpExecutionMode（操作码 16，第 3 字是模式号；EarlyFragmentTests = 9）
+    private static bool SpvHasExecutionMode(JsonElement stage, uint mode)
+    {
+        uint[] words = MemoryMarshal.Cast<byte, uint>(stage.GetProperty("spirv").GetBytesFromBase64()).ToArray();
+        for (int i = 5; i < words.Length;)
+        {
+            int count = (int)(words[i] >> 16);
+            if (count == 0 || i + count > words.Length) throw new InvalidDataException("invalid SPIR-V instruction");
+            if ((words[i] & 0xffff) == 16 && count >= 3 && words[i + 2] == mode) return true;
+            i += count;
+        }
+        return false;
+    }
+
     // 从实际模块的 Location/OpVariable/类型声明读跨阶段接口；GS 输入按 SPIR-V 规则多一层顶点数组。
     private static Dictionary<uint, string> ShaderInterface(JsonElement stage, uint storage, bool stripVertexArray = false)
     {
@@ -1555,6 +1569,14 @@ internal static unsafe class Program
                       !texPool[0].TryGetProperty("slot", out _), "texture pool array: one fs binding, count = texture pool length 64, no slot");
                 Check(sampPool.Length == 1 && sampPool[0].GetProperty("count").GetInt32() == 8 && !sampPool[0].TryGetProperty("slot", out _) &&
                       !sampPool[0].TryGetProperty("samp_slot", out _), "sampler pool array: one binding, count = sampler pool length 8, no slot");
+                // 整池贴图已读标记（S2APoolReadMark，回放层按读回收）：读整池的片元带一条 poolMark 存储绑定（只这一个阶段），
+                //   片元除了写标记没有别的副作用 → 强制提前做片元测试（写标记不该关掉提前深度测试）；顶点阶段不读池，不带标记、不改执行模式
+                JsonElement[] marks = binds.Where(b => b.GetProperty("kind").GetString() == "poolMark").ToArray();
+                Check(marks.Length == 1 && marks[0].GetProperty("stage").GetString() == "fs" && marks[0].GetProperty("count").GetInt32() == 1,
+                      "pool read mark: exactly one fs poolMark binding (" + string.Join(" ", binds.Select(b => b.GetRawText())) + ")");
+                JsonElement[] stages = doc.RootElement.GetProperty("content").GetProperty("stages").EnumerateArray().ToArray();
+                Check(stages.Length == 2 && SpvHasExecutionMode(stages[1], 9) && !SpvHasExecutionMode(stages[0], 9),
+                      "pool read mark: the marking fragment keeps early fragment tests (EarlyFragmentTests on fs only)");
             }
             catch (Exception error) { Check(false, "pool array compiles to two pool bindings: " + error.Message); }
             // 负对照：池长到 16 位布局表达不了（65535）时不收成池绑定，照旧具名拒

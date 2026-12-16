@@ -50,10 +50,10 @@ static int g_dl_unread, g_dl_lines;   // 逐笔日志（cls "draw"）：含「�
 static int g_mm_lines; static char g_mm_last[200];   // #1810：「贴图类型不符」行数与最近一行
 static char g_spill_line[300]; static const char *g_cs_note_stub;   // spill 派发日志行（回放层，cls "replay"）/ 后端给的「没走出库」原因替身
 const char *nvk_shader_cs_lib_note(const uint8_t key[8]) { (void)key; return g_cs_note_stub; }   // 弱符号的真实现在 nvk_shader.c；这里给回放核心用例一个可控替身
+static char g_rc_line[600]; static int g_rc_lines;   // 最近一行「[贴图回收]」常驻计数行
 void nvn_plat_log(int level, const char *cls, const char *text) { if (cls && text && !strcmp(cls, "tex") && strstr(text, "[贴图回收]")) { g_rc_lines++; snprintf(g_rc_line, sizeof g_rc_line, "%s", text); } if (cls && text && !strcmp(cls, "replay") && strstr(text, "spill 派发")) snprintf(g_spill_line, sizeof g_spill_line, "%s", text); if (cls && text && !strcmp(cls, "tex") && strstr(text, "贴图类型不符")) { g_mm_lines++; snprintf(g_mm_last, sizeof g_mm_last, "%s", text); } if (cls && text && !strcmp(cls, "draw")) { if (strstr(text, "读不到")) g_dl_unread++; if (strstr(text, " 存")) g_dl_lines++; } if (cls && !strcmp(cls, "tex-reupload-summary")) { snprintf(g_tdiag_summary, sizeof g_tdiag_summary, "%s", text); g_tdiag_summaries++; return; } if (cls && !strcmp(cls, "tex-reupload")) { if (g_tdiag_n < 32) snprintf(g_tdiag_lines[g_tdiag_n], 320, "%s", text); g_tdiag_n++; return; } if (level == NVN_PLAT_LOG_INFO && text && strstr(text, "类型 3 句柄的采样器号")) { g_csd_lines++; snprintf(g_csd_line, sizeof g_csd_line, "%s", text); } if (level == NVN_PLAT_LOG_INFO && text && strstr(text, "常量缓冲句柄指向没登记的贴图号")) { g_ubo_zero_lines++; snprintf(g_ubo_zero_line, sizeof g_ubo_zero_line, "%s", text); } if (cls && !strcmp(cls, "poolstats")) { if (g_ps_n < 8) snprintf(g_ps_lines[g_ps_n], 320, "%s", text); g_ps_n++; return; } if(level == NVN_PLAT_LOG_RED && strstr(text,"后续不同原因详情省略（最多8）"))g_arena_truncated_lines++; if (level == NVN_PLAT_LOG_RED && strstr(text,"arena_alloc_failed rc=")) { if(g_arena_detail_lines<32)snprintf(g_arena697_lines[g_arena_detail_lines],256,"%s",text); g_arena_detail_lines++; snprintf(g_arena_detail,sizeof g_arena_detail,"%s",text); } if (level == NVN_PLAT_LOG_RED && text && strstr(text, "图形管线建失败")) { g_pf_red++; snprintf(g_pf_last, sizeof g_pf_last, "%s", text); } if (level == NVN_PLAT_LOG_RED) { g_red_lines++; snprintf(g_last_red, sizeof g_last_red, "%s", text); } }
 static int g_flag_reclaim_mb = -1;   // 用例设：开关 nvk_tex_reclaim_mb（主机贴图副本回收的余量门槛，-1 = 产品缺省）
 static int g_flag_budget_pm = -1;     // 用例设：开关 nvk_tex_budget_permille（主机贴图副本回收的预算千分比，-1 = 产品缺省）
-static char g_rc_line[600]; static int g_rc_lines;   // 最近一行「[贴图回收]」常驻计数行
 static int g_flag_finish_lag;   // 用例设：开关 nvk_finish_lag 的值
 static int g_flag_spill = 1;    // 用例设：开关 nvk_spill（缺省同产品：开）
 static int g_flag_sync_lag;     // 用例设：开关 nvk_sync_lag 的值（产品缺省：鸿蒙 6、其他平台 1；用例固定 0，测的是「真等」这条契约）
@@ -1892,23 +1892,25 @@ static int tex_evict_run(int low_mb) {
     return freed;
 }
 
-// 整池贴图按读回收（方案 A）：池长 8，号 2 = P、号 3 = Q，都是 256x256 四级线性 R8 CPU 贴图（每张 256² + 128² + 64² + 32² = 87040 字节，两张 174080）。
-//   钟钉住；物理内存报 1 MiB、预算千分比 125 → 预算 1048576 / 1000 × 125 = 131000 字节；余量报 4 GiB（不低：不靠余量加速）。闲置门槛缺省 10 秒。
+// 整池贴图按读回收（方案 A）：池长 8，号 2 = P、号 3 = Q，都是 256x256 四级块线性 R8 CPU 贴图（线性贴图 NVN 只有一级，不用），每张客体字节 S（排布算出来的）。
+//   钟钉住；物理内存报 12·S、预算千分比 125 → 预算 B = 12·S / 1000 × 125 ≈ 1.5·S；余量报 4 GiB（不低：不靠余量加速）。闲置门槛缺省 10 秒。
 //   期望（按 nvn_tex_reclaim.h 手算）：
-//   ① 第 0 秒建表（P、Q 新建，读时刻 = 建的时刻）；第 5 秒着色器读了 Q（已读标记字 3）。第 12 秒：在账 174080 > 预算 131000，要放 174080 − 111350 = 62730；
+//   ① 第 0 秒建表（P、Q 新建，读时刻 = 建的时刻）；第 5 秒着色器读了 Q（已读标记字 3）。第 12 秒：在账 2·S > B，要放 2·S − 0.85·B；
 //      P 闲 12 秒 ≥ 10 → 换替身（256 / 2² = 64 ≤ 64：从第 2 级起，替身 64x64 两级，内容由 GPU 从原第 2、3 级拷，像素替身 0xA2 / 0xA3 跟过去），
-//      省 87040 − (87040 >> 4) − 1 = 81599 ≥ 62730，放这一张就够；Q 闲 7 秒，不动。补槽后号 2 指向替身。
+//      省 S − S/16 − 1 ≥ 2·S − 0.85·B（B ≥ 1.25·S 时成立），放这一张就够；Q 闲 7 秒，不动。补槽后号 2 指向替身。
 //   ② 第 13 秒着色器读了 P（字 2）：缺页。之后第一次提交开头换回整张 256x256 四级（新建一张），下一次取表时按游戏内存整张重传（游戏在这期间写了 0x5A，传的是新字节）。
-//   ③ 第 13 秒同时读了 Q 的精确尺寸（字 RP_PMARK_IDS + 3）：之后 Q 闲够了也不换替身。第 30 秒：在账（P 整张 + Q）超预算，P 闲 16 秒 → 再换替身；Q 闲 17 秒但要原尺寸 → 不换。
-//   ④ 常驻计数行每 300 次提交一行：跑满 300 次后有一行，带「缺页 … 累计 1 次」与格号 2。
+//   ③ 第 13 秒同时读了 Q 的精确尺寸（字 RP_PMARK_IDS + 3）：之后 Q 闲够了也不换替身。第 30 秒：在账 2·S 超预算，P 闲 17 秒 → 再换替身；Q 闲 17 秒但要原尺寸 → 不换。
+//   ④ 常驻计数行每 300 次提交一行：跑满 300 次后有一行，带「缺页 … 累计 1 次」与格号 2、「要原尺寸 1」。
 //   ⑤ 负对照：预算千分比 0（不设预算）、余量不低：第 12 秒一张不换。
 static int pool_reclaim_run(int budget_pm) {
     nvn_be_sub_begin(); res_fresh(); nvn_unimpl_reset(); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
     g_flag_budget_pm = budget_pm; g_flag_reclaim_mb = -1; rp_tex_reclaim_every = 1; rp_tex_reclaim_clock = RC_T0;
-    g_ma_avail = 4ull << 30; g_ma_total = 1ull << 20; g_ma_ok = 1; g_buf_cpu_auto = 1; g_rc_lines = 0;
+    g_ma_avail = 4ull << 30; g_ma_ok = 1; g_buf_cpu_auto = 1; g_rc_lines = 0;
     const uint8_t dtt = NVN_TEXTURE_TARGET_2D + 1;
-    tex_t P = mk_tex(7401, 0, NVN_FORMAT_R8, 256, 256, 4, NVN_TEXTURE_FLAGS_LINEAR), Q = mk_tex(7402, 0x20000, NVN_FORMAT_R8, 256, 256, 4, NVN_TEXTURE_FLAGS_LINEAR);
-    CHECK(P.L.size == 87040 && Q.L.size == 87040);
+    tex_t P = mk_tex(7401, 0, NVN_FORMAT_R8, 256, 256, 4, 0), Q = mk_tex(7402, 0x20000, NVN_FORMAT_R8, 256, 256, 4, 0);
+    const uint64_t S = P.L.size;
+    CHECK(S >= 87040 && S <= 0x20000 && Q.L.size == S);   // 至少四级纹素之和，放得进各自那 128 KiB
+    g_ma_total = 12 * S;
     memset(g_tmem, 0x11, 0x40000);
     nvn_be_set_tex_pool_n(8); nvn_be_reg_tex(2, &P, NULL); nvn_be_reg_tex(3, &Q, NULL);
     const char *why = NULL; int proxied = 0;
@@ -1941,7 +1943,7 @@ static int pool_reclaim_run(int budget_pm) {
       nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK); }
     if (!budget_pm) goto out;
     rp_tex_reclaim_clock = RC_T0 + 13 * RC_S; mw[2] = 1; mw[RP_PMARK_IDS + 3] = 1;
-    memset(g_tmem, 0x5A, 87040);   // 游戏改了 P 的内容
+    memset(g_tmem, 0x5A, S);   // 游戏改了 P 的内容
     { const int c0 = g_tex_creates;
       nvn_be_sub_begin(); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);   // 第 13 秒之后的第一次提交：开头扫到读标记 → 缺页 → 换回整张存储（内容等取用时传）
       rp_tex_reclaim_clock = RC_T0 + 14 * RC_S; g_nup = 0;
@@ -1975,7 +1977,7 @@ static void t_tex_evict(void) {
     CHECK(nvn_reclaim_budget(1048576, 125) == 131000 && nvn_reclaim_budget(1048576, 0) == 0);
     CHECK(nvn_reclaim_over(174080, 131000) == 62730 && nvn_reclaim_over(131000, 131000) == 0 && nvn_reclaim_over(5, 0) == 0);
     CHECK(nvn_reclaim_idle_ns(10 * RC_S, 0, 10000) && nvn_reclaim_idle_ns(12 * RC_S, 2 * RC_S, 10000) && !nvn_reclaim_idle_ns(12 * RC_S, 2 * RC_S + 1, 10000));
-    CHECK(nvn_reclaim_proxy_base(256, 256, 1, 4, 64) == 2 && nvn_reclaim_proxy_base(64, 64, 1, 4, 64) == 0 && nvn_reclaim_proxy_base(1024, 1024, 1, 3, 64) == 0 &&
+    CHECK(nvn_reclaim_proxy_base(256, 256, 1, 4, 64) == 2 && nvn_reclaim_proxy_base(64, 64, 1, 4, 64) == 0 && nvn_reclaim_proxy_base(128, 64, 1, 4, 64) == 1 && nvn_reclaim_proxy_base(1024, 1024, 1, 3, 64) == 0 &&
           nvn_reclaim_proxy_base(256, 16, 1, 9, 64) == 2 && nvn_reclaim_proxy_base(64, 64, 512, 10, 64) == 3);
     nvn_reclaim_cand c[4] = {{9, 2, 0, NULL}, {3, 7, 0, NULL}, {9, 1, 0, NULL}, {5, 4, 0, NULL}};
     nvn_reclaim_sort(c, 4);

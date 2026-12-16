@@ -47,6 +47,7 @@ static inline int nvn_reclaim_idle_ns(uint64_t now_ns, uint64_t read_ns, uint64_
 }
 // 替身从第几级起：最长边（三维贴图连深度）≤ edge 的第一级；第 0 级就够小（放了不省）或级数不够（没有这一级）返回 0 = 不做替身
 static inline uint32_t nvn_reclaim_proxy_base(uint32_t w, uint32_t h, uint32_t d3, uint32_t levels, uint32_t edge) {
+    if (w <= edge && h <= edge && d3 <= edge) return 0;
     for (uint32_t k = 1; k < levels; k++) {
         uint32_t m = w >> k; if ((h >> k) > m) m = h >> k; if ((d3 >> k) > m) m = d3 >> k;
         if (m <= edge) return k;
