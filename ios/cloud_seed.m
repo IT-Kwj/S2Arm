@@ -19,6 +19,7 @@
 #include <dlfcn.h>
 #include <os/lock.h>
 #include <errno.h>
+#include <stdatomic.h>
 #include <string.h>
 
 #ifndef S2A_UNIT_TEST
@@ -123,6 +124,20 @@ int s2a_cloud_seed_wait(const char *gid, double timeout_s) {
 }
 int s2a_cloud_seed_skipped(void) { os_unfair_lock_lock(&g_inflight_lk); int n = g_skipped; os_unfair_lock_unlock(&g_inflight_lk); return n; }   // 单测：跳过的次数
 
+// 取件有限重试（12-16：iPhone 实机出包时中途断网，段 7 前「似乎已断开与互联网的连接」，整包没种子；玩家手机一样会断一下）：
+//   网络层失败（NSError，取消除外）/ 5xx / 429 才重试；第 1 次失败后等 4 秒、第 2 次后等 12 秒，共 3 次；从第 1 次发起算，加上等待超过 50 秒就不再试
+//   （单次请求超时 10 秒：最坏 10 + 4 + 10 + 12 + 10 = 46 秒，在段 7 前等种子的 60 秒内收尾）。重试期间「在取」「待收尾」两个标记不放，等的人一起等
+double s2a_cloud_seed_retry_after(int attempt, double elapsed_s, int retryable) {
+    static const double d[] = {4, 12};
+    if (!retryable || attempt < 1 || attempt > 2) return -1;
+    return elapsed_s + d[attempt - 1] <= 50 ? d[attempt - 1] : -1;
+}
+#ifdef S2A_UNIT_TEST
+static _Atomic int g_attempts;
+int s2a_cloud_seed_attempts(void) { return atomic_load(&g_attempts); }   // 单测：累计发起的请求次数（含重试）
+#endif
+static void fetch_try(NSString *g, NSString *path, NSURL *url, NSString *etag, BOOL had, int attempt, double t0);
+
 void s2a_cloud_seed_fetch(const char *docs, const char *gid, int force) {
     if (!docs || !*docs || !gid || strlen(gid) != 16) return;
     NSString *g = @(gid).uppercaseString, *path = seed_path(docs, g);
@@ -137,6 +152,13 @@ void s2a_cloud_seed_fetch(const char *docs, const char *gid, int force) {
     if (!url) return;
     if (!inflight_take(g)) { LOG("云端管线种子：%s 已有一份在取，这次不重复取", g.UTF8String); return; }
     pending_add(g);
+    fetch_try(g, path, url, etag, had, 1, CFAbsoluteTimeGetCurrent());
+}
+
+static void fetch_try(NSString *g, NSString *path, NSURL *url, NSString *etag, BOOL had, int attempt, double t0) {
+#ifdef S2A_UNIT_TEST
+    atomic_fetch_add(&g_attempts, 1);
+#endif
     NSURLSessionConfiguration *cfg = NSURLSessionConfiguration.ephemeralSessionConfiguration;
     cfg.timeoutIntervalForRequest = 10; cfg.timeoutIntervalForResource = 120;   // 包到几 MB：慢网下完要几十秒
     cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;   // 比对只认下载站：不用本机 HTTP 缓存
@@ -148,6 +170,7 @@ void s2a_cloud_seed_fetch(const char *docs, const char *gid, int force) {
     const char *lagv = getenv("S2A_CLOUD_SEED_TEST_LAG_MS"); int lag = lagv ? atoi(lagv) : 0;   // 单测：改名后拖一会儿再收尾，钉「表一可见就不算在取」
 #endif
     [[s downloadTaskWithRequest:rq completionHandler:^(NSURL *loc, NSURLResponse *resp, NSError *e) {   // 直接落盘：包不进内存
+      BOOL again = NO;   // 排了重试：两个标记留给下一次
       @try {
         NSHTTPURLResponse *hr = [resp isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)resp : nil;
         NSInteger st = hr ? hr.statusCode : (loc ? 200 : 0);
@@ -163,7 +186,22 @@ void s2a_cloud_seed_fetch(const char *docs, const char *gid, int force) {
             LOG("云端管线种子：%s 下载站没有（HTTP %ld）%s", gs.UTF8String, (long)st, ok ? "，记下空表" : "；【红】记录写不进");
             return;
         }
-        if (e || st != 200 || !loc) { LOG("云端管线种子：%s 没取到（%s），开局照常，首遇的管线现编", gs.UTF8String, e ? e.localizedDescription.UTF8String : [NSString stringWithFormat:@"HTTP %ld", (long)st].UTF8String); return; }
+        if (e || st != 200 || !loc) {
+            NSString *why = e ? @(e.localizedDescription.UTF8String ?: "?") : [NSString stringWithFormat:@"HTTP %ld", (long)st];
+            double wait = s2a_cloud_seed_retry_after(attempt, CFAbsoluteTimeGetCurrent() - t0, (e && e.code != NSURLErrorCancelled) || st >= 500 || st == 429);
+            if (wait >= 0) {
+                LOG("云端管线种子：%s 第 %d 次没取到（%s），%.0f 秒后重试", gs.UTF8String, attempt, why.UTF8String, wait);
+                double sc = 1;
+#ifdef S2A_UNIT_TEST
+                const char *scv = getenv("S2A_CLOUD_SEED_TEST_RETRY_SCALE"); if (scv) sc = atof(scv);   // 单测：等待按比例缩短
+#endif
+                again = YES;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * sc * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ fetch_try(gs, path, url, etag, had, attempt + 1, t0); });
+                return;
+            }
+            LOG("云端管线种子：%s 没取到（%s%s），开局照常，首遇的管线现编", gs.UTF8String, why.UTF8String, attempt > 1 ? [NSString stringWithFormat:@"；共试 %d 次", attempt].UTF8String : "");
+            return;
+        }
         long long n = 0;
         NSString *et = [hr valueForHTTPHeaderField:@"ETag"];
         if (s2a_cloud_seed_inflate(loc.fileSystemRepresentation, tmp.fileSystemRepresentation, gs.UTF8String, et.UTF8String, &n)) {
@@ -182,7 +220,7 @@ void s2a_cloud_seed_fetch(const char *docs, const char *gid, int force) {
             ok ? "" : "：", ok ? "" : strerror(er));
         // 本局已在跑时种子才到（首装：起局后十几秒）：交给直连层另起一批后台预热（graphics/nvn nvn_mtl.m s2a_warm_cloud_arrived；没链直连层 / 本局没起 = 不做，下次起局清单自然带上）
         if (ok) { void (*arrived)(const char *) = (void (*)(const char *))dlsym(RTLD_DEFAULT, "s2a_warm_cloud_arrived"); if (arrived) arrived(path.fileSystemRepresentation); }
-      } @finally { inflight_drop(gs); pending_drop(gs); }
+      } @finally { if (!again) { inflight_drop(gs); pending_drop(gs); } }
     }] resume];
     [s finishTasksAndInvalidate];
 }

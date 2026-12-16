@@ -14,3 +14,8 @@ void s2a_cloud_seed_fetch(const char *docs, const char *gid, int force);
 int s2a_cloud_seed_wait(const char *gid, double timeout_s);
 // 单测：因同一款已有一份在取而跳过的次数
 int s2a_cloud_seed_skipped(void);
+// 取件第 attempt 次（1 起）失败后再等几秒重试；-1 = 不再试（不可重试的失败 / 已试 3 次 / 从第 1 次发起算加上等待超过 50 秒）
+double s2a_cloud_seed_retry_after(int attempt, double elapsed_s, int retryable);
+#ifdef S2A_UNIT_TEST
+int s2a_cloud_seed_attempts(void);
+#endif
