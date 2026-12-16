@@ -751,7 +751,7 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         return new Dictionary<string, string>(failed, StringComparer.Ordinal);
     }
     /// <summary>编批库一行分布（12-16：手机冷跑段 7 41 分钟、编批库占大头，只有总时长定不了先压哪里）：要编的批数、每批用时 p50 / p90 / 最长、
-    ///   源码 MB 合计、本段墙钟、各批用时之和 ÷ 墙钟 = 平均同时在编几路（对照路数上限：远低于上限 = 没喂满，接近上限 = 卡在编译器本身）。
+    ///   源码 MB 合计、本段墙钟、各批用时之和 ÷ 墙钟 = 平均在途几批（每批计时含等编译闸：线程池比编译闸宽一倍，12-16 实机读到 11.99 > 6 路即此；真在编几路 = 编译器调用 ÷ 墙钟）。
     ///   took 是要编的批（拿来的不算），reused 是拿来的批数</summary>
     internal static string BatchSpread((double S, int Mb)[] took, double wallS, int lanes, int reused)
     {
@@ -759,8 +759,8 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         var s = took.Select(t => t.S).OrderBy(x => x).ToArray();
         double P(double q) => s[Math.Min(s.Length - 1, (int)Math.Floor(q * (s.Length - 1) + 0.5))];
         double sum = s.Sum();
-        return $"[编批库分布] 要编 {s.Length} 批（源码 {took.Sum(t => (long)t.Mb)} MB）、拿来 {reused} 批；每批 p50 {P(0.5):F1} 秒、p90 {P(0.9):F1} 秒、最长 {s[^1]:F1} 秒；"
-             + $"墙钟 {wallS:F1} 秒、各批用时之和 {sum:F1} 秒 → 平均同时在编 {(wallS > 0 ? sum / wallS : 0):F2} 路（上限 {lanes} 路）";
+        return $"[编批库分布] 要编 {s.Length} 批（源码 {took.Sum(t => (long)t.Mb)} MB）、拿来 {reused} 批；每批（备源码 + 等编译闸 + 编，线程池比编译闸宽一倍）p50 {P(0.5):F1} 秒、p90 {P(0.9):F1} 秒、最长 {s[^1]:F1} 秒；"
+             + $"墙钟 {wallS:F1} 秒、各批用时之和 {sum:F1} 秒 → 平均在途 {(wallS > 0 ? sum / wallS : 0):F2} 批（编译闸 {lanes} 路；真在编几路看「[分段] 编批库」行的编译器调用 ÷ 墙钟）";
     }
     /// <summary>编批库的大对象闸（12-09）：同时在编的批按「源码 MB × 每 MB 工作集」占预算，超了就等别的批编完再开，路数随托管堆余量走。
     ///   来由：Mac 判官一款大型 3D 游戏在出包分堆档（大对象堆 512 MB）下，影子输入库每批 3 M 字符、多路并发，拼批源码（UTF-16 + UTF-8）与读回的库同时常驻

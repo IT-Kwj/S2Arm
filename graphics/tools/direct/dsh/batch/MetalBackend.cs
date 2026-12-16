@@ -181,9 +181,13 @@ static partial class Metal
             int cores = Cores, bas = Env("S2A_PHONE_MCS_BASE_MB", 215), lane = Env("S2A_PHONE_MCS_LANE_MB", 215), rsv = Env("S2A_PHONE_APP_RESERVE_MB", 600);
             if (app <= 0 && sys <= 0) { why = "宿主探针读不到余量，按 2 路"; return Math.Min(cores, 2); }
             int bySys = sys > 0 ? (int)Math.Max(1, (sys / 2 - bas) / lane) : cores;
-            int byApp = app < rsv ? 1 : cores;   // 探针在：App 余量 ≤ 0（已超上限）也算紧
-            int t = Math.Clamp(Math.Min(bySys, byApp), 1, cores);
-            why = $"App 余量 {app} MB、整机可用 {sys} MB（一半按服务底座 {bas} + 每路 {lane} MB 算 {bySys} 路；App 余量{(byApp == 1 ? $"低于 {rsv} MB 收到 1 路" : "够")}），上限 {cores} 核";
+            int byApp = app < rsv ? 1 : int.MaxValue;   // 探针在：App 余量 ≤ 0（已超上限）也算紧
+            // 上限 = 核数 + 2（S2A_PHONE_LANE_OVER）：编译在系统编译服务进程里，每路不是一直吃满一核（等源码、等结果、编译服务自身串行段）。
+            //   12-16 iPhone 实机冷跑：6 核 6 路，编批库 1741 秒里编译闸一直满（平均 5.92 路），整机 CPU 只忙 4.8 核——上限卡在核数，余下 1.2 核空着。
+            //   内存仍按上面整机可用 / App 余量算（每路 215 MB），编译服务被杀照旧降路
+            int cap = cores + Env("S2A_PHONE_LANE_OVER", 2);
+            int t = Math.Clamp(Math.Min(bySys, byApp), 1, cap);
+            why = $"App 余量 {app} MB、整机可用 {sys} MB（一半按服务底座 {bas} + 每路 {lane} MB 算 {bySys} 路；App 余量{(byApp == 1 ? $"低于 {rsv} MB 收到 1 路" : "够")}），上限 {cap} 路（{cores} 核 + {cap - cores}）";
             return t;
         }
         /// <summary>开局路数（InitPhone 建闸用）并起控制计时器</summary>
