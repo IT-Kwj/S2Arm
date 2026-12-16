@@ -4341,12 +4341,15 @@ static void pool_wake_replay_locked(struct rp_pool_cache *p, uint64_t since) {
     }
 }
 
+static int pool_gate_build_locked(int id);   // 读到才建（主机贴图副本回收一节）
 static nvn_gpu_pool_item pool_resolve_item(const struct rp_pool_cache *p, uint32_t i, nvn_gpu_cmd c) {
     const int id = p->base + (int)i;
     if (p->samp) {
         nvn_gpu_samp s = rp_samp_by_id(id);
         return (nvn_gpu_pool_item){.state = s ? NVN_GPU_POOL_READY : NVN_GPU_POOL_EMPTY, .resource.samp = s};
     }
+    pthread_mutex_lock(&g_rmu); const int build = pool_gate_build_locked(id); pthread_mutex_unlock(&g_rmu);
+    if (!build) return (nvn_gpu_pool_item){.state = NVN_GPU_POOL_EMPTY};   // 读到才建：没读过的号给空项（后端放同类型零资源）
     nvn_gpu_view v = rp_view_by_id_decl(id, p->dtt, p->dcls, 0, c, NULL);
     return (nvn_gpu_pool_item){.state = v ? NVN_GPU_POOL_READY : NVN_GPU_POOL_UNAVAILABLE, .resource.view = v};
 }
@@ -4488,6 +4491,12 @@ static uint64_t reclaim_now(void) { return rp_tex_reclaim_clock ? rp_tex_reclaim
 // 已读标记与回收的状态（持 g_rmu；g_pool_unmarked_ns 回放线程无锁写读）
 static nvn_gpu_buf g_pmark; static uint8_t g_pmark_failed;
 static uint64_t g_pmark_scan_ns, g_pool_unmarked_ns;
+// 读到才建（同 iOS #2269）：图像组表只建着色器读到过的号。已读位按号粘滞记（g_pseen，换登记不清：环形登记的号每次换图都清就会每次先读到空项）；
+//   没读过、也还没建过存储的号给空项（后端放同类型零资源），扫描到第一次读 → 唤醒含它的表槽，下一次提交补建。
+//   出现过不带已读标记的程序（离线库编的，rp_pool_unmarked_note）就本局退回全建：看不见它读谁。开关 nvk_pool_read_build（缺省 1）
+static uint64_t g_pseen[RP_PMARK_IDS / 64];
+static int g_pool_gate_off = -1;   // -1 = 还没读开关；1 = 不按位图（开关关或见过不带标记的程序）
+static uint64_t g_pool_gate_skip;   // 建表 / 补槽按位图跳过的号（累计，状态行报）
 static uint8_t g_pmiss_pending;
 static nvn_reclaim_stat g_rc;   // 常驻计数（两端同一份：nvn_tex_reclaim.h）
 
@@ -4512,7 +4521,30 @@ nvn_gpu_buf rp_pool_mark_buf(void) {
     pthread_mutex_unlock(&g_rmu);
     return b;
 }
-void rp_pool_unmarked_note(void) { __atomic_store_n(&g_pool_unmarked_ns, g_sub_now_ns ? g_sub_now_ns : res_now(), __ATOMIC_RELAXED); }
+void rp_pool_unmarked_note(void) {
+    __atomic_store_n(&g_pool_unmarked_ns, g_sub_now_ns ? g_sub_now_ns : res_now(), __ATOMIC_RELAXED);
+    if (__atomic_exchange_n(&g_pool_gate_off, 1, __ATOMIC_SEQ_CST) != 1) atomic_fetch_add_explicit(&g_pool_backing_gen, 1, memory_order_seq_cst);   // 退回全建：组表下次取整表重解析
+}
+// 持 g_rmu：号 id 要不要在组表里建（读到才建）。已读过的、或存储已经在的（别处取用建的）照给
+static int pool_gate_build_locked(int id) {
+    if (g_pool_gate_off < 0) g_pool_gate_off = nvn_plat_flag("nvk_pool_read_build", 1) ? 0 : 1;
+    if (g_pool_gate_off || !g_pmark || id < 0 || id >= RP_PMARK_IDS) return 1;
+    if (g_pseen[id / 64] >> (id % 64) & 1) return 1;
+    if (id < g_ntreg && g_treg[id].ok && nvn_hm_get(&g_by_serial, &g_treg[id].t.serial)) return 1;
+    g_pool_gate_skip++;
+    return 0;
+}
+// 持 g_rmu：号 id 第一次读到：唤醒各图像组表里它那一槽（有反索引按槽，没有的整表核对）
+static void pool_seen_wake_locked(int id) {
+    for (int k = 0; k < POOL_CACHE_N; k++) {
+        struct rp_pool_cache *p = &g_pcache[k];
+        if (!p->used || p->samp || id < p->base || id >= p->base + (int)p->n) continue;
+        const uint32_t slot = (uint32_t)(id - p->base);
+        if (p->wake) { p->wake[slot / 64] |= UINT64_C(1) << (slot % 64); p->wake_pending = 1; }
+        else p->backing_gen = 0;
+    }
+    if (g_pool_delta_on != 1) atomic_fetch_add_explicit(&g_pool_backing_gen, 1, memory_order_relaxed);
+}
 
 // 持 g_rmu：扫已读标记，记读时刻、认缺页，非 0 的字清回 0。池里第 i 张 = 各图像组表的 base + i（不同 base 的表都记：多记只会少收）
 static void pmark_scan_locked(uint64_t now) {
@@ -4535,6 +4567,7 @@ static void pmark_scan_locked(uint64_t now) {
             if (i >= lens[j]) continue;
             const int id = bases[j] + (int)i;
             if (id < 0 || id >= g_ntreg || !g_treg[id].ok) continue;
+            if (rd && !(g_pseen[id / 64] >> (id % 64) & 1)) { g_pseen[id / 64] |= UINT64_C(1) << (id % 64); pool_seen_wake_locked(id); }   // 读到才建：第一次读到
             struct rp_tex *x = nvn_hm_get(&g_by_serial, &g_treg[id].t.serial);
             if (!x) continue;
             x->read_ns = now;
@@ -4671,11 +4704,11 @@ void rp_res_tex_evict(nvn_gpu_cmd c) {
     static uint64_t pass;
     const uint64_t now = reclaim_now();
     g_sub_now_ns = now;
-    if (!nvn_gpu_mem_info) return;
     const uint64_t sub = rp_sub_serial();
     pthread_mutex_lock(&g_rmu);
     if (PIN_DEPTH()) { pthread_mutex_unlock(&g_rmu); return; }   // 有线程在无锁取视图窗口里：下一段再来
-    if (g_pmark && (!g_pmark_scan_ns || now - g_pmark_scan_ns >= 250000000ull || rp_tex_reclaim_clock)) { pmark_scan_locked(now); g_pmark_scan_ns = now; }
+    if (g_pmark) { pmark_scan_locked(now); g_pmark_scan_ns = now; }   // 每次提交都扫：读到才建的号下一次提交就补上（只扫组表长度那么多字）
+    if (!nvn_gpu_mem_info) { pthread_mutex_unlock(&g_rmu); return; }
     if (g_pmiss_pending) {   // 缺页：替身被读到的这一次换回整张（一份存储多个序号指着：换回后 pmiss 清掉，不重复换）
         g_pmiss_pending = 0;
         for (uint32_t i = 0; i < g_by_serial.cap; i++) { struct rp_tex *x = nvn_hm_val_at(&g_by_serial, i); if (x && x->pmiss && x->pbase && !proxy_back_locked(x)) g_pmiss_pending = 1; }
@@ -4740,6 +4773,7 @@ void rp_res_tex_evict(nvn_gpu_cmd c) {
 nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c, int samp, int base, uint32_t n, uint8_t dtt, uint8_t dcls, const char **why) {
     *why = NULL;
     if (!n || n >= 0xffff) { *why = "pool_length_unsupported"; return NULL; }
+    if (!samp) (void)rp_pool_mark_buf();   // 读到才建要已读位图：头一张图像组表之前就建好（建不出来 → 照旧全建）
     pthread_mutex_lock(&g_rmu);
     if (g_pool_delta_on < 0) g_pool_delta_on = nvn_gpu_pool_update && nvn_plat_flag("nvk_bindless_inc_sync", 1) != 0;
     const int incremental = g_pool_delta_on;
@@ -4783,6 +4817,8 @@ nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c, int samp, int base, uint32_t n, 
         do {
             before = rp_tex_afbc_generation();
             for (uint32_t i = 0; i < n; i++) {
+                pthread_mutex_lock(&g_rmu); const int build = pool_gate_build_locked(base + (int)i); pthread_mutex_unlock(&g_rmu);
+                if (!build) { items[i].state = NVN_GPU_POOL_EMPTY; items[i].resource.view = NULL; continue; }   // 读到才建（pool_gate_build_locked）
                 nvn_gpu_view v = rp_view_by_id_decl(base + (int)i, dtt, dcls, 0, c, NULL);
                 items[i].state = v ? NVN_GPU_POOL_READY : NVN_GPU_POOL_UNAVAILABLE;
                 items[i].resource.view = v;
@@ -4856,9 +4892,9 @@ void nvn_be_view_census(char *out, size_t n) {
         if (g_pcache[k].treg_gen != tg || g_pcache[k].ser_gen != rp_tex_ser_gen()) { pc_stale++; pc_stale_items += g_pcache[k].n; }
     }
     snprintf(out, n, "treg-views=%d vf-views=%d pinned=%d pin-tmp=%d pin-depth=%u pool-cache=%d/%llu stale=%d/%llu builds=%llu pool-build-storages=%llu"
-             " storages=%d by-serial=%u alias=%u alias-taken=%llu alias-dead=%llu",
+             " pool-read-skip=%llu pool-read-build=%s storages=%d by-serial=%u alias=%u alias-taken=%llu alias-dead=%llu",
              treg, vf, pinned, g_npin_tmp, PIN_DEPTH(), pc, (unsigned long long)pc_items, pc_stale, (unsigned long long)pc_stale_items,
-             (unsigned long long)g_pool_builds, (unsigned long long)g_pool_tex_made, g_built, g_by_serial.n, g_alias.n,
+             (unsigned long long)g_pool_builds, (unsigned long long)g_pool_tex_made, (unsigned long long)g_pool_gate_skip, g_pool_gate_off == 0 ? "on" : g_pool_gate_off > 0 ? "off" : "unset", g_built, g_by_serial.n, g_alias.n,
              (unsigned long long)g_alias_taken, (unsigned long long)g_alias_dead);
     pthread_mutex_unlock(&g_rmu);
 }
@@ -4896,7 +4932,7 @@ void rp_res_reset(void) {
     memset(g_fmt_caps, 0, sizeof g_fmt_caps);
     if (g_query_sampler) nvn_gpu_samp_release(g_query_sampler);
     if (g_pmark) nvn_gpu_buf_release(g_pmark, NULL, NULL);   // 整池已读标记（主机贴图副本回收一节）
-    g_pmark = NULL; g_pmark_failed = 0; g_pmark_scan_ns = g_pool_unmarked_ns = g_sub_now_ns = 0; g_pmiss_pending = 0; memset(&g_rc, 0, sizeof g_rc);
+    g_pmark = NULL; g_pmark_failed = 0; g_pmark_scan_ns = g_pool_unmarked_ns = g_sub_now_ns = 0; memset(g_pseen, 0, sizeof g_pseen); g_pool_gate_off = -1; g_pool_gate_skip = 0; g_pmiss_pending = 0; memset(&g_rc, 0, sizeof g_rc);
     g_query_sampler = NULL;
     treg_w_begin(); free(g_treg); __atomic_store_n(&g_treg, (treg_t *)NULL, __ATOMIC_RELAXED); __atomic_store_n(&g_ntreg, 0, __ATOMIC_RELAXED); treg_w_end();
     for (int i = 0; i < g_ntreg_old; i++) free(g_treg_old[i]);
