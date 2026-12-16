@@ -30,6 +30,7 @@ static int proc_ent_has(const char *key) {
 }
 
 int s2a_iml_third_party(void);   // ios/iml_text.m：第三方 / 通配描述文件重签 → .thirdParty 措辞
+int s2a_iml_app(void);           // ios/iml_text.m：独立 App（一 App 一游戏）→ .app 措辞
 #define IML_KEY "com.apple.developer.kernel.increased-memory-limit"
 #define GIB (double)(1ull << 30)
 
@@ -113,7 +114,8 @@ void s2a_iml_probe_check(void) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
                 if (diag_will_ask() || !s2a_iml_claim()) return;
                 void s2a_dprompt_notice(NSString *title, NSString *body, double delay, double seconds);
-                if (s2a_iml_third_party()) s2a_dprompt_notice(S2AL(@"iml.lost.title.thirdParty"), S2AL(@"iml.lost.body.thirdParty"), 0, 15);
+                if (s2a_iml_app()) s2a_dprompt_notice(S2AL(@"iml.lost.title.app"), S2AL(@"iml.lost.body.app"), 0, 15);   // 独立 App：没有「续签 S2Arm」，说这款怎么重装（ios/iml_text.m）
+                else if (s2a_iml_third_party()) s2a_dprompt_notice(S2AL(@"iml.lost.title.thirdParty"), S2AL(@"iml.lost.body.thirdParty"), 0, 15);
                 else s2a_dprompt_notice(S2AL(@"iml.lost.title"), S2AL(@"iml.lost.body"), 0, 15);
             });
     }

@@ -14,3 +14,11 @@ void s2a_iml_text_test_prov(int (*f)(char *, size_t, char *, size_t)) { g_ids = 
 // 1 = 第三方 / 通配描述文件重签
 int s2a_iml_third_party(void) { char team[64] = "", appid[512] = ""; return g_ids(team, sizeof team, appid, sizeof appid) == 1; }
 
+// 独立 App（一 App 一游戏：包里只有一款且程序在包里，runtime/src/launchctx.c s2a_launch_ctx_single_game，同自检页 s2a_selfcheck_app_body）（12-16 #3267 后续 D-QYV4 / D-KEWS）：
+//   手机上没有 S2Arm，也就没有「续签 S2Arm」那一格，通用 / 第三方措辞里那条路玩家走不了。调用点改用 <键>.app（键照旧写字面量）：
+//   说「这个 App 签名时没带」+ 自检页同一套下一步（证书发放人给这款的 App ID 开启 / 电脑上的 S2Arm 改用 Apple ID 签名再对这款点「推到 iPhone」）。
+//   独立 App 先于第三方判：第三方那句点名的是「重签了 S2Arm」，独立 App 的正文已含证书发放人那一路
+int s2a_launch_ctx_single_game(const char *bundle_dir, char *gid, size_t gid_n);   // runtime/src/launchctx.c（单测给替身）
+const char *s2a_launch_ctx_bundle_dir(void);
+int s2a_iml_app(void) { char g[17]; return s2a_launch_ctx_single_game(s2a_launch_ctx_bundle_dir(), g, sizeof g) != 0; }
+
