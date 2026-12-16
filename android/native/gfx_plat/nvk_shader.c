@@ -877,7 +877,8 @@ static const uint8_t *stage_key(unsigned st);
 //   表满（未接 ubo_handle_need_table_full）的那几份同样永远编不出来。4096 项 × 约 200 字节 ≈ 0.8 MB（静态区，换局清零）；
 //   查找遇到空格就停，表稀疏时没登记的着色器探测一两步就返回
 enum { UBO_NEED_SLOTS = 4096, UBO_NEED_PROBE = 64, UBO_NEED_COORDS = 64 };
-struct ubo_need { uint8_t key[8], st, used, n; struct { uint16_t word; uint8_t cbuf; } c[UBO_NEED_COORDS]; };
+// len_mask：这份着色器要句柄数组长度（QueryTextureArrayLengthFromBuffer）的用户常量缓冲槽，位 i = cbuf 3+i；同样按编译器报缺学（见 ubo_len_mask）
+struct ubo_need { uint8_t key[8], st, used, n; uint16_t len_mask; struct { uint16_t word; uint8_t cbuf; } c[UBO_NEED_COORDS]; };
 static struct ubo_need g_ubo_need[UBO_NEED_SLOTS];
 static unsigned g_ubo_need_n;     // 有坐标的项数：0 时 input_sig / fill_facts 一步不多走（绝大多数游戏）
 static int g_ubo_learned;         // 本次现编学到了新坐标（resolve_slow 据此当场重编一次）
@@ -962,11 +963,23 @@ static int ubo_need_learn(const char *summary, const uint8_t (*keys)[8], int nst
     if (!summary || !strstr(summary, "\"code\":\"MISSING_FACT\"")) return 0;
     const char *m = strstr(summary, " has no source (stage=");
     if (!m) return 0;
+    static const char lq[] = "QueryTextureArrayLengthFromBuffer";
+    const int len_query = (size_t)(m - summary) >= sizeof lq - 1 && !memcmp(m - (sizeof lq - 1), lq, sizeof lq - 1);
     m += strlen(" has no source (stage=");
     int st = !strncmp(m, "vs,", 3) ? 0 : !strncmp(m, "fs,", 3) ? 1 : !strncmp(m, "gs,", 3) ? 2 :
              !strncmp(m, "tcs,", 4) ? 3 : !strncmp(m, "tes,", 4) ? 4 : !strncmp(m, "cs,", 3) ? 5 : -1;
     const size_t nlen = (st == 3 || st == 4) ? 4u : 3u;
     unsigned word = 0; int cbuf = 0; char close = 0;
+    if (len_query) {   // 句柄数组长度：学 (阶段, 槽)，之后这份着色器的请求带上这个槽的绑定字节数 ÷ 8
+        if (st < 0 || st >= nst || !(st_mask >> st & 1u) || sscanf(m + nlen, "slot=%d%c", &cbuf, &close) != 2 || close != ')') return 0;
+        if (cbuf < 3 || cbuf > 18) return 0;
+        struct ubo_need *e = ubo_need_at(st, keys[st], 1);
+        if (!e) { red1("ubo_handle_need_table_full", "着色器的常量缓冲句柄坐标表满"); return 0; }
+        if (e->len_mask >> (cbuf - 3) & 1u) return 0;
+        e->len_mask |= (uint16_t)(1u << (cbuf - 3));
+        atomic_fetch_add_explicit(&g_ubo_learnt, 1, memory_order_relaxed);
+        return 1;
+    }
     if (st < 0 || st >= nst || !(st_mask >> st & 1u) || sscanf(m + nlen, "handle=%u,cbufSlot=%d%c", &word, &cbuf, &close) != 3 || close != ')') return 0;
     if (cbuf < 3 || cbuf > 18 || word >= 0x10000 / 4) return 0;
     struct ubo_need *e = ubo_need_at(st, keys[st], 1);
@@ -1011,6 +1024,15 @@ static void ubo_need_seed(int st, const uint8_t key[8]) {
     }
     atomic_fetch_add_explicit(&g_ubo_seeded, (uint64_t)n, memory_order_relaxed);
 }
+// 句柄数组长度（QueryTextureArrayLengthFromBuffer = 用户常量缓冲绑定字节数 ÷ 8，Ryujinx 口径）只给学过的槽（ubo_need_learn 的 len_mask）：
+//   请求、规范身份、快路摘要三处同一个口径。不学、每份程序都带所有槽的绑定字节数的话，几乎所有程序（都绑常量缓冲）的身份
+//   逐字节换新、已有缓存全部作废，同一份着色器绑定范围一变就再拆一份程序；Ryujinx 也只按真查过的槽记特化状态。
+static uint16_t ubo_len_mask(int st) {
+    if (!g_ubo_need_n) return 0;
+    const struct ubo_need *e = ubo_need_at(st, stage_key((unsigned)st), 0);
+    return e ? e->len_mask : 0;
+}
+static uint32_t ubo_len_bytes(int st, int i) { const uint64_t sz = rp_S.ubo[st][i].size; return (uint32_t)(sz > 0x10000u ? 0x10000u : sz); }   // 与绑定侧 cbuf_len 同一个 64 KiB 上限
 static const char *ubo_st_name(int st) { return st == 0 ? "vs" : st == 1 ? "fs" : st == 2 ? "gs" : st == 3 ? "tcs" : st == 4 ? "tes" : "cs"; }   // 用户常量缓冲句柄表里的阶段号（NVN 阶段）→ 编译器的阶段名
 // 常量缓冲 cbuf（c3 起 = 用户槽 cbuf − 3）字下标 word 处的句柄 → 贴图号。-1 = 槽没绑 / 越界 / 不在登记过的池里
 static long ubo_tex_id(int st, unsigned cbuf, unsigned word) {
@@ -1205,11 +1227,11 @@ static void fill_facts(const struct rp_shader_req *q, const struct s2a_direct_co
     for (int i = 0; i < 8; i++) g->fragment_output_types[i] = i < q->rt_count && q->rt_format[i] ? num_type(q->rt_format[i], 0) : "Float";
     for (int st = 0; st < nst; st++) if (stages & (1u << st)) {
         uint32_t m = 0;
+        const uint16_t lm = ubo_len_mask(st);
         for (int i = 0; i < 16; i++) {
-            const uint64_t sz = rp_S.ubo[st][i].size;
-            if (!sz) continue;
+            if (!rp_S.ubo[st][i].size) continue;
             m |= 1u << i;
-            f->ubo_bytes[st][i] = (uint32_t)(sz > 0x10000u ? 0x10000u : sz);   // 与绑定侧 cbuf_len 同一个 64 KiB 上限
+            if (lm >> i & 1u) f->ubo_bytes[st][i] = ubo_len_bytes(st, i);   // 只给学过要句柄数组长度的槽（见 ubo_len_mask）
         }
         f->ubo_use[st] = m << 3;   // 用户常量缓冲从 c3 起
     }
@@ -3943,9 +3965,10 @@ static uint64_t input_sig(const struct rp_shader_req *q, const struct s2a_direct
     for (uint32_t active = stages; active; active &= active - 1) {
         const int st = __builtin_ctz(active);
         uint32_t m = 0;
+        const uint16_t lm = ubo_len_mask(st);
         for (int i = 0; i < 16; i++) if (rp_S.ubo[st][i].size) {
             m |= 1u << i;
-            MIX((uint32_t)(rp_S.ubo[st][i].size > 0x10000u ? 0x10000u : rp_S.ubo[st][i].size));   // QueryTextureArrayLengthFromBuffer 的按槽长度进请求 / 身份
+            if (lm >> i & 1u) MIX(ubo_len_bytes(st, i));   // 学过要句柄数组长度的槽：绑定字节数进请求 / 身份，摘要同口径（见 ubo_len_mask）
         }
         MIX(m);
     }
@@ -4715,9 +4738,9 @@ static uint64_t compute_input_sig(const struct s2a_direct_compile_context *pc) {
     #define MIX(v) do { h ^= (uint64_t)(v); h *= 1099511628211ull; } while (0)
     MIX(0xC5C5C5C5C5C5C5C5ull); MIX(s2a_source_epoch());   // 来源登记冲突会毒化短键并推进代际；命中快表前也必须失效。
     { uint64_t k; memcpy(&k, rp_S.skey[5], 8); MIX(k); }
-    { uint32_t m = 0; for (int i = 0; i < 16; i++) if (rp_S.ubo[5][i].size) {
+    { uint32_t m = 0; const uint16_t lm = ubo_len_mask(5); for (int i = 0; i < 16; i++) if (rp_S.ubo[5][i].size) {
         m |= 1u << i;
-        MIX((uint32_t)(rp_S.ubo[5][i].size > 0x10000u ? 0x10000u : rp_S.ubo[5][i].size));   // QueryTextureArrayLengthFromBuffer 的按槽长度进请求 / 身份
+        if (lm >> i & 1u) MIX(ubo_len_bytes(5, i));   // 同图形：只有学过的槽（见 ubo_len_mask）
     } MIX(m); }
     { int un = 0; for (int i = 0; i < 16; i++) if (rp_S.ssbo[5][i].addr && pc->storage_buffer_offset_alignment && rp_S.ssbo[5][i].addr % pc->storage_buffer_offset_alignment) un = 1; MIX(un); MIX(pc->storage_buffer_offset_alignment); }
     MIX(rp_S.tex_pool_n); MIX(rp_S.samp_pool_n); MIX(rp_S.tex_base);
@@ -4787,11 +4810,10 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
     g_failed_perm = 0;
     static struct s2a_record_dispatch_state st; memset(&st, 0, sizeof st);
     memcpy(st.keys[0], rp_S.skey[5], 8); st.stages = 32;
-    { uint32_t m = 0; for (int i = 0; i < 16; i++) {
-        const uint64_t sz = rp_S.ubo[5][i].size;
-        if (!sz) continue;
+    { uint32_t m = 0; const uint16_t lm = ubo_len_mask(5); for (int i = 0; i < 16; i++) {
+        if (!rp_S.ubo[5][i].size) continue;
         m |= 1u << i;
-        st.ubo_bytes[i] = (uint32_t)(sz > 0x10000u ? 0x10000u : sz);   // 与图形侧同一个 64 KiB 上限
+        if (lm >> i & 1u) st.ubo_bytes[i] = ubo_len_bytes(5, i);   // 同图形：只有学过的槽（见 ubo_len_mask）
     } st.ubo_use[5] = m << 3; }   // 用户常量缓冲从 c3 起
     st.tex_pool_n = (uint32_t)rp_S.tex_pool_n; st.samp_pool_n = (uint32_t)rp_S.samp_pool_n; st.tex_pool_seen = rp_S.tex_pool_n > 0; st.samp_pool_seen = rp_S.samp_pool_n > 0; st.tex_pool_base = rp_S.tex_base;
     // 贴图事实：计算阶段的 32 个组合槽，取法同图形（没绑过的槽读作池里的第 0 项）

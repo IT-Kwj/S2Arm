@@ -1017,6 +1017,30 @@ void main() {{
         print(f'PASS: {len(cases)} graphics image negative controls')
         return 0
 
+    if sys.argv[1:] == ['--ubo-len-mutants']:
+        # 负对照：句柄数组长度只给学过的槽（nvk_shader.c ubo_len_mask）。改回「所有槽都给」/ 不学 / 快路摘要不按学过的槽，各自必红
+        code = original.read_text()
+        variants = (
+            ('all-slots', '    if (!g_ubo_need_n) return 0;\n    const struct ubo_need *e = ubo_need_at(st, stage_key((unsigned)st), 0);\n    return e ? e->len_mask : 0;\n',
+             '    (void)st; return 0xffff;\n', 'a shader that never asked for a buffer length gets no length in its request'),
+            ('no-learn', '    if (len_query) {', '    if (0 && len_query) {', 'missing cs c6 length is learned and compiled in the same dispatch'),
+            ('cs-sig-every-slot', '        if (lm >> i & 1u) MIX(ubo_len_bytes(5, i));', '        (void)lm; MIX(ubo_len_bytes(5, i));',
+             "an unlearned slot's binding size changes nothing"),
+            ('gfx-sig-every-slot', '            if (lm >> i & 1u) MIX(ubo_len_bytes(st, i));', '            (void)lm; MIX(ubo_len_bytes(st, i));',
+             'unlearned vs c3 size change reuses the program'),
+        )
+        print('【负对照开始】', flush=True)
+        for name, before, after, expected in variants:
+            assert code.count(before) == 1, (name, 'mutation anchor')
+            path = out / ('ubo-len-mutant-' + name + '.c')
+            path.write_text(code.replace(before, after))
+            result = run('ubo-len-' + name, path)
+            assert result.returncode != 0 and 'FAIL: ' + expected in result.stderr, (name, f'returncode={result.returncode}', result.stdout[-2000:], result.stderr[-4000:])
+            print(f'{name}: expected assertion failure: {expected}', flush=True)
+        print('【负对照结束】', flush=True)
+        print(f'PASS: {len(variants)} buffer-length learning negative controls')
+        return 0
+
     if sys.argv[1:] == ['--cs-ubo-sampler-mutants']:
         # 负对照（#1594 片 10）：计算程序装载时把游戏 UBO 形态的类型 3 句柄放进程序的 usrc 表（build_compute 的 usrc_put），撤掉 / 改成对所有项都放，默认流程里的用例必红
         code = original.read_text()
@@ -1393,7 +1417,7 @@ void main() {{
         print(f'PASS: {len(changes)} negative controls')
         return 0
     if sys.argv[1:]:
-        raise ValueError('usage: nvk_shader_pool_test.py [--withdraw | --rs-frag | --lib-mask-mutants | --fact-wide-mutants | --gs-libpack-mutants | --lp-prepared | --lp-prepared-plain | --cs-libpack-mutants | --lp-gate-mutants | --compute-warm-mutants | --diag-mutants | --live-compile-mutants | --graphics-image-mutants | --cs-ubo-sampler-mutants]'
+        raise ValueError('usage: nvk_shader_pool_test.py [--withdraw | --ubo-len-mutants | --rs-frag | --lib-mask-mutants | --fact-wide-mutants | --gs-libpack-mutants | --lp-prepared | --lp-prepared-plain | --cs-libpack-mutants | --lp-gate-mutants | --compute-warm-mutants | --diag-mutants | --live-compile-mutants | --graphics-image-mutants | --cs-ubo-sampler-mutants]'
                          '（其余参数是 gs_compiler_chain_test.py / tbuf_compiler_chain_test.py 的子命令）')
     # 存储图像的声明（数值类 + SPIR-V Image Format）落程序记录：生产 sampled_decl，手搭 SPIR-V
     exe = out/'image-decl'

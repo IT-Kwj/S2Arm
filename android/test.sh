@@ -494,6 +494,7 @@ s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --fu-reflection
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --rs-frag
 # 计算程序装载：游戏 UBO 形态的类型 3 句柄进程序 usrc 表（#1594 片 10）：撤掉这一步、或对所有项都放，必红（真解析 + 生产 build_compute）
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --cs-ubo-sampler-mutants
+s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --ubo-len-mutants
 # Workgroup 共享字节核算的宿主件：OpTypeFloat/Int 词数分校、位宽负控、无共享变量零计数
 s2a_gate_step "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$android_dir/native/direct" -I "$repo_dir/graphics/third_party/spirv_cross" \
     "$android_dir/tests/t_spv_workgroup_bytes.c" -o "$out/spv-workgroup-bytes-test"

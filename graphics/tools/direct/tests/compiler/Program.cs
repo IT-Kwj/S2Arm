@@ -3244,6 +3244,10 @@ internal static unsafe class Program
             Check(vsMatrix.QueryTextureArrayLengthFromBuffer(4) == 2, "vs UBO length uses the vs entry for the same cbuf slot");
             Throws("MISSING_FACT", () => matrixAccessor.QueryTextureArrayLengthFromBuffer(5),
                 "an unlisted stage UBO length is a missing fact");
+            // 报缺原文带阶段和槽：宿主按 (阶段, 槽) 学（android nvk_shader.c ubo_need_learn 照这个格式解析）
+            try { matrixAccessor.QueryTextureArrayLengthFromBuffer(5); }
+            catch (DirectCompileException e)
+            { Check(e.Message == "QueryTextureArrayLengthFromBuffer has no source (stage=fs,slot=5)", "missing buffer length names stage and slot: " + e.Message); }
 
             // 反射到的 cbuf 句柄只有在同句柄直接事实存在时才放行：native 按 handleIndex
             // 找回同一个 NVN 组合槽；没有直接事实的 cbuf 句柄仍是未实现路径。

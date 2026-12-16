@@ -234,6 +234,7 @@ int rp_pool_find(uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *siz
     return addr >= lo && addr + len <= hi;
 }
 static int fake_ubo_missing;   // 1：请求里没有 (fs, 92, c3) 的事实就照真编译器报 MISSING_FACT
+static char fake_len_missing[16];   // "阶段:槽"（如 "cs:6"）：请求里没有这个槽的句柄数组长度就报 QueryTextureArrayLengthFromBuffer 缺事实（同编译器原文）
 static int fake_cs_ubo_missing;   // 1：计算请求里没有 (cs, 40, c6) 的事实就照真机那条报 MISSING_FACT（#1594 片 9）
 static int fake_cs_ubo_many;      // N > 0：计算请求要 (cs, 40 .. 40+N−1, c6) 全部 N 个事实，缺哪个先报哪个（真机编译器一次只报第一个缺的）
 static uint64_t fake_reg_generation;
@@ -264,6 +265,19 @@ static int32_t fake_compile(uint64_t session, uint64_t gen, s2a_direct_bytes req
     CHECK(req.bytes < sizeof captured, "request fits capture");
     if (req.bytes >= sizeof captured) return -1;
     memcpy(captured, req.data, (size_t)req.bytes); captured[req.bytes] = 0; compiler_calls++;
+    if (fake_len_missing[0]) {
+        char st[8] = ""; int slot = -1;
+        if (sscanf(fake_len_missing, "%7[^:]:%d", st, &slot) == 2) {
+            char pat[64]; snprintf(pat, sizeof pat, "\"%s\":{\"%d\":", st, slot);
+            const char *L = strstr(captured, "\"stageTextureBufferLengths\":{");
+            if (!L || !strstr(L, pat)) {
+                static char err[200];
+                int n = snprintf(err, sizeof err, "{\"schema\":\"s2a-direct-error-v1\",\"code\":\"MISSING_FACT\",\"message\":\"QueryTextureArrayLengthFromBuffer has no source (stage=%s,slot=%d)\"}", st, slot);
+                s2a_direct_bytes payload = {(const uint8_t *)err, (uint64_t)n};
+                (void)emit(sink, payload); return -1;
+            }
+        }
+    }
     if (fake_ubo_missing && !strstr(captured, "\"stage\":\"fs\",\"handle\":92,\"cbufSlot\":3,")) {
         static const char err[] = "{\"schema\":\"s2a-direct-error-v1\",\"code\":\"MISSING_FACT\",\"message\":\"QuerySamplerType has no source (stage=fs,handle=92,cbufSlot=3)\"}";
         s2a_direct_bytes payload = {(const uint8_t *)err, sizeof err - 1};
@@ -755,8 +769,9 @@ static void compute_fast_path_test(void) {
         if (!a) continue;
         int calls = compiler_calls; uint64_t hits = nvk_shader_cs_fast_hits();
         CHECK(hits == 0, "CS first dispatch is not a fast-path hit (reg_changes=%d)", rc_mode);
-        // 地址 / 句柄变了，编译请求读的输入没变：请求与身份逐字节不变，必须直接复用。
-        rp_S.ubo[5][0].addr = 0x2000;                                 // 只换地址（绑定字节数进请求，保持不变）
+        // 地址 / 长度 / 句柄变了，编译请求读的输入没变：请求与身份逐字节不变，必须直接复用。
+        //   长度：这份着色器没学过要句柄数组长度（ubo_len_mask 为 0），绑定字节数不进请求
+        rp_S.ubo[5][0].addr = 0x2000; rp_S.ubo[5][0].size = 128;      // 「有没有」不变
         rp_S.ssbo[5][0].addr = 0x30000; rp_S.ssbo[5][0].size = 1024;  // 仍按 16 对齐
         rp_S.ssbo[5][1].addr = 0x50000; rp_S.ssbo[5][1].size = 64;    // 多绑一个对齐的存储缓冲：不进请求
         rp_S.tex[5][0] = 79;                                          // 另一个句柄，格式 / 目标 / 深度同 78
@@ -777,7 +792,6 @@ static void compute_fast_path_test(void) {
         // 编译请求读的输入，每一项变了都必须重新走请求（编译器被调用、拿到新程序、不算命中）。
         CS_MISS("changed CS source key recompiles", memcpy(rp_S.skey[5], dig2, 8), memcpy(rp_S.skey[5], rp_S.skey[0], 8));
         CS_MISS("changed CS constant-buffer use recompiles", (rp_S.ubo[5][1].addr = 0x6000, rp_S.ubo[5][1].size = 32), (rp_S.ubo[5][1].addr = 0, rp_S.ubo[5][1].size = 0));
-        CS_MISS("changed CS constant-buffer length recompiles", (rp_S.ubo[5][0].size = 128), (rp_S.ubo[5][0].size = 64));
         CS_MISS("unaligned CS storage address recompiles", (rp_S.ssbo[5][2].addr = 0x70001, rp_S.ssbo[5][2].size = 16), (rp_S.ssbo[5][2].addr = 0, rp_S.ssbo[5][2].size = 0));
         CS_MISS("CS pool size update recompiles", bind_pools(101), bind_pools(100));
         CS_MISS("changed CS texture fact recompiles", rp_S.tex[5][3] = 77, rp_S.tex[5][3] = 0);
@@ -908,6 +922,43 @@ static void compute_fact_reuse_test(void) {
     memset(rp_S.ubo[5], 0, sizeof rp_S.ubo[5]); memset(rp_S.tex[5], 0, sizeof rp_S.tex[5]);
     rp_shader_reset();
 }
+
+// 句柄数组长度（QueryTextureArrayLengthFromBuffer = 用户常量缓冲绑定字节数 ÷ 8）只给学过的槽（nvk_shader.c ubo_len_mask）：
+//   编译器按 (阶段, 槽) 报缺 → 宿主学到 → 同一笔当场重编，请求只带学过的那个槽；没学过的槽绑定大小怎么变，请求、身份、快路摘要都不变
+//   （否则几乎所有程序都因为绑了常量缓冲而换身份、旧缓存全部作废，绑定范围一变又拆一份程序）。期望值按 160 字节 ÷ 8 = 20、80 ÷ 8 = 10 手算。
+static void compute_ubo_len_learn_test(void) {
+    const struct rp_prog *a = NULL, *b = NULL;
+    rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset(); source();
+    fake_cs_success = 1; separate_fixture = 1; fake_reg_changes = 0; fake_compile_error = NULL; fake_len_missing[0] = 0;
+    compiler_calls = cs_loads = 0; captured[0] = 0; reject_lines[0] = 0;
+    bind_pools(100);
+    rp_S.ubo[5][0].addr = 0x2000; rp_S.ubo[5][0].size = 64;    // c3：这份着色器不读句柄数组
+    rp_S.ubo[5][3].addr = 0x4000; rp_S.ubo[5][3].size = 160;   // c6：20 个句柄
+    CHECK(rp_shader_resolve_compute(&a) == 0 && a && compiler_calls == 1 && !strstr(captured, "stageTextureBufferLengths"),
+          "a shader that never asked for a buffer length gets no length in its request (calls=%d)", compiler_calls);
+    rp_shader_reset(); compiler_calls = 0; captured[0] = 0; nvn_unimpl_reset();
+    snprintf(fake_len_missing, sizeof fake_len_missing, "cs:6");
+    CHECK(rp_shader_resolve_compute(&a) == 0 && a && compiler_calls == 2, "missing cs c6 length is learned and compiled in the same dispatch (calls=%d red=%s)", compiler_calls, last_red);
+    CHECK(strstr(captured, "\"stageTextureBufferLengths\":{\"cs\":{\"6\":20}}") != NULL, "retry carries exactly the learned c6 length 20: %s", strstr(captured, "stageTextureBufferLengths") ? strstr(captured, "stageTextureBufferLengths") : "(none)");
+    CHECK(nvn_unimpl_count("shader", "compute_compile_failed") == 0 && !reject_lines[0], "a rejection that only taught a length is a learning step, not a red");
+    int calls = compiler_calls;
+    CHECK(rp_shader_resolve_compute(&b) == 0 && b == a && compiler_calls == calls, "same lengths reuse the program (calls=%d)", compiler_calls - calls);
+    uint64_t hits = nvk_shader_cs_fast_hits();
+    rp_S.ubo[5][0].size = 128;   // 没学过的槽换大小
+    CHECK(rp_shader_resolve_compute(&b) == 0 && b == a && compiler_calls == calls && nvk_shader_cs_fast_hits() == hits + 1,
+          "an unlearned slot's binding size changes nothing: fast-path hit, no compile (calls=%d)", compiler_calls - calls);
+    rp_S.ubo[5][3].size = 80;    // 学过的槽换大小 → 10 个句柄，重编
+    captured[0] = 0;
+    CHECK(rp_shader_resolve_compute(&b) == 0 && b && b != a && compiler_calls == calls + 1 &&
+          strstr(captured, "\"stageTextureBufferLengths\":{\"cs\":{\"6\":10}}") != NULL, "the learned slot's new size recompiles with length 10 (calls=%d)", compiler_calls - calls);
+    rp_S.ubo[5][3].size = 160;
+    CHECK(rp_shader_resolve_compute(&b) == 0 && b == a && compiler_calls == calls + 1, "back to 160 bytes reuses the first program (calls=%d)", compiler_calls - calls);
+    rp_shader_reset(); compiler_calls = 0;
+    CHECK(rp_shader_resolve_compute(&b) == 0 && b && compiler_calls == 2, "session reset forgets learned lengths (calls=%d)", compiler_calls);
+    fake_len_missing[0] = 0; fake_cs_success = 0; separate_fixture = 0; fake_reg_changes = 1;
+    memset(rp_S.ubo[5], 0, sizeof rp_S.ubo[5]);
+    rp_shader_reset();
+}
 // 句柄在计算阶段用户常量缓冲里的贴图（#1594 片 9，图形那条是片 4 的 graphics_ubo_handle_fact_test）：
 //   编译器按 (cs, 字 40, c6) 报缺事实 → 宿主读 c6（用户槽 3 = rp_S.ubo[5][3]）第 40 字 → 贴图号 → 补事实当场重编。
 //   之前计算阶段不认这条（ubo_need_learn 只认 vs / fs / gs）：同一份着色器每次派发都被拒，整笔派发被 compute_program_unresolved 跳掉。
@@ -938,16 +989,11 @@ static void compute_ubo_handle_fact_test(void) {
     CHECK(cs_ubo_fact_in_request("2d", 0), "recompile carries texture 77's unnormalized fact");
     ubo_mem[40] = 79;   // 79 与 78 事实相同：回到第一份程序，不重编（按事实认，不按句柄认）
     CHECK(rp_shader_resolve_compute(&b) == 0 && b == a && compiler_calls == calls + 1, "same facts as 78 reuse the first program (calls=%d)", compiler_calls - calls);
-    // 反例：句柄字读不到（槽长度盖不住第 40 字）→ 不给事实：长度进了身份，换长度后按新身份编一次（仍缺事实被拒），再取同一长度命中失败项，不循环
+    // 反例：句柄字读不到（槽长度盖不住第 40 字）→ 不给事实：请求与第一次缺事实那份逐字节相同，命中那份失败项，不编、不猜、不循环
     rp_S.ubo[5][3].size = 40 * 4;
     const int before = compiler_calls; captured[0] = 0; nvn_unimpl_reset();
-    CHECK(rp_shader_resolve_compute(&b) == -1 && compiler_calls == before + 1 && captured[0] &&
-          strstr(captured, "\"stageTextureBufferLengths\":{\"cs\":{\"6\":20}}") != NULL,
-          "unreadable cs handle word compiles fact-less once under its new length identity (calls=%d captured=%d)", compiler_calls - before, captured[0] != 0);
+    CHECK(rp_shader_resolve_compute(&b) == -1 && compiler_calls == before && !captured[0], "unreadable cs handle word reuses the fact-less failure (calls=%d)", compiler_calls - before);
     CHECK(nvn_unimpl_count("shader", "ubo_handle_unreadable") >= 1, "unreadable cs handle word is reported by name, not skipped silently");
-    const int after_fail = compiler_calls; captured[0] = 0;
-    CHECK(rp_shader_resolve_compute(&b) == -1 && compiler_calls == after_fail && !captured[0],
-          "same unreadable cs handle word reuses the fact-less failure (calls=%d)", compiler_calls - after_fail);
     // 换局清表：同样的输入要重新学（两次编译）
     rp_shader_reset(); rp_S.ubo[5][3].size = sizeof ubo_mem; ubo_mem[40] = 78; compiler_calls = 0;
     CHECK(rp_shader_resolve_compute(&b) == 0 && b && compiler_calls == 2, "session reset forgets learned cs coordinates (calls=%d)", compiler_calls);
@@ -2261,6 +2307,40 @@ static int ubo_fact_in_request(const char *sampler, int normalized) {
     const char *t = p ? strstr(p, type) : NULL, *n = p ? strstr(p, norm) : NULL;
     return end && t && t < end && n && n < end;
 }
+// 图形版（口径同 compute_ubo_len_learn_test）：片元学 c3 的句柄数组长度；顶点同号槽没学过，换大小不重编。368 字节 ÷ 8 = 46、160 ÷ 8 = 20
+static void graphics_ubo_len_learn_test(void) {
+    rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset();
+    uint8_t keys[2][8]; for (unsigned st = 0; st < 2; st++) gs_source(st, 0, keys[st]);
+    memset(&gs_program, 0, sizeof gs_program); gs_program.magic = MAGIC('P','R','O','G');
+    gs_program.serial = 951; gs_program.nstage = 2;
+    memset(gs_stages, 0xff, sizeof gs_stages); memset(gs_keys, 0, sizeof gs_keys);
+    for (unsigned st = 0; st < 2; st++) { gs_stages[st] = (uint8_t)st; memcpy(gs_keys[st], keys[st], 8); }
+    gs_keys_ok = 3; p_bind_program_id bind = {&gs_program, gs_program.serial, 0x1f, 0};
+    CHECK(rp_state_op(OP_BIND_PROGRAM, &bind, sizeof bind + 8), "length fixture binds");
+    bind_pools(100); separate_fixture = 1; fake_reg_changes = 0;
+    fake_gs_success = 1; fake_gs_result_mode = 1; fake_ubo_missing = 0;
+    snprintf(fake_len_missing, sizeof fake_len_missing, "fs:3");
+    rp_S.ubo[0][0].addr = 0x2000; rp_S.ubo[0][0].size = 64;    // 顶点 c3：没学过
+    rp_S.ubo[1][0].addr = 0x4000; rp_S.ubo[1][0].size = 368;   // 片元 c3：46 个句柄
+    struct rp_shader_req q = {0}; q.prim = 4; const struct rp_prog *p = NULL, *first = NULL;
+    compiler_calls = 0; captured[0] = 0; reject_lines[0] = 0;
+    CHECK(!rp_shader_resolve(&q, &first) && first && compiler_calls == 2, "missing fs c3 length is learned and compiled in the same draw (calls=%d red=%s)", compiler_calls, last_red);
+    CHECK(strstr(captured, "\"stageTextureBufferLengths\":{\"fs\":{\"3\":46}}") != NULL, "retry carries exactly the learned fs c3 length 46");
+    CHECK(nvn_unimpl_count("shader", "compile_failed") == 0 && !reject_lines[0], "a rejection that only taught a length is a learning step, not a red");
+    int calls = compiler_calls;
+    CHECK(!rp_shader_resolve(&q, &p) && p == first && compiler_calls == calls, "same lengths reuse the program (calls=%d)", compiler_calls - calls);
+    const uint64_t hits = nvk_shader_gfx_fast_hits();
+    rp_S.ubo[0][0].size = 256;   // 顶点同号槽换大小：没学过，不进请求 / 身份 / 快路摘要
+    CHECK(!rp_shader_resolve(&q, &p) && p == first && compiler_calls == calls && nvk_shader_gfx_fast_hits() == hits + 1,
+          "unlearned vs c3 size change reuses the program on the fast path (calls=%d hits=+%llu)", compiler_calls - calls, (unsigned long long)(nvk_shader_gfx_fast_hits() - hits));
+    rp_S.ubo[1][0].size = 160;   // 学过的片元槽换大小 → 20 个句柄，重编
+    captured[0] = 0;
+    CHECK(!rp_shader_resolve(&q, &p) && p && p != first && compiler_calls == calls + 1 &&
+          strstr(captured, "\"stageTextureBufferLengths\":{\"fs\":{\"3\":20}}") != NULL, "learned fs c3 size change recompiles with length 20 (calls=%d)", compiler_calls - calls);
+    fake_len_missing[0] = 0; fake_gs_success = 0; fake_gs_result_mode = 0; separate_fixture = 0; fake_reg_changes = 1;
+    memset(rp_S.ubo[0], 0, sizeof rp_S.ubo[0]); memset(rp_S.ubo[1], 0, sizeof rp_S.ubo[1]);
+    rp_shader_reset();
+}
 static void graphics_ubo_handle_fact_test(void) {
     rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset();
     uint8_t keys[2][8]; for (unsigned st = 0; st < 2; st++) gs_source(st, 0, keys[st]);
@@ -2287,16 +2367,11 @@ static void graphics_ubo_handle_fact_test(void) {
     CHECK(ubo_fact_in_request("2d", 0), "recompile carries texture 77's unnormalized fact");
     ubo_mem[92] = 79;   // 79 与 78 事实相同：回到第一份程序，不重编
     CHECK(!rp_shader_resolve(&q, &p) && p == first && compiler_calls == 3, "same facts as 78 reuse the first program (calls=%d)", compiler_calls);
-    // 反例：句柄字读不到（槽长度不够盖住第 92 字）→ 不给事实：长度进了身份，换长度后按新身份编一次（仍缺事实被拒），再取同一长度命中失败项，不循环
+    // 反例：句柄字读不到（槽长度不够盖住第 92 字）→ 不给事实：请求与第一次缺事实那份逐字节相同，命中那份失败项，不编、不猜、不循环
     rp_S.ubo[1][0].size = 92 * 4;
     int before = compiler_calls; captured[0] = 0;
-    CHECK(rp_shader_resolve(&q, &p) == -1 && compiler_calls == before + 1 && captured[0] &&
-          strstr(captured, "\"stageTextureBufferLengths\":{\"fs\":{\"3\":46}}") != NULL,
-          "unreadable handle word compiles fact-less once under its new length identity (calls=%d captured=%d)", compiler_calls - before, captured[0] != 0);
+    CHECK(rp_shader_resolve(&q, &p) == -1 && compiler_calls == before && !captured[0], "unreadable handle word reuses the fact-less failure (calls=%d)", compiler_calls - before);
     CHECK(nvn_unimpl_count("shader", "ubo_handle_unreadable") >= 1, "unreadable handle word is reported by name, not skipped silently");
-    int after_fail = compiler_calls; captured[0] = 0;
-    CHECK(rp_shader_resolve(&q, &p) == -1 && compiler_calls == after_fail && !captured[0],
-          "same unreadable handle word reuses the fact-less failure (calls=%d)", compiler_calls - after_fail);
     // 换局清表：同样的输入要重新学（两次编译）
     rp_shader_reset(); rp_S.ubo[1][0].size = sizeof ubo_mem; ubo_mem[92] = 78; compiler_calls = 0;
     CHECK(!rp_shader_resolve(&q, &p) && p && compiler_calls == 2, "session reset forgets learned coordinates (calls=%d)", compiler_calls);
@@ -4233,6 +4308,7 @@ int main(int argc, char **argv) {
     graphics_alias_fact_test(1);
     graphics_alias_fact_bg_test(1);
     graphics_ubo_handle_fact_test();
+    graphics_ubo_len_learn_test();
     graphics_reject_context_test();
     query_sampler_test();
     compute_pool_test();
@@ -4430,6 +4506,7 @@ int main(int argc, char **argv) {
     compute_default_fact_test();
     compute_fact_reuse_test();
     compute_ubo_handle_fact_test();
+    compute_ubo_len_learn_test();
     compute_ubo_many_coords_test();
     last_table_test();
     gs_request_test();
