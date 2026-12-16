@@ -475,6 +475,16 @@ static void run(void) {
             CHECK(mean >= target_ms * .90, "%s 真实时钟：%d 周期 %.3f ms、均值 %.3f ms；期望 ≥ %.3f ms 的九成（只判下沿，上沿看限帧器读数）", frontend, samples, elapsed_ms, mean, target_ms);
             // 慢调度注入那一格：先证注入真生效（均值确实超出旧判据的 1.3 倍上沿，旧判据在这里必红），上面的计数判据照样要绿
             if (slow_ms()) CHECK(mean > target_ms * 1.30, "慢调度注入生效：每帧多花 %d ms，均值 %.3f ms > %.3f ms（旧墙钟上沿判据在这里会红）", slow_ms(), mean, target_ms * 1.30);
+        } else if (target_ms > 0 && !strcmp(frontend, "nvn") && hz > 0 && !nvn_be_link_active()) {
+            // NVN 原生节拍（交换间隔 ≥ 1、刷新率 > 0）、没有显示链接：节拍同样由取图里的节拍器睡出来，墙钟上沿同样量的是机器快不快
+            //   （12-16 门禁机负载下本测进程自己每帧卡 127–134 ms，nvn itv1 hz60 均值 23.77 ms > 1.3 倍判红、复跑绿，守望派单）。
+            //   照上面上限那支的做法：按节拍器自己的决定判——窗口里每帧都做过节拍决定、用的周期 = 目标周期（期望由参数算出：hz / 间隔，
+            //   不读被测实现；留 1 µs 取整）；墙钟只留下沿（负载只会让它更慢；节拍器被拿掉时均值远低于周期）。
+            uint64_t want = (uint64_t)(target_ms * 1e6 + .5), n = nv_pace1 - nv_pace0;
+            CHECK(n == (uint64_t)samples, "nvn 原生节拍：计时窗口 %d 帧里节拍器做过决定 %llu 帧（期望每帧都做）", samples, (unsigned long long)n);
+            CHECK(nv_period + 1000 >= want && nv_period <= want + 1000, "nvn 原生节拍：节拍器用的周期 %llu ns，期望 %.3f ms", (unsigned long long)nv_period, target_ms);
+            CHECK(mean >= target_ms * .90, "%s 真实时钟：%d 周期 %.3f ms、均值 %.3f ms；期望 ≥ %.3f ms 的九成（只判下沿，上沿看节拍器读数）", frontend, samples, elapsed_ms, mean, target_ms);
+            if (slow_ms()) CHECK(mean > target_ms * 1.30, "慢调度注入生效：每帧多花 %d ms，均值 %.3f ms > %.3f ms（旧墙钟上沿判据在这里会红）", slow_ms(), mean, target_ms * 1.30);
         } else CHECK(target_ms ? mean >= target_ms * .90 && mean <= target_ms * 1.30 : mean < 5,
             "%s 真实时钟：%d 周期 %.3f ms、均值 %.3f ms；期望 %.3f ms（上限0/无原生节拍时 <5 ms）", frontend, samples, elapsed_ms, mean, target_ms);
         if (windowed) {
