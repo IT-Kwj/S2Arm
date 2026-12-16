@@ -146,6 +146,18 @@ static class T {
         Check(ProgramPick.Pick(0, i => 0, 0) == -1, "清单里没有这类内容 → -1");
         Check(ProgramPick.Count(new[] { 0, 1 }) == 2 && ProgramPick.Count(new[] { 1, 0, 3 }) == 2 && ProgramPick.Count(new[] { 1 }) == 0 && ProgramPick.Count(new[] { 0, -1 }) == 1,
             "支数 = 序号从 0 起连续段：{0,1}→2、{1,0,3}→2、{1}→0、{0,读不出}→1");
+        // 更新新加的子程序（12-15 #3254：本体清单只有序号 0，更新 1.1.3 清单 0 / 1 都有、序号 1 是完整程序、没有资源分区）。期望按规则手写：
+        //   本体有 → 本体 + 叠更新；本体没有、更新有、不是差分 → 单用更新、不叠；更新是差分 → 缺本体报红；两边都没有 → 报红；只在要单用更新时才读头
+        calls = 0; var s1 = ProgramPick.Source("b0", "p0", () => { calls++; return true; }, 0);
+        Check(s1 == ("b0", "p0", null) && calls == 0, "子程序来源：本体有 → 本体 + 叠更新，不读更新头");
+        var s2 = ProgramPick.Source(null, "p1", () => false, 1);
+        Check(s2.Prog == "p1" && s2.Patch == null && s2.Err == null, "子程序来源：本体没有、更新里是完整一份 → 单用更新、不叠");
+        var s3 = ProgramPick.Source(null, "p1", () => true, 1);
+        Check(s3.Prog == null && s3.Err != null && s3.Err.Contains("缺本体"), "子程序来源：本体没有、更新里是差分段 → 缺本体报红");
+        var s4 = ProgramPick.Source(null, null, () => false, 2);
+        Check(s4.Prog == null && s4.Err != null, "子程序来源：两边都没有 → 报红");
+        // 支数按本体 ∪ 更新算：本体 {0}、更新 {0,1} → 2（#3254 1.1.3）；本体 {0}、更新 {0}（1.0.8 单程序）→ 1
+        Check(ProgramPick.Count(new[] { 0, 0, 1 }) == 2 && ProgramPick.Count(new[] { 0, 0 }) == 1, "支数：本体 {0} ∪ 更新 {0,1} → 2；本体 {0} ∪ 更新 {0} → 1");
         Console.WriteLine($"{(fails == 0 ? "✓" : "✗")} nx_unpack NCZ：{checks} 项，不通 {fails}");
         NczCore.CleanupAll();
         return fails == 0 ? 0 : 1;
