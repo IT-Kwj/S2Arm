@@ -81,6 +81,8 @@ static atomic_int g_burst_logs, g_burst_flag = 1;   // NVK_TEST_BURST：成批�
 static _Atomic uint64_t g_pipe_recorded;            // 桩 nvk_pipe_warm_stats.recorded（本局新收管线配方累计）
 static _Atomic uint64_t g_prog_changed, g_prog_touch; // 桩 nvk_prog_warm_stats.changed（载荷变更）/ 额外的 recorded（只碰热度的使用）
 static _Atomic int64_t g_burst_first_ms;            // 第一行「成批新配方提前落盘」的单调钟毫秒（0 = 没有）
+static atomic_int g_draw_save_logs;                 // 「绘制路径新建后清单提前落盘」行数
+static _Atomic int64_t g_draw_save_first_ms;        // 其第一行的单调钟毫秒
 static atomic_int g_creation_feedback_reported, g_cache_lane_reported;
 static atomic_int g_alias_published[256];
 static atomic_int g_pipe_rc1_count;
@@ -138,6 +140,11 @@ void nvn_plat_log(int level, const char *cls, const char *text) {
         struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
         int64_t zero = 0; atomic_compare_exchange_strong(&g_burst_first_ms, &zero, (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
         atomic_fetch_add(&g_burst_logs, 1);
+    }
+    if (text && strstr(text, "nvk warm 绘制路径新建后清单提前落盘")) {
+        struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+        int64_t zero = 0; atomic_compare_exchange_strong(&g_draw_save_first_ms, &zero, (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+        atomic_fetch_add(&g_draw_save_logs, 1);
     }
     if (text && strstr(text, "nvk cache_lane phase=periodic"))
         atomic_fetch_add(&g_periodic_lane_logs, 1);
@@ -697,6 +704,7 @@ static void t_plc(const char *mode) {
     atomic_store(&g_plc_created, 0); atomic_store(&g_plc_committed, 0); atomic_store(&g_plc_kicks, 0);
     atomic_store(&g_plc_first_kick_ms, 0); atomic_store(&g_plc_busy, !strcmp(mode, "plcbusy"));
     atomic_store(&g_plc_draw, 0); atomic_store(&g_plc_feed_stop, 0);
+    atomic_store(&g_draw_save_logs, 0); atomic_store(&g_draw_save_first_ms, 0);
     const int feed = !strcmp(mode, "plcmix") || !strcmp(mode, "plcwarm"), trickle = !strcmp(mode, "plctrickle");
     pthread_t feeder;
     const int64_t t0 = now_ms();
@@ -707,7 +715,9 @@ static void t_plc(const char *mode) {
         if (trickle && now_ms() >= next) { next += 300; atomic_fetch_add(&g_plc_created, 1); atomic_fetch_add(&g_plc_draw, 1); }
     if (feed) { atomic_store(&g_plc_feed_stop, 1); pthread_join(feeder, NULL); }
     const int64_t first = atomic_load(&g_plc_first_kick_ms), dt = first ? first - t0 : -1;
-    printf("驱动缓存成批写出（%s）：叫写出 %d 次，首次在开局后 %lld 毫秒\n", mode, atomic_load(&g_plc_kicks), (long long)dt);
+    const int64_t sfirst = atomic_load(&g_draw_save_first_ms), sdt = sfirst ? sfirst - t0 : -1;
+    printf("驱动缓存成批写出（%s）：叫写出 %d 次，首次在开局后 %lld 毫秒；清单绘制路径新建后落盘 %d 次，首次 %lld 毫秒\n", mode,
+           atomic_load(&g_plc_kicks), (long long)dt, atomic_load(&g_draw_save_logs), (long long)sdt);
     if (!strcmp(mode, "plc") || !strcmp(mode, "plcmix")) {
         assert(atomic_load(&g_plc_kicks) == 1 && "plc burst: one early driver cache write");
         assert(dt >= 0 && dt < 1000);
@@ -716,6 +726,15 @@ static void t_plc(const char *mode) {
         assert(dt >= 1000 && dt < 2500);
     } else {
         assert(atomic_load(&g_plc_kicks) == 0);
+    }
+    // 清单那条同判据（≥ 4 条、不等安静），但 5 秒门从「上次落盘」算、开局时刻就算一次（last_save 初值 = 开局）：
+    //   一批在开局即来 → 约 5000 毫秒落 1 次，期望 [5000, 6000)；下一次要 ≥ 10 秒，9.5 秒内只 1 次。零星新建同样 1 次、同一窗口
+    //   （清单 30 秒定期在单测里是 10 秒，到不了）。busy 只挡驱动缓存、不挡清单：plcbusy 照样 1 次。
+    if (!strcmp(mode, "plc") || !strcmp(mode, "plcmix") || !strcmp(mode, "plcbusy") || trickle) {
+        assert(atomic_load(&g_draw_save_logs) == 1 && "draw batch: one early manifest save");
+        assert(sdt >= 5000 && sdt < 6000);
+    } else {
+        assert(atomic_load(&g_draw_save_logs) == 0);
     }
     assert(nvk_warm_stop() == 0);
 }

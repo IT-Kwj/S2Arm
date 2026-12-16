@@ -46,7 +46,7 @@ if NVK_TEST_BURST=plc "$tmp/t_noburst" > "$tmp/noplc.log" 2>&1; then echo "负�
 grep -q "one early driver cache write" "$tmp/noplc.log" || { cat "$tmp/noplc.log" >&2; echo "负对照红在别处" >&2; exit 1; }
 echo "负对照·预期：PASS: 去掉成批判据 → ⑪ 红在 one early driver cache write"
 # ⑪ 负对照：数经缓存建出的总数（第一版的写法，真机冷局一次没叫）→ plcmix 必须红在「one early driver cache write」
-sed 's/const uint64_t draws = pc\[NVK_PIPE_GFX_DRAW\].created + pc\[NVK_PIPE_COMPUTE_DRAW\].created;/const uint64_t draws = st.created;/' "$android/native/nvn/nvn_warm.c" > "$tmp/nvn_warm_total.c"
+sed 's/const uint64_t draws = warm_draw_builds();   \/\/ 驱动缓存判据输入/const uint64_t draws = st.created;   \/\/ 驱动缓存判据输入/' "$android/native/nvn/nvn_warm.c" > "$tmp/nvn_warm_total.c"
 cmp -s "$android/native/nvn/nvn_warm.c" "$tmp/nvn_warm_total.c" && { echo "负对照没改到源码（锚点变了）" >&2; exit 1; }
 "$cc_bin" "${CFLAGS[@]}" -o "$tmp/t_total" "$android/tests/nvn_warm_test.c" "$tmp/nvn_warm_total.c"
 if NVK_TEST_BURST=plcmix "$tmp/t_total" > "$tmp/total.log" 2>&1; then echo "负对照失效：数总数时 plcmix 仍绿" >&2; exit 1; fi
@@ -57,6 +57,13 @@ echo "负对照·预期：PASS: 数经缓存建出总数 → ⑪ plcmix 红在 o
 if NVK_TEST_BURST=plctrickle "$tmp/t_quiet" > "$tmp/quiet.log" 2>&1; then echo "负对照失效：等安静时 plctrickle 仍绿" >&2; exit 1; fi
 grep -q "a write every 5 s" "$tmp/quiet.log" || { cat "$tmp/quiet.log" >&2; echo "负对照红在别处" >&2; exit 1; }
 echo "负对照·预期：PASS: 等这批安静 → ⑪ plctrickle 红在 a write every 5 s"
+# ⑪ 负对照：去掉清单的「绘制路径新建后落盘」（只剩按清单新内容、等安静的那条）→ plc 必须红在「one early manifest save」
+sed 's/} else if (sv->burst_on \&\& warm_burst_due(\&sv->draw,/} else if (0 \&\& warm_burst_due(\&sv->draw,/' "$android/native/nvn/nvn_warm.c" > "$tmp/nvn_warm_nodraw.c"
+cmp -s "$android/native/nvn/nvn_warm.c" "$tmp/nvn_warm_nodraw.c" && { echo "负对照没改到源码（锚点变了）" >&2; exit 1; }
+"$cc_bin" "${CFLAGS[@]}" -o "$tmp/t_nodraw" "$android/tests/nvn_warm_test.c" "$tmp/nvn_warm_nodraw.c"
+if NVK_TEST_BURST=plc "$tmp/t_nodraw" > "$tmp/nodraw.log" 2>&1; then echo "负对照失效：没有绘制路径落盘时 plc 仍绿" >&2; exit 1; fi
+grep -q "one early manifest save" "$tmp/nodraw.log" || { cat "$tmp/nodraw.log" >&2; echo "负对照红在别处" >&2; exit 1; }
+echo "负对照·预期：PASS: 去掉绘制路径新建后落盘 → ⑪ plc 红在 one early manifest save"
 # ⑩ 负对照：只数管线新配方（不数程序清单载荷变更）→ prog 必须红在「one early save」
 sed 's/const uint64_t news = ps.changed + qs.recorded;/const uint64_t news = qs.recorded;/' "$android/native/nvn/nvn_warm.c" > "$tmp/nvn_warm_pipeonly.c"
 cmp -s "$android/native/nvn/nvn_warm.c" "$tmp/nvn_warm_pipeonly.c" && { echo "负对照没改到源码（锚点变了）" >&2; exit 1; }
