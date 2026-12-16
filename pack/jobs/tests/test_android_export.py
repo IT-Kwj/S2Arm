@@ -666,7 +666,6 @@ class ResumablePushTests(unittest.TestCase):
             return self._real_push_direct(*a, **kw)
         self.direct_patch = mock.patch.object(android_export, "push_direct", side_effect=direct_route)
         self.direct_patch.start(); self.addCleanup(self.direct_patch.stop)
-        self.direct_fail = False
         self.clock = 1000.0      # 假钟：只有 sleep 让它走，等多久不用真等
         for name, fake in (("sleep", self.fake_sleep), ("monotonic", lambda: self.clock)):
             p = mock.patch.object(android_export.time, name, side_effect=fake)
@@ -700,8 +699,6 @@ class ResumablePushTests(unittest.TestCase):
             return mock.Mock(returncode=0, stdout="", stderr="")
         if verb == "push":
             if not self.sync_ok:
-                return mock.Mock(returncode=1, stdout="", stderr=self.cut_text)
-            if self.direct_fail and cmd[5].endswith(".part"):
                 return mock.Mock(returncode=1, stdout="", stderr=self.cut_text)
             data = bytearray(Path(cmd[4]).read_bytes())
             if self.direct_corrupt and cmd[5].endswith(".part") and data:
@@ -775,20 +772,6 @@ class ResumablePushTests(unittest.TestCase):
                 kw["stdout"].write((r.stdout + r.stderr).encode())
                 return mock.Mock(returncode=r.returncode, wait=lambda timeout=None: r.returncode, poll=lambda: r.returncode)
             return mock.Mock(returncode=1, wait=lambda timeout=None: 1, poll=lambda: 1, kill=lambda: None)
-        # 直接 exec-in 流（push_direct）：stdin 就是打开的本地文件，手机端 cat >> .part 直接落盘
-        if cmd[3] == "exec-in" and hasattr(kw.get("stdin"), "read"):
-            raw = cmd[4]
-            pid = android_export.PHONE_PID
-            head, tail = f"echo $$ > {pid}; {{ cat >> ", '; echo "rc=$?" >&2; } 2>' + android_export.PHONE_LOG + f"; rm -f {pid}"
-            argv = shlex.split(raw[len(head):-len(tail)]) if raw.startswith(head) and raw.endswith(tail) else []
-            self.calls.append("direct-exec-in")
-            if len(argv) == 1 and not self.direct_fail:
-                data = bytearray(kw["stdin"].read())
-                if self.direct_corrupt and argv[0].endswith(".part") and data:
-                    data[0] ^= 0xff
-                self.fs[argv[0]] = data
-            rc = 1 if self.direct_fail or len(argv) != 1 else 0
-            return mock.Mock(returncode=rc, wait=lambda timeout=None: rc, poll=lambda: rc, kill=lambda: None)
         assert cmd[3] == "exec-in", cmd
         # 照手机 sh 认原串：重定向符必须是没加引号的 >>（'>>' 在 sh 里是文件名，cat 会去读它、什么也不写）；exec-in 不回传远端退出码
         raw = cmd[4]
@@ -899,24 +882,52 @@ class ResumablePushTests(unittest.TestCase):
         self.assertEqual(self.calls.count("shell:sha256sum"), 2)
         self.assertEqual(self.calls.count("push"), 2)
 
-    def test_auto_selected_exec_in_uses_direct_streaming(self):
-        # 自动测速选了 exec-in：整文件直接经 exec-in 流进 .part（不用分块 dd / 包装临时文件），结束后两端哈希校验
+    def test_auto_selected_exec_in_streams_in_bounded_segments(self):
+        # 自动测速选了 exec-in：直推分段，每段一条 exec-in、最多一个块大小（#3236 真机：一条流整份写 20.8 GB 手机报 I/O error）；
+        # 段间不核 sha（不用 dd），整份推完两端各核一次。段数按文件大小直接算：3 000 000 → 3 段、700 000 → 1 段（块 1 MiB）
         self.channel.return_value = ("SER1", "exec-in")
         self.direct_enabled = True
         self.direct_mode = "exec-in"
         self.push()
         self.assert_landed()
-        self.assertEqual(self.calls.count("direct-exec-in"), 2)
+        self.assertEqual(self.calls.count("exec-in"), 4)
+        self.assertEqual(self.sent, 3_700_000)
         self.assertEqual(self.calls.count("shell:sha256sum"), 2)
         self.assertEqual(self.calls.count("shell:dd"), 0)
 
-    def test_direct_exec_in_failure_falls_back_to_chunk_resume(self):
+    def test_direct_exec_in_segment_cut_falls_back_to_chunk_resume(self):
+        # 第一段写到 100 000 字节就断、手机上不再变大：直推放弃，分块续传从手机上已有的大小接着推，不重送
         self.channel.return_value = ("SER1", "exec-in")
         self.direct_enabled = True
         self.direct_mode = "exec-in"
-        self.direct_fail = True
+        self.drops = [100_000]
         self.push()
         self.assert_landed()
+        self.assertEqual(self.sent, 3_700_000)
+
+    def test_direct_exec_in_hash_mismatch_falls_back_to_chunk_repair(self):
+        # 段里有一个字节写坏、大小照对：收尾整文件 sha 对不上 → 分块续传逐块核出坏块重推
+        self.channel.return_value = ("SER1", "exec-in")
+        self.direct_enabled = True
+        self.direct_mode = "exec-in"
+        self.flips = [5]
+        self.push()
+        self.assert_landed()
+        self.assertGreater(self.calls.count("shell:dd"), 0)
+
+    def test_leftover_part_with_space_in_name_is_recognised(self):
+        # 包名带空格（玩家的包名常这样）、手机上留着上一次推满的 .part：直推要认出残留、一个字节不追加，交分块续传处理。
+        # #3236 真机：文件夹列表按空白切词，名字被切成两半认不出，在整份残留后面又追加了一整份
+        img = self.tmp / "名 字.img"
+        img.write_bytes(self.img.read_bytes())
+        part = self.part_name(img)
+        self.fs[part] = bytearray(img.read_bytes())
+        with mock.patch.object(android_export.subprocess, "run", side_effect=self.fake_run), \
+                mock.patch.object(android_export.subprocess, "Popen", side_effect=self.fake_popen):
+            got = self._real_push_direct("adb", "SER1", img, f"{self.INBOX}/{img.name}", method="exec-in")
+        self.assertIs(got, android_export._FALLBACK)
+        self.assertEqual(self.calls.count("exec-in"), 0)
+        self.assertEqual(bytes(self.fs[part]), img.read_bytes())
 
     def test_direct_push_with_existing_part_falls_back_to_resume(self):
         have = self.img.read_bytes()[:500_000]

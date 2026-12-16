@@ -393,6 +393,13 @@ def _sh(*words):
     return " ".join(shlex.quote(str(w)) for w in words)
 
 
+def _listing(text):
+    """手机上 `ls -a` 的输出 → 文件名列表。一行一个名字（adb shell 不接终端时 ls 每行一个），按行切、不按空白切：
+    包名里常有空格，按空白切会把一个名字切成两半，认不出上次没推完的 .part（#3236 真机：
+    认不出就在旧的整份 .part 后面又追加了一整份，文件写坏）"""
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
 def _remote_size(adb, serial, path):
     """手机上这个文件的大小 → (字节数, 手机的原文)。没有这个文件 → (0, 原文)；读不到 → (None, 原文)。
     两样要分开：读不到时当成 0 会从头往已有的文件后面追加，把传好的弄坏"""
@@ -677,7 +684,7 @@ def _phone_file_sha256(adb, serial, path, size):
 def push_direct(adb, serial, local, remote, on_progress=None, say=None, method="push"):
     """正常大文件的最快路径：整份直接写到同目录隐藏 .part（手机只写这一遍），轮询手机大小报进度，完成后
     全文件 SHA-256 两端比对再改名。
-    method="push" 用 `adb push`；method="exec-in" 让 adb 的 stdin 直接接管本地文件流进 `cat >> .part`（不经管道转发、不切块）。
+    method="push" 用 `adb push`；method="exec-in" 分段（_direct_segments：每段一条 exec-in 流进 `cat >> .part`，段间不核 sha）。
     已有 .part / 同名残留时返回 _FALLBACK，由 push_resumable 走分块断点续传 / 修复；推失败、大小不对、校验不过同样回落，
     不在这里重造一套错误分类和分块修复。成功 None。"""
     st = local.stat()
@@ -689,27 +696,20 @@ def push_direct(adb, serial, local, remote, on_progress=None, say=None, method="
     rc, text = _adb(adb, serial, "shell", _sh("ls", "-a", folder), timeout=60)
     if rc != 0:
         return _FALLBACK
-    if any(x.startswith(f".{name}.") and x.endswith(".part") for x in text.split()):
+    if any(x.startswith(f".{name}.") and x.endswith(".part") for x in _listing(text)):
         return _FALLBACK
     _stop_writer(adb, serial)
+    if method == "exec-in":
+        if not _direct_segments(adb, serial, local, part, size, on_progress):
+            return _FALLBACK
+        return _direct_finish(adb, serial, local, part, remote, size, on_progress)
     log = tempfile.TemporaryFile()
     proc = None
-    local_in = None
     try:
         kw = dict(stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         if os.name == "nt":
             kw["creationflags"] = 0x08000000   # CREATE_NO_WINDOW
-        if method == "exec-in":
-            try:
-                local_in = open(local, "rb")
-            except OSError:
-                raise
-            kw["stdin"] = local_in
-            cmd = (f"echo $$ > {PHONE_PID}; {{ cat >> {shlex.quote(part)}; echo \"rc=$?\" >&2; }} "
-                   f"2>{PHONE_LOG}; rm -f {PHONE_PID}")
-            argv = [str(adb), "-s", serial, "exec-in", cmd]
-        else:
-            argv = [str(adb), "-s", serial, "push", str(local), part]
+        argv = [str(adb), "-s", serial, "push", str(local), part]
         try:
             proc = subprocess.Popen(argv, **kw)
         except OSError:
@@ -749,23 +749,55 @@ def push_direct(adb, serial, local, remote, on_progress=None, say=None, method="
                 time.sleep(PUSH_DIRECT_POLL)
             if last_size != size:
                 return _FALLBACK
-        if on_progress is not None:
-            on_progress(size)
-        local_sha = _file_sha256(local)
-        phone_sha = _phone_file_sha256(adb, serial, part, size)
-        if phone_sha != local_sha:
-            return _FALLBACK
-        rc, _ = _adb(adb, serial, "shell", _sh("mv", "-f", part, remote), timeout=60)
-        if rc:
-            return _FALLBACK
-        return None
+        return _direct_finish(adb, serial, local, part, remote, size, on_progress)
     finally:
         if proc is not None and proc.poll() is None:
             proc.kill()
             proc.wait()
-        if local_in is not None:
-            local_in.close()
         log.close()
+
+
+def _direct_segments(adb, serial, local, part, size, on_progress):
+    """exec-in 直推：分段追加到 .part，每段一条 exec-in（_feed），等手机上落到这一段的末尾再推下一段；段间不核 sha（整份推完
+    _direct_finish 核一次）。#3236 真机：一条 exec-in 流整份写 20.8 GB，手机上那条 cat 读输入报 I/O error、之后 stat 这个文件
+    反复超时；改前的分块续传（每条流一块）同包同线推完。任何一段没落到预期大小 → False，交分块续传修复"""
+    have = 0
+    while have < size:
+        n = min(PUSH_CHUNK, size - have)   # 每段同分块续传的块大小（真机上长期跑通的量）
+        rc, _ = _feed(adb, serial, local, part, have, n)
+        target = have + n
+        moved, last = time.monotonic(), None
+        while True:   # 等这一段在手机上落完：到了目标就下一段；FEED_QUIET 秒没变大 / 读不到 / 超出 → 回落
+            got, _ = _remote_size(adb, serial, part)
+            if got is not None and on_progress is not None:
+                on_progress(min(got, size))
+            if got == target:
+                break
+            if got is None or got > target:
+                return False
+            if got != last:
+                last, moved = got, time.monotonic()
+            elif time.monotonic() - moved >= FEED_QUIET:
+                return False
+            time.sleep(PUSH_DIRECT_POLL)
+        if rc:
+            return False
+        have = target
+    return True
+
+
+def _direct_finish(adb, serial, local, part, remote, size, on_progress):
+    """直推收尾：整文件 SHA-256 两端比对，对上才改名成正式名；对不上 / 改名失败 → 回落分块续传修复。成功 None"""
+    if on_progress is not None:
+        on_progress(size)
+    local_sha = _file_sha256(local)
+    phone_sha = _phone_file_sha256(adb, serial, part, size)
+    if phone_sha != local_sha:
+        return _FALLBACK
+    rc, _ = _adb(adb, serial, "shell", _sh("mv", "-f", part, remote), timeout=60)
+    if rc:
+        return _FALLBACK
+    return None
 
 
 def push_file(adb, serial, local, remote, on_progress=None, say=None, method=None):
@@ -803,7 +835,7 @@ def push_resumable(adb, serial, local, remote, on_progress=None, say=None, metho
     folder, name = remote.rsplit("/", 1)
     part = f"{folder}/.{name}.{size}-{int(st.st_mtime)}.part"
     rc, text = _adb(adb, serial, "shell", _sh("ls", "-a", folder), timeout=60)
-    stale = [f"{folder}/{x}" for x in text.split() if x.startswith(f".{name}.") and x.endswith(".part") and f"{folder}/{x}" != part] if rc == 0 else []
+    stale = [f"{folder}/{x}" for x in _listing(text) if x.startswith(f".{name}.") and x.endswith(".part") and f"{folder}/{x}" != part] if rc == 0 else []
     _stop_writer(adb, serial)   # 上次推到一半被取消的，手机上那条可能还在写
     have, seen = _remote_size(adb, serial, part)
     if have is not None and have > size:
