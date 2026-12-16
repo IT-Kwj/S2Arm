@@ -53,6 +53,17 @@ if [ "$mode" = --list ]; then
     for f in ${vk_fixtures[@]+"${vk_fixtures[@]}"}; do basename "$f" .sh; done
     exit 0
 fi
+# 真编译器链产物（gs_compiler_chain_test.py）每次调用独立（12-16）：原先写死 build/696-real-compiler、链开头 rmtree 再建，
+#   同一棵树上并发的 run.sh（门禁几条 vk 步、test.sh 的链步）互删互读，红成「caps output already exists」/「Could not find file …caps-gs.json」。
+#   默认档主套件、调用方没指定 S2A_GS_CHAIN_OUT 时用 build/696-real-compiler.<pid>（相对仓根，容器里 /src 下同一路径），
+#   递归调起的 --gs-core / --gs-compiler 与离线容器沿用这个变量，本进程退出时删掉。模拟机型档（S2A_TBUF_REUSE=1）在自己的私有检出里连跑，照旧共用缺省目录
+gs_chain_own=
+if [ -z "$mode" ] && [ -z "${S2A_GS_CHAIN_OUT:-}" ] && [ -z "${S2A_VULKAN_IMAGE_ID:-}" ] && [ "${S2A_TBUF_REUSE:-0}" != 1 ] && part_main; then
+    export S2A_GS_CHAIN_OUT="build/696-real-compiler.$$"; gs_chain_own=1
+fi
+gs_out="$repo/${S2A_GS_CHAIN_OUT:-build/696-real-compiler}"
+gs_chain_drop() { if [ -n "$gs_chain_own" ]; then rm -rf "$gs_out"; fi; }
+trap gs_chain_drop EXIT
 standalone_mode() { [ -n "$mode" ] && [ -f "$repo/android/tests/vk/standalone/${mode#--}.sh" ]; }
 # 窄 shim 的 wrap 直通用例（#1091 复审）：不设驱动时 5 个入口必须逐条落 __real_*。
 # 只依赖编译器与仓内 Vulkan 头，不需要 lavapipe / validation，放在容器分流之前无条件跑。
@@ -179,11 +190,12 @@ prep_hmma() {
 }
 if [ "$(uname -s)" = Darwin ]; then
     export S2A_VULKAN_CACHE="$repo/build/vulkan-cache"
-    if [ -z "$mode" ]; then python3 "$repo/android/tests/gs_compiler_chain_test.py"; fi
+    if [ -z "$mode" ] && part_main; then python3 "$repo/android/tests/gs_compiler_chain_test.py"; fi   # 只有主套件读链产物，夹具分片不出
     prep_ssbo_window_stages
     prep_adv_blend
     prep_hmma
-    exec bash "$repo/tests/vulkan/run.sh" android/tests/vk/run.sh "$@"
+    rc=0; bash "$repo/tests/vulkan/run.sh" android/tests/vk/run.sh "$@" || rc=$?   # 不 exec：退出时要删本次的链产物目录
+    exit "$rc"
 fi
 # 以下是 Linux：在宿主上（原生跑；缺原生工具时转容器，见下），或已在 tests/vulkan/run.sh 起的离线容器里（带 S2A_VULKAN_IMAGE_ID）。
 in_container=${S2A_VULKAN_IMAGE_ID:+1}
@@ -201,9 +213,9 @@ if [ "${S2A_VK_CC_REUSE:-1}" = 1 ] && [ -z "${S2A_VK_REAL_CC:-}" ] && [ -n "$vk_
     S2A_VK_REAL_CC=$vk_cc; S2A_VK_OBJDIR="$vk_obj_root/$$"
     export S2A_VK_REAL_CC S2A_VK_OBJDIR PATH="$repo/android/tests/vk/ccshim:$PATH"
 fi
-if [ -z "$mode" ] && part_main && [ ! -f "$repo/build/696-real-compiler/compiled/program.json" ]; then
+if [ -z "$mode" ] && part_main && [ ! -f "$gs_out/compiled/program.json" ]; then
     if [ -n "$in_container" ]; then
-        echo "【红】缺 build/696-real-compiler/compiled/program.json：真编译器链要 dotnet、NDK 29、首次联网还原 NuGet，离线容器里跑不了。" >&2
+        echo "【红】缺 ${gs_out#"$repo"/}/compiled/program.json：真编译器链要 dotnet、NDK 29、首次联网还原 NuGet，离线容器里跑不了。" >&2
         echo "     先在宿主上出链：python3 android/tests/gs_compiler_chain_test.py；或直接运行 bash android/tests/vk/run.sh（宿主出链、再进容器）。" >&2
         exit 2
     fi
@@ -381,7 +393,7 @@ if [ -n "${S2A_VULKAN_IMAGE_ID:-}" ]; then vk_tmp=/tmp/s2a-vk-tests; else vk_tmp
 mkdir -p "$vk_tmp"
 export TMPDIR="$vk_tmp"
 out=$(mktemp -d "$TMPDIR/s2a-nvn-vk.XXXXXX")
-trap 'rm -rf "$out"' EXIT
+trap 'rm -rf "$out"; gs_chain_drop' EXIT
 mkdir -p "$out/shaders"
 if [ "$mode" != "--pipe-call-lifetime" ]; then
 for s in vs_store.vert vs_load.vert vs_clip.vert vs_cull.vert msaa_read.frag count_args.comp cs_exit_barrier.comp logic_float.frag logic_uint.frag logic_float_mrt.frag logic_uint_mrt.frag ubo_dyn.frag ubo_dyn9.frag ubo_dyn34.frag ubo_high.frag gs_probe.vert gs_probe.geom gs_probe.frag gs_tstrip.vert gs_tstrip.geom gs_tstrip.frag tri.vert tri.frag tri_combined.frag tri3.vert tri_solid.frag tri_invert.frag solid_green.frag solid_blue.frag out1_green.frag tex_u.frag quad.vert quad.frag inst.vert div.vert point.vert cube_at.comp quad2.frag arr.frag cube.frag cubearr.frag tex3d.frag comp.comp pushc.frag pushc.comp tbuf.comp itbuf.comp itbuf_unknown.comp itbuf_unknown_read.comp img.comp img_rgba8.comp tsamp.comp arr2.frag separate.vert samp_at.comp samp_at_i.comp samp_at_u.comp separate.frag; do
@@ -1137,9 +1149,9 @@ if [ "$mode" = "--shown-only" ]; then
 fi
 
 if [ "$mode" = "--gs-core" ]; then
-    rm -rf "$repo/build/696-real-compiler/core-compiler"
+    rm -rf "$gs_out/core-compiler"
     set +e
-    timeout 60 "$out/t_backend_vk" "$repo/build/696-real-compiler" 2>&1 | tee "$out/gs-log"
+    timeout 60 "$out/t_backend_vk" "$gs_out" 2>&1 | tee "$out/gs-log"
     rc=${PIPESTATUS[0]}
     set -e
     if [ "$rc" -ne 0 ] || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/gs-log"; then echo "【红】GS 核心整链 rc=$rc" >&2; exit 1; fi
@@ -1192,7 +1204,7 @@ if [ "$mode" = "--gs-neg-stage" ] || [ "$mode" = "--gs-neg-flags" ]; then
 fi
 if [ "$mode" = "--gs-only" ] || [ "$mode" = "--gs-compiler" ]; then
     shader_dir="$out/shaders"
-    if [ "$mode" = "--gs-compiler" ]; then shader_dir="$repo/build/696-real-compiler"; fi
+    if [ "$mode" = "--gs-compiler" ]; then shader_dir="$gs_out"; fi
     set +e
     timeout 60 "$out/t_backend_vk" "$shader_dir" "$mode" 2>&1 | tee "$out/gs-log"
     rc=${PIPESTATUS[0]}
@@ -1233,7 +1245,7 @@ suite_pids=
 suite_bg() { local name=$1; shift; env "$@" timeout 600 "$out/t_backend_vk" "$out/shaders" > "$out/$name" 2>&1 & suite_pids="$suite_pids $!"; printf -v "pid_$name" '%s' "$!"; }
 suite_wait() { local p="pid_$1"; set +e; wait "${!p}"; rc=$?; set -e; cat "$out/$1"; }
 #   陷阱里每条都兜住失败：set -e 下陷阱里 kill 一个已收掉的进程会让整步以 1 退出（12-02 影子跑全绿却 rc=1）。
-trap 'for p in $suite_pids; do kill "$p" 2> /dev/null || true; done; wait 2> /dev/null || true; rm -rf "$out"' EXIT
+trap 'for p in $suite_pids; do kill "$p" 2> /dev/null || true; done; wait 2> /dev/null || true; rm -rf "$out"; gs_chain_drop' EXIT
 suite_bg log_dq S2A_TEST_NVK_DQ=1
 suite_bg log_memo S2A_TEST_DESC_MEMO=0
 suite_bg log_dset0 S2A_TEST_DSET_REC=0

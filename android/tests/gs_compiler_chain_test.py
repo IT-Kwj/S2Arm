@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Original Maxwell -> production NVN request -> real compiler -> production result parser."""
 import json
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -8,7 +9,9 @@ import subprocess
 import sys
 
 root = Path(__file__).resolve().parents[2]
-out = root / 'build/696-real-compiler'
+# 产物目录（相对仓根）：S2A_GS_CHAIN_OUT 指定，缺省 build/696-real-compiler。android/tests/vk/run.sh 每次调用传自己的
+#   build/696-real-compiler.<pid>：开头 rmtree 再建，同一棵树并发跑会互删（12-16「caps output already exists」/「Could not find file …caps-gs.json」）
+out = root / os.environ.get('S2A_GS_CHAIN_OUT', 'build/696-real-compiler')
 if out.exists():
     shutil.rmtree(out)
 out.mkdir(parents=True)
