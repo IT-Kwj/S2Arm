@@ -71,21 +71,25 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
     // 整机 CPU 忙累计秒（手机入口由宿主 s2a_onphone_cpu_busy_s 接上；命令行没有 = null）：编译在系统编译服务进程里，本进程 CPU 不计它，
     //   「[分段]」行按段内差 ÷ 墙钟报整机忙几核，对照核数看核有没有吃满（12-16 手机冷跑段 7 41 分钟拆账）
     internal static Func<double> SysBusy; static double LastBusy = double.NaN;
+    // 各段 GC 次数（0 / 1 / 2 代）与暂停秒：翻译段 GC 暂停占墙钟一半（12-16 手机冷跑 51.5%），先看是哪代、多少次再定怎么压
+    static int LastG0, LastG1, LastG2; static double LastPause;
     static void Phase(string name)
     {
         var t = Clock.Elapsed.TotalSeconds; double cpu = CpuS();
         double busy = SysBusy?.Invoke() ?? double.NaN; if (busy < 0) busy = double.NaN;
+        int g0 = GC.CollectionCount(0), g1 = GC.CollectionCount(1), g2 = GC.CollectionCount(2); double pause = GC.GetTotalPauseDuration().TotalSeconds;
         long cc = Interlocked.Read(ref Metal.CcTicks), st = Interlocked.Read(ref Metal.StTicks), vb = Interlocked.Read(ref VbTicks);
         static double S(long d) => (double)d / Stopwatch.Frequency;
         string sys = double.IsNaN(busy) || double.IsNaN(LastBusy) || t - LastPhase <= 0 ? "" : $"、整机 CPU 忙 {(busy - LastBusy) / (t - LastPhase):F1} 核（共 {Metal.PhoneLanes.Cores} 核）";
-        Say($"[分段] {name} {t - LastPhase:F1} 秒（累计 {t:F1}）；本进程 CPU {(double.IsNaN(cpu) ? "不可得" : $"{cpu - LastCpu:F1} 秒")}、编译器调用 {S(cc - LastCc):F1} 秒、入仓存源码 {S(st - LastSt):F1} 秒、变体拼批 {S(vb - LastVb):F1} 秒{sys}");
-        LastPhase = t; LastCpu = cpu; LastCc = cc; LastSt = st; LastVb = vb; LastBusy = busy;
+        Say($"[分段] {name} {t - LastPhase:F1} 秒（累计 {t:F1}）；本进程 CPU {(double.IsNaN(cpu) ? "不可得" : $"{cpu - LastCpu:F1} 秒")}、编译器调用 {S(cc - LastCc):F1} 秒、入仓存源码 {S(st - LastSt):F1} 秒、变体拼批 {S(vb - LastVb):F1} 秒{sys}；GC 0/1/2 代 {g0 - LastG0}/{g1 - LastG1}/{g2 - LastG2} 次、暂停 {pause - LastPause:F1} 秒");
+        LastPhase = t; LastCpu = cpu; LastCc = cc; LastSt = st; LastVb = vb; LastBusy = busy; LastG0 = g0; LastG1 = g1; LastG2 = g2; LastPause = pause;
     }
     internal static long VbTicks;
 
     public static int Entry(string[] argv)
     {
-        A = new Dictionary<string, string>(); LastBusy = double.NaN;   // 手机上同一进程会出多单：整机忙读数从本单第一段起算
+        A = new Dictionary<string, string>(); LastBusy = double.NaN;
+        LastG0 = GC.CollectionCount(0); LastG1 = GC.CollectionCount(1); LastG2 = GC.CollectionCount(2); LastPause = GC.GetTotalPauseDuration().TotalSeconds;   // 手机上同一进程会出多单：整机忙读数从本单第一段起算
         var flags = new HashSet<string>();
         for (int i = 0; i < argv.Length; i++)
         {
