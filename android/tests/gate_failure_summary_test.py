@@ -120,6 +120,17 @@ s2a_gate_note "🔴 门禁找不到 JDK 17 的 javac"; exit 1'''
             self.assertNotIn('unreg_ran', r.stdout)
             self.assertIn('安卓单测汇总：跑了 2 步，红 1 步（退出码 3）', r.stdout)
 
+    def test_long_timing_list_does_not_kill_the_summary(self):
+        # 用时表远大于管道缓冲：取前 10 行不能让 sort 吃 SIGPIPE、整套以 141 退出丢掉汇总行（12-16）
+        script = ('set -euo pipefail; source "$1"; s2a_gate_init; trap \'s2a_gate_finish $?\' EXIT; s2a_gate_step bash -c "echo ok"; '
+                  'awk \'BEGIN { for (i = 0; i < 200000; i++) printf "%d\\tstep_%d\\n", i, i }\' >> "$S2A_GATE_SUMMARY_DIR/timings"')
+        result = subprocess.run(['bash', '-c', script, 'fixture', str(HELPER)], text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        top = lines[lines.index('子项用时前 10（秒）：') + 1:]
+        self.assertEqual(top[:10], ['  %d\tstep_%d' % (i, i) for i in range(199999, 199989, -1)])
+        self.assertEqual(top[10], '安卓单测汇总：跑了 1 步，红 0 步（退出码 0）')
+
     def test_success_has_no_failure_summary(self):
         script = 'set -euo pipefail; source "$1"; s2a_gate_init; trap \'s2a_gate_finish $?\' EXIT; s2a_gate_step bash -c "echo ok"'
         result = subprocess.run(['bash', '-c', script, 'fixture', str(HELPER)], text=True, capture_output=True)
