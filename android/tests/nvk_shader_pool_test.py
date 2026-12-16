@@ -1223,8 +1223,9 @@ void main() {{
              'MIX(0xC5C5C5C5C5C5C5C5ull); (void)s2a_source_epoch();', 1, 'CS source poison advances the epoch'),
             ('cs-source-key-omitted', '{ uint64_t k; memcpy(&k, rp_S.skey[5], 8); MIX(k); }',
              '{ (void)rp_S.skey[5]; }', 1, 'changed CS source key recompiles'),
-            ('cs-ubo-use-omitted', '{ uint32_t m = 0; for (int i = 0; i < 16; i++) if (rp_S.ubo[5][i].size) m |= 1u << i; MIX(m); }',
-             '{ (void)rp_S.ubo[5]; }', 1, 'changed CS constant-buffer use recompiles'),
+            # 计算键里用户常量缓冲「有没有」的掩码不进摘要（学过长度的槽另 MIX 长度，见 cs-sig-every-slot）
+            ('cs-ubo-use-omitted', '        if (lm >> i & 1u) MIX(ubo_len_bytes(5, i));   // 同图形：只有学过的槽（见 ubo_len_mask）\n    } MIX(m); }',
+             '        if (lm >> i & 1u) MIX(ubo_len_bytes(5, i));   // 同图形：只有学过的槽（见 ubo_len_mask）\n    } (void)m; }', 1, 'changed CS constant-buffer use recompiles'),
             ('cs-unaligned-omitted', 'rp_S.ssbo[5][i].addr % pc->storage_buffer_offset_alignment) un = 1; MIX(un);',
              'rp_S.ssbo[5][i].addr % pc->storage_buffer_offset_alignment) un = 1; MIX(un & 0);', 1, 'unaligned CS storage address recompiles'),
             ('cs-pool-omitted', 'MIX(rp_S.tex_pool_n); MIX(rp_S.samp_pool_n); MIX(rp_S.tex_base);',
@@ -1263,8 +1264,8 @@ void main() {{
             # 会话重置清空事实复用的别名表与依赖索引（rp_shader_reset → fact_cache_reset）
             ('fact-reset-withdraw', '    fact_cache_reset();', '    (void)fact_cache_reset;', 1, 'reset clears aliases and dependency index'),
             # 只有活动阶段的 UBO 使用进图形请求事实（不活动阶段的 UBO 不改身份）
-            ('inactive-ubo-withdraw', 'for (int st = 0; st < nst; st++) if (stages & (1u << st)) { uint32_t m = 0;',
-             'for (int st = 0; st < 6; st++) { uint32_t m = 0;', 1,
+            ('inactive-ubo-withdraw', 'for (int st = 0; st < nst; st++) if (stages & (1u << st)) {\n        uint32_t m = 0;\n        const uint16_t lm = ubo_len_mask(st);',
+             'for (int st = 0; st < 6; st++) {\n        uint32_t m = 0;\n        const uint16_t lm = ubo_len_mask(st);', 1,
              'inactive stage UBO keeps graphics identity'),
             ('alias-bg-fact-mask-omitted', 'if (!compute && e && !e->failed && !(rec->stage_mask & 0x18u)) e->fact_ok = (uint8_t)fact_cache_mask(bytes, len, &e->prog, e->fact_mask, &e->fact_probes);',
              '(void)0;', 1, 'alias fact-bg[on] s2: identity differing only in an unread texture fact reuses the program'),
