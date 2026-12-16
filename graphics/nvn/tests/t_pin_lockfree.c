@@ -49,7 +49,13 @@ int main(void) {
         for (int k = 0; k < NT; k++) { TXP[k] = mk_tex((uint64_t)(900 + k), 0x200000 + 0x4000 * k, NVN_FORMAT_RGBA8, 16, 16, 1, 0); nvn_be_reg_tex(ID0 + k, &TXP[k], NULL); }
         nvn_be_sub_begin();
         pthread_t a, b; pthread_create(&a, NULL, thread_a, NULL); pthread_create(&b, NULL, thread_b, NULL);
-        struct timespec d = {1, 200000000}; nanosleep(&d, NULL); atomic_store(&g_stop, 1); pthread_join(a, NULL); pthread_join(b, NULL);
+        // 跑到交错够了才停（12-16）：原先固定 1.2 秒，ASan 档在有负载的门禁机上取视图线程 1.2 秒只拿到 736 次（< 1000）判「交错太少」，
+        //   是拿墙钟判机器快慢。改为至少 1.2 秒、且两边都到 1000 次才停；60 秒还不够才是真饿死（下面照判红）
+        struct timespec t0, now, d = {0, 50000000}; clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (;;) { nanosleep(&d, NULL); clock_gettime(CLOCK_MONOTONIC, &now);
+            const double el = (double)(now.tv_sec - t0.tv_sec) + (now.tv_nsec - t0.tv_nsec) / 1e9;
+            if (el >= 60.0 || (el >= 1.2 && atomic_load(&g_views) >= 1000 && atomic_load(&g_churn) >= 1000)) break; }
+        atomic_store(&g_stop, 1); pthread_join(a, NULL); pthread_join(b, NULL);
         rp_view_pin_begin(); rp_view_pin_end();   // 停下后再走一个空窗口：之前没赶上放的这里放
         const int pend = rp_view_pin_pending();
         printf("档 %d：窗口 %ld 个、取到视图 %ld 次、注销重登记 %ld 次；收尾后待放 %d\n", pass, atomic_load(&g_windows), atomic_load(&g_views), atomic_load(&g_churn), pend);
