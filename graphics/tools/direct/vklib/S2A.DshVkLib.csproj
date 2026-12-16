@@ -16,6 +16,7 @@
     <ProjectReference Include="../dsh/S2A.Dsh.csproj" />
     <!-- 读包 / 读表与 dsh_batch 共用一份（#1419 直连缺陷线审 2）：只引这一个文件，不引 dsh_batch 工程 -->
     <Compile Include="../dsh/batch/PkgRead.cs" Link="PkgRead.cs" />
+    <Compile Include="../dsh/batch/ProgressAppend.cs" Link="ProgressAppend.cs" />
     <!-- 离线 Vulkan 库打进同一种容器（#783 合入线答 ①：复用 LibPack、只留一份实现）：只引这一个文件 -->
     <Compile Include="../dsh/batch/LibPack.cs" Link="LibPack.cs" />
     <!-- 跨次复用（11-24）：与 dsh_batch 同一个内容寻址仓与原生工具身份算法（Store / ToolLib），只引这一个文件；它只管存取，不进 VkFp -->

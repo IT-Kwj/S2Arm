@@ -5,6 +5,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../pack/nx_unpack/*.cs" />
+    <Compile Include="../../graphics/tools/direct/dsh/batch/ProgressAppend.cs" Link="ProgressAppend.cs" />
     <PackageReference Include="Ryujinx.LibHac" Version="0.21.0-alpha.133" />
     <PackageReference Include="ZstdSharp.Port" Version="0.8.8" />
   </ItemGroup>

@@ -283,8 +283,7 @@ static class RomfsExtraction {
     //   允许共享读写地追加（File.AppendAllText 只给读共享，Windows 上撞上就抛，同 #2034）；写不进只丢这一行，不影响解包
     static void ProgressLine(string row) {
         var path = Environment.GetEnvironmentVariable("S2A_PROGRESS"); if (string.IsNullOrEmpty(path)) return;
-        try { using var f = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
-              var b = System.Text.Encoding.UTF8.GetBytes($"{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}\t{row}\n"); f.Write(b, 0, b.Length); }
+        try { ProgressAppend.Line(path, System.Text.Encoding.UTF8.GetBytes($"{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}\t{row}\n")); }   // 跨进程原子追加（ProgressAppend.cs）
         catch (IOException) { } catch (UnauthorizedAccessException) { }
     }
 
