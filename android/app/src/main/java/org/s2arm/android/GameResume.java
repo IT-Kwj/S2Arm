@@ -14,8 +14,9 @@ final class GameResume {
 
     static void publish(File cache, int pid, BootSpec spec) throws IOException {
         BootContract.Game game = spec.game;
-        String json = "{\"pid\":" + pid + ",\"session\":\"" + spec.sessionId + "\",\"title\":\"" + game.titleId
-            + "\",\"root\":\"" + game.contentRoot + "\",\"artifact\":\"" + game.artifactSha256 + "\"}";
+        // 多程序合集跑的是子支时记游戏库那一款（根）的身份：库页点这一款认作同一局、接着回到它，不当成换游戏
+        String json = "{\"pid\":" + pid + ",\"session\":\"" + spec.sessionId + "\",\"title\":\"" + game.libraryTitleId
+            + "\",\"root\":\"" + game.contentRoot + "\",\"artifact\":\"" + game.libraryArtifactSha256 + "\"}";
         File temporary = new File(cache, "game-active.tmp");
         Files.write(temporary.toPath(), json.getBytes(StandardCharsets.UTF_8));
         Files.move(temporary.toPath(), file(cache).toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);

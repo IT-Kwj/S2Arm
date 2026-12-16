@@ -26,6 +26,7 @@ static int registered, attached, probed, tracked, sdk_entered;
 static int state_in_admission = -1, state_after_child = -1;
 static int seen_state = -1, seen_poll = -1, seen_calls = -1, seen_stop = -1;
 static int provider_calls;
+static int relaunch_rc = 99, relaunch_stop = -1;
 
 // 静态并入同一 DSO 的服务出口（--exclude-libs 下不可见）：与生产 direct_prompt.c 的弱引用同一链接方式。
 __attribute__((visibility("hidden"))) int S2A_SaveAtomicState(void) {
@@ -91,6 +92,12 @@ void sw_call_on_stack(void (*fn)(void), uint64_t sp) {
     seen_calls = provider_calls;
     seen_stop = s2a_android_host_stop_requested();
     if (is("stop-after-publish")) host_request_stop();
+    if (is("relaunch")) {
+        // 多程序合集 / 同程序重启：服务层 ExecuteProgram 调的就是这个导出（真实 session.c 安卓分支 → host_android.c 停局 RELAUNCH）。
+        //   12-15 真机：重建控制没就绪时这里回 -2，局不重拉
+        relaunch_rc = s2a_host_restart(NULL, NULL);
+        relaunch_stop = s2a_android_host_stop_requested();
+    }
     fixture_sw_call_on_stack(fn, sp);
 }
 
@@ -102,6 +109,7 @@ static const struct expect expects[] = {
     {"child-admission",     0, 1, S2A_SESSION_RUNNING,  2, 1, 0},
     {"already-running",     0, 1, S2A_SESSION_RUNNING,  2, 1, 0},
     {"stop-after-publish",  0, 1, S2A_SESSION_RUNNING,  2, 1, 0},
+    {"relaunch",            0, 1, S2A_SESSION_RUNNING,  2, 1, 0},
     {"stop-before-publish", 1, 0, S2A_SESSION_STARTING, 0, 0, 1},
     {"session-failed",      1, 0, S2A_SESSION_FAILED,   0, 0, 1},
     {"attach-fail",         1, 0, S2A_SESSION_STARTING, 0, 0, 1},
@@ -143,5 +151,9 @@ int main(int argc, char **argv) {
     boot(NULL);
     assert(registered && attached && probed && tracked);
     if (is("stop-after-publish") && result != S2A_RUNTIME_STOP) return 1;
+    if (is("relaunch")) {   // 受理回 0、HostApi 已接受停止、本局按停止收
+        printf("relaunch rc=%d stop=%d result=%d\n", relaunch_rc, relaunch_stop, result);
+        if (relaunch_rc != 0 || relaunch_stop != 1 || result != S2A_RUNTIME_STOP) return 1;
+    }
     return report(0, seen_state, seen_stop);
 }

@@ -31,6 +31,7 @@ unsigned s2a_session_generation(void) { session_unbacked(); return 0; }
 int s2a_session_service_failed(unsigned generation) { (void)generation; session_unbacked(); return -1; }
 void s2a_session_process_exit(unsigned generation) { (void)generation; session_unbacked(); }
 int s2a_host_session_state(void) { session_unbacked(); return S2A_SESSION_FAILED; }
+int s2a_host_restart(s2a_restart_callback callback, void *context) { (void)callback; (void)context; session_unbacked(); return -1; }   // 没有运行中的会话（s2a_session.h 约定）
 int s2a_thread_session_joined(void) { session_unbacked(); return 0; }
 int s2a_gate_inflight(void) { session_unbacked(); return -1; }
 #undef session_unbacked

@@ -209,6 +209,8 @@
     <string name="library_switch_confirm">結束並啟動</string>
     <string name="library_switch_waiting">正在結束「%1$s」…</string>
     <string name="library_switch_timeout">正在執行的遊戲 20 秒內沒有結束。請稍等片刻再點一次。</string>
+    <string name="library_relaunch_waiting">正在重新啟動「%1$s」…</string>
+    <string name="library_relaunch_timeout">「%1$s」要求重新啟動，但上一局 20 秒內沒有結束。請再點一次這款遊戲。</string>
     <string name="library_switch_cancel">取消</string>
     <string name="library_delete">刪除遊戲</string>
     <string name="library_delete_cancel">取消</string>
@@ -396,6 +398,7 @@
     <string name="keyboard_cancel">取消</string>
     <string name="keyboard_invalid">請檢查字數和允許輸入的字元</string>
     <string name="load_starting">正在啟動…</string>
+    <string name="load_restarting">正在重新啟動…</string>
     <string name="settings_app_section">App 設定</string>
     <string name="settings_game_section">遊戲設定</string>
     <string name="controllers_title">手把</string>

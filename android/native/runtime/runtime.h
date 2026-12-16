@@ -35,7 +35,10 @@ struct s2a_android_graphics_descriptor {
 };
 struct s2a_android_runtime_request_v2 {
     uint32_t size, version;
-    uint32_t mode_preference, reserved;   // 0 auto / 1 generic / 2 direct，见 s2a_direct_mode_preference
+    uint32_t mode_preference;   // 0 auto / 1 generic / 2 direct，见 s2a_direct_mode_preference
+    // 多程序合集这局跑哪一支（0 = 根，n = 游戏数据根下 programs/<n>/，< S2A_PROGRAMS_MAX）。services.game_data_dir 仍是根（服务层按用户通道序号自己找 programs/<n>/、DLC 与系统数据在根）；
+    //   原生按这一支读的东西（离线着色器库、能力清单、逐款缺省、NRO / 帧率表、直连安全网指纹）在 programs/<n>/。原占位 reserved（须 0），布局不变
+    uint32_t program_index;
     struct s2a_android_services_request_v2 services;
     const char *module_dir;
     const char *const *module_names;

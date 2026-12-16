@@ -1341,7 +1341,9 @@ def describe_pack(pack_root, descriptor_path, identity, byte_check=True):
     if package.get('indexSha256') != sha256_bytes(raw): _fail('pack artifact package index mismatch')
     if 'ctl/control.nacp' not in row_map: _fail('pack control.nacp is not indexed')
     nacp = _read_file(os.path.join(pack_root, 'ctl/control.nacp'), 'pack control', 1 << 20)
-    if len(nacp) < 0x3040 or f'{struct.unpack_from("<Q", nacp, 0x3038)[0]:016X}' != title:
+    # 程序号 = 应用号（control.nacp 0x3038），或多程序合集的子程序号 = 应用号 + 序号 1..15（各支共用应用的 control，
+    #   make_pack.program_title 同一口径；#3254 真文件序号 1 是 …C001、control …C000）
+    if len(nacp) < 0x3040 or not 0 <= int(title, 16) - struct.unpack_from("<Q", nacp, 0x3038)[0] < 16:
         _fail('pack title does not match control.nacp')
     _reject_linked_path(pack_root, DIRECT_PREFIX, 'pack direct library')
     library = os.path.join(pack_root, DIRECT_PREFIX)

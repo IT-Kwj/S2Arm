@@ -156,6 +156,7 @@ source "$P/../tools/cores.sh"; s2a_cores 2>&1 || die "并行度读不出（tools
 source "$P/srcs.sh"   # SRC_N = nx_unpack（按源码哈希缓存编好的那份，没有就现编）
 # 从解包目录往下（--from-extract）也要它：程序位数只由 nx_unpack --npdm-isa 判（全仓唯一一份判法）
 [ -x "$SRC_N" ] || die "nx_unpack 没编出来（dotnet build -c Release pack/nx_unpack；要 .NET 10 SDK）"
+export S2A_NX_UNPACK=$SRC_N   # 往下要自己调读取器的（多程序合集其余序号解包 pack/multi_program.py）用同一份：源码树出包原先没给，多程序款报「要 S2A_NX_UNPACK」
 # Switch 2 NUP 容器 / 导出目录（放在 nx_unpack 编好之后：ZBIC 压缩的 NSO 由 ns2_dump 交 nx_unpack --nso-normalize 解）
 if [ -n "$NUPF" ]; then
   B=${OUT:-$(dirname "$SRC")/s2arm_$(basename "${SRC%.[nN][uU][pP]}")}; mkdir -p "$B" || die "输出目录建不了：$B"
@@ -322,14 +323,13 @@ rfc=0; S2A_WIDEN_PKG=$([ "$MAC" = 1 ] || [ "$TGT" = android ] && echo 0 || echo 
 [ $rfc = 0 ] || die "刷新停在：$(grep '【红】' "$OUT/logs/refresh.log" | grep -v '刷新停在' | tail -1 | cut -c1-300)（$OUT/logs/refresh.log）"
 [ "$CONSUME" = 1 ] && _root_rm "$OUT/cache/direct"   # --consume：直连缓存刷新完就删；追加内容（解包那份或缓存那份）是产物根软链指向的，随输出目录收尾删
 t "   $(tail -1 "$OUT/logs/refresh.log" | cut -c1-1200)"
-if [ "$TGT" != android ]; then
-  cur=$(root_cur "$G"); beat 多程序合集 "$OUT/logs/sub_programs.log"
-  "$PY" "$P/multi_program.py" --extract "$X" --work "$OUT" --logs "$OUT/logs" --product "$cur" \
-    --game "$G" --source-dir "${S2A_SUBPROGRAM_SOURCES:-$S2A_GAME_SRC}" --platform "$([ "$MAC" = 1 ] && echo macos || echo ios)" \
-    > "$OUT/logs/sub_programs.log" 2>&1 || { unbeat; die "多程序合集构建失败：$(tail -1 "$OUT/logs/sub_programs.log" | cut -c1-300)"; }
-  unbeat; cur=$(root_cur "$G"); export S2A_REFRESHED=$(basename "$cur")
-  [ ! -s "$OUT/logs/sub_programs.log" ] || t "   $(tail -1 "$OUT/logs/sub_programs.log" | cut -c1-1200)"
-fi
+# 多程序合集（#1545 / #3254）：序号 1.. 各自解包、刷新（按本次目标平台改写），挂到根的 programs/<n>/；安卓由 make_pack 逐支打进包
+cur=$(root_cur "$G"); beat 多程序合集 "$OUT/logs/sub_programs.log"
+"$PY" "$P/multi_program.py" --extract "$X" --work "$OUT" --logs "$OUT/logs" --product "$cur" \
+  --game "$G" --source-dir "${S2A_SUBPROGRAM_SOURCES:-$S2A_GAME_SRC}" --platform "$([ "$MAC" = 1 ] && echo macos || { [ "$TGT" = android ] && echo android; } || echo ios)" \
+  > "$OUT/logs/sub_programs.log" 2>&1 || { unbeat; die "多程序合集构建失败：$(tail -1 "$OUT/logs/sub_programs.log" | cut -c1-300)"; }
+unbeat; cur=$(root_cur "$G"); export S2A_REFRESHED=$(basename "$cur")
+[ ! -s "$OUT/logs/sub_programs.log" ] || t "   $(tail -1 "$OUT/logs/sub_programs.log" | cut -c1-1200)"
 if [ "$TGT" = android ]; then
   # 刷新那行「🟢 … Android 共享资源已刷新：…；🟡 <n> 项：…」带的黄项（直连库段没出等，#783 合入线 11-03 答 ③）进出包汇总：这里打一行，完成行与 result 事件也带上
   AW=$(sed -n 's/^🟢 .*Android 共享资源已刷新：[^；]*；\(🟡 .*\)$/\1/p' "$OUT/logs/refresh.log" | tail -1)

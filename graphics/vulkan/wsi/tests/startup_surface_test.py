@@ -52,7 +52,7 @@ def main():
         subprocess.run([dotnet, str(out/'bin/Debug/net10.0/Proof.dll')], check=True, timeout=20)
         native_code = native.read_text()
         methods = '\n'.join(method(native_code, marker) for marker in [
-            'static void copy_utf8(', 'static void request_stop(', 'int s2a_android_host_try_enter_guest('])
+            'static void copy_utf8(', 'static int latch_stop(', 'static void request_stop(', 'int s2a_android_host_try_enter_guest('])
         (out/'stop.c').write_text((HERE/'StartupStopFixture.c.in').read_text().replace('PRODUCTION_METHODS', methods))
         subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-Wall', '-Wextra', '-Werror', '-pthread', str(out/'stop.c'), '-o', str(out/'stop')], check=True)
         print('STARTUP_STOP_COMPILED', flush=True)

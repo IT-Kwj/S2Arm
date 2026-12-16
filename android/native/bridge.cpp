@@ -1088,17 +1088,17 @@ extern "C" JNIEXPORT jint JNICALL
 Java_org_s2arm_android_NativeBridge_startGame(JNIEnv *env, jclass, jlong handle, jobject assets, jstring asset_root,
         jobjectArray names, jobjectArray images, jobjectArray fixups, jobjectArray gates, jobjectArray widen,
         jstring npdm, jstring game_data, jstring state_dir, jlong program_id, jstring boot_spec, jint console_mode,
-        jint mode_preference, jbyteArray graphics_descriptor) {
+        jint mode_preference, jbyteArray graphics_descriptor, jint program_index) {
 #ifndef S2A_ANDROID_GAME_RUNTIME
     (void)env; (void)handle; (void)assets; (void)asset_root; (void)names; (void)images; (void)fixups;
     (void)gates; (void)widen; (void)npdm; (void)game_data; (void)state_dir; (void)program_id; (void)boot_spec; (void)console_mode;
-    (void)mode_preference; (void)graphics_descriptor;
+    (void)mode_preference; (void)graphics_descriptor; (void)program_index;
     return ENOSYS;
 #else
     AndroidHost *host = get(handle);
     if (!host || host != g_game_host || !host->game_runtime || !g_stop_watched || !s2a_host_get()
             || !host->window.ready_for_game() || host->stop_started.load() || program_id <= 0
-            || console_mode < 0 || console_mode > 1 || !assets || !names || !images || !fixups || !gates || !widen)
+            || console_mode < 0 || console_mode > 1 || program_index < 0 || program_index >= 16 || !assets || !names || !images || !fixups || !gates || !widen)
         return EINVAL;
     if (host->launch_accepted.load()) return EALREADY;
     int screen_width, screen_height;
@@ -1160,6 +1160,7 @@ Java_org_s2arm_android_NativeBridge_startGame(JNIEnv *env, jclass, jlong handle,
         host->request.size = sizeof host->request;
         host->request.version = S2A_ANDROID_RUNTIME_ABI_V2;
         host->request.mode_preference = static_cast<uint32_t>(mode_preference);
+        host->request.program_index = static_cast<uint32_t>(program_index);   // 多程序合集：原生读 programs/<n>/（runtime.h）
         host->request.services.base = {S2A_ANDROID_SERVICES_REQUEST_V2_SIZE, S2A_ANDROID_SERVICES_ABI_V2, 1,
             host->native_owner, s2a_host_get(), host->game_data.c_str(), host->state.c_str(),
             host->window.runtime_api(), static_cast<uint32_t>(console_mode), 0};

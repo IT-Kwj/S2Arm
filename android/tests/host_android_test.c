@@ -1,11 +1,14 @@
 #include "host_android.h"
 #include "screen_metrics.h"
 #include "input.h"
+#include "s2a_programs.h"
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 // 接口 v2.15 链接桩：宿主单测不链 runtime/src/os.c，必须以定义满足 host_android.c 的强引用；
 // 此桩镜像其契约（-1 = 平台壳没设过）。验的是 set_console_mode 有没有转调 s2a_console_mode_set；
@@ -165,6 +168,23 @@ int main(void) {
     if (action == S2A_ANDROID_FOREGROUND_FREEZE) { frozen = 1; freezes++; }
     CHECK(freezes == 1 && unfreezes == 1 && !frozen);
 
+    // 换程序 / 同程序重启（游戏 ExecuteProgram / RestartProgram）：安卓不做进程内重建，s2a_host_relaunch（session.c 的 s2a_host_restart 核完会话状态后调）走停局
+    //   S2A_HOST_STOP_RELAUNCH、detail = 登记的下一局序号。停局一个进程只采纳一次，正例放在子进程里跑（父进程的停局状态留给下面的用例）
+    CHECK(s2a_host_select_program(-1) == -1 && s2a_host_select_program(16) == -1);
+    pid_t child = fork();
+    if (child == 0) {
+        int bad = 0;
+        if (s2a_host_select_program(3) != 0) bad |= 1;
+        if (s2a_host_relaunch() != 0) bad |= 2;                       // 第一个停局请求：受理
+        if (!s2a_android_host_take_stop(&reason, detail, sizeof detail) || reason != S2A_HOST_STOP_RELAUNCH || strcmp(detail, "3")) bad |= 4;
+        if (s2a_host_select_program(0) != 0 || s2a_host_relaunch() != -3) bad |= 8;   // 这一局已在收：不受理
+        _exit(bad);
+    }
+    int status = -1;
+    CHECK(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status));
+    if (WIFEXITED(status) && WEXITSTATUS(status)) fprintf(stderr, "relaunch child failed checks mask %d\n", WEXITSTATUS(status));
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
     // stop: nothing pending; a core thread's request wakes the fd and is taken once; later ones are
     // ignored; the detail is cut at a UTF-8 boundary.
     int fd = s2a_android_host_stop_fd();
@@ -182,6 +202,7 @@ int main(void) {
     CHECK(poll(&pfd, 1, 0) == 0 && !s2a_android_host_take_stop(&reason, detail, sizeof detail));
     stop_thread(&again);
     CHECK(poll(&pfd, 1, 0) == 0);
+    CHECK(s2a_host_relaunch() == -3);   // 别的停局（设备丢失）先到：重启不受理，服务层据此不改用户通道
 
     if (failures) return 1;
     printf("android host api: user / meminfo (%llu MiB total, %llu MiB available, %llu MiB resident) / input / display / stop ok\n",

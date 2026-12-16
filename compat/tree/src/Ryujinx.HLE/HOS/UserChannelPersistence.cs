@@ -39,6 +39,25 @@ namespace Ryujinx.HLE.HOS
 
         public bool IsEmpty => _userChannelStorages.Count == 0;
 
+        // S2Arm：换进程重新起局的壳（安卓）把用户通道带到新进程（services Host.cs 通道交接）。
+        //   Storages 从栈底到栈顶；Restore 原样还原四项，栈顺序不变
+        public byte[][] Storages()
+        {
+            byte[][] top = _userChannelStorages.ToArray();   // 栈顶在前
+            Array.Reverse(top);
+            return top;
+        }
+
+        public void Restore(int previousIndex, int index, ProgramSpecifyKind kind, bool shouldRestart, byte[][] bottomToTop)
+        {
+            PreviousIndex = previousIndex;
+            Index = index;
+            Kind = kind;
+            ShouldRestart = shouldRestart;
+            _userChannelStorages.Clear();
+            foreach (byte[] data in bottomToTop) _userChannelStorages.Push(data);
+        }
+
         public void ExecuteProgram(ProgramSpecifyKind kind, ulong value)
         {
             Kind = kind;

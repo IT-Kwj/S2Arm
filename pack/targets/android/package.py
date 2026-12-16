@@ -583,9 +583,7 @@ def package(root, out, engine=None, img_dir=None, consume=False):
                 print('🟡 不带 direct-vulkan.txt（' + why_not + '）：本包照旧走通用路径。')
             # make_pack 输出不缓冲（同 python -u）：android.log 逐行实时到达，看得出改写各轮、拷贝、摘要的先后与时刻（原先块缓冲，改写到出包十几行在结束时一起到）。
             #   用环境变量不加 -u：参数表不变（调用方与单测按参数位置认 make_pack 与包目录）
-            subprocess.run([py, str(tool / 'make_pack.py'), str(pack), '--root', str(root), *vulkan_flag, *packed_flags],
-                           env=make_env, check=True)
-            steps.step()
+            # 描述符的翻译闭包身份：根与多程序合集各支共用（同一个编译器），先取到
             if engine:
                 identity = engine / 'identity.json'   # 与通用 App 里的编译器同源（engine_template.py 同一次构建写出）
             else:
@@ -594,6 +592,15 @@ def package(root, out, engine=None, img_dir=None, consume=False):
                 # 描述符的翻译闭包取本源码树编译器的构建身份（与同一提交构建的通用 App 同源同配置）。
                 subprocess.run(['bash', str(builder), '--direct-identity'], env=env, check=True)
                 identity = build_source / 'build/android-direct/identity.json'
+            # 多程序合集（#1545 / #3254）：序号 1.. 各支先按根同一套出成完整子包（make_pack → describe → 挂描述符），再整份嵌进根包 programs/<n>/
+            children = [f'{n}={child}' for n, child in
+                        ((n, build_child_pack(py, tool, child_root, stage / 'programs' / str(n), identity, make_env, packed_flags))
+                         for n, child_root in program_roots(root))]
+            subprocess.run([py, str(tool / 'make_pack.py'), str(pack), '--root', str(root), *vulkan_flag, *packed_flags,
+                            *(arg for c in children for arg in ('--program', c))],
+                           env=make_env, check=True)
+            shutil.rmtree(stage / 'programs', ignore_errors=True)   # 子包已拷进根包（根包里那份才进 game.img）
+            steps.step()
             steps.step()
             descriptor = stage / 'graphics.v1.json'
             subprocess.run([py, str(tool / 'direct_library.py'), 'describe', '--pack', str(pack), '--no-byte-check',
@@ -648,6 +655,33 @@ def package(root, out, engine=None, img_dir=None, consume=False):
             rename_dir(stage, delivery)   # 本轮刚写完 game.img 等整棵交付目录：同上，Windows 上被扫着的文件会让目录改名报 WinError 5
             shutil.rmtree(old, ignore_errors=True)
     return dict(program=str(delivery / 'program'), pack=str(delivery / 'pack'), img=str(image or delivery / 'pack' / IMAGE))
+
+
+def program_roots(root):
+    """多程序合集：产物根下 programs/<n>/（pack/multi_program.py 挂上的各支子产物根，与根同结构）→ [(n, 目录)]，序号从 1 连续"""
+    rows = []
+    for n in range(1, 16):
+        child = Path(root) / 'programs' / str(n)
+        if not (child / 'exefs' / 'main.npdm').is_file():
+            break
+        rows.append((n, child))
+    return rows
+
+
+def build_child_pack(py, tool, child_root, pack, identity, env, packed_flags):
+    """序号 n 那一支按根同一套出成完整安卓包：make_pack（改写、原始资源、索引）→ describe → 挂直连描述符；不拆程序、不写 game.img（随根包进 IMG）"""
+    vulkan, _ = direct_vulkan_candidate(child_root, tool)
+    pack.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run([py, str(tool / 'make_pack.py'), str(pack), '--root', str(child_root),
+                    *(['--direct-vulkan'] if vulkan else []), *packed_flags], env=env, check=True)
+    descriptor = pack.parent / f'graphics.{pack.name}.json'
+    subprocess.run([py, str(tool / 'direct_library.py'), 'describe', '--pack', str(pack), '--no-byte-check',
+                    '--identity', str(identity), '--descriptor', str(descriptor)], env=env, check=True)
+    subprocess.run([py, str(tool / 'make_pack.py'), str(pack), '--attach-graphics', str(descriptor), *packed_flags],
+                   env=env, check=True)
+    descriptor.unlink()
+    print(f'🟢 多程序合集序号 {pack.name}：子包已出（{child_root}）', flush=True)
+    return pack
 
 
 TARGET_JSON = Path(__file__).resolve().parent / 'target.json'

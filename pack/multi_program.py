@@ -137,7 +137,13 @@ def _remove(path):
         shutil.rmtree(path)
 
 
-def attach_programs(roots, game, programs, env, repo, log):
+def module_npdm(root, platform):
+    """这一支的 main.npdm 在产物根里的位置：安卓刷新不铺平模块，留在 exefs/（服务层 Application.ProgramCount、package.program_roots 同口径）；
+    Mac / iPhone 产物根模块目录与游戏数据目录同根"""
+    return Path(root) / ("exefs/main.npdm" if platform == "android" else "main.npdm")
+
+
+def attach_programs(roots, game, programs, env, repo, log, platform="macos"):
     roots, log = Path(roots), Path(log)
     tag_log = log.with_name(log.stem + ".tag" + log.suffix)
     begin_log = log.with_name(log.stem + ".begin" + log.suffix)
@@ -178,7 +184,7 @@ def attach_programs(roots, game, programs, env, repo, log):
                 env,
                 f"物化子程序序号 {index}",
             )
-            if not (destination / "main.npdm").is_file():
+            if not module_npdm(destination, platform).is_file():
                 raise BuildError(f"子程序序号 {index} 物化后缺 main.npdm：{destination}")
             romfs = destination / "romfs"
             if romfs.is_symlink() or not (
@@ -314,11 +320,11 @@ def build(*, extract, work, logs, product, game, source_dir, platform, env=None,
             f"刷新子程序序号 {index}",
         )
         child_root = current_root(roots, child_game)
-        if child_root is None or not (child_root / "main.npdm").is_file():
+        if child_root is None or not module_npdm(child_root, platform).is_file():
             raise BuildError(f"子程序序号 {index} 刷新后缺现行产物根或 main.npdm")
         built.append((index, child_root))
         print(f"🟢 多程序合集序号 {index}（{child_title}）→ {child_root}", flush=True)
-    final = attach_programs(roots, game, built, child_env, repo, logs / "attach.log")
+    final = attach_programs(roots, game, built, child_env, repo, logs / "attach.log", platform)
     print(f"🟢 多程序合集已组装 {count} 支 → {final}", flush=True)
     return final
 
@@ -331,7 +337,7 @@ def main(argv=None):
     parser.add_argument("--product", required=True, type=Path)
     parser.add_argument("--game", required=True)
     parser.add_argument("--source-dir", required=True, type=Path)
-    parser.add_argument("--platform", required=True, choices=("macos", "ios"))
+    parser.add_argument("--platform", required=True, choices=("macos", "ios", "android"))
     args = parser.parse_args(argv)
     try:
         build(

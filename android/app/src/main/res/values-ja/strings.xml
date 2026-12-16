@@ -209,6 +209,8 @@
     <string name="library_switch_confirm">終了して起動</string>
     <string name="library_switch_waiting">「%1$s」を終了しています…</string>
     <string name="library_switch_timeout">実行中のゲームが 20 秒以内に終了しませんでした。少し待ってからもう一度タップしてください。</string>
+    <string name="library_relaunch_waiting">「%1$s」を再起動しています…</string>
+    <string name="library_relaunch_timeout">「%1$s」が再起動を求めましたが、前の実行が 20 秒以内に終了しませんでした。もう一度ゲームをタップしてください。</string>
     <string name="library_switch_cancel">キャンセル</string>
     <string name="library_delete">ゲームを削除</string>
     <string name="library_delete_cancel">キャンセル</string>
@@ -396,6 +398,7 @@
     <string name="keyboard_cancel">キャンセル</string>
     <string name="keyboard_invalid">文字数と使える文字を確認してください</string>
     <string name="load_starting">起動中…</string>
+    <string name="load_restarting">再起動しています…</string>
     <string name="settings_app_section">App 設定</string>
     <string name="settings_game_section">ゲーム設定</string>
     <string name="controllers_title">コントローラー</string>

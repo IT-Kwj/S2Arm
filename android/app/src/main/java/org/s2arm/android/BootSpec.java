@@ -93,6 +93,8 @@ final class BootSpec {
     String sessionId;
     BootContract.Game game;
     String gameRoot, userRoot, saveRoot, cacheRoot, logDir;
+    /** 多程序合集起哪一支（0 = 根；n = 包里 programs/&lt;n&gt;/，BootContract.openProgram）。用户通道的序号由服务层从交接文件读，这里只定起哪份模块 / 图形库 */
+    int program;
     /** RuntimeLibrary.json() of this process (diagnostics.runtimeLibrary, a JSON object): which libs2arm_android.so runs. */
     String runtimeLibrary;
     User user = new User();

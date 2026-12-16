@@ -994,6 +994,8 @@ echo "Android package C/Python backend matrix: running real rewrites and Java co
 (
     unset S2A_REWRITER_C S2A_REWRITER_BUNDLED
     s2a_gate_step "$PY" "$android_dir/tests/make_pack_rewriter_test.py" -v
+# 多程序合集安卓包（#3254）：子包嵌进 programs/<n>/、根 artifact programs[]（序号连续、程序号 = 根 + n、只许一层）；负对照 2 处
+s2a_gate_step "$PY" "$android_dir/tests/make_pack_programs_test.py"
 )
 
 # Offline codec build/packaging regression (source preparation is explicit).

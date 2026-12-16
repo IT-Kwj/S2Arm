@@ -77,6 +77,19 @@ class PackLayoutTest(unittest.TestCase):
         self.assertEqual(artifact['titleId'], '0100FE701475A000')
         self.assertIn('【红】程序号对不上：程序本体 exefs/main.npdm（ACI0）是 0100000000ABCDEF，元数据 ctl/control.nacp（0x3038）是 0100FE701475A000', err.getvalue())
 
+    def test_sub_program_takes_npdm_title_quietly(self):
+        # 多程序合集（#3254 真文件）：序号 1 的程序本体 ACI0 是应用号 + 1，control 与根共用（应用号）。
+        # 期望手写（夹具 NPDM 是 …ABCDEF，control 改成 …ABCDEE）：程序号取 NPDM 的 0100000000ABCDEF（= …ABCDEE + 1），不打「程序号对不上」；12-15 前取的是应用号 …ABCDEE，子包被判成「不是根 + 1」
+        import contextlib, io
+        nacp = bytearray((self.root / 'ctl/control.nacp').read_bytes())
+        struct.pack_into('<Q', nacp, 0x3038, 0x0100000000ABCDEE)
+        (self.root / 'ctl/control.nacp').write_bytes(nacp)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            _, _, artifact = self.make()
+        self.assertEqual(artifact['titleId'], '0100000000ABCDEF')
+        self.assertNotIn('程序号对不上', err.getvalue())
+
     def test_matching_identity_is_quiet(self):
         import contextlib, io
         err = io.StringIO()

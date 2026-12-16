@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 安卓 12 起每次起页系统先铺一张启动窗（Splash Screen），底色取 windowSplashScreenBackground；没设时系统铺白底
+     （真机录屏：正常起局白屏约 1 秒，换程序时库页、游戏页各闪一次）。这里给两种页配同自己底色的纯色，不放图标。 -->
+<resources>
+    <style name="AppTheme" parent="AppThemeBase">
+        <item name="android:windowSplashScreenBackground">#101820</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@android:color/transparent</item>
+    </style>
+    <style name="GameTheme" parent="AppTheme">
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:windowSplashScreenBackground">@android:color/black</item>
+    </style>
+</resources>

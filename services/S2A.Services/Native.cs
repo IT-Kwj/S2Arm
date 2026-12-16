@@ -402,6 +402,9 @@ namespace S2A.Services
             [DllImport(Lib)] public static extern int s2a_session_service_failed(uint generation);
             [DllImport(Lib)] public static extern void s2a_session_process_exit(uint generation);
             [DllImport(Lib)] public static extern int s2a_host_session_state();
+            // 生命周期（runtime/include/s2a_session.h、s2a_programs.h）：苹果进程内重建；安卓停局后按序号换进程重新拉起（host_android.c）。宿主不提供 = EntryPointNotFoundException
+            [DllImport(Lib)] public static extern unsafe int s2a_host_restart(delegate* unmanaged<int, byte*, nint, void> callback, nint context);
+            [DllImport(Lib)] public static extern int s2a_host_select_program(int n);
             // 系统键盘桥接（runtime/src/text_input.c，TextInput.cs）：0 = 平台没登记输入框（安卓 / 开发宿主）或无人值守
             [DllImport(Lib)] public static extern unsafe int s2a_host_text_input(long id, byte* json, delegate* unmanaged<long, int, byte*, void> cb);
             [DllImport(Lib)] public static extern void s2a_host_text_input_cancel(long id);

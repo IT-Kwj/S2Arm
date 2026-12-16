@@ -30,6 +30,9 @@ FILES = {
     'dguard': JAVA / 'DguardNotice.java',
     'keyboard': JAVA / 'HostKeyboard.java',
     'legacy': JAVA / 'LegacyTextInput.java',
+    'relaunch': JAVA / 'ProgramRelaunch.java',
+    'manifest': ANDROID / 'app/src/main/AndroidManifest.xml',
+    'styles31': RES / 'values-v31/styles.xml',
     'en': RES / 'values/strings.xml',
     'zh': RES / 'values-zh/strings.xml',
 }
@@ -121,6 +124,32 @@ def problems(src):
     need(re.search(r'if \(gameMode\) \{[^}]*loadPage = buildLoadPage\(getIntent\(\)\.getStringExtra\(GameActivity\.NAME_EXTRA\)\);'
                    r'[^}]*root\.addView\(loadPage,[^}]*panel\.bringToFront\(\);', create) is not None,
          'load page: game sessions get it on top, the debug panel above it')
+    # 换程序 / 同程序重启（ProgramRelaunch）：库页等旧进程退出那一段盖同样子的加载页「正在重新启动…」，新一局加载页说同一句；没起成就撤掉露出原因
+    page = body(main, 'private LinearLayout buildLoadPage(String name)')
+    need('getBooleanExtra(ProgramRelaunch.RELAUNCHED_EXTRA, false)' in page and 'relaunched ? R.string.load_restarting : R.string.load_starting' in page,
+         'load page: a relaunched session says Restarting')
+    asked = body(lib, 'private void relaunchIfAsked()')
+    need('if (next == null) { hideRelaunchCover(); return; }' in asked
+         and 'relaunchCover = MainActivity.loadPage(this, next.getString(GameActivity.NAME_EXTRA), R.string.load_restarting);' in asked
+         and asked.index('relaunchCover = MainActivity.loadPage') < asked.index('waitThenRelaunch('),
+         'relaunch: the library is covered by the same load page while the old game exits')
+    wait = body(lib, 'private void waitThenRelaunch(')
+    need(wait.count('hideRelaunchCover();') == 2, 'relaunch: a failed or timed-out relaunch takes the cover away so the reason shows')
+    # 换程序两跳不放系统切换动画、启动窗只铺纯色（真机录屏：没设时旧页缩成卡片滑走、白底启动窗闪过）
+    quiet = body(src['relaunch'], 'static Bundle quietStart(Context context)')
+    need('makeCustomAnimation(context, 0, 0)' in quiet and 'SPLASH_SCREEN_STYLE_SOLID_COLOR' in quiet,
+         'relaunch: quiet start = no switch animation and a solid-colour splash')
+    need('startActivity(ProgramRelaunch.toLibrary(this, getIntent(), program), ProgramRelaunch.quietStart(this));' in body(main, 'private void relaunch(')
+         and 'startActivity(GameActivity.launch(this, options, titleId).addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION), ProgramRelaunch.quietStart(this));' in wait
+         and 'Intent.FLAG_ACTIVITY_NO_ANIMATION' in body(src['relaunch'], 'static Intent toLibrary('),
+         'relaunch: both hops (game -> library, library -> game) start quietly')
+    themes = {st.get('name'): {i.get('name'): (i.text or '').strip() for i in st} for st in ET.fromstring(src['styles31']).iter('style')}
+    need(themes.get('GameTheme', {}).get('android:windowSplashScreenBackground') == '@android:color/black'
+         and themes.get('GameTheme', {}).get('android:windowBackground') == '@android:color/black'
+         and themes.get('AppTheme', {}).get('android:windowSplashScreenBackground') == '#101820',
+         'splash: the system starting window takes each page\'s own background (game black, app #101820), not the white default')
+    need(re.search(r'android:name="\.GameActivity"[^>]*android:theme="@style/GameTheme"', src['manifest'], re.S) is not None,
+         'splash: GameActivity uses GameTheme')
     start = body(main, 'private void tryStartGame()')
     accepted = start.index('panel.setVisibility(android.view.View.GONE);')
     need('if (loadPage != null) loadPage.setVisibility(android.view.View.GONE);' in start[accepted:start.index('} catch')],

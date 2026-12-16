@@ -178,6 +178,37 @@ public final class BootContractTest {
         return null;
     }
 
+    // 多程序合集（#3254）：版本目录里嵌一支完整子包 programs/<n>/（自己的 manifest / index / npdm / control / romfs / 模块 / artifact），
+    //   根 artifact 加 programs[]。childTitle 写进子 artifact；返回子 artifact 的 sha256（可故意写错）
+    private static final String REV = "revisions/sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/";
+
+    private static void withProgram(File root, int n, String childTitle, String programsJson) throws Exception {
+        String p = REV + "programs/" + n + "/";
+        write(root, p + "manifest.json", "{\"version\":2}\n");
+        write(root, p + "index.tsv", "");
+        write(root, p + "exefs/main.npdm", new byte[128]);
+        write(root, p + "ctl/control.nacp", new byte[0x4000]);
+        write(root, p + "romfs/readme.txt", "child\n");
+        write(root, p + "modules/main.patched.bin", new byte[4096]);
+        write(root, p + "modules/main.fixups.tsv", "# TARGET\tandroid\n# REWRITE_ABI\tandroid-sp-safe-v1\n");
+        write(root, p + "modules/main.gates.tsv", "0x100\tsvc\t1\t0x128\n");
+        write(root, p + "game-build-artifact.json",
+            artifact(BootContract.REWRITE_ABI, "modules/main.patched.bin", "modules/main.fixups.tsv")
+                .replace("\"titleId\": \"0100000000ABCDEF\"", "\"titleId\": \"" + childTitle + "\""));
+        String sha = sha(new File(root, p + "game-build-artifact.json"));
+        replaceArtifact(root, artifact(BootContract.REWRITE_ABI, "modules/main.patched.bin", "modules/main.fixups.tsv")
+            .replace("  \"modules\": [", "  \"programs\": " + programsJson.replace("$SHA", sha) + ",\n  \"modules\": ["));
+    }
+
+    private static void expectBadProgram(File root, int n, String what) {
+        try {
+            BootContract.openProgram(root, n);
+            check(false, what + " was accepted");
+        } catch (BootContract.BadGame e) {
+            check(true, what + " rejected: " + e.getMessage());
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         if (args.length > 0) {
             BootContract.Game game = BootContract.open(new File(args[0]));
@@ -541,6 +572,42 @@ public final class BootContractTest {
         replaceArtifact(mainNotFirst, artifactWithModules("subsdk0", "main"));
         BootContract.Game mainFirst = BootContract.open(mainNotFirst);   // main 不在第一：排到第一（不堵门）
         check(mainFirst.modules.get(0).name.equals("main") && mainFirst.modules.get(1).name.equals("subsdk0"), "main moved first");
+
+        {   // 多程序合集（#3254）：期望按规则手写（路径 = programs/1/ + 子 artifact 里的相对路径；程序号 = 根 + 1）
+            String one = "[{\"index\": 1, \"artifact\": \"programs/1/game-build-artifact.json\", \"sha256\": \"$SHA\"}]";
+            File multi = valid();
+            withProgram(multi, 1, "0100000000ABCDF0", one);
+            BootContract.Game top = BootContract.open(multi);
+            check(top.programs.size() == 1 && top.programs.get(0).index == 1, "root lists program 1");
+            check(BootContract.openProgram(multi, 0).npdm.equals("exefs/main.npdm"), "program 0 is the root");
+            BootContract.Game sub = BootContract.openProgram(multi, 1);
+            check(sub.npdm.equals("programs/1/exefs/main.npdm") && sub.control.equals("programs/1/ctl/control.nacp")
+                && sub.romfs.equals("programs/1/romfs"), "program 1 paths: " + sub.npdm + " " + sub.control + " " + sub.romfs);
+            check(sub.modules.size() == 1 && sub.modules.get(0).image.equals("programs/1/modules/main.patched.bin")
+                && sub.modules.get(0).gates.equals("programs/1/modules/main.gates.tsv"), "program 1 module paths");
+            check(sub.modulesDir.endsWith("programs" + File.separator + "1" + File.separator + "modules"), "program 1 modulesDir " + sub.modulesDir);
+            check(sub.titleId.equals("0100000000ABCDF0") && sub.libraryTitleId.equals("0100000000ABCDEF")
+                && sub.contentRoot.equals(top.contentRoot) && sub.libraryArtifactSha256.equals(top.artifactSha256) && sub.program == 1,
+                "program 1 identity: own titleId, library = root, same version");
+            check(top.libraryTitleId.equals(top.titleId) && top.program == 0, "root library identity is itself");
+            expectBadProgram(multi, 2, "program 2 absent from programs[]");
+
+            File wrongSha = valid();
+            withProgram(wrongSha, 1, "0100000000ABCDF0", one.replace("$SHA", "0000000000000000000000000000000000000000000000000000000000000000"));
+            expectBadProgram(wrongSha, 1, "program artifact sha256 mismatch");
+
+            File wrongTitle = valid();
+            withProgram(wrongTitle, 1, "0100000000ABCDF1", one);   // 序号 1 却是根 + 2
+            expectBadProgram(wrongTitle, 1, "program titleId is not root + index");
+
+            File badOrder = valid();
+            withProgram(badOrder, 1, "0100000000ABCDF0", one.replace("\"index\": 1", "\"index\": 2"));
+            expectBad(badOrder, "programs[] not numbered 1.. in order");
+
+            File outsideProgram = valid();
+            withProgram(outsideProgram, 1, "0100000000ABCDF0", one.replace("programs/1/game-build-artifact.json", "game-build-artifact.json"));
+            expectBad(outsideProgram, "programs[].artifact outside programs/<n>/");
+        }
 
         System.out.println(failures == 0 ? "BootContract: ok" : "BootContract: " + failures + " FAILED");
         if (failures != 0) System.exit(1);
