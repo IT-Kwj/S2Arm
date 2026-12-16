@@ -1004,18 +1004,27 @@ void main() {{
         # guard; the compiler sees the copied producer and copied header.
         cache = (native/'gfx_plat/nvk_shader_fact_cache.h').read_text()
         base.append('-I'+str(native/'gfx_plat'))
-        for name, before, after in [
+        def scoped(text, scope):
+            # scope = 函数头前缀：变异只在这个函数体里找锚点、只改这一处；别的函数里出现同样的文字不影响
+            if scope is None:
+                return 0, len(text)
+            start = text.index(scope)
+            assert text.count(scope) == 1, (scope, 'scope anchor')
+            return start, text.index('\n}\n', start) + 3
+        for name, scope, before, after in [
             # 锚点取组合表那一行：事实复用放宽（#2166）后，表后高槽事实的检查里也有一模一样的尾巴（那处由 --fact-wide-mutants 的 tail-buffer-accepted 钉）
-            ('input', 't->handle != 8 + 2 * slot || t->cbuf_slot != -1 || t->separate || t->is_buffer) return 0;',
+            ('input', None, 't->handle != 8 + 2 * slot || t->cbuf_slot != -1 || t->separate || t->is_buffer) return 0;',
                       't->handle != 8 + 2 * slot || t->cbuf_slot != -1 || t->separate) return 0;'),
-            ('reflection', 'e->src_kind == NVN_RB_TBUF || ', ''),
+            # 反射段在 fact_cache_mask 里；库程序掩码 fact_cache_mask_lib 也有同样的拒收前缀，所以限定在函数体内找
+            ('reflection', 'static int fact_cache_mask(', 'e->src_kind == NVN_RB_TBUF || ', ''),
         ]:
-            assert cache.count(before) == 1, (name, 'mutation anchor')
+            lo, hi = scoped(cache, scope)
+            assert cache[lo:hi].count(before) == 1, (name, 'mutation anchor')
             directory = out/('tbuf-cache-' + name)
             directory.mkdir(exist_ok=True)
             shader = directory/'nvk_shader.c'
             shader.write_text(code)
-            (directory/'nvk_shader_fact_cache.h').write_text(cache.replace(before, after))
+            (directory/'nvk_shader_fact_cache.h').write_text(cache[:lo] + cache[lo:hi].replace(before, after) + cache[hi:])
             if name == 'input':
                 result = run('tbuf-cache-input-test', shader)
                 expected = 'TBUF input fact prevents dependency identity reuse'
