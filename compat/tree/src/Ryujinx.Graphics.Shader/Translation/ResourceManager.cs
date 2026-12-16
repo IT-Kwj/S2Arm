@@ -30,6 +30,8 @@ namespace Ryujinx.Graphics.Shader.Translation
 
         private SetBindingPair _s2aOobRecord = new(-1, -1);
         private bool _s2aOobRecordQueried;
+        private SetBindingPair _s2aPoolMark = new(-1, -1);
+        private bool _s2aPoolMarkQueried;
 
         private readonly record struct TextureInfo(int CbufSlot, int Handle, int ArrayLength, bool Separate, SamplerType Type, TextureFormat Format);
 
@@ -258,6 +260,38 @@ namespace Ryujinx.Graphics.Shader.Translation
             }
 
             binding = _s2aOobRecord.Binding;
+            return binding >= 0;
+        }
+
+        /// <summary>
+        /// S2A：整池贴图已读标记缓冲（<see cref="S2APoolReadMark"/>）的绑定号；第一次调用时向 GPU 访问器申请并声明（可写）。
+        /// 宿主不收、或本阶段不能写存储缓冲时返回 false，调用方不记。
+        /// </summary>
+        public bool TryGetS2APoolMarkBinding(out int binding)
+        {
+            if (!_s2aPoolMarkQueried)
+            {
+                _s2aPoolMarkQueried = true;
+                _s2aPoolMark = _gpuAccessor.CreateS2APoolMarkBinding(_stage);
+
+                if (_s2aPoolMark.Binding >= 0)
+                {
+                    StructureType type = new(new[]
+                    {
+                        new StructureField(AggregateType.Array | AggregateType.U32, "data", 0),
+                    });
+
+                    Properties.AddOrUpdateStorageBuffer(new(
+                        BufferLayout.Std430,
+                        _s2aPoolMark.SetIndex,
+                        _s2aPoolMark.Binding,
+                        $"{_stagePrefix}_s2a_pmark",
+                        type,
+                        BufferUsageFlags.Write | BufferUsageFlags.S2APoolMark));
+                }
+            }
+
+            binding = _s2aPoolMark.Binding;
             return binding >= 0;
         }
 

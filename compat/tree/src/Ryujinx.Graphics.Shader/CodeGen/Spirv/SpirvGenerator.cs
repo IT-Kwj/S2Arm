@@ -411,7 +411,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                         context.AddExecutionMode(spvFunc, ExecutionMode.DepthReplacing);
                     }
 
-                    if (context.Definitions.EarlyZForce)
+                    if (context.Definitions.EarlyZForce || context.Properties.S2APoolMarkEarlyTests)
                     {
                         context.AddExecutionMode(spvFunc, ExecutionMode.EarlyFragmentTests);
                     }

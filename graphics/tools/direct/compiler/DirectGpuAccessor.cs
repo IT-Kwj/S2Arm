@@ -111,6 +111,15 @@ namespace S2A.DirectCompiler
             return new SetBindingPair(1, binding);
         }
 
+        // 整池贴图已读标记缓冲（S2APoolReadMark）：与存储缓冲同一组、同一计数，种类 poolMark，没有客体来源；宿主绑回放层自持的那一块（NVN_RB_PMARK）
+        public SetBindingPair PoolMark(string stage)
+        {
+            Count(stage, "storage", _profile.Caps.MaximumStorageBuffersPerStage);
+            int binding = _storage++;
+            Bindings.Add(new DirectBinding(stage, "poolMark", "poolReadMark", 1, binding, 1) { Writable = true });
+            return new SetBindingPair(1, binding);
+        }
+
         public SetBindingPair Texture(string stage, int count, bool isBuffer, int slot = -1)
         {
             Count(stage, "texture", _profile.Caps.MaximumTexturesPerStage);
@@ -274,6 +283,19 @@ namespace S2A.DirectCompiler
         public bool QueryHostStorageOobRecord() => Record("QueryHostStorageOobRecord", "", false, "direct-v1:no-storage-oob-recorder");
         // 11-01 #967 补丁（a703ee14a）新加：Mac 直连 ABI 2 由宿主给贴图尺寸表；安卓 Vulkan 直连宿主没有这张表，同上显式答假（= 接口缺省，SPIR-V 不变）
         public bool QueryHostSupportsTextureSizeTable() => Record("QueryHostSupportsTextureSizeTable", "", false, "direct-v1:no-texture-size-table host contract");
+        // 整池贴图已读标记（S2APoolReadMark，回放 rp_res.c 按它判贴图副本闲置 / 缺页）：本阶段能写存储缓冲才要（片元 fragmentStoresAndAtomics、
+        //   顶点 / 细分 / 几何 vertexPipelineStoresAndAtomics、计算总能）；不能写的阶段答 (-1, -1)，整池读照旧、只是不记（宿主把这类贴图当一直在读，不放）。
+        //   片元：fragmentStoresAndAtomics 是安卓建设备的必需特性（android/native/direct/vk_device.c required），没有就不出设备，所以总能
+        public SetBindingPair CreateS2APoolMarkBinding(ShaderStage stage)
+        {
+            bool can = stage switch
+            {
+                ShaderStage.Compute or ShaderStage.Fragment => true,
+                _ => _profile.Caps.SupportsVertexStoreAndAtomics,
+            };
+            return Record("CreateS2APoolMarkBinding", "stage=" + stage,
+                can ? _allocator.PoolMark(_stage.Stage) : new SetBindingPair(-1, -1), can ? "binding-allocator" : ProfileSource);
+        }
         public SetBindingPair CreateS2AStorageOobRecordBinding(ShaderStage stage) =>
             Record("CreateS2AStorageOobRecordBinding", "stage=" + stage, new SetBindingPair(-1, -1), "direct-v1:no-storage-oob-recorder");
         public bool QueryHostRequiresLinkedVaryingInterface() => Record("QueryHostRequiresLinkedVaryingInterface", "",

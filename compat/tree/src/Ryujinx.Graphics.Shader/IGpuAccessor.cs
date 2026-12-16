@@ -159,6 +159,16 @@ namespace Ryujinx.Graphics.Shader
         }
 
         /// <summary>
+        /// S2A：整池贴图已读标记缓冲（<see cref="S2APoolReadMark"/>）的绑定；宿主不收已读标记、或该阶段不能写存储缓冲时为 (-1, -1)，此时整池读照旧、不记。
+        /// </summary>
+        /// <param name="stage">翻译中的阶段</param>
+        /// <returns>集合与绑定号</returns>
+        SetBindingPair CreateS2APoolMarkBinding(ShaderStage stage)
+        {
+            return new SetBindingPair(-1, -1);
+        }
+
+        /// <summary>
         /// Gets the binding number of a texture.
         /// </summary>
         /// <param name="count">For array of textures, the number of elements of the array, otherwise it should be 1</param>

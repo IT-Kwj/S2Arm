@@ -91,6 +91,22 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             bool hasSampler = !texOp.Inst.IsImage();
 
+            // S2A：整池读记已读标记（S2APoolReadMark，宿主按它判哪些编号这些提交真被读过：闲置久的贴图副本可放，放了的被读到 = 缺页下一提交重建）。
+            //   按整数坐标取纹素、取尺寸 / 级数、图像读写另记「要原尺寸」：这些读拿低精度替身会错，宿主不对它们换替身。宿主不收时不出这两笔写。
+            if (resourceManager.TryGetS2APoolMarkBinding(out int markBinding))
+            {
+                block.Operations.AddBefore(node, new Operation(Instruction.Store, StorageKind.StorageBuffer, null,
+                    OperandHelper.Const(markBinding), OperandHelper.Const(0), textureIndex, OperandHelper.Const(1)));
+
+                if (!hasSampler || texOp.Inst.IsTextureQuery() || texOp.Flags.HasFlag(TextureFlags.IntCoords))
+                {
+                    Operand exactIndex = OperandHelper.Local();
+                    block.Operations.AddBefore(node, new Operation(Instruction.Add, exactIndex, textureIndex, OperandHelper.Const(S2APoolReadMark.ExactBase)));
+                    block.Operations.AddBefore(node, new Operation(Instruction.Store, StorageKind.StorageBuffer, null,
+                        OperandHelper.Const(markBinding), OperandHelper.Const(0), exactIndex, OperandHelper.Const(1)));
+                }
+            }
+
             SetBindingPair textureSetAndBinding = resourceManager.GetTextureOrImageBinding(
                 texOp.Inst,
                 texOp.Type,

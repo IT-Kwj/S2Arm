@@ -21,6 +21,9 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
         // Reference port: a global memory access traced to no storage buffer goes through a physical storage buffer pointer (GlobalToStorage.TryGenerateRawStorageOp)
         public bool UsesPhysicalPointers { get; set; }
 
+        // S2A：片元着色器只因整池已读标记（S2APoolReadMark）才有写：标记写不该改游戏原来的测试时机，按提前做片元测试出（TranslatorContext.Generate 判）
+        public bool S2APoolMarkEarlyTests { get; set; }
+
         public ShaderProperties()
         {
             _constantBuffers = new Dictionary<int, BufferDefinition>();
