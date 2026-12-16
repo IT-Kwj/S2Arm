@@ -6933,7 +6933,7 @@ static uint64_t g_land_calls, g_land_tex, g_land_b, g_land_ns, g_land_left_b, g_
 static land_log_win g_land_log;   // 明细行的打印规则（nvn_land_log.h，#3028）：慢回写按 10 秒窗汇总、破纪录才单打
 static pthread_mutex_t g_land_log_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_land_off = -1;   // DM_NVN_GPU_LAND=0 (read once); a test may set it around a negative control
-typedef struct { alias_key k; void *o; uint64_t wf; size_t sz; int scaled, bad; } land_e;   // scaled: storage at another size, read through rs_read_down; bad: that read failed (not landed)
+typedef struct { alias_key k; void *o; uint64_t wf; size_t sz; int scaled, bad; unsigned first, count; } land_e;   // scaled: storage at another size, read through rs_read_down; bad: that read failed (not landed)
 static int land_cmp(const void *a, const void *b) { uint64_t x = ((const land_e *)a)->wf, y = ((const land_e *)b)->wf; return x < y ? 1 : x > y ? -1 : 0; }   // latest write first
 static uint64_t g_land_scaled, g_land_scaled_bad;   // read-only counters (t_nvn_rscale group 37): textures landed from a storage at another size / whose draw back failed
 static id<MTLBuffer> rs_read_down(id<MTLTexture> mt, unsigned level, unsigned layer0, const NVNcopyRegion *r, int nz, double scx, double scy, size_t bpb);
@@ -6947,6 +6947,7 @@ static uint64_t g_land_async_n, g_land_async_ns, g_land_stale_skip;
 // 单测固定交错点。生产库直接编译本文件，不包含这个回调。
 typedef void (*land_test_hook)(const alias_key *, uint64_t);
 static land_test_hook g_land_before_piece;
+static size_t g_land_test_bytes, g_land_test_seed;
 #endif
 static dispatch_queue_t land_queue(void) { static dispatch_queue_t q; static dispatch_once_t o; dispatch_once(&o, ^{ q = dispatch_queue_create("s2a.gpu_land", DISPATCH_QUEUE_SERIAL); }); return q; }
 static dispatch_group_t land_group(void) { static dispatch_group_t g; static dispatch_once_t o; dispatch_once(&o, ^{ g = dispatch_group_create(); }); return g; }
@@ -6957,6 +6958,16 @@ void nvn_be_land_drain(void) { dispatch_group_wait(land_group(), DISPATCH_TIME_F
 enum { LAND_PIECE_BYTES = 64u << 10 };
 static int land_current_locked(const land_e *e) {
     return (uint64_t)(uintptr_t)nvn_hm_get(&g_alias_wrote, &e->k) == e->wf && nvn_hm_get(&g_alias, &e->k) == e->o;
+}
+// 单级的块线性存储，行宽恰好占满所有 GOB 时，每排完整的块都会被
+// nvn_swizzle 写满。最后一排的填充在每个块列内，不能按线性字节数截断。
+static uint64_t land_layer_prefix(const nvn_texdesc *d, uint64_t layer_size) {
+    uint32_t rb, rows, slices, bpb; uint64_t base; unsigned th, td;
+    if (d->levels > 1 || nvn_deswizzle_geom(d, 0, 0, &rb, &rows, &slices, &base, &th, &td, &bpb) ||
+        base || td || slices != 1 || th >= 29 || rb != (uint64_t)nvn_tex_level_gobs(d, 0) * 64) return 0;
+    uint32_t block_rows = 8u << th;
+    uint64_t prefix = (uint64_t)(rows - rows % block_rows) * rb;
+    return prefix <= layer_size ? prefix : 0;
 }
 static void land_finish(land_job *j, int ok) {
     land_e *L = j->L; uint32_t n = j->n; id<MTLBuffer> buf = j->buf ? CFBridgingRelease(j->buf) : nil; uint64_t gen0 = j->gen0, t0 = j->t0, t1 = j->t1;
@@ -6976,18 +6987,37 @@ static void land_finish(land_job *j, int ok) {
             const pool_t *p = (const pool_t *)(uintptr_t)k.pool;
             uint8_t *tmp = g_alias_pool_drop_gen == gen0 && p && p->mem && (uint64_t)k.off + TL.size <= p->size ? malloc(TL.size) : NULL;
             if (tmp) {
-                uint8_t *dst = p->mem + k.off; uint64_t *runs = NULL, sb = 0; int nr = gpw_stale(dst, TL.size, &runs, &sb), swz = 1;
+                unsigned first = L[i].first, past = L[i].count ? first + L[i].count : layers;
+                uint64_t start = TL.layer_size * first, span = L[i].count ? TL.layer_size * L[i].count : TL.size;
+                uint8_t *dst = p->mem + k.off; uint64_t *runs = NULL, sb = 0;
+                int nr = gpw_stale(dst + start, span, &runs, &sb), swz = 1;
                 // 读游戏内存走安全拷、写回只落整段可读的过期字节（12-05 D-G6MA 电车 GO iPad：游戏把窗口里一页改成不可访问（--- / 最大 rwx，这款一局解除物理映射 7.9 万次），
                 //   原先整段 memcpy 读它，提交线程 SIGBUS 在 gpu_land_eager。同 tex_src 一族 #b5a081 / #a4a895 / #f83b30：宿主读客体存储前先按当前权限判可读）
-                if (nr) { uint64_t q0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); safe_copy(tmp, dst, TL.size); size_t o3 = o2; uint64_t q1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); w_rd += q1 - q0;
-                    for (unsigned ly = 0; ly < layers && swz; ly++) for (unsigned lv = 0; lv < nl && swz; lv++) {
+                if (nr) {
+                    uint64_t q0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                    // 线性各级有效字节之和等于存储跨度时，块线性重排会覆盖每一字节。
+                    // 有行、级或层填充时保留原存储中的填充。缩放和三维存储仍按原路径处理。
+                    int plain = j->async && !L[i].scaled && k.d.target != NVN_TEXTURE_TARGET_3D;
+                    if (!plain || L[i].sz != span) {
+                        uint64_t prefix = plain && TL.layer_size * (past - first) == span ? land_layer_prefix(&k.d, TL.layer_size) : 0;
+                        if (!prefix) safe_copy(tmp + start, dst + start, span);
+                        else for (unsigned ly = first; ly < past; ly++) {
+                            uint64_t a = TL.layer_size * ly + prefix;
+                            safe_copy(tmp + a, dst + a, TL.layer_size - prefix);
+                        }
+#if __INCLUDE_LEVEL__ > 0
+                        g_land_test_seed += span - prefix * (past - first);
+#endif
+                    }
+                    size_t o3 = o2; uint64_t q1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); w_rd += q1 - q0;
+                    for (unsigned ly = first; ly < past && swz; ly++) for (unsigned lv = 0; lv < nl && swz; lv++) {
                         uint32_t rb, rows, slices, bpb; uint64_t base; unsigned th, td;
                         nvn_deswizzle_geom(&k.d, lv, ly, &rb, &rows, &slices, &base, &th, &td, &bpb);
                         if (nvn_swizzle(&k.d, lv, ly, (const uint8_t *)buf.contents + o3, rb, tmp)) swz = 0;
                         o3 += (size_t)rb * rows * slices; }
                     uint64_t q2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); w_swz += q2 - q1; w_runs += (uint64_t)nr;
                     int conflicted = 0;
-                    for (int r = 0; swz && r < nr; r++) { uint64_t a = runs[2 * r], e = runs[2 * r + 1];
+                    for (int r = 0; swz && r < nr; r++) { uint64_t a = start + runs[2 * r], e = start + runs[2 * r + 1];
                         uint64_t q3 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); int rd_ok = span_readable(dst + a, e - a); uint64_t q4 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); w_chk += q4 - q3;
                         if (!rd_ok) {   // 游戏已不让访问的那段：不落（落了也没人读），记数、首次报红
                             __atomic_fetch_add(&g_land_unreadable_b, e - a, __ATOMIC_RELAXED); static int once; if (!once++) MLOG("【红】 GPU content to land: guest bytes %p +%llu of ser=%llu are not accessible now (the game unmapped or protected them): not landed there", (void *)(dst + a), (unsigned long long)(e - a), (unsigned long long)j->serial);
@@ -7055,6 +7085,20 @@ static void land_finish(land_job *j, int ok) {
         (unsigned long long)c, (unsigned long long)(g_land_b >> 20), g_land_ns / 1e6, (unsigned long long)g_land_async_n, g_land_async_ns / 1e6, (unsigned long long)g_land_scaled, (unsigned long long)g_land_scaled_bad);
     free(j);
 }
+// 只有一张等大的未缩放数组贴图覆盖这个窗口时，取首尾待回写块之间的层。
+// 层内仍按完整 mip 链拷贝。多个存储别名、缩放读回和 3D 贴图沿用整图。
+static void land_trim_layers(land_e *e, const tex_t *t, uint64_t begin, uint64_t end) {
+    if (e->scaled || e->k.off != t->off || e->k.d.target != NVN_TEXTURE_TARGET_2D_ARRAY ||
+        !end || begin >= end || end > t->L.size) return;
+    nvn_texlayout l; nvn_tex_layout(&e->k.d, &l);
+    if (l.layers < 2 || !l.layer_size || l.size != t->L.size || l.layer_size * l.layers != l.size ||
+        e->sz % l.layers) return;
+    unsigned first = (unsigned)(begin / l.layer_size), last = (unsigned)((end - 1) / l.layer_size);
+    if (!first && last + 1 == l.layers) return;
+    e->first = first;
+    e->count = last + 1 - first;
+    e->sz = e->sz / l.layers * e->count;
+}
 static void gpu_land_x(const tex_t *t, int async) {
     if (g_land_off < 0) { const char *e = getenv("DM_NVN_GPU_LAND"); g_land_off = e && atoi(e) == 0; }
     int off = g_land_off;
@@ -7066,7 +7110,10 @@ static void gpu_land_x(const tex_t *t, int async) {
     //   refused as initial content (fill_nonfinite, the 10-28 lighting volume case)
     if (off || !t->mem || !t->pool || !t->L.size || (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) || (async && (t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) || nvn_sparse_pool(t->pool)) return;
     if (!atomic_load(&g_sub_thread_set) || !on_sub_thread()) return;
-    { uint64_t *r0 = NULL, b0 = 0; int n0 = gpw_stale(t->mem, t->L.size, &r0, &b0); free(r0); if (!n0) return; }
+    uint64_t begin, end;
+    { uint64_t *r0 = NULL, b0 = 0; int n0 = gpw_stale(t->mem, t->L.size, &r0, &b0);
+      if (!n0) { free(r0); return; }
+      begin = r0[0]; end = r0[2 * (size_t)n0 - 1]; free(r0); }
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     pthread_mutex_lock(&g_mu); uint64_t done = g_done; pthread_mutex_unlock(&g_mu);
     int64_t lo = t->off, hi = t->off + (int64_t)t->L.size; uint64_t pk = (uint64_t)(uintptr_t)t->pool;
@@ -7080,17 +7127,21 @@ static void gpu_land_x(const tex_t *t, int async) {
         if (!o || !wf || (wf > done && wf > g_fence) || !alias_wb_eligible(&e->k, (__bridge id)o, 1)) continue;   // never GPU-written / written in the submission being recorded / not laid out plainly
         size_t b = alias_wb_bytes(&e->k); if (!b) continue;
         if (n == cap) { uint32_t nc = cap ? 2 * cap : 4; land_e *q = realloc(L, nc * sizeof *q); if (!q) break; L = q; cap = nc; }
-        L[n++] = (land_e){e->k, (void *)CFBridgingRetain((__bridge id)o), wf, b, rs_state((id<MTLTexture>)(__bridge id)o) == RS_SCALED, 0}; tot += b; if (wf > wmax) wmax = wf;
+        L[n++] = (land_e){e->k, (void *)CFBridgingRetain((__bridge id)o), wf, b, rs_state((id<MTLTexture>)(__bridge id)o) == RS_SCALED, 0, 0, 0}; tot += b; if (wf > wmax) wmax = wf;
     }
     pthread_mutex_unlock(&g_smu);
     if (!n) { free(L); uint64_t *r1 = NULL, b1 = 0; gpw_stale(t->mem, t->L.size, &r1, &b1); free(r1); g_land_left_b += b1;
         static uint64_t nw; if (++nw <= 4 || !(nw & (nw - 1))) MLOG("GPU content to land before an upload: ser=%llu %ux%u format %#x: %llu stale bytes in its window, no GPU texture known over them (left as before; %llu such calls, %llu MB so far)",
             (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, (unsigned long long)b1, (unsigned long long)nw, (unsigned long long)(g_land_left_b >> 20));
         return; }
+    if (async && n == 1) { land_trim_layers(L, t, begin, end); tot = L[0].sz; }
     g_land_calls++;
     qsort(L, n, sizeof *L, land_cmp);
     int ok = wmax <= done || (!async && nvn_be_wait(wmax, 2000000000ull));   // 异步（主动回写）只收已完成的写，不在提交线程上等
     uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#if __INCLUDE_LEVEL__ > 0
+    if (async) g_land_test_bytes += tot;
+#endif
     land_job *j = calloc(1, sizeof *j);
     if (!j) MDIE("GPU content landing job: out of memory");
     *j = (land_job){L, n, NULL, gen0, t0, t1, t->serial, t->d.width, t->d.height, t->d.format, t->mem, t->L.size, g_land_why, async, done};
@@ -7103,7 +7154,8 @@ static void gpu_land_x(const tex_t *t, int async) {
             if (L[i].scaled) { o2 += L[i].sz; continue; }   // drawn back to the game's size after this command buffer (rs_read_down, below)
             nvn_texlayout TL; nvn_tex_layout(&k->d, &TL);
             unsigned nl = k->d.levels ? k->d.levels : 1, layers = TL.layers ? TL.layers : 1; int is3d = k->d.target == NVN_TEXTURE_TARGET_3D;
-            for (unsigned ly = 0; ly < layers; ly++) for (unsigned lv = 0; lv < nl; lv++) {
+            unsigned past = L[i].count ? L[i].first + L[i].count : layers;
+            for (unsigned ly = L[i].first; ly < past; ly++) for (unsigned lv = 0; lv < nl; lv++) {
                 uint32_t rb, rows, slices, bpb; uint64_t base; unsigned th, td;
                 nvn_deswizzle_geom(&k->d, lv, ly, &rb, &rows, &slices, &base, &th, &td, &bpb);
                 uint32_t lw = MAX(k->d.width >> lv, 1u), lh = (k->d.target == 0 || k->d.target == 3) ? 1u : MAX(k->d.height >> lv, 1u); size_t img = (size_t)rb * rows;

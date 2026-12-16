@@ -18,7 +18,7 @@ static unsigned checks, failures;
 static void *api(const char *name) { void *p = h_nvnBootstrapLoader(name); REQUIRE(p); return p; }
 #define API(name) ((NVNT_##name)api(#name))
 
-enum { POOL_SIZE = 16 << 20 };
+enum { POOL_SIZE = 21 << 20 };
 static NVNdevice device;
 static NVNqueue queue;
 static NVNmemoryPool pool;
@@ -626,6 +626,130 @@ static void test_eager_land(void) {
     g_eager_off = 0;
 }
 
+// 五层二维数组，分别写中间层和末层，核实 GPU 传回的字节数与游戏内存中的层偏移。
+// 旧用例在 7–9 MiB 与 14–16 MiB 各留下了有意延后的写入。新用例使用互不重叠的存储。
+static void require_clean_layers(size_t off, size_t size) {
+    REQUIRE(off + size <= POOL_SIZE);
+    uint64_t *runs = NULL, bytes = 0;
+    int nr = gpw_stale(memory + off, size, &runs, &bytes);
+    free(runs);
+    REQUIRE(!nr && !bytes);
+}
+
+static void test_eager_array(void) {
+    const size_t off = 16 << 20;
+    const int W = 64, H = 64, layers = 5;
+    NVNtextureBuilder b;
+    API(nvnTextureBuilderSetDefaults)(&b); API(nvnTextureBuilderSetDevice)(&b, &device);
+    API(nvnTextureBuilderSetTarget)(&b, NVN_TEXTURE_TARGET_2D_ARRAY);
+    API(nvnTextureBuilderSetSize3D)(&b, W, H, layers);
+    API(nvnTextureBuilderSetLevels)(&b, 1); API(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_RGBA8);
+    API(nvnTextureBuilderSetStorage)(&b, &pool, (ptrdiff_t)off);
+    const size_t layer = W * H * 4;
+    REQUIRE(API(nvnTextureBuilderGetStorageSize)(&b) == layers * layer);
+    require_clean_layers(off, layers * layer);
+    memset(memory + off, 0, layers * layer);
+    NVNtexture tex = {0}; REQUIRE(API(nvnTextureInitialize)(&tex, &b));
+    g_eager_off = 1;
+    for (int pass = 0; pass < 4; pass++) {
+        int first = pass == 0 ? 2 : pass == 1 ? 4 : pass == 2 ? 0 : 1, count = pass == 2 ? layers : 1;
+        unsigned byte = 41 + pass;
+        float f = byte / 255.0f;
+        const float clear[4] = {f, f, f, f};
+        NVNcopyRegion rect = {0, 0, first, W, H, count};
+        nvn_be_set_frame(3000 + pass);
+        begin_cmd(); API(nvnCommandBufferClearTexture)(&commands, &tex, NULL, &rect, clear, 15);
+        if (pass == 3) {
+            NVNcopyRegion other = {0, 0, 3, W, H, 1};
+            API(nvnCommandBufferClearTexture)(&commands, &tex, NULL, &other, clear, 15);
+            count = 3;   // 第 1、3 层分开写，回读取两端之间的三层；第 2 层保留上一轮内容。
+        }
+        submit_cmd();
+        size_t before = g_land_test_bytes;
+        gpu_land_x((const tex_t *)&tex, 1); nvn_be_land_drain();
+        size_t read = g_land_test_bytes - before, bad = 0;
+        for (int l = 0; l < layers; l++) {
+            unsigned expected = pass == 3 ? ((l == 1 || l == 3) ? 44 : 43) : pass == 2 ? 43 : l == 2 ? 41 : l == 4 && pass == 1 ? 42 : 0;
+            for (size_t i = 0; i < layer; i++) bad += memory[off + l * layer + i] != expected;
+        }
+        CHECK(read == layer * count && !bad,
+              "数组层 %d+%d：读回 %zu 字节（期望 %zu），含未改层不符 %zu 字节（期望 0）",
+              first, count, read, layer * count, bad);
+    }
+    g_eager_off = 0;
+    API(nvnTextureFinalize)(&tex);
+}
+
+static void test_eager_array_padding(void) {
+    // 68×36、两级，第二级只有 34×18。边界 GOB 内没有纹素的字节也必须保留。
+    const size_t off = (16 << 20) + (512 << 10);
+    const int layers = 4, base_bytes = 68 * 36 * 4, mip_bytes = 34 * 18 * 4;
+    NVNtextureBuilder b;
+    API(nvnTextureBuilderSetDefaults)(&b); API(nvnTextureBuilderSetDevice)(&b, &device);
+    API(nvnTextureBuilderSetTarget)(&b, NVN_TEXTURE_TARGET_2D_ARRAY);
+    API(nvnTextureBuilderSetSize3D)(&b, 68, 36, layers);
+    API(nvnTextureBuilderSetLevels)(&b, 2); API(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_RGBA8);
+    API(nvnTextureBuilderSetStorage)(&b, &pool, (ptrdiff_t)off);
+    size_t size = API(nvnTextureBuilderGetStorageSize)(&b), layer = size / layers;
+    REQUIRE(layer > base_bytes + mip_bytes && size % layers == 0 && size < (256 << 10));
+    require_clean_layers(off, size);
+    memset(memory + off, 0x31, size);
+    NVNtexture tex = {0}; REQUIRE(API(nvnTextureInitialize)(&tex, &b));
+    NVNtextureView view; API(nvnTextureViewSetDefaults)(&view); API(nvnTextureViewSetLevels)(&view, 1, 1);
+    const float f = 93 / 255.0f, color[4] = {f,f,f,f};
+    NVNcopyRegion rect = {0, 0, 1, 34, 18, 2};
+    g_eager_off = 1;
+    nvn_be_set_frame(3100);
+    begin_cmd(); API(nvnCommandBufferClearTexture)(&commands, &tex, &view, &rect, color, 15); submit_cmd();
+    size_t before = g_land_test_bytes;
+    gpu_land_x((const tex_t *)&tex, 1); nvn_be_land_drain();
+    size_t read = g_land_test_bytes - before;
+    CHECK(read == (base_bytes + mip_bytes) * 2, "数组两层各读回两级：%zu 字节（期望 %d）", read, (base_bytes + mip_bytes) * 2);
+    for (int l = 0; l < layers; l++) {
+        size_t old = 0, changed = 0;
+        for (size_t i = 0; i < layer; i++) {
+            uint8_t v = memory[off + l * layer + i];
+            old += v == 0x31; changed += v == 93;
+        }
+        size_t want = l == 1 || l == 2 ? mip_bytes : 0;
+        CHECK(changed == want && old == layer - want, "数组层 %d：改色字节 %zu（期望 %zu），原值及填充 %zu（期望 %zu）", l, changed, want, old, layer - want);
+    }
+    g_eager_off = 0;
+    API(nvnTextureFinalize)(&tex);
+}
+
+// 256 个完整行后跟 7 行。行宽塞满 GOB 时只需预读最后一带，
+// 右侧也有填充时仍须保留每一行的末尾。两个被改的层前后都留原值。
+static void test_eager_row_padding(int W, size_t off) {
+    const int H = 263, layers = 4;
+    NVNtextureBuilder b;
+    API(nvnTextureBuilderSetDefaults)(&b); API(nvnTextureBuilderSetDevice)(&b, &device);
+    API(nvnTextureBuilderSetTarget)(&b, NVN_TEXTURE_TARGET_2D_ARRAY);
+    API(nvnTextureBuilderSetSize3D)(&b, W, H, layers);
+    API(nvnTextureBuilderSetLevels)(&b, 1); API(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_RGBA8);
+    API(nvnTextureBuilderSetStorage)(&b, &pool, (ptrdiff_t)off);
+    size_t size = API(nvnTextureBuilderGetStorageSize)(&b), layer = size / layers;
+    REQUIRE(layer > (size_t)W * H * 4 && size % layers == 0 && off + size <= POOL_SIZE);
+    uint8_t *expected = malloc(size), *row = malloc((size_t)W * H * 4);
+    REQUIRE(expected && row);
+    require_clean_layers(off, size);
+    memset(memory + off, 0x31, size); memset(expected, 0x31, size); memset(row, 93, (size_t)W * H * 4);
+    NVNtexture tex = {0}; REQUIRE(API(nvnTextureInitialize)(&tex, &b));
+    for (int ly = 1; ly < 3; ly++) REQUIRE(!nvn_swizzle(&((tex_t *)&tex)->d, 0, ly, row, W * 4, expected));
+    const float f = 93 / 255.0f, color[4] = {f,f,f,f};
+    NVNcopyRegion rect = {0, 0, 1, W, H, 2};
+    g_eager_off = 1;
+    nvn_be_set_frame(3200 + W);
+    begin_cmd(); API(nvnCommandBufferClearTexture)(&commands, &tex, NULL, &rect, color, 15); submit_cmd();
+    size_t before = g_land_test_seed;
+    gpu_land_x((const tex_t *)&tex, 1); nvn_be_land_drain();
+    size_t seed = g_land_test_seed - before, want = 2 * (layer - (W % 16 ? 0 : 256 * W * 4));
+    CHECK(!memcmp(expected, memory + off, size), "宽 %d：逐字节核对有效区域、邻层和填充", W);
+    CHECK(seed == want, "宽 %d：预读 %zu 字节（期望 %zu）", W, seed, want);
+    g_eager_off = 0;
+    API(nvnTextureFinalize)(&tex); free(expected); free(row);
+}
+
 static void test_eager_land_no_stale_cooldown(void) {
     // ⑬ 静止贴图不再空查也不白烧 30 帧冷却：第 2001 帧首次落回 0x5A；隔 30 帧未再写（2031 帧）不应重复调 gpu_land；
     //   紧接着第 2032 帧重新清成 0xA5，第 2033 帧起头应立即落回全部 16384 个 0xA5（改前 2031 帧空查重启 30 帧冷却，2033 帧拿不到 0xA5）
@@ -815,6 +939,10 @@ int main(void) { @autoreleasepool {
     test_overlap_gpu_content();
     test_eager_land();
     test_eager_land_no_stale_cooldown();
+    test_eager_array();
+    test_eager_array_padding();
+    test_eager_row_padding(255, 17 << 20);
+    test_eager_row_padding(256, 19 << 20);
     test_alias_usage_remember();
     test_pool_cover_neighbor_texture();
     test_volume_once_per_check();
