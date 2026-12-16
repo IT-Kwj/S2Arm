@@ -4,7 +4,9 @@
   ① IMG 的 RomFS 段与解包 romfs.std 同一份 → 删 romfs.std、记指针；缺省校验（物理事实）判不在，parked=True 判能复用；
      产物根克隆换成软链 + 身份记录；拷回后逐字节同原件、修改时间同原件，产物根 share_std check 照过
   ② 段与 romfs.std 不是同一份（中间一块不同）→ 不腾，原件原样在
-  ③ IMG 被换（修改时间变）→ 指针作废，parked=True 也判不能复用（ensure_extract 照旧重解原件，不拷错东西）
+  ③ IMG 被换（修改时间变）/ 被删 → 指针作废，parked=True 也判不能复用，parked_why 给真原因（ensure_extract 黄字说明再重解原件，不拷错东西）
+  ④ 拷回中途失败（IMG 被截短）→ 报 disk_io_error 带原句，不留半截 romfs.std、指针还在（不悄悄退回重解）
+  ⑤ 拷回打一行「RomFS 从 IMG 拷回 N GB / 秒数」
 期望值都按造的字节手算，不跑被测实现推导"""
 import os
 import sys
@@ -99,6 +101,40 @@ class RomfsPark(unittest.TestCase):
         src = inspect.getsource(adapter.build)
         self.assertLess(src.index("deliver(c, gid, game, out, program, pack)"), src.index("park(c, game, img, out / 'roots', extraction)"))   # 交付之后才腾
 
+    def test_restore_failure_reports_real_cause(self):
+        make_img(self.img, self.romfs)
+        build.park_romfs(self.c, {"id": GID}, self.img)
+        p = build.parked_romfs(self.c, self.ext)
+        with open(self.img, "r+b") as f:
+            f.truncate(PAGE + 200_000)   # 拷到 200000 字节处提前读完
+        from core import Failure
+        with self.assertRaises(Failure) as e:
+            build.restore_romfs(self.c, self.ext, p)
+        self.assertEqual(e.exception.code, "disk_io_error")
+        self.assertIn("比记录的短 100000 字节", str(e.exception))
+        self.assertFalse((self.ext / "romfs.std").exists())
+        self.assertFalse((self.ext / "romfs.std.part").exists())
+        self.assertTrue((self.ext / build.PARKED).is_file())
+
+    def test_restore_prints_size_and_seconds(self):
+        import contextlib, io, re
+        make_img(self.img, self.romfs)
+        build.park_romfs(self.c, {"id": GID}, self.img)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            build.restore_romfs(self.c, self.ext, build.parked_romfs(self.c, self.ext))
+        self.assertRegex(err.getvalue(), r"RomFS 从 IMG 拷回 0\.00 GB / \d+\.\d 秒")
+
+    def test_deleted_img_gives_reason(self):
+        make_img(self.img, self.romfs)
+        build.park_romfs(self.c, {"id": GID}, self.img)
+        self.img.unlink()
+        self.assertIn("不在了", build.parked_why(self.c, self.ext))
+        self.assertFalse(build.extract_valid(self.c, {}, parked=True))
+        src = open(build.__file__, encoding="utf-8").read()
+        at = src.index("def ensure_extract(")
+        self.assertLess(src.index("parked_why(c, extraction)", at), src.index("_rmtree(extraction)", at))   # 删解包重解之前先说原因
+
     def test_different_segment_is_not_parked(self):
         bad = bytearray(self.romfs)
         bad[150_000] ^= 0xFF   # 中间那块样本里
@@ -113,6 +149,7 @@ class RomfsPark(unittest.TestCase):
         st = self.img.stat()
         os.utime(self.img, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
         self.assertIsNone(build.parked_romfs(self.c, self.ext))
+        self.assertIn("被换过", build.parked_why(self.c, self.ext))
         self.assertFalse(build.extract_valid(self.c, {}, parked=True))
 
 

@@ -8460,6 +8460,10 @@
   "en": "Unpacking finished; verifying the merged result and writing the cache"
  },
  {
+  "source": "照常玩就行，不用处理。以后别删或替换游戏库里这款的 .img，下次重新出包会快一些。",
+  "en": "You can play as usual; nothing to do. Keep this game's .img in the library (don't delete or replace it) and repackaging will be faster next time."
+ },
+ {
   "source": "从这款的游戏 IMG 取回 RomFS（{0} GB，不重新解包原件）",
   "en": "Restoring the RomFS from this game's IMG ({0} GB, without unpacking the original again)"
  },
