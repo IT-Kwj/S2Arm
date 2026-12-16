@@ -11,6 +11,7 @@
 #include "rp_state.h"
 #include "rp_res.h"
 #include "rp_exec.h"
+#include "rp_rscale.h"   // 内部分辨率：片元贴图的归一化采样证明（rp_prog.rs_norm）只在开关开着时做
 #include "nvn_unimpl.h"
 #include "nvn_plat.h"
 #include "nvn_longframe.h"
@@ -1791,6 +1792,7 @@ static struct entry *build_graphics(const uint8_t *bytes, size_t len,
             }
         }
     }
+    int fs_done = 0, fs_exact = 0, fs_n = 0; s2a_fetch_scale fs_tab[32];   // 内部分辨率：片元程序的取纹素倍率表（见下）
     for (int st = 0; st < nst && !e->failed; st++) {
         if (!fp.stage[st].present) continue;
         if (opt && opt->fixed) {
@@ -1825,6 +1827,23 @@ static struct entry *build_graphics(const uint8_t *bytes, size_t len,
             if (le->src_kind == NVN_RB_FBC) e->prog.adv_blend = 1;   // 片元自算高级混合：管线对目标 0 不再混合（rp_draw.c）
             if (b->kind == 2) sampled_decl(&fp.stage[st], (uint32_t)b->set, (uint32_t)b->binding,
                 &dtt[e->prog.nent[st]], &dcls[e->prog.nent[st]], NULL);
+            // 内部分辨率（rp_rscale.h）：片元阶段的单项贴图——rs_norm 1 = 证明只按归一化坐标采样；2 = 取纹素 / 查尺寸都经过 Ryujinx 的倍率辅助函数，
+            //   倍率槽 rs_si = render_scale 下标（整份片元程序的倍率表精确时才给）。回放核心 rp_draw.c 读这两项决定缩放图要不要退回原尺寸；
+            //   开关关着不扫（两项留 0，回放核心也不看）
+            if (b->kind == 2 && st == 1 && le->count == 1 && rp_rs_on()) {
+                const uint32_t ni = e->prog.nent[st];
+                if (!fs_done) {   // 倍率表按整份片元程序算一次
+                    fs_done = 1;
+                    int sset = -1, sbind = -1;
+                    for (int k = 0; k < fp.binding_count; k++) if (fp.bindings[k].is_support) { sset = fp.bindings[k].set; sbind = fp.bindings[k].binding; break; }
+                    fs_exact = sbind >= 0 && s2a_spirv_fetch_scales((const uint32_t *)fp.stage[st].spirv, fp.stage[st].spirv_bytes, sset, sbind, fs_tab, 32, &fs_n);
+                    static _Atomic int said;
+                    if (atomic_fetch_add(&said, 1) < 32) { char m[160]; snprintf(m, sizeof m, "内部分辨率 片元程序倍率表：%s（%d 项）", fs_exact ? "精确" : "不精确", fs_n); nvn_plat_log(NVN_PLAT_LOG_INFO, "rscale", m); }
+                }
+                static _Atomic int rs_lit = -1; if (rs_lit < 0) rs_lit = nvn_plat_flag("nvk_rs_lit", 0) != 0;   // 字面量不当结果号（spirv_sampler_use.h s2a_spirv_lit_word；缺省关）
+                if (s2a_spirv_sample_only_ex((const uint32_t *)fp.stage[st].spirv, fp.stage[st].spirv_bytes, (unsigned)b->set, (unsigned)b->binding, rs_lit)) e->prog.rs_norm[st][ni] = 1;
+                else if (fs_exact) for (int k = 0; k < fs_n; k++) if (fs_tab[k].set == b->set && fs_tab[k].binding == b->binding) { e->prog.rs_norm[st][ni] = 2; e->prog.rs_si[st][ni] = (uint8_t)fs_tab[k].index; break; }
+            }
             // 图形阶段的存储图像（含 imageBuffer）：回放按着色器声明的目标 / 数值类 / 格式选视图（image_resolve / image_tbuf_resolve，同计算阶段 build_compute）；
             //   声明没解析出来（目标记录为 0）时回放照旧用贴图自己的格式
             if (le->src_kind == NVN_RB_IMG) sampled_decl(&fp.stage[st], (uint32_t)b->set, (uint32_t)b->binding,

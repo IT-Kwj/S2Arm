@@ -422,6 +422,42 @@ void main() {{
         print('PASS: loaded image read, store, atomic across live and LibPack graphics programs (+ default negative control)')
         return 0
 
+    if sys.argv[1:] == ['--rs-frag']:
+        # 内部分辨率：生产 build 给片元单项贴图记 rs_norm（graphics_image_layout_test.c rs_frag，真片元 SPIR-V 用 glslc 编）。
+        #   期望（手算，不跑被测实现）：只按归一化坐标采样、比例 50 → 1；同一份着色器比例 100（开关关）→ 0；
+        #   取纹素（没有 Ryujinx 倍率辅助函数）比例 50 → 0。负对照：撤掉「记 1」那一句 → 第一例必红
+        import base64
+        cmd = ['glslc', '--target-env=vulkan1.1'] if shutil.which('glslc') else ['glslangValidator', '-V', '--target-env', 'vulkan1.1']
+        encoded = {}
+        for name, body in [('sample', 'texture(t, vec2(0.5))'), ('fetch', 'texelFetch(t, ivec2(0), 0)')]:
+            frag = out/f'rs-{name}.frag'; spv = out/f'rs-{name}.spv'
+            frag.write_text(f'#version 450\nlayout(set=2,binding=0) uniform sampler2D t;\nlayout(location=0) out vec4 color;\nvoid main() {{ color = {body}; }}\n')
+            subprocess.run([*cmd, str(frag), '-o', str(spv)], check=True)
+            encoded[name] = base64.b64encode(spv.read_bytes()).decode()
+        test_src = (ROOT/'android/tests/graphics_image_layout_test.c').read_text()
+        inc_line = '#include "../native/gfx_plat/nvk_shader.c"'
+        assert test_src.count(inc_line) == 1, 'graphics_image_layout_test include anchor'
+        def build_exe(tag, shader):
+            src = out/f'graphics_image_layout_{tag}.c'
+            src.write_text(test_src.replace(inc_line, f'#include "{shader}"'))
+            exe = out/f'graphics-rs-{tag}'
+            host_link.run(base + ['-I' + str(ROOT/'android/tests'), str(src), *map(str, libs), strip, '-lm', '-o', str(exe)], check=True, timeout=120)
+            return exe
+        exe = build_exe('real', original)
+        for name, scale, want in [('sample', 50, 1), ('sample', 100, 0), ('fetch', 50, 0)]:
+            r = subprocess.run([str(exe), '--rs-frag', encoded[name], str(scale), str(want)], capture_output=True, text=True, timeout=30)
+            sys.stdout.write(r.stdout)
+            assert r.returncode == 0, (name, scale, want, r.stdout, r.stderr)
+        shader_src = original.read_text()
+        old = 'e->prog.rs_norm[st][ni] = 1;'
+        assert shader_src.count(old) == 1, 'rs_norm write anchor'
+        mut = out/'nvk_shader_rs_unwired.c'
+        mut.write_text(shader_src.replace(old, '(void)0;'))
+        r = subprocess.run([str(build_exe('unwired', mut)), '--rs-frag', encoded['sample'], '50', '1'], capture_output=True, text=True, timeout=30)
+        assert r.returncode != 0 and 'FAIL: rs_norm[1][0] = 0 (want 1' in r.stderr, (r.returncode, r.stdout, r.stderr)
+        print('NEGATIVE CONTROL PASS: rs_norm write removed -> normalized-only fragment texture reads 0')
+        return 0
+
     if sys.argv[1:] in (['--warm-fout'], ['--warm-fout-mutants']):
         shader = ROOT/'android/tests/vk/shaders/libpack_warm_fout.frag'
         binary = out/'warm-fout.spv'
@@ -1357,7 +1393,7 @@ void main() {{
         print(f'PASS: {len(changes)} negative controls')
         return 0
     if sys.argv[1:]:
-        raise ValueError('usage: nvk_shader_pool_test.py [--withdraw | --lib-mask-mutants | --fact-wide-mutants | --gs-libpack-mutants | --lp-prepared | --lp-prepared-plain | --cs-libpack-mutants | --lp-gate-mutants | --compute-warm-mutants | --diag-mutants | --live-compile-mutants | --graphics-image-mutants | --cs-ubo-sampler-mutants]'
+        raise ValueError('usage: nvk_shader_pool_test.py [--withdraw | --rs-frag | --lib-mask-mutants | --fact-wide-mutants | --gs-libpack-mutants | --lp-prepared | --lp-prepared-plain | --cs-libpack-mutants | --lp-gate-mutants | --compute-warm-mutants | --diag-mutants | --live-compile-mutants | --graphics-image-mutants | --cs-ubo-sampler-mutants]'
                          '（其余参数是 gs_compiler_chain_test.py / tbuf_compiler_chain_test.py 的子命令）')
     # 存储图像的声明（数值类 + SPIR-V Image Format）落程序记录：生产 sampled_decl，手搭 SPIR-V
     exe = out/'image-decl'

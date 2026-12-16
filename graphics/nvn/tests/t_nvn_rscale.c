@@ -195,6 +195,46 @@ static void t_rs_vac(int mode) {
     rp_draw_reset(); pass_fresh();
 }
 
+// 片元读缩放图（rp_draw.c rs_pre_draw / rs_read_why）：程序记的取图证明 rs_norm 决定这笔前要不要把缩放图换回原尺寸。
+//   第一帧往可缩的 640x360（贴图号 77）画一笔 → 50% 时缩成 320x180；第二帧换到不缩的目标，片元组合槽 5 绑 77、程序片元那一项 rs_norm = norm 再画一笔：
+//   norm 1（证明只按归一化坐标采样）→ 77 仍是缩放态、不发缩放拷贝；norm 0（证明不了）→ 换回原尺寸、线性带回内容一次、打一行「退回」。
+//   rs_norm 由安卓 nvk_shader.c build 写（android/tests/nvk_shader_pool_test.py --rs-frag 证写入）；这里证回放核心按它决定退不退。
+static void t_rs_read(int mode, int norm) {
+    pass_fresh(); nvn_be_sub_begin();
+    g_npd = 0; g_nbl = 0; g_rs_back_lines = 0;
+    tex_t col = mk_tex(5301, 0, NVN_FORMAT_RGBA8, 640, 360, 1, NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+    tex_t other = mk_tex(5302, 0x100000, NVN_FORMAT_RGBA8, 640, 360, 1, 0);
+    nvn_be_reg_tex(77, &col, NULL);
+    stream s = {0}; q_env(&s); put_set_rt(&s, &col, NULL);
+    p_viewports *vp = put(&s, OP_VIEWPORTS, sizeof *vp); vp->n = 1; vp->v[0][2] = 640; vp->v[0][3] = 360;
+    q_draw(&s); end(&s);
+    submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(rp_rs_state_id(77) == (mode == 50 ? 2 : mode == 1 ? 1 : 0));
+    const int bl0 = g_nbl;
+    g_fprog.nent[1] = 1;
+    g_fprog.ent[1][0] = (nvn_gpu_layout_ent){0};
+    g_fprog.ent[1][0].src_kind = NVN_RB_TEX; g_fprog.ent[1][0].cls = NVN_GPU_RES_TEX_SAMP; g_fprog.ent[1][0].count = 1;
+    g_fprog.ent[1][0].src_reg = 5; g_fprog.ent[1][0].src_reg2 = UINT16_MAX; g_fprog.ent[1][0].stages = 2;
+    g_fprog.rs_norm[1][0] = (uint8_t)norm;
+    stream t = {0}; put_set_rt(&t, &other, NULL);
+    p_bind_tex1 b = { .stage = 1, .slot = 5, .h = 77, .tbase = 0, .sbase = 0 };
+    memcpy(put(&t, OP_BIND_TEX1, sizeof b), &b, sizeof b);
+    q_draw(&t); end(&t);
+    submit1(&t); fake_complete(NVN_GPU_DONE_OK);
+    if (mode == 50 && norm) CHECK(rp_rs_state_id(77) == 2 && g_nbl == bl0 && g_rs_back_lines == 0);   // 证明过：留在缩放态
+    if (mode == 50 && !norm) {
+        CHECK(rp_rs_state_id(77) == 0 && g_rs_back_lines == 1);                                     // 证明不了：退回原尺寸
+        CHECK(g_nbl == bl0 + 1 && g_bl[bl0].sr.width == 320 && g_bl[bl0].dr.width == 640 && g_bl[bl0].linear == 1);
+    }
+    if (mode == 1) CHECK(g_nbl == 0 && rp_rs_state_id(77) == (norm ? 1 : 0) && g_rs_back_lines == (norm ? 0 : 1));   // 只报告：判法同上，只记状态、不拷
+    if (mode == 0) CHECK(g_nbl == 0 && g_rs_lines == 0);
+    printf("t_rs_read mode=%d norm=%d：77 状态 %d，缩放拷贝 %d 次，退回行 %d\n", mode, norm, rp_rs_state_id(77), g_nbl - bl0, g_rs_back_lines);
+    memset(&g_fprog, 0, sizeof g_fprog);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    nvn_be_unreg_tex_range(77, 1); nvn_be_tex_release(&col); nvn_be_tex_release(&other);
+    pass_fresh();
+}
+
 int main(int argc, char **argv) {
     int mode = 0;
     if (argc > 1 && !strcmp(argv[1], "report")) { mode = 1; g_rs_rep_flag = 1; }
@@ -205,6 +245,8 @@ int main(int argc, char **argv) {
     t_rs_partner(mode);
     t_rs_small(mode);
     t_rs_vac(mode);
+    t_rs_read(mode, 1);
+    t_rs_read(mode, 0);
     printf("t_nvn_rscale（%s）：%d 项检查，%d 项红\n", mode == 50 ? "50%" : mode == 1 ? "只报告" : "关", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

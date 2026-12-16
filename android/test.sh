@@ -402,6 +402,10 @@ s2a_gate_step "$out/vk-gpl-stats-test"
 s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -I "$android_dir/native/nvn" \
     "$android_dir/tests/ts_queue_test.c" -o "$out/ts-queue-test"
 s2a_gate_step "$out/ts-queue-test"
+# 内部分辨率：「只按归一化坐标采样」证明里函数体字面量不当结果号（spirv_sampler_use.h s2a_spirv_lit_word）。
+s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -I "$android_dir/native/gfx_plat" \
+    "$android_dir/tests/spirv_lit_word_test.c" -o "$out/spirv-lit-word-test"
+s2a_gate_step "$out/spirv-lit-word-test"
 # #653：逐报告时间戳校准纯数学（不建 Vulkan device，不替代真机/VVL 验证）。
 s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -I "$android_dir/native/nvn" \
     "$android_dir/tests/report_ts_test.c" -o "$out/report-ts-test"
@@ -476,6 +480,7 @@ s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --live-compile-
 # 图形阶段存储图像（#999）：句柄字 72..86 偶 → 图像槽 / 表外·奇字·数组不猜 / 声明落程序记录；解析与声明各改坏一处，graphics_image_layout_test 必红
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --graphics-image-mutants
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --fu-reflection
+s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --rs-frag
 # 计算程序装载：游戏 UBO 形态的类型 3 句柄进程序 usrc 表（#1594 片 10）：撤掉这一步、或对所有项都放，必红（真解析 + 生产 build_compute）
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --cs-ubo-sampler-mutants
 # Workgroup 共享字节核算的宿主件：OpTypeFloat/Int 词数分校、位宽负控、无共享变量零计数
