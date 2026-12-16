@@ -10458,7 +10458,11 @@ static void c907_retained_tail(const char *sdir) {
     }
     atomic_store(&g_plc_release_write, 1);
     if (started) pthread_join(thread, NULL);
-    c89_wait_done(&baseline, 2, 1000);
+    // 截止只约束 Stop 等多久，不约束写盘线程：慢盘上（CI 共享机 fsync 可达秒级）Stop 到期返回时旧快照还在写，
+    //   写完后线程照常追写新代际。这里等两次写都有结论（提前到达即返回）并核实，不按固定 1 秒读盘上内容
+    struct c89_st settled = c89_wait_done(&baseline, 2, 60000);
+    CHECK((settled.ok + settled.failed) - (baseline.ok + baseline.failed) >= 2, "C907 尾片两次写盘都应有结论 → %llu 次",
+          (unsigned long long)((settled.ok + settled.failed) - (baseline.ok + baseline.failed)));
     struct c89_dir found = c89_scan(dir);
     snprintf(file, sizeof file, "%s/%s", dir, found.name);
     size_t bytes = 0;
