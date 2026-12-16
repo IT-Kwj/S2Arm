@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "nvn_vk_dref_arr.h"
+#include "../../native/direct/spirv_gather_bias.h"
 
 #define CK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { printf("FAIL %s = %d (line %d)\n", #x, (int)r_, __LINE__); exit(2); } } while (0)
 enum { W = 13, H = 7, L = 3, N = 4096 };
@@ -58,10 +59,23 @@ static VkPipeline make_pipe(const uint32_t *code, size_t nw, VkPipelineLayout pl
 }
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);   // 驱动在进程退出时 abort（销毁过的互斥量），缓冲里的读数会丢
-    if (argc != 2) return 64;
+    const int first = argc == 3 && !strcmp(argv[2], "--bias-first");
+    const int last = argc == 3 && !strcmp(argv[2], "--bias-last");
+    if (argc != 2 && !first && !last) return 64;
     size_t nw; uint32_t *orig = load(argv[1], &nw);
+    // 原着色器只有显式 LOD 比较，先跑偏移必须零改动；倒序则会命中合成的 Gather。
+    uint32_t *bias = NULL; size_t len = 0; char why[128];
+    if (first && s2a_spirv_gather_bias(orig, nw * 4, 8, &bias, &len, why, sizeof why) != 0) {
+        printf("FAIL unexpected gather in explicit LOD input %s\n", why); return 1;
+    }
     uint32_t rnw = 0, cnt = 0; uint32_t *rew = nvn_vk_dref_arr(orig, (uint32_t)nw, &rnw, &cnt);
     if (!rew || cnt != 1) { printf("FAIL 改写处数 %u（期望 1）\n", cnt); return 1; }
+    if (last) {
+        if (s2a_spirv_gather_bias(rew, rnw * 4, 8, &bias, &len, why, sizeof why) != 1) {
+            printf("FAIL did not bias synthetic gather %s\n", why); return 1;
+        }
+        free(rew); rew = bias; rnw = (uint32_t)(len / 4);
+    }
     // gather 的坐标必须正好 3 分量（u, v, layer）：Adreno 830 对 vec4 坐标（.w 是参考值）的数组 DrefGather 取错纹素
     // （CPU 参照 2714/4096 超差、最大 1.0），SPIR-V 虽允许尾部多余分量。这一条不依赖跑测的 GPU 是否有同样毛病。
     {

@@ -506,6 +506,10 @@ s2a_gate_step "$out/spv-compliance-test"
 s2a_gate_step "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$android_dir/native/direct" -I "$repo_dir/graphics/third_party/spirv_cross" \
     "$android_dir/tests/t_spv_fs_depth_precise.c" -o "$out/spv-fs-depth-precise-test"
 s2a_gate_step "$out/spv-fs-depth-precise-test"
+# Gather 子纹素偏移：二维与数组、层号和操作数保留、精度夹取、无 Gather 零分配与重复改写。
+s2a_gate_step "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$android_dir/native/direct" \
+    "$android_dir/tests/t_spv_gather_bias.c" -o "$out/spv-gather-bias-test"
+s2a_gate_step "$out/spv-gather-bias-test"
 # Shutdown admission, bounded waits and active-context retention (including negative controls).
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shutdown_test.py"
 # 上屏线程 CPU（rp_present.c，#1501 差距 9）：同线程配对 / 跨线程与时间倒退不计 / 首次只记起点 / 取走清零 / 会话清起点 / 上屏接线，6 个点变异各撤一处必红（纯宿主 C）
