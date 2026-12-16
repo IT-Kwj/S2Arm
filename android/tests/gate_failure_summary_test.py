@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import shutil
+import re
 import subprocess
 import tempfile
 import unittest
@@ -142,15 +143,17 @@ s2a_gate_note "🔴 门禁找不到 JDK 17 的 javac"; exit 1'''
 
     def test_each_child_is_timed_and_slowest_listed_first(self):
         # 子项计时（12-15）：期望手写——睡 2 秒的子项记 2 秒、立刻返回的记 0 秒；结尾用时前 10 按秒数从大到小，慢的在前；标准错误仍为空
+        #   计时取 $SECONDS 整秒差：跨一个秒边界就多记 1 秒（12-16 门禁机上 sleep 2 记成 3 秒），所以各给 1 秒余量、只断言范围与先后
         script = ('set -euo pipefail; source "$1"; s2a_gate_init; trap \'s2a_gate_finish $?\' EXIT; '
                   's2a_gate_step bash -c "true"; s2a_gate_step bash -c "sleep 2"')
         result = subprocess.run(['bash', '-c', script, 'fixture', str(HELPER)], text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         lines = result.stdout.splitlines()
-        self.assertIn('子项 bash -c true 0 秒', lines)
-        self.assertIn('子项 bash -c sleep 2 2 秒', lines)
+        took = {m.group(1): int(m.group(2)) for m in map(re.compile(r'子项 (bash -c .+) (\d+) 秒$').match, lines) if m}
+        self.assertIn(took.get('bash -c true'), (0, 1), lines)
+        self.assertIn(took.get('bash -c sleep 2'), (2, 3), lines)
         top = lines[lines.index('子项用时前 10（秒）：') + 1:][:2]
-        self.assertEqual(top, ['  2\tbash -c sleep 2', '  0\tbash -c true'])
+        self.assertEqual(top, ['  %d\tbash -c sleep 2' % took['bash -c sleep 2'], '  %d\tbash -c true' % took['bash -c true']])
         self.assertEqual(result.stderr, '')
 
 
