@@ -23,7 +23,6 @@ MAX_BYTES = 4 << 20
 SKIP = ("enabled.txt", "status.txt")
 # Cheats.cs 状态串（与 iOS ios/vpad_cheats.m 同一约定）在电脑上的说法：改代码的条目没编进这次的包 = 重新准备这款就能编进去
 STATUS = {"改代码，不支持": "这条要改游戏代码：重新准备这款就能用。", "关（会写游戏内存）": "关"}  # 非玩家句
-MEMW = "关（会写游戏内存）"   # 非玩家句：服务层写的状态标识（编进包、把读内存换成了写内存，pack/cpatch.py cheat_memw）→ 打开前单独提示，不拦
 UA = "S2Arm-cheats"   # 公开接口要求带 User-Agent；不带任何本机 / 用户信息
 
 
@@ -265,7 +264,16 @@ def listing(c, game):
             k, _, v = line.partition("\t")
             status[k] = v
     items = []
+    import csv
     import layout
+    # 出包认出的「把读内存换成写内存」的金手指（pack/cpatch.py cheat_memw，这款 Mac 包 cpatch.tsv 第 12 列 memw）：打开前单独提示，不拦。
+    #   直接读出包写的表：开局前就有（服务层的状态「关（会写游戏内存）」要跑过一局才写）
+    memw = set()
+    try:
+        with open(layout.image_mac(c, gid, create=False) / "cpatch.tsv", newline="", encoding="utf-8") as t:
+            memw = {f"{r.get('来源', '')}/{r.get('段名', '')}" for r in csv.DictReader(t, delimiter="\t") if r.get("类别") == "cheat" and r.get("模式") == "memw"}  # 非玩家句
+    except (OSError, UnicodeError, csv.Error):
+        pass
     for f in layout.entries(d, "*.txt"):   # exFAT 上的 ._<名>.txt 不是金手指（#911 同类）
         if f.name in SKIP:
             continue
@@ -286,7 +294,7 @@ def listing(c, game):
             items.append(dict(key=key, file=f.name, name=name, enabled=key in enabled, status=STATUS.get(status.get(key, ""), status.get(key, "")),
                               **{"from": s.get("from", "player")}, repo=s.get("repo", ""), author=s.get("author", ""), license=s.get("license", ""),
                               shared=s.get("repo", "") == PLAYER_REPO or f.name.endswith(".player.txt"),   # 玩家分享、未验证：开之前提示一句可能坏存档（不拦）
-                              memw=status.get(key) == MEMW,   # 会写游戏内存：开之前单独提示（不拦）
+                              memw=key in memw,   # 会写游戏内存：开之前单独提示（不拦）
                               ok=ok, fixed=fixed, reason="" if ok else "没写构建号：文件名改成「<16 位构建号>.txt」或首行加 BID=<构建号> 才能编进 iPhone 包。" if nobid
                               else f"版本不对：金手指是 {want}，这份游戏是 {bid}。"))
     return dict(items=items, reason="" if items else "这个版本没有现成的金手指。")
