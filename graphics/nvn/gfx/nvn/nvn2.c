@@ -630,10 +630,15 @@ static int vi_pure(const char *n) {
     return !strcmp(n, "_ZN2nn2vi12ListDisplaysEPNS0_11DisplayInfoEi") || !strncmp(n, "_ZN2nn2vi21LayerCreationSettings", 32) || !strncmp(n, "_ZNK2nn2vi21LayerCreationSettings", 33)
         || !strcmp(n, "_ZN2nn2vi22SetSharingLayerEnabledEb") || !strcmp(n, "_ZN2nn2vi24SetRecordingLayerEnabledEb") || !strcmp(n, "_ZN2nn2vi25SetMovieMakerLayerEnabledEb");
 }
-// 显示层裁切（nn::vi::SetLayerCrop）：sdk 原实现把宿主静态图层 +8 当 vi2 图层转发（跳空），宿主答（hle_nvn.c h_vi_set_layer_crop；不链 hle_nvn.c 的单测弱引用为空）
-extern int32_t h_vi_set_layer_crop(void *layer, int32_t x, int32_t y, int32_t w, int32_t h) __attribute__((weak));
+// 显示层裁切（nn::vi::SetLayerCrop）：sdk 原实现把宿主静态图层 +8 当 vi2 图层转发（跳空），宿主答（hle_nvn.c h_vi_set_layer_crop）。
+//   这里是弱缺省（答 0、不转发），给不链 hle_nvn.c 的单测；链了的目标由 hle_nvn.c 的强定义盖过（同 hle_nvn.c / fps.c 的弱缺省写法）。
+//   不用「弱引用 + 判空」：Mach-O 链接时弱引用也要找得到定义，macOS 上不链 hle_nvn.c 的单测组会链不过。
+__attribute__((weak)) int32_t h_vi_set_layer_crop(void *layer, int32_t x, int32_t y, int32_t w, int32_t h) {
+    (void)layer; (void)x; (void)y; (void)w; (void)h;
+    return 0;
+}
 static uint32_t vi_set_layer_crop(void *layer, int32_t x, int32_t y, int32_t w, int32_t h) {
-    return h_vi_set_layer_crop ? (uint32_t)h_vi_set_layer_crop(layer, x, y, w, h) : 0;
+    return (uint32_t)h_vi_set_layer_crop(layer, x, y, w, h);
 }
 void *nvn2_vi_entry(const char *name) {
     if (!name || !nvn2_on()) return NULL;
