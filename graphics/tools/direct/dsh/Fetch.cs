@@ -2,6 +2,7 @@
 // 同一遍里后面的绘制在本像素采样前面绘制写的颜色附件时，改成从瓦片直接读（帧缓冲读取），两遍并成一遍。函数常量编号：FX_i = i（第 i 个可改写采样读哪个颜色序号，-1 = 照常采样）；
 //   FB_k（开颜色输入 k）= 32 + k；OM_j_k（第 j 个输出写附件 k）= 64 + 8 j + k。可改写的采样与投影屏幕坐标写法见 dmsh_fetch.py 文件头。
 using System.Collections.Generic;
+using System;
 using System.Linq;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -114,7 +115,9 @@ namespace S2A.Dsh
         public static (string, object) Variant(string msl, JsonArray bindings, bool omOnlyOk = false)
         {
             var tex = new HashSet<string>(); foreach (Match m in Tex.Matches(msl)) tex.Add(m.Groups[1].Value);
-            string inStruct = msl.Split("struct main0_in", 2).Last().Split("};", 2)[0];
+            // = msl.Split("struct main0_in", 2).Last().Split("};", 2)[0]，按位置取段、不整份切两遍（12-16 段 7 分配剖面：Variant 一遍十几次整份 MSL 拷贝）
+            var inSpan = msl.AsSpan(); int inAt = msl.IndexOf("struct main0_in", System.StringComparison.Ordinal); if (inAt >= 0) inSpan = inSpan[(inAt + "struct main0_in".Length)..];
+            int inEnd = inSpan.IndexOf("};", System.StringComparison.Ordinal); string inStruct = (inEnd < 0 ? inSpan : inSpan[..inEnd]).ToString();
             var locn = new Dictionary<string, int>(); foreach (Match m in Locn.Matches(inStruct)) locn[m.Groups[1].Value] = Int(m.Groups[2].Value);
             Dictionary<(string, string), List<string>> dd = null;
             var reg = new Dictionary<string, long>();
@@ -149,7 +152,7 @@ namespace S2A.Dsh
             if (calls.Count == 0 && !omOnlyOk) return (null, "no rewritable sample");
             var conv = new Dictionary<long, int>(); foreach (var c in calls) { long t = (long)c["tex_reg"]; conv[t] = conv.GetValueOrDefault(t) + 1; }
             var mixed = reg.Where(kv => tex.Contains(kv.Key) && Count(msl, $"spvDescriptorSet0.{kv.Key}.") > conv.GetValueOrDefault(kv.Value)).Select(kv => kv.Value).Distinct().OrderBy(x => x).Select(x => (object)x).ToList();
-            string body = parts.ToString() + msl[pos..];
+            parts.Append(msl, pos, msl.Length - pos); string body = parts.ToString();
             var om = Search(@"struct main0_out\s*\{(.*?)\};", body, RegexOptions.Singleline);
             if (!om.Success) return (null, "no output struct");
             var outs = All(@"(\w+) (m_\d+) \[\[color\((\d+)\)\]\];", om.Groups[1].Value).Select(x => (t: x.Groups[1].Value, n: x.Groups[2].Value, c: Int(x.Groups[3].Value))).ToList();
@@ -161,7 +164,7 @@ namespace S2A.Dsh
             var members = new StringBuilder();
             if (smask) members.Append("    " + SMASK + "\n");
             for (int j = 0; j < outs.Count; j++) for (int k = 0; k < NFB; k++) members.Append($"    {outs[j].t} {outs[j].n}_at{k} [[color({k}), function_constant(OM_{j}_{k})]];\n");
-            body = body[..om.Groups[1].Index] + "\n" + members + body[(om.Groups[1].Index + om.Groups[1].Length)..];
+            body = $"{body.AsSpan(0, om.Groups[1].Index)}\n{members}{body.AsSpan(om.Groups[1].Index + om.Groups[1].Length)}";
             // 按附件读本像素时，别的采样还需要本图元的邻点算梯度。跨三角形
             // 拼出的 2×2 像素组，插值中心可以一致，但隐式 LOD 可能不同。
             // 只有按片元逆 w 折算的采样实际读取瓦片时才请求重心坐标。
@@ -191,7 +194,7 @@ namespace S2A.Dsh
                 const string keep = "\n    if (S2A_BC_ON) { thread volatile float s2a_primitive = s2a_bc.x; (void)s2a_primitive; }";
                 body = body.Insert(i1 + 3, keep).Insert(i1, arg);
             }
-            body = body[..i1] + string.Concat(Enumerable.Range(0, NFB).Select(k => $", float4 fb{k} [[color({k}), function_constant(FB_{k})]]")) + body[i1..];
+            body = $"{body.AsSpan(0, i1)}{string.Concat(Enumerable.Range(0, NFB).Select(k => $", float4 fb{k} [[color({k}), function_constant(FB_{k})]]"))}{body.AsSpan(i1)}";
             body = ReplaceOnce(body, "    main0_out out = {};\n", "    main0_out out = {};\n" + string.Concat(outs.Select(o => $"    {o.t} spv_o_{o.n} = {o.t}(0);\n")));
             foreach (var o in outs) body = body.Replace($"out.{o.n}", $"spv_o_{o.n}");
             var put = new StringBuilder();
@@ -212,6 +215,6 @@ namespace S2A.Dsh
         // 输出搬位置常量 OM_j_k 的编号：前 4 个输出 64 + 8 j + k（64–95，同原先），第 5–8 个 128 + 8 (j − 4) + k（128–159）——96–127 里有 S2A_AT（100）/ S2A_MSOFF（101），
         //   原先把输出数卡在 4 就是因为第 5 个起会撞号（#1152）。宿主 nvn_mtl.m bf_om_index 同一公式
         public static int OmIndex(int j, int k) => j < 4 ? 64 + 8 * j + k : 128 + 8 * (j - 4) + k;
-        static string ReplaceOnce(string s, string a, string b) { int i = s.IndexOf(a, System.StringComparison.Ordinal); return i < 0 ? s : s[..i] + b + s[(i + a.Length)..]; }
+        static string ReplaceOnce(string s, string a, string b) { int i = s.IndexOf(a, System.StringComparison.Ordinal); return i < 0 ? s : $"{s.AsSpan(0, i)}{b}{s.AsSpan(i + a.Length)}"; }   // 拼接只出一份新串（原 s[..i] + b + s[..] 先切两段再拼，三份整串）
     }
 }

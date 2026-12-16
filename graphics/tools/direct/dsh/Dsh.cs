@@ -1407,7 +1407,7 @@ namespace S2A.Dsh
                     edited.Insert(sample.Groups["end"].Index, ", gradient2d(s2a_atlas_dx, s2a_atlas_dy)");
                 string uv = $"float2({x.Groups[2].Value}, {y.Groups[2].Value}) * {x.Groups[3].Value}";
                 edited.Insert(branch, $"\n    float2 s2a_atlas_dx = dfdx({uv});\n    float2 s2a_atlas_dy = dfdy({uv});");
-                return src[..start] + edited.ToString() + src[end..];
+                return $"{src.AsSpan(0, start)}{edited}{src.AsSpan(end)}";
             }
             return src;
         }
@@ -1461,10 +1461,10 @@ namespace S2A.Dsh
                 be.Put(st, i, head + string.Join(", ", na) + ")"); n++;
             }
             if (n == 0) return src;
-            src = src[..b0] + be.Text() + src[(b1 + 1)..];
+            src = $"{src.AsSpan(0, b0)}{be.Text()}{src.AsSpan(b1 + 1)}";
             var nb = Search(@"struct spvDescriptorSetBuffer0\s*\{(.*?)\};", src, RegexOptions.Singleline);   // 结构体在 main0 之前：位置没动
             int e = nb.Groups[1].Index + nb.Groups[1].Length;
-            return src[..e] + "    constant float* " + LB + " [[id(" + nid + ")]];\n" + src[e..];
+            return $"{src.AsSpan(0, e)}    constant float* {LB} [[id({nid})]];\n{src.AsSpan(e)}";
         }
         /// <summary>main0 入口之前（辅助函数里）有经参数块贴图或采样器参数的采样：FsLb / FsRd 只改 main0，这类采样不加偏置、不进归约（审计 1101 18:00 P2-2）。
         /// SPIRV-Cross 把采样内联进 main0，11-01 动森真库 6031 支片元 / 计算一处都没有；没有读数前不改改写范围，出了就记一条反射笔记作读数</summary>
@@ -1530,7 +1530,7 @@ namespace S2A.Dsh
             }
             if (n == 0) return src;
             main = be.Text(); int p1 = b0 - ")\n{\n".Length;
-            return (guarded ? "" : RED_BEGIN) + src[..ent.Index] + (guarded ? SE_DECL + "\n" + SeHelp : RedHelp + "\n") + src[ent.Index..p1] + ", constant S2ASe* " + RED + " [[buffer(" + RED_SLOT + ")]]" + src[p1..b0] + main + src[(b1 + 1)..];
+            return $"{(guarded ? "" : RED_BEGIN)}{src.AsSpan(0, ent.Index)}{(guarded ? SE_DECL + "\n" + SeHelp : RedHelp + "\n")}{src.AsSpan(ent.Index, p1 - ent.Index)}, constant S2ASe* {RED} [[buffer({RED_SLOT})]]{src.AsSpan(p1, b0 - p1)}{main}{src.AsSpan(b1 + 1)}";
         }
         // 变体的辅助：表项 S2ASe（= nvn_red.h nvn_se_ent）、寻址折回 s2a_rw、取纹素 s2a_rt、边界色混合 s2a_bmix / s2a_bs、足迹归约 s2a_rs
         //   s2a_rs：采样器 LOD = clamp(lod + 偏置, 夹取)，> 0 用缩小过滤、否则放大过滤（l.z：缩小线性 1 + 放大线性 2 + mip 方式 × 4）；mip 无 → 第 0 级、最近 → ceil(l − 0.5) 一级、线性 → 小数时两级；
@@ -1614,12 +1614,11 @@ namespace S2A.Dsh
             string body = src[open..close].Replace("return out;",
                 "{ if (S2A_MSOFF_ON) out.s2a_smask = 0xffffffffu; if (S2A_AT_ON && !(" + pass + ")) discard_fragment(); return out; }");
             string prm = sig.Groups[2].Value, ext = (prm.Trim().Length > 0 ? ", " : "") + $"constant float* s2a_aref [[buffer({AREF_SLOT})]]";
-            string head = src[..sig.Index] + sig.Groups[1].Value + "fragment main0_out main0(" + prm + ext + ")\n{\n";
-            string outp = head + body + src[close..];
+            string outp = $"{src.AsSpan(0, sig.Index)}{sig.Groups[1].Value}fragment main0_out main0({prm}{ext})\n{{\n{body}{src.AsSpan(close)}";
             int se = outp.IndexOf("\nstruct main0_out\n{\n", StringComparison.Ordinal), sx = outp.IndexOf("\n};", se + 1, StringComparison.Ordinal);
-            outp = outp[..sx] + "\n    uint s2a_smask [[sample_mask, function_constant(S2A_MSOFF_ON)]];" + outp[sx..];
+            outp = $"{outp.AsSpan(0, sx)}\n    uint s2a_smask [[sample_mask, function_constant(S2A_MSOFF_ON)]];{outp.AsSpan(sx)}";
             int u2 = outp.IndexOf("using namespace metal;\n", StringComparison.Ordinal) + "using namespace metal;\n".Length;
-            return outp[..u2] + "\n" + FC_DECL + "\n" + outp[u2..];
+            return $"{outp.AsSpan(0, u2)}\n{FC_DECL}\n{outp.AsSpan(u2)}";
         }
 
         // ---- 片元输出类型由函数常量选（#427，11-19）：主入口 main0 再带两个可选常量，宿主建管线时按画布格式特化（nvn_mtl.m fs_atms_fn） ----
@@ -1672,7 +1671,7 @@ namespace S2A.Dsh
             members = R(@"^    float (\w+) \[\[depth\((\w+)\)\]\];$", RegexOptions.Multiline).Replace(members, m => { nd++; return $"    float {m.Groups[1].Value} [[depth({m.Groups[2].Value}), function_constant(S2A_DEPTH_ON)]];"; });
             members = R(@"^    (uint|int) (\w+) \[\[stencil\]\];$", RegexOptions.Multiline).Replace(members, m => { nd++; return $"    {m.Groups[1].Value} {m.Groups[2].Value} [[stencil, function_constant(S2A_STENCIL_ON)]];"; });
             string body = src[open..close].Replace("return out;", conv + "return out;");
-            return src[..eol] + FOUT_DECL + (nd > 0 ? "\n" + ND_DECL : "") + src[eol..g.Index] + members + src[(g.Index + g.Length)..open] + body + src[close..];
+            return $"{src.AsSpan(0, eol)}{FOUT_DECL}{(nd > 0 ? "\n" + ND_DECL : "")}{src.AsSpan(eol, g.Index - eol)}{members}{src.AsSpan(g.Index + g.Length, open - g.Index - g.Length)}{body}{src.AsSpan(close)}";
         }
 
         internal static string FsUvx(string src)
@@ -1715,7 +1714,7 @@ namespace S2A.Dsh
             body = Search(@"struct spvDescriptorSetBuffer0\s*\{(.*?)\};", src, RegexOptions.Singleline);
             long nid = NextId(body.Groups[1].Value) - 1;   // 同 FsLb：数组成员占 n 个 id、带第二属性的成员也算（原先取最大 id：数组排在最后时新成员撞它的第 2 个元素；审计 1101 18:00 P1-18 同族）
             int e1 = body.Groups[1].Index + body.Groups[1].Length, e2 = body.Index + body.Length;
-            return src[..e1] + "    constant float4* " + UVX + " [[id(" + (nid + 1) + ")]];\n" + src[e1..e2] + "\n\n" + UvxHelp + src[e2..];
+            return $"{src.AsSpan(0, e1)}    constant float4* {UVX} [[id({nid + 1})]];\n{src.AsSpan(e1, e2 - e1)}\n\n{UvxHelp}{src.AsSpan(e2)}";
         }
 
         // 同 dmsh_build.py vs_tf：缓冲 b 的各条依次按分量存，每个顶点 步长 / 4 个字
