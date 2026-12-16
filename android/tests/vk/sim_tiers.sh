@@ -34,6 +34,10 @@ done
 run_baseline=1
 # 一轮十几次 run.sh 共用一份 TBUF 编译链产物（第一次缺了就出，之后复用；run.sh 只在这个变量下复用）
 export S2A_TBUF_REUSE=1
+# 负对照只在基线跑（12-15）：各档在 run_tier 里设 S2A_SIM_TIER，最重的几个夹具见到它就跳过自己的负对照段、打一行「模拟档 X 不重跑」。
+#   负对照证的是「断言抓得住改坏」，断言代码与模拟哪一档无关；各档要证的是能力缺口下主路径照样对，由主检查逐档跑、逐档报射程。
+#   各档重跑同一批变异只多耗时：libpack-ssbo-window 一档 128 秒里 96 秒是负对照，bc-shadow-sub 57 秒里 46 秒、teximg-pre 52 秒里 51 秒，
+#   fixtures-1of8 一片约 35 分钟撞 40 分钟被掐；改后同片 349 秒。门禁、基线、单跑都不设 S2A_SIM_TIER，负对照照跑
 # 独立夹具按核数同时跑（fixture_pool.sh）：run.sh 不在门禁里缺省逐个跑，12-14 CI 的 fixtures-3of8 每档约 165 秒、15 遍撞 40 分钟被掐
 export S2A_VK_JOBS=${S2A_VK_JOBS:-$(nproc 2>/dev/null || echo 1)}
 part=   # 交给 run.sh 的 S2A_VK_PART：空 = 整个默认档

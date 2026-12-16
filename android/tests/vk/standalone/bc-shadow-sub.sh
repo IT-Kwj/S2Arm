@@ -100,6 +100,7 @@ for dq in 0 1; do
     echo "【绿】BC shadow-sub DQ=${dq}，VVL + SyncVal 0 错 0 告警"
 done
 
+if [ -z "${S2A_SIM_TIER:-}" ]; then   # 负对照只在基线跑，模拟档不重跑（理由见 sim_tiers.sh「负对照只在基线跑」）
 echo '【负对照开始】'
 for mutation in default-off restore-whole-size drop-batch-copy-soff drop-readback-soff skip-free-return; do
     mdir="$build/mut-$mutation"
@@ -148,3 +149,5 @@ PYM
     echo "【绿】BC shadow-sub 负控 $mutation 命中（rc=${rc}）"
 done
 echo '【负对照结束】'
+else echo "负对照：模拟档 ${S2A_SIM_TIER} 不重跑（基线已跑）"
+fi   # 负对照段（段内有 here-doc，不缩进）
