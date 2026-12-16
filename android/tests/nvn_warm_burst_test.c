@@ -24,6 +24,12 @@ int main(void) {
     CK(!warm_burst_due(&b, 200, 41000, 40000, Q, GAP, MIN), "离上次落盘 1 秒的一批：刚收不存");
     CK(!warm_burst_due(&b, 200, 44000, 40000, Q, GAP, MIN), "安静 3 秒但离上次落盘只 4 秒：不存");
     CK(warm_burst_due(&b, 200, 45000, 40000, Q, GAP, MIN), "离上次落盘满 5 秒：存");
+    // 规范预热让路（尾巴 300 毫秒）：期望按合同手算
+    const uint64_t T = 300000000ull;
+    CK(!warm_draw_busy(0, 5000000000ull, 0, T), "本局还没有绘制路径建过管线：不让路");
+    CK(warm_draw_busy(1, 5000000000ull, 0, T), "绘制路径正有 1 条在建：让路");
+    CK(warm_draw_busy(0, 5299999999ull, 5000000000ull, T), "上一条建完 299.999999 毫秒：仍让路（成批首遇的空当）");
+    CK(!warm_draw_busy(0, 5300000000ull, 5000000000ull, T), "上一条建完满 300 毫秒、没有在建：不让路");
     printf("%s：%d 项，%d 项红\n", bad ? "RED" : "GREEN", n, bad);
     return bad != 0;
 }

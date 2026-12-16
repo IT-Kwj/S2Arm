@@ -70,6 +70,10 @@ echo "负对照·预期：PASS: 只数管线新配方 → ⑩ prog 红在 one ea
 "$cc_bin" -std=gnu11 -Wall -Wextra -Werror -DNVN_WARM_NEG_NO_BURST -I "$android/native/nvn" -o "$tmp/burst_neg" "$android/tests/nvn_warm_burst_test.c"
 if "$tmp/burst_neg" > "$tmp/burst_neg.log"; then echo "负对照失效：判据恒不到时纯判据单测仍绿" >&2; exit 1; fi
 echo "负对照·预期：PASS: 纯判据 $(tail -1 "$tmp/burst_neg.log")"
+"$cc_bin" -std=gnu11 -Wall -Wextra -Werror -DNVN_WARM_NEG_NO_YIELD -I "$android/native/nvn" -o "$tmp/yield_neg" "$android/tests/nvn_warm_burst_test.c"
+if "$tmp/yield_neg" > "$tmp/yield_neg.log"; then echo "负对照失效：规范预热不让路时纯判据单测仍绿" >&2; exit 1; fi
+grep -q "FAIL: 绘制路径正有 1 条在建：让路" "$tmp/yield_neg.log" || { cat "$tmp/yield_neg.log" >&2; echo "负对照红在别处" >&2; exit 1; }
+echo "负对照·预期：PASS: 不让路 → 「绘制路径正有 1 条在建：让路」红"
 NVK_TEST_LIBPACK_GFX=pass "$tmp/t"
 NVK_TEST_LIBPACK_GFX=stop "$tmp/t"
 NVK_TEST_ALIAS_FIRST=bg "$tmp/t"              # Step 2D10-A：变体程序先于管线（0 丢单、0 5 秒空等）

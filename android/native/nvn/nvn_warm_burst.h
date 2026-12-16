@@ -26,3 +26,16 @@ static inline int warm_burst_due(struct warm_burst *b, uint64_t recs, int64_t no
 #endif
 }
 static inline void warm_burst_saved(struct warm_burst *b, uint64_t recs) { b->saved = recs; }
+
+// 后台规范预热给绘制路径让路（backend_vulkan.c nvn_gpu_vk_gfx_warm_pipeline 每建一条之前问一次，忙就隔 10 毫秒再问）。
+//   玩家路上的建永远比后台的优先：规范预热单条要编 1–7 秒，12-16 长局绘制路径成批首遇时它照编不误，
+//   提交线程 32 笔接手建管线用了 33.9 秒、53 秒里 3.7 帧/秒。
+// 忙 = 绘制路径正有管线在驱动里建（creating > 0），或上一条绘制路径建完还不到 tail_ns：成批首遇是一串，
+//   两条之间的空当不放预热插进去开一条要编几秒的。时刻同一单调钟纳秒；last_end = 0 表示本局还没有过。
+static inline int warm_draw_busy(unsigned creating, uint64_t now, uint64_t last_end, uint64_t tail_ns) {
+#ifdef NVN_WARM_NEG_NO_YIELD
+    (void)creating; (void)now; (void)last_end; (void)tail_ns; return 0;   // 负对照（宿主单测）：不让路
+#else
+    return creating > 0 || (last_end && now - last_end < tail_ns);
+#endif
+}
