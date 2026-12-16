@@ -81,7 +81,7 @@ static _Atomic unsigned g_detached;   // 预算内没退出 → detach 交还的
 //   速率来自一个小环（读的一侧和预热线程都采样，g_wp_mu 下）。安卓首帧不等预热，有清单就一开始在后台（WARM_BG + WARM_WHY_CONFIG，
 //   同 iOS DM_PSO_PREPARE=0 那一支）；清单跑完 WARM_DONE；没有清单 / 开关关 / 还在载入清单时 WARM_NONE
 static _Atomic int g_wp_phase = WARM_NONE, g_wp_why = WARM_WHY_NONE;
-static _Atomic long g_wp_total, g_gfx_done;
+static _Atomic long g_wp_total, g_gfx_done, g_gfx_total;   // g_gfx_total：离线库规范配方预热总份数（进度行）
 static _Atomic uint64_t g_wp_t0;   // 纳秒，0 = 还没开始
 static pthread_mutex_t g_wp_mu = PTHREAD_MUTEX_INITIALIZER;
 static warm_ring g_wp_ring;
@@ -196,7 +196,7 @@ static void warm_progress(const char *tag) {
     const uint64_t pipe_failed = pipe_sched_failed > qs.failed ? pipe_sched_failed : qs.failed;
     warm_log("nvk warm %s: 程序 载入 %llu / 记录 %llu / 建 %llu / 失败 %llu / 本局 draw 命中 %llu 自备 %llu（剩 %llu）；"
              "管线 载入 %llu / 记录 %llu / 建 %llu / 失败 %llu / draw 命中 %llu / 标签命中 %llu（剩 %llu）；同内容组的变体程序 发布 %llu / 没发布 %llu（剩 %d）；"
-             "重试溢出丢弃 程序 %llu / 管线 %llu；%lld 毫秒"
+             "重试溢出丢弃 程序 %llu / 管线 %llu；离线库规范配方预热 %lld / %lld 份；%lld 毫秒"
              "；PSO feedback=%s（created/valid/no_feedback/app_hit/driver_ns/p95_le_ns/wall_ns）%s",
              tag,
              (unsigned long long)ps.loaded, (unsigned long long)ps.recorded, (unsigned long long)ps.built,
@@ -206,6 +206,7 @@ static void warm_progress(const char *tag) {
              (unsigned long long)pipe_failed, (unsigned long long)qs.draw_hits, (unsigned long long)qs.tag_hits, (unsigned long long)qs.pending,
              (unsigned long long)atomic_load(&g_alias_built), (unsigned long long)atomic_load(&g_alias_other), nvk_prog_warm_alias_pending(),
              (unsigned long long)atomic_load(&g_prog_retry_drop), (unsigned long long)atomic_load(&g_pipe_retry_drop),
+             (long long)atomic_load(&g_gfx_done), (long long)atomic_load(&g_gfx_total),
              (long long)(g_t0 ? warm_now_ms() - g_t0 : 0), mode, line);
 }
 
@@ -256,7 +257,7 @@ static void warm_persist(int stopping, const char *tag) {
 //   两份都算：安卓上有的游戏管线配方整局只有二十来条，新内容几乎全在程序清单（真机一局 30 秒内新增上千条），只数管线就永远凑不成一批
 //   （bench / 玩家直接杀进程没有停局：进新区域那一批首遇管线若落在最后一个 30 秒里，下一局清单里没有它们，照样现建、照样卡）。
 //   两种落盘都把 burst.saved 推到当时的条数。成批那次一定打一行（真机按这一行的时刻和条数核成批首遇落了盘）。
-struct warm_save_clock { int64_t next_save, last_save; int burst_on; struct warm_burst burst; struct warm_burst plc; int64_t plc_kick; };
+struct warm_save_clock { int64_t next_save, last_save; int burst_on; struct warm_burst burst; struct warm_burst plc; int64_t plc_kick; struct warm_burst draw; };
 
 // 弱链接：宿主单测只链本文件时没有后端，不叫
 int nvn_gpu_vk_pipe_cache_status(struct nvk_driver_cache_status *out, int measure) __attribute__((weak));
@@ -275,13 +276,16 @@ int nvn_gpu_vk_pipe_cache_kick(void) __attribute__((weak));
 #ifndef WARM_PLC_QUIET_MS
 #define WARM_PLC_QUIET_MS 0     // 负对照（宿主单测）编成 2000 = 第二版「等安静」
 #endif
+static uint64_t warm_draw_builds(void) {
+    struct nvk_pipe_creation_stats pc[NVK_PIPE_CREATION_BUCKETS];
+    (void)nvn_vk_pipe_creation_stats(pc);
+    return pc[NVK_PIPE_GFX_DRAW].created + pc[NVK_PIPE_COMPUTE_DRAW].created;
+}
 static void warm_tick_plc(int64_t now, struct warm_save_clock *sv) {
     struct nvk_driver_cache_status st;
-    struct nvk_pipe_creation_stats pc[NVK_PIPE_CREATION_BUCKETS];
     if (!sv->burst_on || !nvn_gpu_vk_pipe_cache_status || !nvn_gpu_vk_pipe_cache_kick) return;
     if (!nvn_gpu_vk_pipe_cache_status(&st, 0) || !st.persistent || st.saving) return;
-    (void)nvn_vk_pipe_creation_stats(pc);
-    const uint64_t draws = pc[NVK_PIPE_GFX_DRAW].created + pc[NVK_PIPE_COMPUTE_DRAW].created;
+    const uint64_t draws = warm_draw_builds();   // 驱动缓存判据输入（单测负对照按这行改成 st.created）
     if (!warm_burst_due(&sv->plc, draws, now, sv->plc_kick, WARM_PLC_QUIET_MS, WARM_BURST_GAP_MS, WARM_PLC_DRAW_MIN)) return;
     sv->plc_kick = now;
     const int kicked = nvn_gpu_vk_pipe_cache_kick();
@@ -301,9 +305,19 @@ static void warm_tick_save(int64_t now, struct warm_save_clock *sv, struct nvk_g
     nvk_pipe_warm_stats(&qs);
     const uint64_t news = ps.changed + qs.recorded;
     warm_tick_plc(now, sv);
+    // 预热清单同样按「绘制路径新建」成批落盘（判据同驱动缓存那条：≥ 4 条、距上次落盘 ≥ 5 秒、不等安静）。下面那条按清单新内容、
+    //   要安静 2 秒的，在首遇一批拖十几秒、后面零星跟着时等不到：12-16 vivo 冷局本局记了 110 条管线配方，最后一次落盘（30 秒定期）
+    //   只有 21 条，强杀后下一局清单只读到 21 条，那一批首遇照样在绘制路径现建。
+    const uint64_t draws = warm_draw_builds();
     if (now >= sv->next_save) {
         sv->next_save = now + WARM_SAVE_MS;
         warm_persist(0, "定期");
+    } else if (sv->burst_on && warm_burst_due(&sv->draw, draws, now, sv->last_save, WARM_PLC_QUIET_MS, WARM_BURST_GAP_MS, WARM_PLC_DRAW_MIN)) {
+        sv->next_save = now + WARM_SAVE_MS;
+        warm_persist(0, "绘制路径新建后");
+        warm_log("nvk warm 绘制路径新建后清单提前落盘：绘制路径新建 %llu 条（上次落盘时 %llu 条），清单新内容 %llu 条（程序 %llu、管线 %llu）",
+                 (unsigned long long)draws, (unsigned long long)sv->draw.saved, (unsigned long long)news,
+                 (unsigned long long)ps.changed, (unsigned long long)qs.recorded);
     } else if (sv->burst_on && warm_burst_due(&sv->burst, news, now, sv->last_save, WARM_BURST_QUIET_MS, WARM_BURST_GAP_MS, WARM_BURST_MIN)) {
         sv->next_save = now + WARM_SAVE_MS;
         warm_persist(0, "成批新配方后");
@@ -314,6 +328,7 @@ static void warm_tick_save(int64_t now, struct warm_save_clock *sv, struct nvk_g
     }
     sv->last_save = now;
     warm_burst_saved(&sv->burst, news);
+    warm_burst_saved(&sv->draw, draws);
     nvk_gfx_warm_persist(gfx);
     if (gpl) nvk_gpl_warm_persist();
 }
@@ -530,6 +545,7 @@ static void *warm_main(void *unused) {
                 gfx_count = nvk_gfx_warm_begin(&gfx, warm_gfx_stopping, NULL);
                 if (gfx_count) {
                     atomic_fetch_add(&g_wp_total, gfx_count);
+                    atomic_store(&g_gfx_total, (long)gfx_count);
                     atomic_store(&g_wp_why, WARM_WHY_CONFIG);
                     atomic_store(&g_wp_phase, WARM_BG);
                 }
