@@ -93,3 +93,14 @@ with tempfile.TemporaryDirectory(prefix='s2a-tensor-shaders-') as directory:
     emit(directory, 'tensor_dom.comp', 'dom_cs', tsl, 'k_tensor_')
     emit(directory, 'easu.comp', 'easu_cs', tsl, 'k_tensor_')
 (here.parent/'nvn_vk_tensor_spv.h').write_text('\n'.join(tsl)+'\n')
+
+# DLSS 时域超分核（回放 rp_dlss.inc）：EASU 空间核 + 历史重投影 / 混合。独立头文件，保持上面的头逐字节不变。
+dlss = ['// SPDX-License-Identifier: Apache-2.0',
+        '// Copyright 2026 S2Arm contributors',
+        '// Generated from blit_shaders/dlss_temporal.comp by blit_shaders/generate.py.',
+        '// The spatial filter is the MIT-licensed FSR1 EASU port; see nvn_vk_easu_license.txt.',
+        '// Regenerate: python3 android/native/nvn/blit_shaders/generate.py --glslc "$GLSLC"',
+        '#pragma once']
+with tempfile.TemporaryDirectory(prefix='s2a-dlss-shaders-') as directory:
+    emit(directory, 'dlss_temporal.comp', 'cs', dlss, 'k_dlss_temporal_')
+(here.parent/'nvn_vk_dlss_spv.h').write_text('\n'.join(dlss)+'\n')

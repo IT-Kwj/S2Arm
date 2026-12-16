@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 S2Arm contributors
 # 门禁间接：android/tests/vk/run.sh 默认按 standalone/*.sh 通配逐个执行。
-# run.sh --dlss：DLSS 求值（rp_dlss.inc rp_op_dlss）的安卓接线，真 Vulkan 回放读回像素：FSR1 EASU 空间放大 + nvn_gpu_blit，
-#   整张 / 子矩形（base + in_w/in_h/out_w/out_h）落点，alpha / 区域外不写 / 缺图报红。
+# run.sh --dlss：DLSS 求值（rp_dlss.inc rp_op_dlss）的安卓接线，真 Vulkan 回放读回像素：FSR1 EASU 空间放大 + 时域超分核 + nvn_gpu_blit，
+#   整张 / 子矩形（base + in_w/in_h/out_w/out_h）落点，alpha / 区域外不写 / 缺图报红，时域 reset / 历史混合 / 深度与运动向量拒收。
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
 out="$repo/build/vk-dlss"
@@ -29,8 +29,8 @@ set +e
 timeout 180 "$out/test" 2>&1 | tee "$out/run.log"
 rc=${PIPESTATUS[0]}
 set -e
-if [ "$rc" -ne 0 ] || ! grep -q 'device: llvmpipe' "$out/run.log" || ! grep -q 't_dlss：4 臂，0 处红' "$out/run.log" || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/run.log"; then
+if [ "$rc" -ne 0 ] || ! grep -q 'device: llvmpipe' "$out/run.log" || ! grep -q 't_dlss：9 臂，0 处红' "$out/run.log" || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/run.log"; then
     echo "【红】DLSS 求值安卓接线 Vulkan 验证失败 rc=$rc" >&2
     exit 1
 fi
-echo '【绿】DLSS 求值：整张 / 子矩形放大逐像素准确，区域外不写，alpha / 记 GPU 写正确，缺输出 / 输入图报红一次，validation 0 条'
+echo '【绿】DLSS 求值：整张 / 子矩形 / 时域 reset·历史混合·深度与运动向量拒收逐像素准确，区域外不写，alpha / 记 GPU 写正确，缺输出 / 输入图报红一次，validation 0 条'

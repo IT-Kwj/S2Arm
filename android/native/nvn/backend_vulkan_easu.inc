@@ -115,6 +115,7 @@ static void easu_fb_clear_locked(void) {
 }
 
 static void tensor_close_locked(void);
+static void dlss_close_locked(void);
 static void easu_close(void) {
     pthread_mutex_lock(&g_easu_mu);
     easu_fb_clear_locked();
@@ -133,6 +134,7 @@ static void easu_close(void) {
     if (g_easu.sampler) vkDestroySampler(g.d, g_easu.sampler, NULL);
     memset(&g_easu, 0, sizeof g_easu);
     tensor_close_locked();   // 张量核顶替的两个计算核（本文件末尾）
+    dlss_close_locked();     // DLSS 时域超分核
     pthread_mutex_unlock(&g_easu_mu);
 }
 
@@ -647,4 +649,166 @@ void nvn_gpu_easu(nvn_gpu_cmd ch, nvn_gpu_view src, const int32_t sr[4], nvn_gpu
     p.con[3][1] = 4.0f / fh;
     p.dst_size[0] = dw; p.dst_size[1] = dh;
     tensor_kernel(c, TENSOR_K_EASU, sv, dv, &p, sizeof p, dw, dh);
+}
+
+
+// ---------- NVN2 DLSS 时域超分（回放 rp_dlss.inc；nvn_backend.h nvn_gpu_dlss_params / nvn_gpu_dlss_temporal）----------
+// 一个计算核（dlss_temporal.comp，空间核同 FSR1 EASU）：0..3 组合采样读当前色 / 深度 / 运动向量 / 上一帧历史，4 存 RGBA16F 写本帧结果与深度。
+// 全部最近点采样（历史双线性在核内 texelFetch 手工做）；推常量 128 字节恰为 Vulkan 保证下限。管线随 g_easu_mu 建、easu_close 放。
+#include "nvn_vk_dlss_spv.h"
+static struct {
+    VkDescriptorSetLayout dsl;
+    VkPipelineLayout layout;
+    VkShaderModule mod;
+    VkPipeline pipe;
+    int failed;
+} g_dlss_pipe;
+static void dlss_fail_locked(const char *why) {
+    if (!g_dlss_pipe.failed) nvn_plat_log(NVN_PLAT_LOG_RED, "dlss", why);
+    g_dlss_pipe.failed = 1;
+}
+static void dlss_close_locked(void) {
+    if (g_dlss_pipe.pipe) vkDestroyPipeline(g.d, g_dlss_pipe.pipe, NULL);
+    if (g_dlss_pipe.layout) vkDestroyPipelineLayout(g.d, g_dlss_pipe.layout, NULL);
+    if (g_dlss_pipe.mod) vkDestroyShaderModule(g.d, g_dlss_pipe.mod, NULL);
+    if (g_dlss_pipe.dsl) vkDestroyDescriptorSetLayout(g.d, g_dlss_pipe.dsl, NULL);
+    memset(&g_dlss_pipe, 0, sizeof g_dlss_pipe);
+}
+typedef struct {
+    float con[4][4];
+    float depth_map[4];
+    float motion_map[4];
+    float motion_norm[4];
+    float mv_scale[2];
+    float pre_exposure;
+    uint32_t flags;
+} dlss_temporal_push;
+_Static_assert(sizeof(dlss_temporal_push) == 128, "push constant layout must match dlss_temporal.comp");
+// 调用者持 g_easu_mu
+static int dlss_temporal_pipe_locked(void) {
+    if (g_dlss_pipe.failed) return 0;
+    if (g_dlss_pipe.pipe) return 1;
+    if (!g_dlss_pipe.dsl) {
+        VkDescriptorSetLayoutBinding b[5]; memset(b, 0, sizeof b);
+        for (int i = 0; i < 4; i++) {
+            b[i].binding = (uint32_t)i; b[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            b[i].descriptorCount = 1; b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        }
+        b[4].binding = 4; b[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; b[4].descriptorCount = 1; b[4].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        VkDescriptorSetLayoutCreateInfo ci; memset(&ci, 0, sizeof ci);
+        ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO; ci.bindingCount = 5; ci.pBindings = b;
+        if (vkCreateDescriptorSetLayout(g.d, &ci, NULL, &g_dlss_pipe.dsl) != VK_SUCCESS) { g_dlss_pipe.dsl = VK_NULL_HANDLE; dlss_fail_locked("DLSS 时域超分核：描述符组布局建不出（Vulkan 设备错误）"); return 0; }
+    }
+    if (!g_dlss_pipe.layout) {
+        VkPushConstantRange push = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dlss_temporal_push)};
+        VkPipelineLayoutCreateInfo ci; memset(&ci, 0, sizeof ci);
+        ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO; ci.setLayoutCount = 1; ci.pSetLayouts = &g_dlss_pipe.dsl;
+        ci.pushConstantRangeCount = 1; ci.pPushConstantRanges = &push;
+        if (vkCreatePipelineLayout(g.d, &ci, NULL, &g_dlss_pipe.layout) != VK_SUCCESS) { g_dlss_pipe.layout = VK_NULL_HANDLE; dlss_fail_locked("DLSS 时域超分核：管线布局建不出（Vulkan 设备错误）"); return 0; }
+    }
+    if (!g_dlss_pipe.mod && !easu_module(k_dlss_temporal_cs, sizeof k_dlss_temporal_cs, &g_dlss_pipe.mod)) { g_dlss_pipe.mod = VK_NULL_HANDLE; dlss_fail_locked("DLSS 时域超分核：着色器模块建不出（驱动拒绝 SPIR-V）"); return 0; }
+    VkComputePipelineCreateInfo ci; memset(&ci, 0, sizeof ci);
+    ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO; ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    ci.stage.module = g_dlss_pipe.mod; ci.stage.pName = "main";
+    ci.layout = g_dlss_pipe.layout;
+    if (vkCreateComputePipelines(g.d, g_plc, 1, &ci, NULL, &g_dlss_pipe.pipe) != VK_SUCCESS) { g_dlss_pipe.pipe = VK_NULL_HANDLE; dlss_fail_locked("DLSS 时域超分核：计算管线建不出（设备可能不支持 RGBA16F 存储图像写）"); return 0; }
+    plc_created();
+    return 1;
+}
+
+int nvn_gpu_dlss_temporal(nvn_gpu_cmd ch, nvn_gpu_view color, nvn_gpu_view depth, nvn_gpu_view motion,
+                         nvn_gpu_view hist_in, nvn_gpu_view hist_out, const nvn_gpu_dlss_params *pp) {
+    struct nvn_gpu_cmd_s *c = ch;
+    if (!c || !rc_is(c->sticky, NVN_GPU_OK) || !pp) return 0;
+    if (c->in_pass) { set_sticky(c, NVN_GPU_E_ORDER, "DLSS 时域超分在通道内"); return 0; }
+    struct nvn_gpu_view_s *sv[5] = {color, depth, motion, hist_in, hist_out};
+    for (int i = 0; i < 4; i++) {
+        if (!sv[i] || !sv[i]->tex) { set_sticky(c, NVN_GPU_E_ARG, "DLSS 时域超分：输入 %d 为空", i); return 0; }
+        if (sv[i]->type != VK_IMAGE_VIEW_TYPE_2D || sv[i]->tex->samples != 1 || !(sv[i]->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
+            set_sticky(c, NVN_GPU_E_ARG, "DLSS 时域超分：输入 %d 不是可采样的单采样二维视图", i); return 0;
+        }
+    }
+    struct nvn_gpu_view_s *ho = hist_out;
+    if (!ho || !ho->tex || ho->type != VK_IMAGE_VIEW_TYPE_2D || ho->levels != 1 || ho->format != VK_FORMAT_R16G16B16A16_SFLOAT || !(ho->usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
+        set_sticky(c, NVN_GPU_E_ARG, "DLSS 时域超分：目标不是可存储的 RGBA16F 二维单级视图"); return 0;
+    }
+    uint32_t hiw = hist_in->tex->w >> hist_in->base_level, hih = hist_in->tex->h >> hist_in->base_level;
+    uint32_t how = ho->tex->w >> ho->base_level, hoh = ho->tex->h >> ho->base_level;
+    if (hiw != how || hih != hoh || !pp->dst_w || !pp->dst_h || pp->dst_w > how || pp->dst_h > hoh) {
+        set_sticky(c, NVN_GPU_E_ARG, "DLSS 时域超分：输出 %ux%u / 目标 %ux%u / 历史 %ux%u 不匹配", pp->dst_w, pp->dst_h, how, hoh, hiw, hih);
+        return 0;
+    }
+    // 四个输入矩形在当前级内
+    for (int i = 0; i < 3; i++) {
+        struct nvn_gpu_view_s *v = sv[i];
+        uint32_t tw = v->tex->w >> v->base_level, th = v->tex->h >> v->base_level;
+        const int32_t *r = pp->color_rect; if (i == 1) r = pp->depth_rect; else if (i == 2) r = pp->motion_rect;
+        if (r[0] < 0 || r[1] < 0 || r[2] <= 0 || r[3] <= 0 || (uint64_t)r[0] + (uint64_t)r[2] > tw || (uint64_t)r[1] + (uint64_t)r[3] > th) {
+            set_sticky(c, NVN_GPU_E_ARG, "DLSS 时域超分：输入 %d 矩形不成立", i); return 0;
+        }
+    }
+    if (!pp->in_w || !pp->in_h) { set_sticky(c, NVN_GPU_E_ARG, "DLSS 时域超分：输入内容尺寸为 0"); return 0; }
+
+    pthread_mutex_lock(&g_easu_mu);
+    const int ready = dlss_temporal_pipe_locked();
+    VkPipeline pipe = g_dlss_pipe.pipe; VkPipelineLayout layout = g_dlss_pipe.layout;
+    VkSampler samp = ready ? present_sampler_locked(VK_FILTER_NEAREST) : VK_NULL_HANDLE;
+    pthread_mutex_unlock(&g_easu_mu);
+    if (!ready || !samp || !pipe) return 0;   // 不置粘滞：调用方回落到纯空间 EASU
+    VkDescriptorSet set;
+    if (!alloc_sets(c, &g_dlss_pipe.dsl, 1, &set, NULL, 0, 0)) { set_sticky(c, NVN_GPU_E_OOM, "DLSS 时域超分：描述符组分配失败"); return 0; }
+    VkDescriptorImageInfo ii[5]; memset(ii, 0, sizeof ii);
+    for (int i = 0; i < 4; i++) { ii[i].sampler = samp; ii[i].imageView = sv[i]->view; ii[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL; }
+    ii[4].imageView = ho->view; ii[4].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkWriteDescriptorSet wr[5]; memset(wr, 0, sizeof wr);
+    for (int i = 0; i < 5; i++) {
+        wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; wr[i].dstSet = set; wr[i].dstBinding = (uint32_t)i; wr[i].descriptorCount = 1; wr[i].pImageInfo = &ii[i];
+        wr[i].descriptorType = i < 4 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    }
+    vkUpdateDescriptorSets(g.d, 5, wr, 0, NULL);
+
+    dlss_temporal_push p; memset(&p, 0, sizeof p);
+    const float cw = (float)(sv[0]->tex->w >> sv[0]->base_level), chh = (float)(sv[0]->tex->h >> sv[0]->base_level);
+    const uint32_t dtw = sv[1]->tex->w >> sv[1]->base_level, dth = sv[1]->tex->h >> sv[1]->base_level;
+    const uint32_t mtw = sv[2]->tex->w >> sv[2]->base_level, mth = sv[2]->tex->h >> sv[2]->base_level;
+    const float dstw = (float)pp->dst_w, dsth = (float)pp->dst_h;
+    const float kx = (float)pp->color_rect[2] / dstw, ky = (float)pp->color_rect[3] / dsth;
+    const float jx_host = pp->jitter[0] * (float)pp->color_rect[2] / (float)pp->in_w;
+    const float jy_host = pp->jitter[1] * (float)pp->color_rect[3] / (float)pp->in_h;
+    p.con[0][0] = kx; p.con[0][1] = ky;
+    p.con[0][2] = (float)pp->color_rect[0] + 0.5f * kx - 0.5f + jx_host;
+    p.con[0][3] = (float)pp->color_rect[1] + 0.5f * ky - 0.5f + jy_host;
+    p.con[1][0] = 1.0f / cw; p.con[1][1] = 1.0f / chh; p.con[1][2] = 1.0f / cw; p.con[1][3] = -1.0f / chh;
+    p.con[2][0] = -1.0f / cw; p.con[2][1] = 2.0f / chh; p.con[2][2] = 1.0f / cw; p.con[2][3] = 2.0f / chh;
+    p.con[3][1] = 4.0f / chh;
+    const float djx = pp->jitter[0] * (float)pp->depth_rect[2] / (float)pp->in_w;
+    const float djy = pp->jitter[1] * (float)pp->depth_rect[3] / (float)pp->in_h;
+    p.depth_map[0] = (float)pp->depth_rect[2] / (dstw * (float)dtw);
+    p.depth_map[1] = (float)pp->depth_rect[3] / (dsth * (float)dth);
+    p.depth_map[2] = ((float)pp->depth_rect[0] + djx) / (float)dtw;
+    p.depth_map[3] = ((float)pp->depth_rect[1] + djy) / (float)dth;
+    const float mjx = pp->jitter[0] * (float)pp->motion_rect[2] / (float)pp->in_w;
+    const float mjy = pp->jitter[1] * (float)pp->motion_rect[3] / (float)pp->in_h;
+    p.motion_map[0] = (float)pp->motion_rect[2] / (dstw * (float)mtw);
+    p.motion_map[1] = (float)pp->motion_rect[3] / (dsth * (float)mth);
+    p.motion_map[2] = ((float)pp->motion_rect[0] + mjx) / (float)mtw;
+    p.motion_map[3] = ((float)pp->motion_rect[1] + mjy) / (float)mth;
+    p.motion_norm[0] = (float)pp->in_w; p.motion_norm[1] = (float)pp->in_h;
+    p.mv_scale[0] = pp->mv_scale[0]; p.mv_scale[1] = pp->mv_scale[1];
+    p.pre_exposure = pp->pre_exposure;
+    p.flags = pp->flags;
+
+    if (c->wb_active) xfer_batch_flush(c);
+    if (c->tb_active) tex_batch_flush(c);
+    full_barrier(c);
+    for (int i = 0; i < 5; i++) image_barrier(c, sv[i]->tex, VK_IMAGE_LAYOUT_GENERAL);
+    vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, NULL);
+    vkCmdPushConstants(c->cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof p, &p);
+    vkCmdDispatch(c->cb, (pp->dst_w + 7) / 8, (pp->dst_h + 7) / 8, 1);
+    full_barrier(c);
+    for (int i = 0; i < 5; i++) cmd_ref(c, sv[i], REF_VIEW);
+    es_reset(c); memset(c->dsh_ok, 0, sizeof c->dsh_ok); cmd_desc_invalidate(c, 3); c->desc_point = 0;
+    return 1;
 }

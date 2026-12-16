@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-// DLSS 求值（graphics/nvn/replay/rp_dlss.inc / rp_op_dlss）的安卓接线：真 rp_state + rp_draw + 真 Vulkan 后端（EASU 核 + nvn_gpu_blit），读回像素。
+// DLSS 求值（graphics/nvn/replay/rp_dlss.inc / rp_op_dlss）的安卓接线：真 rp_state + rp_draw + 真 Vulkan 后端（EASU 核 / 时域核 + nvn_gpu_blit），读回像素。
 //   · 整张 16x16 输入色放大到 32x32 输出色：整张输出 = 输入色（EASU 对常色块输出该常色），a = 1，输出记 GPU 写过
 //   · 子矩形：输入 (0,0) 起 8x8 → 输出 (8,8) 起 16x16，区域内部 = 输入色，区域外全 0（不写满整张）
 //   · 缺输出图 / 缺输入图：各报 dlss missing_texture 一次，输出图不动、不记 GPU 写
-//   · 期望值不跑被测实现：输入常色经 fp16 量化手算；EASU 取样脚印 ±2 个输入纹素，子矩形只核离边界 ≥4 像素的内部
+//   · 时域路径（带深度 D32F + 运动向量 RG16F）：
+//       首帧 / reset：RGB = 纯空间 EASU 参考；同深度同零运动 + 上一帧常色 P → 当前棋盘格每像素 = 0.9*P + 0.1*空间参考；
+//       深度突变 / 运动向量出界：拒收历史，RGB 必须回到纯空间参考（零残影）。
+//   · 期望值不跑被测实现：输入常色经 fp16 量化手算；EASU 取样脚印 ±2 个输入纹素，子矩形只核离边界 ≥4 像素的内部；
+//     时域混合期望由「上一帧常色 P 与当前空间参考按固定权重 0.9/0.1 混合」手算（历史常色、零运动、同深度）
 #include "rp_exec.h"
 #include "vk_die.h"
 #include "replay_pass_barrier_fixture.h"
@@ -66,8 +70,9 @@ void __real_nvn_gpu_dispatch(nvn_gpu_cmd c, nvn_gpu_pipe p, uint32_t x, uint32_t
 void __wrap_nvn_gpu_dispatch(nvn_gpu_cmd c, nvn_gpu_pipe p, uint32_t x, uint32_t y, uint32_t z, nvn_gpu_buf ind, uint64_t off) { n_dispatch++; __real_nvn_gpu_dispatch(c, p, x, y, z, ind, off); }
 
 // ---- 贴图登记替身：贴图号 → 游戏贴图对象 + 宿主贴图 ----
-enum { T_IN = 10, T_OUT = 11, T_DECOY = 12, T_BIG = 13, NT = 4 };
-static const uint32_t tex_wh[NT][2] = {{16, 16}, {32, 32}, {30, 12}, {64, 64}};   // 输入 16x16、输出 32x32（2 倍）、诱饵 30x12（面积更大、宽高比不对）、太大的 64x64（放大 < 1）
+enum { T_IN = 10, T_OUT = 11, T_DECOY = 12, T_BIG = 13, T_DEPTH = 14, T_MOTION = 15, NT = 6 };
+static const uint32_t tex_wh[NT][2] = {{16, 16}, {32, 32}, {30, 12}, {64, 64}, {16, 16}, {16, 16}};   // 输入 16x16、输出 32x32（2 倍）、诱饵 30x12（面积更大、宽高比不对）、太大的 64x64（放大 < 1）、深度 / 运动 16x16
+static const uint32_t tex_fmt[NT] = {NVN_FORMAT_RGBA16F, NVN_FORMAT_RGBA16F, NVN_FORMAT_RGBA16F, NVN_FORMAT_RGBA16F, NVN_FORMAT_DEPTH32F, NVN_FORMAT_RG16F};
 static nvn_gpu_tex host_tex[NT]; static nvn_gpu_view host_view[NT]; static tex_t game_tex[NT];
 static int tex_index(int tid) { return tid >= T_IN && tid < T_IN + NT ? tid - T_IN : -1; }
 int rp_tex_snap_by_id(int i, tex_t *t, view_t *v, int *h) {
@@ -153,9 +158,9 @@ static nvn_gpu_buf readback;
 static void make_textures(void) {
     for (int k = 0; k < NT; k++) {
         nvn_gpu_tex_desc td; memset(&td, 0, sizeof td);
-        td.d.target = NVN_TEXTURE_TARGET_2D; td.d.format = NVN_FORMAT_RGBA16F;
+        td.d.target = NVN_TEXTURE_TARGET_2D; td.d.format = tex_fmt[k];
         td.d.width = tex_wh[k][0]; td.d.height = tex_wh[k][1]; td.d.depth = td.d.levels = 1;
-        td.usage = NVN_GPU_TEX_SAMPLED | NVN_GPU_TEX_STORAGE;
+        td.usage = k == T_DEPTH - T_IN || k == T_MOTION - T_IN ? NVN_GPU_TEX_SAMPLED : (NVN_GPU_TEX_SAMPLED | NVN_GPU_TEX_STORAGE);
         GPU(nvn_gpu_tex_create(&td, &host_tex[k], &err));
         GPU(nvn_gpu_view_create(host_tex[k], NULL, &host_view[k], &err));
         memset(&game_tex[k], 0, sizeof game_tex[k]);
@@ -176,17 +181,45 @@ static void fill(int k, const float in[4], const float *out, uint32_t x0, uint32
     free(px);
 }
 static const float ZERO[4] = {0, 0, 0, 0};
+static void fill_checker(int k, const float a[4], const float b[4]) {
+    const uint32_t w = tex_wh[k][0], h = tex_wh[k][1];
+    uint16_t *px = calloc((size_t)w * h * 4, 2); REQUIRE(px);
+    for (uint32_t y = 0; y < h; y++) for (uint32_t x = 0; x < w; x++) {
+        const float *c = ((x + y) & 1u) ? b : a;
+        for (int i = 0; i < 4; i++) px[((size_t)y * w + x) * 4 + i] = f2h(c[i]);
+    }
+    const NVNcopyRegion r = {0, 0, 0, (int)w, (int)h, 1};
+    nvn_gpu_tex_upload(active, host_tex[k], 0, 0, &r, px, (uint64_t)w * 8, (uint64_t)w * h * 8);
+    free(px);
+}
+static void fill_depth(float v) {
+    static float px[16 * 16];
+    for (int i = 0; i < 16 * 16; i++) px[i] = v;
+    const NVNcopyRegion r = {0, 0, 0, 16, 16, 1};
+    nvn_gpu_tex_upload(active, host_tex[T_DEPTH - T_IN], 0, 0, &r, px, 16 * 4, 16 * 16 * 4);
+}
+static void fill_motion(float u, float v) {
+    static uint16_t px[16 * 16 * 2];
+    const uint16_t hu = f2h(u), hv = f2h(v);
+    for (int i = 0; i < 16 * 16; i++) { px[i * 2] = hu; px[i * 2 + 1] = hv; }
+    const NVNcopyRegion r = {0, 0, 0, 16, 16, 1};
+    nvn_gpu_tex_upload(active, host_tex[T_MOTION - T_IN], 0, 0, &r, px, 16 * 4, 16 * 16 * 4);
+}
+// 一帧开始：新命令缓冲、输出图清 0（不清回放状态，时域历史跨帧保留）
+static void frame_begin(void) {
+    GPU(nvn_gpu_cmd_begin(NULL, &active, &err)); serial++;
+    fill(T_OUT - T_IN, ZERO, NULL, 0, 0, 0, 0);
+}
 // 一臂开始：清状态、新命令缓冲、输出图清 0
 static void arm_begin(void) {
     rp_state_reset(); rp_draw_reset(); nvn_unimpl_reset();
     g_nlog = 0; n_classify = n_reflect = n_resolve = n_cpipe = n_dispatch = n_mark = 0; mark_serial = 0;
     memset(&g_refl, 0, sizeof g_refl); g_refl.is_compute = 1;
-    GPU(nvn_gpu_cmd_begin(NULL, &active, &err)); serial++;
-    fill(T_OUT - T_IN, ZERO, NULL, 0, 0, 0, 0);
+    frame_begin();
 }
 static const float *g_out_px;
 static float g_out[32 * 32 * 4];
-static void arm_end(void) {
+static void frame_flush(void) {
     nvn_gpu_copy_tex_buf(active, host_tex[T_OUT - T_IN], 0, 0, NULL, readback, 0, 32 * 8, 32 * 32 * 8);
     static uint64_t sig;
     sig++;
@@ -195,7 +228,26 @@ static void arm_end(void) {
     const uint16_t *h = (const uint16_t *)(const void *)nvn_gpu_buf_cpu(readback);
     for (int i = 0; i < 32 * 32 * 4; i++) g_out[i] = h2f(h[i]);
     g_out_px = g_out;
-    rp_draw_reset();
+}
+static void arm_end(void) { frame_flush(); rp_draw_reset(); }
+static void issue_dlss_op(int temporal, int reset, float j0, float j1, float mvx, float mvy, uint64_t net) {
+    p_dlss op; memset(&op, 0, sizeof op);
+    op.tex[DLT_COLOR] = &game_tex[T_IN - T_IN]; op.tex[DLT_OUTPUT] = &game_tex[T_OUT - T_IN];
+    if (temporal) { op.tex[DLT_DEPTH] = &game_tex[T_DEPTH - T_IN]; op.tex[DLT_MOTION] = &game_tex[T_MOTION - T_IN]; }
+    op.in_w = 16; op.in_h = 16; op.out_w = 32; op.out_h = 32;
+    op.jitter[0] = j0; op.jitter[1] = j1; op.mv_scale[0] = mvx; op.mv_scale[1] = mvy;
+    op.pre_exposure = 1.0f; op.reset = (uint8_t)reset; op.network = net; op.flags = 0;
+    rp_op_dlss(active, &op, &op);
+}
+static float rgb_bad_vs(const float *ref, float *worst) {
+    float w = 0; unsigned bad = 0;
+    for (int i = 0; i < 32 * 32; i++) for (int c = 0; c < 3; c++) {
+        const float d = fabsf(g_out_px[i * 4 + c] - ref[i * 4 + c]);
+        if (d > w) w = d;
+        if (d > 4e-3f) { bad++; break; }
+    }
+    if (worst) *worst = w;
+    return (float)bad;
 }
 static unsigned region_bad(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, const float rgb[3], float *worst) {
     unsigned bad = 0;
@@ -301,11 +353,84 @@ int main(void) {
              (unsigned long long)nvn_unimpl_count("dlss", "missing_texture"), n_mark, zero_nonzero);
     }
 
+    // ---- 时域路径（深度 D32F + RG16F 运动向量） ----
+    float P1[4] = {P[0], P[1], P[2], 1.0f};
+    float spatial_ref[32 * 32 * 4];
+    // 5. 空间参考：棋盘格 P/Q 纯空间 EASU（无深度 / 运动）
+    arm_begin(); fill_checker(in_k, P1, Q);
+    issue_dlss_op(0, 0, 0, 0, 0, 0, 0);
+    arm_end();
+    memcpy(spatial_ref, g_out, sizeof spatial_ref);
+
+    // 6. 时域首帧 / reset：jitter=0 时与空间参考一致，输出记 GPU 写过
+    arm_begin(); fill_checker(in_k, P1, Q); fill_depth(0.5f); fill_motion(0, 0);
+    issue_dlss_op(1, 1, 0, 0, 16, 16, 0x1122334455667788ull);
+    arm_end();
+    {
+        float worst = 0; const float bad = rgb_bad_vs(spatial_ref, &worst);
+        line("时域 reset 同空间参考", bad == 0 && n_mark == 1 && mark_serial == game_tex[out_k].serial,
+             "期望 RGB 与纯空间 EASU 参考最大差 ≤ 4e-3、记 GPU 写输出图 1 → 实际 不符像素 %u（最大差 %.3g）/ 记 GPU 写 %u（序号 %llu）",
+             (unsigned)bad, (double)worst, n_mark, (unsigned long long)mark_serial);
+    }
+
+    // 7. 有效历史混合：上一帧常色 P、同深度零运动，当前棋盘格 → 每像素 = 0.9*P + 0.1*空间参考
+    arm_begin(); fill(in_k, P, NULL, 0, 0, 0, 0); fill_depth(0.5f); fill_motion(0, 0);
+    issue_dlss_op(1, 1, 0, 0, 16, 16, 0x1122334455667788ull);
+    frame_flush();
+    frame_begin(); fill_checker(in_k, P1, Q); fill_depth(0.5f); fill_motion(0, 0);
+    issue_dlss_op(1, 0, 0, 0, 16, 16, 0x1122334455667788ull);
+    frame_flush();
+    {
+        float want[32 * 32 * 4]; float worst = 0; unsigned bad = 0;
+        for (int i = 0; i < 32 * 32; i++) {
+            for (int c = 0; c < 3; c++) want[i * 4 + c] = 0.1f * spatial_ref[i * 4 + c] + 0.9f * Pq[c];
+            const float d = fabsf(g_out_px[i * 4] - want[i * 4]);
+            if (d > worst) worst = d;
+            int miss = 0;
+            for (int c = 0; c < 3; c++) if (fabsf(g_out_px[i * 4 + c] - want[i * 4 + c]) > 2e-2f) miss = 1;
+            if (miss) bad++;
+        }
+        line("有效历史按 0.9/0.1 混合", bad == 0 && worst < 2e-2f,
+             "期望 每像素 = 0.9*P + 0.1*空间参考（P=(%.6g,%.6g,%.6g)）、不符像素 0 → 实际 不符 %u 像素（红通道最大差 %.3g）",
+             Pq[0], Pq[1], Pq[2], bad, (double)worst);
+    }
+    rp_draw_reset();
+
+    // 8. 深度突变（0.5 → 0.8）拒收历史：当前棋盘格 RGB 回到纯空间参考
+    arm_begin(); fill(in_k, P, NULL, 0, 0, 0, 0); fill_depth(0.5f); fill_motion(0, 0);
+    issue_dlss_op(1, 1, 0, 0, 16, 16, 0x2233445566778899ull);
+    frame_flush();
+    frame_begin(); fill_checker(in_k, P1, Q); fill_depth(0.8f); fill_motion(0, 0);
+    issue_dlss_op(1, 0, 0, 0, 16, 16, 0x2233445566778899ull);
+    frame_flush();
+    {
+        float worst = 0; const float bad = rgb_bad_vs(spatial_ref, &worst);
+        line("深度突变拒收历史", bad == 0 && worst < 4e-3f,
+             "期望 深度 0.5→0.8 拒收上一帧 P，RGB = 空间参考（最大差 ≤ 4e-3）→ 实际 不符像素 %u（最大差 %.3g）",
+             (unsigned)bad, (double)worst);
+    }
+    rp_draw_reset();
+
+    // 9. 运动向量出界（+20 输入像素）拒收历史：RGB 回到纯空间参考
+    arm_begin(); fill(in_k, P, NULL, 0, 0, 0, 0); fill_depth(0.5f); fill_motion(0, 0);
+    issue_dlss_op(1, 1, 0, 0, 1, 1, 0x33445566778899aaull);
+    frame_flush();
+    frame_begin(); fill_checker(in_k, P1, Q); fill_depth(0.5f); fill_motion(20.0f, 0.0f);
+    issue_dlss_op(1, 0, 0, 0, 1, 1, 0x33445566778899aaull);
+    frame_flush();
+    {
+        float worst = 0; const float bad = rgb_bad_vs(spatial_ref, &worst);
+        line("运动向量出界拒收历史", bad == 0 && worst < 4e-3f,
+             "期望 运动向量 +20 输入像素出界拒收上一帧 P，RGB = 空间参考（最大差 ≤ 4e-3）→ 实际 不符像素 %u（最大差 %.3g）",
+             (unsigned)bad, (double)worst);
+    }
+    rp_draw_reset();
+
     rp_buf_reset();
     nvn_gpu_buf_release(readback, NULL, NULL);
     for (int k = 0; k < NT; k++) { nvn_gpu_view_release(host_view[k]); nvn_gpu_tex_release(host_tex[k]); }
     GPU(nvn_gpu_close(5000000000ull, &err));
     REQUIRE(!s2a_vk_device_destroy(&device, 1));
-    printf("t_dlss：4 臂，%u 处红\n", failures);
+    printf("t_dlss：9 臂，%u 处红\n", failures);
     return failures ? 1 : 0;
 }
