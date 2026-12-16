@@ -196,7 +196,9 @@ s2a_gate_finish() {
     local n_all=0 n_red=0
     if [ -s "$S2A_GATE_SUMMARY_DIR/steps" ]; then n_all=$(grep -c . "$S2A_GATE_SUMMARY_DIR/steps"); n_red=$(grep -c '^red$' "$S2A_GATE_SUMMARY_DIR/steps" || true); fi
     if [ -s "$S2A_GATE_SUMMARY_DIR/timings" ]; then   # 用时前 10（标准输出：成功时标准错误保持为空）
-        echo '子项用时前 10（秒）：'; sort -t $'\t' -k1,1nr "$S2A_GATE_SUMMARY_DIR/timings" | head -10 | sed 's/^/  /'
+        # sed 读完整份再结束：不用 head 提前收口——sort 还在写时 head 退出会让 sort 吃 SIGPIPE，pipefail + set -e 下整套
+        #   以 141 退出、汇总行打不出来（12-16 一单安卓整套 0 红却 rc=141）
+        echo '子项用时前 10（秒）：'; sort -t $'\t' -k1,1nr "$S2A_GATE_SUMMARY_DIR/timings" | sed -n '1,10s/^/  /p'
     fi
     printf '安卓单测汇总：跑了 %s 步，红 %s 步（退出码 %s）\n' "$n_all" "$n_red" "$rc"   # 标准输出：成功时标准错误保持为空（gate_failure_summary_test）
     if [ "$rc" -ne 0 ]; then
