@@ -23,6 +23,7 @@
 
 #include "nvn/nvn_vk_pipe_demand.h"
 #include "nvn/nvn_vk_thread.h"
+#include "../../../runtime/include/s2a_mono_wait.h"   // 单调钟等待（同目录其它文件同一写法，独立编译的单测不带 runtime/include）
 #include <sched.h>
 #include <sys/resource.h>
 
@@ -318,11 +319,8 @@ static void gpl_warm_compile_pair(struct gpl_warm_state *p, nvn_gpu_shader sh_vs
     while (!gpl_warm_halting(p) &&
            atomic_load_explicit(&p->eff_active, memory_order_acquire) >=
                atomic_load_explicit(&p->eff_limit, memory_order_acquire)) {
-        struct timespec dl;
-        clock_gettime(CLOCK_REALTIME, &dl);
-        dl.tv_nsec += 5000000L;
-        if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
-        (void)pthread_cond_timedwait(&p->eff_cv, &p->eff_mu, &dl);
+        struct timespec dl = s2a_mono_after_ns(5000000ull);   // 单调钟截止（s2a_mono_wait.h）：墙钟跳变不提前醒 / 不拉长
+        (void)s2a_cond_wait_mono(&p->eff_cv, &p->eff_mu, &dl);
     }
     if (gpl_warm_halting(p)) {
         pthread_mutex_unlock(&p->eff_mu);
@@ -600,11 +598,8 @@ static void *gpl_warm_worker_main(void *arg) {
                 break;
             }
             if (p->sealed) break;
-            struct timespec dl;
-            clock_gettime(CLOCK_REALTIME, &dl);
-            dl.tv_nsec += 20000000L;
-            if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
-            (void)pthread_cond_timedwait(&p->q_cv, &p->q_mu, &dl);
+            struct timespec dl = s2a_mono_after_ns(20000000ull);   // 单调钟截止（s2a_mono_wait.h）：墙钟跳变不提前醒 / 不拉长
+            (void)s2a_cond_wait_mono(&p->q_cv, &p->q_mu, &dl);
         }
         pthread_mutex_unlock(&p->q_mu);
         if (!have_kind) break;
