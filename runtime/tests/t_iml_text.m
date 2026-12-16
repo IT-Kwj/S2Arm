@@ -4,11 +4,18 @@
 //   ② App ID = 团队号.别的包名（第三方签名工具 / 买的证书：卖家的描述文件，包名对不上）→ 第三方措辞（1）
 //   ③ App ID = 团队号.*（通配，付费团队自己签也会这样）→ 通用措辞（0；通用正文里有第三方那一条）
 //   ④ 读不到描述文件（ad-hoc / TrollStore）→ 通用措辞（0）
+//   ⑤⑥ 独立 App（12-16）：启动上下文（替身，期望手写）判包里只有一款 → s2a_iml_app 1，多款容器 → 0；问的是 App 包根那个目录
 #import <Foundation/Foundation.h>
 #include <stdio.h>
+#include <string.h>
 int s2a_prov_signing_ids(const char *prov_path, const char *bundle_id, char *team, size_t team_n, char *appid, size_t appid_n);
 void s2a_iml_text_test_prov(int (*f)(char *, size_t, char *, size_t));
 int s2a_iml_third_party(void);
+int s2a_iml_app(void);
+// 启动上下文替身（runtime/src/launchctx.c 的两个函数）：g_single = 这次包里是不是只有一款；记下被问的目录
+static int g_single; static char g_asked[64];
+const char *s2a_launch_ctx_bundle_dir(void) { return "/fake/App.app"; }
+int s2a_launch_ctx_single_game(const char *b, char *gid, size_t n) { snprintf(g_asked, sizeof g_asked, "%s", b ? b : ""); if (g_single && n) snprintf(gid, n, "0100000000010000"); return g_single; }
 static int bad;
 static void ck(int ok, const char *what) { printf("%s %s\n", ok ? "  ok" : "  ✗", what); if (!ok) bad++; }
 static NSString *g_path;
@@ -36,6 +43,8 @@ int main(void) { @autoreleasepool {
     use(@"t_iml_none.mobileprovision", nil);
     ck(s2a_iml_third_party() == 0, "④ 读不到描述文件 → 通用措辞");
     s2a_iml_text_test_prov(NULL);
+    g_single = 1; ck(s2a_iml_app() == 1 && !strcmp(g_asked, "/fake/App.app"), "⑤ 独立 App（包里只有一款，问的是 App 包根）→ .app 措辞");
+    g_single = 0; ck(s2a_iml_app() == 0, "⑥ 多款容器 → 不用 .app 措辞");
     if (bad) { printf("✗ t_iml_text：%d 项不通\n", bad); return 1; }
     printf("✓ t_iml_text 单测全过\n"); return 0;
 }}
