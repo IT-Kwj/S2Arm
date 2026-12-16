@@ -1906,18 +1906,22 @@ static unsigned libpack_gate_mask(const struct s2a_compile_graphics_src *g) {
     if (g->advanced_blend) m |= LPG_ADV;
     return m;
 }
-enum libpack_state { LIBPACK_OTHER_STATE, LIBPACK_ALIGNED, LIBPACK_SSBO_WINDOW, LIBPACK_ZREMAP };
+enum libpack_state { LIBPACK_OTHER_STATE, LIBPACK_ALIGNED, LIBPACK_SSBO_WINDOW, LIBPACK_ZREMAP, LIBPACK_ZREMAP_SSBO_WINDOW };
+// 两段取用时改写各自独立、能叠：VS 深度重映射改顶点段 Position.z（libpack_vk.c s2a_spirv_vs_depth），存储窗口改具名掩码常量（lp_fix_ssbo_window_mask）
+static int lp_state_zremap(enum libpack_state st) { return st == LIBPACK_ZREMAP || st == LIBPACK_ZREMAP_SSBO_WINDOW; }
+static int lp_state_window(enum libpack_state st) { return st == LIBPACK_SSBO_WINDOW || st == LIBPACK_ZREMAP_SSBO_WINDOW; }
 
 static enum libpack_state libpack_state_for_gate(unsigned gate, uint32_t stages, int tf_on) {
     if (tf_on) return LIBPACK_OTHER_STATE;
     if (!gate) return LIBPACK_ALIGNED;
     if (gate == LPG_DEPTH && (stages == 0x1u || stages == 0x3u)) return LIBPACK_ZREMAP;
+    if (gate == (LPG_DEPTH | LPG_UNALIGNED) && (stages == 0x1u || stages == 0x3u)) return LIBPACK_ZREMAP_SSBO_WINDOW;
     return gate == LPG_UNALIGNED ? LIBPACK_SSBO_WINDOW : LIBPACK_OTHER_STATE;
 }
 
 static void libpack_note_state(struct nvk_prog_rec *rec, enum libpack_state state, const struct rp_prog *prog) {
-    rec->lp_ssbo_window = state == LIBPACK_SSBO_WINDOW && prog->lib_sourced;
-    rec->lp_zremap = state == LIBPACK_ZREMAP && prog->lib_sourced && !prog->z_raw;
+    rec->lp_ssbo_window = lp_state_window(state) && prog->lib_sourced;
+    rec->lp_zremap = lp_state_zremap(state) && prog->lib_sourced && !prog->z_raw;
     rec->lp_ok = state == LIBPACK_ALIGNED || rec->lp_ssbo_window || rec->lp_zremap ? 2 : 0;
 }
 // 状态闸读数（只读，不改任何取程序决定）。取库在 state_ok 假时无声返回，「程序累计」里命中 / 没有 / 坏 / 不可用四个数都看不到这部分程序：
@@ -2489,10 +2493,10 @@ static int libpack_fetch(const uint8_t identity[32], const uint8_t (*gkeys)[8], 
                          const struct nvk_warm_draw *draw, uint32_t writes, const struct s2a_direct_compile_context *pc, uint8_t **bytes, size_t *len,
                          uint32_t tex_n, uint32_t samp_n, struct lp_prepare *prepare) {
     const char *root = getenv("S2A_SHADER_REVISION_ROOT");
-    if (state_ok == LIBPACK_ZREMAP && (ckey || depth_clip_cap() || (stages != 0x1u && stages != 0x3u)))
+    if (lp_state_zremap(state_ok) && (ckey || depth_clip_cap() || (stages != 0x1u && stages != 0x3u)))
         return 0;
     // 窗口 ABI 必须经过库件校验。关闭时，计算走原对齐拒查与具名诊断。
-    if (state_ok == LIBPACK_SSBO_WINDOW && !nvn_plat_flag("nvk_libpack_ssbo_window", 1))
+    if (lp_state_window(state_ok) && !nvn_plat_flag("nvk_libpack_ssbo_window", 1))
         state_ok = LIBPACK_OTHER_STATE;
     if (!root || !state_ok || (!ckey && stages != 0x1u && stages != 0x3u && stages != 0x7u) || nvn_plat_flag("no_libpack", 0)) {
         // 计算侧对齐闸的拒查有界具名（程序键 + 原因）：库根在、ckey 非空、state_ok 假 = 非对齐 sbuf 拒查，
@@ -2550,8 +2554,8 @@ static int libpack_fetch(const uint8_t identity[32], const uint8_t (*gkeys)[8], 
             .profile_json = pc->profile_json,
             .profile_bytes = pc->profile_bytes,
             .storage_alignment = caps.min_ssbo_align,
-            .require_ssbo_window = state_ok == LIBPACK_SSBO_WINDOW,
-            .zremap = state_ok == LIBPACK_ZREMAP,
+            .require_ssbo_window = lp_state_window(state_ok),
+            .zremap = lp_state_zremap(state_ok),
             .static_c0_reads = atomic_load_explicit(&g_libpack_c0_reads, memory_order_relaxed) != 0,
             .color_outputs = adapt && (color.uint_locations | color.sint_locations) ? &color : NULL,
             .reflect_only = ckey && t_cs_refl,   // 张量核网络顶替只要绑定表：模块不执行，执行闸（窗口变体 / 能力 / 共享内存）不核
@@ -2604,7 +2608,7 @@ static int libpack_fetch(const uint8_t identity[32], const uint8_t (*gkeys)[8], 
     if (!lp) return 0;
     if (ckey) cs_note_set(ckey, cs_note_of_lib(lrc, lwhy));
     if (lrc != S2A_LIBPACK_HIT) {   // 没找到 / 容器里这一键坏：前几条把原因打出来（键 = 每阶段 8 字节控制键）
-        if (state_ok == LIBPACK_ZREMAP) libpack_mark_bad(identity, NULL);
+        if (lp_state_zremap(state_ok)) libpack_mark_bad(identity, NULL);
         static _Atomic int nm; if ((ckey && t_cs_refl) || atomic_fetch_add(&nm, 1) < 6) {   // 只要反射的每个程序键一局只取一次（rp_tensor.inc refl_tried）：原因逐键都打，不占前 6 条的额度
             const uint8_t *k = ckey ? ckey : gkeys[0];
             char b[400]; snprintf(b, sizeof b, "出包预编库没取到%s（%s，键 %02x%02x%02x%02x…）：%s", ckey ? "计算程序" : "",
@@ -2626,7 +2630,7 @@ static void libpack_mark_bad(const uint8_t identity[32], const uint8_t *ckey) {
 }
 static void libpack_note_hit(const uint8_t identity[32], const char *route, enum libpack_state state) {
     atomic_fetch_add(&g_n_libpack, 1);
-    if (state != LIBPACK_SSBO_WINDOW || !nvn_plat_flag("nvk_hitch_log", 0)) return;
+    if (!lp_state_window(state) || !nvn_plat_flag("nvk_hitch_log", 0)) return;
     static _Atomic unsigned noted;
     if (atomic_fetch_add_explicit(&noted, 1, memory_order_relaxed) >= 128) return;
     char ident[65], line[128];
@@ -3189,7 +3193,7 @@ static struct entry *work_run(const struct work_snap *s, enum nvn_lf_event lf_re
         if (!le) le = build_graphics(bytes, len, s->views, s->stages, s->identity, LP_BUILD_FG,
                                     prep.revision ? &prep.options : NULL);
         if (le) {
-            le->prog.z_raw = (lib_state != LIBPACK_ZREMAP); le->prog.lib_sourced = 1;
+            le->prog.z_raw = !lp_state_zremap(lib_state); le->prog.lib_sourced = 1;
             le->draw = draw;
         }
         free(bytes); bytes = NULL; len = 0;
@@ -3392,7 +3396,7 @@ static struct entry *warm_work_run(const struct nvk_prog_rec *rec, int nst) {
         if (rec->c1_ok & (1u << st)) { views[st].c1 = rec->c1[st]; views[st].c1_bytes = rec->c1_len[st]; }
     }
     const enum libpack_state lib_state = rec->lp_ok != 2 ? LIBPACK_OTHER_STATE :
-        rec->lp_zremap ? LIBPACK_ZREMAP :
+        rec->lp_zremap ? (rec->lp_ssbo_window ? LIBPACK_ZREMAP_SSBO_WINDOW : LIBPACK_ZREMAP) :
         rec->lp_ssbo_window ? LIBPACK_SSBO_WINDOW : LIBPACK_ALIGNED;
     uint32_t writes = 0;
     const struct nvk_warm_draw *draw = NULL;
@@ -3408,7 +3412,7 @@ static struct entry *warm_work_run(const struct nvk_prog_rec *rec, int nst) {
         struct entry *le = compute ? build_compute(bytes, len, &views[0], rec->identity, rec->keys[0], 1)
                                    : build(bytes, len, views, rec->stage_mask, rec->identity, LP_BUILD_WARM);
         if (le) {
-            if (!compute) le->prog.z_raw = (lib_state != LIBPACK_ZREMAP);
+            if (!compute) le->prog.z_raw = !lp_state_zremap(lib_state);
             le->prog.lib_sourced = 1;
             if (draw) le->draw = *draw;
         }
