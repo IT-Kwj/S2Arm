@@ -425,6 +425,20 @@ static void *custom_driver_open(const char *state_dir) {
     return handle;
 }
 
+// 导入驱动加载成功、却在这台机上建不成设备（vk_device.c 的 s2a_vk_device_create 失败后调）：撤掉它、本局改用系统驱动。
+//   清窄 shim → --wrap 的 vk* 入口落回系统 loader；loader 句柄不 dlclose（失败那次建的实例已由调用方销毁，
+//   但驱动库里可能还有线程 / 回调，卸库不归这里判），同加载失败的回落一样留一条红级并改写本局驱动来源。
+void s2a_android_vk_custom_driver_abandon(const char *why) {
+    if (!g_custom_loader) return;
+    char was[sizeof g_driver_origin];
+    snprintf(was, sizeof was, "%s", g_driver_origin);   // 「外挂驱动 <路径>（name=…）」：回落后的来源行里仍要认得出是哪个驱动
+    memset(&g_s2a_vk_shim, 0, sizeof g_s2a_vk_shim);
+    g_custom_loader = NULL;   // g_custom_attempted 保持 1：本进程不再试导入驱动
+    driver_log("建设备失败，撤掉导入驱动：%s", why ? why : "unknown");
+    driver_log_red("导入驱动建不成设备（%s）；回落系统驱动", why ? why : "unknown");
+    driver_origin_set("系统驱动（导入驱动建不成设备，回落；原选 %s；原因 %s）", was, why ? why : "unknown");
+}
+
 // nvk 回放层建实例前调用：把窄 shim 填上（game 构建里 vkCreateInstance 等被 --wrap 接管）。
 // 没选驱动 / 失败返回 NULL，调用方照原路走系统 loader，行为不变。每进程只试一次。
 void *s2a_android_vk_custom_driver_prepare(const char *state_dir) { return custom_driver_open(state_dir); }
