@@ -240,6 +240,52 @@ static void change_log(void) {
           n,(unsigned long long)r[0][0],(unsigned long long)r[0][1],(unsigned long long)r[1][0],(unsigned long long)r[1][1],(unsigned long long)p3,BLOCK,n1);
     API(nvnMemoryPoolFinalize)(&v); cases++;
 }
+// A load-action clear has to precede the very next texture read or
+// subrectangle upload. Scissor and channel-mask clears draw triangles.
+static void first_color_clear(void) {
+    phase="initial color clear";
+    NVNmemoryPool v; vpool_init(&v, 12*BLOCK);
+    for (int k=0; k<6; k++) {
+        int off=2*k*BLOCK;
+        REQUIRE(map(&v,off,3,BLOCK)); REQUIRE(map(&v,off+BLOCK,3,BLOCK));
+        // The buffer-to-texture write also mirrors guest storage, which
+        // requires a directly mapped pool. Keep it disjoint from the commands.
+        NVNtexture t;
+        if (k==3) tex_init(&t,&cmd_pool,3<<20);
+        else tex_init(&t,&v,off);
+        const NVNtexture *colors[]={&t};
+        const float red[]={1,0,0,1};
+        uint32_t *out=(uint32_t *)((uint8_t *)cmd_storage+READ_OFFSET);
+        memset(out,0x99,TEX_BYTES);
+        NVNcopyRegion whole={0,0,0,W,H,1};
+        NVNbufferAddress dst=API(nvnMemoryPoolGetBufferAddress)(&cmd_pool)+READ_OFFSET;
+        uint64_t before=nvn_be_upload_bytes();
+        if (k==3) for (unsigned j=0; j<W*H/2; j++) out[W*H+j]=0xff00ff00;
+        begin();
+        NVNtextureView view; API(nvnTextureViewSetDefaults)(&view);
+        API(nvnTextureViewSetLevels)(&view,0,1); API(nvnTextureViewSetLayers)(&view,0,1);
+        if (k==5) API(nvnTextureViewSetFormat)(&view,NVN_FORMAT_RGBA8);
+        const NVNtextureView *views[]={&view};
+        API(nvnCommandBufferSetRenderTargets)(&commands,1,colors,k>=4?views:NULL,NULL,NULL);
+        API(nvnCommandBufferSetScissor)(&commands,0,0,k==1?W/2:W,H);
+        API(nvnCommandBufferClearColor)(&commands,0,red,k==2?1:15);
+        if (k==3) {
+            NVNcopyRegion left={0,0,0,W/2,H,1};
+            API(nvnCommandBufferCopyBufferToTexture)(&commands,dst+TEX_BYTES,&t,NULL,&left,0);
+        }
+        API(nvnCommandBufferCopyTextureToBuffer)(&commands,&t,NULL,&whole,dst,0); submit();
+        int bad=0;
+        for (unsigned i=0; i<W*H; i++) {
+            uint32_t want=k==3&&i%W<W/2?0xff00ff00:k==2?(color(3)|255u):k==1&&i%W>=W/2?color(3):0xff0000ff;
+            bad+=out[i]!=want;
+        }
+        CHECK(!bad,"clear %d: wrong pixels %d, first %#x last %#x",k,bad,out[0],out[W*H-1]);
+        uint64_t bytes=nvn_be_upload_bytes()-before, want=(k==1||k==2||k==5)?TEX_BYTES:0;
+        if (k!=3) CHECK(bytes==want,"clear %d: uploaded %llu bytes, expected %llu",k,(unsigned long long)bytes,(unsigned long long)want);
+        API(nvnTextureFinalize)(&t);
+    }
+    API(nvnMemoryPoolFinalize)(&v); cases++;
+}
 extern int nvn_sparse_zero(const void *pool, uint64_t a, uint64_t n);
 extern uint64_t nvn_be_sparse_zero_uploads(void);
 static void expect_blank(NVNtexture *t) {
@@ -301,7 +347,7 @@ static void zero_upload(void) {
 }
 int main(int argc, char **argv) { @autoreleasepool {
     setvbuf(stdout,NULL,_IOLBF,0);   // 逐行出：旧实现上某例崩了，前面各例的结论仍在
-    static const struct { const char *name; void (*fn)(void); } all[]={{"zero_upload",zero_upload},{"change_log",change_log},{"two_runs",two_runs},{"negative_base",negative_base},{"remap",remap},{"buffer_before_map",buffer_before_map},{"beyond_reservation",beyond_reservation},{"many_pools",many_pools},{"no_host_va",no_host_va},{"frame_rec",frame_rec},{"zero_size",zero_size}};
+    static const struct { const char *name; void (*fn)(void); } all[]={{"first_color_clear",first_color_clear},{"zero_upload",zero_upload},{"change_log",change_log},{"two_runs",two_runs},{"negative_base",negative_base},{"remap",remap},{"buffer_before_map",buffer_before_map},{"beyond_reservation",beyond_reservation},{"many_pools",many_pools},{"no_host_va",no_host_va},{"frame_rec",frame_rec},{"zero_size",zero_size}};
     if (argc>2) { fprintf(stderr,"用法：%s [例名]\n",argv[0]); return 2; }
     setup();
     int ran=0; for (size_t i=0; i<sizeof all/sizeof *all; i++) if (argc==1 || !strcmp(argv[1],all[i].name)) { all[i].fn(); ran++; }

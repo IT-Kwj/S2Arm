@@ -5937,7 +5937,7 @@ static void gw_mark(void *u, uint64_t lo, uint64_t hi) {   // pages of storage [
 }
 // A copy or clear wrote texel rectangle (x, y, w, h) of layers [layer0, layer0 + nlayers) of level `level` (w / h 0 = the whole level): note the generation on its pages (see NvPkg pgpu)
 static void pkg_gpu_wrote(const tex_t *t, unsigned level, unsigned layer0, unsigned nlayers, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
-static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture> reuse, uint64_t **ph, uint32_t *nph, int bg_hash, const uint8_t *src_override);
+static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture> reuse, uint64_t **ph, uint32_t *nph, int bg_hash, const uint8_t *src_override, int initial_clear);
 const uint8_t *nvn_host_ptr(uint64_t a, uint64_t n);   // hle_nvn.c: the host bytes behind a buffer address (a virtual pool's: the physical memory behind it or a copy), NULL where unmapped
 int nvn_sparse_pool(const void *pool); uint64_t nvn_sparse_gen(void); uint64_t nvn_sparse_copy(const void *pool, void *dst, uint64_t a, uint64_t n);
 int nvn_sparse_zero(const void *pool, uint64_t a, uint64_t n);
@@ -5950,18 +5950,18 @@ static int sparse_zero_on(void) {
     return on;
 }
 int nvn_sparse_since(const void *pool, uint64_t a, uint64_t n, uint64_t gen, uint64_t stamp); void nvn_sparse_protect(const void *pool, uint64_t a, uint64_t n); int nvn_sparse_mapped(const void *pool, uint64_t a, uint64_t n);
-static id<MTLTexture> pkg_upload_src(const tex_t *t, uint64_t *stamp, id<MTLTexture> reuse, uint64_t **ph, uint32_t *nph, int bg_hash, const uint8_t *src_override) {
+static id<MTLTexture> pkg_upload_src(const tex_t *t, uint64_t *stamp, id<MTLTexture> reuse, uint64_t **ph, uint32_t *nph, int bg_hash, const uint8_t *src_override, int initial_clear) {
     struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
-    id<MTLTexture> r = pkg_upload_(t, stamp, reuse, ph, nph, bg_hash, src_override);
+    id<MTLTexture> r = pkg_upload_(t, stamp, reuse, ph, nph, bg_hash, src_override, initial_clear);
     clock_gettime(CLOCK_MONOTONIC, &b); uint64_t d_ = (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + b.tv_nsec - a.tv_nsec);
     atomic_fetch_add(&g_upload_ns, d_); g_up_total_ns += d_;
     return r;
 }
 static id<MTLTexture> pkg_upload(const tex_t *t, uint64_t *stamp, id<MTLTexture> reuse, uint64_t **ph, uint32_t *nph, int bg_hash) {   // reuse: a texture of the same description, idle on the GPU, to upload into instead of a new one; ph / nph: per-page hashes (NvPkg), or NULL
-    return pkg_upload_src(t, stamp, reuse, ph, nph, bg_hash, NULL);
+    return pkg_upload_src(t, stamp, reuse, ph, nph, bg_hash, NULL, 0);
 }
 static id<MTLTexture> pkg_upload_from(const tex_t *t, id<MTLTexture> reuse, const uint8_t *src_override) {
-    return pkg_upload_src(t, NULL, reuse, NULL, NULL, 0, src_override);
+    return pkg_upload_src(t, NULL, reuse, NULL, NULL, 0, src_override, 0);
 }
 uint64_t nvn_be_upload_ns_take(void) { return atomic_exchange(&g_upload_ns, 0); }
 uint64_t nvn_be_upload_gpu_ns_take(void) { return atomic_exchange(&g_upload_gpu_ns, 0); }
@@ -6143,7 +6143,18 @@ static id<MTLTexture> gstex_new(const tex_t *t) {
     }
     return nil;
 }
-static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture> reuse, uint64_t **ph, uint32_t *nph, int bg_hash, const uint8_t *src_override) {   // bg_hash: take ph on ph_queue (the first upload, see NvPkg ph)
+static id<MTLTexture> pkg_alloc_texture(const tex_t *t, MTLTextureDescriptor *d, id<MTLTexture> reuse, int initial_clear) {
+    if (reuse && reuse.pixelFormat == d.pixelFormat && reuse.width == d.width && reuse.height == d.height &&
+        reuse.mipmapLevelCount == d.mipmapLevelCount && reuse.textureType == d.textureType) return reuse;
+    // A first-use clear initializes every texel. Reuse only retired heap
+    // storage, with the same CPU visibility and device rules as other RTs.
+    if (initial_clear) {
+        id<MTLTexture> rt = rh_texture(t, d);
+        if (rt) return rt;
+    }
+    return [g_dev newTextureWithDescriptor:d];
+}
+static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture> reuse, uint64_t **ph, uint32_t *nph, int bg_hash, const uint8_t *src_override, int initial_clear) {   // bg_hash: take ph on ph_queue (the first upload, see NvPkg ph)
     uint64_t stl0 = stl_now();
     MTLTextureDescriptor *d = tex_desc(t, 1);
     if (!d) return nil;
@@ -6153,8 +6164,7 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
         id<MTLTexture> st = sp_upload(t, d);
         if (st) { stl_add(STL_CREATE, stl0); return st; }
     }
-    id<MTLTexture> mt = reuse && reuse.pixelFormat == d.pixelFormat && reuse.width == d.width && reuse.height == d.height && reuse.mipmapLevelCount == d.mipmapLevelCount && reuse.textureType == d.textureType
-                        ? reuse : [g_dev newTextureWithDescriptor:d];
+    id<MTLTexture> mt = pkg_alloc_texture(t, d, reuse, initial_clear);
     stl_add(STL_CREATE, stl0);
     if (!mt) { RED_ONCE(2, "failed to create MTLTexture ser=%llu %ux%u format %#x target %d samples %d levels %u", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, t->d.target, t->d.samples, t->d.levels); return nil; }
     if (g_allocprof > 0) { static int n; if (n++ < 30 || n % 500 == 0) MLOG("new texture (%s) #%d ser=%llu %ux%ux%u format %#x target %d levels %u storage %p", __func__, n, (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.target, t->d.levels, (void *)t->mem); }
@@ -6192,6 +6202,13 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
     unsigned layers = (t->d.target == 4 || t->d.target == 9) ? t->d.depth : t->d.target == 8 ? 6 : t->d.target == 3 ? t->d.height : 1;   // a cube array's depth counts layer-faces (tex_desc)
     uint32_t upf; int ubpp = 0, unp = fmt_unpack(t->d.format, &upf, &ubpp);   // stored in another format (fmt_unpack: BC on a GPU without BC, or expanded): deswizzle, then convert on the CPU; the staging area is sized for the converted data
+    // Only the first resolution of a virtual-pool render target with a
+    // whole-color load clear may discard its initial contents. Creation,
+    // residency and page tracking above still run. No staging or blit.
+    if (initial_clear && sparse && !unp && !reuse && !src_override && stamp &&
+        d.textureType == MTLTextureType2D && d.mipmapLevelCount == 1 && d.sampleCount == 1 &&
+        (d.usage & MTLTextureUsageRenderTarget) && !fmt_compressed(t->d.format) && !mtl_fmt_depth(d.pixelFormat))
+        return mt;
     int gdec = unp && bc_gpu_dec(t);   // no BC, BC1–7: GPU deswizzle + GPU decompression (bcd); the staging area then holds the compressed blocks (ctotal)
     size_t total = 0, ctotal = 0;
     for (unsigned l = 0; l < d.mipmapLevelCount; l++) {
@@ -6352,7 +6369,7 @@ static id<MTLBuffer> sparse_zero_buf(size_t need) {
 static id<MTLBuffer> zero_buf(size_t need) { return fill_buf(need, 0); }
 static uint64_t g_tex_zeroed;
 static void tex_fill(id<MTLTexture> mt, int poison);
-static int wd_poison(void);
+static int wd_poison(void), wd_on(void);
 static void tex_zero_fill(id<MTLTexture> mt) { tex_fill(mt, wd_poison() == 2); }   // S2A_WIDEN_POISON=2: every new texture, not only widened storages
 // S2Arm widen diagnostic S2A_WIDEN_POISON=1: a widened storage starts as bytes of 0x3c instead of 0 (f16 ≈ 1.06, RGBA8 60): in a one-frame replay, columns of the widened strip that are
 //   read but never written this frame show up, which on a device hold another frame's or another texture's content (11-02 Mario Party: coloured blocks top right on the device only)
@@ -7673,7 +7690,8 @@ static void carry_gpu(const tex_t *t, id<MTLTexture> to, id<MTLTexture> old, con
     if (k <= 4 || !(k & (k - 1))) MLOG("texture ser=%llu %ux%ux%u format %#x levels %u turned packaged after GPU writes: %llu bytes (%llu rectangles) taken from its old host texture, the rest uploaded from guest memory (%llu textures, %llu rectangles so far; %llu textures drawn back from a resized storage first)",
                                        (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.levels, (unsigned long long)bytes, (unsigned long long)c.rects, (unsigned long long)k, (unsigned long long)g_carry_rects, (unsigned long long)g_carry_scaled);
 }
-static id<MTLTexture> tex_mtl_(const tex_t *ct);
+static id<MTLTexture> tex_mtl_(const tex_t *ct, int initial_clear);
+static id<MTLTexture> tex_mtl_access(const tex_t *ct, int initial_clear);
 // NVN formats whose Metal format is the other one of an sRGB / linear pair (g_pfv_srgb) of a format's Metal format: up to 4, zero-terminated (an RGBA8 texture has RGBA8_SRGB and RGBX8_SRGB)
 //   (upstream reference implementation, MIT, 92f223a7)
 static const uint8_t *srgb_twins(uint32_t f) {
@@ -7768,7 +7786,8 @@ static void bcal_sync(const tex_t *t, id<MTLTexture> r) {
     if (n) bcal_copy(t, dst, pk, &ew, elg, todo, n, s, kept);   // 拷不成（没有来源贴图 / 暂存缓冲）也记成已看过：不在每次解析时重试
     atomic_store(&pe->s_ser, t->serial); atomic_store(&pe->s_r, (__bridge const void *)r); atomic_store(&pe->s_gen, mg);   // mg 取在拷之前：其间的新写下次再看
 }
-static id<MTLTexture> tex_mtl(const tex_t *ct) { AP_B; g_tex_mtl_n++; uint64_t stl0 = stl_now(); id<MTLTexture> r = tex_mtl_(ct); stl_add(STL_TEXMTL, stl0); if (r && ct && fmt_compressed(ct->d.format)) bcal_sync(ct, r); AP_E(4); return r; }
+static id<MTLTexture> tex_mtl(const tex_t *ct) { return tex_mtl_access(ct, 0); }
+static id<MTLTexture> tex_mtl_access(const tex_t *ct, int initial_clear) { AP_B; g_tex_mtl_n++; uint64_t stl0 = stl_now(); id<MTLTexture> r = tex_mtl_(ct, initial_clear); stl_add(STL_TEXMTL, stl0); if (r && ct && fmt_compressed(ct->d.format)) bcal_sync(ct, r); AP_E(4); return r; }
 // A sparse texture is bound from its first level whose pages, and those of every smaller level, are all mapped: a view of levels [r, n) samples as with a minimum LOD of r.
 // The translator drops TEX's LOD clamp and residency predicate, so Monster Hunter Rise's streamed textures were sampled at levels it had not mapped yet; those read 0, which ASTC
 // decodes as its error colour (magenta clothes on the title screen). Single-layer 2D textures only; the view follows each upload, as the mappings change only with one
@@ -7873,7 +7892,7 @@ static void vpsh_sweep(void) {
     free(rs); free(ks);
 }
 static uint64_t g_texinfo_ser[8]; static int g_texinfo_n;
-static id<MTLTexture> tex_mtl_(const tex_t *ct) {
+static id<MTLTexture> tex_mtl_(const tex_t *ct, int initial_clear) {
     tex_t *t = (tex_t *)ct;
     if (!t || !t->serial) return nil;
     if (on_sub_thread()) { cpu_unc_drop(); vpsh_sweep(); }
@@ -8046,7 +8065,8 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct) {
         uint64_t *gr = NULL, gb = 0; int gn = 0; id<MTLTexture> gfrom = nil;   // turning packaged from a GPU-only texture: its texels a GPU write left stale in guest memory (carry_gpu)
         if (have && !pk->sparse && [have conformsToProtocol:@protocol(MTLTexture)]) { gfrom = have; gn = gpw_stale(t->mem, t->L.size, &gr, &gb); }
         tp_first_upload(t);   // upload ahead: this frame's first-use demand
-        if (!stex_pkg_new(pk, t)) pk->tex = pkg_upload(t, &pk->stamp, nil, &pk->ph, &pk->nph, 1);   // 大稀疏贴图（Switch 2、Metal 4）：放置式块管理（nvn_stex.inc）
+        if (!stex_pkg_new(pk, t)) pk->tex = pkg_upload_src(t, &pk->stamp, nil, &pk->ph, &pk->nph, 1, NULL,
+            initial_clear && !have && vpkg && !t->has_layout && !cpuw && !g_snap_ghost_pend.n);   // 大稀疏贴图（Switch 2、Metal 4）：放置式块管理（nvn_stex.inc）
         if (!pk->tex) { free(gr); return nil; }
         pk->span = nvn_dirty_span(t->mem, t->L.size);
         pk->seen = nvn_dirty_now(); g_pkg_uploads++; if (dirtycheck() && !pk->sparse) pk->hash = full_hash(t->mem, t->L.size);
@@ -9383,7 +9403,16 @@ static id<MTL4RenderCommandEncoder> rp_begin_ex_(int clear_only) {
     //   开遍前就地升级（tex_upgrade 保留全部像素、换掉持有者的贴图）；在关掉 blit 编码器与取附件版本之前做，升级的拷贝排在这一遍之前
     for (int i = 0; i < R.rt.n && i < 8; i++) {
         const tex_t *ct = R.rt.color[i]; if (!ct || rt_dup_slot(&R.rt, i)) continue;
-        id<MTLTexture> b = tex_mtl(ct);
+        // Only this resolution is immediately followed by a full load
+        // clear. A partial mask/scissor is a draw and never sets clear_c.
+        const view_t *cv = &R.rt.cview[i];
+        int base_view = !R.rt.has_cview[i] || (!cv->set_format && !cv->set_swizzle && !cv->set_dsmode &&
+            (!cv->set_target || cv->target == ct->d.target) && (!cv->set_levels || (!cv->base_level && cv->nlevels <= 1)) &&
+            (!cv->set_layers || (!cv->min_layer && cv->nlayers <= 1)));
+        int discard = R.clear_c[i] && R.rt.n == 1 && !R.rt.depth && base_view &&
+            ct->d.target == NVN_TEXTURE_TARGET_2D && ct->d.levels == 1 && ct->d.samples <= 1 &&
+            !ct->d.flags && !g_fb_want_load && wd_on() <= 0 && !rs_on();
+        id<MTLTexture> b = tex_mtl_access(ct, discard);
         if (b && !(b.usage & MTLTextureUsageRenderTarget) && !mtl_fmt_block(b.pixelFormat) && b.sampleCount == 1) {
             id<MTLTexture> u = tex_upgrade(ct, b, MTLTextureUsageRenderTarget, b.pixelFormat);
             static uint64_t nup; if (u != b && !nup++) MLOG("render target without render-target usage (packaged storage drawn into): upgraded in place, first ser=%llu %lux%lu", (unsigned long long)ct->serial, (unsigned long)b.width, (unsigned long)b.height);
@@ -23274,6 +23303,7 @@ static int fold_copy_skip(const tex_t *t, const char *what) {
 }
 static void copy_t2b(const p_copy_b2t *c) {
     if (fold_copy_skip(c->tex, "texture→buffer copy")) return;
+    rp_flush();   // 读回前落实等待开遍的整面清除，否则会拷到清除前的内容。
     g_wr_epoch++; g_mdx_epoch++; g_binst_epoch++;
     if (c->tex) xv_check(c->tex->serial, c->has_view && c->view.set_levels ? c->view.base_level : 0, c->has_view && c->view.set_layers ? c->view.min_layer : 0, "texture-to-buffer copy");
     id<MTLTexture> t = tex_mtl(c->tex);
@@ -23455,6 +23485,7 @@ int nvn_be_tex_storage_read(const void *nvntex, uint8_t *dst, size_t row) {
 void nvn_be_rs_mark_bad(const void *nvntex) { const tex_t *t = nvntex; if (t && t->magic == MAGIC('T', 'E', 'X', 0)) rs_bad(tex_mtl(t), "测试标记"); }
 static void copy_b2t(const p_copy_b2t *c) {
     if (fold_copy_skip(c->tex, "buffer→texture copy")) return;
+    rp_flush();   // 在解出目标前落实整面清除，否则随后的局部更新会被清除盖掉。
     if (c->tex) zskip_del(c->tex->serial);
     id<MTLTexture> t = tex_mtl(c->tex);
     if (!t) { PD("C ser=%llu (no host texture)", c->tex->serial); return; }
