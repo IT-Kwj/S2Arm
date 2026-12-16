@@ -122,6 +122,57 @@ class ProjUv(unittest.TestCase):
         self.assertEqual(calls, [{"fc": 1, "tex_reg": 0, "varying_locn": 0}, {"fc": 0, "tex_reg": 1, "varying_locn": 6, "proj": 1}])
         self.assertEqual(meta["mixed_regs"], [])
 
+    @staticmethod
+    def projected_fragment():
+        src = FS.replace("[[buffer(0)]])", "[[buffer(0)]], float4 gl_FragCoord [[position]])")
+        src = src.replace("1.0 / _98;", "1.0 / (in.m_54.w * gl_FragCoord.w);")
+        src = src.replace("_104 * _159;", "(in.m_54.x * gl_FragCoord.w) * _159;")
+        src = src.replace("_159 * _108;", "_159 * (gl_FragCoord.w * _108);")
+        return src
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires the Apple Metal compiler")
+    def test_projected_fragment_compiles_with_msl31(self):
+        import subprocess
+        import tempfile
+
+        source, _ = variant(self.projected_fragment(), BINDS)
+        self.assertIsNotNone(source)
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "proj.metal"
+            f.write_text(source)
+            # MSL 3.1 rejects interpolation attributes on a standalone argument.
+            subprocess.run(["xcrun", "-sdk", "macosx", "metal", "-std=metal3.1",
+                            "-c", f, "-o", f.with_suffix(".air")], check=True)
+
+    def test_tile_reads_keep_gradients_of_other_samples(self):
+        src = self.projected_fragment()
+        source, meta = variant(src, BINDS)
+        self.assertEqual(meta.get("primitive_gradients"), 1)
+        self.assertIn("barycentric_coord, function_constant(S2A_BC_ON)", source)
+        self.assertIn("if (S2A_BC_ON)", source)
+        self.assertIn("volatile float s2a_primitive = s2a_bc.x", source)
+        self.assertIn("constant bool S2A_BC_ON = FX_0 >= 0;", source)
+        # The ordinary fragment path keeps its signature. No projected read,
+        # or a single sample replaced by a tile input, needs no extra varying.
+        plain = FS.replace("in.m_54.w;", "in.m_60.w;")
+        single = src.replace(next(l for l in src.splitlines() if "float _204 =" in l), "    float _204 = 0.0;")
+        for text in (FS, plain, single):
+            v, facts = variant(text, BINDS)
+            self.assertNotIn("barycentric_coord", v)
+            self.assertNotIn("primitive_gradients", facts)
+        for expr in ("dfdx(_104)", "dfdy(_108)", "fwidth(_104)"):
+            with self.subTest(expr=expr):
+                v, facts = variant(single.replace("float _204 = 0.0;", f"float _204 = {expr};"), BINDS)
+                self.assertTrue(facts.get("primitive_gradients"))
+        # Only the second sample has the shared position factor.
+        direct = next(l for l in src.splitlines() if "float _204 =" in l)
+        rev = src.replace(direct + "\n", "").replace("    float _203 =", direct + "\n    float _203 =")
+        v, facts = variant(rev, BINDS)
+        self.assertEqual(facts.get("primitive_gradients"), 2)
+        self.assertIn("constant bool S2A_BC_ON = FX_1 >= 0;", v)
+        duplicate = src.replace("main0(main0_in", "main0(float3 prior [[barycentric_coord]], main0_in")
+        self.assertIsNone(variant(duplicate, BINDS)[0])
+
     def test_w_from_other_varying_is_not_projective(self):
         bad = FS.replace("float _98 = in.m_54.w;", "float _98 = in.m_60.w;")
         fv, meta = variant(bad, BINDS)
@@ -157,6 +208,29 @@ class ProjUv(unittest.TestCase):
         self.assertEqual([c["tex_reg"] for c in variant(bad, BINDS)[1]["calls"]], [0])
         bad2 = inl.replace("float2(in.m_60.x, in.m_60.y)", "float2(in.m_60.x, in.m_54.y)")
         self.assertEqual([c["tex_reg"] for c in variant(bad2, BINDS)[1]["calls"]], [1])
+
+    def test_shared_fragment_reciprocal_w(self):
+        # Reciprocal clip w is a fragment input. It must be the same factor
+        # in both numerators and in the reciprocal of the same varying's w.
+        src = FS.replace("[[buffer(0)]])", "[[buffer(0)]], float4 gl_FragCoord [[position]])")
+        src = src.replace("1.0 / _98;", "1.0 / (in.m_54.w * gl_FragCoord.w);")
+        src = src.replace("_104 * _159;", "(in.m_54.x * gl_FragCoord.w) * _159;")
+        src = src.replace("_159 * _108;", "_159 * (gl_FragCoord.w * _108);")
+        code, meta = variant(src, BINDS)
+        self.assertEqual(meta["calls"][0], {"fc": 0, "tex_reg": 1, "varying_locn": 6, "proj": 1})
+        self.assertEqual(meta["mixed_regs"], [])
+        self.assertIn("gl_FragCoord.w", code)
+        for case in (
+                src.replace("gl_FragCoord.w", "gl_FragCoord.x"),
+                src.replace("gl_FragCoord.w", "in.m_60.w"),
+                src.replace("in.m_54.w *", "in.m_60.w *"),
+                src.replace("gl_FragCoord.w * _108", "gl_FragCoord.z * _108"),
+                src.replace("gl_FragCoord.w * _108", "_108"),
+                src.replace("in.m_54.x * gl_FragCoord.w", "in.m_54.x * gl_FragCoord.w * 0.5"),
+                src.replace("[[position]]", "[[user(locn7)]]"),
+                src.replace("float _201 =", "_159 = 0.0; float _201 =")):
+            with self.subTest(case=case):
+                self.assertEqual([c["tex_reg"] for c in variant(case, BINDS)[1]["calls"]], [0])
 
     def test_reassigned_coordinate_is_not_resolved(self):
         # 11-07 卡顿线：坐标分量的临时量在别处又被赋值（循环变量，旷野之息 0e0440f4f042f99d「float _80 = _46;」后循环体里「_80 = _299;」）→ 值随路径变，不能代回成插值量读，
@@ -325,6 +399,103 @@ class WideGbuffer(unittest.TestCase):
         many = FS_NDC.replace("    float4 m_10 [[color(0)]];\n", "".join(f"    float4 m_{10 + i} [[color({i})]];\n" for i in range(9)))
         fv, why = variant(many, BINDS_NDC)
         self.assertIsNone(fv); self.assertIn("more than 8", why)
+
+
+# A condition constant across an instance can cull it by returning the
+# same projected point for all vertices. Only the non-culled path projects.
+INSTANCE_VS = """struct main0_in
+{
+    float4 m_7 [[attribute(5)]];
+    float4 m_8 [[attribute(9)]];
+    float4 m_3 [[attribute(0)]];
+};
+struct main0_out
+{
+    float4 m_4 [[user(locn2)]];
+    float4 gl_Position [[position]];
+};
+vertex main0_out main0(main0_in in [[stage_in]])
+{
+    main0_out out = {};
+    out.gl_Position.x = 0.0;
+    out.gl_Position.y = 0.0;
+    out.gl_Position.w = 1.0;
+    float _1 = in.m_7.w;
+    bool _2 = true;
+    if (_1 > in.m_8.x)
+    {
+        out.gl_Position.x = 0.0;
+        out.gl_Position.y = 0.0;
+        out.gl_Position.z = 5.0;
+        _2 = false;
+    }
+    if (!_2)
+    {
+        return out;
+    }
+    float _7 = in.m_3.x;
+    float _8 = in.m_3.y;
+    float _9 = in.m_3.w;
+    out.gl_Position.x = _7;
+    out.gl_Position.y = _8;
+    out.gl_Position.z = in.m_3.z;
+    out.gl_Position.w = _9;
+    out.m_4.x = fma(_9, 0.5, fma(_7, 0.5, 0.0));
+    out.m_4.y = fma(_9, 0.5, fma(0.0, _7, _8 * (-0.5)));
+    out.m_4.w = _9 + fma(0.0, _7, 0.0);
+    return out;
+}
+"""
+
+
+class PlainColor(unittest.TestCase):
+    def test_all_fields_must_be_color_outputs(self):
+        self.assertTrue(dshfn.fn("plain_color_outputs", FS))
+        member = "float4 m_11 [[color(1)]];"
+        for other in ("float z [[depth(any)]];", "uint s [[stencil]];",
+                      "uint m [[sample_mask]];", "float strange;", "float4 v [[user(locn1)]];"):
+            with self.subTest(other=other):
+                self.assertFalse(dshfn.fn("plain_color_outputs", FS.replace(member, other)))
+        self.assertFalse(dshfn.fn("plain_color_outputs", FS.replace("fragment main0_out", "fragment float")))
+        self.assertFalse(dshfn.fn("plain_color_outputs", VS))
+
+
+class InstanceProjection(unittest.TestCase):
+    def facts(self, source):
+        return dshfn.fn("raster_facts", "vs", source)
+
+    def test_projective_tail_retains_instance_requirements(self):
+        r = self.facts(INSTANCE_VS)
+        self.assertEqual(r["scr_uv"], [])
+        self.assertEqual(r.get("scr_instance_uv"), [2])
+        self.assertEqual(r.get("scr_instance_attrs"), [5, 9])
+
+    def test_only_uniform_degenerate_exits(self):
+        for fr, to in (
+                ("in.m_7.w", "float(gl_VertexIndex)"),
+                ("in.m_7.w", "f(in.m_7.w)"),
+                ("in.m_7.w", "in.m_99.w"),
+                ("in.m_7.w", "tex.read(0).w"),
+                ("out.gl_Position.x = 0.0;", "out.gl_Position.x = in.m_7.y;"),
+                ("out.gl_Position.w = 1.0;", "out.gl_Position.w = 2.0;"),
+                ("_8 * (-0.5)", "_8 * 0.5"),
+                ("fma(_7, 0.5, 0.0)", "fma(_7, 0.5, 0.01)"),
+                ("_9 + fma", "_8 + fma"),
+                ("return out;", "return another;"),
+                ("_2 = false;", "out.gl_Position.xy = float2(1.0); _2 = false;"),
+                ("attribute(9)", "attribute(32)")):
+            src = INSTANCE_VS.replace(fr, to)
+            self.assertNotEqual(src, INSTANCE_VS)
+            with self.subTest(change=to):
+                r = self.facts(src)
+                self.assertFalse(r.get("scr_instance_uv"))
+                self.assertFalse(r.get("scr_instance_attrs"))
+
+    def test_depth_variant_must_agree(self):
+        other = INSTANCE_VS[INSTANCE_VS.index("vertex main0_out"):].replace("main0(", "main0_z(")
+        self.assertEqual(self.facts(INSTANCE_VS+other).get("scr_instance_uv"), [2])
+        bad = other.replace("_8 * (-0.5)", "_8 * 0.5")
+        self.assertFalse(self.facts(INSTANCE_VS+bad).get("scr_instance_uv"))
 
 
 class ScrPos(unittest.TestCase):

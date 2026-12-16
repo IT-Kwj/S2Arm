@@ -223,6 +223,49 @@ static void storage_alias_cases(prog_t *p, tex_t *a, tex_t *b, tex_t *out,
 // #387: a draw that samples its own pass's depth attachment (NVN: legal, reads memory; Metal: undefined in the same pass). Expected by the rule, not by
 // running the implementation: the argument the production encode_args writes for that slot is a different resource from the attached depth texture,
 // one more copy is made, and the submission completes without a Metal error. Against the source before the fix the argument is the attachment itself.
+// A depth texture bound for sampling, with a disabled attachment. Check
+// guest command ordering and the actual fragment output, not just PSO keys.
+static void unused_depth_case(NvProg *reader, prog_t *reader_p, tex_t *depth, tex_t *b, tex_t *out, const p_draw *triangle) {
+    struct { op_hdr h; p_draw d; op_hdr end; } cmd={
+        {OP_DRAW,sizeof(op_hdr)+sizeof(p_draw)}, *triangle, {OP_END,sizeof(op_hdr)}
+    };
+    tex_t neighbor = *depth;
+    neighbor.off += (int64_t)depth->L.size - 1;
+    CHECK(!depth_storage_disjoint(depth,&neighbor) && !depth_storage_disjoint(&neighbor,depth),
+          "partially overlapping color and depth cannot use direct sampling");
+    neighbor.off++;
+    CHECK(depth_storage_disjoint(depth,&neighbor), "adjacent layer spans do not overlap");
+    view_t changed = {.set_format=1};
+    CHECK(!depth_read_base(depth,1,&changed), "changed view format needs the snapshot path");
+    int known=reader->sh[1]->rf.color_known;
+    for (int k=0; k<8; k++) {
+        nvn_be_sub_begin(); state_reset();
+        clear(b,160,192,224); clear(out,0,0,0);
+        targets(NULL,NULL,out); R.rt.depth=depth;
+        R.clear_d=1; R.cd=0.75; rp_flush();
+        dsnap_stale();
+        S.prog=bind_stages(reader_p,0x1f); S.tex[1][0]=4; S.tex[1][1]=2;
+        S.ds.dt=k==1; S.ds.df=NVN_DEPTH_FUNC_ALWAYS; S.ds.dw=k==2;
+        S.ds.st=k==5; g_pso_dirty=g_dss_dirty=1;
+        reader->sh[1]->color_outputs_only=k!=3;
+        reader->sh[1]->rf.color_known=k==7?0:known;
+        if (k==4) { R.clear_d=1; R.cd=0.25; }
+        uint64_t old=g_fb_depth;
+        if (k==6) {
+            struct { op_hdr h0; p_draw d0; op_hdr h1; p_draw d1; op_hdr end; } more={
+                cmd.h,cmd.d,cmd.h,cmd.d,cmd.end
+            };
+            nvn_be_exec((const uint8_t *)&more);
+        } else nvn_be_exec((const uint8_t *)&cmd);
+        rp_flush(); finish();
+        CHECK(g_fb_depth-old==(uint64_t)(k!=0), "depth sample %d: copies %llu (expected %d)",k,
+              (unsigned long long)(g_fb_depth-old),k!=0);
+        pixels("color read from depth",out,k==4?64:191,160,k==4?64:191);
+    }
+    reader->sh[1]->rf.color_known=known;
+    reader->sh[1]->color_outputs_only=0;
+}
+
 static void depth_case(NvProg *reader, prog_t *reader_p, tex_t *depth, tex_t *b, tex_t *out, const p_draw *triangle) {
     nvn_be_sub_begin(); state_reset(); S.prog=reader_p; S.tex[1][0]=4; S.tex[1][1]=2;
     clear(b,160,192,224); clear(out,0,0,0);
@@ -539,6 +582,7 @@ int main(int argc, char **argv) {
             REQUIRE(tex_mtl(&depth) && tex_mtl(&depth).pixelFormat==MTLPixelFormatDepth32Float_Stencil8);
             nvn_be_reg_tex(4,&depth,NULL);
             depth_case(program,&p,&depth,&b,&first,&triangle);
+            unused_depth_case(program,&p,&depth,&b,&first,&triangle);
         } else {
         nvn_be_sub_begin(); state_reset(); S.prog=&p; S.tex[1][0]=1; S.tex[1][1]=2;
         clear(&a,32,64,96); clear(&b,160,192,224); clear(&first,0,0,0); clear(&second,0,0,0);

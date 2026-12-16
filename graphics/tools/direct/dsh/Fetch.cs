@@ -73,7 +73,7 @@ namespace S2A.Dsh
         // 分量 u 是不是插值量的 c 分量 → (插值量成员名, 投影?) 或 null
         static readonly Regex NdcFma = R(@"fma\((.+), (-?)0\.5, 0\.5\)");
         // #1152：片元自己把裁剪坐标插值量换成 uv（.x = fma(x / w, 0.5, 0.5)、.y = fma(y / w, -0.5, 0.5)），Ndc = true；同像素证明在宿主按顶点反射 scr_pos（插值量 = gl_Position）
-        static (string Mem, bool Proj, bool Ndc)? CompOf(string u, char c, Dictionary<(string, string), List<string>> d)
+        static (string Mem, bool Proj, bool Ndc, bool SharedW)? CompOf(string u, char c, Dictionary<(string, string), List<string>> d, bool fragW)
         {
             {   // 临时量先代回（只代顶层单次定义的，同 Factors）再认 fma
                 string e = u.Trim(); int guard = 0;
@@ -81,18 +81,27 @@ namespace S2A.Dsh
                 var fm = FullAt(NdcFma, e);
                 if (fm != null && (c == 'x' ? fm.Groups[2].Value == "" : c == 'y' && fm.Groups[2].Value == "-"))
                 {
-                    var p = CompOf(fm.Groups[1].Value, c, d);
-                    if (p != null && p.Value.Proj && !p.Value.Ndc) return (p.Value.Mem, true, true);
+                    var p = CompOf(fm.Groups[1].Value, c, d, fragW);
+                    if (p != null && p.Value.Proj && !p.Value.Ndc) return (p.Value.Mem, true, true, p.Value.SharedW);
                     return null;
                 }
             }
             var f = Factors(u, d);
-            if (f.Count == 1) { var m = FullAt(Comp1, f[0]); if (m != null && m.Groups[2].Value[0] == c) return (m.Groups[1].Value, false, false); }
+            if (f.Count == 1) { var m = FullAt(Comp1, f[0]); if (m != null && m.Groups[2].Value[0] == c) return (m.Groups[1].Value, false, false, false); }
+            // 屏幕投影有时先给 x、y 和 w 都乘同一个片元位置的逆 w。
+            // 只认这一组完整因子，不对任意表达式约分。原 sample 保留在
+            // 函数常量的默认分支，是否能用本像素仍由宿主核对顶点和视口。
+            if (fragW && f.Count == 3 && f[0] == "gl_FragCoord.w")
+            {
+                var m = FullAt(Comp1, f[1]);
+                if (m != null && m.Groups[2].Value[0] == c &&
+                    f[2] == $"inv(gl_FragCoord.w*in.{m.Groups[1].Value}.w)") return (m.Groups[1].Value, true, false, true);
+            }
             if (f.Count == 2)
             {
                 string a = f.FirstOrDefault(x => !x.StartsWith("inv(", System.StringComparison.Ordinal)), w = f.FirstOrDefault(x => x.StartsWith("inv(", System.StringComparison.Ordinal));
                 var ma = a == null ? null : FullAt(Comp1, a); var mw = w == null ? null : FullAt(Comp1, w[4..^1]);
-                if (ma != null && mw != null && ma.Groups[2].Value[0] == c && mw.Groups[2].Value == "w" && ma.Groups[1].Value == mw.Groups[1].Value) return (ma.Groups[1].Value, true, false);
+                if (ma != null && mw != null && ma.Groups[2].Value[0] == c && mw.Groups[2].Value == "w" && ma.Groups[1].Value == mw.Groups[1].Value) return (ma.Groups[1].Value, true, false, false);
             }
             return null;
         }
@@ -112,6 +121,9 @@ namespace S2A.Dsh
             foreach (var b in bindings)
                 if (b is JsonObject o && o["kind"] is JsonNode k && (string)k == "tex" && o["msl_name"] is JsonNode n && !string.IsNullOrEmpty((string)n) && o["reg"] is JsonNode r)
                     reg[(string)n] = (long)r;
+            bool fragW = msl.Contains("float4 gl_FragCoord [[position]]", System.StringComparison.Ordinal) &&
+                !Regex.IsMatch(msl, @"\bgl_FragCoord(?:\.[xyzw]+)?\s*[-+*/]?=(?!=)");
+            uint projectedW = 0;
             var calls = new List<PyDict>(); var parts = new StringBuilder(); int pos = 0;
             Match DefFull(string kind, string v, Regex rx) { if (!dd.TryGetValue((kind, v), out var l)) return null; foreach (var rhs in l) { var m = FullAt(rx, rhs); if (m != null) return m; } return null; }
             foreach (Match m in Pat.Matches(msl))
@@ -120,11 +132,13 @@ namespace S2A.Dsh
                 if (!tex.Contains(member) || member != m.Groups[2].Value || !reg.ContainsKey(member)) continue;
                 dd ??= Defs(msl);
                 var d = DefFull("2", v, F2);
-                var cx = d == null ? null : CompOf(d.Groups[1].Value, 'x', dd); var cy = d == null ? null : CompOf(d.Groups[2].Value, 'y', dd);
+                var cx = d == null ? null : CompOf(d.Groups[1].Value, 'x', dd, fragW); var cy = d == null ? null : CompOf(d.Groups[2].Value, 'y', dd, fragW);
                 if (cx == null || cy == null || cx.Value.Mem != cy.Value.Mem || cx.Value.Proj != cy.Value.Proj || cx.Value.Ndc != cy.Value.Ndc || !locn.ContainsKey(cx.Value.Mem)) continue;
                 int proj = cx.Value.Proj ? 1 : 0; string vmem = cx.Value.Mem;
                 int i = calls.Count;
                 if (i >= 32) break;
+                if (cx.Value.SharedW != cy.Value.SharedW) continue;
+                if (cx.Value.SharedW) projectedW |= 1u << i;
                 var sel = string.Concat(Enumerable.Range(0, NFB).Select(kk => $"FX_{i} == {kk} ? fb{kk} : "));
                 parts.Append(msl, pos, m.Index - pos); parts.Append('(').Append(sel).Append(m.Value).Append(')'); pos = m.Index + m.Length;
                 var c = new PyDict { ["fc"] = (long)i, ["tex_reg"] = reg[member], ["varying_locn"] = (long)locn[vmem] };
@@ -148,14 +162,35 @@ namespace S2A.Dsh
             if (smask) members.Append("    " + SMASK + "\n");
             for (int j = 0; j < outs.Count; j++) for (int k = 0; k < NFB; k++) members.Append($"    {outs[j].t} {outs[j].n}_at{k} [[color({k}), function_constant(OM_{j}_{k})]];\n");
             body = body[..om.Groups[1].Index] + "\n" + members + body[(om.Groups[1].Index + om.Groups[1].Length)..];
+            // 按附件读本像素时，别的采样还需要本图元的邻点算梯度。跨三角形
+            // 拼出的 2×2 像素组，插值中心可以一致，但隐式 LOD 可能不同。
+            // 只有按片元逆 w 折算的采样实际读取瓦片时才请求重心坐标。
+            // 不能凭其它颜色输入也打开它，会改变原来那些采样在图元边界的插值。
+            bool primitive = projectedW != 0 &&
+                (Count(msl, ".sample(") > 1 || Regex.IsMatch(msl, @"\b(?:dfdx|dfdy|fwidth|sample_compare|gather|gather_compare|calculate_(?:un)?clamped_lod)\s*\("));
+            if (primitive && (msl.Contains("barycentric_coord", System.StringComparison.Ordinal) ||
+                              msl.Contains("s2a_bc", System.StringComparison.Ordinal) ||
+                              msl.Contains("S2A_BC_ON", System.StringComparison.Ordinal)))
+                return (null, "fragment already declares barycentric coordinates");
             var consts = new StringBuilder();
             foreach (var c in calls) consts.Append($"constant int FX_{c["fc"]} [[function_constant({c["fc"]})]];\n");
             for (int k = 0; k < NFB; k++) consts.Append($"constant bool FB_{k} [[function_constant({32 + k})]];\n");
             for (int j = 0; j < outs.Count; j++) for (int k = 0; k < NFB; k++) consts.Append($"constant bool OM_{j}_{k} [[function_constant({OmIndex(j, k)})]];\n");
+            if (primitive) consts.Append("constant bool S2A_BC_ON = " +
+                string.Join(" || ", Enumerable.Range(0, calls.Count).Where(i => (projectedW & (1u << i)) != 0).Select(i => $"FX_{i} >= 0")) + ";\n");
             body = ReplaceOnce(body, "using namespace metal;\n", "using namespace metal;\n\n" + consts);
             int i0 = body.IndexOf("fragment main0_out main0(", System.StringComparison.Ordinal);
             int i1 = i0 >= 0 ? body.IndexOf(")\n{", i0, System.StringComparison.Ordinal) : -1;
             if (i0 < 0 || i1 < 0) return (null, "main function signature not recognized");
+            if (primitive)
+            {
+                // 只声明参数会被删掉。保留一次线程私有的读，不改 UV、颜色或丢弃条件。
+                // 没有活动颜色输入时，函数常量同时消掉参数和读取。
+                // 这里只需要图元归属，不使用坐标值。MSL 3.1 不接受独立形参上的插值修饰。
+                const string arg = ", float3 s2a_bc [[barycentric_coord, function_constant(S2A_BC_ON)]]";
+                const string keep = "\n    if (S2A_BC_ON) { thread volatile float s2a_primitive = s2a_bc.x; (void)s2a_primitive; }";
+                body = body.Insert(i1 + 3, keep).Insert(i1, arg);
+            }
             body = body[..i1] + string.Concat(Enumerable.Range(0, NFB).Select(k => $", float4 fb{k} [[color({k}), function_constant(FB_{k})]]")) + body[i1..];
             body = ReplaceOnce(body, "    main0_out out = {};\n", "    main0_out out = {};\n" + string.Concat(outs.Select(o => $"    {o.t} spv_o_{o.n} = {o.t}(0);\n")));
             foreach (var o in outs) body = body.Replace($"out.{o.n}", $"spv_o_{o.n}");
@@ -171,6 +206,7 @@ namespace S2A.Dsh
             body = inline.Replace(body, m => putInline + " " + m.Value);
             var meta = new PyDict { ["calls"] = calls.Cast<object>().ToList(), ["mixed_regs"] = mixed,
                                     ["outputs"] = outs.Select(o => (object)new PyDict { ["color"] = (long)o.c, ["type"] = o.t }).ToList() };
+            if (primitive) meta["primitive_gradients"] = (long)projectedW;
             return (body, meta);
         }
         // 输出搬位置常量 OM_j_k 的编号：前 4 个输出 64 + 8 j + k（64–95，同原先），第 5–8 个 128 + 8 (j − 4) + k（128–159）——96–127 里有 S2A_AT（100）/ S2A_MSOFF（101），
