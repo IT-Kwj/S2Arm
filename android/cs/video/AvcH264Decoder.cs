@@ -4,6 +4,7 @@ using Ryujinx.Common.Memory;
 using Ryujinx.Graphics.Nvdec.FFmpeg.H264;
 using Ryujinx.Graphics.Video;
 using System;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 namespace Ryujinx.Graphics.Nvdec.Android
@@ -157,7 +158,40 @@ namespace Ryujinx.Graphics.Nvdec.Android
             if (n == 0) Logger.Error?.Print(LogClass.Nvdec, $"Nvdec H264 没找到起始码：头={Hex(bs[..Math.Min(32, bs.Length)])}");
         }
 
+        // 解码结局统计（同 VP9 的 mc-vp9 outcome）：每 300 帧一行，帧数 / 失败数 / 尺寸 / 每帧解码耗时（均值、最大、超 33 ms 的帧数）。
+        //   软解成功时不打任何行，诊断里看不出视频卡顿是不是解码跟不上（#3261）；这一行给出判据
+        private const int ReportEvery = 300;
+        private long _winTicks, _winMaxTicks;
+        private int _winFrames, _winFailed, _winSlow, _winWidth, _winHeight;
+        private ulong _totalFrames;
+
         public bool Decode(ref H264PictureInfo info, ISurface output, ReadOnlySpan<byte> bitstream)
+        {
+            long t0 = Stopwatch.GetTimestamp();
+            bool ok = DecodeCore(ref info, output, bitstream);
+            long dt = Stopwatch.GetTimestamp() - t0;
+            _winFrames++; _totalFrames++;
+            if (!ok) _winFailed++;
+            _winTicks += dt;
+            if (dt > _winMaxTicks) _winMaxTicks = dt;
+            if (dt * 1000 > 33L * Stopwatch.Frequency) _winSlow++;
+            _winWidth = ((int)info.PicWidthInMbsMinus1 + 1) * 16;
+            _winHeight = ((int)info.PicHeightInMapUnitsMinus1 + 1) * 16;
+            if (_winFrames >= ReportEvery) ReportOutcome();
+            return ok;
+        }
+
+        private void ReportOutcome()
+        {
+            double ms = 1000.0 / Stopwatch.Frequency;
+            Logger.Info?.Print(LogClass.Nvdec,
+                $"avc-h264 outcome: frames={_totalFrames} window={_winFrames} failed={_winFailed} size={_winWidth}x{_winHeight} " +
+                $"decode_ms avg={_winTicks * ms / _winFrames:F1} max={_winMaxTicks * ms:F1} over33ms={_winSlow}");
+            _winTicks = _winMaxTicks = 0;
+            _winFrames = _winFailed = _winSlow = 0;
+        }
+
+        private bool DecodeCore(ref H264PictureInfo info, ISurface output, ReadOnlySpan<byte> bitstream)
         {
             _bound?.Detach();
             _bound = null;
