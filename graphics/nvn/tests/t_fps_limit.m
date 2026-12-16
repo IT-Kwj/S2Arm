@@ -215,6 +215,13 @@ static void nvn_frames(void) {
         //   前 10 帧每帧多 200 ms 时一定先于失焦凑满（12-14 门禁机满载下焦点格时红时绿的那种先后），判据按事件先后照样要绿
         { static int preslow = -1; if (preslow < 0) { const char *e = getenv("FPS_TEST_PRESLOW_MS"); preslow = e ? atoi(e) : 0; }
           if (focus_probe && preslow > 0 && frame < 10) { struct timespec s_ = {0, (long)preslow * 1000000L}; nanosleep(&s_, NULL); } }
+        // FPS_TEST_FOCUS_SYSTEM_RESIGN=1：模拟恢复后第 70 帧（约 0.75 秒）来一条「系统真实」失活通知（不经模拟器投递）——12-15 门禁机桌面有人切 App
+        //   时的确定性替身。生产失活处理按焦点读数判（模拟下读到 1）、本格照绿；生产无条件发布「没焦点」时恢复后那批凑不满，本格判红
+        if (focus_probe && frame == 70 && getenv("FPS_TEST_FOCUS_SYSTEM_RESIGN") && !strcmp(getenv("FPS_TEST_FOCUS_SYSTEM_RESIGN"), "1"))
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                printf("外来系统失活通知（模拟桌面有人切 App）\n"); fflush(stdout);
+                [NSNotificationCenter.defaultCenter postNotificationName:NSApplicationDidResignActiveNotification object:NSApp];
+            });
         if (focus_probe && (frame == 10 || frame == 55)) {
             dispatch_sync(dispatch_get_main_queue(), ^{
                 NSWindow *window = nil;

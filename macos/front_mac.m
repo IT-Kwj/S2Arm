@@ -2497,7 +2497,9 @@ static void snap_mac_restart(int result, const char *detail, void *ctx) {
 - (void)windowDidBecomeKey:(NSNotification *)note { (void)note; display_focus_publish(game_window_focused(self.window)); if (mouse_release_pending) set_mouse_capture(NO); focused = YES; input_mute_refresh(); s2a_pad_set_active(1); reset_input(); }
 // 失去 key：本机键鼠照旧停喂、复位；报给游戏的焦点看 key window 落到哪（AppKit 发这条通知时 NSApp.keyWindow 已是新窗口，sheet 也一样）
 - (void)windowDidResignKey:(NSNotification *)note { (void)note; display_focus_publish(game_window_focused(self.window)); set_mouse_capture(NO); focused = NO; input_mute_refresh(); s2a_pad_set_active(pads_live()); reset_input(); }
-- (void)applicationDidResignActive:(NSNotification *)note { (void)note; display_focus_publish(NO); set_mouse_capture(NO); focused = NO; input_mute_refresh(); s2a_pad_set_active(pads_live()); reset_input(); }
+// 失活：报给游戏的焦点同另外三处按 game_window_focused 判（AppKit 发这条通知时 NSApp.isActive 已是 NO，结果仍是「没焦点」）；原先无条件发布 NO，
+//   上屏类测试的焦点模拟（读数换成模拟值）挡不住系统真实失活——门禁机桌面有人切 App 时模拟恢复后焦点被打回 0（12-15 present_residency 先红后绿）
+- (void)applicationDidResignActive:(NSNotification *)note { (void)note; display_focus_publish(game_window_focused(self.window)); set_mouse_capture(NO); focused = NO; input_mute_refresh(); s2a_pad_set_active(pads_live()); reset_input(); }
 - (void)applicationDidBecomeActive:(NSNotification *)note { (void)note; display_focus_publish(game_window_focused(self.window)); focused = self.window.isKeyWindow; input_mute_refresh(); s2a_pad_set_active(pads_live()); }
 @end
 
