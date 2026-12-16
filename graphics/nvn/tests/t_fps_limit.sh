@@ -232,6 +232,10 @@ elif [[ "$high" == 0 ]]; then
     for backend in mtl4 mtl3; do
         for api in nvn gl vk; do run_case "$backend" 1 "$api" 30 1 60 16.666667 1 1; done
     done
+    # 慢机替身（12-16）：动态回 1 格（真实显示链接、上限 30、间隔 2→3→1→2↔3），计时窗口每帧游戏多花 70 ms（门禁机负载下这一格阶段 0
+    #   墙钟均值 44.444 ms = 1.33 倍判红、复跑绿）。节拍器计数 / 周期判据照样绿、墙钟与真实显示间隔只判下沿；
+    #   注入量独立保证旧上沿必红：帧长至少是注入量，70 ms > 各阶段旧上沿中最大的阶段 1（50 ms × 1.3 = 65 ms）
+    FPS_TEST_SLOW_MS=70 run_case mtl3 1 nvn 30 2 60 33.333333 1 0 1 0 1
     fi
     # interval3原生20fps不被自动30Hz取整为两拍(66.7ms)，30上限也不能改变50ms。
     for backend in mtl4 mtl3; do
@@ -244,7 +248,7 @@ elif [[ "$high" == 0 ]]; then
         # 金刚形态：间隔 3 为主、每 30 帧一帧 2；不得 60↔20 Hz 来回换档，也不得留在 30 Hz 把 50 ms 取整成 67 ms
         run_case "$backend" 1 nvn 0 3 60 50 1 0 0 0 0 0 0 0 1
     done
-    expected_cases=62; [[ ${FPS_INTERVAL3_ONLY:-0} != 1 ]] || expected_cases=18   # 57：11-02 加分线程取图一例（牧场物语形态）；62：12-16 加 NVN 原生节拍慢机替身一例
+    expected_cases=63; [[ ${FPS_INTERVAL3_ONLY:-0} != 1 ]] || expected_cases=18   # 57：11-02 加分线程取图一例（牧场物语形态）；62：12-16 加 NVN 原生节拍慢机替身一例；63：12-16 加动态回 1 慢机替身一例
     [[ "$cases" == "$expected_cases" ]] || { echo "核心场景数量错误：${cases}（应${expected_cases}）" >&2; exit 1; }
     printf 'fps limit core matrix: %d/%d passed (logs: %s)\n' "$((cases - bad))" "$expected_cases" "$out"
     echo '120 Hz专项未执行：有真实120Hz屏幕时另设 FPS_HIGH_REFRESH=1（仅运行26项）。'
