@@ -203,12 +203,15 @@ done
 echo '【绿】Canon 驱动缓存续签：两档 DCC 的 Warm2/Warm3 都命中回执，五种无效缓存都重跑，VVL + SyncVal 0 错 0 告警'
 if [ "${S2A_TEST_DRIVER_MARKERS_ONLY:-}" = 1 ]; then exit 0; fi
 echo '【绿】LibPack 存储缓冲窗口：VS、FS、GS、CS 各 12 档，逐字节读回与手算一致，GS 覆盖点、线、三角，CS 覆盖原子加及旧值，旧库只支持对齐绑定，VVL + SyncVal 0 错 0 告警'
-echo '【负对照开始】'
-for mutant in mask-double mask-half window cs-gate canon-generation canon-digest canon-epoch canon-clip canon-remap canon-nan canon-source canon-recipe-failed canon-drop marker-renew marker-continuity; do
-    if ! bash "$0" "--negative-$mutant"; then
-        echo '【负对照结束】'
-        echo "【红】LibPack 存储缓冲窗口负对照失败：$mutant" >&2
-        exit 1
-    fi
-done
-echo '【负对照结束】'
+if [ -z "${S2A_SIM_TIER:-}" ]; then   # 负对照只在基线跑，模拟档不重跑（理由见 sim_tiers.sh「负对照只在基线跑」）
+    echo '【负对照开始】'
+    for mutant in mask-double mask-half window cs-gate canon-generation canon-digest canon-epoch canon-clip canon-remap canon-nan canon-source canon-recipe-failed canon-drop marker-renew marker-continuity; do
+        if ! bash "$0" "--negative-$mutant"; then
+            echo '【负对照结束】'
+            echo "【红】LibPack 存储缓冲窗口负对照失败：$mutant" >&2
+            exit 1
+        fi
+    done
+    echo '【负对照结束】'
+else echo "负对照：模拟档 ${S2A_SIM_TIER} 不重跑（基线已跑）"
+fi

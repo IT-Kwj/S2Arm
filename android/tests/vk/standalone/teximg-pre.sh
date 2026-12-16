@@ -71,6 +71,7 @@ if [ "$failed" -ne 0 ]; then
     exit 1
 fi
 
+if [ -z "${S2A_SIM_TIER:-}" ]; then   # 负对照只在基线跑，模拟档不重跑（理由见 sim_tiers.sh「负对照只在基线跑」）
 echo "【负对照开始】teximg-pre：短路 tip_claim()（预期 dq1 拦截，不回流主输出）"
 mut="$out/mut"
 mkdir -p "$mut"
@@ -209,4 +210,6 @@ if [ "$mut5_rc" -ne 1 ] || ! grep -Fq 'FAIL s11 ROI priority must prebuild compa
     exit 1
 fi
 echo "【负对照结束】teximg-pre 回退旧优先级被 s11 精确拦截"
+else echo "负对照：模拟档 ${S2A_SIM_TIER} 不重跑（基线已跑）"
+fi   # 负对照段（段内有 here-doc，不缩进）
 echo "【绿】teximg-pre：两遍预建、滚动预算续建、单位显存 ROI、建图耗时上限、精确键与预算诊断、MemAvailable 守卫、OOM 回退与回收、双 DQ VVL/SyncVal 0 错、五个负对照"
