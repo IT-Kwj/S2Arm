@@ -591,6 +591,17 @@ public final class S2ArmShellHostModel {
         play(id)
     }
 
+    /// 测试开关 S2A_LIBRARY_AUTOPLAY（ios/app.m）替玩家点开始：走玩家同一道门（这款判成 playable 才 requestPlay），但不弹「需要游戏数据」说明。
+    ///   12-15 测试链首次部署的款：原先库挂上 2 秒就直接起局，程序包清单还没导完、库里这款还不可玩，起局被拒「不在本包游戏清单」，重跑才过。
+    ///   这款还不在列表 → 先重读一次清单（新导入的款）；放行返回 nil，没放行返回这款此刻的状态（调用方记日志、过一会儿再问）
+    public func autoPlay(_ id: String) -> String? {
+        if allGames.contains(where: { $0.id == id }) { refreshGameData() } else { reloadListing() }
+        guard let g = allGames.first(where: { $0.id == id }) else { return "not in library" }   // host log only (ios/app.m), not shown to players
+        guard g.game.state == .playable else { return String(describing: g.game.state) }
+        requestPlay(id)
+        return nil
+    }
+
     /// 存档在这款数据根下的 S2A/（Ryujinx 数据根 <文档根>/S2A/ryujinx，存档 bis/user/save，同 pack/jobs/install.py SAVE_REL）
     static let saveRoot = "S2A"
     /// 这台设备的游戏账本（游戏程序双端常驻方案 11-16）：App 容器 Documents/.s2a-games.json（点开头，「文件」App 里不显示），
