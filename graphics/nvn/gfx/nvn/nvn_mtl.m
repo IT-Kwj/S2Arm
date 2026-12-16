@@ -6445,13 +6445,13 @@ static pthread_mutex_t g_gpw_mu = PTHREAD_MUTEX_INITIALIZER; static uint64_t g_g
 //   11-13 0400486024DEC000 Mac 读档进场景：新建的渲染目标存储游戏没写过，标记时逐 GOB 读一遍：一帧 553 次标记读 154 MB、在提交线程上 52 ms，
 //   另一帧 63 次标记读 320 MB；两帧的页 9,602 / 9,997 和 20,478 / 20,482 没碰过，每页缺页一次，读过的零页还都计进进程实占。
 //   mincore 按段查（gob_win 缓存一段的结果，GOB 顺着走），查不了的页照读；客体内存文件后备时一律照读（写回文件后丢掉的页两位也是 0，内容在文件里）
-typedef struct { uint64_t a, n; int off; unsigned char v[256]; } gob_win;   // 宿主页 [a, a + n 页) 的 mincore 结果；off = 不查、一律照读
+typedef struct { uint64_t a, n, pg; int off; unsigned char v[256]; } gob_win;   // 宿主页 [a, a + n 页) 的 mincore 结果；off = 不查、一律照读
 static uint64_t g_gob_untouched, g_gob_untouched_n;   // 没读的未触碰 GOB 数、有这种 GOB 的记账次数（under g_gpw_mu；诊断行，首 4 次后按 2 的幂）
 static uint64_t gob_zero_hash(void) { static uint64_t h; static dispatch_once_t o; dispatch_once(&o, ^{ static const uint8_t z[512]; h = span_hash(z, sizeof z); }); return h; }
-static gob_win gob_win_new(void) { return (gob_win){.off = s2a_guest_fd() >= 0}; }
+static gob_win gob_win_new(void) { return (gob_win){.pg = (uint64_t)getpagesize(), .off = s2a_guest_fd() >= 0}; }
 static uint64_t gob_hash_w(gob_win *w, uint64_t g, uint64_t ge) {   // = gob_hash(g)；ge：调用方这一趟走到哪个 GOB 为止（决定往前查多少页）
     const uint8_t *h = host_rd((const uint8_t *)(uintptr_t)(g << 9));
-    uint64_t pg = (uint64_t)getpagesize(), p = (uint64_t)(uintptr_t)h & ~(pg - 1);
+    uint64_t pg = w->pg, p = (uint64_t)(uintptr_t)h & ~(pg - 1);
     if (p < w->a || p >= w->a + w->n * pg) {
         uint64_t n = MIN(((ge - g) * 512 + pg - 1) / pg + 1, (uint64_t)sizeof w->v);
         if (w->off) memset(w->v, MINCORE_INCORE, (size_t)n);   // 文件后备：不按驻留判（文件页总算碰过），只按下面的可读判
@@ -6464,28 +6464,50 @@ static uint64_t gob_hash_w(gob_win *w, uint64_t g, uint64_t ge) {   // = gob_has
 }
 static void gpw_add(void *u, uint64_t lo, uint64_t hi) {   // under g_gpw_mu; u = the texture's storage base: [lo, hi) are offsets from it
     uint64_t base = (uint64_t)(uintptr_t)u, u0 = g_gob_untouched; gob_win w = gob_win_new();
-    for (uint64_t g = (base + lo) >> 9, ge = (base + hi + 511) >> 9; g < ge; g++) {
-        uint64_t k = g >> 9; gpw_blk *b = nvn_hm_get(&g_gpw, &k);
+    // Under g_gpw_mu the 512 entries of a block share one map lookup.
+    // Their hashes and page access checks remain independent.
+    for (uint64_t g = (base + lo) >> 9, ge = (base + hi + 511) >> 9; g < ge;) {
+        uint64_t k = g >> 9, stop = MIN(ge, (k + 1) << 9);
+        gpw_blk *b = nvn_hm_get(&g_gpw, &k);
         if (!b) { if (!(b = calloc(1, sizeof *b))) MDIE("stale-byte table allocation failed"); nvn_hm_put(&g_gpw, &k, b); atomic_fetch_add(&g_gpw_nblk, 1); }
-        unsigned i = (unsigned)(g & 511); b->bits[i >> 6] |= 1ull << (i & 63); b->h[i] = gob_hash_w(&w, g, ge);
+        for (; g < stop; g++) {
+            unsigned i = (unsigned)(g & 511);
+            b->bits[i >> 6] |= 1ull << (i & 63);
+            b->h[i] = gob_hash_w(&w, g, ge);
+        }
     }
     if (g_gob_untouched != u0) { uint64_t k = ++g_gob_untouched_n;
         if (k <= 4 || !(k & (k - 1))) MLOG("stale-byte ledger: GPU write over %p+%#llx, %llu KB of it never touched by the game and not read (%llu marks, %llu MB so far)", (void *)u, (unsigned long long)lo,
                                          (unsigned long long)((g_gob_untouched - u0) >> 1), (unsigned long long)k, (unsigned long long)(g_gob_untouched >> 11)); }
 }
-static void gpw_unmark(uint64_t g) {   // under g_gpw_mu: GOB g is current again
-    uint64_t k = g >> 9; gpw_blk *b = nvn_hm_get(&g_gpw, &k); unsigned i = (unsigned)(g & 511);
-    if (!b || !(b->bits[i >> 6] >> (i & 63) & 1)) return;
-    b->bits[i >> 6] &= ~(1ull << (i & 63)); g_gpw_gen++;   // marks deduplicated before this are taken again (gpw_mark)
-    uint64_t any = 0; for (int w = 0; w < 8; w++) any |= b->bits[w];
-    if (!any) { nvn_hm_del(&g_gpw, &k); free(b); atomic_fetch_sub(&g_gpw_nblk, 1); }
+// Called once per changed block. Keep the generation advance identical to
+// individual unmarks, including partial words and already cleared bits.
+static void gpw_removed(uint64_t k, gpw_blk *b, unsigned count) {
+    if (!count) return;
+    g_gpw_gen += count;
+    for (int w = 0; w < 8; w++) if (b->bits[w]) return;
+    nvn_hm_del(&g_gpw, &k);
+    free(b);
+    atomic_fetch_sub(&g_gpw_nblk, 1);
 }
 static void gpw_clear(uint64_t lo, uint64_t n) {   // this backend's GPU wrote guest memory [lo, lo + n) (buffer copy / fill / update, transform feedback, texture→buffer copy)
     if (!n || !atomic_load_explicit(&g_gpw_nblk, memory_order_relaxed)) return;
     pthread_mutex_lock(&g_gpw_mu);
-    for (uint64_t g = lo >> 9, ge = (lo + n + 511) >> 9; g < ge; g++) {
-        uint64_t k = g >> 9; if (!nvn_hm_get(&g_gpw, &k)) { g = (k << 9) + 511; continue; }
-        gpw_unmark(g);
+    for (uint64_t g = lo >> 9, ge = (lo + n + 511) >> 9; g < ge;) {
+        uint64_t k = g >> 9, stop = MIN(ge, (k + 1) << 9);
+        gpw_blk *b = nvn_hm_get(&g_gpw, &k);
+        if (b) {
+            unsigned first = (unsigned)(g & 511), last = (unsigned)((stop - 1) & 511), removed = 0;
+            for (unsigned w = first >> 6; w <= (last >> 6); w++) {
+                uint64_t mask = UINT64_MAX;
+                if (w == (first >> 6)) mask <<= first & 63;
+                if (w == (last >> 6)) mask &= UINT64_MAX >> (63 - (last & 63));
+                removed += __builtin_popcountll(b->bits[w] & mask);
+                b->bits[w] &= ~mask;
+            }
+            gpw_removed(k, b, removed);
+        }
+        g = stop;
     }
     pthread_mutex_unlock(&g_gpw_mu);
 }
@@ -6753,19 +6775,62 @@ static void gpw_forget(uint64_t serial) {   // the texture is gone: its bytes st
     pthread_mutex_lock(&g_gpw_mu); gpw_dd *dd = nvn_hm_get(&g_gpw_ser, &serial); if (dd) { nvn_hm_del(&g_gpw_ser, &serial); free(dd); }
     gpw_own *o = nvn_hm_get(&g_gpw_own, &serial); if (o) { nvn_hm_del(&g_gpw_own, &serial); free(o); } pthread_mutex_unlock(&g_gpw_mu);
 }
+// 异步回写在提交线程先判是否可能有脏块。按记账位图取保守范围，
+// 不碰客体页，也不改标记。CPU 后写的字节仍由 land_finish 的 gpw_stale 逐块排除。
+static int gpw_bounds(const uint8_t *mem, uint64_t size, uint64_t *begin, uint64_t *end) {
+    uint64_t a = (uintptr_t)mem;
+    if (!size || size > UINT64_MAX - a || !atomic_load_explicit(&g_gpw_nblk, memory_order_relaxed)) return 0;
+    uint64_t first = UINT64_MAX, last = 0;
+    pthread_mutex_lock(&g_gpw_mu);
+    for (uint64_t g = a >> 9, ge = ((a + size - 1) >> 9) + 1; g < ge;) {
+        uint64_t key = g >> 9, stop = MIN(ge, (key + 1) << 9);
+        const gpw_blk *b = nvn_hm_get(&g_gpw, &key);
+        if (b) {
+            unsigned lo = g & 511, hi = (stop - 1) & 511;
+            for (unsigned w = lo >> 6; w <= (hi >> 6); w++) {
+                uint64_t bits = b->bits[w];
+                if (w == (lo >> 6)) bits &= UINT64_MAX << (lo & 63);
+                if (w == (hi >> 6)) bits &= UINT64_MAX >> (63 - (hi & 63));
+                if (!bits) continue;
+                uint64_t base = (key << 9) + w * 64;
+                if (first == UINT64_MAX) first = base + __builtin_ctzll(bits);
+                last = base + 63 - __builtin_clzll(bits);
+            }
+        }
+        g = stop;
+    }
+    pthread_mutex_unlock(&g_gpw_mu);
+    if (first == UINT64_MAX) return 0;
+    *begin = MAX(first << 9, a) - a;
+    *end = MIN((last << 9) | 511, a + size - 1) - a + 1;
+    return 1;
+}
+
 // The stale runs of [mem, mem + size) as offsets (malloc'd pairs, the caller frees), after dropping GOBs whose bytes changed since they were marked (current again); returns the run count, *bytes their total
 static int gpw_stale(const uint8_t *mem, uint64_t size, uint64_t **runs, uint64_t *bytes) {
     uint64_t a = (uint64_t)(uintptr_t)mem, e = a + size, *r = NULL; int n = 0, cap = 0; *runs = NULL; *bytes = 0;
     if (!atomic_load_explicit(&g_gpw_nblk, memory_order_relaxed)) return 0;
     pthread_mutex_lock(&g_gpw_mu); gob_win w = gob_win_new();
-    for (uint64_t g = a >> 9, ge = (e + 511) >> 9; g < ge; g++) {
-        uint64_t k = g >> 9; gpw_blk *b = nvn_hm_get(&g_gpw, &k); if (!b) { g = (k << 9) + 511; continue; }
-        unsigned i = (unsigned)(g & 511); if (!(b->bits[i >> 6] >> (i & 63) & 1)) continue;
-        if (gob_hash_w(&w, g, ge) != b->h[i]) { gpw_unmark(g); continue; }   // rewritten since (by the CPU or anything else that writes guest memory)
-        uint64_t lo = MAX(g << 9, a) - a, hi = MIN((g + 1) << 9, e) - a;
-        if (n && r[2 * n - 1] == lo) r[2 * n - 1] = hi;
-        else { if (n == cap) { cap = cap ? cap * 2 : 16; if (!(r = realloc(r, (size_t)cap * 2 * sizeof *r))) MDIE("stale run list allocation failed"); } r[2 * n] = lo; r[2 * n + 1] = hi; n++; }
-        *bytes += hi - lo;
+    for (uint64_t g = a >> 9, ge = (e + 511) >> 9; g < ge;) {
+        uint64_t k = g >> 9, stop = MIN(ge, (k + 1) << 9);
+        gpw_blk *b = nvn_hm_get(&g_gpw, &k);
+        if (!b) { g = stop; continue; }
+        unsigned removed = 0;
+        for (; g < stop; g++) {
+            unsigned i = (unsigned)(g & 511);
+            uint64_t mask = 1ull << (i & 63);
+            if (!(b->bits[i >> 6] & mask)) continue;
+            if (gob_hash_w(&w, g, ge) != b->h[i]) {
+                b->bits[i >> 6] &= ~mask;
+                removed++;
+                continue;
+            }
+            uint64_t lo = MAX(g << 9, a) - a, hi = MIN((g + 1) << 9, e) - a;
+            if (n && r[2 * n - 1] == lo) r[2 * n - 1] = hi;
+            else { if (n == cap) { cap = cap ? cap * 2 : 16; if (!(r = realloc(r, (size_t)cap * 2 * sizeof *r))) MDIE("stale run list allocation failed"); } r[2 * n] = lo; r[2 * n + 1] = hi; n++; }
+            *bytes += hi - lo;
+        }
+        gpw_removed(k, b, removed);
     }
     pthread_mutex_unlock(&g_gpw_mu); *runs = r; return n;
 }
@@ -7066,7 +7131,15 @@ static void gpu_land_x(const tex_t *t, int async) {
     //   refused as initial content (fill_nonfinite, the 10-28 lighting volume case)
     if (off || !t->mem || !t->pool || !t->L.size || (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) || (async && (t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) || nvn_sparse_pool(t->pool)) return;
     if (!atomic_load(&g_sub_thread_set) || !on_sub_thread()) return;
-    { uint64_t *r0 = NULL, b0 = 0; int n0 = gpw_stale(t->mem, t->L.size, &r0, &b0); free(r0); if (!n0) return; }
+    uint64_t begin = 0, end = 0;
+    if (async) {
+        if (!gpw_bounds(t->mem, t->L.size, &begin, &end)) return;
+    } else {
+        uint64_t *runs = NULL, bytes = 0;
+        int n = gpw_stale(t->mem, t->L.size, &runs, &bytes);
+        free(runs);
+        if (!n) return;
+    }
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     pthread_mutex_lock(&g_mu); uint64_t done = g_done; pthread_mutex_unlock(&g_mu);
     int64_t lo = t->off, hi = t->off + (int64_t)t->L.size; uint64_t pk = (uint64_t)(uintptr_t)t->pool;
