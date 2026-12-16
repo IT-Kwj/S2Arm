@@ -7954,6 +7954,34 @@ static void pipe_wall_report(const struct pipe_creation_counters *c, int compute
 // ARM Mali 的计算管线连反馈都不带：r44p1（天玑 9300 / 8300）收到的崩溃都在建游戏计算管线时访问地址 0，每款固定是同一个着色器，
 //   同一批着色器离机用 ARM 自己的编译器都编得过；手上没有这代真机，所以这一路退回最少参数的形式。反馈只进统计行，少了它只是计算那几桶记成 no_feedback。
 static int compute_feedback_safe(void) { return g.dev->properties.vendorID != 0x13B5u; }
+// 首遇建管线读数（12-16 长局：绘制时首遇 260 条合计 55.3 秒、最长 5.8 秒，同时规范预热在后台线程连续编）。
+//   定性要两件事：慢是驱动编译本身慢（vkCreate 线程 CPU ≈ 墙钟），还是在等别的线程（墙钟 ≫ CPU、起建时有规范预热在建）；
+//   这条配方是规范预热表里有、还没跑到，还是表里根本没有（真新组合）。vkCreate 墙钟 ≥ 100 毫秒的绘制路径建管线每条打一行
+static _Atomic unsigned g_gfx_creating, g_canon_creating;   // 正在 vkCreateGraphicsPipelines 里的条数（其中规范预热的）
+static uint64_t thread_cpu_ns(void) { struct timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
+int nvk_gfx_canon_pair_where(const uint8_t vs[8], const uint8_t fs[8], size_t *index, size_t *next) __attribute__((weak));
+static void first_use_slow_note(const nvn_gpu_pipe_desc *d, uint64_t wall, uint64_t cpu, unsigned others, unsigned canon_others,
+                                const VkPipelineCreationFeedback *feedback) {
+    const struct nvn_gpu_shader_s *vs = d->st[NVN_GPU_SH_VS].sh, *fs = d->st[NVN_GPU_SH_FS].sh;
+    size_t index = 0, next = 0;
+    const int where = vs && fs && nvk_gfx_canon_pair_where ? nvk_gfx_canon_pair_where(vs->src_key, fs->src_key, &index, &next) : -1;
+    char canon[96];
+    if (where < 0) snprintf(canon, sizeof canon, "规范表 无");
+    else if (!where) snprintf(canon, sizeof canon, "规范表 不在（真新组合）");
+    else snprintf(canon, sizeof canon, "规范表 第 %zu 份（预热已跑到 %zu 份，%s）", index, next, index < next ? "已跑过" : "还没跑到");
+    const int valid = feedback && (feedback->flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT);
+    char key[2][17] = {"", ""};
+    for (int k = 0; k < 8; ++k) {
+        if (vs) snprintf(key[0] + 2 * k, 3, "%02x", vs->src_key[k]);
+        if (fs) snprintf(key[1] + 2 * k, 3, "%02x", fs->src_key[k]);
+    }
+    char b[320];
+    snprintf(b, sizeof b, "首遇建管线慢：vkCreate 墙钟 %.1f 毫秒、本线程 CPU %.1f 毫秒；起建时另有 %u 条在建（其中规范预热 %u 条）；驱动缓存%s；%s；VS %s FS %s",
+             (double)wall / 1e6, (double)cpu / 1e6, others, canon_others,
+             !valid ? "反馈无效" : (feedback->flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) ? "命中" : "未命中", canon,
+             key[0], key[1]);
+    nvn_plat_log(NVN_PLAT_LOG_INFO, "pipe", b);
+}
 static void pipe_creation_note(int compute, uint64_t wall_ns, const VkPipelineCreationFeedback *feedback) {
     const unsigned bucket = (t_warm_scope ? NVK_PIPE_GFX_WARM : NVK_PIPE_GFX_DRAW) + compute;
     struct pipe_creation_counters *c = &g_pipe_creation[bucket];
@@ -9352,7 +9380,16 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
             dyn_ri.pNext = gp.pNext;
             gp.pNext = &dyn_ri;
         }
+        const unsigned others = atomic_fetch_add_explicit(&g_gfx_creating, 1, memory_order_relaxed),
+                       canon_others = atomic_load_explicit(&g_canon_creating, memory_order_relaxed);
+        if (canon) atomic_fetch_add_explicit(&g_canon_creating, 1, memory_order_relaxed);
+        const uint64_t c0 = thread_cpu_ns(), w0 = now_ns();
         gvr = vkCreateGraphicsPipelines(g.d, g_plc, 1, &gp, NULL, &p->pipe);
+        const uint64_t w1 = now_ns(), c1 = thread_cpu_ns();
+        if (canon) atomic_fetch_sub_explicit(&g_canon_creating, 1, memory_order_relaxed);
+        atomic_fetch_sub_explicit(&g_gfx_creating, 1, memory_order_relaxed);
+        if (gvr == VK_SUCCESS && !canon && !cache_probe && !t_warm_scope && w1 - w0 >= 100000000ull)
+            first_use_slow_note(d, w1 - w0, c1 - c0, others, canon_others, want_feedback ? &feedback : NULL);
     }
     if (s2a_fatal_note) s2a_fatal_note(NULL);
     const uint64_t wall_ns = now_ns() - pl_t0;

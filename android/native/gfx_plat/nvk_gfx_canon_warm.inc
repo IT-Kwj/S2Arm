@@ -281,6 +281,24 @@ void nvk_gfx_warm_end(struct nvk_gfx_warm_plan *plan) {
     free(plan);
 }
 
+// 首遇建管线读数（后端 vkCreate 慢于 100 毫秒那一行）：查这条绘制的 VS/FS 在不在规范预热表里、表里第几份、预热已跑到第几份。
+//   键表在第一次排好序后常驻一份只读副本（每份 16 字节，2.7 万份约 430 KB），不随计划释放：后端任何时刻查都不碰已释放的计划
+static uint8_t (*g_canon_keys)[2][8];
+static _Atomic size_t g_canon_nkeys, g_canon_next;
+static int canon_key_compare(const void *a, const void *b) { return memcmp(a, b, sizeof(uint8_t[2][8])); }
+// 返回 1 = 在表里（*index 为排序后的第几份、*next 为预热已跑到第几份）；0 = 不在；-1 = 本局没有规范预热表
+int nvk_gfx_canon_pair_where(const uint8_t vs[8], const uint8_t fs[8], size_t *index, size_t *next) {
+    const size_t n = atomic_load_explicit(&g_canon_nkeys, memory_order_acquire);
+    *next = atomic_load_explicit(&g_canon_next, memory_order_relaxed);
+    if (!n) return -1;
+    uint8_t want[2][8];
+    memcpy(want[0], vs, 8);
+    memcpy(want[1], fs, 8);
+    const uint8_t (*hit)[2][8] = bsearch(want, g_canon_keys, n, sizeof *g_canon_keys, canon_key_compare);
+    if (!hit) return 0;
+    *index = (size_t)(hit - (const uint8_t (*)[2][8])g_canon_keys);
+    return 1;
+}
 int nvk_gfx_warm_begin(struct nvk_gfx_warm_plan **out, int (*stopping)(void *), void *user) {
     *out = NULL;
     if (!nvn_plat_flag("nvk_libpack_gfx_warm", 1) || nvn_plat_flag("no_libpack", 0) || shader_enter()) return 0;
@@ -349,6 +367,10 @@ int nvk_gfx_warm_begin(struct nvk_gfx_warm_plan **out, int (*stopping)(void *), 
     p->before.live_bytes = measured.live_bytes;
     for (size_t i = 0; i < p->count; ++i) p->pairs_only += !p->pairs[i].first;
     qsort(p->pairs, p->count, sizeof *p->pairs, canon_pair_compare);
+    if (!atomic_load_explicit(&g_canon_nkeys, memory_order_relaxed) && (g_canon_keys = malloc(p->count * sizeof *g_canon_keys))) {
+        for (size_t i = 0; i < p->count; ++i) memcpy(g_canon_keys[i], p->pairs[i].key, sizeof g_canon_keys[i]);
+        atomic_store_explicit(&g_canon_nkeys, p->count, memory_order_release);
+    }
     *out = p;
     shader_leave();
     return (int)p->count;
@@ -464,6 +486,7 @@ void nvk_gfx_warm_build(struct nvk_gfx_warm_plan *p, size_t index) {
     if (!p || index >= p->count) return;
     if (shader_enter()) { atomic_fetch_add(&p->results[CANON_STOPPED], 1); return; }
     const enum canon_result result = canon_compile(p, &p->pairs[index]);
+    atomic_store_explicit(&g_canon_next, index + 1, memory_order_relaxed);
     // A deterministic miss cannot produce a variant. A transient failure must retry.
     if (result != CANON_COMPILED && result != CANON_STOPPED && p->pairs[index].late_first) {
         size_t skipped = 0;

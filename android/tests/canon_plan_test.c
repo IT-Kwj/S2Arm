@@ -585,5 +585,20 @@ int main(int argc, char **argv) {
     }
     release_stages(&input);
     puts("PASS real VS/FS link and 17 single-allocation failures with no false receipt");
+    {   // 首遇读数查表：常驻键表 = 第一次排好序的表；表里第 0 份查得到、序号 0；改一个字节查不到；预热进度 = 最近建的序号 + 1（上面最后建的是第 0 份）
+        size_t index = 99, next = 0;
+        const size_t n = atomic_load(&g_canon_nkeys);
+        assert(n > 0 && g_canon_keys);
+        assert(nvk_gfx_canon_pair_where(g_canon_keys[0][0], g_canon_keys[0][1], &index, &next) == 1 && index == 0 && next == 1);
+        uint8_t fs[8];
+        memcpy(fs, g_canon_keys[n - 1][1], 8);
+        fs[7] ^= 0xff;
+        uint8_t vs[8];
+        memcpy(vs, g_canon_keys[n - 1][0], 8);
+        int found = 0;
+        for (size_t i = 0; i < n; ++i) found |= !memcmp(g_canon_keys[i][0], vs, 8) && !memcmp(g_canon_keys[i][1], fs, 8);
+        assert(nvk_gfx_canon_pair_where(vs, fs, &index, &next) == found);
+        puts("PASS canon pair lookup for slow first-use builds");
+    }
     return 0;
 }
