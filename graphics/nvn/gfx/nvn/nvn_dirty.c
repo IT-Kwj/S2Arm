@@ -311,7 +311,7 @@ static int mp(uintptr_t a, size_t len, int prot, enum mp_cause cause) {
 static uint64_t g_tb_num, g_tb_den;   // obtained when the first pool is registered (the fault path only multiplies and divides)
 // This session has handed on_fault / prep_write to the native layer. Per session, not per process: the in-process restart clears every direct-host callback
 //   slot (runtime/src/direct_host.c s2a_direct_host_session_reset); registering once per process left the second session's protected pages with no fault owner
-//   (11-02 BotW restart on an iPhone: SIGBUS on the first guest write to a pool page, main+0xd87c80)
+//   (11-02 an open-world game restarting on an iPhone: SIGBUS on the first guest write to a pool page, main+0xd87c80)
 static void rw_reset(void);   // 回写读时等的槽表清空（定义在下面 on_fault 之前；会话重置要调）
 static _Atomic int g_hooks_on;
 static _Atomic int g_busy_red;

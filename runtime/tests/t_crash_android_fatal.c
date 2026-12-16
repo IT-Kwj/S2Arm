@@ -1,7 +1,7 @@
 // 宿主单测：Android fatal 行写完后链回旧处置（不拆自己的处理器）或恢复处置并重放 / 重投，
 // 子进程必须按原信号终止（WIFSIGNALED），而不是 _exit(128 + sig)；安装前已有处理器
 //（系统 debuggerd handler / NativeAOT NRE 转换的替身）时必须优先链回，且链回后本库处置仍在位
-//（11-05 BotW qbotw8e：fatal 拆处置后，另一线程的例行缺页顶罪成死因）。
+//（11-05 一款开放世界游戏：fatal 拆处置后，另一线程的例行缺页顶罪成死因）。
 // 链回按内核投递语义补掩码（sa_mask ∪ 本信号，SA_NODEFER 不加），旧处理器改写 ucontext /
 // signal(SIG_DFL) 后返回、非 SA_SIGINFO 形态都要兜住；fatal 行只压「与上一行完全相同
 // (sig,addr,pc)」的重复（自环形态），不耗预算。异步投递（raise / kill，si_code <= 0）
@@ -301,7 +301,7 @@ static pid_t child_crash(int sig, int trigger, int mode, int fd) {
     if (mode == MODE_CONVERT) {
         alarm(3);   // 转换链断档时不能让测试挂死
         // 旧处置「认领」故障后进程存活（NRE 转换语义）：后续同信号必须仍走本库 fatal——
-        // 若本库处置被拆掉，第二次缺页直接进旧处理器，没有第二行 fatal（BotW qbotw8e 顶罪机制）。
+        // 若本库处置被拆掉，第二次缺页直接进旧处理器，没有第二行 fatal（同一顶罪机制）。
         // 去重只压「与上一行完全相同」：同址紧挨的第 4 次缺页没行；不同址的第 2 / 3 次各有行。
         switch (sigsetjmp(g_recover, 1)) {
         case 0: segv_write(); _exit(94);      // (11, addr 0)     → 行 1

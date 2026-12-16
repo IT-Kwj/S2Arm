@@ -116,7 +116,7 @@ static const char *rs_ineligible(const tex_t *t, const struct rp_tex *x) {
     }
     const uint32_t gw = t->d.width, gh = t->d.height;
     if (gw < 8 || gh < 8) return "太小";
-    // 小目标多半是数据 / 查找表（真机 BotW：90x17、170x40、360x70 这类 RGBA8 目标是角色染色调色板，按归一化坐标采样也会丢纹素，林克变色）。
+    // 小目标多半是数据 / 查找表（真机一款开放世界游戏：90x17、170x40、360x70 这类 RGBA8 目标是角色染色调色板，按归一化坐标采样也会丢纹素，角色变色）。
     //   短边 ≥ nvk_res_scale_min（缺省 360）且宽 ≥ 640 才缩
     { static int mn = -1; if (mn < 0) { mn = nvn_plat_flag("nvk_res_scale_min", 360); if (mn < 0) mn = 0; }
       if ((gw < gh ? gw : gh) < (uint32_t)mn || gw < 640) return "太小（数据 / 查找表类目标）"; }

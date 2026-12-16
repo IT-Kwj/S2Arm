@@ -600,7 +600,7 @@ static const struct sigaction *s2a_android_fatal_chainable(int sig, const void *
 }
 
 // 旧处置是处理器时在同一信号现场直接链回，不拆自己的处置：NativeAOT / 系统 debuggerd 照常接棒，
-//   收尾窗口里其他线程的例行写跟踪缺页仍走本库认领，不再落 debuggerd 顶罪（11-05 BotW qbotw8e：
+//   收尾窗口里其他线程的例行写跟踪缺页仍走本库认领，不再落 debuggerd 顶罪（11-05 一款开放世界游戏：
 //   原先恢复处置再重放，恢复瞬间起各信号的 s2a 处理器全部缺席，21255 NRE 走 fatal 后 nx-109 顶罪）。
 // 调用前按内核投递语义补掩码：阻塞 old->sa_mask，未置 SA_NODEFER 再加本信号；处理器正常返回后还原。
 //   debuggerd 注册时是全掩码，不补会让 GC 挂起 / 调试信号压在它上面。处理器 siglongjmp 离开时

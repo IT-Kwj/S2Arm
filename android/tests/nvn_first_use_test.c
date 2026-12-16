@@ -3,7 +3,7 @@
 //   * late 只挡可跳绘制；stuck 挡一切绘制；
 //   * 可跳：本片等 min(item, 帧预算余量)；超时若被预算裁 → BUDGET，否则 → LATE；
 //   * 不可跳：不花帧预算，按 unsafe_ms 一片等到头；超时 → STUCK；
-//   * rt_seen：同一 serial 在两帧标过、间隔 ≤2 → steady；storage+fmt 键顶同语义（BotW 动态分辨率）；
+//   * rt_seen：同一 serial 在两帧标过、间隔 ≤2 → steady；storage+fmt 键顶同语义（动态分辨率）；
 //   * rt_fresh：当帧成员（clear 标过）；跨帧清空；serial==0 答 1（iOS NULL 语义）。
 #include "nvn_first_use.h"
 #include <stdio.h>
@@ -207,7 +207,7 @@ int main(void) {
     s2a_fu_rt_mark_seen(8, 0xB000, 0x20, 100);
     CHECK(!s2a_fu_rt_seen_steady(8, 0xB000, 0x20, 100), "serial 8 只本帧见过 → 不 steady");
 
-    /* serial 9 每帧换新对象：serial 表只留单帧证据（不 steady），storage+fmt 键跨帧命中（BotW 动态分辨率路径） */
+    /* serial 9 每帧换新对象：serial 表只留单帧证据（不 steady），storage+fmt 键跨帧命中（动态分辨率路径） */
     s2a_fu_rt_mark_seen(9, 0xC000, 0x20, 99);
     s2a_fu_rt_mark_seen(77, 0xC000, 0x20, 99);   /* 同一存储换个 serial——serial 表各自只 1 帧 */
     s2a_fu_rt_tick(100);

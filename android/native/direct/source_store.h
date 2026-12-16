@@ -19,7 +19,7 @@
 extern "C" {
 #endif
 #define S2A_SOURCE_MAX_ENTRIES 4096      // 未 pin 条目的容量；淘汰只在这部分里选最旧
-// 活 program pin 的额外槽位。P5R 真机（2026-12-09）：16,384 个 pin 槽 + 4,096 个可淘汰槽在启动约 13 秒后全部占满
+// 活 program pin 的额外槽位。一款 CRI 中间件游戏真机（2026-12-09）：16,384 个 pin 槽 + 4,096 个可淘汰槽在启动约 13 秒后全部占满
 //   （entries=20480 bytes=93204480 slots=20480/20480），之后注册的每个程序 keep 失败；绘制时算不出输入身份、整笔跳过
 //   （shader source_snapshot_missing → program_unresolved）。晚绑定的动态文字着色器全落在这之后，排版文字整屏不画
 //   （预烘焙的精灵字照常）。提到 65,536：槽位不再是瓶颈；内存仍由 S2A_SOURCE_HARD_BYTES 兜底（实测每条约 4.5 KB）。
