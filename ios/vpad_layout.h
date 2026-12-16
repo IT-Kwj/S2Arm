@@ -160,5 +160,16 @@ typedef NS_ENUM(int, S2AVPadTouchSwitch) { S2AVPadTouchAuto = 0, S2AVPadTouchSav
 ///   默认布局所有游戏都能用；旧布局可能没有摇杆，不能当所有游戏的缺省）。这款已有同名文件不覆盖；每款只做一次（.legacy_adopted），玩家删了不再冒出来。
 ///   两个目录相同（单款壳）时什么都不做。返回复制了几份
 + (NSUInteger)adoptLegacyLayoutsFrom:(NSURL *)appDirectory into:(NSURL *)gameDirectory;
+/// 全部游戏共用的默认布局（#3252）：只在 initWithDirectory:settingsDirectory:split: 且两个目录不同（多款容器壳）时生效。
+///   默认存在 settingsDirectory/global（S2AVPadLayoutGlobalFolder），内容与一款的布局目录同构。没单独改过的游戏跟随它（读 global）；
+///   跟随中的这款第一次写盘先把 global 整份复制进本款、记 .own，此后只改这一款。升级上来的玩家：本款目录里已有玩家状态的按「单独改过」算。
+@property(nonatomic, readonly) BOOL canFollowGlobal;   // 单款壳 / 单测直接给目录：NO
+@property(nonatomic, readonly) BOOL followsGlobal;
+/// 本款「恢复默认」：自己那份挪进本款目录的 .own_backup（只留最近一份），改成跟随。之后要按新目录重建存储（vpad.m reloadLayout）
+- (BOOL)followGlobal:(NSError **)error;
+/// 把本款这份设为全部游戏的默认：原默认挪到 settingsDirectory/.global_prev（只留最近一份），本款这份复制成 global，本款改成跟随。
+///   单独改过的其他游戏不受影响。之后要重建存储
+- (BOOL)makeGlobalDefault:(NSError **)error;
 @end
+extern NSString *const S2AVPadLayoutGlobalFolder;
 NS_ASSUME_NONNULL_END

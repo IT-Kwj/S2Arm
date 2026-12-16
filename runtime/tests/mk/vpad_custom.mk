@@ -20,6 +20,15 @@ native-test-vpad_shell:
 	$(BUILD)/tests/t_vpad_shell
 TEST_TARGETS += native-test-vpad_shell
 
+# 全部游戏共用的默认布局（#3252）：跟随 / 写时分叉 / 设为默认 / 恢复默认（vpad_layout.m）
+NATIVE_TEST_OWN += vpad_global
+.PHONY: native-test-vpad_global
+native-test-vpad_global:
+	@mkdir -p $(BUILD)/tests
+	$(CC) $(CFLAGS) -std=gnu11 -fobjc-arc -framework Foundation -framework CoreGraphics -o $(BUILD)/tests/t_vpad_global runtime/tests/t_vpad_global.m ios/vpad_layout.m
+	$(BUILD)/tests/t_vpad_global
+TEST_TARGETS += native-test-vpad_global
+
 # 2D 布局（#268）：内置方案几何、0 根摇杆可存、八方向十字键判定
 NATIVE_TEST_OWN += vpad_2d
 .PHONY: native-test-vpad_2d
