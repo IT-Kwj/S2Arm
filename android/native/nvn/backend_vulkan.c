@@ -4183,7 +4183,7 @@ static void *plcw_main(void *arg) {
             plc_ensure_dir(job->dir);
             written = nvk_driver_cache_write(job->dir, job->uuid, job->data, job->size, job->partial, why, sizeof why) == 0;
             if (written && !__atomic_exchange_n(&g_plc_pruned, 1, __ATOMIC_RELAXED)) {
-                // 新标识第一次写成后清同目录的旧标识文件（换驱动 / 换缓存域后它们再也读不到）；每次打开只清一次
+                // 当前标识第一次写成后清同目录里换驱动 / 换文件格式留下的文件（当前驱动再也读不到）；同驱动别的缓存域的文件留着，域切回去要热起。每次打开只清一次
                 uint64_t freed = 0;
                 int n = nvk_driver_cache_prune(job->dir, job->uuid, &freed);
                 plc_logf(n < 0 ? NVN_PLAT_LOG_WARN : NVN_PLAT_LOG_INFO, "管线缓存：清旧标识文件 %d 个（%llu 字节）",
