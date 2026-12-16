@@ -2497,6 +2497,24 @@ static nvn_gpu_cmd tex_upload_cmd(const tex_t *t, struct rp_tex *x) {
     return rp_xfer_cmd(&x->up_sub);
 }
 
+// 大贴图具名行（游戏存储 ≥ 64 MiB 的每份新建存储一行，前 256 行）：显存一秒涨 1 GB 时分清是游戏按这个尺寸要的、还是我们建大了。
+//   客体＝游戏 TextureBuilder 给的描述原值（hle_nvn.c 抄进 tex_t），实建＝交给后端的描述（tex_desc：一维折二维；内部分辨率换存储另有 rscale 行）。
+//   来路：首用建图，内容从 CPU 上传（cpu）/ 线性跟踪 / 稀疏 / BC1 冷建 / 当附件（attach 1 = 渲染目标绑定、2 = 清除）
+static void big_tex_note(const tex_t *t, const nvn_gpu_tex_desc *d, int cpu, int linear, int sparse, int cold, int attach) {
+    static unsigned n;
+    if (t->L.size < (64ull << 20) || n >= 256) return;
+    n++;
+    char b[400];
+    snprintf(b, sizeof b, "大贴图 ser=%llu 游戏存储 %.1f MiB（每块 %u 字节）客体 %ux%ux%u 层 %u 级 %u 格式 %#x 目标 %d 采样 %d 标志 %#x → 实建 %ux%ux%u 级 %u 格式 %#x 目标 %d"
+             " 用途 %#x | 来路 首用建图 cpu=%d 线性=%d 稀疏=%d 冷建=%d 附件=%d 池偏移 %#llx",
+             (unsigned long long)t->serial, (double)t->L.size / 1048576.0, (unsigned)t->L.bpb, (unsigned)t->d.width, (unsigned)t->d.height,
+             (unsigned)t->d.depth, (unsigned)t->L.layers, (unsigned)(t->d.levels ? t->d.levels : 1), (unsigned)t->d.format, t->d.target,
+             t->d.samples ? t->d.samples : 1, (unsigned)t->d.flags, (unsigned)d->d.width, (unsigned)d->d.height, (unsigned)d->d.depth,
+             (unsigned)(d->d.levels ? d->d.levels : 1), (unsigned)d->d.format, d->d.target, (unsigned)d->usage, cpu, linear, sparse, cold, attach,
+             (unsigned long long)t->off);
+    nvn_plat_log(NVN_PLAT_LOG_INFO, "tex", b);
+}
+
 static nvn_gpu_tex_desc tex_desc(const tex_t *t, int cpu) {
     nvn_gpu_tex_desc d = {.d = t->d, .usage = usage_of(t, cpu),
                          .swz = t->set_swz && t->swz != SWZ_IDENTITY ? t->swz : 0};
@@ -2702,6 +2720,7 @@ static struct rp_tex *tex_resolve_locked(const tex_t *t, nvn_gpu_cmd c, int plai
                              bc1_cold_wanted(t, cpu, sp, &d);
             nvn_gpu_tex g = cold ? NULL : create_dense(t, d);
             if (!cold && !g) return NULL;
+            big_tex_note(t, &d, cpu, track_linear, sp, cold, tl->attach_intent);
             x = calloc(1, sizeof *x);
             struct tex_limbo *ln = x ? calloc(1, sizeof *ln) : NULL;
             if (!ln) { free(x); nvn_gpu_tex_release(g); nvn_unimpl("oom", "texture_state_allocation", t); return NULL; }   // 句柄还没发布：当场放
