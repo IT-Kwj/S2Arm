@@ -319,6 +319,13 @@ ck "输出盘放不下：分类 disk_full、说要多少 / 剩多少 / 还差多
 run "$T/m1" "$K" "$T/om" "$T/no-such-drive/game.nsp"
 ck "原件路径不在：分类 source_missing、说原件挪走或盘没连上、不说截断、rc=1" '[ "$(cat "$T/m1.rc")" = 1 ] && grep -q "【原因 source_missing】" "$T/m1" && grep -q "所在的磁盘没连上" "$T/m1" && ! grep -q "截断" "$T/m1"'
 
+# ---- 用例：缺 prod.keys（12-16 手机出包：容器里没有钥匙，原先归 source_missing「原件挪走 / 外置盘没连上」，玩家白查外置盘）----
+#   期望手写：钥匙目录不在 / 钥匙文件不在 → keys_missing、说缺密钥文件要重新导入、不说外置盘；对照上面 m1：原件真不在仍是 source_missing
+run "$T/km1" "$T/no-keys-dir/prod.keys" "$T/okm1" "$T/junk.bin"
+ck "钥匙目录不在：分类 keys_missing、说缺密钥文件、不说外置盘、rc=1" '[ "$(cat "$T/km1.rc")" = 1 ] && grep -q "【原因 keys_missing】" "$T/km1" && grep -q "缺密钥文件 prod.keys" "$T/km1" && ! grep -q "外置盘掉线" "$T/km1"'
+mkdir -p "$T/kd2"; run "$T/km2" "$T/kd2/prod.keys" "$T/okm2" "$T/junk.bin"
+ck "钥匙文件不在（目录在）：分类 keys_missing、说缺密钥文件、rc=1" '[ "$(cat "$T/km2.rc")" = 1 ] && grep -q "【原因 keys_missing】" "$T/km2" && grep -q "缺密钥文件 prod.keys" "$T/km2" && ! grep -q "source_missing" "$T/km2"'
+
 # ---- Windows 挂载卷：RomFS 发布拒绝按目录改名退避；非 Windows 不重试 ----
 run "$T/p1" --test-romfs-publish "$T/publish"
 ck "发布拒绝句柄等待后成功；非 Windows 直接失败；持续拒绝按 9 档退避并给出路径建议，暂存保留" '[ "$(cat "$T/p1.rc")" = 0 ] && grep -qE "Windows 同盘句柄(测试|对照)：" "$T/p1" && grep -q "负对照：windows=false 的直接发布遇一次 E_ACCESSDENIED 即原样失败" "$T/p1" && grep -q "负控：持续拒绝 → 按 dirrename 重试 9 次（总等待 60.8 秒）后报红" "$T/p1"'
