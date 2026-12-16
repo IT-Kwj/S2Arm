@@ -18,6 +18,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../nx_unpack/*.cs" />
+    <Compile Include="../../../graphics/tools/direct/dsh/batch/ProgressAppend.cs" Link="ProgressAppend.cs" />   <!-- 出包进度文件跨进程原子追加（RomfsExtraction.cs ProgressLine 用） -->
     <Compile Include="CApi.cs" />
     <!-- 手机出包的进程内着色器抽取入口（s2a_nx_extract_main）：编排 + 三个抽取器都在这一个库里，不再起第三份 .NET 运行时 -->
     <Compile Include="ExtractApi.cs" />

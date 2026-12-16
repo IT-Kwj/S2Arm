@@ -98,6 +98,7 @@
 外	graphics/tools/direct/dsh/batch/Admit.cs	内存准入：只管几个键同时做，不改每个键的产物
 外	graphics/tools/direct/dsh/batch/Stall.cs	编译子进程卡死判定：只决定停不停，不改产物
 外	graphics/tools/direct/dsh/batch/DshActivity.cs	进度文件里的活动行
+外	graphics/tools/direct/dsh/batch/ProgressAppend.cs	进度文件跨进程原子追加（Unix O_APPEND）
 入	graphics/tools/direct/dsh/batch/dsh_batch.csproj	同上的工程文件
 入	graphics/tools/direct/compiler/Sha256.cs	S2A.Dsh.csproj 编进来的源码
 入	translator/dmsh_xlate/Program.cs	S2A.Dsh.csproj 原样编进来的翻译器（写成 $(Nx)… 静态扫描扫不出）：11-01 起出包直接从源码编，不再只经 dmsh_xlate_bin

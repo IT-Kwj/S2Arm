@@ -1446,8 +1446,7 @@ sealed class Ticker : IDisposable
             {
                 try
                 {
-                    using var f = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
-                    f.Write(bytes, 0, bytes.Length); return;
+                    ProgressAppend.Line(path, bytes); return;   // 跨进程原子追加（ProgressAppend.cs：Unix 走 O_APPEND）
                 }
                 catch (IOException) { if (i < 2) Thread.Sleep(20); }
                 catch (UnauthorizedAccessException) { return; }

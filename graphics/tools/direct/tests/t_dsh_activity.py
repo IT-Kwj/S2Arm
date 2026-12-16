@@ -28,12 +28,16 @@ else:
 cpu_line = next(l for l in source.splitlines() if l.strip().startswith('static double CpuS()'))
 activity = ''.join(l for l in (ROOT / 'graphics/tools/direct/dsh/batch/DshActivity.cs').read_text(encoding='utf-8').splitlines(True)
                    if not l.startswith('using '))
+# Ticker 写进度行走 ProgressAppend.Line（跨进程原子追加，Unix O_APPEND）：生产源码一并编进来，去掉它自己的 using
+append = ''.join(l for l in (ROOT / 'graphics/tools/direct/dsh/batch/ProgressAppend.cs').read_text(encoding='utf-8').splitlines(True)
+                 if not l.startswith('using '))
 
 PROGRAM = r'''
 using System;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 static class Build { internal static int Jobs = 5; internal static void Say(string s) {} }   // Say：Ticker.Heap 每 5% 打托管堆读数行（本测只核活动行，读数行丢弃）
@@ -104,7 +108,7 @@ if not dotnet:
     sys.exit('需要预先安装 .NET 10 SDK（DOTNET）；本测试不下载工具。')
 with tempfile.TemporaryDirectory(prefix='dsh-activity-test-') as directory:
     root = Path(directory)
-    program = PROGRAM.replace('__TICKER__', ticker).replace('__ACTIVITY__', activity).replace('__CPU__', cpu_line).replace('__CPU_GUARDED__', str('double cpu = CpuS();' in source and all('try' in l for l in source.splitlines() if 'TotalProcessorTime' in l and not l.lstrip().startswith('//'))).lower()).replace('__OWNED_SCOPES__', str(source.count('using var tk = new Ticker(') == 4).lower())
+    program = PROGRAM.replace('__TICKER__', ticker).replace('__ACTIVITY__', activity + '\n' + append).replace('__CPU__', cpu_line).replace('__CPU_GUARDED__', str('double cpu = CpuS();' in source and all('try' in l for l in source.splitlines() if 'TotalProcessorTime' in l and not l.lstrip().startswith('//'))).lower()).replace('__OWNED_SCOPES__', str(source.count('using var tk = new Ticker(') == 4).lower())
     (root / 'Program.cs').write_text(program, encoding='utf-8')
     (root / 'test.csproj').write_text('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType>'
         '<TargetFramework>net10.0</TargetFramework><Nullable>disable</Nullable></PropertyGroup></Project>')
