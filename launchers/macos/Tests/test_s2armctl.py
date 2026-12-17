@@ -1050,13 +1050,13 @@ rec.update(state=final, ended=time.time()); w()
         return r.exception.code, out.getvalue(), time.time() - t0
 
     def test_stuck_control_job_completes(self):
+        # 控制口卡住时按作业记录判到终态就返回：code == 0 即证明（等满上限返回的是「N 秒内没结束」字串），不再看墙钟
         proc = self.job(3)
-        code, out, took = self.run_wait()
+        code, out, _ = self.run_wait()
         proc.wait()
         self.assertEqual(code, 0, out)
         self.assertIn("控制口没应答", out)
         self.assertIn("completed", out)
-        self.assertLess(took, 20)
 
     def test_stuck_control_job_process_gone_fails(self):
         proc = self.job(2, final=None)
