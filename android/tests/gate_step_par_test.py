@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """安卓门禁子步并行（android/tools/gate_step.sh s2a_gate_par_*，12-12）。期望按构造手写：
-① 4 个各睡 1 秒的子步、并发 4、键全可并行 → 墙钟 < 2.5 秒（串行要 4 秒），4 个标记都在
+① 4 个子步、并发 4、键全可并行 → 4 个同时在跑：每个子步起来先写「起」标记，再等 4 个标记到齐（最多 8 秒）才退；
+  4 个都等到 = 真并行（串行时第一个永远等不到别人）。不看墙钟（12-17：门禁机负载约 31 时墙钟 3.23 秒超 2.5 秒上限误红）
 ② 6 个各睡 1 秒的子步、并发 2 → 同时在跑的最多 2 个，墙钟 ≥ 2.9 秒
 ③ 同一脚本的两个子步（同道）→ 时间段不重叠
 ④ 并行里一个子步红（rc 7）：整体退出码 7、它的红行摘要在、别的子步照跑；每个子步的输出整段连续不交错
-⑤ GATE_ONLY 混了不可并行的键 → 串行（墙钟 ≥ 3.9 秒）
-⑥ test.sh 的样子：子步在子进程里后台起、子进程靠 EXIT trap 等待，外层 gate.sh 汇总 → 外层拿到红与全部标记
+⑤ GATE_ONLY 混了不可并行的键 → 串行：4 个子步各自记的起止时间两两不重叠（不看墙钟）
+⑥ test.sh 的样子：子步在子进程里后台起、子进程靠 EXIT trap 等待，外层 gate.sh 汇总 → 外层拿到红与全部标记，两个睡子步同时在跑（同 ① 的到齐判法）
 ⑦ s2a_gate_par_n：峰值 1 MB → min(核, 上限)；峰值 10^9 MB → 1；峰值 0 → 1；核 3 上限 8 → 3"""
 import os
 import subprocess
@@ -40,6 +41,22 @@ def spans(d):
 
 
 SLEEPER = 'import sys, time; a = time.time(); time.sleep(float(sys.argv[2])); b = time.time(); open(sys.argv[1] + ".span", "w").write(f"{a} {b}")'
+# 到齐子步：写 <名>.up，等 D 下 <前缀>*.up 到齐 <数> 个（最多 8 秒），把看到的个数写进 <名>.saw
+BARRIER = ('import sys, time, glob, os; n, pre, k = sys.argv[1], sys.argv[2], int(sys.argv[3]); open(n + ".up", "w").close()\n'
+           'end = time.monotonic() + 8\n'
+           'while len(glob.glob(pre + "*.up")) < k and time.monotonic() < end: time.sleep(0.02)\n'
+           'open(n + ".saw", "w").write(str(len(glob.glob(pre + "*.up"))))')
+
+
+def saw(d):
+    return {p.stem: int(p.read_text()) for p in Path(d).glob('*.saw')}
+
+
+def overlaps(sp):
+    v = sorted(sp.values())
+    return [(a, b) for (a, b), (c, _) in zip(v, v[1:]) if c < b - 0.01]
+
+
 PAR = {'GATE_ONLY': 'replay', 'S2A_GATE_PAR_KEYS': 'replay'}
 
 
@@ -57,11 +74,15 @@ class GateStepPar(unittest.TestCase):
             Path(self.d, f'sl_{x}.py').write_text(SLEEPER)
         return ''.join(f'S2A_GATE_PAR_N=$N s2a_gate_step python3 "$D/sl_{x}.py" "$D/{x}" {sec}\n' for x in names)
 
-    def test_1_parallel_faster(self):
-        r, t = run(self.per_script(['a', 'b', 'c', 'd']), dict(PAR, N='4'), self.d)
+    def barrier(self, names, pre):   # 各用各的脚本（同一脚本同道串行），全部等同一组到齐
+        for x in names:
+            Path(self.d, f'bar_{x}.py').write_text(BARRIER)
+        return ''.join(f'S2A_GATE_PAR_N=$N s2a_gate_step python3 "$D/bar_{x}.py" "$D/{x}" "$D/{pre}" {len(names)}\n' for x in names)
+
+    def test_1_parallel(self):
+        r, _ = run(self.barrier(['ga', 'gb', 'gc', 'gd'], 'g'), dict(PAR, N='4'), self.d)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(sorted(spans(self.d)), ['a', 'b', 'c', 'd'])
-        self.assertLess(t, 2.5, t)
+        self.assertEqual(saw(self.d), {'ga': 4, 'gb': 4, 'gc': 4, 'gd': 4})
 
     def test_2_cap(self):
         names = [f's{i}' for i in range(6)]
@@ -94,22 +115,24 @@ class GateStepPar(unittest.TestCase):
             self.assertEqual(idx, list(range(idx[0], idx[0] + 5)), r.stdout)
 
     def test_5_mixed_keys_serial(self):
-        r, t = run(self.per_script(['a', 'b', 'c', 'd']), dict(PAR, N='4', GATE_ONLY='replay app'), self.d)
-        self.assertEqual(r.returncode, 0, r.stderr); self.assertGreaterEqual(t, 3.9)
+        r, _ = run(self.per_script(['a', 'b', 'c', 'd'], sec=0.3), dict(PAR, N='4', GATE_ONLY='replay app'), self.d)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        sp = spans(self.d); self.assertEqual(sorted(sp), ['a', 'b', 'c', 'd']); self.assertEqual(overlaps(sp), [])
 
     def test_6_child_process_like_test_sh(self):
         Path(self.d, 'child.sh').write_text('''set -euo pipefail
 source "$HELPER"
 trap '! type s2a_gate_par_wait > /dev/null 2>&1 || s2a_gate_par_wait' EXIT
 S2A_GATE_PAR_N=4
-s2a_gate_step python3 "$D/sl.py" "$D/c1" 1
-s2a_gate_step python3 "$D/sl2.py" "$D/c2" 1
+s2a_gate_step python3 "$D/bar_c1.py" "$D/c1" "$D/c" 2
+s2a_gate_step python3 "$D/bar_c2.py" "$D/c2" "$D/c" 2
 s2a_gate_step bash -c 'sleep 0.5; echo "【红】late red"; exit 5'
 ''')
-        r, t = run('bash "$D/child.sh"\n', PAR, self.d)
+        Path(self.d, 'bar_c1.py').write_text(BARRIER); Path(self.d, 'bar_c2.py').write_text(BARRIER)
+        r, _ = run('bash "$D/child.sh"\n', PAR, self.d)
         self.assertEqual(r.returncode, 5, r.stderr)
-        self.assertEqual(sorted(spans(self.d)), ['c1', 'c2'])
-        self.assertIn('late red', r.stderr); self.assertLess(t, 2.5, t)
+        self.assertEqual(saw(self.d), {'c1': 2, 'c2': 2})
+        self.assertIn('late red', r.stderr)
 
     def test_7_par_n(self):
         def n(*a):
