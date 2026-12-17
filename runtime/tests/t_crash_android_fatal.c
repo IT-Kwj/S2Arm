@@ -504,9 +504,20 @@ int main(void) {
         eq("㉓ pc 所在段是测试程序自身", 1, en > 0 && se && (size_t)(se - s) >= (size_t)en && memmem(s, (size_t)(se - s), exe, (size_t)en) != NULL);
     }
     eq("㉓ 故障地址 0 不在任何段", 1, strstr(out, "[s2a] fatal seg addr: 未映射\n") != NULL);
+#if defined(__aarch64__)
+    {   // ㉞ 返回地址所在段（12-17，D-F9JD：崩在 libc memcpy、fp=0，调用方只剩 lr）：segv_write 由测试程序调用，lr 落在测试程序自身
+        char exe[4096]; ssize_t en = readlink("/proc/self/exe", exe, sizeof exe - 1);
+        const char *s = strstr(out, "[s2a] fatal seg lr: "), *se = s ? strchr(s, '\n') : NULL;
+        if (en > 0) exe[en] = 0;
+        eq("㉞ 有 lr 段行，lr 所在段是测试程序自身", 1, en > 0 && se && memmem(s, (size_t)(se - s), exe, (size_t)en) != NULL);
+    }
+#endif
 #else
     eq("㉓ 没有 /proc/self/maps 的平台：段行如实写 maps 不可得", 1,
        strstr(out, "[s2a] fatal seg pc: maps 不可得\n") && strstr(out, "[s2a] fatal seg addr: maps 不可得\n"));
+#if defined(__aarch64__)
+    eq("㉞ lr 段行照打（没有 maps 如实写 maps 不可得）", 1, strstr(out, "[s2a] fatal seg lr: maps 不可得\n") != NULL);
+#endif
 #endif
     // ③ 异步 raise(SIGFPE)：si_code <= 0，返回不会重放，必须原样重投
     ws = run_case(SIGFPE, TRIG_RAISE, MODE_DEFAULT, out, sizeof out);
@@ -595,6 +606,12 @@ int main(void) {
     }
     eq("⑭ 恰好 5 层", 5, count_frames(out));
     eq("⑭ 无 broken 标记", 0, count_str(out, "chain=broken"));
+    eq("⑭ 有帧链时不标 chain=none", 0, count_str(out, " chain=none"));
+    // ㉟ 帧指针为 0（12-17，D-F9JD：libc memcpy 叶子、驱动不带帧指针）：帧链为空要明说 chain=none，0 层、不标 broken
+    emit_line(out, sizeof out, 0x7000000080, 0, 0, mapsbuf, ml);
+    eq("㉟ fp=0 标 chain=none", 1, count_str(out, " chain=none"));
+    eq("㉟ fp=0 打 0 层", 0, count_frames(out));
+    eq("㉟ fp=0 不标 broken", 0, count_str(out, "chain=broken"));
     // ⑮ 负对照：起始 x29 即坏（未 16 对齐）→ 0 层 + chain=broken@0，pc/sp 照打不崩；
     //    链中途折返（fp 不严格递增）→ 打出 3 层后标 broken@3
     emit_line(out, sizeof out, 0x7000000080, 0, (uint64_t)&g_chain[0] + 8, mapsbuf, ml);

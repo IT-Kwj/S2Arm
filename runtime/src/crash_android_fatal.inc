@@ -479,6 +479,8 @@ static void s2a_fatal_emit(const char *message, size_t n) {
 // ===== 现场行（12-03）：栈坏（返回地址被破坏、帧链断）时 fatal 行只剩 pc / sp，定因靠这几行 =====
 // regs = 全部通用寄存器 + fp / lr / sp / pc / pstate；code = pc 前 32 字节起 64 字节指令（经内核读，读不到写 ??）；
 // seg pc / seg addr = 两个地址所在 maps 原行（不在任何段写「未映射」）。
+// seg lr（12-17，D-F9JD）：返回地址所在 maps 原行。崩在叶子函数（libc memcpy 等）里时帧指针多半是 0、帧链为空，
+//   调用方只剩 lr 一条线索；不打 lr 段就定不了是我们的库还是厂商驱动（那份诊断 6 局都卡在这一步）。
 static void s2a_w_maps_raw(s2a_w_t *w, const char *m, size_t len, uint64_t a) {
     if (s2a_maps_trunc) {   // 快照截断：流式补查，行尾标出处
         static s2a_mstream_t st;
@@ -495,6 +497,16 @@ static void s2a_w_maps_raw(s2a_w_t *w, const char *m, size_t len, uint64_t a) {
     }
     if (hs) s2a_w_mem(w, hs, hn); else s2a_w_raw(w, len ? "未映射" : "maps 不可得");
 }
+#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
+static uint64_t lr_of(const void *context) {
+    const ucontext_t *u = context;
+#if defined(__APPLE__)
+    return u->uc_mcontext->__ss.__lr;
+#else
+    return u->uc_mcontext.regs[30];
+#endif
+}
+#endif
 static size_t s2a_android_fatal_scene(char *out, size_t cap, const void *context, uint64_t addr, uint64_t pc,
                                       const char *maps, size_t mlen) {
     s2a_w_t w = {out, 0, cap};
@@ -537,8 +549,13 @@ static size_t s2a_android_fatal_scene(char *out, size_t cap, const void *context
         }
     }
     s2a_w_ch(&w, '\n');
+    uint64_t seg_lr = 0;
+#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
+    if (context) seg_lr = lr_of(context);
+#endif
     s2a_w_raw(&w, "[s2a] fatal seg pc: "); s2a_w_maps_raw(&w, maps, mlen, pc); s2a_w_ch(&w, '\n');
     s2a_w_raw(&w, "[s2a] fatal seg addr: "); s2a_w_maps_raw(&w, maps, mlen, addr); s2a_w_ch(&w, '\n');
+    if (seg_lr) { s2a_w_raw(&w, "[s2a] fatal seg lr: "); s2a_w_maps_raw(&w, maps, mlen, seg_lr); s2a_w_ch(&w, '\n'); }
     return w.n;
 }
 
@@ -559,6 +576,7 @@ static void s2a_android_fatal_line(int sig, uintptr_t addr, uintptr_t pc, uintpt
         if (s2a_find_image(maps, mlen, (uint64_t)pc, &g, &st) && g.plen) { s2a_w_raw(&w, " mod="); s2a_w_mod(&w, &g, (uint64_t)pc); }
         uint64_t prev = 0, rec[2];
         unsigned k = 0; int broke = 0;
+        if (!fp) s2a_w_raw(&w, " chain=none");   // 12-17：帧指针为 0（叶子函数 / 不带帧指针编的库），帧链为空要明说，调用方看现场行 seg lr
         while (fp && k < S2A_FATAL_CHAIN_MAX) {
             // 快照截断时栈段多半不在快照里：只靠内核读（读不到回 0、不二次缺页）判可读
             if ((fp & 15) || fp <= prev || (!s2a_maps_trunc && !s2a_maps_readok(maps, mlen, fp)) || !s2a_fatal_pread(fp, rec)) { broke = 1; break; }
