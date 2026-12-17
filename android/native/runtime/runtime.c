@@ -60,13 +60,15 @@ static struct s2a_android_runtime_status g_status;
 static const s2a_host_api_v1 *g_host;
 static int g_used, g_services_ready, g_services_attempted;
 // run_v2 解析描述文件时本局会话日志（host-*.log，诊断包里的 logs/host.log）还没接上 stderr（run_common 才接）：
-//   那里的红行先存这里，接上之后照原文补打。12-16 trL3：闭包不符、整份离线库被丢，这行只进了没人收的 stderr
+//   那里的红行当场照写 stderr（安卓上由通用的 stderr 转 logcat 收走），同时存这里，接上之后照原文补打进会话日志
+//   （那时转 logcat 的线程已退出，不双写）。12-16 trL3：闭包不符、整份离线库被丢，这行只进了没人收的 stderr
 static char g_prelog[768];
 static void prelog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void prelog(const char *fmt, ...) {
     size_t used = strlen(g_prelog);
     if (used >= sizeof g_prelog - 1) return;
     va_list ap; va_start(ap, fmt); vsnprintf(g_prelog + used, sizeof g_prelog - used, fmt, ap); va_end(ap);
+    fputs(g_prelog + used, stderr);
 }
 static struct s2a_guest_main_args g_guest_args;
 
@@ -164,8 +166,8 @@ static int run_common(const struct s2a_android_runtime_request *r,
         if (drc)
             fprintf(stderr, "[s2a] 【红】S2A_DOCS bind failed (errno=%d): docs-root records (direct_guard, patches) unavailable\n", drc);
     }
-#endif
     if (g_prelog[0]) { fputs(g_prelog, stderr); fflush(stderr); g_prelog[0] = 0; }   // 会话日志接上之前记下的行（run_v2）
+#endif
     if (!s2a_window_ok()) return failed(S2A_RUNTIME_WINDOW, 0, "native guest window unavailable");
     // selfcheck 核对仍未裁剪的真实64GiB窗口和已注册HostApi内存事实；必须在loader/NPDM之前。
     if (!s2a_selfcheck()) return failed(S2A_RUNTIME_SELFCHECK, 0, s2a_selfcheck_hint());
@@ -446,11 +448,6 @@ int s2a_android_runtime_run_v2(const struct s2a_android_runtime_request_v2 *r) {
                 prelog("[s2a] 【红】graphics descriptor closure %s is not this engine's compiler (%s); "
                        "using the engine's identity and ignoring its offline library (descriptor predates the installed engine)\n",
                        descriptor.translator_closure, own);
-#if defined(__ANDROID__) || defined(__OHOS__)
-                // 同一行也直接写系统日志（会话日志那份见 prelog）
-                __android_log_print(ANDROID_LOG_ERROR, "S2Arm", "[s2a] 【红】graphics descriptor closure %s is not this engine's compiler (%s); "
-                                    "ignoring its offline library", descriptor.translator_closure, own);
-#endif
                 snprintf(descriptor.translator_closure, sizeof descriptor.translator_closure, "%s", own);
                 descriptor.profile_count = 0;
             }

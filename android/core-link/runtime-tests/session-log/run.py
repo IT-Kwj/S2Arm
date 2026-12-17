@@ -74,10 +74,11 @@ for case in ['success', 'missing-dir', 'partial-bind', 'invalid', 'uuid', 'versi
             and lines[1] == '[s2a] 出包版本：v0.7.4（构建 abc123456）' and lines[2] == '[s2a] 运行版本：v0.8.0 （构建 def456789）'
     elif case == 'closure-stale':
         # 12-16：闭包不符的红行在会话日志接上之前判出，要补进本局会话日志（诊断包 logs/host.log），不能只进没人收的 stderr
-        passed &= len(files) == 1 and CLOSURE_RED in text
+        # 各一份：会话日志接上前的 stderr（安卓上转 logcat 收走的就是这一路）一份、会话日志一份，都不许重复
+        passed &= len(files) == 1 and text.count(CLOSURE_RED) == 1 and r.stderr.count(CLOSURE_RED) == 1
     elif case == 'closure-same':
         # 描述文件确实交进去了（没被拒）：会话日志里也不许有「rejected」行，否则这例是空转
-        passed &= len(files) == 1 and 'graphics descriptor closure' not in text and 'graphics descriptor rejected' not in text
+        passed &= len(files) == 1 and 'graphics descriptor closure' not in text + r.stderr and 'graphics descriptor rejected' not in text + r.stderr
     elif case == 'partial-bind':
         passed &= len(files) == 1 and 'FIRST_CORE_WINDOW' not in text
     else:
