@@ -973,9 +973,11 @@ class JobsTests(unittest.TestCase):
                 if Path(f"/proc/{p.pid}/stat").read_bytes().rpartition(b")")[2].split()[:1] == [b"Z"]:
                     break
                 time.sleep(0.01)
-            t0 = time.monotonic()
-            self.assertEqual(core.reap_session(p.pid), [])
-            self.assertLess(time.monotonic() - t0, 1.0)
+            # 不白等 = 一个信号都没发、一次都没睡（12-17：原判「< 1 秒」，负载高时会误红）
+            from unittest import mock
+            with mock.patch.object(core.os, "kill") as kill, mock.patch.object(core.time, "sleep") as nap:
+                self.assertEqual(core.reap_session(p.pid), [])
+            self.assertEqual((kill.call_count, nap.call_count), (0, 0))
         finally:
             p.wait()
 
