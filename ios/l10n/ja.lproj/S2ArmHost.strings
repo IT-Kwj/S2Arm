@@ -881,6 +881,7 @@
 "onphonePack.status.done" = "完了";
 "onphonePack.status.todo" = "待機中";
 "onphonePack.status.skipped" = "未接続のためスキップ";
+"onphonePack.status.notBuilt" = "作成できず（理由は下の黄色の文）";
 "onphonePack.status.failed" = "失敗";
 "onphonePack.state.running" = "パッケージ化しています…";
 "onphonePack.state.pausing" = "現在のステップが区切りに来たら一時停止します…";
