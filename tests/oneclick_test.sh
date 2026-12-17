@@ -2,7 +2,7 @@
 # 一键出包单测（pack/oneclick/oneclick.sh 认游戏一步 + pack/oneclick/adhoc_sign.sh，约 5 秒，不碰游戏 / 密钥 / 真机）：bash tests/oneclick_test.sh
 # 假 nx_unpack（S2A_NX_UNPACK）按文件名吐 --inspect 清单、解包一律失败——脚本走完认游戏就停在解包。期望按规则手写：
 #   ① 一个本体 + 更新 + DLC + 别的游戏的 DLC → 认出本体程序号、显示版本取最高更新、只取本游戏的 4 个包、点名不取的别家程序号；titles.tsv 里的款用已知款名
-#   ② 两个本体 → 红「本体应恰好 1 款，实际 2 款」；③ 32 位程序 → 红「只跑 AArch64」；④ 没有本体 → 红「实际 0 款」；④b 内容清单读不出 → 黄字带 nx_unpack 的 stderr 末几行；⑤ 新款没在表里 → 款名 t<程序号小写>
+#   ② 两个本体 → 红「本体应恰好 1 款，实际 2 款」；③ 32 位程序 → 红「只跑 AArch64」；④ 没有本体 → 红「缺游戏本体」点名更新 / DLC；④b 内容清单读不出 → 黄字带 nx_unpack 的 stderr 末几行；⑤ 新款没在表里 → 款名 t<程序号小写>
 #   ⑭ 原件挪走、原位置留软链（10-26 维护者把 Downloads 原件挪外置盘）：本体是指向别处文件的软链、两份更新在软链目录里 → 认出结果同 ①（3 个包）；
 #      pack/srcs.sh 的 src_ids 也列出这 3 个，大小取目标的（2048 字节），不是软链本身
 #   ⑥ 自签：现编的小 App + 内嵌库 → 签名里的权限恰好只有提高内存上限、内嵌库也签上、codesign 严格校验过；⑥c 孤儿 ._ 附属文件签名前删掉
@@ -52,7 +52,7 @@ mk g3 g3/a32.nsp; o=$(OC "$T/g3"); ck "③ 32 位程序 → 红" 'grep -q "只�
 # 本体 32 位、最新更新 64 位（马车8 1.0 → 4.0.1）：按更新判、不拒；更新读不出指令集（unknown）才退回看本体、照样拒
 mk g3u g3u/a32.nsp g3u/a32upd.nsp; o=$(OC "$T/g3u"); ck "③b 本体 32 位 + 更新 64 位 → 不拒（实得：$(grep -E '①|🔴' <<< "$o" | cut -c1-120 | tr '\n' ' ')）" '! grep -q "只跑 AArch64" <<< "$o" && grep -q "认出：Old" <<< "$o"'
 mk g3k g3k/a32.nsp g3k/a32unk.nsp; o=$(OC "$T/g3k"); ck "③c 本体 32 位 + 更新指令集不明 → 按本体拒" 'grep -q "只跑 AArch64" <<< "$o"'
-mk g4 g4/upd1.nsp g4/dlc.nsp; o=$(OC "$T/g4"); ck "④ 没有本体 → 红 0 款" 'grep -q "实际 0 款" <<< "$o"'
+mk g4 g4/upd1.nsp g4/dlc.nsp; o=$(OC "$T/g4"); ck "④ 没有本体 → 红「缺游戏本体」并点名更新 / DLC（实得：$(grep 🔴 <<< "$o" | cut -c1-200)）" 'grep "🔴 缺游戏本体：这个文件夹里只有" <<< "$o" | grep -q "的更新（v.*DLC 1 个"'
 # ④b 内容清单读不出（#2790）：黄字带上 nx_unpack 的 stderr 末几行（期望手写：假工具吐的两行原样出现在同一行黄字里）
 mk g4b g4b/badkey.nsp; o=$(OC "$T/g4b"); ck "④b 读不出内容清单 → 黄字带 nx_unpack 原因（实得：$(grep "读不出内容清单" <<< "$o" | cut -c1-200)）" \
   'grep "读不出内容清单，跳过" <<< "$o" | grep -q "缺密钥 key_area_key_application_15（原件要求系统 22.5.0）"'
