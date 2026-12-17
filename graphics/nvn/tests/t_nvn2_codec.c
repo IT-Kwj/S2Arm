@@ -1019,6 +1019,30 @@ int main(int argc, char **argv) {
         printf("AV1 追帧报给出图节奏的帧数：关 %u、开 %u（期望相同：丢掉的帧也报）\n", reported[0], reported[1]);
         CHECK(reported[0] == reported[1] && reported[0] >= 5);
         setenv("S2A_VIDEO_CATCHUP", "0", 1);
+        // 追帧·片源晚到（#3278）：开局卡住 300 ms，游戏的时钟从卡完才起（比 Start 晚）。游戏按自己的时钟送包（每 8 帧的片源时间一次送 8 包）、每 20 ms 取一格放一格，
+        //   片源相隔 20 ms：落后在片源送得晚、不在游戏取帧，追帧不该丢。原先按 Start 锚，每批 8 包解出来全都过时，丢到只剩每批 2–3 帧（实机 7101 帧丢 6193）
+        {
+            setenv("S2A_VIDEO_CATCHUP", "1", 1);
+            rig r; rig_up(&r, &AV1, 96, 64); uint64_t id;
+            usleep(300000);
+            struct timespec t0; clock_gettime(CLOCK_MONOTONIC, &t0);
+            enum { N = 32, B = 8 }; const int64_t P = 20000000;
+            int sent = 0, got = 0, mono = 1, eos_seen = 0; int64_t last = -1;
+            for (int k = 0; k < N + 8 && !eos_seen; k++) {
+                for (;;) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); if ((t.tv_sec - t0.tv_sec) * 1000000000ll + (t.tv_nsec - t0.tv_nsec) >= (int64_t)k * P) break; usleep(1000); }
+                if (k % B == 0) for (int b = 0; b < B && sent < N; b++, sent++)
+                    CHECK(((f_sub)E(AV1.sub))(&id, r.obj, ts_av1[sent % 6], ts_av1_n[sent % 6], (int64_t)sent * P, sent == N - 1) == 0);
+                sync_h h; uint32_t idx = take(&r, &AV1, &spev, &h);
+                uint16_t w, hh, w2, h2; int64_t pts; uint8_t eos;
+                CHECK(((f_props)E(AV1.props))(&w, &hh, &w2, &h2, &pts, &eos, r.obj, idx) == 0);
+                if (eos) eos_seen = 1; else { got++; mono &= pts > last; last = pts; }
+                ((f_rel)E(AV1.rel))(r.obj, idx, 0, 0);
+            }
+            printf("AV1 追帧·片源晚到（开局卡 300 ms、游戏按自己的时钟每 8 帧送一批包、每 20 ms 取一格）：交出 %d 帧（片源 %d 帧），时间戳递增 %d，结束标记 %d\n", got, N, mono, eos_seen);
+            CHECK(eos_seen && mono && got >= N - 2);   // 第一批到时最多丢 2 帧；之后不丢
+            rig_down(&r, &AV1);
+            setenv("S2A_VIDEO_CATCHUP", "0", 1);
+        }
         unsetenv("S2A_AV1_SOFT");
     } else printf("AV1 强制软解 / 整条路径：宿主没链 dav1d 垫片（本机走 AV1 硬解路线），两段跳过\n");
 
