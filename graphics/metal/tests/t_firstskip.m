@@ -1,8 +1,9 @@
 // 首遇不阻塞单测（gal_prog.m gal_prog_get_draw，10-21 首局根治 A 层）：程序首遇现编没编完时，这次绘制跳过、不等，计数 +1；编完后下一次照常画。
 // 程序用手写 SPIR-V（tests/t_fbr_vsp + t_fbr_pat，与 t_fbfetch 同一份）：顶点铺满、片元出像素中心渐变 (x+0.5)/32、(y+0.5)/32、0.5、1。
 // 确定性：新的空着色器持久缓存目录（必须现编）+ nxgal_test_xc_hold_slots(1) 占住现编槽位 + NXGAL_FIRST_BOOST=0（作业拿不到槽、首遇加速不开）→ 第一次绘制时作业一定没编完。
-// 期望（手算）：① 占住时画一次：跳过计数 +1、目标保持清屏值 0、绘制调用当场返回（< 50 ms）；② 放开、等程序编完后再画：计数不变、目标 = 渐变（±1）。
-// 反证：不设 NXGAL_FIRST_SKIP（缺省阻塞）时 ① 会一直等槽位——本单测不跑那条（会卡死），由「① 当场返回」这一项代证。
+// 期望（手算）：① 占住时画一次：跳过计数 +1、目标保持清屏值 0、绘制调用返回；② 放开、等程序编完后再画：计数不变、目标 = 渐变（±1）。
+// 「当场返回」不量墙钟：① 期间现编槽位一直占着、作业编不了，阻塞的绘制永远回不来——返回了且跳过计数 +1 就是没等。
+// 反证（12-17 墙钟普查负对照实跑）：NXGAL_FIRST_SKIP=0（缺省阻塞）→ ① 跳过计数 +0、目标被画满，红。
 #import <Metal/Metal.h>
 #include "../gal_abi.h"
 #include "../gal_internal.h"
@@ -80,7 +81,7 @@ int main(int argc, char **argv) {
     int nz1 = 0; for (int i = 0; i < 4096; i++) nz1 += a1[i] != 0;
     CHECK(g_first_skips - s0 == 1, "① 跳过计数期望 +1，实得 +%llu", (unsigned long long)(g_first_skips - s0));
     CHECK(nz1 == 0, "① 目标期望保持清屏值 0（没画），实得 %d 字节非 0", nz1);
-    CHECK(ms1 < 50, "① 绘制调用期望当场返回（< 50 ms），实得 %.1f ms", ms1);
+    printf("  · ① 绘制调用用时 %.1f ms（只记录：占着槽位还能返回、跳过计数 +1 就证明没等编译；12-17 墙钟普查删了 < 50 ms 上沿）\n", ms1);
     nxgal_test_xc_hold_slots(0);
     int st = 2; for (int i = 0; i < 500 && (st = nxgal_prog_status(P, 0)) == 2; i++) usleep(10000);
     CHECK(st == 0, "放开后程序期望编完（状态 0），实得 %d", st);

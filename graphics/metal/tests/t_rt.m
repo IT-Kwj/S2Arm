@@ -4,7 +4,9 @@
 //   ③ 下限：120 帧都 0.1 ms → 1.0
 //   ④ 缺省关（NXGAL_RT 未设）：tick 不声明
 //   ⑥ 尖峰窗口（有 1 帧超封顶）不重声明；⑦ 调低要连续 3 个低窗口（10-24 马车8 真机计算量 7.9 ~ 15.0 来回跳）
-//   ⑤ 开（NXGAL_RT=1）：第一次 tick 按 2 ms 起步声明；之后每帧烧约 5 ms CPU、跑满 120 帧 → 按窗口重声明，计算量落在 [5.5, 9] ms
+//   ⑤ 开（NXGAL_RT=1）：第一次 tick 按 2 ms 起步声明；之后每帧 5 ms CPU、跑满 120 帧 → 按窗口重声明，计算量 max(1.25 × 5, 1.1 × 5) = 6.25 ms
+//   CPU 时间由注入时钟给（gal_rt_test_clock，每帧加确定的毫秒数）：12-17 墙钟普查前是真烧 CPU、按 [5.5, 9] / < 2.5 ms 判，门禁机负载高时实测漂出区间误红。
+//   反证：gal_rt_tick 不用注入时钟（读真 CPU 时间）→ 每帧几乎 0 ms，计算量落到下限 1.0，⑤ 红
 #import <Foundation/Foundation.h>
 #include "../gal_internal.h"
 #include <math.h>
@@ -15,15 +17,18 @@
 
 static int g_fail, g_checks;
 #define CHECK(cond, ...) do { g_checks++; if (!(cond)) { g_fail++; printf("  ✗ " __VA_ARGS__); printf("\n"); } else { printf("  ✓ " __VA_ARGS__); printf("\n"); } } while (0)
-static void burn_ms(double ms) { uint64_t t0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); volatile double x = 0; while (clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - t0 < (uint64_t)(ms * 1e6)) x += 1; }
+static uint64_t g_fake_ns = 1;   // 注入的本线程 CPU 时间（纳秒；从 1 起：0 在 gal_rt_tick 里表示「还没取过」）
+static uint64_t fake_clock(void) { return g_fake_ns; }
+static void burn_ms(double ms) { g_fake_ns += (uint64_t)(ms * 1e6 + 0.5); }   // 这一帧用了 ms 毫秒 CPU
 
 static int run_on(void) {   // ⑤：开关是进程级缓存，所以在子进程里带 NXGAL_RT=1 跑
+    gal_rt_test_clock = fake_clock;
     gal_rt_tick(16.67);
     int d1 = (int)g_rt_stat.declares;
     for (int f = 0; f <= GAL_RT_WIN; f++) { burn_ms(5.0); gal_rt_tick(16.67); }
     double c = g_rt_stat.last_comp_ms;
     CHECK(d1 == 1, "⑤ 第一次 tick 起步声明 1 次，实得 %d", d1);
-    CHECK(g_rt_stat.declares == 2 && c >= 5.5 && c <= 9.0, "⑤ 每帧约 5 ms 跑满 120 帧后重声明：声明 %llu 次（期望 2）、计算量 %.2f ms（期望 5.5–9）", (unsigned long long)g_rt_stat.declares, c);
+    CHECK(g_rt_stat.declares == 2 && fabs(c - 6.25) < 1e-6, "⑤ 每帧 5 ms 跑满 120 帧后重声明：声明 %llu 次（期望 2）、计算量 %.4f ms（期望 6.25）", (unsigned long long)g_rt_stat.declares, c);
     // ⑥ 尖峰窗口：120 帧里有 1 帧烧 16 ms（> 封顶 0.9 × 16.67 = 15.0），其余 5 ms → 声明不动、记尖峰窗口 1
     uint64_t d0 = g_rt_stat.declares; double c0 = g_rt_stat.last_comp_ms;
     for (int f = 0; f < GAL_RT_WIN; f++) { burn_ms(f == 60 ? 16.0 : 5.0); gal_rt_tick(16.67); }
@@ -35,7 +40,7 @@ static int run_on(void) {   // ⑤：开关是进程级缓存，所以在子进�
         uint64_t dd = g_rt_stat.declares;
         for (int f = 0; f < GAL_RT_WIN; f++) { burn_ms(1.0); gal_rt_tick(16.67); }
         if (w < 4) CHECK(g_rt_stat.declares == dd, "⑦ 第 %d 个低窗口不降（声明 %llu → %llu）", w, (unsigned long long)dd, (unsigned long long)g_rt_stat.declares);
-        else CHECK(g_rt_stat.declares == dd + 1 && g_rt_stat.last_comp_ms < 2.5, "⑦ 第 4 个窗口（第 3 个连续低窗口）才降：声明 +%llu（期望 1）、计算量 %.2f ms（期望 < 2.5）", (unsigned long long)(g_rt_stat.declares - dd), g_rt_stat.last_comp_ms);
+        else CHECK(g_rt_stat.declares == dd + 1 && fabs(g_rt_stat.last_comp_ms - 1.25) < 1e-6, "⑦ 第 4 个窗口（第 3 个连续低窗口）才降：声明 +%llu（期望 1）、计算量 %.4f ms（期望 max(1.25 × 1, 1.1 × 1) = 1.25）", (unsigned long long)(g_rt_stat.declares - dd), g_rt_stat.last_comp_ms);
     }
     return g_fail ? 1 : 0;
 }
