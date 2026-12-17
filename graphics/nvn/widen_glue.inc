@@ -422,7 +422,7 @@ static void wd_reaspect_to(int sw, int sh) {
     memset(g_wd_last, 0, sizeof g_wd_last); memset(g_wd_b, 0, sizeof g_wd_b); memset(g_wd_bound, 0, sizeof g_wd_bound); memset(g_wd_had, 1, sizeof g_wd_had);
     g_wd_c0 = 0; g_wd_d0 = ~0ull;
     if (m != S2A_WIDEN_OFF && !g_wd_sh) { g_wd_sh = s2a_widen_shader(0, NULL, 0); g_wd_sh_push = s2a_widen_shader(0, NULL, S2A_WIDEN_SH_PUSH); }
-    g_wd = m == S2A_WIDEN_OFF ? 0 : m; g_wd_restore = was > 0 && g_wd == 0;
+    g_wd = m == S2A_WIDEN_OFF ? 0 : m; g_wd_restore = (was > 0 || g_wd_restore) && g_wd == 0;
     pthread_mutex_unlock(&g_wd_mu);
     g_wd_reaspects++; g_args_dirty[0] = g_args_dirty[1] = 1;
     MLOG("S2Arm widen: screen changed to %dx%d at present %llu: core mode %d → %d, k %.4f ky %.4f; render targets are refitted to the new size as they are next used",
@@ -766,13 +766,19 @@ static int wd_tex_scales(const NvShader *fs, float tk, uint8_t *ix, float *v, fl
 //   ② 写了放宽图像、派发按像素铺：X 组数补到放宽宽度（s2a_widen_groups_x）；不按像素铺的照原样派、计数
 //   ③ 计算阶段常量槽交给核心（同绘制 ②），s2a_widen_dispatch 定改写，出数进 g_wd_gpu[5]（encode_args 绑改写副本）
 static void wd_dispatch(NvShader *cs, uint32_t *gx, uint32_t *gy, int indirect) {   // gy：窄屏加高的图像同样补 Y 组数
-    if (wd_on() <= 0 || !cs) return;
+    if (!cs) return;
+    int wd = wd_on();
+    if (wd <= 0 && !g_wd_restore) return;
     tex_t im[8]; int nim = 0;
     rmu_lock();
     for (int i = 0; i < cs->rf.nb && nim < 8; i++) { const nvn_rbind *b = &cs->rf.b[i]; if (b->kind != NVN_RB_IMG || b->reg >= 32) continue;
         int tid = (int)(S.img[5][b->reg] & 0xfffff);
         if (tid >= 0 && tid < g_ntreg && g_treg[tid].ok && g_treg[tid].t.serial) im[nim++] = g_treg[tid].t; }
     rmu_unlock();
+    if (wd <= 0) {   // 换回 16:9（g_wd_restore）：纯计算写的存储图像同样按原尺寸精确适配（同 wd_widen_rts / wd_widen_resolve_dst）
+        for (int i = 0; i < nim; i++) { id<MTLTexture> mt = tex_mtl(&im[i]); if (mt && (rs_cw(mt) != im[i].d.width || rs_ch(mt) != im[i].d.height)) tex_resize(&im[i], im[i].d.width, im[i].d.height, 1); }
+        return;
+    }
     int on_wide = 0, nx = -1, ny = -1;
     uint32_t wide_ser[8]; int nwide = 0;
     for (int i = 0; i < nim; i++) {
