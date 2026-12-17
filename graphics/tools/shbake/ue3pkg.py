@@ -99,9 +99,10 @@ def need(dirs):
     return None
 
 
-if __name__ == '__main__':   # ue3pkg.py need <目录>…：有按块压缩的 UE3 式包（块要游戏自带 Oodle 解码器）→ 打印第一个、退 0；没有退 1（pack/decoder_need.sh 用）
+if __name__ == '__main__':   # ue3pkg.py need <目录>…：有按块压缩的 UE3 式包（块要游戏自带 Oodle 解码器）→ 打印第一个、退 0；没有退 1；判不了退 2（pack/decoder_need.sh、pack/stage_extract.sh 进键用）
     import sys
     if len(sys.argv) < 3 or sys.argv[1] != 'need': print('用法：ue3pkg.py need <目录>…', file=sys.stderr); sys.exit(2)
-    r = need(sys.argv[2:])
+    try: r = need(sys.argv[2:])
+    except Exception as e: print(f'ue3pkg need 失败：{type(e).__name__}: {e}', file=sys.stderr); sys.exit(2)   # 判不了 ≠ 没有：调用方按退出码分（pack/stage_extract.sh 进键）
     if r: print(f'{r}：UE3 式包按块压缩（Oodle，要游戏自带解码器）')
     sys.exit(0 if r else 1)
