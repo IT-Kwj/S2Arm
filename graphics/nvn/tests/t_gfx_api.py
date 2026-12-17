@@ -200,7 +200,7 @@ with tempfile.TemporaryDirectory() as d:
     open(os.path.join(ex, 'main'), 'wb').write(b'NSO0' + bytes(1048576 - 4 - 0x80))
     open(os.path.join(d, 'romfs.std'), 'wb').write(bytes(524288))
     keep = sys.modules.get('nso_syms')
-    for syms, want_tail in (([], '、ExeFS 模块 main main.npdm、本体解出共 1.50 MB'), ([('_ZN2nn2os10SleepThreadE', 0, 0)], '、ExeFS 模块 main main.npdm、nn 命名空间 os×1、其余导入（前 30）无')):
+    for syms, want_tail in (([], '、ExeFS 模块 main main.npdm、本体解出共 1.50 MB（不到 16 MB：只剩外壳）'), ([('_ZN2nn2os10SleepThreadE', 0, 0)], '、ExeFS 模块 main main.npdm、nn 命名空间 os×1、其余导入（前 30）无')):
         sys.modules['nso_syms'] = types.SimpleNamespace(load=lambda p: b'', dynsyms=lambda img, s=syms: s)
         try:
             got_api, got_why = classify(features(ex, os.path.join(d, 'romfs')))
@@ -209,5 +209,21 @@ with tempfile.TemporaryDirectory() as d:
             else: sys.modules['nso_syms'] = keep
         ok = got_api == 'unknown' and got_why.endswith(want_tail); fails += not ok; CASES.append(None)
         print(f'  {"过" if ok else "败"} main 导入 {len(syms)} 个：依据尾部期望 {want_tail!r}，得 {got_why[-80:]!r}')
+# #3274：main 导入 0 个、本体却解出 20 MB（RomFS 镜像 19 MB，稀疏文件）→ 依据只记大小、不带「只剩外壳」（静态链接的完整本体不是外壳）。期望手写
+with tempfile.TemporaryDirectory() as d:
+    ex = os.path.join(d, 'exefs'); os.mkdir(ex)
+    open(os.path.join(ex, 'main.npdm'), 'wb').write(b'META' + bytes(8) + struct.pack('<I', 1) + bytes(0x70))
+    open(os.path.join(ex, 'main'), 'wb').write(b'NSO0' + bytes(1048576 - 4 - 0x80))
+    with open(os.path.join(d, 'romfs.std'), 'wb') as h: h.truncate(19 * 1048576)
+    keep = sys.modules.get('nso_syms')
+    sys.modules['nso_syms'] = types.SimpleNamespace(load=lambda p: b'', dynsyms=lambda img: [])
+    try:
+        got_api, got_why = classify(features(ex, os.path.join(d, 'romfs')))
+    finally:
+        if keep is None: sys.modules.pop('nso_syms', None)
+        else: sys.modules['nso_syms'] = keep
+    want_tail = '、ExeFS 模块 main main.npdm、本体解出共 20.00 MB'
+    ok = got_api == 'unknown' and got_why.endswith(want_tail) and '只剩外壳' not in got_why; fails += not ok; CASES.append(None)
+    print(f'  {"过" if ok else "败"} main 导入 0 个、本体 20 MB：依据尾部期望 {want_tail!r}、不带「只剩外壳」，得 {got_why[-80:]!r}')
 print(f'✓ t_gfx_api：{len(CASES)} 例全过' if not fails else f'✗ t_gfx_api：{fails} 例不符')
 sys.exit(1 if fails else 0)
