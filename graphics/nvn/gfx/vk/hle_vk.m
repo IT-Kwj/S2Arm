@@ -2627,10 +2627,14 @@ VK(vkGetSwapchainImagesKHR, VkResult, VkDevice d, VkSwapchainKHR sc, uint32_t *n
     uint32_t k = umin(*n, sc->n); memcpy(out, sc->img, k * sizeof *out); *n = k; return k < sc->n ? VK_INCOMPLETE : VK_SUCCESS;
 }
 static uint64_t g_next_acq;   // pacing without the display link: the earliest time of the next acquire (one frame period after the previous one)
+// 节拍器只读计数（graphics/nvn/tests/t_fps_limit.m 按节拍器自己的决定判，同 hle_nvn.c s2a_nvn_pace_stats）：取图里做过节拍决定的次数、最近一次的周期
+static _Atomic uint64_t g_vk_pace_n, g_vk_pace_period;
+void s2a_vk_pace_stats(uint64_t *n, uint64_t *period_ns) { *n = atomic_load_explicit(&g_vk_pace_n, memory_order_relaxed); *period_ns = atomic_load_explicit(&g_vk_pace_period, memory_order_relaxed); }
 VKB(vkAcquireNextImageKHR, VkResult, VkDevice d, VkSwapchainKHR sc, uint64_t timeout, VkSemaphore sem, VkFence f, uint32_t *idx) {
     (void)d; (void)timeout; (void)sem;
     uint32_t i = sc->next++ % sc->n;
     uint64_t period = nvn_fps_period_ns(1000000000ull / (uint64_t)nvn_be_fps_target()), now = now_ns();
+    atomic_fetch_add_explicit(&g_vk_pace_n, 1, memory_order_relaxed); atomic_store_explicit(&g_vk_pace_period, period, memory_order_relaxed);
     // Paced by the display link when it runs, as NVN's acquire (hle_nvn.c nvnWindowAcquireTexture): FIFO presents one frame per vsync. A clock of our own drifts against the screen:
     // Super Mario Galaxy 2 on an iPhone put two frames into some display-link ticks and none into others (about one tick in seven), and on a Mac window it ran at 30 fps
     if (nvn_be_link_active() && nvn_be_link_wait_tick((int)(60 / nvn_be_fps_target()), 2 * period)) g_next_acq = now_ns() + period;

@@ -41,9 +41,10 @@ int dm_focus_now(void);
 uint64_t dm_focus_in_since(void);
 uint64_t now_ns(void);
 uint64_t s2a_nvn_pace_waits_self(void);   // hle_nvn.c 只读计数：本线程进入节拍等待（限帧睡眠 / 等显示链接拍）的次数
-void s2a_nvn_pace_stats(uint64_t *n, uint64_t *period_ns);   // hle_nvn.c 只读计数：取图里节拍器做过决定的次数、最近一次的节拍周期
+void s2a_nvn_pace_stats(uint64_t *n, uint64_t *period_ns);
+void s2a_vk_pace_stats(uint64_t *n, uint64_t *period_ns);   // hle_vk.m 只读计数：取图（vkAcquireNextImageKHR）里节拍器做过决定的次数、最近一次的周期   // hle_nvn.c 只读计数：取图里节拍器做过决定的次数、最近一次的节拍周期
 void s2a_gl_pace_stats(uint64_t out[5]);   // egl.m 只读计数：交换锁自己时钟一支的排拍次数 / 周期 / 多跨的刻度 / 真睡 / 单次最长要睡
-static uint64_t gl_pace0[5], gl_pace1[5], nv_pace0, nv_pace1, nv_period;   // 计时窗口（第 48 帧到第 48+samples 帧）两端的读数
+static uint64_t gl_pace0[5], gl_pace1[5], nv_pace0, nv_pace1, nv_period, vk_pace0, vk_pace1, vk_period;   // 计时窗口（第 48 帧到第 48+samples 帧）两端的读数
 
 static int checked, failed, interval, windowed, check_hud, dynamic, return_one, deactivate, samples = 60;
 static int focus_probe, focus_lost, focus_restored, stall_probe, flap;
@@ -97,7 +98,8 @@ static void window_state(int phase, int frame) {
 }
 static void mark(int frame) {
     if (frame >= 48) stamp[frame - 48] = clock_s();
-    if (frame == 48 || frame == 48 + samples) { uint64_t p; s2a_nvn_pace_stats(frame == 48 ? &nv_pace0 : &nv_pace1, &p); if (frame > 48) nv_period = p; s2a_gl_pace_stats(frame == 48 ? gl_pace0 : gl_pace1); }
+    if (frame == 48 || frame == 48 + samples) { uint64_t p; s2a_nvn_pace_stats(frame == 48 ? &nv_pace0 : &nv_pace1, &p); if (frame > 48) nv_period = p; s2a_gl_pace_stats(frame == 48 ? gl_pace0 : gl_pace1);
+        s2a_vk_pace_stats(frame == 48 ? &vk_pace0 : &vk_pace1, &p); if (frame > 48) vk_period = p; }
     if (windowed && frame == 48) nvn_be_link_sample(&link_start_n, &link_start_ns);
     if (windowed && frame == 48 + samples) nvn_be_link_sample(&link_end_n, &link_end_ns);
     if (windowed && (frame == 47 || frame == 48 + samples)) window_state(0, frame);
@@ -498,6 +500,15 @@ static void run(void) {
             uint64_t want = (uint64_t)(target_ms * 1e6 + .5), n = nv_pace1 - nv_pace0;
             CHECK(n == (uint64_t)samples, "nvn 原生节拍：计时窗口 %d 帧里节拍器做过决定 %llu 帧（期望每帧都做）", samples, (unsigned long long)n);
             CHECK(nv_period + 1000 >= want && nv_period <= want + 1000, "nvn 原生节拍：节拍器用的周期 %llu ns，期望 %.3f ms", (unsigned long long)nv_period, target_ms);
+            CHECK(mean >= target_ms * .90, "%s 真实时钟：%d 周期 %.3f ms、均值 %.3f ms；期望 ≥ %.3f ms 的九成（只判下沿，上沿看节拍器读数）", frontend, samples, elapsed_ms, mean, target_ms);
+            if (slow_ms()) CHECK(mean > target_ms * 1.30, "慢调度注入生效：每帧多花 %d ms，均值 %.3f ms > %.3f ms（旧墙钟上沿判据在这里会红）", slow_ms(), mean, target_ms * 1.30);
+        } else if (target_ms > 0 && !strcmp(frontend, "vk") && !nvn_be_link_active()) {
+            // VK 取图里的节拍器（hle_vk.m vkAcquireNextImageKHR，没有显示链接时自己睡到下一拍）：同上 NVN 那支按节拍器自己的决定判
+            //   （12-17 门禁机负载下 vk fps60 itv1 hz60 均值 21.729 ms > 1.3 倍上沿 21.667 ms 判红、复跑绿，守望派单）。
+            //   期望周期由参数算（目标帧率 → 周期，不读被测实现；留 1 µs 取整）；墙钟只留下沿（节拍器被拿掉时均值远低于周期）
+            uint64_t want = (uint64_t)(target_ms * 1e6 + .5), n = vk_pace1 - vk_pace0;
+            CHECK(n == (uint64_t)samples, "vk 节拍：计时窗口 %d 帧里节拍器做过决定 %llu 帧（期望每帧都做）", samples, (unsigned long long)n);
+            CHECK(vk_period + 1000 >= want && vk_period <= want + 1000, "vk 节拍：节拍器用的周期 %llu ns，期望 %.3f ms", (unsigned long long)vk_period, target_ms);
             CHECK(mean >= target_ms * .90, "%s 真实时钟：%d 周期 %.3f ms、均值 %.3f ms；期望 ≥ %.3f ms 的九成（只判下沿，上沿看节拍器读数）", frontend, samples, elapsed_ms, mean, target_ms);
             if (slow_ms()) CHECK(mean > target_ms * 1.30, "慢调度注入生效：每帧多花 %d ms，均值 %.3f ms > %.3f ms（旧墙钟上沿判据在这里会红）", slow_ms(), mean, target_ms * 1.30);
         } else CHECK(target_ms ? mean >= target_ms * .90 && mean <= target_ms * 1.30 : mean < 5,
