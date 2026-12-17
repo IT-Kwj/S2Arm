@@ -1960,8 +1960,8 @@ static int pool_reclaim_run(int budget_pm) {
       CHECK(up >= 1 && fresh);   // 换回后按游戏内存整张重传（新字节）
       nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK); }
     rp_tex_reclaim_clock = RC_T0 + 30 * RC_S;
-    { nvn_be_sub_begin();
-      nvn_gpu_tex pb = t ? nvn_gpu_view_texture(t->views[2]) : NULL;
+    { nvn_gpu_tex pb = t ? nvn_gpu_view_texture(t->views[2]) : NULL;   // 上一笔提交取到的表：在本笔 sub_begin 之前读（sub_begin 开头的回收换替身、释放旧视图，之后再读这张旧表是用已释放的视图）
+      nvn_be_sub_begin();
       t = rp_pool_table(&g_fake_cmd, 0, 0, 8, dtt, 0, &why);
       nvn_gpu_tex p3 = t ? nvn_gpu_view_texture(t->views[2]) : NULL, q3 = t ? nvn_gpu_view_texture(t->views[3]) : NULL;
       CHECK(p3 && p3 != pb && p3->d.d.width == 64 && q3 == q0);   // P 再换替身，Q 要原尺寸不换
