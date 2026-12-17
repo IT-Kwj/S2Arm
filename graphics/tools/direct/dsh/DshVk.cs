@@ -422,6 +422,7 @@ namespace S2A.Dsh
                 var (j, _) = c.JobFor(stage, code, ctl);
                 if (stage == "cs") j["ordered_hmma"] = true;
                 if (storageWindow) j["storage_window_mask"] = true;
+                j["pool_mark"] = true;   // 整池读记已读标记（dmsh_xlate Accessor.CreateS2APoolMarkBinding）：回放按它只建读到的贴图（rp_res.c 读到才建）、判副本闲置
                 c.TranslateFirst(j);
                 string spv = Path.Combine(w, key + ".spv");
                 if (stage == "vs")

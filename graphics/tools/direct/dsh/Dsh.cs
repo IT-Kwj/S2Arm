@@ -887,7 +887,14 @@ namespace S2A.Dsh
         internal const int POOL_HEAD = 16;   // = nvn_refl.h DMSH_POOL_HEAD：池表头 = 上界 n（uint）、4 字节空、已读位图的 GPU 地址（ulong）；元素 0 从这里起，每项 8 字节资源号
         internal const string POOL_MARK = "template<typename P> static inline __attribute__((always_inline)) uint dm_pool_mark(constant P* p, uint i)\n{\n"
             + "    device uint* w = reinterpret_cast<device uint*>(p->seen) + (i >> 5);\n    uint b = 1u << (i & 31u);\n"
-            + "    if (!(*w & b)) atomic_fetch_or_explicit(reinterpret_cast<device atomic_uint*>(w), b, memory_order_relaxed);\n    return i;\n}\n\n";
+            + "    if (!(*w & b)) atomic_fetch_or_explicit(reinterpret_cast<device atomic_uint*>(w), b, memory_order_relaxed);\n    return i;\n}\n\n"
+            // 按原尺寸读（.read / 取尺寸 / 写，或看不出是采样的用法）：已读位之外，再在同一缓冲 POOL_EXACT_OFF 之后的「要原尺寸」位图里置位——宿主回收时不给它换尾段替身（nvn_mtl.m pool_exact）
+            + "template<typename P> static inline __attribute__((always_inline)) uint dm_pool_mark_x(constant P* p, uint i)\n{\n"
+            + "    device uint* w = reinterpret_cast<device uint*>(p->seen + " + POOL_EXACT_OFF + "ul) + (i >> 5);\n    uint b = 1u << (i & 31u);\n"
+            + "    if (!(*w & b)) atomic_fetch_or_explicit(reinterpret_cast<device atomic_uint*>(w), b, memory_order_relaxed);\n    return dm_pool_mark(p, i);\n}\n\n";
+        internal const string POOL_EXACT_OFF = "2228224";   // = nvn_refl.h DMSH_POOL_EXACT_OFF：已读位图整块（(1 + 16 张表) × 2^20 / 32 字 × 4 字节）之后
+        // 采样读（.sample / .sample_compare / .gather / .gather_compare，可套一层 spvDepthCast）：换成尾段替身只是糊，只置已读位；其余用法都按要原尺寸置位
+        static readonly Regex s_poolSampled = new(@"^\)?\.(?:sample|sample_compare|gather|gather_compare)\(", RegexOptions.CultureInvariant);
         static readonly Regex s_poolArr = new(@"^(\s*)array<(.+), (\d+)> (\w+) \[\[\s*id\(", RegexOptions.Multiline | RegexOptions.CultureInvariant);
         static readonly Regex s_poolMember = new(@"^(\s*)(.+?)\s+(\w+)\s*\[\[\s*id\((\d+)\)\s*((?:,[^\]]*)?)\]\];", RegexOptions.Multiline | RegexOptions.CultureInvariant);
         static readonly Regex s_poolOwnSide = new(@"\bdiscard_fragment\b|\[\[\s*depth\(|\[\[\s*sample_mask\s*\]\]|\[\[\s*stencil\s*\]\]|\.write\(|\batomic_\w+_explicit\b|^\s*device\s", RegexOptions.Multiline | RegexOptions.CultureInvariant);
@@ -1042,7 +1049,9 @@ namespace S2A.Dsh
                         depth += src[j] == '[' ? 1 : src[j] == ']' ? -1 : 0; j++;
                     }
                     string bs = m.Groups[1].Value + "." + nm, index = "min(uint(" + src[(m.Index + m.Length)..(j - 1)] + "), " + bs + "->n)";
-                    sb.Append(src, pos, m.Index - pos).Append("(&").Append(bs).Append("->e[0])[").Append(el == "sampler" ? index : "dm_pool_mark(" + bs + ", " + index + ")").Append(']');
+                    var after = s_poolSampled.Match(src, j, Math.Min(24, src.Length - j));
+                    bool sampled = after.Success && (after.Value[0] == '.' || src.AsSpan(0, m.Index).EndsWith("spvDepthCast(", StringComparison.Ordinal));
+                    sb.Append(src, pos, m.Index - pos).Append("(&").Append(bs).Append("->e[0])[").Append(el == "sampler" ? index : (sampled ? "dm_pool_mark(" : "dm_pool_mark_x(") + bs + ", " + index + ")").Append(']');
                     pos = j;
                 }
                 src = sb.Append(src, pos, src.Length - pos).ToString();
@@ -1398,7 +1407,7 @@ namespace S2A.Dsh
                     edited.Insert(sample.Groups["end"].Index, ", gradient2d(s2a_atlas_dx, s2a_atlas_dy)");
                 string uv = $"float2({x.Groups[2].Value}, {y.Groups[2].Value}) * {x.Groups[3].Value}";
                 edited.Insert(branch, $"\n    float2 s2a_atlas_dx = dfdx({uv});\n    float2 s2a_atlas_dy = dfdy({uv});");
-                return src[..start] + edited.ToString() + src[end..];
+                return $"{src.AsSpan(0, start)}{edited}{src.AsSpan(end)}";
             }
             return src;
         }
@@ -1452,10 +1461,10 @@ namespace S2A.Dsh
                 be.Put(st, i, head + string.Join(", ", na) + ")"); n++;
             }
             if (n == 0) return src;
-            src = src[..b0] + be.Text() + src[(b1 + 1)..];
+            src = $"{src.AsSpan(0, b0)}{be.Text()}{src.AsSpan(b1 + 1)}";
             var nb = Search(@"struct spvDescriptorSetBuffer0\s*\{(.*?)\};", src, RegexOptions.Singleline);   // 结构体在 main0 之前：位置没动
             int e = nb.Groups[1].Index + nb.Groups[1].Length;
-            return src[..e] + "    constant float* " + LB + " [[id(" + nid + ")]];\n" + src[e..];
+            return $"{src.AsSpan(0, e)}    constant float* {LB} [[id({nid})]];\n{src.AsSpan(e)}";
         }
         /// <summary>main0 入口之前（辅助函数里）有经参数块贴图或采样器参数的采样：FsLb / FsRd 只改 main0，这类采样不加偏置、不进归约（审计 1101 18:00 P2-2）。
         /// SPIRV-Cross 把采样内联进 main0，11-01 动森真库 6031 支片元 / 计算一处都没有；没有读数前不改改写范围，出了就记一条反射笔记作读数</summary>
@@ -1521,7 +1530,7 @@ namespace S2A.Dsh
             }
             if (n == 0) return src;
             main = be.Text(); int p1 = b0 - ")\n{\n".Length;
-            return (guarded ? "" : RED_BEGIN) + src[..ent.Index] + (guarded ? SE_DECL + "\n" + SeHelp : RedHelp + "\n") + src[ent.Index..p1] + ", constant S2ASe* " + RED + " [[buffer(" + RED_SLOT + ")]]" + src[p1..b0] + main + src[(b1 + 1)..];
+            return $"{(guarded ? "" : RED_BEGIN)}{src.AsSpan(0, ent.Index)}{(guarded ? SE_DECL + "\n" + SeHelp : RedHelp + "\n")}{src.AsSpan(ent.Index, p1 - ent.Index)}, constant S2ASe* {RED} [[buffer({RED_SLOT})]]{src.AsSpan(p1, b0 - p1)}{main}{src.AsSpan(b1 + 1)}";
         }
         // 变体的辅助：表项 S2ASe（= nvn_red.h nvn_se_ent）、寻址折回 s2a_rw、取纹素 s2a_rt、边界色混合 s2a_bmix / s2a_bs、足迹归约 s2a_rs
         //   s2a_rs：采样器 LOD = clamp(lod + 偏置, 夹取)，> 0 用缩小过滤、否则放大过滤（l.z：缩小线性 1 + 放大线性 2 + mip 方式 × 4）；mip 无 → 第 0 级、最近 → ceil(l − 0.5) 一级、线性 → 小数时两级；
@@ -1605,12 +1614,11 @@ namespace S2A.Dsh
             string body = src[open..close].Replace("return out;",
                 "{ if (S2A_MSOFF_ON) out.s2a_smask = 0xffffffffu; if (S2A_AT_ON && !(" + pass + ")) discard_fragment(); return out; }");
             string prm = sig.Groups[2].Value, ext = (prm.Trim().Length > 0 ? ", " : "") + $"constant float* s2a_aref [[buffer({AREF_SLOT})]]";
-            string head = src[..sig.Index] + sig.Groups[1].Value + "fragment main0_out main0(" + prm + ext + ")\n{\n";
-            string outp = head + body + src[close..];
+            string outp = $"{src.AsSpan(0, sig.Index)}{sig.Groups[1].Value}fragment main0_out main0({prm}{ext})\n{{\n{body}{src.AsSpan(close)}";
             int se = outp.IndexOf("\nstruct main0_out\n{\n", StringComparison.Ordinal), sx = outp.IndexOf("\n};", se + 1, StringComparison.Ordinal);
-            outp = outp[..sx] + "\n    uint s2a_smask [[sample_mask, function_constant(S2A_MSOFF_ON)]];" + outp[sx..];
+            outp = $"{outp.AsSpan(0, sx)}\n    uint s2a_smask [[sample_mask, function_constant(S2A_MSOFF_ON)]];{outp.AsSpan(sx)}";
             int u2 = outp.IndexOf("using namespace metal;\n", StringComparison.Ordinal) + "using namespace metal;\n".Length;
-            return outp[..u2] + "\n" + FC_DECL + "\n" + outp[u2..];
+            return $"{outp.AsSpan(0, u2)}\n{FC_DECL}\n{outp.AsSpan(u2)}";
         }
 
         // ---- 片元输出类型由函数常量选（#427，11-19）：主入口 main0 再带两个可选常量，宿主建管线时按画布格式特化（nvn_mtl.m fs_atms_fn） ----
@@ -1663,7 +1671,7 @@ namespace S2A.Dsh
             members = R(@"^    float (\w+) \[\[depth\((\w+)\)\]\];$", RegexOptions.Multiline).Replace(members, m => { nd++; return $"    float {m.Groups[1].Value} [[depth({m.Groups[2].Value}), function_constant(S2A_DEPTH_ON)]];"; });
             members = R(@"^    (uint|int) (\w+) \[\[stencil\]\];$", RegexOptions.Multiline).Replace(members, m => { nd++; return $"    {m.Groups[1].Value} {m.Groups[2].Value} [[stencil, function_constant(S2A_STENCIL_ON)]];"; });
             string body = src[open..close].Replace("return out;", conv + "return out;");
-            return src[..eol] + FOUT_DECL + (nd > 0 ? "\n" + ND_DECL : "") + src[eol..g.Index] + members + src[(g.Index + g.Length)..open] + body + src[close..];
+            return $"{src.AsSpan(0, eol)}{FOUT_DECL}{(nd > 0 ? "\n" + ND_DECL : "")}{src.AsSpan(eol, g.Index - eol)}{members}{src.AsSpan(g.Index + g.Length, open - g.Index - g.Length)}{body}{src.AsSpan(close)}";
         }
 
         internal static string FsUvx(string src)
@@ -1706,7 +1714,7 @@ namespace S2A.Dsh
             body = Search(@"struct spvDescriptorSetBuffer0\s*\{(.*?)\};", src, RegexOptions.Singleline);
             long nid = NextId(body.Groups[1].Value) - 1;   // 同 FsLb：数组成员占 n 个 id、带第二属性的成员也算（原先取最大 id：数组排在最后时新成员撞它的第 2 个元素；审计 1101 18:00 P1-18 同族）
             int e1 = body.Groups[1].Index + body.Groups[1].Length, e2 = body.Index + body.Length;
-            return src[..e1] + "    constant float4* " + UVX + " [[id(" + (nid + 1) + ")]];\n" + src[e1..e2] + "\n\n" + UvxHelp + src[e2..];
+            return $"{src.AsSpan(0, e1)}    constant float4* {UVX} [[id({nid + 1})]];\n{src.AsSpan(e1, e2 - e1)}\n\n{UvxHelp}{src.AsSpan(e2)}";
         }
 
         // 同 dmsh_build.py vs_tf：缓冲 b 的各条依次按分量存，每个顶点 步长 / 4 个字
@@ -2243,6 +2251,7 @@ namespace S2A.Dsh
                 if (pool.Success) e.Set("kind", sampPool ? "samp_pool" : "tex_pool").Set("elem", pool.Groups[1].Value);   // 追不到槽的句柄读的池（PoolArrays；宿主 nvn_refl.h TEXP / SAMPP）
                 else if (HELPERS.TryGetValue(nm, out long hr)) e.Set("kind", "geometry").Set("reg", hr);
                 else if (nm == "support_buffer") e.Set("kind", "support");
+                else if (nm.EndsWith("_s2a_pmark", StringComparison.Ordinal)) e.Set("kind", "pmark");   // 整池贴图已读标记缓冲（S2APoolReadMark，只安卓 Vulkan 出库有；libpack_vk.c 出 poolMark）
                 else if (nm == UVX) e.Set("kind", "uvx");   // 宽屏 16:9 采样换算（FsUvx）
                 else if (nm == LB) e.Set("kind", "lb");   // #800 采样器偏置表（FsLb）
                 else if (nm == "gal_ubo_len") e.Set("kind", "ubolen");   // #1204 T1 常量缓冲界长表（gal_spvx.m 直连口径：uint[NVN 统一缓冲槽] = 绑定的 vec4 个数，宿主按当前绑定填）

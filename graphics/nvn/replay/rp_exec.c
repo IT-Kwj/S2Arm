@@ -724,6 +724,8 @@ void nvn_be_sub_begin(void) {
     nvn_gpu_err err = {0}; nvn_gpu_cmd_desc d = {g_occ_seg ? OCC_SLOTS : 0, "nvn submit"};
     g_cmd = NULL; g_pre = NULL; g_sub_serial++; g_seg_serial++; g_mid = 0; g_pass_cuts = 0; { uint64_t nd = 0, ns = 0; rp_draw_stats(&nd, &ns); g_split_base = nd; }
     if (!nvn_gpu_ok(nvn_gpu_cmd_begin(&d, &g_cmd, &err))) { g_cmd = NULL; static int said; if (!said++) red("开提交段失败（之后同样的失败不再逐条报）：%s", err.why); }
+    rp_res_tex_evict(g_cmd);   // 本段还没取用任何贴图：先按预算 / 余量放闲置的贴图副本、换替身、换回缺页的（rp_res.c；替身的拷贝录进主段开头，排在本次全部绘制之前；
+                               //   同线程开的窗口不挡本线程放句柄，后端等录了它的命令做完才真放）
     g_split_pass_thr = nvn_plat_flag("nvk_split_pass", rp_split_pass_draws); rp_pass_flags_refresh();
     g_split_idle_pass_thr = nvn_plat_flag("nvk_split_idle_pass", NVK_SPLIT_IDLE_PASS_DEFAULT);
     rp_dirty_all();   // 新段：已发给后端的状态全部重发；rp_S / rp_R 不动

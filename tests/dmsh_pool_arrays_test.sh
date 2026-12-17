@@ -18,6 +18,8 @@
 #   ⑩ 置位函数测位用普通读（device uint*，不用 atomic_load_explicit），只有没置位才原子或（11-13 照 nxnative 04811a63：原子读走共享缓存，同字像素排队）
 #   ⑪ 可写缓冲图像池（翻译器 20261118 起图像 / 贴图缓冲也出整池数组）：array<texture_buffer<float, access::write>, 2^20> 改成池指针、.write 前的下标也置位，
 #      着色器自己写图像（.write）→ 不加早测；反射 kind tex_pool、elem 带 access::write（宿主据此建可写图像表）；改写后 Metal 编过
+#   ⑫ 按原尺寸的用法另置位（12-16 整池按读回收：宿主只给采样读的贴图换尾段替身）：.read / .get_width / 写 → dm_pool_mark_x（置「要原尺寸」位后再置已读位），
+#      .sample 和套 spvDepthCast 的 .sample_compare → dm_pool_mark；dm_pool_mark_x 写在已读位图后 2228224 字节（= nvn_refl.h DMSH_POOL_EXACT_OFF）；改写后 Metal 编过
 # 旧代码反证：PoolArrays 不存在（dsh_cmp --fn 报未知函数），① ~ ⑨ 全不通；负对照（把改写里的 dm_pool_mark 去掉）→ ③ 不通。
 [ "$(uname -s)" = Darwin ] && command -v xcrun > /dev/null || { echo "dmsh_pool_arrays：要 macOS + Xcode（xcrun / Mac 框架 / Metal），本机 $(uname -s) 没跑（环境未就绪）"; exit 75; }   # 12-08 Linux 影子：需 Mac 声明
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); PY=${S2A_PY:-$HOME/.s2arm/venv/bin/python3}
@@ -97,6 +99,21 @@ else: print('8', False, r[0])
 fa = dshfn.batch([('fs_alpha_ms', [o if ok else '']), ('fs_alpha_ms', [od if isinstance(od, str) else ''])])
 mk = o[o.index('dm_pool_mark(constant P* p'):o.index('struct spvPool_')] if ok else ''
 print('10', 'atomic_load_explicit' not in mk and 'if (!(*w & b)) atomic_fetch_or_explicit(reinterpret_cast<device atomic_uint*>(w), b, memory_order_relaxed);' in mk)
+ex = msl.replace('    float4 _8 = ', '    float4 _91 = spvDescriptorSet0.fp_t2ds_cb0_40000000[int(_5)].read(uint2(0), 0);\n'
+                 '    uint _92 = spvDescriptorSet0.fp_t2ds_cb0_40000000[int(_6)].get_width();\n'
+                 '    float4 _93 = spvDescriptorSet0.fp_t2ds_cb0_40000000[int(_6)].sample(spvDescriptorSet0.fp_s_cb0_40000000[int(_6)], in.uv);\n    float4 _8 = ').replace(
+                 '    return out;', '    out.c += _91 + float4(float(_92)) + _93;\n    return out;')
+ox = dshfn.batch([('pool_arrays', [ex])])[0].get('ok')
+P, X = '(&spvDescriptorSet0.fp_t2ds_cb0_40000000->e[0])[dm_pool_mark(spvDescriptorSet0.fp_t2ds_cb0_40000000, min(uint(int(_', '(&spvDescriptorSet0.fp_t2ds_cb0_40000000->e[0])[dm_pool_mark_x(spvDescriptorSet0.fp_t2ds_cb0_40000000, min(uint(int(_'
+cx = False
+if isinstance(ox, str):
+    open(os.path.join(T, 'x.metal'), 'w').write(ox)
+    cx = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-std=metal3.0', '-c', os.path.join(T, 'x.metal'), '-o', os.path.join(T, 'x.air')], capture_output=True, text=True).returncode == 0
+print('12', isinstance(ox, str) and ox.count(X + '5)), spvDescriptorSet0.fp_t2ds_cb0_40000000->n))].read(') == 1
+      and ox.count(X + '6)), spvDescriptorSet0.fp_t2ds_cb0_40000000->n))].get_width(') == 1
+      and ox.count(P + '6)), spvDescriptorSet0.fp_t2ds_cb0_40000000->n))].sample(') == 1
+      and ox.count(P + '5)), spvDescriptorSet0.fp_t2ds_cb0_40000000->n))]).sample_compare(') == 1
+      and 'reinterpret_cast<device uint*>(p->seen + 2228224ul) + (i >> 5)' in ox, cx)
 img = HEAD + '''struct spvDescriptorSetBuffer0
 {
     const device _23* fp_s0 [[id(0)]];
@@ -120,7 +137,7 @@ if isinstance(oi, str):
     open(os.path.join(T, 'i.metal'), 'w').write(oi)
     ci = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-std=metal3.0', '-c', os.path.join(T, 'i.metal'), '-o', os.path.join(T, 'i.air')], capture_output=True, text=True).returncode == 0
 print('11', isinstance(oi, str) and 'array<texture_buffer<float, access::write>, 1> e;' in oi
-      and '(&spvDescriptorSet0.fp_ib_cb0_40000000->e[0])[dm_pool_mark(spvDescriptorSet0.fp_ib_cb0_40000000, min(uint(int(_5)), spvDescriptorSet0.fp_ib_cb0_40000000->n))].write(' in oi
+      and '(&spvDescriptorSet0.fp_ib_cb0_40000000->e[0])[dm_pool_mark_x(spvDescriptorSet0.fp_ib_cb0_40000000, min(uint(int(_5)), spvDescriptorSet0.fp_ib_cb0_40000000->n))].write(' in oi
       and 'early_fragment_tests' not in oi, (ei.get('kind'), ei.get('elem')), ci)
 print('9', isinstance(fa[0].get('ok'), str) and 'S2A_AT_ON' not in fa[0]['ok'], isinstance(fa[1].get('ok'), str) and 'S2A_AT_ON' in fa[1]['ok'])
 PYEOF
@@ -139,5 +156,7 @@ ck "⑧ 改写后的 MSL 交 Metal 编译器编过" "$(g 8 | cut -d' ' -f1)" "Tr
 ck "⑨ 早测的池片元不加 alpha 丢弃、没早测的照加" "$(g 9)" "True True"
 ck "⑩ 置位测位用普通读、没置位才原子或" "$(g 10)" "True"
 ck "⑪ 可写缓冲图像池：改成池指针、写也置位、着色器自己写图像不加早测；反射 tex_pool + 可写元素；Metal 编过" "$(g 11)" "True ('tex_pool', 'texture_buffer<float, access::write>') True"
-[ $bad = 0 ] && { echo "✓ dmsh_pool_arrays_test：11 项全通"; exit 0; }
-echo "$out" | head -30; echo "✗ dmsh_pool_arrays_test：11 项有不通"; exit 1
+ck "⑫ 按原尺寸的用法（.read / .get_width / 写）另置位、采样读只置已读位；偏移 = DMSH_POOL_EXACT_OFF；Metal 编过" "$(g 12)" "True True"
+[ "$(grep -c '^#define DMSH_POOL_EXACT_OFF 2228224 ' "$H/graphics/nvn/gfx/nvn/nvn_refl.h")" = 1 ] || { echo "不通 ⑫ nvn_refl.h DMSH_POOL_EXACT_OFF 不是 2228224（与 Dsh.cs POOL_EXACT_OFF 不一致）"; bad=1; }
+[ $bad = 0 ] && { echo "✓ dmsh_pool_arrays_test：12 项全通"; exit 0; }
+echo "$out" | head -30; echo "✗ dmsh_pool_arrays_test：12 项有不通"; exit 1

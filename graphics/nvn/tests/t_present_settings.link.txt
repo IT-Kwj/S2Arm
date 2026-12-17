@@ -327,6 +327,7 @@ lib graphics/nvn/gfx/nvn/nvn_tensor.inc
 lib graphics/nvn/gfx/nvn/nvn_tex.c
 lib graphics/nvn/gfx/nvn/nvn_tex.h
 lib graphics/nvn/gfx/nvn/nvn_tex3d_bridge.h
+lib graphics/nvn/gfx/nvn/nvn_tex_reclaim.h
 lib graphics/nvn/gfx/nvn/nvn_texture_storage.inc
 lib graphics/nvn/gfx/nvn/nvn_thunks.S
 lib graphics/nvn/gfx/nvn/nvn_unnorm.inc

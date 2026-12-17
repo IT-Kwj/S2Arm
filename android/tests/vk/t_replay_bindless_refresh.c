@@ -30,6 +30,7 @@ static pool_t pool = {.mem = guest, .size = sizeof guest, .flags = NVN_MEMORY_PO
 int rp_tm_on;
 int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_bindless_inc_sync")) return incremental;
+    if (!strcmp(name, "nvk_pool_read_build")) return 0;   // 本夹具的着色器不写已读标记：产品里这种程序（rp_pool_unmarked_note）退回全建，这里直接关
     if (upload_recovery && !strcmp(name, "nvk_tex_byte_equal")) return 1;
     return backend_fixture_flag(name, dflt);
 }

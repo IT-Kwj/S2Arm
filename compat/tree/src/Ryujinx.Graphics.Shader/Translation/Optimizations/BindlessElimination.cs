@@ -91,6 +91,27 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             bool hasSampler = !texOp.Inst.IsImage();
 
+            // S2A：整池读记已读标记（S2APoolReadMark，宿主按它判哪些编号这些提交真被读过：闲置久的贴图副本可放，放了的被读到 = 缺页下一提交重建）。
+            //   按整数坐标取纹素、取尺寸 / 级数、图像读写另记「要原尺寸」：这些读拿低精度替身会错，宿主不对它们换替身。宿主不收时不出这两笔写。
+            //   标记用自己那份 MinimumU32（markIndex），不复用取样的 textureIndex：textureIndex 一旦有两个使用者，结构化时就成了局部变量，
+            //   取样前的 UMin → Bitcast → AccessChain 变成 Load → Bitcast → AccessChain，安卓出包预编库的整池特化（libpack_texture_pool.h
+            //   lp_pool_specialize）认不出、整段拒收退回现编（12-16 trL3：带标记的 4396 段片元库件命中 0）。取样那段指令与不出标记时逐字相同
+            if (resourceManager.TryGetS2APoolMarkBinding(out int markBinding))
+            {
+                Operand markIndex = OperandHelper.Local();
+                block.Operations.AddBefore(node, new Operation(Instruction.MinimumU32, markIndex, textureHandle, OperandHelper.Const(texturePoolLength - 1)));
+                block.Operations.AddBefore(node, new Operation(Instruction.Store, StorageKind.StorageBuffer, null,
+                    OperandHelper.Const(markBinding), OperandHelper.Const(0), markIndex, OperandHelper.Const(1)));
+
+                if (!hasSampler || texOp.Inst.IsTextureQuery() || texOp.Flags.HasFlag(TextureFlags.IntCoords))
+                {
+                    Operand exactIndex = OperandHelper.Local();
+                    block.Operations.AddBefore(node, new Operation(Instruction.Add, exactIndex, markIndex, OperandHelper.Const(S2APoolReadMark.ExactBase)));
+                    block.Operations.AddBefore(node, new Operation(Instruction.Store, StorageKind.StorageBuffer, null,
+                        OperandHelper.Const(markBinding), OperandHelper.Const(0), exactIndex, OperandHelper.Const(1)));
+                }
+            }
+
             SetBindingPair textureSetAndBinding = resourceManager.GetTextureOrImageBinding(
                 texOp.Inst,
                 texOp.Type,

@@ -13,7 +13,8 @@
 enum { NVN_RB_CBUF = 1, NVN_RB_SAMP, NVN_RB_TEX, NVN_RB_IMG, NVN_RB_TBUF,
        NVN_RB_SBUFP, NVN_RB_SUPPORT, NVN_RB_C1, NVN_RB_DRV0, NVN_RB_DRV2, NVN_RB_SAMPT, NVN_RB_UBOP, NVN_RB_TEXU, NVN_RB_SAMPU, NVN_RB_SAMPI, NVN_RB_SBUFU, NVN_RB_TEXD, NVN_RB_SAMPD, NVN_RB_IMGA, NVN_RB_TEXA, NVN_RB_SAMPA, NVN_RB_GEOMETRY, NVN_RB_UVX, NVN_RB_LB, NVN_RB_UBOLEN, NVN_RB_SBSZ, NVN_RB_PUSH, NVN_RB_TBUFU, NVN_RB_IMGU, NVN_RB_GMEM, NVN_RB_GMEML, NVN_RB_TEXP, NVN_RB_SAMPP, NVN_RB_UBOA, NVN_RB_TBLEAD, NVN_RB_SBUFQ, NVN_RB_SPILL,
        NVN_RB_FBC,   // NVN_RB_FBC：高级混合的目标快照（片元按本像素取本笔之前的颜色目标 0；回放绑当前颜色附件 0 的视图，后端反馈快照在画前拷，rp_draw.c）
-       NVN_RB_VAC };   // NVN_RB_VAC（同步自 S2Harmony，取值紧接 FBC、与它一致）：顶点存储拆分的计算版保留位（src_reg 0 = vb_info、1 = vertex_output、2 = 索引缓冲纹理；回放 rp_draw.c vac_dispatch）。S2Arm 翻译器目前不产生它
+       NVN_RB_VAC,   // NVN_RB_VAC（同步自 S2Harmony，取值紧接 FBC、与它一致）：顶点存储拆分的计算版保留位（src_reg 0 = vb_info、1 = vertex_output、2 = 索引缓冲纹理；回放 rp_draw.c vac_dispatch）。S2Arm 翻译器目前不产生它
+       NVN_RB_PMARK };   // NVN_RB_PMARK：整池贴图已读标记缓冲（安卓直连编译器 S2APoolReadMark；回放绑 rp_res.c 自持的那块，按它判贴图副本闲置 / 缺页，nvn_tex_reclaim.h）
 enum { NVN_REFL_PUSH_SLOTS = 8, NVN_REFL_PUSH_BYTES = 256 };   // SBUFQ bounds: NVN2 push-constant slots and their bytes (= nvn2_cmd.h NVN2_PUSH_SLOTS / NVN2_PUSH_BYTES, asserted in nvn_mtl.m)   // UBOA: 计算存储缓冲来自「用户 UBO 内 8 字节 guest 裸指针」（map 3，UBO 槽 src_reg + 字节偏移 src_off）   // UVX: S2Arm widen 16:9 sampling remap table (dmsh_build.py fs_uvx; widen_glue.inc uvx_fill); LB: #800 sampler LOD bias table (dmsh_red.py fs_lb; nvn_mtl.m lb_fill)
 // TEXA / SAMPA: an array of n handles in the driver table c2 that the shader indexes at run time (dmsh_build.py c2_array): element k = the texture / sampler of the slot whose c2 word lies
 // at byte off + 8k (combined, else separate); words outside both tables give the dummy. Luigi's Mansion 3's shadow cascades
@@ -24,6 +25,7 @@ enum { NVN_REFL_PUSH_SLOTS = 8, NVN_REFL_PUSH_BYTES = 256 };   // SBUFQ bounds: 
 //   implementation (MIT) the reference port nvn_refl.h TEXP / SAMPP): one argument buffer entry, the GPU address of the table the replay keeps for the element type dtt / dpf and the pool bound at the draw
 //   (nvn_mtl.m pool_gpu), laid out as DMSH_POOL_HEAD bytes of head (the bound n, the read bitmap's address) and then one 8-byte resource ID per ID. Buffer textures keep TEXD's slot arrays
 #define DMSH_POOL_HEAD 16   // = Dsh.cs POOL_HEAD: uint n, 4 bytes of padding, ulong address of the read bitmap (bit i of 32-bit word i / 32: a shader read texture ID i, Dsh.cs POOL_MARK / nvn_mtl.m pool_seen_scan)
+#define DMSH_POOL_EXACT_OFF 2228224   // = Dsh.cs POOL_EXACT_OFF: the "read at its own size" bitmap (dm_pool_mark_x: .read / size queries / writes) starts this many bytes after the read bitmap a table names; = (1 + POOL_TABS) × POOL_SEEN_WORDS × 4 (nvn_mtl.m asserts it)
 // IMGU: an image whose handle is in a uniform buffer (uniform slot r, byte off; the texture ID is the low 20 bits of that word, as TBUFU; No Man's Sky 11-05). rw as IMG
 // TBUFU: a buffer texture whose handle is in a uniform buffer (uniform slot r, byte off; Ryujinx ReadPackedId: the texture ID is the low 20 bits of that word, a buffer texture takes no sampler)
 // SAMPI: the sampler ID is a constant in the shader (reg = the ID; Ryujinx's SeparateConstantSamplerHandle: the handle ORs a constant sampler into a bound texture, Monster Hunter Rise)

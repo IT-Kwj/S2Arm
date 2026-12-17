@@ -56,7 +56,7 @@ struct fd_ubo_word { uint8_t slot, sid, pair, pair_slot, pair_sid; uint16_t offs
 enum { FD_SAMP_NONE = 0, FD_SAMP_UBO, FD_SAMP_ID, FD_SAMP_SLOT };   // fd_binding.samp_src
 
 struct fd_binding {
-    int set, binding, kind;   // kind: 0 uniform/support, 1 storage, 2 texture, 3 image, 4 计算共享内存溢出缓冲（spill）
+    int set, binding, kind;   // kind: 0 uniform/support, 1 storage, 2 texture, 3 image, 4 计算共享内存溢出缓冲（spill），5 整池贴图已读标记缓冲（poolMark，回放 NVN_RB_PMARK）
     int slot;
     uint16_t count;           // 描述符数组长度（不是数组为 1）。kind==2 且 count>1 = 从句柄表第 slot 项起的贴图数组
     char stage[16];

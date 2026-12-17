@@ -1,0 +1,256 @@
+diff --git a/src/Ryujinx.Graphics.Shader/BufferUsageFlags.cs b/src/Ryujinx.Graphics.Shader/BufferUsageFlags.cs
+index 916562d616f5bdbd000c837de9dd2c0a289b71e2..dae4115b0e8c0604de46b8158b39eaec10e8b433 100644
+--- a/src/Ryujinx.Graphics.Shader/BufferUsageFlags.cs
++++ b/src/Ryujinx.Graphics.Shader/BufferUsageFlags.cs
+@@ -20,5 +20,11 @@ namespace Ryujinx.Graphics.Shader
+         /// 不读 SbDescriptor、不按客体槽位绑定；由渲染器按程序绑定，资源用法不计入着色器写（不产生缓冲写屏障）。
+         /// </summary>
+         S2AOobRecord = 1 << 1,
++
++        /// <summary>
++        /// S2A：不是客体存储缓冲，而是整池贴图的已读标记缓冲（<see cref="S2APoolReadMark"/>）。同 <see cref="S2AOobRecord"/>：不读 SbDescriptor、不按客体槽位绑定，
++        /// 不进存储缓冲描述符表（GetStorageBufferDescriptors），只由宿主按程序布局绑定。
++        /// </summary>
++        S2APoolMark = 1 << 2,
+     }
+ }
+diff --git a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/SpirvGenerator.cs b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/SpirvGenerator.cs
+index e6d630c6cb1a59ca0f3f6b55ad28e8eb1efad217..87227d1caae54e9854e110472670dbe65ddf10e6 100644
+--- a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/SpirvGenerator.cs
++++ b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/SpirvGenerator.cs
+@@ -411,7 +411,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
+                         context.AddExecutionMode(spvFunc, ExecutionMode.DepthReplacing);
+                     }
+ 
+-                    if (context.Definitions.EarlyZForce)
++                    if (context.Definitions.EarlyZForce || context.Properties.S2APoolMarkEarlyTests)
+                     {
+                         context.AddExecutionMode(spvFunc, ExecutionMode.EarlyFragmentTests);
+                     }
+diff --git a/src/Ryujinx.Graphics.Shader/IGpuAccessor.cs b/src/Ryujinx.Graphics.Shader/IGpuAccessor.cs
+index fb117464f6e976b00c9c2a0fba0812a9b27a064a..26607e0e59a7db3c176382031b333d4107199d4c 100644
+--- a/src/Ryujinx.Graphics.Shader/IGpuAccessor.cs
++++ b/src/Ryujinx.Graphics.Shader/IGpuAccessor.cs
+@@ -158,6 +158,16 @@ namespace Ryujinx.Graphics.Shader
+             return new SetBindingPair(-1, -1);
+         }
+ 
++        /// <summary>
++        /// S2A：整池贴图已读标记缓冲（<see cref="S2APoolReadMark"/>）的绑定；宿主不收已读标记、或该阶段不能写存储缓冲时为 (-1, -1)，此时整池读照旧、不记。
++        /// </summary>
++        /// <param name="stage">翻译中的阶段</param>
++        /// <returns>集合与绑定号</returns>
++        SetBindingPair CreateS2APoolMarkBinding(ShaderStage stage)
++        {
++            return new SetBindingPair(-1, -1);
++        }
++
+         /// <summary>
+         /// Gets the binding number of a texture.
+         /// </summary>
+diff --git a/src/Ryujinx.Graphics.Shader/S2APoolReadMark.cs b/src/Ryujinx.Graphics.Shader/S2APoolReadMark.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..99093a92b815237d55dd59df77878d89e52f54d4
+--- /dev/null
++++ b/src/Ryujinx.Graphics.Shader/S2APoolReadMark.cs
+@@ -0,0 +1,21 @@
++namespace Ryujinx.Graphics.Shader
++{
++    /// <summary>
++    /// S2A：整池贴图的已读标记缓冲合同（着色器写、宿主在命令完成后读，nvn_tex_reclaim.h）。
++    /// 句柄追不到槽、按编号读整个贴图池的取样（BindlessElimination 整池回退）在读之前把 <c>data[编号]</c> 写成 1；
++    /// 按整数坐标取纹素 / 取尺寸 / 取级数这类「要原尺寸才对」的读，另把 <c>data[ExactBase + 编号]</c> 写成 1。
++    /// 宿主据前者记每个编号最近被读的时刻（闲置久的副本可放、放了的被读到 = 缺页），据后者认出不能换低精度替身的贴图。
++    /// 写同一个常量，不读旧值、不用原子：同一字被多个调用同时写也只会是 1。宿主读完把非 0 的字清回 0。
++    /// </summary>
++    public static class S2APoolReadMark
++    {
++        /// <summary>贴图编号的上界（句柄低 20 位）。</summary>
++        public const int Ids = 1 << 20;
++
++        /// <summary>「要原尺寸」标记区的起点（字）。</summary>
++        public const int ExactBase = Ids;
++
++        /// <summary>缓冲字数（两区）。</summary>
++        public const int Words = 2 * Ids;
++    }
++}
+diff --git a/src/Ryujinx.Graphics.Shader/StructuredIr/ShaderProperties.cs b/src/Ryujinx.Graphics.Shader/StructuredIr/ShaderProperties.cs
+index 6e449df2d7d0ca4772c6550615461a62104fa6f1..238b40aeb75a75f9f74ea9a81b5cac8c68055e38 100644
+--- a/src/Ryujinx.Graphics.Shader/StructuredIr/ShaderProperties.cs
++++ b/src/Ryujinx.Graphics.Shader/StructuredIr/ShaderProperties.cs
+@@ -21,6 +21,9 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
+         // Reference port: a global memory access traced to no storage buffer goes through a physical storage buffer pointer (GlobalToStorage.TryGenerateRawStorageOp)
+         public bool UsesPhysicalPointers { get; set; }
+ 
++        // S2A：片元着色器只因整池已读标记（S2APoolReadMark）才有写：标记写不该改游戏原来的测试时机，按提前做片元测试出（TranslatorContext.Generate 判）
++        public bool S2APoolMarkEarlyTests { get; set; }
++
+         public ShaderProperties()
+         {
+             _constantBuffers = new Dictionary<int, BufferDefinition>();
+diff --git a/src/Ryujinx.Graphics.Shader/Translation/Optimizations/BindlessElimination.cs b/src/Ryujinx.Graphics.Shader/Translation/Optimizations/BindlessElimination.cs
+index 293e70fe9ac0e42bef219b512b7ac115b52dfb43..427a1484c2d992f80c4e6af1f34b7aadc3015f67 100644
+--- a/src/Ryujinx.Graphics.Shader/Translation/Optimizations/BindlessElimination.cs
++++ b/src/Ryujinx.Graphics.Shader/Translation/Optimizations/BindlessElimination.cs
+@@ -91,6 +91,27 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+ 
+             bool hasSampler = !texOp.Inst.IsImage();
+ 
++            // S2A：整池读记已读标记（S2APoolReadMark，宿主按它判哪些编号这些提交真被读过：闲置久的贴图副本可放，放了的被读到 = 缺页下一提交重建）。
++            //   按整数坐标取纹素、取尺寸 / 级数、图像读写另记「要原尺寸」：这些读拿低精度替身会错，宿主不对它们换替身。宿主不收时不出这两笔写。
++            //   标记用自己那份 MinimumU32（markIndex），不复用取样的 textureIndex：textureIndex 一旦有两个使用者，结构化时就成了局部变量，
++            //   取样前的 UMin → Bitcast → AccessChain 变成 Load → Bitcast → AccessChain，安卓出包预编库的整池特化（libpack_texture_pool.h
++            //   lp_pool_specialize）认不出、整段拒收退回现编（12-16 trL3：带标记的 4396 段片元库件命中 0）。取样那段指令与不出标记时逐字相同
++            if (resourceManager.TryGetS2APoolMarkBinding(out int markBinding))
++            {
++                Operand markIndex = OperandHelper.Local();
++                block.Operations.AddBefore(node, new Operation(Instruction.MinimumU32, markIndex, textureHandle, OperandHelper.Const(texturePoolLength - 1)));
++                block.Operations.AddBefore(node, new Operation(Instruction.Store, StorageKind.StorageBuffer, null,
++                    OperandHelper.Const(markBinding), OperandHelper.Const(0), markIndex, OperandHelper.Const(1)));
++
++                if (!hasSampler || texOp.Inst.IsTextureQuery() || texOp.Flags.HasFlag(TextureFlags.IntCoords))
++                {
++                    Operand exactIndex = OperandHelper.Local();
++                    block.Operations.AddBefore(node, new Operation(Instruction.Add, exactIndex, markIndex, OperandHelper.Const(S2APoolReadMark.ExactBase)));
++                    block.Operations.AddBefore(node, new Operation(Instruction.Store, StorageKind.StorageBuffer, null,
++                        OperandHelper.Const(markBinding), OperandHelper.Const(0), exactIndex, OperandHelper.Const(1)));
++                }
++            }
++
+             SetBindingPair textureSetAndBinding = resourceManager.GetTextureOrImageBinding(
+                 texOp.Inst,
+                 texOp.Type,
+diff --git a/src/Ryujinx.Graphics.Shader/Translation/ResourceManager.cs b/src/Ryujinx.Graphics.Shader/Translation/ResourceManager.cs
+index 3173d03b0bc4478be9a666c8989533d211d6a4cf..4d6d27544279c11737180d424329dba9fb87d694 100644
+--- a/src/Ryujinx.Graphics.Shader/Translation/ResourceManager.cs
++++ b/src/Ryujinx.Graphics.Shader/Translation/ResourceManager.cs
+@@ -30,6 +30,8 @@ namespace Ryujinx.Graphics.Shader.Translation
+ 
+         private SetBindingPair _s2aOobRecord = new(-1, -1);
+         private bool _s2aOobRecordQueried;
++        private SetBindingPair _s2aPoolMark = new(-1, -1);
++        private bool _s2aPoolMarkQueried;
+ 
+         private readonly record struct TextureInfo(int CbufSlot, int Handle, int ArrayLength, bool Separate, SamplerType Type, TextureFormat Format);
+ 
+@@ -261,6 +263,38 @@ namespace Ryujinx.Graphics.Shader.Translation
+             return binding >= 0;
+         }
+ 
++        /// <summary>
++        /// S2A：整池贴图已读标记缓冲（<see cref="S2APoolReadMark"/>）的绑定号；第一次调用时向 GPU 访问器申请并声明（可写）。
++        /// 宿主不收、或本阶段不能写存储缓冲时返回 false，调用方不记。
++        /// </summary>
++        public bool TryGetS2APoolMarkBinding(out int binding)
++        {
++            if (!_s2aPoolMarkQueried)
++            {
++                _s2aPoolMarkQueried = true;
++                _s2aPoolMark = _gpuAccessor.CreateS2APoolMarkBinding(_stage);
++
++                if (_s2aPoolMark.Binding >= 0)
++                {
++                    StructureType type = new(new[]
++                    {
++                        new StructureField(AggregateType.Array | AggregateType.U32, "data", 0),
++                    });
++
++                    Properties.AddOrUpdateStorageBuffer(new(
++                        BufferLayout.Std430,
++                        _s2aPoolMark.SetIndex,
++                        _s2aPoolMark.Binding,
++                        $"{_stagePrefix}_s2a_pmark",
++                        type,
++                        BufferUsageFlags.Write | BufferUsageFlags.S2APoolMark));
++                }
++            }
++
++            binding = _s2aPoolMark.Binding;
++            return binding >= 0;
++        }
++
+         private bool TryGetSbSlot(byte sbCbSlot, ushort sbCbOffset, out int slot)
+         {
+             int key = PackSbCbInfo(sbCbSlot, sbCbOffset);
+diff --git a/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs b/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs
+index c2d266b5a12f5fcf105ffc6aa9a37fd07acf108b..a75fd82b31508b51579804a4a021dc235d1b3aca 100644
+--- a/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs
++++ b/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs
+@@ -1107,6 +1107,67 @@ namespace Ryujinx.Graphics.Shader.Translation
+             }
+         }
+ 
++        // S2A：整池已读标记（S2APoolReadMark）是写存储缓冲；片元有了写，Vulkan 就按「片元测试在着色器之后」跑，提前深度 / 模板测试没了（性能），
++        //   被深度挡掉的片元也会跑。标记写只为记账，所以片元着色器除了标记写没有别的副作用时（不丢弃、不写深度 / 采样掩码、不写别的存储缓冲 / 图像 / 全局内存、
++        //   没有原子）按提前做片元测试出——与没有标记写时硬件的时机一样（同 iOS Dsh.cs s_poolOwnSide：着色器自己的写有就保持游戏原来的测试时机）。
++        private static void S2ANotePoolMarkEarlyTests(IReadOnlyList<Function> funcs, ShaderDefinitions definitions, ResourceManager resourceManager)
++        {
++            ShaderProperties props = resourceManager.Properties;
++            props.S2APoolMarkEarlyTests = false;
++
++            if (definitions.Stage != ShaderStage.Fragment || definitions.OmapSampleMask)
++            {
++                return;
++            }
++
++            int markBinding = -1;
++
++            foreach (BufferDefinition sb in props.StorageBuffers.Values)
++            {
++                if (sb.Flags.HasFlag(BufferUsageFlags.S2APoolMark))
++                {
++                    markBinding = sb.Binding;
++                }
++            }
++
++            if (markBinding < 0 || props.UsesPhysicalPointers)
++            {
++                return;
++            }
++
++            foreach (Function func in funcs)
++            {
++                foreach (BasicBlock block in func.Blocks)
++                {
++                    for (LinkedListNode<INode> node = block.Operations.First; node != null; node = node.Next)
++                    {
++                        if (node.Value is not Operation op)
++                        {
++                            continue;
++                        }
++
++                        if (op.Inst.IsAtomic() || op.Inst is Instruction.Discard or Instruction.ImageStore or Instruction.ImageAtomic)
++                        {
++                            return;
++                        }
++
++                        if (op.Inst == Instruction.Store)
++                        {
++                            bool mark = op.StorageKind == StorageKind.StorageBuffer && op.GetSource(0).Type == OperandType.Constant && op.GetSource(0).Value == markBinding;
++                            bool depth = op.StorageKind == StorageKind.Output && op.GetSource(0).Type == OperandType.Constant && (IoVariable)op.GetSource(0).Value == IoVariable.FragmentOutputDepth;
++
++                            if (depth || (!mark && op.StorageKind is StorageKind.StorageBuffer or StorageKind.GlobalMemory))
++                            {
++                                return;
++                            }
++                        }
++                    }
++                }
++            }
++
++            props.S2APoolMarkEarlyTests = true;
++        }
++
+         private ShaderProgram Generate(
+             IReadOnlyList<Function> funcs,
+             AttributeUsage attributeUsage,
+@@ -1116,6 +1177,8 @@ namespace Ryujinx.Graphics.Shader.Translation
+             FeatureFlags usedFeatures,
+             byte clipDistancesWritten)
+         {
++            S2ANotePoolMarkEarlyTests(funcs, definitions, resourceManager);
++
+             StructuredProgramInfo sInfo = StructuredProgram.MakeStructuredProgram(
+                 funcs,
+                 attributeUsage,

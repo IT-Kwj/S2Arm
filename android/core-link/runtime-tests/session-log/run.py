@@ -44,7 +44,8 @@ for source, extra in [
 exe = out / 'session-log'
 subprocess.run(flags + objects + ['-o', str(exe)], check=True)
 results = []
-for case in ['success', 'missing-dir', 'partial-bind', 'invalid', 'uuid', 'version']:
+CLOSURE_RED = "【红】graphics descriptor closure ryujinx-2026.10-dsh1 is not this engine's compiler (s2a-dc1-engine-new)"   # 期望行手写
+for case in ['success', 'missing-dir', 'partial-bind', 'invalid', 'uuid', 'version', 'closure-stale', 'closure-same']:
     directory = out / case
     if case != 'missing-dir':
         directory.mkdir()
@@ -71,6 +72,13 @@ for case in ['success', 'missing-dir', 'partial-bind', 'invalid', 'uuid', 'versi
         lines = text.split('\n')
         passed &= len(files) == 1 and len(lines) > 3 and 'Android 会话日志' in lines[0] \
             and lines[1] == '[s2a] 出包版本：v0.7.4（构建 abc123456）' and lines[2] == '[s2a] 运行版本：v0.8.0 （构建 def456789）'
+    elif case == 'closure-stale':
+        # 12-16：闭包不符的红行在会话日志接上之前判出，要补进本局会话日志（诊断包 logs/host.log），不能只进没人收的 stderr
+        # 各一份：会话日志接上前的 stderr（安卓上转 logcat 收走的就是这一路）一份、会话日志一份，都不许重复
+        passed &= len(files) == 1 and text.count(CLOSURE_RED) == 1 and r.stderr.count(CLOSURE_RED) == 1
+    elif case == 'closure-same':
+        # 描述文件确实交进去了（没被拒）：会话日志里也不许有「rejected」行，否则这例是空转
+        passed &= len(files) == 1 and 'graphics descriptor closure' not in text + r.stderr and 'graphics descriptor rejected' not in text + r.stderr
     elif case == 'partial-bind':
         passed &= len(files) == 1 and 'FIRST_CORE_WINDOW' not in text
     else:
@@ -101,3 +109,23 @@ r = subprocess.run([str(bad), 'success', str(directory)], capture_output=True, t
 if r.returncode == 0:
     raise SystemExit('FAIL: omitted sink was not detected')
 print('negative control PASS (omitted production sink rejected)')
+
+# 负对照 2：删掉「会话日志接上后补打先记下的行」，闭包不符那行必须从会话日志里消失（同一判据判红）
+old = 'if (g_prelog[0]) { fputs(g_prelog, stderr); fflush(stderr); g_prelog[0] = 0; }'
+assert source.count(old) == 1
+print('【负对照开始】', flush=True)
+mutant = out / 'runtime-no-prelog.c'
+mutant.write_text(source.replace(old, ''))
+obj = out / 'runtime-no-prelog.o'
+subprocess.run(flags + ['-D__ANDROID__', '-c', str(mutant), '-o', str(obj)], check=True)
+bad = out / 'no-prelog'
+subprocess.run(flags + [str(obj) if x == str(out / 'runtime.o') else x for x in objects] + ['-o', str(bad)], check=True)
+directory = out / 'negative-control-prelog'
+directory.mkdir()
+r = subprocess.run([str(bad), 'closure-stale', str(directory)], capture_output=True, text=True, timeout=10)
+files = list(directory.glob('host-37-*.log'))
+text = files[0].read_text() if files else ''
+print('【负对照结束】', flush=True)
+if r.returncode != 0 or len(files) != 1 or CLOSURE_RED in text:
+    raise SystemExit('FAIL: closure line still in the session log without the deferred flush (or mutant did not run)')
+print('negative control PASS (closure line lost without the deferred flush)')

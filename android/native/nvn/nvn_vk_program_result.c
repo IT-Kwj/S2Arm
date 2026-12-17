@@ -337,6 +337,7 @@ static int parse_binding_list(struct s2a_jv bindings, int v2, struct fd_stage *s
         else if (!strcmp(kind_text, "texture")) dst->kind = 2;
         else if (!strcmp(kind_text, "framebuffer")) { dst->kind = 2; dst->fb_color = 1; }   // 高级混合的目标快照（见 fb_color）
         else if (!strcmp(kind_text, "image")) dst->kind = 3;
+        else if (!strcmp(kind_text, "poolMark")) dst->kind = 5;   // 整池贴图已读标记（编译器 S2APoolReadMark）：没有客体来源，回放绑自持的那块
         else return fail(why, why_size, "unknown binding kind");
         for (int j = 0; j < *count; ++j)
             if (list[j].set == dst->set && list[j].binding == dst->binding)
@@ -968,6 +969,7 @@ int nvn_vk_program_parse_compute(const uint8_t *bytes, size_t length,
         else if (compute_string_is(b, "kind", "texture")) dst->kind = 2;
         else if (compute_string_is(b, "kind", "image")) dst->kind = 3;
         else if (compute_string_is(b, "kind", "spill")) dst->kind = 4;
+        else if (compute_string_is(b, "kind", "poolMark")) dst->kind = 5;   // 整池贴图已读标记（同图形）
         else CS_FAIL("unknown compute binding kind");
         if (has_pool) {   // 整池数组（计算分发按池建快照绑整表，回放 rp_dispatch）：形状整体核、自己收口，不进下面的槽位 / 来源检查，也不当成普通贴图数组
             const char *bad = compute_pool_binding(b, pool_v, v2, u, dst);

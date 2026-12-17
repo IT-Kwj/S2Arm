@@ -1107,6 +1107,67 @@ namespace Ryujinx.Graphics.Shader.Translation
             }
         }
 
+        // S2A：整池已读标记（S2APoolReadMark）是写存储缓冲；片元有了写，Vulkan 就按「片元测试在着色器之后」跑，提前深度 / 模板测试没了（性能），
+        //   被深度挡掉的片元也会跑。标记写只为记账，所以片元着色器除了标记写没有别的副作用时（不丢弃、不写深度 / 采样掩码、不写别的存储缓冲 / 图像 / 全局内存、
+        //   没有原子）按提前做片元测试出——与没有标记写时硬件的时机一样（同 iOS Dsh.cs s_poolOwnSide：着色器自己的写有就保持游戏原来的测试时机）。
+        private static void S2ANotePoolMarkEarlyTests(IReadOnlyList<Function> funcs, ShaderDefinitions definitions, ResourceManager resourceManager)
+        {
+            ShaderProperties props = resourceManager.Properties;
+            props.S2APoolMarkEarlyTests = false;
+
+            if (definitions.Stage != ShaderStage.Fragment || definitions.OmapSampleMask)
+            {
+                return;
+            }
+
+            int markBinding = -1;
+
+            foreach (BufferDefinition sb in props.StorageBuffers.Values)
+            {
+                if (sb.Flags.HasFlag(BufferUsageFlags.S2APoolMark))
+                {
+                    markBinding = sb.Binding;
+                }
+            }
+
+            if (markBinding < 0 || props.UsesPhysicalPointers)
+            {
+                return;
+            }
+
+            foreach (Function func in funcs)
+            {
+                foreach (BasicBlock block in func.Blocks)
+                {
+                    for (LinkedListNode<INode> node = block.Operations.First; node != null; node = node.Next)
+                    {
+                        if (node.Value is not Operation op)
+                        {
+                            continue;
+                        }
+
+                        if (op.Inst.IsAtomic() || op.Inst is Instruction.Discard or Instruction.ImageStore or Instruction.ImageAtomic)
+                        {
+                            return;
+                        }
+
+                        if (op.Inst == Instruction.Store)
+                        {
+                            bool mark = op.StorageKind == StorageKind.StorageBuffer && op.GetSource(0).Type == OperandType.Constant && op.GetSource(0).Value == markBinding;
+                            bool depth = op.StorageKind == StorageKind.Output && op.GetSource(0).Type == OperandType.Constant && (IoVariable)op.GetSource(0).Value == IoVariable.FragmentOutputDepth;
+
+                            if (depth || (!mark && op.StorageKind is StorageKind.StorageBuffer or StorageKind.GlobalMemory))
+                            {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+
+            props.S2APoolMarkEarlyTests = true;
+        }
+
         private ShaderProgram Generate(
             IReadOnlyList<Function> funcs,
             AttributeUsage attributeUsage,
@@ -1116,6 +1177,8 @@ namespace Ryujinx.Graphics.Shader.Translation
             FeatureFlags usedFeatures,
             byte clipDistancesWritten)
         {
+            S2ANotePoolMarkEarlyTests(funcs, definitions, resourceManager);
+
             StructuredProgramInfo sInfo = StructuredProgram.MakeStructuredProgram(
                 funcs,
                 attributeUsage,

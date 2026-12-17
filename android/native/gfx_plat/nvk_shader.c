@@ -1485,6 +1485,10 @@ static int layout_ent(const struct fd_binding *b, nvn_gpu_layout_ent *e) {
     }
     // 共享内存溢出缓冲（计算）：没有客体来源，回放按派发组数 × 程序的 spill_bytes 从暂存区分配（rp_draw.c rp_dispatch）
     if (b->kind == 4 && b->count == 1) { e->cls = NVN_GPU_RES_SSBO; e->src_kind = NVN_RB_SPILL; e->access = NVN_GPU_ACC_R | NVN_GPU_ACC_W; return 1; }
+    // 整池贴图已读标记缓冲（编译器 S2APoolReadMark）：没有客体来源，回放绑自持的那块（rp_res.c rp_pool_mark_buf）。
+    //   着色器只往里写常量 1、GPU 上没人读它，所以布局里记只读：可写项会让后端把这一笔算成「图形存储写」（pd_store，之后的读要等屏障），
+    //   对这块是白等。主机读它在段完成之后，段末的「全部写对主机可见」屏障（backend_vulkan.c 段末 mem_barrier）已经管到
+    if (b->kind == 5 && b->count == 1) { e->cls = NVN_GPU_RES_SSBO; e->src_kind = NVN_RB_PMARK; e->access = NVN_GPU_ACC_R; return 1; }
     // 图像：单个存储图像（解析器给出 NVN 图像槽 0..7，放在 tex_slot），计算与图形阶段同一形态；回放按槽取这一阶段 BindImage 的句柄
     //   建存储视图（rp_draw.c image_resolve：计算派发与绘制共用）。imageBuffer（Dim=Buffer）是存储纹素缓冲：同一个图像槽，
     //   类别 IMAGE_TBUF（描述符 STORAGE_TEXEL_BUFFER），回放按槽里的缓冲贴图建缓冲视图（rp_draw.c texel_view，同 Ryujinx 按 isImage 绑 TextureBuffer）

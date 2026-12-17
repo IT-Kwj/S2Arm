@@ -40,6 +40,21 @@ int main(int argc, char **argv) {
     assert(argc == 3); mode = "window";
     const char *test = argv[1];
     // 版本两行：起局前交进来（运行行里夹一个换行，核它不会拆成两行），其余同 success
+    // 12-16：描述文件闭包 ≠ 本引擎编译器（run_v2 在会话日志接上之前判）：红行要进本局会话日志（诊断包的 logs/host.log），
+    //   closure-same 一行都不许有。起局停在窗口那步（夹具 s2a_window_ok 返回 0），与 success 同
+    if (!strcmp(test, "closure-stale") || !strcmp(test, "closure-same")) {
+        if (!strcmp(test, "closure-stale")) g_engine_closure = "s2a-dc1-engine-new";
+        build_descriptor();
+        const char *names2[] = {"main", "sdk"};
+        struct s2a_android_runtime_request_v2 r2; memset(&r2, 0, sizeof r2);
+        r2.size = sizeof r2; r2.version = S2A_ANDROID_RUNTIME_ABI_V2; r2.mode_preference = S2A_DIRECT_MODE_AUTO;
+        r2.services.base = (struct s2a_android_services_request){sizeof r2.services.base, 1, session, (void *)0x123, &host, "/frozen/game", argv[2], (void *)0x456, 1, 0};
+        r2.services.base.version = S2A_ANDROID_SERVICES_ABI_V2; r2.services.base.size = S2A_ANDROID_SERVICES_REQUEST_V2_SIZE;
+        r2.module_dir = "/frozen/modules"; r2.module_names = names2; r2.module_count = 2; r2.program_id = pid;
+        r2.graphics.json = (const uint8_t *)descriptor_json; r2.graphics.bytes = descriptor_bytes;
+        assert(s2a_android_runtime_run_v2(&r2) == S2A_RUNTIME_WINDOW);
+        return 0;
+    }
     if (!strcmp(test, "version")) { s2a_android_version_lines_set("出包版本：v0.7.4（构建 abc123456）", "运行版本：v0.8.0\n（构建 def456789）"); test = "success"; }
     const char *names[] = {"main", "sdk"};
     struct s2a_android_runtime_request r = {

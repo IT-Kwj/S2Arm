@@ -246,6 +246,7 @@ nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c, int samp, int base, uint32_t n, 
     if (why) *why = "pool_table_unresolved";
     return NULL;
 }
+nvn_gpu_buf rp_pool_mark_buf(void){return NULL;} void rp_pool_unmarked_note(void){}   // 本夹具不出整池数组：已读标记缓冲没有
 nvn_gpu_samp rp_sampler_for_query(void) { return g_samp; }
 nvn_gpu_samp rp_samp_by_id(int id) { (void)id; return g_samp; }
 nvn_gpu_samp rp_samp_for_tex(int sid, int tid) { (void)sid; (void)tid; return g_samp; }

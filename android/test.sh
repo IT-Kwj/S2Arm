@@ -936,7 +936,7 @@ if [ "$(uname -s)" = Linux ]; then
     # 组合层顺序 / 停止准入 / 收尾结果 / 线程门（12-02 接线：原先门禁手动，main 上编链红了没人发现，替身缺口遮住真缺口）。
     #   都直接编生产 runtime.c + guest_main.c，只有 core/SDK/服务端点是合成夹具；runtime_test 带「删 closure 桩」负对照。
     s2a_gate_step "$PY" "$android_dir/core-link/runtime-tests/run.py" --out "$out/runtime-seq"
-    # 原生会话日志（os.c s2a_android_session_log_start）：成功 / 目录不存在 / 半接线回滚 / 非法请求 / 本局 uuid 五例 + 删落盘调用负对照
+    # 原生会话日志（os.c s2a_android_session_log_start）：成功 / 目录不存在 / 半接线回滚 / 非法请求 / 本局 uuid / 版本 / 闭包不符进会话日志 / 闭包相同无红行 + 删落盘调用、删补打两个负对照
     s2a_gate_step "$PY" "$android_dir/core-link/runtime-tests/session-log/run.py" --out "$out/session-log" \
         --cflag=-Wno-error=prio-ctor-dtor --ndk-include "${ndk_cc%/bin/*}/sysroot/usr/include"
     s2a_gate_step "$PY" "$android_dir/core-link/runtime-tests/run_stop_admission.py" --out "$out/stop-admission"
