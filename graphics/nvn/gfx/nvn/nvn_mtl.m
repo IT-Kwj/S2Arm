@@ -12142,9 +12142,10 @@ static void tex_idle_reclaim_run(uint64_t av, uint64_t lo, uint64_t held, uint64
             pthread_mutex_lock(&g_gpw_mu); const int ever = nvn_hm_get(&g_gpw_ser, &x.r.key) != NULL; pthread_mutex_unlock(&g_gpw_mu);
             if (ever) g_reclaim_gpw_ever++;
             if (ever || k <= 32 || !(k & (k - 1))) {
-                MLOG("%sidle texture let go #%llu: ser=%llu %ux%ux%u levels %u target %u format %#x flags %#x storage %p +%llu, %s, idle %llu submissions%s",
+                const uint64_t age = nvn_reclaim_idle_age_ns(now, x.r.used);   // x.r.used 是最近一次用的时刻（纳秒），与判定同一个取法
+                MLOG("%sidle texture let go #%llu: ser=%llu %ux%ux%u levels %u target %u format %#x flags %#x storage %p +%llu, %s, idle %s%llu ms%s",
                      ever ? "【红】" : "", (unsigned long long)k, (unsigned long long)x.r.key, x.w, x.h, x.d, x.lv, x.tg, x.fmt, x.fl, (const void *)x.mem, (unsigned long long)x.size, [o isKindOfClass:[NvPkg class]] ? "packaged" : "live",
-                     (unsigned long long)(g_fence + 1 - x.r.used), ever ? " — the GPU wrote a whole level of it once and no write is on record now: rebuilt from guest memory it may show old bytes" : "");
+                     age == UINT64_MAX ? "never read, " : "", (unsigned long long)(age == UINT64_MAX ? 0 : age / 1000000ull), ever ? " — the GPU wrote a whole level of it once and no write is on record now: rebuilt from guest memory it may show old bytes" : "");
             }
         }
         if (alias_has(o) || tbuf_view_has(o)) defer_obj_unref(o); else defer_obj_release(o); ser_map_del_locked(SR_LIVE, &g_by_serial, x.r.key); drop_note(x.r.key, DR_RECLAIM);   // as serial_del (deferred, borrow-safe): a shared texture stays in the sharing table (unreferenced now, alias_orphan_pass)
