@@ -524,6 +524,25 @@ static partial class P {
             Console.WriteLine("romfs_header " + string.Join(" ", Enumerable.Range(0, 10).Select(k => "0x" + BitConverter.ToUInt64(hb, k * 8).ToString("x"))));
             return 0;
         }
+        // 诊断（12-17 #3288 按格式扫库）：S2A_NXUNPACK_ROMFS_HEADS=<n>（1–64）只打资源分区（叠加更新后）与各 DLC 数据分区里每个文件的头 n 字节，
+        //   一行一个「romfs_head\t<romfs|aoc/序号>/<路径>\t<字节>\t<头 n 字节十六进制>」就退出，不写任何文件；DLC 解不开打一行「romfs_head_fail」接着下一个
+        if (int.TryParse(Environment.GetEnvironmentVariable("S2A_NXUNPACK_ROMFS_HEADS"), out int headN) && headN >= 1 && headN <= 64) {
+            void Heads(Func<IStorage> open, string root) {
+                var fs = new RomFsFileSystem(open()); var hitems = new List<Item>(); Walk(fs, "/", root, "", open, hitems); var hb = new byte[headN];
+                foreach (Item it in hitems) {
+                    using var f = new UniqueRef<IFile>(); fs.OpenFile(ref f.Ref, it.Path.ToU8Span(), OpenMode.Read).ThrowIfFailure();
+                    f.Get.Read(out long got, 0, hb.AsSpan(0, (int)Math.Min(headN, it.Size)), ReadOption.None).ThrowIfFailure();
+                    Console.WriteLine($"romfs_head\t{it.Rel}\t{it.Size}\t{Convert.ToHexString(hb, 0, (int)got).ToLowerInvariant()}");
+                }
+            }
+            if (new Nca(Ks, Where[baseId]()).SectionExists(NcaSectionType.Data)) Heads(() => RomfsOpener(IntegrityCheckLevel.None), "romfs");
+            foreach (Cnmt m in dlc) {
+                int idx = (int)(m.TitleId - tid - 0x1000); string did = Cid(m, ContentType.Data);
+                try { if (did == null || !Where.ContainsKey(did)) throw new IOException("数据内容不在给的文件里"); Heads(() => new Nca(Ks, Where[did]()).OpenStorage(NcaSectionType.Data, IntegrityCheckLevel.None), $"aoc/{idx}"); }
+                catch (Exception e) { Console.WriteLine($"romfs_head_fail\taoc/{idx}\t{e.GetType().Name}：{e.Message.Split('\n')[0]}"); }
+            }
+            return 0;
+        }
 
         // --html-only：只给已有产物根补离线网页（html/），不动别的
         if (htmlOnly) { Directory.CreateDirectory(D); ExtractHtml(); return 0; }
