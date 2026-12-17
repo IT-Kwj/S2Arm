@@ -1786,6 +1786,11 @@ static uint32_t ctl_hold_len(const NVNshaderData *sd, int keyed) {
 NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData *sd) {
     prog_t *o = (prog_t *)p;
     if (n < 0 || n > 6) { LOG("【红】 ProgramSetShaders stage count %d", n); return 0; }
+    {   // 常驻计数（12-16）：程序按几段登记。分阶段登记（n = 1，顶点、片元各一个程序，绑定时才合成一对）的款按对查的提前建全部落空
+        //   （iOS 云端种子按需表、安卓 / 鸿蒙规范预热的程序创建信号），随玩家诊断回来数有多少款是这样；2 的幂次打一行（256 起）
+        static _Atomic uint64_t c1, c2; uint64_t m = n == 1 ? atomic_fetch_add(&c1, 1) + 1 + atomic_load(&c2) : n >= 2 ? atomic_fetch_add(&c2, 1) + 1 + atomic_load(&c1) : 0;
+        if (m >= 256 && !(m & (m - 1))) LOG("程序登记：共 %llu 次，单段（n=1）%llu 次、多段（n≥2）%llu 次", (unsigned long long)m, (unsigned long long)atomic_load(&c1), (unsigned long long)atomic_load(&c2));
+    }
     NVNshaderData sdc[6]; for (int i = 0; i < n; i++) { sdc[i] = sd[i]; sdc[i].data = GA(sd[i].data); } sd = sdc;   // 代码区地址换回 CPU（见 GPU 地址空间）
 #if defined(__ANDROID__) || defined(__OHOS__)
     uint64_t old_serial = o->serial;   // 旧阶段的 pin 等到新阶段存好/ pin 好之后再解，换 SetShaders 期间不留空窗
