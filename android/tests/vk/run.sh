@@ -62,14 +62,17 @@ if [ -z "$mode" ] && [ -z "${S2A_GS_CHAIN_OUT:-}" ] && [ -z "${S2A_VULKAN_IMAGE_
     export S2A_GS_CHAIN_OUT="build/696-real-compiler.$$"; gs_chain_own=1
 fi
 gs_out="$repo/${S2A_GS_CHAIN_OUT:-build/696-real-compiler}"
-gs_chain_drop() { if [ -n "$gs_chain_own" ]; then rm -rf "$gs_out"; fi; }
+shim_out=   # 窄 shim wrap 直通用例的输出目录（每次调用独立，见下）；退出时与链产物一起删
+gs_chain_drop() { if [ -n "$gs_chain_own" ]; then rm -rf "$gs_out"; fi; if [ -n "$shim_out" ]; then rm -rf "$shim_out"; fi; }
 trap gs_chain_drop EXIT
 standalone_mode() { [ -n "$mode" ] && [ -f "$repo/android/tests/vk/standalone/${mode#--}.sh" ]; }
 # 窄 shim 的 wrap 直通用例（#1091 复审）：不设驱动时 5 个入口必须逐条落 __real_*。
 # 只依赖编译器与仓内 Vulkan 头，不需要 lavapipe / validation，放在容器分流之前无条件跑。
+# 输出目录每次调用独立（12-17）：原先固定 build/vk-loader-shim/，门禁 android_vk_fixtures0..7 / android_vk_test 同一棵树并行跑 run.sh，
+#   一份 cc -o 正在覆盖写，另一份正在执行它 → 「Text file busy」rc=126 随机假红（Linux 门禁机 4 路并行时 fixtures2 0 秒 rc=126）。
 if [ "$(uname -s)" = Linux ]; then
-    shim_out="$repo/build/vk-loader-shim"
-    mkdir -p "$shim_out"
+    mkdir -p "$repo/build"
+    shim_out=$(mktemp -d "$repo/build/vk-loader-shim.XXXXXX")
     cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror \
         -DS2A_ANDROID_VK_LOADER_SHIM=1 \
         -I "$repo/graphics/nvn/third_party/vulkan-headers/include" \
