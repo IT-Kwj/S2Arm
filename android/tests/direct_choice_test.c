@@ -1,6 +1,6 @@
 // #274：direct-vulkan.txt 只有一份解析（direct_choice.c）。同一份描述，s2a_vk_descriptor_read、
-// 就绪判定 s2a_vk_lib_ready、AUTO 判定 s2a_vk_auto_resolve 给同一结论；AUTO 回通用的原因点名读到的文件；
-// attempt 标记原子写、正常结束删；fail 只在手动直连正常结束时清（s2a_vk_session_end）。手动直连的会话侧（session_prepare 对坏描述返回错误）由
+// 就绪判定 s2a_vk_lib_ready、AUTO 判定 s2a_vk_auto_resolve 给同一结论；AUTO 走通用的原因点名读到的文件；
+// AUTO 只看包（#3283）：上局的 fail / attempt 标记不改结论；attempt 标记原子写、正常结束删；fail 只在手动直连正常结束时清（s2a_vk_session_end）。手动直连的会话侧（session_prepare 对坏描述返回错误）由
 // native/direct-vk-tests/session_test.c 证，这里另查 direct_session.c 里没有第二份解析。
 // 使用临时目录；不含游戏数据。用法：direct_choice_test <android/native/direct_session.c>
 #define _GNU_SOURCE
@@ -99,20 +99,16 @@ int main(int argc, char **argv) {
     CHECK(!s2a_vk_auto_resolve(NULL, state, why, sizeof why) && strstr(why, "没有游戏目录或状态目录"), "auto without game dir");
     CHECK(!s2a_vk_auto_resolve(game, "", why, sizeof why) && strstr(why, "没有游戏目录或状态目录"), "auto without state dir");
 
-    // 有效描述 + 上局标记：fail 先于 attempt，原因点名文件；fail 带首行，空文件写“空”
+    // 有效描述 + 上局标记（#3283）：fail / attempt 都不改 AUTO 结论，照样直连；原因只点名描述文件
     write_text(descriptor, "S2ARM_VULKAN_DIRECT_V1\nsubsdk0\n");
-    CHECK(s2a_vk_auto_resolve(game, state, why, sizeof why) == 1 && strstr(why, "就绪："), "ready without markers");
+    CHECK(s2a_vk_auto_resolve(game, state, why, sizeof why) == 1 && strstr(why, "就绪：") && strstr(why, descriptor), "ready without markers");
     write_text(fail, "device lost\nsecond line\n");
-    CHECK(!s2a_vk_auto_resolve(game, state, why, sizeof why), "fail marker → generic");
-    CHECK(strstr(why, fail) && strstr(why, "上局直连失败") && strstr(why, "（device lost）") && !strstr(why, "second"), "fail reason names file and first line");
+    CHECK(s2a_vk_auto_resolve(game, state, why, sizeof why) == 1 && !strstr(why, fail), "fail marker does not change AUTO");
     CHECK(s2a_vk_lib_ready(game), "fail marker does not change package readiness");
-    write_text(fail, "");
-    CHECK(!s2a_vk_auto_resolve(game, state, why, sizeof why) && strstr(why, "（空）"), "empty fail marker");
     CHECK_RC(s2a_vk_attempt_begin(state), 0, "begin with fail marker present");
-    CHECK(!s2a_vk_auto_resolve(game, state, why, sizeof why) && strstr(why, fail), "fail reported before attempt");
+    CHECK(s2a_vk_auto_resolve(game, state, why, sizeof why) == 1 && !strstr(why, attempt), "fail + attempt markers do not change AUTO");
     CHECK(unlink(fail) == 0, "remove fail");
-    CHECK(!s2a_vk_auto_resolve(game, state, why, sizeof why), "attempt marker → generic");
-    CHECK(strstr(why, attempt) && strstr(why, "上局直连没有正常结束"), "attempt reason names file");
+    CHECK(s2a_vk_auto_resolve(game, state, why, sizeof why) == 1, "attempt marker does not change AUTO");
 
     // attempt：原子写（没有 .tmp 残留）、内容完整；end 删掉，重复 end 也是 0
     char tmpfile[800];
@@ -136,23 +132,19 @@ int main(int argc, char **argv) {
     CHECK_RC(s2a_vk_attempt_begin(long_dir), ENAMETOOLONG, "begin long dir");
 
     // 会话结束（维护方定，同 NVN 直连 s2a_direct_finish）：
-    // ① 上局失败留下 fail → 手动直连重试且正常结束 → fail 与 attempt 都清 → AUTO 恢复走直连
+    // ① 上局失败留下 fail → 手动直连重试且正常结束 → fail 与 attempt 都清
     write_text(fail, "device lost\n");
-    CHECK(!s2a_vk_auto_resolve(game, state, why, sizeof why), "fail before manual retry");
     CHECK_RC(s2a_vk_attempt_begin(state), 0, "manual retry begins");
     CHECK_RC(s2a_vk_session_end(state, S2A_VK_CHOICE_DIRECT, 1, 0), 0, "manual normal end");
     CHECK(!exists(fail) && !exists(attempt), "manual normal end clears fail and attempt");
-    CHECK(s2a_vk_auto_resolve(game, state, why, sizeof why) == 1, "AUTO goes direct again after manual normal end");
-    // ② 手动直连再次异常结束（被杀 / 停不干净 = normal 0）→ fail、attempt 都留着 → AUTO 仍回通用
+    // ② 手动直连再次异常结束（被杀 / 停不干净 = normal 0）→ fail、attempt 都留着
     write_text(fail, "device lost\n");
     CHECK_RC(s2a_vk_attempt_begin(state), 0, "manual retry begins again");
     CHECK_RC(s2a_vk_session_end(state, S2A_VK_CHOICE_DIRECT, 0, 0), 0, "manual abnormal end");
     CHECK(exists(fail) && exists(attempt), "manual abnormal end keeps fail and attempt");
-    CHECK(!s2a_vk_auto_resolve(game, state, why, sizeof why) && strstr(why, fail), "AUTO still generic after manual abnormal end");
     // ③ 手动直连本局又写了 fail（设备丢失后照常停下）→ 正常停止只清 attempt，fail 留着
     CHECK_RC(s2a_vk_session_end(state, S2A_VK_CHOICE_DIRECT, 1, 1), 0, "manual end after failing this session");
     CHECK(exists(fail) && !exists(attempt), "fail written this session is kept");
-    CHECK(!s2a_vk_auto_resolve(game, state, why, sizeof why) && strstr(why, fail), "AUTO generic after this session's failure");
     // ④ AUTO 正常结束不清 fail（只清 attempt）；通用什么都不碰；参数不对 EINVAL
     CHECK_RC(s2a_vk_attempt_begin(state), 0, "auto session begins");
     CHECK_RC(s2a_vk_session_end(state, S2A_VK_CHOICE_AUTO, 1, 0), 0, "auto normal end");

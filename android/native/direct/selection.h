@@ -64,6 +64,10 @@ int32_t s2a_direct_select(const struct s2a_graphics_descriptor_v1 *descriptor,
                           const struct s2a_direct_provider *provider,
                           struct s2a_direct_selection *out, char *why, size_t why_size);
 
+// 不经 NVN 直连准入、直接定成 generic（reason 写原因）：runtime 判出本局是 Vulkan 客体（包里有有效 direct-vulkan.txt）时用，
+// 这类包即使挂着 graphics.v1.json（0.8.3 及以前出的包每款都挂）也不冻结 NVN 直连，vk-direct 才走得到（#3283）。
+int32_t s2a_direct_select_generic(uint64_t session, const char *reason, struct s2a_direct_selection *out);
+
 // 进程级冻结：只允许发布一次；发布后 current 只读。失败返回负码。
 int32_t s2a_direct_selection_publish(const struct s2a_direct_selection *selection);
 const struct s2a_direct_selection *s2a_direct_selection_current(void);

@@ -154,6 +154,14 @@ static int32_t rollback(const struct s2a_direct_api_v1 *table) {
     return table->destroy(table->context);
 }
 
+int32_t s2a_direct_select_generic(uint64_t session, const char *reason, struct s2a_direct_selection *out) {
+    if (!out || !session || !reason || !*reason) return S2A_DIRECT_RES_ARGUMENT;
+    memset(out, 0, sizeof *out);
+    out->session = session;
+    set_decision(out, 0, reason);
+    return S2A_DIRECT_RES_OK;
+}
+
 int32_t s2a_direct_select(const struct s2a_graphics_descriptor_v1 *descriptor,
                           uint32_t mode_preference, uint64_t session, const char *state_dir,
                           const struct s2a_direct_provider *provider,

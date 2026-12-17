@@ -671,10 +671,10 @@ int s2a_android_vk_session_prepare(const struct s2a_wsi_api *api, const char *ga
     int choice = requested;
     pthread_mutex_unlock(&choice_lock);
     if (choice == S2A_VK_CHOICE_GENERIC) return 0;
-    // AUTO（#274）：本包没有有效描述、或状态目录里有上局的 fail / attempt 标记 → 回通用，打一行写明读到了哪个文件；
-    //   之后准备失败（attempt 写不了、libvulkan 打不开、桥接配置失败）也在提交前回通用并说明原因。
-    //   手动直连（DIRECT）照旧：任何一步失败都返回错误，由 runtime 报红停在报红页，不悄悄改通用。
-    //   每条 AUTO 路径只打一行 "[vk-direct] AUTO → …"：回通用在回的那一刻打，走直连在提交后打。
+    // AUTO（缺省，#3283）：只看包——没有有效 direct-vulkan.txt（NVN / GL 款）→ 通用，打一行写明读到的文件；有 → 直连。
+    //   判成直连之后的失败（attempt 写不了、libvulkan 打不开、桥接配置失败）同手动直连：返回错误，runtime 报红停在报红页。
+    //   不回通用：通用路径画不了 Vulkan 款（游戏的 vk* 落到它自带的驱动，全黑），回通用只是把报红换成黑屏（jhz 11-10「只走直连」）。
+    //   每条 AUTO 路径只打一行 "[vk-direct] AUTO → …"：通用在判的那一刻打，直连在提交后打，失败打「直连准备失败」。
     int automatic = choice == S2A_VK_CHOICE_AUTO;
     char why[512] = "";
     if (automatic && !s2a_vk_auto_resolve(game_dir, state_dir, why, sizeof why)) {
@@ -692,12 +692,11 @@ int s2a_android_vk_session_prepare(const struct s2a_wsi_api *api, const char *ga
     if (result) return result;
     if (snprintf(fail_path, sizeof fail_path, "%s/vulkan-direct.fail", state_dir) >= (int)sizeof fail_path) return ENAMETOOLONG;
     if (snprintf(attempt_dir, sizeof attempt_dir, "%s", state_dir) >= (int)sizeof attempt_dir) return ENAMETOOLONG;
-    // attempt 标记在碰 Vulkan 之前写：之后崩溃或被杀都留下它，下次 AUTO 据此回通用
+    // attempt 标记在碰 Vulkan 之前写：之后崩溃或被杀都留下它（记录上局没正常结束，不影响下次选择）
     if ((result = s2a_vk_attempt_begin(state_dir))) {
-        if (!automatic) return result;
-        fprintf(stderr, "[vk-direct] AUTO → 通用：写不了 %s/vulkan-direct.attempt（errno=%d）\n", state_dir, result);
+        fprintf(stderr, "[vk-direct] 直连准备失败：写不了 %s/vulkan-direct.attempt（errno=%d）\n", state_dir, result);
         attempt_dir[0] = 0;
-        return 0;
+        return result;
     }
     lease_api = api;
     loader = custom_driver_open(state_dir);   // 没选驱动 / 失败 → NULL，下面照原路走系统 loader
@@ -710,13 +709,12 @@ int s2a_android_vk_session_prepare(const struct s2a_wsi_api *api, const char *ga
         result = s2a_android_vk_configure(&h);
     }
     if (result) {
-        // 没提交直连：撤掉本次 attempt（不是“上局没正常结束”）。手动 → 报红；AUTO → 回通用并说明
+        // 没提交直连：撤掉本次 attempt（不是“上局没正常结束”），报红
         s2a_vk_attempt_end(state_dir);
         attempt_dir[0] = 0;
         lease_api = NULL;   // loader 不 dlclose：配置失败时桥接层是否还留着取自它的指针不归这里判，同改前一样留着
-        if (!automatic) return result;
-        fprintf(stderr, "[vk-direct] AUTO → 通用：%s失败（errno=%d）\n", result == ENOENT ? "打开 libvulkan.so " : "直连桥接配置", result);
-        return 0;
+        fprintf(stderr, "[vk-direct] 直连准备失败：%s失败（errno=%d）\n", result == ENOENT ? "打开 libvulkan.so " : "直连桥接配置", result);
+        return result;
     }
     skipped = mask;
     session_choice = choice;

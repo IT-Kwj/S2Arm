@@ -128,6 +128,7 @@ static void *enter_guest(void *args) {
 
 // 未编入/未就绪的直连前端：direct 已 commit 时禁止继续跑 generic GPU。
 int s2a_direct_frontend_ready(void) __attribute__((weak));
+int s2a_vk_lib_ready(const char *game_data) __attribute__((weak));   // direct_choice.c：包里有有效 direct-vulkan.txt = Vulkan 客体
 
 static int run_common(const struct s2a_android_runtime_request *r,
                       struct s2a_android_services_request_v2 *services_v2,
@@ -207,8 +208,13 @@ static int run_common(const struct s2a_android_runtime_request *r,
         struct s2a_direct_selection selection;
         // selection 的原因里会带 identity 错误的双方 closure（见 profile_compose.c），160 字节不够。
         char why[560] = "";
-        int32_t selected = s2a_direct_select(descriptor, mode_preference, r->services.session_id,
-            r->services.state_dir, s2a_direct_provider_default(), &selection, why, sizeof why);
+        // Vulkan 客体（#3283）：NVN 直连只给 NVN 款。0.8.3 及以前出的包每款都挂 graphics.v1.json，Java 又恒传 direct，
+        //   照常选会把 Vulkan 款冻结成 NVN 直连，vk-direct（AndroidGameRuntime 里 directSession == null 才走）走不到，游戏的 vk* 落到自带驱动、全黑。
+        //   新出的 Vulkan 款不再挂描述符（package.py），这一判兜住已出的旧包。
+        int32_t selected = s2a_vk_lib_ready && s2a_vk_lib_ready(data_dir)
+            ? s2a_direct_select_generic(r->services.session_id, "Vulkan guest (direct-vulkan.txt): NVN direct not frozen", &selection)
+            : s2a_direct_select(descriptor, mode_preference, r->services.session_id,
+                r->services.state_dir, s2a_direct_provider_default(), &selection, why, sizeof why);
         if (selected < 0) return failed(S2A_RUNTIME_DIRECT, selected,
             why[0] ? why : "direct admission failed before relocation");
         if (s2a_direct_selection_publish(&selection)) return failed(S2A_RUNTIME_DIRECT, -9,

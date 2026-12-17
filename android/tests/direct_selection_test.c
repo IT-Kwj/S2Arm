@@ -111,6 +111,18 @@ int main(void) {
     struct s2a_direct_selection s;
     char why[128];
 
+    // #3283 Vulkan 客体：不经准入直接定 generic，不碰 provider，原因原样带出；参数不对拒
+    {
+        int calls = prepare_calls;
+        memset(&s, 0x5a, sizeof s);
+        CHECK_RC(s2a_direct_select_generic(7, "Vulkan guest (direct-vulkan.txt): NVN direct not frozen", &s), S2A_DIRECT_RES_OK, "vk guest generic");
+        CHECK(s.mode == 0 && s.decision == S2A_DIRECT_DECISION_GENERIC && s.session == 7 && s.table.context == NULL &&
+              !strcmp(s.reason, "Vulkan guest (direct-vulkan.txt): NVN direct not frozen") && prepare_calls == calls, "vk guest generic fields");
+        CHECK_RC(s2a_direct_select_generic(0, "x", &s), S2A_DIRECT_RES_ARGUMENT, "vk guest generic session 0");
+        CHECK_RC(s2a_direct_select_generic(7, "", &s), S2A_DIRECT_RES_ARGUMENT, "vk guest generic empty reason");
+        CHECK_RC(s2a_direct_select_generic(7, "x", NULL), S2A_DIRECT_RES_ARGUMENT, "vk guest generic null out");
+    }
+
     // 空库用真实 live profile 建锁。模拟 commit 后进程被强杀，下一次 AUTO 必须
     // 检查 live 键并清退候选，而不是因为 profiles=[] 就忘记上一次故障。
     {
