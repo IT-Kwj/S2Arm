@@ -677,7 +677,7 @@ namespace S2Arm.Gfx.Widen
         int _fbMiss, _fbChanged; uint _fbSig; long _fbStart, _fbEnd = -1;
         public long FallbackShortest = -1;
         public long WideShortest = -1;   // 解除后到再次回退之间的宽屏段里最短的一段（上屏次数），-1 = 还没有过
-        public long BlankSamples;   // 中间也没内容、不计的样本数   // 已解除的回退里持续最短的一次（上屏次数），-1 = 还没解除过
+        public long BlankSamples, EdgeSamples;   // 中间也没内容、不计的样本数   // 已解除的回退里持续最短的一次（上屏次数），-1 = 还没解除过
         public long Fallbacks, FallbackRetries, FallbackFrames;
         /// <summary>3D 镜头帧原比例回退（族 1 ③，11-01）：游戏用透视镜头画、放宽后两侧游戏根本没画到（哨兵还在）时，上屏只取存储中间 16:9（Present 返回 5、裁剪框收进中间）。
         /// 两侧本就空，中间这块就是原版的视角与界面，不用动改写器。判据比纯 2D 严：要「没画到」，画成纯色 / 暗也不算（真 3D 场景放宽后两侧总被画到，夜空 / 太空不误回退）。
@@ -688,17 +688,50 @@ namespace S2Arm.Gfx.Widen
         /// 触发同上（纯 2D 帧两侧没内容 / 3D 帧两侧没画到），回退期间游戏照常画宽、两侧带还采得到：任一侧有内容就是能放宽的直接证据（同 3D 回退的解除法）</summary>
         public bool CropUi;
         /// <summary>两侧覆盖样本（只给「有没有内容」，没画到不另报：只走纯 2D 判据）</summary>
-        public void SideCoverage(bool leftDrawn, bool rightDrawn, uint sig) => SideCoverage(leftDrawn, rightDrawn, false, false, sig);
+        public bool SideCoverage(bool leftDrawn, bool rightDrawn, uint sig) => SideCoverage(leftDrawn, rightDrawn, false, false, sig);
+        public bool SideCoverage(bool leftDrawn, bool rightDrawn, bool leftUndrawn, bool rightUndrawn, uint sig) => SideCoverage(leftDrawn, rightDrawn, leftUndrawn, rightUndrawn, false, false, sig);
+
+        // 一侧纯色直边（12-17）：3D 镜头帧放宽后，一侧带从外沿起是一段清屏纯色、和画面内容之间是一条竖直的直线（每行纯色段一样长）——
+        //   游戏只按自己的 16:9 视锥画（地图页的地图块按原视锥裁掉，放宽露出左侧 88 列清屏黑、断口贯穿全部行）。只看颜色不看哨兵：
+        //   那段纯色是不是游戏「画」的（清屏 / 黑底板）都一样是没铺满。两侧都没画到的老判据（哨兵）照旧，这条是另一种证据，任一侧成立就算
+        //   暗场景不误判：暗角 / 夜空是渐变、各行暗段长短不一；一侧整条带都是同一纯色（看不到断口）也不算——看不出是没画到还是夜空 / 太空
+        public const int EdgeRows = 32, EdgeCols = 16;   // 同 widen_fallback.inc 采样内核：每侧带 32 行 × 16 列，列 0 = 带的外沿
+        public const int EdgeMinRun = 4;                 // 纯色段至少 4 列（带宽的 1/4）
+        public const int EdgeTol = 2;                    // 「同一纯色」：每个通道差 ≤ 2/255
+        /// <summary>一侧带（EdgeRows × EdgeCols，行优先、每行列 0 = 外沿，0xBBGGRR）是否「外沿起一段同一纯色、断口在带里、各行断口同一列」：
+        /// 每行外沿点颜色都相同；按行数纯色段长度，出现最多的那个长度 m 满足 EdgeMinRun ≤ m &lt; EdgeCols，且至少 EdgeRows − 2 行恰好是 m</summary>
+        public static bool FlatEdge(ReadOnlySpan<uint> g)
+        {
+            if (g.Length != EdgeRows * EdgeCols) return false;
+            uint c0 = g[0]; Span<int> hist = stackalloc int[EdgeCols + 1];
+            for (int r = 0; r < EdgeRows; r++)
+            {
+                ReadOnlySpan<uint> row = g.Slice(r * EdgeCols, EdgeCols);
+                if (!SameColor(row[0], c0)) return false;
+                int n = 1; while (n < EdgeCols && SameColor(row[n], c0)) n++;
+                hist[n]++;
+            }
+            int m = 0; for (int i = 1; i <= EdgeCols; i++) if (hist[i] > hist[m]) m = i;
+            return m >= EdgeMinRun && m < EdgeCols && hist[m] >= EdgeRows - 2;
+        }
+        static bool SameColor(uint a, uint b)
+        {
+            for (int s = 0; s < 24; s += 8) if (Math.Abs((int)(a >> s & 255) - (int)(b >> s & 255)) > EdgeTol) return false;
+            return true;
+        }
         /// <summary>两侧覆盖样本：leftDrawn / rightDrawn = 出图两侧带本帧有游戏内容（画到且亮度不是一片均匀）；leftUndrawn / rightUndrawn = 两侧带一半以上的点
-        /// 游戏根本没画到（哨兵还在）；sig = 中间区 8 格各 4 位亮度（第 i 格在 4i 位）</summary>
-        public void SideCoverage(bool leftDrawn, bool rightDrawn, bool leftUndrawn, bool rightUndrawn, uint sig)
+        /// 游戏根本没画到（哨兵还在）；leftEdge / rightEdge = 这侧带是「一侧纯色直边」（FlatEdge，只对 3D 镜头帧算数）；sig = 中间区 8 格各 4 位亮度（第 i 格在 4i 位）。
+        /// 返回这个样本是否算「没铺满」（调用方据此补采，不等常规节拍）</summary>
+        public bool SideCoverage(bool leftDrawn, bool rightDrawn, bool leftUndrawn, bool rightUndrawn, bool leftEdge, bool rightEdge, uint sig)
         {
             var rw = Rewriter;
             // 中间也没内容（8 格亮度最高 ≤ 1 档：开机黑屏、过场黑幕）的样本不是「游戏只画 16:9」的证据，也不说明换了场景：不计、不清零、不解除。
             //   植物大战僵尸开机黑屏两侧也黑 → 旧规则回退，之后协议页底板暗、签名只变 0–1 档，回退锁死（pvz_fb21 采样存图：回退中两侧被原比例页清黑）
             uint top = 0; for (int i = 0; i < 8; i++) top = Math.Max(top, sig >> (4 * i) & 15);
-            if (top <= 1) { BlankSamples++; return; }
-            bool pure2d = rw.Pure2DRecent, ui = Mode == WidenMode.Ui, bare = pure2d ? !leftDrawn && !rightDrawn : leftUndrawn && rightUndrawn;
+            if (top <= 1) { BlankSamples++; return false; }
+            bool pure2d = rw.Pure2DRecent, ui = Mode == WidenMode.Ui, edge = !pure2d && !ui && (leftEdge || rightEdge);   // 只认宿主放宽的 3D 镜头帧（Ui 模式是游戏自己出宽图，另有判据）
+            bool bare = pure2d ? !leftDrawn && !rightDrawn : leftUndrawn && rightUndrawn || edge;
+            if (edge) EdgeSamples++;
             if (!rw.Pure2DOff && !Crop3D && !CropUi)
             {
                 // 纯 2D 帧：两侧都没内容（没画到或纯色）；3D 镜头帧：两侧都没画到（哨兵还在）
@@ -706,11 +739,12 @@ namespace S2Arm.Gfx.Widen
                     _fbSig = sig; _fbMiss = 0; _fbChanged = 0; _fbStart = Frame.Frames; Fallbacks++; long wide = _fbEnd < 0 ? -1 : Frame.Frames - _fbEnd; if (wide >= 0 && (WideShortest < 0 || wide < WideShortest)) WideShortest = wide;
                     Console.Error.WriteLine(ui ? $"[宽屏·核心] 原比例回退：游戏自己出宽图（Ui 模式）的{(pure2d ? "纯 2D 帧两侧都没有游戏内容（没画到或只画了纯色）" : "3D 镜头帧两侧游戏都没画到")}（连续 {FallbackSamples} 个样本），上屏收进中间 16:9（第 {Fallbacks} 次{(wide >= 0 ? $"，距上次解除 {wide} 次上屏" : "")}）"
                         : pure2d ? $"[宽屏·核心] 原比例回退：纯 2D 帧放宽后两侧都没有游戏内容（没画到或只画了纯色）（连续 {FallbackSamples} 个样本），整帧退回 16:9 居中（第 {Fallbacks} 次{(wide >= 0 ? $"，距上次解除 {wide} 次上屏" : "")}）"
+                        : edge && !(leftUndrawn && rightUndrawn) ? $"[宽屏·核心] 原比例回退：3D 镜头帧放宽后{(leftEdge ? "左" : "右")}侧是清屏纯色、断口一条直线（连续 {FallbackSamples} 个样本），上屏只取中间 16:9（第 {Fallbacks} 次{(wide >= 0 ? $"，距上次解除 {wide} 次上屏" : "")}）"
                         : $"[宽屏·核心] 原比例回退：3D 镜头帧放宽后两侧游戏都没画到（连续 {FallbackSamples} 个样本），上屏只取中间 16:9（第 {Fallbacks} 次{(wide >= 0 ? $"，距上次解除 {wide} 次上屏" : "")}）"); } }
                 else _fbMiss = 0;
             }
             // 3D 裁剪回退期间游戏照常放宽画、只是上屏裁掉两侧：两侧带还采得到，任一侧被画到（进关、3D 场景铺满）就是能放宽的直接证据，不靠中间签名猜换场景
-            else if (CropUi ? bare : Crop3D ? leftUndrawn && rightUndrawn : !SceneChanged(sig, _fbSig)) _fbChanged = 0;
+            else if (CropUi ? bare : Crop3D ? leftUndrawn && rightUndrawn || leftEdge || rightEdge : !SceneChanged(sig, _fbSig)) _fbChanged = 0;   // 3D 回退：两侧没画到或一侧纯色直边还在就不解除
             else if (++_fbChanged >= FallbackSamples && Frame.Frames - _fbStart >= FallbackHoldFrames)
             {
                 long held = Frame.Frames - _fbStart; _fbEnd = Frame.Frames; _fbMiss = 0; _fbChanged = 0;
@@ -720,6 +754,7 @@ namespace S2Arm.Gfx.Widen
                     : $"[宽屏·核心] 原比例回退解除：中间画面换了（签名 {_fbSig:x8} → {sig:x8}，连续 {FallbackSamples} 个样本），重试放宽（第 {FallbackRetries + 1} 次，这次回退持续 {held} 次上屏）");
                 rw.Pure2DOff = false; Crop3D = false; CropUi = false; FallbackRetries++; _lightTgt.Clear();
             }
+            return bare;
         }
         /// <summary>中间区换页 / 换场景：8 格里至少 3 格亮度差 ≥ 3 档（16 档）</summary>
         public static bool SceneChanged(uint a, uint b)
@@ -742,6 +777,6 @@ namespace S2Arm.Gfx.Widen
         public string Report() => $"[宽屏·核心] 模式 {Mode}，k {Rewriter.K:F4}；写深度旁路 {LightDraws} 笔（校验 {LightChecks}、不符 {LightBad}；退回全量的目标 {LightTargetsBad}）；直连绘制 {Draws}（其中纯色 / 小图层按原样铺满 {DrawsOrig}、横向无细节层推满（原尺寸居中层 {DrawsFlatShrunk}、原尺寸界面层 {DrawsFlatPushed}）、窄屏铺满画布层上下铺满 {DrawsTallFilled}、起 16:9 原比例页 {PageDraws}、两侧带没内容先清黑 {SideClears}）；按内容判画布 {Frame.Promoted} 张（未定目标上判过 {Frame.PromoteTries} 笔：视口不铺满 {Frame.PromoteSmallVp}、没读到镜头矩阵 {Frame.PromoteNoCam}）；降采样链中间目标跟着放宽 {Frame.ChainWidened} 张；红：暂存区不够 {ScratchShort}、参数越界 {BadArgs}、异常 {Errors}；没有读法表的着色器 {UnknownShaders} 条；"
             + $"{Rewriter.Stats}；绘制 {Frame.Draws}（放宽目标 {Frame.DrawsWide}、读到改写矩阵 {Frame.DrawsCovered}、界面层 {Frame.DrawsHud}、其中原宽居中 {Frame.DrawsHudCentered}）；写回原值 {Frame.Restores} / 改写值 {Frame.Reapplies}；"
             + $"只扫变了的：比 {Frame.UpBytes >> 10} KB、扫 {Frame.ScanBytes >> 10} KB，影子 {Frame.Shadow.Bytes >> 10} KB，同段未变跳过 {Frame.SameSkips} 次（校验不符 {Frame.SameSkipMiss}），只比更新段 {Frame.RangeBinds} 次（前提不满足改整段 {Frame.RangeFallbacks}、校验不符 {Frame.RangeCheckMiss}）；"
-            + $"镜头：有主镜头的帧 {Cam.ValidFrames}/{Cam.Frames}、认出过的候选 {Cam.Found}、末帧存活候选 {Cam.FrameLive}、末帧抽样深度绘制 {Cam.FrameDepthDraws}（深度 {Cam.DiagD1}×{Cam.DiagN1} / {Cam.DiagD2}×{Cam.DiagN2}；主深度上有计数的候选 {Cam.DiagCand}、最高 {Cam.DiagBest}）；原比例回退 {Fallbacks} 次、解除 {FallbackRetries} 次、回退帧 {FallbackFrames}、最短一次 {(FallbackShortest < 0 ? "—" : FallbackShortest + " 次上屏")}、解除后宽屏段最短 {(WideShortest < 0 ? "—" : WideShortest + " 次上屏")}、中间没内容不计的样本 {BlankSamples}";
+            + $"镜头：有主镜头的帧 {Cam.ValidFrames}/{Cam.Frames}、认出过的候选 {Cam.Found}、末帧存活候选 {Cam.FrameLive}、末帧抽样深度绘制 {Cam.FrameDepthDraws}（深度 {Cam.DiagD1}×{Cam.DiagN1} / {Cam.DiagD2}×{Cam.DiagN2}；主深度上有计数的候选 {Cam.DiagCand}、最高 {Cam.DiagBest}）；原比例回退 {Fallbacks} 次、解除 {FallbackRetries} 次、回退帧 {FallbackFrames}、最短一次 {(FallbackShortest < 0 ? "—" : FallbackShortest + " 次上屏")}、解除后宽屏段最短 {(WideShortest < 0 ? "—" : WideShortest + " 次上屏")}、中间没内容不计的样本 {BlankSamples}、3D 一侧纯色直边样本 {EdgeSamples}";
     }
 }

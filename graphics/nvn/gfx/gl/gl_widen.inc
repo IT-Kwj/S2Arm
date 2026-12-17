@@ -234,15 +234,15 @@ static void wd_emit(id<MTLRenderCommandEncoder> re) {
     g_wd_rw += any;
 }
 // 上屏（egl.m eglSwapBuffers）：核心定下一帧的出图目标，裁剪按放宽换算；crop 原地改（0 宽高 = 整张，按游戏的表面尺寸）
-void gl_wd_present(uint32_t id, uint32_t w, uint32_t h, int crop[4]) {
+void gl_wd_present(uint32_t tid, uint32_t w, uint32_t h, int crop[4], id<MTLTexture> mt) {
     // 满屏判据免判种类交给上屏层（同 widen_glue.inc wd_present；11-01 街霸合集：核心定了「16:9 原比例页」两侧清黑，GL 上屏没交种类，判据把原比例黑边判成未满屏 20 次）
     mtl_fit_pillar(0);
-    if (g_wd <= 0 || !id) return;
+    if (g_wd <= 0 || !tid) return;
     pthread_mutex_lock(&g_wd_mu);
     s2a_widen_crop c = {0, (int32_t)w, 0, (int32_t)h, 16, 9};
     if (crop[2] > 0 && crop[3] > 0) { c.left = crop[0]; c.right = crop[0] + crop[2]; c.top = crop[1]; c.bottom = crop[1] + crop[3]; }
-    wd_fb_present_tex(id, w, h); wd_p2_present();   // 原比例回退：交上次两侧覆盖样本、起这一帧的采样（widen_fallback.inc）
-    int pr = s2a_widen_present(id, &c); g_p2_fb = pr == 5; g_wd_frame++;
+    wd_fb_present_tex(tid, w, h, mt, crop); wd_p2_present();   // 原比例回退：交上次两侧覆盖样本、起这一帧的采样（widen_fallback.inc）
+    int pr = s2a_widen_present(tid, &c); g_p2_fb = pr == 5; g_wd_frame++;
     mtl_fit_pillar(pr == 1 || pr == 2 || pr == 5 ? pr : 0);
     crop[0] = c.left; crop[1] = c.top; crop[2] = c.right - c.left; crop[3] = c.bottom - c.top;
     static uint64_t n; if (++n % 300 == 0) { char line[4096]; s2a_widen_report(line, sizeof line);
