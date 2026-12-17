@@ -76,7 +76,8 @@ for case in ['success', 'missing-dir', 'partial-bind', 'invalid', 'uuid', 'versi
         # 12-16：闭包不符的红行在会话日志接上之前判出，要补进本局会话日志（诊断包 logs/host.log），不能只进没人收的 stderr
         passed &= len(files) == 1 and CLOSURE_RED in text
     elif case == 'closure-same':
-        passed &= len(files) == 1 and 'graphics descriptor closure' not in text
+        # 描述文件确实交进去了（没被拒）：会话日志里也不许有「rejected」行，否则这例是空转
+        passed &= len(files) == 1 and 'graphics descriptor closure' not in text and 'graphics descriptor rejected' not in text
     elif case == 'partial-bind':
         passed &= len(files) == 1 and 'FIRST_CORE_WINDOW' not in text
     else:

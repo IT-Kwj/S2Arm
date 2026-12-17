@@ -51,6 +51,7 @@ int main(int argc, char **argv) {
         r2.services.base = (struct s2a_android_services_request){sizeof r2.services.base, 1, session, (void *)0x123, &host, "/frozen/game", argv[2], (void *)0x456, 1, 0};
         r2.services.base.version = S2A_ANDROID_SERVICES_ABI_V2; r2.services.base.size = S2A_ANDROID_SERVICES_REQUEST_V2_SIZE;
         r2.module_dir = "/frozen/modules"; r2.module_names = names2; r2.module_count = 2; r2.program_id = pid;
+        r2.graphics.json = (const uint8_t *)descriptor_json; r2.graphics.bytes = descriptor_bytes;
         assert(s2a_android_runtime_run_v2(&r2) == S2A_RUNTIME_WINDOW);
         return 0;
     }
