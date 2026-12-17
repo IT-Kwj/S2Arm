@@ -598,6 +598,21 @@ class RechainIos(unittest.TestCase):
         self.assertEqual((self.pack / "shaders/direct/b-old/lib.idx").read_bytes(), b"OLD")
         self.assertEqual(((self.pack / "index.tsv").read_text(encoding="utf-8"), self.info["ios"]), (before, rec))
 
+    def test_push_on_test_chain_skips_background(self):
+        """12-16 维护者：内部真机测试链（S2A_TEST_CHAIN=1）同一情形（推到 iPhone、只有 shaderMiss）不起后台重编（原先每次部署都在重活锁外起一支）。
+        期望手写：返回 'testChain'、没调重出、一次后台都没起、资源包与记录原样；同一份记录去掉环境变量（玩家路径）照旧起后台一次"""
+        self.stale_miss()
+        before = (self.pack / "index.tsv").read_text(encoding="utf-8"); rec = dict(self.info["ios"])
+        with patch.dict(os.environ, {"S2A_TEST_CHAIN": "1"}):
+            r, calls = self.run_rechain(chain="old", ios_miss=3, mode="push")
+        self.assertEqual((r, calls, self.spawned), ("testChain", [], []))
+        self.assertEqual((self.pack / "shaders/direct/b-old/lib.idx").read_bytes(), b"OLD")
+        self.assertEqual(((self.pack / "index.tsv").read_text(encoding="utf-8"), self.info["ios"]), (before, rec))
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("S2A_TEST_CHAIN", None)
+            r, calls = self.run_rechain(chain="old", ios_miss=3, mode="push")
+        self.assertEqual((r, calls, self.spawned), ("background", [], ["0100AAAA00000000"]))
+
     def test_push_with_chain_change_rebuilds_now(self):
         """反例：链号变了（shader，手机按 b-<链> 找库，旧库目录对不上）、库代数旧了（libGen）→ 推送照旧当场重编，不起后台。期望手写"""
         for label, chain in (("shader", "new"), ("libGen", "old")):
