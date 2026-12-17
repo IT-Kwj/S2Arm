@@ -219,6 +219,7 @@ def pdat_jobs(files, parts=64):
     each. → ([(path, rel, (PDAT, start, end)), …], the PDAT paths)"""
     ds = []
     for p, r in files:
+        if not r.endswith('.dat'): continue   # only .dat files are opened for the magic: a game holds tens of thousands of files, the others are read once by scan_file anyway
         with romfs_list.open_file(p) as f: h = f.read(4)
         if h == PDAT: ds.append((p, r, romfs_list.file_size(p)))
     step = max(sum(n for *_, n in ds) // parts, 1 << 24)
