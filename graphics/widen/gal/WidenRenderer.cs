@@ -80,7 +80,7 @@ namespace S2Arm.Gfx.Widen.Gal
         public Action<string> DrawTrace;
         /// <summary>--trace 里贴图的名字（回放器给录像对象号；没给用包装层贴图号）。</summary>
         public Func<ITexture, string> TraceTexName;
-        internal long FragYPatched, ScaleWrites, TexScaleWrites, PushPatched, EdgeDraws, ShrinkDraws, PushWrites;
+        internal long FragYPatched, ScaleWrites, TexScaleWrites, PushPatched, EdgeDraws, ShrinkDraws, TallFillDraws, PushWrites;
         // 原画框外推（SpirvExtrap）：能外推的程序数、外推画的绘制数、其中采样了「拉伸内容」贴图的（放宽贴图内容不是居中排布：平移换算会错位，诊断用）、
         // 铺满画布的 ScaleK 绘制里程序不能外推、照旧按拉伸画的
         internal long ExtrapPrograms, ExtrapDraws, ExtrapOnStretched, ExtrapStretchFallback;
@@ -128,7 +128,7 @@ namespace S2Arm.Gfx.Widen.Gal
         }
         public WidenFrame State => Frame;
 
-        public string Report() => $"[宽屏] k {Frame.Rewriter.K:F4}；片元 y 去缩放 {FragYPatched} 处、render_scale[0] 写入 {ScaleWrites} 次、贴图取图缩放写入 {TexScaleWrites} 次；CPU 供图换回原宽 {Unwidened} 张（其中后来当渲染目标、重新放宽 {Rewidened} 张）、画面分层图集按需放宽 {LayerWidenedTex} 张、16:9 原比例页 {PicDraws} 页（页内绘制 {Frame.DrawsPage} 次、被采样取中间区副本 {ShadowCopies} 次、首次用之前的 CPU 供图按页上屏 {PresentPages} 次）、两侧条带清黑 {SideClears} 次；程序二进制带宽屏元数据 {BinaryMeta} 个 / 没带 {BinaryNoMeta} 个；越界顶点外推 顶点着色器改 {PushPatched} 个、外推绘制 {EdgeDraws} 次（其中原尺寸居中层收缩外推 {ShrinkDraws} 次、原画框外推 {ExtrapDraws} 次）、参数写入 {PushWrites} 次；原画框外推：能外推的程序 {ExtrapPrograms} 个、铺满画布的 ScaleK 里程序不能外推照旧拉伸 {ExtrapStretchFallback} 次、外推采样了拉伸内容的贴图 {ExtrapOnStretched} 次、因来历退回拉伸：几何只盖画布一部分 {ExtrapGeomPartial} 笔 / 采样了框外不是外延的贴图 {ExtrapProvFallback} 笔、几何判不出（按铺满）{ExtrapGeomUnknown} 笔、输入读不到（按拉伸）{ExtrapGeomUnread} 笔 / 读不到沿用上次判定 {ExtrapGeomReuse} 笔、传染跨帧持续 ≥ 3 帧的贴图 {ExtrapChainLong.Count} 张（最长 {ExtrapChainMaxFrames} 帧）；{Frame.Rewriter.Stats}；绘制 {Frame.Draws}（放宽目标 {Frame.DrawsWide}、读到改写矩阵 {Frame.DrawsCovered}、界面层 {Frame.DrawsHud}、其中原宽居中 {Frame.DrawsHudCentered}、界面层目标按界面正交居中 {Frame.DrawsUiLayer}）；写回原值 {Frame.Restores} / 改写值 {Frame.Reapplies}；只扫变了的：上传 {Frame.UpBytes >> 10} KB（其中没影子的 {Frame.Shadow.NoPageBytes >> 10} KB）、扫 {Frame.ScanBytes >> 10} KB，常量缓冲影子 {Frame.Shadow.Bytes >> 10} KB（峰值 {Frame.Shadow.PeakBytes >> 10} KB）、同段未变跳过 {Frame.SameSkips} 次（校验不符 {Frame.SameSkipMiss}）、相机签名变过 {Frame.Rewriter.CameraVersion} 次；红：{Red}";
+        public string Report() => $"[宽屏] k {Frame.Rewriter.K:F4}；片元 y 去缩放 {FragYPatched} 处、render_scale[0] 写入 {ScaleWrites} 次、贴图取图缩放写入 {TexScaleWrites} 次；CPU 供图换回原宽 {Unwidened} 张（其中后来当渲染目标、重新放宽 {Rewidened} 张）、画面分层图集按需放宽 {LayerWidenedTex} 张、16:9 原比例页 {PicDraws} 页（页内绘制 {Frame.DrawsPage} 次、被采样取中间区副本 {ShadowCopies} 次、首次用之前的 CPU 供图按页上屏 {PresentPages} 次）、两侧条带清黑 {SideClears} 次；程序二进制带宽屏元数据 {BinaryMeta} 个 / 没带 {BinaryNoMeta} 个；越界顶点外推 顶点着色器改 {PushPatched} 个、外推绘制 {EdgeDraws} 次（其中原尺寸居中层收缩外推 {ShrinkDraws} 次、窄屏铺满画布层上下铺满 {TallFillDraws} 次、原画框外推 {ExtrapDraws} 次）、参数写入 {PushWrites} 次；原画框外推：能外推的程序 {ExtrapPrograms} 个、铺满画布的 ScaleK 里程序不能外推照旧拉伸 {ExtrapStretchFallback} 次、外推采样了拉伸内容的贴图 {ExtrapOnStretched} 次、因来历退回拉伸：几何只盖画布一部分 {ExtrapGeomPartial} 笔 / 采样了框外不是外延的贴图 {ExtrapProvFallback} 笔、几何判不出（按铺满）{ExtrapGeomUnknown} 笔、输入读不到（按拉伸）{ExtrapGeomUnread} 笔 / 读不到沿用上次判定 {ExtrapGeomReuse} 笔、传染跨帧持续 ≥ 3 帧的贴图 {ExtrapChainLong.Count} 张（最长 {ExtrapChainMaxFrames} 帧）；{Frame.Rewriter.Stats}；绘制 {Frame.Draws}（放宽目标 {Frame.DrawsWide}、读到改写矩阵 {Frame.DrawsCovered}、界面层 {Frame.DrawsHud}、其中原宽居中 {Frame.DrawsHudCentered}、界面层目标按界面正交居中 {Frame.DrawsUiLayer}）；写回原值 {Frame.Restores} / 改写值 {Frame.Reapplies}；只扫变了的：上传 {Frame.UpBytes >> 10} KB（其中没影子的 {Frame.Shadow.NoPageBytes >> 10} KB）、扫 {Frame.ScanBytes >> 10} KB，常量缓冲影子 {Frame.Shadow.Bytes >> 10} KB（峰值 {Frame.Shadow.PeakBytes >> 10} KB）、同段未变跳过 {Frame.SameSkips} 次（校验不符 {Frame.SameSkipMiss}）、相机签名变过 {Frame.Rewriter.CameraVersion} 次；红：{Red}";
 
         internal uint NewTexId() => (uint)Interlocked.Increment(ref _nextTex);
         internal WidenTexture Wrap(ITexture t, uint id, int w0, WidenTexture parent = null, float resolutionScale = 1f) => t == null ? null : new WidenTexture(this, t, id, w0, parent, resolutionScale);
@@ -1145,6 +1145,8 @@ namespace S2Arm.Gfx.Widen.Gal
             // 子视口要按 CenterNative 换算视口本身（暗黑3 血条填充 / 怒气液体，10-23）
             bool shrink = _r.Frame.ShrinkCandidate(m, colorOut, _pushTex != null && _r.SupportPushAt >= 0) && OnlyBackground();
             if (shrink) m = ViewportMode.Hor;
+            // 窄屏（K = 1）：收缩不做（WidenFrame.TallFillCandidate）；几何确认铺满画布的纯色 / 小图层照旧上下铺满（ScaleK），局部界面块按原尺寸居中（同 WidenSession）
+            else if (_r.Frame.TallFillCandidate(m, colorOut) && OnlyBackground() && GeomCovers() == 1) { m = ViewportMode.ScaleK; _r.TallFillDraws++; }
             // 原尺寸居中的背景层被推到屏幕边（shrink）且视口 / 裁剪铺满画布：两侧是游戏的底色画的，同样算「两侧是放宽内容」（10-23 八方2 存档页：
             // 纯色底 1×1 贴图铺满画布、推满宽屏，界面居中在上面；上面的「铺满画布 Hor」判定在改成 Hor 之前，认不到，出图层报两侧黑带每局红）
             if (shrink && !page && _r.Frame.TargetWide && !_r.Frame.TargetNative && FullCanvasViewport() && FullCanvasScissor())

@@ -264,6 +264,23 @@ static class T
                 Check("窄屏 K=1 不可外推界面层采 1×1 底图：保持 CenterNative 居中、不改 ScaleK",
                     "CenterNative 79 720 0",
                     $"{mBg} {Math.Round(yBg)} {Math.Round(hBg)} {u.DrawsOrig - orig0}");
+                // 同一窄屏：上两项是几何没接（−2）的局部界面块；几何确认铺满画布（GeomCovers = 1）的遮罩 / 底图要上下铺满——只居中则上下各 79 行露出底下的场景
+                //   （期望手算：屏 1920×1318、游戏 1280×720，Ky = 1318 / 1080，画布高 720 × Ky = 878.7 → 878；ScaleK 视口 y 0、高 878；居中 pad = (878 − 720) / 2 = 79）
+                int geom = 0; u.GeomCovers = () => geom;
+                long tf0 = u.DrawsTallFilled;
+                ViewportMode mPart = u.Draw(0, 1280, 720, 1, shNoPush, WidenSession.DrawColor, new[] { T(45, 1, 1) }, push, out _);
+                float yPart = 0, hPart = 720; u.Frame.MapViewportY(mPart, ref yPart, ref hPart);
+                Check("窄屏 K=1 几何只盖一部分（九宫格 / 文字底板）的纯色层：保持 CenterNative 居中、不上下拉高",
+                    "CenterNative 79 720 0", $"{mPart} {Math.Round(yPart)} {Math.Round(hPart)} {u.DrawsTallFilled - tf0}");
+                geom = 1;
+                ViewportMode mMask = u.Draw(0, 1280, 720, 1, shNoPush, WidenSession.DrawColor, new[] { T(46, 1, 1) }, push, out _);
+                float yMask = 0, hMask = 720; u.Frame.MapViewportY(mMask, ref yMask, ref hMask);
+                ViewportMode mMask2 = u.Draw(0, 1280, 720, 1, shUi, WidenSession.DrawColor, new[] { T(47, 1, 1) }, push, out _);
+                float yMask2 = 0, hMask2 = 720; u.Frame.MapViewportY(mMask2, ref yMask2, ref hMask2);
+                Check("窄屏 K=1 几何铺满画布的遮罩 / 底图（不可外推、可外推各一笔）：上下铺满 ScaleK 0..878、不横向收缩",
+                    "ScaleK 0 878 | ScaleK 0 878 [0.000000 0.000000 0.000000 0.000000] 2",
+                    $"{mMask} {Math.Round(yMask)} {Math.Round(hMask)} | {mMask2} {Math.Round(yMask2)} {Math.Round(hMask2)} [{push[0]:F6} {push[1]:F6} {push[2]:F6} {push[3]:F6}] {u.DrawsTallFilled - tf0}");
+                u.GeomCovers = null;
             }
             // 11-05 原生高：第一层给高屏报加长分辨率（掌机 1280×900），游戏照着建的 1280×900 是它自己画的高图——宽高比 1280/900 = 1.4222 = 屏比 1920/1350，
             //   认作原生（不再二次加高到 1125、Hor 视口不动）；16:9 的 1280×720 照旧加高到 900。屏比外的 1280×1000 两样都不是

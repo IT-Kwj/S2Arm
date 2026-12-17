@@ -1345,6 +1345,10 @@ namespace S2Arm.Gfx.Widen
         public bool ShrinkCandidate(ViewportMode m, bool colorOut, bool pushable) => _rw.K > 1f && colorOut && m == ViewportMode.CenterNative && !_subVp && pushable;
         /// <summary>原生宽目标上读改写矩阵（Hor）的界面层把画布边的顶点推到屏幕边的前提（仅横向放宽 K > 1；再要片元只采小图，调用方判，见 WidenPipeline.OnlySmall）。</summary>
         public bool PushCandidate(ViewportMode m, bool colorOut, bool pushable) => _rw.K > 1f && pushable && colorOut && m == ViewportMode.Hor && _rtNative;
+        /// <summary>窄屏（K = 1、Ky &gt; 1）上原尺寸居中层竖向铺满（ScaleK，上下拉满）的前提：写颜色、CenterNative、不是子视口。再要几何两侧贴画布边（铺满画布）、
+        /// 片元只采纯色 / 小图或横向无细节的贴图，调用方判（WidenSession / WidenRenderer）。横向收缩推满在 K = 1 不做（上两条），局部界面块（九宫格、文字底板）照旧居中；
+        /// 铺满画布的遮罩 / 底图若也只居中，上下两条露出底下的场景（11-02 Duo 外屏开局压暗遮罩顶部亮带同一类），所以这一类照旧上下铺满。</summary>
+        public bool TallFillCandidate(ViewportMode m, bool colorOut) => _rw.K <= 1f && _rw.Tall && colorOut && m == ViewportMode.CenterNative && !_subVp;
         /// <summary>着色器读的外推参数（支持缓冲 s2a_widen.x / .y / .z）：on = 本笔外推，shrink = 本笔是收缩层。不外推全 0（= 原样）。</summary>
         public void PushParams(bool on, bool shrink, out float push, out float thr2, out float shrinkZ)
         {
