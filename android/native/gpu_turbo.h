@@ -12,8 +12,8 @@ void s2a_gpu_turbo_set_foreground(int foreground);
 void s2a_gpu_turbo_set_surface(int present);
 // 停局：线程收掉并等它退出；之后不再起。
 void s2a_gpu_turbo_stop(void);
-// 共用前端每次请求上屏时登记一帧。
-void s2a_android_frame_note(void);
+// 回放后端接受主呈现时登记该帧的最终周期。
+void s2a_gpu_turbo_present(uint64_t period_ns);
 #ifdef S2A_GPU_TURBO_TEST
 // 宿主测试：线程与判定的观测口，以及整套状态复位（必须在已停之后调）。
 uint64_t s2a_gpu_turbo_test_ticks(void);        // 已完成的判定周期数（一个周期的全部事做完才加）

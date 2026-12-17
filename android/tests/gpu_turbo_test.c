@@ -91,6 +91,7 @@ static void world_reset(void) {
     atomic_store(&fake_proc_cpu_ms, 0);
     atomic_store(&fake_thr_cpu_ms, 0);
     pthread_mutex_lock(&log_mu); log_buf[0] = 0; pthread_mutex_unlock(&log_mu);
+    s2a_android_session_period_reset();
     s2a_android_present_note(PERIOD30);
     s2a_gpu_turbo_test_reset();
 }
@@ -116,7 +117,7 @@ static double frac;
 static void tick_fps(double fps) {
     frac += fps * 0.25;
     int whole = (int)frac; frac -= whole;
-    for (int i = 0; i < whole; i++) s2a_android_frame_note();
+    for (int i = 0; i < whole; i++) s2a_gpu_turbo_present(PERIOD30);
     advance(250 * MS);
 }
 static void run_fps(double fps, int ticks) { while (ticks-- > 0) tick_fps(fps); }
@@ -224,7 +225,54 @@ static void test_freq_denied(void) {
     atomic_store(&gpu_deny_errno, 0);
 }
 
+// 同一秒内各帧按理想相位逐一入账，监控线程仍按 250 ms 采样。
+static void paced(unsigned seconds, unsigned fps, uint64_t period) {
+    uint64_t start = atomic_load(&fake_now);
+    s2a_android_present_note(period);
+    unsigned frame = 0;
+    for (unsigned tick = 1; tick <= 4 * seconds; ++tick) {
+        while ((frame + 1) * 4 <= fps * tick) {
+            atomic_store(&fake_now, start + ++frame * SEC / fps);
+            s2a_gpu_turbo_present(period);
+        }
+        advance(start + tick * (SEC / 4) - atomic_load(&fake_now));
+    }
+}
+
+static void test_present_period(void) {
+    world_reset(); atomic_store(&prop_gpu, "auto");
+    s2a_android_present_note(16666667);
+    start_game(); CHECK(WAIT_UNTIL(s2a_gpu_turbo_test_ticks() >= 1));
+    paced(25, 30, PERIOD30);
+    CHECK(s2a_android_session_period_ns() == PERIOD30 && !atomic_load(&turbo_calls));
+    paced(3, 21, PERIOD30);
+    CHECK(atomic_load(&turbo_state));
+    paced(24, 30, PERIOD30);
+    CHECK(atomic_load(&turbo_state));
+    paced(1, 30, PERIOD30);
+    CHECK(!atomic_load(&turbo_state) && log_has("稳态"));
+    paced(8, 20, 50000000);
+    CHECK(s2a_android_session_period_ns() == PERIOD30);
+    paced(1, 30, PERIOD30);
+    CHECK(s2a_android_session_period_ns() == PERIOD30);
+    s2a_gpu_turbo_stop();
+
+    world_reset(); atomic_store(&prop_gpu, "auto");
+    start_game(); CHECK(WAIT_UNTIL(s2a_gpu_turbo_test_ticks() >= 1));
+    paced(5, 60, 16666667);
+    paced(14, 30, PERIOD30);
+    CHECK(s2a_android_session_period_ns() == 16666667);
+    paced(1, 30, PERIOD30);
+    CHECK(s2a_android_session_period_ns() == PERIOD30 && !atomic_load(&turbo_state));
+    paced(20, 30, PERIOD30);
+    CHECK(!log_has("没有收益"));
+    paced(3, 21, PERIOD30);
+    CHECK(atomic_load(&turbo_state));
+    s2a_gpu_turbo_stop();
+}
+
 int main(void) {
+    test_present_period();
     test_gpu_turbo();
     test_no_cpu_floor();
     test_lifecycle();

@@ -801,6 +801,9 @@ static int g_fl_presents, g_fl_fences; static uint64_t g_fl_acq_ns, g_fl_pres_ns
 void s2a_frame_log_present_timed(uint64_t acquire_ns, uint64_t present_ns) { g_fl_presents++; g_fl_acq_ns = acquire_ns; g_fl_pres_ns = present_ns; }
 // ADPF 帧负载上报替身（rp_present.c nvn_be_present）：记调用次数与最后一次的序号 / 目标
 static int g_adpf_begin_n, g_adpf_end_n, g_adpf_invis_n; static uint64_t g_adpf_begin_seq, g_adpf_end_seq; static int64_t g_adpf_end_target;
+static unsigned turbo_notes;
+static uint64_t turbo_period;
+void s2a_gpu_turbo_present(uint64_t period) { ++turbo_notes; turbo_period = period; }
 void s2a_adpf_work_begin(uint64_t seq) { g_adpf_begin_n++; g_adpf_begin_seq = seq; }
 void s2a_adpf_frame_end(int64_t target_ns, uint64_t seq) { g_adpf_end_n++; g_adpf_end_seq = seq; g_adpf_end_target = target_ns; }
 static int g_adpf_result_n, g_adpf_accepted;
@@ -836,6 +839,7 @@ int s2a_guest_tick_from_host_ns(uint64_t ns, uint64_t *out) { if (g_ts_convert_f
 // 上屏替身：取图结果按脚本给，呈现记下描述并按「没有上屏时刻」回调
 struct nvn_gpu_surface_s { int x; };
 static struct nvn_gpu_surface_s g_fake_surf;
+static int g_present_outdated;
 static int g_acq_script[4], g_acq_i, g_rebuilds, g_presents; static nvn_gpu_present_desc g_last_pd;   // 脚本：0 成功 / 其它 = 错误码
 uint64_t plat_now_ns(void) { return 5000000000ull; }
 static uint32_t g_dr_w = 1280, g_dr_h = 720;   // 取到的交换链图尺寸（缺省 1280x720）
@@ -847,7 +851,11 @@ nvn_gpu_rc nvn_gpu_drawable_acquire(nvn_gpu_surface s, uint64_t timeout_ns, void
     out->w = g_dr_w; out->h = g_dr_h; out->gen = 1; out->token = 1; return (nvn_gpu_rc){NVN_GPU_OK}; }
 nvn_gpu_rc nvn_gpu_surface_rebuild(nvn_gpu_surface s, nvn_gpu_err *err) { (void)s; (void)err; g_rebuilds++; return (nvn_gpu_rc){NVN_GPU_OK}; }
 nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const nvn_gpu_present_desc *d, uint64_t ticket, nvn_gpu_presented_fn presented, void *user, nvn_gpu_err *err) {
-    (void)s; (void)dr; (void)err; g_presents++; g_last_pd = *d; nvn_gpu_shown sh = {ticket, NVN_GPU_SHOWN_UNKNOWN, 0}; presented(user, &sh); return (nvn_gpu_rc){NVN_GPU_OK}; }
+    (void)s; (void)dr; (void)err; g_presents++; g_last_pd = *d;
+    nvn_gpu_shown sh = {ticket, g_present_outdated ? NVN_GPU_SHOWN_DROPPED : NVN_GPU_SHOWN_UNKNOWN, 0};
+    presented(user, &sh);
+    return (nvn_gpu_rc){g_present_outdated ? NVN_GPU_E_OUTDATED : NVN_GPU_OK};
+}
 
 // 绘制替身：着色器来源给一份固定布局的程序；后端记下管线描述、绑定和绘制参数
 struct nvn_gpu_shader_s { int x; }; struct nvn_gpu_pipe_s { int x; };
@@ -13630,15 +13638,18 @@ void nvn_gpu_land_auto_present(uint64_t now, uint64_t acquire, uint64_t present,
     g_land_period = period_s;
 }
 static void t_present_adpf(void) {
+    turbo_notes = 0;
     pass_fresh(); rp_present_reset(); memset(g_acq_script, 0, sizeof g_acq_script); g_acq_i = 0;
     g_adpf_begin_n = g_adpf_end_n = g_adpf_invis_n = 0; g_adpf_begin_seq = g_adpf_end_seq = 0; g_adpf_end_target = 0; g_adpf_result_n = 0;
     tex_t t = mk_tex(72, 0, NVN_FORMAT_RGBA8, 640, 360, 1, 0);
     rp_present_set_surface(NULL, 0);
     nvn_be_present(&t, 1.0 / 30, NULL);
+    CHECK(turbo_notes == 0);
     CHECK(g_adpf_invis_n == 1 && g_adpf_end_n == 0 && g_adpf_begin_n == 0);
     rp_present_set_surface(&g_fake_surf, 60);
     nvn_be_present(&t, 1.0 / 30, NULL);
     CHECK(g_land_period == 1.0 / 30);   // 60 Hz 显示面上的实际 30 fps 呈现上限
+    CHECK(turbo_notes == 1 && turbo_period == 33333333);
     CHECK(g_adpf_result_n == 1 && g_adpf_result_seq == 1 && g_adpf_accepted);
     CHECK(g_adpf_end_n == 1 && g_adpf_end_seq == 1 && g_adpf_end_target == 33333333 && g_adpf_begin_n == 1 && g_adpf_begin_seq == 2);
     nvn_be_present(&t, 1.0 / 30, NULL);
@@ -13646,7 +13657,20 @@ static void t_present_adpf(void) {
     CHECK(g_adpf_result_n == 2 && g_adpf_result_seq == 2 && g_adpf_accepted);
     g_acq_i = 0; g_acq_script[0] = NVN_GPU_E_TIMEOUT;
     nvn_be_present(&t, 1.0 / 30, NULL);
+    CHECK(turbo_notes == 2);
     CHECK(g_adpf_result_n == 3 && g_adpf_result_seq == 3 && !g_adpf_accepted);
+    rp_present_reset();   // 直接从有面的首帧开始，ADPF 还没有对应的工作区间
+    rp_present_set_surface(&g_fake_surf, 60);
+    nvn_be_present(&t, 1.0 / 60, NULL);
+    CHECK(turbo_notes == 3 && turbo_period == 16666667 && g_adpf_end_n == 3);
+    nvn_be_present(&t, 0, NULL);   // 无上限仍登记接受帧，但不提供提频目标
+    CHECK(turbo_notes == 4 && turbo_period == 0);
+    int presents = g_presents, results = g_adpf_result_n;
+    g_present_outdated = 1;   // 已取到图，提交时交换链才过期。后端拒绝的帧不参与周期校准。
+    nvn_be_present(&t, 1.0 / 30, NULL);
+    g_present_outdated = 0;
+    CHECK(g_presents == presents + 1 && g_adpf_result_n == results + 1 && !g_adpf_accepted);
+    CHECK(turbo_notes == 4 && turbo_period == 0);
     rp_present_set_surface(NULL, 0);
 }
 
