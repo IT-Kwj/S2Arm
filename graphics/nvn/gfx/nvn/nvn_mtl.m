@@ -12024,7 +12024,7 @@ static id<MTLTexture> proxy_make(id<MTLTexture> s, uint32_t pb) {
     id<MTLTexture> p = [g_dev newTextureWithDescriptor:d];
     if (!p) { RED_ONCE(218, "texture stand-in not made: %lux%lux%lu format %lu from level %u", (unsigned long)s.width, (unsigned long)s.height, (unsigned long)s.depth, (unsigned long)s.pixelFormat, pb); return nil; }
     res_add(p);
-    id<MTL4ComputeCommandEncoder> b = blit(); NSUInteger sl = tex_slices(s);
+    id b = blit(); NSUInteger sl = tex_slices(s);
     for (NSUInteger l = 0; l < d.mipmapLevelCount; l++) {
         NSUInteger w = MAX(s.width >> (l + pb), 1u), h = MAX(s.height >> (l + pb), 1u), z = s.textureType == MTLTextureType3D ? MAX(s.depth >> (l + pb), 1u) : 1;
         for (NSUInteger k = 0; k < sl; k++) enc_b_copy_texture(b, s, k, l + pb, MTLOriginMake(0, 0, 0), MTLSizeMake(w, h, z), p, k, l, MTLOriginMake(0, 0, 0));
