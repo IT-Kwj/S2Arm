@@ -25679,42 +25679,42 @@
         }
       }
     },
-    "No prebuilt shaders—new scenes stutter the first time. If your computer offers “Update this game”, update, then “Export…” here.": {
+    "No prebuilt shaders—new scenes stutter the first time. Packed on a computer: when it offers “Update this game”, update, then “Export…” here. Packed on this iPhone: use “Report a problem” so we can see why.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "No prebuilt shaders—new scenes stutter the first time. If your computer offers “Update this game”, update, then “Export…” here."
+            "value": "No prebuilt shaders—new scenes stutter the first time. Packed on a computer: when it offers “Update this game”, update, then “Export…” here. Packed on this iPhone: use “Report a problem” so we can see why."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sin sombreadores precompilados: tirones la primera vez en cada escena. Si el PC ofrece «Actualizar este juego», actualiza y «Exportar…» aquí."
+            "value": "Sin sombreadores precompilados: tirones la primera vez en cada escena. Empaquetado en el PC: si ofrece «Actualizar este juego», actualiza y «Exportar…» aquí. Empaquetado en este iPhone: usa «Informar de un problema» para que veamos por qué."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Pas de shaders précompilés : saccades à la première visite de chaque scène. Si le PC propose « Mettre à jour ce jeu », mettez à jour puis « Exporter… » ici."
+            "value": "Pas de shaders précompilés : saccades à la première visite de chaque scène. Empaqueté sur le PC : s’il propose « Mettre à jour ce jeu », mettez à jour puis « Exporter… » ici. Empaqueté sur cet iPhone : utilisez « Signaler un problème » pour que nous voyions pourquoi."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "事前作成のシェーダーがなく、新しい場面は初回だけ重くなります。PCに「このゲームを更新」が出たら更新→「書き出し…」でこの端末へ"
+            "value": "事前作成のシェーダーがなく、新しい場面は初回だけ重くなります。PCで作ったもの：PCに「このゲームを更新」が出たら更新→「書き出し…」でこの端末へ。このiPhoneで作ったもの：原因を調べるため「問題を報告」から送ってください"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "这款没有离线着色器库，新场景第一次会卡一下；电脑上这款出现「更新这款」时，更新后再「导出…」到这台"
+            "value": "这款没有离线着色器库，新场景第一次会卡一下。电脑上出的包：电脑上这款出现「更新这款」时，更新后再「导出…」到这台；在这台 iPhone 上出的包：请用「故障报修」发给我们查原因"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "這款沒有離線著色器庫，新場景第一次會卡一下；電腦上這款出現「更新這款」時，更新後再「匯出…」到這臺"
+            "value": "這款沒有離線著色器庫，新場景第一次會卡一下。電腦上出的包：電腦上這款出現「更新這款」時，更新後再「匯出…」到這臺；在這臺 iPhone 上出的包：請用「故障報修」發給我們查原因"
           }
         }
       }

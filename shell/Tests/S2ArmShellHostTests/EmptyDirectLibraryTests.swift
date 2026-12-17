@@ -65,7 +65,7 @@ private func pack(_ files: [String: Data], dirs: [String] = []) throws -> URL {
     let model = S2ArmShellHostModel(catalogue: Catalogue.parse(data, baseDirectory: URL(fileURLWithPath: "/")), play: { _ in },
                                     stores: .init(game: { _ in nil }, app: defaults), installState: { _ in 1 }, gamesRoot: root,
                                     needsHostUpdate: { _ in false }, signState: { _ in 0 })
-    let want = "No prebuilt shaders—new scenes stutter the first time. If your computer offers “Update this game”, update, then “Export…” here."
+    let want = "No prebuilt shaders—new scenes stutter the first time. Packed on a computer: when it offers “Update this game”, update, then “Export…” here. Packed on this iPhone: use “Report a problem” so we can see why."
     #expect(model.games.first { $0.id == a }?.game.libraryNotice == want)
     #expect(model.games.first { $0.id == b }?.game.libraryNotice == nil)
     #expect(model.games.first { $0.id == a }?.game.state == .playable, "只是一句说明，不改状态、不挡开始")
@@ -94,7 +94,7 @@ private func pack(_ files: [String: Data], dirs: [String] = []) throws -> URL {
     let model = S2ArmShellHostModel(catalogue: Catalogue.parse(data, baseDirectory: URL(fileURLWithPath: "/")), play: { _ in },
                                     stores: .init(game: { _ in nil }, app: defaults), installState: { _ in 1 }, gamesRoot: root,
                                     needsHostUpdate: { _ in false }, directStale: { stale.contains($0) }, signState: { _ in 0 })
-    let want = "No prebuilt shaders—new scenes stutter the first time. If your computer offers “Update this game”, update, then “Export…” here."
+    let want = "No prebuilt shaders—new scenes stutter the first time. Packed on a computer: when it offers “Update this game”, update, then “Export…” here. Packed on this iPhone: use “Report a problem” so we can see why."
     #expect(model.games.first { $0.id == a }?.game.libraryNotice == want)
     #expect(model.games.first { $0.id == a }?.game.state == .playable, "别链库照样能开始")
     #expect(model.games.first { $0.id == b }?.game.libraryNotice == nil)
