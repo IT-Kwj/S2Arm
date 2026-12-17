@@ -321,7 +321,17 @@ t "④ 刷新各阶段（改写 / 系统数据 / 宽屏界面布局 / 追加内�
 rfc=0; S2A_WIDEN_PKG=$([ "$MAC" = 1 ] || [ "$TGT" = android ] && echo 0 || echo 1) bash "$P/refresh.sh" "$G" > "$OUT/logs/refresh.log" 2>&1 || rfc=$?; unbeat   # S2A_WIDEN_PKG：改写段一过就起掌机档宽屏自动出表，ipa.sh 收尾前等它
 # 直连单轨（10-30 维护者）：直连做不成 refresh.sh 报红「直连单轨停在 <哪一步>：<原因>」退 1，下面 die 照抄那行；不再退成通用包
 [ $rfc = 0 ] && export S2A_REFRESHED=$(basename "$(root_cur "$G")")   # 交给 ipa.sh：刚刷过、现行没变就不再刷（一键流程 refresh 只跑一次）
-[ $rfc = 0 ] || die "刷新停在：$(grep '【红】' "$OUT/logs/refresh.log" | grep -v '刷新停在' | tail -1 | s2a_clip 300)（$OUT/logs/refresh.log）"
+# 刷新失败给玩家的原因（#3280：阶段自己没打【红】、只有 refresh.sh 收尾那句「刷新停在 X 阶段（rc=…）」，原先把这句也滤掉，玩家只看到「刷新停在：（日志路径）」）：
+#   优先最后一条不是「刷新停在」的【红】行（阶段说的真原因）；没有就取「刷新停在」那句之前最后一条非空行（阶段的末行输出，refresh.sh 失败时原样留着）
+#   接上那句；连那句都没有（刷新被杀、没收尾）取日志末行。去掉行首的【红】/🔴，按字节截 300 不截半个字
+refresh_why() { awk '
+  /^[[:space:]]*$/ { next }
+  /刷新停在/ && /【红】/ { if (stop == "") stop = $0; if (prev != "" && pstop == "") pstop = prev; next }
+  /【红】/ { red = $0 }
+  { prev = $0; last = $0 }
+  END { if (red != "") print red; else if (stop != "" && pstop != "") print pstop "；" stop; else if (stop != "") print stop; else print last }' "$1" \
+  | sed -E 's/^[[:space:]]*//; s/^(【红】|🔴)[[:space:]]*//; s/；(【红】|🔴)[[:space:]]*/；/' | s2a_clip 300; }
+[ $rfc = 0 ] || die "刷新停在：$(refresh_why "$OUT/logs/refresh.log")（$OUT/logs/refresh.log）"
 [ "$CONSUME" = 1 ] && _root_rm "$OUT/cache/direct"   # --consume：直连缓存刷新完就删；追加内容（解包那份或缓存那份）是产物根软链指向的，随输出目录收尾删
 t "   $(tail -1 "$OUT/logs/refresh.log" | s2a_clip 1200)"
 # 多程序合集（#1545 / #3254）：序号 1.. 各自解包、刷新（按本次目标平台改写），挂到根的 programs/<n>/；安卓由 make_pack 逐支打进包

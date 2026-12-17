@@ -168,6 +168,19 @@ ck "⑯ 事件流：认游戏 → 解包失败 → result ok=false（${seq16}）
 EVT2=$T/ev2.jsonl; bash "$H/pack/oneclick/oneclick.sh" "$T/g1" --events "$EVT2" --target ohos > /dev/null 2>&1
 r16=$(tail -1 "$EVT2" 2> /dev/null)
 ck "⑯ 不经 die 的退出（--target ohos 退 3）也有一条 result ok=false（${r16:0:80}）" 'python3 -c "import json,sys; r=json.loads(sys.argv[1]); sys.exit(0 if r[\"ev\"] == \"result\" and r[\"ok\"] is False and \"退出码 3\" in r[\"msg\"] else 1)" "$r16"'
+# ⑱ #3280 刷新失败的原因：阶段没打【红】、只剩 refresh.sh 收尾那句时，原先玩家只看到「刷新停在：（日志路径）」。期望手写
+source "$H/tools/clip.sh"; eval "$(sed -n '/^refresh_why() {/,/s2a_clip 300; }$/p' "$H/pack/oneclick/oneclick.sh")"
+rw() { printf '%b' "$1" > "$T/rf.log"; refresh_why "$T/rf.log"; }
+w1=$(rw '  … 抽取\n【红】g 直连单轨停在 direct：判不出图形接口；请导出诊断包反馈，现行 = a\n')
+w2=$(rw '  … 抽取\ngfx_api：判不出图形接口（unknown）\n\n【红】g 刷新停在 direct 阶段（rc=3），现行 = a\n')
+w3=$(rw '【红】g 刷新停在旁路（改写 / 系统数据 / 能力表 / RomFS 索引，rc=1），现行 = a\n')
+w4=$(rw '  … 抽取 50%\n\n')
+w5=$(rw "🔴 $(printf '这款游戏没认出图形接口%.0s' $(seq 1 20))\n【红】g 刷新停在 direct 阶段（rc=3），现行 = a\n")
+ck "⑱ 有阶段【红】行 → 取它（${w1}）" '[ "$w1" = "g 直连单轨停在 direct：判不出图形接口；请导出诊断包反馈，现行 = a" ]'
+ck "⑱ 阶段没打【红】→ 阶段末行接收尾那句（${w2}）" '[ "$w2" = "gfx_api：判不出图形接口（unknown）；g 刷新停在 direct 阶段（rc=3），现行 = a" ]'
+ck "⑱ 只有收尾那句 → 照出那句（${w3}）" '[ "$w3" = "g 刷新停在旁路（改写 / 系统数据 / 能力表 / RomFS 索引，rc=1），现行 = a" ]'
+ck "⑱ 被杀没收尾 → 日志末行（${w4}）" '[ "$w4" = "… 抽取 50%" ]'
+ck "⑱ 原因超长 → 截 300 字节内、不出半个字、去掉行首 🔴（$(printf %s "$w5" | wc -c | tr -d " ") 字节）" '[ "$(printf %s "$w5" | wc -c)" -le 300 ] && ! grep -aq "$(printf "\357\277\275")" <<< "$w5" && [[ "$w5" == 这款游戏没认出图形接口* ]]'
 # 计数事件：各阶段取 progress.tsv 里最新一行（总数 0 时 frac 为 null），阶段名里的引号转义
 eval "$(sed -n '/^evprog() {/,/"\$EVF"; }$/p' "$H/pack/oneclick/oneclick.sh")"
 printf '1\t抽取\t1\t3\n2\t直连库·翻译 "批"\t10\t100\n3\t抽取\t3\t3\n4\t空\t0\t0\n' > "$T/prog.tsv"; : > "$T/evp.jsonl"
