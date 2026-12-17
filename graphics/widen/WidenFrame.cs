@@ -1340,10 +1340,11 @@ namespace S2Arm.Gfx.Widen
 
         // ---------- 越界外推 / 片元倍率 / 上屏裁剪：两种图形模式共用的判定（通用包装层与直连导出调同一份） ----------
         /// <summary>原尺寸居中的界面层改成「全宽视口 + 着色器横向收缩、画布边顶点推到屏幕边」的前提（再要片元只采小图 / 平铺贴图，调用方判，见 WidenPipeline.OnlyBackground）：
-        /// 写颜色、CenterNative、不是子视口（收缩绕本次视口中心缩，只有视口 = 整个区域才等于原尺寸居中）、顶点着色器能外推。</summary>
-        public bool ShrinkCandidate(ViewportMode m, bool colorOut, bool pushable) => colorOut && m == ViewportMode.CenterNative && !_subVp && pushable;
-        /// <summary>原生宽目标上读改写矩阵（Hor）的界面层把画布边的顶点推到屏幕边的前提（再要片元只采小图，调用方判，见 WidenPipeline.OnlySmall）。</summary>
-        public bool PushCandidate(ViewportMode m, bool colorOut, bool pushable) => pushable && colorOut && m == ViewportMode.Hor && _rtNative;
+        /// 仅在横向放宽（K > 1）、写颜色、CenterNative、不是子视口（收缩绕本次视口中心缩，只有视口 = 整个区域才等于原尺寸居中）、顶点着色器能外推时成立；
+        /// 窄屏（K = 1、Ky > 1）切去 Hor 会让 MapViewportY 按 Ky 竖向拉高未做 1/Ky 投影缩小的界面块，与周围保持 CenterNative 的部件错位。</summary>
+        public bool ShrinkCandidate(ViewportMode m, bool colorOut, bool pushable) => _rw.K > 1f && colorOut && m == ViewportMode.CenterNative && !_subVp && pushable;
+        /// <summary>原生宽目标上读改写矩阵（Hor）的界面层把画布边的顶点推到屏幕边的前提（仅横向放宽 K > 1；再要片元只采小图，调用方判，见 WidenPipeline.OnlySmall）。</summary>
+        public bool PushCandidate(ViewportMode m, bool colorOut, bool pushable) => _rw.K > 1f && pushable && colorOut && m == ViewportMode.Hor && _rtNative;
         /// <summary>着色器读的外推参数（支持缓冲 s2a_widen.x / .y / .z）：on = 本笔外推，shrink = 本笔是收缩层。不外推全 0（= 原样）。</summary>
         public void PushParams(bool on, bool shrink, out float push, out float thr2, out float shrinkZ)
         {
