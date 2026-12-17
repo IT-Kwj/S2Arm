@@ -2830,15 +2830,21 @@ namespace S2A.Dsh
         {
             // trb_data 的元素类型随翻译器声明走（#1469 起 VTG texel 按声明采样类型出：float / uint / int 都可能），
             // 宿主填的始终是 uint 位数据；声明归一成 device const uint*，读点按原元素类型回写同型表达式
+            // 声明可以不止一处：SPIRV-Cross 把大函数拆出辅助函数时，结构体成员一份、函数参数再一份（同一元素类型）。
+            // 读点也不一定经 spvDescriptorSet0：可能挂在别的集合（spvDescriptorSet2.trb_data.read）或辅助函数参数上（裸 trb_data.read）
             int n = 0; string elem = "";
-            src = Regex.Replace(src, @"texture_buffer<(float|u?int)> trb_data", m => { n++; elem = m.Groups[1].Value; return "device const uint* trb_data"; });
-            if (n != 1) throw new ArgumentException("missing geometry topology buffer");
-            const string prefix = "spvDescriptorSet0.trb_data.read(";
+            src = Regex.Replace(src, @"texture_buffer<(float|u?int)> trb_data", m => {
+                string e = m.Groups[1].Value;
+                if (n > 0 && e != elem) throw new ArgumentException("geometry topology buffer declared with different element types");
+                n++; elem = e; return "device const uint* trb_data";
+            });
+            if (n < 1) throw new ArgumentException("missing geometry topology buffer");
+            const string call = "trb_data.read(";
             // 单遍拼（11-07 卡顿线：原先每改一处就把整段源码重拼一次，平方级复制，几何每支 22–27 MB）；读点从左到右逐个改、不回看已改部分，结果与原写法逐字节同
             var sb = new StringBuilder(src.Length); int pos = 0;
-            for (int start = src.IndexOf(prefix, StringComparison.Ordinal); start >= 0; start = src.IndexOf(prefix, pos, StringComparison.Ordinal))
+            for (int start = src.IndexOf(call, pos, StringComparison.Ordinal); start >= 0; start = src.IndexOf(call, pos, StringComparison.Ordinal))
             {
-                int at = start + prefix.Length, depth = 1, end = at;
+                int at = start + call.Length, depth = 1, end = at;
                 while (depth != 0)
                 {
                     if (src[end] == '(') depth++;
@@ -2846,9 +2852,18 @@ namespace S2A.Dsh
                     end++;
                 }
                 if (Sl(src, end, end + 2) != ".x") throw new ArgumentException("unexpected topology read");
-                sb.Append(src, pos, start - pos);
+                // 接收者（spvDescriptorSet2.）连同 trb_data 一起留在原位；只换 .read(...).x 这一段
+                int recv = start;
+                if (recv > 0 && src[recv - 1] == '.')
+                {
+                    int k = recv - 2;
+                    while (k >= 0 && (char.IsLetterOrDigit(src[k]) || src[k] == '_')) k--;
+                    recv = k + 1;
+                }
+                sb.Append(src, pos, recv - pos);
                 if (elem != "uint") sb.Append("as_type<").Append(elem).Append(">(");
-                sb.Append("spvDescriptorSet0.trb_data[").Append(src, at, end - 1 - at).Append(']');
+                sb.Append(src, recv, start - recv);
+                sb.Append("trb_data[").Append(src, at, end - 1 - at).Append(']');
                 if (elem != "uint") sb.Append(')');
                 pos = end + 2;
             }
