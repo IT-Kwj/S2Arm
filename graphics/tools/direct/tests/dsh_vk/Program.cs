@@ -188,6 +188,35 @@ static class Program
                    .ToDictionary(v => names.GetValueOrDefault(v.Key, "%" + v.Key), v => (set.GetValueOrDefault(v.Key, uint.MaxValue), bind[v.Key], touched.Contains(v.Key)));
     }
 
+    // ---- 整池贴图读的指令形状：每个以整池贴图 / 采样器数组（名字含 _cb0_40000000）为基址的 OpAccessChain，前两条必须是
+    //   OpExtInst GLSL.std.450 UMin（38）→ OpBitcast（124）且 Bitcast 读的就是这个 UMin、AccessChain 的下标就是这个 Bitcast。
+    //   安卓出包预编库的整池特化（android/native/direct/libpack_texture_pool.h lp_pool_specialize）只认这一种形状，别的整段拒收退回现编。
+    //   返回（整池访问个数, 不合形状的个数）
+    static (int Pool, int Bad, string Seen) PoolAccessShape(byte[] spv)
+    {
+        var w = MemoryMarshal.Cast<byte, uint>(spv.AsSpan()).ToArray();
+        var names = new Dictionary<uint, string>(); var at = new List<int>();
+        for (int i = 5; i < w.Length;)
+        {
+            int n = (int)(w[i] >> 16), op = (int)(w[i] & 0xffff);
+            if (n == 0) throw new InvalidDataException("bad SPIR-V word count");
+            if (op == 5) { var bytes = new List<byte>(); for (int k = i + 2; k < i + n; k++) bytes.AddRange(BitConverter.GetBytes(w[k])); int z = bytes.IndexOf(0); names[w[i + 1]] = System.Text.Encoding.UTF8.GetString(bytes.Take(z < 0 ? bytes.Count : z).ToArray()); }
+            at.Add(i); i += n;
+        }
+        int pool = 0, bad = 0; var seen = new List<string>();
+        for (int j = 2; j < at.Count; j++)
+        {
+            int i = at[j];
+            if ((w[i] & 0xffff) != 65 || (w[i] >> 16) < 5 || !names.GetValueOrDefault(w[i + 3], "").Contains("_cb0_40000000", StringComparison.Ordinal)) continue;
+            pool++;
+            int m = at[j - 2], c = at[j - 1];
+            bool ok = (w[m] & 0xffff) == 12 && (w[m] >> 16) == 7 && w[m + 4] == 38 &&
+                      (w[c] & 0xffff) == 124 && (w[c] >> 16) == 4 && w[c + 3] == w[m + 2] && w[i + 4] == w[c + 2];
+            if (!ok) { bad++; seen.Add($"{names[w[i + 3]]}: op{w[m] & 0xffff}/{w[m] >> 16}w → op{w[c] & 0xffff}/{w[c] >> 16}w → AccessChain"); }
+        }
+        return (pool, bad, string.Join("；", seen));
+    }
+
     static bool UsesStorageWindowMask(byte[] spv, uint id)
     {
         var words = MemoryMarshal.Cast<byte, uint>(spv.AsSpan());
@@ -668,6 +697,13 @@ static class Program
                 var pmvp = Process.Start(new ProcessStartInfo(val) { ArgumentList = { "--target-env", "vulkan1.1", pms }, RedirectStandardError = true, RedirectStandardOutput = true });
                 string pmverr = pmvp.StandardError.ReadToEnd() + pmvp.StandardOutput.ReadToEnd(); pmvp.WaitForExit();
                 Check("⑯ 出库 .spv（带已读标记写）spirv-val --target-env vulkan1.1", pmvp.ExitCode == 0, pmverr.Trim());
+            }
+            // 出库整池读的形状要与不出标记时一样（UMin → Bitcast → AccessChain）：12-16 trL3 标记写与取样共用一个下标，结构化成局部变量后
+            //   变成 Load → Bitcast → AccessChain，库侧整池特化认不出、4396 段带标记的片元库件一个没命中、全退回现编
+            if (File.Exists(pms))
+            {
+                var (pmpn, pmbad, pmseen) = PoolAccessShape(File.ReadAllBytes(pms));
+                Check($"⑯ 出库 .spv 整池读形状：{pmpn} 处整池访问全是 UMin → Bitcast → AccessChain（不合 {pmbad} 处）", pmpn > 0 && pmbad == 0, pmseen);
             }
             var pmnres = Resources(DshCompiler.TranslateForVulkan("ps", pmcode, pmctl, root).Spv);
             Check($"⑯ 负对照：不开 pool_mark 的翻译（同 iOS 作业）.spv 里没有 _s2a_pmark 变量、整池照读（{pmnres.Count} 个资源变量）",
