@@ -37,6 +37,7 @@ void s2a_term_install(void);
 void s2a_det_init(void);
 void load_modules(const char *, const char **, int);
 void load_modules_from_source(const struct s2a_loader_source *, const char **, int);
+int s2a_loader_source_guest_gl(const struct s2a_loader_source *, const char *const *, int, char *, size_t) __attribute__((weak));
 void s2a_caps_apply(const char *);   // runtime/src/caps.c
 void s2a_game_defaults_apply(const char *, const char *);   // runtime/src/gdefaults.c：逐款测过的缺省（11-27）
 const char *s2a_module_dir(void);   // runtime/src/loader.c
@@ -211,8 +212,18 @@ static int run_common(const struct s2a_android_runtime_request *r,
         // Vulkan 客体（#3283）：NVN 直连只给 NVN 款。0.8.3 及以前出的包每款都挂 graphics.v1.json，Java 又恒传 direct，
         //   照常选会把 Vulkan 款冻结成 NVN 直连，vk-direct（AndroidGameRuntime 里 directSession == null 才走）走不到，游戏的 vk* 落到自带驱动、全黑。
         //   新出的 Vulkan 款不再挂描述符（package.py），这一判兜住已出的旧包。
-        int32_t selected = s2a_vk_lib_ready && s2a_vk_lib_ready(data_dir)
+        // OpenGL 客体（#3283 / #3284 一类）：Android 直连只有 NVN / Vulkan 前端，没有 OpenGL 前端；读面按 gfx_api.py 同一判法认出
+        //   OpenGL 款就走通用 GPU 路径（客体自带 GL 驱动 + NVN 驱动经系统服务进托管 Vulkan 后端），不再选直连后黑屏。
+        //   读面不可用 / 读不出照原路径，不猜。
+        char gl_why[192] = "";
+        int vk_guest = s2a_vk_lib_ready && s2a_vk_lib_ready(data_dir);
+        int gl_guest = !vk_guest && r->module_source && s2a_loader_source_guest_gl
+            && s2a_loader_source_guest_gl(r->module_source, r->module_names, (int)r->module_count, gl_why, sizeof gl_why);
+        if (gl_guest) fprintf(stderr, "[s2a] graphics selection: OpenGL guest auto-switch to generic GPU (%s)\n", gl_why[0] ? gl_why : "detected");
+        int32_t selected = vk_guest
             ? s2a_direct_select_generic(r->services.session_id, "Vulkan guest (direct-vulkan.txt): NVN direct not frozen", &selection)
+            : gl_guest
+            ? s2a_direct_select_generic(r->services.session_id, "OpenGL guest on Android: no direct GL frontend, automatic generic GPU path", &selection)
             : s2a_direct_select(descriptor, mode_preference, r->services.session_id,
                 r->services.state_dir, s2a_direct_provider_default(), &selection, why, sizeof why);
         if (selected < 0) return failed(S2A_RUNTIME_DIRECT, selected,

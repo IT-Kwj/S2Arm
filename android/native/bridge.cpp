@@ -693,6 +693,62 @@ static void release_game_asset(void *context, s2a_loader_blob *blob) {
     if (blob) *blob = {};
 }
 
+// 只读探针（s2a_loader_source.read_at / size）：给 guest_gl.c 在图形模式选择前看模块动态符号表与必要字串，
+//   不整份读、不校验哈希；路径规则与 read_game_asset 同一份（asset_paths / module_root + 名字规则）。
+static bool probe_asset_path(AndroidHost *host, const char *filename, std::string *path) {
+    if (!host || !filename) return false;
+    auto found = host->asset_paths.find(filename);
+    if (found != host->asset_paths.end()) { *path = found->second; return true; }
+    if (!host->module_root.empty() && game_asset_by_rule(filename)) { *path = host->module_root + filename; return true; }
+    return false;
+}
+static int read_game_asset_at(void *context, const char *filename, uint64_t offset, void *out, size_t len) {
+    auto *host = static_cast<AndroidHost *>(context);
+    if (!host || !filename || !out) return EINVAL;
+    std::string path;
+    if (!probe_asset_path(host, filename, &path)) return ENOENT;
+    if (host->asset_root.empty()) {
+        FILE *file = fopen(path.c_str(), "rb");
+        if (!file) return errno ? errno : EIO;
+        if (offset > static_cast<uint64_t>(INT64_MAX) || fseeko(file, static_cast<off_t>(offset), SEEK_SET) != 0) { fclose(file); return EIO; }
+        bool ok = fread(out, 1, len, file) == len && !ferror(file);
+        fclose(file); return ok ? 0 : EIO;
+    }
+    AAsset *asset = AAssetManager_open(host->assets, path.c_str(), AASSET_MODE_RANDOM);
+    if (!asset) return EIO;
+    off64_t sz = AAsset_getLength64(asset);
+    if (sz < 0 || offset > static_cast<uint64_t>(sz) || len > static_cast<size_t>(sz) - offset || offset > static_cast<uint64_t>(INT64_MAX)) {
+        AAsset_close(asset); return EIO;
+    }
+    if (AAsset_seek64(asset, static_cast<off64_t>(offset), SEEK_SET) < 0) { AAsset_close(asset); return EIO; }
+    uint8_t *dst = static_cast<uint8_t *>(out); size_t got = 0, left = len;
+    while (left) {
+        int n = AAsset_read(asset, dst + got, left);
+        if (n <= 0) { AAsset_close(asset); return EIO; }
+        got += static_cast<size_t>(n); left -= static_cast<size_t>(n);
+    }
+    AAsset_close(asset); return 0;
+}
+static int size_game_asset(void *context, const char *filename, uint64_t *out) {
+    auto *host = static_cast<AndroidHost *>(context);
+    if (!host || !filename || !out) return EINVAL;
+    std::string path;
+    if (!probe_asset_path(host, filename, &path)) return ENOENT;
+    if (host->asset_root.empty()) {
+        FILE *file = fopen(path.c_str(), "rb");
+        if (!file) return errno ? errno : EIO;
+        if (fseeko(file, 0, SEEK_END) != 0) { fclose(file); return EIO; }
+        off_t n = ftello(file); fclose(file);
+        if (n < 0) return EIO;
+        *out = static_cast<uint64_t>(n); return 0;
+    }
+    AAsset *asset = AAssetManager_open(host->assets, path.c_str(), AASSET_MODE_RANDOM);
+    if (!asset) return EIO;
+    off64_t n = AAsset_getLength64(asset); AAsset_close(asset);
+    if (n < 0) return EIO;
+    *out = static_cast<uint64_t>(n); return 0;
+}
+
 extern "C" int s2a_android_set_thread_nice(int nice_value) __attribute__((weak));
 
 static void *run_game(void *context) {
@@ -1154,7 +1210,7 @@ Java_org_s2arm_android_NativeBridge_startGame(JNIEnv *env, jclass, jlong handle,
         host->native_owner = self_handle(RTLD_NOW | RTLD_LOCAL);
         if (!host->native_owner) return ENOENT;
         for (const std::string &name : host->module_names) host->module_name_ptrs.push_back(name.c_str());
-        host->source = {host, read_game_asset, release_game_asset};
+        host->source = {host, read_game_asset, release_game_asset, read_game_asset_at, size_game_asset};
         // C1：v2 请求。graphics 表只能由 native 在 Prepare/commit 后填，外壳只交已验证描述字节。
         host->request = {};
         host->request.size = sizeof host->request;

@@ -132,6 +132,8 @@ rule	runtime-core	android/tests/save_atomic_
 rule	runtime-core	android/tests/stage_a0_test.sh
 rule	runtime-core	android/tests/diagnostics/run.sh
 rule	runtime-core	android/tests/cf_dictionary_test.sh
+rule	runtime-core	android/tests/guest_gl_test.c
+rule	runtime-core	$out/guest-gl-test
 rule	runtime-core	android/cs/
 rule	runtime-core	android/core-runtime/
 rule	runtime-core	graphics/track/tests/drain_readflush/

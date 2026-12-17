@@ -1,6 +1,7 @@
 // 装载器私有输入合同；不属于对游戏公开的 ABI。
 #pragma once
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -21,12 +22,18 @@ struct s2a_loader_source {
     int (*read)(void *context, const char *filename, struct s2a_loader_blob *out);
     // 每个成功 read 恰好 release 一次；失败致命退出的进程由系统回收。
     void (*release)(void *context, struct s2a_loader_blob *blob);
+    // 可选：按偏移只读文件的一段与取文件长度，给图形模式选择前的 OpenGL 客体判定（guest_gl.c）用；
+    //   返回 0 成功、非 0 失败。NULL = 不做判定（照原路径）。不用于装载，不校验整份哈希，只做只读探针。
+    int (*read_at)(void *context, const char *filename, uint64_t offset, void *out, size_t len);
+    int (*size)(void *context, const char *filename, uint64_t *out);
 };
 
 // Android APK 输入：source 须进程期有效（loader 存下它：nn::ro 运行中装 NRO 时经它读 nro/…，bridge.cpp 的 g_game_host 不释放）；不保存 AAsset 或缓冲指针，每次 read 用完即 release。
 // 模块映射属于进程生命周期；与 load_modules 一样只允许冷启动调用一次。
 // 宽屏表经同一认证源读取并在 release 前复制或消费；NPDM 仍由启动组合层提供。
 void load_modules_from_source(const struct s2a_loader_source *source, const char **names, int n);
+// OpenGL 客体判定（guest_gl.c）：返回 1 = 本包是 OpenGL 款；why 给日志原因。
+int s2a_loader_source_guest_gl(const struct s2a_loader_source *source, const char *const *names, int n, char *why, size_t why_n);
 
 #ifdef __cplusplus
 }
