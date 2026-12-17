@@ -466,7 +466,11 @@ def image_pack(img, root, pack, modules, out=None, consume=False, work=None):
     keep = img.KEEP + DERIVED
     rows = [tuple(line.rstrip('\n').split('\t')) for _, line in img.pack_rows(str(pack))]
     out = Path(out) if out else pack / IMAGE
-    img.write(str(root), str(pack), str(out), progress=print, keep=keep, consume=consume, work=str(work) if work else None)
+    # 桌面出包（pack/targets/android/adapter.py）给共用解包目录：RomFS 镜像就是那份 → 写 IMG 时接走（pack/img.py take_romfs，边写边腾），不留第二份；
+    #   手机上一键出包走 --consume，不给这个
+    take = os.environ.get('S2A_IMG_TAKE_ROMFS') or None
+    img.write(str(root), str(pack), str(out), progress=print, keep=keep, consume=consume, work=str(work) if work else None,
+              take=None if consume else take)
     head = img.header(str(out))
     romfs_rows = [r for r in rows if r[0].startswith(('romfs/', 'romfs.')) and not r[0].startswith(img.KEEP)]
     final = list(modules) + [r for r in rows if r not in romfs_rows]

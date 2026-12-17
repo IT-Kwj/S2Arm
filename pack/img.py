@@ -70,12 +70,13 @@ def written(path):
     return blocks * 512 if blocks is not None else st.st_size
 
 
-def build(romfs_dir, others, out, gid, pack_id='', romfs_index=None, say=print, consume=False, free_real=None):
+def build(romfs_dir, others, out, gid, pack_id='', romfs_index=None, say=print, consume=False, free_real=None, take=False):
     """romfs_dir：RomFS 目录，或已建好的标准 RomFS 镜像文件（RomFS 不落散文件：这段原样拷进来，不再从目录现建；None = 没有 RomFS）；
     others：[(相对路径, 源文件)]；→ 输出路径。
     consume：RomFS 段边写边删原件（目录：romfs_index --consume；镜像：从尾往前搬、搬一块截一块，#746），调用方先 free_clones 只留这一份；
       其余文件段同样写完一个删一个源文件；--consume 下资源包里是软链（make_pack RAW_LINK，如追加内容），free_real(真实路径) 为真的链目标也一并删
-      （write 给：出包工作目录里、产物根 roots/ 之外 = 解包那份），不然它留到收尾，追加内容在盘上同时有原件、解包、IMG 三份"""
+      （write 给：出包工作目录里、产物根 roots/ 之外 = 解包那份），不然它留到收尾，追加内容在盘上同时有原件、解包、IMG 三份
+    take（桌面出包，write 的 take 见那里）：只有 RomFS 镜像边写边腾（romfs_dir 是指向解包那份的软链，搬完删掉解包那份、软链留着），其余文件段照旧不删"""
     if len(gid) != 16 or any(c not in '0123456789ABCDEFabcdef' for c in gid): raise Red(f'游戏号不对：{gid!r}')
     part = out + '.part'
     std = romfs_dir if romfs_dir and os.path.isfile(romfs_dir) else None
@@ -95,7 +96,7 @@ def build(romfs_dir, others, out, gid, pack_id='', romfs_index=None, say=print, 
         tk = Ticker('写单一 IMG', rom_bytes + sum(os.path.getsize(src) for _, src in others))
         if std:
             romfs_off = PAGE
-            romfs_len = copy_std(std, part, romfs_off, lambda done: tk.step(max(0, min(done, rom_bytes - 1) - tk.done)), consume)
+            romfs_len = copy_std(std, part, romfs_off, lambda done: tk.step(max(0, min(done, rom_bytes - 1) - tk.done)), consume or take, keep_link=take)
             lst = out + '.romfs.list'; open(lst, 'w', encoding='utf-8', newline='\n').write(''.join(n + '\n' for n in names)); others = [*others, ('romfs.list', lst)]
             tk.step(max(0, rom_bytes - tk.done))
         elif romfs_dir:
@@ -260,16 +261,17 @@ def emit(path, out, skip=0, progress=None):
     return done
 
 
-def copy_std(std, part, at, progress, consume):
+def copy_std(std, part, at, progress, consume, keep_link=False):
     """标准 RomFS 镜像 std 整份写进 part 的 at 处（IMG 的 RomFS 段就是这段字节：RomFS 内部偏移相对段起点，搬到哪都不用改）→ 段长。
     progress(已写字节)。consume（#746 边写边腾）：从尾往前一块块搬、每搬完一块就把镜像截短到那里，峰值只多一块；
-    镜像还有别的硬链接（截短会连带改掉别处那份）时照常从头拷，拷完只删这个名字。写到一半失败 = 镜像已残缺，调用方清掉整个出包工作目录重解"""
+    镜像还有别的硬链接（截短会连带改掉别处那份）时照常从头拷，拷完只删这个名字。写到一半失败 = 镜像已残缺，调用方清掉整个出包工作目录重解。
+    keep_link（take）：std 是指向真文件的软链时只删真文件、软链留着（产物根版本目录的身份记录照旧指它，重出拷回后接上）"""
     import errno
     real = os.path.realpath(std); size = os.path.getsize(real); wrote = [0]
     def step(n):
         wrote[0] = n; progress(n)
     try:
-        return _copy_std(real, std, part, at, step, consume, size)
+        return _copy_std(real, std, part, at, step, consume, size, keep_link)
     except OSError as e:
         # 写满当场量一次、打「【写满】」事实（tools/fullnote.py）：失败后出包工作目录一清空间就回来，事后再量说不清差多少（#2164：
         #   出包写 game.img 时盘满，玩家只看到「准备这个游戏需要更多空余空间」，不知道要留多少）。这一步还要写的量 = 镜像剩下没拷的部分
@@ -279,7 +281,7 @@ def copy_std(std, part, at, progress, consume):
         raise
 
 
-def _copy_std(real, std, part, at, progress, consume, size):
+def _copy_std(real, std, part, at, progress, consume, size, keep_link=False):
     import stat
     done = 0
     with open(part, 'r+b') as w:
@@ -307,7 +309,7 @@ def _copy_std(real, std, part, at, progress, consume, size):
     if consume:
         d = os.path.dirname(real); os.chmod(d, os.stat(d).st_mode | stat.S_IWUSR | stat.S_IXUSR)   # RomFS 共享存储整棵只读（pack/roots.sh）：删要目录可写
         os.unlink(real)
-        if std != real and os.path.islink(std): os.unlink(std)
+        if std != real and os.path.islink(std) and not keep_link: os.unlink(std)
     return size
 
 
@@ -519,6 +521,12 @@ def free_clones(root, keep, pack_dir, work=None):
         if os.path.lexists(s) and not os.path.islink(s) and not _is_junction(s) and other(s): drop_tree(s)
         drop_image(s + '.std')
     if not inside(pack_dir): return   # 资源包不在工作目录里（只可能是手工调用）：不碰
+    drop_pack_romfs(pack_dir)
+
+
+def drop_pack_romfs(pack_dir):
+    """资源包里的 RomFS 行（Mac 是克隆、Windows 是另一份拷贝）与库内镜像：写完 IMG 本来就删（package.py image_pack），边写边腾 / 接走前提前删，
+    不然克隆共享的块要等它删了才腾出来"""
     for rel, _ in pack_rows(pack_dir):
         if rel.startswith(SKIP) and not rel.startswith(KEEP):
             try: os.unlink(os.path.join(pack_dir, rel))
@@ -598,11 +606,72 @@ def write_virtual(rom, others, pack_dir, out_path, gid, pack_id, consume=False):
     return out_path
 
 
-def write(root, pack_dir, out_path, progress=None, romfs_index=None, gid=None, consume=False, work=None, keep=KEEP, virtual=False):
+TAKEN = 'romfs.std.taken.json'   # 解包目录下：take 写完 IMG 后的一条 {offset, length, mtimeNs}；交付改名后作业层（pack/jobs/build.py park_romfs）换成指针
+TAKE_SAMPLE = 1 << 16
+
+
+def _same_std(a, b, size):
+    """两份镜像（同长）头、中、尾各一块逐字节同 → 真：只防「同长不同份」被当成克隆接走，同一份的前提靠构造（产物根由解包那份克隆 / 软链来）"""
+    with open(a, 'rb') as fa, open(b, 'rb') as fb:
+        for at in sorted({0, max(0, size // 2 - TAKE_SAMPLE // 2), max(0, size - TAKE_SAMPLE)}):
+            n = min(TAKE_SAMPLE, size - at)
+            if os.pread(fa.fileno(), n, at) != os.pread(fb.fileno(), n, at): return False
+    return True
+
+
+def take_romfs(root, extract):
+    """桌面出包（12-16）：写 IMG 时接走解包目录 extract 里的 romfs.std，不留第二份。原先 IMG 写完时盘上同时有 原件 + 解包 RomFS + IMG（一款 26 GB 的峰值 77 GB），
+    解包那份要等交付后 park_romfs 才删；现在 copy_std 从尾往前搬、搬一块截一块（#746 同一机制），峰值只多一块。
+    能接走的前提：解包那份是普通文件、只有这一个名字（硬链接截短会改掉别处）；产物根各版本里克隆它的 romfs.std（APFS 克隆共享块，克隆还在、截短腾不出空间）
+    先换成指向它的软链 + 身份记录（pack/share_std.py 同一格式，大小 + 修改时间取接走之前那份；重出拷回时原样设回，阶段开工 share_std check 照过）。
+    root：本次出包的产物根版本目录。→ (接走用的路径 = 本版本里指向解包那份的软链, dict(length, mtimeNs)) 或 None（不接，照旧整拷、解包那份留给交付后 park）"""
+    std = os.path.join(extract, 'romfs.std')
+    try:
+        st = os.lstat(std)
+    except FileNotFoundError:
+        return None
+    import stat
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        return None
+    real = os.path.realpath(std)
+    rec = dict(path=real, size=st.st_size, mtime_ns=st.st_mtime_ns)
+    roots_dir = os.path.dirname(os.path.abspath(root))
+    mine = os.path.join(root, 'romfs.std')
+    if not os.path.lexists(mine): return None
+    swaps = []
+    for v in sorted(romfs_list.listdir(roots_dir)):
+        p = os.path.join(roots_dir, v, 'romfs.std')
+        if v.startswith('.') or not os.path.lexists(p): continue
+        if os.path.islink(p):
+            if os.path.realpath(p) == real: continue
+            if p == mine: return None   # 本版本指向别处（另一份镜像）：不是这份解包的，不接
+            continue
+        if not os.path.isfile(p) or os.path.getsize(p) != st.st_size or not _same_std(p, real, st.st_size):
+            if p == mine: return None
+            continue
+        swaps.append(p)
+    for p in swaps:   # 克隆 → 软链 + 身份记录（同 pack/jobs/build.py park_root_std）；建不了软链（Windows 没有权限等）→ 不接，已换的保持软链也照样能读
+        d = os.path.dirname(p)
+        tmp = p + '.link.tmp'
+        try:
+            with open(os.path.join(d, '.romfs.std.src.tmp'), 'w', encoding='utf-8') as f: json.dump(rec, f)
+            os.replace(os.path.join(d, '.romfs.std.src.tmp'), os.path.join(d, '.romfs.std.src'))
+            if os.path.lexists(tmp): os.unlink(tmp)
+            os.symlink(real, tmp)
+            os.replace(tmp, p)
+        except OSError as e:
+            print(f'[s2a] 产物根 {p} 换不成指向解包 RomFS 的软链（{e}），这次不接走解包那份', file=sys.stderr, flush=True)  # 非玩家句
+            return None
+    return mine, dict(length=st.st_size, mtimeNs=st.st_mtime_ns)
+
+
+def write(root, pack_dir, out_path, progress=None, romfs_index=None, gid=None, consume=False, work=None, keep=KEEP, virtual=False, take=None):
     """产物根 root 的完整原始 romfs/ 建标准 RomFS 段（库里的 romfs.files 缺被覆盖层替换的原文件，不能用它建；产物根只有 romfs.std 时原样拷这段），
     资源包 pack_dir 清单（index.tsv）里的其余原始资源进其余文件段；游戏号 gid（没给取 root/unpack.tsv），资源包号 = image_id。
     多程序合集序号 1.. 的 programs/<n>/…（#1545）同其余资源一样进其余文件段：手机解包（pack_apply.c img_extract）按原路径解回 资源包/programs/<n>/，
-    宿主照旧按文件读。原先报红不出 IMG，资源包永远是旧形态，「导出自签包」永远判旧格式、重出包也一样。原子写（先 .part 再改名）。keep 同 convert"""
+    宿主照旧按文件读。原先报红不出 IMG，资源包永远是旧形态，「导出自签包」永远判旧格式、重出包也一样。原子写（先 .part 再改名）。keep 同 convert。
+    take：桌面出包的共用解包目录（take_romfs）：RomFS 镜像就是那份 → 写 IMG 时接走它（边写边腾），写完在它旁边留 TAKEN；
+      不满足接走前提 / 已 consume / virtual → 照旧。写到一半失败 = 解包 romfs.std 已截短：快照（大小）对不上，下次出包重新解包"""
     say = progress or (lambda *_: None)
     gid = gid or next((l.rstrip('\n').split('\t', 1)[1] for l in open(os.path.join(root, 'unpack.tsv'), encoding='utf-8') if l.startswith('title_id\t')), '')
     others = []
@@ -617,8 +686,19 @@ def write(root, pack_dir, out_path, progress=None, romfs_index=None, gid=None, c
     try:
         if virtual and write_virtual(rom, others, pack_dir, out_path, gid, image_id(pack_dir, keep), consume): return out_path
         if consume and rom: free_clones(root, rom, pack_dir, work)
-        return build(rom, others, out_path, gid, image_id(pack_dir, keep), romfs_index or default_romfs_index(), say=say, consume=consume,
-                     free_real=_free_real(root, work) if consume and work else None)   # 没给工作目录就只删链接，不猜
+        took = take_romfs(root, take) if take and not consume and rom and not tmp and os.path.isfile(rom) else None
+        if took:
+            rom = took[0]
+            drop_pack_romfs(pack_dir)   # 资源包里那份是解包的克隆（make_pack 拷资源）：不先删，截短解包那份腾不出块（实测：写 IMG 时 df 仍掉 23 GB）
+            say(f'写 IMG 时接走解包的 RomFS（{took[1]["length"] / 1e9:.1f} GB，边写边腾，不留第二份）')
+        done = build(rom, others, out_path, gid, image_id(pack_dir, keep), romfs_index or default_romfs_index(), say=say, consume=consume,
+                     free_real=_free_real(root, work) if consume and work else None, take=bool(took))   # 没给工作目录就只删链接，不猜
+        if took:
+            off, length = header(out_path)['romfs']
+            with open(os.path.join(take, TAKEN + '.tmp'), 'w', encoding='utf-8') as f:
+                json.dump(dict(offset=off, length=length, mtimeNs=took[1]['mtimeNs']), f)
+            os.replace(os.path.join(take, TAKEN + '.tmp'), os.path.join(take, TAKEN))
+        return done
     finally:
         if tmp:
             import shutil; shutil.rmtree(tmp, ignore_errors=True)
