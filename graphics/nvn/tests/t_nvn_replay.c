@@ -556,8 +556,10 @@ static size_t g_span_len = BLOCK_TEST_PAGES * PG;   // 用例收窄：登记的�
 int nvn_gpu_present_keep_last;        // 上屏补帧时保留上一帧（rp_present.c 写，后端读）
 int s2a_hle_cmdshadow_quar_frames;    // HLE 命令影子的隔离帧数（rp_exec.c 在游戏领先一帧时设）
 int nvn_dirty_tracked(const void *addr, size_t len) { return nvn_dirty_span(addr, len) != NULL; }   // 与跟踪区间替身同一口径
+static const uint8_t *g_trk_lo; static size_t g_trk_len;   // 用例设：这一段也算在写跟踪里（贴图池替身，GPU 写贴图落回的超时项核对用，见 t_tex_gpu_land_late）
 const void *nvn_dirty_span(const void *addr, size_t len) {
     uintptr_t a = (uintptr_t)addr, e = a + len;
+    if (g_trk_lo && a >= (uintptr_t)g_trk_lo && e <= (uintptr_t)g_trk_lo + g_trk_len) return g_trk_lo;
     if (!g_pg_tracked || e < a) return NULL;
     if (g_block_mem && a >= (uintptr_t)g_block_mem && e <= (uintptr_t)g_block_mem + g_span_len) return g_block_mem;
     return a >= (uintptr_t)g_pmem && e <= (uintptr_t)g_pmem + sizeof g_pmem ? g_pmem : NULL;
@@ -3130,6 +3132,36 @@ static void t_tex_gpu_land_eager(void) {
         CHECK(rp_tex_gland_eager() == ez && rp_tex_gland_count() == cz && all_zero(z.mem, z.L.size));
     }
     g_flag_gland_eager = 0; g_flag_gland = 0; g_buf_cpu_auto = cpu_auto; g_tb_fill = tb; g_caps_readback[2] = rb2; nvn_be_set_frame(0); res_fresh();
+}
+// 长寿待落回项（#3266 D-GQGC 同类）：GPU 写之后过了 32 帧（GLAND_LATE_FRAMES = 主动落回间隔 30 + 2）还没落，期间游戏往这段写了与原字节相同的数据（全 0，
+//   块哈希核不出）：Switch 上 GPU 早写完，游戏后写的字节赢，落回不能盖。期望按 Switch 语义手写，不经被测实现：
+//   ① 超时、戳后 CPU 写过：读者取用时不落，游戏内存全 0，跳过的块数 = 整张的块数（8192 字节 / 4 KB = 2）
+//   ② 负对照：超时、戳后没人写：照落，游戏内存 = GPU 内容
+//   ③ 负对照：没超时（GPU 写后 5 帧就有读者）、戳后 CPU 写过：照原行为落（常规按需落回不核页，安卓 1 MiB 分块解保护太粗）
+uint64_t rp_tex_gland_late(void);
+static void t_tex_gpu_land_late(void) {
+    res_fresh(); nvn_unimpl_reset();
+    const int cpu_auto = g_buf_cpu_auto, tb = g_tb_fill, rb2 = g_caps_readback[2]; g_buf_cpu_auto = 1; g_tb_fill = 1; g_flag_gland = 1; g_flag_gland_eager = 0;
+    g_caps_readback[2] = NVN_FORMAT_RG8; g_trk_lo = g_tmem; g_trk_len = sizeof g_tmem;
+    static uint8_t lin[64 * 64 * 2], want[64 * 64 * 2 + 8192];
+    for (int y = 0; y < 64; y++) for (int i = 0; i < 128; i++) lin[y * 128 + i] = gpu_byte(0, 0, 0, 0, (uint64_t)y, (uint64_t)i);
+    for (int c = 0; c < 3; c++) {
+        const int64_t off = 0x200000 + (int64_t)c * 0x10000;
+        tex_t w = mk_tex(9601 + (uint64_t)c, off, NVN_FORMAT_RG8, 64, 64, 1, 0), r = mk_tex(9701 + (uint64_t)c, off, NVN_FORMAT_RG8, 64, 64, 1, 0);
+        memset(want, 0, sizeof want); CHECK(w.L.size == 8192 && nvn_swizzle(&w.d, 0, 0, lin, 128, want) == 0);
+        g_dirty_written = 0;
+        nvn_be_set_frame(2000 + (uint64_t)c * 100);
+        gland_gpu_write(&w, 1);
+        if (c != 1) { memset(w.mem, 0, (size_t)w.L.size); g_dirty_written = ++g_dirty_now; }   // 游戏（普通 CPU 写，经缺页记脏）往这段写全 0
+        nvn_be_set_frame(2000 + (uint64_t)c * 100 + (c == 2 ? 5 : 40));
+        const uint64_t l0 = rp_tex_gland_late();
+        gland_read(&r);
+        printf("gpu-land-late 例 %d：游戏内存全 0=%d、等于 GPU 内容=%d、超时跳过块 +%llu\n", c, all_zero(w.mem, w.L.size), !memcmp(w.mem, want, w.L.size), (unsigned long long)(rp_tex_gland_late() - l0));
+        if (c == 0) CHECK(all_zero(w.mem, w.L.size) && rp_tex_gland_late() == l0 + 2);   // 超时、戳后 CPU 写过：不落，跳过 2 块
+        else CHECK(!memcmp(w.mem, want, w.L.size) && rp_tex_gland_late() == l0);   // 负对照：超时没人写 / 没超时：照落
+    }
+    g_trk_lo = NULL; g_trk_len = 0; g_dirty_written = 0;
+    g_flag_gland = 0; g_buf_cpu_auto = cpu_auto; g_tb_fill = tb; g_caps_readback[2] = rb2; nvn_be_set_frame(0); res_fresh();
 }
 uint64_t rp_tex_gland_skip_same(void);
 static void t_tex_gpu_land_fast(void) {
@@ -15828,6 +15860,7 @@ int main(int argc, char **argv) {
     t_gpu_tex_reregister();
     t_tex_gpu_land();
     t_tex_gpu_land_eager();
+    t_tex_gpu_land_late();
     t_tex_gpu_land_fast();
     t_linear_wb_land(); t_linear_wb_retry(); t_linear_rt_upload(); t_linear_cpu_no_access_upload(); t_linear_rt_video_pool_upload();
     t_tex_gpu_land_pool_wake();

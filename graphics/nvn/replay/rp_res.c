@@ -377,6 +377,7 @@ struct gland_st {   // 持 g_rmu 读写
     uint64_t *inv; uint32_t ninv;   // 按 4 KB 一块的「已作废」位图（与 pg 同一次分配）及作废块数：GPU 写之后被游戏显式写盖到的块，落回跳过；GPU 再写清零
     uint64_t land_src_h0, land_src_h1, land_gh;   // 上次完整落回的线性源 128 位哈希与落回后的客体整段哈希
     uint8_t land_src_ok;   // 1 = 上次完整落回（无跳过页）且客体内存/几何未变，线性源同哈希可跳过交织
+    uint64_t wframe, wst;  // 最近一次转为「GPU 写过」的帧号与写跟踪戳（先上写保护再取；0 = 这段没有写跟踪）。超时项的落回按页核（GLAND_LATE_FRAMES）
 };
 static struct gland_st g_gst[GLAND_N];
 static unsigned g_ngst; static uint64_t g_gst_seq;
@@ -419,6 +420,16 @@ static int gland_on(void) { return nvn_plat_flag("nvk_tex_gpu_land", NVK_TEX_GPU
 //   缓冲 / 贴图读时回写」那一类，直连不经过那套登记）。改成：记着的项（GPU 写过、未落回）提交末尾主动暂存，完成回调里当场落回，
 //   每项最多每 GLAND_EAGER_FRAMES 帧主动一次（每帧都被 GPU 重写的项不至于每帧拷一遍）；读者要的照旧随叫随到。
 enum { GLAND_EAGER_FRAMES = 30 };
+// 长寿待落回项（#3266 D-GQGC 同类，iOS 见 nvn_mtl.m GPW_CPU）：GPU 写之后过了 GLAND_LATE_FRAMES 帧还没落的项，落回前按写跟踪戳逐块核，
+//   戳后被 CPU 写过的块不落（Switch 上 GPU 早写完，游戏后写的字节赢；只比哈希挡不住写入与原字节相同的数据，例如复用后清零）。
+//   只核超时项：安卓写保护按 1 MiB 分块解，块内任一处写都会让整块判写过；常规按需落回（读者要了一两帧内落）和主动落回（每项至多每
+//   GLAND_EAGER_FRAMES 帧一次）都在这个时限内，草法线图那类 GPU 渲染后游戏读的内容照常落。要盖到复用后的新数据，项得活过「放掉 → 复用 → 写入」，本就是长寿项
+enum { GLAND_LATE_FRAMES = GLAND_EAGER_FRAMES + 2 };
+static uint64_t g_gland_pg_late;   // 超时项落回时因戳后 CPU 写过跳过的块
+static void gland_stamp(struct gland_st *s) {   // 持 g_rmu：这一刻 GPU 写了 s（gland_note）
+    s->wframe = rp_frame(); s->wst = 0;
+    if (s->t.mem && s->t.L.size && nvn_dirty_tracked(s->t.mem, (size_t)s->t.L.size)) { nvn_dirty_protect(s->t.mem, (size_t)s->t.L.size); s->wst = nvn_dirty_now(); }
+}
 static int gland_eager_on(void) { return nvn_plat_flag("nvk_gland_eager", 1) != 0; }   // 每次提交末尾读一次（平台开关读取自带缓存）
 static uint64_t g_gland_eager;   // 主动暂存次数
 static uint64_t gland_hash(const uint8_t *p, uint64_t n) {
@@ -495,6 +506,7 @@ static int gland_note(const tex_t *t, struct rp_tex *x, int fresh) {   // 持 g_
         const int same_geom = s->t.mem == t->mem && s->t.L.size == t->L.size && s->t.d.format == t->d.format &&
                               s->t.d.width == t->d.width && s->t.d.height == t->d.height && s->nlv == nlv;
         s->t = *t; s->wsub = rp_sub_serial() + 1;
+        gland_stamp(s);
         const uint64_t gh = gland_pages(s);   // GPU 这次写在此刻游戏内存之后：按此刻的字节记（之后的 CPU 改动才算 CPU 的）；每轮落回一次，不是每帧
         const int gw_done = fresh && t->mem && t->pool &&
             !(t->pool->flags & (NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_VIRTUAL)) &&
@@ -532,6 +544,7 @@ static int gland_note(const tex_t *t, struct rp_tex *x, int fresh) {   // 持 g_
         const uint32_t w = t->d.width >> lv ? t->d.width >> lv : 1, hh = t->d.height >> lv ? t->d.height >> lv : 1;
         s->off[lv] = s->bytes; s->pitch[lv] = (uint64_t)w * (uint32_t)bpb; s->bytes = (s->bytes + s->pitch[lv] * hh + 15) & ~(uint64_t)15;   // 每级起点 16 字节对齐：后端拷贝要偏移 4 字节对齐且是每像素字节数的倍数（紧排时 260×260 RG8 第 3 级落在 177450，整次提交失败）
     }
+    gland_stamp(s);
     const uint64_t gh = gland_pages(s);
     gland_set(s, GL_CAND);
     if (fresh) { x->gw_hash = gh; x->gw_ok = 1; return 1; }
@@ -662,6 +675,7 @@ uint64_t rp_tex_gland_eager(void) { return g_gland_eager; }
 uint64_t rp_tex_gland_reuse(void) { return g_gland_reuse; }
 uint64_t rp_tex_gland_takeover(void) { return g_gland_takeover; }
 uint64_t rp_tex_gland_inv(void) { return g_gland_pg_inv; }
+uint64_t rp_tex_gland_late(void) { return g_gland_pg_late; }
 uint64_t rp_tex_gland_skip_same(void) { return g_gland_skip_same; }
 // 持 g_rmu：游戏显式写了 t 那段内存（mark_cpu 的 inferred = 0：打包数据初始化、WriteTexels、视频解码导出，都是真写了字节）。
 //   与这段重叠、还有待落回内容的项（未落回 / 暂存在途 / 做完未落），把这次写盖到的 4 KB 块记「已作废」：落回跳过，留游戏写的字节。
@@ -702,7 +716,8 @@ static int gland_can_skip(const struct gland_st *s, uint64_t h0, uint64_t h1) { 
 static void gland_commit_locked(struct gland_st *s, const uint8_t *img, const uint64_t *img_pg, uint64_t img_gh, const struct timespec *t0_,
                                 int skip_on, uint64_t src_h0, uint64_t src_h1) {
     gland_set(s, s->again ? GL_CAND : GL_LANDED); s->again = 0;   // 暂存后又被 GPU 写过：这份落完，存储里还有更新的，回到未落回
-    uint32_t wrote = 0, kept = 0, newer = 0, invd = 0;
+    uint32_t wrote = 0, kept = 0, newer = 0, invd = 0, late = 0;
+    const int late_chk = s->wst && rp_frame() >= s->wframe + GLAND_LATE_FRAMES;   // 超时项：戳后 CPU 写过的块不落（见 GLAND_LATE_FRAMES）
     const uint64_t dfr = s->want_frame ? rp_frame() + 1 - s->want_frame : 0; const int dfk = s->want_frame ? 1 : 0;
     if (dfk) g_gland_defer_hist[dfr < 3 ? dfr : 3]++;
     s->want_frame = 0;
@@ -724,6 +739,7 @@ static void gland_commit_locked(struct gland_st *s, const uint8_t *img, const ui
             int flush_run = 1;
             if (s->inv[i >> 6] & 1ull << (i & 63)) { invd++; s->pg[i] = gland_hash(s->t.mem + o, n); }   // GPU 写之后游戏显式写过这块（gland_explicit）：它的字节更新
             else if (gland_newer(s, (uintptr_t)s->t.mem + o, (uintptr_t)s->t.mem + o + n)) { newer++; s->pg[i] = gland_hash(s->t.mem + o, n); }   // 这块后来又被别的存储 GPU 写过：归它
+            else if (late_chk && nvn_dirty_since(s->t.mem + o, (size_t)n, s->wst)) { late++; s->pg[i] = gland_hash(s->t.mem + o, n); }   // 超时项、戳后 CPU 写过：游戏的字节赢
             else {
                 const uint64_t cur_h = gland_hash(s->t.mem + o, n);
                 if (cur_h != s->pg[i]) { kept++; s->pg[i] = cur_h; }   // CPU 在 GPU 写之后改过这块：它的字节更新
@@ -739,9 +755,12 @@ static void gland_commit_locked(struct gland_st *s, const uint8_t *img, const ui
             if (dm_guest_write_prepare) dm_guest_write_prepare(s->t.mem + run_lo, (size_t)run_len);
             memcpy(s->t.mem + run_lo, img + run_lo, (size_t)run_len);
         }
-        g_gland_pg_land += wrote; g_gland_pg_kept += kept; g_gland_pg_inv += invd;
+        g_gland_pg_land += wrote; g_gland_pg_kept += kept; g_gland_pg_inv += invd; g_gland_pg_late += late;
+        if (late) { static uint64_t nl_; const uint64_t k2_ = ++nl_;
+            if (k2_ <= 8 || !(k2_ & (k2_ - 1))) { char b2_[240]; snprintf(b2_, sizeof b2_, "GPU 写贴图落回超时项（GPU 写后 %llu 帧）：序号 %llu 有 %u 块在 GPU 写之后被 CPU 写过，不落（累计 %llu 块）",
+                (unsigned long long)(rp_frame() - s->wframe), (unsigned long long)s->t.serial, late, (unsigned long long)g_gland_pg_late); nvn_plat_log(NVN_PLAT_LOG_INFO, "tex", b2_); } }
         if (wrote) gland_wake(s);   // 这段游戏内存变了：同 mark_cpu，整池缓存里读这段的 CPU 贴图下次取表重新核对、重传
-        const int whole = !invd && !newer && !kept;   // 没跳过任何块：游戏内存这段此刻逐字节等于 img
+        const int whole = !invd && !newer && !kept && !late;   // 没跳过任何块：游戏内存这段此刻逐字节等于 img
         uint64_t gh = img_gh;
         int gh_ok = img_pg && whole;
         if (!gh_ok && ((s->x && s->x->gpu_written) || (skip_on && whole))) gh_ok = guest_hash(&s->t, &gh);
