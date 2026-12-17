@@ -154,11 +154,13 @@ static void saved(unsigned f, int multi) {
     }
 }
 int main(int argc, char **argv) { @autoreleasepool {
-    if (argc!=3) { fprintf(stderr,"usage: %s off|single|size|multi|replace|classes <existing output parent>\n",argv[0]); return 2; }
-    int multi=!strcmp(argv[1],"multi"), off=!strcmp(argv[1],"off"), size=!strcmp(argv[1],"size");
-    replacing=!strcmp(argv[1],"replace"); classes=!strcmp(argv[1],"classes"); REQUIRE(multi || off || size || replacing || classes || !strcmp(argv[1],"single"));
+    if (argc!=3) { fprintf(stderr,"usage: %s off|single|size|multi|replace|classes|relative <existing output parent>\n",argv[0]); return 2; }
+    int multi=!strcmp(argv[1],"multi"), off=!strcmp(argv[1],"off"), size=!strcmp(argv[1],"size"), relative=!strcmp(argv[1],"relative");
+    replacing=!strcmp(argv[1],"replace"); classes=!strcmp(argv[1],"classes"); REQUIRE(multi || off || size || replacing || classes || relative || !strcmp(argv[1],"single"));
     snprintf(directory,sizeof directory,"%s/texdump_%s_XXXXXX",argv[2],argv[1]); REQUIRE(mkdtemp(directory));
-    char config[1200]; snprintf(config,sizeof config,"%s:%s/capture-%%d.png",multi || replacing?"10,7,8,8":size?"size=8x8":"7",directory);
+    // relative: the path is given relative to the documents root (S2A_DOCS = the output parent), as a diagnostic run on iOS must (the container moves on reinstall); the files land in the same folder
+    char config[1200]; snprintf(config,sizeof config,"%s:%s/capture-%%d.png",multi || replacing?"10,7,8,8":size?"size=8x8":"7",relative?strrchr(directory,'/')+1:directory);
+    if (relative) { setenv("S2A_DOCS",argv[2],1); REQUIRE(chdir("/")==0); }   // cwd elsewhere, so a path left relative to it cannot pass
     if (off) unsetenv("DM_NVN_TEXDUMP"); else setenv("DM_NVN_TEXDUMP",config,1);
     setenv("DM_NVN_TEXSNAP","0,1",1); setenv("DM_NVN_SNAPRAW","1",1);
     nvn_be_sub_begin(); texture(&small,8); texture(&large,16); if (classes) fill_classes();
