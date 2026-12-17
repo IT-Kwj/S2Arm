@@ -30,6 +30,7 @@
 #   本参数只在目标设备架构**不在**我方集合内时才 export 单架构（在集合内不动，保住 Duo 覆盖与阶段键）；
 #   认设备的口径与启动器打 iPhone 包（pack/jobs/ipa.py）相同：--device > 连着的那台 > 开发描述文件登记的 UDID。
 #   定不下来（没连设备 / 连了几台 / Mac 目标）按缺省出，并打一行提示；显式给了 S2A_PSO_ARCHS / S2A_PSO_ARCHS_ALL 就不按设备改。
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../tools/clip.sh"   # s2a_clip：截原因串不截半个汉字（#3282）
 set -u
 H=$(cd "$(dirname "$0")" && pwd); P=$(cd "$H/.." && pwd)
 [ ! -f "$P/../tools/data_vol_check.sh" ] || "${BASH:-/bin/bash}" "$P/../tools/data_vol_check.sh" || exit 125   # 数据卷（2T）没挂载 / 数据区被内置盘真目录替换：明确报错，不往内置盘写
@@ -57,7 +58,7 @@ source "$P/../tools/progress.sh"; BEAT=
 #   不是时再看内存准入的排队行（<S2A_PROGRESS>.wait，tools/mem_admit.sh 写，审计 #1534 P1-110）
 beat() { local b0; b0=$(date +%s); ( sp=; trap '[ -n "$sp" ] && kill "$sp" 2> /dev/null; exit 0' TERM
   while sleep "${S2A_BEAT_S:-30}" > /dev/null 2>&1 < /dev/null & sp=$!; wait "$sp"; do kill -0 $$ 2> /dev/null || exit 0; p=$(prog_show "${S2A_PROGRESS:-}")
-    w=; [ -n "${2:-}" ] && w=$(grep -v '^[[:space:]]*$' "$2" 2> /dev/null | tail -1 | grep -E '已有一份刷新在跑|已有出包在跑' | cut -c1-200)
+    w=; [ -n "${2:-}" ] && w=$(grep -v '^[[:space:]]*$' "$2" 2> /dev/null | tail -1 | grep -E '已有一份刷新在跑|已有出包在跑' | s2a_clip 200)
     # 内存准入排队（审计 #1534 P1-110）：tools/mem_admit.sh 排队时把最新【排队】行写进 <进度文件>.wait（进程号<TAB>行），写它的进程还在才认
     wp=; [ -z "$w" ] && [ -n "${S2A_PROGRESS:-}" ] && [ -s "${S2A_PROGRESS}.wait" ] && IFS=$'\t' read -r wp w < "${S2A_PROGRESS}.wait" 2> /dev/null
     [ -n "$wp" ] && { kill -0 "$wp" 2> /dev/null || w=; w=${w:0:200}; }
@@ -182,7 +183,7 @@ find -L "$SRC" -maxdepth 4 \( -iname '*.nsp' -o -iname '*.xci' -o -iname '*.nsz'
 [ -s "$TMP/files" ] || die "$SRC 下没有 .nsp / .xci / .nsz / .xcz"
 i=0; while IFS= read -r f; do i=$((i + 1))
   # 读不出时把 nx_unpack 的 stderr 末几行带进这条黄字（缺密钥 / 密钥代数不够 / 文件损坏，#2790 原先一字不留）
-  "$SRC_N" "$KEYS" --inspect "$f" > "$TMP/i$i.json" 2> "$TMP/e$i" || { t "🟡 读不出内容清单，跳过：${f#$SRC/}（nx_unpack：$(awk 'NF' "$TMP/e$i" | tail -3 | awk '{printf "%s%s", (NR > 1 ? " / " : ""), $0}' | cut -c1-300)）"; rm -f "$TMP/i$i.json"; }
+  "$SRC_N" "$KEYS" --inspect "$f" > "$TMP/i$i.json" 2> "$TMP/e$i" || { t "🟡 读不出内容清单，跳过：${f#$SRC/}（nx_unpack：$(awk 'NF' "$TMP/e$i" | tail -3 | awk '{printf "%s%s", (NR > 1 ? " / " : ""), $0}' | s2a_clip 300)）"; rm -f "$TMP/i$i.json"; }
   printf '%s\t%s\n' "$i" "$f" >> "$TMP/idx"
 done < "$TMP/files"
 S2A_WANT_TID=$WANT_TID python3 "$P/source_pick.py" "$TMP" > "$TMP/pick" || exit 1
@@ -250,7 +251,7 @@ else
     # 系统大版本只认读得到的正值："-" / 0 会出 ios0 归档、通用闸报「iOS 0」（维护方 A3 第 4 条）
     case ${T_OS:-} in ''|0|*[!0-9]*) ;; *) [ -n "${S2A_PSO_OS:-}" ] || export S2A_PSO_OS=$T_OS;; esac
   else
-    TRP=$(tail -1 "$TMP/target.err" 2> /dev/null | cut -c1-160)
+    TRP=$(tail -1 "$TMP/target.err" 2> /dev/null | s2a_clip 160)
     t "① 目标架构：没认出目标设备，按缺省出（我方真机集合；要全机型给 S2A_PSO_ARCHS_ALL=1，要单架构给 S2A_PSO_ARCHS）${TRP:+（${TRP}）}"
   fi
 fi
@@ -280,9 +281,9 @@ else
   UNPACK=built
   t "③ 解包（本体 + 更新合并、DLC 清单）…"; [ ! -e "$X.tmp" ] || rm -rf "$X.tmp"
   sel=(); while IFS= read -r f; do sel+=("$f"); done < "$TMP/sel"
-  "$SRC_N" "$KEYS" "$X.tmp" --aoc-index --title-id="$TID" "${sel[@]}" > "$OUT/logs/unpack.log" 2>&1 || die "解包失败：$(tail -1 "$OUT/logs/unpack.log" | cut -c1-200)（$OUT/logs/unpack.log）"
+  "$SRC_N" "$KEYS" "$X.tmp" --aoc-index --title-id="$TID" "${sel[@]}" > "$OUT/logs/unpack.log" 2>&1 || die "解包失败：$(tail -1 "$OUT/logs/unpack.log" | s2a_clip 200)（$OUT/logs/unpack.log）"
   echo "$K" > "$X.tmp/.oneclick_key"; [ ! -e "$X" ] || rm -rf "$X"; mv "$X.tmp" "$X" || die "解包目录改名失败"
-  t "   $(tail -1 "$OUT/logs/unpack.log" | cut -c1-200)"
+  t "   $(tail -1 "$OUT/logs/unpack.log" | s2a_clip 200)"
 fi
 fi
 
@@ -320,16 +321,26 @@ t "④ 刷新各阶段（改写 / 系统数据 / 宽屏界面布局 / 追加内�
 rfc=0; S2A_WIDEN_PKG=$([ "$MAC" = 1 ] || [ "$TGT" = android ] && echo 0 || echo 1) bash "$P/refresh.sh" "$G" > "$OUT/logs/refresh.log" 2>&1 || rfc=$?; unbeat   # S2A_WIDEN_PKG：改写段一过就起掌机档宽屏自动出表，ipa.sh 收尾前等它
 # 直连单轨（10-30 维护者）：直连做不成 refresh.sh 报红「直连单轨停在 <哪一步>：<原因>」退 1，下面 die 照抄那行；不再退成通用包
 [ $rfc = 0 ] && export S2A_REFRESHED=$(basename "$(root_cur "$G")")   # 交给 ipa.sh：刚刷过、现行没变就不再刷（一键流程 refresh 只跑一次）
-[ $rfc = 0 ] || die "刷新停在：$(grep '【红】' "$OUT/logs/refresh.log" | grep -v '刷新停在' | tail -1 | cut -c1-300)（$OUT/logs/refresh.log）"
+# 刷新失败给玩家的原因（#3280：阶段自己没打【红】、只有 refresh.sh 收尾那句「刷新停在 X 阶段（rc=…）」，原先把这句也滤掉，玩家只看到「刷新停在：（日志路径）」）：
+#   优先最后一条不是「刷新停在」的【红】行（阶段说的真原因）；没有就取「刷新停在」那句之前最后一条非空行（阶段的末行输出，refresh.sh 失败时原样留着）
+#   接上那句；连那句都没有（刷新被杀、没收尾）取日志末行。去掉行首的【红】/🔴，按字节截 300 不截半个字
+refresh_why() { awk '
+  /^[[:space:]]*$/ { next }
+  /刷新停在/ && /【红】/ { if (stop == "") stop = $0; if (prev != "" && pstop == "") pstop = prev; next }
+  /【红】/ { red = $0 }
+  { prev = $0; last = $0 }
+  END { if (red != "") print red; else if (stop != "" && pstop != "") print pstop "；" stop; else if (stop != "") print stop; else print last }' "$1" \
+  | sed -E 's/^[[:space:]]*//; s/^(【红】|🔴)[[:space:]]*//; s/；(【红】|🔴)[[:space:]]*/；/' | s2a_clip 300; }
+[ $rfc = 0 ] || die "刷新停在：$(refresh_why "$OUT/logs/refresh.log")（$OUT/logs/refresh.log）"
 [ "$CONSUME" = 1 ] && _root_rm "$OUT/cache/direct"   # --consume：直连缓存刷新完就删；追加内容（解包那份或缓存那份）是产物根软链指向的，随输出目录收尾删
-t "   $(tail -1 "$OUT/logs/refresh.log" | cut -c1-1200)"
+t "   $(tail -1 "$OUT/logs/refresh.log" | s2a_clip 1200)"
 # 多程序合集（#1545 / #3254）：序号 1.. 各自解包、刷新（按本次目标平台改写），挂到根的 programs/<n>/；安卓由 make_pack 逐支打进包
 cur=$(root_cur "$G"); beat 多程序合集 "$OUT/logs/sub_programs.log"
 "$PY" "$P/multi_program.py" --extract "$X" --work "$OUT" --logs "$OUT/logs" --product "$cur" \
   --game "$G" --source-dir "${S2A_SUBPROGRAM_SOURCES:-$S2A_GAME_SRC}" --platform "$([ "$MAC" = 1 ] && echo macos || { [ "$TGT" = android ] && echo android; } || echo ios)" \
-  > "$OUT/logs/sub_programs.log" 2>&1 || { unbeat; die "多程序合集构建失败：$(tail -1 "$OUT/logs/sub_programs.log" | cut -c1-300)"; }
+  > "$OUT/logs/sub_programs.log" 2>&1 || { unbeat; die "多程序合集构建失败：$(tail -1 "$OUT/logs/sub_programs.log" | s2a_clip 300)"; }
 unbeat; cur=$(root_cur "$G"); export S2A_REFRESHED=$(basename "$cur")
-[ ! -s "$OUT/logs/sub_programs.log" ] || t "   $(tail -1 "$OUT/logs/sub_programs.log" | cut -c1-1200)"
+[ ! -s "$OUT/logs/sub_programs.log" ] || t "   $(tail -1 "$OUT/logs/sub_programs.log" | s2a_clip 1200)"
 if [ "$TGT" = android ]; then
   # 刷新那行「🟢 … Android 共享资源已刷新：…；🟡 <n> 项：…」带的黄项（直连库段没出等，#783 合入线 11-03 答 ③）进出包汇总：这里打一行，完成行与 result 事件也带上
   AW=$(sed -n 's/^🟢 .*Android 共享资源已刷新：[^；]*；\(🟡 .*\)$/\1/p' "$OUT/logs/refresh.log" | tail -1)
@@ -337,7 +348,7 @@ if [ "$TGT" = android ]; then
   t "④ 安卓出包（改写模块、资源包）…"   # 启动器作业按这一行进「打安卓包」段（pack/jobs/milestones.py MAC_FINAL_MARKS）
   lap 安卓出包; beat 安卓出包
   ai=(); [ "$CONSUME" = 1 ] && ai+=(--consume); [ -z "$IMGDIR" ] || ai+=(--img-dir "$IMGDIR")
-  "$PY" "$P/targets/android/package.py" --root "$(root_cur "$G")" --out "$OUT" ${ai[@]+"${ai[@]}"} > "$OUT/logs/android.log" 2>&1 || { unbeat; die "Android 出包失败（$OUT/logs/android.log）：$(tail -4 "$OUT/logs/android.log" | tr '\n' ' ' | cut -c1-600)"; }   # 末行只是「构建步骤失败，退出码 1」，真原因在它上面几行（手机正式包读不到私有目录里的这份日志）
+  "$PY" "$P/targets/android/package.py" --root "$(root_cur "$G")" --out "$OUT" ${ai[@]+"${ai[@]}"} > "$OUT/logs/android.log" 2>&1 || { unbeat; die "Android 出包失败（$OUT/logs/android.log）：$(tail -4 "$OUT/logs/android.log" | tr '\n' ' ' | s2a_clip 600)"; }   # 末行只是「构建步骤失败，退出码 1」，真原因在它上面几行（手机正式包读不到私有目录里的这份日志）
   unbeat
   delivery=$(tail -1 "$OUT/logs/android.log")
   PROG=$("$PY" -c 'import json,sys; print(json.load(sys.stdin)["program"])' <<< "$delivery") || die "Android 出包没有程序目录"
@@ -359,7 +370,7 @@ _IML_HINT=$(python3 "$P/iml_check.py" hint_device "${S2A_PSO_OS:-0}" "$(root_cur
 lap 出包
 t "④ 出包（编 App、${SIGN} 签名、资源包）…"
 [ -z "$BUNDLE" ] || export S2A_BUNDLE_ID=$BUNDLE
-beat 出包 "$OUT/logs/ipa.log"; S2A_SIGN=$SIGN S2A_DISPLAY_SUFFIX= bash "$P/ipa.sh" "$G" > "$OUT/logs/ipa.log" 2>&1 || { unbeat; die "出包失败：$(grep '【红】' "$OUT/logs/ipa.log" | tail -1 | cut -c1-200)（$OUT/logs/ipa.log）"; }; unbeat
+beat 出包 "$OUT/logs/ipa.log"; S2A_SIGN=$SIGN S2A_DISPLAY_SUFFIX= bash "$P/ipa.sh" "$G" > "$OUT/logs/ipa.log" 2>&1 || { unbeat; die "出包失败：$(grep '【红】' "$OUT/logs/ipa.log" | tail -1 | s2a_clip 200)（$OUT/logs/ipa.log）"; }; unbeat
 PK=$(root_cur "$G")/pkg; [ -f "$PK/$G.ipa" ] && [ -f "$PK/pack/manifest.json" ] || die "出包没产出 ipa / 资源包（${PK}）"
 # 启动器（pack/jobs/ipa.py）成功时写 <输出>/shell.id：命令行一键出包同样写一份，否则启动器判「这款不是本壳出的」，装机 / 推资源包报 container_stale
 [ ! -s "$(root_cur "$G")/.shell_id" ] || printf '%s' "$(cat "$(root_cur "$G")/.shell_id")" > "$OUT/shell.id"   # 小戳直接写；rc_lint 对 cp 要判返回码，这里不需要

@@ -8,6 +8,7 @@
 # 退出：0 = 相同；1 = 不同（打一行【红】，写明要按原件重解）；2 = 核不了（本机没有该款原件 / 解不出），打一行【黄】，刷新照常。
 # 结果按键缓存（S2A_SRCVER_CACHE，缺省 run/s2arm/cache/srcver/<款>-<键>）：键 = 候选原件「路径 大小 修改时间 程序号」+ nx_unpack 程序内容哈希（只取哈希列，不带工具路径）+ 现行 main 构建号，
 #   原件、工具、现行版本都没变就不再解（核不了的不缓存）
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../tools/clip.sh"   # s2a_clip：截原因串不截半个汉字（#3282）
 set -u
 G=${1:?款}; H=$(cd "$(dirname "$0")" && pwd); source "$H/roots.sh"; source "$H/srcs.sh"
 CUR=$(root_cur "$G"); [ -n "$CUR" ] && [ -f "$CUR/exefs/main" ] || { echo "【红】$G 现行产物根没有 exefs/main"; exit 1; }
@@ -35,7 +36,7 @@ if [ ! -f "$C" ]; then
   mkdir -p "$(dirname "$C")"
   if [ $r = 0 ]; then printf '0\n' > "$C.tmp.$$"
   elif grep -q '版本不符' <<< "$o"; then printf '1\n%s\n' "$(grep -m1 '版本不符' <<< "$o" | sed 's/^🔴 //')" > "$C.tmp.$$"
-  else echo "🟡 $G 原件解不出（$(tail -1 <<< "$o" | cut -c1-200)），原件版本没核"; exit 2; fi
+  else echo "🟡 $G 原件解不出（$(tail -1 <<< "$o" | s2a_clip 200)），原件版本没核"; exit 2; fi
   mv "$C.tmp.$$" "$C"
 fi
 [ "$(head -1 "$C")" = 0 ] && { echo "🟢 $G 现行程序版本与本机原件相同（main 构建号 ${MB:0:16}…）"; exit 0; }

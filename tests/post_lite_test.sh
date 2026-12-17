@@ -17,6 +17,7 @@ now() { python3 -c 'import time;print(time.time())'; }
 #   （xcrun ×2 等）在负载下跑得比先到那份剩下的 2 秒长 → 拿到空锁、不打「已有一份刷新在跑」（11-02 / 11-04 两次红）。
 #   改成：先到那份停在直连库段（11-07 前是通用着色器段），等后到那份打出「已有一份刷新在跑」再放行；60 秒等不到（锁失效）或后到那份已跑完也放行，由判据报红
 mkdir -p $T/repo/pack $T/roots/acnh@v1/ctl; cp "$H/pack/refresh.sh" "$H/pack/roots.sh" $T/repo/pack/; mkdir -p $T/repo/pack/orch && cp "$H/pack/orch/current.py" $T/repo/pack/orch/; mkdir -p $T/repo/tools; cp "$H/tools/toolchain.sh" "$H/tools/toolchain.env" "$H/tools/cores.sh" "$H/tools/progress.sh" "$H/tools/plock.sh" "$H/tools/flock_hold.py" $T/repo/tools/; export S2A_DISK_FREE_G=999; touch $T/roots/acnh@v1/ctl/control.nacp; printf '%s\n' acnh@v1 > $T/roots/acnh@现行
+cp "$H/tools/clip.sh" $T/repo/tools/   # refresh.sh 开头 source 它（s2a_clip）
 printf '#!/bin/bash\necho "原件核对桩 rc=${FAKE_SRCVER_RC:-0}"; exit ${FAKE_SRCVER_RC:-0}\n' > $T/repo/pack/srcver.sh   # 原件版本核对桩（pack/srcver.sh 自己的单测见 tests/srcver_test.sh）
 cp "$H/pack/decoder_need.sh" $T/repo/pack/; mkdir -p $T/repo/translator $T/repo/graphics/nvn/tools; printf 'print("no")\n' > $T/repo/translator/glslc_offline.py; cp "$H/graphics/nvn/tools/romfs_list.py" $T/repo/graphics/nvn/tools/   # 直连链要的判据（同 tests/refresh_test.sh）
 # 直连库桩出 shaders/direct/keys.tsv（refresh.sh 核「直连库阶段退 0 但产物根里没有 keys.tsv」）

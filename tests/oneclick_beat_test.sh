@@ -7,6 +7,7 @@
 #       ⑤ 同一文件、进程号已不在（被杀留下的）→ 不带「在等」
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; bad=0
 ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
+source "$H/tools/clip.sh"   # beat 里截原因串用 s2a_clip（oneclick.sh 开头 source 的，单抽函数时要自己带上）
 eval "$(sed -n '/^beat() {/,/BEAT=\$!; }$/p' "$H/pack/oneclick/oneclick.sh")"
 declare -f beat > /dev/null || { echo "不通 从 oneclick.sh 取不出 beat 函数"; exit 1; }
 t() { echo "$*"; }; prog_show() { :; }; prog_dur() { echo "${1} 秒"; }; EVF=; export S2A_BEAT_S=0.2

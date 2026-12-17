@@ -21,6 +21,7 @@
 #   键里用字节数 + mtime（沿用 pack/srcs.sh 的口径）：原始包只读、不会被原地改；工具换了由工具哈希兜住。
 # 为什么不复用 oneclick 的 .oneclick_key：那是另一套键（含 --aoc-index / --title-id 与 macOS stat 输出），
 #   两套键互相独立；oneclick 尚未改调本阶段（本片只新建共享阶段，不动 oneclick / make_pack.py）。
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../tools/clip.sh"   # s2a_clip：截原因串不截半个汉字（#3282）
 set -u
 H=$(cd "$(dirname "$0")/.." && pwd)   # pack/
 R=$(cd "$H/.." && pwd)
@@ -127,7 +128,7 @@ else
   if [ -n "$NUPF" ]; then S2A_NX_UNPACK=$SRC_N ${S2A_HDD_READ:-} python3 "$R/pack/ns2_nup.py" --to-extract "$NUPF" "$TMP" > "$LOG" 2>&1; rc=$?   # ZBIC 压缩的 NSO 由 ns2_dump 交 nx_unpack 解
   else ${S2A_HDD_READ:-} "$SRC_N" "$SRC_K" "$TMP" --aoc-index --title-id="$TID" "${sel[@]}" > "$LOG" 2>&1; rc=$?; fi
   if [ $rc != 0 ]; then
-    echo "【红】解包失败（rc=${rc}）：$(tail -1 "$LOG" | cut -c1-200)（日志 ${LOG}）" >&2
+    echo "【红】解包失败（rc=${rc}）：$(tail -1 "$LOG" | s2a_clip 200)（日志 ${LOG}）" >&2
     exit 1
   fi
 fi
@@ -137,7 +138,7 @@ fi
 #   算法只一份（pack/direct_profile_input.py）：content_version = 最新更新的 CNMT 版本，没有更新取本体 CNMT 版本；
 #   目录里已有旁注（旧解包目录 / 调用方给的）就保留，不覆盖。写不出（unpack.tsv 没有本体版本 = 工具太旧）报红：
 #   直连是缺省，缺这份元数据刷新会停在「missing content version」，早报比晚报清楚。
-python3 "$R/pack/direct_profile_input.py" "$TMP" || { echo "【红】直连配置版本旁注没写成（解包 ${TMP}）：$(tail -1 "$LOG" 2> /dev/null | cut -c1-160)" >&2; exit 1; }
+python3 "$R/pack/direct_profile_input.py" "$TMP" || { echo "【红】直连配置版本旁注没写成（解包 ${TMP}）：$(tail -1 "$LOG" 2> /dev/null | s2a_clip 160)" >&2; exit 1; }
 echo "$K" > "$TMP/.stage_unpack"
 OLD=
 if [ -e "$OUT" ]; then OLD=$OUT.old.$$; mv "$OUT" "$OLD" || { echo "【红】挪开旧解包目录失败：${OUT}" >&2; exit 1; }; fi

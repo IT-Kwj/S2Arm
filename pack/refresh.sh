@@ -5,6 +5,7 @@
 # 出包（pack/ipa.sh）与 Mac 局（tools/mac_health.sh）起跑前都先调它：产物根落后于代码树时不许出包、不许起局
 # （10-20：26ab181 改了着色器翻译器版本，现行产物根里的旧 Ryujinx 磁盘缓存整批作废、开局同步重编 9125 个，游戏 200 秒一帧不出）。
 # 元数据 ctl/control.nacp 要游戏原始包才能抽（pack/stage_nacp.sh <款> <xci / nsp>），这里只核在不在。
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../tools/clip.sh"   # s2a_clip：截原因串不截半个汉字（#3282）
 set -u
 G=${1:?款}; H=$(cd "$(dirname "$0")" && pwd); source "$H/roots.sh"
 # 统一工具链（tools/toolchain.env）：各阶段的键含编译器版本（直连库含 iOS Metal 版本），入口不切就按 xcode-select 缺省那套算键、编库——
@@ -76,7 +77,7 @@ if [ "${S2A_PACK_PLAT:-ios}" = android ]; then
   export S2A_RESOURCE_KEY_ONCE_FILE="$L/resource-input.key"   # 同苹果路线：抽取与直连库共用这一轮算好的资源输入键
   CT=${J:-${S2A_DIRECT_J:-$S2A_CPU_BAKE}}; DY=; DN=0; KF=$(dirname "$(dirname "$L")")/.failed; COFF=
   ayel() {   # ayel <段> <rc>：记黄项（原因取该段输出末行）、输出副本进 .failed/<款>_android_<段>.out
-    DN=$((DN + 1)); DY="${DY:+${DY}；}安卓直连库没出（$1 rc=$2：$(tail -1 "$L/$1.out" | sed -E 's/^【(红|黄)】//' | cut -c1-200)；运行时现编）"
+    DN=$((DN + 1)); DY="${DY:+${DY}；}安卓直连库没出（$1 rc=$2：$(tail -1 "$L/$1.out" | sed -E 's/^【(红|黄)】//' | s2a_clip 200)；运行时现编）"
     if mkdir -p "$KF" && cp "$L/$1.out" "$KF/${G}_android_$1.out"; then echo "🟡 $G ${DY}，接着出包（输出副本 $KF/${G}_android_$1.out）"
     else echo "🟡 $G ${DY}，接着出包（输出副本没留下：写不进 ${KF}）"; fi
   }
@@ -96,7 +97,7 @@ if [ "${S2A_PACK_PLAT:-ios}" = android ]; then
         [ "$f" = red ] && { sed '$d' "$L/$s.out"; echo "【红】$G 刷新停在 $s 阶段（rc=${rc}），现行 = $(basename "$(root_cur "$G")")"; exit 1; }
         ayel "$s" "$rc"; COFF=1
       elif [ -n "$ch" ] && tail -1 "$L/$s.out" | grep -q '^🟡\|^【黄】'; then   # 链上各段的黄项都进末行（直连缺口、种子来源 0 份…），不互相顶掉
-        DN=$((DN + 1)); DY="${DY:+${DY}；}$(tail -1 "$L/$s.out" | sed -E 's/^(🟡|【黄】) *//' | cut -c1-200)"; fi
+        DN=$((DN + 1)); DY="${DY:+${DY}；}$(tail -1 "$L/$s.out" | sed -E 's/^(🟡|【黄】) *//' | s2a_clip 200)"; fi
     done < <(awk -F'\t' -v g="$g" '$1 == g' <<< "$AP")
     GI=$((GI + 1)); prog_tick 刷新各阶段 "$GI" "$NG"
   done
@@ -131,7 +132,7 @@ run_profile() {   # 直连配置推导（零配置，#220）：退 3 = 本款不
 run_extract() {   # 抽着色器（只做一次：直连库要的两份抽取出一次进产物根 extract/，pack/stage_extract.sh，键不变就跳过；退 3 = 只给直连用的两份抽不出 → 报红）
   local out rc t
   t=$SECONDS; out=$(bash "$H/stage_extract.sh" "$G" 2>&1); rc=$?; tm extract $((SECONDS - t)); echo "$out" | tail -1
-  [ $rc = 3 ] && { echo "$out" | sed '$d' | tail -3; dred "抽取阶段" "$(echo "$out" | grep -a '直连库失败：' | tail -1 | sed 's/^.*\(直连库失败：\)/\1/' | cut -c1-260)"; }
+  [ $rc = 3 ] && { echo "$out" | sed '$d' | tail -3; dred "抽取阶段" "$(echo "$out" | grep -a '直连库失败：' | tail -1 | sed 's/^.*\(直连库失败：\)/\1/' | s2a_clip 260)"; }
   [ $rc = 0 ] || { echo "$out" | sed '$d' | tail -3; echo "【红】$G 刷新停在抽取阶段（rc=${rc}）：抽取是出包内部出错，现行 = $(basename "$(root_cur "$G")")"; exit 1; }
 }
 direct_tail() {   # 直连库 → 管线种子表 → 计算管线归档
@@ -140,7 +141,7 @@ direct_tail() {   # 直连库 → 管线种子表 → 计算管线归档
   # 只把编译路数给 J；S2A_CPU_BAKE 留 tools/cores.sh 按内存算的值，直连阶段里的抽取按它封顶（#711：原先两个都设成直连库路数，抽取跟着开到 J 路）
   t=$SECONDS; J=$CT S2A_MEM_KEY=$G bash "$H/stage_direct.sh" "$G" > "$L/direct.out" 2>&1; rc=$?; tm direct $((SECONDS - t)); tail -1 "$L/direct.out"
   if [ "$rc" != 0 ]; then sed '$d' "$L/direct.out" | tail -5
-    [ "$rc" = 3 ] && dred "直连库" "直连缺口：$(sed -n 's/.*直连缺口：//p' "$L/direct.out" | tail -1 | cut -c1-260)"
+    [ "$rc" = 3 ] && dred "直连库" "直连缺口：$(sed -n 's/.*直连缺口：//p' "$L/direct.out" | tail -1 | s2a_clip 260)"
     echo "【红】$G 刷新停在 direct 阶段（rc=${rc}），现行 = $(basename "$(root_cur "$G")")"; exit 1; fi
   root_has_direct "$(root_cur "$G")" || dred "直连库" "直连库阶段退 0 但产物根里没有 shaders/direct/keys.tsv"
   rt

@@ -2,6 +2,7 @@
 # 开发描述文件自动申请：pack/ensure_profile.sh <包名> <团队号> <基础权限> [设备 UDID]
 # 用一个最小 SwiftUI 工程（同包名、同权限、自动签名；模板在 pack/prov/）跑一次 xcodebuild -allowProvisioningUpdates，让 Xcode 在账号上注册包名并下发开发描述文件
 # （10-20 新款出包签名「没有 <团队>.<包名> 的开发描述文件」：巫师3 / 八方2 / 怪猎 / 丝之歌各手工申请过一次）。只在签名报退出码 3 时由 pack/ipa.sh 调用。
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../tools/clip.sh"   # s2a_clip：截原因串不截半个汉字（#3282）
 set -u; BID=${1:?包名}; TEAM=${2:?团队号}; ENT=${3:?基础权限}; UDID=${4:-}
 # 第 4 个参数给设备硬件 UDID（启动器「装到 iPhone」：pack/jobs/install.py）：目标指这台真机并允许登记设备，描述文件才含它（免费个人团队必须这样，10-26 测试设备2 实测）
 DEST='generic/platform=iOS'; REG=(); [ -n "$UDID" ] && { DEST="${S2A_PROFILE_DEST:-platform=iOS,id=$UDID}"; REG=(-allowProvisioningDeviceRegistration -destination-timeout 120); }   # S2A_PROFILE_DEST：Apple Vision Pro 写 id=<UDID>（install.py，按 iPad 兼容装、理论支持未真机验证）   # 等目的设备 2 分钟（缺省 30 秒）：锁屏的手机有时间解锁
@@ -36,12 +37,12 @@ xb || { [ -n "$UDID" ] && grep -a -q -E 'Unable to find a (destination|device) m
        # 11-08：第一次签名弹钥匙串授权框没人点，xcodebuild 等到 timeout 打 BUILD INTERRUPTED，末尾的 error 行是无关的 DVTDevice 杂音
        grep -aq 'BUILD INTERRUPTED' "$D/build.log" && { echo "【红】等钥匙串授权超时：在这台 Mac 屏幕上的钥匙串弹窗里点「始终允许」（需要的话输入 Mac 登录密码），再点一次「装到 iPhone」"; exit 1; }
        # #897：Xcode 先打真正的原因（第一条 error:，如「Personal development teams … do not support the … capability」），后面跟泛泛的「No profiles … were found」；原先取最后一条，原因丢了
-       echo "【红】申请 ${BID} 的开发描述文件失败（$(grep -a 'error:' "$D/build.log" | head -1 | cut -c1-240 | grep . || grep -a -i 'error' "$D/build.log" | grep -v '^ *$' | tail -1 | cut -c1-200 | grep . || echo "xcodebuild 没打错误行，末行：$(tail -1 "$D/build.log" | cut -c1-160)")；全文 ${KL}）"
-       grep -a -o 'error:The device needs to be unlocked[^}]*\|error:[^}]*locked[^}]*' "$D/build.log" | head -1 | cut -c1-200
+       echo "【红】申请 ${BID} 的开发描述文件失败（$(grep -a 'error:' "$D/build.log" | head -1 | s2a_clip 240 | grep . || grep -a -i 'error' "$D/build.log" | grep -v '^ *$' | tail -1 | s2a_clip 200 | grep . || echo "xcodebuild 没打错误行，末行：$(tail -1 "$D/build.log" | s2a_clip 160)")；全文 ${KL}）"
+       grep -a -o 'error:The device needs to be unlocked[^}]*\|error:[^}]*locked[^}]*' "$D/build.log" | head -1 | s2a_clip 200
        # 诊断#a32ff2（11-14 两台 Mac）：「Unable to find a destination matching the provided destination specifier」后面 xcodebuild 逐台列
        #   「{ platform:iOS, id:…, error:<为什么用不了> }」，原先只留第一行、原因丢了；这里把第一条带 error 的目的设备原因单列一行
        R=; grep -a -q 'Unable to find a destination matching' "$D/build.log" \
-         && R=$(grep -a -o '{ *platform:iOS[^}]*error:[^}]*}' "$D/build.log" | head -1 | sed 's/.*error://; s/ *}$//' | cut -c1-200)
+         && R=$(grep -a -o '{ *platform:iOS[^}]*error:[^}]*}' "$D/build.log" | head -1 | sed 's/.*error://; s/ *}$//' | s2a_clip 200)
        [ -n "$R" ] && echo "【红】这台 iPhone 现在用不了（Xcode 原话：${R}）"
        # 11-05：Xcode 升级后 iOS 平台组件不跟着装，xcodebuild 报「iOS 26.5 is not installed. Please download and install the platform」——
        #   新包名一律申请不到描述文件（老包名有现成的不受影响），原文埋在长行里看不出修法，这里直说
@@ -58,4 +59,4 @@ if [ -n "$FB" ]; then
   done; done
   [ -n "$HIT" ] || { echo "$NV"; exit 1; }
 fi
-echo "已申请 ${BID} 的开发描述文件（$(grep -a 'Provisioning Profile:' "$D/build.log" | head -1 | sed 's/^ *//' | cut -c1-100)）"
+echo "已申请 ${BID} 的开发描述文件（$(grep -a 'Provisioning Profile:' "$D/build.log" | head -1 | sed 's/^ *//' | s2a_clip 100)）"
