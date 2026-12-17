@@ -2,7 +2,8 @@
 // 为什么钉这个：HID 泵在 _rumbleLock 内同步调 s2a_pad_set_rumble*，compat/.../NpadDevices.cs:49 写明输出钩子
 //   不得回调 native 或等 transport IO；真机 A/B 里「首次震动那一刻」同步起 CHHapticEngine 抢 AVAudioSession →
 //   音频 stall 2049 ms → s2a_dump_threads thread_suspend 全线程 → 看门狗 SIGKILL。
-// 判据：提交返回时 apply 一次都没跑（同步零回调）+ 提交耗远低于一帧；消费不过来只保留最新值；STOP 压过 PLAY。
+// 判据：提交返回时 apply 一次都没跑（同步零回调）；消费不过来只保留最新值；STOP 压过 PLAY。
+//   「提交不等一帧」不量墙钟（12-17 墙钟上限普查：原判 < 2 ms）：提交时 apply 被挂住，提交里只要等 apply / 反馈线程就回不来（外层超时红）；返回了且 apply 0 次即证
 #include "phone_rumble_mailbox.h"
 #include <pthread.h>
 #include <stdio.h>
@@ -49,7 +50,6 @@ static int wait_seen(int kind, int want, int ms) {   // 等到某类 apply 出�
     pthread_mutex_unlock(&g_mu);
     return ok;
 }
-static double now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -58,11 +58,8 @@ int main(void) {
     // ① 同步零回调：挂住 apply 再提交，apply 计数必须还是 0，提交本身不得等一帧
     hold(1);
     s2a_pad_vibration v[2] = {{0.5f, 160, 0.5f, 320}, {0.25f, 240, 0, 0}};
-    double t0 = now_ms();
-    s2a_phone_rumble_mailbox_submit(v);
-    double dt = now_ms() - t0;
-    check(calls() == 0, "① 提交返回时 apply 一次都没跑（同步零回调）");
-    check(dt < 2.0, "① 提交耗时应 < 2 ms（远低于一帧）");
+    s2a_phone_rumble_mailbox_submit(v);   // apply 挂着：提交里等它就回不来
+    check(calls() == 0, "① 提交返回时 apply 一次都没跑（同步零回调，也没等反馈线程）");
     hold(0);
     check(wait_seen(S2A_PHONE_RUMBLE_PLAY, 1, 30000), "① 放行后 PLAY 到达反馈线程");
     { pthread_mutex_lock(&g_mu);

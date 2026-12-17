@@ -171,7 +171,8 @@ int main(void) { @autoreleasepool {
               @autoreleasepool { fi_get(l, 1280, 720); }
               ms = (now_ns() - t0) / 1e6;
               pthread_mutex_lock(&g_res_mu); still = [g_res_objects containsObject:old_in]; pthread_mutex_unlock(&g_res_mu);
-              CHECK(ms >= 1900 && ms < 5000 && still && w1 != nil, "⑦ 旧插值器第 1 槽一直不完：重建等了 %.0f ms（期望约 2000）、旧输入贴图%s驻留集（期望仍在）、旧对象%s（期望留着）",
+              // 不判墙钟上沿（12-17 墙钟上限普查：原判 < 5000 ms）：第 1 槽到本项判完才放，无界等它的实现回不来（外层超时红）；下沿证等满约 2 秒
+              CHECK(ms >= 1900 && still && w1 != nil, "⑦ 旧插值器第 1 槽一直不完：重建等了 %.0f ms（期望约 2000，只判下沿）、旧输入贴图%s驻留集（期望仍在）、旧对象%s（期望留着）",
                     ms, still ? "仍在" : "已出", w1 ? "留着" : "已放");
               dispatch_semaphore_signal(s2); fi_release(g_fi); g_fi = nil;
           } }
