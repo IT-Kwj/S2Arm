@@ -884,8 +884,8 @@ def pkz_oodle(data, size):
     return _OODLE(data, size)
 
 def _vendor(data):   # 厂商自家归档（11-02 着色器容器族 A 组）：各模块 recognize 认头、members 交出成员（加密 / 不支持返回 None）；big_split 也按它不分段
-    import telltale, volition_vpp, idtech_idcl
-    for m in (telltale, volition_vpp, idtech_idcl):
+    import telltale, volition_vpp, idtech_idcl, ue3pkg   # ue3pkg：UE3 式包按块 Oodle 压缩（12-17 #3288，0100F2200C984000 原先 0 支）
+    for m in (telltale, volition_vpp, idtech_idcl, ue3pkg):
         if m.recognize(data): return m
 def vendor_arc(path, data, rows, blobs, stat, depth, in_pkz):
     """认出厂商归档 → 逐成员再走 visit，返回 True（不再盲扫）；不认识返回 False。目录 / 解压不自洽计红行到标准错误、不退回盲扫（盲扫本来就配不出）"""

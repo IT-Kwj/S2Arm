@@ -186,7 +186,7 @@ static class Pkz
     }
 }
 
-// ---------------- 厂商归档（telltale / volition_vpp / idtech_idcl / kitpak / hgpak） ----------------
+// ---------------- 厂商归档（telltale / volition_vpp / idtech_idcl / ue3pkg / kitpak / hgpak） ----------------
 static class Vendor
 {
     static readonly byte[][] TT = { "NCTT"u8.ToArray(), "ZCTT"u8.ToArray(), "ECTT"u8.ToArray(), "4ATT"u8.ToArray() };
@@ -196,6 +196,7 @@ static class Vendor
         foreach (var m in TT) if (d.Eq(0, m)) return "telltale";
         if (d.N >= 0x28 && d.U32(0) == VPP_MAGIC && d.U32(4) == 10) return "volition_vpp";
         if (d.N >= 8 && d.Eq(0, "IDCL"u8) && d.U32(4) == 12) return "idtech_idcl";
+        if (d.N >= 4 && d.Eq(0, UE3_TAG) && (d.N <= 0x80 || Ue3Chain(d) != null)) return "ue3pkg";   // 0x80 字节探头（big_split）只看标签
         return null;
     }
     /// 认出的归档 → 成员（目录先整个核完、越界就抛；内容逐个解）；加密 / 不支持返回 null
@@ -203,6 +204,7 @@ static class Vendor
     {
         "telltale" => TelltaleMembers(d),
         "volition_vpp" => VppMembers(d),
+        "ue3pkg" => Ue3Members(d, oodle),
         _ => IdclMembers(d, oodle),
     };
 
@@ -296,6 +298,63 @@ static class Vendor
                 else yield return (e.nm, d.Bytes(data + e.so, data + e.so + e.ul));
             }
         }
+    }
+
+    // UE3 式包（graphics/tools/shbake/ue3pkg.py 同一套规则，12-17 #3288）：不压缩的包头 + 首尾相接到文件尾的压缩段，
+    //   段头 {标签, 块长, 压缩总长, 原文总长} + 每块 {压缩长, 原长} + 各块字节，字段宽 u32 / u64；块用游戏自带 Oodle 解（手机上没有 → 读不了、具名报）
+    static readonly byte[] UE3_TAG = { 0xc1, 0x83, 0x2a, 0x9e };
+    static (List<(long, long)> bl, long q, long e)? Ue3Seg(Mem d, long p, int w)
+    {
+        long n = d.N;
+        if (p + 4 * w > n) return null;
+        ulong R(long o) => w == 8 ? d.U64(o) : d.U32(o);
+        ulong tag = R(p), bs = R(p + w), cs = R(p + 2 * w), us = R(p + 3 * w);
+        if (tag != 0x9E2A83C1 || bs < 0x1000 || bs > 1 << 24 || cs == 0 || cs > (ulong)n || us == 0 || us > 1UL << 31) return null;
+        long nb = (long)((us + bs - 1) / bs), q = p + 4 * w;
+        if (q + 2L * w * nb > n) return null;
+        var bl = new List<(long, long)>(); ulong sc = 0, su = 0;
+        for (long i = 0; i < nb; i++)
+        {
+            ulong c = R(q + 2 * w * i), u = R(q + 2 * w * i + w);
+            if (u == 0 || u > bs || c == 0) return null;
+            sc += c; su += u; bl.Add(((long)c, (long)u));
+        }
+        if (sc != cs || su != us) return null;
+        long e = q + 2L * w * nb + (long)cs;
+        return e <= n ? (bl, q + 2L * w * nb, e) : null;
+    }
+    static (long hl, List<(long q, List<(long, long)> bl)> segs)? Ue3Chain(Mem d)
+    {
+        if (!d.Eq(0, UE3_TAG)) return null;
+        for (long s = d.Find(UE3_TAG, 4); s >= 0; s = d.Find(UE3_TAG, s + 1))
+            foreach (int w in new[] { 4, 8 })
+            {
+                long p = s; var segs = new List<(long, List<(long, long)>)>();
+                while (p < d.N)
+                {
+                    var r = Ue3Seg(d, p, w);
+                    if (r is null) break;
+                    segs.Add((r.Value.q, r.Value.bl)); p = r.Value.e;
+                }
+                if (segs.Count > 0 && p == d.N) return (s, segs);
+            }
+        return null;
+    }
+    static IEnumerable<(string, byte[])> Ue3Members(Mem d, Func<byte[], long, byte[]> oodle)
+    {
+        var c = Ue3Chain(d) ?? throw new PyValueError("UE3 式包：压缩段链走不到文件尾");
+        var outl = new List<byte[]> { d.Bytes(0, c.hl) };
+        foreach (var (q0, bl) in c.segs)
+        {
+            long q = q0;
+            foreach (var (cl, ul) in bl)
+            {
+                var b = oodle(d.Bytes(q, q + cl), ul);
+                if (b == null || b.Length != ul) throw new PyValueError($"UE3 式包：0x{q:x} 处的块解出 {(b?.Length ?? 0)} 字节，要 {ul}");
+                outl.Add(b); q += cl;
+            }
+        }
+        return new List<(string, byte[])> { ("ue3pkg", Py.Cat(outl)) };   // 同 Python 版先整个解完再交出（解不开不计「ue3pkg」）
     }
 
     // id Tech
