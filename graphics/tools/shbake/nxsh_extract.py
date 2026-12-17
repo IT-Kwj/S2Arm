@@ -884,8 +884,8 @@ def pkz_oodle(data, size):
     return _OODLE(data, size)
 
 def _vendor(data):   # 厂商自家归档（11-02 着色器容器族 A 组）：各模块 recognize 认头、members 交出成员（加密 / 不支持返回 None）；big_split 也按它不分段
-    import telltale, volition_vpp, idtech_idcl
-    for m in (telltale, volition_vpp, idtech_idcl):
+    import telltale, volition_vpp, idtech_idcl, ue3pkg   # ue3pkg：UE3 式包按块 Oodle 压缩（12-17 #3288，0100F2200C984000 原先 0 支）
+    for m in (telltale, volition_vpp, idtech_idcl, ue3pkg):
         if m.recognize(data): return m
 def vendor_arc(path, data, rows, blobs, stat, depth, in_pkz):
     """认出厂商归档 → 逐成员再走 visit，返回 True（不再盲扫）；不认识返回 False。目录 / 解压不自洽计红行到标准错误、不退回盲扫（盲扫本来就配不出）"""
@@ -986,9 +986,13 @@ def skip_wwise(root, p, stat):   # 跳过的每个文件记进日志（款由调
     return True
 BIG = 128 << 20   # 超过这么大的顶层文件：zlib 流扫描按 BIG 字节一段分给各进程（暗黑三 Common.cpk 2.5 GB 单进程扫 117 秒，整步被最大的文件卡住）
 def big_split(p):   # 要分段扫 zlib 的大文件：顶层不是 zstd / Yaz0 / SARC（那些照常整读解开）
+    import ue3pkg
     try:
-        if romfs_list.file_size(p) <= BIG: return False
-        with romfs_list.open_file(p) as f: m = f.read(0x80)
+        n = romfs_list.file_size(p)
+        if n <= BIG: return False
+        with romfs_list.open_file(p) as f:
+            m = f.read(0x80)
+            if m[:4] == ue3pkg.TAG: return ue3pkg.chain_file(f, n) is None   # UE3 式包：按块 Oodle 压缩的整读后解块（只读段头判）；同标签的不压缩包、别的压缩的纹理缓存照旧分段扫
     except OSError: return False
     return m[:4] not in (b'\x28\xb5\x2f\xfd', b'Yaz0', b'SARC', b'pkzl') and not _vendor(m)   # 厂商归档（Telltale 465 MB 的 ttarch2）整读后按成员 visit
 READ_RED, READ_RED_SHOW = '【红】文件读不了', 3   # 每个工作分片逐条打前 3 个（带路径与原因），总数在收尾的红行与降级表

@@ -3,13 +3,14 @@
 #   冷 = 合入后要整批重出的改动，三类任一即算：
 #   ① 翻译指纹：取 main 与「main 合进分支」两版树，各跑一次 dmsh_chain.xlate_fp()（生产翻译缓存键里的 C# Xfp，S2A.Dsh.csproj DshXfpInput 单一来源），值变了才算
 #      （只看文件名会误判，如 DshVk.cs 早已剔出指纹）；树里没有 dmsh_chain.py / 着色器翻译器目录时两边都记「无」，不算变
-#   ② 直连 / 抽取阶段键：pack/stage_inputs/{direct,extract}.tsv「入」列的文件在合并前后有改动
+#   ② 直连 / 抽取阶段键：pack/stage_inputs/{direct,extract}.tsv「入」列的文件在合并前后有改动（合并后内容在 pack/stage_inputs/equiv.tsv 登记了产物等价的不算：
+#      阶段键 pack/stage_keyfiles.sh 与实际读入清单 tools/stage_deps.py 都按登记的旧版本算，老游戏不重跑；12-17 #3288 原先照算冷）
 #   ③ libnxgal / spirv-cross 源码（graphics/metal/、graphics/third_party/spirv_cross/）：库内容（ToolLib.Fp）进翻译缓存键
 #   shell.tsv 只决定重出壳，不算冷。
 #   ④ 宿主 ↔ 库接口号：translator/dmsh_chain.py 的 `ABI = N` 合并前后不同（按该文件头的约定，宿主读库方式一变就只升它）→ 冷且 ABI，
 #      列车强制归三级（ABI）、只在手动 cold-open 时合（11-06 维护者 批：冷窗口分级）
 # 输出一行：「🧊 冷改动：…」或「不冷（…）」；退出码 10 = 冷、11 = 冷且宿主 ↔ 库接口号（ABI）变、0 = 不冷、2 = 核不了（合并冲突等，列车照热处理并在说明里写原因）
-import os, re, sys, subprocess, tempfile, fnmatch, tarfile, io
+import os, re, sys, subprocess, tempfile, fnmatch, tarfile, io, hashlib
 
 def main(git, base, br):
     run = lambda *a: subprocess.run(['git', '-C', git] + list(a), capture_output=True, check=True).stdout
@@ -45,6 +46,14 @@ def main(git, base, br):
             c = line.split('\t')
             if len(c) >= 2 and c[0] == '入':
                 stage += [f'{t}阶段键 {f}' for f in files if f == c[1] or fnmatch.fnmatch(f, c[1]) or (c[1].endswith('/') and f.startswith(c[1]))]
+    try: eq = run('show', f'{merged}:pack/stage_inputs/equiv.tsv').decode('utf-8')
+    except subprocess.CalledProcessError: eq = ''
+    eq = {tuple(c[:2]) for c in (ln.split('\t') for ln in eq.splitlines() if ln and not ln.startswith('#')) if len(c) >= 4}   # (路径, 新内容 sha256 前 16 位)，同 tools/stage_deps.py equiv_load
+    def same(h):   # 「<阶段>阶段键 <路径>」：合并后内容登记过产物等价 → 键按旧版本算，不冷
+        f = h.split(' ', 1)[1]
+        try: return (f, hashlib.sha256(run('show', f'{merged}:{f}')).hexdigest()[:16]) in eq
+        except subprocess.CalledProcessError: return False
+    eqd = sorted({h.split(' ', 1)[1] for h in stage if same(h)}); stage = [h for h in stage if not same(h)]
     libs = [f for f in files if f.startswith(('graphics/metal/', 'graphics/third_party/spirv_cross/'))]
     hits = ([f'翻译指纹 {a} → {b}'] if a != b else []) + stage + ([f'库源码（libnxgal / spirv-cross，内容变则翻译缓存键变）{len(libs)} 个：{" ".join(libs[:4])}'] if libs else [])
     def abi(tree):
@@ -53,7 +62,8 @@ def main(git, base, br):
         m = re.search(r'^ABI\s*=\s*(\d+)', src, re.M); return m.group(1) if m else None
     ab, am = abi(base), abi(merged)
     if ab != am: hits = [f'宿主 ↔ 库接口号 ABI {ab or "无"} → {am or "无"}'] + hits
-    print(('🧊 冷改动：' + '；'.join(hits)) if hits else f'不冷（翻译指纹 {a} 不变；{len(files)} 个文件，未碰阶段键）')
+    tail = f'；登记产物等价、不算冷 {len(eqd)} 个：{" ".join(eqd[:6])}' if eqd else ''
+    print(('🧊 冷改动：' + '；'.join(hits) + tail) if hits else f'不冷（翻译指纹 {a} 不变；{len(files)} 个文件，未碰阶段键{tail}）')
     return (11 if ab != am else 10) if hits else 0
 
 if __name__ == '__main__':

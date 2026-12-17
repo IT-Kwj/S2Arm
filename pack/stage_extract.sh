@@ -8,6 +8,8 @@
 # 并行：J = 调用方给的 J / S2A_CPU_BAKE（tools/cores.sh）/ 本机核数，两个抽取器都按 J 开进程池。
 set -u
 G=${1:?款}; H=$(cd "$(dirname "$0")" && pwd); R=$(cd "$H/.." && pwd); source "$H/roots.sh"
+# ue3pkg.py（UE3 式包，12-17 #3288）只按本款判出的结果进键（stage_extract.sh），实际读入清单不整份记它：否则人人都导入它，改它会让所有款重跑
+export S2A_DEPS_KEYED=graphics/tools/shbake/ue3pkg.py${S2A_DEPS_KEYED:+:$S2A_DEPS_KEYED}
 source "$H/stage_keyfiles.sh"; stage_deps_on || exit 1; SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")   # 实际读入进键（声明表管调用到的代码，实际读入管真读了哪些文件和表）
 # 安卓 guest 的 /dev/shm 是 root:root 0000（glibc POSIX 具名信号量 + Python multiprocessing 共享内存堆）：
 # 只在本阶段进程树里经 libshmredirect.so（LD_PRELOAD）把 /dev/shm 改写到可写目录。抽取链全是
@@ -50,7 +52,15 @@ KV=$("$VPY" -c 'import sys, lz4, numpy; print(sys.version.split()[0], lz4.__vers
 # 试跑开关 S2A_DIRECT_RUNTIME_ONLY=1（普查第②层：不抽不预编，全部着色器运行时首遇现编，9.9 万支的款几分钟起局）：开了才进键，不开时键与原先逐字节相同
 RTO=; [ "${S2A_DIRECT_RUNTIME_ONLY:-0}" = 1 ] && RTO='
 runtime-only'
-K=$(printf '%s\n%s\n%s\n%s\n%s%s\n' "$KR" "$KT" "$KV" "$PK" "${API%%	*}" "$RTO" | shasum -a 256 | cut -c1-16)
+# 按块 Oodle 压缩的 UE3 式包（12-17 #3288）：graphics/tools/shbake/ue3pkg.py 在 extract.tsv 归「外」，只在本款 RomFS 真有这种包时把它的内容哈希并进键——
+#   别的游戏键与原先逐字节相同（它对认不出这种包的游戏不改产物；nxsh_extract.py / decoder_need.sh / 本脚本为接它改的那几行登记在 equiv.tsv）
+U3=; "$VPY" "$R/graphics/tools/shbake/ue3pkg.py" need "$CUR/romfs" > /dev/null; case $? in
+  0) U3="
+ue3pkg-$(shasum -a 256 < "$R/graphics/tools/shbake/ue3pkg.py" | cut -c1-16)";;
+  1) ;;
+  *) echo "【红】$G 判 UE3 式包失败（graphics/tools/shbake/ue3pkg.py need）"; exit 1;;
+esac
+K=$(printf '%s\n%s\n%s\n%s\n%s%s%s\n' "$KR" "$KT" "$KV" "$PK" "${API%%	*}" "$RTO" "$U3" | shasum -a 256 | cut -c1-16)
 KB=$K; K=$(stage_deps_key "$CUR" extract "$KB" "$SELF") || exit 1
 root_stage_done "$CUR" extract "$K" && { echo "🟢 $G 现行已是抽取 ${K}，跳过"; exit 0; }
 TAG=$(root_tag "$G" "ex-${K:0:8}"); W=$(root_begin "$G" "$TAG") || { root_abort "$G" "$TAG"; exit 1; }

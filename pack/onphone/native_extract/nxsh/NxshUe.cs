@@ -350,7 +350,7 @@ static class UePak
         }
     }
 
-    static readonly byte[][] OODLE_HEADS = { new byte[] { 0x8c, 0x0a }, new byte[] { 0x8c, 0x06 }, new byte[] { 0x8c, 0x0c }, new byte[] { 0x8c, 0x05 } };
+    internal static readonly byte[][] OODLE_HEADS = { new byte[] { 0x8c, 0x0a }, new byte[] { 0x8c, 0x06 }, new byte[] { 0x8c, 0x0c }, new byte[] { 0x8c, 0x05 } };
     public static byte[] UnpackShader(byte[] b, long raw, Func<byte[], long, byte[]> oodle)
     {
         if (OODLE_HEADS.Any(h => Py.Starts(b, h)))

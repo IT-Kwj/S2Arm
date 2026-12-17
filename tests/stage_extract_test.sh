@@ -20,6 +20,7 @@ cp "$H/graphics/tools/direct/extract.py" $T/repo/graphics/tools/direct/; cp "$H/
 cp "$H/graphics/nvn/tools/romfs_list.py" $T/repo/graphics/nvn/tools/
 mkdir -p "$T/repo/tools"; cp "$H/tools/pool_workers.py" "$H/tools/progress.py" "$T/repo/tools/"   # romfs_list / pak_crypto 经它取核数（#1332：核数唯一来源）
 cp "$H/graphics/nvn/tools/gfx_api.py" $T/repo/graphics/nvn/tools/
+cp "$H/graphics/tools/shbake/ue3pkg.py" $T/repo/graphics/tools/shbake/   # 判本款有没有按块 Oodle 压缩的 UE3 式包（有才并进键，12-17 #3288）
 for f in translator/uepak.py translator/unityfs.py graphics/nvn/games/game.py graphics/nvn/tools/nso_syms.py graphics/nvn/tools/nso_image.py graphics/nvn/tools/lz4blk.py; do echo x > $T/repo/$f; done   # 只进键，假抽取器不导入
 # 假抽取器：记一行「工具 J DM_GAME DM_UE_SHADERS」（另记一行「splitcap DM_GLSLC_CAPTURE」），出最小产物；FAKE_FAIL=split 时 shader_split 失败；
 #   FAKE_FAIL=zero：shader_split 照常退 0、打运行时 GLSLC 的红行、表里 0 行，S2Arm 抽取 rows.tsv 只有表头（两边都 0 支）
@@ -334,6 +335,21 @@ if __name__=='__main__':unittest.main(argv=['resource-memo'],verbosity=2)
 
 P253_MEMO_TESTS
 [ $? = 0 ] || bad=1
+# 12-17 #3288：ue3pkg.py 只在本款 RomFS 真有按块 Oodle 压缩的 UE3 式包时进键（别的款改它键不变，有这种包的款改它键变）；判不了 → 报红退出，不当「没有」
+#   只算键模式（S2A_STAGE_KEYS，pack/roots.sh root_stage_done）取键；改 ue3pkg.py = 末尾加一行注释再提交
+cp $T/gfx_api.py $T/repo/graphics/nvn/tools/gfx_api.py; (cd $T/repo && git -c user.email=t@t -c user.name=t commit -qam u3-nvn)   # 上面换成了 gl / vulkan 假判：换回真判（NVN 款才抽）
+export ONCE_CALLS=$T/count-u3; : > "$ONCE_CALLS"   # 上面换上的游戏输入键记账包装要它
+KS=$T/stage_keys; kk() { : > $KS; S2A_STAGE_KEYS=$KS S > $T/kk.log 2>&1; cut -f2 $KS; }
+u3edit() { echo "# $1" >> $T/repo/graphics/tools/shbake/ue3pkg.py; (cd $T/repo && git -c user.email=t@t -c user.name=t commit -qam "u3-$1"); }
+ka=$(kk); u3edit a; kb=$(kk)
+ck "⑮ 没有 UE3 式包的款：改 ue3pkg.py 键不变（$ka → ${kb}）" '[ -n "$ka" ] && [ "$ka" = "$kb" ]'
+rin "python3 -c 'import struct,sys; open(sys.argv[1],\"wb\").write(struct.pack(\"<Ii\",0x9E2A83C1,0x009d0301)+bytes(0x38)+struct.pack(\"<6Q\",0x9E2A83C1,0x20000,8,0x100,8,0x100)+bytes([0x8c,6])+bytes(6))' romfs/A_shaders.xxx"
+kc=$(kk); u3edit b; kd=$(kk)
+ck "⑮ 有按块 Oodle 压缩的 UE3 式包的款：改 ue3pkg.py 键变（$kc → ${kd}）" '[ -n "$kc" ] && [ -n "$kd" ] && [ "$kc" != "$kd" ]'
+cp $T/repo/graphics/tools/shbake/ue3pkg.py $T/ue3pkg.keep; echo 'raise SystemExit(2)' > $T/repo/graphics/tools/shbake/ue3pkg.py; (cd $T/repo && git -c user.email=t@t -c user.name=t commit -qam u3-bad)
+o=$(S 2>&1); r=$?
+ck "⑮ 判不了（ue3pkg.py need 退 2）→ 报红退出（rc=${r}），不当没有" '[ $r != 0 ] && [[ "$o" == *判\ UE3\ 式包失败* ]]'
+cp $T/ue3pkg.keep $T/repo/graphics/tools/shbake/ue3pkg.py; (cd $T/repo && git -c user.email=t@t -c user.name=t commit -qam u3-back)
 [ -n "${KEEP:-}" ] || _root_rm $T   # 现行 RomFS 存储整棵只读，裸 rm -rf 删不掉（pack/roots.sh）
 # KF 清单里的每个文件在本仓库真实存在（10-25：清单里留着已删掉的 s2a_progress.py，夹具照清单造假文件、单测照绿，main 上抽取阶段取不到对象号、所有正式包退成纯通用）
 KF=$(sed -n '/^KF="/,/"$/p' "$H/pack/stage_extract.sh" | tr -d '"' | sed 's/^KF=//')
