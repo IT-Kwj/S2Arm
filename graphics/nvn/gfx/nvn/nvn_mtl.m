@@ -25878,7 +25878,8 @@ static void td_clear(int pending_gpu) {
 // DM_NVN_TEXDUMP=size=WxH:path instead picks the frame by content: the first frame that opens a render pass whose first color attachment level is WxH (for one-off work whose frame differs between runs)
 static unsigned g_td_w, g_td_h;
 void td_note(MTL4RenderPassDescriptor *pd, NSUInteger nc) {
-    if (g_td_frame == -2) { const char *e = getenv("DM_NVN_TEXDUMP"), *c = e ? strchr(e, ':') : NULL; g_td_frame = c ? atol(e) : -1; g_td_path = c ? c + 1 : NULL; g_td_list = [NSMutableArray array];
+    // 输出路径经 nvn_diag_path：相对路径落文档根（iOS 重装换容器 UUID，绝对路径给不准；12-17 #2696 一局诊断图全写失败）
+    if (g_td_frame == -2) { const char *e = getenv("DM_NVN_TEXDUMP"), *c = e ? strchr(e, ':') : NULL; g_td_frame = c ? atol(e) : -1; static char td_buf[1200]; g_td_path = c ? nvn_diag_path(c + 1, td_buf, sizeof td_buf) : NULL; g_td_list = [NSMutableArray array];
         if (c && !strncmp(e, "size=", 5) && sscanf(e + 5, "%ux%u", &g_td_w, &g_td_h) == 2) g_td_frame = LONG_MAX;
         else if (c && memchr(e, ',', (size_t)(c - e))) {
             NSMutableIndexSet *frames = [NSMutableIndexSet indexSet];
@@ -27221,16 +27222,14 @@ void nvn_be_use_stats(uint64_t *call, uint64_t *skip) { *call = 0; *skip = 0; }
 uint64_t nvn_be_ds_omit(void) { return g_stat_ds_omit; }
 void nvn_be_bw(uint64_t *load, uint64_t *store, uint64_t *full) { *load = g_bw_load; *store = g_bw_store; *full = g_pass_full_rw; }
 const char *nvn_diag_path(const char *p, char *buf, size_t n) {
-#if TARGET_OS_IPHONE
-    if (p && p[0] != '/') {
+    // 相对路径落文档根（同 DM_NVN_REGLUM）：iOS 一律；Mac 只在起局方给了 S2A_DOCS（局目录）时，没给照旧按当前目录
+    const char *docs = getenv("S2A_DOCS");
+    if (p && p[0] != '/' && (TARGET_OS_IPHONE || (docs && *docs))) {
         s2a_docs_path(buf, n, "%s", p);
         char dir[1024]; snprintf(dir, sizeof dir, "%s", buf); char *sl = strrchr(dir, '/');
         if (sl) { *sl = 0; for (char *q = dir + 1; *q; q++) if (*q == '/') { *q = 0; mkdir(dir, 0755); *q = '/'; } mkdir(dir, 0755); }
         return buf;
     }
-#else
-    (void)buf; (void)n;
-#endif
     return p;
 }
 uint64_t nvn_be_udc_saved_bytes(void) { return g_udc_saved_bytes; }

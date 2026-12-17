@@ -382,7 +382,7 @@ void nvn_be_use_stats(uint64_t *call, uint64_t *skip);
 uint64_t nvn_be_ds_omit(void);   // Cumulative number of passes with no depth attachment because the lookahead proved depth-stencil unused
 uint64_t nvn_be_drawable_ns_take(void);   // Take and zero: cumulative ns spent waiting for nextDrawable in present   // Cumulative useResource calls actually issued / skipped by same-encoder dedup   // Cumulative argument buffer new-encode / reuse counts
 void nvn_be_bw(uint64_t *load, uint64_t *store, uint64_t *full_rw_passes);   // Cumulative attachment load / store bytes, cumulative number of full load-store passes
-const char *nvn_diag_path(const char *p, char *buf, size_t n);   // Diagnostic output file path: on iOS a relative path goes under $HOME/Documents (the process cwd is not writable; the run executor pulls from Documents), directories created
+const char *nvn_diag_path(const char *p, char *buf, size_t n);   // Diagnostic output file path: a relative path goes under the documents root (S2A_DOCS, else $HOME/Documents) on iOS, and on the Mac when S2A_DOCS is set (the process cwd is not writable; the run executor pulls from Documents), directories created
 uint64_t nvn_be_udc_saved_bytes(void);                                      // Write-back bytes actually saved by DM_NVN_UNWRITTEN_DC
 int nvn_be_has_window(void);
 int nvn_be_fps_target(void);                                   // target frame rate 30 / 60 (power-saving mode, DM_FPS, the game itself asking for 30)
