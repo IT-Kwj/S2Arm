@@ -41,9 +41,16 @@ static inline uint64_t nvn_reclaim_budget(uint64_t total, int permille) {
 static inline uint64_t nvn_reclaim_over(uint64_t held, uint64_t budget) {
     return budget && held > budget ? held - budget / 100 * 85 : 0;
 }
-// 按时间的闲置：now_ns / read_ns 同一个单调钟（纳秒），read_ns = 0 = 从没读过（按闲置算）
+// 闲了多久（纳秒）：now_ns / read_ns 同一个单调钟。read_ns = 0 = 从没读过 → UINT64_MAX；read_ns ≥ now_ns（扫描开始后才用到的，
+//   或刚用过）→ 0，不做无符号减法回绕。判定（nvn_reclaim_idle_ns）与审计行都只经这里取，不各写各的减法
+//   （12-17 iOS 冷局：审计行拿提交计数减纳秒时刻，打出「idle 18445155828681535262 submissions」）
+static inline uint64_t nvn_reclaim_idle_age_ns(uint64_t now_ns, uint64_t read_ns) {
+    return !read_ns ? UINT64_MAX : now_ns > read_ns ? now_ns - read_ns : 0;
+}
+// 按时间的闲置：闲了 > 0 且不少于 idle_ms；从没读过按闲置算
 static inline int nvn_reclaim_idle_ns(uint64_t now_ns, uint64_t read_ns, uint64_t idle_ms) {
-    return !read_ns || (now_ns > read_ns && now_ns - read_ns >= idle_ms * 1000000ull);
+    const uint64_t age = nvn_reclaim_idle_age_ns(now_ns, read_ns);
+    return age && age >= idle_ms * 1000000ull;
 }
 // 替身从第几级起：最长边（三维贴图连深度）≤ edge 的第一级；第 0 级就够小（放了不省）或级数不够（没有这一级）返回 0 = 不做替身
 static inline uint32_t nvn_reclaim_proxy_base(uint32_t w, uint32_t h, uint32_t d3, uint32_t levels, uint32_t edge) {

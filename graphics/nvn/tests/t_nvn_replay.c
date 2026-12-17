@@ -2127,6 +2127,9 @@ static void t_tex_evict(void) {
     CHECK(nvn_reclaim_budget(1048576, 125) == 131000 && nvn_reclaim_budget(1048576, 0) == 0);
     CHECK(nvn_reclaim_over(174080, 131000) == 62730 && nvn_reclaim_over(131000, 131000) == 0 && nvn_reclaim_over(5, 0) == 0);
     CHECK(nvn_reclaim_idle_ns(10 * RC_S, 0, 10000) && nvn_reclaim_idle_ns(12 * RC_S, 2 * RC_S, 10000) && !nvn_reclaim_idle_ns(12 * RC_S, 2 * RC_S + 1, 10000));
+    // 最近一次用的时刻比扫描开始的「现在」还新（扫描开始后才用到）：闲了 0，门槛 0 也不判闲；审计行同一个取法，不回绕成近 2^64
+    CHECK(nvn_reclaim_idle_age_ns(10 * RC_S, 11 * RC_S) == 0 && !nvn_reclaim_idle_ns(10 * RC_S, 11 * RC_S, 0) && !nvn_reclaim_idle_ns(10 * RC_S, 10 * RC_S, 0));
+    CHECK(nvn_reclaim_idle_age_ns(12 * RC_S, 2 * RC_S) == 10 * RC_S && nvn_reclaim_idle_age_ns(12 * RC_S, 0) == UINT64_MAX);
     CHECK(nvn_reclaim_proxy_base(256, 256, 1, 4, 64) == 2 && nvn_reclaim_proxy_base(64, 64, 1, 4, 64) == 0 && nvn_reclaim_proxy_base(128, 64, 1, 4, 64) == 1 && nvn_reclaim_proxy_base(1024, 1024, 1, 3, 64) == 0 &&
           nvn_reclaim_proxy_base(256, 16, 1, 9, 64) == 2 && nvn_reclaim_proxy_base(64, 64, 512, 10, 64) == 3);
     nvn_reclaim_cand c[4] = {{9, 2, 0, NULL}, {3, 7, 0, NULL}, {9, 1, 0, NULL}, {5, 4, 0, NULL}};
