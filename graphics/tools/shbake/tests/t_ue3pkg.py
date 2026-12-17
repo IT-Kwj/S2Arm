@@ -65,10 +65,12 @@ nblk = sum(-(-len(body[s:s + 0x2800]) // 0x1000) for s in range(0, len(body), 0x
 calls.clear(); got, stat = run('BGND_X_shaders.xxx', pk)
 check(got == WANT and len(calls) == nblk, f'① u64 段（{len(body)} 字节原文、{-(-len(body) // 0x2800)} 段 {nblk} 块）：抽出 {len(got & WANT)}/{len(WANT)} 支、多出 {len(got - WANT)}，解码器调 {len(calls)} 次')
 # ---- ② 负对照：不解块 ----
+print('【负对照开始】', flush=True)   # 不解块时盲扫按设计扫不到任何一支
 orig = X._vendor
 X._vendor = lambda d: None if ue3pkg.recognize(d) else orig(d)
 got_neg, _ = run('BGND_X_shaders.xxx', pk)
 X._vendor = orig
+print('【负对照结束】', flush=True)
 check(not got_neg, f'② 负对照：同一个包不解块 → 抽出 {len(got_neg)} 支（期望 0）')
 # ---- ③ u32 段 ----
 calls.clear(); got, _ = run('a_shaders.xxx', package(body, w=4))
