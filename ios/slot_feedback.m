@@ -30,6 +30,7 @@ static GCController *g_owner[SLOT_PADS];
 static uint64_t g_since[SLOT_PADS];
 static s2a_pad_motion g_motion[SLOT_PADS];
 static int g_motion_known[SLOT_PADS];
+static unsigned g_motion_frozen[SLOT_PADS];   // 连续定格样本数（s2a_motion_same，换样本 / 换手柄清零）；到 100 打一行
 static _Atomic int g_motion_wanted, g_active;
 static _Atomic int g_motion_first_logged;   // 首个样本只打一次（真机排查体感用）
 static _Atomic int g_motion_capable[SLOT_PADS];   // 槽里手柄有没有体感：0 空槽、1 有 GCMotion、2 系统不给（Joy-Con 一代 / Xbox 等）
@@ -246,7 +247,7 @@ void s2a_ios_slot_feedback_owner(int slot, GCController *c) {
     pthread_mutex_lock(&g_mu);
     GCController *old = g_owner[slot];
     if (old == c) { pthread_mutex_unlock(&g_mu); return; }
-    g_owner[slot] = c; g_since[slot] = up_ns(); g_motion_known[slot] = 0;
+    g_owner[slot] = c; g_since[slot] = up_ns(); g_motion_known[slot] = 0; g_motion_frozen[slot] = 0;
     pthread_mutex_unlock(&g_mu);
     if (old) {
         old.motion.valueChangedHandler = nil;
@@ -277,11 +278,20 @@ void s2a_ios_slot_feedback_owner(int slot, GCController *c) {
         GCController *owner = weakC;
         // 六个值全是精确 0：真传感器静止也有 1 g 重力和噪声，做不到——是传感器没开时系统照样回调的空样本（D-Q99N 整局如此）。
         //   不算新鲜样本：s2a_motion_fresh 过 500 ms 判「没有」，仲裁退回手机陀螺仪，不再整局给游戏喂 0
-        int blank = s2a_motion_blank(acceleration, gyro);
+        int blank = s2a_motion_blank(acceleration, gyro), frozen_slot = -1;
         pthread_mutex_lock(&g_mu);
-        if (!blank) for (int s = 0; s < SLOT_PADS; s++) if (owner && g_owner[s] == owner) { g_motion[s] = sample; g_motion_known[s] = 1; }
+        // 定格样本（s2a_motion_same）：和这个槽上一个收下的样本六个值逐位相同，不刷新时刻；连续定格 500 ms 即判没有，回手机陀螺仪（#3116 D-ER8R）
+        if (!blank) for (int s = 0; s < SLOT_PADS; s++) if (owner && g_owner[s] == owner) {
+            const s2a_pad_motion *p = &g_motion[s];
+            const float pa[3] = {p->acceleration_x, p->acceleration_y, p->acceleration_z}, pg[3] = {p->gyro_x, p->gyro_y, p->gyro_z};
+            if (g_motion_known[s] && s2a_motion_same(pa, pg, acceleration, gyro)) { if (++g_motion_frozen[s] == 100) frozen_slot = s; continue; }
+            g_motion[s] = sample; g_motion_known[s] = 1; g_motion_frozen[s] = 0;
+        }
         int first = atomic_exchange(&g_motion_first_logged, 1);
         pthread_mutex_unlock(&g_mu);
+        if (frozen_slot >= 0)
+            LOG("玩家手柄体感：玩家 %d（%s）连续 100 个样本六个值逐位不变（定格：加速度 (%.2f, %.2f, %.2f) g、角速度 (%.1f, %.1f, %.1f) 度/秒），不当新鲜样本，500 毫秒后改用手机陀螺仪",
+                frozen_slot + 1, owner.vendorName.UTF8String ?: "?", acceleration[0], acceleration[1], acceleration[2], gyro[0], gyro[1], gyro[2]);
         if (!first)   // 首个样本：哪条加速度兜底、数值长什么样，一条日志看全（真机排查体感不灵用它）
             LOG("玩家手柄体感：首个样本（%s）：加速度 (%.2f, %.2f, %.2f) g、角速度 (%.1f, %.1f, %.1f) 度/秒",
                 owner.vendorName.UTF8String ?: "?", acceleration[0], acceleration[1], acceleration[2], gyro[0], gyro[1], gyro[2]);

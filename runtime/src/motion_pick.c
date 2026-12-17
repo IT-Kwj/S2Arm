@@ -1,6 +1,7 @@
 // 玩家 1 的六轴来源仲裁：纯函数，宿主（ios/controller.m）每帧调一次。
 //   只在「有没有样本」这一层做决定，不碰时间 / 锁 / 设备；换源滞回与丢一帧由宿主负责。
 #include "motion_pick.h"
+#include <string.h>
 
 int s2a_motion_pick(int input_source, int ns2_known, int gc_known, int phone_known) {
     int phone = phone_known ? S2A_MOTION_PHONE : S2A_MOTION_NONE;
@@ -25,4 +26,8 @@ int s2a_motion_pad_silent(int capable, uint64_t last_ok_us, uint64_t now_us) {
 int s2a_motion_blank(const float accel[3], const float gyro[3]) {
     for (int i = 0; i < 3; i++) if (accel[i] != 0.0f || gyro[i] != 0.0f) return 0;
     return 1;
+}
+
+int s2a_motion_same(const float accel0[3], const float gyro0[3], const float accel1[3], const float gyro1[3]) {
+    return !memcmp(accel0, accel1, 3 * sizeof(float)) && !memcmp(gyro0, gyro1, 3 * sizeof(float));   // 逐位比：-0.0 与 0.0 算不同（都会被空样本那条先挡掉）
 }
