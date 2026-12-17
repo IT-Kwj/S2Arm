@@ -1225,7 +1225,7 @@ void main() {{
              '{ (void)rp_S.skey[5]; }', 1, 'changed CS source key recompiles'),
             # 计算键里用户常量缓冲「有没有」的掩码不进摘要（学过长度的槽另 MIX 长度，见 cs-sig-every-slot）
             ('cs-ubo-use-omitted', '        if (lm >> i & 1u) MIX(ubo_len_bytes(5, i));   // 同图形：只有学过的槽（见 ubo_len_mask）\n    } MIX(m); }',
-             '        if (lm >> i & 1u) MIX(ubo_len_bytes(5, i));   // 同图形：只有学过的槽（见 ubo_len_mask）\n    } (void)m; }', 1, 'changed CS constant-buffer use recompiles'),
+             '        if (lm >> i & 1u) MIX(ubo_len_bytes(5, i));   // 同图形：只有学过的槽（见 ubo_len_mask）\n    } MIX(m & 0); }', 1, 'changed CS constant-buffer use recompiles'),   # 不写 (void)m;：紧跟 for 体右括号同一行的普通语句，clang 21 判 -Wmisleading-indentation，-Werror 下变异体编不过（变异要红在判据上，不能红在编译）
             ('cs-unaligned-omitted', 'rp_S.ssbo[5][i].addr % pc->storage_buffer_offset_alignment) un = 1; MIX(un);',
              'rp_S.ssbo[5][i].addr % pc->storage_buffer_offset_alignment) un = 1; MIX(un & 0);', 1, 'unaligned CS storage address recompiles'),
             ('cs-pool-omitted', 'MIX(rp_S.tex_pool_n); MIX(rp_S.samp_pool_n); MIX(rp_S.tex_base);',
