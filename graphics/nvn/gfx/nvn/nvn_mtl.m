@@ -4092,51 +4092,81 @@ static nvn_hmap g_rev[SR_N] = {{.klen = 8}, {.klen = 8}, {.klen = 8}};   // tex_
 static void rev_val_free_cb(void *v) { if (!((uintptr_t)v & 1)) { rev_list *rl = v; free(rl->s); free(rl); } }
 static void rev_clear_locked(int tbl) { nvn_hm_clear(&g_rev[tbl], rev_val_free_cb); }
 static int rev_tbl(const nvn_hmap *m) { return m == &g_by_serial ? SR_LIVE : m == &g_ghost ? SR_GHOST : SR_ACTIVE; }
-static void rev_add_ptr_locked(int tbl, uint64_t ser, void *tp) {
-    if (!tp) return;
+static int rev_add_ptr_(int tbl, uint64_t ser, void *tp) {   // 1 = the pair went in (0: no texture, or it was there)
+    if (!tp) return 0;
     void *cur = nvn_hm_get(&g_rev[tbl], &tp);
     if (!cur) {
-        if (!(ser >> 63)) { nvn_hm_put(&g_rev[tbl], &tp, (void *)(uintptr_t)((ser << 1) | 1)); return; }
+        if (!(ser >> 63)) { nvn_hm_put(&g_rev[tbl], &tp, (void *)(uintptr_t)((ser << 1) | 1)); return 1; }
         rev_list *rl = malloc(sizeof *rl); if (!rl) abort();
         rl->n = 1; rl->cap = 4; rl->s = malloc(4 * sizeof *rl->s); if (!rl->s) abort();
         rl->s[0] = ser;
         nvn_hm_put(&g_rev[tbl], &tp, rl);
-        return;
+        return 1;
     }
     if ((uintptr_t)cur & 1) {
         uint64_t first = (uint64_t)(uintptr_t)cur >> 1;
-        if (first == ser) return;
+        if (first == ser) return 0;
         rev_list *rl = malloc(sizeof *rl); if (!rl) abort();
         rl->n = 2; rl->cap = 4; rl->s = malloc(4 * sizeof *rl->s); if (!rl->s) abort();
         rl->s[0] = first; rl->s[1] = ser;
         nvn_hm_put(&g_rev[tbl], &tp, rl);
-        return;
+        return 1;
     }
     rev_list *rl = cur;
-    for (uint32_t i = 0; i < rl->n; i++) if (rl->s[i] == ser) return;
+    for (uint32_t i = 0; i < rl->n; i++) if (rl->s[i] == ser) return 0;
     if (rl->n == rl->cap) {
         uint32_t nc = rl->cap * 2;
         uint64_t *ns = realloc(rl->s, nc * sizeof *ns); if (!ns) abort();
         rl->s = ns; rl->cap = nc;
     }
     rl->s[rl->n++] = ser;
+    return 1;
 }
-static void rev_del_ptr_locked(int tbl, uint64_t ser, void *tp) {
-    if (!tp) return;
+static int rev_del_ptr_(int tbl, uint64_t ser, void *tp) {   // 1 = the pair was there and went out
+    if (!tp) return 0;
     void *cur = nvn_hm_get(&g_rev[tbl], &tp);
-    if (!cur) return;
+    if (!cur) return 0;
     if ((uintptr_t)cur & 1) {
-        if (((uint64_t)(uintptr_t)cur >> 1) == ser) nvn_hm_del(&g_rev[tbl], &tp);
-        return;
+        if (((uint64_t)(uintptr_t)cur >> 1) != ser) return 0;
+        nvn_hm_del(&g_rev[tbl], &tp);
+        return 1;
     }
     rev_list *rl = cur;
     for (uint32_t i = 0; i < rl->n; i++) {
         if (rl->s[i] == ser) {
             rl->s[i] = rl->s[--rl->n];
             if (!rl->n) { free(rl->s); free(rl); nvn_hm_del(&g_rev[tbl], &tp); }
-            return;
+            return 1;
         }
     }
+    return 0;
+}
+// 主机贴图在账（tex_idle_reclaim 判「超没超预算」用的那个数）：活表 g_by_serial 里每个序号眼下那张贴图的 allocatedSize 之和，随反向索引 g_rev[SR_LIVE] 增量记。
+//   活表的（序号, 贴图）进出反向索引的地方就是它进出在账的地方：ser_map_put / del、换存储（tex_swap_locked）、换打包贴图（rev_pkg_rebind_locked）都走这两个函数，
+//   反向索引本来就得跟活表一致（serial_holds 靠它）。每个序号记下进账时的字节，出账减同一个数（不再去问可能已放掉的对象）。
+//   为什么：12-16 前回收为算在账每 30 次提交全扫一遍活表、全程持 rmu_lock + g_smu、每张三次 ObjC 消息（大型 3D 游戏几千张），不压内存也照扫，
+//   iOS 同场景 GC 最长停顿 tex 包两轮都高于 main。现在不压内存时只读这个数（O(1)），真要放（超预算 / 余量低）才全扫，全扫时顺带核对这个数
+static nvn_hmap g_held_ser = {.klen = 8};   // 序号 → 记进在账的字节 + 1（g_smu）
+static uint64_t g_held_bytes;              // 在账（g_smu）
+static int g_held_swap_on = 1;             // 单测变异负对照用：关掉 = 换存储（tex_swap_locked，含打包贴图换 tex）时不改账
+static int g_held_mute;                    // > 0：这段改动不记账（只给上面的变异用）
+static uint64_t held_bytes_of(void *tp) {   // 与回收全扫同口径：贴图（不是缓冲做的）才算，算 allocatedSize
+    __unsafe_unretained id o = (__bridge id)tp;
+    if (![o conformsToProtocol:@protocol(MTLTexture)]) return 0;
+    id<MTLTexture> t = (id<MTLTexture>)o;
+    return t.buffer ? 0 : (uint64_t)t.allocatedSize;
+}
+static void rev_add_ptr_locked(int tbl, uint64_t ser, void *tp) {
+    if (!rev_add_ptr_(tbl, ser, tp) || tbl != SR_LIVE || g_held_mute) return;
+    const uint64_t b = held_bytes_of(tp);
+    void *old = nvn_hm_put(&g_held_ser, &ser, (void *)(uintptr_t)(b + 1));
+    if (old) g_held_bytes -= (uint64_t)(uintptr_t)old - 1;   // 一个序号同时只有一张：先进新再出旧的次序也不重记
+    g_held_bytes += b;
+}
+static void rev_del_ptr_locked(int tbl, uint64_t ser, void *tp) {
+    if (!rev_del_ptr_(tbl, ser, tp) || tbl != SR_LIVE || g_held_mute) return;
+    void *old = nvn_hm_del(&g_held_ser, &ser);
+    if (old) g_held_bytes -= (uint64_t)(uintptr_t)old - 1;
 }
 static void *rev_tex_key(id o);
 static void ser_map_put_locked(int tbl, nvn_hmap *m, uint64_t k, id o) {
@@ -4862,6 +4892,7 @@ static int tex_swap_locked(id<MTLTexture> base, id<MTLTexture> w, int do_pkg, ui
     void *bp = (__bridge void *)base, *wp = (__bridge void *)w;
     int n = 0;
     if (!g_nvpkg_cls) g_nvpkg_cls = [NvPkg class];
+    if (!g_held_swap_on) g_held_mute++;
     for (int m = 0; m < SR_N; m++) {
         void *rv = nvn_hm_get(&g_rev[m], &bp);
         if (!rv) continue;
@@ -4889,6 +4920,7 @@ static int tex_swap_locked(id<MTLTexture> base, id<MTLTexture> w, int do_pkg, ui
         if (sers != sbuf) free(sers);
         if (kind != kbuf) free(kind);
     }
+    if (!g_held_swap_on) g_held_mute--;
     for (uint32_t i = 0; i < g_alias.cap; i++) {
         if (nvn_hm_val_at(&g_alias, i) != bp) continue;
         void *old = nvn_hm_val_at(&g_alias, i); nvn_hm_val_set(&g_alias, i, (void *)CFBridgingRetain(w)); CFRelease(old); n++;
@@ -12007,26 +12039,55 @@ static void *proxy_view_of(void *ovp, id<MTLTexture> px, uint32_t pb) {
     id<MTLTexture> v = [px newTextureViewWithPixelFormat:ov.pixelFormat textureType:ov.textureType levels:NSMakeRange(a, e - a) slices:NSMakeRange(s0, tex_slices(ov)) swizzle:ov.swizzle];
     return v ? (__bridge_retained void *)v : NULL;
 }
+static uint64_t cost_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }   // 回收自身的耗时 / 持锁：真钟（单测钉住的是 reclaim_now）
+static uint64_t g_held_scan_bytes, g_held_mismatch;   // 上一次全扫算出的在账；全扫与增量账对不上的次数（各打一行【红】，前 8 次）
+// 全扫一遍活表算在账（与 tex_idle_reclaim 全扫同口径），调用方持 g_smu。只给核对 / 单测对拍用
+__attribute__((unused)) static uint64_t held_scan_locked(void) {
+    uint64_t held = 0;
+    for (uint32_t i = 0; i < g_by_serial.cap; i++) {
+        void *v = nvn_hm_val_at(&g_by_serial, i); if (!v) continue;
+        __unsafe_unretained id o = (__bridge id)v; id<MTLTexture> tx = [o isKindOfClass:[NvPkg class]] ? ((NvPkg *)o)->tex : [o conformsToProtocol:@protocol(MTLTexture)] ? (id<MTLTexture>)o : nil;
+        if (tx && !tx.buffer) held += tx.allocatedSize;
+    }
+    return held;
+}
+static void tex_idle_reclaim_run(uint64_t av, uint64_t lo, uint64_t held, uint64_t want, uint64_t *lock_ns);
 static void tex_idle_reclaim(void) {
     if (g_fence < g_reclaim_next) return;
     g_reclaim_next = g_fence + TEX_RECLAIM_EVERY;
+    const uint64_t t0 = cost_now();
     uint64_t av = 0, lo = tex_reclaim_low(); if (!mem_avail(&av)) return;   // unknown headroom (the Mac): not reclaimed
-    const uint64_t now = reclaim_now(), total = mem_total(), budget = nvn_reclaim_budget(total, tex_budget_pm());
+    const uint64_t total = mem_total(), budget = nvn_reclaim_budget(total, tex_budget_pm());
+    uint64_t lock_ns = 0, l0 = cost_now();
+    pthread_mutex_lock(&g_smu); const uint64_t held = g_held_bytes; pthread_mutex_unlock(&g_smu);   // 在账：增量记的（见 g_held_bytes），不扫表
+    lock_ns += cost_now() - l0;
+    const uint64_t want = MAX(nvn_reclaim_over(held, budget), nvn_reclaim_want(av, lo));
+    g_rcs.budget = budget; g_rcs.held = held; g_rcs.avail = av; g_rcs.total = total;
+    if (want) tex_idle_reclaim_run(av, lo, held, want, &lock_ns);   // 真要放才全扫（超预算 / 余量低）；不压内存时到此为止，同 main 只读余量
+    nvn_reclaim_cost(&g_rcs, cost_now() - t0, lock_ns, want != 0);
+}
+// 真要放：全扫活表找候选（全扫顺带核对增量在账）、按最久没用排、放到够。held / want 是 tex_idle_reclaim 按增量在账算好的
+static void tex_idle_reclaim_run(uint64_t av, uint64_t lo, uint64_t held, uint64_t want, uint64_t *lock_ns) {
+    const uint64_t now = reclaim_now(), budget = g_rcs.budget;
     typedef struct { nvn_reclaim_cand r; const uint8_t *mem; uint64_t size; uint32_t w, h, d, lv, tg, fmt, fl, pb; void *tx; } cand_t;   // r：共用排序键（最近一次用的时刻、序号、字节、对象）；mem..fl：审计行用；pb：替身起始级（0 = 整张放）；tx：贴图（retained）
-    uint32_t n = 0, cap = 0; cand_t *c = NULL; uint64_t held = 0, exact = 0, no_proxy = 0, pinned = 0, on[3] = {0}, ob[3] = {0};
+    uint32_t n = 0, cap = 0; cand_t *c = NULL; uint64_t scanned = 0, exact = 0, no_proxy = 0, pinned = 0, on[3] = {0}, ob[3] = {0};
+    uint64_t l0 = cost_now();
     rmu_lock(); pthread_mutex_lock(&g_smu);
     for (uint32_t i = 0; i < g_by_serial.cap; i++) {   // what the host textures hold
         void *v = nvn_hm_val_at(&g_by_serial, i); if (!v) continue;
         __unsafe_unretained id o = (__bridge id)v; id<MTLTexture> tx = [o isKindOfClass:[NvPkg class]] ? ((NvPkg *)o)->tex : [o conformsToProtocol:@protocol(MTLTexture)] ? (id<MTLTexture>)o : nil;
         if (!tx || tx.buffer) continue;
-        held += tx.allocatedSize;
+        scanned += tx.allocatedSize;
         uint64_t ser; memcpy(&ser, nvn_hm_key_at_c(&g_by_serial, i), sizeof ser);   // 不归回收管的按原因记（与下面候选扫描的前三条同口径）
         const int h = (int)(uintptr_t)nvn_hm_get(&g_treg_ser, &ser); const tex_t *t = h ? &g_treg[h - 1].t : NULL;
         const int why = !h ? 1 : !t->mem || !t->L.size ? 2 : (t->d.flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE)) ? 3 : 0;
         if (why) { on[why - 1]++; ob[why - 1] += tx.allocatedSize; }
     }
     nvn_reclaim_other(&g_rcs, (const char *const[]){"没登记编号", "没有游戏内存", "显示 / 视频解码"}, on, ob, 3);
-    const uint64_t want = MAX(nvn_reclaim_over(held, budget), nvn_reclaim_want(av, lo));
+    g_held_scan_bytes = scanned;
+    if (scanned != g_held_bytes && g_held_mismatch++ < 8)   // 增量账与全扫对不上：哪条进出活表的路没经 rev_add / del_ptr_locked
+        MLOG("【红】texture ledger: incremental %llu bytes, a full scan of the live table %llu bytes (%lld apart); held by the ledger serials %u, live serials %u",
+             (unsigned long long)g_held_bytes, (unsigned long long)scanned, (long long)(g_held_bytes - scanned), g_held_ser.n, g_by_serial.n);
     for (uint32_t i = 0; want && i < g_by_serial.cap; i++) {   // over the budget / short of headroom: the candidates
         void *v = nvn_hm_val_at(&g_by_serial, i); if (!v) continue;
         __unsafe_unretained id o = (__bridge id)v; id<MTLTexture> tx = [o isKindOfClass:[NvPkg class]] ? ((NvPkg *)o)->tex : [o conformsToProtocol:@protocol(MTLTexture)] ? (id<MTLTexture>)o : nil;
@@ -12053,14 +12114,15 @@ static void tex_idle_reclaim(void) {
         c[n++] = (cand_t){{last, ser, tx.allocatedSize, v}, t->mem, t->L.size, t->d.width, t->d.height, t->d.depth, t->d.levels, (uint32_t)t->d.target, (uint32_t)t->d.format, (uint32_t)t->d.flags, pin ? pb : 0, (void *)CFBridgingRetain(tx)};
     }
     pthread_mutex_unlock(&g_smu); rmu_unlock();
+    *lock_ns += cost_now() - l0;
     uint32_t m = 0;
     for (uint32_t j = 0; j < n; j++) {   // outside the locks: the write ledger has its own
         uint64_t *runs = NULL, b = 0; int w = gpw_stale(c[j].mem, c[j].size, &runs, &b); free(runs);
         if (w == 0) c[m++] = c[j]; else CFRelease(c[j].tx);
     }
     uint64_t freed = 0, cnt = 0, nproxy = 0;
-    g_rcs.budget = budget; g_rcs.held = held; g_rcs.avail = av; g_rcs.total = total; g_rcs.unmarked = 0;
-    if (want) { g_rcs.exact = exact; g_rcs.no_proxy = no_proxy; g_rcs.pinned = pinned; }   // what the last look for candidates left
+    g_rcs.unmarked = 0;
+    g_rcs.exact = exact; g_rcs.no_proxy = no_proxy; g_rcs.pinned = pinned;   // what the last look for candidates left
     nvn_reclaim_cand *rc = m ? malloc(m * sizeof *rc) : NULL; uint32_t mr = rc ? m : 0;
     for (uint32_t j = 0; j < mr; j++) { rc[j] = c[j].r; rc[j].o = &c[j]; }   // 排序只动共用键，审计字段经 o 取回
     nvn_reclaim_sort(rc, mr);   // least recently used first
@@ -12068,9 +12130,10 @@ static void tex_idle_reclaim(void) {
         const cand_t x = *(const cand_t *)rc[q].o;
         id<MTLTexture> px = x.pb ? proxy_make((__bridge id<MTLTexture>)x.tx, x.pb) : nil;   // outside the locks (a copy encoder may open)
         if (x.pb && !px) { g_rcs.no_proxy++; continue; }
+        const uint64_t lq = cost_now();
         pthread_mutex_lock(&g_smu);
         id o = hm_get_id(&g_by_serial, &x.r.key);
-        if ((__bridge void *)o != x.r.o) { pthread_mutex_unlock(&g_smu); if (px) defer_obj_release(px); continue; }   // replaced or finalized meanwhile
+        if ((__bridge void *)o != x.r.o) { pthread_mutex_unlock(&g_smu); *lock_ns += cost_now() - lq; if (px) defer_obj_release(px); continue; }   // replaced or finalized meanwhile
         {   // 审计（12-07 无声坏图：只在压内存放贴图的局里出直边色块）：放掉的每张贴图记身份；曾整级被 GPU 写过（g_gpw_ser 有它）却判「游戏内存里有内容」的，
             //   重建会读到游戏内存里的旧字节——这是「日志不报的坏图」的一条路，标【红】。前 32 张与之后 2 的幂次各一行
             static uint64_t seen; const uint64_t k = ++seen;
@@ -12094,7 +12157,7 @@ static void tex_idle_reclaim(void) {
         if (g_alias_dead_n == g_alias_dead_cap) { uint32_t cc = g_alias_dead_cap ? 2 * g_alias_dead_cap : 64; uint64_t *q2 = realloc(g_alias_dead_ser, cc * sizeof *q2); if (q2) { g_alias_dead_ser = q2; g_alias_dead_cap = cc; } }
         if (g_alias_dead_n < g_alias_dead_cap) g_alias_dead_ser[g_alias_dead_n++] = x.r.key;
         }
-        pthread_mutex_unlock(&g_smu);
+        pthread_mutex_unlock(&g_smu); *lock_ns += cost_now() - lq;
     }
     if (cnt) { pthread_mutex_lock(&g_smu); g_ser_gen++; pthread_mutex_unlock(&g_smu); g_reclaim_n += cnt; g_reclaim_b += freed; g_reclaim_runs++; }
     g_rcs.win_full += cnt - nproxy; g_rcs.win_proxy += nproxy; g_rcs.win_bytes += freed;
@@ -12107,7 +12170,7 @@ static void tex_idle_reclaim(void) {
 static void tex_reclaim_commit(uint64_t fence) {   // submission fence committed now; every NVN_RECLAIM_LOG_EVERY the resident count line (nvn_reclaim_line, the Android replay layer prints the same)
     g_fence_ns[fence % FENCE_NS_RING] = reclaim_now();
     if (!nvn_reclaim_log_due(&g_rcs, fence) || !g_rcs.total) return;
-    g_rcs.proxies = g_px_live; char line[480]; nvn_reclaim_line(line, sizeof line, &g_rcs, fence, tex_budget_pm()); MLOG("%s", line);
+    g_rcs.proxies = g_px_live; char line[720]; nvn_reclaim_line(line, sizeof line, &g_rcs, fence, tex_budget_pm()); MLOG("%s", line);
 }
 static void ptba_drop_tid(int tid);
 static void ptba_drop_pool(const void *pool);

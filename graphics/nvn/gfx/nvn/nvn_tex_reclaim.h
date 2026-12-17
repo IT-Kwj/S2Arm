@@ -71,7 +71,15 @@ typedef struct {
     uint64_t win_full, win_proxy, win_bytes, win_miss, win_back, miss_all, no_proxy, exact, pinned, unmarked;
     int miss_ids[8]; uint32_t nmiss_ids;   // 本窗缺页的格号（前 8 个）
     uint64_t other_n, other_bytes, other_top_bytes; const char *other_top;   // 在账里不归回收管的（端内按原因分）：张数、字节、字节最多的原因
+    // 本窗回收自身的开销（端内按需记；win_looks 为 0 的端行里不出这一段）：看了几次、其中几次全扫，耗时与持锁时长（纳秒）的合计与单次最长
+    uint64_t win_looks, win_scans, win_ns, win_max_ns, win_lock_ns, win_lock_max_ns;
 } nvn_reclaim_stat;
+// 记一次回收自身的开销：ns 这次总耗时、lock_ns 这次持锁合计、scanned 这次全扫了没有
+static inline void nvn_reclaim_cost(nvn_reclaim_stat *s, uint64_t ns, uint64_t lock_ns, int scanned) {
+    s->win_looks++; s->win_scans += scanned != 0; s->win_ns += ns; s->win_lock_ns += lock_ns;
+    if (ns > s->win_max_ns) s->win_max_ns = ns;
+    if (lock_ns > s->win_lock_max_ns) s->win_lock_max_ns = lock_ns;
+}
 // 不归回收管的贴图按原因累加（调用方每轮先清零 n / bytes 两个数组）；写进 s：合计与字节最多的那条
 static inline void nvn_reclaim_other(nvn_reclaim_stat *s, const char *const *why, const uint64_t *n, const uint64_t *bytes, int nwhy) {
     s->other_n = s->other_bytes = s->other_top_bytes = 0; s->other_top = NULL;
@@ -102,6 +110,14 @@ static inline void nvn_reclaim_line(char *line, size_t cap, nvn_reclaim_stat *s,
              (unsigned long long)s->no_proxy, (unsigned long long)s->pinned, (unsigned long long)s->unmarked,
              (unsigned long long)s->other_n, (double)s->other_bytes / 1048576.0, s->other_top ? s->other_top : "无", (double)s->other_top_bytes / 1048576.0);
     if (r < 0 && cap) line[0] = 0;   // 用返回值：行比 cap 长就截断（只是日志），gcc 的截断告警只对丢弃返回值的调用报
+    const size_t used = r < 0 ? 0 : (size_t)r < cap ? (size_t)r : cap ? cap - 1 : 0;
+    if (s->win_looks && used + 1 < cap) {
+        const int r2 = snprintf(line + used, cap - used, "；回收本身 本窗看 %llu 次（全扫 %llu）耗时共 %.2f ms 单次最长 %.2f ms，持锁共 %.2f ms 单次最长 %.2f ms",
+                                (unsigned long long)s->win_looks, (unsigned long long)s->win_scans, (double)s->win_ns / 1e6, (double)s->win_max_ns / 1e6,
+                                (double)s->win_lock_ns / 1e6, (double)s->win_lock_max_ns / 1e6);
+        if (r2 < 0) line[used] = 0;
+    }
     s->win_full = s->win_proxy = s->win_bytes = s->win_miss = s->win_back = 0; s->nmiss_ids = 0;
+    s->win_looks = s->win_scans = s->win_ns = s->win_max_ns = s->win_lock_ns = s->win_lock_max_ns = 0;
 }
 #endif

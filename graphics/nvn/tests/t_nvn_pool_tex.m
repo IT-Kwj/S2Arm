@@ -21,6 +21,9 @@
 // 8c522975b 的宿主（代号一变整表重走、每次新建表缓冲、不钉常驻）没有这些接口，编不过本单测；它的做法由负对照「整表重走」「不钉常驻」复现，⑥ ⑩ 红。
 // 负对照：删 pool_gpu 里的 pool_seen_scan() → ③ 51 不建（红）；pool_unwritten_target 恒 0 → ④ 60 被建（红）；pool_pin_retire 恒 0（不钉常驻）→ ⑩ 红；
 //   有改登记就整表重走（丢表重建）→ ⑥ 红；不处理改登记的编号 → ⑥ ⑨ 红；读过的编号不随存储变化重查 → ⑨b 红
+// 在账对拍（12-16：tex_idle_reclaim 不压内存时不再全扫活表，在账改成活表进出时增量记 g_held_bytes / g_held_ser）：⑮ ㉒b ㉒c 每个节点
+//   （建、放、换替身、要回来、换存储）按活表逐个序号核：增量账记的字节 = 这个序号眼下那张贴图（打包的取 ->tex）不是缓冲做的才算的 allocatedSize，
+//   账里没有活表外的序号，合计 = 全扫活表之和。期望由全扫直接算，不经增量账的代码。负对照：换存储时不改账（g_held_swap_on = 0）→ ㉒c 对不上、红
 #include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <malloc/malloc.h>
 
@@ -58,6 +61,29 @@ static tex_t *texture_mip(int id, uint32_t w, uint32_t h, uint32_t levels) {
 }
 // 回收那次提交：登记着的全记成这次提交刚用过，只有 idle 里那几张（按贴图：同一序号的各编号）记成很久以前用过、读过；时钟钉在 1 小时后
 static void empty_sub(void);
+// 在账对拍：按活表逐个序号核增量账，返回对不上的序号数（另加：账里有活表外的序号算 1、合计与全扫不等算 1）；节点读数打一行，第一处对不上记下来
+static unsigned audit_n, audit_bad; static char audit_first[240];
+static int held_audit(const char *where) {
+    int bad = 0; uint64_t scan = 0, n_live = 0;
+    pthread_mutex_lock(&g_smu);
+    for (uint32_t i = 0; i < g_by_serial.cap; i++) {
+        void *v = nvn_hm_val_at(&g_by_serial, i); if (!v) continue;
+        n_live++;
+        uint64_t ser; memcpy(&ser, nvn_hm_key_at(&g_by_serial, i), 8);
+        __unsafe_unretained id o = (__bridge id)v; id<MTLTexture> tx = [o isKindOfClass:[NvPkg class]] ? ((NvPkg *)o)->tex : [o conformsToProtocol:@protocol(MTLTexture)] ? (id<MTLTexture>)o : nil;
+        const uint64_t want = tx && !tx.buffer ? (uint64_t)tx.allocatedSize : 0; scan += want;
+        void *e = nvn_hm_get(&g_held_ser, &ser); const uint64_t got = e ? (uint64_t)(uintptr_t)e - 1 : 0;
+        if (got != want || (!e && tx)) { if (!bad && !audit_first[0]) snprintf(audit_first, sizeof audit_first, "%s：序号 %#llx 账 %llu、全扫 %llu", where, (unsigned long long)ser, (unsigned long long)got, (unsigned long long)want); bad++; }
+    }
+    uint64_t extra = 0; for (uint32_t i = 0; i < g_held_ser.cap; i++) if (nvn_hm_val_at(&g_held_ser, i)) { uint64_t ser; memcpy(&ser, nvn_hm_key_at(&g_held_ser, i), 8); if (!nvn_hm_get(&g_by_serial, &ser)) extra++; }
+    const uint64_t sum = g_held_bytes;
+    pthread_mutex_unlock(&g_smu);
+    bad += extra != 0; bad += sum != scan;
+    if ((extra || sum != scan) && !audit_first[0]) snprintf(audit_first, sizeof audit_first, "%s：账外序号 %llu、合计 %llu、全扫 %llu", where, (unsigned long long)extra, (unsigned long long)sum, (unsigned long long)scan);
+    printf("对拍 %s：活表 %llu 个序号、全扫 %llu B、增量 %llu B、对不上 %d\n", where, (unsigned long long)n_live, (unsigned long long)scan, (unsigned long long)sum, bad);
+    audit_n++; audit_bad += bad != 0;
+    return bad;
+}
 // 钉住时钟到一小时后提交一次：登记的编号都记刚用过，只有序号 sers 的编号链闲置（游戏已释放对象的贴图 texs[].serial 已清零，按序号给）
 static void reclaim_sub_ser(const uint64_t *sers, int ni) {
     g_reclaim_clock = reclaim_now() + 3600ull * 1000000000ull;
@@ -434,6 +460,7 @@ int main(void) { @autoreleasepool {
     if (cs) {
         texture(150, 4, 4, 0); texture(151, 4, 4, 0); texture(152, 4, 4, 0);
         os_unfair_lock_lock(&g_rmu); REQUIRE(tex_by_id(150)); REQUIRE(tex_by_id(151)); REQUIRE(tex_by_id(152)); os_unfair_lock_unlock(&g_rmu);
+        held_audit("⑮ 建 150–152");
         gpw_mark(&texs[151], 0, 0, 1, 0, 0, 4, 4);
         texture(153, 4, 4, 0); int pin = 153;   // 只经池表读过、存储没被 GPU 写过：池表登记是唯一挡住它的条件
         read4(cs, 153u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20); read4(cs, 153u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20);
@@ -445,8 +472,10 @@ int main(void) { @autoreleasepool {
         int quiet = (int)(g_reclaim_n - n0);   // 余量未知（Mac、没设假余量）：不放
         atomic_store(&g_mem_avail_fake, (int64_t)100 << 20); reclaim_sub((int[]){150, 151, pin}, 3);
         int gone150 = !made(150), kept = made(151) && made(152) && made(pin); uint64_t dn = g_reclaim_n - n0;
+        held_audit("⑮ 放 150");
         read4(cs, 150u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20);
         read4(cs, 150u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20);
+        held_audit("⑮ 150 要回来");
         VERIFY(quiet == 0 && gone150 && kept && dn == 1 && near(out4[0], 150.5f) && made(150),
                "⑮ 闲置活对象贴图回收：余量未知时放 %d 张（期望 0）；余量 100 MB 时 150 放了 %d、151 / 152 / 池表 %d 都留 %d、共放 %llu 张（期望 1、1、1）；重建后读 150 得 %.2f（期望 150.50）",
                quiet, gone150, pin, kept, (unsigned long long)dn, out4[0]);
@@ -615,6 +644,7 @@ int main(void) { @autoreleasepool {
             read4(cs, 411u | 1u << 20, 413u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20); read4(cs, 411u | 1u << 20, 413u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20);
             read4(xs, 412u, 412u, 412u, 412u); read4(xs, 412u, 412u, 412u, 412u);
             REQUIRE(made(411) && made(412) && made(413) && near(out4[0], 412.5f));
+            held_audit("㉒b 建 411–413");
             empty_sub();
             nvn_reclaim_stat st0 = g_rcs; uint64_t e411 = table_entry(411, 0, NULL);
             atomic_store(&g_mem_avail_fake, (int64_t)100 << 30); g_mem_total_fake = 1 << 20; g_tex_budget_pm = 125;
@@ -623,8 +653,10 @@ int main(void) { @autoreleasepool {
             atomic_store(&g_mem_avail_fake, -1); g_mem_total_fake = 0; g_tex_budget_pm = -1;
             int gone = !made(411), kept = made(412) && made(413); uint64_t p411 = table_entry(411, 0, NULL);
             int proxied = p411 && p411 != e411 && p411 != g_ptab[0].dummy; int pxb = g_treg[411].px;
+            held_audit("㉒b 411 换替身");
             read4(cs, 411u | 1u << 20, 413u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20); float r1 = out4[0], r8 = out4[1];
             read4(cs, 411u | 1u << 20, 413u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20); float r2 = out4[0];
+            held_audit("㉒b 411 要回来");
             read4(xs, 412u, 412u, 412u, 412u); float r7 = out4[0];
             uint64_t miss = g_rcs.miss_all - st0.miss_all, back = g_rcs.win_back - st0.win_back;
             int id_hit = 0; for (uint32_t i = 0; i < g_rcs.nmiss_ids; i++) id_hit |= g_rcs.miss_ids[i] == 411;
@@ -635,6 +667,47 @@ int main(void) { @autoreleasepool {
                    "412 得 %.2f（期望 412.50）；缺页 %llu 次、格号含 411 %d、换回 %llu 张、要原尺寸 %llu（期望 1、1、1、≥1）；预算 %llu B；计数行「%s」；诊断：回收后 px %d 替身在用 %llu、取表后 px %d",
                    gone, kept, proxied, r1, r8, r2, r7, (unsigned long long)miss, id_hit, (unsigned long long)back, (unsigned long long)g_rcs.exact, (unsigned long long)g_rcs.budget, line, pxa, (unsigned long long)live_a, pxb);
             g_rcs.next_log = nl;
+        }
+        // ㉒c 在账增量记（见文件头「在账对拍」）：
+        //   不压内存（假余量 100 GB、不设预算）时回收照看但不全扫：看的次数 +1、全扫 +0，计数行带「回收本身」一段；
+        //   打包贴图（NvPkg）换存储（tex_swap_storage，放宽 / 内部分辨率走这条）：换前换后对拍都一致，账里这个序号的字节换成新贴图的；
+        //   负对照：换存储时不改账（g_held_swap_on = 0）→ 对拍对不上；节点全程（⑮ ㉒b ㉒c）对不上 0 处；生产全扫核对（g_held_mismatch）0 次
+        if (cs) {
+            g_rcs.win_looks = g_rcs.win_scans = g_rcs.win_ns = g_rcs.win_max_ns = g_rcs.win_lock_ns = g_rcs.win_lock_max_ns = 0;   // 本窗从这里起
+            nvn_reclaim_stat c0 = g_rcs;
+            atomic_store(&g_mem_avail_fake, (int64_t)100 << 30); reclaim_sub_ser(NULL, 0); atomic_store(&g_mem_avail_fake, -1);
+            const uint64_t looks = g_rcs.win_looks - c0.win_looks, scans = g_rcs.win_scans - c0.win_scans;
+            char line[720]; nvn_reclaim_stat cp = g_rcs; cp.total = cp.total ? cp.total : 1; nvn_reclaim_line(line, sizeof line, &cp, 1, 125);
+            VERIFY(looks == 1 && scans == 0 && strstr(line, "回收本身 本窗看 ") && strstr(line, "（全扫 0）"),
+                   "㉒c 不压内存时只读在账不全扫：看 %llu 次、全扫 %llu 次（期望 1、0）；计数行「%s」", (unsigned long long)looks, (unsigned long long)scans, line);
+            MTLTextureDescriptor *ud = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO];
+            ud.storageMode = MTLStorageModePrivate; ud.usage = MTLTextureUsageShaderRead;
+            MTLTextureDescriptor *wd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:128 height:128 mipmapped:NO];
+            wd.storageMode = MTLStorageModePrivate; wd.usage = MTLTextureUsageShaderRead;
+            int bad[2] = {0, 0}; uint64_t acc[2] = {0, 0}, wsz = 0;
+            for (int on = 1; on >= 0; on--) {
+                g_held_swap_on = on;
+                id<MTLTexture> b = [g_dev newTextureWithDescriptor:ud], w = [g_dev newTextureWithDescriptor:wd]; REQUIRE(b && w);
+                NvPkg *pk = [NvPkg new]; pk->tex = b; wsz = w.allocatedSize;
+                const uint64_t s = (1ull << 61) + 0x2c0 + (uint64_t)on;
+                pthread_mutex_lock(&g_smu); ser_map_put_locked(SR_LIVE, &g_by_serial, s, pk); pthread_mutex_unlock(&g_smu);
+                const unsigned first0 = audit_first[0]; char keep[240]; memcpy(keep, audit_first, sizeof keep);
+                REQUIRE(held_audit(on ? "㉒c 打包贴图进活表" : "㉒c 负对照 打包贴图进活表") == 0);
+                REQUIRE(tex_swap_storage(b, w) >= 1 && pk->tex == w);
+                bad[on] = held_audit(on ? "㉒c 打包贴图换存储" : "㉒c 负对照 打包贴图换存储");
+                pthread_mutex_lock(&g_smu); void *e = nvn_hm_get(&g_held_ser, &s); acc[on] = e ? (uint64_t)(uintptr_t)e - 1 : 0;
+                g_held_swap_on = 1;
+                ser_map_del_locked(SR_LIVE, &g_by_serial, s);
+                if (!on) { void *x = nvn_hm_del(&g_held_ser, &s); if (x) g_held_bytes -= (uint64_t)(uintptr_t)x - 1; }   // 负对照留下的错账：删掉，后面照常对拍
+                pthread_mutex_unlock(&g_smu);
+                if (!on && bad[0]) { audit_bad--; if (!first0) audit_first[0] = 0; else memcpy(audit_first, keep, sizeof keep); }   // 负对照的对不上不算进全程
+                held_audit(on ? "㉒c 打包贴图出活表" : "㉒c 负对照 出活表（清错账后）");
+            }
+            VERIFY(bad[1] == 0 && acc[1] == wsz && wsz > 0, "㉒c 打包贴图换存储后对拍：对不上 %d、账里这个序号 %llu B（期望 0、新贴图 %llu B）", bad[1], (unsigned long long)acc[1], (unsigned long long)wsz);
+            VERIFY(bad[0] > 0 && acc[0] != wsz, "㉒c 负对照（换存储不改账）：对不上 %d、账里 %llu B（期望 >0、不是新贴图的 %llu B）", bad[0], (unsigned long long)acc[0], (unsigned long long)wsz);
+            VERIFY(audit_bad == 0 && audit_n >= 9 && g_held_mismatch == 0,
+                   "㉒c 在账全程对拍：%u 个节点、对不上 %u 个（期望 ≥9、0）%s%s；生产全扫核对对不上 %llu 次（期望 0）",
+                   audit_n, audit_bad, audit_first[0] ? "，第一处 " : "", audit_first, (unsigned long long)g_held_mismatch);
         }
         // ㉓ 热贴图指纹预建（pool_hot.tsv）：冷贴图建表不预建，被着色器读过一次之后记录指纹；下一轮建表只预建命中的热贴图、冷贴图仍不建，且受内存余量门槛保护
         if (cs) {
