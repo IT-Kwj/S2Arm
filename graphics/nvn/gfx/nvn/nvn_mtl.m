@@ -1480,8 +1480,10 @@ static int big_new(big_pool *b, uintptr_t lo, uintptr_t hi, uintptr_t end) {   /
     // 先解除这段的写保护（脏页跟踪把上传过的贴图存储页设成只读）：零拷贝缓冲建立时范围里只要有只读页，GPU 对整块缓冲的写全部无声丢失（Metal 3 / 4 都是，校验层不报）。
     //   整池缓冲在游戏建池时建、那时还没有页被保护，所以原先没撞上；块是 GPU 首次查到才建，常在本次绘制 / 派发刚上传贴图、设了只读之后（t_nvn_texu_pending --collision）。
     //   解保护走跟踪的宿主写前入口：页记为已写，覆盖到的贴图下次用时照常重传、再设只读；之后的只读只改 CPU 页表，不影响已建好的块
+    gpw_host_write_begin((void *)lo, end - lo);
     dm_guest_write_prepare((void *)lo, end - lo);
     id<MTLBuffer> buf = nocopy_buf((void *)lo, end - lo, nil);
+    gpw_host_write_end((void *)lo, end - lo);   // 解保护不是 CPU 写：同页仍陈旧的 GOB 重上保护、重取戳（零拷贝块已建好，之后的只读不影响它）
     if (!buf) { MLOG("【红】 memory pool %p: the zero-copy chunk over %#lx..%#lx was refused", b->mem, (unsigned long)lo, (unsigned long)end); return -1; }
     if (g_npool == g_cap) { int c = g_cap ? g_cap * 2 : 64; if (!GROW(g_pools, (size_t)c * sizeof *g_pools, "memory pool table")) return -1; g_cap = c; }
     uintptr_t alo = lo < b->lo ? b->lo : lo, ahi = end > b->hi ? b->hi : end;
@@ -1693,11 +1695,13 @@ void nvn_be_pool_cover(const void *mem, uint64_t size, uint64_t need) {
     // 池后那段常是别的池：脏页跟踪把上传过的贴图存储页设成只读（或不可访问），照原样问权限会把自己设的保护当成「没映射」而不扩（按 + 开系统菜单时 GPU 越过池尾 → 缺页停局，D-8Y54）。
     //   先走宿主写前入口解除，同 big_new（连池自己那段：零拷贝缓冲建立时范围里有只读页，GPU 的写会无声丢失）；解除后、问之前别的线程又设上保护的，再来一遍
     int prot = mem_first_prot(lo + size, need - size), mapped = 0;
+    gpw_host_write_begin((void *)lo, need);
     for (int i = 0; i < 4 && !(mapped = mem_rw_mapped(lo, need)); i++) dm_guest_write_prepare((void *)lo, need);
     mapped = mapped || mem_rw_mapped(lo + size, need - size);
     if (!mapped) {
         if (atomic_fetch_add(&said, 1) < 8) MLOG("【红】 memory pool %p+%#llx: a buffer object reaches %#llx past its start, but the memory after the pool is not mapped read-write (page access %d: 0 none, 1 read, 3 read-write, -1 not mapped): not covered, accesses past the pool end stay outside any Metal buffer",
                                                  mem, (unsigned long long)size, (unsigned long long)need, prot);
+        gpw_host_write_end((void *)lo, need);
         return;
     }
     if (big >= 0) {
@@ -1713,9 +1717,11 @@ void nvn_be_pool_cover(const void *mem, uint64_t size, uint64_t need) {
         pthread_mutex_unlock(&g_mu);
         if (atomic_fetch_add(&said, 1) < 8) MLOG("%s memory pool %p+%#llx (in chunks): a buffer object reaches %#llx past its start (page access there was %d): %s", done ? "" : "【红】", mem, (unsigned long long)size, (unsigned long long)need, prot,
                                                  done ? "the pool's address range now covers it" : "the pool is already one whole-pool buffer, not covered");
+        gpw_host_write_end((void *)lo, need);   // 分块池的块之后由 big_new 建，它自己再解保护
         return;
     }
     nvn_be_pool_add(mem, need);
+    gpw_host_write_end((void *)lo, need);   // 缓冲已建好：同页仍陈旧的 GOB 重上保护、重取戳
     if (atomic_fetch_add(&said, 1) < 8) MLOG("memory pool %p+%#llx: a buffer object reaches %#llx past its start; the pool's Metal buffer now covers it (the memory after the pool, as the hardware addresses it; page access there was %d: 0 none, 1 read, 3 read-write)",
                                              mem, (unsigned long long)size, (unsigned long long)need, prot);
 }
@@ -2074,6 +2080,7 @@ static inline unsigned pend_bucket(uint64_t page) { return (unsigned)((page * 0x
 static void pend_reset(void) { g_npend = g_pend_over = g_nupd = g_npnode = g_nwide = g_nsbw = g_sbw_over = g_nsbw_wide = g_npseg = g_pseg_over = g_npzero = 0; if (!++g_pend_gen) { memset(g_pend_hgen, 0, sizeof g_pend_hgen); memset(g_psp, 0, sizeof g_psp); memset(g_sbwp, 0, sizeof g_sbwp); memset(g_sbw_memo, 0, sizeof g_sbw_memo); g_pend_gen = 1; } }
 static void vc_gpu_write(uint64_t dst, uint64_t n);   // kept index ranges under the written range are not trusted again (ix_range)
 static void gpw_clear(uint64_t lo, uint64_t n);   // guest bytes the GPU wrote into memory itself are current again (see gpw_mark)
+static void gpw_host_write_begin(const void *p, uint64_t n); static void gpw_host_write_end(const void *p, uint64_t n);   // the host writes / unprotects guest pages (see gpw_add)
 static int pend_add(uint64_t dst, uint64_t n, int kind) {
     vc_gpu_write(dst, n); gpw_clear(dst, n);
     if (g_pend_over) return -1;
@@ -4380,6 +4387,7 @@ static void alias_take_over(const alias_key *nk) {
 static uint64_t g_alias_orph_cache, g_alias_orph_rw, g_alias_orph_valve, g_alias_orph_cache_b, g_alias_orph_rw_b, g_alias_orph_valve_b;   // released: never GPU-written / GPU-written storage rewritten since / under address pressure (count, bytes)
 static uint64_t res_bytes(id o);
 static int gpw_stale(const uint8_t *mem, uint64_t size, uint64_t **runs, uint64_t *bytes);
+static int gpw_stale_land(const uint8_t *mem, uint64_t size, uint64_t **runs, uint64_t *bytes);   // the stale runs a landing may write (see GPW_CPU)
 static const s2a_lowva_api *g_orph_lv; static int g_orph_lv_me; static int64_t g_orph_noted;   // the low-region ledger (NULL: unit tests / replay), our user number, the bytes noted to it
 static int alias_orph_cand(uint32_t i, CFSetRef held, alias_key *k) {   // caller holds g_smu: entry i is unreferenced, idle, not display / video
     if (!nvn_hm_val_at(&g_alias, i) || CFSetContainsValue(held, nvn_hm_val_at(&g_alias, i))) return 0;
@@ -6516,7 +6524,14 @@ static int mem_any_touched(const uint8_t *p, uint64_t n) {
 //   rewritten. What does not: finalizing / re-creating a pool or texture over the memory, a CPU flush, another texture's description of it (none of these changes the bytes,
 //   so on the Switch they still hold the GPU's write). Linear and buffer textures are not marked: they live on the pool buffer, GPU writes land in guest memory.
 // DM_NVN_STALE_FILL=1 takes stale bytes as before (A/B only)
-typedef struct { uint64_t bits[8]; uint64_t h[512]; } gpw_blk;   // 256 KB of guest memory: 512 GOBs; bit = stale, h = span_hash of its bytes when marked
+typedef struct { uint64_t bits[8]; uint64_t h[512], st[512]; } gpw_blk;   // 256 KB of guest memory: 512 GOBs; bit = stale, h = span_hash of its bytes when marked, st = write-tracking stamp then (below)
+// 落回 = 晚到的 GPU 写。Switch 上 GPU 写完、游戏才写的字节，内存里留游戏的（#3266 D-GQGC：贴图放掉后游戏把这段复用成 Havok 数据，落回把旧像素盖了上去，
+//   修补读到坏偏移）。按内容哈希核不出「游戏写入与记账时相同的字节」（常见：全 0），也核不出「核过之后、写回之前」游戏才写的。
+//   所以记账时给 GOB 所在页上写保护、取写跟踪戳（st）；之后 CPU 写那一页必经缺页、页的写代号前移。落回只写戳后没被 CPU 写过的页上的 GOB，
+//   每段写回前再核一次。页是 16 KB：同页别处被写也算（宁可这块不落、留在 Metal 贴图里，不盖游戏数据）。查出来的记成 GPW_CPU，直到再被 GPU 写、重新记账。
+//   宿主自己写 / 解保护游戏内存（落回写回、建零拷贝缓冲前解保护）也会前移页代号：前后用 gpw_host_write_begin / _end 包住，之前先把已被 CPU 写过的记成 GPW_CPU，
+//   之后给同页仍陈旧的重上保护、重取戳。st = 0：这段内存没有写跟踪（远端池等），只按内容核。
+enum { GPW_CPU = UINT64_MAX };
 typedef struct { uint64_t gen; uint32_t n; uint64_t bits[]; } gpw_dd;   // a texture's subresources (level × layer) already marked whole since generation gen
 static nvn_hmap g_gpw = {.klen = 8}, g_gpw_ser = {.klen = 8};   // guest address >> 18 → gpw_blk *; serial → gpw_dd *
 static pthread_mutex_t g_gpw_mu = PTHREAD_MUTEX_INITIALIZER; static uint64_t g_gpw_skips, g_gpw_gen = 1; static _Atomic uint64_t g_gpw_nblk;
@@ -6542,7 +6557,9 @@ static uint64_t gob_hash_w(gob_win *w, uint64_t g, uint64_t ge) {   // = gob_has
     return span_hash(h, 512);
 }
 static void gpw_add(void *u, uint64_t lo, uint64_t hi) {   // under g_gpw_mu; u = the texture's storage base: [lo, hi) are offsets from it
-    uint64_t base = (uint64_t)(uintptr_t)u, u0 = g_gob_untouched; gob_win w = gob_win_new();
+    uint64_t base = (uint64_t)(uintptr_t)u, u0 = g_gob_untouched, st = 0; gob_win w = gob_win_new();
+    const void *m = (const void *)(uintptr_t)(base + lo);
+    if (hi > lo && nvn_dirty_span(m, hi - lo)) { nvn_dirty_protect(m, hi - lo); st = nvn_dirty_now(); }   // 先上保护再取戳（同上传）：戳之后的 CPU 写都查得到
     // Under g_gpw_mu the 512 entries of a block share one map lookup.
     // Their hashes and page access checks remain independent.
     for (uint64_t g = (base + lo) >> 9, ge = (base + hi + 511) >> 9; g < ge;) {
@@ -6552,7 +6569,7 @@ static void gpw_add(void *u, uint64_t lo, uint64_t hi) {   // under g_gpw_mu; u 
         for (; g < stop; g++) {
             unsigned i = (unsigned)(g & 511);
             b->bits[i >> 6] |= 1ull << (i & 63);
-            b->h[i] = gob_hash_w(&w, g, ge);
+            b->h[i] = gob_hash_w(&w, g, ge); b->st[i] = st;
         }
     }
     if (g_gob_untouched != u0) { uint64_t k = ++g_gob_untouched_n;
@@ -6590,6 +6607,60 @@ static void gpw_clear(uint64_t lo, uint64_t n) {   // this backend's GPU wrote g
     }
     pthread_mutex_unlock(&g_gpw_mu);
 }
+// 记账之后 CPU 写过这个 GOB 所在的页（under g_gpw_mu）：写过的记成 GPW_CPU。c 缓存上一页的结果（同页同戳的 GOB 连着走）
+typedef struct { uintptr_t pg; uint64_t st; int w; } gpw_wc;
+static int gpw_cpu_wrote(gpw_wc *c, gpw_blk *b, unsigned i, uint64_t g) {
+    const uint64_t st = b->st[i];
+    if (st == GPW_CPU) return 1;
+    if (!st) return 0;
+    const uintptr_t a = (uintptr_t)(g << 9), pg = a & ~(uintptr_t)(nvn_dirty_page_size() - 1);
+    if (c->pg != pg || c->st != st) { c->pg = pg; c->st = st; c->w = nvn_dirty_since((const void *)a, 512, st); }
+    if (c->w) { b->st[i] = GPW_CPU; g_gpw_gen++; }   // 代号前移：整级记账（gpw_dd）不再跳过，下一次 GPU 写重新记账、重取戳，照常落回
+    return c->w;
+}
+// 落回前的末次核对：从 p 起连续多少字节仍可写回（GOB 仍陈旧、戳后没被 CPU 写过）。0 = 第一个 GOB 就不能写
+static uint64_t gpw_land_ok(const uint8_t *p, uint64_t n) {
+    const uint64_t a = (uint64_t)(uintptr_t)p, e = a + n; uint64_t g = a >> 9;
+    gpw_wc c = {1, 0, 0};
+    pthread_mutex_lock(&g_gpw_mu);
+    gpw_blk *b = NULL; uint64_t bk = UINT64_MAX;
+    for (; g < (e + 511) >> 9; g++) {
+        uint64_t k = g >> 9; unsigned i = (unsigned)(g & 511);
+        if (k != bk) { bk = k; b = nvn_hm_get(&g_gpw, &k); }
+        if (!b || !(b->bits[i >> 6] >> (i & 63) & 1) || gpw_cpu_wrote(&c, b, i, g)) break;
+    }
+    pthread_mutex_unlock(&g_gpw_mu);
+    return MIN(e, MAX(a, g << 9)) - a;
+}
+// 宿主写 / 解保护 [p, p + n) 所在的页：之前（begin）先把这些页上已被 CPU 写过的陈旧 GOB 记成 GPW_CPU，之后（end）给其余仍陈旧的重上保护、重取戳。
+//   begin 与宿主写之间、宿主写与 end 之间游戏若写了同页，查不出（微秒级）
+static void gpw_host_pages(const void *p, uint64_t n, int end) {
+    if (!n || !atomic_load_explicit(&g_gpw_nblk, memory_order_relaxed)) return;
+    const uintptr_t pg = nvn_dirty_page_size(), lo = (uintptr_t)p & ~(pg - 1), hi = ((uintptr_t)p + n + pg - 1) & ~(pg - 1);
+    gpw_wc c = {1, 0, 0}; uintptr_t r0 = 0, r1 = 0; int any = 0;
+    pthread_mutex_lock(&g_gpw_mu);
+    for (int pass = 0; pass < (end ? 2 : 1); pass++) {   // end：第一趟按页合段上保护，取戳，第二趟写戳
+        const uint64_t st = pass ? nvn_dirty_now() : 0;
+        for (uintptr_t q = lo; q < hi; q += pg) {
+            int stale = 0;
+            gpw_blk *b = NULL; uint64_t bk = UINT64_MAX;
+            for (uint64_t g = q >> 9; g < (q + pg) >> 9; g++) {
+                uint64_t k = g >> 9; unsigned i = (unsigned)(g & 511);
+                if (k != bk) { bk = k; b = nvn_hm_get(&g_gpw, &k); }
+                if (!b || !(b->bits[i >> 6] >> (i & 63) & 1) || !b->st[i] || b->st[i] == GPW_CPU) continue;
+                if (!end) { gpw_cpu_wrote(&c, b, i, g); continue; }
+                if (pass) b->st[i] = st; else stale = 1;
+            }
+            if (!end || pass) continue;
+            if (stale && r1 == q) r1 = q + pg;
+            else if (stale) { if (r1 > r0) nvn_dirty_protect((const void *)r0, r1 - r0); r0 = q; r1 = q + pg; any = 1; }
+        }
+        if (end && !pass) { if (r1 > r0) nvn_dirty_protect((const void *)r0, r1 - r0); if (!any) break; }
+    }
+    pthread_mutex_unlock(&g_gpw_mu);
+}
+static void gpw_host_write_begin(const void *p, uint64_t n) { gpw_host_pages(p, n, 0); }
+static void gpw_host_write_end(const void *p, uint64_t n) { gpw_host_pages(p, n, 1); }
 // The storage bytes of a texel rectangle of a level at GOB precision (tex_rect_bytes gives whole block rows; a block is 2^tileH GOBs stacked vertically): fn(lo, hi) per run
 static void tex_rect_gobs(const tex_t *t, unsigned l, unsigned layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, range_fn fn, void *u) {
     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh); unsigned nl = t->d.levels ? t->d.levels : 1; if (!bpb || 64 % bpb || l >= nl) return;
@@ -6705,6 +6776,7 @@ static int bcal_level_ok(const tex_t *w, const tex_t *t, unsigned l) {
     return l ? tw == MAX(w->d.width >> l, 1u) && th == MAX(w->d.height >> l, 1u) : tw == w->d.width && th == w->d.height;
 }
 static int gpw_stale(const uint8_t *mem, uint64_t size, uint64_t **runs, uint64_t *bytes);
+static int gpw_stale_land(const uint8_t *mem, uint64_t size, uint64_t **runs, uint64_t *bytes);   // the stale runs a landing may write (see GPW_CPU)
 // t（块压缩）的存储有可按字节同步过来、且之后没被 CPU 改写的 GPU 写（tex_cpu_content）：CPU 后来写进的（游戏把这段存储换给了从文件读的贴图）照旧按 CPU 写过的上传
 static int bcal_has(const tex_t *t) {
     if (!atomic_load_explicit(&g_bcal_n, memory_order_relaxed) || !t->mem || !fmt_compressed(t->d.format)) return 0;
@@ -6886,10 +6958,10 @@ static int gpw_bounds(const uint8_t *mem, uint64_t size, uint64_t *begin, uint64
 }
 
 // The stale runs of [mem, mem + size) as offsets (malloc'd pairs, the caller frees), after dropping GOBs whose bytes changed since they were marked (current again); returns the run count, *bytes their total
-static int gpw_stale(const uint8_t *mem, uint64_t size, uint64_t **runs, uint64_t *bytes) {
+static int gpw_stale_x(const uint8_t *mem, uint64_t size, uint64_t **runs, uint64_t *bytes, int land) {
     uint64_t a = (uint64_t)(uintptr_t)mem, e = a + size, *r = NULL; int n = 0, cap = 0; *runs = NULL; *bytes = 0;
     if (!atomic_load_explicit(&g_gpw_nblk, memory_order_relaxed)) return 0;
-    pthread_mutex_lock(&g_gpw_mu); gob_win w = gob_win_new();
+    pthread_mutex_lock(&g_gpw_mu); gob_win w = gob_win_new(); gpw_wc c = {1, 0, 0};
     for (uint64_t g = a >> 9, ge = (e + 511) >> 9; g < ge;) {
         uint64_t k = g >> 9, stop = MIN(ge, (k + 1) << 9);
         gpw_blk *b = nvn_hm_get(&g_gpw, &k);
@@ -6899,6 +6971,7 @@ static int gpw_stale(const uint8_t *mem, uint64_t size, uint64_t **runs, uint64_
             unsigned i = (unsigned)(g & 511);
             uint64_t mask = 1ull << (i & 63);
             if (!(b->bits[i >> 6] & mask)) continue;
+            if (land && gpw_cpu_wrote(&c, b, i, g)) continue;   // 仍陈旧（Metal 贴图里的是 GPU 内容），但这段游戏已写过：不落
             if (gob_hash_w(&w, g, ge) != b->h[i]) {
                 b->bits[i >> 6] &= ~mask;
                 removed++;
@@ -6913,6 +6986,8 @@ static int gpw_stale(const uint8_t *mem, uint64_t size, uint64_t **runs, uint64_
     }
     pthread_mutex_unlock(&g_gpw_mu); *runs = r; return n;
 }
+static int gpw_stale(const uint8_t *mem, uint64_t size, uint64_t **runs, uint64_t *bytes) { return gpw_stale_x(mem, size, runs, bytes, 0); }
+static int gpw_stale_land(const uint8_t *mem, uint64_t size, uint64_t **runs, uint64_t *bytes) { return gpw_stale_x(mem, size, runs, bytes, 1); }
 // A texture's content is in the guest's bit order (what its packed-format swizzle is for, nvn_fmt_to_mtl): built on the pool buffer (tex_linear), packaged (NvPkg), or holding only
 //   what was taken from its storage — no GPU write on record over its bytes (the write ledger, gpw_stale). Anything the GPU wrote into it is in Metal's order
 static int tex_guest_order(const tex_t *t, id<MTLTexture> base) {
@@ -7043,8 +7118,9 @@ static void alias_wb_drain(int wait) {
             const pool_t *p = (const pool_t *)(uintptr_t)k.pool;
             if (g_alias_pool_drop_gen == gen0 && p && p->mem && (uint64_t)k.off + L.size <= p->size) {
                 uint8_t *dst = p->mem + k.off;
-                uint64_t *runs = NULL, sb = 0; int nr = gpw_stale(dst, L.size, &runs, &sb); free(runs);
-                if (nr > 0 && sb == L.size) {   // entire texture is still GPU-written and untouched by CPU: write back without clobbering any CPU writes
+                uint64_t *runs = NULL, sb = 0; int nr = gpw_stale_land(dst, L.size, &runs, &sb); free(runs);
+                if (nr > 0 && sb == L.size) gpw_host_write_begin(dst, L.size);
+                if (nr > 0 && sb == L.size && gpw_land_ok(dst, L.size) == L.size) {   // entire texture is still GPU-written and untouched by CPU: write back without clobbering any CPU writes
                     size_t o2 = off; int swz_ok = 1;
                     for (unsigned ly = 0; ly < layers && swz_ok; ly++) for (unsigned lv = 0; lv < nl && swz_ok; lv++) {
                         uint32_t rb, rows, slices, bpb; uint64_t base; unsigned th, td;
@@ -7053,6 +7129,7 @@ static void alias_wb_drain(int wait) {
                         o2 += (size_t)rb * (size_t)rows * (size_t)slices;
                     }
                     if (swz_ok) { gpw_clear((uint64_t)(uintptr_t)dst, L.size); g_alias_orph_wb_ok++; g_alias_orph_wb_b += L.size; }
+                    gpw_host_write_end(dst, L.size);
                 }
             }
             pthread_mutex_unlock(&g_wb_mu);
@@ -7186,7 +7263,7 @@ static void land_finish(land_job *j, int ok) {
                 unsigned first = L[i].first, past = L[i].count ? first + L[i].count : layers;
                 uint64_t start = TL.layer_size * first, span = L[i].count ? TL.layer_size * L[i].count : TL.size;
                 uint8_t *dst = p->mem + k.off; uint64_t *runs = NULL, sb = 0;
-                int nr = gpw_stale(dst + start, span, &runs, &sb), swz = 1;
+                int nr = gpw_stale_land(dst + start, span, &runs, &sb), swz = 1;
                 // 读游戏内存走安全拷、写回只落整段可读的过期字节（12-05 D-G6MA 电车 GO iPad：游戏把窗口里一页改成不可访问（--- / 最大 rwx，这款一局解除物理映射 7.9 万次），
                 //   原先整段 memcpy 读它，提交线程 SIGBUS 在 gpu_land_eager。同 tex_src 一族 #b5a081 / #a4a895 / #f83b30：宿主读客体存储前先按当前权限判可读）
                 if (nr) {
@@ -7245,11 +7322,23 @@ static void land_finish(land_job *j, int ok) {
                                 }
                                 nbytes = (uint64_t)(end - lo);
                             }
+                            gpw_host_write_begin(dst + a, nbytes);
+                            const uint64_t ok = gpw_land_ok(dst + a, nbytes);   // 末次核对：核过之后游戏才写的（或别处已写回的）GOB 不盖
+                            if (ok < nbytes) {
+                                conflicted = 1;
+                                if (!ok) {
+                                    if (j->async) pthread_mutex_unlock(&g_smu);
+                                    a += MIN(e - a, 512 - ((uint64_t)(uintptr_t)(dst + a) & 511));
+                                    continue;
+                                }
+                                nbytes = ok;
+                            }
                             dm_guest_write_prepare(dst + a, nbytes);
                             uint64_t q5 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                             memcpy(dst + a, tmp + a, nbytes);
                             uint64_t q6 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                             gpw_clear((uint64_t)(uintptr_t)dst + a, nbytes);
+                            gpw_host_write_end(dst + a, nbytes);
                             // 中间若有新别名写入，暂存的整段指纹包含了实际未写回的字节，必须丢掉。
                             if (pages && !conflicted && a + nbytes == e) {
                                 land_publish_pages_locked(j, pages); pages = NULL;

@@ -626,7 +626,7 @@ static void test_eager_land(void) {
     g_eager_off = 0;
 }
 
-// ⑬ #3266 D-GQGC：GPU 写进贴图、还没落回游戏内存，游戏就放掉贴图、把这段内存复用成别的数据并写入。Switch 上 GPU 的写在前、游戏的写在后，
+// ⑭ #3266 D-GQGC：GPU 写进贴图、还没落回游戏内存，游戏就放掉贴图、把这段内存复用成别的数据并写入。Switch 上 GPU 的写在前、游戏的写在后，
 //   内存里留的是游戏的新数据；我们的落回是晚到的 GPU 写，不能盖到游戏后写的字节上。
 //   A = 64×64 RGBA8（存储 16384 字节，原为 0）清成 0x5A、提交做完，随即 Finalize（游戏放掉）。期望按 Switch 语义手写：
 //   0 游戏在落回途中（读回已做完、写回之前）往这段写 0xC3：16384 字节全是 0xC3
@@ -662,9 +662,9 @@ static void test_land_after_reuse(void) {
         nvn_be_set_frame(3002 + 10 * (uint64_t)pass); begin_cmd(); submit_cmd(); nvn_be_land_drain();   // 再一帧：之后的落回也不能盖
         size_t n5a = 0, nc3 = 0, n0 = 0;
         for (size_t i = 0; i < size; i++) { n5a += memory[off + i] == 0x5A; nc3 += memory[off + i] == 0xC3; n0 += memory[off + i] == 0; }
-        if (pass == 0) CHECK(reuse_done && nc3 == size, "⑬ 落回途中游戏复用写 0xC3：写入 %d 次，0xC3 %zu 个、0x5A %zu 个（期望 1 / %zu / 0）", reuse_done, nc3, n5a, size);
-        else if (pass == 1) CHECK(n0 == size, "⑬ 落回前游戏复用写入与原字节相同的 0：0 有 %zu 个、0x5A %zu 个（期望 %zu / 0）", n0, n5a, size);
-        else CHECK(n5a == size, "⑬ 负对照（游戏不写）：放掉后照样落回，0x5A %zu 个（期望 %zu）", n5a, size);
+        if (pass == 0) CHECK(reuse_done && nc3 == size, "⑭ 落回途中游戏复用写 0xC3：写入 %d 次，0xC3 %zu 个、0x5A %zu 个（期望 1 / %zu / 0）", reuse_done, nc3, n5a, size);
+        else if (pass == 1) CHECK(n0 == size, "⑭ 落回前游戏复用写入与原字节相同的 0：0 有 %zu 个、0x5A %zu 个（期望 %zu / 0）", n0, n5a, size);
+        else CHECK(n5a == size, "⑭ 负对照（游戏不写）：放掉后照样落回，0x5A %zu 个（期望 %zu）", n5a, size);
     }
     g_eager_off = 0;
 }
