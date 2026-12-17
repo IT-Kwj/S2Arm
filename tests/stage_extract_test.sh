@@ -350,6 +350,23 @@ cp $T/repo/graphics/tools/shbake/ue3pkg.py $T/ue3pkg.keep; echo 'raise SystemExi
 o=$(S 2>&1); r=$?
 ck "⑮ 判不了（ue3pkg.py need 退 2）→ 报红退出（rc=${r}），不当没有" '[ $r != 0 ] && [[ "$o" == *判\ UE3\ 式包失败* ]]'
 cp $T/ue3pkg.keep $T/repo/graphics/tools/shbake/ue3pkg.py; (cd $T/repo && git -c user.email=t@t -c user.name=t commit -qam u3-back)
+# ⑯ 判定结果按游戏输入键 + ue3pkg.py 哈希记在根外（$S2A_ROOTS/.ue3-need/）：第一次扫 1 次并记下，之后（热出包 / 只算键）扫 0 次、键不变
+#   期望按规则手写：扫没扫用 S2A_PYTHON 包装数「ue3pkg.py need」调用次数（12-17：大款冷页缓存一次 19.4 秒，原先每次出包都付）
+#   包装照抽取阶段自己的取法转给原解释器（S2A_PYTHON / S2A_PY / tools/machine.sh）：键里有解释器与 lz4 / numpy 版本，换成别的 python3 键就变（12-17 门禁机设了自己的解释器，⑯ 因此红过）
+U3REAL=${S2A_PYTHON:-${S2A_PY:-$(bash "$T/repo/tools/machine.sh" get S2A_PY 2> /dev/null)}}; U3REAL=${U3REAL:-python3}
+printf '#!/bin/bash\ncase "${1:-}" in */ue3pkg.py) echo need >> %s;; esac\nexec %q "$@"\n' "$T/u3calls" "$U3REAL" > $T/u3py; chmod +x $T/u3py
+u3n() { : > $T/u3calls; S2A_PYTHON=$T/u3py "$@" > $T/u3.log 2>&1; grep -c need $T/u3calls; }
+u3k() { : > $KS; S2A_STAGE_KEYS=$KS u3n S; }
+rm -rf $T/roots/.ue3-need
+n0=$(u3k); kq=$(cut -f2 $KS); r0=$(cat $T/roots/.ue3-need/* 2>/dev/null)
+n1=$(u3k); kq1=$(cut -f2 $KS)
+ck "⑯ 只算键：第一次扫 1 次（${n0}）记下「有」（${r0}）、再算扫 0 次（${n1}）；两次键都同 ⑮（$kq / $kq1 = ${kd}）" '[ "$n0" = 1 ] && [ "$r0" = 0 ] && [ "$n1" = 0 ] && [ "$kq" = "$kd" ] && [ "$kq1" = "$kd" ]'
+n2=$(u3n S)
+ck "⑯ 冷出包（键没命中）：判键扫 0 次，只剩键没命中才走的解码器判据 pack/decoder_need.sh 扫 1 次（${n2}）" '[ "$n2" = 1 ]'
+n3=$(u3n S); o3=$(cat $T/u3.log)
+ck "⑯ 热出包：扫 0 次（${n3}）、判跳过" '[ "$n3" = 0 ] && [[ "$o3" == *现行已是抽取* ]]'
+kh=$(u3k > /dev/null; cut -f2 $KS); u3edit c; n4=$(u3k); kc2=$(cut -f2 $KS)
+ck "⑯ ue3pkg.py 一改，记录失效：再算扫 1 次（${n4}）、键变（$kh → ${kc2}）" '[ "$n4" = 1 ] && [ -n "$kh" ] && [ "$kh" != "$kc2" ]'
 [ -n "${KEEP:-}" ] || _root_rm $T   # 现行 RomFS 存储整棵只读，裸 rm -rf 删不掉（pack/roots.sh）
 # KF 清单里的每个文件在本仓库真实存在（10-25：清单里留着已删掉的 s2a_progress.py，夹具照清单造假文件、单测照绿，main 上抽取阶段取不到对象号、所有正式包退成纯通用）
 KF=$(sed -n '/^KF="/,/"$/p' "$H/pack/stage_extract.sh" | tr -d '"' | sed 's/^KF=//')

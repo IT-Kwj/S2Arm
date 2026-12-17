@@ -54,9 +54,18 @@ RTO=; [ "${S2A_DIRECT_RUNTIME_ONLY:-0}" = 1 ] && RTO='
 runtime-only'
 # 按块 Oodle 压缩的 UE3 式包（12-17 #3288）：graphics/tools/shbake/ue3pkg.py 在 extract.tsv 归「外」，只在本款 RomFS 真有这种包时把它的内容哈希并进键——
 #   别的游戏键与原先逐字节相同（它对认不出这种包的游戏不改产物；nxsh_extract.py / decoder_need.sh / 本脚本为接它改的那几行登记在 equiv.tsv）
-U3=; "$VPY" "$R/graphics/tools/shbake/ue3pkg.py" need "$CUR/romfs" > /dev/null; case $? in
+#   判一次要读遍 RomFS 每个文件的头（大款十几秒），结果只取决于 RomFS 内容与 ue3pkg.py：按游戏输入键 KR（本阶段判跳过用的同一把键）+ ue3pkg.py 哈希
+#   记在产物根外 $S2A_ROOTS/.ue3-need/（同游戏输入键自己的根外记录 .resource-input-cache/，只算键模式也写），键命中的热出包不再扫
+U3S=$(shasum -a 256 < "$R/graphics/tools/shbake/ue3pkg.py" | cut -c1-16); U3C="$(dirname "$CUR")/.ue3-need/$KR-$U3S"
+U3=; case $(cat "$U3C" 2> /dev/null) in 0|1) U3R=$(cat "$U3C");; *)
+  "$VPY" "$R/graphics/tools/shbake/ue3pkg.py" need "$CUR/romfs" > /dev/null; U3R=$?
+  case $U3R in 0|1)
+    if mkdir -p "${U3C%/*}" && echo $U3R > "$U3C.$$" && mv -f "$U3C.$$" "$U3C"; then :; else echo "【黄】$G UE3 式包判定结果没记下（${U3C}），下次出包会再扫一遍"; fi;;
+  esac;;
+esac
+case $U3R in
   0) U3="
-ue3pkg-$(shasum -a 256 < "$R/graphics/tools/shbake/ue3pkg.py" | cut -c1-16)";;
+ue3pkg-$U3S";;
   1) ;;
   *) echo "【红】$G 判 UE3 式包失败（graphics/tools/shbake/ue3pkg.py need）"; exit 1;;
 esac
