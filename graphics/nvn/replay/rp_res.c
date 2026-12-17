@@ -1021,8 +1021,11 @@ static int g_zero_cube_logged;
 // 声明与实际目标不符的组合（声明目标、实际目标、宽×高×深）：每种首次打一行，最多记 16 种（#1810）；持 g_rmu；换局清零。
 static struct { int want, have; uint32_t w, h, d; } g_mm_seen[16]; static int g_mm_n;
 void rp_decl_where(int stage, int slot, const uint8_t key[8]) {
-    g_rtls.decl_stage_not = ~stage; g_rtls.decl_slot_not = ~slot;
-    if (key) memcpy(g_rtls.decl_key, key, 8); else memset(g_rtls.decl_key, 0, 8);
+    rp_decl_where_ctx(res_tls(), stage, slot, key);
+}
+void rp_decl_where_ctx(struct rp_res_tls *tl, int stage, int slot, const uint8_t key[8]) {
+    tl->decl_stage_not = ~stage; tl->decl_slot_not = ~slot;
+    if (key) memcpy(tl->decl_key, key, 8); else memset(tl->decl_key, 0, 8);
 }
 static int mismatch_pair_new(int want, int have, const tex_t *t) {
     int fresh = 0;
@@ -3679,7 +3682,8 @@ static nvn_gpu_view view_by_id_decl_raw(int id, uint8_t dtt, uint8_t dcls, int e
 // 一笔里取视图 / 采样器能不能整段沿用上一笔（nvk_draw_same）：跟踪窗口里只要有一次取法不归备忘管，就不沿用；归备忘管的，沿用的前提就是备忘的前提
 //   （登记 / 序号 / 备忘 / 内容四个代号没变；CPU 内容的还要写代号、日志序号、映射代号、段没变），并且照备忘命中那样把表里的视图标成本轮已交出
 static uint64_t vt_lser(int *settled) { *settled = 1; return nvn_dirty_log_serial ? nvn_dirty_log_serial(settled) : 0; }   // 缺页时先追加日志、后推代际：只比写代号会在空窗里说「没变」
-void rp_view_track_begin(void) {
+void rp_view_track_begin(void) { (void)rp_view_track_begin_ctx(); }
+struct rp_res_tls *rp_view_track_begin_ctx(void) {
     struct rp_res_tls *const tl = res_tls();
     tl->vt.on = 1; tl->vt.bad = tl->vt.cpu = tl->vt.n = tl->vt.used_prebind = 0;
     tl->up_all_late_proven = 1; tl->up_min_prev_clean_ser = UINT64_MAX; tl->up_min_ev_ser = UINT64_MAX;
@@ -3691,6 +3695,7 @@ void rp_view_track_begin(void) {
     tl->vt.dnow = nvn_dirty_now();
     tl->vt.dmap = nvn_dirty_mapping_generation();
     tl->vt.seg = rp_seg_serial();
+    return tl;
 }
 static void vt_view(struct rp_res_tls *tl, int slot, int cpu) { if (!tl->vt.on) return; tl->vt.cpu |= cpu; if (slot < 0) return; if (tl->vt.n == 64) { tl->vt.bad = 1; return; } tl->track_slots[tl->vt.n++] = slot; }
 static void vt_bad(struct rp_res_tls *tl) { if (tl->vt.on) tl->vt.bad = 1; }
@@ -3699,8 +3704,8 @@ void rp_view_track_note(int cpu) {   // 登记视图（不在 g_vf 表里，同�
     if (tl->vt.on) tl->vt.used_prebind = 1;
     vt_view(tl, -1, cpu);
 }
-int rp_view_track_end(struct rp_view_track *out) {   // 返回 1 = 这一段可以给下一笔沿用
-    struct rp_res_tls *const tl = res_tls();
+int rp_view_track_end(struct rp_view_track *out) { return rp_view_track_end_ctx(res_tls(), out); }
+int rp_view_track_end_ctx(struct rp_res_tls *tl, struct rp_view_track *out) {   // 返回 1 = 这一段可以给下一笔沿用
     const int was_on = tl->vt.on;
     tl->vt.on = 0; out->ok = 0; if (tl->vt.bad) return 0;
     if (!was_on) return 0;
@@ -3733,7 +3738,9 @@ int rp_view_track_reuse(const struct rp_view_track *t) {   // 钉住窗口里调
            __atomic_load_n(&g_sample_content, __ATOMIC_SEQ_CST) == tl->vm_key[3];   // 先立记号、再核四个作废代号（同备忘命中并覆盖采样器 / 登记 / 存储 / 异步落回与中止）
 }
 nvn_gpu_view rp_view_by_id_decl(int id, uint8_t dtt, uint8_t dcls, int elem, nvn_gpu_cmd c, tex_t *t_out) {
-    struct rp_res_tls *const tl = res_tls();
+    return rp_view_by_id_decl_ctx(res_tls(), id, dtt, dcls, elem, c, t_out);
+}
+nvn_gpu_view rp_view_by_id_decl_ctx(struct rp_res_tls *tl, int id, uint8_t dtt, uint8_t dcls, int elem, nvn_gpu_cmd c, tex_t *t_out) {
 #ifdef S2A_TEST_TREG_SCRUB
     rp_test_scalar_lookup(0);
 #endif
@@ -4207,8 +4214,7 @@ static nvn_gpu_samp samp_memo_narrow(struct rp_res_tls *tl, struct samp_memo *e,
     return s;
 }
 
-nvn_gpu_samp rp_samp_for_tex(int sid, int tid) {
-    struct rp_res_tls *const tl = res_tls();
+static nvn_gpu_samp samp_for_tex_ctx(struct rp_res_tls *tl, int sid, int tid) {
     int plain;
     if (!view_memo_on() || !__atomic_load_n(&g_pin_depth, __ATOMIC_ACQUIRE)) {
         vt_bad(tl);
@@ -4228,6 +4234,7 @@ nvn_gpu_samp rp_samp_for_tex(int sid, int tid) {
     return s;
 }
 
+nvn_gpu_samp rp_samp_for_tex(int sid, int tid) { return samp_for_tex_ctx(res_tls(), sid, tid); }
 nvn_gpu_samp rp_sampler_for_query(void) {
     pthread_mutex_lock(&g_rmu);
     if (!g_query_sampler) {
@@ -4260,11 +4267,11 @@ uint64_t rp_const_samp_default_count(void) { return atomic_load(&g_cs_default); 
 //   登记了但后端建不出的、默认采样器也建不出的仍返回 NULL，由调用方具名跳过。组合句柄、分离采样器、贴图数组与类型 3 句柄同一口径。
 static _Atomic uint64_t g_samp_default;   // 各口径合计：号没登记、绑了默认采样器的次数（信息计数；换局清零）
 uint64_t rp_samp_default_count(void) { return atomic_load(&g_samp_default); }
-static nvn_gpu_samp samp_or_default(int sid, int tid, int *defaulted) {
-    nvn_gpu_samp s = rp_samp_for_tex(sid, tid);
+static nvn_gpu_samp samp_or_default(struct rp_res_tls *tl, int sid, int tid, int *defaulted) {
+    nvn_gpu_samp s = samp_for_tex_ctx(tl, sid, tid);
     *defaulted = 0;
     if (s) return s;
-    vt_bad(res_tls());
+    vt_bad(tl);
     pthread_mutex_lock(&g_rmu);
     const int unregistered = sid < 0 || sid >= g_nsreg || !g_sreg[sid].ok;
     const int nreg = g_nsreg;
@@ -4278,10 +4285,11 @@ static nvn_gpu_samp samp_or_default(int sid, int tid, int *defaulted) {
     }
     return s;
 }
-nvn_gpu_samp rp_samp_or_default(int sid, int tid) { int d; return samp_or_default(sid, tid, &d); }
+nvn_gpu_samp rp_samp_or_default_ctx(struct rp_res_tls *tl, int sid, int tid) { int d; return samp_or_default(tl, sid, tid, &d); }
+nvn_gpu_samp rp_samp_or_default(int sid, int tid) { return rp_samp_or_default_ctx(res_tls(), sid, tid); }
 nvn_gpu_samp rp_samp_for_const_handle(int sid, int tid, int pool_base, int pool_n) {
     int defaulted;
-    nvn_gpu_samp s = samp_or_default(sid, tid, &defaulted);
+    nvn_gpu_samp s = samp_or_default(res_tls(), sid, tid, &defaulted);
     if (!s || !defaulted) return s;
     if (atomic_fetch_add(&g_cs_default, 1) == 0) {
         char b[240];

@@ -33,7 +33,7 @@ export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR"
 export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
 . "$repo/android/tests/vk/profile_env.sh"
 export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
-for mode in --off --on; do
+for mode in --off --on --hitch --both; do
     log="$out/$mode.log"
     rc=0
     timeout 90 "$out/test" "$mode" "$out" > "$log" 2>&1 || rc=$?

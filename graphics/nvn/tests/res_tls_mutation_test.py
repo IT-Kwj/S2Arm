@@ -34,7 +34,7 @@ MUTANTS = (
      "_Alignas(64) static struct rp_res_tls g_rtls;", "thread-initial"),
     ("视图槽未解码", "e->slot = tl->vm_slot_plus_one - 1;", "e->slot = tl->vm_slot_plus_one;", "registered-slot"),
     ("视图槽未编码", "tl->vm_slot_plus_one = slot + 1;", "tl->vm_slot_plus_one = slot;", "ring-slot"),
-    ("声明位置未编码", "g_rtls.decl_stage_not = ~stage;", "g_rtls.decl_stage_not = stage;", "thread-location"),
+    ("声明位置未编码", "tl->decl_stage_not = ~stage;", "tl->decl_stage_not = stage;", "thread-location"),
 )
 
 
@@ -46,6 +46,8 @@ def main():
     args = parser.parse_args()
     extra = ["-fsanitize=" + args.sanitizer, "-fno-omit-frame-pointer"] if args.sanitizer else []
     flags = [*FLAGS, *extra, "-Werror"]
+    if not args.baseline:
+        flags += ["-DS2A_REPLAY_LINKED=1"]
     code = subprocess.check_output(["git", "show", f"{args.baseline}:{RES}"], cwd=REPO, text=True) if args.baseline else (REPO / RES).read_text()
     old = ("g_vm_slot", "g_decl_at.stage", "g_decl_at.slot", "t_pin", "g_vm")
     new = ("g_rtls.vm_slot_plus_one - 1", "~g_rtls.decl_stage_not", "~g_rtls.decl_slot_not", "g_rtls.pin", "g_rtls.vm")

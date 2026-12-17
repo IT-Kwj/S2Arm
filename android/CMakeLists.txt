@@ -100,7 +100,7 @@ if(ANDROID)
             native/nvn/nvgr_import_guard.c)
         target_compile_definitions(s2arm_android PRIVATE S2A_ANDROID_VK_BACKEND_NVK=1)
         # S2A_ANDROID_VK_BACKEND_NVN_VK 是历史名，代码里的含义是「不是已删除的 d2r 旧引擎」（vk_device.c 的必需特性表），照旧定义。
-        target_compile_definitions(s2arm_android PRIVATE S2A_ANDROID_VK_ENGINE=1 S2A_ANDROID_VK_BACKEND_NVN_VK=1)
+        target_compile_definitions(s2arm_android PRIVATE S2A_ANDROID_VK_ENGINE=1 S2A_ANDROID_VK_BACKEND_NVN_VK=1 S2A_REPLAY_LINKED=1)
     endif()
     # The JNI ABI this library is built against (native/jni_abi.py over the Java native declarations), a
     # build-time output: a change of either Java source regenerates it before bridge.cpp compiles.
