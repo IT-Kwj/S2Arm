@@ -12,7 +12,27 @@
 #include "direct/jv.h"
 
 #include "nvn/nvn_vk_program_result.h"
+// warp_lanes 按复杂度判、不计时（墙钟上限负载一高就误红）：它是头内 static inline，这里把它调的 jv 入口换成计数壳。
+//   入参覆盖大半个文档的调用（整份 / 整个依赖数组）每次都从头扫一遍：线性实现是常数次，按下标逐项取（12-11 塌陷的平方写法）是 N 次
+static size_t g_jv_big;      // 入参长度 ≥ 它才算一次「整份扫」；0 = 不计
+static int g_jv_big_calls;
+static void jv_count(struct s2a_jv v) { if (g_jv_big && v.n >= g_jv_big) g_jv_big_calls++; }
+static int counted_obj_find(struct s2a_jv o, const char *k, struct s2a_jv *out) { jv_count(o); return s2a_jv_obj_find(o, k, out); }
+static int counted_is_array(struct s2a_jv v) { jv_count(v); return s2a_jv_is_array(v); }
+static int counted_arr_count(struct s2a_jv v) { jv_count(v); return s2a_jv_arr_count(v); }
+__attribute__((unused)) static int counted_arr_item(struct s2a_jv v, int i, struct s2a_jv *out) { jv_count(v); return s2a_jv_arr_item(v, i, out); }
+static int counted_arr_begin(struct s2a_jv v, struct s2a_jv_it *it) { jv_count(v); return s2a_jv_arr_begin(v, it); }
+#define s2a_jv_obj_find counted_obj_find
+#define s2a_jv_is_array counted_is_array
+#define s2a_jv_arr_count counted_arr_count
+#define s2a_jv_arr_item counted_arr_item
+#define s2a_jv_arr_begin counted_arr_begin
 #include "nvn/nvn_vk_warp_lanes.h"
+#undef s2a_jv_obj_find
+#undef s2a_jv_is_array
+#undef s2a_jv_arr_count
+#undef s2a_jv_arr_item
+#undef s2a_jv_arr_begin
 #include "tbuf_spirv_fixtures.h"
 
 static int fails;
@@ -682,18 +702,21 @@ int main(void) {
         struct s2a_jv obj = {"{}", 2}; struct s2a_jv_it it;
         CHECK(s2a_jv_arr_begin(obj, &it) == -1, "jv 顺序遍历：不是数组 -1");
     }
-    {   // warp_lanes 依赖表很长（12-11 塌陷：建一个程序要扫几秒，按下标取是平方）：3 万项、子组宽度那项在最后，取对且 1 秒内
+    {   // warp_lanes 依赖表很长（12-11 塌陷：建一个程序要扫几秒，按下标取是平方）：3 万项、子组宽度那项在最后，取对且整份扫常数次
         const int n = 30000; const char *item = "{\"method\":\"GetCode\",\"arguments\":\"\",\"value\":\"1\",\"source\":\"x\"},";
         size_t cap = (size_t)n * strlen(item) + 512, o = 0; char *json = malloc(cap);
         o += (size_t)snprintf(json + o, cap - o, "{\"schema\":\"s2a-direct-program-v1\",\"content\":{\"bindings\":[],\"dependencies\":[");
         for (int i = 0; i < n; i++) { memcpy(json + o, item, strlen(item)); o += strlen(item); }
         o += (size_t)snprintf(json + o, cap - o, "{\"method\":\"QueryHostSubgroupSize\",\"arguments\":\"\",\"value\":\"16\",\"source\":\"x\"}]}}");
+        g_jv_big = o / 2; g_jv_big_calls = 0;   // 依赖数组占文档 > 99%：整份 / 整个数组都算
         struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
         int got = nvn_vk_program_warp_lanes((const uint8_t *)json, o);
         clock_gettime(CLOCK_MONOTONIC, &t1);
-        double ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6; char msg[160];
-        snprintf(msg, sizeof msg, "warp_lanes 3 万项依赖：期望 16 且 1 秒内，得 %d、%.1f ms", got, ms);
-        printf("%s\n", msg); CHECK(got == 16 && ms < 1000.0, msg); free(json);
+        const int big = g_jv_big_calls; g_jv_big = 0;
+        double ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6; char msg[200];
+        // 期望手算：找 content、找 dependencies、判数组、数项数、开始遍历 = 5 次整份扫（用时 ms 只打印不判）
+        snprintf(msg, sizeof msg, "warp_lanes 3 万项依赖：期望 16、整份扫 ≤ 5 次，得 %d、%d 次（%.1f ms）", got, big, ms);
+        printf("%s\n", msg); CHECK(got == 16 && big <= 5, msg); free(json);
     }
 
     t_link();

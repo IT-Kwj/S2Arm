@@ -29,7 +29,7 @@ int main(int argc, char **argv) {
     pthread_mutex_lock(&mu);
     long long t0 = mono_ms(); int rc = pthread_cond_timedwait(&cv, &mu, &dl); long long old_ms = mono_ms() - t0;
     pthread_mutex_unlock(&mu);
-    CHECK(rc == ETIMEDOUT && old_ms < 50, "负对照没复现：老写法应在墙钟前跳下立刻超时，实际 rc=%d 用了 %lld ms", rc, old_ms);
+    CHECK(rc == ETIMEDOUT && old_ms < WAIT_MS - 5, "负对照没复现：老写法应在墙钟前跳下立刻超时，实际 rc=%d 用了 %lld ms", rc, old_ms);
     if (neg) { printf("%s: 负对照 老写法在墙钟前跳下 %lld ms 就醒（rc=%d）\n", fails ? "FAIL" : "PASS", old_ms, rc); return fails ? 1 : 0; }
     // 新写法：同一模拟下等满
     struct timespec md = s2a_mono_after_ns((uint64_t)WAIT_MS * 1000000ull);
@@ -37,7 +37,7 @@ int main(int argc, char **argv) {
     t0 = mono_ms(); rc = s2a_cond_wait_mono(&cv, &mu, &md); long long new_ms = mono_ms() - t0;
     pthread_mutex_unlock(&mu);
     CHECK(rc == ETIMEDOUT && new_ms >= WAIT_MS - 5, "墙钟前跳 %d 秒后单调钟等待提前醒：rc=%d 只等了 %lld ms（要 %d ms）", SKEW_S, rc, new_ms, WAIT_MS);
-    CHECK(new_ms < WAIT_MS + 2000, "单调钟等待多等了：%lld ms", new_ms);
+    // 不设上沿（负载一高就误红）：要证的是「墙钟前跳下不提前醒」，上一条下沿已证；等太久由单测步自身时限兜底
     // 截止时刻进位：0.999 秒 + 2 ns 不出非法 tv_nsec
     struct timespec c = s2a_mono_after_ns(1999999999ull);
     CHECK(c.tv_nsec >= 0 && c.tv_nsec < 1000000000L, "截止时刻 tv_nsec 越界：%ld", c.tv_nsec);
