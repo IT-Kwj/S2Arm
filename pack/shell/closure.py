@@ -16,6 +16,10 @@ make ios 由 clang / dotnet / Python / cp 等多种进程组成，阶段键的 P
   closure.py csiblings [<仓库根>]          不出壳的静态核对（11-10 v0.2.3 出壳红：单只 Joy-Con 2 新增 runtime/ns2pro/NS2JoyCon.c 没登记，列车没有出壳这一步）：
                                          表里逐文件登记过的目录下，git 跟踪的 C 系文件（.c .m .mm .cpp .h .hpp .inc）必须是「入」「外」或「不」（不编进壳）之一；
                                          没登记的点名、退 1。「不」行只给本核对用，出壳闭包与壳编号都不认它
+  closure.py cincludes [<仓库根>]          不出壳的静态核对（12-17：fix/android-rewrite-gen 让「入」的 runtime/src/pack_apply.c 新 #include "../rewriter/rewrite_gen.h"、没登记，
+                                         入车两层都不出壳，到门禁「iOS 全量编译」才被出壳闭包拦红退回）：从「入」的 C 系文件起，顺着 #include / #import "…"（引号式，
+                                         先按本文件目录、再按仓库根解析到 git 跟踪文件）递归，被引用到、表里没覆盖的点名、退 1。只看出壳（iOS）这一侧会编到的分支：
+                                         #if 里只认表 SHELL_MACROS 的宏（平台宏 + 出壳不定义的单测 / 三方开关），其余宏一律当「可能」两边都算（宁宽不漏）
   closure.py suggest [<仓库根>]           冷出壳后：把被读过的文件收成表行（目录里跟踪文件被读 ≥ 80% 的整目录收成一行，多收只会多重出壳、不会漏）
 
 新依赖只能经由已登记文件的改动引入（加 #include、加源文件都要改已登记的源码 / 构建脚本），而改动必然让那部分重编、新文件被读到，
@@ -186,6 +190,76 @@ def msbuild_implicit(repo, rows):
     return sorted(f for f in hit if not covered(f, rows))
 
 
+# 出壳（iOS，clang）这一侧的宏：值 0 = 没定义，非 0 = 定义成该值。不在表里的宏 → 条件判不了、两边都算（宁宽不漏）
+#   平台宏；S2A_CV_NO_VT 只在单测 runtime/tests/mk/nvn2_codec_avc.mk 里 -D；SPIRV_CROSS_C_API_* 只有 graphics/dsx/Makefile 给 MSL / GLSL 两档
+#   表若与真出壳不符，门禁「iOS 全量编译」的出壳闭包（check）照样兜住，只是晚一步
+SHELL_MACROS = {'__APPLE__': 1, '__ANDROID__': 0, '__OHOS__': 0, '_WIN32': 0, '_MSC_VER': 0, '__linux__': 0, 'S2A_CV_NO_VT': 0,
+                'SPIRV_CROSS_C_API_MSL': 1, 'SPIRV_CROSS_C_API_GLSL': 1, 'SPIRV_CROSS_C_API_HLSL': 0, 'SPIRV_CROSS_C_API_CPP': 0, 'SPIRV_CROSS_C_API_REFLECT': 0}
+
+
+def pp_value(expr):
+    """#if / #elif 条件 → True / False / None（判不了）。认 defined(宏) / defined 宏、表里的宏、数字、&& || ! == != 与括号；别的宏或写法一律判不了"""
+    import re
+    e = re.sub(r'/\*.*?\*/|//.*$', '', expr).strip()
+    if not e: return None
+    bad = []
+    def known(name):
+        if name not in SHELL_MACROS: bad.append(name); return '0'
+        return name
+    e = re.sub(r'\bdefined\s*(?:\(\s*(\w+)\s*\)|\s(\w+))', lambda m: str(int(SHELL_MACROS.get(known(m.group(1) or m.group(2)), 0) != 0)), e)
+    e = re.sub(r'\b[A-Za-z_]\w*\b', lambda m: str(SHELL_MACROS[m.group(0)]) if known(m.group(0)) != '0' else '0', e)
+    if bad or re.search(r'[^0-9\s()!&|=]', e): return None
+    e = re.sub(r'!(?!=)', ' not ', e.replace('&&', ' and ').replace('||', ' or '))
+    try: return bool(eval(e, {'__builtins__': {}}, {}))
+    except Exception: return None
+
+
+def active_includes(text):
+    """引号式 #include / #import 里、出壳（iOS）这一侧可能编到的（条件判不了的两边都算）"""
+    import re
+    out, st = [], []   # st 每层：[父层是否可能活, 本层已有分支确定为真, 本层已有分支判不了, 当前分支可能活]
+    live = True
+    for line in text.splitlines():
+        m = re.match(r'\s*#\s*(\w+)\s*(.*)', line)
+        if not m: continue
+        k, rest = m.group(1), m.group(2)
+        if k in ('if', 'ifdef', 'ifndef'):
+            w = rest.split()[:1]
+            v = pp_value(rest) if k == 'if' else (None if not w or w[0] not in SHELL_MACROS else (SHELL_MACROS[w[0]] != 0) ^ (k == 'ifndef'))
+            st.append([live, v is True, v is None, v is not False]); live = live and v is not False
+        elif k == 'elif' and st:
+            f = st[-1]; v = False if f[1] else pp_value(rest)
+            f[1] |= v is True; f[2] |= v is None; f[3] = v is not False; live = f[0] and f[3]
+        elif k == 'else' and st:
+            f = st[-1]; v = False if f[1] else (None if f[2] else True)
+            f[3] = v is not False; live = f[0] and f[3]
+        elif k == 'endif' and st:
+            live = st.pop()[0]
+        elif k in ('include', 'import') and live:
+            q = re.match(r'"([^"]+)"', rest)
+            if q: out.append(q.group(1))
+    return out
+
+
+def c_includes(repo, rows):
+    """→ {被引用到、表里没覆盖的仓库文件: 引用它的文件}。起点 = 表里「入」的 C 系文件（含「入」目录下的），顺着引号式 include 递归（被引用到的已覆盖文件也接着往下看）"""
+    files = set(tracked(repo))
+    todo = sorted(f for f in files if f.endswith(C_FAMILY) and any(k == '入' and (f == p or f.startswith(p + '/')) for k, p in rows))
+    seen, miss = set(todo), {}
+    while todo:
+        f = todo.pop()
+        try:
+            with open(os.path.join(repo, f), encoding='utf-8', errors='replace') as h: text = h.read()
+        except OSError: continue
+        for inc in active_includes(text):
+            for c in (os.path.normpath(os.path.join(os.path.dirname(f), inc)), os.path.normpath(inc)):
+                if c not in files: continue
+                if c not in seen: seen.add(c); todo.append(c)
+                if not covered(c, rows): miss.setdefault(c, f)
+                break
+    return miss
+
+
 def suggest(repo, seen, frac=0.8):
     files = tracked(repo); seen = set(seen)
     total, hit = {}, {}
@@ -206,13 +280,19 @@ def suggest(repo, seen, frac=0.8):
 
 
 def main(a):
-    if not a or a[0] not in ('mark', 'observed', 'check', 'suggest', 'pyimports', 'csiblings'): print(__doc__, file=sys.stderr); return 2
+    if not a or a[0] not in ('mark', 'observed', 'check', 'suggest', 'pyimports', 'csiblings', 'cincludes'): print(__doc__, file=sys.stderr); return 2
     repo = os.path.abspath(a[1]) if len(a) > 1 else R0
     if a[0] == 'csiblings':
         repo = a[1] if len(a) > 1 else '.'
         miss = c_siblings(repo)
         for f in miss: print(f'【红】{f}：和表里逐文件登记的源码同目录，却没登记（编进壳记「入」，只读不影响产物记「外」，不编进壳记「不」）')
         print(f"壳输入表同目录 C 系核对：{'漏登记 ' + str(len(miss)) + ' 个' if miss else '0 个漏登记'}")
+        return 1 if miss else 0
+    if a[0] == 'cincludes':
+        miss = c_includes(repo, table(repo))
+        for f, by in sorted(miss.items()):
+            print(f'【红】{f}：被「入」的 {by} #include 到（出壳会读），输入表 {TABLE} 却没登记（编进壳记「入」，只读不影响产物记「外」；和加 include 的改动同一笔登记）')
+        print(f"壳输入表 C include 闭包核对：{'漏登记 ' + str(len(miss)) + ' 个' if miss else '0 个漏登记'}")
         return 1 if miss else 0
     if a[0] == 'pyimports':   # 列车上的静态核对（不出壳）：Python 顶层 import 闭包 + MSBuild 隐式读的 Directory.Build.* 两类漏登记
         rows = table(repo); miss = py_imports(repo, rows); implicit = msbuild_implicit(repo, rows)
