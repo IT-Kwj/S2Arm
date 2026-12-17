@@ -8,6 +8,7 @@
 //   ⑨ 流式解开（12-04 导入效率）：2.5 MB 的条目跨过多次解压输出照样逐字节对；不写临时 tar——负对照：先把 <stage>.tar 占成目录，
 //     旧实现（解压到临时 tar 再拷出）在这里建临时文件失败报 bad_file，流式解开不碰它照常 ok；不留 .part
 //   ⑩ zstd 帧完整、tar 没有结束块（条目边界截断）→ bad_file「tar 截短了」
+//   ⑪ s2arm.json 的 rewrite_gen（改写语义代数）比 App 新 → app_too_old；比 App 旧照常导入
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -71,12 +72,13 @@ static void make_img(const char *p, const char *gid, const char *pid, uint32_t f
     if (cut) o.n -= (size_t)cut;
     write_file(p, &o); free(o.b);
 }
+static const char *g_extra = "";   // s2arm.json 里多写的字段（⑪ rewrite_gen），写在 signer 前，形如「 "rewrite_gen": 2,\n」
 // .s2arm：abi / rewriter 为 NULL 时该字段写成 iPhone 那样的数字 1 / 不写
 static void make_s2arm(const char *p, const char *format, const char *abi, const char *rewriter, const char *pair, int mode) {
     char j[1024], ix[512];
     char abif[96]; if (abi) snprintf(abif, sizeof abif, "\"%s\"", abi); else snprintf(abif, sizeof abif, "1");
     snprintf(j, sizeof j, "{\n \"format\": \"%s\",\n \"schema\": 1,\n \"title_id\": \"0100abcde0000000\",\n \"name\": \"t\",\n \"host_abi\": %s,\n \"chain\": \"\",\n"
-             " \"rewriter_id\": \"%s\",\n \"image_sha256\": \"00\",\n \"pack\": \"x\",\n \"signer\": null\n}", format, abif, rewriter ? rewriter : "");
+             " \"rewriter_id\": \"%s\",\n \"image_sha256\": \"00\",\n \"pack\": \"x\",\n%s \"signer\": null\n}", format, abif, rewriter ? rewriter : "", g_extra);
     snprintf(ix, sizeof ix, "game.img\t%d\t%s\nshaders/a\t1\t%s\n", 1, pair, PID);
     buf t = {0};
     tar_add(&t, "s2arm.json", j, strlen(j));
@@ -148,6 +150,16 @@ int main(void) {
     rc = run("rwx", s, im, g);
     CHECK(rc < 0 && !strcmp(s2a_s2arm_import_code(), "format_unsupported"), "⑤ 改写约定前缀不同：返回 %d、码 %s（期望 format_unsupported）", rc, s2a_s2arm_import_code());
     CHECK(s2a_s2arm_import_short() == 0, "⑤ 不是空间不够时缺口为 0：%llu", s2a_s2arm_import_short());
+    // ⑪ 改写语义代数（runtime/rewriter/rewrite_gen.h，App 认到第 2 代）：包写第 99 代 → app_too_old；第 1 代（12-06 以前）照常导入（起局就地补改）
+    g_extra = " \"rewrite_gen\": 99,\n";
+    snprintf(s, sizeof s, "%s/gen99.s2arm", T); make_s2arm(s, "s2arm", ABI, RW, PID, 0);
+    rc = run("gen99", s, im, g);
+    CHECK(rc < 0 && !strcmp(s2a_s2arm_import_code(), "app_too_old"), "⑪ 包的改写语义第 99 代、App 第 2 代：返回 %d、码 %s（期望 app_too_old）", rc, s2a_s2arm_import_code());
+    g_extra = " \"rewrite_gen\": 1,\n";
+    snprintf(s, sizeof s, "%s/gen1.s2arm", T); make_s2arm(s, "s2arm", ABI, RW, PID, 0);
+    rc = run("gen1", s, im, g);
+    CHECK(rc == 0 && !strcmp(s2a_s2arm_import_code(), "ok"), "⑪ 包的改写语义第 1 代：返回 %d、码 %s（期望 0 / ok）", rc, s2a_s2arm_import_code());
+    g_extra = "";
 
     snprintf(s, sizeof s, "%s/fmt.s2arm", T); make_s2arm(s, "zip", ABI, RW, PID, 0);
     rc = run("fmt", s, im, g);

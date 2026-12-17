@@ -39,7 +39,7 @@ endfunction()
 #   发版 APK 只有这一份改写器（原先另编的独立 JNI 改写库已删）；许可随包（app/build.gradle thirdPartyLicenseAssets，verify-apk.py 按库里的标记核）。
 #   固定依赖按 pack/rewriter.py dependency_dir 同一顺序找：S2A_REWRITER_DEPS（缓存变量或环境）→ 本树 build/rewriter-deps →
 #   <S2A_RUN_ROOT 或 ~/.s2arm/run>/s2arm/deps/rewriter-deps；都没有就配置报红（构建不下载）。
-#   缓存目录按改写器源码指纹分开（rewriter.c / rewriter.h 各自 SHA-256 拼起来再取 SHA-256 前 16 位，S2A_REWRITER_ID）：改写器改了旧缓存自动不用
+#   缓存目录按改写器源码指纹分开（rewriter.c / rewriter.h / rewrite_gen.h 各自 SHA-256 拼起来再取 SHA-256 前 16 位，S2A_REWRITER_ID）：改写器改了旧缓存自动不用
 function(s2a_android_link_rewriter target)
     set(repo "${S2A_ANDROID_RUNTIME_ROOT}")
     set(run_root "$ENV{S2A_RUN_ROOT}")
@@ -66,7 +66,8 @@ function(s2a_android_link_rewriter target)
     target_link_options(${target} PRIVATE "-Wl,--exclude-libs,libs2a_rewriter.a")
     file(SHA256 "${repo}/runtime/rewriter/rewriter.c" c_hash)
     file(SHA256 "${repo}/runtime/rewriter/rewriter.h" h_hash)
-    string(SHA256 id "${c_hash}${h_hash}")
+    file(SHA256 "${repo}/runtime/rewriter/rewrite_gen.h" g_hash)   # 改写语义代数与 pac 判据（改写器 include）
+    string(SHA256 id "${c_hash}${h_hash}${g_hash}")
     string(SUBSTRING "${id}" 0 16 id)
     set_property(SOURCE "${repo}/android/native/nro_rewrite.c" APPEND PROPERTY COMPILE_DEFINITIONS "S2A_REWRITER_ID=\"${id}\"")
 endfunction()

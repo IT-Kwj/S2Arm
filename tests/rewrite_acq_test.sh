@@ -1,5 +1,5 @@
 #!/bin/bash
-# 门禁覆盖：runtime/rewriter/rewriter.c runtime/rewriter/rewriter.h runtime/rewriter/main.c
+# 门禁覆盖：runtime/rewriter/rewriter.c runtime/rewriter/rewriter.h runtime/rewriter/rewrite_gen.h runtime/rewriter/main.c
 # 改写器「自旋取锁补 acquire」单测（rewriter.c acq_upgrade；合成 NSO，约 1 秒）：bash tests/rewrite_acq_test.sh
 # 合成 main 代码段 7 组，各组首条在下表偏移、以 ret 收尾；期望全按 ARMv8 编码手算（ldaxr = ldxr | bit 15），不跑被测实现：
 #   甲 0x100 标准自旋取锁：mov w9,#1; ldxr w10,[x8]; cbnz w10,←; stxr w10,w9,[x8]; cbnz w10,←ldxr; ldr w11,[x8,#4]  → ldxr 改 ldaxr

@@ -2,6 +2,7 @@
  * Instruction ordering and byte layout intentionally follow the Python oracle.
  * capstone/lz4 provenance and preparation: THIRD_PARTY.md. */
 #include "rewriter.h"
+#include "rewrite_gen.h"
 #include <capstone/capstone.h>
 #include <lz4.h>
 #include <errno.h>
@@ -5835,6 +5836,8 @@ static int outputs(void) {
     fprintf(f, "# TARGET\t%s\n# REWRITE_ABI\t%s\n", tgt,
             g->below ? (g->ohos ? "ohos-below-sp-v1" : "android-below-sp-v1")
                      : (g->ohos ? "ohos-sp-safe-v1" : "android-sp-safe-v1"));
+    if (g->android)   /* 改写语义代数（rewrite_gen.h）：旧版安卓装载器当未知数值表头跳过。鸿蒙包在手机上现出、随签名载体验，不写 */
+      fprintf(f, "# REWRITE_GEN\t%d\n", S2A_REWRITE_GEN);
   }
   if (!g->ohos && g->bias)
     fprintf(f, "# LOAD_BIAS\t0x%zx\n", g->bias);
@@ -6203,58 +6206,8 @@ static void rel_upgrade(void) {
  *   （不回写且偏移 < -256、回写且偏移超出 [-256, 255]）留原字，scan() 记改写点 ldra 进补丁岛（算地址 + 取数两条）。
  *   eretaa / eretab 只在 EL1 以上可执行，用户态代码不会有，不改。orig（开自旋改写时才有）同步改。
  * 回：0 不是指针认证指令；1 *nw 为等长替换字；2 要进补丁岛（ldra） */
-static int pac_word(uint32_t w, uint32_t* nw, const char** k) {
-  if ((w & 0xfffff01fu) == 0xd503201fu) {   /* 提示空间 hint #imm：7 xpaclri、8/10 pacia1716/pacib1716、12/14 autia1716/autib1716、24–31 paciaz…autibsp */
-    unsigned imm = (w >> 5) & 0x7f;
-    if (imm == 7 || imm == 8 || imm == 10 || imm == 12 || imm == 14 || (imm >= 24 && imm <= 31)) {
-      *nw = NOP;
-      *k = "pac_hint";
-      return 1;
-    }
-    return 0;
-  }
-  if ((w & 0xffff0000u) == 0xdac10000u) {   /* 数据处理（单源）64 位 opcode2 = 1：0–7 pacia…autdb（Rn 任意）、8–15 paciza…autdzb、16/17 xpaci/xpacd（Rn = 31） */
-    unsigned op = (w >> 10) & 0x3f;
-    if (op < 8 || (op < 18 && ((w >> 5) & 31) == 31)) {
-      *nw = NOP;
-      *k = op < 16 ? "pac_sign_auth" : "pac_xpac";
-      return 1;
-    }
-    return 0;
-  }
-  if ((w & 0xfffffbffu) == 0xd65f0bffu) {   /* retaa / retab → ret */
-    *nw = 0xd65f03c0u;
-    *k = "pac_ret";
-    return 1;
-  }
-  if ((w & 0xfffff81fu) == 0xd61f081fu || (w & 0xfffff800u) == 0xd71f0800u) {   /* braaz / brabz、braa / brab → br Xn */
-    *nw = 0xd61f0000u | (w & 0x3e0u);
-    *k = "pac_br";
-    return 1;
-  }
-  if ((w & 0xfffff81fu) == 0xd63f081fu || (w & 0xfffff800u) == 0xd73f0800u) {   /* blraaz / blrabz、blraa / blrab → blr Xn */
-    *nw = 0xd63f0000u | (w & 0x3e0u);
-    *k = "pac_blr";
-    return 1;
-  }
-  if ((w & 0xff200400u) == 0xf8200400u) {   /* ldraa / ldrab Xt, [Xn, #simm10 × 8]{!}：M = bit 23，S = bit 22，imm9 = [20:12]，W = bit 11 */
-    int off = (int)(((w >> 12) & 0x1ff) | ((w >> 22) & 1) << 9);
-    off = (off & 0x200 ? off - 0x400 : off) * 8;
-    uint32_t nt = w & 0x3ffu;   /* Rn、Rt 原位 */
-    *k = "pac_ldr";
-    if (!(w & 0x800u) && off >= 0)
-      *nw = LDR(0u, 0u, (uint32_t)off / 8) | nt;   /* ldr Xt, [Xn, #off]（无符号缩放立即数，0–4088） */
-    else if (!(w & 0x800u) && off >= -256)
-      *nw = LDUR(0u, 0u, off) | nt;                 /* ldur Xt, [Xn, #off] */
-    else if ((w & 0x800u) && off >= -256 && off <= 255)
-      *nw = 0xf8400c00u | (((uint32_t)off & 511) << 12) | nt;   /* ldr Xt, [Xn, #off]!（前变址） */
-    else {
-      *k = "pac_ldr_site";
-      return 2;
-    }
-    return 1;
-  }
-  return 0;
+static int pac_word(uint32_t w, uint32_t* nw, const char** k) {   /* 判据在 rewrite_gen.h（装载器代数补改共用同一份） */
+  return s2a_pac_word(w, nw, k);
 }
 static void pac_strip(void) {
   const A hdr = g->text >= 0x80 && !memcmp(g->img + 0x10, "NRO0", 4) ? 0x80 : 0;   /* NRO 头是数据，同 scan() */

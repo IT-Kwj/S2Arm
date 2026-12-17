@@ -1527,6 +1527,7 @@ def write_s2arm(out, gid, cat, files, *, source_sha, pack_id, signer):
     head = dict(format=S2ARM_FORMAT, schema=1, title_id=gid, name=cat["name"], display_version=cat["display_version"],
                 host_abi=cat["host_abi"], chain=cat["chain"], rewriter_id=cat["rewriter_id"], image=cat["image"],
                 image_sha256=cat["image_sha256"], source_sha256=source_sha, pack=pack_id, bytes=nbytes, signer=signer,
+                **({"rewrite_gen": cat["rewrite_gen"]} if cat.get("rewrite_gen") else {}),   # 安卓：改写语义代数（导入核不比 App 新）
                 **{k: cat[k] for k in program_pack.PACKED_BY if cat.get(k)})   # 出包版本（同程序包清单）
     tmp = out.with_name(f".{out.name}.{os.getpid()}.partial")
     try:

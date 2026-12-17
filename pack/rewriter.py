@@ -33,7 +33,7 @@ def override():
 def source_digest():
     # Contents, rather than Git HEAD or mtimes, also cover an uncommitted edit.
     digest = hashlib.sha256()
-    for name in ("CMakeLists.txt", "main.c", "rewriter.c", "rewriter.h", "prepare_deps.py"):
+    for name in ("CMakeLists.txt", "main.c", "rewriter.c", "rewriter.h", "rewrite_gen.h", "prepare_deps.py"):
         digest.update(name.encode() + b"\0" + (ROOT / "runtime/rewriter" / name).read_bytes())
     return digest.hexdigest()
 

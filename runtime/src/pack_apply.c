@@ -9,6 +9,7 @@
 #include "../third_party/zstd/zstddeclib.c"
 #include "native.h"
 #include "s2a_docs.h"   // iOS 进程级容器 Documents（s2a_container_docs）
+#include "../rewriter/rewrite_gen.h"   // 改写语义代数 S2A_REWRITE_GEN（导入核包不比 App 新）
 #include "s2a_launch_ctx.h"   // 资源包闸门按启动上下文定文档根（多款容器 = 本款 Documents/games/<游戏号>）
 #include "../include/s2a_ui_text.h"   // 提示页 / 说明页文字：中文原宏 + _EN，S2A_UI 按界面语言取（#316）
 #include "../include/s2a_selfcheck_page.h"   // 说明页标题「游戏资源不完整」与自检提示页同一句
@@ -1416,6 +1417,11 @@ static int s2arm_head(s2arm_sx *x) {
         const char *code = s2arm_rewriter_code(rw, x->want_rewriter);
         return s2arm_fail(-8, code, "%s 的程序按改写约定「%s」出，本 App 是「%s」：%s", gid, rw[0] ? rw : "（没写）", x->want_rewriter,
                           !strcmp(code, "pack_too_old") ? "用新版电脑端重新出这一款" : !strcmp(code, "app_too_old") ? "更新 S2Arm App" : "认不出这个改写约定，用同版本的电脑端按安卓重新出包"); }
+    // 改写语义代数（安卓包写 rewrite_gen，runtime/rewriter/rewrite_gen.h）：比本 App 新 = App 不认那一版语义 → app_too_old；
+    //   比本 App 旧照常导入，起局装模块时就地补改（android/native/module.c）；没写（12-06 以前的包、iOS 包）= 1
+    uint64_t gen = s2arm_json_u64(j, "rewrite_gen");
+    if (gen > S2A_REWRITE_GEN)
+        return s2arm_fail(-8, "app_too_old", "%s 的程序按改写语义第 %llu 代出，本 App 只认到第 %d 代：更新 S2Arm App", gid, (unsigned long long)gen, S2A_REWRITE_GEN);
     g_s2arm_need = s2arm_json_u64(j, "bytes");   // 流式解开只落盘一遍（原先 ×2：临时 tar + 落盘）
     const char *img = x->img;
     if (!img || !*img) return s2arm_fail(-5, "missing_img", "%s 缺资源文件：把同名的 .img 也放进「放这里导入」", gid);

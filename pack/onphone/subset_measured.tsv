@@ -546,6 +546,7 @@
 文件	runtime/rewriter/prepare_deps.py
 文件	runtime/rewriter/rewriter.c
 文件	runtime/rewriter/rewriter.h
+文件	runtime/rewriter/rewrite_gen.h
 文件	tools/addr_need.py
 文件	tools/caps_policy.py
 文件	tools/clonedir.py

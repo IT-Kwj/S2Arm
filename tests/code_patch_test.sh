@@ -1,5 +1,5 @@
 #!/bin/bash
-# 门禁覆盖：runtime/rewriter/rewriter.c runtime/rewriter/rewriter.h runtime/rewriter/main.c pack/stage_rewrite.sh
+# 门禁覆盖：runtime/rewriter/rewriter.c runtime/rewriter/rewriter.h runtime/rewriter/rewrite_gen.h runtime/rewriter/main.c pack/stage_rewrite.sh
 # 补丁包 [code] 段单测（改写器 S2A_CODE_PATCH / S2A_CODE_BUILD，补丁包_v1设计.md 12.11；合成 NSO，约 1 秒）：bash tests/code_patch_test.sh
 # 合成 main 代码段（映像偏移；期望全部手算，不跑被测实现）：
 #   0x0f8 nop  0x0fc nop  0x100 mov w8,#0x1400000  0x104 mov w9,#0x400000  0x108 ret          ← 甲处：前 8 字节 1f2003d5 1f2003d5
