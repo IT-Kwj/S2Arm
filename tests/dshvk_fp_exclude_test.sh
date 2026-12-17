@@ -11,7 +11,7 @@ set -u; H=$(cd "$(dirname "$0")/.." && pwd); D=$H/graphics/tools/direct/dsh; bad
 ck() { if [ "$2" = "$3" ]; then echo "✓ $1"; else echo "✗ $1：期望 $2，实际 $3"; bad=1; fi; }
 SRC=$(cd "$H" && ls graphics/tools/direct/dsh/*.cs graphics/tools/direct/dsh/batch/*.cs graphics/tools/direct/compiler/Sha256.cs translator/dmsh_xlate/Program.cs graphics/widen/SpirvCbufUseText.cs | grep -v '/DshVk\.cs$')
 ck "① Metal 路径源码清单读到了（正对照：含 Dsh.cs）" 1 "$(grep -c '^graphics/tools/direct/dsh/Dsh\.cs$' <<< "$SRC")"
-ck "① Metal 路径源码不引用 DshVk" "" "$(cd "$H" && grep -l -w 'DshVk' $SRC)"
+ck "① Metal 路径源码不引用 DshVk（只看代码：// 行注释里提到它不算引用）" "" "$(cd "$H" && for f in $SRC; do sed 's://.*$::' "$f" | grep -q -w 'DshVk' && echo "$f"; done)"
 V=$D/DshVk.cs
 ck "② DshVk.cs 顶层类型只有 DshVk 一个" "public static class DshVk" "$(grep -E '^    (public |internal )?(static |sealed |abstract )*(partial )?(class|struct|record|enum|interface) ' "$V" | sed 's/^ *//; s/ *{.*//')"
 ck "② DshVk.cs 无 partial / 扩展方法 / 模块初始化器" 0 "$(grep -c -E '\bpartial\b|\(this [A-Za-z]|ModuleInitializer' "$V")"
