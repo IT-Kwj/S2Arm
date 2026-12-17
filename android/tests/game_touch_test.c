@@ -2,6 +2,9 @@
 #include <assert.h>
 #include <stdio.h>
 
+void s2a_present_placed(const int32_t dst[4], uint32_t target_w, uint32_t target_h,
+                        const int32_t game_rect[4], const int32_t shown[4]);
+
 int main(void) {
     int64_t view[8];
     s2a_host_touch_frame frame = {.size = sizeof frame};
@@ -47,6 +50,22 @@ int main(void) {
     epoch = s2a_android_game_touch_epoch();
     s2a_android_game_touch_viewport_checked(epoch, 4, 0, 0, 1280, 720, 1280, 720);
     assert(s2a_android_game_touch_viewport_read(view) == S2A_HOST_E_OK && view[0] == 4);
+    // #3286：回放层上屏钩子发布视口。期望手写：offer 之后、显示整张画面 → 视口 = dst + 交换链尺寸，触点可发布；
+    //   铺满方式裁掉一部分（shown ≠ game）→ 撤下视口、发布报 RANGE；回到整张 → 再发布。
+    const int32_t dst[4] = {100, 50, 1280, 720}, game[4] = {0, 0, 1280, 720}, cropped[4] = {0, 40, 1280, 640};
+    s2a_android_game_touch_offer(5);
+    s2a_present_placed(dst, 1600, 900, game, game);
+    assert(s2a_android_game_touch_viewport_read(view) == S2A_HOST_E_OK && view[0] == 5 &&
+           view[2] == 100 && view[3] == 50 && view[4] == 1280 && view[5] == 720 && view[6] == 1600 && view[7] == 900);
+    assert(s2a_android_game_touch_set(&p, 1, 0, 103, 5, view[1]) == 0);
+    s2a_present_placed(dst, 1600, 900, game, cropped);
+    assert(s2a_android_game_touch_viewport_read(view) == S2A_HOST_E_UNSUPPORTED);
+    assert(s2a_android_game_touch_set(&p, 1, 0, 104, 5, 1) == S2A_HOST_E_RANGE);
+    s2a_present_placed(dst, 1600, 900, game, game);
+    assert(s2a_android_game_touch_viewport_read(view) == S2A_HOST_E_OK && view[0] == 5);
+    s2a_android_game_touch_retire();
+    s2a_present_placed(dst, 1600, 900, game, game);   // 退役后的在途帧不能把视口救回来
+    assert(s2a_android_game_touch_viewport_read(view) == S2A_HOST_E_UNSUPPORTED);
     assert(s2a_android_touch_enable(0) == 0);
     assert(s2a_android_game_touch_read(cursor, &frame) == S2A_HOST_E_UNSUPPORTED);
     puts("game touch: viewport, stale-race cancellation, mapping, revoke and off gates passed");

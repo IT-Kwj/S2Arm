@@ -1,5 +1,6 @@
 #include "game_touch.h"
 #include <pthread.h>
+#include <stdio.h>
 #include <string.h>
 #include <stdatomic.h>
 #include <time.h>
@@ -76,9 +77,20 @@ void s2a_android_game_touch_viewport_checked(uint64_t epoch, uint64_t generation
 #ifdef S2A_ANDROID_EXPERIMENTAL_TOUCH
 void s2a_present_placed(const int32_t dst[4], uint32_t target_w, uint32_t target_h,
                         const int32_t game_rect[4], const int32_t shown[4]) {
-    (void)game_rect; (void)shown;
     if (!dst || target_w == 0 || target_h == 0) return;
     pthread_mutex_lock(&lock);
+    // 铺满方式 2（nvk_present_fill=2）裁掉了一部分画面时，屏上只显示游戏画面的一块（shown ≠ game_rect），
+    //   游戏的触点坐标却覆盖整张画面：整张画面的矩形落到交换链图外，视口表达不了，照 dst 发布会把点映射错。
+    //   这时不发布视口（按键外的触点不进游戏），只说一次原因；回到不裁剪的那一帧照常发布。
+    if (game_rect && shown && memcmp(game_rect, shown, 4 * sizeof *shown)) {
+        static _Atomic int said;
+        if (viewport[0]) { cancel(); viewport[0] = 0; advance_epoch(); }
+        if (!atomic_exchange(&said, 1))
+            fprintf(stderr, "[s2a] 触屏直通：画面被铺满方式裁掉一部分（显示 %d,%d %dx%d / 整张 %d,%d %dx%d），视口不发布，按键外的触点不进游戏\n",
+                    shown[0], shown[1], shown[2], shown[3], game_rect[0], game_rect[1], game_rect[2], game_rect[3]);
+        pthread_mutex_unlock(&lock);
+        return;
+    }
     if (last_generation)
         viewport_locked(last_generation, dst[0], dst[1], dst[2], dst[3],
                         (int)target_w, (int)target_h);
