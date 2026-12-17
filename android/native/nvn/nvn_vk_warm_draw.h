@@ -10,7 +10,23 @@ enum nvk_draw_topology { NVK_TOPO_UNKNOWN, NVK_TOPO_POINTS, NVK_TOPO_LINES, NVK_
 struct nvk_warm_draw {
     uint8_t topology;
     uint8_t uint_slots, sint_slots, unknown_slots;
+    // 每位置 2 位：0 = Float、1 = Uint、2 = Sint、3 = 未知（不检查）；与 nvk_shader.c num_type_code 同口径。
+    // 顶点着色器预编库的输入变量数值类必须与本次绑定的顶点属性格式一致，否则驱动行为未定义
+    // （宽松驱动按原始位透传，严格驱动按格式类型转换，打包顶点被解码成错值）；libpack_vk.c 按它校验库件。
+    uint64_t attr_types;
 };
+
+static inline void nvk_warm_attr_type(struct nvk_warm_draw *d, unsigned i, const char *type) {
+    if (i >= 32) return;
+    uint64_t v = 3;
+    if (type) {
+        if (!strcmp(type, "Uint")) v = 1;
+        else if (!strcmp(type, "Sint")) v = 2;
+        else if (!strcmp(type, "Float")) v = 0;
+    }
+    const unsigned sh = i * 2;
+    d->attr_types = (d->attr_types & ~(3ull << sh)) | (v << sh);
+}
 
 static inline void nvk_warm_output_type(struct nvk_warm_draw *d, unsigned i, const char *type) {
     if (type && !strcmp(type, "Uint")) d->uint_slots |= 1u << i;

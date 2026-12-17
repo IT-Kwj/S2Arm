@@ -35519,3 +35519,7 @@ step	3c964b365fa579c8	5508f10fcbec56fa	1	安卓离线库整池已读标记改用
 step	5508f10fcbec56fa	57ed7f89847eff3a	1	收尾几遍的整份 MSL 拼接只出一份新串（分配优化，不改产物）。叠在整池贴图按读回收之后：苹果侧 1 款 19612 键新旧各翻一遍，变化 0 键。
 step	57ed7f89847eff3a	a5aef9e992bc0fa3	1	兼容层注释去游戏名缩写（AstOptimizer 与 ast-no-elseif 补丁同一句，只改注释）：苹果侧 1 款 19612 键新旧各翻一遍，变化 0 键。
 step	a5aef9e992bc0fa3	c31331486cd9c117	1	整池贴图按读回收合入 main：接上 #3277 TopologyPointer 那一步（两边各自已登记，合并后的树）。苹果侧 1 款 85 键新旧各翻一遍，变化 0 键（同树自检 0）。
+step	c31331486cd9c117	9e1f51eaa4ccafc2	1	顶点属性整数输入推断补带类型声明的原样拷贝（float _N = _M; 按位型不变），打包顶点属性不再误判为 float。1 款 85 键新旧各翻一遍，变化 3 键（均为顶点着色器；安卓 SPIR-V 比对，同一 Finish 路径）。
+key	9e1f51eaa4ccafc2	77deba62f9898053
+key	9e1f51eaa4ccafc2	b04217aa4694cea2
+key	9e1f51eaa4ccafc2	c5843c73a5b18204
