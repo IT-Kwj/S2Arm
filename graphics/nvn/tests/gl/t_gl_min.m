@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "t_gl_stubs.inc"   // 公共后端 / 宽屏核心替身（与 t_gl_api 共用）
+void s2a_gl_pace_stats(uint64_t out[5]);   // egl.m 只读计数（同 t_fps_limit）：[0] 自己时钟排拍的交换次数 [1] 最近周期 ns
 
 typedef void *(*gpa_t)(const char *);
 #define F(name, ret, ...) ret (*name)(__VA_ARGS__) = (ret (*)(__VA_ARGS__))gpa(#name); if (!name) { printf("✗ 取不到 %s\n", #name); return 1; }
@@ -925,16 +926,17 @@ static int second_batch(gpa_t gpa, EGLDisplay dpy, EGLSurface sf) {
     glViewport(0, 0, 1280, 720); glDrawArrays(4, 0, 6); eglSwapBuffers(dpy, sf);
     CHECK(g_cropped && g_crop[0] == 0 && g_crop[1] == 0 && g_crop[2] == 1280 && g_crop[3] == 720, "⑧ 只画到 1280×720：上屏裁左下 1280×720（实测 %d：%d %d %d %d）", g_cropped, g_crop[0], g_crop[1], g_crop[2], g_crop[3]);
     glViewport(0, 0, 1920, 1080); glDrawArrays(4, 0, 6); eglSwapBuffers(dpy, sf); CHECK(!g_cropped, "⑧ 画满表面：上屏不裁");
-    // 交换锁垂直同步：间隔 1（缺省）连交换 7 次 ≥ 6 拍（6/60 秒，留 10% 余量）；间隔 0 不等（7 次 < 1 拍）
-    { F(eglSwapInterval, EGLBoolean, EGLDisplay, EGLint) struct timespec a0, a1; double dt;
+    // 交换锁垂直同步：间隔 1（缺省）连交换 7 次 ≥ 6 拍（6/60 秒，留 10% 余量）；间隔 0 不等、有显示链接时自己的时钟不睡：
+    //   按 egl.m 的排拍计数（s2a_gl_pace_stats [0] 排拍次数）判，不量墙钟上沿（12-17 墙钟上限普查：原先「7 次交换 < 1 拍 16.7 ms」负载下误红）
+    { F(eglSwapInterval, EGLBoolean, EGLDisplay, EGLint) struct timespec a0, a1; double dt; uint64_t p0[5], p1[5];
       eglSwapInterval(dpy, 1); eglSwapBuffers(dpy, sf); clock_gettime(CLOCK_MONOTONIC, &a0); for (int i = 0; i < 7; i++) eglSwapBuffers(dpy, sf); clock_gettime(CLOCK_MONOTONIC, &a1);
-      dt = (a1.tv_sec - a0.tv_sec) + (a1.tv_nsec - a0.tv_nsec) * 1e-9; CHECK(dt >= 6 / 60.0 * 0.9, "⑧ 交换间隔 1：7 次交换 %.1f ms（≥ 6 拍 = 100 ms）", dt * 1e3);
-      eglSwapInterval(dpy, 0); clock_gettime(CLOCK_MONOTONIC, &a0); for (int i = 0; i < 7; i++) eglSwapBuffers(dpy, sf); clock_gettime(CLOCK_MONOTONIC, &a1);
-      dt = (a1.tv_sec - a0.tv_sec) + (a1.tv_nsec - a0.tv_nsec) * 1e-9; CHECK(dt < 1 / 60.0, "⑧ 交换间隔 0：7 次交换 %.1f ms（不等，< 1 拍）", dt * 1e3);
-      // 有显示链接：跟链接的拍（nvn_be_link_wait_tick 按交换间隔的拍数），自己的时钟不再睡——两套节拍叠加时真机每帧多错过 1–3 拍
-      g_link = 1; g_ticks = 0; eglSwapInterval(dpy, 2); clock_gettime(CLOCK_MONOTONIC, &a0); for (int i = 0; i < 7; i++) eglSwapBuffers(dpy, sf); clock_gettime(CLOCK_MONOTONIC, &a1);
       dt = (a1.tv_sec - a0.tv_sec) + (a1.tv_nsec - a0.tv_nsec) * 1e-9;
-      CHECK(g_ticks == 7 && g_tick_vs == 2 && dt < 1 / 60.0, "⑧ 有显示链接、间隔 2：跟链接等 %d 次、每次 %d 拍，自己不睡（7 次交换 %.1f ms < 1 拍）", g_ticks, g_tick_vs, dt * 1e3);
+      dt = (a1.tv_sec - a0.tv_sec) + (a1.tv_nsec - a0.tv_nsec) * 1e-9; CHECK(dt >= 6 / 60.0 * 0.9, "⑧ 交换间隔 1：7 次交换 %.1f ms（≥ 6 拍 = 100 ms）", dt * 1e3);
+      eglSwapInterval(dpy, 0); g_ticks = 0; s2a_gl_pace_stats(p0); for (int i = 0; i < 7; i++) eglSwapBuffers(dpy, sf); s2a_gl_pace_stats(p1);
+      CHECK(p1[0] - p0[0] == 0 && g_ticks == 0, "⑧ 交换间隔 0：7 次交换不等（自己排拍 %llu 次、等链接 %d 次，期望都 0）", (unsigned long long)(p1[0] - p0[0]), g_ticks);
+      // 有显示链接：跟链接的拍（nvn_be_link_wait_tick 按交换间隔的拍数），自己的时钟不再睡——两套节拍叠加时真机每帧多错过 1–3 拍
+      g_link = 1; g_ticks = 0; eglSwapInterval(dpy, 2); s2a_gl_pace_stats(p0); for (int i = 0; i < 7; i++) eglSwapBuffers(dpy, sf); s2a_gl_pace_stats(p1);
+      CHECK(g_ticks == 7 && g_tick_vs == 2 && p1[0] - p0[0] == 0, "⑧ 有显示链接、间隔 2：跟链接等 %d 次、每次 %d 拍，自己排拍 %llu 次（期望 7 / 2 / 0）", g_ticks, g_tick_vs, (unsigned long long)(p1[0] - p0[0]));
       g_link = 0; eglSwapInterval(dpy, 1); }
     CHECK(glGetError() == 0, "⑧ 第二批全程无意外 GL 错误");
     return 0;

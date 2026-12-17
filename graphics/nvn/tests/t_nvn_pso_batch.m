@@ -107,12 +107,13 @@ int main(void) { @autoreleasepool {
       VERIFY([got isEqualToArray:want], "⑳a 待写顺序 %s，期望 %s", [got componentsJoinedByString:@","].UTF8String, [want componentsJoinedByString:@","].UTF8String);
       long left = par_flush_for(60000, "unit test"); int in5 = 0; for (NSString *k in in) in5 += [g_par_have containsObject:k];
       VERIFY(left == 0 && in5 == 5 && g_par_fill_n == 0, "⑳b 限时写盘时间够：剩 %ld（期望 0）、进归档 %d（期望 5）、补编计数归 %lu（期望 0）", left, in5, (unsigned long)g_par_fill_n); }
-    // ㉑ 写盘卡住（占住写锁）→ 到点就返回，不陪它等：上限 200 ms，期望 200–1500 ms 之间回来、这一条没进归档；放开后它照常写完
+    // ㉑ 写盘卡住（占住写锁）→ 到点就返回，不陪它等：上限 200 ms，期望 ≥ 200 ms 回来（下沿证等满上限）、这一条没进归档；放开后它照常写完。
+    //   「不陪它等」按事件判、不量墙钟上沿（12-17 墙钟上限普查：原判 < 1500 ms）：写锁由本测持到 par_flush_for 返回之后，陪着等的实现回不来（外层超时红）
     { pthread_mutex_lock(&g_par_mu); g_par_writer = 1; pthread_mutex_unlock(&g_par_mu); par_note(@"t-stuck", descs[15]); pthread_mutex_lock(&g_par_mu); g_par_writer = 0; pthread_mutex_unlock(&g_par_mu);
       pthread_mutex_lock(&g_par_wmu); uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); par_flush_for(200, "unit test, stuck"); double ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6;
       pthread_mutex_lock(&g_par_mu); int had = [g_par_have containsObject:@"t-stuck"]; pthread_mutex_unlock(&g_par_mu); pthread_mutex_unlock(&g_par_wmu);
       int fin = 0; for (int i = 0; i < 1000 && !fin; i++) { usleep(10000); pthread_mutex_lock(&g_par_mu); fin = [g_par_have containsObject:@"t-stuck"]; pthread_mutex_unlock(&g_par_mu); }
-      VERIFY(ms >= 190 && ms < 1500 && !had && fin, "㉑ 写盘卡住：%.0f ms 后返回（期望 200–1500）、当时没进归档 %d（期望 1）、放开后写完 %d（期望 1）", ms, !had, fin); }
+      VERIFY(ms >= 190 && !had && fin, "㉑ 写盘卡住、写锁仍被占着时 %.0f ms 后返回（期望 ≥ 200）、当时没进归档 %d（期望 1）、放开后写完 %d（期望 1）", ms, !had, fin); }
     // ㉒ 剩的时间连一条都写不完 → 不取（不起写到一半的批）；每条 50 ms、剩 120 ms → 取 2 条
     { pthread_mutex_lock(&g_par_mu); for (int i = 0; i < 5; i++) [g_par_todo addObject:@[[NSString stringWithFormat:@"t-fit%d", i], descs[20 + i]]]; pthread_mutex_unlock(&g_par_mu);
       uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); atomic_store(&g_par_item_ns, 1000000000000ull); NSArray *none = par_take(now + 10000000000ull);
