@@ -25,10 +25,21 @@ bases = {x['baseId'] for _, x in pk if x['type'] == 'base'}
 want = os.environ.get('S2A_WANT_TID', '').upper()
 size = {b: sum(x.get('contentBytes') or 0 for _, x in pk if x['baseId'] == b and x['type'] == 'base') for b in bases}
 names = {b: next((x['name'] for _, x in pk if x['baseId'] == b and x['type'] == 'base'), '') for b in bases}
+# 读出来了、却没有要的本体时，点名读出来的是什么（#3281：只放了更新的玩家原先只看到「0 款」，得出诊断包才知道缺本体）
+def have(skip=()):
+    kind = {'update': '更新', 'dlc': 'DLC', 'base': '本体'}; out = []
+    for b in sorted({x['baseId'] for _, x in pk} - set(skip)):
+        xs = [x for _, x in pk if x['baseId'] == b]; nm = next((x['name'] for x in xs if x.get('name')), '') or b
+        ups = sorted({x.get('display') or str(x.get('version')) for x in xs if x['type'] == 'update'})
+        parts = [f'更新（v{"、v".join(ups)}）'] if ups else []
+        nd = sum(1 for x in xs if x['type'] == 'dlc'); parts += [f'DLC {nd} 个'] if nd else []
+        parts += [kind.get(t, t) for t in sorted({x['type'] for x in xs} - {'update', 'dlc'})]
+        out.append(f'{nm}（{b}）的{"、".join(parts)}')
+    return '；'.join(out)
 cand = '、'.join(f'{names[b] or "?"}（{b}，{size[b] / 1e9:.2f} GB）' for b in sorted(bases, key=lambda b: -size[b]))
 if want:
     if want not in bases:
-        print(f'🔴 指定的程序号 {want} 不在这些包里的本体中（有：{cand or "无"}）' + (f'；读不出来的：{said}' if bad else ''), file=sys.stderr); sys.exit(1)   # 启动器总会给程序号，走的是这一句（#3191）
+        print(f'🔴 指定的程序号 {want} 不在这些包里的本体中（有：{cand or "无"}）' + (f'；读出来的只有 {have(bases)}，缺游戏本体，请把本体放进同一个文件夹' if have(bases) else '') + (f'；读不出来的：{said}' if bad else ''), file=sys.stderr); sys.exit(1)   # 启动器总会给程序号，走的是这一句（#3191）
     tid = want
 elif len(bases) == 1:
     tid = next(iter(bases))
@@ -42,7 +53,7 @@ elif len(bases) > 1:
 else:
     if bad and not pk:   # 一个都没读出来：报读取器说的原因，不报「0 款」（D-DPDZ：容器格式不对被「一个文件夹只放一个游戏」盖住）
         print(f'🔴 安装包读不出来：{said}', file=sys.stderr); sys.exit(1)
-    print('🔴 本体应恰好 1 款，实际 0 款（无）：一个文件夹只放一个游戏的本体 + 更新 + DLC' + (f'；另有读不出来的：{said}' if bad else ''), file=sys.stderr); sys.exit(1)
+    print(f'🔴 缺游戏本体：这个文件夹里只有 {have() or "读不出游戏内容的包"}，请把本体放进同一个文件夹' + (f'；另有读不出来的：{said}' if bad else ''), file=sys.stderr); sys.exit(1)
 mine = [(f, x) for f, x in pk if x['baseId'] == tid]
 base = next(x for _, x in mine if x['type'] == 'base')
 upd = max((x['version'] for _, x in mine if x['type'] == 'update'), default=None)

@@ -81,8 +81,23 @@ class Pick(unittest.TestCase):
             self.assertEqual(self.read_fail(name), (1, '🔴 安装包读不出来：bad.nsp：容器格式不对：不是 xci / nsp'))
         self.assertEqual(self.read_fail('e{}', err='first\nlast line\n'), (1, '🔴 安装包读不出来：bad.nsp：last line'))
         rc, err = self.read_fail('e{}', [('/g/u.nsp', [pkg('update', 'A' * 16, 'Game')])])   # 有更新、本体那份读不出：两样都说
-        self.assertEqual(rc, 1); self.assertIn('实际 0 款', err); self.assertIn('另有读不出来的：bad.nsp：容器格式不对', err)
+        self.assertEqual((rc, err), (1, '🔴 缺游戏本体：这个文件夹里只有 Game（' + 'A' * 16 + '）的更新（v1.0），请把本体放进同一个文件夹；另有读不出来的：bad.nsp：容器格式不对：不是 xci / nsp'))
         self.assertEqual(self.read_fail('e{}', [('/g/b.xci', [pkg('base', 'A' * 16, 'Game')])])[0], 0)   # 本体读得出就照出
+
+    def test_update_only_names_update(self):   # #3281 / #3282：只放了更新（或更新 + DLC），原先只报「本体应恰好 1 款，实际 0 款（无）」。期望手写
+        T = '0100ABCDEF123000'; u = pkg('update', T, 'Game X', ver=65536, disp='1.5.1.1')
+        rc, _, err = pick([('/g/u.nsp', [u])])
+        self.assertEqual((rc, err.strip()), (1, '🔴 缺游戏本体：这个文件夹里只有 Game X（0100ABCDEF123000）的更新（v1.5.1.1），请把本体放进同一个文件夹'))
+        rc, _, err = pick([('/g/u.nsp', [u]), ('/g/d1.nsp', [pkg('dlc', T, 'Game X')]), ('/g/d2.nsp', [pkg('dlc', T, 'Game X')])])
+        self.assertEqual((rc, err.strip()), (1, '🔴 缺游戏本体：这个文件夹里只有 Game X（0100ABCDEF123000）的更新（v1.5.1.1）、DLC 2 个，请把本体放进同一个文件夹'))
+        rc, _, err = pick([('/g/u.nsp', [u])], want=T)   # 启动器总带程序号（#3191）：那一句也要说读出来的是更新
+        self.assertEqual((rc, err.strip()), (1, f'🔴 指定的程序号 {T} 不在这些包里的本体中（有：无）；读出来的只有 Game X（{T}）的更新（v1.5.1.1），缺游戏本体，请把本体放进同一个文件夹'))
+
+    def test_keys_missing_names_key(self):   # #3282：唯一的包缺密钥读不出，要直接说缺哪一把密钥，不报「0 款」。期望手写
+        err = 'Container metadata could not be decrypted or verified\n【原因 keys_missing】prod.keys 里没有 key_area_key_application_11\n'
+        self.assertEqual(self.read_fail('i{}.err', err=err), (1, '🔴 安装包读不出来：bad.nsp：prod.keys 里没有 key_area_key_application_11'))
+        rc, msg = self.read_fail('i{}.err', [('/g/u.nsp', [pkg('update', 'A' * 16, 'Game', disp='1.2')])], err=err)   # 更新读得出、另一份缺密钥：两样都说
+        self.assertEqual((rc, msg), (1, '🔴 缺游戏本体：这个文件夹里只有 Game（' + 'A' * 16 + '）的更新（v1.2），请把本体放进同一个文件夹；另有读不出来的：bad.nsp：prod.keys 里没有 key_area_key_application_11'))
 
     def test_unreadable_with_title_id(self):   # #3191：启动器总会给程序号，走「指定的程序号不在」那一句，也要点名文件和原因。期望手写
         rc, err = self.read_fail('i{}.err', want='A' * 16, err='head\n【原因 header_unreadable】文件头解不开：多半是 prod.keys 不对或不完整\n')
