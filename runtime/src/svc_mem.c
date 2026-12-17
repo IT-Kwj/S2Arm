@@ -1447,6 +1447,7 @@ __attribute__((weak)) uint8_t *s2a_far_g2h(uint64_t a) { (void)a; return NULL; }
 __attribute__((weak)) void s2a_far_release(uint64_t a, uint64_t n) { (void)a; (void)n; }
 // 远端（far.c）：4 KB 子页清零——远端的内容在影子区，经 s2a_far_g2h 写
 #if !defined(__ANDROID__) && !defined(__OHOS__)
+static void punch_forget_locked(uint64_t lo, uint64_t hi);   // #258：别名映射盖掉目标原映射时撤销待清零标记（alias_map / MapSharedMemory 用）
 static void zero_sub(uint64_t p, uint64_t we) {
     memset(p < we ? (uint8_t *)p : s2a_far_g2h(p), 0, 0x1000);
 }
@@ -1464,6 +1465,9 @@ static uint64_t alias_map(uint64_t dst, uint64_t src, uint64_t n, int prot) {
     if ((dst | src | n) & (HPG - 1)) return 0xD401;
     vm_address_t a = (vm_address_t)dst; vm_prot_t cur, max;
     if (vm_remap(mach_task_self(), &a, (vm_size_t)n, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)src, FALSE, &cur, &max, VM_INHERIT_SHARE) != KERN_SUCCESS || a != (vm_address_t)dst) return 0xD401;
+    // #258：目标原映射已被共享源盖掉。这段若是上次 UnmapMemory 还页留下的待清零页（栈区），标记必须撤掉——否则页已可访问、标记还在，
+    //   之后同址 MapMemory 拷贝路径会把正在用的页清零、即时存档会跳过它（#3266 不变式单测：传输内存 / 代码内存 / 共享内存映射进栈区）
+    punch_forget_locked(dst, dst + n);
     if (prot != (VM_PROT_READ | VM_PROT_WRITE) && vm_protect(mach_task_self(), a, (vm_size_t)n, FALSE, prot) != KERN_SUCCESS) return 0xD401;
     return 0;
 #endif
@@ -1476,7 +1480,7 @@ static uint64_t alias_map(uint64_t dst, uint64_t src, uint64_t n, int prot) {
 // #258 文件后备下的还页不再在锁内打洞（懒清零）：时之笛 S2（Mac 16 GB，文件后备自动开）每约 30 秒 UnmapPhysicalMemory 约 250 MB，逐 16 KB 打洞 + 重映射
 //   每页 60–70 µs、全程持 g_mu 约 1 s，音频渲染（s2a_mem_mapped）等锁、整帧停住。改法：锁内只把这段 mprotect 成不可访问（微秒级）并记成「待清零」，
 //   不打洞、不重映射；页被游戏重新放出来时就地处理——0x2C / SetHeapSize 增长 / MapMemory 拷贝路径先 mprotect 读写再 memset 清零（punch_zero_locked），
-//   MapMemory 对齐路径 vm_remap 盖掉原映射、只撤销标记（punch_forget_locked）。零页语义不变；释放的页留在文件里当脏页，内存紧时由内核按文件后备原设计换出
+//   MapMemory 对齐路径与别名映射（共享 / 传输 / 代码内存，alias_map）vm_remap 盖掉原映射、只撤销标记（punch_forget_locked）。零页语义不变；释放的页留在文件里当脏页，内存紧时由内核按文件后备原设计换出
 //   （真机 6 分钟释放 1.19 GB，物理脚印不涨）。两版「尽快打洞」（攒段一次 F_PUNCHHOLE；后台线程逐块打洞）都在真机上让 Metal 报 GPU 挂死：
 //   游戏渲染期间对后备文件打洞，Metal 命令提交就在内核里和 F_PUNCHHOLE 互卡；原版不挂只因为那 1 s 卡顿让 GPU 空闲。细节见 docs/坑记录.md。
 //   S2A_PUNCH_DEFER=0 回原路径（逐页同步打洞 + 重映射，负对照用）。
@@ -2097,7 +2101,6 @@ static int svc_mem_impl(int num, uint64_t *regs, uint64_t orig) {
             } else {
                 if (mpe) die("MapMemory 共享映射 mprotect errno=%d", mpe);
                 if (ae) { backing_end_locked(dst, size, 0, 0); GMU_UNLOCK(); regs[0] = ae; return 1; }
-                punch_forget_locked(dst, dst + size);   // #258：目标原映射被盖掉，这段若是上次 UnmapMemory 释放的待清零页，只撤销标记
                 map_add(dst, size, src, ST_STACK, MAP_ALIAS);
                 backing_end_locked(dst, size, 1, 1);
                 GMU_UNLOCK();
@@ -2262,6 +2265,7 @@ static int svc_mem_impl(int num, uint64_t *regs, uint64_t orig) {
             // 游戏侧按请求的权限映射（w3：1 读 / 2 写）：hid 等只读共享内存游戏误写当场在那条指令上报错，不静默写坏宿主正写的缓冲
             if (p != (VM_PROT_READ | VM_PROT_WRITE) && vm_protect(mach_task_self(), dst, (vm_size_t)span, FALSE, p) != KERN_SUCCESS) die("MapSharedMemory：vm_protect 权限 %#llx 失败", regs[3]);
             }
+            punch_forget_locked(a, a + span);   // #258：目标原映射被盖掉（共享缓冲或确定性档的影子副本），撤销这段的待清零标记（同 alias_map）
 #endif
             map_add(a, n, 0, ST_SHARED, (uint32_t)regs[0]); g_map[g_nmap - 1].perm = (uint32_t)regs[3] & 3;   // 只读映射回只读（Ryujinx 按映射权限）
             g_span[g_nspan].lo = a; g_span[g_nspan++].hi = a + span;

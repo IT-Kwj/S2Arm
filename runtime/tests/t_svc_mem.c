@@ -1341,6 +1341,62 @@ int main(void) {
         #undef PHYS
         g_gfile = 0; munmap(az, AZ);
     }
+    {   // #258 懒清零不变式（#3266）：文件后备下随机跑还页与各种放出（堆增缩、MapMemory 对齐 / 拷贝、UnmapMemory、Map/UnmapPhysicalMemory、
+        //   共享内存 / 传输内存 / 代码内存映射进栈区和空闲区），每一步后核：带「待清零」标记的宿主页，内核保护必须是不可访问；客体能读写的页不再带标记。
+        //   标记还在、页却可访问 = 有放出路径没消费标记：旧内容原样放给游戏，之后同段再被 0x2C / 堆增长 / MapMemory 拷贝放出时 punch_zero 把正在用的页清零
+        const uint64_t MB = 1ull << 20, HP = 0x4000, RS = 32 * MB;
+        uint8_t *R = mmap(NULL, RS + 2 * MB, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        CHECK(R != MAP_FAILED, "#258 不变式：预留 32 MB");
+        uint64_t b = ((uint64_t)R + 2 * MB - 1) & ~(2 * MB - 1), hz = b, az = b + 8 * MB, st = b + 16 * MB, fr = b + 24 * MB;   // 堆 / 别名 / 栈区 / 空闲各 8 MB
+        g_gfile = 1; g_gfile_lo = b; g_gfile_hi = b + RS;
+        s2a_mem_test_setup(az, 8 * MB, b, RS, (void *)hz, 0); s2a_mem_test_sysres(0x2000000, 8 * MB); s2a_mem_test_stack(st, 8 * MB);
+        { void s2a_mem_test_vamm(uint64_t, uint64_t, uint64_t); s2a_mem_test_vamm(0x2000000, hz, 8 * MB); }
+        g_shm_n = 0x8000; g_shm = mmap(NULL, g_shm_n, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+        uint64_t r[8];
+        #define IV(n, x0, x1, x2, x3, x4) (memset(r, 0, sizeof r), r[0] = (x0), r[1] = (x1), r[2] = (x2), r[3] = (x3), r[4] = (x4), svc_mem((n), r, 0), r[0])
+        IV(0x01, 0, 4 * MB, 0, 0, 0);   // 堆先 4 MB：低 4 MB 当 MapMemory / 传输内存 / 代码内存的源，之后只在 4–8 MB 之间增缩
+        IV(0x4b, 0, hz + MB, 0x8000, 0, 0);   // 代码内存（句柄 0x66）：源 hz+1 MB
+        g_tm_a = hz + MB + 0x10000; g_tm_n = 0x8000;   // 传输内存（句柄 0x55）
+        struct { uint64_t dst, src, n; int kind; } mp[8]; int nmp = 0;   // kind 0 MapMemory、1 共享、2 传输、3 代码
+        int shm_on = 0, tm_on = 0, cm_on = 0, bad_steps = 0, prev_bad = 0, nsteps = 4000, ok_ops = 0; const char *first_bad = NULL; uint64_t first_hp = 0; int first_step = -1;
+        uint64_t seed = 0x258c3266ull; uint64_t hcur = 4 * MB;
+        #define RND() (seed = seed * 6364136223846793005ull + 1442695040888963407ull, seed >> 33)
+        for (int s = 0; s < nsteps; s++) {
+            const char *op = "?"; uint64_t rc = 1; int k = (int)(RND() % 10);
+            if (k == 0) { uint64_t sz = 4 * MB + (RND() % 3) * 2 * MB; op = sz > hcur ? "SetHeapSize 增" : "SetHeapSize 缩"; rc = IV(0x01, 0, sz, 0, 0, 0); if (!rc) hcur = sz; }
+            else if (k <= 2) {   // 0x2C / 0x2D：别名区随机 4 KB 段
+                uint64_t a = az + (RND() % (8 * MB / 0x1000)) * 0x1000, n = (1 + RND() % 24) * 0x1000; if (a + n > az + 8 * MB) n = az + 8 * MB - a;
+                int m = (int)(RND() & 1); op = m ? "MapPhysicalMemory" : "UnmapPhysicalMemory"; rc = IV(m ? 0x2C : 0x2D, a, n, 0, 0, 0);
+            } else if (k <= 7 && nmp < 8) {   // 往栈区 / 空闲区放：随机种类、随机大小（对齐 / 不对齐）
+                int kind = (int)(RND() % 4); uint64_t base = (RND() & 1) ? st : fr, dst = base + (RND() % (8 * MB / HP - 4)) * HP;
+                uint64_t n = kind ? 0x8000 : (uint64_t[]){0x4000, 0x8000, 0x5000, 0x9000, 0xC000}[RND() % 5];
+                if (kind == 0) { uint64_t src = hz + 2 * MB + (uint64_t)(RND() % 8) * 0x40000; op = n & (HP - 1) ? "MapMemory 拷贝" : "MapMemory 对齐"; rc = IV(0x04, dst, src, n, 0, 0); if (!rc) { mp[nmp].dst = dst; mp[nmp].src = src; mp[nmp].n = n; mp[nmp++].kind = 0; } }
+                else if (kind == 1 && !shm_on && base == fr) { op = "MapSharedMemory"; rc = IV(0x13, 0x77, dst, 0x8000, 3, 0); if (!rc) { shm_on = 1; mp[nmp].dst = dst; mp[nmp].n = n; mp[nmp++].kind = 1; } }
+                else if (kind == 1 && !shm_on) { op = "MapSharedMemory 栈区"; rc = IV(0x13, 0x77, dst, 0x8000, 3, 0); if (!rc) { shm_on = 1; mp[nmp].dst = dst; mp[nmp].n = n; mp[nmp++].kind = 1; } }
+                else if (kind == 2 && !tm_on) { op = "MapTransferMemory"; rc = IV(0x51, 0x55, dst, 0x8000, 3, 0); if (!rc) { tm_on = 1; mp[nmp].dst = dst; mp[nmp].n = n; mp[nmp++].kind = 2; } }
+                else if (kind == 3 && !cm_on) { op = "ControlCodeMemory Map"; rc = IV(0x4c, 0x66, 0, dst, 0x8000, 3); if (!rc) { cm_on = 1; mp[nmp].dst = dst; mp[nmp].n = n; mp[nmp++].kind = 3; } }
+            } else if (nmp) {   // 解除一段
+                int i = (int)(RND() % (uint64_t)nmp);
+                if (mp[i].kind == 0) { op = "UnmapMemory"; rc = IV(0x05, mp[i].dst, mp[i].src, mp[i].n, 0, 0); }
+                else if (mp[i].kind == 1) { op = "UnmapSharedMemory"; rc = IV(0x14, 0x77, mp[i].dst, 0x8000, 0, 0); if (!rc) shm_on = 0; }
+                else if (mp[i].kind == 2) { op = "UnmapTransferMemory"; rc = IV(0x52, 0x55, mp[i].dst, 0x8000, 0, 0); if (!rc) tm_on = 0; }
+                else { op = "ControlCodeMemory Unmap"; rc = IV(0x4c, 0x66, 2, mp[i].dst, 0x8000, 0); if (!rc) cm_on = 0; }
+                if (!rc) mp[i] = mp[--nmp];
+            }
+            if (!rc) ok_ops++;
+            int nbad = 0;
+            for (uint64_t hp = b; hp < b + RS; hp += HP) if (s2a_snap_page_released(hp) && kprot(hp) != 0) nbad++;
+            if (nbad) { bad_steps++; if (!first_bad) { first_bad = op; first_hp = 0; first_step = s; } }
+            if (nbad > prev_bad && getenv("S2A_T258_TRACE")) printf("  [258 不变式] 第 %d 步「%s」rc %#llx：违反页 %d → %d\n", s, op, (unsigned long long)rc, prev_bad, nbad);
+            prev_bad = nbad;
+        }
+        CHECK(bad_steps == 0, "#258 不变式：待清零的页必须不可访问——期望 0 步违反，真结果 %d / %d 步违反（成功操作 %d 次）；首次在第 %d 步「%s」后，页 %#llx（区内 +%#llx）",
+              bad_steps, nsteps, ok_ops, first_step, first_bad ? first_bad : "-", (unsigned long long)first_hp, (unsigned long long)(first_hp - b));
+        CHECK(ok_ops > nsteps / 3, "#258 不变式：随机序列要真跑到（成功操作 %d / %d 步，期望 > 1/3）", ok_ops, nsteps);
+        #undef RND
+        #undef IV
+        g_shm = NULL; g_tm_a = 0; g_gfile = 0;
+    }
     {   // 即时存档重放暂存区（s2a_snap_scratch_map）：取窗口顶下 n 字节。期望按布局手算——
         //   ① 别名区整段在窗口外（没有扩展寻址的机型，D-PYHB）：窗口顶落在堆区，堆没提交的部分 → 给出 窗口顶 − n；堆提交到那里 → 0（不崩）
         //   ② 别名区在窗口里：别名区掩码空 → 给出；掩码有页 → 0
