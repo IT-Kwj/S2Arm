@@ -326,7 +326,7 @@ static class Vendor
     static (long hl, List<(long q, List<(long, long)> bl)> segs)? Ue3Chain(Mem d)
     {
         if (!d.Eq(0, UE3_TAG)) return null;
-        for (long s = d.Find(UE3_TAG, 4); s >= 0; s = d.Find(UE3_TAG, s + 1))
+        for (long s = 0; s >= 0; s = d.Find(UE3_TAG, s + 1))   // 先从 0 试：整文件就是压缩段、没有包头
             foreach (int w in new[] { 4, 8 })
             {
                 long p = s; var segs = new List<(long, List<(long, long)>)>();
@@ -336,7 +336,8 @@ static class Vendor
                     if (r is null) break;
                     segs.Add((r.Value.q, r.Value.bl)); p = r.Value.e;
                 }
-                if (segs.Count > 0 && p == d.N) return (s, segs);
+                // 首块是 Oodle 块头才算（unreal_pak.OODLE_HEADS 同族）：同布局的纹理缓存 *.tfc 走别的压缩（0100D560102C8000 / 0100DE70085E8000 真包量过），不认、照旧盲扫
+                if (segs.Count > 0 && p == d.N) return UePak.OODLE_HEADS.Any(h => d.Eq(segs[0].Item1, h)) ? (s, segs) : null;
             }
         return null;
     }

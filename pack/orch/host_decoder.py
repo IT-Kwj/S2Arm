@@ -14,6 +14,7 @@
   · PKZ（魔数 pkzl，猎天使魔女 3）：成员压缩方式有 Oodle*
   · HGPAK（无人深空 NMSARC.*.pak）：压缩档案里有块的存储长既不是 0x20000 也不是该块原长（= Oodle 块，同 hgpak.Hgpak.chunk 的判法）
   · id Tech 7 资源包（IDCL 版本 12，DOOM Eternal）：着色器条目（idtech_idcl.TYPES）有压缩的（Oodle Kraken）
+  · UE3 式包（包标签 9E2A83C1 + 走得通到文件尾的压缩段链，0100F2200C984000 的 *.xxx）：块是 Oodle（graphics/tools/shbake/ue3pkg.py）
 用法：host_decoder.py <RomFS 或追加内容目录>…   要 → 打印原因、退 1；不要 → 退 0"""
 import os, struct, sys
 from pathlib import Path
@@ -25,6 +26,7 @@ import hgpak        # noqa: E402
 import idtech_idcl  # noqa: E402
 import pkz          # noqa: E402
 import unreal_pak   # noqa: E402
+import ue3pkg       # noqa: E402
 
 ONEPACK = b'ONEPACK\0'   # = translator/shader_split.py ONEPACK（单测核两边相等）
 GAME_CODEC = ('Oodle', 'LZ5')
@@ -72,6 +74,10 @@ def _idcl(path):
     return f'id Tech 资源包 {k} 个压缩着色器条目（Oodle Kraken）' if k else None
 
 
+def _ue3(path, size):   # 12-17 #3288：0100F2200C984000 的 *.xxx 按块 Oodle 压缩（扩展名不固定，按头 + 压缩段链判，只读段头）
+    with romfs_list.open_file(path) as f: return 'UE3 式包按块压缩（Oodle）' if ue3pkg.chain_file(f, size) else None
+
+
 def need(dirs):
     """→ 原因列表（每条「相对路径：原因」，空 = 不要游戏解码器）"""
     import uepak
@@ -84,7 +90,8 @@ def need(dirs):
             r = (_hgpak(e.path) if h[:8] == hgpak.MAGIC   # 先按魔数：无人深空的 HGPAK 也叫 .pak（NMSARC.*.pak），按扩展名会当 Unreal pak 判成不要
                  else _pak(e.path) if n.endswith('.pak') else _utoc(e.path) if h[:16] == uepak.TOC_MAGIC
                  else ('Trinity 包（ONEPACK，着色器在 Oodle 条目里）' if h[:8] == ONEPACK and romfs_list.exists(e.path[:-1] + 'd') else None) if n.endswith('.trpfs')
-                 else _pkz(e.path) if h[:4] == b'pkzl' else _idcl(e.path) if idtech_idcl.recognize(h) else None)
+                 else _pkz(e.path) if h[:4] == b'pkzl' else _idcl(e.path) if idtech_idcl.recognize(h)
+                 else _ue3(e.path, e.size) if ue3pkg.head_says(h) else None)
             if r: why.append(f'{e.rel}：{r}')
     return why
 

@@ -45,6 +45,7 @@
 入	pack/stage_direct_profile.sh
 入	pack/stage_extract.sh
 入	pack/decoder_need.sh	要不要游戏自带解码器的 RomFS 容器判据（11-07）：决定抽取前编不编 Mac 宿主，宿主缺了解码器款抽取 0 支，改了会改产物
+入	graphics/tools/shbake/ue3pkg.py	decoder_need.sh 按文件头 + 压缩段链判 UE3 式包要不要游戏解码器（12-17 #3288）
 入	tools/host_build.sh	stage_extract.sh 编宿主（离线编 GLSLC / 解码器）的唯一入口（11-04）
 入	tools/nso_plain.py	graphics/nvn/tools/nso_image.py（读 NSO 的共用加载器）遇 ZBIC 段经它规整：改了会改读出的映像
 入	pack/ue_pak.py
