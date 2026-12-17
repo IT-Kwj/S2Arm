@@ -3,7 +3,8 @@
 //   ① 后台支持协作式取消（ICancellableExtractor）→ Run 返回 3、在阈值 3 秒内返回、日志写出具名失败原因、后台确实收到取消；
 //   ② 同一后台不接取消（改前的行为：ExtractOrch 只能 AbortBackground，手机那一路没接）→ 要等后台自己跑完（8 秒）才返回，
 //      即「没有取消就只能等满」——这一条是①的负对照：阈值若形同虚设，它也会「秒回」，测试立刻红。
-//   ③ 某一步抛「内存不足 / 读写失败」→ 返回 1（出包失败）、日志一行【红】写清哪一步与原因；游戏里缺文件、抽取器自己报红 → 仍返回 3（D-FC72）。
+//   ③ 某一步抛「内存不足 / 读写失败」或游戏里缺文件、格式认不出 → 都返回 3（只少直连库、包照常出好），日志「🔴 直连库失败：<哪一步>（<原因>）」具名，
+//      调用方据它在完成页 / 诊断写降级原因。不能退 1：退 1 是整包出包失败，把能玩的包变成没有包（#3115、D-FC72）。
 using System.Diagnostics;
 using S2A.OnPhone.Extract;
 
@@ -88,12 +89,12 @@ static class Test
         var good = new Good();
         (string name, IExtractor ue, IExtractor glslc, IExtractor split, int want, string say)[] cs =
         {
-            ("直连抽取映射失败（IOException：Cannot allocate memory）", good, good, new Throws(() => new IOException("Cannot allocate memory")), 1, "【红】着色器抽取中途失败，这次没有出包（直连抽取：Throws: IOException: Cannot allocate memory）"),
-            ("直连抽取 OutOfMemoryException（包在并行异常里）", good, good, new Throws(() => new AggregateException(new OutOfMemoryException("mmap 失败"))), 1, "【红】着色器抽取中途失败，这次没有出包（直连抽取："),
-            ("Unreal 着色器存档内存不足", new Throws(() => new OutOfMemoryException("mmap 失败")), good, good, 1, "（Unreal 着色器存档：Throws: OutOfMemoryException: mmap 失败）"),
-            ("GLSLC 离线编内存不足", good, new Throws(() => new OutOfMemoryException("mmap 失败")), good, 1, "（GLSLC 离线编：Throws: OutOfMemoryException: mmap 失败）"),
-            ("反例：游戏里缺文件仍是内容缺口", good, good, new Throws(() => new FileNotFoundException("没有这个文件")), 3, "直连库失败：直连抽取失败（Throws: FileNotFoundException"),
-            ("反例：抽取器认不出格式仍是内容缺口", good, good, new Throws(() => new InvalidDataException("认不出")), 3, "直连库失败：直连抽取失败（Throws: InvalidDataException"),
+            ("直连抽取映射失败（IOException：Cannot allocate memory）", good, good, new Throws(() => new IOException("Cannot allocate memory")), 3, "🔴 直连库失败：直连抽取失败（Throws: IOException: Cannot allocate memory；"),
+            ("直连抽取 OutOfMemoryException（包在并行异常里）", good, good, new Throws(() => new AggregateException(new OutOfMemoryException("mmap 失败"))), 3, "🔴 直连库失败：直连抽取失败（Throws: AggregateException"),
+            ("Unreal 着色器存档内存不足", new Throws(() => new OutOfMemoryException("mmap 失败")), good, good, 3, "🔴 直连库失败：Unreal 着色器存档抽不出（Throws: OutOfMemoryException: mmap 失败；"),
+            ("GLSLC 离线编内存不足", good, new Throws(() => new OutOfMemoryException("mmap 失败")), good, 3, "🔴 直连库失败：GLSLC 离线编失败（Throws: OutOfMemoryException: mmap 失败；"),
+            ("游戏里缺文件", good, good, new Throws(() => new FileNotFoundException("没有这个文件")), 3, "🔴 直连库失败：直连抽取失败（Throws: FileNotFoundException"),
+            ("抽取器认不出格式", good, good, new Throws(() => new InvalidDataException("认不出")), 3, "🔴 直连库失败：直连抽取失败（Throws: InvalidDataException"),
         };
         foreach (var c in cs)
         {
