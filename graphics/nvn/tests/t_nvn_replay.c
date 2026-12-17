@@ -8575,6 +8575,58 @@ static void t_pass_no_attachment(void) {
     g_caps_extra = 0; pass_fresh();
 }
 
+// D-HK48（安卓玩家一款游戏开场全黑，0.8.2）：不挂目标、此刻既没设过视口也没有可用裁剪的绘制，原来整笔丢掉（no_attachment_no_extent）。
+// NVN 语义：没设视口 / 裁剪 = 整张目标（skills/nvn-wire/references/nvn_semantics.md §13；有附件时 rp_draw fill_dyn 已这样做）；
+//   无附件时「整张目标」取这次会话最近开过的有附件通道的目标尺寸（游戏坐标）。期望值手算：
+//   ① 裁剪在后：先在 64x36 目标上画一笔 → 摘掉目标、不设视口 / 裁剪再画 → 开无附件通道 64x36、这一笔照发；
+//      随后设裁剪 24x20 再画：24x20 不超出 64x36，留在同一通道。共 3 笔、2 个通道、0 项未接
+//   ② 裁剪宽高为 0：同样先画一笔，摘目标后只设裁剪 (0,0,0,0) 再画 → 片元一个也落不进，这一笔不发（裁剪与目标无交集，同有附件时），不算未接
+//   ④ 设了视口但宽高为 0：不按整张目标补，照旧不发、记 no_attachment_no_extent 一笔
+//   ③ 会话里还没开过任何目标、也没视口 / 裁剪：拿不到「整张目标」→ 仍记 no_attachment_no_extent。画 4 笔：累计 4；
+//      红行共 4 行：第 1 笔两条首次行（pass no_attachment_no_extent、draw pass_begin_failed，同诊断里成对出现），第 2、4 笔（2 的幂）各一行带计数，最后一行写「累计丢了 4 笔」
+static void q_env_novp(stream *s, int with_rt) {
+    memset(&g_fprog, 0, sizeof g_fprog); for (int st = 0; st < RP_PROG_INLINE_STAGES; ++st) for (int i = 0; i < RP_PROG_ENT_MAX; ++i) g_fprog.ent[st][i].src_reg2 = UINT16_MAX; g_fprog.sh[0] = &g_fsh[0]; g_fprog.sh[1] = &g_fsh[1]; g_fprog.color_out_mask = 0xffffffffu;
+    g_qrt = mk_tex(91, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+    put_set_rt(s, with_rt ? &g_qrt : NULL, NULL);
+}
+static void t_pass_noatt_no_vp(void) {
+    g_caps_extra = NVN_GPU_CAP_NO_ATTACH_PASS;
+    // ① 裁剪在后
+    pass_fresh(); int d0 = g_gdraws;
+    stream s = {0}; q_env_novp(&s, 1); q_draw(&s);
+    put_set_rt(&s, NULL, NULL); q_draw(&s);
+    p_scissor *sc = put(&s, OP_SCISSOR, sizeof *sc); sc->x = 0; sc->y = 0; sc->w = 24; sc->h = 20; q_draw(&s);
+    end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_gdraws == d0 + 3);
+    CHECK(g_npd == 2 && g_pd[0].ncolor == 1 && g_pd[0].w == 64 && g_pd[0].h == 36);
+    CHECK(g_pd[1].ncolor == 0 && !g_pd[1].depth.view && g_pd[1].w == 64 && g_pd[1].h == 36);
+    CHECK(g_last_dyn.has_sc && g_last_dyn.sc[2] == 24 && g_last_dyn.sc[3] == 20);
+    CHECK(nvn_unimpl_count("pass", "no_attachment_no_extent") == 0 && nvn_unimpl_kinds() == 0);
+    // ② 裁剪宽高为 0
+    pass_fresh(); d0 = g_gdraws;
+    stream s2 = {0}; q_env_novp(&s2, 1); q_draw(&s2);
+    put_set_rt(&s2, NULL, NULL);
+    sc = put(&s2, OP_SCISSOR, sizeof *sc); sc->x = 0; sc->y = 0; sc->w = 0; sc->h = 0; q_draw(&s2);
+    end(&s2); submit1(&s2); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_gdraws == d0 + 1);
+    CHECK(nvn_unimpl_count("pass", "no_attachment_no_extent") == 0 && nvn_unimpl_kinds() == 0);
+    // ③ 会话里还没开过任何目标
+    pass_fresh(); d0 = g_gdraws;
+    const int red0 = g_red_lines;
+    stream s3 = {0}; q_env_novp(&s3, 0); q_draw(&s3); q_draw(&s3); q_draw(&s3); q_draw(&s3);
+    end(&s3); submit1(&s3); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_gdraws == d0 && nvn_unimpl_count("pass", "no_attachment_no_extent") == 4);
+    CHECK(g_red_lines - red0 == 4 && strstr(g_last_red, "累计丢了 4 笔"));
+    // ④ 设了视口但宽高为 0（游戏明说什么都不画）：不按整张目标补，照旧不发、记一笔（零宽视口交给 Vulkan 违规）
+    pass_fresh(); d0 = g_gdraws;
+    stream s4 = {0}; q_env_novp(&s4, 1); q_draw(&s4);
+    put_set_rt(&s4, NULL, NULL);
+    p_viewports *vp = put(&s4, OP_VIEWPORTS, sizeof *vp); vp->n = 1; q_draw(&s4);
+    end(&s4); submit1(&s4); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_gdraws == d0 + 1 && nvn_unimpl_count("pass", "no_attachment_no_extent") == 1);
+    g_caps_extra = 0; pass_fresh();
+}
+
 // 块压缩贴图经「一块当一个像素」的非压缩视图当渲染目标（#709，对照 nvn_mtl.m bcrt_attach）：同深度影子一套，影子按块数建。
 // 期望值手算：64x32 的 BC1（RGBA_DXT1，一块 4x4、8 字节）配 RG32UI 视图 → 影子 16x8、一个像素 8 字节 → 行 128 字节、整张 1024 字节；
 // 基底那边的拷贝区域按像素给整级 64x32。BC3（RGBA_DXT5，一块 16 字节）16x16 配 RGBA32UI → 影子 4x4、行 64、整张 256。
@@ -16725,6 +16777,7 @@ int main(int argc, char **argv) {
     CASE(t_draw_tex);
     CASE(t_pass_depth_shadow);
     CASE(t_pass_no_attachment);
+    CASE(t_pass_noatt_no_vp);
     CASE(t_pass_bc_shadow);
     CASE(t_pass_bc_shadow_3d);
     CASE(t_autoflush);
