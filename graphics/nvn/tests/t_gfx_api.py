@@ -32,6 +32,9 @@ CASES = [
     ('NVN 渲染器在 ExeFS subsdk（main 不导入，subsdk1 导入）', F(nvn_module='exefs/subsdk1'), 'nvn'),
     ('GL 判法先于别的模块的 NVN：AM2R 形态（GL 驱动在 subsdk0）即便给了 nvn_module 也按 GL', F(egl_window=True, egl_proc=True, gl_driver='subsdk0', nvn_module='exefs/subsdk0'), 'gl'),
     ('Vulkan 判法先于别的模块的 NVN', F(vk=100, nvn_module='exefs/subsdk1'), 'vulkan'),
+    ('NVN2 启动壳（#3278 形态：main 只导入 nv::InitCheck，渲染器在运行时解出的 NRO）', F(nv_shell=['_ZN2nv9InitCheckEv']), 'nvn'),
+    ('Vulkan 款也导入 nv:: 驱动入口：按 Vulkan', F(vk=100, nv_shell=['_ZN2nv18InitializeGraphicsEPvm']), 'vulkan'),
+    ('GL 驱动在别的模块的款也导入 nv:: 驱动入口：按 GL', F(egl_window=True, egl_proc=True, gl_driver='subsdk0', nv_shell=['_ZN2nv18InitializeGraphicsEPvm']), 'gl'),
     ('main 不是 NSO（出包单测的假产物根）', None, 'unknown'),
     ('32 位游戏（二之国形态）', {'arm32': True}, 'arm32'),
 ]
@@ -209,6 +212,21 @@ with tempfile.TemporaryDirectory() as d:
             else: sys.modules['nso_syms'] = keep
         ok = got_api == 'unknown' and got_why.endswith(want_tail); fails += not ok; CASES.append(None)
         print(f'  {"过" if ok else "败"} main 导入 {len(syms)} 个：依据尾部期望 {want_tail!r}，得 {got_why[-80:]!r}')
+# #3278：Switch 2 NVN2 启动壳——main 只导入 nv::InitCheck 与 nn::os（不导入 nvnBootstrapLoader / vk* / EGL），ExeFS 只有 main → nvn，依据写 nv:: 入口；
+#   只导入 nn::（_ZN2nn，与 _ZN2nv 只差一个字母）的仍是 unknown（上面 #2877 一例）。期望手写
+with tempfile.TemporaryDirectory() as d:
+    ex = os.path.join(d, 'exefs'); os.mkdir(ex)
+    open(os.path.join(ex, 'main.npdm'), 'wb').write(b'META' + bytes(8) + struct.pack('<I', 1) + bytes(0x70))
+    open(os.path.join(ex, 'main'), 'wb').write(b'NSO0' + bytes(65536 - 4))
+    keep = sys.modules.get('nso_syms')
+    sys.modules['nso_syms'] = types.SimpleNamespace(load=lambda p: b'', dynsyms=lambda img: [('_ZN2nv9InitCheckEv', 0, 0), ('_ZN2nn2os10SleepThreadE', 0, 0)])
+    try:
+        got_api, got_why = classify(features(ex, None))
+    finally:
+        if keep is None: sys.modules.pop('nso_syms', None)
+        else: sys.modules['nso_syms'] = keep
+    ok = got_api == 'nvn' and 'nv:: 入口 1 个（_ZN2nv9InitCheckEv）' in got_why and 'NVN2 启动壳' in got_why; fails += not ok; CASES.append(None)
+    print(f'  {"过" if ok else "败"} NVN2 启动壳 main（导入 nv::InitCheck + nn::os）：期望 nvn、依据带 nv:: 入口，得 {got_api} {got_why!r}')
 # #3274：main 导入 0 个、本体却解出 20 MB（RomFS 镜像 19 MB，稀疏文件）→ 依据只记大小、不带「只剩外壳」（静态链接的完整本体不是外壳）。期望手写
 with tempfile.TemporaryDirectory() as d:
     ex = os.path.join(d, 'exefs'); os.mkdir(ex)
