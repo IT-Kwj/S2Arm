@@ -22,6 +22,7 @@
 #include "direct/provider_vk.h"   // 弱符号：没有 provider 的构建里为 NULL
 #include <errno.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,6 +59,15 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct s2a_android_runtime_status g_status;
 static const s2a_host_api_v1 *g_host;
 static int g_used, g_services_ready, g_services_attempted;
+// run_v2 解析描述文件时本局会话日志（host-*.log，诊断包里的 logs/host.log）还没接上 stderr（run_common 才接）：
+//   那里的红行先存这里，接上之后照原文补打。12-16 trL3：闭包不符、整份离线库被丢，这行只进了没人收的 stderr
+static char g_prelog[768];
+static void prelog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void prelog(const char *fmt, ...) {
+    size_t used = strlen(g_prelog);
+    if (used >= sizeof g_prelog - 1) return;
+    va_list ap; va_start(ap, fmt); vsnprintf(g_prelog + used, sizeof g_prelog - used, fmt, ap); va_end(ap);
+}
 static struct s2a_guest_main_args g_guest_args;
 
 static int stop_requested(void) { return s2a_android_host_stop_requested(); }
@@ -155,6 +165,7 @@ static int run_common(const struct s2a_android_runtime_request *r,
             fprintf(stderr, "[s2a] 【红】S2A_DOCS bind failed (errno=%d): docs-root records (direct_guard, patches) unavailable\n", drc);
     }
 #endif
+    if (g_prelog[0]) { fputs(g_prelog, stderr); fflush(stderr); g_prelog[0] = 0; }   // 会话日志接上之前记下的行（run_v2）
     if (!s2a_window_ok()) return failed(S2A_RUNTIME_WINDOW, 0, "native guest window unavailable");
     // selfcheck 核对仍未裁剪的真实64GiB窗口和已注册HostApi内存事实；必须在loader/NPDM之前。
     if (!s2a_selfcheck()) return failed(S2A_RUNTIME_SELFCHECK, 0, s2a_selfcheck_hint());
@@ -432,11 +443,11 @@ int s2a_android_runtime_run_v2(const struct s2a_android_runtime_request_v2 *r) {
             char own[sizeof descriptor.translator_closure];
             if (s2a_direct_compiler_closure_v1 && s2a_direct_compiler_closure_v1(own, (int32_t)sizeof own) > 0 &&
                 strcmp(own, descriptor.translator_closure)) {
-                fprintf(stderr, "[s2a] 【红】graphics descriptor closure %s is not this engine's compiler (%s); "
-                        "using the engine's identity and ignoring its offline library (descriptor predates the installed engine)\n",
-                        descriptor.translator_closure, own);
+                prelog("[s2a] 【红】graphics descriptor closure %s is not this engine's compiler (%s); "
+                       "using the engine's identity and ignoring its offline library (descriptor predates the installed engine)\n",
+                       descriptor.translator_closure, own);
 #if defined(__ANDROID__) || defined(__OHOS__)
-                // 同一行直接写系统日志：stderr 这时还没泵进 logcat，当局读不到（12-16 trL3：APK 编进旧编译器、整份离线库被丢，这行没人看见）
+                // 同一行也直接写系统日志（会话日志那份见 prelog）
                 __android_log_print(ANDROID_LOG_ERROR, "S2Arm", "[s2a] 【红】graphics descriptor closure %s is not this engine's compiler (%s); "
                                     "ignoring its offline library", descriptor.translator_closure, own);
 #endif
@@ -448,7 +459,7 @@ int s2a_android_runtime_run_v2(const struct s2a_android_runtime_request_v2 *r) {
         else if (r->mode_preference == S2A_DIRECT_MODE_DIRECT)
             return S2A_RUNTIME_DIRECT;   // 手动 direct 的坏描述/错标题不落到 generic
         else
-            fprintf(stderr, "[s2a] graphics descriptor rejected (%d: %s); AUTO selects generic\n", parse, why);
+            prelog("[s2a] graphics descriptor rejected (%d: %s); AUTO selects generic\n", parse, why);
     }
     struct s2a_android_services_request_v2 services;
     memset(&services, 0, sizeof services);
