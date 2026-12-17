@@ -41,7 +41,10 @@ def catalogue(c, gid, game, program, pack):
             h.update(block)
     cat = dict(schema=program_pack.SCHEMA, title_id=gid, name=game.get('name') or '', display_version=game.get('display') or '',
                host_abi=HOST_ABI, chain=(host_update.engine_compat(c) or {}).get('dmshChain', ''), rewriter_id=artifact['rewriteAbi'],
-               image=MAIN_IMAGE, image_sha256=h.hexdigest(), team=None)
+               image=MAIN_IMAGE, image_sha256=h.hexdigest(), team=None,
+               # 改写语义代数（资源包 artifact 的 rewriteGen，make_pack 取各模块 fixups 表头最小值；12-06 以前的包没有 = 1）：
+               #   手机导入只拦「比 App 新」（runtime/src/pack_apply.c → app_too_old），旧的起局时就地补改（android/native/module.c）
+               rewrite_gen=artifact.get('rewriteGen', 1))
     cat.update(core.packed_by(c.engine))
     return cat
 

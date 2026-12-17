@@ -150,6 +150,7 @@
 入	runtime/ns2pro/NS2Telemetry.c
 入	runtime/ns2pro/NS2Transport.m
 入	runtime/ns2pro/include
+入	runtime/rewriter/rewrite_gen.h
 入	runtime/src
 入	runtime/third_party
 入	runtime/tests/mk
@@ -251,6 +252,10 @@
 不	tests/rewrite_redzone_exec.c
 不	tests/rewrite_signed_jt_exec.c
 不	tests/rewriter_api_test.c
+不	runtime/rewriter/capi.c
+不	runtime/rewriter/main.c
+不	runtime/rewriter/rewriter.c
+不	runtime/rewriter/rewriter.h
 不	tests/sync_contract_litmus.c
 不	tests/sync_publish_litmus.c
 不	tests/vpad_screen_lock_test.c

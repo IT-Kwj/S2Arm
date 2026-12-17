@@ -36,7 +36,7 @@ def main():
     inputs = sources + [ROOT / "runtime/src/native.h", ROOT / "runtime/src/loader.h",
                         ROOT / "runtime/include/s2a_native.h", ROOT / "platform/plat.h",
                         ROOT / "android/native/module.h", ROOT / "android/native/nro_nso.h", ROOT / "runtime/include/s2a_nro_rt.h",
-                        ROOT / "runtime/rewriter/rewriter.c", ROOT / "runtime/rewriter/rewriter.h",
+                        ROOT / "runtime/rewriter/rewriter.c", ROOT / "runtime/rewriter/rewriter.h", ROOT / "runtime/rewriter/rewrite_gen.h",
                         ROOT / "android/tests/synth_nro.py", HOST_ANDROID_COMPAT,
                         Path(__file__).resolve()]
     hashes = {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}
@@ -66,7 +66,8 @@ def main():
     run(["cmake", "--build", rw_build, "--target", "s2a_rewriter", "--parallel", "4"], "rewriter-build", timeout=900)
     rw_libs = [rw_build / "libs2a_rewriter.a"]   # Capstone 是对象库，目标文件已并进这份静态库
     rw_id = hashlib.sha256((hashlib.sha256((ROOT / "runtime/rewriter/rewriter.c").read_bytes()).hexdigest()
-                            + hashlib.sha256((ROOT / "runtime/rewriter/rewriter.h").read_bytes()).hexdigest()).encode()).hexdigest()[:16]
+                            + hashlib.sha256((ROOT / "runtime/rewriter/rewriter.h").read_bytes()).hexdigest()
+                            + hashlib.sha256((ROOT / "runtime/rewriter/rewrite_gen.h").read_bytes()).hexdigest()).encode()).hexdigest()[:16]
 
     def cflags(source):
         # Only the platform adapter uses the real Apple branch; everything under

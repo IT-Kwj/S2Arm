@@ -62,6 +62,11 @@
         "android-sp-safe-v1"
       ]
     },
+    "rewriteGen": {
+      "description": "改写语义代数（runtime/rewriter/rewrite_gen.h S2A_REWRITE_GEN）：包里各模块 fixups 表头的最小值；没有 = 1（旧包）。手机起局低于 App 的就地补改，高于 App 的导入拒收",
+      "type": "integer",
+      "minimum": 1
+    },
     "runtime": {
       "type": "object",
       "additionalProperties": false,

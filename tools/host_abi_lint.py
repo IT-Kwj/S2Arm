@@ -13,7 +13,7 @@ import argparse, re, subprocess, sys
 HEADER = "runtime/include/s2a_host_abi.h"
 # 宿主读产物的约定所在：写的一方（改写器、容器组装）与读的一方（宿主载入 / 补丁点 / 地址需求 / 启动上下文布局）
 CONTRACT = (
-    "runtime/rewriter/rewriter.c", "runtime/rewriter/rewriter.h", "runtime/rewriter/main.c",   # 跳板 / 虚拟寄存器槽 / 门控表、*.fixups / *.gates 的写法
+    "runtime/rewriter/rewriter.c", "runtime/rewriter/rewriter.h", "runtime/rewriter/rewrite_gen.h", "runtime/rewriter/main.c",   # 跳板 / 虚拟寄存器槽 / 门控表、*.fixups / *.gates 的写法
     "runtime/src/loader.c", "runtime/include/s2a_programs.h",                                   # 载入程序：读 *.fixups / *.gates、程序目录布局
     "runtime/src/patch.c", "runtime/include/patch.h",                                           # *.sites
     "runtime/src/svc_mem.c",                                                                    # addr_need.tsv

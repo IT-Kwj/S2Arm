@@ -1,5 +1,5 @@
 #!/bin/bash
-# 门禁覆盖：runtime/rewriter/rewriter.c runtime/rewriter/rewriter.h runtime/rewriter/main.c
+# 门禁覆盖：runtime/rewriter/rewriter.c runtime/rewriter/rewriter.h runtime/rewriter/rewrite_gen.h runtime/rewriter/main.c
 # 改写器「独占存补 release」单测（rewriter.c rel_upgrade；合成 NSO，约 1 秒）：bash tests/rewrite_rel_test.sh
 # 合成 main 代码段 7 组，各组首条在下表偏移、以 ret 收尾；期望全按 ARMv8 编码手算（stlxr / stlxp = stxr / stxp | bit 15），不跑被测实现：
 #   甲 0x100 续作挂链（极品飞车 main 0x756670 形态）：ldxp x12,x11,[x0]; cmp; b.ne; stxp w10,x1,x9,[x0]; cbnz → stxp 改 stlxp

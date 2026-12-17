@@ -838,6 +838,7 @@
 文件	runtime/rewriter/main.c
 文件	runtime/rewriter/nro_to_nso.py
 文件	runtime/rewriter/prepare_deps.py
+文件	runtime/rewriter/rewrite_gen.h
 文件	runtime/rewriter/rewriter.c
 文件	runtime/rewriter/rewriter.h
 目录	tools

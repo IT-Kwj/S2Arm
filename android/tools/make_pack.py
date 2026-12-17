@@ -37,6 +37,17 @@ COPY_STAGE = '打包游戏资源'   # 拷资源 + 算摘要的字节计数；pac
 REWRITE_STAGE = '改写游戏程序（字节）'   # 改写各模块的字节计数（（字节）结尾 = 界面按字节显示）；package.py 开头同样先报 0
 MODULES = ['main', 'sdk'] + [f'subsdk{i}' for i in range(10)]
 REWRITE_ABI = 'android-sp-safe-v1'   # nothing stashed below sp (fixups "# REWRITE_ABI"); BootContract requires it
+# 改写语义代数：只认 runtime/rewriter/rewrite_gen.h 的 S2A_REWRITE_GEN 一处（改写器写进 fixups「# REWRITE_GEN」）
+with open(os.path.join(REPO, 'runtime/rewriter/rewrite_gen.h'), encoding='utf-8') as _f:
+    REWRITE_GEN = int(re.search(r'^#define S2A_REWRITE_GEN (\d+)$', _f.read(), re.M).group(1))
+
+
+def module_rewrite_gen(h, name):
+    """模块 fixups 表头的改写语义代数：没有 REWRITE_GEN 行 = 1（12-06 以前的改写器）；比本引擎认的新 = 出包工具与改写器不同版，报红"""
+    value = h.get('REWRITE_GEN', '1')
+    if not re.fullmatch(r'[1-9][0-9]*', value) or int(value) > REWRITE_GEN:
+        sys.exit(f'【红】module {name}: invalid REWRITE_GEN {value}（本引擎认到 {REWRITE_GEN}）')
+    return int(value)
 RUNTIME_VERSION = '0.1.0'
 # 直连（NVN->Vulkan）产物：requiredFeatures 里唯一允许出现的能力，descriptor 位置由 BootContract 固定。
 GRAPHICS_FEATURE = 'org.s2arm.graphics.v1'
@@ -1040,7 +1051,7 @@ def write_artifact(out, index_sha, files, total, graphics=None, packed=None):
     title = program_title(out, struct.unpack_from('<Q', nacp, 0x3038)[0])
     # modules 顺序 = 装载顺序（BootContract → load_modules_from_source → loader.c 全局符号解析），按 Horizon 序写：
     # main → subsdk0..N（数字序）→ sdk；字母序会让 subsdk 里和 sdk 重名的符号错绑到 sdk。
-    modules = []
+    modules, gens = [], []
     # Path.glob 只把 pattern 段当模式、基路径按字面量走：out 带 [ ] 等元字符时
     # glob.glob(join(out, …)) 会把目录名当字符类 → 静默零匹配 → modules:[] 出包（qa-169163 实测）。
     for name in load_order(p.name[:-len('.patched.bin')]
@@ -1054,12 +1065,16 @@ def write_artifact(out, index_sha, files, total, graphics=None, packed=None):
         if build:
             m['buildId'] = build
         modules.append(m)
+        gens.append(module_rewrite_gen(h, name))
     # SOURCE_DATE_EPOCH keeps the artifact (and its hash) reproducible across identical builds.
     stamp = datetime.datetime.fromtimestamp(int(os.environ.get('SOURCE_DATE_EPOCH', '0')) or datetime.datetime.now().timestamp(),
                                             datetime.timezone.utc)
     artifact = {
         'version': 1, 'titleId': f'{title:016X}', 'contentRoot': 'sha256-' + index_sha,
         'target': 'android', 'guestAbi': 'aarch64', 'rewriteAbi': REWRITE_ABI,
+        # 改写语义代数（runtime/rewriter/rewrite_gen.h）：取各模块 fixups 表头的最小值（没有这一行 = 1），即包里实际是哪一版语义；
+        #   手机起局按模块表头逐个核、低了就地补改（android/native/module.c），导入时核「不比 App 新」（runtime/src/pack_apply.c）
+        'rewriteGen': min(gens) if gens else REWRITE_GEN,
         'runtime': {'version': RUNTIME_VERSION, 'backend': 'vulkan'},
         'package': {'manifest': 'manifest.json', 'indexSha256': index_sha, 'files': files, 'bytes': total},
         'npdm': 'exefs/main.npdm', 'control': 'ctl/control.nacp', 'modules': modules,

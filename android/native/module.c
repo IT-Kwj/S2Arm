@@ -8,8 +8,10 @@
 #include <string.h>
 #include <sys/mman.h>
 #include "archangel_wings_01001b300b9be000.h"
+#include "../../runtime/rewriter/rewrite_gen.h"
 #include <sys/stat.h>
 #include <unistd.h>
+#include <time.h>
 
 #if defined(__OHOS__)
 #define S2A_MODULE_TARGET "ohos"
@@ -123,7 +125,14 @@ int s2a_module_layout_mem(const char *text, size_t len, const char *what, struct
             continue;
         }
 #endif
-        if (!strcmp(key, "LOAD_BIAS")) l->load_bias = strtoull(v, NULL, 16);
+        if (!strcmp(key, "REWRITE_GEN")) {
+            unsigned long gen = strtoul(v, NULL, 10);
+            if (l->rewrite_gen || !gen) return fail(err, n, EINVAL, "%s: invalid or duplicate REWRITE_GEN", path);
+            if (gen > S2A_REWRITE_GEN)
+                return fail(err, n, ENOEXEC, "%s: rewrite generation %lu is newer than this app (%d): update S2Arm", path, gen, S2A_REWRITE_GEN);
+            l->rewrite_gen = (unsigned)gen;
+        }
+        else if (!strcmp(key, "LOAD_BIAS")) l->load_bias = strtoull(v, NULL, 16);
         else if (!strcmp(key, "PATCH_OFF")) l->patch_off = strtoll(v, NULL, 16);
         else if (!strcmp(key, "PATCH2_OFF")) l->patch2_off = strtoll(v, NULL, 16);
         else if (!strcmp(key, "PATCH2_LEN")) l->patch2_len = strtoull(v, NULL, 16);
@@ -150,6 +159,7 @@ int s2a_module_layout_mem(const char *text, size_t len, const char *what, struct
     }
     if (!target || !abi)
         return fail(err, n, ENOEXEC, "%s: missing " S2A_MODULE_TARGET " target or rewrite ABI", path);
+    if (!l->rewrite_gen) l->rewrite_gen = 1;   // 12-06 以前的改写器不写这一行
 #if defined(__OHOS__)
     if (!tsdoff) return fail(err, n, ENOEXEC, "%s: missing KEY_TSDOFF_IDX", path);
     if (fps_abi != fps_sha) return fail(err, n, ENOEXEC, "%s: incomplete FPS ABI/digest binding", path);
@@ -234,6 +244,29 @@ int s2a_module_map(const char *dir, const char *name, const uint64_t slot_off[S2
     return e;
 }
 
+// 旧代数产物 → 当前代数，就地补改（各步口径见 runtime/rewriter/rewrite_gen.h）。text = 映像基址（代码段 [0, TEXT_END)），
+//   patch / patch2 = 两个补丁岛在本次映射里的位置与长度（旧改写器把改写点上的原指令搬进岛，岛也要补）。回 0 或 errno（err 写明原因）
+int s2a_module_gen_upgrade(const char *what, const struct s2a_module_layout *l, uint8_t *text, uint8_t *patch, size_t patch_bytes,
+                           uint8_t *patch2, size_t patch2_bytes, char *err, size_t n) {
+    if (l->rewrite_gen >= 2) return 0;
+    struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
+    int nro = l->text_end >= 0x80 && !memcmp(text + 0x10, "NRO0", 4);   // NRO 头 [4, 0x80) 是数据（同改写器 pac_strip）
+    size_t changed = 0, stuck = s2a_rewrite_gen2_span(text, (size_t)l->text_end, nro, &changed);
+    if (patch && patch_bytes) stuck += s2a_rewrite_gen2_span(patch, patch_bytes, 0, &changed);
+    if (patch2 && patch2_bytes) stuck += s2a_rewrite_gen2_span(patch2, patch2_bytes, 0, &changed);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long ms = (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
+    if (stuck)
+        return fail(err, n, ENOEXEC, "%s: 这个包是 12-06 以前的电脑端出的（改写语义第 %u 代），有 %zu 处带认证的取数（ldraa / ldrab）要加补丁岛，"
+                    "手机上没有原始程序、补不了：请把电脑上的 S2Arm 更新到最新再重新出这一款", what, l->rewrite_gen, stuck);
+#if defined(__ANDROID__) || defined(__OHOS__)
+    LOG("%s: 改写语义第 %u 代 → 第 %d 代，起局就地补改 %zu 字（指针认证去密钥，%ld ms）", what, l->rewrite_gen, S2A_REWRITE_GEN, changed, ms);
+#else
+    (void)what; (void)ms;
+#endif
+    return 0;
+}
+
 int s2a_module_map_mem(const char *what, const char *fixups, size_t fixups_len, const uint8_t *raw, size_t sz,
                        const uint64_t slot_off[S2A_KEY_N], struct s2a_module *m, char *err, size_t n) {
     const char *path = what;
@@ -298,10 +331,18 @@ int s2a_module_map_mem(const char *what, const char *fixups, size_t fixups_len, 
     m->patch2_size = l2;
     if (far) { memcpy(m->base, raw, l->file_image_len); memcpy(a, raw + l->file_image_len, sz - l->file_image_len); }
     else memcpy(m->base, raw, sz);
+    if (l2) memcpy(m->base + l->patch2_off, raw + sz, sz_all - sz);
+    // 改写语义代数低于本 App 的：在这份私有拷贝上就地补改到当前代（rewrite_gen.h），包文件不动；补不了的拒装并写明原因
+    if (l->rewrite_gen < S2A_REWRITE_GEN) {
+        uint8_t *patch = far ? a : m->base + l->patch_off;
+        size_t patch_bytes = far ? sz - l->file_image_len : sz - (size_t)l->patch_off;
+        e = s2a_module_gen_upgrade(what, l, m->base, patch, patch_bytes, l2 ? m->base + l->patch2_off : NULL, (size_t)l2, err, n);
+        if (e) { s2a_module_unmap(m); return e; }
+    }
 #if defined(__ANDROID__)
+    // 单款补丁按当前代的代码改：放在补改之后（出包时改写器的 pac_strip 也在一切改写之前）
     s2a_01001b300b9be000_apply_archangel_wings(what, m->base, far ? (uint64_t)l->file_image_len : (uint64_t)sz);
 #endif
-    if (l2) memcpy(m->base + l->patch2_off, raw + sz, sz_all - sz);
     uint64_t *page = (uint64_t *)(m->base + l->key_page_off);
     memset(page, 0, l->key_page_size);
     for (unsigned k = 0; k < S2A_KEY_N; k++) page[l->key_idx[k]] = slot_off[k];
