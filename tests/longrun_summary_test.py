@@ -300,7 +300,10 @@ class LongrunTest(unittest.TestCase):
                    "[gal] 收局 帧节拍：交换间隔 2，每帧 33.3 ms（30.0 帧/秒） boot_us=2000000\n")
         unstamped = ("[gal] 帧节拍：交换间隔 2，每帧 33.3 ms（30.0 帧/秒）\n"
                      "[gal] 收局 帧节拍：交换间隔 2，每帧 33.3 ms（30.0 帧/秒）\n")
-        for text in (unstamped, stamped):
+        # 直连宿主 12-17 起行尾带起始帧号 frame=N（tools/game_fps.py 按 MARK 后帧数取占多数用）：照认、读数不变
+        framed = ("[s2a] [gal] 帧节拍：交换间隔 2，每帧 33.3 ms（30 帧/秒） frame=120\n"
+                  "[gal] 收局 帧节拍：交换间隔 2，每帧 33.3 ms（30.0 帧/秒）\n")
+        for text in (unstamped, stamped, framed):
             s = report(text)["sessions"][0]
             self.assertEqual(s["summary"]["requested_fps_observations"], [30])
             self.assertEqual(fps_mod.target(text), fps_mod.target(unstamped))
