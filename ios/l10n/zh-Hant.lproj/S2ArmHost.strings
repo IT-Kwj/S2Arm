@@ -887,6 +887,7 @@
 "onphonePack.status.done" = "已完成";
 "onphonePack.status.todo" = "待做";
 "onphonePack.status.skipped" = "未接入，已跳過";
+"onphonePack.status.notBuilt" = "未編成（原因見下方黃字）";
 "onphonePack.status.failed" = "失敗";
 "onphonePack.state.running" = "正在出包…";
 "onphonePack.state.pausing" = "正在暫停：等目前步驟走到檢查點…";

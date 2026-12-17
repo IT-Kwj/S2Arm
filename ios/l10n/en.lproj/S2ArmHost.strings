@@ -887,6 +887,7 @@
 "onphonePack.status.done" = "Done";
 "onphonePack.status.todo" = "Waiting";
 "onphonePack.status.skipped" = "Not connected yet, skipped";
+"onphonePack.status.notBuilt" = "Not built (reason in yellow below)";
 "onphonePack.status.failed" = "Failed";
 "onphonePack.state.running" = "Packing…";
 "onphonePack.state.pausing" = "Pausing when the current step reaches a safe point…";

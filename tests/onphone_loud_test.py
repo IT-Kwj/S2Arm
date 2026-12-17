@@ -12,6 +12,7 @@
   ⑦ 关自动锁屏（12-11）：s2a_opp_keep_awake 只看出包状态——在跑 / 正在暂停 1，没活 / 停着 / 出完 / 失败 / 取消 / 上次没跑完 0；
      出包页收起（g_page 不在窗口）照样在跑就不锁屏：onphone_pack_ui.m 的 keep_awake 不看出包页、走 app.m 保持亮屏的第 4 位，不再直接写 idleTimerDisabled（源码结构核）
   ⑧ 段 7 还要多少秒（12-11）：s2a_opp_s7_rem 按当前分步速度外推、后续分步按先验；认不出的分步 / 不知道着色器数返回 −1
+  ⑩ 降级时段 7 那一行（12-16）：标「未编成（原因见下方黄字）」黄色，不借「未接入，已跳过」；6 种语言都有（源码结构核）
 期望全部手写，不取自被测实现的输出。"""
 import ctypes, json, os, pathlib, subprocess, sys, tempfile, unittest
 
@@ -324,6 +325,19 @@ class KeepAwake(unittest.TestCase):
         self.assertNotIn('idleTimerDisabled', ui.replace('// ', ''), '出包界面不再直接写系统开关（会盖掉游戏库解包 / 游戏画面的亮屏）')
         app = (H / 'ios/app.m').read_text(encoding='utf-8')
         self.assertIn('void s2a_ios_pack_awake(int on) { s2a_ios_awake_set(4, on); }', app)
+
+
+class NotBuiltLabel(unittest.TestCase):   # ⑩ 降级时段 7 那一行（12-16 #3115）：标「未编成」黄字，不借「未接入，已跳过」；6 种语言都有这条
+    def test_degraded_row_says_not_built(self):
+        ui = (H / 'ios/onphone_pack_ui.m').read_text(encoding='utf-8')
+        self.assertIn('BOOL notBuilt = bare && i == S2A_OPP_SHADER_BUILD;', ui)
+        self.assertIn('txt = S2AL(@"onphonePack.status.notBuilt")', ui)
+        self.assertNotIn('bare && i == S2A_OPP_SHADER_BUILD ? S2A_OPP_ST_SKIPPED', ui, '降级不再借「未接入」那个状态显示')
+        want = {'zh-Hans': '未编成（原因见下方黄字）', 'zh-Hant': '未編成（原因見下方黃字）', 'en': 'Not built (reason in yellow below)',
+                'ja': '作成できず（理由は下の黄色の文）', 'es': 'No se compiló (motivo en amarillo abajo)', 'fr': 'Non compilé (raison en jaune ci-dessous)'}
+        for l, w in want.items():
+            lines = (H / f'ios/l10n/{l}.lproj/S2ArmHost.strings').read_text(encoding='utf-8').splitlines()
+            self.assertIn(f'"onphonePack.status.notBuilt" = "{w}";', lines, l)
 
 
 if __name__ == '__main__':
