@@ -12,14 +12,14 @@ printf '入\tx/a.py\n' > $T/r/pack/stage_inputs/extract.tsv; echo 'v = 1' > $T/r
 g init -q; g add -A; g commit -qm base; B=$(g rev-parse HEAD)
 g checkout -qb br; echo 'v = 1  # 只加注释' > $T/r/x/a.py; g commit -qam edit
 o=$("$PY" "$H/tools/coldcheck.py" $T/r $B br); r=$?
-ck "入文件改了、没登记 → 冷（rc=${r}：$o）" '[ $r = 10 ] && [[ "$o" == *"extract阶段键 x/a.py"* ]]'
+ck "入文件改了、没登记 → 冷（rc=${r}：${o}）" '[ $r = 10 ] && [[ "$o" == *"extract阶段键 x/a.py"* ]]'
 h=$(shasum -a 256 < $T/r/x/a.py | cut -c1-16); old=$(g rev-parse $B:x/a.py)
 printf '# 表头\nx/a.py\t%s\t%s\t%s\t单测\n' "$h" "$old" "$(git -C $T/r cat-file blob $old | shasum -a 256 | cut -c1-16)" > $T/r/pack/stage_inputs/equiv.tsv; g add -A; g commit -qm eq
 o=$("$PY" "$H/tools/coldcheck.py" $T/r $B br); r=$?
-ck "新内容登记了产物等价 → 不冷（rc=${r}：$o）" '[ $r = 0 ] && [[ "$o" == *"登记产物等价、不算冷 1 个：x/a.py"* ]]'
+ck "新内容登记了产物等价 → 不冷（rc=${r}：${o}）" '[ $r = 0 ] && [[ "$o" == *"登记产物等价、不算冷 1 个：x/a.py"* ]]'
 echo 'v = 2' > $T/r/x/a.py; g commit -qam real
 o=$("$PY" "$H/tools/coldcheck.py" $T/r $B br); r=$?
-ck "又改了内容、登记的 sha 对不上 → 照算冷（rc=${r}：$o）" '[ $r = 10 ] && [[ "$o" == *"extract阶段键 x/a.py"* ]]'
+ck "又改了内容、登记的 sha 对不上 → 照算冷（rc=${r}：${o}）" '[ $r = 10 ] && [[ "$o" == *"extract阶段键 x/a.py"* ]]'
 rm -rf $T
 [ $bad = 0 ] && echo "coldcheck 单测：全通" || echo "coldcheck 单测：有不通"
 exit $bad
