@@ -70,6 +70,22 @@ void s2a_android_game_touch_viewport_checked(uint64_t epoch, uint64_t generation
     pthread_mutex_unlock(&lock);
 }
 
+/* 宿主触屏：回放层的 s2a_present_placed 弱钩子给出画面最终摆在交换链图上的矩形与目标尺寸。
+ * 这里把它当成触屏视口发布——没有这一步 Java 侧 GameTouch 永远认为视口未定，
+ * 落在按键外的触点会被静默丢掉。 */
+#ifdef S2A_ANDROID_EXPERIMENTAL_TOUCH
+void s2a_present_placed(const int32_t dst[4], uint32_t target_w, uint32_t target_h,
+                        const int32_t game_rect[4], const int32_t shown[4]) {
+    (void)game_rect; (void)shown;
+    if (!dst || target_w == 0 || target_h == 0) return;
+    pthread_mutex_lock(&lock);
+    if (last_generation)
+        viewport_locked(last_generation, dst[0], dst[1], dst[2], dst[3],
+                        (int)target_w, (int)target_h);
+    pthread_mutex_unlock(&lock);
+}
+#endif
+
 void s2a_android_game_touch_revoke(void) {
     pthread_mutex_lock(&lock);
     cancel(); viewport[0] = 0; advance_epoch();
