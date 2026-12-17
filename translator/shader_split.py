@@ -194,17 +194,82 @@ def ndsr_shaders(d, label, base=0):
     as an item word in the pack's first 64 KB. One control section may head several items with different code areas (agl_ndsr_vr_light.pck): each is a shader"""
     if d[base:base + 4] != b'NDSR' or len(d) - base < 0x20: return []
     out, top = [], min(len(d), base + 0x10000)
-    for m in re.compile(re.escape(ns2.CTL_MAGIC + ns2.CTL_VERSION)).finditer(d, base + 8):
-        c = m.start(); word = struct.pack('<I', c - base); o = d.find(word, base + 8, min(c, top))
-        while o >= 0:
-            if (o - base) % 4 == 0 and o + 16 <= len(d):
-                cl, k, kl = struct.unpack_from('<3I', d, o + 4)
-                ctl = d[c:c + max(cl >> 4, ns2.KEY_CTL)]
-                if cl >> 4 >= ns2.KEY_CTL and c + (cl >> 4) <= len(d) and kl & 0xf == (cl & 0xf) + 1 and kl >> 4 == ns2.code_len(ctl) and base + k + (kl >> 4) <= len(d):
-                    code = d[base + k:base + k + (kl >> 4)]; st = ns2.stage(ctl)
-                    if st is not None and not check(label, st, ctl, code): out.append((f'{label}#NDSR@{c - base:#x}', st, ctl, code))
-            o = d.find(word, o + 1, min(c, top))
+    # 条目表在包内头 64 KB：每条 16 字节 {u32 控制段偏移（相对包起点）, u32 控制段长 << 4 | 类型, u32 代码区偏移, u32 代码长 << 4 | 类型 + 1}。
+    # 原先按控制段魔数在整段数据里找、再回头查条目表：16 GB 的数据档里 'NDSR' 可能只是碰巧（一款 Switch 2 游戏的 Asset/assets_a000.dat 有 7 处，
+    # 第一处在 +6 GB），从假包一路扫到档尾，struct.pack('<I', c - base) 在 >4 GiB 的匹配上溢出，整份文件被跳过（里面的着色器全部运行时首遇现编）。
+    # 改成先看条目表、按条目里的偏移去认控制段：只在头 64 KB 内找，条目里的偏移是 u32，永远到不了 4 GiB 以外。
+    for o in range(base + 8, top - 15, 4):
+        w = struct.unpack_from('<I', d, o)[0]
+        c = base + w
+        if w < 0x20 or c + ns2.KEY_CTL > len(d) or d[c:c + 8] != ns2.CTL_MAGIC + ns2.CTL_VERSION: continue
+        cl, k, kl = struct.unpack_from('<3I', d, o + 4)
+        ctl = d[c:c + max(cl >> 4, ns2.KEY_CTL)]
+        if cl >> 4 >= ns2.KEY_CTL and c + (cl >> 4) <= len(d) and kl & 0xf == (cl & 0xf) + 1 and kl >> 4 == ns2.code_len(ctl) and base + k + (kl >> 4) <= len(d):
+            code = d[base + k:base + k + (kl >> 4)]; st = ns2.stage(ctl)
+            if st is not None and not check(label, st, ctl, code): out.append((f'{label}#NDSR@{c - base:#x}', st, ctl, code))
     return out
+
+PDAT, PDAT_PMAP = b'PDAT', b'PMAP'
+PDAT_ZSTD, PDAT_CTL, PDAT_SPAN = b'\x28\xb5\x2f\xfd', ns2.CTL_MAGIC + ns2.CTL_VERSION, 1 << 20   # a PMAP frame never takes up 1 MB (the largest of one Switch 2 game's 27,299: 186 KB inflated); pdat_shaders stops if one does
+ZSTD_FIRST_BLOCK = 0x21000   # a frame's header and whole first block (128 KB at most): zstd gives no output before it has the block
+
+
+def pdat_jobs(files, parts=64):
+    """The .dat archives of the phx engine (magic PDAT) in byte ranges of about equal length (one Switch 2 game: 16.6 GB of records), each a flatbuffer whose tag is at +4, most of them one zstd frame
+    each. → ([(path, rel, (PDAT, start, end)), …], the PDAT paths)"""
+    ds = []
+    for p, r in files:
+        with romfs_list.open_file(p) as f: h = f.read(4)
+        if h == PDAT: ds.append((p, r, romfs_list.file_size(p)))
+    step = max(sum(n for *_, n in ds) // parts, 1 << 24)
+    return [(p, r, (PDAT, a, min(a + step, n))) for p, r, n in ds for a in range(0, n, step)], {p for p, _, _ in ds}
+
+
+def _zstd_frame(buf):
+    """Decode one zstd frame at the start of buf → (data, consumed bytes), or None when it is not a frame"""
+    import zstandard
+    try:
+        o = zstandard.ZstdDecompressor().decompressobj()
+        out = o.decompress(buf)
+    except zstandard.ZstdError:
+        return None
+    if not o.eof: return None
+    return out, len(buf) - len(o.unused_data)
+
+
+def pdat_shaders(path, rel, start, end, out):
+    """A byte range of a PDAT archive (pdat_jobs). The catalog that lists the records (assets.cat, a PARC file of ID hashes) is not read: a record is found by what it is. A PMAP record is one
+    shader program: its control sections (NVN2, 0xe0 to 0x128 bytes, their own length at +0x30) lie 8-aligned in the flatbuffer, each directly followed by its code area (control +0x44 bytes), as
+    vertex + pixel (19,143 records), vertex + pixel + geometry (85) or one compute shader (8,071). A record too small to shrink is stored as it is, so control sections are looked for outside the frames too (one, compute)"""
+    with romfs_list.open_file(path) as f:
+        f.seek(start); d = f.read(end - start + PDAT_SPAN)
+    def program(x, at, label):
+        for m in re.finditer(re.escape(PDAT_CTL), x):
+            c = m.start()
+            if c & 7 or c + ns2.KEY_CTL > len(x): continue
+            nctl, ncode = struct.unpack_from('<I', x, c + 0x30)[0], struct.unpack_from('<I', x, c + 0x44)[0]
+            if nctl < ns2.KEY_CTL or c + nctl + ncode > len(x): red(f'{label}: the control section at {c:#x} runs past its record')
+            ctl, code = x[c:c + nctl], x[c + nctl:c + nctl + ncode]
+            st = ns2.stage(ctl)
+            if st is None or (why := check(label, st, ctl, code)): red(f'{label}: the shader at {c:#x} is not one: {why if st else "no stage"}')
+            out.append((f'{label}@{at:#x}#var0', st, ctl, code))
+    frames = []   # the frames' extents here, so a control section inside a stored literal of one is not read as a stored record
+    p = d.find(PDAT_ZSTD, 0, end - start)
+    while p >= 0:
+        r = _zstd_frame(d[p:p + ZSTD_FIRST_BLOCK])
+        if r is not None and r[0][4:8] == PDAT_PMAP:
+            r2 = _zstd_frame(d[p:p + PDAT_SPAN])
+            if r2 is None: red(f'/{rel}: the PMAP frame at {start + p:#x} is longer than {PDAT_SPAN:#x} bytes')
+            x, used = r2
+            frames.append((p, p + used))
+            program(x, start + p, f'/{rel}#PMAP')
+        p = d.find(PDAT_ZSTD, p + 4, end - start)
+    for m in re.finditer(re.escape(PDAT_CTL), d[:end - start]):
+        c = m.start()
+        if not any(a <= c < b for a, b in frames):
+            n = struct.unpack_from('<I', d, c + 0x30)[0] + struct.unpack_from('<I', d, c + 0x44)[0]
+            program(d[c:c + n], start + c, f'/{rel}#PMAP')
+
 
 def sead_prim_shaders(d, label):
     """sead's primitive drawer for NVN2 (Lib/sead/primitive_renderer/primitive_drawer_nvn2_shader.bin, Donkey Kong Bananza / Splatoon Raiders): four u32 offsets (vertex control section,
@@ -1566,6 +1631,9 @@ def scan_file(args):
         return rel, uniq_keys(found), var_pairs(found), trees
     if head[:4] == b'MDB1':   # Media.Vision 的 MVGL 归档（时空异客 / Cyber Sleuth）：条目由 S2Arm 抽取（nxsh_extract 的 mdb1_visit）逐个解出、
         return rel, {}, set(), {}   # 相邻对在那边配；这里不按裸字节扫——ounce64（Switch 2 版着色器变体）裸扫会配出控制段与代码区对不上的假键（直连库全数「NVN2 控制段长度不合」）
+    if len(args) > 2 and head[:4] == PDAT:   # a byte range of a phx archive (pdat_jobs)
+        pdat_shaders(path, rel, args[2][1], args[2][2], found)
+        return rel, uniq_keys(found), var_pairs(found), trees
     if len(args) > 2 and head[:8] == ONEPACK:   # a range of Trinity packs (trpfs_jobs)
         trinity_shaders(path, rel, args[2], found)
         return rel, uniq_keys(found), var_pairs(found), trees
@@ -1725,11 +1793,12 @@ def main():
     tr_jobs, trp = trpfs_jobs(files)   # Pokémon Legends: Z-A's Trinity packs (data.trpfs and its index data.trpfd), decoded by the game's own Oodle in the Mac host
     ue_jobs, uep = ue_legacy_jobs(files, main_v)   # DRAGON QUEST XI S's legacy Unreal paks, decoded by the game's own LZ5 in the Mac host
     bd_jobs, bdts = bdt_jobs(files)   # Dark Souls Remastered's dvdbnd archives: the entries of each .bdt by its .bhd5 index, in ranges
-    big += pak_jobs + tr_jobs + ue_jobs + bd_jobs
+    pd_jobs, pdats = pdat_jobs(files)   # the phx engine's PDAT archives: the PMAP records in byte ranges
+    big += pak_jobs + tr_jobs + ue_jobs + bd_jobs + pd_jobs
     if (tr_jobs or ue_jobs) and not (os.environ.get('DM_OODLE_HOST') and os.environ.get('DM_OODLE_MODULES')):   # the game's decoder (oodle): unset, take the defaults pack/ue_pak.py
         found, _ = uepak.oodle_host_find(romfs_v[0])                                                        # uses on the same tree (build/s2arm-host, main.fixups.tsv beside the RomFS)
         if found: os.environ['DM_OODLE_HOST'], os.environ['DM_OODLE_MODULES'] = map(str, found)            # workers inherit it; none found → oodle() reds when a file needs it
-    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in paks and p not in trp and p not in uep and p not in bdts]
+    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in paks and p not in trp and p not in uep and p not in bdts and p not in pdats]
     with cf.ProcessPoolExecutor(J, initializer=_pool_init, initargs=(common, {}, zdicts)) as ex:
         tk = Ticker('直连库·直连抽取', len(big) + len(files))
         for m in (ex.map(scan_counted, big), ex.map(scan_counted, files, chunksize=16)):
