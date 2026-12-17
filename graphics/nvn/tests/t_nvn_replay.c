@@ -3147,7 +3147,7 @@ static void t_tex_gpu_land_late(void) {
     for (int y = 0; y < 64; y++) for (int i = 0; i < 128; i++) lin[y * 128 + i] = gpu_byte(0, 0, 0, 0, (uint64_t)y, (uint64_t)i);
     for (int c = 0; c < 3; c++) {
         const int64_t off = 0x200000 + (int64_t)c * 0x10000;
-        tex_t w = mk_tex(9601 + (uint64_t)c, off, NVN_FORMAT_RG8, 64, 64, 1, 0), r = mk_tex(9701 + (uint64_t)c, off, NVN_FORMAT_RG8, 64, 64, 1, 0);
+        tex_t w = mk_tex(9601 + (uint64_t)c, off, NVN_FORMAT_RG8, 64, 64, 1, 0), r = mk_tex(9701 + (uint64_t)c, off + 4096, NVN_FORMAT_RG8, 64, 64, 1, 0);   // 起点不同的新描述（同 t_tex_gpu_land ①）
         memset(want, 0, sizeof want); CHECK(w.L.size == 8192 && nvn_swizzle(&w.d, 0, 0, lin, 128, want) == 0);
         g_dirty_written = 0;
         nvn_be_set_frame(2000 + (uint64_t)c * 100);
