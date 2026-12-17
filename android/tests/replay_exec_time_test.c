@@ -132,6 +132,7 @@ void rp_buf_hold_begin(void) {}   // 本测试只测计时：回放窗口（池�
 void rp_buf_hold_end(void) {}
 // 回放核心与 S2Harmony 合成一份后 rp_exec.c 多引用的外部件（本测试只测计时，全给空实现）
 void rp_tex_hold_begin(void) {}
+void rp_res_tex_evict(nvn_gpu_cmd c) { (void)c; }   // rp_res.c 段开头的贴图副本回收：本测试只测计时，不链 rp_res.c
 void rp_tex_hold_end(void) {}
 void rp_pass_flags_refresh(void) {}
 void rp_buf_gpu_write_land_ex2(uint64_t pool_key, uint64_t id, int ok, const uint8_t *staged, int late) { (void)pool_key; (void)id; (void)ok; (void)staged; (void)late; }
