@@ -55,6 +55,20 @@ static class P
         for (int r = 0; r < 20; r++) Round();
         Le("② malloc bytes in use grown over 20 rounds of 12 x 1 MB against a 10-entry pool", Tol, InUse() - b);
 
+        // ③ a corrupt frame on the multi-threaded tile path fails the decode like on the single-threaded one, instead of escaping as an
+        //   AggregateException from Parallel.For past Decode's catch (InternalErrorException) and aborting the host. Input: two tile columns,
+        //   bitstream 00 00 00 00 = first tile size 0, last tile the empty rest; both tiles fail SetupTokenDecoder ("Truncated packet or corrupt
+        //   tile length") inside the workers. Decode takes the multi-threaded path when tileCols > 1 and min(4, cores / 2) > 1.
+        Eq("③ host has the cores for the multi-threaded tile path", 1, Math.Min(4, Environment.ProcessorCount / 2) > 1 ? 1 : 0);
+        int mt;
+        try
+        {
+            var info = new Vp9PictureInfo { IsKeyFrame = true, TransformMode = 0, Log2TileCols = 1, LastReference = outp, GoldenReference = outp, AltReference = outp };
+            mt = dec.Decode(ref info, outp, new byte[4], ReadOnlySpan<Vp9MvRef>.Empty, mvs) ? 1 : 0;
+        }
+        catch (Exception e) { Console.WriteLine($"    threw {e.GetType().Name}: {e.Message}"); mt = 2; }
+        Eq("③ corrupt 2-tile-column frame: Decode returns false (0), not true (1) or a throw (2)", 0, mt);
+
         Console.WriteLine(fails == 0 ? "vp9_alloc_leak: all green" : $"vp9_alloc_leak: {fails} red");
         return fails == 0 ? 0 : 1;
     }

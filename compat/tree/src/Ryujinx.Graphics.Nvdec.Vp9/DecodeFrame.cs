@@ -6,7 +6,9 @@ using Ryujinx.Graphics.Video;
 using System;
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 
@@ -1720,15 +1722,25 @@ namespace Ryujinx.Graphics.Nvdec.Vp9
 
             Ptr<Vp9Common> cmPtr = new(ref cm);
 
-            Parallel.For(0, numWorkers, n =>
+            // S2Arm: a corrupt tile throws InternalErrorException inside a worker, and Parallel.For hands it back wrapped in an AggregateException,
+            // which Decoder.Decode's catch (InternalErrorException) does not take: the host aborted on an unhandled exception (12-17 report, a VP9
+            // movie with a truncated tile). Throw the tile's own error, as the single-threaded DecodeTiles does, so the frame fails the same way.
+            try
             {
-                ref TileWorkerData tileData = ref cmPtr.Value.TileWorkerData[n + totalTiles];
-
-                if (!DecodeTileCol(ref tileData, ref cmPtr.Value, tileBuffers.AsSpan()))
+                Parallel.For(0, numWorkers, n =>
                 {
-                    cmPtr.Value.Mb.Corrupted = true;
-                }
-            });
+                    ref TileWorkerData tileData = ref cmPtr.Value.TileWorkerData[n + totalTiles];
+
+                    if (!DecodeTileCol(ref tileData, ref cmPtr.Value, tileBuffers.AsSpan()))
+                    {
+                        cmPtr.Value.Mb.Corrupted = true;
+                    }
+                });
+            }
+            catch (AggregateException e) when (e.InnerExceptions.All(static x => x is InternalErrorException))
+            {
+                ExceptionDispatchInfo.Capture(e.InnerExceptions[0]).Throw();
+            }
 
             for (; n > 0; --n)
             {
