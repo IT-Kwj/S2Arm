@@ -335,7 +335,6 @@ if __name__=='__main__':unittest.main(argv=['resource-memo'],verbosity=2)
 
 P253_MEMO_TESTS
 [ $? = 0 ] || bad=1
-[ -n "${KEEP:-}" ] || _root_rm $T   # 现行 RomFS 存储整棵只读，裸 rm -rf 删不掉（pack/roots.sh）
 # 12-17 #3288：ue3pkg.py 只在本款 RomFS 真有按块 Oodle 压缩的 UE3 式包时进键（别的款改它键不变，有这种包的款改它键变）；判不了 → 报红退出，不当「没有」
 #   只算键模式（S2A_STAGE_KEYS，pack/roots.sh root_stage_done）取键；改 ue3pkg.py = 末尾加一行注释再提交
 cp $T/gfx_api.py $T/repo/graphics/nvn/tools/gfx_api.py; (cd $T/repo && git -c user.email=t@t -c user.name=t commit -qam u3-nvn)   # 上面换成了 gl / vulkan 假判：换回真判（NVN 款才抽）
@@ -351,6 +350,7 @@ cp $T/repo/graphics/tools/shbake/ue3pkg.py $T/ue3pkg.keep; echo 'raise SystemExi
 o=$(S 2>&1); r=$?
 ck "⑮ 判不了（ue3pkg.py need 退 2）→ 报红退出（rc=${r}），不当没有" '[ $r != 0 ] && [[ "$o" == *判\ UE3\ 式包失败* ]]'
 cp $T/ue3pkg.keep $T/repo/graphics/tools/shbake/ue3pkg.py; (cd $T/repo && git -c user.email=t@t -c user.name=t commit -qam u3-back)
+[ -n "${KEEP:-}" ] || _root_rm $T   # 现行 RomFS 存储整棵只读，裸 rm -rf 删不掉（pack/roots.sh）
 # KF 清单里的每个文件在本仓库真实存在（10-25：清单里留着已删掉的 s2a_progress.py，夹具照清单造假文件、单测照绿，main 上抽取阶段取不到对象号、所有正式包退成纯通用）
 KF=$(sed -n '/^KF="/,/"$/p' "$H/pack/stage_extract.sh" | tr -d '"' | sed 's/^KF=//')
 miss=$(for f in $KF; do git -C "$H" rev-parse -q --verify "HEAD:$f" > /dev/null || git -C "$H" ls-files --error-unmatch "$f" > /dev/null 2>&1 || echo "$f"; done)

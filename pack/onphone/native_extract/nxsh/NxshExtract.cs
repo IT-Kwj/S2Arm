@@ -1198,6 +1198,7 @@ public static partial class NxshExtract
         {
             if (RomfsList.FileSize(p) <= BIG) return false;
             using var f = RomfsList.OpenFile(p); m = f.Read(0x80);
+            if (m.Length >= 4 && m[0] == 0xc1 && m[1] == 0x83 && m[2] == 0x2a && m[3] == 0x9e) return !Vendor.Ue3File(f);   // UE3 式包（同 nxsh_extract.big_split）：按块 Oodle 压缩的整读后解块，同标签的其它照旧分段扫
         }
         catch (IOException) { return false; }
         var mm = Mem.Of(m);

@@ -62,9 +62,8 @@ def chain_file(f, n):
 
 
 def recognize(data):
-    """包头探测（big_split 只给开头 0x80 字节）只看标签；整文件时要真走得通压缩段链"""
-    if bytes(data[:4]) != TAG: return False
-    return len(data) <= 0x80 or chain(data) is not None
+    """整文件要真走得通压缩段链、首块是 Oodle 块头（big_split 的 0x80 字节探头认不出它：大文件由 nxsh_extract.big_split 另用 chain_file 按段头判）"""
+    return chain(data) is not None
 
 
 def members(d, oodle=None):

@@ -986,9 +986,13 @@ def skip_wwise(root, p, stat):   # 跳过的每个文件记进日志（款由调
     return True
 BIG = 128 << 20   # 超过这么大的顶层文件：zlib 流扫描按 BIG 字节一段分给各进程（暗黑三 Common.cpk 2.5 GB 单进程扫 117 秒，整步被最大的文件卡住）
 def big_split(p):   # 要分段扫 zlib 的大文件：顶层不是 zstd / Yaz0 / SARC（那些照常整读解开）
+    import ue3pkg
     try:
-        if romfs_list.file_size(p) <= BIG: return False
-        with romfs_list.open_file(p) as f: m = f.read(0x80)
+        n = romfs_list.file_size(p)
+        if n <= BIG: return False
+        with romfs_list.open_file(p) as f:
+            m = f.read(0x80)
+            if m[:4] == ue3pkg.TAG: return ue3pkg.chain_file(f, n) is None   # UE3 式包：按块 Oodle 压缩的整读后解块（只读段头判）；同标签的不压缩包、别的压缩的纹理缓存照旧分段扫
     except OSError: return False
     return m[:4] not in (b'\x28\xb5\x2f\xfd', b'Yaz0', b'SARC', b'pkzl') and not _vendor(m)   # 厂商归档（Telltale 465 MB 的 ttarch2）整读后按成员 visit
 READ_RED, READ_RED_SHOW = '【红】文件读不了', 3   # 每个工作分片逐条打前 3 个（带路径与原因），总数在收尾的红行与降级表

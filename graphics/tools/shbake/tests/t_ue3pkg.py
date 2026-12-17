@@ -10,7 +10,7 @@
 #   ④ 不压缩的 UE3 包（有包标签、没有走到文件尾的段链）：不认作压缩包，照旧盲扫抽出（原先能抽到的不变）
 #   ⑤ 替身解出长度不对：记「ue3pkg 读不了」、0 支、不抛
 #   ⑥ 段链差一个字节走不到文件尾：不认
-#   ⑦ big_split 的 0x80 字节探头：带包标签就按厂商归档整读，不分段
+#   ⑦ 大文件（big_split）：0x80 字节探头不认；按段头判，Oodle 包整读不分段，同布局非 Oodle / 不压缩的 UE3 包照旧分段扫（原先带标签一律整读，大纹理缓存吃内存）
 #   ⑧ 没有包头、整文件就是压缩段：从 0 起认出、抽出恰好这些键
 #   ⑨ 同布局但首块不是 Oodle 块头（同 0100D560102C8000 / 0100DE70085E8000 的纹理缓存 *.tfc）：不认、解码器一次不调
 # 用法：t_ue3pkg.py [shbake 目录]；退出 0 = 全过
@@ -85,7 +85,14 @@ check(not got and stat['ue3pkg 读不了'] == 1, f'⑤ 解出长度不对：抽�
 # ---- ⑥ 段链走不到文件尾 ----
 check(not ue3pkg.recognize(pk + b'\0') and not ue3pkg.recognize(pk[:-1]), '⑥ 文件尾多 / 少一个字节：段链走不到文件尾，不认')
 # ---- ⑦ big_split 探头 ----
-check(X._vendor(pk[:0x80]) is ue3pkg, '⑦ 0x80 字节探头带包标签：认作厂商归档（big_split 不分段、整读后解块）')
+import tempfile
+X.BIG, big = 0x100, {}   # 大文件的界调小：夹具都算大文件，走 big_split（实际 128 MB）
+with tempfile.TemporaryDirectory() as td:
+    for nm, data in (('oodle', pk), ('other', package(body, head=b'\xf0\xff')), ('plain', plain)):
+        fn = os.path.join(td, nm); open(fn, 'wb').write(data); big[nm] = X.big_split(fn)
+X.BIG = 128 << 20
+check(X._vendor(pk[:0x80]) is None and big == {'oodle': False, 'other': True, 'plain': True},
+      f'⑦ 大文件：0x80 字节探头不认，big_split 按段头判——Oodle 包整读后解块（不分段），同布局非 Oodle / 不压缩的 UE3 包照旧分段扫（实 {big}）')
 # ---- ⑧ 整文件就是压缩段（没有包头，同款 *.psf / *.tfc）----
 bare = package(body)[0x7e9:]
 calls.clear(); got, _ = run('x.tfc', bare)

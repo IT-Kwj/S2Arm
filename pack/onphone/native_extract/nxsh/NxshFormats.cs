@@ -196,7 +196,7 @@ static class Vendor
         foreach (var m in TT) if (d.Eq(0, m)) return "telltale";
         if (d.N >= 0x28 && d.U32(0) == VPP_MAGIC && d.U32(4) == 10) return "volition_vpp";
         if (d.N >= 8 && d.Eq(0, "IDCL"u8) && d.U32(4) == 12) return "idtech_idcl";
-        if (d.N >= 4 && d.Eq(0, UE3_TAG) && (d.N <= 0x80 || Ue3Chain(d) != null)) return "ue3pkg";   // 0x80 字节探头（big_split）只看标签
+        if (d.N >= 4 && d.Eq(0, UE3_TAG) && Ue3Chain(d) != null) return "ue3pkg";   // 大文件的 0x80 字节探头认不出它：big_split 另用 Ue3File 按段头判
         return null;
     }
     /// 认出的归档 → 成员（目录先整个核完、越界就抛；内容逐个解）；加密 / 不支持返回 null
@@ -303,19 +303,21 @@ static class Vendor
     // UE3 式包（graphics/tools/shbake/ue3pkg.py 同一套规则，12-17 #3288）：不压缩的包头 + 首尾相接到文件尾的压缩段，
     //   段头 {标签, 块长, 压缩总长, 原文总长} + 每块 {压缩长, 原长} + 各块字节，字段宽 u32 / u64；块用游戏自带 Oodle 解（手机上没有 → 读不了、具名报）
     static readonly byte[] UE3_TAG = { 0xc1, 0x83, 0x2a, 0x9e };
-    static (List<(long, long)> bl, long q, long e)? Ue3Seg(Mem d, long p, int w)
+    // get(偏移, 长) 取字节：整读的包（Mem）或按需读盘（RomFile，只读段头与块表、跳过块数据：big_split 判大文件，同 ue3pkg.chain_file）；n = 文件长
+    static (List<(long, long)> bl, long q, long e)? Ue3Seg(Func<long, long, Mem> get, long n, long p, int w)
     {
-        long n = d.N;
         if (p + 4 * w > n) return null;
-        ulong R(long o) => w == 8 ? d.U64(o) : d.U32(o);
-        ulong tag = R(p), bs = R(p + w), cs = R(p + 2 * w), us = R(p + 3 * w);
+        var h = get(p, 4 * w);
+        ulong R(Mem m, long o) => w == 8 ? m.U64(o) : m.U32(o);
+        ulong tag = R(h, 0), bs = R(h, w), cs = R(h, 2 * w), us = R(h, 3 * w);
         if (tag != 0x9E2A83C1 || bs < 0x1000 || bs > 1 << 24 || cs == 0 || cs > (ulong)n || us == 0 || us > 1UL << 31) return null;
         long nb = (long)((us + bs - 1) / bs), q = p + 4 * w;
         if (q + 2L * w * nb > n) return null;
+        var t = get(q, 2L * w * nb);
         var bl = new List<(long, long)>(); ulong sc = 0, su = 0;
         for (long i = 0; i < nb; i++)
         {
-            ulong c = R(q + 2 * w * i), u = R(q + 2 * w * i + w);
+            ulong c = R(t, 2 * w * i), u = R(t, 2 * w * i + w);
             if (u == 0 || u > bs || c == 0) return null;
             sc += c; su += u; bl.Add(((long)c, (long)u));
         }
@@ -323,23 +325,33 @@ static class Vendor
         long e = q + 2L * w * nb + (long)cs;
         return e <= n ? (bl, q + 2L * w * nb, e) : null;
     }
-    static (long hl, List<(long q, List<(long, long)> bl)> segs)? Ue3Chain(Mem d)
+    // 段链可能的起点：0（整文件就是压缩段、没有包头），再按顺序是包头之后各处标签（head = 开头那段字节）
+    static IEnumerable<long> Ue3Starts(Mem head) { yield return 0; for (long s = head.Find(UE3_TAG, 1); s >= 0; s = head.Find(UE3_TAG, s + 1)) yield return s; }
+    static (long hl, List<(long q, List<(long, long)> bl)> segs)? Ue3Walk(Func<long, long, Mem> get, long n, IEnumerable<long> starts)
     {
-        if (!d.Eq(0, UE3_TAG)) return null;
-        for (long s = 0; s >= 0; s = d.Find(UE3_TAG, s + 1))   // 先从 0 试：整文件就是压缩段、没有包头
+        foreach (long s in starts)
             foreach (int w in new[] { 4, 8 })
             {
                 long p = s; var segs = new List<(long, List<(long, long)>)>();
-                while (p < d.N)
+                while (p < n)
                 {
-                    var r = Ue3Seg(d, p, w);
+                    var r = Ue3Seg(get, n, p, w);
                     if (r is null) break;
                     segs.Add((r.Value.q, r.Value.bl)); p = r.Value.e;
                 }
                 // 首块是 Oodle 块头才算（unreal_pak.OODLE_HEADS 同族）：同布局的纹理缓存 *.tfc 走别的压缩（0100D560102C8000 / 0100DE70085E8000 真包量过），不认、照旧盲扫
-                if (segs.Count > 0 && p == d.N) return UePak.OODLE_HEADS.Any(h => d.Eq(segs[0].Item1, h)) ? (s, segs) : null;
+                if (segs.Count > 0 && p == n) { var b = get(segs[0].Item1, 2); return UePak.OODLE_HEADS.Any(x => b.Eq(0, x)) ? (s, segs) : null; }
             }
         return null;
+    }
+    static (long hl, List<(long q, List<(long, long)> bl)> segs)? Ue3Chain(Mem d) =>
+        d.Eq(0, UE3_TAG) ? Ue3Walk((o, k) => d.Sub(o, o + k), d.N, Ue3Starts(d)) : null;
+    const long UE3_SCAN = 1 << 18;   // 按需读盘时只在开头这么多字节里找段链起点（真包的包头 0x7e9 字节），同 ue3pkg.SCAN
+    /// <summary>大文件（big_split）：是不是按块 Oodle 压缩的 UE3 式包，只读段头与块表（同 ue3pkg.chain_file）</summary>
+    public static bool Ue3File(RomFile f)
+    {
+        var head = Mem.Of(f.Read(0, Math.Min(f.Size, UE3_SCAN)));
+        return head.Eq(0, UE3_TAG) && Ue3Walk((o, k) => Mem.Of(f.Read(o, k)), f.Size, Ue3Starts(head)) != null;
     }
     static IEnumerable<(string, byte[])> Ue3Members(Mem d, Func<byte[], long, byte[]> oodle)
     {
