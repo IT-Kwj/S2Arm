@@ -26,7 +26,7 @@ cp "$H/pack/roots.sh" "$H/pack/srcs.sh" "$H/pack/build_id.sh" "$H/pack/multi_pro
 mkdir -p "$R/pack/orch" && cp "$H/pack/orch/current.py" "$R/pack/orch/"   # roots.sh 写现行指针 / 迁移老库（pack/orch/current.py）
 mkdir -p $R/graphics/nvn/tools; cp "$H/graphics/nvn/tools/romfs_list.py" $R/graphics/nvn/tools/   # 播种键盘点 romfs/ 与 aoc/（审计 #1534 P1-54）
 mkdir -p "$R/tools"; cp "$H/tools/pool_workers.py" "$H/tools/clonedir.py" "$H/tools/plock.sh" "$H/tools/flock_hold.py" "$R/tools/"   # romfs_list / 多程序物化与产物根锁
-for f in cores.sh progress.sh machine.sh; do cp "$H/tools/$f" $R/tools/; done
+for f in cores.sh progress.sh machine.sh clip.sh; do cp "$H/tools/$f" $R/tools/; done
 cat > $R/pack/seed_root.sh <<'EOF'
 #!/bin/bash
 echo $(( $(cat "$(dirname "$S2A_ROOTS")/../seed.n" 2> /dev/null || echo 0) + 1 )) > "$(dirname "$S2A_ROOTS")/../seed.n"   # 播种次数（⑩）：S2A_ROOTS = $T/<输出>/roots

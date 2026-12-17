@@ -46,7 +46,7 @@ cp "$H/pack/roots.sh" "$H/pack/srcs.sh" "$H/pack/stage_sysdata.sh" "$H/pack/stag
    "$H/pack/sysdata_need.py" "$H/pack/sysdata_synth.py" "$H/pack/sysdata_mii.py" $R/pack/
 mkdir -p "$R/pack/orch" && cp "$H/pack/orch/current.py" "$R/pack/orch/"   # roots.sh 写现行指针 / 迁移老库（pack/orch/current.py）
 cp -R "$H/pack/stages" $R/pack/
-cp "$H/tools/clonedir.py" "$H/tools/safe_killpg.sh" "$H/tools/plock.sh" "$H/tools/flock_hold.py" $R/tools/   # roots.sh 提交锁用 tools/plock.sh（审计 P1-27）
+cp "$H/tools/clonedir.py" "$H/tools/safe_killpg.sh" "$H/tools/plock.sh" "$H/tools/flock_hold.py" "$H/tools/clip.sh" $R/tools/   # roots.sh 提交锁用 tools/plock.sh（审计 P1-27）
 # romfs_list.py：仓库里唯一的 RomFS 遍历（11-03），被测脚本经它列 RomFS
 cp "$H/graphics/tools/timeout_snap.sh" $R/graphics/tools/; cp "$H/graphics/nvn/tools/gfx_api.py" "$H/graphics/nvn/tools/romfs_list.py" $R/graphics/nvn/tools/
 mkdir -p "$R/tools"; cp "$H/tools/pool_workers.py" "$R/tools/"   # romfs_list / pak_crypto 经它取核数（#1332：核数唯一来源）
