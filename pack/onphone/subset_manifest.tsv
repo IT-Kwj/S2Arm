@@ -301,6 +301,7 @@
 文件	compat/tree/src/Ryujinx.Graphics.Shader/OutputTopology.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/ResourceReservationCounts.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/Ryujinx.Graphics.Shader.csproj
+文件	compat/tree/src/Ryujinx.Graphics.Shader/S2APoolReadMark.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/S2AStorageOobRecord.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/SamplerType.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/SetBindingPair.cs
