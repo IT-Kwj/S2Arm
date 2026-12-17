@@ -103,6 +103,7 @@ void s2a_host_shutdown(const char *why) {
     { void s2a_track_stat_log(const char *); s2a_track_stat_log("收局"); }
 #if defined(__APPLE__)
     { void (*er)(const char *) = (void (*)(const char *))dlsym(RTLD_DEFAULT, "s2a_er_totals_log"); if (er) er("收局"); }   // 宿主代执行全进程累计（crash.c，苹果；只链本文件的单测取不到）
+    { void (*gb)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "s2a_guest_backing_log"); if (gb) gb(); }   // 客体内存文件后备匿名块 / 文件块各多少（vawin.c，没开不打）：Mac 测试宿主没有前端心跳，收局这一行是溢出有没有发生的唯一读数
 #endif
     { uint64_t s2a_track_protected_pages(void); LOG("写跟踪累计保护页 %llu 页（直连模式下应为 0：写保护只归直连写跟踪）", (unsigned long long)s2a_track_protected_pages()); }
     { void s2a_direct_res_report(void); s2a_direct_res_report(); }   // 直连模式：资源行（s2a_res_report_register 登记）
