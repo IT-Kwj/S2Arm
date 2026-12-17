@@ -18,7 +18,7 @@ static unsigned checks, failures;
 static void *api(const char *name) { void *p = h_nvnBootstrapLoader(name); REQUIRE(p); return p; }
 #define API(name) ((NVNT_##name)api(#name))
 
-enum { POOL_SIZE = 21 << 20 };
+enum { POOL_SIZE = 22 << 20 };
 static NVNdevice device;
 static NVNqueue queue;
 static NVNmemoryPool pool;
@@ -626,6 +626,49 @@ static void test_eager_land(void) {
     g_eager_off = 0;
 }
 
+// ⑭ #3266 D-GQGC：GPU 写进贴图、还没落回游戏内存，游戏就放掉贴图、把这段内存复用成别的数据并写入。Switch 上 GPU 的写在前、游戏的写在后，
+//   内存里留的是游戏的新数据；我们的落回是晚到的 GPU 写，不能盖到游戏后写的字节上。
+//   A = 64×64 RGBA8（存储 16384 字节，原为 0）清成 0x5A、提交做完，随即 Finalize（游戏放掉）。期望按 Switch 语义手写：
+//   0 游戏在落回途中（读回已做完、写回之前）往这段写 0xC3：16384 字节全是 0xC3
+//   1 GPU 写完、下一次主动落回之前，游戏往这段写全 0（和记账时的字节一样，按内容核不出被写过）：16384 字节全是 0，没有 0x5A
+//   2 负对照：游戏不写，放掉之后照样落回：16384 字节全是 0x5A（证明放掉的贴图仍会落回，0 / 1 两例走到了落回）
+static int64_t reuse_off; static int reuse_done;
+static void simulate_reuse(const alias_key *key, uint64_t offset) {
+    (void)offset;
+    if (key->off != reuse_off || key->pool != (uint64_t)(uintptr_t)&pool || reuse_done) return;
+    memset(memory + reuse_off, 0xC3, 16384);   // 游戏线程的写：页受写保护时经缺页登记，同真机
+    reuse_done = 1;
+}
+static void test_land_after_reuse(void) {
+    const int w = 64, h = 64; const size_t size = (size_t)w * h * 4;
+    for (int pass = 0; pass < 3; pass++) {
+        const size_t off = (21u << 20) + (size_t)pass * 0x40000;
+        REQUIRE(off + size <= POOL_SIZE);
+        g_eager_off = 0;
+        NVNtextureBuilder b; API(nvnTextureBuilderSetDefaults)(&b); API(nvnTextureBuilderSetDevice)(&b, &device);
+        API(nvnTextureBuilderSetTarget)(&b, NVN_TEXTURE_TARGET_2D); API(nvnTextureBuilderSetSize2D)(&b, w, h);
+        API(nvnTextureBuilderSetLevels)(&b, 1); API(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_RGBA8);
+        API(nvnTextureBuilderSetStorage)(&b, &pool, (ptrdiff_t)off);
+        REQUIRE(API(nvnTextureBuilderGetStorageSize)(&b) == size); memset(memory + off, 0, size);
+        NVNtexture ta = {0}; REQUIRE(API(nvnTextureInitialize)(&ta, &b));
+        NVNcopyRegion whole = {0, 0, 0, w, h, 1}; const float c5[4] = {90 / 255.0f, 90 / 255.0f, 90 / 255.0f, 90 / 255.0f};
+        nvn_be_set_frame(3000 + 10 * (uint64_t)pass); begin_cmd(); API(nvnCommandBufferClearTexture)(&commands, &ta, NULL, &whole, c5, 15); submit_cmd();
+        API(nvnTextureFinalize)(&ta);   // 游戏放掉贴图
+        if (pass == 1) memset(memory + off, 0, size);   // 复用：写入的新数据恰与原字节相同
+        if (pass == 0) { reuse_off = (int64_t)off; reuse_done = 0; g_land_before_piece = simulate_reuse; dispatch_suspend(land_queue()); }
+        nvn_be_set_frame(3001 + 10 * (uint64_t)pass); begin_cmd(); submit_cmd();   // 下一帧起头：主动落回
+        if (pass == 0) dispatch_resume(land_queue());
+        nvn_be_land_drain(); g_land_before_piece = NULL;
+        nvn_be_set_frame(3002 + 10 * (uint64_t)pass); begin_cmd(); submit_cmd(); nvn_be_land_drain();   // 再一帧：之后的落回也不能盖
+        size_t n5a = 0, nc3 = 0, n0 = 0;
+        for (size_t i = 0; i < size; i++) { n5a += memory[off + i] == 0x5A; nc3 += memory[off + i] == 0xC3; n0 += memory[off + i] == 0; }
+        if (pass == 0) CHECK(reuse_done && nc3 == size, "⑭ 落回途中游戏复用写 0xC3：写入 %d 次，0xC3 %zu 个、0x5A %zu 个（期望 1 / %zu / 0）", reuse_done, nc3, n5a, size);
+        else if (pass == 1) CHECK(n0 == size, "⑭ 落回前游戏复用写入与原字节相同的 0：0 有 %zu 个、0x5A %zu 个（期望 %zu / 0）", n0, n5a, size);
+        else CHECK(n5a == size, "⑭ 负对照（游戏不写）：放掉后照样落回，0x5A %zu 个（期望 %zu）", n5a, size);
+    }
+    g_eager_off = 0;
+}
+
 // 五层二维数组，分别写中间层和末层，核实 GPU 传回的字节数与游戏内存中的层偏移。
 // 旧用例在 7–9 MiB 与 14–16 MiB 各留下了有意延后的写入。新用例使用互不重叠的存储。
 static void require_clean_layers(size_t off, size_t size) {
@@ -946,6 +989,7 @@ int main(void) { @autoreleasepool {
     test_alias_usage_remember();
     test_pool_cover_neighbor_texture();
     test_volume_once_per_check();
+    test_land_after_reuse();
 
     API(nvnCommandBufferFinalize)(&commands); API(nvnQueueFinalize)(&queue);
     API(nvnMemoryPoolFinalize)(&pool); API(nvnDeviceFinalize)(&device); free(memory);

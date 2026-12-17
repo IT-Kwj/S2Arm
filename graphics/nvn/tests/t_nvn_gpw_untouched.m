@@ -9,10 +9,17 @@
 //   ③ CPU 往第 40 MB + 5 字节写非 0：那个 GOB 变回最新，其余仍陈旧
 //   ④ CPU 往另一页写 0（碰过、内容仍是记账时的 0）：那个 GOB 仍陈旧
 //   ⑤ 记账前就写过内容的页照读：之后改其中一个字节，那个 GOB 变回最新
+//   ⑥ 有写跟踪的内存（#3266 D-GQGC，Switch 上 CPU 后写的赢）：记账后 CPU 往第 3 页写 0（与记账时字节相同，按哈希核不出）：
+//      落回可写的少整页（页是 nvn_dirty_page_size，同页别处写也算），判陈旧（回收 / 填充用）不变；
+//      宿主自己往第 5 页首个 GOB 写回（gpw_host_write_begin / _end 包住）：只少那一个 GOB，同页其余仍可落回；
+//      之后 CPU 再写第 5 页：第 5 页其余也不落
 #include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <mach/mach.h>
 
 static unsigned checks, failures;
+int s2a_direct_fault(void *, int, void *);
+extern void dm_guest_write_prepare(void *, size_t);
+static void gpw_fault(int s, siginfo_t *si, void *uc) { if (s2a_direct_fault(si->si_addr, 1, uc)) return; signal(s, SIG_DFL); }
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "SETUP FAIL %s:%d %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)
 #define CHECK(c, ...) do { checks++; int good_ = !!(c); failures += !good_; printf("%s ", good_ ? "PASS" : "FAIL"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)
 static int64_t footprint(void) { task_vm_info_data_t i; mach_msg_type_number_t c = TASK_VM_INFO_COUNT; REQUIRE(task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&i, &c) == KERN_SUCCESS); return (int64_t)i.phys_footprint; }
@@ -132,6 +139,29 @@ int main(void) {
         double per = before && after >= before ? (double)(after - before) / (N / 512) : 0;
         CHECK(g_gpw_gen == gen + N / 512 && !stale_bytes(a,N), "64 MiB 非对齐清理逐位推进代数");
         if (per > 0) printf("清理 64 MiB，%.2f 条指令/GOB（只报数）\n", per);
+        {   // ⑥
+            struct sigaction sa = {0}; sa.sa_sigaction = gpw_fault; sa.sa_flags = SA_SIGINFO;
+            sigaction(SIGBUS, &sa, NULL); sigaction(SIGSEGV, &sa, NULL);
+            uint8_t *c = NULL; REQUIRE(!posix_memalign((void **)&c, 65536, M)); memset(c, 0, M);
+            nvn_dirty_add_range(c, M);
+            const size_t dp = nvn_dirty_page_size();
+            mark(c, M);
+            uint64_t *runs = NULL, land = 0; gpw_stale_land(c, M, &runs, &land); free(runs);
+            CHECK(land == M && stale_bytes(c, M) == M, "⑥ 记账后没人写：落回可写 %llu、陈旧 %llu（期望都是 %u）", (unsigned long long)land, (unsigned long long)stale_bytes(c, M), M);
+            memset(c + 3 * dp + 1024, 0, 16);
+            runs = NULL; land = 0; gpw_stale_land(c, M, &runs, &land); free(runs);
+            CHECK(land == M - dp && stale_bytes(c, M) == M, "⑥ CPU 往第 3 页写 0：落回可写 %llu（期望 %llu：少整页）、陈旧 %llu（期望 %u：不变）",
+                  (unsigned long long)land, (unsigned long long)(M - dp), (unsigned long long)stale_bytes(c, M), M);
+            uint8_t *h = c + 5 * dp;
+            gpw_host_write_begin(h, 512); dm_guest_write_prepare(h, 512); memset(h, 0x11, 512);
+            gpw_clear((uint64_t)(uintptr_t)h, 512); gpw_host_write_end(h, 512);
+            runs = NULL; land = 0; gpw_stale_land(c, M, &runs, &land); free(runs);
+            CHECK(land == M - dp - 512, "⑥ 宿主写回第 5 页首个 GOB：落回可写 %llu（期望 %llu：只少那一块）", (unsigned long long)land, (unsigned long long)(M - dp - 512));
+            h[1024] = 0;
+            runs = NULL; land = 0; gpw_stale_land(c, M, &runs, &land); free(runs);
+            CHECK(land == M - 2 * dp, "⑥ 之后 CPU 写第 5 页：落回可写 %llu（期望 %llu）", (unsigned long long)land, (unsigned long long)(M - 2 * dp));
+            gpw_clear((uint64_t)(uintptr_t)c, M); nvn_dirty_remove_range(c);
+        }
         clear_test(b);
         check_bounds(b, M);
         printf("%s t_nvn_gpw_untouched: %u checks %u failures\n", failures ? "✗" : "✓", checks, failures);
