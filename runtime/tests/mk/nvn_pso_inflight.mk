@@ -2,13 +2,16 @@
 NATIVE_TEST_OWN += nvn_pso_inflight
 ifeq ($(S2A_UNAME),Darwin)
 # 管线在途去重：同一归档键同时只编一次
-$(BUILD)/tests/t_nvn_pso_inflight: graphics/nvn/tests/t_nvn_pso_inflight.m $(NVN_MTL_DEPS) $(NVN_TEST_HOST_OBJS) $(NVN_MTL_VIEW_LIB) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN)
-	$(CC) $(CFLAGS) -std=gnu11 -fobjc-arc -Wno-unused-function -Wno-unguarded-availability-new -Wno-unguarded-availability \
+# 依赖与编译行两步共用（nvn_timing.mk 另出一份 _timing 可执行文件，两组并行时不写同一个文件）
+NVN_PSO_INFLIGHT_DEPS = graphics/nvn/tests/t_nvn_pso_inflight.m $(NVN_MTL_DEPS) $(NVN_TEST_HOST_OBJS) $(NVN_MTL_VIEW_LIB) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN)
+NVN_PSO_INFLIGHT_CC = $(CC) $(CFLAGS) -std=gnu11 -fobjc-arc -Wno-unused-function -Wno-unguarded-availability-new -Wno-unguarded-availability \
 	  $(NATIVE_INC) -Igraphics/nvn/host -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/third_party/vulkan-headers/include \
-	  -o $@ graphics/nvn/tests/t_nvn_pso_inflight.m $(NVN_TEST_HOST_OBJS) $(NVN_MTL_VIEW_LIB) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN) \
+	  graphics/nvn/tests/t_nvn_pso_inflight.m $(NVN_TEST_HOST_OBJS) $(NVN_MTL_VIEW_LIB) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN) \
 	  -Wl,-rpath,@executable_path/nvn/widen $(NVN_TEST_WEAK) \
 	  -framework Metal -framework Foundation -framework QuartzCore -framework CoreGraphics \
 	  -framework ImageIO -framework UniformTypeIdentifiers -lc++
+$(BUILD)/tests/t_nvn_pso_inflight: $(NVN_PSO_INFLIGHT_DEPS)
+	$(NVN_PSO_INFLIGHT_CC) -o $@
 .PHONY: native-test-nvn_pso_inflight
 native-test-nvn_pso_inflight: $(BUILD)/tests/t_nvn_pso_inflight
 	DM_NVN_ENC_THREAD=0 $(BUILD)/tests/t_nvn_pso_inflight
