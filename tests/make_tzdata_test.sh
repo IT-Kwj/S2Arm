@@ -184,7 +184,7 @@ if ! S2A_STAGE_KEYS="$T/sysdata.keys" S2A_FONTS="$T/no-fonts" S2A_TZDATA_CACHE="
 fi
 [ "$(cut -f1 "$T/sysdata.keys")" = sysdata ] && [ "$(cut -f2 "$T/sysdata.keys")" = "$(cat "$T/roots/$(cat "$T/roots/game@现行")/.stage_sysdata")" ]
 cp "$H/pack/stage_keys.sh" "$H/pack/stage_sysdata.sh" "$T/repo/pack/"
-for item in rewrite uilayout aoc romfsidx shaders; do
+for item in rewrite caps uilayout aoc romfsidx extract direct; do   # 同 pack/stage_keys.sh 的阶段表（它缺脚本就报红）
     printf '#!/bin/bash\nprintf "%%s\t%%s\n" "%s" fixed >> "$S2A_STAGE_KEYS"\n' "$item" > "$T/repo/pack/stage_$item.sh"
     printf 'fixed\n' > "$T/roots/$(cat "$T/roots/game@现行")/.stage_$item"
 done
