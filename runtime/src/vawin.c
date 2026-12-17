@@ -2086,6 +2086,15 @@ int s2a_snap_guard_release_for_play(void) {
     void (*gc)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "s2a_gc_limit_reapply"); if (gc) gc();
     return n;
 }
+// 手机出包（12-17 D-7XX8）：出包要起两份 .NET 运行时（出包库、宿主），各自开局按 GC 档一次保留一整块低区；护栏占着 6144 MB 时低区最大一块只剩约 1 GB，
+//   出包库那份保留走 870 MB 后宿主那份放不下 → .NET 运行时初始化失败。出包不起游戏，护栏没用：出包一开始就放（回到那一刻的进程不出包，照旧留）
+int s2a_snap_guard_release_for_pack(void) {
+    int n = g_sg_n; if (!n || s2a_snap_restoring()) return 0;
+    snap_guard_drop();
+    LOG("即时存档：手机出包，开始时就放快照落点护栏（%d 段），GC 上限按放掉后的低区重选（出包库、宿主两份 C# 运行时之后各按那时的档定死）", n);
+    void (*gc)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "s2a_gc_limit_reapply"); if (gc) gc();
+    return n;
+}
 // 即时存档恢复：命令记录区 / 虚拟池区的地址写在游戏内存里（命令句柄、贴图 / 缓冲地址），必须与存档时同址。按快照清单里记的基址与长度直接占，
 //   不靠两次进程「最高空洞」碰巧相同（跨版本时宿主的库与堆布局会变）。占到返回 1；清单里没有 / 占不到返回 0（走原来的选址，图形恢复核基址时会拒绝）
 static int cmd_arena_at_snapshot(void) {
