@@ -2,7 +2,7 @@
 # 改写器窗口 / 直写点 sp 平移单测（runtime/rewriter/rewriter.c，合成 NSO，约 3 秒）：bash tests/rewrite_win_sp_test.sh
 # 门禁覆盖：runtime/rewriter/*
 # 合成模块代码段（从 0x100 起；期望按 AArch64 编码与改写器头注释手算，不跑被测实现）：
-#   W1 LL/SC 环内含 ldr x18,[sp,#0xf0]（TotK main 0x65c2dc 同款）：ldxr w8,[x2] / cmp w8,#1 / ldr x18,[sp,#0xf0] / stxr w8,wzr,[x2] / cbz w8 / b 回 / ret
+#   W1 LL/SC 环内含 ldr x18,[sp,#0xf0]（一款开放世界游戏 main 0x65c2dc 同款）：ldxr w8,[x2] / cmp w8,#1 / ldr x18,[sp,#0xf0] / stxr w8,wzr,[x2] / cbz w8 / b 回 / ret
 #   W2 环内 sp 写回：W1 的 ldr 前换成 stp x16,x17,[sp,#-0x10]!（不可平移）
 #   W3 环内无 sp：ldr 换成 mov x18,x5
 #   P1 直写点 str x18,[sp,#-0x10]! / ret（不可逐字平移的老兜底路径）

@@ -63,7 +63,7 @@ int main(void) {
         g_pool_t = calloc(1, sizeof *g_pool_t); REQUIRE(g_pool_t);
         *g_pool_t = (pool_t){.magic = MAGIC('P', 'O', 'O', 'L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED, .mem = memory, .size = sz};
         nvn_be_pool_add(memory, sz);
-        tex_t a, d; make_tex(&a, 1280, 720); make_tex(&d, 1280, 720);
+        tex_t a, d, ci, b; make_tex(&a, 1280, 720); make_tex(&d, 1280, 720); make_tex(&ci, 1280, 720); make_tex(&b, 1280, 720);
 
         g_wd = s2a_widen_init(1920, 1814, S2A_WIDEN_FULL); REQUIRE(g_wd == S2A_WIDEN_ALL);
         id<MTLTexture> m = open_pass(&a);
@@ -85,8 +85,26 @@ int main(void) {
         { uint32_t p = px_at(dm, 1270, 1200);
           VERIFY(dm.width == 1280 && dm.height == 1210 && p == RED, "⑤ 竖屏整张拷进 D：存储 %lux%lu（期望 1280x1210），(1270, 1200) = %08x（期望红）", (unsigned long)dm.width, (unsigned long)dm.height, p); }
 
+        REQUIRE(open_pass(&b).height == 1210);
+        nvn_be_reg_tex(1, &ci, NULL); memset(&S, 0, sizeof S); S.img[5][0] = 1;
+        NvShader *cs = [NvShader new]; cs->rf.nb = 1; cs->rf.b = calloc(1, sizeof *cs->rf.b); REQUIRE(cs->rf.b);
+        cs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_IMG, .reg = 0}; snprintf(cs->key, sizeof cs->key, "t_cs_reaspect");
+        { uint32_t gx = 160, gy = 90; nvn_be_sub_begin(); wd_dispatch(cs, &gx, &gy, 0); rp_end();
+          uint64_t f = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f, 10000000000ull));
+          REQUIRE(tex_mtl(&ci).width == 1280 && tex_mtl(&ci).height == 1210); }
+
         wd_reaspect_to(1920, 1080); m = open_pass(&a);
         VERIFY(m.width == 1280 && m.height == 720, "⑥ 换到 16:9 开遍：A 存储 %lux%lu（期望 1280x720）", (unsigned long)m.width, (unsigned long)m.height);
+
+        { uint32_t gx = 160, gy = 90; nvn_be_sub_begin(); wd_dispatch(cs, &gx, &gy, 0); rp_end();
+          uint64_t f = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f, 10000000000ull));
+          id<MTLTexture> cm = tex_mtl(&ci);
+          VERIFY(cm.width == 1280 && cm.height == 720, "⑦ 换回 16:9 后计算派发写存储图像：存储 %lux%lu（期望 1280x720；改前 wd_dispatch 提前返回、仍留 1280x1210）", (unsigned long)cm.width, (unsigned long)cm.height); }
+
+        wd_reaspect_to(1920, 1080);   // 退回 16:9 后再次触发 16:9 换屏（0→0，如窗口微调）
+        { id<MTLTexture> bm = open_pass(&b);
+          VERIFY(bm.width == 1280 && bm.height == 720, "⑧ 退回 16:9 后再次换屏（0→0）：尚未恢复的渲染目标 B 开遍后存储 %lux%lu（期望 1280x720；改前 g_wd_restore 被清零、仍留 1280x1210）", (unsigned long)bm.width, (unsigned long)bm.height); }
+        S.img[5][0] = 0; nvn_be_reg_tex(1, NULL, NULL); memset(&S, 0, sizeof S);
 
         printf("%s t_nvn_wdreaspect：%u 项，%u 项失败（%s）\n", failures ? "✗" : "✓", checks, failures, g_m3 ? "Metal 3" : "Metal 4");
     }

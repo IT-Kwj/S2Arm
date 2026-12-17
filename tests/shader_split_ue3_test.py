@@ -37,7 +37,7 @@ with tempfile.TemporaryDirectory(prefix="s2a-ue3-") as d:
     import lz4.block
     import shader_split as ss
 
-    # ① MK11 形状：包头 tag + 0x009d0301（不是整包压缩）；名字记录里 n = 1、条目 {0x80, 0, 0x80, 0}；0x80 处嵌着 {tag, 0, 0x20000, 0}
+    # ① 一款格斗游戏的形状：包头 tag + 0x009d0301（不是整包压缩）；名字记录里 n = 1、条目 {0x80, 0, 0x80, 0}；0x80 处嵌着 {tag, 0, 0x20000, 0}
     fake = bytearray(0x100); fake[0:8] = TAG + bytes.fromhex("01039d00")
     struct.pack_into("<I4I", fake, 0x20, 1, 0x80, 0, 0x80, 0)
     fake[0x80:0x90] = TAG + struct.pack("<3I", 0, 0x20000, 0)

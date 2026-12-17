@@ -126,7 +126,7 @@ static void t_rs_partner(int mode) {
     pass_fresh();
 }
 
-// 小目标（数据 / 查找表类，真机 BotW 的 90x17 / 360x70 染色调色板）不缩：短边 < nvk_res_scale_min（缺省 360）或宽 < 640
+// 小目标（数据 / 查找表类，真机一款开放世界游戏的 90x17 / 360x70 染色调色板）不缩：短边 < nvk_res_scale_min（缺省 360）或宽 < 640
 static void t_rs_small(int mode) {
     pass_fresh(); nvn_be_sub_begin();
     g_npd = 0; g_nbl = 0; g_rs_cand_ok = g_rs_cand_no = 0;

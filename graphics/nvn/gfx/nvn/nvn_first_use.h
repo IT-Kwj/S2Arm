@@ -17,7 +17,7 @@
 //     reflection; Android uses the bound-SSBO / transform-feedback snapshot)
 //   - every colour/depth target was started fresh this frame (a clear marked it)
 //   - every target was drawn in the last two frames — by object serial, or by
-//     any object over the same storage+format (BotW/TotK dynamic resolution
+//     any object over the same storage+format (two open-world games' dynamic resolution
 //     makes new texture objects each frame; iOS keeps the second table for it)
 #pragma once
 #include <stddef.h>

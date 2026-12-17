@@ -35,6 +35,8 @@
 # 用法：gfx_api.py <exefs 目录> [romfs 目录]   → 打印「nvn|vulkan|gl|unknown<TAB>依据」
 import os, re, struct, sys
 
+SHELL_MAX_BYTES = 16 * 1048576   # 本体只剩外壳的大小线（#3274）：#2877 那类外壳本体解出 1.2–1.5 MB；完整游戏几十 MB 起、常见几 GB
+
 def shell_bytes(exefs, romfs=None):
     """本体解出多大：exefs 各模块 + RomFS（目录经 romfs_list 遍历；只有镜像 <目录>.std 时取镜像大小）；不在的部分按 0"""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import romfs_list
@@ -209,6 +211,8 @@ def classify(f):
             (e['imports'], '有' if e['ro_lookup'] else '无', '有' if e['nvn_name'] else '无', '、'.join(e['nvn_like']) or '无', ' '.join(e['mods']))) if e else ''
     if e and 'bytes' in e:
         tail += '、本体解出共 %.2f MB' % (e['bytes'] / 1048576)
+        if e['bytes'] < SHELL_MAX_BYTES:   # #3274：main 导入 0 个不等于外壳（静态链接的程序也一个不导入，那款本体 6.7 GB）；外壳的判据是本体解出不到这条线
+            tail += '（不到 %d MB：只剩外壳）' % (SHELL_MAX_BYTES // 1048576)
     if e and (e.get('ns') or e.get('others')):
         tail += '、nn 命名空间 %s、其余导入（前 30）%s' % (' '.join('%s×%d' % x for x in e.get('ns') or []) or '无', ' '.join(e.get('others') or []) or '无')
     return 'unknown', '没有 NVN / Vulkan / OpenGL 任一接口的证据' + tail

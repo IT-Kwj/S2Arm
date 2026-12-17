@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""nxsh_extract._cri_lib 并发首次编（11-06 Windows 出包机女神异闻录5：几个抽取进程同时编 libcrilayla，Windows 上目标已被别的进程加载，os.replace 报 WinError 5，整单抽取红）：
+"""nxsh_extract._cri_lib 并发首次编（11-06 Windows 出包机上一款 CRI 中间件游戏：几个抽取进程同时编 libcrilayla，Windows 上目标已被别的进程加载，os.replace 报 WinError 5，整单抽取红）：
 python3 tests/nxsh_crilayla_race_test.py。被测模块从仓库导入，__file__ 指到临时目录（库落临时目录的 build/shbake/，不碰仓库）；编译器、换上、加载一律替身。
 期望（手写）：① 抢输（编完时库已被别的进程换上，os.replace 拒绝访问）→ 不抛错、删自己的临时文件、加载那份已在的库；
   ② 库不在时 os.replace 失败照样抛错（不吞真错）；③ 正常路径：编出、换上、加载同一路径"""

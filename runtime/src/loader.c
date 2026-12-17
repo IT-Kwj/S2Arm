@@ -301,7 +301,7 @@ static void read_layout_text(module_t *m, struct loader_text *text) {
     if (!android_target) die("%s: 缺 TARGET " S2A_LOADER_TARGET "，不能执行苹果线程槽代码", path);
     if (!android_abi) die("%s: 缺 REWRITE_ABI " S2A_LOADER_ABI, path);
 #endif
-    if (!m->patch_off || (m->key_page_off + m->load_bias) % 0x4000 || m->key_page_size != 0x4000 || seen != (1u << KEY_N) - 1 || m->load_bias % 0x1000 || m->load_bias >= 0x4000)   // 键页按宿主页网格（基址前移 load_bias）对齐
+    if (!m->patch_off || (m->key_page_off + m->load_bias) % 0x4000 || !m->key_page_size || m->key_page_size % 0x4000 || seen != (1u << KEY_N) - 1 || m->load_bias % 0x1000 || m->load_bias >= 0x4000)   // 键页按宿主页网格（基址前移 load_bias）对齐；键区 = 键页 + 宽屏续块，16 KB 整数倍（runtime/src/widen.c wval）
         die("%s: 表头不全（PATCH_OFF / 键页 / 四把键），用 runtime/rewriter 重出", path);
     if (m->patch_off < 0 && (!m->image_size || !m->file_image_len || m->file_image_len % 0x4000 || m->patch_off % 0x4000 || m->key_page_off + m->key_page_size > m->image_size))
         die("%s: 补丁区在首址前，但 IMAGE_SIZE / FILE_IMAGE_LEN 缺失或不对", path);

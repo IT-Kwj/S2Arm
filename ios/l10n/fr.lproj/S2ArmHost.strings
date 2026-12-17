@@ -881,6 +881,7 @@
 "onphonePack.status.done" = "Terminé";
 "onphonePack.status.todo" = "En attente";
 "onphonePack.status.skipped" = "Pas encore branché, ignoré";
+"onphonePack.status.notBuilt" = "Non compilé (raison en jaune ci-dessous)";
 "onphonePack.status.failed" = "Échec";
 "onphonePack.state.running" = "Empaquetage…";
 "onphonePack.state.pausing" = "Mise en pause dès que l’étape en cours atteint un point sûr…";

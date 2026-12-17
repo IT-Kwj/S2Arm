@@ -153,7 +153,7 @@ namespace Ryujinx.HLE.HOS.Services.Pctl.ParentalControlServiceFactory
 
         [CommandCmif(1101)] // Switch 2
         // CheckAgcPermissionUnderMinimumAge(nn::account::Uid) -> u8
-        // S2Arm: wire format from the Zelda OoT (Switch 2) sdk proxy (in-data Uid 0x10, no pid, reply one byte; the SDK aborts on a failing result).
+        // S2Arm: wire format from a Switch 2 game's sdk proxy (in-data Uid 0x10, no pid, reply one byte; the SDK aborts on a failing result).
         //   The byte is a status the game names in its play report: 0 "success", 1 "nsa_unavailable", 2 "pairing_not_active", 3 "restricted", else "unknown".
         //   Parental controls are not set on this console (_restrictionEnabled), so the under-minimum-age check does not apply: 0.
         //   With restrictions on, the real answer depends on the user's age setting, which is not known here: reported red.

@@ -454,7 +454,7 @@ uint64_t nvn_ga2ca(uint64_t a) {
 }
 int nvn_ga_unmapped(uint64_t a) { return a >= GVA_LO && a < GVA_HI; }   // nvn_ga2ca 之后仍在 GPU 地址窗口里 = 换不成 CPU 地址（CPU 地址不会落进窗口，见 gva_alloc），宿主上没有映射
 // 单点查询：给定 CPU 地址，返回所在池的 {CPU 起点, 字节数}；不在任何池返回 0。
-// 池表可能上千项（BotW 约 1760），快照接口有 cap 截断，不能用来判定“是否在池里”——那会把
+// 池表可能上千项（一款开放世界游戏约 1760），快照接口有 cap 截断，不能用来判定“是否在池里”——那会把
 // 排在 cap 之后的池误判成“不可证明”。这里直接对按 GPU 起点排序的表做一次线性定位（观测到的
 // 池数最多几百到两千，单次查询几微秒；只在 compute 的 size=0 绑定与缓冲长度登记里用）。
 int nvn_gva_pool_of(uint64_t cpu_addr, uint64_t *cpu_base, uint64_t *bytes) {
@@ -1063,7 +1063,7 @@ static size_t zcull_size(const nvn_texdesc *d) {
 }
 NVN(nvnTextureGetZCullStorageSize, size_t, const NVNtexture *t) { return zcull_size(&CTX(t)->d); }
 static unsigned tex_swz(const tex_t *t) { return t->set_swz ? t->swz : 2u | 3u << 3 | 4u << 6 | 5u << 9; }   // the channel mapping: identity R G B A when TextureBuilderSetSwizzle was not called
-// The mapping counts: BotW and Odyssey rebuild layout captures on the same storage with a new mapping, and replace the registered descriptor only if the two compare different (BotW main+0xec33f0)
+// The mapping counts: Two first-party games rebuild layout captures on the same storage with a new mapping, and replace the registered descriptor only if the two compare different (one of them: main+0xec33f0)
 NVN(nvnTextureCompare, NVNboolean, const NVNtexture *a, const NVNtexture *b) {
     const tex_t *x = CTX(a), *y = CTX(b);
     return !memcmp(&x->d, &y->d, sizeof x->d) && x->mem == y->mem && tex_swz(x) == tex_swz(y);
@@ -1786,6 +1786,11 @@ static uint32_t ctl_hold_len(const NVNshaderData *sd, int keyed) {
 NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData *sd) {
     prog_t *o = (prog_t *)p;
     if (n < 0 || n > 6) { LOG("【红】 ProgramSetShaders stage count %d", n); return 0; }
+    {   // 常驻计数（12-16）：程序按几段登记。分阶段登记（n = 1，顶点、片元各一个程序，绑定时才合成一对）的款按对查的提前建全部落空
+        //   （iOS 云端种子按需表、安卓 / 鸿蒙规范预热的程序创建信号），随玩家诊断回来数有多少款是这样；2 的幂次打一行（256 起）
+        static _Atomic uint64_t c1, c2; uint64_t m = n == 1 ? atomic_fetch_add(&c1, 1) + 1 + atomic_load(&c2) : n >= 2 ? atomic_fetch_add(&c2, 1) + 1 + atomic_load(&c1) : 0;
+        if (m >= 256 && !(m & (m - 1))) LOG("程序登记：共 %llu 次，单段（n=1）%llu 次、多段（n≥2）%llu 次", (unsigned long long)m, (unsigned long long)atomic_load(&c1), (unsigned long long)atomic_load(&c2));
+    }
     NVNshaderData sdc[6]; for (int i = 0; i < n; i++) { sdc[i] = sd[i]; sdc[i].data = GA(sd[i].data); } sd = sdc;   // 代码区地址换回 CPU（见 GPU 地址空间）
 #if defined(__ANDROID__) || defined(__OHOS__)
     uint64_t old_serial = o->serial;   // 旧阶段的 pin 等到新阶段存好/ pin 好之后再解，换 SetShaders 期间不留空窗
@@ -4781,7 +4786,7 @@ static nvn_fgpu g_fg;   // the GPU time at kmin and at the current hold (nvn_fst
 // Each frame's critical path starts where its submits began: the present call less the submits' wall time that frame (the DM_NVN_TSV @call_ms − @sub_wall_ms), kept per frame until its GPU work is done
 static struct { uint64_t f, t; } g_cpath[16];
 static _Atomic int g_fs_k;   // the hold presentation follows (0 = not decided yet)
-// The display link runs at 30 Hz at a 30 cap, except while the game fixes its own step at 1 (BotW's VFR override)
+// The display link runs at 30 Hz at a 30 cap, except while the game fixes its own step at 1 (an open-world game's VFR override)
 int nvn_game_fps(void) { int c = fps_step_cap(); if (c) return c == 30 && atomic_load(&g_fs_k) == 1 && fstep_on() ? 60 : c; if (g_hz > 0 && cap30()) return 30; uint64_t s = atomic_load(&g_itv2_since); return g_hz > 0 && !g_display_mode && s && now_ns() - s >= 1000000000ull ? 30 : 60; }
 static void present_cfg(const win_t *o) {
     if (g_hz >= 0) return;
@@ -4864,7 +4869,7 @@ static uint64_t present_period(const win_t *o) {
 }
 // The period the acquire thread declares to the scheduler (set_time_constraint): the present period, except that a hold the frame step raised for late frames keeps the cap's deadline.
 // Declaring the longer hold let the performance controller move the game to the efficiency cores at half the clock (TOTK on an iPhone: 3.4 → 1.5 GHz and 65% → 5% on performance
-// cores within 10 frames of a step to 30), where 60 fps no longer fits and every trial back to it fails. A step the game fixes itself (BotW's VFR override) is declared as it is
+// cores within 10 frames of a step to 30), where 60 fps no longer fits and every trial back to it fails. A step the game fixes itself (an open-world game's VFR override) is declared as it is
 static uint64_t rt_period_ns(const win_t *o, uint64_t period) {
     int c = fps_step_cap();
     if (!period || !c || !fstep_on() || __atomic_load_n((uint32_t *)(dm_fps_state + 0x24), __ATOMIC_RELAXED)) return period;
@@ -4926,7 +4931,7 @@ static void fstep_tick(const win_t *o) {
     // refresh more than its hold: a cheap 50 ms frame shows 54.5 ms at 165 Hz, which counted as late kept the hold at 20 fps for good
     int hz = front_screen_max_fps(); g_fs.shown_slack = hz > 60 && hz % 60 && nvn_be_link_active() ? 60.0 / hz : 0;
     int cslow = fstep_cpu_slowed(o->presents), gslow = nvn_fstep_gpu_slowed(&g_fg, gpu, k0 ? k0 : kmin, kmin, probe0) && dm_thermal_now() <= 1 && !dm_low_power_now();   // same gates as the CPU's
-    // On-screen verdict for the step-up window (11-06 BotW, test device 1: start-to-start late 26–30 of 120 frames, presented late 6–7, and the hold went to 30 fps):
+    // On-screen verdict for the step-up window (11-06 an open-world game, test device 1: start-to-start late 26–30 of 120 frames, presented late 6–7, and the hold went to 30 fps):
     //   frame P stays steps[P] vsyncs, so presented(P+1) − presented(P) against it. Read 8 presents late (the presented callback has arrived by then, as for @presented_ms);
     //   no presented time (no window, dropped by the system, not arrived) leaves it unknown and the start-to-start time counts
     static uint8_t steps[16];
@@ -5417,7 +5422,7 @@ static struct vpool *vpool_new(const pool_t *o, uint8_t *a, uint64_t len) {   //
     return v;
 }
 static _Atomic uint64_t g_vsh_pages;   // copied host pages alive in all virtual pools (vsh_*)
-// S2A_VPOOL_HOLE_MB=<n>：宿主最大空洞只有 n MB（大于它的预留一律当 errno 12 失败），在 Mac 上复现真机低区被切碎（11-06 FC26 真机最大空洞 511 MB）；缺省不限
+// S2A_VPOOL_HOLE_MB=<n>：宿主最大空洞只有 n MB（大于它的预留一律当 errno 12 失败），在 Mac 上复现真机低区被切碎（11-06 一款体育游戏真机最大空洞 511 MB）；缺省不限
 static void *vpool_mmap(uint64_t len) {
     static uint64_t hole = ~0ull; if (hole == ~0ull) { const char *e = getenv("S2A_VPOOL_HOLE_MB"); hole = e && *e ? strtoull(e, NULL, 0) << 20 : 0; }
     if (hole && len > hole) { errno = ENOMEM; return MAP_FAILED; }
@@ -5449,7 +5454,7 @@ static uint8_t *vpool_reserve(const pool_t *o) {   // → the reserved range of 
     int arena = a != NULL;
     if (!a) a = vpool_mmap(len);
     // 占不到就逐次减半（按 2 MB 页表粒度取整）再占，直到 16 MB：超出预留的映射走「超出预留、只进页表」那支，预留内的地址照常换得回宿主地址
-    //   （11-06 FC26 真机：宿主低区被切碎、最大空洞 511 MB，512 MB 的池原先整池放弃，GPU 地址换不回宿主地址，开赛 SIGSEGV；原先只有大于 1 GB 的退一档到 1 GB）
+    //   （11-06 一款体育游戏真机：宿主低区被切碎、最大空洞 511 MB，512 MB 的池原先整池放弃，GPU 地址换不回宿主地址，开赛 SIGSEGV；原先只有大于 1 GB 的退一档到 1 GB）
     if (a == MAP_FAILED) { int er = errno; uint64_t want = len;
         while (a == MAP_FAILED && len > (16ull << 20)) { len = (len >> 1) & ~((2ull << 20) - 1); a = vpool_mmap(len); }
         if (a != MAP_FAILED) LOG("[nvn] virtual pool %p: %#llx bytes of address space not available (errno %d), reserving %#llx instead", (const void *)o, (unsigned long long)want, er, (unsigned long long)len); }

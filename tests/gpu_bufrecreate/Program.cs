@@ -1,4 +1,4 @@
-// 缓冲表合并窗口一致性单测（BotW 8E/9000/9400 generic READY+~70s NRE 根修）：
+// 缓冲表合并窗口一致性单测（一款开放世界游戏 8E/9000/9400 generic READY+~70s NRE 根修）：
 //   CreateBufferAligned 合并分支先 _buffers.RemoveRange 旧缓冲；新缓冲要等 CreateBufferAligned(...)
 //   返回后外层才 _buffers.Add，而里面先做拷贝/同步/NotifyBuffersModified/RecreateMultiRangeBuffers——
 //   RecreateMultiRangeBuffers → 嵌套 CreateMultiRangeBuffer → 对同段地址 CreateBuffer 命中这个空窗，

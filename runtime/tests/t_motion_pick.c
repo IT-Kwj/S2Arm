@@ -50,6 +50,11 @@ int main(void) {
       expect("⑦ -0.0 也是 0 → 空样本（日志里的 (-0.00, -0.00, -0.00)）", s2a_motion_blank(neg, neg), 1);
       expect("⑦ 平放静止（重力 1 g、角速度 0）→ 不是空样本", s2a_motion_blank(g1, z), 0);
       expect("⑦ 只有一点角速度 → 不是空样本", s2a_motion_blank(z, tiny), 0); }
+    { const float a0[3] = {0, 0, 1.04f}, g0[3] = {0.1f, 1.2f, -0.1f}, g1[3] = {0.1f, 1.2f, -0.1001f}, z[3] = {0, 0, 0}, nz[3] = {-0.0f, -0.0f, -0.0f};
+      expect("⑧ 六个值逐位相同 → 定格", s2a_motion_same(a0, g0, a0, g0), 1);
+      expect("⑧ 角速度差一点（-0.1 → -0.1001）→ 不是定格", s2a_motion_same(a0, g0, a0, g1), 0);
+      expect("⑧ 加速度不同、角速度相同 → 不是定格", s2a_motion_same(a0, g0, z, g0), 0);
+      expect("⑧ 0.0 与 -0.0 逐位不同 → 不是定格", s2a_motion_same(z, g0, nz, g0), 0); }
     expect("⑥ 从没收到过样本 → 没有", s2a_motion_fresh(0, 0, T), 0);
     expect("⑥ 10 ms 前的样本 → 有", s2a_motion_fresh(1, T - 10000, T), 1);
     expect("⑥ 正好 500 ms 前 → 有（边界含）", s2a_motion_fresh(1, T - 500000, T), 1);

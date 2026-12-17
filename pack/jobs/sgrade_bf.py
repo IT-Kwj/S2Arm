@@ -705,7 +705,7 @@ def rechain_ios(c, gid, mode="now"):
           bg = 后台进程：重编时不拿程序锁（推送、别的作业照常），换库那一下才拿。
     → 'skip'（链号已是本引擎的 / 读不到本引擎链号 / 不是直连包）| 'no_source'（游戏库里没有重编的原料，也没有 Mac 版可借）|
       'no_tools'（这台电脑没装 Metal 开发工具）| 'kept'（重编出空库、旧库对当前链仍有效：不换，D-P744）| 'cached'（缓存里的换上了）|
-      'background'（交给后台进程了）| 'updated'。做不了的两种调用方分开说（#1961：前者要重新出包 / 重新添加原件，后者要装工具），都不挡推送"""
+      'background'（交给后台进程了）| 'testChain'（内部真机测试链：本该起后台重编的情形不起，照推包里的库）| 'updated'。做不了的两种调用方分开说（#1961：前者要重新出包 / 重新添加原件，后者要装工具），都不挡推送"""
     import host_update
     import tempfile
     want = host_update.engine_compat(c)
@@ -726,6 +726,11 @@ def rechain_ios(c, gid, mode="now"):
         _install_lib(c, gid, side, want, hit)
         return "cached"
     if mode == "push" and set(why) <= BG_REASONS:
+        if os.environ.get("S2A_TEST_CHAIN") == "1":
+            # 内部真机测试链（12-16 维护者）：每局重导原包、库换不进下一局，后台重编的产物测试链用不上；原先照起，
+            #   每条线每次部署都在重活锁外脱离会话跑一支整款重编（抽取、glslc 离线、资源输入键）。测试链这里不起，照推包里的库；玩家路径不变
+            c.emit("message", f"{gid}：内部真机测试链，照推包里现有的着色器库，不起后台重编（{'、'.join(why)}）")  # 非玩家句
+            return "testChain"
         rebuild_background(c, gid)
         c.emit("message", f"{gid}：先推包里现有的着色器库开局（{'、'.join(why)}），新库在后台重编，编好再推一次变了的文件")  # 非玩家句
         return "background"

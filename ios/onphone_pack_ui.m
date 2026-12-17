@@ -232,8 +232,11 @@ static NSString *fmt_bytes(uint64_t b) { return [NSByteCountFormatter stringFrom
     _elapsed.text = el;
     _mem.text = s->footprint ? [NSString stringWithFormat:S2AL(@"onphonePack.memory"), fmt_bytes(s->footprint), fmt_bytes(s->avail)] : @"";
     for (int i = 0; i < S2A_OPP_COUNT; i++) {
-        int st = bare && i == S2A_OPP_SHADER_BUILD ? S2A_OPP_ST_SKIPPED : s->status[i]; NSString *sym, *txt; UIColor *tint;
-        switch (st) {
+        // 降级（段 7 没编成离线库、包照常出好）：这一段标「未编成」、黄色同下方原因黄条，不借「未接入，已跳过」（#3115：那句让人以为是没做这一步）
+        BOOL notBuilt = bare && i == S2A_OPP_SHADER_BUILD;
+        int st = s->status[i]; NSString *sym, *txt; UIColor *tint;
+        if (notBuilt) { sym = @"exclamationmark.circle"; tint = UIColor.systemYellowColor; txt = S2AL(@"onphonePack.status.notBuilt"); }
+        else switch (st) {
             case S2A_OPP_ST_DONE: sym = @"checkmark.circle.fill"; tint = s2a_notice_accent(); txt = S2AL(@"onphonePack.status.done"); break;
             case S2A_OPP_ST_RUNNING: sym = s->state == S2A_OPP_PAUSED || s->state == S2A_OPP_PAUSING ? @"pause.circle.fill" : @"arrow.triangle.2.circlepath.circle.fill";
                 tint = UIColor.whiteColor; txt = [NSString stringWithFormat:@"%d%%", (int)(s->stage_frac * 100)]; break;
@@ -242,7 +245,7 @@ static NSString *fmt_bytes(uint64_t b) { return [NSByteCountFormatter stringFrom
             default: sym = @"circle"; tint = [UIColor colorWithWhite:1 alpha:0.3]; txt = S2AL(@"onphonePack.status.todo"); break;
         }
         _rowIcon[i].image = [UIImage systemImageNamed:sym]; _rowIcon[i].tintColor = tint; _rowState[i].text = txt;
-        _rowName[i].alpha = st == S2A_OPP_ST_TODO || st == S2A_OPP_ST_SKIPPED ? 0.55 : 1;
+        _rowName[i].alpha = !notBuilt && (st == S2A_OPP_ST_TODO || st == S2A_OPP_ST_SKIPPED) ? 0.55 : 1;
         _rowName[i].font = [UIFont systemFontOfSize:15 weight:st == S2A_OPP_ST_RUNNING ? UIFontWeightSemibold : UIFontWeightRegular];
     }
     NSMutableArray *m = [NSMutableArray array];

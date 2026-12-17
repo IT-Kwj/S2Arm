@@ -17,7 +17,7 @@ function(s2a_android_host_sources output)
         # 手机当掌机的六轴 / 震动（#528 第 10 项）：坐标换算、震动信箱、六轴来源仲裁用共用的 runtime/src 实现
         native/phone_feedback.c ../runtime/src/phone_axes.c ../runtime/src/phone_rumble_mailbox.c ../runtime/src/motion_pick.c
         native/wsi_lease.c native/input.c native/tsd.c native/module.c native/selftest.c native/selftest_gate.S
-        native/guest_signal.c native/redlog.c native/logpull.c native/redzone.S native/pcm_ring.c native/aaudio_sink.c native/hostapi.c native/screen_metrics.c
+        native/guest_signal.c native/redlog.c native/logpull.c native/stderr_logcat.c native/redzone.S native/pcm_ring.c native/aaudio_sink.c native/hostapi.c native/screen_metrics.c
         # 游戏音量（同 iOS，按款 0–100）：共用 runtime/src/game_volume.c 原样接进来，AAudio 会话每次写环前乘它（S2A_AUDIO_VOLUME 起局 / S2A_AudioSetVolume 局中）
         ../runtime/src/game_volume.c
         # #48 P8：dm_thermal_now / dm_low_power_now 的安卓强定义（盖过 fps.c / hle_nvn.c 的弱缺省）

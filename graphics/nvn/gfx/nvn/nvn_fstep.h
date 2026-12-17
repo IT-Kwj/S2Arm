@@ -11,13 +11,13 @@
 // a failed probe, so a CPU that really cannot hold kmin is not probed every second.
 // A step up after a run at kmin of FSTEP_HOLD_MAX keeps the cost that held there, and a cost at the longer hold of at most FSTEP_SAME times it starts a probe too: the scene
 // costs what it did, so the step up came from a hitch (Breath of the Wild on an iPhone: pipeline compiles after a cutscene). The fit trial alone does not bring such a game
-// back: an iPhone lowers its GPU clock until the work fills most of the frame, so a GPU-bound game's cost sits near FSTEP_FIT at either hold (BotW: GPU 12.8–15.2 ms at hold
+// back: an iPhone lowers its GPU clock until the work fills most of the frame, so a GPU-bound game's cost sits near FSTEP_FIT at either hold (an open-world game: GPU 12.8–15.2 ms at hold
 // 2, p50, where hold 1 had held for minutes; the same 4,900 draws took 5.8 ms after a trip to the background and 13.5 ms half a minute later).
 #pragma once
 #include <math.h>
 #include <stdint.h>
 
-#define FSTEP_MAX 3           // the largest step: both games' own interval logic uses 1–3 (BotW clamps to [2, 3], TOTK picks 2 or 3), so their integer readers never see 4
+#define FSTEP_MAX 3           // the largest step: both games' own interval logic uses 1–3 (one clamps to [2, 3], the other picks 2 or 3), so their integer readers never see 4
 #define FSTEP_WIN 120         // steady at kmin: the window of frames the step up looks at (2 s at 60 fps)
 #define FSTEP_WIN_LATE 24     // ... and how many of them may be late before it steps up (20%)
 #define FSTEP_LATE 0.1        // a frame is late when it or its GPU work took this many vsyncs (1.7 ms) more than k: 53 fps is not 60 (start-to-start jitter on time is well below)
@@ -27,7 +27,7 @@
 #define FSTEP_HOLD0 60.0      // vsyncs since the last step up before a trial: 1 s, doubled after each failed trial up to 8 s
 #define FSTEP_HOLD_MAX 480.0
 #define FSTEP_GRACE 30        // a probe's first frames, whose lateness neither fails it nor counts toward a step up (the controller lowered the clock within 10 frames of a step to 30)
-#define FSTEP_SAME 1.1        // the cost at the longer hold against the cost that held kmin: at most this much is the same scene (BotW at hold 2: 1.0–1.07 times its hold-1 GPU time)
+#define FSTEP_SAME 1.1        // the cost at the longer hold against the cost that held kmin: at most this much is the same scene (an open-world game at hold 2: 1.0–1.07 times its hold-1 GPU time)
 
 typedef struct {
     int k, step;              // vsyncs each frame stays on screen; the step handed to the game for the next frame (k, or k + 1 while paying back)
@@ -50,7 +50,7 @@ typedef struct {
 static inline int nvn_fstep_same(const nvn_fstep *s) { return s->cref > 0 && s->cn >= FSTEP_RUN && s->ccur <= FSTEP_SAME * s->cref; }
 
 // Once per frame. shown: real time since the previous frame's start, in vsyncs; cost: the frame's work, max(CPU, GPU), in vsyncs (a GPU that cannot keep up makes frames late too); kmin: 1 at a 60 fps cap, 2 at 30;
-// kmax: the longest hold (FSTEP_MAX; 2 at a 30 fps cap, where the display link runs at 30 Hz and holds only even counts); fixed: a step the game has set itself (BotW's
+// kmax: the longest hold (FSTEP_MAX; 2 at a 30 fps cap, where the display link runs at 30 Hz and holds only even counts); fixed: a step the game has set itself (an open-world game's
 // VFR override; 0 = none), which the host then holds as it is; slow: the CPU runs below its speed for reasons other than heat, so a cost above k − 1 is no evidence
 // against kmin (probes). Returns the step for the next frame; s->k is how long that frame stays on screen
 static inline int nvn_fstep_next(nvn_fstep *s, double shown, double cost, int kmin, int kmax, int fixed, int slow) {
@@ -87,7 +87,7 @@ static inline int nvn_fstep_next(nvn_fstep *s, double shown, double cost, int km
         if (s->wn == FSTEP_WIN) s->wlate -= s->win[s->wi]; else s->wn++;
         // The window counts only frames shown late: a cost over the hold whose frame still went out on time (CPU and GPU of consecutive frames overlap) is not a hitch
         //   the player sees (11-02 TOTK acceptance run, iPhone: the step up counted on-time frames whose submit-to-GPU-done path was 1.27 vsyncs)
-        //   11-06 BotW on an iPhone (test device 1, 60 fps patch): the start-to-start time (slate) was over the hold for 26–30 of the 120 frames before each step to 30 fps, while
+        //   11-06 an open-world game on an iPhone (test device 1, 60 fps patch): the start-to-start time (slate) was over the hold for 26–30 of the 120 frames before each step to 30 fps, while
         //   the presented times showed 6–7 frames late; the CPU's start jitter is absorbed by the drawables in flight. The caller's on-screen verdict (presentedTime, a few presents
         //   late) counts when it has one; without it (no presented callback, first frames) the start-to-start time stands in
         int wl = s->onscreen ? s->onscreen == 2 : slate; s->onscreen = 0;

@@ -16,6 +16,10 @@ int s2a_motion_pick(int input_source, int ns2_known, int gc_known, int phone_kno
 int s2a_motion_fresh(int ever, uint64_t sample_us, uint64_t now_us);
 // 空样本：加速度、角速度六个值全是精确 0 → 1。真传感器静止也有 1 g 重力和噪声，做不到；是传感器没开时系统照样回调的空样本（#2142 D-Q99N），不算新鲜样本
 int s2a_motion_blank(const float accel[3], const float gyro[3]);
+// 定格样本：这一帧的六个值和上一个收下的样本逐位相同 → 1。真传感器（重力 + 噪声）连续 500 ms 六个值逐位不变做不到；无陀螺仪的夹持手柄
+//   系统照样按节拍回调一组固定值（#3116 D-ER8R GameSir X5 Lite：首个样本角速度 (0.1, 1.2, −0.1) 度/秒，诊断库里多台多款逐字相同），算成新鲜就整局挂在手柄上、
+//   游戏收到的角速度不随手动。定格样本不刷新「最近一帧」的时刻，过 S2A_MOTION_STALE_MS 判没有，仲裁回手机陀螺仪；值一变照常算新鲜
+int s2a_motion_same(const float accel0[3], const float gyro0[3], const float accel1[3], const float gyro1[3]);
 // 提示用：系统给了体感对象（capable = 1），却从 last_ok_us 起超过 S2A_MOTION_SILENT_MS 没有新鲜样本 → 1（当作这只手柄没体感，提示一次）。
 //   last_ok_us = 最近一次有新鲜样本、或开始等样本（游戏刚要六轴 / 刚换手柄）的时刻；宽限期内不判，免得传感器刚开的一瞬误报
 #define S2A_MOTION_SILENT_MS 2000

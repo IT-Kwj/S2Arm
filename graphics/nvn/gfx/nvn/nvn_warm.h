@@ -17,13 +17,21 @@ void s2a_warm_cloud_arrived(const char *path);  // ios/cloud_seed.m：云端管�
 //   游戏登记一对着色器（顶点 + 片元，prog 登记在首次用它绘制之前）时，表里这一对的管线行才交给后台建，每行只建一次；没登记过的一行都不建。
 //   这里只放下标：键 = 这一对的 64 位指纹（warm_od_hash），nvn_mtl.m 持 WarmTask 与锁
 #include <stdlib.h>
-typedef struct { uint64_t *key; long *row; long n; uint8_t *claimed; long rows; } warm_od;
+//   分阶段登记的游戏（12-16 一款大型 3D 游戏：30357 次 ProgramSetShaders 全是 n = 1，顶点、片元各登记成一个程序，绘制时才绑成一对）一对都凑不出，
+//   按对查 0 命中（云端种子 6535 条管线行，一局只交出 9 行）。另按单个阶段记账（sk / srow / sbit，warm_od_build_stage）：一行的顶点、片元都登记过了才交出去，
+//   每行仍只交一次；整对一次登记的老路径不变
+typedef struct { uint64_t *key; long *row; long n; uint8_t *claimed; long rows; uint64_t *sk; long *srow; uint8_t *sbit, *have, *need; long sn; } warm_od;
 static inline uint64_t warm_od_hash(const char *vk, const char *fk) {   // FNV-1a，「顶点键|片元键」
     uint64_t h = 1469598103934665603ull; const char *p;
     for (p = vk ? vk : ""; *p; p++) { h ^= (uint8_t)*p; h *= 1099511628211ull; }
     h ^= '|'; h *= 1099511628211ull;
     for (p = fk ? fk : ""; *p; p++) { h ^= (uint8_t)*p; h *= 1099511628211ull; }
     return h;
+}
+static inline uint64_t warm_od_hash1(const char *k) {   // 单个阶段的键：FNV-1a；0 留给「没有」
+    if (!k || !*k) return 0;
+    uint64_t h = 1469598103934665603ull; for (const char *p = k; *p; p++) { h ^= (uint8_t)*p; h *= 1099511628211ull; }
+    return h ? h : 1;
 }
 // 建下标：keys[i] = 第 i 行的键（不是管线行的传 0，不进表）。0 = 好，-1 = 内存不够
 static inline int warm_od_build(warm_od *o, const uint64_t *keys, long rows) {
@@ -47,7 +55,46 @@ static inline long warm_od_bump(warm_od *o, uint64_t key, long *out, long cap) {
     for (long i = lo; i < o->n && o->key[i] == key && got < cap; i++) { long r = o->row[i]; if (!o->claimed[r]) { o->claimed[r] = 1; out[got++] = r; } }
     return got;
 }
-static inline void warm_od_free(warm_od *o) { free(o->key); free(o->row); free(o->claimed); o->key = NULL; o->row = NULL; o->claimed = NULL; o->n = o->rows = 0; }
+// 按阶段的下标（warm_od_build 之后调）：vk[i] / fk[i] = 第 i 行顶点 / 片元的单阶段键（warm_od_hash1；没有 = 0）。只收 warm_od_build 收进表的行（键非 0），
+//   need[i] = 这行要登记齐的阶段（1 顶点、2 片元）。0 = 好，-1 = 内存不够
+typedef struct { uint64_t k; long r; uint8_t b; } warm_od_se;
+static inline int warm_od_se_cmp(const void *a, const void *b) {
+    const warm_od_se *x = (const warm_od_se *)a, *y = (const warm_od_se *)b;
+    return x->k < y->k ? -1 : x->k > y->k ? 1 : x->r < y->r ? -1 : x->r > y->r ? 1 : (int)x->b - (int)y->b;
+}
+static inline int warm_od_build_stage(warm_od *o, const uint64_t *keys, const uint64_t *vk, const uint64_t *fk) {
+    long rows = o->rows, m = 0;
+    o->have = (uint8_t *)calloc((size_t)(rows ? rows : 1), 1); o->need = (uint8_t *)calloc((size_t)(rows ? rows : 1), 1);
+    for (long i = 0; i < rows; i++) if (keys[i]) m += (vk[i] != 0) + (fk[i] != 0);
+    warm_od_se *e = (warm_od_se *)malloc((size_t)(m ? m : 1) * sizeof *e);
+    o->sk = (uint64_t *)malloc((size_t)(m ? m : 1) * sizeof *o->sk); o->srow = (long *)malloc((size_t)(m ? m : 1) * sizeof *o->srow); o->sbit = (uint8_t *)malloc((size_t)(m ? m : 1));
+    if (!o->have || !o->need || !e || !o->sk || !o->srow || !o->sbit) { free(e); return -1; }
+    long j = 0;
+    for (long i = 0; i < rows; i++) if (keys[i]) {
+        if (vk[i]) { e[j].k = vk[i]; e[j].r = i; e[j].b = 1; j++; o->need[i] |= 1; }
+        if (fk[i]) { e[j].k = fk[i]; e[j].r = i; e[j].b = 2; j++; o->need[i] |= 2; }
+    }
+    qsort(e, (size_t)m, sizeof *e, warm_od_se_cmp);
+    for (long i = 0; i < m; i++) { o->sk[i] = e[i].k; o->srow[i] = e[i].r; o->sbit[i] = e[i].b; }
+    o->sn = m; free(e); return 0;
+}
+// 游戏登记了单个阶段 key（这个程序只有顶点或只有片元）：表里用到它的行记下「这一阶段到了」；两个阶段都到齐、还没交出去的行记进 out（最多 cap 行）并标成已交。
+//   返回条数；= cap 时可能还有没交的，同一 key 再调接着交（记账幂等）
+static inline long warm_od_stage(warm_od *o, uint64_t key, long *out, long cap) {
+    if (!o->sn || !key) return 0;
+    long lo = 0, hi = o->sn;
+    while (lo < hi) { long m = (lo + hi) / 2; if (o->sk[m] < key) lo = m + 1; else hi = m; }
+    long got = 0;
+    for (long i = lo; i < o->sn && o->sk[i] == key; i++) {
+        long r = o->srow[i]; o->have[r] |= o->sbit[i];
+        if (got < cap && !o->claimed[r] && o->need[r] && (o->have[r] & o->need[r]) == o->need[r]) { o->claimed[r] = 1; out[got++] = r; }
+    }
+    return got;
+}
+static inline void warm_od_free(warm_od *o) {
+    free(o->key); free(o->row); free(o->claimed); free(o->sk); free(o->srow); free(o->sbit); free(o->have); free(o->need);
+    o->key = NULL; o->row = NULL; o->claimed = NULL; o->sk = NULL; o->srow = NULL; o->sbit = o->have = o->need = NULL; o->n = o->rows = o->sn = 0;
+}
 // 首装放行后的后台顺序（真首装，后台一局里编不完整张清单）：截断（首帧前台等那一段）之后 WARM_WIN_ROWS 行是窗口，窗内先编精确的——头 WARM_WIN_MESH 条网格（开场就要、单条最重）、
 //   图形 / 计算照清单序、其余网格；着色器库行（kind 0）不进窗，和窗外的行一起排在窗口之后。窗外的先建基础那一遍（照旧）和它之后的精确遍，离内存上限余量 < WARM_ROLL_MIN 时不跑
 //   （那一遍会把几万行的着色器库装进来），余量回来再接着；没轮到的首遇照旧跳过 / 等精确、后台建基础（nvn_hybrid.inc）

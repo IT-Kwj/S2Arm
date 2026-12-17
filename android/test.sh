@@ -948,6 +948,8 @@ if [ "$(uname -s)" = Linux ]; then
 else
     s2a_gate_note "未测：run_save_running.py / run.py / run_stop_admission.py / run_shutdown_result.py / run_thread_gate.py / logpull/run.py（安卓组合层）需 Linux（GNU ld --wrap、eventfd、glibc 声明）"
 fi
+# stderr 接 logcat（android/native/stderr_logcat.c；会话日志接上前 fd 2 是 /dev/null）：纯 POSIX，Mac / Linux 都跑；12 项正例 + 接线 3 项 + 3 个变异负对照
+s2a_gate_step "$PY" "$android_dir/core-link/runtime-tests/stderr-logcat/run.py" --out "$out/stderr-logcat"
 # Q19/#530：C# 绑定入口 vs Android 单库实际链接定义（fixture + 当前树正例）。
 s2a_gate_step python3 "$android_dir/core-link/link_symbols.py"
 s2a_gate_step "$PY" "$android_dir/core-link/tests/t_link_symbols.py"

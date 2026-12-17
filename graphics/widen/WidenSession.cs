@@ -421,6 +421,9 @@ namespace S2Arm.Gfx.Widen
             //   放宽目标（整套放宽，不是原生宽）上「原样」= 按 k 铺满（ScaleK，出数 0：游戏 16:9 坐标原样画、视口拉到全宽）；Keep 只铺得到客体宽 [0, 宽0)，右侧留旧内容（10-29）
             _orig = !pushable && (Frame.ShrinkCandidate(m, colorOut, true) && OnlyBackground(tex) || Frame.PushCandidate(m, colorOut, true) && OnlySmall(tex));
             if (_orig) { m = wideRt ? ViewportMode.ScaleK : ViewportMode.Keep; DrawsOrig++; }
+            // 窄屏（K = 1）：上面的收缩 / 原样铺满都不做（WidenFrame.TallFillCandidate）。几何确认铺满画布（GeomCovers = 1）的纯色 / 小图 / 横向无细节层照旧上下铺满（ScaleK）：
+            //   加载黑底、压暗遮罩只盖中间会在上下露出场景；只盖一部分（0）、判不出（−1）、没有位置切片（−2）的按原尺寸居中，九宫格 / 文字底板不被竖向拉高错位
+            if (!shrink && !_orig && Frame.TallFillCandidate(m, colorOut) && (bg || flatShrink) && (GeomCovers?.Invoke() ?? -2) == 1) { m = ViewportMode.ScaleK; DrawsTallFilled++; }
             // 窄屏上下多画（Tall，11-02 维护者 Duo 外屏丝之歌：开局压暗遮罩只盖原 16:9、顶部一条亮带）：Hor 画法下投影 y 乘 1/Ky、视口高乘 Ky 两相抵消，铺满层只盖中间。
             //   同横向推满：同一批无细节铺满层（flatPush：可外推、单块面）竖向外推——画布上下边上及外的顶点推到屏幕上下边，画布内的顶点不动（直连库外推尾段竖向段
             //   Dsh.VsPushY，参数 push.w = 1 − 1/Ky、门限² 共用 push.y，见下方出参）。11-05 前这里拿「整笔 ScaleK 竖向拉满」顶替：叠加半透明条件进来的文字 / 页签底板
@@ -735,8 +738,8 @@ namespace S2Arm.Gfx.Widen
 
         // ---------- 计数（s2a_widen_report） ----------
         long _pushLog0 = -2, _pushLog1;
-        public long Draws, DrawsOrig, DrawsFlatShrunk, DrawsFlatPushed, DrawsTallPushed, SideClears, ScratchShort, BadArgs, UnknownShaders, Errors;
-        public string Report() => $"[宽屏·核心] 模式 {Mode}，k {Rewriter.K:F4}；写深度旁路 {LightDraws} 笔（校验 {LightChecks}、不符 {LightBad}；退回全量的目标 {LightTargetsBad}）；直连绘制 {Draws}（其中纯色 / 小图层按原样铺满 {DrawsOrig}、横向无细节层推满（原尺寸居中层 {DrawsFlatShrunk}、原尺寸界面层 {DrawsFlatPushed}）、起 16:9 原比例页 {PageDraws}、两侧带没内容先清黑 {SideClears}）；按内容判画布 {Frame.Promoted} 张（未定目标上判过 {Frame.PromoteTries} 笔：视口不铺满 {Frame.PromoteSmallVp}、没读到镜头矩阵 {Frame.PromoteNoCam}）；降采样链中间目标跟着放宽 {Frame.ChainWidened} 张；红：暂存区不够 {ScratchShort}、参数越界 {BadArgs}、异常 {Errors}；没有读法表的着色器 {UnknownShaders} 条；"
+        public long Draws, DrawsOrig, DrawsFlatShrunk, DrawsFlatPushed, DrawsTallPushed, DrawsTallFilled, SideClears, ScratchShort, BadArgs, UnknownShaders, Errors;
+        public string Report() => $"[宽屏·核心] 模式 {Mode}，k {Rewriter.K:F4}；写深度旁路 {LightDraws} 笔（校验 {LightChecks}、不符 {LightBad}；退回全量的目标 {LightTargetsBad}）；直连绘制 {Draws}（其中纯色 / 小图层按原样铺满 {DrawsOrig}、横向无细节层推满（原尺寸居中层 {DrawsFlatShrunk}、原尺寸界面层 {DrawsFlatPushed}）、窄屏铺满画布层上下铺满 {DrawsTallFilled}、起 16:9 原比例页 {PageDraws}、两侧带没内容先清黑 {SideClears}）；按内容判画布 {Frame.Promoted} 张（未定目标上判过 {Frame.PromoteTries} 笔：视口不铺满 {Frame.PromoteSmallVp}、没读到镜头矩阵 {Frame.PromoteNoCam}）；降采样链中间目标跟着放宽 {Frame.ChainWidened} 张；红：暂存区不够 {ScratchShort}、参数越界 {BadArgs}、异常 {Errors}；没有读法表的着色器 {UnknownShaders} 条；"
             + $"{Rewriter.Stats}；绘制 {Frame.Draws}（放宽目标 {Frame.DrawsWide}、读到改写矩阵 {Frame.DrawsCovered}、界面层 {Frame.DrawsHud}、其中原宽居中 {Frame.DrawsHudCentered}）；写回原值 {Frame.Restores} / 改写值 {Frame.Reapplies}；"
             + $"只扫变了的：比 {Frame.UpBytes >> 10} KB、扫 {Frame.ScanBytes >> 10} KB，影子 {Frame.Shadow.Bytes >> 10} KB，同段未变跳过 {Frame.SameSkips} 次（校验不符 {Frame.SameSkipMiss}），只比更新段 {Frame.RangeBinds} 次（前提不满足改整段 {Frame.RangeFallbacks}、校验不符 {Frame.RangeCheckMiss}）；"
             + $"镜头：有主镜头的帧 {Cam.ValidFrames}/{Cam.Frames}、认出过的候选 {Cam.Found}、末帧存活候选 {Cam.FrameLive}、末帧抽样深度绘制 {Cam.FrameDepthDraws}（深度 {Cam.DiagD1}×{Cam.DiagN1} / {Cam.DiagD2}×{Cam.DiagN2}；主深度上有计数的候选 {Cam.DiagCand}、最高 {Cam.DiagBest}）；原比例回退 {Fallbacks} 次、解除 {FallbackRetries} 次、回退帧 {FallbackFrames}、最短一次 {(FallbackShortest < 0 ? "—" : FallbackShortest + " 次上屏")}、解除后宽屏段最短 {(WideShortest < 0 ? "—" : WideShortest + " 次上屏")}、中间没内容不计的样本 {BlankSamples}";

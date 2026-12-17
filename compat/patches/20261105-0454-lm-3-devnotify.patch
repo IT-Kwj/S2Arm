@@ -7,7 +7,7 @@ index b6460a4bc71d33c8b0a22bceb928c1ba8f2f9cf9..c722e6ee074d85fa28dfc6d8c831c7d4
          }
  
 +        [CmifCommand(3)] // 20.0.0+
-+        // S2Arm: DevNotify(nn::diag::DevNotificationHeader (0x28 in-data, opaque), buffer<char, 0x21> text). Wire format from the Zelda OoT (Switch 2)
++        // S2Arm: DevNotify(nn::diag::DevNotificationHeader (0x28 in-data, opaque), buffer<char, 0x21> text). Wire format from a Switch 2 game's
 +        //   sdk proxy; nn::lm::DevNotify aborts on any failing result except one code, and the game imports nn::diag::detail::DevNotifyImpl.
 +        //   lm's job is to take the notification; no developer host is attached to this console, so it only goes to the guest log.
 +        public Result DevNotify(DevNotificationHeader header, [Buffer(HipcBufferFlags.In | HipcBufferFlags.AutoSelect)] ReadOnlySpan<byte> text)
@@ -33,7 +33,7 @@ index 0000000000000000000000000000000000000000..58807d02de14a46e5a96ff518505ab71
 +namespace Ryujinx.Horizon.Sdk.Lm
 +{
 +    // S2Arm: nn::diag::DevNotificationHeader as sent by lm ILogger 3 (DevNotify): 0x28 bytes of in-data, copied verbatim by the SDK
-+    //   (Zelda OoT Switch 2 sdk proxy). The meaning of its fields is not known; the service keeps it opaque.
++    //   (a Switch 2 game's sdk proxy). The meaning of its fields is not known; the service keeps it opaque.
 +    [StructLayout(LayoutKind.Sequential, Size = 0x28, Pack = 1)]
 +    struct DevNotificationHeader
 +    {

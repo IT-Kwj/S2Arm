@@ -1,4 +1,4 @@
-// 计算存储缓冲带空洞多段单测（BotW qbotw8e READY+68.3s：GPU 虚址含未映射洞的多段缓冲
+// 计算存储缓冲带空洞多段单测（一款开放世界游戏 READY+68.3s：GPU 虚址含未映射洞的多段缓冲
 //   在 BufferCache.GetBuffer 里对 PteUnmapped 子段 FindOverlap(ulong.MaxValue) 得空，
 //   subBuffer.SynchronizeMemory 空解引用 → GPU run 线程 NRE → 整会话崩）。
 // 被测：compat/tree/src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs 的 GetBuffer(MultiRange)。

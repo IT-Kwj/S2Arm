@@ -6,7 +6,7 @@ using Ryujinx.HLE.HOS.Services.Account.Acc;
 namespace S2A.Services.Tests
 {
     // acc:u0 命令 52 TrySelectUserWithoutInteraction（19.0.0+；同版把命令 51 改名 TrySelectUserWithoutInteractionDeprecated，
-    //   入参 u8 isNetworkServiceAccountRequired、出参 Uid，见 switchbrew Account_services）。11-04 测试设备1 FC26 在 logo 页
+    //   入参 u8 isNetworkServiceAccountRequired、出参 Uid，见 switchbrew Account_services）。11-04 测试设备1 一款体育游戏在 logo 页
     //   每秒十余次调 52、拿到未知命令后一直重试，卡在账号步骤。
     //   期望照真机语义手写：有用户时回成功 + 第一个用户的 Uid（夹具只有缺省用户 → AccountManager.DefaultUserId），两种入参一致；
     //   负对照：同接口真机有、我方没实现的命令 6 GetProfileDigest 照旧回 2010-0221（未知命令）并报红 +1

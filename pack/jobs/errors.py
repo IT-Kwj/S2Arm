@@ -515,8 +515,9 @@ LOG_CAUSES = (
     # 直连配置推导判不出图形接口（graphics/nvn/tools/direct_profile.py；gfx_api.py 只认动态导入的 NVN / Vulkan / EGL）：
     #   同人移植多把 deko3d / Mesa 静态链进程序（#222 程序号 05F4…，不是官方 0100 段），通用 GPU 模拟路径已拆（11-07 只有直连），这类按现行设计不支持
     # 本体不完整（#2877：玩家选了 1.28 MB 的本体，只剩 main 外壳，原先报「没认出图形接口」，玩家自己判断不了）：main 一个导入都没有——
-    #   完整游戏的 main 总要从 sdk 导入（gfx_api.classify 的依据「main 导入 0 个」）。归可恢复的 content_invalid，上屏说本体不完整、多大（player_words）
-    (r"unsupported graphics API: unknown（[^\n]*?依据：main 导入 0 个、", "content_invalid"),  # 非玩家句
+    #   且本体解出不到外壳线（gfx_api.SHELL_MAX_BYTES，依据带「：只剩外壳」）。只看导入 0 个不够：上面那类静态链接的同人移植也一个不导入，
+    #   本体却有几 GB（#3274），那是不支持、不是本体不完整。归可恢复的 content_invalid，上屏说本体不完整、多大（player_words）
+    (r"unsupported graphics API: unknown（[^\n]*?依据：main 导入 0 个、[^\n]*?：只剩外壳）", "content_invalid"),  # 非玩家句
     (r"unsupported graphics API: unknown", "graphics_api_unsupported"),
     # v0.3.1 拿不准不停 ⑪ / ⑧：物理做不下去的照停，但要说人话。直连配置推导不认本款的程序结构（main 不是 NSO / 动态符号表 / RomFS 符号链接等；图形接口那类上一行先认）
     (r"配置推导不支持本款", "game_structure_unsupported"),  # 非玩家句
@@ -772,8 +773,9 @@ def estimate_low(summary, budget):
 _FULL_NOTE = re.compile(r"【写满】.*?（盘「(?P<vol>[^」]+)」）所在盘剩 (?P<free>[\d.]+) GB，.+? 要 (?P<need>[\d.]+) GB")  # 非玩家句
 
 
-# 本体只剩 main 外壳（#2877）：gfx_api 依据里「main 导入 0 个」，带「本体解出共 X MB」时说出多大
-_SHELL_ONLY = re.compile(r"unsupported graphics API: unknown（[^\n]*?依据：main 导入 0 个、")  # 非玩家句
+# 本体只剩 main 外壳（#2877）：gfx_api 依据里「main 导入 0 个」且本体解出不到外壳线（gfx_api.SHELL_MAX_BYTES，带「：只剩外壳」）才算；
+#   只看导入 0 个会把静态链接、一个不导入的完整本体（#3274，6.7 GB）也说成本体不完整，叫玩家白重导
+_SHELL_ONLY = re.compile(r"unsupported graphics API: unknown（[^\n]*?依据：main 导入 0 个、[^\n]*?：只剩外壳）")  # 非玩家句
 _SHELL_BYTES = re.compile(r"依据：main 导入 0 个、[^\n]*?本体解出共 (?P<mb>[\d.]+) MB")  # 非玩家句
 BASE_SHELL_REASON = "所选本体文件不完整（只有 {0} MB，缺游戏主程序）：出包读不到游戏程序，不是这款不支持。"
 BASE_SHELL_REASON_NOSIZE = "所选本体文件不完整（缺游戏主程序）：出包读不到游戏程序，不是这款不支持。"

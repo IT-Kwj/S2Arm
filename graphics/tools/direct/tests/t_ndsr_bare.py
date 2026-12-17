@@ -7,6 +7,11 @@
 #   ④ 裸程序：控制段 +0x30 = 控制块长 0x200、代码区紧跟其后 → 读出；+0x30 = 0xe0（BNSH 的写法，代码在别处）与 0（NDSR / 内存的写法）不当裸程序
 #   ⑤ 裸程序代码区越过文件尾：跳过、不报错
 #   ⑥ 负对照：没有 NVN2 控制段的数据一支不出；裸程序不重复收别的读法已收的控制段
+#   ⑦ #3277：NDSR 包后面的大数据里碰巧又有 NVN2 控制段魔数，位置超过包起点 4 GiB（16 GB 数据档）：包里两支照常读出、不抛错
+#      （旧代码按魔数扫整段再回查条目表，struct.pack('<I', 偏移) 在 >4 GiB 处溢出，整份文件被跳过）。稀疏文件 + mmap，不占盘不占内存
+#   ⑧ #3277 PDAT 数据档（phx 引擎）：zstd 帧里的 PMAP 记录读出一支、帧外原样存放的控制段再读出一支，来源串「/档#PMAP@档内偏移#var0」；
+#      控制段 / 代码区逐字节等于手放的；不是 PMAP 的 zstd 帧不读
+import mmap
 import os
 from pathlib import Path
 import struct
@@ -76,6 +81,32 @@ class NdsrBare(unittest.TestCase):
         c = ctl(block=0x200, fill=7); f = b'NDVE' + bytes(0x24) + ndsr([(6, 0x1000, c), (7, 0x1400, K1)])
         out = []; SS.scan_blob(f, '/m.dat', out)
         self.assertEqual([w for w, _, _, _ in out], ['/m.dat@0x28#NDSR@0x1000'])
+
+    def test_7_stray_control_past_4_gib(self):
+        with tempfile.TemporaryDirectory(prefix='ndsr-4g-') as tmp:
+            f = Path(tmp) / 'big.dat'
+            with open(f, 'wb') as w:
+                w.write(PACK); w.seek((1 << 32) + 0x1000); w.write(ctl(fill=9)); w.truncate((1 << 32) + 0x2000)
+            with open(f, 'rb') as r, mmap.mmap(r.fileno(), 0, access=mmap.ACCESS_READ) as d:
+                out = SS.ndsr_shaders(d, 'syn')
+        self.assertEqual([(w, c, k) for w, _, c, k in out], [('syn#NDSR@0x1000', C1, K1), ('syn#NDSR@0x1100', C2, K2)])
+
+    def test_8_pdat_archive(self):
+        import zstandard
+        z = zstandard.ZstdCompressor()
+        CA, KA = ctl(block=0xe0, fill=0xa), bytes([0xaa]) * 0x100   # PMAP record: tag at +4, control section 8-aligned at +0x40, code right after
+        CB, KB = ctl(block=0xe0, fill=0xb), bytes([0xbb]) * 0x100   # stored as it is (a record too small to shrink)
+        rec = bytes(4) + b'PMAP' + bytes(0x38) + CA + KA
+        d = bytearray(0x1000); d[:4] = b'PDAT'
+        fa = z.compress(rec); d[0x100:0x100 + len(fa)] = fa
+        fo = z.compress(bytes(4) + b'PSKL' + bytes(0x38) + ctl(block=0xe0, fill=0xc) + bytes(0x100)); d[0x400:0x400 + len(fo)] = fo   # not a PMAP frame: not read
+        d[0x800:0x8e0] = CB; d[0x8e0:0x9e0] = KB
+        with tempfile.TemporaryDirectory(prefix='pdat-') as tmp:
+            f = Path(tmp) / 'a.dat'; f.write_bytes(bytes(d))
+            jobs, paths = SS.pdat_jobs([(str(f), 'a.dat')])
+            self.assertEqual((len(jobs), paths), (1, {str(f)}))
+            out = []; SS.pdat_shaders(str(f), 'a.dat', 0, len(d), out)
+        self.assertEqual(sorted(out), [('/a.dat#PMAP@0x100#var0', 'cs', CA, KA), ('/a.dat#PMAP@0x800#var0', 'cs', CB, KB)])
 
 
 def main():

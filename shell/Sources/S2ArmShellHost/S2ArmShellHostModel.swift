@@ -264,8 +264,9 @@ public final class S2ArmShellHostModel {
             //   手机分不出是哪种，所以只说「电脑上出现『更新这款』时再更新、导出」，不叫玩家无条件回电脑（#2152：照做后电脑说不用更新）
             //   （电脑上「更新这款」只重做电脑上那份，要到手机还得「导出…」勾上这台：启动器 update.hint.sendAgain 同一流程）
             //   直连库只有别的翻译链版本（旧版出的包，宿主读不了、照样退回现编）同一个事实、同一句（12-08：不并进「需要在电脑上更新」，那个状态打不开）
+            //   手机上出的包也会空（抽着色器失败、这款要 GLSLC 等，出包日志有具名原因）：手机上没有「更新这款」，清单也没有可靠的出包来源标记（起局重签把电脑包也写成 -phone 目录），所以同一句里两种来源各说一句
             let notice = want == .playable && (Self.emptyDirectLibrary(packDir(id)) || directStale(id))
-                ? shellText("No prebuilt shaders—new scenes stutter the first time. If your computer offers “Update this game”, update, then “Export…” here.") : nil
+                ? shellText("No prebuilt shaders—new scenes stutter the first time. Packed on a computer: when it offers “Update this game”, update, then “Export…” here. Packed on this iPhone: use “Report a problem” so we can see why.") : nil
             if allGames[i].game.libraryNotice != notice { allGames[i].game.libraryNotice = notice }
             if allGames[i].game.state != want {
                 if want.installPhase != allGames[i].game.state.installPhase { NSLog("S2Arm 游戏库：%@ → %@", id, String(describing: want)) }

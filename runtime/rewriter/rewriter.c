@@ -177,6 +177,8 @@ typedef struct {
   char error[600];
   uint8_t *img, *orig;
   size_t len, text, ro, data, filelen, imagesize, front, bias;   // bias：装载偏置 LOAD_BIAS（见 patch_nso.py）
+  int wide_rows;   // 宽屏表本模块行数（load 先数一遍，定续块数）
+  size_t keysz;   // 键区大小（KEY_PAGE_SIZE）：16 KB × (1 + 宽屏续块数)，见 wide_blocks
   A po, key, ehs;
   char id[33];
   Words patch, patch2;
@@ -1896,7 +1898,7 @@ static void window_emit(Window* w) {
       used |= w->seg.v[k].ins.v[i].regs;
   int S, T;
   pick(used, &S, &T);
-  /* 安卓/鸿蒙窗口一律抬帧：暂存 STPRE 抬 F，环内 sp 指令按同一 F 重编码（TotK main 的
+  /* 安卓/鸿蒙窗口一律抬帧：暂存 STPRE 抬 F，环内 sp 指令按同一 F 重编码（一款开放世界游戏 main 的
    * LL/SC 环里 ldr x18,[sp,#0xf0] 曾把整包打成 android-below-sp-v1 被打包器拒收）；
    * 写 sp / 写回 / 不认得的形态在 win_frame 里就 fail → 窗口记缺口，不产 below-sp 包 */
   int F = noredzone() ? win_frame(w) : 0;
@@ -4779,6 +4781,15 @@ typedef struct {
   const char* kind;
   int idx;
 } WideGen;
+/* 宽屏点的键区槽位（与 runtime/src/widen.c wval / whit 同一规则）：键区 = 键页（块 0）+ 续块，每块 16 KB = 2048 个 8 字节槽，跳板 adrp 到本块、
+ *   LDR / STR 的 12 位立即数够得着块内全部槽。块 0 与原布局逐槽相同：值槽 16 + 序号、命中槽 1024 + 序号，放前 WIDE_B0 = 1008 个点
+ *   （0–15 是线程键，2032–2047 是帧率表槽 FPS_SLOT_LO）；续块整块归宽屏：值槽 0–1023、命中槽 1024–2047。
+ *   原先只有块 0、超 1008 行整表不打（一款大型 3D 游戏的自动宽屏表 2892 行），现在按行数加续块，不设上限 */
+#define WIDE_B0 1008
+#define WIDE_BN 1024
+#define WIDE_BLK(i) ((i) < WIDE_B0 ? 0 : 1 + ((i) - WIDE_B0) / WIDE_BN)
+#define WIDE_VAL(i) ((uint32_t)((i) < WIDE_B0 ? 16 + (i) : ((i) - WIDE_B0) % WIDE_BN))
+#define WIDE_HIT(i) ((uint32_t)((i) < WIDE_B0 ? 1024 + (i) : WIDE_BN + ((i) - WIDE_B0) % WIDE_BN))
 static void gen_widen(void* p) {
   WideGen* q = p;
   A off = q->off, start = here();
@@ -4787,10 +4798,11 @@ static void gen_widen(void* p) {
     gate(&x, "wide", q->idx);
   } else {
     int d = q->w & 31;
-    emit(adrp(d, here(), g->key));
-    emit(STR(d, d, 1024 + q->idx));
-    // 值槽每格 8 字节（键页 + (16 + 序号) × 8）：f2h / i2h 装整个 X（LDR Xd，偏移按 8 缩放），其余装 W（LDR Wd，偏移按 4 缩放）
-    emit(in(q->kind, "f2h|i2h") ? (0xf9400000 | ((16 + q->idx) << 10) | (d << 5) | d) : (0xb9400000 | (((16 + q->idx) * 2) << 10) | (d << 5) | d));
+    uint32_t vs = WIDE_VAL(q->idx);
+    emit(adrp(d, here(), g->key + (A)WIDE_BLK(q->idx) * 0x4000));
+    emit(STR(d, d, WIDE_HIT(q->idx)));
+    // 值槽每格 8 字节（本块 + 槽 × 8）：f2h / i2h 装整个 X（LDR Xd，偏移按 8 缩放），其余装 W（LDR Wd，偏移按 4 缩放）
+    emit(in(q->kind, "f2h|i2h") ? (0xf9400000 | (vs << 10) | (d << 5) | d) : (0xb9400000 | ((vs * 2) << 10) | (d << 5) | d));
     emit(branch(here(), off + (in(q->kind, "asp|aspcap|aspcaps") ? 8 : 4)));
   }
   put(off, branch(off, start));
@@ -4820,32 +4832,13 @@ static void widen(void) {
   g->out = f;
   char line[2048];
   int rows = 0;
-  // 宽屏表一个模块最多 1008 行（跳板按行号取 key 页槽位，编码放不下更多）。超了不让整个改写失败（11-05 普查：女神异闻录5R 自动宽屏表 2892 行，
-  //   REQUIRE 失败 → 改写失败 → 整款出不了包）：宽屏是可选能力，本模块整张表都不用、打一行红，照常出 16:9 原生画幅的包。先数一遍再决定，不打半张表
-  {
-    int total = 0;
-    while (fgets(line, sizeof(line), f)) {
-      if (line[0] == '#' || line[0] == '\n')
-        continue;
-      char* name = strtok(line, "\t");
-      if (name && eq(name, g->r.module))
-        total++;
-    }
-    if (total > 1008) {
-      msg("【红】%s 宽屏表 %d 行，超过一个模块 1008 行的上限：本模块不打宽屏补丁（16:9 原生画幅照常出包；表 %s）\n", g->r.module, total, g->r.widen_tsv);
-      fclose(f);
-      g->out = NULL;
-      return;
-    }
-    rewind(f);
-  }
   while (fgets(line, sizeof(line), f)) {
     if (line[0] == '#' || line[0] == '\n')
       continue;
     char *name = strtok(line, "\t"), *offstr = strtok(NULL, "\t"), *kind = strtok(NULL, "\t\r\n");
     if (!name || !offstr || !kind || !eq(name, g->r.module))
       continue;
-    REQUIRE(++rows <= 1008);
+    REQUIRE(++rows <= g->wide_rows);   // 布局按 wide_count 数过的行数分了续块（load），两遍同一规则
     char* end;
     A off = strtoll(offstr, &end, 16);
     REQUIRE(!*end);
@@ -5849,8 +5842,8 @@ static int outputs(void) {
   hex(f, g->po);
   fprintf(f, "\n# KEY_PAGE_OFF\t");
   hex(f, g->key);
-  fprintf(f, "\n# KEY_PAGE_SIZE\t0x4000\n# TEXT_END\t0x%zx\n# RO_OFF\t0x%zx\n# DATA_OFF\t0x%zx\n",
-          g->text, g->ro, g->data);
+  fprintf(f, "\n# KEY_PAGE_SIZE\t0x%zx\n# TEXT_END\t0x%zx\n# RO_OFF\t0x%zx\n# DATA_OFF\t0x%zx\n",
+          g->keysz, g->text, g->ro, g->data);
   if (g->far)
     fprintf(f, "# IMAGE_SIZE\t0x%zx\n# FILE_IMAGE_LEN\t0x%zx\n", g->imagesize, g->filelen);
   if (g->dual) {
@@ -5983,6 +5976,27 @@ static int outputs(void) {
  * （pack/cpatch.py module_layout / MIRROR_FPSL）。原先键页只按 16 KB 取整，映像结尾正好压在 16 KB 边界上的模块（#1628 的主程序
  * 结尾 0x1e98000）空余为 0，变量整份放不下。运行时照表头 KEY_PAGE_OFF 定位键页、数据写入允许到键页前（runtime/src/cpatch.c），不另改 */
 #define KEY_TAIL_MIN 0x1000
+/* 宽屏表本模块的行数：键区大小在 load 定布局时就要定，widen 收点在后；被跳过的行不占序号，按行数取上界至多多留几页零页 */
+static void wide_count(void) {
+  g->wide_rows = 0;
+  if (!g->r.widen_tsv)
+    return;
+  FILE* f = fopen(g->r.widen_tsv, "rb");
+  if (!f)
+    fail("无法打开宽屏表：%s", strerror(errno));
+  g->out = f;
+  char line[2048];
+  while (fgets(line, sizeof(line), f)) {
+    if (line[0] == '#' || line[0] == '\n')
+      continue;
+    char* name = strtok(line, "\t");
+    if (name && eq(name, g->r.module))
+      g->wide_rows++;
+  }
+  REQUIRE(!ferror(f));
+  fclose(f);
+  g->out = NULL;
+}
 
 static void load(void) {
   FILE* f = fopen(g->r.input, "rb");
@@ -6007,7 +6021,11 @@ static void load(void) {
     REQUIRE(sz[i] <= INT_MAX && csz[i] <= INT_MAX);
   }
   uint32_t flags = u32(src + 12), bss = u32(src + 0x3c);
-  uint64_t end = (uint64_t)mo[2] + sz[2], near = ((end + bss + KEY_TAIL_MIN + 0x3fff) & ~0x3fffULL) + 0x4000;
+  wide_count();
+  int wb = g->wide_rows > 0 ? WIDE_BLK(g->wide_rows - 1) : 0;
+  g->keysz = 0x4000 * (size_t)(1 + wb);
+  if (wb) msg("%s 宽屏表 %d 行：键区加 %d 个续块（%zu KB）\n", g->r.module, g->wide_rows, wb, g->keysz >> 10);
+  uint64_t end = (uint64_t)mo[2] + sz[2], near = ((end + bss + KEY_TAIL_MIN + 0x3fff) & ~0x3fffULL) + g->keysz;
   near = (near + 0xffff) & ~0xffffULL;
   g->far = near > 0x7000000;
   REQUIRE(end <= SIZE_MAX - 0x10000 && end + bss < UINT32_MAX);
@@ -6042,7 +6060,7 @@ static void load(void) {
     g->po = -(A)g->front;
     g->filelen = (g->len + 0x3fff) & ~0x3fffULL;
     g->key = (g->len + bss + KEY_TAIL_MIN + 0x3fff) & ~0x3fffULL;
-    g->imagesize = g->key + 0x4000;
+    g->imagesize = g->key + g->keysz;
     g->po2 = (g->imagesize + 0xffff) & ~0xffffULL;   /* 后岛：键页后按 64 KB 对齐（只在双岛下用） */
     g->split = g->po2 / 2;
   } else {
@@ -6051,7 +6069,7 @@ static void load(void) {
     g->bias = !g->ohos && g->data < ((g->text + 0x3fff) & ~(size_t)0x3fff) ? (0x4000 - (g->data & 0x3fff)) & 0x3fff : 0;
     size_t key0 = ((g->len + g->bias + 0x3fff) & ~0x3fffULL) - g->bias;   /* 不留空余时的键页：空余已够的模块布局与原先逐字节相同 */
     g->key = ((g->len + g->bias + KEY_TAIL_MIN + 0x3fff) & ~0x3fffULL) - g->bias;
-    g->len += 0x4000 + (g->key - key0);   /* 键页后挪几页补丁区 po 跟着挪几页：po ≥ 键页末（key + 0x4000） */
+    g->len += g->keysz + (g->key - key0);   /* 键页后挪几页补丁区 po 跟着挪几页：po ≥ 键区末（key + keysz） */
     g->po = ((g->len + g->bias + 0xffff) & ~0xffffULL) - g->bias;
     /* 双岛的前岛：基址前 FRONT（映射从基址 − bias 起，前岛贴着它往前放，同一宿主页网格） */
     g->front = g->retry_front ? g->retry_front : 0x100000;

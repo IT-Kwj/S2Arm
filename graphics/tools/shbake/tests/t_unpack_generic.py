@@ -2,7 +2,7 @@
 # 通用解压单测（nxsh_extract 10-22：新 6 款静态扫描解不开的四处）：手造数据，期望值按格式定义手算（键 = sha256(控制段 ‖ 机器码) 前 16 位）。
 #   1 zstd 带字典（王国之泪 ZsDic）：字典放资源里，帧头写字典号 → find_zsdicts 收齐后解开、抽出着色器
 #   2 大文件里出现过 BNSH 也照扫压缩流 + zstd 帧头不写原长（大乱斗 data.arc）：work_zlib 分段扫出
-#   3 CRILAYLA（P5R CPK）：手写编码器造字面量 + 回指，scan_crilayla 解开、抽出着色器
+#   3 CRILAYLA（CRI 中间件游戏的 CPK）：手写编码器造字面量 + 回指，scan_crilayla 解开、抽出着色器
 #   4 控制段 / 机器码分表存放（异度之刃3）：两段控制段挨着、机器码按同序挨着放在后面，长度不同 → 各配各的，不串
 # 旧代码反证：1 解不开（zstd 失败）、2 BNSH 文件不扫流 / 不写原长的帧跳过、3 没有 scan_crilayla、4 两段都记丢弃
 # 用法：t_unpack_generic.py [shbake 目录]（缺省本文件上一级）；退出 0 = 全过

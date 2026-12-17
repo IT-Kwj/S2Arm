@@ -164,7 +164,7 @@ class ImgFullNote(unittest.TestCase):
         GiB = 1 << 30
         d = tempfile.mkdtemp(); std = os.path.join(d, "romfs.std"); part = os.path.join(d, "game.img.part")
         Path(std).write_bytes(b"x"); Path(part).write_bytes(b"")
-        def fake(real, std_, part_, at, step, consume_, size):
+        def fake(real, std_, part_, at, step, consume_, size, keep_link=False):
             step(1 * GiB); raise OSError(errno.ENOSPC, "No space left on device")
         sizes = iter([int(6.5 * GiB), left_after])   # 第一次：开工时镜像大小；第二次（边写边腾）：写满时镜像剩下的
         err = io.StringIO()
