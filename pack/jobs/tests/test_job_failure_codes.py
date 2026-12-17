@@ -555,12 +555,23 @@ class LogCauses(JobCase):
         #   期望手写：归可恢复的 content_invalid；上屏说本体不完整、只有多大、缺主程序；建议重新导出完整本体
         from errors import RECOVERY
         error, d = self.mac_refresh(["【黄】直连缺口：配置推导不支持本款：unsupported graphics API: unknown（没有 NVN / Vulkan / OpenGL 任一接口的证据；"
-                                     "依据：main 导入 0 个、按名查找（nn::ro::LookupSymbol）无、映像里 nvnBootstrapLoader 名字串有、带 nvn 的导入 无、ExeFS 模块 main main.npdm、本体解出共 1.21 MB）",
+                                     "依据：main 导入 0 个、按名查找（nn::ro::LookupSymbol）无、映像里 nvnBootstrapLoader 名字串有、带 nvn 的导入 无、ExeFS 模块 main main.npdm、本体解出共 1.21 MB（不到 16 MB：只剩外壳））",
                                      "【红】0100289584648000 直连单轨停在 直连配置推导：直连缺口：配置推导不支持本款（direct_profile rc=3）"])
         self.assertEqual(error.code, "content_invalid")
         self.assertEqual(d["summary"], "所选本体文件不完整（只有 1.21 MB，缺游戏主程序）：出包读不到游戏程序，不是这款不支持。")
         self.assertEqual(d["suggestion"], "从自己的主机重新导出这款的完整本体（通常有几 GB），确认文件大小正常后重新导入再出包。")
         self.assertNotEqual(d["suggestion"], RECOVERY["graphics_api_unsupported"])
+
+    def test_static_linked_full_base_not_called_incomplete(self):
+        # #3274 现场（Mac 0.8.3）：静态链接的程序 main 一个不导入，本体却解出 6732.01 MB——不是外壳，不能说本体不完整、叫玩家重导。
+        #   期望手写：没有「只剩外壳」→ 照 graphics_api_unsupported（没认出图形接口），建议是那一码的；不出现「本体文件不完整」
+        from errors import RECOVERY
+        error, d = self.mac_refresh(["【黄】直连缺口：配置推导不支持本款：unsupported graphics API: unknown（没有 NVN / Vulkan / OpenGL 任一接口的证据；"
+                                     "依据：main 导入 0 个、按名查找（nn::ro::LookupSymbol）无、映像里 nvnBootstrapLoader 名字串无、带 nvn 的导入 无、ExeFS 模块 main main.npdm、本体解出共 6732.01 MB）",
+                                     "【红】01004D41504C0000 直连单轨停在 直连配置推导：直连缺口：配置推导不支持本款（direct_profile rc=3）"])
+        self.assertEqual(error.code, "graphics_api_unsupported")
+        self.assertEqual(d["suggestion"], RECOVERY["graphics_api_unsupported"])
+        self.assertNotIn("本体文件不完整", d["summary"])
 
     def test_unknown_api_with_imports_unchanged(self):
         # 对照：main 有导入（完整本体）、判不出图形接口 → 照旧 graphics_api_unsupported，不说本体不完整
