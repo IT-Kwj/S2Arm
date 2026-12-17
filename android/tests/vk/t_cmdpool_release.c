@@ -14,6 +14,7 @@ enum { REUSES = 64, OCC_SLOTS = 37, KEEP_DRAWS = 16384, BURST_RESETS = 8 };   //
 static nvn_gpu_err err;
 static unsigned failures;
 static int dq_mode;
+static int cmds_mode;   // 第三个参数 cmds：命令条数放回规则（单池峰值压到 1000 条、空闲表合计 4000 条）
 // 不能线程局部：DQ=1 时 vkResetCommandPool 由录制线程执行（#2678 起 begin / end / reset 也入队），
 //   __wrap 在录制线程里记账。active 跨线程读用原子；其余各项只由执行复位的那一个线程写，主线程在 nvn_vk_dbg_dq_drain() 之后读。
 static struct {
@@ -46,6 +47,8 @@ int nvn_plat_flag(const char *name, int fallback) {
     if (!strcmp(name, "nvk_seg_cmd_prereset")) return 0;
     // 本夹具盯一个池的释放策略：会话预热往空闲表塞的 8 个池会让取用换池，关掉；预热由 seg-prewarm 夹具测
     if (!strcmp(name, "nvk_seg_prewarm")) return 0;
+    if (cmds_mode && !strcmp(name, "nvk_cmd_pool_peak_kcmds")) return 1;
+    if (cmds_mode && !strcmp(name, "nvk_cmd_pool_keep_kcmds")) return 4;
     return fallback;
 }
 void nvn_plat_log(int level, const char *component, const char *line) {
@@ -175,6 +178,39 @@ static void draw_bursts(const char *dir) {
     nvn_gpu_shader_release(fs);
 }
 
+// 命令条数放回规则（真机 12-17：只按绘制笔数管，拷贝 / 填充 / 屏障这类命令录多少都不放，驱动留着的录制内存涨到 GB 级）。
+//   大段只录 1100 笔填充（0 笔绘制，单这一项就超过峰值）、小段 10 条，交替 8 轮，都落在同一个池：
+//   大段之后那次取用必须带 RELEASE；空闲表留着的命令条数任何时候不超过单池峰值（1000 条）。
+enum { CMDS_PEAK = 1000, CMDS_BIG_FILLS = 1100, CMDS_SMALL_FILLS = 5, CMDS_ROUNDS = 8 };
+uint64_t nvn_vk_dbg_unc(int which);
+static void cmds_rule(void) {
+    nvn_gpu_buf buf = NULL;
+    GPU(nvn_gpu_buf_create(65536, NVN_GPU_MEM_SHARED, NULL, &buf, &err));
+    uint64_t kept_max = 0;
+    for (unsigned k = 0; k < 2 * CMDS_ROUNDS; k++) {
+        nvn_gpu_cmd cmd = begin();
+        const unsigned n = k % 2 ? CMDS_SMALL_FILLS : CMDS_BIG_FILLS;
+        for (unsigned i = 0; i < n; i++) nvn_gpu_fill_buf(cmd, buf, (i % 64) * 1024, 1024, i);
+        nvn_gpu_cmd_abort(cmd);
+        const uint64_t kept = nvn_vk_dbg_unc(6);
+        if (kept > kept_max) kept_max = kept;
+    }
+    nvn_gpu_cmd_abort(begin());   // 观察最后一个小段之后那次取用
+    nvn_vk_dbg_dq_drain();
+    unsigned bad = 0, rel = 0;
+    for (unsigned k = 0; k < 2 * CMDS_ROUNDS && k < resets.count; k++) {   // flags[k]：第 k 段之后那次取用的重置（第 0 段新建池，不重置）
+        const VkCommandPoolResetFlags want = k % 2 ? 0 : VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT;
+        bad += resets.flags[k] != want; rel += !!resets.flags[k];
+    }
+    CHECK("cmds rule: same pool, one reset per reuse", resets.count == 2 * CMDS_ROUNDS && !resets.other_pool);
+    CHECK("cmds rule: a segment over the per-pool command peak releases on the next take; small ones keep", !bad);
+    CHECK("cmds rule: idle table never keeps more than the per-pool command peak", kept_max <= CMDS_PEAK);
+    CHECK("cmds rule: releases counted as command-driven", nvn_vk_dbg_unc(8) == CMDS_ROUNDS);
+    printf("cmdpool-cmds dq=%d resets=%u other-pool=%u releases=%u bad=%u kept-max=%llu by-cmds=%llu\n", dq_mode, resets.count, resets.other_pool,
+           rel, bad, (unsigned long long)kept_max, (unsigned long long)nvn_vk_dbg_unc(8));
+    nvn_gpu_buf_release(buf, NULL, NULL);
+}
+
 static void probe_failed_begin(struct s2a_vk_device *device, int fault_calloc) {
     memset(&failed_begin, 0, sizeof failed_begin);
     failed_begin.fail_calloc = fault_calloc;
@@ -196,8 +232,9 @@ static void probe_failed_begin(struct s2a_vk_device *device, int fault_calloc) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 3) return 2;
+    if (argc != 3 && !(argc == 4 && !strcmp(argv[3], "cmds"))) return 2;
     dq_mode = atoi(argv[2]);
+    cmds_mode = argc == 4;
     REQUIRE(dq_mode == 0 || dq_mode == 1);
     struct s2a_vk_device device;
     char why[256];
@@ -205,6 +242,14 @@ int main(int argc, char **argv) {
     const nvn_gpu_open_desc open = {.host_device=&device, .app_label="cmdpool-release"};
     GPU(nvn_gpu_open(&open, &err));
     resets.active = 1;
+    if (cmds_mode) {
+        cmds_rule();
+        resets.active = 0;
+        GPU(nvn_gpu_close(5000000000ull, &err));
+        REQUIRE(!s2a_vk_device_destroy(&device, 1));
+        printf("cmdpool-release failures=%u\n", failures);
+        return failures ? 1 : 0;
+    }
     const uint64_t before = nvn_vk_dbg_dq_recs();
     for (unsigned i = 0; i <= REUSES; i++) nvn_gpu_cmd_abort(begin());
     draw_bursts(argv[1]);

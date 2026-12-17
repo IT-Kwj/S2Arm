@@ -10,11 +10,15 @@
 //   取到后在那条后台线程上用推演时留下的状态与挂法求配方、按急活踢（pk_fetch_done）。
 // 安全前提：管线按整份描述建键（后端缓存与待定表都按整份描述 + 程序身份），推演猜错只会多建一条没人用的（白建），
 //   真绘制照旧自己算配方、自己取；推演一个字节都不写回放状态、录制与着色器来源的回放备忘（rp_state_apply / rp_shader_peek 的合同）。
+// 计算（12-17）：推到的派发按计算着色器键交后台取程序、取到就在后台建计算管线（pk_dispatch / pk_cs_done）；计算管线首遇也像图形接手一样触发推演（rp_dispatch）。
+//   12-17 真机：一次 98.6 秒的提交里计算管线全在提交线程建，累计 46.7 秒。
 // 线程：[提交]（回放线程）。读数行「首遇推演」每 5 秒（有活动时）一行。
 // 弱链接[replay]：rp_exec_cursor
 // 弱链接[replay]：nvn_cmd_call_resolve
 int rp_exec_cursor(const uint8_t **at, const uint8_t *const **conts, const uint64_t **rest, int *nrest) __attribute__((weak));
 int nvn_cmd_call_resolve(uint64_t h, uint64_t *to) __attribute__((weak));   // hle_nvn.c：同回放的 OP_CALL 目标解析
+// 弱链接[replay]：nvn_gpu_cpipe_prepare_dirty（backend_vulkan_dirty_dispatch.inc 提供，随 backend_vulkan.c。真构建必有：与本文件同在 LinkSources.cmake 的 nvk 清单，安卓 s2arm_android 与鸿蒙直连后端都整份链；仅为不链后端的单测：replay-gs-topology 独立夹具、runtime/tests/mk/nvn_replay.mk 等）
+void nvn_gpu_cpipe_prepare_dirty(nvn_gpu_pipe p) __attribute__((weak));   // backend_vulkan_dirty_dispatch.inc：后台备脏页记录变体
 
 enum { PK_KICK_MAX = 64, PK_SCAN_MAX = 200000, PK_QUEUED_MAX = 512, PK_DEPTH = 64, PK_USE_SET = 4096, PK_COV = 64 };
 #define PK_WINDOW_NS 1000000000ull
@@ -36,7 +40,10 @@ static struct pk_walk {
     uint64_t deadline; int cut;
     uint64_t cov[PK_COV]; int ncov;                                     // 这一次推完了的排队提交（第一条命令列表的句柄）
     uint64_t cur_sub;                                                   // 正在推的排队提交（第一条列表的句柄；0 = 还在推演开始时那次提交里）
-    const uint8_t *resume_p; int resumable;                             // 截断处：下一次轮到 cur_sub 那次提交开头时从这里接着推（状态 / 通道 / 栈都还是截断时的）
+    const uint8_t *resume_p; int resumable;                             // 截断处与能不能接着推（状态 / 通道 / 栈都还是截断时的）：
+                                                                        //   1 = 截断在排队提交 cur_sub 里：那次提交开头、或之前任一次接手时接着推；
+                                                                        //   2 = 截断在推演开始时那次提交里：同一次提交（sub_seq）里下一次接手时接着推
+    uint64_t sub_seq;                                                   // 推演开始时回放的是第几次提交（g_pk_subseq）：截断在它里面的只在它还在回放时接着推（记录内存只保证到这次回放）
     uint32_t fetches;                                                   // 这一次交后台取库的笔数
 } g_pk;
 enum { PK_FETCH_MAX = 32 };   // 一次推演至多交后台取库的笔数（后台取库队列 64）
@@ -44,11 +51,16 @@ enum { PK_FETCH_MAX = 32 };   // 一次推演至多交后台取库的笔数（�
 static uint64_t g_pk_cov[PK_COV]; static int g_pk_ncov;
 enum { PK_PASS = 4 };   // 目标换了（格式没变）/ 一定收通道的命令：通道要重开，管线只在形状变了或深度模板状态变过时重取（同回放）
 // 读数（累计，会话收尾清）：推演次数 / 耗时 / 扫的命令 / 绘制 / 求了配方的 / 踢出 / 后端已有 / 已在建或排着 / 程序不在手 / 被真绘制用上；每帧接手笔数分布 1、2–3、4–8、≥ 9
-struct pk_count { uint64_t runs, ns, ns_max, recs, draws, evals, kicked, have, building, noprog, used, fr[4], cut, covered, resumed, fetch; };   // cut：到时截断的推演次数；covered：提交开头因已推过而跳过的次数；resumed：从截断处接着推的次数；fetch：交后台取库的笔数
+struct pk_count { uint64_t runs, ns, ns_max, recs, draws, evals, kicked, have, building, noprog, used, fr[4], cut, covered, resumed, fetch, cdisp, cqueued; };   // cdisp：推到的派发（新计算着色器键）；cqueued：其中交后台取程序 + 建计算管线的   // cut：到时截断的推演次数；covered：提交开头因已推过而跳过的次数；resumed：从截断处接着推的次数；fetch：交后台取库的笔数
 static struct pk_count g_pkt, g_pkl;   // 累计 / 上次打读数行时的累计
 static uint64_t g_pk_until, g_pk_use_until, g_pk_frame = ~0ull, g_pk_cframe = ~0ull, g_pk_log_ns, g_pk_ups_l;
 static uint32_t g_pk_claims;
+static uint64_t g_pk_subseq;   // 回放到第几次提交（rp_peek_submit 每次提交开头加一）
 static uint64_t g_pkf_kicked, g_pkf_null;     // 取库回调（后台线程）：取到后踢出的配方 / 取不到（回调 NULL）
+static uint64_t g_pkc_built, g_pkc_ns, g_pkc_fail;   // 计算推演回调（后台线程）：建成的计算管线条数 / 墙钟 / 建失败（含程序取不到）
+static uint64_t g_pkc_l[6];                          // 上次读数行时的：取到、取不到、队列满、建成、毫秒、失败
+enum { PK_CS_SET = 4096 };
+static uint64_t g_pk_cs[PK_CS_SET];                  // 交过后台的计算着色器键（直接映射；撞了就顶掉：只多交一次，后端按着色器去重）
 static uint64_t g_pkf_l[5];                         // 上次读数行时的：取到、取不到、队列满、取库后踢出、回调 NULL
 static struct { uint64_t h; uint8_t used; } g_pk_use[PK_USE_SET];   // 踢出去的配方（直接映射，撞了就顶掉：只少记「用上」）
 
@@ -82,11 +94,14 @@ static void pk_log_maybe(void) {
     const uint64_t ups = nvn_vk_pipe_demand_urgent_ups ? nvn_vk_pipe_demand_urgent_ups() : 0;
     uint64_t fg = 0, fm = 0, ff = 0; if (rp_shader_peek_fetch_stats) rp_shader_peek_fetch_stats(&fg, &fm, &ff);
     const uint64_t fk = __atomic_load_n(&g_pkf_kicked, __ATOMIC_RELAXED);
-    char line[1000];
+    uint64_t cg = 0, cm = 0, cf = 0; if (rp_shader_peek_compute_stats) rp_shader_peek_compute_stats(&cg, &cm, &cf);
+    const uint64_t cb = __atomic_load_n(&g_pkc_built, __ATOMIC_RELAXED), cn = __atomic_load_n(&g_pkc_ns, __ATOMIC_RELAXED), cx = __atomic_load_n(&g_pkc_fail, __ATOMIC_RELAXED);
+    char line[1300];
     snprintf(line, sizeof line, "首遇推演（近 %.1f 秒）：推演 %llu 次共 %.2f 毫秒（最长 %.2f）、扫命令 %llu 条 / 绘制 %llu 笔、求配方 %llu 笔；"
              "踢给后台 %llu 条、后端已有 %llu、已在建或排着 %llu、程序不在手 %llu；被真绘制用上 %llu 条（白建上限 = 踢出 − 用上）；"
              "每帧接手笔数 1 笔 %llu 帧、2–3 笔 %llu、4–8 笔 %llu、≥ 9 笔 %llu；后台急活升档 %llu 次；到时截断 %llu 次、接着推 %llu 次、提交开头已推过跳过 %llu 次；"
-             "程序不在手交后台取库 %llu 笔：程序从离线库取 %llu、取不到 %llu、队列满没交 %llu，取到后踢出 %llu 条",
+             "程序不在手交后台取库 %llu 笔：程序从离线库取 %llu、取不到 %llu、队列满没交 %llu，取到后踢出 %llu 条；"
+             "计算：推到新着色器键的派发 %llu、交后台 %llu（程序取到 %llu / 取不到 %llu / 队满 %llu），后台建成计算管线 %llu 条 %.1f 毫秒、失败 %llu",
              sec, (unsigned long long)(a->runs - b->runs), (double)(a->ns - b->ns) / 1e6, (double)a->ns_max / 1e6,
              (unsigned long long)(a->recs - b->recs), (unsigned long long)(a->draws - b->draws), (unsigned long long)(a->evals - b->evals),
              (unsigned long long)(a->kicked - b->kicked), (unsigned long long)(a->have - b->have), (unsigned long long)(a->building - b->building),
@@ -94,8 +109,11 @@ static void pk_log_maybe(void) {
              (unsigned long long)(a->fr[0] - b->fr[0]), (unsigned long long)(a->fr[1] - b->fr[1]), (unsigned long long)(a->fr[2] - b->fr[2]), (unsigned long long)(a->fr[3] - b->fr[3]),
              (unsigned long long)(ups - g_pk_ups_l), (unsigned long long)(a->cut - b->cut), (unsigned long long)(a->resumed - b->resumed), (unsigned long long)(a->covered - b->covered),
              (unsigned long long)(a->fetch - b->fetch), (unsigned long long)(fg - g_pkf_l[0]), (unsigned long long)(fm - g_pkf_l[1]), (unsigned long long)(ff - g_pkf_l[2]),
-             (unsigned long long)(fk - g_pkf_l[3]));
+             (unsigned long long)(fk - g_pkf_l[3]),
+             (unsigned long long)(a->cdisp - b->cdisp), (unsigned long long)(a->cqueued - b->cqueued), (unsigned long long)(cg - g_pkc_l[0]), (unsigned long long)(cm - g_pkc_l[1]),
+             (unsigned long long)(cf - g_pkc_l[2]), (unsigned long long)(cb - g_pkc_l[3]), (double)(cn - g_pkc_l[4]) / 1e6, (unsigned long long)(cx - g_pkc_l[5]));
     nvn_plat_log(NVN_PLAT_LOG_INFO, "draw", line);
+    g_pkc_l[0] = cg; g_pkc_l[1] = cm; g_pkc_l[2] = cf; g_pkc_l[3] = cb; g_pkc_l[4] = cn; g_pkc_l[5] = cx;
     g_pkl = g_pkt; g_pkt.ns_max = 0; g_pkl.ns_max = 0; g_pk_ups_l = ups;
     g_pkf_l[0] = fg; g_pkf_l[1] = fm; g_pkf_l[2] = ff; g_pkf_l[3] = fk;
 }
@@ -221,8 +239,33 @@ static void pk_draw(struct pk_walk *k, const uint8_t *rec, op_hdr hd) {
         g_pk_use[h & (PK_USE_SET - 1)].h = h; g_pk_use[h & (PK_USE_SET - 1)].used = 0;
     }
 }
+// 计算管线只按着色器建键（backend_vulkan.c cpipe_find_locked）：程序到手就能建。推到的派发按计算着色器键去重，
+//   新键交 rp_shader_peek_compute（后台取程序），取到后在那条后台线程上建计算管线（pk_cs_done）；真派发到时后端缓存命中，或等同一条在建的（nvk_pf）
+static void pk_cs_done(void *ctx, const struct rp_prog *pg) {   // [后台]（推演取库线程）
+    (void)ctx;
+    if (!pg || !pg->is_compute || !pg->sh[0]) { __atomic_fetch_add(&g_pkc_fail, 1, __ATOMIC_RELAXED); return; }
+    nvn_gpu_stage_desc cs; memset(&cs, 0, sizeof cs); cs.sh = pg->sh[0]; nvn_gpu_err err = {0}; nvn_gpu_pipe cp = NULL;
+    const uint64_t t0 = rp_fu_now();
+    const nvn_gpu_rc cr = nvn_gpu_cpipe_get(&cs, NVN_GPU_PIPE_SYNC, &cp, &err);
+    // 脏页记录变体（第二条驱动编译）也在本后台线程建好，别留给真派发时的提交线程（12-17 trMx6p：提交线程驱动编译 89.8% 在它）
+    if (nvn_gpu_ok(cr) && cp && nvn_gpu_cpipe_prepare_dirty) nvn_gpu_cpipe_prepare_dirty(cp);
+    __atomic_fetch_add(&g_pkc_ns, rp_fu_now() - t0, __ATOMIC_RELAXED);   // 含变体
+    __atomic_fetch_add(nvn_gpu_ok(cr) && cp ? &g_pkc_built : &g_pkc_fail, 1, __ATOMIC_RELAXED);
+}
+static void pk_dispatch(struct pk_walk *k) {
+    static int cw = -1;   // 计算管线后端缓存只在 nvk_compute_warm 开着时有（关着每次现建、不去重）：关着不推
+    if (cw < 0) cw = nvn_plat_flag("nvk_compute_warm", 1) != 0;
+    if (!cw || !rp_shader_peek_compute || !(k->S.skey_ok >> 5 & 1)) return;
+    uint64_t key; memcpy(&key, k->S.skey[5], 8); key |= 1;
+    uint64_t *slot = &g_pk_cs[(key ^ key >> 29) & (PK_CS_SET - 1)];
+    if (*slot == key) return;
+    g_pkt.cdisp++;
+    if (k->fetches >= PK_FETCH_MAX) return;
+    if (rp_shader_peek_compute(&k->S, pk_cs_done, NULL)) return;   // 没交（请求建不出 / 已知失败 / 队满）：不记键，后面再遇到再试
+    *slot = key; k->fetches++; g_pkt.cqueued++;
+}
 static void pk_walk(struct pk_walk *k, const uint8_t *p) {
-    for (int n = 0; n < PK_SCAN_MAX && k->kicks < PK_KICK_MAX; n++) {
+    for (int n = 0; n < PK_SCAN_MAX && k->kicks < PK_KICK_MAX && k->fetches < PK_FETCH_MAX; n++) {   // 取库到上限也截断：后面不在手的留给接着推，不白白走过
         if (!(n & 63) && n && rp_fu_now() > k->deadline) { k->cut = 1; k->resume_p = p; return; }
         if (!p && !(p = pk_next_list(k))) return;
         op_hdr h; memcpy(&h, p, sizeof h);
@@ -246,7 +289,8 @@ static void pk_walk(struct pk_walk *k, const uint8_t *p) {
                 p = (const uint8_t *)(uintptr_t)t;
                 continue; }
             case OP_SET_RT: { p_set_rt t; k->dirty |= rp_pass_peek_set_rt(&k->pass, set_rt_rec(a, h.size, &t)) ? RP_CHG_PIPE : PK_PASS; break; }   // 槽数 / 格式变了：回放立 rp_pso_dirty
-            case OP_CLEAR_COLOR: case OP_CLEAR_TEX: case OP_COPY_T2B: case OP_COPY_B2T: case OP_COPY_T2T: case OP_DISPATCH:
+            case OP_DISPATCH: pk_dispatch(k); rp_pass_peek_end(&k->pass, 0); k->dirty |= PK_PASS; break;
+            case OP_CLEAR_COLOR: case OP_CLEAR_TEX: case OP_COPY_T2B: case OP_COPY_B2T: case OP_COPY_T2T:
                 rp_pass_peek_end(&k->pass, 0); k->dirty |= PK_PASS; break;
             case OP_CLEAR_DS: rp_pass_peek_end(&k->pass, 1); k->dirty |= PK_PASS; break;
             case OP_DRAW: case OP_DRAW_IDX: pk_draw(k, p, h); break;
@@ -254,7 +298,7 @@ static void pk_walk(struct pk_walk *k, const uint8_t *p) {
         }
         p += h.size;
     }
-    k->cut = 1; k->resume_p = p;   // 扫满 / 踢满：后面没推到
+    k->cut = 1; k->resume_p = p;   // 扫满 / 踢满 / 取库满：后面没推到
 }
 // 从命令 at 起推演（conts[0 .. depth-1]：各层 OP_CALL 的返回点；rest：本次提交剩下的列表）。状态、目标、通道都从回放此刻起
 // 走一段（新起或接着截断处），收尾：截断在排队提交中途的记下接着推的位置，那次提交不算推过
@@ -265,6 +309,7 @@ static void pk_go(struct pk_walk *k, const uint8_t *p, uint64_t t0, uint64_t bud
     if (k->cut) {
         g_pkt.cut++;
         if (k->cur_sub) { if (k->ncov && k->cov[k->ncov - 1] == k->cur_sub) k->ncov--; k->resumable = 1; }   // 截断在排队提交里：接着推
+        else k->resumable = 2;   // 截断在开始时那次提交里：这次提交里下一次接手接着推（12-17 真机：一次提交 131 条新管线，推一次就截断、之后不再推，提交线程串行建 83 秒）
     }
     memcpy(g_pk_cov, k->cov, (size_t)k->ncov * sizeof *g_pk_cov); g_pk_ncov = k->ncov;
     const uint64_t dt = rp_fu_now() - t0;
@@ -280,16 +325,20 @@ static void pk_run(const uint8_t *at, const uint8_t *const *conts, int depth, co
     for (int i = 0; i < depth && i < PK_DEPTH; i++) { k->ret[i] = conts[i]; k->tgt[i] = 0; k->depth = i + 1; }
     k->rest = rest; k->nrest = rest ? nrest : 0; k->irest = 0; k->qloaded = 0; k->nq = 0; k->iq = 0;
     k->dirty = RP_CHG_PIPE; k->lprim = ~0u; k->lquads = -1;
-    k->ncov = 0; k->cur_sub = 0;
+    k->ncov = 0; k->cur_sub = 0; k->sub_seq = g_pk_subseq;
     pk_go(k, at, t0, budget);
 }
-// 不可跳的首遇管线要当场建（rp_draw_pipe_async 的接手之前）：记一笔接手；一帧第一次时从回放此刻往后推演，并开 1 秒窗口
+// 不可跳的首遇管线要当场建（rp_draw_pipe_async 的接手之前）：记一笔接手；一帧第一次时从回放此刻往后推演，并开 1 秒窗口；
+//   之后每次接手，上一次推演截断了、截断处还在回放范围里（排队提交，或同一次提交）就从截断处接着推：大提交里提交线程每建一条，后台就多领一批
 static void rp_peek_on_claim(void) {
     if (!pk_on()) return;
     const uint64_t f = rp_frame();
     pk_frame_roll(f); g_pk_claims++;
     g_pk_until = rp_fu_now() + PK_WINDOW_NS;
-    if (g_pk_frame == f) return;
+    if (g_pk_frame == f) {
+        if (g_pk.resumable == 1 || (g_pk.resumable == 2 && g_pk.sub_seq == g_pk_subseq)) { g_pkt.resumed++; pk_go(&g_pk, g_pk.resume_p, rp_fu_now(), PK_BUDGET_CLAIM_NS); }
+        return;
+    }
     g_pk_frame = f;
     const uint8_t *at = NULL; const uint8_t *const *conts = NULL; const uint64_t *rest = NULL; int nrest = 0;
     const int depth = rp_exec_cursor(&at, &conts, &rest, &nrest);
@@ -298,12 +347,13 @@ static void rp_peek_on_claim(void) {
 // 每次提交开头（rp_exec.c nvn_be_submit）：接手后 1 秒窗口里，从这次提交的第一条列表起再推一遍
 void rp_peek_submit(const uint64_t *h, int n) {
     if (!g_pk_on || !pk_on()) return;
+    g_pk_subseq++;
     pk_frame_roll(rp_frame());
     pk_log_maybe();
     if (!g_pk_until || n <= 0) return;
     if (rp_fu_now() > g_pk_until) { g_pk_until = 0; g_pk.resumable = 0; return; }
     for (int i = 0; i < g_pk_ncov; i++) if (g_pk_cov[i] == h[0]) { g_pkt.covered++; return; }   // 上一次推演已经推完这次提交
-    if (g_pk.resumable && g_pk.cur_sub == h[0]) {   // 上一次截断在这次提交中途：状态、通道、栈都还是截断时的，从截断处接着推（推过的不重扫）
+    if (g_pk.resumable == 1 && g_pk.cur_sub == h[0]) {   // 上一次截断在这次提交中途：状态、通道、栈都还是截断时的，从截断处接着推（推过的不重扫）
         g_pkt.resumed++;
         pk_go(&g_pk, g_pk.resume_p, rp_fu_now(), PK_BUDGET_SUB_NS);
         return;
@@ -312,14 +362,16 @@ void rp_peek_submit(const uint64_t *h, int n) {
     pk_run((const uint8_t *)(uintptr_t)h[0], NULL, 0, h + 1, n - 1, PK_BUDGET_SUB_NS);
 }
 // 单测读数：c 号计数（同 struct pk_count 的次序：0 推演次数、5 求配方、6 踢出、7 后端已有、8 在建、9 程序不在手、10 用上、15 到时截断、16 已推过跳过、
-//   17 接着推、18 交后台取库）；c = 100 取库后踢出（后台线程累计）、101 取库回调 NULL
+//   17 接着推、18 交后台取库、19 推到新计算着色器键的派发、20 其中交后台）；c = 100 取库后踢出（后台线程累计）、101 取库回调 NULL、102 后台建成计算管线、103 计算推演建失败
 uint64_t rp_peek_count(int c) {
     if (c == 100) return __atomic_load_n(&g_pkf_kicked, __ATOMIC_RELAXED);
     if (c == 101) return __atomic_load_n(&g_pkf_null, __ATOMIC_RELAXED);
+    if (c == 102) return __atomic_load_n(&g_pkc_built, __ATOMIC_RELAXED);
+    if (c == 103) return __atomic_load_n(&g_pkc_fail, __ATOMIC_RELAXED);
     const uint64_t *v = &g_pkt.runs;
     return c >= 0 && c < (int)(sizeof g_pkt / sizeof *v) ? v[c] : 0;
 }
 static void rp_peek_reset(void) {
     g_pk_on = -1; g_pk_until = g_pk_use_until = 0; g_pk_ncov = 0; g_pk.resumable = 0; memset(g_pkf_l, 0, sizeof g_pkf_l); g_pk_frame = g_pk_cframe = ~0ull; g_pk_claims = 0; g_pk_log_ns = 0; g_pk_ups_l = 0;
-    memset(&g_pkt, 0, sizeof g_pkt); memset(&g_pkl, 0, sizeof g_pkl); memset(g_pk_use, 0, sizeof g_pk_use);
+    memset(&g_pkt, 0, sizeof g_pkt); memset(&g_pkl, 0, sizeof g_pkl); memset(g_pk_use, 0, sizeof g_pk_use); memset(g_pk_cs, 0, sizeof g_pk_cs); memset(g_pkc_l, 0, sizeof g_pkc_l);
 }

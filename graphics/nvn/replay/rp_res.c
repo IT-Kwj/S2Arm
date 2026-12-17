@@ -261,7 +261,7 @@ static struct { alias_key key; uint32_t usage; } g_afbc_keys[AFBC_RT_KEYS];
 static unsigned g_afbc_key_count;
 static _Atomic uint64_t g_afbc_created, g_afbc_storage, g_afbc_format, g_afbc_premarked;
 static _Atomic uint64_t g_afbc_generation;
-// 弱链接[replay]：nvn_gpu_cmd_record_ok
+// 弱链接[replay]：nvn_gpu_cmd_record_ok（backend_vulkan.c 提供。真构建必有：与本文件同在 LinkSources.cmake 的 nvk 清单，安卓 s2arm_android 与鸿蒙直连后端都整份链；仅为不链后端的单测：runtime/tests/mk/nvn_sparse_tex.mk、tests/res_tls_test.sh 等）
 #pragma weak nvn_gpu_cmd_record_ok
 // 弱链接[replay]：nvn_gpu_tex_copy_storage
 #pragma weak nvn_gpu_tex_copy_storage
@@ -4949,10 +4949,21 @@ static void census_maybe(void) {   // 不持 g_rmu 时调（rp_view_pin_end 入�
     nvn_be_view_census(line + at, sizeof line - (size_t)at);
     nvn_plat_log(NVN_PLAT_LOG_INFO, "mem", line);
 }
+static void view_census_locked(char *out, size_t n);
 void nvn_be_view_census(char *out, size_t n) {
     if (!out || !n) return;
+    pthread_mutex_lock(&g_rmu); view_census_locked(out, n); pthread_mutex_unlock(&g_rmu);
+}
+// 定时线程用（memacct tick，每 5 秒）：核心锁被回放占着就不等，回 0（真机 12-17 trMx5p：长帧 50 秒里提交线程一直持锁，
+//   tick 阻塞在这里，整段一行没出）。拿到锁 1
+int nvn_be_view_census_try(char *out, size_t n) {
+    if (!out || !n) return 0;
+    if (pthread_mutex_trylock(&g_rmu)) return 0;
+    view_census_locked(out, n); pthread_mutex_unlock(&g_rmu);
+    return 1;
+}
+static void view_census_locked(char *out, size_t n) {
     const uint64_t tg = rp_tex_reg_gen();
-    pthread_mutex_lock(&g_rmu);
     int treg = 0, vf = 0, pinned = 0, pc = 0, pc_stale = 0; uint64_t pc_items = 0, pc_stale_items = 0;
     for (int i = 0; i < g_ntreg; i++) if (g_treg[i].view) treg++;
     for (int i = 0; i < VF_N; i++) if (g_vf[i].view) vf++;
@@ -4967,7 +4978,6 @@ void nvn_be_view_census(char *out, size_t n) {
              (unsigned long long)g_pool_builds, (unsigned long long)g_pool_tex_made, (unsigned long long)g_pool_gate_skip, g_pool_gate_off == 0 ? "on" : g_pool_gate_off > 0 ? "off" : "unset",
              (unsigned long long)__atomic_load_n(&g_pool_unmarked_n, __ATOMIC_RELAXED), (unsigned long long)g_pool_full_builds, (unsigned long long)g_pool_full_drops, g_built, g_by_serial.n, g_alias.n,
              (unsigned long long)g_alias_taken, (unsigned long long)g_alias_dead);
-    pthread_mutex_unlock(&g_rmu);
 }
 static void pool_cache_reset(void) {
     pthread_mutex_lock(&g_rmu);

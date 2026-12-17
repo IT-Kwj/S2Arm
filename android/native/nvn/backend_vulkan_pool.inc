@@ -462,7 +462,7 @@ nvn_gpu_rc nvn_gpu_pool_bind(nvn_gpu_cmd c, nvn_gpu_stage st, uint32_t ent, nvn_
 #endif
     // 下面可以安全解引用 t：本段已持一份引用，release 只能置 released，销毁推迟到段完成 / abort。
     const nvn_gpu_layout_ent *e = &c->pipe->stage_ents[st][ent];
-    if (e->set >= 4 || e->count != t->count + 1 ||
+    if (e->set >= NVK_NSET || e->count != t->count + 1 ||
         (t->kind == NVN_GPU_POOL_IMAGE ? (e->cls != NVN_GPU_RES_TEX || e->src_kind != NVN_RB_TEXP)
                                         : (e->cls != NVN_GPU_RES_SAMP || e->src_kind != NVN_RB_SAMPP))) {
         pool_cmd_unref(c, t);
@@ -506,7 +506,7 @@ static inline uint64_t pool_key_mix2(uint32_t binding, uint64_t uid) {
 // 本笔哪些组带整池数组（mask），以及每组的键与第一张池快照（info[set]；组内同一池绑定被多个阶段共用只算一次）。
 static int pool_set_mask(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, int compute, uint32_t *mask, struct pool_set_info *info) {
     *mask = 0;
-    nvn_gpu_pool_table seen[4][32] = {{0}}; uint32_t bind[4][32] = {{0}}, n[4] = {0};
+    nvn_gpu_pool_table seen[NVK_NSET][32] = {{0}}; uint32_t bind[NVK_NSET][32] = {{0}}, n[NVK_NSET] = {0};
     for (int st = compute ? NVN_GPU_SH_CS : 0; st < (compute ? NVN_GPU_SH_CS + 1 : 5); st++) {
         for (uint32_t i = 0; i < 64; i++) {
             nvn_gpu_pool_table t = c->pool_binds[st][i]; if (!t) continue;
@@ -585,8 +585,10 @@ static int pool_alloc_set(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *
 // （各表项空闲串的头最老，seq 全局递增），淘汰完还放不下才退回老路径；段完成放回时空闲超封顶，同样先淘汰最久没用的。碰锁、写法不同、补丁太多、内存不够也一律退回老路径，不拦任何操作。
 // ---------------------------------------------------------------------------------------------------------------------------------------------------
 struct pool_patch { uint32_t binding, idx; VkDescriptorImageInfo canon; };   // 本段在回收组里改过的一项：位置 + 它的正典内容（段完成时写回）
+#define PRS_NSZ 32
 struct pool_rs { struct pool_rs *next; VkDescriptorPool pool; VkDescriptorSet set; uint64_t k1, k2; uint64_t bytes, seq;
-                 uint32_t nheld, hbind[PRS_HELD]; uint64_t huid[PRS_HELD]; };   // nheld / hbind / huid：里面装着的每个池绑定是哪一版（prs_mark 记；0 = 不知道）   // 一个可回收的整池组：独占一个池（maxSets = 1）；k1 / k2 = 里面各池绑定现在写着哪几张表（0, 0 = 内容未知）；bytes = 这个池的估算字节；seq = 最近一次放回空闲串的序号（越小越久没用）
+                 uint32_t nheld, hbind[PRS_HELD]; uint64_t huid[PRS_HELD];
+                 uint32_t nsz; VkDescriptorPoolSize sz[PRS_NSZ]; };   // sz / nsz：建这个池时的每类项数（跨布局改用时核「装得下」）   // nheld / hbind / huid：里面装着的每个池绑定是哪一版（prs_mark 记；0 = 不知道）   // 一个可回收的整池组：独占一个池（maxSets = 1）；k1 / k2 = 里面各池绑定现在写着哪几张表（0, 0 = 内容未知）；bytes = 这个池的估算字节；seq = 最近一次放回空闲串的序号（越小越久没用）
 struct pool_rbin { struct pool_rbin *next; const struct dset_lay *lay; struct pool_rs **free; uint32_t nfree, cap; uint64_t sig; uint8_t sig_set; uint64_t bytes; };   // 每个布局结构一项：空闲串（先放回的在前，seq 递增）+ 普通绑定的写法签名 + 这个布局一个整池组的估算字节
 struct prs_use { struct pool_rs *rs; struct pool_rbin *bin; struct pool_patch *patch; uint32_t npatch;
                  uint32_t nfrom, fbind[PRS_HELD]; uint64_t from[PRS_HELD]; };   // 走增量时：取到时组里每个池绑定装的版本（写入按它求并集）   // 本段取过的一个回收组
@@ -594,16 +596,32 @@ static struct pool_rbin *g_prs_bins;
 static int g_prs_closed = 1;
 
 // 向驱动建一个独占池（maxSets = 1）并分出一组；NULL = 建不出（调用方退回老路径）。
-static struct pool_rs *prs_make(const struct dset_lay *l) {
-    VkDescriptorPoolSize sizes[32] = {{0}}; uint32_t ns = 0;
+// 布局要的每类项数（建池参数）；-1 = 类型超过 PRS_NSZ 种或项数溢出
+static int prs_lay_sizes(const struct dset_lay *l, VkDescriptorPoolSize sizes[PRS_NSZ]) {
+    uint32_t ns = 0; memset(sizes, 0, PRS_NSZ * sizeof *sizes);
     for (uint32_t i = 0; i < l->nb; i++) {
         uint32_t j = 0; while (j < ns && sizes[j].type != (VkDescriptorType)l->b[i].type) j++;
-        if (j == ns) { if (ns == 32) return NULL; sizes[ns].type = (VkDescriptorType)l->b[i].type; ns++; }
-        if (UINT32_MAX - sizes[j].descriptorCount < l->b[i].count) return NULL;
+        if (j == ns) { if (ns == PRS_NSZ) return -1; sizes[ns].type = (VkDescriptorType)l->b[i].type; ns++; }
+        if (UINT32_MAX - sizes[j].descriptorCount < l->b[i].count) return -1;
         sizes[j].descriptorCount += l->b[i].count;
     }
+    return (int)ns;
+}
+// 池 rs 装得下这组每类项数（maxSets 都是 1、flags 都是 0：只比每类数量）
+static int prs_covers(const struct pool_rs *rs, const VkDescriptorPoolSize *sizes, int ns) {
+    for (int i = 0; i < ns; i++) {
+        uint32_t have = 0; for (uint32_t j = 0; j < rs->nsz; j++) if (rs->sz[j].type == sizes[i].type) have += rs->sz[j].descriptorCount;
+        if (have < sizes[i].descriptorCount) return 0;
+    }
+    return 1;
+}
+static struct pool_rs *prs_make(const struct dset_lay *l) {
+    VkDescriptorPoolSize sizes[PRS_NSZ]; const int nsi = prs_lay_sizes(l, sizes);
+    if (nsi < 0) return NULL;
+    const uint32_t ns = (uint32_t)nsi;
     struct pool_rs *rs = calloc(1, sizeof *rs);
     if (!rs) return NULL;
+    rs->nsz = ns; memcpy(rs->sz, sizes, ns * sizeof *sizes);
     VkDescriptorPoolCreateInfo ci = {0}; ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     ci.maxSets = 1; ci.poolSizeCount = ns; ci.pPoolSizes = sizes;
     if (vkCreateDescriptorPool(g.d, &ci, NULL, &rs->pool) != VK_SUCCESS) { free(rs); return NULL; }
@@ -622,11 +640,10 @@ static int prs_push(struct pool_rbin *b, struct pool_rs *rs) {   // 持 g_prs_mu
     b->free[b->nfree++] = rs;
     return 1;
 }
-// 一个整池组的估算字节：布局里全部描述符项数 × PRS_DESC_BYTES，至少 PRS_GROUP_MIN_BYTES（绑定数有上限，乘法不会溢出 64 位）。
+// 一个整池组的真字节：布局里每条绑定的项数 × 该类型的平台单价（g_desc_bytes），至少 PRS_GROUP_MIN_BYTES（绑定数有上限，乘法不会溢出 64 位）。
 static uint64_t prs_lay_bytes(const struct dset_lay *l) {
-    uint64_t n = 0;
-    for (uint32_t i = 0; i < l->nb; i++) n += l->b[i].count;
-    const uint64_t bytes = n * PRS_DESC_BYTES;
+    uint64_t bytes = 0;
+    for (uint32_t i = 0; i < l->nb; i++) bytes += (uint64_t)l->b[i].count * desc_bytes((VkDescriptorType)l->b[i].type);
     return bytes < PRS_GROUP_MIN_BYTES ? PRS_GROUP_MIN_BYTES : bytes;
 }
 // 持 g_prs_mu：从空闲串里摘走最久没用的一个组（各表项空闲串的头是该串里最老的，seq 递增；全局取 seq 最小的头）并把账扣掉；没有空闲组返回 NULL。
@@ -643,6 +660,23 @@ static struct pool_rs *prs_evict_oldest_locked(void) {
     __atomic_fetch_add(&g_prs_evict, 1, __ATOMIC_RELAXED);
     return rs;
 }
+// 持 g_prs_mu：到封顶要新组时，先找别的布局里最久没用、池装得下这组（每类项数都够）的空闲组，摘出来改给本布局用
+//   （锁外 vkResetDescriptorPool + 按本布局重分一组），驱动不真删真建。整池组的池规模都由游戏贴图池 / 采样器池项数定，各布局基本相同，
+//   所以这条几乎总能命中。真机 12-17 trMx10h：原先淘汰 = 真删 + 再真建，末段每秒建删 54–68 个约 26 MiB 的池（约 1.7 GB/秒），
+//   gpu_game 账外涨到 4.5 GB、全机 OOM 被杀。摘出的组总数、总字节都不变（池还是那个池），只扣空闲账。
+static struct pool_rs *prs_xlay_take_locked(const struct pool_rbin *self, const VkDescriptorPoolSize *sizes, int ns) {
+    struct pool_rbin *ob = NULL; uint32_t oi = 0;
+    for (struct pool_rbin *b = g_prs_bins; b; b = b->next) {
+        if (b == self) continue;
+        for (uint32_t i = 0; i < b->nfree; i++)   // 串内按放回先后排（头最老）：每串取第一个装得下的
+            if (prs_covers(b->free[i], sizes, ns)) { if (!ob || b->free[i]->seq < ob->free[oi]->seq) { ob = b; oi = i; } break; }
+    }
+    if (!ob) return NULL;
+    struct pool_rs *rs = ob->free[oi];
+    memmove(ob->free + oi, ob->free + oi + 1, (size_t)(ob->nfree - oi - 1) * sizeof *ob->free);
+    ob->nfree--; g_prs_idle--; g_prs_idle_bytes -= rs->bytes;
+    return rs;
+}
 static void prs_destroy_list(struct pool_rs *dead) {   // 锁外销毁（建出来的池连 CPU 侧结构一起）
     while (dead) { struct pool_rs *nx = dead->next; vkDestroyDescriptorPool(g.d, dead->pool, NULL); free(dead); dead = nx; }
 }
@@ -650,7 +684,7 @@ static void prs_destroy_list(struct pool_rs *dead) {   // 锁外销毁（建出�
 // 先在空闲串里找键完全相同的（命中，整池免写）；没有就拿最老的一个（整表重写，省建池）；空闲串空了才向驱动要，到上限就不要了。
 static int prs_take(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, uint32_t set, uint64_t sig, const struct pool_set_info *si,
                     VkDescriptorSet *out, int *valid, uint32_t *uidx) {
-    const struct dset_lay *l = set < 4 ? p->dlay[set] : NULL;
+    const struct dset_lay *l = set < NVK_NSET ? p->dlay[set] : NULL;
     if (!l || !si->own) return 0;
     const int tm = g_draw_tm; const uint64_t t0 = tm ? now_ns() : 0;
     if (c->prs_n == c->prs_cap) {   // 先给本段的取用记录留好位置，之后取到的组一定记得下来
@@ -660,7 +694,7 @@ static int prs_take(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, uin
         c->prs_use = n; c->prs_cap = cap;
     }
     struct pool_rs *rs = NULL, *dead = NULL; struct pool_rbin *b = NULL;
-    int hit = 0, predecessor = 0, chain = 0, reserve = 0, why = -1; uint64_t nb = 0;
+    int hit = 0, predecessor = 0, chain = 0, reserve = 0, xlay = 0, why = -1; uint64_t nb = 0;
     if (pthread_mutex_trylock(&g_prs_mu) != 0) why = 0;
     else {
         if (g_prs_closed) why = 0;
@@ -704,10 +738,15 @@ static int prs_take(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, uin
                     b->nfree--; g_prs_idle--; g_prs_idle_bytes -= rs->bytes;
                 } else {
                     // 要向驱动新建一个：总量按字节封顶，放不下先淘汰全局最久没用的空闲组（任何布局的都算），淘汰完还放不下才退回老路径
+                    //   放不下时先改用别的布局里装得下的空闲组（池重置、不真删真建，见 prs_xlay_take_locked）
                     nb = b->bytes;
-                    for (struct pool_rs *ev; g_prs_bytes + nb > g_prs_cap && (ev = prs_evict_oldest_locked()); ) { ev->next = dead; dead = ev; }
-                    if (g_prs_bytes + nb > g_prs_cap) { why = 2; b = NULL; }   // 到上限
-                    else { g_prs_total++; g_prs_bytes += nb; reserve = 1; }
+                    VkDescriptorPoolSize xs[PRS_NSZ]; int xn;
+                    if (g_prs_bytes + nb > g_prs_cap && (xn = prs_lay_sizes(l, xs)) >= 0 && (rs = prs_xlay_take_locked(b, xs, xn))) xlay = 1;
+                    else {
+                        for (struct pool_rs *ev; g_prs_bytes + nb > g_prs_cap && (ev = prs_evict_oldest_locked()); ) { ev->next = dead; dead = ev; }
+                        if (g_prs_bytes + nb > g_prs_cap) { why = 2; b = NULL; }   // 到上限
+                        else { g_prs_total++; g_prs_bytes += nb; reserve = 1; }
+                    }
                 }
                 if (b && !b->sig_set) { b->sig = sig; b->sig_set = 1; }   // 第一次取到组：这一项的写法定为这一笔的
             }
@@ -715,6 +754,18 @@ static int prs_take(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, uin
         pthread_mutex_unlock(&g_prs_mu);
     }
     prs_destroy_list(dead);   // 被淘汰的空闲组在锁外销毁
+    if (xlay) {   // 改用的组（锁外）：空闲组的段都已完成，GPU 不再用；池重置后按本布局分一组，内容未知（整表重写）
+        VkDescriptorSetAllocateInfo ai = {0}; ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        ai.descriptorPool = rs->pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &l->dsl;
+        if (vkResetDescriptorPool(g.d, rs->pool, 0) != VK_SUCCESS || vkAllocateDescriptorSets(g.d, &ai, &rs->set) != VK_SUCCESS) {
+            vkDestroyDescriptorPool(g.d, rs->pool, NULL);
+            pthread_mutex_lock(&g_prs_mu);
+            if (g_prs_total) g_prs_total--;
+            g_prs_bytes = g_prs_bytes >= rs->bytes ? g_prs_bytes - rs->bytes : 0;
+            pthread_mutex_unlock(&g_prs_mu);
+            free(rs); rs = NULL; why = 0;
+        } else { rs->k1 = rs->k2 = 0; rs->nheld = 0; }
+    }
     if (reserve) {   // 向驱动要（锁外）：建池 + 分组
         rs = prs_make(l);
         if (!rs) {
@@ -739,7 +790,7 @@ static int prs_take(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, uin
     *uidx = c->prs_n++; *out = rs->set; *valid = hit;
     if (predecessor || chain) *valid = POOL_SET_DELTA;
     if (chain) __atomic_fetch_add(&g_pool_n[PN_RCHAIN], 1, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&g_pool_n[hit ? PN_RHIT : reserve ? PN_RNEW : PN_RMISS], 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_pool_n[hit ? PN_RHIT : reserve ? PN_RNEW : xlay ? PN_RXLAY : PN_RMISS], 1, __ATOMIC_RELAXED);
     if (tm) __atomic_fetch_add(&g_pool_ns[2], now_ns() - t0, __ATOMIC_RELAXED);
     return 1;
 }
@@ -782,7 +833,7 @@ static int prs_plan(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, int
 }
 // 把计划里属于回收组的补丁写进去（正典内容已经就绪），并记在本段取用记录名下（段完成时写回）。0 = 内存不够（置粘滞错误，这一段不会提交）。
 static int prs_apply(struct nvn_gpu_cmd_s *c, const struct prs_plan *pl, uint32_t rec_mask, const uint32_t *uidx) {
-    for (uint32_t set = 0; set < 4; set++) {
+    for (uint32_t set = 0; set < NVK_NSET; set++) {
         if (!(rec_mask >> set & 1)) continue;
         uint32_t n = 0; for (uint32_t k = 0; k < pl->n; k++) if (pl->e[k].set == set) n++;
         if (!n) continue;
@@ -908,7 +959,7 @@ static int pool_write_sets(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s 
 static void pool_write_delta(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, int compute, uint32_t mask, const uint32_t *uidx) {
     VkWriteDescriptorSet writes[64];
     uint32_t n = 0, elems = 0;
-    uint32_t seen[4][32], counts[4] = {0};
+    uint32_t seen[NVK_NSET][32], counts[NVK_NSET] = {0};
     const int tm = g_draw_tm;
     const uint64_t begin = tm ? now_ns() : 0;
     for (int st = compute ? NVN_GPU_SH_CS : 0; st < (compute ? NVN_GPU_SH_CS + 1 : 5); st++) {
@@ -975,11 +1026,11 @@ static void pool_write_delta(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_
 
 #ifdef S2A_NVK_POOL_HOST_TEST
 // 用例读整池组读数（只增不清零，用例自取前后差）：0 要的组数 1 段内备忘命中 2 新建 3 因反馈拷贝在用而绕开备忘 4 整池写入的描述符项数
-// 5 回收取到键相同的空闲组 6 取到键不同的 7 向驱动新建 8 没走回收（退回老路径）9 反馈补丁写入的项数。
+// 5 回收取到键相同的空闲组 6 取到键不同的 7 向驱动新建 8 没走回收（退回老路径）9 反馈补丁写入的项数 10 前身链 11 到封顶改用别的布局的空闲组。
 uint64_t nvn_gpu_vk_test_pool_sets(int which) { return which >= 0 && which < PN_N ? __atomic_load_n(&g_pool_n[which], __ATOMIC_RELAXED) : 0; }
 void nvn_gpu_vk_test_pool_memo_refresh(void) { g_pmemo_cur = -1; }   // 用例改了 nvk_pool_memo / nvk_pool_rec 的读值后，让后端下一笔绑定就重读，不等 256 次
 // 整池组回收读数：0 现存组（在用 + 空闲）1 其中空闲 2 没走回收：碰锁或内存不够 3 写法不同 4 到上限 5 补丁太多
-// 6 现存组的估算字节 7 其中空闲的估算字节 8 按字节封顶淘汰的空闲组（累计，用例自取前后差）9 每个描述符项估多少字节（常量）
+// 6 现存组的估算字节 7 其中空闲的估算字节 8 按字节封顶淘汰的空闲组（累计，用例自取前后差）9 每个描述符项多少真字节（平台单价表，各类同价）
 // 10 当前总量封顶（字节）11 当前空闲封顶（字节）。
 uint64_t nvn_gpu_vk_test_prs(int which) {
     uint64_t v = 0;
@@ -988,7 +1039,7 @@ uint64_t nvn_gpu_vk_test_prs(int which) {
     else if (which >= 2 && which <= 5) v = __atomic_load_n(&g_prs_why[which - 2], __ATOMIC_RELAXED);
     else if (which == 6) v = g_prs_bytes; else if (which == 7) v = g_prs_idle_bytes;
     else if (which == 8) v = __atomic_load_n(&g_prs_evict, __ATOMIC_RELAXED);
-    else if (which == 9) v = PRS_DESC_BYTES;
+    else if (which == 9) v = desc_bytes(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);   // 平台单价表各类同价（g_desc_bytes），用例按它乘项数
     else if (which == 10) v = g_prs_cap; else if (which == 11) v = g_prs_idle_cap;
     pthread_mutex_unlock(&g_prs_mu);
     return v;

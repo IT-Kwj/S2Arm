@@ -17,6 +17,8 @@
 // 弱链接[pipedemand,replay]：nvn_vk_pipe_try_cached（backend_vulkan.c 提供；android/tools/nvn_vk_pipe_demand_test.sh 与 nvk_pipe_async_draw_test.sh 可不链后端）
 void s2a_fu_rt_reset(void) __attribute__((weak));   // 首用 fresh/seen 历史清表（nvn_first_use.c；弱引用，宿主缺实现就跳过）
 int nvn_vk_pipe_try_cached(const nvn_gpu_pipe_desc *d, const uint8_t identity[32], nvn_gpu_pipe *out) __attribute__((weak));
+// 弱链接[pipedemand,replay]：s2a_compile_worker_recommended_slots（direct/compile_worker.c 提供。真构建必有：与本文件同在 LinkSources.cmake 的 nvk 清单，安卓 s2arm_android 与鸿蒙直连后端都整份链；仅为 nvn_vk_pipe_demand_test / nvk_pipe_async_draw_test 等宿主单测，缺了按 1 条）
+unsigned s2a_compile_worker_recommended_slots(void) __attribute__((weak));   // 大核数 − 1（按 CPU 容量档，上限 8），与推演取库线程同一个槽数
 
 #define DEM_MAX NVK_PP_MAX
 #define DEM_STAGES 5
@@ -118,7 +120,9 @@ static int dem_want_workers(void) {
 #if defined(S2A_NVN_PIPE_DEMAND_TEST)
     n = atomic_load_explicit(&g_test_workers, memory_order_acquire);
 #endif
-    if (n <= 0) n = nvn_plat_flag("nvk_pipe_workers", 1);
+    // 缺省条数 = 推演取库 / 现编的槽数（大核数 − 1，上限 NVK_DEMAND_MAX_WORKERS）：首遇推演一次踢出一批管线，单条后台建时整批串行，
+    //   提交线程最后还是要接手。只占提交本来就停着等的那段时间（站定段没有首遇，后台线程全闲）。debug.s2a.nvk_pipe_workers 显式给值照旧优先
+    if (n <= 0) n = nvn_plat_flag("nvk_pipe_workers", s2a_compile_worker_recommended_slots ? (int)s2a_compile_worker_recommended_slots() : 1);
     return n < 1 ? 1 : (n > NVK_DEMAND_MAX_WORKERS ? NVK_DEMAND_MAX_WORKERS : n);
 }
 
@@ -190,7 +194,10 @@ static int dem_build(int h, nvn_gpu_pipe *out, char *why, size_t why_cap) {
 struct dem_worker_arg { struct dem_worker *w; uint64_t gen; };
 static struct dem_worker_arg g_warg[NVK_DEMAND_MAX_WORKERS];
 
+// 弱链接[pipedemand,replay]：s2a_capacity_child（capacity_affinity.cpp 提供。安卓真构建必有：同进 s2arm_android（host 清单）；鸿蒙按平台不带：鸿蒙不改亲和（只有调试开关 DEBUG_S2A_PIN 会改），没有要放回的窄掩码；仅为 nvn_vk_pipe_demand_test / pipe-cache-ctl 等宿主单测）
+void s2a_capacity_child(void) __attribute__((weak));
 static void *dem_main(void *arg) {
+    if (s2a_capacity_child) s2a_capacity_child();   // 起线程的是收窄过的角色线程，先放回宽掩码（同 peek_fetch_main）
     nvk_pipe_demand_worker_enter();
     struct dem_worker *w = ((struct dem_worker_arg *)arg)->w;
     const uint64_t mine = ((struct dem_worker_arg *)arg)->gen;
@@ -521,6 +528,8 @@ int nvn_vk_pipe_demand_cold_kick(const nvn_gpu_pipe_desc *d, const uint8_t prog_
     return variant_sha ? dem_kick(d, prog_identity, variant_sha, cached, 0, NULL) : NVK_DEMAND_NONE;
 }
 
+// 只给单测看队里状态：产品不调它（它按「去句柄描述 + 身份」交回，不核着色器，同身份换程序时会交回旧管线，产品路径用 kick / wait 加交回核对）
+#if defined(S2A_NVN_PIPE_DEMAND_TEST)
 int nvn_vk_pipe_demand_state(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32], nvn_gpu_pipe *cached) {
     if (cached) *cached = NULL;
     if (!d || !prog_identity) return NVK_DEMAND_NONE;
@@ -534,6 +543,7 @@ int nvn_vk_pipe_demand_state(const nvn_gpu_pipe_desc *d, const uint8_t prog_iden
     if (st == NVK_PP_COMPILING) return NVK_DEMAND_PENDING;
     return NVK_DEMAND_NONE;
 }
+#endif
 
 static int dem_claim_queued(const struct dem_key *key, uint64_t gen) {
     int h = -1;

@@ -11,9 +11,16 @@ static unsigned cold_asks, cold_scans, cold_draws;
 static int variant_ready, proof_ready;
 static struct nvn_gpu_cold_domain candidate;
 
+static const void *variant_built_fs;   // 队列里那条变体当初是按哪个片元着色器建的（同身份换了程序时不是本笔的）
+// 后端缓存按完整描述（含着色器指针）认管线：片元是本笔变体片元的，只有变体真按它建过才查得到
 int nvn_gpu_pipe_lookup(const nvn_gpu_pipe_desc *desc, nvn_gpu_pipe *out) {
     if (!g_pipe_gets) return 0;
     CHECK(desc->cfmt[0] == g_last_pdesc.cfmt[0] && desc->prim == g_last_pdesc.prim);
+    if (desc->st[NVN_GPU_SH_FS].sh == &g_variant_fs) {
+        if (!variant_ready || variant_built_fs != (const void *)&g_variant_fs) return 0;
+        *out = &variant_pipe;
+        return 1;
+    }
     *out = &g_fpipe;
     return 1;
 }
@@ -48,12 +55,13 @@ int nvn_vk_cold_guard_draw(nvn_gpu_cmd c, const nvn_gpu_draw_args *draw) {
     return 1;
 }
 
-static void cold_round(int proof, int ready, int capture, int occlusion) {
+static void cold_round(int proof, int ready, int capture, int occlusion, int stale) {
     pass_fresh();
     g_gdraws = g_pipe_gets = g_resolve_rc = 0;
     g_arena_used = 0;
     cold_asks = cold_scans = cold_draws = 0;
     variant_ready = ready;
+    variant_built_fs = stale ? (const void *)&g_fsh[4] : (const void *)&g_variant_fs;   // stale：队列按身份 + 变体摘要交回的是按旧程序片元建的
     proof_ready = 1;
     memset(g_pmem, 0, sizeof g_pmem);
     nvn_be_pool_add(g_pmem, sizeof g_pmem);
@@ -88,18 +96,20 @@ static void cold_round(int proof, int ready, int capture, int occlusion) {
     q_draw(&sub); q_draw(&sub); end(&sub); submit1(&sub); fake_complete(NVN_GPU_DONE_OK);
     const int eligible = proof && !capture && !occlusion;
     CHECK(cold_asks == (unsigned)eligible);
-    CHECK(cold_scans == (unsigned)(eligible && ready) && cold_draws == cold_scans);
+    CHECK(cold_scans == (unsigned)(eligible && ready && !stale) && cold_draws == cold_scans);   // 旧片元建的变体不进冷路径
     CHECK(g_gdraws == (capture == 2 ? 1 : 3));
     CHECK(g_bind_outside == 0 && g_draw_outside == 0);
 }
 
 int main(void) {
-    cold_round(1, 1, 0, 0);
-    cold_round(1, 0, 0, 0);
-    cold_round(0, 1, 0, 0);
-    cold_round(1, 1, 1, 0);
-    cold_round(1, 1, 2, 0);
-    cold_round(1, 1, 0, 1);
+    cold_round(1, 1, 0, 0, 0);
+    cold_round(1, 0, 0, 0, 0);
+    cold_round(0, 1, 0, 0, 0);
+    cold_round(1, 1, 1, 0, 0);
+    cold_round(1, 1, 2, 0, 0);
+    cold_round(1, 1, 0, 1, 0);
+    { const int f0 = g_fail; cold_round(1, 1, 0, 0, 1);   // 同身份换了程序：交回的变体是按旧片元建的
+      printf("cold replay 同身份换片元：%s\n", g_fail == f0 ? "不进冷路径（通）" : "【红】进了冷路径或画数不对"); }
     pass_fresh();
     printf("cold replay: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail != 0;

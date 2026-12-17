@@ -160,8 +160,8 @@ static void read_draw(void) {
         read_pipes[read_bound_pipe].mask[0],read_bound_sets);
     for(unsigned s=0;s<read_bound_sets;s++)if(observed_bound[s]){
         unsigned set=observed_set(observed_bound[s]);
-        for(unsigned b=0;b<4;b++)for(unsigned e=0;e<8;e++){
-            VkImageView view=observed_sets[set].views[b][e];if(!view)continue;unsigned v=observed_view(view);
+        for(unsigned q=0;q<observed_sets[set].n;q++){
+            VkImageView view=observed_sets[set].e[q].view;if(!view)continue;unsigned v=observed_view(view);
             for(unsigned k=0;k<observed_fbs[f].n;k++){
                 unsigned a=observed_view(observed_fbs[f].views[k]);
                 if(observed_views[v].image!=observed_views[a].image||!observed_intersects(observed_views[v].range,observed_views[a].range))continue;

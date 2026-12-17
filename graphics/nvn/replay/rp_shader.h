@@ -119,6 +119,10 @@ int rp_shader_peek(const struct rp_state *S, const struct rp_shader_req *q, cons
 //   0 = 已交后台（done 一定会被调且只调一次）；非 0 = 没交（已发布 / 在途 / 算不出身份 / 队列满），done 不会被调。线程：[提交]
 int rp_shader_peek_fetch(const struct rp_state *S, const struct rp_shader_req *q, void (*done)(void *ctx, const struct rp_prog *p), void *ctx);
 void rp_shader_peek_fetch_stats(uint64_t *got, uint64_t *miss, uint64_t *full);   // 读数：后台取到 / 取不到 / 队列满没交的次数（累计）
+// 推演（计算）：状态 S 下这次派发会取到的计算程序（在手的、不在手的都交推演取库线程；不在手的按预热取法取库、取不到就地现编（nvk_peek_live）后发布），
+//   取到后在那条线程上借给 done（NULL = 取不到）。只读回放状态。0 = 交上，-1 = 没交。安卓 / 鸿蒙实现（nvk_shader.c）
+int rp_shader_peek_compute(const struct rp_state *S, void (*done)(void *ctx, const struct rp_prog *p), void *ctx);
+void rp_shader_peek_compute_stats(uint64_t *got, uint64_t *miss, uint64_t *full);   // 读数：计算推演 取到 / 取不到 / 队列满没交（累计）
 // 取当前回放状态下计算阶段（NVN 阶段 5）绑着的程序。返回值同上。
 int rp_shader_resolve_compute(const struct rp_prog **out);
 // 张量核超分网络顶替（rp_tensor.inc）的两件来源侧零件，都不现编、不装着色器、不建管线（安卓实现在 nvk_shader.c；回放核心按弱符号调，缺实现 = 不顶替）：

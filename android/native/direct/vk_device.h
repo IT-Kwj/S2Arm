@@ -130,6 +130,7 @@ struct s2a_vk_device {
     //   不安全时后端在带几何阶段的绘制前结束遮挡查询、该查询按可见处理（backend_vulkan.c OCC_FORCED_VISIBLE），不再整个关掉几何着色器
     VkBool32 gs_occlusion_ok;
     uint32_t device_extension_count;
+    int pipe_exec_props_enabled;   // VK_KHR_pipeline_executable_properties 已启用（pipelineExecutableInfo）：建管线可带 CAPTURE_STATISTICS 读驱动自报的寄存器 / 私有内存（诊断）
     int memory_budget_enabled;   // VK_EXT_memory_budget 已启用（只读 heap usage/budget 监控；不参与淘汰）
     // descriptor indexing 仅建可选设备能力；编译器的 non-uniform profile 仍独立关闭。
     // ext_state: -1 枚举失败（未知），0 未列出，1 列出。后续位为物理设备支持，不等于启用。

@@ -108,6 +108,7 @@ static const char *fake_compile_error;
 static const char *fake_compile_file;
 static pthread_t last_compiler_thread;
 static int fixture_live_compile, fixture_live_slots;
+static int fixture_peek_threads, fixture_unsafe_ms;   // --peek-live：推演取库线程条数 / 卡死阀毫秒（0 = 取生产缺省）
 static char captured[262144], last_red[512], last_diag[512], last_stats[512], last_reason[512], last_request_reason[512];
 static int ubo_default_lines; static char last_ubo_default_line[512];   // 常量缓冲句柄指向没登记的贴图：每局首次的那一行（片 4）
 static char reason_history[8192];
@@ -147,6 +148,8 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_warm_nowindow")) return fixture_warm_nowindow;
     if (!strcmp(name, "nvk_live_compile_async") && fixture_live_compile >= 0) return fixture_live_compile;
     if (!strcmp(name, "nvk_live_compile_slots") && fixture_live_slots) return fixture_live_slots;
+    if (!strcmp(name, "nvk_peek_threads") && fixture_peek_threads) return fixture_peek_threads;
+    if (!strcmp(name, "fu_unsafe_ms") && fixture_unsafe_ms) return fixture_unsafe_ms;
     if (!strcmp(name, "nvk_compute_warm")) return getenv("S2A_COMPUTE_WARM") ? atoi(getenv("S2A_COMPUTE_WARM")) : dflt;
     if (!strcmp(name, "nvk_texpool_log")) { diag_queries++; return diag_enabled; }
     if (fixture_alias_flag >= 0 && !strcmp(name, "nvk_alias")) return fixture_alias_flag;
@@ -162,7 +165,9 @@ int nvn_plat_flag(const char *name, int dflt) {
 static int link_map_lines; static char last_link_map[700];   // 配对接口表诊断行（nvk_link_map_diag）
 static int lp_missing_lines, lp_open_lines, lp_unref_lines, lp_stale_lines;   // 出包预编库「不在」（黄）/「已打开」/计算对齐闸拒查 /「旧版」（黄）四种行各打了几次
 static char last_unref[256], last_unref_sum[256]; static int lp_unref_sums;   // 计算对齐闸拒查的「累计」汇总行（每 64 次一行）
+static char last_fupar[640];   // 「首遇并行」读数行（--peek-live）
 void nvn_plat_log(int level, const char *cls, const char *text) {
+    if (!strcmp(cls, "shader") && strstr(text, "首遇并行：")) snprintf(last_fupar, sizeof last_fupar, "%s", text);
     if (level == NVN_PLAT_LOG_INFO && !strcmp(cls, "shader") && !strncmp(text, "nvk_lp_prep ", 12)) {
         prep_diag_lines++;
         snprintf(prep_diag_line, sizeof prep_diag_line, "%s", text);
@@ -264,8 +269,21 @@ int s2a_direct_provider_compile_context(struct s2a_direct_compile_context *c) {
     c->profile_json = external_profile[0] ? external_profile : profile; c->profile_bytes = strlen(c->profile_json); c->profile_hash = external_profile_hash[0] ? external_profile_hash : phash;
     c->translator_closure = external_closure[0] ? external_closure : "closure-test"; c->storage_buffer_offset_alignment = 16; return 0;
 }
+// --compute-peek：记哪条线程编的（提交线程 / 推演取库线程）、可挡住、可拒收（只在 csp_on 时）
+static int csp_on; static pthread_t csp_submit; static _Atomic int csp_fg, csp_bg, csp_hold, csp_reject;
 static int32_t fake_compile(uint64_t session, uint64_t gen, s2a_direct_bytes req, s2a_direct_emit_fn emit, void *sink) {
     last_compiler_thread = pthread_self();
+    if (csp_on) {
+        atomic_fetch_add(pthread_equal(pthread_self(), csp_submit) ? &csp_fg : &csp_bg, 1);
+        for (int w = 0; atomic_load(&csp_hold) && w < 3000; w++) usleep(1000);   // 挡到放行；上限 3 秒（夹具自保）
+        if (atomic_load(&csp_reject)) {   // 1 = 定性拒绝（同一份请求再编结局相同）；2 = 缺事实（提交线程学到坐标后重建请求）
+            static const char err[] = "{\"schema\":\"s2a-direct-error-v1\",\"code\":\"TRANSLATION_DIAGNOSTIC\",\"message\":\"compute peek fixture reject (stage cs)\"}";
+            static const char miss[] = "{\"schema\":\"s2a-direct-error-v1\",\"code\":\"MISSING_FACT\",\"message\":\"QueryTextureArrayLengthFromBuffer has no source (stage=cs,slot=4)\"}";
+            const int m = atomic_load(&csp_reject) == 2;
+            s2a_direct_bytes payload = {(const uint8_t *)(m ? miss : err), (m ? sizeof miss : sizeof err) - 1};
+            (void)emit(sink, payload); return -1;
+        }
+    }
     CHECK(session == fixture_compile_session && gen == fixture_compile_generation, "compile session");
     CHECK(req.bytes < sizeof captured, "request fits capture");
     if (req.bytes >= sizeof captured) return -1;
@@ -452,7 +470,31 @@ static int32_t fake_parallel_compile(uint64_t session, uint64_t gen, s2a_direct_
     return emit(sink, payload);
 }
 static int fixture_parallel_compile;
-s2a_direct_compile_fn s2a_direct_bound_compile_any(void) { return fixture_parallel_compile ? fake_parallel_compile : fake_compile; }
+// ---- 首遇并行（--peek-live）夹具：线程安全的编译替身，可挡住（数同时在编几份）、可拒收；记哪条线程编的 ----
+static _Atomic int pk_calls, pk_on_submit, pk_inside, pk_max_inside, pk_block, pk_release, pk_reject;
+static pthread_t pk_submit_thread;
+static int fixture_peek;
+static uint64_t pk_now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u; }
+static int32_t fake_peek_compile(uint64_t session, uint64_t gen, s2a_direct_bytes req, s2a_direct_emit_fn emit, void *sink) {
+    (void)session; (void)gen; (void)req;
+    atomic_fetch_add(&pk_calls, 1);
+    if (pthread_equal(pthread_self(), pk_submit_thread)) atomic_fetch_add(&pk_on_submit, 1);
+    const int in = atomic_fetch_add(&pk_inside, 1) + 1;
+    for (int m = atomic_load(&pk_max_inside); in > m && !atomic_compare_exchange_weak(&pk_max_inside, &m, in);) {}
+    if (atomic_load(&pk_block)) {   // 挡到放行；上限 3 秒（夹具自保：旧实现在这里干等时测试也会结束、按判据红）
+        const uint64_t t0 = pk_now_ms();
+        while (!atomic_load(&pk_release) && pk_now_ms() - t0 < 3000) usleep(1000);
+    }
+    atomic_fetch_sub(&pk_inside, 1);
+    if (atomic_load(&pk_reject)) {
+        static const char err[] = "{\"schema\":\"s2a-direct-error-v1\",\"code\":\"TRANSLATION_DIAGNOSTIC\",\"message\":\"peek fixture reject (stage vs)\"}";
+        s2a_direct_bytes payload = {(const uint8_t *)err, sizeof err - 1};
+        (void)emit(sink, payload);
+        return -1;
+    }
+    return fake_parallel_compile(session, gen, req, emit, sink);
+}
+s2a_direct_compile_fn s2a_direct_bound_compile_any(void) { return fixture_peek ? fake_peek_compile : fixture_parallel_compile ? fake_parallel_compile : fake_compile; }
 nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *o, nvn_gpu_err *e) {
     (void)e;
     if (fake_gs_success && (unsigned)s->stage < 6) {
@@ -3913,6 +3955,135 @@ static int live_compile_thread_test(int stale_properties) {
     return failures ? 1 : 0;
 }
 
+// ---- 首遇并行（nvk_shader.c rp_shader_peek_fetch / work_run WR_BG_LIVE / await_inflight 卡死阀）----
+// 合同（同 iOS e213e8beb）：首遇推演把这次提交要的程序交给推演取库线程，库取不到就在那条线程上现编并发布；线程数 = 编译槽数，几份同时编；
+//   提交线程到了这笔按在途表等，单条等满 fu_unsafe_ms 放弃这一笔（具名记账），在途那条照旧发布；后台被拒不发布失败项，交回提交线程自己编。
+// 期望值不跑被测实现就能定：「谁编的」看编译替身记的线程；「同时几份」由替身自己数；卡死阀 300 毫秒、替身挡 3 秒，等的时长落在两者之间。
+struct pk_done { _Atomic int done; const struct rp_prog *p; };
+static void pk_cb(void *ctx, const struct rp_prog *p) { struct pk_done *d = ctx; d->p = p; atomic_store(&d->done, 1); }
+static int pk_wait(struct pk_done *d, int ms) { const uint64_t t0 = pk_now_ms(); while (!atomic_load(&d->done) && pk_now_ms() - t0 < (uint64_t)ms) usleep(1000); return atomic_load(&d->done); }
+static int peek_live_test(void) {
+    fixture_peek = 1; fixture_peek_threads = 3; fixture_unsafe_ms = 300; pk_submit_thread = pthread_self();
+    CHECK(nvk_shader_open() == 0, "open shader session");
+    rp_state_reset(); source(); bind_pools(64);
+    fake_array_count = 64;   // 同 live_compile_thread_test：替身建着色器对象放行
+    struct rp_shader_req q = {.prim = 4};
+    const struct rp_prog *a = NULL, *p = NULL;
+    // 0) 先正常取一份（本局的编译档要先解析过一份程序，推演才算得出身份）
+    CHECK(rp_shader_resolve(&q, &a) == 0 && a && atomic_load(&pk_calls) == 1 && atomic_load(&pk_on_submit) == 1,
+          "first program compiled on the submit thread (calls=%d on_submit=%d)", atomic_load(&pk_calls), atomic_load(&pk_on_submit));
+    // 1) 推演取库：库里没有 → 推演取库线程就地现编并发布；真回放到这笔直接命中，不再编
+    rp_S.color.alpha_func = 2;
+    CHECK(rp_shader_peek(&rp_S, &q, &p) == 1, "peek: program B not in hand yet");
+    struct pk_done b = {0};
+    CHECK(rp_shader_peek_fetch(&rp_S, &q, pk_cb, &b) == 0, "peek fetch B queued");
+    CHECK(pk_wait(&b, 3000) && b.p, "peek fetch B published a program from a background live compile (done=%d p=%p)", atomic_load(&b.done), (const void *)b.p);
+    CHECK(atomic_load(&pk_calls) == 2 && atomic_load(&pk_on_submit) == 1, "B compiled off the submit thread (calls=%d on_submit=%d)", atomic_load(&pk_calls), atomic_load(&pk_on_submit));
+    { const int rb = rp_shader_resolve(&q, &p);
+      CHECK(rb == 0 && p == b.p && atomic_load(&pk_calls) == 2, "replay of B hits the published program without compiling (rc=%d p=%p want=%p calls=%d)", rb, (const void *)p, (const void *)b.p, atomic_load(&pk_calls)); }
+    // 2) 同时交三份（C / D / E）：三条推演取库线程同时在编
+    atomic_store(&pk_block, 1); atomic_store(&pk_release, 0); atomic_store(&pk_max_inside, 0);
+    struct pk_done c[3] = {{0}};
+    for (int i = 0; i < 3; i++) { rp_S.color.alpha_func = 3 + i; CHECK(rp_shader_peek_fetch(&rp_S, &q, pk_cb, &c[i]) == 0, "peek fetch %d queued", i); }
+    { const uint64_t t0 = pk_now_ms(); while (atomic_load(&pk_max_inside) < 3 && pk_now_ms() - t0 < 2000) usleep(1000); }
+    CHECK(atomic_load(&pk_max_inside) == 3, "three programs compile at the same time on three peek threads (max inside=%d)", atomic_load(&pk_max_inside));
+    atomic_store(&pk_release, 1);
+    for (int i = 0; i < 3; i++) CHECK(pk_wait(&c[i], 4000) && c[i].p, "parallel program %d published", i);
+    // 3) 卡死阀：推演取库线程那份挡着不返回，提交线程等满 300 毫秒放弃这一笔（具名记账），不跟着干等 3 秒；放行后那份照旧发布，再取命中
+    atomic_store(&pk_release, 0);
+    rp_S.color.alpha_func = 6;
+    struct pk_done f = {0};
+    const int calls_f = atomic_load(&pk_calls);
+    CHECK(rp_shader_peek_fetch(&rp_S, &q, pk_cb, &f) == 0, "peek fetch F queued");
+    { const uint64_t t0 = pk_now_ms(); while (atomic_load(&pk_calls) == calls_f && pk_now_ms() - t0 < 2000) usleep(1000); }
+    const uint64_t w0 = pk_now_ms();
+    const int rf = rp_shader_resolve(&q, &p);
+    const uint64_t waited = pk_now_ms() - w0;
+    CHECK(rf != 0 && waited >= 300 && waited < 1500, "submit thread gives up F after the 300 ms cap (rc=%d waited=%llu ms)", rf, (unsigned long long)waited);
+    CHECK(nvn_unimpl_count("shader", "nvk_inflight_wait_cap") == 1, "the cap is accounted by name (count=%llu)", (unsigned long long)nvn_unimpl_count("shader", "nvk_inflight_wait_cap"));
+    atomic_store(&pk_release, 1);
+    CHECK(pk_wait(&f, 4000) && f.p, "F still published by the peek thread after the cap");
+    const int calls_after = atomic_load(&pk_calls);
+    CHECK(rp_shader_resolve(&q, &p) == 0 && p == f.p && atomic_load(&pk_calls) == calls_after, "next replay of F hits without compiling");
+    atomic_store(&pk_block, 0);
+    // 4) 后台被拒：不发布失败项，交回提交线程自己编（拒收后学坐标的表只有提交线程写）
+    atomic_store(&pk_reject, 1);
+    rp_S.color.alpha_func = 7;
+    struct pk_done g = {0};
+    CHECK(rp_shader_peek_fetch(&rp_S, &q, pk_cb, &g) == 0 && pk_wait(&g, 3000) && !g.p, "rejected background compile publishes nothing");
+    CHECK(nvn_unimpl_count("shader", "compile_failed") == 0, "background reject raises no compile_failed red (count=%llu)", (unsigned long long)nvn_unimpl_count("shader", "compile_failed"));
+    atomic_store(&pk_reject, 0);
+    const int sub0 = atomic_load(&pk_on_submit);
+    CHECK(rp_shader_resolve(&q, &p) == 0 && p && atomic_load(&pk_on_submit) == sub0 + 1, "after a background reject the submit thread compiles G itself");
+    // 5) 逐项耗时读数：换局打一行
+    rp_shader_reset();
+    CHECK(strstr(last_fupar, "推演取库线程 3 条") && strstr(last_fupar, "被拒交回提交线程 1 份") && strstr(last_fupar, "等满 300 毫秒放弃 1 次"),
+          "首遇并行 readout line at reset: %s", last_fupar);
+    nvk_shader_stop(); s2a_source_clear();
+    printf("peek-live checks=%d failures=%d\n", checks, failures);
+    return failures ? 1 : 0;
+}
+
+// ---- 首遇推演·计算（rp_shader_peek_compute，12-17）----
+static void *csp_release_later(void *a) { (void)a; usleep(100 * 1000); atomic_store(&csp_hold, 0); return NULL; }
+// 上一局真解析存进跨局缓存的计算程序：下一局推演交后台取（不现编）、发布、借给回调；之后真解析直接命中那一份，提交线程不编、不再读缓存。
+//   推演与真解析同一份请求构造（cs_request_build），所以身份逐字节相同——期望值是上一局真解析给的身份，不跑被测的推演就有。
+//   哪个库里都没有的：后台就地现编发布（nvk_peek_live，同图形），真解析在它编的时候到了就等它；后台定性被拒发布失败项、提交线程不再编；
+//   缺事实被拒不发布，交回提交线程自己学、自己编。
+static int compute_peek_test(void) {
+    fixture_peek_threads = 2; pk_submit_thread = pthread_self();
+    rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset();
+    source(); bind_pools(7); fake_cs_success = 1; compiler_calls = cs_loads = 0;
+    const struct rp_prog *first = NULL, *again = NULL;
+    CHECK(!rp_shader_resolve_compute(&first) && first && first->is_compute && compiler_calls == 1, "compute peek: first session compiles on the submit thread");
+    if (!first) return 1;
+    uint8_t identity[32]; memcpy(identity, first->identity, 32);
+    CHECK(s2a_program_cache_drain(5000) == 0, "compute cache write drains");
+    rp_shader_reset(); compiler_calls = cs_loads = 0;
+    struct pk_done d = {0};
+    CHECK(rp_shader_peek_compute(&rp_S, pk_cb, &d) == 0, "compute peek queued");
+    CHECK(pk_wait(&d, 3000) && d.p && d.p->is_compute && d.p->sh[0] && !memcmp(d.p->identity, identity, 32),
+          "compute peek publishes the prior session's identity from the cross-session cache (done=%d p=%p)", atomic_load(&d.done), (const void *)d.p);
+    CHECK(compiler_calls == 0 && cs_loads == 1, "compute peek loads once in the background and never compiles (calls=%d loads=%d)", compiler_calls, cs_loads);
+    CHECK(!rp_shader_resolve_compute(&again) && again == d.p && compiler_calls == 0 && cs_loads == 1,
+          "replay hits the peeked compute program without compiling or reloading (p=%p want=%p calls=%d loads=%d)", (const void *)again, (const void *)d.p, compiler_calls, cs_loads);
+    // 2) 哪个库里都没有：推演取库线程就地现编（nvk_peek_live 缺省 1，同图形）并发布；真解析在它编的时候到了，等它发布、不在提交线程重编
+    csp_on = 1; csp_submit = pthread_self(); atomic_store(&csp_fg, 0); atomic_store(&csp_bg, 0);
+    rp_S.ubo[5][1].size = 16;   // 计算阶段多用一个常量缓冲：新身份，哪个库里都没有
+    atomic_store(&csp_hold, 1);
+    struct pk_done e = {0};
+    CHECK(rp_shader_peek_compute(&rp_S, pk_cb, &e) == 0, "compute peek of a program in no library queued");
+    { const uint64_t t0 = pk_now_ms(); while (atomic_load(&csp_bg) < 1 && pk_now_ms() - t0 < 2000) usleep(1000); }
+    CHECK(atomic_load(&csp_bg) == 1, "the peek thread compiles it in the background (bg=%d)", atomic_load(&csp_bg));
+    pthread_t rel; CHECK(!pthread_create(&rel, NULL, csp_release_later, NULL), "release helper");
+    CHECK(!rp_shader_resolve_compute(&again) && again && atomic_load(&csp_fg) == 0,
+          "replay waits for the in-flight background compile instead of compiling on the submit thread (fg=%d)", atomic_load(&csp_fg));
+    pthread_join(rel, NULL);
+    CHECK(pk_wait(&e, 3000) && e.p == again && atomic_load(&csp_bg) == 1, "the background compile is the program the replay uses (p=%p want=%p bg=%d)", (const void *)e.p, (const void *)again, atomic_load(&csp_bg));
+    // 3) 后台定性被拒（不是缺事实）：同一身份 = 同一份请求原文，提交线程再编结局相同 → 后台直接发布失败项，真解析失败、提交线程不编
+    rp_S.ubo[5][2].size = 16; atomic_store(&csp_reject, 1);
+    struct pk_done g = {0};
+    CHECK(rp_shader_peek_compute(&rp_S, pk_cb, &g) == 0 && pk_wait(&g, 3000) && !g.p && atomic_load(&csp_bg) == 2,
+          "a background reject publishes no program (p=%p bg=%d)", (const void *)g.p, atomic_load(&csp_bg));
+    again = NULL;
+    CHECK(rp_shader_resolve_compute(&again) && !again && atomic_load(&csp_fg) == 0,
+          "a deterministic background reject is final: the submit thread does not compile it again (fg=%d)", atomic_load(&csp_fg));
+    atomic_store(&csp_reject, 0); rp_S.ubo[5][2].size = 0;
+    // 4) 后台被拒、缺事实（MISSING_FACT）：交回提交线程——学坐标、带上重建请求只有它做
+    rp_S.ubo[5][3].size = 16; atomic_store(&csp_reject, 2);
+    struct pk_done h = {0};
+    CHECK(rp_shader_peek_compute(&rp_S, pk_cb, &h) == 0 && pk_wait(&h, 3000) && !h.p && atomic_load(&csp_bg) == 3,
+          "a missing-fact background reject publishes nothing (p=%p bg=%d)", (const void *)h.p, atomic_load(&csp_bg));
+    atomic_store(&csp_reject, 0);
+    CHECK(!rp_shader_resolve_compute(&again) && again && atomic_load(&csp_fg) == 1,
+          "after a missing-fact background reject the submit thread compiles it itself (fg=%d)", atomic_load(&csp_fg));
+    rp_S.ubo[5][3].size = 0; csp_on = 0;
+    rp_S.ubo[5][1].size = 0;
+    rp_shader_reset();
+    printf("compute peek: %d checks, %d failures\n", checks, failures);
+    return failures ? 1 : 0;
+}
+
 // ---- 状态闸读数（nvk_shader.c lp_gate_*）----
 // 出包预编库只在六条状态闸全部放行时才会被查；被挡下的程序以前在「程序累计」里完全看不见（库没查过、也不是库里没有），
 // 只能看到现场编译很多。这里用 VS + FS 两段程序（0x3）+ 一份只含这两段的库，把每条闸的「挡下」与「放行后库里没有」分开读出来，
@@ -4230,6 +4401,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--lp-gate")) return lp_gate_test();
     if (argc == 2 && !strcmp(argv[1], "--live-compile-default")) return live_compile_thread_test(0);
     if (argc == 2 && !strcmp(argv[1], "--live-compile-thread")) return live_compile_thread_test(1);
+    if (argc == 2 && !strcmp(argv[1], "--peek-live")) return peek_live_test();
     if (argc == 2 && !strcmp(argv[1], "--diag-compile")) return diag_compile_test();
 #ifdef S2A_TEST_WARM_FOUT
     if (argc == 5 && !strcmp(argv[1], "--warm-fout")) {
@@ -4274,6 +4446,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--link-refused-file")) return gs_libpack_test(1, 0);
     if (argc == 2 && !strcmp(argv[1], "--cs-libpack")) return cs_libpack_test();
     if (argc == 2 && !strcmp(argv[1], "--compute-warm")) return compute_warm_test();
+    if (argc == 2 && !strcmp(argv[1], "--compute-peek")) return compute_peek_test();
     if (argc == 2 && !strcmp(argv[1], "--compute-warm-off")) return compute_warm_off_test();
     if (argc == 2 && !strcmp(argv[1], "--legacy-bytes")) {
         // A baseline-vs-change comparison of the actual legacy REQUEST and canonical bytes.

@@ -46,12 +46,21 @@ for dq in 0 1; do
         bad=1
     fi
 done
+for dq in 0 1; do
+    log="$out/cmds-dq$dq.log"
+    rc=0
+    timeout 120 "$out/test" "$out/shaders" "$dq" cmds > "$log" 2>&1 || rc=$?
+    cat "$log"
+    if [ "$rc" -ne 0 ] || grep -qE "$vk_bad" "$log" || ! grep -qx 'cmdpool-release failures=0' "$log"; then
+        bad=1
+    fi
+done
 if [ "${1:-}" = --baseline ]; then exit "$bad"; fi
 if [ "$bad" -ne 0 ]; then exit 1; fi
-echo '【绿】cmdpool-release DQ=0/1，VVL + SyncVal 0 错 0 告警'
+echo '【绿】cmdpool-release DQ=0/1（含命令条数放回规则），VVL + SyncVal 0 错 0 告警'
 
 echo '【负对照开始】'
-for kind in reset-flags timestamp-cleanup every-large per-pool; do
+for kind in reset-flags timestamp-cleanup every-large per-pool draws-only; do
     mut="$out/$kind"
     mkdir -p "$mut"
     python3 - "$backend" "$mut/backend_vulkan.c" "$kind" <<'PYM'
@@ -71,6 +80,8 @@ edits = {
     ),
     'every-large': ('kept_sum > CMD_POOL_KEEP_DRAWS', 'mine >= 512'),
     'per-pool': ('kept_sum > CMD_POOL_KEEP_DRAWS', 'mine > CMD_POOL_KEEP_DRAWS'),
+    # 退回只按绘制笔数放（12-17 前的规则）：只录填充的大段不再触发 RELEASE
+    'draws-only': ('const int by_cmds = mine_cmds > cmd_peak_cap() || cmds_sum > cmd_keep_cap();', 'const int by_cmds = 0 && (mine_cmds > cmd_peak_cap() || cmds_sum > cmd_keep_cap());'),
 }
 old, new = edits[kind]
 assert text.count(old) == 1, f'{kind}: mutation anchor changed'
@@ -81,17 +92,19 @@ PYM
     if [ "$kind" = timestamp-cleanup ]; then want='timestamp query pool destroyed exactly once after injected begin OOM'; fi
     if [ "$kind" = every-large ]; then want='segments within the keep budget reuse driver blocks; over budget releases once'; fi
     if [ "$kind" = per-pool ]; then want='keep budget is the sum over idle pools'; fi
+    extra=()
+    if [ "$kind" = draws-only ]; then want='cmds rule: idle table never keeps more than the per-pool command peak'; extra=(cmds); fi
     for dq in 0 1; do
         log="$mut/dq$dq.log"
         rc=0
-        timeout 120 "$mut/test" "$out/shaders" "$dq" > "$log" 2>&1 || rc=$?
+        timeout 120 "$mut/test" "$out/shaders" "$dq" "${extra[@]}" > "$log" 2>&1 || rc=$?
         if [ "$rc" -ne 1 ] || grep -qE "$vk_bad" "$log" || ! grep -Fxq "FAIL $want" "$log"; then
             cat "$log"
             echo "【红】cmdpool-release $kind DQ=$dq 未命中预期断言" >&2
             exit 1
         fi
         echo "【绿】cmdpool-release $kind DQ=$dq 命中 $want"
-        grep -E '^cmdpool-release dq=|^cmdpool-begin-oom dq=' "$log"
+        grep -E '^cmdpool-release dq=|^cmdpool-begin-oom dq=|^cmdpool-cmds dq=' "$log"
     done
 done
 echo '【负对照结束】'

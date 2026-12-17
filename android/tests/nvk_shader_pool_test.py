@@ -126,9 +126,9 @@ def main():
             ('collision-control', (collision,), None),
             ('digest-only', (collision, ('e->len != n || memcmp(e->bytes, bytes, n)', 'e->len != n')),
              'changed sampled texture format bypasses the warm identity'),
-            ('inactive-fs', (('if (!canon || (stages & 2u)) MIX(combined_fact_sig(1));', 'MIX(combined_fact_sig(1));'),),
+            ('inactive-fs', (('if (!canon || (stages & 2u)) MIX(combined_fact_sig(S, 1));', 'MIX(combined_fact_sig(S, 1));'),),
              'equivalent raw fields hit canonical L1'),
-            ('effective-writes', (('MIX(gfx_color_writes(q));', 'MIX(0);'),), 'effective colour writes split L1'),
+            ('effective-writes', (('MIX(gfx_color_writes(S, q));', 'MIX(0);'),), 'effective colour writes split L1'),
             ('native-rt', (('num_type_code(q->rt_format[i], 0) << (2 * i)', '(q->rt_format[i] & 0xffu) << (2 * i)'),),
              'equivalent raw fields hit canonical L1'),
             ('quad-topology', ((' | ((q->prim == 0x7u) << 4)', ''),), 'quad primitive ID rule keeps its own identity'),
@@ -561,7 +561,7 @@ void main() {{
             rc |= result.returncode
         return rc
 
-    live_modes = ('--tess-request', '--live-compile-default', '--live-compile-thread',
+    live_modes = ('--tess-request', '--live-compile-default', '--live-compile-thread', '--peek-live',
                   '--cs-libpack', '--lp-gate', '--lp-numeric')
     if len(sys.argv) == 2 and sys.argv[1] in live_modes:
         result = run(sys.argv[1][2:], original, args=(sys.argv[1],))
@@ -644,6 +644,60 @@ void main() {{
         print(f'PASS: {len(mutants)} live compile negative controls')
         return 0
 
+    if sys.argv[1:] == ['--peek-live-mutants']:
+        # 首遇并行的负对照（--peek-live 的合同各自必须红在对应那条断言上）
+        text = original.read_text()
+        mutants = [
+            ('one-thread', '        const unsigned want = peek_threads_want();', '        const unsigned want = peek_threads_want() ? 1u : 1u;',
+             'three programs compile at the same time on three peek threads'),
+            ('no-cap', '        if (cap && mono_ms() - t0 >= cap) {', '        if (0) {',
+             'submit thread gives up F after the 300 ms cap'),
+            ('lib-only', '    struct entry *e = work_run(s, NVN_LF_CACHE_MISS, NULL, peek_live() ? WR_BG_LIVE : WR_BG_LIB);',
+             '    struct entry *e = work_run(s, NVN_LF_CACHE_MISS, NULL, WR_BG_LIB);',
+             'peek fetch B published a program from a background live compile'),
+            ('ubo-bytes-overread', '    memcpy(id->ubo_bytes, f->ubo_bytes, sizeof f->ubo_bytes);', '    memcpy(id->ubo_bytes, f->ubo_bytes, sizeof id->ubo_bytes);',
+             'replay of B hits the published program without compiling'),
+            ('bg-reject-published', '        if (status == LIVE_REJECTED && mode != WR_FG) {', '        if (0) {',
+             'background reject raises no compile_failed red'),
+        ]
+        for name, old, new, expected in mutants:
+            assert text.count(old) == 1, (name, 'mutation anchor')
+            mutant = out / ('peek-mutant-' + name + '.c')
+            mutant.write_text(text.replace(old, new))
+            result = run('peek-mutant-' + name, mutant, args=('--peek-live',))
+            assert result.returncode == 1 and expected in result.stderr, (name, f'returncode={result.returncode}', result.stdout, result.stderr[-2000:])
+            print(f'{name}: expected assertion failure: {expected}', flush=True)
+        print(f'PASS: {len(mutants)} peek live negative controls')
+        return 0
+
+    if sys.argv[1:] == ['--compute-peek-mutants']:
+        # 首遇推演·计算的负对照（--compute-peek 各自必须红在对应那条断言上）
+        text = original.read_text()
+        mutants = [
+            ('no-fetch', '    struct entry *e = warm_work_run(rec, 1);\n    if (!e && crq && crq->json) {',
+             '    struct entry *e = NULL; (void)warm_work_run;\n    if (0 && crq) {', 'compute peek publishes the prior session'),
+            ('wrong-identity', 'have_rq = 1; memcpy(ident, rq.identity, 32);', 'have_rq = 1; memcpy(ident, rq.canonical, 32);', 'compute peek publishes the prior session'),
+            ('lib-only', '    if (!e && crq && crq->json) {', '    if (0 && crq) {', 'the peek thread compiles it in the background'),
+            ('no-await', '        const int w = await_inflight(rq.identity, &win);', '        const int w = 0; (void)win;', 'replay waits for the in-flight background compile'),
+            ('reject-handback', '        else if (status == LIVE_REJECTED && (e = calloc(1, sizeof *e))) {', '        else if (status == LIVE_REJECTED && (atomic_fetch_add_explicit(&g_fu_bg_rejected, 1, memory_order_relaxed), 0)) {',
+             'a deterministic background reject is final'),
+            ('missing-fact-final', 'LIVE_REJECTED && strstr(oc.summary, "\\"code\\":\\"MISSING_FACT\\""))', 'LIVE_REJECTED && 0)',
+             'after a missing-fact background reject the submit thread compiles it itself'),
+        ]
+        for name, old, new, expected in mutants:
+            assert text.count(old) == 1, (name, 'mutation anchor')
+            path = out / ('cs-peek-mutant-' + name + '.c')
+            path.write_text(text.replace(old, new))
+            with tempfile.TemporaryDirectory(prefix='cs-peek-mutant-', dir=out) as td:
+                (Path(td) / 'manifest').mkdir(); (Path(td) / 'cache').mkdir()
+                env = dict(os.environ, S2A_PW_TEST_DIR=str(Path(td) / 'manifest'), S2A_DIRECT_CACHE_DIR=str(Path(td) / 'cache'))
+                env.pop('S2A_COMPUTE_WARM', None)
+                result = run('cs-peek-' + name, path, args=('--compute-peek',), env=env)
+                assert result.returncode != 0 and expected in result.stderr, (name, f'returncode={result.returncode}（负数 = 被信号杀）', result.stdout, result.stderr)
+                print(f'{name}: expected assertion failure: {expected}', flush=True)
+        print(f'PASS: {len(mutants)} compute peek negative controls')
+        return 0
+
     if sys.argv[1:] == ['--compute-warm-mutants']:
         text = original.read_text()
         mutants = [
@@ -680,7 +734,7 @@ void main() {{
 
     if sys.argv[1:] == ['--diag-mutants']:
         code = original.read_text()
-        old = 'const uint64_t trace = diag_begin(identity, stages, 1);'
+        old = 'const uint64_t trace = diag_begin(identity, stages, !bg);'
         assert code.count(old) == 1
         path = out / 'trace-mutant.c'
         path.write_text(code.replace(old, 'const uint64_t trace = 0; (void)identity; (void)stages; (void)diag_begin;'))
@@ -691,8 +745,8 @@ void main() {{
             print(f'PASS: {stage} event removal produces expected behavior failure')
         # 配对接口表诊断（nvk_link_map_diag）：不请求 / 不打印 / 请求不设上限，各撤一处，主用例对应断言必红
         for name, old, new, expected in (
-            ('link-map-no-request', 'in.link_map_diag = in.requires_linked_varying_interface && link_map_diag_want();',
-             'in.link_map_diag = 0 && link_map_diag_want();', 'link map diag on: paired request asks for the map'),
+            ('link-map-no-request', 'in.link_map_diag = mode == WR_FG && in.requires_linked_varying_interface && link_map_diag_want();',
+             'in.link_map_diag = 0 && mode == WR_FG && link_map_diag_want();', 'link map diag on: paired request asks for the map'),
             ('link-map-no-print', 'if (in.link_map_diag) link_map_note(', 'if (0 && in.link_map_diag) link_map_note(',
              'link map diag on: one line with program key and both sides'),
             ('link-map-level-ignored', 'if (level >= 2 && !link_map_interesting(vs, fs, level)) return;',
@@ -872,7 +926,7 @@ void main() {{
              '{ un = 1; um[st] |= 1u << i; }', '{ un = 1; um[st] |= 1u << ((i + 1) & 15); }',
              "gate case 'unaligned storage, slot the program uses (fs)' #0: library not used"),
             ('ssbo-wrong-stage-read',
-             'sbu_stage_slots(stage_key((unsigned)st), (unsigned)st, q->prim, &used)', 'sbu_stage_slots(stage_key((unsigned)st), 0u, q->prim, &used)',
+             'sbu_stage_slots(stage_key_of(S, (unsigned)st), (unsigned)st, q->prim, &used)', 'sbu_stage_slots(stage_key_of(S, (unsigned)st), 0u, q->prim, &used)',
              "gate case 'unaligned storage, slot the program does not use': hit from the library"),   # 片元段（有非对齐绑定才会被问）当成顶点段去读：stage 对不上 → 说不准 → 被挡下
             ('ssbo-switch-ignored',
              '    if (un && nst <= RP_PROG_INLINE_STAGES && ssbo_used_slots_on()) {', '    if (un && nst <= RP_PROG_INLINE_STAGES && (ssbo_used_slots_on() || 1)) {',
@@ -1024,12 +1078,12 @@ void main() {{
         # 负对照：句柄数组长度只给学过的槽（nvk_shader.c ubo_len_mask）。改回「所有槽都给」/ 不学 / 快路摘要不按学过的槽，各自必红
         code = original.read_text()
         variants = (
-            ('all-slots', '    if (!g_ubo_need_n) return 0;\n    const struct ubo_need *e = ubo_need_at(st, stage_key((unsigned)st), 0);\n    return e ? e->len_mask : 0;\n',
+            ('all-slots', '    if (!g_ubo_need_n) return 0;\n    const struct ubo_need *e = ubo_need_at(st, stage_key_of(S, (unsigned)st), 0);\n    return e ? e->len_mask : 0;\n',
              '    (void)st; return 0xffff;\n', 'a shader that never asked for a buffer length gets no length in its request'),
             ('no-learn', '    if (len_query) {', '    if (0 && len_query) {', 'missing cs c6 length is learned and compiled in the same dispatch'),
-            ('cs-sig-every-slot', '        if (lm >> i & 1u) MIX(ubo_len_bytes(5, i));', '        (void)lm; MIX(ubo_len_bytes(5, i));',
+            ('cs-sig-every-slot', '        if (lm >> i & 1u) MIX(ubo_len_bytes(S, 5, i));', '        (void)lm; MIX(ubo_len_bytes(S, 5, i));',
              "an unlearned slot's binding size changes nothing"),
-            ('gfx-sig-every-slot', '            if (lm >> i & 1u) MIX(ubo_len_bytes(st, i));', '            (void)lm; MIX(ubo_len_bytes(st, i));',
+            ('gfx-sig-every-slot', '            if (lm >> i & 1u) MIX(ubo_len_bytes(S, st, i));', '            (void)lm; MIX(ubo_len_bytes(S, st, i));',
              'unlearned vs c3 size change reuses the program'),
         )
         print('【负对照开始】', flush=True)
@@ -1181,10 +1235,10 @@ void main() {{
             ('gs-key-omitted', 'for (uint32_t active = stages; active; active &= active - 1) MIX(stage_keys[__builtin_ctz(active)]);',
              'for (uint32_t active = stages & ~(1u << 2); active; active &= active - 1) MIX(stage_keys[__builtin_ctz(active)]);', 1,
              'changed GS key recompiles'),
-            ('gs-texture-omitted', 'MIX(rp_tex_fact_sig(rp_S.tex[st], 32, rp_S.tex_base, rp_S.tex_pool_n));',
-             'if (st != 2) MIX(rp_tex_fact_sig(rp_S.tex[st], 32, rp_S.tex_base, rp_S.tex_pool_n));', 1, 'changed GS texture fact recompiles'),
-            ('gs-separate-fast-omitted', 'MIX(sep_fact_sig(st));',
-             'if (st != 2) MIX(sep_fact_sig(st));', 1, 'GS separate texture fact reaches compiler'),
+            ('gs-texture-omitted', 'MIX(rp_tex_fact_sig(S->tex[st], 32, S->tex_base, S->tex_pool_n));',
+             'if (st != 2) MIX(rp_tex_fact_sig(S->tex[st], 32, S->tex_base, S->tex_pool_n));', 1, 'changed GS texture fact recompiles'),
+            ('gs-separate-fast-omitted', 'MIX(sep_fact_sig(S, st));',
+             'if (st != 2) MIX(sep_fact_sig(S, st));', 1, 'GS separate texture fact reaches compiler'),
             ('gs-separate-generation-omitted', 'const uint64_t sg = rp_tex_sep_gen[st], rg = rp_tex_reg_gen();',
              'const uint64_t sg = st == 2 ? 0 : rp_tex_sep_gen[st], rg = rp_tex_reg_gen();', 1, 'changed GS separate slot invalidates cached signature and recompiles'),
             ('gs-separate-stage-wrong', 'ubo_st_name(st), (uint32_t)(90',
@@ -1195,8 +1249,8 @@ void main() {{
              'if (0 && !shader_texture_pool_ready()) return -1;', 2, 'expected accounting=texture_pool_over_limit'),
             ('wrong-gfx-length', 'in.texture_array_length = s->tex_pool_n;',
              'in.texture_array_length = 1;', 1, 'gfx n=7 request retains exact capacity'),
-            ('wrong-cs-length', 'st.tex_pool_n = (uint32_t)rp_S.tex_pool_n;',
-             'st.tex_pool_n = 1;', 1, 'cs n=7 request retains exact capacity'),
+            ('wrong-cs-length', 'st_->tex_pool_n = (uint32_t)S->tex_pool_n;',
+             'st_->tex_pool_n = 1;', 1, 'cs n=7 request retains exact capacity'),
             ('wrong-identity', 'id.texture_array_length = (uint32_t)rp_S.tex_pool_n;',
              'id.texture_array_length = 1;', 1, 'rebind changes request and identity'),
             ('drop-debug-log', 'nvn_plat_flag("nvk_texpool_log", 0)',
@@ -1214,27 +1268,27 @@ void main() {{
              '(void)g_pool_request_rejected;', 1, 'request failure is counted separately'),
             ('drop-separate-vs', 'if (stages & (1u << st)) for (int slot = 0; slot < 128; slot++) {',
              'if (st != 0 && (stages & (1u << st))) for (int slot = 0; slot < 128; slot++) {', 1, 'separate VS registered view fact is sent'),
-            ('drop-separate-cs', 'for (int slot = 0; slot < 128; slot++) {\n        uint64_t h = rp_S.tex[5][128 + slot];',
-             'for (int slot = 0; slot < 0; slot++) {\n        uint64_t h = rp_S.tex[5][128 + slot];', 1, 'separate CS registered texture fact is sent'),
-            ('drop-separate-fast-identity', 'MIX(sep_fact_sig(0));',
-             '(void)rp_S.tex[0][128];', 1, 'separate texture rebind invalidates fast identity'),
+            ('drop-separate-cs', 'for (int slot = 0; slot < 128; slot++) {\n        uint64_t h = S->tex[5][128 + slot];',
+             'for (int slot = 0; slot < 0; slot++) {\n        uint64_t h = S->tex[5][128 + slot];', 1, 'separate CS registered texture fact is sent'),
+            ('drop-separate-fast-identity', 'MIX(sep_fact_sig(S, 0));',
+             '(void)S->tex[0][128];', 1, 'separate texture rebind invalidates fast identity'),
             # 计算程序快路：摘要里每一项各去掉一次，对应的负对照用例必须变红；快路本身关掉，「换地址仍复用」那条必须变红。
             ('cs-fast-path-disabled', 'const struct rp_prog *hit = fast ? last_find(key, pc.session, pc.generation, bad_gen) : NULL;',
              'const struct rp_prog *hit = (fast && 0) ? last_find(key, pc.session, pc.generation, bad_gen) : NULL;', 1,
              'CS new addresses and same-fact handles reuse the program without a request'),
             ('cs-epoch-omitted', 'MIX(0xC5C5C5C5C5C5C5C5ull); MIX(s2a_source_epoch());',
              'MIX(0xC5C5C5C5C5C5C5C5ull); (void)s2a_source_epoch();', 1, 'CS source poison advances the epoch'),
-            ('cs-source-key-omitted', '{ uint64_t k; memcpy(&k, rp_S.skey[5], 8); MIX(k); }',
-             '{ (void)rp_S.skey[5]; }', 1, 'changed CS source key recompiles'),
+            ('cs-source-key-omitted', '{ uint64_t k; memcpy(&k, S->skey[5], 8); MIX(k); }',
+             '{ (void)S->skey[5]; }', 1, 'changed CS source key recompiles'),
             # 计算键里用户常量缓冲「有没有」的掩码不进摘要（学过长度的槽另 MIX 长度，见 cs-sig-every-slot）
-            ('cs-ubo-use-omitted', '        if (lm >> i & 1u) MIX(ubo_len_bytes(5, i));   // 同图形：只有学过的槽（见 ubo_len_mask）\n    } MIX(m); }',
-             '        if (lm >> i & 1u) MIX(ubo_len_bytes(5, i));   // 同图形：只有学过的槽（见 ubo_len_mask）\n    } MIX(m & 0); }', 1, 'changed CS constant-buffer use recompiles'),   # 不写 (void)m;：紧跟 for 体右括号同一行的普通语句，clang 21 判 -Wmisleading-indentation，-Werror 下变异体编不过（变异要红在判据上，不能红在编译）
-            ('cs-unaligned-omitted', 'rp_S.ssbo[5][i].addr % pc->storage_buffer_offset_alignment) un = 1; MIX(un);',
-             'rp_S.ssbo[5][i].addr % pc->storage_buffer_offset_alignment) un = 1; MIX(un & 0);', 1, 'unaligned CS storage address recompiles'),
-            ('cs-pool-omitted', 'MIX(rp_S.tex_pool_n); MIX(rp_S.samp_pool_n); MIX(rp_S.tex_base);',
+            ('cs-ubo-use-omitted', '        if (lm >> i & 1u) MIX(ubo_len_bytes(S, 5, i));   // 同图形：只有学过的槽（见 ubo_len_mask）\n    } MIX(m); }',
+             '        if (lm >> i & 1u) MIX(ubo_len_bytes(S, 5, i));   // 同图形：只有学过的槽（见 ubo_len_mask）\n    } MIX(m & 0); }', 1, 'changed CS constant-buffer use recompiles'),
+            ('cs-unaligned-omitted', 'S->ssbo[5][i].addr % pc->storage_buffer_offset_alignment) un = 1; MIX(un);',
+             'S->ssbo[5][i].addr % pc->storage_buffer_offset_alignment) un = 1; MIX(un & 0);', 1, 'unaligned CS storage address recompiles'),
+            ('cs-pool-omitted', 'MIX(S->tex_pool_n); MIX(S->samp_pool_n); MIX(S->tex_base);',
              'MIX(0);', 1, 'CS pool size update recompiles'),
-            ('cs-combined-omitted', 'MIX(combined_fact_sig(5));', '(void)0;', 1, 'changed CS texture fact recompiles'),
-            ('cs-separate-omitted', 'MIX(sep_fact_sig(5));', '(void)0;', 1, 'changed CS separate texture fact recompiles'),
+            ('cs-combined-omitted', 'MIX(combined_fact_sig(S, 5));', '(void)0;', 1, 'changed CS texture fact recompiles'),
+            ('cs-separate-omitted', 'MIX(sep_fact_sig(S, 5));', '(void)0;', 1, 'changed CS separate texture fact recompiles'),
             ('cs-separate-generation-omitted', 'const uint64_t sg = rp_tex_sep_gen[st], rg = rp_tex_reg_gen();',
              'const uint64_t sg = st == 5 ? 0 : rp_tex_sep_gen[st], rg = rp_tex_reg_gen();', 1, 'changed CS separate texture fact recompiles'),
             # 图形 / 计算共用的快表（#1146）：桶数退回 512，「同一旧桶里的 5 个键共存」必须变红；收尾不释放表，「会话收尾释放」必须变红；
@@ -1260,15 +1314,15 @@ void main() {{
             # 高槽（c2 字 72–86）事实、签名与图像优先：撤掉任一处，对应断言必须变红
             ('high-facts-withdraw', 'for (int slot = 0; slot < 8; slot++) {\n            long id = handles[slot]',
              'for (int slot = 0; slot < 0; slot++) {\n            long id = handles[slot]', 1, 'high-slot texture fact'),
-            ('high-signature-withdraw', 'MIX(graphics_high_fact_sig(st));', '(void)st; (void)graphics_high_fact_sig;', 1,
+            ('high-signature-withdraw', 'MIX(graphics_high_fact_sig(S, st));', '(void)st; (void)graphics_high_fact_sig;', 1,
              'high-slot image precedence invalidates identity'),
-            ('high-image-precedence-withdraw', 'rp_S.img[st][slot] ? rp_S.img[st][slot] : rp_S.tex[st][32 + slot]',
-             'rp_S.tex[st][32 + slot]', 1, 'high-slot image precedence invalidates identity'),
+            ('high-image-precedence-withdraw', 'S->img[st][slot] ? S->img[st][slot] : S->tex[st][32 + slot]',
+             'S->tex[st][32 + slot]', 1, 'high-slot image precedence invalidates identity'),
             # 会话重置清空事实复用的别名表与依赖索引（rp_shader_reset → fact_cache_reset）
             ('fact-reset-withdraw', '    fact_cache_reset();', '    (void)fact_cache_reset;', 1, 'reset clears aliases and dependency index'),
             # 只有活动阶段的 UBO 使用进图形请求事实（不活动阶段的 UBO 不改身份）
-            ('inactive-ubo-withdraw', 'for (int st = 0; st < nst; st++) if (stages & (1u << st)) {\n        uint32_t m = 0;\n        const uint16_t lm = ubo_len_mask(st);',
-             'for (int st = 0; st < 6; st++) {\n        uint32_t m = 0;\n        const uint16_t lm = ubo_len_mask(st);', 1,
+            ('inactive-ubo-withdraw', 'for (int st = 0; st < nst; st++) if (stages & (1u << st)) {\n        uint32_t m = 0;\n        const uint16_t lm = ubo_len_mask(S, st);',
+             'for (int st = 0; st < 6; st++) {\n        uint32_t m = 0;\n        const uint16_t lm = ubo_len_mask(S, st);', 1,
              'inactive stage UBO keeps graphics identity'),
             ('alias-bg-fact-mask-omitted', 'if (!compute && e && !e->failed && !(rec->stage_mask & 0x18u)) e->fact_ok = (uint8_t)fact_cache_mask(bytes, len, &e->prog, e->fact_mask, &e->fact_probes);',
              '(void)0;', 1, 'alias fact-bg[on] s2: identity differing only in an unread texture fact reuses the program'),
@@ -1495,8 +1549,14 @@ void main() {{
         env.update(S2A_COMPUTE_WARM='0', S2A_DIRECT_CACHE_DIR=str(cache_off))
         cs_off = run('test-compute-warm-off', original, args=('--compute-warm-off',), env=env)
         sys.stdout.write(cs_off.stdout); sys.stderr.write(cs_off.stderr)
+    with tempfile.TemporaryDirectory(prefix='compute-peek-', dir=out) as td:   # 首遇推演·计算：上一局存进跨局缓存，下一局推演后台取
+        (Path(td) / 'manifest').mkdir(); (Path(td) / 'cache').mkdir()
+        env = dict(os.environ, S2A_PW_TEST_DIR=str(Path(td) / 'manifest'), S2A_DIRECT_CACHE_DIR=str(Path(td) / 'cache'))
+        env.pop('S2A_COMPUTE_WARM', None)
+        cpeek = run('test-compute-peek', original, args=('--compute-peek',), env=env)
+        sys.stdout.write(cpeek.stdout); sys.stderr.write(cpeek.stderr)
     return (result.returncode or live_rc or gsl.returncode or spo.returncode or spo_off.returncode or lfact.returncode or lfact_off.returncode or csl2.returncode or off.returncode or fact_off.returncode or
-            fact_default.returncode or on.returncode or cs_off.returncode)
+            fact_default.returncode or on.returncode or cs_off.returncode or cpeek.returncode)
 
 if __name__ == '__main__':
     raise SystemExit(main())

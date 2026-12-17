@@ -14104,6 +14104,8 @@ static void t_view_holder_tags(void) {
     nvn_be_reg_tex(5, &a, NULL);   // 登记纪元变了：缓存里那张池快照过期（还没被同键重建替掉）
     nvn_be_view_census(line, sizeof line);
     CHECK(strstr(line, "stale=1/8 ") != NULL);
+    { char l2[400]; int nvn_be_view_census_try(char *, size_t);   // 定时线程用的不等锁版本：锁空闲时读数与等锁版本逐字相同
+      CHECK(nvn_be_view_census_try(l2, sizeof l2) == 1 && !strcmp(l2, line)); }
     nvn_be_view_census_request(); rp_view_pin_begin(); rp_view_pin_end();   // 后端请求后，下一个窗口结束时在锁外报（不自锁死）
     nvn_be_unreg_tex_range(0, 8);
     nvn_be_tex_release(&a); nvn_be_tex_release(&b);

@@ -145,8 +145,8 @@ mutations = {
  '-neg-rec-cap': ('if (g_prs_bytes + nb > g_prs_cap) { why = 2; b = NULL; }', 'if (0) { why = 2; b = NULL; }'),
  # 空闲不封顶
  '-neg-rec-keep': ('if (!g_prs_closed && rs->bytes <= g_prs_idle_cap) {', 'if (!g_prs_closed) {'),
- # 字节估算不乘每项字节数（只数了描述符项数）→ 账上的字节和估算公式对不上，封顶也就失准
- '-neg-rec-bytes': ('return bytes < PRS_GROUP_MIN_BYTES ? PRS_GROUP_MIN_BYTES : bytes;', '(void)bytes; return n < PRS_GROUP_MIN_BYTES ? PRS_GROUP_MIN_BYTES : n;'),
+ # 字节估算按每类单价少算一半 → 账上的字节和估算公式对不上，封顶也就失准（610d529cb 起按类型单价算，原变异的 n 已不在）
+ '-neg-rec-bytes': ('bytes += (uint64_t)l->b[i].count * desc_bytes((VkDescriptorType)l->b[i].type);', 'bytes += (uint64_t)l->b[i].count * desc_bytes((VkDescriptorType)l->b[i].type) / 2;'),
  # 淘汰挑了空闲串里最新放回的、不是最久没用的 → 留下的是老组
  '-neg-rec-lru': ('    struct pool_rs *rs = ob->free[0];\n    memmove(ob->free, ob->free + 1, (size_t)(ob->nfree - 1) * sizeof *ob->free);\n    ob->nfree--;',
                   '    struct pool_rs *rs = ob->free[ob->nfree - 1];\n    ob->nfree--;'),
@@ -154,6 +154,8 @@ mutations = {
  '-neg-rec-global': ('if (b->nfree && (!ob || b->free[0]->seq < ob->free[0]->seq)) ob = b;', 'if (b->nfree && !ob) ob = b;'),
  # 向驱动新建放不下时不淘汰空闲组（别的布局占着空闲组也直接退回老路径）
  '-neg-rec-evict-take': ('for (struct pool_rs *ev; g_prs_bytes + nb > g_prs_cap && (ev = prs_evict_oldest_locked()); ) { ev->next = dead; dead = ev; }', ';'),
+ # 到封顶不改用别的布局的空闲组（淘汰 = 真删再真建，真机 12-17 末段每秒建删几十个大池）
+ '-neg-rec-xlay': ('(rs = prs_xlay_take_locked(b, xs, xn))) xlay = 1;', '(rs = 0 ? prs_xlay_take_locked(b, xs, xn) : NULL)) xlay = 1;'),   # 留着引用：-Werror 下未用的 static 函数编不过
  # 放回空闲串时空闲超封顶不淘汰（空闲越攒越多）
  '-neg-rec-evict-rel': ('for (struct pool_rs *ev; g_prs_idle_bytes + rs->bytes > g_prs_idle_cap && (ev = prs_evict_oldest_locked()); ) { ev->next = dead; dead = ev; }', ';'),
  # 缺省空闲封顶又设回总量的一半 → 一帧用到的组一起放回空闲串，比一帧的用量还小（真机重场景每帧淘汰 14–30 组又新建）；缺省封顶读数对不上
@@ -168,7 +170,8 @@ cmutations = {
  '-neg-memo-miss': ('if (m->h1 != h1[set] || m->h2 != h2[set] || m->dsl != p->dsl[set]) continue;', 'if ((pool_dirty >> set & 1) || m->h1 != h1[set] || m->h2 != h2[set] || m->dsl != p->dsl[set]) continue;'),
  # 开关 nvk_pool_memo=0 不起作用
  '-neg-memo-flag': ('(g_pmemo_cur && !pool_fb)', '(1 && !pool_fb)'),
- # 整池组的键里不放这一笔的普通绑定 → 换了输出缓冲却命中旧组，第二块输出缓冲没人写
+ # 整池组的键里不放这一笔的普通绑定 → 换了输出缓冲却命中旧组，第二块输出缓冲没人写。只在老布局（整池和输出缓冲同组）下有这个缺陷：
+ #   整池组独立（05b139286）后整池组里没有普通绑定，这条变异在缺省档落空，所以这一条在 S2A_TEST_POOL_MAXSETS=5 档跑（见下面 maxsets_runs）
  '-neg-memo-binding': ('for (int k = 0; k < 5; k++) { h1[set] = (h1[set] ^ v[k])', 'for (int k = 0; k < 5 && !(pool_dirty >> set & 1); k++) { h1[set] = (h1[set] ^ v[k])'),
  # 开关 nvk_pool_rec=0 不起作用
  '-neg-rec-flag': ('const int rec = g_prs_cur && pool_dirty &&', 'const int rec = 1 && pool_dirty &&'),
@@ -191,8 +194,18 @@ fi
 if [ -n "$mode" ] && [ "$mode" != -neg-inc-delta ]; then export S2A_TEST_POOL_BASE_MUTATION=1; fi
 export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
 set +e
-ASAN_OPTIONS=detect_leaks=0 VK_DRIVER_FILES="$icd" VK_LAYER_PATH="$layer" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation timeout 120 "$out/test" "$out" 2>&1 | tee "$out/run.log"
-rc=${PIPESTATUS[0]}
+# 缺省档按设备真上限跑；老布局档（假报 maxBoundDescriptorSets=5：整池和普通绑定同组，上限 < 6 的真设备走这条）另跑一遍。
+#   负对照只跑它要证的那一档：-neg-memo-binding 只在老布局有意义，其余按缺省档
+case "$mode" in
+    -neg-memo-binding) maxsets_runs=(5) ;;
+    '') maxsets_runs=(0 5) ;;
+    *) maxsets_runs=(0) ;;
+esac
+rc=0; : > "$out/run.log"
+for maxsets in "${maxsets_runs[@]}"; do
+    S2A_TEST_POOL_MAXSETS=$maxsets ASAN_OPTIONS=detect_leaks=0 VK_DRIVER_FILES="$icd" VK_LAYER_PATH="$layer" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation timeout 120 "$out/test" "$out" 2>&1 | tee -a "$out/run.log"
+    r=${PIPESTATUS[0]}; [ "$r" -eq 0 ] || rc=$r
+done
 set -e
 if [ -n "$mode" ]; then
     [ "$rc" -ne 0 ] || { echo "mutation $mode unexpectedly passed" >&2; exit 1; }
@@ -227,7 +240,8 @@ if [ -n "$mode" ]; then
         -neg-rec-bytes) expected='pool rec bytes: total/idle bytes expected' ;;
         -neg-rec-lru) expected='pool rec lru keeps second' ;;
         -neg-rec-global) expected='pool rec global lru evict: total/idle/bytes/evicted expected' ;;
-        -neg-rec-evict-take) expected='pool rec cross evict small: need/memohit/oldnew/elems/rec-hit/miss/new/fallback expected 1/0/0/128/0/0/1/0' ;;
+        -neg-rec-evict-take) expected='pool rec cross evict big: need/memohit/oldnew/elems/rec-hit/miss/new/fallback expected 2/1/0/132/0/0/1/0' ;;
+        -neg-rec-xlay) expected='pool rec cross reuse small: need/memohit/oldnew/elems/rec-hit/miss/new/fallback expected 1/0/0/128/0/0/0/0' ;;
         -neg-rec-evict-rel) expected='pool rec lru: total/idle/bytes/evicted expected 2/2/' ;;
         -neg-rec-default-half) expected='pool rec default caps: total/idle caps expected 384 MB/equal' ;;
         -neg-rec-keep-half) expected='pool rec steady frame 2+: need/memohit/oldnew/elems/rec-hit/miss/new/fallback expected 3/0/0/0/3/0/0/0' ;;
