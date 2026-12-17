@@ -44,11 +44,12 @@ static int declare(double period_ms, double comp_ms) {
 // 本线程状态（每条调它的线程各一份）
 static __thread struct { uint64_t last; double win[GAL_RT_WIN]; int n; double comp, period; int low_n; } t_rt;
 gal_rt_stat_t g_rt_stat;
+uint64_t (*gal_rt_test_clock)(void);
 
 // 每帧调一次（调用线程即被声明的线程）：period_ms = 这一帧的帧周期（0 = 不知道，跳过）
 void gal_rt_tick(double period_ms) {
     if (!gal_rt_on() || period_ms <= 0) return;
-    uint64_t c = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+    uint64_t c = gal_rt_test_clock ? gal_rt_test_clock() : clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
     // 周期变了（30 ↔ 60 帧）：按已声明的计算量（第一次 2 ms 起步）立即重声明，不等下一个窗口
     if (t_rt.period != period_ms) {
         double comp = t_rt.comp > 0 ? t_rt.comp : 2.0; if (comp > period_ms * 0.9) comp = period_ms * 0.9;
