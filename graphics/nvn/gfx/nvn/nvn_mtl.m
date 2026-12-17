@@ -5608,16 +5608,7 @@ static uint64_t span_hash(const uint8_t *m, size_t n) {
 //   unmapped — reading it directly faults once per load into the far-fault emulation, or stops the game where an access cannot be emulated. Read the shadow instead (s2a_far_g2h, the
 //   one address map). Valid for a span inside one host page (a GOB, a page_span piece): the shadow's 2 MiB blocks are page-aligned. Outside the far region the guest address is the host's
 static const uint8_t *host_rd(const uint8_t *g) { const uint8_t *h = s2a_far_g2h((uint64_t)(uintptr_t)g); return h ? h : g; }
-// 宿主能读的存储字节数（#819）：普通池里的贴图截到池尾。按稀疏规则排布的贴图（SPARSE 标志、整页对齐）放进比它小的普通池时，算出的存储（64 KB）越过池尾，
-//   越过的那段是补齐、游戏从不放数据，真机 GPU 也只读贴图真用到的地址；按全长读（逐页哈希 / 写保护 / GPU 去混排源）会读进池后没映射的内存，iPad 上 SIGBUS
-//   （贴图 64×64 ASTC 4×4 7 级、存储 +65536、池 8192）。稀疏池（按页表取）与不在池里的照旧
-int nvn_sparse_pool(const void *pool);
-static uint64_t tex_rd_size(const tex_t *t) {
-    if (!t->pool || !t->pool->mem || nvn_sparse_pool(t->pool)) return t->L.size;
-    const uint8_t *end = t->pool->mem + t->pool->size;
-    if ((const uint8_t *)t->mem < t->pool->mem || (const uint8_t *)t->mem >= end) return t->L.size;
-    return MIN(t->L.size, (uint64_t)(end - (const uint8_t *)t->mem));
-}
+// 宿主能读的存储字节数 tex_rd_size：nvn_obj.h（读 / 写游戏内存里贴图存储的统一长度入口）
 // [p, p + n) 从起点算起连续可读的字节数（vm_region_64 逐段问：遇到空洞或不可读的段就停）。#b5a081：不在池里的贴图存储尾巴可能没映射
 static uint64_t mem_readable(const void *p, uint64_t n) {
     vm_address_t a = (vm_address_t)(uintptr_t)p, e = a + n, cur = a;   // vm_region_64（iOS SDK 的 mach_vm.h 不可用）
@@ -6926,11 +6917,11 @@ static int tex_guest_order(const tex_t *t, id<MTLTexture> base) {
 // Inf / NaN of 6.87 M. Every level and face is drawn over that same frame, and still the exposure locked white: 25 runs on the Mac, all 15 that locked had that fill, none of the 10
 // that did not (the array landed on fresh memory, all zero). Bytes earlier GPU textures covered are left out by gpw_stale already; these no texture had ever covered.
 // No finite float image data holds these encodings, so such storage is not taken as initial content (DM_NVN_NONFINITE_FILL=1 takes it as before, A/B only)
-static int fill_nonfinite(const tex_t *t, const uint8_t *p, id<MTLTexture> mt) {   // p: the bytes the fill would take (the storage, or its copy with the stale runs zeroed)
-    int pf = (int)mt.pixelFormat; uint64_t n;
-    if (pf == MTLPixelFormatRG11B10Float) { n = t->L.size / 4; for (uint64_t i = 0; i < n; i++) { uint32_t v; memcpy(&v, p + i * 4, 4); if (((v >> 6) & 31) == 31 || ((v >> 17) & 31) == 31 || ((v >> 27) & 31) == 31) return 1; } }
-    else if (pf == MTLPixelFormatRGBA16Float || pf == MTLPixelFormatRG16Float || pf == MTLPixelFormatR16Float) { n = t->L.size / 2; for (uint64_t i = 0; i < n; i++) { uint16_t v; memcpy(&v, p + i * 2, 2); if (((v >> 10) & 31) == 31) return 1; } }
-    else if (pf == MTLPixelFormatRGBA32Float || pf == MTLPixelFormatRG32Float || pf == MTLPixelFormatR32Float) { n = t->L.size / 4; for (uint64_t i = 0; i < n; i++) { uint32_t v; memcpy(&v, p + i * 4, 4); if (((v >> 23) & 255) == 255) return 1; } }
+static int fill_nonfinite(const tex_t *t, const uint8_t *p, uint64_t len, id<MTLTexture> mt) {   // p: the bytes the fill would take (the storage up to tex_rd_size, or its copy with the stale runs zeroed); len: how many
+    int pf = (int)mt.pixelFormat; uint64_t n; (void)t;
+    if (pf == MTLPixelFormatRG11B10Float) { n = len / 4; for (uint64_t i = 0; i < n; i++) { uint32_t v; memcpy(&v, p + i * 4, 4); if (((v >> 6) & 31) == 31 || ((v >> 17) & 31) == 31 || ((v >> 27) & 31) == 31) return 1; } }
+    else if (pf == MTLPixelFormatRGBA16Float || pf == MTLPixelFormatRG16Float || pf == MTLPixelFormatR16Float) { n = len / 2; for (uint64_t i = 0; i < n; i++) { uint16_t v; memcpy(&v, p + i * 2, 2); if (((v >> 10) & 31) == 31) return 1; } }
+    else if (pf == MTLPixelFormatRGBA32Float || pf == MTLPixelFormatRG32Float || pf == MTLPixelFormatR32Float) { n = len / 4; for (uint64_t i = 0; i < n; i++) { uint32_t v; memcpy(&v, p + i * 4, 4); if (((v >> 23) & 255) == 255) return 1; } }
     return 0;
 }
 #include "nvn_texture_storage.inc"
@@ -7495,11 +7486,12 @@ static int tex_init_fill(const tex_t *t, id<MTLTexture> mt) {
         for (int i = 0; i < nr; i++) memset(masked + runs[2 * i], 0, runs[2 * i + 1] - runs[2 * i]);
         src = masked;
     }
-    if (!(masked ? mem_any(src, t->L.size) : mem_any_touched(src, t->L.size))) { free(masked); free(runs); return 0; }   // 游戏内存直接判：不读未触碰页（mem_any_touched）
+    uint64_t srclen = masked ? t->L.size : tex_rd_size(t);   // 直接读游戏内存时截到池尾（存储越过池尾，诊断#dc0920 同类）
+    if (!(masked ? mem_any(src, srclen) : mem_any_touched(src, srclen))) { free(masked); free(runs); return 0; }   // 游戏内存直接判：不读未触碰页（mem_any_touched）
     // CPU_NO_ACCESS only: the game cannot have written such a pool's bytes as data, so an Inf / NaN there is leftover (Splatoon 3). A CPU-writable pool's bytes may be the
     //   game's own initial data, NaN included (a sentinel in a data texture): taken as they are, only the ledger's stale runs above are dropped
     if (no_cpu) { static int old = -1; if (old < 0) { const char *e = getenv("DM_NVN_NONFINITE_FILL"); old = e && atoi(e) == 1; }
-        if (!old && fill_nonfinite(t, src, mt)) { free(masked); free(runs); static uint64_t nf; uint64_t k = ++nf; if (k <= 4 || !(k & (k - 1)) || t->L.size >= (1u << 20)) MLOG("initial content: ser=%llu %ux%ux%u format %#x not taken from its storage: it holds Inf / NaN (left in a CPU_NO_ACCESS pool), zero instead (%llu so far)",
+        if (!old && fill_nonfinite(t, src, srclen, mt)) { free(masked); free(runs); static uint64_t nf; uint64_t k = ++nf; if (k <= 4 || !(k & (k - 1)) || t->L.size >= (1u << 20)) MLOG("initial content: ser=%llu %ux%ux%u format %#x not taken from its storage: it holds Inf / NaN (left in a CPU_NO_ACCESS pool), zero instead (%llu so far)",
                                                                                             (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, (unsigned long long)k); return 0; } }
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     id<MTLTexture> up = masked ? pkg_upload_from(t, mt, masked) : pkg_upload(t, NULL, mt, NULL, NULL, 0);
@@ -7804,7 +7796,7 @@ static int tex_cpu_content(const tex_t *t) {
     if (gpu) return 0;
     // Queued pool-buffer writes are newer than the CPU snapshot (texture relocation).
     if (g_cb && (pend_hits((uint64_t)t->mem, t->L.size) || sbw_hits((uint64_t)t->mem, (uint64_t)t->mem + t->L.size) || gw_live((uint64_t)t->mem, (uint64_t)t->mem + t->L.size))) return 0;
-    if (!mem_any_touched(t->mem, t->L.size)) return 0;
+    if (!mem_any_touched(t->mem, tex_rd_size(t))) return 0;
     if (unc) { uint64_t ser = t->serial; pthread_mutex_lock(&g_cpu_tex_mu); nvn_hm_put(&g_cpu_unc, &ser, (void *)t->pool); pthread_mutex_unlock(&g_cpu_tex_mu); }
     static uint64_t n[2]; if (n[unc]++ < 4) MLOG("texture written by the CPU before its first use ser=%llu %ux%ux%u format %#x%s pool flags %#x: uploaded from its storage, re-uploaded when it changes (%llu so far)",
                                          (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, unc ? " (uncompressed, in a pool the GPU has not written)" : "", t->pool->flags, (unsigned long long)n[unc]);
@@ -8183,7 +8175,7 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct, int initial_clear) {
             static uint64_t n; if (!seen && (n++ < 40 || n % 600 == 0)) { if (nl < 64) last[nl++] = t->serial; else last[n % 64] = t->serial;
                 uint64_t nz = 0; if (t->mem && t->L.size <= (64u << 20)) { uint8_t *m = t->mem, *part = NULL;   // non-zero bytes in guest memory: content the CPU wrote (a sparse pool's texture through its page table)
                     if (t->pool && nvn_sparse_pool(t->pool) && (part = malloc(t->L.size))) { nvn_sparse_copy(t->pool, part, (uint64_t)(uintptr_t)t->mem, t->L.size); m = part; }
-                    for (uint64_t i = 0; i < t->L.size; i++) nz += m[i] != 0;
+                    for (uint64_t i = 0, e = part ? t->L.size : tex_rd_size(t); i < e; i++) nz += m[i] != 0;
                     free(part); }
                 MLOG("TEXINFO all=%d ser=%llu swizzled=%d has_layout=%d mem=%p pool=%p(%#x) off=%#llx target=%d format=%#x flags=%#x samples=%d %ux%ux%u levels=%u stride=%u block_h=%d storage %llu bytes non-zero %llu",
                      any, (unsigned long long)t->serial, packaged, t->has_layout, t->mem, t->pool, t->pool ? t->pool->flags : 0, (unsigned long long)t->off, t->d.target, t->d.format, t->d.flags, t->d.samples,
@@ -8279,7 +8271,7 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct, int initial_clear) {
                         }
                         if (up && g_snap_newtex_log > 0) { g_snap_newtex_log--; MLOG("即时存档诊断：预排布贴图按页补传 ser=%llu %ux%u 格式 %#x 矩形 %d 个", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, (int)L.n); }
                         if (!up || !pkg_upload_rects(t, pk->tex, &L)) { pk->stamp = st; pk->seen = nvn_dirty_now(); clean = 1; if (up) g_pkg_partial++; else g_pkg_gpu_kept++; g_ser_gen++;
-                            if (dirtycheck()) pk->hash = full_hash(t->mem, t->L.size); }   // the check's reference: guest memory as now accepted (pages left to the GPU differ on purpose)
+                            if (dirtycheck()) pk->hash = full_hash(t->mem, tex_rd_size(t)); }   // the check's reference: guest memory as now accepted (pages left to the GPU differ on purpose)
                         free(L.r);
                     }
                 }
@@ -8288,7 +8280,7 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct, int initial_clear) {
             if (clean && atomic_load_explicit(&g_up_lost_n, memory_order_relaxed) && up_lost_take(pk->tex)) { clean = 0; lost = 1; uint64_t k = atomic_load(&g_up_lost_redo); if (k <= 3 || !atomic_load(&g_up_lost_n)) MLOG("re-uploading a texture whose upload was dropped ser=%llu (%llu in total, %d left in the record)", (unsigned long long)t->serial, (unsigned long long)k, atomic_load(&g_up_lost_n)); }
             if (pk->stex && nvn_stex_pending((nvn_stex *)pk->stex)) clean = 0;   // 上次同步超预算留下的块
             if (clean) {
-                if (dirtycheck() && !pk->sparse && full_hash(t->mem, t->L.size) != pk->hash && !g_pkg_miss++)
+                if (dirtycheck() && !pk->sparse && full_hash(t->mem, tex_rd_size(t)) != pk->hash && !g_pkg_miss++)
                     MLOG("【红】 dirty-page miss: texture ser=%llu pool content changed but was not detected", t->serial);
                 return pk->view ? pk->view : pk->tex;
             }
@@ -8303,7 +8295,7 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct, int initial_clear) {
             if (pk->spare) { pthread_mutex_lock(&g_mu); uint64_t done = g_done; pthread_mutex_unlock(&g_mu); if (pk->spare_fence <= done && pk->spare.usage == pk->tex.usage) reuse = pk->spare; }
             if (dirtycheck() && !pk->sparse) {   // DM_NVN_DIRTYCHECK diagnostic: a re-upload whose bytes equal the last upload's = dirty pages without a content change (S2Arm 10-25 Mario Kart 8: 72,234 re-uploads)
                 static uint64_t n, same, same_b; static uint32_t big_w, big_h; static uint64_t big_b, big_ser; n++;
-                if (full_hash(t->mem, t->L.size) == pk->hash) { same++; same_b += t->L.size; if (t->L.size > big_b) { big_b = t->L.size; big_ser = t->serial; big_w = t->d.width; big_h = t->d.height; } }
+                if (full_hash(t->mem, tex_rd_size(t)) == pk->hash) { same++; same_b += t->L.size; if (t->L.size > big_b) { big_b = t->L.size; big_ser = t->serial; big_w = t->d.width; big_h = t->d.height; } }
                 if (n % 2000 == 0) MLOG("[diag] packaged texture re-uploads: %llu, of which bytes unchanged since the last upload %llu (%.1f MB); largest unchanged ser=%llu %ux%u %.1f MB",
                                         (unsigned long long)n, (unsigned long long)same, same_b / 1048576.0, (unsigned long long)big_ser, big_w, big_h, big_b / 1048576.0);
             }
@@ -8324,7 +8316,7 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct, int initial_clear) {
                 if (pk->sparse) sparse_view(pk, t);
                 zb_report(t, pk->sparse ? (unsigned)pk->vbase : 0, "re-upload");
                 if (g_snap_newtex_log > 0) { g_snap_newtex_log--; MLOG("即时存档诊断：预排布贴图整张重传 ser=%llu %ux%u 格式 %#x 池 %p+%#llx", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, (void *)t->pool, (unsigned long long)t->off); }
-                pk->spare = old; pk->spare_fence = g_fence + 1; g_ser_gen++; pk->stamp = st; pk->vgen = pk->vseen = vg; pk->span = nvn_dirty_span(t->mem, t->L.size); pk->seen = nvn_dirty_now(); g_pkg_reuploads++; if (dirtycheck() && !pk->sparse) pk->hash = full_hash(t->mem, t->L.size); }
+                pk->spare = old; pk->spare_fence = g_fence + 1; g_ser_gen++; pk->stamp = st; pk->vgen = pk->vseen = vg; pk->span = nvn_dirty_span(t->mem, t->L.size); pk->seen = nvn_dirty_now(); g_pkg_reuploads++; if (dirtycheck() && !pk->sparse) pk->hash = full_hash(t->mem, tex_rd_size(t)); }
             return pk->view ? pk->view : pk->tex;
         }
         pk = [NvPkg new];
@@ -8338,7 +8330,7 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct, int initial_clear) {
             initial_clear && !have && vpkg && !t->has_layout && !cpuw && !g_snap_ghost_pend.n);   // 大稀疏贴图（Switch 2、Metal 4）：放置式块管理（nvn_stex.inc）
         if (!pk->tex) { free(gr); return nil; }
         pk->span = nvn_dirty_span(t->mem, t->L.size);
-        pk->seen = nvn_dirty_now(); g_pkg_uploads++; if (dirtycheck() && !pk->sparse) pk->hash = full_hash(t->mem, t->L.size);
+        pk->seen = nvn_dirty_now(); g_pkg_uploads++; if (dirtycheck() && !pk->sparse) pk->hash = full_hash(t->mem, tex_rd_size(t));
         if (pk->sparse) sparse_view(pk, t);
         zb_report(t, pk->sparse ? (unsigned)pk->vbase : 0, "upload");
         tex_put(t->serial, pk);

@@ -1,6 +1,6 @@
 // #819：按稀疏规则排布（SPARSE 标志、整页对齐）的贴图放进比它小的普通池，算出的存储越过池尾；上传时逐页哈希 / 写保护 / 去混排源按全长读，读进池后没映射的内存，iPad 上 SIGBUS。
 //   tex_rd_size 把宿主读的长度截到池尾。期望手写：① 64 KB 的贴图在 8 KB 池头 → 可读 8192、页数 = 8192 跨的宿主页数、逐页哈希不碰池后的不可访问页；
-//   ② 池内、没越界 → L.size；③ 没有池 → L.size；④ 贴图起点不在这个池里 → L.size；⑥ 宽屏量测的内容哈希同样只读池内（诊断#dc0920）；⑦ 不在池里且读不全的不算内容哈希。不起 GPU，只测纯函数
+//   ② 池内、没越界 → L.size；③ 没有池 → L.size；④ 贴图起点不在这个池里 → L.size；⑥ 宽屏量测的内容哈希同样只读池内（诊断#dc0920）；⑦ 不在池里且读不全的不算内容哈希；⑧ 初始内容判 Inf / NaN（fill_nonfinite）只读池内（诊断#dc0920 同类清单）。⑧ 建一张 Metal 贴图只为取像素格式，其余是纯函数
 #include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <sys/mman.h>
 static unsigned checks, failures;
@@ -35,6 +35,17 @@ int main(void) { @autoreleasepool {
     { pool_t *keep = t.pool; t.pool = NULL;
       VERIFY(wd_flat_hash(&t, 1, 0) == 0, "⑦ 不在池里、存储读不全：不算内容哈希（0）");
       t.pool = keep; }
+    // ⑧ 初始内容判 Inf / NaN（fill_nonfinite，tex_init_fill 直接读游戏内存那一路）：长度由调用方给 tex_rd_size，只读池内 8192 字节。
+    //   期望手写：全 0 → 0（全是有限值）；池内最后 4 字节写成 R11G11B10F 的 R 指数全 1（0x7c0）→ 1。旧实现按 L.size（65536）读，读进池后不可访问页、进程直接崩
+    { id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+      MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG11B10Float width:4 height:4 mipmapped:NO];
+      id<MTLTexture> mt = dev ? [dev newTextureWithDescriptor:td] : nil;
+      VERIFY(mt != nil, "⑧ 前提：建出 RG11B10Float 贴图");
+      if (mt) { memset(m, 0, 8192);
+        VERIFY(fill_nonfinite(&t, m, tex_rd_size(&t), mt) == 0, "⑧ 池内全 0：不算 Inf / NaN，没读池后的不可访问页");
+        uint32_t nan = 0x7c0; memcpy(m + 8188, &nan, 4);
+        VERIFY(fill_nonfinite(&t, m, tex_rd_size(&t), mt) == 1, "⑧ 池内最后一个像素是 Inf：读到了（长度正好到池尾）");
+        memset(m, 0x5a, pg); } }
     t.L.size = 4096; VERIFY(tex_rd_size(&t) == 4096, "② 池内没越界：%llu（期望 4096）", (unsigned long long)tex_rd_size(&t));
     t.L.size = 65536; t.pool = NULL; VERIFY(tex_rd_size(&t) == 65536, "③ 没有池：%llu（期望 65536）", (unsigned long long)tex_rd_size(&t));
     pool_t other = {0}; uint8_t buf[64]; other.mem = buf; other.size = sizeof buf; t.pool = &other;
