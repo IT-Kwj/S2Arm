@@ -7755,6 +7755,8 @@ static void tex_cpu_mark(const tex_t *t, uintptr_t kind) {
     if (added) { pthread_mutex_lock(&g_smu); g_ser_gen++; pthread_mutex_unlock(&g_smu); }   // the texture IDs that resolve to it take the slow path, which now treats it as packaged (tex_by_id view_pkg)
 }
 void nvn_be_tex_cpu_written(const tex_t *t) { tex_cpu_mark(t, 1); }
+// 写改了的 GOB 由内容哈希判最新；写入与原字节相同的 GOB 这条路查不出（WriteTexels 写回同样的字节，少见）
+void nvn_be_tex_host_write(const tex_t *t, int done) { if (t && t->mem && t->L.size) { if (done) gpw_host_write_end(t->mem, t->L.size); else gpw_host_write_begin(t->mem, t->L.size); } }
 void nvn_be_tex_cpu_inferred(const tex_t *t) { tex_cpu_mark(t, 2); }
 static int tex_cpu_written(uint64_t serial) {
     pthread_mutex_lock(&g_cpu_tex_mu); int r = g_cpu_tex.n ? (int)(uintptr_t)nvn_hm_get(&g_cpu_tex, &serial) : 0; pthread_mutex_unlock(&g_cpu_tex_mu);

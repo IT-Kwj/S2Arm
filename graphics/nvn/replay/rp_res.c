@@ -1332,6 +1332,7 @@ static void mark_cpu(const tex_t *t, int inferred) {
     pthread_mutex_unlock(&g_rmu);
 }
 void nvn_be_tex_cpu_written(const tex_t *t) { mark_cpu(t, 0); }
+void nvn_be_tex_host_write(const tex_t *t, int done) { (void)t; (void)done; }   // 回放层落回按显式写作废块（gland_explicit），不需要写前后核对
 void nvn_be_tex_cpu_inferred(const tex_t *t) { mark_cpu(t, 1); }
 // 调试取证：这个序号的存储现在的归属（位 0 当 CPU 贴图、位 1 传过、位 2 GPU 写过、位 3 有存储），没建过 = 0
 int rp_tex_debug_state(uint64_t serial) {
