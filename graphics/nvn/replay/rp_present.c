@@ -614,6 +614,10 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
                              (unsigned long long)pf[RP_PERF_SPLIT_RESERVED], (unsigned long long)pf[RP_PERF_SUB_MID_EXHAUSTED]);
                     nvn_plat_log(NVN_PLAT_LOG_INFO, "present", msg);
                 }
+                if (pf[RP_PERF_JIT_ARM]) {   // 准时开工（nvk_jit_kick，安卓缺省开）：有预测的提交才打
+                    char jb[192]; snprintf(jb, sizeof jb, "分时（准时开工）：预测推迟首个交段 %.1f 次/帧、其中真推迟过 %.1f 次/帧",
+                                           (double)pf[RP_PERF_JIT_ARM] / f, (double)pf[RP_PERF_JIT_HELD] / f);
+                    nvn_plat_log(NVN_PLAT_LOG_INFO, "present", jb); }
                 { char sb[512]; const double cut_long = (double)pf[RP_PERF_P_CUT_LONG] / f, cut_idle = (double)pf[RP_PERF_SPLIT_PASS] / f;
                   snprintf(sb, sizeof sb, "分时（交段）：显卡空着时提早交 %.1f 段/帧（nvk_split_idle）、通道中间交 %.1f 段/帧（长遍 %.1f、空等 %.1f；被后端挡住 %.1f 次（借快照 %.1f / 变换反馈 %.1f / 其他 %.1f；形状 %.1f / 上限 %.1f / 中间值 %.1f））；显卡空等（CPU 侧估计）每帧：等游戏 %.1f、等回放 %.1f、交后端 %.1f 毫秒",
                            (double)pf[RP_PERF_SPLIT_IDLE] / f, cut_long + cut_idle, cut_long, cut_idle, (double)pf[RP_PERF_SPLIT_PASS_FB] / f,

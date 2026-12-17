@@ -56,7 +56,7 @@ struct occ_ev { uint32_t pos; uint32_t report; uint64_t addr; };   // 遮挡计�
 struct gw_ev { uint64_t pool_key, id, readback_plus_one; };   // 本段里 GPU 写进池的一段（rp_buf_gpu_write_note 的登记）
 struct sub { struct ts_segment *ts_head, *ts_current; uint32_t refs; /* 录制者/末段回调持一引用，每个 mid 回调另持一引用。 */
              struct post *p; int n, cap, nfx; /* nfx：p 里时间戳报告以外的条数 */ uint64_t t_commit, frame; struct occ_ev *oe; int noe, oecap; uint64_t fence; struct gw_ev *gw; int ngw, gwcap; uint64_t readback_bytes;
-    unsigned jit_slot, jit_bad, jit_kicked;   // 槽号从 1 开始，0 表示这次提交不参与预测
+    unsigned jit_slot, jit_bad, jit_kicked, jit_held;   // 槽号从 1 开始，0 表示这次提交不参与预测
     uint64_t jit_base, jit_draws, jit_limit, jit_rec, jit_gpu, jit_kick_ns;
     unsigned idle_cuts;   // 本次客体提交已用的空闲早交次数，随 sub 分配清零
     uint64_t *oc; uint32_t noc, occ_base; int gw_incomplete;   // oc：中途交过段的提交，各段的遮挡槽结果按整次提交的槽号攒在这里（没拆过为 NULL）；occ_base：最后一段的第一个槽号
@@ -287,12 +287,16 @@ static void jit_begin(struct sub *s, uint64_t base) {
         // 录制慢于执行时，推迟首个常规切点，留 2 毫秒余量。笔数超过上次的 1.5 倍便放行。
         s->jit_kick_ns = prev.rec - prev.gpu + 2000000ull;
         s->jit_limit = prev.draws + prev.draws / 2;
+        pf_add(RP_PERF_JIT_ARM, 1);
     }
 }
 #endif
 static int jit_hold(struct sub *s, uint64_t nd) {
     if (!s->jit_kick_ns || s->jit_kicked) return 0;
-    if (nd - s->jit_base <= s->jit_limit && now_ns() - g_sub_begin_ns < s->jit_kick_ns) return 1;
+    if (nd - s->jit_base <= s->jit_limit && now_ns() - g_sub_begin_ns < s->jit_kick_ns) {
+        if (!s->jit_held) { s->jit_held = 1; pf_add(RP_PERF_JIT_HELD, 1); }
+        return 1;
+    }
     s->jit_kicked = 1;
     return 0;
 }
