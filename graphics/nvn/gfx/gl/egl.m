@@ -367,7 +367,7 @@ GLB(eglSwapBuffers, EGLBoolean, EGLDisplay d, EGLSurface sf) { @autoreleasepool 
     int crop[4] = {0, 0, (int)s->ext_w, (int)s->ext_h}, part = s->ext_w && s->ext_h && (s->ext_w < s->w || s->ext_h < s->h);
     if (part) { static uint32_t lw, lh; if (lw != s->ext_w || lh != s->ext_h) { lw = s->ext_w; lh = s->ext_h; GLOG("上屏取窗口表面左下 %ux%u（游戏的 vi 层尺寸）", lw, lh); } }
     s->ext_w = s->ext_h = 0;
-    if (s->wid[s->cur]) { if (!part) crop[2] = crop[3] = 0; gl_wd_present(s->wid[s->cur], s->w, s->h, crop); part = crop[2] > 0 && crop[3] > 0; }   // 宽屏：裁剪按放宽换算（核心定出图范围）
+    if (s->wid[s->cur]) { if (!part) crop[2] = crop[3] = 0; gl_wd_present(s->wid[s->cur], s->w, s->h, crop, s->col[s->cur]); part = crop[2] > 0 && crop[3] > 0; }   // 宽屏：裁剪按放宽换算（核心定出图范围）
     s->ticket[s->cur] = mtl_present_ext(s->serial[s->cur], nvn_fps_period((s->interval ? s->interval : 1) / (double)nvn_be_fps_target()), (__bridge void *)gl_ev, v, part ? crop : NULL);
     s->cur = (s->cur + 1) % NSURF;
     GL_UNLOCK_SCOPE();   // 提交与交给上屏已做完：等上屏、按节拍睡都放开 GL 锁（之后只碰本表面与本线程的计数）

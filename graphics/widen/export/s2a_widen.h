@@ -210,8 +210,10 @@ typedef struct { int32_t left, right, top, bottom; float aspect_x, aspect_y; } s
 int s2a_widen_present(uint32_t tex, s2a_widen_crop *crop);
 // 原比例回退的反馈（上屏路径常驻采样，渲染路径线程调）：left_drawn / right_drawn = 出图两侧带本帧被游戏画到（按哨兵判，不按亮度）；
 // sig = 中间区 8 格各 4 位亮度（第 i 格在 4i 位），回退中它大变才重试放宽。纯 2D 帧连续 2 个样本两侧都没画到（只一侧没画到是关卡一端，不回退） → 之后 s2a_widen_present 返回 5
-// left_undrawn / right_undrawn：两侧带一半以上的点游戏根本没画到（哨兵还在）。3D 镜头帧只按它判回退（上屏收进中间 16:9，见 WidenSession.Crop3D）
-void s2a_widen_side_coverage(int left_drawn, int right_drawn, int left_undrawn, int right_undrawn, uint32_t sig);
+// left_undrawn / right_undrawn：两侧带一半以上的点游戏根本没画到（哨兵还在）。3D 镜头帧按它（两侧都没画到）或「一侧纯色直边」判回退（上屏收进中间 16:9，见 WidenSession.Crop3D）
+// edge_grid：两侧带的采样颜色（0xBBGGRR），左带 32 行 × 16 列、再右带 32 × 16，行优先、每行列 0 = 带的外沿；核心按 WidenSession.FlatEdge 判「一侧纯色直边」。可空
+// 返回 1 = 这个样本算「没铺满」（调用方补采一次，不等常规节拍）
+int s2a_widen_side_coverage(int left_drawn, int right_drawn, int left_undrawn, int right_undrawn, const uint32_t *edge_grid, uint32_t sig);
 // 本帧（或上一帧）是纯 2D 帧（像素正交按场景改写了，或原比例回退中本该改写）：1 = 是。调用方据此决定给哪张目标放哨兵、采不采两侧覆盖
 int s2a_widen_pure2d(void);
 

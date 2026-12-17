@@ -185,7 +185,7 @@ id<MTLTexture> gl_wd_sample(gl_wd_shadow *s, id<MTLTexture> level0, id<MTLTextur
 void gl_wd_drop(gl_wd_shadow *s, int lost);                                                  // 影子作废（重定义 / 上传 / 删；游戏栈上只挂起，开渲染遍时释放）；lost：画进去的内容因此丢
 gl_wd_shadow *gl_tex_wd(GLuint name);
 int gl_tex_dims(GLuint name, uint32_t *w, uint32_t *h);                                       // gl_tex.m：纹理当前采样起始级的宽高（没有 = 0）                                                        // gl_tex.m：纹理的附件影子（没有这个纹理 = NULL）
-void gl_wd_present(uint32_t id, uint32_t w, uint32_t h, int crop[4]);                        // 上屏裁剪按放宽换算
+void gl_wd_present(uint32_t tid, uint32_t w, uint32_t h, int crop[4], id<MTLTexture> mt);                          // 上屏裁剪按放宽换算
 
 // ---------- 着色器库（gl_prog.m 实现；库表格式见 translator/gl_shaders.py 文件头） ----------
 #include "gl_lib.h"

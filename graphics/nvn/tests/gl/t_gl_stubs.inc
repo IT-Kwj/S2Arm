@@ -54,7 +54,9 @@ int s2a_widen_present(uint32_t tex, s2a_widen_crop *c) { (void)tex; c->left = wk
 int s2a_widen_page_sides(int32_t cols[4]) { (void)cols; return 0; }   // 替身 draw 不出 PAGE_SIDES，不起原比例页
 int s2a_widen_report(char *buf, int cap) { if (cap > 0) buf[0] = 0; return 0; }
 // 原比例回退（widen_fallback.inc）：替身答「纯 2D 帧」、客体宽 = 放宽前的 1920，记下 GL 层交来的两侧覆盖样本
-int s2a_widen_pure2d(void) { return 1; }
+static int g_stub_pure2d = 1;   // 核心「本帧纯 2D」的桩答复（⑪c 改 0 = 3D 镜头帧）
+int s2a_widen_pure2d(void) { return g_stub_pure2d; }
 int s2a_widen_tex_guest_w(uint32_t id, int w) { (void)id; return w == 2346 ? 1920 : w; }
 static int g_cov_n, g_cov[4];   // 样本次数、最近一次的左画到 / 右画到（有内容）/ 左没画到 / 右没画到
-void s2a_widen_side_coverage(int l, int r, int ul, int ur, uint32_t sig) { (void)sig; g_cov_n++; g_cov[0] = l; g_cov[1] = r; g_cov[2] = ul; g_cov[3] = ur; }
+static uint32_t g_cov_grid[2 * 32 * 16]; static int g_cov_has_grid;   // 最近一次样本的两侧采样颜色（左带 32×16、再右带，每行列 0 = 外沿）
+int s2a_widen_side_coverage(int l, int r, int ul, int ur, const uint32_t *edge, uint32_t sig) { (void)sig; g_cov_has_grid = edge != NULL; if (edge) memcpy(g_cov_grid, edge, sizeof g_cov_grid); g_cov_n++; g_cov[0] = l; g_cov[1] = r; g_cov[2] = ul; g_cov[3] = ur; return 0; }

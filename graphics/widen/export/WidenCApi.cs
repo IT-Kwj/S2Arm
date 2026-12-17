@@ -291,7 +291,17 @@ namespace S2Arm.Gfx.Widen
         public static int Pure2D() { try { return s_s != null && s_s.Rewriter.Pure2DRecent ? 1 : 0; } catch (Exception e) { Err(e); return 0; } }
 
         [UnmanagedCallersOnly(EntryPoint = "s2a_widen_side_coverage")]
-        public static void SideCoverage(int leftDrawn, int rightDrawn, int leftUndrawn, int rightUndrawn, uint sig) { try { s_s?.SideCoverage(leftDrawn != 0, rightDrawn != 0, leftUndrawn != 0, rightUndrawn != 0, sig); } catch (Exception e) { Err(e); } }
+        public static int SideCoverage(int leftDrawn, int rightDrawn, int leftUndrawn, int rightUndrawn, uint* edgeGrid, uint sig)
+        {
+            try
+            {
+                if (s_s == null) return 0;
+                const int n = WidenSession.EdgeRows * WidenSession.EdgeCols;   // edgeGrid：左带 n 个、右带 n 个（各自列 0 = 外沿），可空
+                bool le = edgeGrid != null && WidenSession.FlatEdge(new ReadOnlySpan<uint>(edgeGrid, n)), re = edgeGrid != null && WidenSession.FlatEdge(new ReadOnlySpan<uint>(edgeGrid + n, n));
+                return s_s.SideCoverage(leftDrawn != 0, rightDrawn != 0, leftUndrawn != 0, rightUndrawn != 0, le, re, sig) ? 1 : 0;
+            }
+            catch (Exception e) { Err(e); return 0; }
+        }
 
         [UnmanagedCallersOnly(EntryPoint = "s2a_widen_shader")]
         public static int Shader(int stage, byte* useText, uint flags)

@@ -992,9 +992,10 @@ static uint64_t uvx_fill(NvShader *sh, int nvn_stage) {
 static void wd_present(const tex_t *t, int crop[4]) {   // 上屏：核心定下一帧的出图目标；裁剪按放宽换算（UI 模式不放宽，原样）
     atomic_store(&g_fit_pillar, 0);   // 满屏判据（nvn_mtl.m fit_*）的免判种类，同通用模式 nxgal_present_pillar：1 = 核心说这帧是 16:9 原比例页；2 = 核心说上屏贴图两侧是放宽内容画的（黑是游戏画的）；4 = 游戏自己出宽图（UI 模式）、这一帧全是 2D 合成（排版归游戏）
     if (wd_on() <= 0 || !t) return;
+    id<MTLTexture> pmt = tex_mtl(t);   // 锁外取（tex_mtl 拿 g_rmu）：3D 帧没放哨兵时原比例回退按它只采两侧颜色
     pthread_mutex_lock(&g_wd_mu);
     wd_flat_flush();   // 本帧核心点名的贴图一起量（按内容判横向细节）
-    if (t) wd_fb_present_tex(t->serial, t->d.width, t->d.height);
+    wd_fb_present_tex(t->serial, t->d.width, t->d.height, pmt, crop);   // crop = 游戏给的上屏范围（客体，宽高 0 = 整张）
     wd_p2_present();   // 原比例回退：交上次两侧覆盖样本、起这一帧的采样
     s2a_widen_crop c = {0, 0, 0, 0, 16, 9};
     if (crop[2] || crop[3]) { c.left = crop[0]; c.right = crop[0] + crop[2]; c.top = crop[1]; c.bottom = crop[1] + crop[3]; }

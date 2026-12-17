@@ -1020,7 +1020,10 @@ static int widen_case(gpa_t gpa) {
     //   每帧整幅清蓝（世界目标的清屏 alpha 挪成哨兵）再画一笔：视口 [200, 1720) 换算到 [244, 2102) → 两侧带 [0, 213) 与 [2133, 2346) 都没画到 → 样本报左右「没画到」；
     //   视口整宽 [0, 1920) → [0, 2346) 两侧都画到 → 样本报「画到」。样本每 30 次上屏一个、下次上屏交核心，按帧轮到为止（上限 40 / 80 帧）
     { glBindFramebuffer(0x8D40, 0); int n0 = g_cov_n;
-      for (int f = 0; f < 40 && g_cov_n == n0; f++) { glViewport(200, 0, 1520, 1080); glClearColor(0, 0, 1, 1); glClear(0x4000); glDrawArrays(4, 0, 6); eglSwapBuffers(dpy, sf); usleep(20000); }
+      //   视口给整宽、只用裁剪把这笔限在 [200, 1720)：上屏范围按表面画到的视口算（egl.m gl_surface_extent），视口收窄会把上屏范围也收成 1720 宽，
+      //   采样跟着上屏范围走（widen_fallback.inc wd_p2_present_rect），右带就落进画了的地方——那是另一种情形，这里要的是「整宽上屏、两侧都没画到」
+      for (int f = 0; f < 40 && g_cov_n == n0; f++) { glViewport(0, 0, 1920, 1080); glClearColor(0, 0, 1, 1); glClear(0x4000);
+          glEnable(0x0C11); glScissor(200, 0, 1520, 1080); glDrawArrays(4, 0, 6); glDisable(0x0C11); eglSwapBuffers(dpy, sf); usleep(20000); }
       CHECK(g_cov_n > n0 && g_cov[2] && g_cov[3] && !g_cov[0] && !g_cov[1], "⑪b 宽屏原比例回退：两侧放宽带都没画到 → GL 层交核心「左右都没画到」（样本 %d 个；画到 %d/%d、没画到 %d/%d）", g_cov_n - n0, g_cov[0], g_cov[1], g_cov[2], g_cov[3]);
       // 换成整宽画面前已经起了的样本还是窄画面：第一段最后那个样本判两侧空，产品当场在同一次上屏对窄画面补采一次（widen_fallback.inc，回退在 2–3 次上屏内生效），
       //   它在整宽第一帧上屏时才交核心。先画两帧整宽、交上去，丢掉换内容之前起的样本，之后起的样本才判整宽内容
@@ -1028,6 +1031,38 @@ static int widen_case(gpa_t gpa) {
       int n1 = g_cov_n;
       for (int f = 0; f < 80 && g_cov_n == n1; f++) { glViewport(0, 0, 1920, 1080); glClearColor(0, 0, 1, 1); glClear(0x4000); glDrawArrays(4, 0, 6); eglSwapBuffers(dpy, sf); usleep(20000); }
       CHECK(g_cov_n > n1 && !g_cov[2] && !g_cov[3], "⑪b 宽屏原比例回退：整宽画满 → 交核心「两侧都画到」（样本 %d 个；没画到 %d/%d）", g_cov_n - n1, g_cov[2], g_cov[3]); }
+    // ⑪c 3D 镜头帧游戏不清世界目标（12-17 真机：交换链目标整局清屏 0 次，放不了哨兵、原比例回退整局 0 个样本）：照样按节拍采两侧颜色交核心（只采颜色）。
+    //   每帧不整幅清屏：整宽画一笔黄，再裁剪清客体左侧 [0, 87) 黑（不到目标一半宽，不放哨兵）。手算：87 × 2346 / 1920 = 106.3 → 存储左侧 [0, 106) 黑；
+    //   左带 213 列里第 k 列采样点在 (2k + 1) × 213 / 32：k = 7 在 99.8（黑）、k = 8 在 113.2（黄）→ 每行外沿起恰好 8 个黑；右带整条黄；「没画到」两侧都是 0（哨兵取不到）
+    { g_stub_pure2d = 0; glBindFramebuffer(0x8D40, 0);
+      for (int f = 0; f < 2; f++) { glViewport(0, 0, 1920, 1080); glDrawArrays(4, 0, 6); eglSwapBuffers(dpy, sf); usleep(20000); }
+      int n2 = g_cov_n;
+      for (int f = 0; f < 80 && g_cov_n < n2 + 2; f++) {
+          glViewport(0, 0, 1920, 1080); glDrawArrays(4, 0, 6);
+          glEnable(0x0C11); glScissor(0, 0, 87, 1080); glClearColor(0, 0, 0, 1); glClear(0x4000); glDisable(0x0C11);
+          eglSwapBuffers(dpy, sf); usleep(20000); }
+      int rows8 = 0, rightYellow = 0;
+      for (int j = 0; j < 32; j++) { int k = 0; while (k < 16 && (g_cov_grid[j * 16 + k] & 0xffffff) == 0) k++; rows8 += k == 8; }
+      for (int i = 0; i < 512; i++) rightYellow += (g_cov_grid[512 + i] & 0xffffff) == 0x00ffff;
+      CHECK(g_cov_n >= n2 + 2 && g_cov_has_grid && !g_cov[2] && !g_cov[3], "⑪c 3D 帧不清屏：照样交两侧样本、「没画到」恒 0（样本 %d 个；带颜色 %d；没画到 %d/%d）", g_cov_n - n2, g_cov_has_grid, g_cov[2], g_cov[3]);
+      CHECK(rows8 == 32, "⑪c 3D 帧不清屏：左带 32 行每行外沿起恰好 8 个黑（实测 %d 行；第 0 行 %06x %06x %06x）", rows8, g_cov_grid[7] & 0xffffff, g_cov_grid[8] & 0xffffff, g_cov_grid[15] & 0xffffff);
+      CHECK(rightYellow == 512, "⑪c 3D 帧不清屏：右带 512 点全黄（实测 %d 点；第 0 点 %06x）", rightYellow, g_cov_grid[512] & 0xffffff);
+      // ⑪c-2 游戏只上屏表面的一块（12-17 真机：1920x1080 的交换链只上屏左上 1280x720）：采样范围跟着上屏范围走，不取整张。
+      //   每帧只在客体 [0, 1280) × [0, 720) 画黄（表面画到的范围 = 上屏范围），再裁剪清客体左侧 [0, 58) 黑。手算：上屏范围换到存储 1280 × 2346 / 1920 = 1564 宽，
+      //   两侧带 1564 ×（1 − 1920 / 2346）/ 2 = 142；黑 58 × 2346 / 1920 = 70.9 → 采样点 (2k + 1) × 142 / 32：k = 7 在 66.6（黑）、k = 8 在 75.4（黄）→ 每行 8 个黑；
+      //   右带在存储 [1422, 1564)，全黄（取整张时右带落在 [2133, 2346) 没画的地方）；32 行都在 720 行以内
+      { int n3 = g_cov_n;
+        for (int f = 0; f < 80 && g_cov_n < n3 + 2; f++) {
+            glViewport(0, 0, 1280, 720); glDrawArrays(4, 0, 6);
+            glEnable(0x0C11); glScissor(0, 0, 58, 720); glClearColor(0, 0, 0, 1); glClear(0x4000); glDisable(0x0C11);
+            eglSwapBuffers(dpy, sf); usleep(20000); }
+        int r8 = 0, ry = 0;
+        for (int j = 0; j < 32; j++) { int k = 0; while (k < 16 && (g_cov_grid[j * 16 + k] & 0xffffff) == 0) k++; r8 += k == 8; }
+        for (int i = 0; i < 512; i++) ry += (g_cov_grid[512 + i] & 0xffffff) == 0x00ffff;
+        char m[2][17]; for (int sd = 0; sd < 2; sd++) { for (int k = 0; k < 16; k++) { uint32_t v = g_cov_grid[sd * 512 + k] & 0xffffff; m[sd][k] = v == 0 ? '.' : v == 0x00ffff ? 'y' : 'o'; } m[sd][16] = 0; }
+        CHECK(g_cov_n >= n3 + 2 && r8 == 32 && ry == 512, "⑪c-2 只上屏左下 1280x720：采样跟上屏范围——左带每行 8 个黑、右带全黄（样本 %d 个；%d 行 8 个黑、右带 %d 点黄；第 0 行 左[%s] 右[%s]（. 黑 y 黄 o 别的，列 0 = 外沿）右带第 0 点 %06x）",
+              g_cov_n - n3, r8, ry, m[0], m[1], g_cov_grid[512] & 0xffffff); }
+      g_stub_pure2d = 1; }
     return default_textures(gpa, dpy, sf, ctx);
 }
 int main(void) { alarm(60); @autoreleasepool {
