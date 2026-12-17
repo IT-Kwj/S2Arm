@@ -833,6 +833,9 @@ def park_romfs(c, game, img):
     → 腾出的字节数；不是同一份 / 已腾过 / 解包不完整 → 0（不删，照旧留着）。克隆它的产物根版本目录由调用方另处理（park_root_std）"""
     extraction = shared_dir(c, game) / "extract"
     std = extraction / STD
+    taken = extraction / TAKEN
+    if taken.is_file():   # 写 IMG 时已接走（pack/img.py take_romfs）：解包那份已不在，按接走记录 + 交付后的 IMG 头记指针
+        return _park_taken(c, game, img, extraction, taken)
     if not extract_valid(c, game) or not std.is_file() or std.is_symlink():
         return 0
     try:
@@ -853,6 +856,33 @@ def park_romfs(c, game, img):
     library._kept_mark(c, game["id"]).touch()
     print(f"[s2a] 解包的 RomFS（{length / 1e9:.1f} GB）已在 IMG 里，删掉解包那份；重出时从 IMG 拷回", file=sys.stderr, flush=True)  # 非玩家句
     return length
+
+
+TAKEN = "romfs.std.taken.json"   # 同 pack/img.py TAKEN：写 IMG 时接走了解包 romfs.std（边写边腾），{offset, length, mtimeNs}
+
+
+def _park_taken(c, game, img, extraction, taken):
+    """接走记录 → 指针（同 park_romfs 的格式）；接走记录与交付后的 IMG 头对不上（段偏移 / 段长）、或解包快照记的 RomFS 长度不同 → 不记指针
+    （解包 romfs.std 已不在，下次出包快照对不上、重新解包），只记一行。→ 记了指针的 RomFS 字节数，或 0"""
+    t = read(taken, None)
+    taken.unlink(missing_ok=True)
+    try:
+        h = _img(c).header(str(img))
+        files = read(shared_dir(c, game) / "extract-checkpoint.json", {}).get("files") or {}
+        want = (files.get(STD) or [None])[0]
+        if not t or (STD in files and want != t["length"]) or tuple(h["romfs"]) != (t["offset"], t["length"]) or (extraction / STD).exists():
+            print(f"[s2a] 接走记录 {t} 与 {img} 的 RomFS 段 {h['romfs']} / 解包快照长度 {want} 对不上，不记指针（下次出包重新解包）", file=sys.stderr, flush=True)  # 非玩家句
+            return 0
+    except Exception as error:   # IMG 读不了：同上，不记指针
+        print(f"[s2a] 读 {img} 的头失败（{error!r}），接走的 RomFS 不记指针（下次出包重新解包）", file=sys.stderr, flush=True)  # 非玩家句
+        return 0
+    ist = os.stat(img)
+    atomic(extraction / PARKED, dict(img=str(Path(img).resolve()), offset=t["offset"], length=t["length"], imgSize=ist.st_size,
+                                     imgMtimeNs=ist.st_mtime_ns, mtimeNs=t["mtimeNs"]))
+    import library
+    library._kept_mark(c, game["id"]).touch()
+    print(f"[s2a] 解包的 RomFS（{t['length'] / 1e9:.1f} GB）写 IMG 时已接走，记指针；重出时从 IMG 拷回", file=sys.stderr, flush=True)  # 非玩家句
+    return t["length"]
 
 
 def park_root_std(c, version, extraction):

@@ -127,6 +127,8 @@ def build(c, extra_env=None, on_line=None):
                 from toolchain import reader
                 env['S2A_NX_UNPACK'] = str(reader(c))
             env.update({k: v for k, v in (extra_env or {}).items() if k in ('S2A_ANDROID_ENGINE', 'S2A_ANDROID_BANNER')})
+            # 写 game.img 时接走共用解包里的 RomFS 镜像（pack/img.py take_romfs）：盘上不同时有解包与 IMG 两份 RomFS；交付后 park 记指针，重出从 IMG 拷回
+            env['S2A_IMG_TAKE_ROMFS'] = str(extraction)
             log = c.private / 'logs' / (c.task + '-android.log')
             # 多程序合集（#3254）：共用解包目录只有序号 0；其余序号由一键出包从原件解，原件一并交下去（同 iPhone 出包 ipa.py：
             #   Windows / Linux 跟在 oneclick_win 参数后、带 --title-id；Mac 软链进临时目录经 S2A_SUBPROGRAM_SOURCES，出包结束即清）。
