@@ -138,6 +138,7 @@
 入	graphics/tools/shbake/telltale.py
 入	graphics/tools/shbake/unreal_pak.py
 入	graphics/tools/shbake/volition_vpp.py
+入	graphics/tools/shbake/ue3pkg.py	nxsh_extract 解按块 Oodle 压缩的 UE3 式包（12-17 #3288，块走游戏自带解码器）
 入	graphics/tools/shbake/zstd_lib.py
 入	graphics/tools/shbake/unity_res.py
 入	graphics/tools/spirv_msl.py

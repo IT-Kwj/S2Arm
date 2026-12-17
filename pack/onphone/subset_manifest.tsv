@@ -612,6 +612,7 @@
 文件	graphics/tools/shbake/srcpack.py
 文件	graphics/tools/shbake/telltale.py
 文件	graphics/tools/shbake/trpfs.py
+文件	graphics/tools/shbake/ue3pkg.py
 文件	graphics/tools/shbake/unity_res.py
 文件	graphics/tools/shbake/unreal_pak.py
 文件	graphics/tools/shbake/volition_vpp.py
