@@ -1008,7 +1008,9 @@ int nvn_game_fps(void);   // graphics/nvn/gfx/nvn/hle_nvn.c
 static void ft_pace(void) {
     int fps = nvn_game_fps();
     if (fps <= 0 || fps == g_ft_pace_last) return;
-    g_ft_pace_last = fps; LOG("[gal] 帧节拍：交换间隔 %d，每帧 %.1f ms（%d 帧/秒）", 60 / fps, 1000.0 / fps, fps);
+    // frame= 从这一帧起生效（同 frames.tsv 的 frame 号 = 上屏次数 − 8）：游戏来回切交换间隔时（12-17 真机：整局 1 / 2 交替约 30 行），
+    //   tools/game_fps.py 按 MARK 之后各间隔实际持续的帧数取占多数的那个，不取最后一行（原先等于掷硬币，同款上限在 2048 / 4096 之间跳）
+    g_ft_pace_last = fps; LOG("[gal] 帧节拍：交换间隔 %d，每帧 %.1f ms（%d 帧/秒） frame=%llu", 60 / fps, 1000.0 / fps, fps, (unsigned long long)(g_ft_c > 8 ? g_ft_c - 8 : 0));
 }
 
 int dm_vk_shutdown_session(void);

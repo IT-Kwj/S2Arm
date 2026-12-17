@@ -50,7 +50,7 @@ GC = re.compile(
     r"(?:；碎片 \d{1,15} MB、内存负载 \d{1,15} / 阈值 \d{1,15} MB、已提交 \d{1,15} MB)?")
 MODE = re.compile(r"\[s2a\] 图形模式：(直连|通用)（依据 [^\r\n]+；程序号 [0-9a-f]{16}）")
 ANOMALY = re.compile(r"\[s2a\] 【红】直连异常（不切换，继续跑）：[^\r\n]+")
-REQUESTED = re.compile(rf"(?:\[s2a\] )?\[gal\] 帧节拍：交换间隔 (\d{{1,15}})，每帧 ({NUM}) ms（({NUM}) 帧/秒）(?: boot_us=\d{{1,15}})?")
+REQUESTED = re.compile(rf"(?:\[s2a\] )?\[gal\] 帧节拍：交换间隔 (\d{{1,15}})，每帧 ({NUM}) ms（({NUM}) 帧/秒）(?: frame=\d{{1,15}})?(?: boot_us=\d{{1,15}})?")
 TOKENS = ("[心跳]", "[gc]", "[热] 热状态变为", "[gal] 热状态", "图形模式：", "直连异常（不切换，继续跑）：", "[gal] 帧节拍")
 STATES = ["nominal", "fair", "serious", "critical"]
 

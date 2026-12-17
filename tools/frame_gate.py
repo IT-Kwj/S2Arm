@@ -5,7 +5,9 @@
 #   （10-25 交付线审：原「没有 MARK 取全局」把读盘段的分配也算进窗口，01006F8002326000直连局没到 MARK 时每帧均值 10.9 KB 判了红）。
 # 判据（10-22 维护者改：要防的是「玩的时候因为回收卡顿」，原「60 秒窗内 gen0 增量 = 0」测的是运气——每次 gen0 之间累计约 15–16 MB，
 #   01006F8002326000两个包到 MARK 时都累计到 15.2–15.6 MB，只看落在阈值哪一边）：
-#   ① 分配速率：窗口每帧分配均值 ≤ 2048 B（60 帧款）/ 4096 B（30 帧款），超了红；
+#   ① 分配速率（12-17 维护者改按秒）：窗口每秒分配（窗口分配合计 ÷ 窗口墙钟）≤ 目标帧率 × 每帧上限（2048 B（60 帧款）/ 4096 B（30 帧款），
+#      两档折成每秒同是 122880 B/s），超了红。GC 频率跟每秒分配多少字节走；原「每帧均值」按实际帧数平均，真机跑不满目标帧率时被放大
+#      （12-17 真机 22–23 帧/秒：每帧 6.4–8.7 KB 看着超 3 倍，按秒 144–201 KB/s 超 18–63%）。每帧均值只记录、不判；
 #   ② GC 停顿：可玩段（MARK 之后到收局，不只窗口）单帧 gc_pause_us（本帧 GC 停顿合计）最大值 ≤ 帧预算 25%（按游戏自己要的帧率：30 帧 8.3 ms / 60 帧 4.2 ms），超了红；
 #      （10-23 维护者定：原固定 2 ms 会让01006F8002326000等 30 帧款误红，一帧 33.3 ms 里停 4–8 ms 不掉帧）
 #      （10-26 维护者定：维护者 的标准是「玩的时候不卡」——只判 MARK 之后，不分 gen0 / gen1 / gen2；MARK 之前（加载段）最长停顿单列一行、只报不判。
@@ -60,8 +62,9 @@ def judge(rows, fps, mark=None, direct=False):
     alloc = sum(int(r['alloc_b']) for r in win) / len(win)
     wall = sum(int(r['wall_us']) for r in win); rb = None if direct else [int(r['rb_us']) for r in win]
     bud_us = 1e6 / fps; lim = 2048 if fps >= 60 else 4096; pmx = bud_us * 0.25
+    bps = sum(int(r['alloc_b']) for r in win) * 1e6 / max(wall, 1); lim_s = fps * lim
     bad = []
-    if alloc > lim: bad.append(f'每帧分配均值 {alloc:.0f} B > {lim} B')
+    if bps > lim_s: bad.append(f'每秒分配 {bps:.0f} B/s > {lim_s:.0f} B/s（目标 {fps:g} 帧 × {lim} B）')
     if 'gc_pause_us' in rows[0]:   # 可玩段 = MARK 之后到收局（判）；加载段 = 第 1 帧到 MARK（只报不判）
         mx = lambda rs: max(((int(r['gc_pause_us'] or 0), r['frame']) for r in rs if int(r['gc_pause_us'] or 0) > 0), key=lambda x: x[0], default=(0, '-'))   # 并列取最早一帧
         (pz, pf), (lz, lf) = mx(r for r in rows if int(r['frame']) > mark), mx(r for r in rows if int(r['frame']) <= mark)
@@ -72,7 +75,7 @@ def judge(rows, fps, mark=None, direct=False):
     if rb is not None and wall > 0 and sum(rb) > wall * 0.01: bad.append(f'读回阻塞合计 {sum(rb)/1000:.1f} ms > 窗口 1%')
     if rb is not None and max(rb) > bud_us: bad.append(f'单帧读回阻塞 {max(rb)/1000:.1f} ms > 1 帧预算')
     rs = '读回 直连无此环节、不判' if rb is None else f'读回合计 {sum(rb)/1000:.1f} ms / 最长 {max(rb)/1000:.1f} ms'
-    say = (f'MARK 后 {acc/1e6:.0f} 秒 {len(win)} 帧：每帧分配均值 {alloc:.0f} B（上限 {lim}），{ps}，{rs}；'
+    say = (f'MARK 后 {acc/1e6:.0f} 秒 {len(win)} 帧：每秒分配 {bps:.0f} B/s（上限 {lim_s:.0f}，目标 {fps:g} 帧 × {lim} B）、每帧分配均值 {alloc:.0f} B（实际 {len(win) * 1e6 / max(wall, 1):.1f} 帧/秒，只记录），{ps}，{rs}；'
            f'只记录（不判）gen0 +{d0}、gen1 +{d1}、p99 单帧 {p99} B')
     return ('红', '；'.join(bad) + f'（{say}）') if bad else ('绿', say)
 
