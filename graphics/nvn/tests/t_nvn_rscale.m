@@ -920,8 +920,8 @@ int main(int argc, char **argv) {
       for (int i = 0; i < W * H; i++) if ((i % W >= 16 || i / W >= 8 || i < 4) && memcmp((uint8_t *)storage + BUF_OFFSET + 4 * i, want + 4 * i, 4)) { bad++; int x = i % W, y = i / W; if (s0 < 0) s0 = i;
           bx0 = MIN(bx0, x); by0 = MIN(by0, y); bx1 = MAX(bx1, x); by1 = MAX(by1, y); }
       if (bad) { const uint8_t *q = (uint8_t *)storage + BUF_OFFSET + 4 * s0; printf("  不同的纹素外接框 (%d,%d)–(%d,%d)，第一个 (%d,%d) = %02x%02x%02x%02x\n", bx0, by0, bx1, by1, s0 % W, s0 / W, q[0], q[1], q[2], q[3]); }
-      // 缩回游戏尺寸走哪条路（37 组起）：转随包前的上传先落回（gpu_land 从内部分辨率存储缩回、写进客体内存的过期 GOB），carry_gpu 那时已没有过期字节可带；
-      //   两条路合计一次（on）/ 零次（off）
+      // 缩回游戏尺寸走哪条路：CPU 在 GPU 写之后写了同一页，落回不盖那一页（#3266 起：页上写跟踪戳后被写过的 GOB 一个都不落），由 carry_gpu 带过去；
+      //   落回只数真落了字节的。两条路合计一次（on）/ 零次（off）
       printf("  读回 %dx%d（除第一个 GOB 里 CPU 没写的 124 个）与期望不同的纹素 %d 个（期望 0）；缩回游戏尺寸：落回 %llu 次 + 转随包带过去 %llu 次（期望合计 on 1 / off 0）\n", W, H, bad,
              (unsigned long long)(g_land_scaled - ls0), (unsigned long long)(g_carry_scaled - sc0), on);
       REQUIRE(bad == 0); REQUIRE((g_carry_scaled - sc0) + (g_land_scaled - ls0) == (uint64_t)on); }

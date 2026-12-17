@@ -7251,7 +7251,7 @@ static void land_finish(land_job *j, int ok) {
         alias_key k = L[i].k; __attribute__((objc_precise_lifetime)) id mt = CFBridgingRelease(L[i].o); (void)mt;
         if (L[i].bad) { __atomic_fetch_add(&g_land_scaled_bad, 1, __ATOMIC_RELAXED);
             RED_ONCE(217, "GPU content to land: texture at internal resolution over ser=%llu (%ux%u format %#x) could not be drawn back to the game's size: its window stays as before", (unsigned long long)j->serial, k.d.width, k.d.height, k.d.format); }
-        else if (L[i].scaled && ok && buf) __atomic_fetch_add(&g_land_scaled, 1, __ATOMIC_RELAXED);
+        const uint64_t landed0 = landed;   // g_land_scaled 只数真落了字节的：戳后被 CPU 写过的页一个 GOB 都不落时，GPU 写的内容由随包转换带过去（t_nvn_rscale 36）
         if (ok && buf && !L[i].bad) {
             nvn_texlayout TL; nvn_tex_layout(&k.d, &TL); unsigned nl = k.d.levels ? k.d.levels : 1, layers = TL.layers ? TL.layers : 1;
             pthread_mutex_lock(&g_wb_mu);
@@ -7356,6 +7356,7 @@ static void land_finish(land_job *j, int ok) {
             }
             pthread_mutex_unlock(&g_wb_mu);
         }
+        if (L[i].scaled && landed > landed0) __atomic_fetch_add(&g_land_scaled, 1, __ATOMIC_RELAXED);
         o2 += L[i].sz;
     }
     free(L);
