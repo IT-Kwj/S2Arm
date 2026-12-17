@@ -2057,6 +2057,57 @@ static int pool_read_build_run(int on, int *first, int *second, int *third, int 
     nvn_be_sub_begin(); res_fresh(); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
     return 1;
 }
+// 不带已读标记的程序只让它绑的那张组表全建（rp_res.c rp_pool_unmarked_note → rp_pool_table 的 full 表），不再整局关读到才建：
+//   池登记 1000 号、读到才建开、闲置窗口 32 秒、钟钉住。第 0 秒取按读建的表；第 1 秒一个不带标记的程序绑一次（先 note 再取表）；之后 advance 秒再开一段。
+//   期望（手算）：按读建的表建 0 张；全建表建 1000 张、1000 项都有视图；状态行读到才建仍 on；
+//   advance = 40（闲置 ≥ 32 秒）→ 段开头全建表放掉：pool-full=1/1；负对照 advance = 5（还在窗口里）→ 不放：pool-full=1/0
+static int pool_unmarked_scope_run(uint64_t advance_s, int *gated_n, int *full_n, int *full_views, unsigned long long *fb, unsigned long long *fd, char *rb, size_t rbn) {
+    g_flag_pool_rb = 1; g_buf_cpu_auto = 1; rp_tex_reclaim_idle_ms = 32000; rp_tex_reclaim_every = 1; rp_tex_reclaim_clock = RC_T0;
+    enum { N = 1000 };
+    static tex_t T[N];
+    memset(g_tmem, 0x33, N * 0x1000);
+    nvn_be_set_tex_pool_n(N);
+    for (int i = 0; i < N; i++) { T[i] = mk_tex(9000 + (uint64_t)i, (int64_t)i * 0x1000, NVN_FORMAT_R8, 8, 8, 1, 0); nvn_be_reg_tex(i, &T[i], NULL); }
+    const uint8_t dtt = NVN_TEXTURE_TARGET_2D + 1; const char *why = NULL;
+    nvn_be_sub_begin();
+    nvn_gpu_buf mb = rp_pool_mark_buf();
+    (void)rp_pool_table(&g_fake_cmd, 0, N, 1, dtt, 0, &why);   // 零资源先建好，下面只数贴图
+    int c0 = g_tex_creates;
+    nvn_gpu_pool_table t = rp_pool_table(&g_fake_cmd, 0, 0, N, dtt, 0, &why);
+    *gated_n = g_tex_creates - c0;
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(mb && t && !why);
+    rp_tex_reclaim_clock += RC_S;
+    nvn_be_sub_begin();
+    rp_pool_unmarked_note();
+    c0 = g_tex_creates;
+    t = rp_pool_table(&g_fake_cmd, 0, 0, N, dtt, 0, &why);
+    *full_n = g_tex_creates - c0;
+    *full_views = 0; for (int i = 0; t && i < N; i++) *full_views += t->views[i] != NULL;
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    rp_tex_reclaim_clock += advance_s * RC_S;
+    nvn_be_sub_begin(); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);   // 段开头（rp_res_tex_evict）判全建表放不放
+    char cen[600] = ""; nvn_be_view_census(cen, sizeof cen);
+    const char *pf = strstr(cen, "pool-full="), *pr = strstr(cen, "pool-read-build=");
+    *fb = *fd = ~0ull; rb[0] = 0;
+    if (pf) sscanf(pf, "pool-full=%llu/%llu", fb, fd);
+    if (pr) sscanf(pr, "pool-read-build=%7s", rb);
+    (void)rbn;
+    nvn_be_unreg_tex_range(0, N);
+    g_flag_pool_rb = -1; g_buf_cpu_auto = 0; rp_tex_reclaim_idle_ms = NVN_RECLAIM_IDLE_MS; rp_tex_reclaim_every = NVN_RECLAIM_EVERY; rp_tex_reclaim_clock = 0;
+    nvn_be_sub_begin(); res_fresh(); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    return 1;
+}
+static void t_pool_unmarked_scope(void) {
+    int g, f, v; unsigned long long fb, fd; char rb[8];
+    pool_unmarked_scope_run(40, &g, &f, &v, &fb, &fd, rb, sizeof rb);
+    printf("不带标记的程序只全建它那张表：按读建的表建 %d 张（期望 0）；它绑一次 → 全建 %d 张（期望 1000）、有视图 %d 项（期望 1000）；读到才建 %s（期望 on）；闲置 40 秒后全建表 建 %llu / 放 %llu（期望 1 / 1）\n", g, f, v, rb, fb, fd);
+    CHECK(g == 0 && f == 1000 && v == 1000 && !strcmp(rb, "on") && fb == 1 && fd == 1);
+    printf("【负对照开始】它绑过之后只过 5 秒（还在 32 秒闲置窗口里）：期望全建表不放（pool-full=1/0）\n");
+    pool_unmarked_scope_run(5, &g, &f, &v, &fb, &fd, rb, sizeof rb);
+    printf("【负对照结束】建 %llu / 放 %llu\n", fb, fd);
+    CHECK(fb == 1 && fd == 0 && f == 1000);
+}
 static void t_pool_read_build(void) {
     int f, s2, t3, ok;
     pool_read_build_run(1, &f, &s2, &t3, &ok);
@@ -15994,6 +16045,7 @@ int main(int argc, char **argv) {
     t_tex_linear_dirty_rows();   // 放在倒数第二：它推高全局上传计数，前面有用例按「从 0 起」断言
     t_tex_evict();
     t_pool_read_build();
+    t_pool_unmarked_scope();
 #ifdef S2A_GPU_LAND_TEST
     t_c1_zero_table();
     t_c1_slab_cap_one();
