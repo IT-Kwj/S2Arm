@@ -174,6 +174,12 @@ static uint32_t wd_flat_flags(uint64_t ser) {   // 交给核心的贴图标志
     return (v & WD_FLAT_DONE) ? (uint32_t)(v & 0x3e) : 0;
 }
 static int wd_rt_seen(uint64_t ser);   // 持 g_wd_mu：这张贴图当过渲染目标（宽屏登记表里有）
+// 量测用的内容哈希（磁盘缓存键）：只读宿主能读的那段（tex_rd_size，截到池尾，#819）。存储越过所属普通池末尾的随包贴图，按 L.size 全长读会读进
+//   池后没映射的页：诊断#dc0920（iOS 0.8.2 / 0.8.3，4 台 iPhone，一款 2D 平台游戏第 174–511 帧，ser=5671 2348x1080 越过池尾 660480 字节）SIGBUS 在这里
+static uint64_t wd_flat_hash(const tex_t *t, int pkg, int sparse) {
+    uint64_t n = tex_rd_size(t);
+    return pkg && !sparse && t->mem && n && n <= (16u << 20) ? full_hash(t->mem, n) ^ ((uint64_t)t->d.width << 40 ^ (uint64_t)t->d.height << 20 ^ t->d.format) : 0;
+}
 static void wd_flat_want(const tex_t *t) {   // 提交线程、持 g_wd_mu：核心点名这张
     uint64_t ser = t->serial;
     if (wd_flat_get(ser)) return;
@@ -190,7 +196,7 @@ static void wd_flat_want(const tex_t *t) {   // 提交线程、持 g_wd_mu：核
     //   虚拟池（稀疏）贴图不算内容哈希：它只能按页表读（hle_nvn.c nvn_sparse_copy），池自己的地址段只有对齐主机页的映射才真挂上，直接读没挂的页 SIGBUS
     //   （11-05 旷野之息开局动画后闪退 3/3，地址落在虚拟池 0x126c00000+0x7300000 里；渲染器自己的整张哈希一向跳过 pk->sparse）。照常量，只是不进磁盘缓存
     int sparse = t->pool && nvn_sparse_pool(t->pool);
-    uint64_t h = pkg && !sparse && t->mem && t->L.size && t->L.size <= (16u << 20) ? full_hash(t->mem, t->L.size) ^ ((uint64_t)t->d.width << 40 ^ (uint64_t)t->d.height << 20 ^ t->d.format) : 0;
+    uint64_t h = wd_flat_hash(t, pkg, sparse);
     uintptr_t hv = h ? (uintptr_t)nvn_hm_get(&g_wd_flat_hash, &h) : 0;
     if (hv) { wd_flat_set(ser, hv); g_wd_flat_hits++; pthread_mutex_unlock(&g_wd_flat_mu); return; }   // 磁盘缓存命中：下一笔起就是结论
     pthread_mutex_unlock(&g_wd_flat_mu);   // tex_mtl 自己要拿别的锁，不持量测表锁调
