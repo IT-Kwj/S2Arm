@@ -177,8 +177,9 @@ static int wd_rt_seen(uint64_t ser);   // 持 g_wd_mu：这张贴图当过渲染
 // 量测用的内容哈希（磁盘缓存键）：只读宿主能读的那段（tex_rd_size，截到池尾，#819）。存储越过所属普通池末尾的随包贴图，按 L.size 全长读会读进
 //   池后没映射的页：诊断#dc0920（iOS 0.8.2 / 0.8.3，4 台 iPhone，一款 2D 平台游戏第 174–511 帧，ser=5671 2348x1080 越过池尾 660480 字节）SIGBUS 在这里
 static uint64_t wd_flat_hash(const tex_t *t, int pkg, int sparse) {
-    uint64_t n = tex_rd_size(t);
-    return pkg && !sparse && t->mem && n && n <= (16u << 20) ? full_hash(t->mem, n) ^ ((uint64_t)t->d.width << 40 ^ (uint64_t)t->d.height << 20 ^ t->d.format) : 0;
+//   不在池里的存储还要整段可读（mem_readable，#b5a081）：读不全就不算内容哈希（照常量，不进磁盘缓存）
+    uint64_t n = pkg && !sparse && t->mem ? tex_rd_size(t) : 0;
+    return n && n <= (16u << 20) && mem_readable(t->mem, n) >= n ? full_hash(t->mem, n) ^ ((uint64_t)t->d.width << 40 ^ (uint64_t)t->d.height << 20 ^ t->d.format) : 0;
 }
 static void wd_flat_want(const tex_t *t) {   // 提交线程、持 g_wd_mu：核心点名这张
     uint64_t ser = t->serial;
