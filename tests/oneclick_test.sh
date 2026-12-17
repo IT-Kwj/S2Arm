@@ -29,6 +29,7 @@ case $(basename "$3") in
   big.nsp) echo '{"schema":1,"packages":[{"titleId":"01006F8002326000","baseId":"01006F8002326000","version":0,"type":"base","name":"Island","display":"1.0","builds":{},"guestIsa":"aarch64","icon":"","contentBytes":8000000000}]}';;
   tool.nsp) echo '{"schema":1,"packages":[{"titleId":"0100F9C00EB8C000","baseId":"0100F9C00EB8C000","version":0,"type":"base","name":"Island Transfer Tool","display":"1.0","builds":{},"guestIsa":"aarch64","icon":"","contentBytes":2000000}]}';;
   new.nsp) echo '{"schema":1,"packages":[{"titleId":"0100ABCDEF012000","baseId":"0100ABCDEF012000","version":0,"type":"base","name":"New One","display":"2.0","builds":{},"guestIsa":"aarch64","icon":""}]}';;
+  keys11.nsp) printf '%s\n' "   随包票据 0100abcdef1238000000000000000012.tik：rights id 0100ABCDEF1238000000000000000012，标题密钥已载入" "Container metadata could not be decrypted or verified. Check keys, tickets and file integrity." "【原因 keys_missing】prod.keys 里没有 key_area_key_application_11：这款游戏用了更新的密钥版本，要用系统版本更新的 Switch 重新导出 prod.keys" >&2; exit 3;;
   badkey.nsp) echo "进度：读包头" >&2; echo "缺密钥 key_area_key_application_15（原件要求系统 22.5.0）" >&2; exit 1;;
   *) exit 3;;
 esac
@@ -54,6 +55,11 @@ mk g3u g3u/a32.nsp g3u/a32upd.nsp; o=$(OC "$T/g3u"); ck "③b 本体 32 位 + �
 mk g3k g3k/a32.nsp g3k/a32unk.nsp; o=$(OC "$T/g3k"); ck "③c 本体 32 位 + 更新指令集不明 → 按本体拒" 'grep -q "只跑 AArch64" <<< "$o"'
 mk g4 g4/upd1.nsp g4/dlc.nsp; o=$(OC "$T/g4"); ck "④ 没有本体 → 红「缺游戏本体」并点名更新 / DLC（实得：$(grep 🔴 <<< "$o" | cut -c1-200)）" 'grep "🔴 缺游戏本体：这个文件夹里只有" <<< "$o" | grep -q "的更新（v.*DLC 1 个"'
 # ④b 内容清单读不出（#2790）：黄字带上 nx_unpack 的 stderr 末几行（期望手写：假工具吐的两行原样出现在同一行黄字里）
+# ④d #3282：原因串长、300 字节的上限截在汉字中间。C locale 下（玩家机器上就是）cut -c 按字节截出半个字、诊断里成了「这�」；
+#   期望（不经被测代码，按字节截 300 再丢掉不完整的尾字）：黄字里的原因整段等于这个，且没有替换字符 U+FFFD
+mk g4d g4d/keys11.nsp; o=$(LC_ALL=C OC "$T/g4d"); w=$(printf '%s / %s / %s' "   随包票据 0100abcdef1238000000000000000012.tik：rights id 0100ABCDEF1238000000000000000012，标题密钥已载入" "Container metadata could not be decrypted or verified. Check keys, tickets and file integrity." "【原因 keys_missing】prod.keys 里没有 key_area_key_application_11：这款游戏用了更新的密钥版本，要用系统版本更新的 Switch 重新导出 prod.keys" | python3 -c 'import sys; sys.stdout.write(sys.stdin.buffer.read()[:300].decode("utf-8", "ignore"))')
+ck "④d 原因截在汉字中间不出半个字（实得：$(grep -a "读不出内容清单" <<< "$o" | sed 's/.*application_11//')）" \
+  'grep -aqF "（nx_unpack：${w}）" <<< "$o" && ! grep -aq "$(printf "\357\277\275")" <<< "$o" && [[ "$w" == *"11："* ]]'
 mk g4b g4b/badkey.nsp; o=$(OC "$T/g4b"); ck "④b 读不出内容清单 → 黄字带 nx_unpack 原因（实得：$(grep "读不出内容清单" <<< "$o" | cut -c1-200)）" \
   'grep "读不出内容清单，跳过" <<< "$o" | grep -q "缺密钥 key_area_key_application_15（原件要求系统 22.5.0）"'
 ck "④c 唯一的文件读不出（#3191）→ 红字点名文件和原因，不说「一个文件夹只放一个游戏」（实得：$(grep "🔴" <<< "$o" | cut -c1-200)）" \
@@ -170,7 +176,7 @@ p16=$(python3 -c "import json,sys; print([(e['name'], e['done'], e['total'], e['
 ck "⑯ 计数事件按阶段取最新：${p16}" '[ "$p16" = "[('"'"'抽取'"'"', 3, 3, 1.0), ('"'"'直连库·翻译 \"批\"'"'"', 10, 100, 0.1), ('"'"'空'"'"', 0, 0, None)]" ]'
 
 # 刷新结束的「⏱ 分阶段用时」一行（十来段 + 合计，实测 >300 字）原先被 cut -c1-200 截在 direct 段名上（11-02 c1102 普查：直连段秒数和合计都读不到，没法判缓存命中）：接线检查——复制进日志的那行不得再按 200 截，且上限放得下该行
-ck "⑩ oneclick 日志里的 refresh.log 末行（含 ⏱ 分阶段用时）不按 200 字截断" '! grep -q "tail -1 \"\$OUT/logs/refresh.log\" | cut -c1-200" "$H/pack/oneclick/oneclick.sh" && grep -q "tail -1 \"\$OUT/logs/refresh.log\" | cut -c1-1200" "$H/pack/oneclick/oneclick.sh"'
+ck "⑩ oneclick 日志里的 refresh.log 末行（含 ⏱ 分阶段用时）不按 200 字截断" '! grep -q "tail -1 \"\$OUT/logs/refresh.log\" | cut -c1-200" "$H/pack/oneclick/oneclick.sh" && grep -q "tail -1 \"\$OUT/logs/refresh.log\" | s2a_clip 1200" "$H/pack/oneclick/oneclick.sh"'
 # ⑰ 目标设备架构（10-27 R13 坑 1；10-28 按维护方 A3 对齐 ops/gpu-archs 三种模式）：命令行出包原先按缺省单架构出归档与函数体动态库，
 #   缺省覆盖不到的机型装箱后才在 link_glue 报「no stub archive」。这里验它与 pack/jobs/ipa.py 同口径认设备，
 #   且只在设备架构**不在**我方真机集合（pack/our_devices.tsv）内时才 export 单架构；S2A_PSO_ARCHS_ALL=1 不被降级。

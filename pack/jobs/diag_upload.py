@@ -101,11 +101,11 @@ def send(url, path, client="mac/-", timeout=120, retry_wait=2.0):
             e.close()
             if e.code in (400, 413):
                 raise Failure(f"{_message(body) or f'上传服务没收下这份诊断包（{e.code}）。'}{FALLBACK}", code="diag_upload_failed",
-                              internal=f"HTTP {e.code} {body[:300].decode('utf-8', 'replace')}") from e
+                              internal=f"HTTP {e.code} {body[:300].decode('utf-8', 'ignore')}") from e
             if e.code == 429:
-                raise Failure(f"上传太频繁了，稍等一分钟再试。{FALLBACK}", code="diag_upload_failed", internal=f"HTTP 429 {body[:300].decode('utf-8', 'replace')}") from e
+                raise Failure(f"上传太频繁了，稍等一分钟再试。{FALLBACK}", code="diag_upload_failed", internal=f"HTTP 429 {body[:300].decode('utf-8', 'ignore')}") from e
             if attempt == 2 or e.code < 500:
-                raise Failure(f"上传服务出错了（{e.code}）。{FALLBACK}", code="diag_upload_failed", internal=f"HTTP {e.code} {body[:300].decode('utf-8', 'replace')}") from e
+                raise Failure(f"上传服务出错了（{e.code}）。{FALLBACK}", code="diag_upload_failed", internal=f"HTTP {e.code} {body[:300].decode('utf-8', 'ignore')}") from e
         except (urllib.error.URLError, OSError) as e:
             if attempt == 2:
                 raise Failure(f"连不上上传服务（检查一下网络）。{FALLBACK}", code="diag_upload_failed", internal=str(e)) from e
@@ -113,7 +113,7 @@ def send(url, path, client="mac/-", timeout=120, retry_wait=2.0):
     try:
         code = json.loads(body.decode("utf-8")).get("code")
     except (ValueError, AttributeError) as e:
-        raise Failure(f"上传服务的回应看不懂。{FALLBACK}", code="diag_upload_failed", internal=body[:200].decode("utf-8", "replace")) from e
+        raise Failure(f"上传服务的回应看不懂。{FALLBACK}", code="diag_upload_failed", internal=body[:200].decode("utf-8", "ignore")) from e
     if not isinstance(code, str) or not CODE_RE.fullmatch(code):
         raise Failure(f"上传服务没给回短码。{FALLBACK}", code="diag_upload_failed", internal=repr(code)[:200])
     return code
