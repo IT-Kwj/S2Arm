@@ -435,6 +435,11 @@ int s2a_android_runtime_run_v2(const struct s2a_android_runtime_request_v2 *r) {
                 fprintf(stderr, "[s2a] 【红】graphics descriptor closure %s is not this engine's compiler (%s); "
                         "using the engine's identity and ignoring its offline library (descriptor predates the installed engine)\n",
                         descriptor.translator_closure, own);
+#if defined(__ANDROID__) || defined(__OHOS__)
+                // 同一行直接写系统日志：stderr 这时还没泵进 logcat，当局读不到（12-16 trL3：APK 编进旧编译器、整份离线库被丢，这行没人看见）
+                __android_log_print(ANDROID_LOG_ERROR, "S2Arm", "[s2a] 【红】graphics descriptor closure %s is not this engine's compiler (%s); "
+                                    "ignoring its offline library", descriptor.translator_closure, own);
+#endif
                 snprintf(descriptor.translator_closure, sizeof descriptor.translator_closure, "%s", own);
                 descriptor.profile_count = 0;
             }
