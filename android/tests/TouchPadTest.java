@@ -346,6 +346,64 @@ public final class TouchPadTest {
         check(TouchLayout.read(store.exportBytes(reference)).button("A").x == 0.93,
                 "export chooses saved file over supplied default");
 
+        // Shared default layout (#3252): games without their own saved file follow global.json; a saved /
+        // imported layout forks only that game; make-default and restore-default only move follow state.
+        java.nio.file.Path shared = java.nio.file.Files.createTempDirectory("s2a-touch-global");
+        TouchLayoutStore gA = new TouchLayoutStore(shared.toFile(), "0100ABCDEF000101");
+        TouchLayoutStore gB = new TouchLayoutStore(shared.toFile(), "0100ABCDEF000102");
+        TouchLayoutStore gC = new TouchLayoutStore(shared.toFile(), "0100ABCDEF000103");
+        TouchLayoutStore appFile = new TouchLayoutStore(shared.toFile(), null);
+        TouchLayout layoutOther = mine.copyAs("layout-b", "Layout B");
+        TouchLayout layoutThird = mine.copyAs("layout-c", "Layout C");
+        check(gA.canFollowGlobal() && gA.followsGlobal() && gA.load() == null,
+                "new game follows shared default; unset means built-in");
+        check(!appFile.canFollowGlobal() && !appFile.followsGlobal(), "diagnostic app has no shared default");
+        gA.save(mine);
+        gC.save(layoutOther);
+        check(!gA.followsGlobal() && java.util.Arrays.equals(gA.load().jsonBytes(), mine.jsonBytes()),
+                "own layout stays on this game");
+        check(gB.followsGlobal() && gB.load() == null, "global unset: following game still gets built-in");
+        check(!gC.followsGlobal() && gC.load().identifier.equals("layout-b"), "another own layout is independent");
+        gA.makeGlobalDefault();
+        check(gA.globalFile().isFile() && !gA.file().isFile(), "make global writes global.json and removes per-game file");
+        check(gA.followsGlobal() && java.util.Arrays.equals(gA.load().jsonBytes(), mine.jsonBytes()), "maker follows the new default");
+        check(gB.followsGlobal() && java.util.Arrays.equals(gB.load().jsonBytes(), mine.jsonBytes()), "following game reads new default");
+        check(!gC.followsGlobal() && gC.load().identifier.equals("layout-b"), "customised other game keeps its own layout");
+        TouchLayoutStore gD = new TouchLayoutStore(shared.toFile(), "0100ABCDEF000104");
+        check(gD.followsGlobal() && java.util.Arrays.equals(gD.load().jsonBytes(), mine.jsonBytes()), "new game reads shared default");
+        gD.save(layoutThird);
+        gD.makeGlobalDefault();
+        check(gA.followsGlobal() && java.util.Arrays.equals(gA.load().jsonBytes(), layoutThird.jsonBytes())
+                && gB.followsGlobal() && java.util.Arrays.equals(gB.load().jsonBytes(), layoutThird.jsonBytes()),
+                "second default replaces it for followers");
+        check(!gC.followsGlobal() && gC.load().identifier.equals("layout-b"), "customised game still unaffected");
+        check(gD.followsGlobal() && java.util.Arrays.equals(gD.load().jsonBytes(), layoutThird.jsonBytes()), "maker follows second default");
+        byte[] beforeNoop = java.nio.file.Files.readAllBytes(gD.globalFile().toPath());
+        gD.makeGlobalDefault();
+        check(java.util.Arrays.equals(beforeNoop, java.nio.file.Files.readAllBytes(gD.globalFile().toPath())),
+                "make global while following is a no-op");
+        gC.reset();
+        check(gC.followsGlobal() && java.util.Arrays.equals(gC.load().jsonBytes(), layoutThird.jsonBytes()), "restore default returns to shared default");
+        check(!gC.file().exists(), "restore default removes own file");
+        gC.reset();
+        check(gC.followsGlobal() && java.util.Arrays.equals(gC.load().jsonBytes(), layoutThird.jsonBytes()), "restore default idempotent");
+        gB.save(layoutOther);
+        check(!gB.followsGlobal() && gB.load().identifier.equals("layout-b"), "saving a following game forks its own layout");
+        check(java.util.Arrays.equals(gA.load().jsonBytes(), layoutThird.jsonBytes()), "saving one game leaves shared default");
+        TouchLayoutStore gE = new TouchLayoutStore(shared.toFile(), "0100ABCDEF000105");
+        gE.importLayout(mine.jsonBytes());
+        check(!gE.followsGlobal() && java.util.Arrays.equals(gE.load().jsonBytes(), mine.jsonBytes()), "import into following game forks its own layout");
+        check(gA.followsGlobal() && java.util.Arrays.equals(gA.load().jsonBytes(), layoutThird.jsonBytes()), "import leaves shared default");
+        appFile.save(mine);
+        boolean appRefused = false;
+        try { appFile.makeGlobalDefault(); } catch (java.io.IOException expected) { appRefused = true; }
+        check(appRefused && java.util.Arrays.equals(gA.load().jsonBytes(), layoutThird.jsonBytes()), "app layout cannot become shared default");
+        java.nio.file.Files.write(gD.globalFile().toPath(), "{".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        boolean sharedDamaged = false;
+        try { new TouchLayoutStore(shared.toFile(), "0100ABCDEF000109").load(); }
+        catch (IllegalArgumentException expected) { sharedDamaged = true; }
+        check(sharedDamaged, "damaged shared default reported, not hidden by built-in");
+
         // Per-game preset (APK assets touch-layouts/TITLE.json). Expected geometry is PR #2625's phone
         // formula at 844 x 390 with k = 1: A at (W - 86, H - 86) r40, evade (right stick) at A + (-156, +24) r25,
         // floating left stick resting at (116, H - 108) r60. Short side 390, so pixels equal dp here.
@@ -375,6 +433,21 @@ public final class TouchPadTest {
         }
         check(new TouchLayoutStore(dir.toFile(), "0100ABCDEF000001", fromAssets).load() == null, "other title keeps built-in");
         check(new TouchLayoutStore(dir.toFile(), null, fromAssets).load() == null, "app file has no preset");
+        // Shared default vs preset: empty global keeps the game preset; a set default supplies geometry while
+        // the game's own touch behaviour still comes from its preset.
+        java.nio.file.Path presetGlobal = java.nio.file.Files.createTempDirectory("s2a-touch-preset-global");
+        TouchLayoutStore presetGame = new TouchLayoutStore(presetGlobal.toFile(), "01001B300B9BE000", fromAssets);
+        check(presetGame.followsGlobal() && presetGame.load().identifier.equals("preset-01001b300b9be000"),
+                "global unset: game preset still used");
+        TouchLayoutStore presetSetter = new TouchLayoutStore(presetGlobal.toFile(), "0100ABCDEF000106");
+        presetSetter.save(mine);
+        presetSetter.makeGlobalDefault();
+        check(presetGame.followsGlobal() && java.util.Arrays.equals(presetGame.load().jsonBytes(), mine.jsonBytes()),
+                "shared default takes over geometry for a following preset game");
+        check(presetGame.loadBehavior() != null, "game preset behaviour stays active while geometry follows shared default");
+        presetGame.reset();
+        check(presetGame.followsGlobal() && java.util.Arrays.equals(presetGame.load().jsonBytes(), mine.jsonBytes()),
+                "restore default on following preset game keeps shared default");
         withPreset.save(mine);
         check(java.util.Arrays.equals(withPreset.load().jsonBytes(), mine.jsonBytes()), "saved layout wins over preset");
         withPreset.reset();

@@ -11,20 +11,22 @@ import java.nio.file.StandardCopyOption;
 /**
  * The player's own touch layout, one F01 file per game (iOS keeps one "mine" layout per game too).
  * No Android types: the directory comes from the Activity, so host tests can use a temp folder.
- * A missing file means the game's built-in preset if it has one (APK assets touch-layouts/TITLE.json,
- * same F01 format plus an optional "behavior" object, TouchBehavior), else the built-in layout; a damaged one is
- * reported, never half-applied.
+ * A missing game file follows the shared default layout (global.json, #3252) when one was set; otherwise it means
+ * the game's built-in preset if it has one (APK assets touch-layouts/TITLE.json, same F01 format plus an optional
+ * "behavior" object, TouchBehavior), else the built-in layout; a damaged file is reported, never half-applied.
  */
 final class TouchLayoutStore {
     static final int MAX_IMPORT_BYTES = 65536;
     static final String MINE = "mine";
+    static final String GLOBAL = "global";       // shared default file: global.json (not a 16-hex title id)
     static final String PRESET_DIR = "touch-layouts/";
     static final String BEHAVIOR = "behavior";   // preset-only field (TouchBehavior); never in saved / exported F01
 
     /** Opens a preset by asset path; FileNotFoundException means the game has none. */
     interface Presets { java.io.InputStream open(String path) throws IOException; }
 
-    private final File file;
+    private final File file, globalFile;
+    private final boolean game;
     private final String preset;   // asset path, null for the shared "app" file
     private final Presets presets;
 
@@ -35,20 +37,38 @@ final class TouchLayoutStore {
         boolean game = title != null && title.matches("[0-9A-Fa-f]{16}");
         String key = game ? title.toUpperCase(java.util.Locale.ROOT) : "app";
         file = new File(directory, key + ".json");
+        globalFile = new File(directory, GLOBAL + ".json");
         preset = game && presets != null ? PRESET_DIR + key + ".json" : null;
+        this.game = game;
         this.presets = presets;
     }
 
     File file() { return file; }
+    File globalFile() { return globalFile; }
+
+    /** Games can follow the shared default layout; the diagnostic app (no title) cannot. */
+    boolean canFollowGlobal() { return game; }
+
+    /** No per-game file yet: the player has not customised this game, so it follows the shared default. */
+    boolean followsGlobal() { return canFollowGlobal() && !file.isFile(); }
+
+    /** A global default is on disk and this game has no own file, so load() reads it. */
+    boolean usesGlobalDefault() { return canFollowGlobal() && !file.isFile() && globalFile.isFile(); }
 
     /**
-     * The player's saved layout, else the game's preset, else null (built-in layout).
-     * IllegalArgumentException: the file or preset is not valid F01.
+     * The player's saved layout, else the shared default layout (when following), else the game's preset,
+     * else null (built-in layout).
+     * IllegalArgumentException: the file, shared default or preset is not valid F01.
      */
     TouchLayout load() throws IOException {
-        if (!file.isFile()) return loadPreset();
-        if (file.length() > 65536) throw new IllegalArgumentException("F01: layout must be at most 64 KiB");
-        return TouchLayout.read(Files.readAllBytes(file.toPath()));
+        if (file.isFile()) return loadLayout(file);
+        if (usesGlobalDefault()) return loadLayout(globalFile);
+        return loadPreset();
+    }
+
+    private static TouchLayout loadLayout(File source) throws IOException {
+        if (source.length() > 65536) throw new IllegalArgumentException("F01: layout must be at most 64 KiB");
+        return TouchLayout.read(Files.readAllBytes(source.toPath()));
     }
 
     /** The game's built-in preset, or null when it has none. */
@@ -85,14 +105,32 @@ final class TouchLayoutStore {
     void save(TouchLayout layout) throws IOException {
         byte[] data = layout.jsonBytes();
         TouchLayout.read(data);   // never write what load() would reject
-        File directory = file.getParentFile();
+        writeAtomic(file, data);
+    }
+
+    private static void writeAtomic(File target, byte[] data) throws IOException {
+        File directory = target.getParentFile();
         if (!directory.isDirectory() && !directory.mkdirs()) throw new IOException("cannot create " + directory);
-        File temporary = new File(directory, file.getName() + ".tmp");
+        File temporary = new File(directory, target.getName() + ".tmp");
         try (FileOutputStream out = new FileOutputStream(temporary)) {
             out.write(data);
             out.getFD().sync();
         }
-        Files.move(temporary.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        Files.move(temporary.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    /**
+     * Make this game's own saved layout the default for all games (iOS makeGlobalDefault, #3252): replace
+     * global.json with it, then remove the game's own file so it follows the new default. Other games with
+     * their own files keep theirs. A following game has nothing to promote (no-op).
+     */
+    void makeGlobalDefault() throws IOException {
+        if (!canFollowGlobal()) throw new IOException("F01: the default layout is shared by games only");
+        if (!file.isFile()) return;
+        byte[] data = Files.readAllBytes(file.toPath());
+        TouchLayout.read(data);
+        writeAtomic(globalFile, data);
+        Files.deleteIfExists(file.toPath());
     }
 
     /** Read at most the limit plus one sentinel byte, regardless of provider metadata. */
@@ -132,7 +170,7 @@ final class TouchLayoutStore {
         return TouchLayout.read(data).identifier + ".json";
     }
 
-    /** Back to the game's preset, or the built-in layout when it has none. */
+    /** Restore default: drop the per-game layout so the game follows the shared default (else its preset / built-in). */
     void reset() throws IOException {
         Files.deleteIfExists(file.toPath());
     }
