@@ -14,9 +14,11 @@ void nvn_be_set_present_lower_left(int on);   // the presented window's origin a
 void bf_want_note(const char *key);
 
 // Memory pool: [mem, mem+size) is expanded outward to page boundaries to build a zero-copy buffer; look up the buffer and offset by GPU address (= CPU address)
-void nvn_be_pool_add(const void *mem, uint64_t size);
-void nvn_be_pool_cover(const void *mem, uint64_t size, uint64_t need);   // 池上伸出池尾的缓冲对象：池在 Metal 侧的覆盖扩到 [mem, mem + need)（D-6VG6）
+void nvn_be_pool_add(const void *mem, uint64_t size);            // 宿主自己登记的池（虚拟池段、视频池、帧录、地址兜底）：按起点注销
+void nvn_be_pool_add_obj(const void *obj, const void *mem, uint64_t size);   // 游戏的池：按池对象 obj 登记，nvn_be_pool_del_obj 按对象注销（同起点的别的池不动）
+void nvn_be_pool_cover(const void *obj, const void *mem, uint64_t size, uint64_t need);   // 池上伸出池尾的缓冲对象：池对象 obj 在后端的覆盖扩到 [mem, mem + need)（D-6VG6）
 void nvn_be_pool_del(const void *mem);
+void nvn_be_pool_del_obj(const void *obj, const void *mem);
 // 安卓直连：宿主已建立可读写别名；phys 为 0 时只撤掉该虚拟区间。
 int rp_buf_alias_set(uint64_t at, uint64_t len, uint64_t phys);
 // 虚拟池（hle_nvn.c，苹果宿主）：[at, at+len) 是虚拟池地址（不是宿主内存）。alias：登记成物理内存 phys 所在那条池的别名（同一个 Metal 缓冲、同一批字节，不另占内存）；

@@ -861,7 +861,7 @@ void bf_want_note(const char *key) {
 
 // ---------- Memory pools ----------
 typedef struct { uintptr_t lo, hi; uintptr_t base; __unsafe_unretained id<MTLBuffer> buf; uint64_t gpu; const void *key; int res; uintptr_t host;
-    int reg, gm, gslot, gout; uint64_t gseen, gfence; uint8_t alias, vpf; uint64_t dead; uint64_t rseen; int rout; } pool_ent;   // dead：游戏已释放，等到第 dead 次提交开始才真正注销（pool_reap；0 = 活着）   // res: already in the residency set (on demand, see pool_res); host: the CPU bytes of the pool (pool_host). The raw pool table's on-demand residency (gmem_scan):
+    int reg, gm, gslot, gout; uint64_t gseen, gfence; uint8_t alias, vpf; uint64_t dead; uint64_t rseen; int rout; const void *own; } pool_ent;   // own：登记它的游戏池对象（nvn_be_pool_add_obj），注销按 key + own 认；NULL = 宿主自己登记的   // dead：游戏已释放，等到第 dead 次提交开始才真正注销（pool_reap；0 = 活着）   // res: already in the residency set (on demand, see pool_res); host: the CPU bytes of the pool (pool_host). The raw pool table's on-demand residency (gmem_scan):
     // reg: an address of it went to the GPU through a binding (pool_res): resident for good; gm: resident because a raw access reached it (1; 2 = for good, no access bit was free);
     // gslot: its bit in the access bitmap + 1 (0: none); gout: times it was taken out for not being reached; gseen: the frame its bit was last seen; gfence: the submission after which the last taking out lets it go
     // rseen: the frame an address of it last went out through pool_res; rout: times it was taken out of the residency set for not being addressed for long (pool_age)
@@ -898,7 +898,7 @@ static void pidx_removing(int i) {   // before g_pools[i] = g_pools[--g_npool]: 
 //   ② Metal 按资源对象跟踪读写先后，经一块写、经另一块读同一地址不算依赖（#2696：计算着色器写间接绘制参数的那块与绘制读参数的那块不是同一个对象，参数读成 0、地面人物不画）。原始全局内存表（着色器自己查池表）要整池：big_full（gmem_map）。
 //   只为 CPU 读（addr_cpu）或只问在不在（pool_known）的查询不建块：块是 GPU 用的
 enum { BIG_MIN = 512u << 20, BIG_S = 16u << 20, BIG_UNKNOWN = 64u << 20, BIG_MAX = 32 };
-typedef struct { uintptr_t lo, hi, a, b; const void *mem; int *chunk, full; NSMutableArray *old; uint64_t dead; } big_pool;   // chunk：每个 16 MB 步长落在哪一块（池表下标 + 1）；full：一块盖住整池；old：并块时下表的旧块缓冲，等下次提交开头连同建在上面的视图一起退（big_retire_flush）
+typedef struct { uintptr_t lo, hi, a, b; const void *mem; int *chunk, full; NSMutableArray *old; uint64_t dead; const void *own; } big_pool;   // chunk：每个 16 MB 步长落在哪一块（池表下标 + 1）；full：一块盖住整池；old：并块时下表的旧块缓冲，等下次提交开头连同建在上面的视图一起退（big_retire_flush）
 static big_pool g_big[BIG_MAX]; static int g_nbig; static uint64_t g_big_chunks;   // g_big_chunks：建过的块（读数）
 // 池表删一条时（gone 走、末尾那条 from 改名为 gone）大池块表里的下标跟着改：块表记的是池表下标，别的池被删、挪进空位的若是某个大池的块，
 //   不改就指着别人的条目（GPU 地址落到别的缓冲上）；走的若正是块，块表那格清掉（下次查到再包）。调用方持 g_mu
@@ -1277,10 +1277,12 @@ static uintptr_t pool_host(uintptr_t a, uintptr_t b, int *view) {
 static void tbuf_drop_range(uintptr_t lo, uintptr_t hi);
 static void ptba_drop_range(uintptr_t lo, uintptr_t hi);
 static int g_pool_refuse = -1;   // S2A_POOL_NOCOPY_REFUSE（见 nvn_be_pool_add_body）；单测直接设
-static void nvn_be_pool_add_body(const void *mem, uint64_t size);
-void nvn_be_pool_add(const void *mem, uint64_t size) { @autoreleasepool { nvn_be_pool_add_body(mem, size); } }
+static void nvn_be_pool_add_body(const void *own, const void *mem, uint64_t size);
+void nvn_be_pool_add(const void *mem, uint64_t size) { @autoreleasepool { nvn_be_pool_add_body(NULL, mem, size); } }
+// 游戏的池（nvnMemoryPoolInitialize）按池对象登记、按对象注销：同起点的两个池（游戏没 Finalize 就在同一段内存上再建）注销时互不删到
+void nvn_be_pool_add_obj(const void *obj, const void *mem, uint64_t size) { @autoreleasepool { nvn_be_pool_add_body(obj, mem, size); } }
 static void pool_reap(uintptr_t olo, uintptr_t ohi);
-static void nvn_be_pool_add_body(const void *mem, uint64_t size) {
+static void nvn_be_pool_add_body(const void *own, const void *mem, uint64_t size) {
     mtl_init(); g_reg_gen++;
     uintptr_t pg = (uintptr_t)getpagesize(), lo = (uintptr_t)mem, hi = lo + size;
     tbuf_drop_range(lo, hi); ptba_drop_range(lo, hi);
@@ -1294,7 +1296,7 @@ static void nvn_be_pool_add_body(const void *mem, uint64_t size) {
     if (total >= BIG_MIN && !view && ha == a && pool_chunks()) {   // 大池：不建自己的缓冲，查到哪包到哪（big_lookup）
         pthread_mutex_lock(&g_mu);
         int *ch = g_nbig < BIG_MAX ? calloc((size_t)((b - a) >> 24) + 1, sizeof *ch) : NULL;
-        if (ch) { g_big[g_nbig++] = (big_pool){lo, hi, a, b, mem, ch, 0, [NSMutableArray array]}; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1); if (addr_meets(lo, hi)) atomic_fetch_add(&g_gmem_pgen, 1); g_pool_adds++; }
+        if (ch) { g_big[g_nbig++] = (big_pool){lo, hi, a, b, mem, ch, 0, [NSMutableArray array], .own = own}; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1); if (addr_meets(lo, hi)) atomic_fetch_add(&g_gmem_pgen, 1); g_pool_adds++; }
         pthread_mutex_unlock(&g_mu);
         if (ch) { static int nl; if (nl++ < 8) MLOG("memory pool %p+%llu MB: in %u MB chunks, wired as far as GPU lookups reach", mem, (unsigned long long)(size >> 20), BIG_S >> 20); return; }
     }
@@ -1364,7 +1366,7 @@ static void nvn_be_pool_add_body(const void *mem, uint64_t size) {
         g_cap = c; }
     uintptr_t alo = lo > ca ? lo : ca, ahi = hi < ca + cl ? hi : ca + cl;
     g_plast = -1; atomic_fetch_add(&g_pool_gen, 1); if (addr_meets(alo, ahi)) atomic_fetch_add(&g_gmem_pgen, 1);   // the last hit and the per-thread caches are invalid (pool_find, pc_get)
-    g_pools[g_npool++] = (pool_ent){alo, ahi, ca, buf, buf.gpuAddress, mem, 0, cha}; pidx_added();   // not in the residency set yet: put in the first time it is addressed (pool_res)
+    g_pools[g_npool++] = (pool_ent){alo, ahi, ca, buf, buf.gpuAddress, mem, 0, cha, .own = own}; pidx_added();   // not in the residency set yet: put in the first time it is addressed (pool_res)
     g_pool_adds++;
     [g_keep addObject:buf];
     pthread_mutex_unlock(&g_mu);
@@ -1426,8 +1428,9 @@ static void pool_unlist(int i) {   // take entry i out of the table (its buffer 
     pidx_removing(i); g_pools[i] = g_pools[--g_npool]; if (i < g_npool && g_pools[i].gslot) g_gslot_pool[g_pools[i].gslot - 1] = i;   // the moved pool's bit follows it
     g_plast = -1; atomic_fetch_add(&g_pool_gen, 1); if (gm_hit) atomic_fetch_add(&g_gmem_pgen, 1);
 }
-static void nvn_be_pool_del_body(const void *mem);
-void nvn_be_pool_del(const void *mem) { @autoreleasepool { nvn_be_pool_del_body(mem); } }
+static void nvn_be_pool_del_body(const void *own, const void *mem);
+void nvn_be_pool_del(const void *mem) { @autoreleasepool { nvn_be_pool_del_body(NULL, mem); } }
+void nvn_be_pool_del_obj(const void *obj, const void *mem) { @autoreleasepool { nvn_be_pool_del_body(obj, mem); } }
 // 池注销按回放顺序（宿主图形未实现清单 #5 的根修）：游戏 Finalize 一个池之后，之前录好、之后才提交的命令仍可能引用它（马车 8 Mac 局取证：
 //   池外地址「落在最近一次释放的池里」）。Finalize 时只标记（dead = 下下次提交的序号），池照旧能被查到；等释放之后又完整回放过一次提交
 //   （nvn_be_sub_begin 里 pool_reap）才真正注销。新池登记到与待删条目重叠的地址时，先删掉旧条目（旧零拷贝缓冲可能盖着已重新映射的页）
@@ -1443,13 +1446,13 @@ static void pool_reap(uintptr_t olo, uintptr_t ohi) {   // 调用方持 g_mu：�
         int gm_hit = addr_meets(b->lo, b->hi);
         free(b->chunk); g_big[k] = g_big[--g_nbig]; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1); if (gm_hit) atomic_fetch_add(&g_gmem_pgen, 1); k--; }
 }
-static void nvn_be_pool_del_body(const void *mem) {
+static void nvn_be_pool_del_body(const void *own, const void *mem) {
     dispatch_sync(ph_queue(), ^{});   // first-upload hashes still reading guest memory (see NvPkg ph): the game frees the pool's memory once this returns
     g_reg_gen++;
     uintptr_t dlo[16], dhi[16]; int nd = 0;
     pthread_mutex_lock(&g_mu);
     for (int i = 0; i < g_npool; i++) {
-        if (g_pools[i].key != mem || g_pools[i].dead) continue;
+        if (g_pools[i].key != mem || g_pools[i].own != own || g_pools[i].dead) continue;
         if (!g_pools[i].alias && nd < 16) { dlo[nd] = g_pools[i].lo; dhi[nd] = g_pools[i].hi; nd++; }
         // 当场删的两类：地址兜底自己登记的池（adhoc_drop：上一次提交已回放完）；虚拟池的别名（撤页 / 改挂是队列上的映射操作，按提交顺序生效，
         //   留着旧别名会让之后的读写落到撤掉 / 改挂前的物理页：t_nvn_vpool_unaligned ④⑤）；虚拟池的副本 / 视图同理（#2696：视图让位给它底下各段的别名、副本让位给视图，
@@ -1458,7 +1461,7 @@ static void nvn_be_pool_del_body(const void *mem) {
         { uint64_t q = g_freed_seq++; g_freed[q % FREED_RING].lo = g_pools[i].lo; g_freed[q % FREED_RING].hi = g_pools[i].hi; g_freed[q % FREED_RING].seq = q; }   // 取证环按游戏释放的时刻记
         g_pools[i].dead = g_sub_serial + 2;
     }
-    for (int k = 0; k < g_nbig; k++) if (g_big[k].mem == mem && !g_big[k].dead) {
+    for (int k = 0; k < g_nbig; k++) if (g_big[k].mem == mem && g_big[k].own == own && !g_big[k].dead) {
         if (nd < 16) { dlo[nd] = g_big[k].lo; dhi[nd] = g_big[k].hi; nd++; }
         g_big[k].dead = g_sub_serial + 2;   // 大池记录随池到期（pool_reap）
     }
@@ -1494,7 +1497,7 @@ static int big_new(big_pool *b, uintptr_t lo, uintptr_t hi, uintptr_t end) {   /
     if (g_npool == g_cap) { int c = g_cap ? g_cap * 2 : 64; if (!GROW(g_pools, (size_t)c * sizeof *g_pools, "memory pool table")) return -1; g_cap = c; }
     uintptr_t alo = lo < b->lo ? b->lo : lo, ahi = end > b->hi ? b->hi : end;
     g_plast = -1; atomic_fetch_add(&g_pool_gen, 1); if (addr_meets(alo, ahi)) atomic_fetch_add(&g_gmem_pgen, 1);
-    g_pools[g_npool++] = (pool_ent){alo, ahi, lo, buf, buf.gpuAddress, b->mem, 0, lo}; pidx_added();   // hi = 缓冲真盖到的地方（别的查找照常按它判装不装得下）
+    g_pools[g_npool++] = (pool_ent){alo, ahi, lo, buf, buf.gpuAddress, b->mem, 0, lo, .own = b->own}; pidx_added();   // hi = 缓冲真盖到的地方（别的查找照常按它判装不装得下）
     g_pools[g_npool - 1].dead = b->dead;   // 释放后、回收前包出的块随池一起到期
     [g_keep addObject:buf]; g_big_chunks++;
     (void)hi; return g_npool - 1;
@@ -1658,7 +1661,7 @@ static int mem_first_prot(uint64_t a, uint64_t n) {   // [a, a + n) 里第一处
     }
     return 3;
 }
-void nvn_be_pool_cover(const void *mem, uint64_t size, uint64_t need) {
+void nvn_be_pool_cover(const void *obj, const void *mem, uint64_t size, uint64_t need) {
     if (!mem || need <= size) return;
     mtl_init();
     uintptr_t lo = (uintptr_t)mem;
@@ -1695,7 +1698,7 @@ void nvn_be_pool_cover(const void *mem, uint64_t size, uint64_t need) {
         gpw_host_write_end((void *)lo, need);   // 分块池的块之后由 big_new 建，它自己再解保护
         return;
     }
-    nvn_be_pool_add(mem, need);
+    @autoreleasepool { nvn_be_pool_add_body(obj, mem, need); }   // 记在这个池对象名下：Finalize 按对象连它一起注销
     gpw_host_write_end((void *)lo, need);   // 缓冲已建好：同页仍陈旧的 GOB 重上保护、重取戳
     if (atomic_fetch_add(&said, 1) < 8) MLOG("memory pool %p+%#llx: a buffer object reaches %#llx past its start; the pool's Metal buffer now covers it (the memory after the pool, as the hardware addresses it; page access there was %d: 0 none, 1 read, 3 read-write)",
                                              mem, (unsigned long long)size, (unsigned long long)need, prot);

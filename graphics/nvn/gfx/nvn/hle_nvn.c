@@ -511,10 +511,57 @@ static inline uint64_t pool_ga(const pool_t *o) { pool_mark_addressed(o); return
 
 static uint8_t *vpool_reserve(const pool_t *o); static void vpool_release(const pool_t *o);   // sparse virtual pools, see MapVirtual
 #if defined(__ANDROID__) || defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
-void nvn_be_pool_add_typed(const void *mem, uint64_t size, uint32_t flags) __attribute__((weak));
+void nvn_be_pool_add_typed(const void *obj, const void *mem, uint64_t size, uint32_t flags) __attribute__((weak));
 #endif
+// 活着的游戏池对象（Initialize 到 Finalize）：对象、存储区间、登记来源（调 nvnMemoryPoolInitialize 的游戏代码地址）、登记时存储是否整段映射。
+//   后端按池对象登记 / 注销；这张表只管认出遗留登记：游戏没 Finalize 就重建池、或释放了池的内存却没 Finalize，旧登记会整段盖住同一段内存上的新池，
+//   查找答到旧池、脏页同步落错镜像（画面错、偶发、看地址）。登记时比对，认出就打【红】（带两池地址、大小、来源）
+typedef struct { const void *obj; uintptr_t lo, hi; const void *pc; int mapped; } live_pool;
+static live_pool *g_lp; static int g_nlp, g_lp_cap; static pthread_mutex_t g_lp_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uint64_t g_lp_red;   // 遗留池【红】的条数（前 8 条与 2 的幂次打行）
+uint64_t nvn_pool_stale_n(void) { return atomic_load(&g_lp_red); }   // 单测读数
+static int lp_say(void) { uint64_t n = atomic_fetch_add(&g_lp_red, 1) + 1; return n <= 8 || !(n & (n - 1)); }
+int s2a_mem_mapped(uint64_t addr, uint64_t size) __attribute__((weak));   // 游戏映射表（runtime/src/svc_mem.c；下文另有同一声明）
+// [lo, hi) 在游戏自己的映射表里整段映射着：游戏释放内存走映射表，按它判「游戏已还掉」。不链原生层（NVN 单测、回放工具）时没有映射表，回 0：不当候选、不误报
+//   （不用 mincore：Darwin 的 mincore 对没映射的页照样回 0、不报错）
+int (*nvn_pool_mapped_fn)(uint64_t addr, uint64_t size);   // 单测换成自己的映射表替身；空 = 游戏映射表
+static int range_mapped(uintptr_t lo, uintptr_t hi) { int (*f)(uint64_t, uint64_t) = nvn_pool_mapped_fn ? nvn_pool_mapped_fn : s2a_mem_mapped; return f && hi > lo && f((uint64_t)lo, (uint64_t)(hi - lo)); }
+static int lp_find(const void *obj) { for (int i = 0; i < g_nlp; i++) if (g_lp[i].obj == obj) return i; return -1; }   // 调用方持 g_lp_mu
+static void lp_add(const void *obj, uintptr_t lo, uintptr_t hi, const void *pc) {
+    const int mapped = hi > lo && range_mapped(lo, hi);
+    live_pool same = {0}, cover[4]; int nc = 0;
+    pthread_mutex_lock(&g_lp_mu);
+    if (hi > lo) for (int i = 0; i < g_nlp; i++) {
+        const live_pool *e = &g_lp[i];
+        if (e->hi <= e->lo) continue;
+        if (!same.obj && e->lo == lo) same = *e;                                            // b) 同起点已有别的活池
+        else if (nc < 4 && e->mapped && e->lo <= lo && e->hi >= hi) cover[nc++] = *e;       // c) 候选：整段包住新池、登记时映射着的（合法的套池也在里面，下面按映射筛）
+    }
+    if (g_nlp == g_lp_cap) { int c = g_lp_cap ? g_lp_cap * 2 : 256; live_pool *n = realloc(g_lp, (size_t)c * sizeof *n); if (n) { g_lp = n; g_lp_cap = c; } }
+    if (g_nlp < g_lp_cap) g_lp[g_nlp++] = (live_pool){obj, lo, hi, pc, mapped};
+    pthread_mutex_unlock(&g_lp_mu);
+    if (same.obj && lp_say())
+        LOG("【红】 MemoryPoolInitialize: 池 %p 存储 %#lx+%#lx（来源 %p）与活着的池 %p 存储 %#lx+%#lx（来源 %p）同起点：两个池登记在同一段内存上，旧池多半是游戏没 Finalize 的遗留（遗留池第 %llu 条）",
+            obj, (unsigned long)lo, (unsigned long)(hi - lo), pc, same.obj, (unsigned long)same.lo, (unsigned long)(same.hi - same.lo), same.pc, (unsigned long long)atomic_load(&g_lp_red));
+    for (int k = 0; k < nc; k++) { const live_pool c = cover[k];
+      if (!range_mapped(c.lo, c.hi) && lp_say())   // 登记时整段映射、现在有页没了：游戏已释放它的内存，登记还挂着
+        LOG("【红】 MemoryPoolInitialize: 池 %p 存储 %#lx+%#lx（来源 %p）被池 %p 存储 %#lx+%#lx（来源 %p）整段盖住，而那个池的内存已有页不在映射里：游戏释放了它却没 Finalize，查找会答到它（遗留池第 %llu 条）",
+            obj, (unsigned long)lo, (unsigned long)(hi - lo), pc, c.obj, (unsigned long)c.lo, (unsigned long)(c.hi - c.lo), c.pc, (unsigned long long)atomic_load(&g_lp_red)); }
+}
+static void lp_del(const void *obj) { pthread_mutex_lock(&g_lp_mu); int i = lp_find(obj); if (i >= 0) g_lp[i] = g_lp[--g_nlp]; pthread_mutex_unlock(&g_lp_mu); }
+static void h_nvnMemoryPoolFinalize(NVNmemoryPool *p);
 NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBuilder *b) {
     const pool_builder_t *s = (const pool_builder_t *)b; pool_t *o = (pool_t *)p;
+    const void *pc = __builtin_return_address(0);
+    // a) 同一个池对象没 Finalize 又 Initialize：NVN 语义是新池顶替旧池。按这个对象先注销旧登记（同 Finalize），再登记新的；
+    //   魔数是 POOL 但对象不在活池表里（游戏拷了一份池对象 / 垃圾恰好是魔数）不动：那份字段属于别的池，注销会删到别人
+    if (o->magic == MAGIC('P', 'O', 'O', 'L')) {
+        pthread_mutex_lock(&g_lp_mu); int live = lp_find(p) >= 0; const void *opc = live ? g_lp[lp_find(p)].pc : NULL; pthread_mutex_unlock(&g_lp_mu);
+        if (lp_say()) LOG("【红】 MemoryPoolInitialize: 池对象 %p 没 Finalize 又 Initialize（旧存储 %p+%#llx flags=%#x 来源 %p；新存储 %p+%#llx 来源 %p）：%s（遗留池第 %llu 条）",
+                          (void *)p, (void *)o->mem, (unsigned long long)o->size, o->flags, opc, (void *)s->mem, (unsigned long long)s->size, pc,
+                          live ? "按同一对象先注销旧登记再登记新的" : "对象不在活池表里，旧字段不当成它的登记、不注销", (unsigned long long)atomic_load(&g_lp_red));
+        if (live) h_nvnMemoryPoolFinalize(p);
+    }
     o->magic = MAGIC('P', 'O', 'O', 'L'); o->flags = s->flags; o->mem = s->mem; o->size = s->size; o->nvmap = ((const pool_builder_x *)b)->native;   // native：构建器给的 nvmap 句柄（SetNativeHandleNVX），MemoryPoolGetNativeHandleNVX 回它
     ((pool_x *)p)->bl_va = ((const pool_builder_x *)b)->res_bl; ((pool_x *)p)->sp_va = ((const pool_builder_x *)b)->res_sp;   // 预留的块线性 / 特殊映射地址：只读回（MemoryPoolGet{BlockLinear,Special}AddressNVX）
     if (((const pool_builder_x *)b)->native) LOG("【红】 MemoryPoolInitialize: 池 %p 由 nvmap 句柄 %d 建（SetNativeHandleNVX）：本层不导入 nvmap 内存，池没有存储", (void *)p, ((const pool_builder_x *)b)->native);
@@ -523,12 +570,13 @@ NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBu
     else if (o->mem) {
 #if defined(__ANDROID__) || defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
         if (nvn_be_pool_add_typed && !(o->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && !o->nvmap)
-            nvn_be_pool_add_typed(o->mem, o->size, o->flags);
+            nvn_be_pool_add_typed(p, o->mem, o->size, o->flags);
         else
 #endif
-            nvn_be_pool_add(o->mem, o->size);
+            nvn_be_pool_add_obj(p, o->mem, o->size);
         nvn_dirty_add_range(o->mem, o->size);
     }
+    lp_add(p, o->mem && !(o->flags & 0x200) ? (uintptr_t)o->mem : 0, o->mem && !(o->flags & 0x200) ? (uintptr_t)o->mem + o->size : 0, pc);
     if (!o->mem && !(o->flags & 0x200)) LOG("【红】 MemoryPoolInitialize: non-virtual pool has no storage flags=%#x size=%#llx", o->flags, o->size);
     // Switch 2（NVN2）：池建在 gsv GPU 可访问内存上，那段内存的 GPU 虚拟地址就是它的 CPU 虚拟地址，缓冲区地址 = 存储的 CPU 地址；游戏会拿 GetBufferAddress 的结果加偏移直接用 CPU 读写
     //   （#351：给窗口地址时 CPU 读 0xC086D00000 一带非法地址崩）。所以 NVN2 不另分窗口地址，pool_ga 回存储地址，nvn_ga2ca 对它原样过。窗口只给 Switch 1（大页对齐语义，见上）
@@ -540,10 +588,11 @@ NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBu
 static void cmdshadow_pool_gone(const uint8_t *mem, size_t n);   // command buffer section: recordings in the pool's memory are released
 // 先核魔数（审计 P1-190，同 #25 缓冲收尾）：游戏可能 Finalize 没 Initialize 过 / 已 Finalize 过的池，那时 gva / mem / flags 是垃圾或已释放，不能用
 NVN(nvnMemoryPoolFinalize, void, NVNmemoryPool *p) { if (((pool_t *)p)->magic != MAGIC('P', 'O', 'O', 'L')) return;
+    lp_del(p);
     if (((pool_t *)p)->gva) { gva_free(((pool_t *)p)->gva); ((pool_t *)p)->gva = 0; }
     if (((pool_t *)p)->flags & 0x200) vpool_release((pool_t *)p);
     if (((pool_t *)p)->mem && !(((pool_t *)p)->flags & 0x200)) {   // A virtual pool's runs were registered and are dropped by vpool_release
- nvn_dirty_remove_range(((pool_t *)p)->mem); nvn_be_pool_del(((pool_t *)p)->mem); cmdshadow_pool_gone(((pool_t *)p)->mem, ((pool_t *)p)->size); } nvn_be_alias_drop_pool(p); ((pool_t *)p)->magic = 0; }
+ nvn_dirty_remove_range(((pool_t *)p)->mem); nvn_be_pool_del_obj(p, ((pool_t *)p)->mem); cmdshadow_pool_gone(((pool_t *)p)->mem, ((pool_t *)p)->size); } nvn_be_alias_drop_pool(p); ((pool_t *)p)->magic = 0; }
 static void ft_flush(const uint8_t *a, uint64_t n);
 // CPU_UNCACHED 池的刷新也照样发布、不做空操作（11-01 维护者定：按语义对齐，不按字面对齐）：真机上它是空操作，是因为真机 CPU 与 GPU 共享缓存语义、GPU 直接看得到 CPU 写；
 //   我方贴图在 Metal 侧另有一份，刷新是「CPU 写过这段」唯一的显式信号，照真机做成空操作会在关了脏页上传的配置里漏发布（贴图停在旧内容）
@@ -5264,7 +5313,7 @@ NVN(nvnBufferInitialize, NVNboolean, NVNbuffer *buf, const NVNbufferBuilder *b) 
         uint64_t need = (uint64_t)bb->off + bb->size;
         LOG("【黄】 BufferInitialize: buffer object extends past the end of its pool (offset %#llx size %#llx pool %#llx); the pool's backing is extended to cover it", (unsigned long long)bb->off, (unsigned long long)bb->size, (unsigned long long)bb->pool->size);
         if (bb->pool->mem && !(bb->pool->flags & 0x200)) {
-            nvn_be_pool_cover(bb->pool->mem, bb->pool->size, need);
+            nvn_be_pool_cover(bb->pool, bb->pool->mem, bb->pool->size, need);
             if (bb->pool->gva && !gva_extend(bb->pool->gva, need)) LOG("【红】 BufferInitialize: the pool's GPU address range cannot grow to %#llx (the next pool's range starts too close): buffer addresses past the pool end stay unresolved", (unsigned long long)need);
         }
     }

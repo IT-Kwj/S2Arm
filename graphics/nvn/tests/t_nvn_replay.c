@@ -1759,6 +1759,39 @@ static void t_pool_l2_bounds(void) {
 //   外层池之间按「起点最大、能整段盖住」取。期望值按用例登记的区间现算，不经被测实现。
 // 旧契约「更具体的池优先」：同一段字节按访问长度落进内层或外层两份镜像（见 t_pool_nested_gpu_write）。
 static uint8_t g_pn_arena[1 << 20] __attribute__((aligned(16)));
+// 池按游戏的池对象登记 / 注销（12-18）：同一段内存上同起点的两个池（游戏没 Finalize 就又建了一个），注销按对象删准那一条；
+//   宿主自己登记的（没有对象：虚拟池段、视频池、帧录）按起点注销，只在没有对象的条目里找。期望按语义手写：删了谁，谁的那段就不再答
+//   改前按起点删「第一条同起点的」：① 删 B 删成了 A、③ 删宿主那条删成了游戏池、④ 扩池扩到了 A 头上
+static void t_pool_obj_key(void) {
+    static uint8_t m[0x40000] __attribute__((aligned(16384)));
+    static char A, B;   // 两个池对象（只用地址当身份）
+    const uint64_t b = (uint64_t)(uintptr_t)m; const uint8_t *pm = NULL; uint64_t sz = 0;
+    // ① 大的先登记（A 0x20000）、小的后登记（B 0x10000）；注销 B：A 整段还在、答 A
+    nvn_be_pool_add_obj(&A, m, 0x20000); nvn_be_pool_add_obj(&B, m, 0x10000);
+    nvn_be_pool_del_obj(&B, m);
+    CHECK(rp_pool_find(b + 0x18000, 16, &pm, &sz) == 1 && pm == m && sz == 0x20000);
+    nvn_be_pool_del_obj(&A, m);
+    CHECK(rp_pool_find(b + 8, 16, NULL, NULL) == 0);
+    // ② 反过来注销 A：B 那条留着、答 B，A 多出来的那段不再答
+    nvn_be_pool_add_obj(&A, m, 0x20000); nvn_be_pool_add_obj(&B, m, 0x10000);
+    nvn_be_pool_del_obj(&A, m);
+    CHECK(rp_pool_find(b + 8, 16, &pm, &sz) == 1 && sz == 0x10000);
+    CHECK(rp_pool_find(b + 0x18000, 16, NULL, NULL) == 0);
+    nvn_be_pool_del_obj(&B, m);
+    // ③ 宿主同起点登记一条（无对象）再按起点注销：只删它，游戏池 A 不动
+    nvn_be_pool_add_obj(&A, m, 0x20000); nvn_be_pool_add(m, 0x10000);
+    nvn_be_pool_del(m);
+    CHECK(rp_pool_find(b + 0x18000, 16, &pm, &sz) == 1 && sz == 0x20000);
+    // ④ 扩池认对象：B（0x10000）扩到 0x30000，A 仍 0x20000；注销 B 后 0x20000 之后那段不再答，A 照答
+    nvn_be_pool_add_obj(&B, m, 0x10000);
+    nvn_be_pool_cover(&B, m, 0x10000, 0x30000);
+    CHECK(rp_pool_find(b + 0x28000, 16, &pm, &sz) == 1 && sz == 0x30000);
+    nvn_be_pool_del_obj(&B, m);
+    CHECK(rp_pool_find(b + 0x28000, 16, NULL, NULL) == 0);
+    CHECK(rp_pool_find(b + 0x18000, 16, &pm, &sz) == 1 && sz == 0x20000);
+    nvn_be_pool_del_obj(&A, m);
+    CHECK(rp_pool_find(b + 8, 16, NULL, NULL) == 0);
+}
 static void t_pool_nested(void) {
     const uint64_t B = (uint64_t)(uintptr_t)g_pn_arena;
     const uint64_t BIG = 1u << 20, SMALL = 0x2000, SMALL_OFF = 0x10000;
@@ -16186,6 +16219,7 @@ int main(int argc, char **argv) {
     t_pool_l2_memo();
     t_pool_l2_bounds();
     t_pool_nested();
+    t_pool_obj_key();
     t_tex_init_registers_only();
     t_alias();
     t_gpu_tex_reregister();
