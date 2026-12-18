@@ -39,4 +39,5 @@ mutate 边界多算一拍 'if (now < e->until) return' 'if (now <= e->until) ret
 mutate 没设当成有值 'slot->has = (uint8_t)has;' 'slot->has = 1;' 'T3'
 mutate 值零当成没设 'const int has = rd(name, &v, user) != 0;' 'const int has = rd(name, &v, user) != 0 && v != 0;' 'T4'
 mutate 名字上限少一个字节 'if (n >= FC_NAME_MAX) return rd(name, &v, user) ? v : dflt;' 'if (n >= FC_NAME_MAX - 1) return rd(name, &v, user) ? v : dflt;' 'T8'
-echo 'nvk_flag_cache 宿主单测 + 7 个负对照：全部符合预期'
+mutate 旧表容量 'FC_SLOTS = 512' 'FC_SLOTS = 64' 'T6 250ms'
+echo 'nvk_flag_cache 宿主单测 + 8 个负对照：全部符合预期'
