@@ -281,9 +281,27 @@ def members(full):
     return out
 
 
-def true_paths(repo, commit):
+def true_paths(repo, commit, local=None):
     """上游这次提交的真实文件树：git 内容号 → [路径]（大小写以上游为准）。镜像放在不分大小写的盘上时，上游只差大小写的两个目录会被合成一个
-    （11-13 实测 ShinySick：同一款的全大写与首字母大写两个目录），按本地路径拼下载地址 404。经 gh（我方生成索引的机器已登录）取；取不到回 None、按本地路径"""
+    （11-13 实测 ShinySick：同一款的全大写与首字母大写两个目录），按本地路径拼下载地址 404。
+    先读本地镜像的 git 对象（local = 镜像检出；浅克隆也有这次提交的整棵树，路径大小写照 git 里记的、不受盘影响）：12-18 剖析补丁整理
+    512 秒里 443 秒是逐仓 gh api 等网络（且在重活锁里）；63 个仓逐个比对，61 个与 gh 逐条相同，1 个 gh 回 truncated（树太大被截）少 20216 条、
+    本地全，1 个 gh 取不到。本地取不出（不是 git 检出 / 没有这个提交）才经 gh（我方生成索引的机器已登录）；都取不到回 None、按本地路径"""
+    if local and os.path.isdir(os.path.join(local, '.git')):
+        try:
+            out = subprocess.run(['git', '-C', local, 'ls-tree', '-r', '-z', '--full-tree', commit], capture_output=True, timeout=120)
+        except (OSError, subprocess.SubprocessError):
+            out = None
+        if out is not None and out.returncode == 0:
+            m = {}
+            for rec in out.stdout.split(b'\0'):
+                meta, _, path = rec.partition(b'\t')
+                f = meta.split()
+                if len(f) == 3 and f[1] == b'blob':   # 子模块（commit）与目录不算，同 gh 只取 type == blob
+                    m.setdefault(f[2].decode(), []).append(path.decode('utf-8', 'surrogateescape'))
+            return m
+    if os.environ.get('S2A_PATCH_INDEX_NO_GH') == '1':
+        return None
     try:
         out = subprocess.run(['gh', 'api', f'repos/{repo}/git/trees/{commit}?recursive=1', '--jq', '.tree[] | select(.type=="blob") | .sha + "\t" + .path'],
                              capture_output=True, text=True, timeout=120)
@@ -512,7 +530,7 @@ def scan(mirror, keep_local=False, cheat_libs=False):
             if keep_local:
                 rows.extend(nxnative_rows(root, commit, lic))
             continue
-        tree = true_paths(repo, commit) if os.environ.get('S2A_PATCH_INDEX_NO_GH') != '1' else None
+        tree = true_paths(repo, commit, root)
         if tree is None:
             print(f'{d}：取不到上游文件树，路径按本地（只差大小写的目录会 404）', file=sys.stderr)
         loose_roots = set()
