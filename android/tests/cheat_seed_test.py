@@ -49,7 +49,7 @@ static void fake_release(void *ctx, struct s2a_loader_blob *b) { (void)ctx; free
 int main(int argc, char **argv) {
     if (argc != 3) return 2;
     g_root = argv[2];
-    if (!strcmp(argv[1], "source")) { struct s2a_loader_source s = {0, fake_read, fake_release}; s2a_cheats_seed_source(&s); }
+    if (!strcmp(argv[1], "source")) { struct s2a_loader_source s = {0, fake_read, fake_release, 0, 0}; s2a_cheats_seed_source(&s); }
     else seed_cheats(argv[2]);
     return 0;
 }

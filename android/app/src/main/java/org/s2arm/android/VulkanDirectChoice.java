@@ -4,14 +4,14 @@ package org.s2arm.android;
  * Vulkan 款直连的冷启动选择（#274 零配置就绪判定）。取值与 native direct_choice.h 的 S2A_VK_CHOICE_* 同值，
  * 经 NativeBridge.configureVulkanDirect 交给 s2a_android_vk_select；只在冷启动设一次，局内冻结。
  * 冷启动 intent 的 s2arm.experimental_vulkan_direct：true = 手动直连，false = 通用，"auto" = AUTO
- * （按包内 direct-vulkan.txt 与上局 fail / attempt 标记判，判不成回通用并打一行原因）。没给就用 DEFAULT。
+ * （只按包内 direct-vulkan.txt 判：有就直连、没有走通用，打一行原因）。没给就用 DEFAULT；intent 只给维护方排查用。
  */
 final class VulkanDirectChoice {
     static final int GENERIC = 0;
     static final int DIRECT = 1;
     static final int AUTO = 2;
-    /** Vulkan 款缺省选择：缺省仍不开 AUTO。维护方真机验收后只改这一行（改成 AUTO），#274。 */
-    static final int DEFAULT = GENERIC;
+    /** 缺省 AUTO（#3283）：包里有 direct-vulkan.txt 就直连，没有（NVN / GL 款）走通用；不看上局、不回通用，不给玩家选项。 */
+    static final int DEFAULT = AUTO;
 
     private VulkanDirectChoice() {}
 

@@ -387,7 +387,7 @@ class AndroidDeliveryTest(unittest.TestCase):
         self.assertEqual(self.vulkan_probe(helper), (False, 'ValueError: driver supplies non-Vulkan imports: drv_helper'))
 
     def pack_calls_until_describe(self, candidate):
-        """跑 package() 到第二次 make_pack 为止（之后的构建与本项无关），返回两次 make_pack 的命令行与打印。"""
+        """跑 package() 到挂描述符那次 make_pack（NVN 款）或拆程序（Vulkan 款不挂）为止（之后的构建与本项无关），返回 make_pack 的命令行与打印。"""
         repo = self.base / 'repo'; repo.mkdir(exist_ok=True)
         product = self.base / 'out/roots/product'
         (product / 'exefs').mkdir(parents=True, exist_ok=True)
@@ -412,6 +412,7 @@ class AndroidDeliveryTest(unittest.TestCase):
              patch.object(mod, 'export_sources', side_effect=lambda destination, env=None: shutil.copytree(repo, destination)), \
              patch.object(mod, 'build_backend', return_value='docker'), patch.object(mod, 'packed_by', return_value=PACKED_BY), \
              patch.object(mod, 'direct_vulkan_candidate', return_value=candidate) as probe, \
+             patch.object(mod, 'split_program', side_effect=Done), \
              patch('builtins.print', side_effect=lambda *a, **k: printed.append(' '.join(map(str, a)))), \
              patch.object(mod.subprocess, 'run', side_effect=run):
             with self.assertRaises(Done):
@@ -419,14 +420,20 @@ class AndroidDeliveryTest(unittest.TestCase):
         self.assertEqual(probe.call_args[0][0], product.resolve())   # 判的是这款游戏的产物根
         return calls, printed
 
-    def test_vulkan_game_pack_carries_direct_vulkan_and_descriptor(self):
+    def test_vulkan_game_pack_carries_direct_vulkan_without_nvn_descriptor(self):
         calls, printed = self.pack_calls_until_describe((True, ''))
-        self.assertEqual(len(calls), 2)
-        # 一遍出包（12-05）：只出一遍包、带 direct-vulkan.txt；describe 读这份包算 gameContentRoot（含那一行），
-        #   第二次调用只往同一份包上挂描述符，不再出包、不带出包参数
+        # #3283：Vulkan 款只出一遍包、带 direct-vulkan.txt，不挂 NVN 直连描述符（挂了运行时会冻结 NVN 直连、vk-direct 走不到，全黑）
+        self.assertEqual(len(calls), 1)
         self.assertIn('--direct-vulkan', calls[0])
-        self.assertEqual((calls[1][2], '--attach-graphics' in calls[1], '--direct-vulkan' in calls[1]), (calls[0][2], True, False))
+        self.assertNotIn('--attach-graphics', calls[0])
         self.assertTrue(any('direct-vulkan.txt' in line for line in printed))
+        self.assertTrue(any('不挂 NVN 直连描述符' in line for line in printed))
+
+    def test_nvn_game_pack_attaches_descriptor_to_the_same_pack(self):
+        calls, _ = self.pack_calls_until_describe((False, 'ValueError: direct Vulkan requires Vulkan main imports without NVN/EGL'))
+        # 一遍出包（12-05）：第二次调用只往同一份包上挂描述符，不再出包、不带出包参数
+        self.assertEqual(len(calls), 2)
+        self.assertEqual((calls[1][2], '--attach-graphics' in calls[1], '--direct-vulkan' in calls[1]), (calls[0][2], True, False))
 
     def test_refused_vulkan_game_packs_as_before_and_says_why(self):
         calls, printed = self.pack_calls_until_describe((False, 'ValueError: driver supplies non-Vulkan imports: drv_helper'))

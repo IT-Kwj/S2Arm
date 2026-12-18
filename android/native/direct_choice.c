@@ -58,21 +58,8 @@ int s2a_vk_auto_resolve(const char *game_dir, const char *state_dir, char *why, 
                  r == ENOENT ? "没有这个文件" : r == EINVAL ? "格式不对" : "读不了", r);
         say(why, why_size, text); return 0;
     }
-    struct stat st;
-    if (!join(path, sizeof path, state_dir, FAIL_FILE) && stat(path, &st) == 0) {
-        char first[160] = "";
-        FILE *f = fopen(path, "r");
-        if (f) { if (!fgets(first, sizeof first, f)) first[0] = 0; fclose(f); }
-        first[strcspn(first, "\n")] = 0;
-        snprintf(text, sizeof text, "上局直连失败，留下 %s（%s）", path, first[0] ? first : "空");
-        say(why, why_size, text); return 0;
-    }
-    if (!join(path, sizeof path, state_dir, ATTEMPT_FILE) && stat(path, &st) == 0) {
-        snprintf(text, sizeof text, "上局直连没有正常结束，留下 %s", path);
-        say(why, why_size, text); return 0;
-    }
     if (join(path, sizeof path, game_dir, DESCRIPTOR)) path[0] = 0;
-    snprintf(text, sizeof text, "就绪：%s 有效，状态目录没有 %s / %s", path, FAIL_FILE, ATTEMPT_FILE);
+    snprintf(text, sizeof text, "就绪：%s 有效", path);
     say(why, why_size, text);
     return 1;
 }

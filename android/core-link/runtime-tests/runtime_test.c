@@ -85,11 +85,23 @@ void load_modules(const char *dir, const char **names, int n) {
     record("load"); if (is("stop-load")) assert(!s2a_android_runtime_request_stop(session));
 }
 void load_modules_from_source(const struct s2a_loader_source *source, const char **names, int count) {
-    assert(is("source-ready") && source==(const struct s2a_loader_source *)0x789 && count==2 && !strcmp(names[0],"main"));
+    assert((is("source-ready") || is("v2-source-gl") || is("v2-source-gl-direct")) &&
+           source==(const struct s2a_loader_source *)0x789 && count==2 && !strcmp(names[0],"main"));
     record("load");
 }
+// GL 客体判定桩：只有新增两例回 1，其余照原直连路径（真实判法由 android/tests/guest_gl_test.c 覆盖）。
+int s2a_loader_source_guest_gl(const struct s2a_loader_source *source, const char *const *names, int n,
+                               char *why, size_t why_n) {
+    assert(source==(const struct s2a_loader_source *)0x789 && n==2 && names && !strcmp(names[0],"main"));
+    if (!is("v2-source-gl") && !is("v2-source-gl-direct")) return 0;
+    if (why && why_n) snprintf(why, why_n, "fixture OpenGL guest");
+    return 1;
+}
 unsigned s2a_unresolved_count(void) { return is("unresolved"); }
-uint64_t s2a_mem_init(const char *npdm) { assert(!strcmp(npdm,is("source-ready") ? "/verified/input/main.npdm" : "/frozen/modules/main.npdm")); record("memory"); return is("stack") ? 3 : 0x10000; }
+uint64_t s2a_mem_init(const char *npdm) {
+    assert(!strcmp(npdm, (is("source-ready") || is("v2-source-gl") || is("v2-source-gl-direct")) ? "/verified/input/main.npdm" : "/frozen/modules/main.npdm"));
+    record("memory"); return is("stack") ? 3 : 0x10000;
+}
 uint64_t s2a_program_id(void) { return is("identity") ? pid+1 : pid; }
 int s2a_android_services_start(const struct s2a_android_services_request *r, struct s2a_android_services_status *s) {
     assert(r->session_id==session && r->native_owner==(void *)0x123 && r->host_api==&host);
@@ -251,7 +263,16 @@ int main(int argc,char **argv) {
         char key[65];
         assert(!s2a_direct_implementation_key(&parsed, parsed.profile_hashes[0], key, why, sizeof why));
 
-        if (is("v2-generic") || is("v2-program")) {
+        if (is("v2-source-gl") || is("v2-source-gl-direct")) {
+            // Android 读面起局、判出 OpenGL 客体：即使描述有效、默认直连（MainActivity 传 direct），也自动改走通用 GPU。
+            r2.module_dir = NULL; r2.module_source = (const struct s2a_loader_source *)0x789;
+            r2.npdm_path = "/verified/input/main.npdm";
+            r2.graphics.json = (const uint8_t *)descriptor_json;
+            r2.graphics.bytes = descriptor_bytes;
+            g_provider_available = 1; g_frontend_ready = 1;
+            if (is("v2-source-gl-direct")) r2.mode_preference = S2A_DIRECT_MODE_DIRECT;
+            expect_generic = 1; g_v2_seen_direct = 0;
+        } else if (is("v2-generic") || is("v2-program")) {
             // AUTO + 无描述：不大意创建 provider。
         } else if (is("v2-direct") || is("v2-direct-manual") || is("v2-leftover") ||
                    is("v2-closure-stale") || is("v2-closure-same") || is("v2-closure-nostub")) {

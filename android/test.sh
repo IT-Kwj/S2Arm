@@ -83,6 +83,10 @@ s2a_gate_step bash "$android_dir/tests/diagnostics/run.sh"
 # Capacity selection is shared by the production Android host implementation.
 s2a_gate_step "${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror "$android_dir/tests/capacity/policy_test.cpp" -o "$out/capacity-policy-test"
 s2a_gate_step "$out/capacity-policy-test"
+# OpenGL 客体判定（Android 直连无 GL 前端 → 自动改走通用 GPU 路径）：合成平坦模块映像，10 例（NVN / SDL-NVN / rule1 / rule2 /
+#   glad 字串 / 冲突 / NvMM 例外 / Vulkan / 截短 / 跨扫描块边界），不读真实游戏文件。
+s2a_gate_step "${CC:-cc}" -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -I "$repo_dir/runtime/src" "$android_dir/tests/guest_gl_test.c" "$repo_dir/runtime/src/guest_gl.c" -o "$out/guest-gl-test"
+s2a_gate_step "$out/guest-gl-test"
 s2a_gate_step bash "$android_dir/tests/cf_dictionary_test.sh"
 # 模拟机型档（tests/vk/sim_tiers.sh）每次运行的独立检出：两份并行互不覆盖产物（不要 Vulkan）
 s2a_gate_step bash "$android_dir/tests/vk/sim_tree_test.sh"

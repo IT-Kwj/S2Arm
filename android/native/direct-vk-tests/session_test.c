@@ -1,5 +1,6 @@
 // Cold-start selection and descriptor framing; no game execution or HLE stand-in.
-// AUTO（#274）：本包或上局状态不满足时回通用，stderr 恰一行点名读到的文件；手动直连照旧返回错误（runtime 据此报红）。
+// AUTO（#3283）：只看包——没有有效描述时走通用，stderr 恰一行点名描述文件；上局的 fail / attempt 标记不改结论，照样直连。
+// 手动直连照旧：描述没有 / 不对返回错误（runtime 据此报红）。
 #include "direct_session.h"
 #include "direct_choice.h"
 int s2a_svc_stopping(void) { return 0; }
@@ -28,7 +29,7 @@ static void never_window(void *p) { (void)p; abort(); }
 static void write_text(const char *path, const char *text) { FILE *f = fopen(path, "w"); assert(f); fputs(text, f); assert(!fclose(f)); }
 static int exists(const char *path) { struct stat st; return stat(path, &st) == 0; }
 
-// 抓 prepare 打到 stderr 的内容：AUTO 回通用必须恰好一行，且点名 expect 这个文件
+// 抓 prepare 打到 stderr 的内容：AUTO 走通用必须恰好一行，且点名 expect 这个文件
 static int prepare_logged(const struct s2a_wsi_api *api, const char *root, const char *log, const char *expect) {
     fflush(stderr);
     int saved = dup(2); assert(saved >= 0);
@@ -80,27 +81,27 @@ int main(int argc, char **argv) {
     struct s2a_wsi_window_ops ops = {never_window, never_window};
     s2a_wsi_lease *lease = s2a_wsi_create(1, &ops); assert(lease);
     struct s2a_wsi_api api; s2a_wsi_api_fill(lease, &api);
-    if (automatic && strcmp(mode, "auto")) {
-        const char *expect = !strcmp(mode, "auto-fail") ? fail : !strcmp(mode, "auto-attempt") ? attempt : file;
-        assert(prepare_logged(&api, root, log, expect) == 0 && s2a_gfx_mode() == 0);
+    int auto_generic = !strcmp(mode, "auto-missing") || !strcmp(mode, "auto-malformed");
+    if (auto_generic) {
+        assert(prepare_logged(&api, root, log, file) == 0 && s2a_gfx_mode() == 0);
         assert(!s2a_android_vk_skip_module("subsdk0") && !s2a_direct_lookup("vkCreateInstance"));
         assert(s2a_android_vk_select(1) == EBUSY && s2a_android_vk_select(2) == 0);   // 冻结的是 AUTO 这个选择
-        // 回通用不新写 attempt，也不清上局留下的标记；停止也不碰它们
-        assert(exists(attempt) == !strcmp(mode, "auto-attempt") && exists(fail) == !strcmp(mode, "auto-fail"));
+        // 走通用不写 attempt；停止也不碰标记
+        assert(!exists(attempt) && !exists(fail));
         assert(s2a_android_vk_session_stop() == 0);
-        assert(exists(attempt) == !strcmp(mode, "auto-attempt") && exists(fail) == !strcmp(mode, "auto-fail"));
+        assert(!exists(attempt) && !exists(fail));
         s2a_wsi_destroy(lease);
-        puts("PASS AUTO falls back to generic with one line naming the file"); return 0;
+        puts("PASS AUTO without a valid descriptor selects generic with one line naming the file"); return 0;
     }
     int result = s2a_android_vk_session_prepare(&api, root, root);
-    if (!manual_direct && strcmp(mode, "auto")) {
+    if (!manual_direct && !automatic) {
         // 手动直连：描述没有 / 不对 → 返回错误，runtime 据此报红停在报红页，不悄悄改通用；没留 attempt
         assert(result == (!strcmp(mode, "missing") ? ENOENT : EINVAL) && s2a_gfx_mode() == 0 && !exists(attempt));
         s2a_wsi_destroy(lease);
         puts("PASS malformed descriptor never publishes direct mode"); return 0;
     }
     assert(result == 0 && s2a_gfx_mode() == 1);
-    assert(exists(attempt));   // 直连期间留着 attempt：被杀则下次 AUTO 回通用
+    assert(exists(attempt));   // 直连期间留着 attempt：被杀则留作「上局没正常结束」的记录（不改下次选择）
     assert(s2a_android_vk_select(0) == EBUSY);
     assert(s2a_android_vk_select(automatic ? 2 : 1) == 0);
     assert(s2a_android_vk_session_prepare(&api, root, root) == EALREADY);
@@ -114,7 +115,9 @@ int main(int argc, char **argv) {
     assert(s2a_android_vk_set_layer_query(query) == EALREADY);
     assert(s2a_android_vk_present_count() == 0 && s2a_android_vk_session_stop() == 0);
     assert(!exists(attempt));   // 正常停止清掉 attempt
-    // direct-clears-fail：上局留下的 fail 在手动直连正常结束后清掉，AUTO 恢复走直连（维护方定，同 NVN 直连）
+    // auto-fail / auto-attempt：上局标记在也照样直连（上面已证 gfx_mode 1）；AUTO 正常结束不清 fail
+    if (!strcmp(mode, "auto-fail")) assert(exists(fail));
+    // direct-clears-fail：上局留下的 fail 在手动直连正常结束后清掉（维护方定，同 NVN 直连）
     if (!strcmp(mode, "direct-clears-fail")) {
         char why[512];
         assert(!exists(fail) && s2a_vk_auto_resolve(root, root, why, sizeof why) == 1);

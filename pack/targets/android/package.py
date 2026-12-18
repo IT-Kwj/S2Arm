@@ -606,13 +606,12 @@ def package(root, out, engine=None, img_dir=None, consume=False):
             shutil.rmtree(stage / 'programs', ignore_errors=True)   # 子包已拷进根包（根包里那份才进 game.img）
             steps.step()
             steps.step()
-            descriptor = stage / 'graphics.v1.json'
-            subprocess.run([py, str(tool / 'direct_library.py'), 'describe', '--pack', str(pack), '--no-byte-check',
-                            '--identity', str(identity), '--descriptor', str(descriptor)], env=env, check=True)
+            # NVN 直连描述符只给非 Vulkan 款（#3283）：Vulkan 款挂上它，运行时会冻结 NVN 直连、vk-direct 走不到，游戏全黑
+            if not vulkan:
+                attach_nvn_descriptor(py, tool, pack, identity, stage / 'graphics.v1.json', env, packed_flags)
+            else:
+                print('Vulkan 类游戏：不挂 NVN 直连描述符（走 Vulkan 直连）。')
             steps.step()
-            subprocess.run([py, str(tool / 'make_pack.py'), str(pack), '--attach-graphics', str(descriptor), *packed_flags],
-                           env=dict(env, PYTHONUNBUFFERED='1'), check=True)
-            descriptor.unlink()
             steps.step()
             modules = split_program(pack, stage / 'program')
             warm_seed(pack, root, tool)
@@ -672,18 +671,23 @@ def program_roots(root):
     return rows
 
 
+def attach_nvn_descriptor(py, tool, pack, identity, descriptor, env, packed_flags):
+    """describe 算 NVN 直连描述符 → make_pack --attach-graphics 挂上 → 删临时描述符（根包与多程序合集各支同一套）"""
+    subprocess.run([py, str(tool / 'direct_library.py'), 'describe', '--pack', str(pack), '--no-byte-check',
+                    '--identity', str(identity), '--descriptor', str(descriptor)], env=env, check=True)
+    subprocess.run([py, str(tool / 'make_pack.py'), str(pack), '--attach-graphics', str(descriptor), *packed_flags],
+                   env=dict(env, PYTHONUNBUFFERED='1'), check=True)
+    descriptor.unlink()
+
+
 def build_child_pack(py, tool, child_root, pack, identity, env, packed_flags):
     """序号 n 那一支按根同一套出成完整安卓包：make_pack（改写、原始资源、索引）→ describe → 挂直连描述符；不拆程序、不写 game.img（随根包进 IMG）"""
     vulkan, _ = direct_vulkan_candidate(child_root, tool)
     pack.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run([py, str(tool / 'make_pack.py'), str(pack), '--root', str(child_root),
                     *(['--direct-vulkan'] if vulkan else []), *packed_flags], env=env, check=True)
-    descriptor = pack.parent / f'graphics.{pack.name}.json'
-    subprocess.run([py, str(tool / 'direct_library.py'), 'describe', '--pack', str(pack), '--no-byte-check',
-                    '--identity', str(identity), '--descriptor', str(descriptor)], env=env, check=True)
-    subprocess.run([py, str(tool / 'make_pack.py'), str(pack), '--attach-graphics', str(descriptor), *packed_flags],
-                   env=env, check=True)
-    descriptor.unlink()
+    if not vulkan:   # 同根包：Vulkan 款不挂 NVN 直连描述符（#3283）
+        attach_nvn_descriptor(py, tool, pack, identity, pack.parent / f'graphics.{pack.name}.json', env, packed_flags)
     print(f'🟢 多程序合集序号 {pack.name}：子包已出（{child_root}）', flush=True)
     return pack
 

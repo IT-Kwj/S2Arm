@@ -27,9 +27,8 @@ public final class VulkanDirectChoiceTest {
         check(VulkanDirectChoice.parse(Boolean.FALSE) == VulkanDirectChoice.GENERIC, "false → generic");
         check(VulkanDirectChoice.parse("auto") == VulkanDirectChoice.AUTO, "\"auto\" → auto");
         for (Object bad : new Object[] {null, "AUTO", "true", "direct", "", 1, 2L}) rejects(bad);
-        // 缺省只能是通用或 AUTO：手动直连当缺省会让没有描述的包起局就报红
-        check(VulkanDirectChoice.DEFAULT == VulkanDirectChoice.GENERIC || VulkanDirectChoice.DEFAULT == VulkanDirectChoice.AUTO,
-              "default must be generic or auto");
+        // 缺省 AUTO（#3283）：Vulkan 款按包自动直连；不能是手动直连（没有描述的 NVN / GL 包起局就报红），也不能是通用（Vulkan 款全黑）
+        check(VulkanDirectChoice.DEFAULT == VulkanDirectChoice.AUTO, "default must be auto");
         check(VulkanDirectChoice.name(VulkanDirectChoice.AUTO).equals("auto"), "name");
         // 与 native 同值：读 direct_choice.h 的 enum
         String header = new String(Files.readAllBytes(Paths.get(args[0])), StandardCharsets.UTF_8);
