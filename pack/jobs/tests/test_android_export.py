@@ -1338,6 +1338,7 @@ if verb == "exec-in":
     if os.environ.get("STUCK") and not os.path.exists(mark):
         open(mark, "w").close()
         time.sleep(120)      # 一个字节都不收
+        open(root + "/woke", "w").close(); sys.exit(1)   # 没被停掉、自己醒了：留记号给判据，这条不写
     sys.exit(subprocess.call(["sh", "-c", here(cmd)], stdout=subprocess.DEVNULL))
 if verb == "push": sys.exit(subprocess.call(["cp", sys.argv[4], here(sys.argv[5])]))
 if cmd.startswith("cat ") and " >> " in cmd: sys.exit(subprocess.call(["sh", "-c", here(cmd)]))
@@ -1358,20 +1359,23 @@ else: sys.exit(subprocess.call(["sh", "-c", here(cmd)]))
         self.adb = self.d / "adb"; self.adb.write_text(self.STUB % sys.executable); self.adb.chmod(0o755)
         self.src = self.d / "game.img"; self.src.write_bytes(bytes(i * 7 % 251 for i in range(2_500_000)))
 
-    def go(self, **env):
+    def go(self, quiet=6, **env):
         import time
         with mock.patch.dict(os.environ, dict(PHONE=str(self.d / "phone"), **env)), mock.patch.object(android_export, "PUSH_CHUNK", 1 << 20), \
                 mock.patch.object(android_export, "FEED_QUIET", 1.5), mock.patch.object(android_export, "PUSH_RETRY", 0.1), \
-                mock.patch.object(android_export, "QUIET", 6):
+                mock.patch.object(android_export, "QUIET", quiet):
             t0 = time.monotonic()
             return android_export.push_resumable(self.adb, "S", self.src, "/sdcard/in/game.img"), time.monotonic() - t0
 
     def test_adb_that_stops_taking_data_is_cut_and_resumed(self):
         # 第一条 adb 一个字节都不收：写管道会卡住。期望：到时停掉它、重起一条推完，不等它自己醒（120 秒）
-        text, took = self.go(STUCK="1")
+        # 判据不用墙钟：「被停掉」看它醒没醒（醒了留 woke 记号）。放弃时限 QUIET 放宽到 600 秒：每步都起一个替身进程，
+        # 机器负载高时 6 秒内凑不齐「停掉 → 换路 → 推完」，按 6 秒算会把负载误判成推不动（12-18 gate2 7e52eed577e94b65）
+        text, _ = self.go(quiet=600, STUCK="1")
         self.assertIsNone(text)
+        self.assertTrue((self.d / "phone/stuck").exists())   # 卡住那条真起过
+        self.assertFalse((self.d / "phone/woke").exists())   # 它是被停掉的，不是自己醒过来的
         self.assertEqual((self.inbox / "game.img").read_bytes(), self.src.read_bytes())
-        self.assertLess(took, 60)
 
     def test_error_and_exit_code_come_back_from_the_phone(self):
         # .part 的位置是个文件夹：手机上的写入必定失败。期望：原文里有 sh 的报错和非 0 的退出码
