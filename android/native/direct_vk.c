@@ -2,6 +2,9 @@
 // callbacks use a same-thread reverse stack bridge; other callback-bearing API
 // needs explicit adaptation. All entrypoints are handed out through host.wrap.
 #include "direct_vk.h"
+#include "present_fps.h"
+// 弱引用：产物同库链 present_fps.c（core-link/LinkSources.cmake）；只编本文件的桥 / 停局 / ns2 单测不链它，那里不打帧率行
+void s2a_present_fps_note(int path) __attribute__((weak));
 #include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -20,6 +23,8 @@ static VkSurfaceKHR surface;
 static const struct s2a_wsi_api *surface_api;
 static struct s2a_wsi_state surface_state;
 static _Atomic uint64_t presents;
+// 成功上屏一帧：浮层计数（s2a_android_vk_presents）与上屏帧率行在这一处一起记；两处上屏（桥接 vkQueuePresentKHR、VI 的 vi_present）只调它
+static void count_present(void) { atomic_fetch_add(&presents, 1); if (s2a_present_fps_note) s2a_present_fps_note(S2A_PRESENT_DIRECT_VK); }
 static _Thread_local unsigned blocking;
 static _Atomic uint64_t allocator_calls;
 static _Atomic int terminating;
@@ -551,7 +556,8 @@ static VKAPI_ATTR void VKAPI_CALL destroy_surface(VkInstance i, VkSurfaceKHR s, 
         host.block_end(); \
         static _Atomic unsigned trace_count; \
         if (atomic_fetch_add(&trace_count, 1) < 8) fprintf(stderr, "[vk-direct] driver %s result=%d\n", #name, result); \
-        if (!strcmp(#name, "vkQueuePresentKHR") && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)) atomic_fetch_add(&presents, 1); \
+        if (!strcmp(#name, "vkQueuePresentKHR") && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)) { \
+            count_present(); } \
         return result < 0 ? error(#name, result) : result; \
     }
 #include "direct_vk_commands.inc"

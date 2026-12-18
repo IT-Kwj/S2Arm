@@ -290,7 +290,7 @@ static VkResult vi_present(VkQueue q,const VkPresentInfoKHR *info){
         .swapchainCount=1,.pSwapchains=&c->native,.pImageIndices=&s->host_index};
     note_call_stage("present: 驱动 vkQueuePresentKHR");
     r=WAPI(vkQueuePresentKHR)(q,&native);
-    if(r==VK_SUCCESS||r==VK_SUBOPTIMAL_KHR){h->pending=1;s->acquired=0;atomic_fetch_add(&presents,1);pthread_cond_broadcast(&wsi_changed);}
+    if(r==VK_SUCCESS||r==VK_SUBOPTIMAL_KHR){h->pending=1;s->acquired=0;count_present();pthread_cond_broadcast(&wsi_changed);}
 done:
     if(info->pResults)info->pResults[0]=r;
     if(r<0)c->poisoned=1;

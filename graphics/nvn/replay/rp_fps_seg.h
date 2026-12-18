@@ -47,10 +47,10 @@ static inline void fseg_emit(struct fseg_win *w, uint64_t now, void (*out)(const
         const struct fseg *c = &w->s[k];
         const uint64_t t1 = k + 1 < w->n ? w->s[k + 1].t0 : now, dur = t1 > c->t0 ? t1 - c->t0 : 0;
         const double tf = fseg_target_fps(c->itv), af = dur ? (double)c->frames * 1e9 / (double)dur : 0.0;
-        char b[400];
-        snprintf(b, sizeof b, "分时（目标帧率）：第 %d/%d 段 %.3f–%.3f 秒（%.2f 秒）：游戏申请交换间隔 %d（目标 %.1f 帧/秒、帧间隔 %.1f 毫秒）；上屏 %llu 帧、实际 %.1f 帧/秒、达标 %.0f%%；超过目标间隔 1.5 倍 %llu 帧、超过 100 毫秒 %llu 帧%s",
+        char b[400];   // 帧率读数只认「上屏帧率」一行（android/native/present_fps.h）：这里只留本段帧数与达标率，不另写一种帧率
+        snprintf(b, sizeof b, "分时（目标帧率）：第 %d/%d 段 %.3f–%.3f 秒（%.2f 秒）：游戏申请交换间隔 %d（目标 %.1f 帧/秒、帧间隔 %.1f 毫秒）；上屏 %llu 帧、达标 %.0f%%；超过目标间隔 1.5 倍 %llu 帧、超过 100 毫秒 %llu 帧%s",
                  k + 1, w->n, (double)c->t0 / 1e9, (double)t1 / 1e9, (double)dur / 1e9, c->itv, tf, (double)fseg_target_ns(c->itv) / 1e6,
-                 (unsigned long long)c->frames, af, af / tf * 100.0, (unsigned long long)c->over_15, (unsigned long long)c->over_100,
+                 (unsigned long long)c->frames, af / tf * 100.0, (unsigned long long)c->over_15, (unsigned long long)c->over_100,
                  w->mixed && k + 1 == w->n ? "；本窗口切换超过 16 段，这一段混了几种间隔（目标按最后一种算）" : "");
         out(b);
     }

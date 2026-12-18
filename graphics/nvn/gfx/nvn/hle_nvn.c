@@ -5162,7 +5162,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     if (g_frame % TWIN == 0) tsummary(g_frame);
     nvn_be_set_frame(g_frame);
 #if defined(__ANDROID__) || defined(__OHOS__)
-    s2a_android_frame_note();   // 每帧一次（与上一行同点）：安卓侧量实际出图帧率，喂 GPU 提频判定（android/native/gpu_turbo.c；OHOS 为空桩）
+    s2a_android_frame_note();   // 每帧一次：安卓侧量实际出图帧率，喂 GPU 提频判定（android/native/gpu_turbo.c；OHOS 为空桩）
 #endif
     atomic_store(&g_fps_game_itv, s2a_fps_present_hook() | (g_display_mode && s2a_fps_cap_reason() != 0));   // | 不用 ||：钩子每帧都要调（动态步长）。 S2Arm 帧率表：每帧只在这里调一次（present_period 一帧被调 3 次：取图 / 入队 / 节拍器，直连线 10-26 审出），present_itv 只读结果
     // Real-device semantics: present only enqueues and returns immediately; this frame's display time is scheduled by the pacer, and the texture can be acquired again only at "display time + one period" (blocking in AcquireTexture)

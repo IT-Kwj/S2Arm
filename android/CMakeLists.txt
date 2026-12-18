@@ -614,12 +614,24 @@ else()
     target_include_directories(gpu_turbo_policy_test PRIVATE native)
     target_compile_options(gpu_turbo_policy_test PRIVATE -Wall -Wextra -Werror)
     add_test(NAME android_gpu_turbo_policy COMMAND gpu_turbo_policy_test)
-    add_executable(gpu_turbo_test tests/gpu_turbo_test.c native/gpu_turbo.c native/system_tuning.c)
+    add_executable(gpu_turbo_test tests/gpu_turbo_test.c native/gpu_turbo.c native/system_tuning.c native/present_fps.c)
     target_include_directories(gpu_turbo_test PRIVATE native)
-    target_compile_definitions(gpu_turbo_test PRIVATE S2A_GPU_TURBO_TEST)
+    target_compile_definitions(gpu_turbo_test PRIVATE S2A_GPU_TURBO_TEST S2A_PRESENT_FPS_TEST)
     target_compile_options(gpu_turbo_test PRIVATE -Wall -Wextra -Werror)
     target_link_libraries(gpu_turbo_test PRIVATE Threads::Threads)
     add_test(NAME android_gpu_turbo COMMAND gpu_turbo_test)
+    # 上屏帧率行：三条呈现路径同一函数、同一 5 秒窗口、同一格式，同一判据解析；三处上屏点接线核源码
+    add_executable(present_fps_test tests/present_fps_test.c native/present_fps.c)
+    target_include_directories(present_fps_test PRIVATE native)
+    target_compile_definitions(present_fps_test PRIVATE S2A_PRESENT_FPS_TEST)
+    target_compile_options(present_fps_test PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(present_fps_test PRIVATE Threads::Threads)
+    add_test(NAME android_present_fps COMMAND present_fps_test
+        "${CMAKE_CURRENT_SOURCE_DIR}/../graphics/nvn/replay/rp_present.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/direct_vk.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/direct_wsi.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/core-runtime/AndroidGameRuntime.cs"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../graphics/nvn/gfx/nvn/hle_nvn.c")
     # wsi_lease.c 用 pthread_condattr_setclock（Linux 专属）：同一门。
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_executable(wsi_lease_test tests/wsi_lease_test.c native/wsi_lease.c)
