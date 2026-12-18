@@ -1,0 +1,27 @@
+程序号	游戏版本	平台	设备	构建	进入游戏	依据	日期	来源
+01007E3006DDA000	未注明	安卓	vivo X200 Ultra (V2454A) · Android 16	Android test build (22ea836242)	是	局末截图判为游玩画面；局日志无崩溃行	2026-12-08	
+0100000000010000	未注明	鸿蒙	HUAWEI MateBook (HPR-W72) · HarmonyOS	S2Harmony a88efbe698	是	局末截图判为游玩画面；局日志无崩溃行	2026-12-06	
+010002D00EDD0000	未注明	鸿蒙	HUAWEI MateBook (HPR-W72) · HarmonyOS	S2Harmony 8450798823	是	局末截图判为游玩画面；局日志无崩溃行	2026-12-07	
+010007B010FCC000	未注明	鸿蒙	HUAWEI MateBook (HPR-W72) · HarmonyOS	S2Harmony 8450798823	是	局末截图判为游玩画面；局日志无崩溃行	2026-12-07	
+010009601968E000	未注明	鸿蒙	HUAWEI MateBook (HPR-W72) · HarmonyOS	S2Harmony 8450798823	是	局末截图判为游玩画面；局日志无崩溃行	2026-12-07	
+010013C00E930000	未注明	鸿蒙	HUAWEI MateBook (HPR-W72) · HarmonyOS	S2Harmony 8450798823	是	局末截图判为游玩画面；局日志无崩溃行	2026-12-06	
+010015100B514000	未注明	鸿蒙	HUAWEI MateBook (HPR-W72) · HarmonyOS	S2Harmony 8450798823	是	局末截图判为游玩画面；局日志无崩溃行	2026-12-05	
+010029F01BA3E000	未注明	鸿蒙	HUAWEI MateBook (HPR-W72) · HarmonyOS	S2Harmony a746aa9988	是	局末截图判为游玩画面；局日志无崩溃行	2026-12-12	
+010031200E044000	未注明	鸿蒙	HUAWEI MateBook (HPR-W72) · HarmonyOS	S2Harmony 8450798823	是	局末截图判为游玩画面；局日志无崩溃行	2026-12-07	
+010057D006492000	未注明	鸿蒙	HUAWEI MateBook (HPR-W72) · HarmonyOS	S2Harmony 8450798823	是	局末截图判为游玩画面；局日志无崩溃行	2026-12-07	
+0100581007068000	未注明	鸿蒙	HUAWEI MateBook (HPR-W72) · HarmonyOS	S2Harmony 8450798823	是	局末截图判为游玩画面；局日志无崩溃行	2026-12-06	
+010074F013262000	未注明	鸿蒙	HUAWEI MateBook (HPR-W72) · HarmonyOS	S2Harmony 82d187fe9e	是	局末截图判为游玩画面；局日志无崩溃行	2026-12-12	
+01007E3006DDA000	未注明	鸿蒙	HUAWEI MateBook (HPR-W72) · HarmonyOS	S2Harmony 8450798823	是	局末截图判为游玩画面；局日志无崩溃行	2026-12-07	
+01008BE00E968000	未注明	鸿蒙	HUAWEI MateBook (HPR-W72) · HarmonyOS	S2Harmony 8450798823	是	局末截图判为游玩画面；局日志无崩溃行	2026-12-07	
+01008FC00D964000	未注明	鸿蒙	HUAWEI MateBook (HPR-W72) · HarmonyOS	S2Harmony 8450798823	是	局末截图判为游玩画面；局日志无崩溃行	2026-12-07	
+010095300B6A4000	未注明	鸿蒙	HUAWEI MateBook (HPR-W72) · HarmonyOS	S2Harmony 8450798823	是	局末截图判为游玩画面；局日志无崩溃行	2026-12-07	
+010097F018538000	未注明	鸿蒙	HUAWEI MateBook (HPR-W72) · HarmonyOS	S2Harmony 8450798823	是	局末截图判为游玩画面；局日志无崩溃行	2026-12-07	
+0100A00019DE0000	未注明	鸿蒙	HUAWEI MateBook (HPR-W72) · HarmonyOS	S2Harmony 8450798823	是	局末截图判为游玩画面；局日志无崩溃行	2026-12-07	
+0100C1700CD94000	未注明	鸿蒙	HUAWEI MateBook (HPR-W72) · HarmonyOS	S2Harmony 8450798823	是	局末截图判为游玩画面；局日志无崩溃行	2026-12-07	
+0100F2C0115B6000	未注明	鸿蒙	HUAWEI MateBook (HPR-W72) · HarmonyOS	S2Harmony ca00e4fc5e	是	局末截图判为游玩画面；局日志无崩溃行	2026-12-10	
+010015100B514000	1.0.0	iPhone	iPhone (iPhone18,2) · iOS 27.0.1	0.8.3-dev (ae7ed0e01)	是	局末截图判为游玩画面；局日志无崩溃行	2026-12-17	
+01004B10157F2000	1.0.0	iPhone	iPhone (iPhone18,2) · iOS 27.0.1	0.8.3-dev (f67889d55)	是	局末截图判为游玩画面；局日志无崩溃行	2026-12-16	
+0100559011740000	15.0.0	iPhone	iPhone (iPhone18,2) · iOS 27.0.1	0.8.3-dev (83ad7547a)	是	进到游玩画面；地面与人物缺失（#2696）	2026-12-17	https://github.com/jhaizhou-ops/S2Arm/issues/2696
+01006BB00C6F0000	未注明	iPhone	iPhone	未注明	是	玩家回报：正常进入游戏	2026-12-18	https://github.com/jhaizhou-ops/S2Arm/issues/3185#issuecomment-7826933800
+01007EF00011E000	1.8.2	iPhone	iPhone (iPhone18,2) · iOS 27.0.1	0.8.3-dev (a5660c529)	是	局末截图判为游玩画面；局日志无崩溃行	2026-12-17	
+0100F2C0115B6000	未注明	iPhone	Mac (Apple M2 Pro) · macOS 26.5	0.8.3	否	玩家回报：出包成功，未报上机	2026-12-18	https://github.com/jhaizhou-ops/S2Arm/issues/3185#issuecomment-7826933800
