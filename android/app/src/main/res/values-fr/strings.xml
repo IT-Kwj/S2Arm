@@ -345,6 +345,7 @@
     <string name="rumble_strength_save_failed">Impossible d’enregistrer l’intensité de vibration pour ce jeu.</string>
     <string name="cheats_title">Codes de triche</string>
     <string name="cheats_import">Importer .txt</string>
+    <string name="cheats_import_any">Importer .txt / .zip</string>
     <string name="cheats_footer">Activez les entrées une par une ; chacune prend effet en environ une seconde, sans redémarrage. Les codes de triche peuvent affecter les sauvegardes, faites une copie d\'abord.</string>
     <string name="cheats_footer_build_id">Version de ce jeu (16 premiers chiffres de l\'ID de build) : %1$s. Les fichiers de codes de triche portent généralement ce nom ; les fichiers avec d\'autres noms ne prendront pas effet.</string>
     <string name="cheats_delete_file">Supprimer ce fichier</string>
@@ -374,7 +375,7 @@
     <string name="cheats_shared_warn_on">Activer quand même</string>
     <string name="cheats_memw_warn_title">Ce code écrit dans la mémoire du jeu</string>
     <string name="cheats_memw_warn_message">Ce code de triche écrit des données dans la mémoire du jeu. Il peut endommager votre sauvegarde, et une sauvegarde endommagée ne peut pas être réparée. L\'activer quand même ?</string>
-    <string name="cheats_footer_empty">Aucun fichier de codes de triche pour l\'instant. Touchez « Importer .txt ».</string>
+    <string name="cheats_footer_empty">Aucun fichier de codes de triche pour l\'instant. Touchez « Importer .txt / .zip ».</string>
     <string name="cheats_status_modifies_code">Modifie le code du jeu, impossible à exécuter après importation sur le téléphone</string>
     <string name="cheats_file_status">%1$s · %2$s</string>
     <string name="library_installed">%1$s : installé. Bon jeu !</string>
@@ -424,7 +425,7 @@
     <string name="guide_settings_app">**Roue dentée en haut à droite** : réglages de l\'ensemble de l\'app, comme la qualité d\'image, le sans fil local et signaler un problème.</string>
     <string name="guide_settings_game">**Sélectionnez un jeu, puis le bouton curseurs en haut (Réglages du jeu)** : les sauvegardes de ce jeu, les correctifs de la communauté, la langue et les mods.</string>
     <string name="guide_settings_ingame">**Dans un jeu, la roue dentée en haut à gauche** ouvre le menu du jeu à tout moment : position des boutons, codes de triche, etc.</string>
-    <string name="guide_cheats_import">Ajoutez des fichiers de codes de triche avec **Importer .txt** dans le panneau des codes de triche ; ils sont **désactivés** par défaut.</string>
+    <string name="guide_cheats_import">Ajoutez des fichiers de codes de triche avec **Importer .txt / .zip** dans le panneau des codes de triche ; ils sont **désactivés** par défaut.</string>
     <string name="guide_cheats_ingame">Dans un jeu : **roue dentée en haut à gauche → Codes de triche**, puis activez ceux que vous voulez. Chacun prend effet en environ une seconde.</string>
     <string name="guide_report_where">**Roue dentée en haut à droite → Signaler un problème** en bas.</string>
     <string name="guide_report_code">Ajoutez une phrase sur ce qui s\'est passé (obligatoire) et téléversez. Vous obtenez un code court commençant par **D-** ; collez-le dans le groupe de discussion ou une issue GitHub.</string>

@@ -61,7 +61,7 @@ IOS = {
                             'このコードをグループチャットまたは GitHub の Issue に貼り付けてください', '把這個碼貼到群裡或 GitHub 帖子'),
 }
 # 改成安卓说法的说明：里面要出现安卓界面上那颗按钮的字（同一语言的资源）
-NAMES_BUTTON = {'guide_settings_game': 'settings_game_section', 'guide_cheats_ingame': 'cheats_title', 'guide_cheats_import': 'cheats_import'}
+NAMES_BUTTON = {'guide_settings_game': 'settings_game_section', 'guide_cheats_ingame': 'cheats_title', 'guide_cheats_import': 'cheats_import_any'}
 # 安卓上没有的 iOS 说法（中文）：不许留在说明里
 NOT_ON_ANDROID = {'guide_cheats_ingame': 'S 级优化', 'guide_settings_app': '声音', 'guide_report_code': '可以不写'}
 # FirstRunGuide 里允许的字面量（偏好名、日志、加粗记号、示意图里的短码与手柄数字、页码分隔）

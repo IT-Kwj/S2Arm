@@ -3,6 +3,7 @@
 package org.s2arm.android;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -14,6 +15,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -60,6 +63,18 @@ public final class CheatsTest {
         for (int at; (at = ios.indexOf("%@", from)) >= 0; from = at + 2) out.append(ios, from, at).append('%').append(++n).append("$s");
         return out.append(ios.substring(from)).toString();
     }
+    private static byte[] zipOf(String[] names, byte[][] data) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (ZipOutputStream zip = new ZipOutputStream(out)) {
+            for (int i = 0; i < names.length; i++) {
+                zip.putNextEntry(new ZipEntry(names[i]));
+                if (data[i] != null) zip.write(data[i]);
+                zip.closeEntry();
+            }
+        }
+        return out.toByteArray();
+    }
+
     private static String rows(Cheats.File f) {
         List<String> out = new ArrayList<>();
         for (Cheats.Row r : f.rows) out.add((r.header ? "#" : "") + r.name + "@" + r.depth);
@@ -194,13 +209,59 @@ public final class CheatsTest {
         eq(Cheats.importName("a/b.txt"), "a_b.txt", "⑥ 路径分隔符换掉");
         eq(Cheats.importName(""), "cheat.txt", "⑥ 没有名字");
         eq(Cheats.importName(".."), "cheat.txt", "⑥ 不许 ..");
-        eq(Cheats.importFile(dir, "new", new ByteArrayInputStream(other.getBytes(StandardCharsets.UTF_8))), null, "⑥ 导入成功");
+        List<String> imported = new ArrayList<>();
+        eq(Cheats.importFile(dir, "new", new ByteArrayInputStream(other.getBytes(StandardCharsets.UTF_8)), imported), null, "⑥ 导入成功");
         eq(read(dir.resolve("new.txt")), other, "⑥ 原样拷进来");
+        eq(imported, List.of("new.txt"), "⑥ 导入名单：普通 txt 一份");
         eq(Cheats.importFile(dir, "big.txt", new ByteArrayInputStream(new byte[Cheats.MAX_IMPORT + 1])), "> 4 MB", "⑥ 超过 4 MB 不收");
         eq(Files.exists(dir.resolve("big.txt")), false, "⑥ 不收的不留文件");
         eq(Cheats.importFile(dir, "x.txt", null), "no data", "⑥ 读不到");
         InputStream broken = new InputStream() { @Override public int read() throws IOException { throw new IOException("boom"); } };
         eq(Cheats.importFile(dir, "y.txt", broken), "boom", "⑥ 读失败回原因");
+
+        // ⑥b 导入 zip（#3034：常见金手指包是 zip，里面若干 txt；自动解出 txt，不必先解压）
+        String zhCheat = "[中文标题 无敌]\n04000000 00000010 00000001\n";
+        byte[] cheatZip = zipOf(new String[] {"pack/0100ABCDEF123456.txt", "pack/readme.md", "__MACOSX/pack/._0100ABCDEF123456.txt",
+                "pack/._junk.txt", "pack/extra.TXT", "pack/dir/"},
+            new byte[][] {zhCheat.getBytes(StandardCharsets.UTF_8), "readme".getBytes(StandardCharsets.UTF_8), "junk".getBytes(StandardCharsets.UTF_8),
+                "junk".getBytes(StandardCharsets.UTF_8), other.getBytes(StandardCharsets.UTF_8), null});
+        imported.clear();
+        eq(Cheats.importFile(dir, "cheats.zip", new ByteArrayInputStream(cheatZip), imported), null, "⑥ zip 导入成功");
+        eq(imported, List.of("0100ABCDEF123456.txt", "extra.txt"), "⑥ zip 只取 .txt，目录拍平跳过 __MACOSX / ._ / 非 txt");
+        eq(read(dir.resolve("0100ABCDEF123456.txt")), zhCheat, "⑥ zip 里的 UTF-8 中文标题原样落盘");
+        eq(read(dir.resolve("extra.txt")), other, "⑥ zip 里的 .TXT 也收、改成小写 .txt（服务层只在安卓认 .txt）");
+        eq(Cheats.importFile(dir, "bad.zip", new ByteArrayInputStream("not zip".getBytes(StandardCharsets.UTF_8))), "not a zip", "⑥ 坏 zip 报原因");
+        // ⑥c 中文 Windows 打的包：条目名 GBK、不带 UTF-8 标志位（期望手写：两份都收，中文文件名按 GBK 解对）
+        java.io.ByteArrayOutputStream gbkOut = new java.io.ByteArrayOutputStream();
+        try (ZipOutputStream zip = new ZipOutputStream(gbkOut, java.nio.charset.Charset.forName("GBK"))) {
+            for (String n : new String[] {"金手指包/0100ABCDEF123457.txt", "金手指包/说明.txt"}) {
+                zip.putNextEntry(new ZipEntry(n));
+                zip.write(zhCheat.getBytes(StandardCharsets.UTF_8));
+                zip.closeEntry();
+            }
+        }
+        imported = new java.util.ArrayList<>();
+        eq(Cheats.importFile(dir, "gbk.zip", new ByteArrayInputStream(gbkOut.toByteArray()), imported), null, "⑥c GBK 条目名的 zip 导入成功");
+        eq(imported, List.of("0100ABCDEF123457.txt", "说明.txt"), "⑥c GBK 中文条目名解对、目录拍平");
+        eq(read(dir.resolve("说明.txt")), zhCheat, "⑥c GBK 包里的 txt 原文落盘");
+        // ⑥d 条目名逐个解（期望手写；GBK 码 说=CB B5 明=C3 F7）。安卓 ZipInputStream 按 UTF-8 解 GBK 名不抛、替成 U+FFFD（12-18 vivo 实测落成一串 �），
+        //   所以名字不交给 ZipInputStream 的字符集，按 ISO-8859-1 拿回原字节自己解
+        eq(Cheats.entryName("0100ABCDEF123457.txt"), "0100ABCDEF123457.txt", "⑥d ASCII 名原样");
+        eq(Cheats.entryName("\u00CB\u00B5\u00C3\u00F7.txt"), "说明.txt", "⑥d 不带标志位的 GBK 名按 GBK 解");
+        eq(Cheats.entryName("\u00E8\u00AF\u00B4\u00E6\u0098\u008E.txt"), "说明.txt", "⑥d 不带标志位的 UTF-8 名按 UTF-8 解");
+        eq(Cheats.entryName("说明.txt"), "说明.txt", "⑥d 带标志位、已解好的名原样");
+        eq(Cheats.entryName("\u0081 .txt"), "\u0081 .txt", "⑥d 两种都不是：按原字节留名，不丢");
+        byte[] noTxt = zipOf(new String[] {"readme.md"}, new byte[][] {"x".getBytes(StandardCharsets.UTF_8)});
+        eq(Cheats.importFile(dir, "none.zip", new ByteArrayInputStream(noTxt)), "no .txt in zip", "⑥ zip 里没有 txt 报原因");
+        byte[] bigZip = zipOf(new String[] {"big.txt"}, new byte[][] {new byte[Cheats.MAX_IMPORT + 1]});
+        imported.clear();
+        eq(Cheats.importFile(dir, "big.zip", new ByteArrayInputStream(bigZip), imported), "> 4 MB", "⑥ zip 内单份超 4 MB 不收");
+        eq(Files.exists(dir.resolve("big.txt")), false, "⑥ zip 超限一份都不留");
+        eq(imported, List.of(), "⑥ zip 失败不报导入");
+        String[] manyNames = new String[Cheats.MAX_ZIP_ENTRIES + 1];
+        byte[][] tiny = new byte[manyNames.length][];
+        for (int i = 0; i < manyNames.length; i++) { manyNames[i] = "c" + i + ".txt"; tiny[i] = "x".getBytes(StandardCharsets.UTF_8); }
+        eq(Cheats.importFile(dir, "many.zip", new ByteArrayInputStream(zipOf(manyNames, tiny))), "too many .txt in zip", "⑥ zip 内 txt 份数封顶");
         eq(Cheats.without(new TreeSet<>(List.of("a.txt/x", "a.txt/y", "a.txt2/x", "b.txt/x")), "a.txt"), new TreeSet<>(List.of("a.txt2/x", "b.txt/x")), "⑥ 删文件只停用这份的");
         demand(Cheats.shared("0123456789ABCDEF.player.txt") && !Cheats.shared("player.txt.bak"), "⑥ 玩家分享按文件名");
         demand(Cheats.live("生效中") && Cheats.live("生效中（编进游戏）") && !Cheats.live("关") && !Cheats.live(null), "⑥ 已生效（绿色）");

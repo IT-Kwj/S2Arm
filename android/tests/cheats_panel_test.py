@@ -100,7 +100,7 @@ def problems(src):
     need(pick is not None and int(pick.group(1)) not in codes and len(codes) == 3, 'picker request code is distinct')
     result = body(m, 'protected void onActivityResult(')
     need('if (request == CheatsPanel.PICK) {' in result and 'importCheats(picked);' in result, 'activity result: picked files imported')
-    need('Cheats.importFile(dir, name, resolver.openInputStream(uri))' in body(m, 'private void importCheats('), 'import goes through Cheats.importFile')
+    need('Cheats.importFile(dir, name, resolver.openInputStream(uri), imported)' in body(m, 'private void importCheats('), 'import goes through Cheats.importFile')
 
     # 目录：同 mods/ 那一层
     p = src['panel']

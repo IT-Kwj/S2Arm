@@ -29,7 +29,7 @@ import java.util.TreeSet;
 /**
  * 游戏内「金手指」面板（同 iOS ios/vpad_cheats.m，四指菜单进入；游戏库不加入口——维护方定游戏页只放「更新」「导出」）。
  * <ul>
- * <li>只管文件：导入 txt 到这款的金手指目录、开关写 enabled.txt、每秒读服务层写的 status.txt 显示状态、删整份文件。
+ * <li>只管文件：导入 txt（或含 txt 的 zip）到这款的金手指目录、开关写 enabled.txt、每秒读服务层写的 status.txt 显示状态、删整份文件。
  *     执行在服务层 services/S2A.Services/Cheats.cs：:game 起宿主前经 {@link #configure} 登记金手指宿主、给目录，线程才起，开关约 1 秒内生效。</li>
  * <li>目录：这款起局交给原生层的 state 目录（GameSession.stateDir，资源替换 mod 的 mods/ 也在这一层）下的 cheats/，按款分开。</li>
  * <li>解析、版本口径、列哪些文件在 Cheats（纯逻辑）。</li>
@@ -105,7 +105,7 @@ final class CheatsPanel {
         ScrollView scroll = new ScrollView(activity);
         scroll.addView(content);
         dialog = new AlertDialog.Builder(activity).setTitle(R.string.cheats_title).setView(scroll)
-            .setNeutralButton(R.string.cheats_import, (d, w) -> pick.run())
+            .setNeutralButton(R.string.cheats_import_any, (d, w) -> pick.run())
             .setPositiveButton(android.R.string.ok, null).show();
         dialog.setOnDismissListener(d -> handler.removeCallbacksAndMessages(null));
         reload();

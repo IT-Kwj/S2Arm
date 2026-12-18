@@ -345,6 +345,7 @@
     <string name="rumble_strength_save_failed">這款的震動強度沒存下來。</string>
     <string name="cheats_title">金手指</string>
     <string name="cheats_import">匯入 txt</string>
+    <string name="cheats_import_any">匯入 .txt / .zip</string>
     <string name="cheats_footer">逐條開啟，約 1 秒生效，不需重新啟動。金手指可能影響存檔，建議先備份。</string>
     <string name="cheats_footer_build_id">本遊戲版本號（組建編號前 16 位）：%1$s。金手指檔名通常就是它，名稱對不上的檔案不會生效。</string>
     <string name="cheats_delete_file">刪除這個檔案</string>
@@ -374,7 +375,7 @@
     <string name="cheats_shared_warn_on">仍然打開</string>
     <string name="cheats_memw_warn_title">這條會寫遊戲記憶體</string>
     <string name="cheats_memw_warn_message">這條會往遊戲記憶體寫資料，可能把存檔寫壞，壞了修不回來。仍要打開嗎？</string>
-    <string name="cheats_footer_empty">還沒有金手指檔案，請點「匯入 txt」。</string>
+    <string name="cheats_footer_empty">還沒有金手指檔案，請點「匯入 .txt / .zip」。</string>
     <string name="cheats_status_modifies_code">要修改遊戲程式碼，手機上匯入的用不了</string>
     <string name="cheats_file_status">%1$s · %2$s</string>
     <string name="library_installed">%1$s：已安裝完成，祝您玩得愉快</string>
@@ -424,7 +425,7 @@
     <string name="guide_settings_app">**右上角齒輪**：整個 App 的設定，畫質、連線、故障報修都在這裡。</string>
     <string name="guide_settings_game">**選中一款遊戲，點頂欄的調節圖示（遊戲設定）**：這款的存檔、社群補丁、語言和 mod。</string>
     <string name="guide_settings_ingame">**遊戲裡左上角的齒輪**，隨時開啟遊戲內選單：按鍵位置、金手指等。</string>
-    <string name="guide_cheats_import">在金手指面板點**「匯入 txt」**放進金手指檔案，**預設是關的**。</string>
+    <string name="guide_cheats_import">在金手指面板點**「匯入 .txt / .zip」**放進金手指檔案，**預設是關的**。</string>
     <string name="guide_cheats_ingame">遊戲裡：**左上角齒輪 → 金手指**，想用哪條就開啟哪條，約 1 秒生效。</string>
     <string name="guide_report_where">**右上角齒輪 → 最下面的「故障報修」**。</string>
     <string name="guide_report_code">寫一句發生了什麼（必填），點上傳，會拿到一個 **D-** 開頭的短碼，貼到群裡或 GitHub 帖子就行。</string>
