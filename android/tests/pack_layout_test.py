@@ -15,6 +15,9 @@ REPO = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location('make_pack', REPO / 'android/tools/make_pack.py')
 pack = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pack)
+spec_pkg = importlib.util.spec_from_file_location('android_package', REPO / 'pack/targets/android/package.py')
+android_package = importlib.util.module_from_spec(spec_pkg)
+spec_pkg.loader.exec_module(android_package)
 PROGRAM = '0100000000abcdef'
 
 
@@ -194,6 +197,65 @@ class PackLayoutTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {'S2A_ANDROID_BANNER': str(banner)}):
             out, _, _ = self.make('-rootbanner')
         self.assertEqual((out / 'banner.jpg').read_bytes(), b'\xff\xd8root', '产物根自己的横图优先')
+
+    def test_ondevice_pack_fetches_store_banner(self):
+        # 手机出包补取商店横图（#3151 第 3 项）：设备端环境包设 S2A_ANDROID_FETCH_BANNER=1；没有游戏库横图时按
+        # ctl/control.nacp 的应用号取一张，写进 S2A_ANDROID_BANNER 交给 make_pack 进包。
+        calls = []
+        def fetch(tid, dest):
+            calls.append(tid)
+            Path(dest).parent.mkdir(parents=True, exist_ok=True)
+            Path(dest).write_bytes(b'\xff\xd8store-banner')
+            return True, '1920x1080 jpeg'
+        env = {'S2A_ANDROID_FETCH_BANNER': '1'}
+        logs = []
+        dest = android_package.fetch_store_banner(self.root, env, self.base / 'banner-out', fetch=fetch, say=logs.append)
+        self.assertEqual(calls, ['0100000000ABCDEF'])
+        self.assertEqual(Path(env['S2A_ANDROID_BANNER']), dest)
+        self.assertEqual(dest.read_bytes(), b'\xff\xd8store-banner')
+        self.assertIn('商店横图：0100000000ABCDEF', logs[0])
+        # 开关没给（桌面路）不联网、不动 env
+        env = {}
+        self.assertIsNone(android_package.fetch_store_banner(self.root, env, self.base / 'off', fetch=fetch, say=logs.append))
+        self.assertEqual(calls, ['0100000000ABCDEF'])
+        self.assertNotIn('S2A_ANDROID_BANNER', env)
+        # 启动器已交横图 / 产物根自带 banner.jpg：不再联网
+        given = self.base / 'given.jpg'; given.write_bytes(b'x')
+        env = {'S2A_ANDROID_FETCH_BANNER': '1', 'S2A_ANDROID_BANNER': str(given)}
+        self.assertIsNone(android_package.fetch_store_banner(self.root, env, self.base / 'has-env', fetch=fetch))
+        self.assertEqual(calls, ['0100000000ABCDEF'])
+        (self.root / 'banner.jpg').write_bytes(b'\xff\xd8root-banner')
+        env = {'S2A_ANDROID_FETCH_BANNER': '1'}
+        self.assertIsNone(android_package.fetch_store_banner(self.root, env, self.base / 'has-root', fetch=fetch))
+        self.assertEqual(calls, ['0100000000ABCDEF'])
+        self.assertNotIn('S2A_ANDROID_BANNER', env)
+        (self.root / 'banner.jpg').unlink()
+
+    def test_ondevice_pack_banner_fetch_failure_does_not_block_pack(self):
+        # 断网 / 异常 / 读不出应用号：只打一行黄字、不回传半成品、env 不设横图，包照常出
+        def fails(tid, dest):
+            return False, '断网'
+        def boom(tid, dest):
+            raise OSError('boom')
+        logs = []
+        env = {'S2A_ANDROID_FETCH_BANNER': '1'}
+        out = self.base / 'fail-out'
+        out.mkdir(); (out / 'banner.jpg').write_bytes(b'partial')
+        self.assertIsNone(android_package.fetch_store_banner(self.root, env, out, fetch=fails, say=logs.append))
+        self.assertNotIn('S2A_ANDROID_BANNER', env)
+        self.assertFalse((out / 'banner.jpg').exists(), '失败不留半成品')
+        self.assertIn('商店横图没取到（断网）', logs[-1])
+        out2 = self.base / 'boom-out'
+        self.assertIsNone(android_package.fetch_store_banner(self.root, env, out2, fetch=boom, say=logs.append))
+        self.assertNotIn('S2A_ANDROID_BANNER', env)
+        self.assertIn('OSError: boom', logs[-1])
+        empty = self.base / 'no-control'; (empty / 'ctl').mkdir(parents=True)
+        self.assertIsNone(android_package.fetch_store_banner(empty, env, self.base / 'no-control-out', fetch=fails, say=logs.append))
+        self.assertIn('读不出 ctl/control.nacp', logs[-1])
+        # NACP 应用号为 0（合成根改成 0）：不联网、打黄字
+        (empty / 'ctl/control.nacp').write_bytes(bytes(0x3040))
+        self.assertIsNone(android_package.fetch_store_banner(empty, env, self.base / 'zero-out', fetch=fails, say=logs.append))
+        self.assertIn('没有应用号', logs[-1])
 
 if __name__ == '__main__':
     unittest.main()

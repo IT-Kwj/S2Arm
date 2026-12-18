@@ -209,6 +209,9 @@ BUILD_ENV_ALLOWED = frozenset({
     'S2A_VULKAN_PROFILE', 'S2A_VULKAN_REFS',
     # 启动器交来的游戏库商店横图（pack/jobs/android_export.py → make_pack 收进包里的 banner.jpg）
     'S2A_ANDROID_BANNER',
+    # 设备端出包（手机 App）没有游戏库取横图这一步（#3151 第 3 项）：package.py 按 S2A_ANDROID_FETCH_BANNER=1 补抓一张写进
+    #   S2A_ANDROID_BANNER，再交给 make_pack 进包；桌面不给这个键（启动器的 library.banner_for_export 自己会取）
+    'S2A_ANDROID_FETCH_BANNER',
     # 社区补丁 / 金手指（出包作业 pack/jobs/patches.prepare 按「S 级优化」勾选给；make_pack.community_patches → pack/orch/stages.community_selection 读，
     #   同苹果改写阶段 pack/stage_rewrite.sh）。原先不在这张表里，作业层查到的补丁到不了安卓改写，包里一份都没有
     'S2A_CPATCH_DIRS', 'S2A_CPATCH', 'S2A_CHEATS_DIRS', 'S2A_COMMUNITY_SELECT',
@@ -540,6 +543,49 @@ def temporary_pack(root, out, stage, env):
     return stage / 'pack'
 
 
+def fetch_store_banner(root, env, dest_dir, fetch=None, say=None):
+    """手机出包补取商店横图（#3151 第 3 项）：产物根与启动器都没交横图、且 S2A_ANDROID_FETCH_BANNER=1 时，
+    按 ctl/control.nacp 的应用号取一张商店横图（pack/banner_fetch.py，与游戏库同一套规则 / 门槛）到 dest_dir/banner.jpg，
+    写进 env['S2A_ANDROID_BANNER'] 交给 make_pack 进包（GameLibrary 的封面优先读到它，不再只退回方图标）。
+    横图是锦上添花：取不到打一行黄字、包照常出，不留半成品。→ 落盘 Path / None"""
+    if env.get('S2A_ANDROID_FETCH_BANNER') != '1':
+        return None
+    root = Path(root)
+    given = env.get('S2A_ANDROID_BANNER')
+    if given and Path(given).is_file():
+        return None
+    if (root / 'banner.jpg').is_file():
+        return None
+    say = print if say is None else say
+    try:
+        nacp = (root / 'ctl/control.nacp').read_bytes()
+        title = struct.unpack_from('<Q', nacp, 0x3038)[0] if len(nacp) >= 0x3040 else 0
+    except OSError as error:
+        say(f'🟡 商店横图没取到：读不出 ctl/control.nacp 的应用号（{error}）：包照常出，游戏库只有图标')
+        return None
+    if not title:
+        say('🟡 商店横图没取到：ctl/control.nacp 没有应用号：包照常出，游戏库只有图标')
+        return None
+    dest = Path(dest_dir) / 'banner.jpg'
+    if fetch is None:
+        from pack import banner_fetch
+        fetch = banner_fetch.fetch_banner
+    try:
+        ok, why = fetch(f'{title:016X}', dest)
+    except Exception as error:   # noqa: BLE001 —— 横图是锦上添花，任何失败不挡出包
+        ok, why = False, f'{type(error).__name__}: {error}'
+    if not ok or not dest.is_file():
+        say(f'🟡 商店横图没取到（{why}）：包照常出，游戏库只有图标')
+        try:
+            dest.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+    say(f'商店横图：{title:016X} → {dest}（{dest.stat().st_size} 字节）')
+    env['S2A_ANDROID_BANNER'] = str(dest)
+    return dest
+
+
 def package(root, out, engine=None, img_dir=None, consume=False):
     """engine：预编引擎目录（android/tools/engine_template.py 产出，随启动器发版提供），只取里面的 identity.json（通用 App 里直连编译器的构建身份，
     直连描述符绑它）；没给就导出已提交源码现算（开发树）。产出 <out>/android-delivery/：program/（改写模块，手机上落到版本目录 modules/）+
@@ -570,6 +616,7 @@ def package(root, out, engine=None, img_dir=None, consume=False):
                 export_sources(build_source, env)
                 tool = build_source / 'android/tools'
             stage = Path(output_tmp)
+            fetch_store_banner(root, env, Path(build_tmp) / 'banner', say=print)
             make_env = dict(env, PYTHONUNBUFFERED='1')
             pack = stage / 'pack' if consume else temporary_pack(root, out, stage, make_env)
             steps = announce(root)

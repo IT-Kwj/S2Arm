@@ -311,6 +311,8 @@ public final class PackPayloadTest {
         want.put("S2A_ANDROID_ENGINE", f + "/tool/s2a/Binaries/Android/engine");
         want.put("DSX_LIB", f + "/tool/s2a/Binaries/Prepare/dsh_vklib/libdsx.so");
         want.put("S2A_ROOTS_LEAN", "1");
+        want.put("S2A_ANDROID_FETCH_BANNER", "1");
+        want.put("SSL_CERT_FILE", f + "/rootfs/etc/ssl/certs/ca-certificates.crt");
         want.put("S2A_MEM_TOTAL_GB", "12");
         want.put("S2A_MEM_AVAIL_MB", "5120");
         want.put("S2A_NCPU", "8");
