@@ -2,7 +2,7 @@
 # 首用管线后台构建（android/native/nvn/nvn_vk_pipe_demand.c）宿主集成测：fake 建管线驱动后台线程。
 # 覆盖 kick→PENDING→建→READY、二次命中、失败→FAILED、仅着色器不同不串管线（P0 回归）、停局有界、
 # 急活插队/原地升档、提交线程原地接管（claim）、多 worker 并发与部分超时停局回收。无 GPU。
-# 负对照（S2A_DEMAND_NEG=no_urgent|no_claim|single_worker）：把对应一处改成典型错误写法后编，期望红。
+# 负对照（S2A_DEMAND_NEG=no_urgent|no_claim|single_worker|late_pend）：把对应一处改成典型错误写法后编，期望红。
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
 cc="${CC:-cc}"
@@ -35,6 +35,22 @@ PY
 import sys; src, dst, a, b = sys.argv[1:]; s = open(src).read()
 if s.count(a) != 1: raise SystemExit('负对照锚点变了：' + a)
 open(dst, 'w').write(s.replace(a, b))
+PY
+        demand="$tmp/nvn_vk_pipe_demand.c" ;;
+    late_pend)   # 改前的写法：发布时不减，worker 建完回到取活前、接手的提交线程 dem_build 返回后才减（等方醒来能读到「已建成仍在编」）
+        python3 - "$demand" "$tmp/nvn_vk_pipe_demand.c" <<'PY'
+import sys; src, dst = sys.argv[1:]; s = open(src).read()
+pub = '    atomic_fetch_sub_explicit(&g_pend, 1, memory_order_release);\n    pthread_mutex_lock(&g_life_mu);'
+hook = '          if (ms > 0) { struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L}; nanosleep(&ts, NULL); } }\n#endif'
+claim = '    int ret = dem_build(h, out, why, why_cap);   // 在编计数在 dem_build 里（发布前）减'
+stale = '    if (!dem_gen_live(j.gen)) { atomic_fetch_sub_explicit(&g_pend, 1, memory_order_release); return 2; }'
+for a in (pub, hook, claim, stale):
+    if s.count(a) != 1: raise SystemExit('负对照锚点变了：' + a)
+s = s.replace(pub, '    pthread_mutex_lock(&g_life_mu);')
+s = s.replace(hook, hook + '\n        atomic_fetch_sub_explicit(&g_pend, 1, memory_order_relaxed);')
+s = s.replace(claim, claim + '\n    atomic_fetch_sub_explicit(&g_pend, 1, memory_order_relaxed);')
+s = s.replace(stale, '    if (!dem_gen_live(j.gen)) return 2;')
+open(dst, 'w').write(s)
 PY
         demand="$tmp/nvn_vk_pipe_demand.c" ;;
     *) echo "未知负对照 $S2A_DEMAND_NEG" >&2; exit 2 ;;

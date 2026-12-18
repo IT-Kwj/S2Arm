@@ -438,6 +438,20 @@ static void check_urgent_workers(void) {
         }
         CHECK(nvn_vk_pipe_demand_pending() == 0, "multi-worker: pending returns to 0");
     }
+    // 4b) 发布即出计数：worker 建完后停 50 ms 再回去取活（测试钩子），等方醒来立刻读首遇在编，必须已不含这笔。
+    //   计数若在发布之后才减（12-17 门禁 ASan 遍时红时绿的根因），这里每次都读到 1
+    {
+        nvn_vk_pipe_demand_test_set_after_build_ms(50);
+        nvn_gpu_pipe_desc d1; uint8_t id1[32];
+        memset(&d1, 0, sizeof d1);
+        d1.st[0].sh = (nvn_gpu_shader)(uintptr_t)0x64;
+        d1.prim = 450u;
+        set_ident(id1, 0xE1);
+        CHECK(nvn_vk_pipe_demand_kick(&d1, id1, &cached) == NVK_DEMAND_PENDING, "publish-order: kick item");
+        CHECK(nvn_vk_pipe_demand_wait(&d1, id1, 2000, &out, why, sizeof why) == 0 && out != NULL, "publish-order: item builds");
+        CHECK(nvn_vk_pipe_demand_pending() == 0, "publish-order: pending already excludes a published build");
+        nvn_vk_pipe_demand_test_set_after_build_ms(0);
+    }
     // 5) 多 worker 部分超时停局：2 worker 中仅 1 个卡闸，stop 超时回收空闲 worker，滞留 worker 退出前拒绝重叠 start
     {
         nvn_vk_pipe_demand_stop();
