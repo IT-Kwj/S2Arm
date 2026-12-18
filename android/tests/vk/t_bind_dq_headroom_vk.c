@@ -306,8 +306,10 @@ static void case6_hitch_dq_diag(struct s2a_vk_device *dev) {
           "c6b stg_miss unexpected: %s", line);
     CHECK(strstr(line, "ubf_steal=11(44KiB)") != NULL,
           "c6b ubf_steal unexpected: %s", line);
-    CHECK(strstr(line, "fill=") != NULL && strstr(line, "top3=[]") == NULL,
-          "c6b top3 missing fill OP: %s", line);
+    // top3 按各 OP 累计耗时排：48 笔小 fill 排不排得进前三看机器快慢（CI 满载时被 end/begin_command_buffer、屏障挤出去过），
+    //   不是这里要证的。要证的是 DQ 录制的 OP 有计时有计数（M4 去掉计时 → top3=[]）：前三非空、每项带「耗时/笔数」
+    CHECK(strstr(line, "top3=[]") == NULL && strstr(line, "ms/") != NULL,
+          "c6b top3 has no timed DQ op: %s", line);
 
     // 紧接着再取一次：增量已清零
     memset(line, 0, sizeof line);
