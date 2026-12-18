@@ -231,6 +231,19 @@ public final class CheatsTest {
         eq(read(dir.resolve("0100ABCDEF123456.txt")), zhCheat, "⑥ zip 里的 UTF-8 中文标题原样落盘");
         eq(read(dir.resolve("extra.txt")), other, "⑥ zip 里的 .TXT 也收、改成小写 .txt（服务层只在安卓认 .txt）");
         eq(Cheats.importFile(dir, "bad.zip", new ByteArrayInputStream("not zip".getBytes(StandardCharsets.UTF_8))), "not a zip", "⑥ 坏 zip 报原因");
+        // ⑥c 中文 Windows 打的包：条目名 GBK、不带 UTF-8 标志位（期望手写：两份都收，中文文件名按 GBK 解对）
+        java.io.ByteArrayOutputStream gbkOut = new java.io.ByteArrayOutputStream();
+        try (ZipOutputStream zip = new ZipOutputStream(gbkOut, java.nio.charset.Charset.forName("GBK"))) {
+            for (String n : new String[] {"金手指包/0100ABCDEF123457.txt", "金手指包/说明.txt"}) {
+                zip.putNextEntry(new ZipEntry(n));
+                zip.write(zhCheat.getBytes(StandardCharsets.UTF_8));
+                zip.closeEntry();
+            }
+        }
+        imported = new java.util.ArrayList<>();
+        eq(Cheats.importFile(dir, "gbk.zip", new ByteArrayInputStream(gbkOut.toByteArray()), imported), null, "⑥c GBK 条目名的 zip 导入成功");
+        eq(imported, List.of("0100ABCDEF123457.txt", "说明.txt"), "⑥c GBK 中文条目名解对、目录拍平");
+        eq(read(dir.resolve("说明.txt")), zhCheat, "⑥c GBK 包里的 txt 原文落盘");
         byte[] noTxt = zipOf(new String[] {"readme.md"}, new byte[][] {"x".getBytes(StandardCharsets.UTF_8)});
         eq(Cheats.importFile(dir, "none.zip", new ByteArrayInputStream(noTxt)), "no .txt in zip", "⑥ zip 里没有 txt 报原因");
         byte[] bigZip = zipOf(new String[] {"big.txt"}, new byte[][] {new byte[Cheats.MAX_IMPORT + 1]});

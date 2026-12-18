@@ -359,8 +359,34 @@ final class Cheats {
         if (raw.length > MAX_ZIP_IMPORT) return "zip > 16 MB";
         List<String> names = new ArrayList<>();
         List<byte[]> contents = new ArrayList<>();
+        // 条目名先按 UTF-8 解；中文 Windows 打的包条目名是 GBK 且不带 UTF-8 标志位，按 UTF-8 解会抛 IllegalArgumentException（MALFORMED），
+        //   整包导不进来——这时按 GBK 重读一遍（带 UTF-8 标志位的条目 ZipInputStream 照旧按 UTF-8 解）
+        String why;
+        try {
+            why = readZipTxt(raw, StandardCharsets.UTF_8, names, contents);
+        } catch (IllegalArgumentException notUtf8) {
+            names.clear();
+            contents.clear();
+            try {
+                why = readZipTxt(raw, java.nio.charset.Charset.forName("GBK"), names, contents);
+            } catch (IllegalArgumentException notGbk) {
+                return "zip entry names are neither UTF-8 nor GBK";
+            }
+        }
+        if (why != null) return why;
+        if (names.isEmpty()) return "no .txt in zip";
+        for (int i = 0; i < names.size(); i++) {
+            String name = names.get(i);
+            write(dir.resolve(name), contents.get(i));
+            if (imported != null) imported.add(name);
+        }
+        return null;
+    }
+
+    /** 按给定字符集读一遍 zip，把 .txt 收进 names / contents；回 null = 读完，否则是失败原因。条目名解不出时抛 IllegalArgumentException。 */
+    private static String readZipTxt(byte[] raw, java.nio.charset.Charset charset, List<String> names, List<byte[]> contents) throws IOException {
         long total = 0;
-        try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(raw), StandardCharsets.UTF_8)) {
+        try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(raw), charset)) {
             for (ZipEntry entry; (entry = zip.getNextEntry()) != null; ) {
                 if (entry.isDirectory()) continue;
                 String path = entry.getName().replace('\\', '/');
@@ -377,12 +403,6 @@ final class Cheats {
             }
         } catch (ZipException bad) {
             return "not a zip";
-        }
-        if (names.isEmpty()) return "no .txt in zip";
-        for (int i = 0; i < names.size(); i++) {
-            String name = names.get(i);
-            write(dir.resolve(name), contents.get(i));
-            if (imported != null) imported.add(name);
         }
         return null;
     }
