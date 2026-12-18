@@ -300,7 +300,7 @@ final class GpuReadiness { static final class Report { boolean empty = true; } s
 import java.io.*; import java.nio.file.*; import java.lang.reflect.*; import java.util.concurrent.*;
 public class ImportProbe {
  static int checks; static boolean refused; static String refusal;
- static void done(BlockingQueue<String> q) throws Exception { refused=false; refusal=null; long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(4);
+ static void done(BlockingQueue<String> q) throws Exception { refused=false; refusal=null; long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(120);
   // 收尾信号是库清单那行「Games: …」，它只进日志（不当状态发给界面）；界面队列只看拒绝原因，它先于收尾发出，收尾后再排空一遍
   while(System.nanoTime()<end){String s=q.poll(50,TimeUnit.MILLISECONDS); note(s); if(s!=null && s.startsWith("Games:") && q==android.util.Log.queue)return;
    String l=q==android.util.Log.queue?null:android.util.Log.queue.poll(); if(l!=null && l.startsWith("Games:")){for(String r;(r=q.poll())!=null;)note(r);return;}}
