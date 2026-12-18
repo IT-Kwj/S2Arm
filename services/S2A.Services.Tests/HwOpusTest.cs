@@ -307,6 +307,7 @@ namespace S2A.Services.Tests
             TestHwOpusLimit(hwo, cases[0]);
             TestHwOpusCreateFailure(hwo);
             TestHwOpusChurnReturnsEveryReservation(hwo, cases[0], Array.Find(cases, x => x.Map != null));
+            TestHwOpusCloseReturnsReservationBeforeReturning(hwo, cases[0]);
         }
 
         // D-EDAM / D-34WP / D-PY8V（三款撞「同时存活的解码器已到上限 16」后崩）：判我们自己漏不漏名额。100 轮反复开关，第 i 轮开 1 + i % 17 个
@@ -314,6 +315,50 @@ namespace S2A.Services.Tests
         //   按轮号换关闭次序（正序 / 倒序 / 先关单数位）。期望手算：成功开 = 5 × (1+…+16+16) + (1+…+15) = 5 × 152 + 120 = 880；撞上限 5 次；
         //   参数被拒 100 次（开满 16 个的 10 轮回 0x3026F，其余 90 轮回 0x1046F = 111 | 130 << 9）、非法采样率 100 次回 0x7D26F（111 | 1001 << 9），
         //   都不给会话；每轮全关后存活回到 0、全程最多 16
+        // 名额在关闭返回之前就已还回（同真机）：游戏 CloseHandle 由原生层在同一线程上同步回调 handle_closed → 服务端 CloseSessionImpl → Dispose；
+        //   CMIF 关会话消息（类型 2）同样当场处理。所以「关一个马上开一个」不会撞上限。开满 16 → 关 1 → 立刻开 1（中间不等），两种关法各 16 次：
+        //   只关句柄 / 先发关会话消息再关句柄。期望手算：32 次关后存活都是 15、32 次立刻再开都成功、结束存活 0
+        private static void TestHwOpusCloseReturnsReservationBeforeReturning(uint hwo, OpusCase c)
+        {
+            var live = () => Ryujinx.Horizon.Sdk.Codec.Detail.HardwareOpusDecoder.LiveCount;
+            WaitFor(() => live() == 0, 5_000);
+            int before = live(), at15 = 0, reopened = 0;
+            var held = new List<uint>();
+
+            for (int k = 0; k < 16; k++)
+            {
+                uint d = OpusOpen(hwo, c);
+                if (d != 0) held.Add(d);
+            }
+
+            int full = live();
+
+            for (int i = 0; i < 32; i++)
+            {
+                if (held.Count == 0) break;   // 名额没还：再开都失败、手里没得关了，读数照常落表（不抛除零）
+                uint victim = held[i % held.Count];
+                held.Remove(victim);
+
+                if (i >= 16)
+                {
+                    Msg close = Msg.Cmif(0);
+                    close.Type = 2;   // CmifCloseSession：服务端不回应答
+                    try { Call(victim, close); } catch (InvalidOperationException) { }
+                }
+
+                FakeNative.HandleClose(victim);
+                at15 += live() == 15 ? 1 : 0;   // 不等：关闭一返回就读
+                uint d = OpusOpen(hwo, c);
+                if (d != 0) { held.Add(d); reopened++; }
+            }
+
+            foreach (uint d in held) FakeNative.HandleClose(d);
+
+            Check("hwopus 关闭返回前已还名额：开始前存活 / 开满 / 关后立刻读存活为 15 的次数 / 立刻再开成功 / 结束存活（只关句柄 16 次 + 关会话消息再关句柄 16 次）",
+                "0 / 16 / 32 / 32 / 0",
+                $"{before} / {full} / {at15} / {reopened} / {live()}");
+        }
+
         private static void TestHwOpusChurnReturnsEveryReservation(uint hwo, OpusCase single, OpusCase multi)
         {
             var live = () => Ryujinx.Horizon.Sdk.Codec.Detail.HardwareOpusDecoder.LiveCount;
