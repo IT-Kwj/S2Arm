@@ -10,5 +10,8 @@ native-test-vawin_snap_guard: $(TEST_VAGUARD)
 	T_SG_MODE=B $(BUILD)/tests/t_vawin_snap_guard
 	T_SG_MODE=C $(BUILD)/tests/t_vawin_snap_guard
 	T_SG_MODE=P $(BUILD)/tests/t_vawin_snap_guard
+	T_SG_MODE=K $(BUILD)/tests/t_vawin_snap_guard
+	T_SG_MODE=Q $(BUILD)/tests/t_vawin_snap_guard
+	T_SG_MODE=H $(BUILD)/tests/t_vawin_snap_guard
 TEST_TARGETS += native-test-vawin_snap_guard
 endif

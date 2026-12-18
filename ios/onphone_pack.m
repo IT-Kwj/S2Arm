@@ -696,6 +696,7 @@ static void keep_job_logs(NSString *job) {
 
 static void *runner(void *a) {
     (void)a;
+    { int s2a_snap_guard_release_for_pack(void); s2a_snap_guard_release_for_pack(); }   // 先放快照落点护栏（vawin.c）：两份 C# 运行时都要从低区整块保留
     s2a_nx_pack_gc_init();   // 出包库的 .NET 运行时按出包余量选 GC 档：放在任何一段之前（解包段的 Python 经 ctypes 先用到同一个库，放到抽取段就晚了；只第一次生效）
     @autoreleasepool {
         NSMutableArray<NSURL *> *scoped = [NSMutableArray array]; NSMutableArray *srcs = [NSMutableArray array];
