@@ -1707,6 +1707,33 @@ static void t_pool_l2_bounds(void) {
     CHECK(rp_pool_find(B + MID + 0x80, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + MID && n == SMALL);
     // 下界：LOW 里的同页地址，低于 MID 条目的下界，不能由它答
     CHECK(rp_pool_find(B + LOW + 0x80, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + LOW && n == SMALL);
+    // 上界真正承重的情形（4.6 起）：部分重叠的两个外层池 OVA [OVA, OVA+SMALL)、OVB [OVB, OVB+SMALL)，OVB 起点落在 OVA 中段。
+    //   重叠段按「起点最大、能整段盖住」答 OVB；OVA 的条目可答区间到 OVB 起点为止，不看上界就会把重叠段错答成 OVA。
+    //   （上面 AFTER 那条并排不重叠，MID 条目本来就因装不下被挡，不靠上界；嵌套池 4.6 起是内层、不作答案，也不靠上界。）
+    const uint64_t OVA = 0x10400, OVB = 0x10480, FAR2 = 0x50000;
+    CHECK(pool_l2_slot_test(B + OVA + 0x10) == pool_l2_slot_test(B + OVB + 0x40));   // 前提：同页同格
+    CHECK(pool_l2_slot_test(B + FAR2) != pool_l2_slot_test(B + OVA + 0x10));
+    nvn_be_pool_add((const void *)(uintptr_t)(B + OVA), SMALL);
+    nvn_be_pool_add((const void *)(uintptr_t)(B + OVB), SMALL);
+    nvn_be_pool_add((const void *)(uintptr_t)(B + FAR2), SMALL);
+    CHECK(rp_pool_find(B + OVA + 0x10, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + OVA && n == SMALL);   // 暖 OVA：可答区间 [OVA, OVB)
+    CHECK(rp_pool_find(B + FAR2 + 0x10, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + FAR2);              // 换掉单格
+    const uint64_t l2o = rp_pool_l2_hits();
+    CHECK(rp_pool_find(B + OVA + 0x10, 0x10, NULL, NULL) == 1);
+    CHECK(rp_pool_l2_hits() == l2o + 1);                                                                        // 直接映射格拿着 OVA 的条目
+    // 重叠段（OVA、OVB 都整段盖住）：答 OVB
+    CHECK(rp_pool_find(B + OVB + 0x40, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + OVB && n == SMALL);
+    // 全局单格快路（pool_find_fast 的 [lo, lim)）同理：备忘关着，OVA 的查找把快路格写成 OVA、可答区间到 OVB 起点；重叠段仍答 OVB
+    pm_flag(0);
+    const uint64_t fhv = rp_pool_fast_hits();
+    CHECK(rp_pool_find(B + OVA + 0x20, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + OVA);
+    CHECK(rp_pool_find(B + OVA + 0x30, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + OVA);
+    CHECK(rp_pool_fast_hits() >= fhv + 1);                                                                      // 快路格确实拿着 OVA
+    CHECK(rp_pool_find(B + OVB + 0x50, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + OVB && n == SMALL);   // 快路要挡住、锁内答 OVB
+    pm_flag(1);
+    nvn_be_pool_del((const void *)(uintptr_t)(B + FAR2));
+    nvn_be_pool_del((const void *)(uintptr_t)(B + OVB));
+    nvn_be_pool_del((const void *)(uintptr_t)(B + OVA));
     nvn_be_pool_del((const void *)(uintptr_t)(B + FAR));
     nvn_be_pool_del((const void *)(uintptr_t)(B + AFTER));
     nvn_be_pool_del((const void *)(uintptr_t)(B + MID));
@@ -14750,6 +14777,8 @@ static void t_graphics_cbuf_prep_before_pass(void) {
 }
 
 
+// POOL / ALIAS 臂用的独立内存（4.6：套在整块 g_pmem 池里的池是内层、不作答案，这两类臂要的池不能落在 g_pmem 里）
+static _Alignas(4096) __attribute__((unused)) uint8_t g_cbuf_ovl[3 * PG], g_cbuf_tgt[PG];   // 只在带 cbuf 用例宏时用到
 #ifdef S2A_TEST_TREG_SCRUB
 extern uint64_t rp_gwp_seq_hits;
 extern void rp_gwp_seq_test_reset(void);
@@ -14784,7 +14813,7 @@ static void cbuf_probe_drop_alias(void) {
     const uint64_t pool = rp_pool_mirror_epoch(NULL, 0);
     const uint64_t seq = rp_buf_alias_seq();
     // 只撤映射。物理池未建镜像，池登记也没改，两种旧代号都不动。
-    rp_buf_pool_gone(g_pmem + 3 * PG);
+    rp_buf_pool_gone(g_cbuf_tgt);
     CHECK(rp_buf_epoch() == ep && rp_pool_mirror_epoch(NULL, 0) == pool);
     CHECK(rp_buf_alias_seq() == seq + 2);
 }
@@ -14871,23 +14900,30 @@ static void t_cbuf_pending_reuse(void) {
             cbuf_probe_id = rp_buf_gpu_write_note(cbuf_probe_addr, 64, &cbuf_probe_key);
             CHECK(cbuf_probe_id != 0);
         } else if (arm == CBUF_PROBE_POOL) {
-            nvn_be_pool_add(g_pmem + PG, PG);
-            cbuf_probe_addr += 256;
+            // 池表一变、答案换了池：准备阶段「没有待写回」的结论不能沿用。4.6 起嵌套池不作答案（同一片只认外层池、一个 shadow），
+            // 原先在整块池里套覆盖池挡住登记的写，正是 4.6 修掉的错。改用独立内存上两个部分重叠的外层池：
+            // A = [0, PG+512)、O = [PG+128, 2PG+128)，都盖住时答起点大的 O；写登记在 A 上（O 还没加）。O 在 → 查不到；通道里删 O → 答 A、有待写回
+            const uint64_t ob = (uint64_t)(uintptr_t)g_cbuf_ovl;
+            memset(g_cbuf_ovl, 0, sizeof g_cbuf_ovl);
+            nvn_be_pool_add(g_cbuf_ovl, PG + 512);
+            cbuf_probe_addr = ob + PG + 256;
             cbuf_probe_id = rp_buf_gpu_write_note(cbuf_probe_addr, 64, &cbuf_probe_key);
             CHECK(cbuf_probe_id != 0);
-            cbuf_probe_overlay = g_pmem + PG + 128;
-            nvn_be_pool_add(cbuf_probe_overlay, 512);
+            cbuf_probe_overlay = g_cbuf_ovl + PG + 128;
+            nvn_be_pool_add(cbuf_probe_overlay, PG);
             CHECK(!rp_buf_gpu_pending(cbuf_probe_addr, 64));
         }
         if (arm == CBUF_PROBE_SAME)
             for (int i = 0; i < 100; i++) CHECK(rp_buf_alias_set(base + 4 * PG + 128 * (uint64_t)i, 64, base + 2 * PG));
         if (arm >= CBUF_PROBE_ALIAS) {
-            nvn_be_pool_add(g_pmem + 3 * PG, PG);
-            if (arm != CBUF_PROBE_ALIAS) {
-                cbuf_probe_id = rp_buf_gpu_write_note(cbuf_probe_addr, 64, &cbuf_probe_key);
-                CHECK(cbuf_probe_id != 0);   // 登记在未换算的地址。撤别名才看得到。
-            }
-            CHECK(rp_buf_alias_set(cbuf_probe_addr, 64, base + 3 * PG));
+            // 别名目标所在的池要能单独注销、撤掉别名：4.6 起套在整块 g_pmem 里的池不作答案，别名挂在外层池上，注销内层池不撤
+            //   （外层池仍映射着这段字节）。目标放独立内存上的独立池
+            memset(g_cbuf_tgt, 0, sizeof g_cbuf_tgt);
+            nvn_be_pool_add(g_cbuf_tgt, PG);
+            // 不再配「撤别名才露出来的写」：171fa886b 起按物理字节统一（与硬件一致：写被别名的虚拟地址就是写进它指向的物理页），
+            //   被别名地址自己的原字节在别名期间写不到，物理上不存在这种写。只撤映射、不推进 rp_buf_epoch 时，
+            //   别名发布序号承重的是「准备阶段拿到的镜像（目标池的）已作废、必须重查重解析」：判据看首次查询 2 次（ALIAS_PUB）/ 第二笔不复用（ALIAS_SAME）
+            CHECK(rp_buf_alias_set(cbuf_probe_addr, 64, (uint64_t)(uintptr_t)g_cbuf_tgt));
             // 发布钩子检查被撤映射时，仍有另一段对应的快照可查。
             CHECK(rp_buf_alias_set(base + 4 * PG, 64, base + 2 * PG));
         }
@@ -14921,8 +14957,8 @@ static void t_cbuf_pending_reuse(void) {
         g_cbuf_observe_pass_begin = NULL;
         rp_draw_same_stats(same_after, (uint64_t[5]){0}, &(uint64_t){0});
         CHECK(cbuf_probe_draw == n);
-        const int expect_missed = arm == CBUF_PROBE_WRITE || arm == CBUF_PROBE_POOL || arm == CBUF_PROBE_ALIAS_PUB;
-        const uint64_t first = arm == CBUF_PROBE_LAND || expect_missed ? 2 : 1;
+        const int expect_missed = arm == CBUF_PROBE_WRITE || arm == CBUF_PROBE_POOL;   // ALIAS_PUB：撤映射后没有待写回，不走「没准备」兜底（见上）
+        const uint64_t first = arm == CBUF_PROBE_LAND || expect_missed || arm == CBUF_PROBE_ALIAS_PUB ? 2 : 1;
         printf("CBUF arm=%d first queries=%llu expected=%llu staged=%d\n", arm,
                (unsigned long long)cbuf_probe_queries[0], (unsigned long long)first, cbuf_probe_stage[0]);
         CHECK(cbuf_probe_queries[0] == first && cbuf_probe_stage[0] == 1);
@@ -14937,7 +14973,7 @@ static void t_cbuf_pending_reuse(void) {
         CHECK(missed == expect_missed);
         if (arm == CBUF_PROBE_POOL && (missed != 1 || cbuf_probe_queries[0] != 2)) puts("RED CBUF-pool-after-prepare");
         if (arm == CBUF_PROBE_WRITE && (missed != 1 || cbuf_probe_queries[0] != 2)) puts("RED CBUF-write-after-prepare");
-        if (arm == CBUF_PROBE_ALIAS_PUB && (missed != 1 || cbuf_probe_queries[0] != 2)) puts("RED CBUF-alias-after-prepare");
+        if (arm == CBUF_PROBE_ALIAS_PUB && cbuf_probe_queries[0] != 2) puts("RED CBUF-alias-after-prepare");
         if (arm == CBUF_PROBE_SAME) {
             printf("CBUF same: reused=%llu queries=%llu/%llu/%llu staged=%d/%d/%d\n",
                    (unsigned long long)(same_after[2] - same_before[2]),
@@ -14951,7 +14987,8 @@ static void t_cbuf_pending_reuse(void) {
             printf("CBUF alias changed between draws: reused=%llu queries=%llu/%llu staged=%d/%d\n",
                    (unsigned long long)(same_after[2] - same_before[2]), (unsigned long long)cbuf_probe_queries[0],
                    (unsigned long long)cbuf_probe_queries[1], cbuf_probe_stage[0], cbuf_probe_stage[1]);
-            const int stale = same_after[2] != same_before[2] || cbuf_probe_queries[1] != 2 || cbuf_probe_stage[1];
+            // 两笔之间撤映射：第二笔不许复用第一笔的准备结果、要重查（没有在途写：查 1 次、照常暂存；原先配了撤别名才露出来的写，期望查 2 次、不暂存——171fa886b 起物理上不存在那种写）
+            const int stale = same_after[2] != same_before[2] || cbuf_probe_queries[1] != 1 || !cbuf_probe_stage[1];
             CHECK(!stale);
             if (stale) puts("RED CBUF-alias-same-list");
         }
