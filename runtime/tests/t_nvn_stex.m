@@ -4,13 +4,18 @@
 // S3 同一物理内存背后的块（一张贴图里、同格式两张之间）共用一个堆页、读到同样纹素；内存搬走的块换自己一页；两张都释放后页全还。RGBA8 不共享。
 // S4 GPU 写的稀疏贴图：按物理内存共享的块读到经另一张贴图写进的内容，自己一页从零开始。
 // S5 GPU 写的块：页还回堆后再映射回同一内存记「丢失」，首次映射记「新」。
-// 期望值都由测试自己按块号 / 字节算出，不跑被测实现。旧代码（没有 nvn_stex.inc）编不过 = 红
+// S6 全空的堆还给系统（D-MN9Q 12-18）：16384² R8 GPU 写贴图全映射（4096 块 = 2 个 128 MB 堆）→ 全解除映射 + 释放后活堆回落到 1 个（热堆），
+//    退役的堆数 = 峰值 − 1、都已移出驻留集；再映射 1 块不新建堆；宿主不给 retire 时堆不还（同旧行为）。
+//    页在用的堆绝不退役：全映射后只留最后一块，它的堆留着（活堆 = 热堆 + 它），那一块再解除映射后才退役。
+//    负对照（行为变异，见提交说明）：全空不退役 → 红在「活堆回落」；页在用也退役 → 红在「在用的堆留着」
+// 期望值都由测试自己按块号 / 字节算出，不跑被测实现。旧代码（没有 nvn_stex.inc）编不过 = 红；S6 旧代码（宿主结构没有 retire）编不过 = 红
 #import <Metal/Metal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "../../graphics/nvn/gfx/nvn/nvn_tex.h"
 #include "../../graphics/nvn/gfx/nvn/nvn_stex.inc"
+#include "s2a_t_result.h"
 
 static int checks, fails;
 #define CHECK(c, ...) do { checks++; if (!(c)) { fails++; printf("  ✗ "); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -27,6 +32,8 @@ typedef struct { id<MTLBuffer> b; size_t used; id<MTLResidencySet> rs; __unsafe_
 static id<MTLBuffer> h_stage(void *c, size_t n, size_t *off) { host *h = c; size_t o = (h->used + 255) & ~(size_t)255; if (o + n > h->b.length) return nil; h->used = o + n; *off = o; return h->b; }
 static void h_resident(void *c, id<MTLAllocation> a) { host *h = c; [h->rs addAllocation:a]; [h->rs commit]; }
 static id h_encoder(void *c) { return ((host *)c)->enc; }
+static int g_retired;   // S6：退役的堆（立刻移出驻留集：测试里每次同步都已等 GPU 做完）
+static void h_retire(void *c, id<MTLAllocation> a) { host *h = c; [h->rs removeAllocation:a]; [h->rs commit]; g_retired++; }
 
 static id<MTLDevice> dev; static id<MTL4CommandQueue> q; static id<MTL4CommandAllocator> al; static id<MTLSharedEvent> ev; static uint64_t evv;
 static void run(void (^enc)(id<MTL4ComputeCommandEncoder>));
@@ -269,6 +276,43 @@ static void s5(void) {
     printf("  S5 GPU-written R8: a tile mapped again onto memory whose page had gone back counts as lost, onto new memory as fresh\n");
 }
 
+static void s6(void) {
+    nvn_texdesc d = {1, 0x1, 0x28, 0, 16384, 16384, 1, 1, 0, 0}; nvn_texlayout L; nvn_tex_layout(&d, &L); uint64_t np = L.size >> 16;
+    guest ga = {NULL, L.size, malloc(np), calloc(np, 1), calloc(np, 8)};
+    memset(ga.map, 1, np);
+    MTLTextureDescriptor *td = [MTLTextureDescriptor new]; td.pixelFormat = MTLPixelFormatR8Unorm; td.width = 16384; td.height = 16384; td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    nvn_stex *a = nvn_stex_new(dev, td, &d, 1); CHECK(a != NULL, "S6 GPU-written sparse texture not created"); if (!a) return;
+    id<MTLTexture> ta = nvn_stex_take(a);
+    id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
+    host h = {[dev newBufferWithLength:4 << 20 options:MTLResourceStorageModeShared], 0, rs};
+    [rs addAllocation:h.b]; [rs addAllocation:ta]; [rs commit]; [q addResidencySet:rs];
+    nvn_stex_guest gga = {&ga, 0, g_mapped, g_changed, NULL, NULL}; nvn_stex_host hh = {&h, h_stage, h_encoder, h_resident, NULL, h_retire};
+    sync_in(a, &gga, &hh); h.used = 0;
+    unsigned peak = g_stx_live; int r0 = g_retired; uint64_t need = (np + STX_HEAP_PAGES - 1) / STX_HEAP_PAGES;
+    CHECK(np == 4096 && peak >= need, "S6 all %llu tiles mapped: %u live heaps, expected at least %llu", (unsigned long long)np, peak, (unsigned long long)need);
+    // 只留最后一块：它所在的堆页在用，不能退役
+    int lastpg = a->e[np - 1].page; unsigned lasth = lastpg >= 0 ? (unsigned)lastpg >> 16 : 0;
+    memset(ga.map, 0, np - 1); sync_in(a, &gga, &hh); h.used = 0;
+    CHECK(peak >= 2 && lastpg >= 0 && g_stx_heaps[lasth]->heap != NULL && g_stx_live == 2 && g_retired - r0 == (int)peak - 2,
+          "S6 all but the last tile unmapped: its heap %u %s, %u live heaps (expected 2: the hot one and that one), %d retired (expected %u)",
+          lasth, lastpg >= 0 && g_stx_heaps[lasth]->heap ? "kept" : "RETIRED while a page is in use", g_stx_live, g_retired - r0, peak - 2);
+    ga.map[np - 1] = 0; sync_in(a, &gga, &hh); h.used = 0;
+    CHECK(g_stx_live == 1 && g_retired - r0 == (int)peak - 1 && nvn_stex_heap_bytes() == (uint64_t)STX_HEAP_PAGES * STX_TILE,
+          "S6 all unmapped: %u live heaps (expected 1, the hot one), %d retired (expected %u)", g_stx_live, g_retired - r0, peak - 1);
+    ga.map[0] = 1; ga.wr[0] = 1; sync_in(a, &gga, &hh); h.used = 0; ga.wr[0] = 0;
+    CHECK(g_stx_live == 1 && g_retired - r0 == (int)peak - 1, "S6 one tile mapped again: %u live heaps, %d retired (expected 1 and %u: the hot heap, no new one)", g_stx_live, g_retired - r0, peak - 1);
+    // 不给 retire 的宿主：全空也不还
+    ga.map[0] = 0; nvn_stex_host keep = {&h, h_stage, h_encoder, h_resident, NULL, NULL};
+    memset(ga.map, 1, np); sync_in(a, &gga, &keep); h.used = 0; unsigned peak2 = g_stx_live;
+    memset(ga.map, 0, np); sync_in(a, &gga, &keep); h.used = 0;
+    CHECK(peak2 >= need && g_stx_live == peak2, "S6 host without retire: %u live heaps after unmapping all, expected %u kept", g_stx_live, peak2);
+    [rs removeAllocation:ta]; [rs commit]; ta = nil;
+    nvn_stex_free(a, nil, &hh);
+    CHECK(g_stx_live == 1 && nvn_stex_mapped_bytes() == 0, "S6 freed: %u live heaps (expected 1), %llu bytes of pages in use", g_stx_live, (unsigned long long)nvn_stex_mapped_bytes());
+    free(ga.map); free(ga.wr); free(ga.phys);
+    printf("  S6 empty heaps go back: one hot heap kept, the rest retired out of the residency set\n");
+}
+
 int main(void) {
     @autoreleasepool {
         dev = MTLCreateSystemDefaultDevice(); q = [dev newMTL4CommandQueue]; al = [dev newCommandAllocator]; ev = [dev newSharedEvent];
@@ -278,7 +322,8 @@ int main(void) {
         printf("S3 tiles with one memory behind them share a heap page\n"); s3();
         printf("S4 GPU-written sparse textures\n"); s4();
         printf("S5 lost-content count of GPU-written sparse textures\n"); s5();
-        printf("%s t_nvn_stex: %d/%d checks passed\n", fails ? "✗" : "✓", checks - fails, checks);
-        return fails ? 1 : 0;
+        printf("S6 empty placement heaps go back to the system\n"); s6();
+        printf("t_nvn_stex: %d/%d checks passed\n", checks - fails, checks);
+        return S2A_T_RESULT("t_nvn_stex", fails);
     }
 }

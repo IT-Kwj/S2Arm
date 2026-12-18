@@ -89,6 +89,19 @@ int main(void) { @autoreleasepool {
             CHECK(k >= 0 && g_rs_live[k].n == 0 && g_rs_live[k].bytes == 0, "驻留集类型覆盖：%s 移出后归零", kinds[i].name);
         }
     }
+    {   // 稀疏放置堆退役（stex_retire，D-MN9Q 12-18）：有提交还在用它时绝不移出驻留集——用过它的提交（退役时的下一个栅栏）做完前 defer_drain 不动它，做完后才移出。
+        //   负对照（行为变异）：stex_retire 当场 res_remove → 红在第一条
+        MTLHeapDescriptor *hd = [MTLHeapDescriptor new]; hd.size = 1 << 20; hd.storageMode = MTLStorageModePrivate;
+        id<MTLHeap> heap = [g_dev newHeapWithDescriptor:hd]; res_add_at((id<MTLResource>)heap, 9006, "stex_resident");
+        uint64_t keep_done = g_done; g_done = g_fence;   // 退役时提交 g_fence + 1 还没做完
+        stex_retire(NULL, (id<MTLAllocation>)heap); defer_drain();
+        pthread_mutex_lock(&g_res_mu); int still = [g_res_objects containsObject:heap]; pthread_mutex_unlock(&g_res_mu);
+        CHECK(still, "退役的堆：用过它的提交（栅栏 %llu）还没做完（已完成 %llu）时仍在驻留集", (unsigned long long)(g_fence + 1), (unsigned long long)g_done);
+        g_done = g_fence + 1; defer_drain();
+        pthread_mutex_lock(&g_res_mu); int gone = ![g_res_objects containsObject:heap]; pthread_mutex_unlock(&g_res_mu);
+        CHECK(gone, "那个提交做完后（已完成 %llu）移出驻留集", (unsigned long long)g_done);
+        g_done = keep_done > g_done ? keep_done : g_done; heap = nil;
+    }
     printf("t_res_site：%u 项，失败 %u\n", checks, failures);
     return S2A_T_RESULT("t_res_site", failures);
 } }
