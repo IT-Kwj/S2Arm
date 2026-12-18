@@ -76,8 +76,9 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE/runtime" "$STAGE/platform" "$STAGE/android/native" "$STAGE/graphics" "$STAGE/shim"
 git -C "$REPO" rev-parse --verify -q "$REF^{commit}" > /dev/null \
     || { echo "REF 取不到: ${REF}（$REPO 里没有，fetch 后再跑）" >&2; exit 1; }
+# android/native 顶层头文件整类带上：module.c 新加的同目录头（如单款 Mod 表）不再因不在清单里而缺件编不过
 git -C "$REPO" archive "$REF" runtime platform \
-    android/native/module.c android/native/module.h android/native/runtime \
+    android/native/module.c ':(glob)android/native/*.h' android/native/runtime \
     graphics/track graphics/nvn/gfx/nvn \
     | tar -x -C "$STAGE"
 rm -rf "$STAGE/graphics/nvn/gfx/nvn/tests"
