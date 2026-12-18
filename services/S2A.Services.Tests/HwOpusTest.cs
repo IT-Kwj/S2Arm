@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.InteropServices;
 
 namespace S2A.Services.Tests
@@ -305,6 +306,70 @@ namespace S2A.Services.Tests
 
             TestHwOpusLimit(hwo, cases[0]);
             TestHwOpusCreateFailure(hwo);
+            TestHwOpusChurnReturnsEveryReservation(hwo, cases[0], Array.Find(cases, x => x.Map != null));
+        }
+
+        // D-EDAM / D-34WP / D-PY8V（三款撞「同时存活的解码器已到上限 16」后崩）：判我们自己漏不漏名额。100 轮反复开关，第 i 轮开 1 + i % 17 个
+        //   （单流 / 多流交替；第 17 个必回 0x3026F），每轮再走两条出错路：libopus 拒绝的参数（构造失败，名额已占要还）与非法采样率（占名额前就拒）；
+        //   按轮号换关闭次序（正序 / 倒序 / 先关单数位）。期望手算：成功开 = 5 × (1+…+16+16) + (1+…+15) = 5 × 152 + 120 = 880；撞上限 5 次；
+        //   参数被拒 100 次（开满 16 个的 10 轮回 0x3026F，其余 90 轮回 0x1046F = 111 | 130 << 9）、非法采样率 100 次回 0x7D26F（111 | 1001 << 9），
+        //   都不给会话；每轮全关后存活回到 0、全程最多 16
+        private static void TestHwOpusChurnReturnsEveryReservation(uint hwo, OpusCase single, OpusCase multi)
+        {
+            var live = () => Ryujinx.Horizon.Sdk.Codec.Detail.HardwareOpusDecoder.LiveCount;
+            WaitFor(() => live() == 0, 5_000);
+            int before = live(), opened = 0, refused = 0, badArg = 0, badRate = 0, notBack = 0, peak = 0, firstNotBack = -1;
+
+            for (int i = 0; i < 100; i++)
+            {
+                int n = 1 + i % 17;
+                var held = new List<uint>();
+                for (int k = 0; k < n; k++)
+                {
+                    uint d = OpusOpen(hwo, (i + k) % 2 == 0 ? single : multi);
+                    if (d != 0) { held.Add(d); opened++; } else if (k == 16) refused++;
+                    peak = Math.Max(peak, live());
+                }
+
+                // 构造失败：多流声道映射指到不存在的第 5 路
+                int owb = 0x40000;
+                uint tm = FakeNative.TmemCreate((ulong)FakeNative.Alloc(owb), (ulong)owb, 0);
+                byte* prm = FakeNative.Alloc(0x110);
+                new Span<byte>(prm, 0x110).Clear();
+                *(int*)prm = 48000; *(int*)(prm + 4) = 2; *(int*)(prm + 8) = 1; *(int*)(prm + 12) = 1;
+                prm[16] = 0; prm[17] = 5;
+                Msg om = Msg.Cmif(2, BitConverter.GetBytes(owb));
+                om.X.Add(((ulong)prm, 0x110));
+                om.Copy.Add(tm);
+                Reply rb = Call(hwo, om);
+                FakeNative.HandleClose(tm);
+                // 这一轮已开满 16 个（n ≥ 16，i % 17 为 15 / 16 的 10 轮）时先撞名额、回 0x3026F；名额检查在构造之前（真机同）
+                if (rb.Result == (n >= 16 ? 0x3026Fu : 0x1046Fu) && rb.Move.Count == 0) badArg++;
+
+                // 非法采样率：占名额之前就拒
+                uint tm2 = FakeNative.TmemCreate((ulong)FakeNative.Alloc(owb), (ulong)owb, 0);
+                byte[] a = new byte[12];
+                BitConverter.TryWriteBytes(a.AsSpan(0), 12345); BitConverter.TryWriteBytes(a.AsSpan(4), 2); BitConverter.TryWriteBytes(a.AsSpan(8), owb);
+                Msg om2 = Msg.Cmif(0, a);
+                om2.Copy.Add(tm2);
+                Reply rr = Call(hwo, om2);
+                FakeNative.HandleClose(tm2);
+                if (rr.Result == 0x7D26F && rr.Move.Count == 0) badRate++;
+
+                IEnumerable<uint> order = (i % 3) switch
+                {
+                    0 => held,
+                    1 => Enumerable.Reverse(held),
+                    _ => held.Where((_, x) => x % 2 == 1).Concat(held.Where((_, x) => x % 2 == 0)),
+                };
+                foreach (uint d in order.ToList()) FakeNative.HandleClose(d);
+                // 漏了就停：每轮等满 5 秒会拖过整套 150 秒上限、读数打不出来（负对照「Dispose 不还名额」实测 rc=124）
+                if (!WaitFor(() => live() == 0, 5_000)) { notBack++; firstNotBack = i; break; }
+            }
+
+            Check("hwopus 反复开关 100 轮（含撞上限 / 参数被拒 / 非法采样率）：开始前存活 / 成功开 / 撞上限 / 参数被拒 / 非法采样率 / 全关后没回到 0 的轮 / 峰值 / 结束存活",
+                "0 / 880 / 5 / 100 / 100 / 0 / 16 / 0",
+                $"{before} / {opened} / {refused} / {badArg} / {badRate} / {notBack}{(firstNotBack >= 0 ? $"（首见第 {firstNotBack} 轮，存活 {live()}）" : "")} / {peak} / {live()}");
         }
 
         // 审计 P2-276：libopus 拒绝的参数（多流声道映射指到不存在的流）要回参数错误，名额还回去、工作缓冲句柄关掉；不能让异常冲出服务分发。
