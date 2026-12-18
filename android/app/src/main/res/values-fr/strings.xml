@@ -15,6 +15,10 @@
     <string name="import_save_access_failed">Fermez le jeu s\'il est en cours et vérifiez que la sauvegarde est lisible.</string>
     <string name="import_save_failed">Échec de l\'import de la sauvegarde. %1$s</string>
     <string name="import_save_done">Sauvegarde restaurée (%1$d fichiers). Ouvrez le jeu pour continuer.</string>
+    <string name="import_save_pick_file">Choisir un fichier de sauvegarde (ZIP ou .s2asave)…</string>
+    <string name="import_save_pick_folder">Choisir un dossier de sauvegarde…</string>
+    <string name="import_save_community_summary">Une sauvegarde d\'un autre émulateur ou outil a été reconnue pour %1$s (%2$d fichiers, %3$d octets). Après confirmation, votre sauvegarde actuelle est d\'abord copiée, puis cette sauvegarde est placée pour être chargée au prochain lancement du jeu.</string>
+    <string name="import_save_pending_done">Sauvegarde placée pour %1$s (%2$d fichiers). Lancez le jeu pour la charger ; votre sauvegarde précédente a d\'abord été copiée.</string>
     <string name="export_save">Exporter la sauvegarde actuelle…</string>
     <string name="export_save_backup">Exporter la sauvegarde d\'avant restauration…</string>
     <string name="export_save_running">Traitement des sauvegardes en cours, veuillez patienter…</string>

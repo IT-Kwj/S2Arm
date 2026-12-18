@@ -740,6 +740,14 @@ s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
     "$android_dir/tests/stubs/android/os/Build.java" \
     "$android_dir/tests/SaveExportTest.java"
 s2a_gate_step java -cp "$out/java" org.s2arm.android.SaveExportTest "$android_dir/app/src/main/res" "$android_dir/../ios/l10n"
+# 安卓存档导入（SaveImport / SaveArchive，#3268）：inspect / restore 带 saveFolder（待读目录 = saveRoot/SaveData）、
+#   community / pending 透传、我方恢复前清待读目录；文件夹暂存拒越界 / 重复 / 读错并清干净。假服务只核请求与文件。
+s2a_gate_step javac -encoding UTF-8 -d "$out/java" -cp "$out/java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/SaveImport.java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/SaveArchive.java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/ImportReceiver.java" \
+    "$android_dir/tests/SaveImportTest.java"
+s2a_gate_step java -cp "$out/java" org.s2arm.android.SaveImportTest
 # InputStream 的 API 33 方法（Streams，minSdk 30）：33+ 照调原方法、30–32 自己读，两边结果逐字节同 JDK 原方法；低版本一次不碰新方法
 s2a_gate_step javac -encoding UTF-8 -Xlint:all -Werror -d "$out/java" \
     "$android_dir/app/src/main/java/org/s2arm/android/Streams.java" \

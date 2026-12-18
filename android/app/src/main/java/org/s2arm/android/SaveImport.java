@@ -28,6 +28,7 @@ final class SaveImport {
         final Path archive;
         final String title, revision, archiveDigest, targetFingerprint;
         final long files, bytes;
+        final boolean community;
         final List<Object> warnings;
 
         Preview(Path archive, BootContract.Game game, Map<String, Object> preview) throws IOException {
@@ -38,19 +39,23 @@ final class SaveImport {
             targetFingerprint = string(preview, "targetFingerprint");
             files = count(preview, "fileCount");
             bytes = count(preview, "totalBytes");
-            warnings = new ArrayList<>(Json.array(preview.get("warnings"), "warnings"));
+            community = Boolean.TRUE.equals(preview.get("community"));
+            Object warningList = preview.get("warnings");
+            warnings = warningList == null ? new ArrayList<>() : new ArrayList<>(Json.array(warningList, "warnings"));
         }
     }
 
     static final class Receipt {
         final String title, backup;
         final long files, bytes;
+        final boolean pending;   // true = 其他模拟器 / 工具的存档已放进待读目录，下次起局读入
 
-        Receipt(Preview preview, String backup) {
+        Receipt(Preview preview, String backup, boolean pending) {
             title = preview.title;
             files = preview.files;
             bytes = preview.bytes;
             this.backup = backup;
+            this.pending = pending;
         }
 
         String json() {
@@ -80,6 +85,7 @@ final class SaveImport {
             BootContract.Game game = open(preview.title);
             if (!game.contentRoot.equals(preview.revision))
                 throw new Failure("save_changed", "Game resources changed after the save inspection.");
+            if (!preview.community) clearPendingImport(preview.title);
             return restore(game, preview, false);
         }
     }
@@ -87,7 +93,9 @@ final class SaveImport {
     Receipt restoreUnattended(String title, Path archive) throws IOException, BootContract.BadGame {
         try (GameStorage lease = GameStorage.acquire(privateRoot, title)) {
             BootContract.Game game = open(title);
-            return restore(game, inspect(game, archive, true), true);
+            Preview preview = inspect(game, archive, true);
+            if (!preview.community) clearPendingImport(title);
+            return restore(game, preview, true);
         }
     }
 
@@ -154,7 +162,13 @@ final class SaveImport {
             Path path = new File(backup).toPath().normalize();
             if (path.startsWith(root)) backup = root.relativize(path).toString();
         }
-        return new Receipt(preview, backup);
+        return new Receipt(preview, backup, Boolean.TRUE.equals(result.get("pending")));
+    }
+
+    /** 我方备份恢复前清掉未读入的社区存档待读目录：否则下次起局它会盖住刚恢复的备份（#3268）。 */
+    private void clearPendingImport(String title) {
+        File folder = GameSession.saveFolder(privateRoot, title);
+        if (folder.exists() || Files.isSymbolicLink(folder.toPath())) GameInstall.deleteTree(folder);
     }
 
     private static String archiveFields(Path archive, boolean unattended) {
@@ -172,7 +186,8 @@ final class SaveImport {
             + ",\"game\":{\"id\":" + title + ",\"name\":" + title + ",\"version\":0,\"contentIdentity\":" + identity + "}"
             + ",\"androidRevisionIdentity\":true,\"dataRoot\":"
             + BootSpec.quote(GameSession.statePath(root, game.titleId).getPath())
-            + ",\"workRoot\":" + BootSpec.quote(workRoot(root, game.titleId).getPath()) + fields + "}";
+            + ",\"workRoot\":" + BootSpec.quote(workRoot(root, game.titleId).getPath())
+            + ",\"saveFolder\":" + BootSpec.quote(GameSession.saveFolder(root, game.titleId).getPath()) + fields + "}";
         try {
             byte[] raw = bridge.apply(json.getBytes(StandardCharsets.UTF_8));
             if (raw == null) throw new IllegalArgumentException("null response");

@@ -23,6 +23,7 @@ namespace S2A.Services.Tests
             string root = Path.Combine(Path.GetTempPath(), $"s2a_host_config_{Environment.ProcessId}");
             Directory.CreateDirectory(root);
             string oldSaveDir = Environment.GetEnvironmentVariable("S2A_SAVE_DIR");
+            string oldSaveFolder = Environment.GetEnvironmentVariable("S2A_SAVE_FOLDER");
             try
             {
                 FakeNative.Install();
@@ -41,11 +42,14 @@ namespace S2A.Services.Tests
                 // An inherited legacy seed path must not replace platform-owned persistent state.
                 Environment.SetEnvironmentVariable("S2A_SAVE_DIR", Path.Combine(root, "seed"));
                 bool seedDisabled = Saves.Dir() == null;
+                Environment.SetEnvironmentVariable("S2A_SAVE_FOLDER", Path.Combine(root, "SaveData"));
+                bool platformSaveFolderOff = SaveFolder.Folder() == null;
+                Environment.SetEnvironmentVariable("S2A_SAVE_FOLDER", oldSaveFolder);
                 Console.WriteLine($"显式配置忽略继承的旧存档种子路径：{seedDisabled} {(seedDisabled ? "✓" : "✗")}");
                 bool platform = Host.Language == SystemLanguage.SimplifiedChinese && MemDiag.Footprint() == 28672 &&
                     Path.TrimEndingDirectorySeparator(Ryujinx.Common.Configuration.AppDataManager.BaseDirPath) == Path.GetFullPath(save);
-                Console.WriteLine($"平台字段：语言跟系统标签 {Host.Language}、足迹走平台委托 {MemDiag.Footprint()}、数据根 {Ryujinx.Common.Configuration.AppDataManager.BaseDirPath} {(platform ? "✓" : "✗")}");
-                bool ok = seedDisabled && platform && Host.Docked &&
+                Console.WriteLine($"平台字段：语言跟系统标签 {Host.Language}、足迹走平台委托 {MemDiag.Footprint()}、数据根 {Ryujinx.Common.Configuration.AppDataManager.BaseDirPath} {(platform ? "✓" : "✗")}；平台自管存档不启用 SaveFolder：{platformSaveFolderOff} {(platformSaveFolderOff ? "✓" : "✗")}");
+                bool ok = seedDisabled && platform && platformSaveFolderOff && Host.Docked &&
                     Host.Device.Configuration.SystemLanguage == SystemLanguage.SimplifiedChinese &&
                     Host.Device.Configuration.Region == RegionCode.Japan && Host.Device.Configuration.EnableDockedMode &&
                     ReferenceEquals(Host.Device.UIHandler, ui) && requested > 0 && Host.Device.Memory.Size == requested &&
@@ -53,7 +57,7 @@ namespace S2A.Services.Tests
                 Console.WriteLine($"显式配置真实 Host.Boot：语言、地区、Docked、UI、服务内存工厂 {(ok ? "✓" : "✗")}");
                 return ok ? 0 : 1;
             }
-            finally { Environment.SetEnvironmentVariable("S2A_SAVE_DIR", oldSaveDir); try { Directory.Delete(root, true); } catch { } }
+            finally { Environment.SetEnvironmentVariable("S2A_SAVE_DIR", oldSaveDir); Environment.SetEnvironmentVariable("S2A_SAVE_FOLDER", oldSaveFolder); try { Directory.Delete(root, true); } catch { } }
         }
     }
 }

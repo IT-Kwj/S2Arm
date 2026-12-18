@@ -14,6 +14,10 @@
     <string name="import_save_access_failed">请关闭正在运行的游戏，并确认备份文件可以读取。</string>
     <string name="import_save_failed">存档导入失败。%1$s</string>
     <string name="import_save_done">存档已恢复（%1$d 个文件）。打开游戏即可继续。</string>
+    <string name="import_save_pick_file">选择备份文件（ZIP 或 .s2asave）…</string>
+    <string name="import_save_pick_folder">选择存档文件夹…</string>
+    <string name="import_save_community_summary">已认出「%1$s」的其他模拟器 / 工具存档（%2$d 个文件，%3$d 字节）。确认后先备份当前存档，再把这份存档放好，下次开始游戏时读入。</string>
+    <string name="import_save_pending_done">已为「%1$s」放好存档（%2$d 个文件）。开始游戏即可读入；恢复前的存档已备份。</string>
     <!-- 导出存档（#528 第 12 项）：前八条逐字同 iOS save.*（ios/l10n/zh-Hans.lproj），SaveExportTest 核对 -->
     <string name="export_save">导出当前存档…</string>
     <string name="export_save_backup">导出恢复前备份…</string>

@@ -15,6 +15,10 @@
     <string name="import_save_access_failed">請關閉正在執行的遊戲，並確認備份檔案可以讀取。</string>
     <string name="import_save_failed">存檔匯入失敗。%1$s</string>
     <string name="import_save_done">存檔已回復（%1$d 個檔案）。開啟遊戲即可繼續。</string>
+    <string name="import_save_pick_file">選擇備份檔案（ZIP 或 .s2asave）…</string>
+    <string name="import_save_pick_folder">選擇存檔資料夾…</string>
+    <string name="import_save_community_summary">已認出「%1$s」的其他模擬器 / 工具存檔（%2$d 個檔案，%3$d 位元組）。確認後先備份目前存檔，再把這份存檔放好，下次開始遊戲時讀入。</string>
+    <string name="import_save_pending_done">已為「%1$s」放好存檔（%2$d 個檔案）。開始遊戲即可讀入；回復前的存檔已備份。</string>
     <string name="export_save">匯出目前存檔…</string>
     <string name="export_save_backup">匯出回復前備份…</string>
     <string name="export_save_running">正在處理存檔，請稍候…</string>
