@@ -59,21 +59,17 @@ static int pool_reserve_locked(void) {   // caller holds g_mu：保证还能再�
 // 池表按起点升序（插入时挪位）。查找走二分 + 「上次命中的池」快路：
 // 原来三条查找都是「抢全局锁 + 线性扫 4096 项」，而每笔绘制的顶点流解析要调两次；真机（重叠档）读到
 // 「找池取镜像」每帧 20.6–23.0 毫秒 / 5619 次调用（≈4 微秒一次），就是这把锁与这张线性表。
-// 快路只在「池表代际没变」时生效：加池 / 删池都会推进代际，之后重新走锁内二分，不会读到销毁的池。
+// 备忘只在「池表代际没变」时生效：加池 / 删池都会推进代际，之后重新走锁内二分，不会读到销毁的池。
 static volatile uint64_t g_pool_epoch = 1;
-// 上次命中的池（无锁读）：用奇偶序号做 seqlock，读侧看到序号变化就放弃快路——
-// 只靠「代际 + 两个字段」会被撕裂读（新起点配旧长度）误判成命中，进而把地址解析到错的池上。
-static _Atomic uint64_t g_pool_lh_seq;
-// Answers for addresses below lim (the next pool start, UINT64_MAX for the last pool) whose access fits [a, a+n).
+// 线程内备忘（#974 问 3，维护者答「做」）：一笔绘制要在顶点池 / 常量缓冲池 / 索引池之间来回，全局只记一格「上次命中的池」
+// 几乎总被别的池占着（真机取样：rp_pool_find 占回放线程 2.6%，每帧约 4500 段）。每个线程记 16 个池，命中时不抢锁、不碰任何共享的缓存行。
+// 原先还有一格全局无锁快路（seqlock 发布最近一次锁内查找），排在备忘之后：同一次锁内查找也写进本线程备忘，备忘开着时快路能答的
+// 地址备忘都先答掉，真机读数恒 0（12-18 删）；备忘关着时（诊断开关 nvk_pool_memo=0）查找一律走锁内。
+// Each entry answers addresses below lim (the next pool start, UINT64_MAX for the last pool) whose access fits [a, a+n).
 // No lower bound beyond the fit check: an outer pool the binary search passes over starts at or after a and does not
 // cover the access, so it would end inside [a, a+n) and be an inner pool — impossible; the answer pool's own start is
 // the only lower bound, and `addr - a` (unsigned) already rejects addresses below it. lim still matters: a later outer
 // pool that partly overlaps [a, a+n) answers the overlap (greatest start that covers).
-static struct { _Atomic uint64_t a, n, lim, epoch; } g_pool_lh;
-// 线程内备忘（#974 问 3，维护者答「做」）：上面「上次命中的池」全局只有一格，而一笔绘制要在顶点池 / 常量缓冲池 / 索引池之间来回，
-// 那一格几乎总被别的池占着，多数查找仍然抢全局锁 + 二分（真机取样：rp_pool_find 占回放线程 2.6%，每帧约 4500 段）。
-// 每个线程多记 16 个池，命中时不抢锁、不碰任何共享的缓存行。
-// 单格记最近命中的可答上界 lim（下一个池的起点），同池跨页也能命中；下界就是池起点（装得下检查已含，见 g_pool_lh 注释）。
 // 命中后「装不装得下」用与锁内二分逐字相同的算术判，装不下就不算命中、照旧走锁内——答案与锁内二分逐位一致，不改任何返回值。
 // 代际：与上面同一个 g_pool_epoch（加池 / 删池都会推进）；记录发生在锁内，读到的代际与表同时成立；代际一变整张作废。
 typedef struct { uint64_t a, n, lim, epoch; } pool_memo;   // 低于 lim、装得下的请求可由起点 a、长 n 的池回答
@@ -91,7 +87,7 @@ typedef struct {
     pool_memo last;   // 本线程上一次答出的池：最常见的同池连查 1 次比较就答
     unsigned tick, mru, put;
     uint64_t hits, lookups;
-    uint64_t fast_hits, l2_hits;
+    uint64_t l2_hits;
     pool_memo l2[POOL_MEMO_L2];   // 第二级：按查询地址散列的直接映射，单格不中时 1 次探测，命中不再扫 16 格 MRU
     pool_memo memo[POOL_MEMO_N];
 } pool_tls;
@@ -227,44 +223,17 @@ static int pool_find_locked(uint64_t addr, uint64_t len, const uint8_t **mem, ui
     }
     const int ci = hit;
     uint64_t b = (uint64_t)(uintptr_t)g_pool[ci].mem, sz = g_pool[ci].size;
-    // Upper bound lim: where the binary search stops pointing at ci (see g_pool_lh for why no lower bound is kept).
+    // Upper bound lim: where the binary search stops pointing at ci (see pool_memo for why no lower bound is kept).
     uint64_t lim = cand + 1 < g_npool ? (uint64_t)(uintptr_t)g_pool[cand + 1].mem : UINT64_MAX;
     if (mem) *mem = g_pool[ci].mem;
     if (size) *size = sz;
     const uint64_t ep = __atomic_load_n(&g_pool_epoch, __ATOMIC_RELAXED);
-    atomic_fetch_add_explicit(&g_pool_lh_seq, 1, memory_order_relaxed);   // 奇数：正在写
-    atomic_thread_fence(memory_order_release);
-    atomic_store_explicit(&g_pool_lh.a, b, memory_order_relaxed);
-    atomic_store_explicit(&g_pool_lh.n, sz, memory_order_relaxed);
-    atomic_store_explicit(&g_pool_lh.lim, lim, memory_order_relaxed);
-    atomic_store_explicit(&g_pool_lh.epoch, ep, memory_order_relaxed);
-    atomic_fetch_add_explicit(&g_pool_lh_seq, 1, memory_order_release);   // 偶数：发布完整快照
-    if (__atomic_load_n(&g_pool_memo_on, __ATOMIC_RELAXED) > 0) {   // 备忘开着才记（关着时行为与改动前完全一致）
+    if (__atomic_load_n(&g_pool_memo_on, __ATOMIC_RELAXED) > 0) {   // 备忘开着才记
         pool_tls *const t = pool_tls_cur();
         t->last = (pool_memo){b, sz, lim, ep};
         t->memo[t->put++ & (POOL_MEMO_N - 1)] = t->last;
         t->l2[pool_l2_slot(addr)] = t->last;   // 直接映射按查询地址的散列格记（不同长度 / 嵌套由 epoch + 区间 + 装得下判据兜住）
     }
-    return 1;
-}
-static int pool_find_fast(pool_tls *const t, uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size) {   // 快路：不抢锁；代际一致才认
-    const uint64_t ep = __atomic_load_n(&g_pool_epoch, __ATOMIC_ACQUIRE);
-    const uint64_t s1 = atomic_load_explicit(&g_pool_lh_seq, memory_order_acquire);
-    if (s1 & 1) return 0;                                   // 正在写：这一笔走锁内二分
-    const uint64_t a = atomic_load_explicit(&g_pool_lh.a, memory_order_relaxed);
-    const uint64_t n = atomic_load_explicit(&g_pool_lh.n, memory_order_relaxed);
-    const uint64_t lim = atomic_load_explicit(&g_pool_lh.lim, memory_order_relaxed);
-    const uint64_t cep = atomic_load_explicit(&g_pool_lh.epoch, memory_order_relaxed);
-    // 任一字段若读到新一轮写入，两端栅栏使末次序号检查必能拒绝旧偶数。
-    atomic_thread_fence(memory_order_acquire);
-    const uint64_t s2 = atomic_load_explicit(&g_pool_lh_seq, memory_order_relaxed);
-    if (s1 != s2 || cep != ep) return 0;
-    if (!a) return 0;
-    if (addr >= lim) return 0;   // past the answer bound: the locked search decides
-    if (addr - a > n || len > n - (addr - a)) return 0;
-    if (mem) *mem = (const uint8_t *)(uintptr_t)a;
-    if (size) *size = n;
-    t->fast_hits++;
     return 1;
 }
 #if defined(__ANDROID__) || defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
@@ -349,26 +318,34 @@ void nvn_be_pool_cover(const void *obj, const void *mem, uint64_t size, uint64_t
     POOL_OV_SAY(ov);
 }
 // 注销：own 非空按池对象认（游戏池），空按起点认宿主自己登记的那条（只在 own 为空的条目里找，不会删到游戏池）
+// 镜像 / 别名（rp_buf_pool_gone，安卓还有缓冲预建）按起点记、描述的是这批字节：同起点还有登记、且不比注销的这条短，就不拆
+//   （拆早了，还活着的那个池的未落地 GPU 写和别名会跟着丢）。同起点短的那条整段在长的里面，按 4.6 是内层、从不作答，
+//   镜像总是按同起点最长的那条开；剩下的最长不短于注销的这条，镜像就没有超出活池的部分。剩下的都更短才拆（留着会越过活池的末尾）。
 static void pool_del(const void *own, const void *mem) {
     pthread_mutex_lock(&g_mu);
+    int gone = 1, found = 0;
     for (int i = 0; i < g_npool; i++) if (g_pool[i].own == own && g_pool[i].mem == mem) {
+        const uint64_t size = g_pool[i].size;
+        found = 1;
+        for (int k = 0; k < g_npool; k++) if (k != i && g_pool[k].mem == mem && g_pool[k].size >= size) { gone = 0; break; }
         memmove(&g_pool[i], &g_pool[i + 1], (size_t)(g_npool - i - 1) * sizeof g_pool[0]);
         g_npool--;
 #if defined(__ANDROID__) || defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
-        if (nvn_vk_buf_pre_pool_del) nvn_vk_buf_pre_pool_del(mem);
+        if (gone && nvn_vk_buf_pre_pool_del) nvn_vk_buf_pre_pool_del(mem);
 #endif
         pool_maxend_recompute();
         __atomic_add_fetch(&g_pool_epoch, 1, __ATOMIC_RELEASE);
         break; }
+    if (!found) for (int k = 0; k < g_npool; k++) if (g_pool[k].mem == mem) { gone = 0; break; }   // 没登记过的对象注销：同起点还有活登记就不拆它的镜像
     pthread_mutex_unlock(&g_mu);
-    rp_buf_pool_gone(mem);
+    if (gone) rp_buf_pool_gone(mem);
 }
 void nvn_be_pool_del(const void *mem) { pool_del(NULL, mem); }
 void nvn_be_pool_del_obj(const void *obj, const void *mem) { pool_del(obj, mem); }
 int nvn_be_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off) {
     const uint8_t *mem = NULL; uint64_t size = 0;
     pool_tls *const t = pool_tls_cur();
-    int hit = pool_find_memo(t, addr, len, &mem, &size) || pool_find_fast(t, addr, len, &mem, &size);
+    int hit = pool_find_memo(t, addr, len, &mem, &size);
     if (!hit) {
         pthread_mutex_lock(&g_mu);
         hit = pool_find_locked(addr, len, &mem, &size);
@@ -379,7 +356,7 @@ int nvn_be_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off) {
 }
 int rp_pool_find(uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size) {
     pool_tls *const t = pool_tls_cur();
-    if (pool_find_memo(t, addr, len, mem, size) || pool_find_fast(t, addr, len, mem, size)) return 1;
+    if (pool_find_memo(t, addr, len, mem, size)) return 1;
     pthread_mutex_lock(&g_mu);
     int hit = pool_find_locked(addr, len, mem, size);
     pthread_mutex_unlock(&g_mu);
@@ -404,7 +381,6 @@ uint64_t rp_pool_mirror_epoch(const uint8_t *mem, uint64_t size) {
     return epoch;
 }
 int rp_pool_count(void) { pthread_mutex_lock(&g_mu); int n = g_npool; pthread_mutex_unlock(&g_mu); return n; }
-uint64_t rp_pool_fast_hits(void) { return pool_tls_cur()->fast_hits; }
 // 前端先登记 CPU 范围再分配 GPU 窗口。取址刷新窗口代际，不改变帧录里 pool_ent 的二进制格式。
 // 冷条目只占表项；地址是否真正用过由着色器写的访问位判定，不能靠线程的上一次取址猜。
 // 返回非 0 = 这段已覆盖（rp_pool_ranges 每次按全部已登记的池现算），前端按线程记住、同池不再重复报，代际只在新池 / 池变大时动。

@@ -8,7 +8,7 @@
   - 写者开工处那道 release 栅栏（table_write_begin 里的 atomic_thread_fence）与读者复查前的 acquire 栅栏（find_span 里）：只约束弱序机器上的可见顺序，
     去掉它们，x86 宿主上答案不变；由 t_dirty_span_index.c 的并发用例（每次登记 / 注销都把永远在的条目整体挪一位）做压力，不在这里声称能杀。
   - 索引条目的 relaxed 原子读写改成普通读写：宿主上结果不变（TSan 才看得出），不在这里声称能杀。
-  - 池备忘的可答区间 [lo, lim)：池互不重叠时去掉它答案不变，池嵌套时会把内层地址答成外层的池、或让外层地址每次回落锁内；已由「快路不看可答区间」变异体覆盖。
+  - 池备忘的可答下界：4.6（同一片只认外层池）起恒等于答案池起点，是等价变异，生产里已删（推导见下面 pool_mutations 的注释）；上界由三层各自的「不看上界」变异体覆盖。
 
 「红在哪条断言」的判法：期望可以给几条同义断言（元组），任一条出现就算拦在了对的性质上；同一条性质在用例里往往不止一处断言
 （例如「装不下就不算命中」有越过池尾、池间空隙两处），不把「必须是哪一条」钉死，用例加项、挪位置时才不会误红。
@@ -108,17 +108,17 @@ pool_mutations = [
     ('池备忘给错长度', [('        t->mru = i; t->hits++;\n        t->l2[pool_l2_slot(addr)] = *m;   // 这次命中的池也写进前置直接映射：下一次同址 1 次探测就返回\n        if (mem) *mem = (const uint8_t *)(uintptr_t)m->a;\n        if (size) *size = m->n;', '        t->mru = i; t->hits++;\n        t->l2[pool_l2_slot(addr)] = *m;   // 这次命中的池也写进前置直接映射：下一次同址 1 次探测就返回\n        if (mem) *mem = (const uint8_t *)(uintptr_t)m->a;\n        if (size) *size = m->n + 1;')], 'pm_check(B + 0x800, 0x100)'),
     ('前置直接映射被撤掉', [('    if (d->epoch == ep && addr < d->lim &&', '    if (0 && d->epoch == ep && addr < d->lim &&')],
      'rp_pool_l2_hits() == l2_warm + 1'),
-    # 「前置直接映射不看可答下界」已删（快路 / 单格的 lo 同理）：4.6（同一片只认外层池）起是等价变异。可答下界 lo = max(答案池起点, 二分越过的外层池终点)；
+    # 「前置直接映射不看可答下界」已删（最近一格 / MRU 的 lo 同理）：4.6（同一片只认外层池）起是等价变异。可答下界 lo = max(答案池起点, 二分越过的外层池终点)；
     #   越过的池起点 ≥ 答案池起点、又盖不住 [addr, addr+len)，终点 < addr+len ≤ 答案池终点 → 整段在答案池里 → 内层池，查找跳过（g_pool_inner）。
     #   所以 lo 恒等于答案池起点，addr >= d->lo 与后面的覆盖检查（addr - d->a 无符号下溢）是同一个条件，去掉它行为不变，单测拦不住。
     #   生产里这道守卫、lo 字段与 alo 计算已删（fix/pool-dead-lo），这里只留推导
     ('前置直接映射不看可答上界', [('    if (d->epoch == ep && addr < d->lim &&', '    if (d->epoch == ep &&')],
      'm == B + OVB && n == SMALL'),
     ('池备忘关着也查', [('if (!on) return 0;', '/* 变异：关着也查 */')], 'pm_hits() == hz && pm_lookups() == lz'),
-    ('快路不看可答区间', [('if (addr >= lim) return 0;   // past the answer bound: the locked search decides', 'if (0 && addr >= lim) return 0;   // 变异：不看上界')],
-     'rp_pool_find(B + OVB + 0x50, 0x10'),   # 4.6 起嵌套池是内层、不切断外层可答区间，只有部分重叠的外层池靠这道守卫
-    ('快路被停用', [('    t->fast_hits++;\n    return 1;', '    (void)t; return 0;')],
-     'rp_pool_fast_hits() >= fh0 + 2'),
+    ('池备忘最近一格不看上界', [('    if (last->epoch == ep && addr < last->lim &&', '    if (last->epoch == ep &&')],
+     'rp_pool_find(B + OVB + 0x50, 0x10'),   # 4.6 起嵌套池是内层、不切断外层可答区间，只有部分重叠的外层池靠上界挡
+    ('池备忘 MRU 不看上界', [('if (m->epoch != ep || addr >= m->lim) continue;', 'if (m->epoch != ep) continue;')],
+     'rp_pool_find(B + OVB + 0x60, 0x10'),
     # 「池查找下界不并入跨过的小池」同理已删：它让 lo 恒取答案池起点，而 4.6 下 lo 本来就恒等于答案池起点（推导见上），等价变异
 ]
 

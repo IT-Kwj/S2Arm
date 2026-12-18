@@ -257,9 +257,9 @@ static void fseg_out(const char *line) { nvn_plat_log(NVN_PLAT_LOG_INFO, "presen
 
 // ---------- 诊断：池查找统计（开关 debug.s2a.pool_stats=1，缺省关；#1368 三档读数）----------
 // 每 1024 帧（上屏的帧边界，回放线程）打一行，会话收尾再打一行；开着时 0 值也打。行形态（nvn_plat_log：logcat + 宿主日志）：
-//   S2A_POOLSTATS v=1 why=frame|end frames=<开着以来的帧数> fast_hits=<n> memo_hits=<n> lookups=<n> span_index_hits=<n> exec_ns=<n> submits=<n>
+//   S2A_POOLSTATS v=2 why=frame|end frames=<开着以来的帧数> memo_hits=<n> lookups=<n> span_index_hits=<n> exec_ns=<n> submits=<n>
 // 各项口径（都是累计值，差分由离线算）：
-//   fast_hits       = rp_pool_fast_hits()：池查找「上次命中的池」快路命中（rp_entry.c 的计数，线程内）
+//   （v=2：去掉 fast_hits——池查找的全局快路 12-18 删了，它排在备忘后面、真机恒 0）
 //   memo_hits       = 线程内备忘命中（rp_pool_memo_stats 的 hits）
 //   lookups         = 池查找总次数（rp_pool_memo_stats 的 lookups：备忘开着时每次查找都先进备忘计一次；备忘关着时为 0）
 //   span_index_hits = 写跟踪取范围有序索引（#1133，nvn_dirty_span_stats）答的次数——这是另一张索引，不是池查找快路，单列不混
@@ -269,9 +269,8 @@ static void fseg_out(const char *line) { nvn_plat_log(NVN_PLAT_LOG_INFO, "presen
 //   xo_res / xo_copy / xo_kb / xo_q / xo_both / xo_unk = 虚拟池跨段绑定（同一批字节两个对象，rp_buf_xobj_stats，全进程累计）：映射段自己的镜像被解析的次数 /
 //     从别的对象按 GPU 顺序拷来没落地写的次数与 KB / 查询因别的对象上的写判「有」的次数 / 两边都有在途写没拷 / 说不清按有算
 // 计数都是回放线程自己的（线程内）；收尾那一行用最后一帧的快照（收尾可能不在回放线程上跑）。
-static struct { int on; unsigned frames; uint64_t fast, memo_h, memo_l, span_h, ns0, sb0; } g_ps;
+static struct { int on; unsigned frames; uint64_t memo_h, memo_l, span_h, ns0, sb0; } g_ps;
 static void ps_snap(void) {
-    g_ps.fast = rp_pool_fast_hits();
     rp_pool_memo_stats(&g_ps.memo_h, &g_ps.memo_l);
     uint64_t xs = 0, xn = 0; nvn_dirty_span_stats(&g_ps.span_h, &xs, &xn);
 }
@@ -279,10 +278,10 @@ static void ps_line(const char *why) {
     uint64_t ens = 0, en = 0; rp_exec_totals(&ens, &en); ens -= g_ps.ns0; en -= g_ps.sb0;
     uint64_t ov[6]; rp_pool_overlap_stats(ov);
     uint64_t xo[6]; rp_buf_xobj_stats(xo);
-    char b[512]; snprintf(b, sizeof b, "S2A_POOLSTATS v=1 why=%s frames=%u fast_hits=%llu memo_hits=%llu lookups=%llu span_index_hits=%llu exec_ns=%llu submits=%llu"
+    char b[512]; snprintf(b, sizeof b, "S2A_POOLSTATS v=2 why=%s frames=%u memo_hits=%llu lookups=%llu span_index_hits=%llu exec_ns=%llu submits=%llu"
                           " pool_nest=%llu pool_part=%llu pool_redirect=%llu pool_part_hit=%llu"
                           " xo_res=%llu xo_copy=%llu xo_kb=%llu xo_q=%llu xo_both=%llu xo_unk=%llu",
-                          why, g_ps.frames, (unsigned long long)g_ps.fast, (unsigned long long)g_ps.memo_h, (unsigned long long)g_ps.memo_l, (unsigned long long)g_ps.span_h,
+                          why, g_ps.frames, (unsigned long long)g_ps.memo_h, (unsigned long long)g_ps.memo_l, (unsigned long long)g_ps.span_h,
                           (unsigned long long)ens, (unsigned long long)en,
                           (unsigned long long)ov[0], (unsigned long long)ov[2], (unsigned long long)ov[4], (unsigned long long)ov[5],
                           (unsigned long long)xo[0], (unsigned long long)xo[1], (unsigned long long)xo[2], (unsigned long long)xo[3], (unsigned long long)xo[4], (unsigned long long)xo[5]);

@@ -14,6 +14,7 @@
 
 extern void *h_nvnBootstrapLoader(const char *name);
 uint64_t nvn_pool_stale_n(void);   // hle_nvn.c：遗留池条数
+int nvn_dirty_tracked(const void *addr, size_t len);   // nvn_dirty.c：这一段有没有登记着的脏页跟踪区间
 // 游戏映射表的替身（hle_nvn.c 按它判游戏还没还掉池的内存）：g_map 那段映射着、g_freed 那段游戏已还掉，其余算没映射
 extern int (*nvn_pool_mapped_fn)(uint64_t addr, uint64_t size);
 static uintptr_t g_map_lo, g_map_hi, g_freed_lo, g_freed_hi;
@@ -59,6 +60,17 @@ int main(void) {
         init(&wp, w, 4 * SZ);
         g_freed_lo = (uintptr_t)w + 3 * SZ; g_freed_hi = g_freed_lo + SZ;   // 游戏还掉了 wp 的最后一段，没 Finalize
         init(&yp, w + SZ, SZ); REQUIRE(nvn_pool_stale_n() == n0 + 4);
+
+        phase = "⑤ 同起点一短一长两个活池，注销长的：脏页跟踪只撤长的那条";
+        nvn_pool_mapped_fn = NULL;
+        uint8_t *x = region(2 * SZ); NVNmemoryPool xs, xl;
+        init(&xs, x, SZ); init(&xl, x, 2 * SZ);   // 短的先登记：按起点找会先找到短的那条
+        REQUIRE(nvn_dirty_tracked(x + SZ + 0x100, 16));
+        API(nvnMemoryPoolFinalize)(&xl);
+        REQUIRE(!nvn_dirty_tracked(x + SZ + 0x100, 16));   // 长池独有的那段不再跟踪
+        REQUIRE(nvn_dirty_tracked(x + 0x100, 16));           // 短池还活着，它的区间还在
+        API(nvnMemoryPoolFinalize)(&xs);
+        REQUIRE(!nvn_dirty_tracked(x + 0x100, 16));
 
         NVNmemoryPool *all[] = {&p, &q, &p2, &s, &up, &vp, &wp, &yp};
         for (size_t i = 0; i < sizeof all / sizeof *all; i++) API(nvnMemoryPoolFinalize)(all[i]);

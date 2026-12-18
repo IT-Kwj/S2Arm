@@ -1765,14 +1765,20 @@ static void t_pool_l2_bounds(void) {
     CHECK(rp_pool_l2_hits() == l2o + 1);                                                                        // 直接映射格拿着 OVA 的条目
     // 重叠段（OVA、OVB 都整段盖住）：答 OVB
     CHECK(rp_pool_find(B + OVB + 0x40, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + OVB && n == SMALL);
-    // 全局单格快路（pool_find_fast 的 [lo, lim)）同理：备忘关着，OVA 的查找把快路格写成 OVA、可答区间到 OVB 起点；重叠段仍答 OVB
-    pm_flag(0);
-    const uint64_t fhv = rp_pool_fast_hits();
-    CHECK(rp_pool_find(B + OVA + 0x20, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + OVA);
+    // 备忘另两层（最近一格 last、16 格 MRU）的上界同理：OVA 的条目可答区间止于 OVB 起点，重叠段必须落回锁内、答 OVB。
+    //   先推进池表代际清空备忘，再分两种站位各问一个重叠段地址：OVA 在最近一格；OVA 只在 MRU 里（最近一格被 FAR2 占着）。
+    //   OVA、OVB 同页，直接映射格也拿着 OVA 的条目（它的上界由上面那条管），所以每一层的上界都要自己挡住。
+    static uint8_t l2b_bump[0x100];
+    nvn_be_pool_add(l2b_bump, sizeof l2b_bump); nvn_be_pool_del(l2b_bump);
+    CHECK(rp_pool_find(B + OVA + 0x20, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + OVA);                // 锁内答出，记进三层
+    const uint64_t lhv = pm_hits();
     CHECK(rp_pool_find(B + OVA + 0x30, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + OVA);
-    CHECK(rp_pool_fast_hits() >= fhv + 1);                                                                      // 快路格确实拿着 OVA
-    CHECK(rp_pool_find(B + OVB + 0x50, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + OVB && n == SMALL);   // 快路要挡住、锁内答 OVB
-    pm_flag(1);
+    CHECK(pm_hits() == lhv + 1);                                                                                // 最近一格确实拿着 OVA
+    CHECK(rp_pool_find(B + OVB + 0x50, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + OVB && n == SMALL);   // 最近一格要挡住
+    nvn_be_pool_add(l2b_bump, sizeof l2b_bump); nvn_be_pool_del(l2b_bump);
+    CHECK(rp_pool_find(B + OVA + 0x20, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + OVA);
+    CHECK(rp_pool_find(B + FAR2 + 0x10, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + FAR2);              // 最近一格换成 FAR2，OVA 留在 MRU
+    CHECK(rp_pool_find(B + OVB + 0x60, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + OVB && n == SMALL);   // MRU 要挡住
     nvn_be_pool_del((const void *)(uintptr_t)(B + FAR2));
     nvn_be_pool_del((const void *)(uintptr_t)(B + OVB));
     nvn_be_pool_del((const void *)(uintptr_t)(B + OVA));
@@ -1820,6 +1826,36 @@ static void t_pool_obj_key(void) {
     CHECK(rp_pool_find(b + 0x18000, 16, &pm, &sz) == 1 && sz == 0x20000);
     nvn_be_pool_del_obj(&A, m);
     CHECK(rp_pool_find(b + 8, 16, NULL, NULL) == 0);
+    // ⑤–⑦ 按起点记的镜像 / 别名（rp_buf_pool_gone）跟着「这批字节最后一个登记」走：别名指向 m，看它在不在
+    static uint8_t v[64] __attribute__((aligned(64)));   // 别名的虚拟地址：不在任何池里
+    const uint64_t va = (uint64_t)(uintptr_t)v;
+    // ⑤ A、B 同起点同长度：注销 A，别名还在（B 还用着这批字节）；再注销 B 才撤
+    nvn_be_pool_add_obj(&A, m, 0x20000); nvn_be_pool_add_obj(&B, m, 0x20000);
+    CHECK(rp_buf_alias_set(va, 64, b));
+    uint64_t seq = rp_buf_alias_seq();
+    nvn_be_pool_del_obj(&A, m);
+    CHECK(rp_buf_alias_seq() == seq && rp_alias_test_resolve(va, 64) == b);
+    nvn_be_pool_del_obj(&B, m);
+    CHECK(rp_buf_alias_seq() == seq + 2 && rp_alias_test_resolve(va, 64) == va);
+    // ⑥ 长的 A 还在、注销短的 B（内层、从不作答）：不拆
+    nvn_be_pool_add_obj(&A, m, 0x20000); nvn_be_pool_add_obj(&B, m, 0x10000);
+    CHECK(rp_buf_alias_set(va, 64, b));
+    seq = rp_buf_alias_seq();
+    nvn_be_pool_del_obj(&B, m);
+    CHECK(rp_buf_alias_seq() == seq && rp_alias_test_resolve(va, 64) == b);
+    // ⑦ 剩下的都比注销的短：拆（镜像按长的开，留给短池会越过它的末尾）
+    nvn_be_pool_add_obj(&B, m, 0x10000);
+    seq = rp_buf_alias_seq();
+    nvn_be_pool_del_obj(&A, m);
+    CHECK(rp_buf_alias_seq() == seq + 2 && rp_alias_test_resolve(va, 64) == va);
+    // ⑧ 没登记过的对象注销同起点：B 还活着，不拆
+    CHECK(rp_buf_alias_set(va, 64, b));
+    seq = rp_buf_alias_seq();
+    static char C;
+    nvn_be_pool_del_obj(&C, m);
+    CHECK(rp_buf_alias_seq() == seq && rp_alias_test_resolve(va, 64) == b);
+    nvn_be_pool_del_obj(&B, m);
+    CHECK(rp_buf_alias_seq() == seq + 2 && rp_pool_find(b + 8, 16, NULL, NULL) == 0);
 }
 static void t_pool_nested(void) {
     const uint64_t B = (uint64_t)(uintptr_t)g_pn_arena;
@@ -1847,15 +1883,9 @@ static void t_pool_nested(void) {
     // ⑤ 先后两种长度查同一段字节（整段在小池里 / 伸出小池），答的必须是同一个池——旧契约这里分成两个池
     const uint8_t *m1 = NULL, *m2 = NULL;
     CHECK(rp_pool_find(B + SMALL_OFF + 0x40, 0x10, &m1, NULL) == 1 && rp_pool_find(B + SMALL_OFF + 0x40, 0x3000, &m2, NULL) == 1 && m1 == m2 && (uint64_t)(uintptr_t)m1 == B);
-    // ⑥ 快路与备忘：同一小池内地址连查，每次都答大池；快路确实命中（内层池不切断外层池的可答区间）
-    uint64_t fh0 = rp_pool_fast_hits();
-    for (int i = 0; i < 3; i++) {
-        m = NULL; n = 0;
-        CHECK(rp_pool_find(B + SMALL_OFF + 0x30, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B && n == BIG);
-    }
-    CHECK(rp_pool_fast_hits() >= fh0 + 2);
+    // ⑥ 备忘：同一小池内地址连查，每次都答大池；后两次从备忘答出（内层池不切断外层池的可答区间）
     pm_flag(1);
-    static uint8_t bump[0x100]; nvn_be_pool_add(bump, sizeof bump);   // 推进池表代际：快路作废，下一次查找走锁内并记进备忘
+    static uint8_t bump[0x100]; nvn_be_pool_add(bump, sizeof bump);   // 推进池表代际：下一次查找走锁内并记进备忘
     uint64_t hz0 = pm_hits();
     for (int i = 0; i < 3; i++) {
         m = NULL; n = 0;
@@ -11072,8 +11102,16 @@ static void t_mirror_cap(void) {
     }
 }
 
+// 清掉前面用例遗留的 g_pmem 宿主登记（pass_fresh 不清池表，前面有用例加了不删）。按起点记的镜像要等同起点最后一条登记注销才拆，
+//   遗留登记在时「池销毁两份镜像都放」不成立。返回清掉几条
+static int pmem_drain(void) {
+    int n = 0; const uint8_t *pm = NULL; uint64_t sz = 0;
+    while (n < 4096 && rp_pool_find((uint64_t)(uintptr_t)g_pmem, 1, &pm, &sz) == 1 && pm == g_pmem) { nvn_be_pool_del(g_pmem); n++; }
+    return n;
+}
 static void t_frame_overlap(void) {
     g_flag_mirror2_max_mb = 0;   // 此夹具显式覆盖旧的交替双镜像
+    pmem_drain();
     pass_fresh(); memset(g_pg_gen, 0, sizeof g_pg_gen); g_pg_tracked = 1; g_dirty_now = 100; g_nbw = 0; g_buf_cpu_fake = NULL;
     g_buf_cpu_auto = 1; g_flag_finish_lag = 1;
     uint64_t base = (uint64_t)(uintptr_t)g_pmem; nvn_be_pool_add(g_pmem, sizeof g_pmem);
@@ -14690,8 +14728,8 @@ static void t_fps_target_segments(void) {
 
 // ---------- 池查找统计（rp_present.c rp_pool_stats_*，开关 pool_stats；#1368 读数）----------
 // 契约：关着一行不打；开着每 1024 帧一行（0 值也打）、会话收尾一行 why=end。各字段等于对应的累计读数：
-// fast_hits = rp_pool_fast_hits()，memo_hits / lookups = rp_pool_memo_stats，span_index_hits = nvn_dirty_span_stats，
-// submits = 开着以来的队列提交次数。fast_hits 与 lookups 是两个数：夹具先关备忘查一批（只走快路，不计 lookups）再开备忘查一批，让两者不等。
+// memo_hits / lookups = rp_pool_memo_stats，span_index_hits = nvn_dirty_span_stats，submits = 开着以来的队列提交次数。
+// v=2 去掉了 fast_hits（池查找全局快路 12-18 删），行里不能再有这个字段。
 static uint64_t ps_field(const char *line, const char *k) { const char *q = strstr(line, k); return q ? strtoull(q + strlen(k), NULL, 10) : ~0ull; }
 static void t_pool_stats(void) {
     static uint8_t mem[0x1000]; const uint64_t b = (uint64_t)(uintptr_t)mem;
@@ -14699,21 +14737,19 @@ static void t_pool_stats(void) {
     for (int i = 0; i < 2048; i++) nvn_be_present(NULL, 0, NULL);
     CHECK(g_ps_n == 0);                                    // 关着：0 行
     nvn_be_pool_add(mem, sizeof mem);
-    pm_flag(0); for (int i = 0; i < 64; i++) rp_pool_find(b + 0x10, 0x10, NULL, NULL);
-    pm_flag(1); for (int i = 0; i < 8; i++) rp_pool_find(b + 0x20, 0x10, NULL, NULL);
+    for (int i = 0; i < 8; i++) rp_pool_find(b + 0x20, 0x10, NULL, NULL);
     g_flag_pool_stats = 1;
     for (int i = 0; i < 1024; i++) nvn_be_present(NULL, 0, NULL);
     CHECK(g_ps_n == 1);                                    // 开着：第 1024 帧一行，这时还没有回放，0 值也打
     const char *l = g_ps_lines[0];
-    CHECK(strncmp(l, "S2A_POOLSTATS v=1 why=frame frames=1024 ", 40) == 0);
+    CHECK(strncmp(l, "S2A_POOLSTATS v=2 why=frame frames=1024 ", 40) == 0);
     CHECK(ps_field(l, " submits=") == 0 && ps_field(l, " exec_ns=") == 0);
     uint64_t mh = 0, ml = 0, xh = 0, xs = 0, xn = 0; rp_pool_memo_stats(&mh, &ml); nvn_dirty_span_stats(&xh, &xs, &xn);
     CHECK(ps_field(l, " memo_hits=") == mh && ps_field(l, " lookups=") == ml && ps_field(l, " span_index_hits=") == xh);
-    CHECK(rp_pool_fast_hits() != ml);                      // 前提：两个数确实不同（不然下面那条分不出混没混）
-    CHECK(ps_field(l, " fast_hits=") == rp_pool_fast_hits());
+    CHECK(mh > 0 && !strstr(l, "fast_hits="));
     stream a = {0}; end(&a); submit1(&a); submit1(&a);
     rp_pool_stats_end();
-    CHECK(g_ps_n == 2 && strncmp(g_ps_lines[1], "S2A_POOLSTATS v=1 why=end frames=1024 ", 38) == 0 && ps_field(g_ps_lines[1], " submits=") == 2);
+    CHECK(g_ps_n == 2 && strncmp(g_ps_lines[1], "S2A_POOLSTATS v=2 why=end frames=1024 ", 38) == 0 && ps_field(g_ps_lines[1], " submits=") == 2);
     g_flag_pool_stats = 0;
     for (int i = 0; i < 1024; i++) nvn_be_present(NULL, 0, NULL);
     CHECK(g_ps_n == 2);                                    // 关回去：不再打
@@ -14983,7 +15019,7 @@ static void t_pool_stats_shutdown(void) {
     stream a = {0}; end(&a); submit1(&a);
     CHECK(g_ps_n == 0);                                    // 还没到 1024 帧：没有行
     CHECK(nvn_be_shutdown_session() == 0);
-    CHECK(g_ps_n == 1 && strncmp(g_ps_lines[0], "S2A_POOLSTATS v=1 why=end frames=1 ", 35) == 0 && ps_field(g_ps_lines[0], " submits=") == 1);
+    CHECK(g_ps_n == 1 && strncmp(g_ps_lines[0], "S2A_POOLSTATS v=2 why=end frames=1 ", 35) == 0 && ps_field(g_ps_lines[0], " submits=") == 1);
     g_flag_pool_stats = 0;
     CHECK(nvn_be_shutdown_session() == 0 && g_ps_n == 1);  // 收尾后已关：再收尾不重复打
 }
