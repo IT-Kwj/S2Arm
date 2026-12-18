@@ -6,6 +6,7 @@
 //   ③ 32-bit 整数 TextureBuffer 绑到 float 声明图像/纹理槽（img_fit / tex_float_fit）：零拷贝返回同缓冲的 R32Float 视图
 //   ⑩ 起点不同、部分重叠的新描述首用读到 GPU 早先渲染进同一段内存的内容（王国之泪草）
 //   ⑪ 游戏 CPU 直接读 GPU 渲染过的贴图存储（没有新描述从这段内存上传）：写它的提交做完、下一帧起头就落回游戏内存（0100F2C0115B6000 草 09:30 后）
+//   ⑰ 预排布贴图（NvPkg）升级出 PixelFormatView 后游戏改了内容、整张重传：新的一张仍带 PixelFormatView，再要同一视图不再升级（D-QKAF）
 #include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "../gfx/nvn/nvn_protos.h"
 #include <signal.h>
@@ -954,6 +955,38 @@ static void test_pool_cover_neighbor_texture(void) {
     API(nvnTextureFinalize)(&tx);
 }
 
+static void test_pkg_reupload_keeps_usage(void) {
+    // ⑰ NvPkg 内容变了整张重传（tex_mtl_ 重传那条路）：期望新的一张保留之前升级出的 PixelFormatView，
+    //   再按 R32Uint 要视图时 tex_upgrade 不再新建（g_pfv_upgrades 不增）。改前：重传按描述新建、PixelFormatView 丢了，第二次又升级一次
+    enum { SIDE = 64, OFF = 20 << 20 };
+    NVNtextureBuilder b; API(nvnTextureBuilderSetDefaults)(&b); API(nvnTextureBuilderSetDevice)(&b, &device);
+    API(nvnTextureBuilderSetTarget)(&b, NVN_TEXTURE_TARGET_2D); API(nvnTextureBuilderSetSize2D)(&b, SIDE, SIDE);
+    API(nvnTextureBuilderSetLevels)(&b, 1); API(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_RGBA8); API(nvnTextureBuilderSetFlags)(&b, 0);
+    size_t sz = API(nvnTextureBuilderGetStorageSize)(&b); REQUIRE(OFF + sz <= (21u << 20));
+    memset(memory + OFF, 0x11, sz); API(nvnTextureBuilderSetStorage)(&b, &pool, OFF);
+    NVNtexture tk = {0}; REQUIRE(API(nvnTextureInitialize)(&tk, &b));
+    API(nvnMemoryPoolFlushMappedRange)(&pool, OFF, (ptrdiff_t)sz);   // CPU 写过的内容 → 预排布贴图（NvPkg，同 ⑥b）
+    const tex_t *t = (const tex_t *)&tk;
+    nvn_be_sub_begin(); id<MTLTexture> m0 = tex_mtl(t); uint64_t f0 = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f0, 10000000000ull));
+    REQUIRE(m0 != nil && [tex_get(t->serial) isKindOfClass:[NvPkg class]] && !(m0.usage & MTLTextureUsagePixelFormatView));
+    NvPkg *pk = tex_get(t->serial);
+    for (int i = 0; i < 2000 && pk->ph && !ph_usable(pk->ph, pk->nph); i++) usleep(1000);
+    nvn_be_sub_begin(); id<MTLTexture> m1 = tex_upgrade_pfv(t, m0, MTLPixelFormatR32Uint); uint64_t f1 = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f1, 10000000000ull));
+    REQUIRE(m1 != nil && (pk->tex.usage & MTLTextureUsagePixelFormatView));
+    id<MTLTexture> before = pk->tex; uint64_t re0 = g_pkg_reuploads, u0 = g_pfv_upgrades;
+    for (int i = 0; i < ALIAS_IDLE + 2; i++) { nvn_be_sub_begin(); uint64_t f = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f, 10000000000ull)); }
+    memset(memory + OFF, 0x5a, sz); API(nvnMemoryPoolFlushMappedRange)(&pool, OFF, (ptrdiff_t)sz);   // 游戏改了整张内容
+    nvn_be_sub_begin(); id<MTLTexture> m2 = tex_mtl(t); uint64_t f2 = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f2, 10000000000ull));
+    int reup = g_pkg_reuploads > re0 && pk->tex != before;
+    int keeps = m2 != nil && (m2.usage & MTLTextureUsagePixelFormatView) != 0 && (pk->tex.usage & MTLTextureUsagePixelFormatView) != 0;
+    // 再要 R32Uint 视图：按调用方同样的判法（nvn_mtl.m 解码视图处：没有 PixelFormatView 才升级）
+    nvn_be_sub_begin(); id<MTLTexture> m3 = (m2.usage & MTLTextureUsagePixelFormatView) ? m2 : tex_upgrade_pfv(t, m2, MTLPixelFormatR32Uint); uint64_t f3 = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f3, 10000000000ull));
+    CHECK(reup && keeps && m3 != nil && g_pfv_upgrades == u0,
+          "⑰ NvPkg 整张重传保留升级过的用途：换了一张=%d（重传 +%llu）、新的一张带 PixelFormatView=%d、再要视图升级次数 +%llu（期望 0）",
+          reup, (unsigned long long)(g_pkg_reuploads - re0), keeps, (unsigned long long)(g_pfv_upgrades - u0));
+    API(nvnTextureFinalize)(&tk);
+}
+
 int main(void) { @autoreleasepool {
     setvbuf(stdout, NULL, _IOLBF, 0);
     struct sigaction sa = {0}; sa.sa_sigaction = fault; sa.sa_flags = SA_SIGINFO;
@@ -990,6 +1023,7 @@ int main(void) { @autoreleasepool {
     test_pool_cover_neighbor_texture();
     test_volume_once_per_check();
     test_land_after_reuse();
+    test_pkg_reupload_keeps_usage();
 
     API(nvnCommandBufferFinalize)(&commands); API(nvnQueueFinalize)(&queue);
     API(nvnMemoryPoolFinalize)(&pool); API(nvnDeviceFinalize)(&device); free(memory);

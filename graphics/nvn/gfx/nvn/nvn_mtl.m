@@ -5976,7 +5976,7 @@ static void gw_mark(void *u, uint64_t lo, uint64_t hi) {   // pages of storage [
 }
 // A copy or clear wrote texel rectangle (x, y, w, h) of layers [layer0, layer0 + nlayers) of level `level` (w / h 0 = the whole level): note the generation on its pages (see NvPkg pgpu)
 static void pkg_gpu_wrote(const tex_t *t, unsigned level, unsigned layer0, unsigned nlayers, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
-static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture> reuse, uint64_t **ph, uint32_t *nph, int bg_hash, const uint8_t *src_override, int initial_clear);
+static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture> reuse, uint64_t **ph, uint32_t *nph, int bg_hash, const uint8_t *src_override, int initial_clear, MTLTextureUsage keep);
 const uint8_t *nvn_host_ptr(uint64_t a, uint64_t n);   // hle_nvn.c: the host bytes behind a buffer address (a virtual pool's: the physical memory behind it or a copy), NULL where unmapped
 int nvn_sparse_pool(const void *pool); uint64_t nvn_sparse_gen(void); uint64_t nvn_sparse_copy(const void *pool, void *dst, uint64_t a, uint64_t n);
 int nvn_sparse_zero(const void *pool, uint64_t a, uint64_t n);
@@ -5989,18 +5989,18 @@ static int sparse_zero_on(void) {
     return on;
 }
 int nvn_sparse_since(const void *pool, uint64_t a, uint64_t n, uint64_t gen, uint64_t stamp); void nvn_sparse_protect(const void *pool, uint64_t a, uint64_t n); int nvn_sparse_mapped(const void *pool, uint64_t a, uint64_t n);
-static id<MTLTexture> pkg_upload_src(const tex_t *t, uint64_t *stamp, id<MTLTexture> reuse, uint64_t **ph, uint32_t *nph, int bg_hash, const uint8_t *src_override, int initial_clear) {
+static id<MTLTexture> pkg_upload_src(const tex_t *t, uint64_t *stamp, id<MTLTexture> reuse, uint64_t **ph, uint32_t *nph, int bg_hash, const uint8_t *src_override, int initial_clear, MTLTextureUsage keep) {
     struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
-    id<MTLTexture> r = pkg_upload_(t, stamp, reuse, ph, nph, bg_hash, src_override, initial_clear);
+    id<MTLTexture> r = pkg_upload_(t, stamp, reuse, ph, nph, bg_hash, src_override, initial_clear, keep);
     clock_gettime(CLOCK_MONOTONIC, &b); uint64_t d_ = (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + b.tv_nsec - a.tv_nsec);
     atomic_fetch_add(&g_upload_ns, d_); g_up_total_ns += d_;
     return r;
 }
-static id<MTLTexture> pkg_upload(const tex_t *t, uint64_t *stamp, id<MTLTexture> reuse, uint64_t **ph, uint32_t *nph, int bg_hash) {   // reuse: a texture of the same description, idle on the GPU, to upload into instead of a new one; ph / nph: per-page hashes (NvPkg), or NULL
-    return pkg_upload_src(t, stamp, reuse, ph, nph, bg_hash, NULL, 0);
+static id<MTLTexture> pkg_upload(const tex_t *t, uint64_t *stamp, id<MTLTexture> reuse, uint64_t **ph, uint32_t *nph, int bg_hash, MTLTextureUsage keep) {   // reuse: a texture of the same description, idle on the GPU, to upload into instead of a new one; ph / nph: per-page hashes (NvPkg), or NULL
+    return pkg_upload_src(t, stamp, reuse, ph, nph, bg_hash, NULL, 0, keep);
 }
 static id<MTLTexture> pkg_upload_from(const tex_t *t, id<MTLTexture> reuse, const uint8_t *src_override) {
-    return pkg_upload_src(t, NULL, reuse, NULL, NULL, 0, src_override, 0);
+    return pkg_upload_src(t, NULL, reuse, NULL, NULL, 0, src_override, 0, 0);
 }
 uint64_t nvn_be_upload_ns_take(void) { return atomic_exchange(&g_upload_ns, 0); }
 uint64_t nvn_be_upload_gpu_ns_take(void) { return atomic_exchange(&g_upload_gpu_ns, 0); }
@@ -6193,10 +6193,19 @@ static id<MTLTexture> pkg_alloc_texture(const tex_t *t, MTLTextureDescriptor *d,
     }
     return [g_dev newTextureWithDescriptor:d];
 }
-static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture> reuse, uint64_t **ph, uint32_t *nph, int bg_hash, const uint8_t *src_override, int initial_clear) {   // bg_hash: take ph on ph_queue (the first upload, see NvPkg ph)
+static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture> reuse, uint64_t **ph, uint32_t *nph, int bg_hash, const uint8_t *src_override, int initial_clear, MTLTextureUsage keep) {   // bg_hash: take ph on ph_queue (the first upload, see NvPkg ph)
     uint64_t stl0 = stl_now();
     MTLTextureDescriptor *d = tex_desc(t, 1);
     if (!d) return nil;
+    // keep（PKG_KEEP_USAGE，D-QKAF 12-18）：NvPkg 内容变了整张重传时，新的一张带上旧那张经 tex_upgrade 加过的兼容用途（同 g_alias_usage 学的三种）。
+    //   原先按描述新建、丢了升级，下次用又升一次（新建 + 整张拷贝），D-67FG 诊断「预排布贴图（NvPkg）重传换了一张，没带上升级过的用途」
+    MTLTextureUsage kept = keep & (MTLTextureUsagePixelFormatView | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget) & ~d.usage;
+    if (kept) {
+        d.usage |= kept;
+        static _Atomic uint64_t nkept; uint64_t k = ++nkept;
+        if (k <= 8 || !(k & (k - 1))) MLOG("预排布贴图整张重传带上升级过的用途 ser=%llu %ux%u 格式 %#x 用途 +%#lx（第 %llu 次）",
+                                          (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, (unsigned long)kept, (unsigned long long)k);
+    }
     if (t->pool && nvn_sparse_pool(t->pool) && sp_eligible(t, d)) {   // NVN 稀疏贴图：Metal 稀疏贴图，只映射 / 上传游戏映射了的页（nvn_sparse_tex.inc）
         if (stamp) { nvn_sparse_protect(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size); *stamp = nvn_dirty_now(); }
         if (ph) { *ph = NULL; *nph = 0; }
@@ -7562,7 +7571,7 @@ static int tex_init_fill(const tex_t *t, id<MTLTexture> mt) {
         if (!old && fill_nonfinite(t, src, srclen, mt)) { free(masked); free(runs); static uint64_t nf; uint64_t k = ++nf; if (k <= 4 || !(k & (k - 1)) || t->L.size >= (1u << 20)) MLOG("initial content: ser=%llu %ux%ux%u format %#x not taken from its storage: it holds Inf / NaN (left in a CPU_NO_ACCESS pool), zero instead (%llu so far)",
                                                                                             (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, (unsigned long long)k); return 0; } }
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    id<MTLTexture> up = masked ? pkg_upload_from(t, mt, masked) : pkg_upload(t, NULL, mt, NULL, NULL, 0);
+    id<MTLTexture> up = masked ? pkg_upload_from(t, mt, masked) : pkg_upload(t, NULL, mt, NULL, NULL, 0, 0);
     free(masked);
     free(runs);
     if (up != mt) return 0;
@@ -8370,7 +8379,7 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct, int initial_clear) {
                                         (unsigned long long)n, (unsigned long long)same, same_b / 1048576.0, (unsigned long long)big_ser, big_w, big_h, big_b / 1048576.0);
             }
             gpu_land(t);   // as at the first upload
-            uint64_t st, vg = nvn_sparse_gen(), *nh = NULL; uint32_t nn = 0; id<MTLTexture> nt = pkg_upload(t, &st, reuse, &nh, &nn, 0);
+            uint64_t st, vg = nvn_sparse_gen(), *nh = NULL; uint32_t nn = 0; id<MTLTexture> nt = pkg_upload(t, &st, reuse, &nh, &nn, 0, pk->tex.usage);   // 新的一张带上旧那张升级过的用途（PKG_KEEP_USAGE）
             if (!nt) ph_free(nh, nn);   // the hashes stay those of the content still uploaded
             if (nt) { id<MTLTexture> old = pk->tex;
                 pthread_mutex_lock(&g_smu);
@@ -8397,7 +8406,7 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct, int initial_clear) {
         if (have && !pk->sparse && [have conformsToProtocol:@protocol(MTLTexture)]) { gfrom = have; gn = gpw_stale(t->mem, t->L.size, &gr, &gb); }
         tp_first_upload(t);   // upload ahead: this frame's first-use demand
         if (!stex_pkg_new(pk, t)) pk->tex = pkg_upload_src(t, &pk->stamp, nil, &pk->ph, &pk->nph, 1, NULL,
-            initial_clear && !have && vpkg && !t->has_layout && !cpuw && !g_snap_ghost_pend.n);   // 大稀疏贴图（Switch 2、Metal 4）：放置式块管理（nvn_stex.inc）
+            initial_clear && !have && vpkg && !t->has_layout && !cpuw && !g_snap_ghost_pend.n, 0);   // 大稀疏贴图（Switch 2、Metal 4）：放置式块管理（nvn_stex.inc）
         if (!pk->tex) { free(gr); return nil; }
         pk->span = nvn_dirty_span(t->mem, t->L.size);
         pk->seen = nvn_dirty_now(); g_pkg_uploads++; if (dirtycheck() && !pk->sparse) pk->hash = full_hash(t->mem, tex_rd_size(t));

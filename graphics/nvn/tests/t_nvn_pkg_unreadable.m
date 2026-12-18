@@ -35,14 +35,14 @@ int main(void) { @autoreleasepool {
     t.d.target = 1; t.d.format = 0x25; t.d.width = 16; t.d.height = 16; t.d.depth = 1; t.d.levels = 1;
     nvn_tex_layout(&t.d, &t.L); t.mem = hole; t.pool = &pool; t.serial = 1;
     int pfd[2]; REQUIRE(!pipe(pfd)); int keep = dup(2); dup2(pfd[1], 2); close(pfd[1]);   // 收 stderr 里的红行
-    uint64_t stamp = 0; id<MTLTexture> mt = pkg_upload(&t, &stamp, nil, NULL, NULL, 0);
+    uint64_t stamp = 0; id<MTLTexture> mt = pkg_upload(&t, &stamp, nil, NULL, NULL, 0, 0);
     fflush(stderr); dup2(keep, 2); close(keep);
     char buf[65536]; ssize_t k = read(pfd[0], buf, sizeof buf - 1); buf[k > 0 ? k : 0] = 0; close(pfd[0]);
     VERIFY(mt && mt.width == 16 && mt.height == 16, "① 存储读不了：不崩、建出 16×16 贴图（实测 %lux%lu）", (unsigned long)mt.width, (unsigned long)mt.height);
     if (!mt || !strstr(buf, "only 0 of its")) fputs(buf, stdout);   // 不符时把收来的 stderr 打出来
     VERIFY(strstr(buf, "only 0 of its") != NULL, "② 打出「只映射了 0 字节、其余按 0 读」那一行红");
     {   // ③ 重传（提交线程上直接逐页哈希）：同一张读不了的存储，要哈希（ph 非空、不交后台）也不崩，哈希判作废（PH_BAD）
-        uint64_t *ph3 = NULL; uint32_t n3 = 0; id<MTLTexture> m3 = pkg_upload(&t, &stamp, nil, &ph3, &n3, 0);
+        uint64_t *ph3 = NULL; uint32_t n3 = 0; id<MTLTexture> m3 = pkg_upload(&t, &stamp, nil, &ph3, &n3, 0, 0);
         VERIFY(m3 && ph3 && n3 && atomic_load(ph_state(ph3, n3)) == PH_BAD, "③ 重传时逐页哈希：不崩、哈希判作废（状态 %d）", ph3 && n3 ? (int)atomic_load(ph_state(ph3, n3)) : -1);
         free(ph3); }
     {   // 诊断#f83b30（v0.4.3 仍崩，tex_mtl → tp_fp_u → memmove）：存储页写过（在内存里）、之后改成不可访问——驻留不等于可读。
@@ -82,7 +82,7 @@ int main(void) { @autoreleasepool {
     {   // ⑨ D-8QFH：CPU 上传暂存第一次分配不到（返回 nil）。期望（手写）：不抛 ObjC 异常、交出在途批后重分配，建出 16×16 贴图、重试计数 +1、打一行「重分配成功」
         //   反证：改前 nil 直接进 up_keep_add → NSInvalidArgumentException「object cannot be nil」，进程中止，走不到汇总行
         int pfd2[2]; REQUIRE(!pipe(pfd2)); int keep2 = dup(2); dup2(pfd2[1], 2); close(pfd2[1]);
-        uint64_t r0 = g_up_stage_retries; g_stage_fail = 1; uint64_t st9 = 0; id<MTLTexture> m9 = pkg_upload(&t, &st9, nil, NULL, NULL, 0);
+        uint64_t r0 = g_up_stage_retries; g_stage_fail = 1; uint64_t st9 = 0; id<MTLTexture> m9 = pkg_upload(&t, &st9, nil, NULL, NULL, 0, 0);
         fflush(stderr); dup2(keep2, 2); close(keep2);
         char b9[65536]; ssize_t k9 = read(pfd2[0], b9, sizeof b9 - 1); b9[k9 > 0 ? k9 : 0] = 0; close(pfd2[0]);
         VERIFY(m9 && m9.width == 16 && g_stage_fail == 0 && g_up_stage_retries == r0 + 1 && strstr(b9, "重分配成功"),
