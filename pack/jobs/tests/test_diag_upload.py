@@ -239,8 +239,12 @@ class DiagUploadTests(JobCase):
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         before = self.leftovers()
         try:
+            # 打包换成瞬间写一个小包（12-18：门禁机负载高时真打包就用完 1.5 秒，报成「打包诊断超过」、这条要测的上传时限没测到）——这里只测上传卡住
+            def quick_pack(c):
+                with zipfile.ZipFile(c.r["path"], "w") as z:
+                    z.writestr("host.log", "x")
             with mock.patch.dict(os.environ, {"S2A_DIAG_UPLOAD_URL": f"http://127.0.0.1:{srv.server_port}/diag"}), \
-                    mock.patch.object(diag_upload, "TOTAL_S", 1.5), self.assertRaises(Failure) as e:
+                    mock.patch.object(diag_upload, "TOTAL_S", 1.5), mock.patch.object(library, "diagnostics", quick_pack), self.assertRaises(Failure) as e:
                 diag_upload.upload(self.c)
         finally:
             stall.set(); srv.shutdown(); srv.server_close()
