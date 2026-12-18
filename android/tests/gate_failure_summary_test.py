@@ -137,30 +137,36 @@ s2a_gate_note "🔴 门禁找不到 JDK 17 的 javac"; exit 1'''
         result = subprocess.run(['bash', '-c', script, 'fixture', str(HELPER)], text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         # 成功也打一行射程（跑了几步、红几步），在标准输出；标准错误保持为空
-        #   计时取 $SECONDS 整秒差：echo 跨一个秒边界就记 1 秒（12-17 门禁机上记成 1 秒），同 test_each_child_is_timed… 给 1 秒余量
+        #   秒数是墙钟（$SECONDS 整秒差），门禁机负载下没有上沿可言：只断言格式、非负、用时表与子项行一致，不给上沿
         lines = result.stdout.strip().splitlines()
         self.assertEqual(len(lines), 5, lines)
         self.assertEqual(lines[0], 'ok')
-        self.assertIn(lines[1], ('子项 bash -c echo ok 0 秒', '子项 bash -c echo ok 1 秒'))
+        step = re.fullmatch(r'子项 bash -c echo ok (\d+) 秒', lines[1])
+        self.assertTrue(step, lines)
         self.assertEqual(lines[2], '子项用时前 10（秒）：')
-        self.assertIn(lines[3], ('  0\tbash -c echo ok', '  1\tbash -c echo ok'))
-        self.assertEqual(lines[3].split('\t')[0].strip(), lines[1].split()[-2], '用时表与子项行记的秒数要一致')
+        self.assertEqual(lines[3], '  %s\tbash -c echo ok' % step.group(1), '用时表与子项行记的秒数要一致')
         self.assertEqual(lines[4], '安卓单测汇总：跑了 1 步，红 0 步（退出码 0）')
         self.assertEqual(result.stderr, '')
 
     def test_each_child_is_timed_and_slowest_listed_first(self):
         # 子项计时（12-15）：期望手写——睡 2 秒的子项记 2 秒、立刻返回的记 0 秒；结尾用时前 10 按秒数从大到小，慢的在前；标准错误仍为空
-        #   计时取 $SECONDS 整秒差：跨一个秒边界就多记 1 秒（12-16 门禁机上 sleep 2 记成 3 秒），所以各给 1 秒余量、只断言范围与先后
+        #   秒数是墙钟（$SECONDS 整秒差），门禁机负载下会多记（12-16 记成 3 秒、12-18 记成 4 秒）：只断言下沿（睡 2 秒的不少于 2 秒）、
+        #   表与子项行一致、按秒数从大到小——不给上沿，上沿多少都会在更重的负载下红
         script = ('set -euo pipefail; source "$1"; s2a_gate_init; trap \'s2a_gate_finish $?\' EXIT; '
                   's2a_gate_step bash -c "true"; s2a_gate_step bash -c "sleep 2"')
         result = subprocess.run(['bash', '-c', script, 'fixture', str(HELPER)], text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         lines = result.stdout.splitlines()
         took = {m.group(1): int(m.group(2)) for m in map(re.compile(r'子项 (bash -c .+) (\d+) 秒$').match, lines) if m}
-        self.assertIn(took.get('bash -c true'), (0, 1), lines)
-        self.assertIn(took.get('bash -c sleep 2'), (2, 3), lines)
+        self.assertEqual(set(took), {'bash -c true', 'bash -c sleep 2'}, lines)
+        self.assertGreaterEqual(took['bash -c sleep 2'], 2, lines)
         top = lines[lines.index('子项用时前 10（秒）：') + 1:][:2]
-        self.assertEqual(top, ['  %d\tbash -c sleep 2' % took['bash -c sleep 2'], '  %d\tbash -c true' % took['bash -c true']])
+        rows = [re.fullmatch(r'  (\d+)\t(bash -c .+)', row) for row in top]
+        self.assertTrue(all(rows), top)
+        self.assertEqual({r.group(2): int(r.group(1)) for r in rows}, took, '用时表与子项行记的秒数要一致')
+        self.assertGreaterEqual(int(rows[0].group(1)), int(rows[1].group(1)), '慢的在前')
+        if took['bash -c sleep 2'] > took['bash -c true']:
+            self.assertEqual(rows[0].group(2), 'bash -c sleep 2', top)
         self.assertEqual(result.stderr, '')
 
 
