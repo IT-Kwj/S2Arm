@@ -18,6 +18,8 @@
 #   「No available translator」只对这一句退避重试至多 5 次、单支 600 秒超时（超时连同 air-tt 子孙整组杀掉）。S2A_METAL_TT：单测换假工具。
 # 缓存（--cache）：键 = 本工具格式号 + 库段 sha256 + 函数名 + 平台 + 大版本 + 架构表 + metal-tt 版本；命中按 APFS 克隆拷出。条目 <缓存>/<两位>/<64 位>.e（放在直连缓存的
 #   store/cpso/ 下时由直连缓存回收认得、按最近使用淘汰）。命中刷新修改时间。
+# 按内存放行（MemGate，12-18）：路数照旧按核数开线程，每份 metal-tt 开编前按输入位码估它要的内存，在编估值之和不超预算才放行；实测超估值的回写系数。
+#   base_pipelines.py 同一套（从这里引用）。
 # 输出：标准输出最后一行一句读数；有支编不出 → 照出其余、退出 3（调用方打黄）；参数 / 库读不了 → 退出 1。
 import argparse
 import atexit
@@ -41,7 +43,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from repair_compute import Library   # 直连库容器（lib.idx + lib.NNN.pak）的读法，与运行时 lib_pack.inc 同一格式
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'tools'))
-from pool_workers import cores   # 核数 / 进程池路数唯一来源（tools/pool_workers.py，#1332）
+from pool_workers import cores, available_mb   # 核数 / 进程池路数 / 此刻可用内存唯一来源（tools/pool_workers.py，#1332）
 sys.path.insert(0, str(ROOT / 'graphics/tools'))
 from spirv_msl import win_args   # Windows 版 Metal 工具的参数改相对路径，全仓一份
 from progress import Ticker   # 出包进度（S2A_PROGRESS）：这段原先没有计数，界面停在「刷新各阶段 n/11 · 剩 0 秒」
@@ -307,7 +309,8 @@ def win_run(argv, env, log):
 
 
 def _run_tt(argv, env, log):
-    if WIN:
+    _PEAK.mb = None
+    if WIN:   # Windows 量不到子进程树峰值：只按估值放行，不回写
         return win_tt(argv, env, log)
     fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
     proc = None
@@ -315,7 +318,7 @@ def _run_tt(argv, env, log):
         if LINUX:   # Linux 随包 Python（python-build-standalone，按旧 glibc 编）的 posix_spawn 不带 setsid（NotImplementedError）；CPython 在 Linux 上
             #   subprocess 走 vfork + exec，同样不复制父进程。新会话同 setsid，超时照旧整组杀
             proc = subprocess.Popen(argv, env=env, stdout=fd, stderr=fd, start_new_session=True)
-            pid = proc.pid
+            pid = proc.pid   # 下面照样 wait4 收它（要资源用量），收完把退出码交回 Popen，它不再自己收
         else:
             pid = os.posix_spawnp(argv[0], argv, env, setsid=True, file_actions=[(os.POSIX_SPAWN_DUP2, fd, 1), (os.POSIX_SPAWN_DUP2, fd, 2)])
     finally:
@@ -329,7 +332,12 @@ def _run_tt(argv, env, log):
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     tm = threading.Timer(TT_TIMEOUT, kill); tm.daemon = True; tm.start()
     try:
-        rc = proc.wait() if proc else os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        _, st, ru = os.wait4(pid, 0)   # 资源用量里的峰值常驻 = 它和它已收掉的子孙里最大的那个（真正吃内存的是孙进程 applegpu-nt；macOS 单位字节、Linux KB）
+        rc = os.waitstatus_to_exitcode(st)
+        if proc: proc.returncode = rc
+        # 只信正常退出的：被信号杀的（超时整组 KILL、崩溃）来不及收子进程，峰值只剩它自己几 MB，不是这一份的真实用量 → 记「量不到」
+        #   （12-18 一款大型 3D 游戏 13 对大片元：applegpu-nt 4.3 GB 编满 600 秒被杀，wait4 只报 3 MB）
+        _PEAK.mb = ru.ru_maxrss / (1024 if LINUX else 1048576) if os.WIFEXITED(st) else None
     finally:
         tm.cancel()
     text = log.read_bytes().decode('utf-8', 'replace')
@@ -337,6 +345,114 @@ def _run_tt(argv, env, log):
         text += f'\ncs_pipelines: metal-tt ran past {TT_TIMEOUT} s, process group killed'; rc = 124
         log.write_text(text)
     return rc, text
+
+
+# ---- 按内存放行（12-18） ----
+# 为什么：一款大型 3D 游戏 Mac 出包，拉取基础管线这一段进程树足迹到 16.9 GB 被看守停掉。吃内存的是 metal-tt 起的苹果 GPU 后端编译器 applegpu-nt：
+#   5348 对里 13 对片元是 0.52–0.87 MB 位码的大函数，单份 2.2–3.9 GB；普通对单份 99–134 MB（Mac 实机实测：wait4 子树峰值常驻 / 进程足迹）。
+#   原先路数按核数开（stage_direct_cpso.sh 当时量的是 metal-tt 自己约 4 MB，没量到子进程），十几份大的又在出包顺序里挨着，同时开编就爆；
+#   8–16 GB 内存的 Mac 照样会换页或被杀。
+# 估值 = max(底数, 系数 × 位码 MB)（MB），口径同回写用的 wait4 峰值常驻：小函数按底数，大函数按系数。实测：普通对 99–134 MB → 底数 160；
+#   大对片元 0.88 MB 位码 applegpu-nt 常驻 4.3–4.47 GB 还在涨（编满 600 秒被杀）→ 约 5 GB/MB，系数取 5632 留余量。
+#   估值偏大只会少放几份（变慢），偏小才可能超；每份编完拿 wait4 的峰值比估值，超了就把对应那一项抬到实测（估值由底数定的抬底数，由系数定的抬系数），
+#   当场生效，有 --cache 就回写 <缓存>/mem_fit.json（只抬不降，下次开局读进来），并打一行黄给出包日志。计算管线（cs）没单独标定过，起步值同上、靠回写校准。
+# 放行规则（同 dsh/batch/Admit.cs）：没有在编的一定放行（一份再大也要编完，单份超预算就独占）；有在编时，排在最前的等待者放得下才放行，
+#   别的等待者插队要给最前那个留够它的估值（不让小的把大的饿死）。
+# 预算：S2A_PSO_MEM_MB 给了就用它（验收 / 门禁按固定预算）；否则开工时本机可用内存（pool_workers.available_mb）减 1 GB 余量，至少 1 GB，读不到按 4 GB。
+FIT = {'base': (160.0, 5632.0), 'cs': (160.0, 5632.0)}   # 种类 → (底数 MB, 系数 MB 每 MB 位码)
+_PEAK = threading.local()   # 本线程上一次 _run_tt 的子树峰值常驻（MB）；None = 量不到（Windows）
+
+
+def mem_budget_mb():
+    try:
+        v = int(os.environ.get('S2A_PSO_MEM_MB') or 0)
+    except ValueError:
+        v = 0
+    if v > 0:
+        return v
+    av = available_mb()
+    return 4096 if av is None else max(1024, av - 1024)
+
+
+class MemGate:
+    def __init__(self, kind, cache=None, budget=None):
+        self.kind, self.path = kind, (Path(cache) / 'mem_fit.json' if cache else None)
+        self.floor, self.k = FIT[kind]
+        f = self._load()
+        self.floor, self.k = max(self.floor, f.get('floor', 0)), max(self.k, f.get('k', 0))
+        self.fit0 = (self.floor, self.k)
+        self.budget = float(budget if budget is not None else mem_budget_mb())
+        self.cv = threading.Condition(); self.used = 0.0; self.live = 0; self.queue = []
+        self.most, self.over = 0.0, []   # 同时在编估值之和的最高值；实测超估值的份（实测 MB、估值 MB、位码字节）
+
+    def _load(self):
+        try:
+            f = json.loads(self.path.read_text(encoding='utf-8')).get(self.kind) or {}
+            return {k: float(f[k]) for k in ('floor', 'k') if k in f}
+        except (AttributeError, OSError, ValueError, TypeError):
+            return {}
+
+    def est(self, nbytes):
+        return max(self.floor, self.k * nbytes / 1048576)
+
+    def _ok(self, me, e):
+        if not self.live:
+            return self.queue[0] is me
+        if self.queue[0] is me:
+            return self.used + e <= self.budget
+        return self.used + e + min(self.queue[0][0], self.budget) <= self.budget
+
+    def run(self, nbytes, fn):
+        """估值放得下才调 fn()（里面跑 metal-tt）；编完按本线程量到的峰值校估值"""
+        me = [self.est(nbytes)]; e = me[0]
+        with self.cv:
+            self.queue.append(me)
+            while not self._ok(me, e):
+                self.cv.wait()
+            del self.queue[next(i for i, x in enumerate(self.queue) if x is me)]   # 按身份删：两份估值相同的等待者值也相同
+            self.used += e; self.live += 1; self.most = max(self.most, self.used); self.cv.notify_all()
+        _PEAK.mb = None
+        try:
+            return fn()
+        finally:
+            peak = getattr(_PEAK, 'mb', None)
+            with self.cv:
+                self.used -= e; self.live -= 1
+                if peak and peak > e:
+                    self._learn(nbytes, peak, e)
+                self.cv.notify_all()
+
+    def _learn(self, nbytes, peak, e):
+        self.over.append((peak, e, nbytes))
+        mb = nbytes / 1048576
+        if self.k * mb <= self.floor or not mb:
+            self.floor = max(self.floor, peak)
+        else:
+            self.k = max(self.k, peak / mb)
+        if not self.path:
+            return
+        try:   # 读合并只抬不降、临时文件改名：同一缓存别的出包同时写也不丢别人的那一项
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                d = json.loads(self.path.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                d = {}
+            if not isinstance(d, dict): d = {}
+            o = d.get(self.kind) if isinstance(d.get(self.kind), dict) else {}
+            d[self.kind] = {'floor': max(self.floor, float(o.get('floor', 0))), 'k': max(self.k, float(o.get('k', 0)))}
+            tmp = self.path.with_name(f'{self.path.name}.{os.getpid()}.{threading.get_ident()}')
+            tmp.write_text(json.dumps(d, ensure_ascii=False), encoding='utf-8'); os.replace(tmp, self.path)
+        except OSError:
+            pass
+
+    def line(self, what):
+        """汇总：放行读数一行，估值偏低时再一行黄（进出包日志）"""
+        out = [f'{what}按内存放行：预算 {self.budget:.0f} MB、同时在编估值最高 {self.most:.0f} MB；估值 = max({self.floor:.0f} MB, {self.k:.0f} MB × 位码 MB)']
+        if self.over:
+            p, e, b = max(self.over)
+            out.append(f'【黄】{what}有 {len(self.over)} 份实测内存超过估值（最多实测 {p:.0f} MB / 估 {e:.0f} MB，位码 {b} 字节）：底数 {self.fit0[0]:.0f} → {self.floor:.0f} MB、'
+                       f'系数 {self.fit0[1]:.0f} → {self.k:.0f}' + (f'，已回写 {self.path}' if self.path else '（没给 --cache，只本次生效）'))
+        return out
 
 
 _LIBC = []
@@ -408,6 +524,9 @@ def main():
         tv = ['-arch'] * (2 * len(archs)); tv[1::2] = archs
         flag = f'-{a.plat}-version-min'
         stat, mu = {'hit': 0, 'built': 0, 'whole': 0, 'fail': []}, threading.Lock()
+        gate = MemGate('cs', a.cache)
+        nb = lambda job: len(job[3]) if job[3] else lib.records[int(job[0], 16), 0][2]   # 交给 metal-tt 的位码：单函数模块，取不出就整段
+        jobs.sort(key=lambda job: gate.est(nb(job)))   # 小的先编、大的排后：大的扎堆时按预算错开，小的不被它们挡住
 
         def note(k, v):
             with mu:
@@ -446,7 +565,7 @@ def main():
                                           'pipelines': {'render_pipelines': [], 'compute_pipelines': [{'compute_function': f'alias:L#{fn}'}]}}))
             tmp = work / f'{k}.bin'
             for n in range(6):
-                rc, text = run_tt(argv0 + tv + [flag, f'{a.os}.0', str(script), '-o', str(tmp)], env, work / f'{k}.log')
+                rc, text = gate.run(libf.stat().st_size, lambda: run_tt(argv0 + tv + [flag, f'{a.os}.0', str(script), '-o', str(tmp)], env, work / f'{k}.log'))
                 if rc == 0 or n == 5 or 'No available translator' not in text: break
                 time.sleep(0.2 * (n + 1) + random.random() * 0.2)
             if rc or not tmp.is_file() or not tmp.stat().st_size:
@@ -465,6 +584,8 @@ def main():
     ok = len(keys) - len(stat['fail'])
     if TOOL_STOP.is_set():   # 工具级：只报一句，不逐支列
         print(f'【黄】计算管线这一步停了：这台的 Metal 工具出不了 {a.plat} {a.os}.0 这个目标（{TOOL_WHY[0] if TOOL_WHY else "?"}），其余 {len(stat["fail"]) - 1} 支没再试', file=sys.stderr)
+    for x in gate.line('计算管线'):
+        print(x, file=sys.stderr if x.startswith('【黄】') else sys.stdout)
     for k, rc, why in ([] if TOOL_STOP.is_set() else stat['fail'][:8]):
         print(f'【黄】计算管线 {k} 没编成（metal-tt 退出 {rc}）：{why}', file=sys.stderr)
     print(f'计算管线归档：计算着色器 {len(keys)} 支（表里有、库里缺 {nolib} 支不算），出 {ok} 支（缓存命中 {stat["hit"]}、现编 {stat["built"]}，其中按整段库出 {stat["whole"]}）、'
