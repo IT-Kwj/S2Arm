@@ -174,7 +174,13 @@ import S2ArmAppleAdapter
         m.phoneOverview = PhoneOverview(phones: [phone()])
         XCTAssertEqual(m.consoleActions(m.consolePhone!), [.renewShell, .handOverIdentity, .updateSelected])
         m.phoneOverview = PhoneOverview(phones: [phone(installed: false)])
-        XCTAssertEqual(m.consoleActions(m.consolePhone!).first, .installShell)
+        XCTAssertEqual(m.consoleActions(m.consolePhone!), [.installShell], "什么都没装：只出安装 S2Arm")
+        // #2714（12-18，D-A538）：没装通用 S2Arm、只装着启动器装的独立 App——独立 App 推送不要通用壳（作业 push_selected 全是独立 App 走 phone_for），
+        //   照出「更新所选」（Windows 同款早就出）；原先只出安装 S2Arm，显式描述文件的玩家没法一次推多款
+        var alone = phone(installed: false)
+        alone.apps = [PhoneOverview.App(gameId: "0100853015E86000", bundleId: "app.example.one", shellCurrent: true, signedAt: nil, expiresAtEstimate: nil)]
+        m.phoneOverview = PhoneOverview(phones: [alone])
+        XCTAssertEqual(m.consoleActions(m.consolePhone!), [.installShell, .updateSelected], "只装独立 App：安装 S2Arm + 更新所选")
         m.phoneOverview = PhoneOverview(phones: [phone(current: false)])
         XCTAssertEqual(m.consoleActions(m.consolePhone!).first, .updateShell)
     }

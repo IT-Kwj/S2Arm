@@ -11436,6 +11436,10 @@
   "en": "The iPhone's install service rejected “{0}”. Check that failed: {1}. Your profile uses an explicit App ID; when several games are pushed together, S2Arm keeps each app's own bundle ID ({2}) so they can be installed side by side. The App ID in the signature then differs from the one in the profile, and this device enforces that check, so it won't accept this kind of signing."
  },
  {
+  "source": "这台设备不认按原包名单独装「{0}」（系统安装服务拒了，校验项：{1}），只能用描述文件的包名 {3} 装，会顶掉手机上的{2}：点「仍然继续」照装；不想顶掉就换一份通配描述文件（App ID 以 .* 结尾）。",
+  "en": "This device won't install “{0}” as a separate app under its own bundle ID (the install service rejected it; check that failed: {1}). It can only be installed with your profile's bundle ID {3}, which replaces {2} on the device. Tap “Continue anyway” to install it; to avoid replacing, use a wildcard profile (an App ID ending in .*)."
+ },
+ {
   "source": "请让证书发放人给通配（*）的描述文件（App ID 形如「团队号.*」），在出包页重新导入后再推：每款独立 App 各起包名，可以同时装。也可以一次只推一款：只用描述文件那一个包名，装一个会顶掉另一个。",
   "en": "Ask whoever issued the certificate for a wildcard (*) profile (an App ID like “TEAMID.*”), import it again on the export page, then push: every Standalone App gets its own bundle ID and they can be installed side by side. Or push one game at a time: it uses the profile's single bundle ID, and installing one replaces the other."
  },
