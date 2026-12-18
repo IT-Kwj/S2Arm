@@ -32,10 +32,111 @@ static int g_flag_pipe_memo;   // --pipe-memo 档设 1：回放私有管线备�
 #include <sys/mman.h>
 #include <time.h>
 
+
 static int g_fail, g_checks;
 // 红行立刻刷出：dirty_span_memo_mutation_test.py 经管道读本进程的输出，管道上 stdio 整块缓冲；变异体放行池外访问后，
 // 后面的用例可能读写池外而崩溃（崩不崩取决于平台的静态布局），没刷出的红行会随进程一起丢，脚本就看不到「红在哪条断言」。
 #define CHECK(c) do { g_checks++; if (!(c)) { g_fail++; printf("【红】 %s:%d  %s\n", __FILE__, __LINE__, #c); fflush(stdout); } } while (0)
+
+// 用例级池登记作用域（12-18）：池表是进程全局的，用例登记了不删，就会盖到后面用例登记的池上（按 4.6 后者成了内层、查找答成遗留池），
+//   红不红看后面用例的地址落在哪——linear_rt / t_mirror_cap 那次 14 项偶发红（地址随机 16 KB 相位）就是这么来的。
+//   本文件（含 .inc）对池登记 / 注销的四个入口经宏记一本账；main 里每个用例都经 CASE() 调，收尾按账注销本用例没注销的登记
+//   （漏下去不会再盖到后面的用例），并且：
+//   - 用例有遗留登记 → 报红点名，除非它在下面的豁免表里
+//   - 注销完池表还不空（账外登记：生产代码代登记等）→ 报红点名
+//   - 豁免表里的用例跑过却已不遗留 → 报红，提示从表里删掉
+static void (*const tp_real_add)(const void *, uint64_t) = nvn_be_pool_add;
+static void (*const tp_real_del)(const void *) = nvn_be_pool_del;
+static void (*const tp_real_add_obj)(const void *, const void *, uint64_t) = nvn_be_pool_add_obj;
+static void (*const tp_real_del_obj)(const void *, const void *) = nvn_be_pool_del_obj;
+typedef struct { const void *own, *mem; } tp_ent;
+static tp_ent *g_tpl; static int g_ntpl, g_tplcap; static pthread_mutex_t g_tp_mu = PTHREAD_MUTEX_INITIALIZER;
+static void tp_note(const void *own, const void *mem) {
+    pthread_mutex_lock(&g_tp_mu);
+    if (g_ntpl == g_tplcap) { int c = g_tplcap ? g_tplcap * 2 : 256; tp_ent *n = realloc(g_tpl, (size_t)c * sizeof *n); if (!n) abort(); g_tpl = n; g_tplcap = c; }
+    g_tpl[g_ntpl++] = (tp_ent){own, mem};
+    pthread_mutex_unlock(&g_tp_mu);
+}
+static void tp_forget(const void *own, const void *mem) {   // 同一条（对象 + 起点）登记多次时注销一次去掉一条，与池表一致
+    pthread_mutex_lock(&g_tp_mu);
+    for (int i = g_ntpl - 1; i >= 0; i--) if (g_tpl[i].own == own && g_tpl[i].mem == mem) { g_tpl[i] = g_tpl[--g_ntpl]; break; }
+    pthread_mutex_unlock(&g_tp_mu);
+}
+static void tp_add(const void *mem, uint64_t size) { tp_real_add(mem, size); if (mem && size) tp_note(NULL, mem); }
+static void tp_del(const void *mem) { tp_forget(NULL, mem); tp_real_del(mem); }
+static void tp_add_obj(const void *own, const void *mem, uint64_t size) { tp_real_add_obj(own, mem, size); if (mem && size) tp_note(own, mem); }
+static void tp_del_obj(const void *own, const void *mem) { tp_forget(own, mem); tp_real_del_obj(own, mem); }
+#define nvn_be_pool_add tp_add
+#define nvn_be_pool_del tp_del
+#define nvn_be_pool_add_obj tp_add_obj
+#define nvn_be_pool_del_obj tp_del_obj
+// 豁免表：框架上线时已有遗留登记的用例，待逐个修（修好一个删一行）。只许删、不许加：pool_scope_test.py 按冻结名单核
+static const char *const g_tp_exempt[] = {
+    "t_buf_mirror_fail_once",
+    "t_mirror_on_demand",
+    "t_mirror_no_switch",
+    "t_cbuf_device_range",
+    "t_draw",
+    "t_gs_dirty_and_topology",
+    "t_gs_bind",
+    "t_tessellation",
+    "t_ub_fill_async",
+    "t_ub_fill_steal_all",
+    "t_ub_fill_hot_predictor",
+    "t_storage_sync_before_pass",
+    "t_vtx_store_war",
+    "t_stage_dropped_clears_binds",
+    "t_sbuf_window",
+    "t_sbuf_past_pool_end",
+    "t_ubo_texture",
+    "t_ubo_const_sampler",
+    "t_cs_ubo_const_sampler",
+    "t_const_sampler_default_sites",
+    "t_ubo_texture_unregistered",
+    "t_bind_reuse",
+    "t_misc_fast",
+    "t_graphics_cbuf_prep_before_pass",
+};
+enum { TP_NEXEMPT = (int)(sizeof g_tp_exempt / sizeof g_tp_exempt[0]) };
+static unsigned char g_tp_exempt_ran[TP_NEXEMPT], g_tp_exempt_leaked[TP_NEXEMPT];
+static int tp_exempt_index(const char *name) { for (int i = 0; i < TP_NEXEMPT; i++) if (!strcmp(g_tp_exempt[i], name)) return i; return -1; }
+static void tp_case_end(const char *name) {   // 用例收尾：按账注销本用例漏下的登记；豁免表外漏了就报红点名
+    int n = 0;
+    for (;;) {
+        pthread_mutex_lock(&g_tp_mu);
+        if (!g_ntpl) { pthread_mutex_unlock(&g_tp_mu); break; }
+        const tp_ent e = g_tpl[--g_ntpl];
+        pthread_mutex_unlock(&g_tp_mu);
+        if (e.own) tp_real_del_obj(e.own, e.mem); else tp_real_del(e.mem);
+        n++;
+    }
+    const int x = tp_exempt_index(name);
+    if (x >= 0) { g_tp_exempt_ran[x] = 1; if (n) g_tp_exempt_leaked[x] = 1; }
+    else {
+        if (n) printf("【红】用例 %s 收尾时还有 %d 条池登记没注销（用例自己注销；框架已代为注销，免得盖到后面的用例）\n", name, n);
+        CHECK(n == 0);
+    }
+    const int left = rp_pool_count();
+    if (left) printf("【红】用例 %s 收尾后池表还剩 %d 条登记（不在本文件的池登记账上，框架注销不了）\n", name, left);
+    CHECK(left == 0);
+}
+static void tp_exempt_report(void) {   // 跑完：豁免表里跑过却已不遗留的用例 → 红（修好了就从表里删）
+    int left = 0;
+    for (int i = 0; i < TP_NEXEMPT; i++) {
+        if (g_tp_exempt_leaked[i]) left++;
+        if (g_tp_exempt_ran[i] && !g_tp_exempt_leaked[i]) printf("【红】豁免表里的用例 %s 已不再遗留池登记：从 g_tp_exempt 删掉这一行\n", g_tp_exempt[i]);
+        CHECK(!g_tp_exempt_ran[i] || g_tp_exempt_leaked[i]);
+    }
+    printf("池登记豁免表：%d 个用例，本次跑到且仍遗留 %d 个（待逐个修）\n", TP_NEXEMPT, left);
+}
+#define CASE(f, ...) do { f(__VA_ARGS__); tp_case_end(#f); } while (0)   // main 里每个用例都经它调：调完即收尾
+// 框架自己的探针用例：登记一块、注销一块（pool_scope_test.py 在它上面造漏删、造豁免，核框架报红点名）
+static void t_pool_scope_probe(void) {
+    static _Alignas(4096) uint8_t m[4096];
+    nvn_be_pool_add(m, sizeof m);
+    CHECK(rp_pool_count() >= 1);
+    nvn_be_pool_del(m);
+}
 
 // ---------- 平台替身 ----------
 static int g_red_lines; static char g_last_red[200];
@@ -11102,16 +11203,8 @@ static void t_mirror_cap(void) {
     }
 }
 
-// 清掉前面用例遗留的 g_pmem 宿主登记（pass_fresh 不清池表，前面有用例加了不删）。按起点记的镜像要等同起点最后一条登记注销才拆，
-//   遗留登记在时「池销毁两份镜像都放」不成立。返回清掉几条
-static int pmem_drain(void) {
-    int n = 0; const uint8_t *pm = NULL; uint64_t sz = 0;
-    while (n < 4096 && rp_pool_find((uint64_t)(uintptr_t)g_pmem, 1, &pm, &sz) == 1 && pm == g_pmem) { nvn_be_pool_del(g_pmem); n++; }
-    return n;
-}
 static void t_frame_overlap(void) {
     g_flag_mirror2_max_mb = 0;   // 此夹具显式覆盖旧的交替双镜像
-    pmem_drain();
     pass_fresh(); memset(g_pg_gen, 0, sizeof g_pg_gen); g_pg_tracked = 1; g_dirty_now = 100; g_nbw = 0; g_buf_cpu_fake = NULL;
     g_buf_cpu_auto = 1; g_flag_finish_lag = 1;
     uint64_t base = (uint64_t)(uintptr_t)g_pmem; nvn_be_pool_add(g_pmem, sizeof g_pmem);
@@ -16079,6 +16172,7 @@ int main(int argc, char **argv) {
         return g_fail != 0;
     }
     if (argc == 2 && !strcmp(argv[1], "--settle-timing")) { g_rs_timing = 1; t_report_settle(); printf("report settle timing: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }   // 只能按墙钟判的那两条（门禁 nvn_timing 步）
+    if (argc == 2 && !strcmp(argv[1], "--pool-scope")) { CASE(t_pool_scope_probe); tp_exempt_report(); printf("pool scope: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc == 2 && !strcmp(argv[1], "--park-byres")) { t_park_byres(); printf("park byres: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }   // 变异负对照只跑这一例（park_byres_mutation_test.py）
     if (argc == 2 && !strcmp(argv[1], "--alias-pool-index")) {
         t_alias_pool_index();
@@ -16252,281 +16346,282 @@ int main(int argc, char **argv) {
         t_pass_superset();
         return g_fail != 0;
     }
-    t_invalidated_attachment_pin();
-    t_registered_view_pin();
-    t_registered_view_freed_with_storage();
-    t_view_holder_tags();
-    t_state_persists();
-    t_unimpl_names();
-    t_dlss_dispatch();
-    t_one_commit_per_submit();
-    t_event_after_done();
-    t_fence_sync();
-    t_fence_sync_dead();
-    t_jump_call(); t_call_reused();
-    t_bad_record();
-    t_dirty_bits();
-    t_tex1_fast();
-    t_state_apply_bindings();
-    t_deferred_bind();
-    t_program_stages();
-    t_program_bind_stages();
-    t_program_snapshot_identity();
+    CASE(t_invalidated_attachment_pin);
+    CASE(t_registered_view_pin);
+    CASE(t_registered_view_freed_with_storage);
+    CASE(t_view_holder_tags);
+    CASE(t_state_persists);
+    CASE(t_unimpl_names);
+    CASE(t_dlss_dispatch);
+    CASE(t_one_commit_per_submit);
+    CASE(t_event_after_done);
+    CASE(t_fence_sync);
+    CASE(t_fence_sync_dead);
+    CASE(t_jump_call); CASE(t_call_reused);
+    CASE(t_bad_record);
+    CASE(t_dirty_bits);
+    CASE(t_tex1_fast);
+    CASE(t_state_apply_bindings);
+    CASE(t_deferred_bind);
+    CASE(t_program_stages);
+    CASE(t_program_bind_stages);
+    CASE(t_program_snapshot_identity);
     // 一行一个调用：外部各支都往这里加用例，挤在一行时每两支必冲突
-    t_store_plan();
-    t_pools();
-    t_pool_many();
-    t_pool_memo();
+    CASE(t_store_plan);
+    CASE(t_pools);
+    CASE(t_pool_many);
+    CASE(t_pool_memo);
 #ifdef S2A_GPU_LAND_TEST
-    t_sb_len_memo();
-    t_sb_len_memo_noepoch();
+    CASE(t_sb_len_memo);
+    CASE(t_sb_len_memo_noepoch);
 #endif
-    t_prog_read_mask();
-    t_pool_l2_memo();
-    t_pool_l2_bounds();
-    t_pool_nested();
-    t_pool_obj_key();
-    t_tex_init_registers_only();
-    t_alias();
-    t_gpu_tex_reregister();
-    t_tex_gpu_land();
-    t_tex_gpu_land_eager();
-    t_tex_gpu_land_late();
-    t_tex_gpu_land_fast();
-    t_linear_wb_land(); t_linear_wb_retry(); t_linear_rt_upload(); t_linear_cpu_no_access_upload(); t_linear_rt_video_pool_upload();
-    t_tex_gpu_land_pool_wake();
-    t_tex_gpu_land_sync();
-    t_treg_changed_during_resolve();
-    t_alias_take_over();
-    t_alias_take_over_batch();
-    t_alias_pool_index();
-    t_read_texels_guest();
-    t_read_texels_gpu_owned();
-    t_read_texels_gpu();
-    t_frec_gputex_load();
-    t_frec_gputex_3d();
-    t_frec_end_cmp();
-    t_frec_memd();
-    t_frec_reg_changes();
-    t_frec_pass_reset();
-    t_frec_img_diff();
-    t_create_stats();
-    t_cpu_upload();
-    t_pre_stg_cap();
-    t_gpu_deswizzle_route();
-    t_gpu_deswizzle_pending();
-    t_pool_nested_gpu_write();
-    t_gpu_deswizzle_backend_fail();
-    t_tex_reupload_diag();
-    t_tex_reupload_diag_gpu_pending();
-    t_cpu_rules();
-    t_linear_upload();
-    t_linear_reject();
-    t_registry();
-    t_alias_builder_swizzle();
-    t_pool_table();
-    t_pool_wake_targeted();
-    t_pool_wake_clears_patched();
+    CASE(t_prog_read_mask);
+    CASE(t_pool_l2_memo);
+    CASE(t_pool_l2_bounds);
+    CASE(t_pool_nested);
+    CASE(t_pool_scope_probe);
+    CASE(t_pool_obj_key);
+    CASE(t_tex_init_registers_only);
+    CASE(t_alias);
+    CASE(t_gpu_tex_reregister);
+    CASE(t_tex_gpu_land);
+    CASE(t_tex_gpu_land_eager);
+    CASE(t_tex_gpu_land_late);
+    CASE(t_tex_gpu_land_fast);
+    CASE(t_linear_wb_land); CASE(t_linear_wb_retry); CASE(t_linear_rt_upload); CASE(t_linear_cpu_no_access_upload); CASE(t_linear_rt_video_pool_upload);
+    CASE(t_tex_gpu_land_pool_wake);
+    CASE(t_tex_gpu_land_sync);
+    CASE(t_treg_changed_during_resolve);
+    CASE(t_alias_take_over);
+    CASE(t_alias_take_over_batch);
+    CASE(t_alias_pool_index);
+    CASE(t_read_texels_guest);
+    CASE(t_read_texels_gpu_owned);
+    CASE(t_read_texels_gpu);
+    CASE(t_frec_gputex_load);
+    CASE(t_frec_gputex_3d);
+    CASE(t_frec_end_cmp);
+    CASE(t_frec_memd);
+    CASE(t_frec_reg_changes);
+    CASE(t_frec_pass_reset);
+    CASE(t_frec_img_diff);
+    CASE(t_create_stats);
+    CASE(t_cpu_upload);
+    CASE(t_pre_stg_cap);
+    CASE(t_gpu_deswizzle_route);
+    CASE(t_gpu_deswizzle_pending);
+    CASE(t_pool_nested_gpu_write);
+    CASE(t_gpu_deswizzle_backend_fail);
+    CASE(t_tex_reupload_diag);
+    CASE(t_tex_reupload_diag_gpu_pending);
+    CASE(t_cpu_rules);
+    CASE(t_linear_upload);
+    CASE(t_linear_reject);
+    CASE(t_registry);
+    CASE(t_alias_builder_swizzle);
+    CASE(t_pool_table);
+    CASE(t_pool_wake_targeted);
+    CASE(t_pool_wake_clears_patched);
 #ifdef S2A_TEST_TREG_SCRUB
-    t_view_snap_grow();
+    CASE(t_view_snap_grow);
 #endif
-    t_samp_mirror_clamp();
-    t_decl_view();
-    t_decl_view_1d();
-    t_decl_array_numeric();
-    t_stencil_sample_mode();
+    CASE(t_samp_mirror_clamp);
+    CASE(t_decl_view);
+    CASE(t_decl_view_1d);
+    CASE(t_decl_array_numeric);
+    CASE(t_stencil_sample_mode);
 #ifdef S2A_GPU_LAND_TEST
-    t_gpu_land_concurrent();
-    t_gpu_land_destroy();
-    t_land_noresync();
-    t_gpu_land_count_cleanup();
-    t_gpu_land_merge();
+    CASE(t_gpu_land_concurrent);
+    CASE(t_gpu_land_destroy);
+    CASE(t_land_noresync);
+    CASE(t_gpu_land_count_cleanup);
+    CASE(t_gpu_land_merge);
 #endif
-    t_frame_gap_report(); t_ts_true(); t_report_settle();
-    t_pool_gone_hold();
-    t_tex_gone_race();
-    t_tex_gone_hold();
-    t_buf_mirror();
-    t_buf_dirtylog();
-    t_buf_untracked_once();
-    t_buf_read_exact();
-    t_mirror_selected();
-    t_buf_mirror_fail_once();
-    t_buf_multi_tail(); t_buf_multi_mirror(); t_samp_memo(); t_gpu_pending_pools(); t_gwp_seq(); t_alias_rcu(); t_xobj_alias();
-    t_buf_ops();
-    t_copy_b2t();
-    t_pass_shared_extent();
-    t_pass_shared_pending_clear();
-    t_pass_shared_explicit_rect();
-    t_pass_area_guards();
-    t_pass_clear_fold();
-    t_draw_tex();
-    t_pass_depth_shadow();
-    t_pass_no_attachment();
-    t_pass_bc_shadow();
-    t_pass_bc_shadow_3d();
-    t_autoflush();
-    t_split_pass();
-    t_split_pass_occl();
-    t_split_long_pass();
+    CASE(t_frame_gap_report); CASE(t_ts_true); CASE(t_report_settle);
+    CASE(t_pool_gone_hold);
+    CASE(t_tex_gone_race);
+    CASE(t_tex_gone_hold);
+    CASE(t_buf_mirror);
+    CASE(t_buf_dirtylog);
+    CASE(t_buf_untracked_once);
+    CASE(t_buf_read_exact);
+    CASE(t_mirror_selected);
+    CASE(t_buf_mirror_fail_once);
+    CASE(t_buf_multi_tail); CASE(t_buf_multi_mirror); CASE(t_samp_memo); CASE(t_gpu_pending_pools); CASE(t_gwp_seq); CASE(t_alias_rcu); CASE(t_xobj_alias);
+    CASE(t_buf_ops);
+    CASE(t_copy_b2t);
+    CASE(t_pass_shared_extent);
+    CASE(t_pass_shared_pending_clear);
+    CASE(t_pass_shared_explicit_rect);
+    CASE(t_pass_area_guards);
+    CASE(t_pass_clear_fold);
+    CASE(t_draw_tex);
+    CASE(t_pass_depth_shadow);
+    CASE(t_pass_no_attachment);
+    CASE(t_pass_bc_shadow);
+    CASE(t_pass_bc_shadow_3d);
+    CASE(t_autoflush);
+    CASE(t_split_pass);
+    CASE(t_split_pass_occl);
+    CASE(t_split_long_pass);
 #ifdef S2A_TEST_ANDROID_SPLIT
-    t_pass_budget();
-    t_last_occl_slot();
-    t_jit_split();
+    CASE(t_pass_budget);
+    CASE(t_last_occl_slot);
+    CASE(t_jit_split);
 #endif
-    t_pass_fresh_zero();
-    t_clear_skip_zero();
-    t_frame_overlap();
-    t_mirror_on_demand();
-    t_mirror_no_switch();
-    t_mirror_cap();
-    t_tex_fact_gens();
-    t_pass_target_persists();
-    t_pass_switch_and_partial();
-    t_pass_rt_continue();
-    t_pass_zero_mask();
-    t_hot_flags();
-    t_sel_memo();
-    t_pass_superset();
-    t_pass_plan_follow();
-    t_pass_state_keep();
-    t_pass_clear_park();
-    t_pass_clear_park_tail();
-    t_pass_clear_only_attachments();
-    t_thin_clear();
-    t_pass_area_then_clear_only();
-    t_pass_clear_park_read();
-    t_pass_clear_park_sample();
-    t_drawlog_unreadable_tex_mem();
-    t_fmt_filter_blend();
-    t_blend_off_key();
-    t_ms_key();
-    t_clear_rect();
-    t_pipeline_ds_dirty_inpass();
-    t_report_counter();
-    t_report_position(); t_calibrated_order();
-    t_report_ts_no_flush();
-    t_depth_ro_to_write();
-    t_occlusion();
-    t_occl_report_without_reset();
-    t_occl_first_reset_cap();
-    t_thin_clear_with_occlusion();
-    t_msoff();
-    t_render_cond();
-    t_dispatch();
-    t_vertex_store_split();
-    t_vac_keeps_target();
-    t_dispatch_barrier();
-    t_dispatch_indirect_gpu();
-    t_dispatch_ubop_rw(); t_bufops_gpu_order();
-    t_cbuf_device_range();
-    t_dispatch_spill();
-    t_dispatch_ubop_ro_skip();
-    t_compute_image();
-    t_compute_image_class();
-    t_compute_image_lib_fallback();
-    t_compute_tex_lib_fallback();
-    t_draw_tex_lib_fallback(NVN_TEXTURE_TARGET_3D, NVN_FORMAT_RGBA8, 0, 0, 0);
-    t_draw_tex_lib_fallback(NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA8UI, 0, 1, 0);
-    t_draw_tex_lib_fallback(NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA8I, 1, 2, 0);
-    t_draw_tex_lib_fallback(NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA8, 2, 0, 0);
-    t_draw_tex_lib_fallback(NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA8UI, 1, 1, 0);
-    t_draw_tex_lib_fallback(NVN_TEXTURE_TARGET_2D, NVN_FORMAT_DEPTH32F, 3, 3, 0);
-    t_draw_tex_lib_fallback(NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA8UI, 0, 1, 1);
-    t_view_memo_probe();
-    t_view_reuse();
+    CASE(t_pass_fresh_zero);
+    CASE(t_clear_skip_zero);
+    CASE(t_frame_overlap);
+    CASE(t_mirror_on_demand);
+    CASE(t_mirror_no_switch);
+    CASE(t_mirror_cap);
+    CASE(t_tex_fact_gens);
+    CASE(t_pass_target_persists);
+    CASE(t_pass_switch_and_partial);
+    CASE(t_pass_rt_continue);
+    CASE(t_pass_zero_mask);
+    CASE(t_hot_flags);
+    CASE(t_sel_memo);
+    CASE(t_pass_superset);
+    CASE(t_pass_plan_follow);
+    CASE(t_pass_state_keep);
+    CASE(t_pass_clear_park);
+    CASE(t_pass_clear_park_tail);
+    CASE(t_pass_clear_only_attachments);
+    CASE(t_thin_clear);
+    CASE(t_pass_area_then_clear_only);
+    CASE(t_pass_clear_park_read);
+    CASE(t_pass_clear_park_sample);
+    CASE(t_drawlog_unreadable_tex_mem);
+    CASE(t_fmt_filter_blend);
+    CASE(t_blend_off_key);
+    CASE(t_ms_key);
+    CASE(t_clear_rect);
+    CASE(t_pipeline_ds_dirty_inpass);
+    CASE(t_report_counter);
+    CASE(t_report_position); CASE(t_calibrated_order);
+    CASE(t_report_ts_no_flush);
+    CASE(t_depth_ro_to_write);
+    CASE(t_occlusion);
+    CASE(t_occl_report_without_reset);
+    CASE(t_occl_first_reset_cap);
+    CASE(t_thin_clear_with_occlusion);
+    CASE(t_msoff);
+    CASE(t_render_cond);
+    CASE(t_dispatch);
+    CASE(t_vertex_store_split);
+    CASE(t_vac_keeps_target);
+    CASE(t_dispatch_barrier);
+    CASE(t_dispatch_indirect_gpu);
+    CASE(t_dispatch_ubop_rw); CASE(t_bufops_gpu_order);
+    CASE(t_cbuf_device_range);
+    CASE(t_dispatch_spill);
+    CASE(t_dispatch_ubop_ro_skip);
+    CASE(t_compute_image);
+    CASE(t_compute_image_class);
+    CASE(t_compute_image_lib_fallback);
+    CASE(t_compute_tex_lib_fallback);
+    CASE(t_draw_tex_lib_fallback, NVN_TEXTURE_TARGET_3D, NVN_FORMAT_RGBA8, 0, 0, 0);
+    CASE(t_draw_tex_lib_fallback, NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA8UI, 0, 1, 0);
+    CASE(t_draw_tex_lib_fallback, NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA8I, 1, 2, 0);
+    CASE(t_draw_tex_lib_fallback, NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA8, 2, 0, 0);
+    CASE(t_draw_tex_lib_fallback, NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA8UI, 1, 1, 0);
+    CASE(t_draw_tex_lib_fallback, NVN_TEXTURE_TARGET_2D, NVN_FORMAT_DEPTH32F, 3, 3, 0);
+    CASE(t_draw_tex_lib_fallback, NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA8UI, 0, 1, 1);
+    CASE(t_view_memo_probe);
+    CASE(t_view_reuse);
 #ifdef S2A_TEST_TREG_SCRUB
-    t_samp_memo_narrow();
+    CASE(t_samp_memo_narrow);
 #endif
-    t_view_ways();
-    t_graphics_image();
-    t_compute_tex_from_image();
-    t_compute_access_bloom();
-    t_compute_access_classes(0);
-    t_compute_access_classes(1);
-    t_drv2_table();
-    t_compute_query_sampler();
-    t_compute_pool();
-    t_compute_pool_lifetime();
-    t_pool_snapshot_owner();
-    t_compute_sources();
-    t_depth_copy_scaled(); t_front_origin_matrix(); t_color_copy_mirror(); t_copy_t2t();
-    t_clean_read_order();
-    t_clean_read_scopes();
-    t_mirror_disjoint();
-    t_hot_cheap();
-    t_pipeline_dirty_changes();
-    t_target_format_variant();
-    t_draw();
-    t_arena697_detail();
-    t_logic_op_accounting();
-    t_state_reserved_bits();
-    t_pipe_fail_table();
-    t_gs_dirty_and_topology();
-    t_gs_bind(); t_tessellation(); t_ub_fill_async(); t_ub_fill_steal_all(); t_ub_fill_hot_predictor(); t_storage_null_binding(); t_storage_sync_before_pass(); t_vtx_store_war(); t_stage_dropped_clears_binds(); t_gmem_lookup(); t_sbuf_window(); t_sbuf_past_pool_end();
-    t_graphics_high_slots();
-    t_graphics_pool();
-    t_tbuf_replay();
-    t_tbufu_replay();
-    t_image_tbuf_replay();
-    t_decl_sampling();
-    t_separate_sampler();
-    t_const_sampler();
-    t_ubo_texture();
-    t_ubo_const_sampler();
-    t_cs_ubo_const_sampler();
-    t_const_sampler_default();
-    t_const_sampler_default_sites();
-    t_const_sampler_scope();
-    t_comb_sampler_unregistered_4095();
-    t_ubo_texture_unregistered();
-    t_present_thread_cpu();
-    t_present(); t_present_adpf();
+    CASE(t_view_ways);
+    CASE(t_graphics_image);
+    CASE(t_compute_tex_from_image);
+    CASE(t_compute_access_bloom);
+    CASE(t_compute_access_classes, 0);
+    CASE(t_compute_access_classes, 1);
+    CASE(t_drv2_table);
+    CASE(t_compute_query_sampler);
+    CASE(t_compute_pool);
+    CASE(t_compute_pool_lifetime);
+    CASE(t_pool_snapshot_owner);
+    CASE(t_compute_sources);
+    CASE(t_depth_copy_scaled); CASE(t_front_origin_matrix); CASE(t_color_copy_mirror); CASE(t_copy_t2t);
+    CASE(t_clean_read_order);
+    CASE(t_clean_read_scopes);
+    CASE(t_mirror_disjoint);
+    CASE(t_hot_cheap);
+    CASE(t_pipeline_dirty_changes);
+    CASE(t_target_format_variant);
+    CASE(t_draw);
+    CASE(t_arena697_detail);
+    CASE(t_logic_op_accounting);
+    CASE(t_state_reserved_bits);
+    CASE(t_pipe_fail_table);
+    CASE(t_gs_dirty_and_topology);
+    CASE(t_gs_bind); CASE(t_tessellation); CASE(t_ub_fill_async); CASE(t_ub_fill_steal_all); CASE(t_ub_fill_hot_predictor); CASE(t_storage_null_binding); CASE(t_storage_sync_before_pass); CASE(t_vtx_store_war); CASE(t_stage_dropped_clears_binds); CASE(t_gmem_lookup); CASE(t_sbuf_window); CASE(t_sbuf_past_pool_end);
+    CASE(t_graphics_high_slots);
+    CASE(t_graphics_pool);
+    CASE(t_tbuf_replay);
+    CASE(t_tbufu_replay);
+    CASE(t_image_tbuf_replay);
+    CASE(t_decl_sampling);
+    CASE(t_separate_sampler);
+    CASE(t_const_sampler);
+    CASE(t_ubo_texture);
+    CASE(t_ubo_const_sampler);
+    CASE(t_cs_ubo_const_sampler);
+    CASE(t_const_sampler_default);
+    CASE(t_const_sampler_default_sites);
+    CASE(t_const_sampler_scope);
+    CASE(t_comb_sampler_unregistered_4095);
+    CASE(t_ubo_texture_unregistered);
+    CASE(t_present_thread_cpu);
+    CASE(t_present); CASE(t_present_adpf);
     { uint64_t tc[4]; rp_present_tc_take(tc); CHECK(tc[2] + tc[3] >= 1); }   // 真上屏路径接上了：t_present 里多次成功上屏至少配出一个样本
-    t_present_cpatch_aspect();
-    t_framelog_fence();
-    t_view_pin();
-    t_view_storage_key();
-    t_view_table_capacity();
-    t_view_storage_fields();
-    t_view_storage_sweep();
-    t_view_storage_pixels();
-    t_pass_3d_slice_view();
-    t_pass_layered();
-    t_pass_layer_select();
-    t_shader_write_barrier_split();
-    t_adv_blend_force_feedback();
-    t_draw_c1_full();
-    t_bind_reuse();
-    t_begin_fail();
-    t_fps_target_segments();
-    t_pool_stats();
-    t_frame_take_delta();
-    t_frame_draws_merge();
-    t_compute_read_scan();
-    t_park_byres();
-    t_misc_fast();
+    CASE(t_present_cpatch_aspect);
+    CASE(t_framelog_fence);
+    CASE(t_view_pin);
+    CASE(t_view_storage_key);
+    CASE(t_view_table_capacity);
+    CASE(t_view_storage_fields);
+    CASE(t_view_storage_sweep);
+    CASE(t_view_storage_pixels);
+    CASE(t_pass_3d_slice_view);
+    CASE(t_pass_layered);
+    CASE(t_pass_layer_select);
+    CASE(t_shader_write_barrier_split);
+    CASE(t_adv_blend_force_feedback);
+    CASE(t_draw_c1_full);
+    CASE(t_bind_reuse);
+    CASE(t_begin_fail);
+    CASE(t_fps_target_segments);
+    CASE(t_pool_stats);
+    CASE(t_frame_take_delta);
+    CASE(t_frame_draws_merge);
+    CASE(t_compute_read_scan);
+    CASE(t_park_byres);
+    CASE(t_misc_fast);
 #ifdef S2A_TEST_TREG_SCRUB
-    t_hist_gate();
+    CASE(t_hist_gate);
 #endif
-    t_graphics_cbuf_prep_before_pass();   // 图形阶段常量缓冲的 GPU 待写回必须在开通道前解析（本 PR）
+    CASE(t_graphics_cbuf_prep_before_pass);   // 图形阶段常量缓冲的 GPU 待写回必须在开通道前解析（本 PR）
     if (argc > 1 && t_table(argv[1])) g_fail++;
-    t_tex_bl_dirty_rects();
-    t_tex_linear_dirty_rows();   // 放在倒数第二：它推高全局上传计数，前面有用例按「从 0 起」断言
-    t_tex_evict();
-    t_pool_read_build();
-    t_pool_unmarked_scope();
+    CASE(t_tex_bl_dirty_rects);
+    CASE(t_tex_linear_dirty_rows);   // 放在倒数第二：它推高全局上传计数，前面有用例按「从 0 起」断言
+    CASE(t_tex_evict);
+    CASE(t_pool_read_build);
+    CASE(t_pool_unmarked_scope);
 #ifdef S2A_GPU_LAND_TEST
-    t_c1_zero_table();
-    t_c1_slab_cap_one();
-    t_c1_epoch_copy();
-    t_c1_src_identity();
-    t_c1_slab_no_leak();
-    t_c1_slab_fallback();
-    t_c1_sig_content();
-    t_c1_sig_ptr();
+    CASE(t_c1_zero_table);
+    CASE(t_c1_slab_cap_one);
+    CASE(t_c1_epoch_copy);
+    CASE(t_c1_src_identity);
+    CASE(t_c1_slab_no_leak);
+    CASE(t_c1_slab_fallback);
+    CASE(t_c1_sig_content);
+    CASE(t_c1_sig_ptr);
 #endif
-    t_pool_stats_shutdown();   // 会话收尾会复位整个回放核心：必须是最后一个用例（不看上传计数）
+    CASE(t_pool_stats_shutdown);   // 会话收尾会复位整个回放核心：必须是最后一个用例（不看上传计数）
     CHECK(g_dirtylog_dflt != 0 ? g_alog_events > 0 && g_alog_reads > 0 : g_alog_events == 0 && g_alog_reads == 0);   // 两档各走各的路：开那一档受跟踪的池真读了日志，关那一档一次也没开过
     printf("t_nvn_replay 脏页日志档：%s，自动日志读 %llu 次、事件 %llu 条\n", g_dirtylog_dflt != 0 ? "缺省（开）" : "关", (unsigned long long)g_alog_reads, (unsigned long long)g_alog_events);
 #ifdef S2A_TEST_SEL_MEMO
@@ -16538,6 +16633,8 @@ int main(int argc, char **argv) {
 #endif
     printf("渲染区域不变式：局部通道里核了 %d 笔绘制 / 清除，越界 %d 次\n", g_area_checked, g_area_escape);
     CHECK(g_area_escape == 0);
+    tp_case_end("main 收尾");
+    tp_exempt_report();
     printf("t_nvn_replay：%d 项检查，%d 项红\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

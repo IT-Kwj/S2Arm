@@ -34,7 +34,7 @@ def run(b, env=None):
 tsrc = open('graphics/nvn/tests/t_nvn_replay.c', encoding='utf-8').read()
 CASES = ('t_linear_wb_land', 't_linear_wb_retry', 't_linear_rt_upload')
 for case in CASES:
-    if 'static void %s(void)' % case not in tsrc or ' %s();' % case not in tsrc: die('用例不在或没被 main 调：' + case)
+    if 'static void %s(void)' % case not in tsrc or 'CASE(%s);' % case not in tsrc: die('用例不在或没被 main 调：' + case)
 base = objs('rt'); link(D + '/rt', base); r, last = run(D + '/rt')
 if r.returncode or '，0 项红' not in last: die('回放核整套：' + last + reds(r) + r.stdout[-300:])
 print('回放核整套（含 %s）：%s' % (' / '.join(CASES), last), flush=True)

@@ -33,7 +33,7 @@ def run(b, env=None):
     return r, (L[-1] if L else '')
 tsrc = open('graphics/nvn/tests/t_nvn_replay.c', encoding='utf-8').read()
 for case in ('t_tex_gpu_land', 't_tex_gpu_land_eager', 't_tex_gpu_land_pool_wake'):
-    if 'static void %s(void)' % case not in tsrc or '    %s();\n' % case not in tsrc: die('用例不在或没被 main 调：' + case)
+    if 'static void %s(void)' % case not in tsrc or 'CASE(%s);' % case not in tsrc: die('用例不在或没被 main 调：' + case)
 base = objs('rt'); link(D + '/rt', base); r, last = run(D + '/rt')
 if r.returncode or '，0 项红' not in last: die('回放核整套：' + last + r.stdout[-300:])
 wake = [l for l in r.stdout.splitlines() if l.startswith('gland pool wake:')]
