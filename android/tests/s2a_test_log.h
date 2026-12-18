@@ -4,15 +4,18 @@
 //   为什么不用 fprintf(stderr)：stderr 无缓冲，glibc 把超过 1024 字节的一行分几次 write 写出；夹具把 stdout / stderr
 //   合进同一条管道（2>&1 | tee），别的线程同时写的行会插进这一行中间，按行首判的读数（如 ^device:）就被劈开。
 //   12-18 main android-vk 模拟档 desw-batch 红就是这样：1087 字节的 memacct tick 行在第 1024 字节处被 device 行劈开。
-//   管道对不超过 PIPE_BUF（4096 字节）的单次写保证不被打断，所以一行限在 4096 字节内：
+//   管道只对不超过 PIPE_BUF 的单次写保证不被打断，所以一行限在 PIPE_BUF 内：
 //   超长的截断在 UTF-8 字边界，行尾标「…截断」，前缀（类别）照留，按行首判的读数不受影响。
+//   PIPE_BUF 按平台取（<limits.h>）：Linux 4096、macOS 512。12-18 写死过 4096，macOS 门禁机上 1088 字节的行
+//   20000 行里仍被劈开 8 行（main 红）。用这个头的 Vulkan 夹具宿主与 dq_queue_test 只在 Linux 跑，macOS 截短不丢读数。
 #pragma once
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
-enum { S2A_TEST_LOG_LINE_MAX = 4096 };   // 含换行；等于 Linux 的 PIPE_BUF
+enum { S2A_TEST_LOG_LINE_MAX = PIPE_BUF };   // 含换行
 
 static inline void s2a_test_logf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static inline void s2a_test_logf(const char *fmt, ...) {
