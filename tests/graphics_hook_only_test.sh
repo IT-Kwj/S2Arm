@@ -10,10 +10,10 @@ set -u; H=$(cd "$(dirname "$0")/.." && pwd); cd "$H"; G=graphics/gate.sh; bad=0;
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 lst() { GATE_CHANGED="$1" GATE_HOOK_ONLY="$2" GATE_HOOK_LIST=1 bash "$G" | tr '\n' ' ' | sed 's/ $//'; }
 ok() { n=$((n + 1)); if [ "$2" = "$3" ]; then echo "通 $1 → [$2]"; else echo "不通 $1：期望 [$3] → 真结果 [$2]"; bad=1; fi; }
-ALL="track_c track_net shared_gpu_contract vulkan_diag vvl texture_dma_read metal cntdead session m3pack direct_link shbake_net frame_pacing nvn red nvn_tex dsh gl vk present_residency fps_limit present_settings shdist dmsh_giant dsh_vk dsh_vklib compute_outline repair_compute repair_loader rest"
-KEYS="track_c track_net shared_gpu_contract vulkan_diag vvl texture_dma_read metal cntdead session m3pack direct_link shbake_net frame_pacing nvn red nvn_tex dsh gl vk present_residency shdist dmsh_giant dsh_vk dsh_vklib compute_outline repair_compute repair_loader rest"
+ALL="track_c track_net shared_gpu_contract vulkan_diag vvl texture_dma_read metal cntdead session m3pack direct_link shbake_net frame_pacing nvn red nvn_tex dsh gl vk present_build present_residency fps_limit present_settings shdist dmsh_giant dsh_vk dsh_vklib compute_outline repair_compute repair_loader rest"
+KEYS="track_c track_net shared_gpu_contract vulkan_diag vvl texture_dma_read metal cntdead session m3pack direct_link shbake_net frame_pacing nvn red nvn_tex dsh gl vk present_build present_residency shdist dmsh_giant dsh_vk dsh_vklib compute_outline repair_compute repair_loader rest"
 # ① 不设：渲染器改动 = 渲染器 / 计数回调 / 会话 / Metal 3 归档 / 直连链接版组 / 上屏驻留（同 gfx_gate_group_test）+ rest；改动集空 = 全部
-ok "不设 ONLY，改 graphics/metal/gal_present.m" "$(lst graphics/metal/gal_present.m '')" "metal cntdead session m3pack direct_link present_residency rest"
+ok "不设 ONLY，改 graphics/metal/gal_present.m" "$(lst graphics/metal/gal_present.m '')" "metal cntdead session m3pack direct_link present_build present_residency rest"
 ok "不设 ONLY，改动集空" "$(lst '' '')" "$ALL"
 ok "不设 ONLY，改 graphics/tools/direct/tests/t_dsh.sh（direct/ 前缀：直连链接版组 / 采样器模拟 / dsh）" "$(lst graphics/tools/direct/tests/t_dsh.sh '')" "direct_link red dsh rest"
 ok "不设 ONLY，只改文档" "$(lst docs/x.md '')" "rest"
