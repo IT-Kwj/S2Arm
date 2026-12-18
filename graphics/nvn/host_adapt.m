@@ -900,6 +900,7 @@ void s2a_direct_frame_sample_set(void (*f)(uint64_t c, int64_t *o)) { g_ft_sampl
 static int g_ft_gc;   // 表头带分配 / GC 列（ft_open 时按是否登记定）
 static struct { uint64_t t_ns, draws, passes; int64_t gc[5]; int has_gc; } g_ft[FTN];
 static uint64_t g_ft_c;   // 已上屏次数（上屏线程独写）
+unsigned long long s2a_ft_frame(void) { uint64_t c = __atomic_load_n(&g_ft_c, __ATOMIC_RELAXED); return c > 8 ? c - 8 : 0; }   // frames.tsv 的帧号（dm_perf_present 同口径），pso_archive.h 写批行用
 static int g_ft_fd = -2;
 static uint64_t g_ft_last;
 static int g_ft_pace_last;

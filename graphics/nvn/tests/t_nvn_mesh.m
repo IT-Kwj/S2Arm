@@ -497,6 +497,7 @@ int main(void) {
             MTLMeshRenderPipelineDescriptor *d15a = mtk_desc(&pk15, nil, md, fs, nil, 0, nil);
             NSError *e15 = nil;
             uint64_t h0 = atomic_load(&g_par_hits), m0 = atomic_load(&g_par_misses), sf0 = atomic_load(&g_par_ser_failed), wf0 = atomic_load(&g_par_write_failed);
+            par_seal_all(0);   // ⑭ 用同一个键建过、还在内存批里没落盘：先落盘，再删档里那份，才是「档里、内存里都没有」（不落盘的话同键从批里取，下面两条都是空判）
             par_drop(k15);   // 先删掉上次留在档里的这一份：首次一定查不中、真编（不删的话 had = 1，下面两条都是空判）
             int had = g_par_have && [g_par_have containsObject:k15];
             uint64_t c0 = atomic_load(&g_par_compiled);
