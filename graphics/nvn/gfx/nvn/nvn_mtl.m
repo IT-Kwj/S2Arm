@@ -27236,6 +27236,12 @@ void nvn_be_link_sample(uint64_t *ticks, uint64_t *time_ns) {
     pthread_mutex_lock(&g_link_mu); *ticks = g_link_tick_n; *time_ns = g_link_tick_ns; pthread_mutex_unlock(&g_link_mu);
 }
 void mtl_link_pause(int on) { CAMetalDisplayLink *l = g_link; if (l) l.paused = on != 0; }   // For testing (DM_TEST_BG): imitates the system stopping the display-link callback in the background
+// 显示链接节拍器只读计数（graphics/nvn/tests/t_fps_limit.m link1 格按节拍器自己的决定判，同 hle_nvn.c s2a_nvn_pace_stats）：
+//   [0] 做过节拍决定的次数（等拍或已过拍直接走都算）、[1] 最近一次要等的拍数、[2] 最近一次按的链接频率（Hz）、
+//   [3] 各次决定的周期（拍数 ÷ 频率，ns）累加——判窗口里每帧都按目标周期等，不只看最后一次（12-18 复审）。
+//   在等拍本来就持有的 g_link_mu 里做普通自增，不加原子、不另取锁（每帧热路径零额外开销）；读的一方取同一把锁
+static uint64_t g_link_pace[4];
+void s2a_link_pace_stats(uint64_t out[4]) { pthread_mutex_lock(&g_link_mu); for (int i = 0; i < 4; i++) out[i] = g_link_pace[i]; pthread_mutex_unlock(&g_link_mu); }
 int nvn_be_link_wait_tick(int vsyncs, uint64_t timeout_ns) {
     if (!nvn_be_link_active()) return 0;
     // Wait for the display link only when running faster than the display: if a display-link tick has already passed since the previous frame started work (this frame is already behind), start immediately instead of waiting in vain for the next display-link tick --
@@ -27252,6 +27258,7 @@ int nvn_be_link_wait_tick(int vsyncs, uint64_t timeout_ns) {
     int rate = g_link_mode == 4 ? 20 : g_link_mode == 3 ? 30 : g_link_mode == 2 ? 120 : 60;
     const uint64_t step = (uint64_t)fmax(1, ceil(period * rate - 1e-6));
     pthread_mutex_lock(&g_link_mu);
+    g_link_pace[0]++; g_link_pace[1] = step; g_link_pace[2] = (uint64_t)rate; g_link_pace[3] += step * 1000000000ull / (uint64_t)rate;
     if (g_link_tick_n >= g_link_started_tick + step) { g_link_started_tick = g_link_tick_n; pthread_mutex_unlock(&g_link_mu); return 1; }
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
     ts.tv_sec += timeout_ns / 1000000000ull; ts.tv_nsec += timeout_ns % 1000000000ull;
