@@ -474,6 +474,35 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                     context.SelectionMerge(context.GetNextLabel(mergeBlock), SelectionControlMask.MaskNone);
                     context.BranchConditional(condition, context.GetNextLabel(ifTrueBlock), context.GetNextLabel(ifFalseBlock));
                 }
+                else if (e.Block.Type == AstBlockType.Switch)
+                {
+                    // S2A：每一路跳到自己的首标签，没有 Default 就跳合流点；合流点 = 父块的下一个标签（同 If）。Switch 本身不开基本块
+                    SpvInstruction merge = context.GetNextLabel(mergeBlock);
+                    SpvInstruction fallback = merge;
+                    List<Spv.Generator.IOperand> targets = [];
+
+                    foreach (IAstNode node in e.Block)
+                    {
+                        AstBlock arm = (AstBlock)node;
+
+                        if (arm.Type == AstBlockType.Default)
+                        {
+                            fallback = context.GetFirstLabel(arm);
+                        }
+                        else
+                        {
+                            targets.Add((SpvLiteralInteger)arm.CaseValue);
+                            targets.Add(context.GetFirstLabel(arm));
+                        }
+                    }
+
+                    SpvInstruction selector = context.Get(AggregateType.S32, e.Block.Condition);
+
+                    context.SelectionMerge(merge, SelectionControlMask.MaskNone);
+                    context.Switch(selector, fallback, targets.ToArray());
+
+                    return;
+                }
                 else if (e.Block.Type == AstBlockType.DoWhile)
                 {
                     SpvInstruction continueTarget = context.Label();
@@ -491,6 +520,26 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
             visitor.BlockLeft += (sender, e) =>
             {
+                if (e.Block.Type == AstBlockType.Switch)
+                {
+                    // S2A：各路已各自跳到合流点，这里只回到父块（父块的下一个标签就是合流点）
+                    context.EnterBlock(e.Block.Parent);
+                    return;
+                }
+
+                if (e.Block.Type is AstBlockType.Case or AstBlockType.Default)
+                {
+                    bool armEndsInCf = e.Block.Last is AstOperation armLast &&
+                        (armLast.Inst == Instruction.Discard || armLast.Inst == Instruction.Return);
+
+                    if (!armEndsInCf)
+                    {
+                        context.Branch(context.GetNextLabel(e.Block.Parent.Parent));
+                    }
+
+                    return;
+                }
+
                 if (e.Block.Parent != null)
                 {
                     if (e.Block.Type == AstBlockType.DoWhile)

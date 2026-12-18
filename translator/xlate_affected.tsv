@@ -35521,3 +35521,22 @@ step	57ed7f89847eff3a	a5aef9e992bc0fa3	1	兼容层注释去游戏名缩写（Ast
 step	a5aef9e992bc0fa3	c31331486cd9c117	1	整池贴图按读回收合入 main：接上 #3277 TopologyPointer 那一步（两边各自已登记，合并后的树）。苹果侧 1 款 85 键新旧各翻一遍，变化 0 键（同树自检 0）。
 step	c31331486cd9c117	5ce28e88ab66ebe3	1	顶点属性整数输入推断补带类型声明的原样拷贝（只认 float _N = _M;，按位型不变），打包顶点属性不再误判为 float（#3290）。苹果侧 1 款 5798 键新旧各翻一遍，变了 1 键
 key	5ce28e88ab66ebe3	b9e074d49be840fd
+step	5ce28e88ab66ebe3	347ff452181a2fa7	2	同一个值跟一串常数做 == 比较、每路给一组值的链（拉平后）改成 switch（SwitchFormation）：每路只在命中时读常量缓冲，链尾一个合流点；一款大型 3D 游戏的 13 个大片元苹果后端编译从 600 秒编不完到 5–19 秒。
+key	347ff452181a2fa7	1a8c8c7b6d9be612
+key	347ff452181a2fa7	1e185e04cc810255
+key	347ff452181a2fa7	37d52440579d45b2
+key	347ff452181a2fa7	39fb549b56a8a251
+key	347ff452181a2fa7	48159ed16f6a5618
+key	347ff452181a2fa7	5dc7d1cf4feffc61
+key	347ff452181a2fa7	5f567188714417fa
+key	347ff452181a2fa7	690e8a3f70623529
+key	347ff452181a2fa7	6b4fd8d6360bb94a
+key	347ff452181a2fa7	79eef0018ce794c7
+key	347ff452181a2fa7	8ac254fbf0335a91
+key	347ff452181a2fa7	b57ded78b4ccb7d8
+key	347ff452181a2fa7	b9ed1268b672c68d
+key	347ff452181a2fa7	d9756afbc30bbae3
+key	347ff452181a2fa7	e21076667f4d880b
+key	347ff452181a2fa7	ef7bc19767b5a92e
+key	347ff452181a2fa7	faec71492b1e922d
+key	347ff452181a2fa7	fb1e19b7fde5d6fe

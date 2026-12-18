@@ -96,6 +96,18 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Glsl
                         context.AppendLine($"if ({GetCondExpr(context, e.Block.Condition)})");
                         break;
 
+                    case AstBlockType.Switch:   // S2A：SwitchFormation.cs
+                        context.AppendLine($"switch ({InstGenHelper.GetSourceExpr(context, e.Block.Condition, AggregateType.S32)})");
+                        break;
+
+                    case AstBlockType.Case:
+                        context.AppendLine($"case {e.Block.CaseValue}:");
+                        break;
+
+                    case AstBlockType.Default:
+                        context.AppendLine("default:");
+                        break;
+
                     default:
                         throw new InvalidOperationException($"Found unexpected block type \"{e.Block.Type}\".");
                 }
@@ -110,6 +122,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Glsl
                 if (e.Block.Type == AstBlockType.DoWhile)
                 {
                     context.AppendLine($"while ({GetCondExpr(context, e.Block.Condition)});");
+                }
+                else if (e.Block.Type is AstBlockType.Case or AstBlockType.Default)
+                {
+                    context.AppendLine("break;");
                 }
             };
 

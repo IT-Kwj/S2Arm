@@ -17,6 +17,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
     //   else-if 组按 else { if … } 处理。
     // 每个条件在原来的位置求值一次，A 不写 j（新临时变量），块外控制转移（break / continue / return / discard）跳过后面各块与原来跳过内层相同：逐位等价。
     // 运行时每个像素仍只走命中的那一支，只多「链长 − 命中位置」次布尔判断。只拉平够长的链：浅嵌套本来就快，字节不动、缓存键不变。
+    // 拉平后同一个值跟一串常数比的那一段再交给 SwitchFormation 改成 switch（见 SwitchFormation.cs）。
     static class TailChainFlattening
     {
         /// <summary>尾嵌套链（含链头）达到这个节数才拉平。</summary>
@@ -25,6 +26,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
         public static void Flatten(StructuredProgramContext context)
         {
             Queue<AstBlock> pending = new();
+            List<List<AstBlock>> chains = [];
 
             pending.Enqueue(context.CurrentFunction.MainBlock);
 
@@ -37,15 +39,74 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                         continue;
                     }
 
+                    // 带 else 的 if 本身就是一条链（if (c0) {A0} else { if (c1) {A1} else … }，游戏里按一个值分 18 路的那种）：外面套一层 if (true)，
+                    //   套出来的就是下面的链头形状，组交给 FlattenChain 的 else 组处理。只套够长的组，短的不动。
+                    if (child.Type == AstBlockType.If && HasElse(child) && GroupChainLength(child) >= MinChainLength)
+                    {
+                        child = Wrap(child);
+                        node = child;
+                    }
+
                     // 链头：没有 else 跟随的 if（有 else 时链头条件在 then 臂执行后已不可再求值）。拉平后新块都插在 child 之后，本循环接着访问并入队。
                     if (child.Type == AstBlockType.If && !HasElse(child) && 1 + ContinuationLength(child) >= MinChainLength)
                     {
-                        FlattenChain(context, child);
+                        chains.Add(FlattenChain(context, child));
                     }
 
                     pending.Enqueue(child);
                 }
             }
+
+            // 遍历完再改：改 switch 会把节从树里摘掉，遍历中途摘会断了 Next。后发现的链在先发现的链的节里面，倒序先改里面的
+            HashSet<IAstNode> live = chains.Count > 0 ? SwitchFormation.LiveNodes(context.CurrentFunction.MainBlock) : null;
+
+            for (int index = chains.Count - 1; index >= 0; index--)
+            {
+                SwitchFormation.Form(context, chains[index], live);
+            }
+        }
+
+        // 以 head 开头的 if / else-if / else 组按链算有几节：组里每一块一节，末尾是 else 时接着数它尾部的链。不改树。
+        private static int GroupChainLength(AstBlock head)
+        {
+            int count = 0;
+            IAstNode last = head;
+
+            for (IAstNode n = head; n is AstBlock b && (n == head || b.Type == AstBlockType.ElseIf || b.Type == AstBlockType.Else); n = Next(n))
+            {
+                count++;
+                last = n;
+            }
+
+            if (last is AstBlock { Type: AstBlockType.Else } tail)
+            {
+                count += ContinuationLength(tail);   // else 的末尾接着数
+            }
+
+            return count;
+        }
+
+        // head 与它的 else-if / else 组整组挪进新的 if (true)，返回新块（在原位置）。
+        private static AstBlock Wrap(AstBlock head)
+        {
+            AstBlock parent = head.Parent;
+            AstBlock wrapper = new(AstBlockType.If, Const(IrConsts.True));
+            parent.AddBefore(head, wrapper);
+
+            List<AstBlock> group = [head];
+
+            for (IAstNode n = Next(head); n is AstBlock b && (b.Type == AstBlockType.ElseIf || b.Type == AstBlockType.Else); n = Next(n))
+            {
+                group.Add(b);
+            }
+
+            foreach (AstBlock g in group)
+            {
+                parent.Remove(g);
+                wrapper.Add(g);
+            }
+
+            return wrapper;
         }
 
         private static bool HasElse(AstBlock block)
@@ -114,7 +175,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             return count;
         }
 
-        private static void FlattenChain(StructuredProgramContext context, AstBlock first)
+        private static List<AstBlock> FlattenChain(StructuredProgramContext context, AstBlock first)
         {
             AstBlock parent = first.Parent;
             AstOperand j = context.NewTemp(AggregateType.Bool);
@@ -124,6 +185,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             parent.AddBefore(first, Assign(j, cond));
 
             AstBlock current = first;
+            List<AstBlock> sections = [first];
 
             while (current.Last is AstBlock last)
             {
@@ -179,8 +241,11 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                 }
 
                 parent.AddAfter(current, next);
+                sections.Add(next);
                 current = next;
             }
+
+            return sections;
         }
 
         private static void MoveChildren(AstBlock from, AstBlock to)

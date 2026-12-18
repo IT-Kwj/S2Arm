@@ -795,6 +795,42 @@ refl('任务着色器里的原始读：上次命中项的线程字留在阶段�
      'SPIRV-Cross 把带初值的私有变量排在阶段内存前（0f510fd5 同改 dmsh_meshstage）；修前 MeshStage 认不出 kernel 开头，整支「没有以阶段内存开头的 kernel main0」')
 
 
+# ---- 同值比较链改 switch（StructuredIr/SwitchFormation.cs）：Maxwell 查表链，走完整的翻译 → SPIR-V → SPIRV-Cross → MSL → GPU ----
+#   x = c[3][0]；每个键 K_i：ISETP.EQ.AND P0, PT, x, K_i（立即数）；@P0 MOV R0, c[3][3 + i]；@P0 MOV32I R1, i + 1；@P0 BRA 尾；尾：R2 = x、R3 = 0x5a。
+#   编码按 Ryujinx 解码器：ISETP 立即数形 InstIsetpI（0011011x0110…：立即数 20..38 + 符号位 56、比较 49..51 = EQ 2、Bop 45..46 = AND、源谓词 39..41 = PT、
+#   目的谓词 3..5、第二目的 0..2 = PT）；MOV c / MOV32I / BRA / 守卫谓词同 tests/dmsh_guarded_handle_test.sh。
+#   期望按查表语义手算（不跑翻译器）：第一个等于 x 的键 i → R0 = c[3][3 + i]、R1 = i + 1；都不等 → R0 = c[3][1]、R1 = c[3][2]。
+#   另一项反射检查：MSL 里有 switch 且路数 = 链头之后的不同键数（链头那一节是拉平链的入口，留在 switch 外面）（负对照：DSH_CMP_DLL 指向改动前的翻译器，这一项红、数值项照绿）
+def mw_isetp_eq_i(pd, ra, imm): return 0x366 << 52 | ((imm >> 19) & 1) << 56 | 2 << 49 | PT << 39 | (imm & 0x7FFFF) << 20 | PT << 16 | ra << 8 | pd << 3 | PT
+def mw_movc(rd, word): return 0b0100110010011 << 51 | 0xF << 39 | 3 << 34 | word << 20 | PT << 16 | rd
+def mw_mov32i(rd, imm): return 0b000000010000 << 52 | (imm & 0xFFFFFFFF) << 20 | PT << 16 | 0xF << 12 | rd
+def mw_at(p, op): return (op & ~(0xF << 16)) | p << 16
+def mw_resolve(ops):
+    """ops：指令字、标签名、(谓词, 标签名) 的谓词跳转；地址同 maxwell_shader 的排法（每 3 条一个调度字），偏移从下一条指令起算"""
+    words, labels = [], {}
+    for op in ops:
+        if isinstance(op, str): labels[op] = len(words)
+        else: words.append(op)
+    addr = lambda i: (i // 3) * 32 + 8 + (i % 3) * 8
+    return [w if isinstance(w, int) else 0b111000100100 << 52 | ((addr(labels[w[1]]) - addr(i) - 8) & 0xFFFFFF) << 20 | w[0] << 16 | 0xF for i, w in enumerate(words)]
+def sw_chain(keys):
+    ops = [mw_movc(4, 0), mw_movc(0, 1), mw_movc(1, 2)]
+    for i, k in enumerate(keys): ops += [mw_isetp_eq_i(0, 4, k), mw_at(0, mw_movc(0, 3 + i)), mw_at(0, mw_mov32i(1, i + 1)), (0, 'end')]
+    return maxwell_shader(mw_resolve(ops + ['end', mw_movc(2, 0), mw_mov32i(3, 0x5a)]))
+SW_KEYS = {'12 键（含负数、0、立即数上界）': [-7, 0, 5, 100, 110, 120, 130, 140, 150, 160, 0x7FFFF, 99999],
+           '重复键（后一个 120 命中不了）': [100, 110, 120, 130, 140, 120, 150, 160, 170, 180]}
+for tag, keys in SW_KEYS.items():
+    body, vals, dflt = sw_chain(keys), [0x1000 + 0x111 * i for i in range(len(keys))], [0xd0d0, 0xd1d1]
+    for x in sorted(set(keys) | {k + 1 for k in keys} | {-8, 1, 1000, 0x80000}):
+        i = keys.index(x) if x in keys else None
+        case(f'switch 查表链 {tag} x={x}', False, [x] + dflt + vals, body,
+             [vals[i], i + 1, x, 0x5a] if i is not None else dflt + [x, 0x5a], '第一个等于 x 的键给值，没有就给缺省')
+    def sw_check(msl, _j, n=len(set(keys[1:]))):
+        k = len(re.findall(r'\n\s*case -?\d+:', msl))
+        return None if 'switch (' in msl and k == n else f'switch {msl.count("switch (")} 个、case {k} 路，应 1 个、{n} 路'
+    refl(f'switch 查表链 {tag}：译成 switch', True, body, sw_check, '拉平后的同值比较链改 switch，路数 = 链头之后的不同键数')
+
+
 def arg_spec(msl, refl_j=None):
     """MSL 里参数缓冲（spvDescriptorSetBufferN）的成员 → frag_run 的 -a 项：常量缓冲指向输入块、gal_ubo_len 指向界长表；
     refl_j（原始池表例）：反射种类 gmem_map / gmem_log 的成员 → 池表 / 写记录，spvBufferSizeConstants → 不钳的字节数表（其余例照旧指向输入块）"""
