@@ -133,11 +133,12 @@ static const char *fb_xfp(void);
 //   再包它的前半 +32 MB）。大池按块现包、加长时新旧块重叠、替下的旧块延后放，同一份游戏内存被成倍记进「GPU 已分配」；而这些缓冲的存储就是游戏内存 / 我们 mmap 的宿主内存，
 //   已在进程实占里。活着的零拷贝缓冲按建时的 allocatedSize 记进 g_nocopy_bytes，缓冲真正放掉时（Metal 调 deallocator）减回；浮层读数 = 设备总量 − 这一项（s2a_gpu_alloc_bytes）
 static _Atomic uint64_t g_nocopy_bytes;
+static char g_nocopy_key;   // 零拷贝缓冲的标记：rs_own_bytes 认它，显存拆账不把游戏内存再记一遍
 static id<MTLBuffer> nocopy_buf(void *p, NSUInteger n, void (^dealloc)(void *, NSUInteger)) {
     __block uint64_t sz = 0;
     id<MTLBuffer> b = [g_dev newBufferWithBytesNoCopy:p length:n options:MTLResourceStorageModeShared
                                           deallocator:^(void *q, NSUInteger l) { atomic_fetch_sub(&g_nocopy_bytes, sz); if (dealloc) dealloc(q, l); }];
-    if (b) { sz = (uint64_t)b.allocatedSize; atomic_fetch_add(&g_nocopy_bytes, sz); }
+    if (b) { sz = (uint64_t)b.allocatedSize; atomic_fetch_add(&g_nocopy_bytes, sz); objc_setAssociatedObject(b, &g_nocopy_key, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
     return b;
 }
 // Immutable values avoid a per-draw allocation and remain alive through recorded
@@ -466,6 +467,14 @@ static void rs_live_bump(int line, const char *fn, int64_t n, int64_t bytes) {  
     int k = 0; while (k < RS_SITES - 1 && g_rs_live[k].line && g_rs_live[k].line != line) k++;
     g_rs_live[k].line = line; g_rs_live[k].n += n; g_rs_live[k].bytes += bytes; if (fn && !g_rs_live[k].fn) g_rs_live[k].fn = fn;
 }
+// 按行驻留账 / 显存拆账只记「自己有存储」的字节（D-MN9Q 12-18：一款足球游戏 iPhone 局拆账分项合计 15.7–23.2 GB，是 Metal 合计 5.1–5.3 GB 的 3–4 倍——
+//   缓冲上建的贴图（tbuf_as_2d 单项 4.9–8.5 GB）、贴图视图、堆里的对象、零拷贝缓冲的 allocatedSize 都是别人那份存储的全长，各记一遍就虚高，排不出真大头）。
+//   这些记 0：存储算在它挂的缓冲 / 母贴图 / 堆（回收堆另有 g_rh_heap_bytes）/ 游戏内存（g_nocopy_bytes）那份里。属性建后不变，加减两头算出同一个数
+static int64_t rs_own_bytes(id<MTLResource> r) {
+    if (r.heap) return 0;
+    if ([r conformsToProtocol:@protocol(MTLTexture)]) { id<MTLTexture> t = (id<MTLTexture>)r; return t.buffer || t.parentTexture ? 0 : (int64_t)r.allocatedSize; }
+    return objc_getAssociatedObject(r, &g_nocopy_key) ? 0 : (int64_t)r.allocatedSize;
+}
 #define res_add(r) res_add_at((r), __LINE__, __func__)
 // 大贴图建立账（S2A_MEM_SPLIT=1，缺省关；11-05 时之笛第二十三版读档进场景：约 0.1 秒私有贴图 417 → 1708 MB，同期随包首传只有约 325 MB，要知道多出来的是哪些）：
 //   进驻留集的私有贴图 ≥ 4 MB 各打一行（建它的源码行号定是哪条路：GPU 贴图 / 随包上传 / 升级 / 放宽 / 内部分辨率 / 临时图），带 Metal 侧尺寸、格式、级数、层数、用途与累计；
@@ -505,7 +514,7 @@ static void res_add_at_body(id<MTLResource> r, int line, const char *fn) {
     if ([g_res_objects containsObject:r]) { pthread_mutex_unlock(&g_res_mu); return; }   // already resident (a shared texture resolved again): marking the set dirty would cost a commit that changes nothing
     if (big_tex_on()) big_tex_res(r, line);   // first time into the residency set only
     { int k = 0; while (k < RS_SITES - 1 && g_rs_site[k].line && g_rs_site[k].line != line) k++; g_rs_site[k].line = line; g_rs_site[k].n++; g_rs_site[k].bytes += r.allocatedSize; }
-    rs_live_bump(line, fn, 1, (int64_t)r.allocatedSize); objc_setAssociatedObject(r, &g_rs_line_key, @(line), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    rs_live_bump(line, fn, 1, rs_own_bytes(r)); objc_setAssociatedObject(r, &g_rs_line_key, @(line), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     { id<MTLHeap> sh = objc_getAssociatedObject(r, &g_sp_heap_key);   // Metal 稀疏贴图（nvn_sparse_tex.inc）：堆要驻留；老式稀疏堆的贴图驻留集不收（验证层断言），
       //   放置式（Metal 4）贴图本身另有元数据，也要驻留（只收堆时 Metal 4 队列上 GPU 缺页，本机实测）
       //   老式稀疏堆（Metal 3）连堆也不进驻留集：本机 NXGAL_BE=mtl3 实测，加进去后 [g_res commit] 在 AGX 驱动 enumResources 里 SIGSEGV
@@ -531,7 +540,7 @@ static void res_remove_body(id<MTLResource> r) {
     if (g_m3 && [r conformsToProtocol:@protocol(MTLBuffer)]) m3_buf_del((id<MTLBuffer>)r);
     g_res_dirty = 1; g_rs_rm++; g_stl_rm_n++;
     { NSNumber *ln = objc_getAssociatedObject(r, &g_rs_line_key); int line = ln ? ln.intValue : 0;
-      rs_live_bump(line, NULL, -1, -(int64_t)r.allocatedSize);
+      rs_live_bump(line, NULL, -1, -rs_own_bytes(r));
       int k = 0; while (k < RS_SITES - 1 && g_rs_rmsite[k].line && g_rs_rmsite[k].line != line) k++; g_rs_rmsite[k].line = line; g_rs_rmsite[k].n++; }
     pthread_mutex_unlock(&g_res_mu);
 }
