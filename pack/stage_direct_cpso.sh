@@ -47,8 +47,9 @@ TID=$(prog_id "$CUR")
 C=${S2A_DIRECT_CACHE:-${S2A_DIRECT_CACHE_ROOT:-${S2A_RUN_ROOT:-$HOME/.s2arm/run}/s2arm/cache/direct}/${TID:-unknown}}
 TAG=$(root_tag "$G" "cp-${K:0:8}"); W=$(root_begin "$G" "$TAG") || exit 1
 rm -rf "$W/shaders/direct/pipelines" "$W"/shaders/direct/pipelines.*
-# 路数用本单核数 S2A_JOBS（tools/cores.sh：不吃大内存的步骤用它），不用按每路 1.5 GB 定的 J：metal-tt 每路实测约 4 MB、编译服务约 7 MB、本工具约 0.1 GB，
-#   原先跟 J 走，开头空闲内存少时整段单路（16 GB 机器空闲 4.8 GB → J 1：一款体育游戏 6000 对基础管线二十多分钟）
+# 路数用本单核数 S2A_JOBS（tools/cores.sh），不用按每路 1.5 GB 定的 J（原先跟 J 走，开头空闲内存少时整段单路：16 GB 机器空闲 4.8 GB → J 1，一款体育游戏 6000 对基础管线二十多分钟）。
+#   内存不靠路数管：metal-tt 自己只有几 MB，真正编的子进程 applegpu-nt 普通对约 0.1 GB、大片元单份 2–4 GB（12-18 一款大型 3D 游戏 13 对，按核数并行时进程树 16.9 GB），
+#   两个工具里按每份估值放行、在编之和不超可用内存（cs_pipelines.py MemGate；S2A_PSO_MEM_MB 可指定预算）
 NOTE=; OUTS=; SUMS=; CNT=$W/.stage_direct_cpso.count; rm -f "$CNT"   # 各大版本基础管线「出 / 共」（base_pipelines.py --count），完成页读
 for OSV in $VS; do
   ARCHS=$(awk -F'\t' -v v="$OSV" '$2 == v { print $1 }' <<< "$PAIRS" | sort -u | tr '\n' ' '); ARCHS=${ARCHS% }
