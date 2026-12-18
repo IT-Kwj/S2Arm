@@ -151,10 +151,40 @@ def rows(p, rlen, why, fmt, conv):
     return keep
 
 
+class RowCache:
+    """按文件的解析缓存（12-18：每 6 小时一轮、持重活锁，1.8 百万行逐行正则 / 结构转换占满整轮；上游每轮只动十几到几十款）。
+    键 = sha256（本脚本 + pso_layout.py / .json 的字节、格式、键长、清单文件原字节）：同键 rows() 的输出（行与不收 / 转换计数）必然相同，
+    缓存的就是这份输出，上层的跨来源去重、撤款与写出照旧逐行走——有没有缓存，种子目录逐字节相同。
+    <缓存目录>/<键>.json.gz；一轮正常跑完后删掉这轮没用到的（上游改掉 / 删掉的文件），大小随在用清单走"""
+    def __init__(self, d):
+        self.d, self.used, self.hit, self.miss = d, set(), 0, 0
+        if d:
+            d.mkdir(parents=True, exist_ok=True); h = hashlib.sha256()
+            for f in (Path(__file__).resolve(), ROOT / 'graphics/tools/direct/pso_layout.py', ROOT / 'graphics/tools/direct/pso_layout.json'): h.update(f.read_bytes() + b'\0')
+            self.ver = h.digest()
+
+    def rows(self, p, rlen, why, fmt, conv):
+        if not self.d: return rows(p, rlen, why, fmt, conv)
+        k = hashlib.sha256(self.ver + f'\0{fmt}\0{rlen}\0'.encode() + Path(p).read_bytes()).hexdigest(); f = self.d / f'{k}.json.gz'; self.used.add(f.name)
+        try:
+            c = json.loads(gzip.decompress(f.read_bytes())); self.hit += 1
+        except (OSError, ValueError, EOFError):
+            w, cv = collections.Counter(), collections.Counter(); c = dict(keep=rows(p, rlen, w, fmt, cv), why=w, conv=cv); self.miss += 1
+            tmp = f.with_name(f.name + f'.{os.getpid()}.tmp'); tmp.write_bytes(gzip.compress(json.dumps(c, ensure_ascii=False).encode(), compresslevel=1, mtime=0)); os.replace(tmp, f)
+        why.update(c['why']); conv.update(c['conv']); return c['keep']
+
+    def prune(self):
+        if not self.d: return ''
+        old = [f for f in self.d.iterdir() if f.name.endswith('.json.gz') and f.name not in self.used]
+        for f in old: f.unlink()
+        return f'解析缓存：命中 {self.hit}、新解析 {self.miss}、删旧 {len(old)}'
+
+
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument('mirror_root', type=Path); ap.add_argument('seeds', type=Path)
     ap.add_argument('--sources', type=Path, default=ROOT / 'tools/ext_pso_sources.tsv')
-    a = ap.parse_args()
+    ap.add_argument('--cache', type=Path, help='按文件的解析缓存目录（RowCache）；不给 = 每份都重新解析')
+    a = ap.parse_args(); rc = RowCache(a.cache)
     sk = subprocess.run([sys.executable, str(ROOT / 'graphics/tools/direct/pso_layout.py'), 'skey-size'], capture_output=True, text=True)
     if sk.returncode or not sk.stdout.strip().isdigit(): raise SystemExit(f'【红】量不出管线键字节数（pso_layout.py skey-size）：{sk.stderr.strip()[-200:]}')
     rlen = 2 * int(sk.stdout.strip())
@@ -174,7 +204,7 @@ def main():
         for tid in sorted(byt):   # 同一款多份文件（hermit 按引擎 / 构建分份、MacNativeGames 两种路径）合成一份，按行去重、保留先后
             rels, acc = [], {}
             for rel, p, fmt in byt[tid]:
-                keep = rows(p, rlen, why, fmt, conv)
+                keep = rc.rows(p, rlen, why, fmt, conv)
                 if keep: rels.append(rel); acc.update(dict.fromkeys(keep))
             if not rels: continue
             parsed.add(tid)
@@ -203,7 +233,8 @@ def main():
         for d in gone: (d / f'ext_{s["name"]}.tsv').unlink()
         cov = len(gone) - len(lost)
         notes.append(f'{s["name"]}@{commit}：{len(got)} 款 {n} 行（其中 R 行转换收 {conv["R"]}；改写 {changed} 份、撤 {len(gone)} 份' + (f'，其中 {cov} 份的行已全由前面的来源收' if cov else '') + '）' + (f'；不收 {dict(why)}' if why else ''))
-    print('外部管线清单：' + '；'.join(notes))
+    if a.cache and not mass: notes.append(rc.prune())   # 报红的那轮不删缓存（下一轮可能就照常）
+    print('外部管线清单：' + '；'.join(n for n in notes if n))
     if mass: sys.exit(1)
 
 
