@@ -83,8 +83,22 @@ HL=$S/build/gal$GX/ios/gal_helpers   # make ios 编渲染器库时一并出（gr
 NH=$S/build/nvn$GX/ios/nvn_helpers
 [ -f "$NH/.stamp" ] && cp "$NH"/*.metallib "$APP/gal_helpers/" && cp "$NH"/m3/*.metallib "$APP/gal_helpers/m3/" \
   || { echo "【红】直连层内部辅助库拷不进壳（${NH}）"; exit 1; }
-# 壳本体去调试映射与本地符号（11-15 瘦身：125 → 50 MB；玩家机器上没有代码读本地符号）；未去符号原件放壳目录旁 <壳目录>.symbols/（不进壳、不进 App，发版存档用来离线还原崩溃报告）
-rm -rf "$OUT.symbols" && mkdir -p "$OUT.symbols" && cp "$APP/S2Arm" "$OUT.symbols/S2Arm" && xcrun strip -S -x "$APP/S2Arm" || { echo "【红】壳去符号失败"; exit 1; }
+# 壳里全部 Mach-O 一条规则去调试映射与本地符号（11-15 瘦身：125 → 50 MB；玩家机器上没有代码读本地符号）。
+#   12-17 起不只主程序：NS2Pro.framework 原先没去，它的调试映射（OSO）指向 mktemp 出的临时编译目录，同一份输入出两次壳逐字节不同
+#   （OSO 路径是链接器写的，-fdebug-prefix-map 管不到）；以后新加的框架 / 动态库同样被这条规则管到。
+#   每个文件去符号前：未去符号原件放 <壳目录>.symbols/<壳内相对路径>，dsymutil 出 <同>.dSYM（编译目录还在，调试信息收得全）供崩溃符号化；
+#   两样都不进壳、不进 App，发版存档用（launchers/macos/build_app.py S2A_SYMBOLS_OUT 整目录收）。-x 只去本地符号，导出符号（dlsym 找的入口）不动
+rm -rf "$OUT.symbols" && mkdir -p "$OUT.symbols" || { echo "【红】建不了符号目录 ${OUT}.symbols"; exit 1; }
+NM=0
+while IFS= read -r -d '' f; do
+  case $(head -c 4 "$f" | xxd -p) in cffaedfe|cafebabe) ;; *) continue;; esac   # 64 位 Mach-O / 通用二进制
+  rel=${f#"$APP"/}; NM=$((NM + 1))
+  mkdir -p "$OUT.symbols/$(dirname "$rel")" && cp "$f" "$OUT.symbols/$rel" \
+    && xcrun dsymutil "$f" -o "$OUT.symbols/$rel.dSYM" >> "$B/make.log" 2>&1 && xcrun strip -S -x "$f" \
+    || { echo "【红】去符号失败：${rel}"; exit 1; }
+done < <(find "$APP" -type f -print0 | LC_ALL=C sort -z)
+[ -f "$OUT.symbols/S2Arm" ] || { echo "【红】壳主程序没被去符号（${APP}/S2Arm 不是 Mach-O？）"; exit 1; }
+echo "去符号：${NM} 个 Mach-O（原件与 dSYM 在 ${OUT}.symbols/）"
 # tvOS 主屏图标（#1457）：tvOS 只认 actool 编的 Assets.car（分层品牌图标），出壳时编一次放进壳，玩家机上组装沿用（pack/tv_icon.py）
 [ "$OS" = tvos ] && { "${S2A_PY:-python3}" "$H/tv_icon.py" "$R/launchers/macos/Branding/AppIcon-iOS.png" "$APP" || exit 1; }
 TABLES=$("$MK" -C "$SN" -s print-app-tables S2A_APPLE_OS=$OS) || { echo "【红】取不到随包表清单"; exit 1; }
