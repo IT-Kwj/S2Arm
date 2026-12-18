@@ -23,6 +23,7 @@
 static unsigned failures, checks;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FAIL setup %s:%d: %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)
 #define VERIFY(c, ...) do { checks++; int ok_ = !!(c); if (!ok_) failures++; printf("%s ", ok_ ? "PASS" : "FAIL"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)
+static int timing_on(void) { const char *e = getenv("S2A_TEST_TIMING"); return e && *e == '1'; }   // 墙钟上沿只在计时档判（S2A_TEST_TIMING=1，runtime/tests/mk/nvn_timing.mk 组；主组只判事件 / 计数）
 
 static NSString *const source = @"#include <metal_stdlib>\nusing namespace metal;\n"
 "struct VO { float4 p [[position]]; float4 a [[user(locn0)]]; };\n"
@@ -250,7 +251,7 @@ int main(void) {
             VERIFY(got == N && skipped == 0 && g_pp_timeouts == to0, "⑦ %d 笔都拿到管线、不跳（拿到 %d、跳过 %d、卡死阀 +%llu）", N, got, skipped, (unsigned long long)(g_pp_timeouts - to0));
             { int nb = 0; for (int i = 1; i < N; i++) nb += cls[i] == FUW_LATE;
               VERIFY(cls[0] == FUW_MISS && nb == N - 1, "⑦ 归类：第 1 笔 (a) 前瞻没预测到（实得 %s）、后面 %d 笔都是 (b) 前瞻投的（实得 %d 笔）", cls[0] >= 0 ? g_fuw_tag[cls[0]] : "无", N - 1, nb); }
-            VERIFY(total >= T_MS * 0.9 && total < 2 * T_MS, "⑦ 总等待 %.0f ms：接近单条 T = %.0f ms、< 2T = %.0f ms（N 条相加会是 %.0f ms）", total, T_MS, 2 * T_MS, N * T_MS);
+            VERIFY(total >= T_MS * 0.9 && (!timing_on() || total < 2 * T_MS), "⑦ 总等待 %.0f ms：接近单条 T = %.0f ms、< 2T = %.0f ms（N 条相加会是 %.0f ms）", total, T_MS, 2 * T_MS, N * T_MS);
             pthread_mutex_lock(&g_pp_mu); for (int i = 0; i < PSO_PEND_MAX; i++) g_pp[i].used = 0; pthread_mutex_unlock(&g_pp_mu);
         }
 

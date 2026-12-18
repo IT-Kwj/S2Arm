@@ -6,6 +6,7 @@
 //   ③ 等待在 CALL 进去的子列表里：子列表余下的、调用方 CALL 之后的、这次提交别的句柄，按原顺序接着回放：W = 0x44、V = 0x44
 //   ④ 停住期间 QueueFenceSync 拿的栅栏欠着：没发布（SyncWait 看不到完成）；信号回放后发布，等它的栅栏完成时停住的拷贝已落地
 //   ⑤ 互等（负对照）：A「等 X → 发 Y」、B「等 Y → 发 X」：B 停住会成环 → B 不停、照旧立即放行并记一次成环（报红），两边都在 2 秒内完成，X = Y = 1，不死锁
+//      （「2 秒内」是墙钟，只在计时档判：S2A_TEST_TIMING=1，nvn_timing 组；死锁本身由 settle 5 秒等不到判）
 //   ⑥ 保险：等一个永远没人发的信号 → 别的队列再提交 256 次后强制放行，停住的拷贝落地
 //   ⑦ 停住时的回放状态带到接着回放的那段：等待之前 BindProgram / SetRenderTargets 记下的 S / R 在接着回放时原样恢复（不被中间别的队列的提交改掉）
 //   ⑧ 状态里的顶点缓冲是已提交但停住的命令依赖：停住期间来宾 Finalize 内存池，接着回放仍能解析当时的缓冲；没在快照里的地址仍取不到
@@ -22,6 +23,7 @@ static void reap(void) { pthread_mutex_lock(&g_mu); g_sub_serial += 2; pool_reap
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FAIL setup %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
 #define VERIFY(c, ...) do { checks++; int ok_ = !!(c); if (!ok_) failures++; printf("%s ", ok_ ? "PASS" : "FAIL"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)
+static int timing_on(void) { const char *e = getenv("S2A_TEST_TIMING"); return e && *e == '1'; }   // 墙钟上沿只在计时档判（S2A_TEST_TIMING=1，runtime/tests/mk/nvn_timing.mk 组；主组只判事件 / 计数）
 // 记录流拼装：每条记录 {op, size} + 载荷
 typedef struct { uint8_t b[4096]; size_t n; } stream;
 static void put(stream *s, uint32_t op, const void *pl, uint32_t n) { op_hdr h = {op, 8 + n}; REQUIRE(s->n + h.size + 8 <= sizeof s->b); memcpy(s->b + s->n, &h, 8); if (n) memcpy(s->b + s->n + 8, pl, n); s->n += h.size; }
@@ -83,7 +85,7 @@ int main(void) { @autoreleasepool {
     stream *v5[] = {&a5}, *vb5[] = {&b5};
     uint64_t c0 = g_xq_cycles; uint64_t t0 = bp_now();
     submit(&QA, v5, 1); submit(&QB, vb5, 1); ok = settle(); double ms = (bp_now() - t0) / 1e6;
-    VERIFY(ok && EX == 1 && EY == 1 && g_xq_cycles == c0 + 1 && ms < 2000 && g_nxq == 0,
+    VERIFY(ok && EX == 1 && EY == 1 && g_xq_cycles == c0 + 1 && (!timing_on() || ms < 2000) && g_nxq == 0,
            "⑤ 互等：成环 %llu 次（期望 1，报红）、%.0f ms 完成 %d、X = %u Y = %u（期望 1 / 1）、停住的队列剩 %d（期望 0，不死锁）", (unsigned long long)(g_xq_cycles - c0), ms, ok, EX, EY, g_nxq);
     // ⑥ 保险
     memset(D, 0x77, 4096); memset(P, 0, 4096);
