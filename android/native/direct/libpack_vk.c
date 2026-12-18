@@ -509,6 +509,8 @@ struct lp_emitted_bindings {
 };
 struct lp_spv_bindings {
     uint32_t number[LP_STAGE_BINDINGS];
+    uint32_t var[LP_STAGE_BINDINGS];      // 带这个绑定号的变量 id
+    uint8_t unused[LP_STAGE_BINDINGS];    // 1 = 任何函数体里都没引用这个变量（入口静态不用，管线布局里可以没有它）
     int count, overflow, support, support_is_ubo, uses_nonzero_set;
 };
 struct lp_stage_contract {
@@ -552,7 +554,7 @@ static int lp_kind_metal_only(const char *kind) {
 
 static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_stage,
                             int stage_no, const char *v1_stage, int compute, const uint8_t *spv, size_t spv_size,
-                            int reflect_only, int pool_binding, const struct s2a_libpack_gfx *gfx, struct lp_tex_pool pools[2],
+                            int reflect_only, int pool_binding, const struct s2a_libpack_gfx *gfx, struct lp_tex_pool pools[LP_POOLS],
                             int *sep, struct lp_emitted_bindings *emitted, char *why, size_t why_size) {
     struct s2a_jv arr;
     if (s2a_jv_obj_find(top, "bindings", &arr) || !s2a_jv_is_array(arr))
@@ -573,22 +575,30 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
             return lp_fail(why, why_size, "%s bindings[%u] arg_id %u: binding number exceeds 16 bits", lib_stage, i, arg_id);
         uint32_t binding = arg_id * 6 + (uint32_t)stage_no;
         // 采样器半边：组合纹理在 .spv 只留一个合并变量、吃 texture 成员的号（dsh_vk ②）——v1 不出行
-        int half = lp_pool_half(msl, stage_no);
+        uint8_t arrayed = 0, depth = 0;
+        int half = lp_pool_half(msl, stage_no, &arrayed, &depth);
         if (half >= 0) {
-            // 拒绝自相矛盾的反射。整池与单槽、组合纹理的读取语义不同。
+            // 拒绝自相矛盾的反射。整池与单槽、组合纹理的读取语义不同。采样器池放 pools[0]，贴图池按出现顺序排在后面，
+            //   同一种贴图类型只能有一个（名字相同即类型相同）
             struct s2a_jv reg;
             uint32_t length = !gfx ? 0 : half ? gfx->sampler_array_length : gfx->texture_array_length;
-            if (reflect_only || pools[half].count || !length || length > (half ? 4096u : 65534u) ||
+            int slot = 0;
+            if (!half) {
+                slot = 1;
+                while (slot < LP_POOLS && pools[slot].count && strcmp(pools[slot].name, msl)) slot++;
+            }
+            if (reflect_only || slot >= LP_POOLS || pools[slot].count || !length || length > (half ? 4096u : 65534u) ||
                 (!s2a_jv_obj_find(b, "reg", &reg) && !s2a_jv_is_null(reg)) ||
                 (half ? (strcmp(kind, "?") && strcmp(kind, "samp_pool")) : (strcmp(kind, "tex") && strcmp(kind, "tex_pool"))))
                 return lp_fail(why, why_size, "%s %s: invalid pool length or source", lib_stage, msl);
-            memcpy(pools[half].name, msl, strlen(msl)+1);
-            pools[half].binding = binding;
-            pools[half].count = length < 2 ? 2 : length;
+            memcpy(pools[slot].name, msl, strlen(msl)+1);
+            pools[slot].binding = binding;
+            pools[slot].arrayed = arrayed; pools[slot].depth = depth;
+            pools[slot].count = length < 2 ? 2 : length;
             emitted->uses_v2 = 1;
             lp_record_binding(emitted, binding, LP_BINDING_GUEST);
             jw_fmt(j, "%s{\"kind\":\"texture\",\"stage\":\"%s\",\"set\":0,\"binding\":%u,\"count\":%u,\"pool\":\"%s\"}",
-                   *sep ? "," : "", v1_stage, binding, pools[half].count, half ? "sampler" : "texture");
+                   *sep ? "," : "", v1_stage, binding, pools[slot].count, half ? "sampler" : "texture");
             *sep = 1;
             continue;
         }
@@ -840,7 +850,7 @@ static int lp_spv_read_bindings(const uint8_t *spv, size_t n, struct lp_spv_bind
                 sid = w[i + 1];
             }
             if (pass == 1 && op == 71 && wc >= 4 && w[i + 2] == 33) {   // OpDecorate <id> Binding <n>
-                if (out->count < LP_STAGE_BINDINGS) out->number[out->count++] = w[i + 3];
+                if (out->count < LP_STAGE_BINDINGS) { out->var[out->count] = w[i + 1]; out->number[out->count++] = w[i + 3]; }
                 else out->overflow = 1;
                 if (sid && w[i + 1] == sid) out->support = (int)w[i + 3];
             }
@@ -850,8 +860,84 @@ static int lp_spv_read_bindings(const uint8_t *spv, size_t n, struct lp_spv_bind
         }
     if (out->support >= 0 && !ambiguous_support)
         out->support_is_ubo = lp_spv_var_is_set0_ubo(w, nw, sid);
+    // 入口静态用不用（Vulkan 只要求管线布局含入口静态用到的资源）：函数体里任一指令的任一字等于变量 id 就算用到。
+    //   字面量碰巧等于 id 也算用到——只会多拒、不会把真用到的当成没用；入口接口表（OpEntryPoint）在函数体外，不算。
+    //   Dsh BindToArgIds 把入口没用到的资源变量排到 _b.json 之外的备用参数号上（常见：计算段的 cp_c0），这些可以不进布局
+    for (int k = 0; k < out->count; k++) out->unused[k] = 1;
+    int in_function = 0;
+    for (size_t i = 5; i < nw; ) {
+        uint32_t op = w[i] & 0xffff, wc = w[i] >> 16;
+        if (op == 54) in_function = 1;          // OpFunction
+        else if (op == 56) in_function = 0;     // OpFunctionEnd
+        else if (in_function)
+            for (uint32_t j = 1; j < wc; j++)
+                for (int k = 0; k < out->count; k++) if (w[i + j] == out->var[k]) out->unused[k] = 0;
+        i += wc;
+    }
     return 0;
 }
+// 顶点段 SPIR-V 的 Input 变量数值类必须与本笔顶点属性格式一致：Vulkan 规定顶点输入格式与着色器输入类型不匹配是未定义行为
+// （宽松驱动按原始位透传，严格驱动按格式类型转换，打包顶点被解码成错值）。attr_types 每位置 2 位，3 = 不检查。
+// 返回 1 = 一致，0 = 不匹配，-1 = 模块读不懂（按反射拒收，退回现编）。
+static int lp_vs_input_types_ok(const uint8_t *spv, size_t n, uint64_t attr_types, char *why, size_t why_size) {
+    if (!spv || (n & 3) || n < 20 || *(const uint32_t *)spv != 0x07230203u) return -1;
+    const uint32_t *w = (const uint32_t *)spv;
+    size_t nw = n / 4;
+    uint32_t bound = w[3];
+    if (!bound || bound > (1u << 22)) return -1;
+    uint8_t *kind = calloc(bound, 1);
+    uint8_t *builtin = calloc(bound, 1);
+    uint32_t *loc = calloc(bound, sizeof *loc);
+    uint32_t *ptr_to = calloc(bound, sizeof *ptr_to);
+    int rc = -1;
+    if (!kind || !builtin || !loc || !ptr_to) goto out;
+    for (size_t i = 5; i < nw; ) {
+        uint32_t op = w[i] & 0xffff, wc = w[i] >> 16;
+        if (!wc || i + wc > nw) goto out;
+        if (op == 21 && wc >= 4 && w[i + 1] < bound && w[i + 2] == 32)
+            kind[w[i + 1]] = w[i + 3] ? 3 : 2;   // OpTypeInt 32：有符号 3 / 无符号 2
+        else if (op == 22 && wc >= 3 && w[i + 1] < bound && w[i + 2] == 32)
+            kind[w[i + 1]] = 1;                   // OpTypeFloat 32
+        else if (op == 23 && wc >= 4 && w[i + 1] < bound && w[i + 2] < bound)
+            kind[w[i + 1]] = kind[w[i + 2]];      // OpTypeVector：取分量标量类
+        else if (op == 32 && wc >= 4 && w[i + 1] < bound)
+            ptr_to[w[i + 1]] = w[i + 3] < bound ? w[i + 3] + 1 : 0;   // OpTypePointer → 指向类型 + 1
+        else if (op == 71 && wc >= 3 && w[i + 1] < bound) {
+            if (w[i + 2] == 30 && wc >= 4) loc[w[i + 1]] = w[i + 3] < 32 ? w[i + 3] + 1 : 0xffffffffu;   // Location
+            else if (w[i + 2] == 11) builtin[w[i + 1]] = 1;                                            // BuiltIn
+        }
+        i += wc;
+    }
+    for (size_t i = 5; i < nw; ) {
+        uint32_t op = w[i] & 0xffff, wc = w[i] >> 16;
+        if (!wc || i + wc > nw) goto out;
+        if (op == 59 && wc >= 4 && w[i + 3] == 1) {   // OpVariable Input
+            uint32_t var = w[i + 2], pty = w[i + 1];
+            if (var >= bound || pty >= bound) goto out;
+            if (builtin[var] || !loc[var] || loc[var] > 32) { i += wc; continue; }
+            uint32_t l = loc[var] - 1;
+            uint32_t pointee = ptr_to[pty] ? ptr_to[pty] - 1 : 0;
+            uint8_t k = ptr_to[pty] && pointee < bound ? kind[pointee] : 0;
+            if (!k) goto out;
+            uint32_t expect = (uint32_t)((attr_types >> (2 * l)) & 3u);
+            if (expect != 3 && k != expect + 1) {
+                static const char *const kname[] = {"unknown", "float", "uint", "sint"};
+                static const char *const ename[] = {"float", "uint", "sint", "unknown"};
+                if (why && why_size)
+                    snprintf(why, why_size, "vertex input location %u is %s in SPIR-V but bound vertex format is %s",
+                             l, kname[k], ename[expect]);
+                rc = 0;
+                goto out;
+            }
+        }
+        i += wc;
+    }
+    rc = 1;
+out:
+    free(kind); free(builtin); free(loc); free(ptr_to);
+    return rc;
+}
+
 // 片元输出映射（同现编结果 info.fragmentOutputMap：每个颜色目标 4 位，第 c 分量 = 位 4×location + c）：按 .spv 的 Output 变量推。
 //   缺了这一项消费端按全 1（不屏蔽）处理，着色器没写的颜色目标也会被写入未定义值（延迟渲染的 G 缓冲被冲掉，王国之泪整屏发暗）。
 //   0 = 推出；-1 = 读不懂（数组输出、location ≥ 8、没 Location 的非内建输出等），调用方不出这一项
@@ -1038,7 +1124,7 @@ static int lp_finish_v2_bindings(const struct lp_stage_contract *stage, struct j
                 return lp_fail_reflect(why, why_size, "%s %s binding %u is owned by support_buffer",
                                stage->key, stage->spv_name, binding);
             add_support = owner == LP_BINDING_ABSENT;
-        } else if (owner == LP_BINDING_ABSENT) {
+        } else if (owner == LP_BINDING_ABSENT && !declared->unused[i]) {
             return lp_fail_reflect(why, why_size, "%s %s binding %u has no mappable %s binding",
                            stage->key, stage->spv_name, binding, stage->json_name);
         }
@@ -1259,6 +1345,13 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
         const int stage_no = lp_stage_no(st);
         int pool_binding = -1;
         const int refl = gfx && gfx->reflect_only;   // 只要绑定表（s2a_libpack_gfx.reflect_only）：下面三道「能不能在本设备上跑」的闸不核
+        if (!refl && nvn == 0 && !compute && gfx && gfx->attr_types_valid) {
+            char iw[160] = "";
+            if (lp_vs_input_types_ok(spv, sn, gfx->attr_types, iw, sizeof iw) != 1) {
+                lp_fail_reflect(why, why_size, "vertex_input_type: %s %s %s", khex, sname, iw[0] ? iw : "input type unreadable");
+                goto done;
+            }
+        }
         if (!refl) {
             int window = lp_stage_ssbo_window(top, gfx, stage_no, spv, sn, contract, why, why_size);
             if (window != 0) { out = window; goto done; }
@@ -1348,10 +1441,12 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
         const char *v1_stage = lp_v1_stage_name(st);
         struct lp_emitted_bindings *emitted = &contract->emitted;
         struct lp_spv_bindings *declared = &contract->declared;
-        struct lp_tex_pool pools[2] = {0};
+        struct lp_tex_pool pools[LP_POOLS] = {0};
         if (lp_emit_bindings(binds, top, st, stage_no, v1_stage, compute, spv, sn, refl, pool_binding, gfx, pools,
                              bind_sep, emitted, why, why_size)) goto done;
-        if (pools[0].count || pools[1].count) {
+        int any_pool = 0;
+        for (int k = 0; k < LP_POOLS; k++) any_pool |= pools[k].count != 0;
+        if (any_pool) {
             if (!lp_pool_specialize(&spv, &sn, pools, gfx)) {
                 lp_fail_reflect(why, why_size, "%s unsupported texture/sampler pool arrays", khex);
                 goto done;
@@ -1381,6 +1476,7 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
                     lp_record_binding(emitted, binding, LP_BINDING_SUPPORT);
                     continue;
                 }
+                if (declared->unused[i] && !skipped) continue;   // 入口静态不用、反射也没列：不进布局（见 lp_spv_read_bindings）
                 lp_fail_reflect(why, why_size, "%s %s binding %u has no %s%s binding", khex, sname, binding, skipped ? "mappable " : "", jname);
                 goto done;
             }

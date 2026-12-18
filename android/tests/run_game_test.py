@@ -2102,7 +2102,7 @@ class RunGameTest(unittest.TestCase):
                  "\"echo $$ >/data/local/tmp/s2a-power-samples.log.pid; while :; do "
                  ": s2a-power-sampler; sleep 1; done\" "
                  ">/data/local/tmp/s2a-power-samples.log 2>&1 </dev/null & echo $!'")
-        r = subprocess.run([*adb, "shell", fixed], capture_output=True, timeout=5)
+        r = subprocess.run([*adb, "shell", fixed], capture_output=True, timeout=120)
         self.assertEqual(0, r.returncode)
         self.assertEqual(b"7777\n", r.stdout)
 

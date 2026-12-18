@@ -761,3 +761,4 @@
 20261216-1006-user-channel-handoff.patch
 20261216-1746-pool-read-mark.patch
 20261217-0909-vp9-mt-tile-error.patch
+20261217-1902-armeilleure-arm64-fcmp-zero-rm.patch

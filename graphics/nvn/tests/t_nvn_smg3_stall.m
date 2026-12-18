@@ -5,13 +5,14 @@
 //   ⑤ 已删的首遇跳过不复活：没有颜色 / 深度目标、着色器不写存储（原先最该跳的那种）也等到编完
 //   ⑥ 唯一上限是卡死阀（DM_NVN_PSO_UNSAFE_WAIT_MS）：上限 300 ms、管线一直不编完 → 约 300 ms 返回、标超时、卡死阀计数 +1、记 stuck；⑥b 等满过一次的管线之后立即返回，编完后照常取到
 //   「立即返回」按生产计数判，不按墙钟（原判 < 20 ms：负载高时被抢占就假红）：g_pp_wait_n = pso_pend_take 进入等编完的次数，立即返回的不涨。
-//     「约 300 ms」「≥ 350 ms」是产品承诺的时限，照旧量墙钟
+//     「约 300 ms」「≥ 350 ms」是产品承诺的时限，照旧量墙钟；下沿主组照判，⑥ 的上沿（< 1500 ms）只在计时档判（S2A_TEST_TIMING=1，nvn_timing 组）
 //   反证：改前的 nvn_mtl.m pso_pend_take 有第三个参数 may_skip（本单测编不过）；把 may_skip = 1 那条路（150 ms 截断）接回 → ② 红（约 150 ms 返回、没拿到）
 #include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned failures, checks;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FAIL setup %s:%d: %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)
 #define VERIFY(c, ...) do { checks++; int ok_ = !!(c); if (!ok_) failures++; printf("%s ", ok_ ? "PASS" : "FAIL"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)
+static int timing_on(void) { const char *e = getenv("S2A_TEST_TIMING"); return e && *e == '1'; }   // 墙钟上沿只在计时档判（S2A_TEST_TIMING=1，runtime/tests/mk/nvn_timing.mk 组；主组只判事件 / 计数）
 
 int main(void) {
     @autoreleasepool {
@@ -79,7 +80,7 @@ int main(void) {
         pso_key k5; memset(&k5, 0x55, sizeof k5);
         pthread_mutex_lock(&g_pp_mu); g_pp[4].k = k5; g_pp[4].ps = nil; g_pp[4].done = 0; g_pp[4].stuck = 0; g_pp[4].used = 1; pthread_mutex_unlock(&g_pp_mu);
         uint64_t to0 = g_pp_timeouts; late = 0; t0 = bp_now(); ps = pso_pend_take(&k5, &late); ms = (bp_now() - t0) / 1e6;
-        VERIFY(!ps && late == 1 && g_pp[4].stuck && g_pp_timeouts == to0 + 1 && ms >= 280 && ms < 1500, "⑥ 等满卡死阀 300 ms 仍没编完：返回、标超时、记 stuck、计数 +%llu（实得 %.0f ms）", (unsigned long long)(g_pp_timeouts - to0), ms);
+        VERIFY(!ps && late == 1 && g_pp[4].stuck && g_pp_timeouts == to0 + 1 && ms >= 280 && (!timing_on() || ms < 1500), "⑥ 等满卡死阀 300 ms 仍没编完：返回、标超时、记 stuck、计数 +%llu（实得 %.0f ms）", (unsigned long long)(g_pp_timeouts - to0), ms);
         // ⑥b 同一管线等满过卡死阀（编译服务卡在它上面）：之后立即返回、不再各等 300 ms（10-27：同一管线连等 3 次 10 秒 = 31 秒停帧）；编完后照常取到
         uint64_t pw0 = g_pp_wait_n; late = 0; t0 = bp_now(); ps = pso_pend_take(&k5, &late); ms = (bp_now() - t0) / 1e6;
         VERIFY(!ps && late == 1 && g_pp_wait_n == pw0 && g_pp_timeouts == to0 + 1, "⑥b 等满过卡死阀的管线：再来立即返回（进入等待 %llu 次，期望 0；用时 %.1f ms 仅供参考）、标超时（类 %d）、计数不再涨", (unsigned long long)(g_pp_wait_n - pw0), ms, late);

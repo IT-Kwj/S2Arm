@@ -14,9 +14,14 @@ ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
 mkf() { mkdir -p $1; awk -v n=$2 -v w=$3 -v al=$4 -v g=$5 -v rb=$6 'BEGIN{print "frame\twall_us\talloc_b\tgc0\tgc1\tgc2\trb_us\tshader_miss"; c=0; for(i=1;i<=n;i++){ if(g>0&&i>=g)c++; printf "%d\t%d\t%d\t%d\t0\t0\t%d\t0\n", i, w, al, c, (i==rb?40000:0)} }' > $1/frames.tsv; }
 gate() { python3 $H/tools/frame_gate.py $1 --fps=$2 --mark=$3 | cut -f1; }
 mkf $T/a 3000 33333 4000 0 0; ck "30 帧、每帧 4000 B、不回收 → 绿" '[ "$(gate $T/a 30 100)" = 绿 ]'
-mkf $T/b 3000 33333 4200 0 0; ck "30 帧、每帧 4200 B > 4096 → 红（10-22 改判分配速率）" '[ "$(gate $T/b 30 100)" = 红 ] && python3 $H/tools/frame_gate.py $T/b --fps=30 --mark=100 | grep -q "每帧分配均值 4200 B > 4096 B"'
+mkf $T/b 3000 33333 4200 0 0; ck "30 帧、每帧 4200 B > 4096 → 红（10-22 改判分配速率）" '[ "$(gate $T/b 30 100)" = 红 ] && python3 $H/tools/frame_gate.py $T/b --fps=30 --mark=100 | grep -Eq "每秒分配 12(59|60)[0-9]{2} B/s > 122880 B/s（目标 30 帧 × 4096 B）"'
 mkf $T/c 3000 16667 2100 0 0; ck "60 帧、每帧 2100 B > 2048 → 红" '[ "$(gate $T/c 60 100)" = 红 ]'
 mkf $T/c2 3000 16667 2000 0 0; ck "60 帧、每帧 2000 B ≤ 2048 → 绿" '[ "$(gate $T/c2 60 100)" = 绿 ]'
+# 12-17 维护者改按秒：上限 = 目标帧率 × 每帧上限（60 × 2048 = 30 × 4096 = 122880 B/s）；跑不满目标帧率时按每帧均值判会被放大。
+#   期望手算（每帧间隔取整到 us，读数差 ±1 B/s）：每帧 45455 us（22.0 帧/秒）× 5000 B = 110000 B/s ≤ 122880 → 绿（旧「每帧均值 5000 > 2048」在这里判红）；
+#   同帧率 × 6000 B = 132000 B/s > 122880 → 红（真分配超了照红）
+mkf $T/s1 3000 45455 5000 0 0; ck "60 帧款跑在 22 帧/秒、每帧 5000 B = 110000 B/s ≤ 122880 → 绿（旧每帧口径判红）" '[ "$(gate $T/s1 60 100)" = 绿 ] && python3 $H/tools/frame_gate.py $T/s1 --fps=60 --mark=100 | grep -q "每帧分配均值 5000 B（实际 22.0 帧/秒，只记录）"'
+mkf $T/s2 3000 45455 6000 0 0; ck "60 帧款跑在 22 帧/秒、每帧 6000 B = 132000 B/s > 122880 → 红" '[ "$(gate $T/s2 60 100)" = 红 ] && python3 $H/tools/frame_gate.py $T/s2 --fps=60 --mark=100 | grep -Eq "每秒分配 13(19|20)[0-9]{2} B/s > 122880 B/s（目标 60 帧 × 2048 B）"'
 mkf $T/d 3000 33333 100 500 0; ck "MARK 后 60 秒窗口内 gen0 涨（第 500 帧起）、分配低、没有停顿列 → 绿（gen0 只记录；停顿未测）" '[ "$(gate $T/d 30 100)" = 绿 ] && python3 $H/tools/frame_gate.py $T/d --fps=30 --mark=100 | grep -q "停顿未测.*只记录（不判）gen0 +[0-9]"'
 mkf $T/d2 3000 33333 100 2500 0; ck "gen0 只在 60 秒窗口外涨（MARK 100 + 1800 帧之后，第 2500 帧起）→ 绿" '[ "$(gate $T/d2 30 100)" = 绿 ]'
 mkf $T/e 3000 33333 100 50 0; ck "gen0 从第 50 帧起每帧涨（跨进窗口）→ 绿（只记录）" '[ "$(gate $T/e 30 100)" = 绿 ]'

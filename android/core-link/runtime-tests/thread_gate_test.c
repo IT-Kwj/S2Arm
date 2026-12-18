@@ -11,6 +11,7 @@ static const char *gate_mode;
 #include <android/log.h>   // 实际 NDK 头；替身按它的声明定义
 int __android_log_print(int prio, const char *tag, const char *fmt, ...) { (void)prio; (void)tag; (void)fmt; return 1; }
 int s2a_android_docs_bind(const char *dir) { assert(dir); return 0; }
+int s2a_android_save_import_bind(const char *dir) { assert(dir); return 0; }
 // 本夹具隔离线程准入；真实 os.c 文件/描述符与 runtime 消费路径由 session-log 测试覆盖。
 int s2a_android_session_log_start(const char *dir, uint64_t id) {
     assert(dir && id == session); return 0;

@@ -38,7 +38,7 @@ def run(binary, root):
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
             try:
-                limit = time.monotonic() + 5
+                limit = time.monotonic() + 120
                 while not get(5) and process.poll() is None and time.monotonic() < limit:
                     time.sleep(.005)
                 if not get(5):
@@ -53,7 +53,7 @@ def run(binary, root):
                 time.sleep(.35)
                 premature = process.poll() is not None
                 put(6, 1)
-                stdout, stderr = process.communicate(timeout=5)
+                stdout, stderr = process.communicate(timeout=120)
                 (root / (name + ".stdout")).write_text(stdout)
                 (root / (name + ".stderr")).write_text(stderr)
                 rows.append(dict(

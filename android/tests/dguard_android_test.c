@@ -129,6 +129,18 @@ int main(void) {
         LAUNCH(r, unsetenv("S2A_DOCS"); s2a_android_docs_bind(d); v = s2a_android_dguard_launch(PID, NULL, 1));
         WANT(r.rc == 0 && r.prompts == 1 && strstr(r.diag, "连续失败 3 次") && record_pending()); });
 
+    // 其他工具存档导入的待读目录（docs_android.c s2a_android_save_import_bind）：state 目录的父目录下 SaveData；非绝对 / 没有父目录拒
+    CASE("save import bind: state 目录同级的 SaveData", {
+        unsetenv("S2A_SAVE_IMPORT_FOLDER");
+        WANT(s2a_android_save_import_bind("relative/path") == EINVAL);
+        WANT(s2a_android_save_import_bind("/") == EINVAL);
+        WANT(s2a_android_save_import_bind("/ryujinx-android") == EINVAL);
+        WANT(s2a_android_save_import_bind("/a/b/ryujinx-android") == 0);
+        WANT(getenv("S2A_SAVE_IMPORT_FOLDER") && !strcmp(getenv("S2A_SAVE_IMPORT_FOLDER"), "/a/b/SaveData"));
+        WANT(s2a_android_save_import_bind("/a/b/ryujinx-android/") == 0);
+        WANT(getenv("S2A_SAVE_IMPORT_FOLDER") && !strcmp(getenv("S2A_SAVE_IMPORT_FOLDER"), "/a/b/SaveData"));
+        unsetenv("S2A_SAVE_IMPORT_FOLDER"); });
+
     if (fails) { printf("dguard android glue: %d 例不符\n", fails); return 1; }
     printf("dguard android glue: passed\n");
     return 0;

@@ -278,6 +278,10 @@ report() {
         # no_depth_clamp 是负对照（设备就建不出来），按规矩 0 项
         [ "$tier" = no_depth_clamp ] || [ "$n" -gt 0 ] || red "$tier" "一项检查都没判（日志里没有「共 N 项检查」）"
     fi
+    # 12-17 各夹具实测用时常打进 job 日志（一档一行，名=秒，空格分隔）：按耗时装箱分片的用时表由脚本从这些行生成，不靠人手
+    if [ "$part" != main ] && grep -q '^夹具用时 [0-9]*s：' "$log"; then   # 不分片整跑也含独立夹具，一样打
+        echo "夹具用时表｜${tier}｜$(sed -n 's/^夹具用时 \([0-9][0-9]*\)s：\(.*\)$/\2=\1/p' "$log" | tr '\n' ' ' | sed 's/ $//')"
+    fi
     if [ "$fails" -ne "$before" ]; then show_fail "$log"
     elif [ -n "$fx" ]; then echo "【绿】${tier}（${t}s，独立夹具 ${fx} 个$(sed -n 's/^独立夹具 .*\(，不适用 [0-9][0-9]* 个\)$/\1/p' "$log")）"
     elif [ "$tier" = no_depth_clamp ]; then   # 负对照：各档输出只进各自日志（run_tier），屏幕上只有这一行按设计「失败」的总结，包进标记

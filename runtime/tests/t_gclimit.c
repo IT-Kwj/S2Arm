@@ -85,6 +85,34 @@ int main(void) {
             ev("DOTNET_GCHeapHardLimit"), ev("DOTNET_GCHeapHardLimitSOH"));
       clear(); setenv("DOTNET_GCHeapHardLimit", "0", 1); g_largest = 60416 * MBy; s2a_gc_limit_apply(); g_largest = 3072 * MBy; s2a_gc_limit_reapply();
       CHECK(!strcmp(ev("DOTNET_GCHeapHardLimit"), "0") && !strcmp(ev("DOTNET_GCHeapHardLimitSOH"), "-"), "重选：外部指定的不动，实 总 %s / SOH %s", ev("DOTNET_GCHeapHardLimit"), ev("DOTNET_GCHeapHardLimitSOH")); }
+    // 手机出包两份运行时（12-17 D-7XX8 iPad16,1 原日志读数）：开局护栏占着时最大一块 1413、放掉后 6144 → 按需档；出包库那份初始化保留走 870 MB 后，
+    //   宿主那份起之前（onphone_pack.m ensure_python 调 apply）最大一块只剩 1065 − 870 = 195 MB。先前的按需档是本进程自己设的，应按 195 MB 重选：
+    //   放不下按需保留 870 → 不设（五个变量都不在），不能把自己设的那组当「外部指定」照用（照用 = 宿主运行时要 870 MB 放不下、初始化失败）
+    { extern void s2a_gc_limit_for_pack(void (*)(void));
+      clear(); g_largest = 1413 * MBy; g_later = 6144 * MBy; s2a_gc_limit_apply();
+      CHECK(!strcmp(ev("DOTNET_GCHeapHardLimitSOH"), "18000000"), "D-7XX8 开局 1413 / 6144 MB：应按需档 SOH 18000000，实 %s", ev("DOTNET_GCHeapHardLimitSOH"));
+      s2a_gc_limit_for_pack_reset(); g_largest = 1065 * MBy; g_init_calls = 0; s2a_gc_limit_for_pack(init_probe);
+      CHECK(g_init_calls == 1 && !strcmp(ev("DOTNET_GCHeapHardLimitSOH"), "18000000"), "D-7XX8 出包选档后应还原成开局那组 SOH 18000000，实 回调 %d 次 / SOH %s", g_init_calls, ev("DOTNET_GCHeapHardLimitSOH"));
+      g_largest = 195 * MBy; g_later = 195 * MBy; s2a_gc_limit_apply();
+      int none = 1; for (unsigned i = 0; i < 5; i++) none &= !getenv(vars[i]);
+      CHECK(none, "D-7XX8 宿主运行时起之前最大一块 195 MB：先前那组是本进程设的，应按 195 MB 重选成不设（五个变量都不在），实 SOH %s", ev("DOTNET_GCHeapHardLimitSOH"));
+      // 同一流程里外部改过其中一个变量：值和本进程设的不一样了，就是外部指定，照用不改
+      clear(); g_largest = 1413 * MBy; g_later = 6144 * MBy; s2a_gc_limit_apply(); setenv("DOTNET_GCHeapHardLimitSOH", "20000000", 1);
+      g_largest = 195 * MBy; g_later = 195 * MBy; s2a_gc_limit_apply();
+      CHECK(!strcmp(ev("DOTNET_GCHeapHardLimitSOH"), "20000000"), "外部改过 SOH=20000000：应照用不改，实 %s", ev("DOTNET_GCHeapHardLimitSOH"));
+      // D-DS87 iPhone18,3（没有护栏，原日志宿主段 18432 MB）：开局总上限（18432 ≥ 10240 + 5120），出包库那份也总上限（≥ 10240 + 1024）保留走 10240 MB，
+      //   宿主那份起之前最大一块剩 18432 − 10240 = 8192 MB。照用自己那组总上限 = 再要 10240 放不下（原日志「外部指定 HardLimit=80000000」后初始化失败）；
+      //   应按 8192 重选：8192 ≥ 2688 且 ≥ 2688 + 5120 = 7808 → 分堆（SOH 60000000 / LOH 20000000 / POH 8000000，不设总上限）
+      clear(); s2a_gc_limit_for_pack_reset(); g_largest = 18432 * MBy; g_later = 18432 * MBy; s2a_gc_limit_apply();
+      CHECK(!strcmp(ev("DOTNET_GCHeapHardLimit"), "80000000"), "D-DS87 开局 18432 MB：应总上限 80000000，实 %s", ev("DOTNET_GCHeapHardLimit"));
+      g_init_calls = 0; s2a_gc_limit_for_pack(init_probe);
+      CHECK(g_init_calls == 1 && !strcmp(g_init_total, "80000000") && !strcmp(ev("DOTNET_GCHeapHardLimit"), "80000000"),
+            "D-DS87 出包库那份应按总上限初始化、之后还原成开局那组，实 初始化时总 %s / 之后 %s", g_init_total, ev("DOTNET_GCHeapHardLimit"));
+      g_largest = 8192 * MBy; g_later = 8192 * MBy; s2a_gc_limit_apply();
+      CHECK(!getenv("DOTNET_GCHeapHardLimit") && !strcmp(ev("DOTNET_GCHeapHardLimitSOH"), "60000000") && !strcmp(ev("DOTNET_GCHeapHardLimitLOH"), "20000000"),
+            "D-DS87 宿主运行时起之前最大一块 8192 MB：应重选成分堆 SOH 60000000 / LOH 20000000、不设总上限，实 总 %s / SOH %s / LOH %s",
+            ev("DOTNET_GCHeapHardLimit"), ev("DOTNET_GCHeapHardLimitSOH"), ev("DOTNET_GCHeapHardLimitLOH"));
+      g_later = 0; s2a_gc_limit_for_pack_reset(); }
     // 出包选档（12-08）：同一套档位，宿主余量按 k_spare = 1024 MB。期望按门槛手算：总 10240 + 1024 = 11264，分堆 2688 + 1024 = 3712，按需 870 + 1024 = 1894
     extern int s2a_gc_limit_pick_pack(uint64_t now, uint64_t later);
     struct { uint64_t now, later; int want; const char *why; } r[] = {

@@ -14,6 +14,10 @@
     <string name="import_save_access_failed">请关闭正在运行的游戏，并确认备份文件可以读取。</string>
     <string name="import_save_failed">存档导入失败。%1$s</string>
     <string name="import_save_done">存档已恢复（%1$d 个文件）。打开游戏即可继续。</string>
+    <string name="import_save_pick_file">选择备份文件（ZIP 或 .s2asave）…</string>
+    <string name="import_save_pick_folder">选择存档文件夹…</string>
+    <string name="import_save_community_summary">已认出「%1$s」的其他模拟器 / 工具存档（%2$d 个文件，%3$d 字节）。确认后先备份当前存档，再把这份存档放好，下次开始游戏时读入。</string>
+    <string name="import_save_pending_done">已为「%1$s」放好存档（%2$d 个文件）。开始游戏即可读入；恢复前的存档已备份。</string>
     <!-- 导出存档（#528 第 12 项）：前八条逐字同 iOS save.*（ios/l10n/zh-Hans.lproj），SaveExportTest 核对 -->
     <string name="export_save">导出当前存档…</string>
     <string name="export_save_backup">导出恢复前备份…</string>
@@ -371,6 +375,7 @@
     <!-- 金手指面板（CheatsPanel，同 iOS ios/vpad_cheats.m）：逐字同 iOS ios/l10n 的 cheats.*（%@ 写成 %1$s、%2$s），cheats_delete 同 common.delete -->
     <string name="cheats_title">金手指</string>
     <string name="cheats_import">导入 txt</string>
+    <string name="cheats_import_any">导入 .txt / .zip</string>
     <string name="cheats_footer">逐条打开，约 1 秒生效，不用重启。金手指可能影响存档，建议先备份。</string>
     <string name="cheats_footer_build_id">本游戏版本号（构建号前 16 位）：%1$s。金手指文件名通常就是它，名字对不上的文件不会生效。</string>
     <string name="cheats_delete_file">删除这份文件</string>
@@ -401,7 +406,7 @@
     <string name="cheats_memw_warn_title">这条会写游戏内存</string>
     <string name="cheats_memw_warn_message">这条会往游戏内存写数据，可能把存档写坏，坏了修不回来。仍要打开吗？</string>
     <!-- 安卓自己的三条：iOS 的 cheats.footer.empty 说「点右上角」、cheats.status.modifiesCode 教玩家重出 iPhone 包，在安卓上都不对；文件 · 状态的格式 iOS 写在代码里 -->
-    <string name="cheats_footer_empty">还没有金手指文件，点「导入 txt」。</string>
+    <string name="cheats_footer_empty">还没有金手指文件，点「导入 .txt / .zip」。</string>
     <string name="cheats_status_modifies_code">要改游戏代码，手机上导入的用不了</string>
     <string name="cheats_file_status">%1$s · %2$s</string>
     <!-- 玩家句（做什么没成 + 原因 + 下一步）；原始异常串和错误码只进日志。library_installed 同 iOS「已安装完成，祝您玩得愉快」；dguard_title / dguard_go 同 S2A_DGUARD_TITLE / S2A_DGUARD_GO，save_atomic_notice 同 S2A_DPROMPT_SAVE_ATOMIC_TITLE + _IOS（runtime/include） -->
@@ -444,7 +449,7 @@
     <string name="guide_settings_app">**右上角齿轮**：整个 App 的设置，画质、联机、故障报修都在这里。</string>
     <string name="guide_settings_game">**选中一款游戏，点顶栏的调节图标（游戏设置）**：这款的存档、社区补丁、语言和 mod。</string>
     <string name="guide_settings_ingame">**游戏里左上角的齿轮**，随时打开游戏内菜单：按键位置、金手指等。</string>
-    <string name="guide_cheats_import">在金手指面板点**「导入 txt」**放进金手指文件，**默认是关的**。</string>
+    <string name="guide_cheats_import">在金手指面板点**「导入 .txt / .zip」**放进金手指文件，**默认是关的**。</string>
     <string name="guide_cheats_ingame">游戏里：**左上角齿轮 → 金手指**，想用哪条就打开哪条，约 1 秒生效。</string>
     <string name="guide_report_where">**右上角齿轮 → 最下面的「故障报修」**。</string>
     <string name="guide_report_code">写一句发生了什么（必填），点上传，会拿到一个 **D-** 开头的短码，贴到群里或 GitHub 帖子就行。</string>

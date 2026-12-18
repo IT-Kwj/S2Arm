@@ -69,19 +69,19 @@ class BannerForExport(JobCase):
     def test_lock_timeout_exports_without_banner(self):
         # 后台迟迟不放锁：等到上限就照出（返回 None、不抛），不挡出包
         self.catalog()
-        held, done = threading.Event(), threading.Event()
-        def background():
+        held, done, freeing = threading.Event(), threading.Event(), threading.Event()
+        def background():   # 锁一直拿着，直到这边返回（done）或 20 秒兜底；放锁前先亮 freeing
             with filelock.held(self.c.library / ".store-meta.lock", holder=dict(taskId="store-meta", pid=os.getpid())):
-                held.set(); done.wait(10)
+                held.set(); done.wait(20); freeing.set()
         t = threading.Thread(target=background); t.start(); held.wait(5)
-        t0 = time.monotonic()
         try:
             got = self.run_it(self.fetch(), wait=0.5)
+            early = not freeing.is_set()   # 锁还拿着就回来了 = 等到上限就走、没等后台放锁（12-17：原判「< 4 秒」，负载高时会误红）
         finally:
             done.set(); t.join()
         self.assertIsNone(got)
         self.assertEqual(self.calls, [])
-        self.assertLess(time.monotonic() - t0, 4.0)
+        self.assertTrue(early, "等锁没按上限放弃，一直等到后台放锁")
 
     def test_settled_recently_does_not_fetch(self):
         # 商店 7 天内给过定论（这款没有横图）：不再联网，出包不变慢
@@ -92,18 +92,18 @@ class BannerForExport(JobCase):
     def test_settled_does_not_wait_for_busy_lock(self):
         # 商店给过定论、后台正在查别的款（锁被占）：这款不用等那把锁，出包当场往下走
         self.catalog(storeSettled=time.time() - 60, storeLogic=library.STORE_LOGIC, englishName="Alpha")
-        held, done = threading.Event(), threading.Event()
-        def background():
+        held, done, freeing = threading.Event(), threading.Event(), threading.Event()
+        def background():   # 锁一直拿着，直到这边返回（done）或 20 秒兜底；放锁前先亮 freeing
             with filelock.held(self.c.library / ".store-meta.lock", holder=dict(taskId="store-meta", pid=os.getpid())):
-                held.set(); done.wait(10)
+                held.set(); done.wait(20); freeing.set()
         t = threading.Thread(target=background); t.start(); held.wait(5)
-        t0 = time.monotonic()
         try:
-            got = self.run_it(self.fetch(), wait=3.0)
+            got = self.run_it(self.fetch(), wait=60.0)   # 上限放长到兜底之外：真去等锁就一定等到后台放锁才回来
+            early = not freeing.is_set()
         finally:
             done.set(); t.join()
         self.assertIsNone(got)
-        self.assertLess(time.monotonic() - t0, 1.0, "定论过的款还在等后台的锁")
+        self.assertTrue(early, "定论过的款还在等后台的锁")   # 12-17：原判「< 1 秒」，负载高时会误红
 
     def test_existing_banner_no_fetch(self):
         self.catalog()

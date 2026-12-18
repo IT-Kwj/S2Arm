@@ -1,5 +1,5 @@
 # Vulkan 层核心命令补齐（#271）的真 GPU 回归。在仓库根跑：make -f tests/vk_core/Makefile vk-core-test
-# 只链直连层 libnvn.a + 宿主替身（graphics/nvn/tests/host_stubs.h），不链宿主、不发布宽屏 NativeAOT。
+# 只链直连层 libnvn.a + 宿主替身（graphics/nvn/tools/host_stubs.h），不链宿主、不发布宽屏 NativeAOT。
 # 着色器：同目录 GLSL → glslangValidator 出 SPIR-V → 出包工具 vk_shaders.py 出 Metal 库（要 Homebrew glslang / spirv-cross）；
 #   rt.frag 故意不进库（放 spv_rt/），测设备现编（graphics/metal/gal_vkx.m + 本仓 SPIRV-Cross，乙）
 ROOT := $(abspath .)
@@ -19,7 +19,7 @@ VKC_SHADERS := tri.vert color.frag input.frag fill.comp lod.frag lodx.frag atomi
 
 $(VKC_LIB) $(NVN_OUT)/tests/widen_stubs.inc: FORCE
 	$(MAKE) -s -C graphics/nvn mac widen-stubs
-$(VKC_DIR)/stubs.o: tests/vk_indirect_count/stubs.m graphics/nvn/tests/host_stubs.h $(NVN_OUT)/tests/widen_stubs.inc
+$(VKC_DIR)/stubs.o: tests/vk_indirect_count/stubs.m graphics/nvn/tools/host_stubs.h $(NVN_OUT)/tests/widen_stubs.inc
 	@mkdir -p $(dir $@)
 	clang -std=gnu11 -fobjc-arc $(VKC_FLAGS) -c $< -o $@
 SPVC_LIB := $(ROOT)/build/dsx/mac/libspvc.a

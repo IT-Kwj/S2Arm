@@ -229,6 +229,7 @@ typedef struct { uint64_t declares, spike_windows; double last_comp_ms; } gal_rt
 extern gal_rt_stat_t g_rt_stat;
 int gal_rt_on(void);
 void gal_rt_tick(double period_ms);
+extern uint64_t (*gal_rt_test_clock)(void);   // 单测注入：本线程 CPU 时间（纳秒）的来源；空 = CLOCK_THREAD_CPUTIME_ID（tests/t_rt.m 按帧给确定的 CPU 时间，不看机器负载）
 double gal_rt_comp_from_window(const double win[GAL_RT_WIN], double period_ms);   // 纯函数：max(1.25 × p90, 1.1 × 峰值)，封顶 0.9 × 周期、下限 1 ms
 // SPIR-V 加固改写（gal_spvx.c）的计数枚举、gal_spv_harden / gal_spvx_totals 与 GAL_MAX_SETS 在 gal_spvx.h（#783）
 // 片元帧缓冲读取证明（gal_fbr.m，10-21）：证得出的程序才有，内含可改读颜色附件的绑定、y 符号、缩放因子条件、片元 SPIR-V 拷贝与变体缓存

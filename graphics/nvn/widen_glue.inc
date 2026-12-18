@@ -221,9 +221,10 @@ static void wd_flat_written(uint64_t ser) {
     static _Thread_local uint64_t last; if (ser == last) return; last = ser;   // 同一张连续绑定（每笔都绑）只记一次
     pthread_mutex_lock(&g_wd_flat_mu); wd_flat_set(ser, WD_FLAT_NO); pthread_mutex_unlock(&g_wd_flat_mu);
 }
+S2A_HELPER(h_wd_flat, "wd_flat", k_wd_flat_msl);   // registered helper (nvn_helper.h)
 static id<MTLComputePipelineState> wd_flat_pso(void) {
     static id<MTLComputePipelineState> ps; static int failed;
-    if (!ps && !failed) { NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(k_wd_flat_msl) options:nil error:&e]; id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"wd_flat"] : nil;
+    if (!ps && !failed) { NSError *e = nil; id<MTLLibrary> lib = s2a_helper_lib(&h_wd_flat, g_dev, &e); id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"wd_flat"] : nil;
         ps = fn ? [g_dev newComputePipelineStateWithFunction:fn error:&e] : nil;
         if (!ps) { failed = 1; MLOG("【红】 宽屏·按内容判横向细节：计算管线建不出（%s），照尺寸规则", e.localizedDescription.UTF8String); } }
     return ps;

@@ -26,9 +26,8 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (argc >= 3 && !strcmp(argv[1], "arm")) {
-        if (!strcmp(argv[2], "hang")) {
-            sleep(60);
-            return 0;
+        if (!strcmp(argv[2], "hang")) {   /* wedged for good: only the runner's kill ends it */
+            for (;;) pause();
         }
         if (!strcmp(argv[2], "sig")) {
             raise(SIGSEGV);

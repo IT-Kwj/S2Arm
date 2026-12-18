@@ -103,4 +103,29 @@ int main(void) { @autoreleasepool {
         for (int c = 0; c < 4; c++) ok &= fabsf(g[c] - w[c]) <= 1e-3f;
         CHECK(ok, "GPU vertex %d %s: (%g, %g, %g, %g) want (%g, %g, %g, %g)", v, A[i].name, g[0], g[1], g[2], g[3], w[0], w[1], w[2], w[3]);
     }
+    // 4. D-P3D5（12-18，Mac 一款 Switch 2 游戏 n=17）：状态表只收 16 条，16 号起的属性绑零缓冲。期望：绑定处只记一行信息（不带【红】）；
+    //    只读 0 号输入的顶点着色器建键不报；读第 16 号输入的建键报红、带着色器名与游戏绑的条数。旧代码绑定处一律报红、建键处不报
+    {
+        char path[] = "/tmp/t_vattr16.XXXXXX"; int fd = mkstemp(path); REQUIRE(fd >= 0);
+        fflush(stderr); int saved = dup(2); REQUIRE(saved >= 0); dup2(fd, 2);
+        p_bind_vattr r17; memset(&r17, 0, sizeof r17); r17.n = 17;
+        for (int i = 0; i < 17; i++) { va_st v = {.fmt = 0x0A, .offset = (uint32_t)(4 * i), .stream = 0}; memcpy(&r17.st[i], &v, 4); }
+        state_op(OP_BIND_VATTR, &r17, sizeof r17);
+        uint32_t cf[8] = {0};
+        NvShader *v0 = [NvShader new]; v0->stage = 0; strlcpy(v0->key, "bbbbbbbbbbbbbbbb_v", sizeof v0->key); v0->rf.pos_attr = -1; v0->rf.nv = 1;
+        v0->rf.v[0].loc = 0; v0->rf.v[0].nvn = 0; v0->rf.v[0].ct = NVN_CT_FLOAT; memset(v0->rf.v[0].sh, 0xff, 3);
+        pso_key k0; memset(&k0, 0, sizeof k0); pso_key_fill(&k0, v0, nil, cf, 0, 0, 1, 0);
+        NvShader *v16 = [NvShader new]; v16->stage = 0; strlcpy(v16->key, "cccccccccccccccc_v", sizeof v16->key); v16->rf.pos_attr = -1; v16->rf.nv = 2;
+        v16->rf.v[0].loc = 0; v16->rf.v[0].nvn = 0; v16->rf.v[0].ct = NVN_CT_FLOAT; memset(v16->rf.v[0].sh, 0xff, 3);
+        v16->rf.v[1].loc = 1; v16->rf.v[1].nvn = 16; v16->rf.v[1].ct = NVN_CT_FLOAT; memset(v16->rf.v[1].sh, 0xff, 3);
+        pso_key k16; memset(&k16, 0, sizeof k16); pso_key_fill(&k16, v16, nil, cf, 0, 0, 1, 0);
+        fflush(stderr); dup2(saved, 2); close(saved);
+        char buf[8192] = {0}; ssize_t got = pread(fd, buf, sizeof buf - 1, 0); close(fd); unlink(path); (void)got;
+        const char *bl = strstr(buf, "BindVertexAttribState n=17"); const char *bn = bl ? strchr(bl, '\n') : NULL;
+        char line[1024] = {0}; if (bl) { const char *ls = bl; while (ls > buf && ls[-1] != '\n') ls--; size_t ln = (size_t)((bn ? bn : bl + strlen(bl)) - ls); memcpy(line, ls, ln < sizeof line - 1 ? ln : sizeof line - 1); }
+        int bind_red = strstr(line, "【红】") != NULL;   // 这一整行带【红】= 红行
+        CHECK(bl && !bind_red, "bind n=17 logs an info line, not a red one (%s)", bl ? line : "missing");
+        CHECK(!strstr(buf, "顶点着色器 bbbbbbbbbbbbbbbb_v"), "a vertex shader reading only input 0 is not reported");
+        CHECK(strstr(buf, "【红】 顶点着色器 cccccccccccccccc_v 读第 16 号输入：游戏绑了 17 条属性") != NULL, "a vertex shader reading input 16 is reported red with its name");
+    }
 } printf("%s t_nvn_vfmt_rgbx: %u checks, %u failures\n", failures ? "✗" : "✓", checks, failures); return failures ? 1 : 0; }

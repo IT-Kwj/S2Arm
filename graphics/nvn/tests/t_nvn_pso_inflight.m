@@ -12,7 +12,7 @@
 //   ⑨ main0 体 8202 行、没有助手 → 「over the 8192-line split threshold, not split」、总行数 8203；两个 s2a_outline_ 助手 → 「split into 2 helpers」；体 3 行 → 「under …」
 //   ⑩ 编到定时器留源为止、门槛改成 100 ms → 日志「still compiling after 100 ms … MSL: <调用方给的摘要>」，源文件留一份 <键>.slow.metal、内容逐字节相同
 //   ⑪ 编得快（门槛内返回，按生产计数确认）→ 不留源（反证）；负载下真没在门槛内编完 → 照慢编译留源
-//   判据按事件 / 计数（⑤ ⑫ ⑬ ⑮ 的时限是产品承诺，照旧量墙钟）：生产只读计数 g_par_wait_enter（进入「等别人在编的同键」的次数）、
+//   判据按事件 / 计数（⑤ ⑬ ⑮ 的时限只判下沿：上限走没走由 gave_up / 返回值证；⑫ 抢跑结果在原上限内收到只能按墙钟判，只在 --timing 档断言 < 10 秒：门禁单独一步「钩子 runtime/gate.sh［nvn_timing］」，夜间跑，12-17 墙钟上限普查）：生产只读计数 g_par_wait_enter（进入「等别人在编的同键」的次数）、
 //     g_par_slow_fast（编完时慢编译定时器还没到的次数）；该等到的一律等到为止（兜底 30 秒），不该发生的事用短窗负对照（负载高时只会漏检，不会假红）
 //   重译抢跑（v0.4.1，par_compute_wait 的 t_par_race；门槛改 100 ms、有界等待 300 ms、抢跑在途上限 2 秒）：期望按「谁先好用谁、做不了回原上限、都没好到上限才跳过」手写：
 //   ⑫ 原编译不返回、原上限 30 秒、抢跑 50 ms 后给出 Y → 约 150 ms（判 < 10 秒）返回 Y（同一对象）、gave_up 0；到原上限才跳过的反面看 ⑬
@@ -48,7 +48,8 @@ static id ask(id<MTLFunction> fn, NSString *key, dispatch_semaphore_t done) {   
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ NSError *e = nil; id ps = par_compute(fn, key, &e); @synchronized (box) { [box addObject:ps ?: NSNull.null]; } dispatch_semaphore_signal(done); });
     return box;
 }
-int main(void) { @autoreleasepool {
+int main(int argc, char **argv) { @autoreleasepool {
+    const int timing = argc == 2 && !strcmp(argv[1], "--timing");   // 加判只能按墙钟判的 ⑫ < 10 秒（门禁 nvn_timing 步）
     setvbuf(stdout, NULL, _IOLBF, 0); alarm(60);
     setenv("DM_NVN_ENC_THREAD", "0", 0); setenv("DM_PRESENT_LINK", "0", 1);
     mtl_init();
@@ -91,7 +92,8 @@ int main(void) { @autoreleasepool {
     g_par_compute_impl = stub_hang; g_hang = dispatch_semaphore_create(0); g_stub_ret = X; atomic_store(&g_stub_calls, 0);
     int gu = 0; uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     id r5 = par_compute_wait(fn, @"t-h1", &e, 200 * NSEC_PER_MSEC, &gu); double ms5 = ms_since(t0);
-    VERIFY(!r5 && gu == 1 && ms5 < 1000 && atomic_load(&g_stub_calls) == 1, "⑤ 编译不返回、上限 200 ms：%.0f ms 后返回 %s、gave_up %d、建管线 %d 次", ms5, r5 ? "非空" : "nil", gu, atomic_load(&g_stub_calls));
+    // 不判墙钟上沿（12-17 墙钟上限普查）：桩到 ⑦ 才放行，无界等待的实现在这里就回不来（外层超时红）；返回了且 gave_up = 1 就是按上限走了
+    VERIFY(!r5 && gu == 1 && atomic_load(&g_stub_calls) == 1, "⑤ 编译不返回、上限 200 ms：%.0f ms 后返回 %s（用时只作读数）、gave_up %d、建管线 %d 次", ms5, r5 ? "非空" : "nil", gu, atomic_load(&g_stub_calls));
     // 原判 < 50 ms 返回：负载高时被抢占就假红。改判「没进入等待」（g_par_wait_enter 不涨）：再等一次 200 ms 的实现必进等待
     t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); gu = 0; uint64_t we6 = atomic_load(&g_par_wait_enter);
     id r6 = par_compute_wait(fn, @"t-h1", &e, 200 * NSEC_PER_MSEC, &gu); double ms6 = ms_since(t0);
@@ -151,10 +153,10 @@ int main(void) { @autoreleasepool {
     // 原先原上限 300 ms、判 < 290 ms：负载 50 下抢跑线程醒晚，360 ms 才拿到抢跑那份（语义全对）就假红（11-21 门禁）。
     //   原上限改 30 秒（抢跑仍在 100 ms 门槛起，与上限无关）：好实现约 150 ms 拿到抢跑那份；坏实现「等原上限才收抢跑结果」要 30 秒 → 判 < 10 秒，负载拖不红、退化照抓
     id r12 = par_compute_wait(fn, @"t-r1", &e, NS30, &gu); double ms12 = ms_since(t0);
-    VERIFY(r12 == Y && gu == 0 && ms12 > 140 && ms12 < 10000 && atomic_load(&g_par_race_won) == won0 + 1, "⑫ 原编译卡住、抢跑 50 ms 给出（原上限 30 秒）：%.0f ms 返回%s（期望约 150 ms、< 10 秒）、gave_up %d、抢跑赢 +%llu", ms12, r12 == Y ? "抢跑那份" : "别的", gu, (unsigned long long)(atomic_load(&g_par_race_won) - won0));
+    VERIFY(r12 == Y && gu == 0 && ms12 > 140 && (!timing || ms12 < 10000) && atomic_load(&g_par_race_won) == won0 + 1, "⑫ 原编译卡住、抢跑 50 ms 给出（原上限 30 秒）：%.0f ms 返回%s（期望约 150 ms、< 10 秒）、gave_up %d、抢跑赢 +%llu", ms12, r12 == Y ? "抢跑那份" : "别的", gu, (unsigned long long)(atomic_load(&g_par_race_won) - won0));
     gu = 0; t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); t_par_race = rNil;
     id r13 = par_compute_wait(fn, @"t-r2", &e, 300 * NSEC_PER_MSEC, &gu); double ms13 = ms_since(t0);
-    VERIFY(!r13 && gu == 1 && ms13 > 290 && ms13 < 600, "⑬ 抢跑做不了：%.0f ms 跳过（gave_up %d）", ms13, gu);
+    VERIFY(!r13 && gu == 1 && ms13 > 290, "⑬ 抢跑做不了：%.0f ms 跳过（gave_up %d；下沿证等满原上限，不判墙钟上沿）", ms13, gu);
     // 原先抢跑门槛 100 ms、上限 300 ms、桩 30 ms：负载高时 30 ms 拖过 100 ms 就起了抢跑（或过 300 ms 被跳过），假红。
     //   本例只验「门槛前编好就不起抢跑」：门槛与上限都放到 30 秒，桩 30 ms 必在门槛前好；⑮ 起恢复 100 ms 门槛
     g_par_compute_impl = stub_slow; g_stub_sleep_ms = 30; n0 = atomic_load(&g_par_race_n); gu = 7; t_par_race = rY; g_par_slow_ms = 30000;
@@ -163,7 +165,7 @@ int main(void) { @autoreleasepool {
     g_par_compute_impl = stub_hang; g_par_race_wait_ns = 600 * NSEC_PER_MSEC; gu = 0; t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     t_par_race = ^id<MTLComputePipelineState>{ usleep(3000000); return Y; };
     id r15 = par_compute_wait(fn, @"t-r4", &e, 300 * NSEC_PER_MSEC, &gu); double ms15 = ms_since(t0);
-    VERIFY(!r15 && gu == 1 && ms15 > 590 && ms15 < 1000, "⑮ 两边都卡：%.0f ms 跳过（gave_up %d）", ms15, gu);
+    VERIFY(!r15 && gu == 1 && ms15 > 590, "⑮ 两边都卡：%.0f ms 跳过（gave_up %d；下沿证等满抢跑上限、没等 3 秒的抢跑结果由 nil + gave_up 证，不判墙钟上沿）", ms15, gu);
     // ⑯：⑫ 的原编译（t-r1）放行，结果登记给下一次
     for (int i = 0; i < 4; i++) dispatch_semaphore_signal(g_hang);
     atomic_store(&g_stub_calls, 0); id r16 = nil; gu = 0; t_par_race = nil;

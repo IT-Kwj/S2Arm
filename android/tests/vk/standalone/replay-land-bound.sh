@@ -33,6 +33,7 @@ src=("$repo/android/tests/vk/t_replay_land_bound.c")
 for f in graphics/nvn/replay/rp_draw.c graphics/nvn/replay/rp_buf.c graphics/nvn/replay/rp_state.c graphics/nvn/replay/nvn_unimpl.c android/native/nvn/backend_vulkan.c android/native/nvn/nvn_pipe_flight.c android/native/nvn/nvn_vk_pipe_once.c android/native/direct/vk_device.c android/native/direct/gs_path.c android/native/capprobe/capprobe_host.c android/native/nvn/nvn_vk_format.c graphics/nvn/gfx/nvn/nvn_fmt_expand.c android/native/nvn/nvn_vk_bcdec.c android/native/nvn/nvn_vk_driver_cache.c runtime/src/s2a_sha256.c; do
     src+=("$repo/$f")
 done
+src+=("$repo/android/tests/vk/replay_peek_absent.c")   # 放最后，不挪原有源文件的下标（replay-land-bound 的变异按下标改 src[1] = rp_draw.c）
 build_test() {
     cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
     -ffunction-sections -fdata-sections -DS2A_GPU_LAND_TEST -DS2A_LAND_READBACK_TEST -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 "${inc[@]}" "${src[@]}" \
@@ -55,7 +56,7 @@ test -n "$atomic_id"
 grep -E "reason=store-pointer-use fail_opcode=234 fail_id=$atomic_id fail_word=[1-9]" "$out/atomic.log"
 fault_failed=0
 for dq in 0 1; do
-    for arm in dirty dirty-zero dirty-off dirty-stage dirty-zero-stage dirty-tail-stage dirty-static-stage dirty-atomic-stage dirty-multi-stage dirty-split-stage dirty-uncovered-stage dirty-cap-stage dirty-inflight; do
+    for arm in dirty dirty-zero dirty-off dirty-stage dirty-zero-stage dirty-tail-stage dirty-static-stage dirty-atomic-stage dirty-multi-stage dirty-split-stage dirty-uncovered-stage dirty-cap-stage dirty-inflight dirty-prepared dirty-building; do
         log="$out/$arm-dq$dq.log"
         S2A_REPLAY_DB_DQ="$dq" timeout 120 "$out/test" "$out/shaders" "$arm" 2>&1 | tee "$log"
         if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then exit 1; fi

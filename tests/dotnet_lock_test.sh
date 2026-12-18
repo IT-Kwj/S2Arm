@@ -56,7 +56,7 @@ RC=3 NAP=0 "$D" build; r8=$?
 ck "⑧ 包装退出码 = 真 dotnet 退出码（${r8}，应 3）" '[ $r8 = 3 ]'
 # ⑨ 编译并发封顶（11-13）：没自己给 -m 的编译类子命令紧跟子命令补 -m:4（有 S2A_CPU_GATE 时补它，见 ⑨f）；显式 -m / -maxcpucount、S2A_DOTNET_M=0、restore、dotnet x.dll 都不补；S2A_DOTNET_M=6 补 -m:6
 printf '#!/bin/bash\necho "$*" >> "$ARGF"\n' > $T/argv.sh; chmod +x $T/argv.sh; export ARGF=$T/argf
-m9() { : > $T/argf; env -u S2A_CPU_GATE S2A_DOTNET_REAL=$T/argv.sh S2A_DOTNET_LOCK= "$@" > /dev/null 2>&1; cat $T/argf; }   # 门禁步里跑本单测时环境带 S2A_CPU_GATE：先去掉，⑨a–e 测缺省
+m9() { : > $T/argf; env -u S2A_CPU_GATE -u S2A_DOTNET_M S2A_DOTNET_REAL=$T/argv.sh S2A_DOTNET_LOCK= "$@" > /dev/null 2>&1; cat $T/argf; }   # 门禁步里跑本单测时环境带 S2A_CPU_GATE：先去掉，⑨a–e 测缺省；列车预检带 S2A_DOTNET_M=2（train.sh 预检封顶编译节点）同理去掉——12-17 漏这个，预检里 ⑨a ⑨e ⑮a ⑮d 每次红、被当「main 既有红」放过
 ck "⑨a build 无 -m → 补 -m:4（$(m9 "$D" build p.csproj -c Release)）" '[ "$(m9 "$D" build p.csproj -c Release)" = "build -m:4 p.csproj -c Release" ]'
 ck "⑨b 显式 -m:2 不动" '[ "$(m9 "$D" build -m:2 p.csproj)" = "build -m:2 p.csproj" ]'
 ck "⑨c 显式 -maxcpucount:8 / /m 不动" '[ "$(m9 "$D" publish p.csproj -maxcpucount:8)" = "publish p.csproj -maxcpucount:8" ] && [ "$(m9 "$D" msbuild /m p.proj)" = "msbuild /m p.proj" ]'
@@ -89,7 +89,7 @@ ck "⑭ 仓里不再用外层 timeout 包 dotnet 编译（改用 env S2A_DOTNET_
 #   b 已带 --no-build → 不拆、原样一条；c 有位置参数（dotnet run app.cs）或不认得的参数 → 不拆、原样一条
 #   d 编译那半失败（退出 5）→ 不跑程序、退出码 5；e 跑程序那半不攥本树 C# 构建锁：它在跑时另一份 build 能拿到锁跑完
 printf '#!/bin/bash\necho "$*" >> "$ARGF"\n[ "$1" = build ] && exit "${BRC:-0}"\nexit 0\n' > $T/argv2.sh; chmod +x $T/argv2.sh
-m15() { : > $T/argf; env -u S2A_CPU_GATE S2A_DOTNET_REAL=$T/argv2.sh S2A_DOTNET_LOCK= "$@" > /dev/null 2>&1; echo "rc=$?"; cat $T/argf; }
+m15() { : > $T/argf; env -u S2A_CPU_GATE -u S2A_DOTNET_M S2A_DOTNET_REAL=$T/argv2.sh S2A_DOTNET_LOCK= "$@" > /dev/null 2>&1; echo "rc=$?"; cat $T/argf; }
 w15a=$(printf 'rc=0\nbuild -m:4 p.csproj -c Release --artifacts-path A -p:X=1\nrun --no-build --project p.csproj -c Release --artifacts-path A -p:X=1 -- --emit o')
 ck "⑮a run 拆成先编（补 -m）后 --no-build 跑" '[ "$(m15 "$D" run --project p.csproj -c Release --artifacts-path A -p:X=1 -- --emit o)" = "$w15a" ]'
 ck "⑮b 已带 --no-build 不拆" '[ "$(m15 "$D" run --no-build --project p)" = "$(printf "rc=0\nrun --no-build --project p")" ]'

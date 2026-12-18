@@ -54,12 +54,6 @@ static void check(int cond, const char *what) {
     }
 }
 
-static long long mono_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
-}
-
 /* The lock standing in for a heap/loader lock a forked child would
  * inherit in the held state. The holder thread keeps it locked for the
  * entire probe window while doing allocator work — it never releases
@@ -182,14 +176,12 @@ int main(void) {
           "negative control: forked child cannot answer under held lock");
 
     /* 4. wedged helper -> timeout contract line, not a hang. */
-    long long t0 = mono_ms();
+    /* Judged by the event, not wall time: the wedged helper never exits on
+     * its own (pause() forever), so a runner that waited for it would never
+     * return here and the step's own timeout fails it. */
     line = s2a_capprobe_run("hang", 800);
-    long long elapsed = mono_ms() - t0;
     check(line && strstr(line, "\"outcome\":\"timeout\""),
           "wedged helper -> timeout line");
-    /* The wedged helper sleeps 60 s: returning before that means the
-     * runner did not wait for it (a 59 s margin, not a timing budget). */
-    check(elapsed < 60000, "timeout path did not wait for the wedged child");
     free(line);
 
     /* 5. fingerprint path goes through the same spawn. */

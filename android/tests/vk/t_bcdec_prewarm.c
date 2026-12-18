@@ -188,7 +188,8 @@ int main(int argc, char **argv) {
     reset_probe(0, 0);
     if (!open_backend()) return 2;
     const int normal_threads = thread_starts;
-    CHECK(normal_threads == 1, "mask zero starts only the completion worker: %d", normal_threads);
+    // 会话开时可 join 的线程：完成线程 + 显存账定时行线程（memacct tick，每 5 秒一行，会话关时叫醒 join）。BC 预热不在里面：下面两处按这个基数比
+    CHECK(normal_threads == 2, "mask zero starts only the completion worker and the memacct tick thread: %d", normal_threads);
     if (!close_ok()) return 2;
     CHECK(bc_calls == 0, "mask zero must avoid BC compile");
     g_dev.bc_decode_mask = 1u << (NVN_FORMAT_RGBA_DXT1 - NVN_FORMAT_RGB_DXT1);

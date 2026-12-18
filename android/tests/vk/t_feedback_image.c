@@ -33,7 +33,8 @@ int nvn_plat_flag(const char *n, int d) {
     if (!strcmp(n, "nvk_fb_copy")) return 1;
     return d;
 }
-void nvn_plat_log(int l, const char *c, const char *s) { (void)l; fprintf(stderr, "[%s] %s\n", c ? c : "", s ? s : ""); }
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
+void nvn_plat_log(int l, const char *c, const char *s) { (void)l; s2a_test_logf("[%s] %s\n", c ? c : "", s ? s : ""); }
 // 不用 REQUIRE：时间线失败时要把读数打出来，让「恢复粘性」那个改坏项按读数变红，而不是在回调里直接退出
 static void on_done(void *u, const nvn_gpu_done *d) { (void)u; done_status = d->status; }
 

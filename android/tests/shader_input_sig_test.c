@@ -27,7 +27,7 @@ static void check_ssbo(void) {
                 want_un |= al && addr % al != 0;
             }
             int any, un;
-            const int unused = gfx_ssbo_align(&q, &pc, 3, 0, &any, &un);
+            const int unused = gfx_ssbo_align(&rp_S, &q, &pc, 3, 0, &any, &un);
             expect(any == want_any && un == want_un && !unused, "SSBO alignment matches modulo");
         }
     }
@@ -47,11 +47,11 @@ static void check_ssbo(void) {
     }
     int any, un;
     rp_S.ssbo[1][15].addr = 0x10001;
-    expect(gfx_ssbo_align(&q, &pc, 3, 0, &any, &un) && any && !un, "unused slot 15 at a different stage");
+    expect(gfx_ssbo_align(&rp_S, &q, &pc, 3, 0, &any, &un) && any && !un, "unused slot 15 at a different stage");
     rp_S.ssbo[2][15].addr = 0x10000;
-    expect(gfx_ssbo_align(&q, &pc, 3, 0, &any, &un) && any && !un, "used slot 15 aligned");
+    expect(gfx_ssbo_align(&rp_S, &q, &pc, 3, 0, &any, &un) && any && !un, "used slot 15 aligned");
     rp_S.ssbo[2][15].addr++;
-    expect(!gfx_ssbo_align(&q, &pc, 3, 0, &any, &un) && any && un, "used slot 15 unaligned");
+    expect(!gfx_ssbo_align(&rp_S, &q, &pc, 3, 0, &any, &un) && any && un, "used slot 15 unaligned");
     free(g_sbu); g_sbu = NULL; g_sbu_n = g_sbu_cap = 0; g_sbu_on = 0;
 }
 
@@ -60,38 +60,38 @@ static void check_fact_caches(void) {
     rp_S.tex_base = 7; rp_S.tex_pool_n = 80;
     uint64_t before = g_sig_recomp;
     const uint64_t zero_sig = rp_tex_fact_sig(zero, 8, 7, 80);
-    expect(graphics_high_fact_sig(0) == zero_sig && graphics_high_fact_sig(1) == zero_sig, "zero high slots match facts");
+    expect(graphics_high_fact_sig(&rp_S, 0) == zero_sig && graphics_high_fact_sig(&rp_S, 1) == zero_sig, "zero high slots match facts");
     expect(g_sig_recomp - before == 1, "zero high slots share one fact calculation");
     rp_S.tex[0][39] = 19;
     rp_S.img[0][7] = 27;
     uint64_t high[8] = {0};
     high[7] = 27;
-    expect(graphics_high_fact_sig(0) == rp_tex_fact_sig(high, 8, 7, 80), "high image takes precedence at slot 7");
+    expect(graphics_high_fact_sig(&rp_S, 0) == rp_tex_fact_sig(high, 8, 7, 80), "high image takes precedence at slot 7");
     before = g_sig_recomp;
     rp_S.tex[0][39] = 25;
-    expect(graphics_high_fact_sig(0) == rp_tex_fact_sig(high, 8, 7, 80) && g_sig_recomp == before, "shadowed high tex stays cached");
+    expect(graphics_high_fact_sig(&rp_S, 0) == rp_tex_fact_sig(high, 8, 7, 80) && g_sig_recomp == before, "shadowed high tex stays cached");
     rp_S.img[0][7] = 0;
     high[7] = 25;
-    expect(graphics_high_fact_sig(0) == rp_tex_fact_sig(high, 8, 7, 80) && g_sig_recomp == before + 1, "tex reappears after image clears");
+    expect(graphics_high_fact_sig(&rp_S, 0) == rp_tex_fact_sig(high, 8, 7, 80) && g_sig_recomp == before + 1, "tex reappears after image clears");
     rp_S.tex[0][39] = 0;
     before = g_sig_recomp;
-    expect(graphics_high_fact_sig(0) == zero_sig && g_sig_recomp == before, "return to zero shares cached facts");
+    expect(graphics_high_fact_sig(&rp_S, 0) == zero_sig && g_sig_recomp == before, "return to zero shares cached facts");
     rp_S.tex_base = 0;
-    expect(graphics_high_fact_sig(0) == rp_tex_fact_sig(zero, 8, 0, 80) && g_sig_recomp == before + 1, "zero cache checks pool base");
+    expect(graphics_high_fact_sig(&rp_S, 0) == rp_tex_fact_sig(zero, 8, 0, 80) && g_sig_recomp == before + 1, "zero cache checks pool base");
     rp_S.tex_pool_n = 9;
-    expect(graphics_high_fact_sig(0) == rp_tex_fact_sig(zero, 8, 0, 9) && g_sig_recomp == before + 2, "zero cache checks pool size");
+    expect(graphics_high_fact_sig(&rp_S, 0) == rp_tex_fact_sig(zero, 8, 0, 9) && g_sig_recomp == before + 2, "zero cache checks pool size");
     shader_input_sig_advance_registry();
-    expect(graphics_high_fact_sig(0) == rp_tex_fact_sig(zero, 8, 0, 9) && g_sig_recomp == before + 3, "zero cache checks registry generation");
+    expect(graphics_high_fact_sig(&rp_S, 0) == rp_tex_fact_sig(zero, 8, 0, 9) && g_sig_recomp == before + 3, "zero cache checks registry generation");
     rp_S.tex_base = 7;
     rp_S.tex_pool_n = 80;
     before = g_sig_recomp;
     for (int slot = 0; slot < 32; slot++) {
         uint64_t expected = rp_tex_fact_sig(rp_S.tex[0], 32, 7, 80);
-        expect(combined_fact_sig(0) == expected, "combined cache agrees with full fact computation");
+        expect(combined_fact_sig(&rp_S, 0) == expected, "combined cache agrees with full fact computation");
         rp_S.tex[0][slot] = UINT64_C(1) << 20;
         expected = rp_tex_fact_sig(rp_S.tex[0], 32, 7, 80);
-        expect(combined_fact_sig(0) == expected, "combined cache sees low-ID zero nonzero handle");
-        expect(combined_fact_sig(0) == expected, "combined cache repeated hit");
+        expect(combined_fact_sig(&rp_S, 0) == expected, "combined cache sees low-ID zero nonzero handle");
+        expect(combined_fact_sig(&rp_S, 0) == expected, "combined cache repeated hit");
     }
     expect(g_sig_recomp - before == 33, "combined equality checks each of the 32 slots");
 }
@@ -101,7 +101,7 @@ static uint64_t input_sig_reference(const struct rp_shader_req *q,
     uint64_t hash = 1469598103934665603ull;
 #define ADD(value) (hash = (hash ^ (uint64_t)(value)) * 1099511628211ull)
     ADD(prog_epoch_reval_on() ? 0 : s2a_source_epoch()); ADD(stages); ADD(rp_S.chmask.mask); ADD(q->prim);
-    ADD(adv_blend_fact(q)); ADD(q->rt_count);
+    ADD(adv_blend_fact(&rp_S, q)); ADD(q->rt_count);
     for (int i = 0; i < 8; i++) ADD(q->rt_format[i]);
     for (unsigned st = 0; st < RP_PROG_STAGES; st++) if (stages & (1u << st)) {
         uint64_t key;
@@ -190,7 +190,7 @@ static void check_input(void) {
         rp_S.tex[st][128 + i] = (n & 1) ? (UINT64_C(1) << 20) : 0;
         rp_tex_sep_gen[st]++;
         for (int with_facts = 0; with_facts <= 1; with_facts++) {
-            const uint64_t actual = input_sig(&q, &pc, stages, keys, with_facts, 0);   // 非规范键分支：逐字段与旧顺序一致
+            const uint64_t actual = input_sig(&rp_S, &q, &pc, stages, keys, with_facts, 0);   // 非规范键分支：逐字段与旧顺序一致
             expect(actual == input_sig_reference(&q, &pc, stages, with_facts), "input digest exactly matches prior field order");
         }
     }

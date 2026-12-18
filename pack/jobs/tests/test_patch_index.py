@@ -123,6 +123,21 @@ class CaseTests(unittest.TestCase):
         self.assertEqual(patch_index.fix_case("x/b.zip", data, tree), "x/b.zip")                                     # 对不上照本地
         self.assertEqual(patch_index.fix_case("x/b.zip", data, None), "x/b.zip")
 
+    def test_true_paths_from_local_git_without_network(self):
+        # 12-18：上游真实文件树先读本地镜像的 git 对象，不经 gh（补丁整理 512 秒里 443 秒在逐仓等 gh api）。
+        #   期望手写：git 内容号 = sha1("blob <长度>\0" + 内容)；路径大小写照提交里记的（Some Game），子模块与目录不算；
+        #   不是 git 检出 + S2A_PATCH_INDEX_NO_GH=1 → None（不联网、按本地路径）
+        import subprocess
+        r = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, r, True)
+        (r / "Some Game").mkdir(); (r / "Some Game/a.zip").write_bytes(b"zip"); (r / "b.txt").write_bytes(b"hello\n")
+        g = lambda *a: subprocess.run(["git", "-C", str(r), "-c", "user.name=t", "-c", "user.email=t@localhost", *a], check=True, capture_output=True, text=True).stdout
+        g("init", "-q"); g("add", "-A"); g("commit", "-q", "-m", "x"); head = g("rev-parse", "HEAD").strip()
+        with unittest.mock.patch.object(patch_index.subprocess, "run", wraps=subprocess.run) as run:
+            tree = patch_index.true_paths("o/r", head, str(r))
+        self.assertEqual(tree, {hashlib.sha1(b"blob 3\0zip").hexdigest(): ["Some Game/a.zip"], hashlib.sha1(b"blob 6\0hello\n").hexdigest(): ["b.txt"]})
+        self.assertFalse(any(c.args and c.args[0] and c.args[0][0] == "gh" for c in run.call_args_list))   # 没走 gh
+        self.assertIsNone(patch_index.true_paths("o/r", head, tempfile.gettempdir()))   # 不是 git 检出、不联网 → None
+
 
 class PatchPackTests(unittest.TestCase):
     """统一包（tools/patch_pack.py）：按程序号 / 构建号分包、条目字节同上游、汇总库 JSON 拆成按构建号的金手指、同输入同输出"""

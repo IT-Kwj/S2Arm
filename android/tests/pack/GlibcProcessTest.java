@@ -38,6 +38,11 @@ public final class GlibcProcessTest {
         check(want.equals(got), what + "：" + got + (want.equals(got) ? "" : "（期望 " + want + "）"));
     }
 
+    /** waitFor 等满 DRAIN_MS 仍有进程占着输出管道时打的那行（GlibcProcess.waitFor） */
+    static boolean drainWaited(Lines l) {
+        synchronized (l.all) { return l.all.stream().anyMatch(x -> x.contains("仍有进程占着输出管道")); }
+    }
+
     static final class Lines implements GlibcProcess.LineSink {
         final List<String> all = Collections.synchronizedList(new ArrayList<>());
 
@@ -182,7 +187,8 @@ public final class GlibcProcessTest {
         int rc3 = top.waitFor();
         long ms = (System.nanoTime() - t0) / 1_000_000;
         eq(sig.sent, List.of("STOP -200", "KILL -200"), "对顶层进程组先停再杀、旁支 300 不动、重复取消只做一次");
-        check(top.cancelled() && rc3 != 0 && ms < GlibcProcess.DRAIN_MS, "取消后很快返回（" + ms + " ms，rc=" + rc3 + "）");
+        // 「很快返回」按事件判：没走排空等待 = 输出里没有 waitFor 等满 DRAIN_MS 才打的那行；用时只打印（墙钟上限负载一高就误红）
+        check(top.cancelled() && rc3 != 0 && !drainWaited(out3), "取消后不走排空等待（" + ms + " ms，rc=" + rc3 + "）");
         second.cancel();
         second.waitFor();
         GlibcProcess third = again.start(new Lines(), new Rec());
@@ -206,12 +212,13 @@ public final class GlibcProcessTest {
         bare.inherited = inh;
         bare.proc = noProc;
         Rec sig4 = new Rec();
-        GlibcProcess p4 = bare.start(new Lines(), sig4);
+        Lines out4 = new Lines();
+        GlibcProcess p4 = bare.start(out4, sig4);
         t0 = System.nanoTime();
         p4.cancel();
         int rc4 = p4.waitFor();
         ms = (System.nanoTime() - t0) / 1_000_000;
-        check(sig4.sent.isEmpty() && rc4 != 0 && ms < GlibcProcess.DRAIN_MS, "没有 /proc：只结束顶层（" + ms + " ms，rc=" + rc4 + "）");
+        check(sig4.sent.isEmpty() && rc4 != 0 && !drainWaited(out4), "没有 /proc：只结束顶层、不走排空等待（" + ms + " ms，rc=" + rc4 + "）");
 
         // ⑧ 进程数兜底：顶层 500（组 500），组员 501 / 502（502 已被 init 收养，仍在组里），别的组 600–603 不算
         GlibcProcess.Command capped = GlibcProcess.command(env, bash, "-c", "capped").env("SLEEP", "30").processCap(2);

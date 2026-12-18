@@ -445,8 +445,10 @@ namespace ARMeilleure.CodeGen.Arm64
 
             if (rm.Kind == OperandKind.Constant && rm.Value == 0)
             {
+                // FCMP/FCMPE <n>, #0.0: the Rm field is should-be-zero. Encoding Rn there is CONSTRAINED UNPREDICTABLE;
+                // Apple cores ignore it, HiSilicon cores raise UNDEFINED (SIGILL whenever Rn is not register 0).
                 instruction |= 0b1000;
-                rm = rn;
+                rm = Operand.Factory.Register(0, RegisterType.Vector, rn.Type);
             }
 
             context.Assembler.WriteInstructionRm16NoRet(instruction, rn, rm);

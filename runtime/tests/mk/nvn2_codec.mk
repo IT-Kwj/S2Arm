@@ -8,15 +8,19 @@
 NATIVE_TEST_OWN += nvn2_codec
 ifeq ($(S2A_UNAME),Darwin)
 .PHONY: native-test-nvn2_codec
-native-test-nvn2_codec:
+# 编译这一份单测，$(1) = 输出路径（本组出 t_nvn2_codec；runtime/tests/mk/nvn_timing.mk 另出 t_nvn2_codec_timing，和本组并行不写同一个文件）
+define NVN2_CODEC_BUILD
 	@mkdir -p $(BUILD)/tests
 	vpxlib= && \
 	if [ "$(S2A_VPX_EFF)" != 0 ]; then vpxlib=$$(bash services/vpx/build.sh osx-arm64 | tail -1); else vpxlib=$$(bash services/vpx/build_stub.sh osx-arm64 | tail -1); fi && [ -f "$$vpxlib" ] && \
 	dav1d= && \
 	if [ "$(S2A_DAV1D_EFF)" != 0 ]; then dav1d=$$(bash services/dav1d/build.sh osx-arm64 | tail -1) && [ -f "$$dav1d" ]; fi && \
-	$(CC) $(CFLAGS) $(NATIVE_INC) -fobjc-arc -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/host -o $(BUILD)/tests/t_nvn2_codec \
+	$(CC) $(CFLAGS) $(NATIVE_INC) -fobjc-arc -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/host -o $(1) \
 	  graphics/nvn/tests/t_nvn2_codec.c graphics/nvn/gfx/nvn/nvn2_codec.c graphics/nvn/gfx/nvn/nvn2_vi.c graphics/nvn/gfx/nvn/nvn2.c graphics/nvn/gfx/tex/nvn_deswizzle.c graphics/nvn/gfx/nvn/nvn_tex.c "$$vpxlib" $${dav1d:+"$$dav1d"} $(call S2A_WEAK_U,nvntest) \
 	  -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation
+endef
+native-test-nvn2_codec:
+	$(call NVN2_CODEC_BUILD,$(BUILD)/tests/t_nvn2_codec)
 	timeout 60 $(BUILD)/tests/t_nvn2_codec
 TEST_TARGETS += native-test-nvn2_codec
 endif

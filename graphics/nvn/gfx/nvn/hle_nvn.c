@@ -1555,6 +1555,21 @@ static int shader_bytes_readable(uint64_t a, uint64_t n) {
         return 0; }
     return 1;
 }
+// 同 shader_bytes_readable、不记红：探控制段该拷多长时用（读不了是常态分支，不是错）
+static int shader_bytes_ok(uint64_t a, uint64_t n) {
+    if (a < 0x10000 || !nvn_host_readable(a, n)) return 0;
+    return !(s2a_mem_mapped && !s2a_mem_mapped(a, n) && !pages_readable(a, n));
+}
+// 控制段按自身长度可读（D-P3D5，12-18）：头 0x24 字节（NVN2 魔数 / 版本、Switch 1 +0x20 自描述长度都在里面）可读，再按自身长度核——NVN2 至少 0xd8（nvn2.h：0xd8 / 0xe0），
+//   Switch 1 按 nvn_key_ctl_len（0x760..0x880，SDK 10 的 3D World 有 0x850）。原先一律按 0x880 核：控制段离映射末尾不到 0x880 就报「读不了、阶段缺失」、不自持。
+//   诊断 9862 份里 64 份有这行红：Switch 2 的控制段一份挨一份排（相隔 0x1c0），末尾几份离映射末尾不到 0x880（11 款以上，红行与「控制段读不了」逐条对上）；
+//   Switch 1 两款的 0x850 控制段正好贴着映射末尾（0x7f380ff7b0 + 0x850 = 0x7f38100000）。*v2 回是不是 NVN2 控制段（可传 NULL）
+static int ctl_readable(const void *control, int *v2) {
+    uint64_t a = (uint64_t)(uintptr_t)control; int n2 = 0, ok = 0;
+    if (shader_bytes_readable(a, 0x24)) { n2 = nvn2_on() && nvn2_ctl(control); ok = shader_bytes_readable(a, n2 ? NVN2_CTL_MIN : nvn_key_ctl_len(control)); }
+    if (v2) *v2 = n2;
+    return ok;
+}
 // sha256(ctl[0, nctl) ‖ code[0, ncode))[:8]（code 为 NULL 只哈希控制段）
 static void keys_sha(const void *ctl, uint32_t nctl, const void *code, uint32_t ncode, uint8_t out[8]) {
     uint8_t md[CC_SHA256_DIGEST_LENGTH]; CC_SHA256_CTX hc; CC_SHA256_Init(&hc);
@@ -1572,10 +1587,11 @@ static int keys_hash(const NVNshaderData *sd, int mapped, uint8_t out[8]) {
     // S2Arm: a control pointer that is no user address (above 2^47: Diablo III once had float data here, 0x3f80000000000000, and crashed reading it) is reported with the
     // program's state and not read; the stage then has no key and is reported missing from the map instead of crashing
     if ((uint64_t)(uintptr_t)sd->control >= (1ull << 47)) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) LOG("【红】 shader control section pointer %p is not an address (code %#llx): the program object was overwritten", sd->control, (unsigned long long)sd->data); return 0; }
-    if (!shader_bytes_readable((uint64_t)(uintptr_t)sd->control, 0x880)) { static _Atomic int nc; if (atomic_fetch_add(&nc, 1) < 8) LOG("【红】 shader control section %p is not readable: no key, the stage is reported missing", sd->control); return 0; }
+    int v2 = 0;   // 按控制段自身长度核可读（ctl_readable，D-P3D5）
+    if (!ctl_readable(sd->control, &v2)) { static _Atomic int nc; if (atomic_fetch_add(&nc, 1) < 8) LOG("【红】 shader control section %p is not readable: no key, the stage is reported missing", sd->control); return 0; }
     // Switch 2 (NVN2 control section, nvn2.h): the key rule of nvn2_key. Keyed at the first use (prog_key, mapped = 0), never at SetShaders: on Pokopia 4 of 6 code areas hashed at
     //   SetShaders differed from the code at the first draw (pokopia-native, MIT)
-    if (nvn2_on() && nvn2_ctl(sd->control)) {
+    if (v2) {
         if (mapped) return 0;
         uint32_t n2 = nvn2_code_len(sd->control);
         if (sd->data && n2 && n2 < (1u << 24) && !shader_bytes_readable(sd->data, n2)) { static _Atomic int n2r; if (atomic_fetch_add(&n2r, 1) < 8) LOG("【红】 shader code area %#llx +%#x is not readable (NVN2 control %p): no key, the stage is reported missing", (unsigned long long)sd->data, n2, sd->control); return 0; }
@@ -1705,7 +1721,7 @@ int prog_key(const prog_t *p, unsigned st, uint8_t key[8]) {
         //   不等就记为处理过、不交（之后每次绘制不再重算）
         uint8_t live[8];
         if (memcmp(k->key[st], zero, 8) && !reg_seen(v)) {
-            int ok = a && a < (1ull << 47) && shader_bytes_readable(a, 0x880) && p->sd[st].data && shader_bytes_readable(p->sd[st].data, 0x34)
+            int ok = a && a < (1ull << 47) && ctl_readable(p->sd[st].control, NULL) && p->sd[st].data && shader_bytes_readable(p->sd[st].data, 0x34)
                      && !(nvn2_on() && nvn2_ctl(p->sd[st].control)) && prog_key_live(p, st, live) && !memcmp(live, k->key[st], 8);
             static _Atomic uint64_t n_ok, n_skip; uint64_t c = atomic_fetch_add(ok ? &n_ok : &n_skip, 1) + 1;
             if (!(c & (c - 1))) LOG("[nvn] 快照恢复后首用补登记首遇现编：补交 %llu 支、字节对不上不交 %llu 支", (unsigned long long)atomic_load(&n_ok), (unsigned long long)atomic_load(&n_skip));
@@ -1781,7 +1797,9 @@ static uint32_t ctl_hold_len(const NVNshaderData *sd, int keyed) {
     if (!sd->control || (uint64_t)(uintptr_t)sd->control >= (1ull << 47)) return 0;
     uint64_t a = (uint64_t)(uintptr_t)sd->control;
     if (nvn2_on() && shader_bytes_readable(a, 8) && nvn2_ctl(sd->control)) return prog_ctl_bytes(sd->control, 1);
-    return !keyed && shader_bytes_readable(a, 0x880) ? 0x880 : 0;
+    if (keyed) return 0;
+    if (shader_bytes_ok(a, 0x880)) return 0x880;   // 常态照旧整 0x880
+    return ctl_readable(sd->control, NULL) ? nvn_key_ctl_len(sd->control) : 0;   // 贴着映射末尾的短控制段（D-P3D5）只拷自身长度，ctl_intern 补零到 0x880
 }
 NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData *sd) {
     prog_t *o = (prog_t *)p;
@@ -4417,11 +4435,11 @@ __attribute__((weak)) int dm_thermal_now(void) { return -1; }   // Strong defini
 __attribute__((weak)) int dm_low_power_now(void) { return 0; }   // Low Power Mode (iOS front_ios.m); off on the Mac
 // Per-frame ring for the long-frame log (GPU time only arrives 8 frames late, so store first and judge later)
 #define LFN 16
-typedef struct { uint64_t f; double fr, nv, t_s, make_ms, up_mb, up_ms, sw_ms, sc_ms; unsigned pso, lib, up, rup; char stl[1024]; } lf_rec;   // sw / sc: submit wall / submit-thread CPU; stl: upload stall breakdown (nvn_be_stall_take)
+typedef struct { uint64_t f; double fr, nv, t_s, make_ms, up_mb, up_ms, sw_ms, sc_ms, src_ms, sp_ms[4]; unsigned pso, lib, up, rup, src; char stl[1024]; } lf_rec;   // sw / sc: submit wall / submit-thread CPU; src: shader libraries compiled from source on the render path (nvn_helper.h, normal run 0); stl: upload stall breakdown (nvn_be_stall_take)
 __attribute__((weak)) void nvn_be_stall_take(char *out, size_t n) { if (n) out[0] = 0; }   // Upload stall breakdown for the long-frame line; strong definition in the Metal backend (nvn_mtl.m), none on Android: empty
 static lf_rec g_lf[LFN];
 __attribute__((weak)) void dm_longframe_note(const char *what) { LOG("[longframe] %s", what); }   // Default (graphics unit tests); the strong definition in the host's diag.c adds scene context and writes perf.txt
-extern void nvn_be_create_ns(uint64_t *lib_ns, uint64_t *pso_ns); extern uint64_t nvn_be_upload_bytes(void); extern void nvn_be_pkg_stats(uint64_t *uploads, uint64_t *reuploads);
+extern void nvn_be_create_ns(uint64_t *lib_ns, uint64_t *pso_ns); extern void nvn_be_src_compile_stats(uint64_t *sub_n, uint64_t *sub_ns, uint64_t *all_n); extern uint64_t nvn_be_upload_bytes(void); extern void nvn_be_pkg_stats(uint64_t *uploads, uint64_t *reuploads);
 static const char *const g_tname[6] = {"frame time", "frame work", "NVN submit+present", "GPU", "translation layer recording", "translation layer submit"};
 static void tpush(int k, double v) { g_tw[k][g_tn[k]++ % TWIN] = v; }
 static int dcmp(const void *a, const void *b);
@@ -5093,18 +5111,26 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         // Accounting: number of synchronous creations on the submit thread this frame + a timestamp on the same clock as UIMSG (offline, frames are split into front end / loading / in-run by the loading screen intervals)
         static uint64_t plib, ppso; uint64_t lib_, pso_; nvn_be_create_stats(&lib_, &pso_);
         trow(f, "@lib_new", (double)(lib_ - plib)); trow(f, "@pso_new", (double)(pso_ - ppso));
+        // Shader libraries compiled from MSL source on the render path this frame (helpers with no offline library / prewarm, game shaders on the submit thread; nvn_helper.h): normal run 0
+        static uint64_t psrc, psrc_ns; uint64_t src_, src_ns_, src_all_; nvn_be_src_compile_stats(&src_, &src_ns_, &src_all_);
+        trow(f, "@src_sub", (double)(src_ - psrc)); trow(f, "@src_sub_ms", (src_ns_ - psrc_ns) / 1e6);
         {   // long-frame log: this frame's items are first recorded into the ring; whether to print is decided 8 frames later, once the GPU time has arrived (see below)
             static uint64_t plns, ppns, pup, prup, pub; uint64_t lns, pns, up, rup, ub; nvn_be_create_ns(&lns, &pns); nvn_be_pkg_stats(&up, &rup); ub = nvn_be_upload_bytes();
             lf_rec *r = &g_lf[f % LFN]; r->f = f; r->fr = fr; r->nv = nv; r->t_s = (now_ns() - g_t0_ns) / 1e9; r->pso = (unsigned)(pso_ - ppso); r->lib = (unsigned)(lib_ - plib);
+            r->src = (unsigned)(src_ - psrc); r->src_ms = (src_ns_ - psrc_ns) / 1e6; psrc = src_; psrc_ns = src_ns_;
             nvn_be_stall_take(r->stl, sizeof r->stl); r->make_ms = ((lns - plns) + (pns - ppns)) / 1e6; r->up = (unsigned)(up - pup); r->rup = (unsigned)(rup - prup); r->up_mb = (ub - pub) / 1048576.0; r->up_ms = up_ms;
             plns = lns; ppns = pns; pup = up; prup = rup; pub = ub;
-            if (r->pso || r->lib || r->up) atomic_store(&g_frame_hitch, 2);   // 档位梯子（runtime/src/qladder.c）：这一帧有首遇现编 / 首传贴图，记到它和下一次上屏
+            if (r->pso || r->lib || r->up || r->src) atomic_store(&g_frame_hitch, 2);   // 档位梯子（runtime/src/qladder.c）：这一帧有首遇现编 / 首传贴图，记到它和下一次上屏
         }
         plib = lib_; ppso = pso_;
         trow(f, "@t_s", (now_ns() - g_t0_ns) / 1e9);
         trow(f, "@drawable_ms", nvn_be_drawable_ns_take() / 1e6);
         uint64_t sw = atomic_exchange(&g_sub_wall_ns, 0); g_cpath[f % 16].f = f; g_cpath[f % 16].t = t0 - sw;
         uint64_t sc = atomic_exchange(&g_sub_cpu_ns, 0); g_lf[f % LFN].sw_ms = sw / 1e6; g_lf[f % LFN].sc_ms = sc / 1e6;
+#if defined(__ANDROID__) || defined(__OHOS__)
+        { extern void rp_lf_split_take(uint64_t out[4]) __attribute__((weak));   // 回放层（graphics/nvn/replay/rp_draw.c）：提交线程逐项墙钟，长帧行的「submit split」
+          uint64_t sp[4] = {0}; if (rp_lf_split_take) rp_lf_split_take(sp); for (int k = 0; k < 4; k++) g_lf[f % LFN].sp_ms[k] = sp[k] / 1e6; }
+#endif
         trow(f, "@sub_wall_ms", sw / 1e6); trow(f, "@sub_cpu_ms", sc / 1e6); trow(f, "@sub_instr", (double)atomic_exchange(&g_sub_instr, 0));
     } else atomic_store(&g_nvn_ns, 0);
     g_acq_wait_ns = g_pq_wait_ns = 0;
@@ -5120,9 +5146,12 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
 #endif
           static double ef = 16.7, eg = 8; int lf = !idle_paced && r->fr > 20.0 && r->fr > 1.4 * ef, lg = !idle_paced && g > 16.7 && g > 1.3 * eg;
           if (!idle_paced && r->f == f - 8) { ef += ((r->fr < 3 * ef ? r->fr : 3 * ef) - ef) / 16; eg += ((g < 3 * eg ? g : 3 * eg) - eg) / 16; }
-          if (on && r->f == f - 8 && f - 8 > 0 && (lf || lg)) { char b[2048];
-              snprintf(b, sizeof b, "frame %llu (%.2f s) whole frame %.1f ms, submit+present %.1f ms, GPU %.1f ms; new pipelines %u + shader libraries %u, %.1f ms in all; texture uploads %u first + %u re-uploads, %.1f MB / %.1f ms; submit wall %.1f ms cpu %.1f ms; stages %s",
-                       (unsigned long long)r->f, r->t_s, r->fr, r->nv, g, r->pso, r->lib, r->make_ms, r->up, r->rup, r->up_mb, r->up_ms, r->sw_ms, r->sc_ms, r->stl[0] ? r->stl : "-");
+          if (on && r->f == f - 8 && f - 8 > 0 && (lf || lg)) { char b[2048], spl[200] = "";
+              const double sps = r->sp_ms[0] + r->sp_ms[1] + r->sp_ms[2] + r->sp_ms[3];
+              if (sps > 0) snprintf(spl, sizeof spl, "; submit split: programs %.1f ms, gfx pipelines %.1f ms, compute pipelines %.1f ms, waiting %.1f ms, other %.1f ms",
+                                    r->sp_ms[0], r->sp_ms[1], r->sp_ms[2], r->sp_ms[3], r->sw_ms - sps);
+              snprintf(b, sizeof b, "frame %llu (%.2f s) whole frame %.1f ms, submit+present %.1f ms, GPU %.1f ms; new pipelines %u + shader libraries %u, %.1f ms in all; compiled from source on the render path %u (%.1f ms, normal 0); texture uploads %u first + %u re-uploads, %.1f MB / %.1f ms; submit wall %.1f ms cpu %.1f ms; stages %s%s",
+                       (unsigned long long)r->f, r->t_s, r->fr, r->nv, g, r->pso, r->lib, r->make_ms, r->src, r->src_ms, r->up, r->rup, r->up_mb, r->up_ms, r->sw_ms, r->sc_ms, r->stl[0] ? r->stl : "-", spl);
               // Visibility: during the time a long frame "comes out late", what stays on screen is the previous frame; if the previous frame was a loading screen (or this frame itself is one), all the player sees is the loading screen staying a bit longer, with no motion interrupted
               dm_longframe_note(b); } }
         uint64_t g0, g1; if (frame_rec() && nvn_be_gpu_span(f - 8, &g0, &g1)) { trow(f - 8, "@gpu_beg_ms", (g0 - g_t0_ns) / 1e6); trow(f - 8, "@gpu_end_ms", (g1 - g_t0_ns) / 1e6); } }
@@ -5689,7 +5718,7 @@ typedef struct { const uint8_t *phys; uint64_t gen; } vpte;
 // One per virtual pool, allocated at Initialize and freed at Finalize. run: the runs of consecutive physical memory, grown as needed (a texture's pool usually has 1–3; Monster Hunter Rise's heap hundreds)
 struct vpool { const pool_t *pool; uint8_t *base; uint64_t len, size, top; int nrun; struct vrun { uint64_t lo, hi; const uint8_t *phys; } *run; vpte **pt;
     struct vlog_ent { uint64_t off, len; } *log; _Atomic uint64_t nlog;   // 映射变更日志（马车世界缺口 ①，照上游参考实现（MIT）hle_nvn.c vlog）：每次映射请求 [off, off + len) 进环（VLOG_N），nlog 是总条数；有人问才建（nvn_sparse_log_seq）
-    int nsh, csh; struct vshb { uint64_t off, len, stamp; uint8_t *mem; } *sh;   // copies (see vsh_*): virtual offset and length, dirty stamp of the last fill, host memory (its replay buffer owns it)
+    int nsh, csh; struct vshb { uint64_t off, len, stamp; uint8_t *mem; int view; } *sh;   // copies and views (see vsh_*): virtual offset and length, dirty stamp of the last fill, host bytes at off (its replay buffer owns them); view: remapped physical pages, not a copy
     _Atomic uint64_t gen; uint64_t id;   // gen：本池最近一次映射请求的全局代号（vpt_set）；id：建池序号（全局递增，池对象地址复用时区分新旧池）。GPU 写的稀疏贴图按它们跟映射（nvn_mtl.m gstex_*）
 };   // base: the pool's address (a number, no host memory behind it); len: its share of the window (size rounded up to 2 MB); top: highest mapped end so far (logged per 128 MB)
 // Where the virtual pools are found: by pool pointer in a hash table (texture lookups ask per texture whether its pool is one: nvn_sparse_pool), by address in an array sorted by base
@@ -5782,14 +5811,16 @@ static void vpool_release(const pool_t *o) {
     vp_lock(); struct vpool *v = vpool_of(o);
     if (v) { vpool_unpublish(v);
         for (int k = 0; k < v->nrun; k++) nvn_be_pool_del(v->base + v->run[k].lo);
-        for (int i = 0; i < v->nsh; i++) { nvn_be_pool_del(v->base + v->sh[i].off + 1); atomic_fetch_sub(&g_vsh_bytes, v->sh[i].len); }   // a copy's memory goes with its replay buffer
+        for (int i = 0; i < v->nsh; i++) { nvn_be_pool_del(v->base + v->sh[i].off + 1); if (!v->sh[i].view) atomic_fetch_sub(&g_vsh_bytes, v->sh[i].len); }   // a copy's / view's memory goes with its replay buffer
         for (uint64_t l = 0; l < (v->size + (2u << 20) - 1) >> 21; l++) free(v->pt[l]);
         free(v->pt); free(v->run); free(v->sh); free(v->log); free(v); }
     vp_unlock();
 }
 // A run's registration with the replay: an alias of the physical pool's buffer over [base + lo, base + hi). It finds none when the physical memory is no registered pool or crosses the
 //   chunks of one longer than a Metal buffer may be (nvn_be_pool_add): a buffer there then gets a copy (nvn_sparse_shadow)
+static int vview_at(const struct vpool *v, uint64_t lo, uint64_t hi);   // below (vsh_*)
 static void vrun_reg(struct vpool *v, const struct vrun *r) {
+    if (vview_at(v, r->lo, r->hi) >= 0) return;   // inside a view: the view is this run's only entry (#2696: two entries over one address resolved writes and reads to different memory)
     if (nvn_be_pool_alias((uint64_t)(uintptr_t)v->base + r->lo, r->hi - r->lo, (uint64_t)(uintptr_t)r->phys)) return;
     static _Atomic uint64_t n; uint64_t k = atomic_fetch_add(&n, 1) + 1;
     if (k <= 4 || !(k & (k - 1))) LOG("【黄】 virtual pool %p: run %#llx+%#llx (physical %p) is in no single registered pool: buffers there read a copy (%llu so far)",
@@ -5835,20 +5866,88 @@ static void vpt_set(struct vpool *v, uint64_t voff, uint64_t size, const uint8_t
 //   address lookup, nvn_host_ptr for host reads): a pool only textures use pays nothing. Every page of the range must be mapped; past it the copy runs on to the last mapped page up to
 //   what the lookup wants (a binding found by its first byte gets its whole range), unmapped pages in between read 0. Kept current: a CPU write to a physical page behind it is caught by the dirty tracker and refilled at the next queue submit (vsh_sync); a mapping
 //   request over it drops it (the next use sees the new mapping). Not carried back: a GPU write into it stays in the copy. Caller holds g_vp_mu throughout
+// Views (#2696, a large 3D game: a compute shader writes indirect arguments into a 10 MB binding over 3 runs of separate 4 MB physical pools; the indirect draws look the arguments up
+//   by their own address, which hit a run's alias of the physical pool: the shader had written into a copy, the draws read the physical pages, the ground and the characters went undrawn).
+//   On the Switch a virtual pool is GPU page tables: one GPU address is one physical page, whoever writes or reads it. So a binding spanning runs first gets a view instead of a copy:
+//   host address space with the physical pages behind its runs remapped into it in order (vm_remap, shared: no bytes copied, a GPU or CPU write is in the physical page), one Metal buffer
+//   over it. It covers whole runs (grown to every run it touches, merged with every view it meets), and the runs it covers have no entry of their own while it stands (vrun_reg): every
+//   address in it resolves to the view alone, so a write and a later read through any address in it are the same Metal object (Metal orders work by object) and the same memory.
+//   Possible when each host page (16 KB) of it has one physical host page behind it: every run's physical address at the same offset in a host page as its virtual one, and a run
+//   boundary inside the view on a host page. Otherwise a copy as before. A mapping request over a view or next to it drops it (its runs get their entries back, vsh_drop)
 enum { VSH_CAP_MB = 256 };   // past it a buffer at such an address stays unaddressable (red)
 static int vsh_at(const struct vpool *v, uint64_t lo, uint64_t hi) { for (int i = 0; i < v->nsh; i++) if (lo >= v->sh[i].off && hi <= v->sh[i].off + v->sh[i].len) return i; return -1; }
+static int vview_at(const struct vpool *v, uint64_t lo, uint64_t hi) { for (int i = 0; i < v->nsh; i++) if (v->sh[i].view && lo >= v->sh[i].off && hi <= v->sh[i].off + v->sh[i].len) return i; return -1; }
 static void vsh_fill(struct vpool *v, struct vshb *s) {   // protect the physical pages first, then stamp, then copy: a write before the copy is in it, one after it is newer than the stamp
     for (uint64_t o = 0; o < s->len; o += 0x1000) { const vpte *e = vpt_get(v, s->off + o); if (e && e->phys) nvn_dirty_protect(e->phys, 0x1000); }
     s->stamp = nvn_dirty_now();
     for (uint64_t o = 0; o < s->len; o += 0x1000) { const vpte *e = vpt_get(v, s->off + o); if (e && e->phys) memcpy(s->mem + o, e->phys, 0x1000); else memset(s->mem + o, 0, 0x1000); }
 }
-static void vsh_drop(struct vpool *v, uint64_t lo, uint64_t hi) {   // copies [lo, hi) overlaps go
-    int j = 0;
+static void vsh_drop(struct vpool *v, uint64_t lo, uint64_t hi) {   // copies [lo, hi) overlaps go; views it overlaps or touches go (a run next to the request can join the new run: vrun_set)
+    int j = 0; uint64_t glo[64], ghi[64]; int ng = 0;
     for (int i = 0; i < v->nsh; i++) {
-        if (v->sh[i].off + v->sh[i].len <= lo || v->sh[i].off >= hi) { v->sh[j++] = v->sh[i]; continue; }
-        nvn_be_pool_del(v->base + v->sh[i].off + 1); atomic_fetch_sub(&g_vsh_bytes, v->sh[i].len);
+        struct vshb *s = &v->sh[i];
+        if (s->view ? s->off + s->len < lo || s->off > hi : s->off + s->len <= lo || s->off >= hi) { v->sh[j++] = *s; continue; }
+        nvn_be_pool_del(v->base + s->off + 1);
+        if (!s->view) atomic_fetch_sub(&g_vsh_bytes, s->len);
+        else if (ng < 64) { glo[ng] = s->off; ghi[ng] = s->off + s->len; ng++; }
     }
     v->nsh = j;
+    for (int g = 0; g < ng; g++) for (int k = 0; k < v->nrun; k++) if (v->run[k].lo >= glo[g] && v->run[k].hi <= ghi[g]) vrun_reg(v, &v->run[k]);   // the view's runs stand for themselves again
+}
+// A view of [lo, hi) (see above): → 1 with *mem the host bytes at lo, *hl the length of the remapped host range (from lo's host page), *skew lo's offset in it; 0 when a host page of it has
+//   no single physical host page behind it, a page is unmapped, or the remapping fails
+static int vview_make(struct vpool *v, uint64_t lo, uint64_t hi, uint8_t **mem, uint64_t *hl, uint64_t *skew) {
+    uint64_t pg = (uint64_t)getpagesize(), a0 = lo & ~(pg - 1), a1 = (hi + pg - 1) & ~(pg - 1), n = (a1 - a0) / pg;
+    uintptr_t *src = malloc(n * sizeof *src); if (!src) return 0;
+    for (uint64_t k = 0; k < n; k++) {
+        uint64_t q = a0 + k * pg, b = q > lo ? q : lo, e = q + pg < hi ? q + pg : hi; src[k] = 0;
+        for (uint64_t o = b & ~0xFFFull; o < e; o += 0x1000) {
+            const vpte *t = vpt_get(v, o); if (!t || !t->phys) { free(src); return 0; }
+            uintptr_t s0 = (uintptr_t)t->phys - (uintptr_t)(o - q);
+            if ((s0 & (pg - 1)) || (src[k] && src[k] != s0)) { free(src); return 0; }
+            src[k] = s0;
+        }
+    }
+    vm_address_t h = 0;
+    if (vm_allocate(mach_task_self(), &h, (vm_size_t)(a1 - a0), VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { free(src); return 0; }
+    for (uint64_t k = 0; k < n; ) {   // consecutive host pages with consecutive physical pages behind them: one remapping
+        uint64_t m = 1; while (k + m < n && src[k + m] == src[k] + m * pg) m++;
+        vm_address_t d = h + (vm_address_t)(k * pg); vm_prot_t cur, max;
+        kern_return_t kr = vm_remap(mach_task_self(), &d, (vm_size_t)(m * pg), 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)src[k], FALSE, &cur, &max, VM_INHERIT_NONE);
+        // the physical pages may be write-protected right now (dirty tracking of the pool): the protection is the mapping's, the view's own mapping is read-write
+        if (kr == KERN_SUCCESS) kr = vm_protect(mach_task_self(), d, (vm_size_t)(m * pg), FALSE, VM_PROT_READ | VM_PROT_WRITE);
+        if (kr != KERN_SUCCESS) {
+            static _Atomic int said; if (!atomic_fetch_add(&said, 1)) LOG("【黄】 virtual pool %p: the view of %#llx+%#llx could not remap physical %p (%d): buffers there read a copy (first case)", (const void *)v->pool, (unsigned long long)lo, (unsigned long long)(hi - lo), (void *)src[k], kr);
+            vm_deallocate(mach_task_self(), h, (vm_size_t)(a1 - a0)); free(src); return 0; }
+        k += m;
+    }
+    free(src); *mem = (uint8_t *)h + (lo - a0); *hl = a1 - a0; *skew = lo - a0; return 1;
+}
+// The view standing for [lo, hi): grown to whole runs and merged with the views it meets; → its index, -1 when none can be made (the caller makes a copy)
+static int vview_cover(struct vpool *v, uint64_t lo, uint64_t hi) {
+    for (int ch = 1; ch; ) { ch = 0;
+        for (int k = 0; k < v->nrun; k++) if (v->run[k].lo < hi && lo < v->run[k].hi) { if (v->run[k].lo < lo) { lo = v->run[k].lo; ch = 1; } if (v->run[k].hi > hi) { hi = v->run[k].hi; ch = 1; } }
+        for (int i = 0; i < v->nsh; i++) if (v->sh[i].view && v->sh[i].off < hi && lo < v->sh[i].off + v->sh[i].len) {
+            if (v->sh[i].off < lo) { lo = v->sh[i].off; ch = 1; } if (v->sh[i].off + v->sh[i].len > hi) { hi = v->sh[i].off + v->sh[i].len; ch = 1; } } }
+    int nr = 0; for (int k = 0; k < v->nrun; k++) nr += v->run[k].lo >= lo && v->run[k].hi <= hi;
+    if (nr < 2) return -1;   // one run: its alias already is the one entry (a binding past its end reads what lies there: a copy as before)
+    uint8_t *mem; uint64_t hl, skew;
+    if (!vview_make(v, lo, hi, &mem, &hl, &skew)) return -1;
+    if (!nvn_be_pool_add_at((uint64_t)(uintptr_t)v->base + lo, hi - lo, mem - skew, hl, skew, v->base + lo + 1)) {   // the replay buffer owns the range from here, on failure too
+        LOG("【红】 virtual pool %p: the view of %#llx+%#llx could not be registered: buffers there read a copy", (const void *)v->pool, (unsigned long long)lo, (unsigned long long)(hi - lo)); return -1; }
+    // what it stands for goes: copies and views inside it, the entries of its runs (registered first, so every address in it resolves at every moment)
+    int j = 0;
+    for (int i = 0; i < v->nsh; i++) { struct vshb *s = &v->sh[i];
+        if (s->off + s->len <= lo || s->off >= hi) { v->sh[j++] = *s; continue; }
+        nvn_be_pool_del(v->base + s->off + 1); if (!s->view) atomic_fetch_sub(&g_vsh_bytes, s->len); }
+    v->nsh = j;
+    for (int k = 0; k < v->nrun; k++) if (v->run[k].lo >= lo && v->run[k].hi <= hi) nvn_be_pool_del(v->base + v->run[k].lo);
+    if (v->nsh == v->csh) { int c = v->csh ? 2 * v->csh : 16; struct vshb *t = realloc(v->sh, (size_t)c * sizeof *t); if (!t) die("virtual pool copy table allocation failed"); v->sh = t; v->csh = c; }
+    v->sh[v->nsh] = (struct vshb){lo, hi - lo, 0, mem, 1};
+    static _Atomic uint64_t made; uint64_t k = atomic_fetch_add(&made, 1) + 1;
+    if (k <= 4 || !(k & (k - 1))) LOG("[nvn] virtual pool %p: %#llx+%#llx spans %d runs of different physical memory: one view of their physical pages stands for them (%llu made)",
+                                      (const void *)v->pool, (unsigned long long)lo, (unsigned long long)(hi - lo), nr, (unsigned long long)k);
+    return v->nsh++;
 }
 // → index of a copy holding [o, o+n), made here when none does; -1 when a page of it has nothing mapped behind it (on hardware the GPU faults there) or no copy can be made
 static int vsh_cover(struct vpool *v, uint64_t o, uint64_t n, uint64_t want) {
@@ -5860,6 +5959,7 @@ static int vsh_cover(struct vpool *v, uint64_t o, uint64_t n, uint64_t want) {
     for (uint64_t q = lo; q < hi; q += 0x1000) { const vpte *e = vpt_get(v, q); if (e && e->phys) { if (q + 0x1000 > last) last = q + 0x1000; } else if (q < must) return -1; }
     hi = last;
     int i = vsh_at(v, lo, hi); if (i >= 0) return i;
+    if ((i = vview_cover(v, lo, hi)) >= 0) return i;
     if (atomic_load(&g_vsh_bytes) + (hi - lo) > ((uint64_t)VSH_CAP_MB << 20)) {
         static _Atomic int said; if (!atomic_fetch_add(&said, 1)) LOG("【红】 virtual pool %p: a copy of %#llx+%#llx would take copies past %d MB: the buffer stays unaddressable (first case)", (const void *)v->pool, (unsigned long long)lo, (unsigned long long)(hi - lo), VSH_CAP_MB);
         return -1; }
@@ -5867,9 +5967,9 @@ static int vsh_cover(struct vpool *v, uint64_t o, uint64_t n, uint64_t want) {
     uint8_t *mem = mmap(NULL, ml, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     if (mem == MAP_FAILED) { LOG("【红】 virtual pool %p: no memory for a copy of %#llx+%#llx (errno %d): a buffer there stays unaddressable", (const void *)v->pool, (unsigned long long)lo, (unsigned long long)(hi - lo), errno); return -1; }
     if (v->nsh == v->csh) { int c = v->csh ? 2 * v->csh : 16; struct vshb *t = realloc(v->sh, (size_t)c * sizeof *t); if (!t) die("virtual pool copy table allocation failed"); v->sh = t; v->csh = c; }
-    struct vshb *s = &v->sh[v->nsh]; *s = (struct vshb){lo, hi - lo, 0, mem}; vsh_fill(v, s);
+    struct vshb *s = &v->sh[v->nsh]; *s = (struct vshb){lo, hi - lo, 0, mem, 0}; vsh_fill(v, s);
     // registered under its address + 1 (a run's key is its address: unmapping one never drops the other); the replay buffer owns the memory from here, on failure too
-    if (!nvn_be_pool_add_at((uint64_t)(uintptr_t)v->base + lo, hi - lo, mem, ml, v->base + lo + 1)) { LOG("【红】 virtual pool %p: the copy of %#llx+%#llx could not be registered: a buffer there stays unaddressable", (const void *)v->pool, (unsigned long long)lo, (unsigned long long)(hi - lo)); return -1; }
+    if (!nvn_be_pool_add_at((uint64_t)(uintptr_t)v->base + lo, hi - lo, mem, ml, 0, v->base + lo + 1)) { LOG("【红】 virtual pool %p: the copy of %#llx+%#llx could not be registered: a buffer there stays unaddressable", (const void *)v->pool, (unsigned long long)lo, (unsigned long long)(hi - lo)); return -1; }
     v->nsh++; uint64_t tot = atomic_fetch_add(&g_vsh_bytes, hi - lo) + (hi - lo);
     static _Atomic uint64_t made; uint64_t k = atomic_fetch_add(&made, 1) + 1;
     if (k == 1 || k % 1000 == 0) LOG("[nvn] virtual pool %p: %#llx+%#llx spans virtual pages of different physical memory: buffers read a copy of it filled from the page table (%llu made, %llu KB alive; GPU writes there stay in the copy)",
@@ -5880,7 +5980,7 @@ static void vsh_sync(void) {   // queue submit: refill the copies whose physical
     if (!atomic_load_explicit(&g_vsh_bytes, memory_order_relaxed)) return;
     vp_lock();
     for (size_t k = 0; k < g_nvpa; k++) { struct vpool *v = g_vpa[k];
-        for (int i = 0; i < v->nsh; i++) { int dirty = 0;
+        for (int i = 0; i < v->nsh; i++) { int dirty = 0; if (v->sh[i].view) continue;   // a view is the physical pages themselves
             for (uint64_t q = v->sh[i].off; q < v->sh[i].off + v->sh[i].len && !dirty; q += 0x1000) { const vpte *e = vpt_get(v, q); dirty = e && e->phys && nvn_dirty_since(e->phys, 0x1000, v->sh[i].stamp); }
             if (dirty) vsh_fill(v, &v->sh[i]); } }
     vp_unlock();

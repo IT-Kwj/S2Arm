@@ -4,7 +4,7 @@
 // 公开 NVN 接口 → 独立上屏线程 → 整帧 GPU 回读；均匀灰色与块线性布局无关。
 #import <Foundation/Foundation.h>
 #include "nvn_protos.h"
-#include "host_stubs.h"
+#include "../tools/host_stubs.h"
 #include <dispatch/dispatch.h>
 #include <unistd.h>
 #include <sched.h>

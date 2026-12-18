@@ -154,6 +154,11 @@ def _romfs_image(path):
     return im
 
 
+def image_spans(image):
+    """镜像文件 → {镜像内相对路径: (绝对偏移, 长度)}：要按数据偏移顺序读的调用方用（同 _read_heads_image 的偏移来源；元数据同进程只解析一次）"""
+    return _romfs_image(os.fspath(image)).files()
+
+
 def _load_image(path):
     d = Path(__file__).resolve().parents[3] / "pack"
     if not (d / "romfs_img.py").is_file():

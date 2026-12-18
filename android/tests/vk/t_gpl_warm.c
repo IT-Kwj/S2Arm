@@ -31,6 +31,10 @@ extern void nvn_gpu_vk_test_set_max_dyn_ubo(uint32_t limit);
 extern void nvn_gpu_vk_test_set_eds_clip_neg1(int on);
 
 enum { PAIR_N = 50, CONC_N = 32 };
+// Midflight close: each worker goes round the PAIR_N pairs until close stops it (STOPPED), at most this many calls.
+// Repeat calls are cache hits (~0.1 ms), so the cap is a backlog no scheduling delay of the closing thread works off
+// first; a close that waited for the backlog instead of refusing new calls is caught by "calls begun at close < cap".
+enum { MIDFLIGHT_CALLS = PAIR_N * 2000 };
 
 static uint64_t g_sig;
 
@@ -322,7 +326,8 @@ cleanup:
 struct conc_arg {
     int tid;
     int is_demand;
-    int count;
+    int count;   // calls to make
+    int keys;    // distinct shader pairs (count > keys: go round them again, mostly cache hits)
     nvn_gpu_shader *vs;
     nvn_gpu_shader *fs;
     _Atomic int *started;
@@ -334,7 +339,8 @@ static void *conc_worker(void *raw) {
     struct conc_arg *a = raw;
     for (int step = 0; step < a->count; ++step) {
         // Interleave order per thread so all 4 threads collide heavily on the SAME keys!
-        const int idx = (a->tid & 1) ? (a->count - 1 - step) : ((step * 7 + a->tid) % a->count);
+        const int k = step % a->keys;
+        const int idx = (a->tid & 1) ? (a->keys - 1 - k) : ((k * 7 + a->tid) % a->keys);
         atomic_fetch_add(a->started, 1);
         nvn_gpu_err err = {0};
         if (a->is_demand) {
@@ -378,7 +384,7 @@ static void run_concurrency(const char *shader_dir) {
     struct conc_arg args[4];
     for (int t = 0; t < 4; ++t) {
         args[t] = (struct conc_arg){
-            .tid = t, .is_demand = (t == 3), .count = CONC_N,
+            .tid = t, .is_demand = (t == 3), .count = CONC_N, .keys = CONC_N,
             .vs = vs, .fs = fs, .started = &started, .errors = &errors, .stopped_cnt = &stopped_cnt,
         };
         CHECK(pthread_create(&th[t], NULL, conc_worker, &args[t]) == 0, "spawn worker %d", t);
@@ -430,7 +436,7 @@ static void run_midflight_close(const char *shader_dir) {
     struct conc_arg args[3];
     for (int t = 0; t < 3; ++t) {
         args[t] = (struct conc_arg){
-            .tid = t, .is_demand = 0, .count = PAIR_N,
+            .tid = t, .is_demand = 0, .count = MIDFLIGHT_CALLS, .keys = PAIR_N,
             .vs = vs, .fs = fs, .started = &started, .errors = &errors, .stopped_cnt = &stopped_cnt,
         };
         CHECK(pthread_create(&th[t], NULL, conc_worker, &args[t]) == 0, "spawn midflight worker %d", t);
@@ -440,12 +446,19 @@ static void run_midflight_close(const char *shader_dir) {
     const uint64_t t0 = mono_ms();
     nvn_gpu_err err = {0};
     CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "midflight nvn_gpu_close: %s", err.why);
+    const int at_close = atomic_load(&started);   // warm calls begun by the time close returned
     for (int t = 0; t < 3; ++t) pthread_join(th[t], NULL);
+    const int at_join = atomic_load(&started);
     const uint64_t dt_ms = mono_ms() - t0;
-    printf("GPL_WARM_MIDFLIGHT_CLOSE join_ms=%llu errors=%d stopped=%d\n",
-           (unsigned long long)dt_ms, atomic_load(&errors), atomic_load(&stopped_cnt));
+    printf("GPL_WARM_MIDFLIGHT_CLOSE join_ms=%llu started_at_close=%d started_after_close=%d of %d errors=%d stopped=%d\n",
+           (unsigned long long)dt_ms, at_close, at_join - at_close, 3 * MIDFLIGHT_CALLS, atomic_load(&errors),
+           atomic_load(&stopped_cnt));
     CHECK(atomic_load(&errors) == 0, "midflight close worker errors=%d", atomic_load(&errors));
-    CHECK(dt_ms < 1000ull, "midflight close + worker join exceeded 1s (%llu ms)", (unsigned long long)dt_ms);
+    // Judged by counts, not "close + join < 1 s" (load made that go red; join_ms above is only printed):
+    //   close refuses new warm calls and waits only for the ones in flight, so it returns long before the
+    //   backlog of 3 x MIDFLIGHT_CALLS is worked off, and afterwards each worker starts at most one more call (STOPPED).
+    CHECK(at_close < 3 * MIDFLIGHT_CALLS, "close waited for the whole backlog (%d of %d warm calls begun)", at_close, 3 * MIDFLIGHT_CALLS);
+    CHECK(at_join - at_close <= 3, "workers kept starting warm calls after close returned (%d more)", at_join - at_close);
     CHECK(nvn_gpu_vk_gpl_pre_seen(NULL) == 0, "gpl_pre_seen must reset to 0 after close");
 
 cleanup:

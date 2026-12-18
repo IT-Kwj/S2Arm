@@ -21,3 +21,13 @@ need_verdict '^Android shutdown shutdown-new-thread-parked: [1-9][0-9]* assertio
 #   起局被启动校验拦下才发现），接进来让整套真跑
 need_verdict '^Actual resource consumers resource-control: [1-9][0-9]* assertions passed;' timeout 20 "$dotnet" "$art/bin/AndroidRuntime.Tests/release/AndroidRuntime.Tests.dll" resource-control
 need_verdict '^Actual resource consumers resource-romfs: [1-9][0-9]* assertions passed;' timeout 20 "$dotnet" "$art/bin/AndroidRuntime.Tests/release/AndroidRuntime.Tests.dll" resource-romfs
+# 真 HorizonHost 服务线程起局失败 / 取消 / 截止 / 就绪竞争（HorizonStartupTests，主机夹具）：原先写好了却没有调用方，接进来让整套真跑。
+#   场景里注入的服务异常会打「【红】Horizon 服务 … 入口/清理异常」「Android session failed」，是按设计的，夹在负对照标记里不进门禁红步摘要
+echo "【负对照开始】horizon-* 场景注入服务异常"
+#   场景名从 HorizonStartupTests.cs 里取（新写的场景自动有调用方，不再出现「写好了没人跑」）
+scenarios=$(grep -o '"horizon-[a-z-]*"' "$root/android/core-runtime/tests/HorizonStartupTests.cs" | tr -d '"' | sort -u)
+[ "$(printf '%s\n' "$scenarios" | grep -c .)" -ge 8 ] || { echo "🔴 horizon-* 场景只取到 $(printf '%s\n' "$scenarios" | grep -c .) 个（期望 ≥ 8）：$scenarios"; exit 1; }
+for scenario in $scenarios; do
+    need_verdict "^Actual Horizon startup ${scenario}: [1-9][0-9]* assertions passed;" timeout 120 "$dotnet" "$art/bin/AndroidRuntime.Tests/release/AndroidRuntime.Tests.dll" "$scenario"
+done
+echo "【负对照结束】"

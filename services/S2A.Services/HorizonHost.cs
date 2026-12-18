@@ -181,7 +181,13 @@ namespace S2A.Services
                 try
                 {
                     if (handler == null) _ready.Wait();
-                    else _ready.Wait(cancellation.Token);
+                    else
+                    {
+                        _ready.Wait(cancellation.Token);
+                        // Wait(token) 正常返回只说明事件已置位，不说明没取消：线程已在等、先取消再 Ready()，醒来时 ManualResetEventSlim 先看 IsSet
+                        //   就返回 true、不抛。停局先于分发器就绪时绝不能进服务入口（horizon-before-ready 场景在门禁偶发红之根），这里补核一次
+                        cancellation.Token.ThrowIfCancellationRequested();
+                    }
                     NativeSyscall.RegisterServiceThread(token);
                     using S2AThreadContext ctx = new(token);
                     ctx.Bind();

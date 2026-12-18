@@ -109,6 +109,7 @@ void s2a_cpatch_aspect(double A);
 struct cp_ad { module_t *m; _Atomic uint64_t *slot; char *spec; int bit, en, on; char side; };
 static struct cp_ad *g_ad; static int g_nad, g_cad;
 static pthread_mutex_t g_ad_lock = PTHREAD_MUTEX_INITIALIZER;
+static void rel_reset(void);   // 重定位槽缓存（见 s2a_cpatch_data_writes 前）
 static double g_aspect = 16.0 / 9.0; static _Atomic int g_ad_on;   // 当前画幅；有份自适应补丁正开着（上屏层据此按画幅铺满）
 #define CP_R (16.0 / 9.0)
 // 「@x4」= 渲染宽度（整数）：高按手机口径 CP_RES_H（= pack/cpatch.py PHONE_H），宽 = 高 × 当前画幅、取偶（自适应满屏把各份补丁写死的 PC 渲染尺寸统一成这个，11-13）
@@ -140,6 +141,7 @@ void s2a_cpatch_session_reset(void) {
     for (int i = 0; i < g_nfx; i++) free(g_fx[i].spec);
     free(g_fx); g_fx = NULL; g_nfx = g_cfx = 0; g_fx_aspect = 0;
     pthread_mutex_unlock(&g_ad_lock);
+    rel_reset();
     for (int i = 0; i < g_nfu; i++) free(g_fu[i].spec);
     memset(g_fu, 0, sizeof g_fu); g_nfu = g_nfud = 0; atomic_store(&g_nfps, 0); atomic_store(&g_tier_ok, 0); g_fps_target = 0; g_fps_on = -1; g_fps_want = 0;
     memset(g_slotm, 0, sizeof g_slotm); g_nslotm = 0; g_fl30 = 0;
@@ -158,6 +160,64 @@ static int hex_digit(char c) {
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
     return -1;
 }
+// 重定位槽（D-SV9B 12-18）：模块动态表 RELA / JMPREL / RELR 指向的 8 字节槽。原游戏的补丁（pchtxt / IPS）打在 NSO 文件映像上、在 rtld 重定位之前，
+//   落在重定位槽上的字节随即被重定位改写，补丁写了等于没写。我方装载时的写入（统一重定位之前，loader.c）同样被盖掉，
+//   但运行中按画幅开关模板（s2a_cpatch_aspect / fx_select）在重定位之后写，就把重定位好的指针改坏：一款 2D 动作解谜游戏 1.0.1 的宽屏补丁在 main+0x16b10d8 写 NOP（d503201f），
+//   那是一张虚表的第 8 项，窄模板运行中开了约 9 秒后虚调用跳到 基址高位 | d503201f 崩（SIGBUS）；关模板写回的「原值」是文件里的加数，同样改坏。
+//   按原游戏语义：重定位槽里的字节归重定位，不核原值、不写，装载前后一致。
+struct cp_rel { const module_t *m; uint64_t *off; size_t n; struct cp_rel *next; };
+static struct cp_rel *g_rel; static pthread_mutex_t g_rel_lock = PTHREAD_MUTEX_INITIALIZER;
+static void rel_reset(void) {
+    pthread_mutex_lock(&g_rel_lock);
+    while (g_rel) { struct cp_rel *n = g_rel->next; free(g_rel->off); free(g_rel); g_rel = n; }
+    pthread_mutex_unlock(&g_rel_lock);
+}
+static int u64_cmp(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
+// 走一遍动态表的三类重定位：out 为空只数槽数，否则依次填槽偏移（相对 m->base）；表越出模块映像的不认（同 loader.c relocate / relr_apply 的解码）
+static size_t rel_walk(const module_t *m, uint64_t *out) {
+    uint64_t rela = 0, relasz = 0, jmprel = 0, pltsz = 0, relr = 0, relrsz = 0; size_t n = 0;
+    for (const Elf64_Dyn *d = m->dyn; d && d->d_tag; d++) switch (d->d_tag) {
+        case 7: rela = d->d_un.d_ptr; break; case 8: relasz = d->d_un.d_val; break;          // DT_RELA / DT_RELASZ
+        case 23: jmprel = d->d_un.d_ptr; break; case 2: pltsz = d->d_un.d_val; break;        // DT_JMPREL / DT_PLTRELSZ
+        case 36: relr = d->d_un.d_ptr; break; case 35: relrsz = d->d_un.d_val; break;        // DT_RELR / DT_RELRSZ
+    }
+    uint64_t tab[2] = {rela, jmprel}, sz[2] = {relasz, pltsz};
+    for (int t = 0; t < 2; t++) {
+        if (!sz[t] || tab[t] > m->size || sz[t] > m->size - tab[t]) continue;
+        const Elf64_Rela *r = (const Elf64_Rela *)(m->base + tab[t]);
+        for (uint64_t i = 0; i < sz[t] / sizeof *r; i++) {
+            unsigned type = (unsigned)(r[i].r_info & 0xffffffffu);
+            if (!type) continue;   // R_AARCH64_NONE
+            if (out) out[n] = r[i].r_offset; n++;
+        }
+    }
+    if (relrsz && relr <= m->size && relrsz <= m->size - relr) {
+        const uint64_t *e = (const uint64_t *)(m->base + relr); uint64_t where = 0; int have = 0;
+        for (uint64_t i = 0; i < relrsz / 8; i++) {
+            if (!(e[i] & 1)) { where = e[i]; if (out) out[n] = where; n++; where += 8; have = 1; }
+            else if (have) { for (int b = 1; b < 64; b++) if (e[i] >> b & 1) { if (out) out[n] = where + (uint64_t)(b - 1) * 8; n++; } where += 63 * 8; }
+        }
+    }
+    return n;
+}
+static const struct cp_rel *rel_slots(const module_t *m) {
+    pthread_mutex_lock(&g_rel_lock);
+    struct cp_rel *r = g_rel; while (r && r->m != m) r = r->next;
+    if (!r) {
+        r = calloc(1, sizeof *r); if (!r) die("重定位槽表分配失败");
+        r->m = m; r->n = rel_walk(m, NULL);
+        if (r->n) { r->off = malloc(r->n * sizeof *r->off); if (!r->off) die("重定位槽表分配失败（%zu 槽）", r->n); rel_walk(m, r->off); qsort(r->off, r->n, sizeof *r->off, u64_cmp); }
+        r->next = g_rel; g_rel = r;
+    }
+    pthread_mutex_unlock(&g_rel_lock);
+    return r;
+}
+// 字节 off 落在某个重定位槽 [槽, 槽 + 8) 里
+static int rel_hit(const struct cp_rel *r, uint64_t off) {
+    size_t lo = 0, hi = r->n;   // 找最后一个 ≤ off 的槽
+    while (lo < hi) { size_t mid = lo + (hi - lo) / 2; if (r->off[mid] <= off) lo = mid + 1; else hi = mid; }
+    return lo && off - r->off[lo - 1] < 8;
+}
 // 数据写入「偏移:原字节:新字节」逐段：0 只核完整格式 / 范围 / 原值，1 写新值，2 写回原值。
 //   新字节写成「@<式><字节数>」= 按当前画幅算（见上 cp_ad）；偏移写成「k<槽>」（原字节空）= 本模块键页的槽（16–2047），写回原值 = 写 0
 // 先用 mode 0 核完整份，再允许写入或登记 follow；不截断长 spec、不在部分校验后写前半份。
@@ -165,6 +225,7 @@ int s2a_cpatch_data_writes(module_t *m, const char *spec, int mode);
 static int data_writes(module_t *m, const char *spec, int mode) { return s2a_cpatch_data_writes(m, spec, mode); }
 // 补丁包 [data] 段（patch_data.c）复用同一写入：范围 = 代码段末页之后到键页前，先 mode 0 全核再 mode 1 写
 int s2a_cpatch_data_writes(module_t *m, const char *spec, int mode) {
+    const struct cp_rel *rs = rel_slots(m); size_t onrel = 0;   // 落在重定位槽上的字节数（归重定位，见上）
     for (const char *t = spec; *t; ) {
         if (*t == ' ') { t++; continue; }
         const char *a = strchr(t, ':'), *b = a ? strchr(a + 1, ':') : NULL;
@@ -191,6 +252,7 @@ int s2a_cpatch_data_writes(module_t *m, const char *spec, int mode) {
             for (int i = 0; i < n; i++) {
                 int oh = hex_digit(a[1 + 2 * i]), ol = hex_digit(a[2 + 2 * i]); if (oh < 0 || ol < 0) return -1;
                 uint8_t o = (uint8_t)(oh * 16 + ol);
+                if (rel_hit(rs, off + i)) { onrel++; continue; }
                 if (!mode && m->base[off + i] != o) return -1;
                 if (mode) m->base[off + i] = mode == 1 ? nb[i] : o;
             }
@@ -213,11 +275,13 @@ int s2a_cpatch_data_writes(module_t *m, const char *spec, int mode) {
             int vh = hex_digit(b[1 + 2 * i]), vl = hex_digit(b[2 + 2 * i]);
             if (oh < 0 || ol < 0 || vh < 0 || vl < 0) return -1;
             uint8_t o = (uint8_t)(oh * 16 + ol), v = (uint8_t)(vh * 16 + vl);
+            if (rel_hit(rs, off + i)) { onrel++; continue; }
             if (!mode && m->base[off + i] != o) return -1;
             if (mode) m->base[off + i] = mode == 1 ? v : o;
         }
         t = e;
     }
+    if (!mode && onrel) LOG("社区补丁 %s：%zu 字节落在重定位槽上，按原游戏语义归重定位（不核原值、不写）", m->name, onrel);
     return 0;
 }
 // 每条社区补丁这一局的实际结果（11-13 维护者：确保打进去的补丁生效、玩家看得见）：<文档根>/cpatch_status.tsv，每行「编号<TAB>状态<TAB>实测」，

@@ -391,16 +391,21 @@ int main(void) { @autoreleasepool {
         printf("%s ⑨ 宽屏一遍（2346×1080 目标、64 笔）：每笔 tex_mtl %.2f 次（共 %llu）、读回整张存储指纹 %016llx（改前同一单测编出应同）\n", bad > bad9 ? "✗" : "✓", g_e9_per,
                (unsigned long long)g_e9_tex, (unsigned long long)g_e9_hash); }
     {   // ⑬ #640：一次提交里同一页排了很多条内联更新时，每次查常量块都把整条链走完（每次绘制一遍，链越积越长，一帧数秒）：超过 PEND_SINCE_MAX 回 -1（不做影子、结束渲染遍），没超照常全收。
-        //    期望按语义手写：100 条全在 [P, P+256) 里 → 回 100；20000 条（> 8192）→ 回 -1（修前回 20000），查一次 < 5 ms
+        //    期望按语义手写：100 条全在 [P, P+256) 里 → 回 100；20000 条（> 8192）→ 回 -1（修前回 20000）；
+        //    走链在第 8193 步就停：20000 条与 8193 条两次查询的指令数相当（同 ② 按指令数判，不量墙钟；12-17 墙钟上限普查：原判「查一次 < 5 ms」），
+        //    走完整条链再回 -1 的写法 20000 条约是 8193 条的 2.4 倍 → 判 < 1.5 倍
         int bad11 = bad; uint64_t P = 0x7f0000100000ull;
         pend_reset(); for (int i = 0; i < 100; i++) pend_add(P + (uint64_t)(i % 16) * 16, 16, 1);
         int n100 = pend_since(P, P + 256, 0, g_ubp_idx);
         CHECK(n100 == 100, "⑬ 同页 100 条：pend_since 回 %d（应 100）", n100);
+        pend_reset(); for (int i = 0; i < 8193; i++) pend_add(P + (uint64_t)(i % 16) * 16, 16, 1);
+        uint64_t t0 = instr(); int nmid = pend_since(P, P + 256, 0, g_ubp_idx); uint64_t imid = instr() - t0;
         pend_reset(); for (int i = 0; i < 20000; i++) pend_add(P + (uint64_t)(i % 16) * 16, 16, 1);
-        uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); int nbig = pend_since(P, P + 256, 0, g_ubp_idx); uint64_t dt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
-        CHECK(nbig == -1 && dt < 5000000ull, "⑬ 同页 20000 条：pend_since 回 %d（应 -1）、用时 %.3f ms（应 < 5 ms）", nbig, dt / 1e6);
+        t0 = instr(); int nbig = pend_since(P, P + 256, 0, g_ubp_idx); uint64_t ibig = instr() - t0;
+        CHECK(nmid == -1 && nbig == -1 && ibig < imid * 3 / 2, "⑬ 同页 8193 / 20000 条：pend_since 回 %d / %d（应 -1 / -1）、指令 %llu / %llu（20000 条应 < 8193 条的 1.5 倍）",
+              nmid, nbig, (unsigned long long)imid, (unsigned long long)ibig);
         pend_reset();
-        printf("%s ⑬ 同页 100 条回 %d、20000 条回 %d（%.3f ms）\n", bad > bad11 ? "✗" : "✓", n100, nbig, dt / 1e6); }
+        printf("%s ⑬ 同页 100 条回 %d、20000 条回 %d（指令 %llu，8193 条 %llu）\n", bad > bad11 ? "✗" : "✓", n100, nbig, (unsigned long long)ibig, (unsigned long long)imid); }
     {   // ⑭ #41 补充根修与负对照：
         //   (1) 在途提交的内联常量写（ifw_put）不拒绝未命中缓存的部分影子 ubp_get（由 ifw_get 叠回），但 CPU 读仍通过 gw_pending_fence 等它，非 ifw 写（gw_put）仍拒绝 ubp_get；
         //   (2) > 256 KB（SBW_PAGES = 64）的大存储写进 g_sbw_wide / g_gw_wide，20 段 4 MB（合计 20,480 页 > SBW_N）不溢出 g_sbw_over / g_gw_all，

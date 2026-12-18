@@ -49,7 +49,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from cs_pipelines import container, lib_functions, single_fn_lib, tt_command, tt_env, run_tt, clone, put_same, sdk_tool, win_args, WIN, win_tool, TOOL_STOP, TOOL_WHY   # 同一套库读法与 metal-tt 调法
+import cs_pipelines   # 超时上限读模块上的现值（TT_TIMEOUT）
+from cs_pipelines import container, lib_functions, single_fn_lib, tt_command, tt_env, run_tt, MemGate, tt_timed_out, mark_timeout, clone, put_same, sdk_tool, win_args, WIN, win_tool, TOOL_STOP, TOOL_WHY   # 同一套库读法与 metal-tt 调法
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'tools'))
 from pool_workers import cores   # 核数 / 进程池路数唯一来源（tools/pool_workers.py，#1332）
@@ -279,6 +280,24 @@ def main():
                 if not sp.is_file(): sp.write_bytes(data)
             return sp, 's' + sh, consts[fn], True
 
+        gate, loc = MemGate('base', a.cache), {}
+
+        def fns_at(key, kind):
+            """库段的函数表与段长，按段在库里的位置记（批库一段被上百个键共用：同一段只读一次）；读不出 → ({}, 段长)"""
+            r = lib.records.get((int(key, 16), kind))
+            if not r: return {}, 0
+            if r[1:] not in loc:
+                try: loc[r[1:]] = lib_functions(lib.read(int(key, 16), kind)), r[2]
+                except (ValueError, struct.error): loc[r[1:]] = {}, r[2]
+            return loc[r[1:]]
+
+        def job_bytes(job):
+            """这一对交给 metal-tt 的位码字节（顶点 + 片元；函数取不出单独模块的按整段）：只用来排序和估内存"""
+            v, f, entry, fname = job
+            (vf, vn), (ff, fn_) = fns_at(v, K_BP), fns_at(f, K_B)
+            ve = f's{v[:16]}_{entry}' if f's{v[:16]}_{entry}' in vf else entry
+            return (vf[ve][2] if ve in vf else vn) + (ff[fname][2] if fname in ff else fn_)
+
         def cached(vid, entry, vc, fid, fname, fc):
             """一条基础管线的缓存文件（没给 --cache 返回 None）"""
             if not a.cache: return None
@@ -307,10 +326,12 @@ def main():
                                           'libraries': [{'label': n, 'path': x[0].name if WIN else str(x[0])} for n, x in (('LV', vl), ('LF', fl))],
                                           'function_descriptors': fdd, 'pipeline_descriptors': {'render_pipeline_descriptors': [pipe]}}))
             tmp = work / f'{stem}.bin'
+            nb = vl[0].stat().st_size + fl[0].stat().st_size
             for n in range(6):
-                rc, text = run_tt(argv0 + tv + [flag, f'{a.os}.0', str(script), '-o', str(tmp)], env, work / f'{stem}.log')
+                rc, text = gate.run(nb, lambda: run_tt(argv0 + tv + [flag, f'{a.os}.0', str(script), '-o', str(tmp)], env, work / f'{stem}.log'))
                 if rc == 0 or n == 5 or 'No available translator' not in text: break
                 time.sleep(0.2 * (n + 1) + random.random() * 0.2)
+            if rc == 124: mark_timeout(cf)   # 编满上限被杀：记下，下次同键不再白等（cs_pipelines 超时记账）
             if rc or not tmp.is_file() or not tmp.stat().st_size:
                 return (rc, 'metal-tt', text.strip().splitlines()[-1][:160] if text.strip() else '无输出')
             if pack:
@@ -328,6 +349,8 @@ def main():
             cf = cached(vi[0], entry, vi[1], fi[0], fname, fi[1]) if vi and fi else None
             if cf and cf.is_file() and cf.stat().st_size:   # 先查缓存：命中就不包单函数库（包不成按整段的，键同样能算出、同样先查）
                 clone(cf, path(job)); os.utime(cf); return 'hit', sum(1 for x in (vi, fi) if x[0][0] == 's')
+            if tt_timed_out(cf):   # 同键上次编满上限被杀：这次不编，不随包、设备上首遇现编
+                os.utime(cf.with_suffix('.t')); return 'skip', 0
             vl, fl = fn_lib(v, K_BP, entry), fn_lib(f, K_B, fname)
             whole = sum(1 for x in (vl, fl) if x and x[3])
             if not vl or not fl:
@@ -354,33 +377,39 @@ def main():
                 clone(wlib, warm_files[1]); warm = '1 份' + ('（缓存命中）' if r == 'hit' else '')
                 used = sum(x.stat().st_size for x in warm_files)
         tk = Ticker('直连库·拉取基础管线', len(jobs))   # 按对计
+        order = sorted(jobs, key=lambda job: gate.est(job_bytes(job)))   # 小的先编、大的排后：大片元在出包顺序里常挨着，按预算错开，小的不被它们挡住
+        loc.clear()
         with ThreadPoolExecutor(max(1, a.j)) as ex:   # 全装：plan 出的对全部并行编
-            fut = {ex.submit(one, job): job for job in jobs}
+            fut = {ex.submit(one, job): job for job in order}
             for f in as_completed(fut): res[fut[f]] = f.result(); tk.step()   # 按完成先后计：一对编一分多钟时，按提交顺序取会让计数停在它前面（界面看着像卡住）
         for job in jobs:   # 没编成的不留同名旧文件
-            if isinstance(res[job][0], tuple): path(job).unlink(missing_ok=True)
+            if isinstance(res[job][0], tuple) or res[job][0] == 'skip': path(job).unlink(missing_ok=True)
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    stat = {'hit': 0, 'built': 0, 'whole': 0}
+    stat = {'hit': 0, 'built': 0, 'whole': 0, 'skip': 0}
     fail = []
     for job in jobs:
         r, whole = res[job]; stat['whole'] += whole
         if isinstance(r, tuple): fail.append(job[:2] + r)
         else: stat[r] += 1
-    ok = len(jobs) - len(fail)
+    ok = len(jobs) - len(fail) - stat['skip']
     if TOOL_STOP.is_set():   # 工具级（cs_pipelines.TOOL_LEVEL）：只报一句，不逐对列
         print(f'【黄】拉取基础管线这一步停了：这台的 Metal 工具出不了这个目标（{TOOL_WHY[0] if TOOL_WHY else "?"}），其余对没再试', file=sys.stderr)
+    if stat['skip']:
+        print(f'【黄】拉取基础管线 {stat["skip"]} 对同输入、同工具版本上次编满 {cs_pipelines.TT_TIMEOUT} 秒被杀，这次不再编（不随包，设备上首遇现编）', file=sys.stderr)
     for v, f, rc, who, why in ([] if TOOL_STOP.is_set() else fail[:8]):
         print(f'【黄】拉取基础管线 {v} × {f} 没编成（{who}，退出 {rc}）：{why}', file=sys.stderr)
+    for x in (gate.line('拉取基础管线') if jobs else []):
+        print(x, file=sys.stderr if x.startswith('【黄】') else sys.stdout)
     how = '逐对 lzfse 压缩' if pack else '原样不压'
     pair_bytes = sum(path(job).stat().st_size for job in jobs if path(job).is_file())
     used += pair_bytes
     print(f'{head}，出 {ok} 对（缓存命中 {stat["hit"]}、现编 {stat["built"]}，'
-          f'其中按整段库带函数 {stat["whole"]} 次）、失败 {len(fail)} 对；首查预热对 {warm}；'
+          f'其中按整段库带函数 {stat["whole"]} 次）、失败 {len(fail)} 对' + (f'、上次超时跳过 {stat["skip"]} 对' if stat['skip'] else '') + '；' f'首查预热对 {warm}；'
           f'{a.plat} {a.os}.0 × {len(archs)} 个架构（{" ".join(archs)}）；{how}，随包共 {used} 字节（含预热对），每对 {pair_bytes // ok if ok else 0} 字节')
     if a.count:   # 出 / 共：出缺时完成页明说「随包管线只出了 x / y」（12-09 一款 23 对只出 2 对、只在日志里打黄）；不写进输出目录（那里整个随包）
         with open(a.count, 'a', encoding='utf-8') as f: f.write(f'{a.out.name}\t{ok}\t{len(jobs)}\n')
-    return 3 if fail or warm == '没编成' else 0
+    return 3 if fail or stat['skip'] or warm == '没编成' else 0
 
 
 if __name__ == '__main__':

@@ -64,6 +64,15 @@ h = mkrs('S2A 标记 MARK：帧 50\n'); ck('⑧ 重启后那段 MARK 50 → (50,
 h = mkrs(restart_line=False); ck('⑨ Mac 形态（心跳帧号变小）→ 同 ⑦', ab_span.frames_mark(h) == (1, []) and win() == (1899, 60.0), (ab_span.frames_mark(h), win()))
 mkrs(); g = subprocess.run([sys.executable, os.path.join(R, 'tools/frame_gate.py'), rsd, '--fps=60'], capture_output=True, text=True).stdout
 ck('⑩ frame_gate 重启局 → MARK 后 32 秒 1899 帧', 'MARK 后 32 秒 1899 帧' in g, g.strip()[:120])
+# ⑪ 游戏来回切交换间隔（12-17 真机：整局 1 / 2 交替）：行尾带 frame= 时按 MARK 后各间隔实际持续的帧数取占多数，不取最后一行
+L = lambda n, f: f'[gal] 帧节拍：交换间隔 {n}，每帧 {16.7 * n:.1f} ms（{60 // n} 帧/秒） frame={f}'
+hm = '\n'.join([L(1, 0), L(2, 50), 'S2A 标记 MARK：帧 100', L(1, 200), L(2, 900), L(1, 1000), '[心跳] 帧 1300']) + '\n'
+# MARK 后：间隔 2 帧 101–199 + 900–999 = 199 帧；间隔 1 帧 200–899 + 1000–1300 = 1001 帧 → 60（最后一行也是 1，换成以 2 收尾再验一次）
+hm2 = hm.replace(L(1, 1000), L(1, 1000) + '\n' + L(2, 1290))
+f1, w1 = game_fps.target(hm)[:2]; f2 = game_fps.target(hm2)[0]
+ck('⑪ 来回切：按 MARK 后帧数占多数 → 60（以间隔 2 收尾也还是 60）；说明写各间隔帧数', f1 == 60.0 and f2 == 60.0 and '间隔 1 1001 帧' in w1 and '间隔 2 199 帧' in w1, (f1, f2, w1))
+ho = hm2.replace(' frame=1290', '')
+ck('⑫ 有一行没带 frame=（旧包混入）→ 回到取最后一行 = 30', game_fps.target(ho)[0] == 30.0, game_fps.target(ho)[:2])
 print('ab_span 单测全过' if not bad else 'ab_span 单测有不通'); sys.exit(1 if bad else 0)
 PY
 # 11-26 门禁搬到另一台协调机后的派活验证：本行只改键、不改行为

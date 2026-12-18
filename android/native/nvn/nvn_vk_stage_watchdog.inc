@@ -101,22 +101,36 @@ static void stage_watch_close(void) {
     close(wd_pipe[0]);
 }
 
+// 建管线的外层名：后端带驱动侧对象计数时（backend_vulkan_objcount.inc 定义 NVK_PIPE_COUNTED）外层名归计数层持有、经 NVK_*PIPE_OUTER 选最外层，
+//   这里把阶段包装挂成最外层、里面调计数包装（链 = 阶段 → 计数 → 驱动）；单独包含本文件时阶段包装直接接管两个名字、里面调驱动
+#ifdef NVK_PIPE_COUNTED
+#define STAGE_NEXT_COMPUTE oc_vkCreateComputePipelines
+#define STAGE_NEXT_GRAPHICS oc_vkCreateGraphicsPipelines
+#else
+#define STAGE_NEXT_COMPUTE vkCreateComputePipelines
+#define STAGE_NEXT_GRAPHICS vkCreateGraphicsPipelines
+#endif
 static VKAPI_ATTR VkResult VKAPI_CALL stage_compute(VkDevice d, VkPipelineCache cache, uint32_t count,
         const VkComputePipelineCreateInfo *info, const VkAllocationCallbacks *alloc, VkPipeline *out) {
     stage_mark mark = stage_enter(WD_COMPILE);
-    VkResult result = vkCreateComputePipelines(d, cache, count, info, alloc, out);
+    VkResult result = STAGE_NEXT_COMPUTE(d, cache, count, info, alloc, out);
     stage_leave(mark);
     return result;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL stage_graphics(VkDevice d, VkPipelineCache cache, uint32_t count,
         const VkGraphicsPipelineCreateInfo *info, const VkAllocationCallbacks *alloc, VkPipeline *out) {
     stage_mark mark = stage_enter(WD_COMPILE);
-    VkResult result = vkCreateGraphicsPipelines(d, cache, count, info, alloc, out);
+    VkResult result = STAGE_NEXT_GRAPHICS(d, cache, count, info, alloc, out);
     stage_leave(mark);
     return result;
 }
+#ifdef NVK_PIPE_COUNTED
+#define NVK_GPIPE_OUTER stage_graphics
+#define NVK_CPIPE_OUTER stage_compute
+#else
 #define vkCreateGraphicsPipelines stage_graphics
 #define vkCreateComputePipelines stage_compute
+#endif
 #else
 typedef int stage_mark;
 #define stage_enter(kind) 0

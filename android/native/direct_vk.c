@@ -240,13 +240,38 @@ static _Noreturn void fatal(const char *name) {
     abort(); // A returning error callback cannot turn a void failure into success.
 }
 
-static PFN_vkVoidFunction raw(const char *name) {
+// 进程显存对账（后端 backend_vulkan_objcount.inc 的 s2a_vkmem_*）：直连层（游戏自己的 Vulkan 调用、直连窗口）分的显存按「直连」一路（标签 2）记。
+// ELF 上是弱符号：单独编的直连用例里没有定义就不记；Mach-O（宿主用例）没有可省略的弱引用，不接。
+#if defined(__ELF__)
+void s2a_vkmem_note(int tag, uint64_t h, uint64_t bytes) __attribute__((weak));
+void s2a_vkmem_forget(uint64_t h) __attribute__((weak));
+static PFN_vkAllocateMemory g_raw_alloc_mem;
+static PFN_vkFreeMemory g_raw_free_mem;
+static VKAPI_ATTR VkResult VKAPI_CALL ledger_alloc_mem(VkDevice d, const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *a, VkDeviceMemory *m) {
+    const VkResult r = g_raw_alloc_mem(d, ai, a, m);
+    if (r == VK_SUCCESS && m && *m && ai && s2a_vkmem_note) s2a_vkmem_note(2, (uint64_t)(uintptr_t)*m, ai->allocationSize);
+    return r;
+}
+static VKAPI_ATTR void VKAPI_CALL ledger_free_mem(VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a) {
+    if (m && s2a_vkmem_forget) s2a_vkmem_forget((uint64_t)(uintptr_t)m);   // 先出账再真释放
+    g_raw_free_mem(d, m, a);
+}
+#endif
+static PFN_vkVoidFunction raw_driver(const char *name) {
     PFN_vkVoidFunction p = host.symbol(name);
     // Android loaders need not export extension symbols via dlsym. The scope's
     // dispatch lookup is authoritative, including promoted KHR entrypoints.
     if (!p && device) p = host.device_proc(device, name);
     if (!p && instance) p = host.instance_proc(instance, name);
     if (!p) fatal(name);
+    return p;
+}
+static PFN_vkVoidFunction raw(const char *name) {
+    PFN_vkVoidFunction p = raw_driver(name);
+#if defined(__ELF__)
+    if (s2a_vkmem_note && !strcmp(name, "vkAllocateMemory")) { g_raw_alloc_mem = (PFN_vkAllocateMemory)p; return (PFN_vkVoidFunction)ledger_alloc_mem; }
+    if (s2a_vkmem_forget && !strcmp(name, "vkFreeMemory")) { g_raw_free_mem = (PFN_vkFreeMemory)p; return (PFN_vkVoidFunction)ledger_free_mem; }
+#endif
     return p;
 }
 

@@ -11,6 +11,12 @@
 // 0 = 成功；errno = 参数不是绝对路径或 setenv 失败。
 int s2a_android_docs_bind(const char *state_dir);
 
+// 安卓：其他模拟器 / 工具存档导入的待读目录（#3268）绑成 S2A_SAVE_IMPORT_FOLDER（覆盖写；只认绝对路径）。
+// 待读目录是本局 state 目录（<saveRoot>/ryujinx-android）的同级 <saveRoot>/SaveData：服务层 SaveTransfer 把导入的存档写在这里，
+//   起局时 SaveFolder.ReadPendingImport 读入当前存档并清理。0 = 成功；EINVAL = 不是绝对路径 / 没有父目录；ENAMETOOLONG = 路径过长；
+//   errno = setenv 失败。
+int s2a_android_save_import_bind(const char *state_dir);
+
 // 停帧救场的「这款下次也关」（Mac 同口径：pack/jobs/cheats.py note_stall 把它转成这款「60 帧 / 帧率」写关）：
 //   runtime/src/cpatch.c s2a_cpatch_stall_rescue 当场关掉社区帧率补丁时在 <docs>/cpatch_stall_off 留标记。安卓没有按款的帧率设置，
 //   标记本身就是这款的「帧率关」：起局时在能力清单（s2a_caps_apply）之前读，有标记且启动环境没给 S2A_FPS60 → 写 S2A_FPS60=0，

@@ -2,7 +2,9 @@
 // Copyright 2026 S2Arm contributors
 package org.s2arm.android;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
@@ -18,6 +20,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipException;
+import java.util.zip.ZipInputStream;
 
 /**
  * 金手指面板（同 iOS ios/vpad_cheats.m）的纯逻辑，不依赖 Android；宿主单测 CheatsTest 直接测，cheats_reference_test.py 拿服务层
@@ -311,18 +316,102 @@ final class Cheats {
     }
 
     static final int MAX_IMPORT = 4 << 20;   // 一份 txt 至多读 4 MB（同 runtime/src/cpatch.c 随包原文的缓冲）
+    static final int MAX_ZIP_IMPORT = 16 << 20;   // 导入的 zip 原文件上限：金手指文本很小，防止选到巨型压缩包整份读进内存
+    static final int MAX_ZIP_ENTRIES = 64;         // 一份 zip 最多取多少份 .txt
+    static final int MAX_ZIP_UNPACKED = 16 << 20; // 一份 zip 里的 .txt 解出来合计上限
 
-    /** 导入一份：原样拷进目录（同 iOS：认不认得以列表里的状态为准，不堵门）。回 null = 成功，否则是失败原因。 */
-    static String importFile(Path dir, String displayName, java.io.InputStream input) {
+    /** 导入一份：原样拷进目录（同 iOS：认不认得以列表里的状态为准，不堵门）。移动端金手指库里常有打包成 zip 的 txt
+     *  （#3034）：zip 里每份 .txt 按原名放进目录（都在一份压缩包里，用户不必先解压），其余条目跳过。回 null = 成功，否则是失败原因。 */
+    static String importFile(Path dir, String displayName, InputStream input) {
+        return importFile(dir, displayName, input, null);
+    }
+
+    /** 同上，imported 非 null 时记下实际写进目录的文件名（zip 可能是多份；日志 / 单测用）。 */
+    static String importFile(Path dir, String displayName, InputStream input, List<String> imported) {
         if (input == null) return "no data";
-        try (java.io.InputStream in = input) {
+        try (InputStream in = new java.io.BufferedInputStream(input)) {
+            in.mark(4);
+            byte[] magic = Streams.readNBytes(in, 4);
+            in.reset();
+            boolean zipName = displayName != null && displayName.toLowerCase(Locale.ROOT).endsWith(".zip");
+            if (isZipMagic(magic) || zipName) {
+                if (!isZipMagic(magic)) return "not a zip";
+                return importZip(dir, in, imported);
+            }
             byte[] bytes = Streams.readNBytes(in, MAX_IMPORT + 1);
             if (bytes.length > MAX_IMPORT) return "> 4 MB";
-            write(dir.resolve(importName(displayName)), bytes);
+            String name = importName(displayName);
+            write(dir.resolve(name), bytes);
+            if (imported != null) imported.add(name);
             return null;
         } catch (IOException e) {
             return e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
         }
+    }
+
+    private static boolean isZipMagic(byte[] b) {
+        return b.length >= 4 && b[0] == 'P' && b[1] == 'K' && (b[2] == 3 || b[2] == 5 || b[2] == 7) && (b[3] == 4 || b[3] == 6 || b[3] == 8);
+    }
+
+    /** 从 zip 里取 .txt（跳过目录、__MACOSX 与 ._ 附属文件，其余类型忽略）；全部读完再落盘，坏包 / 超限不留半份。 */
+    private static String importZip(Path dir, InputStream in, List<String> imported) throws IOException {
+        byte[] raw = Streams.readNBytes(in, MAX_ZIP_IMPORT + 1);
+        if (raw.length > MAX_ZIP_IMPORT) return "zip > 16 MB";
+        List<String> names = new ArrayList<>();
+        List<byte[]> contents = new ArrayList<>();
+        // 条目名自己解，不交给 ZipInputStream 的字符集：中文 Windows 打的包条目名是 GBK、不带 UTF-8 标志位，按 UTF-8 解坏名时
+        //   各平台行为不一——旧 JDK 抛 IllegalArgumentException、新 JDK 抛 ZipException（被当成「not a zip」）、安卓（12-18 vivo 实测）
+        //   不抛而替成 U+FFFD，文件名落成一串 �（同字节数的两个名字还会互相覆盖）。按 ISO-8859-1 读拿回原字节（永不解坏），再由 entryName 判
+        String why = readZipTxt(raw, names, contents);
+        if (why != null) return why;
+        if (names.isEmpty()) return "no .txt in zip";
+        for (int i = 0; i < names.size(); i++) {
+            String name = names.get(i);
+            write(dir.resolve(name), contents.get(i));
+            if (imported != null) imported.add(name);
+        }
+        return null;
+    }
+
+    /** 读一遍 zip，把 .txt 收进 names / contents；回 null = 读完，否则是失败原因。 */
+    private static String readZipTxt(byte[] raw, List<String> names, List<byte[]> contents) throws IOException {
+        long total = 0;
+        try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(raw), StandardCharsets.ISO_8859_1)) {
+            for (ZipEntry entry; (entry = zip.getNextEntry()) != null; ) {
+                if (entry.isDirectory()) continue;
+                String path = entryName(entry.getName()).replace('\\', '/');
+                if (path.startsWith("__MACOSX/") || path.contains("/__MACOSX/")) continue;
+                String base = path.substring(path.lastIndexOf('/') + 1);
+                if (base.startsWith("._") || !base.toLowerCase(Locale.ROOT).endsWith(".txt")) continue;
+                if (names.size() >= MAX_ZIP_ENTRIES) return "too many .txt in zip";
+                byte[] data = Streams.readNBytes(zip, MAX_IMPORT + 1);
+                if (data.length > MAX_IMPORT) return "> 4 MB";
+                total += data.length;
+                if (total > MAX_ZIP_UNPACKED) return "zip contents > 16 MB";
+                names.add(importName(base));
+                contents.add(data);
+            }
+        } catch (ZipException bad) {
+            return "not a zip";
+        }
+        return null;
+    }
+
+    /** 按 ISO-8859-1 读出的条目名 → 真名。有 U+00FF 以上的字 = 条目带 UTF-8 标志位、ZipInputStream 已按 UTF-8 解好，原样用；
+     *  否则拿回原字节，严格按 UTF-8、再严格按 GBK 解；都不是就按字节原样留名（不丢文件、名字互不相同）。
+     *  带标志位但只含 Latin-1 字（如 é）的名字也会走再解一遍：金手指文件名是构建号或中文，碰不到。 */
+    static String entryName(String latin1) {
+        for (int i = 0; i < latin1.length(); i++) if (latin1.charAt(i) > 0xFF) return latin1;
+        byte[] bytes = latin1.getBytes(StandardCharsets.ISO_8859_1);
+        for (java.nio.charset.Charset cs : new java.nio.charset.Charset[] {StandardCharsets.UTF_8, java.nio.charset.Charset.forName("GBK")}) {
+            try {
+                return cs.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT).decode(java.nio.ByteBuffer.wrap(bytes)).toString();
+            } catch (java.nio.charset.CharacterCodingException notThis) {
+                // 换下一个字符集
+            }
+        }
+        return latin1;
     }
 
     /** 删一份文件时一起停用的键：「文件名/」开头的。 */

@@ -6,6 +6,12 @@
 #include <cmath>
 #include <cstdio>
 
+// 进程显存对账（后端 backend_vulkan_objcount.inc 的 s2a_vkmem_*，弱符号）：上屏自己分的显存按「上屏」一路（标签 3）记。
+extern "C" void s2a_vkmem_note(int tag, uint64_t h, uint64_t bytes) __attribute__((weak));
+extern "C" void s2a_vkmem_forget(uint64_t h) __attribute__((weak));
+static void vkmem_note(VkDeviceMemory m, VkDeviceSize bytes) { if (m && s2a_vkmem_note) s2a_vkmem_note(3, (uint64_t)(uintptr_t)m, bytes); }
+static void vkmem_forget(VkDeviceMemory m) { if (m && s2a_vkmem_forget) s2a_vkmem_forget((uint64_t)(uintptr_t)m); }
+
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "S2Arm", __VA_ARGS__)
 
 namespace {
@@ -116,7 +122,7 @@ void Presenter::run() {
         }
         if (pool_) vkDestroyCommandPool(device_, pool_, nullptr);
         if (marker_buffer_) vkDestroyBuffer(device_, marker_buffer_, nullptr);
-        if (marker_memory_) vkFreeMemory(device_, marker_memory_, nullptr);
+        if (marker_memory_) { vkmem_forget(marker_memory_); vkFreeMemory(device_, marker_memory_, nullptr); }
         vkDestroyDevice(device_, nullptr);
     }
     {
@@ -259,7 +265,7 @@ VkRect2D Presenter::to_image(int x, int y, int w, int h) {
 VkResult Presenter::create_markers() {
     if (marker_buffer_ && marker_format_ == format_) return VK_SUCCESS;
     if (format_ != VK_FORMAT_R8G8B8A8_UNORM && format_ != VK_FORMAT_B8G8R8A8_UNORM) return VK_SUCCESS;   // no markers
-    if (marker_buffer_) { vkDestroyBuffer(device_, marker_buffer_, nullptr); vkFreeMemory(device_, marker_memory_, nullptr); }
+    if (marker_buffer_) { vkDestroyBuffer(device_, marker_buffer_, nullptr); vkmem_forget(marker_memory_); vkFreeMemory(device_, marker_memory_, nullptr); }
     const VkDeviceSize pixels = 2 * 240 * 240;
     VkBufferCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -281,6 +287,7 @@ VkResult Presenter::create_markers() {
     alloc.allocationSize = req.size;
     alloc.memoryTypeIndex = type;
     if (type == UINT32_MAX || (r = vkAllocateMemory(device_, &alloc, nullptr, &marker_memory_)) != VK_SUCCESS
+        || (vkmem_note(marker_memory_, alloc.allocationSize), false)
         || (r = vkBindBufferMemory(device_, marker_buffer_, marker_memory_, 0)) != VK_SUCCESS) {
         vkDestroyBuffer(device_, marker_buffer_, nullptr);
         marker_buffer_ = VK_NULL_HANDLE;

@@ -68,10 +68,11 @@ need_dsh() { touched graphics/tools/direct/ translator/ graphics/nvn/gfx/nvn/dms
 need_dsh_vk() { touched graphics/tools/direct/dsh/ graphics/tools/direct/tests/dsh_vk/ graphics/tools/direct/tests/t_dsh_vk.sh translator/dmsh_xlate/ graphics/third_party/spirv_cross/ compat/tree/src/Ryujinx.Graphics.Shader/ graphics/dsx/gal_colorround. graphics/dsx/gal_spvx. graphics/dsx/gal_spill. graphics/dsx/gal_log.h graphics/metal/gal_abi.h graphics/metal/Makefile graphics/gate.sh; }   # 出包 Vulkan 产物单测（#783）：要编 S2A.Dsh，只在改到它 / 翻译器 / SPIRV-Cross 时跑
 need_dsh_vklib() { need_dsh_vk || touched graphics/tools/direct/vklib/ graphics/tools/direct/tests/dsh_vklib/ graphics/tools/direct/tests/t_dsh_vklib.sh graphics/tools/direct/tests/t_vklib_exit.py translator/dmsh_chain.py pack/stage_inputs/direct.tsv; }   # 出包 Vulkan 独立入口单测（#783）：同 dsh_vk 的条件，外加改到 vklib 工程与它的单测；它还核苹果侧指纹不含 vklib/，改 xlate_fp 清单 / 直连阶段键时也跑
 need_gl() { touched graphics/nvn/gfx/gl/ graphics/nvn/tests/gl/ translator/gl_shaders.py translator/mbundle.py graphics/third_party/glslang/ graphics/third_party/spirv_cross/; }
-need_vk() { touched graphics/nvn/gfx/vk/ translator/vk_shaders.py graphics/metal/gal_vkx.m tests/vk_indirect_count/ tests/vk_core/ tests/vk_xlate/ graphics/nvn/tests/host_stubs.h graphics/nvn/Makefile graphics/gate.sh; }
+need_vk() { touched graphics/nvn/gfx/vk/ translator/vk_shaders.py graphics/metal/gal_vkx.m tests/vk_indirect_count/ tests/vk_core/ tests/vk_xlate/ graphics/nvn/tools/host_stubs.h graphics/nvn/Makefile graphics/gate.sh; }
 need_present_residency() { touched graphics/nvn/gfx/nvn/ graphics/nvn/gfx/gl/egl.m graphics/nvn/gfx/vk/hle_vk.m graphics/nvn/host/ graphics/nvn/Makefile graphics/nvn/tests/t_present_residency. graphics/nvn/tests/t_fps_limit. graphics/nvn/tests/t_present_settings. graphics/nvn/tests/test_window_top.h graphics/metal/ macos/ platform/apple/plat_apple.c platform/plat.h platform/plat_asm.h runtime/src/ runtime/include/ graphics/track/ graphics/widen/ runtime/build.mk tools/toolchain.sh tools/toolchain.env Directory.Build. Makefile graphics/gate.sh; }
 need_fps_limit() { touched graphics/nvn/gfx/nvn/nvn_fps. graphics/nvn/gfx/nvn/hle_nvn.c graphics/nvn/gfx/nvn/nvn_mtl. graphics/nvn/gfx/nvn/nvn_obj.h graphics/nvn/gfx/gl/egl.m graphics/nvn/gfx/vk/hle_vk.m graphics/nvn/tests/t_fps_limit. runtime/src/hud.c graphics/gate.sh; }
 need_present_settings() { touched graphics/nvn/gfx/nvn/nvn_mtl.m graphics/nvn/gfx/nvn/nvn_present_aa.inc graphics/nvn/Makefile graphics/nvn/tests/t_present_settings. graphics/nvn/tests/test_window_top.h graphics/metal/shaders/aa_ graphics/metal/tools/embed_ graphics/gate.sh; }
+need_present_build() { touched graphics/nvn/tests/t_present_build.sh || need_present_residency; }   # 上屏类只编只链（12-17）：输入同上屏驻留集成，合入前子键
 # 主流程按依赖分组（10-29 列车提速：本钩子 432 次中位 284 秒、p90 598 秒，只改 runtime/src/crash.c 也整份跑）：每组的触发前缀按该组子测试真实编进 / 链进 / 运行时调用的文件推出，
 #   .NET 组按 .csproj 的 ProjectReference / Compile Include 闭包现算（csproj_pfx，不手抄 Ryujinx 依赖表）；改到本文件或超时垫片 → 全跑；GATE_CHANGED 空 → 全跑（touched）。
 #   没列进分组的子项（棘轮、宏表、Python 工具单测、图形接口判法）依赖面拿不准或只要几秒，照旧总是跑。GFX_GATE_PLAN=1：只打印各组跑 / 不跑后退出（不看 GATE_SKIP、不跑任何测试）
@@ -146,7 +147,7 @@ need_dmsh_giant() { touched graphics/tools/direct/dsh/ graphics/tools/direct/tes
 need_compute_outline() { touched graphics/tools/direct/dsh/Outline.cs graphics/tools/direct/dsh/Flat.cs graphics/tools/direct/tests/t_compute_outline; }
 need_repair_compute() { touched graphics/tools/direct/repair_compute.py graphics/metal/tests/compute_probe.m graphics/tools/direct/tests/t_repair_compute.py; }
 need_repair_loader() { touched graphics/tools/direct/repair_compute.py graphics/tools/direct/tests/t_repair_loader graphics/nvn/gfx/nvn/nvn_mtl.m graphics/nvn/lib_pack; }
-GFX_GROUPS="track_c track_net shared_gpu_contract vulkan_diag vvl texture_dma_read metal cntdead session m3pack direct_link shbake_net frame_pacing nvn red nvn_tex dsh gl vk present_residency fps_limit present_settings shdist dmsh_giant"
+GFX_GROUPS="track_c track_net shared_gpu_contract vulkan_diag vvl texture_dma_read metal cntdead session m3pack direct_link shbake_net frame_pacing nvn red nvn_tex dsh gl vk present_build present_residency fps_limit present_settings shdist dmsh_giant"
 want() { case $1 in fps_limit|present_settings) need_present_residency && "need_$1";; *) "need_$1";; esac; }   # 帧率上限 / 画面设置矩阵只在上屏驻留集成里加跑
 if [ "${GFX_GATE_PLAN:-}" = 1 ]; then for g in $GFX_GROUPS; do if want "$g"; then echo "$g 跑"; else echo "$g 不跑"; fi; done; exit 0; fi
 # 只跑点名子项（门禁按子项拆步用）：GATE_HOOK_ONLY="<子项键…>"（tools/gate.sh 把 GATE_HOOK_ONLY 原样转给钩子，同时照旧放进 GATE_ONLY）。
@@ -370,8 +371,10 @@ lane_metal() {
   has "$RUNG" m3pack && job pipelines_winpath timeout 120 python3 graphics/tools/direct/tests/t_pipelines_winpath.py   # Windows 出包：产物目录名带空格 / 中文 / 全角，随包管线照样编得出（假外壳工具）
   has "$RUNG" m3pack && job pipelines_direct timeout 120 python3 graphics/tools/direct/tests/t_pipelines_direct.py   # Windows 出包：随包管线绕开 metal-tt 的查询锁，头一份内容相同才直调（假工具包）
   has "$RUNG" m3pack && job pipelines_spawn timeout 120 python3 graphics/tools/direct/tests/t_pipelines_spawn.py   # 管线出包子进程不走 fork（posix_spawn / clonefile；fork 在线程池里排队，每次约 300 ms）
+  has "$RUNG" m3pack && job pipelines_memgate timeout 120 python3 graphics/tools/direct/tests/t_pipelines_memgate.py   # 管线出包按内存放行：在编估值之和不超预算、超预算独占、不饿死、实测超估值回写、wait4 量到孙进程（12-18）
   # NVN 直连层 / GL / Vulkan 前端（graphics/nvn 与根 Makefile 的 make，链 libnvn.a、build/dsx/mac/libspvc.a）：同一道先后
   need_nvn && job nvn_m3 timeout 300 make -s -C graphics/nvn test
+  need_nvn && job fps_plan timeout 60 bash -c 'FPS_PLAN_ONLY=1 bash graphics/nvn/tests/t_fps_limit.sh && FPS_PLAN_ONLY=1 FPS_INTERVAL3_ONLY=1 bash graphics/nvn/tests/t_fps_limit.sh'
   need_nvn_tex && job nvn_tex timeout 120 make -s -B -C graphics/nvn/gfx/tex/tests run
   if ! has "${GATE_SKIP:-}" gl && need_gl; then
     job gl timeout 120 bash graphics/nvn/tests/gl/t_gl_min.sh
@@ -388,6 +391,7 @@ lane_metal() {
 vk_job() { run_vk; local r=$?; printf '%s\n' "$FNRED" > "$JOBD/vk.fnred"; echo "$VK_RESULT"; return $r; }   # 道在子 shell 里：VK_RESULT / 红项日志经文件交回主流程
 lane_native() {
   LANE=native
+  need_present_build && job present_build timeout 600 bash graphics/nvn/tests/t_present_build.sh   # 只编只链、不起窗口不碰显卡（冷编实测见 t_present_build.sh）
   [ "$DSXPRE" = 1 ] && waitfor dsx_prebuild   # build/dsx 编齐之后本道的 make 才是空转（见金属道开头）
   ! has "${GATE_SKIP:-}" dsh && need_dsh && job dsh bash tools/idle_timeout.sh "${DSH_IDLE_S:-600}" "${DSH_HARD_S:-1800}" "$LOG/dsh.log" -- bash graphics/tools/direct/tests/t_dsh.sh
   need_dsh_vk && job dsh_vk timeout 300 bash graphics/tools/direct/tests/t_dsh_vk.sh
@@ -638,6 +642,9 @@ else n4="（本步不跑）"; b4="（本步不跑）"; r4=0; reg 0 "MTL4 / setAd
 # 直连回放层两路后端冒烟（#277，graphics/nvn/tests/t_nvn_m3.m）：链 libnvn.a，缺省 Metal 4 与 NXGAL_BE=mtl3 各一个子进程（选路行 / 提交与完成回写 / 主拷贝 / 上屏等外部事件），约 2 秒
 if ! need_nvn; then reg 0 "直连两路后端冒烟：本批没改到 graphics/nvn，不跑"
 else rcof nvn_m3; r=$?; reg $r "直连两路后端冒烟：$(tail -1 "$LOG/nvn_m3.log")（退出 ${r}）" "$LOG/nvn_m3.log"; fi
+# 帧率上限矩阵结构（12-17）：t_fps_limit 整套按真实显示时钟判、在 timing 表（车上不跑），场景数 / 场景名这类确定性核对在这里随 nvn 子键车上跑（FPS_PLAN_ONLY，不编不起窗口，几秒）
+if ! need_nvn; then reg 0 "帧率上限矩阵结构：本批没改到 graphics/nvn，不跑"
+else rcof fps_plan; r=$?; reg $r "帧率上限矩阵结构：$(grep -a 'core matrix' "$LOG/fps_plan.log" | tr '\n' ' ')（退出 ${r}）" "$LOG/fps_plan.log"; fi
 # 采样器归约 / LOD 偏置的设备端模拟变体（S2A.Dsh FsLb / FsRd + nvn_red.h，#800）：改写逐字核 + 常量都假 = 原样（含动森真库逐支）+ GPU 对拍，
 #   同一采样位置 Metal 26 原生 min / max 归约 / 采样器偏置 vs 着色器模拟逐位相等、平均采样反证；要 macOS 26。
 #   11-01 缺口族 31：任意边界色（s2a_bs 对 CPU 手算、改前三档反证）、最近点 / 混合过滤的归约、比较采样的 LOD 偏置（--cmp）同在这一项
@@ -686,6 +693,9 @@ else rcof gl; r=$?; reg $r "OpenGL 前端最小绘制：$(tail -1 "$LOG/gl.log")
 if has "${GATE_SKIP:-}" vk; then reg 0 "Vulkan 层另跑（GATE_SKIP）"
 elif ! need_vk; then reg 0 "Vulkan 层：本批没改到 Vulkan 前端，不跑"
 else rcof vk; vi=$?; VK_RESULT=$(tail -1 "$LOG/vk.log"); FNRED=$(cat "$JOBD/vk.fnred" 2> /dev/null); reg "$vi" "$VK_RESULT"; fi
+# 上屏类只编只链（12-17：计时步挪合入后时，编译 / 链接这类确定性核对不跟着走）：present_residency / fps_limit 两套的编译 + 链接，合入前子键 present_build
+if ! need_present_build; then reg 0 "上屏类只编只链：本批没改到相关路径，不跑"
+else rcof present_build; r=$?; reg $r "上屏类只编只链：$(tail -1 "$LOG/present_build.log")（退出 ${r}）" "$LOG/present_build.log"; fi
 if has "${GATE_SKIP:-}" present_residency; then reg 0 "上屏驻留集成另跑（GATE_SKIP）"
 elif ! need_present_residency; then reg 0 "上屏驻留集成：本批没改到相关路径，不跑"
 # 这组开生产 Mac 前端真窗口并激活应用：用例断言窗口可见、键窗口、失焦 / 复焦，不激活就测不真；在有人用的本机上跑会弹窗抢焦点（11-01 维护者 反映）。
@@ -782,6 +792,7 @@ if has "$RUNG" m3pack; then rcof cs_pipelines; r=$?; reg $r "直连计算管线�
 if has "$RUNG" m3pack; then rcof base_pipelines; r=$?; reg $r "直连拉取基础管线随包归档：$(tail -1 "$LOG/base_pipelines.log")（退出 ${r}）" "$LOG/base_pipelines.log"; fi
 if has "$RUNG" m3pack; then rcof pipelines_clone; r=$?; reg $r "管线缓存多线程同写：$(tail -1 "$LOG/pipelines_clone.log")（退出 ${r}）" "$LOG/pipelines_clone.log"; fi
 if has "$RUNG" m3pack; then rcof pipelines_spawn; r=$?; reg $r "管线出包子进程不走 fork：$(tail -1 "$LOG/pipelines_spawn.log")（退出 ${r}）" "$LOG/pipelines_spawn.log"; fi
+if has "$RUNG" m3pack; then rcof pipelines_memgate; r=$?; reg $r "管线出包按内存放行：$(tail -1 "$LOG/pipelines_memgate.log")（退出 ${r}）" "$LOG/pipelines_memgate.log"; fi
 # Unity ComputeShader 各版本的 kernel 变体布局（shader_split.kernel_variants）：2022.3 / 2020.3 / 2018.4（#379 Moving Out）三种认得、未知布局报红
 rcof unity_kernels; r=$?; reg $r "Unity 计算着色器布局：$(tail -1 "$LOG/unity_kernels.log")（退出 ${r}）" "$LOG/unity_kernels.log"
 rcof unity55_layout; r=$?; reg $r "Unity 5.5 精确布局：$(tail -1 "$LOG/unity55_layout.log")（退出 ${r}）" "$LOG/unity55_layout.log"

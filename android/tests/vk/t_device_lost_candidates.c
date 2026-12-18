@@ -116,6 +116,7 @@ int nvn_plat_flag(const char *name, int fallback) {
     if (!strcmp(name, "nvk_compute_warm")) return mode == CONCURRENT_SUBMIT;
     return fallback;
 }
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
 void nvn_plat_log(int level, const char *cat, const char *line) {
     if (!line) return;
     if (strstr(line, "address=0xabc123 precision=8")) atomic_fetch_add(&fault_addresses, 1);
@@ -151,7 +152,7 @@ void nvn_plat_log(int level, const char *cat, const char *line) {
         const char *got = strstr(line, "spirv_sha256=");
         if (!got || strcmp(got + strlen("spirv_sha256="), digest)) atomic_fetch_add(&bad_digest, 1);
     }
-    fprintf(stderr, "[%s] %s\n", cat ? cat : "", line);
+    s2a_test_logf("[%s] %s\n", cat ? cat : "", line);
 }
 
 static void done(void *user, const nvn_gpu_done *d) {

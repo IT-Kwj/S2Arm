@@ -133,8 +133,12 @@ with tempfile.TemporaryDirectory() as t:
     except subprocess.TimeoutExpired: r, out = None, '60 秒没结束'
     dt = time.time() - t0
     hangs = open(log).read().count('hang') if os.path.exists(log) else 0
-    time.sleep(1); left = subprocess.run(['pgrep', '-f', f'sleep 300.{os.getpid()}$'], capture_output=True, text=True).stdout.split()
-    check(r is not None and r.returncode == 1 and 'metal timeout' in out and '1 compiled' in out and '1 failed' in out and hangs == 1 and dt < 30,
+    # 12-17 墙钟普查：删了「dt < 30 秒」上沿——没有限时的话卡住那支睡满 300 秒、外层 60 秒时限先到（r 为空），本项照样红；孙进程改轮询等它消失（最多 10 秒），不再固定睡 1 秒
+    for _ in range(100):
+        left = subprocess.run(['pgrep', '-f', f'sleep 300.{os.getpid()}$'], capture_output=True, text=True).stdout.split()
+        if not left: break
+        time.sleep(0.1)
+    check(r is not None and r.returncode == 1 and 'metal timeout' in out and '1 compiled' in out and '1 failed' in out and hangs == 1,
           f'⑩ 编译器卡住 → 3 秒限时杀掉、记编不过、不重编、其余照编（实得 rc={r and r.returncode}、卡住那支调用 {hangs} 次、{dt:.0f} 秒：{out.strip()[:200]}）')
     for p in left: subprocess.run(['kill', '-9', p])
     check(not left, f'⑩ 超时后编译器的孙进程一并停掉（实得残留 {left}）')

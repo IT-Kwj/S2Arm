@@ -342,6 +342,8 @@ static void idle_account(int was_idle, uint64_t t_call) {
 }
 // 弱链接[replay]：rp_res_byte_upload_failed
 #pragma weak rp_res_byte_upload_failed
+// 弱链接[replay]：rp_res_tex_evict（贴图副本回收，rp_res.c 提供。真构建必有：与本文件同在 LinkSources.cmake 的 nvk 清单，安卓 s2arm_android 与鸿蒙直连后端都整份链；仅为不链 rp_res.c 的单测：tests/nvn_frame_gap_test.sh、replay_exec_time_test 等）
+#pragma weak rp_res_tex_evict
 static void pre_done(void *user, const nvn_gpu_done *d) {
     seg_done_note(d);
     struct pre_note *p = user;
@@ -796,7 +798,7 @@ void nvn_be_sub_begin(void) {
     nvn_gpu_err err = {0}; nvn_gpu_cmd_desc d = {g_occ_seg ? OCC_SLOTS : 0, "nvn submit"};
     g_cmd = NULL; g_pre = NULL; g_sub_serial++; g_seg_serial++; g_mid = 0; g_pass_cuts = 0; { uint64_t nd = 0, ns = 0; rp_draw_stats(&nd, &ns); g_split_base = nd; }
     if (!nvn_gpu_ok(nvn_gpu_cmd_begin(&d, &g_cmd, &err))) { g_cmd = NULL; static int said; if (!said++) red("开提交段失败（之后同样的失败不再逐条报）：%s", err.why); }
-    rp_res_tex_evict(g_cmd);   // 本段还没取用任何贴图：先按预算 / 余量放闲置的贴图副本、换替身、换回缺页的（rp_res.c；替身的拷贝录进主段开头，排在本次全部绘制之前；
+    if (rp_res_tex_evict) rp_res_tex_evict(g_cmd);   // 本段还没取用任何贴图：先按预算 / 余量放闲置的贴图副本、换替身、换回缺页的（rp_res.c；替身的拷贝录进主段开头，排在本次全部绘制之前；
                                //   同线程开的窗口不挡本线程放句柄，后端等录了它的命令做完才真放）
     g_split_pass_thr = nvn_plat_flag("nvk_split_pass", rp_split_pass_draws); rp_pass_flags_refresh();
     g_split_idle_pass_thr = nvn_plat_flag("nvk_split_idle_pass", NVK_SPLIT_IDLE_PASS_DEFAULT);

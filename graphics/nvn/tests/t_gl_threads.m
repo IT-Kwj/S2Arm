@@ -4,13 +4,14 @@
 //   另一条随即在同一命令缓冲上开新编码器，前者 encodeSignalEvent 撞「with uncommitted encoder」断言中止（玩家 iPhone 现场）。期望手写、不跑实现推：
 //   ① 两条线程各绑自己的上下文 + 离屏表面，各 3000 次「清除 + glFlush」：进程不中止、两边都做完
 //   ② 一条线程 glClientWaitSync 等别的队列的事件（超时 2 秒）时，另一条线程照常进 GL 做 20 次清除 + 提交、再触发事件：等的一方回 CONDITION_SATISFIED（0x911C）、
-//      另一方 1 秒内做完（等的时候没放锁 = 另一方堵到超时、等的一方回 TIMEOUT_EXPIRED 0x911B）
+//      另一方 1 秒内做完（等的时候没放锁 = 另一方堵到超时、等的一方回 TIMEOUT_EXPIRED 0x911B；「1 秒内」是墙钟，只在计时档判）
 //   ③ 入口返回后本线程锁层数回 0（作用域放锁没漏）
 //   反证：去掉 CTX 宏里的 GL_LOCK，① 撞 Metal 断言中止；去掉 glClientWaitSync 里的 GL_UNLOCK_SCOPE，② 回 0x911B。真 EGL / GL / Metal，无替身
 #include "../gfx/gl/gl_int.h"
 #include "../graphics_session.h"
 #include <pthread.h>
 static _Atomic int checks, failures;
+static int timing_on(void) { const char *e = getenv("S2A_TEST_TIMING"); return e && *e == '1'; }   // 墙钟上沿只在计时档判（S2A_TEST_TIMING=1，runtime/tests/mk/nvn_timing.mk 组；主组只判事件 / 计数）
 #define CHECK(c) do { checks++; if (!(c)) { failures++; fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); } } while (0)
 static void *(*gpa)(const char *);
 static EGLDisplay g_d; static EGLConfig g_cfg; static EGLContext g_c0;
@@ -68,7 +69,7 @@ int main(void) { @autoreleasepool {
     pthread_t w, o; pthread_create(&w, NULL, waiter, NULL); pthread_create(&o, NULL, other, NULL);
     pthread_join(o, NULL); pthread_join(w, NULL);
     fprintf(stderr, "[gl-threads] ② 等的一方回 %#x（期望 0x911c）、另一方 20 次用 %.3f 秒（期望 < 1）\n", (unsigned)g_wait_ret, g_other_s);
-    CHECK(g_wait_ret == 0x911C); CHECK(g_other_s < 1.0);
+    CHECK(g_wait_ret == 0x911C); CHECK(!timing_on() || g_other_s < 1.0);
     CHECK(gl_lock_depth() == 0);   // ③
     fprintf(stderr, "[gl-threads] %d checks, %d failures\n", (int)checks, (int)failures);
     return failures ? 1 : 0;

@@ -54,7 +54,7 @@ elif mode == '--negative-engine':
     edits = [('{ un = 1; um[st] |= 1u << i; }', '{ un = 1; um[st] |= 1u << ((i + 1) & 15); }', 1)]
 else:
     path, name = repo / 'android/native/gfx_plat/nvk_shader.c', 'nvk_shader_mutant.c'
-    edits = [('sbu_stage_slots(stage_key((unsigned)st), (unsigned)st, q->prim, &used)', 'sbu_stage_slots(stage_key((unsigned)st), (unsigned)(st ^ 1), q->prim, &used)', 1)]
+    edits = [('sbu_stage_slots(stage_key_of(S, (unsigned)st), (unsigned)st, q->prim, &used)', 'sbu_stage_slots(stage_key_of(S, (unsigned)st), (unsigned)(st ^ 1), q->prim, &used)', 1)]
 s = path.read_text()
 for before, after, count in edits:
     assert s.count(before) == count, 'mutation anchor changed: ' + mode + ' ' + before

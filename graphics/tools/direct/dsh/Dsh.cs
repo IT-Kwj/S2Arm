@@ -2428,12 +2428,14 @@ namespace S2A.Dsh
 
         static readonly string[] CAST = { "as_type<int>(", "as_type<uint>(" };
         static bool EndsCast(string body, int at) { var s = body.AsSpan(0, at); return s.EndsWith(CAST[0]) || s.EndsWith(CAST[1]); }
-        // 一处读出值（直接读的 in.m_N.c 或承接它的浮点临时量，正则 expr）怎么用：1 = 整数用法（as_type<int / uint>(…)），0 = 原样拷贝（整条语句是「左值 = 它;」，位型不变），-1 = 别的
+        // 一处读出值（直接读的 in.m_N.c 或承接它的浮点临时量，正则 expr）怎么用：1 = 整数用法（as_type<int / uint>(…)），
+        // 0 = 原样拷贝（整条语句是「左值 = 它;」或带类型声明的「float _N = 它;」，位型不变），-1 = 别的
+        //   声明只认 float：「int _N = 它;」「uint _N = 它;」是隐式数值转换（按值截断，不是按位），不算拷贝
         static int IntUse(string body, int at, string expr)
         {
             if (EndsCast(body, at)) return 1;
             int ls = RFind(body, '\n', at) + 1, le = Find(body, '\n', at);
-            return MatchStart(@"\s*[\w.\[\]]+\s*=\s*" + expr + ";$", Sl(body, ls, le)).Success ? 0 : -1;
+            return MatchStart(@"\s*(?:float\s+)?[\w.\[\]]+\s*=\s*" + expr + ";$", Sl(body, ls, le)).Success ? 0 : -1;
         }
         // 整数输入推断：某个属性的读出值只经位型转换当整数用、或原样拷贝（至少有一处整数用法），就按 uint 声明（重翻后 Metal 按整数格式取数，宿主不在 CPU 上转顶点）。
         //   读出值两种写法同一判法：DebugMode 开时先落浮点临时量「float _N = in.m_X.c;」再用 _N；关了（11-07 起顶点阶段缺省）表达式传播把临时量内联，

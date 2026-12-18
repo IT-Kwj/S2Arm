@@ -69,11 +69,12 @@ int nvn_plat_flag(const char *name, int dflt) {
     }
     return dflt;
 }
+#include "s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
 void nvn_plat_log(int level, const char *cls, const char *text) {
     (void)cls;
     if (level == NVN_PLAT_LOG_RED || strstr(text, "RED") || strstr(text, "【红】")) {
         if (strstr(text, "a drain waits over 1 s")) { atomic_fetch_add(&g_drain_slow, 1); return; }
-        atomic_fetch_add(&g_red_logs, 1); fprintf(stderr, "队列自报红：%s\n", text);
+        atomic_fetch_add(&g_red_logs, 1); s2a_test_logf("队列自报红：%s\n", text);
     }
 }
 
@@ -197,6 +198,9 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice d, const c
 // Production pd_note_cb ignores an unregistered buffer.
 static _Thread_local int g_pd_replay_dispatch;
 static void pd_note_cb(VkCommandBuffer cb, uint32_t writes) { (void)cb; (void)writes; }
+// 后端的命令池放回规则按每条命令计数（pd_count_cb）、描述符池余量在池重置时清零（dpool_refill）：本夹具不建池、不登记命令缓冲，桩为空
+static void pd_count_cb(VkCommandBuffer cb) { (void)cb; }
+static void dpool_refill(VkDescriptorPool p) { (void)p; }
 
 // ---- 被测：队列本体（包含之后，vkCmd* / vkEndCommandBuffer 等名字走它的包装）----
 // 只观察真实条件等待的进入，不伪造返回或唤醒，也不读取被测计数作期望。

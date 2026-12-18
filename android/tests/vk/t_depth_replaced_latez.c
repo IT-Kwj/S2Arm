@@ -63,12 +63,13 @@ int nvn_plat_flag(const char *name, int fallback) {
     if (!strcmp(name, "nvk_depth_replaced_diag")) return diag;
     return fallback;
 }
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
 void nvn_plat_log(int level, const char *topic, const char *line) {
     if (!strcmp(topic, "depth-replaced")) {
         diag_logs++;
         snprintf(diag_last, sizeof diag_last, "%s", line);
     }
-    fprintf(stderr, "[%s] %s\n", topic, line);
+    s2a_test_logf("[%s] %s\n", topic, line);
 }
 
 static nvn_gpu_shader shader(const char *dir, const char *file, nvn_gpu_stage stage, const nvn_gpu_layout *layout) {

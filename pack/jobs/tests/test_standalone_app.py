@@ -143,6 +143,16 @@ class Bundle(unittest.TestCase):
             layout.save_device(self.c, "UDID1", dict(apps={G1: dict(bundleId="com.acme.one")}))
             self.assertEqual(install.app_bundle(self.c, ph, G1), ("com.acme.one", TEAM, True))
 
+    def test_explicit_profile_single_keeps_when_taken_by_other(self):
+        # #2714 D-7TBV：单款、描述文件那个包名被别款占着 → 原包名（fixed 假）；玩家点了「仍然继续」（acceptBundleReplace）→ 描述文件包名（fixed 真）
+        ph = types.SimpleNamespace(key="UDID1")
+        self.c.__dict__["_bids_on"] = {"UDID1": {"com.acme.one"}}
+        with use_devcert(self.c, distribution=True, appid=EXPLICIT):
+            layout.save_device(self.c, "UDID1", dict(apps={G3: dict(bundleId="com.acme.one")}))
+            self.assertEqual(install.app_bundle(self.c, ph, G1), (KEEP1, TEAM, False))
+            self.c.r["acceptBundleReplace"] = True
+            self.assertEqual(install.app_bundle(self.c, ph, G1), ("com.acme.one", TEAM, True))
+
 
 class PutApp(unittest.TestCase):
     def setUp(self):
@@ -340,21 +350,47 @@ class PutApp(unittest.TestCase):
         out = self.run_put()
         self.assertEqual((self.calls["put"], "savesFrom" in out), ([], False))
 
+    def test_explicit_profile_single_keeps_when_profile_bundle_taken(self):
+        # #2714 D-7TBV（12-18）：显式描述文件、它那一个包名在手机上正被别款独立 App 和通用 S2Arm 占着——单款推送也按原包名装（不问、不顶），
+        #   别款与壳的记录不动；不黄字 app_bundle_fixed。反例：手机上这个包名已经没了（玩家删了）→ 没东西可顶，照旧用描述文件的包名
+        layout.save_device(self.c, "UDID1", dict(shellId="SID2", bundleId="com.acme.one", games={G2: {}}, apps={G3: dict(bundleId="com.acme.one")}))
+        self.c.__dict__["_bids_on"] = {"UDID1": {"com.acme.one"}}
+        with use_devcert(self.c, distribution=True, bundle="com.acme.one", appid=EXPLICIT):
+            out = self.run_put()
+        self.assertEqual(self.calls["install"][0][0], KEEP1)
+        rec = layout.load_device(self.c, "UDID1")
+        self.assertEqual((rec["apps"][G1]["bundleId"], rec["apps"][G3]["bundleId"], rec["shellId"], rec["games"]), (KEEP1, "com.acme.one", "SID2", {G2: {}}))
+        self.assertFalse(out.get("bundleFixed"))
+        self.assertNotIn("app_bundle_fixed", [d["code"] for d in self.c.diagnostics])
+        layout.save_device(self.c, "UDID1", dict(apps={G3: dict(bundleId="com.acme.one")}))
+        self.c.__dict__["_bids_on"] = {"UDID1": {"other.app"}}
+        self.calls["install"].clear()
+        with use_devcert(self.c, distribution=True, bundle="com.acme.one", appid=EXPLICIT):
+            self.run_put()
+        self.assertEqual(self.calls["install"][0][0], "com.acme.one")
+
     def test_explicit_profile_replaces_shell_record(self):
-        # 显式描述文件：独立 App 只能用它那一个包名 = 通用壳的包名，装上就顶掉了壳——壳号与各款清掉、apps 里同包名的旧款去掉，结果照实说
+        # 显式描述文件：独立 App 只能用它那一个包名 = 通用壳的包名，装上就顶掉了壳——壳号与各款清掉、apps 里同包名的旧款去掉，结果照实说。
+        #   12-18 起单款先按原包名装（上一条）；这台设备不认原包名签法（验签拒）才退回 #1941 那一问：会顶掉 G3 那款和通用 S2Arm，没确认不装、记录不动
         layout.save_device(self.c, "UDID1", dict(shellId="SID2", bundleId="com.acme.one", games={G2: {}}, apps={G3: dict(bundleId="com.acme.one")}))
         self.ph.bid = "com.acme.one"
         self.c.__dict__["_bids_on"] = {"UDID1": {"com.acme.one"}}   # 现查：手机上确实装着这个包名
+        real = self.ph.install
+        def strict(ipa, games, steps=True, bid=None):
+            if bid == KEEP1:
+                raise install.Failure("装不上 iPhone：ERROR: MismatchedApplicationIdentifierEntitlement (0xe8008016)", code="device_install_failed")
+            return real(ipa, games, steps=steps, bid=bid)
+        self.ph.install = strict
         with use_devcert(self.c, distribution=True, bundle="com.acme.one", appid=f"{TEAM}.com.acme.one"):
-            # #1941：装前先问——会顶掉 G3 那款和通用 S2Arm；没确认不装、记录不动
             with self.assertRaises(Failure) as e:
                 self.run_put()
             self.assertEqual(e.exception.code, "app_bundle_replace_confirm")
             self.assertIn("通用 S2Arm", str(e.exception)); self.assertIn("com.acme.one", str(e.exception))
-            self.assertEqual(self.calls["snap"], [])
+            self.assertIn("MismatchedApplicationIdentifierEntitlement", str(e.exception))
             self.assertEqual(sorted(layout.load_device(self.c, "UDID1")["apps"]), [G3])
             self.c.r["acceptBundleReplace"] = True
             out = self.run_put()
+        self.assertEqual(self.calls["install"][-1][0], "com.acme.one")
         rec = layout.load_device(self.c, "UDID1")
         self.assertEqual((sorted(rec["apps"]), rec["shellId"], rec["games"]), ([G1], "", {}))
         self.assertTrue(out["bundleFixed"])

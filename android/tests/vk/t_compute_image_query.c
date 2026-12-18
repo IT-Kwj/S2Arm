@@ -24,7 +24,8 @@ void nvn_plat_safepoint(void) {}
 // 跨局首用贴图预上传（rp_tex_pre.inc，经 rp_res.c）要清单目录：平台件 plat_nvn.c 依赖 android/log.h 宿主编不了，本测试不测预上传，给空目录 = 预上传不开
 const char *nvn_plat_dir(int which) { (void)which; return NULL; }
 int nvn_plat_flag(const char *name, int dflt) { (void)name; return dflt; }
-void nvn_plat_log(int level, const char *cls, const char *s) { (void)level; fprintf(stderr, "[%s] %s\n", cls, s); }
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
+void nvn_plat_log(int level, const char *cls, const char *s) { (void)level; s2a_test_logf("[%s] %s\n", cls, s); }
 static VKAPI_ATTR VkBool32 VKAPI_CALL validation(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
     VkDebugUtilsMessageTypeFlagsEXT type, const VkDebugUtilsMessengerCallbackDataEXT *data, void *user) {
     (void)type; (void)user;

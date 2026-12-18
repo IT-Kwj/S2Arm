@@ -91,13 +91,15 @@ m0=$(stat -c %Y "$T/c/build/.host_cfg" 2> /dev/null || stat -f %m "$T/c/build/.h
 m1=$(stat -c %Y "$T/c/build/.host_cfg" 2> /dev/null || stat -f %m "$T/c/build/.host_cfg")
 ck "算构建清单不碰本树 build/：配置戳内容 / 修改时间不变、不起 C# 构建，路由照常（含展开构建清单的探针单测）" '[ "$(cat "$T/c/build/.host_cfg")" = "S2A_CS= sentinel" ] && [ "$m0" = "$m1" ] && [ ! -e "$T/c/build/cs" ] && grep -q zz_hostsrcs_test "$T/o"'
 rm -rf "$T"
-# 覆盖面缓存（11-14：同内容只算一次，存 git 公共目录 s2a-gate-route/）：同树二次调用与关缓存结果逐字相同、且快；
+# 覆盖面缓存（11-14：同内容只算一次，存 git 公共目录 s2a-gate-route/）：同树二次调用命中缓存（缓存文件没被重写：只有一份、inode 不变）、与关缓存结果逐字相同；
+#   不按秒判命中（12-17：原判「二次调用 ≤ 2 秒」，门禁机负载高时 3 秒误红）；
 #   工作区里一份单测新点名 tools/l10n_merge.py → 下一次路由立刻带上它（指纹含工作区改动，不吃旧缓存）
 T=$(mktemp -d); git clone -q --shared "$H" "$T/c" 2> /dev/null && (cd "$T/c" && git checkout -q "$(git -C "$H" rev-parse HEAD)" 2> /dev/null); cp "$H/tools/gate_route.py" "$T/c/tools/"
 gr() { (cd "$T/c" && python3 tools/gate_route.py tests tools/l10n_merge.py 2> /dev/null | tr '\n' ' '); }
-c1=$(gr); t0=$SECONDS; c2=$(gr); dt=$((SECONDS - t0)); c0=$(cd "$T/c" && GATE_ROUTE_CACHE=0 python3 tools/gate_route.py tests tools/l10n_merge.py 2> /dev/null | tr '\n' ' ')
+ino() { find "$T/c/.git/s2a-gate-route" -name '*.json' -exec ls -i {} + 2> /dev/null | awk '{print $1}' | tr '\n' ' '; }
+c1=$(gr); i1=$(ino); c2=$(gr); i2=$(ino); c0=$(cd "$T/c" && GATE_ROUTE_CACHE=0 python3 tools/gate_route.py tests tools/l10n_merge.py 2> /dev/null | tr '\n' ' ')
 echo 'python3 "$H/tools/l10n_merge.py" --help > /dev/null 2>&1 || :' >> "$T/c/tests/os_junk_sync_test.sh"; c3=$(gr)
-ck "覆盖面缓存：二次调用 ${dt} 秒、与关缓存逐字相同；单测新点名文件后立刻路由到它" '[ "$c1" = "$c2" ] && [ "$c2" = "$c0" ] && [ $dt -le 2 ] && ! grep -q os_junk_sync_test <<< "$c1" && grep -q os_junk_sync_test <<< "$c3"'
+ck "覆盖面缓存：二次调用命中（缓存 inode ${i1}→${i2}）、与关缓存逐字相同；单测新点名文件后立刻路由到它" '[ "$c1" = "$c2" ] && [ "$c2" = "$c0" ] && [ -n "$i1" ] && [ "$i1" = "$i2" ] && [ $(wc -w <<< "$i1") = 1 ] && ! grep -q os_junk_sync_test <<< "$c1" && grep -q os_junk_sync_test <<< "$c3"'
 rm -rf "$T"
 # 只拷进假仓库跑的脚本不顺闭包展开、拷走的目录算输入（11-14 门禁减负）：gate_budget_test 只把 tools/gate.sh 拷进假仓库跑，
 #   旧口径顺着拷贝一路吃进 tests/gcbench/scan.py 这类无关文件；dev_run_test 用 cp -R 拷走整个 pack/，旧口径改 pack/orch/__init__.py 却不跑它

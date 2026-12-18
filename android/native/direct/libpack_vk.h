@@ -102,6 +102,8 @@ struct s2a_libpack_color_outputs {
 //   与现编 profile.Caps.SupportsGeometryShader 同一判据：没开 = miss。
 struct s2a_libpack_gfx {
     const char *topology;
+    uint64_t attr_types;         // 每位置 2 位：0 Float / 1 Uint / 2 Sint / 3 未知（不检查）；attr_types_valid 为 1 时校验顶点段输入数值类
+    int attr_types_valid;        // 1 = attr_types 来自本笔真实顶点属性格式（顶点格式与着色器输入类型不匹配是 Vulkan 未定义行为）
     const char *profile_json;
     size_t profile_bytes;
     uint32_t storage_alignment;   // 后端实际的 minStorageBufferOffsetAlignment

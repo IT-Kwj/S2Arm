@@ -161,5 +161,31 @@ src6.write_text('来源\tup\thttps://e.x/up\tMIT\tnxnative\n来源\tdup\thttps:/
 m1, u1 = len(list(seeds6.glob('*/ext_dup.tsv'))), len(list(seeds6.glob('*/ext_up.tsv')))
 ck(m0 == 12 and o.returncode == 0 and m1 == 0 and u1 == 12 and '【红】' not in o.stdout and '撤 12 份，其中 12 份的行已全由前面的来源收' in o.stdout,
    f'㉖ 派生仓 12 款全被前面来源同键收过：照撤 12、署名归前面来源 12 份、不报红退 0（m0={m0} m1={m1} u1={u1} rc={o.returncode}）')
-print(f'ext_pso_collect：{26 - fails}/26 通过'); sys.exit(1 if fails else 0)
+# ㉗（12-18 按文件解析缓存 --cache）：同一时刻有缓存与没缓存的种子目录逐字节相同；计数手算——两个来源 3 份清单：
+#   首跑 新解析 3、命中 0；再跑 命中 3、新解析 0、删旧 0；改 b 那一份后 命中 2、新解析 1、删旧 1（旧那份的缓存删掉）。
+#   b 有一行与 a 同款同键（跨来源去重照走：b 只写自己独有的那行）
+def mk(name, files):
+    d = T / 'm7' / name; d.mkdir(parents=True)
+    for rel, text in files.items(): (d / rel).parent.mkdir(parents=True, exist_ok=True); (d / rel).write_text(text)
+    for c in (['init', '-q'], ['add', '-A'], ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'x']): subprocess.run(['git', '-C', str(d)] + c, check=True)
+mk('a7', {'dm/games/0100A7A700000001/pso_manifest.tsv': f'S\t00000000000000a1_b\t0\n{r_ok}\n', 'dm/games/0100A7A700000002/pso_manifest.tsv': 'S\t00000000000000a2_b\t0\n'})
+mk('b7', {'dm/games/0100A7A700000001/pso_manifest.tsv': 'S\t00000000000000a1_b\t0\nS\t00000000000000b1_b\t0\n'})
+src7 = T / 'src7.tsv'; src7.write_text('来源\ta7\thttps://e.x/a7\tMIT\tnxnative\n来源\tb7\thttps://e.x/b7\tMIT\tnxnative\n')
+cache = T / 'cache7'
+def run7(seeds, cached):
+    return subprocess.run([sys.executable, str(R / 'tools/ext_pso_collect.py'), str(T / 'm7'), str(seeds), '--sources', str(src7)] + (['--cache', str(cache)] if cached else []), capture_output=True, text=True)
+def tree(d): return {str(f.relative_to(d)): f.read_bytes() for f in sorted(d.rglob('*')) if f.is_file()}
+def stat(o): m = re.search(r'解析缓存：命中 (\d+)、新解析 (\d+)、删旧 (\d+)', o.stdout); return tuple(map(int, m.groups())) if m else None
+oa, ob = run7(T / 's7a', False), run7(T / 's7b', True)
+ck(oa.returncode == ob.returncode == 0 and tree(T / 's7a') == tree(T / 's7b') and len(tree(T / 's7a')) == 3 and stat(ob) == (0, 3, 0),
+   f'㉗ 首跑：有无缓存种子目录逐字节相同（3 份）、命中 0 新解析 3 删旧 0（{stat(ob)}）')
+ob = run7(T / 's7b', True)
+ck(ob.returncode == 0 and tree(T / 's7a') == tree(T / 's7b') and stat(ob) == (3, 0, 0), f'㉗ 再跑：命中 3 新解析 0 删旧 0、种子不变（{stat(ob)}）')
+q = T / 'm7/b7/dm/games/0100A7A700000001/pso_manifest.tsv'; q.write_text(q.read_text() + 'S\t00000000000000b2_b\t0\n')
+subprocess.run(['git', '-C', str(T / 'm7/b7'), '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-am', 'y'], check=True)
+oa, ob = run7(T / 's7a', False), run7(T / 's7b', True)
+ck(oa.returncode == ob.returncode == 0 and tree(T / 's7a') == tree(T / 's7b') and stat(ob) == (2, 1, 1) and len(list(cache.glob('*.json.gz'))) == 3
+   and 'S\t00000000000000b2_b\t0' in (T / 's7b/0100A7A700000001/ext_b7.tsv').read_text(),
+   f'㉗ 改一份：命中 2 新解析 1 删旧 1、缓存剩 3 份、新行写进、有无缓存仍逐字节相同（{stat(ob)}）')
+print(f'ext_pso_collect：{29 - fails}/29 通过'); sys.exit(1 if fails else 0)
 PY

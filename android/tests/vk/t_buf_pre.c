@@ -92,8 +92,9 @@ int nvn_plat_flag(const char *name, int fallback) {
     if (!strcmp(name, "nvk_dq")) return dq;
     return fallback;
 }
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
 void nvn_plat_log(int level, const char *category, const char *line) {
-    fprintf(stderr, "[%s] %s\n", category, line);
+    s2a_test_logf("[%s] %s\n", category, line);
     if (strcmp(category, "buf_pre")) return;
     if (!strncmp(line, "manifest published", 18)) atomic_fetch_add(&published, 1);
     if (!strncmp(line, "worker-ready ", 13)) atomic_fetch_add(&ready, 1);

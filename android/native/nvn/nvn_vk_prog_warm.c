@@ -676,6 +676,8 @@ int nvk_prog_warm_load(void) {
             s.rec.draw.topology = nvk_topology_from_name(dec->gfx.topology);
             for (unsigned j = 0; j < 8; j++)
                 nvk_warm_output_type(&s.rec.draw, j, dec->gfx.fragment_output_types[j]);
+            for (unsigned j = 0; j < 32; j++)
+                nvk_warm_attr_type(&s.rec.draw, j, dec->gfx.attribute_types[j]);
         }
         if (usable == keep_cap) { filtered++; continue; }   // 本局上限比文件小：更冷的丢掉
         const uint8_t c1_had = s.rec.c1_ok;

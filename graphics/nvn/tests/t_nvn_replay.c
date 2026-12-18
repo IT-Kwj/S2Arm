@@ -42,7 +42,7 @@ static int g_red_lines; static char g_last_red[200];
 static int g_pf_red; static char g_pf_last[640];   // 图形管线失败分类的红行（rp_pfail_note）
 static int g_arena_truncated_lines;
 static int g_arena_detail_lines; static char g_arena_detail[256]; static char g_arena697_lines[32][256];
-static char g_ps_lines[8][320]; static int g_ps_n;   // 池统计行（cls "poolstats"）收下来给 t_pool_stats 核
+static char g_ps_lines[8][512]; static int g_ps_n;   // 池统计行（cls "poolstats"）收下来给 t_pool_stats 核
 static char g_tdiag_lines[32][320], g_tdiag_summary[320]; static int g_tdiag_n, g_tdiag_summaries, g_flag_tdiag;
 static int g_csd_lines; static char g_csd_line[256];   // 类型 3 句柄的采样器号没登记、绑默认采样器：每局首次的那一行（#1594 片 6）
 static int g_ubo_zero_lines; static char g_ubo_zero_line[256];   // 常量缓冲句柄指向没登记的号、绑零贴图：每局首次的那一行（#1594 片 4）
@@ -1481,8 +1481,17 @@ static void t_pool_many(void) {
 // 契约：答案与「候选 = 起点不超过地址的最后一个池、装得下才算」逐位一致（rp_pool_find 与 nvn_be_addr 两个入口都对）；
 // 重复的查找真的命中备忘；池表一变（加池 / 删池 / 同起点换大小）旧记录整张作废；开关关着时不命中也不计数。
 // 参考答案由用例自己登记的池直接线性扫出，不经被测实现。池区间允许嵌套：一个池的存储可能落在另一个池的区间里，
-// 命中的是「起点不超过地址、且真正覆盖 [addr, addr+len) 的池里起点最大的那个」（更具体的池优先）。
+// 命中的是「真正覆盖 [addr, addr+len)、又没被别的池整段包住的池里起点最大的那个」（同一片内存只认外层池）。
 int rp_pool_find(uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size);   // rp_entry.c（rp_draw.c 也是就地声明）
+// 块测试区（g_block_arena 里按 BLOCK_TEST_ALIGN 对齐的那段）：取用前核整个区里没有别的用例留下的池。
+//   12-18：t_mirror_cap 在区首登记了池没删，ASLR 让对齐后的起点恰在区首 + 1 页时（16 种页内相位之一），那个池整段盖住后面用例登记的池，
+//   后者按 4.6 成了内层池、查找答成遗留池，脏页同步落到别的镜像上（ASan 档约 6% 的局 14 项红）。逐页查，漏删当场必红、不再看地址运气。
+static uint8_t *block_mem_take(void) {
+    int left = 0;
+    for (size_t i = 0; i < sizeof g_block_arena; i += PG) if (rp_pool_find((uint64_t)(uintptr_t)(g_block_arena + i), 1, NULL, NULL)) { left = 1; break; }
+    CHECK(!left);   // 有前一个用例没 nvn_be_pool_del 的池
+    return (uint8_t *)(((uintptr_t)g_block_arena + BLOCK_TEST_ALIGN - 1) & ~(uintptr_t)(BLOCK_TEST_ALIGN - 1));
+}
 typedef struct { uint64_t a, n; int live; } pm_ref_t;
 enum { PM_SLOTS = 24 };
 static pm_ref_t g_pmr[PM_SLOTS]; static _Alignas(4096) uint8_t g_pm_arena[0x10000];
@@ -1491,7 +1500,12 @@ static int pm_ref_find(uint64_t addr, uint64_t len, uint64_t *a, uint64_t *n) {
     for (int i = 0; i < PM_SLOTS; i++) {
         if (!g_pmr[i].live || g_pmr[i].a > addr) continue;
         if (addr - g_pmr[i].a > g_pmr[i].n || len > g_pmr[i].n - (addr - g_pmr[i].a)) continue;
-        if (cand < 0 || g_pmr[i].a > g_pmr[cand].a) cand = i;   // 嵌套时更具体的池优先
+        int inner = 0;                                       // 被别的池整段包住的池（内层）不算答案：同一片内存只认外层池
+        for (int k = 0; k < PM_SLOTS && !inner; k++)
+            if (k != i && g_pmr[k].live && g_pmr[k].a <= g_pmr[i].a && g_pmr[k].a + g_pmr[k].n >= g_pmr[i].a + g_pmr[i].n &&
+                (g_pmr[k].a + g_pmr[k].n > g_pmr[i].a + g_pmr[i].n || g_pmr[k].a < g_pmr[i].a)) inner = 1;
+        if (inner) continue;
+        if (cand < 0 || g_pmr[i].a > g_pmr[cand].a) cand = i;   // 外层池之间起点大的优先
     }
     if (cand < 0) return 0;
     *a = g_pmr[cand].a; *n = g_pmr[cand].n; return 1;
@@ -1677,130 +1691,154 @@ static void t_pool_l2_memo(void) {
 }
 
 // 前置直接映射的可答区间守卫（pool_find_memo 里 l2 探测的 addr >= d->lo / addr < d->lim）：直接映射散列只看
-// addr >> 12，两个守卫要能被单测杀死，查询就得落在「同一 4 KiB 页、却分属不同池」的地址上。这里把外层池、
-// 嵌套小池、紧接在后的池排进同一页：外层池条目暖进直接映射格后，页内低于下界 / 高于上界的地址都必须被挡住。
+// addr >> 12，两个守卫要能被单测杀死，查询就得落在「同一 4 KiB 页、却分属不同池」的地址上。
+// 同一页里并排三个互不包含的池 LOW / MID / AFTER：MID 的条目暖进直接映射格后，页内低于它起点 / 不低于下一个池起点的地址都必须被挡住。
 static uint8_t g_l2b_arena[1 << 20] __attribute__((aligned(0x1000)));
 static void t_pool_l2_bounds(void) {
     extern uint64_t rp_pool_l2_hits(void);
     const int n0 = rp_pool_count();
     const uint64_t B = (uint64_t)(uintptr_t)g_l2b_arena;
-    const uint64_t BIG = 1u << 20, SMALL = 0x100, IN_SMALL = 0x10000, AFTER = 0x10200;
-    CHECK(pool_l2_slot_test(B + 0x10080) == pool_l2_slot_test(B + 0x10180) &&
-          pool_l2_slot_test(B + AFTER + 0x80) == pool_l2_slot_test(B + 0x10180));   // 前提：页内三个地址同格
-    nvn_be_pool_add(g_l2b_arena, BIG);                                   // 外层池，覆盖整块
-    nvn_be_pool_add((const void *)(uintptr_t)(B + IN_SMALL), SMALL);     // 嵌套在小池尾之前
-    nvn_be_pool_add((const void *)(uintptr_t)(B + AFTER), SMALL);        // 紧接其后：外层池条目的可答上界就是它的起点
+    const uint64_t SMALL = 0x100, LOW = 0x10000, MID = 0x10100, AFTER = 0x10200, FAR = 0x40000;
+    CHECK(pool_l2_slot_test(B + LOW + 0x80) == pool_l2_slot_test(B + MID + 0x80) &&
+          pool_l2_slot_test(B + AFTER + 0x80) == pool_l2_slot_test(B + MID + 0x80));   // 前提：页内三个地址同格
+    CHECK(pool_l2_slot_test(B + FAR) != pool_l2_slot_test(B + MID + 0x80));
+    nvn_be_pool_add((const void *)(uintptr_t)(B + LOW), SMALL);
+    nvn_be_pool_add((const void *)(uintptr_t)(B + MID), SMALL);
+    nvn_be_pool_add((const void *)(uintptr_t)(B + AFTER), SMALL);
+    nvn_be_pool_add((const void *)(uintptr_t)(B + FAR), SMALL);
     const uint8_t *m = NULL; uint64_t n = 0;
-    // 暖外层池的条目：越过后一个池的起点之前、还在同一页。锁内二分答外层池，可答区间 [0x10100, 0x10200)
-    CHECK(rp_pool_find(B + 0x10180, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B && n == BIG);
-    // 先查外层池里另一页的地址，把本线程单格（rp_entry.c pool_tls.last）换成别的条目：下一次同址查找才落到直接映射这一级
-    CHECK(pool_l2_slot_test(B + 0x40000) != pool_l2_slot_test(B + 0x10180));
-    CHECK(rp_pool_find(B + 0x40000, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B && n == BIG);
+    // 暖 MID 的条目：可答区间 [MID, AFTER)
+    CHECK(rp_pool_find(B + MID + 0x80, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + MID && n == SMALL);
+    // 先查别页的池，把本线程单格（rp_entry.c pool_tls.last）换成别的条目：下一次同址查找才落到直接映射这一级
+    CHECK(rp_pool_find(B + FAR + 0x10, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + FAR);
     const uint64_t l2a = rp_pool_l2_hits();
-    CHECK(rp_pool_find(B + 0x10180, 0x10, NULL, NULL) == 1);
-    CHECK(rp_pool_l2_hits() == l2a + 1);                                 // 直接映射格确实拿着外层池的条目
-    // 上界：越过 0x10200 的同页地址，不能由外层池的条目答（那条目的区间到 0x10200 为止）
+    CHECK(rp_pool_find(B + MID + 0x80, 0x10, NULL, NULL) == 1);
+    CHECK(rp_pool_l2_hits() == l2a + 1);                                 // 直接映射格确实拿着 MID 的条目
+    // 上界：AFTER 里的同页地址，不能由 MID 的条目答
     CHECK(rp_pool_find(B + AFTER + 0x80, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + AFTER && n == SMALL);
-    // 重新暖回外层池的条目（MRU 里那条还在，命中时写回直接映射格）
-    CHECK(rp_pool_find(B + 0x10180, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B && n == BIG);
-    // 下界：小池里的同页地址，低于外层池条目的下界 0x10100，不能由它答
-    CHECK(rp_pool_find(B + 0x10080, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + IN_SMALL && n == SMALL);
+    // 重新暖回 MID 的条目（MRU 里那条还在，命中时写回直接映射格）
+    CHECK(rp_pool_find(B + MID + 0x80, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + MID && n == SMALL);
+    // 下界：LOW 里的同页地址，低于 MID 条目的下界，不能由它答
+    CHECK(rp_pool_find(B + LOW + 0x80, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + LOW && n == SMALL);
+    // 上界真正承重的情形（4.6 起）：部分重叠的两个外层池 OVA [OVA, OVA+SMALL)、OVB [OVB, OVB+SMALL)，OVB 起点落在 OVA 中段。
+    //   重叠段按「起点最大、能整段盖住」答 OVB；OVA 的条目可答区间到 OVB 起点为止，不看上界就会把重叠段错答成 OVA。
+    //   （上面 AFTER 那条并排不重叠，MID 条目本来就因装不下被挡，不靠上界；嵌套池 4.6 起是内层、不作答案，也不靠上界。）
+    const uint64_t OVA = 0x10400, OVB = 0x10480, FAR2 = 0x50000;
+    CHECK(pool_l2_slot_test(B + OVA + 0x10) == pool_l2_slot_test(B + OVB + 0x40));   // 前提：同页同格
+    CHECK(pool_l2_slot_test(B + FAR2) != pool_l2_slot_test(B + OVA + 0x10));
+    nvn_be_pool_add((const void *)(uintptr_t)(B + OVA), SMALL);
+    nvn_be_pool_add((const void *)(uintptr_t)(B + OVB), SMALL);
+    nvn_be_pool_add((const void *)(uintptr_t)(B + FAR2), SMALL);
+    CHECK(rp_pool_find(B + OVA + 0x10, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + OVA && n == SMALL);   // 暖 OVA：可答区间 [OVA, OVB)
+    CHECK(rp_pool_find(B + FAR2 + 0x10, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + FAR2);              // 换掉单格
+    const uint64_t l2o = rp_pool_l2_hits();
+    CHECK(rp_pool_find(B + OVA + 0x10, 0x10, NULL, NULL) == 1);
+    CHECK(rp_pool_l2_hits() == l2o + 1);                                                                        // 直接映射格拿着 OVA 的条目
+    // 重叠段（OVA、OVB 都整段盖住）：答 OVB
+    CHECK(rp_pool_find(B + OVB + 0x40, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + OVB && n == SMALL);
+    // 全局单格快路（pool_find_fast 的 [lo, lim)）同理：备忘关着，OVA 的查找把快路格写成 OVA、可答区间到 OVB 起点；重叠段仍答 OVB
+    pm_flag(0);
+    const uint64_t fhv = rp_pool_fast_hits();
+    CHECK(rp_pool_find(B + OVA + 0x20, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + OVA);
+    CHECK(rp_pool_find(B + OVA + 0x30, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + OVA);
+    CHECK(rp_pool_fast_hits() >= fhv + 1);                                                                      // 快路格确实拿着 OVA
+    CHECK(rp_pool_find(B + OVB + 0x50, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + OVB && n == SMALL);   // 快路要挡住、锁内答 OVB
+    pm_flag(1);
+    nvn_be_pool_del((const void *)(uintptr_t)(B + FAR2));
+    nvn_be_pool_del((const void *)(uintptr_t)(B + OVB));
+    nvn_be_pool_del((const void *)(uintptr_t)(B + OVA));
+    nvn_be_pool_del((const void *)(uintptr_t)(B + FAR));
     nvn_be_pool_del((const void *)(uintptr_t)(B + AFTER));
-    nvn_be_pool_del((const void *)(uintptr_t)(B + IN_SMALL));
-    nvn_be_pool_del(g_l2b_arena);
+    nvn_be_pool_del((const void *)(uintptr_t)(B + MID));
+    nvn_be_pool_del((const void *)(uintptr_t)(B + LOW));
     CHECK(rp_pool_count() == n0);
 }
 
-// ---------- 嵌套池：一个池的存储落在另一个池的区间里（#1345） ----------
-// 契约：命中的是「起点不超过地址、且真正覆盖 [addr, addr+len) 的池里起点最大的那个」。
-// 旧实现只取「起点不超过地址的最后一个池」，候选装不下就返回 0——大池会被区间内的小池遮蔽。
+// ---------- 嵌套池：一个池的存储落在另一个池的区间里（#1345；12-17 改成只认外层池） ----------
+// 契约：同一片客体内存只认一个池。整段落在别的池里的池（内层）永远不是答案，落在里面的访问一律答外层池；
+//   外层池之间按「起点最大、能整段盖住」取。期望值按用例登记的区间现算，不经被测实现。
+// 旧契约「更具体的池优先」：同一段字节按访问长度落进内层或外层两份镜像（见 t_pool_nested_gpu_write）。
 static uint8_t g_pn_arena[1 << 20] __attribute__((aligned(16)));
 static void t_pool_nested(void) {
     const uint64_t B = (uint64_t)(uintptr_t)g_pn_arena;
     const uint64_t BIG = 1u << 20, SMALL = 0x2000, SMALL_OFF = 0x10000;
     const int n0 = rp_pool_count();
     const uint8_t *m = NULL; uint64_t n = 0; void *buf = NULL; uint64_t off = 0;
-    // ① 先加 1 MiB 大池，再在其 +0x10000 处加 8 KB 小池
+    uint64_t ov0[6], ov[6]; rp_pool_overlap_stats(ov0);
+    // ① 先加 1 MiB 大池，再在其 +0x10000 处加 8 KB 小池：小池是内层
     nvn_be_pool_add(g_pn_arena, BIG);
     nvn_be_pool_add(g_pn_arena + SMALL_OFF, SMALL);
     CHECK(rp_pool_count() == n0 + 2);
-    // ② 小池内地址 → 小池
-    m = NULL; n = 0;
-    CHECK(rp_pool_find(B + SMALL_OFF + 0x10, 0x20, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + SMALL_OFF && n == SMALL);
-    buf = NULL; off = 0;
-    CHECK(nvn_be_addr(B + SMALL_OFF + 0x10, 0x20, &buf, &off) == 1 && (uint64_t)(uintptr_t)buf == B + SMALL_OFF && off == 0x10);
-    // ③ 大池内、小池之外（小池之后的地址，旧实现会被小池遮蔽返回 0）→ 大池
-    m = NULL; n = 0;
-    CHECK(rp_pool_find(B + SMALL_OFF + 0x4000, 0x20, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B && n == BIG);
-    // ④ 起点在小池内、长度跨过小池尾但没出大池 → 大池
-    m = NULL; n = 0;
-    CHECK(rp_pool_find(B + SMALL_OFF + 0x1ff0, 0x100, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B && n == BIG);
-    // ⑤ 先查大池内地址（让快路/备忘发布大池），再查小池内地址 → 仍必须是小池
-    //    备忘先关掉：备忘里若已经有小池记录，会先于快路答出，就测不到快路的上界（lim）了
+    rp_pool_overlap_stats(ov);
+    CHECK(ov[0] == ov0[0] + 1 && ov[1] == ov0[1] + SMALL && ov[2] == ov0[2]);   // 嵌套 1 个、8 KB，部分重叠不变
+    // ② 小池内地址 → 大池（两个入口一致），且记一次「改答外层」
     pm_flag(0);
-    CHECK(rp_pool_find(B + SMALL_OFF + 0x4000, 0x20, NULL, NULL) == 1);
-    CHECK(rp_pool_find(B + SMALL_OFF + 0x20, 0x40, NULL, NULL) == 1);
-    m = NULL; n = 0;
-    CHECK(rp_pool_find(B + SMALL_OFF + 0x20, 0x40, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + SMALL_OFF && n == SMALL);
-    pm_flag(1);
-    // ⑥ 同一小池内地址连查 3 次（覆盖备忘与快路）：每次都要与锁内结论一致
-    for (int i = 0; i < 3; i++) {
-        m = NULL; n = 0;
-        CHECK(rp_pool_find(B + SMALL_OFF + 0x30, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + SMALL_OFF && n == SMALL);
-    }
-    // ⑦ 删掉小池：小池内地址回落到大池
-    nvn_be_pool_del(g_pn_arena + SMALL_OFF);
-    CHECK(rp_pool_count() == n0 + 1);
     m = NULL; n = 0;
     CHECK(rp_pool_find(B + SMALL_OFF + 0x10, 0x20, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B && n == BIG);
-    // ⑧ 两个入口（rp_pool_find / nvn_be_addr）同一地址答案一致
-    {
-        static const uint64_t qo[5] = { 0x10, SMALL_OFF + 0x10, SMALL_OFF + 0x4000, BIG - 0x10, BIG };
-        static const uint64_t ql[5] = { 0x20, 0x20, 0x40, 0x20, 0x10 };
-        for (int i = 0; i < 5; i++) {
-            const uint8_t *mm = NULL; uint64_t nn = 0;
-            void *bb = NULL; uint64_t oo = 0;
-            const int h1 = rp_pool_find(B + qo[i], ql[i], &mm, &nn);
-            const int h2 = nvn_be_addr(B + qo[i], ql[i], &bb, &oo);
-            CHECK(h1 == h2);
-            if (h1 && h2) CHECK(mm == (const uint8_t *)bb && oo == B + qo[i] - (uint64_t)(uintptr_t)mm && nn == BIG);
-        }
-    }
-    // ⑨ 快路：小池放回来，关掉备忘，查大池内、小池之后的地址两次——第二次必须走快路
-    nvn_be_pool_add(g_pn_arena + SMALL_OFF, SMALL);
-    CHECK(rp_pool_count() == n0 + 2);
-    pm_flag(0);
+    buf = NULL; off = 0;
+    CHECK(nvn_be_addr(B + SMALL_OFF + 0x10, 0x20, &buf, &off) == 1 && (uint64_t)(uintptr_t)buf == B && off == SMALL_OFF + 0x10);
+    rp_pool_overlap_stats(ov);
+    CHECK(ov[4] >= ov0[4] + 1);
+    // ③ 大池内、小池之后 → 大池；④ 起点在小池内、跨过小池尾 → 大池
+    CHECK(rp_pool_find(B + SMALL_OFF + 0x4000, 0x20, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B && n == BIG);
+    CHECK(rp_pool_find(B + SMALL_OFF + 0x1ff0, 0x100, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B && n == BIG);
+    // ⑤ 先后两种长度查同一段字节（整段在小池里 / 伸出小池），答的必须是同一个池——旧契约这里分成两个池
+    const uint8_t *m1 = NULL, *m2 = NULL;
+    CHECK(rp_pool_find(B + SMALL_OFF + 0x40, 0x10, &m1, NULL) == 1 && rp_pool_find(B + SMALL_OFF + 0x40, 0x3000, &m2, NULL) == 1 && m1 == m2 && (uint64_t)(uintptr_t)m1 == B);
+    // ⑥ 快路与备忘：同一小池内地址连查，每次都答大池；快路确实命中（内层池不切断外层池的可答区间）
     uint64_t fh0 = rp_pool_fast_hits();
-    m = NULL; n = 0;
-    CHECK(rp_pool_find(B + SMALL_OFF + 0x4000, 0x20, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B && n == BIG);
-    CHECK(rp_pool_fast_hits() == fh0);
-    m = NULL; n = 0;
-    CHECK(rp_pool_find(B + SMALL_OFF + 0x4000, 0x20, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B && n == BIG);
-    CHECK(rp_pool_fast_hits() == fh0 + 1);
-    // ⑩ 备忘：开着时同地址连查 3 次，备忘命中数要增加（可答区间没被小池切断）
-    pm_flag(1);
-    uint64_t hz0 = pm_hits();
-    // 先查一次小池内地址：把快路/备忘指向小池，随后的大池地址装不下，只能回落锁内并写入大池的记录
-    m = NULL; n = 0;
-    CHECK(rp_pool_find(B + SMALL_OFF + 0x20, 0x40, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + SMALL_OFF && n == SMALL);
     for (int i = 0; i < 3; i++) {
         m = NULL; n = 0;
-        CHECK(rp_pool_find(B + SMALL_OFF + 0x4100, 0x20, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B && n == BIG);
+        CHECK(rp_pool_find(B + SMALL_OFF + 0x30, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B && n == BIG);
+    }
+    CHECK(rp_pool_fast_hits() >= fh0 + 2);
+    pm_flag(1);
+    static uint8_t bump[0x100]; nvn_be_pool_add(bump, sizeof bump);   // 推进池表代际：快路作废，下一次查找走锁内并记进备忘
+    uint64_t hz0 = pm_hits();
+    for (int i = 0; i < 3; i++) {
+        m = NULL; n = 0;
+        CHECK(rp_pool_find(B + SMALL_OFF + 0x100 + (uint64_t)i * 0x10, 0x10, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B && n == BIG);
     }
     CHECK(pm_hits() >= hz0 + 2);   // 后两次从备忘答出
-    // ⑪ 左端：[大池起点, 小池起点) 的地址连查两次，第二次走快路
-    pm_flag(0);
-    uint64_t fh1 = rp_pool_fast_hits();
-    m = NULL; n = 0;
-    CHECK(rp_pool_find(B + 0x800, 0x20, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B && n == BIG);
-    CHECK(rp_pool_fast_hits() == fh1);
-    m = NULL; n = 0;
-    CHECK(rp_pool_find(B + 0x800, 0x20, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B && n == BIG);
-    CHECK(rp_pool_fast_hits() == fh1 + 1);
-    pm_flag(1);
-    nvn_be_pool_del(g_pn_arena + SMALL_OFF);
-    CHECK(rp_pool_count() == n0 + 1);
+    nvn_be_pool_del(bump);
+    // ⑦ 先加小池、后加大池（顺序反过来）：小池同样变内层
+    nvn_be_pool_del(g_pn_arena); nvn_be_pool_del(g_pn_arena + SMALL_OFF);
+    CHECK(rp_pool_count() == n0);
+    nvn_be_pool_add(g_pn_arena + SMALL_OFF, SMALL);
+    CHECK(rp_pool_find(B + SMALL_OFF + 0x10, 0x20, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + SMALL_OFF);   // 只有小池时答小池
+    nvn_be_pool_add(g_pn_arena, BIG);
+    CHECK(rp_pool_find(B + SMALL_OFF + 0x10, 0x20, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B && n == BIG);
+    // ⑧ 删大池：小池回到外层，小池内地址答小池、池外没有
     nvn_be_pool_del(g_pn_arena);
+    CHECK(rp_pool_find(B + SMALL_OFF + 0x10, 0x20, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + SMALL_OFF && n == SMALL);
+    CHECK(rp_pool_find(B + SMALL_OFF + 0x4000, 0x20, NULL, NULL) == 0);
+    rp_pool_overlap_stats(ov);
+    CHECK(ov[0] == ov0[0] && ov[1] == ov0[1]);
+    // ⑨ 同起点：大池与小池同起点，小池是内层；同起点同大小的重复登记只认一条，删掉一条另一条照样答
+    nvn_be_pool_del(g_pn_arena + SMALL_OFF);
+    nvn_be_pool_add(g_pn_arena, SMALL); nvn_be_pool_add(g_pn_arena, BIG);
+    CHECK(rp_pool_find(B + 0x10, 0x20, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B && n == BIG);
+    rp_pool_overlap_stats(ov); CHECK(ov[0] == ov0[0] + 1 && ov[1] == ov0[1] + SMALL);
+    nvn_be_pool_del(g_pn_arena); nvn_be_pool_del(g_pn_arena);   // 注销按起点删第一条
+    CHECK(rp_pool_count() == n0);
+    nvn_be_pool_add(g_pn_arena, SMALL); nvn_be_pool_add(g_pn_arena, SMALL);
+    rp_pool_overlap_stats(ov); CHECK(ov[0] == ov0[0] + 1);
+    CHECK(rp_pool_find(B + 0x10, 0x20, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B && n == SMALL);
+    nvn_be_pool_del(g_pn_arena);
+    rp_pool_overlap_stats(ov); CHECK(ov[0] == ov0[0]);
+    CHECK(rp_pool_find(B + 0x10, 0x20, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B && n == SMALL);
+    nvn_be_pool_del(g_pn_arena);
+    // ⑩ 部分重叠（互不包含）：P [0, 0x2000)、Q [0x1000, 0x3000)。计 1 个、交叠 0x1000；两池都盖住的访问答起点大的 Q，并记一次
+    nvn_be_pool_add(g_pn_arena, 0x2000); nvn_be_pool_add(g_pn_arena + 0x1000, 0x2000);
+    rp_pool_overlap_stats(ov); CHECK(ov[0] == ov0[0] && ov[2] == ov0[2] + 1 && ov[3] == ov0[3] + 0x1000);
+    pm_flag(0);
+    const uint64_t ph0 = ov[5];
+    CHECK(rp_pool_find(B + 0x1800, 0x100, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B + 0x1000);
+    CHECK(rp_pool_find(B + 0x800, 0x100, &m, &n) == 1 && (uint64_t)(uintptr_t)m == B);
+    rp_pool_overlap_stats(ov); CHECK(ov[5] >= ph0 + 1);
+    pm_flag(1);
+    nvn_be_pool_del(g_pn_arena + 0x1000); nvn_be_pool_del(g_pn_arena);
+    rp_pool_overlap_stats(ov); CHECK(ov[0] == ov0[0] && ov[2] == ov0[2] && ov[3] == ov0[3]);
     CHECK(rp_pool_count() == n0);
 }
 
@@ -1818,7 +1856,7 @@ static void res_fresh(void) { rp_res_reset(); memset(g_tmem, 0, sizeof g_tmem); 
 static void t_tex_linear_dirty_rows(void) {
     nvn_be_sub_begin();
     res_fresh();
-    g_block_mem = (uint8_t *)(((uintptr_t)g_block_arena + BLOCK_TEST_ALIGN - 1) & ~(uintptr_t)(BLOCK_TEST_ALIGN - 1));
+    g_block_mem = block_mem_take();
     memset(g_wp_dirty, 0, sizeof g_wp_dirty); g_wp_on = 0;
     tex_t t = mk_tex(7101, 0, NVN_FORMAT_R8, 4096, 64, 1, NVN_TEXTURE_FLAGS_LINEAR);
     t.mem = g_block_mem; g_tp.size = sizeof g_tmem;
@@ -2161,7 +2199,7 @@ static void t_tex_evict(void) {
 static void t_tex_bl_dirty_rects(void) {
     nvn_be_sub_begin();
     res_fresh();
-    g_block_mem = (uint8_t *)(((uintptr_t)g_block_arena + BLOCK_TEST_ALIGN - 1) & ~(uintptr_t)(BLOCK_TEST_ALIGN - 1));
+    g_block_mem = block_mem_take();
     memset(g_wp_dirty, 0, sizeof g_wp_dirty); g_wp_on = 0;
     memset(g_block_gen, 0, sizeof g_block_gen);   // 前面用例留下的页代号清掉：下面「改一页」要让代号真变（日志替身按代号变了出事件）
     tex_t t = mk_tex(7201, 0, NVN_FORMAT_RGBA8, 256, 256, 2, 0);
@@ -3919,6 +3957,37 @@ static void t_gpu_deswizzle_pending(void) {
     g_caps_extra &= ~NVN_GPU_CAP_GPU_DESWIZZLE; g_buf_cpu_auto = 0; g_pg_tracked = 1; nvn_be_shutdown_session(); res_fresh();
 }
 
+// 嵌套池上的 GPU 写：经内层池的地址写、经伸出内层池的范围读，同一次提交里必须看到同一份镜像、同一笔未落地的写（#2696 同类：间接绘制参数读到旧的 0）。
+//   期望由用例自己算：写进去的字节就是读出来要见到的字节；「这段有没有未落地的 GPU 写」必须答有。
+//   旧契约下两次解析落到内层、外层两个池的两份镜像：读的那份是旧内容、查询答没有。
+static void t_pool_nested_gpu_write(void) {
+    extern uint64_t rp_buf_gpu_write_note(uint64_t, uint64_t, uint64_t *);
+    extern void rp_buf_gpu_write_land(uint64_t, uint64_t, int);
+    nvn_be_shutdown_session(); res_fresh(); nvn_unimpl_reset(); g_buf_cpu_auto = 1; g_pg_tracked = 0;
+    const uint64_t OUT = sizeof g_tmem, IN_OFF = 0x10000, IN = 0x2000, W = IN_OFF + 0x40;
+    memset(g_tmem, 0, sizeof g_tmem);
+    nvn_be_pool_add(g_tmem, OUT); nvn_be_pool_add(g_tmem + IN_OFF, IN);
+    nvn_be_sub_begin();
+    const uint64_t base = (uint64_t)(uintptr_t)g_tmem;
+    nvn_gpu_buf ma = NULL, mb = NULL; uint64_t oa = 0, ob = 0, key = 0;
+    CHECK(rp_buf_resolve(&g_fake_cmd, base + IN_OFF, 0x100, &ma, &oa) && ma && ma->cpu);             // 「经 A」：整段在内层池里
+    uint64_t id = rp_buf_gpu_write_note(base + W, 16, &key); CHECK(id != 0);
+    if (ma && ma->cpu) memset((uint8_t *)ma->cpu + oa + (W - IN_OFF), 0x7b, 16);                      // GPU 把新值写进这份镜像
+    CHECK(rp_buf_resolve(&g_fake_cmd, base + IN_OFF - 0x100, 0x400, &mb, &ob) && mb && mb->cpu);     // 「经 B」：伸出内层池的范围（间接参数这类）
+    const uint8_t *rd = mb && mb->cpu ? (const uint8_t *)mb->cpu + ob + (W - (IN_OFF - 0x100)) : NULL;
+    int same = 0, seen = 0;
+    if (rd) { same = ma == mb; seen = rd[0] == 0x7b && rd[15] == 0x7b; }
+    printf("嵌套池 GPU 写：经内层写、经外层读 → 同一份镜像 %d、读到新值 %d、查询有未落地写 %d（期望 1 / 1 / 1）\n", same, seen, rp_buf_gpu_write_pending(base + IN_OFF - 0x100, 0x400));
+    CHECK(same && seen);
+    CHECK(rp_buf_gpu_write_pending(base + IN_OFF - 0x100, 0x400) == 1);
+    CHECK(key == base);                                                                                  // 写登记在外层池上
+    if (id) rp_buf_gpu_write_land(key, id, 1);
+    CHECK(g_tmem[W] == 0x7b && g_tmem[W + 15] == 0x7b);                                                  // 落地回到游戏内存
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    nvn_be_pool_del(g_tmem + IN_OFF); nvn_be_pool_del(g_tmem);
+    g_buf_cpu_auto = 0; g_pg_tracked = 1; nvn_be_shutdown_session(); res_fresh();
+}
+
 // 后端块线性上传报 rc（校验 / 暂存失败不粘滞命令缓冲）：回放具名回退 CPU，贴图照传且 uploaded 置位（rp_res_uploads 只在置位时 +1）。
 // 负对照：upload_all 不看 rc 直接 goto done → g_nup 不涨但 resolve 照样成，断言红。
 static void t_gpu_deswizzle_backend_fail(void) {
@@ -3936,7 +4005,7 @@ static void t_gpu_deswizzle_backend_fail(void) {
 // 诊断只认完整、稳定的原始内容；未跟踪或上传期间有写不能算内容未变。
 static void t_tex_reupload_diag(void) {
     nvn_be_sub_begin(); res_fresh(); g_flag_tdiag = 1; g_tdiag_n = g_tdiag_summaries = 0; g_pg_tracked = 1;
-    g_block_mem = (uint8_t *)(((uintptr_t)g_block_arena + BLOCK_TEST_ALIGN - 1) & ~(uintptr_t)(BLOCK_TEST_ALIGN - 1));
+    g_block_mem = block_mem_take();
     tex_t t = mk_tex(60101, 0, NVN_FORMAT_RGBA8, 8, 8, 1, 0); t.mem = g_block_mem; memset(t.mem, 0x55, t.L.size);
     CHECK(rp_tex_resolve(&t, &g_fake_cmd) != NULL && g_tdiag_n == 1 && strstr(g_tdiag_lines[0], "kind=first state=initial"));
     g_dirty_written = g_dirty_now + 1; g_dirty_now += 2; g_block_gen[0] = g_dirty_written;   // 真写同时推进被写页的代号（脏页日志按它出事件）
@@ -3966,7 +4035,7 @@ static void t_tex_reupload_diag_gpu_pending(void) {
     extern uint64_t rp_buf_gpu_write_note(uint64_t, uint64_t, uint64_t *);
     extern void rp_buf_gpu_write_land(uint64_t, uint64_t, int);
     nvn_be_shutdown_session(); res_fresh(); g_flag_tdiag = 1; g_tdiag_n = 0; g_pg_tracked = 1; g_buf_cpu_auto = 1;
-    g_block_mem = (uint8_t *)(((uintptr_t)g_block_arena + BLOCK_TEST_ALIGN - 1) & ~(uintptr_t)(BLOCK_TEST_ALIGN - 1));
+    g_block_mem = block_mem_take();
     g_tp.mem = g_block_mem; g_tp.size = BLOCK_TEST_PAGES * PG; memset(g_block_mem, 0x32, g_tp.size);
     nvn_be_pool_add(g_block_mem, g_tp.size); nvn_be_sub_begin();
     uint64_t base = (uint64_t)(uintptr_t)g_block_mem, key = 0; nvn_gpu_buf mirror = NULL;
@@ -5401,6 +5470,53 @@ static void t_alias_rcu(void) {
     nvn_be_pool_del(phys); nvn_be_shutdown_session(); g_buf_cpu_auto = 0;
 }
 
+// 虚拟池跨段绑定（docs/对照_iOS回放层语义.md 4.6「同一片客体内存只认一个对象」）：虚拟池两段映射在物理池里倒着放，
+//   跨两段的绑定换不成物理地址，落到映射段自己的镜像——同一批物理字节在两个对象上。
+//   ① 经虚拟（跨段）登记 GPU 写，经物理地址查：要判「有」；经物理解析：要按 GPU 顺序从映射段镜像拷来那几页。
+//   ② 反过来经物理写、经虚拟（跨段）查与解析。改前：查询只看解析到的那一个对象（读到 0），也不拷（读到 0 次）。
+static void t_xobj_alias(void) {
+    extern uint64_t rp_buf_gpu_write_note(uint64_t, uint64_t, uint64_t *);
+    extern void rp_buf_gpu_write_land(uint64_t, uint64_t, int);
+    extern int rp_buf_gpu_pending(uint64_t, uint64_t);
+    extern int rp_buf_gpu_write_pending(uint64_t, uint64_t);
+    extern int rp_buf_alias_set(uint64_t, uint64_t, uint64_t);
+    static uint8_t phys[8192] __attribute__((aligned(4096))), virt[8192] __attribute__((aligned(4096)));
+    const uint64_t P = (uint64_t)(uintptr_t)phys, V = (uint64_t)(uintptr_t)virt;
+    nvn_be_shutdown_session(); nvn_unimpl_reset(); memset(g_pg_gen, 0, sizeof g_pg_gen); g_pg_tracked = 1; g_dirty_now = 100; g_buf_cpu_auto = 1;
+    nvn_be_pool_add(phys, sizeof phys); nvn_be_pool_add(virt, sizeof virt);
+    nvn_be_sub_begin();
+    CHECK(rp_buf_alias_set(V, 4096, P + 4096) == 1);          // 虚拟前 4 KB → 物理后 4 KB
+    CHECK(rp_buf_alias_set(V + 4096, 4096, P) == 1);          // 虚拟后 4 KB → 物理前 4 KB
+    nvn_gpu_buf pb = NULL, vb = NULL; uint64_t po = 1, vo = 0;
+    CHECK(rp_buf_resolve(&g_fake_cmd, P, sizeof phys, &pb, &po) == 1 && po == 0);
+    CHECK(rp_buf_resolve(&g_fake_cmd, V + 0xC00, 0x800, &vb, &vo) == 1 && vb && vb != pb && vo == 0xC00);   // 跨段：映射段自己的镜像
+    // ① 经虚拟写：V+0xC00..0x1400 = 物理 P+0x1C00..0x2000 与 P+0..0x400
+    uint64_t k = 0; const uint64_t id = rp_buf_gpu_write_note(V + 0xC00, 0x800, &k); CHECK(id && k == V);
+    const int q1 = rp_buf_gpu_write_pending(P + 0x1C00, 16) == 1 && rp_buf_gpu_pending(P + 0x100, 16) != 0;
+    CHECK(rp_buf_gpu_write_pending(P + 0x800, 16) == 0 && !rp_buf_gpu_pending(P + 0x800, 16));   // 没被写的字节仍判无
+    g_gx_rec = 1; g_ngx = 0;
+    CHECK(rp_buf_resolve(&g_fake_cmd, P + 0x1800, 0x800, NULL, NULL) == 1);
+    const int c1 = g_ngx == 1 && g_gx[0].op == 'c' && g_gx[0].s == vb && g_gx[0].soff == 0xC00 && g_gx[0].d == pb && g_gx[0].doff == 0x1C00 && g_gx[0].n == 0x400;
+    CHECK(rp_buf_resolve(&g_fake_cmd, P + 0x1800, 0x800, NULL, NULL) == 1);
+    CHECK(g_ngx == (c1 ? 1 : 0));                                // 同一提交再解析：不重拷
+    g_gx_rec = 0;
+    rp_buf_gpu_write_land(k, id, 0);
+    CHECK(!rp_buf_gpu_write_pending(P + 0x1C00, 16));
+    // ② 经物理写 P+0x100..0x140（= 虚拟 V+0x1100），经虚拟跨段查与解析
+    uint64_t k2 = 0; const uint64_t id2 = rp_buf_gpu_write_note(P + 0x100, 0x40, &k2); CHECK(id2 && k2 == P);
+    const int q2 = rp_buf_gpu_write_pending(V + 0xC00, 0x800) == 1 && rp_buf_gpu_pending(V + 0xC00, 0x800) != 0;
+    g_gx_rec = 1; g_ngx = 0;
+    CHECK(rp_buf_resolve(&g_fake_cmd, V + 0xC00, 0x800, NULL, NULL) == 1);
+    const int c2 = g_ngx == 1 && g_gx[0].op == 'c' && g_gx[0].s == pb && g_gx[0].soff == 0x100 && g_gx[0].d == vb && g_gx[0].doff == 0x1100 && g_gx[0].n == 0x40;
+    g_gx_rec = 0;
+    printf("  虚拟池跨段：经虚拟写经物理查 %d、拷进物理镜像 %d、经物理写经虚拟查 %d、拷进映射段镜像 %d（期望 1 / 1 / 1 / 1）\n", q1, c1, q2, c2);
+    CHECK(q1 && c1 && q2 && c2);
+    rp_buf_gpu_write_land(k2, id2, 0);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(rp_buf_alias_set(V, 8192, 0) == 1);
+    nvn_be_pool_del(virt); nvn_be_pool_del(phys); nvn_be_shutdown_session(); g_buf_cpu_auto = 0;
+}
+
 static void t_gwp_seq(void) {
     extern uint64_t rp_buf_gpu_write_note(uint64_t, uint64_t, uint64_t *);
     extern void rp_buf_gpu_write_land(uint64_t, uint64_t, int);
@@ -5443,7 +5559,7 @@ static void t_buf_dirtylog(void) {
     nvn_be_shutdown_session(); nvn_unimpl_reset(); g_pg_tracked = 1; g_buf_cpu_auto = 1;
     g_flag_buf_dirtylog = 1; g_log_fake_on = 1; g_log_fake_bad = 0; g_log_head = 0; g_log_ident++; memset(g_log_unarmed, 0, sizeof g_log_unarmed);
     g_dirty_now = 100; g_nbw = 0;
-    g_block_mem = (uint8_t *)(((uintptr_t)g_block_arena + BLOCK_TEST_ALIGN - 1) & ~(uintptr_t)(BLOCK_TEST_ALIGN - 1));
+    g_block_mem = block_mem_take();
     memset(g_block_mem, 0x21, BLOCK_TEST_PAGES * PG); memset(g_block_gen, 0, sizeof g_block_gen);
     ++g_dirty_map; g_block_unreliable = 0;
     const uint64_t base = (uint64_t)(uintptr_t)g_block_mem, all = BLOCK_TEST_PAGES * PG;
@@ -5543,7 +5659,7 @@ static void t_dirty_log_serial_skip(void) {
     g_test_log_ser = 7;
     g_test_log_settled = 1;
     memset(g_log_unarmed, 0, sizeof g_log_unarmed);
-    g_block_mem = (uint8_t *)(((uintptr_t)g_block_arena + BLOCK_TEST_ALIGN - 1) & ~(uintptr_t)(BLOCK_TEST_ALIGN - 1));
+    g_block_mem = block_mem_take();
     const uint64_t base = (uintptr_t)g_block_mem;
     memset(g_block_mem, 0x22, BLOCK_TEST_PAGES * PG);
     memset(g_block_gen, 0, sizeof g_block_gen);
@@ -10265,7 +10381,7 @@ static void t_land_noresync(void) {
         g_flag_land_noresync = scene == 0 ? 0 : -1;
         g_log_fake_on = 1; g_log_fake_bad = 0; g_log_head = 0; g_log_ident++;
         memset(g_log_unarmed, 0, sizeof g_log_unarmed);
-        g_block_mem = (uint8_t *)(((uintptr_t)g_block_arena + BLOCK_TEST_ALIGN - 1) & ~(uintptr_t)(BLOCK_TEST_ALIGN - 1));
+        g_block_mem = block_mem_take();
         memset(g_block_mem, 0x11, BLOCK_TEST_PAGES * PG); memset(g_block_gen, 0, sizeof g_block_gen);
         g_dirty_now = 100; ++g_dirty_map; g_block_unreliable = 0;
         const uint64_t base = (uint64_t)(uintptr_t)g_block_mem;
@@ -10646,10 +10762,11 @@ static void t_ts_true(void) {
 // 读到 0 的报告等它写回（nvn_be_report_settle，每条都记在途）：登记后还没完成 → 等到写回才放；失败的提交也放；没有在途的立刻放；
 //   一直不完成 → 等满上限放。期望手算：四次分别是「等到」「等到」「游戏自己的 0」「等满」。只断言计数，不靠睡眠抢时间：
 //   要等到的两次先确认等的线程已进入等待（rp_report_settle_waiting）再发完成，上限放到 3 秒（门禁满载拖住主线程也到不了）；
-//   耗时只卡「远小于上限」（< 1.5 秒）：完成不唤醒等的人时它要睡满 3 秒才醒，靠这条判红；
+//   耗时只卡「远小于上限」（< 1.5 秒）：完成不唤醒等的人时它要睡满 3 秒才醒，靠这条判红——只能按墙钟判，只在 --settle-timing 档断言
+//   （门禁单独一步「钩子 runtime/gate.sh［nvn_timing］」，夜间跑；12-17 墙钟上限普查）；主套件照跑同样的用例、只判计数；
 //   等满那次用 1 毫秒上限，只断言计数（等满）与耗时下限（timedwait 不会早于上限返回）。
 void nvn_be_report_settle(const void *rec); void rp_report_settle_stats(uint64_t w[3]); uint64_t rp_report_settle_cap(uint64_t ns); int rp_report_settle_waiting(void);
-static uint64_t g_rs_rec[2]; static double g_rs_ms; static int g_rs_done;
+static uint64_t g_rs_rec[2]; static double g_rs_ms; static int g_rs_done; static int g_rs_timing;   // g_rs_timing：--settle-timing 档，加判墙钟
 static void *settle_thread(void *p) { struct timespec a, b; (void)p; clock_gettime(CLOCK_MONOTONIC, &a); nvn_be_report_settle(g_rs_rec); clock_gettime(CLOCK_MONOTONIC, &b); g_rs_ms = (b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) / 1e6; __atomic_store_n(&g_rs_done, 1, __ATOMIC_RELEASE); return NULL; }
 static int settle_wait_entered(void) {   // 等的线程进入等待；它没等就返回了（被测逻辑坏了）立刻判 0；最多等 10 秒（防挂死，正常微秒级）
     for (int i = 0; i < 10000; i++) { if (rp_report_settle_waiting() == 1) return 1; if (__atomic_load_n(&g_rs_done, __ATOMIC_ACQUIRE)) return 0; struct timespec ts = {0, 1000000L}; nanosleep(&ts, NULL); }
@@ -10669,8 +10786,8 @@ static void settle_case(int complete_status, uint64_t cap_ns, uint64_t d[3]) {  
 }
 static void t_report_settle(void) {
     uint64_t d[3]; const uint64_t tick0 = g_tick, wait = 3000000000ull;
-    settle_case(NVN_GPU_DONE_OK, wait, d); CHECK(d[0] == 1 && d[1] == 0 && d[2] == 0 && g_rs_rec[1] == 5555 && g_rs_ms < 1500);
-    settle_case(NVN_GPU_DONE_FAILED, wait, d); CHECK(d[0] == 1 && d[1] == 0 && d[2] == 0 && g_rs_ms < 1500);   // 没执行：不写回，等的人也放
+    settle_case(NVN_GPU_DONE_OK, wait, d); CHECK(d[0] == 1 && d[1] == 0 && d[2] == 0 && g_rs_rec[1] == 5555 && (!g_rs_timing || g_rs_ms < 1500));
+    settle_case(NVN_GPU_DONE_FAILED, wait, d); CHECK(d[0] == 1 && d[1] == 0 && d[2] == 0 && (!g_rs_timing || g_rs_ms < 1500));   // 没执行：不写回，等的人也放
     settle_case(-1, 1000000ull, d); CHECK(d[0] == 0 && d[1] == 1 && d[2] == 0 && g_rs_ms >= 1);   // 一直不完成：等满
     uint64_t other[2] = {0, 0}, w0[3], w1[3]; rp_report_settle_stats(w0); nvn_be_report_settle(other); rp_report_settle_stats(w1); CHECK(w1[2] == w0[2] + 1 && w1[0] == w0[0]);   // 没登记过的记录
     settle_case(NVN_GPU_DONE_OK, wait, d); CHECK(d[0] == 1);   // 前面的在途都清干净了
@@ -10883,6 +11000,7 @@ static void t_mirror_cap(void) {
         else CHECK(b != a && g_buf_creates == before + 2);
         nvn_be_sub_commit();
         fake_complete(NVN_GPU_DONE_OK);
+        nvn_be_pool_del(g_block_mem);   // 区首登记的池用完即删：留着会整段盖住后面用例在对齐处登记的池（见 block_mem_take）
         g_span_len = BLOCK_TEST_PAGES * PG;
         g_block_mem = NULL;
         g_flag_buf_dirtylog = saved_dirtylog;
@@ -12744,7 +12862,7 @@ static void t_clean_read_order(void) {
     for (int mode = 0; mode < 2; mode++) for (int split = 0; split < 2; split++) {
         pass_fresh(); g_pg_tracked = 1; g_buf_cpu_auto = 1; g_flag_buf_dirtylog = mode == 1;
         g_log_fake_on = mode == 1; g_log_fake_bad = 0; g_log_head = 0; g_log_ident++; memset(g_log_unarmed, 0, sizeof g_log_unarmed);
-        g_block_mem = (uint8_t *)(((uintptr_t)g_block_arena + BLOCK_TEST_ALIGN - 1) & ~(uintptr_t)(BLOCK_TEST_ALIGN - 1));
+        g_block_mem = block_mem_take();
         memset(g_block_mem, 0x11, BLOCK_TEST_PAGES * PG); memset(g_block_mem + 100 * PG, 0x22, PG);
         memset(g_block_gen, 0, sizeof g_block_gen);
         g_dirty_now = 100; ++g_dirty_map; g_block_unreliable = 0; g_nbw = 0; rp_split_draws = 0;
@@ -12783,7 +12901,7 @@ static void t_clean_read_order(void) {
 // 区间不相交、提交结束和桶碰撞都不能改变读写语义；传输替身检查命令段与快照。
 static void t_clean_read_scopes(void) {
     pass_fresh(); g_pg_tracked = 1; g_buf_cpu_auto = 1; g_flag_buf_dirtylog = 0;
-    g_block_mem = (uint8_t *)(((uintptr_t)g_block_arena + BLOCK_TEST_ALIGN - 1) & ~(uintptr_t)(BLOCK_TEST_ALIGN - 1));
+    g_block_mem = block_mem_take();
     memset(g_block_mem, 0x11, BLOCK_TEST_PAGES * PG); memset(g_block_gen, 0, sizeof g_block_gen);
     g_dirty_now = 100; ++g_dirty_map; g_block_unreliable = 0;
     uint64_t base = (uint64_t)(uintptr_t)g_block_mem; nvn_be_pool_add(g_block_mem, BLOCK_TEST_PAGES * PG);
@@ -12840,7 +12958,7 @@ static void t_mirror_disjoint(void) {
         g_log_fake_on = log; g_log_fake_bad = 0; g_log_head = 0; g_log_ident++;
         memset(g_log_unarmed, 0, sizeof g_log_unarmed);
         rp_split_draws = 0;
-        g_block_mem = (uint8_t *)(((uintptr_t)g_block_arena + BLOCK_TEST_ALIGN - 1) & ~(uintptr_t)(BLOCK_TEST_ALIGN - 1));
+        g_block_mem = block_mem_take();
         memset(g_block_mem, 0x11, BLOCK_TEST_PAGES * PG); memset(g_block_gen, 0, sizeof g_block_gen);
         g_dirty_now = 100; ++g_dirty_map; g_block_unreliable = 0;
         const uint64_t base = (uintptr_t)g_block_mem;
@@ -14300,6 +14418,8 @@ static void t_view_holder_tags(void) {
     nvn_be_reg_tex(5, &a, NULL);   // 登记纪元变了：缓存里那张池快照过期（还没被同键重建替掉）
     nvn_be_view_census(line, sizeof line);
     CHECK(strstr(line, "stale=1/8 ") != NULL);
+    { char l2[400]; int nvn_be_view_census_try(char *, size_t);   // 定时线程用的不等锁版本：锁空闲时读数与等锁版本逐字相同
+      CHECK(nvn_be_view_census_try(l2, sizeof l2) == 1 && !strcmp(l2, line)); }
     nvn_be_view_census_request(); rp_view_pin_begin(); rp_view_pin_end();   // 后端请求后，下一个窗口结束时在锁外报（不自锁死）
     nvn_be_unreg_tex_range(0, 8);
     nvn_be_tex_release(&a); nvn_be_tex_release(&b);
@@ -14864,6 +14984,8 @@ static void t_graphics_cbuf_prep_before_pass(void) {
 }
 
 
+// POOL / ALIAS 臂用的独立内存（4.6：套在整块 g_pmem 池里的池是内层、不作答案，这两类臂要的池不能落在 g_pmem 里）
+static _Alignas(4096) __attribute__((unused)) uint8_t g_cbuf_ovl[3 * PG], g_cbuf_tgt[PG];   // 只在带 cbuf 用例宏时用到
 #ifdef S2A_TEST_TREG_SCRUB
 extern uint64_t rp_gwp_seq_hits;
 extern void rp_gwp_seq_test_reset(void);
@@ -14898,7 +15020,7 @@ static void cbuf_probe_drop_alias(void) {
     const uint64_t pool = rp_pool_mirror_epoch(NULL, 0);
     const uint64_t seq = rp_buf_alias_seq();
     // 只撤映射。物理池未建镜像，池登记也没改，两种旧代号都不动。
-    rp_buf_pool_gone(g_pmem + 3 * PG);
+    rp_buf_pool_gone(g_cbuf_tgt);
     CHECK(rp_buf_epoch() == ep && rp_pool_mirror_epoch(NULL, 0) == pool);
     CHECK(rp_buf_alias_seq() == seq + 2);
 }
@@ -14985,23 +15107,30 @@ static void t_cbuf_pending_reuse(void) {
             cbuf_probe_id = rp_buf_gpu_write_note(cbuf_probe_addr, 64, &cbuf_probe_key);
             CHECK(cbuf_probe_id != 0);
         } else if (arm == CBUF_PROBE_POOL) {
-            nvn_be_pool_add(g_pmem + PG, PG);
-            cbuf_probe_addr += 256;
+            // 池表一变、答案换了池：准备阶段「没有待写回」的结论不能沿用。4.6 起嵌套池不作答案（同一片只认外层池、一个 shadow），
+            // 原先在整块池里套覆盖池挡住登记的写，正是 4.6 修掉的错。改用独立内存上两个部分重叠的外层池：
+            // A = [0, PG+512)、O = [PG+128, 2PG+128)，都盖住时答起点大的 O；写登记在 A 上（O 还没加）。O 在 → 查不到；通道里删 O → 答 A、有待写回
+            const uint64_t ob = (uint64_t)(uintptr_t)g_cbuf_ovl;
+            memset(g_cbuf_ovl, 0, sizeof g_cbuf_ovl);
+            nvn_be_pool_add(g_cbuf_ovl, PG + 512);
+            cbuf_probe_addr = ob + PG + 256;
             cbuf_probe_id = rp_buf_gpu_write_note(cbuf_probe_addr, 64, &cbuf_probe_key);
             CHECK(cbuf_probe_id != 0);
-            cbuf_probe_overlay = g_pmem + PG + 128;
-            nvn_be_pool_add(cbuf_probe_overlay, 512);
+            cbuf_probe_overlay = g_cbuf_ovl + PG + 128;
+            nvn_be_pool_add(cbuf_probe_overlay, PG);
             CHECK(!rp_buf_gpu_pending(cbuf_probe_addr, 64));
         }
         if (arm == CBUF_PROBE_SAME)
             for (int i = 0; i < 100; i++) CHECK(rp_buf_alias_set(base + 4 * PG + 128 * (uint64_t)i, 64, base + 2 * PG));
         if (arm >= CBUF_PROBE_ALIAS) {
-            nvn_be_pool_add(g_pmem + 3 * PG, PG);
-            if (arm != CBUF_PROBE_ALIAS) {
-                cbuf_probe_id = rp_buf_gpu_write_note(cbuf_probe_addr, 64, &cbuf_probe_key);
-                CHECK(cbuf_probe_id != 0);   // 登记在未换算的地址。撤别名才看得到。
-            }
-            CHECK(rp_buf_alias_set(cbuf_probe_addr, 64, base + 3 * PG));
+            // 别名目标所在的池要能单独注销、撤掉别名：4.6 起套在整块 g_pmem 里的池不作答案，别名挂在外层池上，注销内层池不撤
+            //   （外层池仍映射着这段字节）。目标放独立内存上的独立池
+            memset(g_cbuf_tgt, 0, sizeof g_cbuf_tgt);
+            nvn_be_pool_add(g_cbuf_tgt, PG);
+            // 不再配「撤别名才露出来的写」：171fa886b 起按物理字节统一（与硬件一致：写被别名的虚拟地址就是写进它指向的物理页），
+            //   被别名地址自己的原字节在别名期间写不到，物理上不存在这种写。只撤映射、不推进 rp_buf_epoch 时，
+            //   别名发布序号承重的是「准备阶段拿到的镜像（目标池的）已作废、必须重查重解析」：判据看首次查询 2 次（ALIAS_PUB）/ 第二笔不复用（ALIAS_SAME）
+            CHECK(rp_buf_alias_set(cbuf_probe_addr, 64, (uint64_t)(uintptr_t)g_cbuf_tgt));
             // 发布钩子检查被撤映射时，仍有另一段对应的快照可查。
             CHECK(rp_buf_alias_set(base + 4 * PG, 64, base + 2 * PG));
         }
@@ -15035,8 +15164,8 @@ static void t_cbuf_pending_reuse(void) {
         g_cbuf_observe_pass_begin = NULL;
         rp_draw_same_stats(same_after, (uint64_t[5]){0}, &(uint64_t){0});
         CHECK(cbuf_probe_draw == n);
-        const int expect_missed = arm == CBUF_PROBE_WRITE || arm == CBUF_PROBE_POOL || arm == CBUF_PROBE_ALIAS_PUB;
-        const uint64_t first = arm == CBUF_PROBE_LAND || expect_missed ? 2 : 1;
+        const int expect_missed = arm == CBUF_PROBE_WRITE || arm == CBUF_PROBE_POOL;   // ALIAS_PUB：撤映射后没有待写回，不走「没准备」兜底（见上）
+        const uint64_t first = arm == CBUF_PROBE_LAND || expect_missed || arm == CBUF_PROBE_ALIAS_PUB ? 2 : 1;
         printf("CBUF arm=%d first queries=%llu expected=%llu staged=%d\n", arm,
                (unsigned long long)cbuf_probe_queries[0], (unsigned long long)first, cbuf_probe_stage[0]);
         CHECK(cbuf_probe_queries[0] == first && cbuf_probe_stage[0] == 1);
@@ -15051,7 +15180,7 @@ static void t_cbuf_pending_reuse(void) {
         CHECK(missed == expect_missed);
         if (arm == CBUF_PROBE_POOL && (missed != 1 || cbuf_probe_queries[0] != 2)) puts("RED CBUF-pool-after-prepare");
         if (arm == CBUF_PROBE_WRITE && (missed != 1 || cbuf_probe_queries[0] != 2)) puts("RED CBUF-write-after-prepare");
-        if (arm == CBUF_PROBE_ALIAS_PUB && (missed != 1 || cbuf_probe_queries[0] != 2)) puts("RED CBUF-alias-after-prepare");
+        if (arm == CBUF_PROBE_ALIAS_PUB && cbuf_probe_queries[0] != 2) puts("RED CBUF-alias-after-prepare");
         if (arm == CBUF_PROBE_SAME) {
             printf("CBUF same: reused=%llu queries=%llu/%llu/%llu staged=%d/%d/%d\n",
                    (unsigned long long)(same_after[2] - same_before[2]),
@@ -15065,7 +15194,8 @@ static void t_cbuf_pending_reuse(void) {
             printf("CBUF alias changed between draws: reused=%llu queries=%llu/%llu staged=%d/%d\n",
                    (unsigned long long)(same_after[2] - same_before[2]), (unsigned long long)cbuf_probe_queries[0],
                    (unsigned long long)cbuf_probe_queries[1], cbuf_probe_stage[0], cbuf_probe_stage[1]);
-            const int stale = same_after[2] != same_before[2] || cbuf_probe_queries[1] != 2 || cbuf_probe_stage[1];
+            // 两笔之间撤映射：第二笔不许复用第一笔的准备结果、要重查（没有在途写：查 1 次、照常暂存；原先配了撤别名才露出来的写，期望查 2 次、不暂存——171fa886b 起物理上不存在那种写）
+            const int stale = same_after[2] != same_before[2] || cbuf_probe_queries[1] != 1 || !cbuf_probe_stage[1];
             CHECK(!stale);
             if (stale) puts("RED CBUF-alias-same-list");
         }
@@ -15850,6 +15980,7 @@ int main(int argc, char **argv) {
         printf("pass store order: %d checks, %d failures\n", g_checks, g_fail);
         return g_fail != 0;
     }
+    if (argc == 2 && !strcmp(argv[1], "--settle-timing")) { g_rs_timing = 1; t_report_settle(); printf("report settle timing: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }   // 只能按墙钟判的那两条（门禁 nvn_timing 步）
     if (argc == 2 && !strcmp(argv[1], "--park-byres")) { t_park_byres(); printf("park byres: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }   // 变异负对照只跑这一例（park_byres_mutation_test.py）
     if (argc == 2 && !strcmp(argv[1], "--alias-pool-index")) {
         t_alias_pool_index();
@@ -16084,6 +16215,7 @@ int main(int argc, char **argv) {
     t_pre_stg_cap();
     t_gpu_deswizzle_route();
     t_gpu_deswizzle_pending();
+    t_pool_nested_gpu_write();
     t_gpu_deswizzle_backend_fail();
     t_tex_reupload_diag();
     t_tex_reupload_diag_gpu_pending();
@@ -16120,7 +16252,7 @@ int main(int argc, char **argv) {
     t_buf_read_exact();
     t_mirror_selected();
     t_buf_mirror_fail_once();
-    t_buf_multi_tail(); t_buf_multi_mirror(); t_samp_memo(); t_gpu_pending_pools(); t_gwp_seq(); t_alias_rcu();
+    t_buf_multi_tail(); t_buf_multi_mirror(); t_samp_memo(); t_gpu_pending_pools(); t_gwp_seq(); t_alias_rcu(); t_xobj_alias();
     t_buf_ops();
     t_copy_b2t();
     t_pass_shared_extent();

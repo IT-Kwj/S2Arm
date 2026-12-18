@@ -31,7 +31,8 @@ static void deadline_after(struct timespec *ts, uint64_t ns) {
     ts->tv_nsec = (long)(t % 1000000000ull);
 }
 enum { NVN_PLAT_LOG_INFO = 0 };
-void nvn_plat_log(int level, const char *cls, const char *text) { (void)level; fprintf(stderr, "[%s] %s\n", cls, text); }
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
+void nvn_plat_log(int level, const char *cls, const char *text) { (void)level; s2a_test_logf("[%s] %s\n", cls, text); }
 int nvn_plat_flag(const char *name, int dflt) { (void)name; return dflt; }
 int nvn_gpu_memory_budget(uint64_t *usage, uint64_t *budget) { *usage = *budget = 0; return 0; }
 static struct { VkPhysicalDeviceProperties properties; int transform_feedback_enabled; } g_dev;

@@ -1,5 +1,5 @@
 # Vulkan 间接计数真 GPU 回归。在仓库根跑：make -f tests/vk_indirect_count/Makefile vk-indirect-count-test
-# 只链直连层 libnvn.a（graphics/nvn/Makefile 的产物）+ 宿主替身（graphics/nvn/tests/host_stubs.h，与 t_nvn_m3 共用），不链宿主、不发布宽屏 NativeAOT。
+# 只链直连层 libnvn.a（graphics/nvn/Makefile 的产物）+ 宿主替身（graphics/nvn/tools/host_stubs.h，与 t_nvn_m3 共用），不链宿主、不发布宽屏 NativeAOT。
 # 着色器：合成 GLSL → glslangValidator 出 SPIR-V → 出包工具 vk_shaders.py 出 Metal 库（要 Homebrew glslang / spirv-cross）
 ROOT := $(abspath .)
 # Xcode 按用户机器（10-25，不写死版本）：指定 S2A_DEVELOPER_DIR > 环境里的 DEVELOPER_DIR（tools/toolchain.sh 解析后导出）> xcode-select；
@@ -17,7 +17,7 @@ VK_TEST_FLAGS := -O1 -g -Wall -Wno-unused-function -mmacosx-version-min=$(MACOSX
 
 $(VK_TEST_LIB) $(NVN_OUT)/tests/widen_stubs.inc: FORCE
 	$(MAKE) -s -C graphics/nvn mac widen-stubs
-$(VK_TEST_DIR)/stubs.o: tests/vk_indirect_count/stubs.m graphics/nvn/tests/host_stubs.h $(NVN_OUT)/tests/widen_stubs.inc
+$(VK_TEST_DIR)/stubs.o: tests/vk_indirect_count/stubs.m graphics/nvn/tools/host_stubs.h $(NVN_OUT)/tests/widen_stubs.inc
 	@mkdir -p $(dir $@)
 	clang -std=gnu11 -fobjc-arc $(VK_TEST_FLAGS) -c $< -o $@
 $(VK_TEST_DIR)/test: tests/vk_indirect_count/test.c tests/vk_indirect_count/Makefile $(VK_TEST_DIR)/stubs.o $(VK_TEST_LIB)

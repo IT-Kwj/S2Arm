@@ -72,7 +72,8 @@ const char *const *nvn_plat_vk_instance_exts(uint32_t *n) { *n = 0; return NULL;
 VkResult nvn_plat_vk_surface_create(VkInstance i, void *w, VkSurfaceKHR *s) { return VK_ERROR_EXTENSION_NOT_PRESENT; }
 int nvn_plat_window_size(void *w, uint32_t *x, uint32_t *y) { return 0; }
 void nvn_plat_safepoint(void) {}
-void nvn_plat_log(int l, const char *cat, const char *line) { fprintf(stderr, "[%s] %s\n", cat, line); }
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
+void nvn_plat_log(int l, const char *cat, const char *line) { s2a_test_logf("[%s] %s\n", cat, line); }
 int nvn_plat_flag(const char *name, int def) {
     if (!strcmp(name, "nvk_dq")) return dq;
     if (enabled && !strcmp(name, "nvk_cold_guard")) return 1;

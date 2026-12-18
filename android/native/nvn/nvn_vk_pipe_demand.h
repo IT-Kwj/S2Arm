@@ -44,6 +44,7 @@ int  nvn_vk_pipe_demand_test_lifecycle_busy(void);
 int  nvn_vk_pipe_demand_test_lock_lifecycle(void);
 void nvn_vk_pipe_demand_test_unlock_lifecycle(void);
 void nvn_vk_pipe_demand_test_set_workers(int n);   // >0 时代替 debug.s2a.nvk_pipe_workers（下一次 start 生效）
+void nvn_vk_pipe_demand_test_set_after_build_ms(int ms);   // >0：worker 建完一笔、回到取活前停这么久（把「发布」与之后的步骤拉开，竞争必现）
 #endif
 int  nvn_vk_pipe_demand_on(void);
 
@@ -55,7 +56,9 @@ uint64_t nvn_vk_pipe_demand_urgent_ups(void);   // 本局普通队原地升到�
 // budget, but have a separate demand identity and never wait on the caller.
 int  nvn_vk_pipe_demand_cold_kick(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32],
                                  const uint8_t variant_sha[32], nvn_gpu_pipe *cached);
+#if defined(S2A_NVN_PIPE_DEMAND_TEST)   // 只给单测看队里状态（产品不调；按去句柄键交回、不核着色器）
 int  nvn_vk_pipe_demand_state(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32], nvn_gpu_pipe *cached);
+#endif
 // 0 = 摘出并建好（写 *out）；1 = 未取到队中任务，调用方继续 wait；2 = 已接手但失败（写 why）。
 int  nvn_vk_pipe_demand_claim(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32], nvn_gpu_pipe *out, char *why, size_t why_cap);
 int  nvn_vk_pipe_demand_wait(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32], uint32_t wait_ms, nvn_gpu_pipe *out, char *why, size_t why_cap);

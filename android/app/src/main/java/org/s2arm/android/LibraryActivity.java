@@ -65,7 +65,7 @@ public final class LibraryActivity extends Activity {
     private final LibraryRelaunch relaunch = new LibraryRelaunch(this, ui, this::show, text -> { status.setTextColor(0xFFFF5252); show(text); });
     private static final int SAVE_DIAGNOSTICS = 4,
         PICK_MOD_ZIP = 5, PICK_MOD_DIR = 6, PICK_SAVE = 7, EXPORT_SAVE = 8,
-        PICK_DRIVER_ZIP = 10, PICK_DRIVER_DIR = 11;
+        PICK_DRIVER_ZIP = 10, PICK_DRIVER_DIR = 11, PICK_SAVE_TREE = 12;
     private static final int REQUEST_GAME_NOTIFICATIONS = 9;
     private static final String STATE_NOTIFICATION_LAUNCH = "pendingNotificationLaunch";
     private String pendingNotificationLaunch;
@@ -879,6 +879,15 @@ public final class LibraryActivity extends Activity {
         return "mod";
     }
 
+    private static String pickedName(android.content.ContentResolver cr, android.net.Uri uri) {
+        try (android.database.Cursor c = cr.query(uri, new String[] {android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToNext() && c.getString(0) != null) return c.getString(0);
+        } catch (RuntimeException ignored) {
+            // Provider without a display name: staged as .bin (not .s2asave), so the service's message is still right.
+        }
+        return null;
+    }
+
     private void show(String text) { status.setText(text); status.setVisibility(android.view.View.VISIBLE); }
 
     /** GPU 就绪检查：设备档案 + capprobe 判定，一页文本，可复制。 */
@@ -1232,9 +1241,14 @@ public final class LibraryActivity extends Activity {
             show(getString(R.string.import_save_select_game));
             return;
         }
-        pendingSaveTitle = title;
-        startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
-            .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), PICK_SAVE);
+        new android.app.AlertDialog.Builder(this).setTitle(R.string.import_save)
+            .setItems(new CharSequence[] {getString(R.string.import_save_pick_file), getString(R.string.import_save_pick_folder)},
+                (dialog, which) -> {
+                    pendingSaveTitle = title;
+                    startActivityForResult(which == 0
+                        ? new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                        : new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), which == 0 ? PICK_SAVE : PICK_SAVE_TREE);
+                }).show();
     }
 
     private java.io.File saveStaging() { return new java.io.File(getCacheDir(), "save-import"); }
@@ -1365,19 +1379,39 @@ public final class LibraryActivity extends Activity {
 
     private static void discardSave(java.nio.file.Path path) {
         if (path == null) return;
-        try { java.nio.file.Files.deleteIfExists(path); }
-        catch (java.io.IOException error) { android.util.Log.w("S2Arm", "Save import staging cleanup failed", error); }
+        SaveArchive.deleteTree(path);
     }
 
-    private void inspectSave(String title, android.net.Uri uri) {
+    private void inspectSave(String title, android.net.Uri uri) { inspectSave(title, uri, false); }
+
+    private void inspectSaveFolder(String title, android.net.Uri tree) { inspectSave(title, tree, true); }
+
+    private void inspectSave(String title, android.net.Uri uri, boolean folder) {
         importSaveButton.setEnabled(false);
         show(getString(R.string.import_save_reading));
         new Thread(() -> {
             java.nio.file.Path staged = null;
             try {
-                try (java.io.InputStream input = getContentResolver().openInputStream(uri)) {
-                    if (input == null) throw new java.io.IOException("save_open");
-                    staged = SaveArchive.stage(saveStaging().toPath(), input, -1);
+                if (folder) {
+                    java.util.Map<String, String> ids = new java.util.HashMap<>();
+                    java.util.Set<String> dirs = new java.util.LinkedHashSet<>();
+                    GameLibrary.walk(getContentResolver(), uri, ids, dirs);
+                    java.util.List<String> files = new java.util.ArrayList<>();
+                    for (String path : ids.keySet()) if (!dirs.contains(path)) files.add(path);
+                    staged = SaveArchive.stageFolder(saveStaging().toPath(), dirs, files, rel -> {
+                        String id = ids.get(rel);
+                        if (id == null) throw new java.io.IOException("save_open");
+                        java.io.InputStream input = getContentResolver().openInputStream(
+                            android.provider.DocumentsContract.buildDocumentUriUsingTree(uri, id));
+                        if (input == null) throw new java.io.IOException("save_open");
+                        return input;
+                    });
+                } else {
+                    try (java.io.InputStream input = getContentResolver().openInputStream(uri)) {
+                        if (input == null) throw new java.io.IOException("save_open");
+                        staged = SaveArchive.stage(saveStaging().toPath(), input, -1,
+                            SaveArchive.extension(pickedName(getContentResolver(), uri)));
+                    }
                 }
                 SaveImport.Preview preview = saveImport().inspect(title, staged);
                 runOnUiThread(() -> {
@@ -1396,8 +1430,9 @@ public final class LibraryActivity extends Activity {
     }
 
     private void confirmSave(SaveImport.Preview preview) {
-        StringBuilder message = new StringBuilder(getString(R.string.import_save_summary,
-            label(preview.title), preview.files, preview.bytes));
+        StringBuilder message = new StringBuilder(preview.community
+            ? getString(R.string.import_save_community_summary, label(preview.title), preview.files, preview.bytes)
+            : getString(R.string.import_save_summary, label(preview.title), preview.files, preview.bytes));
         for (Object warning : preview.warnings) message.append("\n\n").append(warning);
         boolean[] confirmed = {false};
         android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this)
@@ -1423,7 +1458,10 @@ public final class LibraryActivity extends Activity {
             try {
                 SaveImport.Receipt receipt = saveImport().restore(preview);
                 runOnUiThread(() -> {
-                    if (!isDestroyed()) show(getString(R.string.import_save_done, receipt.files));
+                    if (isDestroyed()) return;
+                    show(receipt.pending
+                        ? getString(R.string.import_save_pending_done, label(receipt.title), receipt.files)
+                        : getString(R.string.import_save_done, receipt.files));
                 });
             } catch (java.io.IOException | BootContract.BadGame | RuntimeLibrary.Rejected | RuntimeException | LinkageError error) {
                 runOnUiThread(() -> { if (!isDestroyed()) showSaveError(error); });
@@ -1548,11 +1586,13 @@ public final class LibraryActivity extends Activity {
                 else { SaveExport.discard(export); show(getString(R.string.export_save_cancelled)); }
             }
         }
-        if (request == PICK_SAVE) {
+        if (request == PICK_SAVE || request == PICK_SAVE_TREE) {
             String title = pendingSaveTitle;
             pendingSaveTitle = null;
-            if (title != null && result == RESULT_OK && data != null && data.getData() != null)
-                inspectSave(title, data.getData());
+            if (title != null && result == RESULT_OK && data != null && data.getData() != null) {
+                if (request == PICK_SAVE) inspectSave(title, data.getData());
+                else inspectSaveFolder(title, data.getData());
+            }
         }
     }
 

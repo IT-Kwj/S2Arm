@@ -393,11 +393,15 @@ static void test_pool_schedule(void) {
     const unsigned dual[] = {400, 400, 400, 800, 800, 800};
     const unsigned tri[] = {800, 400, 1024, 800, 400, 800};
     const unsigned equal[] = {800, 800, 800, 800};
+    // 没有小核的两档（骁龙 8 Elite 实机 cpu_capacity：6 颗 792 + 2 颗 1024，792/1024 = 0.77）：较低一档是性能核，不是小核
+    const unsigned no_little[] = {792, 792, 792, 792, 792, 792, 1024, 1024};
     const unsigned missing[] = {800, 0, 1024, 800};
     CHECK(s2a_compile_worker_capacity_slots(dual, sizeof dual / sizeof dual[0]) == 2,
           "two tiers reserve a big core for the game");
     CHECK(s2a_compile_worker_capacity_slots(tri, sizeof tri / sizeof tri[0]) == 3,
           "three tiers count prime and big cores");
+    CHECK(s2a_compile_worker_capacity_slots(no_little, sizeof no_little / sizeof no_little[0]) == 7,
+          "two tiers without little cores count every core as big");
     CHECK(s2a_compile_worker_capacity_slots(equal, sizeof equal / sizeof equal[0]) == 1 &&
           s2a_compile_worker_capacity_slots(missing, sizeof missing / sizeof missing[0]) == 1,
           "missing or indistinguishable topology uses one slot");

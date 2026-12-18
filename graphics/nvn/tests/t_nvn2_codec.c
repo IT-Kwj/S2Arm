@@ -40,6 +40,7 @@ int nvn2_h264_nals(const uint8_t *p, size_t n, size_t (*nal)[2], int cap);
 
 static unsigned checks;
 #define CHECK(c) do { checks++; if (!(c)) { fprintf(stderr, "t_nvn2_codec:%d 失败：%s\n", __LINE__, #c); exit(1); } } while (0)
+static int timing_on(void) { const char *e = getenv("S2A_TEST_TIMING"); return e && *e == '1'; }   // 墙钟上沿只在计时档判（S2A_TEST_TIMING=1，runtime/tests/mk/nvn_timing.mk 组；主组只判事件 / 计数）
 
 // ---------- 替身：原生层 / 直连层其余部分 / 游戏 SDK ----------
 int g_s2a_logfd = 2, g_s2a_confd = -1;
@@ -705,7 +706,7 @@ int main(int argc, char **argv) {
         CHECK(((f_enc_sub)E(sub))(enc, blocked_idx, blocked, 99999000, 0) != 0 && now_ns() - wait0 >= 90000000ull);
         uint32_t alien_idx = 99; sync_h alien_sh, alien = {~77u, 1, 5};
         CHECK(((f_enc_acq)E(acq))(&alien_idx, &alien_sh, enc) == 0);
-        wait0 = now_ns(); CHECK(((f_enc_sub)E(sub))(enc, alien_idx, alien, 99999000, 0) != 0 && now_ns() - wait0 < 500000000ull);
+        wait0 = now_ns(); CHECK(((f_enc_sub)E(sub))(enc, alien_idx, alien, 99999000, 0) != 0 && (!timing_on() || now_ns() - wait0 < 500000000ull));   // 上沿只在计时档判（墙钟）
         ((f_enc_unreg)E(unreg))(enc, 1); CHECK(((f_enc_reg)E(reg))(enc, 1, pool[1], 0) == 0);
         ((f_enc_stop)E(stop))(enc);
         int d0 = g_destroys; ((f_v)E(fini))(enc); CHECK(g_destroys == d0 + 1 && ((fake_sev *)ev)->destroyed);

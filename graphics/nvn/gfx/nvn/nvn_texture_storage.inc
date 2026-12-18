@@ -10,7 +10,7 @@ typedef struct {
 static id<MTLComputePipelineState> g_storage_move;
 static int storage_move_init(void) {
     if (g_storage_move) return 1;
-    static const char *msl =
+    static const char msl[] =
         "#include <metal_stdlib>\nusing namespace metal;\n"
         "struct P { ulong src,dst,base,pitch,image; uint bytes,rows,slices,x,y,z,full_rows,th,td,gx,gob2,unpack; };\n"
         "inline ulong at(uint x,uint y,uint z,constant P& p) {\n"
@@ -22,9 +22,9 @@ static int storage_move_init(void) {
         " ulong lin=(ulong)q.z*p.image+(ulong)q.y*p.pitch+x,bl=at(p.x+x,p.y+q.y,p.z+q.z,p); uint n=min(16u,p.bytes-x);\n"
         " ulong so=p.src+(p.unpack?bl:lin),dd=p.dst+(p.unpack?lin:bl);\n"
         " if(n==16 && ((p.x+x)&15u)==0 && ((so|dd)&15ul)==0) *(device uint4*)(d+dd)=*(device const uint4*)(s+so);\n"
-        " else for(uint i=0;i<n;i++){bl=at(p.x+x+i,p.y+q.y,p.z+q.z,p);d[p.dst+(p.unpack?lin+i:bl)]=s[p.src+(p.unpack?bl:lin+i)];}\n} \n";
+        " else for(uint i=0;i<n;i++){bl=at(p.x+x+i,p.y+q.y,p.z+q.z,p);d[p.dst+(p.unpack?lin+i:bl)]=s[p.src+(p.unpack?bl:lin+i)];}\n} \n"; S2A_HELPER(h_storage_move, "storage_move", msl);   // registered helper (nvn_helper.h)
     NSError *error = nil;
-    id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(msl) options:nil error:&error];
+    id<MTLLibrary> lib = s2a_helper_lib(&h_storage_move, g_dev, &error);
     if (lib) g_storage_move = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"move_bytes"] error:&error];
     if (!g_storage_move) MLOG("【红】 texture storage copy kernel: %s", error.localizedDescription.UTF8String);
     return g_storage_move != nil;

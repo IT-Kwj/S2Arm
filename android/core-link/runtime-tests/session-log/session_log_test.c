@@ -20,6 +20,7 @@ uint64_t plat_now_ns(void) { return 0; } // 非本夹具的时钟范围。
 // 安卓分支 runtime.c 后来接上的两个出口（合成端点，同 thread_gate_test.c）：宿主没有 liblog；文档目录绑定不在本夹具范围
 int __android_log_print(int prio, const char *tag, const char *fmt, ...) { (void)prio; (void)tag; (void)fmt; return 1; }
 int s2a_android_docs_bind(const char *dir) { (void)dir; return 0; }
+int s2a_android_save_import_bind(const char *dir) { (void)dir; return 0; }
 int s2a_window_ok(void) { record("window"); LOG("FIRST_CORE_WINDOW"); return 0; }
 static void on_signal(int sig) {
     (void)sig;

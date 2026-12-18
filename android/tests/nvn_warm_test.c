@@ -387,7 +387,7 @@ static void t_stop_without_thread_slow(void) {
     int64_t dt = now_ms() - t0;
     printf("无预热线程 + 慢落盘：Stop 耗时 %lld 毫秒、返回 %d\n", (long long)dt, rc);
     assert(rc == 1);        // 预算内没写完
-    assert(dt < SLOW_SAVE_US / 1000);   // 没等这次落盘（等了就是整段 3 秒，见负对照）
+    // 「没等这次落盘」按事件判（下一条 g_saved == 0：Stop 返回时 3 秒的写盘还没结束），不另卡墙钟上沿（负载高就误红）
     assert(atomic_load(&g_saved) == 0);
     assert(atomic_load(&g_red_seen) == 1);
     assert(strstr(g_stop_line, "清单落盘 未完成") != NULL);
@@ -410,7 +410,7 @@ static void t_stop_budget_slow(void) {
     int64_t dt = now_ms() - t0;
     printf("慢落盘：Stop 耗时 %lld 毫秒、返回 %d\n", (long long)dt, rc);
     assert(rc == 1);        // 预算内没完成
-    assert(dt < SLOW_SAVE_US / 1000);   // 没等这次落盘（等了就是整段 3 秒，见负对照）
+    // 「没等这次落盘」按事件判（下一条 g_saved == 0：Stop 返回时 3 秒的写盘还没结束），不另卡墙钟上沿（负载高就误红）
     assert(atomic_load(&g_saved) == 0);   // 到点时 3 秒的写盘还没结束
     assert(atomic_load(&g_red_seen) == 1);
     assert(strstr(g_stop_line, "清单落盘 未完成") != NULL);
@@ -647,7 +647,7 @@ static void t_alias_first(const char *mode) {
         assert(tt.pipe_built == 16);
         assert(tt.pipe_failed == 0);
         assert(atomic_load(&g_pipe_rc1_count) == 0);
-        assert(dt < 3000);
+        // 没有 5 秒空等由计数判（rc1 = 0、建 16 / 失败 0），不另卡墙钟上沿
         assert(strstr(pline, "管线 载入 16 / 记录 0 / 建 16 / 失败 0") != NULL);
         assert(strstr(pline, "重试溢出丢弃 程序 0 / 管线 0") != NULL);
     }
@@ -676,7 +676,7 @@ static void t_burst(const char *mode) {
     printf("成批新配方（%s）：提前落盘 %d 行，首行在开局后 %lld 毫秒\n", mode, atomic_load(&g_burst_logs), (long long)dt);
     if (expect) {
         assert(atomic_load(&g_burst_logs) == 1 && "burst save: one early save before the 10 s periodic");
-        assert(dt >= 5000 && dt < 9000);
+        assert(dt >= 5000);   // 上沿不卡（负载高就误红）：走的是成批这条路由日志行区分（定期落盘是另一种行），9.5 秒内恰 1 行
     } else {
         assert(atomic_load(&g_burst_logs) == 0);
     }
@@ -720,10 +720,10 @@ static void t_plc(const char *mode) {
            atomic_load(&g_plc_kicks), (long long)dt, atomic_load(&g_draw_save_logs), (long long)sdt);
     if (!strcmp(mode, "plc") || !strcmp(mode, "plcmix")) {
         assert(atomic_load(&g_plc_kicks) == 1 && "plc burst: one early driver cache write");
-        assert(dt >= 0 && dt < 1000);
+        assert(dt >= 0);   // 不等安静由 plcmix（一直在建、永不安静）照样叫 1 次判，不另卡 1 秒上沿
     } else if (trickle) {
         assert(atomic_load(&g_plc_kicks) == 2 && "plc trickle: a write every 5 s while first-use builds keep coming");
-        assert(dt >= 1000 && dt < 2500);
+        assert(dt >= 1000);   // 不等安静由「9.5 秒内恰 2 次」判（等安静的写法一次都不叫，见负对照），不另卡 2.5 秒上沿
     } else {
         assert(atomic_load(&g_plc_kicks) == 0);
     }
@@ -732,7 +732,7 @@ static void t_plc(const char *mode) {
     //   （清单 30 秒定期在单测里是 10 秒，到不了）。busy 只挡驱动缓存、不挡清单：plcbusy 照样 1 次。
     if (!strcmp(mode, "plc") || !strcmp(mode, "plcmix") || !strcmp(mode, "plcbusy") || trickle) {
         assert(atomic_load(&g_draw_save_logs) == 1 && "draw batch: one early manifest save");
-        assert(sdt >= 5000 && sdt < 6000);
+        assert(sdt >= 5000);   // 5 秒门是下沿；上沿不卡：走的是绘制路径这条由日志行区分，9.5 秒内恰 1 行
     } else {
         assert(atomic_load(&g_draw_save_logs) == 0);
     }

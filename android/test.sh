@@ -385,15 +385,21 @@ s2a_gate_step "$PY" "$android_dir/native/jni_abi.py" "$android_dir/app/src/main/
 s2a_gate_step "${CC:-cc}" -std=gnu11 -DS2A_UNIT_TEST -DS2A_HOST_FIELDS_ONLY -I "$repo_dir/runtime/include" \
     "$android_dir/tests/host_fields_test.c" "$android_dir/native/plat_android.c" -o "$out/host-fields-test"
 s2a_gate_step "$out/host-fields-test"
+# 测试宿主日志一行一次写出（android/tests/s2a_test_log.h，各 Vulkan 夹具宿主的 nvn_plat_log 用它）：两线程同管道逐行不劈、按本平台 PIPE_BUF（Linux 4096、macOS 512）截断在字边界；
+# 负对照：长行分两次 write（stderr 无缓冲时 fprintf 劈长行就是这样，12-18 main android-vk 偶发红的成因）→ ① 必红
+s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -pthread "$android_dir/tests/s2a_test_log_test.c" -o "$out/s2a-test-log-test"
+s2a_gate_step "$out/s2a-test-log-test"
+s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -pthread -DS2A_TEST_LOG_NEG "$android_dir/tests/s2a_test_log_test.c" -o "$out/s2a-test-log-neg"
+s2a_gate_step bash -c '"$1" > "$1.log" 2>&1; rc=$?; if [ $rc = 1 ] && grep -q "FAIL ① 被劈开的行" "$1.log"; then echo "负对照 s2a-test-log-neg：如期红（$(grep -c FAIL "$1.log") 项）"; else echo "【红】负对照 s2a-test-log-neg 没红（rc=${rc}）：fprintf 长行竟没被劈，① 的判据测不出劈行"; exit 1; fi' _ "$out/s2a-test-log-neg"
 # NVN→Vulkan 格式映射纯函数：ASTC 全 14 尺寸 × UNORM/SRGB + 压缩块表，未知格式必须 UNDEFINED。
 s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror \
-    -I "$android_dir/native/nvn" -I "$repo_dir/graphics/nvn/gfx/nvn" \
+    -I "$android_dir/native/nvn" -I "$repo_dir/graphics/nvn/gfx/nvn" -I "$repo_dir/graphics/nvn/gfx/nvn/include" \
     -I "$android_dir/tests/vkhost" -I "$repo_dir/graphics/nvn/third_party/vulkan-headers/include" \
     "$android_dir/tests/nvn_vk_format_test.c" "$android_dir/native/nvn/nvn_vk_format.c" -o "$out/nvn-vk-format-test"
 s2a_gate_step "$out/nvn-vk-format-test"
 # GPL 4 段局部缓存统计与回收：lookup / hit / miss / build_ns / evict / temp_fallback 与收工摘要/归零。
 s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror \
-    -I "$android_dir/native/nvn" -I "$repo_dir/graphics/nvn/gfx/nvn" \
+    -I "$android_dir/native/nvn" -I "$repo_dir/graphics/nvn/gfx/nvn" -I "$repo_dir/graphics/nvn/gfx/nvn/include" \
     -I "$repo_dir/graphics/nvn/gfx/nvn/include" \
     -I "$repo_dir/graphics/nvn/replay" \
     -I "$repo_dir/graphics/nvn/third_party/vulkan-headers/include" \
@@ -490,6 +496,8 @@ s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --link-refused-
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --live-compile-default
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --live-compile-thread
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --live-compile-mutants
+s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --peek-live
+s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --peek-live-mutants
 # 图形阶段存储图像（#999）：句柄字 72..86 偶 → 图像槽 / 表外·奇字·数组不猜 / 声明落程序记录；解析与声明各改坏一处，graphics_image_layout_test 必红
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --graphics-image-mutants
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --fu-reflection
@@ -513,6 +521,10 @@ s2a_gate_step "$out/spv-fs-depth-precise-test"
 s2a_gate_step "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$android_dir/native/direct" \
     "$android_dir/tests/t_spv_gather_bias.c" -o "$out/spv-gather-bias-test"
 s2a_gate_step "$out/spv-gather-bias-test"
+# 整池数组改号进独立整池组（nvn_vk_pool_set.h）：贴图池按图像类型定号（号按公式手算、跨程序同类型同号）、普通项与原代码不动、不认的形状什么都不改；开关按最高组号判
+s2a_gate_step "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$android_dir/native/nvn" -I "$repo_dir/graphics/nvn/gfx/nvn" -I "$repo_dir/graphics/nvn/gfx/nvn/include" \
+    "$android_dir/tests/t_pool_set_remap.c" -o "$out/pool-set-remap-test"
+s2a_gate_step "$out/pool-set-remap-test"
 # Shutdown admission, bounded waits and active-context retention (including negative controls).
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shutdown_test.py"
 # 上屏线程 CPU（rp_present.c，#1501 差距 9）：同线程配对 / 跨线程与时间倒退不计 / 首次只记起点 / 取走清零 / 会话清起点 / 上屏接线，6 个点变异各撤一处必红（纯宿主 C）
@@ -637,6 +649,8 @@ s2a_gate_step "$PY" "$android_dir/tests/nvk_session_budget_test.py" --demand-clo
 # 新层首用管线异步的绘制级用例：真 rp_draw / rp_pass + 真 demand / 待定表 / 判定表，可控建管线闸（跳 / 等 / 预算 / 上限 / 停局丢弃）。
 s2a_gate_step bash "$android_dir/tools/nvk_pipe_async_draw_test.sh"
 s2a_gate_step bash "$android_dir/tools/nvk_shader_lease_test.sh"
+# 首遇推演不读写回放的摘要备忘（rp_shader_peek 的合同）：负对照推演走回放备忘必须红。
+s2a_gate_step bash "$android_dir/tools/nvk_shader_peek_test.sh"
 # 按结果合并（#1355 方案 A）：编译结果相同（结果摘要 + 负载长度 + 阶段数 + c1 有无与内容都相同）的身份共用一份
 # 着色器记录与句柄、管线随之合并；真 program_cache.c + 真缓存文件，ASan 下覆盖「收尾后不留悬空」。
 # 比对键每一项各有「只改这一项 → 不合并」的负对照；--mutants 逐项撤掉生产逻辑，每个都必须变红。
@@ -740,6 +754,14 @@ s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
     "$android_dir/tests/stubs/android/os/Build.java" \
     "$android_dir/tests/SaveExportTest.java"
 s2a_gate_step java -cp "$out/java" org.s2arm.android.SaveExportTest "$android_dir/app/src/main/res" "$android_dir/../ios/l10n"
+# 安卓存档导入（SaveImport / SaveArchive，#3268）：inspect / restore 带 saveFolder（待读目录 = saveRoot/SaveData）、
+#   community / pending 透传、我方恢复前清待读目录；文件夹暂存拒越界 / 重复 / 读错并清干净。假服务只核请求与文件。
+s2a_gate_step javac -encoding UTF-8 -d "$out/java" -cp "$out/java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/SaveImport.java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/SaveArchive.java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/ImportReceiver.java" \
+    "$android_dir/tests/SaveImportTest.java"
+s2a_gate_step java -cp "$out/java" org.s2arm.android.SaveImportTest
 # InputStream 的 API 33 方法（Streams，minSdk 30）：33+ 照调原方法、30–32 自己读，两边结果逐字节同 JDK 原方法；低版本一次不碰新方法
 s2a_gate_step javac -encoding UTF-8 -Xlint:all -Werror -d "$out/java" \
     "$android_dir/app/src/main/java/org/s2arm/android/Streams.java" \

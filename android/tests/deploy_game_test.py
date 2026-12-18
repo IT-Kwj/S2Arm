@@ -644,12 +644,11 @@ class DeployTest(unittest.TestCase):
     def test_receiver_closing_without_conclusion_is_red(self):
         # 收完回 OK 后不回结论就断开：当场报红（不等满截止），点明「没给出导入结论就断开」
         adb = FakeAdb(); adb.drop_report = True
+        # 「当场」不计时：等到截止才报的写法抛的是「等待导入超时」，拿到「断开」这句就是断开先于截止被认出
         w, st, poll = self.short_waits(wait=30, stall=30)
         with w, st, poll:
-            t0 = time.monotonic()
             with self.assertRaisesRegex(RuntimeError, '没给出导入结论就断开'):
                 self.deploy(adb, start=False)
-            self.assertLess(time.monotonic() - t0, 10)
 
     def test_resources_current_identity_and_result(self):
         resources = self.root / 'resources'

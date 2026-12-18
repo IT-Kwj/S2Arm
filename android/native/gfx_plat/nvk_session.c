@@ -93,6 +93,7 @@ int nvk_session_open(struct s2a_vk_device *dev, const char *cache_dir, char *why
     }
     snprintf(g_cache_dir, sizeof g_cache_dir, "%s", cache_dir ? cache_dir : "");
     nvn_gpu_open_desc d = {0}; d.host_device = dev; d.cache_dir = nvk_session_cache_dir(); d.app_label = "s2arm";
+    d.diag_dir = nvn_plat_dir(NVN_PLAT_DIR_DIAG);   // 诊断开关落盘目录（nvk_spv_dump）：平台层交给后端，后端不反查平台层
     nvn_gpu_err err = {0};
     nvn_gpu_rc rc = nvn_gpu_open(&d, &err);
     if (!nvn_gpu_ok(rc)) {
