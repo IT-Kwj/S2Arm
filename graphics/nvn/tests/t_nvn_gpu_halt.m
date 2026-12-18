@@ -20,6 +20,9 @@
 //      流程走真实截图入口（grab_present + nvn_snap_grab）：截图命令缓冲报内存用满 → nvn_snap_grab 回 -1、不写文件、不安全停、不通知宿主；下一张截图照常取到、写出文件
 //   ⑥ 负对照：截图命令缓冲报挂死 → 照旧安全停、通知宿主
 //   ⑦ 快照读回显卡内容读不成（这里用安全停造出「命令缓冲没交」）：snap_dump_tex 记一次 g_fr_read_lost（nvn_snap_save_body 据此判这份快照没存成，不拿缺贴图的新快照盖旧的）；负对照：正常读回不记、存下 1 张
+//   ⑨ 挂死在飞清单（12-18 D-6NRB，qf_keys_write，诊断包按它带着色器）：照 D-6NRB 0009 局提交 38 的在飞名单造 4 组——顶点/片元对 6ca3…/d120…、计算 a0dc…、
+//      同一顶点配另一片元 6ca3…/2f25…、计算 f989…。期望（手写）：首行注释，随后计算在前 a0dc… f989…，再按出现序 6ca3… d120… 2f25…（6ca3… 只一行），共 5 行键；
+//      没设兜底目录（DM_MSL_FALLBACK 空）→ 不写
 //      反证：去掉 grab_present 里显存不足那一支 → ⑤ 红（安全停）；nvn_snap_grab 不判空 → ⑤ 回 0、写空文件；fr_blit_planes 换回 cb_run && !cb.error → ⑦ 红
 #include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "s2a_t_result.h"
@@ -60,6 +63,20 @@ int main(void) {
         char map[] = "/tmp/t_gpu_halt_map_XXXXXX"; int fd = mkstemp(map); if (fd < 0) return 2; close(fd); setenv("DM_NVN_SHMAP", map, 1);
         mtl_init();
         g_gpu_halt_notify = rec_notify; g_gpu_stuck_notify = rec_stuck;
+        {   char kd[] = "/tmp/t_gpu_halt_keys_XXXXXX"; if (!mkdtemp(kd)) return 2;
+            qf_set *q = malloc(sizeof *q + 4 * sizeof q->e[0]); q->n = 4;
+            q->e[0] = (qf_ent){0x6ca3fd09ebf7ef2bull, 0xd12080a378f76764ull, 0}; q->e[1] = (qf_ent){0xa0dc05788602dfa7ull, 0, 5};
+            q->e[2] = (qf_ent){0x6ca3fd09ebf7ef2bull, 0x2f2574cbe7fb2c94ull, 0}; q->e[3] = (qf_ent){0xf989993ee3712c8full, 0, 5};
+            char kp[300]; snprintf(kp, sizeof kp, "%s/gpufault.keys", kd);
+            unsetenv("DM_MSL_FALLBACK"); qf_keys_write(q, "main replay", 38);
+            VERIFY(access(kp, F_OK) != 0, "⑨ 没设兜底目录：不写清单");
+            setenv("DM_MSL_FALLBACK", kd, 1); qf_keys_write(q, "main replay", 38); unsetenv("DM_MSL_FALLBACK");
+            NSString *got = [NSString stringWithContentsOfFile:@(kp) encoding:NSUTF8StringEncoding error:nil];
+            NSArray *lines = [got componentsSeparatedByString:@"\n"];
+            NSString *keys = lines.count > 1 ? [[lines subarrayWithRange:NSMakeRange(1, lines.count - 1)] componentsJoinedByString:@","] : @"";
+            VERIFY([got hasPrefix:@"#"] && [keys isEqualToString:@"a0dc05788602dfa7,f989993ee3712c8f,6ca3fd09ebf7ef2b,d12080a378f76764,2f2574cbe7fb2c94,"],
+                   "⑨ 清单：首行注释、键 %s（期望 a0dc…,f989…,6ca3…,d120…,2f25…,）", keys.UTF8String);
+            free(q); unlink(kp); rmdir(kd); }
         NSError *hang = mtl4_err(1, @"Caused GPU Hang Error (00000003:kIOGPUCommandBufferCallbackErrorHang)", 3);
         NSError *victim = mtl4_err(1, @"Discarded (victim of GPU error/recovery) (00000005:kIOGPUCommandBufferCallbackErrorInnocentVictim)", 5);
         NSError *ignored = mtl4_err(5, @"Ignored (for causing prior/excessive GPU errors) (00000004:kIOGPUCommandBufferCallbackErrorSubmissionsIgnored)", 4);

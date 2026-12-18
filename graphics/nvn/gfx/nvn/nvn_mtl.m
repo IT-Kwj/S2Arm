@@ -10528,8 +10528,24 @@ static qf_set *qf_take(void) {   // at commit: this commit's set (NULL = none); 
     g_qf_n = 0; if (!++g_qf_gen) { if (g_qf_sgen) memset(g_qf_sgen, 0, g_qf_cap * sizeof *g_qf_sgen); g_qf_gen = 1; } g_qf_last = NULL;   // a new generation empties the slots
     return q;
 }
+// 挂死在飞清单（12-18 D-6NRB：诊断包只有日志、没有在飞程序的着色器，离线定不了因）：头一个出错提交的在飞程序键写进兜底目录（DM_MSL_FALLBACK）的 gpufault.keys，
+//   一行一个 16 位键，计算（种类 5）在前、去重、至多 32 个；诊断包（ios/diagcollect.m）按它带走这些键的客体输入 <键>_b.guest（拆成 .ctl / .code）。覆盖写：留的总是最近一次挂死
+static void qf_keys_write(const qf_set *q, const char *where, uint64_t seq) {
+    const char *dir = getenv("DM_MSL_FALLBACK"); if (!q || !q->n || !dir || !*dir) return;
+    char p[1200], t[1210]; snprintf(p, sizeof p, "%s/gpufault.keys", dir); snprintf(t, sizeof t, "%s.tmp", p);
+    FILE *f = fopen(t, "w"); if (!f) return;
+    fprintf(f, "# GPU 挂死在飞程序：%s 提交 %llu、%u 组（计算在前）\n", where, (unsigned long long)seq, q->n);
+    uint64_t seen[32]; int ns = 0;
+    for (int pass = 0; pass < 2; pass++) for (uint32_t i = 0; i < q->n; i++) {
+        if ((q->e[i].kind == 5) != (pass == 0)) continue;
+        uint64_t k2[2] = {q->e[i].a, q->e[i].b};
+        for (int j = 0; j < 2; j++) { uint64_t k = k2[j]; if (!k || ns >= 32) continue; int dup = 0; for (int m = 0; m < ns; m++) dup |= seen[m] == k; if (dup) continue; seen[ns++] = k; fprintf(f, "%016llx\n", (unsigned long long)k); }
+    }
+    if (fclose(f) != 0 || rename(t, p)) unlink(t);
+}
 static void qf_report(const qf_set *q, const char *where, uint64_t seq) {   // completion of a faulted commit (not an innocent victim's): the first 4 such commits are printed whole
-    static _Atomic int n; if (atomic_fetch_add(&n, 1) >= 4) return;
+    static _Atomic int n; int first = atomic_fetch_add(&n, 1); if (first >= 4) return;
+    if (first == 0) qf_keys_write(q, where, seq);
     MLOG("【红】 GPU error attribution: %s commit %llu had %u program sets in flight (each a suspect; kind 0 vertex/fragment, 2 geometry, 3/4 tessellation, 5 compute)", where, (unsigned long long)seq, q ? q->n : 0);
     for (uint32_t i = 0; q && i < q->n; i += 16) {
         char line[16 * 40] = ""; size_t o = 0;

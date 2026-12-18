@@ -147,6 +147,7 @@ BOOL s2a_diag_collect(NSString *D, NSString *W, NSUInteger cap, BOOL slim, NSStr
     }
     // 现编着色器的输入（graphics/nvn/host/dsh_miss.inc）：<键>.inflight.*（编到一半进程没了才剩下，#467）与 <键>.fail.*（翻译器报错，#442）。
     //   只有着色器字节、不含个人信息，原样带走（不过脱敏，二进制也过不了）；每份至多 1 MB、整包至多 16 份，放 shaders/<程序号>_<原名>
+    int shaderFiles = 0;   // 收件契约 shaders 计数组（.ctl / .code / .metal）至多 32 份：现场 ≤ 16、慢管线 ≤ 8，剩下的给挂死在飞的客体输入
     {   NSString *G = [D stringByAppendingPathComponent:@"games"]; int ns = 0;
         for (NSString *gid in [fm contentsOfDirectoryAtPath:G error:nil]) {
             NSString *sd = [[[[G stringByAppendingPathComponent:gid] stringByAppendingPathComponent:@"wire"] stringByAppendingPathComponent:gid] stringByAppendingPathComponent:@"shaders"];
@@ -156,7 +157,7 @@ BOOL s2a_diag_collect(NSString *D, NSString *W, NSUInteger cap, BOOL slim, NSStr
                 NSData *d = [NSData dataWithContentsOfFile:[sd stringByAppendingPathComponent:f]]; if (!d || d.length > (1u << 20)) continue;
                 NSString *rel = [NSString stringWithFormat:@"shaders/%@_%@", file_safe(gid), f];
                 [fm createDirectoryAtPath:[W stringByAppendingPathComponent:@"shaders"] withIntermediateDirectories:YES attributes:nil error:nil];
-                if ([d writeToFile:[W stringByAppendingPathComponent:rel] atomically:NO]) { [files addObject:@{@"path": rel, @"bytes": @(d.length), @"truncated": @NO}]; ns++; }
+                if ([d writeToFile:[W stringByAppendingPathComponent:rel] atomically:NO]) { [files addObject:@{@"path": rel, @"bytes": @(d.length), @"truncated": @NO}]; ns++; shaderFiles++; }
             } } }
     // 编了 5 秒还没完的管线的 MSL 源（#065090，pso_archive.h par_slow_keep_src 留的 <键>.slow.metal，一局至多 4 份）：判大计算核拆分有没有覆盖到。
     //   文本，过脱敏（add）；每份至多 4 MB；多款容器 games/<游戏号>/wire/<游戏号>/shaders 与单款包 wire/<程序号>/shaders 都找，放 shaders/<程序号>_<原名>
@@ -167,7 +168,41 @@ BOOL s2a_diag_collect(NSString *D, NSString *W, NSUInteger cap, BOOL slim, NSStr
         for (NSArray *sd in sds) for (NSString *f in [[fm contentsOfDirectoryAtPath:sd[1] error:nil] sortedArrayUsingSelector:@selector(compare:)]) {
             if (nk >= 8 || ![f hasSuffix:@".slow.metal"]) continue;
             [fm createDirectoryAtPath:[W stringByAppendingPathComponent:@"shaders"] withIntermediateDirectories:YES attributes:nil error:nil];
-            add([sd[1] stringByAppendingPathComponent:f], [NSString stringWithFormat:@"shaders/%@_%@", file_safe(sd[0]), f], 4u << 20); nk++;
+            add([sd[1] stringByAppendingPathComponent:f], [NSString stringWithFormat:@"shaders/%@_%@", file_safe(sd[0]), f], 4u << 20); nk++; shaderFiles++;
+        } }
+    // GPU 挂死在飞程序的着色器（12-18 D-6NRB：只有日志离线定不了因）：宿主在头一个出错提交时把在飞程序键写进兜底目录 gpufault.keys（graphics/nvn/gfx/nvn/nvn_mtl.m qf_keys_write，
+    //   计算在前、至多 32 个）。按它带：清单本身 → logs/gpufault_<程序号>.txt；每个键的反射 <键>_b.json（文本过脱敏，每份 ≤ 1 MB、合计 ≤ 4 MB，契约通用规则、不占 shaders 计数）
+    //   → shaders/<程序号>_<键>_b.gpufault.json；客体输入 <键>_b.guest（S2AG + 控制段长 + 代码区长 + 控制段 + 代码区，dsh_miss.inc）拆成 .ctl / .code（同现场文件格式，
+    //   离线可用翻译器重翻），占 shaders 计数组的余量、每份 ≤ 1 MB，放 shaders/<程序号>_<键>.gpufault.ctl|code
+    {   NSMutableArray *sds = [NSMutableArray array]; NSString *G = [D stringByAppendingPathComponent:@"games"], *Wd = [D stringByAppendingPathComponent:@"wire"];
+        for (NSString *gid in [fm contentsOfDirectoryAtPath:G error:nil]) [sds addObject:@[gid, [[[[G stringByAppendingPathComponent:gid] stringByAppendingPathComponent:@"wire"] stringByAppendingPathComponent:gid] stringByAppendingPathComponent:@"shaders"]]];
+        for (NSString *gid in [fm contentsOfDirectoryAtPath:Wd error:nil]) [sds addObject:@[gid, [[Wd stringByAppendingPathComponent:gid] stringByAppendingPathComponent:@"shaders"]]];
+        NSUInteger jsonBytes = 0;
+        for (NSArray *sd in sds) {
+            NSString *kp = [sd[1] stringByAppendingPathComponent:@"gpufault.keys"];
+            NSString *keys = [NSString stringWithContentsOfFile:kp encoding:NSUTF8StringEncoding error:nil]; if (!keys) continue;
+            add(kp, [NSString stringWithFormat:@"logs/gpufault_%@.txt", file_safe(sd[0])], 64u << 10);
+            for (NSString *line in [keys componentsSeparatedByString:@"\n"]) {
+                if (line.length != 16 || [line rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"] invertedSet]].location != NSNotFound) continue;
+                NSString *js = [sd[1] stringByAppendingPathComponent:[line stringByAppendingString:@"_b.json"]];
+                NSDictionary *at = [fm attributesOfItemAtPath:js error:nil];
+                if (at && at.fileSize <= (1u << 20) && jsonBytes + at.fileSize <= (4u << 20)) {
+                    [fm createDirectoryAtPath:[W stringByAppendingPathComponent:@"shaders"] withIntermediateDirectories:YES attributes:nil error:nil];
+                    add(js, [NSString stringWithFormat:@"shaders/%@_%@_b.gpufault.json", file_safe(sd[0]), line], 1u << 20); jsonBytes += at.fileSize;
+                }
+                if (shaderFiles + 2 > 32) continue;
+                NSData *g = [NSData dataWithContentsOfFile:[sd[1] stringByAppendingPathComponent:[line stringByAppendingString:@"_b.guest"]]];
+                if (!g || g.length < 12 || memcmp(g.bytes, "S2AG", 4)) continue;
+                uint32_t h[2]; memcpy(h, (const uint8_t *)g.bytes + 4, 8);
+                if (!h[0] || !h[1] || h[0] > (1u << 20) || h[1] > (1u << 20) || 12ull + h[0] + h[1] != g.length) continue;
+                [fm createDirectoryAtPath:[W stringByAppendingPathComponent:@"shaders"] withIntermediateDirectories:YES attributes:nil error:nil];
+                NSData *parts[2] = {[g subdataWithRange:NSMakeRange(12, h[0])], [g subdataWithRange:NSMakeRange(12 + h[0], h[1])]};
+                NSString *ext[2] = {@"ctl", @"code"};
+                for (int i = 0; i < 2; i++) {
+                    NSString *rel = [NSString stringWithFormat:@"shaders/%@_%@.gpufault.%@", file_safe(sd[0]), line, ext[i]];
+                    if ([parts[i] writeToFile:[W stringByAppendingPathComponent:rel] atomically:NO]) { [files addObject:@{@"path": rel, @"bytes": @(parts[i].length), @"truncated": @NO}]; shaderFiles++; }
+                }
+            }
         } }
     // 诊断局（#438，settings.m s2a_ios_apply_diag_run）的读数：单款包 Documents/diagrun/、多款容器各款 games/<游戏号>/diagrun/ 里的 PNG
     //   （出图画面与颜色目标，渲染出来的图、不含游戏数据和个人信息，原样带走）。单张超过 4 MB 跳过、总量至多 20 MB（整包 ≤ 30 MB，给日志留地方），放 diagrun/<游戏号>_<原名>
