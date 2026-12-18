@@ -345,6 +345,7 @@
     <string name="rumble_strength_save_failed">このゲームの振動の強さを保存できませんでした。</string>
     <string name="cheats_title">チート</string>
     <string name="cheats_import">txt をインポート</string>
+    <string name="cheats_import_any">.txt / .zip をインポート</string>
     <string name="cheats_footer">項目を一つずつ有効化します。約1秒で反映され、再起動は不要です。チートはセーブデータに影響する可能性があるため、事前にバックアップしてください。</string>
     <string name="cheats_footer_build_id">このゲームのバージョン（ビルドID の最初の16桁）：%1$s。チートファイル名は通常これと一致します。異なる名前のファイルは反映されません。</string>
     <string name="cheats_delete_file">このファイルを削除</string>
@@ -374,7 +375,7 @@
     <string name="cheats_shared_warn_on">それでもオンにする</string>
     <string name="cheats_memw_warn_title">ゲームのメモリに書き込むチート</string>
     <string name="cheats_memw_warn_message">このチートはゲームのメモリにデータを書き込みます。セーブデータが壊れるおそれがあり、壊れたデータは元に戻せません。それでもオンにしますか？</string>
-    <string name="cheats_footer_empty">チートファイルがまだありません。「txt をインポート」をタップしてください。</string>
+    <string name="cheats_footer_empty">チートファイルがまだありません。「.txt / .zip をインポート」をタップしてください。</string>
     <string name="cheats_status_modifies_code">ゲームコードを変更するため、スマホ上でインポートしても動作しません</string>
     <string name="cheats_file_status">%1$s · %2$s</string>
     <string name="library_installed">%1$s：インストールが完了しました。お楽しみください！</string>
@@ -424,7 +425,7 @@
     <string name="guide_settings_app">**右上の歯車**：アプリ全体の設定。画質、ローカル通信、問題報告など。</string>
     <string name="guide_settings_game">**ゲームを選択 → 上部のスライダーボタン（ゲーム設定）**：このゲームのセーブデータ、コミュニティパッチ、言語、Mod。</string>
     <string name="guide_settings_ingame">**ゲーム中、左上の歯車**でいつでもゲーム内メニューを開けます。ボタン位置、チートなど。</string>
-    <string name="guide_cheats_import">チート画面の**「txt をインポート」**でチートファイルを追加します。デフォルトでは**オフ**です。</string>
+    <string name="guide_cheats_import">チート画面の**「.txt / .zip をインポート」**でチートファイルを追加します。デフォルトでは**オフ**です。</string>
     <string name="guide_cheats_ingame">ゲーム中：**左上の歯車 → チート**で、使いたいものをオンに。各チートは約 1 秒で有効になります。</string>
     <string name="guide_report_where">**右上の歯車 → 一番下の「問題を報告」**。</string>
     <string name="guide_report_code">何が起きたかを一言書いて（必須）アップロード。**D-** で始まる短いコードが発行されるので、グループチャットや GitHub の Issue に貼り付けてください。</string>

@@ -345,6 +345,7 @@
     <string name="rumble_strength_save_failed">No se pudo guardar la intensidad de vibración de este juego.</string>
     <string name="cheats_title">Trucos</string>
     <string name="cheats_import">Importar .txt</string>
+    <string name="cheats_import_any">Importar .txt / .zip</string>
     <string name="cheats_footer">Activa las entradas una por una; cada una tarda aproximadamente un segundo en aplicarse, sin necesidad de reiniciar. Los trucos pueden afectar las partidas guardadas, así que haz una copia de seguridad primero.</string>
     <string name="cheats_footer_build_id">Versión de este juego (primeros 16 dígitos del ID de compilación): %1$s. Los archivos de trucos suelen tener este nombre; archivos con otros nombres no funcionarán.</string>
     <string name="cheats_delete_file">Eliminar este archivo</string>
@@ -374,7 +375,7 @@
     <string name="cheats_shared_warn_on">Activar de todos modos</string>
     <string name="cheats_memw_warn_title">Este truco escribe en la memoria del juego</string>
     <string name="cheats_memw_warn_message">Este truco escribe datos en la memoria del juego. Podría dañar tu partida guardada, y una partida dañada no se puede reparar. ¿Activarlo de todos modos?</string>
-    <string name="cheats_footer_empty">Aún no hay archivos de trucos. Toca «Importar .txt».</string>
+    <string name="cheats_footer_empty">Aún no hay archivos de trucos. Toca «Importar .txt / .zip».</string>
     <string name="cheats_status_modifies_code">Modifica el código del juego, por lo que no puede ejecutarse al importarse en el teléfono</string>
     <string name="cheats_file_status">%1$s · %2$s</string>
     <string name="library_installed">%1$s: instalado. ¡A disfrutar!</string>
@@ -424,7 +425,7 @@
     <string name="guide_settings_app">**Engranaje arriba a la derecha**: ajustes de toda la app, como calidad de imagen, conexión inalámbrica local e informar de un problema.</string>
     <string name="guide_settings_game">**Selecciona un juego y luego el botón de controles deslizantes arriba (Ajustes del juego)**: partidas guardadas, parches de la comunidad, idioma y mods de este juego.</string>
     <string name="guide_settings_ingame">**En un juego, el engranaje arriba a la izquierda** abre el menú del juego en cualquier momento: posición de los botones, trucos y más.</string>
-    <string name="guide_cheats_import">Añade archivos de trucos con **Importar .txt** en el panel de trucos; están **desactivados** por defecto.</string>
+    <string name="guide_cheats_import">Añade archivos de trucos con **Importar .txt / .zip** en el panel de trucos; están **desactivados** por defecto.</string>
     <string name="guide_cheats_ingame">En un juego: **engranaje arriba a la izquierda → Trucos**, luego activa los que quieras. Cada uno surte efecto en aproximadamente un segundo.</string>
     <string name="guide_report_where">**Engranaje arriba a la derecha → Informar de un problema** al final.</string>
     <string name="guide_report_code">Añade una frase sobre lo que ocurrió (obligatorio) y sube. Obtendrás un código corto que empieza con **D-**; pégalo en el chat del grupo o en un issue de GitHub.</string>

@@ -374,6 +374,7 @@
     <!-- 金手指面板（CheatsPanel，同 iOS ios/vpad_cheats.m）：逐字同 iOS ios/l10n 的 cheats.*（%@ 写成 %1$s、%2$s），cheats_delete 同 common.delete -->
     <string name="cheats_title">Cheats</string>
     <string name="cheats_import">Import .txt</string>
+    <string name="cheats_import_any">Import .txt / .zip</string>
     <string name="cheats_footer">Turn entries on one by one; each takes effect in about a second, no restart. Cheats can affect saves, so back up first.</string>
     <string name="cheats_footer_build_id">This game’s version (first 16 digits of the build ID): %1$s. Cheat files are usually named after it; files with other names won’t take effect.</string>
     <string name="cheats_delete_file">Delete this file</string>
@@ -404,7 +405,7 @@
     <string name="cheats_memw_warn_title">This cheat writes to game memory</string>
     <string name="cheats_memw_warn_message">This cheat writes data into the game\'s memory. It could corrupt your save, and a corrupted save can\'t be repaired. Turn it on anyway?</string>
     <!-- 安卓自己的三条：iOS 的 cheats.footer.empty 说「点右上角」、cheats.status.modifiesCode 教玩家重出 iPhone 包，在安卓上都不对；文件 · 状态的格式 iOS 写在代码里 -->
-    <string name="cheats_footer_empty">No cheat files yet. Tap “Import .txt”.</string>
+    <string name="cheats_footer_empty">No cheat files yet. Tap “Import .txt / .zip”.</string>
     <string name="cheats_status_modifies_code">Changes game code, so it can\'t run when imported on the phone</string>
     <string name="cheats_file_status">%1$s · %2$s</string>
     <!-- Player sentences (what did not work + why + what to do); raw errors and codes go to the log only. library_installed follows iOS "Installed – have fun!"; dguard_title / dguard_go are S2A_DGUARD_TITLE_EN / S2A_DGUARD_GO_EN, save_atomic_notice is S2A_DPROMPT_SAVE_ATOMIC_TITLE_EN + _IOS_EN (runtime/include) -->
@@ -447,7 +448,7 @@
     <string name="guide_settings_app">**Gear at the top right**: settings for the whole app, such as picture quality, local wireless and reporting a problem.</string>
     <string name="guide_settings_game">**Select a game, then the sliders button at the top (Game settings)**: this game\'s saves, community patches, language and mods.</string>
     <string name="guide_settings_ingame">**In a game, the gear at the top left** opens the in-game menu at any time: button positions, cheats and more.</string>
-    <string name="guide_cheats_import">Add cheat files with **Import .txt** in the Cheats panel; they start **off**.</string>
+    <string name="guide_cheats_import">Add cheat files with **Import .txt / .zip** in the Cheats panel; they start **off**.</string>
     <string name="guide_cheats_ingame">In a game: **top-left gear → Cheats**, then switch on the ones you want. Each takes effect in about a second.</string>
     <string name="guide_report_where">**Gear at the top right → Report a problem** at the bottom.</string>
     <string name="guide_report_code">Add a sentence about what happened (required) and upload. You get a short code starting with **D-**; paste it in the group chat or a GitHub issue.</string>

@@ -1079,14 +1079,10 @@ public class MainActivity extends Activity
         android.content.Intent intent = new android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(android.content.Intent.CATEGORY_OPENABLE);
         intent.putExtra(android.content.Intent.EXTRA_ALLOW_MULTIPLE, true);
-        intent.setType("text/*");
+        // .txt 和 .zip 都要能选：文件管理器给 zip 标的类型不一（application/zip / x-zip-compressed / octet-stream），按 text/* 筛会把 zip 藏掉
+        intent.setType("*/*");
         try {
-            try {
-                startActivityForResult(intent, CheatsPanel.PICK);
-            } catch (android.content.ActivityNotFoundException noTextPicker) {
-                intent.setType("*/*");
-                startActivityForResult(intent, CheatsPanel.PICK);
-            }
+            startActivityForResult(intent, CheatsPanel.PICK);
         } catch (android.content.ActivityNotFoundException error) {
             Log.e("S2Arm", "Cheats picker unavailable: " + error.getMessage());   // 原始串只进日志
             new android.app.AlertDialog.Builder(this).setTitle(R.string.cheats_import_failed)
@@ -1094,7 +1090,7 @@ public class MainActivity extends Activity
         }
     }
 
-    /** 选中的文件原样拷进这款的金手指目录（后台读写），然后回到面板；有没拷成的一并说。 */
+    /** 选中的文件原样拷进这款的金手指目录（txt 直拷，zip 解出里面的 txt；后台读写），然后回到面板；有没拷成的一并说。 */
     private void importCheats(java.util.List<android.net.Uri> picked) {
         java.nio.file.Path dir = cheatsDir.toPath();
         android.content.ContentResolver resolver = getContentResolver();
@@ -1102,13 +1098,14 @@ public class MainActivity extends Activity
             java.util.List<String> bad = new java.util.ArrayList<>();
             for (android.net.Uri uri : picked) {
                 String name = displayName(resolver, uri), why;
+                java.util.List<String> imported = new java.util.ArrayList<>();
                 try {
-                    why = Cheats.importFile(dir, name, resolver.openInputStream(uri));
+                    why = Cheats.importFile(dir, name, resolver.openInputStream(uri), imported);
                 } catch (java.io.IOException | SecurityException | IllegalArgumentException error) {
                     why = String.valueOf(error.getMessage());
                 }
                 if (why != null) bad.add(getString(R.string.cheats_import_bad_item, name, why));
-                else Log.i("S2Arm", "Cheats: imported " + Cheats.importName(name));
+                else for (String n : imported) Log.i("S2Arm", "Cheats: imported " + n);
             }
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
