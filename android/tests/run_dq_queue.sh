@@ -186,4 +186,6 @@ mutate M20 'if (atomic_compare_exchange_strong_explicit(w, &e, FILL_W(a->seq, FI
 neg M20 '【红】C8a：' 'C8' 0 C8
 mutate M21 'if ((ow >> 2) && (ow & 3) != FILL_DONE) dq_fill_take(ow >> 2);' '(void)ow;   /* M21：复用槽不先拷旧的 */'
 neg M21 '【红】C8c：' 'C8' 0 C8
-echo "两级回放队列宿主用例：正控全绿，二十一种变异都红在预期处"
+mutate M22 'const int is_call = h->op == OP_DQ_CALL;' 'const int is_call = 0;'
+neg M22 '【红】C15：小于阈值' 'C15' 0 C15
+echo "两级回放队列宿主用例：正控全绿，二十二种变异都红在预期处"

@@ -484,6 +484,36 @@ static void run_drain_window(void) {
     observe_drain = 0;
 }
 
+static _Atomic int call_count;
+static void on_call(void *ctx, VkCommandBuffer cb) {
+    (void)ctx;
+    (void)cb;
+    atomic_fetch_add(&call_count, 1);
+}
+
+static void run_call_wake(void) {
+    phase("C15 异步提交不等后续记录");
+    set_wait(0, 0, 64);
+    reset_sinks();
+    uint64_t start = now_ns();
+    while (!atomic_load(&g_dq_sleeping) && now_ns() - start < 500000000ull) usleep(100);
+    // Acquire the sleep mutex after the recorder set sleeping and dropped it in cond_wait.
+    pthread_mutex_lock(&g_dq_mu);
+    int parked = atomic_load(&g_dq_sleeping);
+    pthread_mutex_unlock(&g_dq_mu);
+    CHECK(parked, "C15：录制线程未入睡");
+    atomic_store(&call_count, 0);
+    uint64_t before = nvn_vk_dbg_dq_stat(DQS_WAKE);
+    CHECK(vk_dq_call(cb_of(0), on_call, NULL), "C15：回调未入队");
+    start = now_ns();
+    while (!atomic_load(&call_count) && now_ns() - start < 200000000ull) usleep(100);
+    CHECK(atomic_load(&call_count) == 1 && nvn_vk_dbg_dq_stat(DQS_WAKE) == before + 1,
+          "C15：小于阈值的异步提交未独立唤醒并完成");
+    vkDeviceWaitIdle(NULL);
+    CHECK(atomic_load(&call_count) == 1, "C15：回调执行次数错误");
+    set_wait(200, 0, 0);
+}
+
 static void run_default_wake(void) {
     phase("C11 缺省唤醒与显式批量唤醒");
     for (int missing = 0; missing <= 1; ++missing) {
@@ -911,6 +941,7 @@ int main(int argc, char **argv) {
     if (WANT("C9")) run_idle_window();
     if (WANT("C10")) run_drain_window();
     if (WANT("C11")) run_default_wake();
+    if (WANT("C15")) run_call_wake();
     if (WANT("C7")) run_latency_phase();
     if (WANT("C1b")) { set_wait(0, 100, 4); run_seq_phase("C1b 多生产者序列（定时醒 + 按批叫，无清空噪声）", 4, 160000, 0, 0); set_wait(200, 0, 0); }
     if (WANT("C8")) run_fill_steal_phase();
