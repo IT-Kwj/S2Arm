@@ -1555,6 +1555,21 @@ static int shader_bytes_readable(uint64_t a, uint64_t n) {
         return 0; }
     return 1;
 }
+// 同 shader_bytes_readable、不记红：探控制段该拷多长时用（读不了是常态分支，不是错）
+static int shader_bytes_ok(uint64_t a, uint64_t n) {
+    if (a < 0x10000 || !nvn_host_readable(a, n)) return 0;
+    return !(s2a_mem_mapped && !s2a_mem_mapped(a, n) && !pages_readable(a, n));
+}
+// 控制段按自身长度可读（D-P3D5，12-18）：头 0x24 字节（NVN2 魔数 / 版本、Switch 1 +0x20 自描述长度都在里面）可读，再按自身长度核——NVN2 至少 0xd8（nvn2.h：0xd8 / 0xe0），
+//   Switch 1 按 nvn_key_ctl_len（0x760..0x880，SDK 10 的 3D World 有 0x850）。原先一律按 0x880 核：控制段离映射末尾不到 0x880 就报「读不了、阶段缺失」、不自持。
+//   诊断 9862 份里 64 份有这行红：Switch 2 的控制段一份挨一份排（相隔 0x1c0），末尾几份离映射末尾不到 0x880（11 款以上，红行与「控制段读不了」逐条对上）；
+//   Switch 1 两款的 0x850 控制段正好贴着映射末尾（0x7f380ff7b0 + 0x850 = 0x7f38100000）。*v2 回是不是 NVN2 控制段（可传 NULL）
+static int ctl_readable(const void *control, int *v2) {
+    uint64_t a = (uint64_t)(uintptr_t)control; int n2 = 0, ok = 0;
+    if (shader_bytes_readable(a, 0x24)) { n2 = nvn2_on() && nvn2_ctl(control); ok = shader_bytes_readable(a, n2 ? NVN2_CTL_MIN : nvn_key_ctl_len(control)); }
+    if (v2) *v2 = n2;
+    return ok;
+}
 // sha256(ctl[0, nctl) ‖ code[0, ncode))[:8]（code 为 NULL 只哈希控制段）
 static void keys_sha(const void *ctl, uint32_t nctl, const void *code, uint32_t ncode, uint8_t out[8]) {
     uint8_t md[CC_SHA256_DIGEST_LENGTH]; CC_SHA256_CTX hc; CC_SHA256_Init(&hc);
@@ -1572,10 +1587,11 @@ static int keys_hash(const NVNshaderData *sd, int mapped, uint8_t out[8]) {
     // S2Arm: a control pointer that is no user address (above 2^47: Diablo III once had float data here, 0x3f80000000000000, and crashed reading it) is reported with the
     // program's state and not read; the stage then has no key and is reported missing from the map instead of crashing
     if ((uint64_t)(uintptr_t)sd->control >= (1ull << 47)) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) LOG("【红】 shader control section pointer %p is not an address (code %#llx): the program object was overwritten", sd->control, (unsigned long long)sd->data); return 0; }
-    if (!shader_bytes_readable((uint64_t)(uintptr_t)sd->control, 0x880)) { static _Atomic int nc; if (atomic_fetch_add(&nc, 1) < 8) LOG("【红】 shader control section %p is not readable: no key, the stage is reported missing", sd->control); return 0; }
+    int v2 = 0;   // 按控制段自身长度核可读（ctl_readable，D-P3D5）
+    if (!ctl_readable(sd->control, &v2)) { static _Atomic int nc; if (atomic_fetch_add(&nc, 1) < 8) LOG("【红】 shader control section %p is not readable: no key, the stage is reported missing", sd->control); return 0; }
     // Switch 2 (NVN2 control section, nvn2.h): the key rule of nvn2_key. Keyed at the first use (prog_key, mapped = 0), never at SetShaders: on Pokopia 4 of 6 code areas hashed at
     //   SetShaders differed from the code at the first draw (pokopia-native, MIT)
-    if (nvn2_on() && nvn2_ctl(sd->control)) {
+    if (v2) {
         if (mapped) return 0;
         uint32_t n2 = nvn2_code_len(sd->control);
         if (sd->data && n2 && n2 < (1u << 24) && !shader_bytes_readable(sd->data, n2)) { static _Atomic int n2r; if (atomic_fetch_add(&n2r, 1) < 8) LOG("【红】 shader code area %#llx +%#x is not readable (NVN2 control %p): no key, the stage is reported missing", (unsigned long long)sd->data, n2, sd->control); return 0; }
@@ -1705,7 +1721,7 @@ int prog_key(const prog_t *p, unsigned st, uint8_t key[8]) {
         //   不等就记为处理过、不交（之后每次绘制不再重算）
         uint8_t live[8];
         if (memcmp(k->key[st], zero, 8) && !reg_seen(v)) {
-            int ok = a && a < (1ull << 47) && shader_bytes_readable(a, 0x880) && p->sd[st].data && shader_bytes_readable(p->sd[st].data, 0x34)
+            int ok = a && a < (1ull << 47) && ctl_readable(p->sd[st].control, NULL) && p->sd[st].data && shader_bytes_readable(p->sd[st].data, 0x34)
                      && !(nvn2_on() && nvn2_ctl(p->sd[st].control)) && prog_key_live(p, st, live) && !memcmp(live, k->key[st], 8);
             static _Atomic uint64_t n_ok, n_skip; uint64_t c = atomic_fetch_add(ok ? &n_ok : &n_skip, 1) + 1;
             if (!(c & (c - 1))) LOG("[nvn] 快照恢复后首用补登记首遇现编：补交 %llu 支、字节对不上不交 %llu 支", (unsigned long long)atomic_load(&n_ok), (unsigned long long)atomic_load(&n_skip));
@@ -1781,7 +1797,9 @@ static uint32_t ctl_hold_len(const NVNshaderData *sd, int keyed) {
     if (!sd->control || (uint64_t)(uintptr_t)sd->control >= (1ull << 47)) return 0;
     uint64_t a = (uint64_t)(uintptr_t)sd->control;
     if (nvn2_on() && shader_bytes_readable(a, 8) && nvn2_ctl(sd->control)) return prog_ctl_bytes(sd->control, 1);
-    return !keyed && shader_bytes_readable(a, 0x880) ? 0x880 : 0;
+    if (keyed) return 0;
+    if (shader_bytes_ok(a, 0x880)) return 0x880;   // 常态照旧整 0x880
+    return ctl_readable(sd->control, NULL) ? nvn_key_ctl_len(sd->control) : 0;   // 贴着映射末尾的短控制段（D-P3D5）只拷自身长度，ctl_intern 补零到 0x880
 }
 NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData *sd) {
     prog_t *o = (prog_t *)p;
