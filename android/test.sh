@@ -390,7 +390,7 @@ s2a_gate_step "$out/host-fields-test"
 s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -pthread "$android_dir/tests/s2a_test_log_test.c" -o "$out/s2a-test-log-test"
 s2a_gate_step "$out/s2a-test-log-test"
 s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -pthread -DS2A_TEST_LOG_NEG "$android_dir/tests/s2a_test_log_test.c" -o "$out/s2a-test-log-neg"
-s2a_gate_step bash -c '"$1" > "$1.log" 2>&1; rc=$?; if [ $rc = 1 ] && grep -q "FAIL ① 被劈开的行" "$1.log"; then echo "负对照 s2a-test-log-neg：如期红（$(grep -c FAIL "$1.log") 项）"; else echo "【红】负对照 s2a-test-log-neg 没红（rc=$rc）：fprintf 长行竟没被劈，① 的判据测不出劈行"; exit 1; fi' _ "$out/s2a-test-log-neg"
+s2a_gate_step bash -c '"$1" > "$1.log" 2>&1; rc=$?; if [ $rc = 1 ] && grep -q "FAIL ① 被劈开的行" "$1.log"; then echo "负对照 s2a-test-log-neg：如期红（$(grep -c FAIL "$1.log") 项）"; else echo "【红】负对照 s2a-test-log-neg 没红（rc=${rc}）：fprintf 长行竟没被劈，① 的判据测不出劈行"; exit 1; fi' _ "$out/s2a-test-log-neg"
 # NVN→Vulkan 格式映射纯函数：ASTC 全 14 尺寸 × UNORM/SRGB + 压缩块表，未知格式必须 UNDEFINED。
 s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror \
     -I "$android_dir/native/nvn" -I "$repo_dir/graphics/nvn/gfx/nvn" -I "$repo_dir/graphics/nvn/gfx/nvn/include" \
