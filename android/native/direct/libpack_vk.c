@@ -852,6 +852,68 @@ static int lp_spv_read_bindings(const uint8_t *spv, size_t n, struct lp_spv_bind
         out->support_is_ubo = lp_spv_var_is_set0_ubo(w, nw, sid);
     return 0;
 }
+// 顶点段 SPIR-V 的 Input 变量数值类必须与本笔顶点属性格式一致：Vulkan 规定顶点输入格式与着色器输入类型不匹配是未定义行为
+// （宽松驱动按原始位透传，严格驱动按格式类型转换，打包顶点被解码成错值）。attr_types 每位置 2 位，3 = 不检查。
+// 返回 1 = 一致，0 = 不匹配，-1 = 模块读不懂（按反射拒收，退回现编）。
+static int lp_vs_input_types_ok(const uint8_t *spv, size_t n, uint64_t attr_types, char *why, size_t why_size) {
+    if (!spv || (n & 3) || n < 20 || *(const uint32_t *)spv != 0x07230203u) return -1;
+    const uint32_t *w = (const uint32_t *)spv;
+    size_t nw = n / 4;
+    uint32_t bound = w[3];
+    if (!bound || bound > (1u << 22)) return -1;
+    uint8_t *kind = calloc(bound, 1);
+    uint8_t *builtin = calloc(bound, 1);
+    uint32_t *loc = calloc(bound, sizeof *loc);
+    uint32_t *ptr_to = calloc(bound, sizeof *ptr_to);
+    int rc = -1;
+    if (!kind || !builtin || !loc || !ptr_to) goto out;
+    for (size_t i = 5; i < nw; ) {
+        uint32_t op = w[i] & 0xffff, wc = w[i] >> 16;
+        if (!wc || i + wc > nw) goto out;
+        if (op == 21 && wc >= 4 && w[i + 1] < bound && w[i + 2] == 32)
+            kind[w[i + 1]] = w[i + 3] ? 3 : 2;   // OpTypeInt 32：有符号 3 / 无符号 2
+        else if (op == 22 && wc >= 3 && w[i + 1] < bound && w[i + 2] == 32)
+            kind[w[i + 1]] = 1;                   // OpTypeFloat 32
+        else if (op == 23 && wc >= 4 && w[i + 1] < bound && w[i + 2] < bound)
+            kind[w[i + 1]] = kind[w[i + 2]];      // OpTypeVector：取分量标量类
+        else if (op == 32 && wc >= 4 && w[i + 1] < bound)
+            ptr_to[w[i + 1]] = w[i + 3] < bound ? w[i + 3] + 1 : 0;   // OpTypePointer → 指向类型 + 1
+        else if (op == 71 && wc >= 3 && w[i + 1] < bound) {
+            if (w[i + 2] == 30 && wc >= 4) loc[w[i + 1]] = w[i + 3] < 32 ? w[i + 3] + 1 : 0xffffffffu;   // Location
+            else if (w[i + 2] == 11) builtin[w[i + 1]] = 1;                                            // BuiltIn
+        }
+        i += wc;
+    }
+    for (size_t i = 5; i < nw; ) {
+        uint32_t op = w[i] & 0xffff, wc = w[i] >> 16;
+        if (!wc || i + wc > nw) goto out;
+        if (op == 59 && wc >= 4 && w[i + 3] == 1) {   // OpVariable Input
+            uint32_t var = w[i + 2], pty = w[i + 1];
+            if (var >= bound || pty >= bound) goto out;
+            if (builtin[var] || !loc[var] || loc[var] > 32) { i += wc; continue; }
+            uint32_t l = loc[var] - 1;
+            uint32_t pointee = ptr_to[pty] ? ptr_to[pty] - 1 : 0;
+            uint8_t k = ptr_to[pty] && pointee < bound ? kind[pointee] : 0;
+            if (!k) goto out;
+            uint32_t expect = (uint32_t)((attr_types >> (2 * l)) & 3u);
+            if (expect != 3 && k != expect + 1) {
+                static const char *const kname[] = {"unknown", "float", "uint", "sint"};
+                static const char *const ename[] = {"float", "uint", "sint", "unknown"};
+                if (why && why_size)
+                    snprintf(why, why_size, "vertex input location %u is %s in SPIR-V but bound vertex format is %s",
+                             l, kname[k], ename[expect]);
+                rc = 0;
+                goto out;
+            }
+        }
+        i += wc;
+    }
+    rc = 1;
+out:
+    free(kind); free(builtin); free(loc); free(ptr_to);
+    return rc;
+}
+
 // 片元输出映射（同现编结果 info.fragmentOutputMap：每个颜色目标 4 位，第 c 分量 = 位 4×location + c）：按 .spv 的 Output 变量推。
 //   缺了这一项消费端按全 1（不屏蔽）处理，着色器没写的颜色目标也会被写入未定义值（延迟渲染的 G 缓冲被冲掉，王国之泪整屏发暗）。
 //   0 = 推出；-1 = 读不懂（数组输出、location ≥ 8、没 Location 的非内建输出等），调用方不出这一项
@@ -1259,6 +1321,13 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
         const int stage_no = lp_stage_no(st);
         int pool_binding = -1;
         const int refl = gfx && gfx->reflect_only;   // 只要绑定表（s2a_libpack_gfx.reflect_only）：下面三道「能不能在本设备上跑」的闸不核
+        if (!refl && nvn == 0 && !compute && gfx && gfx->attr_types_valid) {
+            char iw[160] = "";
+            if (lp_vs_input_types_ok(spv, sn, gfx->attr_types, iw, sizeof iw) != 1) {
+                lp_fail_reflect(why, why_size, "vertex_input_type: %s %s %s", khex, sname, iw[0] ? iw : "input type unreadable");
+                goto done;
+            }
+        }
         if (!refl) {
             int window = lp_stage_ssbo_window(top, gfx, stage_no, spv, sn, contract, why, why_size);
             if (window != 0) { out = window; goto done; }

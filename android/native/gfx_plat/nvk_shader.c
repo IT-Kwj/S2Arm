@@ -2368,7 +2368,7 @@ static struct s2a_libpack *libpack_for_locked(const char *root) {
 //   每次都重读库件、整份核 JSON、把 SPIR-V 转 base64 再合成，是回放线程第一大项。改为按键备忘合成好的字节，命中拷一份
 //   （调用方照旧 free）。本局常量逐字比对，不一致按没备忘走原路并替换；库句柄换了整表清空。总量封顶 LP_MEMO_CAP，
 //   满了不再新记（照走原路，结果不变）。只记命中：没有 / 坏照旧每次如实取。几何程序（0x7）按输入图元挑变体，不进备忘。
-enum { LP_MEMO_KLEN = 69, LP_MEMO_CAP = 64u << 20, LP_PREPARED_CAP = 16u << 20 };
+enum { LP_MEMO_KLEN = 78, LP_MEMO_CAP = 64u << 20, LP_PREPARED_CAP = 16u << 20 };
 struct lp_memo {
     uint8_t *json;
     size_t n;
@@ -2433,6 +2433,8 @@ static void lp_memo_key(uint8_t k[LP_MEMO_KLEN], const uint8_t keys[6][8], uint3
     memcpy(k + 60, &writes, 4);
     memcpy(k + 64, &types, 4);
     k[68] = (uint8_t)gfx->static_c0_reads;
+    memcpy(k + 69, &gfx->attr_types, 8);
+    k[77] = (uint8_t)gfx->attr_types_valid;
 }
 
 // 只有整池程序在 SPIR-V 中固化了长度。普通着色器换池仍可复用，避免重复建模块。
@@ -2482,6 +2484,11 @@ static void lp_prepare_source_key(struct lp_prepare *q, const struct s2a_libpack
         const uint32_t writes[] = {color->write_components, color->uint_locations,
             color->sint_locations, color->unknown_locations};
         s2a_sha256_update(&h, writes, sizeof writes);
+    }
+    {   // 库件准入要看顶点段输入数值类是否与本笔顶点格式一致：属性类型变了就不能复用这份准备产物
+        struct nvk_warm_draw d = {0};
+        for (unsigned i = 0; i < 32; i++) nvk_warm_attr_type(&d, i, s->f.gfx.attribute_types[i]);
+        s2a_sha256_update(&h, &d.attr_types, sizeof d.attr_types);
     }
     s2a_sha256_final(&h, q->source_key);
 }
@@ -2656,11 +2663,13 @@ static struct nvk_warm_draw libpack_draw(const struct facts *f) {
     struct nvk_warm_draw draw = {.topology = nvk_topology_from_name(f->gfx.topology)};
     for (unsigned i = 0; i < 8; i++)
         nvk_warm_output_type(&draw, i, f->gfx.fragment_output_types[i]);
+    for (unsigned i = 0; i < 32; i++)
+        nvk_warm_attr_type(&draw, i, f->gfx.attribute_types[i]);
     return draw;
 }
 
 static int libpack_fetch(const uint8_t identity[32], const uint8_t (*gkeys)[8], uint32_t stages, const uint8_t *ckey, enum libpack_state state_ok,
-                         const struct nvk_warm_draw *draw, uint32_t writes, const struct s2a_direct_compile_context *pc, uint8_t **bytes, size_t *len,
+                         const struct nvk_warm_draw *draw, uint64_t attr_types, uint32_t writes, const struct s2a_direct_compile_context *pc, uint8_t **bytes, size_t *len,
                          uint32_t tex_n, uint32_t samp_n, struct lp_prepare *prepare) {
     const char *root = getenv("S2A_SHADER_REVISION_ROOT");
     if (lp_state_zremap(state_ok) && (ckey || depth_clip_cap() || (stages != 0x1u && stages != 0x3u)))
@@ -2719,6 +2728,8 @@ static int libpack_fetch(const uint8_t identity[32], const uint8_t (*gkeys)[8], 
         const struct s2a_libpack_gfx g = {
             .uses_pool_arrays = &uses_pool_arrays,
             .topology = draw ? nvk_topology_name(draw->topology) : NULL,
+            .attr_types = attr_types,
+            .attr_types_valid = !ckey,
             .texture_array_length = tex_n,
             .sampler_array_length = samp_n,
             .profile_json = pc->profile_json,
@@ -3357,7 +3368,7 @@ static struct entry *work_run(const struct work_snap *s, enum nvn_lf_event lf_re
     }
     if (!bytes && !s->tf_on && !prep.snap) lp_diag_add(LP_FG_UNSUPPORTED);
     if (!bytes && !s->tf_on && libpack_fetch(s->identity, (const uint8_t (*)[8])s->keys, s->stages, NULL,
-        lib_state, &draw, s->f.color_writes, &s->pc, &bytes, &len, s->tex_pool_n, s->samp_pool_n, prep.snap ? &prep : NULL)) {
+        lib_state, &draw, draw.attr_types, s->f.color_writes, &s->pc, &bytes, &len, s->tex_pool_n, s->samp_pool_n, prep.snap ? &prep : NULL)) {
         lp_diag_add(LP_FG_HIT);
         struct entry *le = prep.entry;
         if (!le) le = build_graphics(bytes, len, s->views, s->stages, s->identity, LP_BUILD_FG,
@@ -3577,7 +3588,8 @@ static struct entry *warm_work_run(const struct nvk_prog_rec *rec, int nst) {
     // 随包种子可跨设备。DCC 设备记下的原始 near=-w 库件在本机无 DCC 时留给首用解析。
     const int raw_without_dcc = rec->depth_neg1 && !rec->lp_zremap && !depth_clip_cap();
     if (!bytes && !raw_without_dcc && libpack_fetch(rec->identity, compute ? NULL : (const uint8_t (*)[8])rec->keys,
-                                compute ? 0 : rec->stage_mask, compute ? rec->keys[0] : NULL, lib_state, draw, writes, &pc, &bytes, &len,
+                                compute ? 0 : rec->stage_mask, compute ? rec->keys[0] : NULL, lib_state, draw,
+                                compute ? 0 : rec->draw.attr_types, writes, &pc, &bytes, &len,
                                 rec->texture_array_length, rec->sampler_array_length, NULL)) {
         if (!compute) lp_diag_add(LP_WARM_HIT);
         struct entry *le = compute ? build_compute(bytes, len, &views[0], rec->identity, rec->keys[0], 1)
@@ -4970,7 +4982,7 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
         if (!bytes && cdir && !nvn_plat_flag("no_disk_cache", 0) && s2a_program_cache_load(cdir, rq.identity, &bytes, &len, NULL, why, sizeof why) == 0) atomic_fetch_add_explicit(&g_n_cache, 1, memory_order_relaxed);
         // 出包预编库：口径同图形那条（跨局缓存之后、现编之前；同一句柄、同一张不可用表）。键 = 计算阶段 8 字节控制键 rp_S.skey[5]
         struct entry *lpe = NULL;
-        if (!bytes && libpack_fetch(rq.identity, NULL, 0, rp_S.skey[5], unaligned ? LIBPACK_SSBO_WINDOW : LIBPACK_ALIGNED, NULL, 0, &pc, &bytes, &len, 0, 0, NULL)) {
+        if (!bytes && libpack_fetch(rq.identity, NULL, 0, rp_S.skey[5], unaligned ? LIBPACK_SSBO_WINDOW : LIBPACK_ALIGNED, NULL, 0, 0, &pc, &bytes, &len, 0, 0, NULL)) {
             lpe = build_compute(bytes, len, &rq.source, rq.identity, rp_S.skey[5], 1);
             free(bytes); bytes = NULL; len = 0;
             if (lpe) lpe->prog.lib_sourced = 1;

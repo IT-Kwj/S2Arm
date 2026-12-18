@@ -787,8 +787,11 @@ void main() {{
              'libpack VS-only: hit from the library, compiler not called'),
             # 库件结果备忘（11-26）：关掉备忘 = 同一组阶段键每次重读库件、重合成，必须红在「没重读库」那条
             # 变换反馈开着还取出包预编库：库里程序不声明 Xfb（真机崩），必须红在「bypasses the library」那条。
-            #   两道闸（取库处 !s->tf_on、状态闸 tf_on → 其他状态）各自都挡得住，单撤一道不红，所以两道一起撤
+            #   两道闸（取库处 !s->tf_on、状态闸 tf_on → 其他状态）各自都挡得住，单撤一道不红，所以两道一起撤；
+            #   取库要用的本笔绘制信息（draw）也只在 !s->tf_on 时算，一并撤——否则变异体拿未初始化的 draw 去取库，
+            #   红不红看栈上垃圾（12-17 #3290 把 draw.attr_types 送进库件准入后，垃圾类型被拒收，变异体漏网）
             ('tf-uses-lib', (('if (!bytes && !s->tf_on && libpack_fetch(', 'if (!bytes && libpack_fetch('),
+                             ('    if (!bytes && !s->tf_on) {\n        draw = libpack_draw(&s->f);', '    if (!bytes) {\n        draw = libpack_draw(&s->f);'),
                              ('    if (tf_on) return LIBPACK_OTHER_STATE;\n', '')), None,
              'transform feedback on bypasses the library'),
             ('memo-off', 'const int memo_ok = stages != 0x7u;', 'const int memo_ok = 0;',
