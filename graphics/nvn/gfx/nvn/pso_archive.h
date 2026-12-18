@@ -96,6 +96,7 @@ static _Atomic uint64_t g_par_ser_retry_ok;   // 第一次序列化失败、同�
 //   按描述符特征分桶计数，收局与预热结束各打一行，判是哪一类。0 渲染 1 网格 2 计算 3 渲染带深度附件 4 渲染带模板附件 5 渲染有函数常量 6 渲染多重采样 7 渲染没有片元 8 批归档建不出（不是拒收）
 static _Atomic uint64_t g_par_ref_cls[9];
 static NSMutableDictionary<NSString *, NSNumber *> *g_par_kept;   // 装在内存批里、还没落盘的键（口径见 par_from_kept 上方），g_par_mu
+static NSMutableDictionary<NSString *, id> *g_par_kept_ps;        // 同上这些键编进批时建出的管线对象，落盘（写成或没写成）后连同 g_par_kept 一起去掉，g_par_mu
 static __thread int par_write_in_place;                                  // the prewarm's threads: what they compile is noted for writing (par_flush_bg)
 
 static _Atomic uint64_t g_par_stamp_dropped;     // 只读计数（单测 t_nvn_pso_identity ⑥⑨）：意外整目录删（没有戳 / 戳读坏，打红）删掉的归档条数
@@ -506,7 +507,7 @@ static void par_write_archive_(id<MTLBinaryArchive> a, NSArray<NSArray *> *items
         ok = f && fputs(lines.UTF8String, f) >= 0; if (f) ok = (fclose(f) == 0) && ok;
     }
     par_ga_unlock(lk);
-    pthread_mutex_lock(&g_par_mu); for (NSString *k in keys) [g_par_kept removeObjectForKey:k]; pthread_mutex_unlock(&g_par_mu);   // 写成：下面记进索引；没写成：下一局再编
+    pthread_mutex_lock(&g_par_mu); for (NSString *k in keys) { [g_par_kept removeObjectForKey:k]; [g_par_kept_ps removeObjectForKey:k]; } pthread_mutex_unlock(&g_par_mu);   // 写成：下面记进索引；没写成：下一局再编
     if (!ok) { unlink(temp.fileSystemRepresentation);
                if (atomic_fetch_add(&g_par_write_failed, 1) < 4) MLOG("【红】 pipeline archive: cannot write the batch %s (%lu pipelines): serializing failed (Metal's error not read), or rename / index failed (serializations failed so far %llu)",
                                                                      name.UTF8String, (unsigned long)keys.count, (unsigned long long)atomic_load(&g_par_ser_failed)); return; }
@@ -528,8 +529,9 @@ typedef struct { pthread_mutex_t mu; __strong id<MTLBinaryArchive> a; __strong N
 static ParBatch g_par_pool[PAR_POOL];
 static _Atomic uint64_t g_par_kept_miss;   // 装进批了、却从这批取不出来（不该有）：照旧直接编
 // 装在内存批里、还没落盘的键 → 批在池里的下标与装进时的代号（(gen << 5) | 下标，g_par_mu）。12-17 iPhone 实机：键只在落盘后才查得到，同键在落盘前再来就再编一份，
-//   一局计写 6056 条、下一局只剩 4169 个不同键。现在同键先从那一批取（载入，不编）；批已被取走在写（代号变了）的算「晚了」，照旧编
-static _Atomic uint64_t g_par_kept_hits, g_par_kept_late;
+//   一局计写 6056 条、下一局只剩 4169 个不同键。现在同键先从那一批取（载入，不编）；批已被取走在写（代号变了）的用编进批时建出的那个管线对象（g_par_kept_ps），
+//   不等写完、不再编（12-18 iPhone 实机第四轮：原先照旧编，冷局 228 次整条现编，正落在卡顿最集中的段）；连对象也没有的才照旧编，计「晚了」
+static _Atomic uint64_t g_par_kept_hits, g_par_kept_late, g_par_kept_reuse;
 static uint64_t g_par_w_t0, g_par_w_n0;
 static void par_pool_init(void) { static dispatch_once_t once; dispatch_once(&once, ^{ for (int i = 0; i < PAR_POOL; i++) pthread_mutex_init(&g_par_pool[i].mu, NULL); }); }
 // 取出这一批（持 b->mu 时调）：换上空批，返回要写的条目与归档
@@ -594,7 +596,9 @@ static id par_from_kept(NSString *key, id d) {
     pthread_mutex_lock(&b->mu);
     id ps = b->gen == x >> 5 && b->a ? par_build_with(d, b->a, NULL) : nil;
     pthread_mutex_unlock(&b->mu);
-    atomic_fetch_add(ps ? &g_par_kept_hits : &g_par_kept_late, 1);
+    if (ps) { atomic_fetch_add(&g_par_kept_hits, 1); return ps; }
+    pthread_mutex_lock(&g_par_mu); ps = g_par_kept_ps[key]; pthread_mutex_unlock(&g_par_mu);   // 那一批在写：管线状态对象建好即不可变、可跨线程共用，直接给同一个
+    atomic_fetch_add(ps ? &g_par_kept_reuse : &g_par_kept_late, 1);
     return ps;
 }
 static void par_refused_note(id d, int noarch) {
@@ -610,10 +614,11 @@ static void par_refused_note(id d, int noarch) {
 static void par_kept_line(const char *why) {
     if (!pthread_mutex_trylock(&g_par_wmu)) { par_ga_retry_later(); pthread_mutex_unlock(&g_par_wmu); }   // 写完当场删不掉的 Metal 临时目录再删一次；写锁被占（写卡住）就不等，收局不能陪它
     uint64_t c[9]; for (int i = 0; i < 9; i++) c[i] = atomic_load(&g_par_ref_cls[i]);
-    MLOG("pipeline archive at the %s: %llu taken from a batch not yet written (same key again), %llu came while their batch was being written (compiled again); "
+    MLOG("pipeline archive at the %s: %llu taken from a batch not yet written (same key again), %llu came while their batch was being written (%llu used the pipeline built into it, %llu compiled again); "
          "refused by Metal: render %llu (with depth %llu, stencil %llu, function constants %llu, multisample %llu, no fragment %llu), mesh %llu, compute %llu; no batch archive %llu; "
          "serializations failed %llu, %llu of them written on the retry; Metal build folders removed late %llu, still left %llu (removed at the next start)", why,
-         (unsigned long long)atomic_load(&g_par_kept_hits), (unsigned long long)atomic_load(&g_par_kept_late),
+         (unsigned long long)atomic_load(&g_par_kept_hits), (unsigned long long)(atomic_load(&g_par_kept_reuse) + atomic_load(&g_par_kept_late)),
+         (unsigned long long)atomic_load(&g_par_kept_reuse), (unsigned long long)atomic_load(&g_par_kept_late),
          (unsigned long long)c[0], (unsigned long long)c[3], (unsigned long long)c[4], (unsigned long long)c[5], (unsigned long long)c[6], (unsigned long long)c[7],
          (unsigned long long)c[1], (unsigned long long)c[2], (unsigned long long)c[8],
          (unsigned long long)atomic_load(&g_par_ser_failed), (unsigned long long)atomic_load(&g_par_ser_retry_ok),
@@ -639,7 +644,8 @@ static id par_compile_kept(NSString *key, id d, NSError **e) {
     if (added) ps = par_build_with(d, b->a, NULL);           // 从这一批取：载入，不编
     if (ps) { if (!b->items) b->items = [NSMutableArray array]; first = !b->items.count; [b->items addObject:@[key, d]]; atomic_fetch_add(&g_par_pending, 1);
               pthread_mutex_lock(&g_par_mu); if (!g_par_kept) g_par_kept = [NSMutableDictionary dictionary];
-              g_par_kept[key] = @((b->gen << 5) | (uint64_t)(b - g_par_pool)); pthread_mutex_unlock(&g_par_mu); }   // 落盘前同键再来从这一批取（par_from_kept）
+              g_par_kept[key] = @((b->gen << 5) | (uint64_t)(b - g_par_pool));
+              if (!g_par_kept_ps) g_par_kept_ps = [NSMutableDictionary dictionary]; g_par_kept_ps[key] = ps; pthread_mutex_unlock(&g_par_mu); }   // 落盘前同键再来从这一批取（par_from_kept）
     NSUInteger n = b->items.count; gen = b->gen;
     // 满一批：预热 / 补编线程（par_write_in_place）就地落盘；写盘锁正忙先接着装，攒到两批再等。别的线程（提交线程的网格管线）交后台队列，不在出图路上写盘
     if (n >= PAR_BATCH && par_write_in_place) {

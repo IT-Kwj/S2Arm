@@ -222,6 +222,23 @@ int main(int argc, char **argv) { @autoreleasepool {
              "㉗ 第一条被拒后的批、下一条加成才建目录：进了这一批 %lu 条（期望 1）、新目录 %lu（期望 1）；删「新出现的」后还在 %d（期望 1）、再往这批加 %s（期望成）",
              (unsigned long)ci, (unsigned long)fc.count, c_dir, add ? "成" : "败");
       par_seal_all(0); REQUIRE(par_left() == 0); }
+    // ㉘ 同键来时它那一批已被取走、正在写（12-18 iPhone 实机第四轮：冷局 228 次，原先照旧整条再编）：给编进批时建出的同一个管线对象，
+    //   不等写完、不再编。按那个时序走：编一条进批 → 取走这一批（代号变了、还没写）→ 同键再来 → 再写那一批。
+    //   期望现编只 +1、复用 +1、「晚了」+0、拿到的是同一个对象；写完后这个键的对象不再留着。改前：现编 +2、晚了 +1、是另一个对象
+    { REQUIRE(par_left() == 0);
+      uint64_t m0 = atomic_load(&g_par_misses), r0 = atomic_load(&g_par_kept_reuse), l0 = atomic_load(&g_par_kept_late);
+      id p1 = build1(@"t-late", descs[27], 1);
+      ParBatch *b = NULL; for (int i = 0; i < PAR_POOL; i++) { pthread_mutex_lock(&g_par_pool[i].mu); if (g_par_pool[i].items.count) b = &g_par_pool[i]; pthread_mutex_unlock(&g_par_pool[i].mu); }
+      REQUIRE(p1 && b);
+      pthread_mutex_lock(&b->mu); id<MTLBinaryArchive> a = nil; NSArray *items = par_batch_take(b, &a); pthread_mutex_unlock(&b->mu);   // 取走、还没写
+      id p2 = build1(@"t-late", descs[27], 1);
+      uint64_t dm = atomic_load(&g_par_misses) - m0, dr = atomic_load(&g_par_kept_reuse) - r0, dl = atomic_load(&g_par_kept_late) - l0;
+      par_batch_write(a, items, 1);
+      pthread_mutex_lock(&g_par_mu); BOOL held = g_par_kept_ps[@"t-late"] != nil; pthread_mutex_unlock(&g_par_mu);
+      VERIFY(p2 == p1 && dm == 1 && dr == 1 && dl == 0 && !held && [g_par_have containsObject:@"t-late"],
+             "㉘ 批在写时同键再来：同一个对象 %s（期望是）；现编 +%llu、复用 +%llu、晚了 +%llu（期望 1、1、0）；写完后对象还留着 %s（期望否）",
+             p2 == p1 ? "是" : "否", (unsigned long long)dm, (unsigned long long)dr, (unsigned long long)dl, held ? "是" : "否");
+      par_seal_all(0); REQUIRE(par_left() == 0); }
     // ⑧ 正常收局（#618 / 12-14）：内存里的 2 条先落盘再走（时间给足）、不留标记，下一局照常写
     REQUIRE(build1(@"t-exit0", descs[16], 1) && build1(@"t-exit1", descs[17], 1));
     g_par_exit_ms = 60000;
