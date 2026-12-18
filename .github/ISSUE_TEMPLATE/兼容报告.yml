@@ -1,0 +1,76 @@
+name: 兼容报告
+description: 某款游戏在你的设备上能不能玩：能进游戏、进不去、能进但有问题，都欢迎报。会收进 s2arm.com 的游戏兼容查询。
+title: "[兼容] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        谢谢你帮忙补兼容数据！每份报告会核对后收进 [s2arm.com 游戏库](https://s2arm.com/zh/games)，并在页面上链接回这条报告。**不要上传 prod.keys、游戏文件（NSP / XCI）或资源包。**
+        游戏打不开、闪退要修的问题，请用「问题回报」模板，那边会带诊断去修。
+  - type: input
+    id: game
+    attributes:
+      label: 游戏名
+      description: 知道 Title ID（16 位，例如 0100726014352000）也请写上。
+      placeholder: 暗黑破坏神 2 重制版（0100726014352000）
+    validations:
+      required: true
+  - type: input
+    id: game_version
+    attributes:
+      label: 游戏版本
+      description: 本体 + 更新版本（Mac 前端游戏详情、出包完成页都能看到，例如「本体 1.0.0 · 更新 1.2.0」）。
+      placeholder: 本体 1.0.0 · 更新 1.2.0
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 在哪台设备上玩
+      options:
+        - iPhone
+        - iPad
+        - Mac
+        - 安卓（Beta）
+        - 鸿蒙
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: 设备型号与系统版本
+      description: iPhone / iPad 在「设置 → 通用 → 关于本机」；Mac 在「 → 关于本机」；安卓、鸿蒙在「设置 → 关于手机」，请写上处理器。
+      placeholder: iPhone 17 Pro Max，iOS 27.0.1
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: S2Arm 版本
+      description: 电脑上启动器「关于」里的版本号，或 App 里的版本号。
+      placeholder: 0.8.3
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: 能进游戏吗
+      options:
+        - 能进游戏，正常玩
+        - 能进游戏，但有问题（写在下面）
+        - 进不了游戏
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: 情况说明
+      description: 玩到了哪里、帧率大概多少、画面 / 声音有没有问题。
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 截图或诊断码
+      description: 一张游戏里的截图最有说服力；有问题的话再附「上传给开发者」拿到的诊断码（D- 开头）。
+      placeholder: 把截图拖到这里，或贴诊断码 D-XXXX
+    validations:
+      required: true
