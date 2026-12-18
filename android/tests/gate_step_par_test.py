@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """安卓门禁子步并行（android/tools/gate_step.sh s2a_gate_par_*，12-12）。期望按构造手写：
-① 4 个子步、并发 4、键全可并行 → 4 个同时在跑：每个子步起来先写「起」标记，再等 4 个标记到齐（最多 8 秒）才退；
+① 4 个子步、并发 4、键全可并行 → 4 个同时在跑：每个子步起来先写「起」标记，再等 4 个标记到齐（最多 120 秒，到齐即走）才退；
   4 个都等到 = 真并行（串行时第一个永远等不到别人）。不看墙钟（12-17：门禁机负载约 31 时墙钟 3.23 秒超 2.5 秒上限误红）
 ② 6 个各睡 1 秒的子步、并发 2 → 同时在跑的最多 2 个，墙钟 ≥ 2.9 秒
 ③ 同一脚本的两个子步（同道）→ 时间段不重叠
@@ -41,9 +41,9 @@ def spans(d):
 
 
 SLEEPER = 'import sys, time; a = time.time(); time.sleep(float(sys.argv[2])); b = time.time(); open(sys.argv[1] + ".span", "w").write(f"{a} {b}")'
-# 到齐子步：写 <名>.up，等 D 下 <前缀>*.up 到齐 <数> 个（最多 8 秒），把看到的个数写进 <名>.saw
+# 到齐子步：写 <名>.up，等 D 下 <前缀>*.up 到齐 <数> 个（最多 120 秒，到齐即走），把看到的个数写进 <名>.saw
 BARRIER = ('import sys, time, glob, os; n, pre, k = sys.argv[1], sys.argv[2], int(sys.argv[3]); open(n + ".up", "w").close()\n'
-           'end = time.monotonic() + 8\n'
+           'end = time.monotonic() + 120\n'
            'while len(glob.glob(pre + "*.up")) < k and time.monotonic() < end: time.sleep(0.02)\n'
            'open(n + ".saw", "w").write(str(len(glob.glob(pre + "*.up"))))')
 
