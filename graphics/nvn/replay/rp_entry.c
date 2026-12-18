@@ -39,12 +39,21 @@ void mtl_init(void) {}
 typedef struct { const uint8_t *mem; uint64_t size; } pool_ent;
 static pool_ent *g_pool;
 static uint64_t *g_pool_maxend;   // prefix max of pool end addresses (ranges may nest; prunes the walk-back)
+// 同一片客体内存只认一个池（与 Metal 端「同一片只建一个缓冲对象」同一条规矩，docs/对照_iOS回放层语义.md 4.6）：
+//   整段落在别的池里的池（嵌套）记为内层，查找跳过它，落在里面的访问一律解析到外层池——镜像、GPU 写登记、落地查询都在同一个 shadow 上。
+//   原先取「起点最大、能整段盖住」的池：同一段字节按访问长度落进内层或外层两份镜像，GPU 写只登记在其中一份，
+//   经内层写、经外层读（间接绘制参数）在落地前读到旧值（#2696 同类）；内层那份整池镜像也是重复占用。
+//   部分重叠（互不包含）的池先计数（g_pool_ov），怎么处理按读数再定：两个外层池都盖住时仍取起点最大的那个。
+static uint8_t *g_pool_inner;     // 1 = 内层池（被别的池整段包住），查找不认
+static struct { uint64_t nest_n, nest_b, part_n, part_b; } g_pool_ov;   // caller holds g_mu：当前池表里嵌套 / 部分重叠的池数与字节
+static _Atomic uint64_t g_pool_redirect, g_pool_part_hit;   // 锁内查找：内层池也盖住、改答外层池的次数；两个外层池都盖住的次数
 static int g_npool, g_pool_cap;
 static int pool_reserve_locked(void) {   // caller holds g_mu：保证还能再放一项；分配失败返回 0（两块分开放大，前一块成功后一块失败也不丢已有内容）
     if (g_npool < g_pool_cap) return 1;
     const int cap = g_pool_cap ? g_pool_cap * 2 : 1024;
     pool_ent *p = realloc(g_pool, (size_t)cap * sizeof *p); if (!p) return 0; g_pool = p;
     uint64_t *m = realloc(g_pool_maxend, (size_t)cap * sizeof *m); if (!m) return 0; g_pool_maxend = m;
+    uint8_t *in = realloc(g_pool_inner, (size_t)cap); if (!in) return 0; g_pool_inner = in;
     g_pool_cap = cap; return 1;
 }
 // 池表按起点升序（插入时挪位）。查找走二分 + 「上次命中的池」快路：
@@ -139,29 +148,86 @@ static int pool_find_memo(pool_tls *const t, uint64_t addr, uint64_t len, const 
     return pool_find_memo_ready(t, addr, len, mem, size);
 }
 static void pool_maxend_recompute(void) {   // caller holds g_mu; O(n) on add/del (pool count is in the hundreds, adds are rare)
-    uint64_t m = 0;
-    for (int i = 0; i < g_npool; i++) { uint64_t e = (uint64_t)(uintptr_t)g_pool[i].mem + g_pool[i].size; if (e > m) m = e; g_pool_maxend[i] = m; }
+    uint64_t m = 0, before = 0;   // before = 起点严格小于当前池的那些池的最大终点
+    int run = 0;                  // 当前同起点一组的第一项
+    g_pool_ov.nest_n = g_pool_ov.nest_b = g_pool_ov.part_n = g_pool_ov.part_b = 0;
+    for (int i = 0; i < g_npool; i++) {
+        const uint64_t b = (uint64_t)(uintptr_t)g_pool[i].mem, e = b + g_pool[i].size;
+        if (i == 0 || (uint64_t)(uintptr_t)g_pool[i - 1].mem != b) { run = i; before = i ? g_pool_maxend[i - 1] : 0; }
+        // 内层 = 有别的池整段包住它：起点更小、终点不早于它；或同起点、终点更远；同起点同终点的重复登记只认最后一条
+        int inner = before >= e;
+        for (int k = run; !inner && k < g_npool && (uint64_t)(uintptr_t)g_pool[k].mem == b; k++) {
+            const uint64_t ke = b + g_pool[k].size;
+            if (k != i && (ke > e || (ke == e && k > i))) inner = 1;
+        }
+        g_pool_inner[i] = (uint8_t)inner;
+        if (inner) { g_pool_ov.nest_n++; g_pool_ov.nest_b += g_pool[i].size; }
+        else if (before > b) { g_pool_ov.part_n++; g_pool_ov.part_b += before - b; }   // 与起点更小的池交叠、又没被它包住
+        if (e > m) m = e;
+        g_pool_maxend[i] = m;
+    }
 }
+// 池表里嵌套 / 部分重叠的池数与字节，和两项查找计数（读数用；单测按自己登记的池现算比对）
+void rp_pool_overlap_stats(uint64_t out[6]) {
+    pthread_mutex_lock(&g_mu);
+    out[0] = g_pool_ov.nest_n; out[1] = g_pool_ov.nest_b; out[2] = g_pool_ov.part_n; out[3] = g_pool_ov.part_b;
+    pthread_mutex_unlock(&g_mu);
+    out[4] = atomic_load_explicit(&g_pool_redirect, memory_order_relaxed);
+    out[5] = atomic_load_explicit(&g_pool_part_hit, memory_order_relaxed);
+}
+// 池表变化后：嵌套 / 部分重叠池数到了新高（前 8 次与 2 的幂）就打一行，局里不开任何开关也能看到（caller 不持 g_mu）
+static void pool_overlap_report(uint64_t nest_n, uint64_t nest_b, uint64_t part_n, uint64_t part_b) {
+    static uint64_t peak_nest, peak_part;
+    static pthread_mutex_t rmu = PTHREAD_MUTEX_INITIALIZER;
+    int say = 0;
+    pthread_mutex_lock(&rmu);
+    if (nest_n > peak_nest) { peak_nest = nest_n; if (nest_n <= 8 || !(nest_n & (nest_n - 1))) say = 1; }
+    if (part_n > peak_part) { peak_part = part_n; if (part_n <= 8 || !(part_n & (part_n - 1))) say = 1; }
+    pthread_mutex_unlock(&rmu);
+    if (!say) return;
+    char b[256];
+    snprintf(b, sizeof b, "[池重叠] 嵌套 %llu 个（%llu KB，只认外层池）、部分重叠 %llu 个（交叠 %llu KB）；累计改答外层 %llu 次、两个外层池都盖住 %llu 次",
+             (unsigned long long)nest_n, (unsigned long long)(nest_b >> 10), (unsigned long long)part_n, (unsigned long long)(part_b >> 10),
+             (unsigned long long)atomic_load_explicit(&g_pool_redirect, memory_order_relaxed),
+             (unsigned long long)atomic_load_explicit(&g_pool_part_hit, memory_order_relaxed));
+    nvn_plat_log(NVN_PLAT_LOG_INFO, "pool", b);
+}
+#define POOL_OV_SNAP(v) const uint64_t v##_nn = g_pool_ov.nest_n, v##_nb = g_pool_ov.nest_b, v##_pn = g_pool_ov.part_n, v##_pb = g_pool_ov.part_b
+#define POOL_OV_SAY(v) pool_overlap_report(v##_nn, v##_nb, v##_pn, v##_pb)
 static int pool_find_locked(uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size) {
     int lo = 0, hi = g_npool - 1, cand = -1;
     while (lo <= hi) { int mid = (lo + hi) / 2; if ((uint64_t)(uintptr_t)g_pool[mid].mem <= addr) { cand = mid; lo = mid + 1; } else hi = mid - 1; }
     if (cand < 0) return 0;
-    // Ranges may nest: a pool's storage can lie inside another pool's range. Taking only the last start <= addr
-    // would let the inner (smaller) pool shadow the outer one. Walk back to the greatest start that truly covers
-    // [addr, addr+len); g_pool_maxend prunes entries that cannot reach addr at all.
-    int hit = -1;
+    // Ranges may nest: a pool's storage can lie inside another pool's range. Walk back to the greatest start among
+    // the outer pools (g_pool_inner == 0) that truly covers [addr, addr+len); an inner pool is never the answer —
+    // its outer pool covers every access that fits it, so the same guest bytes always map to one shadow.
+    // g_pool_maxend prunes entries that cannot reach addr at all (an inner pool's container has an earlier-or-equal start and reaches further).
+    int hit = -1, skipped = 0;
     for (int j = cand; j >= 0; j--) {
         uint64_t jb = (uint64_t)(uintptr_t)g_pool[j].mem, jsz = g_pool[j].size;
-        if (addr - jb <= jsz && len <= jsz - (addr - jb)) { hit = j; break; }
+        if (addr - jb <= jsz && len <= jsz - (addr - jb)) {
+            if (!g_pool_inner[j]) { hit = j; break; }
+            skipped = 1;
+        }
         if (j == 0 || g_pool_maxend[j - 1] <= addr) break;
     }
     if (hit < 0) return 0;
+    if (skipped) atomic_fetch_add_explicit(&g_pool_redirect, 1, memory_order_relaxed);
+    if (g_pool_ov.part_n) {   // 有部分重叠的池时才多走几步：再往前还有外层池也盖住这一段，就是同一片字节两个池（计数，处理方式按读数再定）
+        for (int j = hit - 1; j >= 0; j--) {
+            uint64_t jb = (uint64_t)(uintptr_t)g_pool[j].mem, jsz = g_pool[j].size;
+            if (!g_pool_inner[j] && addr - jb <= jsz && len <= jsz - (addr - jb)) { atomic_fetch_add_explicit(&g_pool_part_hit, 1, memory_order_relaxed); break; }
+            if (j == 0 || g_pool_maxend[j - 1] <= addr) break;
+        }
+    }
     const int ci = hit;
     uint64_t b = (uint64_t)(uintptr_t)g_pool[ci].mem, sz = g_pool[ci].size;
     // Answer interval [lo, lim): lim is where the binary search stops pointing at ci; lo is the greatest end
-    // among the pools ci+1..cand the search passed over (none of them can cover an address at/after it).
+    // among the outer pools ci+1..cand the search passed over (none of them can cover an address at/after it;
+    // inner pools are never an answer, so they do not cut the interval).
     uint64_t alo = b;
     for (int k = ci + 1; k <= cand; k++) {
+        if (g_pool_inner[k]) continue;
         uint64_t ke = (uint64_t)(uintptr_t)g_pool[k].mem + g_pool[k].size;
         if (ke > alo) alo = ke;
     }
@@ -246,7 +312,9 @@ static void pool_add(const void *mem, uint64_t size, uint32_t flags, int typed) 
         __atomic_add_fetch(&g_pool_epoch, 1, __ATOMIC_RELEASE);
     }
     else { pthread_mutex_unlock(&g_mu); nvn_unimpl("limit", "pool_table_alloc_failed", mem); return; }
+    POOL_OV_SNAP(ov);
     pthread_mutex_unlock(&g_mu);
+    POOL_OV_SAY(ov);
 }
 void nvn_be_pool_add(const void *mem, uint64_t size) { pool_add(mem, size, 0, 0); }
 #if defined(__ANDROID__) || defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
@@ -270,7 +338,9 @@ void nvn_be_pool_cover(const void *mem, uint64_t size, uint64_t need) {
 #endif
         }
         break; }
+    POOL_OV_SNAP(ov);
     pthread_mutex_unlock(&g_mu);
+    POOL_OV_SAY(ov);
 }
 void nvn_be_pool_del(const void *mem) {
     pthread_mutex_lock(&g_mu);
