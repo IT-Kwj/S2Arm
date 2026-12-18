@@ -29,6 +29,20 @@ static int child_run(const char *dir, const char *end) {
     if (!strcmp(end, "kill")) kill(getpid(), SIGKILL);
     s2a_pso_archive_exit(); return 0;
 }
+// ㉙ 的子进程：gahold = 走建归档那一步的锁（par_ga_hold → par_ga_own_end），打出开始等 / 拿到的时刻（系统级单调钟，跨进程可比）；
+//   gatry = 对同一把锁文件试一次不等待的 flock，打出拿不拿得到
+static int child_ga(const char *mode) {
+    if (!strcmp(mode, "gahold")) {
+        printf("GA start %llu\n", (unsigned long long)clock_gettime_nsec_np(CLOCK_UPTIME_RAW)); fflush(stdout);
+        int lk; NSSet *b = par_ga_hold(&lk); const unsigned long long t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); par_ga_own_end(nil, b, lk);
+        printf("GA held %llu lock=%d\n", t, lk >= 0); fflush(stdout); return 0;
+    }
+    NSArray *d = par_ga_dirs(); if (!d.count) { printf("GA busy -1\n"); return 0; }
+    NSString *lp = [[d[0][@"path"] stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"s2a-gpuarchiver.lock"];
+    int fd = open(lp.fileSystemRepresentation, O_RDWR | O_CLOEXEC); if (fd < 0) { printf("GA busy -1\n"); return 0; }
+    const int got = flock(fd, LOCK_EX | LOCK_NB) == 0; if (got) flock(fd, LOCK_UN); close(fd);
+    printf("GA busy %d\n", !got); fflush(stdout); return 0;
+}
 static int child(const char *self, const char *dir, const char *end, unsigned long long *hits, unsigned long long *comp) {
     char cmd[2048]; snprintf(cmd, sizeof cmd, "'%s' child '%s' %s", self, dir, end);
     FILE *f = popen(cmd, "r"); if (!f) return -1; char ln[512]; *hits = *comp = ~0ull;
@@ -41,6 +55,7 @@ static void write1(NSString *k, id d) { id<MTLBinaryArchive> a = [g_dev newBinar
 static id build1(NSString *k, MTLComputePipelineDescriptor *d, int in_place) { par_write_in_place = in_place; NSError *e = nil; id ps = par_compute_(d.computeFunction, k, &e); par_write_in_place = 0; return ps; }
 int main(int argc, char **argv) { @autoreleasepool {
     if (argc == 4 && !strcmp(argv[1], "child")) return child_run(argv[2], argv[3]);
+    if (argc == 3 && !strcmp(argv[1], "ga")) return child_ga(argv[2]);
     g_dev = MTLCreateSystemDefaultDevice(); REQUIRE(g_dev);
     char tmpl[] = "/tmp/t_pso_batch.XXXXXX"; REQUIRE(mkdtemp(tmpl));
     g_par_dir = @(tmpl); g_par_have = [NSMutableSet set]; g_par_open = [NSMutableDictionary dictionary]; g_par_bmap = [NSMutableDictionary dictionary]; g_par_on = 1;
@@ -172,6 +187,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     //   新建的批（第一次加管线）的目录也在其中，那一批之后再加就报这句。这里按那个交错走：A 一批装着 → 写的那一方取写前快照 → B 新建一批、第一次加 →
     //   写的那一方删「新出现的」→ B 的目录还在、再往 B 加成功；随后真落 A → A 名下的目录删掉（不留垃圾）。改前：B 的目录被删、再往 B 加失败
     { REQUIRE(par_left() == 0);
+      const int tlk = par_ga_lock();   // 写的那一方的列目录窗口在跨进程锁里（同生产写盘）：门禁机并发跑的别的进程此时不建、不删目录（本进程的线程不受这把锁挡）
       // 本局没编过的管线（编过的再加进归档 Metal 不建工作目录）：常数带进程号，跨局也不同
       NSMutableArray<MTLComputePipelineDescriptor *> *fresh = [NSMutableArray array];
       for (int i = 0; i < 3; i++) { NSString *src = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\nkernel void g(device float *b [[buffer(0)]], uint i [[thread_position_in_grid]]) { b[i] = b[i] * %d.0 - %d.0; }", 7000 + i, (int)getpid()];
@@ -194,6 +210,7 @@ int main(int argc, char **argv) { @autoreleasepool {
       pthread_mutex_lock(&ba->mu); uint64_t ga = ba->gen; pthread_mutex_unlock(&ba->mu);
       par_batch_seal_gen(ba, ga);
       int a_dir = 0; for (NSString *f in fa) a_dir += [NSFileManager.defaultManager fileExistsAtPath:f];
+      par_ga_unlock(tlk);
       VERIFY(fa.count == 1 && fb.count == 1 && b_dir == 1 && add && a_dir == 0 && [g_par_have containsObject:@"t-gaA"],
              "㉖ 写的同时新建一批：A 新目录 %lu、B 新目录 %lu（期望 1、1）；删「新出现的」后 B 的还在 %d（期望 1）、再往 B 加 %s（期望成）；落 A 后 A 的删了（剩 %d，期望 0）",
              (unsigned long)fa.count, (unsigned long)fb.count, b_dir, add ? "成" : "败", a_dir);
@@ -202,6 +219,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     //   这个目录也要记到这一批名下，同时写盘的那一方删「新出现的」时不能删它。按那个状态走：这一批有归档、没登记过目录（= 第一条被拒后的样子）→
     //   写的那一方取写前快照 → 往这一批编一条（加成、建目录）→ 写的那一方删「新出现的」→ 目录还在、再往这一批加成功。改前：只在新建时登记，目录被删、再加失败
     { REQUIRE(par_left() == 0); par_pool_init();
+      const int tlk = par_ga_lock();   // 写的那一方的列目录窗口在跨进程锁里（同生产写盘）：门禁机并发跑的别的进程此时不建、不删目录（本进程的线程不受这把锁挡）
       NSMutableArray<MTLComputePipelineDescriptor *> *fresh = [NSMutableArray array];   // 本局没编过的（同 ㉖）
       for (int i = 0; i < 2; i++) { NSString *src = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\nkernel void g(device float *b [[buffer(0)]], uint i [[thread_position_in_grid]]) { b[i] = b[i] * %d.0 - %d.0; }", 8000 + i, (int)getpid()];
           id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:nil error:nil]; REQUIRE(lib); MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new]; d.computeFunction = [lib newFunctionWithName:@"g"]; [fresh addObject:d]; }
@@ -218,6 +236,7 @@ int main(int argc, char **argv) { @autoreleasepool {
       pthread_mutex_lock(&g_par_wmu); par_ga_remove_new(wbefore, nil); pthread_mutex_unlock(&g_par_wmu);
       int c_dir = 0; for (NSString *f in fc) c_dir += [NSFileManager.defaultManager fileExistsAtPath:f];
       pthread_mutex_lock(&bc->mu); NSUInteger ci = bc->items.count; BOOL add = bc->a && par_add_to_e(bc->a, fresh[1], NULL); pthread_mutex_unlock(&bc->mu);
+      par_ga_unlock(tlk);
       VERIFY(ci == 1 && fc.count == 1 && c_dir == 1 && add,
              "㉗ 第一条被拒后的批、下一条加成才建目录：进了这一批 %lu 条（期望 1）、新目录 %lu（期望 1）；删「新出现的」后还在 %d（期望 1）、再往这批加 %s（期望成）",
              (unsigned long)ci, (unsigned long)fc.count, c_dir, add ? "成" : "败");
@@ -239,6 +258,30 @@ int main(int argc, char **argv) { @autoreleasepool {
              "㉘ 批在写时同键再来：同一个对象 %s（期望是）；现编 +%llu、复用 +%llu、晚了 +%llu（期望 1、1、0）；写完后对象还留着 %s（期望否）",
              p2 == p1 ? "是" : "否", (unsigned long long)dm, (unsigned long long)dr, (unsigned long long)dl, held ? "是" : "否");
       par_seal_all(0); REQUIRE(par_left() == 0); }
+    // ㉙ 建归档也在跨进程锁里（12-18 门禁 Mac 定因：编即进批把建归档挪到编译线程，只拿了进程内锁；别的进程写批的列目录窗口里本进程建的目录被删，
+    //   序列化失败、⑳ 少一条、㉓b 满批没落盘；两个进程并发跑本单测 10 局 9 局红）。
+    //   a：本进程持锁（同写批的那一方）→ 子进程走建归档的那一步，必须等到这边放锁才拿到。改前：子进程不等，拿到的时刻早于放锁。
+    //   b：同进程两个线程各拿一次、其中一个放掉后，别的进程仍拿不到（进程内计数；改前 flock 锁的是打开的文件，先放的那个把整个进程的锁放掉）。
+    //   门禁机上别的进程可能同时持这把锁：两条都只会因此「假绿」（等得更久 / 本来就拿不到），不会假红；不判「放锁后别人拿得到」
+    { const int lk0 = par_ga_lock();
+      if (lk0 < 0) { par_ga_unlock(lk0); printf("SKIP ㉙ 打不开跨进程锁文件（不判）\n"); }
+      else {
+        char cmd[2048]; snprintf(cmd, sizeof cmd, "'%s' ga gahold", argv[0]);
+        FILE *f = popen(cmd, "r"); REQUIRE(f); char ln[256]; unsigned long long ts = 0, th = 0; int lock_ok = 0;
+        REQUIRE(fgets(ln, sizeof ln, f) && sscanf(ln, "GA start %llu", &ts) == 1);   // 子进程已到建归档那一步之前
+        usleep(300 * 1000);                                                          // 给它足够时间撞上锁
+        const unsigned long long trel = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); par_ga_unlock(lk0);
+        while (fgets(ln, sizeof ln, f)) sscanf(ln, "GA held %llu lock=%d", &th, &lock_ok);
+        const int rc = pclose(f);
+        VERIFY(rc == 0 && lock_ok && th >= trel, "㉙a 别的进程建归档等这边放锁：子进程拿到锁在放锁之后 %s（拿到 %+.1f ms，相对放锁；子进程拿锁 %d、退出 %d）",
+               th >= trel ? "是" : "否", ((double)th - (double)trel) / 1e6, lock_ok, rc);
+        const int l1 = par_ga_lock();
+        dispatch_sync(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ const int l2 = par_ga_lock(); par_ga_unlock(l2); });   // 另一个线程拿了又放
+        snprintf(cmd, sizeof cmd, "'%s' ga gatry", argv[0]); f = popen(cmd, "r"); REQUIRE(f); int busy = -2;
+        while (fgets(ln, sizeof ln, f)) sscanf(ln, "GA busy %d", &busy);
+        pclose(f); par_ga_unlock(l1);
+        VERIFY(busy == 1, "㉙b 同进程另一个线程放锁后，别的进程仍拿不到：%s（busy=%d，期望 1）", busy == 1 ? "是" : "否", busy);
+      } }
     // ⑧ 正常收局（#618 / 12-14）：内存里的 2 条先落盘再走（时间给足）、不留标记，下一局照常写
     REQUIRE(build1(@"t-exit0", descs[16], 1) && build1(@"t-exit1", descs[17], 1));
     g_par_exit_ms = 60000;

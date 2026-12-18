@@ -162,22 +162,38 @@ static NSSet<NSString *> *par_ga_list(int own_only) {
 //   iPhone / iPad / Apple TV 不拿这把文件锁：App 容器里只有本进程一个宿主（没有别的进程会碰同一个 gpuarchiver 目录），进程内的 g_par_wmu 已经串行；
 //   而存档写手在后台低优先级跑、一批可写几秒，切到后台时系统发现挂起的 App 还拿着文件锁就直接杀掉（RunningBoard 0xdead10cc，诊断 D-7NAV 11-23 iPhone19,2：
 //   符号化后第 156 号线程正停在 par_write_batch → serializeToURL，锁就是这一把），玩家看到的是「切出去回来游戏没了」
+//   编即进批（12-17）起，建归档（第一次加成时 Metal 建目录）不在写盘里、在编译线程上：建这一步也要拿这把锁（par_ga_hold），
+//   否则别的进程写批的「前后两次列目录」之间本进程新建的目录照样被删（12-18 门禁 Mac 并发跑单测：两个进程同时跑 t_nvn_pso_batch 10 局 9 局红，
+//   ⑳ 少一条进归档、㉓b 满批没落盘，日志「Metal could not serialize a batch」）。
+//   flock 锁的是打开的文件、不是线程：同进程两个线程各 flock 一次，第二次立即成功，先放的那个会把整个进程的锁放掉——所以进程内计数，
+//   第一个拿的真正 flock、最后一个放的真正放；同进程的线程之间不互等（进程内由 g_par_gamu / g_par_wmu 管）。加锁顺序：这把锁在前，g_par_gamu 在后
 #include <sys/file.h>
+static pthread_mutex_t g_par_xmu = PTHREAD_MUTEX_INITIALIZER;
+static int g_par_xn;   // 本进程持有这把跨进程锁的次数，g_par_xmu
+static _Atomic uint64_t g_par_xlk_n, g_par_xlk_wait_ns, g_par_xlk_wait_max_ns;   // 真正去 flock 的次数、等锁总时长与最长一次（收局行报；等的是别的进程）
 static int par_ga_lock(void) {
 #if TARGET_OS_IPHONE
     return -1;
 #else
-    static int fd = -2; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    pthread_mutex_lock(&mu);
+    static int fd = -2;
+    pthread_mutex_lock(&g_par_xmu);
     if (fd == -2) { NSArray *d = par_ga_dirs(); fd = -1;
         if (d.count) { NSString *lp = [[d[0][@"path"] stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"s2a-gpuarchiver.lock"]; fd = open(lp.fileSystemRepresentation, O_CREAT | O_RDWR | O_CLOEXEC, 0644); }
         if (fd < 0) MLOG("pipeline archive: no cross-process lock for Metal's build folder (open failed): concurrent hosts may remove each other's folders"); }
-    pthread_mutex_unlock(&mu);
-    if (fd >= 0) while (flock(fd, LOCK_EX) != 0 && errno == EINTR) {}
+    if (fd >= 0 && g_par_xn++ == 0) {   // 持 g_par_xmu 等：本进程别的线程这时也只能等它拿到
+        const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        while (flock(fd, LOCK_EX) != 0 && errno == EINTR) {}
+        const uint64_t w = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0; atomic_fetch_add(&g_par_xlk_n, 1); atomic_fetch_add(&g_par_xlk_wait_ns, w);
+        uint64_t m = atomic_load(&g_par_xlk_wait_max_ns); while (w > m && !atomic_compare_exchange_weak(&g_par_xlk_wait_max_ns, &m, w)) {}
+    }
+    pthread_mutex_unlock(&g_par_xmu);
     return fd;
 #endif
 }
-static void par_ga_unlock(int fd) { if (fd >= 0) flock(fd, LOCK_UN); }
+static void par_ga_unlock(int fd) {
+    if (fd < 0) return;
+    pthread_mutex_lock(&g_par_xmu); if (--g_par_xn == 0) flock(fd, LOCK_UN); pthread_mutex_unlock(&g_par_xmu);
+}
 // 删不掉的（12-17 iPhone 实机：写完当场删，每局约 4 个报「没有访问许可」，下一局起局清旧目录时都删得掉——是 Metal 的编译服务那一刻还占着）：
 //   记下，下一次写完、预热结束、收局各再删一次；收局还删不掉的留给下一局起局清（par_ga_cleanup 同一批），只记数、不报红。g_par_wmu 保护
 static NSMutableSet<NSString *> *g_par_ga_later;
@@ -204,14 +220,15 @@ static void par_ga_retry_later(void) {   // 持 g_par_wmu
 static pthread_mutex_t g_par_gamu = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableDictionary<NSNumber *, NSSet<NSString *> *> *g_par_ga_own;   // 归档对象地址 → 名下目录，g_par_gamu
 static NSMutableSet<NSString *> *g_par_ga_live;                              // 上面全部的并集，g_par_gamu
-static NSSet<NSString *> *par_ga_hold(void) { pthread_mutex_lock(&g_par_gamu); return par_ga_list(0); }   // 开始建：持锁到 par_ga_own_end
-static NSUInteger par_ga_own_end(id a, NSSet<NSString *> *before) {   // par_ga_hold 之后：before 以来新出现的目录记到 a 名下，放锁；返回新记的个数
+// 开始建：持跨进程锁（par_ga_lock，别的进程此时不在写批的列目录窗口里）+ g_par_gamu 到 par_ga_own_end
+static NSSet<NSString *> *par_ga_hold(int *lk) { *lk = par_ga_lock(); pthread_mutex_lock(&g_par_gamu); return par_ga_list(0); }
+static NSUInteger par_ga_own_end(id a, NSSet<NSString *> *before, int lk) {   // par_ga_hold 之后：before 以来新出现的目录记到 a 名下，放两把锁；返回新记的个数
     NSUInteger n = 0;
     if (a) { NSMutableSet<NSString *> *m = [par_ga_list(0) mutableCopy]; [m minusSet:before];
         if (m.count) { if (!g_par_ga_own) { g_par_ga_own = [NSMutableDictionary dictionary]; g_par_ga_live = [NSMutableSet set]; }
             NSNumber *k = @((uintptr_t)(__bridge void *)a); NSMutableSet *o = [g_par_ga_own[k] mutableCopy] ?: [NSMutableSet set];
             [o unionSet:m]; g_par_ga_own[k] = o; [g_par_ga_live unionSet:m]; } n = m.count; }
-    pthread_mutex_unlock(&g_par_gamu);
+    pthread_mutex_unlock(&g_par_gamu); par_ga_unlock(lk);
     return n;
 }
 static NSSet<NSString *> *par_ga_snap(void) { pthread_mutex_lock(&g_par_gamu); NSSet *s = par_ga_list(0); pthread_mutex_unlock(&g_par_gamu); return s; }
@@ -623,6 +640,10 @@ static void par_kept_line(const char *why) {
          (unsigned long long)c[1], (unsigned long long)c[2], (unsigned long long)c[8],
          (unsigned long long)atomic_load(&g_par_ser_failed), (unsigned long long)atomic_load(&g_par_ser_retry_ok),
          (unsigned long long)atomic_load(&g_par_ga_late_ok), (unsigned long long)atomic_load(&g_par_ga_late_left));
+#if !TARGET_OS_IPHONE
+    MLOG("pipeline archive at the %s: cross-process lock for Metal's build folders taken %llu times, waited %.1f ms in all, %.1f ms at most", why,
+         (unsigned long long)atomic_load(&g_par_xlk_n), atomic_load(&g_par_xlk_wait_ns) / 1e6, atomic_load(&g_par_xlk_wait_max_ns) / 1e6);
+#endif
     pthread_mutex_lock(&g_par_mu); NSDictionary<NSString *, NSNumber *> *w = [g_par_why copy]; pthread_mutex_unlock(&g_par_mu);
     for (NSString *k in [w keysSortedByValueUsingComparator:^NSComparisonResult(NSNumber *x, NSNumber *y) { return [y compare:x]; }])
         MLOG("pipeline archive refused at the %s: %llu × %s", why, w[k].unsignedLongLongValue, k.UTF8String);
@@ -635,10 +656,10 @@ static id par_compile_kept(NSString *key, id d, NSError **e) {
     if (!b->a || !b->ga_ok) {   // 这一批的工作目录还没登记（新建，或之前加的都被拒、Metal 还没建目录）：这次加管线在 g_par_gamu 里，新出现的目录记到这一批名下。
         //   Metal 在第一次「加成」时才建目录（被拒的不建）：只在新建时登记不够——12-18 iPhone 实机第三轮一批第一条被拒、下一条加成时建的目录没人登记，
         //   被同时写盘的另一批当成「新出现、没人要」删了，这一批之后 53 条全拒
-        NSSet *gb = par_ga_hold();
+        int glk; NSSet *gb = par_ga_hold(&glk);
         if (!b->a) b->a = [g_dev newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:nil];
         if (b->a) { added = PAR_INFLIGHT(par_add_to_e(b->a, d, rw ? &why : NULL)); tried = YES; }
-        if (par_ga_own_end(b->a, gb)) b->ga_ok = 1;
+        if (par_ga_own_end(b->a, gb, glk)) b->ga_ok = 1;
     }
     if (b->a && !tried) added = PAR_INFLIGHT(par_add_to_e(b->a, d, rw ? &why : NULL));   // 这一条唯一的一次编译
     if (added) ps = par_build_with(d, b->a, NULL);           // 从这一批取：载入，不编
