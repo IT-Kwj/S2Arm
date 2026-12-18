@@ -36,7 +36,8 @@ void nvn_plat_safepoint(void){}
 int nvn_plat_flag(const char *n,int d){(void)n;return d;}
 // 独立夹具没有平台抓帧目录。
 const char *nvn_plat_dir(int which) { (void)which; return NULL; }
-void nvn_plat_log(int l,const char *c,const char *s){(void)l;fprintf(stderr,"[%s] %s\n",c?c:"",s?s:"");}
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
+void nvn_plat_log(int l,const char *c,const char *s){(void)l;s2a_test_logf("[%s] %s\n",c?c:"",s?s:"");}
 static void done(void *u,const nvn_gpu_done *d){(void)u;(void)d;}
 static void retirement(void *u){(void)u;atomic_fetch_add(&retired,1);}
 void rp_buf_reset(void);

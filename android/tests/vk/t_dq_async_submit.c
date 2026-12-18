@@ -102,13 +102,14 @@ int nvn_plat_flag(const char *name, int dflt) {
 static _Atomic uint32_t g_loss_report_seen;
 static _Atomic uint32_t g_drain_stall_seen;
 
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
 void nvn_plat_log(int level, const char *cls, const char *text) {
     (void)level; (void)cls;
     if (text && strstr(text, "device-lost first site=queue-submit"))
         atomic_fetch_add_explicit(&g_loss_report_seen, 1, memory_order_relaxed);
     if (text && strstr(text, "drain waits over")) {
         atomic_fetch_add_explicit(&g_drain_stall_seen, 1, memory_order_relaxed);
-        fprintf(stderr, "[nvn_plat_log] %s\n", text);
+        s2a_test_logf("[nvn_plat_log] %s\n", text);
     }
 }
 

@@ -7,9 +7,10 @@ static unsigned messages, calls;
 static float effective;
 static VkBool32 enabled;
 
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
 void nvn_plat_log(int level, const char *cls, const char *text) {
     (void)level;
-    fprintf(stderr, "%s: %s\n", cls, text);
+    s2a_test_logf("%s: %s\n", cls, text);
 }
 
 static VKAPI_ATTR VkBool32 VKAPI_CALL validation(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
