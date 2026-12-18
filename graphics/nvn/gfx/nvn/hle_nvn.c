@@ -511,10 +511,57 @@ static inline uint64_t pool_ga(const pool_t *o) { pool_mark_addressed(o); return
 
 static uint8_t *vpool_reserve(const pool_t *o); static void vpool_release(const pool_t *o);   // sparse virtual pools, see MapVirtual
 #if defined(__ANDROID__) || defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
-void nvn_be_pool_add_typed(const void *mem, uint64_t size, uint32_t flags) __attribute__((weak));
+void nvn_be_pool_add_typed(const void *obj, const void *mem, uint64_t size, uint32_t flags) __attribute__((weak));
 #endif
+// 活着的游戏池对象（Initialize 到 Finalize）：对象、存储区间、登记来源（调 nvnMemoryPoolInitialize 的游戏代码地址）、登记时存储是否整段映射。
+//   后端按池对象登记 / 注销；这张表只管认出遗留登记：游戏没 Finalize 就重建池、或释放了池的内存却没 Finalize，旧登记会整段盖住同一段内存上的新池，
+//   查找答到旧池、脏页同步落错镜像（画面错、偶发、看地址）。登记时比对，认出就打【红】（带两池地址、大小、来源）
+typedef struct { const void *obj; uintptr_t lo, hi; const void *pc; int mapped; } live_pool;
+static live_pool *g_lp; static int g_nlp, g_lp_cap; static pthread_mutex_t g_lp_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uint64_t g_lp_red;   // 遗留池【红】的条数（前 8 条与 2 的幂次打行）
+uint64_t nvn_pool_stale_n(void) { return atomic_load(&g_lp_red); }   // 单测读数
+static int lp_say(void) { uint64_t n = atomic_fetch_add(&g_lp_red, 1) + 1; return n <= 8 || !(n & (n - 1)); }
+int s2a_mem_mapped(uint64_t addr, uint64_t size) __attribute__((weak));   // 游戏映射表（runtime/src/svc_mem.c；下文另有同一声明）
+// [lo, hi) 在游戏自己的映射表里整段映射着：游戏释放内存走映射表，按它判「游戏已还掉」。不链原生层（NVN 单测、回放工具）时没有映射表，回 0：不当候选、不误报
+//   （不用 mincore：Darwin 的 mincore 对没映射的页照样回 0、不报错）
+int (*nvn_pool_mapped_fn)(uint64_t addr, uint64_t size);   // 单测换成自己的映射表替身；空 = 游戏映射表
+static int range_mapped(uintptr_t lo, uintptr_t hi) { int (*f)(uint64_t, uint64_t) = nvn_pool_mapped_fn ? nvn_pool_mapped_fn : s2a_mem_mapped; return f && hi > lo && f((uint64_t)lo, (uint64_t)(hi - lo)); }
+static int lp_find(const void *obj) { for (int i = 0; i < g_nlp; i++) if (g_lp[i].obj == obj) return i; return -1; }   // 调用方持 g_lp_mu
+static void lp_add(const void *obj, uintptr_t lo, uintptr_t hi, const void *pc) {
+    const int mapped = hi > lo && range_mapped(lo, hi);
+    live_pool same = {0}, cover[4]; int nc = 0;
+    pthread_mutex_lock(&g_lp_mu);
+    if (hi > lo) for (int i = 0; i < g_nlp; i++) {
+        const live_pool *e = &g_lp[i];
+        if (e->hi <= e->lo) continue;
+        if (!same.obj && e->lo == lo) same = *e;                                            // b) 同起点已有别的活池
+        else if (nc < 4 && e->mapped && e->lo <= lo && e->hi >= hi) cover[nc++] = *e;       // c) 候选：整段包住新池、登记时映射着的（合法的套池也在里面，下面按映射筛）
+    }
+    if (g_nlp == g_lp_cap) { int c = g_lp_cap ? g_lp_cap * 2 : 256; live_pool *n = realloc(g_lp, (size_t)c * sizeof *n); if (n) { g_lp = n; g_lp_cap = c; } }
+    if (g_nlp < g_lp_cap) g_lp[g_nlp++] = (live_pool){obj, lo, hi, pc, mapped};
+    pthread_mutex_unlock(&g_lp_mu);
+    if (same.obj && lp_say())
+        LOG("【红】 MemoryPoolInitialize: 池 %p 存储 %#lx+%#lx（来源 %p）与活着的池 %p 存储 %#lx+%#lx（来源 %p）同起点：两个池登记在同一段内存上，旧池多半是游戏没 Finalize 的遗留（遗留池第 %llu 条）",
+            obj, (unsigned long)lo, (unsigned long)(hi - lo), pc, same.obj, (unsigned long)same.lo, (unsigned long)(same.hi - same.lo), same.pc, (unsigned long long)atomic_load(&g_lp_red));
+    for (int k = 0; k < nc; k++) { const live_pool c = cover[k];
+      if (!range_mapped(c.lo, c.hi) && lp_say())   // 登记时整段映射、现在有页没了：游戏已释放它的内存，登记还挂着
+        LOG("【红】 MemoryPoolInitialize: 池 %p 存储 %#lx+%#lx（来源 %p）被池 %p 存储 %#lx+%#lx（来源 %p）整段盖住，而那个池的内存已有页不在映射里：游戏释放了它却没 Finalize，查找会答到它（遗留池第 %llu 条）",
+            obj, (unsigned long)lo, (unsigned long)(hi - lo), pc, c.obj, (unsigned long)c.lo, (unsigned long)(c.hi - c.lo), c.pc, (unsigned long long)atomic_load(&g_lp_red)); }
+}
+static void lp_del(const void *obj) { pthread_mutex_lock(&g_lp_mu); int i = lp_find(obj); if (i >= 0) g_lp[i] = g_lp[--g_nlp]; pthread_mutex_unlock(&g_lp_mu); }
+static void h_nvnMemoryPoolFinalize(NVNmemoryPool *p);
 NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBuilder *b) {
     const pool_builder_t *s = (const pool_builder_t *)b; pool_t *o = (pool_t *)p;
+    const void *pc = __builtin_return_address(0);
+    // a) 同一个池对象没 Finalize 又 Initialize：NVN 语义是新池顶替旧池。按这个对象先注销旧登记（同 Finalize），再登记新的；
+    //   魔数是 POOL 但对象不在活池表里（游戏拷了一份池对象 / 垃圾恰好是魔数）不动：那份字段属于别的池，注销会删到别人
+    if (o->magic == MAGIC('P', 'O', 'O', 'L')) {
+        pthread_mutex_lock(&g_lp_mu); int live = lp_find(p) >= 0; const void *opc = live ? g_lp[lp_find(p)].pc : NULL; pthread_mutex_unlock(&g_lp_mu);
+        if (lp_say()) LOG("【红】 MemoryPoolInitialize: 池对象 %p 没 Finalize 又 Initialize（旧存储 %p+%#llx flags=%#x 来源 %p；新存储 %p+%#llx 来源 %p）：%s（遗留池第 %llu 条）",
+                          (void *)p, (void *)o->mem, (unsigned long long)o->size, o->flags, opc, (void *)s->mem, (unsigned long long)s->size, pc,
+                          live ? "按同一对象先注销旧登记再登记新的" : "对象不在活池表里，旧字段不当成它的登记、不注销", (unsigned long long)atomic_load(&g_lp_red));
+        if (live) h_nvnMemoryPoolFinalize(p);
+    }
     o->magic = MAGIC('P', 'O', 'O', 'L'); o->flags = s->flags; o->mem = s->mem; o->size = s->size; o->nvmap = ((const pool_builder_x *)b)->native;   // native：构建器给的 nvmap 句柄（SetNativeHandleNVX），MemoryPoolGetNativeHandleNVX 回它
     ((pool_x *)p)->bl_va = ((const pool_builder_x *)b)->res_bl; ((pool_x *)p)->sp_va = ((const pool_builder_x *)b)->res_sp;   // 预留的块线性 / 特殊映射地址：只读回（MemoryPoolGet{BlockLinear,Special}AddressNVX）
     if (((const pool_builder_x *)b)->native) LOG("【红】 MemoryPoolInitialize: 池 %p 由 nvmap 句柄 %d 建（SetNativeHandleNVX）：本层不导入 nvmap 内存，池没有存储", (void *)p, ((const pool_builder_x *)b)->native);
@@ -523,12 +570,13 @@ NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBu
     else if (o->mem) {
 #if defined(__ANDROID__) || defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
         if (nvn_be_pool_add_typed && !(o->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && !o->nvmap)
-            nvn_be_pool_add_typed(o->mem, o->size, o->flags);
+            nvn_be_pool_add_typed(p, o->mem, o->size, o->flags);
         else
 #endif
-            nvn_be_pool_add(o->mem, o->size);
+            nvn_be_pool_add_obj(p, o->mem, o->size);
         nvn_dirty_add_range(o->mem, o->size);
     }
+    lp_add(p, o->mem && !(o->flags & 0x200) ? (uintptr_t)o->mem : 0, o->mem && !(o->flags & 0x200) ? (uintptr_t)o->mem + o->size : 0, pc);
     if (!o->mem && !(o->flags & 0x200)) LOG("【红】 MemoryPoolInitialize: non-virtual pool has no storage flags=%#x size=%#llx", o->flags, o->size);
     // Switch 2（NVN2）：池建在 gsv GPU 可访问内存上，那段内存的 GPU 虚拟地址就是它的 CPU 虚拟地址，缓冲区地址 = 存储的 CPU 地址；游戏会拿 GetBufferAddress 的结果加偏移直接用 CPU 读写
     //   （#351：给窗口地址时 CPU 读 0xC086D00000 一带非法地址崩）。所以 NVN2 不另分窗口地址，pool_ga 回存储地址，nvn_ga2ca 对它原样过。窗口只给 Switch 1（大页对齐语义，见上）
@@ -540,10 +588,11 @@ NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBu
 static void cmdshadow_pool_gone(const uint8_t *mem, size_t n);   // command buffer section: recordings in the pool's memory are released
 // 先核魔数（审计 P1-190，同 #25 缓冲收尾）：游戏可能 Finalize 没 Initialize 过 / 已 Finalize 过的池，那时 gva / mem / flags 是垃圾或已释放，不能用
 NVN(nvnMemoryPoolFinalize, void, NVNmemoryPool *p) { if (((pool_t *)p)->magic != MAGIC('P', 'O', 'O', 'L')) return;
+    lp_del(p);
     if (((pool_t *)p)->gva) { gva_free(((pool_t *)p)->gva); ((pool_t *)p)->gva = 0; }
     if (((pool_t *)p)->flags & 0x200) vpool_release((pool_t *)p);
     if (((pool_t *)p)->mem && !(((pool_t *)p)->flags & 0x200)) {   // A virtual pool's runs were registered and are dropped by vpool_release
- nvn_dirty_remove_range(((pool_t *)p)->mem); nvn_be_pool_del(((pool_t *)p)->mem); cmdshadow_pool_gone(((pool_t *)p)->mem, ((pool_t *)p)->size); } nvn_be_alias_drop_pool(p); ((pool_t *)p)->magic = 0; }
+ nvn_dirty_remove_range(((pool_t *)p)->mem); nvn_be_pool_del_obj(p, ((pool_t *)p)->mem); cmdshadow_pool_gone(((pool_t *)p)->mem, ((pool_t *)p)->size); } nvn_be_alias_drop_pool(p); ((pool_t *)p)->magic = 0; }
 static void ft_flush(const uint8_t *a, uint64_t n);
 // CPU_UNCACHED 池的刷新也照样发布、不做空操作（11-01 维护者定：按语义对齐，不按字面对齐）：真机上它是空操作，是因为真机 CPU 与 GPU 共享缓存语义、GPU 直接看得到 CPU 写；
 //   我方贴图在 Metal 侧另有一份，刷新是「CPU 写过这段」唯一的显式信号，照真机做成空操作会在关了脏页上传的配置里漏发布（贴图停在旧内容）
@@ -1901,13 +1950,26 @@ NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData 
 // 别的队列（GL 层）的栅栏：GPU 上让此后的 NVN 提交等它 / CPU 上等它（is_ext = 0：不是别的队列的栅栏）；定义在 nvnQueueSubmitCommands 前（要 g_sub_mu）
 static void sync_ext_queue_wait(const sync_t *s);
 static int sync_ext_wait(const sync_t *s, uint64_t timeout, int *is_ext);
-NVN(nvnSyncInitialize, NVNboolean, NVNsync *s, NVNdevice *d) { (void)d; *(sync_t *)s = (sync_t){MAGIC('S', 'Y', 'N', 'C'), 0, 0}; ((sync_x *)s)->rm = 0; return 1; }
+// 宿主迟到写被活表拦下的次数（nvn_obj.h sync_publish_gen）：在同步对象入口查，有新增就报一行红（前 8 行），带来源——安卓玩家的卡上看得出是哪条路径
+static void nvn_sync_dropped_note(void) {
+    static const char *const src[SYNC_SRC_N] = {"队列栅栏（游戏线程当场）", "回放里录的栅栏（rp_exec）", "回放里录的栅栏（Metal 回放）", "跨队列欠着的栅栏"};
+    static _Atomic uint64_t seen[SYNC_SRC_N][2]; static _Atomic int said;
+    for (int k = 0; k < SYNC_SRC_N; k++) for (int w = 0; w < 2; w++) {
+        const uint64_t n = __atomic_load_n(&g_sync_dropped[k][w], __ATOMIC_RELAXED), o = atomic_exchange(&seen[k][w], n);
+        if (n > o && atomic_fetch_add(&said, 1) < 8)
+            LOG("【红】 宿主要往%s的同步对象发布栅栏，已拦下不写（来源：%s，累计 %llu 次）：游戏已不再拥有这个对象，写进去会改坏别的数据（#3265）",
+                w ? "同一地址已重新初始化" : "已 Finalize", src[k], (unsigned long long)n);
+    }
+}
+NVN(nvnSyncInitialize, NVNboolean, NVNsync *s, NVNdevice *d) {
+    (void)d; nvn_sync_dropped_note(); *(sync_t *)s = (sync_t){MAGIC('S', 'Y', 'N', 'C'), 0, 0}; ((sync_x *)s)->rm = 0; sync_reg(s); return 1;
+}
 // S2Arm (10-30, Metroid Dread, census c1029c: "NVN address lookup of an unknown name: nvnSyncInitializeFromNvRmSyncNVX", then a crash in subsdk0 on the null it got): a sync made from
 //   another engine's NvRmSync (on the Switch a host1x syncpoint fence, e.g. the video decoder's). Here those engines are Ryujinx services that finish on the CPU before they hand the
 //   fence over, so the sync starts signaled (fenced at 0: nvnSyncWait / QueueWaitSync return at once). The third argument is the NvRmSync; its layout is not used. First call logged
 NVN_NOPROTO(nvnSyncInitializeFromNvRmSyncNVX, NVNboolean, NVNsync *s, NVNdevice *d, const void *rm) {
     (void)d; static int once; if (!once++) { uint32_t w[2] = {0, 0}; if (rm) memcpy(w, rm, sizeof w); LOG("[nvn] SyncInitializeFromNvRmSyncNVX: first call, NvRmSync words %#x %#x; the sync starts signaled", w[0], w[1]); }
-    *(sync_t *)s = (sync_t){MAGIC('S', 'Y', 'N', 'C'), 0, 0}; ((sync_x *)s)->rm = NVN_SYNC_RM; sync_publish((sync_t *)s, 0);   // rm：真机置类型 5（20.5 0x4d0720），Sync{Get,Set}SyncpointsNVX 只认它
+    *(sync_t *)s = (sync_t){MAGIC('S', 'Y', 'N', 'C'), 0, 0}; ((sync_x *)s)->rm = NVN_SYNC_RM; sync_reg(s); sync_publish((sync_t *)s, 0);   // rm：真机置类型 5（20.5 0x4d0720），Sync{Get,Set}SyncpointsNVX 只认它
     return 1;
 }
 // S2Arm (10-31, 直连缺陷表第 4 名：蓝精灵 Dreams、塞尔达传说 智慧的再现、密特罗德 Dread，「NVN address lookup of an unknown name: nvnSyncGetNvRmSyncNVX」):
@@ -1925,13 +1987,14 @@ NVN_NOPROTO(nvnSyncGetNvRmSyncNVX, NVNboolean, const NVNsync *s, void *rm) {
     static int once; if (!once++) LOG("[nvn] SyncGetNvRmSyncNVX: first call (fence %llu%s); exported as the invalid syncpoint (already signaled)", (unsigned long long)fence, has ? "" : ", none yet");
     return 1;
 }
-NVN(nvnSyncFinalize, void, NVNsync *s) { ((sync_t *)s)->magic = 0; }
+// 摘出活表（nvn_obj.h）：此后宿主任何迟到写都拦下；跨队列欠表里还挂着它的一并撤掉（不然同一地址再初始化后，等待会把旧欠账当成新对象的）
+NVN(nvnSyncFinalize, void, NVNsync *s) { sync_unreg(s); nvn_be_xq_sync_forget(s); ((sync_t *)s)->magic = 0; nvn_sync_dropped_note(); }
 NVN(nvnSyncSetDebugLabel, void, NVNsync *s, const char *l) { (void)s; (void)l; }
 // Fence = "all commands previously submitted to the queue have completed": record the fence value of the most recent submit
 static void xq_lock(void), xq_unlock(void);   // 提交锁 g_sub_mu（定义在 nvnQueueSubmitCommands 前）
 // 这条队列有停在跨队列等待上的工作（nvn_mtl.m nvn_xqueue.inc）时，栅栏要等那部分回放提交后才算：欠着，由后端回放那部分时发布
 NVN(nvnQueueFenceSync, void, NVNqueue *q, NVNsync *s, NVNsyncCondition c, int f) {
-    (void)c; (void)f; xq_lock(); int owed = nvn_be_xq_fence(q, s); if (!owed) sync_publish((sync_t *)s, nvn_be_queue_fence(q)); xq_unlock();
+    (void)c; (void)f; xq_lock(); int owed = nvn_be_xq_fence(q, s); if (!owed) sync_publish_gen((sync_t *)s, SYNC_GEN_NOW, nvn_be_queue_fence(q), NULL, 0, SYNC_SRC_QUEUE); xq_unlock();
 }
 // A sync object that was never fenced waits until timeout, as on a real device; a fenced one is released only after the GPU has actually completed up to that fence value
 // A GPU-side wait on a sync: the host has a single Metal queue that executes submissions in order, so commands before the fence are always done first and nothing needs waiting. A sync not fenced yet (fenced later by another thread) is not waited for here; logged once
@@ -2129,7 +2192,7 @@ static void used_set(cmd_t *o, uint64_t v) { __atomic_store_n(&o->used, v, __ATO
 #define DEV_STATE 8
 static const uint16_t g_dev_bytes[OP_COUNT_] = {
     [OP_END] = 8, [OP_CALL] = 16, [OP_SET_RT] = 96, [OP_BIND_PROGRAM] = 64, [OP_BIND_TEX1] = 24, [OP_DRAW] = 32, [OP_DRAW_IDX] = 48, [OP_DRAW_TEX] = 64,
-    [OP_DISPATCH] = 48, [OP_COPY_B2T] = 64, [OP_COPY_T2B] = 64, [OP_COPY_T2T] = 64, [OP_CLEAR_TEX] = 48, [OP_SET_TEX_POOL] = DEV_CTL, [OP_SET_SAMP_POOL] = DEV_CTL, [OP_BIND_STATE] = DEV_STATE,
+    [OP_DISPATCH] = 48, [OP_FENCE_SYNC] = 16, [OP_COPY_B2T] = 64, [OP_COPY_T2B] = 64, [OP_COPY_T2T] = 64, [OP_CLEAR_TEX] = 48, [OP_SET_TEX_POOL] = DEV_CTL, [OP_SET_SAMP_POOL] = DEV_CTL, [OP_BIND_STATE] = DEV_STATE,
 };
 // 按入口取驱动真值的记录（带索引绘制、DrawMeshTasks、NVN2 的顶点属性 / 顶点流状态；DEV_EXACT 包住那一条记录）不走上表的估算：入口在录这一条前设好 op 与字节，录完清零（0 = 查表）
 static __thread uint32_t t_dev_op, t_dev_bytes;
@@ -2912,7 +2975,9 @@ NVN(nvnCommandBufferSignalEvent, void, NVNcommandBuffer *c, const NVNevent *e, N
 // A fence recorded in a command buffer: the replay fences the sync with the submission that reaches this point (OP_FENCE_SYNC). Unreal Engine's NVN RHI fences its command buffers this way (Octopath Traveler 0); Pokémon Legends: Z-A fences once a frame this way and waits on it
 NVN(nvnCommandBufferFenceSync, void, NVNcommandBuffer *c, NVNsync *s, NVNsyncCondition cond, int flags) {
     (void)cond; (void)flags;
-    uint8_t *p = cmd_alloc(CB(c), OP_FENCE_SYNC, 16); memcpy(p + 8, &s, 8);
+    // 记录 {同步对象, 录时的活表代号}（nvn_obj.h sync_publish_gen）：回放发布时代号对不上（已 Finalize / 同址重新初始化）就不写。
+    //   记录 24 字节，占游戏命令内存仍按 16 计（g_dev_bytes），与加代号前一致
+    uint8_t *p = cmd_alloc(CB(c), OP_FENCE_SYNC, 24); memcpy(p + 8, &s, 8); const uint64_t g = sync_gen(s); memcpy(p + 16, &g, 8);
 }
 NVN(nvnCommandBufferResetCounter, void, NVNcommandBuffer *c, NVNcounterType t) {
     uint8_t *p = cmd_alloc(CB(c), OP_RESET_COUNTER, 16); uint64_t tt = t; memcpy(p + 8, &tt, 8);
@@ -3550,7 +3615,7 @@ NVN_NOPROTO(nvnSyncInitializeFromFencedGLSync, NVNboolean, NVNsync *s, NVNdevice
     (void)d; void *ev; uint64_t v; int committed;
     if (!s || !gl_sync_event((uint64_t)(uintptr_t)glsync, &ev, &v, &committed)) { if (status) *status = NVN_SYNC_WAIT_RESULT_FAILED; LOG("【红】 nvnSyncInitializeFromFencedGLSync: GL sync %p is not a GL sync object", glsync); return 0; }
     if (!committed) { static int once; if (!once++) LOG("【红】 nvnSyncInitializeFromFencedGLSync: the GL fence is not flushed yet (no glFlush); NVN waits until GL's next submit"); }
-    *(sync_t *)s = (sync_t){MAGIC('S', 'Y', 'N', 'C'), 0, 0, NULL, 0}; ((sync_x *)s)->rm = 0; sync_publish_ext((sync_t *)s, 0, ev, v);
+    *(sync_t *)s = (sync_t){MAGIC('S', 'Y', 'N', 'C'), 0, 0, NULL, 0}; ((sync_x *)s)->rm = 0; sync_reg(s); sync_publish_ext((sync_t *)s, 0, ev, v);
     if (status) *status = nvn_be_event_wait(ev, v, 0) ? NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
     return 1;
 }
@@ -4284,7 +4349,7 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
         atomic_fetch_add_explicit(&g_acq_cnt[1], 1, memory_order_relaxed);
         { static _Atomic uint64_t bn; uint64_t bk = atomic_fetch_add(&bn, 1) + 1;
           if (bk <= 8 || !(bk & (bk - 1))) LOG("[nvn] WindowAcquireTexture：非出帧线程借一帧，立即交出图 %d（%s），累计 %llu 次", *idx, sh && *idx == sh - 1 ? "是屏上那张" : "不在屏上", (unsigned long long)bk); }
-        if (s) sync_publish((sync_t *)s, nvn_be_last_fence());
+        if (s) sync_publish_gen((sync_t *)s, SYNC_GEN_NOW, nvn_be_last_fence(), NULL, 0, SYNC_SRC_QUEUE);
         return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS;
     }
     {   // #141（伊苏 8 闪退）：真机只交已归还的图——最近一次呈现的那张还在屏上（等下一次呈现翻走才归还），绝不会被取到。
@@ -4360,7 +4425,7 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
     // The previous present of this texture has not yet been processed by the present thread (display cannot keep up, a whole swapchain round behind): wait for it to be returned, then hand it to the game to draw
     uint64_t tk = *idx < 4 ? o->ticket[*idx] : 0;
     if (tk) { uint64_t w0 = now_ns(); nvn_be_present_wait(tk); g_pq_wait_ns += now_ns() - w0; }
-    if (s) sync_publish((sync_t *)s, nvn_be_last_fence());   // The swapchain texture becomes available once the commits before this point have completed
+    if (s) sync_publish_gen((sync_t *)s, SYNC_GEN_NOW, nvn_be_last_fence(), NULL, 0, SYNC_SRC_QUEUE);   // The swapchain texture becomes available once the commits before this point have completed
     if (!g_fs_start) { g_fs_start = now_ns(); g_fs_wait = pace_ns; }   // the frame starts when the first acquire after a present returns: on a display-link tick when on time
     return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS;
 }
@@ -5264,7 +5329,7 @@ NVN(nvnBufferInitialize, NVNboolean, NVNbuffer *buf, const NVNbufferBuilder *b) 
         uint64_t need = (uint64_t)bb->off + bb->size;
         LOG("【黄】 BufferInitialize: buffer object extends past the end of its pool (offset %#llx size %#llx pool %#llx); the pool's backing is extended to cover it", (unsigned long long)bb->off, (unsigned long long)bb->size, (unsigned long long)bb->pool->size);
         if (bb->pool->mem && !(bb->pool->flags & 0x200)) {
-            nvn_be_pool_cover(bb->pool->mem, bb->pool->size, need);
+            nvn_be_pool_cover(bb->pool, bb->pool->mem, bb->pool->size, need);
             if (bb->pool->gva && !gva_extend(bb->pool->gva, need)) LOG("【红】 BufferInitialize: the pool's GPU address range cannot grow to %#llx (the next pool's range starts too close): buffer addresses past the pool end stay unresolved", (unsigned long long)need);
         }
     }

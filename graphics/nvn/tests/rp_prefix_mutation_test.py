@@ -29,8 +29,8 @@ MUTANTS = [
      'if (0) rc_note(ad, 1);\n                break; }', 'RED P2-rc'),
     ('skip_defer 漏跳事件登记（回写账翻倍）', 'if (g_exec_skip_defer) break;   // 并行录制者：事件回写登记已由前缀走按流序做过',
      'if (0) break;   // 变异：不跳', 'RED P3-sub'),
-    ('前缀走漏掉段栅栏发布', 'memcpy(&s, a, 8); fsync_defer(s); break; }',   # 前缀走登记待发布，提交交后端后统一发布（rp_exec.c fsync_defer）
-     'memcpy(&s, a, 8); if (0) fsync_defer(s); break; }', 'RED P5-fence'),
+    ('前缀走漏掉段栅栏发布', 'memcpy(&sg, a + 8, 8); fsync_defer(s, (uint32_t)sg); break; }',   # 前缀走登记待发布（带代号），提交交后端后统一发布（rp_exec.c fsync_defer）
+     'memcpy(&sg, a + 8, 8); if (0) fsync_defer(s, (uint32_t)sg); break; }', 'RED P5-fence'),
 ]
 
 

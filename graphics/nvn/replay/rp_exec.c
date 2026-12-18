@@ -982,17 +982,19 @@ static void seg_cut(int next_occ) {
 //   回放走到就发布的话，游戏线程能在提交之前看到这个值去等，后端回「从未提交过」，前端按超时报给游戏
 //   （真机：虚幻 NVNRHI 无限等拿到 TIMEOUT_EXPIRED 即断言中止，红行全是「所等 = 最近提交 + 一格」）。
 //   只在回放线程（持提交锁）里读写：主回放与前缀走都在回放线程，并行录制者不碰（g_exec_skip_defer）
-static sync_t **g_fsync; static int g_nfsync, g_capfsync;
-static void fsync_publish(uint64_t f) { for (int i = 0; i < g_nfsync; i++) sync_publish(g_fsync[i], f); g_nfsync = 0; }
-static int fsync_pending(const sync_t *s) { for (int i = 0; i < g_nfsync; i++) if (g_fsync[i] == s) return 1; return 0; }
-static void fsync_defer(sync_t *s) {
-    if (!s || fsync_pending(s)) return;
+//   每项带录时的活表代号：真写时代号对不上（游戏已 Finalize / 同址重新初始化）不写（nvn_obj.h sync_publish_gen）
+typedef struct { sync_t *s; uint32_t gen; } fsync_t;
+static fsync_t *g_fsync; static int g_nfsync, g_capfsync;
+static void fsync_publish(uint64_t f) { for (int i = 0; i < g_nfsync; i++) sync_publish_gen(g_fsync[i].s, g_fsync[i].gen, f, NULL, 0, SYNC_SRC_REPLAY); g_nfsync = 0; }
+static int fsync_pending(const sync_t *s, uint32_t gen) { for (int i = 0; i < g_nfsync; i++) if (g_fsync[i].s == s && g_fsync[i].gen == gen) return 1; return 0; }
+static void fsync_defer(sync_t *s, uint32_t gen) {
+    if (!s || fsync_pending(s, gen)) return;
     if (g_nfsync == g_capfsync) {
-        const int cap = g_capfsync ? g_capfsync * 2 : 8; sync_t **n = realloc(g_fsync, (size_t)cap * sizeof *n);
-        if (!n) { red("%s", "栅栏同步待发布表扩不了：这个同步对象提交前就发布，游戏可能等到还没提交的值"); sync_publish(s, g_fence + SUB_STEP); return; }
+        const int cap = g_capfsync ? g_capfsync * 2 : 8; fsync_t *n = realloc(g_fsync, (size_t)cap * sizeof *n);
+        if (!n) { red("%s", "栅栏同步待发布表扩不了：这个同步对象提交前就发布，游戏可能等到还没提交的值"); sync_publish_gen(s, gen, g_fence + SUB_STEP, NULL, 0, SYNC_SRC_REPLAY); return; }
         g_fsync = n; g_capfsync = cap;
     }
-    g_fsync[g_nfsync++] = s;
+    g_fsync[g_nfsync].s = s; g_fsync[g_nfsync++].gen = gen;
 }
 // 弱链接[replay]：rp_tex_pre_tick
 void rp_tex_pre_tick(void) __attribute__((weak));
@@ -1800,12 +1802,12 @@ read_record:;
                 const sync_t *s; void *ev; uint64_t v;
                 memcpy(&s, a, sizeof s);
                 if (g_exec_skip_defer) break;   // 并行录制者：同步校验已由前缀走做过
-                if (!s || (!sync_published(s, NULL) && !fsync_pending(s))) nvn_unimpl("sync", "wait_sync_unpublished", p);   // 同一次提交里先录的栅栏：提交后才发布，队列内顺序照样成立
+                if (!s || (!sync_published(s, NULL) && !fsync_pending(s, sync_gen(s)))) nvn_unimpl("sync", "wait_sync_unpublished", p);   // 同一次提交里先录的栅栏：提交后才发布，队列内顺序照样成立
                 else if (sync_ext(s, &ev, &v)) nvn_unimpl("sync", "wait_sync_external", p);
                 // 已发布的 NVN 栅栏在同一后端队列上，之前的工作按提交顺序执行；无需 CPU 等待。
                 break;
             }
-            case OP_FENCE_SYNC: { sync_t *s; memcpy(&s, a, 8); if (!g_exec_skip_defer) fsync_defer(s); break; }   // 本次提交主段的栅栏值；并行录制者由前缀走发布
+            case OP_FENCE_SYNC: { sync_t *s; uint64_t sg; memcpy(&s, a, 8); memcpy(&sg, a + 8, 8); if (!g_exec_skip_defer) fsync_defer(s, (uint32_t)sg); break; }   // 本次提交主段的栅栏值；并行录制者由前缀走发布
             case OP_DISPATCH: {
                 const p_dispatch *dp = a; static int said;   // 调试开关 nvk_drawlog：头几次把它的输入列出来
                 if (said < 6 && nvn_plat_flag("nvk_drawlog", 0)) { said++; char b[700]; int o = snprintf(b, sizeof b, "计算派发 %dx%dx%d 间接 %#llx 着色器键 %02x%02x%02x%02x 有效 %d；", dp->x, dp->y, dp->z, (unsigned long long)dp->ind,
@@ -1985,9 +1987,9 @@ void rp_prefix_walk(const uint8_t *q) {
                 if (m & NVN_EV_WAIT) nvn_unimpl("op", "OP_SIGNAL_EVENT+WAIT", q);
                 else post_event(val, m, v);
                 break; }
-            case OP_FENCE_SYNC: { sync_t *s; memcpy(&s, a, 8); fsync_defer(s); break; }   // 同主回放：提交交后端之后发布
+            case OP_FENCE_SYNC: { sync_t *s; uint64_t sg; memcpy(&s, a, 8); memcpy(&sg, a + 8, 8); fsync_defer(s, (uint32_t)sg); break; }   // 同主回放：提交交后端之后发布
             case OP_WAIT_SYNC: { const sync_t *s; void *ev; uint64_t v; memcpy(&s, a, sizeof s);
-                if (!s || (!sync_published(s, NULL) && !fsync_pending(s))) nvn_unimpl("sync", "wait_sync_unpublished", q);
+                if (!s || (!sync_published(s, NULL) && !fsync_pending(s, sync_gen(s)))) nvn_unimpl("sync", "wait_sync_unpublished", q);
                 else if (sync_ext(s, &ev, &v)) nvn_unimpl("sync", "wait_sync_external", q);
                 break; }
             default: rp_state_op(h.op, a, h.size); break;   // 状态类处理；非状态类（绘制 / 通道 / 传输）返回 0 跳过

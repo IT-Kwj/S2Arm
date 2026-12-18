@@ -35,9 +35,11 @@ static void build(stream *s, tex_t *rt) {
     memcpy(r, &pv, 8);
     memcpy(r + 8, &m, 4);
     memcpy(r + 12, &v, 4);
-    r = put(s, OP_FENCE_SYNC, 8);
+    r = put(s, OP_FENCE_SYNC, 16);   // {同步对象, 活表代号}：夹具的同步对象视为已 nvnSyncInitialize
     sync_t *ps = &g_sy;
+    const uint64_t sg = sync_reg(ps);
     memcpy(r, &ps, 8);
+    memcpy(r + 8, &sg, 8);
     r = put(s, OP_WAIT_SYNC, 8);
     memcpy(r, &ps, 8);
     put_set_rt_n(s, cs, 1, NULL);

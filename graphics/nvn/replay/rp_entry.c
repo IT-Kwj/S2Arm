@@ -36,7 +36,7 @@ void mtl_init(void) {}
 // 池表按需增长（锁内翻倍 realloc）：原先固定 4096 项，真机走开阔地约 5 分钟池数就过 4096，之后新池不登记、落在里面的顶点 / 常量 / 存储缓冲
 //   绘制全被丢（S2Harmony 1b91dea4c 读数）。读写这张表的只有锁内路径（pool_find_locked、加池 / 删池 / 扩池）；无锁快路与线程备忘只读自己记下的副本，
 //   从不解引用表本身，所以锁内换数组是安全的。
-typedef struct { const uint8_t *mem; uint64_t size; } pool_ent;
+typedef struct { const uint8_t *mem; uint64_t size; const void *own; } pool_ent;   // own：登记它的游戏池对象（nvnMemoryPoolInitialize，按对象注销）；NULL = 宿主自己登记的（虚拟池段、视频池、帧录），按起点注销
 static pool_ent *g_pool;
 static uint64_t *g_pool_maxend;   // prefix max of pool end addresses (ranges may nest; prunes the walk-back)
 // 同一片客体内存只认一个池（与 Metal 端「同一片只建一个缓冲对象」同一条规矩，docs/对照_iOS回放层语义.md 4.6）：
@@ -177,7 +177,7 @@ void rp_pool_overlap_stats(uint64_t out[6]) {
     out[5] = atomic_load_explicit(&g_pool_part_hit, memory_order_relaxed);
 }
 // 池表变化后：嵌套 / 部分重叠池数到了新高（前 8 次与 2 的幂）就打一行，局里不开任何开关也能看到（caller 不持 g_mu）
-static void pool_overlap_report(uint64_t nest_n, uint64_t nest_b, uint64_t part_n, uint64_t part_b) {
+static void pool_overlap_report(uint64_t nest_n, uint64_t nest_b, uint64_t part_n, uint64_t part_b, const pool_ent *in, const pool_ent *out) {
     static uint64_t peak_nest, peak_part;
     static pthread_mutex_t rmu = PTHREAD_MUTEX_INITIALIZER;
     int say = 0;
@@ -186,15 +186,19 @@ static void pool_overlap_report(uint64_t nest_n, uint64_t nest_b, uint64_t part_
     if (part_n > peak_part) { peak_part = part_n; if (part_n <= 8 || !(part_n & (part_n - 1))) say = 1; }
     pthread_mutex_unlock(&rmu);
     if (!say) return;
-    char b[256];
-    snprintf(b, sizeof b, "[池重叠] 嵌套 %llu 个（%llu KB，只认外层池）、部分重叠 %llu 个（交叠 %llu KB）；累计改答外层 %llu 次、两个外层池都盖住 %llu 次",
+    char b[512];
+    int k = snprintf(b, sizeof b, "[池重叠] 嵌套 %llu 个（%llu KB，只认外层池）、部分重叠 %llu 个（交叠 %llu KB）；累计改答外层 %llu 次、两个外层池都盖住 %llu 次",
              (unsigned long long)nest_n, (unsigned long long)(nest_b >> 10), (unsigned long long)part_n, (unsigned long long)(part_b >> 10),
              (unsigned long long)atomic_load_explicit(&g_pool_redirect, memory_order_relaxed),
              (unsigned long long)atomic_load_explicit(&g_pool_part_hit, memory_order_relaxed));
+    // 这次登记造成的那一对（内层 / 外层各自的起点、大小、登记它的游戏池对象，0 = 宿主自己登记的）：遗留池盖住新池时据此认出是哪两个
+    if (in && out && k > 0 && (size_t)k < sizeof b)
+        snprintf(b + k, sizeof b - (size_t)k, "；这次：内层 %p+%#llx（对象 %p）在外层 %p+%#llx（对象 %p）里", (const void *)in->mem, (unsigned long long)in->size, in->own,
+                 (const void *)out->mem, (unsigned long long)out->size, out->own);
     nvn_plat_log(NVN_PLAT_LOG_INFO, "pool", b);
 }
 #define POOL_OV_SNAP(v) const uint64_t v##_nn = g_pool_ov.nest_n, v##_nb = g_pool_ov.nest_b, v##_pn = g_pool_ov.part_n, v##_pb = g_pool_ov.part_b
-#define POOL_OV_SAY(v) pool_overlap_report(v##_nn, v##_nb, v##_pn, v##_pb)
+#define POOL_OV_SAY(v) pool_overlap_report(v##_nn, v##_nb, v##_pn, v##_pb, NULL, NULL)
 static int pool_find_locked(uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size) {
     int lo = 0, hi = g_npool - 1, cand = -1;
     while (lo <= hi) { int mid = (lo + hi) / 2; if ((uint64_t)(uintptr_t)g_pool[mid].mem <= addr) { cand = mid; lo = mid + 1; } else hi = mid - 1; }
@@ -270,19 +274,28 @@ void nvn_vk_buf_pre_pool_invalidate(const void *, uint64_t) __attribute__((weak)
 void nvn_vk_buf_pre_pool_del(const void *) __attribute__((weak));
 #endif
 
-static void pool_add(const void *mem, uint64_t size, uint32_t flags, int typed) {
+static void pool_add(const void *own, const void *mem, uint64_t size, uint32_t flags, int typed) {
     (void)flags;
     (void)typed;
     if (!mem || !size) return;
+    int pin = -1, pout = -1; pool_ent pair[2];
     pthread_mutex_lock(&g_mu);
     if (pool_reserve_locked()) {
         uint64_t b = (uint64_t)(uintptr_t)mem;
         int at = g_npool;
         for (int i = 0; i < g_npool; i++) if ((uint64_t)(uintptr_t)g_pool[i].mem > b) { at = i; break; }
         if (at != g_npool) memmove(&g_pool[at + 1], &g_pool[at], (size_t)(g_npool - at) * sizeof g_pool[0]);
-        g_pool[at] = (__typeof__(g_pool[0])){mem, size};
+        g_pool[at] = (__typeof__(g_pool[0])){mem, size, own};
         g_npool++;
         pool_maxend_recompute();
+        // 新池成了内层（被别的池整段包住），或它包住了别的池：记下这一对，交给 [池重叠] 那行
+        for (int j = 0; j < g_npool && pin < 0; j++) {
+            if (j == at) continue;
+            const uint64_t jb = (uint64_t)(uintptr_t)g_pool[j].mem, je = jb + g_pool[j].size;
+            if (g_pool_inner[at] && jb <= b && je >= b + size) { pin = at; pout = j; }
+            else if (g_pool_inner[j] && jb >= b && je <= b + size) { pin = j; pout = at; }
+        }
+        if (pin >= 0) { pair[0] = g_pool[pin]; pair[1] = g_pool[pout]; }
 #if defined(__ANDROID__) || defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
         if (nvn_vk_buf_pre_enabled && nvn_vk_buf_pre_enabled()) {
             nvn_vk_buf_pre_pool_invalidate(mem, size);
@@ -305,21 +318,23 @@ static void pool_add(const void *mem, uint64_t size, uint32_t flags, int typed) 
     else { pthread_mutex_unlock(&g_mu); nvn_unimpl("limit", "pool_table_alloc_failed", mem); return; }
     POOL_OV_SNAP(ov);
     pthread_mutex_unlock(&g_mu);
-    POOL_OV_SAY(ov);
+    pool_overlap_report(ov_nn, ov_nb, ov_pn, ov_pb, pin >= 0 ? &pair[0] : NULL, pin >= 0 ? &pair[1] : NULL);
 }
-void nvn_be_pool_add(const void *mem, uint64_t size) { pool_add(mem, size, 0, 0); }
+void nvn_be_pool_add(const void *mem, uint64_t size) { pool_add(NULL, mem, size, 0, 0); }
+// 游戏的池（nvnMemoryPoolInitialize）按池对象登记、按对象注销（nvn_be_pool_del_obj）：同起点的两个池注销时不会删错那一条
+void nvn_be_pool_add_obj(const void *obj, const void *mem, uint64_t size) { pool_add(obj, mem, size, 0, 0); }
 #if defined(__ANDROID__) || defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
-void nvn_be_pool_add_typed(const void *mem, uint64_t size, uint32_t flags) { pool_add(mem, size, flags, 1); }
+void nvn_be_pool_add_typed(const void *obj, const void *mem, uint64_t size, uint32_t flags) { pool_add(obj, mem, size, flags, 1); }
 #endif
 
 // 池上伸出池尾的缓冲对象（D-6VG6，同 nvn_mtl.m nvn_be_pool_cover）：把这个池在本后端的登记扩到 [mem, mem + need)，越过池尾的访问落在池存储之后同一处内存（真机语义）。
-//   本表注销只删第一个同起点的条目，所以原地加长那一条，不另登记。池尾之后那段须整段映射着（mincore 每页都认），否则不扩、记一笔（读写会 SIGSEGV）
-void nvn_be_pool_cover(const void *mem, uint64_t size, uint64_t need) {
+//   原地加长这个池对象登记的那一条（obj 认条目，同起点的别的池不动），不另登记。池尾之后那段须整段映射着（mincore 每页都认），否则不扩、记一笔（读写会 SIGSEGV）
+void nvn_be_pool_cover(const void *obj, const void *mem, uint64_t size, uint64_t need) {
     if (!mem || need <= size) return;
     uintptr_t pg = (uintptr_t)getpagesize(), a = ((uintptr_t)mem + size) & ~(pg - 1), e = ((uintptr_t)mem + need + pg - 1) & ~(pg - 1);
     for (uintptr_t p = a; p < e; p += pg) { unsigned char v[1]; if (mincore((void *)p, pg, (void *)v)) { nvn_unimpl("limit", "pool_cover_tail_unmapped", mem); return; } }
     pthread_mutex_lock(&g_mu);
-    for (int i = 0; i < g_npool; i++) if (g_pool[i].mem == mem) {
+    for (int i = 0; i < g_npool; i++) if (g_pool[i].own == obj && g_pool[i].mem == mem) {
         if (g_pool[i].size < need) {
             g_pool[i].size = need;
             pool_maxend_recompute();
@@ -333,9 +348,10 @@ void nvn_be_pool_cover(const void *mem, uint64_t size, uint64_t need) {
     pthread_mutex_unlock(&g_mu);
     POOL_OV_SAY(ov);
 }
-void nvn_be_pool_del(const void *mem) {
+// 注销：own 非空按池对象认（游戏池），空按起点认宿主自己登记的那条（只在 own 为空的条目里找，不会删到游戏池）
+static void pool_del(const void *own, const void *mem) {
     pthread_mutex_lock(&g_mu);
-    for (int i = 0; i < g_npool; i++) if (g_pool[i].mem == mem) {
+    for (int i = 0; i < g_npool; i++) if (g_pool[i].own == own && g_pool[i].mem == mem) {
         memmove(&g_pool[i], &g_pool[i + 1], (size_t)(g_npool - i - 1) * sizeof g_pool[0]);
         g_npool--;
 #if defined(__ANDROID__) || defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
@@ -347,6 +363,8 @@ void nvn_be_pool_del(const void *mem) {
     pthread_mutex_unlock(&g_mu);
     rp_buf_pool_gone(mem);
 }
+void nvn_be_pool_del(const void *mem) { pool_del(NULL, mem); }
+void nvn_be_pool_del_obj(const void *obj, const void *mem) { pool_del(obj, mem); }
 int nvn_be_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off) {
     const uint8_t *mem = NULL; uint64_t size = 0;
     pool_tls *const t = pool_tls_cur();
@@ -539,6 +557,7 @@ void nvn_be_event_written(volatile uint32_t *val) { (void)val; }
 void nvn_be_event_gpu_recorded(volatile uint32_t *val) { (void)val; }
 void nvn_be_xq_flush(void *q, const char *why) { (void)q; (void)why; }
 int nvn_be_xq_fence(void *q, void *s) { (void)q; (void)s; return 0; }
+void nvn_be_xq_sync_forget(const void *s) { (void)s; }
 int nvn_be_xq_owed(const void *s, void **q) { (void)s; (void)q; return 0; }
 int nvn_be_xq_owed_wait(const void *s, uint64_t ns) { (void)s; (void)ns; return 1; }
 void nvn_be_xq_wait_queue(void *q, void *owner) { (void)q; (void)owner; }

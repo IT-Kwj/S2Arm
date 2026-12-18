@@ -2,7 +2,9 @@
 // Objects are stored in place in the NVN object memory allocated by the game, with size not exceeding the reserved size in nvn.h (FITS static assertion).
 // State objects (Blend / Color / ... 4–0x18 bytes) are small structs the game copies by value; their layout is packed in place with bit-fields.
 #pragma once
+#include <pthread.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include "nvn.h"
 #include "nvn_tex.h"
@@ -89,6 +91,7 @@ typedef struct { uint32_t magic, nstage; NVNshaderData sd[6]; uint64_t serial; }
 
 // ext_ev / ext_val：来自别的队列的栅栏（nvnSyncInitializeFromFencedGLSync：GL 层的共享事件与提交序号）；NULL = 普通 NVN 栅栏
 typedef struct { uint32_t magic, fenced; uint64_t fence; void *ext_ev; uint64_t ext_val; } sync_t;   FITS(sync_t, NVNsync);
+#define SYNC_MAGIC MAGIC('S', 'Y', 'N', 'C')
 // Publish fence then fenced. A plain store of fenced first lets another core observe "done" while fence is still 0;
 // nvn_be_wait(0) returns immediately because the completed counter starts at 0. Release on fenced pairs with the acquire in sync_published.
 static inline void sync_publish_ext(sync_t *s, uint64_t fence, void *ev, uint64_t v) {
@@ -97,6 +100,67 @@ static inline void sync_publish_ext(sync_t *s, uint64_t fence, void *ev, uint64_
     __atomic_store_n(&s->fenced, 1u, __ATOMIC_RELEASE);
 }
 static inline void sync_publish(sync_t *s, uint64_t fence) { sync_publish_ext(s, fence, NULL, 0); }   // 重新围栏：别的队列的栅栏作废
+// ---- 宿主侧同步对象活表（#3265 / D-7S5W）：地址 → 代号。宿主所有「迟到写」都先查它，不读客体内存判活。
+//   病：宿主延后发布（回放里录的 OP_FENCE_SYNC、跨队列欠着的栅栏）拿的是游戏的指针；游戏 nvnSyncFinalize 并释放之后再写，写的是别人的内存——
+//   0x40 字节堆块 +4 被写 u32 1（fenced），那块正在 SDK 堆 TlsHeapCache 空闲链里，加密链指针高 32 位成 1，下一次取块崩。
+//   判客体里的 magic 不行：块释放后 +0 是堆写的加密指针（读的就是已释放内存），块又被分配成新同步对象时 magic 重新对上，旧发布会写到新对象上。
+//   做法：nvnSyncInitialize 登记（每次发新代号，从 1 起），nvnSyncFinalize 摘掉；录发布时记下当时的代号，真写时在表锁里核
+//   「地址还在表里、代号相同」才写，否则不写、计数（sync_pub_note 由 hle_nvn.c 报红）。查与写同在表锁里，对 Finalize 是原子的：
+//   Finalize 返回之后宿主不会再写这块。表与计数是弱定义，所有编进这个头的目标文件共用一份（两端同一机制）
+enum { SYNC_SRC_QUEUE, SYNC_SRC_REPLAY, SYNC_SRC_MTL, SYNC_SRC_XQ, SYNC_SRC_N };
+typedef struct { const void *a; uint32_t gen; } sync_slot_t;
+typedef struct sync_tab_s { pthread_mutex_t mu; sync_slot_t *t; uint32_t cap, n, gen; } sync_tab_t;
+__attribute__((weak)) sync_tab_t g_synct = {PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0, 0};
+__attribute__((weak)) uint64_t g_sync_dropped[SYNC_SRC_N][2];   // [来源][0 地址不在表里（已 Finalize）/ 1 代号对不上（同一地址已重新 Initialize）]；只经 __atomic 读写
+static inline uint32_t sync_slot_of(const void *a, uint32_t cap) { return (uint32_t)(((uint64_t)(uintptr_t)a * 0x9E3779B97F4A7C15ull) >> 32) & (cap - 1); }
+static inline sync_slot_t *sync_find_locked(const void *a) {
+    if (!g_synct.cap) return NULL;
+    for (uint32_t i = sync_slot_of(a, g_synct.cap);; i = (i + 1) & (g_synct.cap - 1)) { if (g_synct.t[i].a == a) return &g_synct.t[i]; if (!g_synct.t[i].a) return NULL; }
+}
+static inline void sync_put_locked(const void *a, uint32_t gen) {
+    for (uint32_t i = sync_slot_of(a, g_synct.cap);; i = (i + 1) & (g_synct.cap - 1)) if (!g_synct.t[i].a) { g_synct.t[i].a = a; g_synct.t[i].gen = gen; g_synct.n++; return; }
+}
+// nvnSyncInitialize（及其它初始化入口）：登记，回新代号（同一地址再登记 = 新对象，旧代号作废）。表扩不了 0：不登记，此后对它的发布都拦下并报红
+static inline uint32_t sync_reg(const void *a) {
+    pthread_mutex_lock(&g_synct.mu);
+    sync_slot_t *e = sync_find_locked(a);
+    if (!e && (g_synct.n + 1) * 2 > g_synct.cap) {   // 半满就扩一倍、全部重插
+        const uint32_t oc = g_synct.cap, nc = oc ? oc * 2 : 256; sync_slot_t *ot = g_synct.t, *nt = (sync_slot_t *)calloc(nc, sizeof *nt);
+        if (!nt) { pthread_mutex_unlock(&g_synct.mu); return 0; }
+        g_synct.t = nt; g_synct.cap = nc; g_synct.n = 0;
+        for (uint32_t i = 0; i < oc; i++) if (ot[i].a) sync_put_locked(ot[i].a, ot[i].gen);
+        free(ot);
+    }
+    uint32_t g = ++g_synct.gen; if (!g) g = ++g_synct.gen;   // 0 留给「不在表里」
+    if (e) e->gen = g; else sync_put_locked(a, g);
+    pthread_mutex_unlock(&g_synct.mu);
+    return g;
+}
+// nvnSyncFinalize：摘掉（后移删除，保持探测链）
+static inline void sync_unreg(const void *a) {
+    pthread_mutex_lock(&g_synct.mu);
+    sync_slot_t *e = sync_find_locked(a);
+    if (e) {
+        uint32_t i = (uint32_t)(e - g_synct.t); g_synct.t[i].a = NULL; g_synct.n--;
+        for (uint32_t j = (i + 1) & (g_synct.cap - 1); g_synct.t[j].a; j = (j + 1) & (g_synct.cap - 1)) {
+            const sync_slot_t x = g_synct.t[j]; g_synct.t[j].a = NULL; g_synct.n--; sync_put_locked(x.a, x.gen);
+        }
+    }
+    pthread_mutex_unlock(&g_synct.mu);
+}
+// 录发布时取当前代号（0 = 不在表里）
+static inline uint32_t sync_gen(const void *a) { pthread_mutex_lock(&g_synct.mu); const sync_slot_t *e = sync_find_locked(a); const uint32_t g = e ? e->gen : 0; pthread_mutex_unlock(&g_synct.mu); return g; }
+// 迟到写：地址在表里且代号 = gen 才写（gen = SYNC_GEN_NOW：游戏线程当场发布，只要求还在表里）。1 = 写了
+#define SYNC_GEN_NOW UINT32_MAX
+static inline int sync_publish_gen(sync_t *s, uint32_t gen, uint64_t fence, void *ev, uint64_t v, int src) {
+    pthread_mutex_lock(&g_synct.mu);
+    const sync_slot_t *e = sync_find_locked(s);
+    const int ok = e && gen && (gen == SYNC_GEN_NOW || e->gen == gen);
+    if (ok) sync_publish_ext(s, fence, ev, v);
+    pthread_mutex_unlock(&g_synct.mu);
+    if (!ok) __atomic_fetch_add(&g_sync_dropped[src][e != NULL], 1, __ATOMIC_RELAXED);
+    return ok;
+}
 // 已发布且是别的队列的栅栏：*ev / *v 给出要等的共享事件与值
 static inline int sync_ext(const sync_t *s, void **ev, uint64_t *v) {
     if (!__atomic_load_n(&s->fenced, __ATOMIC_ACQUIRE)) return 0;
