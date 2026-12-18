@@ -20,9 +20,20 @@ static int flag_override = 1;
 static pthread_mutex_t copy_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t copy_cv = PTHREAD_COND_INITIALIZER;
 static int copied_half, resume_copy;
-static _Thread_local unsigned actr_visits;
+static _Thread_local unsigned actr_visits, lookups;
+static int fast_override = -1, log_enabled, tear, remap, log_windows;
+static _Atomic int remap_phase;
 
-void rp_test_actr_visit(void) { actr_visits++; }
+void rp_test_normalized(void) {
+    if (!remap) return;
+    atomic_store(&remap_phase, 1);
+    while (atomic_load(&remap_phase) != 2) sched_yield();
+}
+
+void rp_test_actr_visit(void) {
+    actr_visits++;
+    if (tear) __atomic_fetch_add(&g_actr.seq, 2, __ATOMIC_RELEASE);
+}
 
 static uint64_t address(unsigned pool, size_t offset) {
     return (uintptr_t)pools[pool] + offset;
@@ -36,6 +47,7 @@ static void check(int ok, const char *why) {
 
 // 只替代池表和后端。本夹具经过生产代码的登记、发布、查询、锁外回写和池注销。
 int rp_pool_find(uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size) {
+    lookups++;
     for (unsigned i = 0; i < POOL_COUNT; i++) {
         const uint64_t base = address(i, 0);
         const uint64_t bytes = atomic_load_explicit(&pool_sizes[i], memory_order_acquire);
@@ -47,6 +59,8 @@ int rp_pool_find(uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *siz
     return 0;
 }
 int nvn_plat_flag(const char *name, int dflt) {
+    if (!strcmp(name, "nvk_buf_alias_fast")) return fast_override < 0 ? dflt : fast_override;
+    if (!strcmp(name, "nvk_buf_alias_fast_log")) return log_enabled;
     if (strcmp(name, "nvk_gwp_seq")) return dflt;
     if (flag_override != 1) return flag_override < 0 ? dflt : flag_override;
     // 两个读者都进入首次刷新再放行。测试同步不用 happens-before 掩盖旧缓存的竞争。
@@ -56,6 +70,10 @@ int nvn_plat_flag(const char *name, int dflt) {
 }
 void nvn_plat_log(int level, const char *cls, const char *msg) {
     (void)cls;
+    if (strstr(msg, "nvk_buf_alias_fast ")) {
+        check(log_enabled && !strcmp(msg, "nvk_buf_alias_fast hit=49152 fallback=16384 total=65536"), "负查计数窗口");
+        log_windows++;
+    }
     if (level == NVN_PLAT_LOG_RED) check(0, msg);
 }
 uint64_t nvn_unimpl(const char *cls, const char *name, const void *site) {
@@ -79,8 +97,8 @@ void nvn_gpu_buf_release(nvn_gpu_buf buf, nvn_gpu_retired_fn retired, void *user
 }
 uint8_t *nvn_gpu_buf_cpu(nvn_gpu_buf buf) { return (uint8_t *)buf; }
 void nvn_gpu_caps_get(nvn_gpu_caps *caps) { memset(caps, 0, sizeof *caps); }
-nvn_gpu_cmd rp_xfer_cmd(uint64_t *last) { (void)last; return NULL; }   // 跨对象拷贝（rp_buf.c xo_scan）用；本夹具不设别名，走不到
-void nvn_gpu_copy_buf(nvn_gpu_cmd cmd, nvn_gpu_buf src, uint64_t soff, nvn_gpu_buf dst, uint64_t doff, uint64_t bytes) {   // 跨对象拷贝（rp_buf.c xo_scan）：本夹具不设别名，走不到；照宿主内存拷
+nvn_gpu_cmd rp_xfer_cmd(uint64_t *last) { (void)last; return NULL; }   // 跨对象拷贝（rp_buf.c xo_scan）用；本夹具只查 pending，不发拷贝
+void nvn_gpu_copy_buf(nvn_gpu_cmd cmd, nvn_gpu_buf src, uint64_t soff, nvn_gpu_buf dst, uint64_t doff, uint64_t bytes) {   // 跨对象拷贝（rp_buf.c xo_scan）：本夹具只查 pending，不发拷贝；照宿主内存拷
     (void)cmd;
     memmove((uint8_t *)dst + doff, (const uint8_t *)src + soff, (size_t)bytes);
 }
@@ -140,9 +158,14 @@ static void *land(void *arg) {
     return NULL;
 }
 
+static int scan(uint64_t addr, uint64_t len) {
+    int clear;
+    return actr_any(addr, len, gwp_options() & GWP_SEQ, &clear);
+}
+
 static void expect_scan(uint64_t addr, uint64_t len, int any, unsigned visits, const char *why) {
     actr_visits = 0;
-    const int result = actr_any(addr, len);
+    const int result = scan(addr, len);
     if (result != any || actr_visits != visits)
         fprintf(stderr, "addr=%#llx len=%llu expected=%d/%u actual=%d/%u\n",
                 (unsigned long long)addr, (unsigned long long)len, any, visits, result, actr_visits);
@@ -238,7 +261,7 @@ static void reference_test(void) {
             len = lens[rnd() % 6];
             const uint64_t addrs[] = {lo, lo - 1, lo + 1, end, end - 1, lo - len, lo - len + 1, lo - len - 1, base + rnd() % 8192, rnd(), 0, UINT64_MAX};
             addr = addrs[rnd() % 12];
-            const int want = actr_ref(s, n, addr, len), got = actr_any(addr, len);
+            const int want = actr_ref(s, n, addr, len), got = scan(addr, len);
             if (got != want)
                 fprintf(stderr, "round=%d n=%d addr=%#llx len=%#llx want=%d got=%d\n", round, n, (unsigned long long)addr, (unsigned long long)len, want, got);
             check(got == want, "包络与有序区间筛查与逐池全扫一致");
@@ -248,6 +271,101 @@ static void reference_test(void) {
     }
     pthread_mutex_unlock(&g_bmu);
     printf("✓ actr 原实现参照：%llu 次查询与逐池全扫一致（相交 %llu、不相交 %llu）\n", cmp, hit, cmp - hit);
+}
+
+static void expect_query(uint64_t addr, int hit, unsigned slow, const char *why) {
+    lookups = 0;
+    const int result = rp_buf_gpu_pending(addr, WRITE_LEN);
+    check(result == hit && lookups == slow, why);
+}
+
+static void *remap_writer(void *arg) {
+    (void)arg;
+    while (atomic_load(&remap_phase) != 1) sched_yield();
+    check(rp_buf_alias_set(address(CHURN, OLD_OFF), WRITE_LEN, address(ANCHOR, OLD_OFF)), "并发重映射");
+    atomic_store(&remap_phase, 2);
+    return NULL;
+}
+
+static void alias_pending_test(void) {
+    const uint64_t virt = address(CHURN, OLD_OFF), phys = address(ANCHOR, OLD_OFF);
+    const uint64_t gap = address(REPLACED, OLD_OFF);
+    flag_override = 2;
+    rp_gwp_seq_test_reset();
+    const uint64_t id = note(ANCHOR, OLD_OFF);
+    check(rp_buf_alias_set(virt, WRITE_LEN, gap), "映射到无写入的池");
+    expect_query(gap, 0, 0, "双侧包络外默认不查池");
+    expect_query(virt, 0, 0, "归一化后在包络外不查池");
+    log_enabled = 1;
+    rp_gwp_seq_test_reset();
+    for (unsigned i = 0; i < 65536; i++) {
+        const int overlap = !(i % 4);
+        expect_query(overlap ? phys : gap, overlap, overlap, "新旧路径分母只含原先需要查池的查询");
+    }
+    check(log_windows == 1, "只输出一窗负查计数");
+    log_enabled = 0;
+    fast_override = 0;
+    rp_gwp_seq_test_reset();
+    expect_query(gap, 0, 1, "调试回退保留原查池路径");
+    fast_override = -1;
+    rp_gwp_seq_test_reset();
+    alias_seq_step();
+    expect_query(gap, 0, 1, "相等的奇数别名序号不能拒绝");
+    alias_seq_step();
+    __atomic_fetch_add(&g_actr.seq, 1, __ATOMIC_RELEASE);
+    expect_query(gap, 0, 1, "活动快照奇数必须查池");
+    __atomic_fetch_add(&g_actr.seq, 1, __ATOMIC_RELEASE);
+
+    pthread_t th;
+    remap = 1;
+    check(!pthread_create(&th, NULL, remap_writer, NULL), "启动重映射线程");
+    expect_query(virt, 1, 1, "归一化后换映射必须按新物理地址查池");
+    check(!pthread_join(th, NULL), "重映射线程收尾");
+    remap = 0;
+    expect_query(virt - 8, 1, 1, "物理写虚拟跨段读不能拒绝");
+    // 活跃池和映射保持不变，逐字节覆盖边界，比较原锁路和新路径。
+    for (unsigned pool = 0; pool < POOL_COUNT; pool++) {
+        for (int off = OLD_OFF - 32; off <= OLD_OFF + 32; off++) {
+            for (unsigned len = 1; len <= 64; len++) {
+                flag_override = 0;
+                rp_gwp_seq_test_reset();
+                const int exact = rp_buf_gpu_pending(address(pool, off), len);
+                flag_override = 2;
+                rp_gwp_seq_test_reset();
+                check(rp_buf_gpu_pending(address(pool, off), len) == exact, "稳定别名快照与锁路一致");
+            }
+        }
+    }
+    expect_query(virt - WRITE_LEN, 0, 0, "紧贴别名左界");
+    expect_query(virt + WRITE_LEN, 0, 0, "紧贴别名右界");
+    rp_buf_gpu_write_land(address(ANCHOR, 0), id, 0);
+
+    check(rp_buf_alias_set(virt, WRITE_LEN, 0), "撤映射");
+    const uint64_t vid = note(CHURN, OLD_OFF - 8);
+    check(rp_buf_alias_set(virt, WRITE_LEN, phys), "活跃池不变时新增映射");
+    expect_query(phys, 1, 1, "虚拟跨段写物理读不能拒绝");
+    check(rp_buf_alias_set(virt, WRITE_LEN, 0), "撤销写侧映射");
+    check(rp_buf_alias_set(address(REPLACED, NEW_OFF), WRITE_LEN, phys), "移动包络");
+    expect_query(phys, 0, 0, "包络移出活跃池恢复拒绝");
+    rp_buf_gpu_write_land(address(CHURN, 0), vid, 0);
+
+    note(ANCHOR, OLD_OFF);
+    static struct shadow extra[ACTR_N];
+    for (int i = 0; i < ACTR_N; i++) {
+        extra[i].mem = (const uint8_t *)(uintptr_t)(address(CHURN, 0) + 32 * i);
+        extra[i].size = 8;
+        act_add(&extra[i]);
+    }
+    expect_query(address(CHURN, NEW_OFF + 16), 0, 1, "活动表溢出必须查池");
+    for (int i = 1; i < ACTR_N; i++) act_del(&extra[i]);
+    check(rp_buf_alias_set(address(REPLACED, NEW_OFF), WRITE_LEN, 0), "撤销中间映射");
+    check(rp_buf_alias_set(address(CHURN, NEW_OFF), WRITE_LEN, phys), "包络位于两个活跃池以外");
+    expect_query(gap, 0, 0, "稳定快照的池间空洞");
+    tear = 1;
+    expect_query(gap, 0, 1, "读取途中活动序号改变必须查池");
+    tear = 0;
+    act_del(&extra[0]);
+    puts("✓ 别名负查：双向跨池、归一化中重映射、两侧边界、奇数与撕裂、溢出及回退");
 }
 
 int main(void) {
@@ -266,6 +384,8 @@ int main(void) {
     while (!copied_half) pthread_cond_wait(&copy_cv, &copy_mu);
     pthread_mutex_unlock(&copy_mu);
     check(pools[REPLACED][OLD_OFF] == 0xc7 && pools[REPLACED][OLD_OFF + WRITE_LEN - 1] == 0, "最后一次锁外回写只拷了一半");
+    check(rp_buf_alias_set(address(CHURN, OLD_OFF), WRITE_LEN, address(REPLACED, OLD_OFF)), "回写中建立别名");
+    expect_query(address(CHURN, OLD_OFF), 1, 1, "半落地别名读不能拒绝");
     expect_phase(2);
     pthread_mutex_lock(&copy_mu);
     resume_copy = 1;
@@ -274,6 +394,7 @@ int main(void) {
     check(pthread_join(land_thread, NULL) == 0, "回写线程收尾");
     check(pools[REPLACED][OLD_OFF + WRITE_LEN - 1] == 0xc7, "回写收尾字节已落地");
     expect_phase(3);   // 最后一笔回写完成，撤下活动池。
+    check(rp_buf_alias_set(address(CHURN, OLD_OFF), WRITE_LEN, 0), "回写后撤别名");
     note(REPLACED, OLD_OFF);
     expect_phase(4);
     atomic_store(&pool_sizes[REPLACED], 0);
@@ -297,20 +418,22 @@ int main(void) {
     pthread_mutex_lock(&g_bmu);
     const unsigned seq = __atomic_load_n(&g_actr.seq, __ATOMIC_RELAXED);
     __atomic_store_n(&g_actr.seq, seq + 1, __ATOMIC_RELAXED);
-    check(actr_any(address(ANCHOR, OLD_OFF), WRITE_LEN) == -1, "奇数快照必须回退");
-    check(actr_any(UINT64_MAX, 1) == -1, "包络外也必须校验发布序号");
+    check(scan(address(ANCHOR, OLD_OFF), WRITE_LEN) == -1, "奇数快照必须回退");
+    check(scan(UINT64_MAX, 1) == -1, "包络外也必须校验发布序号");
     __atomic_store_n(&g_actr.seq, seq + 2, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_bmu);
     check(__atomic_load_n(&rp_gwp_seq_hits, __ATOMIC_RELAXED) != 0, "已走到无锁快照");
     flag_override = 0;
     rp_gwp_seq_test_reset();
-    check(actr_any(address(ANCHOR, OLD_OFF), WRITE_LEN) == -1, "调试关闭必须走原锁路");
+    check(scan(address(ANCHOR, OLD_OFF), WRITE_LEN) == -1, "调试关闭必须走原锁路");
     check(pending(ANCHOR, OLD_OFF), "关闭时仍须命中已发布写入");
     flag_override = -1;
     rp_gwp_seq_test_reset();
-    check(actr_any(address(ANCHOR, OLD_OFF), WRITE_LEN) == -1, "宿主缺省仍关闭");
+    check(scan(address(ANCHOR, OLD_OFF), WRITE_LEN) == -1, "宿主缺省仍关闭");
     rp_buf_reset();
     envelope_test();
+    rp_buf_reset();
+    alias_pending_test();
     rp_buf_reset();
     reference_test();
     rp_buf_reset();

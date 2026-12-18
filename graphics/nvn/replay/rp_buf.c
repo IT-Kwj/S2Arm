@@ -120,6 +120,7 @@ static struct {
     unsigned seq;
     int n;   // -1 = 一律相交
     uint64_t min_lo, max_last;
+    int writer_alias;   // 任一活跃写池可能碰到虚拟别名包络（含无法证明的范围）
     _Alignas(64) struct actr_range ranges[ACTR_N];
 } g_actr;
 #if defined(__aarch64__) && defined(__clang__)
@@ -139,12 +140,20 @@ static inline struct actr_range actr_load(const struct actr_range *r) {
 #endif
     return out;
 }
+static inline int alias_intersects(uint64_t addr, uint64_t len, uint64_t min, uint64_t max) {
+    return addr < max && (addr >= min || min - addr < len);
+}
+static uint64_t g_alias_min, g_alias_max;
 static void actr_pub(void) {   // 持 g_bmu
     const int n = g_act_all || g_nact > ACTR_N ? -1 : g_nact;
     struct actr_range ranges[ACTR_N];
+    const uint64_t min = __atomic_load_n(&g_alias_min, __ATOMIC_RELAXED);
+    const uint64_t max = __atomic_load_n(&g_alias_max, __ATOMIC_RELAXED);
+    int writer_alias = n < 0;
     uint64_t max_last = 0;
     for (int i = 0; i < n; i++) {
         const struct actr_range r = {(uint64_t)(uintptr_t)g_act[i]->mem, g_act[i]->size};
+        if (!r.sz || r.sz > UINT64_MAX - r.lo || alias_intersects(r.lo, r.sz, min, max)) writer_alias = 1;
         int j = i;
         while (j && ranges[j - 1].lo > r.lo) { ranges[j] = ranges[j - 1]; j--; }
         ranges[j] = r;
@@ -162,6 +171,7 @@ static void actr_pub(void) {   // 持 g_bmu
     }
     __atomic_store_n(&g_actr.min_lo, n > 0 ? ranges[0].lo : 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_actr.max_last, max_last, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_actr.writer_alias, writer_alias, __ATOMIC_RELAXED);
     __atomic_store_n(&g_actr.n, n, __ATOMIC_RELAXED);
     __atomic_store_n(&g_actr.seq, q + 2, __ATOMIC_RELEASE);
 }
@@ -1645,11 +1655,10 @@ void rp_buf_reset(void) {
     if (g_null_storage) nvn_gpu_buf_release(g_null_storage, NULL, NULL);
     g_null_storage = NULL;
     free(aliases); aliases = NULL; alias_count = alias_cap = 0;
+    free(g_act); g_act = NULL; g_nact = g_cact = g_act_all = 0;
     alias_seq_step();
     alias_pub_reset();
     alias_seq_step();
-    free(g_act); g_act = NULL; g_nact = g_cact = g_act_all = 0;
-    actr_pub();
     free(g_shadow.slots); nvn_hm_init(&g_shadow, 8); g_mirror_cur = 0;
     g_land_noresync = -1;
     g_mirror2_cap = -1;
@@ -1696,18 +1705,41 @@ int rp_buf_gpu_unlanded(void) { pthread_mutex_lock(&g_bmu); const int n = g_gw_l
 #else
 #define NVK_GWP_SEQ_DEFAULT 0
 #endif
+enum { GWP_SEQ = 1, GWP_ALIAS_FAST = 2, GWP_ALIAS_LOG = 4 };
 static _Atomic int g_gwp_seq = -1;
 _Alignas(64) static unsigned g_gwp_k;   // 每 4096 次重读开关，频繁写的计数与快照分开
 _Alignas(64) uint64_t rp_gwp_seq_hits;   // 无锁快照答出的次数（单测用）
 void rp_gwp_seq_test_reset(void) { atomic_store_explicit(&g_gwp_seq, -1, memory_order_relaxed); }
-// 1 可能相交（包含表满），0 无相交，-1 由调用方按原路径持锁初筛。
-static int actr_any(uint64_t addr, uint64_t len) {
+static int gwp_options(void) {
     const unsigned k = __atomic_load_n(&g_gwp_k, __ATOMIC_RELAXED); __atomic_store_n(&g_gwp_k, k + 1, __ATOMIC_RELAXED);   // 只作抽样重读，丢几次计数无妨，不用原子加
     int enabled = atomic_load_explicit(&g_gwp_seq, memory_order_relaxed);
     if (enabled < 0 || !(k & 4095)) {
-        enabled = nvn_plat_flag("nvk_gwp_seq", NVK_GWP_SEQ_DEFAULT) != 0;
+        enabled = nvn_plat_flag("nvk_gwp_seq", NVK_GWP_SEQ_DEFAULT) ? GWP_SEQ : 0;
+        if (nvn_plat_flag("nvk_buf_alias_fast", 1)) enabled |= GWP_ALIAS_FAST;
+        if (nvn_plat_flag("nvk_buf_alias_fast_log", 0)) enabled |= GWP_ALIAS_LOG;
         atomic_store_explicit(&g_gwp_seq, enabled, memory_order_relaxed);
     }
+    return enabled;
+}
+// 只计旧路径要查池的请求。高位为总数，低位为拒绝数，满一窗一起清零，避免并发采样串窗。
+static void alias_fast_count(int reject) {
+    static _Atomic uint64_t counts;
+    const uint64_t step = (UINT64_C(1) << 32) + (unsigned)reject;
+    uint64_t old = atomic_load_explicit(&counts, memory_order_relaxed), next;
+    do {
+        next = old + step;
+    } while (!atomic_compare_exchange_weak_explicit(&counts, &old, next >> 32 == 65536 ? 0 : next,
+                                                   memory_order_relaxed, memory_order_relaxed));
+    if (next >> 32 == 65536) {
+        const unsigned hit = (unsigned)next;
+        char line[128];
+        snprintf(line, sizeof line, "nvk_buf_alias_fast hit=%u fallback=%u total=65536", hit, 65536 - hit);
+        nvn_plat_log(NVN_PLAT_LOG_INFO, "buf", line);
+    }
+}
+// 1 可能相交（包含表满），0 无相交，-1 由调用方按原路径持锁初筛。
+// alias_clear 仅在同一偶数快照中确认读区间与各池都不相交时才可用。
+static int actr_any(uint64_t addr, uint64_t len, int enabled, int *alias_clear) {
     if (!enabled) return -1;
     const unsigned q = __atomic_load_n(&g_actr.seq, __ATOMIC_ACQUIRE);
     if (q & 1) return -1;
@@ -1728,15 +1760,28 @@ static int actr_any(uint64_t addr, uint64_t len) {
             }
         }
     }
+    // 调用方在整个读区间外再验 alias_seq，包络和写侧摘要都在本次栅栏之前读。
+    const int clear = !any && !__atomic_load_n(&g_actr.writer_alias, __ATOMIC_RELAXED) &&
+        len <= UINT64_MAX - addr && !alias_intersects(addr, len, __atomic_load_n(&g_alias_min, __ATOMIC_RELAXED),
+                                                    __atomic_load_n(&g_alias_max, __ATOMIC_RELAXED));
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     if (__atomic_load_n(&g_actr.seq, __ATOMIC_RELAXED) != q) return -1;
+    *alias_clear = clear;
     __atomic_store_n(&rp_gwp_seq_hits, __atomic_load_n(&rp_gwp_seq_hits, __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);   // 单测读数，不用原子加
     return any;
 }
 int rp_buf_gpu_pending(uint64_t addr, uint64_t len) {
     if (!len || !__atomic_load_n(&g_gw_live, __ATOMIC_ACQUIRE)) return 0;
+    const int opt = gwp_options();
+    const uint64_t guest = addr, before = rp_buf_alias_seq();
     addr = buf_address(addr, len);
-    int any = actr_any(addr, len);
+#ifdef S2A_TEST_ACTR_SCAN
+    void rp_test_normalized(void);
+    rp_test_normalized();
+#endif
+    const int live = __atomic_load_n(&aliases_live, __ATOMIC_ACQUIRE);
+    int alias_clear = 0;
+    int any = actr_any(addr, len, opt & GWP_SEQ, &alias_clear);
     if (any < 0) {
         pthread_mutex_lock(&g_bmu);
         any = g_act_all;
@@ -1746,7 +1791,21 @@ int rp_buf_gpu_pending(uint64_t addr, uint64_t len) {
         }
         pthread_mutex_unlock(&g_bmu);
     }
-    if (!any && !__atomic_load_n(&aliases_live, __ATOMIC_ACQUIRE)) return 0;   // 这一段不碰任何有未落地写的池，也没有别名（同一批字节不会在别的对象里）
+    // xo_scan 的双侧排除：虚拟跨段读、虚拟跨段写都可能与另一池的物理地址重叠。
+    // actr_any 的 acquire 栅栏覆盖此前的归一化。别名发布包住包络和 actr_pub；
+    // 若在读期间换表，旧物理地址连精确查池也不能用。
+    int reject = 0;
+    if ((before & 1) || before != rp_buf_alias_seq()) {
+        pthread_mutex_lock(&g_bmu);
+        struct alias_memo_ent entry = {0};
+        addr = alias_resolve(aliases, alias_count, guest, len, &entry);
+        pthread_mutex_unlock(&g_bmu);
+    } else if (!any) {
+        if (!live) return 0;
+        reject = (opt & GWP_ALIAS_FAST) && alias_clear;
+    }
+    if (opt & GWP_ALIAS_LOG) alias_fast_count(reject);
+    if (reject) return 0;
     const uint8_t *mem; uint64_t size;
     if (!rp_pool_find(addr, len, &mem, &size)) return 0;
     uint64_t k = (uint64_t)(uintptr_t)mem, a = addr - k, b = a + len; int hit = 0;
