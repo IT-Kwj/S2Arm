@@ -231,6 +231,8 @@ nvn_gpu_rc nvn_gpu_pool_create(const nvn_gpu_pool_desc *d, nvn_gpu_pool_table *o
     if (!session_accepting()) return fail(err, NVN_GPU_E_STOPPED, "pool session closed");
     if (!g.dev->descriptor_indexing_enabled)
         return fail(err, NVN_GPU_E_UNSUPPORTED, "pool requires enabled descriptor indexing");
+    if (d->kind == NVN_GPU_POOL_IMAGE_TBUF && !g.dev->tbuf_array_indexing_enabled)
+        return fail(err, NVN_GPU_E_UNSUPPORTED, "texel buffer pool requires shaderUniformTexelBufferArrayNonUniformIndexing");
     const VkPhysicalDeviceLimits *l = &g.dev->properties.limits;
     const int image_kind = d->kind != NVN_GPU_POOL_SAMPLER;
     uint32_t lim1 = image_kind ? l->maxPerStageDescriptorSampledImages : l->maxPerStageDescriptorSamplers;

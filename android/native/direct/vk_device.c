@@ -560,6 +560,8 @@ static int device_create_once(struct s2a_vk_device *out, char *why, size_t why_s
             out->descriptor_indexing_partial = descriptor_supported.descriptorBindingPartiallyBound == VK_TRUE;
             out->descriptor_indexing_sampled_nonuniform = descriptor_supported.shaderSampledImageArrayNonUniformIndexing == VK_TRUE;
             out->descriptor_indexing_storage_nonuniform = descriptor_supported.shaderStorageImageArrayNonUniformIndexing == VK_TRUE;
+            out->descriptor_indexing_tbuf_nonuniform = descriptor_supported.shaderUniformTexelBufferArrayDynamicIndexing == VK_TRUE &&
+                                                       descriptor_supported.shaderUniformTexelBufferArrayNonUniformIndexing == VK_TRUE;
             out->descriptor_indexing_variable_count = descriptor_supported.descriptorBindingVariableDescriptorCount == VK_TRUE;
             out->descriptor_indexing_sampled_update_after_bind = descriptor_supported.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE;
         }
@@ -915,6 +917,12 @@ static int device_create_once(struct s2a_vk_device *out, char *why, size_t why_s
         descriptor_enabled.descriptorBindingPartiallyBound = VK_TRUE;
         descriptor_enabled.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
         descriptor_enabled.shaderStorageImageArrayNonUniformIndexing = VK_TRUE;
+        // 纹素缓冲数组的两位可选：整池纹素缓冲（翻译器对 Dim=Buffer 数组声明 UniformTexelBufferArrayNonUniformIndexing）要它；
+        //   不支持的设备照常启动，整池纹素缓冲表具名拒建（backend_vulkan_pool.inc）
+        if (out->descriptor_indexing_tbuf_nonuniform) {
+            descriptor_enabled.shaderUniformTexelBufferArrayDynamicIndexing = VK_TRUE;
+            descriptor_enabled.shaderUniformTexelBufferArrayNonUniformIndexing = VK_TRUE;
+        }
         descriptor_enabled.pNext = (void *)device_info.pNext;
         device_info.pNext = &descriptor_enabled;
     }
@@ -1161,12 +1169,14 @@ static int device_create_once(struct s2a_vk_device *out, char *why, size_t why_s
              has_cache_ctl, cache_ctl_supported.pipelineCreationCacheControl == VK_TRUE,
              want_cache_ctl, out->pipeline_creation_cache_control_enabled);
     out->descriptor_indexing_enabled = descriptor_enable;
+    out->tbuf_array_indexing_enabled = descriptor_enable && out->descriptor_indexing_tbuf_nonuniform;
     S2A_DLOG("[s2a] vk descriptor indexing: ext_state=%d queried=%d runtime=%d partial=%d sampled_nonuniform=%d "
-             "storage_nonuniform=%d variable_count=%d sampled_update_after_bind=%d enabled=%d "
+             "storage_nonuniform=%d tbuf_nonuniform=%d/%d variable_count=%d sampled_update_after_bind=%d enabled=%d "
              "stage_sampled=%u stage_samplers=%u set_sampled=%u set_samplers=%u\n",
              out->descriptor_indexing_ext_state, descriptor_query, out->descriptor_indexing_runtime,
              out->descriptor_indexing_partial, out->descriptor_indexing_sampled_nonuniform,
-             out->descriptor_indexing_storage_nonuniform, out->descriptor_indexing_variable_count,
+             out->descriptor_indexing_storage_nonuniform, out->descriptor_indexing_tbuf_nonuniform,
+             out->tbuf_array_indexing_enabled, out->descriptor_indexing_variable_count,
              out->descriptor_indexing_sampled_update_after_bind, out->descriptor_indexing_enabled,
              out->properties.limits.maxPerStageDescriptorSampledImages, out->properties.limits.maxPerStageDescriptorSamplers,
              out->properties.limits.maxDescriptorSetSampledImages, out->properties.limits.maxDescriptorSetSamplers);

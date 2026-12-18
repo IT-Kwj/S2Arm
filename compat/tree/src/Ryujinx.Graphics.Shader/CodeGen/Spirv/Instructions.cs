@@ -628,6 +628,19 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             }
         }
 
+        // S2A：采样的是纹素缓冲数组（Dim=Buffer）时，SPIR-V 要的是 UniformTexelBufferArrayNonUniformIndexing，
+        //   不是 SampledImageArrayNonUniformIndexing；只声明后者时设备没开对应特性、校验层也查不出来
+        private static void MarkNonUniform(CodeGenContext context, SpvInstruction inst, bool texelBuffer)
+        {
+            MarkNonUniform(context, inst);
+
+            if (texelBuffer && context.HostCapabilities.SupportsShaderNonUniformIndexing && !context.WasTexelBufferNonUniformDeclared)
+            {
+                context.AddCapability(Capability.UniformTexelBufferArrayNonUniformIndexing);
+                context.WasTexelBufferNonUniformDeclared = true;
+            }
+        }
+
         private static OperationResult GenerateImageAtomic(CodeGenContext context, AstOperation operation)
         {
             AstTextureOperation texOp = (AstTextureOperation)operation;
@@ -2127,13 +2140,14 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
         {
             SpvInstruction image = declaration.Image;
             bool imageIndexed = declaration.IsIndexed;
+            bool texelBuffer = (texOp.Type & SamplerType.Mask) == SamplerType.TextureBuffer;
 
             if (imageIndexed)
             {
                 SpvInstruction textureIndex = context.Get(AggregateType.S32, texOp.GetSource(srcIndex++));
 
                 image = context.AccessChain(declaration.SampledImagePointerType, image, textureIndex);
-                MarkNonUniform(context, image);
+                MarkNonUniform(context, image, texelBuffer);
             }
 
             if (texOp.IsSeparate)
@@ -2141,7 +2155,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 image = context.Load(declaration.ImageType, image);
                 if (imageIndexed)
                 {
-                    MarkNonUniform(context, image);
+                    MarkNonUniform(context, image, texelBuffer);
                 }
 
                 SamplerDeclaration samplerDeclaration = context.Samplers[texOp.GetSamplerSetAndBinding()];

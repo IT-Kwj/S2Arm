@@ -180,6 +180,51 @@ else:
     else:
         print('PASS: real compiler emits float-class buffer texture pool array', flush=True)
 
+# 非一致索引的纹素缓冲数组要声明 UniformTexelBufferArrayNonUniformIndexing（5311）：设备据此开特性（vk_device.c）、合规核对据此认
+#   （spirv_compliance.h）；只声明 SampledImageArrayNonUniformIndexing（5307）时设备不开这一位、校验层也查不出。
+#   上面的设备档没开描述符索引（生成器不标非一致）：这里另出一份四位全开的设备档，同一段整池纹素缓冲客体码再翻一遍
+def spv_caps(b64):
+    w = base64.b64decode(b64)
+    words = [int.from_bytes(w[i:i+4], 'little') for i in range(0, len(w), 4)]
+    found, i = set(), 5
+    while i < len(words) and words[i] >> 16:
+        if words[i] & 0xFFFF == 17:   # OpCapability
+            found.add(words[i + 1])
+        i += words[i] >> 16
+    return found
+
+
+def fs_caps(program_json):
+    stages = json.loads(Path(program_json).read_text())['content']['stages']
+    fs_stage = [st for st in stages if st and st.get('stage') == 'fs' and st.get('spirv')]
+    return spv_caps(fs_stage[0]['spirv']) if fs_stage else None
+
+
+if not pool_res.returncode:
+    off = fs_caps(pool_result)
+    if off is None or 5311 in off or 5307 in off:
+        print('FAIL: profile without descriptor indexing must not declare non-uniform array capabilities:', off, file=sys.stderr)
+        failed += 1
+caps_di = json.loads(json.dumps(caps))
+caps_di['descriptorIndexing'] = {k: True for k in ('enabled', 'runtimeArray', 'partiallyBound', 'sampledImageArrayNonUniformIndexing',
+                                                   'storageImageArrayNonUniformIndexing', 'variableDescriptorCount', 'sampledImageUpdateAfterBind')}
+(OUT/'caps-di.json').write_text(json.dumps(caps_di, separators=(',', ':')))
+dotnet_chain.run(cli, ['profile', '--caps', OUT/'caps-di.json', '--output', OUT/'profile-di.json'], OUT)
+subprocess.run([sys.executable, str(ROOT/'android/tests/nvk_shader_pool_test.py'), '--emit-real-tbuf', str(OUT/'profile-di.json'),
+                identity['translatorClosure'], str(SRC), str(OUT/'production-di.json')], check=True)
+pool_di = json.loads((OUT/'production-di.json').read_text())
+pool_di['program']['stages'] = pool_req['program']['stages']
+pool_di['program']['textures'] = []
+pool_di['requestId'] = 'pool-tbuf-di'
+di_res = compile_request(pool_di, 'pool-tbuf-di')
+di = fs_caps(OUT/'pool-tbuf-di'/'program.json') if not di_res.returncode else None
+if di is None or 5311 not in di or 5307 not in di:
+    print('FAIL: buffer texture pool SPIR-V must declare UniformTexelBufferArrayNonUniformIndexing (5311) with 5307:',
+          di_res.stderr.strip()[-300:] if di_res.returncode else sorted(di or ()), file=sys.stderr)
+    failed += 1
+else:
+    print('PASS: buffer texture pool SPIR-V declares UniformTexelBufferArrayNonUniformIndexing (5311) only with descriptor indexing on', flush=True)
+
 exe = OUT/'parse'
 subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-I'+str(ROOT/'android/native'),
                 str(ROOT/'android/tests/tbuf_result_test.c'), str(ROOT/'android/native/nvn/nvn_vk_program_result.c'),
