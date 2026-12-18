@@ -193,6 +193,27 @@ r = subprocess.run([str(exe)], capture_output=True, text=True)
 assert r.returncode != 0 and 'FAIL' in r.stderr and 'live line' in r.stderr, r.stderr
 print('计算管线慢行文本 负对照 lib-flag-inverted：红在 live line')
 PY
+# 按程序键导出 SPIR-V（nvn_vk_spv_dump.h，诊断开关 nvk_spv_dump）+ 负控：不核点名 → ③ 红；同名覆盖写 → ② 红
+"$cc" -std=gnu11 -O1 -Wall -Wextra -Werror -pthread -D_GNU_SOURCE \
+  -I "$android/native/nvn" -I "$repo/graphics/nvn/replay" -o "$tmp/t_spvdump" "$android/tests/nvn_vk_spv_dump_test.c"
+"$tmp/t_spvdump"
+python3 - "$repo" "$tmp" <<'PY'
+import os, pathlib, subprocess, sys
+repo, tmp = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+hdr = (repo/'android/native/nvn/nvn_vk_spv_dump.h').read_text()
+cases = [('no-key-check', '    if (!hit || !code || !bytes) return 0;', '    if (!code || !bytes) return 0;', '③ 没点名的键'),
+         ('overwrite', 'O_WRONLY | O_CREAT | O_EXCL', 'O_WRONLY | O_CREAT | O_TRUNC', '② 同名再来')]
+for name, old, new, want in cases:
+    assert hdr.count(old) == 1, name
+    mut = tmp/f'spvdump_{name}'; mut.mkdir(exist_ok=True)
+    (mut/'nvn_vk_spv_dump.h').write_text(hdr.replace(old, new))
+    exe = mut/'t'
+    subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-O1', '-Wall', '-Wextra', '-Werror', '-pthread', '-D_GNU_SOURCE', '-I', str(mut),
+                    '-I', str(repo/'graphics/nvn/replay'), '-o', str(exe), str(repo/'android/tests/nvn_vk_spv_dump_test.c')], check=True)
+    r = subprocess.run([str(exe)], capture_output=True, text=True)
+    assert r.returncode != 0 and want in r.stderr, (name, r.stderr)
+    print(f'SPIR-V 导出 负对照 {name}：红在「{want}」')
+PY
 # 首局预热随包种子（nvn_vk_{prog,pipe}_warm.h「随包种子」）：两个模块一起链，本机清单为空读种子 / 本机优先 / 坏种子打黄不用 / 坏条目逐条跳过 /
 #   程序没定时管线稍后重试 / 种子配方逐字段对上手写字节
 "$cc" -std=gnu11 -O1 -Wall -Wextra -Werror -pthread -D_GNU_SOURCE \
