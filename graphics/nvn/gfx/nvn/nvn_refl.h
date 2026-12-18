@@ -65,17 +65,24 @@ typedef struct {
     uint16_t tbl;
 } nvn_rbind;
 // SBSZ 表一项一项怎么填（nvn_mtl.m len_fill 调用；tests/t_sbsz.c 手算核）：q[成员的参数号] = 该存储缓冲当前绑定的字节数，返回表长（至少 1）。
-//   SBUFP / UBOP：bound(ctx, b) 给出当前绑定的字节数（没绑 0，游戏没给长度 UINT32_MAX & ~15 = 不夹）；GMEM / GMEML（原始内存池表与写日志）：bound 给整段长度；SBUFU：不夹。
+//   SBUFP / UBOP：bound(ctx, b) 给出当前绑定的字节数（没绑 0，游戏没给长度 UINT32_MAX & ~15 = 不夹）；GMEM / GMEML（原始内存池表与写日志）：bound 给整段长度；
+//   SBUFU / SBUFQ（指针来自游戏自己的 UBO / NVN2 推常量槽）：bound 给 nvn_sbsz_ptr 算出的可读字节（12-18 D-6NRB：原先一律不夹，下标读过池子那块 Metal 缓冲的末尾
+//   或 64 KB 占位缓冲的末尾 = GPU 地址缺页；安卓 / 鸿蒙回放层 rp_draw.c 早已按推来的大小只绑那一段）。
 //   GEOMETRY（几何着色器模拟的辅助缓冲，reg 0 顶点捕获 / 1 几何顶点输出 / 2 几何索引输出 / 3 信息 / 4 装配表）：geo[reg] = 本笔临时区里该段的字节数。
 //   11-06 鬼灭 #37：#1204 加固（11-02 de14970a6）只填前三类，几何缓冲一项没有；几何内核只有几何缓冲时表长 1，内核读 [2..4] 读到表外的环形临时区残值，
 //   按它夹写：读到 0 一条不写、读到小值只写一部分，没写的索引槽留着上一次的内容被打包成三角形（越界索引、顶满容量把真三角形挤掉）→ 人物脸空白、手缺失
 typedef uint32_t (*nvn_sbsz_bound_fn)(void *ctx, const nvn_rbind *b);
+// 指针式存储缓冲（SBUFU / SBUFQ）可读多少字节：解析不到内存池（resolved 0，含地址 0）读的是占位缓冲 → 占位缓冲长 dummy；解析到了 → 从绑定点到那块 Metal 缓冲末尾
+//   to_end，游戏推了大小（SBUFQ 的 {地址, 大小}，pushed 非 0）就再取小；超过 4 GiB 夹成 UINT32_MAX & ~15（同 SBUFP）
+static inline uint32_t nvn_sbsz_ptr(int resolved, uint64_t to_end, uint64_t pushed, uint64_t dummy) {
+    uint64_t n = resolved ? (pushed && pushed < to_end ? pushed : to_end) : dummy;
+    return n > (UINT32_MAX & ~15u) ? UINT32_MAX & ~15u : (uint32_t)n;
+}
 static inline int nvn_sbsz_fill(const nvn_rbind *rb, int nb, nvn_sbsz_bound_fn bound, void *ctx, const uint64_t geo[5], uint32_t *q) {
     const uint32_t nolim = UINT32_MAX & ~15u; int n = 0;
     for (int i = 0; i < nb; i++) {
         const nvn_rbind *b = &rb[i]; uint32_t v;
-        if (b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_UBOP || b->kind == NVN_RB_GMEM || b->kind == NVN_RB_GMEML) v = bound(ctx, b);
-        else if (b->kind == NVN_RB_SBUFU || b->kind == NVN_RB_SBUFQ) v = nolim;
+        if (b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_UBOP || b->kind == NVN_RB_GMEM || b->kind == NVN_RB_GMEML || b->kind == NVN_RB_SBUFU || b->kind == NVN_RB_SBUFQ) v = bound(ctx, b);
         else if (b->kind == NVN_RB_GEOMETRY) { uint64_t z = b->reg < 5 ? geo[b->reg] : 0; v = z > nolim ? nolim : (uint32_t)z; }
         else continue;
         if (b->aid >= NVN_REFL_MAXARG) continue;

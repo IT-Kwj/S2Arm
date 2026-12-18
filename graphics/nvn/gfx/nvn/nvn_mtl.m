@@ -18152,6 +18152,19 @@ static uint32_t sbsz_bound(void *ctx, const nvn_rbind *b) {
     const p_bind_buf *u = b->reg < 16 ? (b->kind == NVN_RB_UBOP ? &S.ubo[nvn_stage][b->reg] : &S.ssbo[nvn_stage][b->reg]) : NULL;
     if (b->kind == NVN_RB_GMEM) return GMEM_ENTRIES * GMEM_ENTRY;   // the raw memory pool table and its write log: their whole size (gmem_map / gml_take)
     if (b->kind == NVN_RB_GMEML) return GML_BYTES;
+    if (b->kind == NVN_RB_SBUFU || b->kind == NVN_RB_SBUFQ) {   // 解析同 encode_args 绑定（SBUFU：UBO 槽 reg + off 的 8 字节地址；SBUFQ：推常量槽 reg + off 的 {8 字节地址, 4 字节大小}）
+        uint64_t addr = 0, pushed = 0;
+        if (b->kind == NVN_RB_SBUFU) ubo_read(nvn_stage, b->reg, b->off, 8, &addr);
+        else {
+            const uint8_t *ps = S.push[nvn_stage == 5][b->reg & (NVN2_PUSH_SLOTS - 1)];
+            memcpy(&addr, ps + b->off, 8);
+            if (b->off + 12u <= NVN2_PUSH_BYTES) { uint32_t n32; memcpy(&n32, ps + b->off + 8, 4); pushed = n32; }
+        }
+        addr = nvn_ga2ca(addr);
+        void *mb = NULL; uint64_t mo = 0, gpu;
+        int ok = addr && mtl_gpu_addr(addr, 1, &mb, &mo, &gpu);
+        return nvn_sbsz_ptr(ok, ok ? sbw_to_end(mb, mo) : 0, pushed, ok ? 0 : (uint64_t)[dummy_buf() length]);
+    }
     return !u || !u->addr ? 0 : !u->size ? UINT32_MAX & ~15u : u->size > UINT32_MAX ? UINT32_MAX & ~15u : (uint32_t)u->size;
 }
 typedef struct { uint64_t gen, gpu; int n; uint32_t q[NVN_REFL_MAXARG]; } lf_last;
