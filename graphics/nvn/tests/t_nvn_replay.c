@@ -11010,6 +11010,8 @@ static void t_mirror_cap(void) {
     }
 }
 
+static void finish_write(void *arg, int ok) { *(int *)arg = ok; }
+
 static void t_frame_overlap(void) {
     g_flag_mirror2_max_mb = 0;   // 此夹具显式覆盖旧的交替双镜像
     pass_fresh(); memset(g_pg_gen, 0, sizeof g_pg_gen); g_pg_tracked = 1; g_dirty_now = 100; g_nbw = 0; g_buf_cpu_fake = NULL;
@@ -11053,6 +11055,14 @@ static void t_frame_overlap(void) {
       CHECK(nvn_be_finish_publish() == nvn_be_last_fence());
       submit1(&e1); g_flag_finish_lag = 2; CHECK(nvn_be_finish_publish() < nvn_be_last_fence()); g_flag_finish_lag = 1;
       fake_complete(NVN_GPU_DONE_OK); CHECK(ev == 7); }
+    // 没有事件或缓冲写，只有延后回调写游戏内存时也要等本次提交。
+    int done = 0;
+    nvn_be_sub_begin();
+    CHECK(rp_sub_defer(finish_write, &done));
+    nvn_be_sub_commit();
+    CHECK(!done && nvn_be_finish_publish() == nvn_be_last_fence());
+    fake_complete(NVN_GPU_DONE_OK);
+    CHECK(done);
     // 只有时间戳报告的提交不算「有东西要写回」：1 档照样放行；别的计数器（这里用图元数）要等
     { static uint64_t ts[2], pr[2]; stream c1 = {0}; q_counter(&c1, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_TIMESTAMP, ts); end(&c1); submit1(&c1);
       CHECK(nvn_be_finish_publish() < nvn_be_last_fence());
