@@ -109,6 +109,14 @@ for rel in ("pack.log", "pack.log.prev", "py.log", "py.log.prev", "logs.last/out
 # 远端缺页点表（runtime/src/far.c 的格式）：Documents 根下一份（单款包）、多款容器每款文档根下一份（原先漏收）；包里各留前 200 个点
 FAR = "# 模块\t偏移\t次数\t类别\t代执行失败\nmain\t0x10\t5\t1\t0\n"
 put("far_sites.tsv", FAR); put(f"games/{A}/far_sites.tsv", FAR)
+# GPU 挂死在飞程序（12-18 D-6NRB，nvn_mtl.m qf_keys_write → ios/diagcollect.m）：gpufault.keys 三个合法键 + 一行坏的；
+#   eeee… 有反射 json 与客体输入 .guest（S2AG + 控制段 3 字节 + 代码区 5 字节）、ffff… 只有 json、1111… 什么都没有、ab12… 的 .guest 头长度对不上（不拆）。
+#   期望（手写）：清单进 logs/gpufault_<号>.txt；json 两份进 shaders/<号>_<键>_b.gpufault.json；eeee… 拆成 .gpufault.ctl（3 字节 c1 c2 c3）/ .code（5 字节 d1..d5）
+import struct
+put(f"games/{A}/wire/{A}/shaders/gpufault.keys", "# GPU 挂死在飞程序\neeeeeeeeeeeeeeee\nffffffffffffffff\n1111111111111111\nnot-a-key\nab12ab12ab12ab12\n")
+put(f"games/{A}/wire/{A}/shaders/eeeeeeeeeeeeeeee_b.json", '{"bindings": []}\n'); put(f"games/{A}/wire/{A}/shaders/ffffffffffffffff_b.json", '{"bindings": []}\n')
+put(f"games/{A}/wire/{A}/shaders/eeeeeeeeeeeeeeee_b.guest", b"S2AG" + struct.pack("<II", 3, 5) + bytes([0xc1, 0xc2, 0xc3, 0xd1, 0xd2, 0xd3, 0xd4, 0xd5]))
+put(f"games/{A}/wire/{A}/shaders/ab12ab12ab12ab12_b.guest", b"S2AG" + struct.pack("<II", 3, 50) + b"\x00" * 8)
 # 超长慢管线源：真经 diagcollect.m 截到 4 MB 并插截断标记，成品略超 4 MB（v0.4.3 起客户端实发，11-16 曾被收件整包拒）
 put(f"games/{A}/wire/{A}/shaders/cccccccccccccccc_b.slow.metal", ("// msl line\n" * 500000).encode())
 ios_want = ["manifest.json", "logs/host.log", "logs/host-20261116-120000.log", "logs/host-20261115-090000.log", "logs/frames.tsv", "logs/threads.txt",
@@ -117,6 +125,8 @@ ios_want = ["manifest.json", "logs/host.log", "logs/host-20261116-120000.log", "
             f"shaders/{A}_bbbbbbbbbbbbbbbb.fail.code", f"shaders/{A}_cccccccccccccccc_b.slow.metal", f"shaders/{B}_dddddddddddddddd_b.slow.metal",
             "diagrun/app_shot.png", f"diagrun/{A}_frame.PNG", f"pso/{A}.tsv", f"pso/{B}.tsv", f"shader_miss/{A}.tar", f"shader_miss/{B}.tar",
             f"logs/index_{A}.tsv",
+            f"logs/gpufault_{A}.txt", f"shaders/{A}_eeeeeeeeeeeeeeee_b.gpufault.json", f"shaders/{A}_ffffffffffffffff_b.gpufault.json",
+            f"shaders/{A}_eeeeeeeeeeeeeeee.gpufault.ctl", f"shaders/{A}_eeeeeeeeeeeeeeee.gpufault.code",
             "logs/onphone_pack/pack.log", "logs/onphone_pack/pack.prev.log", "logs/onphone_pack/py.log", "logs/onphone_pack/py.prev.log",
             "logs/onphone_pack/logs.last/out/logs/shader_build.log", "logs/onphone_pack/logs.last/progress.tsv", "logs/onphone_pack/logs.prev/out/logs/unpack.log"]
 # 出问题那款的资源包索引（D-JZRD）：资源包根在 Documents 外（Library/Application Support/S2Arm/games/<号>/资源包），index.tsv 的行 = 路径 \t 字节 \t sha256。
@@ -136,6 +146,11 @@ if r.returncode == 0:
     with zipfile.ZipFile(T / "ios.zip") as z:
         got_cn = z.read("logs/host-20261115-090000.log")
         got_idx = z.read(f"logs/index_{A}.tsv") if f"logs/index_{A}.tsv" in z.namelist() else b""
+        got_ctl = z.read(f"shaders/{A}_eeeeeeeeeeeeeeee.gpufault.ctl") if f"shaders/{A}_eeeeeeeeeeeeeeee.gpufault.ctl" in z.namelist() else b""
+        got_code = z.read(f"shaders/{A}_eeeeeeeeeeeeeeee.gpufault.code") if f"shaders/{A}_eeeeeeeeeeeeeeee.gpufault.code" in z.namelist() else b""
+        stray = [n for n in z.namelist() if "1111111111111111" in n or "ab12ab12ab12ab12" in n]
+    ck("② GPU 挂死在飞程序：客体输入按头拆成控制段 c1c2c3 / 代码区 d1..d5，没产物的键与头长度不符的 .guest 不进包",
+       got_ctl == bytes([0xc1, 0xc2, 0xc3]) and got_code == bytes([0xd1, 0xd2, 0xd3, 0xd4, 0xd5]) and not stray, f"ctl {got_ctl.hex()} code {got_code.hex()} 多出 {stray}")
     ck("② 出问题那款的 index.tsv：包里 logs/index_<号>.tsv 与资源包根那份逐字节一致", got_idx == IDX, repr(got_idx[:200]))
     ck("② 中文日志带一处截断的半个汉字：其余行逐字节不变、坏的那截换成一个 U+FFFD（不再整份二次编码）",
        got_cn == cn_ok1 + "[dm] 写回原\ufffd\n".encode() + cn_ok2, repr(got_cn[:160]))
