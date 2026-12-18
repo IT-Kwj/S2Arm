@@ -1,6 +1,7 @@
 // 状态与帧缓冲（分片「状态与帧缓冲」，#272）：Viewport / Scissor、Clear*、Enable / Disable、单源混合、深度比较 / 写入 / 范围、模板、多边形偏移、
 // 帧缓冲 0（窗口表面）与帧缓冲对象（8 路颜色 + 深度 + 模板附件：纹理某级 / 渲染缓冲）、状态查询（glGet*）。绘制按 gl_state 取管线（gl_draw.m）
 #include "gl_int.h"
+#include "../../nvn_helper.h"   // internal helper shaders: offline library / background prewarm
 const char gl_slice_gl_fb = 1;   // 分片锚（gl_core.m 引用：静态链接时整片进来，见 gl_int.h「分片锚」）
 #include <math.h>
 
@@ -559,13 +560,14 @@ static int fb_resolve(int read, fb_side *o) {
     return 1;
 }
 static double fb_kx(const fb_side *s, id<MTLTexture> t) { return s->gw && t ? (double)t.width / (double)s->gw : 1; }   // 横向放宽倍率（宽屏关 = 1）
+S2A_HELPER(h_gl_blit, "gl_blit", "#include <metal_stdlib>\nusing namespace metal;\nstruct V { float4 p [[position]]; float2 uv; };\n"
+    "vertex V gl_blit_v(uint i [[vertex_id]], constant float4 *q [[buffer(0)]]) { float2 c = float2(i & 1, i >> 1); V o; o.p = float4(mix(q[0].xy, q[0].zw, c), 0, 1); o.uv = mix(q[1].xy, q[1].zw, c); return o; }\n"
+    "fragment float4 gl_blit_f(V v [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { return t.sample(s, v.uv); }\n");   // registered helper (nvn_helper.h)
 static id<MTLRenderPipelineState> blit_pso(MTLPixelFormat pf) {
     static NSMutableDictionary *cache; static id<MTLLibrary> lib;
     if (!lib) {
         NSError *e = nil;
-        lib = [gl_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nstruct V { float4 p [[position]]; float2 uv; };\n"
-            "vertex V gl_blit_v(uint i [[vertex_id]], constant float4 *q [[buffer(0)]]) { float2 c = float2(i & 1, i >> 1); V o; o.p = float4(mix(q[0].xy, q[0].zw, c), 0, 1); o.uv = mix(q[1].xy, q[1].zw, c); return o; }\n"
-            "fragment float4 gl_blit_f(V v [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { return t.sample(s, v.uv); }\n" options:nil error:&e];
+        lib = s2a_helper_lib(&h_gl_blit, gl_dev, &e);
         if (!lib) { GLOG("【红】 glBlitFramebuffer 着色器编不过：%s", e.localizedDescription.UTF8String); return nil; }
         cache = [NSMutableDictionary new];
     }

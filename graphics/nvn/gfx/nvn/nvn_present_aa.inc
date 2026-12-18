@@ -56,11 +56,12 @@ static id<MTLTexture> present_aa_lut(MTLPixelFormat format, NSUInteger w, NSUInt
     if (t) { [t replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:bytes bytesPerRow:row]; res_add(t); }
     return t;
 }
+S2A_HELPER(h_aa_edge, "aa_edge", k_aa_edge); S2A_HELPER(h_aa_blend, "aa_blend", k_aa_blend); S2A_HELPER(h_aa_neighbour, "aa_neighbour", k_aa_neighbour);   // registered helper (nvn_helper.h)
 static id<MTLComputePipelineState> present_aa_pipeline(int index, NSUInteger w, NSUInteger h) {
-    const char *sources[] = {k_aa_edge, k_aa_blend, k_aa_neighbour};
+    s2a_helper *hs[] = {&h_aa_edge, &h_aa_blend, &h_aa_neighbour};
     NSString *names[] = {@"aa_edge", @"aa_blend", @"aa_neighbour"};
     NSError *error = nil;
-    if (!g_present_aa_libs[index]) g_present_aa_libs[index] = [g_dev newLibraryWithSource:@(sources[index]) options:nil error:&error];
+    if (!g_present_aa_libs[index]) g_present_aa_libs[index] = s2a_helper_lib(hs[index], g_dev, &error);
     id<MTLLibrary> lib = g_present_aa_libs[index];
     if (!lib) { MLOG("【红】 direct AA library: %s", error.localizedDescription.UTF8String); return nil; }
     id<MTLFunction> function;

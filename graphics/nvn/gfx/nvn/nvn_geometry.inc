@@ -18,10 +18,11 @@ static uint32_t g_tf_last_stride[4];             // bytes per vertex of the late
 enum { TFS_N = 64 };
 static struct { uint64_t ctl; int gpu; uint32_t bytes[4], stride[4]; } g_tfs[TFS_N]; static int g_tfs_next;
 static uint64_t g_tfd_args;   // the DrawTransformFeedback being drawn: GPU address of its MTLDrawPrimitivesIndirectArguments (draw)
+S2A_HELPER(h_geo_tf, "geo_tf", k_nvn_geo_tf_msl);   // registered helper (nvn_helper.h)
 static int tf_init(void) {
     if (g_tf_ps[3]) return 1;
     static int failed; if (failed) return 0;
-    NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(k_nvn_geo_tf_msl) options:nil error:&e];
+    NSError *e = nil; id<MTLLibrary> lib = s2a_helper_lib(&h_geo_tf, g_dev, &e);
     const char *nm[4] = {"geo_tf_write", "geo_tf_count", "tf_draw_args", "tf_snap"};
     for (int i = 0; lib && i < 4; i++) g_tf_ps[i] = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@(nm[i])] error:&e];
     g_tf_cnt = [g_dev newBufferWithLength:16 options:MTLResourceStorageModeShared]; g_tf_snapbuf = [g_dev newBufferWithLength:16 * TFS_N options:MTLResourceStorageModeShared];
@@ -241,9 +242,10 @@ static const char k_mxe_msl[] =
 "  h[8] = (uint)min(n, (ulong)h[4]); h[9] = 1; h[10] = 1; h[13] = 0; h[14] = 1; h[15] = 0; h[16] = 0; h[17] = 0; h[18] = (uint)min(n, (ulong)0xffffffffu); h[19] = 0;\n"
 "}\n";
 enum { MXE_SCAN, MXE_TCLAMP, MXE_MONLY };
+S2A_HELPER(h_mxe, "mxe", k_mxe_msl);   // registered helper (nvn_helper.h)
 static id<MTLComputePipelineState> mxe_pso(int w) {   // the host stages' own kernels (k_mxe_msl), built together on first use
     static id<MTLComputePipelineState> ps[3]; static int failed; if (ps[0] || failed) return failed ? nil : ps[w];
-    NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(k_mxe_msl) options:nil error:&e];
+    NSError *e = nil; id<MTLLibrary> lib = s2a_helper_lib(&h_mxe, g_dev, &e);
     static const char *const names[3] = {"mxe_scan", "mxe_tclamp", "mxe_monly"};
     for (int i = 0; i < 3 && lib; i++) if (!(ps[i] = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@(names[i])] error:&e])) break;
     if (!ps[0] || !ps[1] || !ps[2]) { failed = 1; ps[0] = ps[1] = ps[2] = nil; MLOG("【红】 task / mesh host stages: their kernels failed: %s", e.localizedDescription.UTF8String); return nil; }
@@ -381,10 +383,10 @@ static NSArray *mxl_build(const char *key, int st, char *why, size_t nw) {
     if (st == 5 && mxc_mode()) src = mxc_patch(src, key);
     if (dev) { src = st == 5 ? mxd_patch(src, key) : nil; if (!src) { snprintf(why, nw, "no threadgroup stage memory to move"); return nil; } }
     MTLCompileOptions *co = dm_msl_opts(); co.preprocessorMacros = @{@"S2A_MESH_EMU": @1};
-    NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:co error:&e];
+    NSError *e = nil; id<MTLLibrary> lib = s2a_src_lib(g_dev, src, co, &e);
     if (!lib && !dev && src != plain) {   // 剔三角形的改写编不过：照原样编（只是不剔），日志记一笔
         MLOG("【黄】 task / mesh host stages: %s with triangle culling failed to build (%s); built as translated", key, e.localizedDescription.UTF8String);
-        src = plain; e = nil; lib = [g_dev newLibraryWithSource:src options:co error:&e]; }
+        src = plain; e = nil; lib = s2a_src_lib(g_dev, src, co, &e); }
     if (!lib) { snprintf(why, nw, "failed to build: %s", e.localizedDescription.UTF8String); return nil; }
     return @[lib, src];
 }
@@ -1051,7 +1053,7 @@ static id<MTLLibrary> mtk_opt_compile(NSString *cacheKey, NSString *src) {
         dispatch_group_t grp = dispatch_group_create(); dispatch_group_enter(grp); g_mopt_libs[cacheKey] = grp;
         os_unfair_lock_unlock(&g_mopt_lock);
         NSError *e = nil;
-        id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:dm_msl_opts() error:&e];
+        id<MTLLibrary> lib = s2a_src_lib(g_dev, src, dm_msl_opts(), &e);
         if (!lib && e) MLOG("【黄】 [mesh-opt] %s compile skipped: %s", cacheKey.UTF8String, e.localizedDescription.UTF8String);
         os_unfair_lock_lock(&g_mopt_lock);
         g_mopt_libs[cacheKey] = lib ?: (id)NSNull.null;
@@ -1170,9 +1172,10 @@ static id<MTLRenderPipelineState> mtk_build_with_opt(MTLMeshRenderPipelineDescri
 
 // 网格管线没有片元着色器时挂的空片元（#351）：普通管线可以不设片元函数（只写深度），Metal 的网格管线不行——描述符校验在 newRenderPipelineStateWithMeshDescriptor 里直接 abort
 //   （「fragmentFunction must not be nil」，D-R65A 四局闪退都是这一句）。空片元不写任何颜色，颜色附件的写掩码同时清零（不写的附件 Metal 内容未定义），效果与普通管线不设片元一致
+S2A_HELPER_SRC(h_mesh_nofrag, "mesh_nofrag", "#include <metal_stdlib>\nfragment void s2a_mesh_nofrag() {}\n");   // registered helper (nvn_helper.h); goes into archived mesh pipelines: source compile kept
 static id<MTLFunction> mtk_nofrag_fn(void) {
     static id<MTLFunction> fn; static dispatch_once_t once;
-    dispatch_once(&once, ^{ NSError *e = nil; id<MTLLibrary> l = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nfragment void s2a_mesh_nofrag() {}\n" options:nil error:&e];
+    dispatch_once(&once, ^{ NSError *e = nil; id<MTLLibrary> l = s2a_helper_lib(&h_mesh_nofrag, g_dev, &e);
         fn = [l newFunctionWithName:@"s2a_mesh_nofrag"]; if (!fn) MLOG("【红】 task / mesh: the empty fragment function failed to build: %s", e.localizedDescription.UTF8String); });
     return fn;
 }
@@ -1810,6 +1813,7 @@ static int geo_pt_pick(NvProg *pr, NvShader *base, int tf, int instances, int to
     *gs = side; *reader = creader; return 1;
 }
 static int geo_vs_writes(NvShader *vs) { for (int i = 0; i < vs->rf.nb; i++) if (vs->rf.b[i].rw) return 1; return 0; }   // the vertex stage writes memory (storage, images, pool tables)
+S2A_HELPER(h_geo_pack, "geo_pack", k_nvn_geo_pack_msl);   // registered helper (nvn_helper.h)
 static void geo_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
     NvShader *vs = pr->sh[0], *base = pr->sh[2];
     // Feedback on with a geometry shader that has no capture layout (control section strides all 0, e.g. Xenoblade 3 95bfab6122539993): the GPU captures nothing and still draws,
@@ -1877,7 +1881,7 @@ static void geo_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
         if (!gs->geo_pso) { gs->geo_pso_bad = 1; GEO_RED("【红】 geometry compute %s: %s（之后这支的几何绘制跳过、不重建）", gs->key, e.localizedDescription.UTF8String); return; } }
     if (gs->geo_pso.maxTotalThreadsPerThreadgroup < 32) { GEO_RED("【红】 geometry kernel cannot run a 32-thread group"); return; }
     static id<MTLComputePipelineState> pack;
-    if (!pack) { NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(k_nvn_geo_pack_msl) options:nil error:&e];
+    if (!pack) { NSError *e = nil; id<MTLLibrary> lib = s2a_helper_lib(&h_geo_pack, g_dev, &e);
         if (lib) pack = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"geo_pack_indices"] error:&e];
         if (!pack) { GEO_RED("【红】 geometry index compaction: %s", e.localizedDescription.UTF8String); return; } }
 

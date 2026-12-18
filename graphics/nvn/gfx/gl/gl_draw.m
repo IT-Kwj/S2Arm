@@ -5,6 +5,7 @@
 // 另：实例绘制（glDrawElementsInstanced + glVertexAttribDivisor）、多重采样目标（管线光栅样本数随附件）、查询对象（遮挡 = Metal 可见性计数、
 //   经过时间 = 命令缓冲 GPU 时间、生成图元数 = 按绘制参数精确计数）、同步对象（栅栏 = 本层共享事件的提交序号）。
 #include "gl_int.h"
+#include "../../nvn_helper.h"   // internal helper shaders: offline library / background prewarm
 #include <errno.h>
 #include <unistd.h>
 const char gl_slice_gl_draw = 1;   // 分片锚（gl_core.m 引用：静态链接时整片进来，见 gl_int.h「分片锚」）
@@ -139,6 +140,12 @@ static MTLScissorRect scissor_rect(NSUInteger width, NSUInteger height) {
     return (MTLScissorRect){(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)};
 }
 static MTLPixelFormat fmt_of(id<MTLTexture> t) { return t ? t.pixelFormat : MTLPixelFormatInvalid; }
+S2A_HELPER(h_gl_clear, "gl_clear", "#include <metal_stdlib>\nusing namespace metal;\n"
+    "vertex float4 gl_clear_v(uint i [[vertex_id]], constant float &z [[buffer(0)]]) {"
+    " const float2 p[3] = {float2(-1,-1),float2(3,-1),float2(-1,3)}; return float4(p[i],z,1); }\n"
+    "struct gl_clear_out { float4 c0 [[color(0)]], c1 [[color(1)]], c2 [[color(2)]], c3 [[color(3)]],"
+    " c4 [[color(4)]], c5 [[color(5)]], c6 [[color(6)]], c7 [[color(7)]]; };\n"
+    "fragment gl_clear_out gl_clear_f(constant float4 &c [[buffer(0)]]) { return {c,c,c,c,c,c,c,c}; }\n");   // registered helper (nvn_helper.h)
 static id<MTLRenderPipelineState> clear_pipeline(const gl_target *t, const MTLColorWriteMask writes[GL_COLOR_TARGETS]) {
     gl_dev_init();
     if (!g_clear_pso) { g_clear_pso = [NSMutableDictionary new]; g_clear_dss = [NSMutableDictionary new]; }
@@ -149,13 +156,7 @@ static id<MTLRenderPipelineState> clear_pipeline(const gl_target *t, const MTLCo
     id<MTLRenderPipelineState> ps;
     NSError *error = nil;
     if (!g_clear_lib) {
-        NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
-            "vertex float4 gl_clear_v(uint i [[vertex_id]], constant float &z [[buffer(0)]]) {"
-            " const float2 p[3] = {float2(-1,-1),float2(3,-1),float2(-1,3)}; return float4(p[i],z,1); }\n"
-            "struct gl_clear_out { float4 c0 [[color(0)]], c1 [[color(1)]], c2 [[color(2)]], c3 [[color(3)]],"
-            " c4 [[color(4)]], c5 [[color(5)]], c6 [[color(6)]], c7 [[color(7)]]; };\n"
-            "fragment gl_clear_out gl_clear_f(constant float4 &c [[buffer(0)]]) { return {c,c,c,c,c,c,c,c}; }\n";
-        g_clear_lib = [gl_dev newLibraryWithSource:src options:nil error:&error];
+        g_clear_lib = s2a_helper_lib(&h_gl_clear, gl_dev, &error);
         if (!g_clear_lib) { GLOG("【红】 清除辅助着色器编译失败：%s", error.localizedDescription.UTF8String); return nil; }
     }
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];

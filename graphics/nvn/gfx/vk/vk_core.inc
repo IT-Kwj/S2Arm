@@ -133,10 +133,11 @@ static id<MTLLibrary> g_util_lib;
 static NSMutableDictionary *g_util_kernels, *g_clear_pipelines, *g_clear_depth, *g_blit_pipelines;
 static id<MTLSamplerState> g_blit_samplers[2];
 static id<MTLBuffer> g_query_none;
+S2A_HELPER(h_vk_util, "vk_util", util_msl);   // registered helper (nvn_helper.h)
 static id<MTLFunction> util_fn(const char *name) {
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&mu);
-    if (!g_util_lib) { NSError *e = nil; g_util_lib = [g_dev newLibraryWithSource:@(util_msl) options:nil error:&e]; if (!g_util_lib) LOG("[vk] 【红】 utility shaders: %s", e.localizedDescription.UTF8String); }
+    if (!g_util_lib) { NSError *e = nil; g_util_lib = s2a_helper_lib(&h_vk_util, g_dev, &e); if (!g_util_lib) LOG("[vk] 【红】 utility shaders: %s", e.localizedDescription.UTF8String); }
     pthread_mutex_unlock(&mu);
     return g_util_lib ? [g_util_lib newFunctionWithName:@(name)] : nil;
 }
@@ -276,7 +277,8 @@ static id<MTLRenderPipelineState> clratt_pso(rs_t *s, uint32_t cmask, int depth,
     }
     [src appendFormat:@" };\nvertex float4 vk_clr_v(uint vid [[vertex_id]], constant float &z [[buffer(0)]]) { float2 p = float2(vid == 1 ? 3 : -1, vid == 2 ? 3 : -1); return float4(p, z, 1); }\n"
                        "fragment co vk_clr_f(constant uint4 *v [[buffer(0)]]) { co o;%@ return o; }\n", body];
-    NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:nil error:&e];
+    // 按附件类型拼的源码（不是固定一份，进不了离线库）：首遇在队列线程上现编，记进出图路上现编计数（nvn_helper.h）
+    NSError *e = nil; id<MTLLibrary> lib = s2a_src_lib_counted(g_dev, src, nil, &e, 1, "Vulkan 清附件（按附件类型拼）");
     if (!lib) { LOG("[vk] 【红】 clear-attachments shader: %s", e.localizedDescription.UTF8String); return nil; }
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
     pd.vertexFunction = [lib newFunctionWithName:@"vk_clr_v"]; pd.fragmentFunction = [lib newFunctionWithName:@"vk_clr_f"]; pd.rasterSampleCount = samples;

@@ -42,7 +42,7 @@ uint64_t mtl_ext_tex(void *tex); uint64_t mtl_present_ext(uint64_t serial, doubl
 int mtl_fit_bad(int kind); int mtl_grab_inflight(void); void mtl_fit_pillar(int kind); uint64_t mtl_grab_fit_token(void); int mtl_fit_judge_shot(uint64_t tok, const uint8_t *p, size_t w, size_t h, size_t row); void mtl_grab_next_present(void (^cb)(const uint8_t *bgra, size_t w, size_t h, size_t row));
 void nvn_be_set_frame(uint64_t f);
 
-#include "host_stubs.h"   // 宿主替身（与 Vulkan 层单测共用）
+#include "../tools/host_stubs.h"   // 宿主替身（与 Vulkan 层单测共用）
 
 static int fail;
 #define CHECK(c, ...) do { if (!(c)) { fail = 1; printf("✗ "); } else printf("✓ "); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)

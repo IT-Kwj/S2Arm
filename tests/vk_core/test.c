@@ -1,5 +1,5 @@
 // Vulkan 层核心命令补齐（#271 维护方批量）的真 GPU 回归：只经公开 Vulkan 入口（dm_vk_lookup → vkGetInstanceProcAddr），读回按规范手算的值逐字节核对。
-// 链直连层 libnvn.a + 宿主替身（graphics/nvn/tests/host_stubs.h），不起宿主。着色器：同目录 GLSL → glslangValidator → 出包工具 vk_shaders.py（Makefile 做）。
+// 链直连层 libnvn.a + 宿主替身（graphics/nvn/tools/host_stubs.h），不起宿主。着色器：同目录 GLSL → glslangValidator → 出包工具 vk_shaders.py（Makefile 做）。
 // 用法：make -f tests/vk_core/Makefile vk-core-test（末行 ✓ / ✗）
 #define VK_NO_PROTOTYPES
 #include <dirent.h>

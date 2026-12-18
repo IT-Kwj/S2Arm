@@ -19,7 +19,7 @@ NVN_A := build/nvn/mac/libnvn.a
 HOST_LIBS += $(NVN_A) -framework ImageIO -framework UniformTypeIdentifiers -framework VideoToolbox -framework CoreMedia -framework CoreVideo
 $(BUILD)/s2arm-host: $(NVN_A)
 $(NVN_A): FORCE
-	$(MAKE) -C graphics/nvn mac
+	$(MAKE) -C graphics/nvn mac mac-helpers   # mac-helpers：直连层内部辅助着色器离线库（graphics/nvn/nvn_helper.h），宿主旁 build/nvn/nvn_helpers/
 # GL 层运行时兜底的 GLSL 翻译 + glslang（graphics/nvn/Makefile libglx：库里没有的 GLSL 首遇现编；SPIRV-Cross 用 libdsx 那份）
 GLX_A := build/nvn/mac/libglx.a
 HOST_LIBS += $(GLX_A)
@@ -53,7 +53,7 @@ NVN_IOS_A := build/nvn$(APPLE_GFX_OUT)/ios/libnvn.a
 IOS_LIBS += $(NVN_IOS_A) -framework ImageIO -framework UniformTypeIdentifiers -framework VideoToolbox -framework CoreMedia -framework CoreVideo
 ios: $(NVN_IOS_A)
 $(NVN_IOS_A): FORCE
-	$(MAKE) -C graphics/nvn ios $(APPLE_GFX_ARGS) $(if $(APPLE_GFX_OUT),OUT=$(abspath build/nvn$(APPLE_GFX_OUT)))
+	$(MAKE) -C graphics/nvn ios ios-helpers $(APPLE_GFX_ARGS) $(if $(APPLE_GFX_OUT),OUT=$(abspath build/nvn$(APPLE_GFX_OUT)))   # ios-helpers：内部辅助着色器离线库，pack/shell_build.sh 拷进 App
 GLX_IOS_A := build/nvn$(APPLE_GFX_OUT)/ios/libglx.a
 IOS_LIBS += $(GLX_IOS_A)
 ios: $(GLX_IOS_A)

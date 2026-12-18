@@ -25,7 +25,7 @@ static uint64_t g_tensor_skip, g_tensor_up, g_tensor_red, g_tensor_off;
 #include "tensor_rules.h"   // 识别与规则（选图、两族有效区域、输出域）：与安卓回放层 rp_tensor.inc 同一份
 _Static_assert((int)S2A_TENSOR_PUSH_SLOTS == (int)NVN2_PUSH_SLOTS, "tensor_rules.h 的推常量槽数与 NVN2 不符");
 int s2a_screen_w(void); int s2a_screen_h(void);   // runtime/src/widen.c（满屏门之后的屏幕宽 / 高；原生 16:9 = 1920 × 1080）
-int s2a_widen_force_native(int on);   // runtime/src/widen.c：运行中退回原生 16:9（图形单测由 tests/host_stubs.h 给桩）
+int s2a_widen_force_native(int on);   // runtime/src/widen.c：运行中退回原生 16:9（图形单测由 tools/host_stubs.h 给桩）
 static s2a_tensor_widen_t g_tensor_widen;   // 只在 g_rmu 外、派发线程里改（tensor_standin 由录制 / 编码线程串行调）
 // 诊断开关 DM_NVN_TENSOR_STANDIN=0（11-11 #376 / #464：M1 主机模式 Metal 4 进场景后 GPU 挂死，顶替用的 Metal 4 版 MetalFX 空间放大是头号嫌疑）：网络照旧不派发，
 //   出口层也不做顶替（不平方、不调 MetalFX、不拷），输出图这一遍不写——画面不对，只为判挂死是不是顶替引起的。缺省（不设 / 其他值）照旧顶替，零变化
@@ -123,8 +123,9 @@ static const char k_tensor_sq_msl[] =
 //   cache missed. On Switch 2 with the stand-in on, mtl_init starts the build in the background (tensor_sq_prewarm); the first pass waits for it (tensor_sq_ready), as ixc_prewarm / ixc_ready
 static id<MTLComputePipelineState> g_tsq_ps, g_tsrgb_ps; static NSError *g_tsq_err;
 static dispatch_group_t g_tsq_pre;   // the background build, NULL = not started
+S2A_HELPER(h_tensor_sq, "tensor_sq", k_tensor_sq_msl);   // registered helper (nvn_helper.h)
 static void tensor_sq_build(void) {
-    NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(k_tensor_sq_msl) options:nil error:&e]; id<MTLFunction> f = lib ? [lib newFunctionWithName:@"tensor_sq"] : nil;
+    NSError *e = nil; id<MTLLibrary> lib = s2a_helper_lib(&h_tensor_sq, g_dev, &e); id<MTLFunction> f = lib ? [lib newFunctionWithName:@"tensor_sq"] : nil;
     id<MTLFunction> g = lib ? [lib newFunctionWithName:@"tensor_srgb"] : nil;
     g_tsq_ps = f ? [g_dev newComputePipelineStateWithFunction:f error:&e] : nil;
     g_tsrgb_ps = g_tsq_ps && g ? [g_dev newComputePipelineStateWithFunction:g error:&e] : nil; g_tsq_err = e;

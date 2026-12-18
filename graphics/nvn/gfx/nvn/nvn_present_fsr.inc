@@ -235,6 +235,8 @@ static pthread_mutex_t g_fsr_mu = PTHREAD_MUTEX_INITIALIZER;   // 管线的一�
 static id<MTLRenderPipelineState> g_fsr_pso[3];   // 0 面积缩小 1 EASU 2 RCAS（目标都是 BGRA8Unorm 的中间图）
 static int g_fsr_state;                           // 0 没建过 1 好了 -1 建不出（已报红，不再试）
 // 关快速数学：RCAS 的式子要 IEEE 的 NaN（文件头第 3 条）；顺带让 GPU 与 CPU 参考的逐像素差只剩舍入
+S2A_HELPER_SAFE(h_fsr, "fsr", k_present_fsr_msl);   // registered helper (nvn_helper.h), safe math like present_fsr_library
+// tests rebuild mutated sources through this one
 static id<MTLLibrary> present_fsr_library(const char *src, NSError **e) {
     MTLCompileOptions *co = [MTLCompileOptions new]; co.mathMode = MTLMathModeSafe;
     return [g_dev newLibraryWithSource:@(src) options:co error:e];
@@ -249,7 +251,7 @@ static id<MTLRenderPipelineState> present_fsr_pso(id<MTLLibrary> lib, NSString *
 static int present_fsr_pipelines(void) {
     pthread_mutex_lock(&g_fsr_mu);
     if (!g_fsr_state) {
-        NSError *e = nil; id<MTLLibrary> lib = present_fsr_library(k_present_fsr_msl, &e);
+        NSError *e = nil; id<MTLLibrary> lib = s2a_helper_lib(&h_fsr, g_dev, &e);
         NSString *names[3] = {@"fsr_down", @"fsr_easu", @"fsr_rcas"}; int ok = lib != nil;
         for (int i = 0; ok && i < 3; i++) { g_fsr_pso[i] = present_fsr_pso(lib, names[i], &e); ok = g_fsr_pso[i] != nil; }
         if (!ok) RED_ONCE(207, "FSR：着色器 / 管线建不出（%s），上屏照旧双线性", e ? e.localizedDescription.UTF8String : "函数缺失");

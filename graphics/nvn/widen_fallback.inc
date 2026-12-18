@@ -123,9 +123,10 @@ static int wd_fb_want_self(uint64_t ser, id<MTLTexture> mt, uint32_t r5[5]) {
     { static int n; if (n++ < 4) WD_P2_LOG("宽屏·原比例回退：世界目标 ser=%llu 本帧没清屏，自己在两侧带放哨兵（存储 %u,%u %ux%u、两侧带 %u）", (unsigned long long)ser, r5[0], r5[2], r5[1], r5[3], r5[4]); }
     return 1;
 }
+S2A_HELPER(h_wd_p2, "wd_p2", k_wd_p2_msl);   // registered helper (nvn_helper.h)
 static id<MTLComputePipelineState> wd_p2_pso(void) {
     static id<MTLComputePipelineState> ps; static int failed;
-    if (!ps && !failed) { NSError *e = nil; id<MTLLibrary> lib = [WD_P2_DEV newLibraryWithSource:@(k_wd_p2_msl) options:nil error:&e]; id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"wd_p2"] : nil;
+    if (!ps && !failed) { NSError *e = nil; id<MTLLibrary> lib = s2a_helper_lib(&h_wd_p2, WD_P2_DEV, &e); id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"wd_p2"] : nil;
         ps = fn ? [WD_P2_DEV newComputePipelineStateWithFunction:fn error:&e] : nil;
         if (!ps) { failed = 1; WD_P2_LOG("【红】 宽屏·原比例回退：两侧覆盖采样管线建不出（%s），不判回退", e.localizedDescription.UTF8String); } }
     return ps;
