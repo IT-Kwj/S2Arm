@@ -43,7 +43,10 @@ static pthread_mutex_t observed_mu = PTHREAD_MUTEX_INITIALIZER;
 #define OBS_TYPE(f) _Static_assert(__builtin_types_compatible_p(__typeof__(&__wrap_##f), PFN_##f), #f " signature")
 static struct { VkImageView view; VkImage image; VkImageSubresourceRange range; unsigned char dead; } observed_views[256];   // dead：已销毁（同一个句柄重新创建时清零）
 static struct observed_framebuffer observed_fbs[256];
-static struct { VkDescriptorSet set; VkImageView views[4][8]; } observed_sets[256];
+// 每组按（binding, 元素）稀疏记写进去的图像视图：普通组只用 0–3 号、元素 < 8；整池组（05b139286 起挪进 set 4）号按「阶段 × 144 种图像类型 × 2」
+//   定（nvn_vk_pool_set.h），号与元素都可能很大，所以不按定长二维表记
+enum { OBSERVED_SLOTS = 512 };
+static struct { VkDescriptorSet set; unsigned n; struct { uint32_t binding, elem; VkImageView view; } e[OBSERVED_SLOTS]; } observed_sets[256];
 static unsigned observed_nv, observed_nf, observed_ns, observed_draws, observed_overlap, observed_copies;
 static unsigned observed_descriptor_writes;
 static unsigned observed_dead_samples;   // 绘制时绑着的组里被采样的、已经销毁的视图条数（整池组回收：补丁没还原时才会出现）
@@ -75,7 +78,15 @@ static unsigned observed_view(VkImageView v) {
 }
 static unsigned observed_set(VkDescriptorSet s) {
     for(unsigned i=0;i<observed_ns;i++)if(observed_sets[i].set==s)return i;
-    REQUIRE(observed_ns<256);unsigned i=observed_ns++;observed_sets[i].set=s;memset(observed_sets[i].views,0,sizeof observed_sets[i].views);return i;
+    REQUIRE(observed_ns<256);unsigned i=observed_ns++;observed_sets[i].set=s;observed_sets[i].n=0;return i;
+}
+static VkImageView observed_slot_get(unsigned si,uint32_t b,uint32_t e) {
+    for(unsigned k=0;k<observed_sets[si].n;k++)if(observed_sets[si].e[k].binding==b&&observed_sets[si].e[k].elem==e)return observed_sets[si].e[k].view;
+    return VK_NULL_HANDLE;
+}
+static void observed_slot_put(unsigned si,uint32_t b,uint32_t e,VkImageView v) {
+    for(unsigned k=0;k<observed_sets[si].n;k++)if(observed_sets[si].e[k].binding==b&&observed_sets[si].e[k].elem==e){observed_sets[si].e[k].view=v;return;}
+    REQUIRE(observed_sets[si].n<OBSERVED_SLOTS);unsigned k=observed_sets[si].n++;observed_sets[si].e[k].binding=b;observed_sets[si].e[k].elem=e;observed_sets[si].e[k].view=v;
 }
 OBS_REAL(vkCreateImageView);
 VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateImageView(VkDevice d,const VkImageViewCreateInfo *p,const VkAllocationCallbacks *a,VkImageView *v) {
@@ -118,8 +129,8 @@ VKAPI_ATTR void VKAPI_CALL __wrap_vkUpdateDescriptorSets(VkDevice d,uint32_t n,c
     if (!atomic_load(&observed_active)) { __real_vkUpdateDescriptorSets(d, n, w, nc, cp); return; }
     pthread_mutex_lock(&observed_mu);
     observed_descriptor_writes += n;
-    for(uint32_t i=0;i<n;i++)if(w[i].descriptorType==VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE||w[i].descriptorType==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER){REQUIRE(w[i].dstBinding<4&&w[i].dstArrayElement+w[i].descriptorCount<=8);unsigned si=observed_set(w[i].dstSet);for(uint32_t k=0;k<w[i].descriptorCount;k++)observed_sets[si].views[w[i].dstBinding][w[i].dstArrayElement+k]=w[i].pImageInfo[k].imageView;}
-    for(uint32_t i=0;i<nc;i++){REQUIRE(cp[i].srcBinding<4&&cp[i].dstBinding<4&&cp[i].srcArrayElement+cp[i].descriptorCount<=8&&cp[i].dstArrayElement+cp[i].descriptorCount<=8);unsigned src=observed_set(cp[i].srcSet),dst=observed_set(cp[i].dstSet);for(uint32_t k=0;k<cp[i].descriptorCount;k++)observed_sets[dst].views[cp[i].dstBinding][cp[i].dstArrayElement+k]=observed_sets[src].views[cp[i].srcBinding][cp[i].srcArrayElement+k];}
+    for(uint32_t i=0;i<n;i++)if(w[i].descriptorType==VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE||w[i].descriptorType==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER){unsigned si=observed_set(w[i].dstSet);for(uint32_t k=0;k<w[i].descriptorCount;k++)observed_slot_put(si,w[i].dstBinding,w[i].dstArrayElement+k,w[i].pImageInfo[k].imageView);}
+    for(uint32_t i=0;i<nc;i++){unsigned src=observed_set(cp[i].srcSet),dst=observed_set(cp[i].dstSet);for(uint32_t k=0;k<cp[i].descriptorCount;k++)observed_slot_put(dst,cp[i].dstBinding,cp[i].dstArrayElement+k,observed_slot_get(src,cp[i].srcBinding,cp[i].srcArrayElement+k));}
     pthread_mutex_unlock(&observed_mu);__real_vkUpdateDescriptorSets(d,n,w,nc,cp);
 }
 OBS_TYPE(vkUpdateDescriptorSets);
@@ -144,8 +155,8 @@ VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdDraw(VkCommandBuffer c,uint32_t n,uint32_
     unsigned nsets=observed_sample_sets?observed_sample_sets():16;
     for(unsigned i=0;i<nsets;i++)if(observed_bound[i]){
       unsigned si=observed_set(observed_bound[i]);
-      for(unsigned binding=0;binding<4;binding++)for(unsigned elem=0;elem<8;elem++){
-        VkImageView v=observed_sets[si].views[binding][elem];if(!v)continue;
+      for(unsigned q=0;q<observed_sets[si].n;q++){
+        VkImageView v=observed_sets[si].e[q].view;if(!v)continue;
         unsigned s=observed_view(v);samples++;if(observed_views[s].dead)observed_dead_samples++;
         for(unsigned k=0;k<observed_fbs[f].n;k++){
             unsigned a=observed_view(observed_fbs[f].views[k]);

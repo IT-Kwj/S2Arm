@@ -56,7 +56,9 @@ uint64_t nvn_vk_pipe_demand_urgent_ups(void);   // 本局普通队原地升到�
 // budget, but have a separate demand identity and never wait on the caller.
 int  nvn_vk_pipe_demand_cold_kick(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32],
                                  const uint8_t variant_sha[32], nvn_gpu_pipe *cached);
+#if defined(S2A_NVN_PIPE_DEMAND_TEST)   // 只给单测看队里状态（产品不调；按去句柄键交回、不核着色器）
 int  nvn_vk_pipe_demand_state(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32], nvn_gpu_pipe *cached);
+#endif
 // 0 = 摘出并建好（写 *out）；1 = 未取到队中任务，调用方继续 wait；2 = 已接手但失败（写 why）。
 int  nvn_vk_pipe_demand_claim(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32], nvn_gpu_pipe *out, char *why, size_t why_cap);
 int  nvn_vk_pipe_demand_wait(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32], uint32_t wait_ms, nvn_gpu_pipe *out, char *why, size_t why_cap);

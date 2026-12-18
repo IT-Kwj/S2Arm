@@ -79,6 +79,11 @@ void nvn_gpu_buf_release(nvn_gpu_buf buf, nvn_gpu_retired_fn retired, void *user
 }
 uint8_t *nvn_gpu_buf_cpu(nvn_gpu_buf buf) { return (uint8_t *)buf; }
 void nvn_gpu_caps_get(nvn_gpu_caps *caps) { memset(caps, 0, sizeof *caps); }
+nvn_gpu_cmd rp_xfer_cmd(uint64_t *last) { (void)last; return NULL; }   // 跨对象拷贝（rp_buf.c xo_scan）用；本夹具不设别名，走不到
+void nvn_gpu_copy_buf(nvn_gpu_cmd cmd, nvn_gpu_buf src, uint64_t soff, nvn_gpu_buf dst, uint64_t doff, uint64_t bytes) {   // 跨对象拷贝（rp_buf.c xo_scan）：本夹具不设别名，走不到；照宿主内存拷
+    (void)cmd;
+    memmove((uint8_t *)dst + doff, (const uint8_t *)src + soff, (size_t)bytes);
+}
 void rp_test_pool_gone(void) {}
 void rp_test_land_copy(void *dst, const void *src, size_t len) {
     const size_t half = len / 2;

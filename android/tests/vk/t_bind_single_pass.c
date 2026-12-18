@@ -62,7 +62,7 @@ int main(void) {
     c.desc_layout = VK_NULL_HANDLE;
     c.desc_dirty = 0;
     nvn_gpu_bind(&c, ST, bindings, 2);
-    EXPECT("dirty-layout", c.desc_dirty == 0xf && !g_test_bind_layout);
+    EXPECT("dirty-layout", c.desc_dirty == NVK_SET_ALL && !g_test_bind_layout);   // 布局换了：全部组都脏（05b139286 起含整池组 set 4，共 5 组）
     c.desc_layout = a.layout;
     c.desc_dirty = 0;
     nvn_gpu_bind(&c, ST, bindings, 1);

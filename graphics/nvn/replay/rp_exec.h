@@ -296,6 +296,8 @@ extern int rp_split_pass_draws, rp_split_pass_max;   // 超长通道中途先交
 uint64_t rp_seg_serial(void);   // 第几个后端段：段里的暂存内容（arena 切片）只在同一段里能复用
 uint64_t rp_present_draw_count(void);   // 进程累计绘制笔数（帧级账同源）：[上屏] 交给后端回写暂存自动选择（nvn_gpu_land_auto_present）
 void rp_exec_totals(uint64_t *exec_ns, uint64_t *subs);   // 进程累计：最外层回放用时 / 提交次数（与帧级账同源，只读）
+void rp_pool_overlap_stats(uint64_t out[6]);   // [查池] rp_entry.c：嵌套池数 / 字节、部分重叠池数 / 交叠字节、改答外层次数、两个外层池都盖住次数
+void rp_buf_xobj_stats(uint64_t out[6]);   // rp_buf.c：虚拟池跨段绑定（同一批字节两个对象）的计数，口径见 rp_present.c S2A_POOLSTATS
 void rp_pool_stats_frame(void);   // [上屏] 帧边界：读一次开关；开着时每 1024 帧打一行 S2A_POOLSTATS
 void rp_pool_stats_end(void);     // 会话收尾：开着就再打一行（why=end）并关掉
 void rp_frame_take(uint64_t *exec_ns, uint64_t *draws, uint64_t *subs);   // 取走本帧的回放耗时 / 绘制笔数 / 提交次数（长帧日志用）

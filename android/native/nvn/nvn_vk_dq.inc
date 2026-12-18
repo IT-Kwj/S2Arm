@@ -881,7 +881,7 @@ static DQ_U uint32_t dq_pd_kind(int op) {
     default: return 0;
     }
 }
-#define DQ_PD(op) do { const uint32_t pk_ = dq_pd_kind(op); if (pk_) pd_note_cb(cb, pk_); } while (0)
+#define DQ_PD(op) do { const uint32_t pk_ = dq_pd_kind(op); if (pk_) pd_note_cb(cb, pk_); pd_count_cb(cb); } while (0)   // pd_count_cb：命令池放回规则按全部录制命令条数（backend_vulkan.c）
 #define DQ_BEGIN(op, T, extra) DQ_COUNT(op); DQ_PD(op); uint8_t *base_ = DQ_ON() ? dq_rec_begin(op, cb, sizeof(T) + (extra)) : NULL; if (!base_) goto direct; T *a = (T *)base_; uint8_t *at_ = base_ + sizeof(T)
 static DQ_U VKAPI_ATTR void VKAPI_CALL w_vkCmdPipelineBarrier(VkCommandBuffer cb, VkPipelineStageFlags src, VkPipelineStageFlags dst, VkDependencyFlags dep, uint32_t nm, const VkMemoryBarrier *m,
                                                          uint32_t nb, const VkBufferMemoryBarrier *b, uint32_t ni, const VkImageMemoryBarrier *im) {
@@ -1101,9 +1101,13 @@ static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkQueueSubmit(VkQueue q, uint32_t n
     return dq_queue_submit(q, n, si, f, NULL);
 }
 static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR *pi) { vk_dq_drain(); return vkQueuePresentKHR(q, pi); }
+// 真销毁经 NVK_OBJ_DESTROY（定义说明见下面 DQ_DESTROY_OC 那段）；命令池的包装在那段之前，兜底定义放这里
+#ifndef NVK_OBJ_DESTROY
+#define NVK_OBJ_DESTROY(f) f
+#endif
 static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkQueueWaitIdle(VkQueue q) { vk_dq_drain(); return vkQueueWaitIdle(q); }
 static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkDeviceWaitIdle(VkDevice d) { vk_dq_drain(); return vkDeviceWaitIdle(d); }
-static DQ_U VKAPI_ATTR void VKAPI_CALL w_vkDestroyCommandPool(VkDevice d, VkCommandPool p, const VkAllocationCallbacks *a) { vk_dq_drain(); vkDestroyCommandPool(d, p, a); }
+static DQ_U VKAPI_ATTR void VKAPI_CALL w_vkDestroyCommandPool(VkDevice d, VkCommandPool p, const VkAllocationCallbacks *a) { vk_dq_drain(); NVK_OBJ_DESTROY(vkDestroyCommandPool)(d, p, a); }
 static DQ_U VKAPI_ATTR void VKAPI_CALL w_vkFreeCommandBuffers(VkDevice d, VkCommandPool p, uint32_t n, const VkCommandBuffer *cb) { vk_dq_drain(); vkFreeCommandBuffers(d, p, n, cb); }
 static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkResetCommandBuffer(VkCommandBuffer cb, VkCommandBufferResetFlags f) { vk_dq_drain(); dq_cb_revive(cb); return vkResetCommandBuffer(cb, f); }
 
@@ -1178,24 +1182,26 @@ static DQ_U void vk_dq_shutdown(void) {
 // 销毁：队列里可能还有引用这个对象的调用没做（录了命令、没提交就放弃的那一段——同步模型下录完再销毁无害，这里得先把队列做完）。
 // 队列空时 vk_dq_drain 只是一次比较。原文没有这一层：它的引擎把资源销毁都推迟到槽退役之后。
 #define DQ_DESTROY(f, T) static DQ_U VKAPI_ATTR void VKAPI_CALL w_##f(VkDevice d, T o, const VkAllocationCallbacks *a) { vk_dq_drain(); f(d, o, a); }
+// 驱动侧对象计数要数的那几类：真销毁经 NVK_OBJ_DESTROY（后端的 backend_vulkan_objcount.inc 定义成「先过数再调驱动」；单独包含本文件的宿主用例直调驱动）
+#define DQ_DESTROY_OC(f, T) static DQ_U VKAPI_ATTR void VKAPI_CALL w_##f(VkDevice d, T o, const VkAllocationCallbacks *a) { vk_dq_drain(); NVK_OBJ_DESTROY(f)(d, o, a); }
 DQ_DESTROY(vkDestroyBuffer, VkBuffer)
 DQ_DESTROY(vkDestroyImage, VkImage)
-DQ_DESTROY(vkDestroyImageView, VkImageView)
-DQ_DESTROY(vkDestroyBufferView, VkBufferView)
-DQ_DESTROY(vkDestroyFramebuffer, VkFramebuffer)
-DQ_DESTROY(vkDestroyRenderPass, VkRenderPass)
-DQ_DESTROY(vkDestroyPipeline, VkPipeline)
+DQ_DESTROY_OC(vkDestroyImageView, VkImageView)
+DQ_DESTROY_OC(vkDestroyBufferView, VkBufferView)
+DQ_DESTROY_OC(vkDestroyFramebuffer, VkFramebuffer)
+DQ_DESTROY_OC(vkDestroyRenderPass, VkRenderPass)
+DQ_DESTROY_OC(vkDestroyPipeline, VkPipeline)
 DQ_DESTROY(vkDestroyPipelineLayout, VkPipelineLayout)
-DQ_DESTROY(vkDestroyDescriptorPool, VkDescriptorPool)
-DQ_DESTROY(vkDestroyQueryPool, VkQueryPool)
-DQ_DESTROY(vkDestroySampler, VkSampler)
-DQ_DESTROY(vkFreeMemory, VkDeviceMemory)
+DQ_DESTROY_OC(vkDestroyDescriptorPool, VkDescriptorPool)
+DQ_DESTROY_OC(vkDestroyQueryPool, VkQueryPool)
+DQ_DESTROY_OC(vkDestroySampler, VkSampler)
+DQ_DESTROY_OC(vkFreeMemory, VkDeviceMemory)
 DQ_DESTROY(vkDestroySemaphore, VkSemaphore)
 DQ_DESTROY(vkDestroyFence, VkFence)
-DQ_DESTROY(vkDestroyDescriptorSetLayout, VkDescriptorSetLayout)
-DQ_DESTROY(vkDestroyShaderModule, VkShaderModule)
+DQ_DESTROY_OC(vkDestroyDescriptorSetLayout, VkDescriptorSetLayout)
+DQ_DESTROY_OC(vkDestroyShaderModule, VkShaderModule)
 static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkFreeDescriptorSets(VkDevice d, VkDescriptorPool p, uint32_t n, const VkDescriptorSet *s) { vk_dq_drain(); return vkFreeDescriptorSets(d, p, n, s); }
-static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkResetDescriptorPool(VkDevice d, VkDescriptorPool p, VkDescriptorPoolResetFlags f) { vk_dq_drain(); return vkResetDescriptorPool(d, p, f); }
+static DQ_U VKAPI_ATTR VkResult VKAPI_CALL w_vkResetDescriptorPool(VkDevice d, VkDescriptorPool p, VkDescriptorPoolResetFlags f) { vk_dq_drain(); const VkResult r = vkResetDescriptorPool(d, p, f); if (r == VK_SUCCESS) dpool_refill(p); return r; }
 
 void nvn_vk_dbg_dq_drain(void) { vk_dq_drain(); }   // 用例用：等录制线程做完此刻之前交出的全部调用（begin / end / reset 也入队后，读驱动侧计数前要先等）
 uint64_t nvn_vk_dbg_dq_recs(void) { return __atomic_load_n(&g_dq_recs, __ATOMIC_RELAXED); }   // 用例读：至今交给录制线程的调用数
@@ -1215,14 +1221,14 @@ uint64_t nvn_vk_dbg_dq_opcnt(const char *name) {   // 用例读：某一类调�
 static DQ_U VkResult dq_raw_queue_submit(VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence f) { return vkQueueSubmit(q, n, si, f); }
 static DQ_U VkResult dq_raw_reset_cmd_pool(VkDevice d, VkCommandPool p, VkCommandPoolResetFlags f) { return vkResetCommandPool(d, p, f); }
 static DQ_U void dq_raw_destroy_cmd_pool(VkDevice d, VkCommandPool p, const VkAllocationCallbacks *a) { vkDestroyCommandPool(d, p, a); }
-static DQ_U void dq_raw_destroy_desc_pool(VkDevice d, VkDescriptorPool p, const VkAllocationCallbacks *a) { vkDestroyDescriptorPool(d, p, a); }
-static DQ_U void dq_raw_destroy_query_pool(VkDevice d, VkQueryPool p, const VkAllocationCallbacks *a) { vkDestroyQueryPool(d, p, a); }
-static DQ_U void dq_raw_destroy_framebuffer(VkDevice d, VkFramebuffer f, const VkAllocationCallbacks *a) { vkDestroyFramebuffer(d, f, a); }
-static DQ_U void dq_raw_destroy_render_pass(VkDevice d, VkRenderPass r, const VkAllocationCallbacks *a) { vkDestroyRenderPass(d, r, a); }
-static DQ_U void dq_raw_destroy_image_view(VkDevice d, VkImageView v, const VkAllocationCallbacks *a) { vkDestroyImageView(d, v, a); }
-static DQ_U void dq_raw_destroy_pipeline(VkDevice d, VkPipeline p, const VkAllocationCallbacks *a) { vkDestroyPipeline(d, p, a); }
+static DQ_U void dq_raw_destroy_desc_pool(VkDevice d, VkDescriptorPool p, const VkAllocationCallbacks *a) { NVK_OBJ_DESTROY(vkDestroyDescriptorPool)(d, p, a); }
+static DQ_U void dq_raw_destroy_query_pool(VkDevice d, VkQueryPool p, const VkAllocationCallbacks *a) { NVK_OBJ_DESTROY(vkDestroyQueryPool)(d, p, a); }
+static DQ_U void dq_raw_destroy_framebuffer(VkDevice d, VkFramebuffer f, const VkAllocationCallbacks *a) { NVK_OBJ_DESTROY(vkDestroyFramebuffer)(d, f, a); }
+static DQ_U void dq_raw_destroy_render_pass(VkDevice d, VkRenderPass r, const VkAllocationCallbacks *a) { NVK_OBJ_DESTROY(vkDestroyRenderPass)(d, r, a); }
+static DQ_U void dq_raw_destroy_image_view(VkDevice d, VkImageView v, const VkAllocationCallbacks *a) { NVK_OBJ_DESTROY(vkDestroyImageView)(d, v, a); }
+static DQ_U void dq_raw_destroy_pipeline(VkDevice d, VkPipeline p, const VkAllocationCallbacks *a) { NVK_OBJ_DESTROY(vkDestroyPipeline)(d, p, a); }
 static DQ_U void dq_raw_destroy_buffer(VkDevice d, VkBuffer b, const VkAllocationCallbacks *a) { vkDestroyBuffer(d, b, a); }
-static DQ_U void dq_raw_free_memory(VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a) { vkFreeMemory(d, m, a); }
+static DQ_U void dq_raw_free_memory(VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a) { NVK_OBJ_DESTROY(vkFreeMemory)(d, m, a); }
 
 uint64_t nvn_vk_dbg_dq_drain_calls(void) { return atomic_load_explicit(&g_dq_drain_calls, memory_order_relaxed); }   // 用例读：累计进入 vk_dq_drain() 次数
 uint64_t nvn_vk_dbg_dq_stat(int i) { return i >= 0 && i < DQS_N ? __atomic_load_n(&g_dq_st[i], __ATOMIC_RELAXED) : 0; }   // 用例读：等活读数（见 DQS_*；nvk_diag 的 GPUTIME 位 开着才计）

@@ -547,6 +547,65 @@ static void test_pool_arrays(void) {
     }
 }
 
+// 一段里两种贴图整池（2D + 2D 数组）+ 采样器整池：翻译器按贴图类型各出一个整池数组，宿主按声明类型各建池表。
+//   mode 0 出库：两条贴图池绑定 + 一条采样器池绑定，三个数组长各自特化，4 次取 + 2 次组合 = 10 个 NonUniform；
+//   mode 1 反射里同种贴图池出现两次 → 拒；mode 2 .spv 里 2D 数组那池的图像类型改成非数组（与名字不符）→ 拒
+static void test_multi_pool_arrays(void) {
+    const char *profile = "{\"capabilities\":{\"supportsShaderNonUniformIndexing\":true}}";
+    int pool_used = 0;
+    struct s2a_libpack_gfx gfx = { .profile_json = profile, .profile_bytes = strlen(profile), .uses_pool_arrays = &pool_used,
+                                   .texture_array_length = 37, .sampler_array_length = 9 };
+    for (int mode = 0; mode < 3; mode++) {
+        char json[640];
+        snprintf(json, sizeof json,
+                 "{\"key\":\"1032547698badcfe_b\",\"stage\":\"ps\",\"dm_ctl\":\"1032547698badcfe\",\"bindings\":["
+                 "{\"msl_name\":\"fp_t2d_cb0_40000000\",\"kind\":\"tex\",\"reg\":null,\"arg_id\":2},"
+                 "{\"msl_name\":\"fp_s_cb0_40000000\",\"kind\":\"?\",\"arg_id\":3},"
+                 "{\"msl_name\":\"%s\",\"kind\":\"tex\",\"reg\":null,\"arg_id\":4}]}",
+                 mode == 1 ? "fp_t2d_cb0_40000000" : "fp_t2da_cb0_40000000");
+        uint32_t fs[sizeof libpack_pool2_frag_spv / 4]; memcpy(fs, libpack_pool2_frag_spv, sizeof fs);
+        for (size_t i = 5; mode == 2 && i < sizeof fs / 4; i += fs[i] >> 16)
+            if ((fs[i] & 65535) == SpvOpTypeImage && fs[i+5]) fs[i+5] = 0;
+        uint8_t *j = NULL; size_t n = 0; char why[192] = "";
+        pool_used = 0;
+        int rc = c0_program(&gfx, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, json, fs, sizeof fs, &j, &n, why, sizeof why);
+        if (mode) {
+            CHECK(rc == S2A_LIBPACK_REJECT && !j, mode == 1 ? "同种贴图整池在反射里出现两次 → 拒" : "贴图整池的图像类型与名字不符 → 拒");
+        } else {
+            if (rc) printf("multi pool array: %s\n", why);
+            CHECK(rc == S2A_LIBPACK_HIT && j && pool_used, "2D + 2D 数组两种贴图整池与采样器整池同段出库");
+            struct fd_program out = {0};
+            if (j && !nvn_vk_program_parse_graphics(j, n, &out, why, sizeof why)) {
+                int t16 = 0, t28 = 0, samp = 0;
+                for (int k = 0; k < out.binding_count; k++) {
+                    struct fd_binding *b = &out.bindings[k];
+                    t16 += b->pool == 1 && b->binding == 16 && b->count == 37;
+                    t28 += b->pool == 1 && b->binding == 28 && b->count == 37;
+                    samp += b->pool == 2 && b->binding == 22 && b->count == 9;
+                }
+                CHECK(t16 == 1 && t28 == 1 && samp == 1, "两条贴图池绑定（16 / 28，池长 37）+ 一条采样器池绑定（22，池长 9）");
+                const uint32_t *p = (const uint32_t *)out.stage[1].spirv;
+                size_t pn = out.stage[1].spirv_bytes / 4;
+                int arrays37 = 0, arrays9 = 0, marks = 0, big = 0;
+                for (size_t i = 5; i < pn; i += p[i] >> 16) {
+                    unsigned op = p[i] & 65535;
+                    if (op == SpvOpTypeArray)
+                        for (size_t q = 5; q < pn; q += p[q] >> 16)
+                            if ((p[q] & 65535) == SpvOpConstant && p[q+2] == p[i+3]) {
+                                arrays37 += p[q+3] == 37; arrays9 += p[q+3] == 9; big += p[q+3] >= 4096;
+                            }
+                    if (op == SpvOpDecorate && p[i+2] == SpvDecorationNonUniform) marks++;
+                }
+                CHECK(arrays37 == 2 && arrays9 == 1 && !big && marks == 10, "三个整池数组长各自特化（37 / 37 / 9），4 次取 + 2 次组合标 NonUniform");
+                nvn_vk_program_free(&out);
+            } else {
+                CHECK(0, "多整池程序进入共用解析器");
+            }
+        }
+        free(j);
+    }
+}
+
 int main(void) {
     const char *tmp = getenv("TMPDIR"); if (!tmp || !*tmp) tmp = "/tmp";
     char tmpl[TMPL_CAP];
@@ -1045,6 +1104,62 @@ int main(void) {
             CHECK(parsed_rc == 0 && texture == 1 && support == 1,
                   variant == SUPPORT_LISTED ? "compute v2 explicit support is emitted once" :
                            "compute v2 unlisted support is recovered from SPIR-V");
+            if (!parsed_rc) nvn_vk_program_free_compute(&parsed);
+        }
+        free(j); s2a_libpack_close(cl);
+        char path[400]; snprintf(path, sizeof path, "%s/lib.idx", g_dir); unlink(path);
+        snprintf(path, sizeof path, "%s/lib.000.pak", g_dir); unlink(path); rmdir(g_dir);
+        snprintf(g_dir, sizeof g_dir, "%s", tmpl);
+    }
+
+    // 计算段声明了 cp_c0（绑定 35）、_b.json 没列：入口静态不用 → 不进布局、照常出库；入口用到 → 仍拒。
+    //   v1（反射只列图像）、v2（反射列分离采样器）两条路各核一遍
+    for (int c = 0; c < 4; c++) {
+        const int used = c & 1, v2 = c >> 1;
+        const uint8_t key[8] = { 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7 };
+        char reflection[512];
+        snprintf(reflection, sizeof reflection,
+                 "{\"key\":\"c0c1c2c3c4c5c6c7_b\",\"stage\":\"cs\",\"dm_ctl\":\"c0c1c2c3c4c5c6c7\",\"bindings\":["
+                 "%s{\"msl_name\":\"cp_i0\",\"kind\":\"img\",\"reg\":0,\"arg_id\":4}]}",
+                 v2 ? "{\"msl_name\":\"cp_t_cb196610_1056805A\",\"kind\":\"tex\",\"reg\":128,\"arg_id\":1},"
+                      "{\"msl_name\":\"cp_t_cb196610_1056805ASmplr\",\"kind\":\"samp\",\"reg\":0,\"arg_id\":2}," : "");
+        // v1 用只写图像的着色器；v2 用带分离采样器的着色器（反射列分离采样器才走 v2）
+        const uint32_t *spv = v2 ? (used ? libpack_c0_used_comp_spv : libpack_c0_idle_comp_spv)
+                                 : (used ? libpack_c0img_used_comp_spv : libpack_c0img_idle_comp_spv);
+        size_t spv_size = v2 ? (used ? sizeof libpack_c0_used_comp_spv : sizeof libpack_c0_idle_comp_spv)
+                             : (used ? sizeof libpack_c0img_used_comp_spv : sizeof libpack_c0img_idle_comp_spv);
+        snprintf(g_dir, sizeof g_dir, "%s/c0cs%d", tmpl, c);
+        CHECK(mkdir(g_dir, 0700) == 0, "create compute c0 pack directory");
+        size_t sizes[2] = { strlen(reflection), spv_size };
+        const uint8_t *payloads[2] = { (const uint8_t *)reflection, (const uint8_t *)spv };
+        struct trec records[2] = {
+            { .key = 0xc0c1c2c3c4c5c6c7, .kind = 1, .len = (uint32_t)sizes[0] },
+            { .key = 0xc0c1c2c3c4c5c6c7, .kind = 52, .len = (uint32_t)sizes[1] },
+        };
+        CHECK(mk_pack(records, 2, payloads, sizes, 1) == 0, "compute c0 pack written");
+        struct s2a_libpack *cl = NULL;
+        CHECK(s2a_libpack_open(&cl, g_dir) == 1 && cl, "open compute c0 pack");
+        uint8_t *j = NULL; size_t jl = 0; char why[192] = "";
+        int c0_why = -1;
+        int rc = cl ? s2a_libpack_compute_v1(cl, key, 1, "h", "c", 32768, NULL, &j, &jl, why, sizeof why, &c0_why) : -1;
+        if (used) {
+            if (rc != S2A_LIBPACK_REJECT) fprintf(stderr, "c0 used case %d returned %d: %s\n", c, rc, why);
+            CHECK(rc == S2A_LIBPACK_REJECT && !j && strstr(why, "binding 35 has no"),
+                  v2 ? "compute v2: cp_c0 the entry reads but reflection omits is still rejected" :
+                       "compute v1: cp_c0 the entry reads but reflection omits is still rejected");
+        } else {
+            static struct nvn_vk_compute_program parsed;
+            int parsed_rc = rc == 0 && j ? nvn_vk_program_parse_compute(j, jl, &parsed, why, sizeof why) : -1;
+            int b35 = 0, b29 = 0;
+            for (int i = 0; !parsed_rc && i < parsed.binding_count; i++) {
+                b35 += parsed.bindings[i].binding == 35;
+                b29 += parsed.bindings[i].binding == 29;
+            }
+            if (rc || parsed_rc) fprintf(stderr, "c0 idle case %d returned %d / parse %d: %s\n", c, rc, parsed_rc, why);
+            CHECK(rc == 0 && parsed_rc == 0 && b29 == 1 && !b35 &&
+                  has(j, v2 ? "\"schema\":\"s2a-direct-program-v2\"" : "\"schema\":\"s2a-direct-program-v1\""),
+                  v2 ? "compute v2: unused cp_c0 absent from reflection is left out of the layout" :
+                       "compute v1: unused cp_c0 absent from reflection is left out of the layout");
             if (!parsed_rc) nvn_vk_program_free_compute(&parsed);
         }
         free(j); s2a_libpack_close(cl);
@@ -1614,6 +1729,7 @@ int main(void) {
         snprintf(g_dir, sizeof g_dir, "%s/c0", tmpl);
         CHECK(mkdir(g_dir, 0700) == 0, "create graphics c0 pack directory");
         test_pool_arrays();
+    test_multi_pool_arrays();
         static const char *PS_C0_FMT =
             "{\"key\":\"1032547698badcfe_b\",\"stage\":\"ps\",\"dm_ctl\":\"1032547698badcfe\",\"bindings\":["
             "{\"msl_name\":\"fp_c%u\",\"kind\":\"drvcb\",\"bank\":%u,\"arg_id\":%u}]}";

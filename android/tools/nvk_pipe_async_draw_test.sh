@@ -2,13 +2,22 @@
 # 新回放层首用管线异步的绘制级宿主用例（android/tests/nvk_pipe_async_draw_test.c）：
 # 真 rp_draw.c / rp_pass.c + 真 nvn_vk_pipe_demand.c / nvn_pipe_pend.c / nvn_first_use.c，后端用 t_nvn_replay.c 的替身、建管线换成可控闸。
 # 两组开关值各跑一个进程（main：item 30 / frame 100 / unsafe 300 ms；unbounded：unsafe 0 = 不设限），再在 ASan 下各跑一遍。
-# 负对照（S2A_PA_NEG=skip_safe|budget|epoch）：把对应一处改成典型错误写法后编，期望红。无 GPU。
+# 负对照（S2A_PA_NEG=skip_safe|budget|epoch|peek_state|peek_write|peek_plan|peek_queue|peek_dss|peek_fetch|peek_resume|peek_compute|peek_cclaim|peek_cdirty）：把对应一处改成典型错误写法后编，期望红。无 GPU。
+#   peek_*：首遇推演（rp_peek.inc）——不处理状态命令 / 延后句柄写回录制 / 通道只按本笔的槽 / 不看队列里排着的提交 / 只改深度模板不求新配方 / 程序不在手不取库
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
 cc="${CC:-cc}"
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 rp=graphics/nvn/replay
 draw="$repo/$rp/rp_draw.c"; demand="$repo/android/native/nvn/nvn_vk_pipe_demand.c"
+state_c="$repo/$rp/rp_state.c"; pass_c="$repo/$rp/rp_pass.c"
+mut() {   # mut 源 目标 锚点 换成：锚点必须正好一处
+    python3 - "$1" "$2" "$3" "$4" <<'PY'
+import sys; src, dst, a, b = sys.argv[1:]; s = open(src).read()
+if s.count(a) != 1: raise SystemExit('负对照锚点变了：' + a)
+open(dst, 'w').write(s.replace(a, b))
+PY
+}
 case "${S2A_PA_NEG:-}" in
     '') ;;
     skip_safe) python3 - "$draw" "$tmp/rp_draw.c" 'const int why_not = rp_fu_skip_why(rt, pd, rp_fu_storage_write());' 'const int why_not = (rp_fu_skip_why(rt, pd, rp_fu_storage_write()), 0);' <<'PY'   # 不可跳理由一律判成 0（可跳）：首帧 / SSBO / 遮挡的「按理由等」断言红
@@ -29,11 +38,27 @@ if s.count(a) != 1: raise SystemExit('负对照锚点变了：' + a)
 open(dst, 'w').write(s.replace(a, b))
 PY
         demand="$tmp/nvn_vk_pipe_demand.c" ;;
+    peek_state|peek_queue|peek_dss|peek_fetch|peek_resume|peek_compute|peek_cclaim|peek_cdirty)   # rp_peek.inc 由 rp_draw.c 收进来：拷一份 rp_draw.c 到同目录，引号 include 先找它旁边的
+        cp "$draw" "$tmp/rp_draw.c"; draw="$tmp/rp_draw.c"
+        case "$S2A_PA_NEG" in
+            peek_state) mut "$repo/$rp/rp_peek.inc" "$tmp/rp_peek.inc" '            default: (void)rp_state_apply(' '            case OP_BIND_STATE: break;
+            default: (void)rp_state_apply(' ;;
+            peek_queue) mut "$repo/$rp/rp_peek.inc" "$tmp/rp_peek.inc" 'k->nq = nvn_aq_peek ? nvn_aq_peek(k->queued, PK_QUEUED_MAX) : 0;' 'k->nq = 0;' ;;
+            peek_dss) mut "$repo/$rp/rp_peek.inc" "$tmp/rp_peek.inc" 'const int pipe = (k->dirty & (RP_CHG_PIPE | RP_CHG_DSS)) ||' 'const int pipe = (k->dirty & RP_CHG_PIPE) ||' ;;
+            peek_fetch) mut "$repo/$rp/rp_peek.inc" "$tmp/rp_peek.inc" 'const int want_fetch = pk_rc == 1;' 'const int want_fetch = 0 && pk_rc == 1;' ;;
+            peek_resume) mut "$repo/$rp/rp_peek.inc" "$tmp/rp_peek.inc" 'if (g_pk.resumable == 1 || (g_pk.resumable == 2 && g_pk.sub_seq == g_pk_subseq)) {' 'if (0) {' ;;   # 接手时不接着推（修前）
+            peek_cdirty) mut "$repo/$rp/rp_peek.inc" "$tmp/rp_peek.inc" 'if (nvn_gpu_ok(cr) && cp && nvn_gpu_cpipe_prepare_dirty) nvn_gpu_cpipe_prepare_dirty(cp);' 'if (0) nvn_gpu_cpipe_prepare_dirty(cp);' ;;   # 后台不备脏页变体（修前）
+            peek_compute) mut "$repo/$rp/rp_peek.inc" "$tmp/rp_peek.inc" 'case OP_DISPATCH: pk_dispatch(k);' 'case OP_DISPATCH: if (0) pk_dispatch(k);' ;;   # 推演不看派发（修前）
+            peek_cclaim) mut "$draw" "$tmp/rp_draw.c.x" '        rp_peek_on_claim();   // 首遇推演：计算管线首遇' '        if (0) rp_peek_on_claim();   // 首遇推演：计算管线首遇'; mv "$tmp/rp_draw.c.x" "$tmp/rp_draw.c" ;;   # 计算管线首遇不触发推演（修前）
+        esac ;;
+    peek_write) mut "$state_c" "$tmp/rp_state.c" 'uint64_t *h = live ? (uint64_t *)b->h : tmp.h;' 'uint64_t *h = (uint64_t *)b->h;'; state_c="$tmp/rp_state.c" ;;
+    peek_plan) mut "$pass_c" "$tmp/rp_pass.c" 'else set = (uint8_t)(select_colors_rt(rt, plan_writes(rec, chmask, w0, all)) & all);' 'else { (void)rec; (void)chmask; set = w0; }'; pass_c="$tmp/rp_pass.c" ;;
     *) echo "未知负对照 $S2A_PA_NEG" >&2; exit 2 ;;
 esac
 incs=(-I "$repo" -I "$repo/graphics/nvn/gfx/nvn" -I "$repo/graphics/nvn/gfx/nvn/include" -I "$repo/graphics/nvn/gfx/tex" -I "$repo/$rp" -I "$repo/android/native/nvn")
 srcs=("$repo/android/tests/nvk_pipe_async_draw_test.c" "$repo/graphics/nvn/tests/nvn_clear_view_unused.c")
-for f in rp_exec.c rp_split.c rp_copy_t2b.c rp_clear_tex.c rp_draw_tex.c rp_state.c rp_entry.c rp_res.c rp_buf.c rp_pass.c rp_present.c nvn_unimpl.c; do srcs+=("$repo/$rp/$f"); done
+for f in rp_exec.c rp_split.c rp_copy_t2b.c rp_clear_tex.c rp_draw_tex.c rp_entry.c rp_res.c rp_buf.c rp_present.c nvn_unimpl.c; do srcs+=("$repo/$rp/$f"); done
+srcs+=("$state_c" "$pass_c")
 srcs+=("$draw" "$repo/graphics/nvn/gfx/nvn/nvn_tex.c" "$repo/graphics/nvn/gfx/tex/nvn_deswizzle.c" "$demand" "$repo/android/native/nvn/nvn_pipe_pend.c" "$repo/graphics/nvn/gfx/nvn/nvn_first_use.c")
 weak=(); [ "$(uname -s)" = Darwin ] && read -r -a weak <<< "$(cd "$repo" && python3 tools/weak_link_decl.py flags replay)"
 flags=(-std=c11 -D_DEFAULT_SOURCE -DS2A_TEST_TS_ALLOC -DS2A_NVN_PIPE_DEMAND_TEST=1 -O1 -g -pthread -Wall -Wextra -Werror)

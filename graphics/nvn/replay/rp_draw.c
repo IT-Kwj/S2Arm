@@ -21,7 +21,9 @@
 // 弱链接[replay]：rp_fence_done
 // 弱链接[replay]：nvn_dirty_since
 // 弱链接[replay]：nvn_dirty_protect_armed
+// 弱链接[replay]：nvn_gpu_cmd_record_ok（backend_vulkan.c 提供。真构建必有：与本文件同在 LinkSources.cmake 的 nvk 清单，安卓 s2arm_android 与鸿蒙直连后端都整份链；仅为不链后端的单测：replay-gs-topology 独立夹具、runtime/tests/mk/nvn_replay.mk 等）
 #pragma weak nvn_dirty_protect_armed
+#pragma weak nvn_gpu_cmd_record_ok
 #pragma weak rp_pool_ranges
 #pragma weak rp_sub_fence
 #pragma weak rp_fence_done
@@ -104,6 +106,8 @@ static uint64_t afbc_generation(void) {
 // 弱链接[replay]：rp_shader_peek
 // 弱链接[replay]：rp_shader_peek_fetch
 // 弱链接[replay]：rp_shader_peek_fetch_stats
+// 弱链接[replay]：rp_shader_peek_compute
+// 弱链接[replay]：rp_shader_peek_compute_stats（两个都由 gfx_plat/nvk_shader.c 提供。真构建必有：与本文件同在 LinkSources.cmake 的 nvk 清单，安卓 s2arm_android 与鸿蒙直连后端都整份链；仅为不链 nvk_shader.c 的单测：b2t-source、replay-land-bound 等回放独立夹具、tests/rp_draw_same_test.sh 等）
 // 弱链接[replay]：nvn_aq_peek
 // 弱链接[replay]：nvn_vk_pipe_demand_mark
 // 弱链接[replay]：nvn_vk_pipe_demand_marks
@@ -253,6 +257,8 @@ int  nvn_vk_pipe_demand_kick_urgent(const nvn_gpu_pipe_desc *, const uint8_t[32]
 int  rp_shader_peek(const struct rp_state *, const struct rp_shader_req *, const struct rp_prog **) __attribute__((weak));
 int  rp_shader_peek_fetch(const struct rp_state *, const struct rp_shader_req *, void (*)(void *, const struct rp_prog *), void *) __attribute__((weak));
 void rp_shader_peek_fetch_stats(uint64_t *, uint64_t *, uint64_t *) __attribute__((weak));
+int  rp_shader_peek_compute(const struct rp_state *, void (*)(void *, const struct rp_prog *), void *) __attribute__((weak));
+void rp_shader_peek_compute_stats(uint64_t *, uint64_t *, uint64_t *) __attribute__((weak));
 int  nvn_aq_peek(uint64_t *, int) __attribute__((weak));
 uint64_t nvn_vk_pipe_demand_urgent_ups(void) __attribute__((weak));
 static void rp_peek_on_claim(void);   // 首遇推演（rp_peek.inc，本文件末尾收进来）
@@ -757,6 +763,14 @@ int rp_pipe_fail_class(unsigned c, const char **reason, uint64_t *fails, uint64_
 // 回放核心自己的缓存没命中、要交后端现建 / 等后台建管线的那一段（nvn_plat.h 宿主阻塞段）：驱动编一条管线可以几秒，
 //   这期间本线程不碰游戏内存，平台的停世界事务不必等它（安卓上那时 2 秒到期即整局中止）。登记前先收回交给录制线程、
 //   还在读游戏内存的常量缓冲拷贝（同回放安全点的 quiesce），之后事务改映射时没有宿主线程在读。缓存命中的路径不进来。
+// 长帧拆账（hle_nvn.c 长帧行的「提交拆账」）：提交线程上逐项墙钟累计，帧末 rp_lf_split_take 取走清零。
+//   0 取程序（图形 rp_shader_resolve / 计算 rp_shader_resolve_compute：命中快路也算，量级可忽略）、1 当场建图形管线（同步建 / 接手队中的）、
+//   2 建计算管线、3 等后台建好。只有回放线程写；帧末那条线程按原子交换取
+enum { LFS_PROG, LFS_GPIPE, LFS_CPIPE, LFS_WAIT, LFS_N };
+static uint64_t g_lfs[LFS_N];
+static void lfs_add(int k, uint64_t t0) { __atomic_fetch_add(&g_lfs[k], rp_fu_now() - t0, __ATOMIC_RELAXED); }
+void rp_lf_split_take(uint64_t out[4]);
+void rp_lf_split_take(uint64_t out[4]) { for (int k = 0; k < LFS_N; k++) out[k] = __atomic_exchange_n(&g_lfs[k], 0, __ATOMIC_RELAXED); }
 static void rp_host_block_begin(void) {
     if (!nvn_plat_host_block_begin) return;
     rp_ub_fill_fence(0, UINT64_MAX);
@@ -764,7 +778,11 @@ static void rp_host_block_begin(void) {
 }
 static void rp_host_block_end(void) { if (nvn_plat_host_block_end) nvn_plat_host_block_end(); }
 // 同步取图形管线：后端缓存里已有（查表命中）不登记，没有才按宿主阻塞段交后端现建
-static nvn_gpu_rc rp_pipe_get_sync(const nvn_gpu_pipe_desc *pd, nvn_gpu_pipe *out, nvn_gpu_err *err) {
+static nvn_gpu_rc rp_pipe_get_sync_(const nvn_gpu_pipe_desc *pd, nvn_gpu_pipe *out, nvn_gpu_err *err);
+static nvn_gpu_rc rp_pipe_get_sync(const nvn_gpu_pipe_desc *pd, nvn_gpu_pipe *out, nvn_gpu_err *err) {   // 长帧拆账：当场建图形管线
+    const uint64_t t0 = rp_fu_now(); const nvn_gpu_rc r = rp_pipe_get_sync_(pd, out, err); lfs_add(LFS_GPIPE, t0); return r;
+}
+static nvn_gpu_rc rp_pipe_get_sync_(const nvn_gpu_pipe_desc *pd, nvn_gpu_pipe *out, nvn_gpu_err *err) {
     nvn_gpu_pipe hit = NULL;
     const int build = nvn_plat_host_block_begin && !(nvn_gpu_pipe_lookup && nvn_gpu_pipe_lookup(pd, &hit));
     if (build) rp_host_block_begin();
@@ -774,6 +792,24 @@ static nvn_gpu_rc rp_pipe_get_sync(const nvn_gpu_pipe_desc *pd, nvn_gpu_pipe *ou
 }
 // 首用取管线：kick→PENDING 时按 iOS pso_pend_take 的判定限时等/跳；可安全丢才跳，否则按 unsafe 上限等一次后标 stuck。
 // 返回 rc；*skip 非 0 = 本笔要跳过（此时 *out 为 NULL）。NONE/FAILED/ABSENT 都回退现场 SYNC 建。
+// 首遇队列按「描述去掉着色器句柄 + 程序内容身份」认活（nvn_vk_pipe_demand.c dem_key），后台建时再按身份借程序填句柄。
+//   同一身份可以先后对应两份程序：出库版被绑定核对拒收 / 输出核对撤下后，现编版以同一身份发布，着色器句柄与布局项顺序都不同。
+//   队列交回的管线可能是按另一份程序建的，拿去配这份程序的绑定就是「绑定项类别 != 布局」，整段失败。
+//   后端缓存按完整描述（含着色器指针）认管线：本笔描述在后端查到的恰好是交回的这条，才说明它是按这份程序的着色器建的；否则不用，现场建。
+static uint64_t g_fu_foreign;
+uint64_t rp_fu_foreign_count(void) { return __atomic_load_n(&g_fu_foreign, __ATOMIC_RELAXED); }
+static int fu_pipe_ours(const nvn_gpu_pipe_desc *pd, nvn_gpu_pipe p) {
+    if (!p || !nvn_gpu_pipe_lookup) return 1;   // 查不了（宿主夹具没链后端查表）：照旧
+    nvn_gpu_pipe chk = NULL;
+    if (nvn_gpu_pipe_lookup(pd, &chk) && chk == p) return 1;
+    const uint64_t n = __atomic_add_fetch(&g_fu_foreign, 1, __ATOMIC_RELAXED);
+    if (n <= 3 || !(n & 255)) {
+        char line[200];
+        snprintf(line, sizeof line, "首遇队列交回的管线不是按本笔程序的着色器建的（同身份换了程序）：不用、现场建（第 %llu 次）", (unsigned long long)n);
+        nvn_plat_log(NVN_PLAT_LOG_INFO, "draw", line);
+    }
+    return 0;
+}
 static nvn_gpu_rc rp_draw_pipe_async(const nvn_gpu_pipe_desc *pd, const p_set_rt *rt, nvn_gpu_pipe *out, nvn_gpu_err *err, int *skip) {
     struct rp_rec *const R = rp_rec_cur;
     *skip = 0; *out = NULL;
@@ -790,7 +826,10 @@ static nvn_gpu_rc rp_draw_pipe_async(const nvn_gpu_pipe_desc *pd, const p_set_rt
     const int why_not = rp_fu_skip_why(rt, pd, rp_fu_storage_write());   // S2Arm：带管线描述（反射判只读阶段）；S2Harmony #369：判定提到踢后台之前
     const int may_skip = !why_not;
     int k = !may_skip && nvn_vk_pipe_demand_kick_urgent ? nvn_vk_pipe_demand_kick_urgent(pd, ident, &cached, NULL) : nvn_vk_pipe_demand_kick(pd, ident, &cached);
-    if (k == RP_FU_DEMAND_READY) { *out = cached; return rp_fu_ok(); }
+    if (k == RP_FU_DEMAND_READY) {
+        if (fu_pipe_ours(pd, cached)) { *out = cached; return rp_fu_ok(); }
+        return rp_pipe_get_sync(pd, out, err);
+    }
     if (k != RP_FU_DEMAND_PENDING)   // NONE / FAILED：回退现场建（拿真实结果/错误，与关闭开关同义）
         return rp_pipe_get_sync(pd, out, err);
     const uint64_t frame = rp_frame();
@@ -798,11 +837,13 @@ static nvn_gpu_rc rp_draw_pipe_async(const nvn_gpu_pipe_desc *pd, const p_set_rt
         rp_peek_on_claim();   // 首遇推演：一帧第一次接手当场建，先把这一帧后面要的首遇管线一次踢给后台并行建（rp_peek.inc）
         const uint64_t c0 = rp_fu_now();
         rp_host_block_begin();   // 当场建：驱动编管线（宿主阻塞段）
+        const uint64_t lc0 = rp_fu_now();
         const int c = nvn_vk_pipe_demand_claim(pd, ident, out, err ? err->why : NULL, err ? sizeof err->why : 0);
+        lfs_add(LFS_GPIPE, lc0);   // 长帧拆账：接手队中的当场建
         rp_host_block_end();
         if (c != 1) rp_fu_claim_note(rp_fu_now() - c0);
-        if (c == 0) return rp_fu_ok();
-        if (c == 2) { *out = NULL; return rp_pipe_get_sync(pd, out, err); }   // 建失败：同等待到失败（w == 2）的处理，现场建拿真实结果 / 错误
+        if (c == 0 && fu_pipe_ours(pd, *out)) return rp_fu_ok();
+        if (c == 0 || c == 2) { *out = NULL; return rp_pipe_get_sync(pd, out, err); }   // 建失败：同等待到失败（w == 2）的处理，现场建拿真实结果 / 错误
     }
     int late = 0, stuck = 0;
     if (nvn_vk_pipe_demand_marks) nvn_vk_pipe_demand_marks(pd, ident, &late, &stuck);
@@ -829,6 +870,7 @@ static nvn_gpu_rc rp_draw_pipe_async(const nvn_gpu_pipe_desc *pd, const p_set_rt
         uint64_t t0 = rp_fu_now();
         rp_host_block_begin();   // 等后台建好：阻塞在宿主里（宿主阻塞段）
         w = nvn_vk_pipe_demand_wait(pd, ident, slice, out, err ? err->why : NULL, err ? sizeof err->why : 0);
+        lfs_add(LFS_WAIT, t0);   // 长帧拆账：等后台建好
         rp_host_block_end();
         uint64_t waited = rp_fu_now() - t0;
 #if NVN_LONGFRAME_DIAG
@@ -843,7 +885,8 @@ static nvn_gpu_rc rp_draw_pipe_async(const nvn_gpu_pipe_desc *pd, const p_set_rt
         nvn_longframe_note(event, total_waited, w == 1);
     }
 #endif
-    if (w == 0) return rp_fu_ok();
+    if (w == 0 && fu_pipe_ours(pd, *out)) return rp_fu_ok();
+    if (w == 0) { *out = NULL; return rp_pipe_get_sync(pd, out, err); }
     if (w == 2 || w == 3)   // 后台失败 / 待定项消失：回退现场建（拿真实结果/错误，不丢笔，也不按未实现报红）
         return rp_pipe_get_sync(pd, out, err);
     // w == 1：本片超时。只有 late/stuck 打项标（iOS：BUDGET 不打，预算裁短的超时下一帧还能再等）。
@@ -2640,6 +2683,17 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
     { const uint64_t bb = btm ? dt_now() : 0;
       nvn_gpu_bind(c, gst, b, n);
       if (btm) { const uint64_t be = dt_now(); g_bt[1] += be - bb; g_bt[2]++; g_bt[0] += be - btm0; } }
+    {   // 绑定被后端拒（段转粘滞错）：一局只记第一次，带上回放这边的程序，和后端 why 里的管线对着定因
+        static int bind_fail_noted;
+        if (!bind_fail_noted && nvn_gpu_cmd_record_ok && !nvn_gpu_cmd_record_ok(c)) {
+            bind_fail_noted = 1;
+            char line[240];
+            snprintf(line, sizeof line, "绑定被后端拒：阶段 %d（后端 %d）本次 %u 项，程序身份 %02x%02x%02x%02x 布局 %u 项、出库 %u 坏 %u、%s、当前程序%s",
+                     st, (int)gst, n, pg->identity[0], pg->identity[1], pg->identity[2], pg->identity[3], pg->nent[pi],
+                     pg->lib_sourced, pg->lib_bad, g_bind_vac ? "顶点转计算" : st == 5 ? "计算" : "图形", pg == g_prog ? "" : "不是这份");
+            nvn_plat_log(NVN_PLAT_LOG_RED, "draw", line);
+        }
+    }
     if (npool) {   // 整池数组：后端按布局项把整张池表绑上（快照由后端引用到命令段完成）
         for (uint32_t i = 0; i < pg->nent[pi]; i++) {
             const nvn_gpu_layout_ent *e = &rp_prog_ent(pg, pi)[i];
@@ -3083,6 +3137,7 @@ static int cold_prepare(nvn_gpu_cmd c, const nvn_gpu_pipe_desc *recipe, const nv
     nvn_gpu_pipe_desc changed = *recipe;
     changed.st[fs].sh = proof->fragment;
     if (nvn_vk_pipe_demand_cold_kick(&changed, g_prog->identity, proof->variant_sha, &variant) != RP_FU_DEMAND_READY) return 0;
+    if (!fu_pipe_ours(&changed, variant)) return 0;   // 同身份换了程序：队列按身份 + 变体摘要交回的可能是按旧着色器建的，走普通路径
 
     const p_bind_buf *sb = &rp_S.ssbo[fs][slot->src_reg];
     uint64_t wa, wl;
@@ -3226,7 +3281,9 @@ static void rp_draw_body(nvn_gpu_cmd c, const p_draw *dr, const p_draw_idx *di, 
         for (int i = 0; i < rt->n && i < 8; i++) if (rt->color[i]) q.rt_format[i] = (uint32_t)(rt->has_cview[i] && rt->cview[i].set_format ? rt->cview[i].format : rt->color[i]->d.format);
         q.compile_defer_frame = rp_live_compile_defer_frame;
         const struct rp_prog *np = NULL;
+        const uint64_t lp0 = rp_fu_now();
         int sr = rp_shader_resolve(&q, &np);
+        lfs_add(LFS_PROG, lp0);   // 长帧拆账：取程序
         if (sr) { skip("program_unresolved", rec); g_prog = NULL; return; }
         if (np != g_prog) { g_prog = np; rp_pso_dirty = 1; }
     }
@@ -4860,7 +4917,9 @@ static int vac_dispatch(nvn_gpu_cmd c, const struct rp_prog *gp, const p_draw *d
         if (nvn_hm_get(&g_cpipe_bad, bkey)) { nvn_unimpl("gpu", "vertex_compute_pipeline", rec); g_skips++; goto done; }
         nvn_gpu_stage_desc cs; memset(&cs, 0, sizeof cs); cs.sh = pg->sh[0]; nvn_gpu_err err = {0};
         rp_host_block_begin();   // 回放缓存没命中：交后端现建计算管线（宿主阻塞段）
+        const uint64_t lc0 = rp_fu_now();
         nvn_gpu_rc cr = nvn_gpu_cpipe_get(&cs, NVN_GPU_PIPE_SYNC, &cp, &err);
+        lfs_add(LFS_CPIPE, lc0);   // 长帧拆账：建计算管线
         rp_host_block_end();
         if (!nvn_gpu_ok(cr) || !cp) {
             if (nvn_unimpl("gpu", "vertex_compute_pipeline", rec) == 1) nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", err.why);
@@ -5082,7 +5141,9 @@ void rp_dispatch(nvn_gpu_cmd c, const p_dispatch *dp, const void *rec) {
     if (tensor_take(c)) return;   // 张量核网络的一层：取程序（现编 / 出库编译）与建管线之前就认出、不派发（rp_tensor.inc）
     const struct rp_prog *pg = NULL;
     { const uint64_t sh0 = tm ? dt_now() : 0;
+      const uint64_t lp0 = rp_fu_now();
       int srx = rp_shader_resolve_compute(&pg);
+      lfs_add(LFS_PROG, lp0);   // 长帧拆账：取程序（计算）
       if (tm) rp_perf_add(RP_PERF_DISP_SHADER_NS, dt_now() - sh0);
       if (srx) { skip("compute_program_unresolved", rec); return; } }
     static nvn_gpu_view tv[RP_PROG_ENT_MAX]; static nvn_gpu_samp ts[RP_PROG_ENT_MAX];
@@ -5180,8 +5241,11 @@ cs_rebind:
         uint64_t bkey[2] = {(uint64_t)(uintptr_t)pg, (uint64_t)(uintptr_t)pg->sh[0]};
         if (nvn_hm_get(&g_cpipe_bad, bkey)) { nvn_unimpl("gpu", "compute_pipeline", rec); g_skips++; goto done; }
         nvn_gpu_stage_desc cs; memset(&cs, 0, sizeof cs); cs.sh = pg->sh[0]; nvn_gpu_err err = {0};
+        rp_peek_on_claim();   // 首遇推演：计算管线首遇也要当场建，同图形接手——先把后面要的首遇管线（图形 / 计算）踢给后台并行建
         rp_host_block_begin();   // 回放缓存没命中：交后端现建计算管线（宿主阻塞段）
+        const uint64_t lc0 = rp_fu_now();
         nvn_gpu_rc cr = nvn_gpu_cpipe_get(&cs, NVN_GPU_PIPE_SYNC, &cp, &err);
+        lfs_add(LFS_CPIPE, lc0);   // 长帧拆账：建计算管线
         rp_host_block_end();
         if (!nvn_gpu_ok(cr) || !cp) {
             if (nvn_unimpl("gpu", "compute_pipeline", rec) == 1) nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", err.why);

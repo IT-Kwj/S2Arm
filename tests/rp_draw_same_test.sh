@@ -109,7 +109,7 @@ MUT = (lambda I,S,B,R:[
 ('贴图：不核视图代号',I,': !rp_view_track_reuse(&g_sm.track) ? SMW_STAMP : SMW_SAME',': SMW_SAME'),
 ('解析代号：旧策略翻转不立',B,'g_mirror_cur ^= 1; ep_bump();','g_mirror_cur ^= 1;'),
 ('解析代号：按需换份不立',B,'            i = other;\n            ep_bump();','            i = other;'),
-('解析代号：登记不立',B,'    ep_bump();\n    struct shadow *s = shadow_get(mem, size); uint64_t id = 0;','    struct shadow *s = shadow_get(mem, size); uint64_t id = 0;'),
+('解析代号：登记不立',B,'    ep_bump();\n    g_gw_ep++;   // 跨对象拷贝','    g_gw_ep++;   // 跨对象拷贝'),
 ('解析代号：落地不立',B,'    ep_bump();\n    for (int i = s->nlr','    for (int i = s->nlr'),
 ('解析代号：别名两处都不立','graphics/nvn/replay/rp_buf_alias.inc',[('pthread_mutex_lock(&g_bmu); ep_bump();','pthread_mutex_lock(&g_bmu);'),('    if (!m->synced) return;\n    ep_bump();','    if (!m->synced) return;')],''),
 ('状态：贴图不换号',S,'        ARGS(stage); VERL(tex[stage]);\n        if (first + n','        ARGS(stage);\n        if (first + n'),

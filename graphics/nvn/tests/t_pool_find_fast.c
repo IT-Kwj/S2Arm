@@ -26,7 +26,9 @@ enum {
     READ_ROUNDS = 12000,
     SWAP_ROUNDS = 8000,
 };
-static uint8_t outer[OUTER_SIZE], other[OTHER_SIZE];
+static uint8_t outer[OUTER_SIZE], other[OTHER_SIZE], swp[INNER_LONG];
+// outer 里常驻一个内层池（outer + INNER_OFFSET）：同一片内存只认外层池，内层池里的地址永远答 outer。
+// 反复换大小的是另一个独立的池 swp（不与别的池重叠）：快照撕裂读（新起点配旧长度）会把 swp 短池之后的尾区答成 swp。
 static _Atomic unsigned ready;
 static _Atomic int start;
 
@@ -36,6 +38,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     return strcmp(name, "nvk_pool_memo") == 0 ? 0 : dflt;
 }
 void rp_buf_pool_gone(const void *mem) { (void)mem; }
+void nvn_plat_log(int level, const char *cls, const char *text) { (void)level; (void)cls; (void)text; }   // [池重叠] 行（rp_entry.c pool_overlap_report）
 uint64_t nvn_unimpl(const char *cls, const char *name, const void *site) {
     (void)site;
     fprintf(stderr, "【红】%s/%s\n", cls, name);
@@ -58,11 +61,11 @@ static void *read_pools(void *arg) {
         // 不同稳定池反复替换全局快照。外池始终存在，内池允许两种大小或暂时不存在。
         expect_pool(outer + 16, outer, OUTER_SIZE);
         expect_pool(other + 16, other, OTHER_SIZE);
+        expect_pool(inner + 16, outer, OUTER_SIZE);
         const uint8_t *mem = NULL;
         uint64_t size = 0;
-        assert(rp_pool_find((uintptr_t)(inner + 16), 16, &mem, &size));
-        assert((mem == inner && (size == INNER_SHORT || size == INNER_LONG)) ||
-               (mem == outer && size == OUTER_SIZE));
+        if (rp_pool_find((uintptr_t)(swp + 16), 16, &mem, &size))   // 换池的间隙里暂时不存在
+            assert(mem == swp && (size == INNER_SHORT || size == INNER_LONG));
     }
     return NULL;
 }
@@ -72,32 +75,35 @@ int main(void) {
     nvn_be_pool_add(outer, sizeof outer);
     nvn_be_pool_add(other, sizeof other);
     nvn_be_pool_add(inner, INNER_LONG);
-    expect_pool(inner + INNER_SHORT, inner, INNER_LONG);
+    expect_pool(inner + 16, outer, OUTER_SIZE);
+    nvn_be_pool_add(swp, INNER_LONG);
+    expect_pool(swp + INNER_SHORT, swp, INNER_LONG);
     const uint64_t hits = rp_pool_fast_hits();
-    expect_pool(inner + INNER_SHORT, inner, INNER_LONG);
+    expect_pool(swp + INNER_SHORT, swp, INNER_LONG);
     assert(rp_pool_fast_hits() == hits + 1);
-    nvn_be_pool_del(inner);
-    nvn_be_pool_add(inner, INNER_SHORT);
-    // 同址换成短池后，旧快照覆盖的尾区必须重新查到外池。
-    expect_pool(inner + INNER_SHORT, outer, OUTER_SIZE);
+    nvn_be_pool_del(swp);
+    nvn_be_pool_add(swp, INNER_SHORT);
+    // 同址换成短池后，旧快照覆盖的尾区必须查不到。
+    assert(!rp_pool_find((uintptr_t)(swp + INNER_SHORT), 16, NULL, NULL));
 
     pthread_t readers[READER_COUNT];
     for (int i = 0; i < READER_COUNT; i++) assert(pthread_create(&readers[i], NULL, read_pools, NULL) == 0);
     while (atomic_load_explicit(&ready, memory_order_acquire) != READER_COUNT) sched_yield();
     atomic_store_explicit(&start, 1, memory_order_release);
     for (int i = 0; i < SWAP_ROUNDS; i++) {
-        nvn_be_pool_del(inner);
+        nvn_be_pool_del(swp);
         const uint64_t size = i % 2 ? INNER_SHORT : INNER_LONG;
-        nvn_be_pool_add(inner, size);
-        expect_pool(inner + 16, inner, size);
+        nvn_be_pool_add(swp, size);
+        expect_pool(swp + 16, swp, size);
     }
     for (int i = 0; i < READER_COUNT; i++) assert(pthread_join(readers[i], NULL) == 0);
+    nvn_be_pool_del(swp);
     nvn_be_pool_del(inner);
     expect_pool(inner + 16, outer, OUTER_SIZE);
     nvn_be_pool_del(other);
     nvn_be_pool_del(outer);
     assert(!rp_pool_find((uintptr_t)outer, 16, NULL, NULL));
     printf("✓ t_pool_find_fast：%d 读线程，%d 次并发查找，%d 次换池，池身份和长度均正确\n",
-           READER_COUNT, READER_COUNT * READ_ROUNDS * 3, SWAP_ROUNDS);
+           READER_COUNT, READER_COUNT * READ_ROUNDS * 4, SWAP_ROUNDS);
     return 0;
 }

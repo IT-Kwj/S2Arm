@@ -11,6 +11,7 @@
 #include <time.h>
 #ifdef __ANDROID__
 #include <sched.h>
+#include <unistd.h>
 #endif
 
 /* Optional request-owned diagnostic lifetime. The standalone worker has no
@@ -339,33 +340,33 @@ static void reap_slots_locked(struct retired_diag *retired) {
 }
 
 unsigned s2a_compile_worker_capacity_slots(const unsigned *caps, size_t count) {
-    // Capacity classes come from permitted CPUs. With a prime tier and at
-    // least two other classes, the top two classes count as big cores.
+    // 大核 = 容量不低于最大容量 0.6 倍的核（小核按容量比判，不按「最低一档」）：
+    //   典型大小核的小核在最大容量的 0.25～0.5；骁龙 8 Elite 是 6 颗 792 + 2 颗 1024（0.77），较低一档是性能核，
+    //   按「最低一档是小核」只认 2 颗、给 1 槽（12-16 vivo trMf1 推演取库只起 1 条）。全同容量 = 分不出档（内核没报容量），按 1 槽。
     if (!caps) return 1;
-    unsigned smallest = UINT32_MAX, greatest = 0, second = 0;
+    unsigned smallest = UINT32_MAX, greatest = 0;
     for (size_t i = 0; i < count; i++) {
         unsigned cap = caps[i];
         if (!cap) return 1;
         if (cap < smallest) smallest = cap;
-        if (cap > greatest) { second = greatest; greatest = cap; }
-        else if (cap < greatest && cap > second) second = cap;
+        if (cap > greatest) greatest = cap;
     }
     if (greatest <= smallest) return 1;
-    unsigned threshold = second > smallest ? second : greatest;
     unsigned big = 0;
-    for (size_t i = 0; i < count; i++) big += caps[i] >= threshold;
+    for (size_t i = 0; i < count; i++) big += (uint64_t)caps[i] * 10u >= (uint64_t)greatest * 6u;
     if (big <= 1) return 1;
     return big > S2A_CW_SLOTS_MAX ? S2A_CW_SLOTS_MAX : big - 1;
 }
 
 unsigned s2a_compile_worker_recommended_slots(void) {
 #ifdef __ANDROID__
-    cpu_set_t allowed;
-    if (sched_getaffinity(0, sizeof allowed, &allowed)) return 1;
+    // 按整机 CPU 拓扑数，不按调用线程的亲和掩码：调用方常是被容量策略收窄过的角色线程（12-16 vivo 推演从收窄到 2,3,4,5 的线程发起，
+    //   四核同容量「分不出档」给 1 槽）。新线程落在哪些核由容量策略的重排负责，这里只定条数。
+    const long conf = sysconf(_SC_NPROCESSORS_CONF);
+    if (conf <= 0) return 1;
     unsigned caps[CPU_SETSIZE];
     size_t count = 0;
-    for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
-        if (!CPU_ISSET(cpu, &allowed)) continue;
+    for (int cpu = 0; cpu < CPU_SETSIZE && cpu < conf; cpu++) {
         char path[96];
         snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
         FILE *file = fopen(path, "r");

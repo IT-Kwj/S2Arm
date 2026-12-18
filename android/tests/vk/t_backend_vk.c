@@ -7931,6 +7931,29 @@ static void c76_vs_only_depth(const char *dir) {
 // C197：同一组目标反复开通道，渲染通道对象和帧缓冲只建一次。换同规格视图后，
 // 普通 framebuffer 需要重建，imageless framebuffer 可继续复用；两种方式都应写到实际附件。
 uint64_t nvn_vk_dbg_created(int which);
+uint64_t nvn_vk_dbg_objs(int k, int which);   // 驱动侧对象计数（backend_vulkan_objcount.inc）：k 4 视图 5 帧缓冲 6 渲染通道
+uint64_t nvn_vk_dbg_dpk(int which);   // 描述符池复用对照：0 命中 1 放进空闲表 2 空闲表现存
+long long nvn_vk_kgsl_map_kb(const char *path, unsigned *nmap);   // tick「kgsl 映射」：smaps 里路径含 kgsl 的映射 Rss 合计（KiB）
+// smaps 读法：只合计 kgsl 映射段的 Rss，别的段（含 Pss / Rss 行、名字里没有 kgsl 的）不算；读不了回 -1
+static void t_kgsl_map_kb(void) {
+    char path[] = "/tmp/s2a_smaps_XXXXXX"; const int fd = mkstemp(path);
+    CHECK(fd >= 0, "kgsl smaps fixture mkstemp");
+    if (fd < 0) return;
+    static const char txt[] =
+        "7000000000-7000100000 rw-s 00000000 00:0e 1234                         /dev/kgsl-3d0\n"
+        "Size:               1024 kB\nRss:                 300 kB\nPss:                 300 kB\nVmFlags: rd wr sh mr mw me ms\n"
+        "7000100000-7000200000 rw-p 00000000 00:00 0                            [anon:libc_malloc]\n"
+        "Size:               1024 kB\nRss:                 999 kB\nPss:                 999 kB\n"
+        "7000200000-7000300000 rw-s 00010000 00:0e 1234                         /dev/kgsl-3d0\n"
+        "Rss:                  24 kB\nVmFlags: rd wr\n";
+    CHECK(write(fd, txt, sizeof txt - 1) == (ssize_t)(sizeof txt - 1), "kgsl smaps fixture write");
+    close(fd);
+    unsigned nm = 0; const long long kb = nvn_vk_kgsl_map_kb(path, &nm);
+    CHECK(kb == 324 && nm == 2, "kgsl map rss: expected 324 KiB / 2 maps, got %lld / %u", kb, nm);
+    unlink(path);
+    CHECK(nvn_vk_kgsl_map_kb("/nonexistent/smaps", NULL) == -1, "kgsl map rss: unreadable file expected -1");
+    printf("kgsl 映射 Rss 读法：期望 324 KiB / 2 段，读到 %lld / %u\n", kb, nm);
+}
 static void c197_pass_cache(int imageless) {
     nvn_gpu_err e; nvn_gpu_rc r;
     nvn_gpu_tex out = make_tex(64, 64, NVN_FORMAT_RGBA8, NVN_GPU_TEX_RENDER | NVN_GPU_TEX_SAMPLED);
@@ -7940,6 +7963,7 @@ static void c197_pass_cache(int imageless) {
     p.ncolor = 1; p.color[0].view = ov; p.color[0].load = NVN_GPU_LOAD_CLEAR; p.color[0].store = NVN_GPU_STORE_STORE;
     p.color[0].clear.f[0] = 1; p.color[0].clear.f[3] = 1; p.w = 64; p.h = 64; p.layers = 1;
     uint64_t rp0 = nvn_vk_dbg_created(0), fb0 = nvn_vk_dbg_created(1);
+    const uint64_t orp0 = nvn_vk_dbg_objs(6, 0), ofb0 = nvn_vk_dbg_objs(5, 0);
     nvn_gpu_cmd c = begin_cmd();
     nvn_gpu_pass_begin(c, &p); nvn_gpu_pass_end(c);
     nvn_gpu_pass_begin(c, &p); nvn_gpu_pass_end(c);
@@ -7947,6 +7971,12 @@ static void c197_pass_cache(int imageless) {
     r = nvn_gpu_fence_wait(197, S2A_TEST_FENCE_NS, &e); CHECK(OK(r), "C197 wait 1：%d %s", r.code, e.why);
     CHECK(nvn_vk_dbg_created(0) - rp0 <= 1 && nvn_vk_dbg_created(1) - fb0 == 1, "C197 同一段里同一目标开两次：期望新建渲染通道至多 1（前面的用例建过同样的附件描述就是 0）、帧缓冲 1 → %llu、%llu",
           (unsigned long long)(nvn_vk_dbg_created(0) - rp0), (unsigned long long)(nvn_vk_dbg_created(1) - fb0));
+    // 驱动侧对象计数（memacct tick 的 objs 段）数在驱动调用处：与后端在建渲染通道 / 帧缓冲处的计数（nvn_vk_dbg_created）同一批，增量应相等
+    //   （计数包装没接上 → 驱动侧增量 0）。期望值 = 后端自己的增量，手算不跑被测包装
+    CHECK(nvn_vk_dbg_objs(6, 0) - orp0 == nvn_vk_dbg_created(0) - rp0 && nvn_vk_dbg_objs(5, 0) - ofb0 == nvn_vk_dbg_created(1) - fb0,
+          "C197 驱动侧对象计数：渲染通道 / 帧缓冲新建增量应同后端计数 %llu / %llu → %llu / %llu",
+          (unsigned long long)(nvn_vk_dbg_created(0) - rp0), (unsigned long long)(nvn_vk_dbg_created(1) - fb0),
+          (unsigned long long)(nvn_vk_dbg_objs(6, 0) - orp0), (unsigned long long)(nvn_vk_dbg_objs(5, 0) - ofb0));
     uint64_t rp1 = nvn_vk_dbg_created(0);
     c = begin_cmd();
     nvn_gpu_pass_begin(c, &p); nvn_gpu_pass_end(c);
@@ -12773,6 +12803,7 @@ int main(int argc, char **argv) {
     if (getenv("S2A_TEST_PRESENT_UPSCALE_ONLY")) return present_upscale_only();
     if (!getenv("S2A_TEST_LOGICOP_ONLY")) t29_format_expand();
     t_feedback_pool();
+    t_kgsl_map_kb();
     if (getenv("S2A_TEST_FB_POOL_ONLY")) { printf("FB_POOL failures=%d\n", g_fail); return g_fail ? 1 : 0; }
     char why[256] = {0};
     if (s2a_vk_device_create(&g_dev, why, sizeof why) != 0) {
@@ -13564,6 +13595,40 @@ int main(int argc, char **argv) {
 #endif
     // C201：整套用例都在 nvk_fbdrop=2（自检档）下跑，视图销毁走快路之后每次再全表扫一遍；反查表漏记过的帧缓冲会在这里留下残留计数。
     CHECK(nvn_vk_dbg_view_stat(3) == 0, "C201 整套用例在自检档下跑完：视图销毁后帧缓冲缓存里扫到的残留期望 0 → %llu", (unsigned long long)nvn_vk_dbg_view_stat(3));
+    // 驱动侧对象计数接线（backend_vulkan_objcount.inc）：整套跑完，建管线（外层名经 NVK_GPIPE_OUTER）与视图销毁（两级回放的真销毁经 NVK_OBJ_DESTROY）
+    //   都该数到；哪一层没接上，对应计数就是 0
+    CHECK(nvn_vk_dbg_objs(0, 0) > 0 && nvn_vk_dbg_objs(4, 1) > 0, "驱动侧对象计数：整套跑完期望建过图形管线、销毁过视图都 > 0 → 建图形管线 %llu、销毁视图 %llu",
+          (unsigned long long)nvn_vk_dbg_objs(0, 0), (unsigned long long)nvn_vk_dbg_objs(4, 1));
+    { uint64_t nvn_vk_dbg_pst(int);   // 管线私有内存诊断：设备有 VK_KHR_pipeline_executable_properties 时，每条建出的管线都读过统计
+      printf("管线统计（VK_KHR_pipeline_executable_properties）：%s，读到 %llu 条、私有内存类非零 %llu 条、累计 %llu 字节\n",
+             nvn_vk_dbg_pst(-1) ? "开" : "设备没有 / 关", (unsigned long long)nvn_vk_dbg_pst(0), (unsigned long long)nvn_vk_dbg_pst(1),
+             (unsigned long long)nvn_vk_dbg_pst(3));
+      CHECK(!nvn_vk_dbg_pst(-1) || nvn_vk_dbg_pst(0) > 0, "管线统计开着时整套跑完期望读到 > 0 条 → %llu", (unsigned long long)nvn_vk_dbg_pst(0)); }
+    { uint64_t nvn_vk_dbg_dpd(int);   // 描述符池真字节：会话都关了，现存描述符应回到 0（每个真建都有真删；不回 0 = 计数漏接一条删路）
+      CHECK(nvn_vk_dbg_dpd(0) == 0 && nvn_vk_dbg_dpd(2) == 0, "描述符池现存描述符：整套跑完、会话全关期望 0 → %llu（没记上的池 %llu）",
+            (unsigned long long)nvn_vk_dbg_dpd(0), (unsigned long long)nvn_vk_dbg_dpd(2)); }
+    { uint64_t nvn_vk_dbg_vkm(int);   // 进程显存对账：整套跑过分配（累计 > 0）；会话全关后各路存活回到 0（不回 0 = 有一条释放路没接上账）
+      CHECK(nvn_vk_dbg_vkm(6) > 0 && nvn_vk_dbg_vkm(4) == 0 && nvn_vk_dbg_vkm(5) == 0,
+            "进程显存对账：期望累计记过 > 0、会话全关后存活 0、没漏记 → 累计 %llu 笔、存活 %llu 字节（后端 %llu、BC 解码 %llu、直连 %llu、上屏 %llu）、漏记 %llu",
+            (unsigned long long)nvn_vk_dbg_vkm(6), (unsigned long long)nvn_vk_dbg_vkm(4), (unsigned long long)nvn_vk_dbg_vkm(0),
+            (unsigned long long)nvn_vk_dbg_vkm(1), (unsigned long long)nvn_vk_dbg_vkm(2), (unsigned long long)nvn_vk_dbg_vkm(3),
+            (unsigned long long)nvn_vk_dbg_vkm(5)); }
+    { uint64_t nvn_vk_dbg_unc(int);   // tick 原先没数的：整套跑完命令池重置（普通 + RELEASE）应 > 0（段命令池复用必经重置）
+      CHECK(nvn_vk_dbg_unc(1) + nvn_vk_dbg_unc(2) > 0, "命令池重置计数：期望 > 0 → 普通 %llu、RELEASE %llu",
+            (unsigned long long)nvn_vk_dbg_unc(1), (unsigned long long)nvn_vk_dbg_unc(2)); }
+    { int nvn_vk_dbg_dmix_selftest(char *, size_t); char why[256] = "";   // 描述符池按需定量：手算期望（见 backend_vulkan.c 用例注释）
+      CHECK(nvn_vk_dbg_dmix_selftest(why, sizeof why) == 0, "描述符池按需定量：%s", why); }
+    { uint64_t nvn_vk_dbg_dmix(int);   // 整套跑完：段池 / 组池都按需建过；按需池平均 ≤ 2 MiB（目标 1–2 MiB）；老参数（9 类全开）0 个
+      const uint64_t ns = nvn_vk_dbg_dmix(1), avg = ns ? nvn_vk_dbg_dmix(2) / ns : 0;
+      CHECK(ns > 0 && avg <= (2ull << 20) && nvn_vk_dbg_dmix(3) == 0, "描述符池按需：期望按需建 > 0 个、平均 ≤ 2 MiB、老参数 0 个 → 按需 %llu 个、平均 %.2f MiB、老参数 %llu 个",
+            (unsigned long long)ns, (double)avg / 1048576.0, (unsigned long long)nvn_vk_dbg_dmix(3)); }
+    { int nvn_vk_dbg_dpk_selftest(char *, size_t); char why[256] = "";   // 描述符池取装得下的空闲池、越顶先真删空闲池
+      CHECK(nvn_vk_dbg_dpk_selftest(why, sizeof why) == 0, "描述符池封顶与装得下复用：%s", why); }
+    // 描述符池复用（缺省）：删池放进空闲表、再建取回都发生过（validation 层同时核重置后复用合法）
+    CHECK(nvn_vk_dbg_dpk(1) > 0 && nvn_vk_dbg_dpk(0) + nvn_vk_dbg_dpk(4) > 0,
+          "描述符池复用：期望放进空闲表 > 0、取回（参数相同 + 装得下）> 0 → 放进 %llu、相同 %llu、装得下 %llu（为封顶真删 %llu、越顶新建 %llu、空闲现存 %llu）",
+          (unsigned long long)nvn_vk_dbg_dpk(1), (unsigned long long)nvn_vk_dbg_dpk(0), (unsigned long long)nvn_vk_dbg_dpk(4),
+          (unsigned long long)nvn_vk_dbg_dpk(5), (unsigned long long)nvn_vk_dbg_dpk(6), (unsigned long long)nvn_vk_dbg_dpk(2));
 
     printf("nvn_gpu Vulkan 后端 C01–C08/C23/C25/C26/C27–C55/C56–C69/C74–C75/C88/C89 + 清屏/复制/深度/纹理三角形用例：%s（%d 处不符，共 %d 项检查，done %d 次，retired %d 次）\n",
            g_fail ? "红" : "绿", g_fail, atomic_load(&g_nchk), atomic_load(&g_ndone), atomic_load(&g_retired));

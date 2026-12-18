@@ -8,7 +8,8 @@
 extern int nvn_gpu_vk_test_pool_live(nvn_gpu_pool_table);
 extern int nvn_gpu_vk_test_pool_refs(nvn_gpu_pool_table);
 extern void nvn_gpu_vk_test_pool_hook(void (*)(nvn_gpu_pool_table));
-extern uint64_t nvn_gpu_vk_test_pool_sets(int which);   // 整池组读数（只增不清零）：0 要的组数 1 段内备忘命中 2 新建 3 因反馈拷贝在用绕开备忘 4 整池写入的描述符项数 5 回收取到键相同的空闲组 6 取到键不同的 7 回收新建 8 没走回收 9 反馈补丁写入项数
+extern uint64_t nvn_gpu_vk_test_pool_sets(int which);
+uint64_t nvn_vk_dbg_objs(int k, int which);   // 驱动侧对象计数（backend_vulkan_objcount.inc）：k 2 描述符池；which 0 累计真建 1 累计真删   // 整池组读数（只增不清零）：0 要的组数 1 段内备忘命中 2 新建 3 因反馈拷贝在用绕开备忘 4 整池写入的描述符项数 5 回收取到键相同的空闲组 6 取到键不同的 7 回收新建 8 没走回收 9 反馈补丁写入项数
 extern void nvn_gpu_vk_test_pool_memo_refresh(void);    // 改了 nvk_pool_memo / nvk_pool_rec 的读值后，让后端下一笔绑定就重读
 extern uint64_t nvn_gpu_vk_test_prs(int which);          // 整池组回收读数：0 现存组 1 其中空闲 2 没走回收：碰锁或内存不够 3 写法不同 4 到上限 5 补丁太多 6 现存估算字节 7 其中空闲的 8 淘汰累计 9 每项估多少字节
 extern void nvn_gpu_vk_test_prs_limit(uint64_t cap, uint64_t keep);   // 压低 / 还原回收的封顶（字节；cap = 总量封顶，keep = 空闲封顶；cap = 0 还原缺省）
@@ -151,6 +152,13 @@ int main(int argc, char **argv) {
         g_dev.properties.limits.maxDescriptorSetSamplers < 66) {
         fprintf(stderr, "pool test requires actual descriptor indexing and 66 descriptors per kind\n");
         s2a_vk_device_destroy(&g_dev, 0); return 2;
+    }
+    // S2A_TEST_POOL_MAXSETS=<n>：假报 maxBoundDescriptorSets（只往小改）。= 5 时整池组不独立、整池数组和输出缓冲同在组 0（老布局，
+    //   上限 < 6 的真设备走这条）：备忘「换普通绑定不得命中」只在这个布局下有意义，pool_table.sh 在这一档另跑一遍
+    if (getenv("S2A_TEST_POOL_MAXSETS")) {
+        const uint32_t want_max = (uint32_t)strtoul(getenv("S2A_TEST_POOL_MAXSETS"), NULL, 10);
+        if (want_max && want_max < g_dev.properties.limits.maxBoundDescriptorSets) g_dev.properties.limits.maxBoundDescriptorSets = want_max;
+        printf("pool test maxBoundDescriptorSets=%u\n", g_dev.properties.limits.maxBoundDescriptorSets);
     }
     memset(&g_desc, 0, sizeof g_desc); g_desc.host_device = &g_dev;
     if (!open_backend()) { s2a_vk_device_destroy(&g_dev, 0); return 2; }
@@ -323,6 +331,14 @@ int main(int argc, char **argv) {
                     CHECK(got[i] >= expected2[i] - .01f && got[i] <= expected2[i] + .01f,
                           "replacement output[%u]: expected %.2f got %.2f", i, expected2[i], got[i]);
             }
+            {   // 整池组改号（nvn_vk_pool_set.h）真的发生了：上面两次派发的读数是在整池数组挪到组 4 之后读出来的，不是老布局
+                uint64_t nvn_vk_dbg_pset(int);
+                const uint32_t max_sets = g_dev.properties.limits.maxBoundDescriptorSets;
+                CHECK(max_sets < 6 || nvn_vk_dbg_pset(0) > 0, "整池组改号：期望 maxBoundDescriptorSets=%u ≥ 6 时改号 > 0 → 改号 %llu、不认 %llu",
+                      max_sets, (unsigned long long)nvn_vk_dbg_pset(0), (unsigned long long)nvn_vk_dbg_pset(1));
+                printf("pool set remap: maxBoundDescriptorSets=%u remapped=%llu skipped=%llu\n", max_sets,
+                       (unsigned long long)nvn_vk_dbg_pset(0), (unsigned long long)nvn_vk_dbg_pset(1));
+            }
 gpu_done:
             pool_test_hold = 0;
             if (pool_test_held) (void)pool_hold_release();   // 中途失败也要把扣住的提交交出去，围栏才会到
@@ -333,6 +349,8 @@ gpu_done:
         // 键里有池快照的指针和普通绑定：换了快照或换了输出缓冲，必须重新建 + 重写（读到的是各自的内容）。
         if (pipe && tex && blue && view && dv && samp && linear) {
             g_pool_rec_flag = 0; nvn_gpu_vk_test_pool_memo_refresh();   // 备忘 / 缓存用例按「回收关着」的口径写（新建数、整池写入项数）；回收另有下面一块用例
+            uint64_t nvn_vk_dbg_pset(int);
+            const int pset_on = nvn_vk_dbg_pset(3) != 0;   // 整池组独立开着：整池组里没有输出缓冲（大管线 132 项、小管线 128 项，不是 133 / 129）
             nvn_gpu_view bluev = make_view(blue);
             nvn_gpu_pool_item mi[65] = {{0}}, ms[65] = {{0}};
             nvn_gpu_pool_desc mid = {.kind=NVN_GPU_POOL_IMAGE, .count=65, .items=mi}, msd = {.kind=NVN_GPU_POOL_SAMPLER, .count=65, .items=ms};
@@ -364,9 +382,11 @@ gpu_done:
                 // 第二笔换了贴图池快照（只有第 64 项不同）：不得命中，必须读到新快照里的内容（输出第 2 个像素的蓝变绿）
                 pool_memo_seg(pipe, 1, mo[1], NULL, tx, ty, ts, d, want_y, NULL, "pool memo table change");
                 POOL_MEMO_EXPECT("pool memo table change", 2, 0, 2, 264);
-                // 第二笔换了普通绑定（输出缓冲）：不得命中
+                // 第二笔换了普通绑定（输出缓冲）：整池数组和输出缓冲同组时（老布局）不得命中 → 2 组；
+                //   整池组独立（nvn_vk_pool_set.h，这台设备上限够就开）：输出缓冲不在整池组里，换它不碰整池组 → 只要 1 组，两块输出都对
                 pool_memo_seg(pipe, 2, mo[2], mo[3], tx, NULL, ts, d, want_x, want_x, "pool memo binding change");
-                POOL_MEMO_EXPECT("pool memo binding change", 2, 0, 2, 264);
+                if (pset_on) POOL_MEMO_EXPECT("pool memo binding change", 1, 0, 1, 132);
+                else POOL_MEMO_EXPECT("pool memo binding change", 2, 0, 2, 264);
                 // 开关 nvk_pool_memo=0：回到每笔都新建 + 整池重写；再开回来恢复命中
                 g_pool_memo_flag = 0; nvn_gpu_vk_test_pool_memo_refresh();
                 pool_memo_seg(pipe, 0, mo[4], NULL, tx, NULL, ts, d, want_x, NULL, "pool memo off");
@@ -381,7 +401,7 @@ gpu_done:
             // 修前（回收关）每一笔脏的整池组都向驱动新建单组专用池、整表重写、段完成销毁；修后键（布局 + 各池绑定的快照序号）相同的组直接取回（整池免写），
             // 键不同的拿最老的空闲组整表重写（省建池）；总量到上限、回收关闭时退回老路径。
             // 读数下标（nvn_gpu_vk_test_pool_sets）：0 要的组 1 段内备忘命中 2 老路径新建 4 整池写入项数 5 取到键相同 6 取到键不同 7 回收新建 8 没走回收。
-            enum { RO_N = 34 };
+            enum { RO_N = 44 };
             nvn_gpu_buf ro[RO_N]; int ro_ok = 1; for (int i = 0; i < RO_N; i++) { ro[i] = make_buf(sizeof output_initial, NVN_GPU_MEM_SHARED, output_initial); if (!ro[i]) ro_ok = 0; }   // 每段各用各的输出缓冲
             if (tx && ty && ts && ro_ok) {
                 nvn_gpu_pool_table rs2 = NULL;   // 采样器表 2：和 ts 只差第 64 项（线性 → 最近邻）
@@ -417,19 +437,19 @@ gpu_done:
                     // 再要 (X, ts)：它刚被改写成 (X, rs2)，键相同的没有了，拿最老的 (Y, ts) 整表重写，读到 X 的内容（不是 Y 的残留）。
                     pool_rec_settle(); pool_memo_seg(pipe, 0, ro[4], NULL, tx, NULL, ts, d, want_x, NULL, "pool rec stale image");
                     POOL_REC_EXPECT("pool rec stale image", 2, 1, 0, 132, 0, 1, 0, 0);
-                    // 估算字节：这条管线的整池组 = 66 张贴图 + 66 个采样器 + 1 个输出缓冲 = 133 个描述符项，每项估 nvn_gpu_vk_test_prs(9) 字节；
+                    // 估算字节：这条管线的整池组 = 66 张贴图 + 66 个采样器（老布局再加 1 个输出缓冲）= 132（133）个描述符项，每项估 nvn_gpu_vk_test_prs(9) 字节；
                     // 一段里只用一个组、放回空闲串后：现存 = 空闲 = 这一个组的估算字节。
                     pool_rec_settle(); nvn_gpu_vk_test_prs_trim();
                     pool_rec_settle(); pool_memo_seg(pipe, 0, ro[5], NULL, tx, NULL, ts, d, want_x, NULL, "pool rec bytes");
                     pool_rec_settle();
-                    const uint64_t per = nvn_gpu_vk_test_prs(9), g1 = 133 * per;
-                    CHECK(per > 0 && nvn_gpu_vk_test_prs(6) == g1 && nvn_gpu_vk_test_prs(7) == g1, "pool rec bytes: total/idle bytes expected %llu/%llu (133 items x %llu), got %llu/%llu",
-                          (unsigned long long)g1, (unsigned long long)g1, (unsigned long long)per, (unsigned long long)nvn_gpu_vk_test_prs(6), (unsigned long long)nvn_gpu_vk_test_prs(7));
-                    // 总量封顶（字节）：清空空闲串、总量封顶和空闲封顶都压到正好一个组。第一笔回收新建（总量到封顶），第二笔换了输出缓冲（段内备忘不命中）：
-                    // 空闲串空、放不下（没有可淘汰的空闲组）→ 退回老路径新建，两块输出都对。
+                    const uint64_t per = nvn_gpu_vk_test_prs(9), g1 = (pset_on ? 132 : 133) * per;
+                    CHECK(per > 0 && nvn_gpu_vk_test_prs(6) == g1 && nvn_gpu_vk_test_prs(7) == g1, "pool rec bytes: total/idle bytes expected %llu/%llu (%d items x %llu), got %llu/%llu",
+                          (unsigned long long)g1, (unsigned long long)g1, pset_on ? 132 : 133, (unsigned long long)per, (unsigned long long)nvn_gpu_vk_test_prs(6), (unsigned long long)nvn_gpu_vk_test_prs(7));
+                    // 总量封顶（字节）：清空空闲串、总量封顶和空闲封顶都压到正好一个组。第一笔回收新建（总量到封顶），第二笔换了贴图池快照（Y，段内备忘不命中；
+                    //   换快照而不是换输出缓冲：整池组独立时输出缓冲不在整池组里，换它不要新组）：空闲串空、放不下（没有可淘汰的空闲组）→ 退回老路径新建，读到 Y 的内容。
                     pool_rec_settle(); nvn_gpu_vk_test_prs_trim(); nvn_gpu_vk_test_prs_limit(g1, g1);
                     const uint64_t cap0 = nvn_gpu_vk_test_prs(4);
-                    pool_rec_settle(); pool_memo_seg(pipe, 2, ro[6], ro[7], tx, NULL, ts, d, want_x, want_x, "pool rec cap");
+                    pool_rec_settle(); pool_memo_seg(pipe, 1, ro[6], NULL, tx, ty, ts, d, want_y, NULL, "pool rec cap");
                     POOL_REC_EXPECT("pool rec cap", 2, 0, 1, 264, 0, 0, 1, 1);
                     CHECK(nvn_gpu_vk_test_prs(4) == cap0 + 1, "pool rec cap: over-limit counter expected %llu, got %llu", (unsigned long long)(cap0 + 1), (unsigned long long)nvn_gpu_vk_test_prs(4));
                     pool_rec_settle();
@@ -477,9 +497,10 @@ gpu_done:
                     CHECK(nvn_gpu_vk_test_prs(0) == 3 && nvn_gpu_vk_test_prs(1) == 3 && nvn_gpu_vk_test_prs(8) == ev3,
                           "pool rec steady: total/idle/evicted expected 3/3/%llu, got %llu/%llu/%llu", (unsigned long long)ev3,
                           (unsigned long long)nvn_gpu_vk_test_prs(0), (unsigned long long)nvn_gpu_vk_test_prs(1), (unsigned long long)nvn_gpu_vk_test_prs(8));
-                    // 跨布局淘汰：先让空闲串里只留大管线的一个组，再把总量封顶压到一个大组的字节数。换一条贴图池 / 采样器池各短两项的小管线要一个新组：
-                    // 它这个布局的空闲串是空的、总量放不下 → 先淘汰别的布局里最久没用的空闲组（大管线的那个），再向驱动新建，不退回老路径。
-                    // 接着换回大管线要新组：同样淘汰小管线的空闲组。
+                    // 跨布局改用：先让空闲串里只留大管线的一个组，再把总量封顶压到一个大组的字节数。换一条贴图池 / 采样器池各短两项的小管线要一个新组：
+                    // 它这个布局的空闲串是空的、总量放不下 → 改用别的布局里装得下的空闲组（大管线的那个池：重置、按小布局重分一组、整表重写），
+                    // 驱动不真删、不真建（真机 12-17 trMx10h：淘汰 = 真删再真建，末段每秒建删 54–68 个约 26 MiB 的池，账外涨到 4.5 GB 被杀）。
+                    // 接着换回大管线要新组：同一个池再改回来（这个池本来就按大布局建，装得下）。
                     pool_rec_settle(); nvn_gpu_vk_test_prs_trim(); nvn_gpu_vk_test_prs_limit(0, 0);
                     pool_rec_settle(); pool_memo_seg(pipe, 0, ro[15], NULL, tx, NULL, ts, d, want_x, NULL, "pool rec cross setup");
                     pool_rec_settle();
@@ -497,24 +518,60 @@ gpu_done:
                         r = nvn_gpu_pool_create(&ssd, &sms, &err); CHECK(nvn_gpu_ok(r) && sms, "pool rec small sampler table create: rc=%d %s", r.code, err.why);
                         CHECK(small_pipe2 != NULL, "pool rec small pipeline create");
                         if (small_pipe2 && smx && sms) {
-                            const uint64_t gs = 129 * per;   // 小管线的整池组：64 + 64 + 1 = 129 项
+                            const uint64_t gs = (pset_on ? 128 : 129) * per;   // 小管线的整池组：64 + 64（老布局 + 1 个输出缓冲）= 128（129）项
                             nvn_gpu_vk_test_prs_limit(g1, g1);
                             const uint64_t ev1 = nvn_gpu_vk_test_prs(8);
                             nvn_gpu_buf o1[1] = {ro[16]};
-                            pool_rec_settle(); pool_rec_multi(small_pipe2, 1, o1, &smx, &sms, d, "pool rec cross evict small");
-                            POOL_REC_EXPECT("pool rec cross evict small", 1, 0, 0, 128, 0, 0, 1, 0);
+                            const uint64_t dp0 = nvn_vk_dbg_objs(2, 0), dd0 = nvn_vk_dbg_objs(2, 1);
+                            pool_rec_settle(); pool_rec_multi(small_pipe2, 1, o1, &smx, &sms, d, "pool rec cross reuse small");
+                            POOL_REC_EXPECT("pool rec cross reuse small", 1, 0, 0, 128, 0, 0, 0, 0);
+                            CHECK(d[11] == 1, "pool rec cross reuse small: cross-layout reuse expected 1, got %llu", (unsigned long long)d[11]);
                             pool_rec_settle();
-                            CHECK(nvn_gpu_vk_test_prs(0) == 1 && nvn_gpu_vk_test_prs(6) == gs && nvn_gpu_vk_test_prs(8) == ev1 + 1,
-                                  "pool rec cross evict small: total/bytes/evicted expected 1/%llu/%llu, got %llu/%llu/%llu", (unsigned long long)gs, (unsigned long long)(ev1 + 1),
+                            CHECK(nvn_gpu_vk_test_prs(0) == 1 && nvn_gpu_vk_test_prs(6) == g1 && nvn_gpu_vk_test_prs(8) == ev1,
+                                  "pool rec cross reuse small: total/bytes/evicted expected 1/%llu/%llu, got %llu/%llu/%llu", (unsigned long long)g1, (unsigned long long)ev1,
                                   (unsigned long long)nvn_gpu_vk_test_prs(0), (unsigned long long)nvn_gpu_vk_test_prs(6), (unsigned long long)nvn_gpu_vk_test_prs(8));
-                            pool_rec_settle(); pool_memo_seg(pipe, 0, ro[17], NULL, tx, NULL, ts, d, want_x, NULL, "pool rec cross evict big");
+                            pool_rec_settle(); pool_memo_seg(pipe, 0, ro[17], NULL, tx, NULL, ts, d, want_x, NULL, "pool rec cross reuse big");
+                            POOL_REC_EXPECT("pool rec cross reuse big", 2, 1, 0, 132, 0, 0, 0, 0);
+                            CHECK(d[11] == 1, "pool rec cross reuse big: cross-layout reuse expected 1, got %llu", (unsigned long long)d[11]);
+                            pool_rec_settle();
+                            CHECK(nvn_gpu_vk_test_prs(0) == 1 && nvn_gpu_vk_test_prs(6) == g1 && nvn_gpu_vk_test_prs(8) == ev1,
+                                  "pool rec cross reuse big: total/bytes/evicted expected 1/%llu/%llu, got %llu/%llu/%llu", (unsigned long long)g1, (unsigned long long)ev1,
+                                  (unsigned long long)nvn_gpu_vk_test_prs(0), (unsigned long long)nvn_gpu_vk_test_prs(6), (unsigned long long)nvn_gpu_vk_test_prs(8));
+                            // 两次换布局，驱动侧描述符池真建 / 真删都是 0（修前各 2）
+                            CHECK(nvn_vk_dbg_objs(2, 0) == dp0 && nvn_vk_dbg_objs(2, 1) == dd0,
+                                  "pool rec cross reuse: driver pool create/destroy expected 0/0, got %llu/%llu",
+                                  (unsigned long long)(nvn_vk_dbg_objs(2, 0) - dp0), (unsigned long long)(nvn_vk_dbg_objs(2, 1) - dd0));
+                            printf("pool rec 跨布局改用：两次换布局，驱动建删 %llu/%llu\n", (unsigned long long)(nvn_vk_dbg_objs(2, 0) - dp0), (unsigned long long)(nvn_vk_dbg_objs(2, 1) - dd0));
+                            // 布局多于回收表容量（两个布局轮流、封顶只放一组）：连换 8 次，每次都改用同一个池，驱动建删一直是 0（修前每次各 1，8/8）
+                            {
+                                const uint64_t lp0 = nvn_vk_dbg_objs(2, 0), ld0 = nvn_vk_dbg_objs(2, 1); uint64_t xl = 0;
+                                for (int k = 0; k < 8; k++) {
+                                    pool_rec_settle();
+                                    if (k & 1) pool_memo_seg(pipe, 0, ro[36 + k], NULL, tx, NULL, ts, d, want_x, NULL, "pool rec alternate big");
+                                    else { nvn_gpu_buf ok1[1] = {ro[36 + k]}; pool_rec_multi(small_pipe2, 1, ok1, &smx, &sms, d, "pool rec alternate small"); }
+                                    xl += d[11];
+                                }
+                                pool_rec_settle();
+                                CHECK(xl == 8 && nvn_vk_dbg_objs(2, 0) == lp0 && nvn_vk_dbg_objs(2, 1) == ld0 && nvn_gpu_vk_test_prs(0) == 1,
+                                      "pool rec alternate: reuse/driver create/destroy/total expected 8/0/0/1, got %llu/%llu/%llu/%llu", (unsigned long long)xl,
+                                      (unsigned long long)(nvn_vk_dbg_objs(2, 0) - lp0), (unsigned long long)(nvn_vk_dbg_objs(2, 1) - ld0), (unsigned long long)nvn_gpu_vk_test_prs(0));
+                                printf("pool rec 布局轮换 8 次（封顶 1 组）：改用 %llu，驱动建删 %llu/%llu\n", (unsigned long long)xl,
+                                       (unsigned long long)(nvn_vk_dbg_objs(2, 0) - lp0), (unsigned long long)(nvn_vk_dbg_objs(2, 1) - ld0));
+                            }
+                            // 装不下就照旧淘汰再新建：空闲串里只留小管线的组（池按小布局建，装不下大布局），总量封顶一个大组 → 大管线要新组时淘汰小组、向驱动新建
+                            pool_rec_settle(); nvn_gpu_vk_test_prs_trim(); nvn_gpu_vk_test_prs_limit(0, 0);
+                            pool_rec_settle(); { nvn_gpu_buf o1c[1] = {ro[34]}; pool_rec_multi(small_pipe2, 1, o1c, &smx, &sms, d, "pool rec cross evict setup"); }
+                            nvn_gpu_vk_test_prs_limit(g1, g1);
+                            const uint64_t ev4 = nvn_gpu_vk_test_prs(8);
+                            pool_rec_settle(); pool_memo_seg(pipe, 0, ro[35], NULL, tx, NULL, ts, d, want_x, NULL, "pool rec cross evict big");
                             POOL_REC_EXPECT("pool rec cross evict big", 2, 1, 0, 132, 0, 0, 1, 0);
                             pool_rec_settle();
-                            CHECK(nvn_gpu_vk_test_prs(0) == 1 && nvn_gpu_vk_test_prs(6) == g1 && nvn_gpu_vk_test_prs(8) == ev1 + 2,
-                                  "pool rec cross evict big: total/bytes/evicted expected 1/%llu/%llu, got %llu/%llu/%llu", (unsigned long long)g1, (unsigned long long)(ev1 + 2),
+                            CHECK(nvn_gpu_vk_test_prs(0) == 1 && nvn_gpu_vk_test_prs(6) == g1 && nvn_gpu_vk_test_prs(8) == ev4 + 1,
+                                  "pool rec cross evict big: total/bytes/evicted expected 1/%llu/%llu, got %llu/%llu/%llu", (unsigned long long)g1, (unsigned long long)(ev4 + 1),
                                   (unsigned long long)nvn_gpu_vk_test_prs(0), (unsigned long long)nvn_gpu_vk_test_prs(6), (unsigned long long)nvn_gpu_vk_test_prs(8));
                             // 放回时跨布局淘汰「全局」最久没用的：空闲封顶 = 一个大组 + 一个小组。先放回大组 B1（最老），再放回小组 S；
                             // 然后一段里用两个小组（取回 S、新建 S2）：放回 S2 时空闲超封顶，最久没用的是大管线的 B1（不是刚放回的小组）→ 淘汰 B1，留下两个小组。
+                            //   S2 用另一张小贴图池快照 smy（键不同）：整池组独立时换输出缓冲不要新组，两个组必须是不同的池快照。
                             nvn_gpu_vk_test_prs_limit(64 * g1, g1 + gs);
                             pool_rec_settle(); nvn_gpu_vk_test_prs_trim();
                             pool_rec_settle(); pool_memo_seg(pipe, 0, ro[19], NULL, tx, NULL, ts, d, want_x, NULL, "pool rec global lru big first");
@@ -523,7 +580,9 @@ gpu_done:
                             CHECK(nvn_gpu_vk_test_prs(0) == 2 && nvn_gpu_vk_test_prs(1) == 2 && nvn_gpu_vk_test_prs(7) == g1 + gs, "pool rec global lru setup: total/idle/idle-bytes expected 2/2/%llu, got %llu/%llu/%llu",
                                   (unsigned long long)(g1 + gs), (unsigned long long)nvn_gpu_vk_test_prs(0), (unsigned long long)nvn_gpu_vk_test_prs(1), (unsigned long long)nvn_gpu_vk_test_prs(7));
                             const uint64_t ev2 = nvn_gpu_vk_test_prs(8);
-                            { nvn_gpu_buf o2b[2] = {ro[21], ro[22]}; nvn_gpu_pool_table i2b[2] = {smx, smx}, s2b[2] = {sms, sms};
+                            nvn_gpu_pool_table smy = NULL;
+                            r = nvn_gpu_pool_create(&sid, &smy, &err); CHECK(nvn_gpu_ok(r) && smy, "pool rec small image table 2 create: rc=%d %s", r.code, err.why);
+                            { nvn_gpu_buf o2b[2] = {ro[21], ro[22]}; nvn_gpu_pool_table i2b[2] = {smx, smy ? smy : smx}, s2b[2] = {sms, sms};
                               pool_rec_settle(); pool_rec_multi(small_pipe2, 2, o2b, i2b, s2b, d, "pool rec global lru evict"); }
                             POOL_REC_EXPECT("pool rec global lru evict", 2, 0, 0, 128, 1, 0, 1, 0);
                             pool_rec_settle();
@@ -533,6 +592,7 @@ gpu_done:
                             // B1 已经被淘汰：再要大管线的 (tx, ts)，空闲串里没有键相同的、大布局的空闲串是空的 → 新建，不是取回。
                             pool_rec_settle(); pool_memo_seg(pipe, 0, ro[23], NULL, tx, NULL, ts, d, want_x, NULL, "pool rec global lru big gone");
                             POOL_REC_EXPECT("pool rec global lru big gone", 2, 1, 0, 132, 0, 0, 1, 0);
+                            if (smy) nvn_gpu_pool_release(smy);
                         }
                         if (smx) nvn_gpu_pool_release(smx);
                         if (sms) nvn_gpu_pool_release(sms);
@@ -662,6 +722,39 @@ gpu_done:
     r = nvn_gpu_close(5000000000ull, &err);
     CHECK(nvn_gpu_ok(r), "pool close: rc=%d why=%s", r.code, err.why);
     if (retired_old) CHECK(!nvn_gpu_vk_test_pool_live(retired_old), "old table must retire by close");
+    {   // 整池组开关按最高组号算（nvn_vk_pool_set.h nvk_pool_set_fits）：同一台设备假报 maxBoundDescriptorSets = 7 / 6 / 5 各开一次会话，
+        //   建同一条整池计算管线：7、6 期望改号（且本会话布局最多用的组数含脏页补丁组 ≤ 上限），5 期望不改号、退回老布局（整池在组 0）。
+        //   lavapipe 的真上限不到 7 的就跳过那一档（打一行）
+        uint64_t nvn_vk_dbg_pset(int);
+        const uint32_t real_max = g_dev.properties.limits.maxBoundDescriptorSets;
+        const uint32_t try_max[3] = {7, 6, 5};
+        for (int k = 0; k < 3; k++) {
+            if (try_max[k] > real_max) { printf("pool set gate max=%u: device only has %u, skipped\n", try_max[k], real_max); continue; }
+            g_dev.properties.limits.maxBoundDescriptorSets = try_max[k];
+            if (!open_backend()) { CHECK(0, "pool set gate max=%u: reopen failed", try_max[k]); continue; }
+            const uint64_t before = nvn_vk_dbg_pset(0);
+            nvn_gpu_layout_ent ge[3] = {0};
+            ge[0] = (nvn_gpu_layout_ent){.set=0, .cls=NVN_GPU_RES_TEX, .access=NVN_GPU_ACC_R, .binding=0, .count=66, .stages=1u<<NVN_GPU_SH_CS};
+            ge[1] = (nvn_gpu_layout_ent){.set=0, .cls=NVN_GPU_RES_SAMP, .access=NVN_GPU_ACC_R, .binding=1, .count=66, .stages=1u<<NVN_GPU_SH_CS};
+            ge[2] = (nvn_gpu_layout_ent){.set=0, .cls=NVN_GPU_RES_SSBO, .access=NVN_GPU_ACC_W, .binding=2, .count=1, .stages=1u<<NVN_GPU_SH_CS};
+            ge[0].src_kind = NVN_RB_TEXP; ge[1].src_kind = NVN_RB_SAMPP;
+            nvn_gpu_layout gl = {.ent=ge, .nent=3}; nvn_gpu_shader gsh = NULL;
+            nvn_gpu_pipe gp = mk_cpipe(argv[1], "pool_table.comp", &gl, &gsh);
+            const int on = nvn_vk_dbg_pset(3) != 0, remapped = nvn_vk_dbg_pset(0) > before;
+            const uint64_t hi = nvn_vk_dbg_pset(2);
+            const int want = try_max[k] >= 6;
+            CHECK(gp != NULL, "pool set gate max=%u: pipeline must build", try_max[k]);
+            CHECK(on == want && remapped == want, "pool set gate max=%u: 期望%s → 开关 %d、改号 %d", try_max[k], want ? "开、改号" : "关、不改号", on, remapped);
+            // 开：管线 5 组（0..4），这条管线写 SSBO、脏页变体建出来时补丁组再占第 6 组；关：管线 1 组，补丁组第 2 组
+            CHECK(hi <= try_max[k] && (want ? hi >= 5 && hi <= 6 : hi >= 1 && hi <= 2),
+                  "pool set gate max=%u: 期望布局最多 %s 组且 ≤ 上限 → %llu", try_max[k], want ? "5–6" : "1–2", (unsigned long long)hi);
+            printf("pool set gate max=%u: on=%d remapped=%d layout_sets=%llu\n", try_max[k], on, remapped, (unsigned long long)hi);
+            if (gsh) nvn_gpu_shader_release(gsh);
+            r = nvn_gpu_close(5000000000ull, &err);
+            CHECK(nvn_gpu_ok(r), "pool set gate max=%u close: rc=%d why=%s", try_max[k], r.code, err.why);
+        }
+        g_dev.properties.limits.maxBoundDescriptorSets = real_max;
+    }
     s2a_vk_device_destroy(&g_dev, 0);
     printf("pool table initial behavior failures=%d\n", g_fail);
     return g_fail ? 1 : 0;

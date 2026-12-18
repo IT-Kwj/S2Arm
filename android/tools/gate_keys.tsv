@@ -39,6 +39,7 @@ rule	link-compiler	android/tests/direct_compile_request_host_test.py
 rule	link-compiler	android/tests/compile_inflight_test.py
 rule	link-compiler	android/tests/t_spv_
 rule	link-compiler	$out/spv
+rule	link-compiler	$out/pool-set-remap
 rule	link-compiler	android/tests/generic_compile_events_test.py
 rule	link-compiler	android/tests/compile_events_reader_test.py
 
@@ -64,6 +65,7 @@ rule	shader-misc	android/tools/nvk_warm_modules_test.sh
 rule	shader-misc	android/tools/nvk_pipe_
 rule	shader-misc	android/tools/nvn_vk_pipe_demand_test.sh
 rule	shader-misc	android/tools/nvk_shader_lease_test.sh
+rule	shader-misc	android/tools/nvk_shader_peek_test.sh
 rule	shader-misc	android/tests/direct_batch_test.py
 rule	shader-misc	android/tests/direct_prepare_test.py
 rule	shader-misc	android/tests/shader_pack_test.py

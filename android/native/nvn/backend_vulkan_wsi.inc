@@ -177,7 +177,7 @@ static void wsi_destroy_swapchain(struct nvn_gpu_surface_s *s) {
     if (s->encoded_mem) vkFreeMemory(g.d, s->encoded_mem, NULL);
     s->encoded = VK_NULL_HANDLE; s->encoded_mem = VK_NULL_HANDLE;
     // 先销毁交换链再销毁信号量：取图发过、还没被呈现段等掉的信号量，要等它所属的交换链没了才算用完
-    if (s->swapchain) { vkDestroySwapchainKHR(g.d, s->swapchain, NULL); s->swapchain = VK_NULL_HANDLE; }
+    if (s->swapchain) { vkDestroySwapchainKHR(g.d, s->swapchain, NULL); s->swapchain = VK_NULL_HANDLE; atomic_store(&g_swap_est, 0); atomic_store(&g_swap_n, 0); }
     for (uint32_t i = 0; i < s->nimages + 1; i++) if (s->acquire && s->acquire[i]) { vkDestroySemaphore(g.d, s->acquire[i], NULL); s->acquire[i] = VK_NULL_HANDLE; }
     for (uint32_t i = 0; i < s->nimages; i++) if (s->rendered && s->rendered[i]) { vkDestroySemaphore(g.d, s->rendered[i], NULL); s->rendered[i] = VK_NULL_HANDLE; }
     free(s->images); free(s->acquire); free(s->rendered); free(s->acquire_pending); free(s->acquire_waiter);
@@ -298,6 +298,7 @@ static nvn_gpu_rc wsi_build(struct nvn_gpu_surface_s *s, nvn_gpu_err *err) {
         if (ir != VK_INCOMPLETE) break;
     }
     if (!s->images) { wsi_destroy_swapchain(s); return fail(err, NVN_GPU_E_UNSUPPORTED, "取不到完整交换链图（%d）", (int)ir); }
+    atomic_store(&g_swap_n, ni); atomic_store(&g_swap_est, (uint64_t)ni * ext.width * ext.height * 4);   // tick：驱动分的交换链图（不经 memacct），按 4 字节 / 像素估
     s->nimages = ni;
     s->acquire = calloc((size_t)ni + 1, sizeof *s->acquire);
     s->rendered = calloc(ni, sizeof *s->rendered);

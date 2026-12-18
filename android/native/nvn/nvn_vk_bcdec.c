@@ -16,13 +16,18 @@
 #include <string.h>
 
 // 显存账（nvn_vk_memacct.h）：新后端链进来时按 bc-staging 记账；只有直连核心时弱符号为空，不记。
+// 进程显存对账（backend_vulkan_objcount.inc 的 s2a_vkmem_*，弱符号）：按「BC 解码」一路（标签 1）记。
+void s2a_vkmem_note(int tag, uint64_t h, uint64_t bytes) __attribute__((weak));
+void s2a_vkmem_forget(uint64_t h) __attribute__((weak));
 static VkResult bc_mem_alloc(VkDevice dev, const VkMemoryAllocateInfo *ai, VkDeviceMemory *m) {
     VkResult r = vkAllocateMemory(dev, ai, NULL, m);
     if (r == VK_SUCCESS && *m && nvn_vk_memacct_alloc) nvn_vk_memacct_alloc(*m, (uint64_t)ai->allocationSize, NVK_MA_BC_IN);
+    if (r == VK_SUCCESS && *m && s2a_vkmem_note) s2a_vkmem_note(1, (uint64_t)(uintptr_t)*m, (uint64_t)ai->allocationSize);
     return r;
 }
 static void bc_mem_free(VkDevice dev, VkDeviceMemory m) {
     if (m && nvn_vk_memacct_free) nvn_vk_memacct_free(m);
+    if (m && s2a_vkmem_forget) s2a_vkmem_forget((uint64_t)(uintptr_t)m);
     vkFreeMemory(dev, m, NULL);
 }
 

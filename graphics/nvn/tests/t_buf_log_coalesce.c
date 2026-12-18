@@ -179,6 +179,10 @@ void nvn_gpu_buf_release(nvn_gpu_buf buf, nvn_gpu_retired_fn retired, void *user
 }
 uint8_t *nvn_gpu_buf_cpu(nvn_gpu_buf buf) { return (uint8_t *)buf; }
 void nvn_gpu_caps_get(nvn_gpu_caps *caps) { memset(caps, 0, sizeof *caps); }
+void nvn_gpu_copy_buf(nvn_gpu_cmd cmd, nvn_gpu_buf src, uint64_t soff, nvn_gpu_buf dst, uint64_t doff, uint64_t bytes) {   // 跨对象拷贝（rp_buf.c xo_scan）：本夹具不设别名，走不到；照宿主内存拷
+    (void)cmd;
+    memmove((uint8_t *)dst + doff, (const uint8_t *)src + soff, (size_t)bytes);
+}
 void nvn_gpu_buf_write(nvn_gpu_cmd cmd, nvn_gpu_buf dst, uint64_t off, const void *src, uint64_t bytes) {
     (void)cmd;
     memcpy((uint8_t *)dst + off, src, (size_t)bytes);

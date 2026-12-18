@@ -805,6 +805,17 @@ static int device_create_once(struct s2a_vk_device *out, char *why, size_t why_s
     // VK_EXT_memory_budget：只读 heap usage/budget 监控（暂存预触只读余量，不参与淘汰）。
     out->memory_budget_enabled = has_device_extension(out->physical, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     if (out->memory_budget_enabled) device_ext[device_ext_count++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
+    // VK_KHR_pipeline_executable_properties：诊断用，扩展列出且特性 pipelineExecutableInfo 为真才开（开了本身不改建管线；
+    //   带不带 CAPTURE_STATISTICS 由后端 nvk_pipe_stats 定）。真机 12-17：缺口约 2.8 GB 读码只剩每条管线的私有内存，要驱动自报来对账
+    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pexec = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
+    if (has_device_extension(out->physical, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 q = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &pexec};
+        vkGetPhysicalDeviceFeatures2(out->physical, &q);
+        out->pipe_exec_props_enabled = pexec.pipelineExecutableInfo == VK_TRUE;
+        pexec.pNext = NULL;
+    }
+    if (out->pipe_exec_props_enabled) device_ext[device_ext_count++] = VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME;
+    fprintf(stderr, "[s2a] vk pipeline executable properties: enabled=%d\n", out->pipe_exec_props_enabled);
     out->device_extension_count = device_ext_count;
 
     // #975：NVN 16 位打包格式的路由（格式表在 nvn_vk_format.c 的 k_p16，弱引用同 #398 深度替换）。
@@ -893,6 +904,10 @@ static int device_create_once(struct s2a_vk_device *out, char *why, size_t why_s
         border.customBorderColorWithoutFormat = out->custom_border_without_format ? VK_TRUE : VK_FALSE;
         border.pNext = (void *)device_info.pNext;
         device_info.pNext = &border;
+    }
+    if (out->pipe_exec_props_enabled) {   // 只开 pipelineExecutableInfo（查询时填的结构就是只有这一位）
+        pexec.pNext = (void *)device_info.pNext;
+        device_info.pNext = &pexec;
     }
     if (descriptor_enable) {
         // 用全零的新结构，避免把查询结果中其他已支持但当前不用的位误传为启用。

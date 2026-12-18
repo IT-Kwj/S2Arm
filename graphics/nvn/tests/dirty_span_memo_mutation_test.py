@@ -108,19 +108,18 @@ pool_mutations = [
     ('池备忘给错长度', [('        t->mru = i; t->hits++;\n        t->l2[pool_l2_slot(addr)] = *m;   // 这次命中的池也写进前置直接映射：下一次同址 1 次探测就返回\n        if (mem) *mem = (const uint8_t *)(uintptr_t)m->a;\n        if (size) *size = m->n;', '        t->mru = i; t->hits++;\n        t->l2[pool_l2_slot(addr)] = *m;   // 这次命中的池也写进前置直接映射：下一次同址 1 次探测就返回\n        if (mem) *mem = (const uint8_t *)(uintptr_t)m->a;\n        if (size) *size = m->n + 1;')], 'pm_check(B + 0x800, 0x100)'),
     ('前置直接映射被撤掉', [('    if (d->epoch == ep && addr >= d->lo && addr < d->lim &&', '    if (0 && d->epoch == ep && addr >= d->lo && addr < d->lim &&')],
      'rp_pool_l2_hits() == l2_warm + 1'),
-    ('前置直接映射不看可答下界', [('    if (d->epoch == ep && addr >= d->lo && addr < d->lim &&', '    if (d->epoch == ep && addr < d->lim &&')],
-     'm == B + IN_SMALL && n == SMALL'),
+    # 「前置直接映射不看可答下界」已删（快路 / 单格的 lo 同理）：4.6（同一片只认外层池）起是等价变异。可答下界 lo = max(答案池起点, 二分越过的外层池终点)；
+    #   越过的池起点 ≥ 答案池起点、又盖不住 [addr, addr+len)，终点 < addr+len ≤ 答案池终点 → 整段在答案池里 → 内层池，查找跳过（g_pool_inner）。
+    #   所以 lo 恒等于答案池起点，addr >= d->lo 与后面的覆盖检查（addr - d->a 无符号下溢）是同一个条件，去掉它行为不变，单测拦不住。
+    #   生产里这道守卫与 alo 计算是死代码，另开一支清（动生产代码，要证）
     ('前置直接映射不看可答上界', [('    if (d->epoch == ep && addr >= d->lo && addr < d->lim &&', '    if (d->epoch == ep && addr >= d->lo &&')],
-     'm == B + AFTER && n == SMALL'),
+     'm == B + OVB && n == SMALL'),
     ('池备忘关着也查', [('if (!on) return 0;', '/* 变异：关着也查 */')], 'pm_hits() == hz && pm_lookups() == lz'),
     ('快路不看可答区间', [('if (addr < lo || addr >= lim) return 0;   // outside the answer interval: the locked search decides', 'if (0 && (addr < lo || addr >= lim)) return 0;   // 变异：不看区间')],
-     'rp_pool_find(B + SMALL_OFF + 0x20, 0x40'),
+     'rp_pool_find(B + OVB + 0x50, 0x10'),   # 4.6 起嵌套池是内层、不切断外层可答区间，只有部分重叠的外层池靠这道守卫
     ('快路被停用', [('    t->fast_hits++;\n    return 1;', '    (void)t; return 0;')],
-     'rp_pool_fast_hits() == fh0 + 1'),
-    ('池查找下界不并入跨过的小池',
-     [('for (int k = ci + 1; k <= cand; k++) {',
-       'for (int k = ci + 1; k <= cand && 0; k++) {   // 变异：lo 回退旧公式 [a, 下一起点)')],
-     'm == B + SMALL_OFF && n == SMALL'),
+     'rp_pool_fast_hits() >= fh0 + 2'),
+    # 「池查找下界不并入跨过的小池」同理已删：它让 lo 恒取答案池起点，而 4.6 下 lo 本来就恒等于答案池起点（推导见上），等价变异
 ]
 
 compile_flags = ['-O2', '-g', '-Wall', '-Wextra', '-Wno-unused-parameter']
@@ -232,7 +231,7 @@ void rp_test_pool_last_counts(unsigned *hits, unsigned *fallback) {
         ('撤掉最近命中', 'if (last->epoch == ep &&', 'if (0 && last->epoch == ep &&', 'cross_page_last'),
         ('最近命中不比代际', 'if (last->epoch == ep &&', 'if (last->epoch != 0 &&', 'removed_epoch_misses'),
         ('最近命中不比上界', ' && addr < last->lim &&', ' &&', 'nested_upper_bound'),
-        ('最近命中不比下界', ' && addr >= last->lo &&', ' &&', 'nested_lower_bound'),
+        # 「最近命中不比下界」已删：4.6 起 lo 恒等于答案池起点，等价变异（推导见上方变异表注释）
         ('最近命中不查长度', 'addr - last->a <= last->n && len <= last->n - (addr - last->a)', '1', 'inner_too_short'),
     ]:
         variant = mutate(entry_src, [(old, new)], name)

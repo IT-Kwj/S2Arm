@@ -7,6 +7,9 @@
 // 缓存未命中时由提交线程生成请求；启用需求编译后，worker 只执行不可变请求并返回字节。
 // 线程：后台线程不读 rp_S、不编码命令、不提交；nvn_gpu_shader_load 的契约明确允许 [后台]（预取）。
 #include "../../../runtime/include/s2a_mono_wait.h"
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 #include "rp_shader.h"
 #include "rp_state.h"
 #include "rp_res.h"
@@ -634,13 +637,55 @@ static struct entry *alias_try(const uint8_t identity[32], int bg, const struct 
     pthread_mutex_unlock(&g_progs_mu);
     return ret;
 }
-// [提交线程] 同一身份已被别人（预热带 / 另一笔）认领：等它发布，自己不重复做。
-// 返回 1 = 已发布（*out 有效，可能是失败项）；0 = 在途已消失且没发布（本线程接手）；-1 = 停局。
-// 等待超过 2 秒打一行红（不是失败：继续等到出结果或停局，iOS pso_pend_take 的 late 同义）。
+// ---- 首遇并行（同 iOS e213e8beb：不跳绘制、不用替身；一笔提交只等它最慢的那一条）----
+// 首遇推演（rp_peek.inc）把这次提交要用的程序一次交给推演取库线程（rp_shader_peek_fetch），线程数 = 编译槽数（大核数 − 1，按 CPU 容量档，
+//   上限 8，同 compile_worker 的口径）；库取不到就在那条线程上现编（WR_BG_LIVE）。提交线程到了这笔时按在途表等它发布（await_inflight），
+//   单条等满 fu_unsafe_ms（缺省 10 秒）就具名报红放弃这一笔（卡死阀，不是常态路径）。
+// 为什么不撞 #1501（9400 冷局开后台现编前推帧率 −9.2%，2b2f 缺省关）/ 74cc6434c：那两次都没量机理（只量了帧指标）。当时的设计是现编超每帧预算
+//   就跳这一笔、画面照走，后台编译与出帧同时进行、抢同一批大核。这里提交线程照旧停着等，编译只占用本来就停着的那段时间；站定段没有首遇，
+//   这些线程全闲。判据「站定段帧率不低于对照」验的就是这一条。
+enum { WR_FG, WR_BG_LIB, WR_BG_LIVE };
+unsigned s2a_compile_worker_recommended_slots(void) __attribute__((weak));   // direct/compile_worker.c；隔离宿主用例不链它，缺了按 1 条
+static _Atomic uint64_t g_fu_bg_n, g_fu_bg_ns, g_fu_bg_max_ns, g_fu_bg_rejected, g_fu_bg_final;   // 后台现编：份数 / 合计 / 最长一份 / 被拒交回提交线程 / 计算定性被拒直接发布失败项
+static _Atomic uint64_t g_fu_wait_n, g_fu_wait_ns, g_fu_wait_max_ns, g_fu_wait_cap;   // 提交线程等在途：次数 / 合计 / 最长一次 / 等满卡死阀放弃
+static _Atomic uint64_t g_fu_fg_n, g_fu_fg_ns, g_fu_fg_live_ns, g_fu_fg_max_ns;     // 提交线程自己取程序（work_run WR_FG：库 / 缓存 / 出包预编建 / 现编）：份数 / 合计 / 其中现编 / 最长一份
+static _Atomic uint64_t g_fu_note_ms;
+static _Atomic unsigned g_pf_threads;   // 推演取库线程条数（第一次推演取库时起）
+static int peek_live(void) { static int v = -1; if (v < 0) v = nvn_plat_flag("nvk_peek_live", 1) ? 1 : 0; return v; }
+static unsigned peek_threads_want(void) {
+    int n = nvn_plat_flag("nvk_peek_threads", 0);
+    if (n <= 0) n = s2a_compile_worker_recommended_slots ? (int)s2a_compile_worker_recommended_slots() : 1;
+    return n < 1 ? 1u : n > 8 ? 8u : (unsigned)n;
+}
+static uint32_t fu_wait_cap_ms(void) { static int v = -2; if (v == -2) v = nvn_plat_flag("fu_unsafe_ms", 10000); return v > 0 ? (uint32_t)v : 0; }   // 同 iOS pso_unsafe_wait_ms / 管线侧 nvk_fu_unsafe_ms
+static void fu_max(_Atomic uint64_t *m, uint64_t v) {
+    uint64_t o = atomic_load_explicit(m, memory_order_relaxed);
+    while (v > o && !atomic_compare_exchange_weak_explicit(m, &o, v, memory_order_relaxed, memory_order_relaxed)) {}
+}
+static void fu_par_note(int force);
+static void fu_bg_compiled(uint64_t ns) {
+    atomic_fetch_add_explicit(&g_fu_bg_n, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_fu_bg_ns, ns, memory_order_relaxed);
+    fu_max(&g_fu_bg_max_ns, ns);
+    fu_par_note(0);
+}
+// [提交线程] 同一身份已被别人（预热带 / 推演取库线程 / 另一笔）认领：等它发布，自己不重复做。
+// 返回 1 = 已发布（*out 有效，可能是失败项）；0 = 在途已消失且没发布（本线程接手）；-1 = 停局；-2 = 等满卡死阀（fu_unsafe_ms，缺省 10 秒）。
+// 等待超过 2 秒打一行红（不是失败：继续等到出结果、停局或卡死阀，iOS pso_pend_take 的 late 同义）。卡死阀：这一笔放弃（调用方按取不到处理、
+//   具名记账 nvk_inflight_wait_cap），在途那条照旧做完发布，后面的笔照常命中。正常路径不该碰到：碰到就是那条编译卡住了。
+static void fu_wait_done(uint64_t t0, int waited) {
+    if (!waited) return;
+    const uint64_t ms = mono_ms() - t0;
+    atomic_fetch_add_explicit(&g_fu_wait_n, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_fu_wait_ns, ms * 1000000ull, memory_order_relaxed);
+    fu_max(&g_fu_wait_max_ns, ms * 1000000ull);
+    fu_par_note(0);
+}
 static int await_inflight(const uint8_t identity[32], struct entry **out) {
     *out = NULL;
     uint64_t t0 = mono_ms();
-    int warned = 0;
+    int warned = 0, waited = 0;
+    const uint32_t cap = fu_wait_cap_ms();
     pthread_mutex_lock(&g_progs_mu);
     for (;;) {
         int adopted = 0;
@@ -649,10 +694,21 @@ static int await_inflight(const uint8_t identity[32], struct entry **out) {
             pthread_mutex_unlock(&g_progs_mu);
             if (adopted) note_warm_adoption(e, identity);   // 等到的正是预建对象：这份程序第一次被真实 draw 采用
             *out = e;
+            fu_wait_done(t0, waited);
             return 1;
         }
-        if (!inflight_find_locked(identity)) { pthread_mutex_unlock(&g_progs_mu); return 0; }
+        if (!inflight_find_locked(identity)) { pthread_mutex_unlock(&g_progs_mu); fu_wait_done(t0, waited); return 0; }
         if (shader_stopped()) { pthread_mutex_unlock(&g_progs_mu); return -1; }
+        waited = 1;
+        if (cap && mono_ms() - t0 >= cap) {
+            pthread_mutex_unlock(&g_progs_mu);
+            atomic_fetch_add_explicit(&g_fu_wait_cap, 1, memory_order_relaxed);
+            fu_wait_done(t0, waited);
+            char b[160];
+            snprintf(b, sizeof b, "同一程序在途等满 %u 毫秒（卡死阀 debug.s2a.fu_unsafe_ms）：这一笔取不到，在途那条照旧做完发布", (unsigned)cap);
+            if (nvn_unimpl("shader", "nvk_inflight_wait_cap", NULL) == 1) nvn_plat_log(NVN_PLAT_LOG_RED, "shader", b);
+            return -2;
+        }
         if (!warned && mono_ms() - t0 >= 2000) {
             warned = 1;
             pthread_mutex_unlock(&g_progs_mu);
@@ -826,10 +882,10 @@ static const char *alpha_op(uint32_t func) {
     return func >= 1 && func <= 8 ? names[func] : "Always";
 }
 static int src1(unsigned f) { return (f & ~3u) == 0x10u; }
-static int graphics_dual_source_blend(void) {
+static int graphics_dual_source_blend(const struct rp_state *S) {
     int dual = 0;
     for (int i = 0; i < 8; i++) {
-        const blend_st *b = &rp_S.blend[i];
+        const blend_st *b = &S->blend[i];
         dual |= src1(b->src_rgb) | src1(b->dst_rgb) | src1(b->src_a) | src1(b->dst_a);
     }
     return dual;
@@ -859,9 +915,9 @@ struct facts {
 };
 
 // c2 字 72..86（组合槽 32..39）与图像表重叠，来源同 iOS tex_slot_h。
-static void graphics_high_handles(int st, uint64_t handles[8]) {
+static void graphics_high_handles(const struct rp_state *S, int st, uint64_t handles[8]) {
     for (int slot = 0; slot < 8; slot++)
-        handles[slot] = rp_S.img[st][slot] ? rp_S.img[st][slot] : rp_S.tex[st][32 + slot];
+        handles[slot] = S->img[st][slot] ? S->img[st][slot] : S->tex[st][32 + slot];
 }
 
 // ---- 句柄在游戏用户常量缓冲里的贴图事实（#999 第 4 片；编译器侧契约见 DirectGpuAccessor.NeedTexture）----
@@ -871,6 +927,7 @@ static void graphics_high_handles(int st, uint64_t handles[8]) {
 // 编译器照实报缺、这笔照旧取不到——不猜类型。表只有提交线程读写（fill_facts / input_sig / work_run 现编段都在提交线程），rp_shader_reset 清。
 int rp_pool_find(uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size);   // rp_entry.c
 static const uint8_t *stage_key(unsigned st);
+static const uint8_t *stage_key_of(const struct rp_state *S, unsigned st);
 // UBO_NEED_COORDS：一份着色器能学的坐标数。8 不够：真机 01006FE013472000 的片元着色器读十几个（c8 / c9 各一串），学满 8 个后其余永远缺事实、
 //   那批程序编不出来、引用它们的绘制全跳（未接 ubo_handle_need_coords_full）。
 // UBO_NEED_SLOTS / PROBE：按着色器记的表。256 项、探测 16 步也不够：真机 01007820196A6000 一局里几百份片元着色器都读句柄，
@@ -914,9 +971,9 @@ static struct ubo_need *ubo_need_at(int st, const uint8_t key[8], int add) {
     }
     return NULL;
 }
-static struct ubo_need *ubo_need_find(int st) {
+static struct ubo_need *ubo_need_find(const struct rp_state *S, int st) {
     if (!g_ubo_need_n) return NULL;
-    struct ubo_need *e = ubo_need_at(st, stage_key((unsigned)st), 0);
+    struct ubo_need *e = ubo_need_at(st, stage_key_of(S, (unsigned)st), 0);
     return e && e->n ? e : NULL;
 }
 // 学到的常量缓冲句柄坐标跨局落盘（<direct-cache>/ubo-handles-v2.bin）：RDR 等无出包预编库的游戏，
@@ -1052,51 +1109,52 @@ static void ubo_need_seed(int st, const uint8_t key[8]) {
 // 句柄数组长度（QueryTextureArrayLengthFromBuffer = 用户常量缓冲绑定字节数 ÷ 8，Ryujinx 口径）只给学过的槽（ubo_need_learn 的 len_mask）：
 //   请求、规范身份、快路摘要三处同一个口径。不学、每份程序都带所有槽的绑定字节数的话，几乎所有程序（都绑常量缓冲）的身份
 //   逐字节换新、已有缓存全部作废，同一份着色器绑定范围一变就再拆一份程序；Ryujinx 也只按真查过的槽记特化状态。
-static uint16_t ubo_len_mask(int st) {
+static uint16_t ubo_len_mask(const struct rp_state *S, int st) {
     if (!g_ubo_need_n) return 0;
-    const struct ubo_need *e = ubo_need_at(st, stage_key((unsigned)st), 0);
+    const struct ubo_need *e = ubo_need_at(st, stage_key_of(S, (unsigned)st), 0);
     return e ? e->len_mask : 0;
 }
-static uint32_t ubo_len_bytes(int st, int i) { const uint64_t sz = rp_S.ubo[st][i].size; return (uint32_t)(sz > 0x10000u ? 0x10000u : sz); }   // 与绑定侧 cbuf_len 同一个 64 KiB 上限
+static uint32_t ubo_len_bytes(const struct rp_state *S, int st, int i) { const uint64_t sz = S->ubo[st][i].size; return (uint32_t)(sz > 0x10000u ? 0x10000u : sz); }   // 与绑定侧 cbuf_len 同一个 64 KiB 上限
 static const char *ubo_st_name(int st) { return st == 0 ? "vs" : st == 1 ? "fs" : st == 2 ? "gs" : st == 3 ? "tcs" : st == 4 ? "tes" : "cs"; }   // 用户常量缓冲句柄表里的阶段号（NVN 阶段）→ 编译器的阶段名
-static int ubo_read_word(int st, unsigned cbuf, unsigned word, uint32_t *out) {
+static int ubo_read_word(const struct rp_state *S, int st, unsigned cbuf, unsigned word, uint32_t *out) {
     const unsigned reg = cbuf - 3, off = word * 4;
     if (reg >= 16) return 0;
-    const p_bind_buf *u = &rp_S.ubo[st][reg];
+    const p_bind_buf *u = &S->ubo[st][reg];
     if (!u->addr || (uint64_t)off + 4 > u->size || !rp_pool_find(u->addr + off, 4, NULL, NULL)) return 0;
     memcpy(out, (const void *)(uintptr_t)(u->addr + off), 4);
     return 1;
 }
 // 常量缓冲 cbuf（普通 c3..c18 或分离双槽类型 1/2）字下标 handle 处的句柄 → 贴图号。-1 = 槽没绑 / 越界 / 不在登记过的池里
-static long ubo_tex_id(int st, int32_t cbuf, uint32_t handle) {
+// S 不是回放状态（推演）时不报红：推演读到的可能是还没回放到的绑定
+static long ubo_tex_id(const struct rp_state *S, int st, int32_t cbuf, uint32_t handle) {
     unsigned cb0, w0, cb1, w1, type;
     if (!ubo_coord_unpack(handle, cbuf, &cb0, &w0, &cb1, &w1, &type)) return -1;
     uint32_t v0 = 0, v1 = 0;
-    int ok0 = ubo_read_word(st, cb0, w0, &v0);
+    int ok0 = ubo_read_word(S, st, cb0, w0, &v0);
     if (!type) {
         if (!ok0) {
-            const p_bind_buf *u = &rp_S.ubo[st][cb0 - 3];
+            const p_bind_buf *u = &S->ubo[st][cb0 - 3];
             const unsigned off = w0 * 4;
             char b[200];
             snprintf(b, sizeof b, "常量缓冲句柄读不到：%s c%u 第 %u 字，槽地址 0x%llx 大小 %llu（%s）", ubo_st_name(st), cb0, w0,
                      (unsigned long long)u->addr, (unsigned long long)u->size, !u->addr ? "槽没绑" : (uint64_t)off + 4 > u->size ? "越界" : "不在登记过的池里");
-            red1("ubo_handle_unreadable", b);
+            if (S == &rp_S) red1("ubo_handle_unreadable", b);
             return -1;
         }
-        return (long)(v0 & 0xFFFFFu) + rp_S.tex_base;
+        return (long)(v0 & 0xFFFFFu) + S->tex_base;
     }
-    int ok1 = ubo_read_word(st, cb1, w1, &v1);
+    int ok1 = ubo_read_word(S, st, cb1, w1, &v1);
     if (!ok0 && !ok1) {
-        const p_bind_buf *u = &rp_S.ubo[st][cb0 - 3];
+        const p_bind_buf *u = &S->ubo[st][cb0 - 3];
         const unsigned off = w0 * 4;
         char b[200];
         snprintf(b, sizeof b, "常量缓冲句柄读不到：%s c%u/%u 第 %u/%u 字，槽地址 0x%llx 大小 %llu（%s）", ubo_st_name(st), cb0, cb1, w0, w1,
                  (unsigned long long)u->addr, (unsigned long long)u->size, !u->addr ? "槽没绑" : (uint64_t)off + 4 > u->size ? "越界" : "不在登记过的池里");
-        red1("ubo_handle_unreadable", b);
+        if (S == &rp_S) red1("ubo_handle_unreadable", b);
         return -1;
     }
     uint32_t h = (ok0 ? v0 : 0u) | (ok1 ? (type == 2u ? v1 << 20 : v1) : 0u);
-    return (long)(h & 0xFFFFFu) + rp_S.tex_base;
+    return (long)(h & 0xFFFFFu) + S->tex_base;
 }
 static int request_texture_fact(uint32_t fmt, uint32_t target, uint32_t layers, struct s2a_nvn_texture_fact *out, char *why, size_t why_size);
 // 常量缓冲句柄指向没登记的贴图号、按默认描述符给了事实的次数（信息计数，不是未接；换局清零）。每局首次打一行，带贴图号和池容量。
@@ -1151,23 +1209,24 @@ static struct texture_snapshot lookup_texture_snapshot(struct texture_snapshots 
 
 // 把阶段 st 学到的每个坐标补成编译事实，接在 tex[n0..) 后面（tfmt / tsmp 是各项事实的字符串存放处），返回新的项数；最多填到 cap 项。
 // 图形（struct facts）和计算（resolve_compute_slow 的局部数组）共用这一份：口径只此一处，两边不会各自走样。
-static int ubo_facts_into(int st, struct s2a_compile_texture_src *tex, char (*tfmt)[S2A_TEX_FORMAT_MAX], char (*tsmp)[S2A_TEX_SAMPLER_MAX], int n0, int cap, struct texture_snapshots *cache) {
-    ubo_need_seed(st, stage_key((unsigned)st));   // 建请求（慢路）时先照库种坐标；快路 input_sig 不查库
-    const struct ubo_need *e = ubo_need_find(st);
+static int ubo_facts_into(const struct rp_state *S, int st, struct s2a_compile_texture_src *tex, char (*tfmt)[S2A_TEX_FORMAT_MAX], char (*tsmp)[S2A_TEX_SAMPLER_MAX], int n0, int cap, struct texture_snapshots *cache) {
+    if (S == &rp_S) ubo_need_seed(st, stage_key_of(S, (unsigned)st));   // 建请求（慢路）时先照库种坐标；快路 input_sig 不查库；推演不学不落盘
+    const struct ubo_need *e = ubo_need_find(S, st);
     int ntex = n0;
     for (unsigned i = 0; e && i < e->n && ntex < cap; i++) {
-        long id = ubo_tex_id(st, e->c[i].cbuf, e->c[i].handle);
+        long id = ubo_tex_id(S, st, e->c[i].cbuf, e->c[i].handle);
         struct s2a_nvn_texture_fact nf; char why[96];
         if (id < 0) continue;   // ubo_tex_id 已具名报过
         struct texture_snapshot snap = lookup_texture_snapshot(cache, (int)id);
         if (!snap.present) {
             // 号没登记（越过池容量 / 池里没登记；0xFFFFF 常是游戏的「这一路不用贴图」哨兵）：Ryujinx 取到默认描述符、整笔照画。
             //   事实同组合槽（默认事实只此一份）。不是红行：计数 + 每局首次一行，号越界在读数里仍看得见
-            s2a_nvn_default_texture_fact(id, rp_S.tex_base, (uint32_t)rp_S.tex_pool_n, &nf);
-            ubo_default_fact_note(st, e->c[i].cbuf, e->c[i].handle, id);
+            s2a_nvn_default_texture_fact(id, S->tex_base, (uint32_t)S->tex_pool_n, &nf);
+            if (S == &rp_S) ubo_default_fact_note(st, e->c[i].cbuf, e->c[i].handle, id);
         } else if (request_texture_fact(snap.format, snap.target, snap.layers, &nf, why, sizeof why)) {
             char b[240]; snprintf(b, sizeof b, "常量缓冲句柄的贴图出不了编译事实：贴图号 %ld 格式 0x%x 目标 %u：%s", id, snap.format, snap.target, why);
-            red1("ubo_handle_no_fact", b); continue;
+            if (S == &rp_S) red1("ubo_handle_no_fact", b);
+            continue;
         }
         int n = ntex++;
         memcpy(tfmt[n], nf.format, sizeof tfmt[n]); memcpy(tsmp[n], nf.sampler_type, sizeof tsmp[n]);
@@ -1175,19 +1234,19 @@ static int ubo_facts_into(int st, struct s2a_compile_texture_src *tex, char (*tf
     }
     return ntex;
 }
-static void ubo_facts_add(struct facts *f, int st, struct texture_snapshots *cache) { f->ntex = ubo_facts_into(st, f->tex, f->tfmt, f->tsmp, f->ntex, S2A_COMPILE_TEXTURE_MAX, cache); }
+static void ubo_facts_add(const struct rp_state *S, struct facts *f, int st, struct texture_snapshots *cache) { f->ntex = ubo_facts_into(S, st, f->tex, f->tfmt, f->tsmp, f->ntex, S2A_COMPILE_TEXTURE_MAX, cache); }
 // 快路摘要用：这份着色器学过的每个坐标此刻指向的贴图的编译事实（格式 / 目标 / 深度；读不到记「无」）
-static uint64_t ubo_fact_sig(int st) {
-    const struct ubo_need *e = ubo_need_find(st);
+static uint64_t ubo_fact_sig(const struct rp_state *S, int st) {
+    const struct ubo_need *e = ubo_need_find(S, st);
     if (!e) return 0;
     uint64_t h = 1469598103934665603ull;
     #define UMIX(v) do { h ^= (uint64_t)(v); h *= 1099511628211ull; } while (0)
     for (unsigned i = 0; i < e->n; i++) {
-        long id = ubo_tex_id(st, e->c[i].cbuf, e->c[i].handle);
+        long id = ubo_tex_id(S, st, e->c[i].cbuf, e->c[i].handle);
         tex_t t; view_t tv; int has_tv = 0;
         if (id >= 0 && rp_tex_snap_by_id((int)id, &t, &tv, &has_tv)) {
             UMIX(1); UMIX(has_tv && tv.set_format ? tv.format : t.d.format); UMIX(has_tv && tv.set_target ? tv.target : t.d.target); UMIX(t.d.depth);
-        } else UMIX(id < 0 ? 2 : 3 + !s2a_nvn_default_texture_fact(id, rp_S.tex_base, (uint32_t)rp_S.tex_pool_n, NULL));   // 读不到 / 没登记（池内、池外两种默认事实）各是一个值
+        } else UMIX(id < 0 ? 2 : 3 + !s2a_nvn_default_texture_fact(id, S->tex_base, (uint32_t)S->tex_pool_n, NULL));   // 读不到 / 没登记（池内、池外两种默认事实）各是一个值
     }
     #undef UMIX
     return h;
@@ -1198,20 +1257,20 @@ static unsigned identity_stage_index(uint32_t mask, unsigned st) {
 }
 
 static int depth_clip_cap(void);
-static int gfx_ssbo_align(const struct rp_shader_req *q, const struct s2a_direct_compile_context *pc, int nst, int count, int *any, int *un);
+static int gfx_ssbo_align(const struct rp_state *S, const struct rp_shader_req *q, const struct s2a_direct_compile_context *pc, int nst, int count, int *any, int *un);
 // 颜色目标 0 的 NVN 高级混合事实（compile_request advancedBlend：位 0–7 模式、8–9 重叠、10 源已预乘）：目标 0 有图、开了混合、模式在片元能算的范围
 //   （同 graphics/nvn/advblend/S2AAdvancedBlend.cs Supported：0x05–0x32，含 PINLIGHT 与 HSL 族）。不在范围的照旧按普通混合函数画，
 //   回放具名记账（rp_draw.c advanced_blend_not_emulated）。input_sig 混入同一个值
-static int adv_blend_fact(const struct rp_shader_req *q) {
-    const blend_st *bl = &rp_S.blend[0];
+static int adv_blend_fact(const struct rp_state *S, const struct rp_shader_req *q) {
+    const blend_st *bl = &S->blend[0];
     const unsigned m = bl->adv_mode;
-    if (!m || !q->rt_count || !q->rt_format[0] || !(rp_S.color.blend_en & 1u) || m < 0x05u || m > 0x32u) return 0;
+    if (!m || !q->rt_count || !q->rt_format[0] || !(S->color.blend_en & 1u) || m < 0x05u || m > 0x32u) return 0;
     return (int)(m | (unsigned)(bl->adv_overlap & 3u) << 8 | (unsigned)(bl->adv_premul & 1u) << 10);
 }
-static uint32_t gfx_color_writes(const struct rp_shader_req *q) {
+static uint32_t gfx_color_writes(const struct rp_state *S, const struct rp_shader_req *q) {
     uint32_t mask = 0;
     for (int i = 0; i < q->rt_count && i < 8; i++)
-        if (q->rt_format[i]) mask |= rp_S.chmask.mask & (15u << (4*i));
+        if (q->rt_format[i]) mask |= S->chmask.mask & (15u << (4*i));
     return mask;
 }
 // 提交线程按实际槽缓存有效视图与规范事实，换登记代、句柄或池范围即重读。
@@ -1222,25 +1281,25 @@ struct gfx_slot_fact {
     int base, pool_n, ready, valid;
 };
 static struct gfx_slot_fact g_slot_fact[RP_PROG_STAGES][32 + 8 + 128];
-static const struct gfx_slot_fact *gfx_slot_fact(struct texture_snapshots *cache, int st, int slot, int id,
+static const struct gfx_slot_fact *gfx_slot_fact(const struct rp_state *S, struct texture_snapshots *cache, int st, int slot, int id,
                                                 int memo, uint64_t registry, struct gfx_slot_fact *tmp) {
     struct gfx_slot_fact *m = memo ? &g_slot_fact[st][slot] : tmp;
     if (memo && m->ready && m->registry == registry && m->snap.id == id &&
-        m->base == rp_S.tex_base && m->pool_n == rp_S.tex_pool_n) return m;
+        m->base == S->tex_base && m->pool_n == S->tex_pool_n) return m;
     m->snap = lookup_texture_snapshot(cache, id);
     m->registry = registry;
-    m->base = rp_S.tex_base;
-    m->pool_n = rp_S.tex_pool_n;
+    m->base = S->tex_base;
+    m->pool_n = S->tex_pool_n;
     if (m->snap.present)
         m->valid = !request_texture_fact(m->snap.format, m->snap.target, m->snap.layers, &m->fact, NULL, 0);
     else {
         m->valid = slot < 32;
-        if (m->valid) s2a_nvn_default_texture_fact(id, rp_S.tex_base, (uint32_t)rp_S.tex_pool_n, &m->fact);
+        if (m->valid) s2a_nvn_default_texture_fact(id, S->tex_base, (uint32_t)S->tex_pool_n, &m->fact);
     }
     m->ready = 1;
     return m;
 }
-static void fill_facts(const struct rp_shader_req *q, const struct s2a_direct_compile_context *pc, struct facts *f, uint32_t stages, int nst, int memo, uint64_t registry) {
+static void fill_facts(const struct rp_state *S, const struct rp_shader_req *q, const struct s2a_direct_compile_context *pc, struct facts *f, uint32_t stages, int nst, int memo, uint64_t registry) {
     // gfx 含规范编码器读取的可选字段。清到数组之前，数组只读取本次写满的 [0,ntex)。
     memset(f, 0, offsetof(struct facts, tex));
     struct texture_snapshots cache;
@@ -1250,11 +1309,11 @@ static void fill_facts(const struct rp_shader_req *q, const struct s2a_direct_co
     struct s2a_compile_graphics_src *g = &f->gfx;
     g->topology = nvk_topology_name(nvk_warm_topology(q->prim));
     g->rt_count = q->rt_count;
-    f->color_writes = gfx_color_writes(q);
-    g->has_alpha_test = 1; g->alpha_test_compare = alpha_op(rp_S.color.alpha_func);
-    g->has_alpha_to_coverage = 1; g->alpha_to_coverage_enable = rp_S.ms.a2c ? 1 : 0; g->alpha_to_coverage_dither = rp_S.ms.a2c_dither ? 1 : 0;
+    f->color_writes = gfx_color_writes(S, q);
+    g->has_alpha_test = 1; g->alpha_test_compare = alpha_op(S->color.alpha_func);
+    g->has_alpha_to_coverage = 1; g->alpha_to_coverage_enable = S->ms.a2c ? 1 : 0; g->alpha_to_coverage_dither = S->ms.a2c_dither ? 1 : 0;
     g->has_blend = 1;
-    g->dual_source_blend = graphics_dual_source_blend();
+    g->dual_source_blend = graphics_dual_source_blend(S);
     // 设备能把管线裁剪深度设成 [-1, 1]（CAP_DEPTH_CLIP_CTL）时现编也不改写 z，深度一律交给管线（rp_draw clip_neg1）：
     //   出包预编库的程序不改写 z，两条路必须同一种算法，否则同一几何的深度不逐位相等，先画深度、再按「深度相等」画的引擎
     //   在预编 / 现编程序混用时整块画不上（11-15 王国之泪用预编库整屏发暗，二分下去「两段同时开才坏」）
@@ -1265,29 +1324,29 @@ static void fill_facts(const struct rp_shader_req *q, const struct s2a_direct_co
     g->has_origin = 1; g->origin_upper_left = 1;
     g->has_halve_primitive_id = 1; g->halve_primitive_id = g->topology && q->prim == 0x7u;
     g->has_cb_draw_params = 1; g->cb_draw_params = pc->shader_draw_parameters;
-    g->advanced_blend = adv_blend_fact(q);
+    g->advanced_blend = adv_blend_fact(S, q);
     g->has_point_size = 1; g->program_point_size_enable = 1; g->point_size = 1.0f;
     // 参考值是绘制时的状态（OP_ALPHA_REF）。测试没开（函数是 ALWAYS）时固定给 0：不让同一个程序因为一个用不到的数拆成多份
-    g->has_alpha_test_reference = 1; g->alpha_test_reference = rp_S.color.alpha_func >= 1 && rp_S.color.alpha_func <= 7 ? rp_S.alpha_ref : 0.0f;
+    g->has_alpha_test_reference = 1; g->alpha_test_reference = S->color.alpha_func >= 1 && S->color.alpha_func <= 7 ? S->alpha_ref : 0.0f;
     int any_ssbo = 0, unaligned = 0;
-    f->unused_unaligned_ssbo = gfx_ssbo_align(q, pc, nst, 1, &any_ssbo, &unaligned);   // 非对齐只看这个程序真用到的槽（口径见 gfx_ssbo_align）；input_sig 读同一份答案
+    f->unused_unaligned_ssbo = gfx_ssbo_align(S, q, pc, nst, 1, &any_ssbo, &unaligned);   // 非对齐只看这个程序真用到的槽（口径见 gfx_ssbo_align）；input_sig 读同一份答案
     if (!any_ssbo || pc->storage_buffer_offset_alignment) { g->has_unaligned_ssbo = 1; g->unaligned_ssbo = unaligned; }
-    for (int i = 0; i < 32; i++) g->attribute_types[i] = num_type(i < rp_S.nattr && i < NVN_VATTR_MAX ? rp_S.attr[i].fmt : 0, 1);
+    for (int i = 0; i < 32; i++) g->attribute_types[i] = num_type(i < S->nattr && i < NVN_VATTR_MAX ? S->attr[i].fmt : 0, 1);
     for (int i = 0; i < 8; i++) g->fragment_output_types[i] = i < q->rt_count && q->rt_format[i] ? num_type(q->rt_format[i], 0) : "Float";
     for (int st = 0; st < nst; st++) if (stages & (1u << st)) {
         uint32_t m = 0;
-        const uint16_t lm = ubo_len_mask(st);
+        const uint16_t lm = ubo_len_mask(S, st);
         for (int i = 0; i < 16; i++) {
-            if (!rp_S.ubo[st][i].size) continue;
+            if (!S->ubo[st][i].size) continue;
             m |= 1u << i;
-            if (lm >> i & 1u) f->ubo_bytes[st][i] = ubo_len_bytes(st, i);   // 只给学过要句柄数组长度的槽（见 ubo_len_mask）
+            if (lm >> i & 1u) f->ubo_bytes[st][i] = ubo_len_bytes(S, st, i);   // 只给学过要句柄数组长度的槽（见 ubo_len_mask）
         }
         f->ubo_use[st] = m << 3;   // 用户常量缓冲从 c3 起
     }
     // 组合贴图槽事实：顶点、片元各 32 槽。槽里是「贴图号 | 采样器号 << 20」；没绑过的槽读作池里的第 0 项。
     for (int st = 0; st < nst; st++) if (stages & (1u << st)) for (int slot = 0; slot < 32; slot++) {
-        uint64_t h = rp_S.tex[st][slot]; long id = h ? (long)(h & 0xFFFFF) : (long)rp_S.tex_base;
-        const struct gfx_slot_fact *m = gfx_slot_fact(&cache, st, slot, (int)id, memo, registry, &tmp);
+        uint64_t h = S->tex[st][slot]; long id = h ? (long)(h & 0xFFFFF) : (long)S->tex_base;
+        const struct gfx_slot_fact *m = gfx_slot_fact(S, &cache, st, slot, (int)id, memo, registry, &tmp);
         if (!m->valid) continue;   // 表达不了的格式或目标由编译器按缺项拒绝
         const struct s2a_nvn_texture_fact *nf = &m->fact;
         int n = f->ntex++;
@@ -1296,10 +1355,10 @@ static void fill_facts(const struct rp_shader_req *q, const struct s2a_direct_co
     }
     // 高槽只给实际登记且能表达的描述符出事实；不沿用低槽的 Unknown 占位。
     for (int st = 0; st < nst; st++) if (stages & (1u << st)) {
-        uint64_t handles[8]; graphics_high_handles(st, handles);
+        uint64_t handles[8]; graphics_high_handles(S, st, handles);
         for (int slot = 0; slot < 8; slot++) {
-            long id = handles[slot] ? (long)(handles[slot] & 0xFFFFF) : (long)rp_S.tex_base;
-            const struct gfx_slot_fact *m = gfx_slot_fact(&cache, st, 32 + slot, (int)id, memo, registry, &tmp);
+            long id = handles[slot] ? (long)(handles[slot] & 0xFFFFF) : (long)S->tex_base;
+            const struct gfx_slot_fact *m = gfx_slot_fact(S, &cache, st, 32 + slot, (int)id, memo, registry, &tmp);
             struct img_miss *miss = &f->img[st][slot];
             miss->why = IMGF_GIVEN; miss->id = (int32_t)id; miss->handle = (uint32_t)handles[slot];
             if (!m->snap.present) { miss->why = handles[slot] ? IMGF_NO_TEXTURE : IMGF_UNBOUND; continue; }
@@ -1317,16 +1376,16 @@ static void fill_facts(const struct rp_shader_req *q, const struct s2a_direct_co
     // Only registered descriptors are facts. A zero handle names pool entry zero,
     // just like the existing combined-table producer; no descriptor means no fact.
     for (int st = 0; st < nst; st++) if (stages & (1u << st)) for (int slot = 0; slot < 128; slot++) {
-        uint64_t h = rp_S.tex[st][128 + slot];
-        long id = h ? (long)(h & 0xFFFFF) : (long)rp_S.tex_base;
-        const struct gfx_slot_fact *m = gfx_slot_fact(&cache, st, 40 + slot, (int)id, memo, registry, &tmp);
+        uint64_t h = S->tex[st][128 + slot];
+        long id = h ? (long)(h & 0xFFFFF) : (long)S->tex_base;
+        const struct gfx_slot_fact *m = gfx_slot_fact(S, &cache, st, 40 + slot, (int)id, memo, registry, &tmp);
         if (!m->valid) continue;
         const struct s2a_nvn_texture_fact *nf = &m->fact;
         int n = f->ntex++;
         memcpy(f->tfmt[n], nf->format, sizeof f->tfmt[n]); memcpy(f->tsmp[n], nf->sampler_type, sizeof f->tsmp[n]);
         f->tex[n] = (struct s2a_compile_texture_src){ubo_st_name(st), (uint32_t)(90 + 2 * slot), 2, f->tsmp[n], f->tfmt[n], nf->is_buffer, nf->normalized, 1, nf->array_length};
     }
-    for (int st = 0; st < nst; st++) if (stages & (1u << st)) ubo_facts_add(f, st, &cache);   // 句柄在用户常量缓冲里的贴图（见 ubo_need_learn）
+    for (int st = 0; st < nst; st++) if (stages & (1u << st)) ubo_facts_add(S, f, st, &cache);   // 句柄在用户常量缓冲里的贴图（见 ubo_need_learn）
 }
 
 #include "nvk_shader_fact_cache.h"
@@ -2917,13 +2976,13 @@ static int ssbo_used_slots_on(void) {
 static __attribute__((noinline)) int ssbo_unaligned(uint64_t addr, uint32_t alignment) {
     return addr % alignment != 0;
 }
-static int gfx_ssbo_align(const struct rp_shader_req *q, const struct s2a_direct_compile_context *pc, int nst, int count, int *any_out, int *un_out) {
+static int gfx_ssbo_align(const struct rp_state *S, const struct rp_shader_req *q, const struct s2a_direct_compile_context *pc, int nst, int count, int *any_out, int *un_out) {
     const uint32_t al = pc->storage_buffer_offset_alignment;
     const uint64_t mask = al - 1u;
     const int power_of_two = al && !(al & mask);
     int any = 0, un = 0; uint32_t um[5] = {0, 0, 0, 0, 0};   // um[阶段]：这个阶段上地址非 0 又不对齐的槽位集合
     for (int st = 0; st < 5; st++) {
-        const p_bind_buf *slots = rp_S.ssbo[st];
+        const p_bind_buf *slots = S->ssbo[st];
         uint64_t addr_or = 0;
         for (int i = 0; i < 16; i++) addr_or |= slots[i].addr;
         if (!addr_or) continue;
@@ -2941,7 +3000,7 @@ static int gfx_ssbo_align(const struct rp_shader_req *q, const struct s2a_direct
         for (int st = 0; st < nst && st < 3 && !used_unaligned && !unknown; st++) {
             if (!um[st]) continue;   // 这个阶段没有非对齐的绑定：它用哪些槽都不受影响，不必读库
             uint32_t used = 0;
-            const int r = sbu_stage_slots(stage_key((unsigned)st), (unsigned)st, q->prim, &used);
+            const int r = sbu_stage_slots(stage_key_of(S, (unsigned)st), (unsigned)st, q->prim, &used);
             if (r != SBU_KNOWN) { unknown = 1; by_addr = r == SBU_PSB; }
             else if (used & um[st]) used_unaligned = 1;
         }
@@ -3171,15 +3230,15 @@ uint64_t nvk_shader_live_compile_total(void) { return atomic_load_explicit(&g_n_
 
 static enum live_status live_compile(uint64_t session, uint64_t generation, const char *json, size_t len,
                                      const uint8_t identity[32], unsigned stages, struct s2a_compile_outcome *oc,
-                                     enum nvn_lf_event reason) {
+                                     enum nvn_lf_event reason, int bg) {
     if (!shader_compile_admit()) {
         nvn_unimpl("shader", "compile_stopped", NULL);
         return LIVE_ABORT;
     }
-    if (g_texpool_diag) g_pool_attempts++;
-    const uint64_t trace = diag_begin(identity, stages, 1);
+    if (g_texpool_diag && !bg) g_pool_attempts++;   // 池诊断计数只在提交线程上加（非原子）
+    const uint64_t trace = diag_begin(identity, stages, !bg);
 #if NVN_LONGFRAME_DIAG
-    const int measure = nvn_longframe_on();
+    const int measure = !bg && nvn_longframe_on();   // 长帧记账只记提交线程上的现编（后台那份不占帧）
     const int section = measure ? nvn_longframe_begin(reason, 0) : 0;
     const uint64_t start = measure ? now_ns() : 0;
 #else
@@ -3320,8 +3379,13 @@ static int lib_sampled_numeric_ok(struct entry *e, const struct facts *f) {
 }
 
 // [提交] 只吃快照：离线库 → 跨局缓存 → 现场编译 → parse + 建后端着色器。
+//   mode（推演取库的后台线程 peek_fetch_one 用后两种）：
+//     WR_FG       提交线程：照旧，取不到库就当场现编；被拒按编译器报缺学坐标、发布失败项。
+//     WR_BG_LIB   后台：只走前三样、不现编，取不到返回 NULL；这一段与预热带 warm_work_run 同样在后台可做。
+//     WR_BG_LIVE  后台：库取不到就在本线程现编（翻译器入口可并发：编译请求的在途槽按线程分，11-21 f5e7be7df 起多槽跑过）。
+//                 被编译器拒收时不学坐标、不报红、不发布失败项，返回 NULL：撤回认领后由提交线程照旧自己编、自己学（学坐标的表只有提交线程写）。
 // 仅真实编译器拒收生成 failed entry；Stop 不作永久失败缓存。
-static struct entry *work_run(const struct work_snap *s, enum nvn_lf_event lf_reason, struct prog_epoch_diag *diag) {
+static struct entry *work_run(const struct work_snap *s, enum nvn_lf_event lf_reason, struct prog_epoch_diag *diag, int mode) {
     uint8_t *bytes = NULL; size_t len = 0; char why[256] = "";
 #ifdef S2A_ANDROID_DEBUG_ENV
     char *capture_json = NULL;
@@ -3396,14 +3460,15 @@ static struct entry *work_run(const struct work_snap *s, enum nvn_lf_event lf_re
         if (le) entry_free(le);
         if (!transient_fail) libpack_mark_bad(s->identity, NULL);
     }
+    if (!bytes && mode == WR_BG_LIB) return NULL;   // 推演取库（peek_fetch_one）：只取库，不现编
     if (!bytes) {
-        lp_gate_probe(s);   // 只读读数：被状态闸挡下的程序，库里其实有没有（nvk_gate_probe=1 才探）
+        if (mode == WR_FG) lp_gate_probe(s);   // 只读读数：被状态闸挡下的程序，库里其实有没有（nvk_gate_probe=1 才探）
         // 现场编译只读取已捕获的请求，回到原 owner 处理事实学习和结果发布。
-        static struct s2a_compile_request_input in;   // 提交线程独占
+        static _Thread_local struct s2a_compile_request_input in;   // 每线程一份（提交线程 + 推演取库线程各自现编）
         memset(&in, 0, sizeof in);
         in.session = s->pc.session; in.generation = s->pc.generation;
         in.requires_linked_varying_interface = s2a_direct_requires_linked_varying_interface(s->stages);
-        in.link_map_diag = in.requires_linked_varying_interface && link_map_diag_want();
+        in.link_map_diag = mode == WR_FG && in.requires_linked_varying_interface && link_map_diag_want();   // 诊断只在提交线程上做
         in.profile_json = s->pc.profile_json; in.profile_bytes = s->pc.profile_bytes;
         in.direct_abi = (int)s->pc.direct_abi; in.translator_closure = s->pc.translator_closure;
         in.texture_array_length = s->tex_pool_n; in.sampler_array_length = s->samp_pool_n;
@@ -3454,10 +3519,13 @@ static struct entry *work_run(const struct work_snap *s, enum nvn_lf_event lf_re
         if (s2a_compile_request_build(&in, &json, &jl, gaps, sizeof gaps)) { red1("request_build_failed", gaps); return NULL; }
         struct s2a_compile_outcome oc; memset(&oc, 0, sizeof oc);
         const uint64_t tc0 = now_ns();
-        enum live_status status = live_compile(in.session, in.generation, json, jl, s->identity, s->stages, &oc, lf_reason);
-        atomic_fetch_add_explicit(&g_live_ns, now_ns() - tc0, memory_order_relaxed);
+        enum live_status status = live_compile(in.session, in.generation, json, jl, s->identity, s->stages, &oc, lf_reason, mode != WR_FG);
+        const uint64_t tc = now_ns() - tc0;
+        atomic_fetch_add_explicit(&g_live_ns, tc, memory_order_relaxed);
+        if (mode != WR_FG) fu_bg_compiled(tc);   // 逐项耗时：后台现编一份（成败都算）
+        else atomic_fetch_add_explicit(&g_fu_fg_live_ns, tc, memory_order_relaxed);   // 提交线程现编（「首遇并行」行的「其中现编」）
 #ifdef S2A_ANDROID_DEBUG_ENV
-        if (status == LIVE_OK && oc.bytes && s->preimage) {
+        if (status == LIVE_OK && oc.bytes && s->preimage && mode == WR_FG) {
             capture_json = json;
             capture_len = jl;
             json = NULL;
@@ -3465,6 +3533,11 @@ static struct entry *work_run(const struct work_snap *s, enum nvn_lf_event lf_re
 #endif
         free(json);
         if (status == LIVE_ABORT) {
+            s2a_compile_outcome_free(&oc);
+            return NULL;
+        }
+        if (status == LIVE_REJECTED && mode != WR_FG) {   // 后台被拒：交回提交线程自己编、自己学（见上面 mode 注释）
+            atomic_fetch_add_explicit(&g_fu_bg_rejected, 1, memory_order_relaxed);
             s2a_compile_outcome_free(&oc);
             return NULL;
         }
@@ -3486,7 +3559,7 @@ static struct entry *work_run(const struct work_snap *s, enum nvn_lf_event lf_re
         if (in.link_map_diag) link_map_note(bytes, len, ident, s->identity);
         atomic_fetch_add_explicit(&g_n_compiled, 1, memory_order_relaxed);
         atomic_fetch_add_explicit(&g_lp_gate_live[s->lp_gate], 1, memory_order_relaxed);
-        if (g_texpool_diag) { g_pool_compiled++; if (g_pool_attempts == 1 || !(g_pool_attempts % 50)) pool_stats("progress"); }
+        if (g_texpool_diag && mode == WR_FG) { g_pool_compiled++; if (g_pool_attempts == 1 || !(g_pool_attempts % 50)) pool_stats("progress"); }
         if (cdir && !nvn_plat_flag("no_disk_cache", 0)) s2a_program_cache_store_async(cdir, s->identity, bytes, len);
         if (alias_on()) { sha256(bytes, len, rsha); have_res = 1; }   // 与缓存文件头里写的是同一个量（整份负载的 SHA-256）
     }
@@ -3888,22 +3961,41 @@ const struct rp_prog *nvk_shader_last_test_find(uint64_t key) {
 }
 void nvk_shader_last_test_drop(void) { struct last_tab *t = g_last_tab; g_last_tab = NULL; last_tab_free(t); }   // 单测：丢掉快表，让下一次取程序走慢路（量身份计算本身）
 // 阶段键一律经核心导出接口取（rp_shader_stage_key）：没绑定 / 键缺失给全 0，不读可能过期的核心内部分量。
-static const uint8_t *stage_key(unsigned st) {
+//   _of：取给定的那份状态（推演用自己那份）；不带后缀的取回放状态 rp_S
+static const uint8_t *stage_key_of(const struct rp_state *S, unsigned st) {
     static uint8_t k[RP_PROG_STAGES][8], kc[8];
     if (st == 5) {   // 计算阶段不在 rp_shader_stage_key 的图形范围（0..4）里：直接读核心状态里的键（同 shader_resolve_compute 的 skey_ok 判据），没绑定给全 0
-        if (rp_S.skey_ok >> 5 & 1) memcpy(kc, rp_S.skey[5], 8); else memset(kc, 0, 8);
+        if (S->skey_ok >> 5 & 1) memcpy(kc, S->skey[5], 8); else memset(kc, 0, 8);
         return kc;
     }
     unsigned i = st < RP_PROG_STAGES ? st : 0u;
-    if (!rp_shader_stage_key(st, k[i])) memset(k[i], 0, 8);
+    if (!rp_shader_stage_key_of(S, st, k[i])) memset(k[i], 0, 8);
     return k[i];
 }
+static const uint8_t *stage_key(unsigned st) { return stage_key_of(&rp_S, st); }
 
+// 推演（rp_shader_peek）自己的摘要备忘：按内容对（句柄逐个混成 64 位摘要 + 登记表代号 + 池起点容量），不按槽的代号——
+//   下面三份回放备忘里分离槽那份只比代号（rp_tex_sep_gen 跟着 rp_S 走），换一份状态会配错；三份也都不许被推演写坏（换出回放的热项）。
+//   推演一次走几百上千笔、材质来回换，单格备忘留不住：每类 256 格直接映射。只比 64 位摘要不逐个比句柄：撞了只会推错一条配方（白建），
+//   不影响回放（回放照旧自己取程序）。只在提交线程上用
+enum { PEEK_SIG_N = 256 };
+struct peek_sig { uint64_t key, sig; };
+static struct peek_sig g_peek_comb[PEEK_SIG_N], g_peek_sep[PEEK_SIG_N], g_peek_high[PEEK_SIG_N];
+static uint64_t peek_fact_sig(struct peek_sig *tab, const uint64_t *h, int n, const struct rp_state *S) {
+    uint64_t k = 1469598103934665603ull ^ rp_tex_reg_gen();
+    k = (k ^ (uint64_t)(uint32_t)S->tex_base) * 1099511628211ull; k = (k ^ (uint64_t)(uint32_t)S->tex_pool_n) * 1099511628211ull; k = (k ^ (uint64_t)n) * 1099511628211ull;
+    for (int i = 0; i < n; i++) { k ^= h[i]; k *= 1099511628211ull; }
+    k |= 1;
+    struct peek_sig *e = &tab[(k ^ (k >> 29)) & (PEEK_SIG_N - 1)];
+    if (e->key != k) { e->sig = rp_tex_fact_sig(h, n, S->tex_base, S->tex_pool_n); e->key = k; }
+    return e->sig;
+}
 // 分离贴图槽（每阶段 128 格）的编译事实摘要，带缓存。这条路每笔绘制都走：每次都把两个阶段各 128 格扫一遍的话，
 // 一款每帧 1480 笔的游戏「取程序」从 2.6 涨到 3.7 毫秒 / 帧（真机直接计时）。摘要只取决于这 128 格的句柄和它们在
 // 贴图登记表里的内容，所以槽的代号（rp_tex_sep_gen）、登记表的代号（rp_tex_reg_gen）、池的起点和大小都没变时用上次的。
 // 代号先读、再算：算的中途登记表变了，下次代号对不上会重算，不会把旧摘要配到新代号上。只在提交线程上用。
-static uint64_t sep_fact_sig(int st) {
+static uint64_t sep_fact_sig(const struct rp_state *S, int st) {
+    if (S != &rp_S) return peek_fact_sig(g_peek_sep, &S->tex[st][128], 128, S);
     static struct { uint64_t sg, rg, sig; int base, pn, ok; } c[6];   // 0..2 图形阶段，5 计算阶段
     const uint64_t sg = rp_tex_sep_gen[st], rg = rp_tex_reg_gen();
     if (c[st].ok && c[st].sg == sg && c[st].rg == rg && c[st].base == (int)rp_S.tex_base && c[st].pn == (int)rp_S.tex_pool_n) return c[st].sig;
@@ -3924,7 +4016,8 @@ static int handles_equal(const uint64_t *a, const uint64_t *b, int n) {
     for (int i = 0; i < n; i++) diff |= a[i] ^ b[i];
     return diff == 0;
 }
-static uint64_t combined_fact_sig(int st) {
+static uint64_t combined_fact_sig(const struct rp_state *S, int st) {
+    if (S != &rp_S) return peek_fact_sig(g_peek_comb, S->tex[st], 32, S);
     struct comb_sig *c = &g_comb_sig[st];
     const uint64_t rg = rp_tex_reg_gen();
     if (c->ok && c->rg == rg && c->base == (int)rp_S.tex_base && c->pn == (int)rp_S.tex_pool_n &&
@@ -3938,7 +4031,8 @@ static uint64_t combined_fact_sig(int st) {
 // 缓存有效高槽的事实摘要；被 image 遮住的 tex 变化不改变编译输入。
 static struct { uint64_t handles[8], rg, sig; int base, pn; uint8_t ok; } g_high_sig[RP_PROG_STAGES];
 static struct { uint64_t rg, sig; int base, pn, ok; } g_high_zero_sig;
-static uint64_t graphics_high_fact_sig(int st) {
+static uint64_t graphics_high_fact_sig(const struct rp_state *S, int st) {
+    if (S != &rp_S) { uint64_t handles[8]; graphics_high_handles(S, st, handles); return peek_fact_sig(g_peek_high, handles, 8, S); }
     uint64_t rg = rp_tex_reg_gen();
     uint64_t any = 0;
     for (int slot = 0; slot < 8; slot++) any |= rp_S.img[st][slot] | rp_S.tex[st][32 + slot];
@@ -3954,7 +4048,7 @@ static uint64_t graphics_high_fact_sig(int st) {
         }
         return g_high_zero_sig.sig;
     }
-    uint64_t handles[8]; graphics_high_handles(st, handles);
+    uint64_t handles[8]; graphics_high_handles(S, st, handles);
     if (!g_high_sig[st].ok || g_high_sig[st].rg != rg || g_high_sig[st].base != (int)rp_S.tex_base ||
         g_high_sig[st].pn != (int)rp_S.tex_pool_n || !handles_equal(g_high_sig[st].handles, handles, 8)) {
         g_sig_recomp++;
@@ -3966,6 +4060,11 @@ static uint64_t graphics_high_fact_sig(int st) {
     return g_high_sig[st].sig;
 }
 
+// 单测出口（android/tests/nvk_shader_peek_test.c）：给定状态下第 st 阶段的贴图事实摘要。kind 0 组合槽、1 分离槽、2 高槽
+uint64_t nvk_shader_fact_sig_test(const struct rp_state *S, int kind, int st);
+uint64_t nvk_shader_fact_sig_test(const struct rp_state *S, int kind, int st) {
+    return kind == 0 ? combined_fact_sig(S, st) : kind == 1 ? sep_fact_sig(S, st) : graphics_high_fact_sig(S, st);
+}
 // MIX(0) 只乘一次。合并连续空位，保留原摘要的位值与字段顺序。
 #define SIG_P UINT64_C(1099511628211)
 #define SIG_P2 (SIG_P * SIG_P)
@@ -3982,7 +4081,7 @@ static const uint64_t sig_zero_run[17] = {
 #undef SIG_P4
 #undef SIG_P2
 // with_tex_facts=0：不混入贴图槽事实——只给「身份粒度」诊断当分组键用（同一份着色器 = 同一组）。
-static uint64_t input_sig(const struct rp_shader_req *q, const struct s2a_direct_compile_context *pc,
+static uint64_t input_sig(const struct rp_state *S, const struct rp_shader_req *q, const struct s2a_direct_compile_context *pc,
                           uint32_t stages, const uint64_t stage_keys[RP_PROG_STAGES], int with_tex_facts, int canon) {
     uint64_t h = 1469598103934665603ull;
     #define MIX(v) do { h ^= (uint64_t)(v); h *= SIG_P; } while (0)
@@ -3991,15 +4090,15 @@ static uint64_t input_sig(const struct rp_shader_req *q, const struct s2a_direct
     MIX(prog_epoch_reval_on() ? 0 : s2a_source_epoch());
     MIX(stages);
     if (canon) {
-        MIX(adv_blend_fact(q)); MIX(q->rt_count);
-        MIX(gfx_color_writes(q));
+        MIX(adv_blend_fact(S, q)); MIX(q->rt_count);
+        MIX(gfx_color_writes(S, q));
         MIX(nvk_warm_topology(q->prim) | ((q->prim == 0x7u) << 4));
         unsigned types = 0;
         for (int i = 0; i < q->rt_count && i < 8; i++)
             types |= num_type_code(q->rt_format[i], 0) << (2 * i);
         MIX(types);
     } else {
-        MIX(rp_S.chmask.mask); MIX(q->prim); MIX(adv_blend_fact(q)); MIX(q->rt_count);
+        MIX(S->chmask.mask); MIX(q->prim); MIX(adv_blend_fact(S, q)); MIX(q->rt_count);
         MIX(q->rt_format[0]);
         uint32_t other_rt = 0;
         for (int i = 1; i < 8; i++) other_rt |= q->rt_format[i];
@@ -4007,53 +4106,53 @@ static uint64_t input_sig(const struct rp_shader_req *q, const struct s2a_direct
         else for (int i = 1; i < 8; i++) MIX(q->rt_format[i]);
     }
     for (uint32_t active = stages; active; active &= active - 1) MIX(stage_keys[__builtin_ctz(active)]);
-    const unsigned alpha = rp_S.color.alpha_func;
-    MIX(canon && (alpha == 0 || alpha >= 8) ? 8 : alpha); { uint32_t ar; float r = rp_S.color.alpha_func >= 1 && rp_S.color.alpha_func <= 7 ? rp_S.alpha_ref : 0.0f; memcpy(&ar, &r, 4); MIX(ar); }
-    MIX(rp_S.ms.a2c ? 1 : 0); MIX(rp_S.ms.a2c_dither ? 1 : 0);
-    MIX(graphics_dual_source_blend());
+    const unsigned alpha = S->color.alpha_func;
+    MIX(canon && (alpha == 0 || alpha >= 8) ? 8 : alpha); { uint32_t ar; float r = S->color.alpha_func >= 1 && S->color.alpha_func <= 7 ? S->alpha_ref : 0.0f; memcpy(&ar, &r, 4); MIX(ar); }
+    MIX(S->ms.a2c ? 1 : 0); MIX(S->ms.a2c_dither ? 1 : 0);
+    MIX(graphics_dual_source_blend(S));
     MIX(rp_depth_zero()); MIX(pc->shader_draw_parameters);
     { int any = 0, un = 0;
-      const int unused = gfx_ssbo_align(q, pc, stage_nst(stages), 0, &any, &un);
+      const int unused = gfx_ssbo_align(S, q, pc, stage_nst(stages), 0, &any, &un);
       MIX(any); MIX(un | (unused << 1)); MIX(pc->storage_buffer_offset_alignment); }   // 真对齐与未用槽放行可能选用不同程序
     if (canon) {
         uint64_t types = 0;
-        for (int i = 0; i < rp_S.nattr && i < NVN_VATTR_MAX && i < 32; i++)
-            types |= (uint64_t)num_type_code(rp_S.attr[i].fmt, 1) << (2 * i);
+        for (int i = 0; i < S->nattr && i < NVN_VATTR_MAX && i < 32; i++)
+            types |= (uint64_t)num_type_code(S->attr[i].fmt, 1) << (2 * i);
         MIX(types);
     } else {
-        MIX(rp_S.nattr);
-        const int nattr = rp_S.nattr < 0 ? 0 : rp_S.nattr > 16 ? 16 : rp_S.nattr;
-        for (int i = 0; i < nattr; i++) MIX(rp_S.attr[i].fmt);
+        MIX(S->nattr);
+        const int nattr = S->nattr < 0 ? 0 : S->nattr > 16 ? 16 : S->nattr;
+        for (int i = 0; i < nattr; i++) MIX(S->attr[i].fmt);
         h *= sig_zero_run[16 - nattr];
-        for (int i = 16; i < rp_S.nattr && i < NVN_VATTR_MAX; i++) MIX(rp_S.attr[i].fmt);   // NVN2 的 16..31 槽只在用到时进键：n ≤ 16 的旧键不变
+        for (int i = 16; i < S->nattr && i < NVN_VATTR_MAX; i++) MIX(S->attr[i].fmt);   // NVN2 的 16..31 槽只在用到时进键：n ≤ 16 的旧键不变
     }
     for (uint32_t active = stages; active; active &= active - 1) {
         const int st = __builtin_ctz(active);
         uint32_t m = 0;
-        const uint16_t lm = ubo_len_mask(st);
-        for (int i = 0; i < 16; i++) if (rp_S.ubo[st][i].size) {
+        const uint16_t lm = ubo_len_mask(S, st);
+        for (int i = 0; i < 16; i++) if (S->ubo[st][i].size) {
             m |= 1u << i;
-            if (lm >> i & 1u) MIX(ubo_len_bytes(st, i));   // 学过要句柄数组长度的槽：绑定字节数进请求 / 身份，摘要同口径（见 ubo_len_mask）
+            if (lm >> i & 1u) MIX(ubo_len_bytes(S, st, i));   // 学过要句柄数组长度的槽：绑定字节数进请求 / 身份，摘要同口径（见 ubo_len_mask）
         }
         MIX(m);
     }
-    MIX(rp_S.tex_pool_n); MIX(rp_S.samp_pool_n); MIX(rp_S.tf_on); MIX(rp_S.tex_base);
+    MIX(S->tex_pool_n); MIX(S->samp_pool_n); MIX(S->tf_on); MIX(S->tex_base);
     if (with_tex_facts) {
-        MIX(combined_fact_sig(0));
-        if (!canon || (stages & 2u)) MIX(combined_fact_sig(1));
-        MIX(sep_fact_sig(0));
-        if (!canon || (stages & 2u)) MIX(sep_fact_sig(1));
+        MIX(combined_fact_sig(S, 0));
+        if (!canon || (stages & 2u)) MIX(combined_fact_sig(S, 1));
+        MIX(sep_fact_sig(S, 0));
+        if (!canon || (stages & 2u)) MIX(sep_fact_sig(S, 1));
         // 几何阶段（VS|FS|GS）在重场景里极少出现，不进上面那张小表：直接算这 32 格的摘要（省下每次比 32 个句柄）。
         for (int st = 2; st < RP_PROG_STAGES; st++) if (stages & (1u << st)) {
-            MIX(rp_tex_fact_sig(rp_S.tex[st], 32, rp_S.tex_base, rp_S.tex_pool_n));
-            MIX(sep_fact_sig(st));
+            MIX(rp_tex_fact_sig(S->tex[st], 32, S->tex_base, S->tex_pool_n));
+            MIX(sep_fact_sig(S, st));
         }
         for (uint32_t active = stages; active; active &= active - 1) {
             const int st = __builtin_ctz(active);
-            MIX(graphics_high_fact_sig(st));
+            MIX(graphics_high_fact_sig(S, st));
         }
         if (g_ubo_need_n)
-            for (uint32_t active = stages; active; active &= active - 1) MIX(ubo_fact_sig(__builtin_ctz(active)));
+            for (uint32_t active = stages; active; active &= active - 1) MIX(ubo_fact_sig(S, __builtin_ctz(active)));
     }
     #undef MIX
     return h;
@@ -4162,8 +4261,8 @@ static int shader_resolve_graphics(const struct rp_shader_req *q, const struct r
     const int reval = prog_epoch_reval_on();
     const uint64_t epoch = reval ? s2a_source_epoch() : 0;
     const int canon = atomic_load_explicit(&g_prog_canon_key, memory_order_relaxed);
-    uint64_t key = input_sig(q, &pc, stages, stage_keys, 1, canon);
-    uint64_t group = idg_on() ? input_sig(q, &pc, stages, stage_keys, 0, canon) : 0;   // 身份粒度诊断：同一份着色器的分组键
+    uint64_t key = input_sig(&rp_S, q, &pc, stages, stage_keys, 1, canon);
+    uint64_t group = idg_on() ? input_sig(&rp_S, q, &pc, stages, stage_keys, 0, canon) : 0;   // 身份粒度诊断：同一份着色器的分组键
     static int check = -1; if (check < 0) check = nvn_plat_flag("nvk_resolve_check", 0);
     g_cache_calls++;
     const uint64_t bad_gen = atomic_load_explicit(&g_lib_bad_gen, memory_order_acquire);
@@ -4427,7 +4526,7 @@ static int resolve_candidate(const struct rp_shader_req *q, const struct rp_prog
     const uint64_t reg = canon ? rp_tex_reg_gen() : 0;
     const uint64_t bad_gen = probe_canon ? atomic_load_explicit(&g_lib_bad_gen, memory_order_acquire) : 0;
     const uint64_t facts_begin = prog_diag_start(diag);
-    fill_facts(q, &pc, f, stages, nst, canon, reg);
+    fill_facts(&rp_S, q, &pc, f, stages, nst, canon, reg);
     prog_diag_end(diag, GPD_FACTS, facts_begin);
     const uint64_t id_begin = prog_diag_start(diag);
     struct s2a_input_identity id; memset(&id, 0, sizeof id);
@@ -4462,7 +4561,7 @@ static int resolve_candidate(const struct rp_shader_req *q, const struct rp_prog
     if (canon > 1) {
         static struct facts ref;
         static uint8_t refbuf[S2A_INPUT_IDENTITY_MAX];
-        fill_facts(q, &pc, &ref, stages, nst, 0, 0);
+        fill_facts(&rp_S, q, &pc, &ref, stages, nst, 0, 0);
         struct s2a_input_identity ref_id = id;
         memcpy(ref_id.ubo_use, ref.ubo_use, sizeof ref_id.ubo_use);
         memcpy(ref_id.ubo_bytes, ref.ubo_bytes, sizeof ref.ubo_bytes);
@@ -4627,7 +4726,14 @@ static int resolve_candidate(const struct rp_shader_req *q, const struct rp_prog
     }
 #endif
     g_ubo_learned = 0;
-    if (!snap || !(ne = work_run(snap, lf_reason, diag))) {
+    const uint64_t fg0 = snap ? now_ns() : 0;
+    if (snap) ne = work_run(snap, lf_reason, diag, WR_FG);
+    if (snap) {   // 逐项耗时：提交线程自己取的一份（成败都算）。12-17 trMx2 一次提交 98.6 秒里约 44 秒不在建管线上，拆它
+        const uint64_t d = now_ns() - fg0;
+        atomic_fetch_add_explicit(&g_fu_fg_n, 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_fu_fg_ns, d, memory_order_relaxed); fu_max(&g_fu_fg_max_ns, d);
+        fu_par_note(0);
+    }
+    if (!snap || !ne) {
         snap_free(snap);
         if (claimed) inflight_abort(sha);
         return -1;
@@ -4798,20 +4904,20 @@ static struct entry *build_compute(const uint8_t *bytes, size_t len, const struc
 // 之前的键带着每次派发都不同的地址和句柄，再加每帧都推进的贴图登记代号，等于从不命中。
 // 摘要只含「会进请求」的输入，所以同一个着色器换了绑定地址、换了同样格式的贴图，请求与身份逐字节不变，直接复用。
 // 计算与图形共用 g_last_tab：摘要首项是计算专用的域标记，两边的摘要不会碰；rp_shader_reset 一并释放。
-static uint64_t compute_input_sig(const struct s2a_direct_compile_context *pc) {
+static uint64_t compute_input_sig(const struct rp_state *S, const struct s2a_direct_compile_context *pc) {   // S：回放状态 rp_S，或推演自己那份
     uint64_t h = 1469598103934665603ull;
     #define MIX(v) do { h ^= (uint64_t)(v); h *= 1099511628211ull; } while (0)
     MIX(0xC5C5C5C5C5C5C5C5ull); MIX(s2a_source_epoch());   // 来源登记冲突会毒化短键并推进代际；命中快表前也必须失效。
-    { uint64_t k; memcpy(&k, rp_S.skey[5], 8); MIX(k); }
-    { uint32_t m = 0; const uint16_t lm = ubo_len_mask(5); for (int i = 0; i < 16; i++) if (rp_S.ubo[5][i].size) {
+    { uint64_t k; memcpy(&k, S->skey[5], 8); MIX(k); }
+    { uint32_t m = 0; const uint16_t lm = ubo_len_mask(S, 5); for (int i = 0; i < 16; i++) if (S->ubo[5][i].size) {
         m |= 1u << i;
-        if (lm >> i & 1u) MIX(ubo_len_bytes(5, i));   // 同图形：只有学过的槽（见 ubo_len_mask）
+        if (lm >> i & 1u) MIX(ubo_len_bytes(S, 5, i));   // 同图形：只有学过的槽（见 ubo_len_mask）
     } MIX(m); }
-    { int un = 0; for (int i = 0; i < 16; i++) if (rp_S.ssbo[5][i].addr && pc->storage_buffer_offset_alignment && rp_S.ssbo[5][i].addr % pc->storage_buffer_offset_alignment) un = 1; MIX(un); MIX(pc->storage_buffer_offset_alignment); }
-    MIX(rp_S.tex_pool_n); MIX(rp_S.samp_pool_n); MIX(rp_S.tex_base);
-    MIX(combined_fact_sig(5)); MIX(sep_fact_sig(5));
-    { uint32_t m = 0; for (int i = 0; i < 8; i++) if (rp_S.img[5][i]) m |= 1u << i; MIX(m); MIX(rp_tex_fact_sig(rp_S.img[5], 8, rp_S.tex_base, rp_S.tex_pool_n)); }   // 图像事实（同请求：只出已绑的槽）
-    if (g_ubo_need_n) MIX(ubo_fact_sig(5));   // 句柄在用户常量缓冲里的贴图（见 ubo_need_learn）：学过坐标的计算着色器，句柄指向的贴图换了事实就要换键；没学过任何坐标时一步不多走
+    { int un = 0; for (int i = 0; i < 16; i++) if (S->ssbo[5][i].addr && pc->storage_buffer_offset_alignment && S->ssbo[5][i].addr % pc->storage_buffer_offset_alignment) un = 1; MIX(un); MIX(pc->storage_buffer_offset_alignment); }
+    MIX(S->tex_pool_n); MIX(S->samp_pool_n); MIX(S->tex_base);
+    MIX(combined_fact_sig(S, 5)); MIX(sep_fact_sig(S, 5));
+    { uint32_t m = 0; for (int i = 0; i < 8; i++) if (S->img[5][i]) m |= 1u << i; MIX(m); MIX(rp_tex_fact_sig(S->img[5], 8, S->tex_base, S->tex_pool_n)); }   // 图像事实（同请求：只出已绑的槽）
+    if (g_ubo_need_n) MIX(ubo_fact_sig(S, 5));   // 句柄在用户常量缓冲里的贴图（见 ubo_need_learn）：学过坐标的计算着色器，句柄指向的贴图换了事实就要换键；没学过任何坐标时一步不多走
     #undef MIX
     return h;
 }
@@ -4842,7 +4948,7 @@ static int shader_resolve_compute(const struct rp_prog **out) {   // 快路在�
     if (s2a_direct_provider_compile_context(&pc) || !pc.profile_json || !pc.profile_bytes) { nvn_unimpl("shader", "no_compile_context", NULL); return -1; }
     const int logging = cache_log_on();
     const uint64_t t0 = logging ? now_ns() : 0;
-    const uint64_t key = compute_input_sig(&pc);
+    const uint64_t key = compute_input_sig(&rp_S, &pc);
     static int check = -1, fast = -1;   // 两个调试开关只读一次（平台开关在进程内不变）：nvk_resolve_check 命中时再走慢路对账；nvk_cs_fast=0 关掉快路（真机 A/B 的「对照臂」，缺省开）
     if (check < 0) { check = nvn_plat_flag("nvk_resolve_check", 0); fast = nvn_plat_flag("nvk_cs_fast", 1) != 0; }
     const uint64_t bad_gen = fast ? atomic_load_explicit(&g_lib_bad_gen, memory_order_acquire) : 0;
@@ -4869,34 +4975,38 @@ static int shader_resolve_compute(const struct rp_prog **out) {   // 快路在�
     if (logging) { g_cs_miss_ns += now_ns() - t0; if (!((g_cs_hits + g_cs_misses) & 255)) cs_cache_log(); }
     return rc;
 }
-static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_direct_compile_context *pcp) {
-    struct s2a_direct_compile_context pc = *pcp;
-    *out = NULL;
-    g_failed_perm = 0;
-    static struct s2a_record_dispatch_state st; memset(&st, 0, sizeof st);
-    memcpy(st.keys[0], rp_S.skey[5], 8); st.stages = 32;
-    { uint32_t m = 0; const uint16_t lm = ubo_len_mask(5); for (int i = 0; i < 16; i++) {
-        if (!rp_S.ubo[5][i].size) continue;
+// 计算请求（resolve_compute_slow 与推演 rp_shader_peek_compute 共用）：状态 S 下这次派发的编译请求（事实 → 规范输入 → 身份）。
+//   b：调用方给的存放处（请求里的贴图事实指向它）；rq 用完 nvk_compute_request_release。只读 S 与贴图登记，不记任何读数。0 = 建成
+enum { CS_TEX_N = 168 + UBO_NEED_COORDS };   // 168 = 32 组合 + 128 分离 + 8 图像；再留 UBO_NEED_COORDS 项给句柄在用户常量缓冲里的贴图（ubo_need_learn 学到的坐标，每份着色器至多 UBO_NEED_COORDS 个）
+struct cs_req_buf { struct s2a_record_dispatch_state st; struct s2a_compile_texture_src tex[CS_TEX_N]; char tfmt[CS_TEX_N][S2A_TEX_FORMAT_MAX], tsmp[CS_TEX_N][S2A_TEX_SAMPLER_MAX]; int ntex; };
+static int cs_unaligned(const struct rp_state *S, const struct s2a_direct_compile_context *pc) {
+    for (int i = 0; i < 16; i++) if (S->ssbo[5][i].addr && pc->storage_buffer_offset_alignment && S->ssbo[5][i].addr % pc->storage_buffer_offset_alignment) return 1;
+    return 0;
+}
+static int cs_request_build(const struct rp_state *S, const struct s2a_direct_compile_context *pc, struct cs_req_buf *b, struct nvk_compute_request *rq, char *rwhy, size_t nwhy) {
+    struct s2a_record_dispatch_state *const st_ = &b->st; memset(st_, 0, sizeof *st_);
+    memcpy(st_->keys[0], S->skey[5], 8); st_->stages = 32;
+    { uint32_t m = 0; const uint16_t lm = ubo_len_mask(S, 5); for (int i = 0; i < 16; i++) {
+        if (!S->ubo[5][i].size) continue;
         m |= 1u << i;
-        if (lm >> i & 1u) st.ubo_bytes[i] = ubo_len_bytes(5, i);   // 同图形：只有学过的槽（见 ubo_len_mask）
-    } st.ubo_use[5] = m << 3; }   // 用户常量缓冲从 c3 起
-    st.tex_pool_n = (uint32_t)rp_S.tex_pool_n; st.samp_pool_n = (uint32_t)rp_S.samp_pool_n; st.tex_pool_seen = rp_S.tex_pool_n > 0; st.samp_pool_seen = rp_S.samp_pool_n > 0; st.tex_pool_base = rp_S.tex_base;
+        if (lm >> i & 1u) st_->ubo_bytes[i] = ubo_len_bytes(S, 5, i);   // 同图形：只有学过的槽（见 ubo_len_mask）
+    } st_->ubo_use[5] = m << 3; }   // 用户常量缓冲从 c3 起
+    st_->tex_pool_n = (uint32_t)S->tex_pool_n; st_->samp_pool_n = (uint32_t)S->samp_pool_n; st_->tex_pool_seen = S->tex_pool_n > 0; st_->samp_pool_seen = S->samp_pool_n > 0; st_->tex_pool_base = S->tex_base;
     // 贴图事实：计算阶段的 32 个组合槽，取法同图形（没绑过的槽读作池里的第 0 项）
     // 168 = 32 组合 + 128 分离 + 8 图像；再留 UBO_NEED_COORDS 项给句柄在用户常量缓冲里的贴图（ubo_need_learn 学到的坐标，每份着色器至多 UBO_NEED_COORDS 个）
-    enum { CS_TEX_N = 168 + UBO_NEED_COORDS };
-    static struct s2a_compile_texture_src tex[CS_TEX_N]; static char tfmt[CS_TEX_N][S2A_TEX_FORMAT_MAX], tsmp[CS_TEX_N][S2A_TEX_SAMPLER_MAX]; int ntex = 0;
+    struct s2a_compile_texture_src *const tex = b->tex; char (*const tfmt)[S2A_TEX_FORMAT_MAX] = b->tfmt, (*const tsmp)[S2A_TEX_SAMPLER_MAX] = b->tsmp; int ntex = 0;
     for (int slot = 0; slot < 32; slot++) {
-        uint64_t h = rp_S.tex[5][slot]; long id = h ? (long)(h & 0xFFFFF) : (long)rp_S.tex_base;
+        uint64_t h = S->tex[5][slot]; long id = h ? (long)(h & 0xFFFFF) : (long)S->tex_base;
         tex_t t; view_t tv; int has_tv = 0; struct s2a_nvn_texture_fact nf; char why[96];
         if (rp_tex_snap_by_id((int)id, &t, &tv, &has_tv)) {
             if (request_texture_fact((uint32_t)(has_tv && tv.set_format ? tv.format : t.d.format), (uint32_t)(has_tv && tv.set_target ? tv.target : t.d.target), t.d.depth, &nf, why, sizeof why)) continue;
-        } else s2a_nvn_default_texture_fact(id, rp_S.tex_base, (uint32_t)rp_S.tex_pool_n, &nf);
+        } else s2a_nvn_default_texture_fact(id, S->tex_base, (uint32_t)S->tex_pool_n, &nf);
         memcpy(tfmt[ntex], nf.format, sizeof tfmt[ntex]); memcpy(tsmp[ntex], nf.sampler_type, sizeof tsmp[ntex]);
         tex[ntex] = (struct s2a_compile_texture_src){"cs", (uint32_t)(8 + 2 * slot), -1, tsmp[ntex], tfmt[ntex], nf.is_buffer, nf.normalized, 0, nf.array_length};
         ntex++;
     }
     for (int slot = 0; slot < 128; slot++) {
-        uint64_t h = rp_S.tex[5][128 + slot]; long id = h ? (long)(h & 0xFFFFF) : (long)rp_S.tex_base;
+        uint64_t h = S->tex[5][128 + slot]; long id = h ? (long)(h & 0xFFFFF) : (long)S->tex_base;
         tex_t t; view_t tv; int has_tv = 0; struct s2a_nvn_texture_fact nf; char why[96];
         if (!rp_tex_snap_by_id((int)id, &t, &tv, &has_tv)) continue;
         if (request_texture_fact((uint32_t)(has_tv && tv.set_format ? tv.format : t.d.format),
@@ -4909,7 +5019,7 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
     //   着色器用立即句柄（cbufSlot −1）或从 c2 读（cbufSlot 2，编译器回落到 −1 的同字事实）取图像时，编译器要这一格的类型与格式（空轨 2nd 9000：cs handle 72）。
     //   没绑的槽、登记表里没有、格式表达不了的都不出事实：编译器如实报缺，不猜。
     for (int slot = 0; slot < 8; slot++) {
-        uint64_t h = rp_S.img[5][slot];
+        uint64_t h = S->img[5][slot];
         tex_t t; view_t tv; int has_tv = 0; struct s2a_nvn_texture_fact nf; char why[96];
         if (!h || !rp_tex_snap_by_id((int)(h & 0xFFFFF), &t, &tv, &has_tv)) continue;
         if (request_texture_fact((uint32_t)(has_tv && tv.set_format ? tv.format : t.d.format),
@@ -4920,13 +5030,21 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
     }
     // 句柄在用户常量缓冲里的贴图（cbufSlot 3..18）：按编译器上一次报缺的坐标学（ubo_need_learn，cs 也认），之后这份着色器每次建请求都读那个字、按登记快照给事实。
     //   没学过任何坐标时（绝大多数计算着色器）不走这一步。读不到 / 没登记照图形口径处理（具名报告 / 默认事实），不猜类型。
-    if (g_ubo_need_n) ntex = ubo_facts_into(5, tex, tfmt, tsmp, ntex, CS_TEX_N, NULL);
+    if (g_ubo_need_n) ntex = ubo_facts_into(S, 5, tex, tfmt, tsmp, ntex, CS_TEX_N, NULL);
     struct nvk_compute_texture_facts tf = {tex, ntex, 1};
-    int unaligned = 0;
-    for (int i = 0; i < 16; i++) if (rp_S.ssbo[5][i].addr && pc.storage_buffer_offset_alignment && rp_S.ssbo[5][i].addr % pc.storage_buffer_offset_alignment) unaligned = 1;
-    char ident[24]; { int o = 0; for (int b = 0; b < 8; b++) o += snprintf(ident + o, sizeof ident - (size_t)o, "%02x", rp_S.skey[5][b]); }
+    b->ntex = ntex;
+    char ident[24]; { int o = 0; for (int k = 0; k < 8; k++) o += snprintf(ident + o, sizeof ident - (size_t)o, "%02x", S->skey[5][k]); }
+    return nvk_compute_request_prepare(st_, pc, &tf, 1, cs_unaligned(S, pc), ident, rq, rwhy, nwhy);
+}
+static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_direct_compile_context *pcp) {
+    struct s2a_direct_compile_context pc = *pcp;
+    *out = NULL;
+    g_failed_perm = 0;
+    static struct cs_req_buf rb;
     static struct nvk_compute_request rq; memset(&rq, 0, sizeof rq); char why[256] = "";
-    if (nvk_compute_request_prepare(&st, &pc, &tf, 1, unaligned, ident, &rq, why, sizeof why)) {
+    const int unaligned = cs_unaligned(&rp_S, &pc);
+    struct s2a_compile_texture_src *const tex = rb.tex; int ntex = 0;
+    if (cs_request_build(&rp_S, &pc, &rb, &rq, why, sizeof why)) {
         red1("compute_request_failed", why);
         g_pool_request_rejected++;
         if (!strcmp(why, "missing or out-of-range descriptor-pool facts")) g_pool_request_facts++;
@@ -4934,14 +5052,21 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
         pool_reject_tick();
         return -1;
     }
+    ntex = rb.ntex;
     enum nvn_lf_event lf_reason = NVN_LF_CACHE_MISS;
 #if NVN_LONGFRAME_DIAG
     if (nvn_longframe_on()) lf_reason = nvn_longframe_identity(1u << NVN_GPU_SH_CS, rp_S.skey[5], rq.identity);
 #endif
     pthread_mutex_lock(&g_progs_mu);
     struct entry *e = progs_get_locked(rq.identity);
-    if (e && e->prog.lib_bad) e = NULL;   // 绑定核对拒收的出库版：不落命中，下去取现编
     pthread_mutex_unlock(&g_progs_mu);
+    if (!e) {   // 推演取库线程正在取 / 编同一身份（rp_shader_peek_compute）：等它发布，不在提交线程重编一遍（同图形 await_inflight，卡死阀 fu_unsafe_ms）
+        struct entry *win = NULL;
+        const int w = await_inflight(rq.identity, &win);
+        if (w < 0) { nvk_compute_request_release(&rq); return -1; }
+        if (w == 1) e = win;
+    }
+    if (e && e->prog.lib_bad) e = NULL;   // 绑定核对拒收的出库版：不落命中，下去取现编
     // 出库版的采样数值类要与本次贴图事实相符（图形同款，见 resolve_slow）：库按出包期的事实编，纹素缓冲实绑整数、库里声明浮点时，
     //   派发处（rp_draw.c tbuf_prepare）只能整笔跳过——靠计算写出的光照 / 剔除结果全空、场景全黑。证出不符就退役，下去取缓存或现编；
     //   证不出的照用（计算阶段没登记的槽本来就不出事实）。预热建成的在这里核，本次从库里取的在下面核
@@ -4993,7 +5118,7 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
         if (!bytes && !lpe) {
             struct s2a_compile_outcome oc; memset(&oc, 0, sizeof oc);
             const uint64_t tc0 = now_ns();
-            enum live_status status = live_compile(rq.session, rq.generation, rq.json, rq.json_bytes, rq.identity, 32u, &oc, lf_reason);
+            enum live_status status = live_compile(rq.session, rq.generation, rq.json, rq.json_bytes, rq.identity, 32u, &oc, lf_reason, 0);
             atomic_fetch_add_explicit(&g_live_ns, now_ns() - tc0, memory_order_relaxed);
             if (status == LIVE_ABORT) {
                 s2a_compile_outcome_free(&oc);
@@ -5069,6 +5194,320 @@ int rp_shader_resolve_compute(const struct rp_prog **out) {
     if (shader_enter()) { *out = NULL; nvn_unimpl("shader", "compile_stopped", NULL); return -1; }
     int rc = shader_resolve_compute(out); shader_leave(); return rc;
 }
+
+// 推演（rp_shader.h rp_shader_peek）：状态 S 下这笔会取到的程序，只认已经在手的，走与 shader_resolve_graphics / resolve_candidate 同一个先后：
+//   快表 → 已采用的非窗口种子 → 已发布 → 事实复用别名 / 变体。全程只读（不采用、不记清单、不写快表与回放摘要备忘、不打日志），
+//   结果合并（读缓存文件头）、在途、离线库、现编一律不做：缺的就是缺（返回 1），由 rp_shader_peek_fetch 交给后台取库。
+// 推演的身份：同 resolve_candidate 前半（事实 → 规范输入 → SHA-256），只读。f / idbuf 是调用方给的存放处（id 里的指针指向它们）
+static int peek_identity(const struct rp_state *S, const struct rp_shader_req *q, const struct s2a_direct_compile_context *pc,
+                         uint32_t stages, int nst, struct facts *f, struct s2a_input_identity *id, uint8_t *idbuf, size_t *idlen, uint8_t sha[32]) {
+    if (!g_profile.ok || g_profile.session != pc->session || g_profile.generation != pc->generation) return 1;   // 本局还没解析过一份程序：身份算不出，也不会有已发布的
+    fill_facts(S, q, pc, f, stages, nst, 0, 0);
+    memset(id, 0, sizeof *id);
+    id->direct_abi = (int)pc->direct_abi; id->translator_closure = pc->translator_closure; memcpy(id->profile_sha, g_profile.sha, 32);
+    id->stage_mask = stages;
+    id->requires_linked_varying_interface = s2a_direct_requires_linked_varying_interface(stages);
+    for (int st = 0; st < nst; st++) {
+        memcpy(id->keys[st], stage_key_of(S, (unsigned)st), 8);
+        if (s2a_source_identity(id->keys[st], id->source_sha[st], &id->source_code_bytes[st], &id->source_control_bytes[st])) return 1;
+        id->source_present |= (uint8_t)(1u << st);
+    }
+    memcpy(id->ubo_use, f->ubo_use, sizeof id->ubo_use);
+    memcpy(id->ubo_bytes, f->ubo_bytes, sizeof f->ubo_bytes);   // 源是 [RP_PROG_STAGES][16]，比身份里的 [6][16] 少一行：按源的大小拷（同 resolve_candidate），多拷会把 f->img 读进身份
+    id->texture_array_length = (uint32_t)S->tex_pool_n; id->sampler_array_length = (uint32_t)S->samp_pool_n; id->transform_feedback_enabled = S->tf_on;
+    id->gfx = &f->gfx; id->textures = f->tex; id->texture_count = f->ntex;
+    if (s2a_input_identity_encode(id, idbuf, S2A_INPUT_IDENTITY_MAX, idlen)) return -1;
+    sha256(idbuf, *idlen, sha);
+    return 0;
+}
+// 推演的阶段与上下文：同 shader_resolve_graphics 的入口判据（只读、不记未接）。0 = 可以往下取
+static int peek_stages(const struct rp_state *S, const struct rp_shader_req *q, struct s2a_direct_compile_context *pc, uint32_t *stages, int *nst) {
+    *stages = rp_shader_graphics_stages_of(S);
+    if (*stages != 7u && *stages != 3u && *stages != 1u) return -1;
+    *nst = *stages == 7u ? 3 : *stages == 3u ? 2 : 1;
+    if (*nst == 3 && q->prim != 0 && q->prim != 1 && q->prim != 4) return -1;
+    for (uint32_t st = 0; st < 5; st++) if ((*stages >> st & 1) && !rp_shader_stage_key_of(S, st, NULL)) return -1;
+    if (S->tex_pool_n <= 0 || S->tex_pool_n > 1048576) return -1;
+    memset(pc, 0, sizeof *pc);
+    if (s2a_direct_provider_compile_context(pc) || !pc->profile_json || !pc->profile_bytes) return -1;
+    return 0;
+}
+static struct facts g_peek_f;                              // 提交线程独占（同 resolve_slow 那份）；推演另用一份，不覆盖回放正在用的
+static uint8_t g_peek_idbuf[S2A_INPUT_IDENTITY_MAX];
+static int shader_peek_graphics(const struct rp_state *S, const struct rp_shader_req *q, const struct rp_prog **out) {
+    *out = NULL;
+    uint32_t stages; int nst; struct s2a_direct_compile_context pc;
+    if (peek_stages(S, q, &pc, &stages, &nst)) return -1;
+    uint64_t stage_keys[RP_PROG_STAGES];
+    for (uint32_t st = 0; st < (uint32_t)nst; st++) memcpy(&stage_keys[st], stage_key_of(S, st), 8);
+    const int canon = atomic_load_explicit(&g_prog_canon_key, memory_order_relaxed);
+    const uint64_t bad_gen = atomic_load_explicit(&g_lib_bad_gen, memory_order_acquire);
+    const struct rp_prog *hit = last_find(input_sig(S, q, &pc, stages, stage_keys, 1, canon), pc.session, pc.generation, bad_gen);
+    if (hit == &g_prog_failed_mark) return -1;   // 快表记的已知失败项：同回放口径取不到
+    if (hit && !hit->lib_bad) { *out = hit; return 0; }
+    struct s2a_input_identity id; size_t idlen = 0; uint8_t sha[32];
+    const int ir = peek_identity(S, q, &pc, stages, nst, &g_peek_f, &id, g_peek_idbuf, &idlen, sha);
+    if (ir) return ir;
+    const struct facts *f = &g_peek_f;
+    pthread_mutex_lock(&g_progs_mu);
+    if (f->unused_unaligned_ssbo) {   // 同 nowindow_for_unused_ssbo：已经采用过的旧种优先（没采用过的要核 c1、要改采用状态，推演不做）
+        struct s2a_compile_graphics_src gfx = f->gfx; gfx.unaligned_ssbo = 1;
+        struct s2a_input_identity old = id; old.gfx = &gfx;
+        static uint8_t oldbuf[S2A_INPUT_IDENTITY_MAX]; size_t olen; uint8_t old_sha[32];
+        if (!s2a_input_identity_encode(&old, oldbuf, sizeof oldbuf, &olen)) {
+            sha256(oldbuf, olen, old_sha);
+            const struct entry *seed = progs_get_locked(old_sha);
+            if (seed && seed->nowindow_reused && !seed->failed && !seed->prog.lib_bad) { *out = &seed->prog; pthread_mutex_unlock(&g_progs_mu); return 0; }
+        }
+    }
+    const struct entry *e = progs_get_locked(sha);
+    if (e && !e->failed && !e->prog.lib_bad) *out = &e->prog;
+    pthread_mutex_unlock(&g_progs_mu);
+    if (e && !*out) return e->failed ? -1 : 1;
+    if (*out) return 0;
+    const struct rp_prog *fa = nvn_hm_get(&g_fact_aliases, sha);
+    if (fa && !fa->lib_bad) { *out = fa; return 0; }
+    uint8_t fact_base[32];
+    const int shape_ok = fact_cache_shape(&id);
+    if (shape_ok && fact_cache_hash(&id, NULL, fact_base) && (fa = fact_cache_find(&id, fact_base, shape_ok)) && !fa->lib_bad) { *out = fa; return 0; }
+    return 1;
+}
+int rp_shader_peek(const struct rp_state *S, const struct rp_shader_req *q, const struct rp_prog **out) {
+    *out = NULL;
+    if (!S || !q || shader_enter()) return -1;
+    const int rc = shader_peek_graphics(S, q, out); shader_leave();
+    return rc;
+}
+
+// ---- 推演取库（rp_shader.h rp_shader_peek_fetch）----
+// 推演遇到「程序不在手」（本局第一次出现的程序）：提交线程只捕获快照（事实 + 身份 + 源快照钉住，同 resolve_candidate 的第 3 段），
+//   交给一条后台线程按 work_run 同一先后取结果字节——离线库 → 跨局缓存 → 出包预编库，**不现编**（fetch_only）——建好按身份发布进 g_progs，
+//   再在后台线程上回调推演（done），推演借着程序算配方、踢给后台建管线。取不到就回调 NULL。真回放到这笔时按已发布命中，不再自己取。
+// 生命周期：认领走在途表的后台位（同预热：nvk_shader_warm_quiesce 等它归零；静默后认领失败，不再发布），建 / 发布期间登记「会话在工作」；
+//   回调时持程序借用。会话换代（g_progs_epoch 变了）后还排着的作业不取，直接回调 NULL。
+// 取库的线程安全同预热带（nvk_prog_warm_build → warm_work_run：库容器在 g_lp_mu 下、build 只建本条对象、发布在 g_progs_mu 下）。
+enum { PEEK_FETCH_Q = 64 };
+struct peek_fetch_job { struct work_snap *snap; struct nvk_prog_rec *crec; struct nvk_compute_request *crq; uint64_t epoch; void (*done)(void *, const struct rp_prog *); void *ctx; };   // snap：图形；crec：计算（rp_shader_peek_compute，带 c1 副本，一块 malloc）
+static struct peek_fetch_job g_pf_q[PEEK_FETCH_Q]; static int g_pf_head, g_pf_n, g_pf_started;
+static int pf_push(struct peek_fetch_job j, _Atomic uint64_t *full);
+static const struct rp_prog *peek_compute_one(const struct nvk_prog_rec *rec, const struct nvk_compute_request *crq, uint64_t epoch);
+static pthread_mutex_t g_pf_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_pf_cv = PTHREAD_COND_INITIALIZER;
+static _Atomic uint64_t g_pf_got, g_pf_miss, g_pf_full;
+static const struct rp_prog *peek_fetch_one(const struct work_snap *s, uint64_t epoch) {
+    pthread_mutex_lock(&g_progs_mu);
+    struct entry *have = progs_get_locked(s->identity);
+    const int stale = epoch != g_progs_epoch;
+    int claim = stale || have || inflight_find_locked(s->identity) ? 0 : inflight_claim_locked(s->identity, 1);
+    pthread_mutex_unlock(&g_progs_mu);
+    if (have) return have->failed || have->prog.lib_bad ? NULL : &have->prog;   // 前面一条作业（或真回放）已经取到 / 建过
+    if (claim <= 0) return NULL;   // 换代 / 在途（真回放正在自己取）/ 静默 / 表满
+    if (shader_enter()) { inflight_abort(s->identity); return NULL; }
+    struct entry *e = work_run(s, NVN_LF_CACHE_MISS, NULL, peek_live() ? WR_BG_LIVE : WR_BG_LIB);   // 库取不到就在本线程现编（nvk_peek_live=0：只取库）
+    shader_leave();
+    if (!e || e->failed) { if (e) entry_free(e); inflight_abort(s->identity); return NULL; }
+    struct entry *used = NULL; int failed = 1;
+    const int pr = progs_publish(s->identity, e, NULL, epoch, &used, &failed);
+    if (pr < 0) { entry_free(e); return NULL; }
+    if (pr == 0) { entry_free(e); return failed || !used ? NULL : &used->prog; }
+    return failed ? NULL : &e->prog;
+}
+// 计算版（rp_shader_peek_compute 交来的）：已发布的直接给；没有的按预热同一条取法（warm_work_run：离线库 → 跨局缓存 → 出包预编库）取，
+//   库里取不到、带着请求（crq，nvk_peek_live 开）就在本线程现编（同图形 WR_BG_LIVE）；被拒不发布，交回提交线程自己编、自己学坐标
+static _Atomic uint64_t g_pfc_got, g_pfc_miss, g_pfc_full;
+static const struct rp_prog *peek_compute_one(const struct nvk_prog_rec *rec, const struct nvk_compute_request *crq, uint64_t epoch) {
+    pthread_mutex_lock(&g_progs_mu);
+    struct entry *have = progs_get_locked(rec->identity);
+    const int stale = epoch != g_progs_epoch;
+    int claim = stale || have || inflight_find_locked(rec->identity) ? 0 : inflight_claim_locked(rec->identity, 1);
+    pthread_mutex_unlock(&g_progs_mu);
+    if (have) return have->failed || have->prog.lib_bad ? NULL : &have->prog;
+    if (claim <= 0) return NULL;
+    if (shader_enter()) { inflight_abort(rec->identity); return NULL; }
+    struct entry *e = warm_work_run(rec, 1);
+    if (!e && crq && crq->json) {
+        struct s2a_compile_outcome oc; memset(&oc, 0, sizeof oc);
+        const uint64_t tc0 = now_ns();
+        const enum live_status status = live_compile(crq->session, crq->generation, crq->json, crq->json_bytes, rec->identity, 32u, &oc, NVN_LF_CACHE_MISS, 1);
+        const uint64_t tc = now_ns() - tc0;
+        atomic_fetch_add_explicit(&g_live_ns, tc, memory_order_relaxed);
+        fu_bg_compiled(tc);   // 「首遇并行」行的后台现编（成败都算）
+        // 被拒：编译器报缺事实（MISSING_FACT）的交回提交线程——它学坐标后带上重建请求（身份随之变），这一步只有它做；
+        //   别的拒绝（12-17 vivo trMx5p：10 份全是 TRANSLATION_DIAGNOSTIC「经内存池表、追不到存储缓冲」）同一身份 = 同一份请求原文，
+        //   提交线程再编一遍结局相同（resolve_compute_slow：learned=0 → 失败项、g_failed_perm），这里直接发布失败项，省掉提交线程上那一遍。
+        if (status == LIVE_REJECTED && strstr(oc.summary, "\"code\":\"MISSING_FACT\""))
+            atomic_fetch_add_explicit(&g_fu_bg_rejected, 1, memory_order_relaxed);
+        else if (status == LIVE_REJECTED && (e = calloc(1, sizeof *e))) {
+            e->failed = 1; memcpy(e->prog.identity, rec->identity, 32);
+            atomic_fetch_add_explicit(&g_n_failed, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_fu_bg_final, 1, memory_order_relaxed);
+        }
+        if (status == LIVE_OK && oc.bytes) {
+            uint8_t *bytes = oc.bytes; const size_t len = oc.bytes_len; oc.bytes = NULL;
+            atomic_fetch_add_explicit(&g_n_compiled, 1, memory_order_relaxed);
+            const char *cdir = getenv("S2A_DIRECT_CACHE_DIR");
+            if (cdir && !nvn_plat_flag("no_disk_cache", 0)) s2a_program_cache_store_async(cdir, rec->identity, bytes, len);
+            e = build_compute(bytes, len, &crq->source, rec->identity, rec->keys[0], 0);
+            if (e && !e->failed) e->fact_ok = (uint8_t)fact_cache_mask(bytes, len, &e->prog, e->fact_mask, &e->fact_probes);
+            free(bytes);
+        }
+        s2a_compile_outcome_free(&oc);
+    }
+    shader_leave();
+    int need_c1 = 0;   // 同预热：程序带 C1 绑定、请求里却没捕获到整段 c1 的不发布（发布了真派发会整笔跳过），留给真派发自己取
+    if (e && !e->failed && !(e->prog.c1_ok & 1u))
+        for (uint32_t i = 0; i < e->prog.nent[0] && i < RP_PROG_ENT_MAX && !need_c1; i++) need_c1 = rp_prog_ent(&e->prog, 0)[i].src_kind == NVN_RB_C1;
+    const int final_fail = e && e->failed && crq && !need_c1;   // 上面定性被拒的失败项：发布（仅它；warm_work_run 的失败照旧不发布）
+    if (!e || (e->failed && !final_fail) || need_c1) { if (e) entry_free(e); inflight_abort(rec->identity); return NULL; }
+    struct entry *used = NULL; int failed = 1;
+    const int pr = progs_publish(rec->identity, e, NULL, epoch, &used, &failed);
+    if (pr < 0) { entry_free(e); return NULL; }
+    if (pr == 0) { entry_free(e); return failed || !used ? NULL : &used->prog; }
+    return failed ? NULL : &e->prog;
+}
+void s2a_capacity_child(void) __attribute__((weak));   // capacity_affinity.cpp；鸿蒙 / 宿主用例不链它
+static void *peek_fetch_main(void *arg) {
+    (void)arg;
+    // 推演从收窄过的角色线程发起，新线程继承它的窄掩码（12-16 vivo：2,3,4,5 四核，和游戏线程挤）；先放回宽掩码再干活
+    if (s2a_capacity_child) s2a_capacity_child();
+#if defined(__linux__)
+    // prctl 而不是 pthread_setname_np：后者 glibc 要 _GNU_SOURCE 才声明（Linux 宿主夹具 -Werror 编不过），安卓 / glibc 都认 prctl
+    (void)prctl(PR_SET_NAME, "nvk-peek-fetch", 0, 0, 0);
+#endif
+    for (;;) {
+        pthread_mutex_lock(&g_pf_mu);
+        while (!g_pf_n) pthread_cond_wait(&g_pf_cv, &g_pf_mu);
+        struct peek_fetch_job j = g_pf_q[g_pf_head]; g_pf_head = (g_pf_head + 1) % PEEK_FETCH_Q; g_pf_n--;
+        pthread_mutex_unlock(&g_pf_mu);
+        const struct rp_prog *p = j.crec ? peek_compute_one(j.crec, j.crq, j.epoch) : peek_fetch_one(j.snap, j.epoch);
+        uint8_t ident[32]; const struct rp_prog *bp = NULL;
+        if (p) { memcpy(ident, j.crec ? j.crec->identity : j.snap->identity, 32); if (rp_shader_prog_borrow(ident, &bp) != 1) bp = NULL; }
+        if (j.crec) atomic_fetch_add_explicit(bp ? &g_pfc_got : &g_pfc_miss, 1, memory_order_relaxed);
+        else atomic_fetch_add_explicit(bp ? &g_pf_got : &g_pf_miss, 1, memory_order_relaxed);
+        snap_free(j.snap); free(j.crec);
+        if (j.crq) { nvk_compute_request_release(j.crq); free(j.crq); }
+        j.done(j.ctx, bp);
+        if (bp) rp_shader_prog_return(ident);
+    }
+    return NULL;
+}
+int rp_shader_peek_fetch(const struct rp_state *S, const struct rp_shader_req *q, void (*done)(void *ctx, const struct rp_prog *p), void *ctx) {
+    if (!S || !q || !done || shader_enter()) return -1;
+    uint32_t stages; int nst; struct s2a_direct_compile_context pc; int rc = -1;
+    struct s2a_input_identity id; size_t idlen = 0; uint8_t sha[32]; struct work_snap *snap = NULL;
+    if (peek_stages(S, q, &pc, &stages, &nst) || peek_identity(S, q, &pc, stages, nst, &g_peek_f, &id, g_peek_idbuf, &idlen, sha)) goto out;
+    pthread_mutex_lock(&g_progs_mu);
+    const int known = progs_get_locked(sha) || inflight_find_locked(sha);
+    const uint64_t epoch = g_progs_epoch;
+    pthread_mutex_unlock(&g_progs_mu);
+    if (known) goto out;   // 已发布（推演那边没认出来的形状，如失败项 / 拒收项）或真回放正在取：不另取
+    if (!(snap = snap_capture(&g_peek_f, &id, sha, &pc, stages, nst))) goto out;
+    snap->epoch = epoch;
+    if (!pf_push((struct peek_fetch_job){snap, NULL, NULL, epoch, done, ctx}, &g_pf_full)) { snap = NULL; rc = 0; }
+out:
+    snap_free(snap);
+    shader_leave();
+    return rc;
+}
+// 交给推演取库线程（第一次交时起线程）。0 = 交上；队满计 full
+static int pf_push(struct peek_fetch_job j, _Atomic uint64_t *full) {
+    pthread_mutex_lock(&g_pf_mu);
+    if (!g_pf_started) {   // 条数 = 编译槽数（peek_threads_want）：库取不到时各自现编，一批首遇程序并行出
+        const unsigned want = peek_threads_want();
+        unsigned made = 0;
+        for (unsigned i = 0; i < want; i++) {
+            pthread_t t;
+            if (pthread_create(&t, NULL, peek_fetch_main, NULL)) break;
+            pthread_detach(t); made++;
+        }
+        if (!made) { pthread_mutex_unlock(&g_pf_mu); return -1; }
+        atomic_store_explicit(&g_pf_threads, made, memory_order_relaxed); g_pf_started = 1;
+    }
+    if (g_pf_n == PEEK_FETCH_Q) { pthread_mutex_unlock(&g_pf_mu); atomic_fetch_add_explicit(full, 1, memory_order_relaxed); return -1; }
+    g_pf_q[(g_pf_head + g_pf_n) % PEEK_FETCH_Q] = j;
+    g_pf_n++;
+    pthread_cond_signal(&g_pf_cv);
+    pthread_mutex_unlock(&g_pf_mu);
+    return 0;
+}
+// 推演（计算，rp_shader.h rp_shader_peek_compute）：状态 S 下这次派发会取到的计算程序，与 shader_resolve_compute 同一先后：快表 → 已发布 → 事实复用。
+//   全程只读（不采用、不记清单、不写快表、不学坐标、不打日志、不记读数）。在手的、不在手的都交推演取库线程（身份 + c1 副本）：
+//   不在手的那边按预热取法取库、取不到就地现编（nvk_peek_live，同图形）后发布，然后在那条线程上把程序借给 done（rp_peek.inc 在那里建计算管线）。
+//   0 = 交上；-1 = 没交（状态不全 / 请求建不出 / 已知失败 / 停局 / 队满）
+static struct cs_req_buf g_peek_crb;   // 提交线程独占（推演在回放线程上，与 resolve_compute_slow 的那份分开）
+int rp_shader_peek_compute(const struct rp_state *S, void (*done)(void *ctx, const struct rp_prog *p), void *ctx) {
+    if (!S || !done || !(S->skey_ok >> 5 & 1) || S->tex_pool_n <= 0 || shader_enter()) return -1;
+    int rc = -1, have_rq = 0; struct nvk_prog_rec *rec = NULL;
+    static struct nvk_compute_request rq;
+    struct s2a_direct_compile_context pc; memset(&pc, 0, sizeof pc);
+    if (s2a_direct_provider_compile_context(&pc) || !pc.profile_json || !pc.profile_bytes) goto out;
+    const uint64_t bad_gen = atomic_load_explicit(&g_lib_bad_gen, memory_order_acquire);
+    const struct rp_prog *hit = last_find(compute_input_sig(S, &pc), pc.session, pc.generation, bad_gen);
+    if (hit == &g_prog_failed_mark) goto out;
+    uint8_t ident[32]; const uint8_t *c1 = NULL; uint32_t c1n = 0;
+    if (hit) memcpy(ident, hit->identity, 32);
+    else {
+        char why[256];
+        memset(&rq, 0, sizeof rq);
+        if (cs_request_build(S, &pc, &g_peek_crb, &rq, why, sizeof why)) goto out;
+        have_rq = 1; memcpy(ident, rq.identity, 32);
+        if (rq.source.c1 && rq.source.c1_bytes >= NVK_PROG_REC_C1_MIN && rq.source.c1_bytes <= NVK_PROG_REC_C1_MAX) { c1 = rq.source.c1; c1n = rq.source.c1_bytes; }
+        const struct rp_prog *fa = nvn_hm_get(&g_fact_aliases, ident);   // 事实复用别名：在手（真派发不取库），交它自己的身份
+        if (fa && !fa->lib_bad) { memcpy(ident, fa->identity, 32); c1 = NULL; c1n = 0; }
+    }
+    pthread_mutex_lock(&g_progs_mu);
+    const struct entry *e = progs_get_locked(ident);
+    const int failed = e && (e->failed || e->prog.lib_bad);
+    const uint64_t epoch = g_progs_epoch;
+    pthread_mutex_unlock(&g_progs_mu);
+    if (failed) goto out;
+    if (!(rec = calloc(1, sizeof *rec + c1n))) goto out;
+    memcpy(rec->identity, ident, 32); rec->stage_mask = 32u; memcpy(rec->keys[0], S->skey[5], 8);
+    if (c1n) { memcpy(rec + 1, c1, c1n); (void)rec_c1_put(rec, 0, (const uint8_t *)(rec + 1), c1n); }
+    { const int un = cs_unaligned(S, &pc); rec->lp_ok = 2; rec->lp_ssbo_window = (uint8_t)un; }   // 同真派发取库的状态（对齐 / 窗口补偿）
+    rec->texture_array_length = (uint32_t)S->tex_pool_n; rec->sampler_array_length = (uint32_t)S->samp_pool_n;
+    struct nvk_compute_request *crq = NULL;   // 程序不在手：请求（源快照钉 + 请求原文）整份交给后台，库里取不到就在那边现编（nvk_peek_live，同图形）
+    if (have_rq && !e && peek_live() && (crq = malloc(sizeof *crq))) { memcpy(crq, &rq, sizeof rq); memset(&rq, 0, sizeof rq); have_rq = 0; }
+    if (!pf_push((struct peek_fetch_job){NULL, rec, crq, epoch, done, ctx}, &g_pfc_full)) { rec = NULL; crq = NULL; rc = 0; }
+    if (crq) { nvk_compute_request_release(crq); free(crq); }
+out:
+    if (have_rq) nvk_compute_request_release(&rq);
+    free(rec);
+    shader_leave();
+    return rc;
+}
+void rp_shader_peek_compute_stats(uint64_t *got, uint64_t *miss, uint64_t *full) {
+    if (got) *got = atomic_load_explicit(&g_pfc_got, memory_order_relaxed);
+    if (miss) *miss = atomic_load_explicit(&g_pfc_miss, memory_order_relaxed);
+    if (full) *full = atomic_load_explicit(&g_pfc_full, memory_order_relaxed);
+}
+// 「首遇并行」读数行：有新动静时最多每 5 秒一行（后台线程 / 提交线程都可能触发，按时刻抢一次），换局（rp_shader_reset）强制一行
+uint64_t rp_fu_foreign_count(void) __attribute__((weak));   // rp_draw.c：首遇队列交回的管线不是按本笔程序着色器建的、被拒用的次数；隔离宿主用例不链它
+static void fu_par_note(int force) {
+    const uint64_t now = mono_ms(), last = atomic_load_explicit(&g_fu_note_ms, memory_order_relaxed);
+    if (!force && (now - last < 5000 || !atomic_compare_exchange_strong_explicit(&g_fu_note_ms, &(uint64_t){last}, now, memory_order_relaxed, memory_order_relaxed))) return;
+    if (force) atomic_store_explicit(&g_fu_note_ms, now, memory_order_relaxed);
+    const uint64_t bn = atomic_load(&g_fu_bg_n), wn = atomic_load(&g_fu_wait_n);
+    if (!bn && !wn && !atomic_load(&g_fu_fg_n) && !atomic_load(&g_pf_got) && !atomic_load(&g_pf_miss)) return;
+    char b[640];
+    snprintf(b, sizeof b, "首遇并行：推演取库线程 %u 条（库取不到%s）；后台现编 %llu 份 合计 %llu 毫秒、最长一份 %llu 毫秒、被拒交回提交线程 %llu 份、定性失败直接发布 %llu 份；"
+             "推演取库 取到 %llu / 没取到 %llu / 队满 %llu；提交线程等在途 %llu 次 合计 %llu 毫秒、最长一次 %llu 毫秒、等满 %u 毫秒放弃 %llu 次；"
+             "提交线程自取程序 %llu 份 合计 %llu 毫秒（其中现编 %llu 毫秒）、最长一份 %llu 毫秒；队列交回非本程序管线被拒 %llu 次",
+             atomic_load(&g_pf_threads), peek_live() ? "就地现编" : "不现编（nvk_peek_live=0）",
+             (unsigned long long)bn, (unsigned long long)(atomic_load(&g_fu_bg_ns) / 1000000ull), (unsigned long long)(atomic_load(&g_fu_bg_max_ns) / 1000000ull),
+             (unsigned long long)atomic_load(&g_fu_bg_rejected), (unsigned long long)atomic_load(&g_fu_bg_final),
+             (unsigned long long)atomic_load(&g_pf_got), (unsigned long long)atomic_load(&g_pf_miss), (unsigned long long)atomic_load(&g_pf_full),
+             (unsigned long long)wn, (unsigned long long)(atomic_load(&g_fu_wait_ns) / 1000000ull), (unsigned long long)(atomic_load(&g_fu_wait_max_ns) / 1000000ull),
+             (unsigned)fu_wait_cap_ms(), (unsigned long long)atomic_load(&g_fu_wait_cap),
+             (unsigned long long)atomic_load(&g_fu_fg_n), (unsigned long long)(atomic_load(&g_fu_fg_ns) / 1000000ull),
+             (unsigned long long)(atomic_load(&g_fu_fg_live_ns) / 1000000ull), (unsigned long long)(atomic_load(&g_fu_fg_max_ns) / 1000000ull),
+             (unsigned long long)(rp_fu_foreign_count ? rp_fu_foreign_count() : 0));
+    nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", b);
+}
+void rp_shader_peek_fetch_stats(uint64_t *got, uint64_t *miss, uint64_t *full) {
+    if (got) *got = atomic_load_explicit(&g_pf_got, memory_order_relaxed);
+    if (miss) *miss = atomic_load_explicit(&g_pf_miss, memory_order_relaxed);
+    if (full) *full = atomic_load_explicit(&g_pf_full, memory_order_relaxed);
+}
 // 张量核超分网络（rp_shader.h）：源快照里的游戏原始代码区按 tensor_rules.h 认。源快照要 acquire 着读（借用视图在别的线程 keep 时会失效）
 int rp_shader_cs_tensor(const uint8_t key[8], unsigned cls[3]) {
     struct s2a_source_entry_view v;
@@ -5109,6 +5548,7 @@ void rp_shader_reset(void) {
     fact_warm_drop_all();
     fact_cache_reset();
     if (g_pool_programs || g_pool_request_rejected) pool_stats("reset");
+    fu_par_note(1);   // 首遇并行本局收尾一行（逐项耗时读数）
     // 后台预热一律不得越过这一步进会话收尾：先有界静默（置位后后台不再发布），再释放。
     // Lead 的调度器在 Stop 时已经调过一次 nvk_shader_warm_quiesce（幂等）；这里再调是为了不依赖调用顺序。
     // 静默判据现在同时含「程序借用」：借用方手里还握着 rp_prog*，这一步释放 entry 就是 UAF。
@@ -5180,6 +5620,7 @@ void rp_shader_reset(void) {
     g_prog_hitch = -1;
     memset(g_comb_sig, 0, sizeof g_comb_sig);
     memset(g_high_sig, 0, sizeof g_high_sig);
+    memset(g_peek_comb, 0, sizeof g_peek_comb); memset(g_peek_sep, 0, sizeof g_peek_sep); memset(g_peek_high, 0, sizeof g_peek_high);
     g_high_zero_sig.ok = 0;
     memset(g_slot_fact, 0, sizeof g_slot_fact);
     free(g_sbu); g_sbu = NULL; g_sbu_cap = g_sbu_n = 0; g_sbu_on = -1;   // 「阶段键 → 用到的存储缓冲槽」缓存：随库走，换局 / 换库根不留旧答案；开关下一局重读
@@ -5231,7 +5672,8 @@ int rp_shader_prog_borrow(const uint8_t identity[32], const struct rp_prog **out
     pthread_mutex_lock(&g_progs_mu);
     if (shader_stopped()) { g_borrow_rejected++; pthread_mutex_unlock(&g_progs_mu); return -1; }
     struct entry *e = progs_get_locked(identity);
-    if (!e || e->failed) { pthread_mutex_unlock(&g_progs_mu); return 0; }
+    // 撤下的出库版（lib_bad：绑定核对拒收 / 输出核对撤下）不再借出：同一身份的现编版发布前，身份表里还挂着它，借给后台建管线就是按错的着色器建
+    if (!e || e->failed || e->prog.lib_bad) { pthread_mutex_unlock(&g_progs_mu); return 0; }
     struct borrow_ent *slot = NULL;
     for (unsigned i = 0; i < BORROW_SLOTS && !slot; i++)
         if (g_borrow[i].n && !memcmp(g_borrow[i].identity, identity, 32)) slot = &g_borrow[i];
