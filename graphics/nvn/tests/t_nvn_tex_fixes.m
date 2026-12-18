@@ -7,6 +7,9 @@
 //   ⑩ 起点不同、部分重叠的新描述首用读到 GPU 早先渲染进同一段内存的内容（王国之泪草）
 //   ⑪ 游戏 CPU 直接读 GPU 渲染过的贴图存储（没有新描述从这段内存上传）：写它的提交做完、下一帧起头就落回游戏内存（0100F2C0115B6000 草 09:30 后）
 //   ⑰ 预排布贴图（NvPkg）升级出 PixelFormatView 后游戏改了内容、整张重传：新的一张仍带 PixelFormatView，再要同一视图不再升级（D-QKAF）
+//   ⑱ 缓冲上建的 2D 行贴图（池表缓冲贴图 / 每行包装取的形状：8x1 RGBA32Uint、每行 128 字节，12-18 D-HG3B 现场同形）绑到 float 声明的图像 / 贴图槽：
+//      img_fit / tex_float_fit 当场回同缓冲、同偏移、同行距的 8x1 RGBA32Float 2D 贴图，不登记升级；登记过也不升级：img_fit_upgrade 连跑两遍、
+//      tex_upgrade_pfv 直调，格式视图升级计数都不涨（期望 +0；改前 img_fit 回 nil 并登记，每遍升级一次、升出的新图照样没格式视图用途，现场 22969 次）
 #include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "../gfx/nvn/nvn_protos.h"
 #include <signal.h>
@@ -179,6 +182,49 @@ static void test_tbuf_int_as_float_fit(void) {
           "③ img_fit(R32UI TextureBuffer, FLOAT)：返回同缓冲 R32Float 视图（iv=%p pf=%lu）", (__bridge void *)iv, (unsigned long)iv.pixelFormat);
     CHECK(fv != nil && fv.pixelFormat == MTLPixelFormatR32Float && fv.buffer == mt.buffer && fv.bufferOffset == mt.bufferOffset && rid2 != 0,
           "③ tex_float_fit(R32UI TextureBuffer)：返回同缓冲 R32Float 视图（fv=%p pf=%lu）", (__bridge void *)fv, (unsigned long)fv.pixelFormat);
+    API(nvnTextureFinalize)(&t);
+}
+
+static void test_buf_2d_rows_fit(void) {
+    size_t off = 18 << 20;
+    NVNtextureBuilder b; API(nvnTextureBuilderSetDefaults)(&b); API(nvnTextureBuilderSetDevice)(&b, &device);
+    API(nvnTextureBuilderSetTarget)(&b, NVN_TEXTURE_TARGET_BUFFER);
+    API(nvnTextureBuilderSetSize1D)(&b, 8);
+    API(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_RGBA32UI);
+    API(nvnTextureBuilderSetStorage)(&b, &pool, (ptrdiff_t)off);
+    NVNtexture t = {0}; REQUIRE(API(nvnTextureInitialize)(&t, &b));
+    nvn_be_reg_tex(12, (const tex_t *)&t, NULL);
+
+    nvn_be_sub_begin();
+    id<MTLTexture> mt = tex_mtl((const tex_t *)&t); REQUIRE(mt != nil && mt.buffer != nil);
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Uint width:8 height:1 mipmapped:NO];
+    d.resourceOptions = mt.buffer.resourceOptions; d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> rows = [mt.buffer newTextureWithDescriptor:d offset:mt.bufferOffset bytesPerRow:128]; REQUIRE(rows != nil);
+    uint64_t up0 = g_pfv_upgrades;
+    os_unfair_lock_lock(&g_rmu);
+    int pend0 = g_imfit_npend; uint64_t rid1 = 0, rid2 = 0;
+    id<MTLTexture> iv = img_fit(12, rows, NVN_DPF_FLOAT, &rid1);
+    int pend1 = g_imfit_npend;
+    treg_drop_im(&g_treg[12]);
+    id<MTLTexture> fv = tex_float_fit(12, rows, &rid2);
+    int pend2 = g_imfit_npend;
+    os_unfair_lock_unlock(&g_rmu);
+    os_unfair_lock_lock(&g_rmu); img_fit_note(12); os_unfair_lock_unlock(&g_rmu);
+    img_fit_upgrade(); os_unfair_lock_lock(&g_rmu); img_fit_note(12); os_unfair_lock_unlock(&g_rmu); img_fit_upgrade();
+    os_unfair_lock_lock(&g_rmu); id<MTLTexture> back = tex_upgrade_pfv((const tex_t *)&t, mt, MTLPixelFormatR32Uint); os_unfair_lock_unlock(&g_rmu);
+    uint64_t up1 = g_pfv_upgrades;
+    uint64_t f = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f, 10000000000ull));
+
+    CHECK(iv != nil && iv.textureType == MTLTextureType2D && iv.pixelFormat == MTLPixelFormatRGBA32Float && iv.width == 8 && iv.height == 1 && iv.buffer == mt.buffer
+          && iv.bufferOffset == mt.bufferOffset && iv.bufferBytesPerRow == 128 && rid1 != 0 && pend1 == pend0,
+          "⑱ img_fit(缓冲上 8x1 RGBA32Uint 2D 行贴图, FLOAT)：type %lu pf %lu %lux%lu 同缓冲 %d 偏移 %lu 行距 %lu，登记 %d→%d（期望 2D、RGBA32Float 125、8x1、同缓冲同偏移、行距 128、不登记）",
+          (unsigned long)iv.textureType, (unsigned long)iv.pixelFormat, (unsigned long)iv.width, (unsigned long)iv.height, iv.buffer == mt.buffer, (unsigned long)iv.bufferOffset,
+          (unsigned long)iv.bufferBytesPerRow, pend0, pend1);
+    CHECK(fv != nil && fv.textureType == MTLTextureType2D && fv.pixelFormat == MTLPixelFormatRGBA32Float && fv.buffer == mt.buffer && fv.bufferOffset == mt.bufferOffset && rid2 != 0 && pend2 == pend0,
+          "⑱ tex_float_fit(同一张)：type %lu pf %lu 同缓冲 %d，登记 %d→%d（期望 2D、125、同缓冲、不登记）",
+          (unsigned long)fv.textureType, (unsigned long)fv.pixelFormat, fv.buffer == mt.buffer, pend0, pend2);
+    CHECK(up1 == up0 && back == mt, "⑱ 挂缓冲的贴图要格式视图：img_fit_upgrade 两遍 + tex_upgrade_pfv 直调后升级计数 +%llu（期望 +0）、回原对象 %d（期望 1）",
+          (unsigned long long)(up1 - up0), back == mt);
     API(nvnTextureFinalize)(&t);
 }
 
@@ -1007,6 +1053,7 @@ int main(void) { @autoreleasepool {
     test_dual_nvpkg_alias_split();
     test_dual_nvpkg_ft_written();
     test_tbuf_int_as_float_fit();
+    test_buf_2d_rows_fit();
     test_dual_nvpkg_ft_flush();
     test_storage_upload_gpw_and_nvpkg_ph();
     test_draw_img_prescan_int_as_float();
