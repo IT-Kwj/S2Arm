@@ -15,6 +15,11 @@ default_out="$test_root/build/tests/fps-limit"
 if [[ "$high" == 1 ]]; then default_out="$test_root/build/tests/fps-limit-high-refresh"; fi
 out=${FPS_LIMIT_BUILD:-$default_out}
 [[ "$out" = /* ]] || out="$test_root/$out"
+# FPS_PLAN_ONLY=1（12-17）：只核矩阵结构——不编、不起窗口，按同一份场景表把每格名字走一遍，核场景数 / 名字不重复，几秒。
+#   本测整套按真实显示时钟判、在 timing 表里（车上不跑、合入后每晚跑），场景数这类确定性的核对跟着它挪到了合入后：12-17 加一格漏改
+#   expected_cases，车上没拦、合入后 main 红。plan 档在车上跑的 nvn 子键里（graphics/gate.sh fps_plan）
+plan=${FPS_PLAN_ONLY:-0}
+if [[ "$plan" != 1 ]]; then
 [[ -n ${FPS_WIDEN_LIB:-} && -r "$FPS_WIDEN_LIB" ]] || { echo 'FPS_WIDEN_LIB 必须指向预先准备、与被测源码一致的生产 Widen' >&2; exit 2; }
 widen=$FPS_WIDEN_LIB
 mkdir -p "$out/host"
@@ -54,7 +59,8 @@ xcrun --sdk macosx clang "${common[@]}" -std=gnu11 -fobjc-arc \
     -framework QuartzCore -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers -lc++ > "$out/link.log" 2>&1
 shasum -a 256 "$test_root/graphics/nvn/tests/t_fps_limit.m" "${objects[@]}" "$out/nvn/mac/libnvn.a" "$out/gal/mac/libnxgal.a" "$out/dsx/mac/libdsx.a" "$widen" "$out/t_fps_limit" > "$out/link-inputs.sha256"
 if [[ ${FPS_BUILD_ONLY:-0} == 1 ]]; then exit 0; fi
-bad=0; cases=0; incomplete=0
+fi   # plan 档到此为止不编
+bad=0; cases=0; incomplete=0; plan_names=" "
 run_case() {
     local backend=$1 link=$2 api=$3 fps=$4 interval=$5 hz=$6 expected=$7 window=$8 hud=${9:-0} dynamic=${10:-0} pin=${11:-0} return_one=${12:-0} focus=${13:-0} stall=${14:-0} split=${15:-0} flap=${16:-0}
     local name="$backend-link$link-$api-fps$fps-itv$interval-hz$hz-window$window"
@@ -71,6 +77,10 @@ run_case() {
     if [[ -n ${FPS_TEST_SLOW_MS:-} ]]; then name="$name-slow${FPS_TEST_SLOW_MS}"; fi
     if [[ -n ${FPS_TEST_PRESLOW_MS:-} ]]; then name="$name-preslow${FPS_TEST_PRESLOW_MS}"; fi
     if [[ ${FPS_TEST_FOCUS_SYSTEM_RESIGN:-0} == 1 ]]; then name="$name-sysresign"; fi
+    if [[ "$plan" == 1 ]]; then   # 只走结构：同名两格会互相盖日志、计数却照加，按红
+        if [[ "$plan_names" == *" $name "* ]]; then echo "FAIL 场景名重复：$name"; bad=$((bad + 1)); fi
+        plan_names="$plan_names$name "; cases=$((cases + 1)); echo "PLAN $name"; return 0
+    fi
     # 浮层目标：本测游戏没被抬高，有原生节拍（交换间隔 ≥1、刷新率 >0）时上限不压，目标 = 游戏帧率 hz / 间隔；没有原生节拍时目标 = 上限（11-25 #502）
     local hud_target=$fps
     if [[ "$interval" -gt 0 && "$hz" -gt 0 ]]; then hud_target=$((hz / interval)); fi
@@ -251,7 +261,7 @@ elif [[ "$high" == 0 ]]; then
         # 金刚形态：间隔 3 为主、每 30 帧一帧 2；不得 60↔20 Hz 来回换档，也不得留在 30 Hz 把 50 ms 取整成 67 ms
         run_case "$backend" 1 nvn 0 3 60 50 1 0 0 0 0 0 0 0 1
     done
-    expected_cases=63; [[ ${FPS_INTERVAL3_ONLY:-0} != 1 ]] || expected_cases=18   # 57：11-02 加分线程取图一例（牧场物语形态）；62：12-16 加 NVN 原生节拍慢机替身一例；63：12-16 加动态回 1 慢机替身一例
+    expected_cases=64; [[ ${FPS_INTERVAL3_ONLY:-0} != 1 ]] || expected_cases=18   # 57：11-02 加分线程取图一例（牧场物语形态）；62：12-16 加 NVN 原生节拍慢机替身一例；63：12-16 加动态回 1 慢机替身一例；64：12-17 加 VK 上限 60 慢机替身一例
     [[ "$cases" == "$expected_cases" ]] || { echo "核心场景数量错误：${cases}（应${expected_cases}）" >&2; exit 1; }
     printf 'fps limit core matrix: %d/%d passed (logs: %s)\n' "$((cases - bad))" "$expected_cases" "$out"
     echo '120 Hz专项未执行：有真实120Hz屏幕时另设 FPS_HIGH_REFRESH=1（仅运行26项）。'

@@ -372,6 +372,7 @@ lane_metal() {
   has "$RUNG" m3pack && job pipelines_spawn timeout 120 python3 graphics/tools/direct/tests/t_pipelines_spawn.py   # 管线出包子进程不走 fork（posix_spawn / clonefile；fork 在线程池里排队，每次约 300 ms）
   # NVN 直连层 / GL / Vulkan 前端（graphics/nvn 与根 Makefile 的 make，链 libnvn.a、build/dsx/mac/libspvc.a）：同一道先后
   need_nvn && job nvn_m3 timeout 300 make -s -C graphics/nvn test
+  need_nvn && job fps_plan timeout 60 bash -c 'FPS_PLAN_ONLY=1 bash graphics/nvn/tests/t_fps_limit.sh && FPS_PLAN_ONLY=1 FPS_INTERVAL3_ONLY=1 bash graphics/nvn/tests/t_fps_limit.sh'
   need_nvn_tex && job nvn_tex timeout 120 make -s -B -C graphics/nvn/gfx/tex/tests run
   if ! has "${GATE_SKIP:-}" gl && need_gl; then
     job gl timeout 120 bash graphics/nvn/tests/gl/t_gl_min.sh
@@ -638,6 +639,9 @@ else n4="（本步不跑）"; b4="（本步不跑）"; r4=0; reg 0 "MTL4 / setAd
 # 直连回放层两路后端冒烟（#277，graphics/nvn/tests/t_nvn_m3.m）：链 libnvn.a，缺省 Metal 4 与 NXGAL_BE=mtl3 各一个子进程（选路行 / 提交与完成回写 / 主拷贝 / 上屏等外部事件），约 2 秒
 if ! need_nvn; then reg 0 "直连两路后端冒烟：本批没改到 graphics/nvn，不跑"
 else rcof nvn_m3; r=$?; reg $r "直连两路后端冒烟：$(tail -1 "$LOG/nvn_m3.log")（退出 ${r}）" "$LOG/nvn_m3.log"; fi
+# 帧率上限矩阵结构（12-17）：t_fps_limit 整套按真实显示时钟判、在 timing 表（车上不跑），场景数 / 场景名这类确定性核对在这里随 nvn 子键车上跑（FPS_PLAN_ONLY，不编不起窗口，几秒）
+if ! need_nvn; then reg 0 "帧率上限矩阵结构：本批没改到 graphics/nvn，不跑"
+else rcof fps_plan; r=$?; reg $r "帧率上限矩阵结构：$(grep -a 'core matrix' "$LOG/fps_plan.log" | tr '\n' ' ')（退出 ${r}）" "$LOG/fps_plan.log"; fi
 # 采样器归约 / LOD 偏置的设备端模拟变体（S2A.Dsh FsLb / FsRd + nvn_red.h，#800）：改写逐字核 + 常量都假 = 原样（含动森真库逐支）+ GPU 对拍，
 #   同一采样位置 Metal 26 原生 min / max 归约 / 采样器偏置 vs 着色器模拟逐位相等、平均采样反证；要 macOS 26。
 #   11-01 缺口族 31：任意边界色（s2a_bs 对 CPU 手算、改前三档反证）、最近点 / 混合过滤的归约、比较采样的 LOD 偏置（--cmp）同在这一项
