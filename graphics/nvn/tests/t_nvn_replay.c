@@ -1040,9 +1040,11 @@ static void t_event_after_done(void) {   // 事件值只在段完成后可见；
     CHECK(g_red_lines - red0 == 1);
 }
 
+// 栅栏记录 {同步对象, 录时的活表代号}（同 hle_nvn.c nvnCommandBufferFenceSync：录时取 sync_gen）
+static void put_fence(stream *st, sync_t *s) { uint8_t *r = put(st, OP_FENCE_SYNC, 16); const uint64_t g = sync_gen(s); memcpy(r, &s, 8); memcpy(r + 8, &g, 8); }
 static void t_fence_sync(void) {
-    sync_t s; memset(&s, 0, sizeof s); stream a = {0};
-    uint8_t *r = put(&a, OP_FENCE_SYNC, 8); sync_t *ps = &s; memcpy(r, &ps, 8); end(&a);
+    sync_t s; memset(&s, 0, sizeof s); sync_reg(&s); stream a = {0};   // 游戏 nvnSyncInitialize 过（登记进活表）
+    put_fence(&a, &s); end(&a);
     uint64_t f0 = nvn_be_last_fence();
     g_watch_sync = &s; g_watch_pub_at_commit = -1;
     submit1(&a);
@@ -1052,10 +1054,37 @@ static void t_fence_sync(void) {
     uint64_t got = 0; CHECK(sync_published(&s, &got) == 1 && got == f0 + 64 && nvn_be_last_fence() == f0 + 64);   // 提交之后：按这次提交的栅栏值发布
     fake_complete(NVN_GPU_DONE_OK);
     // 同一次提交里先录栅栏、后等它（首次围栏的对象）：队列内顺序成立，不报未实现
-    sync_t s2; memset(&s2, 0, sizeof s2); stream b = {0}; sync_t *p2 = &s2;
-    uint8_t *r1 = put(&b, OP_FENCE_SYNC, 8); memcpy(r1, &p2, 8); uint8_t *r2 = put(&b, OP_WAIT_SYNC, 8); memcpy(r2, &p2, 8); end(&b);
+    sync_t s2; memset(&s2, 0, sizeof s2); sync_reg(&s2); stream b = {0}; sync_t *p2 = &s2;
+    put_fence(&b, p2); uint8_t *r2 = put(&b, OP_WAIT_SYNC, 8); memcpy(r2, &p2, 8); end(&b);
     const uint64_t un0 = nvn_unimpl_count("sync", "wait_sync_unpublished"); submit1(&b); fake_complete(NVN_GPU_DONE_OK);
     CHECK(nvn_unimpl_count("sync", "wait_sync_unpublished") == un0 && sync_published(&s2, &got) == 1 && got == f0 + 128);
+}
+
+// 录着 OP_FENCE_SYNC 的命令缓冲在同步对象 Finalize 之后才提交：宿主不得再写这块内存（#3265 / D-7S5W：0x40 字节块 +4 被写 u32 1，
+//   正在 SDK 堆空闲链里的加密指针高 32 位变成 1）。判活只查宿主活表，不读客体内存：
+//   ① Finalize 后块已被堆重用（+0 是空闲链加密指针，坏值取自安卓崩溃卡）→ 一个字节都不动，计「已 Finalize」；
+//   ② Finalize 后同一地址又 Initialize 成新同步对象（客体 magic 又是 SYNC）→ 旧录制的发布不得写到新对象上，新对象仍未围栏，计「代号对不上」。
+//   反证：nvn_obj.h sync_publish_gen 不核代号（只要求在表里）→ ② 新对象 fenced 被写 1；不核表 → ① ② 都被写
+static void t_fence_sync_dead(void) {
+    uint8_t blk[64] __attribute__((aligned(16))); memset(blk, 0xA5, sizeof blk);
+    sync_t *ps = (sync_t *)(void *)blk; memset(ps, 0, sizeof *ps); ps->magic = SYNC_MAGIC; sync_reg(ps);
+    stream a = {0}; put_fence(&a, ps); end(&a);
+    sync_unreg(ps);   // = nvnSyncFinalize，随后游戏释放，块回到堆空闲链
+    const uint64_t junk = 0x4077293255f21dd3ull; memcpy(blk, &junk, 8);
+    uint8_t want[64]; memcpy(want, blk, sizeof want);
+    const uint64_t d0 = __atomic_load_n(&g_sync_dropped[SYNC_SRC_REPLAY][0], __ATOMIC_RELAXED);
+    submit1(&a); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(memcmp(blk, want, sizeof blk) == 0);   // ① 一个字节都没动
+    CHECK(__atomic_load_n(&g_sync_dropped[SYNC_SRC_REPLAY][0], __ATOMIC_RELAXED) == d0 + 1);
+
+    stream b = {0}; memset(ps, 0, sizeof *ps); ps->magic = SYNC_MAGIC; sync_reg(ps);
+    put_fence(&b, ps); end(&b);
+    sync_unreg(ps); memset(ps, 0, sizeof *ps); ps->magic = SYNC_MAGIC; sync_reg(ps);   // Finalize、释放、同一块又分配成新同步对象并 Initialize
+    const uint64_t d1 = __atomic_load_n(&g_sync_dropped[SYNC_SRC_REPLAY][1], __ATOMIC_RELAXED);
+    submit1(&b); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(__atomic_load_n(&ps->fenced, __ATOMIC_RELAXED) == 0 && ps->fence == 0);   // ② 新对象没被旧发布写
+    CHECK(__atomic_load_n(&g_sync_dropped[SYNC_SRC_REPLAY][1], __ATOMIC_RELAXED) == d1 + 1);
+    sync_unreg(ps);
 }
 
 // CALL 目标核对替身（真身在 hle_nvn.c，本单测不链前端）：缺省都算活录制；用例把 g_call_reused 设成某个句柄，它就回 -1（块已被复用）
@@ -16197,6 +16226,7 @@ int main(int argc, char **argv) {
     t_one_commit_per_submit();
     t_event_after_done();
     t_fence_sync();
+    t_fence_sync_dead();
     t_jump_call(); t_call_reused();
     t_bad_record();
     t_dirty_bits();

@@ -1950,13 +1950,26 @@ NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData 
 // 别的队列（GL 层）的栅栏：GPU 上让此后的 NVN 提交等它 / CPU 上等它（is_ext = 0：不是别的队列的栅栏）；定义在 nvnQueueSubmitCommands 前（要 g_sub_mu）
 static void sync_ext_queue_wait(const sync_t *s);
 static int sync_ext_wait(const sync_t *s, uint64_t timeout, int *is_ext);
-NVN(nvnSyncInitialize, NVNboolean, NVNsync *s, NVNdevice *d) { (void)d; *(sync_t *)s = (sync_t){MAGIC('S', 'Y', 'N', 'C'), 0, 0}; ((sync_x *)s)->rm = 0; return 1; }
+// 宿主迟到写被活表拦下的次数（nvn_obj.h sync_publish_gen）：在同步对象入口查，有新增就报一行红（前 8 行），带来源——安卓玩家的卡上看得出是哪条路径
+static void nvn_sync_dropped_note(void) {
+    static const char *const src[SYNC_SRC_N] = {"队列栅栏（游戏线程当场）", "回放里录的栅栏（rp_exec）", "回放里录的栅栏（Metal 回放）", "跨队列欠着的栅栏"};
+    static _Atomic uint64_t seen[SYNC_SRC_N][2]; static _Atomic int said;
+    for (int k = 0; k < SYNC_SRC_N; k++) for (int w = 0; w < 2; w++) {
+        const uint64_t n = __atomic_load_n(&g_sync_dropped[k][w], __ATOMIC_RELAXED), o = atomic_exchange(&seen[k][w], n);
+        if (n > o && atomic_fetch_add(&said, 1) < 8)
+            LOG("【红】 宿主要往%s的同步对象发布栅栏，已拦下不写（来源：%s，累计 %llu 次）：游戏已不再拥有这个对象，写进去会改坏别的数据（#3265）",
+                w ? "同一地址已重新初始化" : "已 Finalize", src[k], (unsigned long long)n);
+    }
+}
+NVN(nvnSyncInitialize, NVNboolean, NVNsync *s, NVNdevice *d) {
+    (void)d; nvn_sync_dropped_note(); *(sync_t *)s = (sync_t){MAGIC('S', 'Y', 'N', 'C'), 0, 0}; ((sync_x *)s)->rm = 0; sync_reg(s); return 1;
+}
 // S2Arm (10-30, Metroid Dread, census c1029c: "NVN address lookup of an unknown name: nvnSyncInitializeFromNvRmSyncNVX", then a crash in subsdk0 on the null it got): a sync made from
 //   another engine's NvRmSync (on the Switch a host1x syncpoint fence, e.g. the video decoder's). Here those engines are Ryujinx services that finish on the CPU before they hand the
 //   fence over, so the sync starts signaled (fenced at 0: nvnSyncWait / QueueWaitSync return at once). The third argument is the NvRmSync; its layout is not used. First call logged
 NVN_NOPROTO(nvnSyncInitializeFromNvRmSyncNVX, NVNboolean, NVNsync *s, NVNdevice *d, const void *rm) {
     (void)d; static int once; if (!once++) { uint32_t w[2] = {0, 0}; if (rm) memcpy(w, rm, sizeof w); LOG("[nvn] SyncInitializeFromNvRmSyncNVX: first call, NvRmSync words %#x %#x; the sync starts signaled", w[0], w[1]); }
-    *(sync_t *)s = (sync_t){MAGIC('S', 'Y', 'N', 'C'), 0, 0}; ((sync_x *)s)->rm = NVN_SYNC_RM; sync_publish((sync_t *)s, 0);   // rm：真机置类型 5（20.5 0x4d0720），Sync{Get,Set}SyncpointsNVX 只认它
+    *(sync_t *)s = (sync_t){MAGIC('S', 'Y', 'N', 'C'), 0, 0}; ((sync_x *)s)->rm = NVN_SYNC_RM; sync_reg(s); sync_publish((sync_t *)s, 0);   // rm：真机置类型 5（20.5 0x4d0720），Sync{Get,Set}SyncpointsNVX 只认它
     return 1;
 }
 // S2Arm (10-31, 直连缺陷表第 4 名：蓝精灵 Dreams、塞尔达传说 智慧的再现、密特罗德 Dread，「NVN address lookup of an unknown name: nvnSyncGetNvRmSyncNVX」):
@@ -1974,13 +1987,14 @@ NVN_NOPROTO(nvnSyncGetNvRmSyncNVX, NVNboolean, const NVNsync *s, void *rm) {
     static int once; if (!once++) LOG("[nvn] SyncGetNvRmSyncNVX: first call (fence %llu%s); exported as the invalid syncpoint (already signaled)", (unsigned long long)fence, has ? "" : ", none yet");
     return 1;
 }
-NVN(nvnSyncFinalize, void, NVNsync *s) { ((sync_t *)s)->magic = 0; }
+// 摘出活表（nvn_obj.h）：此后宿主任何迟到写都拦下；跨队列欠表里还挂着它的一并撤掉（不然同一地址再初始化后，等待会把旧欠账当成新对象的）
+NVN(nvnSyncFinalize, void, NVNsync *s) { sync_unreg(s); nvn_be_xq_sync_forget(s); ((sync_t *)s)->magic = 0; nvn_sync_dropped_note(); }
 NVN(nvnSyncSetDebugLabel, void, NVNsync *s, const char *l) { (void)s; (void)l; }
 // Fence = "all commands previously submitted to the queue have completed": record the fence value of the most recent submit
 static void xq_lock(void), xq_unlock(void);   // 提交锁 g_sub_mu（定义在 nvnQueueSubmitCommands 前）
 // 这条队列有停在跨队列等待上的工作（nvn_mtl.m nvn_xqueue.inc）时，栅栏要等那部分回放提交后才算：欠着，由后端回放那部分时发布
 NVN(nvnQueueFenceSync, void, NVNqueue *q, NVNsync *s, NVNsyncCondition c, int f) {
-    (void)c; (void)f; xq_lock(); int owed = nvn_be_xq_fence(q, s); if (!owed) sync_publish((sync_t *)s, nvn_be_queue_fence(q)); xq_unlock();
+    (void)c; (void)f; xq_lock(); int owed = nvn_be_xq_fence(q, s); if (!owed) sync_publish_gen((sync_t *)s, SYNC_GEN_NOW, nvn_be_queue_fence(q), NULL, 0, SYNC_SRC_QUEUE); xq_unlock();
 }
 // A sync object that was never fenced waits until timeout, as on a real device; a fenced one is released only after the GPU has actually completed up to that fence value
 // A GPU-side wait on a sync: the host has a single Metal queue that executes submissions in order, so commands before the fence are always done first and nothing needs waiting. A sync not fenced yet (fenced later by another thread) is not waited for here; logged once
@@ -2178,7 +2192,7 @@ static void used_set(cmd_t *o, uint64_t v) { __atomic_store_n(&o->used, v, __ATO
 #define DEV_STATE 8
 static const uint16_t g_dev_bytes[OP_COUNT_] = {
     [OP_END] = 8, [OP_CALL] = 16, [OP_SET_RT] = 96, [OP_BIND_PROGRAM] = 64, [OP_BIND_TEX1] = 24, [OP_DRAW] = 32, [OP_DRAW_IDX] = 48, [OP_DRAW_TEX] = 64,
-    [OP_DISPATCH] = 48, [OP_COPY_B2T] = 64, [OP_COPY_T2B] = 64, [OP_COPY_T2T] = 64, [OP_CLEAR_TEX] = 48, [OP_SET_TEX_POOL] = DEV_CTL, [OP_SET_SAMP_POOL] = DEV_CTL, [OP_BIND_STATE] = DEV_STATE,
+    [OP_DISPATCH] = 48, [OP_FENCE_SYNC] = 16, [OP_COPY_B2T] = 64, [OP_COPY_T2B] = 64, [OP_COPY_T2T] = 64, [OP_CLEAR_TEX] = 48, [OP_SET_TEX_POOL] = DEV_CTL, [OP_SET_SAMP_POOL] = DEV_CTL, [OP_BIND_STATE] = DEV_STATE,
 };
 // 按入口取驱动真值的记录（带索引绘制、DrawMeshTasks、NVN2 的顶点属性 / 顶点流状态；DEV_EXACT 包住那一条记录）不走上表的估算：入口在录这一条前设好 op 与字节，录完清零（0 = 查表）
 static __thread uint32_t t_dev_op, t_dev_bytes;
@@ -2961,7 +2975,9 @@ NVN(nvnCommandBufferSignalEvent, void, NVNcommandBuffer *c, const NVNevent *e, N
 // A fence recorded in a command buffer: the replay fences the sync with the submission that reaches this point (OP_FENCE_SYNC). Unreal Engine's NVN RHI fences its command buffers this way (Octopath Traveler 0); Pokémon Legends: Z-A fences once a frame this way and waits on it
 NVN(nvnCommandBufferFenceSync, void, NVNcommandBuffer *c, NVNsync *s, NVNsyncCondition cond, int flags) {
     (void)cond; (void)flags;
-    uint8_t *p = cmd_alloc(CB(c), OP_FENCE_SYNC, 16); memcpy(p + 8, &s, 8);
+    // 记录 {同步对象, 录时的活表代号}（nvn_obj.h sync_publish_gen）：回放发布时代号对不上（已 Finalize / 同址重新初始化）就不写。
+    //   记录 24 字节，占游戏命令内存仍按 16 计（g_dev_bytes），与加代号前一致
+    uint8_t *p = cmd_alloc(CB(c), OP_FENCE_SYNC, 24); memcpy(p + 8, &s, 8); const uint64_t g = sync_gen(s); memcpy(p + 16, &g, 8);
 }
 NVN(nvnCommandBufferResetCounter, void, NVNcommandBuffer *c, NVNcounterType t) {
     uint8_t *p = cmd_alloc(CB(c), OP_RESET_COUNTER, 16); uint64_t tt = t; memcpy(p + 8, &tt, 8);
@@ -3599,7 +3615,7 @@ NVN_NOPROTO(nvnSyncInitializeFromFencedGLSync, NVNboolean, NVNsync *s, NVNdevice
     (void)d; void *ev; uint64_t v; int committed;
     if (!s || !gl_sync_event((uint64_t)(uintptr_t)glsync, &ev, &v, &committed)) { if (status) *status = NVN_SYNC_WAIT_RESULT_FAILED; LOG("【红】 nvnSyncInitializeFromFencedGLSync: GL sync %p is not a GL sync object", glsync); return 0; }
     if (!committed) { static int once; if (!once++) LOG("【红】 nvnSyncInitializeFromFencedGLSync: the GL fence is not flushed yet (no glFlush); NVN waits until GL's next submit"); }
-    *(sync_t *)s = (sync_t){MAGIC('S', 'Y', 'N', 'C'), 0, 0, NULL, 0}; ((sync_x *)s)->rm = 0; sync_publish_ext((sync_t *)s, 0, ev, v);
+    *(sync_t *)s = (sync_t){MAGIC('S', 'Y', 'N', 'C'), 0, 0, NULL, 0}; ((sync_x *)s)->rm = 0; sync_reg(s); sync_publish_ext((sync_t *)s, 0, ev, v);
     if (status) *status = nvn_be_event_wait(ev, v, 0) ? NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
     return 1;
 }
@@ -4333,7 +4349,7 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
         atomic_fetch_add_explicit(&g_acq_cnt[1], 1, memory_order_relaxed);
         { static _Atomic uint64_t bn; uint64_t bk = atomic_fetch_add(&bn, 1) + 1;
           if (bk <= 8 || !(bk & (bk - 1))) LOG("[nvn] WindowAcquireTexture：非出帧线程借一帧，立即交出图 %d（%s），累计 %llu 次", *idx, sh && *idx == sh - 1 ? "是屏上那张" : "不在屏上", (unsigned long long)bk); }
-        if (s) sync_publish((sync_t *)s, nvn_be_last_fence());
+        if (s) sync_publish_gen((sync_t *)s, SYNC_GEN_NOW, nvn_be_last_fence(), NULL, 0, SYNC_SRC_QUEUE);
         return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS;
     }
     {   // #141（伊苏 8 闪退）：真机只交已归还的图——最近一次呈现的那张还在屏上（等下一次呈现翻走才归还），绝不会被取到。
@@ -4409,7 +4425,7 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
     // The previous present of this texture has not yet been processed by the present thread (display cannot keep up, a whole swapchain round behind): wait for it to be returned, then hand it to the game to draw
     uint64_t tk = *idx < 4 ? o->ticket[*idx] : 0;
     if (tk) { uint64_t w0 = now_ns(); nvn_be_present_wait(tk); g_pq_wait_ns += now_ns() - w0; }
-    if (s) sync_publish((sync_t *)s, nvn_be_last_fence());   // The swapchain texture becomes available once the commits before this point have completed
+    if (s) sync_publish_gen((sync_t *)s, SYNC_GEN_NOW, nvn_be_last_fence(), NULL, 0, SYNC_SRC_QUEUE);   // The swapchain texture becomes available once the commits before this point have completed
     if (!g_fs_start) { g_fs_start = now_ns(); g_fs_wait = pace_ns; }   // the frame starts when the first acquire after a present returns: on a display-link tick when on time
     return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS;
 }

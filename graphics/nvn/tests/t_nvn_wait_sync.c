@@ -31,7 +31,10 @@ nvn_gpu_rc nvn_gpu_fence_wait(uint64_t v, uint64_t ns, nvn_gpu_err *err) {
     return fixture_fence_wait(v, ns, err);
 }
 static void put_sync(stream *s, uint32_t op, const sync_t *sync) {
-    memcpy(put(s, op, sizeof sync), &sync, sizeof sync);
+    if (op != OP_FENCE_SYNC) { memcpy(put(s, op, sizeof sync), &sync, sizeof sync); return; }
+    // 栅栏记录 {同步对象, 录时的活表代号}（hle_nvn.c nvnCommandBufferFenceSync）；夹具的同步对象视为游戏已 Initialize 过（没登记就登记）
+    uint32_t g = sync_gen(sync); if (!g) g = sync_reg(sync);
+    uint8_t *r = put(s, op, 16); const uint64_t g64 = g; memcpy(r, &sync, 8); memcpy(r + 8, &g64, 8);
 }
 static void after_marker(stream *s, float x) {
     p_alpha_ref *a = put(s, OP_ALPHA_REF, sizeof *a); a->ref = x; end(s);

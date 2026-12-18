@@ -20,7 +20,7 @@ typedef struct {
     int parked;                       // 1 = waiting for (val, mode, v); 2 = waiting for queue dep to drain (QueueWaitSync on its owed fence); 0 = runnable
     volatile uint32_t *val; uint32_t mode, v; void *dep;
     uint64_t since;                   // g_xq_subs when parked
-    sync_t **owed; int nowed, ocap;   // fences taken on this queue while it had parked work
+    struct { sync_t *s; uint32_t gen; } *owed; int nowed, ocap;   // fences taken on this queue while it had parked work（gen：欠下时的活表代号，nvn_obj.h sync_publish_gen）
     volatile uint32_t *sig[64]; int nsig, sigall;   // events the parked streams signal from the GPU (sigall: more than fit, assume any): the cycle check reads this, not the streams
 } xq_t;
 static xq_t g_xq[XQ_MAX]; static int g_nxq;
@@ -148,7 +148,7 @@ static int xq_may_park_(const uint8_t *p, volatile uint32_t *val, uint32_t mode,
 static void xq_unwind_push(const uint8_t *p) { if (g_xq_nuc < XQ_UNWIND_MAX) g_xq_uc[g_xq_nuc++] = p; else g_xq_ucover = 1; }
 static void xq_publish_owed(xq_t *e, uint64_t fence) {
     if (!e->nowed) return;
-    pthread_mutex_lock(&g_xq_mu); for (int i = 0; i < e->nowed; i++) sync_publish(e->owed[i], fence); e->nowed = 0; pthread_cond_broadcast(&g_xq_cv); pthread_mutex_unlock(&g_xq_mu);
+    pthread_mutex_lock(&g_xq_mu); for (int i = 0; i < e->nowed; i++) sync_publish_gen(e->owed[i].s, e->owed[i].gen, fence, NULL, 0, SYNC_SRC_XQ); e->nowed = 0; pthread_cond_broadcast(&g_xq_cv); pthread_mutex_unlock(&g_xq_mu);
 }
 // One piece: replay streams h[0..n) of queue q as a submission; returns 1 if it parked (the rest is in q's entry)
 static int xq_piece(void *q, const uint64_t *h, int n, const void *state) {
@@ -223,11 +223,19 @@ int nvn_be_xq_fence(void *q, void *sv) {
     sync_t *s = sv; xq_t *e = xq_find(q); if (!e || !(e->ncont || e->parked)) return 0;
     pthread_mutex_lock(&g_xq_mu);
     if (e->nowed == e->ocap) { e->ocap = e->ocap ? e->ocap * 2 : 8; e->owed = realloc(e->owed, sizeof *e->owed * e->ocap); if (!e->owed) MDIE("no memory for owed fences"); }
-    s->fenced = 0; s->ext_ev = NULL; e->owed[e->nowed++] = s; pthread_mutex_unlock(&g_xq_mu); g_xq_owed_n++;
+    s->fenced = 0; s->ext_ev = NULL; e->owed[e->nowed].s = s; e->owed[e->nowed++].gen = sync_gen(s); pthread_mutex_unlock(&g_xq_mu); g_xq_owed_n++;
     return 1;
 }
+// nvnSyncFinalize：从所有欠表撤掉。真写前还有活表核代号（xq_publish_owed）；这里撤是为了等待一侧——同一地址再初始化后，
+//   SyncWait / QueueWaitSync 查欠表（xq_owed_locked）不会把旧欠账当成新对象的、去等一笔永远不来的发布
+void nvn_be_xq_sync_forget(const void *s) {
+    pthread_mutex_lock(&g_xq_mu); int hit = 0;
+    for (int i = 0; i < g_nxq; i++) for (int k = 0; k < g_xq[i].nowed; ) if ((const void *)g_xq[i].owed[k].s == s) { g_xq[i].owed[k] = g_xq[i].owed[--g_xq[i].nowed]; hit = 1; } else k++;
+    if (hit) pthread_cond_broadcast(&g_xq_cv);
+    pthread_mutex_unlock(&g_xq_mu);
+}
 // Is s owed by parked work? (any thread)
-static int xq_owed_locked(const void *s, void **q) { for (int i = 0; i < g_nxq; i++) for (int k = 0; k < g_xq[i].nowed; k++) if ((const void *)g_xq[i].owed[k] == s) { if (q) *q = g_xq[i].q; return 1; } return 0; }
+static int xq_owed_locked(const void *s, void **q) { for (int i = 0; i < g_nxq; i++) for (int k = 0; k < g_xq[i].nowed; k++) if ((const void *)g_xq[i].owed[k].s == s) { if (q) *q = g_xq[i].q; return 1; } return 0; }
 int nvn_be_xq_owed(const void *s, void **q) { pthread_mutex_lock(&g_xq_mu); int r = xq_owed_locked(s, q); pthread_mutex_unlock(&g_xq_mu); return r; }
 // SyncWait on an owed fence: wait up to ns for it to be published; 1 = published
 int nvn_be_xq_owed_wait(const void *s, uint64_t ns) {

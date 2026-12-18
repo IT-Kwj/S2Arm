@@ -73,12 +73,37 @@ int main(void) { @autoreleasepool {
     static stream a4, b4; a4.n = b4.n = 0; wait_eq(&a4, &E4, 1); copy(&a4, D, P, 4096); end(&a4); fill(&b4, D, 4096, 0x66666666u); ev(&b4, &E4, 0, 1); end(&b4);
     stream *v4[] = {&a4}, *vb4[] = {&b4};
     submit(&QA, v4, 1);
-    static sync_t sy; memset(&sy, 0, sizeof sy); sy.magic = MAGIC('S', 'Y', 'N', 'C');
+    static sync_t sy; memset(&sy, 0, sizeof sy); sy.magic = MAGIC('S', 'Y', 'N', 'C'); sync_reg(&sy);   // = nvnSyncInitialize（登记进宿主活表）
     int owed = nvn_be_xq_fence(&QA, &sy); void *who = NULL; int owed2 = nvn_be_xq_owed(&sy, &who);
     VERIFY(owed && owed2 && who == &QA && !sync_published(&sy, NULL), "④ 停住时拿的栅栏欠着：欠 %d / 查得到 %d、欠在 A %d、没发布 %d", owed, owed2, who == &QA, !sync_published(&sy, NULL));
     submit(&QB, vb4, 1);
     uint64_t sf = 0; int pub = sync_published(&sy, &sf), waited = pub && nvn_be_wait(sf, 5000000000ull);
     VERIFY(pub && waited && P[0] == 0x66 && !nvn_be_xq_owed(&sy, NULL), "④ 信号回放后发布：发布 %d、栅栏完成 %d、那时 P = %#x（期望 0x66）、不再欠 %d", pub, waited, P[0], !nvn_be_xq_owed(&sy, NULL));
+    // ④b / ④c 欠着的栅栏，游戏随后 nvnSyncFinalize 并释放（#3265 / D-7S5W）：之后放行 parked 工作时，宿主只认活表，不得再写这块内存。
+    //   这里 Finalize 只做摘表（sync_unreg），不撤欠表——拦写靠的就是活表核代号（nvn_obj.h sync_publish_gen）。
+    //   ④b 块已被堆重用（+0 是空闲链加密指针）：一个字节都不动；④c 同一块又 Initialize 成新同步对象：旧欠账不得写到新对象上。
+    //   反证：sync_publish_gen 不核表 → ④b +4 被写 1；只核在表不核代号 → ④c 新对象 fenced 被写 1
+    for (int k = 0; k < 2; k++) {
+        static volatile uint32_t E4b; E4b = 0; nvn_be_event_gpu_recorded(&E4b);
+        static stream a4b, b4b; a4b.n = b4b.n = 0; wait_eq(&a4b, &E4b, 1); copy(&a4b, D, P, 64); end(&a4b); ev(&b4b, &E4b, 0, 1); end(&b4b);
+        stream *v4b[] = {&a4b}, *vb4b[] = {&b4b};
+        submit(&QA, v4b, 1);
+        static uint8_t blk[64] __attribute__((aligned(16))); memset(blk, 0xA5, sizeof blk); sync_t *dead = (sync_t *)(void *)blk;
+        memset(dead, 0, sizeof *dead); dead->magic = SYNC_MAGIC; sync_reg(dead);
+        const int owed_b = nvn_be_xq_fence(&QA, dead);
+        sync_unreg(dead);   // = nvnSyncFinalize 的摘表
+        if (!k) { memset(blk, 0xA5, sizeof blk); memcpy(blk, &(uint64_t){0x4077293255f21dd3ull}, 8); }   // 游戏释放、这块进了堆的空闲链（#3265 那一块的正确值）
+        else { memset(dead, 0, sizeof *dead); dead->magic = SYNC_MAGIC; sync_reg(dead); }                 // 同一块又分配成新同步对象并 Initialize
+        uint8_t want_b[64]; memcpy(want_b, blk, sizeof want_b);
+        const uint64_t d0 = __atomic_load_n(&g_sync_dropped[SYNC_SRC_XQ][k], __ATOMIC_RELAXED);
+        submit(&QB, vb4b, 1); const int ok_b = settle();
+        const int dropped = __atomic_load_n(&g_sync_dropped[SYNC_SRC_XQ][k], __ATOMIC_RELAXED) == d0 + 1;
+        VERIFY(owed_b && ok_b && dropped && memcmp(blk, want_b, sizeof blk) == 0,
+               "④%c Finalize 后%s，放行 parked 工作：曾欠 %d、做完 %d、拦下计数 +1 %d、那块内存没被写 %d（+4 = %#x，期望 %s；被写会成 1）",
+               k ? 'c' : 'b', k ? "同址又初始化成新对象" : "块被堆重用", owed_b, ok_b, dropped, memcmp(blk, want_b, sizeof blk) == 0,
+               *(uint32_t *)(void *)(blk + 4), k ? "0（新对象未围栏）" : "0x40772932 原样");
+        if (k) sync_unreg(dead);
+    }
     // ⑤ 互等（负对照）
     static volatile uint32_t EX, EY; EX = EY = 0; nvn_be_event_gpu_recorded(&EX); nvn_be_event_gpu_recorded(&EY);
     static stream a5, b5; a5.n = b5.n = 0; wait_eq(&a5, &EX, 1); ev(&a5, &EY, 0, 1); end(&a5); wait_eq(&b5, &EY, 1); ev(&b5, &EX, 0, 1); end(&b5);

@@ -557,6 +557,7 @@ void nvn_be_event_written(volatile uint32_t *val) { (void)val; }
 void nvn_be_event_gpu_recorded(volatile uint32_t *val) { (void)val; }
 void nvn_be_xq_flush(void *q, const char *why) { (void)q; (void)why; }
 int nvn_be_xq_fence(void *q, void *s) { (void)q; (void)s; return 0; }
+void nvn_be_xq_sync_forget(const void *s) { (void)s; }
 int nvn_be_xq_owed(const void *s, void **q) { (void)s; (void)q; return 0; }
 int nvn_be_xq_owed_wait(const void *s, uint64_t ns) { (void)s; (void)ns; return 1; }
 void nvn_be_xq_wait_queue(void *q, void *owner) { (void)q; (void)owner; }

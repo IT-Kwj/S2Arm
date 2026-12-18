@@ -25232,7 +25232,8 @@ void nvn_be_exec(const uint8_t *p) {
                 if (s && sync_ext(s, &ev, &v)) queue_wait_event(ev, v);
                 g_pkg_epoch++; g_dsp_game_bar = 1;   // what the other queue wrote before its fence is visible after the wait: packaged textures are checked again
                 PD("Y wait_sync cmd=%p sync=%p", p, (const void *)s); break; }
-            case OP_FENCE_SYNC: { sync_t *s; memcpy(&s, a, 8); uint64_t fv = g_fence + 1; sync_publish(s, g_xq_tgt && xq2_on() ? fv | NVN_FENCE_SOLO : fv);   // the fence value this submission (segment) commits with
+            case OP_FENCE_SYNC: { sync_t *s; uint64_t sg; memcpy(&s, a, 8); memcpy(&sg, a + 8, 8); uint64_t fv = g_fence + 1;
+                sync_publish_gen(s, (uint32_t)sg, g_xq_tgt && xq2_on() ? fv | NVN_FENCE_SOLO : fv, NULL, 0, SYNC_SRC_MTL);   // 录时代号对不上（已 Finalize / 同址重新初始化）不写（nvn_obj.h）;   // the fence value this submission (segment) commits with
                 PD("Y fence_sync cmd=%p sync=%p fence=%llu", p, (void *)s, (unsigned long long)fv); break; }
             case OP_RESET_COUNTER: { uint64_t t; memcpy(&t, a, 8); g_cnt_reset[t & 31]++; PD("Q reset type=%llu cmd=%p", (unsigned long long)t, p);
                 if (t == NVN_COUNTER_TYPE_SAMPLES_PASSED) {
