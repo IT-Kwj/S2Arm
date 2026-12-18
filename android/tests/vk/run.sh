@@ -20,7 +20,8 @@
 #   S2A_LAVAPIPE_ICD   指定 lavapipe ICD json（默认找 ~/.local / /usr/share/vulkan/icd.d）
 #   S2A_VK_LAYER_DIR   指定 validation 层目录（默认找 ~/.local / /usr/share/vulkan/explicit_layer.d）
 #   S2A_VK_PART        默认档只跑一部分（模拟机型档分片用，见 sim_tiers.sh）：main = 除独立夹具外的全部；
-#                      fixtures:<k>/<n> = 独立夹具里序号 % n == k 的那些。main 与 n 份 fixtures 合起来恰好是整个默认档。不设 = 全跑
+#                      fixtures:<k>/<n> = 独立夹具按实测耗时装箱分成 n 份里的第 k 份（fixture_times.tsv，见 vk_fixture_shard）。
+#                      main 与 n 份 fixtures 合起来恰好是整个默认档。不设 = 全跑
 # 没装 lavapipe / validation 时不静默跳过（#784）：macOS 一律、Linux 宿主缺原生工具时进共享离线容器（tests/vulkan/），
 # 容器也没准备好才退出码 2（红）。
 # 默认档先在宿主跑真编译器链（android/tests/gs_compiler_chain_test.py → build/696-real-compiler）再跑后端用例。链要 dotnet
@@ -39,12 +40,23 @@ if [ -n "$vk_part" ] && [ "$vk_part" != main ] && ! { [[ "$vk_part" =~ ^fixtures
     echo "S2A_VK_PART 要写成 main 或 fixtures:<k>/<n>（0 <= k < n）：${vk_part}" >&2; exit 64
 fi
 vk_fixtures=()   # 本次默认档要跑的独立夹具（文件路径）
+# 独立夹具分片：按实测耗时装箱（最长先放、每个放进当前最轻的一份；同耗时按名字，结果只由名单和用时表定）。
+#   原先按序号 % n 分：12-17 CI 一份分到的重夹具占全部用时的一半，十五档串行撞 40 分钟被掐，别的份只跑 7–12 分钟。
+#   用时表 fixture_times.tsv 由 fixture_times.py 从 CI 日志的「夹具用时表｜」行生成；表里没有的（新夹具）按表内中位数算。
+vk_fixture_shard() {   # vk_fixture_shard <k> <n>：读标准输入的夹具名（每行一个），打出第 k 份的名字
+    local tbl="$repo/android/tests/vk/fixture_times.tsv"
+    awk -F '\t' -v tbl="$tbl" 'BEGIN { while ((getline l < tbl) > 0) { if (l ~ /^#/ || l == "") continue; split(l, a, "\t"); t[a[1]] = a[2] + 0; v[++nv] = a[2] + 0 }
+            for (i = 2; i <= nv; i++) { x = v[i]; for (j = i - 1; j >= 1 && v[j] > x; j--) v[j + 1] = v[j]; v[j + 1] = x }
+            med = nv ? v[int((nv + 1) / 2)] : 1 }
+         { print (($1 in t) ? t[$1] : med) "\t" $1 }' | LC_ALL=C sort -t "$(printf '\t')" -k1,1nr -k2,2 |
+    awk -F '\t' -v k="$1" -v n="$2" '{ b = 0; for (i = 1; i < n; i++) if (load[i] < load[b]) b = i; load[b] += $1; if (b == k) print $2 }'
+}
 if [ "$vk_part" != main ]; then
-    i=0
-    for f in "$repo"/android/tests/vk/standalone/*.sh; do
-        if [ -z "$vk_part" ] || [ $((i % ${vk_part#*/})) -eq "$(p=${vk_part#*:}; echo "${p%/*}")" ]; then vk_fixtures+=("$f"); fi
-        i=$((i + 1))
-    done
+    if [ -z "$vk_part" ]; then vk_fixtures=("$repo"/android/tests/vk/standalone/*.sh)
+    else
+        p=${vk_part#*:}; mine=" $(for f in "$repo"/android/tests/vk/standalone/*.sh; do b=${f##*/}; echo "${b%.sh}"; done | vk_fixture_shard "${p%/*}" "${p#*/}" | tr '\n' ' ')"
+        for f in "$repo"/android/tests/vk/standalone/*.sh; do b=${f##*/}; case "$mine" in *" ${b%.sh} "*) vk_fixtures+=("$f") ;; esac; done
+    fi
 fi
 part_main() { case "$vk_part" in fixtures:*) return 1 ;; esac; }   # 本次默认档含主套件
 part_has() { case " ${vk_fixtures[*]-} " in *"/standalone/$1.sh "*) return 0 ;; esac; return 1; }   # 本次默认档含这个独立夹具
