@@ -403,15 +403,17 @@ class BudgetTests(unittest.TestCase):
         base = 'run/s2arm/cache/direct/0100000000000000/store/'
         entry = self.put(base + 'dshb/ab/ab' + '0' * 62 + '.e')
         cpso = self.put(base + 'cpso/ab/ab' + '3' * 62 + '.e')   # compute pipeline archive cache (graphics/tools/direct/cs_pipelines.py), same layout
+        timed = self.put(base + 'cpso/ab/ab' + '4' * 62 + '.t')   # its timeout record (12-18), reclaimable the same way
         shard = self.put(base + 'cd.pack')
         misfiled = self.put(base + 'dshb/ef/ab' + '1' * 62 + '.e')
         other = self.put(base + 'dshb/ab/ab' + '2' * 62 + '.metallib')
+        dshb_t = self.put(base + 'dshb/ab/ab' + '5' * 62 + '.t')   # timeout records live only under cpso/
         os.utime(self.private / base, (1, 1))
         newer = self.direct('0100000000000001', key='c', age=-1)   # the newer title holds the single protected slot
         result = self.trim(0, keep_titles=1)
-        self.assertFalse(entry.exists() or shard.exists() or cpso.exists())
-        self.assertTrue(misfiled.exists() and other.exists() and newer.exists())
-        self.assertEqual(result['removedEntries'], 3)
+        self.assertFalse(entry.exists() or shard.exists() or cpso.exists() or timed.exists())
+        self.assertTrue(misfiled.exists() and other.exists() and newer.exists() and dshb_t.exists())
+        self.assertEqual(result['removedEntries'], 4)
 
     def test_successful_title_is_hot_even_when_dmsh_did_not_touch_entries(self):
         from cache_retention import trim

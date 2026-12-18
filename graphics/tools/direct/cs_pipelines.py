@@ -20,6 +20,8 @@
 #   store/cpso/ 下时由直连缓存回收认得、按最近使用淘汰）。命中刷新修改时间。
 # 按内存放行（MemGate，12-18）：路数照旧按核数开线程，每份 metal-tt 开编前按输入位码估它要的内存，在编估值之和不超预算才放行；实测超估值的回写系数。
 #   base_pipelines.py 同一套（从这里引用）。
+# 超时记账（12-18）：同一缓存键编满 TT_TIMEOUT 被杀的，在缓存条目旁写 <键>.t（内容 = 当时的上限秒数）；下次同输入、同工具版本、上限不比当时长就不再起 metal-tt，
+#   这支不随包、设备上首遇现编，打一行黄（一款大型 3D 游戏十几对大片元每次出包各白等 600 秒）。上限放宽后旧标记不算、重新编。
 # 输出：标准输出最后一行一句读数；有支编不出 → 照出其余、退出 3（调用方打黄）；参数 / 库读不了 → 退出 1。
 import argparse
 import atexit
@@ -363,6 +365,20 @@ FIT = {'base': (160.0, 5632.0), 'cs': (160.0, 5632.0)}   # 种类 → (底数 MB
 _PEAK = threading.local()   # 本线程上一次 _run_tt 的子树峰值常驻（MB）；None = 量不到（Windows）
 
 
+def tt_timed_out(cf):
+    """缓存条目 cf 同键上次编满上限被杀、且当时的上限不比现在短 → True（这次不再编）；没给缓存 / 没标记 / 读不了 → False"""
+    if not cf: return False
+    try: return int(cf.with_suffix('.t').read_text()) >= TT_TIMEOUT
+    except (OSError, ValueError): return False
+
+
+def mark_timeout(cf):
+    """cf 同键这次编满上限被杀：写 <键>.t，内容是这次的上限秒数（原子换入）；没给缓存不记"""
+    if not cf: return
+    t = cf.with_suffix('.t'); t.parent.mkdir(parents=True, exist_ok=True)
+    tmp = t.with_name(f'{t.name}.tmp{os.getpid()}.{threading.get_ident()}'); tmp.write_text(str(TT_TIMEOUT)); os.replace(tmp, t)
+
+
 def mem_budget_mb():
     try:
         v = int(os.environ.get('S2A_PSO_MEM_MB') or 0)
@@ -523,14 +539,14 @@ def main():
                 jobs.append((k, 's' + sh, fn, None))
         tv = ['-arch'] * (2 * len(archs)); tv[1::2] = archs
         flag = f'-{a.plat}-version-min'
-        stat, mu = {'hit': 0, 'built': 0, 'whole': 0, 'fail': []}, threading.Lock()
+        stat, mu = {'hit': 0, 'built': 0, 'whole': 0, 'fail': [], 'skip': []}, threading.Lock()
         gate = MemGate('cs', a.cache)
         nb = lambda job: len(job[3]) if job[3] else lib.records[int(job[0], 16), 0][2]   # 交给 metal-tt 的位码：单函数模块，取不出就整段
         jobs.sort(key=lambda job: gate.est(nb(job)))   # 小的先编、大的排后：大的扎堆时按预算错开，小的不被它们挡住
 
         def note(k, v):
             with mu:
-                if k == 'fail': stat[k].append(v)
+                if k in ('fail', 'skip'): stat[k].append(v)
                 else: stat[k] += 1
 
         def single(k, fn, h):
@@ -559,6 +575,8 @@ def main():
                 libf = segs[sh]; note('whole', 1)
                 ck = hashlib.sha256('\n'.join([FORMAT, 's' + sh, fn, a.plat, str(a.os), ' '.join(archs), ttver]).encode()).hexdigest()
                 cf = a.cache / ck[:2] / f'{ck}.e' if a.cache else None
+            if tt_timed_out(cf):
+                os.utime(cf.with_suffix('.t')); note('skip', k); return
             script = work / f'{k}.mtlp-json'
             script.write_text(json.dumps({'generator': 'MetalFramework', 'version': [0, 1, 0],
                                           'libraries': {'paths': [{'label': 'L', 'path': libf.name if WIN else str(libf)}]},
@@ -568,6 +586,7 @@ def main():
                 rc, text = gate.run(libf.stat().st_size, lambda: run_tt(argv0 + tv + [flag, f'{a.os}.0', str(script), '-o', str(tmp)], env, work / f'{k}.log'))
                 if rc == 0 or n == 5 or 'No available translator' not in text: break
                 time.sleep(0.2 * (n + 1) + random.random() * 0.2)
+            if rc == 124: mark_timeout(cf)
             if rc or not tmp.is_file() or not tmp.stat().st_size:
                 note('fail', (k, rc, text.strip().splitlines()[-1][:160] if text.strip() else '无输出')); return
             if cf:
@@ -581,16 +600,18 @@ def main():
         shutil.rmtree(work, ignore_errors=True)
     files = [a.out / f'{ckey(k)}.metalarchive' for k in keys]
     size = sum(p.stat().st_size for p in files if p.is_file())
-    ok = len(keys) - len(stat['fail'])
+    ok = len(keys) - len(stat['fail']) - len(stat['skip'])
     if TOOL_STOP.is_set():   # 工具级：只报一句，不逐支列
         print(f'【黄】计算管线这一步停了：这台的 Metal 工具出不了 {a.plat} {a.os}.0 这个目标（{TOOL_WHY[0] if TOOL_WHY else "?"}），其余 {len(stat["fail"]) - 1} 支没再试', file=sys.stderr)
     for x in gate.line('计算管线'):
         print(x, file=sys.stderr if x.startswith('【黄】') else sys.stdout)
+    if stat['skip']:
+        print(f'【黄】计算管线 {len(stat["skip"])} 支同输入、同工具版本上次编满 {TT_TIMEOUT} 秒被杀，这次不再编（不随包，设备上首遇现编）：{" ".join(sorted(stat["skip"])[:8])}', file=sys.stderr)
     for k, rc, why in ([] if TOOL_STOP.is_set() else stat['fail'][:8]):
         print(f'【黄】计算管线 {k} 没编成（metal-tt 退出 {rc}）：{why}', file=sys.stderr)
     print(f'计算管线归档：计算着色器 {len(keys)} 支（表里有、库里缺 {nolib} 支不算），出 {ok} 支（缓存命中 {stat["hit"]}、现编 {stat["built"]}，其中按整段库出 {stat["whole"]}）、'
-          f'失败 {len(stat["fail"])} 支；{a.plat} {a.os}.0 × {len(archs)} 个架构（{" ".join(archs)}）；共 {size} 字节，每支 {size // ok if ok else 0} 字节')
-    return 3 if stat['fail'] else 0
+          f'失败 {len(stat["fail"])} 支' + (f'、上次超时跳过 {len(stat["skip"])} 支' if stat['skip'] else '') + '；' f'{a.plat} {a.os}.0 × {len(archs)} 个架构（{" ".join(archs)}）；共 {size} 字节，每支 {size // ok if ok else 0} 字节')
+    return 3 if stat['fail'] or stat['skip'] else 0
 
 
 if __name__ == '__main__':
