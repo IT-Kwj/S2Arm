@@ -42,9 +42,8 @@ static int g_fail, g_checks;
 //   红不红看后面用例的地址落在哪——linear_rt / t_mirror_cap 那次 14 项偶发红（地址随机 16 KB 相位）就是这么来的。
 //   本文件（含 .inc）对池登记 / 注销的四个入口经宏记一本账；main 里每个用例都经 CASE() 调，收尾按账注销本用例没注销的登记
 //   （漏下去不会再盖到后面的用例），并且：
-//   - 用例有遗留登记 → 报红点名，除非它在下面的豁免表里
+//   - 用例有遗留登记 → 报红点名（12-18 上线时 24 个用例有遗留，已逐个改成用例自己注销，没有豁免）
 //   - 注销完池表还不空（账外登记：生产代码代登记等）→ 报红点名
-//   - 豁免表里的用例跑过却已不遗留 → 报红，提示从表里删掉
 static void (*const tp_real_add)(const void *, uint64_t) = nvn_be_pool_add;
 static void (*const tp_real_del)(const void *) = nvn_be_pool_del;
 static void (*const tp_real_add_obj)(const void *, const void *, uint64_t) = nvn_be_pool_add_obj;
@@ -70,37 +69,7 @@ static void tp_del_obj(const void *own, const void *mem) { tp_forget(own, mem); 
 #define nvn_be_pool_del tp_del
 #define nvn_be_pool_add_obj tp_add_obj
 #define nvn_be_pool_del_obj tp_del_obj
-// 豁免表：框架上线时已有遗留登记的用例，待逐个修（修好一个删一行）。只许删、不许加：pool_scope_test.py 按冻结名单核
-static const char *const g_tp_exempt[] = {
-    "t_buf_mirror_fail_once",
-    "t_mirror_on_demand",
-    "t_mirror_no_switch",
-    "t_cbuf_device_range",
-    "t_draw",
-    "t_gs_dirty_and_topology",
-    "t_gs_bind",
-    "t_tessellation",
-    "t_ub_fill_async",
-    "t_ub_fill_steal_all",
-    "t_ub_fill_hot_predictor",
-    "t_storage_sync_before_pass",
-    "t_vtx_store_war",
-    "t_stage_dropped_clears_binds",
-    "t_sbuf_window",
-    "t_sbuf_past_pool_end",
-    "t_ubo_texture",
-    "t_ubo_const_sampler",
-    "t_cs_ubo_const_sampler",
-    "t_const_sampler_default_sites",
-    "t_ubo_texture_unregistered",
-    "t_bind_reuse",
-    "t_misc_fast",
-    "t_graphics_cbuf_prep_before_pass",
-};
-enum { TP_NEXEMPT = (int)(sizeof g_tp_exempt / sizeof g_tp_exempt[0]) };
-static unsigned char g_tp_exempt_ran[TP_NEXEMPT], g_tp_exempt_leaked[TP_NEXEMPT];
-static int tp_exempt_index(const char *name) { for (int i = 0; i < TP_NEXEMPT; i++) if (!strcmp(g_tp_exempt[i], name)) return i; return -1; }
-static void tp_case_end(const char *name) {   // 用例收尾：按账注销本用例漏下的登记；豁免表外漏了就报红点名
+static void tp_case_end(const char *name) {   // 用例收尾：按账注销本用例漏下的登记，漏了就报红点名
     int n = 0;
     for (;;) {
         pthread_mutex_lock(&g_tp_mu);
@@ -110,27 +79,14 @@ static void tp_case_end(const char *name) {   // 用例收尾：按账注销本�
         if (e.own) tp_real_del_obj(e.own, e.mem); else tp_real_del(e.mem);
         n++;
     }
-    const int x = tp_exempt_index(name);
-    if (x >= 0) { g_tp_exempt_ran[x] = 1; if (n) g_tp_exempt_leaked[x] = 1; }
-    else {
-        if (n) printf("【红】用例 %s 收尾时还有 %d 条池登记没注销（用例自己注销；框架已代为注销，免得盖到后面的用例）\n", name, n);
-        CHECK(n == 0);
-    }
+    if (n) printf("【红】用例 %s 收尾时还有 %d 条池登记没注销（用例自己注销；框架已代为注销，免得盖到后面的用例）\n", name, n);
+    CHECK(n == 0);
     const int left = rp_pool_count();
     if (left) printf("【红】用例 %s 收尾后池表还剩 %d 条登记（不在本文件的池登记账上，框架注销不了）\n", name, left);
     CHECK(left == 0);
 }
-static void tp_exempt_report(void) {   // 跑完：豁免表里跑过却已不遗留的用例 → 红（修好了就从表里删）
-    int left = 0;
-    for (int i = 0; i < TP_NEXEMPT; i++) {
-        if (g_tp_exempt_leaked[i]) left++;
-        if (g_tp_exempt_ran[i] && !g_tp_exempt_leaked[i]) printf("【红】豁免表里的用例 %s 已不再遗留池登记：从 g_tp_exempt 删掉这一行\n", g_tp_exempt[i]);
-        CHECK(!g_tp_exempt_ran[i] || g_tp_exempt_leaked[i]);
-    }
-    printf("池登记豁免表：%d 个用例，本次跑到且仍遗留 %d 个（待逐个修）\n", TP_NEXEMPT, left);
-}
 #define CASE(f, ...) do { f(__VA_ARGS__); tp_case_end(#f); } while (0)   // main 里每个用例都经它调：调完即收尾
-// 框架自己的探针用例：登记一块、注销一块（pool_scope_test.py 在它上面造漏删、造豁免，核框架报红点名）
+// 框架自己的探针用例：登记一块、注销一块（pool_scope_test.py 在它上面造漏删，核框架报红点名）
 static void t_pool_scope_probe(void) {
     static _Alignas(4096) uint8_t m[4096];
     nvn_be_pool_add(m, sizeof m);
@@ -5277,6 +5233,7 @@ static void t_buf_mirror_fail_once(void) {   // 池镜像建不出来：同一�
     CHECK(rp_buf_resolve(&g_fake_cmd, base + 64, 16, &b, &o) == 1 && b && o == 64);   // 同一地址重新使用：重试并建成
     CHECK(g_buf_creates - c0 == 2);
     nvn_be_shutdown_session();
+    nvn_be_pool_del(g_pmem);   // 用例自己注销（原来漏删，靠框架代注销）
 }
 #ifdef S2A_TEST_SHADOW_IC
 uint64_t rp_test_shadow_map_reads(void);
@@ -7708,6 +7665,7 @@ static void t_gs_dirty_and_topology(void) {
     }
     CHECK(nvn_unimpl_count("draw", "geometry_topology_unimplemented") == 0);
     g_snap_prog = NULL; pass_fresh();
+    nvn_be_pool_del(g_pmem);   // 用例自己注销（原来漏删，靠框架代注销）
 }
 // 不同阶段同槽的三个 UBO 有不同哨兵；只重绑 GS 后检查对应阶段与管线。
 static void t_gs_bind(void) {
@@ -7734,6 +7692,7 @@ static void t_gs_bind(void) {
         CHECK(g_fb[st][0].u.b.len == 64 && g_arena[g_fb[st][0].u.b.off] == expected);
     } else CHECK(0);
     g_snap_prog = NULL; pass_fresh();
+    nvn_be_pool_del(g_pmem);   // 用例自己注销（原来漏删，靠框架代注销）
 }
 // 曲面细分（TCS / TES / PATCHES）：缺能力、缺配对阶段、非 PATCHES 拓扑、patch_size 超设备上限各具名跳过；
 // 能力齐备时 PATCHES + OP_SET_PATCH_SIZE + TCS/TES UBO 绑定与脏位重解析全部打通。
@@ -7807,6 +7766,7 @@ static void t_tessellation(void) {
     CHECK(g_gdraws == 2 && nvn_unimpl_count("draw", "incomplete_tessellation_stages") == 1);
 
     g_caps_extra = 0; g_caps_max_patch = 0; g_snap_prog = NULL; pass_fresh();
+    nvn_be_pool_del(g_pmem);   // 用例自己注销（原来漏删，靠框架代注销）
 }
 // 常量缓冲暂存交后端异步填（rp_draw.c alloc_fill）：替身挂起填充、到等 / 代拷 / 提交才拷。
 // 第一笔绑 A（512 字节，全 0x11）→ OP_UPDATE_UB 改 A 头 8 字节为 0xB2：改之前第一笔的填充必须已做完，所以第一片拷到的是 0x11；
@@ -7850,6 +7810,7 @@ static void ub_fill_async_run(int steal) {
         CHECK(g_nfb[1] == 1 && g_fb[1][0].u.b.len == 512 && g_arena + g_fb[1][0].u.b.off == g_fill_log[1].d);
     }
     g_snap_prog = NULL; g_flag_ub_steal = -1; pass_fresh();
+    nvn_be_pool_del(g_pmem);   // 用例自己注销（原来漏删，靠框架代注销）
 }
 static void t_ub_fill_async(void) { ub_fill_async_run(0); ub_fill_async_run(1); }
 // 代拷要管每一笔相交的，不只最新那笔：三笔挂着的填充 F1 = [A, A+512)、F2 = [A+256, A+768)、F3 = [B, B+512)（B = A + 2 KB，不相交），
@@ -7886,6 +7847,7 @@ static void t_ub_fill_steal_all(void) {
     }
     CHECK(g_pmem[PG + 300] == 0xB2);
     g_snap_prog = NULL; g_flag_ub_steal = -1; pass_fresh();
+    nvn_be_pool_del(g_pmem);   // 用例自己注销（原来漏删，靠框架代注销）
 }
 // 绑定脏位拆细（rp_state.c rp_bind_dirty）：常量缓冲只换地址、推送常量，不影响选程序（input_sig 只看槽有没有绑），只要重发绑定。
 //   场景：同一程序，片元阶段 0 号常量缓冲依次绑 A / B / C 三块（内容 0x11 / 0x22 / 0x33），每次换地址后一笔，第二、三笔前各推一次推送常量。
@@ -7972,6 +7934,7 @@ static void ub_fill_hot_run(int ub_opt) {
     }
     CHECK(g_pmem[PG + 0] == 0xA1 && g_pmem[PG + 8] == 0xA2 && g_pmem[PG + 16] == 0xA3 && g_pmem[PG + 24] == 0xA4);
     g_snap_prog = NULL; g_flag_ub_steal = -1; g_flag_ub_opt = -1; pass_fresh();
+    nvn_be_pool_del(g_pmem);   // 用例自己注销（原来漏删，靠框架代注销）
 }
 static void t_ub_fill_hot_predictor(void) { ub_fill_hot_run(1); ub_fill_hot_run(0); }
 // 上一笔的程序有片元阶段并带一条绑定，这一笔换成只有顶点阶段的程序：片元阶段要收到一次零条的绑定（清掉旧的），
@@ -8000,6 +7963,7 @@ static void t_stage_dropped_clears_binds(void) {
     CHECK(g_bind_calls[NVN_GPU_SH_FS] == fs_calls + 1 && g_nfb[NVN_GPU_SH_FS] == 0);
     g_fprog.sh[1] = &g_fsh[1];
     g_snap_prog = NULL; pass_fresh();
+    nvn_be_pool_del(g_pmem);   // 用例自己注销（原来漏删，靠框架代注销）
 }
 // 绘制要绑的存储缓冲，同一次提交里第二次同步时要录成传输、结束通道：必须发生在开通道之前，
 // 不能在设了管线之后、发绑定的途中把通道结束掉（真后端随后收到通道外的绑定，置粘滞、整段作废；#697 Mali 真机）。
@@ -8068,6 +8032,7 @@ static void t_storage_sync_before_pass(void) {
     CHECK(g_bind_outside == 0 && g_draw_outside == 0);            // 每一次图形绑定、每一笔绘制都在通道里
     CHECK(nvn_unimpl_count("draw", "storage_buffer_unresolved") == 0);
     g_pg_tracked = tracked; pass_fresh();
+    nvn_be_pool_del(g_pmem);   // 用例自己注销（原来漏删，靠框架代注销）
 }
 // A buffer texture reads the registered pool range directly, with no sampler.
 // A second untracked use must synchronize before its render pass is reopened.
@@ -8417,6 +8382,7 @@ static void t_sbuf_window(void) {
     CHECK(nvn_unimpl_count("draw", "storage_buffer_window_clamped") == want_cl + 1);
     CHECK(nvn_unimpl_count("draw", "storage_buffer_unresolved") == 0 && nvn_unimpl_count("draw", "storage_buffer_offset_unaligned") == unaligned0 + 1);
     g_caps_min_ssbo = 0; g_caps_max_ssbo = 0; rp_draw_reset(); pass_fresh();
+    nvn_be_pool_del(g_pmem);   // 用例自己注销（原来漏删，靠框架代注销）
 }
 // 存储缓冲的长度伸出所在池的池尾（真机：4096 字节的池里偏移 2560 处绑 1872 字节）：窗口夹到池尾照画，具名记账
 //   storage_buffer_past_pool_end_clamped；不是范围上限那一条（storage_buffer_window_clamped 不动）。
@@ -8479,6 +8445,7 @@ static void t_sbuf_past_pool_end(void) {
     CHECK(g_gdraws == d0 && nvn_unimpl_count("draw", "storage_buffer_unresolved") == un0 + 1);
     CHECK(nvn_unimpl_count("draw", "storage_buffer_past_pool_end_clamped") == pe0 + 5 && nvn_unimpl_count("draw", "storage_buffer_window_clamped") == cl0);
     g_caps_min_ssbo = 0; g_caps_max_ssbo = 0; rp_draw_reset(); pass_fresh();
+    nvn_be_pool_del(g_pmem);   // 用例自己注销（原来漏删，靠框架代注销）
 }
 static void q_counter(stream *s, uint32_t op, uint64_t type, uint64_t *dst) { uint8_t *r = put(s, op, 16); uint64_t ad = (uint64_t)(uintptr_t)dst; memcpy(r, &type, 8); memcpy(r + 8, &ad, 8); }
 
@@ -9690,6 +9657,7 @@ static void vsw_run(const char *seq, int *passes, uint64_t *cuts, uint32_t *bar_
     *passes = g_npd; *cuts = pfc[RP_PERF_P_CUT_VSW]; *bar_bits = g_barrier_bits; *bar_at = g_barrier_at; *draws = g_gdraws;
     CHECK(nvn_unimpl_kinds() == 0);
     memset(rp_S.ssbo, 0, sizeof rp_S.ssbo);
+    nvn_be_pool_del(g_pmem);   // 用例自己注销（原来漏删，靠框架代注销）
 }
 static void t_vtx_store_war(void) {
     static const struct { const char *seq; int passes; uint64_t cuts; } t[] = {
@@ -11136,6 +11104,7 @@ static void t_mirror_on_demand(void) {
     fake_complete(NVN_GPU_DONE_OK);
     g_flag_finish_lag = g_buf_cpu_auto = 0;
     pass_fresh();
+    nvn_be_pool_del(g_pmem);   // 用例自己注销（原来漏删，靠框架代注销）
 }
 
 static void t_mirror_no_switch(void) {
@@ -11166,6 +11135,7 @@ static void t_mirror_no_switch(void) {
         fake_complete(NVN_GPU_DONE_OK);
         g_buf_cpu_auto = 0;
         pass_fresh();
+        nvn_be_pool_del(g_pmem);   // 用例自己注销（原来漏删，靠框架代注销）
     }
 }
 
@@ -11361,6 +11331,7 @@ static void t_cbuf_device_range(void) {
     g_caps_max_ubo = 0;
     g_arena_used = 0;
     pass_fresh();
+    nvn_be_pool_del(g_cbig);   // 用例自己注销（原来漏删，靠框架代注销）
 }
 
 // #1022 / #697：计算派发写了池里一段（还没落地）之后，同一次提交里 CPU 改 / 拷游戏内存的三条命令和常量缓冲读取要按 GPU 顺序看到它。
@@ -12898,6 +12869,7 @@ static void t_draw_mdi(void) {
     }
     end(&n); submit1(&n); fake_complete(NVN_GPU_DONE_OK);
     CHECK(g_gdraws == d0 + 3 && nvn_unimpl_count("draw", "indirect_count_unsupported") == unsupported0 + 1 && nvn_unimpl_count("draw", "indirect_count_no_device_support") == nd0);
+    nvn_be_pool_del(g_pmem);   // 注销本函数自己那次登记（t_draw 里那次由 t_draw 收尾注销；原来漏删，靠框架代注销）
 }
 
 // 间接绘制的 base instance 拷贝只给读 c0 + 0x644 的阶段（rp_prog.binst_unread 位 = 编译器 c0Reads 证明不读）。
@@ -13559,6 +13531,7 @@ static void t_bind_reuse(void) {   // 按脏位少发绑定：没变的阶段不
     memset(g_bind_calls, 0, sizeof g_bind_calls);
     submit1(&t); fake_complete(NVN_GPU_DONE_OK);
     CHECK(g_gdraws == 6 && g_bind_calls[0] == 1 && g_bind_calls[1] == 1);
+    nvn_be_pool_del(g_pmem);   // 用例自己注销（原来漏删，靠框架代注销）
 }
 
 // 部分沿用（nvk_bind_part）：只换常量缓冲地址的笔，没变的项沿用、变了的重做。期望手算，三档（T_BIND_PART=0/1/2）一样：
@@ -14009,6 +13982,7 @@ static void t_ubo_texture(void) {
           nvn_unimpl_count("tex", "filter_unsupported_fmt_0x25") == 1);
     g_caps_nofilter = ~0u;
     nvn_be_tex_release(&t7); nvn_be_tex_release(&t8); pass_fresh();
+    nvn_be_pool_del(g_pmem);   // 用例自己注销（原来漏删，靠框架代注销）
 }
 
 // #1594 片 3：类型 3 句柄、贴图字在游戏常量缓冲里（NVN_RB_TEXU）+ 采样器是着色器里的立即数池下标（usrc 表项 SAMPI + samp_pool = 1）。
@@ -14125,6 +14099,7 @@ static void t_ubo_const_sampler(void) {
     CHECK(g_gdraws == fail_draws0 + 1 && g_fb[1][0].u.ts.samp && g_fb[1][0].u.ts.samp->x == 5 && g_fb[1][0].u.ts.samp != rp_sampler_for_query() && rp_const_samp_default_count() == fail_csd0);
     rp_S.samp_base = 0;
     nvn_be_tex_release(&t7); nvn_be_tex_release(&t8); pass_fresh();
+    nvn_be_pool_del(g_pmem);   // 用例自己注销（原来漏删，靠框架代注销）
 }
 
 // #1594 片 10：计算阶段、贴图字在游戏常量缓冲里的类型 3 句柄（NVN_RB_TEXU + usrc 表项 SAMPI / samp_pool = 1）。合同同 t_ubo_const_sampler（图形阶段）：
@@ -14241,6 +14216,7 @@ static void t_cs_ubo_const_sampler(void) {
     CHECK(g_ndisp == nd_unb + 1 && g_cb[0].u.ts.view && g_cb[0].u.ts.view->of->d.d.width == 1 && g_cb[0].u.ts.view->of->d.d.format == NVN_FORMAT_RGBA8 && rp_ubo_zero_count() == uz0 + 1);
     nvn_be_set_tex_pool_n(0);
     nvn_be_tex_release(&t7); nvn_be_tex_release(&t8); pass_fresh();
+    nvn_be_pool_del(g_pmem);   // 用例自己注销（原来漏删，靠框架代注销）
 }
 
 // #1594 片 6：类型 3 句柄的采样器号没登记 = Ryujinx 的空采样器（SamplerPool.Get 对 (uint)id >= Items.Length 给 null、池内没写过的号读出全零描述符；
@@ -14341,6 +14317,7 @@ static void t_const_sampler_default_sites(void) {
     CHECK(g_csd_lines == 1 && strstr(g_csd_line, "采样器号 3（登记号 8，采样器池起点 5、容量 64）"));
     rp_S.samp_base = 0; rp_S.samp_pool_n = 0;
     nvn_be_tex_release(&t7); pass_fresh();
+    nvn_be_pool_del(g_pmem);   // 用例自己注销（原来漏删，靠框架代注销）
 }
 
 // 片 6 的射程：Ryujinx 的「空采样器」口径（号没登记 → 绑默认采样器、整笔照画）各采样器来源同一口径——组合句柄（句柄高 12 位 = 采样器号，图形）、
@@ -14478,6 +14455,7 @@ static void t_ubo_texture_unregistered(void) {
     CHECK(rp_view_by_ubo_handle_decl(1048575, NVN_TEXTURE_TARGET_2D + 1, 0, &g_fake_cmd, NULL) != NULL && rp_ubo_zero_count() == 1 && g_ubo_zero_lines == 1);
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
     nvn_be_set_tex_pool_n(0); res_fresh(); pass_fresh();
+    nvn_be_pool_del(g_pmem);   // 用例自己注销（原来漏删，靠框架代注销）
 }
 
 // Registered views must obey the same encode-window lifetime as cached attachment
@@ -15169,9 +15147,10 @@ static void t_graphics_cbuf_prep_before_pass(void) {
         g_block_buf_resolve = 0;
         fake_complete(NVN_GPU_DONE_OK);
         CHECK(nvn_unimpl_count("draw", "uniform_gpu_pending_unprepared") == 1);   // 具名记账：图形阶段不现场解析
-        CHECK(g_bind_outside == 0 && g_draw_outside == 0); }
+        CHECK(g_bind_outside == 0 && g_draw_outside == 0); nvn_be_pool_del(g_pmem); }   // 登记到本块结束（原来漏删，靠框架代注销）
 
     g_snap_prog = NULL; pass_fresh();
+    nvn_be_pool_del(g_pmem);   // 登记到本块结束（原来漏删，靠框架代注销）
 }
 
 
@@ -15586,7 +15565,9 @@ static void t_misc_fast(void) {
                 rp_perf_take(pf1);
                 ibuf_got[mode][3] = g_last_da.ibuf; ioff_got[mode][3] = g_last_da.ioff;
                 CHECK(pf1[RP_PERF_RES_N] >= 1);
+                nvn_be_pool_del(g_pmem);   // 登记到本块结束（原来漏删，靠框架代注销）
             }
+            nvn_be_pool_del(g_pmem);   // 登记到本块结束（原来漏删，靠框架代注销）
         }
         // mode=0 3 笔全解析（至少 3 次）；mode=1 第 2/3 笔命中同环境精确/子区间复用（解析数严格减少），偏移逐字节一致
         CHECK(res_n[0] >= 3 && res_n[1] < res_n[0]);
@@ -16172,7 +16153,7 @@ int main(int argc, char **argv) {
         return g_fail != 0;
     }
     if (argc == 2 && !strcmp(argv[1], "--settle-timing")) { g_rs_timing = 1; t_report_settle(); printf("report settle timing: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }   // 只能按墙钟判的那两条（门禁 nvn_timing 步）
-    if (argc == 2 && !strcmp(argv[1], "--pool-scope")) { CASE(t_pool_scope_probe); tp_exempt_report(); printf("pool scope: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
+    if (argc == 2 && !strcmp(argv[1], "--pool-scope")) { CASE(t_pool_scope_probe); printf("pool scope: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc == 2 && !strcmp(argv[1], "--park-byres")) { t_park_byres(); printf("park byres: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }   // 变异负对照只跑这一例（park_byres_mutation_test.py）
     if (argc == 2 && !strcmp(argv[1], "--alias-pool-index")) {
         t_alias_pool_index();
@@ -16634,7 +16615,6 @@ int main(int argc, char **argv) {
     printf("渲染区域不变式：局部通道里核了 %d 笔绘制 / 清除，越界 %d 次\n", g_area_checked, g_area_escape);
     CHECK(g_area_escape == 0);
     tp_case_end("main 收尾");
-    tp_exempt_report();
     printf("t_nvn_replay：%d 项检查，%d 项红\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }
