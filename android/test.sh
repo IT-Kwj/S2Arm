@@ -385,8 +385,8 @@ s2a_gate_step "$PY" "$android_dir/native/jni_abi.py" "$android_dir/app/src/main/
 s2a_gate_step "${CC:-cc}" -std=gnu11 -DS2A_UNIT_TEST -DS2A_HOST_FIELDS_ONLY -I "$repo_dir/runtime/include" \
     "$android_dir/tests/host_fields_test.c" "$android_dir/native/plat_android.c" -o "$out/host-fields-test"
 s2a_gate_step "$out/host-fields-test"
-# 测试宿主日志一行一次写出（android/tests/s2a_test_log.h，各 Vulkan 夹具宿主的 nvn_plat_log 用它）：两线程同管道逐行不劈、4096 字节截断在字边界；
-# 负对照：长行改回 fprintf(stderr) → ① 必红（stderr 无缓冲时长行分几次 write，12-18 main android-vk 偶发红的成因）
+# 测试宿主日志一行一次写出（android/tests/s2a_test_log.h，各 Vulkan 夹具宿主的 nvn_plat_log 用它）：两线程同管道逐行不劈、按本平台 PIPE_BUF（Linux 4096、macOS 512）截断在字边界；
+# 负对照：长行分两次 write（stderr 无缓冲时 fprintf 劈长行就是这样，12-18 main android-vk 偶发红的成因）→ ① 必红
 s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -pthread "$android_dir/tests/s2a_test_log_test.c" -o "$out/s2a-test-log-test"
 s2a_gate_step "$out/s2a-test-log-test"
 s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -pthread -DS2A_TEST_LOG_NEG "$android_dir/tests/s2a_test_log_test.c" -o "$out/s2a-test-log-neg"
