@@ -985,7 +985,7 @@ namespace Ryujinx.HLE.FileSystem
             //   原先写盘读一次、记录再读一次，两次读到的不一样：真机上记成「游戏写的是 0000」而盘上是 7B7D（"{}"），提交核对两头对不上。
             //   这里先拷一份，写盘和记录都用这一份；超过 4 MB 的大写入不拷（iPhone 低区内存紧），记录在写盘之前取头部
             private const int CopyMax = 4 << 20;
-            protected override Result DoWrite(long offset, ReadOnlySpan<byte> source, in WriteOption option)
+            protected override unsafe Result DoWrite(long offset, ReadOnlySpan<byte> source, in WriteOption option)
             {
                 if (!Usable()) return Stale();
                 if (source.Length > CopyMax)
@@ -996,11 +996,13 @@ namespace Ryujinx.HLE.FileSystem
                     return big;
                 }
 
-                byte[] buf = System.Buffers.ArrayPool<byte>.Shared.Rent(Math.Max(source.Length, 1));
+                // 副本放原生内存、写完即放（12-17 真机拆账：原 ArrayPool.Shared.Rent，1.29 MB 的写入租到 2 MiB 数组；池子在 GC 时把闲置的大数组
+                //   修剪掉，游戏隔十几秒存一次档每次都重新分配，一次 1–2 MB 进托管堆，占分配闸门窗口 57%）。原生内存不进 GC 堆，也不常驻
+                byte* buf = (byte*)System.Runtime.InteropServices.NativeMemory.Alloc((nuint)Math.Max(source.Length, 1));
                 try
                 {
-                    ReadOnlySpan<byte> data = buf.AsSpan(0, source.Length);
-                    source.CopyTo(buf);
+                    ReadOnlySpan<byte> data = new(buf, source.Length);
+                    source.CopyTo(new Span<byte>(buf, source.Length));
                     Result result = _file.Get.Write(offset, data, in option);
                     if (result.IsSuccess()) _txn.NoteWrite(_path, offset, data);
                     int k = Math.Min(source.Length, WriteHead);
@@ -1012,7 +1014,7 @@ namespace Ryujinx.HLE.FileSystem
                 }
                 finally
                 {
-                    System.Buffers.ArrayPool<byte>.Shared.Return(buf);
+                    System.Runtime.InteropServices.NativeMemory.Free(buf);
                 }
             }
             protected override Result DoFlush() => Usable() ? _file.Get.Flush() : Stale();
