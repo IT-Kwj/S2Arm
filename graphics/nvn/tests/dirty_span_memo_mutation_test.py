@@ -99,23 +99,23 @@ dirty_mutations = [
 
 # ---------- 池查找备忘（rp_entry.c） ----------
 pool_mutations = [
-    ('池备忘不比代际', [('if (m->epoch != ep || addr < m->lo || addr >= m->lim) continue;', 'if (!m->epoch || ep == 0 || addr < m->lo || addr >= m->lim) continue;')],   # 代际不再比对（ep 从 1 起，ep == 0 恒假，只为不留未用变量告警）
+    ('池备忘不比代际', [('if (m->epoch != ep || addr >= m->lim) continue;', 'if (!m->epoch || ep == 0 || addr >= m->lim) continue;')],   # 代际不再比对（ep 从 1 起，ep == 0 恒假，只为不留未用变量告警）
      '0x200 + 0x10, 8) && rp_pool_find'),
     ('池备忘装不下也算命中',
      [('if (addr - m->a > m->n || len > m->n - (addr - m->a)) continue;', '/* 变异：不判装不装得下 */')],
      ('pm_check(B + 0xf80, 0x100)',    # 越过 P0 尾
       'pm_check(B + 0x1800, 0x10)')),  # P0 与 P1 之间的空隙：候选是 P0、装不下；两条都是「候选是它但装不下」
     ('池备忘给错长度', [('        t->mru = i; t->hits++;\n        t->l2[pool_l2_slot(addr)] = *m;   // 这次命中的池也写进前置直接映射：下一次同址 1 次探测就返回\n        if (mem) *mem = (const uint8_t *)(uintptr_t)m->a;\n        if (size) *size = m->n;', '        t->mru = i; t->hits++;\n        t->l2[pool_l2_slot(addr)] = *m;   // 这次命中的池也写进前置直接映射：下一次同址 1 次探测就返回\n        if (mem) *mem = (const uint8_t *)(uintptr_t)m->a;\n        if (size) *size = m->n + 1;')], 'pm_check(B + 0x800, 0x100)'),
-    ('前置直接映射被撤掉', [('    if (d->epoch == ep && addr >= d->lo && addr < d->lim &&', '    if (0 && d->epoch == ep && addr >= d->lo && addr < d->lim &&')],
+    ('前置直接映射被撤掉', [('    if (d->epoch == ep && addr < d->lim &&', '    if (0 && d->epoch == ep && addr < d->lim &&')],
      'rp_pool_l2_hits() == l2_warm + 1'),
     # 「前置直接映射不看可答下界」已删（快路 / 单格的 lo 同理）：4.6（同一片只认外层池）起是等价变异。可答下界 lo = max(答案池起点, 二分越过的外层池终点)；
     #   越过的池起点 ≥ 答案池起点、又盖不住 [addr, addr+len)，终点 < addr+len ≤ 答案池终点 → 整段在答案池里 → 内层池，查找跳过（g_pool_inner）。
     #   所以 lo 恒等于答案池起点，addr >= d->lo 与后面的覆盖检查（addr - d->a 无符号下溢）是同一个条件，去掉它行为不变，单测拦不住。
-    #   生产里这道守卫与 alo 计算是死代码，另开一支清（动生产代码，要证）
-    ('前置直接映射不看可答上界', [('    if (d->epoch == ep && addr >= d->lo && addr < d->lim &&', '    if (d->epoch == ep && addr >= d->lo &&')],
+    #   生产里这道守卫、lo 字段与 alo 计算已删（fix/pool-dead-lo），这里只留推导
+    ('前置直接映射不看可答上界', [('    if (d->epoch == ep && addr < d->lim &&', '    if (d->epoch == ep &&')],
      'm == B + OVB && n == SMALL'),
     ('池备忘关着也查', [('if (!on) return 0;', '/* 变异：关着也查 */')], 'pm_hits() == hz && pm_lookups() == lz'),
-    ('快路不看可答区间', [('if (addr < lo || addr >= lim) return 0;   // outside the answer interval: the locked search decides', 'if (0 && (addr < lo || addr >= lim)) return 0;   // 变异：不看区间')],
+    ('快路不看可答区间', [('if (addr >= lim) return 0;   // past the answer bound: the locked search decides', 'if (0 && addr >= lim) return 0;   // 变异：不看上界')],
      'rp_pool_find(B + OVB + 0x50, 0x10'),   # 4.6 起嵌套池是内层、不切断外层可答区间，只有部分重叠的外层池靠这道守卫
     ('快路被停用', [('    t->fast_hits++;\n    return 1;', '    (void)t; return 0;')],
      'rp_pool_fast_hits() >= fh0 + 2'),

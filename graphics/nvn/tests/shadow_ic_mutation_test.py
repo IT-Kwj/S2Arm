@@ -121,8 +121,8 @@ def run(root, buf, args):
         entry = (root / REPLAY / "rp_entry.c").read_text()
         # 两层缓存叠用（t_shadow_ic_pool_stack）：池区间最近一格不认代际，删池重建后用旧长度回答
         entry_cases = [
-            ("池区间最近一格漏判代际", "    if (last->epoch == ep && addr >= last->lo && addr < last->lim &&",
-             "    if (addr >= last->lo && addr < last->lim &&", "!stale_last"),
+            ("池区间最近一格漏判代际", "    if (last->epoch == ep && addr < last->lim &&",
+             "    if (addr < last->lim &&", "!stale_last"),
         ]
         print("【负对照开始】", flush=True)
         for name, old, new, expected in entry_cases:
