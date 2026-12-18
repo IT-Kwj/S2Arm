@@ -433,21 +433,27 @@ public final class TouchPadTest {
         }
         check(new TouchLayoutStore(dir.toFile(), "0100ABCDEF000001", fromAssets).load() == null, "other title keeps built-in");
         check(new TouchLayoutStore(dir.toFile(), null, fromAssets).load() == null, "app file has no preset");
-        // Shared default vs preset: empty global keeps the game preset; a set default supplies geometry while
-        // the game's own touch behaviour still comes from its preset.
+        // Shared default vs preset: a game that ships a preset keeps it even after a default is set (its behaviour,
+        // e.g. per-page button positions and a swipe-only right half, is drawn against the preset geometry).
         java.nio.file.Path presetGlobal = java.nio.file.Files.createTempDirectory("s2a-touch-preset-global");
         TouchLayoutStore presetGame = new TouchLayoutStore(presetGlobal.toFile(), "01001B300B9BE000", fromAssets);
-        check(presetGame.followsGlobal() && presetGame.load().identifier.equals("preset-01001b300b9be000"),
-                "global unset: game preset still used");
-        TouchLayoutStore presetSetter = new TouchLayoutStore(presetGlobal.toFile(), "0100ABCDEF000106");
+        check(presetGame.hasPreset() && !presetGame.canFollowGlobal() && !presetGame.followsGlobal(),
+                "preset game does not follow the shared default");
+        TouchLayoutStore presetSetter = new TouchLayoutStore(presetGlobal.toFile(), "0100ABCDEF000106", fromAssets);
+        check(!presetSetter.hasPreset() && presetSetter.canFollowGlobal(), "game without preset can follow");
         presetSetter.save(mine);
         presetSetter.makeGlobalDefault();
-        check(presetGame.followsGlobal() && java.util.Arrays.equals(presetGame.load().jsonBytes(), mine.jsonBytes()),
-                "shared default takes over geometry for a following preset game");
-        check(presetGame.loadBehavior() != null, "game preset behaviour stays active while geometry follows shared default");
+        check(presetSetter.followsGlobal() && java.util.Arrays.equals(presetSetter.load().jsonBytes(), mine.jsonBytes()),
+                "game without preset reads the new shared default");
+        check(!presetGame.usesGlobalDefault() && presetGame.load().identifier.equals("preset-01001b300b9be000"),
+                "shared default set: preset game still gets its preset geometry");
+        check(presetGame.loadBehavior() != null, "preset game keeps its behaviour");
+        presetGame.save(mine);
+        boolean presetRefused = false;
+        try { presetGame.makeGlobalDefault(); } catch (java.io.IOException expected) { presetRefused = true; }
+        check(presetRefused && presetGame.file().isFile(), "preset game cannot become the shared default (own file kept)");
         presetGame.reset();
-        check(presetGame.followsGlobal() && java.util.Arrays.equals(presetGame.load().jsonBytes(), mine.jsonBytes()),
-                "restore default on following preset game keeps shared default");
+        check(presetGame.load().identifier.equals("preset-01001b300b9be000"), "restore default on preset game returns to its preset");
         withPreset.save(mine);
         check(java.util.Arrays.equals(withPreset.load().jsonBytes(), mine.jsonBytes()), "saved layout wins over preset");
         withPreset.reset();
