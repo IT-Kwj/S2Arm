@@ -673,7 +673,7 @@ int s2a_android_vk_session_prepare(const struct s2a_wsi_api *api, const char *ga
     if (choice == S2A_VK_CHOICE_GENERIC) return 0;
     // AUTO（缺省，#3283）：只看包——没有有效 direct-vulkan.txt（NVN / GL 款）→ 通用，打一行写明读到的文件；有 → 直连。
     //   判成直连之后的失败（attempt 写不了、libvulkan 打不开、桥接配置失败）同手动直连：返回错误，runtime 报红停在报红页。
-    //   不回通用：通用路径画不了 Vulkan 款（游戏的 vk* 落到它自带的驱动，全黑），回通用只是把报红换成黑屏（jhz 11-10「只走直连」）。
+    //   不回通用：通用路径画不了 Vulkan 款（游戏的 vk* 落到它自带的驱动，全黑），回通用只是把报红换成黑屏。
     //   每条 AUTO 路径只打一行 "[vk-direct] AUTO → …"：通用在判的那一刻打，直连在提交后打，失败打「直连准备失败」。
     int automatic = choice == S2A_VK_CHOICE_AUTO;
     char why[512] = "";

@@ -18,7 +18,7 @@ int s2a_vk_descriptor_read(const char *game_dir, unsigned *skipped);
 // 安卓侧就绪判定：本包有有效描述即 1（同 s2a_vk_descriptor_read == 0）。也声明在 direct_vk.h，定义在 direct_choice.c
 int s2a_vk_lib_ready(const char *game_data);
 
-// AUTO 判定（#3283，jhz 11-10「Vulkan 款只走直连」）：返回 1 = 走直连；0 = 不是 Vulkan 款、走通用。why 写一行原因，点名读到的文件（why 可为 NULL）。
+// AUTO 判定（#3283：Vulkan 款只走直连）：返回 1 = 走直连；0 = 不是 Vulkan 款、走通用。why 写一行原因，点名读到的文件（why 可为 NULL）。
 // 只看包：本包有有效 direct-vulkan.txt 就直连；没有（NVN / GL 款）或游戏 / 状态目录没给就走通用。
 // 不看上局的 vulkan-direct.fail / .attempt：通用路径画不了 Vulkan 款（游戏的 vk* 落到它自带的驱动，全黑），回通用只会把崩溃换成黑屏；
 // 那两个标记只留作记录（直连失败原因、上局有没有正常结束）。
