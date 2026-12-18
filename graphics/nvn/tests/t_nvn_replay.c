@@ -1479,6 +1479,15 @@ static void t_pool_many(void) {
 // 参考答案由用例自己登记的池直接线性扫出，不经被测实现。池区间允许嵌套：一个池的存储可能落在另一个池的区间里，
 // 命中的是「真正覆盖 [addr, addr+len)、又没被别的池整段包住的池里起点最大的那个」（同一片内存只认外层池）。
 int rp_pool_find(uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size);   // rp_entry.c（rp_draw.c 也是就地声明）
+// 块测试区（g_block_arena 里按 BLOCK_TEST_ALIGN 对齐的那段）：取用前核整个区里没有别的用例留下的池。
+//   12-18：t_mirror_cap 在区首登记了池没删，ASLR 让对齐后的起点恰在区首 + 1 页时（16 种页内相位之一），那个池整段盖住后面用例登记的池，
+//   后者按 4.6 成了内层池、查找答成遗留池，脏页同步落到别的镜像上（ASan 档约 6% 的局 14 项红）。逐页查，漏删当场必红、不再看地址运气。
+static uint8_t *block_mem_take(void) {
+    int left = 0;
+    for (size_t i = 0; i < sizeof g_block_arena; i += PG) if (rp_pool_find((uint64_t)(uintptr_t)(g_block_arena + i), 1, NULL, NULL)) { left = 1; break; }
+    CHECK(!left);   // 有前一个用例没 nvn_be_pool_del 的池
+    return (uint8_t *)(((uintptr_t)g_block_arena + BLOCK_TEST_ALIGN - 1) & ~(uintptr_t)(BLOCK_TEST_ALIGN - 1));
+}
 typedef struct { uint64_t a, n; int live; } pm_ref_t;
 enum { PM_SLOTS = 24 };
 static pm_ref_t g_pmr[PM_SLOTS]; static _Alignas(4096) uint8_t g_pm_arena[0x10000];
@@ -1843,7 +1852,7 @@ static void res_fresh(void) { rp_res_reset(); memset(g_tmem, 0, sizeof g_tmem); 
 static void t_tex_linear_dirty_rows(void) {
     nvn_be_sub_begin();
     res_fresh();
-    g_block_mem = (uint8_t *)(((uintptr_t)g_block_arena + BLOCK_TEST_ALIGN - 1) & ~(uintptr_t)(BLOCK_TEST_ALIGN - 1));
+    g_block_mem = block_mem_take();
     memset(g_wp_dirty, 0, sizeof g_wp_dirty); g_wp_on = 0;
     tex_t t = mk_tex(7101, 0, NVN_FORMAT_R8, 4096, 64, 1, NVN_TEXTURE_FLAGS_LINEAR);
     t.mem = g_block_mem; g_tp.size = sizeof g_tmem;
@@ -2186,7 +2195,7 @@ static void t_tex_evict(void) {
 static void t_tex_bl_dirty_rects(void) {
     nvn_be_sub_begin();
     res_fresh();
-    g_block_mem = (uint8_t *)(((uintptr_t)g_block_arena + BLOCK_TEST_ALIGN - 1) & ~(uintptr_t)(BLOCK_TEST_ALIGN - 1));
+    g_block_mem = block_mem_take();
     memset(g_wp_dirty, 0, sizeof g_wp_dirty); g_wp_on = 0;
     memset(g_block_gen, 0, sizeof g_block_gen);   // 前面用例留下的页代号清掉：下面「改一页」要让代号真变（日志替身按代号变了出事件）
     tex_t t = mk_tex(7201, 0, NVN_FORMAT_RGBA8, 256, 256, 2, 0);
@@ -3992,7 +4001,7 @@ static void t_gpu_deswizzle_backend_fail(void) {
 // 诊断只认完整、稳定的原始内容；未跟踪或上传期间有写不能算内容未变。
 static void t_tex_reupload_diag(void) {
     nvn_be_sub_begin(); res_fresh(); g_flag_tdiag = 1; g_tdiag_n = g_tdiag_summaries = 0; g_pg_tracked = 1;
-    g_block_mem = (uint8_t *)(((uintptr_t)g_block_arena + BLOCK_TEST_ALIGN - 1) & ~(uintptr_t)(BLOCK_TEST_ALIGN - 1));
+    g_block_mem = block_mem_take();
     tex_t t = mk_tex(60101, 0, NVN_FORMAT_RGBA8, 8, 8, 1, 0); t.mem = g_block_mem; memset(t.mem, 0x55, t.L.size);
     CHECK(rp_tex_resolve(&t, &g_fake_cmd) != NULL && g_tdiag_n == 1 && strstr(g_tdiag_lines[0], "kind=first state=initial"));
     g_dirty_written = g_dirty_now + 1; g_dirty_now += 2; g_block_gen[0] = g_dirty_written;   // 真写同时推进被写页的代号（脏页日志按它出事件）
@@ -4022,7 +4031,7 @@ static void t_tex_reupload_diag_gpu_pending(void) {
     extern uint64_t rp_buf_gpu_write_note(uint64_t, uint64_t, uint64_t *);
     extern void rp_buf_gpu_write_land(uint64_t, uint64_t, int);
     nvn_be_shutdown_session(); res_fresh(); g_flag_tdiag = 1; g_tdiag_n = 0; g_pg_tracked = 1; g_buf_cpu_auto = 1;
-    g_block_mem = (uint8_t *)(((uintptr_t)g_block_arena + BLOCK_TEST_ALIGN - 1) & ~(uintptr_t)(BLOCK_TEST_ALIGN - 1));
+    g_block_mem = block_mem_take();
     g_tp.mem = g_block_mem; g_tp.size = BLOCK_TEST_PAGES * PG; memset(g_block_mem, 0x32, g_tp.size);
     nvn_be_pool_add(g_block_mem, g_tp.size); nvn_be_sub_begin();
     uint64_t base = (uint64_t)(uintptr_t)g_block_mem, key = 0; nvn_gpu_buf mirror = NULL;
@@ -5546,7 +5555,7 @@ static void t_buf_dirtylog(void) {
     nvn_be_shutdown_session(); nvn_unimpl_reset(); g_pg_tracked = 1; g_buf_cpu_auto = 1;
     g_flag_buf_dirtylog = 1; g_log_fake_on = 1; g_log_fake_bad = 0; g_log_head = 0; g_log_ident++; memset(g_log_unarmed, 0, sizeof g_log_unarmed);
     g_dirty_now = 100; g_nbw = 0;
-    g_block_mem = (uint8_t *)(((uintptr_t)g_block_arena + BLOCK_TEST_ALIGN - 1) & ~(uintptr_t)(BLOCK_TEST_ALIGN - 1));
+    g_block_mem = block_mem_take();
     memset(g_block_mem, 0x21, BLOCK_TEST_PAGES * PG); memset(g_block_gen, 0, sizeof g_block_gen);
     ++g_dirty_map; g_block_unreliable = 0;
     const uint64_t base = (uint64_t)(uintptr_t)g_block_mem, all = BLOCK_TEST_PAGES * PG;
@@ -5646,7 +5655,7 @@ static void t_dirty_log_serial_skip(void) {
     g_test_log_ser = 7;
     g_test_log_settled = 1;
     memset(g_log_unarmed, 0, sizeof g_log_unarmed);
-    g_block_mem = (uint8_t *)(((uintptr_t)g_block_arena + BLOCK_TEST_ALIGN - 1) & ~(uintptr_t)(BLOCK_TEST_ALIGN - 1));
+    g_block_mem = block_mem_take();
     const uint64_t base = (uintptr_t)g_block_mem;
     memset(g_block_mem, 0x22, BLOCK_TEST_PAGES * PG);
     memset(g_block_gen, 0, sizeof g_block_gen);
@@ -10175,7 +10184,7 @@ static void t_land_noresync(void) {
         g_flag_land_noresync = scene == 0 ? 0 : -1;
         g_log_fake_on = 1; g_log_fake_bad = 0; g_log_head = 0; g_log_ident++;
         memset(g_log_unarmed, 0, sizeof g_log_unarmed);
-        g_block_mem = (uint8_t *)(((uintptr_t)g_block_arena + BLOCK_TEST_ALIGN - 1) & ~(uintptr_t)(BLOCK_TEST_ALIGN - 1));
+        g_block_mem = block_mem_take();
         memset(g_block_mem, 0x11, BLOCK_TEST_PAGES * PG); memset(g_block_gen, 0, sizeof g_block_gen);
         g_dirty_now = 100; ++g_dirty_map; g_block_unreliable = 0;
         const uint64_t base = (uint64_t)(uintptr_t)g_block_mem;
@@ -10794,6 +10803,7 @@ static void t_mirror_cap(void) {
         else CHECK(b != a && g_buf_creates == before + 2);
         nvn_be_sub_commit();
         fake_complete(NVN_GPU_DONE_OK);
+        nvn_be_pool_del(g_block_mem);   // 区首登记的池用完即删：留着会整段盖住后面用例在对齐处登记的池（见 block_mem_take）
         g_span_len = BLOCK_TEST_PAGES * PG;
         g_block_mem = NULL;
         g_flag_buf_dirtylog = saved_dirtylog;
@@ -12655,7 +12665,7 @@ static void t_clean_read_order(void) {
     for (int mode = 0; mode < 2; mode++) for (int split = 0; split < 2; split++) {
         pass_fresh(); g_pg_tracked = 1; g_buf_cpu_auto = 1; g_flag_buf_dirtylog = mode == 1;
         g_log_fake_on = mode == 1; g_log_fake_bad = 0; g_log_head = 0; g_log_ident++; memset(g_log_unarmed, 0, sizeof g_log_unarmed);
-        g_block_mem = (uint8_t *)(((uintptr_t)g_block_arena + BLOCK_TEST_ALIGN - 1) & ~(uintptr_t)(BLOCK_TEST_ALIGN - 1));
+        g_block_mem = block_mem_take();
         memset(g_block_mem, 0x11, BLOCK_TEST_PAGES * PG); memset(g_block_mem + 100 * PG, 0x22, PG);
         memset(g_block_gen, 0, sizeof g_block_gen);
         g_dirty_now = 100; ++g_dirty_map; g_block_unreliable = 0; g_nbw = 0; rp_split_draws = 0;
@@ -12694,7 +12704,7 @@ static void t_clean_read_order(void) {
 // 区间不相交、提交结束和桶碰撞都不能改变读写语义；传输替身检查命令段与快照。
 static void t_clean_read_scopes(void) {
     pass_fresh(); g_pg_tracked = 1; g_buf_cpu_auto = 1; g_flag_buf_dirtylog = 0;
-    g_block_mem = (uint8_t *)(((uintptr_t)g_block_arena + BLOCK_TEST_ALIGN - 1) & ~(uintptr_t)(BLOCK_TEST_ALIGN - 1));
+    g_block_mem = block_mem_take();
     memset(g_block_mem, 0x11, BLOCK_TEST_PAGES * PG); memset(g_block_gen, 0, sizeof g_block_gen);
     g_dirty_now = 100; ++g_dirty_map; g_block_unreliable = 0;
     uint64_t base = (uint64_t)(uintptr_t)g_block_mem; nvn_be_pool_add(g_block_mem, BLOCK_TEST_PAGES * PG);
@@ -12751,7 +12761,7 @@ static void t_mirror_disjoint(void) {
         g_log_fake_on = log; g_log_fake_bad = 0; g_log_head = 0; g_log_ident++;
         memset(g_log_unarmed, 0, sizeof g_log_unarmed);
         rp_split_draws = 0;
-        g_block_mem = (uint8_t *)(((uintptr_t)g_block_arena + BLOCK_TEST_ALIGN - 1) & ~(uintptr_t)(BLOCK_TEST_ALIGN - 1));
+        g_block_mem = block_mem_take();
         memset(g_block_mem, 0x11, BLOCK_TEST_PAGES * PG); memset(g_block_gen, 0, sizeof g_block_gen);
         g_dirty_now = 100; ++g_dirty_map; g_block_unreliable = 0;
         const uint64_t base = (uintptr_t)g_block_mem;
