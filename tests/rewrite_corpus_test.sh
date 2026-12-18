@@ -10,6 +10,8 @@ ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
 PY=${PY:-${S2A_PY:-$HOME/.s2arm/venv/bin/python3}}   # 改写器钉死的解释器（tools/rewriter-requirements.txt）
 REW=${REW:-$(python3 "$H/pack/rewriter.py" c-path 2>/dev/null | tail -1)}; [ -x "$REW" ] || { echo "🔴 取不到 C 改写器（python3 pack/rewriter.py c-path）"; exit 1; }
 PY=$PY "$PY" "$H/tests/rewrite_corpus/run.py" "$REW" > "$T/cur.log" 2>&1; r1=$?
+"$PY" "$H/tests/rewrite_corpus_tmp_test.py" > "$T/tmp.log" 2>&1; rt=$?; cat "$T/tmp.log"   # 执行器临时目录随进程走（12-18：原 mkdtemp 不删，门禁机上攒到 413 个）
+ck "执行器临时目录随进程走（正常 / 异常 / SIGTERM / SIGINT / 当脚本跑后不剩 rwc*；旧写法、不接管 SIGTERM 两种变体剩下）" '[ $rt = 0 ]'
 grep -E '^(不通|已知缺口|已知缺口已修) ' "$T/cur.log" | sed 's/：.*//; s/^/  /'
 s1=$(tail -1 "$T/cur.log")
 ck "① 工作树改写器：${s1}" '[ "$r1" = 0 ] && [[ $s1 == rewrite_corpus：* ]]'

@@ -5,14 +5,19 @@
 #   块里所有直接跳转（b / b.cond / cbz / cbnz / tbz / tbnz）中跳出本块的目标集合就是落点（各种分派的落地垫最后都是 b 原目标；块内的计算跳转只到本块的垫）；
 #   br 处本身没有入口时取它前面 0x40 内最近的入口（经典 / 通用相对表把 ldrsw…br 合成一处，入口在 ldrsw）。按值跳（尾调用 / blr）= 块里有 br / blr 寄存器且没有落点。
 # 输出：每例一行「通 / 不通 / 已知缺口 / 已知缺口已修」，末行「rewrite_corpus：N 例，通 a、已知缺口 b、已知缺口已修 c、不通 d」；退出 0 = 没有不通
-import os, re, struct, subprocess, sys, tempfile
+import os, re, signal, struct, subprocess, sys, tempfile, threading
 from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
 H = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, H)
 from cases import CASES
 REW = sys.argv[1] if len(sys.argv) > 1 else ""; PICK = sys.argv[2:]; STRICT = os.environ.get('STRICT') == '1'
 PY = os.environ.get('PY') or sys.executable
 md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
-T = tempfile.mkdtemp(prefix='rwc')
+# 临时目录随进程走（12-18：原 mkdtemp 从来不删，门禁机上攒到 413 个 rwc*、1.3 GiB）：TemporaryDirectory 的收尾在解释器退出时跑
+#   （正常结束、异常、Ctrl-C 都走到）；SIGTERM（timeout 发的）缺省直接杀进程、不跑收尾，没人接管时换成 SystemExit 让收尾照跑。
+#   本文件也被十几支单测当模块导入、直接用 T：T 仍是路径字符串
+_TD = tempfile.TemporaryDirectory(prefix='rwc'); T = _TD.name
+if signal.getsignal(signal.SIGTERM) is signal.SIG_DFL and threading.current_thread() is threading.main_thread():
+    signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
 
 def assemble(name, src):
     s, o = os.path.join(T, name + '.s'), os.path.join(T, name + '.o')
