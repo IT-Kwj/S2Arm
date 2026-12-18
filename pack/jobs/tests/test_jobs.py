@@ -825,10 +825,17 @@ class JobsTests(unittest.TestCase):
         import unittest.mock as um, ipa
         notes = []
         with um.patch.object(library, "prune_build", side_effect=PermissionError(13, "Access is denied", "x.bin")), \
-             um.patch.object(self.c, "diagnostic", lambda msg, **k: notes.append((msg, k.get("severity")))):
+             um.patch.object(self.c, "diagnostic", lambda msg, **k: notes.append((msg, k.get("severity"), k.get("code")))):
             pruned = ipa.prune_unless_follow_up(self.c, "0100000000000000")
         self.assertFalse(pruned)
         self.assertEqual(len(notes), 1); self.assertIn("清理中间产物没有完成", notes[0][0]); self.assertEqual(notes[0][1], "warning")
+        # #3311：不能记成 job_failed——启动器按代码显示「任务失败 / 任务中途失败」，包明明出好了；专用代码在体验表与恢复建议里都要有
+        self.assertEqual(notes[0][2], "cleanup_deferred")
+        exp = json.loads((Path(__file__).resolve().parents[3] / "launchers/shared/experience.v1.json").read_text(encoding="utf-8"))
+        codes = {e["code"]: e for e in exp["errors"]["items"]}
+        self.assertIn("cleanup_deferred", codes); self.assertNotEqual(codes["cleanup_deferred"]["severity"], "error")
+        import errors
+        self.assertIn("cleanup_deferred", errors.RECOVERY)
 
     @shared_extract
     @unittest.mock.patch("ipa.LINUX", False)   # 测 Mac 发版应用这支（随包壳 + 应用自带读取器）；Linux 出包机走预编壳那支，另测

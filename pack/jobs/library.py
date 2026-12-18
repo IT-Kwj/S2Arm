@@ -2917,7 +2917,7 @@ def clean_after_stop(c):
     except NotManaged as error:   # 不是这次失败的原因：只记日志，不作为第二个错误码给玩家看
         print(f"[s2a] 清理中间产物跳过了不在存放位置里的路径：{c.redact(str(error))}", file=sys.stderr)  # 非玩家句
     except (Failure, OSError, ValueError) as error:
-        c.diagnostic("清理中间产物没有完成，下次空闲时会再清：" + c.redact(str(error)), code="job_failed", severity="warning")  # 非玩家句
+        c.diagnostic("清理中间产物没有完成，下次空闲时会再清：" + c.redact(str(error)), code="cleanup_deferred", severity="warning")  # 非玩家句
 
 
 def _residue(c):

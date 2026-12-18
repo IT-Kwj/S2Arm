@@ -7928,6 +7928,10 @@
   "en": "The path to clean up contains a folder link, so the operation was stopped."
  },
  {
+  "source": "不用处理：没清完的中间产物下次空闲时会自动再清；一直清不掉、占着磁盘时，导出诊断反馈给我们。",
+  "en": "Nothing to do: the leftover work files will be cleaned up automatically when idle. If they never go away and keep taking up disk space, export diagnostics and send them to us."
+ },
+ {
   "source": "清理中间产物没有完成，下次空闲时会再清：{0}",
   "en": "Cleaning up working files didn't finish; S2Arm will try again when it's idle: {0}"
  },
