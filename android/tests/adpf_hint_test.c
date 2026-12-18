@@ -13,11 +13,11 @@ static int failed;
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL %d: %s\n", __LINE__, #x); failed++; } } while (0)
 static int64_t clock_ns;
 static int32_t thread_id;
-static uint64_t presenter_cpu_ns, recorder_cpu_ns;
+static uint64_t presenter_cpu_ns, recorder_cpu_ns, completion_cpu_ns;
 static int capacity_notes;
 void s2a_capacity_note_present(uint64_t now_ns) { (void)now_ns; capacity_notes++; }   // 容量调度替身：只数报了几次
 uint64_t s2a_adpf_test_cpu_now(int32_t tid) {
-    return tid == 42 ? presenter_cpu_ns : tid == 77 ? recorder_cpu_ns : 0;
+    return tid == 42 ? presenter_cpu_ns : tid == 77 ? recorder_cpu_ns : tid == 88 ? completion_cpu_ns : 0;
 }
 static int creates, reports, closes, updates, fail_report, fail_create, fail_update;
 static int active_during_report;
@@ -568,6 +568,86 @@ static void test_plain_thread_scan(void) {
     s2a_adpf_stop();
 }
 
+// 完成线程可能早于录制线程创建。图形会话名额不足时，呈现和录制仍排在前面。
+static void test_completion_thread(void) {
+    for (int limit = 2; limit <= 3; ++limit) {
+        s2a_adpf_test_reset();
+        caps = 15;
+        pipeline_limit = limit;
+        s2a_adpf_set_foreground(1);
+        s2a_adpf_set_surface(1);
+        thread_id = 88;
+        s2a_adpf_completion_self(1);
+        thread_id = 77;
+        s2a_adpf_pin_self();
+        thread_id = 42;
+        presenter_cpu_ns = recorder_cpu_ns = completion_cpu_ns = 1000000;
+        frame(46000, 12, 16666667);
+        CHECK(created_n == (size_t)limit && created_tids[0] == 42 && created_tids[1] == 77);
+        if (limit == 3) CHECK(created_tids[2] == 88);
+        frame(46020, 12, 16666667);
+        const uint64_t epoch = s2a_adpf_gpu_session(), seq = s2a_adpf_gpu_seq();
+        const int before = report2_n;
+        presenter_cpu_ns += 4000000;
+        recorder_cpu_ns += 2000000;
+        completion_cpu_ns += 500000;
+        s2a_adpf_present_result(seq, 1);
+        s2a_adpf_gpu_segment(epoch, seq, 5000000, 1);
+        s2a_adpf_gpu_frame_end(epoch, seq, 46037000000ULL);
+        frame(46040, 12, 16666667);
+        CHECK(report2_n == before + 1 && r2_cpu == (limit == 3 ? 6500000 : 6000000));
+        thread_id = 88;
+        s2a_adpf_completion_self(0);
+        thread_id = 42;
+        CHECK(s2a_adpf_gpu_session() == (limit == 2 ? epoch : 0));
+        s2a_adpf_invisible();
+        frame(46060, 12, 16666667);
+        CHECK(created_n == 2 && created_tids[1] == 77);
+        s2a_adpf_stop();
+    }
+    // 后到的录制线程应取代完成线程。系统拒绝热切换时下一帧按正确名单重建。
+    s2a_adpf_test_reset();
+    pipeline_limit = 2;
+    s2a_adpf_set_foreground(1);
+    s2a_adpf_set_surface(1);
+    thread_id = 88;
+    s2a_adpf_completion_self(1);
+    thread_id = 42;
+    frame(46100, 12, 16666667);
+    CHECK(created_n == 2 && created_tids[1] == 88);
+    thread_id = 77;
+    s2a_adpf_pin_self();
+    thread_id = 42;
+    set_threads_fail = EINVAL;
+    frame(46120, 12, 16666667);
+    set_threads_fail = 0;
+    frame(46140, 12, 16666667);
+    CHECK(created_n == 2 && created_tids[1] == 77);
+    s2a_adpf_stop();
+    pipeline_limit = 8;
+
+    // 普通会话满额时，即使完成线程也达到忙扫门槛，原有忙线程仍能全部入会。
+    s2a_adpf_test_reset();
+    caps = 1;
+    s2a_adpf_set_foreground(1);
+    s2a_adpf_set_surface(1);
+    thread_id = 88;
+    s2a_adpf_completion_self(1);
+    thread_id = 77;
+    s2a_adpf_pin_self();
+    thread_id = 42;
+    const struct s2a_adpf_task before[] = {{88, 0}, {83, 0}, {84, 0}, {85, 0}};
+    const struct s2a_adpf_task after[] = {{88, 500}, {83, 400}, {84, 300}, {85, 200}};
+    set_tasks(before, 4);
+    frame(47000, 12, 16666667);
+    CHECK(created_n == 3 && created_tids[2] == 88);
+    set_tasks(after, 4);
+    for (int i = 1; i <= 300; i++) frame(47000 + 20 * i, 12, 16666667);
+    CHECK(set_n == 5 && set_tids[0] == 42 && set_tids[1] == 77 &&
+          set_tids[2] == 83 && set_tids[3] == 84 && set_tids[4] == 85);
+    s2a_adpf_stop();
+}
+
 static void test_graphics_wait_for_completion(void) {
     s2a_adpf_test_reset();
     caps = 15;
@@ -760,6 +840,7 @@ int main(void) {
     test_gpu_session_lifecycle();
     test_api33();
     test_plain_thread_scan();
+    test_completion_thread();
     test_graphics_wait_for_completion();
     test_platform_default();
     test_api35_legacy_report2();
