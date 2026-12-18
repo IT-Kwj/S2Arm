@@ -838,7 +838,8 @@ static void defer_drain(void) { @autoreleasepool {
     pthread_mutex_unlock(&g_deferred_mu);
     for (NvDeferredRelease *d in ready) {
         id obj = d->object;
-        if (!d->keep_resident && [obj conformsToProtocol:@protocol(MTLResource)]) {
+        // 退役的稀疏放置堆（stex_retire）也在驻留集里：MTLHeap 不认 MTLResource 协议，只认后者时它永远不移出、驻留集强引用着它，堆不还
+        if (!d->keep_resident && ([obj conformsToProtocol:@protocol(MTLResource)] || [obj conformsToProtocol:@protocol(MTLHeap)])) {
             pthread_mutex_lock(&g_res_mu);
             int registered = [g_res_objects containsObject:obj];
             pthread_mutex_unlock(&g_res_mu);
@@ -6100,9 +6101,10 @@ static id<MTLBuffer> stex_stage(void *c, size_t n, size_t *off) {
 static id stex_encoder(void *c) { (void)c; return g_up_ce; }
 static void stex_resident(void *c, id<MTLAllocation> a) { (void)c; res_add((id<MTLResource>)a); }   // 新放置堆常驻（堆建了就不删）
 static void stex_drain(void *c) { (void)c; rec_drain(); }   // 解除映射前：延后编码里已录的命令先交到队列（它们可能还读那些块）
+static void stex_retire(void *c, id<MTLAllocation> a) { (void)c; defer_obj_release(a); }   // 全空的放置堆退役：用过它的提交做完后移出驻留集、放掉
 static char g_stex_key;   // CPU 写的放置式稀疏贴图（stex_pkg_new）的标记
-static const nvn_stex_host g_stex_host = {NULL, stex_stage, stex_encoder, stex_resident, stex_drain};
-static void stex_pkg_free(void *s) { if (@available(macOS 26.0, iOS 26.0, *)) nvn_stex_free((nvn_stex *)s, nil, NULL); }   // 释放于用过它的提交之后（defer_obj_release）：只还页，映射随贴图走
+static const nvn_stex_host g_stex_host = {NULL, stex_stage, stex_encoder, stex_resident, stex_drain, stex_retire};
+static void stex_pkg_free(void *s) { if (@available(macOS 26.0, iOS 26.0, *)) nvn_stex_free((nvn_stex *)s, nil, &g_stex_host); }   // 释放于用过它的提交之后（defer_obj_release）：只还页，映射随贴图走
 static void stex_sync(NvPkg *pk, const tex_t *t, int all) {
     if (@available(macOS 26.0, iOS 26.0, *)) {
         uint64_t vg = nvn_sparse_gen();

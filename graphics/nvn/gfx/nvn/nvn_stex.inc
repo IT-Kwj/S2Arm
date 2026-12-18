@@ -29,11 +29,13 @@ typedef struct {
     id (*encoder)(void *ctx);                                      // 上传批的计算编码器（Metal 4，stage 之后取：stage 可能开了新批）
     void (*resident)(void *ctx, id<MTLAllocation> a);              // 新放置堆：进驻留集
     void (*drain)(void *ctx);                                      // 可为 NULL：解除映射前让已录（未交）的命令先交到队列
+    void (*retire)(void *ctx, id<MTLAllocation> a);                // 可为 NULL（堆不还）：全空的堆退役——用过它的提交做完后移出驻留集、放掉
 } nvn_stex_host;
 
 // heap：持有的 id<MTLHeap>；free：空页栈；ref：映射到各页的块数；key：共享页装的客体内存（0：某一块自己的）
 typedef struct { void *heap; uint32_t nfree; uint16_t free[STX_HEAP_PAGES]; uint32_t ref[STX_HEAP_PAGES]; uint64_t key[STX_HEAP_PAGES]; } stx_heap;
-static stx_heap **g_stx_heaps; static unsigned g_stx_nheaps;
+// 槽位 heap == NULL：堆已退役、槽空着待复用（页号 = 堆号 << 16 | 页内号，堆号不能挪，只能置空）
+static stx_heap **g_stx_heaps; static unsigned g_stx_nheaps, g_stx_live;   // 槽数 / 活着的堆
 static pthread_mutex_t g_stx_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_stx_pages, g_stx_tiles;   // 用着的堆页 / 映射到它们的块，g_stx_mu 下
 static nvn_hmap g_stx_shared = {.klen = 8};  // 共享键 → 堆页 + 1，g_stx_mu 下
@@ -122,7 +124,7 @@ static id<MTLTexture> nvn_stex_texture(const nvn_stex *s) { return s ? (__bridge
 static __attribute__((unused)) int nvn_stex_pending(const nvn_stex *s) { return s && s->pending; }
 static uint64_t nvn_stex_mapped_bytes(void) { pthread_mutex_lock(&g_stx_mu); uint64_t b = g_stx_pages * STX_TILE; pthread_mutex_unlock(&g_stx_mu); return b; }
 static uint64_t nvn_stex_tile_bytes(void) { pthread_mutex_lock(&g_stx_mu); uint64_t b = g_stx_tiles * STX_TILE; pthread_mutex_unlock(&g_stx_mu); return b; }
-static __attribute__((unused)) uint64_t nvn_stex_heap_bytes(void) { pthread_mutex_lock(&g_stx_mu); uint64_t b = (uint64_t)g_stx_nheaps * STX_HEAP_PAGES * STX_TILE; pthread_mutex_unlock(&g_stx_mu); return b; }
+static __attribute__((unused)) uint64_t nvn_stex_heap_bytes(void) { pthread_mutex_lock(&g_stx_mu); uint64_t b = (uint64_t)g_stx_live * STX_HEAP_PAGES * STX_TILE; pthread_mutex_unlock(&g_stx_mu); return b; }
 static void nvn_stex_lost(const nvn_stex *s, uint64_t *lost, uint64_t *fresh) {
     pthread_mutex_lock(&g_stx_mu); *lost = s ? s->lost : g_stx_lost_tiles; *fresh = s ? s->fresh : g_stx_fresh_tiles; pthread_mutex_unlock(&g_stx_mu);
 }
@@ -135,19 +137,21 @@ static int stx_page_alloc(id<MTLDevice> dev, const nvn_stex_host *h, uint64_t ke
     void *sh = key ? nvn_hm_get(&g_stx_shared, &key) : NULL;
     if (sh) { int p = (int)((intptr_t)sh - 1); g_stx_heaps[p >> 16]->ref[p & 0xffff]++; g_stx_tiles++; pthread_mutex_unlock(&g_stx_mu); *alone = 0; return p; }
     int p = -1; id<MTLHeap> fresh = nil;
-    for (unsigned i = 0; i < g_stx_nheaps && p < 0; i++) if (g_stx_heaps[i]->nfree) p = (int)(i << 16 | g_stx_heaps[i]->free[--g_stx_heaps[i]->nfree]);
+    for (unsigned i = 0; i < g_stx_nheaps && p < 0; i++) if (g_stx_heaps[i]->heap && g_stx_heaps[i]->nfree) p = (int)(i << 16 | g_stx_heaps[i]->free[--g_stx_heaps[i]->nfree]);
     if (p < 0) {
+        unsigned slot = 0; while (slot < g_stx_nheaps && g_stx_heaps[slot]->heap) slot++;   // 先复用退役堆空出的槽
         MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
         hd.type = MTLHeapTypePlacement; hd.storageMode = MTLStorageModePrivate; hd.size = (NSUInteger)STX_HEAP_PAGES * STX_TILE; hd.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize64;
-        fresh = g_stx_nheaps < 0x8000 ? [dev newHeapWithDescriptor:hd] : nil;
+        fresh = slot < 0x8000 ? [dev newHeapWithDescriptor:hd] : nil;
         if (!fresh) { pthread_mutex_unlock(&g_stx_mu); return -1; }
-        stx_heap *hp = calloc(1, sizeof *hp), **grown = hp ? realloc(g_stx_heaps, sizeof *g_stx_heaps * (g_stx_nheaps + 1)) : NULL;
-        if (!grown) { free(hp); pthread_mutex_unlock(&g_stx_mu); return -1; }
-        g_stx_heaps = grown; hp->heap = (__bridge_retained void *)fresh;
+        stx_heap *hp = slot < g_stx_nheaps ? g_stx_heaps[slot] : calloc(1, sizeof *hp);
+        if (slot == g_stx_nheaps) { stx_heap **grown = hp ? realloc(g_stx_heaps, sizeof *g_stx_heaps * (g_stx_nheaps + 1)) : NULL;
+            if (!grown) { free(hp); pthread_mutex_unlock(&g_stx_mu); return -1; }
+            g_stx_heaps = grown; g_stx_heaps[g_stx_nheaps++] = hp; }
+        hp->heap = (__bridge_retained void *)fresh; g_stx_live++;
         for (unsigned k = 0; k < STX_HEAP_PAGES; k++) hp->free[k] = (uint16_t)(STX_HEAP_PAGES - 1 - k);   // 依次弹出 0, 1, 2, …
         hp->nfree = STX_HEAP_PAGES - 1;                                                                     // 第 0 页给这次
-        g_stx_heaps[g_stx_nheaps] = hp;
-        p = (int)(g_stx_nheaps++ << 16);
+        p = (int)(slot << 16);
     }
     stx_heap *hp = g_stx_heaps[p >> 16]; hp->ref[p & 0xffff] = 1; hp->key[p & 0xffff] = key;
     if (key & STX_KEY_GPU) { *lost = nvn_hm_del(&g_stx_freed, &key) != NULL; if (*lost) g_stx_lost_tiles++; else g_stx_fresh_tiles++; }
@@ -174,6 +178,21 @@ static void stx_op_add(stx_oplist *o, int map, MTLRegion r, unsigned lv, unsigne
     o->unmaps |= !map;
 }
 static int stx_op_cmp(const void *a, const void *b) { int x = ((const stx_op *)a)->heap, y = ((const stx_op *)b)->heap; return (x > y) - (x < y); }
+// 全空的堆还给系统（D-MN9Q 12-18：一款 Switch 2 赛车游戏 iPhone 局放置堆 1408 MB、用着的页 1130 MB，原先堆只增不删，约 280 MB 空页高水位不还）。
+//   留一个全空的热堆（来回抖时不反复建堆），多出来的全空堆槽置空、交宿主 retire（用过它的提交做完后移出驻留集、放掉）。
+//   只在本批映射更新都编进队列之后调：此后不会再有命令按旧映射新用到这些堆页（解除映射本身不带堆）。宿主没给 retire 就不还（同旧行为）
+API_AVAILABLE(macos(26.0), ios(26.0))
+static void stx_heap_sweep(const nvn_stex_host *h) {
+    if (!h || !h->retire) return;
+    void *out[64]; unsigned n = 0, keep = 0;
+    pthread_mutex_lock(&g_stx_mu);
+    for (unsigned i = 0; i < g_stx_nheaps && n < 64; i++) { stx_heap *hp = g_stx_heaps[i];
+        if (!hp->heap || hp->nfree != STX_HEAP_PAGES) continue;
+        if (!keep++) continue;
+        out[n++] = hp->heap; hp->heap = NULL; hp->nfree = 0; g_stx_live--; }
+    pthread_mutex_unlock(&g_stx_mu);
+    for (unsigned i = 0; i < n; i++) h->retire(h->ctx, (__bridge_transfer id<MTLAllocation>)out[i]);
+}
 API_AVAILABLE(macos(26.0), ios(26.0))
 static void stx_ops_apply(id q, id<MTLTexture> t, stx_oplist *o, const nvn_stex_host *h) {   // 每个堆一次调用（解除映射不带堆）
     if (!o->n) return;
@@ -189,6 +208,7 @@ static void stx_ops_apply(id q, id<MTLTexture> t, stx_oplist *o, const nvn_stex_
         i = j;
     }
     free(buf); o->n = 0; o->unmaps = 0;
+    stx_heap_sweep(h);
 }
 
 // 第 z 层第 k 项：客体按块铺的一块（它的 64 KB 与位置），或客体的尾（它的范围，lv = tiled）
@@ -325,6 +345,6 @@ static void nvn_stex_free(nvn_stex *s, id q, const nvn_stex_host *h) {
     id<MTLTexture> t = s->owned ? (__bridge_transfer id<MTLTexture>)s->tex : nil;
     for (unsigned z = 0; z < s->slices; z++) for (unsigned k = 0; k < s->per_slice; k++)
         if (s->e[(size_t)z * s->per_slice + k].page >= 0) stx_ent_map(s, &o, nil, NULL, z, k, 0, 0);
-    if (qq) stx_ops_apply(qq, t, &o, h);
+    if (qq) stx_ops_apply(qq, t, &o, h); else stx_heap_sweep(h);   // 贴图在走：它已退役（用过它的提交做完），页还回堆后同样扫一遍
     free(o.v); free(s->e); free(s->tailpg); free(s);
 }
