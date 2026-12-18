@@ -1292,6 +1292,7 @@ int s2a_window_session_reset(void) {
 }
 // 窗口之外还能给宿主大映射（Metal 大缓冲等）的地址：收尾还回的那段 + 窗口所在空洞其余部分（到 2^39 的空洞）。低区账按它判设不设限（lowva.c）
 static void holes_in(uint64_t lo, uint64_t hi, uint64_t *total, uint64_t *largest);
+static void diag_guard_squeeze(void);
 uint64_t s2a_window_spare(void) { uint64_t t = 0, l = 0; if (!g_ok) return 0; holes_in(g_base + g_res, 1ull << 39, &t, &l); return (g_res - g_size) + t; }
 
 // [lo, hi) 里的空洞用不可访问的保留占住（只占空洞，不盖已有映射：不带 MAP_FIXED 按提示放，落点不对就退还记 *bad）；累计段数 / 字节。
@@ -1839,6 +1840,11 @@ static void vawin_reserve(void) {
     if (!sz && g_fit >= MIN_WIN + HOST_BELOW) {
         uint64_t pool = s2a_window_container_pool();   // 多款容器在构造期逐款读过 NPDM；单款 0 = 不知道，照旧 3 GiB
         uint64_t below = s2a_window_host_below_for_pool(g_fit, g_span_learned, pool);
+        // 诊断（12-17 D-DS87 真机复现）：S2A_DIAG_HOST_BELOW_MB=<n> 宿主保留段直接定 n MB（窗口照少 n MB）。玩家那台按学到的跨度定出 21504 MB、
+        //   游戏库进程低区 18432 MB，两份 .NET 运行时都选总上限档；设备没学到跨度时固定 6144 MB，造不出那种布局。放不下（n + 窗口最小值 > 空洞）照旧不改
+        { const char *de = getenv("S2A_DIAG_HOST_BELOW_MB"); uint64_t d = de && *de ? strtoull(de, NULL, 10) << 20 : 0;
+          if (d && d + MIN_WIN <= g_fit) { LOG("【诊断】宿主保留段按 S2A_DIAG_HOST_BELOW_MB 定 %llu MB（本来 %llu MB）", (unsigned long long)(d >> 20), (unsigned long long)(below >> 20)); below = d; }
+          else if (d) LOG("【黄】【诊断】S2A_DIAG_HOST_BELOW_MB=%llu 放不下（空洞 %llu MB），不改", (unsigned long long)(d >> 20), (unsigned long long)(g_fit >> 20)); }
         if (!g_ctr && g_span_learned && below > s2a_window_host_floor(g_fit)) s2a_window_cap_try(NULL, g_ctor_pid, g_span_learned);   // 单款按已知跨度收窄了：记标记（多款容器选定游戏后按那款记，svc_mem.c）
         if (pool && below != s2a_window_host_floor(g_fit)) LOG("地址窗口：按本款应用池 %llu MB 定宿主保留 %llu MB（固定 %llu MB 时窗口放不下 SDK 开局要的堆）",
             (unsigned long long)(pool >> 20), (unsigned long long)(below >> 20), (unsigned long long)(s2a_window_host_floor(g_fit) >> 20));
@@ -1898,6 +1904,7 @@ static void vawin_reserve(void) {
         LOG("地址窗口压到 %llu MB（S2A_VA_CAP_MB）：窗口之后到 2^39 的空洞 %d 段 %llu GB 已占死%s", (unsigned long long)(want >> 20), fn, (unsigned long long)(ft >> 30), fb ? "【红】有段没占上" : ""); }
     cmd_arena_reserve();   // 要在 iPhone 地址围栏之前：围栏把 2^39 之上的空洞几乎全占死（11-05 旷野之息录 / 放都报「2^39 之上没有 1024 MB 的空洞」）
     snap_guard_take();     // 有快照的款：快照那局的窗口 / 命令记录区落点先占住，GC 与宿主的库进不去（要在 GC 上限重选之前）
+    diag_guard_squeeze();  // 诊断开关 S2A_DIAG_GUARD_LEFT_MB（没设什么都不做）
 #if TARGET_OS_OSX
     iphone_va_fence();
 #endif
@@ -2069,6 +2076,41 @@ static void snap_guard_take(void) {
             }
         }
     }
+}
+// 诊断（12-17 D-7XX8 真机复现）：S2A_DIAG_GUARD_LEFT_MB=<n> 按快照落点护栏同样的方式（只占地址、记进 g_sg、开局 / 出包时同样放）把低区里
+//   大于 n MB 的空洞从底部占掉、每块只留顶端 n MB：护栏占着时低区最大一块 = n MB，放掉后回原样。玩家那台 iPad 护栏占着时最大一块 1413 MB；
+//   设备上没有那种快照布局也能造。snap_guard_take 之后调（真护栏占完再压）；占不到就停，日志写压到多少
+static void diag_hole_max(uint64_t lo, uint64_t hi, uint64_t *b, uint64_t *n) {   // [lo, hi) 里最大的空洞（同 holes_in 的扫法）
+    uint64_t top = s2a_va_top();
+    if (top && hi > top) hi = top;
+    if (lo >= hi) return;
+    uint64_t prev = lo; vm_address_t a = lo;
+    for (;;) {
+        vm_size_t sz = 0; vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj = MACH_PORT_NULL;
+        int ok = vm_region_64(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj) == KERN_SUCCESS;
+        uint64_t ge = ok && a < hi ? a : hi;
+        if (ge > prev && ge - prev > *n) { *b = prev; *n = ge - prev; }
+        if (!ok || a >= hi) break;
+        prev = a + sz; a += sz;
+    }
+}
+static void diag_guard_squeeze(void) {
+    const char *e = getenv("S2A_DIAG_GUARD_LEFT_MB"); uint64_t left = e && *e ? strtoull(e, NULL, 10) << 20 : 0;
+    if (!left || s2a_snap_restoring()) return;
+    int n0 = g_sg_n; uint64_t took = 0, b = 0, n = 0;
+    while (g_sg_n < SG_MAX) {
+        b = n = 0;
+        diag_hole_max(0x100000000ull, g_ok ? g_base : 1ull << 39, &b, &n);
+        if (g_ok) diag_hole_max(g_base + g_size, 1ull << 39, &b, &n);
+        if (n <= left) break;
+        uint64_t len = (n - left) & ~0x3FFFull; if (!len) break;
+        void *p = mmap((void *)b, len, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p != (void *)b) { if (p != MAP_FAILED) munmap(p, len); break; }
+        g_sg[g_sg_n].b = b; g_sg[g_sg_n++].e = b + len; took += len;
+    }
+    uint64_t t = 0, l = 0; s2a_low_holes(&t, &l);
+    LOG("【诊断】S2A_DIAG_GUARD_LEFT_MB=%llu：按快照落点护栏的方式另占 %d 段 %llu MB，低区最大一块现在 %llu MB（护栏放掉后回原样）",
+        (unsigned long long)(left >> 20), g_sg_n - n0, (unsigned long long)(took >> 20), (unsigned long long)(l >> 20));
 }
 static void snap_guard_drop(void) {
     for (int i = 0; i < g_sg_n; i++) munmap((void *)g_sg[i].b, g_sg[i].e - g_sg[i].b);
