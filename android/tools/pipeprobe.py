@@ -22,6 +22,11 @@
       （不改写 / 改写）并列出表。
   table <不改写.jsonl> <改写.jsonl>
       把两次结果并列出表。
+  pixel <片元.spv> <cases.json> [--shader 键] [--words 组:绑定] [--serial S] [--bin 路径] [--ndk 目录]
+      像素对拍（android/tests/pipeprobe/pixprobe.c）：在手机上逐例画 1×1、读回 4 个 32 位字，与 cases.json 的期望逐位比。
+      cases.json：{"cases": [{"case": 名, "shader": 键, "cb3_words": [...], "expect_rt0_u32x4": [4 个]}]}，
+      --shader 只取该键的例（缺省全取）；字填进 --words 那个 uniform 缓冲（缺省 0:4 = 常量缓冲 3），其余缓冲全 0。
+      期望由出例的一方手算，本工具只比对。退出 0 = 全部逐位相同。门禁里同一个 pixprobe 跑 lavapipe：tests/switch_chain_vk/run.py。
 """
 import argparse
 import collections
@@ -360,6 +365,46 @@ def cmd_run(a):
         device_run(a, adb, ['--lower', a.lower], 'lower', outdir)
 
 
+def build_pixprobe(out, ndk_arg):
+    ndk = resolve_ndk(ndk_arg)
+    cc = subprocess.run(['bash', '-c', '. "$1" && s2a_ndk_clang "$2" 29', '_',
+                         str(ROOT / 'android/tools/ndk_toolchain.sh'), str(ndk)], capture_output=True, text=True).stdout.strip()
+    if not Path(cc).is_file():
+        die('NDK %s 里找不到 aarch64-linux-android29-clang' % ndk)
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run([cc, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-I' + str(PROBE_DIR),
+                    str(PROBE_DIR / 'pixprobe.c'), '-lvulkan', '-o', str(out)], check=True)
+    return Path(out)
+
+
+def cmd_pixel(a):
+    cases = [c for c in json.load(open(a.cases))['cases'] if a.shader is None or c['shader'] == a.shader]
+    if not cases:
+        die('cases.json 里没有%s的例' % ('键 %s ' % a.shader if a.shader else ''))
+    work = Path(tempfile.mkdtemp(prefix='pixprobe-'))
+    binp = Path(a.bin) if a.bin else build_pixprobe(work / 'pixprobe', a.ndk)
+    (work / 'cases.txt').write_text(''.join('%d %s\n' % (i, ' '.join(str(w) for w in c['cb3_words'])) for i, c in enumerate(cases)))
+    adb = adb_cmd(a)
+    d = DEVICE_DIR + '/pixel'
+    subprocess.run(adb + ['shell', 'rm -rf %s && mkdir -p %s' % (d, d)], check=True)
+    for src, name in ((binp, 'pixprobe'), (Path(a.spv), 'frag.spv'), (work / 'cases.txt', 'cases.txt')):
+        subprocess.run(adb + ['push', str(src), '%s/%s' % (d, name)], check=True, stdout=subprocess.DEVNULL)
+    r = subprocess.run(adb + ['shell', 'chmod 755 {0}/pixprobe && {0}/pixprobe {0}/frag.spv {0}/cases.txt --words {1}'.format(d, a.words)],
+                       capture_output=True, text=True)
+    lines = r.stdout.splitlines()
+    if r.returncode or not lines or not lines[0].startswith('device '):
+        die('pixprobe 退出 %d：%s' % (r.returncode, (r.stdout + r.stderr).strip()[-400:]))
+    print(lines[0])
+    got = {int(p[0]): [int(x) for x in p[1:]] for p in (l.split() for l in lines[1:]) if len(p) == 5}
+    bad = 0
+    for i, c in enumerate(cases):
+        g, w = got.get(i), c['expect_rt0_u32x4']
+        bad += g != w
+        print('%s\t%s\t读回 %s\t期望 %s\t%s' % (c['shader'], '逐位对' if g == w else '不对', g, w, c['case']))
+    print('%d/%d 例逐位对' % (len(cases) - bad, len(cases)))
+    sys.exit(1 if bad else 0)
+
+
 def cmd_table(a):
     print_table(read_jsonl(a.nolower), read_jsonl(a.lower))
 
@@ -401,6 +446,15 @@ def main():
     t.add_argument('nolower')
     t.add_argument('lower')
     t.set_defaults(fn=cmd_table)
+    x = sub.add_parser('pixel', help='像素对拍：手机上逐例画 1 像素读回，与期望逐位比')
+    x.add_argument('spv')
+    x.add_argument('cases')
+    x.add_argument('--shader', help='只取 cases.json 里这个键的例')
+    x.add_argument('--words', default='0:4', help='例的字填进哪个 uniform 缓冲（组:绑定），缺省 0:4')
+    x.add_argument('--serial')
+    x.add_argument('--bin', help='已编好的 pixprobe（缺省现编）')
+    x.add_argument('--ndk')
+    x.set_defaults(fn=cmd_pixel)
     a = P.parse_args()
     a.fn(a)
 
