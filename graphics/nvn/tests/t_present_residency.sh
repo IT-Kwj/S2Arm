@@ -94,6 +94,9 @@ xcrun --sdk macosx clang "${common[@]}" -std=gnu11 -fobjc-arc \
 # -u 拉入真实前端与 GAL 定义；只沿用生产的弱引用放行（NVN_TEST_WEAK + 宿主的 S2A_HOST_WEAK），不启用 dynamic_lookup。
 shasum -a 256 "$root/graphics/nvn/tests/t_present_residency.m" "${objects[@]}" "$nvn" "$gal" "$dsx" "$widen" \
     "${front_objects[@]}" "$out/t_present_residency" > "$out/link-inputs.sha256"
+# PRESENT_RESIDENCY_BUILD_ONLY=1（12-17）：编完、链完即退，不起窗口。本测矩阵按真实上屏节拍判、合入后每晚跑；
+#   编译 / 链接这类确定性核对由 graphics/nvn/tests/t_present_build.sh 在合入前子键 present_build 里跑（10-25、12-12 两次链接红都是合入后才发现）
+if [[ ${PRESENT_RESIDENCY_BUILD_ONLY:-0} == 1 ]]; then printf 'present residency built without launching UI: %s\n' "$out/t_present_residency"; exit 0; fi
 
 bad=0
 for backend in mtl4 mtl3; do
