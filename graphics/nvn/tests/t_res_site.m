@@ -5,10 +5,13 @@
 //   负对照：旧实现这一行没有「resident by adding line」与按来源的移出
 //   按个数（大池长局 64 KB 小共享缓冲涨了看不出来源）：再由来源 9003 加 6 个 4 KB、来源 9004 加 1 个 8 MB → 按字节的前四 9004 排第一；
 //     按个数的前四 9003（6 个）排第一（初始化时别处也加了几个对象，其余名次不断言）。负对照：旧实现没有「most objects by adding line」
+//   只记自己有存储的字节（D-MN9Q 12-18：拆账分项合计是 Metal 合计的 3–4 倍）：来源 9005 加 64 KB 缓冲 + 它上面的 2D 行贴图 + 那张贴图的格式视图 + 一个 64 KB 零拷贝缓冲，
+//     期望来源 9005 当前驻留 4 个、字节 = 那个 64 KB 缓冲自己的 allocatedSize；全移出后归零。负对照：旧实现按每个对象的 allocatedSize 记，四个都算（≥ 4 × 64 KB）
 #ifndef RES_SITE_SOURCE
 #define RES_SITE_SOURCE "../gfx/nvn/nvn_mtl.m"
 #endif
 #include RES_SITE_SOURCE
+#include "s2a_t_result.h"
 
 static unsigned checks, failures;
 #define CHECK(c, ...) do { checks++; int ok=!!(c); failures+=!ok; printf("%s ",ok?"PASS":"FAIL"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while(0)
@@ -44,6 +47,22 @@ int main(void) { @autoreleasepool {
         CHECK(k1 >= 0 && g_rs_live[k1].fn && !strcmp(g_rs_live[k1].fn, "pkg_upload_") && g_rs_live[k1].n == 1,
               "来源 9001 记下函数名 pkg_upload_，移出 2 个后剩 1 个、名字还在（得 %s，%lld 个）", k1 >= 0 && g_rs_live[k1].fn ? g_rs_live[k1].fn : "无", k1 >= 0 ? (long long)g_rs_live[k1].n : -1LL);
     }
-    printf("%s t_res_site：%u 项，失败 %u\n", failures ? "✗" : "✓", checks, failures);
-    return failures ? 1 : 0;
+    {   // 只记自己有存储的字节
+        id<MTLBuffer> own = [g_dev newBufferWithLength:65536 options:MTLResourceStorageModeShared];
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Uint width:64 height:64 mipmapped:NO];
+        d.resourceOptions = own.resourceOptions; d.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+        id<MTLTexture> rows = [own newTextureWithDescriptor:d offset:0 bytesPerRow:1024];
+        id<MTLTexture> view = [rows newTextureViewWithPixelFormat:MTLPixelFormatRGBA32Float];
+        void *mem = NULL; posix_memalign(&mem, 16384, 65536);
+        id<MTLBuffer> nc = nocopy_buf(mem, 65536, ^(void *q, NSUInteger l) { (void)l; free(q); });
+        res_add_at(own, 9005, "t_other"); res_add_at(rows, 9005, "t_other"); res_add_at(view, 9005, "t_other"); res_add_at(nc, 9005, "t_other");
+        int k5 = -1; for (int k = 0; k < RS_SITES; k++) if (g_rs_live[k].line == 9005) k5 = k;
+        CHECK(rows && view && nc && k5 >= 0 && g_rs_live[k5].n == 4 && g_rs_live[k5].bytes == (int64_t)own.allocatedSize,
+              "缓冲 + 缓冲上的贴图 + 贴图视图 + 零拷贝缓冲：4 个、只记缓冲自己的 %llu 字节（得 %lld 个 %lld 字节）",
+              (unsigned long long)own.allocatedSize, k5 >= 0 ? (long long)g_rs_live[k5].n : -1LL, k5 >= 0 ? (long long)g_rs_live[k5].bytes : -1LL);
+        res_remove(view); res_remove(rows); res_remove(nc); res_remove(own);
+        CHECK(k5 >= 0 && g_rs_live[k5].n == 0 && g_rs_live[k5].bytes == 0, "全移出后来源 9005 归零（加减两头算出同一个数）");
+    }
+    printf("t_res_site：%u 项，失败 %u\n", checks, failures);
+    return S2A_T_RESULT("t_res_site", failures);
 } }
