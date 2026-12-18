@@ -36,6 +36,9 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
 
         public int Count => _nodes.Count;
 
+        /// <summary>S2A：Case 块这一路的常量。</summary>
+        public int CaseValue { get; init; }
+
         public AstBlock(AstBlockType type, IAstNode condition = null)
         {
             Type = type;
