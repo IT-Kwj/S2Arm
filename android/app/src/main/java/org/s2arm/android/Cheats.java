@@ -359,20 +359,10 @@ final class Cheats {
         if (raw.length > MAX_ZIP_IMPORT) return "zip > 16 MB";
         List<String> names = new ArrayList<>();
         List<byte[]> contents = new ArrayList<>();
-        // 条目名先按 UTF-8 解；中文 Windows 打的包条目名是 GBK 且不带 UTF-8 标志位，按 UTF-8 解会抛 IllegalArgumentException（MALFORMED），
-        //   整包导不进来——这时按 GBK 重读一遍（带 UTF-8 标志位的条目 ZipInputStream 照旧按 UTF-8 解）
-        String why;
-        try {
-            why = readZipTxt(raw, StandardCharsets.UTF_8, names, contents);
-        } catch (IllegalArgumentException notUtf8) {
-            names.clear();
-            contents.clear();
-            try {
-                why = readZipTxt(raw, java.nio.charset.Charset.forName("GBK"), names, contents);
-            } catch (IllegalArgumentException notGbk) {
-                return "zip entry names are neither UTF-8 nor GBK";
-            }
-        }
+        // 条目名自己解，不交给 ZipInputStream 的字符集：中文 Windows 打的包条目名是 GBK、不带 UTF-8 标志位，按 UTF-8 解坏名时
+        //   各平台行为不一——旧 JDK 抛 IllegalArgumentException、新 JDK 抛 ZipException（被当成「not a zip」）、安卓（12-18 vivo 实测）
+        //   不抛而替成 U+FFFD，文件名落成一串 �（同字节数的两个名字还会互相覆盖）。按 ISO-8859-1 读拿回原字节（永不解坏），再由 entryName 判
+        String why = readZipTxt(raw, names, contents);
         if (why != null) return why;
         if (names.isEmpty()) return "no .txt in zip";
         for (int i = 0; i < names.size(); i++) {
@@ -383,13 +373,13 @@ final class Cheats {
         return null;
     }
 
-    /** 按给定字符集读一遍 zip，把 .txt 收进 names / contents；回 null = 读完，否则是失败原因。条目名解不出时抛 IllegalArgumentException。 */
-    private static String readZipTxt(byte[] raw, java.nio.charset.Charset charset, List<String> names, List<byte[]> contents) throws IOException {
+    /** 读一遍 zip，把 .txt 收进 names / contents；回 null = 读完，否则是失败原因。 */
+    private static String readZipTxt(byte[] raw, List<String> names, List<byte[]> contents) throws IOException {
         long total = 0;
-        try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(raw), charset)) {
+        try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(raw), StandardCharsets.ISO_8859_1)) {
             for (ZipEntry entry; (entry = zip.getNextEntry()) != null; ) {
                 if (entry.isDirectory()) continue;
-                String path = entry.getName().replace('\\', '/');
+                String path = entryName(entry.getName()).replace('\\', '/');
                 if (path.startsWith("__MACOSX/") || path.contains("/__MACOSX/")) continue;
                 String base = path.substring(path.lastIndexOf('/') + 1);
                 if (base.startsWith("._") || !base.toLowerCase(Locale.ROOT).endsWith(".txt")) continue;
@@ -405,6 +395,23 @@ final class Cheats {
             return "not a zip";
         }
         return null;
+    }
+
+    /** 按 ISO-8859-1 读出的条目名 → 真名。有 U+00FF 以上的字 = 条目带 UTF-8 标志位、ZipInputStream 已按 UTF-8 解好，原样用；
+     *  否则拿回原字节，严格按 UTF-8、再严格按 GBK 解；都不是就按字节原样留名（不丢文件、名字互不相同）。
+     *  带标志位但只含 Latin-1 字（如 é）的名字也会走再解一遍：金手指文件名是构建号或中文，碰不到。 */
+    static String entryName(String latin1) {
+        for (int i = 0; i < latin1.length(); i++) if (latin1.charAt(i) > 0xFF) return latin1;
+        byte[] bytes = latin1.getBytes(StandardCharsets.ISO_8859_1);
+        for (java.nio.charset.Charset cs : new java.nio.charset.Charset[] {StandardCharsets.UTF_8, java.nio.charset.Charset.forName("GBK")}) {
+            try {
+                return cs.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT).decode(java.nio.ByteBuffer.wrap(bytes)).toString();
+            } catch (java.nio.charset.CharacterCodingException notThis) {
+                // 换下一个字符集
+            }
+        }
+        return latin1;
     }
 
     /** 删一份文件时一起停用的键：「文件名/」开头的。 */

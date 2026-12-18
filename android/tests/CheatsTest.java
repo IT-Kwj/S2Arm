@@ -244,6 +244,13 @@ public final class CheatsTest {
         eq(Cheats.importFile(dir, "gbk.zip", new ByteArrayInputStream(gbkOut.toByteArray()), imported), null, "⑥c GBK 条目名的 zip 导入成功");
         eq(imported, List.of("0100ABCDEF123457.txt", "说明.txt"), "⑥c GBK 中文条目名解对、目录拍平");
         eq(read(dir.resolve("说明.txt")), zhCheat, "⑥c GBK 包里的 txt 原文落盘");
+        // ⑥d 条目名逐个解（期望手写；GBK 码 说=CB B5 明=C3 F7）。安卓 ZipInputStream 按 UTF-8 解 GBK 名不抛、替成 U+FFFD（12-18 vivo 实测落成一串 �），
+        //   所以名字不交给 ZipInputStream 的字符集，按 ISO-8859-1 拿回原字节自己解
+        eq(Cheats.entryName("0100ABCDEF123457.txt"), "0100ABCDEF123457.txt", "⑥d ASCII 名原样");
+        eq(Cheats.entryName("\u00CB\u00B5\u00C3\u00F7.txt"), "说明.txt", "⑥d 不带标志位的 GBK 名按 GBK 解");
+        eq(Cheats.entryName("\u00E8\u00AF\u00B4\u00E6\u0098\u008E.txt"), "说明.txt", "⑥d 不带标志位的 UTF-8 名按 UTF-8 解");
+        eq(Cheats.entryName("说明.txt"), "说明.txt", "⑥d 带标志位、已解好的名原样");
+        eq(Cheats.entryName("\u0081 .txt"), "\u0081 .txt", "⑥d 两种都不是：按原字节留名，不丢");
         byte[] noTxt = zipOf(new String[] {"readme.md"}, new byte[][] {"x".getBytes(StandardCharsets.UTF_8)});
         eq(Cheats.importFile(dir, "none.zip", new ByteArrayInputStream(noTxt)), "no .txt in zip", "⑥ zip 里没有 txt 报原因");
         byte[] bigZip = zipOf(new String[] {"big.txt"}, new byte[][] {new byte[Cheats.MAX_IMPORT + 1]});
