@@ -471,6 +471,9 @@ static void rs_live_bump(int line, const char *fn, int64_t n, int64_t bytes) {  
 //   缓冲上建的贴图（tbuf_as_2d 单项 4.9–8.5 GB）、贴图视图、堆里的对象、零拷贝缓冲的 allocatedSize 都是别人那份存储的全长，各记一遍就虚高，排不出真大头）。
 //   这些记 0：存储算在它挂的缓冲 / 母贴图 / 堆（回收堆另有 g_rh_heap_bytes）/ 游戏内存（g_nocopy_bytes）那份里。属性建后不变，加减两头算出同一个数
 static int64_t rs_own_bytes(id<MTLResource> r) {
+    // 驻留集里也有 MTLHeap（稀疏放置堆，stex_resident）：它不是 MTLResource、没有 heap / buffer 属性（取了就抛 unrecognized selector，12-18 合入 44811cc96 后
+    //   一款 Switch 2 赛车游戏一建放置堆就崩），堆就是真存储，记它自己的全长
+    if (![(id)r conformsToProtocol:@protocol(MTLResource)]) return (int64_t)((id<MTLAllocation>)r).allocatedSize;
     if (r.heap) return 0;
     if ([r conformsToProtocol:@protocol(MTLTexture)]) { id<MTLTexture> t = (id<MTLTexture>)r; return t.buffer || t.parentTexture ? 0 : (int64_t)r.allocatedSize; }
     return objc_getAssociatedObject(r, &g_nocopy_key) ? 0 : (int64_t)r.allocatedSize;

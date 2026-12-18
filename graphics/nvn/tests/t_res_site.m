@@ -63,6 +63,32 @@ int main(void) { @autoreleasepool {
         res_remove(view); res_remove(rows); res_remove(nc); res_remove(own);
         CHECK(k5 >= 0 && g_rs_live[k5].n == 0 && g_rs_live[k5].bytes == 0, "全移出后来源 9005 归零（加减两头算出同一个数）");
     }
+    {   // 驻留集里可能出现的全部资源类型各放一个（12-18：以后加任何按对象记账都过这一遍；当天 rs_own_bytes 对 MTLHeap 取 heap 属性，一加放置堆就崩）。
+        //   期望按「有没有自己的存储」手写：缓冲 / 贴图 / 自动堆 / 放置堆记全长，贴图视图 / 缓冲上的贴图 / 堆里分出的贴图记 0；每种进出各一次不崩、移出后归零
+        MTLHeapDescriptor *ah = [MTLHeapDescriptor new]; ah.size = 1 << 20; ah.storageMode = MTLStorageModePrivate;
+        MTLHeapDescriptor *ph = [MTLHeapDescriptor new]; ph.size = 1 << 20; ph.storageMode = MTLStorageModePrivate; ph.type = MTLHeapTypePlacement;
+        id<MTLHeap> hauto = [g_dev newHeapWithDescriptor:ah], hplace = [g_dev newHeapWithDescriptor:ph];
+        id<MTLBuffer> buf = [g_dev newBufferWithLength:65536 options:MTLResourceStorageModeShared];
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView; td.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> tex = [g_dev newTextureWithDescriptor:td], view = [tex newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
+        MTLTextureDescriptor *bd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO];
+        bd.resourceOptions = buf.resourceOptions; bd.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> btex = [buf newTextureWithDescriptor:bd offset:0 bytesPerRow:256];
+        MTLTextureDescriptor *hd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO]; hd.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> htex = [hauto newTextureWithDescriptor:hd];
+        struct { const char *name; id obj; int64_t want; } kinds[] = {
+            {"缓冲", buf, (int64_t)buf.allocatedSize}, {"贴图", tex, (int64_t)tex.allocatedSize}, {"贴图视图", view, 0}, {"缓冲上的贴图", btex, 0},
+            {"堆里分出的贴图", htex, 0}, {"自动堆", hauto, (int64_t)hauto.size}, {"放置堆", hplace, (int64_t)hplace.size} };
+        for (int i = 0; i < (int)(sizeof kinds / sizeof *kinds); i++) {
+            int line = 9100 + i; res_add_at((id<MTLResource>)kinds[i].obj, line, "t_other");
+            int k = -1; for (int q = 0; q < RS_SITES; q++) if (g_rs_live[q].line == line) k = q;
+            CHECK(kinds[i].obj && k >= 0 && g_rs_live[k].n == 1 && g_rs_live[k].bytes == kinds[i].want,
+                  "驻留集类型覆盖：%s 进驻留集不崩、记 %lld 字节（得 %lld）", kinds[i].name, (long long)kinds[i].want, k >= 0 ? (long long)g_rs_live[k].bytes : -1LL);
+            res_remove((id<MTLResource>)kinds[i].obj);
+            CHECK(k >= 0 && g_rs_live[k].n == 0 && g_rs_live[k].bytes == 0, "驻留集类型覆盖：%s 移出后归零", kinds[i].name);
+        }
+    }
     printf("t_res_site：%u 项，失败 %u\n", checks, failures);
     return S2A_T_RESULT("t_res_site", failures);
 } }
