@@ -261,6 +261,44 @@ namespace S2A.Services
             }
         }
 
+        // ---- 安卓：其他模拟器 / 工具的存档导入（#3268）----
+        // 安卓平台的存档归 Ryujinx 数据根（Host.Configuration != null，Folder() 不启用 SaveData 镜像）。其他工具的存档经 SaveTransfer
+        //   inspect / restore 放进应用私有的待读文件夹，起局时原生层把路径写进 S2A_SAVE_IMPORT_FOLDER；这里按同一套 Detect / SeedFrom
+        //   读入当前存档，成功后删掉待读文件夹（不写回：常规对局仍只在数据根里存）。认不出时保留文件夹、写 savedata-problem.txt，
+        //   与 iOS SaveData 的处理一致，下次起局会再提示。
+        public const string PendingImportEnv = "S2A_SAVE_IMPORT_FOLDER";
+        public static void ReadPendingImport(Switch device, ulong programId)
+        {
+            string folder = Environment.GetEnvironmentVariable(PendingImportEnv);
+            if (string.IsNullOrEmpty(folder) || !Path.IsPathRooted(folder) || !Directory.Exists(folder)) return;
+            _programId = programId; _keep = false;
+            _secondaryStates.Clear();
+            _primaryUser = device.System.AccountManager.LastOpenedUser.UserId;
+            string state = StatePath() + ".import";   // 每次按「没有旧摘要」读：读完即删待读文件夹，不依赖摘要跳过
+            try { if (File.Exists(state)) File.Delete(state); } catch (IOException) { }
+            try
+            {
+                ReadInFor(device, programId, folder, state, ProblemPath(), null, out _atLaunch, out _keep);
+            }
+            finally
+            {
+                bool read = !_keep && File.Exists(state);
+                try { if (File.Exists(state)) File.Delete(state); } catch (IOException) { }
+                if (read)
+                {
+                    try
+                    {
+                        Directory.Delete(folder, recursive: true);
+                        Console.Error.WriteLine($"S2A 存档导入：已读入并清理待读存档 {folder}");
+                    }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                    {
+                        Red.Report("存档导入：待读存档放进游戏后没删掉（不影响这局）", $"{folder}：{e.Message}");
+                    }
+                }
+            }
+        }
+
         internal static void ReadSecondary(Switch device, LocalPlayer.PlayerEntry player)
         {
             if (player.FolderPath == null || _programId == 0) return;

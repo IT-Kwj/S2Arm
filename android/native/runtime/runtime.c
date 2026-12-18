@@ -165,6 +165,10 @@ static int run_common(const struct s2a_android_runtime_request *r,
         int drc = s2a_android_docs_bind(r->services.state_dir);
         if (drc)
             fprintf(stderr, "[s2a] 【红】S2A_DOCS bind failed (errno=%d): docs-root records (direct_guard, patches) unavailable\n", drc);
+        // 其他模拟器 / 工具存档导入的待读目录（#3268）：state 目录的同级 SaveData；服务层 SaveTransfer 写到那里，起局读入后清掉。
+        int sirc = s2a_android_save_import_bind(r->services.state_dir);
+        if (sirc)
+            fprintf(stderr, "[s2a] 【红】S2A_SAVE_IMPORT_FOLDER bind failed (errno=%d): community save import unavailable\n", sirc);
     }
     if (g_prelog[0]) { fputs(g_prelog, stderr); fflush(stderr); g_prelog[0] = 0; }   // 会话日志接上之前记下的行（run_v2）
 #endif

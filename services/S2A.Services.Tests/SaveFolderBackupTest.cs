@@ -156,6 +156,28 @@ namespace S2A.Services.Tests
             string p1 = Prev(); Played(2); string p2 = Prev();
             Check("读入换存档后上一份 = 换之前的；游戏再存一次上一份就变了", "1 → 7", $"{p1} → {p2}");
 
+            // ⑬ 安卓：其他模拟器 / 工具的存档导入（#3268）：S2A_SAVE_IMPORT_FOLDER 指向的待读目录按同一套识别读入当前存档，读成功删掉待读目录；
+            //    认不出时保留目录并写原因；Folder() 不启用写回镜像（安卓常规对局仍只在数据根里存）
+            {
+                string pending = Path.Combine(t, "android-pending-import");
+                Dir("android-pending-import", ("game.sav", [6]));
+                Environment.SetEnvironmentVariable("S2A_SAVE_FOLDER", null);
+                Environment.SetEnvironmentVariable(SaveFolder.PendingImportEnv, pending);
+                SaveFolder.ReadPendingImport(Host.Device, Pid);
+                string okRead = Read("game.sav");
+                bool cleaned = !Directory.Exists(pending);
+                Dir("android-pending-import", ("cheats/a.txt", [1]));
+                long redP = Red.Total;
+                SaveFolder.ReadPendingImport(Host.Device, Pid);
+                string problemPath = Path.Combine(Ryujinx.Common.Configuration.AppDataManager.BaseDirPath, SaveFolder.ProblemFile);
+                string whyP = File.Exists(problemPath) ? File.ReadAllText(problemPath) : "无";
+                bool kept = Directory.Exists(pending) && File.Exists(Path.Combine(pending, "cheats/a.txt"));
+                Environment.SetEnvironmentVariable(SaveFolder.PendingImportEnv, null);
+                Check("安卓待读存档导入：读入并清理 / 认不出保留并报红、不写回镜像", "6、已清理；放进来的是金手指（cheats），不是存档、True、报红 +1、Folder 无",
+                    $"{okRead}、{(cleaned ? "已清理" : "还在")}；{whyP}、{kept}、报红 +{Red.Total - redP}、Folder {(SaveFolder.Folder() == null ? "无" : "有")}");
+                File.Delete(problemPath);
+            }
+
             Environment.SetEnvironmentVariable("S2A_SAVE_FOLDER", null);
             File.Delete(state);
             Directory.Delete(t, true);

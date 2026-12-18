@@ -15,6 +15,10 @@
     <string name="import_save_access_failed">Cierra el juego si está en marcha y comprueba que la copia de seguridad se pueda leer.</string>
     <string name="import_save_failed">No se pudo importar la partida guardada. %1$s</string>
     <string name="import_save_done">Partida guardada restaurada (%1$d archivos). Abre el juego para continuar.</string>
+    <string name="import_save_pick_file">Elegir un archivo de copia (ZIP o .s2asave)…</string>
+    <string name="import_save_pick_folder">Elegir una carpeta de partidas guardadas…</string>
+    <string name="import_save_community_summary">Se ha reconocido una partida guardada de otro emulador o herramienta para %1$s (%2$d archivos, %3$d bytes). Al confirmar, primero se hace una copia de tu partida actual y luego se coloca esta para que el juego la cargue la próxima vez que lo inicies.</string>
+    <string name="import_save_pending_done">Partida colocada para %1$s (%2$d archivos). Inicia el juego para cargarla; antes se ha hecho una copia de tu partida anterior.</string>
     <string name="export_save">Exportar partida guardada actual…</string>
     <string name="export_save_backup">Exportar copia de seguridad anterior a la restauración…</string>
     <string name="export_save_running">Procesando partidas guardadas, espera…</string>

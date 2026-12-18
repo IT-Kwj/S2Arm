@@ -17,6 +17,10 @@
     <string name="import_save_access_failed">Close the game if it is running and check that the backup is readable.</string>
     <string name="import_save_failed">Save import failed. %1$s</string>
     <string name="import_save_done">Save restored (%1$d files). Open the game to continue.</string>
+    <string name="import_save_pick_file">Choose a backup file (ZIP or .s2asave)…</string>
+    <string name="import_save_pick_folder">Choose a save folder…</string>
+    <string name="import_save_community_summary">For %1$s: a save from another emulator or tool was recognized (%2$d files, %3$d bytes). After you confirm, your current save is backed up first, then this save is placed for the game to load the next time you start it.</string>
+    <string name="import_save_pending_done">Save placed for %1$s (%2$d files). Start the game to load it; your previous save was backed up first.</string>
     <!-- Save export (#528 item 12): the first eight are verbatim iOS save.* strings (ios/l10n/en.lproj), checked by SaveExportTest -->
     <string name="export_save">Export current save…</string>
     <string name="export_save_backup">Export pre-restore backup…</string>
