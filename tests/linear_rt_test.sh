@@ -12,6 +12,7 @@ python3 - "$repo" "$tmp" <<'PY'
 import os, re, subprocess, sys
 repo, D = sys.argv[1:]; os.chdir(repo); cc = os.environ.get('CC', 'cc')
 def die(s): print('【红】' + s); sys.exit(1)
+def reds(r): return ''.join('\n  ' + l for l in [l for l in r.stdout.splitlines() if '【红】' in l][:40])   # 被测程序自己的红行（门禁只留本脚本输出：不打出来就定位不了哪几项红）
 mk = open('runtime/tests/mk/nvn_replay.mk', encoding='utf-8').read()
 core = re.search(r'^NVN_REPLAY_CORE := (.*?)\n(?=[^ \t])', mk, re.M | re.S)[1].replace('\\\n', ' ').replace('$(NVN_REPLAY_DIR)', 'graphics/nvn/replay').split()
 weak = subprocess.check_output([sys.executable, 'tools/weak_link_decl.py', 'flags', 'replay'], text=True).split() if sys.platform == 'darwin' else []
@@ -35,12 +36,12 @@ CASES = ('t_linear_wb_land', 't_linear_wb_retry', 't_linear_rt_upload')
 for case in CASES:
     if 'static void %s(void)' % case not in tsrc or ' %s();' % case not in tsrc: die('用例不在或没被 main 调：' + case)
 base = objs('rt'); link(D + '/rt', base); r, last = run(D + '/rt')
-if r.returncode or '，0 项红' not in last: die('回放核整套：' + last + r.stdout[-300:])
+if r.returncode or '，0 项红' not in last: die('回放核整套：' + last + reds(r) + r.stdout[-300:])
 print('回放核整套（含 %s）：%s' % (' / '.join(CASES), last), flush=True)
 san = ['-fsanitize=address,undefined', '-fno-sanitize-address-use-after-scope']
 link(D + '/asan', objs('asan', san), san)
 r, last = run(D + '/asan', dict(os.environ, ASAN_OPTIONS='detect_leaks=0:detect_stack_use_after_scope=0'))
-if r.returncode or '，0 项红' not in last or 'runtime error' in r.stderr: die('ASan / UBSan：' + last + r.stderr[-600:])
+if r.returncode or '，0 项红' not in last or 'runtime error' in r.stderr: die('ASan / UBSan：' + last + reds(r) + '\n' + r.stderr[-600:])
 print('ASan / UBSan：' + last, flush=True)
 RES, EXEC = 'graphics/nvn/replay/rp_res.c', 'graphics/nvn/replay/rp_exec.c'
 FLUSH = '    rp_tex_flush_linear_writes(g_cmd);'   # 合并后 g_sub 留到线性回写之后（S2Harmony 收尾结构），回写这一行单独一句
