@@ -1501,7 +1501,7 @@ public sealed unsafe class AndroidVulkanRuntime
             double seconds = (now - _windowStart) / (double)System.Diagnostics.Stopwatch.Frequency;
             long depthCount = c.PresentDepthCount - _last.PresentDepthCount;
             double depth = depthCount > 0 ? (c.PresentDepthSum - _last.PresentDepthSum) / (double)depthCount : 0;
-            Console.Error.WriteLine($"[s2a] 拆线程 {_frames} 帧：呈现 {_frames / seconds:F2} 帧/s；" +
+            Console.Error.WriteLine($"[s2a] 拆线程 {_frames} 帧（{seconds:F2} s；帧率读数见「上屏帧率」行）：" +
                 $"模拟线程 CPU {Cpu(simCpu, _lastSimCpu, _frames)}（FIFO 空等 {PerFrameMs(simFifo - _lastSimFifo, _frames):F2}、" +
                 $"出图节流等 {PerFrameMs(c.FrameWaitTicks - _last.FrameWaitTicks, _frames):F2} ms/帧）；" +
                 $"渲染线程 CPU {Cpu(renderCpu, _lastRenderCpu, _frames)}（空等 {PerFrameMs(c.IdleTicks - _last.IdleTicks, _frames):F2} ms/帧，" +
@@ -1540,7 +1540,7 @@ public sealed unsafe class AndroidVulkanRuntime
             }
             long frames = _windowFrames;
             double seconds = (_windowStart - _firstAt) / (double)System.Diagnostics.Stopwatch.Frequency;
-            Console.Error.WriteLine($"[s2a] 拆线程收局（截至最后一个整窗口）：{frames} 帧、{seconds:F1} s（{frames / seconds:F2} 帧/s）；" +
+            Console.Error.WriteLine($"[s2a] 拆线程收局（截至最后一个整窗口）：{frames} 帧、{seconds:F1} s；" +
                 $"模拟线程 CPU {Cpu(_lastSimCpu, _firstSimCpu, frames)}（FIFO 空等 {PerFrameMs(_lastSimFifo - _firstSimFifo, frames):F2}、" +
                 $"出图节流等 {PerFrameMs(_last.FrameWaitTicks - _first.FrameWaitTicks, frames):F2} ms/帧）；" +
                 $"渲染线程 CPU {Cpu(_lastRenderCpu, _firstRenderCpu, frames)}（空等 {PerFrameMs(_last.IdleTicks - _first.IdleTicks, frames):F2} ms/帧）；" +

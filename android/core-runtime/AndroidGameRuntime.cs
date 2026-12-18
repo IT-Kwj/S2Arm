@@ -37,6 +37,9 @@ namespace S2A.Android.Aot
         [DllImport("s2a_native")] private static extern int s2a_android_vk_session_stop();
         [DllImport("s2a_native")] private static extern ulong s2a_android_vk_present_count();
         [DllImport("s2a_native")] private static extern ulong s2a_android_nvn_present_count();
+        // 上屏帧率行（android/native/present_fps.h）：三条呈现路径同一函数、同一 5 秒窗口、同一格式；通用 GPU 路径号
+        [DllImport("s2a_native")] private static extern void s2a_present_fps_note(int path);
+        private const int PresentFpsGeneric = 2;   // = S2A_PRESENT_GENERIC（present_fps_test 核两边一致）
         // t-direct-frametimes：逐帧帧时间局末转储（generic 经此触发；direct 已由 adapter shutdown 转过，空记录无输出）。
         [DllImport("s2a_native")] private static extern void s2a_frame_log_dump();
         // 手机六轴 / 震动（#528 第 10 项，android/native/phone_feedback.c）：宿主函数地址登记给服务层（主程序句柄查不到本库导出）
@@ -326,6 +329,7 @@ namespace S2A.Android.Aot
                     _gpu = new AndroidVulkanRuntime(request->LeaseApi, request->Session, error => Fatal(ServiceError.Gpu, error), game, transferFullClears, state);
                     if (_metrics != null) _gpu.FramePresented = _metrics.Present;
                     _gpu.FramePresented += PresentCounter.Observe;
+                    _gpu.FramePresented += _ => s2a_present_fps_note(PresentFpsGeneric);
                     Exports.RendererFactory = _gpu.CreateRenderer;
                 }
                 Exports.AfterBoot = (device, tracking) =>

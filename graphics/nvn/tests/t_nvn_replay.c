@@ -14410,7 +14410,7 @@ static void t_fps_target_segments(void) {
     // 下一窗口沿用最后的间隔；一帧没上屏也打一行（0 值）
     CHECK(w.n == 1 && w.s[0].itv == 1 && w.s[0].frames == 0 && w.s[0].t0 == t);
     fseg_emit(&w, t + 5 * S, fseg_cap);
-    CHECK(g_fseg_n == 4 && strstr(g_fseg_lines[3], "第 1/1 段") && strstr(g_fseg_lines[3], "上屏 0 帧、实际 0.0 帧/秒、达标 0%；超过目标间隔 1.5 倍 0 帧、超过 100 毫秒 0 帧"));
+    CHECK(g_fseg_n == 4 && strstr(g_fseg_lines[3], "第 1/1 段") && strstr(g_fseg_lines[3], "上屏 0 帧、达标 0%；超过目标间隔 1.5 倍 0 帧、超过 100 毫秒 0 帧"));
     // 设的时刻不在当前段里（早于段起点）：断在这一帧
     memset(&w, 0, sizeof w); fseg_frame(&w, T0, 1, 0); fseg_frame(&w, T0 + S, 2, T0 - S);
     CHECK(w.n == 2 && w.s[1].t0 == T0 + S);

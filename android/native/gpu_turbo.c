@@ -6,6 +6,7 @@
 #include "gpu_turbo.h"
 #include "gpu_turbo_policy.h"
 #include "idle_pace.h"
+#include "present_fps.h"
 #include "system_tuning.h"
 #include <errno.h>
 #include <pthread.h>
@@ -353,6 +354,7 @@ static void ensure_cv_locked(void) {
 static void lifecycle_changed_locked(void) {
     atomic_fetch_add_explicit(&g_kick, 1, memory_order_relaxed);
     atomic_store_explicit(&g_last_frame_ns, 0, memory_order_relaxed);   // 前后台 / 显示面变化后的第一帧不计间隔（那一段不是游戏在出图）
+    s2a_present_fps_reset();                                            // 上屏帧率行同理：没满的窗口丢掉（present_fps.c）
     if (!started && !atomic_load(&g_stop) && atomic_load(&g_fg) && atomic_load(&g_surface)) {
         if (pthread_create(&thr, NULL, gpu_turbo_main, NULL) == 0) started = 1;
         else turbo_log("监控线程起不来，本局不锁频");
