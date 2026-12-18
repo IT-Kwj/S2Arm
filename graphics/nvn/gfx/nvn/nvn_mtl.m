@@ -1398,20 +1398,20 @@ uint64_t nvn_be_pool_host_overlap(uint64_t lo, uint64_t hi) {
     pthread_mutex_unlock(&g_mu);
     return got > hi - lo ? hi - lo : got;   // 块与块、块与整池缓冲会重叠：上限是这段本身
 }
-// 虚拟池里跨不同物理内存的一段的副本（hle_nvn.c vsh_*）：宿主内存 host 上的零拷贝缓冲，登记在虚拟池地址 at；缓冲放掉时（延迟释放之后）才 munmap
-static int nvn_be_pool_add_at_body(uint64_t at, uint64_t len, void *host, uint64_t hlen, const void *key) {
+// 虚拟池里跨不同物理内存的一段的副本 / 视图（hle_nvn.c vsh_*）：宿主内存 host 上的零拷贝缓冲，at 处的字节在 host + skew（视图从宿主页起、段起点不在页上）；缓冲放掉时（延迟释放之后）才 munmap
+static int nvn_be_pool_add_at_body(uint64_t at, uint64_t len, void *host, uint64_t hlen, uint64_t skew, const void *key) {
     mtl_init(); g_reg_gen++;
     id<MTLBuffer> buf = nocopy_buf(host, (NSUInteger)hlen, ^(void *q, NSUInteger n) { munmap(q, n); });
     if (!buf) { munmap(host, (size_t)hlen); return 0; }
     pthread_mutex_lock(&g_mu);
     if (g_npool == g_cap) { int c = g_cap ? g_cap * 2 : 64; if (!GROW(g_pools, (size_t)c * sizeof *g_pools, "memory pool table")) { pthread_mutex_unlock(&g_mu); return 0; } g_cap = c; }   // buf (unkept) goes now, and munmaps
     g_plast = -1; atomic_fetch_add(&g_pool_gen, 1); if (addr_meets((uintptr_t)at, (uintptr_t)(at + len))) atomic_fetch_add(&g_gmem_pgen, 1);
-    g_pools[g_npool++] = (pool_ent){(uintptr_t)at, (uintptr_t)(at + len), (uintptr_t)at, buf, buf.gpuAddress, key, 0, (uintptr_t)host, .vpf = 1}; pidx_added(); g_pool_adds++;
+    g_pools[g_npool++] = (pool_ent){(uintptr_t)at, (uintptr_t)(at + len), (uintptr_t)(at - skew), buf, buf.gpuAddress, key, 0, (uintptr_t)host, .vpf = 1}; pidx_added(); g_pool_adds++;
     [g_keep addObject:buf];
     pthread_mutex_unlock(&g_mu);
     return 1;
 }
-int nvn_be_pool_add_at(uint64_t at, uint64_t len, void *host, uint64_t hlen, const void *key) { @autoreleasepool { return nvn_be_pool_add_at_body(at, len, host, hlen, key); } }
+int nvn_be_pool_add_at(uint64_t at, uint64_t len, void *host, uint64_t hlen, uint64_t skew, const void *key) { @autoreleasepool { return nvn_be_pool_add_at_body(at, len, host, hlen, skew, key); } }
 
 static dispatch_queue_t ph_queue(void);   // first-upload page hashes (see NvPkg ph)
 // 最近注销的池（地址兜底 addr_adhoc 的取证：兜底的地址是不是落在一个已释放的池里）：环形 128 条，g_mu 下读写
@@ -1450,8 +1450,9 @@ static void nvn_be_pool_del_body(const void *mem) {
         if (g_pools[i].key != mem || g_pools[i].dead) continue;
         if (!g_pools[i].alias && nd < 16) { dlo[nd] = g_pools[i].lo; dhi[nd] = g_pools[i].hi; nd++; }
         // 当场删的两类：地址兜底自己登记的池（adhoc_drop：上一次提交已回放完）；虚拟池的别名（撤页 / 改挂是队列上的映射操作，按提交顺序生效，
-        //   留着旧别名会让之后的读写落到撤掉 / 改挂前的物理页：t_nvn_vpool_unaligned ④⑤）
-        if (t_freed_skip || g_pools[i].alias) { pool_remove_at(i); i = -1; continue; }
+        //   留着旧别名会让之后的读写落到撤掉 / 改挂前的物理页：t_nvn_vpool_unaligned ④⑤）；虚拟池的副本 / 视图同理（#2696：视图让位给它底下各段的别名、副本让位给视图，
+        //   旧条目多留两次提交就和新条目叠在同一地址上，查到哪条看次序：t_nvn_vpool_span ⑥）。缓冲照样走延迟释放（pool_remove_at），在途命令用完才放
+        if (t_freed_skip || g_pools[i].alias || g_pools[i].vpf) { pool_remove_at(i); i = -1; continue; }
         { uint64_t q = g_freed_seq++; g_freed[q % FREED_RING].lo = g_pools[i].lo; g_freed[q % FREED_RING].hi = g_pools[i].hi; g_freed[q % FREED_RING].seq = q; }   // 取证环按游戏释放的时刻记
         g_pools[i].dead = g_sub_serial + 2;
     }

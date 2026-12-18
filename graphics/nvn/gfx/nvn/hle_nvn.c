@@ -5693,7 +5693,7 @@ typedef struct { const uint8_t *phys; uint64_t gen; } vpte;
 // One per virtual pool, allocated at Initialize and freed at Finalize. run: the runs of consecutive physical memory, grown as needed (a texture's pool usually has 1–3; Monster Hunter Rise's heap hundreds)
 struct vpool { const pool_t *pool; uint8_t *base; uint64_t len, size, top; int nrun; struct vrun { uint64_t lo, hi; const uint8_t *phys; } *run; vpte **pt;
     struct vlog_ent { uint64_t off, len; } *log; _Atomic uint64_t nlog;   // 映射变更日志（马车世界缺口 ①，照上游参考实现（MIT）hle_nvn.c vlog）：每次映射请求 [off, off + len) 进环（VLOG_N），nlog 是总条数；有人问才建（nvn_sparse_log_seq）
-    int nsh, csh; struct vshb { uint64_t off, len, stamp; uint8_t *mem; } *sh;   // copies (see vsh_*): virtual offset and length, dirty stamp of the last fill, host memory (its replay buffer owns it)
+    int nsh, csh; struct vshb { uint64_t off, len, stamp; uint8_t *mem; int view; } *sh;   // copies and views (see vsh_*): virtual offset and length, dirty stamp of the last fill, host bytes at off (its replay buffer owns them); view: remapped physical pages, not a copy
     _Atomic uint64_t gen; uint64_t id;   // gen：本池最近一次映射请求的全局代号（vpt_set）；id：建池序号（全局递增，池对象地址复用时区分新旧池）。GPU 写的稀疏贴图按它们跟映射（nvn_mtl.m gstex_*）
 };   // base: the pool's address (a number, no host memory behind it); len: its share of the window (size rounded up to 2 MB); top: highest mapped end so far (logged per 128 MB)
 // Where the virtual pools are found: by pool pointer in a hash table (texture lookups ask per texture whether its pool is one: nvn_sparse_pool), by address in an array sorted by base
@@ -5786,14 +5786,16 @@ static void vpool_release(const pool_t *o) {
     vp_lock(); struct vpool *v = vpool_of(o);
     if (v) { vpool_unpublish(v);
         for (int k = 0; k < v->nrun; k++) nvn_be_pool_del(v->base + v->run[k].lo);
-        for (int i = 0; i < v->nsh; i++) { nvn_be_pool_del(v->base + v->sh[i].off + 1); atomic_fetch_sub(&g_vsh_bytes, v->sh[i].len); }   // a copy's memory goes with its replay buffer
+        for (int i = 0; i < v->nsh; i++) { nvn_be_pool_del(v->base + v->sh[i].off + 1); if (!v->sh[i].view) atomic_fetch_sub(&g_vsh_bytes, v->sh[i].len); }   // a copy's / view's memory goes with its replay buffer
         for (uint64_t l = 0; l < (v->size + (2u << 20) - 1) >> 21; l++) free(v->pt[l]);
         free(v->pt); free(v->run); free(v->sh); free(v->log); free(v); }
     vp_unlock();
 }
 // A run's registration with the replay: an alias of the physical pool's buffer over [base + lo, base + hi). It finds none when the physical memory is no registered pool or crosses the
 //   chunks of one longer than a Metal buffer may be (nvn_be_pool_add): a buffer there then gets a copy (nvn_sparse_shadow)
+static int vview_at(const struct vpool *v, uint64_t lo, uint64_t hi);   // below (vsh_*)
 static void vrun_reg(struct vpool *v, const struct vrun *r) {
+    if (vview_at(v, r->lo, r->hi) >= 0) return;   // inside a view: the view is this run's only entry (#2696: two entries over one address resolved writes and reads to different memory)
     if (nvn_be_pool_alias((uint64_t)(uintptr_t)v->base + r->lo, r->hi - r->lo, (uint64_t)(uintptr_t)r->phys)) return;
     static _Atomic uint64_t n; uint64_t k = atomic_fetch_add(&n, 1) + 1;
     if (k <= 4 || !(k & (k - 1))) LOG("【黄】 virtual pool %p: run %#llx+%#llx (physical %p) is in no single registered pool: buffers there read a copy (%llu so far)",
@@ -5839,20 +5841,88 @@ static void vpt_set(struct vpool *v, uint64_t voff, uint64_t size, const uint8_t
 //   address lookup, nvn_host_ptr for host reads): a pool only textures use pays nothing. Every page of the range must be mapped; past it the copy runs on to the last mapped page up to
 //   what the lookup wants (a binding found by its first byte gets its whole range), unmapped pages in between read 0. Kept current: a CPU write to a physical page behind it is caught by the dirty tracker and refilled at the next queue submit (vsh_sync); a mapping
 //   request over it drops it (the next use sees the new mapping). Not carried back: a GPU write into it stays in the copy. Caller holds g_vp_mu throughout
+// Views (#2696, a large 3D game: a compute shader writes indirect arguments into a 10 MB binding over 3 runs of separate 4 MB physical pools; the indirect draws look the arguments up
+//   by their own address, which hit a run's alias of the physical pool: the shader had written into a copy, the draws read the physical pages, the ground and the characters went undrawn).
+//   On the Switch a virtual pool is GPU page tables: one GPU address is one physical page, whoever writes or reads it. So a binding spanning runs first gets a view instead of a copy:
+//   host address space with the physical pages behind its runs remapped into it in order (vm_remap, shared: no bytes copied, a GPU or CPU write is in the physical page), one Metal buffer
+//   over it. It covers whole runs (grown to every run it touches, merged with every view it meets), and the runs it covers have no entry of their own while it stands (vrun_reg): every
+//   address in it resolves to the view alone, so a write and a later read through any address in it are the same Metal object (Metal orders work by object) and the same memory.
+//   Possible when each host page (16 KB) of it has one physical host page behind it: every run's physical address at the same offset in a host page as its virtual one, and a run
+//   boundary inside the view on a host page. Otherwise a copy as before. A mapping request over a view or next to it drops it (its runs get their entries back, vsh_drop)
 enum { VSH_CAP_MB = 256 };   // past it a buffer at such an address stays unaddressable (red)
 static int vsh_at(const struct vpool *v, uint64_t lo, uint64_t hi) { for (int i = 0; i < v->nsh; i++) if (lo >= v->sh[i].off && hi <= v->sh[i].off + v->sh[i].len) return i; return -1; }
+static int vview_at(const struct vpool *v, uint64_t lo, uint64_t hi) { for (int i = 0; i < v->nsh; i++) if (v->sh[i].view && lo >= v->sh[i].off && hi <= v->sh[i].off + v->sh[i].len) return i; return -1; }
 static void vsh_fill(struct vpool *v, struct vshb *s) {   // protect the physical pages first, then stamp, then copy: a write before the copy is in it, one after it is newer than the stamp
     for (uint64_t o = 0; o < s->len; o += 0x1000) { const vpte *e = vpt_get(v, s->off + o); if (e && e->phys) nvn_dirty_protect(e->phys, 0x1000); }
     s->stamp = nvn_dirty_now();
     for (uint64_t o = 0; o < s->len; o += 0x1000) { const vpte *e = vpt_get(v, s->off + o); if (e && e->phys) memcpy(s->mem + o, e->phys, 0x1000); else memset(s->mem + o, 0, 0x1000); }
 }
-static void vsh_drop(struct vpool *v, uint64_t lo, uint64_t hi) {   // copies [lo, hi) overlaps go
-    int j = 0;
+static void vsh_drop(struct vpool *v, uint64_t lo, uint64_t hi) {   // copies [lo, hi) overlaps go; views it overlaps or touches go (a run next to the request can join the new run: vrun_set)
+    int j = 0; uint64_t glo[64], ghi[64]; int ng = 0;
     for (int i = 0; i < v->nsh; i++) {
-        if (v->sh[i].off + v->sh[i].len <= lo || v->sh[i].off >= hi) { v->sh[j++] = v->sh[i]; continue; }
-        nvn_be_pool_del(v->base + v->sh[i].off + 1); atomic_fetch_sub(&g_vsh_bytes, v->sh[i].len);
+        struct vshb *s = &v->sh[i];
+        if (s->view ? s->off + s->len < lo || s->off > hi : s->off + s->len <= lo || s->off >= hi) { v->sh[j++] = *s; continue; }
+        nvn_be_pool_del(v->base + s->off + 1);
+        if (!s->view) atomic_fetch_sub(&g_vsh_bytes, s->len);
+        else if (ng < 64) { glo[ng] = s->off; ghi[ng] = s->off + s->len; ng++; }
     }
     v->nsh = j;
+    for (int g = 0; g < ng; g++) for (int k = 0; k < v->nrun; k++) if (v->run[k].lo >= glo[g] && v->run[k].hi <= ghi[g]) vrun_reg(v, &v->run[k]);   // the view's runs stand for themselves again
+}
+// A view of [lo, hi) (see above): → 1 with *mem the host bytes at lo, *hl the length of the remapped host range (from lo's host page), *skew lo's offset in it; 0 when a host page of it has
+//   no single physical host page behind it, a page is unmapped, or the remapping fails
+static int vview_make(struct vpool *v, uint64_t lo, uint64_t hi, uint8_t **mem, uint64_t *hl, uint64_t *skew) {
+    uint64_t pg = (uint64_t)getpagesize(), a0 = lo & ~(pg - 1), a1 = (hi + pg - 1) & ~(pg - 1), n = (a1 - a0) / pg;
+    uintptr_t *src = malloc(n * sizeof *src); if (!src) return 0;
+    for (uint64_t k = 0; k < n; k++) {
+        uint64_t q = a0 + k * pg, b = q > lo ? q : lo, e = q + pg < hi ? q + pg : hi; src[k] = 0;
+        for (uint64_t o = b & ~0xFFFull; o < e; o += 0x1000) {
+            const vpte *t = vpt_get(v, o); if (!t || !t->phys) { free(src); return 0; }
+            uintptr_t s0 = (uintptr_t)t->phys - (uintptr_t)(o - q);
+            if ((s0 & (pg - 1)) || (src[k] && src[k] != s0)) { free(src); return 0; }
+            src[k] = s0;
+        }
+    }
+    vm_address_t h = 0;
+    if (vm_allocate(mach_task_self(), &h, (vm_size_t)(a1 - a0), VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { free(src); return 0; }
+    for (uint64_t k = 0; k < n; ) {   // consecutive host pages with consecutive physical pages behind them: one remapping
+        uint64_t m = 1; while (k + m < n && src[k + m] == src[k] + m * pg) m++;
+        vm_address_t d = h + (vm_address_t)(k * pg); vm_prot_t cur, max;
+        kern_return_t kr = vm_remap(mach_task_self(), &d, (vm_size_t)(m * pg), 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)src[k], FALSE, &cur, &max, VM_INHERIT_NONE);
+        // the physical pages may be write-protected right now (dirty tracking of the pool): the protection is the mapping's, the view's own mapping is read-write
+        if (kr == KERN_SUCCESS) kr = vm_protect(mach_task_self(), d, (vm_size_t)(m * pg), FALSE, VM_PROT_READ | VM_PROT_WRITE);
+        if (kr != KERN_SUCCESS) {
+            static _Atomic int said; if (!atomic_fetch_add(&said, 1)) LOG("【黄】 virtual pool %p: the view of %#llx+%#llx could not remap physical %p (%d): buffers there read a copy (first case)", (const void *)v->pool, (unsigned long long)lo, (unsigned long long)(hi - lo), (void *)src[k], kr);
+            vm_deallocate(mach_task_self(), h, (vm_size_t)(a1 - a0)); free(src); return 0; }
+        k += m;
+    }
+    free(src); *mem = (uint8_t *)h + (lo - a0); *hl = a1 - a0; *skew = lo - a0; return 1;
+}
+// The view standing for [lo, hi): grown to whole runs and merged with the views it meets; → its index, -1 when none can be made (the caller makes a copy)
+static int vview_cover(struct vpool *v, uint64_t lo, uint64_t hi) {
+    for (int ch = 1; ch; ) { ch = 0;
+        for (int k = 0; k < v->nrun; k++) if (v->run[k].lo < hi && lo < v->run[k].hi) { if (v->run[k].lo < lo) { lo = v->run[k].lo; ch = 1; } if (v->run[k].hi > hi) { hi = v->run[k].hi; ch = 1; } }
+        for (int i = 0; i < v->nsh; i++) if (v->sh[i].view && v->sh[i].off < hi && lo < v->sh[i].off + v->sh[i].len) {
+            if (v->sh[i].off < lo) { lo = v->sh[i].off; ch = 1; } if (v->sh[i].off + v->sh[i].len > hi) { hi = v->sh[i].off + v->sh[i].len; ch = 1; } } }
+    int nr = 0; for (int k = 0; k < v->nrun; k++) nr += v->run[k].lo >= lo && v->run[k].hi <= hi;
+    if (nr < 2) return -1;   // one run: its alias already is the one entry (a binding past its end reads what lies there: a copy as before)
+    uint8_t *mem; uint64_t hl, skew;
+    if (!vview_make(v, lo, hi, &mem, &hl, &skew)) return -1;
+    if (!nvn_be_pool_add_at((uint64_t)(uintptr_t)v->base + lo, hi - lo, mem - skew, hl, skew, v->base + lo + 1)) {   // the replay buffer owns the range from here, on failure too
+        LOG("【红】 virtual pool %p: the view of %#llx+%#llx could not be registered: buffers there read a copy", (const void *)v->pool, (unsigned long long)lo, (unsigned long long)(hi - lo)); return -1; }
+    // what it stands for goes: copies and views inside it, the entries of its runs (registered first, so every address in it resolves at every moment)
+    int j = 0;
+    for (int i = 0; i < v->nsh; i++) { struct vshb *s = &v->sh[i];
+        if (s->off + s->len <= lo || s->off >= hi) { v->sh[j++] = *s; continue; }
+        nvn_be_pool_del(v->base + s->off + 1); if (!s->view) atomic_fetch_sub(&g_vsh_bytes, s->len); }
+    v->nsh = j;
+    for (int k = 0; k < v->nrun; k++) if (v->run[k].lo >= lo && v->run[k].hi <= hi) nvn_be_pool_del(v->base + v->run[k].lo);
+    if (v->nsh == v->csh) { int c = v->csh ? 2 * v->csh : 16; struct vshb *t = realloc(v->sh, (size_t)c * sizeof *t); if (!t) die("virtual pool copy table allocation failed"); v->sh = t; v->csh = c; }
+    v->sh[v->nsh] = (struct vshb){lo, hi - lo, 0, mem, 1};
+    static _Atomic uint64_t made; uint64_t k = atomic_fetch_add(&made, 1) + 1;
+    if (k <= 4 || !(k & (k - 1))) LOG("[nvn] virtual pool %p: %#llx+%#llx spans %d runs of different physical memory: one view of their physical pages stands for them (%llu made)",
+                                      (const void *)v->pool, (unsigned long long)lo, (unsigned long long)(hi - lo), nr, (unsigned long long)k);
+    return v->nsh++;
 }
 // → index of a copy holding [o, o+n), made here when none does; -1 when a page of it has nothing mapped behind it (on hardware the GPU faults there) or no copy can be made
 static int vsh_cover(struct vpool *v, uint64_t o, uint64_t n, uint64_t want) {
@@ -5864,6 +5934,7 @@ static int vsh_cover(struct vpool *v, uint64_t o, uint64_t n, uint64_t want) {
     for (uint64_t q = lo; q < hi; q += 0x1000) { const vpte *e = vpt_get(v, q); if (e && e->phys) { if (q + 0x1000 > last) last = q + 0x1000; } else if (q < must) return -1; }
     hi = last;
     int i = vsh_at(v, lo, hi); if (i >= 0) return i;
+    if ((i = vview_cover(v, lo, hi)) >= 0) return i;
     if (atomic_load(&g_vsh_bytes) + (hi - lo) > ((uint64_t)VSH_CAP_MB << 20)) {
         static _Atomic int said; if (!atomic_fetch_add(&said, 1)) LOG("【红】 virtual pool %p: a copy of %#llx+%#llx would take copies past %d MB: the buffer stays unaddressable (first case)", (const void *)v->pool, (unsigned long long)lo, (unsigned long long)(hi - lo), VSH_CAP_MB);
         return -1; }
@@ -5871,9 +5942,9 @@ static int vsh_cover(struct vpool *v, uint64_t o, uint64_t n, uint64_t want) {
     uint8_t *mem = mmap(NULL, ml, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     if (mem == MAP_FAILED) { LOG("【红】 virtual pool %p: no memory for a copy of %#llx+%#llx (errno %d): a buffer there stays unaddressable", (const void *)v->pool, (unsigned long long)lo, (unsigned long long)(hi - lo), errno); return -1; }
     if (v->nsh == v->csh) { int c = v->csh ? 2 * v->csh : 16; struct vshb *t = realloc(v->sh, (size_t)c * sizeof *t); if (!t) die("virtual pool copy table allocation failed"); v->sh = t; v->csh = c; }
-    struct vshb *s = &v->sh[v->nsh]; *s = (struct vshb){lo, hi - lo, 0, mem}; vsh_fill(v, s);
+    struct vshb *s = &v->sh[v->nsh]; *s = (struct vshb){lo, hi - lo, 0, mem, 0}; vsh_fill(v, s);
     // registered under its address + 1 (a run's key is its address: unmapping one never drops the other); the replay buffer owns the memory from here, on failure too
-    if (!nvn_be_pool_add_at((uint64_t)(uintptr_t)v->base + lo, hi - lo, mem, ml, v->base + lo + 1)) { LOG("【红】 virtual pool %p: the copy of %#llx+%#llx could not be registered: a buffer there stays unaddressable", (const void *)v->pool, (unsigned long long)lo, (unsigned long long)(hi - lo)); return -1; }
+    if (!nvn_be_pool_add_at((uint64_t)(uintptr_t)v->base + lo, hi - lo, mem, ml, 0, v->base + lo + 1)) { LOG("【红】 virtual pool %p: the copy of %#llx+%#llx could not be registered: a buffer there stays unaddressable", (const void *)v->pool, (unsigned long long)lo, (unsigned long long)(hi - lo)); return -1; }
     v->nsh++; uint64_t tot = atomic_fetch_add(&g_vsh_bytes, hi - lo) + (hi - lo);
     static _Atomic uint64_t made; uint64_t k = atomic_fetch_add(&made, 1) + 1;
     if (k == 1 || k % 1000 == 0) LOG("[nvn] virtual pool %p: %#llx+%#llx spans virtual pages of different physical memory: buffers read a copy of it filled from the page table (%llu made, %llu KB alive; GPU writes there stay in the copy)",
@@ -5884,7 +5955,7 @@ static void vsh_sync(void) {   // queue submit: refill the copies whose physical
     if (!atomic_load_explicit(&g_vsh_bytes, memory_order_relaxed)) return;
     vp_lock();
     for (size_t k = 0; k < g_nvpa; k++) { struct vpool *v = g_vpa[k];
-        for (int i = 0; i < v->nsh; i++) { int dirty = 0;
+        for (int i = 0; i < v->nsh; i++) { int dirty = 0; if (v->sh[i].view) continue;   // a view is the physical pages themselves
             for (uint64_t q = v->sh[i].off; q < v->sh[i].off + v->sh[i].len && !dirty; q += 0x1000) { const vpte *e = vpt_get(v, q); dirty = e && e->phys && nvn_dirty_since(e->phys, 0x1000, v->sh[i].stamp); }
             if (dirty) vsh_fill(v, &v->sh[i]); } }
     vp_unlock();
