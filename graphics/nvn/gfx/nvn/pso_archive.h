@@ -1,12 +1,12 @@
 // S2Arm: the pipeline archive (after MacNativeGames totk_pipeline_archive.h, MIT). A pipeline's GPU code, once compiled on this device, is kept in a Metal binary archive beside
-// pso_user.tsv (pipelines/<key>.metalarchive, or batch-*.metalarchive files indexed by batches.tsv, see par_write_batch) and later builds take it from there instead of compiling: the system's own shader cache is cleared by reboots and OS updates, and
+// pso_user.tsv (pipelines/<key>.metalarchive, or batch-*.metalarchive files indexed by batches.tsv, see par_write_archive) and later builds take it from there instead of compiling: the system's own shader cache is cleared by reboots and OS updates, and
 // the prepare step (warm_prepare) rebuilt every listed pipeline from scratch after one. Measured there (M4, 2026-10-21): one file per pipeline, because a file holding many costs
 // memory about quadratic in their number and Metal searches every archive handed to a pipeline; a one-pipeline file opens in 0.08 ms (about 35 KB) and gives its pipeline in
 // 0.04 ms. iPhone 14: prewarm 95-122 s → 5.9 s, pipeline time in long frames 1,452 → 102 ms.
-// A build first asks only its own file (MTLPipelineOptionFailOnBinaryArchiveMiss); a miss compiles as before. Writing compiles the pipeline once more, and writes go one at a time
-// (g_par_wmu: the build folder a write leaves is told apart from others' by appearing during it): written in place they held the prepare step's 18 workers behind one lock
-// (mhrise on the Mac 10-26: 2.0 s → 48.9 s). So the prewarm's misses are only noted (par_write_in_place) and written beside it, one by one by a utility writer (par_note);
-// a pipeline first compiled in play is in pso_user.tsv, and the next start's prewarm notes it.
+// A build first asks only its own file (MTLPipelineOptionFailOnBinaryArchiveMiss); a miss compiles the pipeline straight into an in-memory batch archive and takes it from there
+// (par_compile_kept, 12-17: one compile per pipeline, no separate writer); a full batch is serialized by the thread that filled it, one write at a time (g_par_wmu: the build folder
+// a write leaves is told apart from others' by appearing during it; a busy lock lets the batch fill on, so the prewarm's workers are not held behind it — 10-26 one file per
+// pipeline written in place: 2.0 s → 48.9 s). A pipeline first compiled in play is in pso_user.tsv, and the next start's prewarm builds it into the archive.
 // The key only finds the file: Metal checks the functions and state, so a wrong file is a miss, never a wrong pipeline. A file that misses (another package's libraries under the
 // same key) is removed and written again. Valid for one OS version, GPU and translation chain (pipelines/identity.json; otherwise the folder is removed).
 // Every archive written leaves a build folder (com.apple.gpuarchiver/gpuarchiver-*, about 380 KB) that Metal never removes: par_write removes the one its own write made, and the
@@ -24,7 +24,7 @@
 
 static pthread_mutex_t g_par_mu = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableSet<NSString *> *g_par_have;                              // keys with a file
-static NSMutableDictionary<NSString *, NSString *> *g_par_bmap;          // key → batch file name (pipelines/batches.tsv; 11-06, see par_write_batch)
+static NSMutableDictionary<NSString *, NSString *> *g_par_bmap;          // key → batch file name (pipelines/batches.tsv; 11-06, see par_write_archive)
 static NSMutableDictionary<NSString *, id<MTLBinaryArchive>> *g_par_open; // opened (kept: Metal keeps their memory anyway)
 static NSString *g_par_dir, *g_par_bdir;                                // g_par_bdir: the package's read-only archives (shaders/direct/pipelines, made at pack time)
 static NSMutableSet<NSString *> *g_par_bhave;                             // keys with a package file
@@ -88,11 +88,15 @@ static _Atomic int g_par_inflight;   // 此刻在 Metal 编译服务里真编的
 static _Atomic uint64_t g_par_compiled;   // 真现编的管线条数（不从随包 / 本机归档取；归档关着也计）：加载页剩余时间按它的速率估（loadprog.c）
 static const char *g_par_harvest;                                        // S2A_PSO_HARVEST: the folder the harvest writes into (nvn_pso_harvest); writes at once instead of noting
 static _Atomic uint64_t g_par_hits, g_par_misses, g_par_written, g_par_write_failed, g_par_stale, g_par_ga_removed;
-static _Atomic int g_par_refused_logs;   // Metal 不收进归档的管线列了几次（par_write_batch，前 2 次）
+static _Atomic int g_par_refused_logs;   // Metal 不收进归档的管线列了几次（par_compile_kept，前 2 次）
 static _Atomic uint64_t g_par_refused;   // Metal 不收进归档的管线条数（不算写盘失败）
-static _Atomic uint64_t g_par_ser_failed;   // 序列化没成的批（Metal 返回失败；它的 error 不读，见 par_write_batch）
+static _Atomic uint64_t g_par_ser_failed;   // 序列化没成的批（Metal 返回失败；它的 error 不读，见 par_write_archive）
+static _Atomic uint64_t g_par_ser_retry_ok;   // 第一次序列化失败、同一份归档重试一次写成的批（12-17 iPhone 实机 每局 4 批失败，每批 32 条下一局重编）
+// 拒收分类（12-17 iPhone 实机：一局拒收 1584 条，远多于注释里「每局 2 条」，样例里有带深度附件的也被拒）：缺省不读 Metal 加管线的 error（同 #756 的失效指针风险，读法见 par_why_on），
+//   按描述符特征分桶计数，收局与预热结束各打一行，判是哪一类。0 渲染 1 网格 2 计算 3 渲染带深度附件 4 渲染带模板附件 5 渲染有函数常量 6 渲染多重采样 7 渲染没有片元 8 批归档建不出（不是拒收）
+static _Atomic uint64_t g_par_ref_cls[9];
+static NSMutableDictionary<NSString *, NSNumber *> *g_par_kept;   // 装在内存批里、还没落盘的键（口径见 par_from_kept 上方），g_par_mu
 static __thread int par_write_in_place;                                  // the prewarm's threads: what they compile is noted for writing (par_flush_bg)
-static NSMutableArray *g_par_todo;                                       // @[key, descriptor] noted by the prewarm, written beside it (par_writer)
 
 static _Atomic uint64_t g_par_stamp_dropped;     // 只读计数（单测 t_nvn_pso_identity ⑥⑨）：意外整目录删（没有戳 / 戳读坏，打红）删掉的归档条数
 static _Atomic uint64_t g_par_identity_rebuilt;  // 只读计数（单测 t_nvn_pso_identity ⑧）：身份某字段变了（os / chain / schema / gpu，普通行）一次性重编的条数
@@ -173,12 +177,58 @@ static int par_ga_lock(void) {
 #endif
 }
 static void par_ga_unlock(int fd) { if (fd >= 0) flock(fd, LOCK_UN); }
-static void par_ga_remove_new(NSSet<NSString *> *before) {
+// 删不掉的（12-17 iPhone 实机：写完当场删，每局约 4 个报「没有访问许可」，下一局起局清旧目录时都删得掉——是 Metal 的编译服务那一刻还占着）：
+//   记下，下一次写完、预热结束、收局各再删一次；收局还删不掉的留给下一局起局清（par_ga_cleanup 同一批），只记数、不报红。g_par_wmu 保护
+static NSMutableSet<NSString *> *g_par_ga_later;
+static _Atomic uint64_t g_par_ga_late_ok, g_par_ga_late_left;
+static int par_ga_rm(NSString *path, int *posix) {
+    NSError *e = nil;
+    if ([NSFileManager.defaultManager removeItemAtPath:path error:&e]) return 1;
+    NSError *u = e.userInfo[NSUnderlyingErrorKey]; *posix = [u.domain isEqualToString:NSPOSIXErrorDomain] ? (int)u.code : -(int)e.code;
+    return 0;
+}
+static void par_ga_retry_later(void) {   // 持 g_par_wmu
+    if (!g_par_ga_later.count) return;
+    for (NSString *path in [g_par_ga_later allObjects]) { int px = 0;
+        if (par_ga_rm(path, &px) || ![NSFileManager.defaultManager fileExistsAtPath:path]) { [g_par_ga_later removeObject:path]; atomic_fetch_add(&g_par_ga_removed, 1); atomic_fetch_add(&g_par_ga_late_ok, 1); } }
+    atomic_store(&g_par_ga_late_left, g_par_ga_later.count);
+}
+// 活着的归档名下的 Metal 工作目录（12-17 iPhone 实机定因：一局拒收 3732 / 1760 条全是 AGXMetalG18P:3「cannot open …/gpuarchiver-xxxx/PersistentState:
+//   No such file or directory」，序列化失败 94 / 72 批同因）：每份归档（编即进批的 16 份内存批、按文件打开读的）各有一个 gpuarchiver-* 工作目录。
+//   原先写一批时把「写前写后两次列目录之间新出现的」全当成这次写留下的删掉，可 16 份内存批是并发新建的，别的线程这段时间建的批的目录也被删了，
+//   那一批之后再加管线 / 序列化都找不到自己的目录。现在建归档（内存批连同第一次加管线）在 g_par_gamu 里前后列目录，新出现的记到这份归档名下；
+//   （12-17 Mac 实测：目录在第一次加管线时才建、之后不再建；删掉它，下一次加就报同一句；按文件打开读的不建）
+//   写完一批只删这一批名下的 + 期间新出现、不在任何活着的归档名下的。写前那次列目录也在 g_par_gamu 里取（par_ga_snap），所以别的线程正在建的归档
+//   要么还没出目录、要么已登记，不会被算进来
+static pthread_mutex_t g_par_gamu = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary<NSNumber *, NSSet<NSString *> *> *g_par_ga_own;   // 归档对象地址 → 名下目录，g_par_gamu
+static NSMutableSet<NSString *> *g_par_ga_live;                              // 上面全部的并集，g_par_gamu
+static NSSet<NSString *> *par_ga_hold(void) { pthread_mutex_lock(&g_par_gamu); return par_ga_list(0); }   // 开始建：持锁到 par_ga_own_end
+static NSUInteger par_ga_own_end(id a, NSSet<NSString *> *before) {   // par_ga_hold 之后：before 以来新出现的目录记到 a 名下，放锁；返回新记的个数
+    NSUInteger n = 0;
+    if (a) { NSMutableSet<NSString *> *m = [par_ga_list(0) mutableCopy]; [m minusSet:before];
+        if (m.count) { if (!g_par_ga_own) { g_par_ga_own = [NSMutableDictionary dictionary]; g_par_ga_live = [NSMutableSet set]; }
+            NSNumber *k = @((uintptr_t)(__bridge void *)a); NSMutableSet *o = [g_par_ga_own[k] mutableCopy] ?: [NSMutableSet set];
+            [o unionSet:m]; g_par_ga_own[k] = o; [g_par_ga_live unionSet:m]; } n = m.count; }
+    pthread_mutex_unlock(&g_par_gamu);
+    return n;
+}
+static NSSet<NSString *> *par_ga_snap(void) { pthread_mutex_lock(&g_par_gamu); NSSet *s = par_ga_list(0); pthread_mutex_unlock(&g_par_gamu); return s; }
+static uint64_t par_ga_owned_n(void) { pthread_mutex_lock(&g_par_gamu); uint64_t n = g_par_ga_live.count; pthread_mutex_unlock(&g_par_gamu); return n; }
+// 写完：删 a 名下的（a 这份已写完、不再用）+ before 以来新出现、不在任何活着的归档名下的。持 g_par_wmu；before 由 par_ga_snap 取
+static void par_ga_remove_new(NSSet<NSString *> *before, id a) {
+    par_ga_retry_later();
+    pthread_mutex_lock(&g_par_gamu);
     NSMutableSet<NSString *> *made = [par_ga_list(0) mutableCopy]; [made minusSet:before];
-    for (NSString *path in made) {
-        NSError *e = nil;
-        if ([NSFileManager.defaultManager removeItemAtPath:path error:&e]) atomic_fetch_add(&g_par_ga_removed, 1);
-        else { static _Atomic int said; if (atomic_fetch_add(&said, 1) < 4) MLOG("【红】 pipeline archive: cannot remove Metal's build folder %s: %s", path.UTF8String, e.localizedDescription.UTF8String); }
+    if (a) { NSNumber *k = @((uintptr_t)(__bridge void *)a); NSSet *o = g_par_ga_own[k];
+             if (o) { [made unionSet:o]; [g_par_ga_own removeObjectForKey:k]; [g_par_ga_live minusSet:o]; } }
+    if (g_par_ga_live) [made minusSet:g_par_ga_live];
+    pthread_mutex_unlock(&g_par_gamu);
+    for (NSString *path in made) { int px = 0;
+        if (par_ga_rm(path, &px)) { atomic_fetch_add(&g_par_ga_removed, 1); continue; }
+        if (!g_par_ga_later) g_par_ga_later = [NSMutableSet set];
+        [g_par_ga_later addObject:path]; atomic_store(&g_par_ga_late_left, g_par_ga_later.count);
+        static _Atomic int said; if (atomic_fetch_add(&said, 1) < 2) MLOG("pipeline archive: Metal's build folder %s not removable yet (errno %d): removed again after the next write / the prewarm / the run end", path.UTF8String, px);
     }
 }
 // Once: the folder of this OS version, GPU and chain, and the keys it has files for
@@ -213,9 +263,10 @@ static void par_open_dir(void) {
         NSString *user = g_par_harvest ? nil : pso_user_path(); if (!user && !g_par_harvest) return;   // no save directory (unit tests): nowhere to keep it
         g_par_dir = g_par_harvest ? @(g_par_harvest) : [user.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pipelines"];
         NSFileManager *fm = NSFileManager.defaultManager;
+        NSSet<NSString *> *stale = par_ga_list(1);   // 当场列（本局还没建归档）、后台删：后台再列会把本局刚建的批的工作目录也删掉（12-17 拒收定因同类）
         dispatch_async(s2a_qos_global(S2A_QOS_IO_BG), ^{   // the app's own build folders left by earlier runs (a crash in a write)
             pthread_mutex_lock(&g_par_wmu); NSUInteger n = 0;
-            for (NSString *path in par_ga_list(1)) if ([NSFileManager.defaultManager removeItemAtPath:path error:nil]) n++;
+            for (NSString *path in stale) if ([NSFileManager.defaultManager removeItemAtPath:path error:nil]) n++;
             pthread_mutex_unlock(&g_par_wmu);
             if (n) MLOG("pipeline archive: removed %lu build folders Metal left behind in earlier runs", (unsigned long)n);
         });
@@ -266,7 +317,7 @@ static void par_open_dir(void) {
             [g_par_have addObject:name.stringByDeletingPathExtension];
             bytes += [[fm attributesOfItemAtPath:[g_par_dir stringByAppendingPathComponent:name] error:nil] fileSize];
         }
-        // Batch files (par_write_batch): batches.tsv holds key → file, later lines win (a key written again after a miss); a line whose file is gone is skipped
+        // Batch files (par_write_archive): batches.tsv holds key → file, later lines win (a key written again after a miss); a line whose file is gone is skipped
         g_par_bmap = [NSMutableDictionary dictionary]; NSUInteger nb = 0;
         NSString *idx = [NSString stringWithContentsOfFile:[g_par_dir stringByAppendingPathComponent:@"batches.tsv"] encoding:NSUTF8StringEncoding error:nil];
         NSMutableSet *bfiles = [NSMutableSet set];
@@ -291,7 +342,7 @@ static id<MTLBinaryArchive> par_bundle_for(NSString *key) {   // the package's f
     id<MTLBinaryArchive> a = g_par_open[k];
     if (!a) {
         MTLBinaryArchiveDescriptor *d = [MTLBinaryArchiveDescriptor new]; d.url = [NSURL fileURLWithPath:[g_par_bdir stringByAppendingFormat:@"/%@.metalarchive", key]];
-        a = [g_dev newBinaryArchiveWithDescriptor:d error:nil];
+        a = [g_dev newBinaryArchiveWithDescriptor:d error:nil];   // 按文件打开读的不建工作目录（12-17 Mac 实测：打开、从它取管线都不建），不用登记
         if (a) g_par_open[k] = a; else [g_par_bhave removeObject:key];
     }
     pthread_mutex_unlock(&g_par_mu);
@@ -348,28 +399,26 @@ static void par_write(NSString *key, id desc) {
     NSError *e = nil; BOOL ok;
     NSString *path = par_file(key), *temp = [path stringByAppendingString:@".tmp"];
     pthread_mutex_lock(&g_par_wmu); int lk = par_ga_lock();   // 跨进程串行（见 par_ga_lock）
-    NSSet<NSString *> *before = par_ga_list(0);
+    NSSet<NSString *> *before = par_ga_snap();
     @autoreleasepool {
         id<MTLBinaryArchive> a = [g_dev newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&e];
-        // 加管线 / 序列化不取 error（见 par_write_batch：Metal 失败路径交回的 error 是失效指针，读它就崩）
+        // 加管线 / 序列化不取 error（见 par_write_archive：Metal 失败路径交回的 error 是失效指针，读它就崩）
         ok = a && ([desc isKindOfClass:MTLRenderPipelineDescriptor.class] ? [a addRenderPipelineFunctionsWithDescriptor:desc error:nil]
                                                                           : [desc isKindOfClass:MTLMeshRenderPipelineDescriptor.class] ? [a addMeshRenderPipelineFunctionsWithDescriptor:desc error:nil]
                                                                           : [a addComputePipelineFunctionsWithDescriptor:desc error:nil]);
         if (ok && !par_serialize(a, temp)) { ok = NO; atomic_fetch_add(&g_par_ser_failed, 1); }
         if (ok) ok = rename(temp.fileSystemRepresentation, path.fileSystemRepresentation) == 0;
     }
-    par_ga_remove_new(before);
+    par_ga_remove_new(before, nil);   // 这里建的那份不登记，写完即删
     par_ga_unlock(lk); pthread_mutex_unlock(&g_par_wmu);
     if (!ok) { unlink(temp.fileSystemRepresentation);
                if (atomic_fetch_add(&g_par_write_failed, 1) < 4) MLOG("【红】 pipeline archive: cannot write %s: %s", path.UTF8String, e ? e.localizedDescription.UTF8String : "adding / serializing failed (Metal's error not read) or rename failed"); return; }
     pthread_mutex_lock(&g_par_mu); [g_par_have addObject:key]; pthread_mutex_unlock(&g_par_mu);
     atomic_fetch_add(&g_par_written, 1);
 }
-// The prewarm's misses go to one writer at utility QoS, started at the first one and running beside the prewarm, off the game's way (the next start takes them from the
-//   archive). Not after the prewarm: 11-02 mhrise on an iPhone 17 Pro (thermal state serious) had the first frame wait 64 s for 12,741 of 17,630 lines and the rest 52 s more in
-//   play; the writes after it (each compiles its pipeline once more) never finished before the app went to the background, and the runs before it ended before the prewarm did,
-//   so every start found 0 in the archive and compiled all 17,630 again. Written as they come, whatever a run compiled is kept, however it ends
-// Up to PAR_BATCH noted pipelines into one file (11-06 Mario Kart 8 Deluxe on an iPhone, prewarm list 19,077 lines: one file per pipeline wrote about 95 ms each — the
+// Written as they are compiled, not after the prewarm: 11-02 on an iPhone 17 Pro (thermal state serious) the first frame waited 64 s for 12,741 of 17,630 lines and the rest
+//   52 s more in play; writes after it never finished before the app went to the background, so every start found 0 in the archive and compiled all 17,630 again
+// Up to PAR_BATCH pipelines into one file (11-06 a large 3D game on an iPhone, prewarm list 19,077 lines: one file per pipeline wrote about 95 ms each — the
 //   lock, two listings of Metal's build folders, a serialization and a 380 KB build folder per pipeline — so a run wrote 446 of 5,830 in 42.6 s, the rest were lost at exit and every
 //   start compiled almost everything again behind the 15 s first-frame cap). Measured on this Mac (fresh pipelines): one per file 9.9–10.9 ms each, 32 per file 2.6–4.1 ms each;
 //   opening a 32-pipeline file 1.24 ms (0.04 ms a pipeline, a one-pipeline file 0.22 ms), 64 already 4.3 ms and 200 34 ms (the cost that grows with the count, see the top)
@@ -416,112 +465,236 @@ __attribute__((visibility("default"), used)) void s2a_par_crash_dump(int fd) {
     size_t n = atomic_load(&g_par_crumb_n); if (n > sizeof g_par_crumb) n = sizeof g_par_crumb;
     ssize_t w = write(fd, head, sizeof head - 1); w = write(fd, g_par_crumb, n); (void)w;
 }
-static void par_write_batch(NSArray<NSArray *> *items) {
-    NSMutableArray<NSArray *> *todo = [NSMutableArray array];
-    pthread_mutex_lock(&g_par_mu); for (NSArray *it in items) if (![g_par_have containsObject:it[0]]) [todo addObject:it]; pthread_mutex_unlock(&g_par_mu);
-    if (!todo.count) return;
+// 一批已装进内存归档的管线落盘：只序列化、改名、追加索引（装进去那一下就是这条管线唯一的一次编译，见 par_compile_kept）。调用方持 g_par_wmu
+// 每批一行（长帧要能直接对写批判因果）：格式同卡顿打点行「[卡顿·写手] 帧 N 线程 T t=开始–结束 ms 耗时 X ms：…」，
+//   帧号 = frames.tsv 的帧号（s2a_ft_frame，上屏计数减 8；只链 libnvn 的单测里弱定义给 0），时刻 now_ns 同其它打点；写完时的帧号也带上。一局最多 600 行
+__attribute__((weak)) unsigned long long s2a_ft_frame(void) { return 0; }
+static _Atomic long g_par_pending;   // 装进内存批、还没落盘的条数
+static void par_write_archive_(id<MTLBinaryArchive> a, NSArray<NSArray *> *items);
+static void par_write_archive(id<MTLBinaryArchive> a, NSArray<NSArray *> *items) {
+    if (!items.count) return;
+    static _Atomic int nlog; const uint64_t t0 = now_ns(), f0 = s2a_ft_frame(), w0 = atomic_load(&g_par_written);
+    par_write_archive_(a, items);
+    const uint64_t t1 = now_ns();
+    if (atomic_fetch_add(&nlog, 1) < 600) { char th[32] = ""; pthread_getname_np(pthread_self(), th, sizeof th);
+        MLOG("[卡顿·写手] 帧 %llu 线程 %s t=%.3f–%.3f ms 耗时 %.1f ms：一批 %lu 条（写进 %llu），写完在帧 %llu，内存批里还有 %ld 条", f0, th[0] ? th : "-", t0 / 1e6, t1 / 1e6, (t1 - t0) / 1e6,
+             (unsigned long)items.count, (unsigned long long)(atomic_load(&g_par_written) - w0), s2a_ft_frame(), atomic_load(&g_par_pending)); }
+}
+static void par_write_archive_(id<MTLBinaryArchive> a, NSArray<NSArray *> *items) {
     NSString *name = [NSString stringWithFormat:@"batch-%llx-%d.metalarchive", (unsigned long long)clock_gettime_nsec_np(CLOCK_REALTIME), getpid()];
     NSString *path = [g_par_dir stringByAppendingPathComponent:name], *temp = [path stringByAppendingString:@".tmp"];
-    NSMutableArray<NSString *> *keys = [NSMutableArray array]; NSMutableArray<NSArray *> *refused = [NSMutableArray array]; NSError *e = nil; BOOL ok = NO;
-    pthread_mutex_lock(&g_par_wmu); int lk = par_ga_lock();
-    NSSet<NSString *> *before = par_ga_list(0);
+    NSMutableArray<NSString *> *keys = [NSMutableArray array]; for (NSArray *it in items) [keys addObject:it[0]];
+    BOOL ok = NO;
+    int lk = par_ga_lock();
+    NSSet<NSString *> *before = par_ga_snap();
     // #618：已在收局就不写（par_may_write）
-    if (!par_may_write()) { par_ga_unlock(lk); pthread_mutex_unlock(&g_par_wmu); return; }
+    if (!par_may_write()) { par_ga_unlock(lk); return; }
     @autoreleasepool {
-        id<MTLBinaryArchive> a = [g_dev newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&e];
-        // 加管线不取 error、序列化的 error 给槽位不读（par_serialize；11-23 #756 根修）：唯一留下现场的那次真崩 = serializeToURL:error: 失败返回后 ARC retain 写回的 NSError 时总线错——
-        //   Metal 在失败路径交回的 error 指针返回那一刻就已失效，读它（哪怕只是 ARC 的写回 retain）就崩。失败只看返回值、计数（g_par_ser_failed），这一批下次再写
-        for (NSArray *it in todo) { id desc = it[1];
-            BOOL one = a && ([desc isKindOfClass:MTLRenderPipelineDescriptor.class] ? [a addRenderPipelineFunctionsWithDescriptor:desc error:nil] : [desc isKindOfClass:MTLMeshRenderPipelineDescriptor.class] ? [a addMeshRenderPipelineFunctionsWithDescriptor:desc error:nil] : [a addComputePipelineFunctionsWithDescriptor:desc error:nil]);
-            if (one) [keys addObject:it[0]]; else { [refused addObject:it]; atomic_fetch_add(&g_par_refused, 1); } }
-        // Metal 不收进归档的管线（12-05 D-G632 复测局，iPhone 每局 2 条：原先整批被拒时报成红行「写不进这一批（0 条）：序列化或改名 / 索引失败」，都不是）。
-        //   诊断局读到的 Metal 原因：片元写深度、管线没有深度附件（depthAttachmentPixelFormat is not valid and shader writes to depth）——Switch 上合法（没有深度缓冲、
-        //   写的深度丢掉），运行时照样建得出、画得对，只是归档按规则不收，这几条每局在后台预热里再编（提交线程首遇现建 0 条）。不是写盘缺陷：不报红、不计写盘失败，
-        //   前 2 次列出是哪几条（同崩溃现场格式），error 照旧不取（见上）
-        if (refused.count && atomic_fetch_add(&g_par_refused_logs, 1) < 2) {
-            char buf[3072]; size_t bn = par_crumb_fill(buf, sizeof buf, name, refused, g_par_dir, temp);
-            MLOG("pipeline archive: Metal does not archive %lu of %lu pipelines in this batch (e.g. a fragment shader that writes depth with no depth attachment): they are built again in each run's prewarm; %lu archived:\n%.*s",
-                 (unsigned long)refused.count, (unsigned long)todo.count, (unsigned long)keys.count, (int)bn, buf); }
-        BOOL ser = YES;
-        if (keys.count) { atomic_store(&g_par_crumb_n, par_crumb_fill(g_par_crumb, sizeof g_par_crumb, name, todo, g_par_dir, temp)); g_par_ser_thr = pthread_self(); atomic_store(&g_par_in_ser, 1);
-                          ser = par_serialize(a, temp); atomic_store(&g_par_in_ser, 0); }
-        if (keys.count && !ser) { if (atomic_fetch_add(&g_par_ser_failed, 1) < 4) MLOG("【红】 pipeline archive: Metal could not serialize a batch (the batch, as the crash handler would print it):\n%.*s", (int)atomic_load(&g_par_crumb_n), g_par_crumb); }
-        else if (keys.count) ok = rename(temp.fileSystemRepresentation, path.fileSystemRepresentation) == 0;
+        // 序列化的 error 给槽位不读（par_serialize；11-23 #756 根修）：唯一留下现场的那次真崩 = serializeToURL:error: 失败返回后 ARC retain 写回的 NSError 时总线错——
+        //   Metal 在失败路径交回的 error 指针返回那一刻就已失效，读它（哪怕只是 ARC 的写回 retain）就崩。失败只看返回值、计数（g_par_ser_failed）
+        atomic_store(&g_par_crumb_n, par_crumb_fill(g_par_crumb, sizeof g_par_crumb, name, items, g_par_dir, temp)); g_par_ser_thr = pthread_self(); atomic_store(&g_par_in_ser, 1);
+        BOOL ser = par_serialize(a, temp);
+        if (!ser) { unlink(temp.fileSystemRepresentation); ser = par_serialize(a, temp); if (ser) atomic_fetch_add(&g_par_ser_retry_ok, 1); }   // 同一份归档重试一次（失败也计 g_par_ser_failed）
+        atomic_store(&g_par_in_ser, 0);
+        if (!ser) { if (atomic_fetch_add(&g_par_ser_failed, 1) < 4) MLOG("【红】 pipeline archive: Metal could not serialize a batch (the batch, as the crash handler would print it):\n%.*s", (int)atomic_load(&g_par_crumb_n), g_par_crumb); }
+        else ok = rename(temp.fileSystemRepresentation, path.fileSystemRepresentation) == 0;
     }
-    par_ga_remove_new(before);
+    par_ga_remove_new(before, a);
     if (ok) {   // the index after the file: a line always names a file that is there
         NSMutableString *lines = [NSMutableString string]; for (NSString *k in keys) [lines appendFormat:@"%@\t%@\n", k, name];
         FILE *f = fopen([g_par_dir stringByAppendingPathComponent:@"batches.tsv"].fileSystemRepresentation, "a");
         ok = f && fputs(lines.UTF8String, f) >= 0; if (f) ok = (fclose(f) == 0) && ok;
     }
-    par_ga_unlock(lk); pthread_mutex_unlock(&g_par_wmu);
+    par_ga_unlock(lk);
+    pthread_mutex_lock(&g_par_mu); for (NSString *k in keys) [g_par_kept removeObjectForKey:k]; pthread_mutex_unlock(&g_par_mu);   // 写成：下面记进索引；没写成：下一局再编
     if (!ok) { unlink(temp.fileSystemRepresentation);
-               if (keys.count && atomic_fetch_add(&g_par_write_failed, 1) < 4) MLOG("【红】 pipeline archive: cannot write the batch %s (%lu pipelines): %s (serializations failed so far %llu)", name.UTF8String, (unsigned long)keys.count, e ? e.localizedDescription.UTF8String : "serializing failed (Metal's error not read), or rename / index failed", (unsigned long long)atomic_load(&g_par_ser_failed)); return; }
+               if (atomic_fetch_add(&g_par_write_failed, 1) < 4) MLOG("【红】 pipeline archive: cannot write the batch %s (%lu pipelines): serializing failed (Metal's error not read), or rename / index failed (serializations failed so far %llu)",
+                                                                     name.UTF8String, (unsigned long)keys.count, (unsigned long long)atomic_load(&g_par_ser_failed)); return; }
     pthread_mutex_lock(&g_par_mu); for (NSString *k in keys) { g_par_bmap[k] = name; [g_par_have addObject:k]; } pthread_mutex_unlock(&g_par_mu);
     atomic_fetch_add(&g_par_written, keys.count);
 }
-static int g_par_writer;                                                 // the writer is running (g_par_mu)
-static NSUInteger g_par_fill_n;                                          // 待写队列最前面有几条是补编的（g_par_mu）：补编排在预热记下的前面写，见 par_note
-static _Atomic uint64_t g_par_item_ns;                                   // 最近一批平均每条写多久：限时写盘按它定一批取几条
-// 取下一批：closing 后不取。deadline = 0 不限时；限时的按每条耗时取「剩下的时间写得完」的条数，一条都写不完就不取
-static NSArray<NSArray *> *par_take(uint64_t deadline) {
-    NSUInteger cap = PAR_BATCH;
-    if (deadline) {
-        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), per = atomic_load(&g_par_item_ns); if (now >= deadline) return nil;
-        if (per) { uint64_t fit = (deadline - now) / per; if (!fit) return nil; cap = MIN(cap, (NSUInteger)fit); } else cap = 4;   // 还没量过：先写一小批
-    }
-    pthread_mutex_lock(&g_par_mu);
-    NSUInteger n = atomic_load(&g_par_closing) ? 0 : MIN(g_par_todo.count, cap); NSArray *b = n ? [g_par_todo subarrayWithRange:NSMakeRange(0, n)] : nil;
-    if (n) { [g_par_todo removeObjectsInRange:NSMakeRange(0, n)]; g_par_fill_n -= MIN(g_par_fill_n, n); }
-    pthread_mutex_unlock(&g_par_mu);
-    return b;
-}
-static void par_write_timed(NSArray<NSArray *> *b) {
-    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); par_write_batch(b);
-    atomic_store(&g_par_item_ns, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / b.count);
-}
+// ---------- 编即进批（12-17 根修）----------
+// 原先预热编完一条只「记下」，另有一个实用档（utility）写手把记下的再编一遍装进归档、序列化：iPhone 一局记下 1644 / 1803 / 2263 条，局中写进 32 / 0 / 238 条，
+//   收局 800 ms 补写不完的丢掉，下一局后台再编（12-17 同一路线三局：每局后台重编上千条，开局预热永远补不齐）。写手是一个会被饿住的单独实体，且每条编两次。
+// 现在：没命中的管线直接编进一批的内存归档（addXxxPipelineFunctionsWithDescriptor 就是这条唯一的一次编译），再只准命中地从这份归档取（载入，不再编；
+//   Mac 12-17 实测从未序列化的内存归档取得到）。一批满 PAR_BATCH 条就由装满它的线程当场序列化落盘；写盘锁正忙就先接着装，攒到两批的量再等锁。
+//   最老一条装进去满 PAR_SEAL_MS 还没满的批也落盘（定时器兜底），进后台 / 收局 / 预热结束全部落盘。被杀最多丢「还没满一批、且不到 PAR_SEAL_MS」的那些。
+//   批是一个池，不绑线程：编译线程取一份没人在用的装，装完放回（同一份归档同一时刻只有一个线程碰）。Metal 不收进归档的（片元写深度、没有深度附件）照旧直接编
+#ifndef PAR_SEAL_MS
+#define PAR_SEAL_MS 3000
+#endif
+enum { PAR_POOL = 16 };
+typedef struct { pthread_mutex_t mu; __strong id<MTLBinaryArchive> a; __strong NSMutableArray<NSArray *> *items; uint64_t gen; int ga_ok; } ParBatch;   // ga_ok：a 的工作目录已登记（par_compile_kept）
+static ParBatch g_par_pool[PAR_POOL];
+static _Atomic uint64_t g_par_kept_miss;   // 装进批了、却从这批取不出来（不该有）：照旧直接编
+// 装在内存批里、还没落盘的键 → 批在池里的下标与装进时的代号（(gen << 5) | 下标，g_par_mu）。12-17 iPhone 实机：键只在落盘后才查得到，同键在落盘前再来就再编一份，
+//   一局计写 6056 条、下一局只剩 4169 个不同键。现在同键先从那一批取（载入，不编）；批已被取走在写（代号变了）的算「晚了」，照旧编
+static _Atomic uint64_t g_par_kept_hits, g_par_kept_late;
 static uint64_t g_par_w_t0, g_par_w_n0;
-static void par_writer(void) { @autoreleasepool {
-    for (;;) @autoreleasepool {
-        NSArray *batch = par_take(0);
-        if (!batch) {   // 再核一次才下班：取空与置 0 之间可能又记下了新的
-            pthread_mutex_lock(&g_par_mu); int more = g_par_todo.count && !atomic_load(&g_par_closing); if (!more) g_par_writer = 0; pthread_mutex_unlock(&g_par_mu);
-            if (more) continue;
-            break;
-        }
-        par_write_timed(batch);   // whatever is noted when the writer comes round, up to PAR_BATCH a file
+static void par_pool_init(void) { static dispatch_once_t once; dispatch_once(&once, ^{ for (int i = 0; i < PAR_POOL; i++) pthread_mutex_init(&g_par_pool[i].mu, NULL); }); }
+// 取出这一批（持 b->mu 时调）：换上空批，返回要写的条目与归档
+static NSArray<NSArray *> *par_batch_take(ParBatch *b, id<MTLBinaryArchive> *a) {
+    NSArray *items = b->items; *a = b->a; b->a = nil; b->items = nil; b->gen++; b->ga_ok = 0;
+    if (items.count) atomic_fetch_sub(&g_par_pending, (long)items.count);
+    return items;
+}
+static void par_batch_write(id<MTLBinaryArchive> a, NSArray<NSArray *> *items, int wait) {   // 不持 b->mu 调；wait = 0 时调用方已持 g_par_wmu
+    if (!items.count) { if (!wait) pthread_mutex_unlock(&g_par_wmu); return; }
+    if (wait) pthread_mutex_lock(&g_par_wmu);
+    par_write_archive(a, items);
+    pthread_mutex_unlock(&g_par_wmu);
+}
+// 这一批若还是 gen 那一批、有条目，落盘（定时器与非预热线程装满时用，在后台队列上）
+static void par_batch_seal_gen(ParBatch *b, uint64_t gen) {
+    pthread_mutex_lock(&b->mu);
+    id<MTLBinaryArchive> a = nil; NSArray *items = b->gen == gen && b->items.count ? par_batch_take(b, &a) : nil;
+    pthread_mutex_unlock(&b->mu);
+    par_batch_write(a, items, 1);
+}
+static ParBatch *par_batch_get(void) {
+    par_pool_init();
+    unsigned s = (unsigned)pthread_mach_thread_np(pthread_self());
+    for (int i = 0; i < PAR_POOL; i++) { ParBatch *b = &g_par_pool[(s + i) % PAR_POOL]; if (!pthread_mutex_trylock(&b->mu)) return b; }
+    ParBatch *b = &g_par_pool[s % PAR_POOL]; pthread_mutex_lock(&b->mu); return b;
+}
+// e 非空才取 Metal 的错误（只在诊断开关 DM_PSO_REFUSE_WHY=1 下给，见 par_why_on）：#756 那次是序列化失败交回的 error 指针失效、读即崩；
+//   加管线这条路有没有同样的坑没证过，所以缺省不取、玩家机上不取，验收局开开关读拒收原因
+static BOOL par_add_to_e(id<MTLBinaryArchive> a, id d, NSError **e) {
+    return [d isKindOfClass:MTLRenderPipelineDescriptor.class] ? [a addRenderPipelineFunctionsWithDescriptor:d error:e]
+         : [d isKindOfClass:MTLMeshRenderPipelineDescriptor.class] ? [a addMeshRenderPipelineFunctionsWithDescriptor:d error:e]
+         : [a addComputePipelineFunctionsWithDescriptor:d error:e];
+}
+// 拒收原因（DM_PSO_REFUSE_WHY=1，12-17 定因用）：按「类别 | 错误域:码」计数，前 16 条带 Metal 的原话；收局 / 预热结束连同分桶一起打（par_kept_line）
+static int par_why_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_PSO_REFUSE_WHY"); v = e && !strcmp(e, "1"); } return v; }
+static NSMutableDictionary<NSString *, NSNumber *> *g_par_why;   // g_par_mu
+static _Atomic int g_par_why_said;
+static void par_why_note(id d, NSError *err) {
+    const char *cls = [d isKindOfClass:MTLMeshRenderPipelineDescriptor.class] ? "mesh" : [d isKindOfClass:MTLComputePipelineDescriptor.class] ? "compute"
+                    : ((MTLRenderPipelineDescriptor *)d).depthAttachmentPixelFormat != MTLPixelFormatInvalid ? "render+depth" : "render";
+    NSString *k = [NSString stringWithFormat:@"%s | %@:%ld", cls, err ? err.domain : @"(no error)", err ? (long)err.code : 0L];
+    pthread_mutex_lock(&g_par_mu); if (!g_par_why) g_par_why = [NSMutableDictionary dictionary]; g_par_why[k] = @(g_par_why[k].unsignedLongLongValue + 1); pthread_mutex_unlock(&g_par_mu);
+    if (atomic_fetch_add(&g_par_why_said, 1) < 16) MLOG("pipeline archive refused (%s): %.300s", k.UTF8String, err ? err.localizedDescription.UTF8String : "Metal gave no error");
+}
+// a = nil：照旧编（error 交给调用方）；a 给了：只准从 a 取（不命中返回 nil）
+static id par_build_with(id d, id<MTLBinaryArchive> a, NSError **e) {
+    MTLPipelineOption o = a ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone; id ps;
+    if (a) [d setBinaryArchives:@[a]];
+    if ([d isKindOfClass:MTLRenderPipelineDescriptor.class]) ps = a ? [g_dev newRenderPipelineStateWithDescriptor:d options:o reflection:nil error:nil] : [g_dev newRenderPipelineStateWithDescriptor:d error:e];
+    else if ([d isKindOfClass:MTLMeshRenderPipelineDescriptor.class]) ps = [g_dev newRenderPipelineStateWithMeshDescriptor:d options:o reflection:nil error:a ? nil : e];
+    else ps = [g_dev newComputePipelineStateWithDescriptor:d options:o reflection:nil error:a ? nil : e];
+    if (a) [d setBinaryArchives:nil];
+    return ps;
+}
+// 同键还在内存批里没落盘：持那一批的锁从它取（只准命中，载入不编）。批已被取走写盘（代号变了）返回 nil，调用方照旧编
+static id par_from_kept(NSString *key, id d) {
+    if (!key || !g_par_on) return nil;
+    pthread_mutex_lock(&g_par_mu); NSNumber *v = g_par_kept[key]; pthread_mutex_unlock(&g_par_mu);
+    if (!v) return nil;
+    const uint64_t x = v.unsignedLongLongValue; ParBatch *b = &g_par_pool[x & 31];
+    pthread_mutex_lock(&b->mu);
+    id ps = b->gen == x >> 5 && b->a ? par_build_with(d, b->a, NULL) : nil;
+    pthread_mutex_unlock(&b->mu);
+    atomic_fetch_add(ps ? &g_par_kept_hits : &g_par_kept_late, 1);
+    return ps;
+}
+static void par_refused_note(id d, int noarch) {
+    if (noarch) { atomic_fetch_add(&g_par_ref_cls[8], 1); return; }
+    if ([d isKindOfClass:MTLRenderPipelineDescriptor.class]) { MTLRenderPipelineDescriptor *r = d; atomic_fetch_add(&g_par_ref_cls[0], 1);
+        if (r.depthAttachmentPixelFormat != MTLPixelFormatInvalid) atomic_fetch_add(&g_par_ref_cls[3], 1);
+        if (r.stencilAttachmentPixelFormat != MTLPixelFormatInvalid) atomic_fetch_add(&g_par_ref_cls[4], 1);
+        if (par_fn_fc(r.vertexFunction) || par_fn_fc(r.fragmentFunction)) atomic_fetch_add(&g_par_ref_cls[5], 1);
+        if (r.rasterSampleCount > 1) atomic_fetch_add(&g_par_ref_cls[6], 1);
+        if (!r.fragmentFunction) atomic_fetch_add(&g_par_ref_cls[7], 1); }
+    else atomic_fetch_add(&g_par_ref_cls[[d isKindOfClass:MTLMeshRenderPipelineDescriptor.class] ? 1 : 2], 1);
+}
+static void par_kept_line(const char *why) {
+    if (!pthread_mutex_trylock(&g_par_wmu)) { par_ga_retry_later(); pthread_mutex_unlock(&g_par_wmu); }   // 写完当场删不掉的 Metal 临时目录再删一次；写锁被占（写卡住）就不等，收局不能陪它
+    uint64_t c[9]; for (int i = 0; i < 9; i++) c[i] = atomic_load(&g_par_ref_cls[i]);
+    MLOG("pipeline archive at the %s: %llu taken from a batch not yet written (same key again), %llu came while their batch was being written (compiled again); "
+         "refused by Metal: render %llu (with depth %llu, stencil %llu, function constants %llu, multisample %llu, no fragment %llu), mesh %llu, compute %llu; no batch archive %llu; "
+         "serializations failed %llu, %llu of them written on the retry; Metal build folders removed late %llu, still left %llu (removed at the next start)", why,
+         (unsigned long long)atomic_load(&g_par_kept_hits), (unsigned long long)atomic_load(&g_par_kept_late),
+         (unsigned long long)c[0], (unsigned long long)c[3], (unsigned long long)c[4], (unsigned long long)c[5], (unsigned long long)c[6], (unsigned long long)c[7],
+         (unsigned long long)c[1], (unsigned long long)c[2], (unsigned long long)c[8],
+         (unsigned long long)atomic_load(&g_par_ser_failed), (unsigned long long)atomic_load(&g_par_ser_retry_ok),
+         (unsigned long long)atomic_load(&g_par_ga_late_ok), (unsigned long long)atomic_load(&g_par_ga_late_left));
+    pthread_mutex_lock(&g_par_mu); NSDictionary<NSString *, NSNumber *> *w = [g_par_why copy]; pthread_mutex_unlock(&g_par_mu);
+    for (NSString *k in [w keysSortedByValueUsingComparator:^NSComparisonResult(NSNumber *x, NSNumber *y) { return [y compare:x]; }])
+        MLOG("pipeline archive refused at the %s: %llu × %s", why, w[k].unsignedLongLongValue, k.UTF8String);
+}
+// 没命中的一条：编进一批、从批里取，归档关着 / 不写 / 收局中照旧直接编
+static id par_compile_kept(NSString *key, id d, NSError **e) {
+    if (!key || !g_par_on || g_par_harvest || g_par_nowrite || atomic_load(&g_par_ending) || atomic_load(&g_par_closing)) return PAR_INFLIGHT(par_build_with(d, nil, e));
+    ParBatch *b = par_batch_get(); id ps = nil; BOOL added = NO, first = NO; uint64_t gen; NSArray *full = nil; id<MTLBinaryArchive> fa = nil; int own = 0;
+    NSError *why = nil; const int rw = par_why_on(); BOOL tried = NO;
+    if (!b->a || !b->ga_ok) {   // 这一批的工作目录还没登记（新建，或之前加的都被拒、Metal 还没建目录）：这次加管线在 g_par_gamu 里，新出现的目录记到这一批名下。
+        //   Metal 在第一次「加成」时才建目录（被拒的不建）：只在新建时登记不够——12-18 iPhone 实机第三轮一批第一条被拒、下一条加成时建的目录没人登记，
+        //   被同时写盘的另一批当成「新出现、没人要」删了，这一批之后 53 条全拒
+        NSSet *gb = par_ga_hold();
+        if (!b->a) b->a = [g_dev newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:nil];
+        if (b->a) { added = PAR_INFLIGHT(par_add_to_e(b->a, d, rw ? &why : NULL)); tried = YES; }
+        if (par_ga_own_end(b->a, gb)) b->ga_ok = 1;
     }
-} }
-static void par_note(NSString *key, id desc) {
-    if (g_par_nowrite || atomic_load(&g_par_ending) || atomic_load(&g_par_closing)) return;   // #756：上次死在写归档里，这个系统版本不再写；#618：在收局
-    pthread_mutex_lock(&g_par_mu);
-    if (!g_par_todo) g_par_todo = [NSMutableArray array];
-    // 补编的（par_write_in_place == 2）排在预热记下的前面：预热那几千条写完之前玩家就退出，补编的一条都落不下，下一局又从头补（诊断：34 台 94 局）
-    if (par_write_in_place == 2) [g_par_todo insertObject:@[key, desc] atIndex:g_par_fill_n++]; else [g_par_todo addObject:@[key, desc]];
-    int start = !g_par_writer; g_par_writer = 1;
-    if (start && !g_par_w_t0) { g_par_w_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); g_par_w_n0 = atomic_load(&g_par_written); }
-    pthread_mutex_unlock(&g_par_mu);
-    if (start) dispatch_async(s2a_qos_global(S2A_QOS_IO_BG), ^{ par_writer(); });
+    if (b->a && !tried) added = PAR_INFLIGHT(par_add_to_e(b->a, d, rw ? &why : NULL));   // 这一条唯一的一次编译
+    if (added) ps = par_build_with(d, b->a, NULL);           // 从这一批取：载入，不编
+    if (ps) { if (!b->items) b->items = [NSMutableArray array]; first = !b->items.count; [b->items addObject:@[key, d]]; atomic_fetch_add(&g_par_pending, 1);
+              pthread_mutex_lock(&g_par_mu); if (!g_par_kept) g_par_kept = [NSMutableDictionary dictionary];
+              g_par_kept[key] = @((b->gen << 5) | (uint64_t)(b - g_par_pool)); pthread_mutex_unlock(&g_par_mu); }   // 落盘前同键再来从这一批取（par_from_kept）
+    NSUInteger n = b->items.count; gen = b->gen;
+    // 满一批：预热 / 补编线程（par_write_in_place）就地落盘；写盘锁正忙先接着装，攒到两批再等。别的线程（提交线程的网格管线）交后台队列，不在出图路上写盘
+    if (n >= PAR_BATCH && par_write_in_place) {
+        if (!pthread_mutex_trylock(&g_par_wmu)) own = 1;
+        if (own || n >= 2 * PAR_BATCH) full = par_batch_take(b, &fa);
+    }
+    if (!g_par_w_t0 && ps) { pthread_mutex_lock(&g_par_mu); if (!g_par_w_t0) { g_par_w_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); g_par_w_n0 = atomic_load(&g_par_written); } pthread_mutex_unlock(&g_par_mu); }
+    pthread_mutex_unlock(&b->mu);
+    if (full) par_batch_write(fa, full, !own);
+    else if (n >= PAR_BATCH && !par_write_in_place) dispatch_async(s2a_qos_global(S2A_QOS_IO_BG), ^{ par_batch_seal_gen(b, gen); });
+    if (first && !full) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)PAR_SEAL_MS * 1000000), s2a_qos_global(S2A_QOS_IO_BG), ^{ par_batch_seal_gen(b, gen); });
+    if (ps) return ps;
+    if (added) { if (atomic_fetch_add(&g_par_kept_miss, 1) < 2) MLOG("【红】 pipeline archive: pipeline %s was added to the batch but did not come out of it: compiled directly", key.UTF8String); }
+    ps = PAR_INFLIGHT(par_build_with(d, nil, e));
+    // Metal 不收进归档的管线（12-05 D-G632 复测局，iPhone 每局 2 条）：片元写深度、管线没有深度附件——Switch 上合法，运行时照样建得出、画得对，只是归档按规则不收，
+    //   这几条每局在后台预热里再编（提交线程首遇现建 0 条）。不是写盘缺陷：不报红、不计写盘失败，前 2 次列出是哪条（同崩溃现场格式）
+    if (ps && !added) {
+        atomic_fetch_add(&g_par_refused, 1);
+        par_refused_note(d, !b->a);   // 拒收按特征分桶（建不出批归档的另记，不算拒收的一类）
+        if (rw && b->a) par_why_note(d, why);
+        if (atomic_fetch_add(&g_par_refused_logs, 1) < 8) { char buf[3072]; size_t bn = par_crumb_fill(buf, sizeof buf, @"-", @[@[key, d]], g_par_dir, @"-");
+            MLOG("pipeline archive: Metal does not archive this pipeline (e.g. a fragment shader that writes depth with no depth attachment): it is built again in each run's prewarm:\n%.*s", (int)bn, buf); }
+    }
+    return ps;
+}
+// 全部批落盘。deadline = 0 不限时；限时的按最近每条写盘耗时（g_par_item_ns）跳过剩下时间写不完的批
+static _Atomic uint64_t g_par_item_ns;
+static void par_seal_all(uint64_t deadline) {
+    par_pool_init();
+    for (int i = 0; i < PAR_POOL; i++) @autoreleasepool {
+        ParBatch *b = &g_par_pool[i];
+        pthread_mutex_lock(&b->mu);
+        NSUInteger n = b->items.count; uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), per = atomic_load(&g_par_item_ns);
+        int fits = !deadline || (now < deadline && (!per || n * per <= deadline - now));
+        id<MTLBinaryArchive> a = nil; NSArray *items = n && fits ? par_batch_take(b, &a) : nil;
+        pthread_mutex_unlock(&b->mu);
+        if (!items) continue;
+        uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); par_batch_write(a, items, 1);
+        atomic_store(&g_par_item_ns, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / items.count);
+    }
 }
 // #618：进程正常收局（runtime/src/lifecycle.c s2a_host_shutdown 一开头经 dlsym 调，两个 _exit(0) 出口之前）：不再起新的一批写。
-//   已记下还没写的先限时写完（PAR_EXIT_MS；收局兜底 1.5 s、其余收尾实测 0.1 s 上下），到点就走，剩下的下一局再来；不留任何标记，下一局照常写
+//   还在内存批里的先限时落盘（PAR_EXIT_MS；收局兜底 1.5 s、其余收尾实测 0.1 s 上下），到点就走，剩下的下一局再来；不留任何标记，下一局照常写
 enum { PAR_EXIT_MS = 800, PAR_BG_MS = 3000 };
 static int g_par_exit_ms = PAR_EXIT_MS;   // 单测改短
-static long par_left(void) { pthread_mutex_lock(&g_par_mu); long n = (long)g_par_todo.count; pthread_mutex_unlock(&g_par_mu); return n; }
-// 至多 ms 毫秒把待写的写进归档，返回还剩几条。写在前台优先级的另一个线程上做（后台写手那档在收局时可能排不上），到点不等它：
+static long par_left(void) { return atomic_load(&g_par_pending); }
+// 至多 ms 毫秒把内存批落盘，返回还剩几条。写在前台优先级的另一个线程上做，到点不等它：
 //   写到一半的那批随进程结束，索引在批文件写好之后才追加，下一局读不到半份
 static long par_flush_for(int ms, const char *why) {
     long n0 = g_par_on ? par_left() : 0; uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), dl = t0 + (uint64_t)ms * 1000000;
-    pthread_mutex_lock(&g_par_mu); int busy = g_par_writer; pthread_mutex_unlock(&g_par_mu);
-    if (!n0 && !busy) return 0;
+    if (!n0) return 0;
     uint64_t w0 = atomic_load(&g_par_written); dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        for (;;) @autoreleasepool { NSArray *b = par_take(dl); if (!b) break; par_write_timed(b); }
-        pthread_mutex_lock(&g_par_wmu); pthread_mutex_unlock(&g_par_wmu);   // 后台写手手上那一批也等它写完
-        dispatch_semaphore_signal(sem);
-    });
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ par_seal_all(dl); dispatch_semaphore_signal(sem); });
     long late = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms * 1000000)), left = par_left();
-    MLOG("pipeline archive: writing what was noted, at the %s: %ld waiting, %llu written, %ld left for the next run, %.0f ms (limit %d ms%s)", why, n0,
+    MLOG("pipeline archive: writing what was kept in memory, at the %s: %ld waiting, %llu written, %ld left for the next run, %.0f ms (limit %d ms%s)", why, n0,
          (unsigned long long)(atomic_load(&g_par_written) - w0), left, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6, ms, late ? ", reached" : "");
     return left;
 }
@@ -532,17 +705,21 @@ void s2a_pso_archive_exit(void);
 void s2a_pso_archive_exit(void) {
     atomic_store(&g_par_ending, 1);
     par_flush_for(g_par_exit_ms, "run end");
+    par_kept_line("run end");
     par_footprint_mark("run end");   // 收局常驻（同首帧那行一起判预建没往上加）
     pthread_mutex_lock(&g_par_mkmu);
     atomic_store(&g_par_closing, 1);
     pthread_mutex_unlock(&g_par_mkmu);
 }
-// After the prewarm: how far the writer is (it goes on until what the prewarm noted is written)
+// After the prewarm: every batch still in memory written (on the prewarm's own thread, in the background), and how far the writes are
 static void par_flush_bg(void) {
-    pthread_mutex_lock(&g_par_mu); unsigned long left = (unsigned long)g_par_todo.count; uint64_t t0 = g_par_w_t0, n0 = g_par_w_n0; pthread_mutex_unlock(&g_par_mu);
+    if (!g_par_on) return;
+    par_seal_all(0);
+    pthread_mutex_lock(&g_par_mu); uint64_t t0 = g_par_w_t0, n0 = g_par_w_n0; pthread_mutex_unlock(&g_par_mu);
     if (!t0) return;
-    MLOG("pipeline archive: %llu pipelines the prewarm compiled written so far in %.1f s beside it, %lu still to write (Metal build folders removed so far %llu)",
-         (unsigned long long)(atomic_load(&g_par_written) - n0), (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e9, left, (unsigned long long)atomic_load(&g_par_ga_removed));
+    MLOG("pipeline archive: %llu pipelines compiled into the archive in %.1f s since the first miss, %ld still in memory (Metal build folders removed so far %llu)",
+         (unsigned long long)(atomic_load(&g_par_written) - n0), (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e9, par_left(), (unsigned long long)atomic_load(&g_par_ga_removed));
+    par_kept_line("prewarm end");
 }
 static _Atomic uint64_t g_par_dedup, g_par_dedup_ns;   // 等了别人在编的同一条：次数、总等待
 // 只读计数（单测按事件判、不量墙钟，t_nvn_pso_inflight）：进入「等别人在编的同键」的次数；编完时慢编译定时器还没到的次数。不改行为
@@ -672,10 +849,12 @@ static id<MTLRenderPipelineState> par_mesh_(MTLMeshRenderPipelineDescriptor *m, 
         if (ps) { par_count(1); return ps; }
         par_drop(key);
     }
+    { id kp = par_from_kept(key, m); if (kp) { par_count(1); return kp; } }   // 同键还在内存批里没落盘：从那一批取，不再编第二遍
     if (key && g_par_on) par_count(0);
     atomic_fetch_add(&g_par_compiled, 1);   // 真编也计（同 par_render_ / par_compute_）：原先漏了，时之笛首装前缀全是 task / mesh 管线时报「0 really compiled」、③ 先建基础的门槛（≥ 32）永远不到
+    if (key && g_par_on && !g_par_harvest) return par_compile_kept(key, m, e);   // 网格管线不论哪个线程都进归档（满一批时非预热线程交后台队列落盘）
     id<MTLRenderPipelineState> ps = PAR_INFLIGHT([g_dev newRenderPipelineStateWithMeshDescriptor:m options:MTLPipelineOptionNone reflection:nil error:e]);
-    if (ps && key && g_par_on) { if (g_par_harvest) par_write(key, m); else par_note(key, m); }
+    if (ps && key && g_par_on && g_par_harvest) par_write(key, m);
     return ps;
 }
 // Build a task / mesh pipeline through the archive. key = par_mkey(...), nil = not archived.
@@ -778,10 +957,12 @@ static id<MTLRenderPipelineState> par_render_(MTLRenderPipelineDescriptor *d, NS
         if (ps) { par_count(1); return ps; }
         par_drop(key);
     }
+    { id kp = par_from_kept(key, d); if (kp) { par_count(1); return kp; } }   // 同键还在内存批里没落盘：从那一批取，不再编第二遍
     if (key && g_par_on) par_count(0);
     atomic_fetch_add(&g_par_compiled, 1);
+    if (key && g_par_on && par_write_in_place && !g_par_harvest) return par_compile_kept(key, d, e);
     id<MTLRenderPipelineState> ps = PAR_INFLIGHT([g_dev newRenderPipelineStateWithDescriptor:d error:e]);
-    if (ps && key && g_par_on && par_write_in_place) { if (g_par_harvest) par_write(key, d); else par_note(key, d); }
+    if (ps && key && g_par_on && par_write_in_place && g_par_harvest) par_write(key, d);
     return ps;
 }
 static id<MTLComputePipelineState> par_compute_(id<MTLFunction> fn, NSString *key, NSError **e) {
@@ -801,9 +982,11 @@ static id<MTLComputePipelineState> par_compute_(id<MTLFunction> fn, NSString *ke
         if (ps) { par_count(1); return ps; }
         par_drop(key);
     }
+    { id kp = par_from_kept(key, d); if (kp) { par_count(1); return kp; } }   // 同键还在内存批里没落盘：从那一批取，不再编第二遍
     if (key && g_par_on) par_count(0);
     atomic_fetch_add(&g_par_compiled, 1);
+    if (key && g_par_on && par_write_in_place && !g_par_harvest) return par_compile_kept(key, d, e);
     id<MTLComputePipelineState> ps = PAR_INFLIGHT([g_dev newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:e]);
-    if (ps && key && g_par_on && par_write_in_place) { if (g_par_harvest) par_write(key, d); else par_note(key, d); }
+    if (ps && key && g_par_on && par_write_in_place && g_par_harvest) par_write(key, d);
     return ps;
 }

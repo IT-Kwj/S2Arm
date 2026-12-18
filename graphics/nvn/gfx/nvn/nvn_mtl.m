@@ -15951,7 +15951,7 @@ static NSArray<NSString *> *warm_paths(int say) {
     if (e && !strcmp(e, "off")) return nil;
     if (e && *e) return @[@(e)];
     // 两份清单各自独立：包里的种子表（出包时给的）与本机记下的 user 表（以前玩过建过的管线）。缺哪份就只用另一份。
-    //   原先种子表一缺就整个返回 nil，本机 user 表跟着被丢：不预热 → 归档没有未命中可写（par_writer 只写预热的未命中）→ 每次进游戏都冷编
+    //   原先种子表一缺就整个返回 nil，本机 user 表跟着被丢：不预热 → 归档没有未命中可写（只有预热的未命中编进归档）→ 每次进游戏都冷编
     //   （D-EPJ8 真人快打 5 局全是「256 compiled, 0 from the archive, 0 written」；保留诊断 821 份里 90 份带这句，含奥德赛、旷野之息，v0.1.0 起如此）
     NSString *seed = [shmap_path().stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_manifest.tsv"];
     NSMutableArray<NSString *> *all = [NSMutableArray array];
@@ -16110,7 +16110,6 @@ static NSArray<WarmTask *> *pb_scope(NSArray<WarmTask *> *ordered, long mk) {
     NSUInteger n = mk > 0 ? (NSUInteger)mk : MIN(ordered.count, (NSUInteger)PB_PREFIX_ROWS);
     return n >= ordered.count ? ordered : [ordered subarrayWithRange:NSMakeRange(0, n)];
 }
-static void par_drain(void) { for (;;) { pthread_mutex_lock(&g_par_mu); int busy = g_par_writer || g_par_todo.count; pthread_mutex_unlock(&g_par_mu); if (!busy) return; usleep(10000); } }
 int nvn_pso_prebuild(long *lines, uint64_t *compiled, uint64_t *written) {
     *lines = 0; *compiled = *written = 0;
     if (g_dev || g_warm_started) { MLOG("pipeline prebuild: the graphics layer already started in this process (a run or an earlier prebuild): nothing done"); return 2; }
@@ -16136,9 +16135,9 @@ int nvn_pso_prebuild(long *lines, uint64_t *compiled, uint64_t *written) {
         MLOG("pipeline prebuild: depth mode %s, %lu tasks in %.1f s, %llu really compiled", pass == 0 ? "near=0" : "near=-w (GL)", (unsigned long)tasks.count,
              (bp_now() - tp) / 1e9, (unsigned long long)(atomic_load(&g_par_compiled) - cp));
         g_warm_rps = g_warm_cps = g_warm_shaders = 0; g_warm_mps = 0;   // 建完即放：预建的计数不留给开局（常驻读数、单测 ⑥）
-        par_drain();   // 这一遍写完再起下一遍：两种模式分批写（键不带深度模式时后一批被当重复丢掉，单测 ① 判的就是这一种）
+        par_seal_all(0);   // 这一遍写完再起下一遍：两种模式分批写（键不带深度模式时后一批被当重复丢掉，单测 ① 判的就是这一种）
     }
-    par_drain();   // 归档写手（par_writer，后台）把记下的都写完才算预建完：出包之后 App 被杀，下次开局照样命中
+    par_seal_all(0);   // 还在内存批里的都落盘才算预建完：出包之后 App 被杀，下次开局照样命中
     g_pb_only = 0;
     sh_release_unused();   // 着色器库同预热结束时一样放（iOS 缺省放）：开局首用重读
     atomic_store(&g_wp_phase, WARM_DONE);
@@ -16151,7 +16150,7 @@ int nvn_pso_prebuild(long *lines, uint64_t *compiled, uint64_t *written) {
 //   为什么：Windows / Linux 出包机的 Metal 工具出不了 iOS 27 目标（graphics/tools/direct/cs_pipelines.py TOOL_LEVEL，12-12 Windows 版 Metal Developer Tools 最新 6.2 仍不行），
 //   这些包在 iOS 27 设备上 pipelines.ios27/ 不存在（par_bundle_dir 退回 pipelines/，里面是别的大版本、查不中）：每个计算着色器第一次派发都在提交线程现编
 //   （par_compute_wait，诊断里一停 5–60 秒），之后才进本机归档。这里不等首遇：首帧过后在后台按出包同一份清单（映射表里阶段为 compute 的键 = cs_pipelines.py compute_keys）
-//   逐支编、写进本机归档（同预热的写法：par_write_in_place → par_note → 写手），下一次首遇从本机归档取。只等开局一段：开局那一段照旧由预热（种子里的 C 行）在首帧前建，
+//   逐支编、写进本机归档（同预热的写法：par_write_in_place → 编进一批 → 满批落盘，par_compile_kept），下一次首遇从本机归档取。只等开局一段：开局那一段照旧由预热（种子里的 C 行）在首帧前建，
 //   这里一条都不挡首帧。描述同 par_compute_（只设 computeFunction），键同 par_ckey(cs, 0)：与随包那份同键，出包机日后出得了这个目标、随包有了，这里就不再做。
 //   一次一支、后台 QoS，游戏自己在编管线（g_par_inflight > 0）时先让；收局（g_par_ending）就停，已写进的留着，下一局按本机归档已有的跳过、接着补。
 //   让路与限速（bf_pace）：设备已发热（严重及以上）或这一秒的出帧掉到本局最好那一秒的九成以下，就先不编；至多连让 BF_HOLD_MS，之后放一支过去（一直掉帧的游戏也补得完）。
@@ -16216,7 +16215,7 @@ static void bf_run(void) { @autoreleasepool {
             if (!cs || cs->tensor == 1 || !cs->fn) { atomic_fetch_add(&g_bf_skip, 1); }
             else {
                 uint64_t c0 = atomic_load(&g_par_compiled);
-                par_write_in_place = 2; id ps = par_compute(cs->fn, par_ckey(cs, 0), &e); par_write_in_place = 0;   // 2 = 补编的，排在预热记下的前面写（par_note）
+                par_write_in_place = 2; id ps = par_compute(cs->fn, par_ckey(cs, 0), &e); par_write_in_place = 0;   // 2 = 补编的（写法同预热，各线程各装各的批，不排在预热后面）
                 if (!ps) { if (atomic_fetch_add(&g_bf_fail, 1) < 4) MLOG("【黄】 pipeline bundle fill: compute pipeline %s failed: %s", pc.UTF8String, e.localizedDescription.UTF8String ?: "?"); }
                 else atomic_fetch_add(atomic_load(&g_par_compiled) > c0 ? &g_bf_compiled : &g_bf_hit, 1);
             }
@@ -16225,7 +16224,7 @@ static void bf_run(void) { @autoreleasepool {
         if (!(++i % 64)) { sh_release_unused(); MLOG("pipeline bundle fill: %lu of %lu done (%llu compiled), %.1f s", i, (unsigned long)todo.count, (unsigned long long)atomic_load(&g_bf_compiled), (bp_now() - t0) / 1e9); }
     }
     sh_release_unused();
-    par_drain();   // 写手写完才算补完（之后 App 被杀，下一局照样命中）
+    par_seal_all(0);   // 内存批落盘才算补完（之后 App 被杀，下一局照样命中）
     MLOG("pipeline bundle fill %s: %lu of %lu compute pipelines, %llu compiled, %llu were already compiled in this run, %llu skipped (not loadable / tensor network), %llu failed, gave way to the game's own compiles %llu times, held back %llu times for heat or a low frame rate (%.1f s), rested %.1f s, %.1f s in all",
          atomic_load(&g_par_ending) || atomic_load(&g_par_closing) ? "stopped at the run's end" : "done", i, (unsigned long)todo.count, (unsigned long long)atomic_load(&g_bf_compiled), (unsigned long long)atomic_load(&g_bf_hit),
          (unsigned long long)atomic_load(&g_bf_skip), (unsigned long long)atomic_load(&g_bf_fail), (unsigned long long)atomic_load(&g_bf_yield),
