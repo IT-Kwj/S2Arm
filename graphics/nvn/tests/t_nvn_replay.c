@@ -1820,6 +1820,36 @@ static void t_pool_obj_key(void) {
     CHECK(rp_pool_find(b + 0x18000, 16, &pm, &sz) == 1 && sz == 0x20000);
     nvn_be_pool_del_obj(&A, m);
     CHECK(rp_pool_find(b + 8, 16, NULL, NULL) == 0);
+    // ⑤–⑦ 按起点记的镜像 / 别名（rp_buf_pool_gone）跟着「这批字节最后一个登记」走：别名指向 m，看它在不在
+    static uint8_t v[64] __attribute__((aligned(64)));   // 别名的虚拟地址：不在任何池里
+    const uint64_t va = (uint64_t)(uintptr_t)v;
+    // ⑤ A、B 同起点同长度：注销 A，别名还在（B 还用着这批字节）；再注销 B 才撤
+    nvn_be_pool_add_obj(&A, m, 0x20000); nvn_be_pool_add_obj(&B, m, 0x20000);
+    CHECK(rp_buf_alias_set(va, 64, b));
+    uint64_t seq = rp_buf_alias_seq();
+    nvn_be_pool_del_obj(&A, m);
+    CHECK(rp_buf_alias_seq() == seq && rp_alias_test_resolve(va, 64) == b);
+    nvn_be_pool_del_obj(&B, m);
+    CHECK(rp_buf_alias_seq() == seq + 2 && rp_alias_test_resolve(va, 64) == va);
+    // ⑥ 长的 A 还在、注销短的 B（内层、从不作答）：不拆
+    nvn_be_pool_add_obj(&A, m, 0x20000); nvn_be_pool_add_obj(&B, m, 0x10000);
+    CHECK(rp_buf_alias_set(va, 64, b));
+    seq = rp_buf_alias_seq();
+    nvn_be_pool_del_obj(&B, m);
+    CHECK(rp_buf_alias_seq() == seq && rp_alias_test_resolve(va, 64) == b);
+    // ⑦ 剩下的都比注销的短：拆（镜像按长的开，留给短池会越过它的末尾）
+    nvn_be_pool_add_obj(&B, m, 0x10000);
+    seq = rp_buf_alias_seq();
+    nvn_be_pool_del_obj(&A, m);
+    CHECK(rp_buf_alias_seq() == seq + 2 && rp_alias_test_resolve(va, 64) == va);
+    // ⑧ 没登记过的对象注销同起点：B 还活着，不拆
+    CHECK(rp_buf_alias_set(va, 64, b));
+    seq = rp_buf_alias_seq();
+    static char C;
+    nvn_be_pool_del_obj(&C, m);
+    CHECK(rp_buf_alias_seq() == seq && rp_alias_test_resolve(va, 64) == b);
+    nvn_be_pool_del_obj(&B, m);
+    CHECK(rp_buf_alias_seq() == seq + 2 && rp_pool_find(b + 8, 16, NULL, NULL) == 0);
 }
 static void t_pool_nested(void) {
     const uint64_t B = (uint64_t)(uintptr_t)g_pn_arena;
@@ -11072,8 +11102,16 @@ static void t_mirror_cap(void) {
     }
 }
 
+// 清掉前面用例遗留的 g_pmem 宿主登记（pass_fresh 不清池表，前面有用例加了不删）。按起点记的镜像要等同起点最后一条登记注销才拆，
+//   遗留登记在时「池销毁两份镜像都放」不成立。返回清掉几条
+static int pmem_drain(void) {
+    int n = 0; const uint8_t *pm = NULL; uint64_t sz = 0;
+    while (n < 4096 && rp_pool_find((uint64_t)(uintptr_t)g_pmem, 1, &pm, &sz) == 1 && pm == g_pmem) { nvn_be_pool_del(g_pmem); n++; }
+    return n;
+}
 static void t_frame_overlap(void) {
     g_flag_mirror2_max_mb = 0;   // 此夹具显式覆盖旧的交替双镜像
+    pmem_drain();
     pass_fresh(); memset(g_pg_gen, 0, sizeof g_pg_gen); g_pg_tracked = 1; g_dirty_now = 100; g_nbw = 0; g_buf_cpu_fake = NULL;
     g_buf_cpu_auto = 1; g_flag_finish_lag = 1;
     uint64_t base = (uint64_t)(uintptr_t)g_pmem; nvn_be_pool_add(g_pmem, sizeof g_pmem);

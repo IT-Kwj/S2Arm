@@ -549,6 +549,8 @@ static void lp_add(const void *obj, uintptr_t lo, uintptr_t hi, const void *pc) 
             obj, (unsigned long)lo, (unsigned long)(hi - lo), pc, c.obj, (unsigned long)c.lo, (unsigned long)(c.hi - c.lo), c.pc, (unsigned long long)atomic_load(&g_lp_red)); }
 }
 static void lp_del(const void *obj) { pthread_mutex_lock(&g_lp_mu); int i = lp_find(obj); if (i >= 0) g_lp[i] = g_lp[--g_nlp]; pthread_mutex_unlock(&g_lp_mu); }
+// 还有别的活池对象存储正好是 [lo, hi)：按地址记的状态（命令缓冲录制）是这批字节的，归还活着的那个池，不跟着注销的对象拆
+static int lp_same_live(uintptr_t lo, uintptr_t hi) { int r = 0; pthread_mutex_lock(&g_lp_mu); for (int i = 0; i < g_nlp && !r; i++) r = g_lp[i].lo == lo && g_lp[i].hi == hi; pthread_mutex_unlock(&g_lp_mu); return r; }
 static void h_nvnMemoryPoolFinalize(NVNmemoryPool *p);
 NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBuilder *b) {
     const pool_builder_t *s = (const pool_builder_t *)b; pool_t *o = (pool_t *)p;
@@ -574,7 +576,7 @@ NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBu
         else
 #endif
             nvn_be_pool_add_obj(p, o->mem, o->size);
-        nvn_dirty_add_range(o->mem, o->size);
+        nvn_dirty_add_range_obj(p, o->mem, o->size);
     }
     lp_add(p, o->mem && !(o->flags & 0x200) ? (uintptr_t)o->mem : 0, o->mem && !(o->flags & 0x200) ? (uintptr_t)o->mem + o->size : 0, pc);
     if (!o->mem && !(o->flags & 0x200)) LOG("【红】 MemoryPoolInitialize: non-virtual pool has no storage flags=%#x size=%#llx", o->flags, o->size);
@@ -592,7 +594,8 @@ NVN(nvnMemoryPoolFinalize, void, NVNmemoryPool *p) { if (((pool_t *)p)->magic !=
     if (((pool_t *)p)->gva) { gva_free(((pool_t *)p)->gva); ((pool_t *)p)->gva = 0; }
     if (((pool_t *)p)->flags & 0x200) vpool_release((pool_t *)p);
     if (((pool_t *)p)->mem && !(((pool_t *)p)->flags & 0x200)) {   // A virtual pool's runs were registered and are dropped by vpool_release
- nvn_dirty_remove_range(((pool_t *)p)->mem); nvn_be_pool_del_obj(p, ((pool_t *)p)->mem); cmdshadow_pool_gone(((pool_t *)p)->mem, ((pool_t *)p)->size); } nvn_be_alias_drop_pool(p); ((pool_t *)p)->magic = 0; }
+ nvn_dirty_remove_range_obj(p, ((pool_t *)p)->mem); nvn_be_pool_del_obj(p, ((pool_t *)p)->mem);
+   if (!lp_same_live((uintptr_t)((pool_t *)p)->mem, (uintptr_t)((pool_t *)p)->mem + ((pool_t *)p)->size)) cmdshadow_pool_gone(((pool_t *)p)->mem, ((pool_t *)p)->size); } nvn_be_alias_drop_pool(p); ((pool_t *)p)->magic = 0; }
 static void ft_flush(const uint8_t *a, uint64_t n);
 // CPU_UNCACHED 池的刷新也照样发布、不做空操作（11-01 维护者定：按语义对齐，不按字面对齐）：真机上它是空操作，是因为真机 CPU 与 GPU 共享缓存语义、GPU 直接看得到 CPU 写；
 //   我方贴图在 Metal 侧另有一份，刷新是「CPU 写过这段」唯一的显式信号，照真机做成空操作会在关了脏页上传的配置里漏发布（贴图停在旧内容）

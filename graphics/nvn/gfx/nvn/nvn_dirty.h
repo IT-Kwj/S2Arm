@@ -7,6 +7,8 @@ extern int (*nvn_dirty_far_fn)(uint64_t a, uint64_t n);          // 远端别名
 void nvn_dirty_add_range(const void *mem, size_t size);           // Register a memory pool as a tracked range (the first call registers the page-fault hook and the host pre-write hook)
 void nvn_dirty_stat(int *live, int *peak, int *cap);                // number of registered memory pools, peak, tracking table capacity (for the memory readout line)
 void nvn_dirty_remove_range(const void *mem);                     // Pool destruction: restore protected pages to writable and mark invalid
+void nvn_dirty_add_range_obj(const void *obj, const void *mem, size_t size);   // 游戏池：按池对象登记 / 注销（同起点的两个池对象各有各的区间；不带 _obj 的是宿主自己登记的，对象为空）
+void nvn_dirty_remove_range_obj(const void *obj, const void *mem);
 int nvn_dirty_tracked(const void *addr, size_t len);
 void nvn_dirty_protect(const void *addr, size_t len);              // Set the covered pages read-only
 // 同 nvn_dirty_protect，但先做只读 acquire 预过滤避免已 PG_PROT 页发无谓 CAS RMW，

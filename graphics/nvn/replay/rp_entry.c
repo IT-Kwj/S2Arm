@@ -349,19 +349,27 @@ void nvn_be_pool_cover(const void *obj, const void *mem, uint64_t size, uint64_t
     POOL_OV_SAY(ov);
 }
 // 注销：own 非空按池对象认（游戏池），空按起点认宿主自己登记的那条（只在 own 为空的条目里找，不会删到游戏池）
+// 镜像 / 别名（rp_buf_pool_gone，安卓还有缓冲预建）按起点记、描述的是这批字节：同起点还有登记、且不比注销的这条短，就不拆
+//   （拆早了，还活着的那个池的未落地 GPU 写和别名会跟着丢）。同起点短的那条整段在长的里面，按 4.6 是内层、从不作答，
+//   镜像总是按同起点最长的那条开；剩下的最长不短于注销的这条，镜像就没有超出活池的部分。剩下的都更短才拆（留着会越过活池的末尾）。
 static void pool_del(const void *own, const void *mem) {
     pthread_mutex_lock(&g_mu);
+    int gone = 1, found = 0;
     for (int i = 0; i < g_npool; i++) if (g_pool[i].own == own && g_pool[i].mem == mem) {
+        const uint64_t size = g_pool[i].size;
+        found = 1;
+        for (int k = 0; k < g_npool; k++) if (k != i && g_pool[k].mem == mem && g_pool[k].size >= size) { gone = 0; break; }
         memmove(&g_pool[i], &g_pool[i + 1], (size_t)(g_npool - i - 1) * sizeof g_pool[0]);
         g_npool--;
 #if defined(__ANDROID__) || defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
-        if (nvn_vk_buf_pre_pool_del) nvn_vk_buf_pre_pool_del(mem);
+        if (gone && nvn_vk_buf_pre_pool_del) nvn_vk_buf_pre_pool_del(mem);
 #endif
         pool_maxend_recompute();
         __atomic_add_fetch(&g_pool_epoch, 1, __ATOMIC_RELEASE);
         break; }
+    if (!found) for (int k = 0; k < g_npool; k++) if (g_pool[k].mem == mem) { gone = 0; break; }   // 没登记过的对象注销：同起点还有活登记就不拆它的镜像
     pthread_mutex_unlock(&g_mu);
-    rp_buf_pool_gone(mem);
+    if (gone) rp_buf_pool_gone(mem);
 }
 void nvn_be_pool_del(const void *mem) { pool_del(NULL, mem); }
 void nvn_be_pool_del_obj(const void *obj, const void *mem) { pool_del(obj, mem); }

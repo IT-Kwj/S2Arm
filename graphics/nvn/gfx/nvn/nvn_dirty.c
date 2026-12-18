@@ -67,7 +67,7 @@ typedef struct dirty_log {
 } dirty_log;
 
 enum { REARM_COOLDOWN_BASE = 4, REARM_COOLDOWN_MAX = 64 };
-typedef struct { uintptr_t base, end, mem; _Atomic uint8_t *state; _Atomic uint64_t *gen; size_t cap; _Atomic int live;
+typedef struct { uintptr_t base, end, mem; const void *own; _Atomic uint8_t *state; _Atomic uint64_t *gen; size_t cap; _Atomic int live;
                  _Atomic unsigned aliases;   // g_slot_mu 内增减，写路径读到共享槽就按实际写入范围解防。
                  _Atomic unsigned fault_mask;   // 两个发布阶段各一位；稳定活槽为 3，空槽为 0。
                  _Atomic(dirty_log *) log;
@@ -780,6 +780,8 @@ static void prep_write(void *addr, size_t len) {
 // → 纹理缓存误判“内容没变”，表现为花屏/噪点（维护者反例：换底后写入 0 次异常、判脏=否）。
 // 这里在同一把表锁内：原地重置状态与代际（旧句柄继续指向同一条 range，看到的是新状态）、
 // 发布新的映射代际、并按分块重新加只读保护。
+static void dirty_add(const void *own, const void *mem, size_t size);
+static void dirty_remove(const void *own, const void *mem);
 int nvn_dirty_replace_range(const void *mem, size_t size) {
     if (!g_pg) { g_pg = (uintptr_t)getpagesize(); g_shift = __builtin_ctzl(g_pg); }
     pthread_mutex_lock(&g_slot_mu);
@@ -796,10 +798,11 @@ int nvn_dirty_replace_range(const void *mem, size_t size) {
     if (nbase != r->base || nend != r->end) {
         LOG("【红】 dirty-page tracking: replace_range %p size=%zu 与登记区间 [%p,%p) 不同，删除并重新登记（不按旧 end 加保护）",
             mem, size, (void *)r->base, (void *)r->end);
+        const void *own = r->own;   // 删除 + 重新登记仍记在同一个池对象名下
         table_write_end();
         pthread_mutex_unlock(&g_slot_mu);
-        nvn_dirty_remove_range(mem);
-        nvn_dirty_add_range(mem, size);
+        dirty_remove(own, mem);
+        dirty_add(own, mem, size);
         atomic_fetch_add(&g_mapping_gen, 1);
         return 1;
     }
@@ -843,7 +846,7 @@ uint64_t nvn_dirty_mapping_generation(void) { return atomic_load(&g_mapping_gen)
 // 弱链接[nvntest]：s2a_far_has（host_adapt.m 填上面的指针时取它；NVN 单测链 libnvn 不链原生层，按这行放行未定义）
 int (*nvn_dirty_far_fn)(uint64_t a, uint64_t n);
 static _Atomic int g_far_skip_logged;
-void nvn_dirty_add_range(const void *mem, size_t size) {
+static void dirty_add(const void *own, const void *mem, size_t size) {
     // 远端别名区里的内存池不登记（11-14 D-GCMY：窗口 2048 MB、内存池全落在远端）。远端的游戏地址在宿主上没有映射（iPhone）或是护栏页（Mac），
     //   内容在影子里：对游戏地址加只读保护，iPhone 上回 ENOMEM，一次失败就把全局「跟踪不可靠」置位，此后所有打包纹理一律当脏重传；
     //   Mac 上反而会成功，把护栏页改成可读，游戏读到护栏里的 0 而不是影子。远端的写还走缺页代执行、改写器直达影子、SDK 内存函数快路径，
@@ -921,7 +924,7 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
         if (ol) atomic_store_explicit(&ol->bad, 1, memory_order_release);
         if (lg) atomic_store_explicit(&lg->bad, 1, memory_order_release);
     }
-    r->base = base; r->end = end; r->mem = (uintptr_t)mem; r->state = state; r->gen = gen; atomic_store(&r->last, 0);   // every gen is 0 here (calloc / memset above)
+    r->base = base; r->end = end; r->mem = (uintptr_t)mem; r->own = own; r->state = state; r->gen = gen; atomic_store(&r->last, 0);   // every gen is 0 here (calloc / memset above)
     atomic_store_explicit(&r->mp_faults, 0, memory_order_relaxed);
     atomic_store_explicit(&r->rearm_seen_faults, 0, memory_order_relaxed);
     atomic_store_explicit(&r->rearm_clean, 0u, memory_order_relaxed);
@@ -940,12 +943,17 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
     table_write_end();
     pthread_mutex_unlock(&g_slot_mu);
 }
+void nvn_dirty_add_range(const void *mem, size_t size) { dirty_add(NULL, mem, size); }
+void nvn_dirty_add_range_obj(const void *obj, const void *mem, size_t size) { dirty_add(obj, mem, size); }
+void nvn_dirty_remove_range(const void *mem) { dirty_remove(NULL, mem); }
+void nvn_dirty_remove_range_obj(const void *obj, const void *mem) { dirty_remove(obj, mem); }
 // Pool destruction: first restore still-protected pages to writable (the pool memory may be reused for something else once returned to the game), then mark invalid
-void nvn_dirty_remove_range(const void *mem) {
+// 注销：按「池对象 + 起点」认登记（own 为空 = 宿主自己登记的那条）。两个池对象同起点同时活着时，注销一个不能删到另一个的跟踪区间
+static void dirty_remove(const void *own, const void *mem) {
     pthread_mutex_lock(&g_slot_mu);
     table_write_begin();
     range_t *r = NULL; int n = atomic_load(&g_nr), slot = -1;
-    for (int i = 0; i < n && !r; i++) if (live_at(i) && rg(i)->mem == (uintptr_t)mem) { r = rg(i); slot = i; }   // Match by the pool's exact start: an adjacent pool sharing a page may have the same rounded base
+    for (int i = 0; i < n && !r; i++) if (live_at(i) && rg(i)->own == own && rg(i)->mem == (uintptr_t)mem) { r = rg(i); slot = i; }   // Match by the pool's exact start: an adjacent pool sharing a page may have the same rounded base
     if (r) {
         log_inval_begin();
         rw_disarm_range(r->base, r->end);   // 池要还给游戏了：先解除回写读时等的陷阱
